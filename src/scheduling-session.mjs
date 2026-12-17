@@ -373,6 +373,10 @@ function toPublicSession(record) {
     // 设计会话产品决策卡（设计稿 ⑨）：合格卡（待决/已选定）与退回记录（只有编号与原因，不展示卡片内容）。
     ...(() => { const view = publicDecisions(record.decisions); return { decisions: view.decisions, decisionRejects: view.rejected }; })(),
     dualTrackChallenge: record.lastDualTrackChallenge ? structuredClone(record.lastDualTrackChallenge) : null,
+    ...((record.kind || 'scheduling') === 'design' && record.specDigest ? { specDigest: record.specDigest } : {}),
+    ...((record.kind || 'scheduling') === 'design' && Array.isArray(record.artifacts)
+      ? { artifacts: structuredClone(record.artifacts) }
+      : {}),
     // 「建议改开设计会话」卡（设计稿 ②）：只属于普通会话；null = 没有建议。
     upgrade: record.upgrade ? { score: record.upgrade.score, reason: record.upgrade.reason, status: record.upgrade.status, suggestedAt: record.upgrade.suggestedAt || null,
       chosenAt: record.upgrade.chosenAt || null, by: record.upgrade.by || null, source: record.upgrade.source || null,
@@ -2217,17 +2221,11 @@ ${manifest}`;
 
   #annotateChallengeSessionView(record) {
     const publicView = toPublicSession(record);
-    if ((record.kind || 'scheduling') !== 'design') return publicView;
-    const withExtras = {
-      ...publicView,
-      ...(record.specDigest && !publicView.specDigest ? { specDigest: record.specDigest } : {}),
-      ...(Array.isArray(record.artifacts) && !publicView.artifacts ? { artifacts: structuredClone(record.artifacts) } : {}),
-    };
-    if (withExtras.designConfirm) return withExtras;
+    if ((record.kind || 'scheduling') !== 'design' || publicView.designConfirm) return publicView;
     const service = this.designConfirm || createDesignConfirmService({ root: this.runtimeRoot || null });
     return service && typeof service.annotate === 'function'
-      ? (service.annotate([withExtras])[0] || withExtras)
-      : withExtras;
+      ? (service.annotate([publicView])[0] || publicView)
+      : publicView;
   }
 
   #saveDecisions(record) {
@@ -3537,7 +3535,25 @@ ${manifest}`;
             const request = extractOptChainRequest(reply);
             if (request) {
               record.status = 'running';
-              await this.optChain.register({ session: record.id, project: record.cwd, request });
+              const extra = request.mode === 'design-challenge'
+                ? (() => {
+                    const view = this.#annotateChallengeSessionView(record);
+                    const mat = extractDesignChallengeMaterial(view);
+                    return {
+                      ...(Array.isArray(view.artifacts) ? { artifacts: view.artifacts } : {}),
+                      ...(Array.isArray(view.messages) ? { sessionMessages: view.messages } : {}),
+                      ...(mat.digest && (!request.digest || request.digest === mat.digest)
+                        ? {
+                            challengePhase: mat.phase,
+                            planDigest: mat.digest,
+                            wishDigest: mat.wishDigest || null,
+                            challengeMaterial: { phase: mat.phase, digest: mat.digest, content: mat.content, truncated: mat.truncated },
+                          }
+                        : {}),
+                    };
+                  })()
+                : {};
+              await this.optChain.register({ session: record.id, project: record.cwd, request, ...extra });
             }
           } catch (optError) {
             this.#pushMessage(record, 'agent', `优化编排登记失败：${redactOptText(optError.message, 500)}。原设计任务仍待完成，请核实后继续，不把未核验内容当成结论。`);

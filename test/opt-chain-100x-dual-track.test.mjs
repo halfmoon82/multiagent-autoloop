@@ -754,23 +754,23 @@ test('4) rework regressions: plan phase with designConfirm generates Track B car
   const planRepo = path.join(root, 'plan-confirm-repo');
   initGitRepo(planRepo);
   mkdirSync(path.join(planRepo, 'docs', 'dag-plans'), { recursive: true });
-  mkdirSync(path.join(planRepo, 'docs', 'design', 'demo'), { recursive: true });
-  const previewFile = path.join(planRepo, 'docs', 'design', 'demo', 'preview.html');
+  mkdirSync(path.join(planRepo, 'docs', 'design'), { recursive: true });
+  const previewFile = path.join(planRepo, 'docs', 'design', 'preview.html');
   writeFileSync(previewFile, '<!doctype html><title>Demo</title><h1>Surface v1</h1>\n');
   writeFileSync(
-    path.join(planRepo, 'docs', 'design', 'demo', 'manifest.json'),
+    path.join(planRepo, 'docs', 'design', 'manifest.json'),
     JSON.stringify({
       designId: 'demo',
       title: '演示设计稿',
-      surfaces: [{ id: 's1', referencePaths: ['docs/design/demo/preview.html'] }],
-      artifacts: [{ path: 'docs/design/demo/preview.html' }],
+      surfaces: [{ id: 's1', referencePaths: ['docs/design/preview.html'] }],
+      artifacts: [{ path: 'docs/design/preview.html' }],
     }),
   );
   writeFileSync(
     path.join(planRepo, 'docs', 'dag-plans', 'demo-plan.json'),
     JSON.stringify({
       title: '演示方案',
-      design: { manifestPath: 'docs/design/demo/manifest.json' },
+      design: { manifestPath: 'docs/design/manifest.json' },
     }),
   );
 
@@ -794,15 +794,25 @@ test('4) rework regressions: plan phase with designConfirm generates Track B car
   }));
   t.after(() => close(hub.server));
 
+  let writePreviewInNextTurn = false;
   const manager = new SchedulingSessionManager({
     cwd: planRepo,
     archiveRoot: root,
     projectRoots: [root],
     adapterPath: '/fixed/acp.js',
-    spawnFn: () => fakeAcp({
-      permissions: [],
-      updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '收到补充说明，继续梳理痛点细节。' } }],
-    }).child,
+    spawnFn: () => {
+      const acp = fakeAcp({
+        permissions: [],
+        updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '收到补充说明，继续梳理痛点细节。' } }],
+      });
+      acp.events.on('request', msg => {
+        if (msg.method === 'session/prompt' && writePreviewInNextTurn) {
+          writePreviewInNextTurn = false;
+          writeFileSync(previewFile, '<!doctype html><title>Demo</title><h1>Surface v1 written in design turn</h1>\n');
+        }
+      });
+      return acp.child;
+    },
     hubScheduling: false,
     reviewDispatch: false,
     optChain: false,
@@ -860,14 +870,20 @@ test('4) rework regressions: plan phase with designConfirm generates Track B car
     }
   };
 
-  // --- P1: Plan phase session with designConfirm + PRD message ---
+  // --- P1: Plan phase session with designConfirm + #finishArtifactTurn record.artifacts (preview.html) + PRD message ---
+  writePreviewInNextTurn = true;
   const planSess = await manager.start({
     kind: 'design',
     project: planRepo,
     prompt: '我们要把跨端审批体验升级到一键看懂收益代价并支持多设备状态同步。',
   });
   await waitIdle(planSess.id);
-  manager.sessions.get(planSess.id).messages.push({
+  const planRecord = manager.sessions.get(planSess.id);
+  assert.ok(
+    Array.isArray(planRecord.artifacts) && planRecord.artifacts.some(item => item.path === 'docs/design/preview.html'),
+    'design turn writing preview.html must populate record.artifacts via #finishArtifactTurn',
+  );
+  planRecord.messages.push({
     role: 'agent',
     text: '# PRD：跨端审批升级\n\n## 目标\n三端同口径展示收益与代价。\n\n## 成功标准\n1. 卡片完整展示。\n\n```product-spec\n{"title":"跨端审批升级"}\n```',
   });
@@ -885,6 +901,10 @@ test('4) rework regressions: plan phase with designConfirm generates Track B car
     body: JSON.stringify({ digest: planBoundDigest }),
   });
   assert.equal(triggerPlanRes.status, 201);
+  const triggerPlanBody = await triggerPlanRes.json();
+  const registeredPlanChain = sweeper.list().find(c => c.id === triggerPlanBody.chain?.id);
+  assert.ok(Array.isArray(annotatedPlanSess.artifacts) && annotatedPlanSess.artifacts.some(item => item.path === 'docs/design/preview.html'));
+  assert.ok(registeredPlanChain?.lockedFiles?.includes('docs/design/preview.html'));
 
   await finishThreeLegs({
     engineeringFixes: [{ id: 'eng-p1', title: '补齐离线重试幂等锁', detail: '静默吸收', evidenceRef: 'src/cache.mjs:1' }],
