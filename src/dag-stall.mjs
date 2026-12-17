@@ -621,6 +621,46 @@ export function findDagWaitingNeedsReview(runs, { now = Date.now(), thresholdMs 
   return stalled;
 }
 
+// 零登记补丁等待短宽限（#1139）：integration-review 进入 patchWait 且 patches 为空、主干未前推满 5 分钟即唤醒调度会话接手。
+export const PATCH_WAIT_GRACE_MS = 5 * 60 * 1000;
+export function findDagPatchWaitUnregistered(runs, { now = Date.now(), thresholdMs } = {}) {
+  const stalled = [];
+  for (const run of runs || []) {
+    if (!run || run.nodeId !== ROOT_NODE || isTerminal(run.status) || run.publish?.cancelRequested) continue;
+    for (const [nodeId, node] of Object.entries(run.publish?.nodes || {})) {
+      if (node?.state !== 'waiting' || node.todo || node.waiting?.patchWait !== true) continue;
+      const waitRunId = node.waiting.runId;
+      const registered = (run.publish?.reworkPatches?.[nodeId] || []).filter(p => p && (!waitRunId || p.waitRunId === waitRunId));
+      const waitingPatches = Array.isArray(node.waiting.patches) ? node.waiting.patches.filter(Boolean) : [];
+      if (registered.length > 0 || waitingPatches.length > 0) continue;
+      const since = Number.isFinite(node.waiting.parkedAt)
+        ? node.waiting.parkedAt
+        : (Number.isFinite(node.waiting.at) ? node.waiting.at : null);
+      if (!Number.isFinite(since)) continue;
+      const nodeGrace = Number.isFinite(node.waiting.unregisteredGraceMs) && node.waiting.unregisteredGraceMs >= 0
+        ? node.waiting.unregisteredGraceMs : null;
+      const graceMs = Number.isFinite(thresholdMs) ? thresholdMs : (nodeGrace ?? PATCH_WAIT_GRACE_MS);
+      if (now - since < graceMs) continue;
+      const anchor = String(node.waiting.anchorMainSha || node.waiting.reviewedBase || node.waiting.head || '').trim() || '未知';
+      const rawReason = node.waiting.reason || node.waiting.statusReason || '';
+      const mins = Math.max(1, Math.round((now - since) / 60000));
+      stalled.push({
+        runId: run.runId,
+        planId: run.planId,
+        project: run.project,
+        nodeId,
+        state: 'waiting',
+        since,
+        count: 1,
+        patchWaitUnregistered: true,
+        anchorMainSha: anchor,
+        error: redactError(`整合审阅节点 ${nodeId} 处于零登记补丁等待（patchWait，patches:[]，锚点主干 ${anchor}）已满 ${mins} 分钟，既无补丁登记且主干未前推${rawReason ? `（${rawReason}）` : ''}`),
+      });
+    }
+  }
+  return stalled;
+}
+
 // 控制器心跳（2026-12-04）：控制器一轮 tick 是单飞的，某一步挂住（外部调用不返回、槽位恢复极慢）时
 // 整个进程内的 DAG 一起停摆，publish 不再落盘，界面上只看到节点「不动」。dag-runtime 每轮成功后刷新
 // 本 run 控制器锁文件的 mtime 作为心跳；超过阈值没更新即视为停摆，交调度会话核实。
@@ -821,19 +861,23 @@ export function buildStallEvent(stall, now = Date.now(), options = {}) {
       ? `自 ${new Date(stall.since).toISOString()} 起控制器超过 ${minutes} 分钟没有推进（心跳未刷新），本进程内所有 DAG 可能一起停摆。`
       : stall.claimedStall
         ? `自 ${new Date(stall.since).toISOString()} 起 worker 已接单（claimed）超过 ${minutes} 分钟未回执，控制器不会自动重试。`
-        : stall.waitingReview
-          ? `节点停在 waiting 已约 ${minutes} 分钟，回执报告的到期时间已过去或距今超过 4 小时（远期停靠）——阻塞条件可能已解除或等待理由不成立，控制器不会自己判断。`
-          : stall.waitingDormant
-            ? `自 ${new Date(stall.since).toISOString()} 起节点停靠在 waiting 且无自动复活计划（约 ${minutes} 分钟），控制器不会自动重派。`
-            : `自 ${new Date(stall.since).toISOString()} 起同一错误已连续出现 ${stall.count} 次（约 ${minutes} 分钟），控制器每轮自动重试但没有进展。`,
+        : stall.patchWaitUnregistered
+          ? `自 ${new Date(stall.since).toISOString()} 起整合审阅节点停靠在零登记补丁等待（patchWait，patches:[]）已约 ${minutes} 分钟，主干尚未前推且无修复 PR 登记，已达短宽限阈值。`
+          : stall.waitingReview
+            ? `节点停在 waiting 已约 ${minutes} 分钟，回执报告的到期时间已过去或距今超过 4 小时（远期停靠）——阻塞条件可能已解除或等待理由不成立，控制器不会自己判断。`
+            : stall.waitingDormant
+              ? `自 ${new Date(stall.since).toISOString()} 起节点停靠在 waiting 且无自动复活计划（约 ${minutes} 分钟），控制器不会自动重派。`
+              : `自 ${new Date(stall.since).toISOString()} 起同一错误已连续出现 ${stall.count} 次（约 ${minutes} 分钟），控制器每轮自动重试但没有进展。`,
     `错误原文：${safeError}`,
     ...(repeatLine ? [repeatLine] : []),
     ...(priorBlock ? [priorBlock] : []),
     '请按调度契约处理：先定位根因（读控制台 dag-runs 状态与相关源码/配置），工程问题自行修复或派 worker 修复并做最小验证；',
     stall.controllerStalled
       ? '先看控制台进程与控制台日志确认卡在哪一步（槽位恢复/外部调用/Hub 探测）；进程还在但一轮 tick 挂住时，重启控制台可恢复，但会中断正在跑的会话，须先记录影响并如实汇报。核实后本轮结束。'
-      : stall.waitingReview
-        ? '核实阻塞条件是否已满足：已满足则调用 POST /api/dag-runs/<runId>/revive（body 带 nodeId、reason=blocked-resolved）让控制器重派；未满足就说明下一步与预计时间，本轮不必 revive（同一次停靠只叫醒一次）。需要用户决策的升级发卡。核实后本轮结束。'
+      : stall.patchWaitUnregistered
+        ? '请主调度会话立即接手：核对阻断项后在隔离 worktree 开修复 PR 并经 sched.command 的 dag.register_patch 登记到 patches[]，或合入主干修复后由控制器自动复审，或确认后调用 POST /api/dag-runs/<runId>/revive（reason=change-approach）。核实后本轮结束。'
+        : stall.waitingReview
+          ? '核实阻塞条件是否已满足：已满足则调用 POST /api/dag-runs/<runId>/revive（body 带 nodeId、reason=blocked-resolved）让控制器重派；未满足就说明下一步与预计时间，本轮不必 revive（同一次停靠只叫醒一次）。需要用户决策的升级发卡。核实后本轮结束。'
         : stall.state === 'gated'
       ? '修好后调用 POST /api/dag-runs/<runId>/revive（body 带 nodeId、reason=gated-resolved）让控制器换打法重派；只有用户掌握的凭据/授权才向用户提问。核实后本轮结束。'
       : stall.claimedStall
@@ -889,6 +933,7 @@ export async function sweepDagStalls({
   schedulingSessions = null,
   isSessionLive = null,
   wakeHistory = null,
+  patchWaitGraceMs = undefined,
 } = {}) {
   const result = { posted: [], errors: [] };
   const rootsById = new Map();
@@ -930,6 +975,7 @@ export async function sweepDagStalls({
     }
   };
   for (const node of findDagControllerStalled(runs, { directory, now })) await deliver(node);
+  for (const node of findDagPatchWaitUnregistered(runs, { now, ...(patchWaitGraceMs !== undefined ? { thresholdMs: patchWaitGraceMs } : {}) })) await deliver(node);
   for (const node of findDagWaitingNeedsReview(runs, { now })) await deliver(node);
   for (const stall of findDagStalls(runs, { now, thresholdMs })) await deliver(stall);
   for (const node of await findDagClaimedStalls(runs, { now, thresholdMs: CLAIMED_STALL_THRESHOLD_MS, workerActivity })) await deliver(node);

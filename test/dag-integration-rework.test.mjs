@@ -145,7 +145,7 @@ test('普通同提交 CI 等待与补丁等待解耦：anchor=upstream 且 p0..p
   assert.equal(s.store.getRun(s.root.runId).status, 'done');
 });
 
-test('主干无关提交不误触发 patch-merged：进入补丁等待初始化 patches:[]，未登记补丁或手工误 revive 均保持等待且给出原因', async () => {
+test('零登记补丁等待守卫与 #1139 主干前推自动复审：未推进时手工误 revive 报错，零登记且主干前推后按 upstream-main-advanced 自动复审而非 patch-merged', async () => {
   const s = rig();
   await mergeBusinessNodes(s);
   const reviewedMain = s.main;
@@ -163,6 +163,7 @@ test('主干无关提交不误触发 patch-merged：进入补丁等待初始化 
   assert.equal(ir.state, 'waiting');
   assert.equal(ir.waiting.anchor, 'upstream');
   assert.equal(ir.waiting.reviewedBase, reviewedMain);
+  assert.equal(ir.waiting.anchorMainSha, reviewedMain);
   assert.deepEqual(ir.waiting.patches, [], '进入补丁等待时初始化 patches:[]');
   assert.match(ir.waiting.statusReason || '', /dag\.register_patch/, '进入补丁等待时 statusReason 即给出 dag.register_patch 登记指引');
   assert.match(ir.waiting.statusReason || '', new RegExp(`\\.worktrees/rework-${s.root.runId}`), 'statusReason 指明隔离 worktree 命名规范');
@@ -170,27 +171,33 @@ test('主干无关提交不误触发 patch-merged：进入补丁等待初始化 
   assert.equal(ir.slot, null);
   assert.deepEqual(parked.progress.map(p => [p.nodeId, p.to]), [[IR, 'waiting']]);
 
-  // 主干合入了无关提交（如文档小修直推 main），但尚未登记任何修复 PR。
-  s.main = '3333333333333333333333333333333333333333';
-  for (let i = 0; i < 4; i++) {
+  // 主干尚未前推且 patches 为空时保持等待；手工误发 blocked-resolved revive 必须同步报错并给出 dag.register_patch 指引。
+  for (let i = 0; i < 2; i++) {
     s.clock.t += INTEGRATION_PATCH_POLL_MS + 1000;
     await s.ctl.tick();
   }
-  assert.equal(dispatches(s, IR).length, 1, '主干无关提交绝不误唤醒 integration-review');
+  assert.equal(dispatches(s, IR).length, 1, '主干未前推且未登记补丁时保持等待');
   assert.equal(s.ctl.snapshot().nodes[IR].state, 'waiting');
   assert.match(s.ctl.snapshot().nodes[IR].waiting.statusReason || '', /未登记|patches/);
   assert.match(s.ctl.snapshot().nodes[IR].waiting.statusReason || '', /dag\.register_patch/);
 
-  // 调度侧在 patches 为空时手工误发 blocked-resolved revive：reviveNode 必须同步报错并给出 dag.register_patch 指引，严禁返回成功再静默清待办。
   assert.throws(
-    () => s.ctl.revive(IR, 'blocked-resolved', { evidence: '主干有新提交，尝试唤醒' }),
+    () => s.ctl.revive(IR, 'blocked-resolved', { evidence: '尝试手工唤醒' }),
     err => err?.name === 'DagRunError' && err.code === 'PATCH_REGISTRATION_REQUIRED' && /dag\.register_patch/.test(err.message),
     'patches 为空时 blocked-resolved revive 必须同步抛 PATCH_REGISTRATION_REQUIRED 并提示 dag.register_patch',
   );
   assert.equal(s.ctl.snapshot().nodes[IR].todo, null, '同步拒绝后不留静默待办');
   await s.ctl.tick();
-  assert.equal(dispatches(s, IR).length, 1, '补丁未登记时手工 revive 不得误触发复审');
+  assert.equal(dispatches(s, IR).length, 1, '补丁未登记且主干未推进时手工 revive 不得误触发复审');
   assert.equal(s.ctl.snapshot().nodes[IR].state, 'waiting');
+
+  // #1139：链外修复合入远端 main 且无未合入已登记补丁 → 下轮 tick 自动按 upstream-main-advanced 在最新 main 复审（不冒充 patch-merged）。
+  s.main = '3333333333333333333333333333333333333333';
+  await s.ctl.tick();
+  assert.equal(dispatches(s, IR).length, 2, '零登记 patchWait 在主干越过 anchorMainSha 后自动复活重审');
+  assert.equal(s.runOf(IR).attemptReason, 'upstream-main-advanced');
+  assert.equal(s.ctl.snapshot().nodes[IR].prepareBase, s.main);
+  assert.equal(s.store.getRun(s.root.runId).prs.filter(p => p.kind === 'rework-patch').length, 0, '不伪造 rework-patch 合入记录');
   assert.equal(s.ctl.snapshot().nodes.a.state, 'accepted', '已 accepted 节点不回退');
   assert.equal(s.ctl.snapshot().nodes.b.state, 'accepted', '已 accepted 节点不回退');
 });
