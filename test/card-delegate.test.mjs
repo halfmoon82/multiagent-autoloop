@@ -629,3 +629,144 @@ test('GET /api/delegated-cards 重派后 /v1/state 含同 subject 旧取消轮�
     assert.equal(store.get('console:card:72:delegate:r1').status, 'delegated');
   } finally { await close(server); await close(hub.server); }
 });
+
+test('源会话存档回溯：按 scheduling:<UUID> 只读回查 console-sessions/<uuid>.workspace.json 与 <uuid>.json 还原合法已登记项目', async t => {
+  const { resolveDelegateProject } = await import('../src/card-delegate.mjs');
+  const { runSchedActions } = await import('../src/sched-action.mjs');
+  const base = mkdtempSync(path.join(tmpdir(), 'card-delegate-sess-'));
+  t.after(() => { try { execFileSync('rm', ['-rf', base]); } catch { /* ignore */ } });
+
+  const root = path.join(base, 'home');
+  const projectsRoot = path.join(base, 'projects');
+  const projectA = path.join(projectsRoot, 'alpha-repo');
+  const projectB = path.join(projectsRoot, 'beta-repo');
+  const consoleDir = path.join(base, 'console-install');
+  for (const repo of [projectA, projectB, consoleDir]) {
+    mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+  }
+  mkdirSync(path.join(consoleDir, 'src'), { recursive: true });
+  writeFileSync(path.join(consoleDir, 'package.json'), JSON.stringify({ name: 'multiagent-autoloop', version: '2.3.1' }));
+  writeFileSync(path.join(consoleDir, 'src', 'server.mjs'), '// console\n');
+
+  mkdirSync(path.join(root, 'console-sessions'), { recursive: true });
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({
+    url: 'http://127.0.0.1:9',
+    owner: 'owner-k',
+    source: { name: 'local', key: 'source-k' },
+    projectRoots: [projectsRoot],
+  }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({
+    sources: { local: {} },
+    agents: { 'sched-action': { use: 'command', worker: 'local', command: [process.execPath, path.join(consoleDir, 'scripts', 'sched-action.mjs')] } },
+    rules: [
+      { name: '调度会话执行', when: { source: 'local', types: ['scheduling.message'] }, to: 'coord', cwd: consoleDir },
+      { name: '调度动作执行', when: { source: 'local', types: ['sched.command'] }, to: 'sched-action', cwd: consoleDir },
+    ],
+  }));
+
+  const uuidWs = '076ea445-c693-4f19-bccd-634331753e2e';
+  const uuidMain = 'e48d8a21-6b47-46f6-b36e-bdb623ca1469';
+  writeFileSync(path.join(root, 'console-sessions', `${uuidWs}.workspace.json`), JSON.stringify({ project: projectA, cwd: projectA }));
+  writeFileSync(path.join(root, 'console-sessions', `${uuidMain}.json`), JSON.stringify({ id: uuidMain, project: projectB }));
+
+  // 1) 从 card.lane = scheduling:<UUID> 回溯 .workspace.json
+  const r1 = resolveDelegateProject(root, {
+    id: 811,
+    state: 'open',
+    rule: '调度会话执行',
+    lane: `scheduling:${uuidWs}`,
+    title: '是否继续？',
+  });
+  assert.equal(r1.projectSource, 'session-archive');
+  assert.equal(path.basename(r1.project), 'alpha-repo');
+
+  // 2) 从 hub.db 投影 thread / 源 run 事件 subject = scheduling:<UUID> 回溯 <uuid>.json
+  const runDir = path.join(root, 'worker', 'runs', '51001-1');
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(path.join(runDir, 'context.json'), JSON.stringify({
+    events: [{ id: 'ev-51001', type: 'scheduling.message', subject: `scheduling:${uuidMain}`, detail: '{}' }],
+  }));
+  execFileSync('/usr/bin/sqlite3', [path.join(root, 'hub.db'),
+    'create table projections (collection text, data text);',
+    'create table runs (id integer, rule text);',
+    `insert into projections values ('cards', '${JSON.stringify({ id: 812, run_id: 51001, rule: '调度会话执行' })}');`,
+    "insert into runs values (51001, '调度会话执行');",
+  ]);
+  const r2 = resolveDelegateProject(root, { id: 812, state: 'open', title: '是否继续？' });
+  assert.equal(r2.projectSource, 'session-archive');
+  assert.equal(path.basename(r2.project), 'beta-repo');
+
+  // 3) 确属无关联业务项目的控制面维护卡片：返回 control-plane-maintenance，delegateOpenCard 投递 sched.command 并结案，sched-action 只读核查
+  const maintCard = {
+    id: 813,
+    state: 'open',
+    rule: '调度会话执行',
+    project: '未识别',
+    title: '明天公司有人后，能否把远端算力主机的隧道服务恢复？',
+    text: '远端算力主机未连上中转服务器。',
+    options: ['已恢复继续部署', '暂时停止本次部署'],
+  };
+  const r3 = resolveDelegateProject(root, maintCard);
+  assert.equal(r3.project, null);
+  assert.equal(r3.projectSource, 'control-plane-maintenance');
+  assert.equal(r3.controlPlaneMaintenance, true);
+  assert.equal(r3.projectLabel, '控制台本机维护');
+  assert.equal(r3.reason, null);
+
+  // Hub 投递失败时保持原卡 open fail-closed（不调用 resolveCard）
+  const ledgerFile = path.join(root, 'card-delegates.json');
+  const store = createCardDelegateStore({ file: ledgerFile });
+  let resolveCount = 0;
+  await assert.rejects(
+    () => delegateOpenCard({
+      card: maintCard,
+      root,
+      store,
+      postEvent: async () => { throw new Error('hub unavailable'); },
+      resolveCard: async () => { resolveCount += 1; },
+    }),
+    /hub unavailable/,
+  );
+  assert.equal(resolveCount, 0, 'Hub 拒收退回事件时原卡必须保持 open，绝不结案');
+
+  // Hub 接收成功后：投递 type=sched.command（detail.kind=card.delegate.control-plane），绝不发 scheduling.message，随后结案并交由 sched-action 只读核查
+  const posted = [];
+  const resolved = [];
+  const delegated = await delegateOpenCard({
+    card: maintCard,
+    root,
+    store,
+    postEvent: async ev => { posted.push(ev); return { event: 70001 }; },
+    resolveCard: async (id, reason) => { resolved.push([id, reason]); return { ok: true }; },
+  });
+  assert.equal(delegated.ok, true);
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].type, 'sched.command', '无项目控制面维护卡绝不投递 scheduling.message 触发 console-acp-worker');
+  assert.equal(posted[0].subject, delegateSubject(813));
+  const detail = JSON.parse(posted[0].detail);
+  assert.equal(detail.kind, 'card.delegate.control-plane');
+  assert.equal(detail.cardId, 813);
+  assert.equal(detail.originId, '813');
+  assert.equal(detail.readOnlyMaintenance, true);
+  assert.deepEqual(resolved, [[813, DELEGATE_REASON]]);
+
+  // src/sched-action.mjs 无模型接收该 sched.command，只读核查运行状态并收口 card-delegates.json
+  const hubReads = [];
+  const actionOut = await runSchedActions({
+    context: { events: [posted[0]] },
+    root,
+    rules: [],
+    hub: async (pathname, opts) => {
+      hubReads.push([pathname, opts?.method || 'GET']);
+      return { agents: [{ id: 'coord', online: true }], cards: [], runs: [] };
+    },
+  });
+  assert.equal(actionOut.processed, 1);
+  assert.equal(actionOut.failed.length, 0);
+  assert.equal(actionOut.results[0].ok, true);
+  assert.equal(actionOut.results[0].result.readOnlyMaintenance, true);
+  assert.equal(actionOut.results[0].result.projectLabel, '控制台本机维护');
+  assert.ok(hubReads.every(([, method]) => method === 'GET'), '控制面接收器只能只读查询 Hub 状态');
+  assert.equal(store.get(delegateEventId(813, 1))?.status === 'delegated' || createCardDelegateStore({ file: ledgerFile }).get(delegateEventId(813, 1))?.status === 'settled', true);
+});

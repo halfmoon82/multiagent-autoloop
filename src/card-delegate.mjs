@@ -9,12 +9,15 @@ import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 
 export const DELEGATE_REASON = '已退回调度处理';
+export const CONTROL_PLANE_PROJECT_LABEL = '控制台本机维护';
+export const CONTROL_PLANE_DELEGATE_KIND = 'card.delegate.control-plane';
 export const DEFAULT_COOLDOWN_MS = 10 * 60 * 1000;
 export const DEFAULT_MAX_DELEGATIONS = 3;
 // 取消轮次的自动重派上限：重派 2 次仍被取消就标 failed 浮出，不再空转（重试纪律的换打法边界）。
 export const MAX_DELEGATE_RETRIES = 2;
 const MAX_AUDITS = 200;
 const CONTROL_PLANE_RULE_NAMES = new Set(['调度会话执行', '调度动作执行']);
+const SCHEDULING_UUID_SUBJECT_RE = /^(?:thread:[^:]+:)?scheduling:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
 
 // 记录最近一次 resolveProjectFromRunCwd 的完整解析上下文（供同进程 delegateOpenCard / buildDelegateRetryEvent 读取，不改变对外 string|null 返回值）。
 const lastResolutionByCard = new WeakMap();
@@ -170,6 +173,87 @@ function readEventProjectsFromHubDb(root, runId) {
     if (p) found.push(p);
   }
   return found;
+}
+
+function extractSchedulingSessionUuid(topic) {
+  if (typeof topic !== 'string' || !topic.trim()) return null;
+  const match = SCHEDULING_UUID_SUBJECT_RE.exec(topic.trim());
+  return match ? match[1].toLowerCase() : null;
+}
+
+function readEventSubjectsFromContextFiles(root, runId) {
+  const subjects = [];
+  for (const { dir } of listRunAttemptDirs(root, runId)) {
+    const contextFile = path.join(dir, 'context.json');
+    if (!existsSync(contextFile)) continue;
+    let parsed;
+    try { parsed = JSON.parse(readFileSync(contextFile, 'utf8')); } catch { continue; }
+    for (const ev of Array.isArray(parsed?.events) ? parsed.events : []) {
+      if (typeof ev?.subject === 'string' && ev.subject.trim()) subjects.push(ev.subject.trim());
+    }
+    if (subjects.length) return subjects;
+  }
+  return subjects;
+}
+
+function readEventSubjectsFromHubDb(root, runId) {
+  if (!root || !Number.isSafeInteger(runId) || runId <= 0) return [];
+  const rows = queryHubDbJson(root,
+    `select json_extract(data,'$.events') as events, json_extract(data,'$.event_ids') as event_ids, `
+    + `json_extract(data,'$.event_id') as event_id `
+    + `from projections where collection='runs' and json_extract(data,'$.id')=${runId} limit 1`);
+  const row = rows?.[0];
+  if (!row) return [];
+  const subjects = [];
+  const eventIds = [];
+  const parseJson = value => {
+    if (Array.isArray(value) || (value && typeof value === 'object')) return value;
+    if (typeof value === 'string') { try { return JSON.parse(value); } catch { return null; } }
+    return null;
+  };
+  const embedded = parseJson(row.events);
+  if (Array.isArray(embedded)) {
+    for (const item of embedded) {
+      if (item && typeof item === 'object') {
+        if (typeof item.subject === 'string' && item.subject.trim()) subjects.push(item.subject.trim());
+      } else if (Number.isSafeInteger(Number(item)) && Number(item) > 0) {
+        eventIds.push(Number(item));
+      }
+    }
+  }
+  if (subjects.length) return subjects;
+  const ids = parseJson(row.event_ids);
+  if (Array.isArray(ids)) {
+    for (const id of ids) if (Number.isSafeInteger(Number(id)) && Number(id) > 0) eventIds.push(Number(id));
+  }
+  if (Number.isSafeInteger(Number(row.event_id)) && Number(row.event_id) > 0) eventIds.push(Number(row.event_id));
+  const uniqueIds = [...new Set(eventIds)].slice(0, 20);
+  if (!uniqueIds.length) return [];
+  const evRows = queryHubDbJson(root,
+    `select json_extract(data,'$.subject') as subject from projections where collection='events' `
+    + `and cast(json_extract(data,'$.id') as integer) in (${uniqueIds.join(',')})`);
+  for (const ev of evRows || []) {
+    if (typeof ev?.subject === 'string' && ev.subject.trim()) subjects.push(ev.subject.trim());
+  }
+  return subjects;
+}
+
+function readSessionArchiveProjects(root, uuids = []) {
+  if (!root || !uuids.length) return [];
+  const sessionsDir = path.join(root, 'console-sessions');
+  if (!existsSync(sessionsDir)) return [];
+  const projects = [];
+  for (const uuid of uuids) {
+    for (const suffix of ['.workspace.json', '.json']) {
+      const file = path.join(sessionsDir, `${uuid}${suffix}`);
+      if (!existsSync(file)) continue;
+      let parsed;
+      try { parsed = JSON.parse(readFileSync(file, 'utf8')); } catch { continue; }
+      const cand = typeof parsed?.project === 'string' && parsed.project.trim() ? parsed.project.trim() : null;
+      if (cand) projects.push(cand);
+    }
+  }
+  return projects;
 }
 
 function loadRegistryContext(root, options = {}) {
@@ -387,9 +471,11 @@ export function resolveDelegateProject(root, card, options = {}) {
   }
 
   // 2. 卡片 project
-  const cardProject = (typeof card?.project === 'string' && card.project.trim())
+  const rawCardProject = (typeof card?.project === 'string' && card.project.trim())
     ? card.project.trim()
     : (typeof projection?.project === 'string' && projection.project.trim() ? projection.project.trim() : null);
+  const cardProject = rawCardProject === '未识别' ? null : rawCardProject;
+  let explicitBadCardProject = false;
   if (cardProject) {
     const check = validateCandidateProject(cardProject, ctx, { allowSyntheticCardProject: !ctx.hasRegistrationBoundary });
     if (check.project) {
@@ -397,10 +483,33 @@ export function resolveDelegateProject(root, card, options = {}) {
       if (card && typeof card === 'object') lastResolutionByCard.set(card, result);
       return result;
     }
+    explicitBadCardProject = true;
     if (check.reason) lastReason = check.reason;
   }
 
-  // 3. 包含该 cwd 的已登记项目根（config.projectRoots / 登记调度项目）
+  // 3. 源会话项目存档回溯：按 scheduling:<UUID> 只读回查 <root>/console-sessions/<uuid>.workspace.json 与 <uuid>.json
+  if (root) {
+    const topics = [
+      card?.lane,
+      card?.thread,
+      projection?.lane,
+      projection?.thread,
+      ...(runId ? readEventSubjectsFromContextFiles(root, runId) : []),
+      ...(runId ? readEventSubjectsFromHubDb(root, runId) : []),
+    ];
+    const uuids = [...new Set(topics.map(extractSchedulingSessionUuid).filter(Boolean))];
+    for (const cand of readSessionArchiveProjects(root, uuids)) {
+      const check = validateCandidateProject(cand, ctx, { allowSyntheticCardProject: !ctx.hasRegistrationBoundary });
+      if (check.project) {
+        const result = { project: check.project, projectSource: 'session-archive', strict: ctx.hasRegistrationBoundary, root, reason: null };
+        if (card && typeof card === 'object') lastResolutionByCard.set(card, result);
+        return result;
+      }
+      if (check.reason) lastReason = check.reason;
+    }
+  }
+
+  // 4. 包含该 cwd 的已登记项目根（config.projectRoots / 登记调度项目）
   const titleRule = /^「([^」]{1,80})」/.exec(String(card?.title || '').trim())?.[1] || null;
   const sourceRuleName = (root && runId ? readRunRuleFromHubDb(root, runId) : null)
     || (typeof card?.rule === 'string' && card.rule.trim() ? card.rule.trim() : null)
@@ -433,6 +542,28 @@ export function resolveDelegateProject(root, card, options = {}) {
       return result;
     }
     if (check.reason) lastReason = check.reason;
+  }
+
+  // 5. 确属无关联业务项目的控制面规则卡片：返回专用无编辑维护标记，绝不把控制台目录当作业务项目。
+  const cardMatchesControlCwd = Boolean(
+    explicitBadCardProject
+    && cardProject
+    && sourceRuleObj?.cwd
+    && path.isAbsolute(sourceRuleObj.cwd)
+    && realOf(cardProject) === realOf(sourceRuleObj.cwd),
+  );
+  if (isControlPlaneSourceRun && (!explicitBadCardProject || cardMatchesControlCwd)) {
+    const result = {
+      project: null,
+      projectSource: 'control-plane-maintenance',
+      controlPlaneMaintenance: true,
+      projectLabel: CONTROL_PLANE_PROJECT_LABEL,
+      strict: ctx.hasRegistrationBoundary,
+      root,
+      reason: null,
+    };
+    if (card && typeof card === 'object') lastResolutionByCard.set(card, result);
+    return result;
   }
 
   const result = {
@@ -598,6 +729,7 @@ export async function delegateOpenCard({
   now = () => new Date(), cooldownMs = DEFAULT_COOLDOWN_MS,
   maxDelegations = DEFAULT_MAX_DELEGATIONS, resolveProject = null,
   root = null, projectRoots = undefined, rulesFile = null, consoleDir = null, requireProject = undefined, onAudit = null,
+  gateQualityRewrite = false, rewriteNotice = null,
 } = {}) {
   if (!card || card.id === undefined || card.id === null) throw new CardDelegateError(400, '卡片编号缺失', 'CARD_ID_MISSING');
   if (card.state !== 'open') throw new CardDelegateError(409, '卡片不是开放状态，不能退回', 'CARD_NOT_OPEN');
@@ -636,6 +768,7 @@ export async function delegateOpenCard({
   } else {
     const shouldResolve = typeof resolveProject === 'function' && (
       !card.project
+      || card.project === '未识别'
       || requireProject === true
       || Boolean(card.run_id ?? card.runId ?? card.key)
       || (typeof card.project === 'string' && path.isAbsolute(card.project) && existsSync(card.project))
@@ -650,16 +783,22 @@ export async function delegateOpenCard({
       } else {
         resolutionMeta = cached;
         project = typeof resolved === 'string' && resolved ? resolved : null;
-        projectSource = project ? (cached?.projectSource || (card.project && project === card.project ? 'card' : 'run-cwd')) : null;
+        projectSource = project
+          ? (cached?.projectSource || (card.project && project === card.project ? 'card' : 'run-cwd'))
+          : (cached?.controlPlaneMaintenance ? cached.projectSource : null);
       }
-    } else if (card.project) {
+    } else if (card.project && card.project !== '未识别') {
       project = card.project;
       projectSource = 'card';
     }
   }
 
+  const isControlPlaneMaintenance = Boolean(!project && resolutionMeta?.controlPlaneMaintenance === true);
+  if (isControlPlaneMaintenance) {
+    projectSource = resolutionMeta?.projectSource || 'control-plane-maintenance';
+  }
   const strictProject = requireProject === true || (requireProject !== false && Boolean(resolutionMeta?.strict));
-  if (!project && strictProject) {
+  if (!project && strictProject && !isControlPlaneMaintenance) {
     const reason = resolutionMeta?.reason || '无法确定已登记的合法项目工作区';
     writeDelegateAudit({
       root: root || resolutionMeta?.root || null,
@@ -678,39 +817,83 @@ export async function delegateOpenCard({
     throw new CardDelegateError(409, `项目无法确定，已拒绝退回调度：${reason}`, 'PROJECT_UNRESOLVED');
   }
 
-  const event = {
-    id: eventId,
-    subject: delegateSubject(originId),
-    type: 'scheduling.message',
-    summary: `卡片退回调度：${card.title || card.id}`,
-    detail: {
-      kind: 'card.delegate',
-      cardId: card.id,
-      originId,
-      revision,
-      project,
-      projectSource,
-      title: card.title || '',
-      text: card.text || '',
-      options: Array.isArray(card.options) ? card.options : [],
-      reason: DELEGATE_REASON,
-      quality: validateCardQuality(card),
-      requestedAt: at,
-    },
-  };
-  event.detail = JSON.stringify(event.detail); // 中台要求 detail 为字符串（#89 同口径）
+  const quality = validateCardQuality(card);
+  const effectiveReason = rewriteNotice || (gateQualityRewrite
+    ? '【人工门禁卡质量退回重写】请补齐 ≥2 个真实决策选项并注明每项收益与代价'
+    : DELEGATE_REASON);
 
-  store.set(eventId, { ...base, status: 'pending', event });
+  const event = isControlPlaneMaintenance
+    ? {
+      id: eventId,
+      subject: delegateSubject(originId),
+      type: 'sched.command',
+      summary: `${gateQualityRewrite ? '【人工门禁卡质量退回重写】' : '控制面维护卡退回核查：'}${card.title || card.id}`,
+      detail: JSON.stringify({
+        kind: CONTROL_PLANE_DELEGATE_KIND,
+        action: CONTROL_PLANE_DELEGATE_KIND,
+        cardId: card.id,
+        originId,
+        revision,
+        project: null,
+        projectSource: 'control-plane-maintenance',
+        projectLabel: resolutionMeta?.projectLabel || CONTROL_PLANE_PROJECT_LABEL,
+        controlPlaneMaintenance: true,
+        readOnlyMaintenance: true,
+        title: card.title || '',
+        text: card.text || '',
+        options: Array.isArray(card.options) ? card.options : [],
+        reason: effectiveReason,
+        ...(gateQualityRewrite ? { gateQualityRewrite: true } : {}),
+        quality,
+        requestedAt: at,
+      }),
+    }
+    : {
+      id: eventId,
+      subject: delegateSubject(originId),
+      type: 'scheduling.message',
+      summary: `${gateQualityRewrite ? '【人工门禁卡质量退回重写】' : '卡片退回调度：'}${card.title || card.id}`,
+      detail: JSON.stringify({
+        kind: 'card.delegate',
+        cardId: card.id,
+        originId,
+        revision,
+        project,
+        projectSource,
+        title: card.title || '',
+        text: card.text || '',
+        options: Array.isArray(card.options) ? card.options : [],
+        reason: effectiveReason,
+        ...(gateQualityRewrite ? { gateQualityRewrite: true } : {}),
+        quality,
+        requestedAt: at,
+      }),
+    };
+
+  const recordBase = isControlPlaneMaintenance
+    ? {
+      ...base,
+      controlPlaneMaintenance: true,
+      projectSource: 'control-plane-maintenance',
+      projectLabel: resolutionMeta?.projectLabel || CONTROL_PLANE_PROJECT_LABEL,
+      ...(gateQualityRewrite ? { gateQualityRewrite: true } : {}),
+    }
+    : {
+      ...base,
+      ...(gateQualityRewrite ? { gateQualityRewrite: true } : {}),
+    };
+
+  store.set(eventId, { ...recordBase, status: 'pending', event });
   let result;
   try { result = await postEvent(event); }
   catch (error) {
-    store.set(eventId, { ...base, status: 'failed', error: error.message });
+    store.set(eventId, { ...recordBase, status: 'failed', error: error.message });
     throw error;
   }
-  store.set(eventId, { ...base, status: 'event_accepted', result });
+  store.set(eventId, { ...recordBase, status: 'event_accepted', result });
   try { await resolveCard(card.id, DELEGATE_REASON); }
   catch (error) { throw new CardDelegateError(502, `调度事件已创建，但原卡结案失败：${error.message}；重试不会重复派发`, 'RESOLVE_FAILED'); }
-  const record = store.set(eventId, { ...base, status: 'delegated', result, closed: true });
+  const record = store.set(eventId, { ...recordBase, status: 'delegated', result, closed: true });
   return { ...record, ...(result && typeof result === 'object' ? result : {}), ok: true, idempotent: false };
 }
 

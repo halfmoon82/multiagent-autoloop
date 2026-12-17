@@ -385,3 +385,92 @@ test('反馈：routing.recordFeedback 取最新决策、支持 reescalated 映�
     assert.equal(f.routing.recordFeedback(999, 'manual-return'), 'skipped');
   } finally { await f.stop(); }
 });
+
+test('入站硬门槛端到端：单选/缺收益代价非门禁卡 100% 拦截且 notifier 零误推（含退回失败退避期）；门禁卡改写满 2 次后带 [系统兜底呈报] 通知主人', async () => {
+  const { CardNotifier } = await import('../src/notifier.mjs');
+  const events = [];
+  const resolves = [];
+  let failPost = false;
+  let clock = 1_700_000_000_000;
+  const hubCards = [];
+
+  const routing = createCardRouting({
+    defaultActive: true,
+    delegateStore: createCardDelegateStore(),
+    now: () => clock,
+    postEvent: async ev => {
+      if (failPost) throw new Error('hub transient error');
+      events.push(ev);
+      return { event: events.length };
+    },
+    resolveCard: async (id, reason) => {
+      resolves.push({ id, reason });
+      const idx = hubCards.findIndex(c => c.id === id);
+      if (idx >= 0) hubCards.splice(idx, 1);
+    },
+    onError: () => {},
+  });
+
+  const notes = [];
+  const notifier = new CardNotifier({
+    routing,
+    fetchState: async () => ({ cards: hubCards }),
+    notify: item => notes.push(item),
+  });
+  await notifier.poll(); // seed
+
+  // 1) 单选非门禁卡 + 缺收益代价双选非门禁卡（含一次投递失败处于退避期）：100% 拦截，notifier 零误推
+  hubCards.push(
+    {
+      id: 9101,
+      state: 'open',
+      title: '是否继续整理周报草稿？',
+      text: '如果不决定将停在草稿态。',
+      options: ['继续整理'],
+      project: '/w/demo',
+      createdAt: '2026-12-17T02:00:00Z',
+    },
+    {
+      id: 9102,
+      state: 'open',
+      title: '选择哪种排版顺序？',
+      text: '如果不决定将按默认顺序。',
+      options: ['顺序甲', '顺序乙'],
+      project: '/w/demo',
+      createdAt: '2026-12-17T02:01:00Z',
+    },
+  );
+  failPost = true; // 模拟 Hub 瞬时失败进入退避期，卡片仍留在 hubCards open
+  await notifier.poll();
+  assert.equal(notes.length, 0, '即使退回投递失败处于退避期，非门禁劣质卡也绝不能推通知打扰主人');
+
+  failPost = false;
+  clock += 11 * 60 * 1000;
+  await notifier.poll();
+  assert.equal(notes.length, 0);
+  assert.equal(resolves.length, 2, '退避结束后两张非门禁劣质卡均自动退回结案');
+
+  // 2) 必经人工门禁卡（财务/凭据）未过质量门：前 2 次自动退回重写（附【人工门禁卡质量退回重写】且零推送），第 3 次仍不合格强制放行并带 [系统兜底呈报] 推送主人
+  for (const [idx, rev] of [[1, 1], [2, 2], [3, 3]]) {
+    hubCards.push({
+      id: 9200 + idx,
+      originId: 'gate-fin-9200',
+      revision: rev,
+      state: 'open',
+      title: '是否支付云服务器续费账单？',
+      text: '需要确认费用预算',
+      options: ['确认支付'], // 单选无收益代价
+      project: '/w/demo',
+      createdAt: `2026-12-17T03:0${idx}:00Z`,
+    });
+    await notifier.poll();
+    if (idx <= 2) {
+      assert.equal(notes.length, 0, `门禁卡第 ${idx} 次质量退回重写期间不得向主人推送半成品卡`);
+      const lastEv = events.at(-1);
+      assert.match(lastEv.detail, /人工门禁卡质量退回重写/);
+    } else {
+      assert.equal(notes.length, 1, '门禁卡满 2 次改写仍不合格后必须兜底呈交主人，绝不吞卡');
+      assert.match(`${notes[0].title}\n${notes[0].body}\n${notes[0].longBody}`, /系统兜底呈报/);
+    }
+  }
+});

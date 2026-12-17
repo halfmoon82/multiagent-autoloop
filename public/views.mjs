@@ -4,6 +4,80 @@ import { billingText, splitRunSections, projectForRun, projectForCard, projectAc
 import { buildSerialView, progressOverview } from './progress-view.mjs';
 import { copyReplyText, splitCopyBlocks, splitPassphrases } from '../mobile/src/features/passphrase/index.mjs';
 export function el(tag, className, text) { const node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node; }
+let inlinePromptSeq = 0;
+export function openInlinePrompt(hostEl, {
+  kind = 'input',
+  label = '请输入说明',
+  placeholder = '',
+  defaultValue = '',
+  allowEmpty = true,
+  confirmText = '确认',
+  cancelText = '取消',
+} = {}) {
+  if (!hostEl) return Promise.resolve(null);
+  const existing = hostEl.querySelector?.('[data-inline-prompt]');
+  if (existing && typeof existing._cancelInlinePrompt === 'function') existing._cancelInlinePrompt();
+  else if (existing?.remove) existing.remove();
+  return new Promise(resolve => {
+    let settled = false;
+    const sheet = el('div', 'inline-sheet');
+    const kindText = String(kind || 'input');
+    sheet.dataset.inlinePrompt = kindText;
+    sheet.setAttribute?.('data-inline-prompt', kindText);
+    const inputId = `inline-prompt-${++inlinePromptSeq}`;
+    const labelEl = el('label', 'inline-sheet-label');
+    labelEl.htmlFor = inputId;
+    labelEl.setAttribute?.('for', inputId);
+    labelEl.append(el('strong', '', String(label ?? '')));
+    const input = el('input', 'inline-sheet-input');
+    input.type = 'text';
+    input.id = inputId;
+    input.name = 'inline-prompt';
+    input.placeholder = String(placeholder ?? '');
+    input.value = String(defaultValue ?? '');
+    const hint = el('div', 'inline-sheet-hint');
+    hint.hidden = true;
+    const actions = el('div', 'inline-sheet-actions');
+    const cancelBtn = el('button', 'button secondary', String(cancelText || '取消'));
+    cancelBtn.type = 'button';
+    cancelBtn.dataset.inlineAction = 'cancel';
+    cancelBtn.setAttribute?.('data-inline-action', 'cancel');
+    const confirmBtn = el('button', 'button primary', String(confirmText || '确认'));
+    confirmBtn.type = 'button';
+    confirmBtn.dataset.inlineAction = 'confirm';
+    confirmBtn.setAttribute?.('data-inline-action', 'confirm');
+    actions.append(cancelBtn, confirmBtn);
+    sheet.append(labelEl, input, hint, actions);
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      sheet.remove?.();
+      resolve(value);
+    };
+    const cancel = () => finish(null);
+    const submit = () => {
+      const trimmed = String(input.value ?? '').trim();
+      if (!allowEmpty && !trimmed) {
+        hint.textContent = '请先填写内容后再提交';
+        hint.hidden = false;
+        input.focus?.();
+        return;
+      }
+      finish(trimmed);
+    };
+    sheet._cancelInlinePrompt = cancel;
+    cancelBtn.addEventListener('click', event => { event?.preventDefault?.(); event?.stopPropagation?.(); cancel(); });
+    confirmBtn.addEventListener('click', event => { event?.preventDefault?.(); event?.stopPropagation?.(); submit(); });
+    input.addEventListener('keydown', event => {
+      if (event.isComposing) return;
+      if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); submit(); }
+      else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cancel(); }
+    });
+    hostEl.append(sheet);
+    input.focus?.();
+    if (defaultValue) input.select?.();
+  });
+}
 function empty(container, text) { container.replaceChildren(el('div', 'empty', text)); }
 function badge(text, kind = '') { return el('span', `status ${kind}`, text); }
 const projectText = project => `项目 · ${project}`;
@@ -913,7 +987,7 @@ export function formatCardAnswer(card) {
 
 const CONTROL_RULE_NAMES = new Set(['调度会话执行', '调度动作执行']);
 export function safeProjectForCard(card, rules = []) {
-  const direct = String(card?.project || card?.cwd || '').trim();
+  const direct = String(card?.projectLabel || card?.project || card?.cwd || '').trim();
   if (direct) return direct;
   if (card?.rule && CONTROL_RULE_NAMES.has(String(card.rule).trim())) return '未识别';
   const rule = rules.find(item => item?.name === card?.rule);

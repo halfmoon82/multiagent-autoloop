@@ -2,7 +2,7 @@ import { openRuleForm } from './rule-form.mjs';
 import { renderProjectCreatePreview, renderProjectManageBody, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, formatCardAnswer, safeProjectForCard, designConfirmSessions, renderSourceAuditProgress, renderWorkSections, renderSessionItems, sessionItemStatus, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
-import { el, renderDecisionCards, SESSION_ATTACHMENT_ACCEPT } from './views.mjs';
+import { el, openInlinePrompt, renderDecisionCards, SESSION_ATTACHMENT_ACCEPT } from './views.mjs';
 import { initDag } from './dag-app.mjs';
 import { initAdmin } from './admin-platform-models.mjs';
 import { initDevices } from './device.mjs';
@@ -539,6 +539,12 @@ function replaceKeyedPreserving(containerId, freshNodes, keyAttr, skipKey) {
     const card = pressedTarget.closest?.(`[data-${keyAttr}]`);
     if (card && card.dataset[keyAttr] !== skipKey && freshNodes.some(node => node.dataset?.[keyAttr] === card.dataset[keyAttr])) pinned = card;
   }
+  // 页内展开输入条（[data-inline-prompt]）存在时同样钉住所在卡片，避免 2s 轮询在输入或失焦期间拆除展开条
+  if (!pinned) {
+    const inlinePrompt = list.querySelector?.('[data-inline-prompt]');
+    const card = inlinePrompt?.closest?.(`[data-${keyAttr}]`);
+    if (card && card.dataset[keyAttr] !== skipKey && freshNodes.some(node => node.dataset?.[keyAttr] === card.dataset[keyAttr])) pinned = card;
+  }
   if (!pinned) { list.replaceChildren(...freshNodes); return; }
   const pinnedKey = pinned.dataset[keyAttr];
   const ordered = freshNodes.map(node => node.dataset?.[keyAttr] === pinnedKey ? pinned : node);
@@ -1057,7 +1063,20 @@ document.addEventListener('click', async event => {
     if (action === 'design-confirm' || action === 'design-revise') {
       const [sessionId, digest] = id.split('|');
       let note = '';
-      if (action === 'design-revise') { note = (prompt('请输入修改意见（回到设计会话，旧确认作废）') || '').trim(); if (!note) return; }
+      if (action === 'design-revise') {
+        button.disabled = false;
+        const host = button.closest('.design-confirm-card, .decision-card, .session-card, article') || button.parentElement;
+        const inputNote = await openInlinePrompt(host, {
+          kind: 'design-revise',
+          label: '修改意见（提交后发回设计会话，旧确认作废）',
+          placeholder: '请写明需要调整的页面或交互细节…',
+          allowEmpty: false,
+          confirmText: '发送修改意见',
+        });
+        if (!inputNote) return;
+        note = inputNote;
+        button.disabled = true;
+      }
       const result = await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/design-confirm`, { method: 'POST', body: JSON.stringify({ action: action === 'design-confirm' ? 'confirm' : 'revise', digest, note }) });
       showNotice(action === 'design-confirm' ? '已确认设计稿。' : result.notified === false ? '已记录修改意见，但设计会话暂时没收到，请在会话里再说一遍。' : '已把修改意见发给设计会话，旧确认已作废。'); await refresh(); return;
     }
@@ -1361,8 +1380,25 @@ document.addEventListener('click', async event => {
     }
     let body = {};
     if (['pause', 'resolve'].includes(action)) {
-      const reason = prompt(action === 'pause' ? '暂停原因（可留空）' : '结案说明');
+      button.disabled = false;
+      const host = button.closest('.decision-card, .rule-card, article, .list-row') || button.parentElement;
+      const reason = await openInlinePrompt(host, action === 'pause'
+        ? {
+          kind: 'pause',
+          label: '暂停原因（可留空）',
+          placeholder: '例如：维护窗口期间暂停 30 分钟',
+          allowEmpty: true,
+          confirmText: '确认暂停',
+        }
+        : {
+          kind: 'resolve',
+          label: '结案说明（可留空）',
+          placeholder: '例如：已在现场手动处理完成，无需继续跟进',
+          allowEmpty: true,
+          confirmText: '确认结案',
+        });
       if (reason === null) return;
+      button.disabled = true;
       body = { reason };
     }
     await perform(action, id, body);

@@ -4,7 +4,7 @@ import {
   HUMAN_GATES, DEFAULT_RULES, extractFeatures, routeCard, routeCardAsync, applyRoute,
 } from '../src/card-router.mjs';
 
-const card = (title, text = '', extra = {}) => ({ id: 1, state: 'open', title, text, options: ['是', '否'], project: '/demo', ...extra });
+const card = (title, text = '', extra = {}) => ({ id: 1, state: 'open', title, text, project: '/demo', ...extra });
 const ctx = (extra = {}) => ({ rules: DEFAULT_RULES, ruleVersion: 'v1', mode: 'active', ...extra });
 
 test('六类人工门禁各自命中即 human，且永不自动路由', () => {
@@ -58,7 +58,13 @@ test('无依据、低置信、规则冲突一律 unknown', () => {
 });
 
 test('产品决策卡只含“修复”一词不自动路由（2026-11-24 事故回归）', () => {
-  const c = card('NoMoTo 修复批：先补界面验收材料，还是暂停这批修复？', '这批修复共 13 个任务，计划已备好，不决定的话影响整体交付进度', { id: 153 });
+  const c = card('NoMoTo 修复批：先补界面验收材料，还是暂停这批修复？', '这批修复共 13 个任务，计划已备好，不决定的话影响整体交付进度', {
+    id: 153,
+    options: [
+      '先补界面验收材料（收益：一次验收闭环；代价：需投入半天整理）',
+      '暂停这批修复（收益：先释放人力；代价：交付顺延两天）',
+    ],
+  });
   const d = routeCard(c, ctx());
   assert.notEqual(d.route, 'scheduler');
   assert.equal(d.autoRoute, false);
@@ -97,4 +103,62 @@ test('applyRoute：shadow 与非 scheduler 零副作用，active scheduler 才�
   const r = await applyRoute(routeCard(c, ctx()), c, { delegate });
   assert.equal(r.applied, true);
   assert.deepEqual(calls, [1]);
+});
+
+test('严格优先级与防吞卡：非门禁单选/裸卡一律 qualityRejected->scheduler，门禁卡改写 <2 退回、>=2 强制放行 human 附系统兜底标识', async () => {
+  const router = await import('../src/card-router.mjs');
+  assert.equal(typeof router.shouldHideCardFromHumanTodo, 'function', 'card-router 必须导出 shouldHideCardFromHumanTodo');
+
+  // 1) 非门禁单选项卡与缺收益代价裸卡 → scheduler + autoRoute + qualityRejected
+  const singleNonGate = {
+    id: 701,
+    state: 'open',
+    title: '接下来是否继续处理导出任务？',
+    text: '如果不决定将停留在当前阶段。',
+    options: ['继续处理（收益：今天收尾；代价：占 1 小时）'],
+    project: '/demo',
+  };
+  const dSingle = routeCard(singleNonGate, ctx());
+  assert.equal(dSingle.route, 'scheduler');
+  assert.equal(dSingle.autoRoute, true);
+  assert.equal(dSingle.qualityRejected, true);
+  assert.equal(router.shouldHideCardFromHumanTodo(singleNonGate, { mode: 'active' }), true);
+
+  const bareTwoOpts = {
+    id: 702,
+    state: 'open',
+    title: '接下来采用哪种排期节奏？',
+    text: '如果不决定将顺延一天。',
+    options: ['方案甲', '方案乙'],
+    project: '/demo',
+  };
+  const dBare = routeCard(bareTwoOpts, ctx());
+  assert.equal(dBare.route, 'scheduler');
+  assert.equal(dBare.autoRoute, true);
+  assert.equal(dBare.qualityRejected, true);
+
+  // 2) 必经人工门禁卡未过质量门：改写次数 < 2 时退回重写；满 2 次或 forceHumanFallback 时强制放行 human 并附 [系统兜底呈报]
+  const badFinanceGate = {
+    id: 703,
+    originId: 'gate-703',
+    state: 'open',
+    title: '是否购买付费云套餐？',
+    text: '预算即将超支',
+    options: ['立即购买'],
+    project: '/demo',
+  };
+  const attempt1 = routeCard(badFinanceGate, ctx({ qualityRewriteCount: 0 }));
+  assert.equal(attempt1.route, 'scheduler');
+  assert.equal(attempt1.autoRoute, true);
+  assert.equal(attempt1.gateQualityRewrite, true);
+
+  const attempt3Fallback = routeCard(badFinanceGate, ctx({ qualityRewriteCount: 2 }));
+  assert.equal(attempt3Fallback.route, 'human');
+  assert.equal(attempt3Fallback.autoRoute, false);
+  assert.equal(attempt3Fallback.fallbackPresented, true);
+  assert.match(attempt3Fallback.fallbackTag, /\[系统兜底呈报/);
+  assert.equal(router.shouldHideCardFromHumanTodo(
+    { ...badFinanceGate, fallbackPresented: true },
+    { mode: 'active' },
+  ), false, '兜底呈报的人工门禁卡绝不能被隐藏吞掉');
 });

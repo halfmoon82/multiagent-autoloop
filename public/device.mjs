@@ -1,7 +1,8 @@
 // 网页设备授权管理后台：一次性二维码、设备列表、解除授权与审计。
 // 所有文本走 textContent，不拼接不可信 HTML；令牌只在生成时展示一次，不写入页面持久化结构。
 // 绑定只由设备端提交：网页生成真实二维码并等待设备扫码，绝不代替设备点击绑定而丢弃设备凭证。
-import { el } from './views.mjs';
+import { el, openInlinePrompt } from './views.mjs';
+import { hasLiveInteraction } from './dom-stable.mjs';
 import { encodeQr } from './qr.mjs';
 
 const ACTION_LABEL = {
@@ -63,6 +64,7 @@ export function initDevices({ api, notify, showView }) {
 
   function renderDevices() {
     const host = $('device-list');
+    if (hasLiveInteraction(host)) return;
     host.replaceChildren();
     $('device-count-label').textContent = `共 ${s.devices.length} 台`;
     const badge = $('device-count');
@@ -84,7 +86,7 @@ export function initDevices({ api, notify, showView }) {
       if (authorized) {
         const rename = el('button', 'text-button', '重命名');
         rename.type = 'button';
-        rename.addEventListener('click', () => onRename(device));
+        rename.addEventListener('click', () => onRename(device, row));
         const revoke = el('button', 'button danger', '解除授权');
         revoke.type = 'button';
         revoke.addEventListener('click', () => onRevoke(device));
@@ -136,8 +138,14 @@ export function initDevices({ api, notify, showView }) {
     finally { s.busy = false; }
   }
 
-  async function onRename(device) {
-    const name = window.prompt('输入新的设备名称', device.name);
+  async function onRename(device, rowEl) {
+    const name = await openInlinePrompt(rowEl || $('device-list'), {
+      kind: 'device-rename',
+      label: '输入新的设备名称',
+      defaultValue: device.name || '',
+      allowEmpty: false,
+      confirmText: '保存名称',
+    });
     if (!name) return;
     await act(() => api(`/api/devices/${encodeURIComponent(device.id)}/rename`, { method: 'POST', body: JSON.stringify({ name }) }), '设备已重命名。');
   }
