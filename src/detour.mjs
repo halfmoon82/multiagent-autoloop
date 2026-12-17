@@ -360,12 +360,15 @@ export function markProbeResult(config, id, ok, now = new Date(), { output = '' 
       detour.history.push({ at: now.toISOString(), event: 'probe-ok' });
       return applyRevert(config, detour, now, '核实恢复');
     }
+    // 每次失败都重新决定排期：只有读到「还在将来」的恢复时间才排到那一刻，
+    // 否则清掉旧排期退回冷却——否则上一轮读到的时间过期后，会把冷却整段跳过、按巡检节奏每次都探。
     const reset = parseQuotaReset(output, now);
-    if (reset) {
+    if (reset && reset.getTime() > now.getTime()) {
       detour.nextProbeAt = new Date(reset.getTime() + PROBE_AFTER_RESET_MS).toISOString();
       detour.history.push({ at: now.toISOString(), event: 'probe-fail', note: `额度提示恢复时间 ${reset.toISOString()}，下次核实在 ${detour.nextProbeAt}` });
     } else {
-      detour.history.push({ at: now.toISOString(), event: 'probe-fail' });
+      delete detour.nextProbeAt;
+      detour.history.push({ at: now.toISOString(), event: 'probe-fail', ...(reset ? { note: `额度提示的恢复时间 ${reset.toISOString()} 已过期，退回冷却` } : {}) });
     }
     writeDetours(config, detours);
     return { record: detour, reverted: [], skipped: [] };
