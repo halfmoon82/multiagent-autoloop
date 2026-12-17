@@ -271,21 +271,24 @@ try {
       error: '控制台响应超时，体检可能已在后台开始，请在列表里查看', code: 'SOURCE_AUDIT_START_UNCERTAIN',
     }) });
   }, { times: 1 });
-  const refreshedAfterTimeout = page.waitForResponse(
-    response => response.url().endsWith('/api/source-audits') && response.request().method() === 'GET',
-    { timeout: 15_000 },
-  );
   await page.locator('#source-audit-submit').click();
-  await refreshedAfterTimeout;
   await page.waitForFunction(
     () => (document.getElementById('source-audit-error')?.textContent || '').includes('体检可能已在后台开始'),
     undefined,
     { timeout: 15_000 },
   );
-  await page.evaluate(() => { window.__pauseAuditPolling = false; });
   assert.match(await page.evaluate(() => document.getElementById('source-audit-error')?.textContent || ''), /体检可能已在后台开始/);
   await page.locator('.js-close-source-audit').first().click();
   await page.waitForFunction(() => !document.getElementById('source-audit-dialog')?.open, undefined, { timeout: 15_000 });
+  // 出错后的自动刷新可能被在途轮询合并掉；弹窗关掉后用手动刷新强制拉一次列表，
+  // 才能确定地校验「响应不确定时列表仍能刷到在途体检」。
+  const refreshedAfterTimeout = page.waitForResponse(
+    response => response.url().endsWith('/api/source-audits') && response.request().method() === 'GET',
+    { timeout: 15_000 },
+  );
+  await page.locator('#refresh').click();
+  await refreshedAfterTimeout;
+  await page.evaluate(() => { window.__pauseAuditPolling = false; });
 
   // 在途体检进度直显于「项目任务进度」
   await page.locator('#source-audit-progress .source-audit-card[data-audit-status="active"]').waitFor();
@@ -562,8 +565,19 @@ try {
 
   // 移动端总览「项目任务进度」右上角源码优化体检入口与弹窗
   await mobilePage.locator('[data-core-section="projects"] [data-action="open-source-audit"]').waitFor();
-  await mobilePage.locator('[data-core-section="projects"] [data-action="open-source-audit"]').click();
-  await mobilePage.locator('[data-audit-sheet]').waitFor();
+  // 体检表只在打开那一刻取一次项目快照：移动端首轮数据还没到时，项目下拉为空、启动按钮按设计禁用，
+  // 等多久都不会自己变（关掉重开才会用新快照重建）。真信号是下拉里出现项目选项——为空就关掉重开。
+  for (let attempt = 0; ; attempt += 1) {
+    await mobilePage.locator('[data-core-section="projects"] [data-action="open-source-audit"]').click();
+    await mobilePage.locator('[data-audit-sheet]').waitFor();
+    const ready = await mobilePage
+      .waitForFunction(() => document.querySelectorAll('[data-audit-project] option').length > 0, undefined, { timeout: 1_500 })
+      .then(() => true, () => false);
+    if (ready) break;
+    if (attempt >= 19) throw new Error('移动端体检表打开 20 次仍拿不到项目列表');
+    await mobilePage.locator('[data-audit-sheet] button').filter({ hasText: '取消' }).click();
+    await mobilePage.waitForTimeout(300);
+  }
   await mobilePage.waitForFunction(() => !document.querySelector('[data-action="start-source-audit"]')?.disabled);
   await mobilePage.locator('[data-action="start-source-audit"]').click();
   await mobilePage.locator('[data-core-section="projects"] .source-audit-card[data-audit-status="active"]').waitFor();
