@@ -336,13 +336,22 @@ export function computeDesignPlanDigest(session, env = {}) {
   return { hasPlan, digest };
 }
 
+function isConsoleOrchestrationUserMessage(msg) {
+  if (!msg || msg.system === true) return true;
+  const trimmed = String(msg.text ?? '').trim();
+  if (!trimmed) return true;
+  if (trimmed.includes('【跨平台优化编排结论】') && /(?:^|\n)opt-chain:opt-[a-f0-9]{24}(?:\n|$)/.test(trimmed)) return true;
+  return /^【(?:跨平台优化编排结论|版本归档提示：|控制台】|会话收口自检】|决策卡已选定】|决策卡退回重写】)/.test(trimmed);
+}
+
 export function collectDesignWishSource(session) {
   const rawUserMessages = (Array.isArray(session?.messages) ? session.messages : [])
-    .filter(msg => msg?.role === 'user')
+    .filter(msg => msg?.role === 'user' && !isConsoleOrchestrationUserMessage(msg))
     .map(msg => String(msg.text || '').trim())
     .filter(Boolean);
-  const promptFallback = !rawUserMessages.length && typeof session?.prompt === 'string' && session.prompt.trim()
-    ? [session.prompt.trim()]
+  const promptText = typeof session?.prompt === 'string' ? session.prompt.trim() : '';
+  const promptFallback = !rawUserMessages.length && promptText && !isConsoleOrchestrationUserMessage({ text: promptText })
+    ? [promptText]
     : [];
   const userMessages = rawUserMessages.length ? rawUserMessages : promptFallback;
   const effectiveChars = [...userMessages.join('').replace(/\s+/g, '')].length;

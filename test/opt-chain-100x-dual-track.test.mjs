@@ -748,3 +748,264 @@ test('3) source-audit leap-only filter (minor silent archive 0 card), validateCa
   assert.equal(tamperRes.status, 409);
   assert.deepEqual(sweeper.list().find(c => c.id === leapAuditId).approvedFindingIds, ['leap-backend-index']);
 });
+
+test('4) rework regressions: plan phase with designConfirm generates Track B cards (P1) & console challenge report keeps early-wish done digest stable (P2)', async t => {
+  const root = fixture(t);
+  const planRepo = path.join(root, 'plan-confirm-repo');
+  initGitRepo(planRepo);
+  mkdirSync(path.join(planRepo, 'docs', 'dag-plans'), { recursive: true });
+  mkdirSync(path.join(planRepo, 'docs', 'design', 'demo'), { recursive: true });
+  const previewFile = path.join(planRepo, 'docs', 'design', 'demo', 'preview.html');
+  writeFileSync(previewFile, '<!doctype html><title>Demo</title><h1>Surface v1</h1>\n');
+  writeFileSync(
+    path.join(planRepo, 'docs', 'design', 'demo', 'manifest.json'),
+    JSON.stringify({
+      designId: 'demo',
+      title: '演示设计稿',
+      surfaces: [{ id: 's1', referencePaths: ['docs/design/demo/preview.html'] }],
+      artifacts: [{ path: 'docs/design/demo/preview.html' }],
+    }),
+  );
+  writeFileSync(
+    path.join(planRepo, 'docs', 'dag-plans', 'demo-plan.json'),
+    JSON.stringify({
+      title: '演示方案',
+      design: { manifestPath: 'docs/design/demo/manifest.json' },
+    }),
+  );
+
+  const wishRepo = path.join(root, 'wish-stable-repo');
+  initGitRepo(wishRepo);
+
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: { codex: { name: 'Codex', use: 'codex' } },
+    rules: [
+      { name: 'r-plan', cwd: planRepo, to: 'codex', when: { cron: '0 0 * * *' }, prompt: 'demo' },
+      { name: 'r-wish', cwd: wishRepo, to: 'codex', when: { cron: '0 0 * * *' }, prompt: 'demo' },
+    ],
+  }));
+
+  const hub = await fakeHub((_req, res) => json(res, {
+    seq: 1, totals: { running: 0, queued: 0, retrying: 0, unknown: 0, doneToday: 0 },
+    spending: { today: { rounds: 0, tokens: 0, cost: 0, missingCost: 0 } },
+    cards: [], agents: [], channels: [], lines: [], runs: [], timers: [], hasMore: false,
+  }));
+  t.after(() => close(hub.server));
+
+  const manager = new SchedulingSessionManager({
+    cwd: planRepo,
+    archiveRoot: root,
+    projectRoots: [root],
+    adapterPath: '/fixed/acp.js',
+    spawnFn: () => fakeAcp({
+      permissions: [],
+      updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '收到补充说明，继续梳理痛点细节。' } }],
+    }).child,
+    hubScheduling: false,
+    reviewDispatch: false,
+    optChain: false,
+  });
+  t.after(() => manager.dispose());
+
+  const waitIdle = async id => {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const view = manager.list().find(s => s.id === id);
+      if (view && view.status === 'idle' && !view.busy) return view;
+      await new Promise(r => setTimeout(r, 25));
+    }
+    throw new Error(`session ${id} did not become idle in time`);
+  };
+
+  const events = [];
+  const runs = new Map();
+  const sweeper = createOptChainSweeper({
+    root,
+    readEnvironment: async () => ({ platforms: PLATFORMS, settings: {}, detours: [] }),
+    snapshot: async () => 'clean-baseline',
+    postEvent: async ev => { events.push(ev); return { event: events.length }; },
+    readEvent: async id => ({ runs: runs.get(id) || [] }),
+    wake: async (id, text) => { await manager.send(id, text); },
+  });
+
+  const server = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'owner-secret',
+    root,
+    rulesFile,
+    projectRoots: [root],
+    optChainSweeper: sweeper,
+    optEnvironment: () => ({ platforms: PLATFORMS, settings: {}, detours: [] }),
+  }, manager);
+  const baseUrl = await listen(server);
+  t.after(() => close(server));
+
+  const finishThreeLegs = async dualTrack => {
+    const summaries = [
+      '第 1 棒 100 倍极值许愿探索',
+      'OPT-VERDICT: CONVERGED\n第 2 棒独立回读原始源码验真完成',
+      `第 3 棒双轨拆解复核完成\n\`\`\`opt-challenge-dual-track\n${JSON.stringify(dualTrack)}\n\`\`\``,
+    ];
+    for (const summary of summaries) {
+      const ev = events.at(-1);
+      const det = JSON.parse(ev.detail);
+      writeFileSync(
+        path.join(root, 'opt-chains', `${optKey(ev.id)}.result.json`),
+        JSON.stringify({ eventId: ev.id, platform: det.platform, model: det.model, summary }),
+      );
+      runs.set(events.length, [{ run: events.length, state: 'done', summary: summary.split('\n')[0] }]);
+      await sweeper.sweep();
+    }
+  };
+
+  // --- P1: Plan phase session with designConfirm + PRD message ---
+  const planSess = await manager.start({
+    kind: 'design',
+    project: planRepo,
+    prompt: '我们要把跨端审批体验升级到一键看懂收益代价并支持多设备状态同步。',
+  });
+  await waitIdle(planSess.id);
+  manager.sessions.get(planSess.id).messages.push({
+    role: 'agent',
+    text: '# PRD：跨端审批升级\n\n## 目标\n三端同口径展示收益与代价。\n\n## 成功标准\n1. 卡片完整展示。\n\n```product-spec\n{"title":"跨端审批升级"}\n```',
+  });
+
+  const beforePlanList = await (await fetch(`${baseUrl}/api/scheduling-sessions?id=${encodeURIComponent(planSess.id)}`)).json();
+  const annotatedPlanSess = beforePlanList[0];
+  assert.ok(annotatedPlanSess?.designConfirm?.digest, 'server must annotate designConfirm for planRepo');
+  assert.equal(annotatedPlanSess.designChallenge.ready, true);
+  assert.equal(annotatedPlanSess.designChallenge.phase, 'plan');
+  const planBoundDigest = annotatedPlanSess.designChallenge.digest;
+
+  const triggerPlanRes = await fetch(`${baseUrl}/api/scheduling-sessions/${encodeURIComponent(planSess.id)}/design-challenge`, {
+    method: 'POST',
+    headers: WEB_HEADERS,
+    body: JSON.stringify({ digest: planBoundDigest }),
+  });
+  assert.equal(triggerPlanRes.status, 201);
+
+  await finishThreeLegs({
+    engineeringFixes: [{ id: 'eng-p1', title: '补齐离线重试幂等锁', detail: '静默吸收', evidenceRef: 'src/cache.mjs:1' }],
+    boldProposals: [{
+      id: 'd-100x-plan-confirm-card',
+      verifiedBySource: true,
+      evidenceRef: 'src/cache.mjs:1',
+      question: '是否支持跨设备审批结果零刷新实时同步收起卡片？',
+      impact: '决定多设备同时打开待办页时的收卡体验；若不决定则维持轮询刷新后收起。',
+      options: [
+        {
+          label: '开启跨设备审批实时同步收卡',
+          benefit: '手机点完批准后电脑端卡片秒级自动收起，避免双端重复点击',
+          cost: '增加约半天状态版本号对比与回归测试时间',
+        },
+        {
+          label: '维持现有定时轮询刷新收卡',
+          benefit: '改动最小，不增加多端联动状态逻辑',
+          cost: '另一台设备在轮询间隔内仍可能看到旧卡片',
+        },
+      ],
+      recommendation: '开启跨设备审批实时同步收卡',
+      recommendationReason: '已回读现有轮询缓存失效机制确认可直接复用写后广播失效，性价比极高。',
+    }],
+  });
+  await waitIdle(planSess.id);
+
+  const afterPlanList = await (await fetch(`${baseUrl}/api/scheduling-sessions?id=${encodeURIComponent(planSess.id)}`)).json();
+  const afterPlanSess = afterPlanList[0];
+  assert.equal(
+    afterPlanSess.decisions.length,
+    1,
+    'P1 regression: plan-phase challenge with designConfirm must NOT be misclassified as stale and must generate Track B card',
+  );
+  assert.equal(afterPlanSess.decisions[0].id, 'd-100x-plan-confirm-card');
+  assert.equal(manager.sessions.get(planSess.id).staleChallengeReceipts?.length || 0, 0);
+
+  // Verify real designConfirm change AFTER challenge launch STILL marks an old-digest receipt as stale
+  writeFileSync(previewFile, '<!doctype html><title>Demo</title><h1>Surface v2 changed</h1>\n');
+  await fetch(`${baseUrl}/api/scheduling-sessions?id=${encodeURIComponent(planSess.id)}`);
+  const oldDesignChainId = 'opt-aaaa1111bbbb2222cccc3333';
+  writeFileSync(
+    path.join(root, 'opt-chains', `${optKey(oldDesignChainId)}.result.json`),
+    JSON.stringify({
+      chainId: oldDesignChainId,
+      digest: planBoundDigest,
+      boldProposals: [{
+        id: 'd-100x-old-design-stale',
+        verifiedBySource: true,
+        evidenceRef: 'src/cache.mjs:1',
+        question: '旧版设计稿的迟到建议是否还要展示？',
+        impact: '旧版设计稿已修改。',
+        options: [
+          { label: '采纳旧版建议', benefit: '保留旧设计思路', cost: '与新版设计稿冲突' },
+          { label: '归档旧版建议', benefit: '保持新版设计稿一致', cost: '需在新版重跑挑战' },
+        ],
+        recommendation: '归档旧版建议',
+        recommendationReason: '设计稿已更新。',
+      }],
+    }),
+  );
+  await manager.send(
+    planSess.id,
+    `【跨平台优化编排结论】· 设计方案挑战\nopt-chain:${oldDesignChainId}\nbound-digest:${planBoundDigest}\n状态：完成只读核验`,
+  );
+  await waitIdle(planSess.id);
+  assert.equal(
+    manager.list().find(s => s.id === planSess.id).decisions.some(d => d.id === 'd-100x-old-design-stale'),
+    false,
+    'when designConfirm digest genuinely changed, late receipt for old digest must still be archived as stale',
+  );
+
+  // --- P2: Early-wish challenge wake report & console messages must NOT mutate wishDigest or flip done -> ready:true ---
+  const wishSess = await manager.start({
+    kind: 'design',
+    project: wishRepo,
+    prompt: '每次在家里换设备看进度都要重新翻找半天，希望能一打开就看到正在跑的关键任务和卡住原因。',
+  });
+  await waitIdle(wishSess.id);
+
+  const beforeWishList = await (await fetch(`${baseUrl}/api/scheduling-sessions?id=${encodeURIComponent(wishSess.id)}`)).json();
+  const wishInitial = beforeWishList[0].designChallenge;
+  assert.equal(wishInitial.ready, true);
+  assert.equal(wishInitial.phase, 'early-wish');
+  const wishBoundDigest = wishInitial.wishDigest;
+
+  const triggerWishRes = await fetch(`${baseUrl}/api/scheduling-sessions/${encodeURIComponent(wishSess.id)}/design-challenge`, {
+    method: 'POST',
+    headers: WEB_HEADERS,
+    body: JSON.stringify({ digest: wishBoundDigest }),
+  });
+  assert.equal(triggerWishRes.status, 201);
+
+  await finishThreeLegs({
+    engineeringFixes: [{ id: 'eng-p2', title: '轮询重连时保留当前选中过滤条件', detail: '轨 A 静默吸收', evidenceRef: 'src/cache.mjs:1' }],
+    boldProposals: [],
+  });
+  await waitIdle(wishSess.id);
+
+  // Inject console closeout / archive-notice messages as role='user' to ensure all console messages are excluded from wishDigest
+  await manager.send(wishSess.id, '【会话收口自检】本会话刚结束一轮，请核查是否有未收口事项。');
+  await waitIdle(wishSess.id);
+
+  const afterWishList = await (await fetch(`${baseUrl}/api/scheduling-sessions?id=${encodeURIComponent(wishSess.id)}`)).json();
+  const afterWishChallenge = afterWishList[0].designChallenge;
+  assert.equal(afterWishChallenge.wishDigest, wishBoundDigest, 'P2 regression: wishDigest must ignore challenge report and console messages');
+  assert.equal(afterWishChallenge.status, 'done', 'P2 regression: readiness must stay done after challenge report enters transcript');
+  assert.equal(afterWishChallenge.ready, false);
+
+  const duplicateTriggerRes = await fetch(`${baseUrl}/api/scheduling-sessions/${encodeURIComponent(wishSess.id)}/design-challenge`, {
+    method: 'POST',
+    headers: WEB_HEADERS,
+    body: JSON.stringify({ digest: afterWishChallenge.digest }),
+  });
+  assert.equal(duplicateTriggerRes.status, 409, 'completed early-wish challenge must reject immediate repeat trigger');
+
+  // Once user genuinely adds a new requirement message, wishDigest updates and readiness turns green again
+  await manager.send(wishSess.id, '另外如果某个任务卡住超过十分钟，希望在顶部用醒目一句话直接告诉我卡在哪一步。');
+  await waitIdle(wishSess.id);
+  const afterNewWish = (await (await fetch(`${baseUrl}/api/scheduling-sessions?id=${encodeURIComponent(wishSess.id)}`)).json())[0].designChallenge;
+  assert.notEqual(afterNewWish.wishDigest, wishBoundDigest);
+  assert.equal(afterNewWish.ready, true);
+  assert.equal(afterNewWish.status, 'ready');
+});

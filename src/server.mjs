@@ -1225,7 +1225,9 @@ async function mobileDesignChallenge(config, req, res, url, device) {
   checkMobilePostHeaders(req);
   const body = await readJson(req);
   const id = decodeURIComponent(url.pathname.match(MOBILE_DESIGN_CHALLENGE)[1]);
-  const expectedDigest = typeof body?.digest === 'string' && body.digest.trim() ? body.digest.trim() : null;
+  const expectedDigest = typeof body?.digest === 'string' && body.digest.trim()
+    ? body.digest.trim()
+    : (typeof body?.wishDigest === 'string' && body.wishDigest.trim() ? body.wishDigest.trim() : null);
   const fields = { sessionId: id, sourceDeviceId: device?.id };
   const audit = result => { try { config.deviceAuth?.recordDeviceEvent?.(req.headers['x-device-token'], 'session.design.challenge', fields, result); } catch { /* 审计失败不影响结果 */ } };
   let result;
@@ -2033,8 +2035,6 @@ async function handleApi(config, req, res, url) {
         const withChallenge = await annotateDesignChallenges(config, withConfirm);
         return annotateDesignDispatches(config, withChallenge)[0] || session;
       },
-      triggerDesignChallenge: (id, expectedDigest) => triggerDesignChallengeAction(config, id, { source: 'app', expectedDigest }),
-      decideSourceAudit: (id, body) => decideSourceAuditAction(config, id, body, { source: 'app' }),
     })) return true;
     // 推送 token 与通知偏好（Spec §3 冻结）：同一设备授权通道（x-device-token），只作用于调用设备自身。
     // POST/DELETE /api/mobile/push-token；GET/PUT /api/mobile/notify-prefs。
@@ -2320,7 +2320,9 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-confirm$/))) return jsonResponse(res, 200, await designConfirmAction(config, decodeURIComponent(match[1]), body, { source: 'web' }));
   // design-challenge-button 网页/Mac 点「启动设计挑战」：仅在系统判断为绿色就绪时启动只读挑战，绝不写代码或自动放行。
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-challenge$/))) {
-    const expectedDigest = typeof body?.digest === 'string' && body.digest.trim() ? body.digest.trim() : null;
+    const expectedDigest = typeof body?.digest === 'string' && body.digest.trim()
+      ? body.digest.trim()
+      : (typeof body?.wishDigest === 'string' && body.wishDigest.trim() ? body.wishDigest.trim() : null);
     return jsonResponse(res, 201, await triggerDesignChallengeAction(config, decodeURIComponent(match[1]), { source: 'web', expectedDigest }));
   }
   // project-source-audit 总览发起后台源码优化体检与「待我处理」确认卡发布/批准/归档。
@@ -2477,6 +2479,7 @@ const NULL_SESSIONS = {
 // 只在设计会话、非打断、整句是明确确认句式、且卡片待确认/已失效时记录；其余按普通消息发送。
 const SPOKEN_WRAPPED = Symbol.for('autoloop.designConfirm.spoken');
 function wrapSpokenConfirm(sessions, service) {
+  if (sessions && typeof sessions === 'object' && service && !sessions.designConfirm) sessions.designConfirm = service;
   if (!sessions || typeof sessions.send !== 'function' || typeof sessions.list !== 'function' || sessions[SPOKEN_WRAPPED]) return;
   const send = sessions.send.bind(sessions);
   sessions.send = async (id, text, options = {}) => {

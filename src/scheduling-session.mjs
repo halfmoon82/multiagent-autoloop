@@ -45,6 +45,7 @@ import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-v
 import { isCloseoutNudge, isCloseoutReport, isCloseoutReportComplete, ensureCloseoutMission } from './session-closeout.mjs';
 import { archivedTaskTitleText, diagnoseTaskTitleResult, initialTaskTitle, semanticTaskTitle, summarizeLightTaskTitle, taskTitleSource } from './session-title.mjs';
 import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, validateDecision, DecisionCardError } from './decision-card.mjs';
+import { createDesignConfirmService } from './design-confirm.mjs';
 import { loadEnabledAcpMcpServers } from './session-plugins.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -442,8 +443,9 @@ function defaultReviewDispatch(hubConfig) {
 export const PLAN_APPROVED_NOTIFY_TEXT = '【控制台】主人已在界面确认计划并放行落盘：现在可以写工作区，请按 AGENTS.md §10 立即落盘并登记 GitHub 事项；docs/dag-plans/<plan>.json 顶层必须带 "status": "confirmed"，多业务节点计划必须包含 integration-review（"integration_review": true, "files": []）。';
 
 export class SchedulingSessionManager {
-  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false, summarizeTitle = null, titleTimeoutMs = 8000, sessionPlugins = null, dagService = null, consoleDir = null, projectRoots = null, rulesFile = null, dagCreateWaitMs = undefined } = {}) {
+  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false, summarizeTitle = null, titleTimeoutMs = 8000, sessionPlugins = null, dagService = null, designConfirm = null, consoleDir = null, projectRoots = null, rulesFile = null, dagCreateWaitMs = undefined } = {}) {
     this.cwd = path.resolve(cwd);
+    this.designConfirm = designConfirm;
     // 本机 worker 容量：只用来把排队原因说准（同会话/同规则/容量满），不参与调度裁定；缺失时界面不编造数字。
     this.workerCapacity = Number.isSafeInteger(workerCapacity) && workerCapacity > 0 ? workerCapacity : null;
     this.writableDir = writableDir ? path.resolve(writableDir) : null;
@@ -1676,7 +1678,7 @@ export class SchedulingSessionManager {
         }
       }
       const effectiveBound = boundDigest || (typeof dualDisk?.digest === 'string' && dualDisk.digest.trim() ? dualDisk.digest.trim() : null);
-      const currentMaterial = extractDesignChallengeMaterial(toPublicSession(record));
+      const currentMaterial = extractDesignChallengeMaterial(this.#annotateChallengeSessionView(record));
       const currentDigest = currentMaterial.digest || null;
       const wrongSession = Boolean(dualDisk?.session && dualDisk.session !== record.id);
       const isStaleVersion = Boolean(
@@ -2211,6 +2213,21 @@ ${manifest}`;
     if (record.closed || record.status === 'error') return;
     if (record.status === 'idle') { this.#runTurn(record, text); return; }
     record.queue.unshift({ id: randomUUID(), text, at: this.now().toISOString(), system: true });
+  }
+
+  #annotateChallengeSessionView(record) {
+    const publicView = toPublicSession(record);
+    if ((record.kind || 'scheduling') !== 'design') return publicView;
+    const withExtras = {
+      ...publicView,
+      ...(record.specDigest && !publicView.specDigest ? { specDigest: record.specDigest } : {}),
+      ...(Array.isArray(record.artifacts) && !publicView.artifacts ? { artifacts: structuredClone(record.artifacts) } : {}),
+    };
+    if (withExtras.designConfirm) return withExtras;
+    const service = this.designConfirm || createDesignConfirmService({ root: this.runtimeRoot || null });
+    return service && typeof service.annotate === 'function'
+      ? (service.annotate([withExtras])[0] || withExtras)
+      : withExtras;
   }
 
   #saveDecisions(record) {
