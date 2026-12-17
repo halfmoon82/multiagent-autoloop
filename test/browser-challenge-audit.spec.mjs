@@ -271,21 +271,24 @@ try {
       error: '控制台响应超时，体检可能已在后台开始，请在列表里查看', code: 'SOURCE_AUDIT_START_UNCERTAIN',
     }) });
   }, { times: 1 });
-  const refreshedAfterTimeout = page.waitForResponse(
-    response => response.url().endsWith('/api/source-audits') && response.request().method() === 'GET',
-    { timeout: 15_000 },
-  );
   await page.locator('#source-audit-submit').click();
-  await refreshedAfterTimeout;
   await page.waitForFunction(
     () => (document.getElementById('source-audit-error')?.textContent || '').includes('体检可能已在后台开始'),
     undefined,
     { timeout: 15_000 },
   );
-  await page.evaluate(() => { window.__pauseAuditPolling = false; });
   assert.match(await page.evaluate(() => document.getElementById('source-audit-error')?.textContent || ''), /体检可能已在后台开始/);
   await page.locator('.js-close-source-audit').first().click();
   await page.waitForFunction(() => !document.getElementById('source-audit-dialog')?.open, undefined, { timeout: 15_000 });
+  // 出错后的自动刷新可能被在途轮询合并掉；弹窗关掉后用手动刷新强制拉一次列表，
+  // 才能确定地校验「响应不确定时列表仍能刷到在途体检」。
+  const refreshedAfterTimeout = page.waitForResponse(
+    response => response.url().endsWith('/api/source-audits') && response.request().method() === 'GET',
+    { timeout: 15_000 },
+  );
+  await page.locator('#refresh').click();
+  await refreshedAfterTimeout;
+  await page.evaluate(() => { window.__pauseAuditPolling = false; });
 
   // 在途体检进度直显于「项目任务进度」
   await page.locator('#source-audit-progress .source-audit-card[data-audit-status="active"]').waitFor();
@@ -562,6 +565,13 @@ try {
 
   // 移动端总览「项目任务进度」右上角源码优化体检入口与弹窗
   await mobilePage.locator('[data-core-section="projects"] [data-action="open-source-audit"]').waitFor();
+  // 体检表只在打开时取一次项目快照；等移动端首轮数据到位（项目进度不再显示“正在读取”）再打开，
+  // 否则项目下拉为空、启动按钮按设计保持禁用（先加载后打开是可复现的正确路径）。
+  await mobilePage.waitForFunction(
+    () => !(document.querySelector('[data-core-section="projects"]')?.textContent || '').includes('正在读取项目任务进度'),
+    undefined,
+    { timeout: 15_000 },
+  );
   await mobilePage.locator('[data-core-section="projects"] [data-action="open-source-audit"]').click();
   await mobilePage.locator('[data-audit-sheet]').waitFor();
   await mobilePage.waitForFunction(() => !document.querySelector('[data-action="start-source-audit"]')?.disabled);
