@@ -3,3 +3,4 @@ export * from './contract.mjs';
 export * from './voice.mjs';
 export * from './views.mjs';
 export * from './console-transcribe.mjs';
+export const isVoiceInputActive = input => input?.state === 'listening' || input?.state === 'transcribing';
