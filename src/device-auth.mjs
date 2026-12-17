@@ -442,8 +442,11 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
       const safeName = requireText(name, '设备名称', 80);
       const safePlatform = requireText(platform, '设备系统', 40);
       let resolvedToken = token;
+      let consumedVia = 'legacy-token';
       if (token.includes('://')) {
-        resolvedToken = parseBindPayload(token).token;
+        const parsed = parseBindPayload(token);
+        resolvedToken = parsed.token;
+        consumedVia = parsed.kind === 'official-vpn' ? 'backup' : 'uri';
       }
       const binding = data.bindings.find(item => item && item.tokenHash === sha256(resolvedToken));
       if (!binding) throw new DeviceAuthError(400, '绑定二维码无效', 'BINDING_INVALID');
@@ -460,7 +463,7 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
         safeName,
         safePlatform,
         source,
-        consumedVia: 'legacy-token',
+        consumedVia,
       });
       return { device, deviceToken };
     },

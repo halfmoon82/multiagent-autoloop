@@ -17,7 +17,7 @@ import { consoleIdForPeer, DeviceAuthError } from './device-auth.mjs';
 
 export const WIFI_PAIR_WINDOW_MS = 10 * 60 * 1000;
 const DISCOVER_PROBE_MAGIC = 'NOMOTO_WIFI_DISCOVER_V1';
-const MAX_CHALLENGES = 32;
+const MAX_CHALLENGES = 256;
 const MAX_BODY_BYTES = 16 * 1024;
 
 function normalizeIp(rawIp) {
@@ -248,7 +248,14 @@ export function createWifiPairManager({
   async function closeWindow() {
     const win = current;
     if (!win) return;
+    const srv = win.tcpListening ? win.tcpServer : null;
     stopListenersSync(win, { destroyConnections: true });
+    if (srv) {
+      await new Promise(resolve => {
+        try { srv.once('close', resolve); } catch { resolve(); }
+        setTimeout(resolve, 50).unref?.();
+      });
+    }
   }
 
   async function openWindow({
@@ -259,6 +266,7 @@ export function createWifiPairManager({
     hostPubKeyFp = null,
     lanOrigin = null,
     vpnRoute = null,
+    issueVpnTicket = null,
     tcpPort = 0,
     udpPort = 0,
     ttlMs = WIFI_PAIR_WINDOW_MS,
@@ -283,6 +291,7 @@ export function createWifiPairManager({
       hostPubKeyFp: hostPubKeyFp || null,
       lanOrigin: lanOrigin || null,
       vpnRoute: vpnRoute || null,
+      issueVpnTicket: typeof issueVpnTicket === 'function' ? issueVpnTicket : null,
       expiresAt,
       tcpServer: null,
       udpSocket: null,
@@ -450,6 +459,13 @@ export function createWifiPairManager({
             return;
           }
 
+          const vpnTicket = win.issueVpnTicket
+            ? win.issueVpnTicket({
+                deviceToken: bound.deviceToken,
+                deviceId: bound.device?.id || null,
+                deviceInstallId: clientRequest?.deviceInstallId || null,
+              })
+            : null;
           const responseEnvelope = encryptWifiEnvelope(
             serverKey,
             {
@@ -461,6 +477,7 @@ export function createWifiPairManager({
               hostPubKeyFp: win.hostPubKeyFp,
               lanOrigin: win.lanOrigin,
               vpnRoute: win.vpnRoute,
+              ...(vpnTicket ? { vpnTicket } : {}),
             },
             `res:${challengeId}`,
           );
@@ -478,6 +495,8 @@ export function createWifiPairManager({
     await new Promise((resolve, reject) => {
       tcpServer.once('error', reject);
       tcpServer.listen(tcpPort, bindHost, () => {
+        tcpServer.off('error', reject);
+        tcpServer.on('error', () => {});
         win.tcpServer = tcpServer;
         win.tcpPort = tcpServer.address().port;
         win.tcpListening = true;
@@ -487,34 +506,46 @@ export function createWifiPairManager({
 
     if (enableUdp) {
       const udpSocket = dgram.createSocket('udp4');
-      udpSocket.on('message', (msg, rinfo) => {
-        if (current !== win || !win.udpListening) return;
-        // 非同子网私网源 IP 直接静默丢弃，零响应包防公网扫描与反射放大
-        if (!checkPeerAllowed(rinfo.address)) return;
-        if (Date.parse(win.expiresAt) <= now().getTime()) {
-          stopListenersSync(win, { destroyConnections: true });
-          return;
-        }
-        const text = msg.toString('utf8').trim();
-        if (!text.startsWith(DISCOVER_PROBE_MAGIC)) return;
-        const reply = Buffer.from(JSON.stringify(mintChallenge()), 'utf8');
-        try {
-          udpSocket.send(reply, rinfo.port, rinfo.address);
-        } catch { /* ignore transient send error */ }
-      });
-      udpSocket.on('error', () => {
-        win.udpListening = false;
-      });
-      await new Promise((resolve, reject) => {
-        udpSocket.once('error', reject);
-        udpSocket.bind(udpPort, bindHost, () => {
-          try { udpSocket.setBroadcast(true); } catch { /* ignore on loopback */ }
-          win.udpSocket = udpSocket;
-          win.udpPort = udpSocket.address().port;
-          win.udpListening = true;
-          resolve();
+      try {
+        udpSocket.on('message', (msg, rinfo) => {
+          if (current !== win || !win.udpListening) return;
+          // 非同子网私网源 IP 直接静默丢弃，零响应包防公网扫描与反射放大
+          if (!checkPeerAllowed(rinfo.address)) return;
+          if (Date.parse(win.expiresAt) <= now().getTime()) {
+            stopListenersSync(win, { destroyConnections: true });
+            return;
+          }
+          const text = msg.toString('utf8').trim();
+          if (!text.startsWith(DISCOVER_PROBE_MAGIC)) return;
+          const reply = Buffer.from(JSON.stringify(mintChallenge()), 'utf8');
+          try {
+            udpSocket.send(reply, rinfo.port, rinfo.address);
+          } catch { /* ignore transient send error */ }
         });
-      });
+        await new Promise((resolve, reject) => {
+          udpSocket.once('error', reject);
+          udpSocket.bind(udpPort, bindHost, () => {
+            udpSocket.off('error', reject);
+            udpSocket.on('error', () => { win.udpListening = false; });
+            try { udpSocket.setBroadcast(true); } catch { /* ignore on loopback */ }
+            win.udpSocket = udpSocket;
+            win.udpPort = udpSocket.address().port;
+            win.udpListening = true;
+            resolve();
+          });
+        });
+      } catch (err) {
+        try { udpSocket.close(); } catch { /* ignore */ }
+        const srv = win.tcpListening ? win.tcpServer : null;
+        stopListenersSync(win, { destroyConnections: true, reason: 'open_failed' });
+        if (srv) {
+          await new Promise(resolve => {
+            try { srv.once('close', resolve); } catch { resolve(); }
+            setTimeout(resolve, 50).unref?.();
+          });
+        }
+        throw err;
+      }
     }
 
     win.timer = setTimeout(() => {

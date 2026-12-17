@@ -532,3 +532,70 @@ test('客户端长连接 /v1/tunnel/device upgrade 多路复用帧双向透传�
   assert.equal(allowedRes.body.path, '/api/mobile/session?probe=1');
   assert.equal(deniedRes.status, 403);
 });
+
+test('票据与 x-device-token 不一致时拒绝 401；空闲 /v1/tunnel/device 长连接在设备吊销时 1 秒内主动断开；单块 >4MB 载荷自动分片不炸毁隧道', async t => {
+  const host = makeHostKeys();
+  const svc = createVpnServiceServer({
+    maxRelayBytesPerSec: 64 * 1024 * 1024, // 测试大包分片完整性，设高速率免等待
+  });
+  const baseUrl = await listen(svc.server);
+  t.after(() => closeServer(svc.server));
+  await registerHost(baseUrl, host, []);
+
+  const hugeSingleBuffer = Buffer.alloc(4.5 * 1024 * 1024, 0x5a); // 4.5MB > 4MB 单帧上限
+  const hostTunnel = await connectFakeHostTunnel(baseUrl, host, async stream => {
+    stream.sendHeaders(200, { 'content-type': 'application/octet-stream' });
+    stream.sendData(hugeSingleBuffer);
+    stream.sendEnd();
+  });
+  t.after(() => hostTunnel.close());
+
+  const realToken = 'd'.repeat(64);
+  const otherToken = 'e'.repeat(64);
+  const tokenHash = createHash('sha256').update(realToken).digest('hex');
+  const ticket = signDeviceTicket(host, {
+    deviceId: 'dev_edge_guard',
+    tokenHash,
+    deviceInstallId: 'inst_edge_guard',
+    exp: Date.now() + 60_000,
+  });
+
+  // 1) 持有效 ticket 但夹带另一设备的 x-device-token，必须在边缘 401 拒绝
+  const mismatchRes = await fetch(`${baseUrl}/v1/relay/${host.peerId}/api/mobile/session`, {
+    headers: {
+      'x-device-install-id': 'inst_edge_guard',
+      'x-vpn-ticket': ticket,
+      'x-device-token': otherToken,
+    },
+  });
+  assert.equal(mismatchRes.status, 401);
+
+  // 1b) 主机单次 sendData 4.5MB（超出 4MB 单帧上限）必须自动分片完整送达，不炸毁多路复用隧道
+  const hugeRes = await fetch(`${baseUrl}/v1/relay/${host.peerId}/api/mobile/sessions/s1/huge`, {
+    headers: {
+      'x-device-install-id': 'inst_edge_guard',
+      'x-vpn-ticket': ticket,
+      'x-device-token': realToken,
+    },
+  });
+  assert.equal(hugeRes.status, 200);
+  const hugeBody = Buffer.from(await hugeRes.arrayBuffer());
+  assert.equal(hugeBody.length, hugeSingleBuffer.length);
+
+  // 2) 空闲 /v1/tunnel/device 长连接在收到 CONTROL_REVOKE 时 1 秒内主动关闭连接
+  const devWs = await openRfc6455Client(`${baseUrl}/v1/tunnel/device?peerId=${host.peerId}`, {
+    headers: {
+      'x-device-install-id': 'inst_edge_guard',
+      'x-vpn-ticket': ticket,
+    },
+  });
+  const closedPromise = new Promise(resolve => devWs.onClose(resolve));
+  const t0 = Date.now();
+  hostTunnel.sendBinary(encodeMuxPacket(
+    MUX_FRAME.CONTROL_REVOKE,
+    0,
+    Buffer.from(JSON.stringify({ peerId: host.peerId, deviceId: 'dev_edge_guard', tokenHash }), 'utf8'),
+  ));
+  await closedPromise;
+  assert.ok(Date.now() - t0 < 1000, '空闲设备长连接也必须在吊销后 1 秒内主动掐断');
+});

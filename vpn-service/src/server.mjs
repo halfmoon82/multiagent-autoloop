@@ -3,7 +3,7 @@ import http from 'node:http';
 import https from 'node:https';
 import http2 from 'node:http2';
 import { createHash, createPublicKey, randomBytes, verify } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,7 +18,21 @@ export const DEFAULT_VPN_SERVICE_PORT = 50881;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_JSON_BYTES = 64 * 1024;
 const MAX_WS_FRAME_BYTES = 4 * 1024 * 1024;
+const MAX_MUX_DATA_CHUNK = 64 * 1024;
 const MAX_NONCE_CACHE = 4096;
+const SAFE_RELAY_HEADERS = [
+  'content-type',
+  'content-length',
+  'accept',
+  'range',
+  'if-range',
+  'if-none-match',
+  'if-modified-since',
+  'x-device-token',
+  'x-console-request',
+  'x-archive-summary',
+  'sec-fetch-site',
+];
 
 export const MUX_FRAME = Object.freeze({
   STREAM_OPEN: 1,
@@ -199,7 +213,22 @@ export function attachRfc6455Channel(socket, initialHead = Buffer.alloc(0), { is
   return {
     socket,
     isClosed: () => closed || socket.destroyed,
-    sendBinary: payload => sendRawFrame(0x02, payload),
+    sendBinary: payload => {
+      const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload || []);
+      if (buf.length > MAX_MUX_DATA_CHUNK + 9 && buf[0] === MUX_FRAME.STREAM_DATA) {
+        const declaredLen = buf.readUInt32BE(5);
+        if (9 + declaredLen === buf.length) {
+          const streamId = buf.readUInt32BE(1);
+          const body = buf.subarray(9);
+          let ok = true;
+          for (let off = 0; off < body.length; off += MAX_MUX_DATA_CHUNK) {
+            ok = sendRawFrame(0x02, encodeMuxPacket(MUX_FRAME.STREAM_DATA, streamId, body.subarray(off, Math.min(body.length, off + MAX_MUX_DATA_CHUNK)))) && ok;
+          }
+          return ok;
+        }
+      }
+      return sendRawFrame(0x02, buf);
+    },
     ping: () => sendRawFrame(0x09),
     onMuxFrame: fn => {
       muxListeners.add(fn);
@@ -412,7 +441,9 @@ export function createVpnServiceServer({
     }));
     const tmp = `${hostsFile}.tmp-${process.pid}`;
     writeFileSync(tmp, JSON.stringify({ hosts: serializable }, null, 2), { mode: 0o600 });
+    chmodSync(tmp, 0o600);
     renameSync(tmp, hostsFile);
+    chmodSync(hostsFile, 0o600);
   }
 
   function checkFreshNonce(nonce, ts) {
@@ -421,6 +452,10 @@ export function createVpnServiceServer({
     if (seenNonces.size >= MAX_NONCE_CACHE) {
       for (const [k, seenAt] of seenNonces) {
         if (seenAt < cutoff) seenNonces.delete(k);
+      }
+      if (seenNonces.size >= MAX_NONCE_CACHE) {
+        const oldest = seenNonces.keys().next().value;
+        if (oldest !== undefined) seenNonces.delete(oldest);
       }
     }
     if (seenNonces.has(nonce)) return false;
@@ -448,6 +483,10 @@ export function createVpnServiceServer({
         (claims.tokenHash && host.revokedTokenHashes.has(claims.tokenHash))
       ) {
         return { ok: false, status: 403, code: 'DEVICE_REVOKED', error: '该设备已被控制台解除授权' };
+      }
+      const rawHeaderToken = typeof req.headers['x-device-token'] === 'string' ? req.headers['x-device-token'].trim() : '';
+      if (rawHeaderToken && claims.tokenHash && sha256Hex(rawHeaderToken) !== claims.tokenHash) {
+        return { ok: false, status: 401, code: 'TOKEN_TICKET_MISMATCH', error: '设备令牌与通道票据不匹配' };
       }
       return {
         ok: true,
@@ -482,9 +521,26 @@ export function createVpnServiceServer({
     host.updatedAt = new Date(now()).toISOString();
     flushHosts();
 
-    const session = activeTunnels.get(host.peerId);
-    if (!session) return 0;
     let killed = 0;
+    for (const devEntry of [...activeDeviceTunnels]) {
+      if (devEntry.peerId !== host.peerId) continue;
+      const matchDev = deviceId && devEntry.deviceId === deviceId;
+      const matchTok = tokenHash && devEntry.tokenHash === tokenHash;
+      if (matchDev || matchTok) {
+        activeDeviceTunnels.delete(devEntry);
+        try {
+          devEntry.channel.sendBinary(encodeMuxPacket(
+            MUX_FRAME.CONTROL_REVOKE,
+            0,
+            Buffer.from(JSON.stringify({ code: 'DEVICE_REVOKED' }), 'utf8'),
+          ));
+        } catch { /* ignore */ }
+        devEntry.channel.close();
+      }
+    }
+
+    const session = activeTunnels.get(host.peerId);
+    if (!session) return killed;
     for (const [streamId, stream] of session.streams.entries()) {
       const matchDevice = deviceId && stream.deviceId === deviceId;
       const matchToken = tokenHash && stream.tokenHash === tokenHash;
@@ -682,7 +738,7 @@ export function createVpnServiceServer({
     });
 
     const forwardedHeaders = {};
-    for (const key of ['content-type', 'accept', 'x-device-token', 'x-console-request', 'x-archive-summary', 'sec-fetch-site']) {
+    for (const key of SAFE_RELAY_HEADERS) {
       if (typeof req.headers[key] === 'string') forwardedHeaders[key] = req.headers[key];
     }
 
@@ -798,14 +854,22 @@ export function createVpnServiceServer({
     }
     const auth = authenticateDeviceRequest(req, host);
     if (!auth.ok) {
-      const statusText = auth.status === 403 ? '403 Forbidden' : '401 Unauthorized';
+      const statusText = auth.status === 403
+        ? '403 Forbidden'
+        : (auth.status === 400 ? '400 Bad Request' : '401 Unauthorized');
       socket.write(`HTTP/1.1 ${statusText}\r\nConnection: close\r\n\r\n`);
       socket.destroy();
       return;
     }
     const devChannel = acceptRfc6455Upgrade(req, socket, head);
     if (!devChannel) return;
-    activeDeviceTunnels.add(devChannel);
+    const devTunnelEntry = {
+      channel: devChannel,
+      peerId,
+      deviceId: auth.deviceId,
+      tokenHash: auth.tokenHash,
+    };
+    activeDeviceTunnels.add(devTunnelEntry);
 
     const deviceStreams = new Map();
 
@@ -926,13 +990,23 @@ export function createVpnServiceServer({
           },
         });
 
+        const safeMetaHeaders = {};
+        if (meta.headers && typeof meta.headers === 'object') {
+          for (const [hk, hv] of Object.entries(meta.headers)) {
+            const lk = hk.toLowerCase();
+            if (typeof hv === 'string' && SAFE_RELAY_HEADERS.includes(lk)) safeMetaHeaders[lk] = hv;
+          }
+        }
+        if (!safeMetaHeaders['x-device-token'] && typeof req.headers['x-device-token'] === 'string') {
+          safeMetaHeaders['x-device-token'] = req.headers['x-device-token'];
+        }
         session.channel.sendBinary(encodeMuxPacket(
           MUX_FRAME.STREAM_OPEN,
           hostStreamId,
           Buffer.from(JSON.stringify({
             method: meta.method || 'GET',
             path: safeTarget,
-            headers: meta.headers || {},
+            headers: safeMetaHeaders,
             deviceId: auth.deviceId,
             deviceInstallId: auth.deviceInstallId,
           }), 'utf8'),
@@ -955,7 +1029,7 @@ export function createVpnServiceServer({
     });
 
     devChannel.onClose(() => {
-      activeDeviceTunnels.delete(devChannel);
+      activeDeviceTunnels.delete(devTunnelEntry);
       for (const [, mapped] of deviceStreams) {
         mapped.ac.abort('DEVICE_DISCONNECTED');
         mapped.session.streams.delete(mapped.hostStreamId);
@@ -1090,8 +1164,8 @@ export function createVpnServiceServer({
   server.on('upgrade', handleUpgrade);
   const rawClose = server.close.bind(server);
   server.close = callback => {
-    for (const devCh of activeDeviceTunnels) {
-      devCh.close();
+    for (const devEntry of activeDeviceTunnels) {
+      devEntry.channel.close();
     }
     activeDeviceTunnels.clear();
     for (const [, session] of activeTunnels.entries()) {

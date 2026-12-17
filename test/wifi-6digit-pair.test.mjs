@@ -147,6 +147,39 @@ test('10 分钟配对窗口开关端口严格归零：未开启时为 0，开启
   await new Promise(r => setTimeout(r, 180));
   assert.equal(manager.activePortCount(), 0, '窗口到期后所有临时监听端口必须立即归零');
   assert.equal(manager.getStatus().active, false);
+
+  // 若开启窗口时 UDP 端口冲突绑定失败，已绑定的 TCP 端口也必须立即回滚关闭，绝不泄漏残留监听端口
+  const occupiedUdp = dgram.createSocket('udp4');
+  await new Promise((resolve, reject) => {
+    occupiedUdp.once('error', reject);
+    occupiedUdp.bind(0, '127.0.0.1', resolve);
+  });
+  t.after(() => { try { occupiedUdp.close(); } catch { /* ignore */ } });
+  const occupiedPort = occupiedUdp.address().port;
+
+  const binding2 = store.createBinding('admin');
+  let capturedTcpPort = 0;
+  const probeTcp = net.createServer();
+  t.after(() => { try { probeTcp.close(); } catch { /* ignore */ } });
+  await new Promise(r => probeTcp.listen(0, '127.0.0.1', r));
+  capturedTcpPort = probeTcp.address().port;
+  await new Promise(r => probeTcp.close(r));
+
+  await assert.rejects(
+    () => manager.openWindow({
+      bindingId: binding2.bindingId,
+      tcpPort: capturedTcpPort,
+      udpPort: occupiedPort,
+    }),
+  );
+  assert.equal(manager.activePortCount(), 0);
+  // 验证刚才占过的 capturedTcpPort 已真实释放可立即重绑
+  const verifyFreed = net.createServer();
+  await new Promise((resolve, reject) => {
+    verifyFreed.once('error', reject);
+    verifyFreed.listen(capturedTcpPort, '127.0.0.1', resolve);
+  });
+  await new Promise(r => verifyFreed.close(r));
 });
 
 test('非私网源 IP 与跨子网私网 IP 直接丢弃/拒绝，仅同子网私网 IP 放行', async t => {

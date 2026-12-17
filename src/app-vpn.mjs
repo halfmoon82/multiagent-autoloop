@@ -21,6 +21,19 @@ import { consoleIdForPeer } from './device-auth.mjs';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_WS_FRAME_BYTES = 4 * 1024 * 1024;
+const MAX_MUX_DATA_CHUNK = 64 * 1024;
+const SAFE_FORWARD_HEADERS = [
+  'content-type',
+  'content-length',
+  'accept',
+  'range',
+  'if-range',
+  'if-none-match',
+  'if-modified-since',
+  'x-console-request',
+  'x-archive-summary',
+  'sec-fetch-site',
+];
 const MUX_FRAME = Object.freeze({
   STREAM_OPEN: 1,
   STREAM_HEADERS: 2,
@@ -318,7 +331,19 @@ function connectHostUpgradeChannel(targetUrl, headers, onMux, onDisconnect) {
 
       resolve({
         isClosed: () => closed || socket.destroyed,
-        sendMux: (type, streamId, payload) => sendRaw(0x02, encodeMuxPacket(type, streamId, payload)),
+        sendMux: (type, streamId, payload) => {
+          if (type === MUX_FRAME.STREAM_DATA && payload) {
+            const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+            if (buf.length > MAX_MUX_DATA_CHUNK) {
+              let ok = true;
+              for (let off = 0; off < buf.length; off += MAX_MUX_DATA_CHUNK) {
+                ok = sendRaw(0x02, encodeMuxPacket(type, streamId, buf.subarray(off, Math.min(buf.length, off + MAX_MUX_DATA_CHUNK)))) && ok;
+              }
+              return ok;
+            }
+          }
+          return sendRaw(0x02, encodeMuxPacket(type, streamId, payload));
+        },
         close() {
           if (!closed && !socket.destroyed) {
             try { sendRaw(0x08); } catch { /* ignore */ }
@@ -421,7 +446,7 @@ export function createAppVpnHost({
     }
 
     const outHeaders = {};
-    for (const k of ['content-type', 'content-length', 'accept', 'x-console-request', 'x-archive-summary', 'sec-fetch-site']) {
+    for (const k of SAFE_FORWARD_HEADERS) {
       if (typeof incomingHeaders[k] === 'string') outHeaders[k] = incomingHeaders[k];
     }
     // 强制注入回环隔离头与已验真设备令牌，严禁调用方覆盖或携带管理后台跨源头。

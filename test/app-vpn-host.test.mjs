@@ -267,7 +267,7 @@ test('跨网粘贴完整备用绑定串经 vpn-service 与 app-vpn 回环对接�
   assert.equal(bound.consoleName, '家里主力控制台');
   assert.match(bound.deviceToken, /^[0-9a-f]{64}$/);
 
-  // 同一备用串二次绑定立即返回 409
+    // 同一备用串二次绑定立即返回 409 BINDING_ALREADY_USED
   const dupRes = await fetch(`${parsed.route}/v1/relay/${parsed.peerId}/api/mobile/bind`, {
     method: 'POST',
     headers: {
@@ -282,6 +282,12 @@ test('跨网粘贴完整备用绑定串经 vpn-service 与 app-vpn 回环对接�
     }),
   });
   assert.equal(dupRes.status, 409);
+  const dupBody = await dupRes.json();
+  assert.match(dupBody.error || '', /已使用/);
+  assert.throws(
+    () => store.bindDevice({ token: parsed.token, name: '重复2', platform: 'macOS' }),
+    err => err.status === 409 && err.code === 'BINDING_ALREADY_USED',
+  );
 
   // 绑定所得 deviceToken + 主机公钥指纹经中转正常读取 /api/mobile/session，而 /api/devices 仍严格 403
   const sessRes = await fetch(`${parsed.route}/v1/relay/${parsed.peerId}/api/mobile/session?probe=1`, {
@@ -303,4 +309,67 @@ test('跨网粘贴完整备用绑定串经 vpn-service 与 app-vpn 回环对接�
     },
   });
   assert.equal(adminRes.status, 403);
+});
+
+test('回环转发完整透传 Range/If-Range 断点续传头，且单次 >4MB 大响应自动分片不断连', async t => {
+  const root = makeTempDir(t, 'app-vpn-range-large-');
+  const store = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const binding = store.createBinding('admin');
+  const { deviceToken } = store.consumeBinding({
+    qrPayload: binding.qrPayload,
+    name: '大文件设备',
+    platform: 'macOS',
+  });
+
+  const bigPayload = Buffer.alloc(4.5 * 1024 * 1024, 0x6b); // 4.5MB 单次 end()
+  const fakeConsole = http.createServer((req, res) => {
+    if (req.url === '/api/mobile/sessions/s1/range-check') {
+      res.writeHead(req.headers.range ? 206 : 200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        range: req.headers.range || null,
+        ifRange: req.headers['if-range'] || null,
+      }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/octet-stream' });
+    res.end(bigPayload);
+  });
+  const consolePort = await listen(fakeConsole);
+  t.after(() => closeServer(fakeConsole));
+
+  const vpnSvc = createVpnServiceServer({ maxRelayBytesPerSec: 64 * 1024 * 1024 });
+  const vpnPort = await listen(vpnSvc.server);
+  const relayOrigin = `http://127.0.0.1:${vpnPort}`;
+  t.after(() => closeServer(vpnSvc.server));
+
+  const appVpn = createAppVpnHost({ root, consolePort, deviceAuth: store, relayOrigin });
+  await appVpn.start();
+  t.after(() => appVpn.stop());
+
+  const ticket = appVpn.issueTicket({ deviceToken, deviceInstallId: 'inst_mac_01' });
+
+  const rangeRes = await fetch(`${relayOrigin}/v1/relay/${appVpn.identity.peerId}/api/mobile/sessions/s1/range-check`, {
+    headers: {
+      'x-device-install-id': 'inst_mac_01',
+      'x-vpn-ticket': ticket,
+      'x-device-token': deviceToken,
+      range: 'bytes=1024-2047',
+      'if-range': '"etag-v1"',
+    },
+  });
+  assert.equal(rangeRes.status, 206);
+  const rangeBody = await rangeRes.json();
+  assert.equal(rangeBody.range, 'bytes=1024-2047');
+  assert.equal(rangeBody.ifRange, '"etag-v1"');
+
+  const bigRes = await fetch(`${relayOrigin}/v1/relay/${appVpn.identity.peerId}/api/mobile/sessions/s1/big`, {
+    headers: {
+      'x-device-install-id': 'inst_mac_01',
+      'x-vpn-ticket': ticket,
+      'x-device-token': deviceToken,
+    },
+  });
+  assert.equal(bigRes.status, 200);
+  const gotBuf = Buffer.from(await bigRes.arrayBuffer());
+  assert.equal(gotBuf.length, bigPayload.length);
 });
