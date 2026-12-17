@@ -379,6 +379,7 @@ test('生成规则与路由契约：生成的事件类型 == 路由解析出的�
   assert.doesNotMatch(review.prompt, /--head <审过的完整提交> --delete-branch/, '合并命令不删远端分支');
   assert.match(review.prompt, /禁止.*(?:timers|later)/i, '审阅提示词必须明令禁止自设定时复查');
   assert.match(rework.prompt, /禁止.*(?:timers|later)/i, '返工提示词必须明令禁止自设定时复查');
+  assert.match(rework.prompt, /不要写 \/tmp/, '返工提示词要求临时文件与重定向写在项目内：后台 worker 写 /tmp 会被权限门整轮拒掉');
   assert.equal(prNumberFromSubject('liuxue-pr-12'), 12);
   assert.equal(prNumberFromSubject('pr-7'), 7);
   assert.equal(prNumberFromSubject('dag-x'), null);
