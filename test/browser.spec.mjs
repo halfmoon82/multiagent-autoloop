@@ -309,11 +309,18 @@ try {
   await recoveryCard.locator('[data-inline-prompt="pause"] [data-inline-action="confirm"]').click();
   await recoveryCard.locator('[data-action="resume"]').waitFor();
   await recoveryCard.locator('[data-action="resume"]').click(); await recoveryCard.locator('[data-action="pause"]').waitFor();
+  // run/cancel 会弹原生 confirm：CI 上确认框处理稍慢时，紧随其后的导航点击可能被吞掉，
+  // 必须等接口响应真正完成再继续，不能只依赖点击事件已派发。
+  const runResponse = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/run'));
   await recoveryCard.locator('[data-action="run"]').click();
+  await runResponse;
   await page.getByRole('button', { name: '执行轮次', exact: true }).click();
   assert.ok((await page.locator('#runs-list').innerText()).includes(`项目 · ${path.basename(root)}`), 'run summary must show its short project name');
+  const cancelResponse = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/cancel'));
   await page.locator('[data-action="cancel"]').first().click();
+  await cancelResponse;
   await page.getByRole('button', { name: '待我处理', exact: false }).click();
+  await page.locator('#view-cards').waitFor({ state: 'visible' });
   const collisionCard = page.locator('.decision-card').filter({ hasText: '规则同名卡片不得误认项目' });
   assert.ok((await collisionCard.innerText()).includes('项目 · 未识别'), 'decision cards must show their own project, never inferred from a rule name collision');
   const betaCard = page.locator('.decision-card').filter({ hasText: '是否继续测试' });
