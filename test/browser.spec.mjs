@@ -19,18 +19,18 @@ const output = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const snapshot = {
   seq: 1, totals: { running: 8, queued: 8, retrying: 8, unknown: 8, doneToday: 9 },
   spending: { today: { rounds: 4, tokens: 1234, cost: 0.12, missingCost: 0 } },
-  cards: [{ id: 9, state: 'open', title: '是否继续测试', text: '这是一个不产生模型费用的假卡片。', options: ['继续', '暂停'], rule: 'beta 巡检', createdAt: '2026-11-14T05:00:00Z' }, { id: 10, state: 'open', title: '现场隧道结案确认', text: '不需要继续执行。', options: [] }, { id: 11, state: 'open', title: '恢复演练', text: '规则同名卡片不得误认项目。', options: [] }],
+  cards: [{ id: 9, state: 'open', title: '是否继续测试', text: '这是一个不产生模型费用的假卡片。', options: ['继续', '暂停'], rule: 'beta 巡检', createdAt: '2026-11-14T05:00:00Z' }, { id: 10, state: 'open', title: '直接结案测试', text: '不需要继续执行。', options: [] }, { id: 11, state: 'open', title: '恢复测试', text: '规则同名卡片不得误认项目。', options: ['继续核对归属', '保持现状'] }],
   agents: [{ id: 'fake', name: '无模型 Agent', worker: 'test', online: true }], channels: [{ id: 'desktop', name: '桌面通知', online: true }],
   lines: [
-    { name: '恢复演练', paused: null, totals: { running: 1, queued: 0, retrying: 0, unknown: 0, done: 4, nothing: 1, doneToday: 2 }, usage: { input: 800, output: 200, cost: 0.5 } },
+    { name: '恢复测试', paused: null, totals: { running: 1, queued: 0, retrying: 0, unknown: 0, done: 4, nothing: 1, doneToday: 2 }, usage: { input: 800, output: 200, cost: 0.5 } },
     { name: 'beta 巡检', paused: null, totals: { running: 0, queued: 2, retrying: 0, unknown: 0, done: 1, nothing: 0, doneToday: 1 }, usage: { input: 10, output: 5 } },
     { name: 'demo 巡检', paused: null, totals: { running: 0, queued: 0, retrying: 0, unknown: 0, done: 3, nothing: 0, doneToday: 1, usage: { input: 1234, output: 432, cost: 0.21 } } },
   ],
-  runs: [{ id: 3, rule: '恢复演练', agent: 'fake', state: 'claimed', attempts: 0, createdAt: '2026-11-11T03:00:00Z', summary: '',
+  runs: [{ id: 3, rule: '恢复测试', agent: 'fake', state: 'claimed', attempts: 0, createdAt: '2026-11-11T03:00:00Z', summary: '',
     events: [{ source: 'local', type: 'run.manual', subject: 'recovery-75', summary: 'owner 手动触发恢复核验' }] }, { id: 4, rule: 'beta 巡检', agent: 'fake', state: 'queued', attempts: 2, project: '/elsewhere/beta', createdAt: '2026-11-14T01:00:00Z', summary: 'beta 项目等待重试' }, { id: 5, rule: 'demo 巡检', agent: 'fake', state: 'done', finishedAt: new Date().toISOString(), usage: { input: 60, output: 40, cost: 0.07 }, summary: '今日完成一次巡检' }, { id: 6, rule: 'demo 巡检', agent: 'fake', state: 'unknown', createdAt: '2026-11-14T02:00:00Z', summary: '失联待核实' }, { id: 7, rule: 'demo 巡检', agent: 'fake', state: 'cancelled', createdAt: '2026-11-14T02:30:00Z', summary: '已停止' }], timers: [],
   hasMore: true, nextBefore: 3,
 };
-const rawRules = { sources: { local: { name: '本机' } }, agents: { fake: { name: '无模型 Agent', use: 'command', access: 'read' } }, rules: [{ name: '恢复演练', when: { source: 'local', types: ['recovery.*'] }, to: 'fake', cwd: root, prompt: '只验证控制台', resume: false }, { name: 'beta 巡检', when: { source: 'local', types: ['beta.*'] }, to: 'fake', cwd: '/elsewhere/beta', prompt: 'beta 项目巡检', resume: false }, { name: 'demo 巡检', when: { cron: '0 9 * * *' }, to: 'fake', cwd: demoRepo, prompt: 'demo 项目巡检', resume: false }], elsewhere: [] };
+const rawRules = { sources: { local: { name: '本机' } }, agents: { fake: { name: '无模型 Agent', use: 'command', access: 'read' } }, rules: [{ name: '恢复测试', when: { source: 'local', types: ['recovery.*'] }, to: 'fake', cwd: root, prompt: '只验证控制台', resume: false }, { name: 'beta 巡检', when: { source: 'local', types: ['beta.*'] }, to: 'fake', cwd: '/elsewhere/beta', prompt: 'beta 项目巡检', resume: false }, { name: 'demo 巡检', when: { cron: '0 9 * * *' }, to: 'fake', cwd: demoRepo, prompt: 'demo 项目巡检', resume: false }], elsewhere: [] };
 const schedulingSessions = {
   records: [],
   queueSeq: 0,
@@ -282,7 +282,7 @@ try {
   await page.locator('#project-filter').selectOption('/elsewhere/beta');
   assert.match(await metric(1), /等待重试[\s\S]*2/, 'switching the filter rescopes every metric');
   assert.match(await metric(2), /未上报/, 'a project without reported cost must not fabricate one');
-  assert.ok(!(await page.locator('#running-list').innerText()).includes('恢复演练'), 'project filter must hide other projects from running list');
+  assert.ok(!(await page.locator('#running-list').innerText()).includes('恢复测试'), 'project filter must hide other projects from running list');
   assert.ok((await page.locator('#retrying-list').innerText()).includes('beta 项目等待重试'), 'project filter must keep the matching retrying run');
   const retryingText = await page.locator('#retrying-list').innerText();
   assert.ok(retryingText.includes('绕行中'), 'an active detour must show in the retrying section');
@@ -293,23 +293,23 @@ try {
   assert.ok(attentionText.includes('绕行中'), 'the scheduling-handled queue must surface the active detour too');
   assert.ok(attentionText.includes('需人工回归（未配置自动探测）'), 'a detour without a probe command must not pretend automatic verification is pending');
   await page.locator('#project-filter').selectOption('');
-  assert.ok((await page.locator('#running-list').innerText()).includes('恢复演练'), 'clearing the project filter restores the full overview');
+  assert.ok((await page.locator('#running-list').innerText()).includes('恢复测试'), 'clearing the project filter restores the full overview');
   await page.screenshot({ path: path.join(output, 'console-desktop.png'), fullPage: true });
   await page.getByRole('button', { name: '调度规则', exact: true }).click();
-  const recoveryCard = page.locator('.rule-card').filter({ hasText: '恢复演练' });
+  const recoveryCard = page.locator('.rule-card').filter({ hasText: '恢复测试' });
   // 后台每 2s 会读 /v1/state，按 pause 路径计数才不会把轮询算成误调用
   const pauseCalls = () => hub.requests.filter(request => request.url.includes('/pause')).length;
-  // #1161 起暂停/结案改用卡内说明条（原生 prompt 已下线）：取消不发请求，填说明并确认才真正暂停。
-  const beforeCancel = pauseCalls();
+  const beforeDismiss = pauseCalls();
   await recoveryCard.locator('[data-action="pause"]').click();
-  await recoveryCard.locator('[data-inline-prompt="pause"] input').waitFor();
-  await recoveryCard.locator('[data-inline-prompt="pause"] [data-inline-action="cancel"]').click();
-  await recoveryCard.locator('[data-inline-prompt="pause"]').waitFor({ state: 'detached' });
-  assert.equal(pauseCalls(), beforeCancel, 'cancelling the inline pause form must not call the hub');
+  await recoveryCard.locator('[data-inline-prompt="pause"] input').press('Escape');
+  await recoveryCard.locator('[data-inline-prompt]').waitFor({ state: 'hidden' });
+  assert.equal(pauseCalls(), beforeDismiss, 'cancelling inline pause must not call the hub');
   await recoveryCard.locator('[data-action="pause"]').click();
-  await recoveryCard.locator('[data-inline-prompt="pause"] input').fill('browser test');
-  await recoveryCard.locator('[data-inline-prompt="pause"] [data-inline-action="confirm"]').click();
+  await recoveryCard.locator('[data-inline-prompt="pause"] input').fill('浏览器回归暂停');
+  await recoveryCard.locator('[data-inline-action="confirm"]').click();
   await recoveryCard.locator('[data-action="resume"]').waitFor();
+  assert.equal(pauseCalls(), beforeDismiss + 1, 'inline pause submits exactly once');
+  assert.equal(JSON.parse(hub.requests.findLast(request => request.url.includes('/pause')).body).reason, '浏览器回归暂停');
   await recoveryCard.locator('[data-action="resume"]').click(); await recoveryCard.locator('[data-action="pause"]').waitFor();
   await recoveryCard.locator('[data-action="run"]').click();
   await page.getByRole('button', { name: '执行轮次', exact: true }).click();
@@ -401,16 +401,23 @@ try {
   await page.waitForTimeout(3500);
   await page.locator('.nav-item[data-view="cards"]').click(); // 回到插入前的视图，后续断言在待我处理页继续
   await page.getByRole('button', { name: '继续', exact: true }).click();
-  const resolveCard=page.locator('.decision-card').filter({hasText:'现场隧道结案确认'}); await resolveCard.getByRole('button',{name:'结案',exact:true}).click();
-  await resolveCard.locator('[data-inline-prompt="resolve"] input').waitFor();
-  await resolveCard.locator('[data-inline-prompt="resolve"] input').fill('browser test 结案');
-  await resolveCard.locator('[data-inline-prompt="resolve"] [data-inline-action="confirm"]').click();
-  await resolveCard.waitFor({ state: 'detached' });
+  const resolveCard=page.locator('.decision-card').filter({hasText:'直接结案测试'});
+  const resolveCalls = () => hub.requests.filter(request => request.url === '/v1/cards/10/resolve').length;
+  const beforeResolve = resolveCalls();
+  await resolveCard.getByRole('button',{name:'结案',exact:true}).click();
+  await resolveCard.locator('[data-inline-action="cancel"]').click();
+  assert.equal(resolveCalls(), beforeResolve, 'cancelling inline resolve must not call the hub');
+  await resolveCard.getByRole('button',{name:'结案',exact:true}).click();
+  await resolveCard.locator('[data-inline-prompt="resolve"] input').fill('浏览器回归结案');
+  await resolveCard.locator('[data-inline-prompt="resolve"] input').press('Enter');
+  await page.waitForFunction(() => ![...document.querySelectorAll('.decision-card')].some(card => card.textContent.includes('直接结案测试')));
+  assert.equal(resolveCalls(), beforeResolve + 1, 'inline resolve submits exactly once');
+  assert.equal(JSON.parse(hub.requests.findLast(request => request.url === '/v1/cards/10/resolve').body).reason, '浏览器回归结案');
   // 退回调度：一键退回产生 Hub 事件，成功后原卡结案；原选项和答案保持不变
   const delegateBefore = hubEvents.length;
-  snapshot.cards.push({ id: 12, state: 'open', title: '退回调度事项确认', text: '这是一个产品语言背景。', options: ['保留', '取消'], rule: 'demo 巡检', project: demoRepo, createdAt: '2026-11-17T00:00:00Z' });
+  snapshot.cards.push({ id: 12, state: 'open', title: '退回调度测试卡', text: '这是一个产品语言背景。', options: ['保留', '取消'], rule: 'demo 巡检', project: demoRepo, createdAt: '2026-11-17T00:00:00Z' });
   // 硬等待在慢机器上会错过 2s 轮询窗口（本机实测抖动），改为等卡片选项真正渲染出来
-  const delegateCard = page.locator('.decision-card').filter({ hasText: '退回调度事项确认' });
+  const delegateCard = page.locator('.decision-card').filter({ hasText: '退回调度测试卡' });
   await delegateCard.getByRole('button', { name: '保留', exact: true }).waitFor({ timeout: 6000 });
   assert.deepEqual(await delegateCard.locator('[data-action="answer-choice"]').allInnerTexts(), ['保留', '取消'], 'delegate card options must stay in original order');
   await delegateCard.getByRole('button', { name: '退回调度处理', exact: true }).click();
@@ -868,7 +875,7 @@ try {
   assert.equal(await page.getByRole('button', { name: '打断', exact: true }).count(), 1, 'busy 时必须提供打断按钮');
   await msgInput.fill('补充：先看 NAS 部署');
   await page.getByRole('button', { name: '排队', exact: true }).click(); // session-composer：运行中发送键变「排队」
-  await page.waitForTimeout(300);
+  await page.waitForFunction(() => document.getElementById('notice')?.textContent.includes('排队'), null, { timeout: 6000 });
   assert.deepEqual(record.sendCalls.at(-1), { text: '补充：先看 NAS 部署', interrupt: false }, 'busy 时发送默认排队，不打断当前轮');
   assert.ok((await page.locator('#notice').innerText()).includes('排队'), 'queued sends must say they will follow after the turn');
   await page.getByRole('button', { name: '补充：先看 NAS 部署', exact: true }).waitFor({ timeout: 5000 });
@@ -1079,7 +1086,7 @@ try {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.deepEqual(errors, []);
   const paths = hub.requests.map(request => request.url);
-  for (const expected of ['/v1/rules/%E6%81%A2%E5%A4%8D%E6%BC%94%E7%BB%83/pause', '/v1/rules/%E6%81%A2%E5%A4%8D%E6%BC%94%E7%BB%83/resume', '/v1/rules/%E6%81%A2%E5%A4%8D%E6%BC%94%E7%BB%83/run', '/v1/runs/3/cancel', '/v1/cards/9/answer', '/v1/cards/10/resolve']) assert.ok(paths.includes(expected), expected);
+  for (const expected of ['/v1/rules/%E6%81%A2%E5%A4%8D%E6%B5%8B%E8%AF%95/pause', '/v1/rules/%E6%81%A2%E5%A4%8D%E6%B5%8B%E8%AF%95/resume', '/v1/rules/%E6%81%A2%E5%A4%8D%E6%B5%8B%E8%AF%95/run', '/v1/runs/3/cancel', '/v1/cards/9/answer', '/v1/cards/10/resolve']) assert.ok(paths.includes(expected), expected);
   console.log('PASS browser: overview, run/pause/resume, cancel, card answer, mobile rule form, no console errors');
 
   // ===== 右上角手动刷新反馈与失败整页重载兜底（#962） =====
