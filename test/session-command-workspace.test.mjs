@@ -43,6 +43,8 @@ test('shell output targets are checked independently of command cwd and push aut
     `cd ${workspace} && printf ok > result.txt`,
     `cd ${workspace} && ls -la 2>/dev/null | head`,
     `cd ${workspace}/sub && bash -c 'printf ok > result.txt'`,
+    `cd ${workspace} && > result.txt`,
+    `(cd ${workspace} && printf ok) > build.log`,
   ]) {
     assert.equal(decide(command).allow, true, command);
   }
@@ -51,6 +53,12 @@ test('shell output targets are checked independently of command cwd and push aut
     `cd ${workspace} && printf ok > ../../outside.txt`,
     'cd "$TARGET" && printf ok > result.txt',
     `pushd ${workspace}; printf ok > result.txt`,
+    // 重定向单独成段（前无命令词）时曾整条跳过：目录已换到区外、或落在子壳重定向上，都必须出卡。
+    `cd ${outside} && > result.txt`,
+    `cd ${workspace} && > ../../outside.txt`,
+    `(cd ${workspace} && printf ok) > ${outside}/build.log`,
+    // 目录判不了（变量）时，嵌套 shell 里的写入不能按外层 cwd 放行。
+    `cd "$TARGET" && bash -c 'printf ok > result.txt'`,
   ]) {
     const result = decide(command);
     assert.equal(result.ask, true, command);

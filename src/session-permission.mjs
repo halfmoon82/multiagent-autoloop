@@ -254,7 +254,8 @@ function commandWriteBoundary(command, workspace, cwd, depth = 0, directoryChang
   if (depth > 4) return ask('命令写入范围无法确定，需要主人确认');
   const targets = [];
   const segments = tokenize(command, (raw, index) => targets.push({ raw, segment: index }));
-  let current = path.resolve(cwd || workspace || '.');
+  const initial = path.resolve(cwd || workspace || '.');
+  let current = initial;
   let dynamic = Boolean(directoryChanged);
   const checkTarget = (raw, dir) => {
     const parsed = tokenize(raw);
@@ -287,11 +288,22 @@ function commandWriteBoundary(command, workspace, cwd, depth = 0, directoryChang
     if (head && SHELLS.has(head.name)) {
       const flag = head.args.findIndex(arg => /^-[A-Za-z]*c[A-Za-z]*$/.test(arg));
       if (flag >= 0 && head.args[flag + 1]) {
-        const verdict = commandWriteBoundary(head.args[flag + 1], workspace, dir, depth + 1);
+        // 目录不确定时，内层写入以未知目录为基准，不能按外层 cwd 放行，故把状态带进递归。
+        const verdict = commandWriteBoundary(head.args[flag + 1], workspace, dir, depth + 1, dynamic);
         if (verdict) return verdict;
       }
     } else if (head && head.name === 'eval') {
-      const verdict = commandWriteBoundary(head.args.join(' '), workspace, dir, depth + 1);
+      const verdict = commandWriteBoundary(head.args.join(' '), workspace, dir, depth + 1, dynamic);
+      if (verdict) return verdict;
+    }
+  }
+  // 重定向落在最后一个命令词之后（`cd X && > log`、`( … ) > build.log`、`echo $(pwd) > f`）时，
+  // 它记下的段号等于当时已收集的段数，循环匹配不到；这些目标必须补判，否则会静默放过工作区外写入。
+  for (const item of targets.filter(item => item.segment >= segments.length)) {
+    if (dynamic) return ask('命令内切换目录后的写入范围需要主人确认');
+    // 子壳里的 cd 不影响外层目录，两条基准都要落在工作区内才算确定在范围内。
+    for (const dir of new Set([initial, current])) {
+      const verdict = checkTarget(item.raw, dir);
       if (verdict) return verdict;
     }
   }
