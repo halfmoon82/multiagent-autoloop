@@ -867,7 +867,7 @@ function boot() {
     }
     if (contentEl) {
       if (contentEl.querySelector?.('[data-card-id], .core-card, .sessions-item, .sessions-row, .sessions-question-card')) return true;
-      for (const field of contentEl.querySelectorAll?.('textarea, input') || []) {
+      for (const field of contentEl.querySelectorAll?.('textarea, [data-card-text], [data-inline-prompt-input], .sessions-composer-input, .sessions-question-input') || []) {
         if (typeof field.value === 'string' && field.value.trim()) return true;
       }
     }
@@ -926,7 +926,7 @@ function boot() {
       reconnectBanner.hidden = !reconnecting || showKeepalive;
       reconnectBanner.textContent = statusText;
       reconnectPanel.hidden = keepAlive
-        ? !(reconnecting && view.unreachable && keepaliveSwitching)
+        ? !(showKeepalive && keepaliveSwitching)
         : !(reconnecting && view.unreachable);
       if (reconnectPanel.hidden) closeReconnectSwitcher();
       reconnectSwitch.hidden = !hub.enabled;

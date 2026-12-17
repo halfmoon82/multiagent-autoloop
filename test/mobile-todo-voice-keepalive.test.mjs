@@ -682,6 +682,7 @@ function installGlobals(env, fetchImpl) {
   const prev = {
     window: globalThis.window,
     document: globalThis.document,
+    history: globalThis.history,
     navigator: globalThis.navigator,
     sessionStorage: globalThis.sessionStorage,
     localStorage: globalThis.localStorage,
@@ -702,6 +703,7 @@ function installGlobals(env, fetchImpl) {
   };
   globalThis.window = env.window;
   globalThis.document = env.document;
+  globalThis.history = env.window.history;
   Object.defineProperty(globalThis, 'navigator', { value: env.window.navigator, configurable: true, writable: true });
   globalThis.sessionStorage = env.sessionStorage;
   globalThis.localStorage = env.localStorage;
@@ -1278,4 +1280,162 @@ test('设计基线 d7de69de… Surface 2（mobile-input-voice-and-keepalive）ve
   assert.equal(result.ok, true, `Surface 2 verifier 应全绿：${JSON.stringify(result.checks)}`);
   assert.equal(result.checks.length, 4);
   for (const check of result.checks) assert.equal(check.ok, true, `${check.id}: ${check.detail}`);
+});
+
+test('边界加固：冷启动首连失败不被偏好 checkbox 默认 value="on" 误判为已渲染内容；多控制台离线横幅可展开切换列表；并发写操作结案说明不串单', async t => {
+  const served = createServedMirror();
+  t.after(() => rmSync(served, { recursive: true, force: true }));
+
+  // 1) 冷启动未曾成功连接且无草稿，但设置区存在真实浏览器默认 value="on" 的 checkbox：进入 unreachable 应展示完整重连面板而非保活空壳
+  {
+    const origin = 'https://console.cold.test';
+    const backup = 'https://console.backup.test';
+    const env = createFakeEnv({ origin });
+    const prefCheckbox = env.document.createElement('input');
+    prefCheckbox.type = 'checkbox';
+    prefCheckbox.value = 'on'; // HTMLInputElement checkbox 默认 value
+    env.document.getElementById('notify-root').appendChild(prefCheckbox);
+
+    const store = new Map([
+      ['consoles', JSON.stringify([{ origin, name: '主控' }, { origin: backup, name: '备用' }])],
+      ['current-console', origin],
+      [`${new URL(origin).host}:device-token`, 'tok-cold'],
+      [`${new URL(backup).host}:device-token`, 'tok-backup'],
+    ]);
+    env.window.AutoloopConsoleStorage = {
+      async nativeGet({ key }) { return { value: store.get(key) ?? null }; },
+      async nativeSet({ key, value }) { store.set(key, String(value)); return { ok: true }; },
+      async nativeRemove({ key }) { store.delete(key); return { ok: true }; },
+      async nativeSessionGet() { return { unlocked: true }; },
+      async nativeSessionSet() { return { ok: true }; },
+    };
+
+    let serverDown = true;
+    const restore1 = installGlobals(env, async url => {
+      if (serverDown) throw new TypeError('Failed to fetch');
+      const u = new URL(String(url), origin);
+      if (u.pathname === '/api/mobile/session') {
+        return { ok: true, status: 200, json: async () => ({ device: { name: '主人手机' }, consoleName: '主控' }) };
+      }
+      return { ok: true, status: 200, json: async () => (makeHubState()[u.pathname.replace('/api/mobile/api/', '')] ?? {}) };
+    });
+    try {
+      env.window.location.hash = '#enter';
+      await import(`${pathToFileURL(path.join(served, 'app.mjs')).href}?cold=${Date.now()}`);
+      await flush(20);
+      // 页面模块挂载后再挂入真实浏览器默认 value="on" 的偏好 checkbox，确认不被误判为输入草稿
+      const lateCheckbox = env.document.createElement('input');
+      lateCheckbox.type = 'checkbox';
+      lateCheckbox.value = 'on';
+      env.document.getElementById('notify-root').appendChild(lateCheckbox);
+      for (let i = 0; i < 6; i += 1) {
+        env.document.getElementById('reconnect').click();
+        await flush(6);
+      }
+
+      const keepaliveBanner = env.document.querySelector('[data-keepalive-banner]');
+      const reconnectPanel = env.document.getElementById('reconnect-panel');
+      const contentEl = env.document.querySelector('.content');
+      assert.equal(keepaliveBanner.hidden, true, '冷启动无已加载内容且无草稿时不应被 checkbox value="on" 误触发保活横幅');
+      assert.equal(reconnectPanel.hidden, false, '冷启动不可达应正常展示完整重连面板');
+      assert.equal(contentEl.hidden, true, '冷启动无内容时隐藏空主内容区');
+
+      // 一旦连上具备首屏内容，再进入 offline（尚未满 5 次退避 unreachable）时：横幅可立即打开多控制台切换面板
+      serverDown = false;
+      env.document.getElementById('reconnect-now').click();
+      await flush(16);
+      assert.equal(contentEl.hidden, false);
+
+      serverDown = true;
+      env.window.dispatchEvent(new env.FakeEvent('offline'));
+      await flush(4);
+      assert.equal(keepaliveBanner.hidden, false, '已加载内容后进入 offline 立即展示非阻塞保活横幅');
+      const switchBtn = env.document.getElementById('keepalive-switch');
+      switchBtn.click();
+      await flush(4);
+      assert.equal(reconnectPanel.hidden, false, 'offline 态点击保活横幅「切换控制台」应能立即展开控制台切换面板');
+      assert.equal(contentEl.hidden, false, '展开切换面板期间仍不隐藏已有主内容区');
+    } finally {
+      restore1();
+    }
+  }
+
+  // 2) 并发写操作：结案说明等待异步 tokenStore.get() 期间若并发发出另一张卡 answer，reason 绝不串进 answer 请求体
+  {
+    const origin = 'https://console.race.test';
+    const env = createFakeEnv({ origin });
+    const posted = [];
+    let releaseResolveToken = null;
+    let holdNextToken = false;
+
+    const restore2 = installGlobals(env, async (url, init = {}) => {
+      const u = new URL(String(url));
+      posted.push({ pathname: u.pathname, body: init.body ? JSON.parse(init.body) : null });
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    });
+    t.after(restore2);
+
+    env.document.getElementById('app-main').hidden = false;
+    env.document.getElementById('page-todos').hidden = false;
+
+    const cards = [
+      { id: 501, state: 'open', title: '结案卡', text: '带结案说明', options: ['A', 'B'], project: '/repo/alpha' },
+      { id: 502, state: 'open', title: '并发回答卡', text: '并发提交选项', options: ['同意', '拒绝'], project: '/repo/alpha' },
+    ];
+    const ctx = {
+      client: {
+        origin,
+        tokenStore: {
+          async get() {
+            if (holdNextToken) {
+              holdNextToken = false;
+              await new Promise(resolve => { releaseResolveToken = resolve; });
+            }
+            return 'tok-race';
+          },
+        },
+        async api(key) {
+          return makeHubState({ cards })[key] ?? {};
+        },
+      },
+      state: { connection: 'online', canShowMain: () => true },
+      hooks: {
+        attachVoice() {},
+        isVoiceActive: () => false,
+        notify: { setBadge() {}, refresh() {} },
+        tabs: { setTodoBadge() {} },
+        projectFilter: { current: () => null, onChange: () => () => {} },
+        consoles: { current: () => origin },
+      },
+    };
+
+    const coreMod = await import(`${pathToFileURL(path.join(served, 'pages', 'core.mjs')).href}?race=${Date.now()}`);
+    coreMod.mount(ctx);
+    await flush(10);
+
+    const card501 = env.document.querySelector('[data-card-id="501"]');
+    const card502 = env.document.querySelector('[data-card-id="502"]');
+    card501.querySelector('[data-card-quick="resolve"]').click();
+    await flush(2);
+    const prompt501 = card501.querySelector('[data-inline-prompt]');
+    prompt501.querySelector('input').value = '仅属于 501 的结案备注';
+    holdNextToken = true;
+    prompt501.querySelector('[data-inline-prompt-confirm]').click();
+    await flush(2);
+    assert.equal(typeof releaseResolveToken, 'function', '501 结案正在等待异步 tokenStore.get');
+
+    // 此时并发提交 502 的选项回答
+    card502.querySelector('[data-card-option="0"]').click();
+    card502.querySelector('[data-card-submit]').click();
+    await flush(6);
+
+    releaseResolveToken();
+    await flush(8);
+
+    const ans502 = posted.find(p => p.pathname === '/api/mobile/cards/502/answer');
+    const res501 = posted.find(p => p.pathname === '/api/mobile/cards/501/resolve');
+    assert.ok(ans502 && res501, '两笔并发请求均已发出');
+    assert.equal(ans502.body?.reason, undefined, '501 的结案 reason 绝不可泄漏到并发的 502 answer 请求体');
+    assert.equal(res501.body?.reason, '仅属于 501 的结案备注', '501 自身仍准确携带结案说明');
+  }
 });

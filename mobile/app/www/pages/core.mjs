@@ -786,12 +786,39 @@ export function mount(ctx) {
   refs.authorize = makeSection(todosEl, 'authorize', '执行授权');
 
   let write = null;
-  let nextWriteReason = null;
+  const pendingWriteReasons = new Map();
+  const queueWriteReason = (pathname, reason) => {
+    if (!pathname || typeof reason !== 'string' || !reason) return () => {};
+    const list = pendingWriteReasons.get(pathname) || [];
+    const entry = { reason, consumed: false };
+    list.push(entry);
+    pendingWriteReasons.set(pathname, list);
+    return () => {
+      if (entry.consumed) return;
+      const cur = pendingWriteReasons.get(pathname);
+      if (!cur) return;
+      const next = cur.filter(item => item !== entry);
+      if (next.length) pendingWriteReasons.set(pathname, next);
+      else pendingWriteReasons.delete(pathname);
+    };
+  };
+  const takeWriteReason = url => {
+    try {
+      const pathname = new URL(String(url), currentConsoleOrigin() || 'https://localhost').pathname;
+      const list = pendingWriteReasons.get(pathname);
+      if (!list?.length) return null;
+      const entry = list.shift();
+      entry.consumed = true;
+      if (!list.length) pendingWriteReasons.delete(pathname);
+      return entry.reason;
+    } catch { return null; }
+  };
   const writeFetchImpl = async (url, init) => {
-    const request = typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null;
+    const request = (typeof window !== 'undefined' && typeof window.fetch === 'function')
+      ? window.fetch.bind(window)
+      : (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
     if (!request) throw new Error('无法连接控制台，操作未提交，请重试');
-    const reasonOverride = nextWriteReason;
-    nextWriteReason = null;
+    const reasonOverride = takeWriteReason(url);
     if (reasonOverride && typeof init?.body === 'string') {
       try {
         const parsed = JSON.parse(init.body);
@@ -963,10 +990,12 @@ export function mount(ctx) {
     button.disabled = true;
     errorNode.hidden = true;
     quickNotice.hidden = true;
+    const cancelReason = action.id === 'resolve' && typeof action.reason === 'string' && action.reason
+      ? queueWriteReason(`/api/mobile/cards/${encodeURIComponent(String(item.id ?? '').trim())}/resolve`, action.reason)
+      : () => {};
     try {
       const client = await getCardWrite();
       if (!client || typeof client[action.method] !== 'function') throw new Error('操作通道不可用，请刷新后重试');
-      nextWriteReason = action.id === 'resolve' && typeof action.reason === 'string' && action.reason ? action.reason : null;
       const result = await client[action.method](item.id);
       clearTodoDraft(item.id);
       if (action.id !== 'delegate-return') await showHandledNotice(result, item);
@@ -979,28 +1008,32 @@ export function mount(ctx) {
       await reload();
       return true;
     } catch (error) {
-      nextWriteReason = null;
       errorNode.textContent = String(error?.message || '操作失败，请重试');
       errorNode.hidden = false;
       button.disabled = false;
       return false;
+    } finally {
+      cancelReason();
     }
   }
 
   async function ruleAction(rule, action, button, errorNode, reason = '') {
     button.disabled = true;
     errorNode.hidden = true;
+    const cancelReason = action === 'pause' && reason
+      ? queueWriteReason(`/api/mobile/rules/${encodeURIComponent(String(rule.id))}/pause`, reason)
+      : () => {};
     try {
-      nextWriteReason = action === 'pause' && reason ? reason : null;
       await write.ruleAction(rule.id, action);
       await reload();
       return true;
     } catch (error) {
-      nextWriteReason = null;
       errorNode.textContent = String(error?.message || '操作失败，请重试');
       errorNode.hidden = false;
       button.disabled = false;
       return false;
+    } finally {
+      cancelReason();
     }
   }
 
