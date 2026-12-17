@@ -18,6 +18,7 @@ const state = { snapshot: null, rules: [], sessions: [], projects: [], excludedP
 const archivedTranscriptCache = new Map();
 const archivedTranscriptInflight = new Map();
 const designDispatchUi = new Map();
+const sourceAuditSelections = new Map();
 let archivedViewSeq = 0;
 function clearArchivedView() { archivedViewSeq += 1; state.archivedView = ''; }
 const $ = id => document.getElementById(id);
@@ -616,7 +617,7 @@ function render() {
   progressState.className = `state-banner ${state.serialFailed ? 'error' : 'loading'}`;
   const work = renderWorkSections(view.snapshot, view.rules, agentNameMap(), state.detours || [], state.delegatedCards || []);
   replace('running-list', work.running); replace('retrying-list', work.retrying); replace('done-list', work.doneToday); replace('attention-list', work.attention); replace('environment-list', renderEnvironment(state.snapshot)); replace('timer-list', renderTimers({ ...state.snapshot, timers: timersForProject(state.snapshot.timers || [], state.rules, filter) }));
-  const cardNodes = renderCards(view.snapshot, view.rules, view.sessions, scopedAudits, cardFeedback);
+  const cardNodes = renderCards(view.snapshot, view.rules, view.sessions, scopedAudits, cardFeedback, sourceAuditSelections);
   decorateSourceAuditDesignGates(cardNodes, state.sourceAudits?.pendingCards || []);
   replace('rules-list', renderRules(view.snapshot, view.rules, state.models)); renderSessionsChrome(view.sessions); replace('runs-list', renderRuns(view.snapshot, view.rules)); replaceKeyedPreserving('cards-list', cardNodes, 'card', state.skipPinOnce); state.skipPinOnce = null;
   syncProjectFilter();
@@ -1155,18 +1156,32 @@ document.addEventListener('click', async event => {
     }
     if (action === 'view-archive') { const seq = ++archivedViewSeq; archivedTranscriptCache.delete(id); await Promise.all([!state.sessionPlatforms.length ? loadSessionPlatforms() : null, ensureArchivedTranscript(id)]); if (seq !== archivedViewSeq) return; state.archivedView = id; state.selectedSession = ''; render(); return; }
     if (action === 'design-challenge') {
-      const started = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/design-challenge`, { method: 'POST', body: JSON.stringify({}) });
-      showToast(`已启动只读设计挑战（${started.chain?.id?.slice(0, 12) || '进行中'}），完成后将自动回传本会话。`);
+      const targetSess = state.sessions.find(item => item.id === id) || null;
+      const digest = targetSess?.designChallenge?.digest || undefined;
+      const started = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/design-challenge`, {
+        method: 'POST',
+        body: JSON.stringify(digest ? { digest } : {}),
+      });
+      showToast(`已启动 100 倍只读设计挑战（${started.chain?.id?.slice(0, 12) || '进行中'}），完成后将按双轨自动回传本会话。`);
       await refresh();
       return;
     }
     if (action === 'source-audit-approve' || action === 'source-audit-dismiss') {
       const op = action === 'source-audit-approve' ? 'approve' : 'dismiss';
+      const cardEl = document.querySelector(`.source-audit-approval-card[data-source-audit-card="${CSS.escape(String(id))}"]`);
+      const checkboxes = cardEl ? [...cardEl.querySelectorAll('input[data-audit-finding-checkbox]')] : [];
+      const selectedFindingIds = checkboxes.length
+        ? checkboxes.filter(cb => cb.checked).map(cb => cb.value)
+        : (sourceAuditSelections.has(String(id)) ? [...sourceAuditSelections.get(String(id))] : undefined);
       try {
-        const decided = await api(`/api/source-audits/${encodeURIComponent(id)}/decision`, { method: 'POST', body: JSON.stringify({ action: op }) });
+        const payload = op === 'approve' && selectedFindingIds !== undefined
+          ? { action: op, selectedFindingIds }
+          : { action: op };
+        const decided = await api(`/api/source-audits/${encodeURIComponent(id)}/decision`, { method: 'POST', body: JSON.stringify(payload) });
         sourceAuditDesignGates.delete(id);
+        sourceAuditSelections.delete(String(id));
         showNotice(op === 'approve'
-          ? `已批准并自动创建优化 DAG（${decided.dagRun?.runId || decided.dagRun?.planId || '已启动'}）。`
+          ? `已批准所选跃迁项并自动创建优化 DAG（${decided.dagRun?.runId || decided.dagRun?.planId || '已启动'}）。`
           : '已归档体检报告，未改动代码。');
         await refresh();
         return;
@@ -1221,20 +1236,33 @@ document.addEventListener('click', async event => {
       return;
     }
     if (action === 'dispatch-plan') {
-      if (designDispatchUi.get(id)?.dispatching) return;
-      designDispatchUi.set(id, { dispatching: true, error: '' });
+      const prevUi = designDispatchUi.get(id) || {};
+      if (prevUi.dispatching) return;
+      const selectEl = document.querySelector(`.session-card[data-session="${CSS.escape(String(id))}"] select[data-dispatch-plan-select]`);
+      const targetSess = state.sessions.find(item => item.id === id) || null;
+      const chosenPlanId = selectEl?.value || prevUi.selectedPlanId || targetSess?.designDispatch?.planId || null;
+      designDispatchUi.set(id, { ...prevUi, selectedPlanId: chosenPlanId, dispatching: true, error: '' });
       render();
       try {
-        const result = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/dispatch-plan`, { method: 'POST', body: JSON.stringify({}) });
-        designDispatchUi.delete(id);
+        const result = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/dispatch-plan`, {
+          method: 'POST',
+          body: JSON.stringify(chosenPlanId ? { planId: chosenPlanId } : {}),
+        });
         const target = state.sessions.find(item => item.id === id);
         if (target && result.designDispatch) target.designDispatch = result.designDispatch;
+        if (result.deliveryPending || result.ok === false) {
+          designDispatchUi.set(id, { selectedPlanId: chosenPlanId, dispatching: false, error: '' });
+          showToast(`DAG 已建链（${result.runId || '在途'}），启动通知待补投，点击「补投调度会话」即可一键恢复。`);
+          await refresh();
+          return;
+        }
+        designDispatchUi.delete(id);
         showToast(result.idempotent
-          ? `该计划已派发给调度会话「${result.targetSessionTitle || result.targetSessionId?.slice(0, 8) || '调度'}」。`
-          : `计划已交给调度会话「${result.targetSessionTitle || result.targetSessionId?.slice(0, 8) || '调度'}」。`);
+          ? `该计划已派发给调度会话「${result.targetSessionTitle || result.targetSessionId?.slice(0, 8) || '调度'}」${result.runId ? `（${result.runId}）` : ''}。`
+          : `计划已交给调度会话「${result.targetSessionTitle || result.targetSessionId?.slice(0, 8) || '调度'}」${result.runId ? `（${result.runId}）` : ''}。`);
         await refresh();
       } catch (error) {
-        designDispatchUi.set(id, { dispatching: false, error: error?.message || '派发失败，请稍后重试' });
+        designDispatchUi.set(id, { selectedPlanId: chosenPlanId, dispatching: false, error: error?.message || '派发失败，请稍后重试' });
         render();
       }
       return;
@@ -1559,6 +1587,26 @@ document.addEventListener('change', async event => {
   // design:resume-platform-dropdown：记下存档卡的平台改选，轮询重建时据此恢复，继续调度以此为准。
   const resumeSelect = event.target instanceof HTMLSelectElement && event.target.dataset.resumePlatform ? event.target : null;
   if (resumeSelect) { state.resumePlatformChoice[resumeSelect.dataset.resumePlatform] = resumeSelect.value; return; }
+  const dispatchPlanSelect = event.target instanceof HTMLSelectElement && event.target.dataset.dispatchPlanSelect ? event.target : null;
+  if (dispatchPlanSelect) {
+    const sid = dispatchPlanSelect.dataset.dispatchPlanSelect;
+    const prev = designDispatchUi.get(sid) || {};
+    designDispatchUi.set(sid, { ...prev, selectedPlanId: dispatchPlanSelect.value });
+    render();
+    return;
+  }
+  const auditCheckbox = event.target instanceof HTMLInputElement && event.target.dataset.auditFindingCheckbox ? event.target : null;
+  if (auditCheckbox) {
+    const auditId = String(auditCheckbox.dataset.auditId || '');
+    const cardEl = auditCheckbox.closest('.source-audit-approval-card');
+    if (auditId && cardEl) {
+      const checkedSet = new Set(
+        [...cardEl.querySelectorAll('input[data-audit-finding-checkbox]:checked')].map(cb => cb.value),
+      );
+      sourceAuditSelections.set(auditId, checkedSet);
+    }
+    return;
+  }
   const input = event.target instanceof HTMLInputElement && event.target.classList.contains('session-attachment-input') ? event.target : null;
   if (!input) return;
   const sessionId = input.dataset.id || '';

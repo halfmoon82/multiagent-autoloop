@@ -554,6 +554,7 @@ async function sessionMessageRoute(res, url, route, ctx, body, req) {
   let result;
   try {
     result = await sessions.send(id, text, { interrupt: body.interrupt === true, ...(Array.isArray(body.attachments) && body.attachments.length ? { attachments: body.attachments } : {}) });
+    if (typeof ctx.annotateDesignSession === 'function') result = await ctx.annotateDesignSession(result);
   } catch (error) { auditFailure(ctx, req, 'session.message', fields); throw error; }
   audit(ctx, req, 'session.message', fields);
   jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
@@ -643,6 +644,7 @@ async function sessionCreateRoute(res, body, ctx, req) {
   let result;
   try {
     result = await sessions.start({ kind, prompt, project: known.path, platform, ...(attachments ? { attachments } : {}) });
+    if (typeof ctx.annotateDesignSession === 'function') result = await ctx.annotateDesignSession(result);
   } catch (error) { auditFailure(ctx, req, 'session.create', fields); throw error; }
   audit(ctx, req, 'session.create', fields);
   jsonResponse(res, 201, { ...result, sourceDeviceId: ctx.device.id });
@@ -682,7 +684,10 @@ async function sessionApprovePlanRoute(res, url, route, ctx, req) {
   if (!id) fail(404);
   const fields = { sessionId: id, sourceDeviceId: ctx.device.id };
   let result;
-  try { result = await sessions.approvePlan(id); } catch (error) { auditFailure(ctx, req, 'session.approve', fields); throw error; }
+  try {
+    result = await sessions.approvePlan(id);
+    if (typeof ctx.annotateDesignSession === 'function') result = await ctx.annotateDesignSession(result);
+  } catch (error) { auditFailure(ctx, req, 'session.approve', fields); throw error; }
   audit(ctx, req, 'session.approve', fields);
   jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
 }

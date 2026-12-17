@@ -11,6 +11,7 @@ import { normalizeProjectPath } from './dag.mjs';
 import { defaultModelOf, resolveSessionExecution } from './session-execution.mjs';
 import { resolveExecutable } from './platform-probe.mjs';
 import { localConsoleUrl } from './console-acp-plugin.mjs';
+import { readSessionDesign } from './design-confirm.mjs';
 import {
   applyOptStageFailover,
   buildOptReport,
@@ -30,9 +31,11 @@ import {
   optKey,
   optStageAgentId,
   optStageEventType,
+  parseDesignChallengeDualTrack,
   parseSourceAuditOutcome,
   pickFallbackOptPlatform,
   redactOptText,
+  resolveSourceAuditFindingSubset,
   selectOptChainRoster,
   validateOptRequest,
 } from './opt-chain.mjs';
@@ -278,6 +281,9 @@ function loadArchivedChallengeSession(root, session) {
       if (!existsSync(confirmFile)) continue;
       try { designConfirm = JSON.parse(readFileSync(confirmFile, 'utf8')); break; } catch { /* ignore */ }
     }
+  }
+  if (!designConfirm && (archived.cwd || archived.project)) {
+    designConfirm = readSessionDesign(archived.cwd || archived.project);
   }
   const extraArtifacts = [];
   const regFile = path.join(root, 'session-artifacts', `${session}.json`);
@@ -1026,11 +1032,14 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
     id: chain.id, mode: chain.mode || 'source-audit', backgroundAudit: Boolean(chain.backgroundAudit),
     project: chain.project, snapshotPath: chain.snapshotPath || null, snapshotCommit: chain.snapshotCommit || null,
     proposalPath: chain.proposalPath || null, frozenDocs: chain.frozenDocs || [],
-    session: chain.session ?? null, planDigest: chain.planDigest ?? null,
+    session: chain.session ?? null, challengePhase: chain.challengePhase ?? null,
+    planDigest: chain.planDigest ?? null, wishDigest: chain.wishDigest ?? null,
     resumedFrom: chain.resumedFrom || null, lockedFiles: chain.lockedFiles || [],
     directions: chain.directions || [], request: chain.request, roster: chain.roster,
     status: chain.status, evidence: chain.evidence, failures: chain.failures || [], error: chain.error,
-    auditOutcome: chain.auditOutcome || null, approvalState: chain.approvalState || null,
+    challengeOutcome: chain.challengeOutcome || null, dualTrackResultPath: chain.dualTrackResultPath || null,
+    auditOutcome: chain.auditOutcome || null, approvedFindingIds: chain.approvedFindingIds || null,
+    approvalState: chain.approvalState || null,
     approvalPending: Boolean(chain.approvalPending), approvalReason: chain.approvalReason || null,
     approvalError: chain.approvalError || null, approvalIdempotencyKey: chain.approvalIdempotencyKey || null,
     archivedSilent: Boolean(chain.archivedSilent), candidatePlan: chain.candidatePlan || null,
@@ -1090,6 +1099,40 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       chain.reported = true; chain.reportedAt = now();
       evidence(chain); save(state); result.reported.push(chain.id);
       return;
+    }
+    if (chain.mode === 'design-challenge' && chain.status === 'done') {
+      const finalEv = [...(chain.evidence || [])].reverse().find(item => item?.eventId) || null;
+      const finalDisk = finalEv?.eventId && existsSync(resultPath(root, finalEv.eventId))
+        ? readJson(resultPath(root, finalEv.eventId), null)
+        : null;
+      const dualOutcome = parseDesignChallengeDualTrack(chain, finalDisk ? [finalDisk] : []);
+      chain.challengeOutcome = dualOutcome;
+      const chainResultFile = resultPath(root, chain.id);
+      mkdirSync(path.join(root, 'opt-chains'), { recursive: true, mode: 0o700 });
+      atomic(chainResultFile, {
+        chainId: chain.id,
+        mode: 'design-challenge',
+        session: chain.session,
+        project: chain.project,
+        phase: chain.challengePhase || (chain.wishDigest && !chain.planDigest ? 'early-wish' : 'plan'),
+        digest: chain.planDigest || chain.wishDigest || chain.request?.digest || null,
+        wishDigest: chain.wishDigest || null,
+        planDigest: chain.planDigest || null,
+        dualTrack: dualOutcome.dualTrack,
+        engineeringFixes: dualOutcome.engineeringFixes,
+        boldProposals: dualOutcome.boldProposals,
+        filteredUnverifiedCount: dualOutcome.filteredUnverifiedCount,
+        updatedAt: now(),
+      });
+      if (finalEv?.eventId && finalDisk && dualOutcome.dualTrack) {
+        atomic(resultPath(root, finalEv.eventId), {
+          ...finalDisk,
+          dualTrack: true,
+          engineeringFixes: dualOutcome.engineeringFixes,
+          boldProposals: dualOutcome.boldProposals,
+        });
+      }
+      chain.dualTrackResultPath = chainResultFile;
     }
     evidence(chain); save(state);
     try {
@@ -1207,7 +1250,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
     save(state);
     return environment;
   }
-  async function register({ session = null, project, request, consoleUrl, mode, backgroundAudit = false, deferStart = false, planDigest = null, directions, triggerSource = null, artifacts = null, challengeMaterial, sessionMessages = null }) {
+  async function register({ session = null, project, request, consoleUrl, mode, backgroundAudit = false, deferStart = false, challengePhase = null, planDigest = null, wishDigest = null, directions, triggerSource = null, artifacts = null, challengeMaterial, sessionMessages = null }) {
     const effectiveMode = mode || request?.mode || 'source-audit';
     if (!OPT_MODES.includes(effectiveMode)) throw new Error('opt-chain: mode 无效');
     const isBackgroundAudit = effectiveMode === 'source-audit' && (backgroundAudit === true || !session);
@@ -1219,29 +1262,36 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
     if (effectiveMode === 'design-challenge' && planDigest && request.digest && String(planDigest).trim() !== String(request.digest).trim()) {
       throw new Error('设计挑战 planDigest 与 request.digest 不一致，拒绝发起盲审');
     }
-    let effectiveDigest = planDigest || request.digest || null;
+    let effectiveDigest = planDigest || wishDigest || request.digest || null;
+    let resolvedPhase = challengePhase || null;
+    let resolvedWishDigest = wishDigest || null;
     let resolvedMaterial = null;
     if (effectiveMode === 'design-challenge') {
       if (challengeMaterial !== undefined) {
         resolvedMaterial = normalizeDesignChallengeMaterial(challengeMaterial, { expectedDigest: effectiveDigest });
         effectiveDigest ||= resolvedMaterial.digest;
+        resolvedPhase ||= challengeMaterial?.phase || (resolvedWishDigest ? 'early-wish' : 'plan');
       } else {
         const archived = loadArchivedChallengeSession(root, session);
         if (archived) {
           const mergedArtifacts = [...(Array.isArray(artifacts) ? artifacts : []), ...archived.artifacts];
           const extracted = extractDesignChallengeMaterial(archived.session, { artifacts: mergedArtifacts });
           const isRealDigest = typeof effectiveDigest === 'string' && /^[0-9a-f]{24}$/.test(effectiveDigest);
-          if (extracted.hasPlan) {
+          if (extracted.hasPlan || extracted.hasWish) {
             if (!effectiveDigest) {
               resolvedMaterial = extracted;
               effectiveDigest = extracted.digest;
+              resolvedPhase ||= extracted.phase;
+              resolvedWishDigest ||= extracted.wishDigest;
             } else if (extracted.digest === effectiveDigest) {
               resolvedMaterial = extracted;
+              resolvedPhase ||= extracted.phase;
+              resolvedWishDigest ||= extracted.wishDigest;
             } else if (isRealDigest) {
               throw new Error('设计挑战方案正文摘要与请求 digest 不一致（方案已变更），拒绝发起盲审');
             }
           } else if (!effectiveDigest || isRealDigest) {
-            throw new Error('设计挑战缺少成型方案正文，拒绝发起空哈希盲审');
+            throw new Error('设计挑战缺少成型方案正文或有效早期需求，拒绝发起空哈希盲审');
           }
         }
       }
@@ -1258,10 +1308,10 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
           return structuredClone(running);
         }
       }
-      // 同一设计会话同一方案版本：活跃或已完成时幂等复用；先前失败允许重新发起新尝试。
+      // 同一设计会话同一方案/愿景版本：活跃或已完成时幂等复用；先前失败允许重新发起新尝试。
       if (effectiveMode === 'design-challenge' && effectiveDigest) {
         const existing = entries.find(c => c.mode === 'design-challenge' && c.session === session && c.project === project
-          && (c.planDigest === effectiveDigest || c.request?.digest === effectiveDigest)
+          && (c.planDigest === effectiveDigest || c.wishDigest === effectiveDigest || c.request?.digest === effectiveDigest)
           && (c.status === 'active' || c.status === 'done'));
         if (existing) {
           if (existing.status === 'active') await ensureSweepRuleResumed();
@@ -1302,6 +1352,8 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
         evidencePath: path.join(directory, `${id}.json`),
       };
       if (effectiveDigest) chain.planDigest = String(effectiveDigest);
+      if (resolvedPhase) chain.challengePhase = String(resolvedPhase);
+      if (resolvedWishDigest) chain.wishDigest = String(resolvedWishDigest);
       if (isBackgroundAudit) chain.directions = normalizeAuditDirections(directions || request.directions);
       if (triggerSource) chain.triggerSource = String(triggerSource);
       if (consoleUrl) chain.consoleUrl = consoleUrl;
@@ -1323,12 +1375,18 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
       return structuredClone(chain);
     });
   }
-  async function approveSourceAudit(chainId, { approve = true, by = '主人', source = 'web', createDag, plan: overridePlan } = {}) {
+  async function approveSourceAudit(chainId, { approve = true, selectedFindingIds, by = '主人', source = 'web', createDag, plan: overridePlan } = {}) {
     return locked(async () => {
       const state = readState(root);
       const chain = state.chains[String(chainId || '')];
       if (!chain || chain.mode !== 'source-audit') throw new Error('源码体检记录不存在');
       if (chain.status !== 'done' || !chain.auditOutcome?.hasHighValue) throw new Error('该体检没有等待确认的高价值存活项');
+      if (approve && chain.approvalState === 'approved') {
+        if (selectedFindingIds !== undefined) {
+          resolveSourceAuditFindingSubset(chain, selectedFindingIds, { requireExplicitForV2: false });
+        }
+        return structuredClone(chain);
+      }
       if (chain.approvalState === 'approved' || chain.approvalState === 'dismissed') {
         return structuredClone(chain);
       }
@@ -1344,10 +1402,17 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
         return structuredClone(chain);
       }
       if (typeof createDag !== 'function') throw new Error('缺少 DAG 创建通道，无法自动建 DAG 执行');
-      const plan = overridePlan || chain.candidatePlan || buildSourceAuditDagPlan(chain, chain.auditOutcome);
-      const idempotencyKey = `${chain.id}:${plan.plan_id}`;
+      const subset = resolveSourceAuditFindingSubset(chain, selectedFindingIds, { requireExplicitForV2: false });
+      const newlyLocked = !Array.isArray(chain.approvedFindingIds) || chain.approvedFindingIds.length === 0;
+      if (newlyLocked) {
+        chain.approvedFindingIds = subset.approvedFindingIds;
+      }
+      const subsetOutcome = { ...chain.auditOutcome, findings: subset.selectedFindings };
+      const plan = overridePlan || buildSourceAuditDagPlan(chain, subsetOutcome);
+      const idempotencyKey = `${chain.id}:${plan.plan_id}:${optKey(chain.approvedFindingIds.join(','))}`;
       chain.candidatePlan = plan;
       chain.approvalIdempotencyKey = idempotencyKey;
+      evidence(chain); save(state);
       try {
         const created = await createDag(structuredClone(chain), structuredClone(plan), { idempotencyKey });
         if (created?.status === 202 || created?.pending === true || created?.creating === true) {
@@ -1375,6 +1440,9 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
         evidence(chain); save(state);
         return structuredClone(chain);
       } catch (error) {
+        if (newlyLocked && error?.code === 'DESIGN_BASELINE_MISSING' && !chain.dagRunId) {
+          delete chain.approvedFindingIds;
+        }
         chain.approvalState = 'pending';
         chain.approvalPending = false;
         chain.approvalError = redactOptText(error?.message || '自动创建 DAG 失败', 400);

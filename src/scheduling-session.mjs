@@ -8,7 +8,8 @@ import { decideByKind, mergeCall, detectPrCreated, isReadOnlyInspectionCommand }
 import { buildReviewRequest } from './pr-review-chain.mjs';
 import { prRouteFor, skipReview } from './pr-review-sweep.mjs';
 import { postReviewRequestEvent } from './hub.mjs';
-import { extractOptChainRequest, redactOptText } from './opt-chain.mjs';
+import { extractDesignChallengeMaterial, extractOptChainRequest, optKey, redactOptText } from './opt-chain.mjs';
+import { validateCardQuality } from './card-quality.mjs';
 import { loadConsoleConfig } from './config.mjs';
 import { verifyDocsOnlyPush } from './protected-push.mjs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -43,7 +44,8 @@ import { probeClaudeModels } from './acp-probe.mjs';
 import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
 import { isCloseoutNudge, isCloseoutReport, isCloseoutReportComplete, ensureCloseoutMission } from './session-closeout.mjs';
 import { archivedTaskTitleText, diagnoseTaskTitleResult, initialTaskTitle, semanticTaskTitle, summarizeLightTaskTitle, taskTitleSource } from './session-title.mjs';
-import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, DecisionCardError } from './decision-card.mjs';
+import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, validateDecision, DecisionCardError } from './decision-card.mjs';
+import { createDesignConfirmService } from './design-confirm.mjs';
 import { loadEnabledAcpMcpServers } from './session-plugins.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -370,6 +372,11 @@ function toPublicSession(record) {
     pendingPermissions: [...(record.pendingPermissions?.values() || [])].map(item => ({ id: item.id, toolKind: item.toolKind, title: item.title, command: item.command, paths: item.paths, reason: item.reason, canAlways: Boolean(item.allowAlwaysOptionId), at: item.at })),
     // 设计会话产品决策卡（设计稿 ⑨）：合格卡（待决/已选定）与退回记录（只有编号与原因，不展示卡片内容）。
     ...(() => { const view = publicDecisions(record.decisions); return { decisions: view.decisions, decisionRejects: view.rejected }; })(),
+    dualTrackChallenge: record.lastDualTrackChallenge ? structuredClone(record.lastDualTrackChallenge) : null,
+    ...((record.kind || 'scheduling') === 'design' && record.specDigest ? { specDigest: record.specDigest } : {}),
+    ...((record.kind || 'scheduling') === 'design' && Array.isArray(record.artifacts)
+      ? { artifacts: structuredClone(record.artifacts) }
+      : {}),
     // 「建议改开设计会话」卡（设计稿 ②）：只属于普通会话；null = 没有建议。
     upgrade: record.upgrade ? { score: record.upgrade.score, reason: record.upgrade.reason, status: record.upgrade.status, suggestedAt: record.upgrade.suggestedAt || null,
       chosenAt: record.upgrade.chosenAt || null, by: record.upgrade.by || null, source: record.upgrade.source || null,
@@ -440,8 +447,9 @@ function defaultReviewDispatch(hubConfig) {
 export const PLAN_APPROVED_NOTIFY_TEXT = '【控制台】主人已在界面确认计划并放行落盘：现在可以写工作区，请按 AGENTS.md §10 立即落盘并登记 GitHub 事项；docs/dag-plans/<plan>.json 顶层必须带 "status": "confirmed"，多业务节点计划必须包含 integration-review（"integration_review": true, "files": []）。';
 
 export class SchedulingSessionManager {
-  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false, summarizeTitle = null, titleTimeoutMs = 8000, sessionPlugins = null, dagService = null, consoleDir = null, projectRoots = null, rulesFile = null, dagCreateWaitMs = undefined } = {}) {
+  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false, summarizeTitle = null, titleTimeoutMs = 8000, sessionPlugins = null, dagService = null, designConfirm = null, consoleDir = null, projectRoots = null, rulesFile = null, dagCreateWaitMs = undefined } = {}) {
     this.cwd = path.resolve(cwd);
+    this.designConfirm = designConfirm;
     // 本机 worker 容量：只用来把排队原因说准（同会话/同规则/容量满），不参与调度裁定；缺失时界面不编造数字。
     this.workerCapacity = Number.isSafeInteger(workerCapacity) && workerCapacity > 0 ? workerCapacity : null;
     this.writableDir = writableDir ? path.resolve(writableDir) : null;
@@ -1658,6 +1666,87 @@ export class SchedulingSessionManager {
       && raw.includes('【跨平台优化编排结论】') && [...(record.messages || []), ...(record.queue || [])].some(message => message.text === raw)) return toPublicSession(record);
     if (!interrupt || raw) this.#checkWorkspace(record);
     let enriched = raw;
+    // 100 倍设计挑战双轨回传处理：轨 A（engineeringFixes）静默吸收零出卡，轨 B（boldProposals）仅对经第 2 棒原始源码验真且通过决策卡校验的条目生成 decisions[]；
+    // 迟到旧版本挑战回执（bound-digest 与当前会话版本不一致或计划已放行）按绑定 digest 归档，绝不污染新版计划或误放行。
+    const optChallengeMatch = record.kind === 'design' && raw.includes('【跨平台优化编排结论】')
+      ? /(?:^|\n)opt-chain:(opt-[a-f0-9]{24})(?:\n|$)/.exec(raw)
+      : null;
+    if (optChallengeMatch) {
+      const chainId = optChallengeMatch[1];
+      const boundDigest = /(?:^|\n)bound-digest:([0-9a-f]{24})(?:\n|$)/.exec(raw)?.[1] || null;
+      let dualDisk = null;
+      if (this.runtimeRoot) {
+        const resultFile = path.join(this.runtimeRoot, 'opt-chains', `${optKey(chainId)}.result.json`);
+        if (existsSync(resultFile)) {
+          try { dualDisk = JSON.parse(readFileSync(resultFile, 'utf8')); } catch { dualDisk = null; }
+        }
+      }
+      const effectiveBound = boundDigest || (typeof dualDisk?.digest === 'string' && dualDisk.digest.trim() ? dualDisk.digest.trim() : null);
+      const currentMaterial = extractDesignChallengeMaterial(this.#annotateChallengeSessionView(record));
+      const currentDigest = currentMaterial.digest || null;
+      const wrongSession = Boolean(dualDisk?.session && dualDisk.session !== record.id);
+      const isStaleVersion = Boolean(
+        wrongSession
+        || record.planApproved === true
+        || (effectiveBound && currentDigest && effectiveBound !== currentDigest),
+      );
+      if (isStaleVersion) {
+        record.staleChallengeReceipts = [
+          ...(Array.isArray(record.staleChallengeReceipts) ? record.staleChallengeReceipts : []),
+          {
+            chainId,
+            boundDigest: effectiveBound,
+            currentDigest,
+            archivedAt: this.now().toISOString(),
+          },
+        ].slice(-20);
+        this.#persist(record);
+        if (wrongSession) return toPublicSession(record);
+        enriched = `【版本归档提示：以下设计挑战回执绑定旧版摘要 ${effectiveBound || '未知'}，当前会话已推进至新版 ${currentDigest || '已放行'}；已按原版本归档备查，严禁覆盖当前版本决策或自动放行计划】\n\n${enriched}`;
+      } else if (dualDisk && (Array.isArray(dualDisk.engineeringFixes) || Array.isArray(dualDisk.boldProposals))) {
+        const engineeringFixes = Array.isArray(dualDisk.engineeringFixes) ? dualDisk.engineeringFixes : [];
+        const rawProposals = Array.isArray(dualDisk.boldProposals) ? dualDisk.boldProposals : [];
+        const acceptedBoldCards = [];
+        record.decisions ||= createDecisionState();
+        for (const proposal of rawProposals) {
+          if (!proposal || typeof proposal !== 'object') continue;
+          const evidenceRef = String(proposal.evidenceRef || proposal.sourceEvidence || '').trim();
+          if (proposal.verifiedBySource !== true || !evidenceRef) continue;
+          const validated = validateDecision(proposal);
+          if (!validated.ok) continue;
+          const quality = validateCardQuality({
+            title: validated.decision.question,
+            background: validated.decision.impact,
+            reason: validated.decision.reason,
+            options: validated.decision.options,
+            recommendation: validated.decision.recommendation,
+            recommendationReason: validated.decision.reason,
+          });
+          if (!quality.ok) continue;
+          const existingCard = record.decisions.decisions[validated.decision.id];
+          if (existingCard?.status === 'chosen') continue;
+          delete record.decisions.rejected[validated.decision.id];
+          if (!existingCard) record.decisions.order.push(validated.decision.id);
+          record.decisions.decisions[validated.decision.id] = {
+            ...validated.decision,
+            status: 'pending',
+            chosen: null,
+            createdAt: existingCard?.createdAt || this.now().toISOString(),
+          };
+          acceptedBoldCards.push(validated.decision.id);
+        }
+        if (acceptedBoldCards.length) this.#saveDecisions(record);
+        record.lastDualTrackChallenge = {
+          chainId,
+          boundDigest: effectiveBound || currentDigest,
+          phase: dualDisk.phase || currentMaterial.phase || 'plan',
+          engineeringFixes,
+          boldProposals: acceptedBoldCards,
+          receivedAt: this.now().toISOString(),
+        };
+        this.#persist(record);
+      }
+    }
     // 附件清单不占用户正文额度：数量不限时清单随文件数增长（内联正文另有总预算），上限 = 正文额度 + 清单长度。
     let attachmentChars = 0;
     if (!interrupt && attachments.length) {
@@ -2128,6 +2217,15 @@ ${manifest}`;
     if (record.closed || record.status === 'error') return;
     if (record.status === 'idle') { this.#runTurn(record, text); return; }
     record.queue.unshift({ id: randomUUID(), text, at: this.now().toISOString(), system: true });
+  }
+
+  #annotateChallengeSessionView(record) {
+    const publicView = toPublicSession(record);
+    if ((record.kind || 'scheduling') !== 'design' || publicView.designConfirm) return publicView;
+    const service = this.designConfirm || createDesignConfirmService({ root: this.runtimeRoot || null });
+    return service && typeof service.annotate === 'function'
+      ? (service.annotate([publicView])[0] || publicView)
+      : publicView;
   }
 
   #saveDecisions(record) {
@@ -3437,7 +3535,25 @@ ${manifest}`;
             const request = extractOptChainRequest(reply);
             if (request) {
               record.status = 'running';
-              await this.optChain.register({ session: record.id, project: record.cwd, request });
+              const extra = request.mode === 'design-challenge'
+                ? (() => {
+                    const view = this.#annotateChallengeSessionView(record);
+                    const mat = extractDesignChallengeMaterial(view);
+                    return {
+                      ...(Array.isArray(view.artifacts) ? { artifacts: view.artifacts } : {}),
+                      ...(Array.isArray(view.messages) ? { sessionMessages: view.messages } : {}),
+                      ...(mat.digest && (!request.digest || request.digest === mat.digest)
+                        ? {
+                            challengePhase: mat.phase,
+                            planDigest: mat.digest,
+                            wishDigest: mat.wishDigest || null,
+                            challengeMaterial: { phase: mat.phase, digest: mat.digest, content: mat.content, truncated: mat.truncated },
+                          }
+                        : {}),
+                    };
+                  })()
+                : {};
+              await this.optChain.register({ session: record.id, project: record.cwd, request, ...extra });
             }
           } catch (optError) {
             this.#pushMessage(record, 'agent', `优化编排登记失败：${redactOptText(optError.message, 500)}。原设计任务仍待完成，请核实后继续，不把未核验内容当成结论。`);
