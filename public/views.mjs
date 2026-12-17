@@ -1385,7 +1385,10 @@ function renderChainRow(chain, sessions, rules, openCards, lines, allChains = []
 function runRow(item) {
   const row = el('div', 'list-row'); row.dataset.run = String(item.id);
   const text = el('div');
-  const project = el('span', 'chip', `项目 · ${item.projectName || projectName(item.project)}`); if (item.project && item.project !== '未识别') project.title = item.project;
+  const project = item.scopeLabel
+    ? el('span', 'chip', `范围 · ${item.scopeLabel}`)
+    : el('span', 'chip', `项目 · ${item.projectName || projectName(item.project)}`);
+  if (item.project && item.project !== '未识别') project.title = item.project;
   const metaLine = el('div', 'row-meta'); metaLine.append(project, document.createTextNode(` · ${item.status}${item.attempts ? ` · 第 ${item.attempts} 次` : ''}${item.agent ? ` · 执行 · ${item.agent}` : ''} · 模型 · ${item.model}`));
   text.append(el('div', 'row-title', `#${item.id} · ${item.rule}`), metaLine);
   // #75：每条在途轮次都显式显示任务摘要 + 任务编号。上游文本一律 textContent。
@@ -1411,8 +1414,9 @@ function detourItems(detours, rules, now = new Date()) {
     .slice(0, 5)
     .map((detour) => {
       const blocked = detour.blockedModel ? `${detour.blockedAgent}/${detour.blockedModel}` : detour.blockedAgent;
-      const firstRule = detour.rules[0]?.name;
-      const project = firstRule ? ruleProject(rules, firstRule) : '';
+      const ruleCount = Array.isArray(detour.rules) ? detour.rules.length : 0;
+      const projectSet = new Set((detour.rules || []).map(rule => ruleProject(rules, rule?.name)));
+      const project = ruleCount === 1 ? ruleProject(rules, detour.rules[0]?.name) : '';
       // 核实方式必须如实：无探测命令的绕行只能人工回归，不能显示成等待自动探测。
       const count = Number(detour.probeCount) || 0;
       const cooldown = Number(detour.cooldownMinutes) || 30;
@@ -1426,6 +1430,7 @@ function detourItems(detours, rules, now = new Date()) {
         : `绕行中 · 自动核实 ${count > 0 ? `已探测 ${count} 次` : '待首次探测'}${nextIn !== null ? `，约 ${nextIn} 分后下一次` : ''}`;
       return {
         id: detour.id, rule: '频限绕行',
+        ...(ruleCount > 1 ? { scopeLabel: projectSet.size > 1 ? `跨项目 · ${ruleCount} 条规则` : `${ruleCount} 条规则` } : {}),
         ...(project ? { project, projectName: projectName(project) } : {}),
         status,
         agent: detour.fallbackAgent || '未配置', model: blocked || '未配置', text: detour.evidence || '',

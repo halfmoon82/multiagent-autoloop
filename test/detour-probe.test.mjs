@@ -25,6 +25,19 @@ test('console-acp uses the ACP one-shot probe and preserves exact model argument
   assert.equal(probeCommand({ use: 'console-acp' }), null);
 });
 
+test('agy acp 子命令去掉 acp 改走单轮 -p，覆盖 model 时不重复 --model', () => {
+  assert.deepEqual(probeCommand({
+    use: 'hub-acp',
+    command: ['/Users/test/.local/bin/agy', 'acp', '--model', 'gemini-4-carbon-medium'],
+    model: 'gemini-4-carbon-medium',
+  }), ['/Users/test/.local/bin/agy', '-p', '只回复ok两个字母', '--model', 'gemini-4-carbon-medium']);
+  assert.deepEqual(probeCommand({
+    use: 'acp',
+    command: ['/fixture/agy', 'acp', '--model=old-model', '--sandbox'],
+    model: 'new-model',
+  }), ['/fixture/agy', '--sandbox', '-p', '只回复ok两个字母', '--model', 'new-model']);
+});
+
 test('claude program 追加 -p ping 与 --model', () => {
   const command = probeCommand({ use: 'claude', program: '/pilot/bin/claude-real-home.sh', model: 'opus' });
   assert.deepEqual(command, ['/pilot/bin/claude-real-home.sh', '-p', '只回复ok两个字母', '--model', 'opus']);

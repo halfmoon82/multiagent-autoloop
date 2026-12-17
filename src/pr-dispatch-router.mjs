@@ -14,6 +14,7 @@ export async function routePrEvents({ events, project, rules, readRules = async 
   const repo = await repoOf(project);
   if (!repo) throw new Error('无法核验项目仓库');
   let count = 0;
+  const superseded = [];
   for (const event of events) {
     const role = /\.pr\.(review|rework)$/.exec(String(event?.type || ''))?.[1];
     if (!role) continue;
@@ -24,7 +25,10 @@ export async function routePrEvents({ events, project, rules, readRules = async 
     const result = await execute(gh, ['pr', 'view', String(pr), '--repo', repo, '--json', 'state,headRefOid,changedFiles'], { cwd: project, timeout: 30000, maxBuffer: 1024 * 1024 });
     const found = JSON.parse(result.stdout);
     if (found.state !== 'OPEN') throw new Error('PR 已关闭或合并');
-    if (detail.headSha && !String(detail.headSha).startsWith('rework-') && detail.headSha !== found.headRefOid) throw new Error('PR 提交已变化');
+    // 作者在登记与派发之间又推了提交（2026-12-17 实证：登记 35 秒后 head 前进，整轮连败 3 次）：
+    // 这条事件审的是旧提交，派下去也会被「审后有新提交」拒合。跳过它、继续处理同一轮里的其他事件，
+    // 让审阅链巡检补投的新提交事件照常分档；全部事件都过期时不再判失败，由巡检的下一次 head 变动重投。
+    if (detail.headSha && !String(detail.headSha).startsWith('rework-') && detail.headSha !== found.headRefOid) { superseded.push(pr); continue; }
     const files = await completePrFiles({ repo, number: pr, headSha: found.headRefOid, changedFiles: found.changedFiles, cwd: project, gh }, { execute });
     const currentRules = await readRules();
     const type = prDispatchType(currentRules, event.type, prDispatchTier(files, role === 'review' ? 'review' : 'dev'));
@@ -37,6 +41,7 @@ export async function routePrEvents({ events, project, rules, readRules = async 
     if (!posted?.duplicate && (!Array.isArray(posted?.routed) || posted.routed.length !== 1)) throw new Error('PR 分档事件没有唯一接收规则');
     count++;
   }
-  if (!count) throw new Error('没有可分档的 PR 事件');
-  return count;
+  const stale = [...new Set(superseded)];
+  if (!count && !stale.length) throw new Error('没有可分档的 PR 事件');
+  return { dispatched: count, stale };
 }

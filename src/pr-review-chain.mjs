@@ -107,8 +107,10 @@ function flagValue(tokens, long, short = null) {
  * --head 取值可带 `owner:branch`，只留分支名；缺 --head 时返回 head=null，由调用方回退当前分支。
  */
 export function parsePrCreate(command) {
+  let cwd = null;
   for (const statement of splitStatements(command)) {
     const tokens = words(statement);
+    if (tokens[0] === 'cd' && tokens.length === 2 && !/[~$*?]/.test(tokens[1])) cwd = tokens[1];
     const at = tokens.findIndex((token, i) => token === 'gh' && tokens[i + 1] === 'pr' && tokens[i + 2] === 'create');
     if (at < 0) continue;
     const rest = tokens.slice(at + 3);
@@ -118,7 +120,7 @@ export function parsePrCreate(command) {
     const base = flagValue(rest, '--base', '-B');
     if (head && !BRANCH_RE.test(head)) return null;
     if (repo && !REPO_RE.test(repo)) return null;
-    return { head: head || null, repo: repo || null, base: base || null };
+    return { head: head || null, repo: repo || null, base: base || null, ...(cwd ? { cwd } : {}) };
   }
   return null;
 }
@@ -164,8 +166,12 @@ export function buildReviewRequest({ repo, pr, branch, headSha = '', session = n
  * MERGED: #<n> | VERDICT: CHANGES | VERDICT: CLEAN <sha> | VERDICT: APPROVE-PENDING-CONFIRM
  * REWORK-DONE: <n> | REWORK-BLOCKED: <原因> | SKIPPED: <原因> | BLOCKED: <原因> | NEED-DESIGN-CONFIRM
  */
-export function parseReviewVerdict(summary) {
-  const line = String(summary ?? '').trim().split('\n')[0].trim();
+// 结论行必须独立成行：模型常先在前面写一两句过程（2026-12-17 实证 run 60711 第三行才是 VERDICT: CHANGES），
+// 只认第一行会把真结论当 unknown 丢掉、返工与合并都不触发。允许结论行落在开头几行，但必须整行以判定词开头，
+// 避免正文里顺口提到的「VERDICT: CLEAN」被误判。
+const VERDICT_SCAN_LINES = 10;
+
+function verdictOfLine(line) {
   let m;
   if ((m = /^MERGED:\s*#?(\d+)/.exec(line))) return { kind: 'merged', pr: Number(m[1]), line };
   if (/^VERDICT:\s*CHANGES\b/.test(line)) return { kind: 'changes', line };
@@ -177,7 +183,19 @@ export function parseReviewVerdict(summary) {
     return { kind: 'rework-done', count: cnt ? Number(cnt[1]) : null, line };
   }
   if (/^(REWORK-BLOCKED|BLOCKED):/.test(line)) return { kind: 'blocked', line };
-  return { kind: 'unknown', line };
+  return null;
+}
+
+export function parseReviewVerdict(summary) {
+  const lines = String(summary ?? '').trim().split('\n').map(part => part.trim());
+  const first = lines[0] ?? '';
+  const direct = verdictOfLine(first);
+  if (direct) return direct;
+  for (const line of lines.slice(1, VERDICT_SCAN_LINES)) {
+    const found = line && verdictOfLine(line);
+    if (found) return found;
+  }
+  return { kind: 'unknown', line: first };
 }
 
 /**
@@ -327,6 +345,7 @@ export function generatedPrRules({ project, source, reviewTo, reworkTo }) {
     prompt: [
       '你是开发 worker。事件 subject=pr-<编号>，detail 含 pr/branch/repo/reviewRun；审阅 findings 见 PR 评论与该审阅轮输出（核实后再修，不盲从）。',
       'git fetch origin；在该分支既有 worktree 工作，不存在则 git worktree add .worktrees/<kebab> origin/<分支>。逐条修复并补回归测试；按本项目 AGENTS.md 的测试命令全量跑绿；小步提交 push 到原分支（不新开 PR、不合并、不 force push、不删远端分支、不直推 main）。',
+      '命令重定向与临时文件一律写在项目工作区内（如 .tmp/），不要写 /tmp 或项目外路径——后台 worker 无法补问，越界写入会让整轮被拒。',
       '输出第一行「REWORK-DONE: <条数>」或「REWORK-BLOCKED: <原因>」，其后附逐条处理说明。',
       '禁止在回执中自设 timers / later 定时复查闹钟（PR 审阅与返工闭环由控制台无模型巡检事件驱动；无改动或被阻塞时直接输出 REWORK-DONE: 0 或 REWORK-BLOCKED: <原因>）。',
     ].join('\n'),
