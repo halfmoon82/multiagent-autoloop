@@ -36,6 +36,9 @@ const LEGACY_VERSIONS = new Set([1, 2, 3]);
 const REFRESH_TTL_MS = 30000;
 const BACKFILL_STEP_MS = 5000;   // 未到底时两次深翻之间的最小间隔
 const MAX_PAGES_PER_REFRESH = 100;
+// 每次刷新给中台的硬时间预算：翻页按墙钟预算收手，慢时少翻、快时多翻，
+// 绝不把单线程中台连续占满（2026-12-17 事故：每页 5–19 秒 × 100 页把中台堵死）。
+const DEFAULT_TIME_BUDGET_MS = 8000;
 const PENDING_TTL_MS = 24 * 60 * 60 * 1000;
 const UNSETTLED_MAX = 500;
 // 陈旧未完成轮次的定向核实：它们完成后可能已掉出首页窗口（中台只把 active 轮次并入
@@ -561,7 +564,9 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
     wroteSinceChange = true;
   };
 
-  const processPage = async state => {
+  // trackSeen=false 用于历史回填/节点补翻：这些页只推进游标，不再灌「已见」集合，
+  // 否则有上限的 seen 会把老 id 反复挤出、把回填变成永远做不完的正反馈。
+  const processPage = async (state, { trackSeen = true } = {}) => {
     const unique = new Map();
     for (const run of state?.runs || []) {
       const id = Number(run?.id);
@@ -576,7 +581,7 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
     for (const run of unique.values()) {
       const id = Number(run.id);
       pageMin = Math.min(pageMin, id);
-      if (!seen.has(id)) {
+      if (trackSeen && !seen.has(id)) {
         seen.add(id);
         dirty = true; wroteSinceChange = false;
         if (run.finishedAt) unseenFinished = true;
@@ -632,6 +637,10 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
 
   // 预算至少要给历史回填与探针留一页，否则配置成 1 时阶段一吃掉唯一一页、永不到底。
   const maxPages = Math.max(numEnv('CHAIN_USAGE_MAX_PAGES', MAX_PAGES_PER_REFRESH), 2);
+  const timeBudgetMs = Math.max(numEnv('CHAIN_USAGE_TIME_BUDGET_MS', DEFAULT_TIME_BUDGET_MS), 0);
+  const deadline = Date.now() + timeBudgetMs;
+  // 第一页总是翻（否则预算为 0 时永远不前进）；之后按墙钟预算收手，断点由 flush 落盘。
+  const withinBudget = () => Date.now() < deadline;
   if (pruned) dirty = true;
   let pages = 0;
   let reachedBottom = false;
@@ -639,7 +648,7 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
 
   // 阶段一：从最新往旧的增量前沿扫描。
   let before = null;
-  while (pages < maxPages) {
+  while (pages < maxPages && (pages === 0 || withinBudget())) {
     const state = await fetchState(before);
     const { unseenFinished } = await processPage(state);
     pages += 1;
@@ -660,7 +669,7 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
   probes.sort((a, b) => a - b);   // 升序：先核实最深（最容易掉出首页窗口）的在册轮次
   const probeMax = numEnv('CHAIN_USAGE_PROBE_MAX', UNSETTLED_PROBE_MAX);
   for (const id of probes.slice(0, probeMax)) {
-    if (pages >= maxPages) break;   // 预算用满：该 id 留在 unsettled，下轮继续，不丢账
+    if (pages >= maxPages || !withinBudget()) break;   // 页数或时间预算用满：该 id 留在 unsettled，下轮继续，不丢账
     const state = await fetchState(id + 1);
     await processPage(state);
     pages += 1;
@@ -672,9 +681,9 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
   // 游标只指向"没见过"的那一侧，浅处都已进 seen）。
   if (!reachedBottom && !alreadyComplete && isNum(resumeCursor)) {
     let cursor = resumeCursor;
-    while (pages < maxPages && isNum(cursor)) {
+    while (pages < maxPages && withinBudget() && isNum(cursor)) {
       const state = await fetchState(cursor);
-      await processPage(state);
+      await processPage(state, { trackSeen: false });
       pages += 1;
       const next = nextCursor(state);
       if (next == null) { reachedBottom = true; break; }
@@ -688,9 +697,9 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
   // 额外从首页往旧补翻一遍（counted 去重，费用不会重复入账），断点 nodesCursor 逐页落盘，翻到底后转为 nodesTracked。
   if (!ledger.nodesTracked && known.size) {
     let cursor = ledger.nodesCursor;
-    while (pages < maxPages) {
+    while (pages < maxPages && withinBudget()) {
       const state = await fetchState(cursor);
-      await processPage(state);
+      await processPage(state, { trackSeen: false });
       pages += 1;
       const next = nextCursor(state);
       dirty = true; wroteSinceChange = false;

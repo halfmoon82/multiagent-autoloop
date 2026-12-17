@@ -913,3 +913,40 @@ test('R6 · #862：chain-usage 单轮部分 attempt 缺证据时累计已证官�
   assert.ok(Math.abs(usage.officialCost - (0.2525 + 0.37875)) < 1e-9, `应累计部分估算与配置模型回退估算：${JSON.stringify(usage)}`);
   assert.equal(usage.missingCostRounds, 1, '仅部分 attempt 缺证据的 run 10 计 1 轮未完整上报，无模型轮与完整估算轮不计');
 });
+
+test('翻页受墙钟预算约束：中台慢时只翻几页就收手，断点落盘，下一轮再续', async () => {
+  process.env.CHAIN_USAGE_TTL_MS = '0';
+  const root = mkdtempSync(path.join(tmpdir(), 'chain-usage-budget-'));
+  writeRuntime(root, [['v6-serial.json', '/p/v6app']]);
+  const store = { runs: [] };
+  for (let id = 1; id <= 30; id += 1) store.runs.push(finished(id, 'V6串行推进', { input: 1, output: 1, cost: 1 }));
+  let beforeCalls = 0;
+  const hub = await fakeHub((req, res) => {
+    const url = new URL(req.url, 'http://hub');
+    const before = url.searchParams.get('before');
+    if (before) beforeCalls += 1;
+    const pool = (before ? store.runs.filter(run => run.id < Number(before)) : store.runs).sort((a, b) => b.id - a.id);
+    const page = pool.slice(0, 3);
+    setTimeout(() => json(res, { runs: page, hasMore: pool.length > 3, nextBefore: pool.length > 3 ? page[2].id : null }), 40);
+  });
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'server-secret-key', host: '127.0.0.1', root, rulesFile: path.join(root, 'rules.json') });
+  const url = await listen(server);
+  process.env.CHAIN_USAGE_MAX_PAGES = '100';
+  process.env.CHAIN_USAGE_TIME_BUDGET_MS = '150';
+  try {
+    const started = Date.now();
+    const body = await (await fetch(`${url}/api/serial-progress`)).json();
+    const elapsed = Date.now() - started;
+    const chain = body.chains.find(item => item.sourceFile === 'v6-serial.json');
+    assert.ok(elapsed < 1500, `一次刷新不应拖到数秒：${elapsed}ms`);
+    assert.ok(beforeCalls <= 6, `预算内只翻少数几页，实际 ${beforeCalls} 页`);
+    assert.equal(chain?.cumulativeUsage?.backfillPending, true, '没翻到底要如实标补全中');
+    const partial = readLedgerFile(root);
+    assert.equal(partial.complete, false);
+    assert.ok(partial.backfillCursor > 0, '断点必须落盘');
+  } finally {
+    delete process.env.CHAIN_USAGE_MAX_PAGES;
+    delete process.env.CHAIN_USAGE_TIME_BUDGET_MS;
+    await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true });
+  }
+});
