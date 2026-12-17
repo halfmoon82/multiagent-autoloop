@@ -404,7 +404,9 @@ export function redeemPreviewTicket(ticket) {
 export function sendPreviewHtml(res, html) {
   res.writeHead(200, {
     'content-type': 'text/html; charset=utf-8',
-    'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+    // media-src data:/blob: ——试听类产物把音频内联成 data:URI，default-src 'none' 会把播放器一起挡掉，
+    // 主人只看到播放器不出声（2026-12-17 苏州话试听事故）。只放开本地内联媒体，外连仍全禁。
+    'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src data: blob:; base-uri 'none'; form-action 'none'",
     'cache-control': 'no-store',
   });
   res.end(String(html ?? ''));
