@@ -369,7 +369,7 @@ export function shouldHideCardFromHumanTodo(card, routingState = null) {
     mode: 'active',
     qualityRewriteCount: Number.isFinite(rewriteCount) ? rewriteCount : 0,
   });
-  return evaluated.route === 'scheduler' && Boolean(evaluated.autoRoute || evaluated.qualityRejected);
+  return evaluated.route === 'scheduler' && Boolean(evaluated.qualityRejected || isHubFailureNoticeCard(card));
 }
 
 // 只有 active 模式下的 scheduler 自动路由才会调用退回事务（幂等，由 card-delegate 承担）；其余零副作用。

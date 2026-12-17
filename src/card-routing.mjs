@@ -598,7 +598,7 @@ export function createCardRouting({
         fallbackCardIds: [...fallbackCards],
         fallbackOriginIds: [...fallbackOrigins],
         suppressedCardIds: [...suppressedCardIds],
-        backoffIds: [...failedAt.keys()].map(String),
+        backoffIds: [...failedAt].filter(([, at]) => now() - at < retryAfterMs).map(([id]) => String(id)),
         qualityRewritesByOrigin: Object.fromEntries(qualityRewritesByOrigin),
         qualityAnomalies: qualityAnomalies.slice(-RECENT_DECISIONS),
       };
@@ -630,7 +630,9 @@ export function createCardRouting({
         mode: 'active',
         qualityRewriteCount: gateRewriteCountForOrigin(originId),
       });
-      return evaluated.route === 'scheduler' && Boolean(evaluated.autoRoute || evaluated.qualityRejected);
+      const lastFailure = failedAt.get(effectiveCard.id);
+      const inBackoff = lastFailure !== undefined && now() - lastFailure < retryAfterMs;
+      return evaluated.route === 'scheduler' && Boolean(evaluated.qualityRejected || isHubFailureNoticeCard(effectiveCard) || inBackoff);
     },
     decorateHumanCard(card) {
       if (!card || typeof card !== 'object') return card;
