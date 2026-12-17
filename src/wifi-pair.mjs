@@ -400,13 +400,15 @@ export function createWifiPairManager({
           const activeSlot = deviceAuth.getActivePairSlot(win.bindingId);
           if (!activeSlot) {
             stopListenersSync(win, { destroyConnections: false });
-            // 通过 consumeBinding 触发精确的 409 BINDING_ALREADY_USED / 410 BINDING_DESTROYED 状态码
+            // 只读状态检查，返回精确的 409 BINDING_ALREADY_USED / 410 BINDING_DESTROYED 状态码，不消费、不计错码
             try {
-              deviceAuth.consumeBinding({ bindingId: win.bindingId, pairCode: '000000', name: 'probe', platform: 'probe' }, 'wifi-pair');
+              deviceAuth.assertPairBindingLive(win.bindingId);
             } catch (err) {
               sendJson(res, err.status || 410, { error: err.message, code: err.code || 'BINDING_EXPIRED' });
               return;
             }
+            sendJson(res, 410, { error: '6 位对位码已失效，请重新生成', code: 'BINDING_EXPIRED' });
+            return;
           }
 
           let sharedSecret;
@@ -442,13 +444,9 @@ export function createWifiPairManager({
 
           let bound;
           try {
-            bound = deviceAuth.consumeBinding(
-              {
-                bindingId: win.bindingId,
-                pairCode: activeSlot.pairCode,
-                name: clientRequest?.name,
-                platform: clientRequest?.platform,
-              },
+            bound = deviceAuth.consumeLanPairBinding(
+              win.bindingId,
+              { name: clientRequest?.name, platform: clientRequest?.platform },
               'wifi-pair',
             );
           } catch (consumeErr) {

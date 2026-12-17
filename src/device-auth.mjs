@@ -1,7 +1,7 @@
 // 网页设备授权管理后端：一次性二维码绑定、设备列表、解除授权、重命名与审计。
 // 数据落在运行目录（与 config.json/rules.json 同级），不进仓库。
 // 令牌只以 sha256 落盘；公开结构与审计都不携带令牌或凭证。
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createSyncState, normalizeSyncState, applySubmission, SyncStateError } from '../mobile/src/features/device-sync/index.mjs';
@@ -271,41 +271,35 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
     throw new DeviceAuthError(401, '6 位对位码不正确', 'PAIR_CODE_INVALID');
   }
 
+  function requireLivePairBinding(bindingId) {
+    const binding = bindingId ? data.bindings.find(item => item && item.id === bindingId) || null : null;
+    if (!binding) throw new DeviceAuthError(400, '配对窗口未开启或绑定凭证无效', 'BINDING_INVALID');
+    if (binding.usedAt) throw new DeviceAuthError(409, '绑定凭证已使用', 'BINDING_ALREADY_USED');
+    if (binding.destroyedAt) throw new DeviceAuthError(410, '绑定凭证已作废，请重新生成', 'BINDING_DESTROYED');
+    if (Date.parse(binding.expiresAt) <= now().getTime()) {
+      pairSlots.delete(binding.id);
+      throw new DeviceAuthError(410, '绑定凭证已过期', 'BINDING_EXPIRED');
+    }
+    if (!pairSlots.has(binding.id)) throw new DeviceAuthError(410, '6 位对位码已失效，请重新生成', 'BINDING_EXPIRED');
+    return binding;
+  }
+
+  // 仅供 wifi-pair 在 AES-GCM 信封解密成功（即已证明对端持有正确 6 位码）后内部调用，不接受任何明文对位码。
+  function consumeLanPairBinding(bindingId, { name, platform } = {}, source = 'wifi-pair') {
+    const safeName = requireText(name, '设备名称', 80);
+    const safePlatform = requireText(platform, '设备系统', 40);
+    const binding = requireLivePairBinding(bindingId);
+    return issueDeviceForBinding(binding, { safeName, safePlatform, source, consumedVia: 'pair' });
+  }
+
   function consumeBinding(input = {}, source = 'device') {
     const { bindingId = null, token = null, qrPayload = null, backupCode = null, bindCode = null, pairCode = null, name, platform } = input || {};
     const safeName = requireText(name, '设备名称', 80);
     const safePlatform = requireText(platform, '设备系统', 40);
 
+    // 6 位码只在局域网 X25519/AES-GCM 信封里验证；公网与通用入口一律拒收且不计错码，防止绕过配对窗口暴力作废他人二维码。
     if (pairCode !== null && pairCode !== undefined) {
-      let binding = null;
-      if (bindingId) {
-        binding = data.bindings.find(item => item && item.id === bindingId) || null;
-      } else {
-        for (let i = data.bindings.length - 1; i >= 0; i--) {
-          const candidate = data.bindings[i];
-          if (candidate && pairSlots.has(candidate.id)) {
-            binding = candidate;
-            break;
-          }
-        }
-      }
-      if (!binding) throw new DeviceAuthError(400, '配对窗口未开启或绑定凭证无效', 'BINDING_INVALID');
-      if (binding.usedAt) throw new DeviceAuthError(409, '绑定凭证已使用', 'BINDING_ALREADY_USED');
-      if (binding.destroyedAt) throw new DeviceAuthError(410, '绑定凭证已作废，请重新生成', 'BINDING_DESTROYED');
-      if (Date.parse(binding.expiresAt) <= now().getTime()) {
-        pairSlots.delete(binding.id);
-        throw new DeviceAuthError(410, '绑定凭证已过期', 'BINDING_EXPIRED');
-      }
-      const slot = pairSlots.get(binding.id);
-      if (!slot) throw new DeviceAuthError(410, '6 位对位码已失效，请重新生成', 'BINDING_EXPIRED');
-
-      const codeStr = typeof pairCode === 'string' ? pairCode.trim() : '';
-      const validFormat = /^\d{6}$/.test(codeStr);
-      const matched = validFormat && timingSafeEqual(Buffer.from(codeStr, 'utf8'), Buffer.from(slot.pairCode, 'utf8'));
-      if (!matched) {
-        recordPairFailure(binding.id, source);
-      }
-      return issueDeviceForBinding(binding, { safeName, safePlatform, source, consumedVia: 'pair' });
+      throw new DeviceAuthError(400, '6 位对位码仅限同 Wi-Fi 配对使用', 'PAIR_CODE_LAN_ONLY');
     }
 
     const raw = qrPayload ?? backupCode ?? bindCode ?? token;
@@ -404,6 +398,8 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
     },
 
     consumeBinding,
+    consumeLanPairBinding,
+    assertPairBindingLive: bindingId => { requireLivePairBinding(bindingId); },
     recordPairFailure,
 
     getActivePairSlot(bindingId = null) {

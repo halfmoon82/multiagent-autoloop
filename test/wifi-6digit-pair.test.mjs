@@ -401,7 +401,7 @@ test('三码单次原子消费：二维码、备用绑定串、6 位对位码任
     const followUps = await Promise.allSettled([
       Promise.resolve().then(() => store.consumeBinding({ qrPayload: binding.qrPayload, name: '并发扫码', platform: 'iOS' })),
       Promise.resolve().then(() => store.consumeBinding({ backupCode: binding.backupCode, name: '并发粘贴', platform: 'Windows' })),
-      Promise.resolve().then(() => store.consumeBinding({ bindingId: binding.bindingId, pairCode: binding.pairCode, name: '并发对位码', platform: 'Android' })),
+      Promise.resolve().then(() => store.consumeLanPairBinding(binding.bindingId, { name: '并发对位码', platform: 'Android' })),
     ]);
 
     assert.equal(followUps.every(item => item.status === 'rejected'), true, '其余三路并发二次兑换必须全部失败');
@@ -452,4 +452,30 @@ test('三码单次原子消费：二维码、备用绑定串、6 位对位码任
     () => store.bindDevice({ token: mixedBind.backupCode, name: '后粘贴端', platform: 'macOS' }),
     err => err instanceof DeviceAuthError && err.status === 409 && err.code === 'BINDING_ALREADY_USED',
   );
+});
+
+test('公网绑定入口拒收 6 位对位码且不计错码：bindDevice/consumeBinding 连提 3 次错码后原二维码仍可绑定，明文正确码也拿不到设备令牌', async t => {
+  const { store } = makeFixture(t);
+  const binding = store.createBinding('admin', {
+    vpn: { route: 'https://vpn.nomoto.example.cn', peerId: 'peer_public', fp: 'fp_public' },
+  });
+  const wrongCode = binding.pairCode === '000000' ? '111111' : '000000';
+  for (let i = 0; i < 3; i++) {
+    assert.throws(
+      () => store.bindDevice({ pairCode: wrongCode, name: '攻击端', platform: 'Android' }),
+      err => err instanceof DeviceAuthError && err.status === 400 && err.code === 'PAIR_CODE_LAN_ONLY',
+    );
+    assert.throws(
+      () => store.consumeBinding({ bindingId: binding.bindingId, pairCode: wrongCode, name: '攻击端', platform: 'Android' }),
+      err => err instanceof DeviceAuthError && err.status === 400 && err.code === 'PAIR_CODE_LAN_ONLY',
+    );
+  }
+  assert.throws(
+    () => store.bindDevice({ bindingId: binding.bindingId, pairCode: binding.pairCode, name: '明文正确码', platform: 'Android' }),
+    err => err instanceof DeviceAuthError && err.code === 'PAIR_CODE_LAN_ONLY',
+  );
+  assert.equal(store.listAudit().some(item => item.action === 'pair.denied'), false, '公网入口不得计入错码');
+  assert.ok(store.getActivePairSlot(binding.bindingId), '对位码槽位仍然存活');
+  const bound = store.bindDevice({ qrPayload: binding.qrPayload, name: '合法手机', platform: 'Android' });
+  assert.match(bound.deviceToken, /^[0-9a-f]{64}$/);
 });
