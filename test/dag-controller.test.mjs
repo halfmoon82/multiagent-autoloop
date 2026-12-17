@@ -149,7 +149,7 @@ test('同节点失败重派保留槽位与改动（不触发 release）', async 
 });
 
 // ---- #54 重启恢复回归：控制器进程重建后只靠 run.json 恢复 ----
-import { createController } from '../src/dag-controller.mjs';
+import { createController, reviveNode, PATCH_WAIT_UNREGISTERED_GRACE_MS } from '../src/dag-controller.mjs';
 import { findDagStalls } from '../src/dag-stall.mjs';
 import { buildDagProgressView } from '../src/overview-progress.mjs';
 const restart = (s, extra = {}) => createController({ store: s.store, rootRunId: s.root.runId, hub: s.hub, rt: s.rt, wip: s.wip, publisher: s.publisher, now: () => s.clock.t, ...extra });
@@ -1343,4 +1343,263 @@ test('#911 旧状态文件缺 role 的 retry 待办在 dev 已达上限时 gate 
   assert.equal(tick2.progress.length, 0);
   assert.equal(tick3.nodes.a.lastError, null);
   assert.equal(tick3.progress.length, 0);
+});
+
+// ── #1128：reviveNode / registerPatch 与 tick 同根互斥 + persist 落盘前增量合并防覆盖 ──
+test('#1128 tick 停在异步 worker 准备阶段时并发调用 reviveNode → persist 保留 revive todo 且下一轮正常派发', async t => {
+  // 先让 b 跑完一轮进入 blocked，c 完成后在 dispatchReady 为 a 调用异步 rt.prepare
+  const s2 = setup([mkNode('b'), mkNode('a', ['c']), mkNode('c')]);
+  t.after(() => rmSync(s2.directory, { recursive: true, force: true }));
+  await s2.ctl.tick();
+  s2.claimAll();
+  await s2.blockNow('b', 'dev');
+  s2.receipt('c', 'dev', 'done');
+  await s2.ctl.tick();
+  assert.equal(s2.ctl.snapshot().nodes.b.state, 'blocked');
+  assert.equal(s2.ctl.snapshot().nodes.c.state, 'review');
+
+  // c 审阅通过进入 accepted，下轮 tick 会在 dispatchReady 里为 a 调用异步 rt.prepare
+  s2.claimAll();
+  s2.receipt('c', 'review', 'accepted');
+  const preparePaused = Promise.withResolvers();
+  const resumePrepare = Promise.withResolvers();
+  const origPrepare = s2.rt.prepare;
+  s2.rt.prepare = async args => {
+    if (args.nodeId === 'a') {
+      preparePaused.resolve();
+      await resumePrepare.promise;
+    }
+    return origPrepare(args);
+  };
+
+  const tickPromise = s2.ctl.tick();
+  await preparePaused.promise;
+
+  // tick 停在 a 的异步 prepare 期间，外部并发调用 reviveNode 复活 b
+  const rev = reviveNode(s2.store, s2.store.getRun(s2.root.runId), 'b', 'blocked-resolved', {
+    evidence: '外部修复完成，并发 revive b',
+    at: s2.clock.t + 1000,
+  });
+  assert.equal(rev.nodeId, 'b');
+  assert.ok(s2.store.getRun(s2.root.runId).publish.nodes.b.todo?.kind === 'revive');
+
+  resumePrepare.resolve();
+  await tickPromise;
+
+  // tick 末尾 persist 绝不能用旧内存快照把 b 的 revive todo 覆盖抹掉
+  const afterTick = s2.ctl.snapshot().nodes;
+  assert.equal(afterTick.a.state, 'dev', 'a 正常完成派发');
+  assert.equal(afterTick.b.state, 'blocked');
+  assert.equal(afterTick.b.todo?.kind, 'revive', 'b 的 revive todo 必须 100% 保留');
+  assert.equal(afterTick.b.todo?.reason, 'blocked-resolved');
+  assert.match(afterTick.b.todo?.evidence || '', /外部修复完成/);
+  const persisted = s2.store.getRun(s2.root.runId);
+  assert.ok(Array.isArray(persisted.publish?.persistMergeAudits) && persisted.publish.persistMergeAudits.some(a => a.nodeId === 'b'), '防御性增量合并必须留审计');
+
+  // 下一轮 tick 正常消费 b 的 revive todo 并派发 attempt 2
+  const beforeB = s2.hub.dispatched.filter(d => d.run.nodeId === 'b').length;
+  await s2.ctl.tick();
+  assert.equal(s2.ctl.snapshot().nodes.b.state, 'dev');
+  assert.equal(s2.ctl.snapshot().nodes.b.todo, null);
+  assert.equal(s2.hub.dispatched.filter(d => d.run.nodeId === 'b').length, beforeB + 1);
+  assert.equal(s2.runOf('b', 'dev').attempt, 2);
+});
+
+// ── #1125：链外提交合入远端 main 后，dev 与 integration-review 复活前推镜像 main，review 严格锁定 PR head ──
+test('#1125 链外热修推入远端 main 后 dev 与 integration-review 复活吸收新提交，review 严格锁定原 PR head', async t => {
+  const { existsSync, readFileSync, writeFileSync } = await import('node:fs');
+  const { execFileSync } = await import('node:child_process');
+  const { ensureMirror } = await import('../src/dag-mirror.mjs');
+  const { createSlotRuntime } = await import('../src/dag-slots.mjs');
+  const wipMod = await import('../src/dag-wip.mjs');
+
+  const baseDir = mkdtempSync(path.join(tmpdir(), 'dag-1125-'));
+  t.after(() => rmSync(baseDir, { recursive: true, force: true }));
+  const gitSync = (cwd, args) => execFileSync('git', args, {
+    cwd, encoding: 'utf8',
+    env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 't@local', GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 't@local' },
+  }).trim();
+
+  const remoteDir = path.join(baseDir, 'remote.git');
+  const seedDir = path.join(baseDir, 'seed');
+  const runsDir = path.join(baseDir, 'runs');
+  gitSync(baseDir, ['init', '--bare', remoteDir]);
+  gitSync(baseDir, ['init', '-b', 'main', seedDir]);
+  writeFileSync(path.join(seedDir, 'README.md'), 'init\n');
+  gitSync(seedDir, ['add', '.']);
+  gitSync(seedDir, ['commit', '-m', 'init']);
+  gitSync(seedDir, ['remote', 'add', 'origin', remoteDir]);
+  gitSync(seedDir, ['push', '-u', 'origin', 'main']);
+  const c1 = gitSync(seedDir, ['rev-parse', 'HEAD']);
+  gitSync(remoteDir, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+
+  // 为审阅节点 r 预置一条独立的 PR 分支提交 prSha（从 c1 分叉，不含后续链外热修）
+  gitSync(seedDir, ['checkout', '-b', 'feat/pr-r']);
+  writeFileSync(path.join(seedDir, 'pr-r.txt'), 'pr-r-change\n');
+  gitSync(seedDir, ['add', '.']);
+  gitSync(seedDir, ['commit', '-m', 'pr-r']);
+  const prSha = gitSync(seedDir, ['rev-parse', 'HEAD']);
+  gitSync(seedDir, ['push', 'origin', 'feat/pr-r']);
+  gitSync(seedDir, ['checkout', 'main']);
+
+  const { mirrorPath: mirrorDir } = await ensureMirror({ root: baseDir, remoteUrl: remoteDir, baseBranch: 'main' });
+  // 把 prSha 也拉进 mirror，模拟 r 节点已在本机生成并推过该 PR 提交
+  gitSync(mirrorDir, ['fetch', '-q', remoteDir, '+refs/heads/feat/pr-r:refs/heads/feat/pr-r']);
+
+  const store = createRunStore({ directory: runsDir });
+  const irNode = { ...mkNode('integration-review'), integration_review: true, contract: { ...mkNode('integration-review').contract, files: [] } };
+  const root = store.createRun({
+    project: seedDir, planId: 'p-1125', planDigest: 'd',
+    confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true,
+    nodeId: ROOT_NODE, role: 'dev',
+    nodes: [mkNode('a'), mkNode('r'), irNode],
+    remoteUrl: remoteDir, mirrorPath: mirrorDir, baseBranch: 'main', baseCommit: c1,
+  });
+  const rt = createSlotRuntime({ project: mirrorDir, gitDir: mirrorDir, runId: root.runId });
+  await rt.ensureSlots();
+  const hub = new FakeHub();
+  const gh = {
+    async createOrUpdatePr() { return { prUrl: 'https://github.com/o/r/pull/1' }; },
+    async prHead() { return prSha; },
+    async mergePr() { return { mergeCommit: c1 }; },
+    async closePr() { return {}; },
+  };
+  const publisher = createPublisher({ store, rootRunId: root.runId, rt, gh, runTests: async () => ({ exitCode: 0, tail: '' }), baseRef: 'refs/heads/main' });
+  // 保留真实 publisher.baseline（验证真实 git fetch 前推 owned mirror），仅简化 r 的 commitPr/verify
+  publisher.commitPr = async ({ nodeId }) => {
+    if (nodeId === 'r') return { prUrl: 'https://github.com/o/r/pull/1', commit: prSha };
+    const e = new Error('no commits'); e.code = 'NOTHING_TO_PUBLISH'; throw e;
+  };
+  publisher.verify = async () => ({ ok: true, tests: { exitCode: 0 } });
+  const clock = { t: 1_000_000_000_000 };
+  const ctl = createController({ store, rootRunId: root.runId, hub, rt, wip: wipMod, publisher, baseRef: 'refs/heads/main', now: () => clock.t });
+
+  const runOf = (nodeId, role = 'dev') => store.listRuns().filter(r => r.nodeId === nodeId && r.role === role).sort((a, b) => a.generation - b.generation || a.attempt - b.attempt).at(-1);
+  const claimAll = () => { for (const d of hub.dispatched) if (hub.runs.get(d.id).status === 'queued') hub.set(d.id, { status: 'claimed' }); };
+  const receipt = (nodeId, role, outcome, over = {}) => {
+    const run = runOf(nodeId, role);
+    if (run.hub?.hubRunId) hub.set(run.hub.hubRunId, { status: 'done' });
+    return store.advance(run.runId, { advanceId: run.expectedAdvanceId, runId: run.runId, nodeId, role, generation: run.generation, attempt: run.attempt, outcome, ...over });
+  };
+  const blockNow = (nodeId, role) => {
+    const run = runOf(nodeId, role);
+    if (run.hub?.hubRunId) hub.set(run.hub.hubRunId, { status: 'done' });
+    const file = path.join(runsDir, `${run.runId}.json`);
+    const data = JSON.parse(readFileSync(file, 'utf8'));
+    data.status = 'blocked_unknown'; data.expectedAdvanceId = null;
+    writeFileSync(file, JSON.stringify(data, null, 2) + '\n');
+  };
+
+  // 第 1 轮：a、r、integration-review 均在 c1 派发
+  await ctl.tick();
+  claimAll();
+  blockNow('a', 'dev');
+  receipt('r', 'dev', 'done');
+  receipt('integration-review', 'dev', 'waiting', { detail: { anchor: 'upstream', head: c1, p0: 0, p1: 1, p2: 0, p3: 0, reason: '等待链外修复' } });
+  await ctl.tick();
+  await turn();
+  await ctl.tick();
+  // r 已进入 review；让 r 的 review 也阻塞，方便随后 revive review
+  claimAll();
+  blockNow('r', 'review');
+  await ctl.tick();
+  assert.equal(ctl.snapshot().nodes.a.state, 'blocked');
+  assert.equal(ctl.snapshot().nodes['integration-review'].state, 'waiting');
+  assert.equal(ctl.snapshot().nodes.r.state, 'blocked');
+  assert.equal(ctl.snapshot().nodes.r.blockedRole, 'review');
+
+  // 链外热修直接合入远端 main（c2）
+  writeFileSync(path.join(seedDir, 'hotfix.txt'), 'out-of-band-hotfix\n');
+  gitSync(seedDir, ['add', '.']);
+  gitSync(seedDir, ['commit', '-m', 'hotfix on main']);
+  gitSync(seedDir, ['push', 'origin', 'main']);
+  const c2 = gitSync(seedDir, ['rev-parse', 'HEAD']);
+  assert.notEqual(c2, c1);
+  assert.equal(gitSync(mirrorDir, ['rev-parse', 'refs/heads/main']), c1, '复活前 owned mirror 仍停留在旧基线 c1');
+
+  // 触发 dev(a)、integration-review、review(r) 复活
+  ctl.revive('a', 'blocked-resolved', { evidence: '链外热修已合入' });
+  ctl.revive('integration-review', 'change-approach', { evidence: '在最新 main 重审' });
+  ctl.revive('r', 'blocked-resolved', { evidence: '重试审阅 PR' });
+  await ctl.tick();
+
+  const snap = ctl.snapshot().nodes;
+  assert.equal(snap.a.state, 'dev');
+  assert.equal(snap['integration-review'].state, 'dev');
+  assert.equal(snap.r.state, 'review');
+  assert.equal(gitSync(mirrorDir, ['rev-parse', 'refs/heads/main']), c2, '复活前已显式前推 owned mirror 的 refs/heads/main 至 c2');
+
+  const aHead = gitSync(rt.slotPath(snap.a.slot), ['rev-parse', 'HEAD']);
+  const irHead = gitSync(rt.slotPath(snap['integration-review'].slot), ['rev-parse', 'HEAD']);
+  const rHead = gitSync(rt.slotPath(snap.r.slot), ['rev-parse', 'HEAD']);
+  assert.equal(aHead, c2, 'dev 复活 worktree HEAD 必须包含链外新提交 c2');
+  assert.equal(existsSync(path.join(rt.slotPath(snap.a.slot), 'hotfix.txt')), true);
+  assert.equal(irHead, c2, 'integration-review 复活 worktree HEAD 必须包含链外新提交 c2');
+  assert.equal(existsSync(path.join(rt.slotPath(snap['integration-review'].slot), 'hotfix.txt')), true);
+  assert.equal(rHead, prSha, 'review 角色重跑必须严格锁定原 PR head SHA 不受 main 前推影响');
+  assert.equal(existsSync(path.join(rt.slotPath(snap.r.slot), 'hotfix.txt')), false);
+});
+
+// ── #1139：integration-review 零登记 patchWait 记录 anchorMainSha/parkedAt，远端 main 前推下轮自动复活 ──
+test('#1139 integration-review 零登记 patchWait 远端 main 前推后下轮 tick 自动复活重审，有未合入已登记补丁时不误触发', async t => {
+  const irNode = { ...mkNode('integration-review'), integration_review: true, contract: { ...mkNode('integration-review').contract, files: [] } };
+  const s = setup([mkNode('a'), irNode]);
+  t.after(() => rmSync(s.directory, { recursive: true, force: true }));
+  let remoteMain = '1111111111111111111111111111111111111111';
+  const baselineCalls = [];
+  s.publisher.baseline = async args => {
+    baselineCalls.push(args);
+    return { head: remoteMain };
+  };
+  const origPrepare = s.rt.prepare;
+  s.rt.prepare = async a => {
+    const r = await origPrepare(a);
+    return a.base === 'origin/main' ? { ...r, baseCommit: remoteMain } : r;
+  };
+  s.ctl = createController({
+    store: s.store, rootRunId: s.root.runId, hub: s.hub, rt: s.rt, wip: s.wip,
+    publisher: s.publisher, now: () => s.clock.t, unregisteredGraceMs: 120_000,
+  });
+
+  await s.ctl.tick();
+  s.claimAll();
+  s.receipt('a', 'dev', 'done');
+  await s.ctl.tick();
+  s.claimAll();
+  s.receipt('a', 'review', 'accepted');
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'accepted');
+  assert.equal(s.ctl.snapshot().nodes['integration-review'].state, 'dev');
+
+  // integration-review 发现 P1 进入零登记 patchWait
+  s.claimAll();
+  const parkAt = s.clock.t;
+  s.receipt('integration-review', 'dev', 'waiting', {
+    detail: { anchor: 'upstream', head: remoteMain, p0: 0, p1: 1, p2: 0, p3: 0, reason: 'P1：缺边界校验' },
+  });
+  await s.ctl.tick();
+  const parked = s.ctl.snapshot().nodes['integration-review'];
+  assert.equal(parked.state, 'waiting');
+  assert.equal(parked.waiting.patchWait, true);
+  assert.equal(parked.waiting.anchorMainSha, remoteMain);
+  assert.equal(parked.waiting.parkedAt, parkAt);
+  assert.equal(parked.waiting.unregisteredGraceMs, 120_000);
+  assert.equal(PATCH_WAIT_UNREGISTERED_GRACE_MS, 300_000);
+
+  // 主干未前推时下轮 tick 保持等待，不误复活
+  s.clock.t += 10_000;
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes['integration-review'].state, 'waiting');
+  assert.equal(s.hub.dispatched.filter(d => d.run.nodeId === 'integration-review').length, 1);
+
+  // 链外修复直接合入远端 main（零登记 patches: []），下轮 tick 立即自动复活重审
+  remoteMain = '2222222222222222222222222222222222222222';
+  s.clock.t += 10_000;
+  await s.ctl.tick();
+  const revived = s.ctl.snapshot().nodes['integration-review'];
+  assert.equal(revived.state, 'dev', '主干前推且无未合入登记补丁时下轮 tick 自动复活');
+  assert.equal(revived.prepareBase, remoteMain, '复活重审基线指向最新 main SHA');
+  assert.equal(s.hub.dispatched.filter(d => d.run.nodeId === 'integration-review').length, 2);
+  assert.equal(s.runOf('integration-review', 'dev').attemptReason, 'upstream-main-advanced');
+  assert.ok(baselineCalls.some(c => c?.refreshRemote === true), '同步与复活必须显式带 refreshRemote: true');
 });

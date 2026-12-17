@@ -13,7 +13,7 @@ import { PONYTAIL_DEV_PROMPT, PONYTAIL_REVIEW_PROMPT } from './ponytail-guide.mj
 import { memThrottleFor } from './mem-throttle.mjs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -177,6 +177,61 @@ export function waitingAnchorProblem(detail) {
 }
 // 整合审阅补丁等待轮询间隔（#857）：两阶段 patches[] 未更新时按此间隔核查远端 PR 与主干，不按时间盲目复审。
 export const INTEGRATION_PATCH_POLL_MS = 5 * 60 * 1000;
+// 零登记 patchWait 短宽限期（#1139）：无补丁登记且主干未前推满 5 分钟即唤醒调度会话接手。
+export const PATCH_WAIT_UNREGISTERED_GRACE_MS = 5 * 60 * 1000;
+const PERSIST_MERGE_AUDIT_LIMIT = 20;
+const sleepSync = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const lockToken = () => `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+const runLockKey = (directory, runId) => `${directory ? path.resolve(directory) : 'mem'}::${String(runId || '')}`;
+const controllerAsyncLocks = new Map();
+
+// 同 runDir/rootRunId 异步队列锁：串行化同进程内对同一根 run 的 tick / releaseNode。
+async function withControllerAsyncLock(directory, runId, fn) {
+  const key = runLockKey(directory, runId);
+  const prev = controllerAsyncLocks.get(key) || Promise.resolve();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const tail = prev.catch(() => {}).then(() => gate);
+  controllerAsyncLocks.set(key, tail);
+  await prev.catch(() => {});
+  try { return await fn(); }
+  finally {
+    release();
+    if (controllerAsyncLocks.get(key) === tail) controllerAsyncLocks.delete(key);
+  }
+}
+
+// 同 runDir/rootRunId 跨进程文件互斥锁（#1128）：reviveNode / registerPatch / cancel / persist 共用，
+// 独立于 store.updateRun 内部的 .console-state.lock，避免嵌套死锁；点前缀 .lock 不被 listRuns 扫描。
+function withRunDirMutationLock(directory, runId, fn, { timeoutMs = 5000, staleMs = 60000 } = {}) {
+  if (!directory || !runId) return fn();
+  mkdirSync(directory, { recursive: true });
+  const file = path.join(directory, `.${seg(runId)}.node-state.lock`);
+  const token = lockToken();
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const fd = openSync(file, 'wx', 0o600);
+      writeFileSync(fd, token);
+      closeSync(fd);
+      break;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (Date.now() > deadline) throw new DagRunError('RUN_LOCKED', `run ${runId} 状态锁被占用，请稍后重试`);
+      let reclaimed = false;
+      try {
+        if (Date.now() - statSync(file).mtimeMs > staleMs) { unlinkSync(file); reclaimed = true; }
+      } catch { reclaimed = true; }
+      if (!reclaimed) sleepSync(25);
+    }
+  }
+  try { return fn(); }
+  finally {
+    try {
+      if (existsSync(file) && readFileSync(file, 'utf8') === token) unlinkSync(file);
+    } catch { /* 锁已被回收方处理 */ }
+  }
+}
 export function patchRegisterGuidance(runId = '<runId>') {
   const id = String(runId || '<runId>').trim() || '<runId>';
   return `请在 .worktrees/rework-${id}-<targetNodeId> 开修复 PR，用 sched.command 的 dag.register_patch（runId/targetNodeId/prNumber/prUrl/worktree；改派带 assignedDeveloper/reassignedReason）登记到 patches[]，按 reviewedHeadSha 合入后自动复审`;
@@ -208,45 +263,51 @@ const pushWaitHistory = (n, entry) => {
   if (n.waitHistory.length > WAIT_HISTORY_LIMIT) n.waitHistory.splice(0, n.waitHistory.length - WAIT_HISTORY_LIMIT);
 };
 export function reviveNode(store, root, nodeId, reason, { evidence = '', at = Date.now() } = {}) {
-  const st = loadNodeStates(root);
-  const n = st.nodes[String(nodeId)];
-  const allowed = n ? REVIVE_REASONS[n.state] || [] : [];
-  if (!allowed.includes(reason)) {
-    throw new DagRunError('REVIVE_REASON_REQUIRED',
-      `节点 ${nodeId} 当前状态 ${n?.state ?? '不存在'}，revive reason 只能是：${allowed.join('、') || '（此状态不可复活）'}`);
-  }
-  if (root.publish?.cancelRequested || isTerminal(root.status)) throw new DagRunError('DAG_TERMINAL', 'DAG 已取消/终结，不得复活节点');
-  if (n.state === 'waiting' && n.todo?.cardId) return { nodeId: String(nodeId), reason: n.todo.reason };
-  // gated 节点尝试必已满次，只有换打法才能出新 attempt；外部传的 gated-resolved 语义等价于换打法，内部统一记 change-approach。
-  const effectiveReason = n.state === 'gated' ? 'change-approach' : reason;
-  const role = n.state === 'gated' ? (n.gatedRole || 'dev')
-    : n.state === 'waiting' ? (n.waiting?.role || 'dev')
-    : n.state === 'dev' ? 'dev'
-    : (n.blockedRole || 'dev');
-  if (n.state === 'dev' && typeof store?.listRuns === 'function') {
-    const all = store.listRuns();
-    const prev = all
-      .filter(r => belongsToRoot(r, root, all) && r.nodeId === String(nodeId) && r.role === 'dev')
-      .reduce((best, r) => !best || r.generation > best.generation || (r.generation === best.generation && r.attempt > best.attempt) ? r : best, null);
-    if (prev?.status === 'unknown') {
-      throw new DagRunError('RUN_UNKNOWN', `节点 ${nodeId} 最新 dev run ${prev.runId} 处于 unknown（不可取消），请等待隔离或 slot-release 流程`);
+  return withRunDirMutationLock(store?.directory, root?.runId, () => {
+    const currentRoot = typeof store?.getRun === 'function' ? store.getRun(root.runId) : root;
+    const st = loadNodeStates(currentRoot);
+    const n = st.nodes[String(nodeId)];
+    const allowed = n ? REVIVE_REASONS[n.state] || [] : [];
+    if (!allowed.includes(reason)) {
+      throw new DagRunError('REVIVE_REASON_REQUIRED',
+        `节点 ${nodeId} 当前状态 ${n?.state ?? '不存在'}，revive reason 只能是：${allowed.join('、') || '（此状态不可复活）'}`);
     }
-  }
-  if (n.state === 'waiting' && n.waiting?.patchWait && effectiveReason !== 'change-approach') {
-    // 无活跃修复 PR 时同步报错并给登记指引：不写会被 runTodo 静默清掉的待办（复审 P2）。
-    const patches = registeredPatches(root, nodeId, n.waiting);
-    if (!patches.some(patchActive)) {
-      const prefix = patches.length ? '已登记修复 PR 均已关闭或废弃，当前无活跃修复 PR' : '尚未登记修复 PR（patches 为空）';
-      throw new DagRunError('PATCH_REGISTRATION_REQUIRED', `节点 ${nodeId} 处于补丁等待，${prefix}：${patchRegisterGuidance(root.runId)}`);
+    if (currentRoot.publish?.cancelRequested || isTerminal(currentRoot.status)) throw new DagRunError('DAG_TERMINAL', 'DAG 已取消/终结，不得复活节点');
+    if (n.state === 'waiting' && n.todo?.cardId) return { nodeId: String(nodeId), reason: n.todo.reason };
+    // gated 节点尝试必已满次，只有换打法才能出新 attempt；外部传的 gated-resolved 语义等价于换打法，内部统一记 change-approach。
+    const effectiveReason = n.state === 'gated' ? 'change-approach' : reason;
+    const role = n.state === 'gated' ? (n.gatedRole || 'dev')
+      : n.state === 'waiting' ? (n.waiting?.role || 'dev')
+      : n.state === 'dev' ? 'dev'
+      : (n.blockedRole || 'dev');
+    if (n.state === 'dev' && typeof store?.listRuns === 'function') {
+      const all = store.listRuns();
+      const prev = all
+        .filter(r => belongsToRoot(r, currentRoot, all) && r.nodeId === String(nodeId) && r.role === 'dev')
+        .reduce((best, r) => !best || r.generation > best.generation || (r.generation === best.generation && r.attempt > best.attempt) ? r : best, null);
+      if (prev?.status === 'unknown') {
+        throw new DagRunError('RUN_UNKNOWN', `节点 ${nodeId} 最新 dev run ${prev.runId} 处于 unknown（不可取消），请等待隔离或 slot-release 流程`);
+      }
     }
-  }
-  // 手工复活 waiting 节点：普通等待与换打法立即留审计；patchWait 的非换打法复活须由 runTodo 核验全部活跃补丁按受审 SHA 合入后才真正生效。
-  if (n.state === 'waiting' && (!n.waiting?.patchWait || effectiveReason === 'change-approach')) {
-    pushWaitHistory(n, { ...(n.waiting || {}), revivedAt: at, auto: false, evidence: String(evidence).slice(0, 500) });
-  }
-  n.todo = { kind: 'revive', reason: effectiveReason, role, evidence: String(evidence).slice(0, 500), at };
-  store.updateRun(root.runId, { publish: { nodes: st.nodes, approachChanges: st.approachChanges } });
-  return { nodeId: String(nodeId), reason };
+    if (n.state === 'waiting' && n.waiting?.patchWait && effectiveReason !== 'change-approach') {
+      // 无活跃修复 PR 时同步报错并给登记指引：不写会被 runTodo 静默清掉的待办（复审 P2）。
+      const patches = registeredPatches(currentRoot, nodeId, n.waiting);
+      if (!patches.some(patchActive)) {
+        const prefix = patches.length ? '已登记修复 PR 均已关闭或废弃，当前无活跃修复 PR' : '尚未登记修复 PR（patches 为空）';
+        throw new DagRunError('PATCH_REGISTRATION_REQUIRED', `节点 ${nodeId} 处于补丁等待，${prefix}：${patchRegisterGuidance(currentRoot.runId)}`);
+      }
+    }
+    // 手工复活 waiting 节点：普通等待与换打法立即留审计；patchWait 的非换打法复活须由 runTodo 核验全部活跃补丁按受审 SHA 合入后才真正生效。
+    if (n.state === 'waiting' && (!n.waiting?.patchWait || effectiveReason === 'change-approach')) {
+      pushWaitHistory(n, { ...(n.waiting || {}), revivedAt: at, auto: false, evidence: String(evidence).slice(0, 500) });
+    }
+    const nextReviveSeq = (Number(n.reviveSeq) || 0) + 1;
+    n.reviveSeq = nextReviveSeq;
+    n.todoUpdatedAt = at;
+    n.todo = { kind: 'revive', reason: effectiveReason, role, evidence: String(evidence).slice(0, 500), at, reviveSeq: nextReviveSeq };
+    store.updateRun(currentRoot.runId, { publish: { nodes: st.nodes, approachChanges: st.approachChanges } });
+    return { nodeId: String(nodeId), reason };
+  });
 }
 
 const REVIEW_CLAIM_MARK = /<!-- review-claim:v1 (\{[^\n]*?\}) -->/;
@@ -285,9 +346,25 @@ export function extractApprovedShaFromComments(comments, headSha, { merged = fal
 // throttle：内存严重级并发降级（src/mem-throttle.mjs）。缺省取运行目录（dag-runs 的上级）共享实例；
 // 其配置缺省关闭，关闭时 limit 恒为 MAX_SLOTS 且不做任何额外检查，行为与接入前一致。
 const defaultThrottle = store => (store?.directory ? memThrottleFor(path.dirname(store.directory)) : null);
-export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store), cards = null, onVerifySettled = null, inspectPatch = null } = {}) {
+export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store), cards = null, onVerifySettled = null, inspectPatch = null, unregisteredGraceMs = PATCH_WAIT_UNREGISTERED_GRACE_MS } = {}) {
   const loadRoot = () => store.getRun(rootRunId);
   const verifications = new Map();
+  const patchWaitGraceMs = Number.isFinite(Number(unregisteredGraceMs)) && Number(unregisteredGraceMs) >= 0
+    ? Number(unregisteredGraceMs) : PATCH_WAIT_UNREGISTERED_GRACE_MS;
+  let tickBaseline = {};
+  let tickAuditedMerges = new Set();
+  let parkedThisTick = new Set();
+  const captureBaseline = sourceRoot => {
+    const out = {};
+    for (const [id, n] of Object.entries(sourceRoot?.publish?.nodes || {})) {
+      out[id] = {
+        reviveSeq: Number(n?.reviveSeq) || 0,
+        todoUpdatedAt: Number(n?.todoUpdatedAt ?? n?.todo?.at) || 0,
+        patchesJson: JSON.stringify(n?.waiting?.patches || []),
+      };
+    }
+    return out;
+  };
   // 本轮并发上限：tick 开头刷新一次；只限制「新开一路 worker」，已在跑的不打断，排队的单保留待办/pending。
   let mem = null;
   const refreshThrottle = () => {
@@ -312,12 +389,80 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     .reduce((best, r) => !best || r.generation > best.generation || (r.generation === best.generation && r.attempt > best.attempt) ? r : best, null);
   // 空 tick 不重写 root：控制器每 15s 跑一轮，若无节点状态变化仍落盘会让 updatedAt 空转，
   // 使 /api/dag-runs 的「updatedAt 变化即失效」缓存永远命中不了。只在 publish 内容变化时写。
-  const persist = (root, st) => {
-    const next = { nodes: st.nodes, approachChanges: st.approachChanges };
-    const current = { nodes: root.publish?.nodes || {}, approachChanges: root.publish?.approachChanges || [] };
-    if (JSON.stringify(current) === JSON.stringify(next)) return root;
-    return store.updateRun(root.runId, { publish: next });
-  };
+  // #1128：写盘前持同根互斥锁重读磁盘当前快照，防御性合并并发写入的 reviveSeq/todo 与 waiting.patches 并记审计。
+  const persist = (root, st) => withRunDirMutationLock(store?.directory, root.runId, () => {
+    const diskRoot = loadRoot();
+    const diskNodes = diskRoot.publish?.nodes || {};
+    const mergedNodes = {};
+    const mergeAudits = [];
+    for (const [id, memNode] of Object.entries(st.nodes)) {
+      const out = structuredClone(memNode);
+      const diskNode = diskNodes[id];
+      const base = tickBaseline[id] || { reviveSeq: 0, todoUpdatedAt: 0, patchesJson: '[]' };
+      let mergedExternalTodo = false;
+      if (diskNode && !['accepted', 'cancelled'].includes(out.state)) {
+        const diskSeq = Number(diskNode.reviveSeq) || 0;
+        const memSeq = Number(out.reviveSeq) || 0;
+        const diskTodoAt = Number(diskNode.todoUpdatedAt ?? diskNode.todo?.at) || 0;
+        const memTodoAt = Number(out.todoUpdatedAt ?? out.todo?.at) || 0;
+        const hasNewerRevive = diskSeq > Math.max(memSeq, base.reviveSeq);
+        const hasNewerTodo = Boolean(diskNode.todo) && diskTodoAt > Math.max(memTodoAt, base.todoUpdatedAt);
+        if ((hasNewerRevive || hasNewerTodo) && !(out.todo?.cardId && !diskNode.todo?.cardId && !hasNewerRevive)) {
+          mergedExternalTodo = true;
+          out.todo = diskNode.todo ? structuredClone(diskNode.todo) : out.todo;
+          if (diskSeq > memSeq) out.reviveSeq = diskSeq;
+          if (diskTodoAt > memTodoAt) out.todoUpdatedAt = diskTodoAt;
+          if (Array.isArray(diskNode.waitHistory) && diskNode.waitHistory.length > (out.waitHistory?.length || 0)) {
+            out.waitHistory = structuredClone(diskNode.waitHistory);
+          }
+          const key = `${id}:todo:${diskSeq}:${diskTodoAt}`;
+          if (!tickAuditedMerges.has(key)) {
+            tickAuditedMerges.add(key);
+            mergeAudits.push({ at: now(), nodeId: id, kind: 'revive-todo', reviveSeq: diskSeq, todoUpdatedAt: diskTodoAt, reason: diskNode.todo?.reason || null });
+            log(`[dag] persist 保留磁盘并发写入的节点 ${id} 待办（reviveSeq=${diskSeq}，reason=${diskNode.todo?.reason || '未知'}）`);
+          }
+        }
+        if (out.state === 'waiting' && out.waiting?.patchWait && out.todo?.reason !== 'patch-merged') {
+          const diskReg = registeredPatches(diskRoot, id, out.waiting);
+          const diskWaitingPatches = diskNode.waiting?.runId === out.waiting.runId && Array.isArray(diskNode.waiting?.patches)
+            ? diskNode.waiting.patches : [];
+          const diskPatches = diskReg.length >= diskWaitingPatches.length ? diskReg : structuredClone(diskWaitingPatches);
+          const memPatchesJson = JSON.stringify(out.waiting.patches || []);
+          const diskPatchesJson = JSON.stringify(diskPatches);
+          if (diskPatchesJson !== memPatchesJson && diskPatchesJson !== base.patchesJson) {
+            out.waiting.patches = diskPatches;
+            const key = `${id}:patches:${diskPatchesJson}`;
+            if (!tickAuditedMerges.has(key)) {
+              tickAuditedMerges.add(key);
+              mergeAudits.push({ at: now(), nodeId: id, kind: 'waiting-patches', count: diskPatches.length });
+              log(`[dag] persist 保留磁盘并发登记的节点 ${id} 补丁清单（${diskPatches.length} 项）`);
+            }
+          }
+        }
+      }
+      if (!mergedExternalTodo) {
+        tickBaseline[id] ||= { reviveSeq: 0, todoUpdatedAt: 0, patchesJson: '[]' };
+        const selfTodoAt = Number(memNode.todoUpdatedAt ?? memNode.todo?.at) || 0;
+        const selfSeq = Number(memNode.reviveSeq) || 0;
+        if (selfTodoAt > tickBaseline[id].todoUpdatedAt) tickBaseline[id].todoUpdatedAt = selfTodoAt;
+        if (selfSeq > tickBaseline[id].reviveSeq) tickBaseline[id].reviveSeq = selfSeq;
+      }
+      mergedNodes[id] = out;
+    }
+    const existingAudits = Array.isArray(diskRoot.publish?.persistMergeAudits) ? diskRoot.publish.persistMergeAudits : [];
+    const nextPublish = {
+      nodes: mergedNodes,
+      approachChanges: st.approachChanges,
+      ...(mergeAudits.length ? { persistMergeAudits: [...existingAudits, ...mergeAudits].slice(-PERSIST_MERGE_AUDIT_LIMIT) } : {}),
+    };
+    const current = {
+      nodes: diskRoot.publish?.nodes || {},
+      approachChanges: diskRoot.publish?.approachChanges || [],
+      ...(mergeAudits.length ? { persistMergeAudits: existingAudits } : {}),
+    };
+    if (JSON.stringify(current) === JSON.stringify(nextPublish)) return diskRoot;
+    return store.updateRun(root.runId, { publish: nextPublish });
+  });
   // 补丁登记册 publish.reworkPatches 只由 store.registerReworkPatch 加锁写（调度动作在另一进程）；控制器只读，
   // 每次取磁盘最新值镜像进 waiting.patches，persist 仍只写 nodes/approachChanges，两边互不覆盖。
   const syncPatches = (id, n) => {
@@ -760,23 +905,37 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const at = now();
     if (patchWait) {
       const count = key => (Number.isFinite(Number(detail[key])) ? Number(detail[key]) : 0);
-      const reviewedBase = n.prepareBase || (detail.head ? String(detail.head).slice(0, 80) : null);
+      const isCommitSha = value => /^[0-9a-f]{7,64}$/i.test(String(value || '').trim());
+      const detailHead = detail.head ? String(detail.head).trim().slice(0, 80) : null;
+      const reviewedBase = n.prepareBase || detailHead;
+      let anchorMainSha = (isCommitSha(n.prepareBase) ? String(n.prepareBase).trim() : null)
+        || (isCommitSha(detailHead) ? detailHead : null)
+        || reviewedBase;
+      if (!isCommitSha(anchorMainSha) && typeof rt?.git === 'function' && rt.project) {
+        const localHead = String(await rt.git(rt.project, ['rev-parse', baseRef]).catch(() => '') || '').trim();
+        if (localHead) anchorMainSha = localHead;
+      }
       n.state = 'waiting'; n.todo = null;
       n.blockedRole = null; n.blockedReason = null;
       n.waiting = {
         role: run.role, runId: run.runId, generation: run.generation, attempt: run.attempt,
         anchor: 'upstream',
         reviewedBase,
-        head: detail.head ? String(detail.head).slice(0, 80) : reviewedBase,
+        anchorMainSha,
+        head: detailHead || reviewedBase,
         patches: [],
         patchWait: true,
+        parkedAt: at,
+        unregisteredGraceMs: patchWaitGraceMs,
+        graceDueAtMs: at + patchWaitGraceMs,
         checkedAt: at,
         p0: count('p0'), p1: count('p1'), p2: count('p2'), p3: count('p3'),
         statusReason: `尚未登记修复 PR（patches 为空）：${patchRegisterGuidance(root.runId)}`,
         dueAt: null, reportedDueAtMs: null, dueAtMs: null, needsReview: false, stallCount: 0, escalated: false,
         reason: String(detail.reason ?? detail.tests ?? '').slice(0, 300) || null, at,
       };
-      log(`[dag] 整合审阅节点 ${id} 进入补丁等待（审阅基线 ${reviewedBase || '未知'}，patches:[]）：${n.waiting.statusReason}`);
+      parkedThisTick.add(id);
+      log(`[dag] 整合审阅节点 ${id} 进入补丁等待（审阅基线 ${reviewedBase || '未知'}，锚点 ${anchorMainSha || '未知'}，patches:[]）：${n.waiting.statusReason}`);
       await releaseNodeSlot(root, st, id);
       return;
     }
@@ -838,8 +997,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     };
   }
 
-  async function syncMainHead(id) {
-    const synced = (await publisher.baseline({ nodeId: id })) || {};
+  async function syncMainHead(id, { refreshRemote = false } = {}) {
+    const synced = (await publisher?.baseline?.({ nodeId: id, ...(refreshRemote ? { refreshRemote: true } : {}) })) || {};
     let head = String(synced.head || '').trim();
     if (!head && typeof rt?.git === 'function' && rt.project) {
       head = String(await rt.git(rt.project, ['rev-parse', baseRef]).catch(() => '') || '').trim();
@@ -954,7 +1113,30 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     for (const [id, n] of Object.entries(st.nodes)) {
       if (n.state !== 'waiting' || (n.todo && n.todo.reason !== 'waiting-due')) continue;
       if (n.waiting?.patchWait) {
-        if (!syncPatches(id, n) && now() - (n.waiting.checkedAt || 0) < INTEGRATION_PATCH_POLL_MS) continue;
+        if (parkedThisTick.has(id)) continue;
+        const patchesChanged = syncPatches(id, n);
+        const patches = Array.isArray(n.waiting.patches) ? n.waiting.patches : [];
+        if (!patches.length) {
+          // #1139：零登记补丁等待（patches 为空）每轮同步检查远端最新 main HEAD；越过 anchorMainSha 即自动复活重审。
+          const anchorMainSha = String(n.waiting.anchorMainSha || n.waiting.reviewedBase || n.waiting.head || '').trim() || null;
+          let mainHead = null;
+          try { mainHead = await syncMainHead(id, { refreshRemote: true }); }
+          catch (error) { n.waiting.statusReason = n.lastError = `同步主干 HEAD 失败（下轮重试）：${msg(error)}`; continue; }
+          if (anchorMainSha && mainHead && mainHead !== anchorMainSha) {
+            const evidence = `主干已越过审阅锚点 ${anchorMainSha} 前推至 ${mainHead}（无未合入的已登记补丁），自动复审`;
+            pushWaitHistory(n, { ...n.waiting, mainHeadSha: mainHead, revivedAt: now(), auto: true, reason: 'upstream-main-advanced', evidence });
+            n.waiting.statusReason = null;
+            n.todo = { kind: 'revive', reason: 'upstream-main-advanced', role: n.waiting.role || 'dev', evidence, at: now(), auto: true };
+            log(`[dag] 整合审阅节点 ${id} ${evidence}`);
+            continue;
+          }
+          if (patchesChanged || now() - (n.waiting.checkedAt || 0) >= INTEGRATION_PATCH_POLL_MS) {
+            n.waiting.checkedAt = now();
+            n.waiting.statusReason = `尚未登记修复 PR（patches 为空）：${patchRegisterGuidance(root.runId)}`;
+          }
+          continue;
+        }
+        if (!patchesChanged && now() - (n.waiting.checkedAt || 0) < INTEGRATION_PATCH_POLL_MS) continue;
         n.waiting.checkedAt = now();
         let check;
         try { check = await evaluatePatchWait(root, st, id, n); }
@@ -1174,7 +1356,12 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         // 派发中断补发：claimed 已备好槽位只补 send；queued 说明 prepare/send 抛错前
         // 状态机已落盘但 Hub 从未接单，必须重跑 prepare 再 claim+send，否则节点静默卡住。
         if (run.status === 'queued') {
-          const prepared = await rt.prepare({ slot: n.slot, nodeId: id, branch: n.branch, base: n.prepareBase || baseRef });
+          const spec = root.nodes.find(x => x.id === id);
+          const shouldRefreshMain = !n.prepareBase && (run.role === 'dev' || isIntegrationReview(spec));
+          const refreshedHead = shouldRefreshMain && typeof publisher?.baseline === 'function'
+            ? await syncMainHead(id, { refreshRemote: true })
+            : null;
+          const prepared = await rt.prepare({ slot: n.slot, nodeId: id, branch: n.branch, base: n.prepareBase || refreshedHead || baseRef });
           n.prepareBase = prepared.baseCommit; // queued 补发也冻结实际 SHA，不再传符号 ref 给 commitPr
           persist(root, st);
           return send(root, st, id, store.claim(run.runId, { slot: n.slot }));
@@ -1266,14 +1453,20 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       await start(root, st, id, run, slot, { prepare: false });
       return true;
     }
+    const spec = root.nodes.find(x => x.id === id);
+    const shouldRefreshMain = role === 'dev' || isIntegrationReview(spec);
     const stamp = now().toString(36);
-    const prepBranch = role === 'dev' ? (newSlot || !hadSlot ? `${n.branch.replace(/-att[0-9a-z]+$/, '')}-att${stamp}` : n.branch) : `${n.branch}-rv${stamp}`;
-    if (role === 'dev') n.branch = prepBranch;
-    // 记录 prepare 基准：queued 补发时重跑 prepare 必须沿用同一基准（review 用原 commit）。
-    n.prepareBase = role === 'dev' ? null : n.commit;
+    const prepBranch = shouldRefreshMain ? (newSlot || !hadSlot ? `${n.branch.replace(/-att[0-9a-z]+$/, '')}-att${stamp}` : n.branch) : `${n.branch}-rv${stamp}`;
+    if (shouldRefreshMain) n.branch = prepBranch;
+    // 记录 prepare 基准：queued 补发时重跑 prepare 必须沿用同一基准（review 严格锁定原 PR commit，不随主干前推偏移）。
+    n.prepareBase = shouldRefreshMain ? null : n.commit;
     if (ownerDecision) persist(root, st);
-    const prepared = await rt.prepare({ slot, nodeId: id, branch: prepBranch, base: n.prepareBase || baseRef });
-    if (role === 'dev') n.prepareBase = prepared.baseCommit;
+    // #1125：dev 与 integration-review 复活/重派前显式刷新远端 origin/main 前推 owned mirror 的 refs/heads/main。
+    const refreshedHead = shouldRefreshMain && typeof publisher?.baseline === 'function'
+      ? await syncMainHead(id, { refreshRemote: true })
+      : null;
+    const prepared = await rt.prepare({ slot, nodeId: id, branch: prepBranch, base: n.prepareBase || refreshedHead || baseRef });
+    if (shouldRefreshMain) n.prepareBase = prepared.baseCommit;
     persist(root, st);
     await send(root, st, id, store.claim(run.runId, { slot }));
     return true;
@@ -1320,7 +1513,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     }
     const role = todo.role || 'dev';
     if (todo.kind === 'revive') {
-      if (n.state === 'waiting' && n.waiting?.patchWait && !['patch-merged', 'change-approach'].includes(todo.reason)) {
+      if (n.state === 'waiting' && n.waiting?.patchWait && !['patch-merged', 'change-approach', 'upstream-main-advanced'].includes(todo.reason)) {
         n.waiting.checkedAt = now();
         // 核对失败（gh/网络）也清待办：不让手工 revive 每 tick 重试，后续由 reviewWaiting 按间隔自动核对。
         const check = await evaluatePatchWait(root, st, id, n).catch(error => ({ ready: false, reason: `核对修复 PR 失败：${msg(error)}` }));
@@ -1488,7 +1681,9 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
 
   return {
     snapshot: () => snapshot(),
-    cancel() { store.updateRun(rootRunId, { publish: { cancelRequested: true } }); },
+    cancel() {
+      return withRunDirMutationLock(store?.directory, rootRunId, () => store.updateRun(rootRunId, { publish: { cancelRequested: true } }));
+    },
     // blocked 节点复活入口：阻塞源消失（Hub 证据/用户确认）后由调度方/控制台调用，下一 tick 以新 attempt 重派。
     revive(nodeId, reason, { evidence = '' } = {}) {
       const result = reviveNode(store, loadRoot(), nodeId, reason, { evidence, at: now() });
@@ -1497,11 +1692,27 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         .catch(error => log(`[dag] 节点 ${nodeId} revive 结案关联卡片失败（验收/巡检兜底）：${msg(error)}`));
       return result;
     },
-    registerPatch(input) { return store.registerReworkPatch(rootRunId, input); },
-    async releaseNode(nodeId) { const root = loadRoot(); const st = load(root); if (st.nodes[nodeId]?.verifying) return false; try { return await releaseNodeSlot(root, st, nodeId); } finally { persist(root, st); } },
-    async tick() {
-      const root = loadRoot(); if (isTerminal(root.status)) return snapshot(root);
-      const st = load(root);
+    registerPatch(input) {
+      return withRunDirMutationLock(store?.directory, rootRunId, () => store.registerReworkPatch(rootRunId, input));
+    },
+    releaseNode(nodeId) {
+      return withControllerAsyncLock(store?.directory, rootRunId, async () => {
+        const root = loadRoot();
+        tickBaseline = captureBaseline(root);
+        tickAuditedMerges = new Set();
+        parkedThisTick = new Set();
+        const st = load(root);
+        if (st.nodes[nodeId]?.verifying) return false;
+        try { return await releaseNodeSlot(root, st, nodeId); } finally { persist(root, st); }
+      });
+    },
+    tick() {
+      return withControllerAsyncLock(store?.directory, rootRunId, async () => {
+        const root = loadRoot(); if (isTerminal(root.status)) return snapshot(root);
+        tickBaseline = captureBaseline(root);
+        tickAuditedMerges = new Set();
+        parkedThisTick = new Set();
+        const st = load(root);
       refreshThrottle();
       const before = Object.fromEntries(Object.entries(st.nodes).map(([id, n]) => [id, { error: n.lastError, since: n.errorSince, count: n.errorCount, state: n.state }]));
       try {
@@ -1550,9 +1761,10 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           progress.push({ nodeId: id, from: prev.state ?? null, to: n.state, at });
         }
       }
-      // 整条链完成：本轮 finishRoot 把根 run 从非终态变成 done。终态后 tick 直接返回，所以只会出现这一次。
-      if (!isTerminal(root.status) && loadRoot().status === 'done') progress.push({ nodeId: ROOT_NODE, from: root.status, to: 'done', at });
-      return snapshot(loadRoot(), progress);
+        // 整条链完成：本轮 finishRoot 把根 run 从非终态变成 done。终态后 tick 直接返回，所以只会出现这一次。
+        if (!isTerminal(root.status) && loadRoot().status === 'done') progress.push({ nodeId: ROOT_NODE, from: root.status, to: 'done', at });
+        return snapshot(loadRoot(), progress);
+      });
     },
   };
 }
