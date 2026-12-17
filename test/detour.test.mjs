@@ -387,3 +387,24 @@ test('recordDetour 破例必须带登记人与理由，并写入记录', () => {
   assert.match(record.overrideReason, /临时切 Claude/);
   assert.equal(record.origin, 'manual-override');
 });
+
+test('renderAttention 多项目频限绕行显示规则范围，不冒用首条规则的项目名', async () => {
+  const dom = await import('./mobile-dag-ring-fake-dom.test.mjs');
+  dom.installFakeDom();
+  const { renderAttention } = await import('../public/views.mjs');
+  const rules = [
+    { name: 'DAG·本地脱敏-archive-20261001·review·heavy', cwd: '/projects/本地脱敏-archive-20261001' },
+    { name: 'DAG·tjfund·review·heavy', cwd: '/projects/tjfund' },
+  ];
+  const detours = [{
+    id: 'auto-agy-heavy', status: 'detoured', blockedAt: '2026-12-15T07:30:00Z',
+    blockedAgent: 'coord-acp-antigravity-tier-heavy', blockedModel: 'gemini-4-carbon-medium',
+    fallbackAgent: 'coord-acp-codex-full-tier-heavy', evidence: 'Individual quota reached',
+    rules: [{ name: rules[0].name, originalTo: 'coord-acp-antigravity-tier-heavy' }, { name: rules[1].name, originalTo: 'coord-acp-antigravity-tier-heavy' }],
+    probeCount: 94, lastProbeAt: '2026-12-17T07:49:05Z', cooldownMinutes: 30, verification: 'automatic',
+  }];
+  const text = dom.textOf(renderAttention({ runs: [], cards: [] }, rules, {}, detours)[0]);
+  assert.match(text, /范围 · 跨项目 · 2 条规则/);
+  assert.match(text, /模型 · coord-acp-antigravity-tier-heavy\/gemini-4-carbon-medium/);
+  assert.ok(!text.includes('项目 · 本地脱敏-archive-20261001'), '不能把全局模型绕行标成第一条规则所属项目');
+});
