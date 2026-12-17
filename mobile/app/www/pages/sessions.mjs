@@ -396,8 +396,8 @@ export function decisionCardNodes(session, onPick, drafts = new Map()) {
 }
 const decisionKeyOf = entry => JSON.stringify([(entry?.decisions || []).map(item => `${item.id}:${item.status}`), (entry?.decisionRejects || []).map(item => item.id),
   entry?.upgrade ? `${entry.upgrade.status}:${entry.upgrade.error || ''}` : '', entry?.closeoutAsk ? `${entry.closeoutAsk.status}:${entry.closeoutAsk.error || ''}` : '',
-  entry?.designChallenge ? `${entry.designChallenge.status}:${entry.designChallenge.ready}:${entry.designChallenge.round || 0}` : '',
-  entry?.designDispatch ? `${entry.designDispatch.status}:${entry.designDispatch.ready}:${entry.designDispatch.planDigest || ''}:${entry.designDispatch.targetSessionId || ''}:${entry.designDispatch.reason || ''}` : '']);
+  entry?.designChallenge ? `${entry.designChallenge.status}:${entry.designChallenge.ready}:${entry.designChallenge.phase || ''}:${entry.designChallenge.wishDigest || ''}:${entry.designChallenge.round || 0}` : '',
+  entry?.designDispatch ? `${entry.designDispatch.status}:${entry.designDispatch.ready}:${entry.designDispatch.planId || ''}:${entry.designDispatch.existingRunId || ''}:${entry.designDispatch.deliveryPending ? 1 : 0}:${entry.designDispatch.planDigest || ''}:${entry.designDispatch.targetSessionId || ''}:${entry.designDispatch.reason || ''}` : '']);
 
 // 新建页默认态提示（设计稿 ①，与网页同文案）。
 // design:newsession-attach —— 新建会话与会话内 composer 共用的附件读取与多选口径（单个 5MB、合计 30MB，与网页一致）。
@@ -1175,7 +1175,24 @@ export function mount(ctx) {
     if (challenge || dispatch) row.style.marginTop = '0';
     let challengeAction = null;
     let dispatchAction = null;
-    for (const action of items) {
+    const challengePhase = challenge?.phase || (challenge?.wishDigest && !challenge?.planDigest ? 'early-wish' : '');
+    const deliveryPending = Boolean(dispatch?.status === 'delivery_pending' || dispatch?.deliveryPending);
+    const existingRunId = dispatch?.existingRunId || dispatch?.runId || '';
+    for (const rawAction of items) {
+      let action = rawAction;
+      if (action.id === 'design-challenge' && challengePhase === 'early-wish' && action.status === 'ready') {
+        action = { ...action, label: '🚀 启动 100 倍破框挑战（早期愿景）' };
+      }
+      if (action.id === 'dispatch-plan' && deliveryPending && action.state !== 'dispatching') {
+        action = {
+          ...action,
+          label: existingRunId ? `补投调度会话（${existingRunId}）` : '补投调度会话',
+          color: 'green',
+          state: 'delivery-pending',
+          disabled: false,
+          reason: dispatch?.reason || `已建链 ${existingRunId}，点击幂等补投启动通知`,
+        };
+      }
       const extraCls = (action.id === 'design-challenge' || action.id === 'dispatch-plan')
         ? (action.color === 'green' ? ' challenge-green' : ' challenge-grey')
         : (action.primary ? ' primary' : '');
@@ -1183,11 +1200,15 @@ export function mount(ctx) {
       if (action.id === 'design-challenge') {
         attrs['data-challenge-color'] = action.color || 'grey';
         attrs['data-challenge-status'] = action.status || 'blocked';
+        if (challengePhase) attrs['data-challenge-phase'] = challengePhase;
+        if (challenge?.wishDigest) attrs['data-wish-digest'] = challenge.wishDigest;
         challengeAction = action;
       }
       if (action.id === 'dispatch-plan') {
         attrs['data-dispatch-color'] = action.color || 'grey';
         attrs['data-dispatch-state'] = action.state || 'dispatch-gray';
+        if (dispatch?.planId) attrs['data-plan-id'] = dispatch.planId;
+        if (existingRunId) attrs['data-run-id'] = existingRunId;
         dispatchAction = action;
       }
       const button = node('button', {
@@ -1214,17 +1235,30 @@ export function mount(ctx) {
       row.appendChild(button);
     }
     wrap.appendChild(row);
+    if (dispatch?.planId) {
+      const planLine = node('div', {
+        className: 'sessions-challenge-reason',
+        attrs: { 'data-dispatch-plan-id': dispatch.planId },
+        text: `目标计划：${dispatch.planId}${existingRunId ? ` · 已建链 ${existingRunId}` : ''}`,
+      });
+      planLine.style.margin = '3px 0 0';
+      planLine.style.fontSize = '10.5px';
+      wrap.appendChild(planLine);
+    }
     if (dispatchAction) {
       let banner = null;
       if (dispatchAction.state === 'dispatch-gray' && dispatchAction.reason) {
         banner = node('div', { className: 'sessions-challenge-reason', attrs: { 'data-dispatch-banner': session.id, 'data-dispatch-state': dispatchAction.state }, text: dispatchAction.reason });
+        banner.style.color = '#8a5a00';
+      } else if (dispatchAction.state === 'delivery-pending') {
+        banner = node('div', { className: 'sessions-challenge-reason', attrs: { 'data-dispatch-banner': session.id, 'data-dispatch-state': dispatchAction.state }, text: dispatchAction.reason || `已建链 ${existingRunId}，启动通知待补投` });
         banner.style.color = '#8a5a00';
       } else if (dispatchAction.state === 'dispatch-green' && dispatchAction.hint) {
         banner = node('div', { className: 'sessions-challenge-reason', attrs: { 'data-dispatch-banner': session.id, 'data-dispatch-state': dispatchAction.state }, text: dispatchAction.hint });
         banner.style.color = '#0a7d32';
       } else if (dispatchAction.state === 'dispatched') {
         const label = dispatchAction.targetSessionTitle || (dispatchAction.targetSessionId ? dispatchAction.targetSessionId.slice(0, 8) : '调度会话');
-        const children = [node('span', { text: `计划已交给调度会话「${label}」` })];
+        const children = [node('span', { text: `计划已交给调度会话「${label}」${existingRunId ? ` · ${existingRunId}` : ''}` })];
         if (dispatchAction.targetSessionId) {
           children.push(node('span', { text: ' · ' }));
           const jump = node('button', {
@@ -1299,12 +1333,17 @@ export function mount(ctx) {
     if (state.view === 'detail' && state.session?.id === session.id) renderDetailActions();
     try {
       const data = await write.dispatchPlan(session.id);
-      dispatchUiMap.delete(session.id);
       const entry = decisionsFor(session.id);
       if (data?.designDispatch) rawDecisions.set(session.id, { ...entry, designDispatch: data.designDispatch });
       state.decisionKey = decisionKeyOf(decisionsFor(session.id));
-      ctx.hooks?.haptic?.success?.();
-      showBanner('');
+      if (data?.deliveryPending || data?.ok === false) {
+        dispatchUiMap.set(session.id, { dispatching: false, error: '' });
+        showBanner(`DAG 已建链（${data?.runId || '在途'}），请点「补投调度会话」一键恢复投递。`);
+      } else {
+        dispatchUiMap.delete(session.id);
+        ctx.hooks?.haptic?.success?.();
+        showBanner('');
+      }
       applyFilters();
       if (state.view === 'detail' && state.session?.id === session.id) renderDetailActions();
       void (state.view === 'detail' ? refreshDetail({ force: true }) : load({ quiet: true }));
@@ -1335,10 +1374,13 @@ export function mount(ctx) {
     try {
       const token = await ctx.client.tokenStore.get();
       if (typeof token !== 'string' || !token) throw new Error('尚未绑定设备，请重新绑定后再操作');
+      const entryBefore = decisionsFor(session.id);
+      const curChallenge = entryBefore.designChallenge || session.designChallenge || null;
+      const expectedDigest = curChallenge?.digest || curChallenge?.wishDigest || undefined;
       const response = await globalThis.fetch(new URL(`/api/mobile/sessions/${encodeURIComponent(session.id)}/design-challenge`, ctx.client.origin).toString(), {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token },
-        body: '{}',
+        body: JSON.stringify(expectedDigest ? { digest: expectedDigest } : {}),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `启动设计挑战失败（${response.status}）`);

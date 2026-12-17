@@ -116,6 +116,8 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'session-create', method: 'POST', pattern: /^\/api\/mobile\/sessions$/ },
   { key: 'session-close', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/close$/ },
   { key: 'session-approve-plan', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/approve-plan$/ },
+  { key: 'session-design-challenge', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/design-challenge$/ },
+  { key: 'source-audit-decision', method: 'POST', pattern: /^\/api\/mobile\/source-audits\/([^/]+)\/decision$/ },
   { key: 'session-upgrade', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/upgrade$/ },
   { key: 'session-permission', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/permissions\/([^/]+)$/ },
   { key: 'dag-run-create', method: 'POST', pattern: /^\/api\/mobile\/dag-runs$/ },
@@ -554,6 +556,7 @@ async function sessionMessageRoute(res, url, route, ctx, body, req) {
   let result;
   try {
     result = await sessions.send(id, text, { interrupt: body.interrupt === true, ...(Array.isArray(body.attachments) && body.attachments.length ? { attachments: body.attachments } : {}) });
+    if (typeof ctx.annotateDesignSession === 'function') result = await ctx.annotateDesignSession(result);
   } catch (error) { auditFailure(ctx, req, 'session.message', fields); throw error; }
   audit(ctx, req, 'session.message', fields);
   jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
@@ -643,6 +646,7 @@ async function sessionCreateRoute(res, body, ctx, req) {
   let result;
   try {
     result = await sessions.start({ kind, prompt, project: known.path, platform, ...(attachments ? { attachments } : {}) });
+    if (typeof ctx.annotateDesignSession === 'function') result = await ctx.annotateDesignSession(result);
   } catch (error) { auditFailure(ctx, req, 'session.create', fields); throw error; }
   audit(ctx, req, 'session.create', fields);
   jsonResponse(res, 201, { ...result, sourceDeviceId: ctx.device.id });
@@ -682,9 +686,46 @@ async function sessionApprovePlanRoute(res, url, route, ctx, req) {
   if (!id) fail(404);
   const fields = { sessionId: id, sourceDeviceId: ctx.device.id };
   let result;
-  try { result = await sessions.approvePlan(id); } catch (error) { auditFailure(ctx, req, 'session.approve', fields); throw error; }
+  try {
+    result = await sessions.approvePlan(id);
+    if (typeof ctx.annotateDesignSession === 'function') result = await ctx.annotateDesignSession(result);
+  } catch (error) { auditFailure(ctx, req, 'session.approve', fields); throw error; }
   audit(ctx, req, 'session.approve', fields);
   jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
+}
+
+async function sessionDesignChallengeRoute(res, url, route, ctx, body, req) {
+  if (typeof ctx.triggerDesignChallenge !== 'function') fail(503, '设计挑战通道不可用');
+  const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
+  const expectedDigest = typeof body?.digest === 'string' && body.digest.trim()
+    ? body.digest.trim()
+    : (typeof body?.wishDigest === 'string' && body.wishDigest.trim() ? body.wishDigest.trim() : null);
+  const fields = { sessionId: id, sourceDeviceId: ctx.device.id };
+  let result;
+  try { result = await ctx.triggerDesignChallenge(id, expectedDigest); }
+  catch (error) { auditFailure(ctx, req, 'session.design.challenge', fields); fail(error?.status || 502, error?.message); }
+  audit(ctx, req, 'session.design.challenge', fields);
+  jsonResponse(res, 201, { ...result, sourceDeviceId: ctx.device.id });
+}
+
+async function sourceAuditDecisionRoute(res, url, route, ctx, body, req) {
+  if (typeof ctx.decideSourceAudit !== 'function') fail(503, '源码优化体检通道不可用');
+  const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
+  const selectedFindingIds = Object.prototype.hasOwnProperty.call(body, 'selectedFindingIds') ? body.selectedFindingIds : undefined;
+  const fields = { chainId: id, action: String(body?.action || ''), sourceDeviceId: ctx.device.id };
+  let result;
+  try {
+    result = await ctx.decideSourceAudit(id, {
+      ...body,
+      ...(selectedFindingIds !== undefined ? { selectedFindingIds } : {}),
+    });
+  } catch (error) {
+    auditFailure(ctx, req, 'source.audit.decision', fields);
+    fail(error?.status || 400, error?.message);
+  }
+  const { httpStatus = 200, ...payload } = result;
+  audit(ctx, req, 'source.audit.decision', fields, httpStatus === 202 ? 'pending' : 'ok');
+  jsonResponse(res, httpStatus, { ...payload, sourceDeviceId: ctx.device.id });
 }
 
 // 会话内决策卡答复（授权请求）：与网页 /api/scheduling-sessions/:id/permissions/:reqId 同一 sessions.answerPermission。
@@ -1279,6 +1320,8 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'session-create') return await sessionCreateRoute(res, body, ctx, req);
     if (route.key === 'session-close') return await sessionCloseRoute(res, url, route, ctx, req);
     if (route.key === 'session-approve-plan') return await sessionApprovePlanRoute(res, url, route, ctx, req);
+    if (route.key === 'session-design-challenge') return await sessionDesignChallengeRoute(res, url, route, ctx, body, req);
+    if (route.key === 'source-audit-decision') return await sourceAuditDecisionRoute(res, url, route, ctx, body, req);
     if (route.key === 'session-permission') return await sessionPermissionRoute(res, url, route, ctx, req, body);
     if (route.key === 'session-upgrade') return await sessionUpgradeRoute(res, url, route, ctx, req, body);
     if (route.key === 'dag-run-create') return await dagRunCreateRoute(res, ctx, body, req);

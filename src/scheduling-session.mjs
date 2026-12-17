@@ -8,7 +8,8 @@ import { decideByKind, mergeCall, detectPrCreated, isReadOnlyInspectionCommand }
 import { buildReviewRequest } from './pr-review-chain.mjs';
 import { prRouteFor, skipReview } from './pr-review-sweep.mjs';
 import { postReviewRequestEvent } from './hub.mjs';
-import { extractOptChainRequest, redactOptText } from './opt-chain.mjs';
+import { extractDesignChallengeMaterial, extractOptChainRequest, optKey, redactOptText } from './opt-chain.mjs';
+import { validateCardQuality } from './card-quality.mjs';
 import { loadConsoleConfig } from './config.mjs';
 import { verifyDocsOnlyPush } from './protected-push.mjs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -43,7 +44,7 @@ import { probeClaudeModels } from './acp-probe.mjs';
 import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
 import { isCloseoutNudge, isCloseoutReport, isCloseoutReportComplete, ensureCloseoutMission } from './session-closeout.mjs';
 import { archivedTaskTitleText, diagnoseTaskTitleResult, initialTaskTitle, semanticTaskTitle, summarizeLightTaskTitle, taskTitleSource } from './session-title.mjs';
-import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, DecisionCardError } from './decision-card.mjs';
+import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, validateDecision, DecisionCardError } from './decision-card.mjs';
 import { loadEnabledAcpMcpServers } from './session-plugins.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -370,6 +371,7 @@ function toPublicSession(record) {
     pendingPermissions: [...(record.pendingPermissions?.values() || [])].map(item => ({ id: item.id, toolKind: item.toolKind, title: item.title, command: item.command, paths: item.paths, reason: item.reason, canAlways: Boolean(item.allowAlwaysOptionId), at: item.at })),
     // 设计会话产品决策卡（设计稿 ⑨）：合格卡（待决/已选定）与退回记录（只有编号与原因，不展示卡片内容）。
     ...(() => { const view = publicDecisions(record.decisions); return { decisions: view.decisions, decisionRejects: view.rejected }; })(),
+    dualTrackChallenge: record.lastDualTrackChallenge ? structuredClone(record.lastDualTrackChallenge) : null,
     // 「建议改开设计会话」卡（设计稿 ②）：只属于普通会话；null = 没有建议。
     upgrade: record.upgrade ? { score: record.upgrade.score, reason: record.upgrade.reason, status: record.upgrade.status, suggestedAt: record.upgrade.suggestedAt || null,
       chosenAt: record.upgrade.chosenAt || null, by: record.upgrade.by || null, source: record.upgrade.source || null,
@@ -1658,6 +1660,87 @@ export class SchedulingSessionManager {
       && raw.includes('【跨平台优化编排结论】') && [...(record.messages || []), ...(record.queue || [])].some(message => message.text === raw)) return toPublicSession(record);
     if (!interrupt || raw) this.#checkWorkspace(record);
     let enriched = raw;
+    // 100 倍设计挑战双轨回传处理：轨 A（engineeringFixes）静默吸收零出卡，轨 B（boldProposals）仅对经第 2 棒原始源码验真且通过决策卡校验的条目生成 decisions[]；
+    // 迟到旧版本挑战回执（bound-digest 与当前会话版本不一致或计划已放行）按绑定 digest 归档，绝不污染新版计划或误放行。
+    const optChallengeMatch = record.kind === 'design' && raw.includes('【跨平台优化编排结论】')
+      ? /(?:^|\n)opt-chain:(opt-[a-f0-9]{24})(?:\n|$)/.exec(raw)
+      : null;
+    if (optChallengeMatch) {
+      const chainId = optChallengeMatch[1];
+      const boundDigest = /(?:^|\n)bound-digest:([0-9a-f]{24})(?:\n|$)/.exec(raw)?.[1] || null;
+      let dualDisk = null;
+      if (this.runtimeRoot) {
+        const resultFile = path.join(this.runtimeRoot, 'opt-chains', `${optKey(chainId)}.result.json`);
+        if (existsSync(resultFile)) {
+          try { dualDisk = JSON.parse(readFileSync(resultFile, 'utf8')); } catch { dualDisk = null; }
+        }
+      }
+      const effectiveBound = boundDigest || (typeof dualDisk?.digest === 'string' && dualDisk.digest.trim() ? dualDisk.digest.trim() : null);
+      const currentMaterial = extractDesignChallengeMaterial(toPublicSession(record));
+      const currentDigest = currentMaterial.digest || null;
+      const wrongSession = Boolean(dualDisk?.session && dualDisk.session !== record.id);
+      const isStaleVersion = Boolean(
+        wrongSession
+        || record.planApproved === true
+        || (effectiveBound && currentDigest && effectiveBound !== currentDigest),
+      );
+      if (isStaleVersion) {
+        record.staleChallengeReceipts = [
+          ...(Array.isArray(record.staleChallengeReceipts) ? record.staleChallengeReceipts : []),
+          {
+            chainId,
+            boundDigest: effectiveBound,
+            currentDigest,
+            archivedAt: this.now().toISOString(),
+          },
+        ].slice(-20);
+        this.#persist(record);
+        if (wrongSession) return toPublicSession(record);
+        enriched = `【版本归档提示：以下设计挑战回执绑定旧版摘要 ${effectiveBound || '未知'}，当前会话已推进至新版 ${currentDigest || '已放行'}；已按原版本归档备查，严禁覆盖当前版本决策或自动放行计划】\n\n${enriched}`;
+      } else if (dualDisk && (Array.isArray(dualDisk.engineeringFixes) || Array.isArray(dualDisk.boldProposals))) {
+        const engineeringFixes = Array.isArray(dualDisk.engineeringFixes) ? dualDisk.engineeringFixes : [];
+        const rawProposals = Array.isArray(dualDisk.boldProposals) ? dualDisk.boldProposals : [];
+        const acceptedBoldCards = [];
+        record.decisions ||= createDecisionState();
+        for (const proposal of rawProposals) {
+          if (!proposal || typeof proposal !== 'object') continue;
+          const evidenceRef = String(proposal.evidenceRef || proposal.sourceEvidence || '').trim();
+          if (proposal.verifiedBySource !== true || !evidenceRef) continue;
+          const validated = validateDecision(proposal);
+          if (!validated.ok) continue;
+          const quality = validateCardQuality({
+            title: validated.decision.question,
+            background: validated.decision.impact,
+            reason: validated.decision.reason,
+            options: validated.decision.options,
+            recommendation: validated.decision.recommendation,
+            recommendationReason: validated.decision.reason,
+          });
+          if (!quality.ok) continue;
+          const existingCard = record.decisions.decisions[validated.decision.id];
+          if (existingCard?.status === 'chosen') continue;
+          delete record.decisions.rejected[validated.decision.id];
+          if (!existingCard) record.decisions.order.push(validated.decision.id);
+          record.decisions.decisions[validated.decision.id] = {
+            ...validated.decision,
+            status: 'pending',
+            chosen: null,
+            createdAt: existingCard?.createdAt || this.now().toISOString(),
+          };
+          acceptedBoldCards.push(validated.decision.id);
+        }
+        if (acceptedBoldCards.length) this.#saveDecisions(record);
+        record.lastDualTrackChallenge = {
+          chainId,
+          boundDigest: effectiveBound || currentDigest,
+          phase: dualDisk.phase || currentMaterial.phase || 'plan',
+          engineeringFixes,
+          boldProposals: acceptedBoldCards,
+          receivedAt: this.now().toISOString(),
+        };
+        this.#persist(record);
+      }
+    }
     // 附件清单不占用户正文额度：数量不限时清单随文件数增长（内联正文另有总预算），上限 = 正文额度 + 清单长度。
     let attachmentChars = 0;
     if (!interrupt && attachments.length) {

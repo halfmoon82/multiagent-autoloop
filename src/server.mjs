@@ -95,6 +95,7 @@ import {
   optStageAgentId,
   optStageEventType,
   redactOptText,
+  resolveSourceAuditFindingSubset,
   SOURCE_AUDIT_DIRECTIONS,
   summarizeOptChainProgress,
 } from './opt-chain.mjs';
@@ -884,30 +885,38 @@ async function triggerDesignChallengeAction(config, sessionId, { source, expecte
     throw new RequestError(409, '设计方案在发起挑战前已变更（digest 不一致），请刷新后重试');
   }
   const material = extractDesignChallengeMaterial(session, env);
-  if (!material.hasPlan || !material.content.trim() || !material.digest) {
-    throw new RequestError(409, '无法提取当前设计会话的成型方案正文，拒绝发起空哈希盲审');
+  if ((!material.hasPlan && !material.hasWish) || !material.content.trim() || !material.digest) {
+    throw new RequestError(409, '无法提取当前设计会话的有效需求愿景或成型方案正文，拒绝发起空哈希盲审');
   }
   if (material.digest !== readiness.digest) {
-    throw new RequestError(409, '设计方案正文摘要与当前会话版本不一致，请刷新后重试');
+    throw new RequestError(409, '设计方案或愿景摘要与当前会话版本不一致，请刷新后重试');
   }
   const sweeper = getOptChainSweeper(config);
   if (!sweeper) throw new RequestError(503, '设计挑战通道不可用（未配置运行目录）');
   const project = session.project || session.cwd;
   if (!project || !path.isAbsolute(project)) throw new RequestError(400, '设计会话缺少有效项目工作区');
+  const phase = readiness.phase || material.phase || 'plan';
   let chain;
   try {
     chain = await sweeper.register({
       session: session.id,
       project,
       mode: 'design-challenge',
+      challengePhase: phase,
       planDigest: readiness.digest,
+      wishDigest: material.wishDigest || null,
       triggerSource: `design-button-${source}`,
       artifacts: Array.isArray(session.artifacts) ? session.artifacts : null,
       sessionMessages: Array.isArray(session.messages) ? session.messages : null,
-      challengeMaterial: { digest: material.digest, content: material.content, truncated: material.truncated },
+      challengeMaterial: { phase, digest: material.digest, content: material.content, truncated: material.truncated },
       request: {
         mode: 'design-challenge',
-        goal: redactOptText(`对设计会话「${session.title || session.id.slice(0, 8)}」的当前方案做只读设计挑战：核查需求边界、交互漏项、与现网源码/台账约束冲突、拆解粒度与可测试性`, 2000),
+        goal: redactOptText(
+          phase === 'early-wish'
+            ? `对设计会话「${session.title || session.id.slice(0, 8)}」的早期痛点愿景（early-wish）做 100 倍破框挑战：第 1 棒大胆许愿升维、第 2 棒回读原始源码与台账去伪存真，按双轨回传工程漏项与大胆升维提案`
+            : `对设计会话「${session.title || session.id.slice(0, 8)}」的当前方案做 100 倍只读设计挑战：核查需求边界、交互漏项、与现网源码/台账约束冲突、拆解粒度与大胆升维空间`,
+          2000,
+        ),
         digest: readiness.digest,
         guardrails: ['全程只读核验', '绝不写业务代码', '绝不自动放行计划'],
       },
@@ -1096,16 +1105,29 @@ async function decideSourceAuditAction(config, chainId, body, { source }) {
   if (!['approve', 'dismiss'].includes(action)) throw new RequestError(400, '操作必须是 approve 或 dismiss');
   const sweeper = getOptChainSweeper(config);
   if (!sweeper || typeof sweeper.approveSourceAudit !== 'function') throw new RequestError(503, '源码优化体检通道不可用');
+  const hasSelectedKey = Boolean(body && typeof body === 'object' && Object.prototype.hasOwnProperty.call(body, 'selectedFindingIds'));
+  const rawSelectedIds = hasSelectedKey ? body.selectedFindingIds : undefined;
   const existingChain = listOptChainsOf(config).find(item => item?.id === String(chainId || ''));
-  const preliminaryPlan = action === 'approve' && typeof config.sourceAuditCreateDag !== 'function' && existingChain?.auditOutcome
-    ? buildSourceAuditDagPlan(existingChain, existingChain.auditOutcome)
+  let subset = null;
+  if (action === 'approve' && existingChain?.status === 'done' && existingChain?.auditOutcome?.hasHighValue) {
+    try {
+      subset = resolveSourceAuditFindingSubset(existingChain, rawSelectedIds, { requireExplicitForV2: true });
+    } catch (subsetError) {
+      throw new RequestError(subsetError?.status || 400, subsetError.message);
+    }
+  }
+  const subsetOutcome = subset && existingChain?.auditOutcome
+    ? { ...existingChain.auditOutcome, findings: subset.selectedFindings }
+    : existingChain?.auditOutcome;
+  const preliminaryPlan = action === 'approve' && typeof config.sourceAuditCreateDag !== 'function' && subsetOutcome
+    ? buildSourceAuditDagPlan(existingChain, subsetOutcome)
     : null;
   const hasUiNodes = Boolean(preliminaryPlan?.nodes?.some(n => !n?.integration_review && n?.id !== 'integration-review' && isSourceAuditUiNode(n)));
   const resolvedDesign = hasUiNodes && existingChain
     ? resolveProjectDesignBaseline(existingChain.project, body?.design || existingChain?.design)
     : null;
   const overridePlan = preliminaryPlan
-    ? (resolvedDesign ? buildSourceAuditDagPlan(existingChain, existingChain.auditOutcome, { designBaseline: resolvedDesign }) : preliminaryPlan)
+    ? (resolvedDesign ? buildSourceAuditDagPlan(existingChain, subsetOutcome, { designBaseline: resolvedDesign }) : preliminaryPlan)
     : undefined;
 
   const createDag = async (chain, plan) => {
@@ -1169,6 +1191,7 @@ async function decideSourceAuditAction(config, chainId, body, { source }) {
   try {
     updated = await sweeper.approveSourceAudit(chainId, {
       approve: action === 'approve',
+      ...(subset ? { selectedFindingIds: subset.approvedFindingIds } : (hasSelectedKey ? { selectedFindingIds: rawSelectedIds } : {})),
       by: '主人',
       source,
       createDag,
@@ -1176,7 +1199,7 @@ async function decideSourceAuditAction(config, chainId, body, { source }) {
     });
   } catch (error) {
     if (error instanceof RequestError || error instanceof DagServiceError) throw error;
-    throw new RequestError(400, error.message);
+    throw new RequestError(error?.status || 400, error.message);
   }
   if (action === 'dismiss' && updated?.project && updated?.candidatePlan?.plan_id) {
     const planId = updated.candidatePlan.plan_id;
@@ -2000,7 +2023,19 @@ async function handleApi(config, req, res, url) {
         return origEnd(chunk, ...rest);
       };
     }
-    if (handleMobileWrite(req, res, url, { device, config, oneClickProbe: () => runOneClickProbe(config) })) return true;
+    if (handleMobileWrite(req, res, url, {
+      device,
+      config,
+      oneClickProbe: () => runOneClickProbe(config),
+      annotateDesignSession: async session => {
+        if (!session || (session.kind || 'scheduling') !== 'design') return session;
+        const withConfirm = config.designConfirm ? config.designConfirm.annotate([session]) : [session];
+        const withChallenge = await annotateDesignChallenges(config, withConfirm);
+        return annotateDesignDispatches(config, withChallenge)[0] || session;
+      },
+      triggerDesignChallenge: (id, expectedDigest) => triggerDesignChallengeAction(config, id, { source: 'app', expectedDigest }),
+      decideSourceAudit: (id, body) => decideSourceAuditAction(config, id, body, { source: 'app' }),
+    })) return true;
     // 推送 token 与通知偏好（Spec §3 冻结）：同一设备授权通道（x-device-token），只作用于调用设备自身。
     // POST/DELETE /api/mobile/push-token；GET/PUT /api/mobile/notify-prefs。
     if (url.pathname === '/api/mobile/push-token' || url.pathname === '/api/mobile/notify-prefs') {

@@ -1050,13 +1050,23 @@ export function mount(ctx) {
   }
 
   let auditClient = null;
+  let pendingAuditDecisionExtra = null;
+  const auditSelectedFindings = new Map();
   const getAuditClient = () => {
     if (!auditClient && coreModel && typeof coreModel.createSourceAuditClient === 'function') {
       const request = typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null;
-      auditClient = coreModel.createSourceAuditClient(ctx.client, request ? {
+      const baseClient = coreModel.createSourceAuditClient(ctx.client, request ? {
         fetchImpl: async (url, init) => {
-          const response = await request(url, init);
+          let nextInit = init;
           const match = /\/source-audits\/([^/]+)\/decision$/.exec(String(url));
+          if (match && pendingAuditDecisionExtra && init?.body) {
+            try {
+              const parsedBody = JSON.parse(String(init.body));
+              nextInit = { ...init, body: JSON.stringify({ ...parsedBody, ...pendingAuditDecisionExtra }) };
+            } catch { /* keep original body */ }
+            pendingAuditDecisionExtra = null;
+          }
+          const response = await request(url, nextInit);
           if (!response.ok && match) {
             const auditId = decodeURIComponent(match[1]);
             const origJson = response.json.bind(response);
@@ -1069,6 +1079,13 @@ export function mount(ctx) {
           return response;
         },
       } : {});
+      auditClient = {
+        ...baseClient,
+        decide(id, action, extra = null) {
+          pendingAuditDecisionExtra = extra && typeof extra === 'object' ? extra : null;
+          return baseClient.decide(id, action);
+        },
+      };
     }
     return auditClient;
   };
@@ -1397,12 +1414,47 @@ export function mount(ctx) {
         className: 'core-card source-audit-approval-card',
         attrs: { 'data-source-audit-card': item.id, 'data-card-id': auditCardId },
       }, [
-        node('strong', { text: item.card?.title || `源码优化体检发现 ${(item.findings || []).length} 项高价值优化` }),
+        node('strong', { text: item.card?.title || `源码 100 倍破框体检发现 ${(item.findings || []).length} 项量级跃迁优化` }),
         node('p', { className: 'core-card-text', text: item.rawCardText || item.card?.text || '' }),
       ]);
-      for (const finding of item.findings || []) {
-        box.appendChild(node('p', { className: 'core-meta', text: `存活 · ${finding.title}（${finding.benefit || '—'}）` }));
-      }
+      const lockedApprovedIds = Array.isArray(item.approvedFindingIds) && item.approvedFindingIds.length
+        ? new Set(item.approvedFindingIds.map(String))
+        : null;
+      const savedSet = !lockedApprovedIds && auditSelectedFindings.has(auditKey)
+        ? auditSelectedFindings.get(auditKey)
+        : null;
+      const findingsList = Array.isArray(item.findings) ? item.findings : [];
+      findingsList.forEach((finding, idx) => {
+        const findingId = String(finding.id || `opt-item-${idx + 1}`);
+        const labelRow = node('label', { className: 'core-meta' });
+        labelRow.style.cssText = 'display:flex;gap:8px;align-items:flex-start;margin:6px 0;cursor:pointer;';
+        const cb = node('input', {
+          type: 'checkbox',
+          attrs: {
+            'data-audit-finding-checkbox': findingId,
+            'data-audit-id': auditKey,
+            value: findingId,
+          },
+        });
+        cb.checked = lockedApprovedIds
+          ? lockedApprovedIds.has(findingId)
+          : (savedSet ? savedSet.has(findingId) : true);
+        if (lockedApprovedIds && item.approvalPending) cb.disabled = true;
+        cb.addEventListener('change', () => {
+          const currentChecked = new Set(
+            [...box.querySelectorAll('input[data-audit-finding-checkbox]:checked')].map(el => el.value),
+          );
+          auditSelectedFindings.set(auditKey, currentChecked);
+        });
+        const leapSpan = finding.metricBaseline && finding.expectedLeap
+          ? `（${finding.metricBaseline} → ${finding.expectedLeap}）`
+          : '';
+        labelRow.append(
+          cb,
+          node('span', { text: `存活 · ${finding.title}${leapSpan}（${finding.benefit || '—'}）` }),
+        );
+        box.appendChild(labelRow);
+      });
       const errNode = node('p', { className: 'status error', attrs: { hidden: '' } });
       const gate = designGateStates.get(String(item.id)) || null;
       if (item.approvalReason && !gate) {
@@ -1410,7 +1462,7 @@ export function mount(ctx) {
         errNode.hidden = false;
       }
       const actions = node('div', { className: 'core-actions' });
-      const approveBtn = node('button', { type: 'button', className: 'core-action primary', attrs: { 'data-source-audit-action': 'approve', 'data-audit-id': item.id }, text: '✓ 批准并自动建 DAG 执行' });
+      const approveBtn = node('button', { type: 'button', className: 'core-action primary', attrs: { 'data-source-audit-action': 'approve', 'data-audit-id': item.id }, text: '✓ 批准已勾选项并自动建 DAG' });
       const dismissBtn = node('button', { type: 'button', className: 'core-action', attrs: { 'data-source-audit-action': 'dismiss', 'data-audit-id': item.id }, text: '暂不改动（仅归档体检报告）' });
       const decide = async action => {
         approveBtn.disabled = true; dismissBtn.disabled = true; errNode.hidden = true;
@@ -1418,8 +1470,17 @@ export function mount(ctx) {
         try {
           const client = getAuditClient();
           if (!client) throw new Error('体检通道未就绪，请刷新后重试');
-          const res = await client.decide(item.id, action);
+          const checkboxes = [...box.querySelectorAll('input[data-audit-finding-checkbox]')];
+          const selectedFindingIds = action === 'approve' && checkboxes.length
+            ? checkboxes.filter(cb => cb.checked).map(cb => cb.value)
+            : undefined;
+          const res = await client.decide(
+            item.id,
+            action,
+            selectedFindingIds !== undefined ? { selectedFindingIds } : null,
+          );
           designGateStates.delete(String(item.id));
+          auditSelectedFindings.delete(auditKey);
           const stillPending = res?.creating || res?.pending || res?.audit?.approvalState === 'pending';
           if (!stillPending) {
             decidedAuditIds.add(String(item.id));
