@@ -98,3 +98,173 @@ test('applyRoute：shadow 与非 scheduler 零副作用，active scheduler 才�
   assert.equal(r.applied, true);
   assert.deepEqual(calls, [1]);
 });
+
+test('严格优先级与防吞卡：非门禁单选/裸卡一律 qualityRejected->scheduler，门禁卡改写 <2 退回、>=2 强制放行 human 附系统兜底标识', async () => {
+  const router = await import('../src/card-router.mjs');
+  assert.equal(typeof router.shouldHideCardFromHumanTodo, 'function', 'card-router 必须导出 shouldHideCardFromHumanTodo');
+
+  // 1) 非门禁单选项卡与缺收益代价裸卡 → scheduler + autoRoute + qualityRejected
+  const singleNonGate = {
+    id: 701,
+    state: 'open',
+    title: '接下来是否继续处理导出任务？',
+    text: '如果不决定将停留在当前阶段。',
+    options: ['继续处理（收益：今天收尾；代价：占 1 小时）'],
+    project: '/demo',
+  };
+  const dSingle = routeCard(singleNonGate, ctx());
+  assert.equal(dSingle.route, 'scheduler');
+  assert.equal(dSingle.autoRoute, true);
+  assert.equal(dSingle.qualityRejected, true);
+  assert.equal(router.shouldHideCardFromHumanTodo(singleNonGate, { mode: 'active' }), true);
+
+  const bareStructuredObjOpts = {
+    id: 702,
+    state: 'open',
+    title: '接下来采用哪种排期节奏？',
+    text: '如果不决定将顺延一天。',
+    options: [{ label: '方案甲' }, { label: '方案乙' }],
+    project: '/demo',
+  };
+  const dBare = routeCard(bareStructuredObjOpts, ctx());
+  assert.equal(dBare.route, 'scheduler');
+  assert.equal(dBare.autoRoute, true);
+  assert.equal(dBare.qualityRejected, true);
+
+  const bareStructuredBg = {
+    id: 7021,
+    state: 'open',
+    title: '接下来采用哪种排期节奏？',
+    background: '如果不决定将顺延一天。',
+    options: ['方案甲', '方案乙'],
+    project: '/demo',
+  };
+  const dBareBg = routeCard(bareStructuredBg, ctx());
+  assert.equal(dBareBg.route, 'scheduler');
+  assert.equal(dBareBg.autoRoute, true);
+  assert.equal(dBareBg.qualityRejected, true);
+
+  // 2) 必经人工门禁卡未过质量门：改写次数 < 2 时退回重写；满 2 次或 forceHumanFallback 时强制放行 human 并附 [系统兜底呈报]
+  const badFinanceGate = {
+    id: 703,
+    originId: 'gate-703',
+    state: 'open',
+    title: '是否购买付费云套餐？',
+    text: '预算即将超支',
+    options: ['立即购买'],
+    project: '/demo',
+  };
+  const attempt1 = routeCard(badFinanceGate, ctx({ qualityRewriteCount: 0 }));
+  assert.equal(attempt1.route, 'scheduler');
+  assert.equal(attempt1.autoRoute, true);
+  assert.equal(attempt1.gateQualityRewrite, true);
+
+  const attempt3Fallback = routeCard(badFinanceGate, ctx({ qualityRewriteCount: 2 }));
+  assert.equal(attempt3Fallback.route, 'human');
+  assert.equal(attempt3Fallback.autoRoute, false);
+  assert.equal(attempt3Fallback.fallbackPresented, true);
+  assert.match(attempt3Fallback.fallbackTag, /\[系统兜底呈报/);
+  assert.equal(router.shouldHideCardFromHumanTodo(
+    { ...badFinanceGate, fallbackPresented: true },
+    { mode: 'active' },
+  ), false, '兜底呈报的人工门禁卡绝不能被隐藏吞掉');
+});
+
+test('真实 Hub ask 卡形态（title/text/字符串 options/recommend/about，无收益代价字段）零误拦回归', async () => {
+  const { shouldHideCardFromHumanTodo } = await import('../src/card-router.mjs');
+  const activeCtx = ctx({ qualityRewriteCount: 0 });
+
+  // 1) 真实 Hub 门禁 ask 卡（含非问号标题、无“不决定”正文、域名/发布词汇、已结案历史卡 reason 字段、自由文本空选项）
+  const realHubGateCards = [
+    {
+      id: 801,
+      kind: 'ask',
+      key: 'api-key',
+      state: 'open',
+      title: '需要 API Key',
+      text: '请提供测试网密钥',
+      options: ['已配置', '暂缓'],
+      recommend: 0,
+      about: '留给接着干的自己：拿到密钥后继续验证推送通道',
+    },
+    {
+      id: 802,
+      kind: 'ask',
+      key: 'oss-release-sync',
+      state: 'open',
+      title: '对外公开发布：GitHub Release 与 nomoto.socialmore.net 下载站同步确认',
+      text: '正式版安装包已就绪，影响线上用户下载升级。',
+      options: ['双端同步对外发布', '本次暂不更新下载站'],
+      recommend: 0,
+      about: '发布窗口核验',
+      reason: '历史结案记录字段不得误触发结构化收益代价门',
+    },
+    {
+      id: 803,
+      kind: 'ask',
+      state: 'open',
+      title: '请提供登录密码',
+      text: '需要验证码恢复连接',
+      options: [],
+    },
+  ];
+  for (const c of realHubGateCards) {
+    const d = routeCard(c, activeCtx);
+    assert.equal(d.route, 'human', `真实 Hub 门禁卡 #${c.id} 不得被延迟改写或误拦：${JSON.stringify(d)}`);
+    assert.equal(d.autoRoute, false);
+    assert.equal(shouldHideCardFromHumanTodo(c, { mode: 'active' }), false);
+  }
+
+  // 2) 真实 Hub 调度/设计会话非门禁双选/多选 ask 卡（无收益代价字段、正文含“影响：”或技术模块背景）
+  const realHubSessionCards = [
+    {
+      id: 312,
+      kind: 'ask',
+      state: 'open',
+      rule: '调度会话执行',
+      thread: 'thread:调度会话执行:scheduling:demo-312',
+      title: 'Mac 桌面版关闭窗口或彻底退出后，系统通知应怎样送达？',
+      text: '影响：决定常驻菜单栏与系统提醒行为。',
+      options: ['关窗口常驻菜单栏持续收通知', '彻底退出后不再收通知'],
+      recommend: 0,
+      about: '根据主人选择落盘桌面端配置',
+    },
+    {
+      id: 328,
+      kind: 'ask',
+      state: 'open',
+      rule: '设计会话执行',
+      thread: 'thread:设计会话执行:design:demo-328',
+      title: '离线草稿保留范围确认',
+      text: '弱网刷新期间保留未提交文字，选定后进入拆解。',
+      options: ['仅当前会话暂存', '跨重启本地保留'],
+      recommend: 0,
+      about: 'Surface 2 草稿策略',
+    },
+  ];
+  for (const c of realHubSessionCards) {
+    const d = routeCard(c, activeCtx);
+    assert.equal(d.route, 'human', `真实 Hub 会话决策卡 #${c.id} 必须直通 human：${JSON.stringify(d)}`);
+    assert.equal(d.autoRoute, false);
+    assert.equal(Boolean(d.qualityRejected), false);
+    assert.equal(shouldHideCardFromHumanTodo(c, { mode: 'active' }), false);
+  }
+
+  // 3) 非门禁、非调度会话规则的普通双选真实 Hub ask 卡：保持 unknown（autoRoute=false），绝不判 qualityRejected 隐藏吞卡
+  const plainProjectAsk = {
+    id: 350,
+    kind: 'ask',
+    state: 'open',
+    rule: 'demo-rule',
+    title: '确认是否切换夜间巡检窗口',
+    text: '所有前置回归已通过，等待窗口确认。',
+    options: ['切到凌晨两点', '维持凌晨四点'],
+    recommend: 1,
+    about: '巡检时间调整',
+  };
+  const dPlain = routeCard(plainProjectAsk, activeCtx);
+  assert.equal(dPlain.route, 'unknown');
+  assert.equal(dPlain.autoRoute, false);
+  assert.equal(Boolean(dPlain.qualityRejected), false);
+  assert.equal(shouldHideCardFromHumanTodo(plainProjectAsk, { mode: 'active' }), false);
+});

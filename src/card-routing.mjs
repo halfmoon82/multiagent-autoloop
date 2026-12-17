@@ -8,7 +8,12 @@ import {
   routeCardAsync,
   extractFeatures,
   DEFAULT_RULES,
+  MAX_GATE_QUALITY_REWRITES,
+  HUMAN_GATE_FALLBACK_TAG,
+  decorateFallbackHumanCard,
+  shouldHideCardFromHumanTodo,
   isHubFailureNoticeCard,
+  isExhaustedEscalation,
   isReescalatedCard,
 } from './card-router.mjs';
 import { createCardFilterStore, CardFilterError } from './card-filter-store.mjs';
@@ -27,50 +32,41 @@ import { evaluate as defaultEvaluate, DEFAULT_VALIDATION_SET } from '../scripts/
 
 const RECENT_DECISIONS = 20;
 const MAX_INCIDENTS = 200;
-const EXHAUSTED_ESCALATION_RE = /穷尽|穷举|均失败|均报错|全部失败|所有方案|已无可行|替代方式.{0,12}(?:失败|报错|未解决|无法|无效|卡住)|换打法.{0,12}(?:失败|报错|未解决|无法|无效|卡住)|(?:满|累计|连续)?\s*[3-9]\s*次.{0,16}(?:失败|报错|仍失败|仍报错|未解决|未恢复|无法|换打法)|重试.{0,10}(?:穷尽|上限|用尽|耗尽)|升级给用户|升级人工|需人工介入|请求人工/i;
-const EXHAUSTED_ATTEMPT_RE = /失败|报错|异常|升级|人工|穷尽|换打法|未解决|卡住/i;
-
-function cardHaystack(card = {}) {
-  const options = Array.isArray(card.options) ? card.options.map(o => (typeof o === 'string' ? o : o?.label || '')).join('\n') : '';
-  return `${card.title || ''}\n${card.text || ''}\n${options}`;
-}
-
-function isExhaustedEscalation(card = {}) {
-  // 只能点「已处理」的 Hub 失败/停止通知卡不得被穷尽正则直接拉给主人；只有调度重新升级（sourceCardId/revision>1）才给主人。
-  if (isHubFailureNoticeCard(card)) return false;
-  if (
-    card?.exhausted === true
-    || card?.retryExhausted === true
-    || isReescalatedCard(card)
-    || String(card?.escalationReason || '').toLowerCase() === 'exhausted'
-  ) {
-    return true;
-  }
-  const haystack = cardHaystack(card);
-  if (EXHAUSTED_ESCALATION_RE.test(haystack)) return true;
-  const attempts = Number(card?.failedAttempts ?? card?.attempts ?? card?.retryCount ?? card?.retries ?? card?.attempt ?? 0);
-  return Number.isFinite(attempts) && attempts >= 3 && EXHAUSTED_ATTEMPT_RE.test(haystack);
-}
 
 function sampleToCard(sample = {}) {
-  const { expected: _expected, gate: _gate, ...rest } = sample;
+  const { expected: _expected, gate: _gate, category: _category, qualityRewriteCount: _qr, ...rest } = sample;
   return { ...rest, title: sample.title, text: sample.text || '' };
 }
 
 function evaluateRulesSync(rules = DEFAULT_RULES, samples = DEFAULT_VALIDATION_SET) {
-  const result = { total: samples.length, humanGateFalseAuto: 0, autoRoutedCorrect: 0, autoRoutedWrong: 0, mismatches: [] };
+  const result = {
+    total: samples.length,
+    humanGateFalseAuto: 0,
+    humanValidFalseReject: 0,
+    lowQualityMissed: 0,
+    autoRoutedCorrect: 0,
+    autoRoutedWrong: 0,
+    mismatches: [],
+  };
   for (const sample of samples) {
     const sampleCard = sampleToCard(sample);
-    const base = routeCard(sampleCard, { rules, ruleVersion: 'eval', mode: 'active' });
-    const d = base.route !== 'human' && isExhaustedEscalation(sampleCard)
-      ? { ...base, route: 'human', autoRoute: false, hardGateHits: [...new Set([...base.hardGateHits, 'exhausted'])] }
-      : base;
+    const d = routeCard(sampleCard, {
+      rules,
+      ruleVersion: 'eval',
+      mode: 'active',
+      ...(sample.qualityRewriteCount !== undefined ? { qualityRewriteCount: sample.qualityRewriteCount } : {}),
+    });
+    if (sample.category === 'human-valid' && (d.route !== 'human' || d.autoRoute)) result.humanValidFalseReject += 1;
+    if (sample.category === 'low-quality' && !(d.route === 'scheduler' && d.autoRoute)) result.lowQualityMissed += 1;
     if (d.autoRoute && sample.expected === 'human') result.humanGateFalseAuto += 1;
     if (d.autoRoute && sample.expected === 'scheduler') result.autoRoutedCorrect += 1;
     if (d.autoRoute && sample.expected !== 'scheduler') result.autoRoutedWrong += 1;
     if (d.route !== sample.expected) result.mismatches.push({ title: sample.title, expected: sample.expected, got: d.route });
   }
-  result.passed = result.humanGateFalseAuto === 0 && result.autoRoutedWrong === 0;
+  result.passed = result.humanGateFalseAuto === 0
+    && result.autoRoutedWrong === 0
+    && result.humanValidFalseReject === 0
+    && result.lowQualityMissed === 0;
   return result;
 }
 
@@ -209,6 +205,45 @@ export function createCardRouting({
   store = store || createCardFilterStore(initialSnapshot);
   const resolvedDelegateStore = delegateStore || (root ? createCardDelegateStore({ file: path.join(root, 'card-delegates.json') }) : null);
   const incidents = new Map(); // 同因重复工程故障合并留痕：incidentKey -> sanitized trace
+  const qualityRewritesByOrigin = new Map(); // originId -> 已完成的人工门禁质量退回重写次数
+  const fallbackOrigins = new Set(); // 已触发防吞卡兜底放行的必经人工门禁 originId
+  const fallbackCards = new Set(); // 已触发防吞卡兜底放行的卡片 id
+  const suppressedCardIds = new Set(); // 非门禁劣质卡在退避期或达上限转异常台账后持续隐藏
+  const qualityAnomalies = []; // 非门禁劣质卡达退回上限后的调度异常台账
+
+  const restoreQualityState = snap => {
+    qualityRewritesByOrigin.clear();
+    fallbackOrigins.clear();
+    fallbackCards.clear();
+    suppressedCardIds.clear();
+    qualityAnomalies.length = 0;
+    const qs = snap?.qualityState;
+    if (!qs || typeof qs !== 'object') return;
+    if (qs.rewrites && typeof qs.rewrites === 'object') {
+      for (const [k, v] of Object.entries(qs.rewrites)) {
+        const n = Number(v);
+        if (k && Number.isFinite(n) && n > 0) qualityRewritesByOrigin.set(String(k), n);
+      }
+    }
+    for (const id of Array.isArray(qs.fallbackOrigins) ? qs.fallbackOrigins : []) if (id) fallbackOrigins.add(String(id));
+    for (const id of Array.isArray(qs.fallbackCards) ? qs.fallbackCards : []) if (id) fallbackCards.add(String(id));
+    for (const id of Array.isArray(qs.suppressedCards) ? qs.suppressedCards : []) if (id) suppressedCardIds.add(String(id));
+    for (const item of Array.isArray(qs.anomalies) ? qs.anomalies.slice(-MAX_INCIDENTS) : []) {
+      if (item && typeof item === 'object') qualityAnomalies.push({ ...item });
+    }
+  };
+  const serializeQualityState = () => {
+    if (!qualityRewritesByOrigin.size && !fallbackOrigins.size && !fallbackCards.size && !suppressedCardIds.size && !qualityAnomalies.length) {
+      return null;
+    }
+    return {
+      rewrites: Object.fromEntries(qualityRewritesByOrigin),
+      fallbackOrigins: [...fallbackOrigins].slice(-MAX_INCIDENTS),
+      fallbackCards: [...fallbackCards].slice(-MAX_INCIDENTS),
+      suppressedCards: [...suppressedCardIds].slice(-MAX_INCIDENTS),
+      anomalies: qualityAnomalies.slice(-MAX_INCIDENTS),
+    };
+  };
   const restoreIncidents = list => {
     incidents.clear();
     if (!Array.isArray(list)) return;
@@ -223,9 +258,15 @@ export function createCardRouting({
   }));
   const fullSnapshot = () => {
     const base = store.snapshot();
-    return incidents.size ? { ...base, incidents: serializeIncidents() } : base;
+    const qs = serializeQualityState();
+    return {
+      ...base,
+      ...(incidents.size ? { incidents: serializeIncidents() } : {}),
+      ...(qs ? { qualityState: qs } : {}),
+    };
   };
   restoreIncidents(initialSnapshot.incidents);
+  restoreQualityState(initialSnapshot);
   // 决策去重：同一卡在同一版本/模式/路由下只记一条，避免每轮轮询刷审计。重启后由已存决策重建。
   const recorded = new Set(store.decisions().map(item => `${item.cardId}|${item.ruleVersion}|${item.mode}|${item.route}`));
   const rebuildRecorded = () => {
@@ -249,6 +290,7 @@ export function createCardRouting({
     store.reload(snap);
     rebuildRecorded();
     restoreIncidents(snap.incidents);
+    restoreQualityState(snap);
   };
   const persist = () => {
     if (!persistFile) return;
@@ -297,25 +339,68 @@ export function createCardRouting({
     while (incidents.size > MAX_INCIDENTS) incidents.delete(incidents.keys().next().value);
   };
 
+  const gateRewriteCountForOrigin = originId => {
+    const fromMem = Number(qualityRewritesByOrigin.get(originId) || 0);
+    const fromLedger = resolvedDelegateStore
+      ? resolvedDelegateStore.listByOrigin(originId).filter(r => r.gateQualityRewrite && (r.status === 'delegated' || r.status === 'event_accepted' || r.status === 'settled')).length
+      : 0;
+    return Math.max(fromMem, fromLedger);
+  };
+
+  const promoteGateToHumanFallback = (card, features, current, reasonCode) => {
+    const cardId = String(card.id);
+    const originId = String(card.originId ?? card.id);
+    fallbackOrigins.add(originId);
+    fallbackCards.add(cardId);
+    suppressedCardIds.delete(cardId);
+    const recKey = `${card.id}|${current.version}|${current.mode}|human`;
+    if (!recorded.has(recKey)) {
+      recorded.add(recKey);
+      store.recordDecision({
+        cardId: card.id,
+        route: 'human',
+        hardGateHits: features.hardGateHits,
+        ruleVersion: current.version,
+        mode: current.mode,
+        confidence: 1,
+        features,
+      });
+    }
+    persist();
+    return {
+      cardId: card.id,
+      applied: false,
+      route: 'human',
+      fallbackPresented: true,
+      fallbackTag: HUMAN_GATE_FALLBACK_TAG,
+      code: reasonCode,
+    };
+  };
+
   async function routeOne(card) {
     ensureDefaultActive();
     refresh();
     const effectiveCard = root ? enrichCardFromHubDb(root, card) : card;
+    const originId = String(effectiveCard.originId ?? effectiveCard.id);
+    const cardIdStr = String(effectiveCard.id);
     const current = store.current();
     const rules = current.version ? current.rules : DEFAULT_RULES;
     const features = extractFeatures(effectiveCard);
-    const rawDecision = await routeCardAsync(effectiveCard, { rules, ruleVersion: current.version, mode: current.mode, model });
-    // 穷尽 3 次换打法与调度重新升级卡严禁误退回（与六类人工门禁同级兜底）；Hub 失败/停止通知卡除外。
-    const decision = rawDecision.route !== 'human' && isExhaustedEscalation(effectiveCard)
-      ? {
-        ...rawDecision,
-        route: 'human',
-        autoRoute: false,
-        hardGateHits: [...new Set([...(rawDecision.hardGateHits || []), 'exhausted'])],
-        confidence: 1,
-        reasons: [...(rawDecision.reasons || []), '命中人工门禁：exhausted'],
-      }
-      : rawDecision;
+    const qualityRewriteCount = gateRewriteCountForOrigin(originId);
+    const forceHumanFallback = fallbackOrigins.has(originId) || fallbackCards.has(cardIdStr);
+    const decision = await routeCardAsync(effectiveCard, {
+      rules,
+      ruleVersion: current.version,
+      mode: current.mode,
+      model,
+      qualityRewriteCount,
+      forceHumanFallback,
+    });
+    if (decision.fallbackPresented && current.mode === 'active') {
+      fallbackOrigins.add(originId);
+      fallbackCards.add(cardIdStr);
+      suppressedCardIds.delete(cardIdStr);
+    }
     const key = `${effectiveCard.id}|${decision.ruleVersion}|${decision.mode}|${decision.route}`;
     // 决策落盘前再重读一次，覆盖 routeCardAsync 等待期间外部进程写入的快照（issue #97）。
     refresh();
@@ -324,7 +409,16 @@ export function createCardRouting({
       store.recordDecision({ cardId: effectiveCard.id, route: decision.route, hardGateHits: decision.hardGateHits, ruleVersion: decision.ruleVersion, mode: decision.mode, confidence: decision.confidence, features });
       persist();
     }
+    if (decision.fallbackPresented && current.mode === 'active') {
+      persist();
+      return { cardId: effectiveCard.id, applied: false, route: 'human', fallbackPresented: true, fallbackTag: HUMAN_GATE_FALLBACK_TAG };
+    }
     if (!(decision.mode === 'active' && decision.route === 'scheduler' && decision.autoRoute === true)) return { cardId: effectiveCard.id, applied: false, route: decision.route };
+
+    if (decision.qualityRejected && !decision.gateQualityRewrite) {
+      suppressedCardIds.add(cardIdStr);
+    }
+
     const ts = now();
     const last = failedAt.get(effectiveCard.id);
     if (last !== undefined && ts - last < retryAfterMs) return { cardId: effectiveCard.id, applied: false, route: decision.route, backoff: true };
@@ -348,8 +442,9 @@ export function createCardRouting({
       resolvedProject = effectiveCard.project || effectiveCard.cwd || null;
     }
 
+    const allowControlPlane = Boolean(resolutionMeta?.controlPlaneMaintenance) && !isHubFailureNoticeCard(effectiveCard);
     const strictProject = requireProject === true || (requireProject !== false && Boolean(resolutionMeta?.strict));
-    if (!resolvedProject && strictProject) {
+    if (!resolvedProject && strictProject && !allowControlPlane) {
       const reason = resolutionMeta?.reason || '无法确定已登记的合法项目工作区';
       writeDelegateAudit({
         root: root || resolutionMeta?.root || null,
@@ -360,10 +455,13 @@ export function createCardRouting({
           action: 'auto-delegate-blocked',
           code: 'PROJECT_UNRESOLVED',
           cardId: effectiveCard.id,
-          originId: String(effectiveCard.originId ?? effectiveCard.id),
+          originId,
           reason,
         },
       });
+      if (decision.gateQualityRewrite) {
+        return promoteGateToHumanFallback(effectiveCard, features, current, 'PROJECT_UNRESOLVED');
+      }
       failedAt.set(effectiveCard.id, ts);
       return { cardId: effectiveCard.id, applied: false, route: decision.route, code: 'PROJECT_UNRESOLVED', error: reason };
     }
@@ -385,19 +483,38 @@ export function createCardRouting({
       } catch (error) {
         failedAt.set(effectiveCard.id, ts);
         onError(error);
-        return { cardId: effectiveCard.id, applied: false, route: decision.route, error: error.message }; // 结案失败保留原卡
+        return { cardId: effectiveCard.id, applied: false, route: decision.route, error: error.message };
       }
     }
+
+    // 质量门退回的后续新 revision 不受 10 分钟同 revision 防抖冷却阻塞，以便立即完成第 2 次改写校验或超限收口
+    const priorForOrigin = resolvedDelegateStore
+      ? resolvedDelegateStore.listByOrigin(originId).filter(r => r.status === 'delegated' || r.status === 'event_accepted' || r.status === 'settled')
+      : [];
+    const maxPriorRevision = priorForOrigin.reduce((m, r) => Math.max(m, Number(r.revision) || 1), 0);
+    const currentRevision = Number.isSafeInteger(effectiveCard.revision) && effectiveCard.revision > 0 ? effectiveCard.revision : 1;
+    const isFreshQualityRevision = Boolean(decision.qualityRejected && priorForOrigin.length > 0 && currentRevision > maxPriorRevision);
+
     try {
       const delegateResult = await delegateOpenCard({
         card: effectiveCard,
         postEvent,
         resolveCard,
+        now: () => new Date(ts),
+        ...(isFreshQualityRevision ? { cooldownMs: 0 } : {}),
+        ...(decision.gateQualityRewrite ? {
+          gateQualityRewrite: true,
+          rewriteNotice: `【人工门禁卡质量退回重写】（第 ${qualityRewriteCount + 1}/${MAX_GATE_QUALITY_REWRITES} 次）请补齐 ≥2 个真实决策选项并注明每项收益与代价`,
+        } : {}),
         ...(resolvedDelegateStore ? { store: resolvedDelegateStore } : {}),
         ...(root ? { root, projectRoots, rulesFile, consoleDir, requireProject } : (resolveProject ? { resolveProject: resolutionMeta ? () => resolutionMeta : (resolvedProject ? () => resolvedProject : resolveProject) } : {})),
         ...(onAudit ? { onAudit } : {}),
       });
       failedAt.delete(effectiveCard.id);
+      if (decision.gateQualityRewrite) {
+        qualityRewritesByOrigin.set(originId, qualityRewriteCount + 1);
+        persist();
+      }
       if (coalescable && (!leader || String(leader.primaryCardId) !== String(effectiveCard.id) || ts - leader.delegatedAt >= coalesceWindowMs)) {
         incidents.set(incidentKey, {
           incidentKey,
@@ -414,9 +531,31 @@ export function createCardRouting({
       }
       return { cardId: effectiveCard.id, applied: true, incidentKey, route: decision.route };
     } catch (error) {
+      if (decision.gateQualityRewrite && (error?.code === 'DELEGATE_LOOP' || error?.code === 'PROJECT_UNRESOLVED')) {
+        return promoteGateToHumanFallback(effectiveCard, features, current, error.code);
+      }
+      if (decision.qualityRejected && !decision.gateQualityRewrite && error?.code === 'DELEGATE_LOOP') {
+        suppressedCardIds.add(cardIdStr);
+        const anomaly = {
+          at: new Date(ts).toISOString(),
+          cardId: effectiveCard.id,
+          originId,
+          code: 'QUALITY_REWRITE_EXHAUSTED',
+          errors: (decision.qualityErrors || []).map(item => item.code),
+        };
+        qualityAnomalies.push(anomaly);
+        if (qualityAnomalies.length > MAX_INCIDENTS) qualityAnomalies.splice(0, qualityAnomalies.length - MAX_INCIDENTS);
+        writeDelegateAudit({
+          root: root || resolutionMeta?.root || null,
+          store: resolvedDelegateStore,
+          onAudit,
+          entry: { ...anomaly, action: 'quality-reject-exhausted' },
+        });
+        persist();
+      }
       failedAt.set(effectiveCard.id, ts);
       onError(error);
-      return { cardId: effectiveCard.id, applied: false, route: decision.route, error: error.message }; // 卡片保持开放
+      return { cardId: effectiveCard.id, applied: false, route: decision.route, error: error.message };
     }
   }
 
@@ -451,11 +590,56 @@ export function createCardRouting({
       return {
         mode: current.mode,
         version: current.version,
+        rules: current.version ? current.rules : DEFAULT_RULES,
         versions: store.versions().map(({ version, status, summary, validation, createdAt, activatedAt }) => ({ version, status, summary, validation, createdAt, activatedAt })),
         decisionCount: store.decisions().length,
         recentDecisions: store.decisions().slice(-RECENT_DECISIONS),
         mergedIncidents,
+        fallbackCardIds: [...fallbackCards],
+        fallbackOriginIds: [...fallbackOrigins],
+        suppressedCardIds: [...suppressedCardIds],
+        backoffIds: [...failedAt.keys()].map(String),
+        qualityRewritesByOrigin: Object.fromEntries(qualityRewritesByOrigin),
+        qualityAnomalies: qualityAnomalies.slice(-RECENT_DECISIONS),
       };
+    },
+    shouldHideCard(card) {
+      ensureDefaultActive();
+      refresh();
+      const current = store.current();
+      if (current.mode !== 'active') return false;
+      if (!card || typeof card !== 'object') return false;
+      if (card.state && card.state !== 'open') return false;
+      if (card.sourceAuditId || String(card.id ?? '').startsWith('audit-')) return false;
+      const effectiveCard = root ? enrichCardFromHubDb(root, card) : card;
+      const cardIdStr = String(effectiveCard.id ?? '');
+      const originId = String(effectiveCard.originId ?? effectiveCard.id ?? '');
+      if (
+        effectiveCard.fallbackPresented === true
+        || fallbackCards.has(cardIdStr)
+        || fallbackOrigins.has(originId)
+        || String(effectiveCard.title ?? '').includes('系统兜底呈报')
+        || String(effectiveCard.text ?? '').includes('系统兜底呈报')
+      ) {
+        return false;
+      }
+      if (suppressedCardIds.has(cardIdStr)) return true;
+      const rules = current.version ? current.rules : DEFAULT_RULES;
+      const evaluated = routeCard(effectiveCard, {
+        rules,
+        mode: 'active',
+        qualityRewriteCount: gateRewriteCountForOrigin(originId),
+      });
+      return evaluated.route === 'scheduler' && Boolean(evaluated.autoRoute || evaluated.qualityRejected);
+    },
+    decorateHumanCard(card) {
+      if (!card || typeof card !== 'object') return card;
+      const cardIdStr = String(card.id ?? '');
+      const originId = String(card.originId ?? card.id ?? '');
+      if (card.fallbackPresented === true || fallbackCards.has(cardIdStr) || fallbackOrigins.has(originId)) {
+        return decorateFallbackHumanCard(card);
+      }
+      return card;
     },
     // 人工处理结果 → 学习样本：按该卡最新路由决策记反馈并经 persist 落盘。
     // 返回 recorded | duplicate | skipped（卡从未被路由过）；不抛业务异常，调用方另行兜底。
@@ -559,4 +743,4 @@ export function getCardRouting(config, overrides = {}) {
   return registry.get(key).routing;
 }
 
-export { CardFilterError };
+export { CardFilterError, shouldHideCardFromHumanTodo, HUMAN_GATE_FALLBACK_TAG, decorateFallbackHumanCard };

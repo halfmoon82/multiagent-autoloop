@@ -14,14 +14,16 @@ function isTextEditing(node) {
   return node.tagName === 'INPUT' && EDITABLE_INPUT_TYPES.has(node.type);
 }
 
-if (typeof document !== 'undefined') {
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
   // 捕获阶段挂在 document 上：任何容器（包括 dag-app 等独立模块）无需自行跟踪按压状态
   document.addEventListener('pointerdown', event => { pressTarget = event.target; }, true);
   document.addEventListener('pointerup', () => { pressTarget = null; }, true);
   document.addEventListener('pointercancel', () => { pressTarget = null; }, true);
   // 窗口外释放收不到 pointerup（鼠标无隐式捕获，拖选复制极易拖出窗口）：
   // 窗口失焦即清，否则 pressTarget 残留会让容器永久冻结、内容永不过期
-  window.addEventListener('blur', () => { pressTarget = null; });
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('blur', () => { pressTarget = null; });
+  }
   document.addEventListener('pointerleave', event => { if (!event.relatedTarget) pressTarget = null; }, true);
 }
 
@@ -29,20 +31,21 @@ function hostOf(node) {
   return node ? (node.nodeType === 1 ? node : node.parentElement) : null;
 }
 
-// 容器内是否存在"活体交互"：文本输入控件聚焦（含输入法组词）、非折叠选区、指针按下未抬起。
+// 容器内是否存在"活体交互"：页内输入条展开、文本输入控件聚焦（含输入法组词）、非折叠选区、指针按下未抬起。
 // 选区在 mouseup 后仍然保留，因此复制场景靠选区判定冻结；点击场景靠 pressTarget 判定。
 export function hasLiveInteraction(container) {
   if (!container) return false;
-  const active = document.activeElement;
-  if (active !== document.body && isTextEditing(active) && container.contains(active)) return true;
-  const selection = document.getSelection?.();
+  if (container.querySelector?.('[data-inline-prompt]')) return true;
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  if (active && active !== document?.body && isTextEditing(active) && container.contains?.(active)) return true;
+  const selection = typeof document !== 'undefined' ? document.getSelection?.() : null;
   if (selection && !selection.isCollapsed) {
     // 选区有方向：anchor 在容器外、focus 在容器内的反向选区（Shift+点击/向上拖）同样会被打散，两端都要查
     const anchorHost = hostOf(selection.anchorNode);
     const focusHost = hostOf(selection.focusNode);
-    if ((anchorHost && container.contains(anchorHost)) || (focusHost && container.contains(focusHost))) return true;
+    if ((anchorHost && container.contains?.(anchorHost)) || (focusHost && container.contains?.(focusHost))) return true;
   }
-  if (pressTarget && container.contains(pressTarget)) return true;
+  if (pressTarget && container.contains?.(pressTarget)) return true;
   return false;
 }
 

@@ -1,7 +1,12 @@
-// 卡片路由过滤器（Spec §9）：只决定路由，不执行卡片动作。
-// 优先级：Hub 失败/停止通知自愈 > 调度/设计会话决策卡 & 人工门禁硬规则 > 工程候选规则 > unknown（冲突/低置信/模型故障）。
+// 卡片路由过滤器（Spec §9 & 2026-12-17 §2.1.3）：只决定路由与可见性，不直接执行卡片写动作。
+// 严格优先级：isHubFailureNoticeCard > HUMAN_GATES/isExhaustedEscalation（未过质量门最多改写 2 次，超限或环路兜底放行 human）> 非门禁质量门拦截退回 > 工程候选规则。
+import { realDecisionOptions, validateCardQuality } from './card-quality.mjs';
+
+export { realDecisionOptions };
 export const ROUTES = Object.freeze(['scheduler', 'human', 'unknown']);
 export const MIN_CONFIDENCE = 0.8;
+export const MAX_GATE_QUALITY_REWRITES = 2;
+export const HUMAN_GATE_FALLBACK_TAG = '[系统兜底呈报：涉及必经门禁保留原卡]';
 
 export const HUMAN_GATES = Object.freeze({
   product: ['产品功能', '功能取舍', '产品方向', '产品定位'],
@@ -30,46 +35,25 @@ export const DEFAULT_RULES = Object.freeze([
 
 const HUB_FAILURE_NOTICE_KEY_RE = /^run:[1-9][0-9]*:(?:failing|stopped)(?:$|:)/i;
 const HUB_FAILURE_NOTICE_TEXT_RE = /连续\s*\d+\s*次.{0,20}(?:没跑完|没跑成|自动处理.{0,12}(?:失败|报错|没跑完|没跑成))|不再自动重试|已停止自动重试|自动处理.{0,12}(?:没跑完|没跑成|停止)/i;
-const ACK_ONLY_OPTION_RE = /^(?:我?已处理|知道了?|关闭|结案|忽略|ok|ack)$/i;
-const CONFIRM_OPTION_RE = /^(?:确认|好的?)$/i;
+const EXHAUSTED_ESCALATION_RE = /穷尽|穷举|均失败|均报错|全部失败|所有方案|已无可行|替代方式.{0,12}(?:失败|报错|未解决|无法|无效|卡住)|换打法.{0,12}(?:失败|报错|未解决|无法|无效|卡住)|(?:满|累计|连续)?\s*[3-9]\s*次.{0,16}(?:失败|报错|仍失败|仍报错|未解决|未恢复|无法|换打法)|重试.{0,10}(?:穷尽|上限|用尽|耗尽)|升级给用户|升级人工|需人工介入|请求人工/i;
+const EXHAUSTED_ATTEMPT_RE = /失败|报错|异常|升级|人工|穷尽|换打法|未解决|卡住/i;
 const NON_EXHAUSTED_GATES = Object.entries(HUMAN_GATES).filter(([gate]) => gate !== 'exhausted');
 const SESSION_THREAD_RE = /^(?:thread:(?:调度会话|设计会话)[^:]*:|(?:scheduling|design):(?!(?:card-delegate|dag):)[0-9a-zA-Z_-]+)/i;
 const SESSION_RULE_RE = /^(?:调度会话|设计会话)(?:执行)?(?:[·:\s-].*)?$/;
 
 const hit = (haystack, words) => words.some(word => haystack.includes(word.toLowerCase()));
 
+function cardHaystack(card = {}) {
+  const options = Array.isArray(card?.options)
+    ? card.options.map(o => (typeof o === 'string' ? o : o?.label || '')).join('\n')
+    : '';
+  return `${card?.title || ''}\n${card?.text || card?.background || ''}\n${options}`;
+}
+
 export function isReescalatedCard(card = {}) {
   return card?.reescalated === true
     || (card?.sourceCardId !== undefined && card?.sourceCardId !== null)
     || (Number(card?.revision) > 1 && card?.originId !== undefined && card?.originId !== null);
-}
-
-// 过滤掉无代价收益、仅用于点掉提醒的「已处理/结案/知道了」按钮，返回真实决策选项列表。
-// 单独一个「确认/好的」也视为点掉提醒；但与「先暂缓/取消」等真实选项成对出现时保留为真实选择。
-export function realDecisionOptions(card = {}) {
-  const list = Array.isArray(card?.options) ? card.options : [];
-  const seen = new Set();
-  const candidates = [];
-  for (const opt of list) {
-    let label = '';
-    let hasTradeoff = false;
-    if (typeof opt === 'string') {
-      label = opt.trim();
-    } else if (opt && typeof opt === 'object') {
-      label = String(opt.label ?? opt.name ?? opt.title ?? opt.value ?? '').trim();
-      hasTradeoff = Boolean(
-        String(opt.benefit ?? opt.gain ?? opt.pros ?? '').trim()
-        || String(opt.cost ?? opt.price ?? opt.cons ?? '').trim(),
-      );
-    }
-    if (!label || (!hasTradeoff && ACK_ONLY_OPTION_RE.test(label))) continue;
-    const key = label.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    candidates.push({ label, confirmOnly: !hasTradeoff && CONFIRM_OPTION_RE.test(label) });
-  }
-  const hasSubstantive = candidates.some(item => !item.confirmOnly);
-  return candidates.filter(item => !item.confirmOnly || hasSubstantive).map(item => item.label);
 }
 
 // 只能点「已处理」、无代价收益选项的 Hub 失败/停止通知卡（key=run:<id>:failing|stopped 等）：
@@ -83,14 +67,29 @@ export function isHubFailureNoticeCard(card = {}) {
   const title = String(card.title || '').trim();
   const text = `${title}\n${card.text || ''}`;
   if (!HUB_FAILURE_NOTICE_TEXT_RE.test(text)) return false;
-  // 无 run:<id>:failing|stopped 键时，只认明确系统通知形态且绝不绕过非穷尽类人工门禁（凭据/隐私/财务/对外/产品）。
   if (card.kind !== 'notice' && !/^「[^」]+」/.test(title)) return false;
   const lower = text.toLowerCase();
   return !NON_EXHAUSTED_GATES.some(([, words]) => hit(lower, words));
 }
 
-// 调度/设计会话线程（thread:调度会话执行:... 等）发出且带 ≥2 个真实选项的决策卡视为已过滤的主人决策，
-// 不得因正文包含「测试全过」等关键词特征（如 eng:test）被自动退回。
+export function isExhaustedEscalation(card = {}) {
+  if (!card || typeof card !== 'object') return false;
+  if (isHubFailureNoticeCard(card)) return false;
+  if (
+    card?.exhausted === true
+    || card?.retryExhausted === true
+    || (isReescalatedCard(card) && (card?.sourceCardId != null || card?.reescalated === true))
+    || String(card?.escalationReason || '').toLowerCase() === 'exhausted'
+  ) {
+    return true;
+  }
+  const haystack = cardHaystack(card);
+  if (EXHAUSTED_ESCALATION_RE.test(haystack)) return true;
+  const attempts = Number(card?.failedAttempts ?? card?.attempts ?? card?.retryCount ?? card?.retries ?? card?.attempt ?? 0);
+  return Number.isFinite(attempts) && attempts >= 3 && EXHAUSTED_ATTEMPT_RE.test(haystack);
+}
+
+// 调度/设计会话线程（thread:调度会话执行:... 等）发出且带 ≥2 个真实选项的决策卡。
 export function isSessionDecisionCard(card = {}) {
   if (!card || typeof card !== 'object') return false;
   if (isHubFailureNoticeCard(card)) return false;
@@ -103,16 +102,54 @@ export function isSessionDecisionCard(card = {}) {
   return kind === 'scheduling' || kind === 'design';
 }
 
+// 仅对携带结构化收益/代价质量合同的卡片来源（对象 options，或显式携带 background/decisionReason/impact/recommendation/recommendationReason）启用完整收益代价质量门；
+// 真实 Hub 回执模板卡片（title/text/字符串 options/recommend/about，无收益代价字段）只拦截单选或纯知晓假选项（OPTIONS_TOO_FEW），绝不误报 OPTION_BENEFIT/COST_MISSING。
+export function hasBenefitCostQualityContract(card = {}, context = {}) {
+  if (context?.qualityGate === false) return false;
+  if (context?.enforceQualityGate === true || context?.qualityGate === true) return true;
+  if (card?.qualityContract === true) return true;
+  const opts = Array.isArray(card?.options) ? card.options : [];
+  if (opts.some(opt => opt !== null && typeof opt === 'object')) return true;
+  return card?.background !== undefined
+    || card?.decisionReason !== undefined
+    || card?.impact !== undefined
+    || card?.recommendation !== undefined
+    || card?.recommendationReason !== undefined;
+}
+
+function evaluateInboundCardQuality(card = {}, context = {}) {
+  if (context?.qualityGate === false) return null;
+  if (hasBenefitCostQualityContract(card, context)) {
+    return { structured: true, ...validateCardQuality(card) };
+  }
+  if (Array.isArray(card?.options) && card.options.length > 0 && realDecisionOptions(card).length < 2) {
+    return {
+      structured: false,
+      ok: false,
+      errors: [{
+        code: 'OPTIONS_TOO_FEW',
+        field: 'options',
+        message: '至少提供两个真实决策选项（单选或纯知晓按钮无效）',
+      }],
+      route: 'unknown',
+    };
+  }
+  return null;
+}
+
 // 脱敏特征：只保留标签与门禁命中，不带原文、秘密或个人数据。
 export function extractFeatures(card = {}) {
   const hubNotice = isHubFailureNoticeCard(card);
-  const haystack = `${card.title || ''}\n${card.text || ''}\n${(Array.isArray(card.options) ? card.options : []).map(o => (typeof o === 'string' ? o : o?.label || '')).join('\n')}`.toLowerCase();
-  const hardGateHits = hubNotice
+  const haystack = cardHaystack(card).toLowerCase();
+  const gateHits = hubNotice
     ? []
     : Object.entries(HUMAN_GATES).filter(([, words]) => hit(haystack, words)).map(([gate]) => gate);
+  if (!hubNotice && isExhaustedEscalation(card) && !gateHits.includes('exhausted')) {
+    gateHits.push('exhausted');
+  }
   const tags = Object.entries(ENGINEERING_TAGS).filter(([, words]) => hit(haystack, words)).map(([tag]) => tag);
   if (hubNotice) tags.push('eng:hub-notice');
-  return { tags, hardGateHits };
+  return { tags, hardGateHits: gateHits };
 }
 
 function decision(route, extra) {
@@ -124,19 +161,115 @@ function finalize(base, { ruleVersion, mode }) {
   return { ...base, autoRoute, ruleVersion: ruleVersion ?? null, mode: mode === 'active' ? 'active' : 'shadow' };
 }
 
-function ruleDecision(card, features, rules) {
+export function decorateFallbackHumanCard(card = {}) {
+  if (!card || typeof card !== 'object') return card;
+  const title = String(card.title ?? '');
+  const text = String(card.text ?? '');
+  if (title.includes('系统兜底呈报') || text.includes('系统兜底呈报')) {
+    return card.fallbackPresented ? card : { ...card, fallbackPresented: true, fallbackTag: HUMAN_GATE_FALLBACK_TAG };
+  }
+  return {
+    ...card,
+    fallbackPresented: true,
+    fallbackTag: HUMAN_GATE_FALLBACK_TAG,
+    text: text ? `${HUMAN_GATE_FALLBACK_TAG}\n${text}` : HUMAN_GATE_FALLBACK_TAG,
+  };
+}
+
+function ruleDecision(card, features, rules, context = {}) {
+  // 1) isHubFailureNoticeCard → scheduler 自愈
   if (isHubFailureNoticeCard(card)) {
     return decision('scheduler', { autoRoute: true, confidence: 0.95, reasons: ['Hub 失败/停止通知卡转调度自愈'] });
   }
+
   const hits = features.hardGateHits;
+  const quality = evaluateInboundCardQuality(card, context);
+
+  // 2) HUMAN_GATES / isExhaustedEscalation：人工门禁优先，未过质量门时有界改写最多 2 次，满 2 次或环路强制放行 human 附兜底标识
+  if (hits.length) {
+    if (!quality || quality.ok) {
+      return decision('human', {
+        hardGateHits: hits,
+        confidence: 1,
+        ...(quality ? { qualityOk: true } : {}),
+        reasons: [`命中人工门禁：${hits.join('、')}`],
+      });
+    }
+    if (card?.fallbackPresented === true || context?.forceHumanFallback === true) {
+      return decision('human', {
+        hardGateHits: hits,
+        confidence: 1,
+        qualityOk: false,
+        qualityErrors: quality.errors,
+        fallbackPresented: true,
+        fallbackTag: HUMAN_GATE_FALLBACK_TAG,
+        reasons: [`人工门禁卡无法继续退回改写，系统兜底呈交主人：${HUMAN_GATE_FALLBACK_TAG}`],
+      });
+    }
+    const rewrites = typeof context?.qualityRewriteCount === 'number' && Number.isFinite(context.qualityRewriteCount)
+      ? context.qualityRewriteCount
+      : null;
+    if (rewrites !== null) {
+      if (rewrites >= MAX_GATE_QUALITY_REWRITES) {
+        return decision('human', {
+          hardGateHits: hits,
+          confidence: 1,
+          qualityOk: false,
+          qualityErrors: quality.errors,
+          fallbackPresented: true,
+          fallbackTag: HUMAN_GATE_FALLBACK_TAG,
+          reasons: [`人工门禁卡质量改写已满 ${MAX_GATE_QUALITY_REWRITES} 次，系统兜底呈交主人：${HUMAN_GATE_FALLBACK_TAG}`],
+        });
+      }
+      return decision('scheduler', {
+        autoRoute: true,
+        confidence: 1,
+        hardGateHits: hits,
+        qualityOk: false,
+        qualityRejected: true,
+        gateQualityRewrite: true,
+        qualityRewriteAttempt: rewrites + 1,
+        qualityErrors: quality.errors,
+        reasons: [`【人工门禁卡质量退回重写】第 ${rewrites + 1}/${MAX_GATE_QUALITY_REWRITES} 次：请补齐 ≥2 个真实选项与收益代价`],
+      });
+    }
+    return decision('human', {
+      hardGateHits: hits,
+      confidence: 1,
+      qualityOk: false,
+      qualityErrors: quality.errors,
+      reasons: [`命中人工门禁：${hits.join('、')}`],
+    });
+  }
+
+  // 3) 非门禁质量硬门槛：通过结构化质量门的合规卡直通 human；单选假选项与结构化缺收益代价/黑话不合格卡一律拦截退回调度
+  if (quality) {
+    if (quality.ok) {
+      return decision('human', {
+        hardGateHits: isSessionDecisionCard(card) ? ['session-decision'] : [],
+        confidence: 1,
+        qualityOk: true,
+        reasons: ['通过产品语言质量门的合规决策卡，不按关键词自动退回'],
+      });
+    }
+    return decision('scheduler', {
+      autoRoute: true,
+      confidence: 0.95,
+      qualityOk: false,
+      qualityRejected: true,
+      qualityErrors: quality.errors,
+      reasons: [`未通过卡片质量门：${quality.errors.map(item => item.code).join(',')}`],
+    });
+  }
+
   if (isSessionDecisionCard(card)) {
     return decision('human', {
-      hardGateHits: [...new Set([...hits, 'session-decision'])],
+      hardGateHits: ['session-decision'],
       confidence: 1,
       reasons: ['调度/设计会话已过滤决策卡（含真实选项），不按关键词自动退回'],
     });
   }
-  if (hits.length) return decision('human', { hardGateHits: hits, confidence: 1, reasons: [`命中人工门禁：${hits.join('、')}`] });
+
   const matched = (Array.isArray(rules) ? rules : []).filter(rule => rule?.tags?.length && rule.tags.every(tag => features.tags.includes(tag)));
   if (!matched.length) return decision('unknown', { reasons: ['没有匹配的规则'] });
   const routes = new Set(matched.map(rule => rule.route));
@@ -148,15 +281,29 @@ function ruleDecision(card, features, rules) {
   return decision('scheduler', { autoRoute: true, confidence, reasons: [`规则 ${matched.map(rule => rule.id).join(',')}`] });
 }
 
-export function routeCard(card, { rules = DEFAULT_RULES, ruleVersion = null, mode = 'shadow' } = {}) {
-  return finalize(ruleDecision(card, extractFeatures(card), rules), { ruleVersion, mode });
+export function routeCard(card, {
+  rules = DEFAULT_RULES,
+  ruleVersion = null,
+  mode = 'shadow',
+  qualityGate,
+  enforceQualityGate,
+  qualityRewriteCount,
+  forceHumanFallback,
+} = {}) {
+  const base = ruleDecision(card, extractFeatures(card), rules, {
+    qualityGate,
+    enforceQualityGate,
+    qualityRewriteCount,
+    forceHumanFallback,
+  });
+  return finalize(base, { ruleVersion, mode });
 }
 
-// 模型只能否决（降为 unknown），不能把规则之外的卡升为 scheduler，也不能改写人工门禁；模型只收到脱敏特征。
+// 模型只能否决工程关键词规则（降为 unknown），不能把确定性质量门拦截或人工门禁改写。
 export async function routeCardAsync(card, { model, ...context } = {}) {
   const features = extractFeatures(card);
-  const base = ruleDecision(card, features, context.rules ?? DEFAULT_RULES);
-  if (typeof model === 'function' && base.route === 'scheduler') {
+  const base = ruleDecision(card, features, context.rules ?? DEFAULT_RULES, context);
+  if (typeof model === 'function' && base.route === 'scheduler' && !base.qualityRejected && !isHubFailureNoticeCard(card)) {
     try {
       const advice = await model({ tags: [...features.tags] });
       if (advice?.route !== 'scheduler' || !(Number(advice.confidence) >= MIN_CONFIDENCE)) {
@@ -167,6 +314,62 @@ export async function routeCardAsync(card, { model, ...context } = {}) {
     }
   }
   return finalize(base, context);
+}
+
+// 待办与通知双入口同步抑制纯函数（F3）：过滤处于质量退回中、退避期或非门禁 qualityRejected 的卡片；
+// 人工门禁兜底呈报卡（fallbackPresented）与 shadow 模式一律不隐藏。
+export function shouldHideCardFromHumanTodo(card, routingState = null) {
+  if (!card || typeof card !== 'object') return false;
+  if (card.state && card.state !== 'open') return false;
+  if (card.sourceAuditId || String(card.id ?? '').startsWith('audit-')) return false;
+  if (!routingState || typeof routingState !== 'object') return false;
+
+  if (typeof routingState.shouldHideCard === 'function') {
+    return Boolean(routingState.shouldHideCard(card));
+  }
+
+  const status = typeof routingState.status === 'function' ? routingState.status() : routingState;
+  const mode = status?.mode ?? routingState.mode;
+  if (mode !== 'active') return false;
+
+  const cardId = String(card.id ?? '');
+  const originId = String(card.originId ?? card.id ?? '');
+  const hasIn = (collection, value) => {
+    if (!value || !collection) return false;
+    if (collection instanceof Set) return collection.has(value);
+    if (Array.isArray(collection)) return collection.some(item => String(item) === value);
+    return false;
+  };
+
+  if (
+    card.fallbackPresented === true
+    || String(card.title ?? '').includes('系统兜底呈报')
+    || String(card.text ?? '').includes('系统兜底呈报')
+    || hasIn(status?.fallbackCardIds ?? routingState.fallbackCardIds, cardId)
+    || hasIn(status?.fallbackOriginIds ?? routingState.fallbackOriginIds, originId)
+  ) {
+    return false;
+  }
+
+  if (
+    hasIn(status?.suppressedCardIds ?? routingState.suppressedCardIds, cardId)
+    || hasIn(status?.delegatedIds ?? routingState.delegatedIds, cardId)
+    || hasIn(status?.backoffIds ?? routingState.backoffIds, cardId)
+    || hasIn(status?.qualityRejectedIds ?? routingState.qualityRejectedIds, cardId)
+  ) {
+    return true;
+  }
+
+  const rewriteMap = status?.qualityRewritesByOrigin ?? routingState.qualityRewritesByOrigin ?? null;
+  const rewriteCount = rewriteMap && typeof rewriteMap === 'object' && originId in rewriteMap
+    ? Number(rewriteMap[originId])
+    : 0;
+  const evaluated = routeCard(card, {
+    rules: status?.rules ?? routingState.rules ?? DEFAULT_RULES,
+    mode: 'active',
+    qualityRewriteCount: Number.isFinite(rewriteCount) ? rewriteCount : 0,
+  });
+  return evaluated.route === 'scheduler' && Boolean(evaluated.autoRoute || evaluated.qualityRejected);
 }
 
 // 只有 active 模式下的 scheduler 自动路由才会调用退回事务（幂等，由 card-delegate 承担）；其余零副作用。

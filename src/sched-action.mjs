@@ -5,12 +5,13 @@
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { CONTROL_PLANE_DELEGATE_KIND, CONTROL_PLANE_PROJECT_LABEL, createCardDelegateStore, delegateEventId } from './card-delegate.mjs';
 
 export class SchedActionError extends Error {
   constructor(message, { status = 400, permanent = true } = {}) { super(message); this.status = status; this.permanent = permanent; }
 }
 
-export const ACTION_TYPES = ['dag.revive', 'dag.create', 'run_rule', 'pause_rule'];
+export const ACTION_TYPES = ['dag.revive', 'dag.create', 'run_rule', 'pause_rule', CONTROL_PLANE_DELEGATE_KIND];
 // 显式拒绝（带可读原因）的动作：不是白名单外的乱写，而是有意关闭的能力。
 export const DISABLED_ACTIONS = {
   // 旧名字 create_dag 永久禁用：历史/注入动作不得绕过新白名单 dag.create 的服务端校验。
@@ -61,9 +62,13 @@ export function parseActions(context) {
     if (!detail || typeof detail !== 'object') continue;
     const list = Array.isArray(detail.actions) ? detail.actions : [detail];
     for (const item of list) {
-      if (!item || typeof item !== 'object' || typeof item.action !== 'string') continue;
-      const { action, ...params } = item;
-      out.push({ eventId: event.id, action: action.trim(), params });
+      if (!item || typeof item !== 'object') continue;
+      const actionName = typeof item.action === 'string' && item.action.trim()
+        ? item.action.trim()
+        : (item.kind === CONTROL_PLANE_DELEGATE_KIND ? CONTROL_PLANE_DELEGATE_KIND : '');
+      if (!actionName) continue;
+      const { action: _action, ...params } = item;
+      out.push({ eventId: event.id, action: actionName, params });
     }
   }
   return out;
@@ -159,7 +164,77 @@ async function pauseRule({ params, hub, rules, now }) {
   return hub(`/v1/rules/${encodeURIComponent(name)}/pause`, { method: 'POST', body: { reason: String(params.reason || '调度会话 sched.command 暂停'), until: String(params.until) } });
 }
 
-const HANDLERS = { 'dag.revive': dagRevive, 'dag.create': dagCreate, run_rule: runRule, pause_rule: pauseRule };
+async function controlPlaneDelegateCheck({ params, root, hub, now, eventId }) {
+  const cardId = params?.cardId;
+  if (cardId === undefined || cardId === null || String(cardId).trim() === '') {
+    throw new SchedActionError('card.delegate.control-plane 缺 cardId');
+  }
+  const originId = String(params?.originId ?? cardId);
+  const revision = Number.isSafeInteger(Number(params?.revision)) && Number(params.revision) > 0
+    ? Number(params.revision)
+    : 1;
+  let hubSummary = null;
+  if (typeof hub === 'function') {
+    const state = await hub('/v1/state', { method: 'GET' });
+    hubSummary = {
+      onlineAgents: (Array.isArray(state?.agents) ? state.agents : []).filter(a => a?.online).length,
+      openCards: (Array.isArray(state?.cards) ? state.cards : []).filter(c => c?.state === 'open').length,
+      activeRuns: (Array.isArray(state?.runs) ? state.runs : []).filter(r => r?.state === 'claimed' || r?.state === 'queued').length,
+    };
+  }
+  const checkedAt = now.toISOString();
+  const runtimeStatus = {
+    hasConfig: existsSync(path.join(root, 'config.json')),
+    hasRules: existsSync(path.join(root, 'rules.json')),
+    ...(hubSummary ? { hub: hubSummary } : {}),
+  };
+  const ledgerFile = path.join(root, 'card-delegates.json');
+  const store = createCardDelegateStore({ file: ledgerFile });
+  const recordKey = eventId && store.get(eventId) ? eventId : delegateEventId(cardId, revision);
+  const existing = store.get(recordKey);
+  store.set(recordKey, {
+    ...(existing || { cardId, originId, revision, at: checkedAt, eventId: recordKey }),
+    status: 'settled',
+    settledAt: checkedAt,
+    settledBy: 'sched-action',
+    settlementOutcome: 'control-plane-checked',
+    controlPlaneMaintenance: true,
+    readOnlyMaintenance: true,
+    projectSource: 'control-plane-maintenance',
+    projectLabel: CONTROL_PLANE_PROJECT_LABEL,
+    runtimeStatus,
+  });
+  store.recordAudit({
+    at: checkedAt,
+    action: 'control-plane-maintenance-checked',
+    kind: CONTROL_PLANE_DELEGATE_KIND,
+    cardId,
+    originId,
+    revision,
+    projectLabel: CONTROL_PLANE_PROJECT_LABEL,
+    readOnlyMaintenance: true,
+    runtimeStatus,
+  });
+  return {
+    ok: true,
+    kind: CONTROL_PLANE_DELEGATE_KIND,
+    cardId,
+    originId,
+    readOnlyMaintenance: true,
+    projectSource: 'control-plane-maintenance',
+    projectLabel: CONTROL_PLANE_PROJECT_LABEL,
+    checkedAt,
+    runtimeStatus,
+  };
+}
+
+const HANDLERS = {
+  'dag.revive': dagRevive,
+  'dag.create': dagCreate,
+  run_rule: runRule,
+  pause_rule: pauseRule,
+  [CONTROL_PLANE_DELEGATE_KIND]: controlPlaneDelegateCheck,
+};
 
 /**
  * 执行一轮 sched.command：逐动作校验白名单→幂等去重→调用对应实现→写审计。
@@ -187,7 +262,7 @@ export async function runSchedActions({ context, root, hub, rules = [], fetch: c
     let result;
     let permanent = true;
     try {
-      result = await HANDLERS[action]({ params, hub, rules, consoleCall, now });
+      result = await HANDLERS[action]({ params, root, hub, rules, consoleCall, now, eventId: item.eventId });
     } catch (error) {
       result = { error: String(error?.message || error) };
       // 校验拒绝与 4xx 是永久失败；连不上、5xx、无状态码的异常按临时失败交给 Hub 重派。

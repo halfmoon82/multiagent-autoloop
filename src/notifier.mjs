@@ -4,6 +4,7 @@ import { hubRequest } from './hub.mjs';
 import { createNodeEventSource } from './node-events.mjs';
 import { withPush } from './push-dispatch.mjs';
 import { getCardRouting } from './card-routing.mjs';
+import { decorateFallbackHumanCard, shouldHideCardFromHumanTodo } from './card-router.mjs';
 import { createMemAlertSource } from './mem-throttle.mjs';
 import {
   buildTodoNotification, buildNodeDoneNotification, buildSessionReplyNotification, buildPermissionNotification, isNotifiableNodeEvent, badgeCount,
@@ -335,7 +336,9 @@ export class CardNotifier {
     if (this.routing) {
       try {
         const delegated = new Set((await this.routing.routeOpenCards(hubOpen)).map(String));
-        hubOpen = hubOpen.filter(card => !delegated.has(String(card.id))); // 已自动退回调度的卡不再打扰人
+        hubOpen = hubOpen
+          .filter(card => !delegated.has(String(card.id)) && !shouldHideCardFromHumanTodo(card, this.routing))
+          .map(card => (typeof this.routing.decorateHumanCard === 'function' ? this.routing.decorateHumanCard(card) : (card?.fallbackPresented ? decorateFallbackHumanCard(card) : card)));
       } catch { /* 路由失败不隐藏卡片、不影响通知 */ }
     }
     // 后台源码体检待批准确认卡只由主人拍板，不进调度退回路由；与 Hub 开放卡同源计入通知与角标。
