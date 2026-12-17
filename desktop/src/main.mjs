@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { createBindingStore, partitionForConsole } from './binding-store.mjs';
 import { createUnreadStore } from './unread-store.mjs';
 import { createDeviceView, DEVICE_VIEW } from './device-view.mjs';
+import { createVpnClientBridge } from './vpn-client.mjs';
 import {
   buildDownloadCompletedNotification,
   createDownloadManager,
@@ -367,10 +368,26 @@ export function buildDesktopNotificationsFromPoll({ consoleInfo, state = {}, ses
   };
 }
 
+export const DESKTOP_ROUTE_LABELS = Object.freeze({
+  p2p: '点对点直连',
+  relay: '官方兜底中转',
+  offline: '目标电脑离线',
+  'custom-domain': '自有域名',
+});
+
+export function resolveDesktopRouteLabel({ consoleInfo, status = 'online', vpnClient = null } = {}) {
+  if (status === 'offline') return DESKTOP_ROUTE_LABELS.offline;
+  if (!consoleInfo?.peerId) return DESKTOP_ROUTE_LABELS['custom-domain'];
+  const st = vpnClient?.getRouteState?.(consoleInfo.id, { hasPeer: true });
+  if (st?.state && DESKTOP_ROUTE_LABELS[st.state]) return DESKTOP_ROUTE_LABELS[st.state];
+  return consoleInfo.lanOrigin ? DESKTOP_ROUTE_LABELS.p2p : DESKTOP_ROUTE_LABELS.relay;
+}
+
 // 多控制台并行保活标签管理器：每个控制台独立 WebContentsView 与 partition 隔离存储。
 export function createTabManager({
   bindingStore,
   electron,
+  vpnClient = null,
   mainWindow = null,
   getMainWindow = null,
   preloadPath = path.join(__dirname, 'preload.mjs'),
@@ -449,7 +466,7 @@ export function createTabManager({
     if (wiredPartitions.has(partition)) return electron.session.fromPartition(partition);
     const sess = electron.session.fromPartition(partition);
     wiredPartitions.add(partition);
-    sess.protocol?.handle('nomoto', createDeviceView({ bindingStore, consoleId: consoleInfo.id, canAccess }));
+    sess.protocol?.handle('nomoto', createDeviceView({ bindingStore, consoleId: consoleInfo.id, canAccess, vpnClient }));
     if (typeof onWillDownload === 'function') {
       sess.on?.('will-download', (_event, item, webContents) => {
         const latest = bindingStore.getConsole(consoleInfo.id);
@@ -877,6 +894,7 @@ export function createTabManager({
         name: info?.name || tab.name,
         partition: tab.partition,
         status: tab.status,
+        routeLabel: resolveDesktopRouteLabel({ consoleInfo: info, status: tab.status, vpnClient }),
         lastError: tab.lastError,
         unreadCount: tab.unreadCount,
         active: tab.consoleId === activeConsoleId && !manageVisible,
@@ -914,6 +932,7 @@ export function createDesktopNotificationCenter({
   bindingStore,
   tabManager,
   electron,
+  vpnClient = null,
   mainWindow = null,
   getMainWindow = null,
   fetchImpl = (...args) => globalThis.fetch(...args),
@@ -1082,23 +1101,37 @@ export function createDesktopNotificationCenter({
     );
   }
 
-  async function fetchConsoleJson(origin, token, pathname, snapshots) {
+  async function fetchConsoleJson(consoleOrOrigin, token, pathname, snapshots) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 8000);
     timeout.unref?.();
     try {
       const previous = snapshots.get(pathname);
-      const response = await fetchImpl(new URL(pathname, origin).toString(), {
-        method: 'GET',
-        headers: {
-          accept: 'application/json',
-          'x-console-request': '1',
-          'x-device-token': token,
-          ...(previous ? { 'if-none-match': previous.etag } : {}),
-        },
-        signal: controller.signal,
-      });
-      if (response.status === 401) return { ok: false, revoked: true, status: 401 };
+      const reqHeaders = {
+        accept: 'application/json',
+        'x-console-request': '1',
+        'x-device-token': token,
+        ...(previous ? { 'if-none-match': previous.etag } : {}),
+      };
+      const consoleObj = consoleOrOrigin && typeof consoleOrOrigin === 'object' ? consoleOrOrigin : null;
+      const origin = consoleObj ? consoleObj.origin : consoleOrOrigin;
+      const response = (consoleObj?.peerId && vpnClient?.fetchForConsole)
+        ? await vpnClient.fetchForConsole({ ...consoleObj, deviceToken: token }, pathname, {
+            method: 'GET',
+            headers: reqHeaders,
+            signal: controller.signal,
+          })
+        : await fetchImpl(new URL(pathname, origin).toString(), {
+            method: 'GET',
+            headers: reqHeaders,
+            signal: controller.signal,
+          });
+      if (response.status === 401 || response.status === 403) {
+        if (response.status === 401) return { ok: false, revoked: true, status: 401 };
+        const errData = await response.json().catch(() => ({}));
+        if (errData?.code === 'DEVICE_REVOKED') return { ok: false, revoked: true, status: 401 };
+        return { ok: false, offline: true, status: response.status };
+      }
       if (response.headers.get('x-nomoto-state-stale') === '1') {
         await response.body?.cancel();
         return { ok: false, status: response.status };
@@ -1308,10 +1341,10 @@ export function createDesktopNotificationCenter({
         notificationResponses.set(consoleId, snapshots);
       }
       const [stateRes, sessionsRes, dagRunsRes, sourceAuditsRes] = await Promise.all([
-        fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/state', snapshots.responses),
-        fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/sessions', snapshots.responses),
-        fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/dag-runs', snapshots.responses),
-        fetchConsoleJson(consoleInfo.origin, token, '/api/mobile/api/source-audits', snapshots.responses),
+        fetchConsoleJson(consoleInfo, token, '/api/mobile/api/state', snapshots.responses),
+        fetchConsoleJson(consoleInfo, token, '/api/mobile/api/sessions', snapshots.responses),
+        fetchConsoleJson(consoleInfo, token, '/api/mobile/api/dag-runs', snapshots.responses),
+        fetchConsoleJson(consoleInfo, token, '/api/mobile/api/source-audits', snapshots.responses),
       ]);
 
       // 异步拉取期间若已解绑或已触发彻底退出，立刻中止，严禁补发滞留通知。
@@ -1985,6 +2018,7 @@ export async function downloadAndVerifyDesktopDmg({
 export function createDesktopApp({
   bindingStore,
   electron,
+  vpnClient = null,
   preloadPath = path.join(__dirname, 'preload.mjs'),
   shellHtmlPath = path.join(__dirname, 'shell.html'),
   pollIntervalMs = 10000,
@@ -2042,11 +2076,26 @@ export function createDesktopApp({
     }
   };
 
+  const resolvedLogDir = dataDir || (typeof electron.app?.getPath === 'function'
+    ? path.join(electron.app.getPath('userData'), 'nomoto-desktop')
+    : null);
+  const ownedVpnClient = !vpnClient;
+  const activeVpnClient = vpnClient || createVpnClientBridge({
+    dir: resolvedLogDir,
+    fetchImpl,
+    onRouteChange: () => { pushStateToRenderer(); },
+    onRevoked: consoleId => {
+      downloadManager?.cancelDownloadsForConsole?.(consoleId);
+      if (notifier) void notifier.unbindAndCleanup(consoleId);
+    },
+  });
+
   let notifier;
   let downloadManager;
   const tabManager = createTabManager({
     bindingStore,
     electron,
+    vpnClient: activeVpnClient,
     getMainWindow: () => mainWindow,
     preloadPath,
     canAccess: () => unlocked && !quitting,
@@ -2072,10 +2121,6 @@ export function createDesktopApp({
     },
     getNotificationPermission: () => notifier?.getNotificationPermission?.() || 'unknown',
   });
-
-  const resolvedLogDir = dataDir || (typeof electron.app?.getPath === 'function'
-    ? path.join(electron.app.getPath('userData'), 'nomoto-desktop')
-    : null);
   downloadManager = createDownloadManager({
     canResume: consoleId => unlocked && !quitting && Boolean(consoleId && bindingStore.isBound(consoleId)),
     getDownloadsDir: () => (typeof electron.app?.getPath === 'function' ? electron.app.getPath('downloads') : null),
@@ -2114,6 +2159,7 @@ export function createDesktopApp({
     bindingStore,
     tabManager,
     electron,
+    vpnClient: activeVpnClient,
     getMainWindow: () => mainWindow,
     fetchImpl,
     pollIntervalMs,
@@ -2144,10 +2190,12 @@ export function createDesktopApp({
     const consoles = bindingStore.listConsoles().map(item => {
       const openTab = openMap.get(item.id);
       const health = tabManager.getConsoleHealth(item.id);
+      const status = openTab ? openTab.status : health.status;
       return {
         ...item,
         tabOpen: Boolean(openTab),
-        status: openTab ? openTab.status : health.status,
+        status,
+        routeLabel: resolveDesktopRouteLabel({ consoleInfo: item, status, vpnClient: activeVpnClient }),
         lastError: openTab ? openTab.lastError : health.lastError,
         unreadCount: openTab ? openTab.unreadCount : health.unreadCount,
       };
@@ -2427,6 +2475,7 @@ export function createDesktopApp({
     quitting = true;
     notifier.stopAllForQuit();
     downloadManager.dispose();
+    if (ownedVpnClient) activeVpnClient.close();
     if (tray && !tray.destroyed) {
       try { tray.destroy?.(); } catch { /* ignore */ }
     }
@@ -2473,6 +2522,22 @@ export function createDesktopApp({
     handleShell('desktop:unlock', async () => ({ ok: await unlock() }));
     handleShell('desktop:bind-console', async (_ev, payload) => {
       const res = await bindingStore.bindConsole(payload);
+      if (unlocked) {
+        if (downloadManager.isPanelOpen()) downloadManager.setPanelOpen(false);
+        tabManager.openTab(res.console.id);
+        void notifier.pollConsole(res.console.id);
+      }
+      pushStateToRenderer();
+      return { ok: true, console: res.console, state: getStateSnapshot() };
+    });
+    handleShell('desktop:discover-wifi-consoles', async (_ev, opts = {}) => {
+      return activeVpnClient.discoverLanConsoles(opts || {});
+    });
+    handleShell('desktop:pair-wifi-console', async (_ev, payload = {}) => {
+      if (typeof bindingStore.pairWifiConsole !== 'function') {
+        throw new Error('当前绑定存储不支持同 Wi-Fi 6 位码配对');
+      }
+      const res = await bindingStore.pairWifiConsole(payload || {});
       if (unlocked) {
         if (downloadManager.isPanelOpen()) downloadManager.setPanelOpen(false);
         tabManager.openTab(res.console.id);
@@ -2713,8 +2778,9 @@ if (shouldAutoStartElectronMain()) {
   // Electron emits ready only after evaluating the main module.
   void electron.app.whenReady().then(() => {
     const dataDir = path.join(electron.app.getPath('userData'), 'nomoto-desktop');
-    const bindingStore = createBindingStore({ dir: dataDir, safeStorage: electron.safeStorage });
-    const desktopApp = createDesktopApp({ bindingStore, electron, dataDir });
+    const vpnClient = createVpnClientBridge({ dir: dataDir });
+    const bindingStore = createBindingStore({ dir: dataDir, safeStorage: electron.safeStorage, vpnClient });
+    const desktopApp = createDesktopApp({ bindingStore, electron, dataDir, vpnClient });
     return desktopApp.start();
   }).catch(error => {
     console.error('NoMoTo desktop startup failed:', error);

@@ -8,11 +8,12 @@ import {
   createPullRefreshGesture, createVersionWatcher, extractMobileAssetVersion, isBundledShell,
   readSessionValue, writeSessionValue, restoreTab, REFRESH_TAB_KEY, REFRESH_VERSION_KEY,
   reloadAfterReconnect, TAB_REFRESH_EVENT, createAutoRefresher,
+  resolveConsoleRouteLabel,
 } from './shell.mjs';
 import { createScanSession, createUserMediaCamera, SCAN_MESSAGES } from './scan.mjs';
 import { createNativeScanSession, nativeScanBridge } from './native-scan.mjs';
 import { pickBrowserImage } from './album.mjs';
-import { clearSessionsCaches } from './pages/sessions.mjs';
+import { clearSessionsCaches, readSessionsCache } from './pages/sessions.mjs';
 
 export const MOBILE_PAGES = Object.freeze([
   'core', 'sessions', 'artifacts', 'dag', 'project-filter', 'notify', 'voice', 'font-touch', 'devices', 'admin', 'settings',
@@ -55,6 +56,7 @@ export function createDefaultHooks() {
   const projectFilterListeners = new Set();
   return {
     attachVoice() {},
+    isVoiceActive() { return false; },
     notify: { setBadge() {}, refresh() {} },
     // 待办 Tab 角标（issue #452）：boot 时装配真实渲染；未装配前空操作不抛错。
     tabs: { setTodoBadge() {} },
@@ -145,6 +147,8 @@ function boot() {
     bindCard: $('bind-card'), unlockCard: $('unlock-card'), toast: $('toast'),
     baseUrl: $('base-url'), bindName: $('bind-name'), bindPayload: $('bind-payload'), bindSubmit: $('bind-submit'), bindStatus: $('bind-status'),
     scanBind: $('scan-bind'), albumBind: $('album-bind'), scanCancel: $('scan-cancel'), scanVideo: $('scan-video'), scanStatus: $('scan-status'),
+    wifiDiscoverBtn: $('wifi-discover-btn'), wifiDiscoverStatus: $('wifi-discover-status'), wifiPairCode: $('wifi-pair-code'), wifiPairSubmit: $('wifi-pair-submit'),
+    pasteBindSubmit: $('paste-bind-submit'), routeModeBadge: $('route-mode-badge'), settingsRouteStatus: $('settings-route-status'),
     unlock: $('unlock'), lockError: $('lock-error'),
     deviceName: $('device-name'), consoleIndicator: $('console-indicator'), connectionStatus: $('connection-status'),
     connectionError: $('connection-error'), reconnect: $('reconnect'), rebind: $('rebind'),
@@ -192,11 +196,37 @@ function boot() {
   // 会话解锁标记在原生进程内存里，重建后免重复生物识别。
   const enterRequested = window.location.hash === '#enter';
   if (enterRequested) history.replaceState(null, '', window.location.pathname + window.location.search);
+  const listStorageKeys = storage => {
+    const keys = new Set();
+    if (!storage) return keys;
+    try {
+      const len = Number(storage.length) || 0;
+      for (let i = 0; i < len; i += 1) {
+        const k = storage.key?.(i);
+        if (typeof k === 'string') keys.add(k);
+      }
+      for (const k of Object.keys(storage)) keys.add(k);
+    } catch { /* ignore */ }
+    return keys;
+  };
+  const clearTodoDraftsForOrigin = (origin = '') => {
+    const norm = String(origin || '').trim().replace(/\/+$/, '');
+    const prefix = norm ? `nomoto-todo-draft:${norm}:` : 'nomoto-todo-draft:';
+    try {
+      for (const key of listStorageKeys(window.sessionStorage)) {
+        if (key.startsWith(prefix)) window.sessionStorage.removeItem(key);
+      }
+    } catch { /* ignore */ }
+    try { hooks?.todos?.clearDrafts?.(norm); } catch { /* ignore */ }
+  };
   // 页面级上下文（打开中的会话、输入草稿等 nomoto-* 键）属于原控制台，换控制台时清掉，避免跨控制台串数据。
   const clearPageContext = () => {
     try {
-      for (const key of Object.keys(window.sessionStorage)) if (key.startsWith('nomoto-')) window.sessionStorage.removeItem(key);
+      for (const key of listStorageKeys(window.sessionStorage)) {
+        if (key.startsWith('nomoto-')) window.sessionStorage.removeItem(key);
+      }
     } catch { /* 存储不可用时页面重建同样不带旧上下文 */ }
+    try { hooks?.todos?.clearDrafts?.(''); } catch { /* ignore */ }
   };
   const rebuildShell = enter => {
     clearPageContext();
@@ -219,6 +249,8 @@ function boot() {
   window.__autoloopStartup = () => startup.entries();
   startup.mark('boot');
   let mobileCardEpoch = 0;
+  let hasInitialContent = false;
+  let keepaliveSwitching = false;
   let latestMobileCards = [];
   let activeMobileTodosError = '';
   const mobileSubmittingCards = new Map();
@@ -230,15 +262,75 @@ function boot() {
   let showMobileTodosBanner = () => {};
   let syncMobilePostLoadDom = () => {};
 
+  const rawWindowFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+  let vpnTransport = null;
+  let activeRouteMode = 'custom-domain';
+  let singleVpnPeerMeta = null;
+  let discoveredWifiConsole = null;
+  const vpnTransportReady = import('./src/features/vpn-bind/index.mjs').then(mod => {
+    vpnTransport = mod.createMobileVpnTransport({
+      ...(rawWindowFetch ? { fetchImpl: rawWindowFetch } : {}),
+      onRouteChange: ({ state: nextRouteState }) => {
+        activeRouteMode = nextRouteState || 'custom-domain';
+        render();
+      },
+    });
+    return vpnTransport;
+  }).catch(() => null);
+  const ensureVpnTransport = async () => vpnTransport || vpnTransportReady;
+
+  const currentPeerMeta = () => {
+    if (hub.enabled) return hub.registry?.currentEntry?.() || null;
+    return singleVpnPeerMeta;
+  };
+
+  // 子页面（如 pages/sessions.mjs 的 fetchWithTimeout / globalThis.fetch）直接请求当前控制台 /api/mobile/* 时，
+  // 统一收口到当前官方通道 peer 传输（直连优先 -> 官方 vpn-service 中转）；自有域名无 peerId 时零干预原样放行。
+  if (rawWindowFetch) {
+    window.fetch = (input, init) => {
+      const peerMeta = currentPeerMeta();
+      if (peerMeta?.peerId && vpnTransport) {
+        const urlStr = typeof input === 'string'
+          ? input
+          : (typeof URL !== 'undefined' && input instanceof URL ? input.toString() : String(input?.url || ''));
+        try {
+          const parsed = new URL(urlStr, window.location.origin);
+          const activeBase = consoleBase();
+          const activeOrigin = activeBase ? new URL(activeBase, window.location.origin).origin : null;
+          const matchesActivePeer = parsed.origin === activeOrigin
+            || (peerMeta.vpnRoute && parsed.origin === new URL(peerMeta.vpnRoute).origin)
+            || (peerMeta.lanOrigin && parsed.origin === new URL(peerMeta.lanOrigin).origin);
+          if (matchesActivePeer && parsed.pathname.startsWith('/api/mobile/')) {
+            const mergedInit = (typeof Request !== 'undefined' && input instanceof Request && !init)
+              ? { method: input.method, headers: input.headers }
+              : init;
+            return vpnTransport.createFetchForConsole(peerMeta)(`${parsed.pathname}${parsed.search}`, mergedInit);
+          }
+        } catch { /* 非标准 URL 输入原样走原生 fetch */ }
+      }
+      return rawWindowFetch(input, init);
+    };
+  }
+
   const getClient = () => {
     const base = consoleBase();
+    const peerMeta = currentPeerMeta();
+    const peerFetch = peerMeta?.peerId && vpnTransport ? vpnTransport.createFetchForConsole(peerMeta) : null;
     if (!client || clientBase !== base || clientTokens !== tokenStore) {
-      const rawClient = createMobileClient({ base, state, tokenStore, onTransportError, timeline: startup }); // 内部强制 HTTPS / 站点根校验
+      const rawClient = createMobileClient({
+        base,
+        state,
+        tokenStore,
+        onTransportError,
+        timeline: startup,
+        ...(peerFetch ? { fetchImpl: peerFetch } : {}),
+      }); // 内部强制 HTTPS / 站点根校验
       const origApi = rawClient.api.bind(rawClient);
       rawClient.api = async key => {
         const epochAtStart = mobileCardEpoch;
         try {
           const data = await origApi(key);
+          if (state.canShowMain()) hasInitialContent = true;
           if (key === 'state' && data && typeof data === 'object') {
             activeMobileTodosError = '';
             latestMobileCards = Array.isArray(data.cards) ? data.cards : [];
@@ -287,12 +379,24 @@ function boot() {
     return client;
   };
 
-  const connectionLabel = () => ({
-    connecting: '正在连接…',
-    online: '已安全连接',
-    offline: '网络已断开，等待重连',
-    error: '连接异常，准备重试',
-  })[state.connection] || '未连接';
+  const currentRouteLabel = () => {
+    const meta = currentPeerMeta();
+    return resolveConsoleRouteLabel({
+      peerId: meta?.peerId || null,
+      routeMode: activeRouteMode,
+      connection: state.connection,
+    });
+  };
+
+  const connectionLabel = () => {
+    const routeText = currentRouteLabel();
+    return ({
+      connecting: '正在连接…',
+      online: `已安全连接 · ${routeText}`,
+      offline: `网络已断开，等待重连 · ${routeText}`,
+      error: `连接异常，准备重试 · ${routeText}`,
+    })[state.connection] || '未连接';
+  };
 
   // ---- 路由与接缝 ----
   const hooks = createDefaultHooks();
@@ -738,6 +842,15 @@ function boot() {
 
   const reconnectBanner = make('p', { id: 'reconnect-banner', className: 'reconnect-banner', hidden: true });
   reconnectBanner.setAttribute('role', 'status');
+  const keepaliveBanner = make('div', { id: 'keepalive-banner', className: 'reconnect-banner keepalive-banner', hidden: true });
+  keepaliveBanner.setAttribute('data-keepalive-banner', '');
+  keepaliveBanner.setAttribute('role', 'status');
+  const keepaliveText = make('span', { className: 'keepalive-banner-text' }, '连接中断，正在自动重连（已保留当前页面与输入草稿）');
+  const keepaliveActions = make('span', { className: 'reconnect-actions keepalive-banner-actions' });
+  const keepaliveRetry = make('button', { id: 'keepalive-retry', type: 'button', className: 'primary' }, '立即重试');
+  const keepaliveSwitch = make('button', { id: 'keepalive-switch', type: 'button' }, '切换控制台');
+  keepaliveActions.append(keepaliveRetry, keepaliveSwitch);
+  keepaliveBanner.append(keepaliveText, keepaliveActions);
   const reconnectPanel = make('div', { id: 'reconnect-panel', className: 'reconnect-panel card', hidden: true });
   const reconnectNow = make('button', { id: 'reconnect-now', type: 'button', className: 'primary' }, '立即重试');
   const reconnectSwitch = make('button', { id: 'reconnect-switch', type: 'button' }, '切换控制台');
@@ -760,9 +873,19 @@ function boot() {
   reconnectSwitcher.append(make('h2', {}, '选择控制台'), reconnectList, reconnectSwitchError, reconnectBack);
   reconnectPanel.append(reconnectRetry, reconnectSwitcher);
   reconnectSwitch.addEventListener('click', openReconnectSwitcher);
-  reconnectBack.addEventListener('click', () => { closeReconnectSwitcher(); reconnectSwitch.focus(); });
+  reconnectBack.addEventListener('click', () => { keepaliveSwitching = false; closeReconnectSwitcher(); render(); reconnectSwitch.focus(); });
+  keepaliveRetry.addEventListener('click', () => { void reconnector.manualRetry().catch(() => {}); });
+  keepaliveSwitch.addEventListener('click', () => {
+    if (hub.enabled) {
+      keepaliveSwitching = true;
+      render();
+      openReconnectSwitcher();
+    } else {
+      openSettings();
+    }
+  });
   const contentEl = document.querySelector('.content');
-  if (contentEl) { contentEl.before(reconnectBanner); contentEl.before(reconnectPanel); }
+  if (contentEl) { contentEl.before(reconnectBanner); contentEl.before(keepaliveBanner); contentEl.before(reconnectPanel); }
 
   // 首屏与重连列表复用设置页渲染，保留页面模块的懒加载（#293）。
   function renderPicker() {
@@ -804,6 +927,27 @@ function boot() {
     reconnectRetry.hidden = false;
   }
 
+  function hasKeepaliveContent(showMain) {
+    if (!showMain || state.needsBind) return false;
+    if (hasInitialContent) return true;
+    try { if (hooks.todos?.hasDrafts?.()) return true; } catch { /* ignore */ }
+    const origin = String(consoleBase() || '').trim().replace(/\/+$/, '');
+    if (origin) {
+      try { if (readSessionsCache(window.localStorage, origin)) return true; } catch { /* ignore */ }
+    }
+    const draftPrefix = origin ? `nomoto-todo-draft:${origin}:` : 'nomoto-todo-draft:';
+    for (const k of listStorageKeys(window.sessionStorage)) {
+      if (k.startsWith(draftPrefix)) return true;
+    }
+    if (contentEl) {
+      if (contentEl.querySelector?.('[data-card-id], .core-card, .sessions-item, .sessions-row, .sessions-question-card')) return true;
+      for (const field of contentEl.querySelectorAll?.('textarea, [data-card-text], [data-inline-prompt-input], .sessions-composer-input, .sessions-question-input') || []) {
+        if (typeof field.value === 'string' && field.value.trim()) return true;
+      }
+    }
+    return false;
+  }
+
   let firstRenderMarked = false;
   function render() {
     const screen = bootScreen({
@@ -822,23 +966,48 @@ function boot() {
     picker.hidden = screen !== 'picker';
     if (screen === 'picker') renderPicker();
     addCancel.hidden = !(hub.enabled && hub.adding && state.canShowMain() && hub.registry.list().length > 0);
-    // 重连：在线以外显示状态条；退避走完仍连不上才进重连页（只隐藏页面本体，不销毁，恢复即回原页）。
     const view = reconnector.view();
-    // 首次连接中不算重连；失败过（error/offline）或第二次起的探测才显示「重连中」。
-    const reconnecting = showMain && !state.needsBind && view.connection !== 'online'
-      && (view.unreachable || view.connection !== 'connecting' || view.attempt > 1);
-    reconnectBanner.hidden = !reconnecting;
-    reconnectBanner.textContent = reconnecting ? reconnectStatusText(view) : '';
-    reconnectPanel.hidden = !(reconnecting && view.unreachable);
-    if (reconnectPanel.hidden) closeReconnectSwitcher();
-    reconnectSwitch.hidden = !hub.enabled;
-    reconnectNow.disabled = view.manualRetrying;
-    reconnectNow.textContent = view.manualRetrying ? '正在重试…' : '立即重试';
-    const failure = view.manualError;
-    const feedback = failure ? `${failure.at.toLocaleTimeString('zh-CN', { hourCycle: 'h23' })} 重试失败：${failure.message}` : '';
-    if (reconnectFeedback.textContent !== feedback) reconnectFeedback.textContent = feedback;
-    reconnectFeedback.hidden = !failure;
-    if (contentEl) contentEl.hidden = !reconnectPanel.hidden;
+    if (!showMain || state.needsBind) {
+      keepaliveSwitching = false;
+      reconnectBanner.hidden = true;
+      reconnectBanner.textContent = '';
+      keepaliveBanner.hidden = true;
+      reconnectPanel.hidden = true;
+      closeReconnectSwitcher();
+      if (contentEl) contentEl.hidden = true;
+    } else {
+      if (view.connection === 'online') {
+        hasInitialContent = true;
+        keepaliveSwitching = false;
+      }
+      // 首次连接中不算重连；失败过（error/offline）或第二次起的探测才显示「重连中」。
+      const reconnecting = view.connection !== 'online'
+        && (view.unreachable || view.connection !== 'connecting' || view.attempt > 1);
+      const keepAlive = hasKeepaliveContent(showMain);
+      const failure = view.manualError;
+      const feedback = failure ? `${failure.at.toLocaleTimeString('zh-CN', { hourCycle: 'h23' })} 重试失败：${failure.message}` : '';
+      if (reconnectFeedback.textContent !== feedback) reconnectFeedback.textContent = feedback;
+      reconnectFeedback.hidden = !failure;
+      const statusText = reconnecting ? reconnectStatusText(view) : '';
+      const showKeepalive = reconnecting && keepAlive && (view.unreachable || view.connection === 'offline');
+      keepaliveBanner.hidden = !showKeepalive;
+      keepaliveRetry.disabled = view.manualRetrying;
+      keepaliveRetry.textContent = view.manualRetrying ? '正在重试…' : '立即重试';
+      const bannerMsg = failure
+        ? `连接中断（${feedback}）· 已保留当前页面与输入草稿`
+        : `连接中断，正在自动重连（已保留当前页面与输入草稿）${statusText ? ` · ${statusText}` : ''}`;
+      if (keepaliveText.textContent !== bannerMsg) keepaliveText.textContent = bannerMsg;
+      reconnectBanner.hidden = !reconnecting || showKeepalive;
+      reconnectBanner.textContent = statusText;
+      reconnectPanel.hidden = keepAlive
+        ? !(showKeepalive && keepaliveSwitching)
+        : !(reconnecting && view.unreachable);
+      if (reconnectPanel.hidden) closeReconnectSwitcher();
+      reconnectSwitch.hidden = !hub.enabled;
+      reconnectNow.disabled = view.manualRetrying;
+      reconnectNow.textContent = view.manualRetrying ? '正在重试…' : '立即重试';
+      if (contentEl) contentEl.hidden = keepAlive ? false : !reconnectPanel.hidden;
+    }
     els.bindStatus.textContent = bindMessage;
     els.lockError.textContent = state.lockError || '';
     els.deviceName.textContent = state.device?.name || '未绑定设备';
@@ -851,6 +1020,15 @@ function boot() {
       const label = `控制台：${consoleName}`;
       if (els.consoleIndicator.textContent !== label) els.consoleIndicator.textContent = label;
       els.consoleIndicator.title = String(currentConsole.origin || consoleName);
+    }
+    const routeBadgeText = currentRouteLabel();
+    if (els.routeModeBadge) {
+      els.routeModeBadge.hidden = !showMain;
+      if (els.routeModeBadge.textContent !== routeBadgeText) els.routeModeBadge.textContent = routeBadgeText;
+    }
+    if (els.settingsRouteStatus) {
+      const nextSettingsRoute = `当前链路状态：${routeBadgeText}`;
+      if (els.settingsRouteStatus.textContent !== nextSettingsRoute) els.settingsRouteStatus.textContent = nextSettingsRoute;
     }
     els.connectionStatus.setAttribute('aria-label', connectionLabel());
     els.connectionStatus.title = connectionLabel();
@@ -867,11 +1045,30 @@ function boot() {
 
   // 手工粘贴与扫码共用同一条绑定路径：一次性载荷只在内存里流转，不写日志/存储。
   // 多控制台：添加 = 在该地址上绑定；绑定成功才写入清单（地址非法/不可达不写入，就地报错）。
-  async function bindHubConsole(payloadText) {
+  async function bindHubConsole(payloadText, targetMeta = null) {
     const wasUnlocked = state.canShowMain();
-    await hub.registry.addConsole({ base: els.baseUrl.value }, (origin, consoleTokens) =>
-      createMobileClient({ base: origin, state, tokenStore: consoleTokens })
-        .bind(payloadText, els.bindName.value || 'Android 设备', 'Android'));
+    await hub.registry.addConsole({
+      base: targetMeta?.kind === 'official-vpn' ? targetMeta.route : els.baseUrl.value,
+      ...(targetMeta?.kind === 'official-vpn' ? {
+        peerId: targetMeta.peerId,
+        hostPubKeyFp: targetMeta.fp,
+        vpnRoute: targetMeta.route,
+      } : {}),
+    }, async (origin, consoleTokens) => {
+      const vt = targetMeta?.kind === 'official-vpn' ? await ensureVpnTransport() : null;
+      if (targetMeta?.kind === 'official-vpn' && vt) {
+        const res = await vt.bindWithBackupOrQr({
+          payloadText,
+          name: els.bindName.value || 'Android 设备',
+          platform: 'Android',
+        });
+        await consoleTokens.set(res.deviceToken);
+        state.setToken(res.deviceToken);
+        return res;
+      }
+      return createMobileClient({ base: origin, state, tokenStore: consoleTokens })
+        .bind(payloadText, els.bindName.value || 'Android 设备', 'Android');
+    });
     notifyConsoles();
     if (wasUnlocked) {
       // 已解锁时添加：新控制台即当前，整页重建连接上下文并直接进入，免重复生物识别。
@@ -903,8 +1100,24 @@ function boot() {
         if (!els.baseUrl.value.trim()) throw new MobileShellError('LEGACY_BIND_BASE', '旧版绑定码不含控制台地址，请重新生成二维码，或填写控制台地址后重试');
         normalizeBaseUrl(els.baseUrl.value);
       }
-      if (hub.enabled) bindMessage = await bindHubConsole(payloadText);
-      else {
+      if (hub.enabled) bindMessage = await bindHubConsole(payloadText, target);
+      else if (target.kind === 'official-vpn') {
+        const vt = await ensureVpnTransport();
+        if (!vt) throw new MobileShellError('VPN_UNAVAILABLE', '官方通道模块未就绪，请重试');
+        const res = await vt.bindWithBackupOrQr({
+          payloadText,
+          name: els.bindName.value || 'Android 设备',
+          platform: 'Android',
+        });
+        await tokenStore.set(res.deviceToken);
+        state.setToken(res.deviceToken);
+        singleVpnPeerMeta = res;
+        activeRouteMode = 'relay';
+        client = null;
+        bindMessage = '绑定成功，请通过生物识别解锁';
+      } else {
+        singleVpnPeerMeta = null;
+        activeRouteMode = 'custom-domain';
         await getClient().bind(payloadText, els.bindName.value || 'Android 设备', 'Android');
         bindMessage = '绑定成功，请通过生物识别解锁';
       }
@@ -930,6 +1143,91 @@ function boot() {
     if (bindPending || scanSession) return;
     showScanStatus('');
     void doBind(els.bindPayload.value);
+  });
+
+  els.pasteBindSubmit?.addEventListener('click', async () => {
+    if (bindPending || scanSession) return;
+    showScanStatus('');
+    let code = els.bindPayload.value.trim();
+    if (!code && navigator.clipboard?.readText) {
+      try {
+        code = (await navigator.clipboard.readText()).trim();
+        if (code) els.bindPayload.value = code;
+      } catch { /* 无剪贴板权限时由输入框承接 */ }
+    }
+    void doBind(code);
+  });
+
+  els.wifiDiscoverBtn?.addEventListener('click', async () => {
+    const vt = await ensureVpnTransport();
+    if (!vt) return;
+    if (els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = '正在扫描同 Wi-Fi 控制台…';
+    try {
+      const res = await vt.discoverWifi();
+      if (res?.found) {
+        discoveredWifiConsole = res;
+        if (els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = `已发现同 Wi-Fi 控制台：「${res.consoleName || 'NoMoTo 控制台'}」，请输入 6 位对位码`;
+      } else if (els.wifiDiscoverStatus) {
+        els.wifiDiscoverStatus.textContent = '未发现开启 10 分钟配对窗口的同 Wi-Fi 控制台（也可直接粘贴完整备用绑定码）';
+      }
+    } catch (error) {
+      if (els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = error?.message || '局域网扫描失败，请改用备用绑定码粘贴连接';
+    }
+  });
+
+  els.wifiPairSubmit?.addEventListener('click', async () => {
+    const vt = await ensureVpnTransport();
+    if (bindPending || scanSession || !vt) return;
+    const pin = els.wifiPairCode?.value?.trim() || '';
+    bindPending = true;
+    bindMessage = '';
+    render();
+    try {
+      const res = await vt.pairWithSixDigitCode({
+        pairCode: pin,
+        name: els.bindName.value || 'Android 设备',
+        platform: 'Android',
+        host: discoveredWifiConsole?.host,
+        tcpPort: discoveredWifiConsole?.tcpPort,
+        udpPort: discoveredWifiConsole?.udpPort,
+      });
+      const targetOrigin = res.lanOrigin || res.vpnRoute || window.location.origin;
+      if (hub.enabled) {
+        await hub.registry.addConsole({
+          base: targetOrigin,
+          name: res.consoleName || undefined,
+          peerId: res.peerId,
+          hostPubKeyFp: res.hostPubKeyFp,
+          lanOrigin: res.lanOrigin,
+          vpnRoute: res.vpnRoute,
+        }, async (_origin, consoleTokens) => {
+          await consoleTokens.set(res.deviceToken);
+          state.setToken(res.deviceToken);
+          return res;
+        });
+        notifyConsoles();
+        tokenStore = hub.registry.tokenStoreFor(hub.registry.current());
+        if (!hub.booted) hub.booted = hub.registry.current();
+        hub.adding = false;
+        hub.enterAfterUnlock = true;
+      } else {
+        await tokenStore.set(res.deviceToken);
+        state.setToken(res.deviceToken);
+        singleVpnPeerMeta = res;
+        window.AutoloopConsoleBase = targetOrigin;
+        els.baseUrl.value = targetOrigin;
+      }
+      activeRouteMode = res.lanOrigin ? 'p2p' : 'relay';
+      client = null;
+      if (els.wifiPairCode) els.wifiPairCode.value = '';
+      bindMessage = '同 Wi-Fi 6 位码配对成功（已同时开通内外网凭证），请通过生物识别解锁';
+      render();
+    } catch (error) {
+      bindMessage = error?.message || '6 位对位码验证失败，请核对电脑屏幕上的数字';
+      render();
+    } finally {
+      bindPending = false;
+    }
   });
 
   // 取景框收起后文案会上移：把状态行滚进可视区，保证失败原因手机上看得见（非浏览器环境无此方法时忽略）。
@@ -1052,6 +1350,13 @@ function boot() {
     disarmRebind();
     void (async () => {
       cancelRetry();
+      const prevOrigin = consoleBase();
+      const prevMeta = currentPeerMeta();
+      if (prevMeta?.consoleId) vpnTransport?.disconnectPeer?.(prevMeta.consoleId);
+      singleVpnPeerMeta = null;
+      hasInitialContent = false;
+      clearTodoDraftsForOrigin(prevOrigin);
+      clearPageContext();
       await tokenStore.clear();
       // 解除绑定同时清掉会话列表本地缓存：标题等摘要属于授权期数据，授权失效即清。
       try { clearSessionsCaches(window.localStorage); } catch { /* 存储不可用 */ }
@@ -1347,7 +1652,9 @@ function boot() {
       return;
     }
     if (origin !== hub.booted) {
+      const prevBooted = hub.booted;
       await hub.registry.selectConsole(origin);
+      if (prevBooted) clearTodoDraftsForOrigin(prevBooted);
       rebuildShell(true);
       return;
     }
@@ -1362,14 +1669,21 @@ function boot() {
   }
   async function selectConsole(origin, options) {
     if (!hub.enabled) return;
-    if (hub.entered && origin === hub.registry.current()) return; // 已在使用中
+    const currentOrigin = hub.registry.current();
+    if (hub.entered && origin === currentOrigin) return; // 已在使用中
     await enterConsole(origin, options);
+    if (currentOrigin && currentOrigin !== origin && hub.registry.current() === origin) {
+      clearTodoDraftsForOrigin(currentOrigin);
+    }
   }
   async function removeConsole(origin) {
     if (!hub.enabled) return;
     const wasCurrent = origin === hub.registry.current();
+    const removedEntry = hub.registry.list().find(item => item.origin === origin) || null;
+    if (removedEntry?.consoleId) vpnTransport?.disconnectPeer?.(removedEntry.consoleId);
     // 解绑：先趁凭证还在向该控制台注销 push token（失败只丢注销，不挡解绑）。
     if (push) { try { await push.unregister(origin, await hub.registry.tokenStoreFor(origin).get()); } catch { /* 同上 */ } }
+    clearTodoDraftsForOrigin(origin);
     await hub.registry.removeConsole(origin);
     notifyConsoles();
     // 移除正在使用的控制台：重建页面回到控制台列表（没有剩余时引导添加）；移除其他控制台只刷新列表。
@@ -1399,7 +1713,12 @@ function boot() {
     // 控制器给的是「已结算」的前后连接态（attempt 内部的 connecting 中间态不算）：
     // 从 error/offline 真正连回来时让各页重取数据，否则界面停在失败时的旧画面，只能杀 App 重来。
     onChange: (previous, next) => {
+      if (next === 'online' && state.canShowMain()) hasInitialContent = true;
       if (reloadAfterReconnect(previous, next)) window.dispatchEvent(new Event('online'));
+      if (state.needsBind) {
+        hasInitialContent = false;
+        clearTodoDraftsForOrigin(consoleBase());
+      }
       // 授权失效（401）：该控制台凭证已清，撤销会话解锁标记，回锁定后需重新验证与绑定。
       if (hub.enabled && state.needsBind && hub.entered) {
         hub.entered = false;

@@ -564,6 +564,35 @@ function renderCollection(container, collection, itemNode) {
 }
 
 const LABELS = { run: '运行', pause: '暂停', resume: '恢复' };
+const TODO_DRAFT_PREFIX = 'nomoto-todo-draft:';
+const EDITABLE_TAGS = new Set(['TEXTAREA', 'INPUT', 'SELECT']);
+
+function reconcileKeyedChildren(container, desiredNodes, pinnedSet) {
+  if (!pinnedSet || pinnedSet.size === 0) {
+    container.replaceChildren(...desiredNodes);
+    return;
+  }
+  const desiredSet = new Set(desiredNodes);
+  for (const child of [...(container.children || [])]) {
+    if (!desiredSet.has(child)) {
+      if (typeof child.remove === 'function') child.remove();
+      else container.removeChild(child);
+    }
+  }
+  for (let i = 0; i < desiredNodes.length; i += 1) {
+    const cur = desiredNodes[i];
+    if (pinnedSet.has(cur) && cur.parentElement === container) continue;
+    let anchor = null;
+    for (let j = i + 1; j < desiredNodes.length; j += 1) {
+      if (pinnedSet.has(desiredNodes[j]) && desiredNodes[j].parentElement === container) {
+        anchor = desiredNodes[j];
+        break;
+      }
+    }
+    if (anchor) container.insertBefore(cur, anchor);
+    else container.appendChild(cur);
+  }
+}
 // 视图模型的 quickActions id → createSessionsWrite 的写方法；语义与网页版一致。
 const CARD_QUICK_METHOD = Object.freeze({
   'mark-handled': 'markHandled',
@@ -581,6 +610,136 @@ export function mount(ctx) {
   const drafts = new Map();
   const refs = {};
   const banners = [];
+  const composingSet = new Set();
+  let pressTarget = null;
+  let voiceUnavailable = false;
+
+  const trackComposing = el => {
+    if (!el) return;
+    el.addEventListener('compositionstart', () => { composingSet.add(el); });
+    el.addEventListener('compositionend', () => { composingSet.delete(el); });
+  };
+  document.addEventListener('compositionstart', event => { if (event?.target) composingSet.add(event.target); }, true);
+  document.addEventListener('compositionend', event => { if (event?.target) composingSet.delete(event.target); }, true);
+  document.addEventListener('pointerdown', event => { pressTarget = event?.target || null; }, true);
+  document.addEventListener('pointerup', () => { pressTarget = null; }, true);
+  document.addEventListener('pointercancel', () => { pressTarget = null; }, true);
+  document.addEventListener('pointerleave', event => { if (!event?.relatedTarget) pressTarget = null; }, true);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('blur', () => { pressTarget = null; composingSet.clear(); });
+    window.addEventListener('autoloop:voice-unavailable', () => {
+      voiceUnavailable = true;
+      for (const btn of document.querySelectorAll?.('#page-todos [data-voice-trigger]') || []) btn.hidden = true;
+    });
+  }
+
+  const containsNode = (container, target) => Boolean(container && target && (container === target || container.contains?.(target)));
+  const hasCardLiveInteraction = container => {
+    if (!container) return false;
+    if (container.querySelector?.('[data-inline-prompt]')) return true;
+    if (ctx.hooks?.isVoiceActive?.(container)) return true;
+    for (const target of composingSet) if (containsNode(container, target)) return true;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement && containsNode(container, active)) {
+      const tag = String(active.tagName || active.tag || '').toUpperCase();
+      if (EDITABLE_TAGS.has(tag) || active.isContentEditable) return true;
+    }
+    if (pressTarget && containsNode(container, pressTarget)) return true;
+    return false;
+  };
+
+  const getDraftStorage = () => {
+    try { return typeof window !== 'undefined' ? window.sessionStorage : null; } catch { return null; }
+  };
+  const currentConsoleOrigin = () => String(
+    ctx.client?.origin
+    || ctx.hooks?.consoles?.current?.()
+    || (typeof window !== 'undefined' ? (window.AutoloopConsoleBase || window.location?.origin || '') : ''),
+  ).trim().replace(/\/+$/, '');
+  const todoDraftKey = cardId => `${TODO_DRAFT_PREFIX}${currentConsoleOrigin()}:${String(cardId)}`;
+
+  function readTodoDraft(cardId) {
+    const id = String(cardId);
+    const storage = getDraftStorage();
+    if (storage) {
+      try {
+        const raw = storage.getItem(todoDraftKey(id));
+        if (typeof raw === 'string' && raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') {
+            return {
+              text: String(parsed.text ?? ''),
+              choice: Number.isInteger(parsed.choice) ? parsed.choice : null,
+            };
+          }
+        }
+      } catch { /* 非法缓存回退内存 */ }
+    }
+    const mem = drafts.get(id);
+    if (mem && typeof mem === 'object') return { text: String(mem.text ?? ''), choice: Number.isInteger(mem.choice) ? mem.choice : null };
+    if (typeof mem === 'string') return { text: mem, choice: null };
+    return { text: '', choice: null };
+  }
+
+  function clearTodoDraft(cardId) {
+    const id = String(cardId);
+    drafts.delete(id);
+    const storage = getDraftStorage();
+    if (storage) {
+      try { storage.removeItem(todoDraftKey(id)); } catch { /* 忽略存储异常 */ }
+    }
+  }
+
+  function writeTodoDraft(cardId, { text = '', choice = null } = {}) {
+    const id = String(cardId);
+    const normalized = {
+      text: String(text ?? ''),
+      choice: Number.isInteger(choice) ? choice : null,
+    };
+    if (!normalized.text && normalized.choice === null) {
+      clearTodoDraft(id);
+      return;
+    }
+    drafts.set(id, normalized);
+    const storage = getDraftStorage();
+    if (storage) {
+      try { storage.setItem(todoDraftKey(id), JSON.stringify(normalized)); } catch { /* 存储满时保内存 */ }
+    }
+  }
+
+  function listDraftKeys(storage) {
+    const keys = new Set();
+    if (!storage) return keys;
+    try {
+      const len = Number(storage.length) || 0;
+      for (let i = 0; i < len; i += 1) {
+        const k = storage.key?.(i);
+        if (typeof k === 'string') keys.add(k);
+      }
+      for (const k of Object.keys(storage)) keys.add(k);
+    } catch { /* ignore */ }
+    return keys;
+  }
+
+  function clearTodoDrafts(targetOrigin = '') {
+    const norm = String(targetOrigin || '').trim().replace(/\/+$/, '');
+    const prefix = norm ? `${TODO_DRAFT_PREFIX}${norm}:` : TODO_DRAFT_PREFIX;
+    if (!norm || norm === currentConsoleOrigin()) drafts.clear();
+    const storage = getDraftStorage();
+    for (const k of listDraftKeys(storage)) {
+      if (k.startsWith(prefix)) {
+        try { storage.removeItem(k); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  function hasAnyTodoDraft() {
+    if (drafts.size > 0) return true;
+    const prefix = `${TODO_DRAFT_PREFIX}${currentConsoleOrigin()}:`;
+    const storage = getDraftStorage();
+    for (const k of listDraftKeys(storage)) if (k.startsWith(prefix)) return true;
+    return false;
+  }
 
   const overviewEl = document.getElementById('page-core');
   const rulesEl = document.getElementById('page-rules');
@@ -627,12 +786,57 @@ export function mount(ctx) {
   refs.authorize = makeSection(todosEl, 'authorize', '执行授权');
 
   let write = null;
+  const pendingWriteReasons = new Map();
+  const queueWriteReason = (pathname, reason) => {
+    if (!pathname || typeof reason !== 'string' || !reason) return () => {};
+    const list = pendingWriteReasons.get(pathname) || [];
+    const entry = { reason, consumed: false };
+    list.push(entry);
+    pendingWriteReasons.set(pathname, list);
+    return () => {
+      if (entry.consumed) return;
+      const cur = pendingWriteReasons.get(pathname);
+      if (!cur) return;
+      const next = cur.filter(item => item !== entry);
+      if (next.length) pendingWriteReasons.set(pathname, next);
+      else pendingWriteReasons.delete(pathname);
+    };
+  };
+  const takeWriteReason = url => {
+    try {
+      const pathname = new URL(String(url), currentConsoleOrigin() || 'https://localhost').pathname;
+      const list = pendingWriteReasons.get(pathname);
+      if (!list?.length) return null;
+      const entry = list.shift();
+      entry.consumed = true;
+      if (!list.length) pendingWriteReasons.delete(pathname);
+      return entry.reason;
+    } catch { return null; }
+  };
+  const writeFetchImpl = async (url, init) => {
+    const request = (typeof window !== 'undefined' && typeof window.fetch === 'function')
+      ? window.fetch.bind(window)
+      : (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+    if (!request) throw new Error('无法连接控制台，操作未提交，请重试');
+    const reasonOverride = takeWriteReason(url);
+    if (reasonOverride && typeof init?.body === 'string') {
+      try {
+        const parsed = JSON.parse(init.body);
+        if (parsed && typeof parsed === 'object') {
+          return request(url, { ...init, body: JSON.stringify({ ...parsed, reason: reasonOverride }) });
+        }
+      } catch { /* keep original body */ }
+    }
+    return request(url, init);
+  };
   // 三操作的写客户端按需加载；只解析一次，失败留给按钮点击时就地报错，不阻塞回答链路。
   let cardWritePromise = null;
   const getCardWrite = () => {
     if (!cardWritePromise) {
       cardWritePromise = loadCardWrite()
-        .then(model => (model && typeof model.createSessionsWrite === 'function' ? model.createSessionsWrite(ctx.client) : null))
+        .then(model => (model && typeof model.createSessionsWrite === 'function'
+          ? model.createSessionsWrite(ctx.client, { fetchImpl: writeFetchImpl })
+          : null))
         .catch(() => null);
     }
     return cardWritePromise;
@@ -689,6 +893,8 @@ export function mount(ctx) {
       ...(ctx.hooks.todos && typeof ctx.hooks.todos === 'object' ? ctx.hooks.todos : {}),
       hiddenIds: () => currentHiddenIds(),
       sourceAudits: () => fullSnapshot?.sourceAudits || null,
+      clearDrafts: origin => clearTodoDrafts(origin),
+      hasDrafts: () => hasAnyTodoDraft(),
     };
   }
   void loadCardWrite().then(model => {
@@ -706,19 +912,73 @@ export function mount(ctx) {
     quickNotice.hidden = false;
   }
 
+  function openInlinePrompt(hostBox, { kind, label, placeholder, confirmText, onConfirm }) {
+    const existing = hostBox.querySelector?.('[data-inline-prompt]');
+    if (existing) {
+      if (existing.getAttribute('data-inline-prompt') === kind) {
+        existing.querySelector?.('input')?.focus?.();
+        return;
+      }
+      existing.remove?.();
+    }
+    const sheet = node('div', { className: 'core-inline-prompt', attrs: { 'data-inline-prompt': kind } });
+    const titleEl = node('p', { className: 'core-meta' }, [node('strong', { text: label })]);
+    const input = node('input', {
+      className: 'core-inline-prompt-input',
+      attrs: { type: 'text', 'data-inline-prompt-input': '', placeholder: placeholder || '' },
+    });
+    trackComposing(input);
+    const actions = node('div', { className: 'core-actions' });
+    const cancelBtn = node('button', { type: 'button', className: 'core-action', attrs: { 'data-inline-prompt-cancel': '' }, text: '取消' });
+    const confirmBtn = node('button', { type: 'button', className: 'core-action primary', attrs: { 'data-inline-prompt-confirm': '' }, text: confirmText });
+    const closeSheet = () => { composingSet.delete(input); sheet.remove ? sheet.remove() : hostBox.removeChild(sheet); };
+    const submitSheet = async () => {
+      if (confirmBtn.disabled) return;
+      confirmBtn.disabled = true;
+      cancelBtn.disabled = true;
+      const ok = await onConfirm(input.value.trim());
+      if (ok !== false) closeSheet();
+      else { confirmBtn.disabled = false; cancelBtn.disabled = false; }
+    };
+    cancelBtn.addEventListener('click', closeSheet);
+    confirmBtn.addEventListener('click', () => { void submitSheet(); });
+    input.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { event.preventDefault(); closeSheet(); }
+      else if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); void submitSheet(); }
+    });
+    actions.append(cancelBtn, confirmBtn);
+    sheet.append(titleEl, input, actions);
+    hostBox.appendChild(sheet);
+    input.focus?.();
+  }
+
   async function answer(item, payload, submit, errorNode) {
     submit.disabled = true;
     errorNode.hidden = true;
     try {
       const result = await write.answerCard(item.id, payload);
-      drafts.delete(item.id);
+      clearTodoDraft(item.id);
       await showHandledNotice(result, item);
       // 回答成功即隐藏该卡并同步角标，不等重读往返；重读到 Hub 已结案后自然不再出现。
       answeredIds.add(String(item.id));
       renderCurrent();
       await reload();
     } catch (error) {
-      errorNode.textContent = String(error?.message || '提交失败，请重试');
+      if (error?.status === 409 && error?.idempotent === true) {
+        clearTodoDraft(item.id);
+        await showHandledNotice(error, item);
+        answeredIds.add(String(item.id));
+        renderCurrent();
+        await reload();
+        return;
+      }
+      const msg = String(error?.message || '');
+      const offline = (typeof navigator !== 'undefined' && navigator.onLine === false)
+        || ctx.state?.connection === 'offline'
+        || (!error?.status && /无法连接控制台|网络|offline|Failed to fetch/i.test(msg));
+      errorNode.textContent = offline
+        ? '网络暂未恢复，草稿已原地保留，恢复连接后点一次即可发出'
+        : (msg || '提交失败，请重试');
       errorNode.hidden = false;
       submit.disabled = false; // 失败保留草稿与选项，允许原样重试
     }
@@ -730,11 +990,14 @@ export function mount(ctx) {
     button.disabled = true;
     errorNode.hidden = true;
     quickNotice.hidden = true;
+    const cancelReason = action.id === 'resolve' && typeof action.reason === 'string' && action.reason
+      ? queueWriteReason(`/api/mobile/cards/${encodeURIComponent(String(item.id ?? '').trim())}/resolve`, action.reason)
+      : () => {};
     try {
       const client = await getCardWrite();
       if (!client || typeof client[action.method] !== 'function') throw new Error('操作通道不可用，请刷新后重试');
       const result = await client[action.method](item.id);
-      drafts.delete(item.id);
+      clearTodoDraft(item.id);
       if (action.id !== 'delegate-return') await showHandledNotice(result, item);
       answeredIds.add(String(item.id));
       if (action.id === 'delegate-return') {
@@ -743,23 +1006,34 @@ export function mount(ctx) {
       }
       renderCurrent();
       await reload();
+      return true;
     } catch (error) {
       errorNode.textContent = String(error?.message || '操作失败，请重试');
       errorNode.hidden = false;
       button.disabled = false;
+      return false;
+    } finally {
+      cancelReason();
     }
   }
 
-  async function ruleAction(rule, action, button, errorNode) {
+  async function ruleAction(rule, action, button, errorNode, reason = '') {
     button.disabled = true;
     errorNode.hidden = true;
+    const cancelReason = action === 'pause' && reason
+      ? queueWriteReason(`/api/mobile/rules/${encodeURIComponent(String(rule.id))}/pause`, reason)
+      : () => {};
     try {
       await write.ruleAction(rule.id, action);
       await reload();
+      return true;
     } catch (error) {
       errorNode.textContent = String(error?.message || '操作失败，请重试');
       errorNode.hidden = false;
       button.disabled = false;
+      return false;
+    } finally {
+      cancelReason();
     }
   }
 
@@ -776,13 +1050,23 @@ export function mount(ctx) {
   }
 
   let auditClient = null;
+  let pendingAuditDecisionExtra = null;
+  const auditSelectedFindings = new Map();
   const getAuditClient = () => {
     if (!auditClient && coreModel && typeof coreModel.createSourceAuditClient === 'function') {
       const request = typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null;
-      auditClient = coreModel.createSourceAuditClient(ctx.client, request ? {
+      const baseClient = coreModel.createSourceAuditClient(ctx.client, request ? {
         fetchImpl: async (url, init) => {
-          const response = await request(url, init);
+          let nextInit = init;
           const match = /\/source-audits\/([^/]+)\/decision$/.exec(String(url));
+          if (match && pendingAuditDecisionExtra && init?.body) {
+            try {
+              const parsedBody = JSON.parse(String(init.body));
+              nextInit = { ...init, body: JSON.stringify({ ...parsedBody, ...pendingAuditDecisionExtra }) };
+            } catch { /* keep original body */ }
+            pendingAuditDecisionExtra = null;
+          }
+          const response = await request(url, nextInit);
           if (!response.ok && match) {
             const auditId = decodeURIComponent(match[1]);
             const origJson = response.json.bind(response);
@@ -795,6 +1079,13 @@ export function mount(ctx) {
           return response;
         },
       } : {});
+      auditClient = {
+        ...baseClient,
+        decide(id, action, extra = null) {
+          pendingAuditDecisionExtra = extra && typeof extra === 'object' ? extra : null;
+          return baseClient.decide(id, action);
+        },
+      };
     }
     return auditClient;
   };
@@ -925,7 +1216,25 @@ export function mount(ctx) {
   }
 
   function renderRules(page) {
-    renderCollection(refs.rules, page.items, rule => {
+    const existingByName = new Map();
+    for (const el of refs.rules.children || []) {
+      const name = el.getAttribute?.('data-rule-name');
+      if (name) existingByName.set(name, el);
+    }
+    if (!page?.items || page.items.empty) {
+      const pinned = new Set();
+      const kept = [];
+      for (const el of existingByName.values()) {
+        if (hasCardLiveInteraction(el)) { pinned.add(el); kept.push(el); }
+      }
+      if (kept.length) { reconcileKeyedChildren(refs.rules, kept, pinned); return; }
+      refs.rules.replaceChildren(node('p', { className: 'hint', text: page?.items?.reason || '暂无数据' }));
+      return;
+    }
+    const pinned = new Set();
+    const desired = page.items.items.map(rule => {
+      const prev = existingByName.get(String(rule.name || ''));
+      if (prev && hasCardLiveInteraction(prev)) { pinned.add(prev); return prev; }
       const box = node('div', { className: 'core-card', attrs: { 'data-rule-name': rule.name } }, [
         node('strong', { text: rule.name }),
         node('p', { className: 'core-meta', text: [rule.projectLabel, rule.agentLabel || rule.agent, rule.trigger].filter(Boolean).join(' · ') }),
@@ -943,12 +1252,25 @@ export function mount(ctx) {
         const ready = page.ready && rule.statusKnown !== false;
         button.disabled = !ready;
         if (!ready) button.title = rule.statusDetail || '规则状态未知，暂不可操作';
-        button.addEventListener('click', () => { void ruleAction(rule, action, button, errorNode); });
+        button.addEventListener('click', () => {
+          if (action === 'pause') {
+            openInlinePrompt(box, {
+              kind: 'pause',
+              label: '暂停原因（可留空）',
+              placeholder: '例如：维护窗口期间暂停 30 分钟',
+              confirmText: '确认暂停',
+              onConfirm: note => ruleAction(rule, 'pause', button, errorNode, note),
+            });
+            return;
+          }
+          void ruleAction(rule, action, button, errorNode);
+        });
         actions.appendChild(button);
       }
       box.append(actions, errorNode);
       return box;
     });
+    reconcileKeyedChildren(refs.rules, desired, pinned);
   }
 
   function renderRuns(page) {
@@ -964,217 +1286,343 @@ export function mount(ctx) {
     });
   }
 
-  function renderTodos(page) {
-    const auditCards = Array.isArray(page?.sourceAuditCards) ? page.sourceAuditCards : [];
-    renderCollection(refs.todos, page.items, item => {
-      const box = node('div', { className: 'core-card', attrs: { 'data-card-id': item.id ?? '' } }, [
-        node('strong', { text: item.title }),
-      ]);
-      if (item.text) box.appendChild(node('p', { className: 'core-card-text', text: item.text }));
-      box.appendChild(node('p', {
-        className: 'core-meta',
-        text: [item.stateLabel, item.sourceLabel, item.projectLabel, item.rule, item.createdAt].filter(Boolean).join(' · '),
-      }));
-      if (item.readOnly) {
-        box.appendChild(node('p', { className: 'core-answer', text: `已回答：${item.choice ?? ''}` }));
-        return box;
+  function buildTodoCardNode(item) {
+    const box = node('div', { className: 'core-card', attrs: { 'data-card-id': item.id ?? '' } }, [
+      node('strong', { text: item.title }),
+    ]);
+    if (item.text) box.appendChild(node('p', { className: 'core-card-text', text: item.text }));
+    box.appendChild(node('p', {
+      className: 'core-meta',
+      text: [item.stateLabel, item.sourceLabel, item.projectLabel, item.rule, item.createdAt].filter(Boolean).join(' · '),
+    }));
+    if (item.readOnly) {
+      box.appendChild(node('p', { className: 'core-answer', text: `已回答：${item.choice ?? ''}` }));
+      return box;
+    }
+    const saved = readTodoDraft(item.id);
+    const options = Array.isArray(item.options) ? item.options : [];
+    let selected = Number.isInteger(saved.choice) && saved.choice >= 0 && saved.choice < options.length ? saved.choice : null;
+    const errorNode = node('p', { className: 'status error', attrs: { 'data-card-error': '', hidden: '' } });
+    const choices = node('div', { className: 'core-choices' });
+    const textarea = node('textarea', {
+      className: 'core-answer-text',
+      attrs: { 'data-card-text': '', rows: '2', placeholder: '或直接输入文字回答' },
+    });
+    textarea.value = saved.text || '';
+    trackComposing(textarea);
+    options.forEach((option, index) => {
+      const choice = node('button', {
+        type: 'button', className: 'core-choice',
+        attrs: { 'data-card-option': String(index), 'aria-pressed': String(index === selected) }, text: option,
+      });
+      choice.addEventListener('click', () => {
+        selected = index;
+        for (const sibling of choices.children) sibling.setAttribute('aria-pressed', String(sibling === choice));
+        writeTodoDraft(item.id, { text: textarea.value, choice: selected });
+        errorNode.hidden = true;
+      });
+      choices.appendChild(choice);
+    });
+    if (choices.childElementCount) box.appendChild(choices);
+    textarea.addEventListener('input', () => {
+      writeTodoDraft(item.id, { text: textarea.value, choice: selected });
+      errorNode.hidden = true;
+    });
+    const voiceBtn = node('button', {
+      type: 'button',
+      className: 'core-action core-voice-trigger',
+      attrs: { 'data-voice-trigger': '', ...(voiceUnavailable ? { hidden: '' } : {}) },
+      text: '🎤 语音口述',
+    });
+    voiceBtn.addEventListener('click', () => { void ctx.hooks?.attachVoice?.(textarea); });
+    const submit = node('button', {
+      type: 'button', className: 'core-action primary',
+      attrs: { 'data-card-submit': '' }, text: '提交回答',
+    });
+    submit.addEventListener('click', () => {
+      const text = textarea.value || readTodoDraft(item.id).text || '';
+      if (selected === null && !text.trim()) {
+        errorNode.textContent = '请选择一项或输入文字回答';
+        errorNode.hidden = false;
+        return;
       }
-      const errorNode = node('p', { className: 'status error', attrs: { 'data-card-error': '', hidden: '' } });
-      const choices = node('div', { className: 'core-choices' });
-      let selected = null;
-      (item.options || []).forEach((option, index) => {
-        const choice = node('button', {
-          type: 'button', className: 'core-choice',
-          attrs: { 'data-card-option': String(index), 'aria-pressed': 'false' }, text: option,
-        });
-        choice.addEventListener('click', () => {
-          selected = index;
-          for (const sibling of choices.children) sibling.setAttribute('aria-pressed', String(sibling === choice));
-          errorNode.hidden = true;
-        });
-        choices.appendChild(choice);
+      void answer(item, selected === null ? { text } : { choice: selected }, submit, errorNode);
+    });
+    const answerActions = node('div', { className: 'core-actions core-answer-actions' }, [voiceBtn, submit]);
+    box.append(textarea, answerActions, errorNode);
+    // 三内置操作：每张决策卡都渲染，顺序取视图模型 quickActions（已处理/结案/退回调度）。
+    const quick = node('div', { className: 'core-actions' });
+    for (const action of item.quickActions || []) {
+      const method = CARD_QUICK_METHOD[action.id];
+      if (!method) continue;
+      const button = node('button', {
+        type: 'button', className: 'core-action',
+        attrs: { 'data-card-quick': action.id }, text: action.label,
       });
-      if (choices.childElementCount) box.appendChild(choices);
-      const textarea = node('textarea', {
-        className: 'core-answer-text',
-        attrs: { 'data-card-text': '', rows: '2', placeholder: '或直接输入文字回答' },
-      });
-      textarea.value = drafts.get(item.id) || '';
-      textarea.addEventListener('input', () => { drafts.set(item.id, textarea.value); errorNode.hidden = true; });
-      const submit = node('button', {
-        type: 'button', className: 'core-action primary',
-        attrs: { 'data-card-submit': '' }, text: '提交回答',
-      });
-      submit.addEventListener('click', () => {
-        const text = drafts.get(item.id) || '';
-        if (selected === null && !text.trim()) {
-          errorNode.textContent = '请选择一项或输入文字回答';
-          errorNode.hidden = false;
+      button.addEventListener('click', () => {
+        if (action.id === 'resolve') {
+          openInlinePrompt(box, {
+            kind: 'resolve',
+            label: '结案说明（可留空）',
+            placeholder: '例如：现场已核实处理，无需继续跟进',
+            confirmText: '确认结案',
+            onConfirm: note => quickAction(item, { ...action, method, reason: note }, button, errorNode),
+          });
           return;
         }
-        void answer(item, selected === null ? { text } : { choice: selected }, submit, errorNode);
+        void quickAction(item, { ...action, method }, button, errorNode);
       });
-      box.append(textarea, submit, errorNode);
-      // 三内置操作：每张决策卡都渲染，顺序取视图模型 quickActions（已处理/结案/退回调度）。
-      const quick = node('div', { className: 'core-actions' });
-      for (const action of item.quickActions || []) {
-        const method = CARD_QUICK_METHOD[action.id];
-        if (!method) continue;
-        const button = node('button', {
-          type: 'button', className: 'core-action',
-          attrs: { 'data-card-quick': action.id }, text: action.label,
-        });
-        button.addEventListener('click', () => { void quickAction(item, { ...action, method }, button, errorNode); });
-        quick.appendChild(button);
+      quick.appendChild(button);
+    }
+    if (quick.childElementCount) box.appendChild(quick);
+    return box;
+  }
+
+  function renderTodos(page) {
+    const auditCards = Array.isArray(page?.sourceAuditCards) ? page.sourceAuditCards : [];
+    const hiddenIds = currentHiddenIds();
+    const existingTodoOrder = [];
+    const existingTodos = new Map();
+    const existingAudits = new Map();
+    for (const child of refs.todos.children || []) {
+      const auditId = child.getAttribute?.('data-source-audit-card');
+      if (auditId) {
+        existingAudits.set(String(auditId), child);
+        continue;
       }
-      if (quick.childElementCount) box.appendChild(quick);
-      return box;
-    });
-    if (auditCards.length) {
-      if (page?.items?.empty) refs.todos.replaceChildren();
-      for (const item of [...auditCards].reverse()) {
-        const auditCardId = String(item.cardId || item.card?.id || `audit-${item.id}`);
-        const box = node('div', {
-          className: 'core-card source-audit-approval-card',
-          attrs: { 'data-source-audit-card': item.id, 'data-card-id': auditCardId },
-        }, [
-          node('strong', { text: item.card?.title || `源码优化体检发现 ${(item.findings || []).length} 项高价值优化` }),
-          node('p', { className: 'core-card-text', text: item.rawCardText || item.card?.text || '' }),
-        ]);
-        for (const finding of item.findings || []) {
-          box.appendChild(node('p', { className: 'core-meta', text: `存活 · ${finding.title}（${finding.benefit || '—'}）` }));
-        }
-        const errNode = node('p', { className: 'status error', attrs: { hidden: '' } });
-        const gate = designGateStates.get(String(item.id)) || null;
-        if (item.approvalReason && !gate) {
-          errNode.textContent = String(item.approvalReason);
-          errNode.hidden = false;
-        }
-        const actions = node('div', { className: 'core-actions' });
-        const approveBtn = node('button', { type: 'button', className: 'core-action primary', attrs: { 'data-source-audit-action': 'approve', 'data-audit-id': item.id }, text: '✓ 批准并自动建 DAG 执行' });
-        const dismissBtn = node('button', { type: 'button', className: 'core-action', attrs: { 'data-source-audit-action': 'dismiss', 'data-audit-id': item.id }, text: '暂不改动（仅归档体检报告）' });
-        const decide = async action => {
-          approveBtn.disabled = true; dismissBtn.disabled = true; errNode.hidden = true;
-          auditDecisionFailures.delete(String(item.id));
-          try {
-            const client = getAuditClient();
-            if (!client) throw new Error('体检通道未就绪，请刷新后重试');
-            const res = await client.decide(item.id, action);
-            designGateStates.delete(String(item.id));
-            const stillPending = res?.creating || res?.pending || res?.audit?.approvalState === 'pending';
-            if (!stillPending) {
-              decidedAuditIds.add(String(item.id));
-              decidedAuditIds.add(auditCardId);
-              renderCurrent();
-            }
-            await reload();
-            if (stillPending) {
-              errNode.textContent = String(res?.message || res?.audit?.approvalReason || 'DAG 正在后台创建中，请稍后重试确认结果');
-              errNode.hidden = false;
-              approveBtn.disabled = false; dismissBtn.disabled = false;
-            }
-          } catch (error) {
-            const failure = auditDecisionFailures.get(String(item.id)) || null;
-            auditDecisionFailures.delete(String(item.id));
-            const code = error?.code || failure?.code || '';
-            const handoffRaw = error?.designHandoff || failure?.designHandoff || null;
-            if (action === 'approve' && code === 'DESIGN_BASELINE_MISSING') {
-              designGateStates.set(String(item.id), { handoff: normalizeDesignHandoff(handoffRaw, item), creating: false, error: '' });
-              renderCurrent();
-              return;
-            }
-            if (action === 'approve') designGateStates.delete(String(item.id));
-            errNode.textContent = String(error?.message || '提交失败');
+      const cid = child.getAttribute?.('data-card-id');
+      if (cid !== null && cid !== undefined && cid !== '') {
+        const key = String(cid);
+        existingTodos.set(key, child);
+        existingTodoOrder.push(key);
+      }
+    }
+
+    const pinned = new Set();
+    const desired = [];
+
+    for (const item of auditCards) {
+      const auditKey = String(item.id);
+      const auditCardId = String(item.cardId || item.card?.id || `audit-${item.id}`);
+      const prevAudit = existingAudits.get(auditKey);
+      if (prevAudit && !hiddenIds.has(auditKey) && !hiddenIds.has(auditCardId) && hasCardLiveInteraction(prevAudit)) {
+        pinned.add(prevAudit);
+        desired.push(prevAudit);
+        continue;
+      }
+      const box = node('div', {
+        className: 'core-card source-audit-approval-card',
+        attrs: { 'data-source-audit-card': item.id, 'data-card-id': auditCardId },
+      }, [
+        node('strong', { text: item.card?.title || `源码 100 倍破框体检发现 ${(item.findings || []).length} 项量级跃迁优化` }),
+        node('p', { className: 'core-card-text', text: item.rawCardText || item.card?.text || '' }),
+      ]);
+      const lockedApprovedIds = Array.isArray(item.approvedFindingIds) && item.approvedFindingIds.length
+        ? new Set(item.approvedFindingIds.map(String))
+        : null;
+      const savedSet = !lockedApprovedIds && auditSelectedFindings.has(auditKey)
+        ? auditSelectedFindings.get(auditKey)
+        : null;
+      const findingsList = Array.isArray(item.findings) ? item.findings : [];
+      findingsList.forEach((finding, idx) => {
+        const findingId = String(finding.id || `opt-item-${idx + 1}`);
+        const labelRow = node('label', { className: 'core-meta' });
+        labelRow.style.cssText = 'display:flex;gap:8px;align-items:flex-start;margin:6px 0;cursor:pointer;';
+        const cb = node('input', {
+          type: 'checkbox',
+          attrs: {
+            'data-audit-finding-checkbox': findingId,
+            'data-audit-id': auditKey,
+            value: findingId,
+          },
+        });
+        cb.checked = lockedApprovedIds
+          ? lockedApprovedIds.has(findingId)
+          : (savedSet ? savedSet.has(findingId) : true);
+        if (lockedApprovedIds && item.approvalPending) cb.disabled = true;
+        cb.addEventListener('change', () => {
+          const currentChecked = new Set(
+            [...box.querySelectorAll('input[data-audit-finding-checkbox]:checked')].map(el => el.value),
+          );
+          auditSelectedFindings.set(auditKey, currentChecked);
+        });
+        const leapSpan = finding.metricBaseline && finding.expectedLeap
+          ? `（${finding.metricBaseline} → ${finding.expectedLeap}）`
+          : '';
+        labelRow.append(
+          cb,
+          node('span', { text: `存活 · ${finding.title}${leapSpan}（${finding.benefit || '—'}）` }),
+        );
+        box.appendChild(labelRow);
+      });
+      const errNode = node('p', { className: 'status error', attrs: { hidden: '' } });
+      const gate = designGateStates.get(String(item.id)) || null;
+      if (item.approvalReason && !gate) {
+        errNode.textContent = String(item.approvalReason);
+        errNode.hidden = false;
+      }
+      const actions = node('div', { className: 'core-actions' });
+      const approveBtn = node('button', { type: 'button', className: 'core-action primary', attrs: { 'data-source-audit-action': 'approve', 'data-audit-id': item.id }, text: '✓ 批准已勾选项并自动建 DAG' });
+      const dismissBtn = node('button', { type: 'button', className: 'core-action', attrs: { 'data-source-audit-action': 'dismiss', 'data-audit-id': item.id }, text: '暂不改动（仅归档体检报告）' });
+      const decide = async action => {
+        approveBtn.disabled = true; dismissBtn.disabled = true; errNode.hidden = true;
+        auditDecisionFailures.delete(String(item.id));
+        try {
+          const client = getAuditClient();
+          if (!client) throw new Error('体检通道未就绪，请刷新后重试');
+          const checkboxes = [...box.querySelectorAll('input[data-audit-finding-checkbox]')];
+          const selectedFindingIds = action === 'approve' && checkboxes.length
+            ? checkboxes.filter(cb => cb.checked).map(cb => cb.value)
+            : undefined;
+          const res = await client.decide(
+            item.id,
+            action,
+            selectedFindingIds !== undefined ? { selectedFindingIds } : null,
+          );
+          designGateStates.delete(String(item.id));
+          auditSelectedFindings.delete(auditKey);
+          const stillPending = res?.creating || res?.pending || res?.audit?.approvalState === 'pending';
+          if (!stillPending) {
+            decidedAuditIds.add(String(item.id));
+            decidedAuditIds.add(auditCardId);
+            renderCurrent();
+          }
+          await reload();
+          if (stillPending) {
+            errNode.textContent = String(res?.message || res?.audit?.approvalReason || 'DAG 正在后台创建中，请稍后重试确认结果');
             errNode.hidden = false;
             approveBtn.disabled = false; dismissBtn.disabled = false;
           }
-        };
-        approveBtn.addEventListener('click', () => { void decide('approve'); });
-        dismissBtn.addEventListener('click', () => { void decide('dismiss'); });
-        actions.append(approveBtn, dismissBtn);
-        box.append(actions, errNode);
-        if (gate) {
-          const gateBox = node('div', {
-            className: 'source-audit-design-gate',
-            attrs: {
-              'data-design-gate': item.id,
-              'data-design-gate-state': gate.creating ? 'creating' : gate.error ? 'create-failed' : 'gate-blocked',
-            },
-          });
-          gateBox.style.cssText = 'background:#fff7e6;border:1px solid #f0c36d;border-radius:8px;padding:10px 12px;margin-top:10px;color:#222;word-break:break-word;overflow-wrap:anywhere;';
-          const heading = node('strong', { text: '这次优化要改界面，需要先确认设计样稿' });
-          heading.style.cssText = 'color:#8a5a00;display:block;';
-          gateBox.appendChild(heading);
-          const files = gate.handoff?.files || [];
-          if (files.length) {
-            const filesEl = node('p', { attrs: { 'data-design-gate-files': '' }, text: `涉及界面文件：${files.join('、')}` });
-            filesEl.style.cssText = 'font-size:12px;color:#555;margin:6px 0 10px;';
-            gateBox.appendChild(filesEl);
+        } catch (error) {
+          const failure = auditDecisionFailures.get(String(item.id)) || null;
+          auditDecisionFailures.delete(String(item.id));
+          const code = error?.code || failure?.code || '';
+          const handoffRaw = error?.designHandoff || failure?.designHandoff || null;
+          if (action === 'approve' && code === 'DESIGN_BASELINE_MISSING') {
+            designGateStates.set(String(item.id), { handoff: normalizeDesignHandoff(handoffRaw, item), creating: false, error: '' });
+            renderCurrent();
+            return;
           }
-          const gateActions = node('div', { className: 'core-actions' });
-          const createBtn = node('button', {
-            type: 'button',
-            className: 'core-action primary',
-            attrs: { 'data-design-gate-action': 'create', 'data-audit-id': item.id },
-            text: gate.creating ? '正在创建设计会话…' : '创建设计会话',
-          });
-          createBtn.disabled = Boolean(gate.creating);
-          if (gate.creating) createBtn.style.opacity = '0.6';
-          const cancelBtn = node('button', {
-            type: 'button',
-            className: 'core-action',
-            attrs: { 'data-design-gate-action': 'dismiss', 'data-audit-id': item.id },
-            text: '暂不改动',
-          });
-          cancelBtn.disabled = Boolean(gate.creating);
-          createBtn.addEventListener('click', () => {
-            void (async () => {
-              if (gate.creating) return;
-              gate.creating = true;
-              gate.error = '';
-              renderCurrent();
-              try {
-                const sessionWrite = await getCardWrite();
-                if (!sessionWrite || typeof sessionWrite.createSession !== 'function') {
-                  throw new Error('会话通道未就绪，请刷新后重试');
-                }
-                const project = String(gate.handoff?.project || item.project || '').trim();
-                if (!project) throw new Error('未识别体检所属项目，请刷新后重试');
-                const prompt = buildDesignGatePrompt(gate.handoff);
-                const created = await sessionWrite.createSession({ project, kind: 'design', prompt });
-                designGateStates.delete(String(item.id));
-                renderCurrent();
-                const sessionId = String(created?.id || created?.session?.id || '').trim();
-                if (sessionId) {
-                  window.AutoloopPendingSession = sessionId;
-                  window.AutoloopPendingPermission = null;
-                  window.AutoloopNav?.selectTab?.('sessions');
-                  try {
-                    window.dispatchEvent(new CustomEvent('autoloop:open-session', { detail: { sessionId } }));
-                  } catch { /* ignore */ }
-                } else {
-                  window.AutoloopNav?.selectTab?.('sessions');
-                }
-              } catch (error) {
-                gate.creating = false;
-                gate.error = String(error?.message || '请重试');
-                renderCurrent();
-              }
-            })();
-          });
-          cancelBtn.addEventListener('click', () => { void decide('dismiss'); });
-          gateActions.append(createBtn, cancelBtn);
-          gateBox.appendChild(gateActions);
-          if (gate.error) {
-            const gateErr = node('p', { attrs: { 'data-design-gate-error': '' }, text: `设计会话没建成：${gate.error}` });
-            gateErr.style.cssText = 'color:#b00020;font-size:12px;margin-top:6px;';
-            gateBox.appendChild(gateErr);
-          }
-          box.appendChild(gateBox);
+          if (action === 'approve') designGateStates.delete(String(item.id));
+          errNode.textContent = String(error?.message || '提交失败');
+          errNode.hidden = false;
+          approveBtn.disabled = false; dismissBtn.disabled = false;
         }
-        refs.todos.prepend(box);
+      };
+      approveBtn.addEventListener('click', () => { void decide('approve'); });
+      dismissBtn.addEventListener('click', () => { void decide('dismiss'); });
+      actions.append(approveBtn, dismissBtn);
+      box.append(actions, errNode);
+      if (gate) {
+        const gateBox = node('div', {
+          className: 'source-audit-design-gate',
+          attrs: {
+            'data-design-gate': item.id,
+            'data-design-gate-state': gate.creating ? 'creating' : gate.error ? 'create-failed' : 'gate-blocked',
+          },
+        });
+        gateBox.style.cssText = 'background:#fff7e6;border:1px solid #f0c36d;border-radius:8px;padding:10px 12px;margin-top:10px;color:#222;word-break:break-word;overflow-wrap:anywhere;';
+        const heading = node('strong', { text: '这次优化要改界面，需要先确认设计样稿' });
+        heading.style.cssText = 'color:#8a5a00;display:block;';
+        gateBox.appendChild(heading);
+        const files = gate.handoff?.files || [];
+        if (files.length) {
+          const filesEl = node('p', { attrs: { 'data-design-gate-files': '' }, text: `涉及界面文件：${files.join('、')}` });
+          filesEl.style.cssText = 'font-size:12px;color:#555;margin:6px 0 10px;';
+          gateBox.appendChild(filesEl);
+        }
+        const gateActions = node('div', { className: 'core-actions' });
+        const createBtn = node('button', {
+          type: 'button',
+          className: 'core-action primary',
+          attrs: { 'data-design-gate-action': 'create', 'data-audit-id': item.id },
+          text: gate.creating ? '正在创建设计会话…' : '创建设计会话',
+        });
+        createBtn.disabled = Boolean(gate.creating);
+        if (gate.creating) createBtn.style.opacity = '0.6';
+        const cancelBtn = node('button', {
+          type: 'button',
+          className: 'core-action',
+          attrs: { 'data-design-gate-action': 'dismiss', 'data-audit-id': item.id },
+          text: '暂不改动',
+        });
+        cancelBtn.disabled = Boolean(gate.creating);
+        createBtn.addEventListener('click', () => {
+          void (async () => {
+            if (gate.creating) return;
+            gate.creating = true;
+            gate.error = '';
+            renderCurrent();
+            try {
+              const sessionWrite = await getCardWrite();
+              if (!sessionWrite || typeof sessionWrite.createSession !== 'function') {
+                throw new Error('会话通道未就绪，请刷新后重试');
+              }
+              const project = String(gate.handoff?.project || item.project || '').trim();
+              if (!project) throw new Error('未识别体检所属项目，请刷新后重试');
+              const prompt = buildDesignGatePrompt(gate.handoff);
+              const created = await sessionWrite.createSession({ project, kind: 'design', prompt });
+              designGateStates.delete(String(item.id));
+              renderCurrent();
+              const sessionId = String(created?.id || created?.session?.id || '').trim();
+              if (sessionId) {
+                window.AutoloopPendingSession = sessionId;
+                window.AutoloopPendingPermission = null;
+                window.AutoloopNav?.selectTab?.('sessions');
+                try {
+                  window.dispatchEvent(new CustomEvent('autoloop:open-session', { detail: { sessionId } }));
+                } catch { /* ignore */ }
+              } else {
+                window.AutoloopNav?.selectTab?.('sessions');
+              }
+            } catch (error) {
+              gate.creating = false;
+              gate.error = String(error?.message || '请重试');
+              renderCurrent();
+            }
+          })();
+        });
+        cancelBtn.addEventListener('click', () => { void decide('dismiss'); });
+        gateActions.append(createBtn, cancelBtn);
+        gateBox.appendChild(gateActions);
+        if (gate.error) {
+          const gateErr = node('p', { attrs: { 'data-design-gate-error': '' }, text: `设计会话没建成：${gate.error}` });
+          gateErr.style.cssText = 'color:#b00020;font-size:12px;margin-top:6px;';
+          gateBox.appendChild(gateErr);
+        }
+        box.appendChild(gateBox);
+      }
+      desired.push(box);
+    }
+
+    const incomingItems = page?.items && !page.items.empty ? (page.items.items || []) : [];
+    const seenTodoIds = new Set();
+    for (const item of incomingItems) {
+      const id = String(item.id ?? '');
+      seenTodoIds.add(id);
+      const prev = existingTodos.get(id);
+      if (prev && !hiddenIds.has(id) && hasCardLiveInteraction(prev)) {
+        pinned.add(prev);
+        desired.push(prev);
+      } else {
+        desired.push(buildTodoCardNode(item));
       }
     }
+    // 另一端已结案但本机正在打字/组词/语音口述中：原地保留至失焦或点击提交走 409 幂等收口，绝不中途抽走节点。
+    for (const id of existingTodoOrder) {
+      if (seenTodoIds.has(id) || hiddenIds.has(id)) continue;
+      const prev = existingTodos.get(id);
+      if (prev && hasCardLiveInteraction(prev)) {
+        pinned.add(prev);
+        desired.push(prev);
+      }
+    }
+
+    if (!desired.length) {
+      refs.todos.replaceChildren(node('p', { className: 'hint', text: page?.items?.reason || '暂无数据' }));
+      return;
+    }
+    reconcileKeyedChildren(refs.todos, desired, pinned);
   }
 
   function renderAuthorize(page) {
@@ -1262,7 +1710,7 @@ export function mount(ctx) {
       const model = await modelPromise;
       if (!model) return;
       coreModel = model;
-      if (!write) write = model.createCoreWrite(ctx.client);
+      if (!write) write = model.createCoreWrite(ctx.client, { fetchImpl: writeFetchImpl });
       const core = model.createMobileCore({ api: key => ctx.client.api(key) });
       const { snapshot } = await core.load();
       // 归档详情单独读取（snapshot 装配不含 archive）；失败只标记缺失，不影响其他页面。

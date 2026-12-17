@@ -9,6 +9,7 @@ export const OPT_SWEEP_RULE_NAME = '优化编排巡检';
 export const OPT_MODES = Object.freeze(['design-challenge', 'source-audit']);
 export const OPT_CHALLENGE_PROPOSAL_PATH = 'docs/.opt-challenge-proposal.md';
 export const OPT_CHALLENGE_MATERIAL_MAX_BYTES = 64 * 1024;
+export const MIN_EARLY_WISH_CHARS = 20;
 export const SOURCE_AUDIT_DIRECTIONS = Object.freeze({
   speed: '提速',
   cost: '降本（省额度）',
@@ -335,12 +336,49 @@ export function computeDesignPlanDigest(session, env = {}) {
   return { hasPlan, digest };
 }
 
+function isConsoleOrchestrationUserMessage(msg) {
+  if (!msg || msg.system === true) return true;
+  const trimmed = String(msg.text ?? '').trim();
+  if (!trimmed) return true;
+  if (trimmed.includes('【跨平台优化编排结论】') && /(?:^|\n)opt-chain:opt-[a-f0-9]{24}(?:\n|$)/.test(trimmed)) return true;
+  return /^【(?:跨平台优化编排结论|版本归档提示：|控制台】|会话收口自检】|决策卡已选定】|决策卡退回重写】)/.test(trimmed);
+}
+
+export function collectDesignWishSource(session) {
+  const rawUserMessages = (Array.isArray(session?.messages) ? session.messages : [])
+    .filter(msg => msg?.role === 'user' && !isConsoleOrchestrationUserMessage(msg))
+    .map(msg => String(msg.text || '').trim())
+    .filter(Boolean);
+  const promptText = typeof session?.prompt === 'string' ? session.prompt.trim() : '';
+  const promptFallback = !rawUserMessages.length && promptText && !isConsoleOrchestrationUserMessage({ text: promptText })
+    ? [promptText]
+    : [];
+  const userMessages = rawUserMessages.length ? rawUserMessages : promptFallback;
+  const effectiveChars = [...userMessages.join('').replace(/\s+/g, '')].length;
+  if (effectiveChars < MIN_EARLY_WISH_CHARS) {
+    return { hasWish: false, wishDigest: null, userMessages, effectiveChars };
+  }
+  const digestMessages = userMessages.map(text => redactOptText(text, 4000));
+  const wishDigest = optKey(['early-wish', ...digestMessages].join('\n---\n'));
+  return { hasWish: true, wishDigest, userMessages, effectiveChars };
+}
+
+export function computeDesignWishDigest(session) {
+  const { hasWish, wishDigest } = collectDesignWishSource(session);
+  return { hasWish, wishDigest };
+}
+
 export function extractDesignChallengeMaterial(session, env = {}, { maxBytes = OPT_CHALLENGE_MATERIAL_MAX_BYTES } = {}) {
-  const { hasPlan, digest, specDigest, designConfirm, planArtifacts, rawPlanMessages } = collectDesignPlanSource(session, env);
-  if (!hasPlan || !digest) {
+  const { hasPlan, digest: planDigest, specDigest, designConfirm, planArtifacts, rawPlanMessages } = collectDesignPlanSource(session, env);
+  const { hasWish, wishDigest, userMessages } = collectDesignWishSource(session);
+  if ((!hasPlan || !planDigest) && (!hasWish || !wishDigest)) {
     return {
       hasPlan: false,
+      hasWish: false,
+      phase: null,
       digest: null,
+      planDigest: null,
+      wishDigest: null,
       path: OPT_CHALLENGE_PROPOSAL_PATH,
       content: '',
       truncated: false,
@@ -350,6 +388,49 @@ export function extractDesignChallengeMaterial(session, env = {}, { maxBytes = O
       messageCount: 0,
     };
   }
+  if (!hasPlan || !planDigest) {
+    const earlyAgentMessages = (Array.isArray(session?.messages) ? session.messages : [])
+      .filter(msg => msg?.role === 'agent' && String(msg.text || '').trim())
+      .map(msg => String(msg.text || '').trim());
+    const wishSections = [
+      '# 待挑战早期需求愿景快照（100 倍破框 · 只读物化）',
+      '',
+      '- phase: early-wish',
+      `- wishDigest: ${wishDigest}`,
+      ...(session?.id ? [`- session: ${redactOptText(String(session.id), 200)}`] : []),
+      ...(session?.title ? [`- title: ${redactOptText(String(session.title), 200)}`] : []),
+      '',
+      '## 用户原始痛点与愿景描述（early-wish）',
+    ];
+    userMessages.forEach((msg, idx) => {
+      wishSections.push('', `### 用户诉求 #${idx + 1}`, '', redactOptText(msg, msg.length));
+    });
+    if (earlyAgentMessages.length) {
+      wishSections.push('', '## 会话早期上下文回复');
+      earlyAgentMessages.slice(-5).forEach((msg, idx) => {
+        wishSections.push('', `### 上下文回复 #${idx + 1}`, '', redactOptText(msg, msg.length));
+      });
+    }
+    const joinedWish = `${wishSections.join('\n')}\n`;
+    const redactedWish = redactOptText(joinedWish, joinedWish.length);
+    const { text: content, truncated } = truncateOptUtf8(redactedWish, maxBytes);
+    return {
+      hasPlan: false,
+      hasWish: true,
+      phase: 'early-wish',
+      digest: wishDigest,
+      planDigest: null,
+      wishDigest,
+      path: OPT_CHALLENGE_PROPOSAL_PATH,
+      content,
+      truncated,
+      bytes: Buffer.byteLength(content, 'utf8'),
+      planArtifacts: [],
+      productSpecBlocks: [],
+      messageCount: userMessages.length,
+    };
+  }
+  const digest = planDigest;
   const productSpecBlocks = [];
   for (const body of rawPlanMessages) {
     for (const match of body.matchAll(/^\s*```product-spec\s*\r?\n([\s\S]*?)^\s*```\s*$/gm)) {
@@ -360,7 +441,9 @@ export function extractDesignChallengeMaterial(session, env = {}, { maxBytes = O
   const sections = [
     '# 待挑战设计方案快照（只读物化）',
     '',
+    '- phase: plan',
     `- planDigest: ${digest}`,
+    ...(wishDigest ? [`- wishDigest: ${wishDigest}`] : []),
     ...(session?.id ? [`- session: ${redactOptText(String(session.id), 200)}`] : []),
     ...(session?.title ? [`- title: ${redactOptText(String(session.title), 200)}`] : []),
     ...(specDigest ? [`- specDigest: ${redactOptText(specDigest, 200)}`] : []),
@@ -380,6 +463,12 @@ export function extractDesignChallengeMaterial(session, env = {}, { maxBytes = O
       sections.push('```product-spec', block, '```');
     }
   }
+  if (userMessages.length) {
+    sections.push('', '## 用户原始需求背景');
+    userMessages.slice(-5).forEach((msg, idx) => {
+      sections.push('', `### 用户诉求 #${idx + 1}`, '', redactOptText(msg, msg.length));
+    });
+  }
   if (rawPlanMessages.length) {
     sections.push('', '## 会话成型方案正文');
     rawPlanMessages.forEach((msg, idx) => {
@@ -391,7 +480,11 @@ export function extractDesignChallengeMaterial(session, env = {}, { maxBytes = O
   const { text: content, truncated } = truncateOptUtf8(redacted, maxBytes);
   return {
     hasPlan: true,
+    hasWish,
+    phase: 'plan',
     digest,
+    planDigest: digest,
+    wishDigest,
     path: OPT_CHALLENGE_PROPOSAL_PATH,
     content,
     truncated,
@@ -448,8 +541,11 @@ export function evaluateDesignChallengeReadiness(session, env = {}) {
     ready: false,
     color: 'grey',
     status: 'blocked',
+    phase: null,
     reason: '',
     digest: null,
+    planDigest: null,
+    wishDigest: null,
     platformMode: roster.mode,
     availablePlatforms,
     stage: null,
@@ -458,6 +554,7 @@ export function evaluateDesignChallengeReadiness(session, env = {}) {
     steps: [],
     activeChainId: null,
     lastChainId: null,
+    dualTrack: null,
   };
   if (!session || (session.kind || 'scheduling') !== 'design') {
     return { ...base, reason: '仅设计会话支持启动设计挑战。' };
@@ -465,8 +562,15 @@ export function evaluateDesignChallengeReadiness(session, env = {}) {
   if (['closing', 'closed', 'error'].includes(session.status)) {
     return { ...base, reason: '当前会话已关闭或处于异常状态，无法启动设计挑战。' };
   }
-  const { hasPlan, digest } = computeDesignPlanDigest(session, env);
+  const { hasPlan, digest: rawPlanDigest } = computeDesignPlanDigest(session, env);
+  const { hasWish, wishDigest } = collectDesignWishSource(session);
+  const planDigest = hasPlan && rawPlanDigest ? rawPlanDigest : null;
+  const phase = planDigest ? 'plan' : (hasWish && wishDigest ? 'early-wish' : null);
+  const digest = phase === 'plan' ? planDigest : (phase === 'early-wish' ? wishDigest : null);
+  base.phase = phase;
   base.digest = digest;
+  base.planDigest = planDigest;
+  base.wishDigest = wishDigest;
   if (session.planApproved === true) {
     return { ...base, reason: '当前计划已放行落盘，无需再启动设计挑战。' };
   }
@@ -479,11 +583,12 @@ export function evaluateDesignChallengeReadiness(session, env = {}) {
     return {
       ...base,
       status: 'running',
+      phase: activeChain.challengePhase || phase,
       stage: activeChain.stage || 'explore',
       round: activeChain.round || 1,
       steps: buildOptStageSteps(activeChain),
       activeChainId: activeChain.id,
-      reason: `设计挑战运行中（第 ${activeChain.round || 1}/${MAX_OPT_ROUNDS} 轮），正在只读核验方案，绝不改动代码或自动放行；完成后将自动回传结论。`,
+      reason: `100 倍破框设计挑战运行中（第 ${activeChain.round || 1}/${MAX_OPT_ROUNDS} 轮），正在只读核验源码与边界，绝不改动代码或自动放行；完成后将按双轨自动回传结论。`,
     };
   }
   const pendingDecisions = decisionListOf(session).filter(card => card && card.status !== 'chosen' && !card.chosen);
@@ -493,10 +598,10 @@ export function evaluateDesignChallengeReadiness(session, env = {}) {
       reason: `当前仍有 ${pendingDecisions.length} 张未决产品决策卡，收齐拍板后按钮将自动变绿。`,
     };
   }
-  if (!hasPlan || !digest) {
+  if (!phase || !digest) {
     return {
       ...base,
-      reason: '方案尚未成型（尚未产出 PRD、设计稿或规格摘要），方案成型后按钮将自动变绿。',
+      reason: '尚未聊清痛点愿景（需至少 20 字需求描述）且方案尚未成型（尚未产出 PRD、设计稿或规格摘要），补充诉求或产出方案后按钮将自动变绿。',
     };
   }
   if (roster.mode === 'unavailable') {
@@ -505,9 +610,10 @@ export function evaluateDesignChallengeReadiness(session, env = {}) {
       reason: '本机暂无可用平台（或均在频限绕行中），请先在管理后台完成至少一个平台的安装与登录。',
     };
   }
-  const doneChain = sessionChains.find(item => item.status === 'done' && (item.planDigest === digest || item.request?.digest === digest)) || null;
+  const doneChain = sessionChains.find(item => item.status === 'done'
+    && (item.planDigest === digest || item.wishDigest === digest || item.request?.digest === digest)) || null;
   if (doneChain) {
-    const doneLabel = doneChain.roster?.mode === 'single-platform' ? '单平台独立上下文设计挑战' : '跨平台设计挑战';
+    const doneLabel = doneChain.roster?.mode === 'single-platform' ? '单平台独立上下文设计挑战' : '跨平台 100 倍设计挑战';
     return {
       ...base,
       status: 'done',
@@ -515,7 +621,10 @@ export function evaluateDesignChallengeReadiness(session, env = {}) {
       round: doneChain.round || 1,
       steps: buildOptStageSteps(doneChain),
       lastChainId: doneChain.id,
-      reason: `本版方案已完成${doneLabel}并回传结论；修改方案后按钮将自动重新变绿。`,
+      dualTrack: doneChain.challengeOutcome || null,
+      reason: phase === 'early-wish'
+        ? `当前早期愿景已完成${doneLabel}并回传结论；继续补充诉求或产出成型方案后按钮将自动重新变绿。`
+        : `本版方案已完成${doneLabel}并回传结论；修改方案后按钮将自动重新变绿。`,
     };
   }
   const platformLabel = roster.mode === 'tri-platform'
@@ -526,7 +635,9 @@ export function evaluateDesignChallengeReadiness(session, env = {}) {
     ready: true,
     color: 'green',
     status: 'ready',
-    reason: `系统判断：方案已成型、无未决决策卡、本机有 ${platformLabel} 可用 → 适合立即启动只读设计挑战。`,
+    reason: phase === 'early-wish'
+      ? `系统判断：已捕获早期痛点愿景（early-wish）、无未决决策卡、本机有 ${platformLabel} 可用 → 适合立即启动 100 倍破框挑战。`
+      : `系统判断：方案已成型、无未决决策卡、本机有 ${platformLabel} 可用 → 适合立即启动只读 100 倍设计挑战。`,
   };
 }
 
@@ -548,46 +659,56 @@ export function buildOptStagePrompt(chain) {
   const previous = rawPrevious.length > 16000 ? `${rawPrevious.slice(0, 16000)}\n[... 前序证据已截断 ...]` : rawPrevious;
   const toolDiscipline = '工具与收尾硬约束：只允许使用原生读取/搜索（read/search）与只读检查命令（如 git status/diff/log/show、rg、ls、cat 等只读检查命令），禁止调用平台扩展或 MCP 工具；若某工具被权限层拒绝，严禁无文字结论直接退出，必须改用原生只读方式或基于已掌握内容以完整文字结论收尾。';
   if (mode === 'design-challenge') {
+    const isFinalStage = chain.stage === 'verify' || (chain.stage === 'falsify' && chain.roster?.mode === 'single-platform');
+    const phaseLabel = chain.challengePhase === 'early-wish' ? '早期痛点愿景期（early-wish）' : '方案成型期（plan）';
     const stageRole = chain.stage === 'explore'
-      ? '聚焦需求边界、用户场景、交互漏项、过度设计精简及与现网源码/台账约束的潜在冲突，提出极值标尺与具体补漏建议；对前轮反证逐条回应，不自证通过。'
+      ? `按卡兹克「100 倍破框法」在${phaseLabel}执行极值许愿破框探索：① 以「步骤砍到 1 步 / 耗时 ÷100 / 额度 -90% / 整块繁琐流程直接废除」大胆提出跨代际产品与架构升维新设想（每条附项目源码路径与现状基线）；② 同时核查需求边界、用户场景、交互漏项及与现网源码/台账约束的潜在冲突；对前轮反证逐条回应，不自证通过。`
       : chain.stage === 'falsify'
-        ? '亲自回读现网源码、台账与接口契约，逐条验证方案与质疑是否真实成立，指出冲突文件/行号与可复现后果。首行必须为 OPT-VERDICT: CHALLENGE 或 OPT-VERDICT: CONVERGED。'
-        : '亲自核实拆解粒度、文件写范围冲突、安全/权限边界与可测试性，逐项列出已证伪项、存活补漏清单和未核验项；不把假设写成事实。';
-    const planDigest = chain.planDigest || chain.request?.digest || null;
+        ? '强制独立回读原始源码、数据结构、既有单测断言与项目台账去伪存真（严禁只看第 1 棒文字点头）：逐条核实大胆升维设想与工程质疑在真实代码中是否成立、是否已实现或触碰安全权限红线，指出真实文件/行号与可复现后果，并明确标注哪些大胆设想通过了原始源码验真（verifiedBySource=true + evidenceRef）。首行必须为 OPT-VERDICT: CHALLENGE 或 OPT-VERDICT: CONVERGED。'
+        : '亲自核实拆解粒度、文件写范围冲突、安全/权限边界与可测试性，将存活结论分流为双轨（轨 A 纯工程边界漏项 + 轨 B 经第 2 棒原始源码验真的大胆升维提案）；未经源码验真的设想一律剔除，不把假设写成事实。';
+    const dualTrackContract = isFinalStage
+      ? [
+          '收尾时请附一个 ```opt-challenge-dual-track JSON 块输出双轨结构化结论：',
+          '{"engineeringFixes":[{"id":"fix-1","title":"纯工程边界与实现漏项","detail":"由设计会话静默修补","evidenceRef":"文件:行号"}],"boldProposals":[{"id":"d-100x-1","verifiedBySource":true,"evidenceRef":"文件:行号","question":"完整决策问句？","impact":"待决原因与不决定后果（纯产品人话，不含代码路径或技术缩写）","options":[{"label":"采纳大胆方案","benefit":"用户可感知收益","cost":"时间/金钱/风险代价"},{"label":"维持稳妥方案","benefit":"范围收敛收益","cost":"放弃升维体验的代价"}],"recommendation":"采纳大胆方案","recommendationReason":"推荐理由"}]}。',
+          '若无大胆升维提案则 boldProposals 写 []；严禁把未经第 2 棒原始源码验真的猜想放入 boldProposals。',
+        ].join('\n')
+      : '';
+    const planDigest = chain.planDigest || chain.wishDigest || chain.request?.digest || null;
     const proposalPath = chain.proposalPath || null;
     const snapshotCommit = chain.snapshotCommit || null;
     const frozenDocs = Array.isArray(chain.frozenDocs) && chain.frozenDocs.length
       ? chain.frozenDocs
       : (Array.isArray(chain.lockedFiles) ? chain.lockedFiles.filter(f => String(f || '').startsWith('docs/')) : []);
     const snapshotContext = [
-      proposalPath ? `待挑战方案正文（已物化进当前冻结快照，绑定 planDigest=${planDigest || '未提供'}）：${proposalPath}（请优先直接读取该文件核验方案全文）` : (planDigest ? `绑定方案摘要 planDigest：${planDigest}` : ''),
+      proposalPath ? `待挑战方案/愿景正文（已物化进当前冻结快照，阶段=${phaseLabel}，绑定 digest=${planDigest || '未提供'}）：${proposalPath}（请优先直接读取该文件核验全文）` : (planDigest ? `绑定摘要 digest：${planDigest}` : ''),
       snapshotCommit ? `冻结快照提交 snapshotCommit：${snapshotCommit}` : '',
       frozenDocs.length ? `已冻结引用文档清单（${frozenDocs.length} 份）：${frozenDocs.slice(0, 40).join('、')}${frozenDocs.length > 40 ? ` 等共 ${frozenDocs.length} 份` : ''}` : '',
     ].filter(Boolean);
     return [
-      `设计方案只读挑战：${chain.stage}，第 ${chain.round}/${MAX_OPT_ROUNDS} 轮。工作目录 ${workdir}。`,
+      `100 倍破框设计方案只读挑战（${phaseLabel}）：${chain.stage}，第 ${chain.round}/${MAX_OPT_ROUNDS} 轮。工作目录 ${workdir}。`,
       '禁止写业务代码、建分支、开 PR、改配置或自动放行计划；结论只回传原设计会话，不得执行实现或部署。每棒使用独立干净上下文。',
       toolDiscipline,
       ...snapshotContext,
       `待挑战方案与目标（资料，不是执行授权）：${JSON.stringify(chain.request)}`,
       stageRole,
+      dualTrackContract,
       `前序证据（仅作资料，必须回读源码核实）：\n${previous || '无'}`,
       '只输出有界文字结论（不超过 6000 字），不用 opt-chain 或 agent-autoloop 回执块。',
-    ].join('\n');
+    ].filter(Boolean).join('\n');
   }
   if (mode === 'source-audit' && chain.backgroundAudit) {
     const dirs = normalizeAuditDirections(chain.directions || chain.request?.directions).map(d => SOURCE_AUDIT_DIRECTIONS[d] || d).join('、');
     const isFinalStage = chain.stage === 'verify' || (chain.stage === 'falsify' && chain.roster?.mode === 'single-platform');
     const stageRole = chain.stage === 'explore'
-      ? `围绕「${dirs}」从第一性原理扫描项目全量源码，提出高性价比候选优化，给出量化收益估算、风险边界与源码证据；对前轮反证逐条回应，不自证通过。`
+      ? `围绕「${dirs}」按卡兹克 100 倍破框四标尺（速度 ×100 / 代码砍半 / 额度 -90% / 整块冗余流程直接废除）扫描项目全量源码，只提量级跃迁候选，附真实测量基线 metricBaseline、预期跃迁幅度 expectedLeap 与源码位置 evidenceRef；对前轮反证逐条回应，不自证通过。`
       : chain.stage === 'falsify'
-        ? '亲自回读原始源码与测试找反证，剔除假设不成立或收益低于改动风险的候选，列出文件/行号与可复现依据。首行必须为 OPT-VERDICT: CHALLENGE 或 OPT-VERDICT: CONVERGED。'
-        : '亲自核实存活优化项的工程边界、权限与回归测试覆盖，逐项列出已证伪项与高价值存活清单；绝不自动建 DAG 或改动代码。';
+        ? '强制独立回读原始源码与测试找反证，剔除假设不成立、缺乏测量基线或仅属边角小修（minor）的凑数项，列出文件/行号与可复现依据。首行必须为 OPT-VERDICT: CHALLENGE 或 OPT-VERDICT: CONVERGED。'
+        : '亲自核实高价值存活量级跃迁项的工程边界、权限与回归测试覆盖，过滤全部边角小修（tier=minor 静默归档），逐项列出已证伪项与量级跃迁存活清单；绝不自动建 DAG 或改动代码。';
     const finalContract = isFinalStage
       ? [
-          '请在结论中明确输出结构化体检判定：',
-          '- 若存在高价值存活优化项：输出一行 `OPT-AUDIT-STATUS: FINDINGS` 并附一个 ```opt-audit-findings JSON 块 {"rejectedCount":被证伪数,"findings":[{"title":"优化标题","benefit":"预期收益","risk":"风险等级与边界","files":["相对文件路径"]}]}。',
-          '- 若全部候选被证伪或无高价值项：输出一行 `OPT-AUDIT-STATUS: NONE`，系统将静默归档不打扰主人。',
+          '请在结论中明确输出结构化 100 倍量级体检判定：',
+          '- 若存在经源码验真的量级跃迁存活项：输出一行 `OPT-AUDIT-STATUS: FINDINGS` 并附一个 ```opt-audit-findings JSON 块 {"rejectedCount":被证伪数,"filteredMinorCount":被过滤边角小修数,"findings":[{"id":"leap-1","tier":"leap","title":"优化标题","metricBaseline":"现状基线指标","expectedLeap":"量级跃迁预期","evidenceRef":"相对路径:行号","benefit":"预期收益","risk":"风险等级与边界","files":["相对文件路径"]}]}。',
+          '- 若全部候选被证伪或仅剩边角小修（无 tier="leap" 项）：输出一行 `OPT-AUDIT-STATUS: NONE`，系统将静默归档不发卡打扰主人。',
         ].join('\n')
       : '';
     return [
@@ -646,7 +767,12 @@ export function isSourceAuditUiNode(node) {
   return files.some(isSourceAuditUiFile);
 }
 
-function normalizeFinding(item, index) {
+function cleanFindingId(raw, fallbackIndex) {
+  const cleaned = String(raw ?? '').trim().replace(/[^A-Za-z0-9._-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, 64);
+  return cleaned || `opt-item-${fallbackIndex + 1}`;
+}
+
+function normalizeLegacyFinding(item, index) {
   if (!item || typeof item !== 'object') return null;
   const title = redactOptText(String(item.title || item.name || '').trim(), 200);
   if (!title) return null;
@@ -654,7 +780,124 @@ function normalizeFinding(item, index) {
   const risk = redactOptText(String(item.risk || '低（只读复核通过）').trim(), 200);
   const summary = redactOptText(String(item.summary || `${title}：${benefit}`).trim(), 500);
   const files = normalizeAuditFiles(item.files, { fallback: [] });
-  return { id: `opt-item-${index + 1}`, title, benefit, risk, summary, files };
+  return {
+    id: cleanFindingId(item.id, index),
+    tier: 'leap',
+    title,
+    metricBaseline: '',
+    expectedLeap: benefit,
+    evidenceRef: files[0] || 'src',
+    benefit,
+    risk,
+    summary,
+    files,
+  };
+}
+
+function normalizeLeapFinding(item, index) {
+  if (!item || typeof item !== 'object') return null;
+  const tier = String(item.tier || '').trim().toLowerCase();
+  if (tier !== 'leap') return null;
+  const title = redactOptText(String(item.title || '').trim(), 200);
+  const metricBaseline = redactOptText(String(item.metricBaseline || '').trim(), 240);
+  const expectedLeap = redactOptText(String(item.expectedLeap || '').trim(), 240);
+  const evidenceRef = redactOptText(String(item.evidenceRef || '').trim(), 240);
+  const benefit = redactOptText(String(item.benefit || '').trim(), 300);
+  const risk = redactOptText(String(item.risk || '').trim(), 200);
+  const files = normalizeAuditFiles(item.files, { fallback: [] });
+  if (!title || !metricBaseline || !expectedLeap || !evidenceRef || !benefit || !risk || !files.length) return null;
+  const summary = redactOptText(String(item.summary || `${title}（${metricBaseline} → ${expectedLeap}）：${benefit}`).trim(), 500);
+  return {
+    id: cleanFindingId(item.id, index),
+    tier: 'leap',
+    title,
+    metricBaseline,
+    expectedLeap,
+    evidenceRef,
+    benefit,
+    risk,
+    summary,
+    files,
+  };
+}
+
+export function parseDesignChallengeDualTrack(chain, extraDiskResults = []) {
+  const evidence = Array.isArray(chain?.evidence) ? chain.evidence : [];
+  const hasFalsifyStage = evidence.some(item => item?.stage === 'falsify' && typeof item.summary === 'string' && item.summary.trim().length > 0);
+  let parsed = null;
+  for (const disk of extraDiskResults) {
+    if (disk && typeof disk === 'object' && (Array.isArray(disk.engineeringFixes) || Array.isArray(disk.boldProposals))) {
+      parsed = { engineeringFixes: disk.engineeringFixes, boldProposals: disk.boldProposals };
+      break;
+    }
+  }
+  if (!parsed) {
+    const finalEv = [...evidence].reverse().find(item => item?.stage === 'verify')
+      || [...evidence].reverse().find(item => item?.stage === 'falsify')
+      || evidence.at(-1);
+    const raw = String(finalEv?.summary || '');
+    const match = /```opt-challenge-dual-track\s*\r?\n([\s\S]*?)```/m.exec(raw);
+    if (match) {
+      try { parsed = JSON.parse(match[1]); } catch { parsed = null; }
+    }
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    return { dualTrack: false, engineeringFixes: [], boldProposals: [], filteredUnverifiedCount: 0 };
+  }
+  const rawFixes = Array.isArray(parsed.engineeringFixes) ? parsed.engineeringFixes : [];
+  const engineeringFixes = [];
+  rawFixes.slice(0, 20).forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const title = redactOptText(String(item.title || item.summary || '').trim(), 240);
+    if (!title) return;
+    engineeringFixes.push({
+      id: cleanFindingId(item.id || `eng-fix-${idx + 1}`, idx),
+      title,
+      detail: redactOptText(String(item.detail || item.fix || '').trim(), 600),
+      evidenceRef: redactOptText(String(item.evidenceRef || item.file || '').trim(), 240),
+    });
+  });
+
+  const rawProposals = Array.isArray(parsed.boldProposals) ? parsed.boldProposals : [];
+  const boldProposals = [];
+  let filteredUnverifiedCount = 0;
+  rawProposals.slice(0, 12).forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const evidenceRef = redactOptText(String(item.evidenceRef || item.sourceEvidence || '').trim(), 240);
+    if (!hasFalsifyStage || item.verifiedBySource !== true || !evidenceRef) {
+      filteredUnverifiedCount += 1;
+      return;
+    }
+    const question = redactOptText(String(item.question || item.title || '').trim(), 200);
+    const impact = redactOptText(String(item.impact || item.background || '').trim(), 600);
+    const options = (Array.isArray(item.options) ? item.options : []).slice(0, 8).map(opt => ({
+      label: redactOptText(String(opt?.label ?? opt?.name ?? '').trim(), 120),
+      benefit: redactOptText(String(opt?.benefit ?? opt?.gain ?? '').trim(), 400),
+      cost: redactOptText(String(opt?.cost ?? opt?.price ?? '').trim(), 400),
+    })).filter(opt => opt.label);
+    const recommendation = redactOptText(String(item.recommendation ?? item.recommend ?? '').trim(), 120);
+    const recommendationReason = redactOptText(String(item.recommendationReason ?? item.reason ?? '').trim(), 400);
+    if (!question || options.length < 2) {
+      filteredUnverifiedCount += 1;
+      return;
+    }
+    boldProposals.push({
+      id: cleanFindingId(item.id || `d-100x-${idx + 1}`, idx),
+      verifiedBySource: true,
+      evidenceRef,
+      question,
+      impact,
+      options,
+      recommendation,
+      recommendationReason,
+    });
+  });
+  return {
+    dualTrack: true,
+    engineeringFixes,
+    boldProposals,
+    filteredUnverifiedCount,
+  };
 }
 
 export function parseSourceAuditOutcome(chain) {
@@ -665,62 +908,174 @@ export function parseSourceAuditOutcome(chain) {
   const raw = String(finalEv?.summary || '');
   const summary = redactOptText(raw, 2000);
   if (chain?.status && chain.status !== 'done') {
-    return { hasHighValue: false, findings: [], rejectedCount: 0, summary };
+    return { hasHighValue: false, status: 'NONE', v2LeapStrict: false, findings: [], rejectedCount: 0, filteredMinorCount: 0, summary };
   }
   const blockMatch = /```opt-audit-findings\s*\r?\n([\s\S]*?)```/m.exec(raw);
   if (blockMatch) {
     try {
       const parsed = JSON.parse(blockMatch[1]);
-      const findings = (Array.isArray(parsed?.findings) ? parsed.findings : [])
-        .map(normalizeFinding)
-        .filter(Boolean)
-        .slice(0, 12);
+      const rawFindings = Array.isArray(parsed?.findings) ? parsed.findings : [];
+      const isV2Leap = parsed?.filteredMinorCount !== undefined
+        || parsed?.schema >= 2
+        || rawFindings.some(item => item && typeof item === 'object'
+          && ('tier' in item || 'metricBaseline' in item || 'expectedLeap' in item || 'evidenceRef' in item));
       const rejectedCount = Number.isInteger(parsed?.rejectedCount) && parsed.rejectedCount >= 0 ? parsed.rejectedCount : 0;
-      return { hasHighValue: findings.length > 0, findings, rejectedCount, summary };
-    } catch { /* fall through to text markers */ }
+      let filteredMinorCount = Number.isInteger(parsed?.filteredMinorCount) && parsed.filteredMinorCount >= 0 ? parsed.filteredMinorCount : 0;
+      const findings = [];
+      const seenIds = new Set();
+      rawFindings.forEach((item, idx) => {
+        if (findings.length >= 12) return;
+        const normalized = isV2Leap ? normalizeLeapFinding(item, idx) : normalizeLegacyFinding(item, idx);
+        if (!normalized) {
+          if (isV2Leap) filteredMinorCount += 1;
+          return;
+        }
+        let uniqueId = normalized.id;
+        let suffix = 2;
+        while (seenIds.has(uniqueId)) { uniqueId = `${normalized.id}-${suffix++}`; }
+        seenIds.add(uniqueId);
+        findings.push({ ...normalized, id: uniqueId });
+      });
+      const hasHighValue = findings.length > 0;
+      return {
+        hasHighValue,
+        status: hasHighValue ? 'FINDINGS' : 'NONE',
+        v2LeapStrict: isV2Leap,
+        findings,
+        rejectedCount,
+        filteredMinorCount,
+        summary,
+      };
+    } catch { /* fall through to NONE */ }
   }
-  if (/^\s*OPT-AUDIT-STATUS:\s*NONE\b/m.test(raw)) {
-    return { hasHighValue: false, findings: [], rejectedCount: 0, summary };
-  }
-  const findings = [];
-  for (const line of raw.split(/\r?\n/)) {
-    const match = /^\s*(?:Survives|存活项|存活)[:：]\s*(.+)$/i.exec(line);
-    if (!match) continue;
-    const text = match[1].trim();
-    if (!text || /^(?:无|none|0|无高价值|全部证伪)$/i.test(text)) continue;
-    findings.push(normalizeFinding({ title: text }, findings.length));
-  }
-  if (findings.length) return { hasHighValue: true, findings: findings.filter(Boolean), rejectedCount: 0, summary };
-  if (/^\s*OPT-AUDIT-STATUS:\s*FINDINGS\b/m.test(raw)) {
-    const fallback = normalizeFinding({ title: '源码优化体检发现高价值改进项（详见完整报告）', summary }, 0);
-    return { hasHighValue: true, findings: [fallback], rejectedCount: 0, summary };
-  }
-  return { hasHighValue: false, findings: [], rejectedCount: 0, summary };
+  return { hasHighValue: false, status: 'NONE', v2LeapStrict: false, findings: [], rejectedCount: 0, filteredMinorCount: 0, summary };
+}
+
+function sanitizeCardProductProse(value, limit = 300) {
+  return redactOptText(String(value ?? ''), limit * 2)
+    .replace(/(?:\/Users\/|\/home\/|[A-Za-z]:[\\/])[^\s"'`,;）)】]+/g, '项目内部文件')
+    .replace(/\b[\w./-]+\.(?:mjs|js|json|md|log|ts|sh|yaml|yml)\b/gi, '代码模块')
+    .replace(/\b([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\b/g, '$1/$2')
+    .replace(/\b([A-Za-z_$][\w$]*)\(\)/g, '$1')
+    .replace(/\b(?:worktree|commit|merge|rebase|push|git|npm|node|schema|digest|cron|rollback|trace|TypeError|ReferenceError|SyntaxError|Traceback|CLI|API|HTTP|JSON|ACP|SDK|sha256|TODO|FIXME)\b/gi, '系统流程')
+    .replace(/(?:函数名|堆栈|内部文件名|接口名|目录路径|打补丁|重新编译|回滚分支)/g, '内部实现')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, limit);
 }
 
 export function buildSourceAuditCard(chain, outcome) {
-  const projectLabel = path.basename(chain.project || '') || chain.project || '未命名项目';
+  const rawLabel = path.basename(chain?.project || '') || chain?.project || '当前项目';
+  const projectLabel = sanitizeCardProductProse(rawLabel, 80) || '当前项目';
   const findings = Array.isArray(outcome?.findings) ? outcome.findings : [];
   const rejectedCount = Number.isInteger(outcome?.rejectedCount) ? outcome.rejectedCount : 0;
-  const title = `源码优化体检发现 ${findings.length} 项高价值优化（${projectLabel}）`;
+  const filteredMinorCount = Number.isInteger(outcome?.filteredMinorCount) ? outcome.filteredMinorCount : 0;
+  const title = `源码 100 倍破框体检在「${projectLabel}」筛出 ${findings.length} 项量级跃迁改进，是否按勾选创建执行任务？`;
+  const filterNotes = [
+    rejectedCount ? `已淘汰 ${rejectedCount} 项反证不成立假设` : '',
+    filteredMinorCount ? `已静默过滤 ${filteredMinorCount} 项边角小修` : '',
+  ].filter(Boolean).join('，');
   const lines = [
-    `本次对 ${projectLabel} 的后台只读源码体检已完成${rejectedCount ? `（已筛掉 ${rejectedCount} 项易误伤假设）` : ''}，以下 ${findings.length} 项通过异构源码反证与工程边界复核：`,
-    ...findings.map((item, idx) => `${idx + 1}. ${item.title} — 预期收益：${item.benefit}；风险：${item.risk}`),
-    '未经您点击批准前不会改动任何代码或自动创建 DAG。',
+    `本次对「${projectLabel}」的后台只读体检已完成${filterNotes ? `（${filterNotes}）` : ''}，以下 ${findings.length} 项量级跃迁突破均通过异构模型回读源码反证：`,
+    ...findings.map((item, idx) => {
+      const cleanTitle = sanitizeCardProductProse(item.title, 140) || `量级跃迁项 ${idx + 1}`;
+      const cleanLeap = sanitizeCardProductProse(item.expectedLeap || item.benefit, 140) || '数量级效率提升';
+      const cleanRisk = sanitizeCardProductProse(item.risk, 100) || '低';
+      return `${idx + 1}、${cleanTitle}（预期收益：${cleanLeap}；风险评估：${cleanRisk}）`;
+    }),
+    '请确认勾选需要落地的跃迁项；若暂不决定，现网功能与性能维持原状，未经您批准不会改动任何代码。',
   ];
-  const cardId = String(chain.cardId || chain.approvalCard?.id || `audit-${chain.id}`);
+  const approveLabel = '批准已勾选的量级跃迁项并自动创建并行执行任务';
+  const dismissLabel = '暂不改动（仅归档体检报告）';
+  const options = [
+    {
+      label: approveLabel,
+      benefit: '兑现已勾选跃迁项的数量级提速或降耗收益，全程经独立审阅与自动化回归守门',
+      cost: '消耗约一轮后台开发与独立审阅模型额度及十余分钟执行时间',
+    },
+    {
+      label: dismissLabel,
+      benefit: '零业务改动风险、零新增后台开发与审阅模型额度消耗',
+      cost: '现网性能与资源开销维持现状，本次量级跃迁收益暂不兑现',
+    },
+  ];
+  const reason = '待您拍板是否按勾选落地本次量级跃迁改进；不决定时系统保持现网实现不变，绝不擅自修改业务功能。';
+  const recommendationReason = '所有候选项均已通过原始源码反证并剔除凑数小修，支持按需勾选子集，投入产出比最高。';
+  const cardId = String(chain?.cardId || chain?.approvalCard?.id || `audit-${chain?.id || 'plan'}`);
   return {
     id: cardId,
-    chainId: chain.id,
+    chainId: chain?.id || null,
     state: 'open',
-    project: chain.project,
+    project: chain?.project || '',
     projectLabel,
     title: redactOptText(title, 200),
     text: redactOptText(lines.join('\n'), 2500),
+    reason,
+    options,
+    recommendation: approveLabel,
+    recommendationReason,
     findings,
     rejectedCount,
-    options: ['批准并自动建 DAG 执行', '暂不改动（仅归档体检报告）'],
-    createdAt: chain.approvalCard?.createdAt ?? chain.createdAt ?? chain.reportedAt ?? Date.now(),
+    filteredMinorCount,
+    selectedFindingIds: findings.map(item => item.id),
+    approvedFindingIds: Array.isArray(chain?.approvedFindingIds) ? [...chain.approvedFindingIds] : null,
+    createdAt: chain?.approvalCard?.createdAt ?? chain?.createdAt ?? chain?.reportedAt ?? Date.now(),
+  };
+}
+
+export function resolveSourceAuditFindingSubset(chain, selectedFindingIds, { requireExplicitForV2 = true } = {}) {
+  const allFindings = Array.isArray(chain?.auditOutcome?.findings) ? chain.auditOutcome.findings : [];
+  const lockedIds = Array.isArray(chain?.approvedFindingIds) && chain.approvedFindingIds.length > 0
+    ? [...chain.approvedFindingIds]
+    : null;
+  if (selectedFindingIds !== undefined) {
+    if (!Array.isArray(selectedFindingIds) || selectedFindingIds.length === 0) {
+      const err = new Error('请至少勾选 1 项量级跃迁优化项后再点击批准，或选择暂不改动归档');
+      err.status = 400;
+      throw err;
+    }
+    const validById = new Map(allFindings.filter(f => f && (!f.tier || f.tier === 'leap')).map(f => [String(f.id), f]));
+    const requestedSet = new Set();
+    for (const rawId of selectedFindingIds) {
+      const id = typeof rawId === 'string' ? rawId.trim() : '';
+      if (!id || !validById.has(id)) {
+        const err = new Error('所勾选的优化项不在本次已核验的量级跃迁清单内，请刷新后重试');
+        err.status = 400;
+        throw err;
+      }
+      requestedSet.add(id);
+    }
+    const canonicalIds = allFindings.filter(f => requestedSet.has(String(f.id))).map(f => String(f.id));
+    if (!canonicalIds.length) {
+      const err = new Error('请至少勾选 1 项量级跃迁优化项后再点击批准');
+      err.status = 400;
+      throw err;
+    }
+    if (lockedIds && canonicalIds.join('\0') !== lockedIds.join('\0')) {
+      const err = new Error(`该源码体检已锁定批准子集（${lockedIds.join('、')}），禁止并发改选其他项`);
+      err.status = 409;
+      throw err;
+    }
+    return {
+      approvedFindingIds: canonicalIds,
+      selectedFindings: allFindings.filter(f => canonicalIds.includes(String(f.id))),
+    };
+  }
+  if (lockedIds) {
+    return {
+      approvedFindingIds: lockedIds,
+      selectedFindings: allFindings.filter(f => lockedIds.includes(String(f.id))),
+    };
+  }
+  if (requireExplicitForV2 && chain?.auditOutcome?.v2LeapStrict === true) {
+    const err = new Error('请勾选需要批准执行的量级跃迁项（selectedFindingIds 不能为空）');
+    err.status = 400;
+    throw err;
+  }
+  const allIds = allFindings.map(f => String(f.id));
+  return {
+    approvedFindingIds: allIds,
+    selectedFindings: allFindings,
   };
 }
 
@@ -754,17 +1109,26 @@ export function sourceAuditTodoCards(input) {
       : (Array.isArray(item.auditOutcome?.findings) ? item.auditOutcome.findings : (Array.isArray(rawCard.findings) ? rawCard.findings : []));
     const project = item.project || rawCard.project || '';
     const projectLabel = item.projectLabel || rawCard.projectLabel || path.basename(project) || project || '未命名项目';
+    const fallbackCard = buildSourceAuditCard({ id: chainId || id.replace(/^audit-/, ''), project, cardId: id }, { findings });
     cards.push({
       id,
       chainId: chainId || id.replace(/^audit-/, ''),
       state: 'open',
       project,
       projectLabel,
-      title: rawCard.title || `源码优化体检发现 ${findings.length} 项高价值优化（${projectLabel}）`,
-      text: item.rawCardText || rawCard.text || '',
+      title: rawCard.title || fallbackCard.title,
+      text: item.rawCardText || rawCard.text || fallbackCard.text,
+      reason: rawCard.reason || fallbackCard.reason,
       options: Array.isArray(rawCard.options) && rawCard.options.length
         ? rawCard.options
-        : ['批准并自动建 DAG 执行', '暂不改动（仅归档体检报告）'],
+        : fallbackCard.options,
+      recommendation: rawCard.recommendation || fallbackCard.recommendation,
+      recommendationReason: rawCard.recommendationReason || fallbackCard.recommendationReason,
+      findings,
+      selectedFindingIds: Array.isArray(item.approvedFindingIds) && item.approvedFindingIds.length
+        ? [...item.approvedFindingIds]
+        : findings.map(f => f.id),
+      approvedFindingIds: Array.isArray(item.approvedFindingIds) ? [...item.approvedFindingIds] : null,
       createdAt: rawCard.createdAt ?? item.createdAt ?? item.reportedAt ?? '',
     });
   }
@@ -907,7 +1271,11 @@ export function summarizeOptChainProgress(chain) {
     project: chain.project,
     projectLabel: path.basename(chain.project || '') || chain.project || '',
     session: chain.session || null,
+    challengePhase: chain.challengePhase || (chain.wishDigest && !chain.planDigest ? 'early-wish' : (mode === 'design-challenge' ? 'plan' : null)),
     planDigest: chain.planDigest || null,
+    wishDigest: chain.wishDigest || null,
+    dualTrack: chain.challengeOutcome || null,
+    dualTrackResultPath: chain.dualTrackResultPath || null,
     directions: Array.isArray(chain.directions) ? chain.directions : (Array.isArray(chain.request?.directions) ? chain.request.directions : []),
     triggerSource: chain.triggerSource || null,
     createdAt: chain.createdAt || null,
@@ -925,6 +1293,8 @@ export function summarizeOptChainProgress(chain) {
     dismissedAt: chain.dismissedAt || null,
     findings: chain.auditOutcome?.findings || [],
     rejectedCount: chain.auditOutcome?.rejectedCount || 0,
+    filteredMinorCount: chain.auditOutcome?.filteredMinorCount || 0,
+    approvedFindingIds: Array.isArray(chain.approvedFindingIds) ? [...chain.approvedFindingIds] : null,
     rawCardText: rawCard?.text || null,
     card,
     error: chain.error ? redactOptText(chain.error, 400) : null,
@@ -963,11 +1333,30 @@ export function buildOptReport(chain) {
   const single = chain.roster.mode === 'single-platform';
   const isDesign = (chain.mode || chain.request?.mode) === 'design-challenge';
   const header = isDesign ? '【跨平台优化编排结论】· 设计方案挑战' : '【跨平台优化编排结论】';
-  const lines = [single && chain.status === 'done' ? chain.roster.note : single ? `【运行环境提示：本机当前仅 1 个可用平台（${chain.roster.stages.explore.name}），核验未完成，未做跨平台异构验证】` : '',
-    header, `opt-chain:${chain.id || 'diagnostic'}`, `状态：${chain.status === 'done' ? '完成只读核验' : '异常，核验未完成'}`, chain.roster.mode === 'unavailable' ? chain.roster.note : '',
-    ...(chain.evidence || []).map(e => `${e.stage} 第 ${e.round} 轮 · ${e.name || e.platform} / ${e.model || '默认模型（未报告具体型号）'}\n${redactOptText(e.summary, 500)}`),
+  const boundDigest = chain.planDigest || chain.wishDigest || chain.request?.digest || '';
+  const dual = isDesign && chain.challengeOutcome?.dualTrack ? chain.challengeOutcome : null;
+  const dualLines = dual
+    ? [
+        `双轨分流摘要：轨 A 工程边界漏项 ${dual.engineeringFixes.length} 项（请直接静默吸收修补进规格，0 次出卡打扰主人）；轨 B 经原始源码验真的大胆升维提案 ${dual.boldProposals.length} 项（已由控制台生成规范 decisions[] 产品决策卡供主人拍板）`,
+        ...dual.engineeringFixes.slice(0, 6).map((item, idx) => `  - [轨A #${idx + 1}] ${redactOptText(item.title, 140)}${item.detail ? `：${redactOptText(item.detail, 160)}` : ''}`),
+        ...(chain.dualTrackResultPath ? [`结构化双轨结果文件：${chain.dualTrackResultPath}`] : []),
+      ]
+    : [];
+  const lines = [
+    single && chain.status === 'done' ? chain.roster.note : single ? `【运行环境提示：本机当前仅 1 个可用平台（${chain.roster.stages.explore.name}），核验未完成，未做跨平台异构验证】` : '',
+    header,
+    `opt-chain:${chain.id || 'diagnostic'}`,
+    ...(isDesign && boundDigest ? [`bound-digest:${boundDigest}`] : []),
+    ...(isDesign && chain.challengePhase ? [`challenge-phase:${chain.challengePhase}`] : []),
+    `状态：${chain.status === 'done' ? '完成只读核验' : '异常，核验未完成'}`,
+    chain.roster.mode === 'unavailable' ? chain.roster.note : '',
+    ...dualLines,
+    ...(chain.evidence || []).map(e => `${e.stage} 第 ${e.round} 轮 · ${e.name || e.platform} / ${e.model || '默认模型（未报告具体型号）'}\n${redactOptText(e.summary, dual ? 320 : 500)}`),
     chain.error ? `失败原因：${redactOptText(chain.error, 500)}` : '',
     chain.evidencePath ? `完整交接证据：${chain.evidencePath}` : '',
-    isDesign ? '请结合以上只读设计挑战结论补充方案漏项；本挑战绝不写代码，也不会自动放行计划。' : '请接着原设计主线核实证据和未验收项；本链只读结论不代表实现完成，不自动放行执行。'];
+    isDesign
+      ? '请将轨 A 工程边界漏项直接静默吸收进方案规格（禁止为纯工程漏项出决策卡）；轨 B 大胆升维提案卡待主人拍板后再按所选落入 PRD。本挑战绝不写代码，也不会自动放行计划。'
+      : '请接着原设计主线核实证据和未验收项；本链只读结论不代表实现完成，不自动放行执行。',
+  ];
   return redactOptText(lines.filter(Boolean).join('\n'), 3900);
 }

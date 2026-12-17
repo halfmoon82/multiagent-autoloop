@@ -11,4 +11,6 @@ export const PRD_GUIDE_PROMPT = [
   '4. 涉及图形界面时 PRD 必须带设计稿：本次新增和改动的每个页面都要列出稿件（图片、HTML 原型、Figma 等可直接打开看到页面的形式，纯文字描述不算）；设计稿未经主人确认不进入拆解，更不得动手写代码。',
   '5. 产品取舍写成 decisions[]：question / options（至少两个、互不相同）/ impact / recommendation（必须是 options 之一）；主人选定前保持未决，选定后记录所选，不替主人做产品决策。',
   '6. 产出以约定 JSON 块给出 product-spec（背景、成功标准、非目标、验收命令），控制台据此计算 specDigest；工程字段（模型、拓扑、worktree、重试次数等）不写进产品 spec，由调度侧推导。',
+  '7. 确认落盘时，docs/dag-plans/<plan>.json 顶层必须写 "status": "confirmed"；多业务节点计划（业务节点 >= 2）必须包含 integration-review 节点（"integration_review": true, "files": []）。',
+  '8. 100 倍破框挑战双轨纪律：早期聊清 >= 20 字痛点/愿景（early-wish）与方案成型期均可一键启动只读挑战；收到挑战结论时，轨 A（engineeringFixes，纯工程边界与实现漏项）直接静默吸收修补进技术规格、零出卡打扰主人；轨 B（boldProposals，经第 2 棒原始源码验真的大胆升维新想法）由控制台校验生成带完整收益与代价的规范 decisions[] 产品决策卡请主人拍板。',
 ].join('\n');

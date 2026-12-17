@@ -1,0 +1,113 @@
+{
+  "schema": 1,
+  "designId": "app-reliability-and-vpn-2026-12-17",
+  "artifacts": [
+    {
+      "path": "docs/2026-12-17-app-reliability-and-vpn-design.html",
+      "sha256": "65e91bedbb3e143a1a826240cf15f06e50617088cd248543bf453a855b7c8ece"
+    },
+    {
+      "path": "docs/design/2026-12-17-app-reliability-and-vpn/verifier.mjs",
+      "sha256": "45850604c30f2ce81c9124eb45b957cedf373fb19e47a641473c2068c046c24b"
+    },
+    {
+      "path": "docs/design/2026-12-17-app-reliability-and-vpn/fallback.mjs",
+      "sha256": "3a72235f78cfefef42f5bd8c0232eee0044e207996131f6bf151d7ea7310d74a"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-17-app-reliability-and-vpn/verifier.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-17-app-reliability-and-vpn/fallback.mjs",
+  "surfaces": [
+    {
+      "id": "inline-dialog-and-card-return",
+      "route": "#todos",
+      "viewports": [
+        "1440x900",
+        "402x874"
+      ],
+      "states": [
+        "todo-inline-resolve-sheet",
+        "control-plane-maintenance-delegate",
+        "rule-inline-pause-sheet",
+        "session-design-revise-and-device-rename"
+      ],
+      "interactions": [
+        "open-inline-prompt-no-browser-prompt",
+        "preserve-inline-prompt-across-poll",
+        "delegate-control-plane-maintenance-card",
+        "inbound-card-quality-gate-and-human-fallback"
+      ],
+      "referencePaths": [
+        "docs/2026-12-17-app-reliability-and-vpn-design.html"
+      ]
+    },
+    {
+      "id": "mobile-input-voice-and-keepalive",
+      "route": "#mobile-todos",
+      "viewports": [
+        "402x874"
+      ],
+      "states": [
+        "todo-voice-listening-locked",
+        "ime-composing-pinned-across-poll",
+        "offline-keepalive-banner-with-draft",
+        "reconnect-sync-ready-to-submit"
+      ],
+      "interactions": [
+        "mobile-todo-voice-dictation-and-inline-sheet",
+        "pin-editing-node-across-refresh",
+        "persist-todo-draft-session-storage",
+        "non-blocking-keepalive-reconnect-banner"
+      ],
+      "referencePaths": [
+        "docs/2026-12-17-app-reliability-and-vpn-design.html"
+      ]
+    },
+    {
+      "id": "official-app-vpn-connect",
+      "route": "#devices",
+      "viewports": [
+        "1440x900",
+        "402x874"
+      ],
+      "states": [
+        "admin-vpn-enabled-three-way-bind",
+        "client-wifi-auto-discovery-6digit",
+        "client-cameraless-paste-bind",
+        "connected-four-state-route-badge"
+      ],
+      "interactions": [
+        "admin-vpn-toggle-and-three-way-bind-display",
+        "same-wifi-6digit-encrypted-pair",
+        "cameraless-paste-backup-bind-code",
+        "four-state-route-badge-and-desktop-keepalive"
+      ],
+      "referencePaths": [
+        "docs/2026-12-17-app-reliability-and-vpn-design.html"
+      ]
+    },
+    {
+      "id": "hundred-x-challenge-and-card-gate",
+      "route": "#sessions",
+      "viewports": [
+        "1440x900",
+        "402x874"
+      ],
+      "states": [
+        "early-wish-challenge-ready",
+        "dual-track-challenge-result",
+        "leap-only-checkable-source-audit-card",
+        "design-dispatch-target-and-retry-bar"
+      ],
+      "interactions": [
+        "early-wish-and-plan-100x-challenge-trigger",
+        "dual-track-silent-fix-and-bold-proposal-card",
+        "leap-only-checkable-source-audit-subset-lock",
+        "design-dispatch-target-plan-and-retry-delivery"
+      ],
+      "referencePaths": [
+        "docs/2026-12-17-app-reliability-and-vpn-design.html"
+      ]
+    }
+  ]
+}

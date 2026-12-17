@@ -396,8 +396,8 @@ export function decisionCardNodes(session, onPick, drafts = new Map()) {
 }
 const decisionKeyOf = entry => JSON.stringify([(entry?.decisions || []).map(item => `${item.id}:${item.status}`), (entry?.decisionRejects || []).map(item => item.id),
   entry?.upgrade ? `${entry.upgrade.status}:${entry.upgrade.error || ''}` : '', entry?.closeoutAsk ? `${entry.closeoutAsk.status}:${entry.closeoutAsk.error || ''}` : '',
-  entry?.designChallenge ? `${entry.designChallenge.status}:${entry.designChallenge.ready}:${entry.designChallenge.round || 0}` : '',
-  entry?.designDispatch ? `${entry.designDispatch.status}:${entry.designDispatch.ready}:${entry.designDispatch.planDigest || ''}:${entry.designDispatch.targetSessionId || ''}:${entry.designDispatch.reason || ''}` : '']);
+  entry?.designChallenge ? `${entry.designChallenge.status}:${entry.designChallenge.ready}:${entry.designChallenge.phase || ''}:${entry.designChallenge.wishDigest || ''}:${entry.designChallenge.round || 0}` : '',
+  entry?.designDispatch ? `${entry.designDispatch.status}:${entry.designDispatch.ready}:${entry.designDispatch.planId || ''}:${entry.designDispatch.existingRunId || ''}:${entry.designDispatch.deliveryPending ? 1 : 0}:${entry.designDispatch.planDigest || ''}:${entry.designDispatch.targetSessionId || ''}:${entry.designDispatch.reason || ''}` : '']);
 
 // 新建页默认态提示（设计稿 ①，与网页同文案）。
 // design:newsession-attach —— 新建会话与会话内 composer 共用的附件读取与多选口径（单个 5MB、合计 30MB，与网页一致）。
@@ -521,6 +521,32 @@ export function mount(ctx) {
     void load({ quiet: true });
   });
   let pendingOpener = null;
+  const questionComposingSet = new Set();
+  let questionPressTarget = null;
+  document.addEventListener('compositionstart', event => { if (event?.target) questionComposingSet.add(event.target); }, true);
+  document.addEventListener('compositionend', event => { if (event?.target) questionComposingSet.delete(event.target); }, true);
+  document.addEventListener('pointerdown', event => { questionPressTarget = event?.target || null; }, true);
+  document.addEventListener('pointerup', () => { questionPressTarget = null; }, true);
+  document.addEventListener('pointercancel', () => { questionPressTarget = null; }, true);
+  document.addEventListener('pointerleave', event => { if (!event?.relatedTarget) questionPressTarget = null; }, true);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('blur', () => { questionPressTarget = null; questionComposingSet.clear(); });
+  }
+  const hasQuestionLiveInteraction = cardEl => {
+    if (!cardEl) return false;
+    if (cardEl.querySelector?.('[data-inline-prompt]')) return true;
+    if (ctx.hooks?.isVoiceActive?.(cardEl)) return true;
+    for (const target of questionComposingSet) {
+      if (target === cardEl || cardEl.contains?.(target)) return true;
+    }
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement && (active === cardEl || cardEl.contains?.(active))) {
+      const tag = String(active.tagName || active.tag || '').toUpperCase();
+      if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT' || active.isContentEditable) return true;
+    }
+    if (questionPressTarget && (questionPressTarget === cardEl || cardEl.contains?.(questionPressTarget))) return true;
+    return false;
+  };
 
   const state = {
     kind: 'all', query: '', search: null, archivedExpanded: false, error: '',
@@ -1149,7 +1175,24 @@ export function mount(ctx) {
     if (challenge || dispatch) row.style.marginTop = '0';
     let challengeAction = null;
     let dispatchAction = null;
-    for (const action of items) {
+    const challengePhase = challenge?.phase || (challenge?.wishDigest && !challenge?.planDigest ? 'early-wish' : '');
+    const deliveryPending = Boolean(dispatch?.status === 'delivery_pending' || dispatch?.deliveryPending);
+    const existingRunId = dispatch?.existingRunId || dispatch?.runId || '';
+    for (const rawAction of items) {
+      let action = rawAction;
+      if (action.id === 'design-challenge' && challengePhase === 'early-wish' && action.status === 'ready') {
+        action = { ...action, label: '🚀 启动 100 倍破框挑战（早期愿景）' };
+      }
+      if (action.id === 'dispatch-plan' && deliveryPending && action.state !== 'dispatching') {
+        action = {
+          ...action,
+          label: existingRunId ? `补投调度会话（${existingRunId}）` : '补投调度会话',
+          color: 'green',
+          state: 'delivery-pending',
+          disabled: false,
+          reason: dispatch?.reason || `已建链 ${existingRunId}，点击幂等补投启动通知`,
+        };
+      }
       const extraCls = (action.id === 'design-challenge' || action.id === 'dispatch-plan')
         ? (action.color === 'green' ? ' challenge-green' : ' challenge-grey')
         : (action.primary ? ' primary' : '');
@@ -1157,11 +1200,15 @@ export function mount(ctx) {
       if (action.id === 'design-challenge') {
         attrs['data-challenge-color'] = action.color || 'grey';
         attrs['data-challenge-status'] = action.status || 'blocked';
+        if (challengePhase) attrs['data-challenge-phase'] = challengePhase;
+        if (challenge?.wishDigest) attrs['data-wish-digest'] = challenge.wishDigest;
         challengeAction = action;
       }
       if (action.id === 'dispatch-plan') {
         attrs['data-dispatch-color'] = action.color || 'grey';
         attrs['data-dispatch-state'] = action.state || 'dispatch-gray';
+        if (dispatch?.planId) attrs['data-plan-id'] = dispatch.planId;
+        if (existingRunId) attrs['data-run-id'] = existingRunId;
         dispatchAction = action;
       }
       const button = node('button', {
@@ -1188,17 +1235,30 @@ export function mount(ctx) {
       row.appendChild(button);
     }
     wrap.appendChild(row);
+    if (dispatch?.planId) {
+      const planLine = node('div', {
+        className: 'sessions-challenge-reason',
+        attrs: { 'data-dispatch-plan-id': dispatch.planId },
+        text: `目标计划：${dispatch.planId}${existingRunId ? ` · 已建链 ${existingRunId}` : ''}`,
+      });
+      planLine.style.margin = '3px 0 0';
+      planLine.style.fontSize = '10.5px';
+      wrap.appendChild(planLine);
+    }
     if (dispatchAction) {
       let banner = null;
       if (dispatchAction.state === 'dispatch-gray' && dispatchAction.reason) {
         banner = node('div', { className: 'sessions-challenge-reason', attrs: { 'data-dispatch-banner': session.id, 'data-dispatch-state': dispatchAction.state }, text: dispatchAction.reason });
+        banner.style.color = '#8a5a00';
+      } else if (dispatchAction.state === 'delivery-pending') {
+        banner = node('div', { className: 'sessions-challenge-reason', attrs: { 'data-dispatch-banner': session.id, 'data-dispatch-state': dispatchAction.state }, text: dispatchAction.reason || `已建链 ${existingRunId}，启动通知待补投` });
         banner.style.color = '#8a5a00';
       } else if (dispatchAction.state === 'dispatch-green' && dispatchAction.hint) {
         banner = node('div', { className: 'sessions-challenge-reason', attrs: { 'data-dispatch-banner': session.id, 'data-dispatch-state': dispatchAction.state }, text: dispatchAction.hint });
         banner.style.color = '#0a7d32';
       } else if (dispatchAction.state === 'dispatched') {
         const label = dispatchAction.targetSessionTitle || (dispatchAction.targetSessionId ? dispatchAction.targetSessionId.slice(0, 8) : '调度会话');
-        const children = [node('span', { text: `计划已交给调度会话「${label}」` })];
+        const children = [node('span', { text: `计划已交给调度会话「${label}」${existingRunId ? ` · ${existingRunId}` : ''}` })];
         if (dispatchAction.targetSessionId) {
           children.push(node('span', { text: ' · ' }));
           const jump = node('button', {
@@ -1273,12 +1333,17 @@ export function mount(ctx) {
     if (state.view === 'detail' && state.session?.id === session.id) renderDetailActions();
     try {
       const data = await write.dispatchPlan(session.id);
-      dispatchUiMap.delete(session.id);
       const entry = decisionsFor(session.id);
       if (data?.designDispatch) rawDecisions.set(session.id, { ...entry, designDispatch: data.designDispatch });
       state.decisionKey = decisionKeyOf(decisionsFor(session.id));
-      ctx.hooks?.haptic?.success?.();
-      showBanner('');
+      if (data?.deliveryPending || data?.ok === false) {
+        dispatchUiMap.set(session.id, { dispatching: false, error: '' });
+        showBanner(`DAG 已建链（${data?.runId || '在途'}），请点「补投调度会话」一键恢复投递。`);
+      } else {
+        dispatchUiMap.delete(session.id);
+        ctx.hooks?.haptic?.success?.();
+        showBanner('');
+      }
       applyFilters();
       if (state.view === 'detail' && state.session?.id === session.id) renderDetailActions();
       void (state.view === 'detail' ? refreshDetail({ force: true }) : load({ quiet: true }));
@@ -1309,10 +1374,13 @@ export function mount(ctx) {
     try {
       const token = await ctx.client.tokenStore.get();
       if (typeof token !== 'string' || !token) throw new Error('尚未绑定设备，请重新绑定后再操作');
+      const entryBefore = decisionsFor(session.id);
+      const curChallenge = entryBefore.designChallenge || session.designChallenge || null;
+      const expectedDigest = curChallenge?.digest || curChallenge?.wishDigest || undefined;
       const response = await globalThis.fetch(new URL(`/api/mobile/sessions/${encodeURIComponent(session.id)}/design-challenge`, ctx.client.origin).toString(), {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token },
-        body: '{}',
+        body: JSON.stringify(expectedDigest ? { digest: expectedDigest } : {}),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `启动设计挑战失败（${response.status}）`);
@@ -1896,10 +1964,25 @@ export function mount(ctx) {
     } catch { /* 轮询静默失败，等下一轮 */ } finally { refreshGate.end(token); }
   }
 
-  function renderQuestion() {
-    questionBox.replaceChildren();
+  function renderQuestion({ forceReplaceId = null } = {}) {
+    const existingCard = questionBox.querySelector?.('.sessions-question-card');
+    const existingId = existingCard?.getAttribute?.('data-question-id') || '';
+    const isAnsweredLocal = existingId && (
+      (forceReplaceId !== null && String(forceReplaceId) === existingId)
+      || Boolean(smodel?.isCardAnsweredLocal ? smodel.isCardAnsweredLocal(existingId) : smodel?.locallyAnsweredIds?.()?.includes?.(existingId))
+    );
+    const keepPinned = Boolean(existingCard && existingId && !isAnsweredLocal && hasQuestionLiveInteraction(existingCard));
+
     pendingStrip.hidden = true;
     if (!qmodel || !state.group || !state.group.questions.length) {
+      if (keepPinned) {
+        questionBox.hidden = false;
+        for (const child of [...(questionBox.children || [])]) {
+          if (child !== existingCard) child.remove ? child.remove() : questionBox.removeChild(child);
+        }
+        return;
+      }
+      questionBox.replaceChildren();
       // 普通会话不使用 Hub 问题卡片；没有真实问题时保持干净，不显示误导性的空问题提示。
       questionBox.hidden = true;
       return;
@@ -1913,18 +1996,38 @@ export function mount(ctx) {
     for (let i = 0; i < binding.total; i += 1) {
       track.appendChild(node('span', { className: i < binding.answeredCount ? 'done' : '' }));
     }
-    questionBox.appendChild(node('div', { className: 'sessions-progress' }, [
+    const progressEl = node('div', { className: 'sessions-progress' }, [
       node('strong', { text: `需要您的回答 · ${binding.answeredCount}/${binding.total}` }),
       track,
-    ]));
+    ]);
 
-    if (binding.active) {
+    let cardToMount = null;
+    if (keepPinned) {
+      cardToMount = existingCard;
+      if (binding.active && String(binding.active.id) === existingId) {
+        let errEl = existingCard.querySelector?.('[data-question-error]');
+        if (binding.active.state === 'failed') {
+          if (!errEl) {
+            errEl = node('p', { className: 'status error', attrs: { 'data-question-error': '' } });
+            const h3 = existingCard.querySelector?.('h3');
+            if (h3?.after) h3.after(errEl);
+            else existingCard.prepend(errEl);
+          }
+          errEl.textContent = binding.active.error || '提交失败，请重试';
+        } else if (errEl) {
+          errEl.remove?.();
+        }
+      }
+    } else if (binding.active) {
       const active = binding.active;
-      const card = node('div', { className: 'sessions-question-card' }, [
+      const card = node('div', {
+        className: 'sessions-question-card',
+        attrs: { 'data-question-id': String(active.id), 'data-card-id': String(active.id) },
+      }, [
         node('span', { className: 'sessions-question-count', text: `问题 ${binding.answeredCount + 1} / ${binding.total} · ${active.kindLabel}` }),
         node('h3', { text: active.prompt }),
       ]);
-      if (active.state === 'failed') card.appendChild(node('p', { className: 'status error', text: active.error || '提交失败，请重试' }));
+      if (active.state === 'failed') card.appendChild(node('p', { className: 'status error', attrs: { 'data-question-error': '' }, text: active.error || '提交失败，请重试' }));
       if (active.answerInput === 'choice') {
         const options = node('div', { className: 'sessions-options' });
         for (const option of active.options) {
@@ -1946,6 +2049,8 @@ export function mount(ctx) {
           attrs: { rows: '2', placeholder: active.answerInput === 'voice' ? '输入或口述回答，文字可编辑' : '输入回答…', 'aria-label': '问题回答' },
         });
         input.value = active.draft;
+        input.addEventListener('compositionstart', () => { questionComposingSet.add(input); });
+        input.addEventListener('compositionend', () => { questionComposingSet.delete(input); });
         input.addEventListener('input', () => {
           state.group = qmodel.setDraft(state.group, active.id, input.value);
           state.drafts.question = input.value;
@@ -1965,9 +2070,9 @@ export function mount(ctx) {
       });
       submit.addEventListener('click', () => { void submitQuestion(active); });
       card.appendChild(submit);
-      questionBox.appendChild(card);
+      cardToMount = card;
     } else {
-      questionBox.appendChild(node('p', { className: 'hint', text: '全部问题均已回答，内容已保留在会话中' }));
+      cardToMount = node('p', { className: 'hint', text: '全部问题均已回答，内容已保留在会话中' });
     }
 
     const answered = node('div', { className: 'sessions-answered' });
@@ -1985,7 +2090,16 @@ export function mount(ctx) {
       row.appendChild(toggle);
       answered.appendChild(row);
     }
-    if (answered.childElementCount) questionBox.appendChild(answered);
+
+    if (keepPinned && existingCard.parentElement === questionBox) {
+      for (const child of [...(questionBox.children || [])]) {
+        if (child !== existingCard) child.remove ? child.remove() : questionBox.removeChild(child);
+      }
+      questionBox.insertBefore(progressEl, existingCard);
+      if (answered.childElementCount) questionBox.appendChild(answered);
+    } else {
+      questionBox.replaceChildren(progressEl, cardToMount, ...(answered.childElementCount ? [answered] : []));
+    }
   }
 
   async function submitQuestion(active) {
@@ -2009,6 +2123,9 @@ export function mount(ctx) {
         : qmodel.submitAnswer(state.group, active.id, active.kind === 'choice' ? active.selected : payload.text, { ok: true });
       ctx.hooks?.haptic?.success?.();
       ctx.hooks?.notify?.refresh?.({ force: true });
+      renderQuestion({ forceReplaceId: active.id });
+      saveContext();
+      return;
     } catch (error) {
       state.group = qmodel.submitAnswer(state.group, active.id, null, { ok: false, error: error?.message || '提交失败，请重试' });
     }
@@ -2774,7 +2891,7 @@ export function mount(ctx) {
     observer.observe(main, { attributes: true, attributeFilter: ['hidden'] });
   }
   ctx.hooks?.projectFilter?.onChange?.(() => { applyFilters(); });
-  window.addEventListener('online', () => { void load(); });
+  window.addEventListener('online', () => { void load({ quiet: true }); });
   // 定时自动刷新与下拉刷新：只在当前 Tab 是会话且停在列表时整页重取（详情页有自己的 1~5 秒轮询）。
   // 自动刷新静默（失败不弹横幅，保留旧数据）；下拉是主人主动操作，失败照常提示。
   window.addEventListener('autoloop:tab-refresh', event => {
@@ -2830,7 +2947,15 @@ export function mount(ctx) {
   window.addEventListener('autoloop:sessions-stream', event => { appendStream(event.detail?.text); });
   window.addEventListener('autoloop:sessions-voice', event => {
     if (!qmodel || !state.group || !event.detail?.text || !bindingActiveId()) return;
-    state.group = qmodel.appendVoiceDraft(state.group, bindingActiveId(), event.detail.text);
+    const targetId = bindingActiveId();
+    state.group = qmodel.appendVoiceDraft(state.group, targetId, event.detail.text);
+    const pinnedInput = questionBox.querySelector?.(`.sessions-question-card[data-question-id="${String(targetId)}"] .sessions-question-input`);
+    if (pinnedInput) {
+      const nextDraft = qmodel.buildQuestionGroupBinding(state.group).active?.draft ?? pinnedInput.value;
+      pinnedInput.value = nextDraft;
+      const submitBtn = questionBox.querySelector?.('.sessions-question-submit');
+      if (submitBtn) submitBtn.disabled = !String(nextDraft).trim();
+    }
     renderQuestion();
     saveContext();
   });

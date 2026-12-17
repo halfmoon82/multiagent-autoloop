@@ -53,6 +53,8 @@ export function createPreloadApi({ ipcRenderer, isShell = false, getPermission =
       };
     },
     bindConsole: payload => ipcRenderer.invoke('desktop:bind-console', payload),
+    discoverWifiConsoles: opts => ipcRenderer.invoke('desktop:discover-wifi-consoles', opts),
+    pairWifiConsole: payload => ipcRenderer.invoke('desktop:pair-wifi-console', payload),
     unbindConsole: consoleId => ipcRenderer.invoke('desktop:unbind-console', consoleId),
     renameConsole: (consoleId, name) => ipcRenderer.invoke('desktop:rename-console', { consoleId, name }),
     openTab: consoleId => ipcRenderer.invoke('desktop:open-tab', consoleId),
@@ -82,6 +84,130 @@ export function createPreloadApi({ ipcRenderer, isShell = false, getPermission =
   return { nomotoDesktop, nomotoShell };
 }
 
+export function wireShellVpnUi({ doc, api }) {
+  if (!doc || !api) return;
+  const $ = id => doc.getElementById(id);
+
+  function setLine(el, text, isErr = false) {
+    if (!el) return;
+    el.textContent = text || '';
+    el.classList?.toggle?.('error', Boolean(isErr));
+  }
+
+  function wireEntry(prefix) {
+    const discoverBtn = $(`${prefix}-wifi-discover`);
+    const discoverStatus = $(`${prefix}-wifi-status`);
+    const pinInput = $(`${prefix}-wifi-pin`);
+    const pinBtn = $(`${prefix}-wifi-bind`);
+    const pasteBtn = $(`${prefix}-paste-bind`);
+    const form = $(`${prefix}-bind-form`);
+    const codeInput = $(`${prefix}-bind-code`);
+    const originInput = $(`${prefix}-fallback-origin`);
+    const deviceInput = $(`${prefix}-device-name`);
+    const nameInput = $(`${prefix}-console-name`);
+    const statusEl = $(`${prefix}-bind-status`);
+    let discovered = null;
+
+    discoverBtn?.addEventListener('click', async () => {
+      setLine(discoverStatus, '正在扫描同 Wi-Fi 控制台…');
+      try {
+        const res = await api.discoverWifiConsoles({});
+        if (res?.found) {
+          discovered = res;
+          setLine(discoverStatus, `已发现同 Wi-Fi 控制台：「${res.consoleName || 'NoMoTo 控制台'}」，请输入 6 位对位码`);
+        } else {
+          setLine(discoverStatus, '未发现开启 10 分钟配对窗口的同 Wi-Fi 控制台');
+        }
+      } catch (err) {
+        setLine(discoverStatus, err?.message || '同 Wi-Fi 扫描失败', true);
+      }
+    });
+
+    pinBtn?.addEventListener('click', async () => {
+      const pairCode = String(pinInput?.value || '').trim();
+      setLine(statusEl, '正在通过同 Wi-Fi 6 位码加密配对…');
+      try {
+        await api.pairWifiConsole({
+          pairCode,
+          host: discovered?.host || '127.0.0.1',
+          tcpPort: discovered?.tcpPort || null,
+          udpPort: discovered?.udpPort || null,
+          deviceName: String(deviceInput?.value || '').trim(),
+          consoleName: String(nameInput?.value || '').trim(),
+        });
+        if (pinInput) pinInput.value = '';
+        setLine(statusEl, '同 Wi-Fi 6 位码绑定成功，已同时开通内外网凭证');
+      } catch (err) {
+        setLine(statusEl, err?.message || '6 位码配对失败，请核对电脑屏幕数字', true);
+      }
+    });
+
+    pasteBtn?.addEventListener('click', async () => {
+      let code = String(codeInput?.value || '').trim();
+      if (!code && typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+        try {
+          code = (await navigator.clipboard.readText()).trim();
+          if (code && codeInput) codeInput.value = code;
+        } catch { /* ignore */ }
+      }
+      if (!code) {
+        setLine(statusEl, '请先复制并粘贴完整备用绑定码', true);
+        return;
+      }
+      setLine(statusEl, '正在通过备用完整绑定码连接…');
+      try {
+        await api.bindConsole({
+          bindCode: code,
+          fallbackOrigin: String(originInput?.value || '').trim(),
+          deviceName: String(deviceInput?.value || '').trim(),
+          consoleName: String(nameInput?.value || '').trim(),
+        });
+        if (codeInput) codeInput.value = '';
+        setLine(statusEl, '绑定成功，已在新标签打开控制台');
+      } catch (err) {
+        setLine(statusEl, err?.message || '备用绑定码连接失败', true);
+      }
+    });
+
+    // 捕获阶段优先接管官方免域名通道绑定串（autoloop://bind?route=...），兼容旧版 shell.mjs 表单校验
+    form?.addEventListener('submit', async ev => {
+      const code = String(codeInput?.value || '').trim();
+      if (!code.startsWith('autoloop://bind?') || !code.includes('route=')) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      setLine(statusEl, '正在连接官方免域名应用级 VPN 通道…');
+      try {
+        await api.bindConsole({
+          bindCode: code,
+          fallbackOrigin: String(originInput?.value || '').trim(),
+          deviceName: String(deviceInput?.value || '').trim(),
+          consoleName: String(nameInput?.value || '').trim(),
+        });
+        if (codeInput) codeInput.value = '';
+        setLine(statusEl, '绑定成功，已在新标签打开控制台');
+      } catch (err) {
+        setLine(statusEl, err?.message || '绑定失败，请检查绑定码是否有效', true);
+      }
+    }, true);
+  }
+
+  wireEntry('first');
+  wireEntry('multi');
+
+  const routeBadge = $('active-route-badge');
+  api.onStateChange(state => {
+    if (!routeBadge || !state) return;
+    const activeTab = (state.tabs || []).find(t => t.active) || null;
+    if (state.uiMode !== 'tabs' || !activeTab) {
+      routeBadge.hidden = true;
+      return;
+    }
+    routeBadge.hidden = false;
+    routeBadge.textContent = activeTab.routeLabel || '自有域名';
+    routeBadge.dataset.routeLabel = activeTab.routeLabel || '自有域名';
+  });
+}
+
 // Electron 渲染进程同步装配（避免顶层 await 与 shell.mjs 竞态；Node 单元测试环境下静默跳过）
 if (typeof process !== 'undefined' && process.versions?.electron && typeof window !== 'undefined') {
   const require = createRequire(import.meta.url);
@@ -91,5 +217,10 @@ if (typeof process !== 'undefined' && process.versions?.electron && typeof windo
   electron.contextBridge.exposeInMainWorld('nomotoDesktop', api.nomotoDesktop);
   if (api.nomotoShell) {
     electron.contextBridge.exposeInMainWorld('nomotoShell', api.nomotoShell);
+    if (document.readyState === 'loading') {
+      window.addEventListener('DOMContentLoaded', () => wireShellVpnUi({ doc: document, api: api.nomotoShell }), { once: true });
+    } else {
+      wireShellVpnUi({ doc: document, api: api.nomotoShell });
+    }
   }
 }

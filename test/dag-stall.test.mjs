@@ -6,7 +6,7 @@ import { ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createSentStore, wakeSentFile, wakeHistoryFile, createWakeHistoryStore, normalizeFailureSignature, buildProgressEvent, createProgressNotifier, createWorkerActivityProbe, WORKER_ACTIVITY_WINDOW_MS, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, findDagWaitingNeedsReview, findDagControllerStalled, WAITING_DORMANT_THRESHOLD_MS, WAITING_REVIEW_THRESHOLD_MS, CONTROLLER_HEARTBEAT_STALL_MS, WAKE_COOLDOWN_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
+import { createSentStore, wakeSentFile, wakeHistoryFile, createWakeHistoryStore, normalizeFailureSignature, buildProgressEvent, createProgressNotifier, createWorkerActivityProbe, WORKER_ACTIVITY_WINDOW_MS, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, findDagWaitingNeedsReview, findDagPatchWaitUnregistered, findDagControllerStalled, WAITING_DORMANT_THRESHOLD_MS, WAITING_REVIEW_THRESHOLD_MS, PATCH_WAIT_GRACE_MS, CONTROLLER_HEARTBEAT_STALL_MS, WAKE_COOLDOWN_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
 
 const pushFails = s => { s.publisher.commitPr = async () => { throw new Error("git push failed: could not read Username for 'https://github.com': terminal prompts disabled"); }; };
 const toReview = async s => { await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); };
@@ -915,4 +915,95 @@ test('verify 失败用例归一：剥离长 worktree 路径前缀，跨槽位一
   assert.equal(s1.signature, s2.signature, '换槽位跑同一失败用例必须归一为同一签名');
   assert.notEqual(s1.signature, s3.signature, '长 worktree 路径下不同测试文件不得截断碰撞');
   assert.deepEqual(s1.cases, ['test/usage-settlement-accuracy.test.mjs']);
+});
+
+// ── #1139：integration-review 零登记 patchWait 满 5 分钟主干未推进即唤醒，冷却内不重复轰炸 ──
+test('#1139 findDagPatchWaitUnregistered 与 sweep：零登记 patchWait 满 5 分钟主干未推进即触发一次唤醒，冷却期内不重复轰炸，已登记补丁不误报', async () => {
+  assert.equal(PATCH_WAIT_GRACE_MS, 5 * 60 * 1000);
+  const now = 1_000_000_000_000;
+  const parkedAt = now - PATCH_WAIT_GRACE_MS;
+  const run = {
+    runId: 'r-pw-1',
+    nodeId: ROOT_NODE,
+    status: 'running',
+    project: '/proj',
+    planId: 'p-pw',
+    publish: {
+      nodes: {
+        'integration-review': {
+          state: 'waiting',
+          waiting: {
+            patchWait: true,
+            runId: 'ir-run-1',
+            anchorMainSha: '1111111111111111111111111111111111111111',
+            parkedAt,
+            unregisteredGraceMs: PATCH_WAIT_GRACE_MS,
+            patches: [],
+            dueAt: null,
+            dueAtMs: null,
+            at: parkedAt,
+            reason: 'P1 缺校验 token=ghp_1234567890abcdef1234567890abcdef1234',
+          },
+        },
+        fresh: {
+          state: 'waiting',
+          waiting: {
+            patchWait: true,
+            runId: 'ir-run-2',
+            anchorMainSha: '2222222222222222222222222222222222222222',
+            parkedAt: now - 4 * 60 * 1000,
+            unregisteredGraceMs: PATCH_WAIT_GRACE_MS,
+            patches: [],
+            dueAt: null,
+            dueAtMs: null,
+            at: now - 4 * 60 * 1000,
+          },
+        },
+        registered: {
+          state: 'waiting',
+          waiting: {
+            patchWait: true,
+            runId: 'ir-run-3',
+            anchorMainSha: '3333333333333333333333333333333333333333',
+            parkedAt,
+            unregisteredGraceMs: PATCH_WAIT_GRACE_MS,
+            patches: [{ prNumber: 901, waitRunId: 'ir-run-3', state: 'open' }],
+            dueAt: null,
+            dueAtMs: null,
+            at: parkedAt,
+          },
+        },
+      },
+    },
+  };
+
+  // 未满 5 分钟不报
+  assert.deepEqual(findDagPatchWaitUnregistered([run], { now: parkedAt + PATCH_WAIT_GRACE_MS - 1 }), []);
+
+  // 满 5 分钟仅报零登记的 integration-review
+  const found = findDagPatchWaitUnregistered([run], { now });
+  assert.deepEqual(found.map(x => x.nodeId), ['integration-review']);
+  assert.equal(found[0].patchWaitUnregistered, true);
+  assert.equal(found[0].since, parkedAt);
+  assert.doesNotMatch(found[0].error, /ghp_/, '错误摘要必须去敏');
+
+  // sweep 触发一次唤醒，且去重与冷却期内不重复轰炸
+  const posted = [];
+  const sent = new Set();
+  const lastWoke = new Map();
+  const post = async ev => { posted.push(ev); return { event: posted.length }; };
+  const r1 = await sweepDagStalls({ runs: [run], post, sent, lastWoke, now });
+  assert.equal(r1.posted.length, 1);
+  assert.equal(posted.length, 1);
+  const detail = JSON.parse(posted[0].detail);
+  assert.match(detail.text, /patchWait|补丁等待/);
+  assert.match(detail.text, /dag\.register_patch/);
+  assert.doesNotMatch(posted[0].detail, /ghp_/, '唤醒事件全文去敏');
+
+  // 同轮/冷却期内多次 sweep 不重复轰炸（即使换了新 sent 表也受冷却拦截，同一 sent 表受事件 ID 去重拦截）
+  const r2 = await sweepDagStalls({ runs: [run], post, sent, lastWoke, now: now + 60_000 });
+  assert.equal(r2.posted.length, 0);
+  const r3 = await sweepDagStalls({ runs: [run], post, sent: new Set(), lastWoke, now: now + 60_000 });
+  assert.equal(r3.posted.length, 0, '冷却期内即使去重表未命中也不得重复轰炸');
+  assert.equal(posted.length, 1);
 });

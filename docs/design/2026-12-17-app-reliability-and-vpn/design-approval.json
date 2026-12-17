@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "designDigest": "d7de69de2c4d188a28cd1a29b9c7894b2d8b2ceecda67dfd12667ee43b178d75",
+  "confirmedAt": "2026-12-17T04:10:12.000Z",
+  "confirmedBy": "主人",
+  "decisionRef": "conversation:e48d8a21-6b47-46f6-b36e-bdb623ca1469 2026-12-17T10:59:27+08:00 主人确认设计稿补充无相机一键复制备用绑定码；11:17:43+08:00 主人确认 4 分区设计稿并将同 Wi-Fi 6 位对位码纳入 PRD；12:10:12+08:00 主人在控制台界面确认计划并放行落盘（前置决策卡 d-connection-channel-mode-20261217、d-app-vpn-service-host-20261217、d-app-vpn-host-confirm-20261217、d-100x-challenge-audit-mode-20261217、d-100x-challenge-audit-reshape-20261217）",
+  "note": "主人确认 4 分区可交互设计样稿（Surface 1 页内输入去 prompt 与控制面维护退回、Surface 2 手机待办语音防打断与断网保活横幅、Surface 3 官方免域名应用级 VPN 与同 Wi-Fi 6 位对位码/扫码/无相机一键复制三合一绑定、Surface 4 早期愿景 100 倍破框双轨挑战/量级跃迁可勾选体检卡及顶栏设计派发状态）与 8 节点合批计划。"
+}

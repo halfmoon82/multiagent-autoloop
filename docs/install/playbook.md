@@ -449,11 +449,37 @@ node scripts/install-pr-review-wiring.mjs --project "$PROJECT_DIR" --console-dir
 - 原生 Hub 规则的静态 `cwd` 不是用户项目绑定；受控桥必须验证事件项目/节点 worktree 后作为实际会话工作区。不能为通过检查擅自改变执行者权限，现有自定义规则不覆盖或删除。
 - doctor 中出现「需本人核实登录」或「ACP 握手未验证」时，保留为未验收状态，不把它改写成平台可用；ACP `initialize` 仅核验协议适配，不代表认证或模型调用成功。只对用户实际选择的平台逐项检查。
 - **失败修复**：按每个 `✗` 项下的「修复：」处理，回到对应步骤，修好后重跑本步。
-- **交付**：告诉用户「本机控制台已可用：http://127.0.0.1:50761（只有这台电脑能打开）。有自己的域名和 Cloudflare 账号时，可以让我继续做阶段二，开通手机远程管理。」
+- **交付**：告诉用户「本机控制台已可用：http://127.0.0.1:50761（只有这台电脑能打开）。要连接手机 App 或另一台 Mac 客户端，可直接在网页『设备授权管理』开启官方免域名远程通道（无需域名、无需外部账号、支持同 Wi-Fi 6 位码 / 扫码 / 一键复制粘贴三合一绑定）；已有自有域名和 Cloudflare 账号时，也可以让我按阶段二路线 B 配置自有域名入口。」
 
 ---
 
-## 阶段二：公网 HTTPS + 手机 App（需自有域名 + Cloudflare）
+## 阶段二：远程连接 + 手机 App / Mac 客户端（路线 A 官方免域名通道 ｜ 路线 B 自有域名 + Cloudflare）
+
+### 2.0 路线 A（推荐，零域名零外部账号）：官方免域名内嵌应用级 VPN + 三合一绑定
+
+- **适用**：不想买域名、不想注册 Cloudflare/第三方 VPN 账号，只装 NoMoTo 应用本身即可连接本机控制台（**不装第二个软件、不占系统全局 VPN**）。
+- **安全边界**：本机控制台仍**严格只监听 `127.0.0.1`**；内置通道桥（`src/app-vpn.mjs`）仅回环转发经设备独立凭证鉴权的 `/api/mobile/*` 请求（强制带 `x-app-vpn-forward: 1` 隔离守卫，严禁访问 `/api/devices` 等管理后台路由）；局域网发现与配对端口（`src/wifi-pair.mjs`）**仅在点击生成绑定后的 10 分钟显式窗口内临时开启**，到期/兑换成功/6 位对位码连错满 3 次立即关闭归零，全程采用 X25519 + 6 位码 HKDF-SHA256 / AES-256-GCM 加密信封交换，**零明文设备令牌**；解绑设备 1 秒内主动掐断活跃通道流并吊销票据。
+- **同机轻量云隔离部署（自建或运维 `vpn-service` 时）**：
+  - 独立服务包 `vpn-service/` 仅依赖 Node 24 原生 `http/https/http2/crypto` 与 RFC 6455 多路复用升级帧，可与官方集中推送服务 `push-service/` 合住同一台轻量云服务器，**端口与数据目录必须完全物理隔离**（服务启动强制校验 `VPN_SERVICE_DATA_DIR !== PUSH_SERVICE_DATA_DIR`）：
+    ```bash
+    VPN_SERVICE_HOST=127.0.0.1 VPN_SERVICE_PORT=50781 \
+      VPN_SERVICE_DATA_DIR=/var/lib/nomoto-vpn-service \
+      PUSH_SERVICE_DATA_DIR=/var/lib/nomoto-push-service \
+      VPN_SERVICE_MAX_RELAY_BYTES_PER_SEC=524288 \
+      npm --prefix vpn-service start
+    ```
+  - 由前置 Nginx/Caddy 终结 HTTPS 与 WebSocket `Upgrade` 反代至 `127.0.0.1:50781`；服务内置按主机 `peerId` 与客户端 `deviceInstallId` 双令牌桶限流，并对 `/download` 或 `> 5MB` 响应流自动施加单设备流式限速（默认 `512 KB/s`）。
+- **开启通道与三合一单次消费绑定步骤**：
+  1. 在电脑浏览器打开 `http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT` → 点顶栏「设备授权」→ 在「官方免域名远程通道（内嵌应用级 VPN）」填入官方/自建 `vpn-service` HTTPS 地址（仅同局域网配对时可留空）并点「开启官方免域名通道」，随后点「生成一次性二维码」。
+  2. 页面一次性生成同源三份凭证（10 分钟有效，**任一入口绑定成功其余立即作废**）：
+     - **方式 ① 同 Wi-Fi 自动发现 + 6 位对位码（免扫码、免复制）**：手机 App 或另一台 Mac 客户端点「扫描同 Wi-Fi」，输入电脑屏幕上的 **6 位一次性对位码** 点「6 位码一键绑定」——**一次配对同时开通局域网直连与外网应用级 VPN 凭证**，出门切 5G 无缝续连且共享同一稳定控制台分区（`con_<sha256(peerId)前16位>`，草稿与令牌不丢失）。
+     - **方式 ② 相机扫码 / 相册截图识别**：对准电脑屏幕二维码或选截图完成绑定。
+     - **方式 ③ 跨网无相机设备「一键复制 → 粘贴连接」**：点电脑页面备用绑定码旁的「一键复制」（完整 `autoloop://bind?route=...&peer=...&fp=...&token=...` 寻址串），在无相机 Mac 台式机或平板点「粘贴完整备用绑定码连接」一步直连。
+  3. 绑定后客户端顶栏与设置页如实展示四态链路：**`点对点直连` / `官方兜底中转` / `目标电脑离线` / `自有域名`**；弱网或断连时保留主界面与未提交草稿，仅在顶部展示非阻塞重连横幅。
+
+---
+
+### 路线 B（兼容保留）：自有域名 HTTPS + Cloudflare Access
 
 前提：阶段一 1.9 通过；域名已托管在用户自己的 Cloudflare 账号。**不替用户注册或购买域名、Cloudflare 账号。**
 
@@ -615,8 +641,8 @@ try {
 
 - **动作**：
   1. 从国内高速镜像 [https://nomoto.socialmore.net/](https://nomoto.socialmore.net/#download) 或官方 [GitHub Releases](https://github.com/halfmoon82/multiagent-autoloop/releases)（`halfmoon82/nomoto` 与历史名称 `halfmoon82/multiagent-autoloop` 双向等价兼容，更名后自动重定向）分开定位：控制台安装包在正式 `v*` release，Android APK 在正式 `app-v*` release，macOS 桌面端 DMG 在正式 `desktop-v*` release（排除 draft/prerelease），不假定同版号或同一页面有 APK，不用可能指向其他产品线的 `/releases/latest` 找 App。读取对应 App release 的实际附件名、下载链接和随附校验和；若该版未附 APK 或校验和，如实报告缺失，不编造路径或声称控制台 `manifest.json` 提供 APK 校验。请用户下载实际 APK 附件并在 Android 安装（需允许「安装未知来源应用」）。
-  2. 用户在电脑浏览器打开 `https://<publicHost>` →「管理后台」→「设备授权管理」→「生成一次性二维码」（5 分钟内有效）。
-  3. 用户在手机 App 的「设备绑定」页：「控制台地址」填 `https://<publicHost>`（必须 HTTPS），点「扫码绑定」扫电脑上的二维码，再点「绑定设备」。扫不了码时，可把二维码下方的备用绑定码复制到「绑定二维码内容」里。
+  2. 用户在电脑浏览器打开 `https://<publicHost>`（或本机 `http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT`）→「设备授权」→「生成一次性二维码」（10 分钟内单次消费有效，同时展示二维码、同 Wi-Fi 6 位对位码与带完整网址/寻址的一键复制备用绑定码）。
+  3. 用户在手机 App 或 Mac 客户端的「设备绑定」页任选其一完成三合一单次消费绑定：① 同 Wi-Fi 下扫描发现并输入 **6 位对位码**；② 点「相机扫码/选截图」扫电脑上的二维码；③ 无相机或跨设备时点电脑端「一键复制」完整备用绑定码（自有域名模式自动带 `https://<publicHost>/mobile/#bind=<64hex>`，官方免域名模式带 `autoloop://bind?route=...`），在客户端粘贴连接（无需再手拆填裸令牌）。
 - **验证**（你做，不需要用户提供任何令牌）：
   ```bash
   curl -s "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/devices" | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"));const n=r.devices.filter(d=>d.status==="authorized").length;console.log("已授权设备数",n);process.exit(n>0?0:1)'

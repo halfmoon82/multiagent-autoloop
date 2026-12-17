@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { createController } from '../src/dag-controller.mjs';
-import { createBlockedEvidence, createHubAdapter, createDagRuntime, dagEventType, defaultRunTests, startDagControllers, MIN_POLL_MS, authorizationSessionId, isSchedulingSessionLive } from '../src/dag-runtime.mjs';
+import { createBlockedEvidence, createHubAdapter, createDagRuntime, dagEventType, defaultRunTests, mergeHubCards, startDagControllers, MIN_POLL_MS, authorizationSessionId, isSchedulingSessionLive } from '../src/dag-runtime.mjs';
 import { designContractDigest } from '../src/design-baseline.mjs';
 import { ensureMirror } from '../src/dag-mirror.mjs';
 import { buildRules } from '../src/platform-models.mjs';
@@ -707,4 +707,24 @@ test('startDagControllers：progress 唤醒优先投递存活 authorizationBasis
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// 2026-12-17 苏州话链 t4-smoke-verify 事故：/v1/state 的 cards 只有 open 卡，主人答复过的卡在 recentCards。
+// 控制器若只读 cards，owner-decision 停靠永远看不到答复，节点只能干等远期 dueAt。
+test('decision card answers reach the controller: open and answered cards are merged by id', () => {
+  const state = {
+    cards: [{ id: 7, state: 'open', title: '仍在等' }],
+    recentCards: [
+      { id: 7, state: 'done', title: '重复登记以 open 为准' },
+      { id: 521, state: 'done', answer: '先修短词时长再跑一轮', lane: 'dag-t4-smoke-verify' },
+      { id: 'bad', state: 'done' },
+      { id: 0, state: 'done' },
+    ],
+  };
+  const merged = mergeHubCards(state);
+  assert.deepEqual(merged.map(card => card.id), [7, 521]);
+  assert.equal(merged[0].state, 'open', '同一 id 以 cards（open）为准');
+  assert.equal(merged[1].state, 'done', '已答复的卡必须能读到，否则 owner-decision 永远醒不来');
+  assert.deepEqual(mergeHubCards(null), []);
+  assert.deepEqual(mergeHubCards({}), []);
 });
