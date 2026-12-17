@@ -68,6 +68,11 @@ test('审阅结论解析：MERGED / CHANGES / CLEAN / 待主人确认 / 占位�
   assert.equal(parseReviewVerdict('REWORK-BLOCKED: 缺权限').kind, 'blocked');
   assert.equal(parseReviewVerdict('').kind, 'unknown');
   assert.equal(parseReviewVerdict('我觉得没问题').kind, 'unknown');
+  // 结论行前面有过程叙述时仍要认出来（run 60711 实况），但只在开头几行、且整行以判定词开头
+  assert.equal(parseReviewVerdict('先读 context.json，确认仓库一致。\n已占位。\nVERDICT: CHANGES\n\n## 拦截项').kind, 'changes');
+  assert.equal(parseReviewVerdict('过程一句\nREWORK-DONE: 2').count, 2);
+  assert.equal(parseReviewVerdict('我核对过，没有看到 VERDICT: CLEAN 这种写法。\n继续说明').kind, 'unknown');
+  assert.equal(parseReviewVerdict(`${Array.from({ length: 12 }, (_, i) => `第 ${i + 1} 行过程`).join('\n')}\nVERDICT: CHANGES`).kind, 'unknown', '只扫开头几行');
 });
 
 test('回传文案：已合并→收尾；CHANGES→已串返工、不要自己再派；待主人确认；无关结论不叫醒', () => {
@@ -262,6 +267,28 @@ test('缺 --head 的 gh pr create：回退会话项目当前分支登记；取�
   const h = fakeSweeper({ resolveBranch: async () => { throw new Error('git 失败'); } });
   h.world.audit = [audit('gh pr create --title t')];
   assert.deepEqual((await h.sweeper.sweep()).requested, []);
+});
+
+test('cd <worktree> && gh pr create 缺 --head：按命令目录解析分支与远端，空缓存可重试补登并归一到主 checkout', async () => {
+  const wt = '/p/.worktrees/wt';
+  assert.deepEqual(parsePrCreate(`cd ${wt} && gh pr create --title "t"`), { head: null, repo: null, base: null, cwd: wt });
+  const parsed = findCreatedPrs([audit(`cd .worktrees/wt && gh pr create --title t`)], { now: T0 });
+  assert.equal(parsed[0].cwd, wt);
+
+  const seenProjects = [];
+  const f = fakeSweeper({
+    resolveBranch: async ({ project }) => { seenProjects.push(project); return project === wt ? 'fix/x' : 'main'; },
+    repoOf: async project => (project === wt || project === '/p' ? 'o/r' : null),
+    rootOf: async project => (project === wt ? '/p' : null),
+  });
+  f.world.audit = [audit(`cd ${wt} && gh pr create --title t`, { project: '/other' })];
+  // 预置旧逻辑留下的空缓存：主目录在 main 上被钉成 ''，修复后应重试并按 cd 目录补登
+  writeFileSync(path.join(f.root, SWEEP_STATE_FILE), JSON.stringify({ prs: {}, reported: {}, resolved: { 'sess-a:tc-1': '' } }));
+  f.world.audit[0].toolCallId = 'tc-1';
+  const result = await f.sweeper.sweep();
+  assert.deepEqual(result.requested, [42]);
+  assert.deepEqual(seenProjects, [wt]);
+  assert.equal(JSON.parse(f.posted[0].detail).project, '/p');
 });
 
 test('投复审失败不推进轮次；返工被阻塞会叫醒作者', async () => {

@@ -1,0 +1,109 @@
+// 本地中台库只读取样：按轮次编号增量读已结束轮次（不再走 /v1/state 翻页）。
+// 依据：hub.db 的 runs 行自带 usage（tokens/费用）；按 id 水位增量查询走 projection_runs_0 索引，
+// 实测 472 行 4ms，而一次 /v1/state 查询 5–19 秒、483KB —— 后者曾把单线程中台压满。
+import { DatabaseSync } from 'node:sqlite';
+import path from 'node:path';
+
+// 已结束与在跑两类都要读：在跑轮次要记「节点最近一轮」，结束后再刷新用量。
+// 查询走 projection_runs_0（collection,state,id）索引。
+const RUN_STATES = ['done', 'nothing', 'failed', 'error', 'cancelled', 'canceled', 'refusal', 'refused', 'claimed', 'queued', 'unknown'];
+const RUNS_SQL = `SELECT data FROM projections
+  WHERE collection = 'runs'
+    AND json_extract(data, '$.state') IN (${RUN_STATES.map(() => '?').join(',')})
+    AND json_extract(data, '$.id') > ?
+  ORDER BY json_extract(data, '$.id') ASC
+  LIMIT ?`;
+
+function toRun(row) {
+  const usage = typeof row.usage === 'string' && row.usage ? (() => { try { return JSON.parse(row.usage); } catch { return null; } })() : (row.usage || null);
+  return {
+    id: Number(row.id),
+    rule: row.rule || '',
+    agent: row.agent || '',
+    state: row.state || '',
+    attempts: Number(row.attempts) || 1,
+    createdAt: row.created_at || null,
+    claimedAt: row.claimed_at || null,
+    finishedAt: row.finished_at || null,
+    notBefore: row.not_before || null,
+    summary: row.summary || '',
+    error: row.error || '',
+    link: row.link || '',
+    session: row.session || null,
+    usage,
+    events: [],
+  };
+}
+
+// 读不到库必须显式失败：静默返回 [] 会被上层当成「已追平」，把冻结的累计显示成已对账。
+const unreadable = (file, cause) => {
+  const error = new Error(`本地中台库不可读（${file}）：${cause?.message || cause}`);
+  error.code = 'USAGE_DB_UNREADABLE';
+  return error;
+};
+
+// 返回 (afterId, limit) => Promise<run[]>（按 id 升序，调用方用水位推进）；
+// 同时挂 .byIds(ids) 供在跑轮次回读。库不可用时抛错，绝不冒充「没有新轮次」。
+export function createUsageRunsReader(root, { filename = 'hub.db' } = {}) {
+  const file = path.join(root, filename);
+  let db = null;
+  let opened = false;
+  let openError = null;
+  const open = () => {
+    if (opened) {
+      if (!db) throw openError;
+      return db;
+    }
+    opened = true;
+    try {
+      db = new DatabaseSync(file, { readOnly: true });
+      db.exec('PRAGMA busy_timeout = 2000');
+    } catch (error) { db = null; openError = unreadable(file, error); }
+    if (!db) throw openError;
+    return db;
+  };
+  return async (afterId, limit) => {
+    const handle = open();
+    let runs;
+    try {
+      const rows = handle.prepare(RUNS_SQL).all(...RUN_STATES, Number(afterId) || 0, Number(limit) || 500);
+      runs = rows.map(row => toRun(JSON.parse(row.data)));
+    } catch (error) {
+      throw error?.code === 'USAGE_DB_UNREADABLE' ? error : unreadable(file, error);
+    }
+    if (!runs.length) return runs;
+    // 轮次自己触发的事件 subject（如 DAG 节点 id）用于节点归集：run_events → events。
+    const ids = runs.map(run => run.id);
+    const placeholders = ids.map(() => '?').join(',');
+    try {
+      const links = handle.prepare(`SELECT json_extract(data,'$.run_id') AS run_id, json_extract(data,'$.event_id') AS event_id
+        FROM projections WHERE collection = 'run_events' AND json_extract(data,'$.run_id') IN (${placeholders})`).all(...ids);
+      const eventIds = links.map(link => Number(link.event_id)).filter(Boolean);
+      if (eventIds.length) {
+        const eph = eventIds.map(() => '?').join(',');
+        const events = handle.prepare(`SELECT json_extract(data,'$.id') AS id, json_extract(data,'$.subject') AS subject
+          FROM projections WHERE collection = 'events' AND json_extract(data,'$.id') IN (${eph})`).all(...eventIds);
+        const subjectOf = new Map(events.map(event => [Number(event.id), event.subject || '']));
+        const byRun = new Map();
+        for (const link of links) {
+          const subject = subjectOf.get(Number(link.event_id));
+          if (!subject) continue;
+          const list = byRun.get(Number(link.run_id)) || [];
+          list.push({ subject });
+          byRun.set(Number(link.run_id), list);
+        }
+        for (const run of runs) run.events = byRun.get(run.id) || [];
+      }
+    } catch { /* 事件关联失败不影响用量入账 */ }
+    return runs;
+  };
+  read.byIds = async ids => {
+    const list = (Array.isArray(ids) ? ids : []).map(Number).filter(id => Number.isSafeInteger(id) && id > 0);
+    if (!list.length) return [];
+    const handle = open();
+    const placeholders = list.map(() => '?').join(',');
+    const rows = handle.prepare(`SELECT data FROM projections WHERE collection = 'runs' AND json_extract(data,'$.id') IN (${placeholders})`).all(...list);
+    return rows.map(row => toRun(JSON.parse(row.data)));
+  };
+  return read;
+}

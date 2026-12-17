@@ -7,9 +7,10 @@ import { routePrEvents } from '../src/pr-dispatch-router.mjs';
 try {
   const config = loadConsoleConfig();
   const context = JSON.parse(readFileSync(process.env.AGENT_AUTOLOOP_CONTEXT, 'utf8'));
-  const count = await routePrEvents({ events: context.events, project: process.cwd(), readRules: () => JSON.parse(readFileSync(config.rulesFile, 'utf8')).rules || [],
+  const result = await routePrEvents({ events: context.events, project: process.cwd(), readRules: () => JSON.parse(readFileSync(config.rulesFile, 'utf8')).rules || [],
     postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', auth: 'source', body: event }) });
-  console.log(`PR 分档路由已投递 ${count} 条事件`);
+  const skipped = result.stale.length ? `；跳过 ${result.stale.length} 条已被新提交取代的事件（PR #${result.stale.join('、#')}），等巡检按新提交重投` : '';
+  console.log(`PR 分档路由已投递 ${result.dispatched} 条事件${skipped}`);
 } catch (error) {
   console.error(`PR 分档路由失败：${error.message}`);
   process.exitCode = 1;
