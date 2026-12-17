@@ -97,19 +97,26 @@ function validNodes(value) {
 }
 
 
-// 老台账没有水位时，从已入账的轮次号推出起点，避免从头重放历史（重放会重算已记过的轮次）。
+// 老台账没有水位时，从**已入账**的轮次号推出起点，避免从头重放历史（重放会重算已记过的轮次）。
+// 只有 counted / billingByRun 算已入账：pending/unsettled 是未结轮次，nodes 还含在跑轮次，
+// 它们只能出现在窗口内、不能抬高水位——按全体最大值取会把「已入账最大号」到「未结最大号」
+// 之间的轮次永久挤出读取窗口（升级即漏计，pending 也永不清账）。
+// 也不能把它们往窗口里拽到底：水位压到早已读过的号以下，会重放超出 counted 去重窗口的历史轮次，
+// 变成重复计费；落在前沿之后的未结轮次留在 unsettled 里按「待核实」如实呈现。
 function inferWatermark(ledger) {
   let max = -1;
   for (const entry of Object.values(ledger?.rules || {})) {
     for (const id of entry?.counted || []) if (isNum(id) && id > max) max = id;
     for (const key of Object.keys(entry?.billingByRun || {})) { const id = Number(key); if (isNum(id) && id > max) max = id; }
-    for (const item of entry?.pending || []) { const id = Number(item?.id ?? item); if (isNum(id) && id > max) max = id; }
-    for (const id of entry?.unsettled || []) if (isNum(id) && id > max) max = id;
   }
-  for (const byNode of Object.values(ledger?.nodes || {})) {
-    for (const round of Object.values(byNode || {})) { const id = Number(round?.id); if (isNum(id) && id > max) max = id; }
+  if (max >= 0) return max;
+  // 一笔都没入账时没有重放风险：从最早的在册未结轮次之前起读，保证它落在窗口内。
+  let floor = null;
+  for (const entry of Object.values(ledger?.rules || {})) {
+    for (const item of entry?.pending || []) { const id = Number(item?.id ?? item); if (isNum(id) && (floor === null || id < floor)) floor = id; }
+    for (const id of entry?.unsettled || []) if (isNum(id) && (floor === null || id < floor)) floor = id;
   }
-  return max;
+  return floor === null ? -1 : floor - 1;
 }
 
 export function readLedger(root) {
@@ -627,7 +634,18 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
   if (pruned) dirty = true;
   while (processed < maxRuns) {
     const want = Math.min(batchSize, maxRuns - processed);
-    const runs = await readRuns(watermark, want);
+    let runs;
+    try {
+      runs = await readRuns(watermark, want);
+    } catch (error) {
+      // 本地库打不开/查询失败（备份替换、权限变化、运行目录指错）：此时累计是冻结的旧值，
+      // 不能当成「已追平」，退回「历史补全中」；恢复后从同一水位继续补，不丢账。
+      if (ledger.complete !== false) {
+        ledger.complete = false;
+        try { persistLedger(config.root, ledger); } catch { /* 落盘失败交给上层退避 */ }
+      }
+      throw error;
+    }
     if (!Array.isArray(runs) || !runs.length) { caughtUp = true; break; }
     await processPage({ runs });
     // 水位只推进到「本批第一条未结束轮次」之前：在跑轮次下一轮还要再读一次（结束后刷新用量）。

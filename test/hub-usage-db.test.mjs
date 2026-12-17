@@ -35,7 +35,11 @@ test('本地中台库读取：按轮次编号增量取数，带用量与事件�
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('库文件缺失时返回空数组，不抛错', async () => {
-  const read = createUsageRunsReader(mkdtempSync(path.join(tmpdir(), 'hub-usage-none-')));
-  assert.deepEqual(await read(0, 10), []);
+test('库文件缺失或不可读时抛可识别错误，不静默当成「没有新轮次」', async () => {
+  // 静默返回空数组会被上层当成「已追平」，把冻结的累计显示成已对账（PR #1179 审阅 P2-1）。
+  const dir = mkdtempSync(path.join(tmpdir(), 'hub-usage-none-'));
+  try {
+    const read = createUsageRunsReader(dir);
+    await assert.rejects(read(0, 10), error => error.code === 'USAGE_DB_UNREADABLE');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

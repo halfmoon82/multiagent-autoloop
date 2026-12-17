@@ -35,25 +35,42 @@ function toRun(row) {
   };
 }
 
-// 返回 (afterId, limit) => Promise<run[]>；按 id 升序，调用方用水位推进。
+// 读不到库必须显式失败：静默返回 [] 会被上层当成「已追平」，把冻结的累计显示成已对账。
+const unreadable = (file, cause) => {
+  const error = new Error(`本地中台库不可读（${file}）：${cause?.message || cause}`);
+  error.code = 'USAGE_DB_UNREADABLE';
+  return error;
+};
+
+// 返回 (afterId, limit) => Promise<run[]>（按 id 升序，调用方用水位推进）；
+// 同时挂 .byIds(ids) 供在跑轮次回读。库不可用时抛错，绝不冒充「没有新轮次」。
 export function createUsageRunsReader(root, { filename = 'hub.db' } = {}) {
   const file = path.join(root, filename);
   let db = null;
   let opened = false;
+  let openError = null;
   const open = () => {
-    if (opened) return db;
+    if (opened) {
+      if (!db) throw openError;
+      return db;
+    }
     opened = true;
     try {
       db = new DatabaseSync(file, { readOnly: true });
       db.exec('PRAGMA busy_timeout = 2000');
-    } catch { db = null; }
+    } catch (error) { db = null; openError = unreadable(file, error); }
+    if (!db) throw openError;
     return db;
   };
   return async (afterId, limit) => {
     const handle = open();
-    if (!handle) return [];
-    const rows = handle.prepare(RUNS_SQL).all(...RUN_STATES, Number(afterId) || 0, Number(limit) || 500);
-    const runs = rows.map(row => toRun(JSON.parse(row.data)));
+    let runs;
+    try {
+      const rows = handle.prepare(RUNS_SQL).all(...RUN_STATES, Number(afterId) || 0, Number(limit) || 500);
+      runs = rows.map(row => toRun(JSON.parse(row.data)));
+    } catch (error) {
+      throw error?.code === 'USAGE_DB_UNREADABLE' ? error : unreadable(file, error);
+    }
     if (!runs.length) return runs;
     // 轮次自己触发的事件 subject（如 DAG 节点 id）用于节点归集：run_events → events。
     const ids = runs.map(run => run.id);
@@ -80,4 +97,13 @@ export function createUsageRunsReader(root, { filename = 'hub.db' } = {}) {
     } catch { /* 事件关联失败不影响用量入账 */ }
     return runs;
   };
+  read.byIds = async ids => {
+    const list = (Array.isArray(ids) ? ids : []).map(Number).filter(id => Number.isSafeInteger(id) && id > 0);
+    if (!list.length) return [];
+    const handle = open();
+    const placeholders = list.map(() => '?').join(',');
+    const rows = handle.prepare(`SELECT data FROM projections WHERE collection = 'runs' AND json_extract(data,'$.id') IN (${placeholders})`).all(...list);
+    return rows.map(row => toRun(JSON.parse(row.data)));
+  };
+  return read;
 }
