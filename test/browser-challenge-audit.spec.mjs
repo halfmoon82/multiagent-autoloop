@@ -565,15 +565,19 @@ try {
 
   // 移动端总览「项目任务进度」右上角源码优化体检入口与弹窗
   await mobilePage.locator('[data-core-section="projects"] [data-action="open-source-audit"]').waitFor();
-  // 体检表只在打开时取一次项目快照；等移动端首轮数据到位（项目进度不再显示“正在读取”）再打开，
-  // 否则项目下拉为空、启动按钮按设计保持禁用（先加载后打开是可复现的正确路径）。
-  await mobilePage.waitForFunction(
-    () => !(document.querySelector('[data-core-section="projects"]')?.textContent || '').includes('正在读取项目任务进度'),
-    undefined,
-    { timeout: 15_000 },
-  );
-  await mobilePage.locator('[data-core-section="projects"] [data-action="open-source-audit"]').click();
-  await mobilePage.locator('[data-audit-sheet]').waitFor();
+  // 体检表只在打开那一刻取一次项目快照：移动端首轮数据还没到时，项目下拉为空、启动按钮按设计禁用，
+  // 等多久都不会自己变（关掉重开才会用新快照重建）。真信号是下拉里出现项目选项——为空就关掉重开。
+  for (let attempt = 0; ; attempt += 1) {
+    await mobilePage.locator('[data-core-section="projects"] [data-action="open-source-audit"]').click();
+    await mobilePage.locator('[data-audit-sheet]').waitFor();
+    const ready = await mobilePage
+      .waitForFunction(() => document.querySelectorAll('[data-audit-project] option').length > 0, undefined, { timeout: 1_500 })
+      .then(() => true, () => false);
+    if (ready) break;
+    if (attempt >= 19) throw new Error('移动端体检表打开 20 次仍拿不到项目列表');
+    await mobilePage.locator('[data-audit-sheet] button').filter({ hasText: '取消' }).click();
+    await mobilePage.waitForTimeout(300);
+  }
   await mobilePage.waitForFunction(() => !document.querySelector('[data-action="start-source-audit"]')?.disabled);
   await mobilePage.locator('[data-action="start-source-audit"]').click();
   await mobilePage.locator('[data-core-section="projects"] .source-audit-card[data-audit-status="active"]').waitFor();
