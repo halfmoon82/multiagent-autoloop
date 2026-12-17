@@ -184,7 +184,9 @@ const hub = await fakeHub((req, res) => {
   if (req.url.endsWith('/resume')) { snapshot.lines[0].paused = null; return json(res, { changed: true }); }
   return json(res, { ok: true });
 });
-const consoleServer = createConsoleServer({ hubUrl: hub.url, ownerKey: 'not-returned', sourceKey: 'source-key', rulesFile, cliPath, root, projectRoots: [root] }, schedulingSessions);
+// 台账改读本地中台库：用同一份夹具轮次注入读取器（含历史页与首页在跑轮次）。
+const usageRuns = async (after, limit) => [...(snapshot.runs || []), ...historyRuns].filter(run => Number(run.id) > after).sort((a, b) => Number(a.id) - Number(b.id)).slice(0, limit);
+const consoleServer = createConsoleServer({ hubUrl: hub.url, ownerKey: 'not-returned', sourceKey: 'source-key', rulesFile, cliPath, root, projectRoots: [root], usageRuns }, schedulingSessions);
 const url = await listen(consoleServer);
 let context;
 try {

@@ -551,8 +551,9 @@ export function findCreatedPrs(audit, { now = Date.now(), lookbackMs = LOOKBACK_
     const at = Date.parse(entry.at);
     if (!Number.isFinite(at) || now - at > lookbackMs) continue;
     const parsed = parsePrCreate(entry.command);
-    if (!parsed) continue; // 缺 --head（或被审计截断）时 head 为 null，由巡检回退到会话当前分支
-    found.push({ entryKey: `${entry.session}:${entry.toolCallId ?? entry.at}`, session: entry.session, project: entry.project ?? null, at: entry.at, head: parsed.head, repo: parsed.repo, base: parsed.base });
+    if (!parsed) continue; // 缺 --head（或被审计截断）时 head 为 null，由巡检回退到命令 cd 目录或会话项目分支
+    const cwd = parsed.cwd ? path.resolve(entry.project || process.cwd(), parsed.cwd) : null;
+    found.push({ entryKey: `${entry.session}:${entry.toolCallId ?? entry.at}`, session: entry.session, project: entry.project ?? null, at: entry.at, head: parsed.head, repo: parsed.repo, base: parsed.base, ...(cwd ? { cwd } : {}) });
   }
   return found;
 }
@@ -1312,12 +1313,14 @@ export function createPrReviewSweeper({
 
       // 1. 登记：作者会话开了 PR → 请求审阅。
       for (const created of findCreatedPrs(await readAudit(), { now: at })) {
+        // 跨目录开 PR（如 cd <worktree> && gh pr create）时，以命令里的目录核对分支与远端，而非会话主目录。
+        const workProject = created.cwd && path.isAbsolute(created.cwd) ? created.cwd : created.project;
         if (!created.head) {
-          // 缺 --head：只在第一次见到这条审计时解析一次并钉住结果（含「跳过」），
-          // 之后分支再切换也不会把同一条命令误认成别的 PR。
-          if (!(created.entryKey in state.resolved)) {
+          // 缺 --head：解析到有效分支后按审计条目钉住，避免之后切换分支误登别的 PR；
+          // 此前未取到有效分支（空值，如会话主目录在 main 上）允许重试，修复上线后可自动补登。
+          if (!state.resolved[created.entryKey]) {
             let branch = null;
-            try { branch = await resolveBranch({ project: created.project }); } catch { branch = null; }
+            try { branch = await resolveBranch({ project: workProject }); } catch { branch = null; }
             state.resolved[created.entryKey] = branch && !['main', 'master'].includes(branch) ? branch : '';
           }
           created.head = state.resolved[created.entryKey];
@@ -1326,31 +1329,33 @@ export function createPrReviewSweeper({
         const existingBeforeLookup = findTrackedPrKey(state.prs, created.repo, created.head);
         if (existingBeforeLookup && state.prs[existingBeforeLookup]?.number) continue;
         let pr;
-        try { pr = await lookupWithRepoAliases(lookupPr, { repo: created.repo, head: created.head, project: created.project }); }
+        try { pr = await lookupWithRepoAliases(lookupPr, { repo: created.repo, head: created.head, project: workProject }); }
         catch (error) { result.errors.push(`${created.session}：查 PR 失败：${error.message}`); continue; }
         if (!pr?.number || skipReview(pr)) continue;
         const repo = pr.repo || created.repo;
         const existingKey = findTrackedPrKey(state.prs, repo, created.head) || findTrackedPrByNumber(state.prs, repo, pr.number);
         if (existingKey && state.prs[existingKey]?.number) continue;
         const author = await resolveAuthorSession({
-          root, session: created.session, project: created.project, sessions: await getLiveSessions(), dagRuns: await getDagRuns(),
+          root, session: created.session, project: workProject, sessions: await getLiveSessions(), dagRuns: await getDagRuns(),
           repo, pr: pr.number, branch: created.head, rootOf, entry: created, cache: sessionCache,
         });
         const effectiveSession = author.session || created.session;
         const key = (created.repo || author.resolvedFromWorker) ? `${repo || ''}#${created.head}` : `${created.repo || ''}#${created.head}`;
         // 按 PR 所在项目路由：项目远端必须就是 PR 仓库，且项目已有审阅规则
-        const routed = await prRouteFor({ repo, project: created.project, rules, repoOf, rootOf });
+        const routed = await prRouteFor({ repo, project: workProject, rules, repoOf, rootOf });
         if (!routed.ok) {
           if (!state.unrouted[key]) { state.unrouted[key] = at; log(`[pr-review-chain] 未登记 ${repo || '?'} PR #${pr.number}：${routed.reason}`); }
           continue;
         }
         const { route } = routed;
+        let trackProject = workProject;
+        try { trackProject = await rootOf(workProject) || workProject; } catch { /* 保留原目录 */ }
         try {
-          await postEvent(buildReviewRequest({ repo, pr: pr.number, branch: created.head, headSha: pr.headSha, session: effectiveSession, project: created.project, round: 1, type: route.reviewType, subject: route.subject(pr.number) }));
+          await postEvent(buildReviewRequest({ repo, pr: pr.number, branch: created.head, headSha: pr.headSha, session: effectiveSession, project: trackProject, round: 1, type: route.reviewType, subject: route.subject(pr.number) }));
         } catch (error) { result.errors.push(`${repo} PR #${pr.number}：投审阅请求失败：${error.message}`); continue; }
         const initialHead = realHeadSha(pr.headSha);
         state.prs[key] = {
-          number: pr.number, repo, session: effectiveSession, project: created.project, branch: created.head, round: 1, at,
+          number: pr.number, repo, session: effectiveSession, project: trackProject, branch: created.head, round: 1, at,
           reviewHead: initialHead,
           ...(initialHead ? { lastReviewedHead: initialHead } : { reviewHeadPending: true }),
         };

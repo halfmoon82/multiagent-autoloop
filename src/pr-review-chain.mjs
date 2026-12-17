@@ -107,8 +107,10 @@ function flagValue(tokens, long, short = null) {
  * --head 取值可带 `owner:branch`，只留分支名；缺 --head 时返回 head=null，由调用方回退当前分支。
  */
 export function parsePrCreate(command) {
+  let cwd = null;
   for (const statement of splitStatements(command)) {
     const tokens = words(statement);
+    if (tokens[0] === 'cd' && tokens.length === 2 && !/[~$*?]/.test(tokens[1])) cwd = tokens[1];
     const at = tokens.findIndex((token, i) => token === 'gh' && tokens[i + 1] === 'pr' && tokens[i + 2] === 'create');
     if (at < 0) continue;
     const rest = tokens.slice(at + 3);
@@ -118,7 +120,7 @@ export function parsePrCreate(command) {
     const base = flagValue(rest, '--base', '-B');
     if (head && !BRANCH_RE.test(head)) return null;
     if (repo && !REPO_RE.test(repo)) return null;
-    return { head: head || null, repo: repo || null, base: base || null };
+    return { head: head || null, repo: repo || null, base: base || null, ...(cwd ? { cwd } : {}) };
   }
   return null;
 }

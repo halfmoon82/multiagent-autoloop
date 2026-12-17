@@ -14,29 +14,40 @@ const PING = '只回复ok两个字母';
 
 /** 各平台最便宜的试活方式（只发一条短提示词，收到任何正常退出即视为恢复）。 */
 const PING_ARGS = {
-  // codebuddy/ACP 直出模式：--acp 去掉后单轮 -p，无会话持续负担
+  // codebuddy/ACP 直出模式：去掉 --acp 或 agy 的 acp 子命令后单轮 -p，无会话持续负担
   // 注意：过滤是 token-exact，--acp=1 / --acp stdio 这类带值形式不会命中，
-  //  当前生产定义都是裸 '--acp'，若以后有变需同步这里。
-  acp: (command) => [...command.map(String).filter((item) => item !== '--acp'), '-p', PING],
+  //  当前生产定义都是裸 '--acp' 或裸 'acp' 子命令，若以后有变需同步这里。
+  acp: (command) => [...command.map(String).filter((item, index) => item !== '--acp' && !(index === 1 && item === 'acp')), '-p', PING],
   // claude CLI：一次性 -p
   claude: (command) => [...command.map(String), '-p', PING],
   // codex CLI：exec 子命令；--model 放在 PROMPT 前，符合 clap 习惯位置
   codex: (command) => [...command.map(String), 'exec', '--model'],
 };
 
+function withoutModelArgs(command) {
+  const result = [];
+  for (let i = 0; i < command.length; i += 1) {
+    if (command[i] === '--model') { i += 1; continue; }
+    if (command[i].startsWith('--model=')) continue;
+    result.push(command[i]);
+  }
+  return result;
+}
+
 /** 把 ping 和 --model 插进命令模板；console-acp 与 acp 共用 CLI 试活方式。 */
 export function probeCommand(agent) {
   if (!agent) return null;
   const builder = PING_ARGS[['console-acp', 'hub-acp'].includes(agent.use) ? 'acp' : agent.use];
   if (!builder) return null;
-  const base = Array.isArray(agent.command) && agent.command.length ? agent.command : agent.program ? [agent.program] : null;
+  const base = Array.isArray(agent.command) && agent.command.length ? agent.command.map(String) : agent.program ? [String(agent.program)] : null;
   if (!base) return null;
   const model = String(agent.model || '').trim() || null;
+  const effectiveBase = model ? withoutModelArgs(base) : base;
   if (agent.use === 'codex') {
     // exec [OPTIONS] [PROMPT]：--model 必须在 PROMPT 前
-    return [...base, 'exec', ...(model ? ['--model', model] : []), PING];
+    return [...effectiveBase, 'exec', ...(model ? ['--model', model] : []), PING];
   }
-  return [...builder(base), ...(model ? ['--model', model] : [])];
+  return [...builder(effectiveBase), ...(model ? ['--model', model] : [])];
 }
 
 function args() {
