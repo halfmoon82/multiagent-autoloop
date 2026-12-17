@@ -127,3 +127,54 @@ test('assertCardQuality 对不合格卡抛出带错误清单的异常', () => {
     return true;
   });
 });
+
+test('F1/F2 质量硬门槛：单选项与纯知晓占位报 OPTIONS_TOO_FEW，兼容字段别名/字符串 recommendation，正交豁免凭据词', () => {
+  // 1) 单选项或「1 个真实选项 + 已处理占位」一律报 OPTIONS_TOO_FEW
+  const single = validateCardQuality({
+    ...goodCard(),
+    options: [{ label: '继续推进', benefit: '本周上线', cost: '需值守两小时' }],
+  });
+  assert.equal(single.ok, false);
+  assert.ok(single.errors.some(e => e.code === 'OPTIONS_TOO_FEW'), JSON.stringify(single.errors));
+
+  const singlePlusAck = validateCardQuality({
+    ...goodCard(),
+    options: [
+      { label: '继续推进', benefit: '本周上线', cost: '需值守两小时' },
+      { label: '知道了', benefit: '', cost: '' },
+    ],
+  });
+  assert.equal(singlePlusAck.ok, false);
+  assert.ok(singlePlusAck.errors.some(e => e.code === 'OPTIONS_TOO_FEW'));
+
+  // 2) 兼容 gain/pros、price/cons、impact、字符串 recommendation + recommendationReason，且正交豁免不含代码路径/堆栈的 API Key / Token / HTTPS
+  const aliased = validateCardQuality({
+    title: '是否现在更换华为推送 API Key 与访问 Token 以恢复 HTTPS 远程提醒？',
+    text: '旧的 API 密钥和 Token 已到期，HTTPS 通知通道暂停推送。',
+    impact: '如果不决定，手机端持续收不到待办通知。',
+    options: [
+      { label: '立即填入新凭据恢复推送', gain: '手机立即恢复实时提醒', price: '需要花 3 分钟到开放平台生成新密钥' },
+      { label: '暂缓到明天上午处理', pros: '今晚无需登录后台操作', cons: '夜间新待办只能在电脑控制台查看' },
+    ],
+    recommendation: '立即填入新凭据恢复推送',
+    recommendationReason: '夜间有批处理任务，及时收到待办提醒更稳妥。',
+  });
+  assert.equal(aliased.ok, true, `合规字段别名与凭据门禁词不应误拦：${JSON.stringify(aliased.errors)}`);
+
+  // 3) 字符串 recommendation 不属于选项标签时报错
+  const mismatch = validateCardQuality({
+    ...goodCard(),
+    recommendation: '不存在的第三项',
+    recommendationReason: '测试推荐项越界',
+  });
+  assert.equal(mismatch.ok, false);
+  assert.ok(mismatch.errors.some(e => e.code === 'RECOMMENDATION_OPTION_MISMATCH' || e.field === 'recommendation'));
+
+  // 4) 含源码路径或堆栈时，即使出现 API Key 仍必须报 TECH_JARGON
+  const leakedCode = validateCardQuality({
+    ...goodCard(),
+    background: 'src/server.mjs 调用 foo.bar() 校验 API Key 时抛 TypeError 堆栈。',
+  });
+  assert.equal(leakedCode.ok, false);
+  assert.ok(leakedCode.errors.some(e => e.code === 'TECH_JARGON'));
+});

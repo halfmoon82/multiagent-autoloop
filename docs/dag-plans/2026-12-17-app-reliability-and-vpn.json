@@ -1,0 +1,294 @@
+{
+  "plan_id": "2026-12-17-app-reliability-and-vpn",
+  "title": "NoMoTo 客户端待办闭环、输入语音保活、官方内嵌应用级 VPN（含同 Wi-Fi 6 位码与无相机粘贴绑定）、决策卡硬门槛、100 倍破框双轨重塑与新登记控制面缺陷（#1125/#1128/#1136/#1139/#1146/#1147）合批修复",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-17",
+  "decisionRef": "决策卡 d-connection-channel-mode-20261217（2026-12-17T02:36:29.149Z）、d-app-vpn-service-host-20261217（02:42:57.950Z）、d-app-vpn-host-confirm-20261217（02:45:47.811Z）、d-100x-challenge-audit-mode-20261217（03:12:33.902Z）、d-100x-challenge-audit-reshape-20261217（03:12:58.400Z）；conversation:e48d8a21-6b47-46f6-b36e-bdb623ca1469 主人 10:59+08:00 确认无相机一键复制备用绑定码、11:00+08:00 要求封死单选与无收益代价劣质决策卡、11:17+08:00 确认 4 分区设计稿并将同 Wi-Fi 6 位对位码纳入 PRD、opt-chain:opt-e4aa9344b153fdc3f264d20e 三平台设计挑战轨 A 补漏、11:57+08:00 扫描纳入远端 6 项新登记开放 Issue（#1147/#1146/#1139/#1136/#1128/#1125）、12:10:12+08:00 控制台界面确认计划并放行落盘",
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "design": {
+    "manifestPath": "docs/design/2026-12-17-app-reliability-and-vpn/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-17-app-reliability-and-vpn/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "inline-prompt-card-gate-and-delegate",
+      "title": "网页与 Mac 页内输入清零 window.prompt、控制面源卡片回溯与专用无编辑退回通道及决策卡入站质量硬门槛",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "1) Mac Electron 内嵌视图调用浏览器 window.prompt() 抛错，导致「待我处理」结案说明、「调度规则」暂停说明、「会话管理」退回修改设计稿与「管理后台」设备重命名失败。2) 控制面发出的待办卡片（项目 · 未识别）在 src/card-delegate.mjs 被判「控制面规则源 run 缺少有效项目」拒退。3) src/card-quality.mjs 仅拦 0 选项且字段别名不兼容，入站待办投影与通知入口未统一拦截单选/无收益代价劣质卡；同时必须严格遵守跨平台挑战 opt-e4aa9344b153fdc3f264d20e F1/F2/F3/F4 边界（在已白名单放行的 public/views.mjs 导出 openInlinePrompt，保持人工门禁优先防吞卡）。",
+        "output": "1) 在 public/views.mjs 导出纯 DOM 页内输入条 openInlinePrompt(hostEl, { kind, label, placeholder, defaultValue, allowEmpty, confirmText })（挂载 [data-inline-prompt]，全 textContent，支持 Enter 提交与 Esc 取消）；public/dom-stable.mjs hasLiveInteraction 纳入 [data-inline-prompt] 防 2 秒轮询销毁；public/app.mjs（resolve/pause/design-revise）与 public/device.mjs（rename）全部改调 openInlinePrompt，public/ 下 prompt( / window.prompt( 清零。2) src/card-delegate.mjs resolveDelegateProject 按 scheduling:<UUID> 只读回查 <root>/console-sessions/<uuid>.workspace.json 与 <uuid>.json 还原合法已登记项目；确属无关联项目的控制面规则卡片返回 { project: null, projectSource: 'control-plane-maintenance', controlPlaneMaintenance: true, projectLabel: '控制台本机维护', reason: null }，delegateOpenCard 对此类卡投递 type:'sched.command'（detail.kind='card.delegate.control-plane'）交由 src/sched-action.mjs 无模型控制面接收器只读核查并在 Hub 接收后结案（绝不绕过 console-acp-worker 工作区闸门）。3) src/card-quality.mjs 复用 realDecisionOptions 强制 substantiveOptions.length >= 2（否则 OPTIONS_TOO_FEW），兼容 benefit/gain/pros、cost/price/cons、字符串 recommendation + 同级 recommendationReason/reason、background/text + reason/decisionReason/impact，并豁免不含代码路径/堆栈的用户侧凭据门禁词（API Key/Token/HTTPS）；src/card-router.mjs 与 src/card-routing.mjs 严格按「isHubFailureNoticeCard > HUMAN_GATES/isExhaustedEscalation（未过质量门最多退回重写 2 次，满 2 次或遇退回环路强制放行 human 附 [系统兜底呈报] 绝不吞必经门禁）> 非门禁质量门拦截退回」裁定；导出 shouldHideCardFromHumanTodo 并在 src/notifier.mjs 接入抑制；更新 scripts/card-filter-evaluate.mjs 断言历史合规卡误拦率为 0 且单选/无收益代价劣质卡拦截率 100%。",
+        "error_behavior": "绝不新增未在 src/server.mjs FILES 白名单注册的 public/*.mjs 静态脚本；绝不静默吞掉凭据/财务/隐私/穷尽升级等必经人工门禁卡；绝不把无项目控制面卡派给 console-acp-worker 编辑进程；Hub 拒收退回事件时保持原卡 open fail-closed；不触碰其他节点文件。",
+        "acceptance_example": "先 RED 后实现：1) test/inline-prompt-web.test.mjs 断言 public/ 下零 prompt( / window.prompt( 调用，且待办结案、规则暂停、设计修改、设备重命名页内展开提交与 2 秒轮询保活通过；2) test/card-delegate.test.mjs 覆盖源会话存档回溯项目成功、无项目控制面卡走 sched.command 无模型接收并结案、Hub 投递失败保持 open；3) test/card-quality.test.mjs、test/card-router.test.mjs、test/card-routing.test.mjs 与 node scripts/card-filter-evaluate.mjs 断言单选项卡/缺收益代价卡 100% 拦截且 notifier 零误推、字符串 recommendation + recommendationReason 合规卡零误拦、必经人工门禁卡改写超限后带兜底标识呈交主人；设计 verifier Surface 1（inline-dialog-and-card-return）通过，npm test 与 git diff --check 全绿。",
+        "design": {
+          "surfaceIds": [
+            "inline-dialog-and-card-return"
+          ]
+        },
+        "files": [
+          "src/card-quality.mjs",
+          "src/card-router.mjs",
+          "src/card-routing.mjs",
+          "src/card-delegate.mjs",
+          "src/sched-action.mjs",
+          "src/notifier.mjs",
+          "scripts/card-filter-evaluate.mjs",
+          "public/dom-stable.mjs",
+          "public/views.mjs",
+          "public/app.mjs",
+          "public/device.mjs",
+          "public/styles.css",
+          "test/card-quality.test.mjs",
+          "test/card-router.test.mjs",
+          "test/card-routing.test.mjs",
+          "test/card-delegate.test.mjs",
+          "test/inline-prompt-web.test.mjs"
+        ]
+      },
+      "issue": 1149,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1149"
+    },
+    {
+      "id": "mobile-input-voice-and-keepalive",
+      "title": "手机 App 待办语音口述与页内说明条、输入/组词/语音原地钉住防刷新打断、草稿暂存与断网非阻塞保活横幅",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "1) 主人在手机 App 处理待办或问题卡时，后台定时刷新整卡重建 DOM 导致输入框失焦收键盘、语音输入被踢出；弱网进入 unreachable 时 app.mjs 把 contentEl.hidden 置 true 导致整屏消失无法查看或操作。2) 主人已确认设计稿 Surface 2（mobile-input-voice-and-keepalive）及挑战 F7/#3/#4 边界。",
+        "output": "1) mobile/app/www/pages/voice.mjs（及必要的 mobile/src/features/voice-input/index.mjs）暴露 ctx.hooks.isVoiceActive(el)（listening 或 transcribing 态为 true）；mobile/app/www/pages/core.mjs 在待办回答框挂载语音口述按钮绑定 ctx.hooks.attachVoice(textarea)，并为手机端待办结案与规则暂停补齐页内说明展开条（[data-inline-prompt]，零 window.prompt）。2) core.mjs renderTodos 与 mobile/app/www/pages/sessions.mjs renderQuestion 改为按卡片 ID 键控原地复用：当卡片内存在 activeElement 聚焦、compositionstart..compositionend 输入法组词、isVoiceActive === true、[data-inline-prompt] 展开或指针按压中时，整棵保留原 DOM 节点不替换（仅增量更新其余卡片与计数角标）。3) 待办草稿与已选选项按 nomoto-todo-draft:<consoleOrigin>:<cardId> 同步写穿 sessionStorage（提交成功、409 idempotent 已办结、切换控制台或解绑时立即清除）；离线点提交失败时原样保留草稿并就地提示恢复连接后点一次重提。4) mobile/app/www/app.mjs 在已解锁且已有首屏内容或未提交草稿时，遭遇断网/unreachable 始终保持 contentEl.hidden = false，仅在顶栏下方展示非阻塞重连横幅（[data-keepalive-banner]，含立即重试与切换控制台），恢复联网 reloadAfterReconnect 时静默同步最新列表且不破坏钉住的编辑节点。",
+        "error_behavior": "未解锁或未绑定的安全门禁屏仍正常拦截，绝不在锁屏态泄露业务内容；切换控制台或解绑时必须清理对应草稿防止跨控制台串草稿；不在本节点修改 src/server.mjs 或 desktop/ 文件。",
+        "acceptance_example": "先 RED 后实现：新增 test/mobile-todo-voice-keepalive.test.mjs 覆盖——① 待办回答框聚焦打字、IME 组词中、isVoiceActive 聆听/转写中及 [data-inline-prompt] 展开期间连续触发 >= 15 次定时刷新（模拟 >= 30 秒），原 textarea 节点引用与焦点 100% 保持不变；② sessionStorage 草稿跨软刷新恢复、离线提交失败保留草稿、409 已办结与解绑自动清草稿；③ 已渲染页面进入 unreachable 时 contentEl.hidden 仍为 false 且渲染 [data-keepalive-banner]；设计 verifier Surface 2 通过，npm test 与 git diff --check 全绿。",
+        "design": {
+          "surfaceIds": [
+            "mobile-input-voice-and-keepalive"
+          ]
+        },
+        "files": [
+          "mobile/app/www/app.mjs",
+          "mobile/app/www/pages/core.mjs",
+          "mobile/app/www/pages/sessions.mjs",
+          "mobile/app/www/pages/voice.mjs",
+          "mobile/src/features/voice-input/index.mjs",
+          "test/mobile-todo-voice-keepalive.test.mjs"
+        ]
+      },
+      "issue": 1150,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1150"
+    },
+    {
+      "id": "vpn-service-and-host-pairing",
+      "title": "官方免账号应用级 VPN 轻量云独立服务包、同 Wi-Fi 6 位码加密局域网配对核与三码单次消费门禁",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "1) 主人经决策卡 d-app-vpn-host-confirm-20261217 与 11:17+08:00 拍板：在一台境内轻量云服务器自建可与 push-service 同机隔离部署的官方免账号应用级 VPN 牵线与兜底中转服务，并提供同 Wi-Fi 自动发现 + 6 位对位码（一次配齐局域网与外网应用级 VPN 凭证）、二维码与无相机备用完整绑定码三合一单次消费绑定。2) 吸收挑战 F5/F6/#5 安全边界：局域网配对仅限 10 分钟显式窗口、零明文令牌、连错 3 次立即作废，本机回环转发严禁提权访问管理后台。",
+        "output": "1) 新增独立服务包 vpn-service/（package.json、src/server.mjs、src/rate-limit.mjs、test/vpn-service.test.mjs，仅用 Node 24 原生 http/https/http2/crypto 与标准 upgrade 多路复用帧，零重型外部依赖，端口与数据目录与 push-service 完全隔离）：支持控制台主机 Ed25519/X25519 公钥身份注册、设备通道鉴权牵线与兜底中转、按 peerId 与 deviceInstallId 独立令牌桶限流、以及 /download 或 >5MB 响应流中转限速（默认 512KB/s 可配）。2) src/device-auth.mjs 扩展单次原子消费 bindingId（10 分钟有效）：一次生成二维码载荷、完整备用绑定串（官方通道为 autoloop://bind?route=<encodedRelay>&peer=<peerId>&fp=<pubFp>&token=<64hex>，自有域名保持 https://<host>/mobile/#bind=<64hex>）与 6 位 CSPRNG 对位码；任一入口兑换成功立即销毁整个 bindingId（二次兑换返 409 BINDING_ALREADY_USED），6 位码连续验错满 3 次立即销毁 bindingId 并记 pair.denied 审计。3) 新增 src/wifi-pair.mjs：仅在活跃 10 分钟配对窗口内临时开启局域网配对监听与同子网私网发现应答（非私网源 IP 直接丢弃，窗口到期/兑换/错满 3 次立即 close 归零端口），握手采用 X25519 临时密钥 + 6 位码 HKDF-SHA256 派生的 AES-256-GCM 加密信封交付 { deviceToken, consoleId, peerId, lanOrigin, vpnRoute }，全程零明文设备令牌。4) 新增 src/app-vpn.mjs：维护本机 0600 vpn-host-key.json、出站连接 vpn-service 并向 127.0.0.1:<consolePort> 回环转发已授权设备请求——硬限制仅允许 /api/mobile/* 且强制注入 x-app-vpn-forward: 1 与设备 x-device-token（严禁转发 /api/devices 等管理路由），revokeDevice 时 1 秒内主动掐断该设备活跃流并通知中转端吊销。",
+        "error_behavior": "控制台主服务保持仅监听 127.0.0.1 不变；未开启配对窗口时局域网配对监听端口数严格为 0；不在仓库或客户端硬编码任何生产服务器私钥或管理员密钥；不触碰 UI 文件与 src/server.mjs（HTTP 路由与三端界面接线由 Wave 2 节点完成）。",
+        "acceptance_example": "先 RED 后实现：1) npm --prefix vpn-service test 覆盖主机注册、设备牵线与多路复用中转、非法票据拒绝、安装身份限流与 >5MB 流限速、吊销秒断；2) test/wifi-6digit-pair.test.mjs 覆盖 10 分钟窗口开关端口归零、非私网 IP 拒绝、X25519+HKDF/AES-GCM 抓包零明文 token、错第 3 次立即作废且原二维码/备用码同步失效、三码任一成功其余并发返回 409；3) test/app-vpn-host.test.mjs 覆盖回环转发拦截 /api/devices 返回 403、仅放行 /api/mobile/* 及解绑秒断流；npm test、npm --prefix vpn-service test 与 git diff --check 全绿。",
+        "files": [
+          "vpn-service/package.json",
+          "vpn-service/src/server.mjs",
+          "vpn-service/src/rate-limit.mjs",
+          "vpn-service/test/vpn-service.test.mjs",
+          "src/app-vpn.mjs",
+          "src/wifi-pair.mjs",
+          "src/device-auth.mjs",
+          "test/app-vpn-host.test.mjs",
+          "test/wifi-6digit-pair.test.mjs"
+        ]
+      },
+      "issue": 1151,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1151"
+    },
+    {
+      "id": "dag-revive-mirror-and-patchwait",
+      "title": "修复 DAG revive 待办被并发 tick 覆盖丢失（#1128）、复活前推镜像 main 吸收链外修复（#1125）与零登记 patchWait 自唤醒（#1139）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "related_issues": [
+        1125,
+        1128,
+        1139
+      ],
+      "contract": {
+        "input": "远端近期新登记的 3 项 DAG 编排内核开放 Issue：1) #1128：reviveNode 在 tick() 锁外修改节点状态，控制器并发 tick 末尾 persist() 用旧内存快照把刚写入的 revive todo 覆盖抹掉（实证连续三次复活未生效）；2) #1125：owned 镜像 refs/heads/main 只在链内节点合并后前推，链外热修合入远端 main 后节点复活重派仍拿旧基线；3) #1139：integration-review 进入零登记补丁等待（patchWait: true, patches: []）时 dueAt 为 null，链外修复合入后也不感知，傻等 1 小时静默兜底才叫醒调度会话。",
+        "output": "1) 修复 #1128：src/dag-controller.mjs 将 reviveNode、registerPatch 等外部节点变更串行纳入对应 runDir 的同根互斥锁（与 tick() 互斥），并在 persist() 写盘前重读磁盘当前节点快照做防御性增量合并（保留磁盘上更新的 reviveSeq/todo 与 waiting.patches 并记审计）。2) 修复 #1125：reattempt / revive 在准备 dev 开发角色与 integration-review 只读整合审阅 worktree 前，显式刷新远端最新 origin/main 前推 owned mirror 的 refs/heads/main（publisher.baseline 支持 refreshRemote:true / syncMainHead），使复活轮次立即吸收链外主干修复；单节点 PR 代码审阅（role === 'review'）严格保持锁定待审 PR head SHA 不变。3) 修复 #1139：parkWaiting 进入 patchWait: true 时记录 anchorMainSha 与 parkedAt，零登记补丁（patches.length === 0）默认设 5 分钟宽限期（unregisteredGraceMs = 300000，支持测试注入）；reviewWaiting 每轮同步检查最新 main HEAD——若 mainHeadSha 已越过 anchorMainSha 且无未合入的已登记补丁，立即自动排入 auto-revive（reason: 'upstream-main-advanced'）在最新 main 重审；若满 5 分钟既无补丁登记、主干也未前推，联动 src/dag-stall.mjs 立即生成带事件去重冷却的唤醒消息通知主调度会话接手。",
+        "error_behavior": "不得破坏 #1105（PR #1134 已合入主干）的 owner-decision 答卡携带回答原文恢复逻辑；review 角色绝不能因刷新 main 而偏离被审 PR 精确提交；唤醒消息严格去敏并按事件 ID 去重防风暴；不触碰 UI 或会话模块文件。",
+        "acceptance_example": "先 RED 后实现：1) test/dag-controller.test.mjs 新增：① 模拟 tick() 停在异步 worker 准备阶段时外部调用 reviveNode → tick 收尾 persist 后 revive todo 100% 保留并在下一轮正常派发（#1128）；② 链外提交推入远端 main 后触发 dev 与 integration-review 节点 revive → 新 worktree HEAD 包含链外新提交，而 review 角色重跑仍精确锁定原 PR head（#1125）；③ integration-review patchWait 零登记时远端 main 前推 → 下轮 tick 自动复活重审（#1139）；2) test/dag-stall.test.mjs 新增：零登记 patchWait 满 5 分钟主干未推进即触发一次唤醒且冷却期内不重复轰炸（#1139）；npm test 与 git diff --check 全绿。",
+        "files": [
+          "src/dag-controller.mjs",
+          "src/dag-stall.mjs",
+          "test/dag-controller.test.mjs",
+          "test/dag-stall.test.mjs"
+        ]
+      },
+      "issue": 1152,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1152"
+    },
+    {
+      "id": "design-dispatch-reliability-and-acp-flake",
+      "title": "修复设计会话落盘派发常灰与选错旧计划（#1146）、派发误投已关会话/漏存档/孤儿链（#1147）及假 ACP 握手偶发超时（#1136）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "standard",
+      "related_issues": [
+        1136,
+        1146,
+        1147
+      ],
+      "contract": {
+        "input": "远端新登记的 3 项设计会话派发与 ACP 测试稳定性 Issue：1) #1146：PRD_GUIDE_PROMPT 与放行通知从未要求计划文件写 status: 'confirmed' 导致落盘后派发按钮常灰，且 inferDesignPlanId 对按最新在前排序的 artifacts 反向从末尾遍历导致多计划时选到最旧那份；2) #1147：dispatchDesignPlan 未检查 .hub.json closed:true 误把口令投给刚关闭会话又新建第二会话双投、#startHubSession 先写 .workspace.json 后建 DAG 最后才写主存档 .json 导致新会话在列表隐身、postTurn 失败时 DAG 已建好在跑但 design-dispatches.json 未写且界面报失败无幂等补投；3) #1136 第一部分：approvePlan 假 ACP 测试使用脆弱的 2 秒等待窗口在 CI 偶发超时。",
+        "output": "1) 修复 #1146：src/prd-guide.mjs（PRD_GUIDE_PROMPT）与 src/scheduling-session.mjs（PLAN_APPROVED_NOTIFY_TEXT）显式写明 docs/dag-plans/<plan>.json 必须带 \"status\": \"confirmed\" 且多业务节点计划必须含 integration-review（integration_review: true, files: []）；修正 inferDesignPlanId 为正向（最新→最旧）优先匹配 status === 'confirmed' 的计划，对 session.planApproved === true 且未标 draft/cancelled 并完整通过 loadNativePlan 预检的最新计划兼容放行，同时支持显式传入 planId 并在 evaluateDesignDispatchReadiness 返回 { ready, reason, planId, availablePlanIds, existingRunId, deliveryPending }。2) 修复 #1147：候选调度会话复用严格过滤内存已关、主存档 endStatus === 'closed' 及 <id>.hub.json closed === true 的会话；#startHubSession（及 src/hub-scheduling-session.mjs 协同处）在投递首轮消息或建链前先把主存档 <id>.json 持久化写穿磁盘；dispatchDesignPlan 执行两阶段幂等持久化——建链（或命中同 planId 在途活跃 runId）后立即将 { planId, specDigest, runId, targetSessionId, deliveryStatus: 'pending', updatedAt } 写入 design-dispatches.json，postTurn 确认送达后更新为 'delivered'；若首次投递失败，返回明确可恢复状态（携带已建 runId 与 targetSessionId），再次调用 dispatchDesignPlan 时仅向存活目标会话（若已关则转投新开会话）幂等补投启动通知，绝不重复创建第二条 DAG。3) 修复 #1136 第一部分：test/fake-acp.mjs 与 test/session-approve-plan.test.mjs 改用确定性就绪/模式切换事件握手与 CI 安全超时（>= 10s）。",
+        "error_behavior": "不得绕过 loadNativePlan 设计基线校验与 session.planApproved 授权校验；不得在补投口令时重复创建 DAG 或向已关闭会话发消息；本节点属纯后端节点，严禁修改任何 public/ 或 mobile/ 前端文件（顶栏派发状态 UI 由 Wave 3 Surface 4 节点承接）。",
+        "acceptance_example": "先 RED 后实现：1) test/design-dispatch.test.mjs 新增回归——① 同一会话先后产出旧新两份计划时默认命中最新计划，提示词含 status:\"confirmed\" 要求，且已放行通过 loadNativePlan 预检的最新计划正常点亮（#1146）；② 同项目旧 Hub 调度会话刚关闭（.hub.json closed:true）时绝不向其投递，仅新建一个主存档立即可见的调度会话投递 1 次（#1147）；③ 模拟建链成功但首次 postTurn 失败 → design-dispatches.json 已记录 runId 且 deliveryPending:true，二次点击仅补投口令、DAG 创建计数严格保持 1（#1147）；2) test/session-approve-plan.test.mjs 连续运行 10 次全绿无超时（#1136）；npm test 与 git diff --check 全绿。",
+        "files": [
+          "src/scheduling-session.mjs",
+          "src/hub-scheduling-session.mjs",
+          "src/prd-guide.mjs",
+          "test/fake-acp.mjs",
+          "test/session-approve-plan.test.mjs",
+          "test/design-dispatch.test.mjs"
+        ]
+      },
+      "issue": 1153,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1153"
+    },
+    {
+      "id": "vpn-client-bind-ui-and-playbook",
+      "title": "管理后台与双客户端三合一绑定界面（同 Wi-Fi 6 位码/扫码/无相机复制粘贴）、内嵌用户态通道桥、四态链路徽标与 Playbook 更新",
+      "depends_on": [
+        "inline-prompt-card-gate-and-delegate",
+        "mobile-input-voice-and-keepalive",
+        "vpn-service-and-host-pairing"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "1) Wave 1 已交付 openInlinePrompt + shouldHideCardFromHumanTodo + 控制面维护退回（Node 1）、手机保活（Node 2）及 vpn-service / wifi-pair / app-vpn / 三码单次消费核（Node 3）。2) 主人已确认设计稿 Surface 3（official-app-vpn-connect）：后台开启官方免域名通道并同时展示同 Wi-Fi 6 位对位码、二维码与带完整寻址/网址的一键复制备用绑定码；手机 APK 与 Mac DMG 内嵌用户态连接（不装第二个软件、不占系统全局 VPN），一次配对同时开通内外网凭证，展示四态链路并同步更新 docs/install/playbook.md。",
+        "output": "1) src/server.mjs 与 src/mobile-write.mjs 接线：① enrichStateCards 接入 shouldHideCardFromHumanTodo 过滤质量改写中/不合格非门禁卡，并为无项目控制面卡填充 projectLabel:'控制台本机维护'，mobile-write cardDelegateRoute 同步放行控制面维护卡退回；② 对带 x-app-vpn-forward: 1 的回环转发请求强制限定 /api/mobile/* 路由隔离；③ 暴露管理后台官方远程通道开关/状态与三合一绑定生成 API。2) public/index.html 与 public/device.mjs 渲染 Surface 3 管理后台界面：官方免域名应用级 VPN 通道开关、运行状态、一次性二维码、同 Wi-Fi 6 位对位码醒目卡片及带完整寻址或自有域名网址的备用绑定码 + 「一键复制」按钮。3) 新增已受 resolveMobileAsset 自动放行的 mobile/src/features/vpn-bind/index.mjs，配合 mobile/app/www/{shell.mjs,app.mjs,index.html}、Android 原生桥 mobile/app/native/**（不调用 android.net.VpnService）及 Mac Electron desktop/**（新增 desktop/src/vpn-client.mjs，不注册系统全局 VPN）：由原生/主进程桥执行同 Wi-Fi 私网发现与 6 位码 X25519+HKDF/AES-GCM 加密兑换（绕开 WebView 混合内容限制）及应用内通道代理（同网直连优先、受阻自动切 vpn-service 多路复用中转）；带 peerId 的控制台统一按 con_${sha256(peerId).slice(0,16)} 派生稳定 consoleId（无 peerId 自有域名 100% 兼容原分区），使内外网切换共享同一令牌与草稿；客户端绑定页并列展示「同 Wi-Fi 自动发现输 6 位码」「粘贴完整备用绑定码连接」「相机扫码/选截图」，顶栏与设置如实显示「点对点直连 / 官方兜底中转 / 目标电脑离线 / 自有域名」四态；desktop/src/main.mjs 标签页同步改为顶部非阻塞重连横幅且清除 desktop/src/ 任何残留 prompt(。4) 同步更新 docs/install/playbook.md（官方免域名通道、同机轻量云隔离部署与三合一绑定说明）。",
+        "error_behavior": "严禁调用操作系统全局 VPN（Android VpnService / macOS NetworkExtension）；严禁让经通道桥转发的请求访问本机管理后台接口；解绑设备必须秒级断开活跃通道并清理对应凭证；自有域名绑定与访问路径保持 100% 向后兼容。",
+        "acceptance_example": "先 RED 后实现：1) test/vpn-client-bind-flow.test.mjs 端到端启动本地临时 vpn-service + 控制台 + 客户端通道桥，验证同 Wi-Fi 6 位码绑定（随后切中转无缝续连且 consoleId 不变）、无相机一键复制备用串粘贴绑定、扫码绑定、四态状态切换、/api/state 劣质卡隐藏与控制面维护卡退回、解绑秒断；2) desktop/test/desktop-vpn-keepalive.test.mjs 验证桌面端三合一绑定、断连非阻塞横幅不白屏与零 prompt(；3) 设计 verifier Surface 3（official-app-vpn-connect）通过，npm test、npm --prefix vpn-service test、npm --prefix desktop test、npm run test:browser 与 git diff --check 全绿。",
+        "design": {
+          "surfaceIds": [
+            "official-app-vpn-connect"
+          ]
+        },
+        "files": [
+          "src/server.mjs",
+          "src/mobile-write.mjs",
+          "public/index.html",
+          "public/device.mjs",
+          "mobile/src/features/vpn-bind/index.mjs",
+          "mobile/app/www/shell.mjs",
+          "mobile/app/www/app.mjs",
+          "mobile/app/www/index.html",
+          "mobile/app/native/AutoLoopVpnBridge.java",
+          "desktop/src/main.mjs",
+          "desktop/src/preload.mjs",
+          "desktop/src/device-view.mjs",
+          "desktop/src/binding-store.mjs",
+          "desktop/src/vpn-client.mjs",
+          "desktop/src/shell.html",
+          "docs/install/playbook.md",
+          "test/vpn-client-bind-flow.test.mjs",
+          "desktop/test/desktop-vpn-keepalive.test.mjs"
+        ]
+      },
+      "issue": 1154,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1154"
+    },
+    {
+      "id": "hundred-x-challenge-and-leap-audit",
+      "title": "100 倍破框早期愿景/方案双阶段挑战与双轨呈报、源码体检量级跃迁勾选子集锁定、顶栏派发状态可视化（#1146/#1147）与浏览器 CI 稳态（#1136）",
+      "depends_on": [
+        "design-dispatch-reliability-and-acp-flake",
+        "vpn-client-bind-ui-and-playbook"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-3",
+      "status": "planned",
+      "complexity": "heavy",
+      "related_issues": [
+        1136,
+        1146,
+        1147
+      ],
+      "contract": {
+        "input": "1) 主人经决策卡 d-100x-challenge-audit-mode-20261217 与 d-100x-challenge-audit-reshape-20261217 拍板并确认设计稿 Surface 4（hundred-x-challenge-and-card-gate）：按卡兹克「100 倍破框法」升级设计挑战与源码体检——支持早期聊清痛点/愿景即一键发起破框挑战，第 1 棒大胆破框、第 2 棒独立回读原始源码验真，回传按双轨呈报（轨 A 工程漏项静默修补，轨 B 验真大胆升维想法单独出规范产品决策卡）；源码体检过滤小修只报量级跃迁项并支持按项勾选、服务端锁定子集建 DAG。2) 承接 Wave 1 Node 5（#1146/#1147）的顶栏设计派发状态/补投 UI 与 #1136 第二部分（test/browser-challenge-audit.spec.mjs 2 秒等待偶发红）。",
+        "output": "1) 早期愿景期 + 方案期 100 倍挑战贯通（src/opt-chain.mjs、src/opt-chain-sweep.mjs、src/scheduling-session.mjs、src/prd-guide.mjs、src/server.mjs、src/mobile-write.mjs、public/views.mjs、public/app.mjs、mobile/app/www/pages/sessions.mjs）：当设计会话尚无成型 PRD 但已有 >=20 字有效用户需求且无未决卡、未放行、有可用平台时判 ready:true, phase:'early-wish'，extractDesignChallengeMaterial 物化愿景快照计算稳定 wishDigest（服务端不再报 409），方案成型期计算 planDigest；升级第 1 棒 100 倍极值许愿破框提示词与第 2 棒强制独立回读原始代码/数据/台账去伪存真提示词；完整结构化双轨结果 { engineeringFixes, boldProposals } 写入 opt-chains/<key>.result.json（会话唤醒摘要严格 <=3900 字，兼容在途 v1 旧链），轨 A 静默吸收零出卡，轨 B 经 scheduling-session 校验生成带完整收益与代价的规范会话决策卡（decisions[]）。2) 源码体检只报量级跃迁项 + 勾选子集服务端冻结（src/opt-chain.mjs、src/server.mjs、src/mobile-write.mjs、public/views.mjs、public/app.mjs、mobile/app/www/pages/core.mjs）：parseSourceAuditOutcome 仅保留带 { id, tier:'leap', title, metricBaseline, expectedLeap, evidenceRef, benefit, risk, files } 的量级跃迁项（minor 项计入 filteredMinorCount 静默归档，无 leap 项则 OPT-AUDIT-STATUS: NONE 不发卡）；buildSourceAuditCard 生成每个选项均带 { label, benefit, cost } 的规范卡片（100% 通过 validateCardQuality）；三端卡片支持勾选 selectedFindingIds，POST /api(/mobile)/source-audits/:id/decision 校验并首次持久化锁定 chain.approvedFindingIds（幂等防并发改选），仅按锁定子集构建 DAG 计划与判定 UI 设计门。3) 闭合 #1146/#1147 顶栏 UI 与 #1136 浏览器测试：设计会话顶栏 .session-action-bar 展示目标 planId（多计划可核对）、已建 runId/目标会话摘要及投递待重试时的「补投调度会话」一键恢复入口；修复 test/browser-challenge-audit.spec.mjs 中 2 秒脆弱响应等待超时为确定性状态等待 + >=10s CI 安全预算；同步更新 docs/install/skills/optimizing-with-first-principles/SKILL.md 与 docs/2026-12-09-first-principles-optimization-playbook.md。",
+        "error_behavior": "迟到旧版本挑战回执按绑定 digest 归档，绝不误放行新版本计划或污染无关会话；未经第 2 棒源码验真的设想不得生成轨 B 决策卡；用户未勾选任何 leap 项点击批准时明确返回 400 提示而非全选执行；严禁破坏前序 Wave 1/Wave 2 已落地的页内输入、卡片硬门槛与 VPN 绑定逻辑。",
+        "acceptance_example": "先 RED 后实现：1) test/opt-chain-100x-dual-track.test.mjs 覆盖早期愿景期 early-wish 物化快照启动不报 409、双轨结果落盘与 <=3900 字唤醒、轨 A 零出卡而轨 B 生成合规 decisions[] 卡、源码体检纯 minor 静默归档零发卡、勾选 leap 子集服务端持久化锁定 approvedFindingIds 且仅选后端项不误撞 UI 设计门；2) test/browser-challenge-audit.spec.mjs 覆盖早期挑战按钮、量级勾选审批及顶栏派发状态展示，连续运行 10 次全绿无 2 秒超时假红（#1136）；3) 设计 verifier Surface 4（hundred-x-challenge-and-card-gate）通过，test/install-skill-links.test.mjs、npm test、npm run test:browser 与 git diff --check 全绿。",
+        "design": {
+          "surfaceIds": [
+            "hundred-x-challenge-and-card-gate"
+          ]
+        },
+        "files": [
+          "src/opt-chain.mjs",
+          "src/opt-chain-sweep.mjs",
+          "src/scheduling-session.mjs",
+          "src/prd-guide.mjs",
+          "src/server.mjs",
+          "src/mobile-write.mjs",
+          "public/views.mjs",
+          "public/app.mjs",
+          "mobile/app/www/pages/core.mjs",
+          "mobile/app/www/pages/sessions.mjs",
+          "docs/install/skills/optimizing-with-first-principles/SKILL.md",
+          "docs/2026-12-09-first-principles-optimization-playbook.md",
+          "test/opt-chain-100x-dual-track.test.mjs",
+          "test/browser-challenge-audit.spec.mjs"
+        ]
+      },
+      "issue": 1155,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1155"
+    },
+    {
+      "id": "integration-review",
+      "title": "只读整合审阅：7 个业务节点合并证据、4 设计面主备校验器、6 项新增开放单闭环、Playbook 同步及 17 项已上线历史旧单复核",
+      "depends_on": [
+        "inline-prompt-card-gate-and-delegate",
+        "mobile-input-voice-and-keepalive",
+        "vpn-service-and-host-pairing",
+        "dag-revive-mirror-and-patchwait",
+        "design-dispatch-reliability-and-acp-flake",
+        "vpn-client-bind-ui-and-playbook",
+        "hundred-x-challenge-and-leap-audit"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "全部 7 个业务节点实际合入 main 的提交与独立审阅结论、可交互 4 设计面基线 docs/2026-12-17-app-reliability-and-vpn-design.html 与主备 verifier、跨平台设计挑战 opt-e4aa9344b153fdc3f264d20e 7 项补漏清单、远端新纳入的 6 项控制面开放 Issue（#1147/#1146/#1139/#1136/#1128/#1125）及 docs/2026-12-17-app-reliability-and-vpn-issues.md 中的 17 项已合入历史旧单表。",
+        "output": "1) 逐节点核对真实合并到 main 的 PR 与 commit SHA、独立审阅 P0–P2 清零证据，核实 public/、mobile/app/www/、desktop/src/ 生产代码零 prompt( / window.prompt( 残留。2) 核对 4 个设计面（inline-dialog-and-card-return、mobile-input-voice-and-keepalive、official-app-vpn-connect、hundred-x-challenge-and-card-gate）主/备 verifier 全通过，卡片硬门槛误拦率 0% 且人工门禁防吞有效，同 Wi-Fi 6 位码加密零明文/3 次销毁/三码单次消费/回环零提权安全边界到位，6 项新登记 Issue（#1147/#1146/#1139/#1136/#1128/#1125）回归与 Playbook/SKILL 文档同步到位。3) 核对 npm test、npm --prefix vpn-service test、npm run test:browser、npm --prefix desktop test、git diff --check 五套验收命令全绿，并逐单复核 issues.md 所列 17 项已在 v2.1.0–v2.3.0 上线历史开放单据的主干代码与测试证据，输出供一键关单的核验清单与双端新安装包/轻量云部署真机待验收步骤。",
+        "error_behavior": "发现任何满足拦截三条件的 P0–P2 缺陷、安全越权或 Playbook 漏更新时，按原 DAG 整合审阅返工契约报 waiting(anchor=upstream) 触发修复复审；绝不把节点 done 等同于 PR 已合并；全程保持工作区只读。",
+        "acceptance_example": "输出完整只读整合审阅报告：列出 7 个业务节点的合并 PR 号与 commit SHA、4 设计面主备校验器结果、五套验收命令实际通过数、6 项新开放 Issue 与 17 项历史旧单逐单核验结论，以及真机与轻量云部署待主人授权事项；工作区零修改。",
+        "files": []
+      },
+      "issue": 1156,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1156"
+    }
+  ],
+  "epic_issue": 1148,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1148"
+}

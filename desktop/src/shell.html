@@ -14,6 +14,7 @@
       <img id="tabbar-logo" alt="NoMoTo 官方图标">
     </span>
     <div id="tabs-list" class="tabs-list" role="tablist"></div>
+    <span id="active-route-badge" class="badge muted" data-route-badge hidden>自有域名</span>
     <button id="btn-downloads" class="dl-entry" type="button" title="下载内容" aria-label="下载内容" aria-expanded="false" aria-controls="downloads-popup" data-active="false" data-indeterminate="false">
       <svg class="dl-ring" viewBox="0 0 36 36" aria-hidden="true">
         <circle class="dl-ring-bg" cx="18" cy="18" r="15" pathLength="100"></circle>
@@ -30,7 +31,7 @@
     <button id="btn-open-notify-settings" class="btn-sm" type="button">打开系统通知设置</button>
   </div>
 
-  <div id="offline-banner" class="banner err shell-banner" role="alert" hidden>
+  <div id="offline-banner" class="banner err shell-banner" role="alert" data-keepalive-banner hidden>
     <span id="offline-banner-text"></span>
     <button id="btn-retry-tab" class="btn-sm" type="button">立即重试</button>
   </div>
@@ -52,15 +53,24 @@
         </div>
       </div>
       <h1 class="bind-heading">绑定控制台</h1>
-      <p class="subtle">在目标控制台网页端「设备授权管理」生成一次性二维码或绑定码：可在下方直接粘贴绑定码、拖入/选择二维码截图识别，或调用本机摄像头扫码。绑定成功后可在标签页同时打开多台控制台。</p>
+      <p class="subtle">并列支持「同 Wi-Fi 自动发现输 6 位码」「粘贴完整备用绑定码连接」「相机扫码/选截图」三合一单次消费绑定（内嵌用户态连接，不装第二个软件、不占系统全局 VPN）。</p>
+      <div class="box-inner" data-wifi-6digit-client>
+        <strong>同 Wi-Fi 自动发现输 6 位码（一次配齐内外网凭证）</strong>
+        <p id="first-wifi-status" class="subtle">在同一局域网内扫描目标电脑并输入屏幕上的 6 位对位码</p>
+        <div class="bind-actions">
+          <button id="first-wifi-discover" class="btn-sm" type="button">📡 扫描同 Wi-Fi 控制台</button>
+          <input id="first-wifi-pin" type="text" maxlength="7" placeholder="输入 6 位对位码" autocomplete="off">
+          <button id="first-wifi-bind" class="btn-sm primary" type="button">6 位码一键绑定</button>
+        </div>
+      </div>
       <form id="first-bind-form" class="bind-form" novalidate>
         <div class="field">
           <label for="first-device-name">设备名称（显示在目标控制台的已授权设备列表）</label>
           <input id="first-device-name" type="text" maxlength="80" placeholder="我的 MacBook Pro" autocomplete="off">
         </div>
         <div class="field">
-          <label for="first-bind-code">绑定二维码内容 / 一次性绑定码（推荐，含控制台地址与配对凭证）</label>
-          <input id="first-bind-code" type="text" placeholder="粘贴目标控制台生成的完整绑定码，或点击下方识别二维码" autocomplete="off">
+          <label for="first-bind-code">备用完整绑定码 / 二维码内容（推荐，含官方寻址 autoloop://bind?... 或自有域名网址）</label>
+          <input id="first-bind-code" type="text" placeholder="粘贴目标控制台一键复制的完整备用绑定码，或点击下方识别二维码" autocomplete="off">
         </div>
         <div class="field">
           <label for="first-fallback-origin">控制台地址（旧版绑定码或直连本机备用）</label>
@@ -70,8 +80,9 @@
           <label for="first-console-name">控制台别名（可选，显示在标签栏与通知副标题）</label>
           <input id="first-console-name" type="text" maxlength="40" placeholder="例如：公司主力机 / 家里 Mac Studio" autocomplete="off">
         </div>
-        <div class="bind-actions">
-          <button id="first-pick-qr" class="btn-sm" type="button">🖼 从图片 / 截图识别二维码</button>
+        <div class="bind-actions" data-backup-bind-paste>
+          <button id="first-paste-bind" class="btn-sm" type="button">📋 粘贴完整备用绑定码连接</button>
+          <button id="first-pick-qr" class="btn-sm" type="button">🖼 相机扫码/选截图</button>
           <button id="first-scan-qr" class="btn-sm" type="button">📷 摄像头扫码</button>
           <button id="first-bind-submit" class="btn-sm primary push-right" type="submit">绑定控制台</button>
         </div>
@@ -99,15 +110,24 @@
         </div>
         <div class="box-inner">
           <h2>＋ 绑定新控制台</h2>
-          <p class="subtle">在目标控制台网页端「设备授权管理」生成一次性二维码或绑定码后粘贴于此：</p>
+          <p class="subtle">支持同 Wi-Fi 自动发现输 6 位码、粘贴完整备用绑定码连接或相机扫码/选截图：</p>
+          <div class="box-inner" data-wifi-6digit-client>
+            <strong>同 Wi-Fi 自动发现输 6 位码</strong>
+            <p id="multi-wifi-status" class="subtle">扫描同局域网开启配对的控制台并输入 6 位码</p>
+            <div class="bind-actions">
+              <button id="multi-wifi-discover" class="btn-sm" type="button">📡 扫描同 Wi-Fi</button>
+              <input id="multi-wifi-pin" type="text" maxlength="7" placeholder="6 位对位码" autocomplete="off">
+              <button id="multi-wifi-bind" class="btn-sm primary" type="button">6 位码一键绑定</button>
+            </div>
+          </div>
           <form id="multi-bind-form" class="bind-form" novalidate>
             <div class="field">
               <label for="multi-device-name">设备名称</label>
               <input id="multi-device-name" type="text" maxlength="80" placeholder="我的 MacBook Pro" autocomplete="off">
             </div>
             <div class="field">
-              <label for="multi-bind-code">绑定二维码内容 / 绑定码</label>
-              <input id="multi-bind-code" type="text" placeholder="粘贴绑定码或选择二维码截图" autocomplete="off">
+              <label for="multi-bind-code">备用完整绑定码 / 二维码内容</label>
+              <input id="multi-bind-code" type="text" placeholder="粘贴完整备用绑定码或选择二维码截图" autocomplete="off">
             </div>
             <div class="field">
               <label for="multi-fallback-origin">备用控制台地址（旧版绑定码时填写）</label>
@@ -117,7 +137,8 @@
               <label for="multi-console-name">控制台别名（可选）</label>
               <input id="multi-console-name" type="text" maxlength="40" placeholder="例如：测试控制台" autocomplete="off">
             </div>
-            <div class="bind-actions">
+            <div class="bind-actions" data-backup-bind-paste>
+              <button id="multi-paste-bind" class="btn-sm" type="button">📋 粘贴完整备用绑定码连接</button>
               <button id="multi-pick-qr" class="btn-sm" type="button">🖼 选截图识别</button>
               <button id="multi-scan-qr" class="btn-sm" type="button">📷 摄像头扫码</button>
               <button id="multi-bind-submit" class="btn-sm primary push-right" type="submit">绑定并在新标签打开</button>

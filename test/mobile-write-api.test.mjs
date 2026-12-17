@@ -597,6 +597,9 @@ test('预览票据：设备鉴权签发，兑换一次性，HTML 流仅预览放
   assert.equal(first.status, 200);
   assert.match(first.headers.get('content-type'), /text\/html/);
   assert.match(first.headers.get('content-security-policy'), /default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'/);
+  // 试听类产物把音频内联成 data:URI，预览 CSP 必须放行本地内联媒体，否则主人只看到播放器不出声。
+  assert.match(first.headers.get('content-security-policy'), /media-src data: blob:/);
+  assert.doesNotMatch(first.headers.get('content-security-policy'), /media-src[^;]*(https?:|\*)/, '媒体源不得放开外连');
   // 沙箱 iframe sandbox="allow-scripts" 没有 allow-same-origin，帧内文档是不透明源；
   // XFO: SAMEORIGIN 的源比对必然失败，浏览器直接拒绝渲染。预览响应不得再带该响应头。
   assert.equal(first.headers.get('x-frame-options'), null, '预览 HTML 不得带拦截沙箱帧的 X-Frame-Options');

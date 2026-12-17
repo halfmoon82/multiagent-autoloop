@@ -8,6 +8,7 @@ import { chromium } from '@playwright/test';
 import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { createOptChainSweeper } from '../src/opt-chain-sweep.mjs';
+import { createDesignDispatchStore } from '../src/scheduling-session.mjs';
 import { optKey } from '../src/opt-chain.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
@@ -89,10 +90,94 @@ const designMobileReady = {
   title: '移动端就绪设计会话',
 };
 
+const designEarlyWish = {
+  ...designReady,
+  id: 'sess-design-early-wish',
+  sessionId: 'acp-design-early-wish',
+  title: '早期愿景期 100 倍挑战会话',
+  messages: [
+    {
+      role: 'user',
+      text: '我希望同局域网设备打开应用无需相机扫码也无需复制长串即可一键配对连接控制台。',
+      at: '2026-12-10T10:02:00Z',
+    },
+  ],
+};
+
+mkdirSync(path.join(repo, 'docs', 'dag-plans'), { recursive: true });
+for (const [pid, ptitle] of [['2026-12-16-older-plan', '旧版计划'], ['2026-12-17-latest-plan', '最新已确认计划']]) {
+  writeFileSync(path.join(repo, 'docs', 'dag-plans', `${pid}.json`), JSON.stringify({
+    plan_id: pid,
+    title: ptitle,
+    status: 'confirmed',
+    nodes: [{
+      id: 'node-1',
+      title: '核心节点',
+      depends_on: [],
+      contract: {
+        input: 'in',
+        output: `out-${pid}`,
+        error_behavior: 'err',
+        acceptance_example: 'npm test',
+        files: ['src/demo.mjs'],
+      },
+    }],
+  }, null, 2));
+}
+
+const designDispatchPending = {
+  ...designReady,
+  id: 'sess-design-dispatch-bar',
+  sessionId: 'acp-design-dispatch-bar',
+  title: '顶栏派发状态与补投设计会话',
+  planApproved: true,
+  decisions: [],
+  artifacts: [
+    { path: 'docs/dag-plans/2026-12-17-latest-plan.json', at: '2026-12-17T10:05:00Z' },
+    { path: 'docs/dag-plans/2026-12-16-older-plan.json', at: '2026-12-16T10:05:00Z' },
+  ],
+};
+
+const schedTarget = {
+  id: 'sess-sched-target',
+  kind: 'scheduling',
+  sessionId: 'acp-sched-target',
+  agent: 'Codex',
+  model: 'gpt-large',
+  project: repo,
+  cwd: repo,
+  title: '主项目调度会话',
+  status: 'idle',
+  statusText: '待命',
+  messages: [],
+  createdAt: '2026-12-17T09:00:00Z',
+  updatedAt: '2026-12-17T10:00:00Z',
+};
+
+let failFirstDispatchSend = true;
 const sessions = {
-  async list() { return [designReady, designGrey, designMobileReady]; },
+  async list() { return [designReady, designEarlyWish, designGrey, designMobileReady, designDispatchPending, schedTarget]; },
   async listArchived() { return []; },
-  async send(_id, text) { return { ok: true, text }; },
+  async send(id, text, opts = {}) {
+    if (id === 'sess-sched-target') {
+      opts.onDagPrepared?.({
+        sessionId: id,
+        targetSessionId: id,
+        targetSessionTitle: schedTarget.title,
+        runId: 'dagrun-top-bar-1147',
+        created: false,
+      });
+      if (failFirstDispatchSend) {
+        failFirstDispatchSend = false;
+        const err = new Error('模拟投递瞬时抖动超时');
+        err.runId = 'dagrun-top-bar-1147';
+        err.targetSessionId = id;
+        throw err;
+      }
+      return { ...schedTarget, passphraseDag: { ok: true, runId: 'dagrun-top-bar-1147' } };
+    }
+    return { ok: true, text };
+  },
   async restoreFromHub() {},
   dispose() {},
 };
@@ -125,6 +210,7 @@ async function completeLatestChain(stageSummaries) {
 const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
 const qr = deviceAuth.createBinding();
 
+const dispatchStore = createDesignDispatchStore({ root });
 const server = createConsoleServer({
   hubUrl: hub.url,
   ownerKey: 'owner-secret-test',
@@ -134,8 +220,9 @@ const server = createConsoleServer({
   deviceAuth,
   optChainSweeper: sweeper,
   optEnvironment: () => ({ platforms: PLATFORMS, settings: {}, detours: [] }),
+  _designDispatchStore: dispatchStore,
   sourceAuditCreateDag: async (chain, plan) => {
-    createdDags.push({ chainId: chain.id, planId: plan.plan_id });
+    createdDags.push({ chainId: chain.id, planId: plan.plan_id, approvedFindingIds: chain.approvedFindingIds || [], nodeCount: plan.nodes.length });
     return { runId: `dagrun-audit-${createdDags.length}`, planId: plan.plan_id };
   },
 }, sessions);
@@ -184,13 +271,21 @@ try {
       error: '控制台响应超时，体检可能已在后台开始，请在列表里查看', code: 'SOURCE_AUDIT_START_UNCERTAIN',
     }) });
   }, { times: 1 });
-  const refreshedAfterTimeout = page.waitForResponse(response => response.url().endsWith('/api/source-audits') && response.request().method() === 'GET', { timeout: 2000 });
+  const refreshedAfterTimeout = page.waitForResponse(
+    response => response.url().endsWith('/api/source-audits') && response.request().method() === 'GET',
+    { timeout: 15_000 },
+  );
   await page.locator('#source-audit-submit').click();
   await refreshedAfterTimeout;
+  await page.waitForFunction(
+    () => (document.getElementById('source-audit-error')?.textContent || '').includes('体检可能已在后台开始'),
+    undefined,
+    { timeout: 15_000 },
+  );
   await page.evaluate(() => { window.__pauseAuditPolling = false; });
-  assert.match(await page.locator('#source-audit-error').innerText(), /体检可能已在后台开始/);
+  assert.match(await page.evaluate(() => document.getElementById('source-audit-error')?.textContent || ''), /体检可能已在后台开始/);
   await page.locator('.js-close-source-audit').first().click();
-  await page.waitForFunction(() => !document.getElementById('source-audit-dialog')?.open);
+  await page.waitForFunction(() => !document.getElementById('source-audit-dialog')?.open, undefined, { timeout: 15_000 });
 
   // 在途体检进度直显于「项目任务进度」
   await page.locator('#source-audit-progress .source-audit-card[data-audit-status="active"]').waitFor();
@@ -200,26 +295,92 @@ try {
   assert.match(runningAuditText, /异构源码挑刺/);
   assert.match(runningAuditText, /工程边界复核/);
 
-  // 3. 后台体检筛出高价值存活项 -> 未批准前绝不建 DAG -> 落「待我处理」确认卡 -> 点批准自动建 DAG
+  // 3. 后台体检只报量级跃迁项（过滤 minor 小修）-> 支持按项勾选 -> 空勾选返回 400 提示不建 DAG -> 勾选子集锁定 approvedFindingIds 建 DAG
   await completeLatestChain([
-    '定位 2 处重复 I/O 与测试耗时瓶颈',
-    'OPT-VERDICT: CONVERGED\n存活 1 项，证伪 1 项',
-    'OPT-AUDIT-STATUS: FINDINGS\n```opt-audit-findings\n{"rejectedCount":1,"findings":[{"title":"按干净提交缓存测试结果","benefit":"重复验测耗时下降 70%","risk":"低","files":["src/cache.mjs"]}]}\n```',
+    '定位 2 处量级跃迁与 1 处边角小修',
+    'OPT-VERDICT: CONVERGED\n存活 2 项量级跃迁，过滤 1 项小修',
+    'OPT-AUDIT-STATUS: FINDINGS\n```opt-audit-findings\n' + JSON.stringify({
+      rejectedCount: 1,
+      findings: [
+        {
+          id: 'leap-test-cache',
+          tier: 'leap',
+          title: '按干净提交缓存测试结果',
+          metricBaseline: '重复验测 180s',
+          expectedLeap: '命中缓存 0.2s（÷900）',
+          evidenceRef: 'src/cache.mjs:1',
+          benefit: '重复验测耗时下降一个数量级以上',
+          risk: '低',
+          files: ['src/cache.mjs'],
+        },
+        {
+          id: 'leap-stream-index',
+          tier: 'leap',
+          title: '归档单次增量索引',
+          metricBaseline: '冷启扫描 900ms',
+          expectedLeap: '增量读取 12ms（÷75）',
+          evidenceRef: 'src/index.mjs:1',
+          benefit: '冷启扫描开销下降九成以上',
+          risk: '低',
+          files: ['src/index.mjs'],
+        },
+        {
+          id: 'minor-rename',
+          tier: 'minor',
+          title: '微调局部变量命名',
+          benefit: '可读性微调',
+          risk: '无',
+          files: ['src/cache.mjs'],
+        },
+      ],
+    }) + '\n```',
   ]);
   assert.equal(createdDags.length, 0, '未经主人点批准前绝不能自动建 DAG');
 
   await page.locator('#refresh').click();
-  await page.waitForFunction(() => Number(document.getElementById('card-count')?.textContent || '0') >= 1);
+  await page.waitForFunction(() => Number(document.getElementById('card-count')?.textContent || '0') >= 1, undefined, { timeout: 15_000 });
   await page.locator('.nav-item[data-view="cards"]').click();
-  await page.locator('.source-audit-approval-card').waitFor();
+  await page.locator('.source-audit-approval-card').waitFor({ timeout: 15_000 });
 
-  const cardText = await page.evaluate(() => document.querySelector('.source-audit-approval-card')?.textContent || '');
-  assert.match(cardText, /按干净提交缓存测试结果/);
-  assert.match(cardText, /存活/);
+  const cardInfo = await page.evaluate(() => {
+    const card = document.querySelector('.source-audit-approval-card');
+    const checks = [...(card?.querySelectorAll('input[data-audit-finding-checkbox]') || [])];
+    return {
+      text: card?.textContent || '',
+      checkboxValues: checks.map(el => el.value),
+      checkedCount: checks.filter(el => el.checked).length,
+    };
+  });
+  assert.match(cardInfo.text, /按干净提交缓存测试结果/);
+  assert.doesNotMatch(cardInfo.text, /微调局部变量命名/, 'minor 小修必须过滤不展示在待办卡');
+  assert.match(cardInfo.text, /存活/);
+  assert.deepEqual(cardInfo.checkboxValues, ['leap-test-cache', 'leap-stream-index']);
+  assert.equal(cardInfo.checkedCount, 2);
 
+  // 全部取消勾选后点批准 -> 服务端 400 提示，绝不全选执行
+  await page.evaluate(() => {
+    for (const cb of document.querySelectorAll('.source-audit-approval-card input[data-audit-finding-checkbox]')) {
+      cb.checked = false;
+      cb.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  });
   await page.locator('[data-action="source-audit-approve"]').click();
-  await page.waitForFunction(() => !document.querySelector('.source-audit-approval-card'));
+  await page.waitForFunction(() => (document.getElementById('notice')?.textContent || '').includes('勾选'), undefined, { timeout: 15_000 });
+  assert.equal(createdDags.length, 0, '未勾选任何 leap 项时绝不能建 DAG');
+
+  // 仅勾选第一项 leap-test-cache 并批准 -> 锁定子集建 1 节点 DAG
+  await page.evaluate(() => {
+    const first = document.querySelector('.source-audit-approval-card input[data-audit-finding-checkbox][value="leap-test-cache"]');
+    if (first) {
+      first.checked = true;
+      first.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  });
+  await page.locator('[data-action="source-audit-approve"]').click();
+  await page.waitForFunction(() => !document.querySelector('.source-audit-approval-card'), undefined, { timeout: 15_000 });
   assert.equal(createdDags.length, 1, '主人点击批准后应自动创建优化 DAG');
+  assert.deepEqual(createdDags[0].approvedFindingIds, ['leap-test-cache']);
+  assert.equal(createdDags[0].nodeCount, 1);
 
   // 4. 第二次后台体检无高价值发现 -> 静默归档到体检历史，不进「待我处理」
   await page.locator('.nav-item[data-view="overview"]').click();
@@ -298,6 +459,71 @@ try {
   const doneSteps = await page.evaluate(() => [...document.querySelectorAll('.session-card[data-session="sess-design-ready"] .pstep')].map(el => el.dataset.stepState));
   assert.deepEqual(doneSteps, ['done', 'done', 'done']);
 
+  // 状态 E：早期愿景期（early-wish，无 PRD 但需求 >=20 字）即点亮绿色可启动 100 倍挑战
+  await page.locator('#session-items [data-action="select-session"][data-id="sess-design-early-wish"]').click();
+  await page.locator('.session-card[data-session="sess-design-early-wish"]').waitFor({ timeout: 15_000 });
+  const earlyWishUi = await page.evaluate(() => {
+    const card = document.querySelector('.session-card[data-session="sess-design-early-wish"]');
+    const btn = card?.querySelector('[data-action="design-challenge"]');
+    return {
+      color: btn?.dataset.challengeColor,
+      status: btn?.dataset.challengeStatus,
+      phase: btn?.dataset.challengePhase,
+      disabled: btn?.disabled,
+    };
+  });
+  assert.equal(earlyWishUi.color, 'green');
+  assert.equal(earlyWishUi.status, 'ready');
+  assert.equal(earlyWishUi.phase, 'early-wish');
+  assert.equal(earlyWishUi.disabled, false);
+
+  // 状态 F（#1146 / #1147 顶栏 UI）：.session-action-bar 展示目标 planId（多计划可核对）、投递失败变为「补投调度会话（已建链 <runId>）」、补投成功后显示绑定 runId 与目标会话摘要
+  await page.locator('#session-items [data-action="select-session"][data-id="sess-design-dispatch-bar"]').click();
+  await page.locator('.session-card[data-session="sess-design-dispatch-bar"]').waitFor({ timeout: 15_000 });
+  const initialDispatchUi = await page.evaluate(() => {
+    const bar = document.querySelector('.session-card[data-session="sess-design-dispatch-bar"] .session-action-bar');
+    const select = bar?.querySelector('[data-dispatch-plan-select]');
+    return {
+      barText: bar?.textContent || '',
+      selectedPlanId: select?.value || bar?.querySelector('[data-dispatch-plan-id]')?.dataset.dispatchPlanId || '',
+      optionCount: select ? select.options.length : 0,
+    };
+  });
+  assert.equal(initialDispatchUi.selectedPlanId, '2026-12-17-latest-plan', '多计划默认命中最新有效 planId');
+  assert.equal(initialDispatchUi.optionCount, 2, '多计划提供核对/切换入口');
+
+  // 第一次点击派发：建链 dagrun-top-bar-1147 成功但首次投递抖动 -> 顶栏变成「补投调度会话」且展示已建 runId
+  await page.locator('.session-card[data-session="sess-design-dispatch-bar"] [data-action="dispatch-plan"]').click();
+  await page.waitForFunction(() => {
+    const btn = document.querySelector('.session-card[data-session="sess-design-dispatch-bar"] [data-action="dispatch-plan"]');
+    return btn?.dataset.dispatchState === 'delivery-pending';
+  }, undefined, { timeout: 15_000 });
+  const pendingRetryUi = await page.evaluate(() => {
+    const card = document.querySelector('.session-card[data-session="sess-design-dispatch-bar"]');
+    const btn = card?.querySelector('[data-action="dispatch-plan"]');
+    const banner = card?.querySelector('[data-dispatch-banner]');
+    return { btnText: btn?.textContent || '', disabled: btn?.disabled, bannerText: banner?.textContent || '' };
+  });
+  assert.match(pendingRetryUi.btnText, /补投调度会话/);
+  assert.match(pendingRetryUi.btnText, /dagrun-top-bar-1147/);
+  assert.equal(pendingRetryUi.disabled, false);
+
+  // 点击「补投调度会话」一键幂等恢复 -> 状态切换为已派发，展示已绑定 runId 与目标调度会话跳转摘要
+  await page.locator('.session-card[data-session="sess-design-dispatch-bar"] [data-action="dispatch-plan"]').click();
+  await page.waitForFunction(() => {
+    const btn = document.querySelector('.session-card[data-session="sess-design-dispatch-bar"] [data-action="dispatch-plan"]');
+    return btn?.dataset.dispatchState === 'dispatched';
+  }, undefined, { timeout: 15_000 });
+  const dispatchedUi = await page.evaluate(() => {
+    const card = document.querySelector('.session-card[data-session="sess-design-dispatch-bar"]');
+    const banner = card?.querySelector('[data-dispatch-banner]');
+    const bar = card?.querySelector('.session-action-bar');
+    return { bannerText: banner?.textContent || '', barText: bar?.textContent || '' };
+  });
+  assert.match(`${dispatchedUi.barText} ${dispatchedUi.bannerText}`, /dagrun-top-bar-1147/);
+  assert.match(dispatchedUi.bannerText, /主项目调度会话/);
+  assert.match(dispatchedUi.bannerText, /打开调度会话/);
+
   // 6. 视口布局验证（1440x900 与 390x844 无横向溢出）
   for (const [width, height] of [[1440, 900], [390, 844]]) {
     await page.setViewportSize({ width, height });
@@ -342,20 +568,60 @@ try {
   await mobilePage.locator('[data-action="start-source-audit"]').click();
   await mobilePage.locator('[data-core-section="projects"] .source-audit-card[data-audit-status="active"]').waitFor();
 
-  // 完成移动端发起的后台源码体检（产出高价值确认卡），验证 core.mjs 设置角标后不被 notify.mjs refresh 覆写回 0
+  // 完成移动端发起的后台源码体检（产出量级跃迁可勾选确认卡），验证 core.mjs 设置角标后不被 notify.mjs refresh 覆写回 0，且支持按项勾选批准
   await completeLatestChain([
     '定位移动端列表重复渲染',
-    'OPT-VERDICT: CONVERGED\n存活 1 项',
-    'OPT-AUDIT-STATUS: FINDINGS\n```opt-audit-findings\n{"rejectedCount":0,"findings":[{"title":"差量更新列表节点","benefit":"减少重排","risk":"低","files":["src/list.mjs"]}]}\n```',
+    'OPT-VERDICT: CONVERGED\n存活 2 项量级跃迁',
+    'OPT-AUDIT-STATUS: FINDINGS\n```opt-audit-findings\n' + JSON.stringify({
+      rejectedCount: 0,
+      findings: [
+        {
+          id: 'mob-leap-diff',
+          tier: 'leap',
+          title: '差量更新列表节点',
+          metricBaseline: '全量重建 320ms',
+          expectedLeap: '差量修补 6ms（÷53）',
+          evidenceRef: 'src/list.mjs:1',
+          benefit: '减少重排数量级提速',
+          risk: '低',
+          files: ['src/list.mjs'],
+        },
+        {
+          id: 'mob-leap-batch',
+          tier: 'leap',
+          title: '轮询合并水位线',
+          metricBaseline: '每分钟 30 次全量拉取',
+          expectedLeap: '无变更仅 1 次轻量校验（流量 -93%）',
+          evidenceRef: 'src/poll.mjs:1',
+          benefit: '移动网络流量大幅下降',
+          risk: '低',
+          files: ['src/poll.mjs'],
+        },
+      ],
+    }) + '\n```',
   ]);
   await mobilePage.locator('[data-tab="todos"]').click();
-  await mobilePage.locator('[data-source-audit-card]').waitFor();
+  await mobilePage.locator('[data-source-audit-card]').waitFor({ timeout: 15_000 });
   // atomic-ok: 页面级触发 notify.refresh 并读取最终原生角标记录，不涉及会被重建的 locator 句柄
   const finalMobileBadge = await mobilePage.evaluate(async () => {
     await window.AutoloopHooks?.notify?.refresh?.({ force: true });
     return window.__nativeBadges.at(-1);
   });
   assert.equal(finalMobileBadge, 1, `移动端待处理源码体检确认卡角标不应被 notify.mjs 覆写为 0，实得 ${finalMobileBadge}`);
+
+  // 移动端勾选子集（仅保留 mob-leap-diff）并批准 -> 服务端锁定 approvedFindingIds=['mob-leap-diff']
+  // atomic-ok: 移动端独立页面的 page-level evaluate 原子切换勾选框并提交
+  await mobilePage.evaluate(() => {
+    const second = document.querySelector('[data-source-audit-card] input[data-audit-finding-checkbox][value="mob-leap-batch"]');
+    if (second) {
+      second.checked = false;
+      second.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  });
+  await mobilePage.locator('[data-source-audit-card] [data-source-audit-action="approve"]').click();
+  await mobilePage.waitForFunction(() => !document.querySelector('[data-source-audit-card]'), undefined, { timeout: 15_000 });
+  assert.equal(createdDags.length, 2);
+  assert.deepEqual(createdDags[1].approvedFindingIds, ['mob-leap-diff']);
 
   // 移动端设计会话并列按钮（绿就绪 + 确认计划 · 放行落盘）
   await mobilePage.locator('[data-tab="sessions"]').click();

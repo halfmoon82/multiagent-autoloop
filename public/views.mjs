@@ -4,6 +4,80 @@ import { billingText, splitRunSections, projectForRun, projectForCard, projectAc
 import { buildSerialView, progressOverview } from './progress-view.mjs';
 import { copyReplyText, splitCopyBlocks, splitPassphrases } from '../mobile/src/features/passphrase/index.mjs';
 export function el(tag, className, text) { const node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node; }
+let inlinePromptSeq = 0;
+export function openInlinePrompt(hostEl, {
+  kind = 'input',
+  label = '请输入说明',
+  placeholder = '',
+  defaultValue = '',
+  allowEmpty = true,
+  confirmText = '确认',
+  cancelText = '取消',
+} = {}) {
+  if (!hostEl) return Promise.resolve(null);
+  const existing = hostEl.querySelector?.('[data-inline-prompt]');
+  if (existing && typeof existing._cancelInlinePrompt === 'function') existing._cancelInlinePrompt();
+  else if (existing?.remove) existing.remove();
+  return new Promise(resolve => {
+    let settled = false;
+    const sheet = el('div', 'inline-sheet');
+    const kindText = String(kind || 'input');
+    sheet.dataset.inlinePrompt = kindText;
+    sheet.setAttribute?.('data-inline-prompt', kindText);
+    const inputId = `inline-prompt-${++inlinePromptSeq}`;
+    const labelEl = el('label', 'inline-sheet-label');
+    labelEl.htmlFor = inputId;
+    labelEl.setAttribute?.('for', inputId);
+    labelEl.append(el('strong', '', String(label ?? '')));
+    const input = el('input', 'inline-sheet-input');
+    input.type = 'text';
+    input.id = inputId;
+    input.name = 'inline-prompt';
+    input.placeholder = String(placeholder ?? '');
+    input.value = String(defaultValue ?? '');
+    const hint = el('div', 'inline-sheet-hint');
+    hint.hidden = true;
+    const actions = el('div', 'inline-sheet-actions');
+    const cancelBtn = el('button', 'button secondary', String(cancelText || '取消'));
+    cancelBtn.type = 'button';
+    cancelBtn.dataset.inlineAction = 'cancel';
+    cancelBtn.setAttribute?.('data-inline-action', 'cancel');
+    const confirmBtn = el('button', 'button primary', String(confirmText || '确认'));
+    confirmBtn.type = 'button';
+    confirmBtn.dataset.inlineAction = 'confirm';
+    confirmBtn.setAttribute?.('data-inline-action', 'confirm');
+    actions.append(cancelBtn, confirmBtn);
+    sheet.append(labelEl, input, hint, actions);
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      sheet.remove?.();
+      resolve(value);
+    };
+    const cancel = () => finish(null);
+    const submit = () => {
+      const trimmed = String(input.value ?? '').trim();
+      if (!allowEmpty && !trimmed) {
+        hint.textContent = '请先填写内容后再提交';
+        hint.hidden = false;
+        input.focus?.();
+        return;
+      }
+      finish(trimmed);
+    };
+    sheet._cancelInlinePrompt = cancel;
+    cancelBtn.addEventListener('click', event => { event?.preventDefault?.(); event?.stopPropagation?.(); cancel(); });
+    confirmBtn.addEventListener('click', event => { event?.preventDefault?.(); event?.stopPropagation?.(); submit(); });
+    input.addEventListener('keydown', event => {
+      if (event.isComposing) return;
+      if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); submit(); }
+      else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cancel(); }
+    });
+    hostEl.append(sheet);
+    input.focus?.();
+    if (defaultValue) input.select?.();
+  });
+}
 function empty(container, text) { container.replaceChildren(el('div', 'empty', text)); }
 function badge(text, kind = '') { return el('span', `status ${kind}`, text); }
 const projectText = project => `项目 · ${project}`;
@@ -498,25 +572,49 @@ function renderChallengeSteps(steps = []) {
 
 function designChallengeButtonSpec(challenge) {
   if (!challenge || typeof challenge !== 'object') {
-    return { text: '启动设计挑战（暂不可用）', cls: 'challenge-btn disabled', disabled: true, color: 'grey', status: 'blocked', reason: '正在评估设计挑战就绪条件…', steps: [] };
+    return { text: '启动设计挑战（暂不可用）', cls: 'challenge-btn disabled', disabled: true, color: 'grey', status: 'blocked', phase: '', wishDigest: '', reason: '正在评估设计挑战就绪条件…', steps: [], dualTrack: null };
   }
+  const phase = challenge.phase || (challenge.wishDigest && !challenge.planDigest ? 'early-wish' : '');
+  const wishDigest = challenge.wishDigest || '';
   if (challenge.ready && challenge.color === 'green') {
-    return { text: '⚡ 启动设计挑战（就绪）', cls: 'challenge-btn green', disabled: false, color: 'green', status: 'ready', reason: challenge.reason || '', steps: [] };
+    const label = phase === 'early-wish' ? '🚀 启动 100 倍破框挑战（早期愿景就绪）' : '⚡ 启动 100 倍设计挑战（就绪）';
+    return { text: label, cls: 'challenge-btn green', disabled: false, color: 'green', status: 'ready', phase, wishDigest, reason: challenge.reason || '', steps: [], dualTrack: challenge.dualTrack || null };
   }
   if (challenge.status === 'running') {
-    return { text: `设计挑战运行中（第 ${challenge.round || 1}/${challenge.maxRounds || 2} 轮）…`, cls: 'challenge-btn disabled', disabled: true, color: 'grey', status: 'running', reason: challenge.reason || '', steps: challenge.steps || [] };
+    return { text: `设计挑战运行中（第 ${challenge.round || 1}/${challenge.maxRounds || 2} 轮）…`, cls: 'challenge-btn disabled', disabled: true, color: 'grey', status: 'running', phase, wishDigest, reason: challenge.reason || '', steps: challenge.steps || [], dualTrack: null };
   }
   if (challenge.status === 'done') {
-    return { text: '本版方案已挑战（修改后可再开）', cls: 'challenge-btn disabled', disabled: true, color: 'grey', status: 'done', reason: challenge.reason || '', steps: challenge.steps || [] };
+    const doneText = phase === 'early-wish' ? '本轮早期愿景已挑战（补充后可再开）' : '本版方案已挑战（修改后可再开）';
+    return { text: doneText, cls: 'challenge-btn disabled', disabled: true, color: 'grey', status: 'done', phase, wishDigest, reason: challenge.reason || '', steps: challenge.steps || [], dualTrack: challenge.dualTrack || null };
   }
-  return { text: '启动设计挑战（暂不可用）', cls: 'challenge-btn disabled', disabled: true, color: 'grey', status: 'blocked', reason: challenge.reason || '当前暂不适合启动设计挑战。', steps: [] };
+  return { text: '启动设计挑战（暂不可用）', cls: 'challenge-btn disabled', disabled: true, color: 'grey', status: 'blocked', phase, wishDigest, reason: challenge.reason || '当前暂不适合启动设计挑战。', steps: [], dualTrack: null };
 }
 
-// 设计会话放行后同位「派发调度会话」五态模型（refs/design-dispatch-button.html）：
+// 设计会话放行后同位「派发调度会话」状态模型（含 #1146 目标 planId 与 #1147 已建链补投恢复）：
 // 仅在 planApproved=true 后渲染，与「确认计划 · 放行落盘」占同一按钮位二选一，永不并存。
 function designDispatchButtonSpec(dispatch, ui = null) {
+  const planId = ui?.selectedPlanId || dispatch?.planId || null;
+  const availablePlanIds = Array.isArray(dispatch?.availablePlanIds) ? dispatch.availablePlanIds : [];
+  const runId = dispatch?.existingRunId || dispatch?.runId || null;
   if (ui?.dispatching === true) {
-    return { text: '正在派发…', cls: 'challenge-btn green', disabled: true, color: 'green', state: 'dispatching', reason: '', hint: '', error: '', targetSessionId: null, targetSessionTitle: '' };
+    return { text: '正在派发…', cls: 'challenge-btn green', disabled: true, color: 'green', state: 'dispatching', reason: '', hint: '', error: '', planId, availablePlanIds, runId, targetSessionId: null, targetSessionTitle: '' };
+  }
+  if (dispatch?.status === 'delivery_pending' || dispatch?.deliveryPending === true) {
+    return {
+      text: runId ? `补投调度会话（已建链 ${runId}）` : '补投调度会话',
+      cls: 'challenge-btn green',
+      disabled: false,
+      color: 'green',
+      state: 'delivery-pending',
+      reason: String(dispatch.reason || `DAG 已建链${runId ? `（${runId}）` : ''}，启动通知待补投；点击仅幂等补投口令，不会重复建链`),
+      hint: '',
+      error: '',
+      planId,
+      availablePlanIds,
+      runId,
+      targetSessionId: dispatch.targetSessionId || null,
+      targetSessionTitle: String(dispatch.targetSessionTitle || ''),
+    };
   }
   if (dispatch?.status === 'dispatched' || dispatch?.dispatched === true) {
     return {
@@ -528,15 +626,18 @@ function designDispatchButtonSpec(dispatch, ui = null) {
       reason: '',
       hint: '',
       error: '',
+      planId,
+      availablePlanIds,
+      runId,
       targetSessionId: dispatch.targetSessionId || null,
       targetSessionTitle: String(dispatch.targetSessionTitle || ''),
     };
   }
   if (ui?.error) {
-    return { text: '派发调度会话', cls: 'challenge-btn green', disabled: false, color: 'green', state: 'dispatch-failed', reason: '', hint: '', error: String(ui.error), targetSessionId: null, targetSessionTitle: '' };
+    return { text: '派发调度会话', cls: 'challenge-btn green', disabled: false, color: 'green', state: 'dispatch-failed', reason: '', hint: '', error: String(ui.error), planId, availablePlanIds, runId, targetSessionId: null, targetSessionTitle: '' };
   }
   if (dispatch?.ready && dispatch?.color === 'green') {
-    return { text: '派发调度会话', cls: 'challenge-btn green', disabled: false, color: 'green', state: 'dispatch-green', reason: '', hint: '点击后交给本项目进行中的调度会话；没有就新建一个', error: '', targetSessionId: null, targetSessionTitle: '' };
+    return { text: '派发调度会话', cls: 'challenge-btn green', disabled: false, color: 'green', state: 'dispatch-green', reason: '', hint: '点击后交给本项目进行中的调度会话；没有就新建一个', error: '', planId, availablePlanIds, runId, targetSessionId: null, targetSessionTitle: '' };
   }
   return {
     text: '派发调度会话',
@@ -547,6 +648,9 @@ function designDispatchButtonSpec(dispatch, ui = null) {
     reason: String(dispatch?.reason || '还不能派发：计划文件还没标记为已确认（落盘与登记完成后自动变绿）'),
     hint: '',
     error: '',
+    planId,
+    availablePlanIds,
+    runId,
     targetSessionId: null,
     targetSessionTitle: '',
   };
@@ -595,17 +699,48 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     bar.dataset.challengeBar = session.id;
     const stageInfo = el('div', 'session-action-bar-info');
     const stageText = !session.planApproved
-      ? '阶段：方案评审中 · 未放行落盘'
+      ? (spec.phase === 'early-wish' ? '阶段：早期痛点愿景期（early-wish）· 未放行落盘' : '阶段：方案评审中 · 未放行落盘')
       : (dispatchSpec && dispatchSpec.state !== 'dispatch-gray' ? '阶段：已放行落盘 · 计划已确认' : '阶段：已放行落盘');
     stageInfo.append(
       el('strong', '', '设计方案把关'),
       el('div', 'row-meta', stageText),
     );
+    const activePlanId = dispatchSpec?.planId || session.designDispatch?.planId || null;
+    const planOptions = dispatchSpec?.availablePlanIds || session.designDispatch?.availablePlanIds || [];
+    if (planOptions.length > 1 && dispatchSpec?.state !== 'dispatched') {
+      const planWrap = el('div', 'row-meta');
+      planWrap.style.marginTop = '4px';
+      planWrap.append('目标计划：');
+      const select = el('select', 'compact-select');
+      select.dataset.dispatchPlanSelect = session.id;
+      select.style.fontSize = '12px';
+      select.style.padding = '1px 6px';
+      select.style.maxWidth = '100%';
+      for (const pid of planOptions) {
+        const opt = el('option', '', pid);
+        opt.value = pid;
+        if (pid === activePlanId) opt.selected = true;
+        select.append(opt);
+      }
+      planWrap.append(select);
+      stageInfo.append(planWrap);
+    } else if (activePlanId) {
+      const planChip = el('div', 'row-meta', `目标计划：${activePlanId}${dispatchSpec?.runId ? ` · 已建链 ${dispatchSpec.runId}` : ''}`);
+      planChip.dataset.dispatchPlanId = activePlanId;
+      if (dispatchSpec?.runId) planChip.dataset.dispatchRunId = dispatchSpec.runId;
+      stageInfo.append(planChip);
+    } else if (dispatchSpec?.runId) {
+      const runChip = el('div', 'row-meta', `已建链：${dispatchSpec.runId}`);
+      runChip.dataset.dispatchRunId = dispatchSpec.runId;
+      stageInfo.append(runChip);
+    }
     const barButtons = el('div', 'session-action-bar-buttons');
     const challengeBtn = button(spec.text, 'design-challenge', session.id, spec.cls);
     challengeBtn.disabled = spec.disabled;
     challengeBtn.dataset.challengeColor = spec.color;
     challengeBtn.dataset.challengeStatus = spec.status;
+    if (spec.phase) challengeBtn.dataset.challengePhase = spec.phase;
+    if (spec.wishDigest) challengeBtn.dataset.wishDigest = spec.wishDigest;
     if (spec.reason) challengeBtn.title = spec.reason;
     barButtons.append(challengeBtn);
     if (!session.planApproved) {
@@ -615,6 +750,8 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
       dispatchBtn.disabled = dispatchSpec.disabled;
       dispatchBtn.dataset.dispatchState = dispatchSpec.state;
       dispatchBtn.dataset.dispatchColor = dispatchSpec.color;
+      if (dispatchSpec.planId) dispatchBtn.dataset.planId = dispatchSpec.planId;
+      if (dispatchSpec.runId) dispatchBtn.dataset.runId = dispatchSpec.runId;
       if (dispatchSpec.state === 'dispatching') dispatchBtn.style.opacity = '0.6';
       if (dispatchSpec.reason) dispatchBtn.title = dispatchSpec.reason;
       barButtons.append(dispatchBtn);
@@ -625,12 +762,18 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
       let dispatchBanner = null;
       if (dispatchSpec.state === 'dispatch-gray' && dispatchSpec.reason) {
         dispatchBanner = el('div', 'challenge-banner warn', dispatchSpec.reason);
+      } else if (dispatchSpec.state === 'delivery-pending') {
+        dispatchBanner = el('div', 'challenge-banner warn', dispatchSpec.reason || `DAG 已建链（${dispatchSpec.runId || '在途'}），启动通知待补投`);
       } else if (dispatchSpec.state === 'dispatch-green' && dispatchSpec.hint) {
         dispatchBanner = el('div', 'challenge-banner ok', dispatchSpec.hint);
       } else if (dispatchSpec.state === 'dispatched') {
         dispatchBanner = el('div', 'challenge-banner ok');
         const label = dispatchSpec.targetSessionTitle || (dispatchSpec.targetSessionId ? dispatchSpec.targetSessionId.slice(0, 8) : '调度会话');
-        dispatchBanner.append(`计划已交给调度会话「${label}」`);
+        const summaryParts = [
+          `计划${dispatchSpec.planId ? `（${dispatchSpec.planId}）` : ''}已交给调度会话「${label}」`,
+          ...(dispatchSpec.runId ? [`已建链 ${dispatchSpec.runId}`] : []),
+        ];
+        dispatchBanner.append(summaryParts.join(' · '));
         if (dispatchSpec.targetSessionId) {
           dispatchBanner.append(' · ');
           const jump = button('打开调度会话', 'open-dispatched-session', dispatchSpec.targetSessionId);
@@ -654,6 +797,20 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
       const reasonBanner = el('div', `challenge-banner ${spec.status === 'ready' || spec.status === 'done' ? 'ok' : 'warn'}`, spec.reason);
       reasonBanner.dataset.challengeReason = session.id;
       card.append(reasonBanner);
+    }
+    const dualView = session.dualTrackChallenge || (spec.dualTrack?.dualTrack ? spec.dualTrack : null);
+    if (dualView && (Array.isArray(dualView.engineeringFixes) || Array.isArray(dualView.boldProposals))) {
+      const fixes = Array.isArray(dualView.engineeringFixes) ? dualView.engineeringFixes : [];
+      const bolds = Array.isArray(dualView.boldProposals) ? dualView.boldProposals : [];
+      if (fixes.length || bolds.length) {
+        const dualPanel = el('div', 'challenge-banner ok');
+        dualPanel.dataset.dualTrackChallenge = session.id;
+        dualPanel.append(
+          el('strong', '', '100 倍破框挑战 · 双轨回传摘要：'),
+          `轨 A 工程边界漏项 ${fixes.length} 项（会话静默吸收修补 · 0 次出卡打扰） · 轨 B 经源码验真大胆升维提案 ${bolds.length} 项`,
+        );
+        card.append(dualPanel);
+      }
     }
     if (spec.steps.length) card.append(renderChallengeSteps(spec.steps));
   }
@@ -808,32 +965,77 @@ export function renderDesignConfirmCards(sessions = []) {
   });
 }
 
-export function renderSourceAuditCards(pendingCards = []) {
+export function renderSourceAuditCards(pendingCards = [], selectionMap = null) {
   return (pendingCards || []).map(item => {
     const box = el('article', 'decision-card source-audit-approval-card');
     box.dataset.card = `audit-${item.id}`;
     box.dataset.sourceAuditCard = item.id;
     const top = el('div', 'run-top');
-    const title = item.card?.title || `源码优化体检发现 ${(item.findings || []).length} 项高价值优化（${item.projectLabel || projectName(item.project || '')}）`;
-    top.append(el('div', 'run-name', title), badge('待确认', 'warn'));
-    box.append(top, projectChip(item.project || ''), el('p', 'decision-text', item.card?.text || '后台只读源码体检筛出高价值存活项，批准后将自动建 DAG 执行开发与独立审阅。'));
+    const title = item.card?.title || `源码 100 倍破框体检发现 ${(item.findings || []).length} 项量级跃迁优化（${item.projectLabel || projectName(item.project || '')}）`;
+    const badges = el('div', 'actions');
+    if (Number(item.filteredMinorCount) > 0) {
+      badges.append(badge(`已过滤 ${item.filteredMinorCount} 项边角小修`, ''));
+    }
+    badges.append(badge('待确认', 'warn'));
+    top.append(el('div', 'run-name', title), badges);
+    box.append(top, projectChip(item.project || ''), el('p', 'decision-text', item.card?.text || '后台只读源码体检筛出量级跃迁存活项，勾选并批准后将按所选子集自动建 DAG 执行开发与独立审阅。'));
+    const lockedIds = Array.isArray(item.approvedFindingIds) && item.approvedFindingIds.length
+      ? new Set(item.approvedFindingIds.map(String))
+      : null;
+    const savedSelectedFindingIds = !lockedIds && selectionMap instanceof Map && selectionMap.has(String(item.id))
+      ? selectionMap.get(String(item.id))
+      : null;
     if (Array.isArray(item.findings) && item.findings.length) {
       const list = el('div', 'audit-findings-list');
       item.findings.forEach((finding, index) => {
-        const row = el('div', 'audit-finding-row');
+        const findingId = String(finding.id || `opt-item-${index + 1}`);
+        const row = el('label', 'audit-finding-row');
+        row.style.cursor = lockedIds ? 'default' : 'pointer';
+        const left = el('div');
+        left.style.display = 'flex';
+        left.style.gap = '8px';
+        left.style.alignItems = 'flex-start';
+        const checkbox = el('input');
+        checkbox.type = 'checkbox';
+        checkbox.value = findingId;
+        checkbox.dataset.auditFindingCheckbox = findingId;
+        checkbox.dataset.auditId = String(item.id);
+        checkbox.checked = lockedIds
+          ? lockedIds.has(findingId)
+          : (savedSelectedFindingIds ? savedSelectedFindingIds.has(findingId) : true);
+        if (lockedIds && item.approvalPending) checkbox.disabled = true;
         const info = el('div');
+        const leapNote = finding.metricBaseline && finding.expectedLeap
+          ? `（${finding.metricBaseline} → ${finding.expectedLeap}）`
+          : '';
         info.append(
-          el('strong', '', `${index + 1}. ${finding.title}`),
-          el('div', 'row-meta', `预期收益：${finding.benefit || '—'} · 风险：${finding.risk || '低'}`),
+          el('strong', '', `${index + 1}. ${finding.title}${leapNote}`),
+          el('div', 'row-meta', `预期收益：${finding.benefit || '—'} · 风险：${finding.risk || '低'}${finding.evidenceRef ? ` · 证据：${finding.evidenceRef}` : ''}`),
         );
-        row.append(info, badge('存活', 'good'));
+        left.append(checkbox, info);
+        row.append(left, badge('存活', 'good'));
         list.append(row);
       });
       box.append(list);
     }
+    const cardOptions = Array.isArray(item.card?.options) ? item.card.options : [];
+    const structuredOpts = cardOptions.filter(opt => opt && typeof opt === 'object' && opt.label && (opt.benefit || opt.cost));
+    if (structuredOpts.length >= 2) {
+      const tradeoffList = el('div', 'audit-findings-list');
+      tradeoffList.style.marginTop = '8px';
+      structuredOpts.forEach((opt, idx) => {
+        const optRow = el('div', 'row-meta');
+        optRow.append(
+          el('strong', '', `选项 ${idx + 1}（${opt.label}）：`),
+          `收益：${opt.benefit || '—'}；代价：${opt.cost || '—'}`,
+        );
+        tradeoffList.append(optRow);
+      });
+      box.append(tradeoffList);
+    }
     const actions = el('div', 'actions');
     actions.append(
-      button('✓ 批准并自动建 DAG 执行', 'source-audit-approve', item.id, 'primary'),
+      button('✓ 批准已勾选项并自动建 DAG 执行', 'source-audit-approve', item.id, 'primary'),
       button('暂不改动（仅归档体检报告）', 'source-audit-dismiss', item.id, 'secondary'),
     );
     box.append(actions);
@@ -897,13 +1099,14 @@ export function renderSourceAuditProgress(sourceAudits = { active: [], pendingCa
 export function formatCardAnswer(card) {
   if (!card || typeof card !== 'object') return '—';
   const opts = Array.isArray(card.options) ? card.options : [];
-  if (Number.isInteger(card.choice) && opts[card.choice] !== undefined) return String(opts[card.choice]);
+  const labelOf = opt => (opt && typeof opt === 'object' ? String(opt.label ?? opt.name ?? opt.title ?? opt.value ?? '') : String(opt ?? ''));
+  if (Number.isInteger(card.choice) && opts[card.choice] !== undefined) return labelOf(opts[card.choice]);
   if (typeof card.choice === 'string' && /^\d+$/.test(card.choice.trim()) && opts[Number(card.choice.trim())] !== undefined) {
-    return String(opts[Number(card.choice.trim())]);
+    return labelOf(opts[Number(card.choice.trim())]);
   }
   if (card.answer && typeof card.answer === 'object') {
     const idx = Number(card.answer.choice);
-    if (Number.isInteger(idx) && opts[idx] !== undefined) return String(opts[idx]);
+    if (Number.isInteger(idx) && opts[idx] !== undefined) return labelOf(opts[idx]);
     const txt = String(card.answer.text ?? card.answer.choice ?? '').trim();
     if (txt) return txt;
   }
@@ -913,7 +1116,7 @@ export function formatCardAnswer(card) {
 
 const CONTROL_RULE_NAMES = new Set(['调度会话执行', '调度动作执行']);
 export function safeProjectForCard(card, rules = []) {
-  const direct = String(card?.project || card?.cwd || '').trim();
+  const direct = String(card?.projectLabel || card?.project || card?.cwd || '').trim();
   if (direct) return direct;
   if (card?.rule && CONTROL_RULE_NAMES.has(String(card.rule).trim())) return '未识别';
   const rule = rules.find(item => item?.name === card?.rule);
@@ -923,10 +1126,10 @@ export function safeProjectForCard(card, rules = []) {
   return projectForCard(card, rules);
 }
 
-export function renderCards(snapshot, rules = [], sessions = [], sourceAudits = null, cardFeedback = null) {
+export function renderCards(snapshot, rules = [], sessions = [], sourceAudits = null, cardFeedback = null, auditSelections = null) {
   const cards = (snapshot.cards || []).filter(card => ['open', 'decided'].includes(card.state));
   const designCards = renderDesignConfirmCards(sessions);
-  const auditCards = renderSourceAuditCards(sourceAudits?.pendingCards || []);
+  const auditCards = renderSourceAuditCards(sourceAudits?.pendingCards || [], auditSelections);
   if (!cards.length && !designCards.length && !auditCards.length) return [el('div', 'empty', '没有等待您回答的卡片。')];
   return [...auditCards, ...designCards, ...cards.map(card => {
     const fb = cardFeedback?.get?.(String(card.id)) || null;

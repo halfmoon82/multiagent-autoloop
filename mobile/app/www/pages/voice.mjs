@@ -12,6 +12,7 @@ export const VOICE_UNAVAILABLE_EVENT = 'autoloop:voice-unavailable';
 
 /** 挂载点。ctx 含 client / state / hooks。 */
 export function mount(ctx) {
+  if (ctx?.hooks && typeof ctx.hooks.isVoiceActive !== 'function') ctx.hooks.isVoiceActive = () => false;
   if (typeof window === 'undefined') return;
   const speech = window.AutoloopSpeech && typeof window.AutoloopSpeech.start === 'function' ? window.AutoloopSpeech : null;
   const mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : null;
@@ -20,6 +21,7 @@ export function mount(ctx) {
   if (!speech && !recordable) return; // 两条路都没有：保持空操作，会话页据此隐藏麦克风
 
   const inputs = new WeakMap(); // 每个会话输入框独立的语音状态
+  const activeEls = new Set();  // 当前处于 listening / transcribing 的输入框集合（供容器级包含查询）
   let vm = null;                // voice-input 状态机，首次点击时加载
   let active = null;            // 当前接收原生识别结果的输入框
   let consoleDown = false;      // 控制台转写本页生命周期内已判定不可用
@@ -36,7 +38,24 @@ export function mount(ctx) {
     el.value = vm.previewDraft(input);
     el.title = vm.voiceFallbackHint(input.state) || vm.voiceStateLabel(input.state);
   }
-  const put = (el, input) => { inputs.set(el, input); render(el, input); return input; };
+  const put = (el, input) => {
+    inputs.set(el, input);
+    const activeVoice = vm?.isVoiceInputActive ? vm.isVoiceInputActive(input) : (input?.state === 'listening' || input?.state === 'transcribing');
+    if (activeVoice) activeEls.add(el);
+    else activeEls.delete(el);
+    render(el, input);
+    return input;
+  };
+
+  ctx.hooks.isVoiceActive = el => {
+    if (!el) return false;
+    const direct = inputs.get(el);
+    if (direct) return vm?.isVoiceInputActive ? vm.isVoiceInputActive(direct) : (direct.state === 'listening' || direct.state === 'transcribing');
+    for (const target of activeEls) {
+      if (target === el || (typeof el.contains === 'function' && el.contains(target))) return true;
+    }
+    return false;
+  };
 
   // 键盘可能在两次听写之间改过文字：开始前以输入框内容为准同步草稿。
   function syncDraft(el, input) {

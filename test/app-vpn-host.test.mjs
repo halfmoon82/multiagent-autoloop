@@ -1,0 +1,410 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import { createDeviceStore, parseBindPayload } from '../src/device-auth.mjs';
+import { createAppVpnHost, ensureVpnHostKey, validateAppVpnForwardPath } from '../src/app-vpn.mjs';
+import { createConsoleServer } from '../src/server.mjs';
+import { createVpnServiceServer } from '../vpn-service/src/server.mjs';
+
+function makeTempDir(t, prefix = 'app-vpn-host-') {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function listen(server) {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve(server.address().port));
+  });
+}
+
+function closeServer(server) {
+  return new Promise(resolve => {
+    try {
+      server.closeAllConnections?.();
+      server.close(() => resolve());
+    } catch {
+      resolve();
+    }
+  });
+}
+
+test('ensureVpnHostKey 以严格 0600 权限持久化 Ed25519/X25519 密钥对，重启复用稳定 peerId', t => {
+  const root = makeTempDir(t);
+  const first = ensureVpnHostKey({ root });
+  const keyFile = path.join(root, 'vpn-host-key.json');
+  const mode = statSync(keyFile).mode & 0o777;
+  assert.equal(mode, 0o600, '主机私钥文件权限必须严格为 0600');
+  assert.match(first.peerId, /^peer_[0-9a-f]{24}$/);
+  assert.match(first.hostPubKeyFp, /^[0-9a-f]{32}$/);
+
+  const second = ensureVpnHostKey({ root });
+  assert.equal(second.peerId, first.peerId, '重新加载必须保持稳定 peerId 不变');
+  assert.equal(second.hostPubKeyFp, first.hostPubKeyFp);
+});
+
+test('validateAppVpnForwardPath 严格放行 /api/mobile/* 并拦截一切管理后台路由与路径穿越变种', () => {
+  assert.equal(validateAppVpnForwardPath('/api/mobile/session?probe=1'), '/api/mobile/session?probe=1');
+  assert.equal(validateAppVpnForwardPath('/api/mobile/api/state'), '/api/mobile/api/state');
+  for (const forbidden of [
+    '/api/devices',
+    '/api/devices/bindings',
+    '/api/state',
+    '/api/rules',
+    '/api/mobile',
+    '/api/mobile-admin/x',
+    '/api/mobile/../devices',
+    '/api/mobile/%2e%2e/devices',
+    '/api/mobile/%2e%2e%2fdevices',
+    '/api/mobile/a/../../devices',
+    '//api/mobile/../devices',
+    '/api/mobile/\\..\\devices',
+  ]) {
+    assert.equal(validateAppVpnForwardPath(forbidden), null, `路径 ${forbidden} 必须被硬拦截`);
+  }
+});
+
+test('回环转发零提权守卫：拦截 /api/devices 等管理路由返回 403（零流量落本机控制台），仅放行已授权 /api/mobile/* 并强制注入 x-app-vpn-forward: 1 与 x-device-token', async t => {
+  const root = makeTempDir(t);
+  const store = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const binding = store.createBinding('admin');
+  const { device, deviceToken } = store.consumeBinding({
+    qrPayload: binding.qrPayload,
+    name: '测试手机',
+    platform: 'Android',
+  });
+
+  const receivedAtConsole = [];
+  let holdStreamRelease = null;
+  let streamEnteredResolve = null;
+  const streamEntered = new Promise(resolve => { streamEnteredResolve = resolve; });
+
+  // 模拟仅监听 127.0.0.1 的控制台主服务
+  const fakeConsole = http.createServer((req, res) => {
+    receivedAtConsole.push({
+      method: req.method,
+      url: req.url,
+      vpnForward: req.headers['x-app-vpn-forward'],
+      deviceToken: req.headers['x-device-token'],
+    });
+    if (req.url === '/api/mobile/sessions/s1/download') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.write('stream-head\n');
+      streamEnteredResolve();
+      holdStreamRelease = () => res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      ok: true,
+      url: req.url,
+      vpnForward: req.headers['x-app-vpn-forward'],
+      hasToken: req.headers['x-device-token'] === deviceToken,
+    }));
+  });
+  const consolePort = await listen(fakeConsole);
+  t.after(() => {
+    holdStreamRelease?.();
+    return closeServer(fakeConsole);
+  });
+
+  // 启动独立 vpn-service 与主机出站通道桥 + 局域网移动桥
+  const vpnSvc = createVpnServiceServer({});
+  const vpnPort = await listen(vpnSvc.server);
+  const relayOrigin = `http://127.0.0.1:${vpnPort}`;
+  t.after(() => closeServer(vpnSvc.server));
+
+  const appVpn = createAppVpnHost({
+    root,
+    consolePort,
+    deviceAuth: store,
+    relayOrigin,
+    enableLanBridge: true,
+    lanBindHost: '127.0.0.1',
+  });
+  const started = await appVpn.start();
+  t.after(() => appVpn.stop());
+
+  const ticket = appVpn.issueTicket({
+    deviceToken,
+    deviceInstallId: 'inst_mobile_e2e',
+  });
+
+  // 1) 无论经局域网通道桥还是经 vpn-service 中转，访问 /api/devices 与路径穿越一律 403，且本机控制台收到 0 个管理路由请求
+  for (const evilPath of ['/api/devices', '/api/state', '/api/mobile/%2e%2e/devices']) {
+    const lanDenied = await fetch(`${started.lanOrigin}${evilPath}`, {
+      headers: { 'x-device-token': deviceToken },
+    });
+    assert.equal(lanDenied.status, 403);
+
+    const relayDenied = await fetch(`${relayOrigin}/v1/relay/${appVpn.identity.peerId}${evilPath}`, {
+      headers: {
+        'x-device-install-id': 'inst_mobile_e2e',
+        'x-vpn-ticket': ticket,
+        'x-device-token': deviceToken,
+      },
+    });
+    assert.equal(relayDenied.status, 403);
+  }
+  assert.equal(receivedAtConsole.length, 0, '任何非 /api/mobile/* 请求绝不能触达 127.0.0.1 控制台');
+
+  // 2) 未携带有效设备令牌访问受保护 /api/mobile/session 一律 401
+  const unauthRes = await fetch(`${started.lanOrigin}/api/mobile/session`);
+  assert.equal(unauthRes.status, 401);
+
+  // 3) 合法设备令牌经 vpn-service 中转访问 /api/mobile/session：正常放行且强制注入 x-app-vpn-forward: 1 与 x-device-token
+  const okRes = await fetch(`${relayOrigin}/v1/relay/${appVpn.identity.peerId}/api/mobile/session?probe=1`, {
+    headers: {
+      'x-device-install-id': 'inst_mobile_e2e',
+      'x-vpn-ticket': ticket,
+      'x-device-token': deviceToken,
+      'x-app-vpn-forward': '0', // 试图伪造为 0 必须被覆盖为 '1'
+    },
+  });
+  assert.equal(okRes.status, 200);
+  const okBody = await okRes.json();
+  assert.equal(okBody.vpnForward, '1');
+  assert.equal(okBody.hasToken, true);
+  assert.equal(receivedAtConsole.length, 1);
+  assert.equal(receivedAtConsole[0].vpnForward, '1');
+  assert.equal(receivedAtConsole[0].deviceToken, deviceToken);
+
+  // 4) revokeDevice 触发时：1 秒内主动掐断该设备活跃流并通知 vpn-service 吊销票据
+  let firstChunkArrivedResolve;
+  const firstChunkArrived = new Promise(resolve => { firstChunkArrivedResolve = resolve; });
+  const activeDownload = new Promise(resolve => {
+    const req = http.get(`${relayOrigin}/v1/relay/${appVpn.identity.peerId}/api/mobile/sessions/s1/download`, {
+      headers: {
+        'x-device-install-id': 'inst_mobile_e2e',
+        'x-vpn-ticket': ticket,
+        'x-device-token': deviceToken,
+      },
+    }, res => {
+      res.on('data', () => { firstChunkArrivedResolve(); });
+      res.on('aborted', () => resolve('aborted'));
+      res.on('error', () => resolve('error'));
+      res.on('close', () => resolve(res.complete ? 'complete' : 'closed-incomplete'));
+    });
+    req.on('error', () => resolve('req-error'));
+  });
+
+  await streamEntered;
+  await firstChunkArrived;
+  const t0 = Date.now();
+  store.revokeDevice(device.id, { type: 'admin' });
+  const term = await activeDownload;
+  const elapsed = Date.now() - t0;
+  assert.notEqual(term, 'complete', '解绑后活跃流必须被主动掐断');
+  assert.ok(elapsed < 1000, `解绑断流必须在 1 秒内完成（实际 ${elapsed}ms）`);
+
+  // 中转端也已收到吊销通知，持旧票据再次访问立即 403
+  const afterRevoke = await fetch(`${relayOrigin}/v1/relay/${appVpn.identity.peerId}/api/mobile/session`, {
+    headers: {
+      'x-device-install-id': 'inst_mobile_e2e',
+      'x-vpn-ticket': ticket,
+      'x-device-token': deviceToken,
+    },
+  });
+  assert.equal(afterRevoke.status, 403);
+});
+
+test('跨网粘贴完整备用绑定串经 vpn-service 与 app-vpn 回环对接真实 createConsoleServer 完成单次绑定与会话探活', async t => {
+  const root = makeTempDir(t, 'app-vpn-real-console-');
+  const store = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const consoleServer = createConsoleServer({
+    hubUrl: 'http://127.0.0.1:1',
+    ownerKey: 'test-owner-secret',
+    host: '127.0.0.1',
+    root,
+    deviceAuth: store,
+    consoleName: '家里主力控制台',
+  });
+  const consolePort = await listen(consoleServer);
+  t.after(() => closeServer(consoleServer));
+
+  const vpnSvc = createVpnServiceServer({});
+  const vpnPort = await listen(vpnSvc.server);
+  const relayOrigin = `http://127.0.0.1:${vpnPort}`;
+  t.after(() => closeServer(vpnSvc.server));
+
+  const appVpn = createAppVpnHost({
+    root,
+    consolePort,
+    deviceAuth: store,
+    relayOrigin,
+  });
+  await appVpn.start();
+  t.after(() => appVpn.stop());
+
+  const threeWay = appVpn.createThreeWayBinding('admin');
+  const parsed = parseBindPayload(threeWay.backupCode);
+  assert.equal(parsed.kind, 'official-vpn');
+  assert.equal(parsed.route, relayOrigin);
+  assert.equal(parsed.peerId, appVpn.identity.peerId);
+  assert.equal(parsed.fp, appVpn.identity.hostPubKeyFp);
+
+  // 异地无相机设备凭备用串里的 route + peer + fp + token 经中转调用 /api/mobile/bind
+  const bindRes = await fetch(`${parsed.route}/v1/relay/${parsed.peerId}/api/mobile/bind`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-device-install-id': 'inst_surface3_01',
+      'x-vpn-peer-fp': parsed.fp,
+    },
+    body: JSON.stringify({
+      token: threeWay.backupCode,
+      name: 'Surface 3 无相机平板',
+      platform: 'Windows',
+    }),
+  });
+  assert.equal(bindRes.status, 201);
+  const bound = await bindRes.json();
+  assert.equal(bound.consoleName, '家里主力控制台');
+  assert.match(bound.deviceToken, /^[0-9a-f]{64}$/);
+
+    // 同一备用串二次绑定立即返回 409 BINDING_ALREADY_USED
+  const dupRes = await fetch(`${parsed.route}/v1/relay/${parsed.peerId}/api/mobile/bind`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-device-install-id': 'inst_surface3_02',
+      'x-vpn-peer-fp': parsed.fp,
+    },
+    body: JSON.stringify({
+      token: parsed.token,
+      name: '重复设备',
+      platform: 'macOS',
+    }),
+  });
+  assert.equal(dupRes.status, 409);
+  const dupBody = await dupRes.json();
+  assert.match(dupBody.error || '', /已使用/);
+  assert.throws(
+    () => store.bindDevice({ token: parsed.token, name: '重复2', platform: 'macOS' }),
+    err => err.status === 409 && err.code === 'BINDING_ALREADY_USED',
+  );
+
+  // 绑定所得 deviceToken + 主机公钥指纹经中转正常读取 /api/mobile/session，而 /api/devices 仍严格 403
+  const sessRes = await fetch(`${parsed.route}/v1/relay/${parsed.peerId}/api/mobile/session?probe=1`, {
+    headers: {
+      'x-device-install-id': 'inst_surface3_01',
+      'x-vpn-peer-fp': parsed.fp,
+      'x-device-token': bound.deviceToken,
+    },
+  });
+  assert.equal(sessRes.status, 200);
+  const sess = await sessRes.json();
+  assert.equal(sess.consoleName, '家里主力控制台');
+
+  const adminRes = await fetch(`${parsed.route}/v1/relay/${parsed.peerId}/api/devices`, {
+    headers: {
+      'x-device-install-id': 'inst_surface3_01',
+      'x-vpn-peer-fp': parsed.fp,
+      'x-device-token': bound.deviceToken,
+    },
+  });
+  assert.equal(adminRes.status, 403);
+});
+
+test('回环转发完整透传 Range/If-Range 断点续传头，且单次 >4MB 大响应自动分片不断连', async t => {
+  const root = makeTempDir(t, 'app-vpn-range-large-');
+  const store = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const binding = store.createBinding('admin');
+  const { deviceToken } = store.consumeBinding({
+    qrPayload: binding.qrPayload,
+    name: '大文件设备',
+    platform: 'macOS',
+  });
+
+  const bigPayload = Buffer.alloc(4.5 * 1024 * 1024, 0x6b); // 4.5MB 单次 end()
+  const fakeConsole = http.createServer((req, res) => {
+    if (req.url === '/api/mobile/sessions/s1/range-check') {
+      res.writeHead(req.headers.range ? 206 : 200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        range: req.headers.range || null,
+        ifRange: req.headers['if-range'] || null,
+      }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/octet-stream' });
+    res.end(bigPayload);
+  });
+  const consolePort = await listen(fakeConsole);
+  t.after(() => closeServer(fakeConsole));
+
+  const vpnSvc = createVpnServiceServer({ maxRelayBytesPerSec: 64 * 1024 * 1024 });
+  const vpnPort = await listen(vpnSvc.server);
+  const relayOrigin = `http://127.0.0.1:${vpnPort}`;
+  t.after(() => closeServer(vpnSvc.server));
+
+  const appVpn = createAppVpnHost({ root, consolePort, deviceAuth: store, relayOrigin });
+  await appVpn.start();
+  t.after(() => appVpn.stop());
+
+  const ticket = appVpn.issueTicket({ deviceToken, deviceInstallId: 'inst_mac_01' });
+
+  const rangeRes = await fetch(`${relayOrigin}/v1/relay/${appVpn.identity.peerId}/api/mobile/sessions/s1/range-check`, {
+    headers: {
+      'x-device-install-id': 'inst_mac_01',
+      'x-vpn-ticket': ticket,
+      'x-device-token': deviceToken,
+      range: 'bytes=1024-2047',
+      'if-range': '"etag-v1"',
+    },
+  });
+  assert.equal(rangeRes.status, 206);
+  const rangeBody = await rangeRes.json();
+  assert.equal(rangeBody.range, 'bytes=1024-2047');
+  assert.equal(rangeBody.ifRange, '"etag-v1"');
+
+  const bigRes = await fetch(`${relayOrigin}/v1/relay/${appVpn.identity.peerId}/api/mobile/sessions/s1/big`, {
+    headers: {
+      'x-device-install-id': 'inst_mac_01',
+      'x-vpn-ticket': ticket,
+      'x-device-token': deviceToken,
+    },
+  });
+  assert.equal(bigRes.status, 200);
+  const gotBuf = Buffer.from(await bigRes.arrayBuffer());
+  assert.equal(gotBuf.length, bigPayload.length);
+});
+
+test('lanBindHost 为 0.0.0.0 时 lanOrigin 与中转注册 directEndpoints 自动通告私网网卡 IPv4 而非 127.0.0.1', async t => {
+  const root = makeTempDir(t, 'app-vpn-lan-adv-');
+  const store = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const fakeConsole = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const consolePort = await listen(fakeConsole);
+  t.after(() => closeServer(fakeConsole));
+
+  const vpnSvc = createVpnServiceServer({});
+  const vpnPort = await listen(vpnSvc.server);
+  const relayOrigin = `http://127.0.0.1:${vpnPort}`;
+  t.after(() => closeServer(vpnSvc.server));
+
+  const appVpn = createAppVpnHost({
+    root,
+    consolePort,
+    deviceAuth: store,
+    relayOrigin,
+    enableLanBridge: true,
+    lanBindHost: '0.0.0.0',
+    getNetworkInterfaces: () => ({
+      lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', internal: true }],
+      en0: [{ address: '192.168.31.77', netmask: '255.255.255.0', family: 'IPv4', internal: false }],
+    }),
+  });
+  const started = await appVpn.start();
+  t.after(() => appVpn.stop());
+
+  assert.match(started.lanOrigin, /^http:\/\/192\.168\.31\.77:\d+$/);
+  const registeredHost = vpnSvc.hosts.get(appVpn.identity.peerId);
+  assert.deepEqual(registeredHost.directEndpoints, [started.lanOrigin]);
+});
