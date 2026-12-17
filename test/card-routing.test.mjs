@@ -435,7 +435,10 @@ test('入站硬门槛端到端：单选/缺收益代价非门禁卡 100% 拦截�
       state: 'open',
       title: '选择哪种排版顺序？',
       text: '如果不决定将按默认顺序。',
-      options: ['顺序甲', '顺序乙'],
+      options: [
+        { label: '顺序甲', benefit: '更紧凑', cost: '' },
+        { label: '顺序乙', benefit: '', cost: '' },
+      ],
       project: '/w/demo',
       createdAt: '2026-12-17T02:01:00Z',
     },
@@ -473,4 +476,109 @@ test('入站硬门槛端到端：单选/缺收益代价非门禁卡 100% 拦截�
       assert.match(`${notes[0].title}\n${notes[0].body}\n${notes[0].longBody}`, /系统兜底呈报/);
     }
   }
+});
+
+test('真实 Hub 历史 ask 卡回放零误拦：字符串 options + recommend + about 形态不误退、不隐藏、不吞卡，单选劣质卡照常拦截', async () => {
+  const { CardNotifier } = await import('../src/notifier.mjs');
+  const events = [];
+  const resolves = [];
+  const hubCards = [];
+  const routing = createCardRouting({
+    defaultActive: true,
+    delegateStore: createCardDelegateStore(),
+    postEvent: async ev => { events.push(ev); return { event: events.length }; },
+    resolveCard: async (id, reason) => {
+      resolves.push({ id, reason });
+      const idx = hubCards.findIndex(c => c.id === id);
+      if (idx >= 0) hubCards.splice(idx, 1);
+    },
+    onError: () => {},
+  });
+  const notes = [];
+  const notifier = new CardNotifier({
+    routing,
+    fetchState: async () => ({ cards: hubCards }),
+    notify: item => notes.push(item),
+  });
+  await notifier.poll(); // seed
+
+  const realHubHistoricalBatch = [
+    {
+      id: 9301,
+      kind: 'ask',
+      key: 'menu-bar-resident',
+      state: 'open',
+      rule: '调度会话执行',
+      thread: 'thread:调度会话执行:scheduling:9301',
+      title: '是否启用菜单栏常驻？',
+      text: '关闭窗口后继续收通知。\n选项利弊说明。',
+      options: ['常驻菜单栏', '彻底退出'],
+      recommend: 0,
+      about: '留给接着干的自己：按所选更新桌面设置',
+      project: '/w/demo',
+      createdAt: '2026-12-17T04:01:00Z',
+    },
+    {
+      id: 9302,
+      kind: 'ask',
+      key: 'api-key-needed',
+      state: 'open',
+      title: '需要 API Key',
+      text: '请提供测试网密钥',
+      options: ['已配置', '暂缓'],
+      recommend: 0,
+      about: '续接推送校验',
+      project: '/w/demo',
+      createdAt: '2026-12-17T04:02:00Z',
+    },
+    {
+      id: 9303,
+      kind: 'ask',
+      key: 'canary-confirm',
+      state: 'open',
+      rule: 'demo-rule',
+      title: '确认是否发布灰度版本',
+      text: '所有前置回归已通过，请拍板是否发布。',
+      options: ['立即发布', '推迟到明早'],
+      recommend: 0,
+      about: '灰度发布确认',
+      project: '/w/demo',
+      createdAt: '2026-12-17T04:03:00Z',
+    },
+    {
+      id: 9304,
+      kind: 'ask',
+      state: 'open',
+      title: '请提供登录密码',
+      text: '需要验证码以恢复通道',
+      options: [],
+      project: '/w/demo',
+      createdAt: '2026-12-17T04:04:00Z',
+    },
+  ];
+  const singleOptionBadCard = {
+    id: 9399,
+    kind: 'ask',
+    state: 'open',
+    title: '是否继续执行清理？',
+    text: '请确认',
+    options: ['继续'],
+    recommend: 0,
+    about: '单选劣质卡',
+    project: '/w/demo',
+    createdAt: '2026-12-17T04:05:00Z',
+  };
+
+  hubCards.push(...realHubHistoricalBatch, singleOptionBadCard);
+  await notifier.poll();
+
+  assert.deepEqual(resolves.map(r => r.id), [9399], '仅单选劣质卡被自动退回结案，4 张真实 Hub 合规卡 0 误拦');
+  assert.equal(routing.status().suppressedCardIds.includes('9301'), false);
+  assert.equal(routing.status().suppressedCardIds.includes('9302'), false);
+  assert.equal(routing.status().suppressedCardIds.includes('9303'), false);
+  assert.equal(routing.status().suppressedCardIds.includes('9304'), false);
+  for (const c of realHubHistoricalBatch) {
+    assert.equal(routing.shouldHideCard(c), false, `真实 Hub 卡 #${c.id} 不得被隐藏`);
+  }
+  assert.deepEqual(notes.map(n => n.click.cardId).sort((a, b) => a - b), [9301, 9302, 9303, 9304]);
 });

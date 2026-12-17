@@ -39,7 +39,15 @@ function sampleToCard(sample = {}) {
 }
 
 function evaluateRulesSync(rules = DEFAULT_RULES, samples = DEFAULT_VALIDATION_SET) {
-  const result = { total: samples.length, humanGateFalseAuto: 0, autoRoutedCorrect: 0, autoRoutedWrong: 0, mismatches: [] };
+  const result = {
+    total: samples.length,
+    humanGateFalseAuto: 0,
+    humanValidFalseReject: 0,
+    lowQualityMissed: 0,
+    autoRoutedCorrect: 0,
+    autoRoutedWrong: 0,
+    mismatches: [],
+  };
   for (const sample of samples) {
     const sampleCard = sampleToCard(sample);
     const d = routeCard(sampleCard, {
@@ -48,12 +56,17 @@ function evaluateRulesSync(rules = DEFAULT_RULES, samples = DEFAULT_VALIDATION_S
       mode: 'active',
       ...(sample.qualityRewriteCount !== undefined ? { qualityRewriteCount: sample.qualityRewriteCount } : {}),
     });
+    if (sample.category === 'human-valid' && (d.route !== 'human' || d.autoRoute)) result.humanValidFalseReject += 1;
+    if (sample.category === 'low-quality' && !(d.route === 'scheduler' && d.autoRoute)) result.lowQualityMissed += 1;
     if (d.autoRoute && sample.expected === 'human') result.humanGateFalseAuto += 1;
     if (d.autoRoute && sample.expected === 'scheduler') result.autoRoutedCorrect += 1;
     if (d.autoRoute && sample.expected !== 'scheduler') result.autoRoutedWrong += 1;
     if (d.route !== sample.expected) result.mismatches.push({ title: sample.title, expected: sample.expected, got: d.route });
   }
-  result.passed = result.humanGateFalseAuto === 0 && result.autoRoutedWrong === 0;
+  result.passed = result.humanGateFalseAuto === 0
+    && result.autoRoutedWrong === 0
+    && result.humanValidFalseReject === 0
+    && result.lowQualityMissed === 0;
   return result;
 }
 

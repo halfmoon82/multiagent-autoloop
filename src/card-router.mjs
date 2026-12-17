@@ -1,6 +1,6 @@
 // 卡片路由过滤器（Spec §9 & 2026-12-17 §2.1.3）：只决定路由与可见性，不直接执行卡片写动作。
 // 严格优先级：isHubFailureNoticeCard > HUMAN_GATES/isExhaustedEscalation（未过质量门最多改写 2 次，超限或环路兜底放行 human）> 非门禁质量门拦截退回 > 工程候选规则。
-import { jargonIn, realDecisionOptions, validateCardQuality } from './card-quality.mjs';
+import { realDecisionOptions, validateCardQuality } from './card-quality.mjs';
 
 export { realDecisionOptions };
 export const ROUTES = Object.freeze(['scheduler', 'human', 'unknown']);
@@ -102,27 +102,39 @@ export function isSessionDecisionCard(card = {}) {
   return kind === 'scheduling' || kind === 'design';
 }
 
-// #917/#920 台账回归保护：调度/设计会话在「测试全过，请确认是否继续」发出的双选项放行/暂缓确认卡。
-function isSessionReleaseGoNoGoCard(card = {}) {
-  if (!isSessionDecisionCard(card)) return false;
-  const opts = Array.isArray(card.options) ? card.options : [];
-  if (opts.length < 2 || !opts.every(opt => typeof opt === 'string' && opt.trim())) return false;
-  const title = String(card.title ?? '').trim();
-  const body = String(card.background ?? card.text ?? '').trim();
-  if (!title || (!/[?？]$/.test(title) && !/(是否|还是|要不要|该不该|能否)/.test(title))) return false;
-  if (jargonIn(`${body} ${title}`).length > 0) return false;
-  return /测试全过/.test(`${title} ${body}`) && /请确认是否继续/.test(body);
-}
-
-function hasCardQualitySurface(card = {}, context = {}) {
+// 仅对携带结构化收益/代价质量合同的卡片来源（对象 options，或显式携带 background/decisionReason/impact/recommendation/recommendationReason）启用完整收益代价质量门；
+// 真实 Hub 回执模板卡片（title/text/字符串 options/recommend/about，无收益代价字段）只拦截单选或纯知晓假选项（OPTIONS_TOO_FEW），绝不误报 OPTION_BENEFIT/COST_MISSING。
+export function hasBenefitCostQualityContract(card = {}, context = {}) {
   if (context?.qualityGate === false) return false;
   if (context?.enforceQualityGate === true || context?.qualityGate === true) return true;
-  return Array.isArray(card?.options)
-    || card?.background !== undefined
-    || card?.reason !== undefined
+  if (card?.qualityContract === true) return true;
+  const opts = Array.isArray(card?.options) ? card.options : [];
+  if (opts.some(opt => opt !== null && typeof opt === 'object')) return true;
+  return card?.background !== undefined
     || card?.decisionReason !== undefined
     || card?.impact !== undefined
-    || card?.recommendation !== undefined;
+    || card?.recommendation !== undefined
+    || card?.recommendationReason !== undefined;
+}
+
+function evaluateInboundCardQuality(card = {}, context = {}) {
+  if (context?.qualityGate === false) return null;
+  if (hasBenefitCostQualityContract(card, context)) {
+    return { structured: true, ...validateCardQuality(card) };
+  }
+  if (Array.isArray(card?.options) && card.options.length > 0 && realDecisionOptions(card).length < 2) {
+    return {
+      structured: false,
+      ok: false,
+      errors: [{
+        code: 'OPTIONS_TOO_FEW',
+        field: 'options',
+        message: '至少提供两个真实决策选项（单选或纯知晓按钮无效）',
+      }],
+      route: 'unknown',
+    };
+  }
+  return null;
 }
 
 // 脱敏特征：只保留标签与门禁命中，不带原文、秘密或个人数据。
@@ -171,12 +183,11 @@ function ruleDecision(card, features, rules, context = {}) {
   }
 
   const hits = features.hardGateHits;
-  const checkQuality = hasCardQualitySurface(card, context);
-  const quality = checkQuality ? validateCardQuality(card) : null;
+  const quality = evaluateInboundCardQuality(card, context);
 
   // 2) HUMAN_GATES / isExhaustedEscalation：人工门禁优先，未过质量门时有界改写最多 2 次，满 2 次或环路强制放行 human 附兜底标识
   if (hits.length) {
-    if (!checkQuality || quality.ok) {
+    if (!quality || quality.ok) {
       return decision('human', {
         hardGateHits: hits,
         confidence: 1,
@@ -231,9 +242,9 @@ function ruleDecision(card, features, rules, context = {}) {
     });
   }
 
-  // 3) 非门禁质量硬门槛：合规卡零误拦放行 human；单选/缺收益代价/黑话等不合格卡一律拦截退回调度
-  if (checkQuality) {
-    if (quality.ok || isSessionReleaseGoNoGoCard(card)) {
+  // 3) 非门禁质量硬门槛：通过结构化质量门的合规卡直通 human；单选假选项与结构化缺收益代价/黑话不合格卡一律拦截退回调度
+  if (quality) {
+    if (quality.ok) {
       return decision('human', {
         hardGateHits: isSessionDecisionCard(card) ? ['session-decision'] : [],
         confidence: 1,

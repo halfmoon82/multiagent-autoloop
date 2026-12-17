@@ -598,10 +598,20 @@ export function writeDelegateAudit({ root = null, store = null, onAudit = null, 
 export function createCardDelegateStore({ file = null } = {}) {
   const records = new Map();
   const audits = [];
+  let lastStamp = '';
+  const fileStamp = () => {
+    if (!file || !existsSync(file)) return '';
+    try {
+      const st = statSync(file);
+      return `${st.ino}|${st.mtimeMs}|${st.size}`;
+    } catch { return ''; }
+  };
   const load = () => {
     if (!file || !existsSync(file)) return;
     try {
       const parsed = JSON.parse(readFileSync(file, 'utf8'));
+      records.clear();
+      audits.length = 0;
       for (const item of parsed?.records || []) {
         if (item && typeof item.key === 'string') records.set(item.key, item);
       }
@@ -609,7 +619,13 @@ export function createCardDelegateStore({ file = null } = {}) {
         if (item && typeof item === 'object') audits.push(item);
       }
       if (audits.length > MAX_AUDITS) audits.splice(0, audits.length - MAX_AUDITS);
+      lastStamp = fileStamp();
     } catch { /* 台账损坏时按空表处理，不阻断退回通道 */ }
+  };
+  const refresh = () => {
+    if (!file) return;
+    const stamp = fileStamp();
+    if (stamp && stamp !== lastStamp) load();
   };
   const flush = () => {
     if (!file) return;
@@ -618,23 +634,25 @@ export function createCardDelegateStore({ file = null } = {}) {
     const payload = audits.length ? { records: [...records.values()], audits: audits.slice(-MAX_AUDITS) } : { records: [...records.values()] };
     writeFileSync(tmp, JSON.stringify(payload, null, 2), { mode: 0o600 });
     renameSync(tmp, file);
+    lastStamp = fileStamp();
   };
   load();
   return {
-    get(key) { return records.get(key) || null; },
-    set(key, value) { const record = { ...value, key }; records.set(key, record); flush(); return record; },
-    listByOrigin(originId) { return [...records.values()].filter(record => record.originId === originId); },
-    listPending() { return [...records.values()].filter(record => record.status === 'delegated' || record.status === 'event_accepted'); },
-    listFailed() { return [...records.values()].filter(record => record.status === 'failed' && record.failedAt); },
+    get(key) { refresh(); return records.get(key) || null; },
+    set(key, value) { refresh(); const record = { ...value, key }; records.set(key, record); flush(); return record; },
+    listByOrigin(originId) { refresh(); return [...records.values()].filter(record => record.originId === originId); },
+    listPending() { refresh(); return [...records.values()].filter(record => record.status === 'delegated' || record.status === 'event_accepted'); },
+    listFailed() { refresh(); return [...records.values()].filter(record => record.status === 'failed' && record.failedAt); },
     recordAudit(entry) {
       if (!entry || typeof entry !== 'object') return null;
+      refresh();
       const item = { ...entry };
       audits.push(item);
       if (audits.length > MAX_AUDITS) audits.splice(0, audits.length - MAX_AUDITS);
       flush();
       return item;
     },
-    listAudits() { return audits.map(item => ({ ...item })); },
+    listAudits() { refresh(); return audits.map(item => ({ ...item })); },
   };
 }
 

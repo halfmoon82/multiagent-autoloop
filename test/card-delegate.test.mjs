@@ -768,5 +768,7 @@ test('源会话存档回溯：按 scheduling:<UUID> 只读回查 console-session
   assert.equal(actionOut.results[0].result.readOnlyMaintenance, true);
   assert.equal(actionOut.results[0].result.projectLabel, '控制台本机维护');
   assert.ok(hubReads.every(([, method]) => method === 'GET'), '控制面接收器只能只读查询 Hub 状态');
-  assert.equal(store.get(delegateEventId(813, 1))?.status === 'delegated' || createCardDelegateStore({ file: ledgerFile }).get(delegateEventId(813, 1))?.status === 'settled', true);
+  assert.equal(store.get(delegateEventId(813, 1))?.status, 'settled', '跨进程 sched-action 落盘后原内存 store 读取应感知最新 settled 状态');
+  store.set(delegateEventId(814, 1), { cardId: 814, originId: '814', revision: 1, at: '2026-12-17T05:00:00Z', status: 'delegated' });
+  assert.equal(createCardDelegateStore({ file: ledgerFile }).get(delegateEventId(813, 1))?.status, 'settled', '原内存 store 后续写盘不得覆盖 sched-action 已收口记录');
 });
