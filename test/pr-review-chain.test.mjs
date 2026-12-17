@@ -264,6 +264,28 @@ test('缺 --head 的 gh pr create：回退会话项目当前分支登记；取�
   assert.deepEqual((await h.sweeper.sweep()).requested, []);
 });
 
+test('cd <worktree> && gh pr create 缺 --head：按命令目录解析分支与远端，空缓存可重试补登并归一到主 checkout', async () => {
+  const wt = '/p/.worktrees/wt';
+  assert.deepEqual(parsePrCreate(`cd ${wt} && gh pr create --title "t"`), { head: null, repo: null, base: null, cwd: wt });
+  const parsed = findCreatedPrs([audit(`cd .worktrees/wt && gh pr create --title t`)], { now: T0 });
+  assert.equal(parsed[0].cwd, wt);
+
+  const seenProjects = [];
+  const f = fakeSweeper({
+    resolveBranch: async ({ project }) => { seenProjects.push(project); return project === wt ? 'fix/x' : 'main'; },
+    repoOf: async project => (project === wt || project === '/p' ? 'o/r' : null),
+    rootOf: async project => (project === wt ? '/p' : null),
+  });
+  f.world.audit = [audit(`cd ${wt} && gh pr create --title t`, { project: '/other' })];
+  // 预置旧逻辑留下的空缓存：主目录在 main 上被钉成 ''，修复后应重试并按 cd 目录补登
+  writeFileSync(path.join(f.root, SWEEP_STATE_FILE), JSON.stringify({ prs: {}, reported: {}, resolved: { 'sess-a:tc-1': '' } }));
+  f.world.audit[0].toolCallId = 'tc-1';
+  const result = await f.sweeper.sweep();
+  assert.deepEqual(result.requested, [42]);
+  assert.deepEqual(seenProjects, [wt]);
+  assert.equal(JSON.parse(f.posted[0].detail).project, '/p');
+});
+
 test('投复审失败不推进轮次；返工被阻塞会叫醒作者', async () => {
   let fail = true;
   const f = fakeSweeper({ postEvent: async e => { if (fail && e.id.includes('pr-review') && f.posted.length) throw new Error('中台不可达'); f.posted.push(e); } });
