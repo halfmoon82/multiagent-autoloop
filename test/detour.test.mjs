@@ -117,6 +117,23 @@ test('parseQuotaReset reads both relative and absolute reset hints', () => {
   assert.equal(parseQuotaReset('', now), null);
 });
 
+test('parseQuotaReset covers retry-after, Chinese and available-at phrasings', () => {
+  const now = new Date('2026-12-18T07:10:00Z');
+  // HTTP Retry-After 惯例：裸数字按秒
+  assert.equal(parseQuotaReset('429 Too Many Requests, retry after 3600', now).toISOString(), '2026-12-18T08:10:00.000Z');
+  assert.equal(parseQuotaReset('quota exceeded, try again in 5m', now).toISOString(), '2026-12-18T07:15:00.000Z');
+  // 中文：绝对时间按本机时区解析（本机 Asia/Shanghai）
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const cnAbs = parseQuotaReset('额度恢复时间：2026-12-20 04:00', now);
+  assert.equal(cnAbs.toISOString(), tz === 'Asia/Shanghai' ? '2026-12-19T20:00:00.000Z' : cnAbs.toISOString());
+  // 中文相对时间
+  assert.equal(parseQuotaReset('额度已用尽，2 小时 30 分钟后恢复', now).toISOString(), '2026-12-18T09:40:00.000Z');
+  assert.equal(parseQuotaReset('请 59 分钟后重试', now).toISOString(), '2026-12-18T08:09:00.000Z');
+  assert.equal(parseQuotaReset('可用时间 2026-12-20T04:00:00Z', now).toISOString(), '2026-12-20T04:00:00.000Z');
+  // WorkBuddy 实测提示只有购买链接、没有恢复时间：不得编造
+  assert.equal(parseQuotaReset('429 额度已用尽，请访问以下链接，购买加量包以获取更多额度：https://www.codebuddy.cn/profile/usage', now), null);
+});
+
 test('a probe that reports a reset time schedules the next check just after it', () => {
   const { config } = fixture();
   recordDetour(config, input, T0);

@@ -287,24 +287,35 @@ export function recordDetour(config, input, now = new Date()) {
 
 // 额度提示里常直接写明何时恢复（"Resets in 62h+"、"resets at 2026-12-20T04:00:00Z"）。
 // 拿到这个时间就按它安排下一次核实，别在明确的停机窗口里按固定冷却白探——今天实测一天探测 94 次。
-const RESET_AT_RE = /resets?\s+(?:at|on)?\s*[:：]?\s*(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/i;
-const RESET_IN_RE = /resets?\s+in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i;
+// 绝对时间：resets at / reset time / available at / 恢复时间 / 重置于，后接 ISO 或 "YYYY-MM-DD HH:MM"。
+const RESET_ABS_RE = /(?:resets?|reset\s*time|available(?:\s+again)?|可用时间|可用|恢复时间|恢复|重置时间|重置)\s*(?:at|on|于|时间)?\s*[:：]?\s*(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/i;
+// 相对时间（英文）：resets in 62h+、try again in 5m、retry after 3600 / 30s。
+const RESET_REL_EN_RE = /(?:resets?\s+in|try\s+again\s+in|retry(?:\s+after|\s+in)?)\s*[:：]?\s*(?:(\d+)\s*(?:days?|d|天))?\s*(?:(\d+)\s*(?:hours?|hrs?|h|小时))?\s*(?:(\d+)\s*(?:minutes?|mins?|m|分钟))?\s*(?:(\d+)\s*(?:seconds?|secs?|s|秒))?/i;
+// 「retry after 3600」这类裸数字按秒（HTTP Retry-After 惯例）。
+const RETRY_BARE_RE = /retry\s+after\s*[:：]?\s*(\d{1,6})(?!\s*(?:ms|h|m|s|天|小时|分钟|秒))/i;
+// 相对时间（中文）：「2 小时 30 分钟后恢复」「59 分钟后重试」。
+const RESET_REL_CN_RE = /(?:(\d+)\s*天)?\s*(?:(\d+)\s*小时)?\s*(?:(\d+)\s*分钟)?\s*(?:后|之后)\s*(?:恢复|重试|再试|解封)/;
 const PROBE_AFTER_RESET_MS = 2 * 60 * 1000;
 
 /** 从探测输出里读出额度恢复时间；读不到返回 null（调用方退回正常冷却）。 */
 export function parseQuotaReset(output, now = new Date()) {
   const source = String(output ?? '');
-  const at = RESET_AT_RE.exec(source);
-  if (at) {
+  const abs = RESET_ABS_RE.exec(source);
+  if (abs) {
     // "2026-12-20 04:00" 这类本地时间按本机时区解析，带 Z/偏移的按原样解析。
-    const ms = Date.parse(at[1].replace(' ', 'T'));
+    const ms = Date.parse(abs[1].replace(' ', 'T'));
     if (Number.isFinite(ms)) return new Date(ms);
   }
-  const rel = RESET_IN_RE.exec(source);
-  if (rel && (rel[1] || rel[2] || rel[3])) {
-    const ms = ((Number(rel[1]) || 0) * 3600 + (Number(rel[2]) || 0) * 60 + (Number(rel[3]) || 0)) * 1000;
-    if (ms > 0) return new Date(now.getTime() + ms);
-  }
+  const relative = (days, hours, mins, secs) => {
+    const ms = ((Number(days) || 0) * 86400 + (Number(hours) || 0) * 3600 + (Number(mins) || 0) * 60 + (Number(secs) || 0)) * 1000;
+    return ms > 0 ? new Date(now.getTime() + ms) : null;
+  };
+  const en = RESET_REL_EN_RE.exec(source);
+  if (en && (en[1] || en[2] || en[3] || en[4])) return relative(en[1], en[2], en[3], en[4]);
+  const cn = RESET_REL_CN_RE.exec(source);
+  if (cn && (cn[1] || cn[2] || cn[3])) return relative(cn[1], cn[2], cn[3], 0);
+  const bare = RETRY_BARE_RE.exec(source);
+  if (bare) return relative(0, 0, 0, bare[1]);
   return null;
 }
 
