@@ -299,10 +299,15 @@ try {
   const recoveryCard = page.locator('.rule-card').filter({ hasText: '恢复测试' });
   // 后台每 2s 会读 /v1/state，按 pause 路径计数才不会把轮询算成误调用
   const pauseCalls = () => hub.requests.filter(request => request.url.includes('/pause')).length;
-  const beforeDismiss = pauseCalls(); acceptDialogs = false;
-  await recoveryCard.locator('[data-action="pause"]').click(); await page.waitForTimeout(150);
-  assert.equal(pauseCalls(), beforeDismiss, 'dismissing pause must not call the hub'); acceptDialogs = true;
-  await recoveryCard.locator('[data-action="pause"]').click(); await recoveryCard.locator('[data-action="resume"]').waitFor();
+  const beforeDismiss = pauseCalls();
+  await recoveryCard.locator('[data-action="pause"]').click();
+  await recoveryCard.locator('[data-inline-prompt="pause"]').waitFor();
+  await recoveryCard.locator('[data-inline-action="cancel"]').click();
+  await page.waitForTimeout(150);
+  assert.equal(pauseCalls(), beforeDismiss, 'cancelling inline pause must not call the hub');
+  await recoveryCard.locator('[data-action="pause"]').click();
+  await recoveryCard.locator('[data-inline-prompt="pause"] [data-inline-action="confirm"]').click();
+  await recoveryCard.locator('[data-action="resume"]').waitFor();
   await recoveryCard.locator('[data-action="resume"]').click(); await recoveryCard.locator('[data-action="pause"]').waitFor();
   await recoveryCard.locator('[data-action="run"]').click();
   await page.getByRole('button', { name: '执行轮次', exact: true }).click();
@@ -394,7 +399,9 @@ try {
   await page.waitForTimeout(3500);
   await page.locator('.nav-item[data-view="cards"]').click(); // 回到插入前的视图，后续断言在待我处理页继续
   await page.getByRole('button', { name: '继续', exact: true }).click();
-  const resolveCard=page.locator('.decision-card').filter({hasText:'直接结案测试'}); await resolveCard.getByRole('button',{name:'结案',exact:true}).click();
+  const resolveCard = page.locator('.decision-card').filter({ hasText: '直接结案测试' });
+  await resolveCard.getByRole('button', { name: '结案', exact: true }).click();
+  await resolveCard.locator('[data-inline-prompt="resolve"] [data-inline-action="confirm"]').click();
   // 退回调度：一键退回产生 Hub 事件，成功后原卡结案；原选项和答案保持不变
   const delegateBefore = hubEvents.length;
   snapshot.cards.push({ id: 12, state: 'open', title: '退回调度测试卡', text: '这是一个产品语言背景。', options: ['保留', '取消'], rule: 'demo 巡检', project: demoRepo, createdAt: '2026-11-17T00:00:00Z' });
