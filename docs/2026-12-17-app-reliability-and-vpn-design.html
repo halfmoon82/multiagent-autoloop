@@ -1,0 +1,869 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>可交互设计稿：NoMoTo 待办页内弹窗、输入语音防打断保活与官方内嵌应用级 VPN</title>
+<style>
+  :root {
+    --bg: #f4f7f5;
+    --card: #ffffff;
+    --ink: #18241f;
+    --muted: #586962;
+    --line: #d6e2dc;
+    --brand: #157a65;
+    --brand-ink: #0d4f41;
+    --mint: #e3f4ee;
+    --blue-bg: #e8f1fb;
+    --blue-ink: #1d4f7a;
+    --amber-bg: #fff6e0;
+    --amber-line: #ebd08b;
+    --amber-ink: #6e4805;
+    --red-bg: #fdf0f0;
+    --red-line: #efb8b8;
+    --red-ink: #991f1f;
+    --bar-bg: #232724;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px 16px 56px;
+    font: 14px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", sans-serif;
+    color: var(--ink);
+    background: var(--bg);
+  }
+  .page { max-width: 1160px; margin: 0 auto; }
+  header.hero, section.surface {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 18px 20px;
+    margin-bottom: 20px;
+  }
+  .eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; color: var(--brand); margin: 0 0 4px; }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  h2 { font-size: 16.5px; margin: 0 0 6px; }
+  h3 { font-size: 14px; margin: 0 0 6px; color: var(--brand-ink); }
+  p { margin: 6px 0; }
+  .subtle { color: var(--muted); font-size: 13px; }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    border: 1px solid var(--line); background: var(--bg);
+  }
+  .pill.good { background: var(--mint); color: var(--brand-ink); border-color: #bce0d4; }
+  .pill.info { background: var(--blue-bg); color: var(--blue-ink); border-color: #c5dcf5; }
+  .pill.warn { background: var(--amber-bg); color: var(--amber-ink); border-color: var(--amber-line); }
+  .pill.bad { background: var(--red-bg); color: var(--red-ink); border-color: var(--red-line); }
+
+  .demo-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    padding: 10px 12px; margin: 12px 0 14px;
+    background: #f6faf8; border: 1px solid var(--line); border-radius: 10px;
+  }
+  .demo-label { font-size: 12px; font-weight: 700; color: var(--brand-ink); }
+  button {
+    font: inherit; font-size: 13px; cursor: pointer;
+    border-radius: 8px; border: 1px solid var(--line);
+    background: #ffffff; color: var(--ink); padding: 6px 12px;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  button:hover { background: #f2f6f4; }
+  button.primary { background: var(--brand); color: #ffffff; border-color: var(--brand); font-weight: 600; }
+  button.primary:hover { background: var(--brand-ink); }
+  button.active-tab { background: var(--mint); color: var(--brand-ink); border-color: var(--brand); font-weight: 600; }
+  button.warn-btn { background: var(--amber-bg); color: var(--amber-ink); border-color: var(--amber-line); }
+
+  input[type="text"], textarea {
+    font: inherit; font-size: 13.5px; color: var(--ink);
+    border: 1px solid #bfd0c8; border-radius: 8px; padding: 8px 10px; width: 100%;
+    background: #ffffff;
+  }
+  input[type="text"]:focus, textarea:focus {
+    outline: 2px solid rgba(21, 122, 101, 0.25); border-color: var(--brand);
+  }
+
+  .mac-window {
+    border: 1px solid #c6d3cd; border-radius: 12px; overflow: hidden; background: #f8faf9;
+  }
+  .mac-tabs {
+    background: #e6ece9; padding: 8px 12px 0; display: flex; align-items: center; gap: 6px; border-bottom: 1px solid var(--line);
+  }
+  .mac-tab {
+    background: #ffffff; border: 1px solid var(--line); border-bottom: none;
+    border-radius: 8px 8px 0 0; padding: 5px 12px; font-size: 12px; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .mac-tab.inactive { background: #dce4e0; color: var(--muted); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #18a06e; display: inline-block; }
+  .badge-red { background: #d63b3b; color: #fff; border-radius: 999px; padding: 0 6px; font-size: 11px; }
+  .mac-nav {
+    background: #ffffff; padding: 8px 16px; border-bottom: 1px solid var(--line);
+    display: flex; flex-wrap: wrap; gap: 16px; font-size: 13px; color: var(--muted);
+  }
+  .mac-nav span.cur { color: var(--brand-ink); font-weight: 700; border-bottom: 2px solid var(--brand); padding-bottom: 4px; }
+  .mac-body { padding: 16px; }
+
+  .notice-banner {
+    padding: 10px 14px; border-radius: 9px; margin-bottom: 12px; font-size: 13px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .notice-banner.ok { background: var(--mint); color: var(--brand-ink); border: 1px solid #b5dfd1; }
+  .notice-banner.warn { background: var(--amber-bg); color: var(--amber-ink); border: 1px solid var(--amber-line); }
+  .notice-banner.err { background: var(--red-bg); color: var(--red-ink); border: 1px solid var(--red-line); }
+
+  .todo-card {
+    background: #ffffff; border: 1px solid var(--line); border-left: 4px solid var(--brand);
+    border-radius: 10px; padding: 14px 16px; margin-bottom: 12px;
+  }
+  .todo-card.locked {
+    border-color: var(--brand); box-shadow: 0 0 0 3px rgba(21, 122, 101, 0.14);
+  }
+  .todo-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+  .todo-meta { font-size: 12px; color: var(--muted); margin: 4px 0 10px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .inline-sheet {
+    margin-top: 12px; padding: 12px; border-radius: 9px;
+    background: #f5faf8; border: 1px solid #bdded3;
+  }
+  .inline-sheet-actions { display: flex; gap: 8px; margin-top: 8px; justify-content: flex-end; }
+
+  .split { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 18px; }
+  .phone-frame {
+    max-width: 390px; margin: 0 auto; width: 100%;
+    border: 2px solid #2b3530; border-radius: 24px; overflow: hidden; background: #f4f7f5;
+    box-shadow: 0 8px 24px rgba(24, 36, 31, 0.08);
+  }
+  .phone-top {
+    background: #18241f; color: #ffffff; padding: 10px 14px;
+    display: flex; justify-content: space-between; align-items: center; font-size: 12.5px;
+  }
+  .phone-body { padding: 12px; }
+  .phone-tabs {
+    display: grid; grid-template-columns: repeat(4, 1fr); background: #ffffff;
+    border-top: 1px solid var(--line); text-align: center; font-size: 12px; padding: 8px 0;
+  }
+  .phone-tabs span.cur { color: var(--brand); font-weight: 700; }
+
+  .qr-box {
+    width: 148px; height: 148px; border: 2px dashed var(--brand); border-radius: 12px;
+    background: repeating-linear-gradient(45deg, #f4faf7, #f4faf7 8px, #e3f4ee 8px, #e3f4ee 16px);
+    display: flex; align-items: center; justify-content: center; text-align: center;
+    font-size: 12px; font-weight: 700; color: var(--brand-ink); padding: 10px; margin: 10px 0;
+  }
+  .kv-list { margin: 8px 0; padding-left: 18px; font-size: 13px; color: var(--ink); }
+  .kv-list li { margin: 4px 0; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="hero">
+    <p class="eyebrow">NOMOTO DESIGN BASELINE · 2026-12-17 · 可直接点击交互预览</p>
+    <h1>App / Mac 客户端待办闭环、输入语音抗打断保活与官方内嵌应用级 VPN 设计稿</h1>
+    <p class="subtle">覆盖本次新增与改动的全部图形界面（共 4 个设计面、10 处具体页面状态）。请直接在下方点击按钮体验交互；未经您确认前不进入代码实现。</p>
+    <div class="pills">
+      <span class="pill good">Surface 1 · 页内输入确认条 + 控制面卡片退回闭环（零 window.prompt）</span>
+      <span class="pill info">Surface 2 · 待办/问答输入与语音锁定防刷新 + 弱网不丢界面</span>
+      <span class="pill good">Surface 3 · 官方免账号内嵌应用级 VPN（含无相机一键复制粘贴绑定）</span>
+      <span class="pill info">Surface 4 · 100 倍破框双轨呈报 + 源码体检只报量级跃迁 + 劣质决策卡硬拦截</span>
+    </div>
+  </header>
+
+  <!-- ==================== SURFACE 1 ==================== -->
+  <section class="surface" data-surface-id="inline-dialog-and-card-return">
+    <p class="eyebrow">SURFACE 1 · 网页与 MAC 桌面端（待我处理 / 调度规则 / 会话设计确认 / 设备管理）</p>
+    <h2>1. 页内输入确认取代原生 prompt + 控制面卡片归属与退回闭环</h2>
+    <p class="subtle">解决截图中：① Mac 客户端点「结案」等按钮弹 <code>prompt() is not supported</code> 报错；② 控制面规则产生的卡片显示「项目 · 未识别」导致无法退回调度。</p>
+
+    <div class="demo-bar">
+      <span class="demo-label">切换预览页面：</span>
+      <button type="button" class="active-tab" data-s1-scene="todo">① 待我处理（结案 + 控制面退回）</button>
+      <button type="button" data-s1-scene="rule">② 调度规则（页内暂停说明）</button>
+      <button type="button" data-s1-scene="revise">③ 会话管理（设计稿修改意见）</button>
+      <button type="button" data-s1-scene="device">④ 管理后台（设备页内重命名）</button>
+      <button type="button" id="s1-reset">重置本区演示</button>
+    </div>
+
+    <div class="mac-window">
+      <div class="mac-tabs">
+        <span class="mac-tab"><span class="dot"></span> 公司 <span class="badge-red" id="s1-badge">1</span></span>
+        <span class="mac-tab inactive"><span class="dot"></span> 家 <span class="badge-red">1</span></span>
+      </div>
+      <div class="mac-nav">
+        <span>总览</span>
+        <span data-s1-nav="rule">调度规则</span>
+        <span data-s1-nav="revise">会话管理</span>
+        <span>执行轮次</span>
+        <span class="cur" data-s1-nav="todo">待我处理</span>
+        <span data-s1-nav="device">管理后台</span>
+      </div>
+      <div class="mac-body">
+        <div id="s1-banner" class="notice-banner ok" hidden></div>
+
+        <!-- 场景 1：待我处理 -->
+        <div data-s1-panel="todo">
+          <div class="todo-card" id="s1-todo-card">
+            <div class="todo-head">
+              <strong>明天公司有人后，能否请他们把远端算力主机的隧道服务恢复，然后告诉我继续部署？</strong>
+              <span class="pill warn" id="s1-card-state">待处理</span>
+            </div>
+            <div class="todo-meta">
+              <span class="pill info">归属 · 控制台本机维护（已自动关联源控制面会话）</span>
+              <span>规则 · 调度会话执行 · 12/16 20:36</span>
+            </div>
+            <p class="subtle">本机和中转服务器都正常，只是远端算力主机从昨天下午起没有连上中转服务器。恢复后选第一项继续部署，也可退回调度或直接结案。</p>
+            <div class="btn-row">
+              <button type="button" id="s1-choice-1">远端主机已恢复上线，继续部署并完成联机验收</button>
+              <button type="button" id="s1-choice-2">暂时恢复不了，先停止本次部署任务</button>
+            </div>
+            <div class="btn-row">
+              <button type="button" id="s1-delegate">退回调度处理</button>
+              <button type="button" id="s1-open-resolve">结案（页内填写说明）</button>
+            </div>
+            <div class="inline-sheet" id="s1-resolve-sheet" hidden data-inline-prompt="resolve">
+              <label for="s1-resolve-input"><strong>结案说明（可留空，展开期间本卡片自动锁定不被轮询重置）</strong></label>
+              <input type="text" id="s1-resolve-input" placeholder="例如：已在现场手动重启隧道服务，无需继续跟进">
+              <div class="inline-sheet-actions">
+                <button type="button" id="s1-cancel-resolve">取消</button>
+                <button type="button" class="primary" id="s1-confirm-resolve">确认结案</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 场景 2：调度规则暂停 -->
+        <div data-s1-panel="rule" hidden>
+          <div class="todo-card">
+            <div class="todo-head">
+              <strong>PR 独立审阅巡检</strong>
+              <span class="pill good" id="s1-rule-pill">运行中</span>
+            </div>
+            <p class="subtle">触发方式：定时每 2 分钟 · 点击「暂停」在当前行内展开暂停原因输入条，不调浏览器原生 prompt。</p>
+            <div class="btn-row">
+              <button type="button" id="s1-open-pause">暂停</button>
+            </div>
+            <div class="inline-sheet" id="s1-pause-sheet" hidden data-inline-prompt="pause">
+              <label for="s1-pause-input"><strong>暂停原因（可留空）</strong></label>
+              <input type="text" id="s1-pause-input" placeholder="例如：维护窗口期间暂停 30 分钟">
+              <div class="inline-sheet-actions">
+                <button type="button" id="s1-cancel-pause">取消</button>
+                <button type="button" class="primary" id="s1-confirm-pause">确认暂停</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 场景 3：设计稿退回修改 -->
+        <div data-s1-panel="revise" hidden>
+          <div class="todo-card">
+            <div class="todo-head">
+              <strong>设计稿待确认 · 客户端可靠性与连接改造（3 个设计面）</strong>
+              <span class="pill warn" id="s1-design-pill">待确认</span>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="primary" id="s1-design-ok">确认设计稿</button>
+              <button type="button" id="s1-open-revise">需要修改（页内填写意见）</button>
+            </div>
+            <div class="inline-sheet" id="s1-revise-sheet" hidden data-inline-prompt="design-revise">
+              <label for="s1-revise-input"><strong>修改意见（提交后发回设计会话，旧确认作废）</strong></label>
+              <input type="text" id="s1-revise-input" placeholder="请写明需要调整的页面或交互细节…">
+              <div class="inline-sheet-actions">
+                <button type="button" id="s1-cancel-revise">取消</button>
+                <button type="button" class="primary" id="s1-confirm-revise">发送修改意见</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 场景 4：管理后台设备重命名 -->
+        <div data-s1-panel="device" hidden>
+          <div class="todo-card">
+            <div class="todo-head">
+              <strong id="s1-device-name">主人的华为手机</strong>
+              <span class="pill good">已授权设备 · 官方应用级 VPN</span>
+            </div>
+            <div class="btn-row">
+              <button type="button" id="s1-open-rename">重命名设备</button>
+            </div>
+            <div class="inline-sheet" id="s1-rename-sheet" hidden data-inline-prompt="device-rename">
+              <label for="s1-rename-input"><strong>输入新的设备名称</strong></label>
+              <input type="text" id="s1-rename-input" value="主人的华为手机">
+              <div class="inline-sheet-actions">
+                <button type="button" id="s1-cancel-rename">取消</button>
+                <button type="button" class="primary" id="s1-confirm-rename">保存名称</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== SURFACE 2 ==================== -->
+  <section class="surface" data-surface-id="mobile-input-voice-and-keepalive">
+    <p class="eyebrow">SURFACE 2 · 手机 APP（待我处理页 / 会话问答卡 / 全局顶部连接保活横幅）</p>
+    <h2>2. 输入与语音防刷新打断 + 弱网/重连保留当前界面不白屏</h2>
+    <p class="subtle">解决：① 在待办框打字或语音输入时后台刷新替换 DOM 导致失焦退出；② 网络抖动判定失联时把整屏内容隐藏导致没法看、没法点。</p>
+
+    <div class="demo-bar">
+      <span class="demo-label">实时交互测试：</span>
+      <button type="button" id="s2-tick-now">模拟后台定时刷新（已自动刷新 <span id="s2-tick-count">0</span> 次）</button>
+      <button type="button" class="warn-btn" id="s2-toggle-net">模拟断网 / 长时间失联</button>
+      <span class="pill info" id="s2-lock-indicator">当前状态：未编辑（正常接收后台刷新）</span>
+    </div>
+
+    <div class="split">
+      <div class="phone-frame">
+        <div class="phone-top">
+          <span>NoMoTo · 控制台：公司</span>
+          <span class="pill good" id="s2-net-pill" style="font-size:11px;padding:1px 8px;">已安全连接 · 直连</span>
+        </div>
+
+        <!-- 关键改动：断网/长时间连不上时，只出顶部非阻塞横幅，绝不隐藏下方 .phone-body -->
+        <div id="s2-offline-banner" class="notice-banner warn" style="margin:8px 10px 0;font-size:12px;" hidden data-keepalive-banner>
+          <span>连接中断，正在自动重连（已保留当前页面与输入草稿）</span>
+          <span style="display:flex;gap:6px;flex-shrink:0;">
+            <button type="button" id="s2-retry-net" style="padding:3px 8px;font-size:11.5px;">立即重试</button>
+          </span>
+        </div>
+
+        <div class="phone-body" id="s2-main-content">
+          <div class="todo-card" id="s2-card">
+            <div class="todo-head">
+              <strong style="font-size:13.5px;">新功能上线前是否同时开启体验用户名额上限？</strong>
+              <span class="pill good" id="s2-card-lock-badge" hidden>输入/语音保护中</span>
+            </div>
+            <div class="todo-meta">
+              <span>待处理 · 项目 multiagent-autoloop</span>
+              <span id="s2-card-sync-time">列表同步：刚刚</span>
+            </div>
+            <p class="subtle" style="font-size:12.5px;">点击下方输入框打字，或点「语音口述」后再点上方「模拟后台定时刷新 / 模拟断网」：输入框不失焦、语音不中断、页面不消失。</p>
+            <textarea id="s2-textarea" rows="3" placeholder="直接输入文字回答，或点下方语音口述…"></textarea>
+            <div class="btn-row" style="justify-content:space-between;align-items:center;">
+              <button type="button" id="s2-voice-btn" data-voice-trigger>🎤 语音口述</button>
+              <button type="button" class="primary" id="s2-submit-btn">提交回答</button>
+            </div>
+            <p id="s2-feedback" class="subtle" style="color:var(--brand-ink);font-weight:600;" hidden></p>
+          </div>
+        </div>
+        <div class="phone-tabs">
+          <span>总览</span>
+          <span>会话</span>
+          <span class="cur">待我处理 (1)</span>
+          <span>设置</span>
+        </div>
+      </div>
+
+      <div>
+        <h3>本设计面锁定的四条用户体验保证</h3>
+        <ul class="kv-list">
+          <li><strong>原地复用在编辑节点</strong>：待办卡片与会话问题卡只要处于「输入框聚焦 / 输入法组词中 / 语音正在聆听或转写中 / 页内说明条已展开」，后台刷新一律原地保留该卡片节点（仅增量更新无关卡片与角标），焦点与键盘绝不闪退。</li>
+          <li><strong>待办回答框补齐语音输入</strong>：与会话输入框共用同一套语音降级链与草稿合并逻辑，口述文字实时预览进输入框，不自动误发。</li>
+          <li><strong>断网与重连绝不藏主界面</strong>：只要本页已有已加载内容或未提交草稿，哪怕多次重连失败进入不可达状态，也只在顶栏下挂非阻塞横幅（带「立即重试」与「切换控制台」），<strong>严禁隐藏主内容区</strong>。</li>
+          <li><strong>离线点提交不丢字</strong>：弱网下提交失败时原样保留已选选项与输入文字，就地提示「网络未恢复，草稿已保留，恢复后可再点提交」。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== SURFACE 3 ==================== -->
+  <section class="surface" data-surface-id="official-app-vpn-connect">
+    <p class="eyebrow">SURFACE 3 · 电脑管理后台「官方免域名通道」 + 手机 / 桌面客户端「扫码直连与链路状态」</p>
+    <h2>3. 免自有域名的官方内嵌应用级 VPN（零外部账号 · 手机只装 NoMoTo · 不占系统全局 VPN）</h2>
+    <p class="subtle">由一台阿里云轻量服务器提供官方免账号牵线与兜底中转（可与官方集中推送服务同机部署）；兼容保留原有自有域名入口。</p>
+
+    <div class="demo-bar">
+      <span class="demo-label">模拟链路切换：</span>
+      <button type="button" class="active-tab" data-s3-route="p2p">点对点加密直连（常见网络）</button>
+      <button type="button" data-s3-route="relay">官方轻量机兜底中转（跨严苛内网）</button>
+      <button type="button" data-s3-route="host-sleep">目标电脑关机 / 休眠</button>
+      <button type="button" data-s3-route="custom-domain">兼容模式：自有域名 HTTPS</button>
+    </div>
+
+    <div class="split">
+      <!-- 左：电脑控制台管理后台 -->
+      <div class="todo-card" style="border-left-color:#1d4f7a;">
+        <p class="eyebrow" style="color:#1d4f7a;">电脑端 · 控制台「管理后台 › 远程连接与设备绑定」</p>
+        <div class="todo-head">
+          <strong>官方免域名远程通道（内嵌应用级 VPN）</strong>
+          <span class="pill good" id="s3-host-status">运行中 · 官方通道在线</span>
+        </div>
+        <p class="subtle">无需购买域名、无需配置公网隧道、无需注册外部网络账号。支持有相机设备扫码，也<strong>完整保留带寻址/网址的备用绑定码一键复制</strong>供无相机设备（如 Mac 台式机、无摄像头平板）直接粘贴绑定。</p>
+        <ul class="kv-list">
+          <li>本机控制台仅监听回环端口，经设备独立凭证鉴权后才转发请求。</li>
+          <li>优先点对点直通；跨网打不通时自动走官方兜底中转（超大文件下载自动限流保护）。</li>
+          <li>既有「自有域名 HTTPS 入口」并存；两种模式生成的备用绑定码均自带完整寻址/网址信息，一键复制即可跨设备粘贴。</li>
+        </ul>
+        <div class="btn-row">
+          <button type="button" class="primary" id="s3-gen-qr">生成设备绑定二维码与备用码</button>
+          <button type="button" id="s3-toggle-daemon">暂停本机远程通道</button>
+        </div>
+        <div id="s3-qr-panel" style="margin-top:10px;">
+          <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;">
+            <div class="qr-box" id="s3-qr-box" style="margin:0;">免域名绑定二维码<br>（含官方寻址 + 10 分钟单次令牌）</div>
+            <div class="inline-sheet" style="margin:0;flex:1;min-width:210px;" data-wifi-6digit-host>
+              <strong>同 Wi-Fi 6 位一次性对位码（免扫码 · 免复制）</strong>
+              <div style="font-size:24px;font-weight:800;letter-spacing:0.18em;color:var(--brand-ink);margin:6px 0;" id="s3-pin-display">482 917</div>
+              <p class="subtle" style="font-size:12px;margin:0;">仅本机开启配对 10 分钟窗口内在局域网响应发现；<strong>连续输错 3 次立即作废</strong>；配对一次同时写好局域网与外网应用级 VPN 凭证。</p>
+            </div>
+          </div>
+          <div class="inline-sheet" style="margin-top:10px;" data-backup-bind-copy>
+            <label for="s3-backup-code"><strong>跨网无相机设备：备用完整绑定码（自带寻址或网址，一键复制）</strong></label>
+            <div style="display:flex;gap:8px;margin-top:6px;">
+              <input type="text" id="s3-backup-code" readonly value="autoloop://bind?route=vpn-cn1&peer=con_9f3a2c&token=8e41b7c0d92a4f16a3e05c81">
+              <button type="button" class="primary" id="s3-copy-code" style="flex-shrink:0;">一键复制</button>
+            </div>
+            <p class="subtle" id="s3-qr-caption" style="font-size:12px;margin-top:6px;">有效期 10 分钟 · 单次消费 · 内容与二维码一致（切换「自有域名 HTTPS」时自动带完整网址）</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右：手机端与无相机桌面端绑定与连接状态 -->
+      <div class="phone-frame">
+        <div class="phone-top">
+          <span>NoMoTo · 手机 / Mac 客户端</span>
+          <span class="pill good" id="s3-phone-badge" style="font-size:11px;padding:1px 8px;">已安全连接 · 点对点直连</span>
+        </div>
+        <div class="phone-body">
+          <div class="todo-card">
+            <strong>添加 / 绑定控制台（同 Wi-Fi 6 位码 + 扫码 + 无相机粘贴三合一）</strong>
+            <p class="subtle" style="font-size:12.5px;">① 同 Wi-Fi 自动发现输 6 位对位码；② 有相机扫码；③ 跨网无相机粘贴「一键复制」的完整备用绑定码。</p>
+            <div class="pills" style="margin-bottom:8px;">
+              <span class="pill info">应用内专属通道 · 不占系统全局 VPN</span>
+              <span class="pill good">同 Wi-Fi 6 位码一次配齐内外网</span>
+            </div>
+            <div class="inline-sheet" style="margin-top:8px;" data-wifi-6digit-client>
+              <strong style="font-size:12.5px;">📡 已发现同 Wi-Fi 控制台：「公司控制台（Mac Studio）」</strong>
+              <div style="display:flex;gap:6px;margin-top:6px;">
+                <input type="text" id="s3-pin-input" maxlength="7" value="482917" placeholder="输入电脑屏幕上的 6 位对位码">
+                <button type="button" class="primary" id="s3-pin-bind" style="flex-shrink:0;">6 位码一键绑定</button>
+              </div>
+            </div>
+            <div style="margin-top:8px;" data-backup-bind-paste>
+              <label for="s3-paste-input" style="font-size:12.5px;font-weight:600;">或粘贴备用完整绑定码（含官方寻址或带网址绑定串）：</label>
+              <div style="display:flex;gap:6px;margin-top:5px;">
+                <input type="text" id="s3-paste-input" placeholder="粘贴刚才一键复制的完整绑定码…">
+                <button type="button" id="s3-fill-copied" style="flex-shrink:0;">填入刚复制的码</button>
+              </div>
+            </div>
+            <div class="btn-row">
+              <button type="button" id="s3-paste-bind">粘贴绑定码并连接</button>
+              <button type="button" id="s3-scan-bind">📷 相机扫码 / 选截图</button>
+              <button type="button" id="s3-toggle-legacy">高级：单独改填域名</button>
+            </div>
+            <div id="s3-legacy-url" hidden style="margin-top:8px;">
+              <input type="text" placeholder="仅旧版裸令牌补填：https://console.example.com">
+            </div>
+            <p id="s3-bind-result" class="subtle" style="color:var(--brand-ink);font-weight:600;margin-top:8px;">
+              当前状态：已通过应用级 VPN 绑定「公司控制台」（点对点直连，延迟约 18ms）。
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== SURFACE 4 ==================== -->
+  <section class="surface" data-surface-id="hundred-x-challenge-and-card-gate">
+    <p class="eyebrow">SURFACE 4 · 设计会话「100 倍破框双轨呈报」 + 总览/待办「量级跃迁源码体检卡 & 劣质决策卡入站硬拦截」</p>
+    <h2>4. 去形式主义审阅：100 倍破框双轨呈报、源码体检只报量级跃迁、劣质决策卡零漏网</h2>
+    <p class="subtle">落实卡兹克「100 倍破框法」与您的双轨呈报决策：① 工程漏项会话自动修补不打扰，经原始源码验真的大胆升维新想法单独出规范产品决策卡；② 源码体检过滤边角小修、只报量级跃迁；③ 单选项或无收益代价的劣质卡入站一律自动退回重写。</p>
+
+    <div class="demo-bar">
+      <span class="demo-label">点击体验双轨与硬门槛：</span>
+      <button type="button" class="primary" id="s4-run-challenge">🚀 模拟「100 倍设计挑战」回传（双轨分流）</button>
+      <button type="button" class="warn-btn" id="s4-sim-1opt">拦截测试：后台发来「只有 1 个选项」的卡</button>
+      <button type="button" class="warn-btn" id="s4-sim-nobenefit">拦截测试：后台发来「没写收益与代价」的裸卡</button>
+    </div>
+
+    <div id="s4-gate-banner" class="notice-banner ok" hidden data-card-hard-gate-banner></div>
+
+    <div class="split">
+      <!-- 左：设计会话 100 倍破框双轨呈报 -->
+      <div class="todo-card" data-dual-track-challenge>
+        <p class="eyebrow">设计会话 · 需求愿景期与方案期均可一键启动</p>
+        <div class="todo-head">
+          <strong>100 倍破框挑战 · 双轨回传面板</strong>
+          <span class="pill good" id="s4-challenge-pill">第 1 棒疯狂破框 ⇄ 第 2 棒读原始源码验真</span>
+        </div>
+
+        <div class="inline-sheet" style="margin-top:10px;background:#f7f9f8;border-color:#d6e2dc;">
+          <strong>轨 A · 工程边界漏项（会话已自动吸收修补 · 0 次打扰主人）</strong>
+          <p class="subtle" id="s4-track-a" style="font-size:12.5px;margin-top:4px;">
+            已由设计会话直接合入技术规格：① 补齐切换控制台时未提交语音草稿的内存清理；② 补齐大文件下载限流状态码回退镜像测试。无需生成决策卡。
+          </p>
+        </div>
+
+        <div class="inline-sheet" style="margin-top:10px;" id="s4-bold-card">
+          <div class="todo-head">
+            <strong>轨 B · 大胆升维新想法决策卡：是否允许同局域网设备免扫二维码自动发现并一键配对控制台？</strong>
+            <span class="pill info" id="s4-bold-status">待您拍板</span>
+          </div>
+          <p class="subtle" style="font-size:12.5px;">
+            <strong>破框背景与不决定后果：</strong>第 1 棒按「把绑定步骤从 3 步砍到 1 步」提出局域网零扫码自动发现，第 2 棒核实原始设备鉴权源码确认仍可强制走本机一次性确认码保障安全；若不决定则维持标准扫码/粘贴绑定。
+          </p>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+            <div style="border:1px solid #bce0d4;background:#ffffff;border-radius:8px;padding:8px 10px;">
+              <strong>选项 1（推荐）：采纳升维想法，同 Wi-Fi 下自动浮出控制台并核对 6 位确认码一键绑定</strong>
+              <p class="subtle" style="font-size:12px;margin:3px 0 0;"><strong>收益：</strong>家里或办公室首次配对连二维码都不用扫、粘贴都不用做，打开应用点一下即连。 <br><strong>代价：</strong>增加约半天局域网广播发现与防误连校验开发测试时间。</p>
+              <button type="button" class="primary" id="s4-pick-bold-1" style="margin-top:6px;padding:4px 10px;font-size:12px;">选定此大胆方案</button>
+            </div>
+            <div style="border:1px solid var(--line);background:#ffffff;border-radius:8px;padding:8px 10px;">
+              <strong>选项 2：维持当前扫码 + 一键复制粘贴绑定，不增加局域网自动发现</strong>
+              <p class="subtle" style="font-size:12px;margin:3px 0 0;"><strong>收益：</strong>零额外局域网广播暴露面，研发范围最精简、交付最快。 <br><strong>代价：</strong>同屋设备首次绑定仍需扫一次二维码或复制粘贴一次备用码。</p>
+              <button type="button" id="s4-pick-bold-2" style="margin-top:6px;padding:4px 10px;font-size:12px;">维持原稳妥边界</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右：源码体检只报量级跃迁项 + 规范收益代价决策卡 -->
+      <div class="todo-card" style="border-left-color:#1d4f7a;" data-leap-only-audit>
+        <p class="eyebrow" style="color:#1d4f7a;">待我处理 · 后台源码体检（只报量级跃迁 · 过滤凑数小修）</p>
+        <div class="todo-head">
+          <strong>源码 100 倍破框体检筛出 2 项量级跃迁改进，是否按勾选创建执行任务？</strong>
+          <span class="pill info" id="s4-audit-pill">已过滤 5 项边角小修</span>
+        </div>
+        <p class="subtle" style="font-size:12.5px;">
+          按「速度 ×100 / 代码砍半 / 额度 -90% / 整块冗余流程直接废除」扫描并经异构模型回读原始源码去伪存真（低于量级门槛的小修小补已静默归档，不发卡打扰您）：
+        </p>
+        <div style="margin:8px 0;display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <label style="display:flex;gap:8px;align-items:flex-start;background:#f6faf8;padding:8px;border-radius:8px;border:1px solid var(--line);">
+            <input type="checkbox" checked class="s4-leap-chk" value="增量状态推送替代全量轮询">
+            <span><strong>跃迁 1（轮询流量 -92%）：</strong>无变化周期改走轻量水位线摘要，消除多标签每 2 秒重复拉取全量状态快照。</span>
+          </label>
+          <label style="display:flex;gap:8px;align-items:flex-start;background:#f6faf8;padding:8px;border-radius:8px;border:1px solid var(--line);">
+            <input type="checkbox" checked class="s4-leap-chk" value="归档与用量单次流式索引">
+            <span><strong>跃迁 2（冷启耗时 ÷15）：</strong>归档与链累计用量合并为增量单页索引，消除百份历史文件重复反序列化。</span>
+          </label>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+          <div style="border:1px solid #bce0d4;background:#ffffff;border-radius:8px;padding:8px 10px;">
+            <strong>选项 1（推荐）：批准已勾选的量级跃迁项并自动创建并行执行任务</strong>
+            <p class="subtle" style="font-size:12px;margin:3px 0 0;"><strong>收益：</strong>日常流量与冷启耗时获得数量级下降，且全程经独立审阅与回归测试守门。 <br><strong>代价：</strong>预计消耗约 1 轮标准开发与独立审阅模型额度（约十余分钟后台执行）。</p>
+            <button type="button" class="primary" id="s4-approve-audit" style="margin-top:6px;padding:4px 10px;font-size:12px;">批准勾选项并自动建任务</button>
+          </div>
+          <div style="border:1px solid var(--line);background:#ffffff;border-radius:8px;padding:8px 10px;">
+            <strong>选项 2：暂不执行，仅将本次量级跃迁报告归档备查</strong>
+            <p class="subtle" style="font-size:12px;margin:3px 0 0;"><strong>收益：</strong>零代码改动风险、零新增后台开发额度消耗。 <br><strong>代价：</strong>现网高频轮询与冷启耗时维持现状，量级收益暂不兑现。</p>
+            <button type="button" id="s4-dismiss-audit" style="margin-top:6px;padding:4px 10px;font-size:12px;">暂不执行并归档</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+  // Surface 1 交互
+  const s1Banner = document.getElementById('s1-banner');
+  const showS1Notice = (text, kind = 'ok') => {
+    s1Banner.textContent = text;
+    s1Banner.className = 'notice-banner ' + kind;
+    s1Banner.hidden = false;
+  };
+  document.querySelectorAll('[data-s1-scene]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const target = btn.getAttribute('data-s1-scene');
+      document.querySelectorAll('[data-s1-scene]').forEach(b => b.classList.toggle('active-tab', b === btn));
+      document.querySelectorAll('[data-s1-panel]').forEach(p => { p.hidden = p.getAttribute('data-s1-panel') !== target; });
+      document.querySelectorAll('[data-s1-nav]').forEach(n => n.classList.toggle('cur', n.getAttribute('data-s1-nav') === target));
+      s1Banner.hidden = true;
+    });
+  });
+  document.getElementById('s1-open-resolve').addEventListener('click', () => {
+    document.getElementById('s1-resolve-sheet').hidden = false;
+    document.getElementById('s1-todo-card').classList.add('locked');
+    document.getElementById('s1-resolve-input').focus();
+  });
+  document.getElementById('s1-cancel-resolve').addEventListener('click', () => {
+    document.getElementById('s1-resolve-sheet').hidden = true;
+    document.getElementById('s1-todo-card').classList.remove('locked');
+  });
+  document.getElementById('s1-confirm-resolve').addEventListener('click', () => {
+    const val = document.getElementById('s1-resolve-input').value.trim();
+    document.getElementById('s1-resolve-sheet').hidden = true;
+    document.getElementById('s1-todo-card').classList.remove('locked');
+    document.getElementById('s1-card-state').textContent = '已结案';
+    document.getElementById('s1-card-state').className = 'pill good';
+    document.getElementById('s1-badge').textContent = '0';
+    showS1Notice('卡片已页内结案（无原生 prompt 报错）' + (val ? ' · 说明：' + val : ''));
+  });
+  document.getElementById('s1-delegate').addEventListener('click', () => {
+    document.getElementById('s1-card-state').textContent = '已退回调度';
+    document.getElementById('s1-card-state').className = 'pill info';
+    document.getElementById('s1-badge').textContent = '0';
+    showS1Notice('已按「控制台本机维护」归属退回控制面调度会话处理，原卡已结案。');
+  });
+  document.getElementById('s1-choice-1').addEventListener('click', () => {
+    document.getElementById('s1-card-state').textContent = '已回答';
+    document.getElementById('s1-badge').textContent = '0';
+    showS1Notice('已提交选项回答并唤醒原会话继续部署。');
+  });
+  document.getElementById('s1-choice-2').addEventListener('click', () => {
+    document.getElementById('s1-card-state').textContent = '已回答';
+    document.getElementById('s1-badge').textContent = '0';
+    showS1Notice('已通知原会话暂停本次远端部署。');
+  });
+  // 规则暂停、设计修改、设备重命名
+  const bindInline = (openId, sheetId, cancelId, confirmId, onConfirm) => {
+    document.getElementById(openId).addEventListener('click', () => { document.getElementById(sheetId).hidden = false; });
+    document.getElementById(cancelId).addEventListener('click', () => { document.getElementById(sheetId).hidden = true; });
+    document.getElementById(confirmId).addEventListener('click', () => { document.getElementById(sheetId).hidden = true; onConfirm(); });
+  };
+  bindInline('s1-open-pause', 's1-pause-sheet', 's1-cancel-pause', 's1-confirm-pause', () => {
+    document.getElementById('s1-rule-pill').textContent = '已暂停';
+    document.getElementById('s1-rule-pill').className = 'pill warn';
+    showS1Notice('规则已暂停（页内确认完成）。');
+  });
+  bindInline('s1-open-revise', 's1-revise-sheet', 's1-cancel-revise', 's1-confirm-revise', () => {
+    const note = document.getElementById('s1-revise-input').value.trim() || '请调整按钮间距';
+    document.getElementById('s1-design-pill').textContent = '待修订';
+    showS1Notice('已把修改意见发回设计会话：' + note);
+  });
+  document.getElementById('s1-design-ok').addEventListener('click', () => {
+    document.getElementById('s1-design-pill').textContent = '已确认';
+    document.getElementById('s1-design-pill').className = 'pill good';
+    showS1Notice('已确认设计稿。');
+  });
+  bindInline('s1-open-rename', 's1-rename-sheet', 's1-cancel-rename', 's1-confirm-rename', () => {
+    const name = document.getElementById('s1-rename-input').value.trim() || '主人的主力手机';
+    document.getElementById('s1-device-name').textContent = name;
+    showS1Notice('设备名称已更新为：' + name);
+  });
+  document.getElementById('s1-reset').addEventListener('click', () => {
+    document.getElementById('s1-card-state').textContent = '待处理';
+    document.getElementById('s1-card-state').className = 'pill warn';
+    document.getElementById('s1-badge').textContent = '1';
+    document.getElementById('s1-resolve-sheet').hidden = true;
+    document.getElementById('s1-todo-card').classList.remove('locked');
+    s1Banner.hidden = true;
+  });
+
+  // Surface 2 交互：输入 + 语音锁定防刷新 + 断网不藏界面
+  let s2Ticks = 0;
+  let s2Listening = false;
+  let s2Offline = false;
+  let s2VoiceTimer = null;
+  const s2Area = document.getElementById('s2-textarea');
+  const s2Card = document.getElementById('s2-card');
+  const s2LockBadge = document.getElementById('s2-card-lock-badge');
+  const s2LockInd = document.getElementById('s2-lock-indicator');
+  const s2Feedback = document.getElementById('s2-feedback');
+
+  const isS2Locked = () => document.activeElement === s2Area || s2Listening;
+  const syncS2LockUi = () => {
+    const locked = isS2Locked();
+    s2Card.classList.toggle('locked', locked);
+    s2LockBadge.hidden = !locked;
+    s2LockBadge.textContent = s2Listening ? '正在语音口述 · 刷新已暂缓' : '正在输入 · 焦点已保护';
+    s2LockInd.textContent = locked
+      ? '当前状态：编辑/语音锁定中（后台刷新跳过替换本卡片，不丢焦点）'
+      : '当前状态：未编辑（正常接收后台刷新）';
+  };
+  s2Area.addEventListener('focus', syncS2LockUi);
+  s2Area.addEventListener('blur', () => setTimeout(syncS2LockUi, 80));
+
+  const runS2RefreshTick = () => {
+    s2Ticks += 1;
+    document.getElementById('s2-tick-count').textContent = String(s2Ticks);
+    if (!isS2Locked() && !s2Offline) {
+      document.getElementById('s2-card-sync-time').textContent = '列表同步：第 ' + s2Ticks + ' 次刷新';
+    }
+    syncS2LockUi();
+  };
+  setInterval(runS2RefreshTick, 2500);
+  document.getElementById('s2-tick-now').addEventListener('click', runS2RefreshTick);
+
+  document.getElementById('s2-voice-btn').addEventListener('click', () => {
+    s2Listening = !s2Listening;
+    const btn = document.getElementById('s2-voice-btn');
+    if (s2Listening) {
+      btn.textContent = '⏹ 停止语音（正在口述…）';
+      btn.classList.add('active-tab');
+      const phrases = ['先按每台设备限流', '，推广期免注册账号', '，超大文件下载走限速保护。'];
+      let idx = 0;
+      s2VoiceTimer = setInterval(() => {
+        if (idx < phrases.length) { s2Area.value += phrases[idx]; idx += 1; }
+      }, 1200);
+    } else {
+      clearInterval(s2VoiceTimer);
+      btn.textContent = '🎤 语音口述';
+      btn.classList.remove('active-tab');
+    }
+    syncS2LockUi();
+  });
+
+  const setS2Offline = next => {
+    s2Offline = next;
+    document.getElementById('s2-offline-banner').hidden = !s2Offline;
+    const pill = document.getElementById('s2-net-pill');
+    pill.textContent = s2Offline ? '重连中 · 页面已保留' : '已安全连接 · 直连';
+    pill.className = s2Offline ? 'pill warn' : 'pill good';
+    document.getElementById('s2-toggle-net').textContent = s2Offline ? '模拟恢复联网' : '模拟断网 / 长时间失联';
+  };
+  document.getElementById('s2-toggle-net').addEventListener('click', () => setS2Offline(!s2Offline));
+  document.getElementById('s2-retry-net').addEventListener('click', () => {
+    setS2Offline(false);
+    s2Feedback.hidden = false;
+    s2Feedback.textContent = '已恢复连接并同步最新状态，原页面与草稿毫发无损。';
+  });
+  document.getElementById('s2-submit-btn').addEventListener('click', () => {
+    s2Feedback.hidden = false;
+    if (s2Offline) {
+      s2Feedback.textContent = '网络暂未恢复，您的草稿已原地保留，恢复连接后点一次即可发出。';
+      return;
+    }
+    s2Feedback.textContent = '回答已提交！草稿清空并同步待办角标。';
+    if (s2Listening) document.getElementById('s2-voice-btn').click();
+    s2Area.value = '';
+    syncS2LockUi();
+  });
+
+  // Surface 3 交互：官方应用级 VPN 链路切换、一键复制完整备用码与无相机粘贴绑定
+  let lastCopiedCode = document.getElementById('s3-backup-code').value;
+  const routeCopy = {
+    p2p: {
+      badge: '已安全连接 · 点对点直连', cls: 'pill good',
+      code: 'autoloop://bind?route=vpn-cn1&peer=con_9f3a2c&token=8e41b7c0d92a4f16a3e05c81',
+      detail: '当前状态：已通过应用级 VPN 绑定「公司控制台」（点对点加密直连，不耗轻量机中转带宽）。',
+    },
+    relay: {
+      badge: '已安全连接 · 官方兜底中转', cls: 'pill info',
+      code: 'autoloop://bind?route=vpn-cn1&peer=con_9f3a2c&token=8e41b7c0d92a4f16a3e05c81',
+      detail: '当前状态：跨严格内网无法直连，已自动切至阿里云轻量机官方中转（文字与待办秒回，超大文件下载限流保护中）。',
+    },
+    'host-sleep': {
+      badge: '官方通道在线 · 电脑离线', cls: 'pill warn',
+      code: 'autoloop://bind?route=vpn-cn1&peer=con_9f3a2c&token=8e41b7c0d92a4f16a3e05c81',
+      detail: '当前状态：官方寻址服务在线，但目标电脑「公司控制台」当前关机、休眠或未启动服务。',
+    },
+    'custom-domain': {
+      badge: '已安全连接 · 自有域名', cls: 'pill good',
+      code: 'https://console.example.com/mobile/#bind=8e41b7c0d92a4f16a3e05c81d4e29b7f',
+      detail: '当前状态：兼容模式下生成带完整 HTTPS 网址的备用绑定串，一键复制粘贴或扫码均可直连。',
+    },
+  };
+  document.querySelectorAll('[data-s3-route]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const key = btn.getAttribute('data-s3-route');
+      document.querySelectorAll('[data-s3-route]').forEach(b => b.classList.toggle('active-tab', b === btn));
+      const info = routeCopy[key];
+      const badge = document.getElementById('s3-phone-badge');
+      badge.textContent = info.badge;
+      badge.className = info.cls;
+      document.getElementById('s3-backup-code').value = info.code;
+      lastCopiedCode = info.code;
+      document.getElementById('s3-bind-result').textContent = info.detail;
+    });
+  });
+  document.getElementById('s3-gen-qr').addEventListener('click', () => {
+    const suffix = Math.random().toString(16).slice(2, 10);
+    const pin = String(Math.floor(100000 + Math.random() * 900000));
+    const activeRoute = document.querySelector('[data-s3-route].active-tab')?.getAttribute('data-s3-route') || 'p2p';
+    const nextCode = activeRoute === 'custom-domain'
+      ? 'https://console.example.com/mobile/#bind=9a7c4e12f0b38165' + suffix
+      : 'autoloop://bind?route=vpn-cn1&peer=con_9f3a2c&token=9a7c4e12f0b38165' + suffix;
+    document.getElementById('s3-backup-code').value = nextCode;
+    document.getElementById('s3-pin-display').textContent = pin.slice(0, 3) + ' ' + pin.slice(3);
+    document.getElementById('s3-pin-input').value = pin;
+    s3PinErrors = 0;
+    lastCopiedCode = nextCode;
+    document.getElementById('s3-qr-box').textContent = '新二维码/备用码/6 位码已生成\n（10 分钟单次有效）';
+  });
+  let s3PinErrors = 0;
+  document.getElementById('s3-pin-bind').addEventListener('click', () => {
+    const expected = document.getElementById('s3-pin-display').textContent.replace(/\s+/g, '');
+    const actual = document.getElementById('s3-pin-input').value.replace(/\s+/g, '');
+    if (s3PinErrors >= 3) {
+      document.getElementById('s3-bind-result').textContent = '该 6 位对位码已因连续输错 3 次自动作废，请点左侧重新生成！';
+      return;
+    }
+    if (actual !== expected) {
+      s3PinErrors += 1;
+      document.getElementById('s3-bind-result').textContent = s3PinErrors >= 3
+        ? '连续输错满 3 次，当前 6 位对位码已立即销毁防爆破，请重新生成！'
+        : '6 位对位码不匹配（剩余 ' + (3 - s3PinErrors) + ' 次机会）。';
+      return;
+    }
+    document.getElementById('s3-bind-result').textContent = '同 Wi-Fi 6 位对位码绑定成功：免扫码、免复制，已一次配齐局域网直连与出门后的官方应用级 VPN 远程凭证！';
+  });
+  document.getElementById('s3-copy-code').addEventListener('click', async e => {
+    const val = document.getElementById('s3-backup-code').value;
+    lastCopiedCode = val;
+    try { await navigator.clipboard?.writeText?.(val); } catch {}
+    e.currentTarget.textContent = '已复制';
+    document.getElementById('s3-qr-caption').textContent = '备用完整绑定码已复制！在无相机设备（如 Mac / 平板）点击右侧「填入刚复制的码 → 粘贴绑定码并连接」即可完成绑定。';
+    setTimeout(() => { e.target.textContent = '一键复制'; }, 1600);
+  });
+  document.getElementById('s3-fill-copied').addEventListener('click', () => {
+    document.getElementById('s3-paste-input').value = lastCopiedCode;
+  });
+  document.getElementById('s3-paste-bind').addEventListener('click', () => {
+    const raw = (document.getElementById('s3-paste-input').value || lastCopiedCode).trim();
+    document.getElementById('s3-paste-input').value = raw;
+    const viaUrl = raw.startsWith('https://');
+    document.getElementById('s3-bind-result').textContent = viaUrl
+      ? '无相机粘贴成功：已从绑定串自动识别自有域名网址并完成一次性设备绑定！'
+      : '无相机粘贴成功：已从绑定串自动识别官方应用级 VPN 寻址并在应用内建联绑定（无需摄像头、无需手填域名）！';
+  });
+  let daemonOn = true;
+  document.getElementById('s3-toggle-daemon').addEventListener('click', e => {
+    daemonOn = !daemonOn;
+    const pill = document.getElementById('s3-host-status');
+    pill.textContent = daemonOn ? '运行中 · 官方通道在线' : '已暂停本机远程通道';
+    pill.className = daemonOn ? 'pill good' : 'pill warn';
+    e.currentTarget.textContent = daemonOn ? '暂停本机远程通道' : '开启本机远程通道';
+  });
+  document.getElementById('s3-scan-bind').addEventListener('click', () => {
+    document.getElementById('s3-bind-result').textContent = '扫码成功：无需填写域名，应用内专属加密通道已连通并完成一次性设备绑定！';
+  });
+  document.getElementById('s3-toggle-legacy').addEventListener('click', () => {
+    const box = document.getElementById('s3-legacy-url');
+    box.hidden = !box.hidden;
+  });
+
+  // Surface 4 交互：100 倍破框双轨回传 + 量级跃迁勾选 + 劣质决策卡入站硬拦截
+  const s4Banner = document.getElementById('s4-gate-banner');
+  const showS4Banner = (text, kind = 'ok') => {
+    s4Banner.textContent = text;
+    s4Banner.className = 'notice-banner ' + kind;
+    s4Banner.hidden = false;
+  };
+  document.getElementById('s4-run-challenge').addEventListener('click', () => {
+    document.getElementById('s4-bold-status').textContent = '新验真大胆提案';
+    showS4Banner('100 倍设计挑战已完成双轨分流：2 项工程漏项由会话静默修补；1 项经原始源码验真的大胆升维想法已生成规范决策卡请您拍板。', 'ok');
+  });
+  document.getElementById('s4-pick-bold-1').addEventListener('click', () => {
+    document.getElementById('s4-bold-status').textContent = '已采纳升维';
+    document.getElementById('s4-bold-status').className = 'pill good';
+    showS4Banner('已采纳大胆升维方案并写入产品决策台账！', 'ok');
+  });
+  document.getElementById('s4-pick-bold-2').addEventListener('click', () => {
+    document.getElementById('s4-bold-status').textContent = '维持原边界';
+    document.getElementById('s4-bold-status').className = 'pill warn';
+    showS4Banner('已记录维持原稳妥范围，不扩充局域网广播。', 'ok');
+  });
+  document.getElementById('s4-sim-1opt').addEventListener('click', () => {
+    showS4Banner('【决策卡硬门槛已自动拦截】某后台任务试图发送单选项卡「是否继续（仅 1 个选项：[好的]）」→ 触发 OPTIONS_TOO_FEW（真实决策选项少于 2 个），已拒绝进入「待我处理」、零推送打扰，并自动退回原生成方强制重写！', 'warn');
+  });
+  document.getElementById('s4-sim-nobenefit').addEventListener('click', () => {
+    showS4Banner('【决策卡硬门槛已自动拦截】某后台任务试图发送无收益/无代价的裸选项卡「方案 A / 方案 B」→ 触发 OPTION_BENEFIT_MISSING & OPTION_COST_MISSING，已拒绝进入「待我处理」并自动附错误原因退回重写！', 'warn');
+  });
+  document.getElementById('s4-approve-audit').addEventListener('click', () => {
+    const picked = [...document.querySelectorAll('.s4-leap-chk:checked')].map(el => el.value);
+    if (!picked.length) { showS4Banner('请至少勾选 1 项要执行的量级跃迁改进。', 'err'); return; }
+    document.getElementById('s4-audit-pill').textContent = '已立项 ' + picked.length + ' 项';
+    document.getElementById('s4-audit-pill').className = 'pill good';
+    showS4Banner('已按所选 ' + picked.length + ' 项量级跃迁突破（' + picked.join('、') + '）自动创建并行执行任务！', 'ok');
+  });
+  document.getElementById('s4-dismiss-audit').addEventListener('click', () => {
+    document.getElementById('s4-audit-pill').textContent = '已归档备查';
+    showS4Banner('本次量级跃迁体检报告已归档至历史记录。', 'ok');
+  });
+</script>
+</body>
+</html>
