@@ -116,23 +116,12 @@ async function rawHubRequest(config, path, { method = 'GET', body, timeout = 500
 // §6.2 调度会话 Hub 原生接线：事件写入与事件结果读取。
 // 首轮与后续消息走同一 POST /v1/events；event.id 由调用方按 sessionUUID + 单调轮次生成，
 // 重复 id 由 Hub 幂等去重。凭据只经 config 在服务端使用，绝不进入浏览器。
-// 派发事件的默认等待：中台单线程写库，忙碌时 5s 会把「已入库」误判成失败
-// （2026-12-17：21:21 的消息中台已入库并派发，控制台却记成「投递结果不明」，用户重试被 409 卡住）。
-// 中台 POST /v1/events 按 (source,key) 幂等去重（kernel/decide.ts ingest），超时后补发一次是安全的核查：
-// 命中 duplicate 即说明第一条已入库，按已投递处理；4xx 是确定性拒绝，不补发，不给中台加无谓请求。
-const EVENT_POST_TIMEOUT_MS = Number(process.env.HUB_EVENT_TIMEOUT_MS) || 30000;
-
-async function postSourceEvent(config, event, { timeout }) {
-  const send = () => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source', timeout });
-  try { return await send(); }
-  catch (error) {
-    if (!(error instanceof HubError) || error.status !== 502) throw error;
-    return send();
-  }
-}
+// 派发只发一次、默认等 5s：用户提交不能被中台卡顿拖住（2026-12-17 主人否决了「等 30s」方案）。
+// 超时（没有任何 HTTP 答复）由调度会话层登记为待确认，再按幂等补发在后台核实。
+export const EVENT_POST_TIMEOUT_MS = Number(process.env.HUB_EVENT_TIMEOUT_MS) || 5000;
 
 export async function postSchedulingEvent(config, event, { timeout = EVENT_POST_TIMEOUT_MS } = {}) {
-  return postSourceEvent(config, event, { timeout });
+  return hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source', timeout });
 }
 
 // 通过事件查询获得 run/状态；控制台不另登记一套执行状态。
@@ -143,5 +132,5 @@ export async function readSchedulingEvent(config, eventId) {
 // review-via-chain：普通会话开 PR 后由控制台登记「待审阅 PR」事件（type=chain.pr.review，触发「PR独立审阅」规则）。
 // 用事件来源密钥投递；event.id 按 PR + 提交生成，重复投递由 Hub 幂等去重（返回 duplicate）。
 export async function postReviewRequestEvent(config, event, { timeout = EVENT_POST_TIMEOUT_MS } = {}) {
-  return postSourceEvent(config, event, { timeout });
+  return hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source', timeout });
 }

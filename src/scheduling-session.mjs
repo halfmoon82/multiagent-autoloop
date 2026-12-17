@@ -314,6 +314,12 @@ const HUB_TRANSIENT_ERRORS = ['Hub 状态待复核', '本轮没有派发', '本�
 const HUB_RECONCILE_READ_FAILED = Symbol('hubReconcileReadFailed');
 const statusLabel = status => ({ initializing: '初始化中', running: '运行中', idle: '待命', error: '异常', unknown: '待复核', closing: '关闭中', closed: '已关闭' })[status] || status;
 
+// 中台超时（没有任何 HTTP 答复）才可能是「其实已入库」；连不上、4xx 是确定性失败。
+// 依据：中台 POST /v1/events 按 (source,key) 幂等去重，同一事件补发命中重复时返回既有事件。
+export function isUnconfirmedDispatch(error) {
+  return error instanceof HubSchedulingError && error.status === 502 && /timeout|aborted/i.test(String(error.message || ''));
+}
+
 // #96：只有带正整数 lastEventId 的 console-sessions/<id>.hub.json 旁车才算 Hub 形态。
 // 旧 ACP 存档天然没有旁车；被 #94 误写出的 lastEventId:null 旁车同样不算合法形态。
 // 不按 createdAt 猜时间界——有无合法旁车即可区分。
@@ -349,7 +355,8 @@ function toPublicSession(record) {
     platformLabel: record.platformLabel || null,
     cwd: record.cwd,
     status: record.status,
-    statusText: statusLabel(record.status),
+    ...(record.deliveryPending ? { deliveryPending: true } : {}),
+    statusText: record.deliveryPending ? '投递确认中' : statusLabel(record.status),
     project: record.project,
     title: archivedTaskTitle(record),
     taskTitleLocked: Boolean(record.taskTitleLocked),
@@ -440,7 +447,7 @@ function defaultReviewDispatch(hubConfig) {
 const PLAN_APPROVED_NOTIFY_TEXT = '【控制台】主人已在界面确认计划并放行落盘：现在可以写工作区，请按 AGENTS.md §10 立即落盘并登记 GitHub 事项';
 
 export class SchedulingSessionManager {
-  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false, summarizeTitle = null, titleTimeoutMs = 8000, sessionPlugins = null, dagService = null, consoleDir = null, projectRoots = null, rulesFile = null, dagCreateWaitMs = undefined } = {}) {
+  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false, summarizeTitle = null, titleTimeoutMs = 8000, sessionPlugins = null, dagService = null, consoleDir = null, projectRoots = null, rulesFile = null, dagCreateWaitMs = undefined, dispatchConfirmDelays = [15000, 45000, 120000] } = {}) {
     this.cwd = path.resolve(cwd);
     // 本机 worker 容量：只用来把排队原因说准（同会话/同规则/容量满），不参与调度裁定；缺失时界面不编造数字。
     this.workerCapacity = Number.isSafeInteger(workerCapacity) && workerCapacity > 0 ? workerCapacity : null;
@@ -457,6 +464,8 @@ export class SchedulingSessionManager {
         : realAcpDefaults ? new HubSchedulingSessionAdapter() : null;
     // #100：前端轮询 list() 时活跃 Hub 会话的最小对账间隔（默认 ≥5s）。
     this.hubReconcileMs = hubReconcileMs;
+    // 投递超时后的后台补发节奏（毫秒）：会话立即返回，确认在后台做；测试可注入更短的节奏。
+    this.dispatchConfirmDelays = Array.isArray(dispatchConfirmDelays) ? dispatchConfirmDelays.filter(ms => Number.isFinite(ms) && ms >= 0) : [];
     this.adapterPath = adapterPath;
     this.claudeAdapterPath = claudeAdapterPath;
     this.claudeModelProbe = claudeModelProbe;
@@ -1301,12 +1310,18 @@ export class SchedulingSessionManager {
     let artifactBaseline = null;
     try { artifactBaseline = snapshotArtifacts(sessionCwd); } catch { artifactBaseline = null; }
     let result;
+    let deliveryPending = false;
     try {
       result = await this.hubScheduling.postTurn({ sessionId: id, turn, project: projectId, text });
     } catch (error) {
-      throw new SchedulingSessionError(`开启调度会话失败：${safeMessage(error)}`, { status: error.status || 502 });
+      // 超时（中台没有任何 HTTP 答复）不等于没投出去——2026-12-17 的事故就是消息已入库并派发，
+      // 控制台却记成「结果不明」。这种情况会话照建、立刻返回（不再让用户等），
+      // 由后台按同一事件补发核实（中台按来源+编号幂等去重，重复时回既有事件）。
+      // 连不上/4xx 是确定性失败，照旧报错，不登记幽灵会话。
+      if (!isUnconfirmedDispatch(error)) throw new SchedulingSessionError(`开启调度会话失败：${safeMessage(error)}`, { status: error.status || 502 });
+      deliveryPending = true;
     }
-    const eventId = numericEventId(result);
+    const eventId = deliveryPending ? null : numericEventId(result);
     const nowIso = this.now().toISOString();
     const subject = schedulingSubject(id);
     const record = {
@@ -1316,6 +1331,7 @@ export class SchedulingSessionManager {
       agent: HUB_SCHEDULING_AGENT_LABEL,
       cwd: sessionCwd,
       status: 'unknown',
+      ...(deliveryPending ? { deliveryPending: true } : {}),
       turnStartedAt: nowIso,
       project: projectId,
       writableDir: null,
@@ -1360,15 +1376,56 @@ export class SchedulingSessionManager {
       try {
         await this.archive.save({ ...record, endStatus: 'active' });
         this.#persistHubState(record, { throwOnError: true });
-        unlinkSync(file);
+        // 投递还没确认时保留首轮标记：重试仍用同一个会话编号，命中中台幂等去重而不是再建一条。
+        if (!deliveryPending) unlinkSync(file);
       } catch (error) {
         this.sessions.delete(record.id);
         throw new SchedulingSessionError(`会话已投递但无法保存存档，请重试原消息：${safeMessage(error)}`, { status: 503 });
       }
     }
     this.#startTaskTitle(record, titleInput);
+    if (deliveryPending) {
+      this.#confirmPendingDispatch(record, { project: projectId, turn, text });
+      return toPublicSession(record);
+    }
     await this.#reconcileHubSession(record, { onlyEventId: eventId, scanPassive: false });
     return toPublicSession(record);
+  }
+
+  // 首轮投递超时后的后台核实：不让用户在请求里干等，也不放弃这条消息。
+  // 按同一事件（同一会话编号+轮次）补发，中台重复投递回既有事件；确认后补上事件编号并立即对账。
+  #confirmPendingDispatch(record, { project, turn, text }) {
+    const delays = this.dispatchConfirmDelays;
+    if (!delays.length) return;
+    const attempt = async index => {
+      if (record.closed || !record.deliveryPending) return;
+      try {
+        const result = await this.hubScheduling.postTurn({ sessionId: record.id, turn, project, text });
+        const eventId = numericEventId(result);
+        if (!eventId) throw new Error('中台没有返回事件编号');
+        record.hub.lastEventId = eventId;
+        record.hub.pendingEventIds = [eventId];
+        record.deliveryPending = false;
+        record.updatedAt = this.now().toISOString();
+        this.#persistHubState(record);
+        try { await this.archive?.save({ ...record, endStatus: 'active' }); } catch { /* 存档失败不阻断对账 */ }
+        await this.#reconcileHubSession(record, { forceLastEvent: true, scanPassive: false });
+        this.#persist(record);
+        return;
+      } catch (error) {
+        // 记录原因供界面显示；下一档继续补发。
+        record.error = `投递确认中：${safeMessage(error)}`;
+        this.#persist(record);
+      }
+      if (delays[index + 1] !== undefined) this.#later(delays[index + 1], () => attempt(index + 1));
+    };
+    this.#later(delays[0], () => attempt(0));
+  }
+
+  #later(delayMs, fn) {
+    const timer = setTimeout(fn, delayMs);
+    timer.unref?.();
+    return timer;
   }
 
   #canDispatchNextHubEvent(record) {
