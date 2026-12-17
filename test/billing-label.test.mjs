@@ -292,7 +292,7 @@ test('chain-usage ledger reload preserves other runs unpricedReasons on recalcul
 
   const rules = [{ name: 'r', cwd: '/proj' }];
   const scanFresh = () => refreshUsage({
-    config: { hubUrl: hub.url, ownerKey: 'k', root },
+    config: { hubUrl: hub.url, ownerKey: 'k', root, usageRuns: async (after, limit) => runs.filter(run => run.id > after).sort((a, b) => a.id - b.id).slice(0, limit) },
     rules,
     chains: [],
     ttlMs: 0,
