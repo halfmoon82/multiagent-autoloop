@@ -35,5 +35,26 @@ test('shell output targets are checked independently of command cwd and push aut
   for (const command of ['printf ok > result.txt', 'printf ok >> "file with spaces.txt"', 'git status 2>&1', 'printf "a > b"', 'printf ok >/dev/null']) {
     assert.equal(decide(command).allow, true, command);
   }
+  // 2026-12-17：后台 worker 没有「问人」这一步，cd 后的无害重定向（2>/dev/null、工作区内写日志）
+  // 曾被一律判成「切换目录后的写入范围需要主人确认」，AI视频工作区 PR #14 与 ftune PR #32 的返工轮
+  // 因此整轮被拒。字面量 cd 现在按顺序解析：仍判工作区边界，只有判不了的目录才出卡。
+  mkdirSync(path.join(workspace, 'sub'));
+  for (const command of [
+    `cd ${workspace} && printf ok > result.txt`,
+    `cd ${workspace} && ls -la 2>/dev/null | head`,
+    `cd ${workspace}/sub && bash -c 'printf ok > result.txt'`,
+  ]) {
+    assert.equal(decide(command).allow, true, command);
+  }
+  for (const command of [
+    `cd ${outside} && printf ok > result.txt`,
+    `cd ${workspace} && printf ok > ../../outside.txt`,
+    'cd "$TARGET" && printf ok > result.txt',
+    `pushd ${workspace}; printf ok > result.txt`,
+  ]) {
+    const result = decide(command);
+    assert.equal(result.ask, true, command);
+    assert.equal(result.allow, false, command);
+  }
   assert.equal(decide('git push --force origin feat/x > ../outside/result.txt').ask, undefined, 'hard rejection remains a rejection');
 });
