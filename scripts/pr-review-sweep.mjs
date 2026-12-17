@@ -68,7 +68,9 @@ const GH = process.env.AUTOLOOP_GH || (existsSync('/opt/homebrew/bin/gh') ? '/op
 
 // 分支查询只看 open；已知 PR 号时可核实 MERGED / CLOSED。
 async function lookupPr({ repo, head, pr, project }) {
-  const cwd = project && path.isAbsolute(project) ? project : process.cwd();
+  const requestedCwd = project && path.isAbsolute(project) ? project : process.cwd();
+  // 已回收的 worktree 目录不存在时 execFile 会报 spawn gh ENOENT，回退到当前目录。
+  const cwd = existsSync(requestedCwd) ? requestedCwd : process.cwd();
   const ghArgs = pr
     ? ['pr', 'view', String(pr), '--json', 'number,state']
     : ['pr', 'list', '--state', 'open', '--head', head, '--limit', '5', '--json', 'number,title,headRefOid,url'];
