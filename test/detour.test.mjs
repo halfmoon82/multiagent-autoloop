@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   DetourError, readDetours, recordDetour, dueForProbe, markProbeResult, revertDetour,
-  setDetourPersisterForTest, findActiveDetour,
+  setDetourPersisterForTest, findActiveDetour, parseQuotaReset,
 } from '../src/detour.mjs';
 import { saveRule } from '../src/rules.mjs';
 import { spawn } from 'node:child_process';
@@ -89,6 +89,38 @@ test('dueForProbe fires immediately for a fresh detour and then only after coold
   const at = (min) => new Date(T0.getTime() + min * 60000);
   assert.deepEqual(dueForProbe(config, at(0)).map((d) => d.id), ['wb-hy4-1']);
   markProbeResult(config, 'wb-hy4-1', false, at(0));
+  assert.deepEqual(dueForProbe(config, at(29)), []);
+  assert.deepEqual(dueForProbe(config, at(30)).map((d) => d.id), ['wb-hy4-1']);
+});
+
+test('parseQuotaReset reads both relative and absolute reset hints', () => {
+  const now = new Date('2026-12-17T14:51:00Z');
+  assert.equal(parseQuotaReset('⚠ Individual quota reached. Resets in 62h+', now).toISOString(), '2026-12-20T04:51:00.000Z');
+  assert.equal(parseQuotaReset('quota exhausted; resets in 4h 30m', now).toISOString(), '2026-12-17T19:21:00.000Z');
+  assert.equal(parseQuotaReset('Rate limited. reset at 2026-12-20T04:00:00Z', now).toISOString(), '2026-12-20T04:00:00.000Z');
+  assert.equal(parseQuotaReset('额度已用尽，请稍后再试', now), null);
+  assert.equal(parseQuotaReset('', now), null);
+});
+
+test('a probe that reports a reset time schedules the next check just after it', () => {
+  const { config } = fixture();
+  recordDetour(config, input, T0);
+  const at = (min) => new Date(T0.getTime() + min * 60000);
+  markProbeResult(config, 'wb-hy4-1', false, at(0), { output: '⚠ Individual quota reached. Resets in 62h+' });
+  const [saved] = readDetours(config);
+  assert.equal(saved.nextProbeAt, at(62 * 60 + 2).toISOString());
+  // 冷却（30 分钟）到了也不再探，等恢复时间；过了恢复时间 +2 分钟才到期。
+  assert.deepEqual(dueForProbe(config, at(31)), []);
+  assert.deepEqual(dueForProbe(config, at(62 * 60 + 1)), []);
+  assert.deepEqual(dueForProbe(config, at(62 * 60 + 2)).map((d) => d.id), ['wb-hy4-1']);
+});
+
+test('a probe without a reset hint keeps the normal cooldown', () => {
+  const { config } = fixture();
+  recordDetour(config, input, T0);
+  const at = (min) => new Date(T0.getTime() + min * 60000);
+  markProbeResult(config, 'wb-hy4-1', false, at(0), { output: 'error: connection reset' });
+  assert.equal(readDetours(config)[0].nextProbeAt, undefined);
   assert.deepEqual(dueForProbe(config, at(29)), []);
   assert.deepEqual(dueForProbe(config, at(30)).map((d) => d.id), ['wb-hy4-1']);
 });

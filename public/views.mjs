@@ -1417,7 +1417,10 @@ function detourItems(detours, rules, now = new Date()) {
       const count = Number(detour.probeCount) || 0;
       const cooldown = Number(detour.cooldownMinutes) || 30;
       const lastMs = detour.lastProbeAt ? Date.parse(detour.lastProbeAt) : NaN;
-      const nextIn = Number.isFinite(lastMs) ? Math.max(0, Math.ceil((lastMs + cooldown * 60000 - now.getTime()) / 60000)) : null;
+      // 额度提示写了恢复时间时按那一刻排下一次，冷却只作没有提示时的兜底。
+      const scheduledMs = detour.nextProbeAt ? Date.parse(detour.nextProbeAt) : NaN;
+      const nextMs = Number.isFinite(scheduledMs) ? scheduledMs : (Number.isFinite(lastMs) ? lastMs + cooldown * 60000 : NaN);
+      const nextIn = Number.isFinite(nextMs) ? Math.max(0, Math.ceil((nextMs - now.getTime()) / 60000)) : null;
       const status = detour.verification === 'manual'
         ? '绕行中 · 需人工回归（未配置自动探测）'
         : `绕行中 · 自动核实 ${count > 0 ? `已探测 ${count} 次` : '待首次探测'}${nextIn !== null ? `，约 ${nextIn} 分后下一次` : ''}`;

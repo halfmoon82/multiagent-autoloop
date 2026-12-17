@@ -50,7 +50,8 @@ export function runProbe(command, timeoutMs) {
     child.stdout.on('data', collectOut.push);
     child.stderr.on('data', collectErr.push);
     let settled = false;
-    const finish = (ok) => { if (!settled) { settled = true; clearTimeout(timer); resolve(ok); } };
+    // 输出原文一并返回：额度提示里写着何时恢复，交回核实方用来安排下一次。
+    const finish = (ok) => { if (!settled) { settled = true; clearTimeout(timer); resolve({ ok, output: `${collectOut.text}${collectErr.text}` }); } };
     const timer = setTimeout(() => { child.kill('SIGKILL'); finish(false); }, timeoutMs);
     child.on('error', () => finish(false));
     child.on('exit', (code, signal) => {
@@ -91,9 +92,11 @@ async function runVerify(config, { id, timeoutMs, strict = false } = {}) {
         results.push({ id: detour.id, outcome: 'skipped' });
         continue;
       }
-      const probeOk = await runProbe(detour.probe.command, timeoutMs);
-      const result = markProbeResult(config, detour.id, probeOk);
-      notes.push(`${detour.id}：探测${probeOk ? '通过，已回归' : '未通过，继续绕行'}${result.skipped.length ? `；跳过 ${result.skipped.map((item) => `${item.name}（${item.reason}：现在 ${item.currentTo ?? '不存在'}）`).join('、')}` : ''}`);
+      const probe = await runProbe(detour.probe.command, timeoutMs);
+      const probeOk = probe.ok;
+      const result = markProbeResult(config, detour.id, probeOk, new Date(), { output: probe.output });
+      const nextProbe = result.record?.nextProbeAt ? `；额度恢复时间已读到，下次核实 ${result.record.nextProbeAt}` : '';
+      notes.push(`${detour.id}：探测${probeOk ? '通过，已回归' : `未通过，继续绕行${nextProbe}`}${result.skipped.length ? `；跳过 ${result.skipped.map((item) => `${item.name}（${item.reason}：现在 ${item.currentTo ?? '不存在'}）`).join('、')}` : ''}`);
       if (probeOk) ok += 1;
       else failed += 1;
       results.push({ id: detour.id, outcome: probeOk ? 'ok' : 'failed', skipped: result.skipped });
