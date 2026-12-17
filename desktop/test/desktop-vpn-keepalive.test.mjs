@@ -10,7 +10,7 @@ import { createVpnServiceServer } from '../../vpn-service/src/server.mjs';
 import { createConsoleServer } from '../../src/server.mjs';
 import { loadDesignManifest } from '../../src/design-baseline.mjs';
 import { verify as verifyDesignSurface } from '../../docs/design/2026-12-17-app-reliability-and-vpn/verifier.mjs';
-import { fakeHub, json, listen, close } from '../../test/helpers.mjs';
+import { fakeHub, json, listen } from '../../test/helpers.mjs';
 import {
   consoleIdForOrigin,
   consoleIdForPeer,
@@ -51,6 +51,20 @@ function listenHttpServer(server, host = '127.0.0.1') {
   });
 }
 
+async function closeServer(server) {
+  if (!server) return;
+  try { server.closeIdleConnections?.(); } catch { /* ignore */ }
+  try { server.closeAllConnections?.(); } catch { /* ignore */ }
+  await new Promise(resolve => {
+    try {
+      if (!server.listening) { resolve(); return; }
+      server.close(() => resolve());
+    } catch {
+      resolve();
+    }
+  });
+}
+
 function collectFilesRecursive(dir) {
   const out = [];
   for (const entry of readdirSync(dir)) {
@@ -79,29 +93,34 @@ test('桌面端三合一绑定（同 Wi-Fi 6 位码 / 粘贴备用码 / 扫码 +
   const pushDataDir = makeTempDir('desk-push-svc-');
   const consoleRoot = makeTempDir('desk-console-root-');
   const storeDir = makeTempDir('desk-store-');
-  t.after(() => {
-    rmSync(vpnDataDir, { recursive: true, force: true });
-    rmSync(pushDataDir, { recursive: true, force: true });
-    rmSync(consoleRoot, { recursive: true, force: true });
-    rmSync(storeDir, { recursive: true, force: true });
+  let hub;
+  let vpnService;
+  let consoleServer;
+  let vpnClient;
+  t.after(async () => {
+    try { vpnClient?.close(); } catch { /* ignore */ }
+    await closeServer(consoleServer);
+    await closeServer(vpnService?.server);
+    await closeServer(hub?.server);
+    for (const dir of [vpnDataDir, pushDataDir, consoleRoot, storeDir]) {
+      try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* ignore */ }
+    }
   });
 
   const rulesFile = path.join(consoleRoot, 'rules.json');
   writeFileSync(rulesFile, JSON.stringify({ sources: { local: { name: '本机' } }, agents: {}, rules: [] }));
 
-  const hub = await fakeHub((req, res) => {
+  hub = await fakeHub((req, res) => {
     if (req.url.startsWith('/v1/state')) {
       return json(res, { seq: 1, totals: {}, cards: [], agents: [], channels: [], lines: [], runs: [], timers: [] });
     }
     return json(res, { ok: true });
   });
-  t.after(() => close(hub.server));
 
-  const vpnService = createVpnServiceServer({ dataDir: vpnDataDir, pushDataDir });
+  vpnService = createVpnServiceServer({ dataDir: vpnDataDir, pushDataDir });
   const relayOrigin = await listenHttpServer(vpnService.server);
-  t.after(() => new Promise(resolve => vpnService.server.close(resolve)));
 
-  const consoleServer = createConsoleServer({
+  consoleServer = createConsoleServer({
     hubUrl: hub.url,
     ownerKey: 'owner-secret',
     sourceKey: 'source-secret',
@@ -112,7 +131,6 @@ test('桌面端三合一绑定（同 Wi-Fi 6 位码 / 粘贴备用码 / 扫码 +
     appVpn: { lanBindHost: '127.0.0.1' },
   }, false);
   const consoleUrl = await listen(consoleServer);
-  t.after(() => close(consoleServer));
 
   const writeHeaders = { 'content-type': 'application/json', 'x-console-request': '1', origin: consoleUrl };
   const enabled = await (await fetch(`${consoleUrl}/api/devices/vpn`, {
@@ -124,8 +142,7 @@ test('桌面端三合一绑定（同 Wi-Fi 6 位码 / 粘贴备用码 / 扫码 +
   const expectedPeerConsoleId = `con_${createHash('sha256').update(peerId).digest('hex').slice(0, 16)}`;
   assert.equal(consoleIdForPeer(peerId), expectedPeerConsoleId);
 
-  const vpnClient = createVpnClientBridge({ dir: storeDir });
-  t.after(() => vpnClient.close());
+  vpnClient = createVpnClientBridge({ dir: storeDir });
 
   const bindingStore = createBindingStore({
     dir: storeDir,
@@ -217,7 +234,7 @@ test('桌面端三合一绑定（同 Wi-Fi 6 位码 / 粘贴备用码 / 扫码 +
 
 test('桌面标签页断连顶部非阻塞横幅保活不白屏（自有域名与官方通道双模式独立验收）', async t => {
   const storeDir = makeTempDir('desk-keepalive-');
-  t.after(() => rmSync(storeDir, { recursive: true, force: true }));
+  t.after(() => rmSync(storeDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const consoleA = {
     id: 'con_1111222233334444',
@@ -325,7 +342,7 @@ test('桌面标签页断连顶部非阻塞横幅保活不白屏（自有域名�
 
 test('设计基线 Surface 3（official-app-vpn-connect）主 verifier 核验通过', async t => {
   const evidenceDir = makeTempDir('surface3-verify-');
-  t.after(() => rmSync(evidenceDir, { recursive: true, force: true }));
+  t.after(() => rmSync(evidenceDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const { manifest } = loadDesignManifest({
     projectRoot: REPO_ROOT,

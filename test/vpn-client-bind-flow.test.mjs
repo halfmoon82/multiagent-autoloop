@@ -5,13 +5,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createVpnServiceServer } from '../vpn-service/src/server.mjs';
 import { createConsoleServer, resolveMobileAsset } from '../src/server.mjs';
-import { fakeHub, json, listen, close } from './helpers.mjs';
+import { fakeHub, json, listen } from './helpers.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -31,6 +32,40 @@ function listenHttpServer(server, host = '127.0.0.1') {
   });
 }
 
+async function closeServer(server) {
+  if (!server) return;
+  try { server.closeIdleConnections?.(); } catch { /* ignore */ }
+  try { server.closeAllConnections?.(); } catch { /* ignore */ }
+  await new Promise(resolve => {
+    try {
+      if (!server.listening) { resolve(); return; }
+      server.close(() => resolve());
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function teardownResources({ contexts = [], bridges = [], servers = [], dirs = [] } = {}) {
+  for (const ctx of contexts) {
+    if (!ctx) continue;
+    try { await ctx.close(); } catch { /* ignore */ }
+  }
+  for (const bridge of bridges) {
+    if (!bridge) continue;
+    try { bridge.close(); } catch { /* ignore */ }
+  }
+  for (const srv of servers) {
+    await closeServer(srv);
+  }
+  for (const dir of dirs) {
+    if (!dir) continue;
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch { /* ignore */ }
+  }
+}
+
 test('端到端：同 Wi-Fi 6 位码绑定（切中转无缝续连且 consoleId 不变）、无相机备用码粘贴绑定、扫码绑定、四态链路与解绑秒断', async t => {
   const { createVpnClientBridge } = await import('../desktop/src/vpn-client.mjs');
   const {
@@ -48,11 +83,16 @@ test('端到端：同 Wi-Fi 6 位码绑定（切中转无缝续连且 consoleId 
   const pushDataDir = makeTempDir('push-svc-data-');
   const consoleRoot = makeTempDir('console-vpn-root-');
   const clientDir = makeTempDir('vpn-client-dir-');
-  t.after(() => {
-    rmSync(vpnDataDir, { recursive: true, force: true });
-    rmSync(pushDataDir, { recursive: true, force: true });
-    rmSync(consoleRoot, { recursive: true, force: true });
-    rmSync(clientDir, { recursive: true, force: true });
+  let hub;
+  let vpnService;
+  let consoleServer;
+  let clientBridge;
+  t.after(async () => {
+    await teardownResources({
+      bridges: [clientBridge],
+      servers: [consoleServer, vpnService?.server, hub?.server],
+      dirs: [vpnDataDir, pushDataDir, consoleRoot, clientDir],
+    });
   });
 
   const snapshot = {
@@ -65,11 +105,10 @@ test('端到端：同 Wi-Fi 6 位码绑定（切中转无缝续连且 consoleId 
     runs: [],
     timers: [],
   };
-  const hub = await fakeHub((req, res) => {
+  hub = await fakeHub((req, res) => {
     if (req.url.startsWith('/v1/state')) return json(res, snapshot);
     return json(res, { ok: true });
   });
-  t.after(() => close(hub.server));
 
   const rulesFile = path.join(consoleRoot, 'rules.json');
   writeFileSync(rulesFile, JSON.stringify({
@@ -78,11 +117,10 @@ test('端到端：同 Wi-Fi 6 位码绑定（切中转无缝续连且 consoleId 
     rules: [],
   }));
 
-  const vpnService = createVpnServiceServer({ dataDir: vpnDataDir, pushDataDir });
+  vpnService = createVpnServiceServer({ dataDir: vpnDataDir, pushDataDir });
   const relayOrigin = await listenHttpServer(vpnService.server);
-  t.after(() => new Promise(resolve => vpnService.server.close(resolve)));
 
-  const consoleServer = createConsoleServer({
+  consoleServer = createConsoleServer({
     hubUrl: hub.url,
     ownerKey: 'owner-secret',
     sourceKey: 'source-secret',
@@ -93,7 +131,6 @@ test('端到端：同 Wi-Fi 6 位码绑定（切中转无缝续连且 consoleId 
     appVpn: { lanBindHost: '127.0.0.1' },
   }, false);
   const consoleUrl = await listen(consoleServer);
-  t.after(() => close(consoleServer));
 
   const adminWriteHeaders = {
     'content-type': 'application/json',
@@ -133,8 +170,7 @@ test('端到端：同 Wi-Fi 6 位码绑定（切中转无缝续连且 consoleId 
   assert.equal(parsedOfficial.consoleId, expectedConsoleId);
 
   // 3) 方式一：同 Wi-Fi 自动发现 + 6 位对位码加密绑定（零明文令牌，一次配齐局域网直连与外网中转凭证）
-  const clientBridge = createVpnClientBridge({ dir: clientDir });
-  t.after(() => clientBridge.close());
+  clientBridge = createVpnClientBridge({ dir: clientDir });
 
   const discovered = await clientBridge.discoverLanConsoles({
     host: '127.0.0.1',
@@ -311,7 +347,14 @@ test('端到端：同 Wi-Fi 6 位码绑定（切中转无缝续连且 consoleId 
 
 test('安全边界与卡片接线：x-app-vpn-forward 严格限定 /api/mobile/*、/api/state 劣质卡隐藏与控制面维护卡双端退回、原生桥零系统 VPN 与 Playbook 同步', async t => {
   const root = makeTempDir('console-guard-root-');
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let hub;
+  let server;
+  t.after(async () => {
+    await teardownResources({
+      servers: [server, hub?.server],
+      dirs: [root],
+    });
+  });
 
   const rulesFile = path.join(root, 'rules.json');
   writeFileSync(rulesFile, JSON.stringify({
@@ -364,7 +407,7 @@ test('安全边界与卡片接线：x-app-vpn-forward 严格限定 /api/mobile/*
     },
   ];
   const postedEvents = [];
-  const hub = await fakeHub((req, res, rawBody) => {
+  hub = await fakeHub((req, res, rawBody) => {
     if (req.url.startsWith('/v1/state')) {
       return json(res, {
         seq: 1,
@@ -390,9 +433,8 @@ test('安全边界与卡片接线：x-app-vpn-forward 严格限定 /api/mobile/*
     }
     return json(res, { ok: true });
   });
-  t.after(() => close(hub.server));
 
-  const server = createConsoleServer({
+  server = createConsoleServer({
     hubUrl: hub.url,
     ownerKey: 'owner-secret',
     sourceKey: 'source-secret',
@@ -401,7 +443,6 @@ test('安全边界与卡片接线：x-app-vpn-forward 严格限定 /api/mobile/*
     projectRoots: [root],
   }, false);
   const url = await listen(server);
-  t.after(() => close(server));
 
   // 1) 带 x-app-vpn-forward 头直打本机控制台：任何非 /api/mobile/* 路径一律 403
   for (const forbiddenPath of ['/', '/api/state', '/api/devices', '/api/devices/bindings', '/api/mobile/../devices', '/api/mobile/%2e%2e/devices']) {
@@ -491,30 +532,34 @@ test('浏览器端到端（Chromium）：Surface 3 管理后台官方通道开�
   const consoleRoot = makeTempDir('pw-console-root-');
   const profileDir = makeTempDir('pw-profile-');
   const clientDir = makeTempDir('pw-client-');
-  t.after(() => {
-    rmSync(vpnDataDir, { recursive: true, force: true });
-    rmSync(pushDataDir, { recursive: true, force: true });
-    rmSync(consoleRoot, { recursive: true, force: true });
-    rmSync(profileDir, { recursive: true, force: true });
-    rmSync(clientDir, { recursive: true, force: true });
+  let hub;
+  let vpnService;
+  let consoleServer;
+  let context;
+  let clientBridge;
+  t.after(async () => {
+    await teardownResources({
+      contexts: [context],
+      bridges: [clientBridge],
+      servers: [consoleServer, vpnService?.server, hub?.server],
+      dirs: [vpnDataDir, pushDataDir, consoleRoot, profileDir, clientDir],
+    });
   });
 
   const rulesFile = path.join(consoleRoot, 'rules.json');
   writeFileSync(rulesFile, JSON.stringify({ sources: { local: { name: '本机' } }, agents: {}, rules: [] }));
 
-  const hub = await fakeHub((req, res) => {
+  hub = await fakeHub((req, res) => {
     if (req.url.startsWith('/v1/state')) {
       return json(res, { seq: 1, totals: {}, cards: [], agents: [], channels: [], lines: [], runs: [], timers: [] });
     }
     return json(res, { ok: true });
   });
-  t.after(() => close(hub.server));
 
-  const vpnService = createVpnServiceServer({ dataDir: vpnDataDir, pushDataDir });
+  vpnService = createVpnServiceServer({ dataDir: vpnDataDir, pushDataDir });
   const relayOrigin = await listenHttpServer(vpnService.server);
-  t.after(() => new Promise(resolve => vpnService.server.close(resolve)));
 
-  const consoleServer = createConsoleServer({
+  consoleServer = createConsoleServer({
     hubUrl: hub.url,
     ownerKey: 'owner-secret',
     sourceKey: 'source-secret',
@@ -525,9 +570,7 @@ test('浏览器端到端（Chromium）：Surface 3 管理后台官方通道开�
     appVpn: { lanBindHost: '127.0.0.1' },
   }, false);
   const consoleUrl = await listen(consoleServer);
-  t.after(() => close(consoleServer));
 
-  let context;
   try {
     context = await chromium.launchPersistentContext(profileDir, {
       channel: 'chrome',
@@ -538,7 +581,6 @@ test('浏览器端到端（Chromium）：Surface 3 管理后台官方通道开�
     t.skip('本机未安装 Chrome 浏览器通道');
     return;
   }
-  t.after(() => context.close());
 
   const page = await context.newPage();
   const errors = [];
@@ -564,8 +606,7 @@ test('浏览器端到端（Chromium）：Surface 3 管理后台官方通道开�
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, '1440x900 无横向溢出');
 
   // 2) 移动端 402x874 视口：注入原生客户端桥（模拟 Android AutoLoopVpnBridge）粘贴完整备用绑定码连接 -> 解锁 -> 顶栏展示「官方兜底中转」四态徽标
-  const clientBridge = createVpnClientBridge({ dir: clientDir });
-  t.after(() => clientBridge.close());
+  clientBridge = createVpnClientBridge({ dir: clientDir });
   // 禁用直连使桥只走官方 vpn-service 中转，确定性断言「官方兜底中转」徽标
   const webBridge = clientBridge.asWebBridge();
 
@@ -623,4 +664,98 @@ test('浏览器端到端（Chromium）：Surface 3 管理后台官方通道开�
   await mobilePage.waitForFunction(() => document.getElementById('route-mode-badge')?.textContent?.includes('官方兜底中转'));
   assert.equal(await mobilePage.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, '402x874 主界面无横向溢出');
   assert.deepEqual(errors, [], `浏览器运行零 CSP / JS 错误: ${JSON.stringify(errors)}`);
+});
+
+test('保活连接与并发清理回归：空闲 keep-alive 连接不挂起服务关闭，且目录清理严格排在客户端与服务关闭之后', async () => {
+  const vpnDataDir = makeTempDir('ka-vpn-svc-');
+  const pushDataDir = makeTempDir('ka-push-svc-');
+  const consoleRoot = makeTempDir('ka-console-root-');
+  const profileDir = makeTempDir('ka-profile-');
+
+  const rulesFile = path.join(consoleRoot, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: { local: { name: '本机' } }, agents: {}, rules: [] }));
+
+  const hub = await fakeHub((req, res) => {
+    if (req.url.startsWith('/v1/state')) {
+      return json(res, { seq: 1, totals: {}, cards: [], agents: [], channels: [], lines: [], runs: [], timers: [] });
+    }
+    return json(res, { ok: true });
+  });
+  const vpnService = createVpnServiceServer({ dataDir: vpnDataDir, pushDataDir });
+  const relayOrigin = await listenHttpServer(vpnService.server);
+  const consoleServer = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'owner-secret',
+    sourceKey: 'source-secret',
+    root: consoleRoot,
+    rulesFile,
+    wifiPair: { allowLoopback: true, bindHost: '127.0.0.1' },
+    appVpn: { lanBindHost: '127.0.0.1' },
+  }, false);
+  const consoleUrl = await listen(consoleServer);
+  const consolePort = new URL(consoleUrl).port;
+
+  let keepAliveSocket = null;
+  try {
+    const enableRes = await fetch(`${consoleUrl}/api/devices/vpn`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-console-request': '1', origin: consoleUrl },
+      body: JSON.stringify({ enabled: true, relayOrigin }),
+    });
+    assert.equal(enableRes.status, 200);
+
+    // 模拟浏览器轮询 / 保持活跃 ESTABLISHED 请求尚未收尾时进入测试收尾阶段（裸 server.close 会被活跃连接挂起）
+    keepAliveSocket = await new Promise((resolve, reject) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port: Number(consolePort) }, () => {
+        sock.write('POST /api/devices/vpn HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nContent-Length: 32\r\n\r\n{"enabled":true');
+        setTimeout(() => resolve(sock), 20);
+      });
+      sock.once('error', reject);
+    });
+
+    // 模拟浏览器持有活跃 profileDir 写入句柄（仅在 context.close() 后停写），验证目录清理严格排在所有关闭之后
+    const order = [];
+    let profileBusy = true;
+    const writerTimer = setInterval(() => {
+      if (!profileBusy) return;
+      writeFileSync(path.join(profileDir, `lock-${Date.now()}`), 'busy');
+    }, 5);
+    const fakeContext = {
+      async close() {
+        await new Promise(r => setTimeout(r, 25));
+        profileBusy = false;
+        clearInterval(writerTimer);
+        order.push('context.close');
+      },
+    };
+    const fakeBridge = {
+      close() {
+        order.push('bridge.close');
+      },
+    };
+
+    // teardownResources 必须在 400ms 内完成：先关 context/bridge，再 closeAllConnections 关各服务，最后清理目录
+    const closedFast = await Promise.race([
+      teardownResources({
+        contexts: [fakeContext],
+        bridges: [fakeBridge],
+        servers: [consoleServer, vpnService.server, hub.server],
+        dirs: [vpnDataDir, pushDataDir, consoleRoot, profileDir],
+      }).then(() => {
+        order.push('dirs.removed');
+        return true;
+      }),
+      new Promise(resolve => setTimeout(() => resolve(false), 400)),
+    ]);
+    clearInterval(writerTimer);
+    assert.equal(closedFast, true, '服务关闭前调用 closeAllConnections() 应立即切断 ESTABLISHED 连接而不挂起');
+    assert.deepEqual(order, ['context.close', 'bridge.close', 'dirs.removed']);
+    assert.equal(existsSync(profileDir), false, 'context 关闭后再执行 rmSync 必须干净回收 profileDir');
+  } finally {
+    try { keepAliveSocket?.destroy(); } catch { /* ignore */ }
+    await teardownResources({
+      servers: [consoleServer, vpnService.server, hub.server],
+      dirs: [vpnDataDir, pushDataDir, consoleRoot, profileDir],
+    });
+  }
 });

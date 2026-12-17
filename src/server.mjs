@@ -2708,8 +2708,12 @@ function createConsoleVpnController(configRef) {
     },
     getStatus,
     dispose() {
-      void wifiPairManager?.dispose?.();
-      void appVpnHost?.stop?.();
+      const wm = wifiPairManager;
+      const host = appVpnHost;
+      wifiPairManager = null;
+      appVpnHost = null;
+      void wm?.dispose?.();
+      void host?.stop?.();
     },
   };
 }
@@ -2856,6 +2860,11 @@ export function createConsoleServer(config, schedulingSessions) {
     huawei: config.huaweiPush, consoleName: config.consoleName || null, publicHost: config.publicHost || null, listTargets: () => deviceAuth.listPushTargets(),
     log: record => { try { console.error(JSON.stringify(record)); } catch { /* 忽略编码异常 */ } notifyLog(record); },
   });
+  const rawServerClose = server.close.bind(server);
+  server.close = callback => {
+    vpnController.dispose();
+    return rawServerClose(callback);
+  };
   server.on('close', () => {
     vpnController.dispose();
     schedulingSessions.dispose?.();
