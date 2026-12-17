@@ -108,6 +108,22 @@ test('dueForProbe fires immediately for a fresh detour and then only after coold
   assert.deepEqual(dueForProbe(config, at(30)).map((d) => d.id), ['wb-hy4-1']);
 });
 
+test('一次无恢复时间的失败会清掉旧排期，退回冷却而不是每轮都探', () => {
+  const { config } = fixture();
+  recordDetour(config, input, T0);
+  const at = (min) => new Date(T0.getTime() + min * 60000);
+  markProbeResult(config, 'wb-hy4-1', false, at(0), { output: 'Resets in 62h+' });
+  assert.equal(readDetours(config)[0].nextProbeAt, at(62 * 60 + 2).toISOString());
+  // 到点那轮探测失败但没给恢复时间（超时/网络错误/措辞变了）：旧排期必须清掉。
+  markProbeResult(config, 'wb-hy4-1', false, at(62 * 60 + 2), { output: 'probe timeout' });
+  assert.equal(readDetours(config)[0].nextProbeAt, undefined);
+  assert.deepEqual(dueForProbe(config, at(62 * 60 + 3)), [], '排期已清，按 30 分钟冷却，不再每轮都探');
+  assert.deepEqual(dueForProbe(config, at(62 * 60 + 32)).map((d) => d.id), ['wb-hy4-1'], '冷却到期后照常再探');
+  // 读到已经过去的绝对时间同样退回冷却。
+  markProbeResult(config, 'wb-hy4-1', false, at(200), { output: 'reset at 2026-11-15T00:00:00+08:00' });
+  assert.equal(readDetours(config)[0].nextProbeAt, undefined);
+});
+
 test('parseQuotaReset reads both relative and absolute reset hints', () => {
   const now = new Date('2026-12-17T14:51:00Z');
   assert.equal(parseQuotaReset('⚠ Individual quota reached. Resets in 62h+', now).toISOString(), '2026-12-20T04:51:00.000Z');
