@@ -6,7 +6,8 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import path from 'node:path';
 import { createSyncState, normalizeSyncState, applySubmission, SyncStateError } from '../mobile/src/features/device-sync/index.mjs';
 
-export const BINDING_TTL_MS = 5 * 60 * 1000;
+export const BINDING_TTL_MS = 10 * 60 * 1000;
+export const MAX_PAIR_CODE_ATTEMPTS = 3;
 const MAX_AUDIT = 500;
 const MAX_BINDINGS = 200;
 
@@ -21,6 +22,94 @@ export class DeviceAuthError extends Error {
 
 function sha256(text) {
   return createHash('sha256').update(text).digest('hex');
+}
+
+export function consoleIdForPeer(peerId) {
+  const safe = typeof peerId === 'string' ? peerId.trim() : '';
+  if (!safe) throw new DeviceAuthError(400, '控制台 peerId 无效', 'INVALID_INPUT');
+  return `con_${sha256(safe).slice(0, 16)}`;
+}
+
+function normalizeSafeOriginUrl(raw, { allowWs = false, errorCode = 'INVALID_ORIGIN', errorMessage = '绑定二维码的控制台地址无效' } = {}) {
+  try {
+    const url = new URL(raw);
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    const allowedHttps = url.protocol === 'https:' || (allowWs && url.protocol === 'wss:');
+    const allowedLocal = local && (url.protocol === 'http:' || (allowWs && url.protocol === 'ws:'));
+    if ((!allowedHttps && !allowedLocal) || url.username || url.password || (raw !== url.origin && raw !== `${url.origin}/`)) {
+      throw new Error();
+    }
+    return url.origin;
+  } catch {
+    throw new DeviceAuthError(400, errorMessage, errorCode);
+  }
+}
+
+export function parseBindPayload(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new DeviceAuthError(400, '绑定码格式无效', 'BINDING_INVALID');
+  }
+  const value = raw.trim();
+  if (/^[0-9a-f]{64}$/.test(value)) {
+    return { kind: 'bare-token', token: value, origin: null, route: null, peerId: null, fp: null };
+  }
+  if (value.startsWith('autoloop://bind')) {
+    let url;
+    try { url = new URL(value); } catch { throw new DeviceAuthError(400, '绑定码格式无效', 'BINDING_INVALID'); }
+    if (url.username || url.password || url.hash) {
+      throw new DeviceAuthError(400, '绑定码格式无效', 'BINDING_INVALID');
+    }
+    const token = url.searchParams.get('token') || '';
+    if (!/^[0-9a-f]{64}$/.test(token)) {
+      throw new DeviceAuthError(400, '绑定令牌无效', 'BINDING_INVALID');
+    }
+    const routeRaw = url.searchParams.get('route');
+    const peerId = url.searchParams.get('peer') || null;
+    const fp = url.searchParams.get('fp') || null;
+    if (routeRaw !== null) {
+      const route = normalizeSafeOriginUrl(routeRaw, {
+        allowWs: true,
+        errorCode: 'BINDING_INVALID',
+        errorMessage: '官方通道中转地址无效',
+      });
+      if (!peerId || !fp) throw new DeviceAuthError(400, '官方通道绑定串缺少主机身份参数', 'BINDING_INVALID');
+      return { kind: 'official-vpn', token, origin: null, route, peerId, fp };
+    }
+    return { kind: 'token-uri', token, origin: null, route: null, peerId: null, fp: null };
+  }
+  let url;
+  try { url = new URL(value); } catch { throw new DeviceAuthError(400, '绑定二维码无效', 'BINDING_INVALID'); }
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  const hashMatch = /^#bind=([0-9a-f]{64})$/.exec(url.hash);
+  if (
+    !hashMatch ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.pathname !== '/mobile/' ||
+    (url.protocol !== 'https:' && !(local && url.protocol === 'http:'))
+  ) {
+    throw new DeviceAuthError(400, '绑定二维码无效', 'BINDING_INVALID');
+  }
+  return { kind: 'origin-url', token: hashMatch[1], origin: url.origin, route: null, peerId: null, fp: null };
+}
+
+function generateSixDigitPairCode(randomFn, activePairSlots) {
+  const occupied = new Set([...activePairSlots.values()].map(s => s.pairCode));
+  for (let i = 0; i < 32; i++) {
+    const buf = randomFn(4);
+    let num;
+    if (buf.length === 4) {
+      const u32 = buf.readUInt32BE(0);
+      if (u32 >= 4_294_000_000) continue; // 消除模偏差，严格均匀 CSPRNG
+      num = u32 % 1_000_000;
+    } else {
+      num = createHash('sha256').update(buf).digest().readUInt32BE(0) % 1_000_000;
+    }
+    const code = String(num).padStart(6, '0');
+    if (!occupied.has(code)) return code;
+  }
+  return String(createHash('sha256').update(randomFn(16)).digest().readUInt32BE(0) % 1_000_000).padStart(6, '0');
 }
 
 function publicDevice(device) {
@@ -55,6 +144,21 @@ function publicSyncState(state) {
 
 export function createDeviceStore({ file = null, now = () => new Date(), ttlMs = BINDING_TTL_MS, random = randomBytes } = {}) {
   let data = { devices: [], bindings: [], audit: [], sync: createSyncState() };
+  // 6 位对位码仅驻留进程内存配对槽，绝不落盘或进公开审计。
+  const pairSlots = new Map();
+  const invalidationListeners = new Set();
+  const revokeListeners = new Set();
+
+  function emitBindingInvalidated(bindingId, reason) {
+    for (const fn of invalidationListeners) {
+      try { fn(bindingId, reason); } catch { /* 监听器异常不阻断主状态事务 */ }
+    }
+  }
+  function emitRevoke(payload) {
+    for (const fn of revokeListeners) {
+      try { Promise.resolve(fn(payload)).catch(() => {}); } catch { /* ignore */ }
+    }
+  }
   const load = () => {
     if (!file || !existsSync(file)) return;
     try {
@@ -120,56 +224,246 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
 
   load();
 
+  function issueDeviceForBinding(binding, { safeName, safePlatform, source, consumedVia }) {
+    const deviceToken = random(32).toString('hex');
+    const device = {
+      id: `dev_${random(8).toString('hex')}`,
+      name: safeName,
+      platform: safePlatform,
+      tokenHash: sha256(deviceToken),
+      status: 'authorized',
+      boundAt: stamp(),
+      lastActiveAt: null,
+      revokedAt: null,
+    };
+    binding.usedAt = device.boundAt;
+    binding.consumedVia = consumedVia;
+    pairSlots.delete(binding.id);
+    data.devices.push(device);
+    record('bind', { deviceId: device.id, deviceName: safeName, platform: safePlatform, bindingId: binding.id }, source);
+    flush();
+    emitBindingInvalidated(binding.id, 'consumed');
+    return { device: publicDevice(device), deviceToken, bindingId: binding.id };
+  }
+
+  function recordPairFailure(bindingId, source = 'wifi-pair') {
+    const binding = data.bindings.find(item => item && item.id === bindingId);
+    if (!binding) throw new DeviceAuthError(400, '配对会话不存在', 'BINDING_INVALID');
+    if (binding.usedAt) throw new DeviceAuthError(409, '绑定凭证已使用', 'BINDING_ALREADY_USED');
+    if (binding.destroyedAt) throw new DeviceAuthError(410, '绑定凭证已作废，请重新生成', 'BINDING_DESTROYED');
+    if (Date.parse(binding.expiresAt) <= now().getTime()) {
+      pairSlots.delete(binding.id);
+      throw new DeviceAuthError(410, '绑定凭证已过期', 'BINDING_EXPIRED');
+    }
+    const slot = pairSlots.get(binding.id);
+    if (!slot) throw new DeviceAuthError(410, '配对窗口已关闭或过期', 'BINDING_EXPIRED');
+
+    slot.attempts += 1;
+    if (slot.attempts >= MAX_PAIR_CODE_ATTEMPTS) {
+      pairSlots.delete(binding.id);
+      binding.destroyedAt = stamp();
+      binding.destroyReason = 'pair_max_attempts';
+      record('pair.denied', { bindingId: binding.id, attempts: slot.attempts }, source, 'denied');
+      flush();
+      emitBindingInvalidated(binding.id, 'pair_max_attempts');
+      throw new DeviceAuthError(403, '6 位对位码连续输错满 3 次，本次绑定已作废，请重新生成', 'BINDING_DESTROYED');
+    }
+    throw new DeviceAuthError(401, '6 位对位码不正确', 'PAIR_CODE_INVALID');
+  }
+
+  function requireLivePairBinding(bindingId) {
+    const binding = bindingId ? data.bindings.find(item => item && item.id === bindingId) || null : null;
+    if (!binding) throw new DeviceAuthError(400, '配对窗口未开启或绑定凭证无效', 'BINDING_INVALID');
+    if (binding.usedAt) throw new DeviceAuthError(409, '绑定凭证已使用', 'BINDING_ALREADY_USED');
+    if (binding.destroyedAt) throw new DeviceAuthError(410, '绑定凭证已作废，请重新生成', 'BINDING_DESTROYED');
+    if (Date.parse(binding.expiresAt) <= now().getTime()) {
+      pairSlots.delete(binding.id);
+      throw new DeviceAuthError(410, '绑定凭证已过期', 'BINDING_EXPIRED');
+    }
+    if (!pairSlots.has(binding.id)) throw new DeviceAuthError(410, '6 位对位码已失效，请重新生成', 'BINDING_EXPIRED');
+    return binding;
+  }
+
+  // 仅供 wifi-pair 在 AES-GCM 信封解密成功（即已证明对端持有正确 6 位码）后内部调用，不接受任何明文对位码。
+  function consumeLanPairBinding(bindingId, { name, platform } = {}, source = 'wifi-pair') {
+    const safeName = requireText(name, '设备名称', 80);
+    const safePlatform = requireText(platform, '设备系统', 40);
+    const binding = requireLivePairBinding(bindingId);
+    return issueDeviceForBinding(binding, { safeName, safePlatform, source, consumedVia: 'pair' });
+  }
+
+  function consumeBinding(input = {}, source = 'device') {
+    const { bindingId = null, token = null, qrPayload = null, backupCode = null, bindCode = null, pairCode = null, name, platform } = input || {};
+    const safeName = requireText(name, '设备名称', 80);
+    const safePlatform = requireText(platform, '设备系统', 40);
+
+    // 6 位码只在局域网 X25519/AES-GCM 信封里验证；公网与通用入口一律拒收且不计错码，防止绕过配对窗口暴力作废他人二维码。
+    if (pairCode !== null && pairCode !== undefined) {
+      throw new DeviceAuthError(400, '6 位对位码仅限同 Wi-Fi 配对使用', 'PAIR_CODE_LAN_ONLY');
+    }
+
+    const raw = qrPayload ?? backupCode ?? bindCode ?? token;
+    if (typeof raw !== 'string' || !raw.trim()) {
+      throw new DeviceAuthError(400, '绑定令牌无效', 'BINDING_INVALID');
+    }
+    const parsed = parseBindPayload(raw);
+    const binding = data.bindings.find(item => item && item.tokenHash === sha256(parsed.token));
+    if (!binding) throw new DeviceAuthError(400, '绑定凭证无效', 'BINDING_INVALID');
+    if (binding.usedAt) throw new DeviceAuthError(409, '绑定凭证已使用', 'BINDING_ALREADY_USED');
+    if (binding.destroyedAt) throw new DeviceAuthError(410, '绑定凭证已作废，请重新生成', 'BINDING_DESTROYED');
+    if (Date.parse(binding.expiresAt) <= now().getTime()) {
+      pairSlots.delete(binding.id);
+      throw new DeviceAuthError(410, '绑定凭证已过期', 'BINDING_EXPIRED');
+    }
+    const consumedVia = qrPayload ? 'qr' : (backupCode || bindCode ? 'backup' : 'token');
+    return issueDeviceForBinding(binding, { safeName, safePlatform, source, consumedVia });
+  }
+
   return {
-    // 一次性二维码：只返回一次明文令牌，台账里只有哈希；绑定后作废并写审计。
-    createBinding(source = 'admin', { origin = null } = {}) {
+    // 三合一单次原子消费绑定：10 分钟有效，同时派生二维码载荷、完整备用绑定串与仅驻内存的 6 位 CSPRNG 对位码。
+    createBinding(source = 'admin', options = {}) {
+      const {
+        origin = null,
+        vpn = null,
+        route = null,
+        relayOrigin = null,
+        peerId = null,
+        fp = null,
+        pubFp = null,
+        hostPubKeyFp = null,
+      } = options || {};
       let base = null;
       if (origin !== null) {
-        try {
-          const url = new URL(origin);
-          const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-          if ((url.protocol !== 'https:' && !(local && url.protocol === 'http:')) || url.username || url.password ||
-            (origin !== url.origin && origin !== `${url.origin}/`)) throw new Error();
-          base = url.origin;
-        } catch { throw new DeviceAuthError(400, '绑定二维码的控制台地址无效', 'INVALID_ORIGIN'); }
+        base = normalizeSafeOriginUrl(origin, {
+          allowWs: false,
+          errorCode: 'INVALID_ORIGIN',
+          errorMessage: '绑定二维码的控制台地址无效',
+        });
       }
+      const rawRoute = vpn?.route ?? vpn?.relayOrigin ?? route ?? relayOrigin ?? null;
+      const resolvedPeerId = vpn?.peerId ?? peerId ?? null;
+      const resolvedFp = vpn?.fp ?? vpn?.pubFp ?? vpn?.hostPubKeyFp ?? fp ?? pubFp ?? hostPubKeyFp ?? null;
+      let normalizedRoute = null;
+      if (rawRoute !== null) {
+        normalizedRoute = normalizeSafeOriginUrl(rawRoute, {
+          allowWs: true,
+          errorCode: 'INVALID_ROUTE',
+          errorMessage: '官方通道中转地址无效',
+        });
+        if (!resolvedPeerId || !resolvedFp) {
+          throw new DeviceAuthError(400, '官方通道绑定缺少主机身份参数', 'INVALID_INPUT');
+        }
+      }
+
       const token = random(32).toString('hex');
+      const pairCode = generateSixDigitPairCode(random, pairSlots);
       const createdAt = stamp();
       const expiresAt = new Date(Date.parse(createdAt) + ttlMs).toISOString();
-      const binding = { id: `bind_${random(8).toString('hex')}`, tokenHash: sha256(token), createdAt, expiresAt, usedAt: null };
+      const binding = {
+        id: `bind_${random(8).toString('hex')}`,
+        tokenHash: sha256(token),
+        createdAt,
+        expiresAt,
+        usedAt: null,
+        destroyedAt: null,
+      };
       data.bindings.push(binding);
-      if (data.bindings.length > MAX_BINDINGS) data.bindings = data.bindings.slice(-MAX_BINDINGS);
+      if (data.bindings.length > MAX_BINDINGS) {
+        const evicted = data.bindings.splice(0, data.bindings.length - MAX_BINDINGS);
+        for (const item of evicted) if (item?.id) pairSlots.delete(item.id);
+      }
+      pairSlots.set(binding.id, {
+        bindingId: binding.id,
+        pairCode,
+        expiresAt,
+        attempts: 0,
+      });
       record('qr.create', { bindingId: binding.id }, source);
       flush();
-      // 返回 bindingId 供网页在审计里识别这张码是否已被设备端消费；凭证明文只在此刻出现一次。
-      return { token, qrPayload: base ? `${base}/mobile/#bind=${token}` : `autoloop://bind?token=${token}`, bindingId: binding.id, createdAt, expiresAt };
+
+      const payload = normalizedRoute
+        ? `autoloop://bind?route=${encodeURIComponent(normalizedRoute)}&peer=${encodeURIComponent(String(resolvedPeerId))}&fp=${encodeURIComponent(String(resolvedFp))}&token=${token}`
+        : (base ? `${base}/mobile/#bind=${token}` : `autoloop://bind?token=${token}`);
+
+      // 返回 bindingId 供网页在审计里识别这张码是否已被设备端消费；凭证明文与 6 位码只在此刻返回一次。
+      return {
+        token,
+        qrPayload: payload,
+        backupCode: payload,
+        pairCode,
+        bindingId: binding.id,
+        createdAt,
+        expiresAt,
+      };
     },
 
-    bindDevice({ token, name, platform } = {}, source = 'device') {
+    consumeBinding,
+    consumeLanPairBinding,
+    assertPairBindingLive: bindingId => { requireLivePairBinding(bindingId); },
+    recordPairFailure,
+
+    getActivePairSlot(bindingId = null) {
+      let slot = null;
+      if (bindingId) {
+        slot = pairSlots.get(bindingId) || null;
+      } else {
+        for (const item of pairSlots.values()) slot = item;
+      }
+      if (!slot) return null;
+      const binding = data.bindings.find(item => item && item.id === slot.bindingId);
+      if (!binding || binding.usedAt || binding.destroyedAt || Date.parse(binding.expiresAt) <= now().getTime()) {
+        pairSlots.delete(slot.bindingId);
+        return null;
+      }
+      return { ...slot };
+    },
+
+    onBindingInvalidated(listener) {
+      invalidationListeners.add(listener);
+      return () => invalidationListeners.delete(listener);
+    },
+
+    onRevoke(listener) {
+      revokeListeners.add(listener);
+      return () => revokeListeners.delete(listener);
+    },
+
+    bindDevice(input = {}, source = 'device') {
+      if (input && (input.qrPayload || input.backupCode || input.bindCode || input.pairCode !== undefined || input.bindingId)) {
+        const { device, deviceToken } = consumeBinding(input, source);
+        return { device, deviceToken };
+      }
+      const { token, name, platform } = input || {};
       if (typeof token !== 'string' || !token) throw new DeviceAuthError(400, '绑定令牌无效', 'BINDING_INVALID');
       const safeName = requireText(name, '设备名称', 80);
       const safePlatform = requireText(platform, '设备系统', 40);
-      const binding = data.bindings.find(item => item && item.tokenHash === sha256(token));
+      let resolvedToken = token;
+      let consumedVia = 'legacy-token';
+      if (token.includes('://')) {
+        const parsed = parseBindPayload(token);
+        resolvedToken = parsed.token;
+        consumedVia = parsed.kind === 'official-vpn' ? 'backup' : 'uri';
+      }
+      const binding = data.bindings.find(item => item && item.tokenHash === sha256(resolvedToken));
       if (!binding) throw new DeviceAuthError(400, '绑定二维码无效', 'BINDING_INVALID');
-      if (binding.usedAt) throw new DeviceAuthError(409, '绑定二维码已使用', 'BINDING_USED');
-      if (Date.parse(binding.expiresAt) <= now().getTime()) throw new DeviceAuthError(410, '绑定二维码已过期', 'BINDING_EXPIRED');
-
-      const deviceToken = random(32).toString('hex');
-      const device = {
-        id: `dev_${random(8).toString('hex')}`,
-        name: safeName,
-        platform: safePlatform,
-        tokenHash: sha256(deviceToken),
-        status: 'authorized',
-        boundAt: stamp(),
-        lastActiveAt: null,
-        revokedAt: null,
-      };
-      binding.usedAt = device.boundAt;
-      data.devices.push(device);
-      record('bind', { deviceId: device.id, deviceName: safeName, platform: safePlatform, bindingId: binding.id }, source);
-      flush();
-      return { device: publicDevice(device), deviceToken };
+      if (binding.destroyedAt) throw new DeviceAuthError(410, '绑定二维码已作废，请重新生成', 'BINDING_DESTROYED');
+      if (binding.usedAt) {
+        const code = (consumedVia !== 'legacy-token' || (binding.consumedVia && binding.consumedVia !== 'legacy-token'))
+          ? 'BINDING_ALREADY_USED'
+          : 'BINDING_USED';
+        throw new DeviceAuthError(409, '绑定二维码已使用', code);
+      }
+      if (Date.parse(binding.expiresAt) <= now().getTime()) {
+        pairSlots.delete(binding.id);
+        throw new DeviceAuthError(410, '绑定二维码已过期', 'BINDING_EXPIRED');
+      }
+      const { device, deviceToken } = issueDeviceForBinding(binding, {
+        safeName,
+        safePlatform,
+        source,
+        consumedVia,
+      });
+      return { device, deviceToken };
     },
 
     listDevices() { return data.devices.map(publicDevice); },
@@ -179,12 +473,16 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
     revokeDevice(deviceId, actor = { type: 'admin' }) {
       const device = findDevice(deviceId);
       authorizeActor('revoke', actor, device, { deviceId: device.id, deviceName: device.name });
-      if (device.status === 'revoked') return publicDevice(device);
+      if (device.status === 'revoked') {
+        emitRevoke({ deviceId: device.id, tokenHash: device.tokenHash, revokedAt: device.revokedAt });
+        return publicDevice(device);
+      }
       device.status = 'revoked';
       device.revokedAt = stamp();
       delete device.push; // 解除授权即失效：推送 token 一并清除，不再接收推送
       record('revoke', { deviceId: device.id, deviceName: device.name, byDevice: actorDeviceId(actor) }, actor.type);
       flush();
+      emitRevoke({ deviceId: device.id, tokenHash: device.tokenHash, revokedAt: device.revokedAt });
       return publicDevice(device);
     },
 
