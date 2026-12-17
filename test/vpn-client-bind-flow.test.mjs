@@ -1,0 +1,626 @@
+// Wave 2 RED -> GREEN 端到端回归：
+// 覆盖本地临时 vpn-service + 控制台 + 客户端用户态通道桥的三合一单次消费绑定（同 Wi-Fi 6 位码加密配对后切中转无缝续连且 consoleId 不变、
+// 无相机一键复制备用串粘贴绑定、扫码绑定）、四态链路状态切换、x-app-vpn-forward 回环 /api/mobile/* 严格隔离、
+// /api/state 劣质卡隐藏与控制面维护卡退回、解绑秒级断流、Android 原生桥零系统全局 VPN 及 Playbook 同步。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createVpnServiceServer } from '../vpn-service/src/server.mjs';
+import { createConsoleServer, resolveMobileAsset } from '../src/server.mjs';
+import { fakeHub, json, listen, close } from './helpers.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
+
+function makeTempDir(prefix = 'nomoto-vpn-e2e-') {
+  return mkdtempSync(path.join(tmpdir(), prefix));
+}
+
+function listenHttpServer(server, host = '127.0.0.1') {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, host, () => {
+      server.off('error', reject);
+      const addr = server.address();
+      resolve(`http://${host}:${addr.port}`);
+    });
+  });
+}
+
+test('端到端：同 Wi-Fi 6 位码绑定（切中转无缝续连且 consoleId 不变）、无相机备用码粘贴绑定、扫码绑定、四态链路与解绑秒断', async t => {
+  const { createVpnClientBridge } = await import('../desktop/src/vpn-client.mjs');
+  const {
+    consoleIdForPeer,
+    createMobileVpnTransport,
+    formatRouteStateLabel,
+    parseOfficialBindCode,
+  } = await import('../mobile/src/features/vpn-bind/index.mjs');
+  const {
+    createConsoleRegistry,
+    resolveConsoleRouteLabel,
+  } = await import('../mobile/app/www/shell.mjs');
+
+  const vpnDataDir = makeTempDir('vpn-svc-data-');
+  const pushDataDir = makeTempDir('push-svc-data-');
+  const consoleRoot = makeTempDir('console-vpn-root-');
+  const clientDir = makeTempDir('vpn-client-dir-');
+  t.after(() => {
+    rmSync(vpnDataDir, { recursive: true, force: true });
+    rmSync(pushDataDir, { recursive: true, force: true });
+    rmSync(consoleRoot, { recursive: true, force: true });
+    rmSync(clientDir, { recursive: true, force: true });
+  });
+
+  const snapshot = {
+    seq: 1,
+    totals: { running: 0, queued: 0, retrying: 0, unknown: 0, doneToday: 0 },
+    cards: [],
+    agents: [],
+    channels: [],
+    lines: [],
+    runs: [],
+    timers: [],
+  };
+  const hub = await fakeHub((req, res) => {
+    if (req.url.startsWith('/v1/state')) return json(res, snapshot);
+    return json(res, { ok: true });
+  });
+  t.after(() => close(hub.server));
+
+  const rulesFile = path.join(consoleRoot, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: {},
+    rules: [],
+  }));
+
+  const vpnService = createVpnServiceServer({ dataDir: vpnDataDir, pushDataDir });
+  const relayOrigin = await listenHttpServer(vpnService.server);
+  t.after(() => new Promise(resolve => vpnService.server.close(resolve)));
+
+  const consoleServer = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'owner-secret',
+    sourceKey: 'source-secret',
+    root: consoleRoot,
+    rulesFile,
+    consoleName: '家里主力控制台',
+    wifiPair: { allowLoopback: true, bindHost: '127.0.0.1' },
+    appVpn: { lanBindHost: '127.0.0.1' },
+  }, false);
+  const consoleUrl = await listen(consoleServer);
+  t.after(() => close(consoleServer));
+
+  const adminWriteHeaders = {
+    'content-type': 'application/json',
+    'x-console-request': '1',
+    origin: consoleUrl,
+  };
+
+  // 1) 管理后台开启官方免域名应用级 VPN 通道
+  const enableRes = await fetch(`${consoleUrl}/api/devices/vpn`, {
+    method: 'POST',
+    headers: adminWriteHeaders,
+    body: JSON.stringify({ enabled: true, relayOrigin }),
+  });
+  assert.equal(enableRes.status, 200);
+  const enabledBody = await enableRes.json();
+  assert.equal(enabledBody.vpn.enabled, true);
+  assert.equal(enabledBody.vpn.running, true);
+  assert.equal(enabledBody.vpn.relayConnected, true);
+  assert.match(enabledBody.vpn.peerId, /^peer_[0-9a-f]{24}$/);
+  const expectedConsoleId = `con_${createHash('sha256').update(enabledBody.vpn.peerId).digest('hex').slice(0, 16)}`;
+  assert.equal(consoleIdForPeer(enabledBody.vpn.peerId), expectedConsoleId);
+
+  // 2) 生成三合一绑定凭证：同源返回一次性二维码载荷、带完整寻址的备用绑定码、6 位对位码与 10 分钟局域网配对窗口
+  const bindGen1 = await (await fetch(`${consoleUrl}/api/devices/bindings`, {
+    method: 'POST',
+    headers: adminWriteHeaders,
+    body: '{}',
+  })).json();
+  assert.match(bindGen1.pairCode, /^\d{6}$/);
+  assert.ok(bindGen1.qrPayload.startsWith('autoloop://bind?'));
+  assert.equal(bindGen1.backupCode, bindGen1.qrPayload);
+  assert.equal(bindGen1.wifiPair?.active, true);
+  assert.ok(bindGen1.wifiPair?.tcpPort > 0);
+  const parsedOfficial = parseOfficialBindCode(bindGen1.backupCode);
+  assert.equal(parsedOfficial.kind, 'official-vpn');
+  assert.equal(parsedOfficial.peerId, enabledBody.vpn.peerId);
+  assert.equal(parsedOfficial.consoleId, expectedConsoleId);
+
+  // 3) 方式一：同 Wi-Fi 自动发现 + 6 位对位码加密绑定（零明文令牌，一次配齐局域网直连与外网中转凭证）
+  const clientBridge = createVpnClientBridge({ dir: clientDir });
+  t.after(() => clientBridge.close());
+
+  const discovered = await clientBridge.discoverLanConsoles({
+    host: '127.0.0.1',
+    udpPort: bindGen1.wifiPair.udpPort,
+    tcpPort: bindGen1.wifiPair.tcpPort,
+  });
+  assert.equal(discovered.found, true);
+  assert.equal(discovered.peerId, enabledBody.vpn.peerId);
+
+  const wifiBound = await clientBridge.pairWithSixDigitCode({
+    host: '127.0.0.1',
+    tcpPort: bindGen1.wifiPair.tcpPort,
+    pairCode: bindGen1.pairCode,
+    name: '测试手机 A（Wi-Fi 配对）',
+    platform: 'Android',
+  });
+  assert.match(wifiBound.deviceToken, /^[0-9a-f]{64}$/);
+  assert.equal(wifiBound.consoleId, expectedConsoleId);
+  assert.ok(wifiBound.lanOrigin, '同 Wi-Fi 配对必须同时交付局域网直连地址');
+  assert.equal(wifiBound.vpnRoute, relayOrigin, '同 Wi-Fi 配对必须同时交付外网 vpn-service 寻址');
+
+  // 单次消费门禁：6 位码兑换成功后，同一 bindingId 的备用绑定码/二维码立即失效返回 409
+  await assert.rejects(
+    () => clientBridge.bindWithOfficialCode({
+      bindCode: bindGen1.backupCode,
+      name: '重复兑换设备',
+      platform: 'Android',
+    }),
+    err => err.status === 409,
+  );
+
+  // 移动端 ConsoleRegistry 统一按 peerId 派生稳定 consoleId，使内外网切换共享同一令牌与草稿分区
+  const memStore = new Map();
+  const storage = {
+    async get(k) { return memStore.has(k) ? memStore.get(k) : null; },
+    async set(k, v) { memStore.set(k, String(v)); },
+    async remove(k) { memStore.delete(k); },
+  };
+  const registry = createConsoleRegistry({ storage });
+  await registry.load();
+  await registry.addConsole(
+    {
+      base: wifiBound.lanOrigin,
+      name: wifiBound.consoleName || '家里主力控制台',
+      peerId: wifiBound.peerId,
+      hostPubKeyFp: wifiBound.hostPubKeyFp,
+      lanOrigin: wifiBound.lanOrigin,
+      vpnRoute: wifiBound.vpnRoute,
+    },
+    async (_origin, tokenStore) => {
+      await tokenStore.set(wifiBound.deviceToken);
+      return { consoleName: wifiBound.consoleName };
+    },
+  );
+  const entryBeforeSwitch = registry.currentEntry();
+  assert.equal(entryBeforeSwitch.consoleId, expectedConsoleId);
+
+  // 同网直连优先：状态应为「点对点直连」
+  const mobileTransport = createMobileVpnTransport({
+    bridge: clientBridge.asWebBridge(),
+  });
+  const consoleFetch = mobileTransport.createFetchForConsole({
+    consoleId: expectedConsoleId,
+    peerId: wifiBound.peerId,
+    hostPubKeyFp: wifiBound.hostPubKeyFp,
+    lanOrigin: wifiBound.lanOrigin,
+    vpnRoute: wifiBound.vpnRoute,
+    vpnTicket: wifiBound.vpnTicket,
+    deviceToken: wifiBound.deviceToken,
+  });
+
+  const directSessionRes = await consoleFetch('/api/mobile/session', {
+    headers: { 'x-device-token': wifiBound.deviceToken, 'x-console-request': '1' },
+  });
+  assert.equal(directSessionRes.status, 200);
+  assert.equal(clientBridge.getRouteState(expectedConsoleId).state, 'p2p');
+  assert.equal(clientBridge.getRouteState(expectedConsoleId).label, '点对点直连');
+  assert.equal(resolveConsoleRouteLabel({ peerId: wifiBound.peerId, routeMode: 'p2p', connection: 'online' }), '点对点直连');
+
+  // 模拟出门离开同 Wi-Fi（直连受阻）：自动无缝切换到 vpn-service 多路复用中转，consoleId 与令牌存储键保持 100% 不变
+  clientBridge.setDirectBlockedForTest(expectedConsoleId, true);
+  const relaySessionRes = await consoleFetch('/api/mobile/session', {
+    headers: { 'x-device-token': wifiBound.deviceToken, 'x-console-request': '1' },
+  });
+  assert.equal(relaySessionRes.status, 200);
+  const relaySessionJson = await relaySessionRes.json();
+  assert.equal(relaySessionJson.device.name, '测试手机 A（Wi-Fi 配对）');
+  assert.equal(clientBridge.getRouteState(expectedConsoleId).state, 'relay');
+  assert.equal(clientBridge.getRouteState(expectedConsoleId).label, '官方兜底中转');
+  assert.equal(registry.currentEntry().consoleId, expectedConsoleId, '切中转后 consoleId 必须保持不变');
+  assert.equal(await registry.tokenStoreFor(registry.current()).get(), wifiBound.deviceToken, '内外网切换共享同一设备令牌');
+
+  // 经客户端通道桥访问非 /api/mobile/* 管理路由严格拦截 403
+  const forbiddenBridgeRes = await consoleFetch('/api/devices', {
+    headers: { 'x-device-token': wifiBound.deviceToken },
+  });
+  assert.equal(forbiddenBridgeRes.status, 403);
+
+  // 4) 方式二：无相机一键复制完整备用绑定码粘贴绑定
+  const bindGen2 = await (await fetch(`${consoleUrl}/api/devices/bindings`, {
+    method: 'POST',
+    headers: adminWriteHeaders,
+    body: '{}',
+  })).json();
+  const pasteBound = await clientBridge.bindWithOfficialCode({
+    bindCode: bindGen2.backupCode,
+    name: '无相机 Mac 台式机',
+    platform: 'macOS',
+  });
+  assert.match(pasteBound.deviceToken, /^[0-9a-f]{64}$/);
+  assert.equal(pasteBound.consoleId, expectedConsoleId);
+
+  // 5) 方式三：扫码载荷绑定
+  const bindGen3 = await (await fetch(`${consoleUrl}/api/devices/bindings`, {
+    method: 'POST',
+    headers: adminWriteHeaders,
+    body: '{}',
+  })).json();
+  const qrBound = await clientBridge.bindWithOfficialCode({
+    bindCode: bindGen3.qrPayload,
+    name: '扫码绑定手机 B',
+    platform: 'Android',
+  });
+  assert.match(qrBound.deviceToken, /^[0-9a-f]{64}$/);
+  assert.equal(qrBound.consoleId, expectedConsoleId);
+
+  // 6) 解绑设备秒级断开活跃通道并清理凭证
+  const t0 = Date.now();
+  const revokeRes = await fetch(`${consoleUrl}/api/devices/${encodeURIComponent(wifiBound.device.id)}/revoke`, {
+    method: 'POST',
+    headers: adminWriteHeaders,
+    body: '{}',
+  });
+  assert.equal(revokeRes.status, 200);
+  const afterRevokeRes = await consoleFetch('/api/mobile/session', {
+    headers: { 'x-device-token': wifiBound.deviceToken, 'x-console-request': '1' },
+  });
+  const elapsedMs = Date.now() - t0;
+  assert.ok(elapsedMs < 1000, `解绑断流耗时必须在 1s 内（实际 ${elapsedMs}ms）`);
+  assert.ok([401, 403].includes(afterRevokeRes.status), `解绑后凭证必须立即失效（实际 ${afterRevokeRes.status}）`);
+
+  // 7) 四态链路切换：暂停本机远程通道 -> 目标电脑离线；无 peerId 自有域名 -> 自有域名（100% 向后兼容）
+  await fetch(`${consoleUrl}/api/devices/vpn`, {
+    method: 'POST',
+    headers: adminWriteHeaders,
+    body: JSON.stringify({ enabled: false }),
+  });
+  const pasteFetch = mobileTransport.createFetchForConsole({
+    consoleId: expectedConsoleId,
+    peerId: pasteBound.peerId,
+    hostPubKeyFp: pasteBound.hostPubKeyFp,
+    lanOrigin: null,
+    vpnRoute: relayOrigin,
+    vpnTicket: pasteBound.vpnTicket,
+    deviceToken: pasteBound.deviceToken,
+  });
+  const offlineRes = await pasteFetch('/api/mobile/session', {
+    headers: { 'x-device-token': pasteBound.deviceToken, 'x-console-request': '1' },
+  });
+  assert.equal(offlineRes.status, 502);
+  assert.equal(clientBridge.getRouteState(expectedConsoleId).state, 'offline');
+  assert.equal(clientBridge.getRouteState(expectedConsoleId).label, '目标电脑离线');
+  assert.equal(formatRouteStateLabel('custom-domain'), '自有域名');
+  assert.equal(resolveConsoleRouteLabel({ peerId: null, routeMode: 'custom-domain', connection: 'online' }), '自有域名');
+
+  // 自有域名模式兼容：关闭官方通道后，生成绑定码恢复为 https://<publicHost>/mobile/#bind=<64hex> 或本机 URL
+  const legacyGen = await (await fetch(`${consoleUrl}/api/devices/bindings`, {
+    method: 'POST',
+    headers: adminWriteHeaders,
+    body: '{}',
+  })).json();
+  assert.equal(legacyGen.qrPayload, `${consoleUrl}/mobile/#bind=${legacyGen.token}`);
+});
+
+test('安全边界与卡片接线：x-app-vpn-forward 严格限定 /api/mobile/*、/api/state 劣质卡隐藏与控制面维护卡双端退回、原生桥零系统 VPN 与 Playbook 同步', async t => {
+  const root = makeTempDir('console-guard-root-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: {
+      coord: { name: '调度 Agent', use: 'command', command: ['/bin/echo', '{prompt}'] },
+    },
+    rules: [
+      {
+        name: '调度会话执行',
+        when: { source: 'local', types: ['scheduling.message', 'sched.command'] },
+        to: 'coord',
+        cwd: root,
+        prompt: '控制面调度',
+      },
+    ],
+  }));
+
+  const cards = [
+    // 非门禁单选劣质卡：必须在 /api/state 中被 shouldHideCardFromHumanTodo 隐藏
+    {
+      id: 901,
+      state: 'open',
+      title: '单选工程劣质卡',
+      text: 'src/foo.mjs 内部重构选项',
+      options: ['继续执行'],
+      createdAt: '2026-12-17T06:00:00Z',
+    },
+    // 无项目控制面维护卡：必须保留并填充 projectLabel: '控制台本机维护'，且支持网页与移动端退回
+    {
+      id: 902,
+      state: 'open',
+      rule: '调度会话执行',
+      project: '未识别',
+      title: '公司主机恢复电源后，是否重新连接远程构建节点？',
+      text: '当前构建节点离线，影响定时构建，不决定将维持暂停。',
+      options: ['恢复节点连接', '暂不恢复维持暂停'],
+      createdAt: '2026-12-17T06:01:00Z',
+    },
+    // 无项目控制面维护卡 #903（供移动端 /api/mobile/cards/:id/delegate 验收）
+    {
+      id: 903,
+      state: 'open',
+      rule: '调度会话执行',
+      project: '未识别',
+      title: '备份磁盘空间不足时，是否切换归档保留天数？',
+      text: '本机磁盘剩余不足 10%，不决定将暂停归档写入。',
+      options: ['改为保留 14 天', '保持 30 天并手工清理'],
+      createdAt: '2026-12-17T06:02:00Z',
+    },
+  ];
+  const postedEvents = [];
+  const hub = await fakeHub((req, res, rawBody) => {
+    if (req.url.startsWith('/v1/state')) {
+      return json(res, {
+        seq: 1,
+        totals: { running: 0, queued: 0, retrying: 0, unknown: 0, doneToday: 0 },
+        cards,
+        agents: [],
+        channels: [],
+        lines: [],
+        runs: [],
+        timers: [],
+      });
+    }
+    if (req.url === '/v1/events' && req.method === 'POST') {
+      const ev = JSON.parse(rawBody || '{}');
+      postedEvents.push(ev);
+      return json(res, { event: 80000 + postedEvents.length });
+    }
+    const resolveMatch = /^\/v1\/cards\/(\d+)\/resolve$/.exec(req.url);
+    if (resolveMatch && req.method === 'POST') {
+      const target = cards.find(c => c.id === Number(resolveMatch[1]));
+      if (target) target.state = 'closed';
+      return json(res, { changed: true });
+    }
+    return json(res, { ok: true });
+  });
+  t.after(() => close(hub.server));
+
+  const server = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'owner-secret',
+    sourceKey: 'source-secret',
+    root,
+    rulesFile,
+    projectRoots: [root],
+  }, false);
+  const url = await listen(server);
+  t.after(() => close(server));
+
+  // 1) 带 x-app-vpn-forward 头直打本机控制台：任何非 /api/mobile/* 路径一律 403
+  for (const forbiddenPath of ['/', '/api/state', '/api/devices', '/api/devices/bindings', '/api/mobile/../devices', '/api/mobile/%2e%2e/devices']) {
+    const res = await fetch(`${url}${forbiddenPath}`, {
+      headers: { 'x-app-vpn-forward': '1' },
+    });
+    assert.equal(res.status, 403, `带 x-app-vpn-forward 访问 ${forbiddenPath} 必须被 403 拒绝`);
+  }
+
+  // 2) /api/state 接入 shouldHideCardFromHumanTodo 与 projectLabel:'控制台本机维护'
+  const stateRes = await fetch(`${url}/api/state`);
+  assert.equal(stateRes.status, 200);
+  const stateBody = await stateRes.json();
+  const visibleIds = stateBody.cards.map(c => c.id);
+  assert.equal(visibleIds.includes(901), false, '非门禁单选劣质卡必须在 /api/state 被隐藏');
+  const maint902 = stateBody.cards.find(c => c.id === 902);
+  assert.ok(maint902, '合规控制面卡必须保留展示');
+  assert.equal(maint902.projectLabel, '控制台本机维护');
+
+  // 3) 网页端与移动端退回无项目控制面维护卡均走 sched.command (card.delegate.control-plane) 并结案
+  const webDelRes = await fetch(`${url}/api/cards/902/delegate`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-console-request': '1', origin: url },
+    body: '{}',
+  });
+  assert.equal(webDelRes.status, 200);
+  assert.equal(postedEvents.length, 1);
+  assert.equal(postedEvents[0].type, 'sched.command');
+  assert.equal(JSON.parse(postedEvents[0].detail).kind, 'card.delegate.control-plane');
+
+  // 绑定一台移动设备并用 x-app-vpn-forward: 1 调用 /api/mobile/cards/903/delegate
+  const qr = await (await fetch(`${url}/api/devices/bindings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-console-request': '1', origin: url },
+    body: '{}',
+  })).json();
+  const bound = await (await fetch(`${url}/api/mobile/bind`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-forwarded-proto': 'https', 'x-app-vpn-forward': '1' },
+    body: JSON.stringify({ token: qr.token, name: '移动退回测试机', platform: 'Android' }),
+  })).json();
+  const mobDelRes = await fetch(`${url}/api/mobile/cards/903/delegate`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-console-request': '1',
+      'x-device-token': bound.deviceToken,
+      'x-forwarded-proto': 'https',
+      'x-app-vpn-forward': '1',
+    },
+    body: '{}',
+  });
+  assert.equal(mobDelRes.status, 200);
+  assert.equal(postedEvents.length, 2);
+  assert.equal(postedEvents[1].type, 'sched.command');
+  assert.equal(JSON.parse(postedEvents[1].detail).kind, 'card.delegate.control-plane');
+
+  // 4) resolveMobileAsset 自动放行 mobile/src/features/vpn-bind/index.mjs
+  const asset = resolveMobileAsset('/mobile/src/features/vpn-bind/index.mjs');
+  assert.ok(asset && asset.body.length > 0, 'resolveMobileAsset 必须放行 /mobile/src/features/vpn-bind/index.mjs');
+
+  // 5) Android 原生桥 AutoLoopVpnBridge.java 存在且严禁引用操作系统全局 VpnService
+  const javaBridge = readFileSync(path.join(REPO_ROOT, 'mobile/app/native/AutoLoopVpnBridge.java'), 'utf8');
+  assert.doesNotMatch(javaBridge, /android\.net\.VpnService|\bextends\s+VpnService\b/, '严禁调用 Android 系统全局 VpnService');
+  assert.match(javaBridge, /AES\/GCM\/NoPadding/);
+
+  // 6) Playbook 已同步更新官方免域名通道、同机轻量云隔离部署与三合一绑定说明
+  const playbook = readFileSync(path.join(REPO_ROOT, 'docs/install/playbook.md'), 'utf8');
+  assert.match(playbook, /官方免域名/);
+  assert.match(playbook, /vpn-service/);
+  assert.match(playbook, /6 位/);
+  assert.match(playbook, /一键复制/);
+});
+
+test('浏览器端到端（Chromium）：Surface 3 管理后台官方通道开关 + 三合一出码 与 移动端三合一绑定 + 四态链路徽标（零 CSP/脚本报错、零横向溢出）', async t => {
+  let chromium;
+  try {
+    ({ chromium } = await import('@playwright/test'));
+  } catch {
+    t.skip('Playwright 未安装');
+    return;
+  }
+
+  const { createVpnClientBridge } = await import('../desktop/src/vpn-client.mjs');
+  const vpnDataDir = makeTempDir('pw-vpn-svc-');
+  const pushDataDir = makeTempDir('pw-push-svc-');
+  const consoleRoot = makeTempDir('pw-console-root-');
+  const profileDir = makeTempDir('pw-profile-');
+  const clientDir = makeTempDir('pw-client-');
+  t.after(() => {
+    rmSync(vpnDataDir, { recursive: true, force: true });
+    rmSync(pushDataDir, { recursive: true, force: true });
+    rmSync(consoleRoot, { recursive: true, force: true });
+    rmSync(profileDir, { recursive: true, force: true });
+    rmSync(clientDir, { recursive: true, force: true });
+  });
+
+  const rulesFile = path.join(consoleRoot, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: { local: { name: '本机' } }, agents: {}, rules: [] }));
+
+  const hub = await fakeHub((req, res) => {
+    if (req.url.startsWith('/v1/state')) {
+      return json(res, { seq: 1, totals: {}, cards: [], agents: [], channels: [], lines: [], runs: [], timers: [] });
+    }
+    return json(res, { ok: true });
+  });
+  t.after(() => close(hub.server));
+
+  const vpnService = createVpnServiceServer({ dataDir: vpnDataDir, pushDataDir });
+  const relayOrigin = await listenHttpServer(vpnService.server);
+  t.after(() => new Promise(resolve => vpnService.server.close(resolve)));
+
+  const consoleServer = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'owner-secret',
+    sourceKey: 'source-secret',
+    root: consoleRoot,
+    rulesFile,
+    consoleName: '浏览器测试主力台',
+    wifiPair: { allowLoopback: true, bindHost: '127.0.0.1' },
+    appVpn: { lanBindHost: '127.0.0.1' },
+  }, false);
+  const consoleUrl = await listen(consoleServer);
+  t.after(() => close(consoleServer));
+
+  let context;
+  try {
+    context = await chromium.launchPersistentContext(profileDir, {
+      channel: 'chrome',
+      headless: true,
+      viewport: { width: 1440, height: 900 },
+    });
+  } catch {
+    t.skip('本机未安装 Chrome 浏览器通道');
+    return;
+  }
+  t.after(() => context.close());
+
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+  page.on('console', msg => {
+    if (msg.type() === 'error') errors.push(msg.text());
+  });
+
+  // 1) 电脑网页管理后台：开启官方免域名通道并生成三合一凭证
+  await page.goto(consoleUrl);
+  await page.locator('.header-actions [data-go="devices"]').click();
+  await page.locator('#device-vpn-panel').waitFor({ state: 'visible' });
+  await page.locator('#device-vpn-relay').fill(relayOrigin);
+  await page.locator('#device-vpn-toggle').click();
+  await page.waitForFunction(() => document.getElementById('device-vpn-status')?.textContent?.includes('官方通道在线'));
+
+  await page.locator('#device-qr-create').click();
+  await page.locator('#device-qr .qr-grid').waitFor({ state: 'visible' });
+  const pairCode = await page.locator('#device-pair-code').getAttribute('data-pair-code');
+  const backupCode = await page.locator('#device-qr-token').inputValue();
+  assert.match(pairCode, /^\d{6}$/);
+  assert.ok(backupCode.startsWith('autoloop://bind?route='));
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, '1440x900 无横向溢出');
+
+  // 2) 移动端 402x874 视口：注入原生客户端桥（模拟 Android AutoLoopVpnBridge）粘贴完整备用绑定码连接 -> 解锁 -> 顶栏展示「官方兜底中转」四态徽标
+  const clientBridge = createVpnClientBridge({ dir: clientDir });
+  t.after(() => clientBridge.close());
+  // 禁用直连使桥只走官方 vpn-service 中转，确定性断言「官方兜底中转」徽标
+  const webBridge = clientBridge.asWebBridge();
+
+  const mobilePage = await context.newPage();
+  await mobilePage.setViewportSize({ width: 402, height: 874 });
+  mobilePage.on('pageerror', err => errors.push(err.message));
+  mobilePage.on('console', msg => {
+    if (msg.type() === 'error') errors.push(msg.text());
+  });
+  await mobilePage.exposeFunction('__vpnBindOfficialCode', async opts => {
+    const bound = await webBridge.bindOfficialCode(opts);
+    clientBridge.setDirectBlockedForTest(bound.consoleId, true);
+    return bound;
+  });
+  await mobilePage.exposeFunction('__vpnDiscoverWifi', opts => webBridge.discoverWifi(opts));
+  await mobilePage.exposeFunction('__vpnExchangeWifiPair', opts => webBridge.exchangeWifiPair(opts));
+  await mobilePage.exposeFunction('__vpnFetchForConsole', async (meta, targetPath, init) => {
+    const res = await webBridge.fetchForConsole(meta, targetPath, init);
+    const body = await res.text();
+    const st = webBridge.getRouteState(meta?.consoleId);
+    return { status: res.status, body, routeState: st?.state || null };
+  });
+  await mobilePage.exposeFunction('__vpnGetRouteState', id => webBridge.getRouteState(id));
+  await mobilePage.exposeFunction('__vpnDisconnectPeer', arg => webBridge.disconnectPeer(arg));
+  await mobilePage.addInitScript(() => {
+    let tok = null;
+    window.AutoloopSecureStorage = {
+      async get() { return tok; },
+      async set(v) { tok = v; },
+      async remove() { tok = null; },
+    };
+    window.AutoloopBiometric = { async verify() { return true; } };
+    window.AutoloopVpn = {
+      bindOfficialCode: opts => window.__vpnBindOfficialCode(opts),
+      discoverWifi: opts => window.__vpnDiscoverWifi(opts),
+      exchangeWifiPair: opts => window.__vpnExchangeWifiPair(opts),
+      fetchForConsole: (meta, targetPath, init) => window.__vpnFetchForConsole(meta, targetPath, init),
+      getRouteState: id => window.__vpnGetRouteState(id),
+      disconnectPeer: arg => window.__vpnDisconnectPeer(arg),
+    };
+  });
+
+  await mobilePage.goto(`${consoleUrl}/mobile/`);
+  await mobilePage.locator('#bind-card').waitFor({ state: 'visible' });
+  assert.equal(await mobilePage.locator('[data-wifi-6digit-client]').isVisible(), true);
+  assert.equal(await mobilePage.locator('#paste-bind-submit').isVisible(), true);
+  assert.equal(await mobilePage.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, '402x874 绑定页无横向溢出');
+
+  await mobilePage.locator('#bind-payload').fill(backupCode);
+  await mobilePage.locator('#paste-bind-submit').click();
+  await mobilePage.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
+  await mobilePage.locator('#unlock').click();
+  await mobilePage.locator('#app-main').waitFor({ state: 'visible' });
+  await mobilePage.waitForFunction(() => window.__autoloopPagesReady === true);
+  await mobilePage.waitForFunction(() => document.getElementById('route-mode-badge')?.textContent?.includes('官方兜底中转'));
+  assert.equal(await mobilePage.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, '402x874 主界面无横向溢出');
+  assert.deepEqual(errors, [], `浏览器运行零 CSP / JS 错误: ${JSON.stringify(errors)}`);
+});

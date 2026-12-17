@@ -12,9 +12,85 @@ export class MobileShellError extends Error {
 
 const LOCAL_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
-// 远程访问必须使用 HTTPS 站点根地址；仅本机回环允许 http（本地开发与回归用）。
+export const ROUTE_BADGE_LABELS = Object.freeze({
+  p2p: '点对点直连',
+  relay: '官方兜底中转',
+  offline: '目标电脑离线',
+  'custom-domain': '自有域名',
+});
+
+export function resolveConsoleRouteLabel({ peerId = null, routeMode = null, connection = 'online' } = {}) {
+  if (connection === 'offline' || routeMode === 'offline') return ROUTE_BADGE_LABELS.offline;
+  if (!peerId) return ROUTE_BADGE_LABELS['custom-domain'];
+  if (routeMode === 'relay') return ROUTE_BADGE_LABELS.relay;
+  return ROUTE_BADGE_LABELS.p2p;
+}
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256HexSync(text) {
+  const bytes = new TextEncoder().encode(String(text ?? ''));
+  const bitLen = bytes.length * 8;
+  const totalLen = (((bytes.length + 9 + 63) >> 6) << 6);
+  const padded = new Uint8Array(totalLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(totalLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(totalLen - 4, bitLen >>> 0, false);
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  for (let off = 0; off < totalLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map(n => n.toString(16).padStart(8, '0')).join('');
+}
+
+export function consoleIdForPeer(peerId) {
+  const safe = typeof peerId === 'string' ? peerId.trim() : '';
+  if (!safe) throw new MobileShellError('INVALID_PEER', '控制台 peerId 无效');
+  return `con_${sha256HexSync(safe).slice(0, 16)}`;
+}
+
+function isPrivateLanHostname(hostname) {
+  const parts = String(hostname || '').split('.');
+  if (parts.length !== 4 || !parts.every(p => /^\d{1,3}$/.test(p))) return false;
+  const nums = parts.map(Number);
+  if (nums.some(n => n < 0 || n > 255)) return false;
+  return nums[0] === 10 || (nums[0] === 172 && nums[1] >= 16 && nums[1] <= 31) || (nums[0] === 192 && nums[1] === 168);
+}
+
+// 远程访问必须使用 HTTPS 站点根地址；仅本机回环（或已绑定 peerId 的局域网应用内通道端点）允许 http。
 // 不接受 userinfo、路径、查询、片段或任意 scheme，避免把控制台地址变成开放代理或钓鱼入口。
-export function normalizeBaseUrl(raw, { allowLocalHttp = true } = {}) {
+export function normalizeBaseUrl(raw, { allowLocalHttp = true, allowPrivateLanHttp = false } = {}) {
   if (typeof raw !== 'string' || !raw.trim()) throw new MobileShellError('INVALID_BASE', '请填写控制台地址');
   let parsed;
   try { parsed = new URL(raw.trim()); }
@@ -23,7 +99,8 @@ export function normalizeBaseUrl(raw, { allowLocalHttp = true } = {}) {
   if (parsed.username || parsed.password) throw new MobileShellError('INVALID_BASE', '控制台地址不能包含账号密码');
   if (parsed.pathname !== '/' || parsed.search || parsed.hash) throw new MobileShellError('INVALID_BASE', '控制台地址只能是站点根地址');
   const local = allowLocalHttp && LOCAL_HOSTNAMES.has(parsed.hostname);
-  if (parsed.protocol !== 'https:' && !local) throw new MobileShellError('INSECURE_BASE', '远程访问必须使用 HTTPS');
+  const lan = allowPrivateLanHttp && isPrivateLanHostname(parsed.hostname);
+  if (parsed.protocol !== 'https:' && !local && !lan) throw new MobileShellError('INSECURE_BASE', '远程访问必须使用 HTTPS');
   return parsed.origin;
 }
 
@@ -72,6 +149,32 @@ export function parseBindTarget(text) {
   const bare = /^([0-9a-f]{64})$/.exec(value);
   const token = full?.[1] || bare?.[1];
   if (token) return { base: null, token };
+  if (value.startsWith('autoloop://bind?')) {
+    try {
+      const u = new URL(value);
+      const keys = [...u.searchParams.keys()];
+      const allowed = new Set(['route', 'peer', 'fp', 'token']);
+      if (!u.username && !u.password && !u.hash && keys.length === 4 && keys.every(k => allowed.has(k))) {
+        const tok = u.searchParams.get('token') || '';
+        const peerId = (u.searchParams.get('peer') || '').trim();
+        const fp = (u.searchParams.get('fp') || '').trim();
+        const routeRaw = (u.searchParams.get('route') || '').trim();
+        if (/^[0-9a-f]{64}$/.test(tok) && peerId && fp && routeRaw) {
+          const normalizedRoute = normalizeBaseUrl(routeRaw.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:'));
+          return {
+            base: normalizedRoute,
+            token: tok,
+            kind: 'official-vpn',
+            route: normalizedRoute,
+            peerId,
+            fp,
+            consoleId: consoleIdForPeer(peerId),
+          };
+        }
+      }
+    } catch { /* fallthrough */ }
+    throw new MobileShellError('INVALID_BIND', '请粘贴完整的绑定二维码内容');
+  }
   try {
     const url = new URL(value);
     const match = /^#bind=([0-9a-f]{64})$/.exec(url.hash);
@@ -596,8 +699,11 @@ export function renameConsoleFor(origin, name) {
   return activeConsoleRegistry.renameConsole(origin, name);
 }
 
-/** 每台控制台设备凭证的安全存储键：`<host>:device-token`（host 含端口，按控制台隔离）。 */
-export function consoleTokenKey(origin) {
+/** 每台控制台设备凭证的安全存储键：带 peerId 时按稳定 `con_<16hex>:device-token` 分域（内外网共享），无 peerId 自有域名保持 `<host>:device-token` 100% 兼容。 */
+export function consoleTokenKey(origin, peerId = null) {
+  if (typeof peerId === 'string' && peerId.trim()) {
+    return `${consoleIdForPeer(peerId)}:device-token`;
+  }
   return `${new URL(normalizeBaseUrl(origin)).host}:device-token`;
 }
 
@@ -630,14 +736,23 @@ export function createKeyedSecureStorage(plugin) {
   };
 }
 
-const sameConsole = (a, b) => a === b;
+const sameConsoleEntry = (a, b) => {
+  if (a?.consoleId && b?.consoleId) return a.consoleId === b.consoleId;
+  return a?.origin === b?.origin;
+};
 
-/** 控制台清单：add（绑定成功才写入）/ select / remove，按 host 分 key 存凭证。 */
+/** 控制台清单：add（绑定成功才写入）/ select / remove，带 peerId 按稳定 consoleId 共享凭证，无 peerId 自有域名按 host 分 key 存凭证。 */
 export function createConsoleRegistry({ storage }) {
   if (!storage || typeof storage.get !== 'function') throw new TypeError('createConsoleRegistry 需要按键访问的安全存储');
   let consoles = [];
   let current = null;
   let loaded = false;
+
+  const findConsole = originOrId => consoles.find(entry => entry.origin === originOrId || (entry.consoleId && entry.consoleId === originOrId)) || null;
+  const tokenKeyForEntry = (entry, fallbackOrigin) => {
+    if (entry?.peerId) return `${entry.consoleId || consoleIdForPeer(entry.peerId)}:device-token`;
+    return consoleTokenKey(entry?.origin || fallbackOrigin);
+  };
 
   const persist = async () => {
     await storage.set(CONSOLES_KEY, JSON.stringify(consoles));
@@ -655,15 +770,33 @@ export function createConsoleRegistry({ storage }) {
       consoles = [];
       for (const item of Array.isArray(parsed) ? parsed : []) {
         try {
-          const origin = normalizeBaseUrl(item?.origin);
-          if (!consoles.some(entry => sameConsole(entry.origin, origin))) {
+          const peerId = typeof item?.peerId === 'string' && item.peerId.trim() ? item.peerId.trim() : null;
+          const consoleId = peerId ? consoleIdForPeer(peerId) : null;
+          const origin = normalizeBaseUrl(item?.origin, { allowPrivateLanHttp: Boolean(peerId) });
+          const candidate = {
+            origin,
+            ...(peerId ? {
+              peerId,
+              consoleId,
+              ...(item?.hostPubKeyFp ? { hostPubKeyFp: String(item.hostPubKeyFp) } : {}),
+              ...(item?.lanOrigin ? { lanOrigin: String(item.lanOrigin) } : {}),
+              ...(item?.vpnRoute ? { vpnRoute: String(item.vpnRoute) } : {}),
+              ...(item?.vpnTicket ? { vpnTicket: String(item.vpnTicket) } : {}),
+            } : {}),
+          };
+          if (!consoles.some(entry => sameConsoleEntry(entry, candidate))) {
             const hostName = item?.nameFromHost === true ? normalizeHostName(item?.name) : null;
-            consoles.push({ origin, name: hostName || parseConsoleName(item?.name, origin).name, ...(hostName ? { nameFromHost: true } : {}) });
+            consoles.push({
+              ...candidate,
+              name: hostName || parseConsoleName(item?.name, origin).name,
+              ...(hostName ? { nameFromHost: true } : {}),
+            });
           }
         } catch { /* 非法条目丢弃，不让一条坏数据挡住其他控制台 */ }
       }
       const stored = await storage.get(CURRENT_CONSOLE_KEY);
-      current = consoles.some(entry => entry.origin === stored) ? stored : (consoles[0]?.origin ?? null);
+      const matched = stored ? findConsole(stored) : null;
+      current = matched ? matched.origin : (consoles[0]?.origin ?? null);
       loaded = true;
       return registry.list();
     },
@@ -671,10 +804,13 @@ export function createConsoleRegistry({ storage }) {
     list() { return consoles.map(entry => ({ ...entry, current: entry.origin === current })); },
     current() { return current; },
     currentEntry() { return consoles.find(entry => entry.origin === current) || null; },
-    has(origin) { return consoles.some(entry => entry.origin === origin); },
-    /** 某台控制台专属的凭证存储（键 `<host>:device-token`）；切换控制台即换一个 tokenStore。 */
-    tokenStoreFor(origin) {
-      const key = consoleTokenKey(origin);
+    has(origin) { return Boolean(findConsole(origin)); },
+    /** 某台控制台专属的凭证存储（带 peerId 为 `con_<16hex>:device-token`，无 peerId 为 `<host>:device-token`）。 */
+    tokenStoreFor(origin, peerIdOverride = null) {
+      const matched = findConsole(origin);
+      const key = peerIdOverride
+        ? `${consoleIdForPeer(peerIdOverride)}:device-token`
+        : tokenKeyForEntry(matched, origin);
       return createTokenStore({ secureStorage: {
         get: () => storage.get(key),
         set: token => storage.set(key, token),
@@ -685,10 +821,12 @@ export function createConsoleRegistry({ storage }) {
      * 添加新控制台：先校验地址，再由 bind(origin, tokenStore) 完成绑定（写入该控制台凭证），
      * 绑定成功后才写入清单并设为当前。地址非法/不可达一律不写入清单，错误原样给就地提示。
      */
-    async addConsole({ base, name } = {}, bind) {
-      const origin = normalizeBaseUrl(base); // INVALID_BASE / INSECURE_BASE 就地报错
-      const tokenStore = registry.tokenStoreFor(origin);
-      const existingBefore = consoles.find(entry => entry.origin === origin);
+    async addConsole({ base, name, peerId = null, hostPubKeyFp = null, lanOrigin = null, vpnRoute = null } = {}, bind) {
+      const cleanPeerId = typeof peerId === 'string' && peerId.trim() ? peerId.trim() : null;
+      const consoleId = cleanPeerId ? consoleIdForPeer(cleanPeerId) : null;
+      const origin = normalizeBaseUrl(base, { allowPrivateLanHttp: Boolean(cleanPeerId) }); // INVALID_BASE / INSECURE_BASE 就地报错
+      const tokenStore = registry.tokenStoreFor(origin, cleanPeerId);
+      const existingBefore = consoles.find(entry => (consoleId && entry.consoleId === consoleId) || entry.origin === origin);
       // 重绑已有控制台：先记下原凭证，清单写失败时恢复它，而不是把已在用的控制台变成无凭证。
       const previousToken = existingBefore ? await tokenStore.get() : null;
       let binding;
@@ -700,14 +838,29 @@ export function createConsoleRegistry({ storage }) {
         }
         throw error;
       }
+      const resolvedPeerId = cleanPeerId || (typeof binding?.peerId === 'string' && binding.peerId.trim() ? binding.peerId.trim() : null);
+      const resolvedConsoleId = resolvedPeerId ? consoleIdForPeer(resolvedPeerId) : null;
+      if (resolvedPeerId && !cleanPeerId && typeof binding?.deviceToken === 'string' && binding.deviceToken) {
+        await registry.tokenStoreFor(origin, resolvedPeerId).set(binding.deviceToken);
+      }
       // 显式 name 优先；否则取 settings.mjs 暂存的自定义名称；都没有则按地址回落。
       // 两种来源都消费暂存，避免上一次的名称残留到下一次添加。
       const staged = takeStagedConsoleName();
       const hostName = normalizeHostName(binding?.consoleName);
       const label = hostName || parseConsoleName(name !== undefined ? name : staged, origin).name;
       const snapshot = { consoles: consoles.map(entry => ({ ...entry })), current };
-      const existing = consoles.find(entry => entry.origin === origin);
-      const next = { origin, name: label, ...(hostName ? { nameFromHost: true } : {}) };
+      const existing = consoles.find(entry => (resolvedConsoleId && entry.consoleId === resolvedConsoleId) || entry.origin === origin);
+      const peerMeta = resolvedPeerId
+        ? {
+            peerId: resolvedPeerId,
+            consoleId: resolvedConsoleId,
+            ...((hostPubKeyFp || binding?.hostPubKeyFp) ? { hostPubKeyFp: String(hostPubKeyFp || binding.hostPubKeyFp) } : {}),
+            ...((lanOrigin || binding?.lanOrigin) ? { lanOrigin: String(lanOrigin || binding.lanOrigin) } : {}),
+            ...((vpnRoute || binding?.vpnRoute) ? { vpnRoute: String(vpnRoute || binding.vpnRoute) } : {}),
+            ...(binding?.vpnTicket ? { vpnTicket: String(binding.vpnTicket) } : {}),
+          }
+        : {};
+      const next = { origin, name: label, ...(hostName ? { nameFromHost: true } : {}), ...peerMeta };
       if (existing) consoles[consoles.indexOf(existing)] = next;
       else consoles.push(next);
       current = origin;
@@ -723,11 +876,12 @@ export function createConsoleRegistry({ storage }) {
       return registry.list();
     },
     async syncConsoleName(origin, value) {
-      const target = consoles.find(entry => entry.origin === origin);
+      const target = findConsole(origin);
       if (!target || value === undefined) return;
       const name = normalizeHostName(value);
       if (!name && !target.nameFromHost) return;
-      const next = { origin, name: name || consoleNameFallback(origin), ...(name ? { nameFromHost: true } : {}) };
+      const { nameFromHost: _old, ...rest } = target;
+      const next = { ...rest, origin: target.origin, name: name || consoleNameFallback(target.origin), ...(name ? { nameFromHost: true } : {}) };
       if (target.name === next.name && target.nameFromHost === next.nameFromHost) return;
       const index = consoles.indexOf(target);
       consoles[index] = next;
@@ -739,20 +893,21 @@ export function createConsoleRegistry({ storage }) {
     },
     /** 点选切换：只改「当前控制台」指针；连接上下文由壳整页重建。 */
     async selectConsole(origin) {
-      if (!registry.has(origin)) throw new MobileShellError('CONSOLE_UNKNOWN', '该控制台不在列表中');
-      await storage.set(CURRENT_CONSOLE_KEY, origin);
-      current = origin;
-      return origin;
+      const target = findConsole(origin);
+      if (!target) throw new MobileShellError('CONSOLE_UNKNOWN', '该控制台不在列表中');
+      await storage.set(CURRENT_CONSOLE_KEY, target.origin);
+      current = target.origin;
+      return target.origin;
     },
     /**
      * 改名（console-custom-name）：只改本机清单里的显示名，不动设备凭证与当前指针。
      * 空/超长按地址回落；写清单失败整体回滚，控制台仍可连接（存储失败不影响连接流程）。
      */
     async renameConsole(origin, name) {
-      if (!registry.has(origin)) throw new MobileShellError('CONSOLE_UNKNOWN', '该控制台不在列表中');
-      const target = consoles.find(entry => entry.origin === origin);
+      const target = findConsole(origin);
+      if (!target) throw new MobileShellError('CONSOLE_UNKNOWN', '该控制台不在列表中');
       if (target.nameFromHost) return registry.list();
-      const label = parseConsoleName(name, origin).name;
+      const label = parseConsoleName(name, target.origin).name;
       if (target.name === label) return registry.list();
       const snapshot = consoles.map(entry => ({ ...entry }));
       target.name = label;
@@ -765,10 +920,12 @@ export function createConsoleRegistry({ storage }) {
     },
     /** 移除控制台：同时删除它的设备凭证；移除的是当前控制台时改指向剩余第一台（没有则清空）。 */
     async removeConsole(origin) {
-      if (!registry.has(origin)) return current;
+      const target = findConsole(origin);
+      if (!target) return current;
+      const tokenKey = tokenKeyForEntry(target, target.origin);
       const snapshot = { consoles, current };
-      consoles = consoles.filter(entry => entry.origin !== origin);
-      if (current === origin) current = consoles[0]?.origin ?? null;
+      consoles = consoles.filter(entry => entry !== target);
+      if (current === target.origin) current = consoles[0]?.origin ?? null;
       // 先改清单、再删凭证：清单写失败时整体回滚，列表与凭证保持一致（不会出现「在列表里却没有凭证」）。
       try { await persist(); }
       catch (error) {
@@ -777,7 +934,7 @@ export function createConsoleRegistry({ storage }) {
         throw error instanceof MobileShellError ? error : new MobileShellError('STORAGE_FAILED', '安全存储读写失败，请稍后重试');
       }
       // 清单已不含它：凭证删失败只会留下一份无人引用的凭证，不影响列表一致性，重新添加时会被覆盖。
-      await storage.remove(consoleTokenKey(origin)).catch(() => {});
+      await storage.remove(tokenKey).catch(() => {});
       return current;
     },
   };

@@ -112,7 +112,9 @@ async function readJsonWithSignal(response, signal) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-export function createDeviceView({ bindingStore, consoleId, canAccess = () => false, fetchImpl = fetch, jsonTimeoutMs = 30000 }) {
+// 桌面设备视图协议桥：统一承载同 Wi-Fi 6 位对位码（wifi-pair / pairCode）、无相机粘贴完整备用绑定码（autoloop://bind?...）
+// 与自有域名 HTTPS 的已授权设备请求，严格限定 /api/mobile/* 映射，绝不放行 /api/devices 管理后台路由。
+export function createDeviceView({ bindingStore, consoleId, canAccess = () => false, fetchImpl = fetch, vpnClient = null, jsonTimeoutMs = 30000 }) {
   return async request => {
     const url = new URL(request.url);
     const fail = (status, error) => Response.json({ error }, { status });
@@ -120,6 +122,12 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
     const console = bindingStore.getConsole(consoleId);
     const token = bindingStore.getDeviceToken(consoleId);
     if (!console || !token) return fail(401, '设备授权已失效，请重新绑定');
+    const sendToConsole = (pathnameWithSearch, init) => {
+      if (console.peerId && vpnClient?.fetchForConsole) {
+        return vpnClient.fetchForConsole({ ...console, deviceToken: token }, pathnameWithSearch, init);
+      }
+      return fetchImpl(new URL(pathnameWithSearch, console.origin), init);
+    };
 
     const { pathname, search } = url;
     if (pathname.startsWith('/api/')) {
@@ -129,9 +137,8 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
         const headers = { 'x-device-token': token, 'x-console-request': '1', 'content-type': 'application/json' };
         try {
           const requested = url.searchParams.get('path');
-          const ticketUrl = new URL(`${deviceApi}/sessions/${preview[1]}/preview-ticket`, console.origin);
-          ticketUrl.searchParams.set('path', requested || '');
-          const issued = await fetchImpl(ticketUrl, {
+          const ticketPath = `${deviceApi}/sessions/${preview[1]}/preview-ticket?path=${encodeURIComponent(requested || '')}`;
+          const issued = await sendToConsole(ticketPath, {
             method: 'POST', headers, redirect: 'error', signal, body: JSON.stringify({ path: requested }),
           });
           if (!issued.ok) return fail(issued.status, '预览内容不可用');
@@ -169,14 +176,13 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
       const signal = download ? request.signal : AbortSignal.any([request.signal, AbortSignal.timeout(timeoutMs)]);
       try {
         const body = request.body ? { body: request.body, duplex: 'half' } : {};
-        const target = new URL(remote + search, console.origin);
         const options = {
           method: request.method === 'HEAD' ? 'GET' : request.method, headers, redirect: 'error', signal, ...body,
         };
         let response, payload, jsonRead = false;
         for (let attempt = 0; ; attempt += 1) {
           try {
-            response = await fetchImpl(target, options);
+            response = await sendToConsole(remote + search, options);
             const type = response.headers.get('content-type') || '';
             if (request.method === 'GET' && response.ok && !download && !pluginFrame && /^application\/json(?:;|$)/i.test(type)) {
               payload = await readJsonWithSignal(response, signal);
