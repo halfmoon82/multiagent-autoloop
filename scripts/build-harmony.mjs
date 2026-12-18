@@ -10,7 +10,7 @@
 //    hap/nomoto-harmony-<version>-arm64.hap 及同名 .hap.sha256（全程禁写系统 /tmp，不污染受跟踪 build-profile.json5）。
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -512,6 +512,70 @@ function copyPublicConsoleAssets(publicDir, targetConsoleDir) {
   }
 }
 
+
+// 控制台前端的依赖解析：与 src/server.mjs 的静态路由同一套映射——
+//   /mobile/src/**   -> 仓库 mobile/src/**
+//   /mobile/**       -> 仓库 mobile/app/www/**（含 /mobile/pages/**）
+//   其余 /**         -> 仓库 public/**
+// 真机实测：app.mjs 从 /mobile/src/core/*.mjs 导入，鸿蒙包没带这些文件 => 导入 404 => 整个脚本不执行 => 页面所有按钮失效。
+export function resolveConsoleAssetSource(urlPath, repoRoot = DEFAULT_REPO_ROOT) {
+  const clean = urlPath.replace(/[?#].*$/, '');
+  if (clean.includes('..')) return null;
+  if (clean.startsWith('/mobile/src/')) return path.join(repoRoot, 'mobile', clean.slice('/mobile/'.length));
+  if (clean.startsWith('/mobile/')) return path.join(repoRoot, 'mobile', 'app', 'www', clean.slice('/mobile/'.length));
+  return path.join(repoRoot, 'public', clean.slice(1));
+}
+
+const CONSOLE_ASSET_EXTS = new Set(['.html', '.mjs', '.css', '.svg']);
+
+export function listLocalReferences(source, ext) {
+  const refs = new Set();
+  const add = spec => {
+    if (!spec || /^(?:[a-z][a-z0-9+.-]*:|#|\/\/)/i.test(spec)) return;
+    refs.add(spec);
+  };
+  if (ext === '.mjs') {
+    for (const m of source.matchAll(/(?:^|[;\s}])(?:import|export)\s[^'";]*?from\s*['"]([^'"]+)['"]/g)) add(m[1]);
+    for (const m of source.matchAll(/(?:^|[;\s}])import\s*['"]([^'"]+)['"]/g)) add(m[1]);
+    for (const m of source.matchAll(/import\(\s*['"]([^'"]+)['"]\s*\)/g)) add(m[1]);
+  } else if (ext === '.html') {
+    for (const m of source.matchAll(/<(?:script|link|img)\b[^>]*?\b(?:src|href)=["']([^"']+)["']/g)) add(m[1]);
+  } else if (ext === '.css') {
+    for (const m of source.matchAll(/@import\s+(?:url\()?['"]?([^'")\s;]+)/g)) add(m[1]);
+  }
+  return [...refs].filter(r => r.startsWith('/') || r.startsWith('./') || r.startsWith('../'));
+}
+
+// 从 index.html 出发爬取本地依赖并按服务器规则拷进 rawfile/console；解析不到的依赖直接报错，不再静默漏文件。
+export function bundleConsoleDependencies({ repoRoot = DEFAULT_REPO_ROOT, consoleDir }) {
+  const copied = [];
+  const missing = [];
+  const queue = ['/index.html'];
+  const seen = new Set();
+  while (queue.length) {
+    const urlPath = queue.shift();
+    if (seen.has(urlPath)) continue;
+    seen.add(urlPath);
+    const ext = path.extname(urlPath).toLowerCase();
+    if (!CONSOLE_ASSET_EXTS.has(ext)) continue; // 图片/清单等不在鸿蒙静态白名单内，不属于脚本依赖
+    const target = path.join(consoleDir, urlPath.slice(1));
+    let file = target;
+    if (!existsSync(target)) {
+      const src = resolveConsoleAssetSource(urlPath, repoRoot);
+      if (!src || !existsSync(src) || !statSync(src).isFile()) { missing.push(urlPath); continue; }
+      mkdirSync(path.dirname(target), { recursive: true });
+      cpSync(src, target);
+      copied.push(urlPath);
+    }
+    for (const ref of listLocalReferences(readFileSync(file, 'utf8'), ext)) {
+      const next = ref.startsWith('/') ? ref : path.posix.normalize(path.posix.join(path.posix.dirname(urlPath), ref));
+      queue.push(next.replace(/[?#].*$/, ''));
+    }
+  }
+  if (missing.length) throw new Error(`控制台前端依赖在仓库中找不到（会导致页面脚本整体失效）: ${missing.join(', ')}`);
+  return { copied, scanned: seen.size };
+}
+
 function buildIndexPageArkTs() {
   return [
     `// HarmonyOS NEXT Stage 主页面（由 scripts/build-harmony.mjs 在打包工作区合成）：`,
@@ -747,6 +811,11 @@ export function stageHarmonyWorkspace({ repoRoot = DEFAULT_REPO_ROOT, stageDir }
     path.join(repoRoot, 'public'),
     path.join(stageDir, 'entry/src/main/resources/rawfile/console'),
   );
+  const bundled = bundleConsoleDependencies({
+    repoRoot,
+    consoleDir: path.join(stageDir, 'entry/src/main/resources/rawfile/console'),
+  });
+  void bundled;
   // 控制台顶栏 logo 引用 /mobile/icon.svg（服务端从 mobile/app/www 提供），public/ 里没有，不补会在鸿蒙里显示破图
   const consoleMobileDir = path.join(stageDir, 'entry/src/main/resources/rawfile/console/mobile');
   mkdirSync(consoleMobileDir, { recursive: true });
