@@ -1242,3 +1242,36 @@ test('生物识别门禁：认证类型必须带锁屏密码兜底（真机：�
   assert.match(src, /authType:\s*\[faceType,\s*fingerType,\s*pinType\]/, '注入式认证参数必须含 PIN');
   assert.doesNotMatch(src, /authType:\s*\[(?:userAuth\.UserAuthType\.FACE,\s*userAuth\.UserAuthType\.FINGERPRINT|faceType,\s*fingerType)\]/, '不得再用仅面容+指纹的组合');
 });
+
+test('控制台前端依赖必须随包带齐：app.mjs 从 /mobile/src/** 导入，漏任何一个都会让整个脚本不执行、所有按钮失效（真机「什么都点不了」的根因）', async () => {
+  const buildMod = await import('../scripts/build-harmony.mjs');
+  const stageDir = path.join(repoRoot, `.harmony-stage-deps-${process.pid}`);
+  try {
+    buildMod.stageHarmonyWorkspace({ repoRoot, stageDir });
+    const consoleDir = path.join(stageDir, 'entry/src/main/resources/rawfile/console');
+    // 独立复核：从暂存产物里重新扫描所有本地引用，逐个确认文件真的存在（不依赖爬取器自己的结论）
+    const queue = ['/index.html'];
+    const seen = new Set();
+    const missing = [];
+    while (queue.length) {
+      const u = queue.shift();
+      if (seen.has(u)) continue;
+      seen.add(u);
+      const ext = path.extname(u).toLowerCase();
+      if (!['.html', '.mjs', '.css'].includes(ext)) continue;
+      const f = path.join(consoleDir, u.slice(1));
+      if (!existsSync(f)) { missing.push(u); continue; }
+      for (const ref of buildMod.listLocalReferences(readFileSync(f, 'utf8'), ext)) {
+        queue.push((ref.startsWith('/') ? ref : path.posix.normalize(path.posix.join(path.posix.dirname(u), ref))).replace(/[?#].*$/, ''));
+      }
+    }
+    assert.deepEqual(missing, [], `暂存包缺少控制台依赖: ${missing.join(', ')}`);
+    for (const must of ['mobile/src/core/billing.mjs', 'mobile/src/core/admin.mjs', 'mobile/src/features/passphrase/index.mjs']) {
+      assert.equal(existsSync(path.join(consoleDir, must)), true, `必须带上 ${must}`);
+    }
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
+  }
+  // 仓库里任何一个依赖丢失，打包必须直接失败而不是静默漏文件
+  assert.throws(() => buildMod.bundleConsoleDependencies({ repoRoot: path.join(repoRoot, 'docs'), consoleDir: path.join(repoRoot, `.harmony-stage-deps-neg-${process.pid}`) }), /找不到|ENOENT/);
+});
