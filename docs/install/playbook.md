@@ -666,6 +666,7 @@ try {
     node scripts/build-harmony.mjs --unsigned-verify
     ```
   - 脚本自动核验 `cool.autoloop.console.hm` 包名、权限禁令、`NomotoSchemeHandler` 路由白名单一致性、`NativeCapabilities` 顶层来源守卫及全部 ArkTS 模块语法；当 `~/.config/autoloop/harmony-signing.env` 尚未配置真机 `.p7b` 时输出 `SIGNING_PROFILE_PENDING_DEVICE_UDID` 并以退出码 `0` 完成核验。
+  - 该脚本还会即时合成并校验完整的 Stage 构建工作区：将 `public/` 控制台静态资源打包进 `rawfile/console/`，并生成/校验 `entry/build-profile.json5`、`entry/hvigorfile.ts`、`oh-package.json5`、`resources/base/*` 与 `pages/Index.ets` 等骨架文件，确保无需闭源 `hvigorw` 也能通过契约核验。可选加 `--stage-dir <dir>`，将上述内容导出为一个已解包、可直接用 DevEco Studio 打开的工程目录。
 - **第二级：Pura X Max 真机到手后的个人内部分发签名打包与装机**
   1. 连接华为真机执行 `hdc shell bm get --udid` 读取设备 UDID，在华为 AppGallery Connect 登记调试/内部测试设备并为包名 `cool.autoloop.console.hm` 导出包含该 UDID 的 `.p7b` Profile（如需鸿蒙系统级通知与角标，同步在控制台服务端独立配置 `huaweiHarmony` Push Kit v3 凭据并申请华为「工作事项提醒」自分类权益；获批前 `⚙ 设备与偏好` 会如实展示系统频控状态）。
   2. 在仓库外的 `~/.config/autoloop/harmony-signing.env`（权限 `0600`）写入本机签名材料路径：
@@ -681,12 +682,14 @@ try {
      HARMONY_KEY_PASSWORD=<你的密钥口令>
      EOF
      ```
+     此处必须使用带引号的 `<<'EOF'`（禁止 shell 提前插值），以保护口令中的 `$`、反引号等特殊字符原样落盘，同时让 `$HOME` / `~/` 以字面量写入。`scripts/build-harmony.mjs` 在打包时会自行展开证书路径中的 `$HOME` 与 `~/` 前缀；若 `harmony-signing.env` 已存在但引用的 `.p7b`/`.p12`/`.cer` 文件缺失、无效或存在无法展开的变量，脚本会以非零退出码「失败即报错」，绝不静默降级回退到 `--unsigned-verify`。
   3. 执行正式打包并校验哈希：
      ```bash
      node scripts/build-harmony.mjs
      shasum -a 256 -c hap/nomoto-harmony-*-arm64.hap.sha256
      ```
      产出 `hap/nomoto-harmony-<version>-arm64.hap` 及同名 `.hap.sha256`。可通过 `hdc install hap/nomoto-harmony-<version>-arm64.hap` 直装，或在控制台会话「产物 / 下载内容」直接下载，装机后与 2.6 一样通过同 Wi-Fi 6 位对位码、鸿蒙相机扫码/相册识码或粘贴 `autoloop://bind` 备用码完成三合一绑定（支持 `>= 600vp` 阔内屏多控制台保活标签栏与 `< 600vp` 外屏快切胶囊无缝接续）。
+     真正的 PushKit v3 系统推送、ScanKit 扫码、AssetStore TEE 安全存储与生物识别解锁，均由 HarmonyOS NEXT 系统 Kit 提供：只有在完成 UDID `.p7b` 签名并经 `hdc install`（或应用市场）安装到真机后，这些能力才会随系统运行时下发；离线或无 UDID 签名的包不具备这些系统级权限。
 - **原地转正公开上架（客户端代码零返工）**：
   - 个人内部分发阶段未发公开 `harmony-v*` Release 时，客户端检查更新（`kind=harmony`）优雅返回 `no-release` 状态，不会报错或误推 Android `.apk`。
   - 后续补齐软著与备案转正上架华为应用市场时，无需修改 `cool.autoloop.console.hm` 包名或客户端代码，只需将正式上架证书签出的 `.app` / `.hap` 与 `.sha256` 按 `harmony-v<semver>` tag 双端同发至 GitHub Releases 与 OSS 下载站即可。

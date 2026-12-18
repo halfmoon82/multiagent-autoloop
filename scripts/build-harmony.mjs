@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 // 原生鸿蒙客户端（HarmonyOS NEXT Stage 工程）两级构建与契约核验脚本：
-// 1) --unsigned-verify（或尚未配置真机 UDID .p7b 时）：核验包名 cool.autoloop.console.hm、权限禁令（零 MICROPHONE / 零 MANAGE_VPN）、
-//    零硬编码签名凭据、ArkTS 语法、NomotoSchemeHandler 与 desktopDevicePath 白名单同构及 NativeCapabilities 顶层主框架守卫；
+// 1) --unsigned-verify：合成并核验完整 Stage 构建工作区（包名 cool.autoloop.console.hm、零 MICROPHONE / 零 MANAGE_VPN、
+//    零硬编码签名凭据、全部 $profile/$string/$color/$media 资源表、pages/Index.ets Web 挂载页、rawfile/console/* 前端静态资源、
+//    ArkTS 模块编译、NomotoSchemeHandler 白名单同构及 NativeCapabilities 顶层主框架守卫 + 默认生物识别 fail-closed）；
 //    缺少真机签名 Profile 时打印 SIGNING_PROFILE_PENDING_DEVICE_UDID 并以 exit 0 返回。
-// 2) 配置 ~/.config/autoloop/harmony-signing.env 真机 .p7b 后：在工作区内临时构建目录调用 hvigorw 打包并输出
+// 2) 正式打包（不带 --unsigned-verify）：展开 ~/.config/autoloop/harmony-signing.env 中的 $HOME / ~/ 路径；
+//    当签名配置缺失、变量未展开或证书/Profile 文件不存在时显式非零报错退出（绝不静默降级）；
+//    签名材料齐备时在项目工作区内临时构建目录合成完整 Hvigor Stage 工程并调用 hvigorw 产出
 //    hap/nomoto-harmony-<version>-arm64.hap 及同名 .hap.sha256（全程禁写系统 /tmp，不污染受跟踪 build-profile.json5）。
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -13,6 +16,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { deflateSync } from 'node:zlib';
 import { desktopDevicePath } from '../desktop/src/device-view.mjs';
 import { scanSensitiveText } from './release.mjs';
 
@@ -45,6 +49,13 @@ export const REQUIRED_HARMONY_FILES = [
   'harmony/entry/src/main/resources/rawfile/shell.css',
   'harmony/entry/src/main/resources/rawfile/shell.mjs',
 ];
+
+const SIGNING_PATH_KEYS = new Set([
+  'HARMONY_PROFILE_P7B',
+  'HARMONY_STORE_FILE',
+  'HARMONY_CERT_FILE',
+  'HARMONY_HVIGORW',
+]);
 
 // 轻量确定性 JSON5 解析：安全跳过字符串字面量，剥离 // 与 /* */ 注释及尾逗号后交给 JSON.parse
 export function parseJson5(source) {
@@ -88,39 +99,122 @@ export function parseJson5(source) {
   return JSON.parse(withoutTrailingCommas);
 }
 
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const typeBuf = Buffer.from(type, 'ascii');
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcInput = Buffer.concat([typeBuf, data]);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(crcInput), 0);
+  return Buffer.concat([lenBuf, crcInput, crcBuf]);
+}
+
+// 生成确定性合法 16x16 RGBA PNG（NoMoTo 主色 #157A65），供 Hvigor 资源编译器打包 $media:app_icon，零二进制入库
+export function buildDeterministicAppIconPng() {
+  const width = 16;
+  const height = 16;
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const rowBytes = 1 + width * 4;
+  const raw = Buffer.alloc(height * rowBytes);
+  for (let y = 0; y < height; y += 1) {
+    const rowStart = y * rowBytes;
+    raw[rowStart] = 0; // filter none
+    for (let x = 0; x < width; x += 1) {
+      const px = rowStart + 1 + x * 4;
+      raw[px] = 0x15;
+      raw[px + 1] = 0x7a;
+      raw[px + 2] = 0x65;
+      raw[px + 3] = 0xff;
+    }
+  }
+  const idat = deflateSync(raw, { level: 9 });
+  return Buffer.concat([
+    sig,
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', idat),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function parseImportBindings(clause, rhsExpr) {
+  const bindings = [];
+  const trimmed = String(clause).trim();
+  const braceMatch = /\{([^}]*)\}/.exec(trimmed);
+  const beforeBrace = (braceMatch ? trimmed.slice(0, braceMatch.index) : trimmed).replace(/,\s*$/, '').trim();
+  if (beforeBrace && !beforeBrace.startsWith('*')) {
+    bindings.push({ localName: beforeBrace, importedName: 'default' });
+  }
+  if (braceMatch) {
+    for (const rawPart of braceMatch[1].split(',')) {
+      const part = rawPart.trim();
+      if (!part) continue;
+      const aliasParts = part.split(/\s+as\s+/);
+      const importedName = aliasParts[0].trim();
+      const localName = (aliasParts[1] || aliasParts[0]).trim();
+      if (localName) bindings.push({ localName, importedName });
+    }
+  }
+  if (!rhsExpr) {
+    return bindings.map(({ localName }) => {
+      const isClassLike = /^[A-Z]/.test(localName);
+      return `const ${localName} = ${isClassLike ? 'class {}' : '{}'};`;
+    }).join(' ');
+  }
+  return bindings.map(({ localName }) => `const ${localName} = ${rhsExpr};`).join(' ');
+}
+
 export function stubHarmonyHostImports(jsSource) {
   return jsSource.replace(
-    /^\s*import\s+([^\n;]+?)\s+from\s+['"](?:@kit\.[^'"]+|@ohos\/[^'"]+)['"];?\s*$/gm,
-    (_full, clause) => {
-      const bindings = [];
-      const trimmed = String(clause).trim();
-      const braceMatch = /\{([^}]*)\}/.exec(trimmed);
-      const beforeBrace = (braceMatch ? trimmed.slice(0, braceMatch.index) : trimmed).replace(/,\s*$/, '').trim();
-      if (beforeBrace && !beforeBrace.startsWith('*')) {
-        const isClassLike = /^[A-Z]/.test(beforeBrace);
-        bindings.push(`const ${beforeBrace} = ${isClassLike ? 'class {}' : '{}'};`);
-      }
-      if (braceMatch) {
-        for (const rawPart of braceMatch[1].split(',')) {
-          const part = rawPart.trim();
-          if (!part) continue;
-          const aliasParts = part.split(/\s+as\s+/);
-          const localName = (aliasParts[1] || aliasParts[0]).trim();
-          if (!localName) continue;
-          const isClassLike = /^[A-Z]/.test(localName);
-          bindings.push(`const ${localName} = ${isClassLike ? 'class {}' : '{}'};`);
-        }
-      }
-      return bindings.join(' ');
+    /^\s*import\s+([\s\S]+?)\s+from\s+['"](?:@kit\.[^'"]+|@ohos\/[^'"]+)['"];?\s*$/gm,
+    (_full, clause) => parseImportBindings(clause),
+  );
+}
+
+function rewriteRelativeArkTsImports(jsSource, filename, repoRoot) {
+  const baseDir = path.dirname(path.isAbsolute(filename) ? filename : path.join(repoRoot, filename));
+  return jsSource.replace(
+    /^\s*import\s+([\s\S]+?)\s+from\s+['"](\.\/[^'"]+)['"];?\s*$/gm,
+    (full, clause, relSpec) => {
+      const candidate = relSpec.endsWith('.ets')
+        ? path.resolve(baseDir, relSpec)
+        : path.resolve(baseDir, `${relSpec}.ets`);
+      if (!existsSync(candidate)) return full;
+      const depRunnable = compileArkTsSource(readFileSync(candidate, 'utf8'), candidate, { repoRoot });
+      const depUrl = `data:text/javascript;base64,${Buffer.from(depRunnable, 'utf8').toString('base64')}`;
+      return `import ${String(clause).replace(/\s+/g, ' ').trim()} from '${depUrl}';`;
     },
   );
 }
 
-export function compileArkTsSource(rawSource, filename = 'module.ets') {
+export function compileArkTsSource(rawSource, filename = 'module.ets', { repoRoot = DEFAULT_REPO_ROOT } = {}) {
   const stripped = stripTypeScriptTypes(rawSource, { mode: 'strip' });
-  const runnable = stubHarmonyHostImports(stripped);
-  // 用 vm.SourceTextModule 不可用时回退将 ESM export 转为语法核验脚本检查语法合法性
+  const hostStubbed = stubHarmonyHostImports(stripped);
+  const resolvedFilename = filename.includes('/') ? filename : path.join('harmony/entry/src/main/ets', filename);
+  const runnable = rewriteRelativeArkTsImports(hostStubbed, resolvedFilename, repoRoot);
+
+  // 语法探针：将 ESM import/export 归一化为普通声明语句交给 vm.Script 做严格 JS 语法校验
   const syntaxProbe = runnable
+    .replace(/^\s*import\s+([\s\S]+?)\s+from\s+['"][^'"]+['"];?\s*$/gm, (_m, clause) => parseImportBindings(clause, '({})'))
     .replace(/^\s*export\s+default\s+/gm, 'const __default_export__ = ')
     .replace(/^\s*export\s+(async\s+function|function|class|const|let)\s+/gm, '$1 ')
     .replace(/^\s*export\s+\{[^}]*\};?\s*$/gm, '');
@@ -128,13 +222,30 @@ export function compileArkTsSource(rawSource, filename = 'module.ets') {
   return runnable;
 }
 
-async function importCompiledArkTs(rawSource, filename) {
-  const runnable = compileArkTsSource(rawSource, filename);
+async function importCompiledArkTs(rawSource, filename, repoRoot = DEFAULT_REPO_ROOT) {
+  const runnable = compileArkTsSource(rawSource, filename, { repoRoot });
   const b64 = Buffer.from(runnable, 'utf8').toString('base64');
   return import(`data:text/javascript;base64,${b64}`);
 }
 
-export function parseEnvFile(filePath) {
+export function expandEnvValue(rawVal, key, homeDir) {
+  let expanded = String(rawVal ?? '');
+  if (expanded === '~') {
+    expanded = homeDir;
+  } else if (expanded.startsWith('~/')) {
+    expanded = path.join(homeDir, expanded.slice(2));
+  }
+  expanded = expanded
+    .replace(/\$HOME(?=\/|$)/g, homeDir)
+    .replace(/\$\{HOME\}/g, homeDir);
+
+  if (SIGNING_PATH_KEYS.has(key) && /\$[A-Za-z_{]/.test(expanded)) {
+    throw new Error(`harmony-signing.env 包含未展开的变量: ${key}=${rawVal}`);
+  }
+  return expanded;
+}
+
+export function parseEnvFile(filePath, { homeDir = process.env.HOME || homedir() } = {}) {
   if (!filePath || !existsSync(filePath)) return null;
   const env = {};
   for (const rawLine of readFileSync(filePath, 'utf8').split(/\r?\n/)) {
@@ -143,10 +254,267 @@ export function parseEnvFile(filePath) {
     const eq = line.indexOf('=');
     if (eq <= 0) continue;
     const key = line.slice(0, eq).trim();
-    const val = line.slice(eq + 1).trim().replace(/^['"]|['"]$/g, '');
-    env[key] = val;
+    const unquoted = line.slice(eq + 1).trim().replace(/^['"]|['"]$/g, '');
+    env[key] = expandEnvValue(unquoted, key, homeDir);
   }
   return env;
+}
+
+function copyPublicConsoleAssets(publicDir, targetConsoleDir) {
+  const allowedExts = new Set(['.html', '.mjs', '.css', '.svg']);
+  mkdirSync(targetConsoleDir, { recursive: true });
+  if (!existsSync(publicDir)) return;
+  for (const entry of readdirSync(publicDir, { withFileTypes: true })) {
+    const srcPath = path.join(publicDir, entry.name);
+    const dstPath = path.join(targetConsoleDir, entry.name);
+    if (entry.isDirectory()) {
+      copyPublicConsoleAssets(srcPath, dstPath);
+    } else if (entry.isFile() && allowedExts.has(path.extname(entry.name).toLowerCase())) {
+      cpSync(srcPath, dstPath);
+    }
+  }
+}
+
+function buildIndexPageArkTs() {
+  return [
+    `// HarmonyOS NEXT Stage 主页面（由 scripts/build-harmony.mjs 在打包工作区合成）：`,
+    `// 顶层 Web 承载 rawfile/shell.html 并注册 window.nomotoHarmonyShell，下方 Stack 保活挂载多控制台独立分区 ArkWeb 实例。`,
+    `import { webview } from '@kit.ArkWeb';`,
+    `import { getActiveHarmonyStageRuntime } from '../EntryAbility';`,
+    `import { type ConsoleTabState } from '../ConsoleTabPool';`,
+    ``,
+    `@Entry`,
+    `@Component`,
+    `struct Index {`,
+    `  @State hotTabs: ConsoleTabState[] = [];`,
+    `  @State activeConsoleId: string = '';`,
+    `  @State shellHeight: number | string = '100%';`,
+    `  private unsubscribeState?: () => void;`,
+    ``,
+    `  private syncFromRuntime(): void {`,
+    `    const rt = getActiveHarmonyStageRuntime();`,
+    `    if (!rt) return;`,
+    `    this.hotTabs = rt.getTabPool().listTabs().filter((item: ConsoleTabState) => item.hot);`,
+    `    this.activeConsoleId = rt.getTabPool().getActiveConsoleId() ?? '';`,
+    `    this.shellHeight = rt.getShellBarHeightVp();`,
+    `  }`,
+    ``,
+    `  aboutToAppear(): void {`,
+    `    this.syncFromRuntime();`,
+    `    const rt = getActiveHarmonyStageRuntime();`,
+    `    if (rt) {`,
+    `      this.unsubscribeState = rt.subscribeState(() => {`,
+    `        this.syncFromRuntime();`,
+    `      });`,
+    `    }`,
+    `  }`,
+    ``,
+    `  aboutToDisappear(): void {`,
+    `    this.unsubscribeState?.();`,
+    `    this.unsubscribeState = undefined;`,
+    `  }`,
+    ``,
+    `  build() {`,
+    `    Column() {`,
+    `      Web({`,
+    `        src: $rawfile('shell.html'),`,
+    `        controller: (getActiveHarmonyStageRuntime()?.getShellWebController() as webview.WebviewController),`,
+    `      })`,
+    `        .javaScriptAccess(true)`,
+    `        .domStorageAccess(true)`,
+    `        .fileAccess(false)`,
+    `        .onControllerAttached(() => {`,
+    `          getActiveHarmonyStageRuntime()?.attachShellWebController();`,
+    `        })`,
+    `        .width('100%')`,
+    `        .height(this.shellHeight)`,
+    ``,
+    `      Stack() {`,
+    `        ForEach(`,
+    `          this.hotTabs,`,
+    `          (tab: ConsoleTabState) => {`,
+    `            Web({`,
+    `              src: tab.consoleUrl,`,
+    `              controller: (tab.controller as webview.WebviewController),`,
+    `            })`,
+    `              .javaScriptAccess(true)`,
+    `              .domStorageAccess(true)`,
+    `              .fileAccess(false)`,
+    `              .onControllerAttached(() => {`,
+    `                getActiveHarmonyStageRuntime()?.attachConsoleWebController(tab.consoleId, tab.controller);`,
+    `              })`,
+    `              .visibility(tab.consoleId === this.activeConsoleId ? Visibility.Visible : Visibility.None)`,
+    `              .width('100%')`,
+    `              .height('100%')`,
+    `          },`,
+    `          (tab: ConsoleTabState) => tab.partition,`,
+    `        )`,
+    `      }`,
+    `      .layoutWeight(1)`,
+    `      .width('100%')`,
+    `    }`,
+    `    .width('100%')`,
+    `    .height('100%')`,
+    `  }`,
+    `}`,
+    ``,
+  ].join('\n');
+}
+
+export function stageHarmonyWorkspace({ repoRoot = DEFAULT_REPO_ROOT, stageDir } = {}) {
+  if (!stageDir) throw new Error('stageHarmonyWorkspace 需要提供目标 stageDir');
+  rmSync(stageDir, { recursive: true, force: true });
+  mkdirSync(stageDir, { recursive: true });
+  cpSync(path.join(repoRoot, 'harmony'), stageDir, { recursive: true });
+
+  const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+  const version = String(pkg.version || '2.3.1');
+
+  writeFileSync(path.join(stageDir, 'oh-package.json5'), `${JSON.stringify({
+    modelVersion: '5.0.0',
+    name: 'nomoto-harmony',
+    version,
+    description: 'NoMoTo HarmonyOS NEXT Stage Client',
+    dependencies: {},
+    devDependencies: {},
+  }, null, 2)}\n`, 'utf8');
+
+  writeFileSync(path.join(stageDir, 'entry/oh-package.json5'), `${JSON.stringify({
+    name: 'entry',
+    version,
+    description: 'NoMoTo HarmonyOS Stage entry module',
+    main: '',
+    author: 'NoMoTo',
+    license: 'MIT',
+    dependencies: {},
+  }, null, 2)}\n`, 'utf8');
+
+  writeFileSync(path.join(stageDir, 'entry/build-profile.json5'), `${JSON.stringify({
+    apiType: 'stageMode',
+    buildOption: {},
+    targets: [{ name: 'default' }],
+  }, null, 2)}\n`, 'utf8');
+
+  writeFileSync(path.join(stageDir, 'entry/hvigorfile.ts'), [
+    `import { hapTasks } from '@ohos/hvigor-ohos-plugin';`,
+    ``,
+    `export default {`,
+    `  system: hapTasks,`,
+    `  plugins: [],`,
+    `};`,
+    ``,
+  ].join('\n'), 'utf8');
+
+  const appScopeElemDir = path.join(stageDir, 'AppScope/resources/base/element');
+  const appScopeMediaDir = path.join(stageDir, 'AppScope/resources/base/media');
+  mkdirSync(appScopeElemDir, { recursive: true });
+  mkdirSync(appScopeMediaDir, { recursive: true });
+  writeFileSync(path.join(appScopeElemDir, 'string.json'), `${JSON.stringify({
+    string: [{ name: 'app_name', value: 'NoMoTo' }],
+  }, null, 2)}\n`, 'utf8');
+
+  const iconPng = buildDeterministicAppIconPng();
+  writeFileSync(path.join(appScopeMediaDir, 'app_icon.png'), iconPng);
+
+  const entryResBase = path.join(stageDir, 'entry/src/main/resources/base');
+  mkdirSync(path.join(entryResBase, 'profile'), { recursive: true });
+  mkdirSync(path.join(entryResBase, 'element'), { recursive: true });
+  mkdirSync(path.join(entryResBase, 'media'), { recursive: true });
+
+  writeFileSync(path.join(entryResBase, 'profile/main_pages.json'), `${JSON.stringify({
+    src: ['pages/Index'],
+  }, null, 2)}\n`, 'utf8');
+
+  writeFileSync(path.join(entryResBase, 'element/string.json'), `${JSON.stringify({
+    string: [
+      { name: 'app_name', value: 'NoMoTo' },
+      { name: 'module_desc', value: 'NoMoTo 原生鸿蒙多控制台工作台' },
+      { name: 'EntryAbility_desc', value: 'NoMoTo 鸿蒙双屏自适应工作台入口' },
+      { name: 'EntryAbility_label', value: 'NoMoTo' },
+    ],
+  }, null, 2)}\n`, 'utf8');
+
+  writeFileSync(path.join(entryResBase, 'element/color.json'), `${JSON.stringify({
+    color: [{ name: 'start_window_background', value: '#F4F6F8' }],
+  }, null, 2)}\n`, 'utf8');
+
+  writeFileSync(path.join(entryResBase, 'media/app_icon.png'), iconPng);
+
+  const pagesDir = path.join(stageDir, 'entry/src/main/ets/pages');
+  mkdirSync(pagesDir, { recursive: true });
+  writeFileSync(path.join(pagesDir, 'Index.ets'), buildIndexPageArkTs(), 'utf8');
+
+  copyPublicConsoleAssets(
+    path.join(repoRoot, 'public'),
+    path.join(stageDir, 'entry/src/main/resources/rawfile/console'),
+  );
+
+  return stageDir;
+}
+
+function collectDollarRefs(node, out = []) {
+  if (typeof node === 'string' && /^\$(?:string|color|media|profile):[A-Za-z0-9_]+$/.test(node)) {
+    out.push(node);
+  } else if (Array.isArray(node)) {
+    for (const item of node) collectDollarRefs(item, out);
+  } else if (node && typeof node === 'object') {
+    for (const val of Object.values(node)) collectDollarRefs(val, out);
+  }
+  return out;
+}
+
+function verifyStagedResources(stageDir, appJson, moduleJson) {
+  const appStrings = new Set(
+    (JSON.parse(readFileSync(path.join(stageDir, 'AppScope/resources/base/element/string.json'), 'utf8')).string || [])
+      .map(item => item.name),
+  );
+  const entryStrings = new Set(
+    (JSON.parse(readFileSync(path.join(stageDir, 'entry/src/main/resources/base/element/string.json'), 'utf8')).string || [])
+      .map(item => item.name),
+  );
+  const entryColors = new Set(
+    (JSON.parse(readFileSync(path.join(stageDir, 'entry/src/main/resources/base/element/color.json'), 'utf8')).color || [])
+      .map(item => item.name),
+  );
+
+  for (const ref of [...collectDollarRefs(appJson), ...collectDollarRefs(moduleJson)]) {
+    const [kind, name] = ref.slice(1).split(':');
+    if (kind === 'string' && !appStrings.has(name) && !entryStrings.has(name)) {
+      throw new Error(`Stage 资源表缺少字符串定义: ${ref}`);
+    }
+    if (kind === 'color' && !entryColors.has(name)) {
+      throw new Error(`Stage 资源表缺少颜色定义: ${ref}`);
+    }
+    if (kind === 'media') {
+      const appMedia = path.join(stageDir, `AppScope/resources/base/media/${name}.png`);
+      const entryMedia = path.join(stageDir, `entry/src/main/resources/base/media/${name}.png`);
+      if (!existsSync(appMedia) && !existsSync(entryMedia)) {
+        throw new Error(`Stage 资源目录缺少媒体图标: ${ref}`);
+      }
+    }
+    if (kind === 'profile') {
+      const profilePath = path.join(stageDir, `entry/src/main/resources/base/profile/${name}.json`);
+      if (!existsSync(profilePath)) {
+        throw new Error(`Stage 资源目录缺少页面路由配置: ${ref}`);
+      }
+      const pages = JSON.parse(readFileSync(profilePath, 'utf8')).src || [];
+      for (const pageRoute of pages) {
+        const pageEts = path.join(stageDir, `entry/src/main/ets/${pageRoute}.ets`);
+        if (!existsSync(pageEts)) {
+          throw new Error(`main_pages.json 引用的页面不存在: ${pageRoute}`);
+        }
+        const pageSrc = readFileSync(pageEts, 'utf8');
+        if (!pageSrc.includes('@Entry') || !pageSrc.includes('@Component') || !pageSrc.includes('Web(')) {
+          throw new Error(`${pageRoute}.ets 未挂载 ArkWeb 组件`);
+        }
+      }
+    }
+  }
+
+  compileArkTsSource(readFileSync(path.join(stageDir, 'entry/hvigorfile.ts'), 'utf8'), 'entry/hvigorfile.ts', { repoRoot: stageDir });
+  if (!existsSync(path.join(stageDir, 'entry/src/main/resources/rawfile/console/index.html'))) {
+    throw new Error('Stage 打包工作区缺少 rawfile/console/index.html 静态前端资源');
+  }
 }
 
 export async function verifyHarmonyContract({ repoRoot = DEFAULT_REPO_ROOT } = {}) {
@@ -203,14 +571,24 @@ export async function verifyHarmonyContract({ repoRoot = DEFAULT_REPO_ROOT } = {
   }
 
   // 编译语法与契约行为自检
-  compileArkTsSource(readFileSync(path.join(repoRoot, 'harmony/hvigorfile.ts'), 'utf8'), 'hvigorfile.ts');
+  compileArkTsSource(readFileSync(path.join(repoRoot, 'harmony/hvigorfile.ts'), 'utf8'), 'harmony/hvigorfile.ts', { repoRoot });
   for (const etsRel of REQUIRED_HARMONY_FILES.filter(f => f.endsWith('.ets'))) {
-    compileArkTsSource(readFileSync(path.join(repoRoot, etsRel), 'utf8'), etsRel);
+    compileArkTsSource(readFileSync(path.join(repoRoot, etsRel), 'utf8'), etsRel, { repoRoot });
+  }
+
+  // 合成临时 Stage 工作区（严格位于工作区内，禁写 /tmp）并核验所有 $profile/$string/$color/$media 与 pages/Index.ets 完整性
+  const verifyStageDir = path.join(repoRoot, `.harmony-verify-${process.pid}`);
+  try {
+    stageHarmonyWorkspace({ repoRoot, stageDir: verifyStageDir });
+    verifyStagedResources(verifyStageDir, appJson, moduleJson);
+  } finally {
+    rmSync(verifyStageDir, { recursive: true, force: true });
   }
 
   const schemeMod = await importCompiledArkTs(
     readFileSync(path.join(repoRoot, 'harmony/entry/src/main/ets/NomotoSchemeHandler.ets'), 'utf8'),
-    'NomotoSchemeHandler.ets',
+    'harmony/entry/src/main/ets/NomotoSchemeHandler.ets',
+    repoRoot,
   );
   const probeRoutes = [
     ['GET', '/api/state'],
@@ -235,7 +613,8 @@ export async function verifyHarmonyContract({ repoRoot = DEFAULT_REPO_ROOT } = {
 
   const nativeMod = await importCompiledArkTs(
     readFileSync(path.join(repoRoot, 'harmony/entry/src/main/ets/NativeCapabilities.ets'), 'utf8'),
-    'NativeCapabilities.ets',
+    'harmony/entry/src/main/ets/NativeCapabilities.ets',
+    repoRoot,
   );
   if (nativeMod.isTrustedMainFrame({ isMainFrame: false, origin: 'nomoto://console' }) !== false) {
     throw new Error('NativeCapabilities 未拦截非顶层子 frame');
@@ -245,6 +624,11 @@ export async function verifyHarmonyContract({ repoRoot = DEFAULT_REPO_ROOT } = {
   }
   if (nativeMod.isTrustedMainFrame({ isMainFrame: true, origin: 'nomoto://console' }) !== true) {
     throw new Error('NativeCapabilities 顶层 nomoto://console 守卫异常');
+  }
+  const bareBridge = nativeMod.createNativeCapabilitiesBridge();
+  const bareAuth = await bareBridge.invoke({ isMainFrame: true, origin: 'nomoto://console' }, 'authenticateBiometric');
+  if (bareAuth?.ok !== false || bareBridge.canAccess() !== false) {
+    throw new Error('NativeCapabilities 默认生物识别未做到 fail-closed');
   }
 
   return {
@@ -271,8 +655,9 @@ function findSignedHapFile(dir) {
 
 export async function runBuildHarmony(argv = process.argv.slice(2), { repoRoot = DEFAULT_REPO_ROOT } = {}) {
   let unsignedVerify = false;
-  let signingEnvPath = path.join(homedir(), '.config', 'autoloop', 'harmony-signing.env');
+  let signingEnvPath = path.join(process.env.HOME || homedir(), '.config', 'autoloop', 'harmony-signing.env');
   let outDir = path.join(repoRoot, 'hap');
+  let exportStageDir = '';
   let jsonMode = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -281,18 +666,27 @@ export async function runBuildHarmony(argv = process.argv.slice(2), { repoRoot =
     else if (arg === '--json') jsonMode = true;
     else if (arg === '--signing-env' && argv[i + 1]) { signingEnvPath = path.resolve(argv[i + 1]); i += 1; }
     else if (arg === '--out-dir' && argv[i + 1]) { outDir = path.resolve(argv[i + 1]); i += 1; }
+    else if (arg === '--stage-dir' && argv[i + 1]) { exportStageDir = path.resolve(argv[i + 1]); i += 1; }
   }
 
   const contractReport = await verifyHarmonyContract({ repoRoot });
+  if (exportStageDir) {
+    stageHarmonyWorkspace({ repoRoot, stageDir: exportStageDir });
+  }
+
   const signingEnv = parseEnvFile(signingEnvPath);
   const p7bFile = signingEnv?.HARMONY_PROFILE_P7B || '';
   const hasRealDeviceProfile = Boolean(p7bFile && existsSync(p7bFile));
 
-  if (unsignedVerify || !hasRealDeviceProfile) {
+  if (unsignedVerify) {
+    if (signingEnv && p7bFile && !existsSync(p7bFile)) {
+      throw new Error(`harmony-signing.env 指定的 HARMONY_PROFILE_P7B 文件不存在: ${p7bFile}`);
+    }
     const result = {
       ...contractReport,
       mode: 'unsigned-verify',
       status: hasRealDeviceProfile ? 'SIGNING_PROFILE_READY_UNSIGNED_VERIFY' : PENDING_UDID_STATUS,
+      ...(exportStageDir ? { stageDir: exportStageDir } : {}),
     };
     if (jsonMode) {
       process.stdout.write(`${JSON.stringify(result)}\n`);
@@ -302,12 +696,19 @@ export async function runBuildHarmony(argv = process.argv.slice(2), { repoRoot =
     return result;
   }
 
+  if (!signingEnv) {
+    throw new Error(`未找到签名配置文件 ${signingEnvPath}；离线契约核验请显式传 --unsigned-verify`);
+  }
+  if (!p7bFile || !existsSync(p7bFile)) {
+    throw new Error(`harmony-signing.env 缺少有效 HARMONY_PROFILE_P7B 文件: ${p7bFile || '(未配置)'}`);
+  }
+
   const storeFile = signingEnv.HARMONY_STORE_FILE || '';
   const certFile = signingEnv.HARMONY_CERT_FILE || '';
   const keyAlias = signingEnv.HARMONY_KEY_ALIAS || '';
   const storePassword = signingEnv.HARMONY_STORE_PASSWORD || '';
   const keyPassword = signingEnv.HARMONY_KEY_PASSWORD || '';
-  if (!existsSync(storeFile) || !existsSync(certFile) || !keyAlias || !storePassword || !keyPassword) {
+  if (!storeFile || !existsSync(storeFile) || !certFile || !existsSync(certFile) || !keyAlias || !storePassword || !keyPassword) {
     throw new Error('harmony-signing.env 缺少完整的签名证书或密钥库配置（HARMONY_STORE_FILE / HARMONY_CERT_FILE / HARMONY_KEY_ALIAS）');
   }
 
@@ -316,7 +717,7 @@ export async function runBuildHarmony(argv = process.argv.slice(2), { repoRoot =
   const workStageDir = path.join(repoRoot, `.harmony-build-${process.pid}`);
   rmSync(workStageDir, { recursive: true, force: true });
   try {
-    cpSync(path.join(repoRoot, 'harmony'), workStageDir, { recursive: true });
+    stageHarmonyWorkspace({ repoRoot, stageDir: workStageDir });
     const stagedProfilePath = path.join(workStageDir, 'build-profile.json5');
     const stagedProfile = parseJson5(readFileSync(stagedProfilePath, 'utf8'));
     stagedProfile.app.signingConfigs = [{

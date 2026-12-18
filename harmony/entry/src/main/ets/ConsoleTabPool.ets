@@ -53,15 +53,25 @@ export function shouldRecordMainFrameRoute(isMainFrame: boolean, url: string): b
 export function createConsoleTabPool(options?: {
   maxHotInstances?: number;
   createWebController?: (consoleId: string, partition: string) => unknown;
+  onAttachController?: (consoleId: string, partition: string, controller: unknown) => void;
 }) {
   const maxHot = Math.max(1, Number(options?.maxHotInstances ?? DEFAULT_MAX_HOT_INSTANCES));
-  const createController = options?.createWebController ?? ((_id: string, _partition: string) => {
-    try {
-      return typeof webview?.WebviewController === 'function' ? new webview.WebviewController() : { kind: 'arkweb' };
-    } catch {
-      return { kind: 'arkweb' };
+  const buildTaggedController = (consoleId: string, partition: string): unknown => {
+    const rawFactory = options?.createWebController ?? ((_id: string, _part: string) => {
+      try {
+        return typeof webview?.WebviewController === 'function' ? new webview.WebviewController() : { kind: 'arkweb' };
+      } catch {
+        return { kind: 'arkweb' };
+      }
+    });
+    const ctrl = rawFactory(consoleId, partition);
+    if (ctrl && typeof ctrl === 'object') {
+      (ctrl as Record<string, unknown>).__nomotoPartition = partition;
+      (ctrl as Record<string, unknown>).__nomotoConsoleId = consoleId;
     }
-  });
+    options?.onAttachController?.(consoleId, partition, ctrl);
+    return ctrl;
+  };
 
   const tabs = new Map<string, ConsoleTabState>();
   let activeConsoleId: string | null = null;
@@ -113,7 +123,7 @@ export function createConsoleTabPool(options?: {
           keepaliveBannerAttr: 'data-keepalive-banner',
           lastActiveSeq: seq,
           snapshot: emptySnapshot(),
-          controller: createController(consoleId, partition),
+          controller: buildTaggedController(consoleId, partition),
         };
         tabs.set(consoleId, entry);
       } else {
@@ -122,7 +132,7 @@ export function createConsoleTabPool(options?: {
         entry.lastActiveSeq = seq;
         if (!entry.hot) {
           entry.hot = true;
-          entry.controller = createController(consoleId, partition);
+          entry.controller = buildTaggedController(consoleId, partition);
         }
       }
       activeConsoleId = consoleId;

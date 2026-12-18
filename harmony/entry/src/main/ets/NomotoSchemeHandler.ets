@@ -51,7 +51,8 @@ const STATIC_MIME = new Map<string, string>([
 
 const CONSOLE_CSP = "default-src 'self' nomoto://console; connect-src 'self' nomoto://console; img-src 'self' nomoto://console data: blob:; style-src 'self' nomoto://console 'unsafe-inline'; frame-src 'self' nomoto://console; object-src 'none'; base-uri 'none'; form-action 'none'";
 const PLUGIN_SANDBOX_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'";
-const PREVIEW_SANDBOX_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:";
+const PREVIEW_SANDBOX_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
+const PARTITION_BOOTSTRAP_PATH = '/__harmony_partition__.mjs';
 
 function lowerCaseHeaders(raw?: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
@@ -73,14 +74,49 @@ export function harmonyDevicePath(method: string, pathname: string): string | nu
   return match ? DEVICE_API + route.replace(match[1], match[2]) : null;
 }
 
-export function injectHarmonyShellAttributes(html: string, foldMode: 'outer' | 'inner'): string {
+export function injectHarmonyShellAttributes(html: string, foldMode: 'outer' | 'inner', storagePartition?: string): string {
   const mode = foldMode === 'outer' ? 'outer' : 'inner';
-  return html.replace(/<html\b([^>]*)>/i, (_full, attrs: string) => {
+  const safePart = typeof storagePartition === 'string' ? storagePartition.replace(/[^A-Za-z0-9._-]/g, '') : '';
+  const partAttr = safePart ? ` data-storage-partition="${safePart}"` : '';
+  const withHtmlAttrs = html.replace(/<html\b([^>]*)>/i, (_full, attrs: string) => {
     const cleaned = String(attrs ?? '')
       .replace(/\s*data-shell="[^"]*"/gi, '')
-      .replace(/\s*data-fold-mode="[^"]*"/gi, '');
-    return `<html${cleaned} data-shell="harmony" data-fold-mode="${mode}">`;
+      .replace(/\s*data-fold-mode="[^"]*"/gi, '')
+      .replace(/\s*data-storage-partition="[^"]*"/gi, '');
+    return `<html${cleaned} data-shell="harmony" data-fold-mode="${mode}"${partAttr}>`;
   });
+  if (!safePart) return withHtmlAttrs;
+  return withHtmlAttrs.replace(/<head\b([^>]*)>/i, `<head$1><script src="${PARTITION_BOOTSTRAP_PATH}"></script>`);
+}
+
+function buildPartitionIsolationScript(partition: string): string {
+  const prefix = `${partition.replace(/[^A-Za-z0-9._-]/g, '_')}:`;
+  return [
+    `(() => {`,
+    `  const PREFIX = ${JSON.stringify(prefix)};`,
+    `  window.__NOMOTO_STORAGE_PARTITION__ = ${JSON.stringify(partition)};`,
+    `  for (const name of ['localStorage', 'sessionStorage']) {`,
+    `    try {`,
+    `      const raw = window[name];`,
+    `      if (!raw) continue;`,
+    `      const scoped = {`,
+    `        getItem: k => raw.getItem(PREFIX + String(k)),`,
+    `        setItem: (k, v) => raw.setItem(PREFIX + String(k), String(v)),`,
+    `        removeItem: k => raw.removeItem(PREFIX + String(k)),`,
+    `        clear: () => {`,
+    `          const keys = [];`,
+    `          for (let i = 0; i < raw.length; i += 1) {`,
+    `            const key = raw.key(i);`,
+    `            if (key && key.startsWith(PREFIX)) keys.push(key);`,
+    `          }`,
+    `          for (const key of keys) raw.removeItem(key);`,
+    `        },`,
+    `      };`,
+    `      Object.defineProperty(window, name, { configurable: true, get: () => scoped });`,
+    `    } catch { /* ignore locked storage */ }`,
+    `  }`,
+    `})();`,
+  ].join('\n');
 }
 
 export interface SchemeRequest {
@@ -112,6 +148,7 @@ function jsonReply(status: number, payload: Record<string, unknown>, extraHeader
 
 export function createNomotoSchemeHandler(deps: {
   consoleId: string;
+  storagePartition?: string;
   getFoldMode: () => 'outer' | 'inner';
   canAccess: () => boolean;
   getDeviceToken: (consoleId: string) => string | null;
@@ -139,6 +176,18 @@ export function createNomotoSchemeHandler(deps: {
 
     const method = String(request.method ?? 'GET').toUpperCase();
     const { pathname, search } = parsed;
+
+    if (method === 'GET' && pathname === PARTITION_BOOTSTRAP_PATH && deps.storagePartition) {
+      return {
+        status: 200,
+        headers: {
+          'content-type': 'text/javascript; charset=utf-8',
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        },
+        body: buildPartitionIsolationScript(deps.storagePartition),
+      };
+    }
 
     if (pathname.startsWith('/api/')) {
       const previewMatch = method === 'GET' ? /^\/api\/scheduling-sessions\/([\w-]+)\/preview$/.exec(pathname) : null;
@@ -261,7 +310,7 @@ export function createNomotoSchemeHandler(deps: {
       return jsonReply(404, { error: '资源不存在' });
     }
     const isTopDoc = ext === '.html' && request.isMainFrame !== false;
-    const finalBody = isTopDoc ? injectHarmonyShellAttributes(rawBody, deps.getFoldMode()) : rawBody;
+    const finalBody = isTopDoc ? injectHarmonyShellAttributes(rawBody, deps.getFoldMode(), deps.storagePartition) : rawBody;
     return {
       status: 200,
       headers: {
@@ -274,7 +323,127 @@ export function createNomotoSchemeHandler(deps: {
   };
 }
 
-export function registerArkWebSchemeHandler(_controller: unknown): string {
-  void webview;
-  return CONSOLE_ORIGIN;
+export interface ArkWebSchemeRequestLike {
+  getRequestUrl?: () => string;
+  getRequestMethod?: () => string;
+  isMainFrame?: () => boolean;
+  getHeader?: () => Array<{ headerKey: string; headerValue: string }>;
+}
+
+export interface ArkWebResourceHandlerLike {
+  didReceiveResponse: (response: unknown) => void;
+  didReceiveResponseBody: (bytes: Uint8Array) => void;
+  didFinish: () => void;
+}
+
+export interface ArkWebSchemeHandlerLike {
+  onRequestStart: (cb: (req: ArkWebSchemeRequestLike, resourceHandler: ArkWebResourceHandlerLike) => boolean | Promise<void>) => void;
+}
+
+export interface ArkWebSchemeResponseLike {
+  setStatus?: (status: number) => void;
+  setStatusText?: (text: string) => void;
+  setMimeType?: (mime: string) => void;
+  setEncoding?: (encoding: string) => void;
+  setHeaderByName?: (name: string, value: string, overwrite: boolean) => void;
+}
+
+export interface ArkWebviewApiLike {
+  WebviewController?: {
+    customizeSchemes?: (schemes: Array<{
+      schemeName: string;
+      isSupportCORS: boolean;
+      isSupportFetch: boolean;
+      isStandard: boolean;
+      isLocal: boolean;
+      isDisplayIsolated: boolean;
+      isSecure: boolean;
+      isCspBypassing: boolean;
+    }>) => void;
+  };
+  WebSchemeHandler?: new () => ArkWebSchemeHandlerLike;
+  WebSchemeHandlerResponse?: new () => ArkWebSchemeResponseLike;
+}
+
+const customizedWebviewApis = new WeakSet<object>();
+
+export function ensureNomotoCustomSchemeRegistered(webviewApi?: ArkWebviewApiLike): void {
+  const wv = (webviewApi ?? (webview as unknown as ArkWebviewApiLike));
+  if (!wv || typeof wv !== 'object' || customizedWebviewApis.has(wv)) return;
+  if (typeof wv.WebviewController?.customizeSchemes === 'function') {
+    wv.WebviewController.customizeSchemes([{
+      schemeName: 'nomoto',
+      isSupportCORS: true,
+      isSupportFetch: true,
+      isStandard: true,
+      isLocal: false,
+      isDisplayIsolated: false,
+      isSecure: true,
+      isCspBypassing: false,
+    }]);
+    customizedWebviewApis.add(wv);
+  }
+}
+
+export function registerArkWebSchemeHandler(
+  controller: unknown,
+  handler: (request: SchemeRequest) => Promise<SchemeResponse>,
+  options?: { partition?: string; webviewApi?: ArkWebviewApiLike },
+): string {
+  if (!controller || typeof controller !== 'object') {
+    throw new Error('INVALID_ARKWEB_CONTROLLER: WebviewController 不能为空');
+  }
+  if (typeof handler !== 'function') {
+    throw new Error('INVALID_SCHEME_HANDLER: nomoto 协议处理器必须为函数');
+  }
+
+  const wv = (options?.webviewApi ?? (webview as unknown as ArkWebviewApiLike));
+  ensureNomotoCustomSchemeRegistered(wv);
+
+  const ctrlRecord = controller as Record<string, unknown>;
+  if (options?.partition) {
+    ctrlRecord.__nomotoPartition = options.partition;
+  }
+
+  if (typeof ctrlRecord.setWebSchemeHandler === 'function' && typeof wv?.WebSchemeHandler === 'function') {
+    const schemeHandler = new wv.WebSchemeHandler();
+    schemeHandler.onRequestStart(async (rawReq: ArkWebSchemeRequestLike, resourceHandler: ArkWebResourceHandlerLike) => {
+      const headers: Record<string, string> = {};
+      for (const item of rawReq.getHeader?.() ?? []) {
+        if (item?.headerKey) headers[item.headerKey.toLowerCase()] = String(item.headerValue ?? '');
+      }
+      const schemeRes = await handler({
+        url: String(rawReq.getRequestUrl?.() ?? ''),
+        method: String(rawReq.getRequestMethod?.() ?? 'GET'),
+        isMainFrame: rawReq.isMainFrame ? Boolean(rawReq.isMainFrame()) : true,
+        headers,
+      });
+
+      const respObj: ArkWebSchemeResponseLike = typeof wv.WebSchemeHandlerResponse === 'function'
+        ? new wv.WebSchemeHandlerResponse()
+        : {};
+      respObj.setStatus?.(schemeRes.status);
+      respObj.setStatusText?.(schemeRes.status >= 200 && schemeRes.status < 300 ? 'OK' : 'ERROR');
+      const ct = schemeRes.headers['content-type'] ?? 'application/octet-stream';
+      respObj.setMimeType?.(ct.split(';')[0].trim());
+      respObj.setEncoding?.('utf-8');
+      for (const [hk, hv] of Object.entries(schemeRes.headers)) {
+        respObj.setHeaderByName?.(hk, hv, true);
+      }
+      resourceHandler.didReceiveResponse(respObj);
+      if (schemeRes.body) {
+        resourceHandler.didReceiveResponseBody(new TextEncoder().encode(schemeRes.body));
+      }
+      resourceHandler.didFinish();
+    });
+    (ctrlRecord.setWebSchemeHandler as (scheme: string, h: ArkWebSchemeHandlerLike) => void)('nomoto', schemeHandler);
+    return CONSOLE_ORIGIN;
+  }
+
+  if (typeof ctrlRecord.onInterceptRequest === 'function') {
+    (ctrlRecord.onInterceptRequest as (fn: typeof handler) => void)(handler);
+    return CONSOLE_ORIGIN;
+  }
+
+  throw new Error('ARKWEB_SCHEME_HANDLER_UNSUPPORTED: WebviewController 未实现 setWebSchemeHandler 或 onInterceptRequest');
 }
