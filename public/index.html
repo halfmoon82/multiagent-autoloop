@@ -111,8 +111,8 @@
       <section class="panel" id="device-vpn-panel" aria-labelledby="device-vpn-title">
         <div class="panel-heading">
           <div>
-            <h2 id="device-vpn-title">官方免域名远程通道（内嵌应用级 VPN）</h2>
-            <span class="subtle">免买域名、免外部账号、不占系统全局 VPN · 同 Wi-Fi 6 位对位码 + 一次性二维码 + 一键复制完整备用绑定码三合一</span>
+            <h2 id="device-vpn-title">设备连接通道</h2>
+            <span class="subtle">同网发现和远端连接共用此通道</span>
           </div>
           <div class="panel-heading-actions">
             <span id="device-vpn-status" class="status">未启用 · 自有域名或本机模式</span>
@@ -122,7 +122,7 @@
         <div id="device-vpn-body" class="list"></div>
       </section>
       <div class="work-grid">
-        <section class="panel"><div class="panel-heading"><h2>绑定新设备</h2><span class="subtle">一次性二维码 · 10 分钟内单次消费 · 支持扫码、同 Wi-Fi 6 位对位码或一键复制粘贴</span></div><button id="device-qr-create" class="button primary" type="button">生成一次性二维码</button><div id="device-qr" class="device-qr" hidden></div></section>
+        <section class="panel"><div class="panel-heading"><h2>绑定新设备</h2><span class="subtle">一次性授权 · 10 分钟内有效</span></div><div class="device-bind-actions"><button id="device-pair-create" class="button primary" type="button">同一 Wi-Fi：生成对位码</button><button id="device-qr-create" class="button secondary" type="button">远端：生成绑定二维码</button></div><div id="device-qr" class="device-qr" hidden></div></section>
         <section class="panel"><div class="panel-heading"><h2>已绑定设备</h2><span class="subtle" id="device-count-label">共 0 台</span></div><div id="device-list" class="list"></div></section>
       </div>
       <section class="panel"><div class="panel-heading"><h2>审计记录</h2><span class="subtle">生成二维码、绑定、重命名、解除均可追溯</span></div><div id="device-audit" class="list"></div></section>

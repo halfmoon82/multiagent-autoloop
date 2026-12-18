@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createVpnServiceServer } from '../../vpn-service/src/server.mjs';
 import { createConsoleServer } from '../../src/server.mjs';
+import { createDeviceStore } from '../../src/device-auth.mjs';
 import { loadDesignManifest } from '../../src/design-baseline.mjs';
 import { verify as verifyDesignSurface } from '../../docs/design/2026-12-17-app-reliability-and-vpn/verifier.mjs';
 import { fakeHub, json, listen } from '../../test/helpers.mjs';
@@ -120,11 +121,13 @@ test('桌面端三合一绑定（同 Wi-Fi 6 位码 / 粘贴备用码 / 扫码 +
   vpnService = createVpnServiceServer({ dataDir: vpnDataDir, pushDataDir });
   const relayOrigin = await listenHttpServer(vpnService.server);
 
+  const deviceAuth = createDeviceStore({ file: path.join(consoleRoot, 'device-auth.json') });
   consoleServer = createConsoleServer({
     hubUrl: hub.url,
     ownerKey: 'owner-secret',
     sourceKey: 'source-secret',
     root: consoleRoot,
+    deviceAuth,
     rulesFile,
     consoleName: '办公室 Mac Studio',
     wifiPair: { allowLoopback: true, bindHost: '127.0.0.1' },
@@ -167,7 +170,7 @@ test('桌面端三合一绑定（同 Wi-Fi 6 位码 / 粘贴备用码 / 扫码 +
   const gen1 = await (await fetch(`${consoleUrl}/api/devices/bindings`, {
     method: 'POST',
     headers: writeHeaders,
-    body: '{}',
+    body: JSON.stringify({ mode: 'wifi' }),
   })).json();
   const wifiRes = await bindingStore.pairWifiConsole({
     host: '127.0.0.1',
@@ -218,11 +221,7 @@ test('桌面端三合一绑定（同 Wi-Fi 6 位码 / 粘贴备用码 / 扫码 +
     headers: writeHeaders,
     body: JSON.stringify({ enabled: false }),
   });
-  const genLegacy = await (await fetch(`${consoleUrl}/api/devices/bindings`, {
-    method: 'POST',
-    headers: writeHeaders,
-    body: '{}',
-  })).json();
+  const genLegacy = deviceAuth.createBinding('admin', { origin: consoleUrl });
   const ownDomainRes = await bindingStore.bindConsole({
     bindCode: genLegacy.qrPayload,
     deviceName: '自有域名兼容 Mac',
