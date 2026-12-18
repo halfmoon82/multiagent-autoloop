@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "designDigest": "2f5dfc8eb3671075a230f86286d03d7c02ca49d6e2ef52ac2f0abff84ddb8e6a",
+  "confirmedAt": "2026-12-18T04:51:14.000Z",
+  "confirmedBy": "主人",
+  "decisionRef": "conversation:eb1a3775-2344-4be9-8691-ab4939f93db2 决策卡 d1-pura-x-max-client-form-confirm（2026-12-18T01:41:10.174Z）、d2-pura-x-max-fold-experience（01:53:07.635Z）、d3-pura-x-max-inner-workbench（02:01:07.137Z）；主人 v2～v5 四轮设计审稿定案；opt-chain:opt-bb038c0a31e2fd6018cbd3fa 轨 A 工程补漏；2026-12-18T12:51:14+08:00 主人在控制台界面确认计划并放行落盘",
+  "note": "主人确认 Pura X Max 原生鸿蒙 3 设计面可交互基线（Surface 1 外屏 5 栏底栏与多活跃 DAG 胶囊膨出环及插件沙箱、Surface 2 7.7 英寸 √2:1 阔内屏 DMG 多控制台保活标签栏 + 左竖向图标轨 + 38px 单行顶栏波次环按钮按需开关项目任务进度、Surface 3 原生鸿蒙薄 Stage 壳与双平台推送/产物/更新兼容）与 4 节点并行 DAG 计划。"
+}

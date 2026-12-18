@@ -67,8 +67,11 @@ async function cachedState(config, path, options) {
 
 // /v1/state 是全量投影，缓存冷时首包随 runs 表增长（2026-12-07 实测冷读 ~6.5s、热读 ~0.45s）；
 // 沿用默认 5s 会把「中台活着但慢」误判成「连不上 Autoloop 中台」（chain-usage 一夜 680 次超时）。
+// 三十秒同样已经不够：2026-12-18 实测 runs 表 6.2 万行时冷读 24–63 秒、热读 0.04–1.2 秒，
+// 排队中的 PR 分档轮因此被判失败并重试到 PR 已被合并（run 62630）。放宽到 90 秒；
+// 结构性问题（全量状态随历史增长）记在 docs/fix-ledger.jsonl 的 gap 里，另等主人定是否裁历史。
 // 只放宽 /v1/state 的缺省超时；调用方显式传 timeout 仍以调用方为准。
-const STATE_DEFAULT_TIMEOUT_MS = 30000;
+const STATE_DEFAULT_TIMEOUT_MS = 90000;
 
 export async function hubRequest(config, path, options = {}) {
   const { method = 'GET', auth = 'owner' } = options;
