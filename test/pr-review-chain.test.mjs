@@ -79,6 +79,9 @@ test('审阅结论解析：MERGED / CHANGES / CLEAN / 待主人确认 / 占位�
   assert.equal(parseReviewVerdict('结论：VERDICT：CHANGES').kind, 'changes');
   assert.equal(parseReviewVerdict('如果 CI 红就输出 VERDICT: CLEAN x 的写法').kind, 'unknown', '行尾放宽只给 CHANGES');
   assert.equal(parseReviewVerdict('过程里提到 VERDICT: CHANGES 但后面还有话').kind, 'unknown');
+  assert.equal(parseReviewVerdict("I'll start by reading the guide and context.REWORK-DONE: 2").count, 2);
+  assert.equal(parseReviewVerdict('返工完成，改了 3 个文件；REWORK-DONE: 3').count, 3);
+  assert.equal(parseReviewVerdict('审阅者写「MERGED: #10」但 PR 还开着').kind, 'unknown', 'MERGED 仍只认行首，避免提前结案');
 });
 
 test('回传文案：已合并→收尾；CHANGES→已串返工、不要自己再派；待主人确认；无关结论不叫醒', () => {
