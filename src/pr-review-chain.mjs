@@ -183,6 +183,11 @@ function verdictOfLine(line) {
     return { kind: 'rework-done', count: cnt ? Number(cnt[1]) : null, line };
   }
   if (/^(REWORK-BLOCKED|BLOCKED):/.test(line)) return { kind: 'blocked', line };
+  // 结论接在过程说明后面（「…占位。VERDICT: CHANGES」）：中台回执只保留最后一条消息的第一行，
+  // 行首判定认不到就整轮变 unknown（2026-12-18 实证 run 62500：OpenMontage PR #10 第 2 轮复审的 P1
+  // 至今没人返工，链静默停摆）。只放宽 CHANGES——漏判会让整条链停摆且没人发现，误判最多多跑一轮返工；
+  // MERGED / CLEAN 仍要求行首，避免把过程里顺口提到的词当成已合并。
+  if (/(?:^|[\s。；;：:、，,])VERDICT[:：]\s*CHANGES\s*$/i.test(line)) return { kind: 'changes', line };
   return null;
 }
 

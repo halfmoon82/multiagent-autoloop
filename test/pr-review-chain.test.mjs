@@ -73,6 +73,12 @@ test('审阅结论解析：MERGED / CHANGES / CLEAN / 待主人确认 / 占位�
   assert.equal(parseReviewVerdict('过程一句\nREWORK-DONE: 2').count, 2);
   assert.equal(parseReviewVerdict('我核对过，没有看到 VERDICT: CLEAN 这种写法。\n继续说明').kind, 'unknown');
   assert.equal(parseReviewVerdict(`${Array.from({ length: 12 }, (_, i) => `第 ${i + 1} 行过程`).join('\n')}\nVERDICT: CHANGES`).kind, 'unknown', '只扫开头几行');
+  // 结论接在第一行末尾：中台回执只留第一行，不认就整轮变 unknown（run 62500 实况）
+  assert.equal(parseReviewVerdict('我会先阅读 AGENT_GUIDE.md，并检查本轮的情况。仓库匹配。现在占用审查占位。VERDICT: CHANGES').kind, 'changes');
+  assert.equal(parseReviewVerdict('占位已释放；VERDICT: CHANGES').kind, 'changes');
+  assert.equal(parseReviewVerdict('结论：VERDICT：CHANGES').kind, 'changes');
+  assert.equal(parseReviewVerdict('如果 CI 红就输出 VERDICT: CLEAN x 的写法').kind, 'unknown', '行尾放宽只给 CHANGES');
+  assert.equal(parseReviewVerdict('过程里提到 VERDICT: CHANGES 但后面还有话').kind, 'unknown');
 });
 
 test('回传文案：已合并→收尾；CHANGES→已串返工、不要自己再派；待主人确认；无关结论不叫醒', () => {
