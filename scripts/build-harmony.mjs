@@ -156,6 +156,16 @@ export function buildDeterministicAppIconPng() {
   ]);
 }
 
+// 品牌图标：取 Android/控制台同源的 mobile/app/www/icon.svg 里内嵌的 PNG，避免鸿蒙包用占位色块（用户实测发现 logo 被换掉）
+export function loadBrandIconPng(repoRoot = DEFAULT_REPO_ROOT) {
+  const svg = readFileSync(path.join(repoRoot, 'mobile/app/www/icon.svg'), 'utf8');
+  const m = /href="data:image\/png;base64,([A-Za-z0-9+/=]+)"/.exec(svg);
+  if (!m) throw new Error('mobile/app/www/icon.svg 中未找到内嵌 PNG，无法生成鸿蒙应用图标');
+  const png = Buffer.from(m[1], 'base64');
+  if (png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') throw new Error('icon.svg 内嵌数据不是合法 PNG');
+  return png;
+}
+
 function parseImportBindings(clause, rhsExpr) {
   const bindings = [];
   const trimmed = String(clause).trim();
@@ -546,6 +556,7 @@ function buildIndexPageArkTs() {
     `  }`,
     ``,
     `  aboutToAppear(): void {`,
+    ...(process.env.HARMONY_WEB_DEBUG === '1' ? [`    webview.WebviewController.setWebDebuggingAccess(true); // 仅排错构建（HARMONY_WEB_DEBUG=1），正式包不带`] : []),
     `    this.syncFromRuntime();`,
     `    const rt = getActiveHarmonyStageRuntime();`,
     `    if (rt) {`,
@@ -619,8 +630,37 @@ export function stageHarmonyWorkspace({ repoRoot = DEFAULT_REPO_ROOT, stageDir }
   mkdirSync(stageDir, { recursive: true });
   cpSync(path.join(repoRoot, 'harmony'), stageDir, { recursive: true });
 
+  // 真机实测：页面来自 resource://rawfile，ArkWeb 的 CORS 规则拒绝加载 <script type="module">（只允许 arkweb/http(s)/nomoto 等协议），
+  // 界面脚本因此从未执行。暂存时把 ESM 的 shell.mjs 转成普通脚本 shell.js（仅去掉顶层 export），并改 html 引用；
+  // 仓库里的 shell.mjs/shell.html 保持不变，单测和浏览器预览照常按模块加载。
+  const rawfileDir = path.join(stageDir, 'entry/src/main/resources/rawfile');
+  const shellMjs = readFileSync(path.join(rawfileDir, 'shell.mjs'), 'utf8');
+  if (/^import\s/m.test(shellMjs)) throw new Error('shell.mjs 含 import，无法转为普通脚本；请改为单文件或加入打包步骤');
+  writeFileSync(path.join(rawfileDir, 'shell.js'), shellMjs.replace(/^export\s+(?=(?:async\s+)?(?:function|const|let|class)\b)/gm, ''), 'utf8');
+  const shellHtmlPath = path.join(rawfileDir, 'shell.html');
+  const shellHtml = readFileSync(shellHtmlPath, 'utf8');
+  const classicHtml = shellHtml.replace('<script type="module" src="./shell.mjs"></script>', '<script src="./shell.js" defer></script>');
+  if (classicHtml === shellHtml) throw new Error('shell.html 未找到 <script type="module" src="./shell.mjs">，无法转为普通脚本引用');
+  writeFileSync(shellHtmlPath, classicHtml, 'utf8');
+
   const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
   const version = String(pkg.version || '2.3.1');
+
+  // 应用版本以 package.json 为准：app.json5 的 versionName/versionCode 与客户端更新检查里的当前版本都在暂存时改写，
+  // 否则装到真机上的 2.4.0 仍自报 2.3.1（真机实测）。
+  const vm = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
+  if (!vm) throw new Error(`package.json 版本号不合法: ${version}`);
+  const versionCode = Number(vm[1]) * 10000 + Number(vm[2]) * 100 + Number(vm[3]);
+  const appJsonPath = path.join(stageDir, 'AppScope/app.json5');
+  const appJson = readFileSync(appJsonPath, 'utf8')
+    .replace(/"versionName":\s*"[^"]*"/, `"versionName": "${version}"`)
+    .replace(/"versionCode":\s*\d+/, `"versionCode": ${versionCode}`);
+  writeFileSync(appJsonPath, appJson, 'utf8');
+  const nativeEtsPath = path.join(stageDir, 'entry/src/main/ets/NativeCapabilities.ets');
+  const nativeEts = readFileSync(nativeEtsPath, 'utf8');
+  const nativeEtsNext = nativeEts.replace(/export const HARMONY_APP_VERSION = '[^']*';/, `export const HARMONY_APP_VERSION = '${version}';`);
+  if (nativeEtsNext === nativeEts && !nativeEts.includes(`HARMONY_APP_VERSION = '${version}'`)) throw new Error('NativeCapabilities.ets 缺少 HARMONY_APP_VERSION 常量，无法写入构建版本');
+  writeFileSync(nativeEtsPath, nativeEtsNext, 'utf8');
 
   writeFileSync(path.join(stageDir, 'oh-package.json5'), `${JSON.stringify({
     modelVersion: HVIGOR_MODEL_VERSION,
@@ -672,7 +712,7 @@ export function stageHarmonyWorkspace({ repoRoot = DEFAULT_REPO_ROOT, stageDir }
     string: [{ name: 'app_name', value: 'NoMoTo' }],
   }, null, 2)}\n`, 'utf8');
 
-  const iconPng = buildDeterministicAppIconPng();
+  const iconPng = loadBrandIconPng(repoRoot);
   writeFileSync(path.join(appScopeMediaDir, 'app_icon.png'), iconPng);
 
   const entryResBase = path.join(stageDir, 'entry/src/main/resources/base');
@@ -707,6 +747,10 @@ export function stageHarmonyWorkspace({ repoRoot = DEFAULT_REPO_ROOT, stageDir }
     path.join(repoRoot, 'public'),
     path.join(stageDir, 'entry/src/main/resources/rawfile/console'),
   );
+  // 控制台顶栏 logo 引用 /mobile/icon.svg（服务端从 mobile/app/www 提供），public/ 里没有，不补会在鸿蒙里显示破图
+  const consoleMobileDir = path.join(stageDir, 'entry/src/main/resources/rawfile/console/mobile');
+  mkdirSync(consoleMobileDir, { recursive: true });
+  cpSync(path.join(repoRoot, 'mobile/app/www/icon.svg'), path.join(consoleMobileDir, 'icon.svg'));
 
   return stageDir;
 }

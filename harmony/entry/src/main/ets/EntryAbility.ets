@@ -37,7 +37,7 @@ import type {
   WifiDiscoveredConsole,
   WifiPairInput,
 } from './HarmonyTunnelClient';
-import { createNativeCapabilitiesBridge, TRUSTED_CONSOLE_ORIGIN } from './NativeCapabilities';
+import { createNativeCapabilitiesBridge, HARMONY_APP_VERSION, TRUSTED_CONSOLE_ORIGIN } from './NativeCapabilities';
 import type {
   AbilityContextInfoLike,
   AssetApiLike,
@@ -451,7 +451,14 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     maxHotInstances: options?.maxHotInstances,
     createWebController: (_cid: string, _part: string): WebControllerLike => createRawWebController(),
     onAttachController: (consoleId: string, _partition: string, ctrl: WebControllerLike): void => {
-      attachConsoleWebController(consoleId, ctrl);
+      // 真机实测：原生 WebviewController 在 Web 组件挂载前调用 setWebSchemeHandler 会抛
+      // "The WebviewController must be associated with a Web component"，导致绑定后打开控制台整体失败。
+      // 这里提前尝试，失败就吞掉；真正生效的是 Index 页 Web 组件 onControllerAttached 里的那次注册。
+      try {
+        attachConsoleWebController(consoleId, ctrl);
+      } catch (err) {
+        if (!isNativeArkWebController(ctrl)) throw err as Error;
+      }
     },
   };
   const tabPool = createConsoleTabPool(poolOpts);
@@ -619,12 +626,13 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
         deviceName: input?.deviceName,
         host: input?.host,
         tcpPort: input?.tcpPort,
+        consoleName: input?.consoleName,
       };
       const paired = await nativeBridge.pairWifiSixDigit(mainFrame, pairReq);
       await nativeBridge.storeConsoleCredential(mainFrame, paired.consoleId, paired.deviceToken);
       const openInput: OpenTabInput = {
         consoleId: paired.consoleId,
-        title: paired.consoleId,
+        title: String(input?.consoleName ?? '').trim() || paired.consoleId,
         origin: paired.origin,
       };
       const tab = tabPool.openOrActivateTab(openInput);
@@ -682,13 +690,19 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     },
 
     checkHarmonyUpdate: async (consoleId: string, currentVersion?: string): Promise<HarmonyUpdateCheckResult> => {
-      return nativeBridge.checkHarmonyUpdate(mainFrame, consoleId, currentVersion ?? '2.3.1');
+      return nativeBridge.checkHarmonyUpdate(mainFrame, consoleId, currentVersion ?? HARMONY_APP_VERSION);
     },
 
     getDevicePreferences: async (): Promise<DevicePreferencesState> => nativeBridge.getDevicePreferences(mainFrame),
 
     setDevicePreferences: async (prefs: NativeBridgeInvokeParams): Promise<DevicePreferencesUpdateResult> => {
-      return nativeBridge.setDevicePreferences(mainFrame, prefs);
+      const updated = await nativeBridge.setDevicePreferences(mainFrame, prefs);
+      // 关闭生物识别门禁后无需再解锁即可访问：此时也要恢复已保存的控制台，否则重启后标签栏是空的（真机实测）。
+      if (nativeBridge.canAccess()) {
+        await restorePersistedConsoles();
+        emitStateChange();
+      }
+      return updated;
     },
   };
 

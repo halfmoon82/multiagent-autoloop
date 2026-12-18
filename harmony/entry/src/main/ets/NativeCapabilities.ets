@@ -19,6 +19,8 @@ import type {
 } from './HarmonyTunnelClient';
 
 export const TRUSTED_CONSOLE_ORIGIN = 'nomoto://console';
+// 客户端版本：构建时由 scripts/build-harmony.mjs 按 package.json 改写（源码里的值只是占位）
+export const HARMONY_APP_VERSION = '2.3.1';
 export const HARMONY_PUSH_PLATFORM = 'harmony';
 export const REVOKE_DEADLINE_MS = 1000;
 
@@ -918,7 +920,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
   ): Promise<HarmonyUpdateCheckResult> => {
     assertTrustedMainFrame(frame);
     const cleanId = String(consoleId ?? '').trim();
-    const ver = encodeURIComponent(String(currentVersion ?? '2.3.1'));
+    const ver = encodeURIComponent(String(currentVersion ?? HARMONY_APP_VERSION));
     if (!deps?.tunnelClient || !cleanId) {
       throw new Error('TUNNEL_UNAVAILABLE: 请先绑定并连接控制台再检查更新');
     }
