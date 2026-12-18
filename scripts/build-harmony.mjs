@@ -206,7 +206,233 @@ function rewriteRelativeArkTsImports(jsSource, filename, repoRoot) {
   );
 }
 
+function neutralizeArkTsLiteralsAndComments(rawSource) {
+  const src = String(rawSource ?? '');
+  let out = '';
+  let i = 0;
+  let expectExpr = true;
+  const templateBraceDepthStack = [];
+
+  const updateExpectExprForChar = ch => {
+    if (/\s/.test(ch)) return;
+    if ('([{,;:?=+-*%&|^~!<>'.includes(ch)) {
+      expectExpr = true;
+    } else if (')]}'.includes(ch)) {
+      expectExpr = false;
+    }
+  };
+
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+
+    if (ch === '/' && next === '/') {
+      while (i < src.length && src[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+        if (src[i] === '\n') out += '\n';
+        i += 1;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      out += '""';
+      i += 1;
+      while (i < src.length) {
+        if (src[i] === '\\') {
+          if (src[i + 1] === '\n') out += '\n';
+          i += 2;
+          continue;
+        }
+        if (src[i] === '\n') out += '\n';
+        if (src[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      expectExpr = false;
+      continue;
+    }
+    if (ch === '`') {
+      out += '""';
+      i += 1;
+      while (i < src.length) {
+        if (src[i] === '\\') {
+          if (src[i + 1] === '\n') out += '\n';
+          i += 2;
+          continue;
+        }
+        if (src[i] === '$' && src[i + 1] === '{') {
+          out += ' + (';
+          templateBraceDepthStack.push(0);
+          expectExpr = true;
+          i += 2;
+          break;
+        }
+        if (src[i] === '\n') out += '\n';
+        if (src[i] === '`') {
+          i += 1;
+          expectExpr = false;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (templateBraceDepthStack.length > 0 && ch === '{') {
+      templateBraceDepthStack[templateBraceDepthStack.length - 1] += 1;
+      out += ch;
+      updateExpectExprForChar(ch);
+      i += 1;
+      continue;
+    }
+    if (templateBraceDepthStack.length > 0 && ch === '}') {
+      const topIdx = templateBraceDepthStack.length - 1;
+      if (templateBraceDepthStack[topIdx] > 0) {
+        templateBraceDepthStack[topIdx] -= 1;
+        out += ch;
+        updateExpectExprForChar(ch);
+        i += 1;
+        continue;
+      }
+      templateBraceDepthStack.pop();
+      out += ') + ""';
+      i += 1;
+      while (i < src.length) {
+        if (src[i] === '\\') {
+          if (src[i + 1] === '\n') out += '\n';
+          i += 2;
+          continue;
+        }
+        if (src[i] === '$' && src[i + 1] === '{') {
+          out += ' + (';
+          templateBraceDepthStack.push(0);
+          expectExpr = true;
+          i += 2;
+          break;
+        }
+        if (src[i] === '\n') out += '\n';
+        if (src[i] === '`') {
+          i += 1;
+          expectExpr = false;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && expectExpr && next !== '/' && next !== '*') {
+      out += '/rx/';
+      i += 1;
+      let inCharClass = false;
+      while (i < src.length && src[i] !== '\n') {
+        if (src[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (src[i] === '[') inCharClass = true;
+        else if (src[i] === ']' && inCharClass) inCharClass = false;
+        else if (src[i] === '/' && !inCharClass) {
+          i += 1;
+          while (i < src.length && /[gimsuy]/.test(src[i])) i += 1;
+          break;
+        }
+        i += 1;
+      }
+      expectExpr = false;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let ident = '';
+      while (i < src.length && /[A-Za-z0-9_$]/.test(src[i])) {
+        ident += src[i];
+        i += 1;
+      }
+      out += ident;
+      expectExpr = ['return', 'throw', 'case', 'typeof', 'void', 'delete', 'in', 'of', 'instanceof', 'new', 'await', 'yield'].includes(ident);
+      continue;
+    }
+
+    out += ch;
+    updateExpectExprForChar(ch);
+    i += 1;
+  }
+  return out;
+}
+
+const ARKTS_STRICT_FORBIDDEN_RULES = [
+  { id: 'arkts-no-any-unknown', pattern: /\b(?:unknown|any)\b/, reason: '禁止使用 any 或 unknown 类型' },
+  { id: 'arkts-no-spread', pattern: /\.\.\./, reason: '禁止对象/数组展开与剩余参数 (...)' },
+  { id: 'arkts-no-globalthis', pattern: /\bglobalThis\b/, reason: '禁止访问 globalThis' },
+  {
+    id: 'arkts-no-non-arkts-globals',
+    pattern: /\b(?:fetch|Response|RequestInit|RequestInfo|BodyInit|AbortController|AbortSignal|TextEncoder|TextDecoder|URL|URLSearchParams|WeakSet|WeakMap|Buffer|process|Symbol|Reflect|Proxy)\b/,
+    reason: '禁止在 Stage ArkTS 中引用非鸿蒙全局浏览器/Node 对象',
+  },
+  {
+    id: 'arkts-no-utility-types',
+    pattern: /\b(?:ReturnType|Parameters|Partial|Required|Readonly|Pick|Omit|Exclude|Extract|NonNullable|Awaited|InstanceType|ConstructorParameters)\s*</,
+    reason: '禁止使用受限 TypeScript 工具类型（ReturnType/Parameters/Partial 等）',
+  },
+  {
+    id: 'arkts-no-type-query',
+    pattern: /(?:(?::\s*|as\s+|<\s*|(?<!\|)\|(?!\|)\s*|(?<!&)&(?!&)\s*|type\s+[A-Za-z0-9_]+\s*=\s*)typeof\s+[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*\b(?!\s*(?:\?\.|\.|[!=]==?|\(|\[)))/,
+    reason: '禁止在类型位置使用 typeof 类型查询',
+  },
+  { id: 'arkts-no-as-const', pattern: /\bas\s+const\b/, reason: '禁止使用 as const 断言' },
+  { id: 'arkts-no-keyof', pattern: /\bkeyof\b/, reason: '禁止使用 keyof 操作符' },
+  { id: 'arkts-no-var', pattern: /\bvar\b/, reason: '禁止使用 var 声明' },
+  {
+    id: 'arkts-no-destruct-decls',
+    pattern: /\b(?:const|let)\s*[\[{]|\bfor\s*\(\s*(?:const|let)\s*[\[{]|\bfunction(?:\s+[A-Za-z0-9_$]+)?\s*\((?:[^(),]*,\s*)*[\[{]|\((?:[^(),]*,\s*)*[\[{][^()]*\)\s*(?::[^=]+)?=>/,
+    reason: '禁止对象或数组解构赋值/解构形参',
+  },
+  { id: 'arkts-no-ctor-signatures-types', pattern: /\bnew\s*\([^)]*\)\s*=>/, reason: '禁止在类型或接口中使用构造签名 new () => T' },
+  {
+    id: 'arkts-no-intersection-types',
+    pattern: /[A-Za-z0-9_>\]]\s*&\s*(?:[A-Z][A-Za-z0-9_]*|\{)/,
+    reason: '禁止交叉类型 A & B',
+  },
+  {
+    id: 'arkts-no-obj-literals-as-types',
+    pattern: /<\s*\{|\bas\s+\{|\)\s*:\s*\{|:\s*\{[^{}]*(?:\?:|;)|:\s*\{\s*[A-Za-z0-9_]+\s*\??:\s*(?:string|number|boolean|void|Object|object|Uint8Array|ArrayBuffer|RegExp|Array|Record|Map|Set|Promise)\b/,
+    reason: '禁止匿名内联对象字面量类型，必须声明具名 interface 或 class',
+  },
+  {
+    id: 'arkts-no-tuple-types',
+    pattern: /Array\s*<\s*\[|(?:type\s+[A-Za-z0-9_]+\s*=|\)\s*:|\b(?:const|let)\s+[A-Za-z0-9_]+\s*:)\s*\[(?:string|number|boolean|Object|object|Uint8Array|ArrayBuffer|RegExp|[A-Z][A-Za-z0-9_]*)\s*,/,
+    reason: '禁止元组类型，必须使用具名 interface',
+  },
+  {
+    id: 'arkts-no-in-delete-stdlib',
+    pattern: /(?<!\.)\bdelete\b|\bin\b|\bObject\.(?:assign|entries|fromEntries|defineProperty|getOwnPropertyDescriptor|setPrototypeOf)\b|\.(?:call|apply)\s*\(/,
+    reason: '禁止 in/delete 操作符与受限 Object/Function 动态方法',
+  },
+];
+
+export function verifyArkTsStrictSubset(rawSource, filename = 'module.ets') {
+  const sanitized = neutralizeArkTsLiteralsAndComments(rawSource);
+  for (const rule of ARKTS_STRICT_FORBIDDEN_RULES) {
+    const match = rule.pattern.exec(sanitized);
+    if (match) {
+      const prefix = sanitized.slice(0, match.index);
+      const lineNo = prefix.split('\n').length;
+      throw new Error(`ArkTS 严格模式禁止 [${rule.id}] (${filename}:${lineNo}): ${rule.reason} -> "${match[0].trim()}"`);
+    }
+  }
+  return true;
+}
+
 export function compileArkTsSource(rawSource, filename = 'module.ets', { repoRoot = DEFAULT_REPO_ROOT } = {}) {
+  if (String(filename).endsWith('.ets')) {
+    verifyArkTsStrictSubset(rawSource, filename);
+  }
   const stripped = stripTypeScriptTypes(rawSource, { mode: 'strip' });
   const hostStubbed = stubHarmonyHostImports(stripped);
   const resolvedFilename = filename.includes('/') ? filename : path.join('harmony/entry/src/main/ets', filename);
@@ -281,7 +507,8 @@ function buildIndexPageArkTs() {
     `// 顶层 Web 承载 rawfile/shell.html 并注册 window.nomotoHarmonyShell，下方 Stack 保活挂载多控制台独立分区 ArkWeb 实例。`,
     `import { webview } from '@kit.ArkWeb';`,
     `import { getActiveHarmonyStageRuntime } from '../EntryAbility';`,
-    `import { type ConsoleTabState } from '../ConsoleTabPool';`,
+    `import { isNativeArkWebController } from '../ConsoleTabPool';`,
+    `import type { ConsoleTabState } from '../ConsoleTabPool';`,
     ``,
     `@Entry`,
     `@Component`,
@@ -289,7 +516,25 @@ function buildIndexPageArkTs() {
     `  @State hotTabs: ConsoleTabState[] = [];`,
     `  @State activeConsoleId: string = '';`,
     `  @State shellHeight: number | string = '100%';`,
+    `  private fallbackWebController: webview.WebviewController = new webview.WebviewController();`,
     `  private unsubscribeState?: () => void;`,
+    ``,
+    `  private resolveShellController(): webview.WebviewController {`,
+    `    const rt = getActiveHarmonyStageRuntime();`,
+    `    if (!rt) return this.fallbackWebController;`,
+    `    const ctrl = rt.getShellWebController();`,
+    `    if (isNativeArkWebController(ctrl)) {`,
+    `      return ctrl as webview.WebviewController;`,
+    `    }`,
+    `    return this.fallbackWebController;`,
+    `  }`,
+    ``,
+    `  private resolveTabController(tab: ConsoleTabState): webview.WebviewController {`,
+    `    if (tab.controller && isNativeArkWebController(tab.controller)) {`,
+    `      return tab.controller as webview.WebviewController;`,
+    `    }`,
+    `    return this.fallbackWebController;`,
+    `  }`,
     ``,
     `  private syncFromRuntime(): void {`,
     `    const rt = getActiveHarmonyStageRuntime();`,
@@ -310,21 +555,24 @@ function buildIndexPageArkTs() {
     `  }`,
     ``,
     `  aboutToDisappear(): void {`,
-    `    this.unsubscribeState?.();`,
-    `    this.unsubscribeState = undefined;`,
+    `    if (this.unsubscribeState) {`,
+    `      this.unsubscribeState();`,
+    `      this.unsubscribeState = undefined;`,
+    `    }`,
     `  }`,
     ``,
     `  build() {`,
     `    Column() {`,
     `      Web({`,
     `        src: $rawfile('shell.html'),`,
-    `        controller: (getActiveHarmonyStageRuntime()?.getShellWebController() as webview.WebviewController),`,
+    `        controller: this.resolveShellController(),`,
     `      })`,
     `        .javaScriptAccess(true)`,
     `        .domStorageAccess(true)`,
     `        .fileAccess(false)`,
     `        .onControllerAttached(() => {`,
-    `          getActiveHarmonyStageRuntime()?.attachShellWebController();`,
+    `          const rt = getActiveHarmonyStageRuntime();`,
+    `          if (rt) rt.attachShellWebController();`,
     `        })`,
     `        .width('100%')`,
     `        .height(this.shellHeight)`,
@@ -335,13 +583,14 @@ function buildIndexPageArkTs() {
     `          (tab: ConsoleTabState) => {`,
     `            Web({`,
     `              src: tab.consoleUrl,`,
-    `              controller: (tab.controller as webview.WebviewController),`,
+    `              controller: this.resolveTabController(tab),`,
     `            })`,
     `              .javaScriptAccess(true)`,
     `              .domStorageAccess(true)`,
     `              .fileAccess(false)`,
     `              .onControllerAttached(() => {`,
-    `                getActiveHarmonyStageRuntime()?.attachConsoleWebController(tab.consoleId, tab.controller);`,
+    `                const rt = getActiveHarmonyStageRuntime();`,
+    `                if (rt) rt.attachConsoleWebController(tab.consoleId, tab.controller);`,
     `              })`,
     `              .visibility(tab.consoleId === this.activeConsoleId ? Visibility.Visible : Visibility.None)`,
     `              .width('100%')`,
@@ -507,6 +756,7 @@ function verifyStagedResources(stageDir, appJson, moduleJson) {
         if (!pageSrc.includes('@Entry') || !pageSrc.includes('@Component') || !pageSrc.includes('Web(')) {
           throw new Error(`${pageRoute}.ets 未挂载 ArkWeb 组件`);
         }
+        verifyArkTsStrictSubset(pageSrc, `entry/src/main/ets/${pageRoute}.ets`);
       }
     }
   }

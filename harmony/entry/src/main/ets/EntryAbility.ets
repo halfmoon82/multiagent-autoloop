@@ -2,26 +2,73 @@
 // 1) 监听 windowSizeChange 与 foldStatusChange 按 600vp 同步 outer/inner 折叠态；
 // 2) 组装 HarmonyTunnelClient、ConsoleTabPool、NativeCapabilitiesBridge 与每控制台独立存储分区的 NomotoSchemeHandler；
 // 3) 加载有效 ArkUI 页面路由 pages/Index，并向顶层壳 WebviewController 注册 window.nomotoHarmonyShell。
-import { UIAbility, type Want, type AbilityConstant } from '@kit.AbilityKit';
-import { display, type window } from '@kit.ArkUI';
-import { webview } from '@kit.ArkWeb';
-import { createConsoleTabPool, storagePartitionForConsole, type ConsoleTabState } from './ConsoleTabPool';
-import { createHarmonyTunnelClient } from './HarmonyTunnelClient';
+import { UIAbility } from '@kit.AbilityKit';
+import type { AbilityConstant, Want, common } from '@kit.AbilityKit';
+import { display } from '@kit.ArkUI';
+import type { window } from '@kit.ArkUI';
+import type { webview } from '@kit.ArkWeb';
 import {
-  createNativeCapabilitiesBridge,
-  TRUSTED_CONSOLE_ORIGIN,
-  type AssetApiLike,
-  type DetectBarcodeApiLike,
-  type PickerApiLike,
-  type PushApiLike,
-  type ScanBarcodeApiLike,
-  type UserAuthApiLike,
+  createConsoleTabPool,
+  isNativeArkWebController,
+  storagePartitionForConsole,
+  tryCreateNativeArkWebController,
+} from './ConsoleTabPool';
+import type {
+  ConsoleTabPool,
+  ConsoleTabPoolOptions,
+  ConsoleTabState,
+  OpenTabInput,
+  TabSnapshotPatch,
+  TaggedWebController,
+  WebControllerLike,
+} from './ConsoleTabPool';
+import { createHarmonyTunnelClient, decodeHarmonyUtf8 } from './HarmonyTunnelClient';
+import type {
+  BindWithCodeInput,
+  HarmonyFetchFn,
+  HarmonyFetchInit,
+  HarmonyTunnelClient,
+  HarmonyTunnelClientOptions,
+  PairExchangeRequest,
+  PairExchangeResult,
+  PeerRouteState,
+  RegisterPeerInput,
+  RouteChangeEvent,
+  WifiDiscoveredConsole,
+  WifiPairInput,
+} from './HarmonyTunnelClient';
+import { createNativeCapabilitiesBridge, TRUSTED_CONSOLE_ORIGIN } from './NativeCapabilities';
+import type {
+  AbilityContextInfoLike,
+  AssetApiLike,
+  BiometricAuthResult,
+  BridgeFrameContext,
+  DetectBarcodeApiLike,
+  DevicePreferencesState,
+  DevicePreferencesUpdateResult,
+  HarmonyUpdateCheckResult,
+  NativeBridgeInvokeParams,
+  NativeCapabilitiesBridge,
+  NativeCapabilitiesDeps,
+  PersistedConsoleMeta,
+  PickerApiLike,
+  PushApiLike,
+  QrDecodeResult,
+  RevokeCredentialResult,
+  ScanBarcodeApiLike,
+  UserAuthApiLike,
 } from './NativeCapabilities';
 import {
   createNomotoSchemeHandler,
   ensureNomotoCustomSchemeRegistered,
   registerArkWebSchemeHandler,
-  type ArkWebviewApiLike,
+} from './NomotoSchemeHandler';
+import type {
+  ArkWebviewApiLike,
+  ForwardApiInit,
+  ForwardApiResponse,
+  NomotoSchemeHandlerDeps,
+  RegisterSchemeOptions,
 } from './NomotoSchemeHandler';
 
 export const FOLD_BREAKPOINT_VP = 600;
@@ -60,45 +107,136 @@ export interface BindConsoleWantRoute {
   bindUri: string;
 }
 
-export type ParsedWantRoute = OpenConsoleWantRoute | BindConsoleWantRoute | null;
+export type ActiveWantRoute = OpenConsoleWantRoute | BindConsoleWantRoute;
+export type ParsedWantRoute = ActiveWantRoute | null;
 
-export interface AbilityContextLike {
-  resourceManager?: {
-    getRawFileContentSync?: (relPath: string) => Uint8Array;
-  };
+export interface OpenWantInput {
+  action?: string;
+  uri?: string;
+  parameters?: Record<string, Object>;
 }
 
 export interface HarmonyStageRuntimeOptions {
-  getContext?: () => AbilityContextLike | undefined;
-  webviewApi?: ArkWebviewApiLike & { WebviewController?: new () => unknown };
+  readRawFileBytes?: (rawPath: string) => Uint8Array | null;
+  abilityContext?: common.UIAbilityContext;
+  contextInfo?: AbilityContextInfoLike;
+  webviewApi?: ArkWebviewApiLike;
   assetApi?: AssetApiLike;
   userAuthApi?: UserAuthApiLike;
   pushApi?: PushApiLike;
   scanBarcodeApi?: ScanBarcodeApiLike;
   detectBarcodeApi?: DetectBarcodeApiLike;
   pickerApi?: PickerApiLike;
-  fetchImpl?: typeof fetch;
+  fetchImpl?: HarmonyFetchFn;
   readStaticAsset?: (relativePath: string) => string | null;
-  biometricVerify?: () => Promise<{ ok: boolean; method: 'FACE' | 'FINGERPRINT'; error?: string }>;
+  biometricVerify?: () => Promise<BiometricAuthResult>;
   scanBarcodeImpl?: () => Promise<string[]>;
   pickQrImpl?: () => Promise<string[]>;
-  pairExchangeImpl?: (req: {
-    host: string;
-    tcpPort: number;
-    pairCode: string;
-    deviceName: string;
-    platform: string;
-  }) => Promise<{
-    consoleId?: string;
-    peerId?: string;
-    lanOrigin?: string;
-    vpnRoute?: string;
-    vpnTicket?: string;
-    hostPubKeyFp?: string;
-    consoleName?: string;
-    deviceToken: string;
-  }>;
+  pairExchangeImpl?: (req: PairExchangeRequest) => Promise<PairExchangeResult>;
   maxHotInstances?: number;
+}
+
+export interface ShellOverlayResult {
+  ok: boolean;
+  shellOverlayExpanded: boolean;
+}
+
+export interface ShellTabSummary {
+  consoleId: string;
+  title: string;
+  origin: string;
+  partition: string;
+  consoleUrl: string;
+  hot: boolean;
+  offline: boolean;
+  offlineReason: string;
+  routeState: PeerRouteState;
+}
+
+export interface ShellStateSnapshot {
+  foldMode: FoldMode;
+  unlocked: boolean;
+  activeConsoleId: string | null;
+  pendingBindUri: string;
+  shellOverlayExpanded: boolean;
+  shellHeight: number | string;
+  tabs: ShellTabSummary[];
+}
+
+export interface ShellBindInput {
+  bindCode: string;
+  deviceName?: string;
+  consoleName?: string;
+  fallbackOrigin?: string;
+}
+
+export interface ShellBindResult {
+  ok: boolean;
+  consoleId: string;
+  title: string;
+  partition: string;
+  routeState: PeerRouteState;
+}
+
+export interface ShellWifiPairResult {
+  ok: boolean;
+  consoleId: string;
+  partition: string;
+  routeState: PeerRouteState;
+}
+
+export interface ShellRetryResult {
+  ok: boolean;
+  status: number;
+}
+
+export interface ListDownloadsOptions {
+  includeFiles?: boolean;
+}
+
+export interface ArtifactDownloadEntry {
+  name?: string;
+  path?: string;
+  kind?: string;
+  size?: number;
+}
+
+export interface ConsoleDownloadsResult {
+  files?: ArtifactDownloadEntry[];
+  artifacts?: ArtifactDownloadEntry[];
+}
+
+export interface HarmonyShellBridge {
+  getActiveConsoleId: () => string;
+  setShellOverlayExpanded: (expanded: boolean) => ShellOverlayResult;
+  getShellState: () => ShellStateSnapshot;
+  authenticateBiometric: () => Promise<BiometricAuthResult>;
+  bindConsole: (input: ShellBindInput) => Promise<ShellBindResult>;
+  discoverWifiConsoles: () => Promise<WifiDiscoveredConsole>;
+  pairWifiSixDigit: (input: WifiPairInput) => Promise<ShellWifiPairResult>;
+  scanQrCode: () => Promise<QrDecodeResult>;
+  pickQrFromGallery: () => Promise<QrDecodeResult>;
+  switchTab: (consoleId: string) => ConsoleTabState;
+  retryTab: (consoleId: string) => Promise<ShellRetryResult>;
+  revokeConsole: (consoleId: string) => Promise<RevokeCredentialResult>;
+  listDownloads: (consoleId: string, opts?: ListDownloadsOptions) => Promise<ConsoleDownloadsResult>;
+  checkHarmonyUpdate: (consoleId: string, currentVersion?: string) => Promise<HarmonyUpdateCheckResult>;
+  getDevicePreferences: () => Promise<DevicePreferencesState>;
+  setDevicePreferences: (prefs: NativeBridgeInvokeParams) => Promise<DevicePreferencesUpdateResult>;
+}
+
+export interface HarmonyStageRuntime {
+  getShellWebController: () => WebControllerLike;
+  getShellBridge: () => HarmonyShellBridge;
+  getTabPool: () => ConsoleTabPool;
+  getTunnelClient: () => HarmonyTunnelClient;
+  getNativeBridge: () => NativeCapabilitiesBridge;
+  getShellBarHeightVp: () => number | string;
+  attachConsoleWebController: (consoleId: string, controller: WebControllerLike | null) => void;
+  subscribeState: (listener: () => void) => () => void;
+  attachShellWebController: (controller?: WebControllerLike) => void;
+  syncFoldMode: (mode: FoldMode) => FoldMode;
+  handleWantRoute: (route: ActiveWantRoute) => void;
 }
 
 export function computeFoldMode(widthVp: number): FoldMode {
@@ -110,82 +248,104 @@ export function pxToVp(widthPx: number, densityPixels: number): number {
   return Number(widthPx) / density;
 }
 
-export function parseOpenWant(want: Record<string, unknown> | null | undefined): ParsedWantRoute {
+function readWantParamString(params: Record<string, Object> | undefined, key: string, fallback: string): string {
+  if (!params) return fallback;
+  const val: Object | undefined = params[key];
+  if (val === undefined || val === null) return fallback;
+  return String(val);
+}
+
+export function parseOpenWant(want: OpenWantInput | null | undefined): ParsedWantRoute {
   if (!want || typeof want !== 'object') return null;
   if (want.action === 'autoloop.intent.OPEN') {
-    const rawParams = want.parameters && typeof want.parameters === 'object'
-      ? (want.parameters as Record<string, unknown>)
-      : {};
-    return {
+    const rawParams = want.parameters;
+    const openRoute: OpenConsoleWantRoute = {
       kind: 'open',
-      consoleId: String(rawParams.consoleId ?? ''),
-      consoleOrigin: String(rawParams.consoleOrigin ?? ''),
-      route: String(rawParams.route ?? '#overview'),
-      tag: String(rawParams.tag ?? ''),
+      consoleId: readWantParamString(rawParams, 'consoleId', ''),
+      consoleOrigin: readWantParamString(rawParams, 'consoleOrigin', ''),
+      route: readWantParamString(rawParams, 'route', '#overview'),
+      tag: readWantParamString(rawParams, 'tag', ''),
     };
+    return openRoute;
   }
   const uri = typeof want.uri === 'string' ? want.uri.trim() : '';
   if (uri.startsWith('autoloop://bind')) {
-    return { kind: 'bind', bindUri: uri };
+    const bindRoute: BindConsoleWantRoute = { kind: 'bind', bindUri: uri };
+    return bindRoute;
   }
   return null;
 }
 
-function supportsSchemeBinding(ctrl: unknown): boolean {
+function supportsSchemeBinding(ctrl: WebControllerLike | null | undefined): boolean {
   if (!ctrl || typeof ctrl !== 'object') return false;
-  const rec = ctrl as Record<string, unknown>;
-  return typeof rec.setWebSchemeHandler === 'function' || typeof rec.onInterceptRequest === 'function';
+  if (isNativeArkWebController(ctrl)) return true;
+  const tagged = ctrl as TaggedWebController;
+  return typeof tagged.setWebSchemeHandler === 'function' || typeof tagged.onInterceptRequest === 'function';
 }
 
-export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions) {
-  const mainFrame = { isMainFrame: true, origin: TRUSTED_CONSOLE_ORIGIN };
-  const resolvedWebviewApi = (options?.webviewApi ?? (webview as unknown as ArkWebviewApiLike & { WebviewController?: new () => unknown }));
-  ensureNomotoCustomSchemeRegistered(resolvedWebviewApi);
+function executeControllerJs(ctrl: WebControllerLike | null | undefined, script: string): void {
+  if (!ctrl || typeof ctrl !== 'object') return;
+  if (isNativeArkWebController(ctrl)) {
+    const nativeCtrl = ctrl as webview.WebviewController;
+    void nativeCtrl.runJavaScript(script);
+    return;
+  }
+  const tagged = ctrl as TaggedWebController;
+  if (typeof tagged.runJavaScript === 'function') {
+    void tagged.runJavaScript(script);
+  }
+}
 
-  const createRawWebController = (): unknown => {
-    const Ctor = resolvedWebviewApi?.WebviewController;
-    if (typeof Ctor === 'function') {
-      try {
-        return new (Ctor as unknown as new () => unknown)();
-      } catch {
-        return { kind: 'arkweb' };
-      }
+export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions): HarmonyStageRuntime {
+  const mainFrame: BridgeFrameContext = { isMainFrame: true, origin: TRUSTED_CONSOLE_ORIGIN };
+  const injectedWebviewApi = options?.webviewApi;
+  ensureNomotoCustomSchemeRegistered(injectedWebviewApi);
+
+  const createRawWebController = (): WebControllerLike => {
+    if (injectedWebviewApi && typeof injectedWebviewApi.createWebController === 'function') {
+      return injectedWebviewApi.createWebController();
     }
-    return { kind: 'arkweb' };
+    return tryCreateNativeArkWebController();
   };
 
   let pendingBindUri = '';
   let shellOverlayExpanded = false;
   let catalogHydrated = false;
   const stateListeners = new Set<() => void>();
-  const shellWebController = createRawWebController();
+  const shellWebController: WebControllerLike = createRawWebController();
 
   function emitStateChange(): void {
-    for (const fn of stateListeners) {
+    stateListeners.forEach((fn: () => void) => {
       try { fn(); } catch { /* ignore listener error */ }
-    }
+    });
   }
 
   // 先声明引用槽以便 tunnelClient / tabPool / nativeBridge 双向联动
-  let tabPoolRef: ReturnType<typeof createConsoleTabPool> | null = null;
+  let tabPoolRef: ConsoleTabPool | null = null;
 
-  const tunnelClient = createHarmonyTunnelClient({
+  const tunnelOpts: HarmonyTunnelClientOptions = {
     fetchImpl: options?.fetchImpl,
     pairExchangeImpl: options?.pairExchangeImpl,
-    onRouteChange: ({ consoleId, state }) => {
-      if (state === 'offline') tabPoolRef?.setTabOffline(consoleId, '目标电脑控制台当前离线');
-      else tabPoolRef?.clearTabOffline(consoleId);
+    onRouteChange: (ev: RouteChangeEvent): void => {
+      if (tabPoolRef) {
+        if (ev.state === 'offline') tabPoolRef.setTabOffline(ev.consoleId, '目标电脑控制台当前离线');
+        else tabPoolRef.clearTabOffline(ev.consoleId);
+      }
       emitStateChange();
     },
-    onRevoked: consoleId => {
-      tabPoolRef?.revokeTab(consoleId);
+    onRevoked: (consoleId: string): void => {
+      if (tabPoolRef) {
+        tabPoolRef.revokeTab(consoleId);
+      }
       emitStateChange();
     },
-  });
+  };
+  const tunnelClient = createHarmonyTunnelClient(tunnelOpts);
 
-  const nativeBridge = createNativeCapabilitiesBridge({
-    context: options?.getContext?.(),
-    tunnelClient,
+  const nativeDeps: NativeCapabilitiesDeps = {
+    context: options?.contextInfo,
+    abilityContext: options?.abilityContext,
+    tunnelClient: tunnelClient,
     userAuthApi: options?.userAuthApi,
     assetApi: options?.assetApi,
     pushApi: options?.pushApi,
@@ -195,80 +355,77 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions) 
     biometricVerify: options?.biometricVerify,
     scanBarcodeImpl: options?.scanBarcodeImpl,
     pickQrImpl: options?.pickQrImpl,
-  });
+  };
+  const nativeBridge = createNativeCapabilitiesBridge(nativeDeps);
 
   function readBundledConsoleAsset(relativePath: string): string | null {
     if (options?.readStaticAsset) return options.readStaticAsset(relativePath);
-    const mgr = options?.getContext?.()?.resourceManager;
-    if (typeof mgr?.getRawFileContentSync !== 'function') return null;
-    try {
-      const bytes = mgr.getRawFileContentSync(`console/${relativePath}`);
-      return new TextDecoder('utf-8').decode(bytes);
-    } catch {
-      return null;
-    }
+    if (!options?.readRawFileBytes) return null;
+    const bytes = options.readRawFileBytes(`console/${relativePath}`);
+    if (!bytes) return null;
+    return decodeHarmonyUtf8(bytes);
   }
 
-  function attachConsoleWebController(consoleId: string, controller: unknown): void {
+  function attachConsoleWebController(consoleId: string, controller: WebControllerLike | null): void {
+    if (!controller) return;
     const partition = storagePartitionForConsole(consoleId);
-    if (controller && typeof controller === 'object') {
-      (controller as Record<string, unknown>).__nomotoPartition = partition;
-      (controller as Record<string, unknown>).__nomotoConsoleId = consoleId;
+    if (!isNativeArkWebController(controller)) {
+      const tagged = controller as TaggedWebController;
+      tagged.__nomotoPartition = partition;
+      tagged.__nomotoConsoleId = consoleId;
     }
     if (!supportsSchemeBinding(controller)) return;
-    const handler = createNomotoSchemeHandler({
-      consoleId,
+
+    const schemeDeps: NomotoSchemeHandlerDeps = {
+      consoleId: consoleId,
       storagePartition: partition,
-      getFoldMode: () => tabPool.getFoldMode(),
-      canAccess: () => nativeBridge.canAccess(),
-      getDeviceToken: id => nativeBridge.getCachedDeviceToken(id),
+      getFoldMode: (): FoldMode => tabPool.getFoldMode(),
+      canAccess: (): boolean => nativeBridge.canAccess(),
+      getDeviceToken: (id: string): string | null => nativeBridge.getCachedDeviceToken(id),
       readStaticAsset: readBundledConsoleAsset,
-      forwardApi: async (targetPathWithQuery, init) => {
-        const res = await tunnelClient.fetchForConsole(consoleId, targetPathWithQuery, {
+      forwardApi: async (targetPathWithQuery: string, init: ForwardApiInit): Promise<ForwardApiResponse> => {
+        const fetchInit: HarmonyFetchInit = {
           method: init.method,
           headers: init.headers,
-          body: (init.body ?? undefined) as BodyInit | undefined,
-        });
+          body: init.body ?? null,
+        };
+        const res = await tunnelClient.fetchForConsole(consoleId, targetPathWithQuery, fetchInit);
         const respHeaders: Record<string, string> = {};
-        res.headers.forEach((v, k) => {
-          respHeaders[k] = v;
-        });
-        return {
+        if (res.headers && typeof res.headers.forEach === 'function') {
+          res.headers.forEach((v: string, k: string) => {
+            respHeaders[k] = v;
+          });
+        }
+        const fwdRes: ForwardApiResponse = {
           status: res.status,
           headers: respHeaders,
           body: await res.text(),
         };
+        return fwdRes;
       },
-    });
-    registerArkWebSchemeHandler(controller, handler, {
-      partition,
-      webviewApi: resolvedWebviewApi,
-    });
+    };
+    const handler = createNomotoSchemeHandler(schemeDeps);
+    const regOpts: RegisterSchemeOptions = {
+      partition: partition,
+      webviewApi: injectedWebviewApi,
+    };
+    registerArkWebSchemeHandler(controller, handler, regOpts);
   }
 
-  const tabPool = createConsoleTabPool({
+  const poolOpts: ConsoleTabPoolOptions = {
     maxHotInstances: options?.maxHotInstances,
-    createWebController: () => createRawWebController(),
-    onAttachController: (consoleId, _partition, ctrl) => {
+    createWebController: (_cid: string, _part: string): WebControllerLike => createRawWebController(),
+    onAttachController: (consoleId: string, _partition: string, ctrl: WebControllerLike): void => {
       attachConsoleWebController(consoleId, ctrl);
     },
-  });
+  };
+  const tabPool = createConsoleTabPool(poolOpts);
   tabPoolRef = tabPool;
 
-  interface PersistedConsoleMeta {
-    consoleId: string;
-    title: string;
-    peerId: string;
-    origin: string;
-    lanOrigin: string;
-    vpnRoute: string;
-    hostPubKeyFp: string;
-  }
-
   async function persistConsoleCatalog(): Promise<void> {
-    const items: PersistedConsoleMeta[] = tabPool.listTabs().map((t: ConsoleTabState) => {
+    const items: PersistedConsoleMeta[] = tabPool.listTabs().map((t: ConsoleTabState): PersistedConsoleMeta => {
       const peer = tunnelClient.getPeer(t.consoleId);
-      return {
+      const item: PersistedConsoleMeta = {
         consoleId: t.consoleId,
         title: t.title,
         peerId: peer?.peerId ?? '',
@@ -277,9 +434,10 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions) 
         vpnRoute: peer?.vpnRoute ?? '',
         hostPubKeyFp: peer?.hostPubKeyFp ?? '',
       };
+      return item;
     });
     try {
-      await nativeBridge.invoke(mainFrame, 'storeConsoleCatalog', { consoles: items });
+      await nativeBridge.storeConsoleCatalog(mainFrame, items);
     } catch {
       // 未挂载硬件 AssetStore 时忽略目录落盘
     }
@@ -289,14 +447,15 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions) 
     if (catalogHydrated || !nativeBridge.canAccess()) return;
     catalogHydrated = true;
     try {
-      const rawList = (await nativeBridge.invoke(mainFrame, 'readConsoleCatalog')) as PersistedConsoleMeta[];
+      const rawList = await nativeBridge.readConsoleCatalog(mainFrame);
       if (!Array.isArray(rawList)) return;
-      for (const item of rawList) {
+      for (let i = 0; i < rawList.length; i += 1) {
+        const item = rawList[i];
         const cid = String(item?.consoleId ?? '').trim();
         if (!cid) continue;
         const token = await nativeBridge.hydrateConsoleCredential(cid);
         if (!token) continue;
-        tunnelClient.registerPeer({
+        const peerMeta: RegisterPeerInput = {
           consoleId: cid,
           peerId: String(item.peerId ?? ''),
           origin: String(item.origin ?? ''),
@@ -304,12 +463,14 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions) 
           vpnRoute: String(item.vpnRoute ?? ''),
           hostPubKeyFp: String(item.hostPubKeyFp ?? ''),
           deviceToken: token,
-        });
-        tabPool.openOrActivateTab({
+        };
+        tunnelClient.registerPeer(peerMeta);
+        const tabInput: OpenTabInput = {
           consoleId: cid,
           title: String(item.title || cid),
           origin: String(item.origin ?? ''),
-        });
+        };
+        tabPool.openOrActivateTab(tabInput);
       }
       emitStateChange();
     } catch {
@@ -326,29 +487,28 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions) 
     return activeTab.offline ? 82 : 44;
   }
 
-  const shellBridge = {
-    getActiveConsoleId(): string {
-      return tabPool.getActiveConsoleId() ?? '';
-    },
+  function notifyShellJs(code: string): void {
+    executeControllerJs(shellWebController, code);
+  }
 
-    setShellOverlayExpanded(expanded: boolean) {
+  const shellBridge: HarmonyShellBridge = {
+    getActiveConsoleId: (): string => tabPool.getActiveConsoleId() ?? '',
+
+    setShellOverlayExpanded: (expanded: boolean): ShellOverlayResult => {
       const next = Boolean(expanded);
       if (shellOverlayExpanded !== next) {
         shellOverlayExpanded = next;
         emitStateChange();
       }
-      return { ok: true, shellOverlayExpanded };
+      const res: ShellOverlayResult = { ok: true, shellOverlayExpanded: shellOverlayExpanded };
+      return res;
     },
 
-    getShellState() {
-      return {
-        foldMode: tabPool.getFoldMode(),
-        unlocked: nativeBridge.canAccess(),
-        activeConsoleId: tabPool.getActiveConsoleId(),
-        pendingBindUri,
-        shellOverlayExpanded,
-        shellHeight: getShellBarHeightVp(),
-        tabs: tabPool.listTabs().map((t: ConsoleTabState) => ({
+    getShellState: (): ShellStateSnapshot => {
+      const summaries: ShellTabSummary[] = tabPool.listTabs().map((t: ConsoleTabState): ShellTabSummary => {
+        const peer = tunnelClient.getPeer(t.consoleId);
+        const routeState: PeerRouteState = peer ? peer.routeState : 'offline';
+        const row: ShellTabSummary = {
           consoleId: t.consoleId,
           title: t.title,
           origin: t.origin,
@@ -357,233 +517,276 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions) 
           hot: t.hot,
           offline: t.offline,
           offlineReason: t.offlineReason,
-          routeState: tunnelClient.getPeer(t.consoleId)?.routeState ?? 'offline',
-        })),
+          routeState: routeState,
+        };
+        return row;
+      });
+      const snap: ShellStateSnapshot = {
+        foldMode: tabPool.getFoldMode(),
+        unlocked: nativeBridge.canAccess(),
+        activeConsoleId: tabPool.getActiveConsoleId(),
+        pendingBindUri: pendingBindUri,
+        shellOverlayExpanded: shellOverlayExpanded,
+        shellHeight: getShellBarHeightVp(),
+        tabs: summaries,
       };
+      return snap;
     },
 
-    async authenticateBiometric() {
-      const res = (await nativeBridge.invoke(mainFrame, 'authenticateBiometric')) as { ok: boolean; method?: string; error?: string };
-      if (res?.ok) {
+    authenticateBiometric: async (): Promise<BiometricAuthResult> => {
+      const res = await nativeBridge.authenticateBiometric(mainFrame);
+      if (res.ok) {
         await restorePersistedConsoles();
       }
       emitStateChange();
       return res;
     },
 
-    async bindConsole(input: { bindCode: string; deviceName?: string; consoleName?: string; fallbackOrigin?: string }) {
-      const bound = await tunnelClient.bindWithCode({
+    bindConsole: async (input: ShellBindInput): Promise<ShellBindResult> => {
+      const bindInput: BindWithCodeInput = {
         bindCode: String(input?.bindCode ?? ''),
         deviceName: input?.deviceName,
         consoleName: input?.consoleName,
         fallbackOrigin: input?.fallbackOrigin,
-      });
-      await nativeBridge.invoke(mainFrame, 'storeConsoleCredential', {
-        consoleId: bound.consoleId,
-        deviceToken: bound.deviceToken,
-      });
-      const tab = tabPool.openOrActivateTab({
+      };
+      const bound = await tunnelClient.bindWithCode(bindInput);
+      await nativeBridge.storeConsoleCredential(mainFrame, bound.consoleId, bound.deviceToken);
+      const openInput: OpenTabInput = {
         consoleId: bound.consoleId,
         title: bound.title,
         origin: bound.peer.origin,
-      });
+      };
+      const tab = tabPool.openOrActivateTab(openInput);
       pendingBindUri = '';
       shellOverlayExpanded = false;
       await persistConsoleCatalog();
       emitStateChange();
       try {
-        await nativeBridge.invoke(mainFrame, 'registerPushToken', { consoleId: bound.consoleId });
+        await nativeBridge.registerPushToken(mainFrame, bound.consoleId);
       } catch {
         // 未签发系统 PushKit 令牌时不阻断绑定主流程
       }
-      return {
+      const out: ShellBindResult = {
         ok: true,
         consoleId: bound.consoleId,
         title: bound.title,
         partition: tab.partition,
         routeState: bound.peer.routeState,
       };
+      return out;
     },
 
-    async discoverWifiConsoles() {
-      return tunnelClient.discoverLanConsole();
-    },
+    discoverWifiConsoles: async (): Promise<WifiDiscoveredConsole> => tunnelClient.discoverLanConsole(),
 
-    async pairWifiSixDigit(input: { pairCode: string; deviceName?: string; host?: string; tcpPort?: number }) {
-      const paired = (await nativeBridge.invoke(mainFrame, 'pairWifiSixDigit', {
-        pairCode: input?.pairCode,
+    pairWifiSixDigit: async (input: WifiPairInput): Promise<ShellWifiPairResult> => {
+      const pairReq: WifiPairInput = {
+        pairCode: input?.pairCode ?? '',
         deviceName: input?.deviceName,
         host: input?.host,
         tcpPort: input?.tcpPort,
-      })) as { consoleId: string; origin: string; deviceToken: string; routeState: string };
-      await nativeBridge.invoke(mainFrame, 'storeConsoleCredential', {
-        consoleId: paired.consoleId,
-        deviceToken: paired.deviceToken,
-      });
-      const tab = tabPool.openOrActivateTab({
+      };
+      const paired = await nativeBridge.pairWifiSixDigit(mainFrame, pairReq);
+      await nativeBridge.storeConsoleCredential(mainFrame, paired.consoleId, paired.deviceToken);
+      const openInput: OpenTabInput = {
         consoleId: paired.consoleId,
         title: paired.consoleId,
         origin: paired.origin,
-      });
+      };
+      const tab = tabPool.openOrActivateTab(openInput);
       shellOverlayExpanded = false;
       await persistConsoleCatalog();
       emitStateChange();
-      return {
+      const out: ShellWifiPairResult = {
         ok: true,
         consoleId: paired.consoleId,
         partition: tab.partition,
         routeState: paired.routeState,
       };
+      return out;
     },
 
-    async scanQrCode() {
-      return nativeBridge.invoke(mainFrame, 'scanQrCode');
-    },
+    scanQrCode: async (): Promise<QrDecodeResult> => nativeBridge.scanQrCode(mainFrame),
 
-    async pickQrFromGallery() {
-      return nativeBridge.invoke(mainFrame, 'pickQrFromGallery');
-    },
+    pickQrFromGallery: async (): Promise<QrDecodeResult> => nativeBridge.pickQrFromGallery(mainFrame),
 
-    switchTab(consoleId: string) {
+    switchTab: (consoleId: string): ConsoleTabState => {
       shellOverlayExpanded = false;
-      const tab = tabPool.openOrActivateTab({ consoleId });
+      const openInput: OpenTabInput = { consoleId: consoleId };
+      const tab = tabPool.openOrActivateTab(openInput);
       emitStateChange();
       return tab;
     },
 
-    async retryTab(consoleId: string) {
+    retryTab: async (consoleId: string): Promise<ShellRetryResult> => {
       const res = await tunnelClient.fetchForConsole(consoleId, '/api/mobile/api/state');
       if (res.ok) tabPool.clearTabOffline(consoleId);
       else tabPool.setTabOffline(consoleId, '目标电脑控制台当前离线');
       emitStateChange();
-      return { ok: res.ok, status: res.status };
+      const out: ShellRetryResult = { ok: res.ok, status: res.status };
+      return out;
     },
 
-    async revokeConsole(consoleId: string) {
-      const res = await nativeBridge.invoke(mainFrame, 'revokeConsoleCredential', { consoleId });
+    revokeConsole: async (consoleId: string): Promise<RevokeCredentialResult> => {
+      const res = await nativeBridge.revokeConsoleCredential(mainFrame, consoleId);
       tabPool.revokeTab(consoleId);
       await persistConsoleCatalog();
       emitStateChange();
       return res;
     },
 
-    async listDownloads(consoleId: string, opts?: { includeFiles?: boolean }) {
+    listDownloads: async (consoleId: string, opts?: ListDownloadsOptions): Promise<ConsoleDownloadsResult> => {
       const query = opts?.includeFiles !== false ? '?includeFiles=1' : '';
       const res = await tunnelClient.fetchForConsole(consoleId, `/api/mobile/artifacts${query}`);
-      return res.json();
+      const raw = await res.text();
+      return JSON.parse(raw) as ConsoleDownloadsResult;
     },
 
-    async checkHarmonyUpdate(consoleId: string, currentVersion?: string) {
-      return nativeBridge.invoke(mainFrame, 'checkHarmonyUpdate', {
-        consoleId,
-        currentVersion: currentVersion ?? '2.3.1',
-      });
+    checkHarmonyUpdate: async (consoleId: string, currentVersion?: string): Promise<HarmonyUpdateCheckResult> => {
+      return nativeBridge.checkHarmonyUpdate(mainFrame, consoleId, currentVersion ?? '2.3.1');
     },
 
-    async getDevicePreferences() {
-      return nativeBridge.invoke(mainFrame, 'getDevicePreferences');
-    },
+    getDevicePreferences: async (): Promise<DevicePreferencesState> => nativeBridge.getDevicePreferences(mainFrame),
 
-    async setDevicePreferences(prefs: Record<string, unknown>) {
-      return nativeBridge.invoke(mainFrame, 'setDevicePreferences', prefs);
+    setDevicePreferences: async (prefs: NativeBridgeInvokeParams): Promise<DevicePreferencesUpdateResult> => {
+      return nativeBridge.setDevicePreferences(mainFrame, prefs);
     },
   };
 
-  function notifyShellJs(code: string): void {
-    const rec = shellWebController as Record<string, unknown>;
-    if (typeof rec?.runJavaScript === 'function') {
-      void (rec.runJavaScript as (js: string) => unknown)(code);
+  function subscribeState(listener: () => void): () => void {
+    stateListeners.add(listener);
+    return (): void => {
+      stateListeners.delete(listener);
+    };
+  }
+
+  function attachShellWebController(controller?: WebControllerLike): void {
+    const targetCtrl: WebControllerLike = controller ?? shellWebController;
+    ensureNomotoCustomSchemeRegistered(injectedWebviewApi);
+    if (!targetCtrl || typeof targetCtrl !== 'object') return;
+    if (isNativeArkWebController(targetCtrl)) {
+      const nativeCtrl = targetCtrl as webview.WebviewController;
+      nativeCtrl.registerJavaScriptProxy(shellBridge, 'nomotoHarmonyShell', SHELL_PROXY_METHODS);
+      return;
+    }
+    const tagged = targetCtrl as TaggedWebController;
+    if (typeof tagged.registerJavaScriptProxy === 'function') {
+      tagged.registerJavaScriptProxy(shellBridge, 'nomotoHarmonyShell', SHELL_PROXY_METHODS);
     }
   }
 
-  return {
-    getShellWebController: () => shellWebController,
-    getShellBridge: () => shellBridge,
-    getTabPool: () => tabPool,
-    getTunnelClient: () => tunnelClient,
-    getNativeBridge: () => nativeBridge,
-    getShellBarHeightVp,
-    attachConsoleWebController,
+  function syncFoldMode(mode: FoldMode): FoldMode {
+    const next = tabPool.setFoldMode(mode);
+    notifyShellJs(`document.documentElement.dataset.foldMode=${JSON.stringify(next)};`);
+    emitStateChange();
+    return next;
+  }
 
-    subscribeState(listener: () => void): () => void {
-      stateListeners.add(listener);
-      return () => {
-        stateListeners.delete(listener);
-      };
-    },
-
-    attachShellWebController(controller: unknown = shellWebController): void {
-      ensureNomotoCustomSchemeRegistered(resolvedWebviewApi);
-      if (!controller || typeof controller !== 'object') return;
-      const rec = controller as Record<string, unknown>;
-      if (typeof rec.registerJavaScriptProxy === 'function') {
-        (rec.registerJavaScriptProxy as (obj: unknown, name: string, methods: string[]) => void)(
-          shellBridge,
-          'nomotoHarmonyShell',
-          SHELL_PROXY_METHODS,
-        );
-      }
-    },
-
-    syncFoldMode(mode: FoldMode): FoldMode {
-      const next = tabPool.setFoldMode(mode);
-      notifyShellJs(`document.documentElement.dataset.foldMode=${JSON.stringify(next)};`);
+  function handleWantRoute(route: ActiveWantRoute): void {
+    if (route.kind === 'bind') {
+      pendingBindUri = route.bindUri;
+      shellOverlayExpanded = true;
       emitStateChange();
-      return next;
-    },
+      notifyShellJs(`window.dispatchEvent(new CustomEvent('nomoto:bind-uri',{detail:${JSON.stringify(route.bindUri)}}));`);
+      return;
+    }
+    if (route.consoleId && tunnelClient.getPeer(route.consoleId)) {
+      shellOverlayExpanded = false;
+      const openInput: OpenTabInput = { consoleId: route.consoleId, origin: route.consoleOrigin };
+      const tab = tabPool.openOrActivateTab(openInput);
+      const patch: TabSnapshotPatch = { route: route.route };
+      tabPool.updateTabSnapshot(route.consoleId, patch);
+      emitStateChange();
+      if (route.route.startsWith('#')) {
+        executeControllerJs(tab.controller, `location.hash=${JSON.stringify(route.route)};`);
+      }
+    }
+  }
 
-    handleWantRoute(route: Exclude<ParsedWantRoute, null>): void {
-      if (route.kind === 'bind') {
-        pendingBindUri = route.bindUri;
-        shellOverlayExpanded = true;
-        emitStateChange();
-        notifyShellJs(`window.dispatchEvent(new CustomEvent('nomoto:bind-uri',{detail:${JSON.stringify(route.bindUri)}}));`);
-        return;
-      }
-      if (route.consoleId && tunnelClient.getPeer(route.consoleId)) {
-        shellOverlayExpanded = false;
-        const tab = tabPool.openOrActivateTab({ consoleId: route.consoleId, origin: route.consoleOrigin });
-        tabPool.updateTabSnapshot(route.consoleId, { route: route.route });
-        emitStateChange();
-        const ctrl = tab.controller as Record<string, unknown> | null;
-        if (typeof ctrl?.runJavaScript === 'function' && route.route.startsWith('#')) {
-          void (ctrl.runJavaScript as (js: string) => unknown)(`location.hash=${JSON.stringify(route.route)};`);
-        }
-      }
-    },
+  const runtime: HarmonyStageRuntime = {
+    getShellWebController: (): WebControllerLike => shellWebController,
+    getShellBridge: (): HarmonyShellBridge => shellBridge,
+    getTabPool: (): ConsoleTabPool => tabPool,
+    getTunnelClient: (): HarmonyTunnelClient => tunnelClient,
+    getNativeBridge: (): NativeCapabilitiesBridge => nativeBridge,
+    getShellBarHeightVp: getShellBarHeightVp,
+    attachConsoleWebController: attachConsoleWebController,
+    subscribeState: subscribeState,
+    attachShellWebController: attachShellWebController,
+    syncFoldMode: syncFoldMode,
+    handleWantRoute: handleWantRoute,
   };
+  return runtime;
 }
 
-let activeStageRuntime: ReturnType<typeof createHarmonyStageRuntime> | null = null;
+let activeStageRuntime: HarmonyStageRuntime | null = null;
 
-export function getActiveHarmonyStageRuntime(): ReturnType<typeof createHarmonyStageRuntime> | null {
+export function getActiveHarmonyStageRuntime(): HarmonyStageRuntime | null {
   return activeStageRuntime;
+}
+
+function mergeRuntimeOptions(
+  overrides: HarmonyStageRuntimeOptions | undefined,
+  readRawFileBytes: (rawPath: string) => Uint8Array | null,
+  abilityContext: common.UIAbilityContext | undefined,
+): HarmonyStageRuntimeOptions {
+  const merged: HarmonyStageRuntimeOptions = {
+    readRawFileBytes: overrides?.readRawFileBytes ?? readRawFileBytes,
+    abilityContext: overrides?.abilityContext ?? abilityContext,
+    contextInfo: overrides?.contextInfo,
+    webviewApi: overrides?.webviewApi,
+    assetApi: overrides?.assetApi,
+    userAuthApi: overrides?.userAuthApi,
+    pushApi: overrides?.pushApi,
+    scanBarcodeApi: overrides?.scanBarcodeApi,
+    detectBarcodeApi: overrides?.detectBarcodeApi,
+    pickerApi: overrides?.pickerApi,
+    fetchImpl: overrides?.fetchImpl,
+    readStaticAsset: overrides?.readStaticAsset,
+    biometricVerify: overrides?.biometricVerify,
+    scanBarcodeImpl: overrides?.scanBarcodeImpl,
+    pickQrImpl: overrides?.pickQrImpl,
+    pairExchangeImpl: overrides?.pairExchangeImpl,
+    maxHotInstances: overrides?.maxHotInstances,
+  };
+  return merged;
 }
 
 export class EntryAbility extends UIAbility {
   private foldMode: FoldMode = 'inner';
   private pendingWantRoute: ParsedWantRoute = null;
   private foldListeners: Array<(mode: FoldMode) => void> = [];
-  private wantListeners: Array<(route: Exclude<ParsedWantRoute, null>) => void> = [];
+  private wantListeners: Array<(route: ActiveWantRoute) => void> = [];
   private runtimeOverrides: HarmonyStageRuntimeOptions | undefined;
-  private runtime: ReturnType<typeof createHarmonyStageRuntime> | null = null;
+  private runtime: HarmonyStageRuntime | null = null;
 
   configureRuntimeForTest(overrides: HarmonyStageRuntimeOptions): void {
     this.runtimeOverrides = overrides;
   }
 
-  getRuntime(): ReturnType<typeof createHarmonyStageRuntime> {
+  private readContextRawFile(rawPath: string): Uint8Array | null {
+    try {
+      if (!this.context || !this.context.resourceManager) return null;
+      return this.context.resourceManager.getRawFileContentSync(rawPath);
+    } catch {
+      return null;
+    }
+  }
+
+  getRuntime(): HarmonyStageRuntime {
     if (!this.runtime) {
-      this.runtime = createHarmonyStageRuntime({
-        ...(this.runtimeOverrides ?? {}),
-        getContext: () => (this as unknown as { context?: AbilityContextLike }).context,
+      const opts = mergeRuntimeOptions(
+        this.runtimeOverrides,
+        (rawPath: string): Uint8Array | null => this.readContextRawFile(rawPath),
+        this.context,
+      );
+      const created = createHarmonyStageRuntime(opts);
+      this.runtime = created;
+      activeStageRuntime = created;
+      this.onFoldModeChange((mode: FoldMode): void => {
+        created.syncFoldMode(mode);
       });
-      activeStageRuntime = this.runtime;
-      this.onFoldModeChange(mode => {
-        this.runtime?.syncFoldMode(mode);
-      });
-      this.onWantRoute(route => {
-        this.runtime?.handleWantRoute(route);
+      this.onWantRoute((route: ActiveWantRoute): void => {
+        created.handleWantRoute(route);
       });
     }
     return this.runtime;
@@ -591,30 +794,40 @@ export class EntryAbility extends UIAbility {
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     this.getRuntime();
-    this.dispatchIncomingWant(want as unknown as Record<string, unknown>);
+    const normalized: OpenWantInput = {
+      action: want?.action,
+      uri: want?.uri,
+      parameters: want?.parameters,
+    };
+    this.dispatchIncomingWant(normalized);
   }
 
   onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     this.getRuntime();
-    this.dispatchIncomingWant(want as unknown as Record<string, unknown>);
+    const normalized: OpenWantInput = {
+      action: want?.action,
+      uri: want?.uri,
+      parameters: want?.parameters,
+    };
+    this.dispatchIncomingWant(normalized);
   }
 
   onFoldModeChange(listener: (mode: FoldMode) => void): () => void {
     this.foldListeners.push(listener);
-    return () => {
-      this.foldListeners = this.foldListeners.filter(item => item !== listener);
+    return (): void => {
+      this.foldListeners = this.foldListeners.filter((item: (mode: FoldMode) => void) => item !== listener);
     };
   }
 
-  onWantRoute(listener: (route: Exclude<ParsedWantRoute, null>) => void): () => void {
+  onWantRoute(listener: (route: ActiveWantRoute) => void): () => void {
     this.wantListeners.push(listener);
     if (this.pendingWantRoute) {
       const route = this.pendingWantRoute;
       this.pendingWantRoute = null;
       listener(route);
     }
-    return () => {
-      this.wantListeners = this.wantListeners.filter(item => item !== listener);
+    return (): void => {
+      this.wantListeners = this.wantListeners.filter((item: (route: ActiveWantRoute) => void) => item !== listener);
     };
   }
 
@@ -626,7 +839,9 @@ export class EntryAbility extends UIAbility {
     const next = computeFoldMode(widthVp);
     if (next !== this.foldMode) {
       this.foldMode = next;
-      for (const listener of this.foldListeners) listener(next);
+      for (let i = 0; i < this.foldListeners.length; i += 1) {
+        this.foldListeners[i](next);
+      }
     }
     return this.foldMode;
   }
@@ -635,7 +850,7 @@ export class EntryAbility extends UIAbility {
     const rt = this.getRuntime();
     const readDensity = (): number => {
       try {
-        const def = display.getDefaultDisplaySync?.();
+        const def = display.getDefaultDisplaySync();
         return Number(def?.densityPixels) > 0 ? Number(def.densityPixels) : 1;
       } catch {
         return 1;
@@ -643,36 +858,46 @@ export class EntryAbility extends UIAbility {
     };
 
     try {
-      const mainWindow = windowStage.getMainWindowSync?.();
-      const rect = mainWindow?.getWindowProperties?.()?.windowRect;
+      const mainWindow = windowStage.getMainWindowSync();
+      const props = mainWindow.getWindowProperties();
+      const rect = props ? props.windowRect : undefined;
       if (rect && typeof rect.width === 'number') {
         rt.syncFoldMode(this.syncViewportWidthVp(pxToVp(rect.width, readDensity())));
       }
       // 监听窗口尺寸与开合变化：只切 outer/inner 断点，绝不销毁重建 ArkWeb 实例，100% 保留会话与草稿。
-      mainWindow?.on?.('windowSizeChange', (size: { width: number; height: number }) => {
+      mainWindow.on('windowSizeChange', (size: window.Size): void => {
         this.syncViewportWidthVp(pxToVp(size.width, readDensity()));
       });
-      display.on?.('foldStatusChange', () => {
-        const nextRect = mainWindow?.getWindowProperties?.()?.windowRect;
-        if (nextRect && typeof nextRect.width === 'number') {
-          this.syncViewportWidthVp(pxToVp(nextRect.width, readDensity()));
+      display.on('foldStatusChange', (): void => {
+        try {
+          const nextProps = mainWindow.getWindowProperties();
+          const nextRect = nextProps ? nextProps.windowRect : undefined;
+          if (nextRect && typeof nextRect.width === 'number') {
+            this.syncViewportWidthVp(pxToVp(nextRect.width, readDensity()));
+          }
+        } catch {
+          // ignore transient display read failure
         }
       });
     } catch {
       // 离线契约测试无真实窗口句柄时保持当前 foldMode
     }
 
-    windowStage.loadContent?.(MAIN_STAGE_PAGE_ROUTE, () => {});
+    if (typeof windowStage.loadContent === 'function') {
+      windowStage.loadContent(MAIN_STAGE_PAGE_ROUTE, () => {});
+    }
   }
 
-  private dispatchIncomingWant(rawWant: Record<string, unknown> | null): void {
+  private dispatchIncomingWant(rawWant: OpenWantInput | null): void {
     const parsed = parseOpenWant(rawWant);
     if (!parsed) return;
     if (this.wantListeners.length === 0) {
       this.pendingWantRoute = parsed;
       return;
     }
-    for (const listener of this.wantListeners) listener(parsed);
+    for (let i = 0; i < this.wantListeners.length; i += 1) {
+      this.wantListeners[i](parsed);
+    }
   }
 }
 

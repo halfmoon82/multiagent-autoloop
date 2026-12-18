@@ -457,9 +457,9 @@ test('NativeCapabilities P1-2：默认生物识别必须 fail-closed，且 userA
   };
   const mockPicker = {
     PhotoViewMIMETypes: { IMAGE_TYPE: 'image/*' },
-    PhotoViewPicker: class {
-      async select() { return { photoUris: ['file://media/Photo/1/qr.png'] }; }
-    },
+    createPhotoViewPicker: () => ({
+      async select() { return { photoUris: ['file://media/Photo/1/qr.png'] }; },
+    }),
   };
   const mockDetectBarcode = {
     async decode(inputImage) {
@@ -564,9 +564,10 @@ test('EntryAbility P1-1 端到端接线：loadContent(pages/Index)、注册 wind
     }
   }
   const fakeWebviewApi = {
-    WebviewController: FakeWebviewController,
-    WebSchemeHandler: FakeWebSchemeHandler,
-    WebSchemeHandlerResponse: FakeWebSchemeHandlerResponse,
+    customizeSchemes: list => FakeWebviewController.customizeSchemes(list),
+    createWebController: () => new FakeWebviewController(),
+    createSchemeHandler: () => new FakeWebSchemeHandler(),
+    createSchemeResponse: () => new FakeWebSchemeHandlerResponse(),
   };
 
   const upstreamRequests = [];
@@ -1051,4 +1052,58 @@ test('设计基线 Surface 3（harmony-app-dmg-full-parity-matrix）主备 verif
   const shipped = new Set(collectFiles(repoRoot).map(f => f.rel));
   assert.ok(shipped.has('scripts/build-harmony.mjs'));
   assert.ok(shipped.has('docs/install/playbook.md'));
+});
+
+test('ArkTS 严格编译子集守门：所有 .ets 与合成 pages/Index.ets 零 unknown/any/spread/globalThis/typeof 类型查询/匿名对象类型，且拦截器能精准拒收违规语法', async () => {
+  const buildMod = await import('../scripts/build-harmony.mjs');
+  assert.equal(typeof buildMod.verifyArkTsStrictSubset, 'function', 'build-harmony.mjs 必须导出 verifyArkTsStrictSubset 严格子集校验器');
+
+  const etsFiles = [
+    'harmony/entry/src/main/ets/EntryAbility.ets',
+    'harmony/entry/src/main/ets/ConsoleTabPool.ets',
+    'harmony/entry/src/main/ets/NomotoSchemeHandler.ets',
+    'harmony/entry/src/main/ets/HarmonyTunnelClient.ets',
+    'harmony/entry/src/main/ets/NativeCapabilities.ets',
+  ];
+  for (const rel of etsFiles) {
+    assert.doesNotThrow(
+      () => buildMod.verifyArkTsStrictSubset(readRepoText(rel), rel),
+      `${rel} 必须符合 HarmonyOS NEXT ArkTS 严格子集`,
+    );
+  }
+
+  const stageDir = makeWorkspaceTempDir('harmony-arkts-strict-stage-');
+  try {
+    buildMod.stageHarmonyWorkspace({ repoRoot, stageDir });
+    const indexEts = readFileSync(path.join(stageDir, 'entry/src/main/ets/pages/Index.ets'), 'utf8');
+    assert.doesNotThrow(
+      () => buildMod.verifyArkTsStrictSubset(indexEts, 'entry/src/main/ets/pages/Index.ets'),
+      '合成 pages/Index.ets 必须符合 ArkTS 严格子集',
+    );
+  } finally {
+    cleanupWorkspaceTempDir(stageDir);
+  }
+
+  const forbiddenSnippets = [
+    ['arkts-no-any-unknown (unknown)', 'export function bad(x: unknown): string { return String(x); }'],
+    ['arkts-no-any-unknown (any)', 'export function bad(x: any): string { return String(x); }'],
+    ['arkts-no-spread (object spread)', 'export function bad(a: Foo): Foo { return { ...a }; }'],
+    ['arkts-no-spread (array spread)', 'export function bad(m: Map<string, string>): string[] { return [...m.keys()]; }'],
+    ['arkts-no-globalthis', 'export const g = globalThis;'],
+    ['arkts-no-browser-globals (fetch/Response)', 'export type F = typeof fetch;'],
+    ['arkts-no-utility-types (ReturnType)', 'export type R = ReturnType<() => string>;'],
+    ['arkts-no-utility-types (Parameters)', 'export type P = Parameters<(a: string) => void>;'],
+    ['arkts-no-utility-types (Partial)', 'export function bad(p: Partial<Foo>): void {}'],
+    ['arkts-no-destruct-decls', 'export function bad(u: Foo): string { const { name } = u; return name; }'],
+    ['arkts-no-obj-literals-as-types', 'export function bad(opts: { host: string; port?: number }): void {}'],
+    ['arkts-no-ctor-signatures-types', 'export interface BadApi { Ctor?: new () => Foo; }'],
+    ['arkts-no-as-const', 'export const C = { A: 1 } as const;'],
+  ];
+  for (const [label, code] of forbiddenSnippets) {
+    assert.throws(
+      () => buildMod.verifyArkTsStrictSubset(code, `fixture-${label}.ets`),
+      /ArkTS 严格模式禁止/,
+      `应当拦截违规语法: ${label}`,
+    );
+  }
 });

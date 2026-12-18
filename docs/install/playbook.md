@@ -665,7 +665,7 @@ try {
     ```bash
     node scripts/build-harmony.mjs --unsigned-verify
     ```
-  - 脚本自动核验 `cool.autoloop.console.hm` 包名、权限禁令、`NomotoSchemeHandler` 路由白名单一致性、`NativeCapabilities` 顶层来源守卫及全部 ArkTS 模块语法；当 `~/.config/autoloop/harmony-signing.env` 尚未配置真机 `.p7b` 时输出 `SIGNING_PROFILE_PENDING_DEVICE_UDID` 并以退出码 `0` 完成核验。
+  - 脚本自动核验 `cool.autoloop.console.hm` 包名、权限禁令、`NomotoSchemeHandler` 路由白名单一致性、`NativeCapabilities` 顶层来源守卫及全部 `.ets`（含合成 Stage 页面 `pages/Index.ets`）的 HarmonyOS NEXT ArkTS 严格编译子集（零 `unknown`/`any`、零对象/迭代器展开、零 `globalThis`/非鸿蒙全局对象、零 `typeof` 类型查询与受限 TS 工具类型、零解构与匿名内联对象类型）；当 `~/.config/autoloop/harmony-signing.env` 尚未配置真机 `.p7b` 时输出 `SIGNING_PROFILE_PENDING_DEVICE_UDID` 并以退出码 `0` 完成核验。
   - 该脚本还会即时合成并校验完整的 Stage 构建工作区：将 `public/` 控制台静态资源打包进 `rawfile/console/`，并生成/校验 `entry/build-profile.json5`、`entry/hvigorfile.ts`、`oh-package.json5`、`resources/base/*` 与 `pages/Index.ets` 等骨架文件，确保无需闭源 `hvigorw` 也能通过契约核验。可选加 `--stage-dir <dir>`，将上述内容导出为一个已解包、可直接用 DevEco Studio 打开的工程目录。
 - **第二级：Pura X Max 真机到手后的个人内部分发签名打包与装机**
   1. 连接华为真机执行 `hdc shell bm get --udid` 读取设备 UDID，在华为 AppGallery Connect 登记调试/内部测试设备并为包名 `cool.autoloop.console.hm` 导出包含该 UDID 的 `.p7b` Profile（如需鸿蒙系统级通知与角标，同步在控制台服务端独立配置 `huaweiHarmony` Push Kit v3 凭据并申请华为「工作事项提醒」自分类权益；获批前 `⚙ 设备与偏好` 会如实展示系统频控状态）。

@@ -1,83 +1,319 @@
 // 鸿蒙原生能力桥（PushKit platform:'harmony'、userAuth 面容/指纹门禁、asset 硬件安全存储、ScanKit/图库识码）：
 // 严格执行 isMainFrame === true && origin === 'nomoto://console' 顶层来源守卫，对插件无源沙箱 iframe 零暴露。
+import type { common } from '@kit.AbilityKit';
 import { pushService } from '@kit.PushKit';
 import { userAuth } from '@kit.UserAuthenticationKit';
 import { asset } from '@kit.AssetStoreKit';
 import { scanBarcode, scanCore, detectBarcode } from '@kit.ScanKit';
 import { picker } from '@kit.CoreFileKit';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { decodeHarmonyUtf8, encodeHarmonyUtf8 } from './HarmonyTunnelClient';
+import type {
+  HarmonyFetchInit,
+  HarmonyHttpResponse,
+  HarmonyPeerRecord,
+  RevokePeerResult,
+  WifiPairInput,
+} from './HarmonyTunnelClient';
 
 export const TRUSTED_CONSOLE_ORIGIN = 'nomoto://console';
 export const HARMONY_PUSH_PLATFORM = 'harmony';
 export const REVOKE_DEADLINE_MS = 1000;
+
+export type BiometricMethod = 'FACE' | 'FINGERPRINT';
+export type HarmonySelfClassification = 'unconfigured' | 'pending' | 'approved';
+export type AssetValue = Uint8Array | number | boolean;
+export type AssetMapLike = Map<number, AssetValue>;
 
 export interface BridgeFrameContext {
   isMainFrame: boolean;
   origin: string;
 }
 
+export interface AbilityInfoLike {
+  bundleName?: string;
+}
+
+export interface AbilityContextInfoLike {
+  abilityInfo?: AbilityInfoLike;
+}
+
+export interface PersistedConsoleMeta {
+  consoleId: string;
+  title: string;
+  peerId: string;
+  origin: string;
+  lanOrigin: string;
+  vpnRoute: string;
+  hostPubKeyFp: string;
+}
+
+export interface BiometricAuthResult {
+  ok: boolean;
+  method: BiometricMethod;
+  error?: string;
+}
+
+export interface BridgeAckResult {
+  ok: boolean;
+}
+
+export interface RevokeCredentialResult {
+  ok: boolean;
+  elapsedMs: number;
+  abortedStreams: number;
+}
+
+export interface PushRegistrationPayload {
+  token: string;
+  platform: 'harmony';
+}
+
+export interface PushRegistrationReport {
+  ok: boolean;
+  platform?: string;
+  harmonyPushConfigured?: boolean;
+  harmonySelfClassification?: HarmonySelfClassification;
+}
+
+interface PushTokenUpstreamBody {
+  ok?: boolean;
+  harmonyPushConfigured?: boolean;
+  harmonySelfClassification?: string;
+}
+
+export interface QrDecodeResult {
+  ok: boolean;
+  bindCode?: string;
+  error?: string;
+}
+
+export interface HarmonyUpdateCheckResult {
+  ok: boolean;
+  kind?: string;
+  status?: string;
+  channel?: string;
+  currentVersion?: string;
+  latestVersion?: string;
+  hasUpdate?: boolean;
+  message?: string;
+}
+
+export interface DevicePreferencesState {
+  platform: string;
+  bundleName: string;
+  biometricEnabled: boolean;
+  fontScale: number;
+  harmonySelfClassification: HarmonySelfClassification;
+}
+
+export interface DevicePreferencesUpdateResult {
+  ok: boolean;
+  biometricEnabled: boolean;
+  fontScale: number;
+}
+
+export interface NativeBridgeInvokeParams {
+  consoleId?: string;
+  deviceToken?: string;
+  consoles?: PersistedConsoleMeta[];
+  pushToken?: string;
+  host?: string;
+  tcpPort?: number;
+  pairCode?: string;
+  deviceName?: string;
+  currentVersion?: string;
+  biometricEnabled?: boolean;
+  fontScale?: number;
+}
+
+export type NativeBridgeInvokeResult =
+  | BiometricAuthResult
+  | BridgeAckResult
+  | RevokeCredentialResult
+  | PushRegistrationReport
+  | QrDecodeResult
+  | HarmonyPeerRecord
+  | HarmonyUpdateCheckResult
+  | DevicePreferencesState
+  | DevicePreferencesUpdateResult
+  | PersistedConsoleMeta[]
+  | string
+  | null;
+
 export interface UserAuthResultLike {
   result: number;
   authType?: number;
 }
 
+export interface UserAuthCallbackLike {
+  onResult: (res: UserAuthResultLike) => void;
+}
+
 export interface UserAuthInstanceLike {
-  on: (type: 'result', callback: { onResult: (res: UserAuthResultLike) => void }) => void;
+  on: (type: 'result', callback: UserAuthCallbackLike) => void;
   off?: (type: 'result') => void;
   start: () => void;
 }
 
+export interface UserAuthTypeTable {
+  FACE?: number;
+  FINGERPRINT?: number;
+}
+
+export interface AuthTrustLevelTable {
+  ATL3?: number;
+}
+
+export interface UserAuthResultCodeTable {
+  SUCCESS?: number;
+}
+
+export interface UserAuthParamLike {
+  challenge: Uint8Array;
+  authType: number[];
+  authTrustLevel: number;
+}
+
+export interface UserAuthWidgetParamLike {
+  title: string;
+}
+
 export interface UserAuthApiLike {
-  UserAuthType?: { FACE?: number; FINGERPRINT?: number };
-  AuthTrustLevel?: { ATL3?: number };
-  UserAuthResultCode?: { SUCCESS?: number };
-  getUserAuthInstance?: (
-    authParam: { challenge: Uint8Array; authType: number[]; authTrustLevel: number },
-    widgetParam: { title: string },
-  ) => UserAuthInstanceLike;
+  UserAuthType?: UserAuthTypeTable;
+  AuthTrustLevel?: AuthTrustLevelTable;
+  UserAuthResultCode?: UserAuthResultCodeTable;
+  getUserAuthInstance?: (authParam: UserAuthParamLike, widgetParam: UserAuthWidgetParamLike) => UserAuthInstanceLike;
+}
+
+export interface AssetTagTable {
+  SECRET?: number;
+  ALIAS?: number;
+  ACCESSIBILITY?: number;
+  CONFLICT_RESOLUTION?: number;
+  RETURN_TYPE?: number;
+}
+
+export interface AssetAccessibilityTable {
+  DEVICE_FIRST_UNLOCKED?: number;
+}
+
+export interface AssetConflictTable {
+  OVERWRITE?: number;
+}
+
+export interface AssetReturnTypeTable {
+  ALL?: number;
 }
 
 export interface AssetApiLike {
-  Tag?: {
-    SECRET?: number;
-    ALIAS?: number;
-    ACCESSIBILITY?: number;
-    CONFLICT_RESOLUTION?: number;
-    RETURN_TYPE?: number;
-  };
-  Accessibility?: { DEVICE_FIRST_UNLOCKED?: number };
-  ConflictResolution?: { OVERWRITE?: number };
-  ReturnType?: { ALL?: number };
-  add?: (attributes: Map<number, unknown>) => Promise<void>;
-  update?: (query: Map<number, unknown>, attributesToUpdate: Map<number, unknown>) => Promise<void>;
-  query?: (query: Map<number, unknown>) => Promise<Array<Map<number, unknown>>>;
-  remove?: (query: Map<number, unknown>) => Promise<void>;
+  Tag?: AssetTagTable;
+  Accessibility?: AssetAccessibilityTable;
+  ConflictResolution?: AssetConflictTable;
+  ReturnType?: AssetReturnTypeTable;
+  add?: (attributes: AssetMapLike) => Promise<void>;
+  update?: (query: AssetMapLike, attributesToUpdate: AssetMapLike) => Promise<void>;
+  query?: (query: AssetMapLike) => Promise<AssetMapLike[]>;
+  remove?: (query: AssetMapLike) => Promise<void>;
 }
 
 export interface PushApiLike {
   getToken?: () => Promise<string>;
 }
 
+export interface ScanOptionsLike {
+  scanTypes: number[];
+  enableMultiMode?: boolean;
+  enableAlbum?: boolean;
+}
+
+export interface ScanResultItemLike {
+  originalValue?: string;
+}
+
 export interface ScanBarcodeApiLike {
   startScanForResult?: (
-    context: unknown,
-    options: { scanTypes: number[]; enableMultiMode?: boolean; enableAlbum?: boolean },
-  ) => Promise<{ originalValue?: string } | Array<{ originalValue?: string }>>;
+    context: AbilityContextInfoLike | common.UIAbilityContext | undefined,
+    options: ScanOptionsLike,
+  ) => Promise<ScanResultItemLike | ScanResultItemLike[]>;
+}
+
+export interface DetectInputImageLike {
+  uri: string;
+}
+
+export interface DetectScanOptionsLike {
+  scanTypes: number[];
 }
 
 export interface DetectBarcodeApiLike {
-  decode?: (
-    inputImage: { uri: string },
-    options: { scanTypes: number[] },
-  ) => Promise<Array<{ originalValue?: string }>>;
+  decode?: (inputImage: DetectInputImageLike, options: DetectScanOptionsLike) => Promise<ScanResultItemLike[]>;
+}
+
+export interface PhotoSelectOptionsLike {
+  MIMEType?: string;
+  maxSelectNumber?: number;
+}
+
+export interface PhotoSelectResultLike {
+  photoUris?: string[];
 }
 
 export interface PhotoViewPickerInstanceLike {
-  select: (options: { MIMEType?: string; maxSelectNumber?: number }) => Promise<{ photoUris?: string[] }>;
+  select: (options: PhotoSelectOptionsLike) => Promise<PhotoSelectResultLike>;
+}
+
+export interface PhotoViewMimeTypesTable {
+  IMAGE_TYPE?: string;
 }
 
 export interface PickerApiLike {
-  PhotoViewMIMETypes?: { IMAGE_TYPE?: string };
-  PhotoViewPicker?: new (context?: unknown) => PhotoViewPickerInstanceLike;
+  PhotoViewMIMETypes?: PhotoViewMimeTypesTable;
+  createPhotoViewPicker?: () => PhotoViewPickerInstanceLike;
+}
+
+export interface TunnelClientForNativeLike {
+  revokePeer: (consoleId: string) => RevokePeerResult;
+  fetchForConsole: (consoleId: string, pathWithQuery: string, init?: HarmonyFetchInit) => Promise<HarmonyHttpResponse>;
+  pairWithSixDigitCode?: (input: WifiPairInput) => Promise<HarmonyPeerRecord>;
+}
+
+export interface NativeCapabilitiesDeps {
+  context?: AbilityContextInfoLike;
+  abilityContext?: common.UIAbilityContext;
+  tunnelClient?: TunnelClientForNativeLike;
+  userAuthApi?: UserAuthApiLike;
+  assetApi?: AssetApiLike;
+  pushApi?: PushApiLike;
+  scanBarcodeApi?: ScanBarcodeApiLike;
+  detectBarcodeApi?: DetectBarcodeApiLike;
+  pickerApi?: PickerApiLike;
+  sendPushRegistration?: (consoleId: string, payload: PushRegistrationPayload) => Promise<PushRegistrationReport>;
+  biometricVerify?: () => Promise<BiometricAuthResult>;
+  scanBarcodeImpl?: () => Promise<string[]>;
+  pickQrImpl?: () => Promise<string[]>;
+}
+
+export interface NativeCapabilitiesBridge {
+  isTrustedMainFrame: (frame: BridgeFrameContext | null | undefined) => boolean;
+  assertTrustedMainFrame: (frame: BridgeFrameContext | null | undefined) => void;
+  canAccess: () => boolean;
+  getCachedDeviceToken: (consoleId: string) => string | null;
+  hydrateConsoleCredential: (consoleId: string) => Promise<string | null>;
+  authenticateBiometric: (frame: BridgeFrameContext) => Promise<BiometricAuthResult>;
+  storeConsoleCredential: (frame: BridgeFrameContext, consoleId: string, deviceToken: string) => Promise<BridgeAckResult>;
+  readConsoleCredential: (frame: BridgeFrameContext, consoleId: string) => Promise<string | null>;
+  storeConsoleCatalog: (frame: BridgeFrameContext, consoles: PersistedConsoleMeta[]) => Promise<BridgeAckResult>;
+  readConsoleCatalog: (frame: BridgeFrameContext) => Promise<PersistedConsoleMeta[]>;
+  revokeConsoleCredential: (frame: BridgeFrameContext, consoleId: string) => Promise<RevokeCredentialResult>;
+  registerPushToken: (frame: BridgeFrameContext, consoleId: string, pushToken?: string) => Promise<PushRegistrationReport>;
+  scanQrCode: (frame: BridgeFrameContext) => Promise<QrDecodeResult>;
+  pickQrFromGallery: (frame: BridgeFrameContext) => Promise<QrDecodeResult>;
+  pairWifiSixDigit: (frame: BridgeFrameContext, input: WifiPairInput) => Promise<HarmonyPeerRecord>;
+  checkHarmonyUpdate: (frame: BridgeFrameContext, consoleId: string, currentVersion?: string) => Promise<HarmonyUpdateCheckResult>;
+  getDevicePreferences: (frame: BridgeFrameContext) => Promise<DevicePreferencesState>;
+  setDevicePreferences: (frame: BridgeFrameContext, prefs: NativeBridgeInvokeParams) => Promise<DevicePreferencesUpdateResult>;
+  invoke: (frame: BridgeFrameContext, method: string, params?: NativeBridgeInvokeParams) => Promise<NativeBridgeInvokeResult>;
 }
 
 export function isTrustedMainFrame(frame: BridgeFrameContext | null | undefined): boolean {
@@ -93,171 +329,274 @@ export function assertTrustedMainFrame(frame: BridgeFrameContext | null | undefi
   }
 }
 
-export function decodeHarmonyBindQr(candidates: string[]): { ok: boolean; bindCode?: string; error?: string } {
+export function decodeHarmonyBindQr(candidates: string[]): QrDecodeResult {
   const valid = new Set<string>();
-  for (const raw of candidates) {
-    const text = String(raw ?? '').trim();
+  for (let i = 0; i < candidates.length; i += 1) {
+    const text = String(candidates[i] ?? '').trim();
     if (!text) continue;
     if (text.startsWith('autoloop://bind?') || /^[0-9a-f]{64}$/i.test(text) || /\/mobile\/#bind=[0-9a-f]{64}$/i.test(text)) {
       valid.add(text);
     }
   }
-  if (valid.size === 0) return { ok: false, error: 'INVALID_BIND' };
-  if (valid.size > 1) return { ok: false, error: 'AMBIGUOUS_MULTI_QR' };
-  return { ok: true, bindCode: [...valid][0] };
-}
-
-function encodeUtf8(value: string): Uint8Array {
-  return new TextEncoder().encode(value);
-}
-
-function decodeUtf8(bytes: unknown): string {
-  if (bytes instanceof Uint8Array) return new TextDecoder('utf-8').decode(bytes);
-  if (ArrayBuffer.isView(bytes)) {
-    return new TextDecoder('utf-8').decode(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+  if (valid.size === 0) {
+    const invalidRes: QrDecodeResult = { ok: false, error: 'INVALID_BIND' };
+    return invalidRes;
   }
-  return '';
+  if (valid.size > 1) {
+    const multiRes: QrDecodeResult = { ok: false, error: 'AMBIGUOUS_MULTI_QR' };
+    return multiRes;
+  }
+  let matchedCode = '';
+  valid.forEach((entry: string) => {
+    matchedCode = entry;
+  });
+  const okRes: QrDecodeResult = { ok: true, bindCode: matchedCode };
+  return okRes;
 }
 
 function assetAliasForConsole(consoleId: string): Uint8Array {
-  return encodeUtf8(`nomoto.console.${consoleId}`);
+  return encodeHarmonyUtf8(`nomoto.console.${consoleId}`);
 }
 
 const CATALOG_ASSET_KEY = '__catalog_v1__';
 
-async function verifyWithUserAuthKit(
-  api: UserAuthApiLike | undefined,
-): Promise<{ ok: boolean; method: 'FACE' | 'FINGERPRINT'; error?: string }> {
-  if (!api || typeof api.getUserAuthInstance !== 'function') {
-    // 缺少真实系统生物识别 Kit 时严格 fail-closed，绝不默认放行
-    return { ok: false, method: 'FACE', error: 'USER_AUTH_UNAVAILABLE' };
+function buildAuthChallengeBytes(): Uint8Array {
+  try {
+    return cryptoFramework.createRandom().generateRandomSync(16).data;
+  } catch {
+    return new Uint8Array(16);
+  }
+}
+
+function normalizeClassification(raw: string | undefined): HarmonySelfClassification | null {
+  if (raw === 'approved') return 'approved';
+  if (raw === 'pending') return 'pending';
+  if (raw === 'unconfigured') return 'unconfigured';
+  return null;
+}
+
+async function verifyWithInjectedUserAuth(api: UserAuthApiLike): Promise<BiometricAuthResult> {
+  if (typeof api.getUserAuthInstance !== 'function') {
+    const unavailable: BiometricAuthResult = { ok: false, method: 'FACE', error: 'USER_AUTH_UNAVAILABLE' };
+    return unavailable;
   }
   const faceType = api.UserAuthType?.FACE ?? 2;
   const fingerType = api.UserAuthType?.FINGERPRINT ?? 4;
   const trustLevel = api.AuthTrustLevel?.ATL3 ?? 30000;
   const successCode = api.UserAuthResultCode?.SUCCESS ?? 12500000;
-  const challenge = new Uint8Array(16);
-  if (typeof globalThis.crypto?.getRandomValues === 'function') {
-    globalThis.crypto.getRandomValues(challenge);
-  }
+  const challenge = buildAuthChallengeBytes();
+  const getAuth = api.getUserAuthInstance;
 
-  return new Promise(resolve => {
+  return new Promise<BiometricAuthResult>((resolve) => {
     let settled = false;
-    const finish = (outcome: { ok: boolean; method: 'FACE' | 'FINGERPRINT'; error?: string }) => {
+    const finish = (outcome: BiometricAuthResult): void => {
       if (settled) return;
       settled = true;
       resolve(outcome);
     };
     const timer = setTimeout(() => {
-      finish({ ok: false, method: 'FACE', error: 'USER_AUTH_TIMEOUT' });
+      const timeoutOutcome: BiometricAuthResult = { ok: false, method: 'FACE', error: 'USER_AUTH_TIMEOUT' };
+      finish(timeoutOutcome);
     }, 15000);
 
     try {
-      const instance = api.getUserAuthInstance!(
-        { challenge, authType: [faceType, fingerType], authTrustLevel: trustLevel },
-        { title: '验证面容或指纹以解锁 NoMoTo' },
-      );
-      instance.on('result', {
-        onResult(res: UserAuthResultLike) {
+      const authParam: UserAuthParamLike = {
+        challenge: challenge,
+        authType: [faceType, fingerType],
+        authTrustLevel: trustLevel,
+      };
+      const widgetParam: UserAuthWidgetParamLike = { title: '验证面容或指纹以解锁 NoMoTo' };
+      const instance = getAuth(authParam, widgetParam);
+      const cb: UserAuthCallbackLike = {
+        onResult: (res: UserAuthResultLike): void => {
           clearTimeout(timer);
-          try { instance.off?.('result'); } catch { /* ignore */ }
+          try {
+            if (instance.off) instance.off('result');
+          } catch {
+            // ignore
+          }
           const ok = Number(res?.result) === successCode;
-          const method = Number(res?.authType) === fingerType ? 'FINGERPRINT' : 'FACE';
-          finish(ok ? { ok: true, method } : { ok: false, method, error: `USER_AUTH_CODE_${String(res?.result ?? 'UNKNOWN')}` });
+          const method: BiometricMethod = Number(res?.authType) === fingerType ? 'FINGERPRINT' : 'FACE';
+          if (ok) {
+            const passOutcome: BiometricAuthResult = { ok: true, method: method };
+            finish(passOutcome);
+          } else {
+            const failOutcome: BiometricAuthResult = {
+              ok: false,
+              method: method,
+              error: `USER_AUTH_CODE_${String(res?.result ?? 'UNKNOWN')}`,
+            };
+            finish(failOutcome);
+          }
         },
-      });
+      };
+      instance.on('result', cb);
       instance.start();
     } catch {
       clearTimeout(timer);
-      finish({ ok: false, method: 'FACE', error: 'USER_AUTH_START_FAILED' });
+      const errOutcome: BiometricAuthResult = { ok: false, method: 'FACE', error: 'USER_AUTH_START_FAILED' };
+      finish(errOutcome);
     }
   });
 }
 
-function assertHardwareAssetApi(api: AssetApiLike | undefined): Required<Pick<AssetApiLike, 'add' | 'query' | 'remove'>> {
-  if (!api || typeof api.add !== 'function' || typeof api.query !== 'function' || typeof api.remove !== 'function') {
-    throw new Error('ASSET_STORE_UNAVAILABLE: 硬件 AssetStoreKit 不可用，拒绝退回内存明文存储');
+async function verifyWithNativeUserAuthKit(): Promise<BiometricAuthResult> {
+  const challenge = buildAuthChallengeBytes();
+  let instance: userAuth.UserAuthInstance;
+  try {
+    const authParam: userAuth.AuthParam = {
+      challenge: challenge,
+      authType: [userAuth.UserAuthType.FACE, userAuth.UserAuthType.FINGERPRINT],
+      authTrustLevel: userAuth.AuthTrustLevel.ATL3,
+    };
+    const widgetParam: userAuth.WidgetParam = { title: '验证面容或指纹以解锁 NoMoTo' };
+    instance = userAuth.getUserAuthInstance(authParam, widgetParam);
+  } catch {
+    // 缺少真实系统生物识别 Kit 时严格 fail-closed，绝不默认放行
+    const unavailable: BiometricAuthResult = { ok: false, method: 'FACE', error: 'USER_AUTH_UNAVAILABLE' };
+    return unavailable;
   }
-  return { add: api.add.bind(api), query: api.query.bind(api), remove: api.remove.bind(api) };
+
+  return new Promise<BiometricAuthResult>((resolve) => {
+    let settled = false;
+    const finish = (outcome: BiometricAuthResult): void => {
+      if (settled) return;
+      settled = true;
+      resolve(outcome);
+    };
+    const timer = setTimeout(() => {
+      const timeoutOutcome: BiometricAuthResult = { ok: false, method: 'FACE', error: 'USER_AUTH_TIMEOUT' };
+      finish(timeoutOutcome);
+    }, 15000);
+
+    try {
+      const callback: userAuth.IAuthCallback = {
+        onResult: (res: userAuth.UserAuthResult): void => {
+          clearTimeout(timer);
+          try { instance.off('result'); } catch { /* ignore */ }
+          const ok = Number(res.result) === Number(userAuth.UserAuthResultCode.SUCCESS);
+          const method: BiometricMethod = res.authType === userAuth.UserAuthType.FINGERPRINT ? 'FINGERPRINT' : 'FACE';
+          if (ok) {
+            const passOutcome: BiometricAuthResult = { ok: true, method: method };
+            finish(passOutcome);
+          } else {
+            const failOutcome: BiometricAuthResult = {
+              ok: false,
+              method: method,
+              error: `USER_AUTH_CODE_${String(res.result)}`,
+            };
+            finish(failOutcome);
+          }
+        },
+      };
+      instance.on('result', callback);
+      instance.start();
+    } catch {
+      clearTimeout(timer);
+      const errOutcome: BiometricAuthResult = { ok: false, method: 'FACE', error: 'USER_AUTH_START_FAILED' };
+      finish(errOutcome);
+    }
+  });
 }
 
-export function createNativeCapabilitiesBridge(deps?: {
-  context?: unknown;
-  tunnelClient?: {
-    revokePeer: (consoleId: string) => { abortedStreams: number };
-    fetchForConsole: (consoleId: string, pathWithQuery: string, init?: RequestInit) => Promise<Response>;
-    pairWithSixDigitCode?: (input: { host: string; tcpPort: number; pairCode: string; deviceName?: string }) => Promise<unknown>;
-  };
-  userAuthApi?: UserAuthApiLike;
-  assetApi?: AssetApiLike;
-  pushApi?: PushApiLike;
-  scanBarcodeApi?: ScanBarcodeApiLike;
-  detectBarcodeApi?: DetectBarcodeApiLike;
-  pickerApi?: PickerApiLike;
-  sendPushRegistration?: (consoleId: string, payload: { token: string; platform: 'harmony' }) => Promise<{
-    ok: boolean;
-    harmonyPushConfigured?: boolean;
-    harmonySelfClassification?: 'unconfigured' | 'pending' | 'approved';
-  }>;
-  biometricVerify?: () => Promise<{ ok: boolean; method: 'FACE' | 'FINGERPRINT'; error?: string }>;
-  scanBarcodeImpl?: () => Promise<string[]>;
-  pickQrImpl?: () => Promise<string[]>;
-}) {
-  const resolvedUserAuth = (deps?.userAuthApi ?? (userAuth as unknown as UserAuthApiLike));
-  const resolvedAsset = (deps?.assetApi ?? (asset as unknown as AssetApiLike));
-  const resolvedPush = (deps?.pushApi ?? (pushService as unknown as PushApiLike));
-  const resolvedScanBarcode = (deps?.scanBarcodeApi ?? (scanBarcode as unknown as ScanBarcodeApiLike));
-  const resolvedDetectBarcode = (deps?.detectBarcodeApi ?? (detectBarcode as unknown as DetectBarcodeApiLike));
-  const resolvedPicker = (deps?.pickerApi ?? (picker as unknown as PickerApiLike));
-  const qrScanType = (scanCore as unknown as { ScanType?: { QR_CODE?: number } })?.ScanType?.QR_CODE ?? 11;
-
+export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): NativeCapabilitiesBridge {
   // 仅用于已从硬件 AssetStore 读取/写入后的同步协议桥头部注入缓存；持久化权威源始终为硬件 AssetStoreKit
   const hydratedTokenCache = new Map<string, string>();
   let unlocked = false;
   let biometricEnabled = true;
   let fontScale = 1;
-  let harmonySelfClassification: 'unconfigured' | 'pending' | 'approved' = 'unconfigured';
+  let harmonySelfClassification: HarmonySelfClassification = 'unconfigured';
 
-  const secretTag = resolvedAsset?.Tag?.SECRET ?? 1;
-  const aliasTag = resolvedAsset?.Tag?.ALIAS ?? 2;
-  const accessibilityTag = resolvedAsset?.Tag?.ACCESSIBILITY ?? 3;
-  const conflictTag = resolvedAsset?.Tag?.CONFLICT_RESOLUTION ?? 4;
-  const returnTypeTag = resolvedAsset?.Tag?.RETURN_TYPE ?? 5;
+  const injectedAsset = deps?.assetApi;
+  const secretTag = injectedAsset?.Tag?.SECRET ?? 1;
+  const aliasTag = injectedAsset?.Tag?.ALIAS ?? 2;
+  const accessibilityTag = injectedAsset?.Tag?.ACCESSIBILITY ?? 3;
+  const conflictTag = injectedAsset?.Tag?.CONFLICT_RESOLUTION ?? 4;
+  const returnTypeTag = injectedAsset?.Tag?.RETURN_TYPE ?? 5;
 
   async function writeHardwareCredential(consoleId: string, deviceToken: string): Promise<void> {
-    const hw = assertHardwareAssetApi(resolvedAsset);
-    const attr = new Map<number, unknown>();
-    attr.set(aliasTag, assetAliasForConsole(consoleId));
-    attr.set(secretTag, encodeUtf8(deviceToken));
-    attr.set(accessibilityTag, resolvedAsset?.Accessibility?.DEVICE_FIRST_UNLOCKED ?? 1);
-    attr.set(conflictTag, resolvedAsset?.ConflictResolution?.OVERWRITE ?? 1);
-    try {
-      await hw.add(attr);
-    } catch (err) {
-      if (typeof resolvedAsset?.update === 'function') {
-        const query = new Map<number, unknown>();
-        query.set(aliasTag, assetAliasForConsole(consoleId));
-        const updateMap = new Map<number, unknown>();
-        updateMap.set(secretTag, encodeUtf8(deviceToken));
-        await resolvedAsset.update(query, updateMap);
-      } else {
-        throw err;
+    if (injectedAsset) {
+      if (typeof injectedAsset.add !== 'function' || typeof injectedAsset.query !== 'function' || typeof injectedAsset.remove !== 'function') {
+        throw new Error('ASSET_STORE_UNAVAILABLE: 硬件 AssetStoreKit 不可用，拒绝退回内存明文存储');
       }
+      const attr: AssetMapLike = new Map<number, AssetValue>();
+      attr.set(aliasTag, assetAliasForConsole(consoleId));
+      attr.set(secretTag, encodeHarmonyUtf8(deviceToken));
+      attr.set(accessibilityTag, injectedAsset.Accessibility?.DEVICE_FIRST_UNLOCKED ?? 1);
+      attr.set(conflictTag, injectedAsset.ConflictResolution?.OVERWRITE ?? 1);
+      try {
+        await injectedAsset.add(attr);
+      } catch (err) {
+        if (typeof injectedAsset.update === 'function') {
+          const query: AssetMapLike = new Map<number, AssetValue>();
+          query.set(aliasTag, assetAliasForConsole(consoleId));
+          const updateMap: AssetMapLike = new Map<number, AssetValue>();
+          updateMap.set(secretTag, encodeHarmonyUtf8(deviceToken));
+          await injectedAsset.update(query, updateMap);
+        } else {
+          throw err;
+        }
+      }
+      hydratedTokenCache.set(consoleId, deviceToken);
+      return;
+    }
+
+    if (typeof asset.add !== 'function' || typeof asset.query !== 'function' || typeof asset.remove !== 'function') {
+      throw new Error('ASSET_STORE_UNAVAILABLE: 硬件 AssetStoreKit 不可用，拒绝退回内存明文存储');
+    }
+    const nativeAttr: asset.AssetMap = new Map<asset.Tag, asset.Value>();
+    nativeAttr.set(asset.Tag.ALIAS, assetAliasForConsole(consoleId));
+    nativeAttr.set(asset.Tag.SECRET, encodeHarmonyUtf8(deviceToken));
+    nativeAttr.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_FIRST_UNLOCKED);
+    nativeAttr.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.OVERWRITE);
+    try {
+      await asset.add(nativeAttr);
+    } catch {
+      const nativeQuery: asset.AssetMap = new Map<asset.Tag, asset.Value>();
+      nativeQuery.set(asset.Tag.ALIAS, assetAliasForConsole(consoleId));
+      const nativeUpdate: asset.AssetMap = new Map<asset.Tag, asset.Value>();
+      nativeUpdate.set(asset.Tag.SECRET, encodeHarmonyUtf8(deviceToken));
+      await asset.update(nativeQuery, nativeUpdate);
     }
     hydratedTokenCache.set(consoleId, deviceToken);
   }
 
   async function readHardwareCredential(consoleId: string): Promise<string | null> {
-    const hw = assertHardwareAssetApi(resolvedAsset);
-    const query = new Map<number, unknown>();
-    query.set(aliasTag, assetAliasForConsole(consoleId));
-    query.set(returnTypeTag, resolvedAsset?.ReturnType?.ALL ?? 0);
-    const rows = await hw.query(query);
+    if (injectedAsset) {
+      if (typeof injectedAsset.query !== 'function' || typeof injectedAsset.add !== 'function' || typeof injectedAsset.remove !== 'function') {
+        throw new Error('ASSET_STORE_UNAVAILABLE: 硬件 AssetStoreKit 不可用，拒绝退回内存明文存储');
+      }
+      const query: AssetMapLike = new Map<number, AssetValue>();
+      query.set(aliasTag, assetAliasForConsole(consoleId));
+      query.set(returnTypeTag, injectedAsset.ReturnType?.ALL ?? 0);
+      const rows = await injectedAsset.query(query);
+      if (!Array.isArray(rows) || rows.length === 0) {
+        hydratedTokenCache.delete(consoleId);
+        return null;
+      }
+      const secretVal = rows[0].get(secretTag);
+      const token = secretVal instanceof Uint8Array ? decodeHarmonyUtf8(secretVal).trim() : '';
+      if (!token) {
+        hydratedTokenCache.delete(consoleId);
+        return null;
+      }
+      hydratedTokenCache.set(consoleId, token);
+      return token;
+    }
+
+    if (typeof asset.query !== 'function' || typeof asset.add !== 'function' || typeof asset.remove !== 'function') {
+      throw new Error('ASSET_STORE_UNAVAILABLE: 硬件 AssetStoreKit 不可用，拒绝退回内存明文存储');
+    }
+    const nativeQuery: asset.AssetMap = new Map<asset.Tag, asset.Value>();
+    nativeQuery.set(asset.Tag.ALIAS, assetAliasForConsole(consoleId));
+    nativeQuery.set(asset.Tag.RETURN_TYPE, asset.ReturnType.ALL);
+    const rows = await asset.query(nativeQuery);
     if (!Array.isArray(rows) || rows.length === 0) {
       hydratedTokenCache.delete(consoleId);
       return null;
     }
-    const token = decodeUtf8(rows[0]?.get(secretTag)).trim();
+    const rawSecret = rows[0].get(asset.Tag.SECRET);
+    const token = rawSecret instanceof Uint8Array ? decodeHarmonyUtf8(rawSecret).trim() : '';
     if (!token) {
       hydratedTokenCache.delete(consoleId);
       return null;
@@ -268,203 +607,397 @@ export function createNativeCapabilitiesBridge(deps?: {
 
   async function removeHardwareCredential(consoleId: string): Promise<void> {
     hydratedTokenCache.delete(consoleId);
-    if (resolvedAsset && typeof resolvedAsset.remove === 'function') {
-      const query = new Map<number, unknown>();
-      query.set(aliasTag, assetAliasForConsole(consoleId));
+    if (injectedAsset) {
+      if (typeof injectedAsset.remove === 'function') {
+        const query: AssetMapLike = new Map<number, AssetValue>();
+        query.set(aliasTag, assetAliasForConsole(consoleId));
+        try {
+          await injectedAsset.remove(query);
+        } catch {
+          // 条目已不存在时幂等放行
+        }
+      }
+      return;
+    }
+    if (typeof asset.remove === 'function') {
+      const nativeQuery: asset.AssetMap = new Map<asset.Tag, asset.Value>();
+      nativeQuery.set(asset.Tag.ALIAS, assetAliasForConsole(consoleId));
       try {
-        await resolvedAsset.remove(query);
+        await asset.remove(nativeQuery);
       } catch {
         // 条目已不存在时幂等放行
       }
     }
   }
 
-  return {
-    isTrustedMainFrame,
-    assertTrustedMainFrame,
-    canAccess: (): boolean => !biometricEnabled || unlocked,
+  function canAccess(): boolean {
+    return !biometricEnabled || unlocked;
+  }
 
-    getCachedDeviceToken(consoleId: string): string | null {
-      if (biometricEnabled && !unlocked) return null;
-      return hydratedTokenCache.get(String(consoleId ?? '').trim()) ?? null;
-    },
+  function getCachedDeviceToken(consoleId: string): string | null {
+    if (biometricEnabled && !unlocked) return null;
+    return hydratedTokenCache.get(String(consoleId ?? '').trim()) ?? null;
+  }
 
-    async hydrateConsoleCredential(consoleId: string): Promise<string | null> {
-      const cleanId = String(consoleId ?? '').trim();
-      if (!cleanId) return null;
-      return readHardwareCredential(cleanId);
-    },
+  async function hydrateConsoleCredential(consoleId: string): Promise<string | null> {
+    const cleanId = String(consoleId ?? '').trim();
+    if (!cleanId) return null;
+    return readHardwareCredential(cleanId);
+  }
 
-    async invoke(frame: BridgeFrameContext, method: string, params?: Record<string, unknown>): Promise<unknown> {
-      assertTrustedMainFrame(frame);
-      const args = params ?? {};
+  async function authenticateBiometric(frame: BridgeFrameContext): Promise<BiometricAuthResult> {
+    assertTrustedMainFrame(frame);
+    let res: BiometricAuthResult;
+    if (deps?.biometricVerify) {
+      res = await deps.biometricVerify();
+    } else if (deps?.userAuthApi) {
+      res = await verifyWithInjectedUserAuth(deps.userAuthApi);
+    } else {
+      res = await verifyWithNativeUserAuthKit();
+    }
+    unlocked = Boolean(res.ok);
+    if (res.error) {
+      const outWithErr: BiometricAuthResult = { ok: unlocked, method: res.method ?? 'FACE', error: res.error };
+      return outWithErr;
+    }
+    const out: BiometricAuthResult = { ok: unlocked, method: res.method ?? 'FACE' };
+    return out;
+  }
 
-      switch (method) {
-        case 'authenticateBiometric': {
-          const verify = deps?.biometricVerify ?? (() => verifyWithUserAuthKit(resolvedUserAuth));
-          const res = await verify();
-          unlocked = Boolean(res?.ok);
-          return {
-            ok: unlocked,
-            method: res?.method ?? 'FACE',
-            ...(res?.error ? { error: res.error } : {}),
-          };
-        }
+  async function storeConsoleCredential(frame: BridgeFrameContext, consoleId: string, deviceToken: string): Promise<BridgeAckResult> {
+    assertTrustedMainFrame(frame);
+    const cleanId = String(consoleId ?? '').trim();
+    const cleanTok = String(deviceToken ?? '').trim();
+    if (!cleanId || !cleanTok) throw new Error('INVALID_CREDENTIAL_INPUT');
+    await writeHardwareCredential(cleanId, cleanTok);
+    const ack: BridgeAckResult = { ok: true };
+    return ack;
+  }
 
-        case 'storeConsoleCredential': {
-          const consoleId = String(args.consoleId ?? '').trim();
-          const deviceToken = String(args.deviceToken ?? '').trim();
-          if (!consoleId || !deviceToken) throw new Error('INVALID_CREDENTIAL_INPUT');
-          await writeHardwareCredential(consoleId, deviceToken);
-          return { ok: true };
-        }
+  async function readConsoleCredential(frame: BridgeFrameContext, consoleId: string): Promise<string | null> {
+    assertTrustedMainFrame(frame);
+    const cleanId = String(consoleId ?? '').trim();
+    if (!cleanId) return null;
+    return readHardwareCredential(cleanId);
+  }
 
-        case 'readConsoleCredential': {
-          const consoleId = String(args.consoleId ?? '').trim();
-          if (!consoleId) return null;
-          return readHardwareCredential(consoleId);
-        }
+  async function storeConsoleCatalog(frame: BridgeFrameContext, consoles: PersistedConsoleMeta[]): Promise<BridgeAckResult> {
+    assertTrustedMainFrame(frame);
+    const entries: PersistedConsoleMeta[] = Array.isArray(consoles) ? consoles : [];
+    await writeHardwareCredential(CATALOG_ASSET_KEY, JSON.stringify(entries));
+    const ack: BridgeAckResult = { ok: true };
+    return ack;
+  }
 
-        case 'storeConsoleCatalog': {
-          const entries = Array.isArray(args.consoles) ? args.consoles : [];
-          await writeHardwareCredential(CATALOG_ASSET_KEY, JSON.stringify(entries));
-          return { ok: true };
-        }
+  async function readConsoleCatalog(frame: BridgeFrameContext): Promise<PersistedConsoleMeta[]> {
+    assertTrustedMainFrame(frame);
+    const raw = await readHardwareCredential(CATALOG_ASSET_KEY);
+    const empty: PersistedConsoleMeta[] = [];
+    if (!raw) return empty;
+    try {
+      const parsed: PersistedConsoleMeta[] = JSON.parse(raw) as PersistedConsoleMeta[];
+      return Array.isArray(parsed) ? parsed : empty;
+    } catch {
+      return empty;
+    }
+  }
 
-        case 'readConsoleCatalog': {
-          const raw = await readHardwareCredential(CATALOG_ASSET_KEY);
-          if (!raw) return [];
-          try {
-            const parsed = JSON.parse(raw);
-            return Array.isArray(parsed) ? parsed : [];
-          } catch {
-            return [];
-          }
-        }
+  async function revokeConsoleCredential(frame: BridgeFrameContext, consoleId: string): Promise<RevokeCredentialResult> {
+    assertTrustedMainFrame(frame);
+    const startedAt = Date.now();
+    const cleanId = String(consoleId ?? '').trim();
+    await removeHardwareCredential(cleanId);
+    const fallbackRevoke: RevokePeerResult = { abortedStreams: 0 };
+    const tunnelRevoke = deps?.tunnelClient ? deps.tunnelClient.revokePeer(cleanId) : fallbackRevoke;
+    const elapsedMs = Date.now() - startedAt;
+    if (elapsedMs >= REVOKE_DEADLINE_MS) {
+      throw new Error(`REVOKE_DEADLINE_EXCEEDED: ${elapsedMs}ms`);
+    }
+    const out: RevokeCredentialResult = {
+      ok: true,
+      elapsedMs: elapsedMs,
+      abortedStreams: tunnelRevoke.abortedStreams,
+    };
+    return out;
+  }
 
-        case 'revokeConsoleCredential': {
-          const startedAt = Date.now();
-          const consoleId = String(args.consoleId ?? '').trim();
-          await removeHardwareCredential(consoleId);
-          const tunnelRevoke = deps?.tunnelClient?.revokePeer(consoleId) ?? { abortedStreams: 0 };
-          const elapsedMs = Date.now() - startedAt;
-          if (elapsedMs >= REVOKE_DEADLINE_MS) {
-            throw new Error(`REVOKE_DEADLINE_EXCEEDED: ${elapsedMs}ms`);
-          }
-          return { ok: true, elapsedMs, abortedStreams: tunnelRevoke.abortedStreams };
-        }
-
-        case 'registerPushToken': {
-          const consoleId = String(args.consoleId ?? '').trim();
-          let pushToken = String(args.pushToken ?? '').trim();
-          if (!pushToken && typeof resolvedPush?.getToken === 'function') {
-            pushToken = String((await resolvedPush.getToken()) ?? '').trim();
-          }
-          if (!consoleId || !pushToken) throw new Error('INVALID_PUSH_TOKEN');
-          const payload = { token: pushToken, platform: HARMONY_PUSH_PLATFORM as 'harmony' };
-          if (deps?.sendPushRegistration) {
-            const report = await deps.sendPushRegistration(consoleId, payload);
-            if (report?.harmonySelfClassification) {
-              harmonySelfClassification = report.harmonySelfClassification;
-            }
-            return { ...report, platform: HARMONY_PUSH_PLATFORM };
-          }
-          if (deps?.tunnelClient) {
-            const res = await deps.tunnelClient.fetchForConsole(consoleId, '/api/mobile/push-token', {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify(payload),
-            });
-            const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-            if (typeof body.harmonySelfClassification === 'string') {
-              harmonySelfClassification = body.harmonySelfClassification as 'unconfigured' | 'pending' | 'approved';
-            }
-            return { ok: res.ok, platform: HARMONY_PUSH_PLATFORM, harmonySelfClassification };
-          }
-          throw new Error('PUSH_TRANSPORT_UNAVAILABLE: 未绑定控制台通道，无法上报 PushKit 令牌');
-        }
-
-        case 'scanQrCode': {
-          if (deps?.scanBarcodeImpl) {
-            return decodeHarmonyBindQr(await deps.scanBarcodeImpl());
-          }
-          if (typeof resolvedScanBarcode?.startScanForResult !== 'function') {
-            return { ok: false, error: 'SCAN_KIT_UNAVAILABLE' };
-          }
-          const scanRes = await resolvedScanBarcode.startScanForResult(deps?.context, {
-            scanTypes: [qrScanType],
-            enableMultiMode: true,
-            enableAlbum: true,
-          });
-          const rawValues = Array.isArray(scanRes)
-            ? scanRes.map(item => String(item?.originalValue ?? ''))
-            : [String(scanRes?.originalValue ?? '')];
-          return decodeHarmonyBindQr(rawValues);
-        }
-
-        case 'pickQrFromGallery': {
-          if (deps?.pickQrImpl) {
-            return decodeHarmonyBindQr(await deps.pickQrImpl());
-          }
-          if (typeof resolvedPicker?.PhotoViewPicker !== 'function' || typeof resolvedDetectBarcode?.decode !== 'function') {
-            return { ok: false, error: 'PHOTO_PICKER_UNAVAILABLE' };
-          }
-          const viewPicker = new resolvedPicker.PhotoViewPicker(deps?.context);
-          const picked = await viewPicker.select({
-            MIMEType: resolvedPicker.PhotoViewMIMETypes?.IMAGE_TYPE ?? 'image/*',
-            maxSelectNumber: 1,
-          });
-          const uri = String(picked?.photoUris?.[0] ?? '').trim();
-          if (!uri) return { ok: false, error: 'PICK_CANCELLED' };
-          const decoded = await resolvedDetectBarcode.decode({ uri }, { scanTypes: [qrScanType] });
-          const rawValues = Array.isArray(decoded) ? decoded.map(item => String(item?.originalValue ?? '')) : [];
-          return decodeHarmonyBindQr(rawValues);
-        }
-
-        case 'pairWifiSixDigit': {
-          if (!deps?.tunnelClient?.pairWithSixDigitCode) throw new Error('WIFI_PAIR_UNAVAILABLE');
-          return deps.tunnelClient.pairWithSixDigitCode({
-            host: String(args.host ?? '255.255.255.255'),
-            tcpPort: Number(args.tcpPort ?? 0),
-            pairCode: String(args.pairCode ?? ''),
-            deviceName: String(args.deviceName ?? 'HUAWEI Pura X Max'),
-          });
-        }
-
-        case 'checkHarmonyUpdate': {
-          const consoleId = String(args.consoleId ?? '').trim();
-          const currentVersion = encodeURIComponent(String(args.currentVersion ?? '2.3.1'));
-          if (!deps?.tunnelClient || !consoleId) {
-            throw new Error('TUNNEL_UNAVAILABLE: 请先绑定并连接控制台再检查更新');
-          }
-          const res = await deps.tunnelClient.fetchForConsole(
-            consoleId,
-            `/api/mobile/update-check?kind=harmony&currentVersion=${currentVersion}`,
-          );
-          return res.json();
-        }
-
-        case 'getDevicePreferences': {
-          return {
-            platform: HARMONY_PUSH_PLATFORM,
-            bundleName: 'cool.autoloop.console.hm',
-            biometricEnabled,
-            fontScale,
-            harmonySelfClassification,
-          };
-        }
-
-        case 'setDevicePreferences': {
-          if (typeof args.biometricEnabled === 'boolean') biometricEnabled = args.biometricEnabled;
-          if (typeof args.fontScale === 'number' && args.fontScale >= 0.85 && args.fontScale <= 1.35) {
-            fontScale = args.fontScale;
-          }
-          return { ok: true, biometricEnabled, fontScale };
-        }
-
-        default:
-          throw new Error(`UNKNOWN_BRIDGE_METHOD: ${method}`);
+  async function registerPushToken(
+    frame: BridgeFrameContext,
+    consoleId: string,
+    explicitPushToken?: string,
+  ): Promise<PushRegistrationReport> {
+    assertTrustedMainFrame(frame);
+    const cleanId = String(consoleId ?? '').trim();
+    let pushToken = String(explicitPushToken ?? '').trim();
+    if (!pushToken) {
+      if (deps?.pushApi && typeof deps.pushApi.getToken === 'function') {
+        pushToken = String((await deps.pushApi.getToken()) ?? '').trim();
+      } else if (typeof pushService.getToken === 'function') {
+        pushToken = String((await pushService.getToken()) ?? '').trim();
       }
-    },
+    }
+    if (!cleanId || !pushToken) {
+      if (!deps?.tunnelClient && !deps?.sendPushRegistration) {
+        throw new Error('PUSH_TRANSPORT_UNAVAILABLE: 未绑定控制台通道，无法上报 PushKit 令牌');
+      }
+      throw new Error('INVALID_PUSH_TOKEN');
+    }
+    const payload: PushRegistrationPayload = { token: pushToken, platform: 'harmony' };
+    if (deps?.sendPushRegistration) {
+      const report = await deps.sendPushRegistration(cleanId, payload);
+      if (report.harmonySelfClassification) {
+        harmonySelfClassification = report.harmonySelfClassification;
+      }
+      const out: PushRegistrationReport = {
+        ok: report.ok,
+        platform: HARMONY_PUSH_PLATFORM,
+        harmonyPushConfigured: report.harmonyPushConfigured,
+        harmonySelfClassification: report.harmonySelfClassification ?? harmonySelfClassification,
+      };
+      return out;
+    }
+    if (deps?.tunnelClient) {
+      const headers: Record<string, string> = { 'content-type': 'application/json' };
+      const init: HarmonyFetchInit = {
+        method: 'POST',
+        headers: headers,
+        body: JSON.stringify(payload),
+      };
+      const res = await deps.tunnelClient.fetchForConsole(cleanId, '/api/mobile/push-token', init);
+      let rawText = '{}';
+      try {
+        rawText = await res.text();
+      } catch {
+        rawText = '{}';
+      }
+      try {
+        const body: PushTokenUpstreamBody = JSON.parse(rawText || '{}') as PushTokenUpstreamBody;
+        const normalized = normalizeClassification(body.harmonySelfClassification);
+        if (normalized) harmonySelfClassification = normalized;
+      } catch {
+        // ignore malformed upstream body
+      }
+      const out: PushRegistrationReport = {
+        ok: res.ok,
+        platform: HARMONY_PUSH_PLATFORM,
+        harmonySelfClassification: harmonySelfClassification,
+      };
+      return out;
+    }
+    throw new Error('PUSH_TRANSPORT_UNAVAILABLE: 未绑定控制台通道，无法上报 PushKit 令牌');
+  }
+
+  async function scanQrCode(frame: BridgeFrameContext): Promise<QrDecodeResult> {
+    assertTrustedMainFrame(frame);
+    if (deps?.scanBarcodeImpl) {
+      return decodeHarmonyBindQr(await deps.scanBarcodeImpl());
+    }
+    if (deps?.scanBarcodeApi && typeof deps.scanBarcodeApi.startScanForResult === 'function') {
+      const opts: ScanOptionsLike = { scanTypes: [11], enableMultiMode: true, enableAlbum: true };
+      const scanRes = await deps.scanBarcodeApi.startScanForResult(deps.context ?? deps.abilityContext, opts);
+      const rawValues: string[] = Array.isArray(scanRes)
+        ? scanRes.map((item: ScanResultItemLike) => String(item?.originalValue ?? ''))
+        : [String((scanRes as ScanResultItemLike)?.originalValue ?? '')];
+      return decodeHarmonyBindQr(rawValues);
+    }
+    if (deps?.abilityContext && typeof scanBarcode.startScanForResult === 'function') {
+      try {
+        const nativeOpts: scanBarcode.ScanOptions = {
+          scanTypes: [scanCore.ScanType.QR_CODE],
+          enableMultiMode: true,
+          enableAlbum: true,
+        };
+        const nativeRes = await scanBarcode.startScanForResult(deps.abilityContext, nativeOpts);
+        return decodeHarmonyBindQr([String(nativeRes?.originalValue ?? '')]);
+      } catch {
+        const failRes: QrDecodeResult = { ok: false, error: 'SCAN_KIT_UNAVAILABLE' };
+        return failRes;
+      }
+    }
+    const unavailable: QrDecodeResult = { ok: false, error: 'SCAN_KIT_UNAVAILABLE' };
+    return unavailable;
+  }
+
+  async function pickQrFromGallery(frame: BridgeFrameContext): Promise<QrDecodeResult> {
+    assertTrustedMainFrame(frame);
+    if (deps?.pickQrImpl) {
+      return decodeHarmonyBindQr(await deps.pickQrImpl());
+    }
+    if (
+      deps?.pickerApi &&
+      typeof deps.pickerApi.createPhotoViewPicker === 'function' &&
+      deps?.detectBarcodeApi &&
+      typeof deps.detectBarcodeApi.decode === 'function'
+    ) {
+      const viewPicker = deps.pickerApi.createPhotoViewPicker();
+      const selectOpts: PhotoSelectOptionsLike = {
+        MIMEType: deps.pickerApi.PhotoViewMIMETypes?.IMAGE_TYPE ?? 'image/*',
+        maxSelectNumber: 1,
+      };
+      const picked = await viewPicker.select(selectOpts);
+      const uri = String(picked?.photoUris?.[0] ?? '').trim();
+      if (!uri) {
+        const cancelled: QrDecodeResult = { ok: false, error: 'PICK_CANCELLED' };
+        return cancelled;
+      }
+      const imgInput: DetectInputImageLike = { uri: uri };
+      const detectOpts: DetectScanOptionsLike = { scanTypes: [11] };
+      const decoded = await deps.detectBarcodeApi.decode(imgInput, detectOpts);
+      const rawValues: string[] = Array.isArray(decoded)
+        ? decoded.map((item: ScanResultItemLike) => String(item?.originalValue ?? ''))
+        : [];
+      return decodeHarmonyBindQr(rawValues);
+    }
+    try {
+      const nativePicker = new picker.PhotoViewPicker();
+      const nativeSelect = new picker.PhotoSelectOptions();
+      nativeSelect.MIMEType = picker.PhotoViewMIMETypes.IMAGE_TYPE;
+      nativeSelect.maxSelectNumber = 1;
+      const picked = await nativePicker.select(nativeSelect);
+      const uri = String(picked?.photoUris?.[0] ?? '').trim();
+      if (!uri) {
+        const cancelled: QrDecodeResult = { ok: false, error: 'PICK_CANCELLED' };
+        return cancelled;
+      }
+      const inputImg: detectBarcode.InputImage = { uri: uri };
+      const scanOpts: scanBarcode.ScanOptions = { scanTypes: [scanCore.ScanType.QR_CODE] };
+      const decoded = await detectBarcode.decode(inputImg, scanOpts);
+      const values: string[] = Array.isArray(decoded)
+        ? decoded.map((item: scanBarcode.ScanResult) => String(item?.originalValue ?? ''))
+        : [];
+      return decodeHarmonyBindQr(values);
+    } catch {
+      const unavailable: QrDecodeResult = { ok: false, error: 'PHOTO_PICKER_UNAVAILABLE' };
+      return unavailable;
+    }
+  }
+
+  async function pairWifiSixDigit(frame: BridgeFrameContext, input: WifiPairInput): Promise<HarmonyPeerRecord> {
+    assertTrustedMainFrame(frame);
+    if (!deps?.tunnelClient || typeof deps.tunnelClient.pairWithSixDigitCode !== 'function') {
+      throw new Error('WIFI_PAIR_UNAVAILABLE');
+    }
+    return deps.tunnelClient.pairWithSixDigitCode(input);
+  }
+
+  async function checkHarmonyUpdate(
+    frame: BridgeFrameContext,
+    consoleId: string,
+    currentVersion?: string,
+  ): Promise<HarmonyUpdateCheckResult> {
+    assertTrustedMainFrame(frame);
+    const cleanId = String(consoleId ?? '').trim();
+    const ver = encodeURIComponent(String(currentVersion ?? '2.3.1'));
+    if (!deps?.tunnelClient || !cleanId) {
+      throw new Error('TUNNEL_UNAVAILABLE: 请先绑定并连接控制台再检查更新');
+    }
+    const res = await deps.tunnelClient.fetchForConsole(
+      cleanId,
+      `/api/mobile/update-check?kind=harmony&currentVersion=${ver}`,
+    );
+    const raw = await res.text();
+    return JSON.parse(raw) as HarmonyUpdateCheckResult;
+  }
+
+  async function getDevicePreferences(frame: BridgeFrameContext): Promise<DevicePreferencesState> {
+    assertTrustedMainFrame(frame);
+    const state: DevicePreferencesState = {
+      platform: HARMONY_PUSH_PLATFORM,
+      bundleName: 'cool.autoloop.console.hm',
+      biometricEnabled: biometricEnabled,
+      fontScale: fontScale,
+      harmonySelfClassification: harmonySelfClassification,
+    };
+    return state;
+  }
+
+  async function setDevicePreferences(
+    frame: BridgeFrameContext,
+    prefs: NativeBridgeInvokeParams,
+  ): Promise<DevicePreferencesUpdateResult> {
+    assertTrustedMainFrame(frame);
+    if (typeof prefs.biometricEnabled === 'boolean') {
+      biometricEnabled = prefs.biometricEnabled;
+    }
+    if (typeof prefs.fontScale === 'number' && prefs.fontScale >= 0.85 && prefs.fontScale <= 1.35) {
+      fontScale = prefs.fontScale;
+    }
+    const updated: DevicePreferencesUpdateResult = {
+      ok: true,
+      biometricEnabled: biometricEnabled,
+      fontScale: fontScale,
+    };
+    return updated;
+  }
+
+  async function invoke(
+    frame: BridgeFrameContext,
+    method: string,
+    params?: NativeBridgeInvokeParams,
+  ): Promise<NativeBridgeInvokeResult> {
+    assertTrustedMainFrame(frame);
+    const emptyArgs: NativeBridgeInvokeParams = {};
+    const args: NativeBridgeInvokeParams = params ?? emptyArgs;
+
+    switch (method) {
+      case 'authenticateBiometric':
+        return authenticateBiometric(frame);
+      case 'storeConsoleCredential':
+        return storeConsoleCredential(frame, String(args.consoleId ?? ''), String(args.deviceToken ?? ''));
+      case 'readConsoleCredential':
+        return readConsoleCredential(frame, String(args.consoleId ?? ''));
+      case 'storeConsoleCatalog':
+        return storeConsoleCatalog(frame, Array.isArray(args.consoles) ? args.consoles : []);
+      case 'readConsoleCatalog':
+        return readConsoleCatalog(frame);
+      case 'revokeConsoleCredential':
+        return revokeConsoleCredential(frame, String(args.consoleId ?? ''));
+      case 'registerPushToken':
+        return registerPushToken(frame, String(args.consoleId ?? ''), args.pushToken);
+      case 'scanQrCode':
+        return scanQrCode(frame);
+      case 'pickQrFromGallery':
+        return pickQrFromGallery(frame);
+      case 'pairWifiSixDigit': {
+        const wifiInput: WifiPairInput = {
+          host: String(args.host ?? '255.255.255.255'),
+          tcpPort: Number(args.tcpPort ?? 0),
+          pairCode: String(args.pairCode ?? ''),
+          deviceName: String(args.deviceName ?? 'HUAWEI Pura X Max'),
+        };
+        return pairWifiSixDigit(frame, wifiInput);
+      }
+      case 'checkHarmonyUpdate':
+        return checkHarmonyUpdate(frame, String(args.consoleId ?? ''), args.currentVersion);
+      case 'getDevicePreferences':
+        return getDevicePreferences(frame);
+      case 'setDevicePreferences':
+        return setDevicePreferences(frame, args);
+      default:
+        throw new Error(`UNKNOWN_BRIDGE_METHOD: ${method}`);
+    }
+  }
+
+  const bridge: NativeCapabilitiesBridge = {
+    isTrustedMainFrame: isTrustedMainFrame,
+    assertTrustedMainFrame: assertTrustedMainFrame,
+    canAccess: canAccess,
+    getCachedDeviceToken: getCachedDeviceToken,
+    hydrateConsoleCredential: hydrateConsoleCredential,
+    authenticateBiometric: authenticateBiometric,
+    storeConsoleCredential: storeConsoleCredential,
+    readConsoleCredential: readConsoleCredential,
+    storeConsoleCatalog: storeConsoleCatalog,
+    readConsoleCatalog: readConsoleCatalog,
+    revokeConsoleCredential: revokeConsoleCredential,
+    registerPushToken: registerPushToken,
+    scanQrCode: scanQrCode,
+    pickQrFromGallery: pickQrFromGallery,
+    pairWifiSixDigit: pairWifiSixDigit,
+    checkHarmonyUpdate: checkHarmonyUpdate,
+    getDevicePreferences: getDevicePreferences,
+    setDevicePreferences: setDevicePreferences,
+    invoke: invoke,
   };
+  return bridge;
 }
