@@ -37,7 +37,7 @@ public class AutoLoopSecureStorage extends Plugin {
   private static final String KEY_CONSOLES = "consoles";
   private static final String KEY_CURRENT_CONSOLE = "current-console";
   private static final String TOKEN_SUFFIX = ":device-token";
-  private static final Pattern TOKEN_KEY = Pattern.compile("^[A-Za-z0-9.\\-\\[\\]:]{1,300}:device-token$");
+  private static final Pattern TOKEN_KEY = Pattern.compile("^[A-Za-z0-9._\\-\\[\\]:]{1,300}:device-token$");
   static final String ERR_STORAGE = "AUTOLOOP_STORAGE_UNAVAILABLE";
   static final String ERR_KEY = "AUTOLOOP_STORAGE_INVALID_KEY";
 

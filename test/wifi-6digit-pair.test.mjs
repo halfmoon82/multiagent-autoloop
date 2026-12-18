@@ -479,3 +479,53 @@ test('公网绑定入口拒收 6 位对位码且不计错码：bindDevice/consum
   const bound = store.bindDevice({ qrPayload: binding.qrPayload, name: '合法手机', platform: 'Android' });
   assert.match(bound.deviceToken, /^[0-9a-f]{64}$/);
 });
+
+test('原生 discoverWifi：广播无回应时退到本网段单播探测，且只认协议合法回包', () => {
+  const src = readFileSync(new URL('../mobile/app/native/java/cool/autoloop/console/vpn/AutoLoopVpnBridge.java', import.meta.url), 'utf8');
+  assert.match(src, /for \(int i = 1; i <= 254; i\+\+\)/, '缺少 /24 单播扫描回退');
+  assert.match(src, /catch \(Exception broadcastFailed\)/, "广播发送失败也必须继续单播回退");
+  assert.match(src, /catch \(Exception oneFailed\)/, "单个地址发送失败不得中止整段扫描");
+  assert.match(src, /localIpv4Prefix\(\)/);
+  assert.match(src, /getName\(\)\.startsWith\("wlan"\)/, "扫描网段必须取 Wi-Fi 网卡，不能取蜂窝网卡");
+  assert.match(src, /"nomoto-wifi-pair-v1"\.equals\(parsed\.optString\("protocol"\)\)/, '回包必须校验协议字段');
+});
+
+test('原生配对：清单放开明文仅为私网 HTTP，且 Java 只接受私网 IPv4 字面量', () => {
+  const add = readFileSync(new URL('../mobile/app/native/manifest-additions.xml', import.meta.url), 'utf8');
+  assert.match(add, /<application android:usesCleartextTraffic="true">/);
+  const src = readFileSync(new URL('../mobile/app/native/java/cool/autoloop/console/vpn/AutoLoopVpnBridge.java', import.meta.url), 'utf8');
+  assert.match(src, /!isPrivateIpv4Literal\(host\)/, '兑换前必须校验 host 是私网 IP');
+  const main = readFileSync(new URL('../mobile/app/native/java/cool/autoloop/console/MainActivity.java', import.meta.url), 'utf8');
+  assert.match(main, /registerPlugin\(AutoLoopVpnBridge\.class\)/, 'AutoLoopVpnBridge 必须在 MainActivity 注册，否则 6 位码原生桥不存在');
+});
+
+test('原生 X25519：Java 手拼 SPKI 前缀与 Node 导出的 x25519 SPKI 前缀一致，且不再依赖系统 JCA 的 X25519', async () => {
+  const { generateKeyPairSync } = await import('node:crypto');
+  const der = generateKeyPairSync('x25519').publicKey.export({ type: 'spki', format: 'der' });
+  const src = readFileSync(new URL('../mobile/app/native/java/cool/autoloop/console/vpn/AutoLoopVpnBridge.java', import.meta.url), 'utf8');
+  const m = /X25519_SPKI_PREFIX = \{([^}]+)\}/.exec(src);
+  assert.ok(m, '缺少 X25519_SPKI_PREFIX');
+  const prefix = Buffer.from(m[1].split(',').map(x => Number(x.trim())));
+  assert.equal(prefix.toString('hex'), der.subarray(0, 12).toString('hex'));
+  assert.equal(der.length, 44);
+  assert.doesNotMatch(src, /getInstance\("X25519"\)/, 'vivo 等机型系统 JCA 无 X25519，必须走 Tink');
+});
+
+test('原生安全存储键名正则必须接受 JS 实际生成的 con_<hex>:device-token（否则 vivo 上绑定成功也存不下凭证）', async () => {
+  const { consoleTokenKey } = await import('../mobile/app/www/shell.mjs');
+  const java = readFileSync(new URL('../mobile/app/native/java/cool/autoloop/console/auth/AutoLoopSecureStorage.java', import.meta.url), 'utf8');
+  const m = /TOKEN_KEY = Pattern\.compile\("(.+?)"\)/.exec(java);
+  assert.ok(m, '缺少 TOKEN_KEY');
+  const re = new RegExp(m[1].replace(/\\\\/g, '\\'));
+  for (const key of [
+    consoleTokenKey('https://relay.westatement.cn', 'peer_6367d304c7280770f729e375'),
+    consoleTokenKey('https://192.168.50.214:60160'),
+  ]) assert.ok(re.test(key), `原生键名正则拒绝了 ${key}`);
+});
+
+test('壳：已绑定 peerId 的局域网 http 端点可建客户端，无 peerId 的私网 http 仍被拒', async () => {
+  const { createMobileClient } = await import('../mobile/app/www/shell.mjs');
+  assert.doesNotThrow(() => createMobileClient({ base: 'http://192.168.50.214:54259', allowPrivateLanHttp: true }));
+  assert.throws(() => createMobileClient({ base: 'http://192.168.50.214:54259' }), /HTTPS/);
+  assert.throws(() => createMobileClient({ base: 'http://203.0.113.9', allowPrivateLanHttp: true }), /HTTPS/);
+});
