@@ -103,3 +103,24 @@
 .preflight-row p{margin:2px 0 0;font-size:12px;color:var(--muted);overflow-wrap:anywhere}.check-icon{font-weight:700}.preflight-row.good .check-icon{color:var(--accent)}.preflight-row.warn .check-icon{color:var(--warning)}
 @media(max-width:900px){.dag-layout,.authorize-layout,.preflight-layout{grid-template-columns:minmax(0,1fr)}.run-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.confirmation-summary{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:560px){.overview-progress{grid-template-columns:minmax(0,1fr);height:540px;gap:10px}.overview-node{border-left:0;border-top:1px solid var(--line);padding:10px 0 0}.dag-visual{grid-template-columns:minmax(0,1fr)}.wave{grid-template-columns:minmax(0,1fr)}.wave-nodes{grid-template-columns:minmax(0,1fr)}.permission-grid{grid-template-columns:minmax(0,1fr)}.dag-overview-list{padding:0 10px 12px}.authorize-picker{flex-direction:column;align-items:stretch}.waves-panel .wave{padding:10px}}
+
+/* 鸿蒙 Pura X Max 多活跃 DAG 粘性切换胶囊（[data-harmony-dag-capsule]）+ RING_BULGE 扇区膨出单主舞台 + 归档折叠 */
+.harmony-dag-stage[hidden]{display:none!important}
+html[data-shell="harmony"] #harmony-dag-stage:not([hidden])~#dag-detail,html[data-shell="harmony"] #harmony-dag-stage:not([hidden])~#dag-history{display:none}
+.harmony-dag-workbench{display:flex;flex-direction:column;gap:10px}
+.harmony-dag-main-stage{padding:12px 14px}
+.harmony-dag-stage-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap}
+.harmony-dag-stage-title{font-size:13.5px;color:var(--ink)}
+.harmony-dag-capsules{position:sticky;top:0;z-index:5;display:flex;gap:6px;overflow-x:auto;padding:4px 0 8px;margin-bottom:8px;background:var(--surface);border-bottom:1px dashed var(--line)}
+.harmony-dag-capsule[data-harmony-dag-capsule]{display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:999px;border:1px solid var(--line);background:#f7fbf9;color:var(--accent-dark);font-size:11.5px;font-weight:700;white-space:nowrap;flex:none}
+.harmony-dag-capsule[data-harmony-dag-capsule].active{background:var(--ink);border-color:var(--ink);color:#fff}
+.harmony-dag-archive-toggle{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:11px 14px;border:0;background:none;font-size:12.5px;font-weight:650;color:var(--ink)}
+.harmony-dag-archive-list{border-top:1px solid var(--line);padding:8px 14px;display:flex;flex-direction:column;gap:6px}
+.harmony-dag-archive-list[hidden]{display:none!important}
+.harmony-dag-archive-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;padding:4px 0}
+html[data-shell="harmony"][data-fold-mode="outer"] #harmony-dag-stage .overview-progress{grid-template-columns:minmax(0,1fr);height:auto;gap:12px}
+html[data-shell="harmony"][data-fold-mode="outer"] #harmony-dag-stage .overview-node{border-left:0;border-top:1px solid var(--line);padding:10px 0 0;max-height:280px}
+.harmony-dag-workbench.is-compact .harmony-dag-main-stage{padding:8px}
+.harmony-dag-workbench.is-compact .overview-progress{grid-template-columns:minmax(0,1fr);height:auto;gap:8px}
+.harmony-dag-workbench.is-compact .overview-ring-frame,.harmony-dag-workbench.is-compact .overview-ring-svg{width:210px;height:210px}
+.harmony-dag-workbench.is-compact .overview-node{border-left:0;border-top:1px solid var(--line);padding:8px 0 0;max-height:200px}

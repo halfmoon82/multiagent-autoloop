@@ -27,6 +27,7 @@
     <button class="nav-item active" data-view="overview" aria-current="page">总览</button>
     <button class="nav-item" data-view="rules">调度规则</button>
     <button class="nav-item" data-view="sessions">会话管理 <span id="session-nav-count" class="count info" hidden>0</span></button>
+    <button class="harmony-dag-nav" data-view="dag" type="button" hidden>DAG <span id="dag-nav-count" class="count info" hidden>0</span></button>
     <button class="nav-item" data-view="runs">执行轮次</button>
     <button class="nav-item" data-view="cards">待我处理 <span id="card-count" class="count" hidden>0</span></button>
     <button class="nav-item" data-view="admin">管理后台</button>
@@ -79,6 +80,7 @@
     <section id="view-dag" class="view" hidden aria-label="DAG 运行详情">
       <div class="dag-toolbar"><button id="dag-new" class="button secondary" type="button">新建 DAG（执行授权）</button></div>
       <div id="dag-state" class="state-banner" role="status" hidden></div>
+      <div id="harmony-dag-stage" class="harmony-dag-stage" hidden></div>
       <div id="dag-detail" class="dag-detail-host"></div>
       <div id="dag-history"></div>
     </section>
