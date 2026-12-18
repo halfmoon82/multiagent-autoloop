@@ -60,12 +60,12 @@ export function createHarmonyShellController({ bridge }) {
       return bridge.bindConsole({ bindCode: clean, deviceName: deviceName.trim(), consoleName: consoleName.trim() });
     },
     discoverWifiConsoles: () => bridge.discoverWifiConsoles(),
-    async bindByWifiPin({ pairCode, deviceName = '', host = '', tcpPort = 0 } = {}) {
+    async bindByWifiPin({ pairCode, deviceName = '', host = '', tcpPort = 0, consoleName = '' } = {}) {
       const cleanPin = String(pairCode ?? '').replace(/[\s-]+/g, '');
       if (!isValidSixDigitPin(cleanPin)) {
         throw new Error('请输入电脑屏幕上的 6 位数字对位码');
       }
-      return bridge.pairWifiSixDigit({ pairCode: cleanPin, deviceName: deviceName.trim(), host, tcpPort });
+      return bridge.pairWifiSixDigit({ pairCode: cleanPin, deviceName: deviceName.trim(), host, tcpPort, consoleName: String(consoleName ?? '').trim() });
     },
     scanQrCode: () => bridge.scanQrCode(),
     pickQrFromGallery: () => bridge.pickQrFromGallery(),
@@ -79,6 +79,22 @@ export function createHarmonyShellController({ bridge }) {
   };
 }
 
+// ArkWeb 的 registerJavaScriptProxy 在页面加载之后才把桥注入 window（真机实测）；
+// 脚本执行那一刻读不到就 return 会让整页按钮永远没有事件，所以必须等桥就绪再挂载。
+const BRIDGE_WAIT_STEP_MS = 50;
+const BRIDGE_WAIT_MAX_MS = 15000;
+
+function mountWhenBridgeReady(waitedMs = 0) {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+  if (window.nomotoHarmonyShell) { mountHarmonyShellDom(); return; }
+  if (waitedMs >= BRIDGE_WAIT_MAX_MS) {
+    const status = document.getElementById('bind-status') || document.getElementById('unlock-status');
+    if (status) status.textContent = '原生桥未就绪，请退出并重新打开 NoMoTo；若反复出现请反馈。';
+    return;
+  }
+  setTimeout(() => mountWhenBridgeReady(waitedMs + BRIDGE_WAIT_STEP_MS), BRIDGE_WAIT_STEP_MS);
+}
+
 function mountHarmonyShellDom() {
   if (typeof document === 'undefined' || typeof window === 'undefined') return;
   const bridge = window.nomotoHarmonyShell;
@@ -87,7 +103,7 @@ function mountHarmonyShellDom() {
   const $ = id => document.getElementById(id);
 
   let showBindOverlay = false;
-  let discoveredWifiHost = { host: '', tcpPort: 0 };
+  let discoveredWifiHost = { host: '', tcpPort: 0, consoleName: '' };
 
   const applyFold = () => {
     const mode = ctrl.syncFoldMode(window.innerWidth || 800);
@@ -226,7 +242,7 @@ function mountHarmonyShellDom() {
     const bindStatus = $('bind-status');
     try {
       const found = await ctrl.discoverWifiConsoles();
-      discoveredWifiHost = { host: found?.host || '', tcpPort: Number(found?.tcpPort || 0) };
+      discoveredWifiHost = { host: found?.host || '', tcpPort: Number(found?.tcpPort || 0), consoleName: String(found?.consoleName || '') };
       if (bindStatus) bindStatus.textContent = `已发现同 Wi-Fi 控制台 ${found?.consoleName || discoveredWifiHost.host}，请输入 6 位对位码`;
     } catch (err) {
       if (bindStatus) bindStatus.textContent = err?.message || '未发现已开启配对窗口的同 Wi-Fi 控制台';
@@ -241,6 +257,7 @@ function mountHarmonyShellDom() {
         deviceName: $('input-device-name')?.value || 'HUAWEI Pura X Max',
         host: discoveredWifiHost.host,
         tcpPort: discoveredWifiHost.tcpPort,
+        consoleName: ($('input-console-alias')?.value || '').trim() || discoveredWifiHost.consoleName,
       });
       showBindOverlay = false;
       if (bindStatus) bindStatus.textContent = '同 Wi-Fi 6 位码绑定成功';
@@ -393,6 +410,17 @@ function mountHarmonyShellDom() {
   });
 
   renderShellState();
+
+  // 原生侧状态（恢复控制台、偏好、标签离线等）变化不会主动通知壳页面，只在用户点页面按钮时才重绘，
+  // 真机上表现为「状态已解锁却仍显示解锁页」。这里定期比对状态签名，变化才重绘。
+  let lastStateSig = '';
+  const syncShellState = () => {
+    try {
+      const sig = JSON.stringify(ctrl.getShellState());
+      if (sig !== lastStateSig) { lastStateSig = sig; renderShellState(); }
+    } catch { /* 桥暂不可用时下一轮再试 */ }
+  };
+  if (typeof window.setInterval === 'function') window.setInterval(syncShellState, 800);
 }
 
-mountHarmonyShellDom();
+mountWhenBridgeReady();

@@ -27,9 +27,14 @@ button { cursor: pointer; }
   gap: 8px;
   border-bottom: 1px solid var(--line);
   flex: none;
+  /* 窄屏下按钮太多时横向滚动，而不是把标签挤成圆点、徽标竖排（真机实测） */
+  overflow-x: auto;
+  overflow-y: hidden;
 }
+.hm-tabbar > * { flex: none; }
+.badge { white-space: nowrap; }
 
-.tabs-list { display: flex; align-items: flex-end; gap: 6px; overflow-x: auto; flex: 1; min-width: 0; align-self: flex-end; }
+.tabs-list { display: flex; align-items: flex-end; gap: 6px; overflow-x: auto; flex: 1 0 auto; min-width: 0; align-self: flex-end; }
 .ctab {
   display: inline-flex;
   align-items: center;
@@ -43,6 +48,9 @@ button { cursor: pointer; }
   border: 1px solid transparent;
   border-bottom: 0;
   white-space: nowrap;
+  max-width: 52vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .ctab.active { background: var(--surface); color: var(--ink); border-color: var(--line); }
 
@@ -133,3 +141,6 @@ html[data-fold-mode="outer"] .add-tab { padding: 4px 8px; font-size: 11.5px; }
 .dl-popup-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .dl-popup-head h3 { margin: 0; font-size: 14px; }
 .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; }
+
+/* 带 display 的类（弹层、徽标、胶囊）会盖掉 hidden 属性，导致启动后弹层永远显示（真机验证发现）。必须最后兜底。 */
+[hidden] { display: none !important; }

@@ -590,6 +590,7 @@ export interface WifiPairInput {
   tcpPort?: number;
   pairCode: string;
   deviceName?: string;
+  consoleName?: string;
 }
 
 export interface WifiDiscoverOptions {
