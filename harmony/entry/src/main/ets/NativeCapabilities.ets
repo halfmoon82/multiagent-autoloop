@@ -1,6 +1,7 @@
 // 鸿蒙原生能力桥（PushKit platform:'harmony'、userAuth 面容/指纹门禁、asset 硬件安全存储、ScanKit/图库识码）：
 // 严格执行 isMainFrame === true && origin === 'nomoto://console' 顶层来源守卫，对插件无源沙箱 iframe 零暴露。
 import type { common } from '@kit.AbilityKit';
+import type { BusinessError } from '@kit.BasicServicesKit';
 import { pushService } from '@kit.PushKit';
 import { userAuth } from '@kit.UserAuthenticationKit';
 import { asset } from '@kit.AssetStoreKit';
@@ -508,7 +509,13 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
   function getDeviceInstallId(): Promise<string> {
     if (installIdPromise) return installIdPromise;
     installIdPromise = (async (): Promise<string> => {
-      const stored = await readHardwareCredential(INSTALL_ID_ASSET_KEY);
+      let stored: string | null = null;
+      try {
+        stored = await readHardwareCredential(INSTALL_ID_ASSET_KEY);
+      } catch (err) {
+        // AssetStore rejects an absent alias instead of returning an empty result.
+        if ((err as BusinessError)?.code !== 24000002) throw err;
+      }
       if (stored) {
         if (!/^[A-Za-z0-9._:-]{3,128}$/.test(stored)) throw new Error('INVALID_INSTALL_ID');
         return stored;

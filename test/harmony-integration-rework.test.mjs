@@ -53,17 +53,24 @@ function assetStore() {
     async add(attrs) { rows.set(Buffer.from(attrs.get(2)).toString(), attrs.get(1)); },
     async query(attrs) {
       const found = rows.get(Buffer.from(attrs.get(2)).toString());
-      return found ? [new Map([[1, found]])] : [];
+      if (!found) throw Object.assign(new Error('The asset is not found.'), { code: 24000002 });
+      return [new Map([[1, found]])];
     },
     async remove(attrs) { rows.delete(Buffer.from(attrs.get(2)).toString()); },
   };
 }
 
-async function runtimeFixture({ assets = assetStore(), fetchImpl, pairExchangeImpl } = {}) {
+async function runtimeFixture({ assets = assetStore(), nativeAsset = false, fetchImpl, pairExchangeImpl } = {}) {
+  if (nativeAsset) {
+    Object.assign(globalThis.__harmonyReworkKits.asset, assets, {
+      Tag: { SECRET: 1, ALIAS: 2, ACCESSIBILITY: 3, CONFLICT_RESOLUTION: 4, RETURN_TYPE: 5 },
+      Accessibility: { DEVICE_FIRST_UNLOCKED: 1 }, ConflictResolution: { OVERWRITE: 1 }, ReturnType: { ALL: 0 },
+    });
+  }
   const mod = await import(arkUrl('EntryAbility'));
   const requests = [];
   const runtime = mod.createHarmonyStageRuntime({
-    assetApi: assets,
+    assetApi: nativeAsset ? undefined : assets,
     biometricVerify: async () => ({ ok: true, method: 'FACE' }),
     pushApi: { getToken: async () => 'fixture-harmony-push-token' },
     pairExchangeImpl,
@@ -79,25 +86,50 @@ async function runtimeFixture({ assets = assetStore(), fetchImpl, pairExchangeIm
 
 const bindCode = 'autoloop://bind?route=https%3A%2F%2Fvpn.example&peer=home&token=' + 'b'.repeat(64);
 
-test('official relay bind and subsequent requests carry the same persistent install identity', async () => {
-  const first = await runtimeFixture();
-  const bound = await first.runtime.getShellBridge().bindConsole({ bindCode });
-  const bind = first.requests.find(r => r.url.endsWith('/bind'));
-  const installId = JSON.parse(bind.init.body).deviceInstallId;
-  assert.match(installId ?? '', /^[A-Za-z0-9._:-]{3,128}$/, 'vpn-service authenticateDeviceRequest install-id contract');
-  assert.equal(bind.init.headers['x-device-install-id'], installId);
-  await first.runtime.getTunnelClient().fetchForConsole(bound.consoleId, '/api/mobile/api/state');
-  assert.equal(first.requests.at(-1).init.headers['x-device-install-id'], installId);
-  const restarted = await runtimeFixture({ assets: first.assets });
-  await restarted.runtime.getShellBridge().bindConsole({ bindCode });
-  const again = restarted.requests.find(r => r.url.endsWith('/bind'));
-  assert.equal(JSON.parse(again.init.body).deviceInstallId, installId, 'identity survives runtime reconstruction');
-  const paired = await runtimeFixture({ assets: first.assets, pairExchangeImpl: async req => {
-    assert.equal(req.deviceInstallId, installId, 'encrypted Wi-Fi exchange receives the same identity');
-    return { consoleId: 'con_wifi', lanOrigin: 'http://wifi.example', deviceToken: 'c'.repeat(64) };
-  } });
-  await paired.runtime.getShellBridge().pairWifiSixDigit({ pairCode: '123456' });
-});
+for (const nativeAsset of [false, true]) {
+  test(`official relay bind initializes a missing asset and preserves install identity (${nativeAsset ? 'native' : 'injected'})`, async () => {
+    const first = await runtimeFixture({ nativeAsset });
+    const bound = await first.runtime.getShellBridge().bindConsole({ bindCode });
+    const bind = first.requests.find(r => r.url.endsWith('/bind'));
+    const installId = JSON.parse(bind.init.body).deviceInstallId;
+    assert.match(installId ?? '', /^[A-Za-z0-9._:-]{3,128}$/, 'vpn-service authenticateDeviceRequest install-id contract');
+    assert.equal(bind.init.headers['x-device-install-id'], installId);
+    await first.runtime.getTunnelClient().fetchForConsole(bound.consoleId, '/api/mobile/api/state');
+    assert.equal(first.requests.at(-1).init.headers['x-device-install-id'], installId);
+    const restarted = await runtimeFixture({ assets: first.assets, nativeAsset });
+    await restarted.runtime.getShellBridge().bindConsole({ bindCode });
+    const again = restarted.requests.find(r => r.url.endsWith('/bind'));
+    assert.equal(JSON.parse(again.init.body).deviceInstallId, installId, 'identity survives runtime reconstruction');
+    const paired = await runtimeFixture({ assets: first.assets, nativeAsset, pairExchangeImpl: async req => {
+      assert.equal(req.deviceInstallId, installId, 'encrypted Wi-Fi exchange receives the same identity');
+      return { consoleId: 'con_wifi', lanOrigin: 'http://wifi.example', deviceToken: 'c'.repeat(64) };
+    } });
+    await paired.runtime.getShellBridge().pairWifiSixDigit({ pairCode: '123456' });
+  });
+
+  test(`install identity propagates storage errors without writing or binding (${nativeAsset ? 'native' : 'injected'})`, async () => {
+    for (const code of [24000001, 24000003, undefined, '24000002']) {
+      const failure = Object.assign(new Error('Storage failure'), { code });
+      const assets = assetStore();
+      const query = assets.query;
+      let unavailable = true;
+      let writes = 0;
+      assets.query = async attrs => {
+        if (unavailable) throw failure;
+        return query(attrs);
+      };
+      const add = assets.add;
+      assets.add = async attrs => { writes++; return add(attrs); };
+      const f = await runtimeFixture({ assets, nativeAsset });
+      await assert.rejects(f.runtime.getShellBridge().bindConsole({ bindCode }), err => err === failure);
+      assert.equal(writes, 0, 'read failures must not replace an existing identity');
+      assert.equal(f.requests.length, 0, 'read failures must stop binding before network I/O');
+      unavailable = false;
+      await f.runtime.getShellBridge().bindConsole({ bindCode });
+      assert.ok(f.requests.some(r => r.url.endsWith('/bind')), 'storage recovery permits a fresh identity lookup');
+    }
+  });
+}
 
 test('captured Harmony identity satisfies real vpn-service bootstrap and signed-ticket authentication', async t => {
   const f = await runtimeFixture();
