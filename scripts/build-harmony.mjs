@@ -387,6 +387,7 @@ const ARKTS_STRICT_FORBIDDEN_RULES = [
   },
   { id: 'arkts-no-as-const', pattern: /\bas\s+const\b/, reason: '禁止使用 as const 断言' },
   { id: 'arkts-no-keyof', pattern: /\bkeyof\b/, reason: '禁止使用 keyof 操作符' },
+  { id: 'arkts-no-nested-funcs', pattern: /^[ \t]+(?:async\s+)?function\s+\w+/m, reason: '禁止在函数/方法内部声明嵌套 function（改用 const 箭头函数）' },
   { id: 'arkts-no-var', pattern: /\bvar\b/, reason: '禁止使用 var 声明' },
   {
     id: 'arkts-no-destruct-decls',
@@ -610,6 +611,8 @@ function buildIndexPageArkTs() {
   ].join('\n');
 }
 
+const HVIGOR_MODEL_VERSION = '6.0.0';
+
 export function stageHarmonyWorkspace({ repoRoot = DEFAULT_REPO_ROOT, stageDir } = {}) {
   if (!stageDir) throw new Error('stageHarmonyWorkspace 需要提供目标 stageDir');
   rmSync(stageDir, { recursive: true, force: true });
@@ -620,12 +623,19 @@ export function stageHarmonyWorkspace({ repoRoot = DEFAULT_REPO_ROOT, stageDir }
   const version = String(pkg.version || '2.3.1');
 
   writeFileSync(path.join(stageDir, 'oh-package.json5'), `${JSON.stringify({
-    modelVersion: '5.0.0',
+    modelVersion: HVIGOR_MODEL_VERSION,
     name: 'nomoto-harmony',
     version,
     description: 'NoMoTo HarmonyOS NEXT Stage Client',
     dependencies: {},
     devDependencies: {},
+  }, null, 2)}\n`, 'utf8');
+
+  // 真实 hvigor 要求工程根有 hvigor/hvigor-config.json5（2026-12-18 真机构建实测）
+  mkdirSync(path.join(stageDir, 'hvigor'), { recursive: true });
+  writeFileSync(path.join(stageDir, 'hvigor/hvigor-config.json5'), `${JSON.stringify({
+    modelVersion: HVIGOR_MODEL_VERSION,
+    dependencies: {},
   }, null, 2)}\n`, 'utf8');
 
   writeFileSync(path.join(stageDir, 'entry/oh-package.json5'), `${JSON.stringify({
@@ -964,25 +974,20 @@ export async function runBuildHarmony(argv = process.argv.slice(2), { repoRoot =
 
   const hvigorBin = signingEnv.HARMONY_HVIGORW || process.env.HARMONY_HVIGORW || 'hvigorw';
   // 临时构建目录严格落在项目工作区内（禁写 /tmp），用完即删，保持受跟踪 harmony/build-profile.json5 零凭据污染
-  const workStageDir = path.join(repoRoot, `.harmony-build-${process.pid}`);
+  // hvigor 只接受 [A-Za-z0-9 -_.()@/] 组成的工程路径；仓库路径含中文时改放 ~/.cache（同样在仓库外、用完即删）
+  const hvigorSafePath = p => /^[A-Za-z0-9 \-_.()@/]+$/.test(p);
+  const stageParent = hvigorSafePath(repoRoot) ? repoRoot : path.join(process.env.HOME || homedir(), '.cache');
+  mkdirSync(stageParent, { recursive: true });
+  const workStageDir = path.join(stageParent, `.harmony-build-${process.pid}`);
   rmSync(workStageDir, { recursive: true, force: true });
   try {
     stageHarmonyWorkspace({ repoRoot, stageDir: workStageDir });
     const stagedProfilePath = path.join(workStageDir, 'build-profile.json5');
     const stagedProfile = parseJson5(readFileSync(stagedProfilePath, 'utf8'));
-    stagedProfile.app.signingConfigs = [{
-      name: 'default',
-      type: 'HarmonyOS',
-      material: {
-        profile: p7bFile,
-        storeFile,
-        certpath: certFile,
-        keyAlias,
-        storePassword,
-        keyPassword,
-        signAlg: 'SHA256withECDSA',
-      },
-    }];
+    // hvigor 的 SignHap 只接受 DevEco 加密口令，明文口令会崩（ENOENT .../material）。
+    // 所以让 hvigor 只出未签名包，签名交给华为 hap-sign-tool（见下）。
+    stagedProfile.app.signingConfigs = [];
+    for (const product of stagedProfile.app.products || []) delete product.signingConfig;
     writeFileSync(stagedProfilePath, `${JSON.stringify(stagedProfile, null, 2)}\n`, { mode: 0o600 });
 
     const buildProc = spawnSync(hvigorBin, [
@@ -999,9 +1004,24 @@ export async function runBuildHarmony(argv = process.argv.slice(2), { repoRoot =
       throw new Error(`hvigorw 打包失败 (exit=${buildProc.status}): ${buildProc.stderr || buildProc.stdout}`);
     }
 
-    const builtHap = findSignedHapFile(path.join(workStageDir, 'entry', 'build'));
-    if (!builtHap) {
+    const unsignedHap = findSignedHapFile(path.join(workStageDir, 'entry', 'build'));
+    if (!unsignedHap) {
       throw new Error('hvigorw 执行成功但未在 entry/build 下找到生成的 .hap 产物');
+    }
+    // shortcut: 口令经 argv 传给 hap-sign-tool，签名期间本机其他进程可见；仅限单用户个人机，多人机器需改走证书密码文件
+    const signTool = signingEnv.HARMONY_SIGN_TOOL || process.env.HARMONY_SIGN_TOOL
+      || path.resolve(path.dirname(hvigorBin), '..', 'sdk', 'default', 'openharmony', 'toolchains', 'lib', 'hap-sign-tool.jar');
+    if (!existsSync(signTool)) throw new Error(`找不到 hap-sign-tool.jar: ${signTool}（可用 HARMONY_SIGN_TOOL 指定）`);
+    const builtHap = path.join(workStageDir, 'entry', 'build', 'nomoto-signed.hap');
+    const signProc = spawnSync(signingEnv.HARMONY_JAVA || process.env.HARMONY_JAVA || 'java', [
+      '-jar', signTool, 'sign-app',
+      '-keyAlias', keyAlias, '-signAlg', 'SHA256withECDSA', '-mode', 'localSign',
+      '-appCertFile', certFile, '-profileFile', p7bFile, '-profileSigned', '1',
+      '-inFile', unsignedHap, '-keystoreFile', storeFile, '-outFile', builtHap,
+      '-keyPwd', keyPassword, '-keystorePwd', storePassword,
+    ], { encoding: 'utf8' });
+    if (signProc.status !== 0 || !existsSync(builtHap)) {
+      throw new Error(`hap-sign-tool 签名失败 (exit=${signProc.status}): ${String(signProc.stdout || '').split('\n').slice(-4).join(' ')}`);
     }
 
     const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
@@ -1029,7 +1049,8 @@ export async function runBuildHarmony(argv = process.argv.slice(2), { repoRoot =
     }
     return result;
   } finally {
-    rmSync(workStageDir, { recursive: true, force: true });
+    // HARMONY_KEEP_BUILD=1 时保留构建目录（内含明文签名配置，仅排错用，用后手动删除）
+    if (process.env.HARMONY_KEEP_BUILD !== '1') rmSync(workStageDir, { recursive: true, force: true });
   }
 }
 

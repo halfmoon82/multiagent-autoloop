@@ -980,11 +980,29 @@ test('scripts/build-harmony.mjs：--unsigned-verify 退出码 0 输出 SIGNING_P
       `}`,
       `const out = path.join(cwd, 'entry/build/default/outputs/default');`,
       `mkdirSync(out, { recursive: true });`,
-      `writeFileSync(path.join(out, 'entry-default-signed.hap'), 'FAKE_SIGNED_HAP_ARM64_PAYLOAD');`,
+      `writeFileSync(path.join(out, 'entry-default-unsigned.hap'), 'FAKE_UNSIGNED_HAP_ARM64_PAYLOAD');`,
+    ].join('\n'), { mode: 0o755 });
+
+    // 假 java：模拟 hap-sign-tool sign-app，校验口令与签名材料参数齐全后把 -inFile 内容加上 SIGNED 标记写到 -outFile
+    const fakeSignTool = path.join(tempRoot, 'hap-sign-tool.jar');
+    const fakeJava = path.join(tempRoot, 'fake-java.mjs');
+    writeFileSync(fakeSignTool, 'fixture-jar');
+    writeFileSync(fakeJava, [
+      `#!${process.execPath}`,
+      `import { readFileSync, writeFileSync } from 'node:fs';`,
+      `const a = process.argv.slice(2);`,
+      `const get = k => a[a.indexOf(k) + 1];`,
+      `for (const k of ['-keyAlias', '-appCertFile', '-profileFile', '-keystoreFile', '-keyPwd', '-keystorePwd']) {`,
+      `  if (!get(k)) { console.error('MISSING_SIGN_ARG:' + k); process.exit(5); }`,
+      `}`,
+      `if (get('-profileSigned') !== '1' || get('-mode') !== 'localSign') { console.error('BAD_SIGN_MODE'); process.exit(6); }`,
+      `writeFileSync(get('-outFile'), 'SIGNED(' + readFileSync(get('-inFile'), 'utf8') + ')');`,
     ].join('\n'), { mode: 0o755 });
 
     const signingEnv = path.join(tempRoot, 'harmony-signing.env');
     writeFileSync(signingEnv, [
+      `HARMONY_JAVA=${fakeJava}`,
+      `HARMONY_SIGN_TOOL=${fakeSignTool}`,
       'HARMONY_PROFILE_P7B=$HOME/.config/autoloop/certs/autoloop-hm-debug.p7b',
       'HARMONY_STORE_FILE=$HOME/.config/autoloop/certs/autoloop-hm.p12',
       'HARMONY_CERT_FILE=$HOME/.config/autoloop/certs/autoloop-hm.cer',
@@ -1009,6 +1027,7 @@ test('scripts/build-harmony.mjs：--unsigned-verify 退出码 0 输出 SIGNING_P
     assert.equal(existsSync(shaFile), true, '应产出同名 .hap.sha256');
     const expectedSha = createHash('sha256').update(readFileSync(hapFile)).digest('hex');
     assert.equal(readFileSync(shaFile, 'utf8').trim(), `${expectedSha}  ${hapName}`);
+    assert.equal(readFileSync(hapFile, 'utf8'), 'SIGNED(FAKE_UNSIGNED_HAP_ARM64_PAYLOAD)', '产物必须是 hvigor 出的未签名包再经 hap-sign-tool 签名，而不是把未签名包直接交付');
   } finally {
     cleanupWorkspaceTempDir(tempRoot);
   }
@@ -1102,6 +1121,8 @@ test('ArkTS 严格编译子集守门：所有 .ets 与合成 pages/Index.ets 零
     ['arkts-no-obj-literals-as-types', 'export function bad(opts: { host: string; port?: number }): void {}'],
     ['arkts-no-ctor-signatures-types', 'export interface BadApi { Ctor?: new () => Foo; }'],
     ['arkts-no-as-const', 'export const C = { A: 1 } as const;'],
+    ['arkts-no-nested-funcs (真机 hvigor 编译拒收)', 'export function outer(): number {\n  function inner(): number { return 1; }\n  return inner();\n}'],
+    ['arkts-no-nested-funcs (async)', 'export function outer(): void {\n  async function inner(): Promise<void> {}\n}'],
   ];
   for (const [label, code] of forbiddenSnippets) {
     assert.throws(
