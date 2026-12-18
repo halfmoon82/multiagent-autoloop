@@ -514,8 +514,8 @@ export function attachForegroundResume({ win, doc, onForeground, now = () => Dat
 // 移动端客户端：所有请求都钉在固定路径上，设备凭证只放在 x-device-token 头里。
 // onTransportError：任何请求连不上控制台（网络层失败）时回调，供断联重连控制器立即探测；
 // 只上报「连不上」这一事实，不带 URL、凭证或响应内容。
-export function createMobileClient({ base, state = new ShellState(), tokenStore = createTokenStore(), fetchImpl = null, onTransportError = null, timeline = null, timeoutMs = REQUEST_TIMEOUT_MS, fileTimeoutMs = FILE_REQUEST_TIMEOUT_MS, gatewayRetryDelayMs = GATEWAY_RETRY_DELAY_MS } = {}) {
-  const origin = normalizeBaseUrl(base);
+export function createMobileClient({ base, state = new ShellState(), tokenStore = createTokenStore(), fetchImpl = null, onTransportError = null, timeline = null, timeoutMs = REQUEST_TIMEOUT_MS, fileTimeoutMs = FILE_REQUEST_TIMEOUT_MS, gatewayRetryDelayMs = GATEWAY_RETRY_DELAY_MS, allowPrivateLanHttp = false } = {}) {
+  const origin = normalizeBaseUrl(base, { allowPrivateLanHttp });
   const doFetch = fetchWithTimeout(fetchImpl, timeoutMs);
   const doFileFetch = fetchWithTimeout(fetchImpl, fileTimeoutMs);
   const request = async (url, { method = 'GET', body, token, file = false, signal } = {}) => {

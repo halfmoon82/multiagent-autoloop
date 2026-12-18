@@ -505,7 +505,7 @@ test('安全边界与卡片接线：x-app-vpn-forward 严格限定 /api/mobile/*
   assert.ok(asset && asset.body.length > 0, 'resolveMobileAsset 必须放行 /mobile/src/features/vpn-bind/index.mjs');
 
   // 5) Android 原生桥 AutoLoopVpnBridge.java 存在且严禁引用操作系统全局 VpnService
-  const javaBridge = readFileSync(path.join(REPO_ROOT, 'mobile/app/native/AutoLoopVpnBridge.java'), 'utf8');
+  const javaBridge = readFileSync(path.join(REPO_ROOT, 'mobile/app/native/java/cool/autoloop/console/vpn/AutoLoopVpnBridge.java'), 'utf8');
   assert.doesNotMatch(javaBridge, /android\.net\.VpnService|\bextends\s+VpnService\b/, '严禁调用 Android 系统全局 VpnService');
   assert.match(javaBridge, /AES\/GCM\/NoPadding/);
 
