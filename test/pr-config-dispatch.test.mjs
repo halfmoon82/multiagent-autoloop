@@ -76,11 +76,22 @@ test('头提交已变化的旧事件跳过而不拖垮整轮，同轮里的新�
   const stale = { id: 'old-2', type: 'chain.pr.review', subject: 'pr-6', detail: JSON.stringify({ pr: 6, repo: 'a/b', headSha: 'old' }) };
   const fresh = { id: 'new-2', type: 'chain.pr.review', subject: 'pr-6', detail: JSON.stringify({ pr: 6, repo: 'a/b', headSha: 'new' }) };
   const only = await routePrEvents({ ...opts, events: [stale] });
-  assert.deepEqual(only, { dispatched: 0, stale: [6] }, '全是旧提交时不判失败，交给巡检按新提交重投');
+  assert.deepEqual(only, { dispatched: 0, stale: [6], closed: [] }, '全是旧提交时不判失败，交给巡检按新提交重投');
   assert.equal(posted.length, 0);
   const both = await routePrEvents({ ...opts, events: [stale, fresh] });
-  assert.deepEqual(both, { dispatched: 1, stale: [6] });
+  assert.deepEqual(both, { dispatched: 1, stale: [6], closed: [] });
   assert.equal(posted.length, 1);
   assert.equal(posted[0].type, 'chain.pr.review.standard');
   await assert.rejects(routePrEvents({ ...opts, events: [{ id: 'x', type: 'other.type', subject: 'pr-6' }] }), /没有可分档/, '没有旧提交原因的纯空轮仍算失败');
+});
+
+test('PR 在派发前已被关闭或合并时跳过而不判失败', async () => {
+  const config = buildRules(structuredClone(raw), cfg, {}), posted = [];
+  const execute = async () => ({ stdout: JSON.stringify({ state: 'MERGED', headRefOid: 'sha', changedFiles: 1 }) });
+  const event = { id: 'closed-1', type: 'chain.pr.review', subject: 'pr-17', detail: JSON.stringify({ pr: 17, repo: 'a/b', headSha: 'sha' }) };
+  const opts = { project: '/control', rules: config.rules, repoOf: async () => 'a/b', execute, postEvent: async (e) => { posted.push(e); return { routed: ['PR独立审阅·pr-tier-standard'] }; } };
+  const out = await routePrEvents({ ...opts, events: [event] });
+  assert.deepEqual(out, { dispatched: 0, stale: [], closed: [17] }, '已合并的 PR 没有可审的东西，不算失败');
+  assert.equal(posted.length, 0, '已合并的 PR 不再派发审阅');
+  await assert.rejects(routePrEvents({ ...opts, events: [{ id: 'x', type: 'other.type', subject: 'pr-17' }] }), /没有可分档/, '纯空轮仍算失败');
 });
