@@ -276,6 +276,7 @@ test('NativeCapabilities：强制校验 isMainFrame && origin === nomoto://conso
   const tunnelMod = await importArkTsModule('harmony/entry/src/main/ets/HarmonyTunnelClient.ets');
 
   const tunnel = tunnelMod.createHarmonyTunnelClient({
+    getDeviceInstallId: async () => 'hm_contract_fixture',
     fetchImpl: async url => {
       if (String(url).includes('/api/mobile/update-check')) {
         return new Response(JSON.stringify({
@@ -382,7 +383,7 @@ test('NativeCapabilities：强制校验 isMainFrame && origin === nomoto://conso
   assert.equal(pushPayloads.length, 1);
   assert.deepEqual(pushPayloads[0], {
     consoleId: 'c-studio',
-    payload: { token: 'hm_push_v3_token', platform: 'harmony' },
+    payload: { token: 'hm_push_v3_token', platform: 'harmony', consoleId: 'c-studio' },
   });
   assert.equal(pushRes.harmonySelfClassification, 'pending');
 
@@ -495,7 +496,7 @@ test('NativeCapabilities P1-2：默认生物识别必须 fail-closed，且 userA
   assert.equal(pushReport.ok, true);
   assert.deepEqual(sentPush[0], {
     consoleId: 'c-kit',
-    payload: { token: 'hm_pushkit_v3_device_tok', platform: 'harmony' },
+    payload: { token: 'hm_pushkit_v3_device_tok', platform: 'harmony', consoleId: 'c-kit' },
   });
 
   const scanned = await kitBridge.invoke(mainFrame, 'scanQrCode');
@@ -796,6 +797,7 @@ test('EntryAbility P1-1 端到端接线：loadContent(pages/Index)、注册 wind
   };
 
   const realCryptoTunnel = tunnelMod.createHarmonyTunnelClient({
+    getDeviceInstallId: async () => 'hm_crypto_fixture',
     cryptoApi: nodeCryptoFramework,
     fetchImpl: async (url, init) => {
       const u = String(url);
@@ -822,7 +824,9 @@ test('EntryAbility P1-1 端到端接线：loadContent(pages/Index)、注册 wind
         });
         const reqPlain = decryptWifiEnvelope(clientKey, body, `req:${challengeId}`);
         assert.equal(reqPlain.platform, 'harmony');
+        assert.equal(reqPlain.deviceInstallId, 'hm_crypto_fixture');
         const resEnv = encryptWifiEnvelope(serverKey, {
+          consoleId: 'con_real_x25519_peer',
           peerId: 'real_x25519_peer',
           lanOrigin: 'http://192.168.1.88:50761',
           deviceToken: 'tok-real-x25519-gcm',
@@ -842,7 +846,7 @@ test('EntryAbility P1-1 端到端接线：loadContent(pages/Index)、注册 wind
     pairCode: expectedPin,
     deviceName: 'HUAWEI Pura X Max',
   });
-  assert.equal(pairedPeer.consoleId, 'peer_real_x25519_peer');
+  assert.equal(pairedPeer.consoleId, 'con_real_x25519_peer');
   assert.equal(pairedPeer.deviceToken, 'tok-real-x25519-gcm');
 });
 

@@ -1,6 +1,7 @@
 // 鸿蒙原生能力桥（PushKit platform:'harmony'、userAuth 面容/指纹门禁、asset 硬件安全存储、ScanKit/图库识码）：
 // 严格执行 isMainFrame === true && origin === 'nomoto://console' 顶层来源守卫，对插件无源沙箱 iframe 零暴露。
 import type { common } from '@kit.AbilityKit';
+import type { BusinessError } from '@kit.BasicServicesKit';
 import { pushService } from '@kit.PushKit';
 import { userAuth } from '@kit.UserAuthenticationKit';
 import { asset } from '@kit.AssetStoreKit';
@@ -67,6 +68,7 @@ export interface RevokeCredentialResult {
 export interface PushRegistrationPayload {
   token: string;
   platform: 'harmony';
+  consoleId: string;
 }
 
 export interface PushRegistrationReport {
@@ -295,6 +297,7 @@ export interface NativeCapabilitiesDeps {
 }
 
 export interface NativeCapabilitiesBridge {
+  getDeviceInstallId: () => Promise<string>;
   isTrustedMainFrame: (frame: BridgeFrameContext | null | undefined) => boolean;
   assertTrustedMainFrame: (frame: BridgeFrameContext | null | undefined) => void;
   canAccess: () => boolean;
@@ -359,6 +362,7 @@ function assetAliasForConsole(consoleId: string): Uint8Array {
 }
 
 const CATALOG_ASSET_KEY = '__catalog_v1__';
+const INSTALL_ID_ASSET_KEY = '__install_id_v1__';
 
 function buildAuthChallengeBytes(): Uint8Array {
   try {
@@ -500,6 +504,32 @@ async function verifyWithNativeUserAuthKit(): Promise<BiometricAuthResult> {
 }
 
 export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): NativeCapabilitiesBridge {
+  let installIdPromise: Promise<string> | null = null;
+
+  function getDeviceInstallId(): Promise<string> {
+    if (installIdPromise) return installIdPromise;
+    installIdPromise = (async (): Promise<string> => {
+      let stored: string | null = null;
+      try {
+        stored = await readHardwareCredential(INSTALL_ID_ASSET_KEY);
+      } catch (err) {
+        // AssetStore rejects an absent alias instead of returning an empty result.
+        if ((err as BusinessError)?.code !== 24000002) throw err;
+      }
+      if (stored) {
+        if (!/^[A-Za-z0-9._:-]{3,128}$/.test(stored)) throw new Error('INVALID_INSTALL_ID');
+        return stored;
+      }
+      // Installation identity is a non-secret identifier, shared by every bound console.
+      const id = `hm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+      await writeHardwareCredential(INSTALL_ID_ASSET_KEY, id);
+      return id;
+    })().catch((err: Error) => {
+      installIdPromise = null;
+      throw err;
+    });
+    return installIdPromise;
+  }
   // 仅用于已从硬件 AssetStore 读取/写入后的同步协议桥头部注入缓存；持久化权威源始终为硬件 AssetStoreKit
   const hydratedTokenCache = new Map<string, string>();
   let unlocked = false;
@@ -742,7 +772,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       }
       throw new Error('INVALID_PUSH_TOKEN');
     }
-    const payload: PushRegistrationPayload = { token: pushToken, platform: 'harmony' };
+    const payload: PushRegistrationPayload = { token: pushToken, platform: 'harmony', consoleId: cleanId };
     if (deps?.sendPushRegistration) {
       const report = await deps.sendPushRegistration(cleanId, payload);
       if (report.harmonySelfClassification) {
@@ -987,6 +1017,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     authenticateBiometric: authenticateBiometric,
     storeConsoleCredential: storeConsoleCredential,
     readConsoleCredential: readConsoleCredential,
+    getDeviceInstallId: getDeviceInstallId,
     storeConsoleCatalog: storeConsoleCatalog,
     readConsoleCatalog: readConsoleCatalog,
     revokeConsoleCredential: revokeConsoleCredential,

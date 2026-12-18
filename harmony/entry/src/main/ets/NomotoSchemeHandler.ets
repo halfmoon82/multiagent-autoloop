@@ -155,6 +155,7 @@ export interface SchemeResponse {
   status: number;
   headers: Record<string, string>;
   body: string;
+  bodyBytes?: Uint8Array | null;
 }
 
 export type SchemeHandlerFn = (request: SchemeRequest) => Promise<SchemeResponse>;
@@ -169,6 +170,7 @@ export interface ForwardApiResponse {
   status: number;
   headers?: Record<string, string>;
   body: string;
+  bodyBytes?: Uint8Array | null;
 }
 
 export interface NomotoSchemeHandlerDeps {
@@ -353,6 +355,7 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
           status: upstream.status,
           headers: passHeaders,
           body: method === 'HEAD' ? '' : upstream.body,
+          bodyBytes: method === 'HEAD' ? null : upstream.bodyBytes,
         };
         return apiRes;
       } catch {
@@ -418,6 +421,33 @@ export interface ArkWebSchemeRequestLike {
   getRequestMethod?: () => string;
   isMainFrame?: () => boolean;
   getHeader?: () => ArkWebHeaderPair[];
+  getHttpBodyStream?: () => ArkWebBodyStreamLike | null;
+}
+
+export interface ArkWebBodyStreamLike {
+  initialize: () => Promise<void>;
+  isEof: () => boolean;
+  read: (size: number) => Promise<ArrayBuffer>;
+}
+
+async function readArkWebBody(stream: webview.WebHttpBodyStream | ArkWebBodyStreamLike | null): Promise<Uint8Array | null> {
+  if (!stream) return null;
+  await stream.initialize();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (!stream.isEof()) {
+    const chunk = new Uint8Array(await stream.read(65536));
+    if (chunk.byteLength === 0 && !stream.isEof()) throw new Error('ARKWEB_BODY_READ_STALLED');
+    chunks.push(chunk);
+    size += chunk.byteLength;
+  }
+  const body = new Uint8Array(size);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i += 1) {
+    body.set(chunks[i], offset);
+    offset += chunks[i].byteLength;
+  }
+  return body;
 }
 
 export interface ArkWebSchemeResponseLike {
@@ -514,6 +544,7 @@ async function pumpNativeArkWebRequest(
     method: String(rawReq.getRequestMethod() ?? 'GET'),
     isMainFrame: Boolean(rawReq.isMainFrame()),
     headers: headers,
+    body: await readArkWebBody(rawReq.getHttpBodyStream()),
   };
   const schemeRes = await handler(reqInput);
   const respObj = new webview.WebSchemeHandlerResponse();
@@ -531,8 +562,8 @@ async function pumpNativeArkWebRequest(
     }
   }
   resourceHandler.didReceiveResponse(respObj);
-  if (schemeRes.body) {
-    const encoded = encodeHarmonyUtf8(schemeRes.body);
+  if (schemeRes.bodyBytes || schemeRes.body) {
+    const encoded = schemeRes.bodyBytes ?? encodeHarmonyUtf8(schemeRes.body);
     const bodyBuffer = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer;
     resourceHandler.didReceiveResponseBody(bodyBuffer);
   }
@@ -558,7 +589,9 @@ export function registerArkWebSchemeHandler(
     const nativeSchemeHandler = new webview.WebSchemeHandler();
     nativeSchemeHandler.onRequestStart(
       (rawReq: webview.WebSchemeHandlerRequest, resourceHandler: webview.WebResourceHandler): boolean => {
-        void pumpNativeArkWebRequest(rawReq, resourceHandler, handler);
+        void pumpNativeArkWebRequest(rawReq, resourceHandler, handler).catch(() => {
+          resourceHandler.didFail(-2);
+        });
         return true;
       },
     );
@@ -588,6 +621,7 @@ export function registerArkWebSchemeHandler(
         method: String(rawReq.getRequestMethod ? rawReq.getRequestMethod() : 'GET'),
         isMainFrame: rawReq.isMainFrame ? Boolean(rawReq.isMainFrame()) : true,
         headers: headers,
+        body: await readArkWebBody(rawReq.getHttpBodyStream ? rawReq.getHttpBodyStream() : null),
       };
       const schemeRes = await handler(reqObj);
 
@@ -609,8 +643,8 @@ export function registerArkWebSchemeHandler(
         }
       }
       resourceHandler.didReceiveResponse(respObj);
-      if (schemeRes.body) {
-        resourceHandler.didReceiveResponseBody(encodeHarmonyUtf8(schemeRes.body));
+      if (schemeRes.bodyBytes || schemeRes.body) {
+        resourceHandler.didReceiveResponseBody(schemeRes.bodyBytes ?? encodeHarmonyUtf8(schemeRes.body));
       }
       resourceHandler.didFinish();
     });

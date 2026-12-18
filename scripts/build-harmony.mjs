@@ -390,7 +390,7 @@ const ARKTS_STRICT_FORBIDDEN_RULES = [
   { id: 'arkts-no-var', pattern: /\bvar\b/, reason: '禁止使用 var 声明' },
   {
     id: 'arkts-no-destruct-decls',
-    pattern: /\b(?:const|let)\s*[\[{]|\bfor\s*\(\s*(?:const|let)\s*[\[{]|\bfunction(?:\s+[A-Za-z0-9_$]+)?\s*\((?:[^(),]*,\s*)*[\[{]|\((?:[^(),]*,\s*)*[\[{][^()]*\)\s*(?::[^=]+)?=>/,
+    pattern: /\b(?:const|let)\s*[\[{]|\bfor\s*\(\s*(?:const|let)\s*[\[{]|\bfunction(?:\s+[A-Za-z0-9_$]+)?\s*\((?:[^(),]*,)*\s*[\[{]|\((?:[^(),]*,)*\s*[\[{][^()]*\)\s*(?::[^=]+)?=>/,
     reason: '禁止对象或数组解构赋值/解构形参',
   },
   { id: 'arkts-no-ctor-signatures-types', pattern: /\bnew\s*\([^)]*\)\s*=>/, reason: '禁止在类型或接口中使用构造签名 new () => T' },
