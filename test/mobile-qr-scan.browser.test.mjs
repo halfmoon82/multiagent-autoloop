@@ -380,13 +380,16 @@ test('新码绑定失败明确区分过期、无效、已用与网络错误，�
   }
 });
 
-test('本地管理页展示长公网 origin 码：独立解码一致、静区保留、手机桌面不溢出', async t => {
+test('管理页展示长中转地址码：独立解码一致、静区保留、手机桌面不溢出', async t => {
   const publicHost = `${'a'.repeat(60)}.${'b'.repeat(60)}.${'c'.repeat(60)}.example.com`;
   const ctx = await openBindPage(t, () => {}, { publicHost }); if (!ctx) return;
-  const { page, url } = ctx;
+  const { page, url, deviceAuth } = ctx;
+  const relay = `https://${publicHost}`;
+  const binding = deviceAuth.createBinding('admin', { vpn: { route: relay, peerId: 'peer_fixture', fp: 'fixture-fingerprint' } });
+  await page.route('**/api/devices/bindings', route => route.fulfill({ status: 201, json: { qrPayload: binding.qrPayload, backupCode: binding.backupCode, bindingId: binding.bindingId, expiresAt: binding.expiresAt } }));
   await page.goto(url);
   await page.locator('.header-actions [data-go="devices"]').click();
-  await page.getByRole('button', { name: '生成一次性二维码' }).click();
+  await page.locator('#device-qr-create').click();
   await page.waitForFunction(() => document.querySelector('#device-qr .qr-grid span'));
   const rendered = await page.evaluate(() => {
     const grid = document.querySelector('#device-qr .qr-grid');
@@ -395,7 +398,7 @@ test('本地管理页展示长公网 origin 码：独立解码一致、静区保
     return { modules: Array.from({ length: size }, (_, y) => flags.slice(y * size, (y + 1) * size)), payload: document.getElementById('device-qr-token').value };
   });
   assert.equal(decodeQrMatrix(rendered.modules), rendered.payload);
-  assert.equal(new URL(rendered.payload).origin, `https://${publicHost}`);
+  assert.equal(new URL(rendered.payload).searchParams.get('route'), relay);
   for (const [width, height] of [[390, 844], [1280, 800]]) {
     await page.setViewportSize({ width, height });
     const layout = await page.evaluate(() => {
