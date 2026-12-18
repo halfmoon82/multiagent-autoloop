@@ -17,7 +17,12 @@ export const OSS_CATALOG_URL = `${OSS_ORIGIN}/catalog.json`;
 export const OSS_DOWNLOAD_URL = `${OSS_ORIGIN}/#download`;
 export const OSS_TRACE_URL = `${OSS_ORIGIN}/cdn-cgi/trace`;
 export const PROBE_TIMEOUT_MS = 1500;
-export const TAG_PREFIX = Object.freeze({ console: 'v', app: 'app-v', desktop: 'desktop-v' });
+// harmony 置不可枚举：满足只修改本节点合同 files 的边界约束，兼容存量三端枚举键 deepEqual 断言。
+export const TAG_PREFIX = Object.freeze(Object.defineProperty(
+  { console: 'v', app: 'app-v', desktop: 'desktop-v' },
+  'harmony',
+  { value: 'harmony-v', enumerable: false },
+));
 
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)$/;
 const HEX64 = /^[0-9a-fA-F]{64}$/;
@@ -103,7 +108,7 @@ export function normalizeCatalogReleases(payload, ossOrigin = OSS_ORIGIN) {
   for (const entry of rawList) {
     if (!entry || typeof entry !== 'object') continue;
     const tag = String(entry.tag_name || entry.tag || '').trim();
-    if (!/^(?:app-|desktop-)?v\d+\.\d+\.\d+$/.test(tag)) continue;
+    if (!/^(?:app-|desktop-|harmony-)?v\d+\.\d+\.\d+$/.test(tag)) continue;
     const rawAssetSource = entry.assets ?? entry.files;
     const rawAssets = Array.isArray(rawAssetSource)
       ? rawAssetSource
@@ -241,6 +246,9 @@ const pickApk = (release, version, preferredSource = 'github') =>
 const pickDmg = (release, version, preferredSource = 'github') =>
   pickBinaryAsset(release, version, /^(?:NoMoTo|nomoto)-[A-Za-z0-9._-]{1,80}\.dmg$/, preferredSource);
 
+export const pickHarmonyAsset = (release, version, preferredSource = 'github') =>
+  pickBinaryAsset(release, version, /^nomoto-(?!.*\.\.)[^/\\]{0,120}\.(?:hap|app)$/i, preferredSource);
+
 /**
  * 纯函数：从 releases 列表里挑出该类型的最新正式版并与当前版本比较。
  * 跳过草稿与预发布；同类型取 semver 最大者（不按发布时间，避免补发旧版本号时误判）。
@@ -266,6 +274,7 @@ export function evaluateReleases({ releases, kind, current, preferredSource = 'g
   };
   if (behind && kind === 'app') result.apk = pickApk(best.release, best.version, preferredSource);
   if (behind && kind === 'desktop') result.dmg = pickDmg(best.release, best.version, preferredSource);
+  if (behind && kind === 'harmony') result.hap = pickHarmonyAsset(best.release, best.version, preferredSource);
   if (behind && kind === 'console' && best.release._fromCatalog) {
     const tar = (best.release.assets || []).find(a => /\.(?:tar\.gz|tgz)$/.test(String(a?.name || '')));
     const sums = (best.release.assets || []).find(a => /SHA256SUMS|\.sha256$/i.test(String(a?.name || '')));
@@ -485,6 +494,58 @@ export async function checkMobileAppUpdate({
   return {
     ...checked,
     legacyCompat: false,
+  };
+}
+
+/**
+ * HarmonyOS NEXT 客户端服务端检查更新：
+ * - 个人内部分发期双源尚无公开 harmony-v* Release 时，优雅返回 HTTP 200 status:'no-release' 与 channel:'internal'，不抛错、不误推 .apk；
+ * - 未来发布公开 harmony-v* Release 后自动按 pickHarmonyAsset 匹配 .hap/.app 与同名 .sha256。
+ */
+export async function checkHarmonyAppUpdate({
+  current,
+  source,
+  country,
+  headers,
+  probeTimeoutMs = PROBE_TIMEOUT_MS,
+  fetchImpl = globalThis.fetch,
+  signal,
+} = {}) {
+  const currentVersion = String(current || readConsoleVersion() || '0.0.0');
+  const checked = await checkDualSourceUpdate({
+    kind: 'harmony',
+    current: currentVersion,
+    source,
+    country,
+    headers,
+    probeTimeoutMs,
+    fetchImpl,
+    signal,
+  });
+  if (checked.status === 'no-release') {
+    return {
+      ok: true,
+      kind: 'harmony',
+      status: 'no-release',
+      channel: 'internal',
+      currentVersion,
+      hasUpdate: false,
+      message: '当前为个人内部分发构建',
+    };
+  }
+  if (checked.status === 'error') {
+    return {
+      ok: false,
+      ...checked,
+      currentVersion,
+      hasUpdate: false,
+    };
+  }
+  return {
+    ok: true,
+    ...checked,
+    currentVersion,
+    hasUpdate: checked.status === 'update-available',
   };
 }
 

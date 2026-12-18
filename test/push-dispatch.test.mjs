@@ -433,3 +433,272 @@ test('字段边界与极端多中文字段：consoleName/route 跨代理对截�
   assert.equal(serialized.isWellFormed(), true, '任何元字段截断均不得拆裂 UTF-16 代理对');
   assert.equal(JSON.parse(sent.message.data).consoleName.isWellFormed(), true);
 });
+
+// ---- HarmonyOS NEXT Push Kit REST v3 双平台分流与双应用隔离（#1188）----
+const HARMONY_SECRET = 'hm-client-secret-ZYXWVUTSRQPONMLK';
+const huaweiHarmony = {
+  projectId: 'proj-hm-1',
+  appId: 'hm-app-1',
+  clientId: 'hm-cid-1',
+  clientSecret: HARMONY_SECRET,
+  tokenUrl: 'https://oauth-hm.fake/token',
+  apiBase: 'https://push-hm.fake',
+};
+
+function fakeDualHuawei({ rejectHarmonyFirstSend = false } = {}) {
+  const calls = { hmsOauth: 0, harmonyOauth: 0, hmsSends: [], harmonySends: [] };
+  let clock = 2_000_000;
+  let hmsIssued = 0;
+  let hmIssued = 0;
+  let hmRejected = false;
+  const fetchImpl = async (url, init = {}) => {
+    if (url === huawei.tokenUrl) {
+      calls.hmsOauth += 1;
+      hmsIssued += 1;
+      return { status: 200, json: async () => ({ access_token: `hms-access-${hmsIssued}`, expires_in: 3600 }) };
+    }
+    if (url === huaweiHarmony.tokenUrl) {
+      calls.harmonyOauth += 1;
+      hmIssued += 1;
+      return { status: 200, json: async () => ({ access_token: `hm-access-${hmIssued}`, expires_in: 3600 }) };
+    }
+    const body = JSON.parse(init.body);
+    if (url.startsWith(`${huawei.apiBase}/v1/`)) {
+      calls.hmsSends.push({ url, headers: init.headers, body });
+      return { status: 200, json: async () => ({ code: '80000000', msg: 'Success' }) };
+    }
+    if (url.startsWith(`${huaweiHarmony.apiBase}/v3/`)) {
+      calls.harmonySends.push({ url, headers: init.headers, body });
+      if (rejectHarmonyFirstSend && !hmRejected) {
+        hmRejected = true;
+        return { status: 401, json: async () => ({ code: '80200003' }) };
+      }
+      return { status: 200, json: async () => ({ code: '80000000', msg: 'Success' }) };
+    }
+    throw new Error(`unexpected push url: ${url}`);
+  };
+  return { fetchImpl, calls, now: () => clock, tick: ms => { clock += ms; } };
+}
+
+const harmonyDevice = (id, extra = {}) => ({
+  id,
+  pushToken: `hm-push-token-${id}-yyyyyyyy`,
+  platform: 'harmony',
+  origin: ORIGIN,
+  consoleId: 'con_0123456789abcdef',
+  prefs: { master: true, console: true, ...(extra.prefs || {}) },
+  ...extra,
+});
+
+test('device-auth 支持登记与更新 platform=harmony 推送令牌，既有 hms 零改动', async () => {
+  const { createDeviceStore, PUSH_PLATFORMS } = await import('../src/device-auth.mjs');
+  assert.deepEqual(PUSH_PLATFORMS, ['hms', 'harmony']);
+  const store = createDeviceStore();
+  const b1 = store.bindDevice({ token: store.createBinding().token, name: 'Pura X Max', platform: 'HarmonyOS NEXT' });
+  const b2 = store.bindDevice({ token: store.createBinding().token, name: 'Mate 60', platform: 'Android' });
+  store.setPushToken(b1.deviceToken, { token: 'hm-token-1234567890', platform: 'harmony', consoleName: '主力机' }, { origin: ORIGIN });
+  store.setPushToken(b2.deviceToken, { token: 'hms-token-1234567890', platform: 'hms', consoleName: '主力机' }, { origin: ORIGIN });
+  const targets = store.listPushTargets();
+  assert.equal(targets.find(t => t.id === b1.device.id)?.platform, 'harmony');
+  assert.equal(targets.find(t => t.id === b2.device.id)?.platform, 'hms');
+  store.setPushToken(b1.deviceToken, { token: 'hm-token-updated-9999', platform: 'harmony' }, { origin: ORIGIN });
+  assert.equal(store.listPushTargets().find(t => t.id === b1.device.id)?.pushToken, 'hm-token-updated-9999');
+  assert.throws(() => store.setPushToken(b1.deviceToken, { token: 'hm-token-updated-9999', platform: 'apns' }), /不支持的推送通道/);
+});
+
+test('harmony Push Kit REST v3：通知 push-type=0 载荷、clickAction、4000B 预算脱敏与角标 push-type=6', async () => {
+  const fake = fakeDualHuawei();
+  const dispatcher = createPushDispatcher({
+    huawei,
+    huaweiHarmony,
+    consoleName: '家里 Mac Studio',
+    listTargets: () => [harmonyDevice('pura')],
+    fetchImpl: fake.fetchImpl,
+    now: fake.now,
+  });
+  const card = {
+    ...buildTodoNotification({
+      id: 88,
+      createdAt: '2026-12-18T05:00:00Z',
+      project: '/p/multiagent-autoloop',
+      title: '确认鸿蒙推送 token=sk-secret999999 是否启用',
+      text: `长说明 password=topsecret ${'阔屏体验测试🚀'.repeat(450)}`,
+      options: ['启用鸿蒙原生推送', '仅保留应用内轮询'],
+      recommend: 0,
+    }),
+    badgeCount: 7,
+  };
+  assert.deepEqual(await dispatcher.dispatch(card), ['pura']);
+  assert.equal(fake.calls.hmsOauth, 0);
+  assert.equal(fake.calls.harmonyOauth, 1);
+  assert.equal(fake.calls.harmonySends.length, 2, 'todo 命中 BADGE_KINDS：1 条通知(push-type:0) + 1 条角标(push-type:6)');
+
+  const [notifSend, badgeSend] = fake.calls.harmonySends;
+  assert.equal(notifSend.url, `${huaweiHarmony.apiBase}/v3/${huaweiHarmony.projectId}/messages:send`);
+  assert.equal(String(notifSend.headers['push-type']), '0');
+  const serialized = JSON.stringify(notifSend.body);
+  assert.ok(Buffer.byteLength(serialized, 'utf8') <= 4000, '严守 4000B UTF-8 预算');
+  assert.equal(serialized.isWellFormed(), true);
+  assert.ok(!serialized.includes('sk-secret999999') && !serialized.includes('topsecret'), '双层脱敏生效');
+
+  const notif = notifSend.body.payload.notification;
+  assert.equal(notif.category, 'WORK');
+  assert.equal(notif.title, '有事项待决策');
+  assert.ok(notif.body.startsWith('【家里 Mac Studio】【multiagent-autoloop】'));
+  assert.equal(Number.isInteger(notif.notifyId) && notif.notifyId >= 0, true);
+  assert.deepEqual(notif.clickAction, {
+    actionType: 1,
+    action: 'autoloop.intent.OPEN',
+    data: {
+      consoleOrigin: ORIGIN,
+      consoleId: 'con_0123456789abcdef',
+      route: { page: 'todos', cardId: '88' },
+      tag: notif.clickAction.data.tag,
+    },
+  });
+  assert.match(notif.clickAction.data.tag, /^todo:/);
+  assert.deepEqual(notifSend.body.target, { token: ['hm-push-token-pura-yyyyyyyy'] });
+
+  assert.equal(String(badgeSend.headers['push-type']), '6');
+  assert.deepEqual(badgeSend.body, {
+    payload: { badge: { setNum: 7 } },
+    target: { token: ['hm-push-token-pura-yyyyyyyy'] },
+  });
+
+  // 非 BADGE_KINDS（如 session-reply）只发 push-type: 0，不发 push-type: 6
+  fake.calls.harmonySends.length = 0;
+  await dispatcher.dispatch(sessionReply());
+  assert.equal(fake.calls.harmonySends.length, 1);
+  assert.equal(String(fake.calls.harmonySends[0].headers['push-type']), '0');
+});
+
+test('双应用 OAuth 缓存严格隔离：hms 与 harmony 各自认证刷新，安卓 hms 报文零回归', async () => {
+  const fake = fakeDualHuawei({ rejectHarmonyFirstSend: true });
+  const dispatcher = createPushDispatcher({
+    huawei,
+    huaweiHarmony,
+    consoleName: '主力机',
+    listTargets: () => [device('mate-hms'), harmonyDevice('pura-hm')],
+    fetchImpl: fake.fetchImpl,
+    now: fake.now,
+  });
+  const sent = await dispatcher.dispatch(nodeDone());
+  assert.deepEqual(sent.sort(), ['mate-hms', 'pura-hm']);
+  assert.equal(fake.calls.hmsOauth, 1, '安卓 OAuth 不受鸿蒙 token 刷新影响');
+  assert.equal(fake.calls.harmonyOauth, 2, '鸿蒙首次获取 + 401 后独立强制刷新一次');
+  assert.equal(fake.calls.hmsSends.length, 1);
+  assert.equal(fake.calls.hmsSends[0].headers.authorization, 'Bearer hms-access-1');
+  assert.match(fake.calls.hmsSends[0].body.message.android.notification.click_action.intent, /#Intent;compo=cool\.autoloop\.console\/\.MainActivity;/);
+  assert.equal(fake.calls.harmonySends.at(-1).headers.authorization, 'Bearer hm-access-2');
+});
+
+test('未配置 huaweiHarmony 凭据时仅鸿蒙静默降级、安卓照常推送，并暴露自分类状态字段', async () => {
+  const fake = fakeDualHuawei();
+  const hmsOnly = createPushDispatcher({
+    huawei,
+    huaweiHarmony: null,
+    listTargets: () => [device('mate-hms'), harmonyDevice('pura-hm')],
+    fetchImpl: fake.fetchImpl,
+    now: fake.now,
+  });
+  assert.equal(hmsOnly.enabled, true);
+  assert.equal(hmsOnly.harmonyPushConfigured, false);
+  assert.equal(hmsOnly.harmonySelfClassification, 'unconfigured');
+  assert.deepEqual(hmsOnly.status(), {
+    enabled: true,
+    hmsPushConfigured: true,
+    harmonyPushConfigured: false,
+    harmonySelfClassification: 'unconfigured',
+  });
+  assert.deepEqual(await hmsOnly.dispatch(nodeDone()), ['mate-hms']);
+  assert.equal(fake.calls.harmonyOauth + fake.calls.harmonySends.length, 0, '未配鸿蒙凭据绝不发鸿蒙请求');
+  assert.equal(fake.calls.hmsSends.length, 1, '安卓推送完全不受影响');
+
+  const pendingHm = createPushDispatcher({
+    huawei: null,
+    huaweiHarmony,
+    listTargets: () => [harmonyDevice('pura-hm')],
+    fetchImpl: fake.fetchImpl,
+    now: fake.now,
+  });
+  assert.equal(pendingHm.enabled, true);
+  assert.equal(pendingHm.harmonyPushConfigured, true);
+  assert.equal(pendingHm.harmonySelfClassification, 'pending');
+
+  const approvedHm = createPushDispatcher({
+    huawei,
+    huaweiHarmony: { ...huaweiHarmony, selfClassification: 'approved' },
+    listTargets: () => [],
+    fetchImpl: fake.fetchImpl,
+  });
+  assert.equal(approvedHm.harmonyPushConfigured, true);
+  assert.equal(approvedHm.harmonySelfClassification, 'approved');
+});
+
+test('server 集成与服务账号密钥：/api/mobile/push-token 接受 platform=harmony 并在会话状态暴露自分类权益', async t => {
+  const { generateKeyPairSync } = await import('node:crypto');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = (await import('node:path')).default;
+  const { createDeviceStore } = await import('../src/device-auth.mjs');
+  const { createConsoleServer } = await import('../src/server.mjs');
+  const { listen, close } = await import('./helpers.mjs');
+
+  const { privateKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+  });
+  const harmonySaSends = [];
+  const saDispatcher = createPushDispatcher({
+    huaweiHarmony: {
+      projectId: 'proj-sa-1',
+      subAccount: 'sa-1@huawei',
+      keyId: 'kid-1',
+      privateKey,
+      apiBase: 'https://push-hm.fake',
+      selfClassification: 'approved',
+    },
+    listTargets: () => [harmonyDevice('pura-sa', { consoleId: undefined })],
+    fetchImpl: async (url, init) => {
+      harmonySaSends.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+      return { status: 200, json: async () => ({ code: '80000000' }) };
+    },
+  });
+  assert.deepEqual(await saDispatcher.dispatch({ kind: 'permission-request', key: 'perm:1', title: 't', body: 'b', badgeCount: 120, click: { page: 'session', sessionId: 's1' } }), ['pura-sa']);
+  assert.equal(harmonySaSends.length, 2);
+  assert.match(harmonySaSends[0].headers.authorization, /^Bearer eyJ/);
+  assert.match(harmonySaSends[0].body.payload.notification.clickAction.data.consoleId, /^con_[0-9a-f]{16}$/);
+  assert.deepEqual(harmonySaSends[1].body.payload.badge, { setNum: 99 });
+
+  const root = mkdtempSync(path.join(tmpdir(), 'hm-push-srv-'));
+  const store = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const bound = store.bindDevice({ token: store.createBinding().token, name: 'Pura X Max', platform: 'HarmonyOS NEXT' });
+  const server = createConsoleServer({
+    hubUrl: 'http://127.0.0.1:1',
+    ownerKey: 'secret',
+    host: '127.0.0.1',
+    root,
+    deviceAuth: store,
+    huaweiHarmony: { ...huaweiHarmony, selfClassification: 'pending' },
+  }, false);
+  const baseUrl = await listen(server);
+  t.after(async () => { await close(server); rmSync(root, { recursive: true, force: true }); });
+
+  const regRes = await fetch(`${baseUrl}/api/mobile/push-token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-device-token': bound.deviceToken },
+    body: JSON.stringify({ token: 'hm-live-token-12345678', platform: 'harmony', consoleName: 'Studio', consoleId: 'con_abcdef0123456789' }),
+  });
+  assert.equal(regRes.status, 200);
+  const regBody = await regRes.json();
+  assert.equal(regBody.harmonyPushConfigured, true);
+  assert.equal(regBody.harmonySelfClassification, 'pending');
+
+  const sessRes = await fetch(`${baseUrl}/api/mobile/session`, {
+    headers: { 'x-device-token': bound.deviceToken },
+  });
+  const sessBody = await sessRes.json();
+  assert.equal(sessBody.harmonyPushConfigured, true);
+  assert.equal(sessBody.harmonySelfClassification, 'pending');
+});
