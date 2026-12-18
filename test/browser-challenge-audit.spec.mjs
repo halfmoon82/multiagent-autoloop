@@ -194,6 +194,19 @@ const sweeper = createOptChainSweeper({
   wake: async () => {},
 });
 
+// 弹窗只在打开瞬间按已加载的项目决定「启动」是否可点；项目列表没到时会被置灰且不再恢复，慢机器上会随机失败，所以关掉重开直到可点
+async function openSourceAuditDialogWhenProjectsReady(page, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    await page.locator('#overview-source-audit').click();
+    await page.locator('#source-audit-dialog[open]').waitFor();
+    if (await page.locator('#source-audit-submit').isEnabled()) return;
+    if (Date.now() > deadline) throw new Error('源码体检弹窗始终没有可用项目，启动按钮一直置灰');
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+  }
+}
+
 async function completeLatestChain(stageSummaries) {
   for (const summary of stageSummaries) {
     const ev = events.at(-1);
@@ -260,8 +273,7 @@ try {
   assert.match(entryCheck.dagText, /新建 DAG/);
 
   // 2. 点开弹窗并免开会话启动后台源码体检
-  await page.locator('#overview-source-audit').click();
-  await page.locator('#source-audit-dialog[open]').waitFor();
+  await openSourceAuditDialogWhenProjectsReady(page);
   await page.locator('#source-audit-note').fill('排查轮询与测试重复耗时');
   await page.evaluate(() => { window.__pauseAuditPolling = true; });
   await page.route('**/api/source-audits', async route => {
@@ -387,8 +399,7 @@ try {
 
   // 4. 第二次后台体检无高价值发现 -> 静默归档到体检历史，不进「待我处理」
   await page.locator('.nav-item[data-view="overview"]').click();
-  await page.locator('#overview-source-audit').click();
-  await page.locator('#source-audit-dialog[open]').waitFor();
+  await openSourceAuditDialogWhenProjectsReady(page);
   await page.locator('#source-audit-submit').click();
   await page.waitForFunction(() => !document.getElementById('source-audit-dialog')?.open);
   await page.locator('#source-audit-progress .source-audit-card[data-audit-status="active"]').waitFor();
