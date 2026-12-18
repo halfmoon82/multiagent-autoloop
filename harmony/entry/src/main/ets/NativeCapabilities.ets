@@ -24,7 +24,7 @@ export const HARMONY_APP_VERSION = '2.3.1';
 export const HARMONY_PUSH_PLATFORM = 'harmony';
 export const REVOKE_DEADLINE_MS = 1000;
 
-export type BiometricMethod = 'FACE' | 'FINGERPRINT';
+export type BiometricMethod = 'FACE' | 'FINGERPRINT' | 'PIN';
 export type HarmonySelfClassification = 'unconfigured' | 'pending' | 'approved';
 export type AssetValue = Uint8Array | number | boolean;
 export type AssetMapLike = Map<number, AssetValue>;
@@ -162,6 +162,7 @@ export interface UserAuthInstanceLike {
 }
 
 export interface UserAuthTypeTable {
+  PIN?: number;
   FACE?: number;
   FINGERPRINT?: number;
 }
@@ -389,6 +390,8 @@ async function verifyWithInjectedUserAuth(api: UserAuthApiLike): Promise<Biometr
   }
   const faceType = api.UserAuthType?.FACE ?? 2;
   const fingerType = api.UserAuthType?.FINGERPRINT ?? 4;
+  // 真机实测：系统认证弹窗拒绝「仅面容+指纹」组合（CheckAuthWidgetParam: only face+finger not support），必须带锁屏密码兜底
+  const pinType = api.UserAuthType?.PIN ?? 1;
   const trustLevel = api.AuthTrustLevel?.ATL3 ?? 30000;
   const successCode = api.UserAuthResultCode?.SUCCESS ?? 12500000;
   const challenge = buildAuthChallengeBytes();
@@ -404,15 +407,15 @@ async function verifyWithInjectedUserAuth(api: UserAuthApiLike): Promise<Biometr
     const timer = setTimeout(() => {
       const timeoutOutcome: BiometricAuthResult = { ok: false, method: 'FACE', error: 'USER_AUTH_TIMEOUT' };
       finish(timeoutOutcome);
-    }, 15000);
+    }, 60000);
 
     try {
       const authParam: UserAuthParamLike = {
         challenge: challenge,
-        authType: [faceType, fingerType],
+        authType: [faceType, fingerType, pinType],
         authTrustLevel: trustLevel,
       };
-      const widgetParam: UserAuthWidgetParamLike = { title: '验证面容或指纹以解锁 NoMoTo' };
+      const widgetParam: UserAuthWidgetParamLike = { title: '验证面容、指纹或锁屏密码以解锁 NoMoTo' };
       const instance = getAuth(authParam, widgetParam);
       const cb: UserAuthCallbackLike = {
         onResult: (res: UserAuthResultLike): void => {
@@ -423,7 +426,8 @@ async function verifyWithInjectedUserAuth(api: UserAuthApiLike): Promise<Biometr
             // ignore
           }
           const ok = Number(res?.result) === successCode;
-          const method: BiometricMethod = Number(res?.authType) === fingerType ? 'FINGERPRINT' : 'FACE';
+          const authTypeNum = Number(res?.authType);
+          const method: BiometricMethod = authTypeNum === fingerType ? 'FINGERPRINT' : (authTypeNum === pinType ? 'PIN' : 'FACE');
           if (ok) {
             const passOutcome: BiometricAuthResult = { ok: true, method: method };
             finish(passOutcome);
@@ -453,10 +457,10 @@ async function verifyWithNativeUserAuthKit(): Promise<BiometricAuthResult> {
   try {
     const authParam: userAuth.AuthParam = {
       challenge: challenge,
-      authType: [userAuth.UserAuthType.FACE, userAuth.UserAuthType.FINGERPRINT],
+      authType: [userAuth.UserAuthType.FACE, userAuth.UserAuthType.FINGERPRINT, userAuth.UserAuthType.PIN],
       authTrustLevel: userAuth.AuthTrustLevel.ATL3,
     };
-    const widgetParam: userAuth.WidgetParam = { title: '验证面容或指纹以解锁 NoMoTo' };
+    const widgetParam: userAuth.WidgetParam = { title: '验证面容、指纹或锁屏密码以解锁 NoMoTo' };
     instance = userAuth.getUserAuthInstance(authParam, widgetParam);
   } catch {
     // 缺少真实系统生物识别 Kit 时严格 fail-closed，绝不默认放行
@@ -474,7 +478,7 @@ async function verifyWithNativeUserAuthKit(): Promise<BiometricAuthResult> {
     const timer = setTimeout(() => {
       const timeoutOutcome: BiometricAuthResult = { ok: false, method: 'FACE', error: 'USER_AUTH_TIMEOUT' };
       finish(timeoutOutcome);
-    }, 15000);
+    }, 60000);
 
     try {
       const callback: userAuth.IAuthCallback = {
@@ -482,7 +486,7 @@ async function verifyWithNativeUserAuthKit(): Promise<BiometricAuthResult> {
           clearTimeout(timer);
           try { instance.off('result'); } catch { /* ignore */ }
           const ok = Number(res.result) === Number(userAuth.UserAuthResultCode.SUCCESS);
-          const method: BiometricMethod = res.authType === userAuth.UserAuthType.FINGERPRINT ? 'FINGERPRINT' : 'FACE';
+          const method: BiometricMethod = res.authType === userAuth.UserAuthType.FINGERPRINT ? 'FINGERPRINT' : (res.authType === userAuth.UserAuthType.PIN ? 'PIN' : 'FACE');
           if (ok) {
             const passOutcome: BiometricAuthResult = { ok: true, method: method };
             finish(passOutcome);
