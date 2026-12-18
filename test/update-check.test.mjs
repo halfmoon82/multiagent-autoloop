@@ -135,3 +135,109 @@ test('Mac 设备只读镜像：控制台/Hub 检查更新与浏览器接口结�
   assert.equal(appOk.status, 200);
   assert.equal(appOk.body.kind, 'app');
 });
+
+test('HarmonyOS NEXT：harmony-v tag 隔离、pickHarmonyAsset 匹配 .hap/.app 与同名 .sha256', async () => {
+  const { TAG_PREFIX, pickHarmonyAsset, normalizeCatalogReleases } = await import('../src/update-check.mjs');
+  assert.equal(TAG_PREFIX.harmony, 'harmony-v');
+  assert.equal(parseTag('harmony-v2.3.2', 'harmony'), '2.3.2');
+  assert.equal(parseTag('app-v2.3.2', 'harmony'), null);
+  assert.equal(parseTag('harmony-v2.3.2', 'app'), null);
+  assert.equal(parseTag('harmony-v2.3.2', 'console'), null);
+
+  const hapRelease = release('harmony-v2.4.0', {
+    assets: [
+      { name: 'nomoto-v2.4.0.apk', browser_download_url: 'https://github.com/halfmoon82/nomoto/releases/download/harmony-v2.4.0/nomoto-v2.4.0.apk' },
+      { name: 'nomoto-harmony-2.4.0-arm64.hap', browser_download_url: 'https://github.com/halfmoon82/nomoto/releases/download/harmony-v2.4.0/nomoto-harmony-2.4.0-arm64.hap', size: 8123456 },
+      { name: 'nomoto-harmony-2.4.0-arm64.hap.sha256', browser_download_url: 'https://github.com/halfmoon82/nomoto/releases/download/harmony-v2.4.0/nomoto-harmony-2.4.0-arm64.hap.sha256' },
+    ],
+  });
+  const pickedHap = pickHarmonyAsset(hapRelease, '2.4.0');
+  assert.equal(pickedHap.name, 'nomoto-harmony-2.4.0-arm64.hap');
+  assert.match(pickedHap.sha256Url, /nomoto-harmony-2\.4\.0-arm64\.hap\.sha256$/);
+
+  const appPackRelease = release('harmony-v2.5.0', {
+    assets: [
+      { name: 'NoMoTo-Harmony-2.5.0.app', browser_download_url: 'https://nomoto.socialmore.net/releases/harmony-v2.5.0/NoMoTo-Harmony-2.5.0.app', size: 9000000 },
+      { name: 'NoMoTo-Harmony-2.5.0.app.sha256', browser_download_url: 'https://nomoto.socialmore.net/releases/harmony-v2.5.0/NoMoTo-Harmony-2.5.0.app.sha256' },
+    ],
+  });
+  const evaluated = evaluateReleases({ releases: [release('app-v9.9.9', { assets: apkAssets('9.9.9') }), hapRelease, appPackRelease], kind: 'harmony', current: '2.3.1' });
+  assert.equal(evaluated.status, 'update-available');
+  assert.equal(evaluated.latest, '2.5.0');
+  assert.equal(evaluated.apk, undefined, '绝不误返回安卓 APK');
+  assert.equal(evaluated.hap.name, 'NoMoTo-Harmony-2.5.0.app');
+
+  const catalogNormalized = normalizeCatalogReleases({
+    releases: [{ tag: 'harmony-v2.4.0', assets: [{ name: 'nomoto-harmony-2.4.0-arm64.hap', sha256: 'c'.repeat(64) }] }],
+  });
+  assert.equal(catalogNormalized.length, 1);
+  assert.equal(catalogNormalized[0].tag_name, 'harmony-v2.4.0');
+});
+
+test('/api/mobile/update-check?kind=harmony 在双源尚无公开 harmony-v* Release 时优雅返回 HTTP 200 内部分发 no-release，且不破坏默认 APK 检查', async t => {
+  const { mkdtempSync, rmSync, writeFileSync, realpathSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = (await import('node:path')).default;
+  const { createConsoleServer } = await import('../src/server.mjs');
+  const { createDeviceStore } = await import('../src/device-auth.mjs');
+  const { OSS_CATALOG_URL } = await import('../src/update-check.mjs');
+  const { close, fakeHub, json, listen } = await import('./helpers.mjs');
+
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'harmony-update-')));
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
+  const hub = await fakeHub((_req, res) => json(res, { runs: [], cards: [], lines: [], spending: {}, totals: {} }));
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const sessions = { async list() { return []; }, async listArchived() { return []; }, dispose() {} };
+  const updateFetch = async url => {
+    if (url === OSS_CATALOG_URL) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          releases: [
+            { tag: 'v2.3.1', assets: [] },
+            { tag: 'app-v2.3.1', assets: [{ name: 'nomoto-v2.3.1.apk', sha256: 'd'.repeat(64) }] },
+          ],
+        }),
+      };
+    }
+    if (url === RELEASES_API) {
+      return { ok: true, status: 200, json: async () => [release('v2.3.1'), release('app-v2.3.1', { assets: apkAssets('2.3.1') })] };
+    }
+    return { ok: false, status: 404, text: async () => '', json: async () => ({}) };
+  };
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'secret', host: '127.0.0.1', root, rulesFile, deviceAuth, updateFetch }, sessions);
+  const baseUrl = await listen(server);
+  t.after(async () => { await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); });
+
+  const bound = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'Pura X Max', platform: 'HarmonyOS NEXT' });
+  const headers = { accept: 'application/json', 'x-console-request': '1', 'x-device-token': bound.deviceToken };
+
+  const hmRes = await fetch(`${baseUrl}/api/mobile/update-check?kind=harmony&current=2.3.1`, { headers });
+  assert.equal(hmRes.status, 200);
+  assert.deepEqual(await hmRes.json(), {
+    ok: true,
+    kind: 'harmony',
+    status: 'no-release',
+    channel: 'internal',
+    currentVersion: '2.3.1',
+    hasUpdate: false,
+    message: '当前为个人内部分发构建',
+  });
+
+  // 未传 current 时亦回退控制台当前版本并返回同一结构
+  const hmNoVer = await fetch(`${baseUrl}/api/mobile/update-check?kind=harmony`, { headers });
+  assert.equal(hmNoVer.status, 200);
+  const hmNoVerBody = await hmNoVer.json();
+  assert.equal(hmNoVerBody.status, 'no-release');
+  assert.equal(hmNoVerBody.channel, 'internal');
+  assert.equal(hmNoVerBody.currentVersion, readConsoleVersion());
+
+  // 默认不带 kind 仍走安卓 APK 更新检查
+  const apkRes = await fetch(`${baseUrl}/api/mobile/update-check?current=2.0.0`, { headers });
+  assert.equal(apkRes.status, 200);
+  const apkBody = await apkRes.json();
+  assert.equal(apkBody.kind, 'app');
+  assert.equal(apkBody.status, 'update-available');
+});

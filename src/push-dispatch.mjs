@@ -5,7 +5,7 @@
 // - 单设备失败静默隔离（脱敏日志），不影响其他设备与主流程；
 // - OAuth client token 缓存，到期前提前刷新，被拒（过期）时刷新后重试一次；
 // - 凭据（clientId/secret）、推送 token、access token 不进日志。
-import { createHash } from 'node:crypto';
+import { createHash, createSign } from 'node:crypto';
 import { clean, cleanMultiline, sessionKindBadge, splitGraphemes, toWellFormedText, truncateGraphemes } from '../mobile/src/features/notifications/index.mjs';
 
 // 点击拉起的 App：与 mobile/app/capacitor.config.json 的 appId、MainActivity 包名一致（测试锁定）。
@@ -51,10 +51,80 @@ function safeReason(error) {
   return /^[A-Za-z0-9_\-]{1,24}$/.test(code) ? code : 'error';
 }
 
-export function createPushDispatcher({ huawei, consoleName = null, publicHost = null, listTargets, fetchImpl = globalThis.fetch, log = () => {}, now = Date.now, timeoutMs = 8000 } = {}) {
-  const enabled = Boolean(huawei?.clientId && huawei?.clientSecret && typeof listTargets === 'function' && typeof fetchImpl === 'function');
-  let cached = null; // { value, expiresAt }
+function safePushEndpoint(raw, fallback) {
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol === 'https:' || ['127.0.0.1', 'localhost'].includes(u.hostname)) {
+      return raw.trim().replace(/\/$/, '');
+    }
+  } catch { /* 非法地址回退默认 */ }
+  return fallback;
+}
+
+// HarmonyOS NEXT 独立应用推送凭据归一：支持 OAuth clientId/clientSecret 或服务账号私钥（与安卓 huawei 隔离）。
+export function resolveHuaweiHarmony(value) {
+  if (!value || typeof value !== 'object') return null;
+  const clientId = typeof (value.clientId ?? value.oauthClientId) === 'string' ? String(value.clientId ?? value.oauthClientId).trim() : '';
+  const clientSecret = typeof (value.clientSecret ?? value.oauthClientSecret) === 'string' ? String(value.clientSecret ?? value.oauthClientSecret).trim() : '';
+  const subAccount = typeof (value.subAccount ?? value.sub_account ?? value.iss) === 'string' ? String(value.subAccount ?? value.sub_account ?? value.iss).trim() : '';
+  const keyId = typeof (value.keyId ?? value.key_id ?? value.kid) === 'string' ? String(value.keyId ?? value.key_id ?? value.kid).trim() : '';
+  const privateKey = typeof (value.privateKey ?? value.private_key) === 'string' ? String(value.privateKey ?? value.private_key).trim() : '';
+  const appId = typeof value.appId === 'string' && value.appId.trim() ? value.appId.trim() : clientId;
+  const projectId = typeof value.projectId === 'string' && value.projectId.trim() ? value.projectId.trim() : appId;
+  const hasOauth = Boolean(clientId && clientSecret);
+  const hasServiceAccount = Boolean(subAccount && privateKey);
+  if (!projectId || (!hasOauth && !hasServiceAccount)) return null;
+  const rawClass = value.selfClassification ?? value.harmonySelfClassification;
+  const selfClassification = rawClass === 'approved' || value.selfClassificationApproved === true ? 'approved' : 'pending';
+  return {
+    projectId,
+    appId: appId || projectId,
+    clientId,
+    clientSecret,
+    subAccount,
+    keyId,
+    privateKey,
+    selfClassification,
+    tokenUrl: safePushEndpoint(value.tokenUrl, 'https://oauth-login.cloud.huawei.com/oauth2/v3/token'),
+    apiBase: safePushEndpoint(value.apiBase, 'https://push-api.cloud.huawei.com'),
+  };
+}
+
+function signServiceAccountJwt(cfg, nowMs) {
+  const iat = Math.floor(nowMs / 1000);
+  const header = { alg: 'RS256', typ: 'JWT', ...(cfg.keyId ? { kid: cfg.keyId } : {}) };
+  const payload = { iss: cfg.subAccount, iat, exp: iat + 3600, aud: cfg.tokenUrl };
+  const encode = obj => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+  const unsigned = `${encode(header)}.${encode(payload)}`;
+  const signer = createSign('RSA-SHA256');
+  signer.update(unsigned);
+  signer.end();
+  return `${unsigned}.${signer.sign(cfg.privateKey, 'base64url')}`;
+}
+
+export function createPushDispatcher({
+  huawei,
+  huaweiHarmony = null,
+  consoleName = null,
+  consoleId = null,
+  publicHost = null,
+  listTargets,
+  fetchImpl = globalThis.fetch,
+  log = () => {},
+  now = Date.now,
+  timeoutMs = 8000,
+} = {}) {
+  const canDispatch = typeof listTargets === 'function' && typeof fetchImpl === 'function';
+  const hmsEnabled = Boolean(huawei?.clientId && huawei?.clientSecret && canDispatch);
+  const harmonyCfg = resolveHuaweiHarmony(huaweiHarmony);
+  const harmonyEnabled = Boolean(harmonyCfg && canDispatch);
+  const enabled = hmsEnabled || harmonyEnabled;
+  const harmonySelfClassification = harmonyEnabled ? harmonyCfg.selfClassification : 'unconfigured';
+  let cached = null; // 安卓 HMS OAuth: { value, expiresAt }
   let inflight = null;
+  let harmonyCached = null; // 鸿蒙 Push v3 独立 OAuth/JWT: { value, expiresAt }
+  let harmonyInflight = null;
   const pushed = new Map(); // `${deviceId}|${key}` → true
   const safeLog = message => { try { log(message); } catch { /* 日志失败不影响分发 */ } };
 
@@ -85,6 +155,38 @@ export function createPushDispatcher({ huawei, consoleName = null, publicHost = 
     return inflight;
   }
 
+  async function fetchHarmonyAccessToken() {
+    if (harmonyCfg.privateKey && harmonyCfg.subAccount) {
+      const nowMs = now();
+      const jwt = signServiceAccountJwt(harmonyCfg, nowMs);
+      harmonyCached = { value: jwt, expiresAt: nowMs + 3600 * 1000 };
+      return harmonyCached.value;
+    }
+    const form = new URLSearchParams({
+      grant_type: 'client_credentials',
+      client_id: harmonyCfg.clientId,
+      client_secret: harmonyCfg.clientSecret,
+    });
+    const { status, body } = await request(harmonyCfg.tokenUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+    });
+    if (status !== 200 || typeof body?.access_token !== 'string' || !body.access_token) {
+      throw new PushError('harmony oauth failed', `oauth-${status}`);
+    }
+    const ttl = Number(body.expires_in);
+    const lifetime = Number.isFinite(ttl) && ttl > 0 ? ttl * 1000 : 3600 * 1000;
+    harmonyCached = { value: body.access_token, expiresAt: now() + lifetime };
+    return harmonyCached.value;
+  }
+
+  async function harmonyAccessToken(force = false) {
+    if (!force && harmonyCached && harmonyCached.expiresAt - REFRESH_MARGIN_MS > now()) return harmonyCached.value;
+    if (!harmonyInflight) harmonyInflight = fetchHarmonyAccessToken().finally(() => { harmonyInflight = null; });
+    return harmonyInflight;
+  }
+
   // 主机配置的正式名称优先于旧版设备缓存。
   function sourceName(origin, deviceName) {
     const configured = fitUtf8Bytes(clean(consoleName || deviceName || publicHost), 120);
@@ -107,6 +209,28 @@ export function createPushDispatcher({ huawei, consoleName = null, publicHost = 
     if (Number.isFinite(count) && count >= 0) badge.set_num = Math.min(99, Math.floor(count));
     else badge.add_num = 1;
     return badge;
+  }
+
+  function harmonyBadgeField(descriptor) {
+    if (!BADGE_KINDS.has(String(descriptor.kind || ''))) return null;
+    const count = Number(descriptor.badgeCount);
+    if (Number.isFinite(count) && count >= 0) return { setNum: Math.min(99, Math.floor(count)) };
+    return { addNum: 1 };
+  }
+
+  function resolveTargetConsoleId(target, consoleOrigin) {
+    if (typeof target?.consoleId === 'string' && target.consoleId.trim()) {
+      return fitUtf8Bytes(clean(target.consoleId), 64);
+    }
+    const configured = typeof consoleId === 'function' ? consoleId() : consoleId;
+    if (typeof configured === 'string' && configured.trim()) {
+      return fitUtf8Bytes(clean(configured), 64);
+    }
+    try {
+      return consoleOrigin ? `con_${sha256Hex(new URL(consoleOrigin).origin).slice(0, 16)}` : '';
+    } catch {
+      return '';
+    }
   }
 
   // 在给定字节上限内按字素簇二分截断，永不拆坏 UTF-8 多字节、UTF-16 代理对或 Emoji 组合簇。
@@ -220,6 +344,72 @@ export function createPushDispatcher({ huawei, consoleName = null, publicHost = 
     return assemble(shortBody, longBody);
   }
 
+  // HarmonyOS NEXT Push Kit REST v3 通知载荷（请求头 push-type: 0）：与安卓 hms 完全分离，共用双层脱敏与 4000B 预算。
+  function buildHarmonyMessage(descriptor, target) {
+    const click = descriptor.click && typeof descriptor.click === 'object' ? descriptor.click : {};
+    const route = {};
+    for (const key of ['page', 'cardId', 'runId', 'nodeId', 'sessionId', 'permissionId']) {
+      if (click[key] !== undefined && click[key] !== null) route[key] = fitUtf8Bytes(click[key], 120);
+    }
+    const consoleOrigin = typeof target.origin === 'string' ? fitUtf8Bytes(target.origin, 200) : '';
+    const resolvedConsoleName = sourceName(consoleOrigin, target.consoleName);
+    const resolvedConsoleId = resolveTargetConsoleId(target, consoleOrigin);
+    const titles = { todo: '有事项待决策', 'node-done': '节点已完成', 'chain-done': '任务已完成', 'session-reply': '你有新会话回复', 'permission-request': '有操作待允许' };
+    const title = titles[descriptor.kind] || fitUtf8Bytes(truncateGraphemes(clean(descriptor.title), 60, '…'), 120, '…') || '有新通知';
+    const consoleLabel = resolvedConsoleName || '控制台';
+    const project = fitUtf8Bytes(truncateGraphemes(clean(descriptor.project), 60, '…'), 120, '…') || '未识别';
+    const kindBadge = descriptor.kind === 'session-reply'
+      ? sessionKindBadge(descriptor.sessionType ?? descriptor.sessionKind ?? descriptor.click?.sessionType)
+      : '';
+    const prefix = `【${consoleLabel}】【${project}】${kindBadge}`;
+
+    const fallbackHeading = truncateGraphemes(clean(descriptor.sessionTitle || descriptor.summary || ''), 120, '…');
+    const fallbackSingleExtra = truncateGraphemes(clean(descriptor.pushDetail || descriptor.detail || ''), 200, '…');
+    const shortCore = descriptor.shortBody
+      ? truncateGraphemes(clean(descriptor.shortBody), 200, '…')
+      : (fallbackHeading && fallbackSingleExtra && fallbackSingleExtra !== fallbackHeading
+        ? `${fallbackHeading}：${fallbackSingleExtra}`
+        : (fallbackHeading || fallbackSingleExtra || truncateGraphemes(clean(descriptor.body), 200, '…') || '新通知'));
+    const fallbackMultiExtra = cleanMultiline(descriptor.pushDetail || descriptor.detail || descriptor.report || '', 1600);
+    const longCore = descriptor.longBody
+      ? cleanMultiline(descriptor.longBody, 1600)
+      : (fallbackHeading && fallbackMultiExtra && fallbackMultiExtra !== fallbackHeading
+        ? `${fallbackHeading}\n\n${fallbackMultiExtra}`
+        : (fallbackMultiExtra || cleanMultiline(descriptor.body || shortCore, 1600)));
+    const rawBody = cleanMultiline(longCore.startsWith(prefix) ? longCore : `${prefix}${longCore}`, 1800);
+
+    const tag = notifyTag(descriptor, consoleOrigin);
+    const notifyId = Number.parseInt(sha256Hex(tag).slice(0, 8), 16) >>> 1;
+
+    const assemble = bodyText => ({
+      payload: {
+        notification: {
+          category: 'WORK',
+          title,
+          body: bodyText,
+          notifyId,
+          clickAction: {
+            actionType: 1,
+            action: 'autoloop.intent.OPEN',
+            data: {
+              consoleOrigin,
+              consoleId: resolvedConsoleId,
+              route,
+              tag,
+            },
+          },
+        },
+      },
+      target: {
+        token: [target.pushToken],
+      },
+    });
+
+    const envelopeBytes = bodyText => Buffer.byteLength(JSON.stringify(assemble(bodyText)), 'utf8');
+    if (envelopeBytes(rawBody) <= SAFE_HUAWEI_MESSAGE_BYTES) return assemble(rawBody);
+    return assemble(fitTextToEnvelopeBudget(rawBody, SAFE_HUAWEI_MESSAGE_BYTES, envelopeBytes));
+  }
+
   async function sendOnce(target, descriptor, force) {
     const access = await accessToken(force);
     const { status, body } = await request(`${huawei.apiBase}/v1/${encodeURIComponent(huawei.appId)}/messages:send`, {
@@ -233,6 +423,32 @@ export function createPushDispatcher({ huawei, consoleName = null, publicHost = 
     throw new PushError('send failed', code || `http-${status}`);
   }
 
+  async function sendHarmonyRequest(pushType, payloadBody, force) {
+    const access = await harmonyAccessToken(force);
+    const { status, body } = await request(`${harmonyCfg.apiBase}/v3/${encodeURIComponent(harmonyCfg.projectId)}/messages:send`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${access}`,
+        'push-type': String(pushType),
+      },
+      body: JSON.stringify(payloadBody),
+    });
+    const code = String(body?.code ?? '');
+    if (status === 200 && code === SUCCESS_CODE) return;
+    if (status === 401 || TOKEN_EXPIRED_CODES.has(code)) throw new PushError('token rejected', 'token-rejected');
+    throw new PushError('send failed', code || `http-${status}`);
+  }
+
+  async function sendHarmonyWithRetry(pushType, payloadBody) {
+    try {
+      await sendHarmonyRequest(pushType, payloadBody, false);
+    } catch (error) {
+      if (error?.code !== 'token-rejected') throw error;
+      await sendHarmonyRequest(pushType, payloadBody, true);
+    }
+  }
+
   // 结构化推送结果（#520）：成功/失败各一行，写进 notifications.jsonl；不含 token、正文或凭据。
   const pushLog = (target, descriptor, ok, reason) => safeLog({
     type: 'push', deviceId: truncateGraphemes(toWellFormedText(target.id ?? ''), 120, ''), kind: truncateGraphemes(toWellFormedText(descriptor.kind ?? ''), 80, ''), key: truncateGraphemes(clean(descriptor.key ?? ''), 200, ''), ok,
@@ -241,10 +457,20 @@ export function createPushDispatcher({ huawei, consoleName = null, publicHost = 
 
   async function sendToDevice(target, descriptor) {
     try {
-      try { await sendOnce(target, descriptor, false); }
-      catch (error) {
-        if (error?.code !== 'token-rejected') throw error;
-        await sendOnce(target, descriptor, true); // access token 过期：刷新后重试一次
+      if ((target.platform || 'hms') === 'harmony') {
+        await sendHarmonyWithRetry('0', buildHarmonyMessage(descriptor, target));
+        const badge = harmonyBadgeField(descriptor);
+        if (badge) {
+          try {
+            await sendHarmonyWithRetry('6', { payload: { badge }, target: { token: [target.pushToken] } });
+          } catch { /* 通知已送达设备，角标失败不回退去重键防重复弹通知 */ }
+        }
+      } else {
+        try { await sendOnce(target, descriptor, false); }
+        catch (error) {
+          if (error?.code !== 'token-rejected') throw error;
+          await sendOnce(target, descriptor, true); // access token 过期：刷新后重试一次
+        }
       }
       pushLog(target, descriptor, true);
       return true;
@@ -259,17 +485,31 @@ export function createPushDispatcher({ huawei, consoleName = null, publicHost = 
     if (pushed.size > MAX_PUSHED_KEYS) pushed.delete(pushed.keys().next().value);
   }
 
+  const status = () => ({
+    enabled,
+    hmsPushConfigured: hmsEnabled,
+    harmonyPushConfigured: harmonyEnabled,
+    harmonySelfClassification,
+  });
+
   return {
     enabled,
+    harmonyPushConfigured: harmonyEnabled,
+    harmonySelfClassification,
+    status,
     // 分发一条通知描述；永不抛出。返回已成功推送的设备 id 列表。
     async dispatch(descriptor) {
       if (!enabled || !descriptor || typeof descriptor !== 'object' || !descriptor.key) return [];
       let targets;
       try { targets = listTargets(); } catch { return []; }
-      const eligible = (Array.isArray(targets) ? targets : []).filter(target => (
-        target && target.pushToken && target.prefs?.master !== false && target.prefs?.console !== false
-        && !pushed.has(`${target.id}|${descriptor.key}`)
-      ));
+      const eligible = (Array.isArray(targets) ? targets : []).filter(target => {
+        if (!target || !target.pushToken || target.prefs?.master === false || target.prefs?.console === false) return false;
+        if (pushed.has(`${target.id}|${descriptor.key}`)) return false;
+        const platform = target.platform || 'hms';
+        if (platform === 'harmony') return harmonyEnabled;
+        if (platform === 'hms') return hmsEnabled;
+        return false;
+      });
       // 先占位去重键（并发重复触发不会双推），失败再释放，允许下次重试。
       for (const target of eligible) remember(target.id, descriptor.key);
       const results = await Promise.all(eligible.map(async target => {

@@ -48,7 +48,7 @@ import { mergeDagProgress } from './overview-progress.mjs';
 import { aggregateProjectUsage } from './project-usage.mjs';
 import { readArchive } from './archive.mjs';
 import { listArchiveArtifacts, readArchiveArtifact, resolveArchiveDownload } from './archive-artifacts.mjs';
-import { readableArtifactError } from './artifacts.mjs';
+import { listSessionArtifacts, readableArtifactError } from './artifacts.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
 import { dedupeDagNodeRuns, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
@@ -68,9 +68,9 @@ import { getCardRouting, CardFilterError, shouldHideCardFromHumanTodo, decorateF
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
 import { createAppVpnHost, validateAppVpnForwardPath } from './app-vpn.mjs';
 import { createWifiPairManager } from './wifi-pair.mjs';
-import { createPushDispatcher } from './push-dispatch.mjs';
+import { createPushDispatcher, resolveHuaweiHarmony } from './push-dispatch.mjs';
 import { createNotificationLog } from './notification-log.mjs';
-import { checkDualSourceUpdate, checkMobileAppUpdate, readConsoleVersion } from './update-check.mjs';
+import { checkDualSourceUpdate, checkHarmonyAppUpdate, checkMobileAppUpdate, readConsoleVersion } from './update-check.mjs';
 import { checkHubUpdate } from './hub-update-check.mjs';
 import {
   handleMobileWrite,
@@ -217,7 +217,7 @@ const MOBILE_API_ALLOWLIST = new Map([
   ['dag-runs', '/api/dag-runs'], ['archive', '/api/archive'], ['closeouts', '/api/closeouts'],
   ['sessions', '/api/scheduling-sessions'], ['session-archives', '/api/session-archives'],
   ['detours', '/api/detours'], ['serial-progress', '/api/serial-progress'], ['project-usage', '/api/project-usage'],
-  ['source-audits', '/api/source-audits'],
+  ['source-audits', '/api/source-audits'], ['artifacts', '/api/artifacts'],
 ]);
 // 移动端静态资源内容 hash 长缓存：版本 = 全部移动端文件内容的 sha256 前 16 位。
 // 入口文档仍 no-store，并把本地 css/mjs 引用与模块 import 改写成带 ?v=<版本>；URL 版本与当前内容一致才发 immutable，
@@ -1441,6 +1441,93 @@ async function enrichStateCards(config, cards = []) {
   return out;
 }
 
+function resolveServerHuaweiHarmony(config) {
+  if (config.huaweiHarmony !== undefined) return resolveHuaweiHarmony(config.huaweiHarmony);
+  if (!config.root) return null;
+  for (const name of ['config.json', 'huawei-harmony-push.json', 'huawei-push.json']) {
+    try {
+      const raw = JSON.parse(readFileSync(path.join(config.root, name), 'utf8'));
+      const candidate = name === 'huawei-harmony-push.json' ? raw : raw?.huaweiHarmony;
+      const resolved = resolveHuaweiHarmony(candidate);
+      if (resolved) return resolved;
+    } catch { /* 未配置或文件不存在按停用处理 */ }
+  }
+  return null;
+}
+
+function harmonyPushStatusFields(config) {
+  const status = config._pushDispatcher?.status?.();
+  return {
+    harmonyPushConfigured: Boolean(status?.harmonyPushConfigured),
+    harmonySelfClassification: status?.harmonySelfClassification || 'unconfigured',
+  };
+}
+
+async function collectCrossSessionArtifacts(config, { includeFiles = false } = {}) {
+  const sessionsApi = config.schedulingSessions;
+  if (!sessionsApi || typeof sessionsApi.list !== 'function') return [];
+  const rawLive = await sessionsApi.list();
+  const liveList = Array.isArray(rawLive) ? rawLive : [];
+  let archivedList = [];
+  if (typeof sessionsApi.listArchived === 'function') {
+    try {
+      const rawArchived = await sessionsApi.listArchived();
+      archivedList = Array.isArray(rawArchived) ? rawArchived : (Array.isArray(rawArchived?.sessions) ? rawArchived.sessions : []);
+    } catch { archivedList = []; }
+  }
+  const seen = new Set();
+  const prepared = [];
+  const taskLabel = item => String(item?.task ?? item?.title ?? String(item?.prompt || '').split('\n')[0].trim().slice(0, 40));
+  const resolveDir = item => {
+    for (const candidate of [item?.cwd, item?.project]) {
+      if (typeof candidate === 'string' && candidate && path.isAbsolute(candidate)) {
+        try { if (statSync(candidate).isDirectory()) return candidate; } catch { /* ignore */ }
+      }
+    }
+    return null;
+  };
+  for (const item of liveList) {
+    const id = String(item?.id ?? '');
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const cwd = resolveDir(item);
+    if (!cwd) continue;
+    let tracked = Array.isArray(item.artifacts) ? item.artifacts : undefined;
+    if (tracked === undefined && typeof sessionsApi.listSessionArtifacts === 'function') {
+      try {
+        const perSession = await sessionsApi.listSessionArtifacts(id);
+        if (Array.isArray(perSession)) tracked = perSession;
+      } catch { tracked = undefined; }
+    }
+    prepared.push({
+      id,
+      cwd,
+      task: taskLabel(item),
+      startedAt: item.startedAt || item.createdAt || null,
+      createdAt: item.createdAt || null,
+      ...(tracked !== undefined ? { artifacts: tracked } : {}),
+      ...(Array.isArray(item.explicitArtifacts) ? { explicitArtifacts: item.explicitArtifacts } : {}),
+    });
+  }
+  for (const item of archivedList) {
+    const id = String(item?.id ?? '');
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const cwd = resolveDir(item);
+    if (!cwd) continue;
+    prepared.push({
+      id,
+      cwd,
+      task: taskLabel(item),
+      startedAt: item.createdAt || null,
+      createdAt: item.createdAt || null,
+      artifacts: Array.isArray(item.artifacts) ? item.artifacts : [],
+      ...(Array.isArray(item.explicitArtifacts) ? { explicitArtifacts: item.explicitArtifacts } : {}),
+    });
+  }
+  return listSessionArtifacts(prepared, { root: config.root || null, includeFiles });
+}
+
 const STATE_PROJECTION_WAIT_MS = 2000;
 const STATE_SNAPSHOT_MAX_AGE_MS = 60_000;
 const LIVE_HUB_STATE_TIMEOUT_MS = 1800;
@@ -1726,6 +1813,11 @@ async function handleApi(config, req, res, url) {
     return sendCachedJson(req, res, payload, securityHeaders());
   }
   let sessionMatch;
+  if (req.method === 'GET' && (url.pathname === '/api/artifacts' || url.pathname === '/api/downloads')) {
+    const includeFiles = url.pathname === '/api/downloads'
+      || ['1', 'true'].includes(String(url.searchParams.get('includeFiles') || '').toLowerCase());
+    return jsonResponse(res, 200, { files: await collectCrossSessionArtifacts(config, { includeFiles }) });
+  }
   if (req.method === 'GET' && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/artifacts$/))) return jsonResponse(res, 200, { files: await config.schedulingSessions.listSessionArtifacts(decodeURIComponent(sessionMatch[1])) });
   if (req.method === 'GET' && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/file$/))) return jsonResponse(res, 200, await config.schedulingSessions.readSessionArtifact(decodeURIComponent(sessionMatch[1]), String(url.searchParams.get('path') || '')));
   if (req.method === 'GET' && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/preview$/))) {
@@ -1976,9 +2068,17 @@ async function handleApi(config, req, res, url) {
     }
     if (url.pathname === '/api/mobile/session' && url.searchParams.get('probe') === '1') {
       const device = requireMobileDevice(req, config, { recordActivity: false });
-      return jsonResponse(res, 200, { device, secure: true, consoleName: config.consoleName || null });
+      return jsonResponse(res, 200, { device, secure: true, consoleName: config.consoleName || null, ...harmonyPushStatusFields(config) });
     }
     const device = requireMobileDevice(req, config);
+    if (req.method === 'GET' && url.pathname === '/api/mobile/push-status') {
+      return jsonResponse(res, 200, config._pushDispatcher ? config._pushDispatcher.status() : { enabled: false, hmsPushConfigured: false, harmonyPushConfigured: false, harmonySelfClassification: 'unconfigured' });
+    }
+    if (req.method === 'GET' && (url.pathname === '/api/mobile/downloads' || (url.pathname === '/api/mobile/artifacts' && url.searchParams.has('includeFiles')))) {
+      const includeFiles = url.pathname === '/api/mobile/downloads'
+        || ['1', 'true'].includes(String(url.searchParams.get('includeFiles') || '').toLowerCase());
+      return jsonResponse(res, 200, { device, files: await collectCrossSessionArtifacts(config, { includeFiles }) });
+    }
     if (url.pathname === DESKTOP_PLUGINS || url.pathname.startsWith(DESKTOP_PLUGINS + '/')) {
       return desktopPlugins(config, req, res, url, device);
     }
@@ -1997,10 +2097,26 @@ async function handleApi(config, req, res, url) {
       return jsonResponse(res, 200, await hubUpdateCheckResult(config));
     }
     if (req.method === 'GET' && url.pathname === '/api/mobile/update-check') {
-      const current = String(url.searchParams.get('current') || '');
-      if (!/^\d+\.\d+\.\d+$/.test(current)) return jsonResponse(res, 400, { error: '缺少或不合法的 App 版本号（需为 x.y.z）' });
+      const rawKind = url.searchParams.get('kind');
+      const kind = rawKind === null || rawKind === '' ? 'app' : rawKind;
       const rawSource = url.searchParams.get('source');
       const source = rawSource === 'oss' || rawSource === 'github' ? rawSource : undefined;
+      if (kind === 'harmony') {
+        const rawCurrent = url.searchParams.get('current') ?? url.searchParams.get('currentVersion');
+        if (rawCurrent !== null && rawCurrent !== '' && !/^\d+\.\d+\.\d+$/.test(String(rawCurrent))) {
+          return jsonResponse(res, 400, { error: '缺少或不合法的鸿蒙客户端版本号（需为 x.y.z）' });
+        }
+        const current = rawCurrent ? String(rawCurrent) : (readConsoleVersion() || '0.0.0');
+        return jsonResponse(res, 200, await checkHarmonyAppUpdate({
+          current,
+          source,
+          headers: req.headers,
+          ...(config.updateFetch ? { fetchImpl: config.updateFetch } : {}),
+        }));
+      }
+      if (kind !== 'app') return jsonResponse(res, 400, { error: '不支持的客户端更新类型' });
+      const current = String(url.searchParams.get('current') || '');
+      if (!/^\d+\.\d+\.\d+$/.test(current)) return jsonResponse(res, 400, { error: '缺少或不合法的 App 版本号（需为 x.y.z）' });
       const sources = String(url.searchParams.get('sources') || '');
       return jsonResponse(res, 200, await checkMobileAppUpdate({
         current,
@@ -2049,12 +2165,12 @@ async function handleApi(config, req, res, url) {
       if (req.method === 'DELETE') return jsonResponse(res, 200, { device: config.deviceAuth.clearPushToken(deviceToken) });
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new RequestError(415, '内容必须是 JSON');
       const pushBody = await readJson(req);
-      if (isPush) return jsonResponse(res, 200, { device: config.deviceAuth.setPushToken(deviceToken, pushBody, { origin }) });
+      if (isPush) return jsonResponse(res, 200, { device: config.deviceAuth.setPushToken(deviceToken, pushBody, { origin }), ...harmonyPushStatusFields(config) });
       return jsonResponse(res, 200, config.deviceAuth.setNotificationPrefs(deviceToken, pushBody, { origin }));
     }
     if (req.method !== 'GET') throw new RequestError(404, '没有这个控制台地址');
     if (url.pathname === '/api/mobile/session') {
-      return jsonResponse(res, 200, { device, apis: [...MOBILE_API_ALLOWLIST.keys()], secure: true, consoleName: config.consoleName || null });
+      return jsonResponse(res, 200, { device, apis: [...MOBILE_API_ALLOWLIST.keys()], secure: true, consoleName: config.consoleName || null, ...harmonyPushStatusFields(config) });
     }
     const dagDetail = /^\/api\/mobile\/api\/dag-runs\/([a-zA-Z0-9_-]+)$/.exec(url.pathname);
     if (dagDetail) return handleApi(config, req, res, new URL(`/api/dag-runs/${dagDetail[1]}`, 'http://localhost'));
@@ -2078,6 +2194,9 @@ async function handleApi(config, req, res, url) {
         if (url.searchParams.has('id')) mapped.searchParams.set('id', url.searchParams.get('id'));
         if (url.searchParams.get('full') === '1') mapped.searchParams.set('full', '1');
         else if (url.searchParams.get('summary') === '1' || req.headers['x-archive-summary'] === '1') mapped.searchParams.set('summary', '1');
+      }
+      if (relayMatch[1] === 'artifacts' && ['1', 'true'].includes(String(url.searchParams.get('includeFiles') || '').toLowerCase())) {
+        mapped.searchParams.set('includeFiles', '1');
       }
       return handleApi(config, req, res, mapped);
     }
@@ -2895,9 +3014,15 @@ export function createConsoleServer(config, schedulingSessions) {
   // 推送投递结果与通知轮询共享同一份 logs/notifications.jsonl（#520），控制台日志仍同步输出一行。
   const notifyLog = config.root ? createNotificationLog(config.root) : () => {};
   server.pushDispatcher = createPushDispatcher({
-    huawei: config.huaweiPush, consoleName: config.consoleName || null, publicHost: config.publicHost || null, listTargets: () => deviceAuth.listPushTargets(),
+    huawei: config.huaweiPush,
+    huaweiHarmony: resolveServerHuaweiHarmony(config),
+    consoleName: config.consoleName || null,
+    consoleId: () => config._vpnController?.getStatus?.()?.consoleId || config.consoleId || null,
+    publicHost: config.publicHost || null,
+    listTargets: () => deviceAuth.listPushTargets(),
     log: record => { try { console.error(JSON.stringify(record)); } catch { /* 忽略编码异常 */ } notifyLog(record); },
   });
+  config._pushDispatcher = server.pushDispatcher;
   const rawServerClose = server.close.bind(server);
   server.close = callback => {
     vpnController.dispose();

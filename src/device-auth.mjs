@@ -134,7 +134,7 @@ export function normalizePrefs(value) {
 function publicPrefs(prefs, origin) {
   return { master: prefs.master, consoles: { [origin]: prefs.console } };
 }
-const PUSH_PLATFORMS = ['hms'];
+export const PUSH_PLATFORMS = Object.freeze(['hms', 'harmony']);
 const PUSH_TOKEN_PATTERN = /^[\x21-\x7e]{8,4096}$/;
 
 // 公开同步状态：normalizeSyncState 返回规范化副本，不暴露任何凭证或原始上游字段。
@@ -551,9 +551,9 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
       } catch (error) { data.audit = prevAudit; throw error; }
     },
 
-    // 推送 token 注册（Spec §3：{ token, platform: 'hms' }）：绑定到调用设备自身，token 明文只落盘、不进公开结构与审计。
-    // origin 为 App 访问本控制台所用的地址，推送载荷以它作 consoleOrigin，App 据此切到来源控制台。
-    setPushToken(token, { token: pushToken, platform, consoleName } = {}, { origin = null } = {}) {
+    // 推送 token 注册（Spec §3：{ token, platform: 'hms' | 'harmony' }）：绑定到调用设备自身，token 明文只落盘、不进公开结构与审计。
+    // origin 为客户端访问本控制台所用的地址，推送载荷以它作 consoleOrigin，客户端据此切到来源控制台。
+    setPushToken(token, { token: pushToken, platform, consoleName, consoleId } = {}, { origin = null } = {}) {
       const device = authorizedByToken(token);
       if (!device) throw new DeviceAuthError(403, '设备未授权或已解除授权', 'FORBIDDEN');
       if (!PUSH_PLATFORMS.includes(platform)) throw new DeviceAuthError(400, '不支持的推送通道', 'INVALID_INPUT');
@@ -561,7 +561,15 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
       // 同一 token 只属于一台设备：重装/换绑后旧设备记录不再重复推送。
       for (const other of data.devices) if (other !== device && other?.push?.token === pushToken) delete other.push;
       const name = typeof consoleName === 'string' ? Array.from(consoleName.replace(/[\x00-\x1f\x7f]/g, '').trim()).slice(0, 40).join('') : '';
-      device.push = { token: pushToken, platform, origin: typeof origin === 'string' && origin ? origin : null, consoleName: name || null, updatedAt: stamp() };
+      const safeConsoleId = typeof consoleId === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.test(consoleId.trim()) ? consoleId.trim() : null;
+      device.push = {
+        token: pushToken,
+        platform,
+        origin: typeof origin === 'string' && origin ? origin : null,
+        consoleName: name || null,
+        ...(safeConsoleId ? { consoleId: safeConsoleId } : {}),
+        updatedAt: stamp(),
+      };
       record('push.register', { deviceId: device.id, platform }, 'device');
       flush();
       return publicDevice(device);
@@ -605,7 +613,15 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
     listPushTargets() {
       return data.devices
         .filter(item => item && item.status === 'authorized' && item.push?.token)
-        .map(item => ({ id: item.id, platform: item.push.platform || 'hms', pushToken: item.push.token, origin: item.push.origin || null, consoleName: item.push.consoleName || null, prefs: normalizePrefs(item.prefs) }));
+        .map(item => ({
+          id: item.id,
+          platform: item.push.platform || 'hms',
+          pushToken: item.push.token,
+          origin: item.push.origin || null,
+          consoleName: item.push.consoleName || null,
+          ...(item.push.consoleId ? { consoleId: item.push.consoleId } : {}),
+          prefs: normalizePrefs(item.prefs),
+        }));
     },
 
     // 其他设备拉取最新一致状态；被解除授权的凭据无法读取。
