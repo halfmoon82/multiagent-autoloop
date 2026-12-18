@@ -87,6 +87,7 @@ export function publicDetour(detour) {
     verification: Array.isArray(detour.probe?.command) && detour.probe.command.length ? 'automatic' : 'manual',
     ...(Number.isFinite(Number(detour.probe?.cooldownMinutes)) ? { cooldownMinutes: Number(detour.probe.cooldownMinutes) } : {}),
     probeCount: Array.isArray(detour.history) ? detour.history.filter(h => h.event === 'probe-fail' || h.event === 'probe-ok').length : 0,
+    ...(detour.nextProbeAt ? { nextProbeAt: detour.nextProbeAt } : {}),
   };
 }
 
@@ -284,10 +285,35 @@ export function recordDetour(config, input, now = new Date()) {
   });
 }
 
-/** 到期的绕行记录：从未探测过，或距上次探测超过冷却。 */
+// 额度提示里常直接写明何时恢复（"Resets in 62h+"、"resets at 2026-12-20T04:00:00Z"）。
+// 拿到这个时间就按它安排下一次核实，别在明确的停机窗口里按固定冷却白探——今天实测一天探测 94 次。
+const RESET_AT_RE = /resets?\s+(?:at|on)?\s*[:：]?\s*(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/i;
+const RESET_IN_RE = /resets?\s+in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i;
+const PROBE_AFTER_RESET_MS = 2 * 60 * 1000;
+
+/** 从探测输出里读出额度恢复时间；读不到返回 null（调用方退回正常冷却）。 */
+export function parseQuotaReset(output, now = new Date()) {
+  const source = String(output ?? '');
+  const at = RESET_AT_RE.exec(source);
+  if (at) {
+    // "2026-12-20 04:00" 这类本地时间按本机时区解析，带 Z/偏移的按原样解析。
+    const ms = Date.parse(at[1].replace(' ', 'T'));
+    if (Number.isFinite(ms)) return new Date(ms);
+  }
+  const rel = RESET_IN_RE.exec(source);
+  if (rel && (rel[1] || rel[2] || rel[3])) {
+    const ms = ((Number(rel[1]) || 0) * 3600 + (Number(rel[2]) || 0) * 60 + (Number(rel[3]) || 0)) * 1000;
+    if (ms > 0) return new Date(now.getTime() + ms);
+  }
+  return null;
+}
+
+/** 到期的绕行记录：有明确恢复时间就等到那一刻之后，否则按冷却节奏。 */
 export function dueForProbe(config, now = new Date()) {
   return readDetours(config).filter((detour) => {
     if (detour.status !== 'detoured') return false;
+    const nextProbeMs = Date.parse(detour.nextProbeAt ?? '');
+    if (Number.isFinite(nextProbeMs)) return now.getTime() >= nextProbeMs;
     const cooldownMinutes = Number(detour.probe?.cooldownMinutes) || 30;
     if (!detour.lastProbeAt) return true;
     return now.getTime() - new Date(detour.lastProbeAt).getTime() >= cooldownMinutes * 60000;
@@ -320,8 +346,8 @@ function applyRevert(config, detour, now, cause) {
   return { record: detour, reverted, skipped };
 }
 
-/** 记一次核实结果；恢复（ok）时回归原派发。 */
-export function markProbeResult(config, id, ok, now = new Date()) {
+/** 记一次核实结果；恢复（ok）时回归原派发。output 是探测原文，用来读出额度恢复时间。 */
+export function markProbeResult(config, id, ok, now = new Date(), { output = '' } = {}) {
   return withStateLock(config, () => {
     quarantineCorruptDetours(config);
     const detours = readDetours(config);
@@ -329,9 +355,23 @@ export function markProbeResult(config, id, ok, now = new Date()) {
     if (!detour) throw new DetourError(`没有进行中的绕行：${id}`);
     detour.lastProbeAt = now.toISOString();
     detour.lastProbeOk = !!ok;
-    detour.history.push({ at: now.toISOString(), event: ok ? 'probe-ok' : 'probe-fail' });
-    if (!ok) { writeDetours(config, detours); return { record: detour, reverted: [], skipped: [] }; }
-    return applyRevert(config, detour, now, '核实恢复');
+    if (ok) {
+      delete detour.nextProbeAt;
+      detour.history.push({ at: now.toISOString(), event: 'probe-ok' });
+      return applyRevert(config, detour, now, '核实恢复');
+    }
+    // 每次失败都重新决定排期：只有读到「还在将来」的恢复时间才排到那一刻，
+    // 否则清掉旧排期退回冷却——否则上一轮读到的时间过期后，会把冷却整段跳过、按巡检节奏每次都探。
+    const reset = parseQuotaReset(output, now);
+    if (reset && reset.getTime() > now.getTime()) {
+      detour.nextProbeAt = new Date(reset.getTime() + PROBE_AFTER_RESET_MS).toISOString();
+      detour.history.push({ at: now.toISOString(), event: 'probe-fail', note: `额度提示恢复时间 ${reset.toISOString()}，下次核实在 ${detour.nextProbeAt}` });
+    } else {
+      delete detour.nextProbeAt;
+      detour.history.push({ at: now.toISOString(), event: 'probe-fail', ...(reset ? { note: `额度提示的恢复时间 ${reset.toISOString()} 已过期，退回冷却` } : {}) });
+    }
+    writeDetours(config, detours);
+    return { record: detour, reverted: [], skipped: [] };
   });
 }
 
