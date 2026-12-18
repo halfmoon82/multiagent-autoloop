@@ -80,6 +80,7 @@ test('纯提示词模块：3 段中文契约覆盖全部核心条款且保持精
     assert.ok(PONYTAIL_DEV_PROMPT.includes(clause), `PONYTAIL_DEV_PROMPT 缺少条款：${clause}`);
   }
   assert.match(PONYTAIL_DEV_PROMPT, /非平凡.*测试|测试.*非平凡/);
+  assert.match(PONYTAIL_DEV_PROMPT, /不写 \/tmp/, '开发纪律要求后台 worker 的临时文件写工作区内，避免权限门整轮拒绝');
   assert.match(PONYTAIL_DEV_PROMPT, /之前/);
 
   // DESIGN（3–4 行防膨胀）

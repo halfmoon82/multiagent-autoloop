@@ -346,6 +346,7 @@ export function generatedPrRules({ project, source, reviewTo, reworkTo }) {
       '你是开发 worker。事件 subject=pr-<编号>，detail 含 pr/branch/repo/reviewRun；审阅 findings 见 PR 评论与该审阅轮输出（核实后再修，不盲从）。',
       'git fetch origin；在该分支既有 worktree 工作，不存在则 git worktree add .worktrees/<kebab> origin/<分支>。逐条修复并补回归测试；按本项目 AGENTS.md 的测试命令全量跑绿；小步提交 push 到原分支（不新开 PR、不合并、不 force push、不删远端分支、不直推 main）。',
       '命令重定向与临时文件一律写在项目工作区内（如 .tmp/），不要写 /tmp 或项目外路径——后台 worker 无法补问，越界写入会让整轮被拒。',
+      '【禁止破坏性命令】不要执行 git reset --hard、git clean、rm -rf——后台无人确认会被整轮拒绝；要把提交挪到新基线，先 git commit 再 git rebase <目标提交>（冲突可 --abort），临时存改动用 git stash。',
       '输出第一行「REWORK-DONE: <条数>」或「REWORK-BLOCKED: <原因>」，其后附逐条处理说明。',
       '禁止在回执中自设 timers / later 定时复查闹钟（PR 审阅与返工闭环由控制台无模型巡检事件驱动；无改动或被阻塞时直接输出 REWORK-DONE: 0 或 REWORK-BLOCKED: <原因>）。',
     ].join('\n'),
