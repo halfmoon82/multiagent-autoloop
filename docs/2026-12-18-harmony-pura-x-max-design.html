@@ -1,0 +1,1654 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>可交互设计稿（v3）：NoMoTo 原生鸿蒙客户端 · Pura X Max 外屏精简 5 栏与内屏 DMG 多控制台标签工作台</title>
+<style>
+  :root {
+    --bg: #ecf2ef;
+    --card: #ffffff;
+    --ink: #0f3d2e;
+    --ink-dark: #10251e;
+    --ink-soft: #2e6952;
+    --muted: #5d7169;
+    --line: #d0e0d8;
+    --brand: #137c64;
+    --brand-deep: #0c4839;
+    --mint: #d9f2e6;
+    --mint-soft: #eef8f3;
+    --warn-bg: #fff6e3;
+    --warn-ink: #8a5607;
+    --warn-line: #efd193;
+    --danger: #a3312a;
+    --danger-bg: #fbe9e7;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 14px;
+    font: 14px/1.55 -apple-system, BlinkMacSystemFont, "HarmonyOS Sans SC", "PingFang SC", sans-serif;
+    color: var(--ink-dark);
+    background: var(--bg);
+  }
+  [hidden] { display: none !important; }
+  .page { max-width: 1300px; margin: 0 auto; }
+  header.hero, section.surface {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 18px 20px;
+    margin-bottom: 18px;
+    box-shadow: 0 4px 16px rgba(15, 61, 46, 0.04);
+  }
+  .eyebrow {
+    margin: 0 0 5px;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    color: var(--brand);
+    text-transform: uppercase;
+  }
+  h1 { margin: 0 0 8px; font-size: 20px; line-height: 1.35; color: var(--ink); }
+  h2 { margin: 0 0 6px; font-size: 17px; line-height: 1.35; color: var(--ink); }
+  h3 { margin: 0 0 6px; font-size: 14px; line-height: 1.4; color: var(--ink); }
+  p.subtle { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+
+  .pills { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 10px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    border: 1px solid var(--line); background: var(--mint-soft); color: var(--ink-soft);
+  }
+  .pill.good { background: var(--mint); border-color: #b2dcc9; color: var(--brand-deep); }
+  .pill.warn { background: var(--warn-bg); border-color: var(--warn-line); color: var(--warn-ink); }
+
+  button.btn, .jump-nav a {
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    min-height: 33px; padding: 5px 11px; border-radius: 9px;
+    border: 1px solid var(--line); background: #fff; color: var(--ink-dark);
+    font: inherit; font-size: 12px; font-weight: 600; text-decoration: none; cursor: pointer;
+  }
+  button.btn:hover, .jump-nav a:hover { background: var(--mint-soft); border-color: var(--brand); }
+  button.btn.active, button.btn.primary { background: var(--ink); border-color: var(--ink); color: #fff; }
+  button.btn.soft { background: var(--mint); border-color: #b2dcc9; color: var(--brand-deep); }
+  button.btn.danger { background: var(--danger-bg); border-color: #eeb5b0; color: var(--danger); }
+
+  .jump-nav { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--line); }
+  .demo-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 7px;
+    padding: 9px 12px; margin-bottom: 14px;
+    background: var(--mint-soft); border: 1px solid var(--line); border-radius: 12px;
+  }
+  .demo-label { font-size: 12px; font-weight: 700; color: var(--ink-soft); }
+
+  .tag {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 700;
+    background: var(--mint); color: var(--brand-deep);
+  }
+  .tag.warn { background: var(--warn-bg); color: var(--warn-ink); }
+  .tag.err { background: var(--danger-bg); color: var(--danger); }
+  .tag.muted { background: #edf2ef; color: var(--muted); }
+
+  /* ==================== 真实 Pura X Max 双面 √2:1 屏幕画框 ==================== */
+  .outer-grid {
+    display: grid;
+    grid-template-columns: minmax(320px, 412px) minmax(270px, 1fr);
+    gap: 18px;
+    align-items: start;
+  }
+  @media (max-width: 860px) { .outer-grid { grid-template-columns: 1fr; } }
+
+  .pura-outer-bezel {
+    background: #0f1c17;
+    padding: 10px;
+    border-radius: 28px;
+    box-shadow: 0 14px 32px rgba(15, 29, 23, 0.24);
+    width: 100%;
+    max-width: 400px;
+    margin: 0 auto;
+  }
+  .pura-outer-viewport {
+    aspect-ratio: 1264 / 1848;
+    min-height: 556px;
+    background: #f4f8f6;
+    border-radius: 20px;
+    border: 1px solid #cdded6;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+
+  .pura-inner-scroll { overflow-x: auto; padding-bottom: 6px; }
+  .pura-inner-bezel {
+    background: #0f1c17;
+    padding: 12px;
+    border-radius: 26px;
+    box-shadow: 0 16px 38px rgba(15, 29, 23, 0.24);
+    margin: 0 auto;
+    transition: width 0.2s ease;
+  }
+  .pura-inner-bezel[data-ratio="landscape"] { width: 960px; }
+  .pura-inner-bezel[data-ratio="portrait"] { width: 690px; }
+  .pura-inner-bezel[data-ratio="split"] { width: 440px; }
+
+  .pura-inner-viewport {
+    background: #f4f8f6;
+    border-radius: 18px;
+    border: 1px solid #cdded6;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+  .pura-inner-bezel[data-ratio="landscape"] .pura-inner-viewport {
+    aspect-ratio: 2584 / 1828;
+    min-height: 670px;
+  }
+  .pura-inner-bezel[data-ratio="portrait"] .pura-inner-viewport {
+    aspect-ratio: 1828 / 2584;
+    min-height: 810px;
+  }
+  .pura-inner-bezel[data-ratio="split"] .pura-inner-viewport {
+    min-height: 640px;
+  }
+
+  .hm-sysbar {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 5px 14px; font-size: 11px; font-weight: 700;
+    background: #e3efe9; color: var(--ink-soft); flex: none;
+  }
+
+  /* ==================== 外屏顶栏 & 精简 5 栏底栏（去规则/轮次/独立产物） ==================== */
+  .app-topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 7px 10px; background: #fff; border-bottom: 1px solid var(--line); flex: none;
+  }
+  .brand-block { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .brand-gem {
+    width: 28px; height: 28px; border-radius: 8px; background: var(--ink); color: #fff;
+    display: inline-flex; align-items: center; justify-content: center; font-weight: 800; font-size: 13px; flex: none;
+  }
+  .console-pill-btn {
+    border: 1px solid #bddcd0; background: var(--mint-soft); color: var(--brand-deep);
+    border-radius: 7px; padding: 2px 7px; font: inherit; font-size: 11px; font-weight: 700; cursor: pointer;
+  }
+  .header-right-grid {
+    display: flex; align-items: center; gap: 5px; flex: none;
+  }
+  .conn-dot { width: 8px; height: 8px; border-radius: 50%; background: #15996f; display: inline-block; }
+  .conn-dot.warn { background: #d9820f; }
+  .pf-select {
+    height: 28px; padding: 0 6px; border-radius: 7px; border: 1px solid var(--line);
+    background: #f8fbf9; font: inherit; font-size: 11px; color: var(--ink); max-width: 112px;
+  }
+  .gear-btn {
+    width: 30px; height: 30px; border-radius: 8px; border: 1px solid var(--line);
+    background: #fff; color: var(--ink); font-size: 14px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+
+  /* 外屏 5 栏主导航（已按主人指示去掉低频「规则」「轮次」，无独立产物 Tab） */
+  .bottom-nav5 {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    background: #fff;
+    border-top: 1px solid var(--line);
+    padding: 4px 4px 6px;
+    flex: none;
+  }
+  .bnav-item {
+    border: 0; background: transparent; padding: 5px 2px; border-radius: 8px;
+    font: inherit; font-size: 11px; color: var(--muted); cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; gap: 2px; position: relative;
+  }
+  .bnav-item.active { color: var(--ink); font-weight: 800; background: var(--mint); }
+  .nav-badge {
+    position: absolute; top: 2px; right: 10px;
+    min-width: 15px; height: 15px; padding: 0 4px; border-radius: 99px;
+    background: #d94b38; color: #fff; font-size: 9.5px; font-weight: 800; line-height: 15px;
+  }
+
+  /* 外屏多 DAG 粘性胶囊切换条（不与主 Tab 横滑或圆环扇区点击冲突！） */
+  .multi-dag-capsules {
+    display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px;
+    border-bottom: 1px dashed var(--line); margin-bottom: 8px;
+  }
+  .dag-cap {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 5px 9px; border-radius: 999px; border: 1px solid var(--line);
+    background: #f7fbf9; color: var(--ink-soft); font: inherit; font-size: 11.5px; font-weight: 700;
+    white-space: nowrap; cursor: pointer; flex: none;
+  }
+  .dag-cap.active {
+    background: var(--ink); border-color: var(--ink); color: #fff;
+  }
+
+  /* ==================== 内屏 DMG 同款「顶层多控制台保活标签栏」+「左侧深色竖向图标导航轨」 ==================== */
+  .dmg-console-tabbar {
+    display: flex; align-items: center; gap: 6px;
+    padding: 6px 10px 0; background: #142c24; color: #d5e8e0; flex: none;
+    border-bottom: 1px solid #22473a;
+  }
+  .dmg-tabs-list {
+    display: flex; align-items: flex-end; gap: 4px; flex: 1; min-width: 0; overflow-x: auto;
+  }
+  .dmg-console-tab {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 7px 12px; border-radius: 10px 10px 0 0;
+    border: 1px solid #264d3f; border-bottom: 0;
+    background: #1b3a30; color: #bdd6cc;
+    font: inherit; font-size: 12px; font-weight: 600; white-space: nowrap; cursor: pointer;
+  }
+  .dmg-console-tab.active {
+    background: #ffffff; color: var(--ink-dark); border-color: #ffffff; font-weight: 800;
+  }
+  .dmg-add-console {
+    margin-bottom: 5px; padding: 4px 9px; border-radius: 7px;
+    border: 1px solid #315f4e; background: #1d4034; color: #e2f2eb;
+    font: inherit; font-size: 11.5px; font-weight: 700; white-space: nowrap; cursor: pointer;
+  }
+  .dmg-add-console.active { background: var(--mint); color: var(--brand-deep); border-color: var(--mint); }
+  .dmg-shell-tools {
+    display: flex; align-items: center; gap: 6px; margin-bottom: 5px; flex: none;
+  }
+  .dmg-tool-pill {
+    padding: 3px 8px; border-radius: 999px; border: 1px solid #315f4e;
+    background: #1a3a2f; color: #cfe6dc; font: inherit; font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+
+  .console-subbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    height: 34px; padding: 0 12px; background: #fff; border-bottom: 1px solid var(--line); flex: none;
+    flex-wrap: nowrap; overflow: hidden;
+  }
+
+  /* 单台离线隔离重试条（仅挂在离线那台控制台标签内，不影响其他标签） */
+  .isolated-offline-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 6px 12px; background: var(--warn-bg); border-bottom: 1px solid var(--warn-line);
+    color: var(--warn-ink); font-size: 12px; font-weight: 600; flex: none;
+  }
+
+  /* 内屏主体：恢复主人认可的 v1 左侧深色竖向图标导航轨 + 右侧完整工作区！ */
+  .inner-body-shell {
+    flex: 1; min-height: 0; display: flex;
+  }
+  .left-icon-rail {
+    width: 58px; flex: none; background: #102a21; color: #c4ddd3;
+    display: flex; flex-direction: column; align-items: center;
+    padding: 8px 5px; gap: 6px;
+  }
+  .rail-tab {
+    width: 46px; min-height: 44px; padding: 4px 2px; border-radius: 11px; border: 0;
+    background: transparent; color: #bcd7cc; font: inherit; font-size: 10px; font-weight: 600;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    cursor: pointer; position: relative;
+  }
+  .rail-tab:hover { background: rgba(255, 255, 255, 0.08); color: #fff; }
+  .rail-tab.active { background: #1d614d; color: #fff; font-weight: 800; }
+  .rail-badge {
+    position: absolute; top: 2px; right: 3px;
+    min-width: 15px; height: 15px; padding: 0 3px; border-radius: 99px;
+    background: #e0533f; color: #fff; font-size: 9px; font-weight: 800; line-height: 15px;
+  }
+  .rail-spacer { flex: 1; }
+
+  /* <600vp 鸿蒙 1/2 分屏窄窗时：自动收起左侧竖轨并退回底部 5 栏导航自适应 */
+  .pura-inner-bezel[data-ratio="split"] .left-icon-rail { display: none; }
+  .inner-split-bottom-nav { display: none; }
+  .pura-inner-bezel[data-ratio="split"] .inner-split-bottom-nav { display: grid; }
+
+  .inner-stage-host {
+    flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: #f5f9f7;
+  }
+
+  /* ==================== 会话工作区（左列表栏 + 右对话/沙箱插件面板/会话内产物） ==================== */
+  .sessions-master-detail {
+    flex: 1; min-height: 0; display: grid;
+    grid-template-columns: 212px minmax(0, 1fr); background: #fff;
+  }
+  .sessions-master-detail.sidebar-collapsed {
+    grid-template-columns: 28px minmax(0, 1fr);
+  }
+  .pura-inner-bezel[data-ratio="split"] .sessions-master-detail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pura-inner-bezel[data-ratio="split"] .session-left-sidebar {
+    border-right: 0; border-bottom: 1px solid var(--line); max-height: 195px;
+  }
+
+  .session-left-sidebar {
+    border-right: 1px solid var(--line); background: #f7fbf9; padding: 9px;
+    display: flex; flex-direction: column; gap: 7px; min-height: 0; overflow-y: auto;
+  }
+  .collapsed-rail-btn {
+    border: 0; border-right: 1px solid var(--line); background: #eef6f2; color: var(--ink);
+    writing-mode: vertical-rl; font: inherit; font-size: 11.5px; font-weight: 700;
+    cursor: pointer; padding: 10px 4px; letter-spacing: 0.08em;
+  }
+  .kind-tabs3 {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px; background: #e6f0eb; padding: 3px; border-radius: 8px;
+  }
+  .kind-tab {
+    border: 0; background: transparent; padding: 4px 3px; border-radius: 6px;
+    font: inherit; font-size: 11px; font-weight: 700; color: var(--ink-soft); cursor: pointer;
+  }
+  .kind-tab.active { background: #fff; color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,0.06); }
+
+  .s-item {
+    width: 100%; text-align: left; padding: 7px 9px; border-radius: 9px;
+    border: 1px solid var(--line); background: #fff; cursor: pointer; font: inherit;
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .s-item.active { border-color: var(--brand); background: var(--mint-soft); }
+
+  .session-right-ws {
+    display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #fff;
+  }
+  .session-ws-top {
+    display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between;
+    gap: 8px; height: 38px; padding: 0 10px; border-bottom: 1px solid var(--line); background: #fafdfb;
+    flex: none; overflow: hidden;
+  }
+  .ws-title-inline {
+    display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; overflow: hidden;
+  }
+  .ws-title-inline strong {
+    font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .ws-actions-nowrap {
+    display: flex; flex-wrap: nowrap; align-items: center; gap: 4px; flex: none; white-space: nowrap;
+  }
+  .ws-compact-btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+    height: 26px; padding: 0 7px; border-radius: 7px; border: 1px solid var(--line);
+    background: #fff; color: var(--ink-dark); font: inherit; font-size: 11px; font-weight: 600;
+    cursor: pointer; white-space: nowrap; flex: none;
+  }
+  .ws-compact-btn:hover { background: var(--mint-soft); border-color: var(--brand); }
+  .ws-compact-btn.active { background: var(--mint); border-color: var(--brand); color: var(--brand-deep); font-weight: 800; }
+  .ws-compact-btn.primary { background: var(--ink); border-color: var(--ink); color: #fff; font-weight: 700; }
+  /* 会话内「对话 | 插件 | 同屏并排」分段切换（完整接入 session-plugins！） */
+  .seg-group {
+    display: inline-flex; background: #e6f0eb; padding: 2px; border-radius: 8px; gap: 2px;
+  }
+  .seg-btn {
+    border: 0; background: transparent; padding: 3px 9px; border-radius: 6px;
+    font: inherit; font-size: 11.5px; font-weight: 700; color: var(--ink-soft); cursor: pointer;
+  }
+  .seg-btn.active { background: #fff; color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
+
+  .session-ws-grid {
+    flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr);
+  }
+  /* 右侧副栏固定紧凑宽度 276px，把绝大部分横向空间留给会话主界面 */
+  .session-ws-grid.split-two {
+    grid-template-columns: minmax(0, 1fr) 276px;
+  }
+
+  .msg-flow {
+    padding: 11px 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 9px; min-height: 0;
+  }
+  .bubble {
+    padding: 9px 12px; border-radius: 11px; border: 1px solid var(--line);
+    background: #fbfdfc; font-size: 12.5px; line-height: 1.56; max-width: 95%;
+  }
+  .bubble.me {
+    align-self: flex-end; max-width: 82%;
+    background: var(--mint); border-color: #b2dcc9; color: var(--brand-deep);
+  }
+  .side-subpane {
+    border-left: 1px solid var(--line); background: #f5faf7; padding: 10px 11px;
+    overflow-y: auto; display: flex; flex-direction: column; gap: 8px; min-height: 0;
+  }
+  .plugin-sandbox-frame {
+    border: 1px dashed #7ab89f; border-radius: 10px; background: #fff; padding: 10px;
+    display: flex; flex-direction: column; gap: 7px; font-size: 12px;
+  }
+
+  .clean-composer {
+    border-top: 1px solid var(--line); padding: 7px 12px 8px; background: #f9fcfa; flex: none;
+  }
+  .clean-composer textarea {
+    width: 100%; resize: none; border: 1px solid var(--line); border-radius: 8px;
+    padding: 6px 9px; font: inherit; font-size: 12.5px; background: #fff;
+  }
+  .composer-tools-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 5px;
+  }
+
+  /* ==================== 通用卡片与 SVG 真实膨出环 ==================== */
+  .scroll-pane { flex: 1; min-height: 0; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 9px; }
+  .card-box { background: #fff; border: 1px solid var(--line); border-radius: 11px; padding: 10px 12px; }
+  .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+  .ring-host { position: relative; width: 244px; height: 244px; margin: 0 auto; flex: none; }
+  .ring-host.compact { width: 202px; height: 202px; }
+  .ring-svg { width: 100%; height: 100%; display: block; }
+  .ring-seg { cursor: pointer; transition: stroke-width 0.16s ease; }
+  .ring-inner-seg { stroke: #e2ece7; }
+  .ring-inner-fill { stroke: #0c4839; }
+  .ring-pointer { fill: #0c4839; }
+  .ring-pointer.waiting { fill: #ffffff; stroke: #b87409; stroke-width: 1.8; }
+  .ring-center-overlay {
+    position: absolute; inset: 0; pointer-events: none;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center;
+  }
+  .ring-center-overlay strong { font-size: 21px; line-height: 1.1; color: var(--ink); }
+  .ring-center-overlay small { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+  .inner-dag-split {
+    flex: 1; min-height: 0; overflow-y: auto;
+    display: grid; grid-template-columns: 315px minmax(0, 1fr); gap: 12px; padding: 12px;
+  }
+  .pura-inner-bezel[data-ratio="split"] .inner-dag-split { grid-template-columns: 1fr; }
+
+  .kv-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
+  .kv-table th, .kv-table td { border: 1px solid var(--line); padding: 6px 8px; text-align: left; }
+  .kv-table th { background: var(--mint-soft); width: 116px; color: var(--ink-soft); }
+
+  .sheet-overlay {
+    position: absolute; inset: 0; background: rgba(15, 36, 28, 0.45);
+    display: flex; align-items: center; justify-content: center; padding: 14px; z-index: 30;
+  }
+  .sheet-dialog {
+    background: #fff; border-radius: 14px; border: 1px solid var(--line);
+    padding: 14px 16px; width: 100%; max-width: 470px; max-height: 90%; overflow-y: auto;
+    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.22);
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="hero">
+    <p class="eyebrow">NOMOTO HARMONYOS NEXT DESIGN BASELINE · V6（对齐主干 v2.3.1 + Epic #1148 · 吸收跨平台设计挑战补漏）</p>
+    <h1>NoMoTo 原生鸿蒙独立客户端 &amp; Pura X Max「外屏精简 5 栏 + 内屏 DMG 多控制台标签与左竖轨」设计稿</h1>
+    <p class="subtle">
+      已对齐最新主干 <code>origin/main</code>（<code>v2.3.1</code> 及已合入的 Epic <code>#1148</code> 三合一绑定与应用级内嵌直连），完整覆盖<strong>会话插件（面板隔离 + 一键导入主机配置）、外屏多 DAG 胶囊切换 + 膨出环、内屏左侧竖向图标 Tab 切换轨、内屏 DMG 同款多控制台保活标签栏、会话顶栏单行波次环按钮按需开关「项目任务进度」（默认收起）</strong>：
+    </p>
+    <div class="pills">
+      <span class="pill good">① 外屏底栏精简为 5 栏（去掉低频「规则」「轮次」，保留总览/会话/DAG/待办/管理后台）</span>
+      <span class="pill good">② 外屏多 DAG 交互：顶部粘性在途 DAG 胶囊秒切 + 单主环扇区膨出 + 下方节点详情（零横滑手势冲突）</span>
+      <span class="pill good">③ 内屏左侧竖向图标 Tab 轨 + DMG 同款「顶层多控制台保活标签栏」（免重连秒切多台电脑）</span>
+      <span class="pill good">④ 内屏会话顶栏单行不折行 + 右侧默认收起，点波次环图标按钮按需展开/收起「项目任务进度」</span>
+      <span class="pill good">⑤ 内外屏完整补齐「🔌 会话插件（面板隔离 + 一键导入主机配置）」、100 倍挑战、源码体检、执行授权</span>
+      <span class="pill warn">⑥ 鸿蒙端零自建语音按钮（不改现有安卓 APK）· 无独立产物 Tab · 双平台推送分流与自分类状态透明</span>
+    </div>
+    <nav class="jump-nav" aria-label="设计面跳转">
+      <a href="#s1-outer">Surface 1 · 5.4" 合盖外屏（5 栏底栏 / 多 DAG 胶囊+膨出环 / 会话插件+会话内产物）</a>
+      <a href="#s2-inner">Surface 2 · 7.7" √2:1 展开阔内屏（DMG 多控制台保活标签栏 + 左侧竖向图标 Tab 轨 + 全套工作区）</a>
+      <a href="#s3-parity">Surface 3 · 现有 App &amp; DMG 全功能逐项核对矩阵与原生鸿蒙能力交付</a>
+    </nav>
+  </header>
+
+  <!-- ==================== SURFACE 1: 5.4 英寸合盖外屏 ==================== -->
+  <section class="surface" id="s1-outer" data-surface-id="pura-outer-5tab-multidag-and-plugins">
+    <p class="eyebrow">SURFACE 1 · 华为 PURA X MAX 合盖外屏（5.4 英寸 · 1264×1848 短阔屏 · 精简 5 栏底栏）</p>
+    <h2>1. 外屏：去掉低频「规则/轮次」保留清爽 5 栏；多活跃 DAG 采用「顶部胶囊点选 + 单主膨出环」零冲突交互；完整接入会话插件</h2>
+    <p class="subtle">
+      请在下方直接点按体验：<strong>② 外屏多 DAG 切换</strong>（点顶部 3 个活跃 DAG 胶囊原地秒切不同圆环，点圆环扇区向外膨出看节点，不与底栏左右滑切 Tab 打架）；<strong>④ 外屏会话详情</strong>（点 <code>🔌</code> 管理/导入插件，点 <code>[对话 | 插件]</code> 切沙箱插件面板，点 <code>📄 产物</code> 看本会话产物）。
+    </p>
+
+    <div class="demo-bar">
+      <span class="demo-label">快捷体验外屏页面：</span>
+      <button type="button" class="btn active" data-outer-go="core">① 总览（含源码体检 + 多 DAG 速览）</button>
+      <button type="button" class="btn" data-outer-go="dag">② DAG 页（多 DAG 胶囊切换 + 扇区膨出环）</button>
+      <button type="button" class="btn" data-outer-go="sessions-list">③ 会话列表（＋新建 / 三类切换 / 归档）</button>
+      <button type="button" class="btn" data-outer-go="sessions-detail">④ 会话详情（含 🔌 插件面板 &amp; 📄 本会话产物）</button>
+      <button type="button" class="btn" id="outer-open-plugin-demo">⑤ 直接点开「🔌 会话插件管理 / 一键导入」</button>
+    </div>
+
+    <div class="outer-grid">
+      <div class="pura-outer-bezel">
+        <div class="pura-outer-viewport">
+          <div class="hm-sysbar">
+            <span>10:42</span>
+            <span>5G · 🔋 93%</span>
+          </div>
+
+          <!-- 外屏顶栏：当前控制台快切胶囊 + 项目筛选 + 管理项目 + 独立 ⚙ -->
+          <header class="app-topbar">
+            <div class="brand-block">
+              <span class="brand-gem">N</span>
+              <div>
+                <div style="display:flex;align-items:center;gap:5px;">
+                  <strong style="font-size:13px;color:var(--ink);">NoMoTo</strong>
+                  <button type="button" class="console-pill-btn" id="outer-console-switch" title="切换控制台">🟢 家里 Mac ▾</button>
+                </div>
+              </div>
+            </div>
+            <div class="header-right-grid">
+              <select class="pf-select" aria-label="全局项目筛选">
+                <option>全部项目 (3)</option>
+                <option>multiagent-autoloop</option>
+              </select>
+              <button type="button" class="btn" style="min-height:28px;padding:2px 6px;font-size:10.5px;" id="outer-manage-proj-btn">管理项目</button>
+              <button type="button" class="gear-btn" id="outer-gear-btn" title="设备与偏好">⚙</button>
+            </div>
+          </header>
+
+          <!-- 外屏 1：总览 -->
+          <div class="scroll-pane" data-outer-page="core">
+            <div class="row-between">
+              <div>
+                <strong style="font-size:13.5px;color:var(--ink);">今天的自动化</strong>
+                <div style="font-size:11px;color:var(--muted);">看见进展，只处理真正需要你的事。</div>
+              </div>
+              <div style="display:flex;gap:5px;">
+                <button type="button" class="btn soft" style="min-height:28px;padding:2px 8px;font-size:11px;" id="outer-audit-btn">🔍 源码体检</button>
+                <button type="button" class="btn primary" style="min-height:28px;padding:2px 8px;font-size:11px;" id="outer-home-new">＋ 新建会话</button>
+              </div>
+            </div>
+
+            <div class="card-box" style="border-color:#98d3bd;">
+              <div class="row-between"><span class="tag warn">待我处理 · 1</span><span style="font-size:11px;color:var(--muted);">open-montage</span></div>
+              <div style="font-weight:700;font-size:12.5px;margin:4px 0;">宣传片片头前 3 秒采用哪种开场风格？</div>
+              <div style="display:flex;gap:5px;margin-top:5px;">
+                <button type="button" class="btn primary" style="flex:1;min-height:29px;font-size:11.5px;">已处理</button>
+                <button type="button" class="btn" style="min-height:29px;font-size:11.5px;">结案</button>
+                <button type="button" class="btn" style="min-height:29px;font-size:11.5px;">退回调度</button>
+              </div>
+            </div>
+
+            <div class="card-box">
+              <div class="row-between" style="margin-bottom:6px;">
+                <strong style="font-size:12.5px;">项目任务进度</strong>
+                <button type="button" class="btn" style="min-height:25px;padding:1px 7px;font-size:11px;" id="outer-go-dag-detail">查看详情 ›</button>
+              </div>
+              <div style="display:grid;gap:5px;font-size:11.5px;">
+                <div class="row-between" style="padding:6px 8px;background:#f5faf7;border-radius:8px;">
+                  <span>🟢 <strong>app-vpn</strong> · 第 2/3 波</span><span class="tag">63% · 5/8</span>
+                </div>
+                <div class="row-between" style="padding:6px 8px;background:#f5faf7;border-radius:8px;">
+                  <span>🔵 <strong>pr-callback</strong> · 审阅中</span><span class="tag">78% · 7/9</span>
+                </div>
+                <div class="row-between" style="padding:6px 8px;background:#fffaf0;border-radius:8px;">
+                  <span>🟠 <strong>video-flow</strong> · 等待决策</span><span class="tag warn">40% · 2/5</span>
+                </div>
+              </div>
+            </div>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:11px;">
+              <div class="card-box" style="padding:7px 9px;"><strong>正在运行 (3)</strong><br><span style="color:var(--muted);">harmony-hap-build 等</span></div>
+              <div class="card-box" style="padding:7px 9px;"><strong>等待重试 (0)</strong><br><span style="color:var(--muted);">暂无</span></div>
+              <div class="card-box" style="padding:7px 9px;"><strong>今日完成 (11)</strong><br><span style="color:var(--muted);">今日费用 $2.28</span></div>
+              <div class="card-box" style="padding:7px 9px;"><strong>待调度处理 (0)</strong><br><span style="color:var(--muted);">暂无</span></div>
+            </div>
+          </div>
+
+          <!-- 外屏 2：DAG 页 -->
+          <div class="scroll-pane" data-outer-page="dag" hidden>
+            <div class="card-box">
+              <div class="row-between" style="margin-bottom:6px;">
+                <strong style="font-size:13px;">项目任务进度</strong>
+                <span class="tag" id="outer-dag-head-wave">第 2/3 波 · $3.67</span>
+              </div>
+              <div class="multi-dag-capsules" role="tablist" aria-label="在途项目任务">
+                <button type="button" class="dag-cap active" data-dag-switch="vpn">● app-vpn (5/8)</button>
+                <button type="button" class="dag-cap" data-dag-switch="callback">◐ pr-callback (7/9)</button>
+                <button type="button" class="dag-cap" data-dag-switch="video">! video-flow (2/5)</button>
+              </div>
+
+              <div style="font-size:12px;font-weight:700;margin-bottom:2px;" id="outer-dag-head-title">multiagent-autoloop · app-vpn</div>
+              <div class="ring-host compact" id="outer-ring-mount" style="margin-top:4px;"></div>
+              <div id="outer-ring-node-box" style="margin-top:6px;padding:8px 9px;background:#f4faf6;border:1px solid #b9ddd0;border-radius:9px;font-size:11.5px;"></div>
+            </div>
+
+            <div class="card-box" style="padding:8px 10px;font-size:11.5px;">
+              <button type="button" class="btn" style="width:100%;justify-content:space-between;" id="outer-arch-dag-btn">
+                <span>已归档的任务环 16</span><span id="outer-arch-dag-arrow">▸</span>
+              </button>
+              <div id="outer-arch-dag-list" style="margin-top:6px;font-size:11px;color:var(--muted);" hidden>
+                • multiagent-autoloop · mac-notify-reliability（已完成 · 100%）
+              </div>
+            </div>
+          </div>
+
+          <!-- 外屏 3A：会话列表 -->
+          <div class="scroll-pane" data-outer-page="sessions-list" hidden>
+            <button type="button" class="btn primary" style="width:100%;" id="outer-new-session-btn">＋ 新建会话</button>
+            <input type="search" placeholder="搜索会话" style="width:100%;height:31px;padding:0 9px;border-radius:8px;border:1px solid var(--line);font:inherit;font-size:11.5px;background:#fff;">
+            <div class="kind-tabs3">
+              <button type="button" class="kind-tab" data-okind="normal">普通 2</button>
+              <button type="button" class="kind-tab" data-okind="scheduling">调度 2</button>
+              <button type="button" class="kind-tab active" data-okind="design">设计 2</button>
+            </div>
+            <div style="display:grid;gap:6px;">
+              <button type="button" class="s-item active" id="outer-open-s1">
+                <div class="row-between"><strong style="font-size:12px;">原生鸿蒙 Pura X Max 设计</strong><span class="tag">设计</span></div>
+                <div style="font-size:11px;color:var(--muted);">multiagent-autoloop · 刚刚更新</div>
+              </button>
+              <button type="button" class="s-item" id="outer-open-s2">
+                <div class="row-between"><strong style="font-size:12px;">主仓 DAG 调度监工</strong><span class="tag">运行中</span></div>
+                <div style="font-size:11px;color:var(--muted);">multiagent-autoloop · 调度会话</div>
+              </button>
+            </div>
+            <div class="card-box" style="padding:7px 10px;font-size:11.5px;color:var(--muted);">
+              已归档与历史 14 ▸
+            </div>
+          </div>
+
+          <!-- 外屏 3B：会话详情 -->
+          <div class="scroll-pane" data-outer-page="sessions-detail" hidden style="padding:0;gap:0;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;padding:7px 8px;background:#fff;border-bottom:1px solid var(--line);">
+              <button type="button" class="btn" style="min-height:27px;padding:2px 7px;font-size:11px;" id="outer-back-slist">‹</button>
+              <strong style="font-size:11.5px;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">原生鸿蒙 Pura X Max 设计</strong>
+              <button type="button" class="btn" style="min-height:27px;padding:2px 7px;font-size:11px;" id="outer-plugin-manage-btn" title="会话插件">🔌</button>
+              <button type="button" class="btn soft" style="min-height:27px;padding:2px 7px;font-size:11px;" id="outer-art-btn">产物</button>
+            </div>
+
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:5px;padding:5px 8px;background:#f3f9f6;border-bottom:1px solid var(--line);">
+              <div class="seg-group" role="group" aria-label="会话页面">
+                <button type="button" class="seg-btn active" data-outer-pview="chat">对话</button>
+                <button type="button" class="seg-btn" data-outer-pview="plugin">插件</button>
+              </div>
+              <div style="display:flex;gap:4px;">
+                <button type="button" class="btn" style="min-height:24px;padding:1px 6px;font-size:10.5px;">100倍挑战</button>
+                <button type="button" class="btn primary" style="min-height:24px;padding:1px 6px;font-size:10.5px;">确认计划 · 放行落盘</button>
+              </div>
+            </div>
+
+            <div id="outer-art-drawer" style="padding:7px 9px;background:#eef8f3;border-bottom:1px solid #b4ddcb;font-size:11px;" hidden>
+              <strong>产物</strong><br>
+              • 🌐 <code>docs/2026-12-18-harmony-pura-x-max-design.html</code><br>
+              • 📝 <code>docs/2026-12-18-harmony-pura-x-max-prd.md</code>
+            </div>
+
+            <div id="outer-chat-subpage" style="flex:1;display:flex;flex-direction:column;min-height:0;">
+              <div style="flex:1;padding:9px;overflow-y:auto;display:flex;flex-direction:column;gap:7px;background:#fff;">
+                <div class="bubble me">帮我核对一下当前项目的构建产物和需求文档。</div>
+                <div class="bubble">需求文档与四面原型已更新至本会话产物列表，可点右上角「产物」直接预览。</div>
+              </div>
+              <div class="clean-composer">
+                <textarea rows="2" placeholder="输入回答或消息…"></textarea>
+                <div class="composer-tools-row">
+                  <button type="button" class="btn" style="min-height:27px;font-size:11px;">＋ 添加附件</button>
+                  <div style="display:flex;gap:5px;">
+                    <button type="button" class="btn" style="min-height:27px;font-size:11px;">打断</button>
+                    <button type="button" class="btn primary" style="min-height:27px;font-size:11px;">发送</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div id="outer-plugin-subpage" style="flex:1;padding:10px;background:#f7fbf9;overflow-y:auto;" hidden>
+              <div class="plugin-sandbox-frame">
+                <div class="row-between">
+                  <strong>插件 · A2A 指纹看板</strong>
+                  <span class="tag">运行中</span>
+                </div>
+                <p style="margin:0;color:var(--muted);font-size:11.5px;">
+                  当前项目已发现 3 项可复用能力语义草稿，可选择条目发回当前会话继续分析。
+                </p>
+                <button type="button" class="btn soft" style="align-self:flex-start;">发送到当前对话</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 外屏 4：待办 / 管理后台 -->
+          <div class="scroll-pane" data-outer-page="other" hidden>
+            <div class="card-box" id="outer-other-content" style="font-size:12px;"></div>
+          </div>
+
+          <!-- 外屏弹窗：会话插件 -->
+          <div class="sheet-overlay" id="outer-plugin-modal" hidden>
+            <div class="sheet-dialog">
+              <div class="row-between">
+                <h3>会话插件</h3>
+                <button type="button" class="btn soft" id="outer-scan-import-btn">一键导入本机配置</button>
+              </div>
+              <div style="display:grid;gap:6px;font-size:11.5px;margin-top:8px;" id="outer-plugin-list-box">
+                <div class="card-box row-between"><span>☑ <strong>a2a-fingerprint-expert</strong></span><button type="button" class="btn" style="min-height:24px;padding:1px 7px;font-size:11px;">打开面板</button></div>
+                <div class="card-box row-between"><span>☑ <strong>local-token-mcp</strong></span><span class="tag muted">仅工具</span></div>
+              </div>
+              <div id="outer-import-feedback" style="margin-top:6px;font-size:11px;color:var(--brand-deep);" hidden>
+                已导入 2 个标准插件 · 跳过重复 1 个
+              </div>
+              <div style="margin-top:9px;text-align:right;">
+                <button type="button" class="btn primary" id="outer-close-plugin-modal">关闭插件管理</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 外屏底栏：精简 5 栏（总览 / 会话 / DAG / 待办 / 管理后台） -->
+          <nav class="bottom-nav5" aria-label="外屏 5 栏主导航">
+            <button type="button" class="bnav-item active" data-outer-tab="core"><span>🏠</span><span>总览</span></button>
+            <button type="button" class="bnav-item" data-outer-tab="sessions-list"><span>💬</span><span>会话</span></button>
+            <button type="button" class="bnav-item" data-outer-tab="dag"><span>◎</span><span>DAG</span></button>
+            <button type="button" class="bnav-item" data-outer-tab="todos"><span>📥</span><span>待办</span><span class="nav-badge">1</span></button>
+            <button type="button" class="bnav-item" data-outer-tab="admin"><span>🛠️</span><span>管理后台</span></button>
+          </nav>
+        </div>
+      </div>
+
+      <div class="card-box" style="background:#f9fcfa;">
+        <h3>外屏三项关键设计说明（响应主人最新审稿意见）</h3>
+        <ul style="margin:8px 0 0;padding-left:18px;font-size:12.5px;display:grid;gap:8px;">
+          <li><strong>底栏精简为 5 个高频 Tab</strong>：拿掉低频的「规则」「轮次」（也没有独立「产物」Tab），只保留 <strong>总览、会话、DAG、待办、管理后台</strong>，单手大拇指点选宽敞不挤；需要改规则或查全量历史轮次时翻开 7.7" 内屏左侧竖栏一指即达。</li>
+          <li><strong>外屏「多个活跃 DAG」为什么用「顶部粘性胶囊点选 + 单主膨出环」而不是左右滑或上下堆叠？</strong><br>
+            ① 外屏底栏已有<strong>左右滑动切主 Tab</strong>（<code>tab-swipe</code>），圆环本身又有 360° 扇区点击，若在 DAG 页再做左右滑切环会与切 Tab 及点扇区严重手势冲突；<br>
+            ② 若把 3 个大圆环上下纵向平铺，页面会被拉长到 3 屏以上，点完第 1 个环扇区看不到详情；<br>
+            ③ <strong>顶部粘性在途 DAG 胶囊条</strong>一眼看清共有几条活跃链及各自进度，一指点胶囊<strong>原地秒切当前主膨出圆环与紧邻下方的节点详情</strong>，最底部保留「已归档的任务环」折叠，零冲突、一屏掌控。</li>
+          <li><strong>外屏完整补齐会话插件与既有能力</strong>：会话详情顶栏补齐 <code>🔌 插件</code>（含一键只读扫描导入主机 MCP 配置）与 <code>[对话 | 插件]</code> 严格隔离沙箱面板切换，总览保留 <code>🔍 源码体检</code>，顶栏保留 <code>管理项目</code>、控制台快切胶囊（与内屏多控制台共享保活连接）及右上角独立 <code>⚙ 设备与偏好</code>。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== SURFACE 2: 7.7 英寸展开阔内屏（DMG 多控制台标签栏 + 左侧竖向图标 Tab 轨） ==================== -->
+  <section class="surface" id="s2-inner" data-surface-id="pura-inner-dmg-multiconsole-and-left-rail">
+    <p class="eyebrow">SURFACE 2 · 华为 PURA X MAX 展开阔内屏（7.7 英寸 · 2584×1828 √2:1 黄金 14:10 · 对标 Mac DMG 多控制台体验）</p>
+    <h2>2. 阔内屏：DMG 同款「多控制台保活标签栏」+ v1「左侧竖向图标 Tab 轨」+ 会话顶栏波次环按钮按需展开「项目任务进度」（默认收起）</h2>
+    <p class="subtle">
+      请在下方直接点击体验：① <strong>顶层切换不同电脑控制台标签</strong>（秒切零重连）；② <strong>左侧深色竖向图标轨</strong>切换 7 大工作区；③ <strong>会话页默认收起右侧副栏（100% 宽度全给对话）</strong>，点顶栏右侧与 <code>📄</code>、<code>🔌</code> 并列的<strong>波次环图标按钮</strong>即自动展开<strong>「项目任务进度」</strong>，再点即收起。
+    </p>
+
+    <div class="demo-bar">
+      <span class="demo-label">测试 7.7" 内屏比例与窗口自适应：</span>
+      <button type="button" class="btn active" data-ratio-btn="landscape">① 7.7" 展开横阔态（2584×1828 · 14:10 黄金画幅）</button>
+      <button type="button" class="btn" data-ratio-btn="portrait">② 7.7" 旋转竖阔态（1828×2584 · 10:14 仍保左轨+双栏）</button>
+      <button type="button" class="btn" data-ratio-btn="split">③ 鸿蒙 1/2 分屏窄窗（&lt;600vp 自动退回外屏 5 栏单列自适应）</button>
+    </div>
+
+    <div class="pura-inner-scroll">
+      <div class="pura-inner-bezel" id="inner-bezel" data-ratio="landscape">
+        <div class="pura-inner-viewport">
+          <div class="hm-sysbar">
+            <span id="inner-ratio-text">10:42</span>
+            <span>WIFI · 🔋 93%</span>
+          </div>
+
+          <!-- 顶层：多控制台标签栏 -->
+          <header class="dmg-console-tabbar" aria-label="控制台标签栏">
+            <span class="brand-gem" style="width:26px;height:26px;margin-bottom:5px;background:#1d614d;">N</span>
+            <div class="dmg-tabs-list" role="tablist">
+              <button type="button" class="dmg-console-tab active" data-console-tab="home">
+                <span class="conn-dot"></span><span>家里 Mac Studio</span><span class="tag warn" style="padding:0 5px;">1</span>
+              </button>
+              <button type="button" class="dmg-console-tab" data-console-tab="office">
+                <span class="conn-dot"></span><span>公司主力机</span><span class="tag" style="padding:0 5px;">3</span>
+              </button>
+              <button type="button" class="dmg-console-tab" data-console-tab="cloud">
+                <span class="conn-dot warn"></span><span>云端实验机</span>
+              </button>
+              <button type="button" class="dmg-add-console" id="btn-open-multi-bind">＋ 添加 / 打开控制台</button>
+            </div>
+            <div class="dmg-shell-tools">
+              <button type="button" class="dmg-tool-pill" id="btn-dl-popup" title="下载内容">↓</button>
+              <span class="dmg-tool-pill">通知：已授权</span>
+              <button type="button" class="dmg-tool-pill" id="inner-gear-btn" title="设备与偏好">⚙</button>
+            </div>
+          </header>
+
+          <div class="isolated-offline-banner" id="console-offline-banner" hidden>
+            <span>无法连接「云端实验机」，正在自动重连…</span>
+            <button type="button" class="btn" style="min-height:26px;padding:2px 8px;font-size:11px;">立即重试</button>
+          </div>
+
+          <div class="console-subbar" id="console-active-subbar">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+              <strong id="active-console-label" style="font-size:12.5px;color:var(--ink);">家里 Mac Studio</strong>
+              <span style="font-size:11px;color:var(--muted);">powered by halfmoon82 ☆</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex:none;">
+              <label style="font-size:11.5px;color:var(--ink-soft);font-weight:700;">项目
+                <select class="pf-select" id="inner-proj-select" style="max-width:155px;margin-left:4px;">
+                  <option>全部项目 (3)</option>
+                  <option>multiagent-autoloop</option>
+                  <option>nomoto-harmony</option>
+                </select>
+              </label>
+              <button type="button" class="btn" style="min-height:26px;padding:2px 8px;font-size:11px;" title="新建项目">＋</button>
+              <button type="button" class="btn" style="min-height:26px;padding:2px 9px;font-size:11px;" id="inner-manage-proj">管理项目</button>
+            </div>
+          </div>
+
+          <div class="inner-body-shell" id="console-workspace-shell">
+            <aside class="left-icon-rail" aria-label="控制台工作区">
+              <button type="button" class="rail-tab" data-inner-nav="overview"><span>🏠</span><span>总览</span></button>
+              <button type="button" class="rail-tab active" data-inner-nav="sessions"><span>💬</span><span>会话</span><span class="rail-badge" id="rail-sess-cnt">6</span></button>
+              <button type="button" class="rail-tab" data-inner-nav="dag"><span>◎</span><span>DAG</span><span class="rail-badge" style="background:#137c64;" id="rail-dag-cnt">3</span></button>
+              <button type="button" class="rail-tab" data-inner-nav="runs"><span>⚡</span><span>轮次</span><span class="rail-badge" style="background:#137c64;" id="rail-run-cnt">3</span></button>
+              <button type="button" class="rail-tab" data-inner-nav="rules"><span>📋</span><span>规则</span></button>
+              <button type="button" class="rail-tab" data-inner-nav="todos"><span>📥</span><span>待办</span><span class="rail-badge" id="rail-todo-cnt">1</span></button>
+              <div class="rail-spacer"></div>
+              <button type="button" class="rail-tab" data-inner-nav="admin" title="管理后台"><span>🛠️</span><span>管理后台</span></button>
+            </aside>
+
+            <div class="inner-stage-host">
+              <!-- ==================== 工作区 1：会话管理（默认全宽对话，点波次环按钮按需展开项目任务进度） ==================== -->
+              <div class="sessions-master-detail" id="inner-sessions-split" data-inner-panel="sessions">
+                <button type="button" class="collapsed-rail-btn" id="expand-sidebar-rail" hidden>⇥ 会话栏</button>
+
+                <aside class="session-left-sidebar" id="inner-session-sidebar">
+                  <div class="row-between">
+                    <strong style="font-size:12.5px;color:var(--ink);">会话管理</strong>
+                    <button type="button" class="btn" style="min-height:24px;padding:1px 7px;font-size:11px;" id="collapse-sidebar-btn">⇤ 收起</button>
+                  </div>
+                  <button type="button" class="btn primary" style="width:100%;" id="inner-new-session-btn">＋ 新建会话</button>
+                  <input type="search" placeholder="搜索会话" style="width:100%;height:30px;padding:0 8px;border-radius:8px;border:1px solid var(--line);font:inherit;font-size:11.5px;background:#fff;">
+                  <div class="kind-tabs3">
+                    <button type="button" class="kind-tab" data-ikind="normal">普通 2</button>
+                    <button type="button" class="kind-tab" data-ikind="scheduling">调度 2</button>
+                    <button type="button" class="kind-tab active" data-ikind="design">设计 2</button>
+                  </div>
+
+                  <div id="inner-session-items" style="display:grid;gap:6px;"></div>
+
+                  <div style="margin-top:auto;padding-top:6px;border-top:1px dashed var(--line);">
+                    <button type="button" class="btn" style="width:100%;justify-content:space-between;font-size:11px;" id="inner-arch-toggle">
+                      <span>已归档与历史 14</span><span id="inner-arch-chevron">⌄</span>
+                    </button>
+                    <div id="inner-arch-entries" style="margin-top:5px;font-size:11px;" hidden>
+                      <div class="card-box" style="padding:7px;">
+                        <div class="row-between"><strong>应用级 VPN 设计</strong><button type="button" class="btn" style="min-height:22px;padding:0 6px;font-size:10.5px;">产物</button></div>
+                        <div style="display:flex;gap:4px;margin-top:5px;">
+                          <select style="flex:1;font-size:10.5px;border:1px solid var(--line);border-radius:5px;"><option>默认（管理后台设置）</option><option>Codex</option></select>
+                          <button type="button" class="btn soft" style="min-height:23px;padding:1px 6px;font-size:10.5px;">继续调度</button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </aside>
+
+                <section class="session-right-ws">
+                  <div class="session-ws-top">
+                    <div class="ws-title-inline">
+                      <strong id="inner-ws-title">原生鸿蒙 Pura X Max 设计</strong>
+                      <span class="tag" id="inner-ws-kind-tag" style="flex:none;">设计</span>
+                      <span id="inner-ws-meta" hidden></span>
+                    </div>
+                    <div class="ws-actions-nowrap">
+                      <button type="button" class="ws-compact-btn" id="inner-info-btn" title="会话详情">会话详情</button>
+                      <button type="button" class="ws-compact-btn" id="inner-art-toggle-btn" title="产物">📄 <span id="inner-art-num">2</span></button>
+                      <button type="button" class="ws-compact-btn" id="inner-plugin-btn" title="会话插件">🔌</button>
+                      <button type="button" class="ws-compact-btn" id="btn-toggle-overview-drawer" title="项目任务进度" aria-label="项目任务进度">
+                        <svg width="14" height="14" viewBox="0 0 18 18" aria-hidden="true">
+                          <circle cx="9" cy="9" r="6" fill="none" stroke="#bdd8cc" stroke-width="2.6"></circle>
+                          <circle cx="9" cy="9" r="6" fill="none" stroke="#137c64" stroke-width="2.6" stroke-dasharray="24 38" transform="rotate(-90 9 9)"></circle>
+                        </svg>
+                      </button>
+                      <button type="button" class="ws-compact-btn" title="100 倍挑战">100倍挑战</button>
+                      <button type="button" class="ws-compact-btn primary" title="确认计划 · 放行落盘">确认计划 · 放行落盘</button>
+                    </div>
+                  </div>
+
+                  <!-- 默认不展开右侧副栏（100% 全宽给会话）；点顶栏波次环按钮才展开「项目任务进度」 -->
+                  <div class="session-ws-grid" id="inner-ws-grid">
+                    <div id="inner-chat-col" style="display:flex;flex-direction:column;min-height:0;">
+                      <div class="msg-flow">
+                        <div class="bubble me" id="inner-b-user"></div>
+                        <div class="bubble" id="inner-b-agent"></div>
+                      </div>
+                      <div class="clean-composer">
+                        <textarea id="inner-draft-box" rows="2" placeholder="输入回答或消息…"></textarea>
+                        <div class="composer-tools-row">
+                          <div>
+                            <button type="button" class="btn" style="min-height:28px;font-size:11.5px;">＋ 添加附件</button>
+                          </div>
+                          <div style="display:flex;gap:6px;">
+                            <button type="button" class="btn" style="min-height:28px;font-size:11.5px;">打断</button>
+                            <button type="button" class="btn primary" style="min-height:28px;padding:0 15px;font-size:11.5px;">发送</button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <aside class="side-subpane" id="inner-side-subpane" hidden>
+                      <div id="subpane-overview-view" hidden>
+                        <div class="row-between" style="margin-bottom:6px;">
+                          <strong style="font-size:12.5px;">项目任务进度</strong>
+                          <button type="button" class="ws-compact-btn" id="collapse-subpane-quick" aria-label="收起">×</button>
+                        </div>
+                        <div class="multi-dag-capsules" style="margin-bottom:6px;">
+                          <button type="button" class="dag-cap active" data-dag-switch="vpn">● app-vpn (5/8)</button>
+                          <button type="button" class="dag-cap" data-dag-switch="callback">◐ pr-callback (7/9)</button>
+                          <button type="button" class="dag-cap" data-dag-switch="video">! video-flow (2/5)</button>
+                        </div>
+                        <div class="card-box" style="padding:8px;">
+                          <div class="ring-host compact" id="session-parallel-ring-mount"></div>
+                          <div id="session-parallel-node-summary" style="margin-top:6px;padding:6px 8px;background:#f3faf6;border-radius:7px;font-size:11px;"></div>
+                        </div>
+                        <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;margin-top:7px;font-size:11px;">
+                          <div class="card-box" style="padding:6px 8px;"><strong>正在运行 (3)</strong><br><span style="color:var(--muted);">harmony-hap-build 等</span></div>
+                          <div class="card-box" style="padding:6px 8px;"><strong>今日完成 (11)</strong><br><span style="color:var(--muted);">今日费用 $2.28</span></div>
+                          <div class="card-box" style="padding:6px 8px;"><strong>等待重试 (0)</strong><br><span style="color:var(--muted);">暂无</span></div>
+                          <div class="card-box" style="padding:6px 8px;"><strong>待调度处理 (0)</strong><br><span style="color:var(--muted);">暂无</span></div>
+                        </div>
+                      </div>
+
+                      <div id="subpane-plugin-view" hidden>
+                        <div class="row-between" style="margin-bottom:6px;">
+                          <strong style="font-size:12.5px;">插件 · A2A 指纹看板</strong>
+                          <div style="display:flex;gap:4px;">
+                            <button type="button" class="ws-compact-btn" id="inner-plugin-manage-btn">管理</button>
+                            <button type="button" class="ws-compact-btn" id="close-plugin-sub" aria-label="收起">×</button>
+                          </div>
+                        </div>
+                        <div class="plugin-sandbox-frame">
+                          <div style="font-weight:700;">能力语义草稿（3）</div>
+                          <div style="color:var(--muted);font-size:11.5px;">
+                            选择要插入当前会话的能力指纹或点右上角「管理」导入本机 MCP 配置。
+                          </div>
+                          <div style="display:flex;gap:6px;">
+                            <button type="button" class="btn soft">发送到对话</button>
+                            <button type="button" class="btn" id="open-import-from-panel">一键导入本机配置</button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div id="subpane-artifacts-view" hidden>
+                        <div class="row-between" style="margin-bottom:6px;">
+                          <strong style="font-size:12.5px;">产物</strong>
+                          <button type="button" class="ws-compact-btn" id="back-to-plugin-pane" aria-label="收起">×</button>
+                        </div>
+                        <div id="inner-art-cards" style="display:grid;gap:6px;font-size:11.5px;"></div>
+                      </div>
+                    </aside>
+                  </div>
+                </section>
+              </div>
+
+              <!-- ==================== 工作区 2：项目 DAG ==================== -->
+              <div class="inner-dag-split" data-inner-panel="dag" hidden>
+                <div class="card-box" style="display:flex;flex-direction:column;gap:7px;">
+                  <div class="row-between">
+                    <strong style="font-size:13.5px;">项目任务进度</strong>
+                    <button type="button" class="btn" style="min-height:25px;padding:1px 8px;font-size:11px;">新建 DAG（执行授权）</button>
+                  </div>
+                  <div class="multi-dag-capsules">
+                    <button type="button" class="dag-cap active" data-dag-switch="vpn">● app-vpn (5/8)</button>
+                    <button type="button" class="dag-cap" data-dag-switch="callback">◐ pr-callback (7/9)</button>
+                    <button type="button" class="dag-cap" data-dag-switch="video">! video-flow (2/5)</button>
+                  </div>
+                  <div class="ring-host" id="inner-ring-mount"></div>
+                  <div style="padding:6px 8px;background:#f4f9f6;border-radius:8px;font-size:11.5px;color:var(--muted);">已归档的任务环 16 ▸</div>
+                </div>
+                <div class="card-box" id="inner-ring-detail-box"></div>
+              </div>
+
+              <!-- ==================== 工作区 3：执行轮次 ==================== -->
+              <div class="scroll-pane" data-inner-panel="runs" hidden>
+                <div class="row-between">
+                  <div>
+                    <h3 style="font-size:15px;">执行轮次</h3>
+                    <span style="font-size:12px;color:var(--muted);">每个结果都能追溯，异常不会被静默吞掉。</span>
+                  </div>
+                  <span class="tag" id="inner-runs-summary-tag">3 正在运行</span>
+                </div>
+                <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;" id="inner-runs-cards">
+                  <div class="card-box">
+                    <div class="row-between"><span class="tag">正在运行 · 4m18s</span><strong>Codex · gpt-5.4（实采）</strong></div>
+                    <div style="font-weight:700;margin:4px 0;">dag-dev · harmony-hap-build</div>
+                    <div style="font-size:11.5px;color:var(--muted);">multiagent-autoloop · 估算 $0.46 · 94k Tokens</div>
+                    <div style="display:flex;gap:6px;margin-top:7px;"><button type="button" class="btn soft">查看会话</button><button type="button" class="btn danger">停止</button></div>
+                  </div>
+                  <div class="card-box">
+                    <div class="row-between"><span class="tag">正在运行 · 1m52s</span><strong>Claude · claude-opus-4-6（实采）</strong></div>
+                    <div style="font-weight:700;margin:4px 0;">pr-review · PR #1176</div>
+                    <div style="font-size:11.5px;color:var(--muted);">multiagent-autoloop · $0.52 · 88k Tokens</div>
+                    <div style="display:flex;gap:6px;margin-top:7px;"><button type="button" class="btn soft">查看轮次</button><button type="button" class="btn danger">停止</button></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- ==================== 工作区 4：总览 ==================== -->
+              <div class="scroll-pane" data-inner-panel="overview" hidden>
+                <div class="row-between">
+                  <div>
+                    <h3 style="font-size:15px;">今天的自动化</h3>
+                    <span style="font-size:12px;color:var(--muted);">看见进展，只处理真正需要你的事。</span>
+                  </div>
+                  <div style="display:flex;gap:6px;">
+                    <button type="button" class="btn soft">🔍 源码优化体检</button>
+                    <button type="button" class="btn">新建 DAG（执行授权）</button>
+                    <button type="button" class="btn primary" id="inner-ov-new-sess">＋ 新建会话</button>
+                  </div>
+                </div>
+                <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;font-size:12px;">
+                  <div class="card-box"><strong>正在运行</strong><div style="color:var(--muted);margin-top:4px;">• harmony-hap-build (Codex gpt-5.4)<br>• PR #1176 独立审阅 (Claude opus-4.6)</div></div>
+                  <div class="card-box"><strong>等待重试</strong><div style="color:var(--muted);margin-top:4px;">• 暂无等待重试项</div></div>
+                  <div class="card-box"><strong>今日完成（$2.28）</strong><div style="color:var(--muted);margin-top:4px;">• #1175 dual-push-and-hap-dl ($0.44)</div></div>
+                  <div class="card-box"><strong>待调度处理</strong><div style="color:var(--muted);margin-top:4px;">• 暂无待处理项</div></div>
+                </div>
+              </div>
+
+              <!-- ==================== 工作区 5/6/7：调度规则 / 待我处理 / 管理后台 ==================== -->
+              <div class="scroll-pane" data-inner-panel="rules" hidden>
+                <div class="row-between"><h3 style="font-size:15px;">调度规则</h3><button type="button" class="btn primary">新建规则</button></div>
+                <div class="card-box" style="font-size:12px;">
+                  <div class="row-between"><strong>dag-controller-tick</strong><div style="display:flex;gap:6px;"><button type="button" class="btn">立即运行</button><button type="button" class="btn">暂停</button><button type="button" class="btn">编辑</button></div></div>
+                </div>
+              </div>
+
+              <div class="scroll-pane" data-inner-panel="todos" hidden>
+                <h3 style="font-size:15px;">待我处理</h3>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;font-size:12px;">
+                  <div class="card-box"><strong>宣传片片头前 3 秒采用哪种开场风格？</strong><p style="color:var(--muted);">open-montage · 选择方案或填写意见后继续执行。</p></div>
+                  <div class="card-box"><strong>确认 PRD、DAG 与执行范围</strong><p style="color:var(--muted);">读取计划与预检，确认授权后创建 DAG。</p></div>
+                </div>
+              </div>
+
+              <div class="scroll-pane" data-inner-panel="admin" hidden>
+                <h3 style="font-size:15px;">管理后台</h3>
+                <div style="display:grid;grid-template-columns:150px minmax(0,1fr);gap:12px;font-size:12px;">
+                  <div class="card-box" style="display:grid;gap:6px;align-content:start;">
+                    <strong style="color:var(--brand);">平台与模型</strong>
+                    <span>运行环境</span>
+                    <span>软件更新</span>
+                  </div>
+                  <div class="card-box">
+                    <strong>平台与模型</strong><br>
+                    <span style="color:var(--muted);">已验证平台：Codex、Claude Code、Antigravity · 三档模型与开发/审阅/调度分配已启用。</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- ==================== 多控制台管理与绑定 ==================== -->
+              <div class="scroll-pane" data-inner-panel="multi-bind" hidden>
+                <div class="row-between">
+                  <h3 style="font-size:15px;">已绑定控制台</h3>
+                  <button type="button" class="btn" id="back-from-multibind">返回当前标签</button>
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;font-size:12px;">
+                  <div class="card-box">
+                    <strong>控制台列表</strong>
+                    <div style="display:grid;gap:7px;margin-top:8px;">
+                      <div class="row-between" style="padding:7px;background:#f5faf7;border-radius:8px;"><span>🟢 <strong>家里 Mac Studio</strong></span><span class="tag">已打开</span></div>
+                      <div class="row-between" style="padding:7px;background:#f5faf7;border-radius:8px;"><span>🟢 <strong>公司主力机</strong></span><span class="tag">已打开</span></div>
+                      <div class="row-between" style="padding:7px;background:#fffaf0;border-radius:8px;"><span>🟠 <strong>云端实验机</strong></span><span class="tag warn">重连中</span></div>
+                    </div>
+                  </div>
+                  <div class="card-box">
+                    <strong>＋ 绑定新控制台</strong>
+                    <div style="display:grid;gap:6px;margin-top:8px;">
+                      <div style="padding:7px;border:1px solid var(--line);border-radius:8px;">同 Wi-Fi 发现：输入 6 位配对码</div>
+                      <div style="padding:7px;border:1px solid var(--line);border-radius:8px;">扫码绑定 / 从相册选择二维码</div>
+                      <div style="padding:7px;border:1px solid var(--line);border-radius:8px;">粘贴绑定码 → <button type="button" class="btn primary" style="min-height:25px;padding:1px 8px;font-size:11px;">绑定并在新标签打开</button></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 鸿蒙 <600vp 1/2 分屏窄窗时自动显现的 5 栏底栏 -->
+          <nav class="bottom-nav5 inner-split-bottom-nav" aria-label="分屏窄窗自适应底栏">
+            <button type="button" class="bnav-item" data-split-nav="overview"><span>🏠</span><span>总览</span></button>
+            <button type="button" class="bnav-item active" data-split-nav="sessions"><span>💬</span><span>会话</span></button>
+            <button type="button" class="bnav-item" data-split-nav="dag"><span>◎</span><span>DAG</span></button>
+            <button type="button" class="bnav-item" data-split-nav="todos"><span>📥</span><span>待办</span></button>
+            <button type="button" class="bnav-item" data-split-nav="admin"><span>🛠️</span><span>管理后台</span></button>
+          </nav>
+
+          <!-- 内屏弹窗：新建会话 / 插件导入 / 下载列表 / ⚙ 设备与偏好 -->
+          <div class="sheet-overlay" id="inner-modal-host" hidden>
+            <div class="sheet-dialog" id="inner-modal-body"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== SURFACE 3: 全功能对齐核对矩阵 ==================== -->
+  <section class="surface" id="s3-parity" data-surface-id="harmony-app-dmg-full-parity-matrix">
+    <p class="eyebrow">SURFACE 3 · 现有 APP (v2.3.1) &amp; MAC DMG (v2.3.1) 真实功能逐项核对清单</p>
+    <h2>3. 全量功能核对表（零遗漏、零自造冲突、按主人拍板裁剪）</h2>
+    <table class="kv-table">
+      <thead>
+        <tr>
+          <th style="width:170px;">功能模块</th>
+          <th>5.4" 合盖外屏（1264×1848 短阔屏）</th>
+          <th>7.7" √2:1 展开阔内屏（2584×1828 14:10）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <th>多控制台切换（对标 DMG）</th>
+          <td>顶栏控制台快切胶囊（与内屏共享保活连接池，切换免重连）</td>
+          <td><strong>顶层 DMG 同款多控制台保活标签栏</strong>（同时打开多台电脑标签，草稿保活、单台断线隔离重试、<code>＋ 添加/打开控制台</code>）</td>
+        </tr>
+        <tr>
+          <th>主导航结构</th>
+          <td><strong>精简 5 栏底栏</strong>：<code>总览 / 会话 / DAG / 待办 / 管理后台</code>（按指示去掉低频「规则」「轮次」，无独立产物 Tab）</td>
+          <td><strong>恢复 v1 左侧深色竖向图标轨</strong>：<code>总览 / 会话 / DAG / 轮次 / 规则 / 待办 / 管理后台</code>（释放 100% 纵向高度；&lt;600vp 分屏自动退回 5 栏底栏）</td>
+        </tr>
+        <tr>
+          <th>会话按需展开「项目任务进度」（阔内屏专属）</th>
+          <td>外屏单栏专注于当前会话（点底栏 <code>总览</code> 或 <code>DAG</code> 秒切）</td>
+          <td><strong>会话顶栏锁死 <code>38px</code> 单行不折行，右侧副栏默认收起（100% 宽度留给对话）</strong>；顶栏与 <code>📄</code>、<code>🔌</code> 并列提供<strong>波次环图标按钮</strong>，点开即在右侧 <code>276px</code> 紧凑展开<strong>「项目任务进度」</strong>（含真实可点扇区膨出圆环与四组动态），再点即收起</td>
+        </tr>
+        <tr>
+          <th>🔌 会话插件（#906 / #1063）</th>
+          <td>会话详情顶栏 <code>🔌 插件</code>（启停 + <strong>一键只读导入主机 MCP 配置</strong>）+ <code>[对话 | 插件]</code> 顶层桥隔离沙箱面板切换</td>
+          <td>同左，且在 7.7" 阔内屏点击顶栏 <code>🔌</code> 即可在右侧展开无源沙箱插件面板与左侧对话同屏协同</td>
+        </tr>
+        <tr>
+          <th>📄 会话内产物 &amp; 下载环（.hap / .sha256）</th>
+          <td>无独立产物 Tab；严格挂在各会话详情（及归档会话）右上角 <code>📄 产物</code> 按会话展示与下载（支持根级 <code>hap/</code> 下 <code>.hap / .app / .sha256</code>）</td>
+          <td>无独立产物 Tab；点顶栏 <code>📄</code> 在右侧同屏预览 <code>.html/.md</code> 或下载 <code>.hap + .sha256</code>，顶层标签栏带 DMG 同款 <code>↓ 下载内容</code> 二进制汇总弹窗</td>
+        </tr>
+        <tr>
+          <th>多个活跃 DAG 浏览与膨出环</th>
+          <td><strong>顶部粘性活跃 DAG 胶囊条一指秒切</strong> + 单主舞台真实 <code>RING_BULGE</code> 扇区膨出环 + 紧邻下方节点详情 + 底部已归档折叠（零横滑手势冲突）</td>
+          <td>顶部活跃 DAG 胶囊切换 + <strong>左侧大尺寸扇区膨出环 + 右侧同屏完整节点契约/模型/四维费用/PR/证据</strong></td>
+        </tr>
+        <tr>
+          <th>会话全套既有能力</th>
+          <td>完整会话列表（<code>＋新建会话</code>、搜索、<code>普通/调度/设计</code> 三类、已归档平台下拉继续调度）↔ 详情（<code>🔥100倍挑战</code>、放行/派发、回复复制、收口询问卡、编辑防刷新锁、断网非阻塞横幅）</td>
+          <td>网页/DMG 同构「左会话列表栏（可 <code>⇤ 收起</code>）+ 右宽敞会话工作区」，上述全部能力 100% 保留</td>
+        </tr>
+        <tr>
+          <th>原生鸿蒙推送分流、更新检查与零语音边界</th>
+          <td colspan="2">两屏均完整保留：顶栏全局 <code>项目筛选</code> + <code>＋ 新建项目</code> + <code>管理项目</code>（批准登记表与扫描本地导入）；总览 <code>🔍 源码优化体检</code>；右上角独立 <code>⚙ 设备与偏好</code>（展示鸿蒙 Push Kit v3 通道与「工作事项提醒」自分类权益状态、个人内部分发版本 <code>no-release</code> 状态、面容/指纹与字体设置）与 <code>管理后台</code> 严格分离；<strong>仅鸿蒙客户端环境全界面移除自建语音按钮且零麦克风权限声明（现有安卓 APK 与桌面浏览器 100% 零改动）</strong>。</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+</div>
+
+<script>
+  (function () {
+    var NS = 'http://www.w3.org/2000/svg';
+
+    // ==================== 三条不同活跃 DAG 数据（完整验证外屏与内屏「多 DAG 胶囊秒切 + 扇区向外膨出」） ====================
+    var dagCatalog = {
+      vpn: {
+        title: 'multiagent-autoloop · app-vpn',
+        waveText: '第 2/3 波 · $3.67',
+        pctText: '63%',
+        countText: '5/8 节点',
+        selected: 'hap-build',
+        nodes: [
+          { id: 'hm-shell', short: '鸿蒙壳', title: 'harmony-stage-shell', wave: 1, kind: 'done', state: 'done', label: '已完成', pct: 1, color: '#157a65', agent: 'Codex · gpt-5.4（实采）', cost: '$0.54', pr: 'PR #1171 已合并', ev: 'Stage 壳、面容解锁与安全存储测试通过' },
+          { id: 'multitab', short: '多控制台', title: 'dmg-multiconsole-tabs', wave: 1, kind: 'done', state: 'done', label: '已完成', pct: 1, color: '#157a65', agent: 'Codex · gpt-5.4（实采）', cost: '$0.62', pr: 'PR #1172 已合并', ev: '多控制台保活标签零重连切换与单台断线隔离通过' },
+          { id: 'fold-ui', short: '双屏适配', title: 'pura-fold-5tab-and-rail', wave: 1, kind: 'done', state: 'done', label: '已完成', pct: 1, color: '#157a65', agent: 'Codex · gpt-5.4（实采）', cost: '$0.58', pr: 'PR #1173 已合并', ev: '外屏 5 栏、内屏左竖轨与 <600vp 分屏自适应回归全绿' },
+          { id: 'plugins', short: '会话插件', title: 'harmony-session-plugins', wave: 2, kind: 'done', state: 'done', label: '已完成', pct: 1, color: '#157a65', agent: 'Codex · gpt-5.4（实采）', cost: '$0.51', pr: 'PR #1174 已合并', ev: '顶层原生桥隔离、沙箱面板同屏与一键导入主机配置通过' },
+          { id: 'push-hm', short: '双端推送', title: 'dual-push-and-hap-dl', wave: 2, kind: 'done', state: 'done', label: '已完成', pct: 1, color: '#157a65', agent: 'Codex · gpt-5.4（实采）', cost: '$0.44', pr: 'PR #1175 已合并', ev: '鸿蒙/安卓双平台推送分流零回归' },
+          { id: 'hap-build', short: '鸿蒙打包', title: 'harmony-hap-build', wave: 2, kind: 'active', state: 'in_progress', label: '开发中', pct: 0.68, color: '#2f8d76', agent: 'Codex · gpt-5.4（实采）', cost: '$0.46（估算）', pr: 'feat/harmony-hap', ev: '正在构建独立包名 .hap 与 .sha256 校验文件' },
+          { id: 'sec-rev', short: '独立审阅', title: 'security-ui-review', wave: 2, kind: 'review', state: 'in_review', label: '审阅中', pct: 0.52, color: '#6fae9d', agent: 'Claude · opus-4.6（实采）', cost: '$0.52', pr: 'PR #1176 审阅中', ev: '正在复审权限边界与设计基线' },
+          { id: 'int-rev', short: '整合审阅', title: 'integration-review', wave: 3, kind: 'pending', state: 'waiting', label: '等待前置', pct: 0.1, color: '#cad9d3', agent: '待派发', cost: '未启动', pr: '依赖 Wave 2', ev: '等待 Wave 2 全部合并后触发' }
+        ]
+      },
+      callback: {
+        title: 'multiagent-autoloop · pr-callback',
+        waveText: '第 2/2 波 · $1.94',
+        pctText: '78%',
+        countText: '7/9 节点',
+        selected: 'wake-fix',
+        nodes: [
+          { id: 'c1', short: '占位锁', title: 'review-claim-guard', wave: 1, kind: 'done', state: 'done', label: '已完成', pct: 1, color: '#157a65', agent: 'Codex · gpt-5.4', cost: '$0.38', pr: 'PR #1159 已合并', ev: '审阅占位释放验证全绿' },
+          { id: 'c2', short: '复活锁', title: 'dag-revive-mutex', wave: 1, kind: 'done', state: 'done', label: '已完成', pct: 1, color: '#157a65', agent: 'Codex · gpt-5.4', cost: '$0.41', pr: 'PR #1160 已合并', ev: '并发 tick 零丢待办' },
+          { id: 'c3', short: '派发亮灯', title: 'dispatch-button-fix', wave: 1, kind: 'done', state: 'done', label: '已完成', pct: 1, color: '#157a65', agent: 'Codex · gpt-5.4', cost: '$0.35', pr: 'PR #1161 已合并', ev: '最新计划自动点亮派发' },
+          { id: 'wake-fix', short: '回传唤醒', title: 'pr-chain-wake-retry', wave: 2, kind: 'review', state: 'in_review', label: '审阅中', pct: 0.75, color: '#6fae9d', agent: 'Claude · opus-4.6', cost: '$0.48', pr: 'PR #1162 审阅中', ev: '独立审阅正在核查唤醒幂等去重' },
+          { id: 'c5', short: '整合收口', title: 'integration-review', wave: 2, kind: 'pending', state: 'waiting', label: '等待前置', pct: 0.1, color: '#cad9d3', agent: '待派发', cost: '未启动', pr: '待 #1162 合并', ev: '等待 PR #1162 合并后自动触发' }
+        ]
+      },
+      video: {
+        title: 'open-montage · video-flow',
+        waveText: '第 1/2 波 · 等待拍板',
+        pctText: '40%',
+        countText: '2/5 节点',
+        selected: 'hook-gate',
+        nodes: [
+          { id: 'v1', short: '素材清洗', title: 'asset-clean', wave: 1, kind: 'done', state: 'done', label: '已完成', pct: 1, color: '#157a65', agent: 'Codex · gpt-5.4', cost: '$0.22', pr: 'PR #41 已合并', ev: '片头素材帧率对齐完成' },
+          { id: 'v2', short: '字幕轴', title: 'caption-sync', wave: 1, kind: 'done', state: 'done', label: '已完成', pct: 1, color: '#157a65', agent: 'Codex · gpt-5.4', cost: '$0.19', pr: 'PR #42 已合并', ev: '双语时间轴校验通过' },
+          { id: 'hook-gate', short: '片头拍板', title: 'opening-hook-decision', wave: 1, kind: 'blocked', state: 'gated', label: '等待人工决策', pct: 0.5, color: '#d59a37', agent: '设计门禁', cost: '$0.15', pr: '待确认', ev: '等待选择片头前 3 秒视觉风格' },
+          { id: 'v4', short: '混音渲染', title: 'audio-mix-render', wave: 2, kind: 'pending', state: 'pending', label: '未开始', pct: 0, color: '#cad9d3', agent: '待派发', cost: '未启动', pr: '等待片头拍板', ev: '前置节点完成后启动' },
+          { id: 'v5', short: '整合审阅', title: 'integration-review', wave: 2, kind: 'pending', state: 'pending', label: '未开始', pct: 0, color: '#cad9d3', agent: '待派发', cost: '未启动', pr: '等待渲染', ev: '成片只读核验' }
+        ]
+      }
+    };
+
+    var activeDagKey = 'vpn';
+
+    function svgEl(tag, attrs) {
+      var el = document.createElementNS(NS, tag);
+      Object.keys(attrs || {}).forEach(function (k) { el.setAttribute(k, String(attrs[k])); });
+      return el;
+    }
+
+    function drawRing(mountEl, dag) {
+      if (!mountEl || !dag) return;
+      mountEl.textContent = '';
+      var SIZE = 280, R = 90, STROKE = 36, BULGE = 12, INNER_STROKE = 7, INNER_GAP = 4;
+      var C = SIZE / 2, nodes = dag.nodes, count = nodes.length;
+      var circ = 2 * Math.PI * R, share = circ / count, step = 360 / count;
+      var innerR = R - STROKE / 2 - INNER_GAP - INNER_STROKE / 2;
+      var innerShare = (2 * Math.PI * innerR) / count;
+
+      var svg = svgEl('svg', { viewBox: '0 0 ' + SIZE + ' ' + SIZE, class: 'ring-svg' });
+      var gSegs = svgEl('g'), gTrack = svgEl('g'), gFill = svgEl('g'), gDiv = svgEl('g'), gLbl = svgEl('g'), gPtr = svgEl('g');
+
+      function arc(r, off, len, w, cls, stroke) {
+        var c = svgEl('circle', {
+          cx: C, cy: C, r: r, fill: 'none', 'stroke-width': w,
+          'stroke-dasharray': Math.max(0, len) + ' ' + Math.max(0, 2 * Math.PI * r - len),
+          'stroke-dashoffset': -off, transform: 'rotate(-90 ' + C + ' ' + C + ')', class: cls
+        });
+        if (stroke) c.setAttribute('stroke', stroke);
+        return c;
+      }
+
+      nodes.forEach(function (n, idx) {
+        var sel = n.id === dag.selected;
+        var grow = sel ? BULGE : 0;
+        var sr = R + grow / 2, k = sr / R;
+        var seg = arc(sr, idx * share * k, share * k, STROKE + grow, 'ring-seg', n.color);
+        seg.addEventListener('click', function () {
+          dag.selected = n.id;
+          refreshDagViews();
+        });
+        gSegs.appendChild(seg);
+        gTrack.appendChild(arc(innerR, idx * innerShare, innerShare, INNER_STROKE, 'ring-inner-seg'));
+        gFill.appendChild(arc(innerR, idx * innerShare, innerShare * n.pct, INNER_STROKE, 'ring-inner-fill'));
+
+        var prev = nodes[(idx - 1 + count) % count];
+        var waveEdge = prev.wave !== n.wave;
+        var bRad = (-90 + idx * step) * Math.PI / 180;
+        var rOut = R + STROKE / 2 + (sel || prev.id === dag.selected ? BULGE : 0);
+        var ln = svgEl('line', {
+          x1: C + (R - STROKE / 2) * Math.cos(bRad), y1: C + (R - STROKE / 2) * Math.sin(bRad),
+          x2: C + rOut * Math.cos(bRad), y2: C + rOut * Math.sin(bRad),
+          stroke: '#ffffff', 'stroke-width': waveEdge ? '2.6' : '1.4'
+        });
+        if (!waveEdge) ln.setAttribute('stroke-dasharray', '3 2.5');
+        gDiv.appendChild(ln);
+
+        var midDeg = -90 + (idx + 0.5) * step, mRad = midDeg * Math.PI / 180;
+        var lr = R + (sel ? BULGE / 2 : 0);
+        var lx = C + lr * Math.cos(mRad), ly = C + lr * Math.sin(mRad);
+        var rot = midDeg + 90;
+        if (rot > 90 && rot < 270) rot -= 180;
+        var txt = svgEl('text', {
+          x: lx, y: ly, 'text-anchor': 'middle', 'dominant-baseline': 'central',
+          fill: n.kind === 'pending' ? '#173a2d' : '#ffffff',
+          'font-size': sel ? '10.5' : '9.5', 'font-weight': '800', 'pointer-events': 'none',
+          transform: 'rotate(' + rot + ' ' + lx + ' ' + ly + ')'
+        });
+        txt.textContent = n.short;
+        gLbl.appendChild(txt);
+
+        if (n.kind === 'active' || n.kind === 'review' || n.state === 'waiting' || n.state === 'gated') {
+          var frac = (idx + n.pct) / count;
+          var pRad = (-90 + frac * 360) * Math.PI / 180;
+          var pAt = innerR - INNER_STROKE / 2;
+          var d = 'M ' + (C + pAt * Math.cos(pRad)) + ' ' + (C + pAt * Math.sin(pRad))
+            + ' L ' + (C + (pAt - 7) * Math.cos(pRad - 5.5 / pAt)) + ' ' + (C + (pAt - 7) * Math.sin(pRad - 5.5 / pAt))
+            + ' L ' + (C + (pAt - 7) * Math.cos(pRad + 5.5 / pAt)) + ' ' + (C + (pAt - 7) * Math.sin(pRad + 5.5 / pAt)) + ' Z';
+          gPtr.appendChild(svgEl('path', { d: d, class: (n.state === 'waiting' || n.state === 'gated') ? 'ring-pointer waiting' : 'ring-pointer' }));
+        }
+      });
+
+      svg.append(gSegs, gTrack, gFill, gDiv, gLbl, gPtr);
+      mountEl.appendChild(svg);
+      var ov = document.createElement('div');
+      ov.className = 'ring-center-overlay';
+      var st = document.createElement('strong'); st.textContent = dag.pctText;
+      var sm = document.createElement('small'); sm.textContent = dag.countText;
+      ov.append(st, sm);
+      mountEl.appendChild(ov);
+    }
+
+    function refreshDagViews() {
+      var dag = dagCatalog[activeDagKey];
+      var cur = dag.nodes.filter(function (n) { return n.id === dag.selected; })[0] || dag.nodes[0];
+      document.querySelectorAll('[data-dag-switch]').forEach(function (b) {
+        b.classList.toggle('active', b.getAttribute('data-dag-switch') === activeDagKey);
+      });
+      document.getElementById('outer-dag-head-title').textContent = dag.title;
+      document.getElementById('outer-dag-head-wave').textContent = dag.waveText;
+      drawRing(document.getElementById('outer-ring-mount'), dag);
+      drawRing(document.getElementById('inner-ring-mount'), dag);
+      drawRing(document.getElementById('session-parallel-ring-mount'), dag);
+
+      var sp = document.getElementById('session-parallel-node-summary');
+      if (sp) {
+        sp.textContent = cur.short + '（' + cur.label + '） · ' + cur.agent + ' · ' + cur.cost + ' · ' + cur.pr;
+      }
+
+      var ob = document.getElementById('outer-ring-node-box');
+      ob.textContent = '';
+      var ot = document.createElement('strong');
+      ot.textContent = cur.short + ' · ' + cur.label;
+      ob.append(ot, document.createElement('br'), document.createTextNode(cur.agent + ' · ' + cur.cost + ' · ' + cur.pr), document.createElement('br'), document.createTextNode(cur.ev));
+
+      var ib = document.getElementById('inner-ring-detail-box');
+      ib.textContent = '';
+      var h3 = document.createElement('h3');
+      h3.textContent = cur.title + '（波次 ' + cur.wave + ' · ' + cur.label + '）';
+      ib.appendChild(h3);
+      var tbl = document.createElement('table');
+      tbl.className = 'kv-table';
+      var tb = document.createElement('tbody');
+      [['执行 Agent / 实采模型', cur.agent], ['节点费用', cur.cost + '（链累计 ' + dag.waveText + '）'], ['关联分支 / PR', cur.pr], ['契约与审阅证据', cur.ev]].forEach(function (r) {
+        var tr = document.createElement('tr'), th = document.createElement('th'), td = document.createElement('td');
+        th.textContent = r[0]; td.textContent = r[1];
+        tr.append(th, td); tb.appendChild(tr);
+      });
+      tbl.appendChild(tb);
+      ib.appendChild(tbl);
+    }
+
+    document.querySelectorAll('[data-dag-switch]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        activeDagKey = btn.getAttribute('data-dag-switch');
+        refreshDagViews();
+      });
+    });
+    refreshDagViews();
+
+    // ==================== 外屏 5 栏导航与会话插件切换 ====================
+    var outerPages = document.querySelectorAll('[data-outer-page]');
+    var outerTabs = document.querySelectorAll('[data-outer-tab]');
+    var outerGos = document.querySelectorAll('[data-outer-go]');
+    var outerOther = document.getElementById('outer-other-content');
+
+    function goOuter(key) {
+      outerGos.forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-outer-go') === key); });
+      var tKey = key === 'sessions-detail' ? 'sessions-list' : key;
+      outerTabs.forEach(function (t) { t.classList.toggle('active', t.getAttribute('data-outer-tab') === tKey); });
+      if (['core', 'dag', 'sessions-list', 'sessions-detail'].indexOf(key) >= 0) {
+        outerPages.forEach(function (p) { p.hidden = p.getAttribute('data-outer-page') !== key; });
+      } else {
+        outerPages.forEach(function (p) { p.hidden = p.getAttribute('data-outer-page') !== 'other'; });
+        outerOther.textContent = key === 'todos'
+          ? '待我处理 · 当前有 1 项待决定卡片与执行授权预检入口。'
+          : '管理后台 · 平台与模型、运行环境、软件更新。';
+      }
+    }
+    outerTabs.forEach(function (t) { t.addEventListener('click', function () { goOuter(t.getAttribute('data-outer-tab')); }); });
+    outerGos.forEach(function (b) { b.addEventListener('click', function () { goOuter(b.getAttribute('data-outer-go')); }); });
+    document.getElementById('outer-go-dag-detail').addEventListener('click', function () { goOuter('dag'); });
+    document.getElementById('outer-home-new').addEventListener('click', function () { goOuter('sessions-list'); });
+    document.getElementById('outer-open-s1').addEventListener('click', function () { goOuter('sessions-detail'); });
+    document.getElementById('outer-open-s2').addEventListener('click', function () { goOuter('sessions-detail'); });
+    document.getElementById('outer-back-slist').addEventListener('click', function () { goOuter('sessions-list'); });
+    document.getElementById('outer-art-btn').addEventListener('click', function () {
+      var d = document.getElementById('outer-art-drawer'); d.hidden = !d.hidden;
+    });
+    document.getElementById('outer-arch-dag-btn').addEventListener('click', function () {
+      var l = document.getElementById('outer-arch-dag-list'); l.hidden = !l.hidden;
+      document.getElementById('outer-arch-dag-arrow').textContent = l.hidden ? '▸' : '▾';
+    });
+
+    // 外屏 [对话 | 插件] 切换与插件弹窗
+    document.querySelectorAll('[data-outer-pview]').forEach(function (pb) {
+      pb.addEventListener('click', function () {
+        var v = pb.getAttribute('data-outer-pview');
+        document.querySelectorAll('[data-outer-pview]').forEach(function (x) { x.classList.toggle('active', x === pb); });
+        document.getElementById('outer-chat-subpage').hidden = v !== 'chat';
+        document.getElementById('outer-plugin-subpage').hidden = v !== 'plugin';
+      });
+    });
+    var outerPModal = document.getElementById('outer-plugin-modal');
+    document.getElementById('outer-plugin-manage-btn').addEventListener('click', function () { outerPModal.hidden = false; });
+    document.getElementById('outer-open-plugin-demo').addEventListener('click', function () { goOuter('sessions-detail'); outerPModal.hidden = false; });
+    document.getElementById('outer-close-plugin-modal').addEventListener('click', function () { outerPModal.hidden = true; });
+    document.getElementById('outer-scan-import-btn').addEventListener('click', function () {
+      document.getElementById('outer-import-feedback').hidden = false;
+    });
+
+    // 外屏顶栏快切控制台演示
+    var outerConsoleIdx = 0;
+    var outerConsoles = ['🟢 家里 Mac ▾', '🟢 公司主力机 ▾'];
+    document.getElementById('outer-console-switch').addEventListener('click', function (e) {
+      outerConsoleIdx = (outerConsoleIdx + 1) % outerConsoles.length;
+      e.currentTarget.textContent = outerConsoles[outerConsoleIdx];
+    });
+
+    // ==================== 内屏：DMG 同款「多控制台保活标签栏」切换（零重连保活草稿！） ====================
+    var consolesState = {
+      home: {
+        label: '家里 Mac Studio',
+        offline: false,
+        sessCnt: '6', dagCnt: '3', runCnt: '3', todoCnt: '1',
+        draft: '',
+        sessions: [
+          { key: 'h1', title: '原生鸿蒙 Pura X Max 设计', meta: '家里 Mac Studio · 设计会话 · Gemini 4 Carbon', tag: '设计', user: '检查一下本轮原生鸿蒙客户端的需求范围与构建验收项。', agent: '已完成五话题需求与双屏布局规范整理，右侧顶栏点击波次环图标可随时展开或收起「项目任务进度」，点击「📄 2」可查看本会话产物。', arts: ['🌐 docs/2026-12-18-harmony-pura-x-max-design.html', '📝 docs/2026-12-18-harmony-pura-x-max-prd.md'] },
+          { key: 'h2', title: '主仓 DAG 调度监工', meta: '家里 Mac Studio · 调度会话 · Codex gpt-5.4', tag: '运行中', user: '跟进 Wave 2 两个在途节点的审阅进度。', agent: 'Wave 2 两路节点运行正常，PR #1176 正在独立审阅中。', arts: [] }
+        ]
+      },
+      office: {
+        label: '公司主力机',
+        offline: false,
+        sessCnt: '4', dagCnt: '1', runCnt: '3', todoCnt: '0',
+        draft: '',
+        sessions: [
+          { key: 'o1', title: '企业本体 v3 插件架构评审', meta: '公司主力机 · 设计会话 · Claude opus-4.6', tag: '设计', user: '核对专家侧与管理员看板物理分离契约。', agent: '专家侧与治理侧接口隔离校验已全部通过，规格文档已写入当前会话产物。', arts: ['📝 docs/enterprise-ontology-spec.md'] },
+          { key: 'o2', title: '夜间集成回归巡检', meta: '公司主力机 · 调度会话 · Codex gpt-5.4', tag: '运行中', user: '跑完今晚的集成回归套件。', agent: '3 个测试批次正在并行执行中。', arts: [] }
+        ]
+      },
+      cloud: {
+        label: '云端实验机',
+        offline: true,
+        sessCnt: '2', dagCnt: '0', runCnt: '0', todoCnt: '0',
+        draft: '网络恢复后补跑一次大文件限速检查',
+        sessions: [
+          { key: 'c1', title: '中转限速压测', meta: '云端实验机 · 普通会话', tag: '普通', user: '检查跨网大文件流式传输限速阈值。', agent: '单设备并发限流与阈值验证已完成记录。', arts: [] }
+        ]
+      }
+    };
+
+    var currentConsoleKey = 'home';
+    var innerDraftBox = document.getElementById('inner-draft-box');
+
+    innerDraftBox.addEventListener('input', function () {
+      consolesState[currentConsoleKey].draft = innerDraftBox.value;
+    });
+
+    function renderConsoleSessions(cKey) {
+      var c = consolesState[cKey];
+      var box = document.getElementById('inner-session-items');
+      box.textContent = '';
+      c.sessions.forEach(function (s, idx) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 's-item' + (idx === 0 ? ' active' : '');
+        var r1 = document.createElement('div'); r1.className = 'row-between';
+        var st = document.createElement('strong'); st.style.fontSize = '12px'; st.textContent = s.title;
+        var tg = document.createElement('span'); tg.className = 'tag'; tg.textContent = s.tag;
+        r1.append(st, tg);
+        var r2 = document.createElement('div'); r2.style.fontSize = '11px'; r2.style.color = 'var(--muted)'; r2.textContent = s.meta;
+        btn.append(r1, r2);
+        btn.addEventListener('click', function () {
+          box.querySelectorAll('.s-item').forEach(function (x) { x.classList.remove('active'); });
+          btn.classList.add('active');
+          loadSessionIntoWs(s);
+        });
+        box.appendChild(btn);
+      });
+      if (c.sessions[0]) loadSessionIntoWs(c.sessions[0]);
+    }
+
+    function loadSessionIntoWs(s) {
+      document.getElementById('inner-ws-title').textContent = s.title;
+      document.getElementById('inner-ws-meta').textContent = s.meta;
+      document.getElementById('inner-b-user').textContent = s.user;
+      document.getElementById('inner-b-agent').textContent = s.agent;
+      document.getElementById('inner-art-num').textContent = String(s.arts.length);
+      var ac = document.getElementById('inner-art-cards');
+      ac.textContent = '';
+      if (!s.arts.length) {
+        ac.textContent = '本会话暂无关联产物。';
+      } else {
+        s.arts.forEach(function (a) {
+          var d = document.createElement('div'); d.className = 'card-box'; d.style.padding = '7px 9px'; d.textContent = a;
+          ac.appendChild(d);
+        });
+      }
+    }
+
+    function switchConsoleTab(cKey) {
+      currentConsoleKey = cKey;
+      var c = consolesState[cKey];
+      document.querySelectorAll('[data-console-tab]').forEach(function (t) {
+        t.classList.toggle('active', t.getAttribute('data-console-tab') === cKey);
+      });
+      document.getElementById('btn-open-multi-bind').classList.remove('active');
+      document.getElementById('active-console-label').textContent = c.label;
+      document.getElementById('console-offline-banner').hidden = !c.offline;
+      document.getElementById('rail-sess-cnt').textContent = c.sessCnt;
+      document.getElementById('rail-dag-cnt').textContent = c.dagCnt;
+      document.getElementById('rail-run-cnt').textContent = c.runCnt;
+      document.getElementById('rail-todo-cnt').textContent = c.todoCnt;
+      innerDraftBox.value = c.draft;
+      renderConsoleSessions(cKey);
+      switchInnerWorkspace('sessions');
+    }
+
+    document.querySelectorAll('[data-console-tab]').forEach(function (tab) {
+      tab.addEventListener('click', function () { switchConsoleTab(tab.getAttribute('data-console-tab')); });
+    });
+
+    // ==================== 内屏左侧深色竖向图标轨工作区切换 ====================
+    var railTabs = document.querySelectorAll('[data-inner-nav]');
+    var splitTabs = document.querySelectorAll('[data-split-nav]');
+    var innerPanels = document.querySelectorAll('[data-inner-panel]');
+
+    function switchInnerWorkspace(view) {
+      railTabs.forEach(function (t) { t.classList.toggle('active', t.getAttribute('data-inner-nav') === view); });
+      splitTabs.forEach(function (t) { t.classList.toggle('active', t.getAttribute('data-split-nav') === view); });
+      innerPanels.forEach(function (p) { p.hidden = p.getAttribute('data-inner-panel') !== view; });
+    }
+    railTabs.forEach(function (t) { t.addEventListener('click', function () { switchInnerWorkspace(t.getAttribute('data-inner-nav')); }); });
+    splitTabs.forEach(function (t) { t.addEventListener('click', function () { switchInnerWorkspace(t.getAttribute('data-split-nav')); }); });
+
+    document.getElementById('btn-open-multi-bind').addEventListener('click', function (e) {
+      document.querySelectorAll('[data-console-tab]').forEach(function (t) { t.classList.remove('active'); });
+      e.currentTarget.classList.add('active');
+      innerPanels.forEach(function (p) { p.hidden = p.getAttribute('data-inner-panel') !== 'multi-bind'; });
+    });
+    document.getElementById('back-from-multibind').addEventListener('click', function () {
+      switchConsoleTab(currentConsoleKey);
+    });
+
+    // 内屏会话左栏收折
+    var sSplit = document.getElementById('inner-sessions-split');
+    var sBar = document.getElementById('inner-session-sidebar');
+    var sExpandRail = document.getElementById('expand-sidebar-rail');
+    document.getElementById('collapse-sidebar-btn').addEventListener('click', function () {
+      sSplit.classList.add('sidebar-collapsed'); sBar.hidden = true; sExpandRail.hidden = false;
+    });
+    sExpandRail.addEventListener('click', function () {
+      sSplit.classList.remove('sidebar-collapsed'); sBar.hidden = false; sExpandRail.hidden = true;
+    });
+
+    // 内屏会话单行紧凑工具栏：默认不展开右侧副栏（currentSubMode = 'none'），点波次环按钮 / 🔌 / 📄 按需展开，再点即收起！
+    var wsGrid = document.getElementById('inner-ws-grid');
+    var chatCol = document.getElementById('inner-chat-col');
+    var sidePane = document.getElementById('inner-side-subpane');
+    var overviewSub = document.getElementById('subpane-overview-view');
+    var pluginView = document.getElementById('subpane-plugin-view');
+    var artView = document.getElementById('subpane-artifacts-view');
+    var btnOvToggle = document.getElementById('btn-toggle-overview-drawer');
+    var btnPluginToggle = document.getElementById('inner-plugin-btn');
+    var btnArtToggle = document.getElementById('inner-art-toggle-btn');
+    var currentSubMode = 'none'; // 默认收起，100% 空间给会话！
+
+    function setSubMode(next) {
+      currentSubMode = (currentSubMode === next) ? 'none' : next;
+      btnOvToggle.classList.toggle('active', currentSubMode === 'overview');
+      btnPluginToggle.classList.toggle('active', currentSubMode === 'plugin');
+      btnArtToggle.classList.toggle('active', currentSubMode === 'art');
+      if (currentSubMode === 'none') {
+        wsGrid.classList.remove('split-two'); chatCol.hidden = false; sidePane.hidden = true;
+      } else {
+        wsGrid.classList.add('split-two'); chatCol.hidden = false; sidePane.hidden = false;
+        overviewSub.hidden = currentSubMode !== 'overview';
+        pluginView.hidden = currentSubMode !== 'plugin';
+        artView.hidden = currentSubMode !== 'art';
+      }
+    }
+
+    btnOvToggle.addEventListener('click', function () { setSubMode('overview'); });
+    btnPluginToggle.addEventListener('click', function () { setSubMode('plugin'); });
+    btnArtToggle.addEventListener('click', function () { setSubMode('art'); });
+    document.getElementById('collapse-subpane-quick').addEventListener('click', function () { setSubMode('none'); });
+    document.getElementById('close-plugin-sub').addEventListener('click', function () { setSubMode('none'); });
+    document.getElementById('back-to-plugin-pane').addEventListener('click', function () { setSubMode('none'); });
+    document.getElementById('inner-info-btn').addEventListener('click', function () {
+      openInnerModal('会话详情与队列状态', document.getElementById('inner-ws-meta').textContent + ' · 当前排队消息 0 条（空闲不占顶栏宽度）。');
+    });
+
+    // 已归档展开
+    document.getElementById('inner-arch-toggle').addEventListener('click', function () {
+      var box = document.getElementById('inner-arch-entries'); box.hidden = !box.hidden;
+    });
+
+    // 内屏比例切换
+    var bezel = document.getElementById('inner-bezel');
+    var rText = document.getElementById('inner-ratio-text');
+    var rMap = {
+      landscape: '10:42',
+      portrait: '10:42',
+      split: '10:42'
+    };
+    document.querySelectorAll('[data-ratio-btn]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var r = b.getAttribute('data-ratio-btn');
+        document.querySelectorAll('[data-ratio-btn]').forEach(function (x) { x.classList.toggle('active', x === b); });
+        bezel.setAttribute('data-ratio', r);
+        rText.textContent = rMap[r];
+      });
+    });
+
+    // 内屏通用模态弹窗（插件一键导入 / 新建会话 / 下载环 / 管理项目 / ⚙ 设备与偏好）
+    var modalHost = document.getElementById('inner-modal-host');
+    var modalBody = document.getElementById('inner-modal-body');
+    function openInnerModal(title, desc) {
+      modalBody.textContent = '';
+      var row = document.createElement('div'); row.className = 'row-between';
+      var h = document.createElement('h3'); h.textContent = title;
+      var c = document.createElement('button'); c.type = 'button'; c.className = 'btn primary'; c.textContent = '关闭';
+      c.addEventListener('click', function () { modalHost.hidden = true; });
+      row.append(h, c);
+      var p = document.createElement('p'); p.style.fontSize = '12.5px'; p.style.color = 'var(--ink-dark)'; p.style.marginTop = '8px';
+      p.textContent = desc;
+      modalBody.append(row, p);
+      modalHost.hidden = false;
+    }
+
+    document.getElementById('inner-plugin-manage-btn').addEventListener('click', function () {
+      openInnerModal('会话插件', '已启用插件：a2a-fingerprint-expert、local-token-mcp。点击「一键导入本机配置」可扫描控制台主机已安装的标准 MCP 服务。');
+    });
+    document.getElementById('open-import-from-panel').addEventListener('click', function () {
+      openInnerModal('一键导入本机配置', '已发现 2 个可导入标准 MCP 服务：a2a-fingerprint-expert、local-token-mcp。');
+    });
+    document.getElementById('inner-new-session-btn').addEventListener('click', function () {
+      openInnerModal('新建会话', '选择项目工作区、会话平台与会话类型（普通会话 / 设计会话 / 调度会话），输入首轮提示词或添加附件后创建。');
+    });
+    document.getElementById('inner-ov-new-sess').addEventListener('click', function () {
+      openInnerModal('新建会话', '选择项目工作区、会话平台与会话类型（普通会话 / 设计会话 / 调度会话），输入首轮提示词或添加附件后创建。');
+    });
+    document.getElementById('btn-dl-popup').addEventListener('click', function () {
+      openInnerModal('下载内容', '1. nomoto-harmony-next-v2.4.0-arm64.hap（18.4 MB）  2. 2026-12-18-harmony-pura-x-max-prd.md');
+    });
+    document.getElementById('inner-manage-proj').addEventListener('click', function () {
+      openInnerModal('管理控制台项目', '已登记项目：multiagent-autoloop、nomoto-harmony、open-montage。支持扫描添加已有项目或移出列表。');
+    });
+    document.getElementById('inner-gear-btn').addEventListener('click', function () {
+      openInnerModal('设备与偏好', '设备绑定管理、鸿蒙系统通知与「工作事项提醒」自分类状态、个人内部分发版本（v2.4.0）、系统字体大小与面容/指纹验证设置。');
+    });
+    document.getElementById('outer-gear-btn').addEventListener('click', function () {
+      outerPModal.hidden = false;
+    });
+    document.getElementById('outer-audit-btn').addEventListener('click', function () {
+      goOuter('todos');
+    });
+    document.getElementById('outer-manage-proj-btn').addEventListener('click', function () {
+      goOuter('admin');
+    });
+    document.getElementById('outer-new-session-btn').addEventListener('click', function () {
+      goOuter('sessions-detail');
+    });
+
+    switchConsoleTab('home');
+  })();
+</script>
+</body>
+</html>

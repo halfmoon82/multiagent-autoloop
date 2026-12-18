@@ -1,0 +1,91 @@
+{
+  "schema": 1,
+  "designId": "harmony-pura-x-max-2026-12-18",
+  "artifacts": [
+    {
+      "path": "docs/2026-12-18-harmony-pura-x-max-design.html",
+      "sha256": "499b51d2607cfbfbed58134dbf17a64fdc688f41812fb67294d740c261f5543d"
+    },
+    {
+      "path": "docs/design/2026-12-18-harmony-pura-x-max/verifier.mjs",
+      "sha256": "0d272203a4ef5a0b5decb3ebc68d2abee83f3fd1fde49c0aa9b25f3e99a9a59f"
+    },
+    {
+      "path": "docs/design/2026-12-18-harmony-pura-x-max/fallback.mjs",
+      "sha256": "c59a960ef04634230684fcc661aa12b4e81b3addcfe22cbcb94010c412c48f2c"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-18-harmony-pura-x-max/verifier.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-18-harmony-pura-x-max/fallback.mjs",
+  "surfaces": [
+    {
+      "id": "pura-outer-5tab-multidag-and-plugins",
+      "route": "#sessions",
+      "viewports": [
+        "1264x1848",
+        "440x640"
+      ],
+      "states": [
+        "outer-5tab-bottom-bar",
+        "outer-multi-dag-capsules-and-bulge-ring",
+        "outer-session-list-and-detail",
+        "outer-plugin-sandbox-and-zero-voice"
+      ],
+      "interactions": [
+        "outer-streamlined-5tab-nav",
+        "outer-multi-dag-capsule-ring-switch",
+        "outer-session-plugin-sandbox-and-import",
+        "harmony-only-zero-voice-mic-isolation"
+      ],
+      "referencePaths": [
+        "docs/2026-12-18-harmony-pura-x-max-design.html"
+      ]
+    },
+    {
+      "id": "pura-inner-dmg-multiconsole-and-left-rail",
+      "route": "#sessions",
+      "viewports": [
+        "2584x1828",
+        "1828x2584"
+      ],
+      "states": [
+        "inner-left-vertical-7workspace-rail",
+        "inner-singleline-38px-header-default-collapsed",
+        "inner-wave-ring-project-progress-expanded",
+        "inner-fold-resize-draft-preserved"
+      ],
+      "interactions": [
+        "inner-left-vertical-icon-rail-7workspaces",
+        "inner-session-singleline-38px-nowrap-header",
+        "inner-default-collapsed-wave-ring-progress-toggle",
+        "fold-switch-preserve-session-draft-and-scroll"
+      ],
+      "referencePaths": [
+        "docs/2026-12-18-harmony-pura-x-max-design.html"
+      ]
+    },
+    {
+      "id": "harmony-app-dmg-full-parity-matrix",
+      "route": "#devices",
+      "viewports": [
+        "2584x1828",
+        "1264x1848"
+      ],
+      "states": [
+        "harmony-independent-bundle-zero-mic",
+        "dmg-multiconsole-keepalive-tab-pool",
+        "userspace-tunnel-and-three-way-bind",
+        "unsigned-verify-and-playbook-ready"
+      ],
+      "interactions": [
+        "harmony-bundle-and-zero-microphone-permission",
+        "multiconsole-tabbar-and-nomoto-scheme-isolation",
+        "userspace-tunnel-three-way-bind-and-revoke",
+        "two-tier-harmony-build-script-and-playbook"
+      ],
+      "referencePaths": [
+        "docs/2026-12-18-harmony-pura-x-max-design.html"
+      ]
+    }
+  ]
+}
