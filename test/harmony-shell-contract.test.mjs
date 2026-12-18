@@ -1235,3 +1235,10 @@ test('版本号：暂存工程的 app.json5 与客户端更新检查默认版本
     rmSync(stageDir, { recursive: true, force: true });
   }
 });
+
+test('生物识别门禁：认证类型必须带锁屏密码兜底（真机：仅面容+指纹被系统拒绝 only face+finger not support，门禁永远打不开）', () => {
+  const src = readRepoText('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  assert.match(src, /authType:\s*\[userAuth\.UserAuthType\.FACE,\s*userAuth\.UserAuthType\.FINGERPRINT,\s*userAuth\.UserAuthType\.PIN\]/, '原生认证参数必须含 PIN');
+  assert.match(src, /authType:\s*\[faceType,\s*fingerType,\s*pinType\]/, '注入式认证参数必须含 PIN');
+  assert.doesNotMatch(src, /authType:\s*\[(?:userAuth\.UserAuthType\.FACE,\s*userAuth\.UserAuthType\.FINGERPRINT|faceType,\s*fingerType)\]/, '不得再用仅面容+指纹的组合');
+});
