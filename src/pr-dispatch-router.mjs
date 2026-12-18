@@ -15,6 +15,7 @@ export async function routePrEvents({ events, project, rules, readRules = async 
   if (!repo) throw new Error('无法核验项目仓库');
   let count = 0;
   const superseded = [];
+  const closed = [];
   for (const event of events) {
     const role = /\.pr\.(review|rework)$/.exec(String(event?.type || ''))?.[1];
     if (!role) continue;
@@ -24,7 +25,10 @@ export async function routePrEvents({ events, project, rules, readRules = async 
     if (!pr || (detail.pr && Number(detail.pr) !== pr) || (detail.repo && !sameRepo(detail.repo, repo))) throw new Error('PR 事件仓库或编号不匹配');
     const result = await execute(gh, ['pr', 'view', String(pr), '--repo', repo, '--json', 'state,headRefOid,changedFiles'], { cwd: project, timeout: 30000, maxBuffer: 1024 * 1024 });
     const found = JSON.parse(result.stdout);
-    if (found.state !== 'OPEN') throw new Error('PR 已关闭或合并');
+    // 登记时还开着的 PR，可能在排队期间被合并或关闭（2026-12-18 实证：AI 视频工作区 #17 由审阅回合自己合并，
+    // 排队中的分档轮第一次撞上中台超时、第二次才发现 PR 已合并，此后每 15 分钟重试一次、每次必败，
+    // 调度异常扫描反复报警）。没有可审的东西就不是失败：跳过它、继续同一轮的其他事件。
+    if (found.state !== 'OPEN') { closed.push(pr); continue; }
     // 作者在登记与派发之间又推了提交（2026-12-17 实证：登记 35 秒后 head 前进，整轮连败 3 次）：
     // 这条事件审的是旧提交，派下去也会被「审后有新提交」拒合。跳过它、继续处理同一轮里的其他事件，
     // 让审阅链巡检补投的新提交事件照常分档；全部事件都过期时不再判失败，由巡检的下一次 head 变动重投。
@@ -42,6 +46,7 @@ export async function routePrEvents({ events, project, rules, readRules = async 
     count++;
   }
   const stale = [...new Set(superseded)];
-  if (!count && !stale.length) throw new Error('没有可分档的 PR 事件');
-  return { dispatched: count, stale };
+  const merged = [...new Set(closed)];
+  if (!count && !stale.length && !merged.length) throw new Error('没有可分档的 PR 事件');
+  return { dispatched: count, stale, closed: merged };
 }
