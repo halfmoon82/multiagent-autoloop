@@ -104,7 +104,7 @@ export function buildDagView(detail) {
     nodes: nodes.filter(node => node.wave === wave.wave),
   }));
   return {
-    key: `dag:${detail?.run?.runId || ''}`, kind: 'dag', id: detail?.run?.runId || '', runId: detail?.run?.runId || '', project: detail?.run?.project || '',
+    key: `dag:${detail?.run?.runId || ''}`, kind: 'dag', id: detail?.run?.runId || '', runId: detail?.run?.runId || '', planId: detail?.run?.planId || detail?.run?.runId || '', project: detail?.run?.project || '',
     title: projectName(detail?.run?.project || ''), subtitle: `${detail?.run?.planId || detail?.run?.runId || ''} · ${nodes.length} 个节点 · 第 ${sum.currentWave}/${sum.totalWaves} 波${detail?.run?.createdAt ? ` · 创建于 ${formatDateTime(detail.run.createdAt)}` : ''}`,
     percent: donutModel(nodesRaw).percent, segmentNote: '颜色 = 波次 · 深浅 = 完成度',
     nodes, groups, usageText: `本次运行 · ${formatUsage(sum.usage)}`,
@@ -539,4 +539,82 @@ export function renderProgressDetail(view, opts = {}) {
   }
 
   layout.append(wavesPanel, side); root.append(heading, metrics, usage, layout); return root;
+}
+
+// 鸿蒙 Pura X Max 双屏在途多活跃 DAG 舞台：顶部粘性切换胶囊（data-harmony-dag-capsule）+
+// 单主舞台完整 RING_BULGE 扇区膨出 SVG 圆环 + 紧邻节点详情 + 底部已归档任务环折叠（零横滑手势冲突）。
+export function renderHarmonyDagStage(activeViews = [], archivedItems = [], {
+  selectedRunId = '',
+  archiveOpen = false,
+  compact = false,
+  onSelectRun = null,
+  onToggleArchive = null,
+} = {}) {
+  const wrap = el('div', `harmony-dag-workbench${compact ? ' is-compact' : ''}`);
+  if (activeViews.length) {
+    const current = activeViews.find(item => item.id === selectedRunId) || activeViews[0];
+    const bar = el('div', 'harmony-dag-capsules');
+    bar.setAttribute('role', 'tablist');
+    bar.setAttribute('aria-label', '在途项目任务');
+    for (const view of activeViews) {
+      const hasBlocked = (view.nodes || []).some(node => node.status?.kind === 'blocked');
+      const hasReview = (view.nodes || []).some(node => node.status?.kind === 'review');
+      const prefix = hasBlocked ? '!' : hasReview ? '◐' : '●';
+      const done = view.extra?.sum?.doneCount ?? (view.nodes || []).filter(node => node.status?.kind === 'done').length;
+      const total = view.extra?.sum?.nodeCount ?? (view.nodes || []).length;
+      const cap = el('button', `harmony-dag-capsule${view.id === current.id ? ' active' : ''}`, `${prefix} ${view.planId || view.title || view.id} (${done}/${total})`);
+      cap.type = 'button';
+      cap.setAttribute('role', 'tab');
+      cap.setAttribute('aria-selected', view.id === current.id ? 'true' : 'false');
+      cap.dataset.harmonyDagCapsule = view.id;
+      cap.addEventListener('click', () => onSelectRun?.(view.id));
+      bar.append(cap);
+    }
+    const stage = el('section', 'panel harmony-dag-main-stage');
+    stage.dataset.harmonyActiveRun = current.id;
+    const head = el('div', 'harmony-dag-stage-head');
+    const titleText = current.planId && current.title && current.planId !== current.title
+      ? `${current.title} · ${current.planId}`
+      : (current.title || current.planId || current.id);
+    const sum = current.extra?.sum;
+    const waveLabel = sum ? `第 ${sum.currentWave}/${sum.totalWaves} 波 · ${current.percent}%` : `${current.percent}%`;
+    head.append(el('strong', 'harmony-dag-stage-title', titleText), badge(waveLabel, 'good'));
+    const visual = progressOverview(current, { runId: current.id });
+    stage.append(head, bar, visual);
+    wrap.append(stage);
+  } else {
+    const emptyPanel = el('section', 'panel harmony-dag-main-stage');
+    emptyPanel.append(el('div', 'empty', '当前没有在途项目任务。'));
+    wrap.append(emptyPanel);
+  }
+  if (!compact) {
+    const archPanel = el('section', 'panel harmony-dag-archive');
+    const toggle = el('button', 'harmony-dag-archive-toggle');
+    toggle.type = 'button';
+    toggle.dataset.harmonyDagArchiveToggle = '1';
+    toggle.setAttribute('aria-expanded', archiveOpen ? 'true' : 'false');
+    toggle.append(
+      el('span', '', `已归档的任务环 ${archivedItems.length}`),
+      el('span', 'harmony-dag-archive-arrow', archiveOpen ? '⌄' : '▸'),
+    );
+    toggle.addEventListener('click', () => onToggleArchive?.());
+    const list = el('div', 'harmony-dag-archive-list');
+    list.dataset.harmonyDagArchiveList = '1';
+    list.hidden = !archiveOpen;
+    if (!archivedItems.length) {
+      list.append(el('div', 'empty', '暂无已归档的任务环。'));
+    } else {
+      for (const item of archivedItems) {
+        const row = el('div', 'harmony-dag-archive-row');
+        row.append(
+          el('strong', '', `${item.projectTitle} · ${item.planTitle}`),
+          badge(item.statusLabel, item.statusKind || ''),
+        );
+        list.append(row);
+      }
+    }
+    archPanel.append(toggle, list);
+    wrap.append(archPanel);
+  }
+  return wrap;
 }
