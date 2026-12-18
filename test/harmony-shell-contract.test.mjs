@@ -14,6 +14,7 @@ import {
 } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { stripTypeScriptTypes } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { desktopDevicePath } from '../desktop/src/device-view.mjs';
@@ -1131,4 +1132,113 @@ test('ArkTS 严格编译子集守门：所有 .ets 与合成 pages/Index.ets 零
       `应当拦截违规语法: ${label}`,
     );
   }
+});
+
+test('shell.css 必须有全局 [hidden] 兜底，否则带 display 的弹层/徽标会盖掉 hidden 属性（真机：启动后设备与偏好面板永远盖住页面）', () => {
+  const css = readRepoText('harmony/entry/src/main/resources/rawfile/shell.css');
+  assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important/, '缺少 [hidden]{display:none !important}');
+  const html = readRepoText('harmony/entry/src/main/resources/rawfile/shell.html');
+  const hiddenIds = [...html.matchAll(/<(?:aside|section|div|button|span)\b[^>]*\bid="([^"]+)"[^>]*\bhidden\b/g)].map(m => m[1]);
+  assert.ok(hiddenIds.includes('downloads-popup') && hiddenIds.includes('device-prefs-panel'), '两个弹层默认应带 hidden');
+});
+
+test('shell.mjs：原生桥晚于脚本注入（ArkWeb 真机时序）时仍会挂载事件，超时则给出可见错误而不是静默死页', async () => {
+  const src = readRepoText('harmony/entry/src/main/resources/rawfile/shell.mjs');
+  assert.match(src, /mountWhenBridgeReady\(\);\s*$/, '入口必须是等桥就绪再挂载，而不是脚本加载瞬间只检查一次');
+  assert.doesNotMatch(src, /\n\s*mountHarmonyShellDom\(\);\s*$/, '不得在模块顶层直接同步挂载（桥此时还没注入）');
+
+  const listeners = [];
+  const statusEl = { textContent: '' };
+  const makeEl = id => ({ id, hidden: false, textContent: '', dataset: {}, classList: { add() {}, remove() {}, toggle() {} }, addEventListener: (t) => listeners.push(`${id}:${t}`), setAttribute() {}, appendChild() {}, replaceChildren() {}, append() {}, querySelector: () => null, querySelectorAll: () => [], value: '' });
+  const els = new Map();
+  const timers = [];
+  const fakeDoc = { getElementById: id => (id === 'bind-status' ? statusEl : (els.get(id) || els.set(id, makeEl(id)).get(id))), documentElement: { dataset: {} }, createElement: () => makeEl('x'), querySelector: () => null, querySelectorAll: () => [] };
+  const fakeWin = { innerWidth: 1264, addEventListener() {}, setTimeout: (fn) => { timers.push(fn); return timers.length; } };
+  const prev = { document: globalThis.document, window: globalThis.window, setTimeout: globalThis.setTimeout };
+  globalThis.document = fakeDoc;
+  globalThis.window = fakeWin;
+  globalThis.setTimeout = fn => { timers.push(fn); return timers.length; };
+  try {
+    // 桥还没注入：加载脚本不得抛错，也不得提前挂载
+    await import(`../harmony/entry/src/main/resources/rawfile/shell.mjs?bridge-late=${Date.now()}`);
+    assert.equal(listeners.length, 0, '桥未就绪时不应挂载事件');
+    assert.ok(timers.length >= 1, '应当排队等待桥就绪');
+    // 桥晚到：再次轮询时必须挂上按钮事件
+    fakeWin.nomotoHarmonyShell = new Proxy({}, { get: () => () => null });
+    timers.shift()();
+    assert.ok(listeners.some(l => l.startsWith('btn-wifi-bind:click')), '桥就绪后「6 位码一键绑定」必须有 click 处理');
+  } finally {
+    globalThis.document = prev.document;
+    globalThis.window = prev.window;
+    globalThis.setTimeout = prev.setTimeout;
+  }
+});
+
+test('暂存工程：shell.html 必须引用普通脚本 shell.js（ArkWeb 的 resource:// 页面拒绝加载 module 脚本，真机上整页按钮因此全部失效）', async () => {
+  const buildMod = await import('../scripts/build-harmony.mjs');
+  const stageDir = path.join(repoRoot, `.harmony-stage-classic-${process.pid}`);
+  try {
+    buildMod.stageHarmonyWorkspace({ repoRoot, stageDir });
+    const raw = path.join(stageDir, 'entry/src/main/resources/rawfile');
+    const html = readFileSync(path.join(raw, 'shell.html'), 'utf8');
+    assert.doesNotMatch(html, /type="module"/, '暂存页面不得再引用 module 脚本');
+    assert.match(html, /<script src="\.\/shell\.js" defer><\/script>/);
+    const js = readFileSync(path.join(raw, 'shell.js'), 'utf8');
+    assert.doesNotMatch(js, /^\s*(?:export|import)\s/m, '普通脚本里不能有 import/export');
+    // 作为普通脚本解析通过（module 才允许的语法会在这里报错）
+    new vm.Script(js, { filename: 'shell.js' });
+    // 仓库内的源文件保持 ESM，单测与浏览器预览继续按模块加载
+    assert.match(readRepoText('harmony/entry/src/main/resources/rawfile/shell.html'), /type="module" src="\.\/shell\.mjs"/);
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
+  }
+});
+
+test('品牌图标：鸿蒙应用图标必须是 NoMoTo 真 logo（icon.svg 内嵌 PNG），控制台顶栏 /mobile/icon.svg 必须随包带上', async () => {
+  const buildMod = await import('../scripts/build-harmony.mjs');
+  const brand = buildMod.loadBrandIconPng(repoRoot);
+  assert.equal(brand.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.ok(brand.length > 2000, '真 logo 远大于 16x16 纯色占位图');
+  const placeholder = buildMod.buildDeterministicAppIconPng();
+  assert.notDeepEqual(brand, placeholder);
+  const stageDir = path.join(repoRoot, `.harmony-stage-icon-${process.pid}`);
+  try {
+    buildMod.stageHarmonyWorkspace({ repoRoot, stageDir });
+    assert.deepEqual(readFileSync(path.join(stageDir, 'AppScope/resources/base/media/app_icon.png')), brand, 'AppScope 图标应为真 logo');
+    assert.deepEqual(readFileSync(path.join(stageDir, 'entry/src/main/resources/base/media/app_icon.png')), brand, '入口模块图标应为真 logo');
+    assert.equal(existsSync(path.join(stageDir, 'entry/src/main/resources/rawfile/console/mobile/icon.svg')), true, '控制台顶栏 logo（/mobile/icon.svg）必须随包');
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
+  }
+});
+
+test('shell.mjs：原生状态变化要能反映到壳页面（定期比对状态签名后重绘），否则界面停在过期状态', () => {
+  const src = readRepoText('harmony/entry/src/main/resources/rawfile/shell.mjs');
+  assert.match(src, /window\.setInterval\(syncShellState,\s*\d+\)/, '缺少壳状态同步定时器');
+  assert.match(src, /JSON\.stringify\(ctrl\.getShellState\(\)\)/, '应按状态签名比对，变化才重绘');
+});
+
+test('版本号：暂存工程的 app.json5 与客户端更新检查默认版本必须跟随 package.json（真机曾 2.4.0 自报 2.3.1）', async () => {
+  const buildMod = await import('../scripts/build-harmony.mjs');
+  const pkg = JSON.parse(readRepoText('package.json'));
+  const [maj, min, pat] = pkg.version.split('.').map(Number);
+  const stageDir = path.join(repoRoot, `.harmony-stage-version-${process.pid}`);
+  try {
+    buildMod.stageHarmonyWorkspace({ repoRoot, stageDir });
+    const app = readFileSync(path.join(stageDir, 'AppScope/app.json5'), 'utf8');
+    assert.match(app, new RegExp(`"versionName":\\s*"${pkg.version.replaceAll('.', '\\.')}"`));
+    assert.match(app, new RegExp(`"versionCode":\\s*${maj * 10000 + min * 100 + pat}\\b`));
+    const ets = readFileSync(path.join(stageDir, 'entry/src/main/ets/NativeCapabilities.ets'), 'utf8');
+    assert.ok(ets.includes(`export const HARMONY_APP_VERSION = '${pkg.version}';`), '更新检查默认版本应等于 package.json 版本');
+    assert.doesNotMatch(ets, /currentVersion \?\? '2\.3\.1'/, '不得再写死版本字面量');
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
+  }
+});
+
+test('生物识别门禁：认证类型必须带锁屏密码兜底（真机：仅面容+指纹被系统拒绝 only face+finger not support，门禁永远打不开）', () => {
+  const src = readRepoText('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  assert.match(src, /authType:\s*\[userAuth\.UserAuthType\.FACE,\s*userAuth\.UserAuthType\.FINGERPRINT,\s*userAuth\.UserAuthType\.PIN\]/, '原生认证参数必须含 PIN');
+  assert.match(src, /authType:\s*\[faceType,\s*fingerType,\s*pinType\]/, '注入式认证参数必须含 PIN');
+  assert.doesNotMatch(src, /authType:\s*\[(?:userAuth\.UserAuthType\.FACE,\s*userAuth\.UserAuthType\.FINGERPRINT|faceType,\s*fingerType)\]/, '不得再用仅面容+指纹的组合');
 });
