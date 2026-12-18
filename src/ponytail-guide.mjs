@@ -12,7 +12,7 @@ export const PONYTAIL_DEV_PROMPT = [
   '6. 已知上限权衡：采用带上限的简化实现时留一行注释 `shortcut: <已知上限>, <何时升级>`。',
   '7. 风险尾注：正文末尾用 1–2 行客观陈述交代跳过/未核验项与必须告知的风险（不用「接下来我会…」类承诺句式），且必须置于乔哈里标记（`<!-- johari:v1 ... -->`）与 `agent-autoloop` 回执代码块之前。',
   '8. 容量边界：任务量超出当前档位单轮容量时，报 failed 并在 tests 写明「超出单轮容量，建议升档或拆批」——这是工程分档问题，由调度侧升档/拆批处理，不得包装成「改开设计会话」等决策卡发给主人。',
-  '9. 后台无人确认：临时文件与命令重定向只写本工作区内 .tmp/，不写 /tmp 或项目外路径；不执行 git reset --hard、git clean、rm -rf（这些要主人确认，后台会被整轮拒绝），换基线先 git commit 再 git rebase，临时存改动用 git stash。',
+  '9. 后台无人确认：临时文件与命令重定向只写本工作区内 .tmp/，不写 /tmp 或项目外路径；git reset --hard 需主人确认，后台等于整轮作废，不要用；清理自己生成的临时产物只在本工作区内做；DAG 槽位里的提交尚未推送，换基线可先 git commit 再 git rebase，临时存改动用 git stash。',
 ].join('\n');
 
 export const PONYTAIL_DESIGN_PROMPT = [

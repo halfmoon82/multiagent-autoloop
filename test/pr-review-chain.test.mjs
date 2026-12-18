@@ -380,7 +380,8 @@ test('生成规则与路由契约：生成的事件类型 == 路由解析出的�
   assert.match(review.prompt, /禁止.*(?:timers|later)/i, '审阅提示词必须明令禁止自设定时复查');
   assert.match(rework.prompt, /禁止.*(?:timers|later)/i, '返工提示词必须明令禁止自设定时复查');
   assert.match(rework.prompt, /不要写 \/tmp/, '返工提示词要求临时文件与重定向写在项目内：后台 worker 写 /tmp 会被权限门整轮拒掉');
-  assert.match(rework.prompt, /不要执行 git reset --hard/, '返工提示词禁止 reset --hard 等破坏性命令：后台无人确认，权限门会整轮拒绝');
+  assert.match(rework.prompt, /git reset --hard 需主人确认/, '返工提示词说明 reset --hard 要主人确认、后台等于整轮作废');
+  assert.match(rework.prompt, /已推送的分支用 git fetch origin && git merge/, '返工提示词对已推送分支要求 merge 而不是 rebase：rebase 后普通 push 会被拒');
   assert.equal(prNumberFromSubject('liuxue-pr-12'), 12);
   assert.equal(prNumberFromSubject('pr-7'), 7);
   assert.equal(prNumberFromSubject('dag-x'), null);
