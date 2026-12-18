@@ -98,8 +98,17 @@ export interface OpenConsoleWantRoute {
   kind: 'open';
   consoleId: string;
   consoleOrigin: string;
-  route: string;
+  route: string | NotificationWantRoute;
   tag: string;
+}
+
+export interface NotificationWantRoute {
+  page?: string;
+  cardId?: string;
+  runId?: string;
+  nodeId?: string;
+  sessionId?: string;
+  permissionId?: string;
 }
 
 export interface BindConsoleWantRoute {
@@ -255,6 +264,28 @@ function readWantParamString(params: Record<string, Object> | undefined, key: st
   return String(val);
 }
 
+function readNotificationWantRoute(params: Record<string, Object> | undefined): string | NotificationWantRoute {
+  if (!params) return '#overview';
+  if (typeof params.route === 'string') return params.route;
+  const source = params.route && typeof params.route === 'object' ? params.route as Record<string, Object> : params;
+  const route: NotificationWantRoute = {};
+  const keys: string[] = ['page', 'cardId', 'runId', 'nodeId', 'sessionId', 'permissionId'];
+  const fields: Record<string, string> = {};
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    const value = source[key] ?? params[key];
+    if (typeof value === 'string' || typeof value === 'number') fields[key] = String(value);
+  }
+  if (Object.keys(fields).length === 0) return '#overview';
+  route.page = fields.page || (fields.cardId ? 'todos' : (fields.sessionId || fields.permissionId ? 'sessions' : 'node-delivery'));
+  if (fields.cardId) route.cardId = fields.cardId;
+  if (fields.runId) route.runId = fields.runId;
+  if (fields.nodeId) route.nodeId = fields.nodeId;
+  if (fields.sessionId) route.sessionId = fields.sessionId;
+  if (fields.permissionId) route.permissionId = fields.permissionId;
+  return route;
+}
+
 export function parseOpenWant(want: OpenWantInput | null | undefined): ParsedWantRoute {
   if (!want || typeof want !== 'object') return null;
   if (want.action === 'autoloop.intent.OPEN') {
@@ -263,7 +294,7 @@ export function parseOpenWant(want: OpenWantInput | null | undefined): ParsedWan
       kind: 'open',
       consoleId: readWantParamString(rawParams, 'consoleId', ''),
       consoleOrigin: readWantParamString(rawParams, 'consoleOrigin', ''),
-      route: readWantParamString(rawParams, 'route', '#overview'),
+      route: readNotificationWantRoute(rawParams),
       tag: readWantParamString(rawParams, 'tag', ''),
     };
     return openRoute;
@@ -324,6 +355,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
   let tabPoolRef: ConsoleTabPool | null = null;
 
   const tunnelOpts: HarmonyTunnelClientOptions = {
+    getDeviceInstallId: (): Promise<string> => nativeBridge.getDeviceInstallId(),
     fetchImpl: options?.fetchImpl,
     pairExchangeImpl: options?.pairExchangeImpl,
     onRouteChange: (ev: RouteChangeEvent): void => {
@@ -396,10 +428,14 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
             respHeaders[k] = v;
           });
         }
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        const contentType = respHeaders['content-type'] ?? '';
+        const isText = !contentType || /^(?:text\/|application\/(?:json|javascript)|image\/svg\+xml)/i.test(contentType);
         const fwdRes: ForwardApiResponse = {
           status: res.status,
           headers: respHeaders,
-          body: await res.text(),
+          body: isText ? decodeHarmonyUtf8(bytes) : '',
+          bodyBytes: bytes,
         };
         return fwdRes;
       },
@@ -596,6 +632,11 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       shellOverlayExpanded = false;
       await persistConsoleCatalog();
       emitStateChange();
+      try {
+        await nativeBridge.registerPushToken(mainFrame, paired.consoleId);
+      } catch {
+        // PushKit availability does not block a successful Wi-Fi pairing.
+      }
       const out: ShellWifiPairResult = {
         ok: true,
         consoleId: paired.consoleId,
@@ -693,10 +734,14 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       shellOverlayExpanded = false;
       const openInput: OpenTabInput = { consoleId: route.consoleId, origin: route.consoleOrigin };
       const tab = tabPool.openOrActivateTab(openInput);
-      const patch: TabSnapshotPatch = { route: route.route };
+      const hashRoute = typeof route.route === 'string' ? route.route : '#overview';
+      const patch: TabSnapshotPatch = { route: hashRoute };
       tabPool.updateTabSnapshot(route.consoleId, patch);
       emitStateChange();
-      if (route.route.startsWith('#')) {
+      if (typeof route.route === 'object') {
+        const payload = JSON.stringify(route.route);
+        executeControllerJs(tab.controller, `window.__nomotoPendingNotificationRoute={route:${payload}};window.dispatchEvent(new CustomEvent('nomoto:notification-click',{detail:{route:${payload}}}));`);
+      } else if (route.route.startsWith('#')) {
         executeControllerJs(tab.controller, `location.hash=${JSON.stringify(route.route)};`);
       }
     }

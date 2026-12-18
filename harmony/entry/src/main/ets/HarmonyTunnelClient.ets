@@ -287,27 +287,32 @@ export interface HarmonyHttpResponse {
   ok: boolean;
   headers?: HarmonyHeadersForEachLike;
   text: () => Promise<string>;
+  arrayBuffer: () => Promise<ArrayBuffer>;
 }
 
 export class HarmonyHttpResponseImpl implements HarmonyHttpResponse {
   status: number;
   ok: boolean;
   headers: HarmonyHeadersMap;
-  private bodyText: string;
+  private bodyBytes: Uint8Array;
 
-  constructor(bodyText: string, status: number, rawHeaders?: Record<string, string>) {
-    this.bodyText = bodyText;
+  constructor(body: string | Uint8Array, status: number, rawHeaders?: Record<string, string>) {
+    this.bodyBytes = typeof body === 'string' ? encodeHarmonyUtf8(body) : body;
     this.status = status;
     this.ok = status >= 200 && status < 300;
     this.headers = new HarmonyHeadersMap(rawHeaders);
   }
 
   async text(): Promise<string> {
-    return this.bodyText;
+    return decodeHarmonyUtf8(this.bodyBytes);
+  }
+
+  async arrayBuffer(): Promise<ArrayBuffer> {
+    return this.bodyBytes.buffer.slice(this.bodyBytes.byteOffset, this.bodyBytes.byteOffset + this.bodyBytes.byteLength) as ArrayBuffer;
   }
 
   async json(): Promise<Object> {
-    return JSON.parse(this.bodyText) as Object;
+    return JSON.parse(await this.text()) as Object;
   }
 }
 
@@ -336,6 +341,7 @@ export interface NetworkKitHttpRequestOptions {
   extraData?: string | ArrayBuffer;
   connectTimeout?: number;
   readTimeout?: number;
+  expectDataType?: number;
 }
 
 export interface NetworkKitHttpResponse {
@@ -521,6 +527,7 @@ interface MobileBindRequestBody {
   token: string;
   name: string;
   platform: string;
+  deviceInstallId: string;
 }
 
 interface MobileBindResponsePayload {
@@ -605,6 +612,7 @@ export interface PairExchangeRequest {
   pairCode: string;
   deviceName: string;
   platform: string;
+  deviceInstallId: string;
 }
 
 export interface PairExchangeResult {
@@ -633,6 +641,7 @@ export interface RevokePeerResult {
 }
 
 export interface HarmonyTunnelClientOptions {
+  getDeviceInstallId?: () => Promise<string>;
   fetchImpl?: HarmonyFetchFn;
   httpApi?: NetworkKitHttpApi;
   socketApi?: NetworkKitSocketApi;
@@ -747,6 +756,7 @@ async function exchangeWifiPairViaInjectedCrypto(
   tcpPort: number,
   pairCode: string,
   deviceName: string,
+  deviceInstallId: string,
 ): Promise<WifiPairExchangedPayload> {
   if (
     typeof cf.createAsyKeyGenerator !== 'function' ||
@@ -816,7 +826,7 @@ async function exchangeWifiPairViaInjectedCrypto(
   const plainObj: WifiPairClientPlainPayload = {
     name: deviceName,
     platform: HARMONY_CLIENT_PLATFORM,
-    deviceInstallId: null,
+    deviceInstallId: deviceInstallId,
   };
   const plainBlob: CryptoDataBlob = { data: encodeHarmonyUtf8(JSON.stringify(plainObj)) };
   const sealed = (await encCipher.doFinal(plainBlob)).data;
@@ -1077,11 +1087,12 @@ function createNetworkKitFetchAdapter(httpApi: NetworkKitHttpApi | undefined, de
           extraData: toExtraData(init?.body),
           connectTimeout: reqTimeout,
           readTimeout: Math.max(reqTimeout, 15000),
+          expectDataType: 2,
         };
         const res = await client.request(url, reqOpts);
         const textBody = typeof res.result === 'string'
           ? res.result
-          : (res.result instanceof ArrayBuffer ? decodeHarmonyUtf8(new Uint8Array(res.result)) : '');
+          : (res.result instanceof ArrayBuffer ? new Uint8Array(res.result) : '');
         return new HarmonyHttpResponseImpl(textBody, Number(res.responseCode) || 502, res.header);
       } finally {
         try { client.destroy(); } catch { /* ignore */ }
@@ -1107,11 +1118,12 @@ function createNetworkKitFetchAdapter(httpApi: NetworkKitHttpApi | undefined, de
         extraData: toExtraData(init?.body),
         connectTimeout: reqTimeout,
         readTimeout: Math.max(reqTimeout, 15000),
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
       };
       const nativeRes = await nativeClient.request(url, nativeOpts);
       const textBody = typeof nativeRes.result === 'string'
         ? nativeRes.result
-        : (nativeRes.result instanceof ArrayBuffer ? decodeHarmonyUtf8(new Uint8Array(nativeRes.result)) : '');
+        : (nativeRes.result instanceof ArrayBuffer ? new Uint8Array(nativeRes.result) : '');
       const headerMap = nativeRes.header ? (nativeRes.header as Record<string, string>) : undefined;
       return new HarmonyHttpResponseImpl(textBody, Number(nativeRes.responseCode) || 502, headerMap);
     } finally {
@@ -1171,6 +1183,13 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
 
   const peers = new Map<string, HarmonyPeerRecord>();
   const activeStreams = new Map<string, Set<() => void>>();
+
+  async function getDeviceInstallId(): Promise<string> {
+    if (!options?.getDeviceInstallId) throw new Error('INSTALL_ID_STORE_UNAVAILABLE');
+    const id = await options.getDeviceInstallId();
+    if (!/^[A-Za-z0-9._:-]{3,128}$/.test(id)) throw new Error('INVALID_INSTALL_ID');
+    return id;
+  }
 
   function setRouteState(consoleId: string, next: PeerRouteState): void {
     const peer = peers.get(consoleId);
@@ -1335,6 +1354,7 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
       token: parsed.token,
       name: safeDeviceName,
       platform: HARMONY_CLIENT_PLATFORM,
+      deviceInstallId: await getDeviceInstallId(),
     };
 
     if (parsed.kind === 'app-vpn' && parsed.vpnRoute && parsed.peerId) {
@@ -1343,6 +1363,7 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
         accept: 'application/json',
         'content-type': 'application/json',
         'x-console-request': '1',
+        'x-device-install-id': bindPayload.deviceInstallId,
       };
       if (parsed.hostPubKeyFp) headers['x-vpn-peer-fp'] = parsed.hostPubKeyFp;
       const reqInit: HarmonyFetchInit = {
@@ -1385,6 +1406,7 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
       accept: 'application/json',
       'content-type': 'application/json',
       'x-console-request': '1',
+      'x-device-install-id': bindPayload.deviceInstallId,
     };
     const directInit: HarmonyFetchInit = {
       method: 'POST',
@@ -1439,6 +1461,7 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
         pairCode: cleanPin,
         deviceName: String(input.deviceName || 'HUAWEI Pura X Max'),
         platform: HARMONY_CLIENT_PLATFORM,
+        deviceInstallId: await getDeviceInstallId(),
       };
       const exchanged = await options.pairExchangeImpl(pairReq);
       const cid = String(exchanged.consoleId || consoleIdFromPeerOrOrigin(exchanged.peerId ?? '', exchanged.lanOrigin ?? ''));
@@ -1462,13 +1485,13 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
       throw new Error('WIFI_PAIR_TRANSPORT_UNAVAILABLE: CryptoArchitectureKit X25519/HKDF/AES-GCM 不可用');
     }
     const cf: CryptoFrameworkLike = options?.cryptoApi ?? buildNativeCryptoAdapter();
-    const exchanged = await exchangeWifiPairViaInjectedCrypto(cf, fetchFn, host, tcpPort, cleanPin, safeName);
+    const exchanged = await exchangeWifiPairViaInjectedCrypto(cf, fetchFn, host, tcpPort, cleanPin, safeName, await getDeviceInstallId());
 
     const deviceToken = String(exchanged.deviceToken ?? '').trim();
     if (!deviceToken) throw new Error('WIFI_PAIR_MISSING_TOKEN');
     const peerId = typeof exchanged.peerId === 'string' ? exchanged.peerId.trim() : '';
     const lanOrigin = typeof exchanged.lanOrigin === 'string' ? exchanged.lanOrigin : `http://${host}:${tcpPort}`;
-    const cid = consoleIdFromPeerOrOrigin(peerId, lanOrigin);
+    const cid = String(exchanged.consoleId || consoleIdFromPeerOrOrigin(peerId, lanOrigin));
     const meta: RegisterPeerInput = {
       consoleId: cid,
       peerId: peerId,
@@ -1504,6 +1527,7 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
     const authHeaders: Record<string, string> = {
       'x-device-token': peer.deviceToken,
       'x-console-request': '1',
+      'x-device-install-id': await getDeviceInstallId(),
     };
     const headers = copyStringRecord(init?.headers, authHeaders);
 
