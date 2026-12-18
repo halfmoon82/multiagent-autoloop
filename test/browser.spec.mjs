@@ -5,6 +5,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
 import { createConsoleServer } from '../src/server.mjs';
+import { createDeviceStore } from '../src/device-auth.mjs';
+import { exchangeWifiPairCode } from '../src/wifi-pair.mjs';
 import { encodeQr } from '../public/qr.mjs';
 import { decodeQrMatrix } from './qr-helpers.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
@@ -186,7 +188,8 @@ const hub = await fakeHub((req, res) => {
 });
 // 台账改读本地中台库：用同一份夹具轮次注入读取器（含历史页与首页在跑轮次）。
 const usageRuns = async (after, limit) => [...(snapshot.runs || []), ...historyRuns].filter(run => Number(run.id) > after).sort((a, b) => Number(a.id) - Number(b.id)).slice(0, limit);
-const consoleServer = createConsoleServer({ hubUrl: hub.url, ownerKey: 'not-returned', sourceKey: 'source-key', rulesFile, cliPath, root, projectRoots: [root], usageRuns }, schedulingSessions);
+const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+const consoleServer = createConsoleServer({ hubUrl: hub.url, ownerKey: 'not-returned', sourceKey: 'source-key', rulesFile, cliPath, root, projectRoots: [root], usageRuns, deviceAuth, wifiPair: { allowLoopback: true, bindHost: '127.0.0.1', udpPort: 0 }, appVpn: { lanBindHost: '127.0.0.1' } }, schedulingSessions);
 const url = await listen(consoleServer);
 let context;
 try {
@@ -1046,29 +1049,18 @@ try {
   await page.getByRole('heading', { name: '设备授权管理' }).waitFor();
   await page.locator('#device-list .empty').waitFor();
   assert.equal(await page.locator('#device-list .empty').isVisible(), true, 'device list starts empty');
-  await page.getByRole('button', { name: '生成一次性二维码' }).click();
-  const grid = page.locator('#device-qr .qr-grid');
-  await grid.waitFor();
-  const qrSize = Number(await grid.getAttribute('data-size'));
-  const qrFlags = await grid.locator('span').evaluateAll(flags => flags.map(flag => flag.classList.contains('on')));
-  assert.equal(qrFlags.length, qrSize * qrSize, 'QR DOM matrix is complete');
-  const decoded = decodeQrMatrix(Array.from({ length: qrSize }, (_, y) => qrFlags.slice(y * qrSize, (y + 1) * qrSize)));
-  const bindTarget = new URL(decoded);
-  assert.equal(bindTarget.origin, url);
-  assert.equal(bindTarget.pathname, '/mobile/');
-  assert.equal(bindTarget.search, '');
-  assert.match(bindTarget.hash, /^#bind=[0-9a-f]{64}$/);
-  const qrToken = bindTarget.hash.slice('#bind='.length);
+  await page.locator('#device-vpn-toggle').click();
+  await page.locator('#device-pair-create').click();
+  const codeEl = page.locator('#device-pair-code');
+  await codeEl.waitFor();
+  const qrToken = await codeEl.getAttribute('data-pair-code');
+  assert.match(qrToken, /^\d{6}$/);
+  assert.equal(await page.locator('#device-qr .qr-grid').count(), 0);
   assert.equal(await page.locator('#device-bind-submit').count(), 0, 'web must not expose a button that consumes the one-time code');
 
   // 模拟设备端扫码：用一次性码向服务端换取设备凭证，凭证由设备自己持有。
-  const bindResponse = await fetch(`${url}/api/devices/bind`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-console-request': '1' },
-    body: JSON.stringify({ token: qrToken, name: 'Browser Test Phone', platform: 'Android' }),
-  });
-  assert.equal(bindResponse.status, 201, 'device-side bind succeeds');
-  const bound = await bindResponse.json();
+  const status = await (await fetch(`${url}/api/devices`)).json();
+  const bound = await exchangeWifiPairCode({ host: '127.0.0.1', tcpPort: status.vpn.wifiPair.tcpPort, pairCode: qrToken, name: 'Browser Test Phone', platform: 'Android' });
   assert.match(bound.deviceToken, /^[0-9a-f]{64}$/, 'device holds its own credential returned to the device');
 
   await page.locator('#device-refresh').click();
@@ -1146,11 +1138,7 @@ try {
   console.log('PASS browser: header manual refresh busy state, toast time, admin reload, failure fallback reload without loop');
 
   // ===== 移动端 App 壳（wave-2）：绑定 → 生物识别门禁 → 安全连接 → 断线重连 → 授权失效重绑 =====
-  const qrResponse = await fetch(`${url}/api/devices/bindings`, {
-    method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: '{}',
-  });
-  assert.equal(qrResponse.status, 201);
-  const qr = await qrResponse.json();
+  const qr = deviceAuth.createBinding('admin', { origin: url });
   assert.equal(qr.qrPayload, `${url}/mobile/#bind=${qr.token}`);
 
   // 模拟 App 原生桥：生物识别结果可切换；设备凭证只放在安全存储桥里，不落 localStorage / DOM / 日志。
@@ -1236,9 +1224,7 @@ try {
   // 安全存储不可用（Keystore 失效等）：原生桥广播错误事件，绑定页必须给出可读的重新绑定指引，
   // 而不是停在一个毫无提示的绑定页（2026-11-24 真机：覆盖安装后 Keystore 失效，用户无从知晓原因）。
   // 重新走一次真实绑定拿到已授权凭证，再验证「重新绑定 / 退出」的二次确认与错误事件指引。
-  const qr2 = await (await fetch(`${url}/api/devices/bindings`, {
-    method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: '{}',
-  })).json();
+  const qr2 = deviceAuth.createBinding('admin', { origin: url });
   await page.reload();
   await page.locator('#lock-screen').waitFor({ state: 'visible' });
   await page.locator('#bind-payload').fill(qr2.qrPayload);
@@ -1270,11 +1256,7 @@ try {
   console.log('PASS browser: mobile shell bind, biometric gate, secure connection, reconnect, revoke rebind');
 
   // ===== 扫码绑定（qr-scan-bind）：假相机流喂真实 QR 帧 → 自带 vendor 解码 → 自动填入并提交绑定 =====
-  const scanBinding = await fetch(`${url}/api/devices/bindings`, {
-    method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: '{}',
-  });
-  assert.equal(scanBinding.status, 201);
-  const scanQr = await scanBinding.json();
+  const scanQr = deviceAuth.createBinding('admin', { origin: url });
   assert.equal(scanQr.qrPayload, `${url}/mobile/#bind=${scanQr.token}`);
   const scanMatrix = encodeQr(scanQr.qrPayload);
 
@@ -1363,7 +1345,7 @@ try {
   page.on('request', request => { if (request.url().includes('/api/mobile/bind')) bindRequests.push(request.url()); });
 
   // 1) 识别成功但网络绑定失败：相机已关、取景框收起、失败原因在视口内，没有任何成功信号，且只提交一次。
-  const failQr = await (await fetch(`${url}/api/devices/bindings`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: '{}' })).json();
+  const failQr = deviceAuth.createBinding('admin', { origin: url });
   await freshScanPage('qr', failQr.qrPayload);
   await page.route('**/api/mobile/bind', route => route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }));
   bindRequests.length = 0;
@@ -1419,7 +1401,7 @@ try {
   assert.equal(errors.length, errorsBefore, '离开页面事件不得产生页面错误');
 
   // 5) 失败之后重新扫码可成功绑定（无残留状态），同时把页面恢复为后续回归期望的「已绑定待解锁」状态。
-  const retryQr = await (await fetch(`${url}/api/devices/bindings`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: '{}' })).json();
+  const retryQr = deviceAuth.createBinding('admin', { origin: url });
   await freshScanPage('qr', retryQr.qrPayload);
   bindRequests.length = 0;
   await page.locator('#scan-bind').click();
