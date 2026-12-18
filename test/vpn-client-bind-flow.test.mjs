@@ -145,6 +145,22 @@ test('端到端：同 Wi-Fi 6 位码绑定（切中转无缝续连且 consoleId 
   });
   assert.equal(unavailableRemote.status, 503, '中转未启用时不能回退到旧域名二维码');
 
+  const lanOnly = await fetch(`${consoleUrl}/api/devices/vpn`, {
+    method: 'POST', headers: adminWriteHeaders, body: JSON.stringify({ enabled: true }),
+  });
+  assert.equal(lanOnly.status, 200);
+  const noRelay = await fetch(`${consoleUrl}/api/devices/bindings`, {
+    method: 'POST', headers: adminWriteHeaders, body: JSON.stringify({ mode: 'remote' }),
+  });
+  assert.equal(noRelay.status, 503, '没有中转时远端二维码不能回退旧域名');
+  const lanBinding = await fetch(`${consoleUrl}/api/devices/bindings`, {
+    method: 'POST', headers: adminWriteHeaders, body: JSON.stringify({ mode: 'wifi' }),
+  });
+  const lanBody = await lanBinding.json();
+  assert.equal(lanBinding.status, 201);
+  assert.match(lanBody.pairCode, /^\d{6}$/);
+  assert.equal(lanBody.wifiPair.active, true);
+
   // 1) 管理后台开启官方免域名应用级 VPN 通道
   const enableRes = await fetch(`${consoleUrl}/api/devices/vpn`, {
     method: 'POST',
