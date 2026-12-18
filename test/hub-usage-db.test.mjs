@@ -43,3 +43,16 @@ test('库文件缺失或不可读时抛可识别错误，不静默当成「没�
     await assert.rejects(read(0, 10), error => error.code === 'USAGE_DB_UNREADABLE');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('byIds 按编号回读（含在跑轮次），idBefore 给出首次补账起点', async () => {
+  // byIds 曾因写在 return 之后是不可达代码，从未挂到读取器上；结算用它核实在途轮次是否已结束。
+  const dir = mkdtempSync(path.join(tmpdir(), 'hub-usage-ids-'));
+  try {
+    makeDb(dir);
+    const read = createUsageRunsReader(dir);
+    assert.deepEqual((await read.byIds([3, 2, 99])).map(run => run.id).sort(), [2, 3]);
+    assert.deepEqual(await read.byIds([]), []);
+    assert.equal(await read.idBefore('2026-12-17T00:02:00Z'), 1, '第一条不早于该时刻的是 #2，起点是它减一');
+    assert.equal(await read.idBefore('2027-01-01T00:00:00Z'), 3, '没有更新的轮次时取当前最大编号，不重放历史');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

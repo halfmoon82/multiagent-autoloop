@@ -144,3 +144,17 @@ test('GET /api/project-usage 在 Hub 失败时返回 502', async () => {
     assert.equal(response.status, 502);
   } finally { await close(server); await close(hub.server); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('结算补账只读本地库：中台只收到 /v1/state 首页请求，从不翻历史页', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'project-usage-'));
+  const hub = await fakeHub((req, res) => json(res, { lines: [], runs: [
+    { id: 9, rule: 'demo 开发', state: 'done', finishedAt: new Date().toISOString(), usage: { input: 10, output: 5 } },
+  ], nextBefore: 9 }));
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'k', host: '127.0.0.1', rulesFile: rulesFileFor(dir), root: dir,
+    usageRuns: async () => [] });
+  const url = await listen(server);
+  try {
+    assert.equal((await fetch(`${url}/api/project-usage`)).status, 200);
+    assert.equal(hub.requests.some(request => request.url.includes('before=')), false, '今日结算不得再翻 /v1/state?before= 历史页');
+  } finally { await close(server); await close(hub.server); rmSync(dir, { recursive: true, force: true }); }
+});

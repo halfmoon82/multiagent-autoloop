@@ -62,7 +62,7 @@ export function createUsageRunsReader(root, { filename = 'hub.db' } = {}) {
     if (!db) throw openError;
     return db;
   };
-  return async (afterId, limit) => {
+  const read = async (afterId, limit) => {
     const handle = open();
     let runs;
     try {
@@ -104,6 +104,27 @@ export function createUsageRunsReader(root, { filename = 'hub.db' } = {}) {
     const placeholders = list.map(() => '?').join(',');
     const rows = handle.prepare(`SELECT data FROM projections WHERE collection = 'runs' AND json_extract(data,'$.id') IN (${placeholders})`).all(...list);
     return rows.map(row => toRun(JSON.parse(row.data)));
+  };
+  // 首次补账起点：轮次编号随创建时间单调增长，按编号二分找到「创建时间不早于 sinceIso」之前的最后一个编号。
+  // 只走编号索引（每次探测一次索引定位，约 17 次），不扫全表 —— 同步读库会卡住单线程控制台。
+  read.idBefore = async sinceIso => {
+    const handle = open();
+    const since = String(sinceIso);
+    const probe = id => {
+      const row = handle.prepare(RUNS_SQL).get(...RUN_STATES, id, 1);
+      return row ? JSON.parse(row.data) : null;
+    };
+    const newest = handle.prepare(RUNS_SQL.replace('ASC', 'DESC')).get(...RUN_STATES, 0, 1);
+    let lo = 0;
+    let hi = newest ? Number(JSON.parse(newest.data).id) : 0;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const run = probe(mid);
+      if (!run) { hi = mid; continue; }
+      if (String(run.created_at) < since) lo = Number(run.id);
+      else hi = mid;
+    }
+    return lo;
   };
   return read;
 }
