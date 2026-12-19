@@ -430,3 +430,21 @@ test('网页浏览器：空会话输入框聚焦时，2s 后台轮询不得替�
   assert.equal(sameNode.focused, true, '轮询后输入框焦点丢失');
   assert.deepEqual(errors, []);
 });
+
+test('网页浏览器：阅读会话历史（未在底部）时，后台刷新输出不得把聊天区滚回顶部', { skip: browserSkip }, async t => {
+  const longMessages = Array.from({ length: 20 }, (_, i) => ({ role: i % 2 ? 'agent' : 'user', text: `第 ${i + 1} 条历史消息\n`.repeat(4), at: '2026-12-03T00:00:01Z' }));
+  const record = webRecord({ messages: longMessages });
+  const { page, errors } = await openWebSession(t, record);
+  await page.locator('form[data-action="session-message"][data-id="w1"] textarea').click(); // 聚焦使卡片进入钉住局部更新分支
+  const pos = await page.evaluate(() => {
+    const log = document.querySelector('.session-card[data-session="w1"] .chat-log');
+    log.scrollTop = 60; // 停在历史中间，不在底部
+    return log.scrollTop;
+  });
+  assert.ok(pos > 0, '聊天区应可滚动');
+  record.messages = [...record.messages, { role: 'agent', text: '新输出的一段内容', at: '2026-12-03T00:01:00Z' }];
+  await page.waitForTimeout(2600);
+  const after = await page.evaluate(() => document.querySelector('.session-card[data-session="w1"] .chat-log').scrollTop);
+  assert.ok(after > 0, `阅读历史时后台刷新把聊天区滚回了顶部（scrollTop=${after}）`);
+  assert.deepEqual(errors, []);
+});

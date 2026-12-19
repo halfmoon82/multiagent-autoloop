@@ -799,9 +799,12 @@ function renderSessionsChrome(sessions) {
       const sel = document.getSelection?.();
       const selectingLog = Boolean(sel && !sel.isCollapsed && sel.anchorNode && liveLog?.contains(sel.anchorNode));
       if (liveLog && freshLog && !selectingLog && liveLog.innerHTML !== freshLog.innerHTML) {
-        const atBottom = !liveLog.offsetHeight || liveLog.scrollHeight - liveLog.scrollTop - liveLog.clientHeight < 40;
+        const hasBox = Boolean(liveLog.offsetHeight);
+        const prevTop = liveLog.scrollTop;
+        const atBottom = !hasBox || liveLog.scrollHeight - prevTop - liveLog.clientHeight < 40;
         liveLog.replaceChildren(...freshLog.childNodes);
-        if (atBottom && liveLog.offsetHeight) liveLog.scrollTop = liveLog.scrollHeight;
+        // 阅读历史（不在底部）时恢复滚动锚点，防止局部替换子节点后被浏览器/ArkWeb 重排回顶部
+        if (hasBox) liveLog.scrollTop = atBottom ? liveLog.scrollHeight : Math.min(prevTop, Math.max(liveLog.scrollHeight - liveLog.clientHeight, 0));
       }
     }
     syncComposerStatusLine(selected);
