@@ -266,6 +266,30 @@ async function makeConsole(label) {
   };
 }
 
+test('冷启动实时回退：错开的网页与移动端状态读取共用一次限时直读，不叠加 /v1/state', { timeout: 8000 }, async t => {
+  const run = { id: 12, state: 'claimed', rule: 'live' };
+  const card = { id: 8, lane: 'scheduling:local-s', state: 'open' };
+  const hub = await fakeHub((_req, res) => json(res, { seq: 12, runs: [run], cards: [card] }));
+  const finish = Promise.withResolvers();
+  const deviceAuth = createDeviceStore();
+  const { deviceToken } = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'staggered state', platform: 'macOS' });
+  const server = createConsoleServer({
+    hubUrl: hub.url, ownerKey: 'server-secret', host: '127.0.0.1', hubSnapshot: false, deviceAuth,
+    usageProjector: { project: async () => finish.promise },
+  }, { list: () => [{ id: 'local-s', project: '/workspace/acme-project' }] });
+  const url = await listen(server);
+  t.after(async () => { finish.resolve({ frontRuns: [run], todayRuns: [] }); await close(server); await close(hub.server); });
+  const first = fetch(`${url}/api/state`, { signal: AbortSignal.timeout(5000) });
+  // 错开 50ms：首个请求完成 1.8s 限时直读后，第二个请求才越过 2s 投影预算。
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const second = fetch(`${url}/api/mobile/api/state`, { headers: { 'x-device-token': deviceToken }, signal: AbortSignal.timeout(5000) });
+  for (const response of await Promise.all([first, second])) {
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).seq, 12);
+  }
+  assert.equal(hub.requests.length, 2, '全量读取与限时直读各一次，不因两个入口计时错开重复打中台');
+});
+
 test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离、设置页移除、不可达地址不入列表', { skip: browserSkip }, async t => {
   const a = await makeConsole('a');
   const b = await makeConsole('b');
