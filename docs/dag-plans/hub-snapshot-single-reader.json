@@ -1,0 +1,135 @@
+{
+  "plan_id": "hub-snapshot-single-reader",
+  "title": "中台快照：单一后台读取者，前端与内部模块只读快照，会话与决策改读本地库保持实时（#1209）",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-19",
+  "decisionRef": "调度会话 2026-12-19 主人确认放行（Implement the approved plan）；跨平台 opt-chain 因会话绑定目录为 arcwork/code（CosyVoice）导致冻结快照非目标仓库而未完成核验，纯工程边界已静默修正，不重复触发同目标挑战",
+  "documents": {
+    "prd": "docs/2026-12-19-hub-snapshot-prd.md",
+    "spec": "docs/2026-12-19-hub-snapshot-spec.md",
+    "issues": "docs/2026-12-19-hub-snapshot-issues.md"
+  },
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "epic_issue": 1209,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1209",
+  "nodes": [
+    {
+      "id": "snapshot-core",
+      "title": "30 秒单一快照读取者、预计算总览接口、本地库只读查询与守卫测试（#1210）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "已确认 PRD 与 Spec（docs/2026-12-19-hub-snapshot-prd.md、docs/2026-12-19-hub-snapshot-spec.md）；前置 PR #1202 合并入 main。",
+        "output": "新增 src/hub-snapshot.mjs：每 30 秒唯一读取 GET /v1/state，单请求在途不叠加，失败保留旧快照并指数退避，内存 + 原子写磁盘快照，启动先载磁盘快照；提供 readSnapshot()、readSnapshotFile()、onTick()、meta() 与写后 refreshSoon()（间隔 ≥5 秒）。hub.mjs 记录读取计数并在写后通知刷新；hub-usage-db.mjs 新增 readCards 与 readRunsByIds 只读查询；server.mjs 的 /api/state 返回预计算 payload（etag/304 + x-nomoto-state-stale），卡片用本地库实时覆盖（失败退回快照并标 stale），新增 /api/hub-snapshot/meta；usage-settlement.mjs 移入每轮计算；新增快照测试与守卫测试。",
+        "error_behavior": "中台读失败保留上一份成功快照并带 stale 头，不出空白、不把旧数据当新数据；本地库不可读显式抛错，不静默返回空；纯后端改动，不触碰 public/、mobile/ 与真实调度规则，不重启服务。",
+        "acceptance_example": "10 个并发前端请求 × 60 秒中台桩只收到 2 次 /v1/state；连续失败返回旧快照带 stale 头；读慢不叠加；写后只多 1 次刷新；本地库不可读显式失败；守卫测试在旧代码上为红。",
+        "files": [
+          "src/hub-snapshot.mjs",
+          "src/hub.mjs",
+          "src/hub-usage-db.mjs",
+          "src/server.mjs",
+          "src/usage-settlement.mjs",
+          "test/hub-snapshot.test.mjs",
+          "test/hub-state-readers-guard.test.mjs"
+        ]
+      },
+      "issue": 1210,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1210"
+    },
+    {
+      "id": "realtime-local",
+      "title": "写前核对、决策卡、历史翻页与会话状态改读本地库保持实时（#1212）",
+      "depends_on": [
+        "snapshot-core"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "snapshot-core 已提供 readCards 与 readRunsByIds 只读查询及守卫测试。",
+        "output": "mobile-write.mjs、server.mjs 中卡片 answer/resolve 写前核对与 settleDelegations 改读本地库；server.mjs 的 hubStatePage（DAG 详情、归档翻页）改读 readRunsByIds，不再翻 ?before= 历史页；hub-scheduling-session.mjs 的上一轮执行者与排队原因改按轮次号读本地库，单条事件对账继续走 /v1/events/<id>。",
+        "error_behavior": "实时性不比现状慢；本地库读取失败显式报错，不当作无卡片或无在跑任务；不改写操作规则与 service-restart 重启前检查；不触碰 UI 文件。",
+        "acceptance_example": "归档、DAG 详情与写前核对不再触发 /v1/state 或 ?before= 翻页；决策卡、会话与写操作速度不降；守卫测试保持绿。",
+        "files": [
+          "src/mobile-write.mjs",
+          "src/server.mjs",
+          "src/hub-scheduling-session.mjs",
+          "test/mobile-write-api.test.mjs",
+          "test/mobile-console-hub.test.mjs",
+          "test/hub-scheduling-session.test.mjs"
+        ]
+      },
+      "issue": 1212,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1212"
+    },
+    {
+      "id": "background-consumers",
+      "title": "通知、收口、DAG 巡检与独立脚本改读快照，守卫白名单收紧至 3 个文件（#1211）",
+      "depends_on": [
+        "snapshot-core",
+        "realtime-local"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-3",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "snapshot-core 快照接口与 realtime-local 本地库迁移已合入。",
+        "output": "notifier.mjs 轮次与规则读快照、新决策卡读本地库 readCards；card-closeout、chain-closeout、dag-stall 读快照；dag-runtime.mjs 卡片读本地库、可达证据改为快照新鲜（ageMs < 90s）、终态报告历史翻页改读 readRunsByIds；opt-chain-sweep、sched-action、mcp/hub-tools、scripts/pr-review-sweep、scripts/opt-chain-sweep 进程内读内存快照、独立进程读 readSnapshotFile（>5 分钟允许降级直读 1 次并写日志）；将守卫白名单收紧为 src/hub.mjs、src/hub-snapshot.mjs、src/service-restart.mjs。",
+        "error_behavior": "独立脚本在磁盘快照缺失或超期时按约定降级并写日志，不静默返回空；通知、巡检最多晚 30 秒；不触碰 UI 与真实规则。",
+        "acceptance_example": "全部消费方不再直接读 /v1/state 或翻历史页；守卫测试白名单严格等于 3 个文件；相关单测全绿。",
+        "files": [
+          "src/notifier.mjs",
+          "src/card-closeout.mjs",
+          "src/chain-closeout.mjs",
+          "src/dag-stall.mjs",
+          "src/dag-runtime.mjs",
+          "src/opt-chain-sweep.mjs",
+          "src/sched-action.mjs",
+          "src/mcp/hub-tools.mjs",
+          "scripts/pr-review-sweep.mjs",
+          "scripts/opt-chain-sweep.mjs",
+          "test/notifier.test.mjs",
+          "test/card-routing-notifier.test.mjs",
+          "test/decided-card-closeout.test.mjs",
+          "test/chain-closeout.test.mjs",
+          "test/dag-stall.test.mjs",
+          "test/dag-runtime.test.mjs",
+          "test/pr-review-sweep.test.mjs",
+          "test/hub-state-readers-guard.test.mjs"
+        ]
+      },
+      "issue": 1211,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1211"
+    },
+    {
+      "id": "integration-review",
+      "title": "只读整合审阅：核验读取计数、实时性、重启恢复与守卫白名单（#1213）",
+      "depends_on": [
+        "snapshot-core",
+        "realtime-local",
+        "background-consumers"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "三个业务节点全部合入 main。",
+        "output": "只读复审：守卫白名单仅剩 hub.mjs、hub-snapshot.mjs、service-restart.mjs；任意 10 分钟 /v1/state（含 ?before=）≤ 20 + 同期写操作数且与前端数无关；归档/详情/终态报告不翻历史页；决策卡与会话未变慢；故障时旧快照 + stale、重启加载磁盘快照不空白；实跑全部验收测试。",
+        "error_behavior": "发现 P0–P2 按审阅规则阻断并在原链返工；不修改代码、不部署、不重启线上服务。",
+        "acceptance_example": "Spec §4 全部 node --test 命令通过，P0–P2 为 0。",
+        "files": []
+      },
+      "issue": 1213,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1213"
+    }
+  ]
+}
