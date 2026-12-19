@@ -1543,6 +1543,7 @@ async function handleApi(config, req, res, url) {
     if (!config.hubSnapshot) {
       return jsonResponse(res, 200, { enabled: false, fetchedAt: null, ageMs: null, lastError: null, stateReads10m: 0, source: 'disabled' });
     }
+    void config.hubSnapshot.start();
     return jsonResponse(res, 200, { enabled: true, ...config.hubSnapshot.meta() });
   }
   if (req.method === 'GET' && url.pathname === '/api/state') {
@@ -3053,7 +3054,6 @@ export function createConsoleServer(config, schedulingSessions) {
   server.keepAliveTimeout = SERVER_KEEP_ALIVE_TIMEOUT_MS;
   server.headersTimeout = SERVER_HEADERS_TIMEOUT_MS;
   server.on('listening', () => {
-    hubSnapshot?.start();
     const address = server.address();
     if (address && typeof address === 'object') {
       config.port = address.port;

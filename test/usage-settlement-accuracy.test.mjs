@@ -1,4 +1,5 @@
 import test from 'node:test';
+
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -20,6 +21,8 @@ import { archiveUsageText } from '../public/archive-view.mjs';
 import { buildOverview } from '../mobile/src/core/pages.mjs';
 import { archiveUsageLabel } from '../mobile/src/core/contract.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
+
+process.env.HUB_SNAPSHOT_ENABLED = '0'; // 本文件验证 30s 快照上线前的实时读取路径；快照路径见 test/hub-snapshot.test.mjs
 
 function makePagedHub({ pageSize = 2 } = {}) {
   const store = { runs: [], failBefore: false, lines: [] };
