@@ -1,22 +1,22 @@
 {
   "plan_id": "hub-snapshot-single-reader",
-  "title": "中台快照：/v1/stream 事件推送 + 30 秒兜底单一读取者，会话与决策读本地库保持实时（#1209）",
+  "title": "中台快照：30 秒单读者 + 本地库读写分离，上游摘要插件热插拔交付（#1209）",
   "status": "confirmed",
   "confirmed_on": "2026-12-19",
-  "decisionRef": "2026-12-19 主人确认放行修订方案：采用 /v1/stream 推送失效 + /healthz 探活（保留 30 秒兜底）、本次只做中台减负（重启归因另开排查）、不改中台上游；吸收 opt-940e78816168bb5529ceeb5d 第 2 棒源码验真结论",
+  "decisionRef": "2026-12-19 三张决策卡全部 approved：hub-refresh-mode=保留每 30 秒固定读取；unauthorized-restart-scope=本次只做中台减负，重启另开排查（#1215）；hub-upstream-scope=热插拔摘要插件 + 提 PR 到 KKKKhazix/agent-autoloop",
   "documents": {
     "prd": "docs/2026-12-19-hub-snapshot-prd.md",
     "spec": "docs/2026-12-19-hub-snapshot-spec.md",
     "issues": "docs/2026-12-19-hub-snapshot-issues.md"
   },
   "optionalHighRiskActions": [],
-  "revision": 2,
+  "revision": 3,
   "epic_issue": 1209,
   "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1209",
   "nodes": [
     {
       "id": "snapshot-core",
-      "title": "事件推送 + 30 秒兜底的单一快照读取者、预计算总览、卡片契约与守卫测试（#1210）",
+      "title": "30 秒单读者快照、预计算总览、本地库卡片契约与守卫测试（#1210）",
       "depends_on": [],
       "integration_after": [],
       "parallel_group": "wave-1",
@@ -24,9 +24,9 @@
       "complexity": "heavy",
       "contract": {
         "input": "已确认 PRD 与 Spec revision 2；前置 PR #1202 合并入 main；复用 hub.mjs 现有 1s 共享缓存与写代际。",
-        "output": "新增 src/hub-snapshot.mjs：订阅 /v1/stream（Last-Event-ID 续传，变更防抖 10–15s，断开降级 30s 轮询），内存 + 原子磁盘快照（0600），readSnapshot/readSnapshotFile/onTick/meta 均返回 structuredClone；stale 阈值与冷读耗时自洽。hub.mjs 增加调用来源计数探针；hub-usage-db.mjs 新增 readCards（open）+ readRecentCards（20 条，含 rules.json tags）+ readRunsByIds；server.mjs 的 /api/state 返回预计算结果并移除 1.8s 超时绕缓存分支，新增 /api/hub-snapshot/meta；usage-settlement.mjs 移入每轮计算；提供 HUB_SNAPSHOT_ENABLED=0 回退开关；新增快照测试与剥离注释 + 运行时计数的守卫测试。",
+        "output": "复用 hub.mjs 现有 1s 共享缓存与写代际；新增 src/hub-snapshot.mjs：每 30 秒唯一读取 /v1/state，单请求在途不叠加，失败指数退避，内存 + 原子磁盘快照（0600），readSnapshot/readSnapshotFile/onTick/meta 返回 structuredClone；stale 阈值与冷读自洽。hub.mjs 增加调用来源计数探针；hub-usage-db.mjs 新增 readCards + readRecentCards（20 条，含 tags）+ readRunsByIds；server.mjs 的 /api/state 返回预计算结果并移除 1.8s 超时绕缓存分支，新增 /api/hub-snapshot/meta；usage-settlement.mjs 移入每轮计算；提供 HUB_SNAPSHOT_ENABLED=0 回退开关；新增快照测试与剥离注释 + 运行时计数的守卫测试。",
         "error_behavior": "中台读失败保留上一份成功快照并带 stale 头，不出空白、不把旧数据当新数据；本地库不可读显式抛错，不静默返回空；纯后端改动，不触碰 public/、mobile/ 与真实调度规则，不重启服务。",
-        "acceptance_example": "中台无变化时无周期全量读取，变更后防抖刷新；SSE 断开降级 30s 轮询；多前端并发不放大读取；连续失败返回旧快照带 stale；recentCards 与 tags 契约一致；快照副本不可被调用方篡改；HUB_SNAPSHOT_ENABLED=0 切回原路径；守卫测试在旧代码上为红。",
+        "acceptance_example": "10 个并发前端 × 60 秒中台桩只收到 2 次 /v1/state；热读约 0.04–1.2s；连续失败返回旧快照带 stale；recentCards 与 tags 契约一致；快照副本防篡改；HUB_SNAPSHOT_ENABLED=0 切回原路径；守卫测试在旧代码上为红。",
         "files": [
           "src/hub-snapshot.mjs",
           "src/hub.mjs",
@@ -107,12 +107,37 @@
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1211"
     },
     {
+      "id": "upstream-summary-plugin",
+      "title": "中台热插拔只读摘要插件、上游 PR 与控制台摘要适配层（#1214）",
+      "depends_on": [
+        "snapshot-core"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "snapshot-core 快照接口已就绪；上游仓库 KKKKhazix/agent-autoloop 独立 worktree / fork。",
+        "output": "向上游实现并提交热插拔只读摘要插件 PR（避免全表 GROUP BY 与逐源 COUNT 全表扫描，必要时补最小只读插件路由钩子，通过上游 format/typecheck/test:quick）；本机不改中台核心；控制台新增 docs/2026-12-19-hub-summary-plugin.md、src/hub-snapshot.mjs 摘要适配层（插件可用走摘要，否则回退 /v1/state）与 test/hub-summary-contract.test.mjs。",
+        "error_behavior": "插件未安装、上游未合并或摘要返回异常时自动回退 /v1/state，不影响快照可用性；不修改本机中台核心代码。",
+        "acceptance_example": "上游 PR 链接回填 #1214；契约测试验证字段映射与回退；本机中台核心 git diff 为空。",
+        "files": [
+          "src/hub-snapshot.mjs",
+          "test/hub-summary-contract.test.mjs",
+          "docs/2026-12-19-hub-summary-plugin.md"
+        ]
+      },
+      "issue": 1214,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1214"
+    },
+    {
       "id": "integration-review",
       "title": "只读整合审阅：核验读取计数、实时性、重启恢复与守卫白名单（#1213）",
       "depends_on": [
         "snapshot-core",
         "realtime-local",
-        "background-consumers"
+        "background-consumers",
+        "upstream-summary-plugin"
       ],
       "integration_after": [],
       "parallel_group": null,
@@ -122,13 +147,42 @@
       "read_only": true,
       "contract": {
         "input": "三个业务节点全部合入 main。",
-        "output": "只读复审：运行时 10 分钟 /v1/state 计数达标且与前端数无关；SSE 断开降级 30s 轮询正常；cards/recentCards/tags 与副本隔离无回归；归档/详情/终态报告不翻历史页；决策卡与会话未变慢；HUB_SNAPSHOT_ENABLED=0 可回退；实跑全部验收测试。",
+        "output": "只读复审：运行时 10 分钟 /v1/state 计数达标且与前端数无关；cards/recentCards/tags 与副本隔离无回归；归档/详情/终态报告不翻历史页；决策卡、会话与 /healthz 探活未变慢；HUB_SNAPSHOT_ENABLED=0 可回退；本机中台核心零改动且摘要插件缺失时回退正常；实跑全部验收测试。",
         "error_behavior": "发现 P0–P2 按审阅规则阻断并在原链返工；不修改代码、不部署、不重启线上服务。",
         "acceptance_example": "Spec §4 全部 node --test 命令通过，P0–P2 为 0。",
         "files": []
       },
       "issue": 1213,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1213"
+    }
+  ],
+  "decisions": [
+    {
+      "id": "hub-refresh-mode",
+      "question": "实测中台平均每 8 秒就有一次内部变更（含心跳与任务回报），快照刷新方式最终选哪种？",
+      "status": "approved",
+      "selected": "保留每 30 秒固定读取",
+      "chosen": "保留每 30 秒固定读取",
+      "decidedAt": "2026-12-19",
+      "decisionSource": "主人在会话中明确「就保持 30 秒固定读取不变吧」"
+    },
+    {
+      "id": "unauthorized-restart-scope",
+      "question": "过去 4 小时那两次非授权重启，要在这次一起做，还是另开任务排查？",
+      "status": "approved",
+      "selected": "本次只做中台减负，重启另开排查",
+      "chosen": "本次只做中台减负，重启另开排查",
+      "decidedAt": "2026-12-19T05:18:18.328Z",
+      "decisionSource": "主人 · App 卡片"
+    },
+    {
+      "id": "hub-upstream-scope",
+      "question": "要不要顺便改中台本身，给它加一个更轻量的状态接口？",
+      "status": "approved",
+      "selected": "作为可热插拔在中台上的插件设计，并提 PR 到上游仓库（不改本机中台核心）",
+      "chosen": "作为可热插拔在中台上的插件设计，并提 PR 到上游仓库（不改本机中台核心）",
+      "decidedAt": "2026-12-19T05:19:27.550Z",
+      "decisionSource": "主人 · App 卡片"
     }
   ]
 }
