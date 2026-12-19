@@ -51,11 +51,13 @@ import { listArchiveArtifacts, readArchiveArtifact, resolveArchiveDownload } fro
 import { listSessionArtifacts, readableArtifactError } from './artifacts.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
-import { dedupeDagNodeRuns, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
+import { computeTodayOverview, dedupeDagNodeRuns, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
+import { createHubSnapshot } from './hub-snapshot.mjs';
+import { createHubCardReaders } from './hub-usage-db.mjs';
 import { createUsageProjector } from './usage-projection-worker.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
 import { createDagService, createDagBounded, DagServiceError, withHubUsage, collectHubRuns, slimDagRing } from './dag-service.mjs';
-import { createProjectionCache, sendCachedJson } from './hub-state-cache.mjs';
+import { createProjectionCache, sendCachedJson, serializeJsonPayload } from './hub-state-cache.mjs';
 import { isTerminal } from './dag-run.mjs';
 import { attachActualModels, resolveRunModel } from './run-model.mjs';
 import { addBilling } from '../mobile/src/core/billing.mjs';
@@ -1537,7 +1539,51 @@ function recentConsoleState(cache) {
 }
 
 async function handleApi(config, req, res, url) {
+  if (req.method === 'GET' && url.pathname === '/api/hub-snapshot/meta') {
+    if (!config.hubSnapshot) {
+      return jsonResponse(res, 200, { enabled: false, fetchedAt: null, ageMs: null, lastError: null, stateReads10m: 0, source: 'disabled' });
+    }
+    void config.hubSnapshot.start();
+    return jsonResponse(res, 200, { enabled: true, ...config.hubSnapshot.meta() });
+  }
   if (req.method === 'GET' && url.pathname === '/api/state') {
+    if (config.hubSnapshot && process.env.HUB_STATE_CACHE_MS !== '0') {
+      // 快照就绪前给每轮预计算最多 2s；超时或已有旧快照直接返回，不再发 1.8s 绕缓存直读。
+      let snapshotTimer;
+      try {
+        await Promise.race([
+          config.hubSnapshot.start(),
+          new Promise(resolve => { snapshotTimer = setTimeout(resolve, STATE_PROJECTION_WAIT_MS, null); }),
+        ]);
+      } finally { clearTimeout(snapshotTimer); }
+      const snap = await config.hubSnapshot.readSnapshot();
+      if (!snap.state) throw new Error(snap.error || '中台状态快照尚未就绪');
+      const precomputed = config.hubSnapshotPrecomputed?.();
+      let value = precomputed && precomputed.seq === snap.state.seq && precomputed.fetchedAt === snap.fetchedAt
+        ? { ...precomputed.value }
+        : { ...snap.state, spending: summarizeTodaySpending(snap.state, [], { incomplete: true }) };
+      let localCardsFailed = false;
+      if (config.hubCardReaders) {
+        try {
+          const [openCards, recentCards] = await Promise.all([config.hubCardReaders.readCards(), config.hubCardReaders.readRecentCards(20)]);
+          const cards = await enrichStateCards(config, openCards);
+          value = { ...value, cards, recentCards };
+        } catch (error) {
+          localCardsFailed = true;
+          console.error(`[hub-snapshot] 本地卡片读取失败，退回快照卡片：${error.message}`);
+          if (Array.isArray(value.cards)) value = { ...value, cards: await enrichStateCards(config, value.cards) };
+        }
+      } else if (Array.isArray(value.cards)) {
+        value = { ...value, cards: await enrichStateCards(config, value.cards) };
+      }
+      // 全局 stale 头会让前端冻结整份快照；仅在中台快照本身过期时下发，本地卡片降级单独标 cardsStale。
+      if (localCardsFailed) value = { ...value, cardsStale: true };
+      const payload = config.pollProjectionCache.set('state', serializeJsonPayload(value));
+      return sendCachedJson(req, res, payload, {
+        ...securityHeaders(),
+        ...(snap.stale ? { 'x-nomoto-state-stale': '1' } : {}),
+      });
+    }
     const cache = config.pollProjectionCache;
     const refresh = cache.getOrCompute('state', async () => {
       const noModelAgents = cachedNoModelAgents(config);
@@ -2914,11 +2960,28 @@ export function createConsoleServer(config, schedulingSessions) {
   const dagEnrichCache = config.dagEnrichCache || createDagEnrichCache({ ttlMs: config.dagEnrichCacheMs ?? DAG_ENRICH_CACHE_MS, now: config.dagEnrichNow });
   const dagHubRunCache = config.dagHubRunCache || createDagHubRunCache({ now: config.dagEnrichNow });
   const pollProjectionCache = config.pollProjectionCache || createProjectionCache({ maxEntries: config.pollCacheMaxEntries ?? 128, now: config.dagEnrichNow });
+  const hubSnapshotEnabled = config.hubSnapshot !== false && process.env.HUB_SNAPSHOT_ENABLED !== '0';
+  const hubSnapshot = !hubSnapshotEnabled ? null : (config.hubSnapshot || createHubSnapshot({ config, intervalMs: config.hubSnapshotIntervalMs }));
+  const hubCardReaders = config.hubCardReaders || (config.root ? createHubCardReaders(config.root, { rulesFile: config.rulesFile }) : null);
+  let hubSnapshotPrecomputed = null;
+  hubSnapshot?.onTick(async view => {
+    if (!view?.state) return;
+    const overview = await computeTodayOverview({ config, state: view.state, noModelAgents: cachedNoModelAgents(config) });
+    hubSnapshotPrecomputed = {
+      seq: view.state.seq,
+      fetchedAt: view.fetchedAt,
+      value: {
+        ...view.state,
+        ...(overview.spending ? { spending: overview.spending } : {}),
+        runs: overview.frontRuns,
+      },
+    };
+  });
   const configRef = { current: null };
   wrapSpokenSourceAudit(schedulingSessions, configRef);
   const usageProjector = config.usageProjector || (config.root ? createUsageProjector(config.root) : null);
   const archiveUsageProjector = config.archiveUsageProjector || (config.root ? createUsageProjector(config.root) : null);
-  const baseConfig = { ...config, sessionPlugins, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache, usageProjector, archiveUsageProjector };
+  const baseConfig = { ...config, sessionPlugins, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache, usageProjector, archiveUsageProjector, hubSnapshot, hubCardReaders, hubSnapshotPrecomputed: () => hubSnapshotPrecomputed };
   const cardRouting = config.cardRouting === false ? null : (config.cardRouting || getCardRouting(baseConfig));
   const vpnController = createConsoleVpnController(configRef);
   config = { ...baseConfig, cardRouting, _vpnController: vpnController };
@@ -3032,6 +3095,7 @@ export function createConsoleServer(config, schedulingSessions) {
     return rawServerClose(callback);
   };
   server.on('close', () => {
+    hubSnapshot?.stop();
     vpnController.dispose();
     schedulingSessions.dispose?.();
     sessionPlugins?.dispose?.();

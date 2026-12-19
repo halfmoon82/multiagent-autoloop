@@ -102,10 +102,11 @@ const browserSkip = (() => {
 })();
 
 async function openApp(t, { block } = {}) {
-  const { url, store } = await setup(t);
-  const qr = store.createBinding();
+  // t.after 按注册顺序执行：先注册 browser.close，再注册 setup 的 close(server)，避免服务先关时移动页持续重连把 server.close 挂住。
   const browser = await chromium.launch({ headless: true });
   t.after(() => browser.close());
+  const { url, store } = await setup(t);
+  const qr = store.createBinding();
   const page = await (await browser.newContext()).newPage();
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
@@ -159,9 +160,9 @@ test('浏览器：延迟页加载失败不影响首屏与其他页', { skip: bro
 });
 
 test('浏览器：二次打开命中 HTTP 缓存，不重拉 hash 资产', { skip: browserSkip }, async t => {
-  const { url } = await setup(t);
   const browser = await chromium.launch({ headless: true });
   t.after(() => browser.close());
+  const { url } = await setup(t);
   const page = await (await browser.newContext()).newPage();
   const served = [];
   page.on('response', r => { if (/\/mobile\/.*\.(mjs|css)/.test(r.url())) served.push({ url: r.url(), cache: r.headers()['cache-control'], fromCache: r.fromServiceWorker() }); });

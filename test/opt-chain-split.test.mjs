@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import {
   buildOptStagePrompt,
   buildSourceAuditDagPlan,
@@ -879,6 +880,9 @@ function commitApprovedDesignFixture(repoDir, gitEnv) {
 
 test('P1-4: default server sweeper wires postCard -> CardNotifier & Mac desktop client emit 1 notification each, and Android notify.mjs never resets badge to 0', async t => {
   const root = fixture(t);
+  const localDb = new DatabaseSync(path.join(root, 'hub.db'));
+  localDb.exec('CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))');
+  localDb.close();
   const repo = path.join(root, 'notify-repo');
   initGitRepo(repo);
   const rulesFile = path.join(root, 'rules.json');

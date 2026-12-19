@@ -3,6 +3,7 @@
 // closed 收起、失败回滚保留原因、重复提交提示「这张卡已经回答过了」、成功刷新或手动关闭清除顶部旧报错、
 // 控制面规则下卡片项目字段解析真实业务项目（不误取安装目录），以及冻结设计基线 verifier 核验。
 import test, { after } from 'node:test';
+
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,6 +15,8 @@ import { createDeviceStore } from '../src/device-auth.mjs';
 import { loadDesignManifest } from '../src/design-baseline.mjs';
 import { validateDesignEvidence } from '../src/design-verify.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
+
+process.env.HUB_SNAPSHOT_ENABLED = '0'; // 本文件验证 30s 快照上线前的实时读取路径；快照路径见 test/hub-snapshot.test.mjs
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const makeTmp = prefix => realpathSync.native(mkdtempSync(path.join(tmpdir(), prefix)));

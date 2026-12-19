@@ -760,6 +760,17 @@ export async function settleTodayHubRuns({ config, frontState = null, now = null
   return runScan();
 }
 
+// 快照每轮预计算入口：复用已读到的中台首页 state 结算今日用量并汇总 spending，避免 /api/state 按请求重复计算。
+export async function computeTodayOverview({ config, state, now = null, timeZone = null, noModelAgents = new Set() } = {}) {
+  const settled = await settleTodayHubRuns({ config, frontState: state, now, timeZone, noModelAgents });
+  const spending = summarizeTodaySpending(state, settled.todayRuns, {
+    incomplete: settled.incomplete,
+    backfillPending: settled.backfillPending,
+    noModelAgents,
+  });
+  return { ...settled, spending };
+}
+
 export function summarizeTodaySpending(state, todayRuns = [], { incomplete = false, backfillPending = false, noModelAgents = new Set() } = {}) {
   if (incomplete) {
     return {

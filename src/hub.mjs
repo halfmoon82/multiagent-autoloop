@@ -1,3 +1,9 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HUB_MODULE_FILE = fileURLToPath(import.meta.url);
+const REPO_ROOT = path.resolve(path.dirname(HUB_MODULE_FILE), '..');
+
 function redactSecret(value, ...secrets) {
   const list = secrets.flat().filter(Boolean);
   if (!list.length) return value;
@@ -29,7 +35,33 @@ const STATE_CACHE_MAX_ENTRIES = 64;
 const stateCache = new Map();   // `${hubUrl}\0${ownerKey}\0${path}` → { generation, completedAt, promise }
 const generations = new Map();  // hubUrl → 写代际
 const generationOf = hubUrl => generations.get(hubUrl) || 0;
+const STATE_READ_PROBE_MAX = 2000;
+const stateReadProbe = [];
 export function resetHubStateCache() { stateCache.clear(); generations.clear(); }
+
+export function getHubWriteGeneration(hubUrl) { return generationOf(hubUrl); }
+
+// 记录 /v1/state 的调用来源文件（供守卫测试区分快照唯一读取者与绕过快照的直读），不记录密钥。
+function stateReadCaller(options) {
+  for (const line of new Error().stack?.split('\n').slice(2) || []) {
+    const match = line.match(/\(?([^\s()]+):(\d+):(\d+)\)?$/);
+    if (!match) continue;
+    const file = match[1].replace(/^file:\/\//, '');
+    if (file === HUB_MODULE_FILE) continue;
+    return file.startsWith(`${REPO_ROOT}${path.sep}`)
+      ? file.slice(REPO_ROOT.length + 1).split(path.sep).join('/')
+      : file;
+  }
+  return typeof options.source === 'string' && options.source.trim() ? options.source.trim() : 'unknown';
+}
+
+export function getHubStateReadProbe() {
+  return stateReadProbe.map(entry => ({ ...entry }));
+}
+
+export function resetHubStateReadProbe() {
+  stateReadProbe.length = 0;
+}
 
 function stateCacheMs(override, paged) {
   if (Number.isFinite(override) && override >= 0) return override;
@@ -76,6 +108,8 @@ const STATE_DEFAULT_TIMEOUT_MS = 90000;
 export async function hubRequest(config, path, options = {}) {
   const { method = 'GET', auth = 'owner' } = options;
   if (method === 'GET' && auth === 'owner' && (path === '/v1/state' || path.startsWith('/v1/state?'))) {
+    stateReadProbe.push({ at: Date.now(), caller: stateReadCaller(options), path });
+    if (stateReadProbe.length > STATE_READ_PROBE_MAX) stateReadProbe.splice(0, stateReadProbe.length - STATE_READ_PROBE_MAX);
     const timeout = options.timeout ?? STATE_DEFAULT_TIMEOUT_MS;
     return cachedState(config, path, { ...options, timeout });
   }
