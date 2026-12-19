@@ -240,7 +240,11 @@ test('/api/state 返回预计算结果 + 本地卡片覆盖，库故障退回快
     { id: 10, state: 'done', title: '本地已办', rule: 'V6开发', answer: 'ok' },
   ]);
   const run = { id: 1, rule: 'V6开发', agent: 'codex', state: 'done', createdAt: nowIso, claimedAt: nowIso, finishedAt: nowIso, usage: { input: 100, output: 20, cost: 0.5 } };
-  const hub = await fakeHub((req, res) => json(res, { seq: 5, runs: [run], cards: [{ id: 11, state: 'open', title: '快照旧待办', rule: 'V6开发' }], recentCards: [], lines: [], spending: {} }));
+  const lines = [{ name: 'V6开发', paused: null, totals: { running: 0, queued: 0, retrying: 0 } }];
+  const hub = await fakeHub((req, res) => {
+    if (req.url.endsWith('/pause')) { lines[0].paused = { reason: '写后立即可见' }; return json(res, { changed: true }); }
+    return json(res, { seq: 5, runs: [run], cards: [{ id: 11, state: 'open', title: '快照旧待办', rule: 'V6开发' }], recentCards: [], lines, spending: {} });
+  });
   t.after(() => close(hub.server));
   const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'owner-k', host: '127.0.0.1', root, rulesFile: path.join(root, 'rules.json'), sessionPlugins: false }, false);
   t.after(() => close(server));
@@ -273,9 +277,16 @@ test('/api/state 返回预计算结果 + 本地卡片覆盖，库故障退回快
   t.after(() => close(badServer));
   const badUrl = await listen(badServer);
   const degraded = await fetch(`${badUrl}/api/state`);
-  assert.equal(degraded.headers.get('x-nomoto-state-stale'), '1');
+  // 本地卡片降级只标 cardsStale，不占用全局 x-nomoto-state-stale（否则前端会冻结整份快照，写后 UI 不更新）。
+  assert.equal(degraded.headers.get('x-nomoto-state-stale'), null);
   const degradedBody = await degraded.json();
   assert.equal(degradedBody.cards[0].title, '快照旧待办');
+  assert.equal(degradedBody.cardsStale, true);
+  const pauseRes = await fetch(`${badUrl}/api/rules/V6开发/pause`, { method: 'POST', headers: { origin: badUrl, 'x-console-request': '1', 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(pauseRes.status, 200);
+  const afterWrite = await fetch(`${badUrl}/api/state`).then(r => r.json());
+  assert.equal(afterWrite.cardsStale, true);
+  assert.equal(afterWrite.lines[0].paused.reason, '写后立即可见', '本地卡片降级不阻断中台写后状态刷新');
   const prev = process.env.HUB_SNAPSHOT_ENABLED;
   process.env.HUB_SNAPSHOT_ENABLED = '0';
   t.after(() => { if (prev === undefined) delete process.env.HUB_SNAPSHOT_ENABLED; else process.env.HUB_SNAPSHOT_ENABLED = prev; });

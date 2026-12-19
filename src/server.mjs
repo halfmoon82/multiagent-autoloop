@@ -1576,10 +1576,12 @@ async function handleApi(config, req, res, url) {
       } else if (Array.isArray(value.cards)) {
         value = { ...value, cards: await enrichStateCards(config, value.cards) };
       }
+      // 全局 stale 头会让前端冻结整份快照；仅在中台快照本身过期时下发，本地卡片降级单独标 cardsStale。
+      if (localCardsFailed) value = { ...value, cardsStale: true };
       const payload = config.pollProjectionCache.set('state', serializeJsonPayload(value));
       return sendCachedJson(req, res, payload, {
         ...securityHeaders(),
-        ...(snap.stale || localCardsFailed ? { 'x-nomoto-state-stale': '1' } : {}),
+        ...(snap.stale ? { 'x-nomoto-state-stale': '1' } : {}),
       });
     }
     const cache = config.pollProjectionCache;
