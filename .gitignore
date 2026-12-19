@@ -29,6 +29,7 @@ state/
 *.pid
 
 # Local agent workspaces and generated deliverables
+.tmp/
 work/
 outputs/
 .worktrees/
