@@ -115,6 +115,14 @@ export function createConsoleNotifier({ config, server, ...options } = {}) {
   return notifier;
 }
 
+// hub.db 投影里 options 是 JSON 字符串，/v1/state 的 cardView 则是数组；对齐供路由质量门与退回事件读取。
+function parseLocalCardOptions(card) {
+  if (typeof card?.options !== 'string') return card;
+  let options = [];
+  try { const parsed = JSON.parse(card.options); if (Array.isArray(parsed)) options = parsed; } catch { /* 非法 JSON 按空选项 */ }
+  return { ...card, options };
+}
+
 // 单一通知事件分发：轮询「待我处理」开放卡片、「节点成功完成」回执与「会话新回复」，分别构建独立系统通知并去重。
 // 去重状态只此一份（this.notified）；角标数量由 badgeCount(open) 同步；通知失败不影响主流程。
 // 首次轮询只做种子（避免重启后对存量刷屏）；重开产生新 revision 才是新决策，已处理事项不重复提交。
@@ -138,7 +146,7 @@ export class CardNotifier {
     const cardReaders = fetchOpenCards === undefined && localCardsEnabled
       ? createHubCardReaders(config.root, { rulesFile: config.rulesFile || path.join(config.root, 'rules.json') })
       : null;
-    this.fetchOpenCards = fetchOpenCards !== undefined ? fetchOpenCards : (cardReaders ? () => cardReaders.readCards() : null);
+    this.fetchOpenCards = fetchOpenCards !== undefined ? fetchOpenCards : (cardReaders ? async () => (await cardReaders.readCards()).map(parseLocalCardOptions) : null);
     this.fetchNodeEvents = fetchNodeEvents || null;
     this.fetchSourceAudits = typeof fetchSourceAudits === 'function'
       ? fetchSourceAudits

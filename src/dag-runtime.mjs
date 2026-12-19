@@ -287,6 +287,14 @@ export async function createDagRuntime({ rootRun, config, store, request = hubRe
   return createController({ store, rootRunId: rootRun.runId, hub, rt, wip, publisher, baseRef, now, chooseApproach, blockedEvidence: createBlockedEvidence({ request, config }), cards, onVerifySettled });
 }
 
+// hub.db 投影里 options 是 JSON 字符串，/v1/state 的 cardView 则是数组；对齐供 ownerAnswer 按 choice 取选项文案。
+function parseLocalCardOptions(card) {
+  if (typeof card?.options !== 'string') return card;
+  let options = [];
+  try { const parsed = JSON.parse(card.options); if (Array.isArray(parsed)) options = parsed; } catch { /* 非法 JSON 按空选项 */ }
+  return { ...card, options };
+}
+
 // 节点关联卡片通道（#713）：open 卡 + recentCards 并集（含本地库实时已答复卡），同 id 以 open 卡为准。
 export function createDagCardChannel({ config, request = hubRequest, cardReaders = null } = {}) {
   const localReaders = cardReaders || (config?.root && process.env.HUB_SNAPSHOT_ENABLED !== '0' && config?.hubSnapshot !== false
@@ -299,8 +307,8 @@ export function createDagCardChannel({ config, request = hubRequest, cardReaders
       try {
         const [openCards, recentCards] = await Promise.all([localReaders.readCards(), localReaders.readRecentCards(20)]);
         return mergeHubCards({
-          cards: [...(state?.cards || []), ...openCards],
-          recentCards: [...recentCards, ...(state?.recentCards || [])],
+          cards: [...(state?.cards || []), ...openCards.map(parseLocalCardOptions)],
+          recentCards: [...recentCards.map(parseLocalCardOptions), ...(state?.recentCards || [])],
         });
       } catch { /* 本地库不可读时退回快照卡片，不阻断控制器 */ return mergeHubCards(state); }
     },

@@ -812,3 +812,42 @@ test('DAG 终态报告历史轮次改读本地 hub.db readRunsByIds，不再翻 
   const markdown = readFileSync(path.join(project, result.reportPath), 'utf8');
   assert.match(markdown, /已上报 \$0\.80 · 2,500 Token/, '本地库轮次用量进入终态报告');
 });
+
+test('本地库已答复卡的字符串 options 解析为数组：choice=0 时 ownerAnswer 取选项文字而非字符 [', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-cards-options-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ agents: {}, sources: {}, rules: [] }));
+  const db = new DatabaseSync(path.join(root, 'hub.db'));
+  db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+  db.close();
+  mkdirSync(path.join(root, 'state'), { recursive: true });
+  writeFileSync(path.join(root, 'state', 'hub-snapshot.json'), JSON.stringify({
+    state: { seq: 1, cards: [], recentCards: [], runs: [], lines: [] }, fetchedAt: Date.now(), generation: 1,
+  }), { mode: 0o600 });
+  const config = { root, rulesFile: path.join(root, 'rules.json'), hubUrl: 'http://127.0.0.1:9', ownerKey: 'k' };
+  const cards = createDagCardChannel({ config });
+  const s = setup([mkNode('n1')], { cards });
+  t.after(() => rmSync(s.directory, { recursive: true, force: true }));
+
+  await s.ctl.tick();
+  s.claimAll();
+  const first = s.runOf('n1');
+  const answerOptions = ['先出 1 镜 720p pilot', '直接批量生成'];
+  const dbWriter = new DatabaseSync(path.join(root, 'hub.db'));
+  dbWriter.prepare('INSERT INTO projections(collection,key,data) VALUES(?,?,?)').run('cards', '555', JSON.stringify({
+    id: 555, state: 'done', title: '视频生成方式？', text: '先小样还是直接批量',
+    choice: 0, options: JSON.stringify(answerOptions),
+    rootRunId: s.root.runId, nodeId: 'n1', generation: 1, attempt: 1, run_id: first.hub.hubRunId,
+    lane: 'dag-n1', project: '/proj', createdAt: new Date(s.clock.t).toISOString(),
+  }));
+  dbWriter.close();
+
+  s.receipt('n1', 'dev', 'waiting', { detail: { anchor: 'owner-decision', cardId: 555, dueAt: new Date(s.clock.t + 24 * 3600_000).toISOString(), reason: '等本人确认' } });
+  await s.ctl.tick();
+  await s.ctl.tick();
+
+  const saved = s.store.getRun(s.root.runId).publish.nodes.n1;
+  assert.equal(saved.lastOwnerDecision?.answerText, '先出 1 镜 720p pilot', 'hub.db 字符串 options 必须解析为数组，否则 ownerAnswer 取到字符 [');
+  assert.equal(s.runOf('n1').attempt, 2);
+});

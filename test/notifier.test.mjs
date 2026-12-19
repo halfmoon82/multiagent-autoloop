@@ -641,3 +641,49 @@ test('CardNotifier 轮次与规则读快照、新决策卡读本地 hub.db：快
   assert.equal(calls.length, 1, '本地库新出现的开放决策卡立即通知');
   assert.match(calls[0].body, /本地库刚出现的新决策卡/);
 });
+
+test('CardNotifier 读本地 hub.db 字符串 options：单选人工门禁卡仍被质量门退回且退回事件保留选项数组', async t => {
+  const { mkdtempSync, rmSync, mkdirSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { DatabaseSync } = await import('node:sqlite');
+  const path = await import('node:path');
+  const { createCardRouting } = await import('../src/card-routing.mjs');
+  const { createCardDelegateStore } = await import('../src/card-delegate.mjs');
+  const root = mkdtempSync(path.join(tmpdir(), 'notifier-options-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ agents: {}, sources: {}, rules: [] }));
+  const db = new DatabaseSync(path.join(root, 'hub.db'));
+  db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+  db.prepare('INSERT INTO projections(collection,key,data) VALUES(?,?,?)').run('cards', '9', JSON.stringify({
+    id: 9, state: 'open', title: '需要 API Key 才能继续发布', text: '请提供发布凭据',
+    options: JSON.stringify(['知道了']), project: '/w/demo', createdAt: '2026-12-20T00:00:00Z',
+  }));
+  db.close();
+  mkdirSync(path.join(root, 'state'), { recursive: true });
+  writeFileSync(path.join(root, 'state', 'hub-snapshot.json'), JSON.stringify({
+    state: { seq: 1, cards: [], runs: [], lines: [] }, fetchedAt: Date.now(), generation: 1,
+  }), { mode: 0o600 });
+
+  const posted = [];
+  const resolved = [];
+  const routing = createCardRouting({
+    delegateStore: createCardDelegateStore(),
+    postEvent: async ev => { posted.push(ev); return { event: 1 }; },
+    resolveCard: async id => { resolved.push(id); },
+  });
+  const v = routing.store.createVersion({ rules: [{ id: 'eng-bug', route: 'scheduler', tags: ['eng:bug'], confidence: 0.9 }] });
+  routing.store.recordValidation(v.version, { total: 17, humanGateFalseAuto: 0, passed: true });
+  routing.activate(v.version);
+
+  const config = { root, rulesFile: path.join(root, 'rules.json'), hubUrl: 'http://127.0.0.1:9', ownerKey: 'k' };
+  const notes = [];
+  const notifier = new CardNotifier({ config, intervalMs: 60000, routing, fetchSessions: () => [], notify: n => notes.push(n) });
+  await notifier.poll();
+
+  assert.deepEqual(resolved, [9], '本地库单选门禁卡应被质量门退回结案');
+  assert.equal(posted.length, 1);
+  const detail = JSON.parse(posted[0].detail);
+  assert.equal(detail.gateQualityRewrite, true, '人工门禁单选卡应触发质量退回重写');
+  assert.deepEqual(detail.options, ['知道了'], '退回事件 options 应为解析后的数组而非空数组');
+  assert.deepEqual(notes, [], '被质量门退回的卡不再作为待办通知主人');
+});
