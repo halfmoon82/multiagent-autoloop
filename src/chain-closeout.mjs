@@ -6,6 +6,7 @@ import { existsSync, readdirSync, readFileSync, renameSync, appendFileSync, stat
 import path from 'node:path';
 import { loadChains, chainRuleNames } from './serial-progress.mjs';
 import { hubRequest } from './hub.mjs';
+import { readHubSnapshotState } from './card-closeout.mjs';
 
 export const CLOSEOUT_GRACE_MS = 30 * 60 * 1000;
 export const CLOSEOUT_AUDIT_FILE = 'closeouts.jsonl';
@@ -129,10 +130,14 @@ export async function sweepChainCloseouts({ root, rules = [], config, now = Date
 // 无限期暂停规则的幽灵排队 run：暂停前已排上或暂停后由 timer/卡片事件补排的 run 都永远不会被领走，
 // 却一直计入「等待重试」。排队时间已过宽限（给手滑暂停留出恢复窗口）、且未被 claim/stopping 的才取消。
 export const PAUSED_RUN_GRACE_MS = 60 * 60 * 1000;
-export async function sweepPausedQueuedRuns({ root, config, now = Date.now(), graceMs = PAUSED_RUN_GRACE_MS, hub = hubRequest, log = () => {} } = {}) {
+export async function sweepPausedQueuedRuns({ root, config, now = Date.now(), graceMs = PAUSED_RUN_GRACE_MS, hub = hubRequest, fetchState, log = () => {} } = {}) {
   const result = { cancelled: [], errors: [] };
   let state;
-  try { state = await hub(config, '/v1/state'); }
+  try {
+    state = fetchState
+      ? await fetchState()
+      : await readHubSnapshotState({ ...(config || {}), root: config?.root || root }, { hub, log: line => log(line) });
+  }
   catch (error) { result.errors.push(`state 获取失败：${error.message}`); return result; }
   const paused = new Map();
   for (const p of state?.pauses || []) {

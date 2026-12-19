@@ -596,3 +596,48 @@ test('CardNotifier 防止定时轮询重入与堆积，显式并发 poll 串行�
   await pending;
   assert.equal(stopCount, 1, 'stop() 应取消在途期间排队的补轮');
 });
+
+test('CardNotifier 轮次与规则读快照、新决策卡读本地 hub.db：快照未更新时新卡也能实时通知且不直读 /v1/state', async t => {
+  const { mkdtempSync, rmSync, mkdirSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { DatabaseSync } = await import('node:sqlite');
+  const path = await import('node:path');
+  const root = mkdtempSync(path.join(tmpdir(), 'notifier-snap-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ agents: {}, sources: {}, rules: [{ name: 'V6开发', tags: ['v6'] }] }));
+  const db = new DatabaseSync(path.join(root, 'hub.db'));
+  db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+  const putCard = (handle, id, title) => handle.prepare('INSERT OR REPLACE INTO projections(collection,key,data) VALUES(?,?,?)')
+    .run('cards', String(id), JSON.stringify({ id, state: 'open', title, rule: 'V6开发', createdAt: '2026-12-20T00:00:00Z' }));
+  putCard(db, 1, '快照里的旧卡');
+  db.close();
+  mkdirSync(path.join(root, 'state'), { recursive: true });
+  writeFileSync(path.join(root, 'state', 'hub-snapshot.json'), JSON.stringify({
+    state: { seq: 1, cards: [{ id: 1, state: 'open', title: '快照里的旧卡', rule: 'V6开发' }], runs: [], lines: [] },
+    fetchedAt: Date.now(),
+    generation: 1,
+  }), { mode: 0o600 });
+
+  let stateHits = 0;
+  const hub = http.createServer((req, res) => {
+    if (req.url === '/v1/state') stateHits += 1;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ cards: [], runs: [], lines: [] }));
+  });
+  await new Promise(resolve => hub.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => hub.close(resolve)));
+  const config = { root, rulesFile: path.join(root, 'rules.json'), hubUrl: `http://127.0.0.1:${hub.address().port}`, ownerKey: 'k' };
+
+  const calls = [];
+  const notifier = new CardNotifier({ config, intervalMs: 60000, routing: null, fetchSessions: () => [], notify: item => calls.push(item) });
+  await notifier.poll(); // seed
+  assert.equal(notifier.hubFailures, 0);
+
+  const db2 = new DatabaseSync(path.join(root, 'hub.db'));
+  putCard(db2, 2, '本地库刚出现的新决策卡');
+  db2.close();
+  await notifier.poll();
+  assert.equal(stateHits, 0, '有新鲜快照与本地库时不直读 /v1/state');
+  assert.equal(calls.length, 1, '本地库新出现的开放决策卡立即通知');
+  assert.match(calls[0].body, /本地库刚出现的新决策卡/);
+});

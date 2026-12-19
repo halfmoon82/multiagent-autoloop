@@ -11,6 +11,7 @@ import { hubRequest } from './hub.mjs';
 import { createRunStore, isTerminal, ROOT_NODE, MAX_ATTEMPTS, belongsToRoot, effectiveAttempt, rootIdentity } from './dag-run.mjs';
 import { reviveNode } from './dag-controller.mjs';
 import { createBlockedEvidence, authorizationSessionId, isSchedulingSessionLive } from './dag-runtime.mjs';
+import { readHubSnapshotState } from './card-closeout.mjs';
 
 export const STALL_THRESHOLD_MS = 10 * 60 * 1000;
 export const CLAIMED_STALL_THRESHOLD_MS = 30 * 60 * 1000; // claimed 是 worker 在跑，正常长任务可能超 10 分钟，阈值放宽到 30 分钟
@@ -987,7 +988,7 @@ export async function sweepDagStalls({
 
 // 周期巡检器：同 chain-closeout 模式，显式 start 才轮询，句柄 unref，单轮不重叠。
 export function createDagStallSweeper({ config, directory = path.join(config.root, 'dag-runs'), intervalMs = 5 * 60 * 1000,
-  thresholdMs = STALL_THRESHOLD_MS, hub = hubRequest, log = console.log, setTimer = setInterval, clearTimer = clearInterval,
+  thresholdMs = STALL_THRESHOLD_MS, hub = hubRequest, fetchState, log = console.log, setTimer = setInterval, clearTimer = clearInterval,
   sent = null, workerActivity = undefined, selfHeal = true, inspectDelivery = inspectNodeDelivery, revive = null,
   blockedEvidence = null, schedulingSessions = null, isSessionLive = null, wakeHistory = null } = {}) {
   // worker 存活证据（本机中台才看得到）：默认读 <运行目录>/worker/runs/<轮次号>-*/ 的最新文件时间。
@@ -999,7 +1000,7 @@ export function createDagStallSweeper({ config, directory = path.join(config.roo
   const post = event => hub(config, '/v1/events', { method: 'POST', body: event, auth: 'source' });
   const hasHub = Boolean(config?.hubUrl);
   const readHubEvent = hasHub ? eventNo => hub(config, `/v1/events/${encodeURIComponent(eventNo)}`, { auth: 'source' }) : null;
-  const readHubState = hasHub ? () => hub(config, '/v1/state') : null;
+  const readHubState = hasHub ? (fetchState || (() => readHubSnapshotState(config, { hub, log: line => log(line) }))) : null;
   // 每条链最近一次唤醒时刻：跨轮次保留，30 分钟冷却才成立（进程重启重置，最坏是多叫一次）。
   const lastWoke = new Map();
   let timer = null; let running = false;
@@ -1501,7 +1502,7 @@ export async function sweepDagSelfHeal({
       ? createBlockedEvidence({
         config: {},
         request: async (_cfg, url) => {
-          if (url === '/v1/state') {
+          if (url === '/healthz' || url === '/v1/state') {
             if (typeof readHubState !== 'function') throw new Error('缺少 readHubState');
             return readHubState();
           }

@@ -1,6 +1,5 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
-import { hubRequest } from './hub.mjs';
 import { createNodeEventSource } from './node-events.mjs';
 import { withPush } from './push-dispatch.mjs';
 import { getCardRouting } from './card-routing.mjs';
@@ -14,6 +13,8 @@ import { createSyncState, reconcile, processedCardKeys, syncPrompt } from '../mo
 import { createNotificationLog } from './notification-log.mjs';
 import { sourceAuditTodoCards } from './opt-chain.mjs';
 import { readOptChainState } from './opt-chain-sweep.mjs';
+import { readHubSnapshotState } from './card-closeout.mjs';
+import { createHubCardReaders } from './hub-usage-db.mjs';
 
 const MAX_RECENT_EVENTS = 100;
 const HAS_KIND_BADGE_RE = /【(?:普通|设计|调度)】/;
@@ -123,7 +124,7 @@ export class CardNotifier {
   #pollPromise = null;
   #pollQueued = false;
 
-  constructor({ config, intervalMs = 15000, notify = macosNotify, fetchState, setTimer = setInterval, clearTimer = clearInterval, routing, fetchNodeEvents, fetchSessions, fetchAlerts, fetchSourceAudits, setBadge, syncState = null, onSyncPrompt = null, onEvent = null, now = Date.now, log = undefined } = {}) {
+  constructor({ config, intervalMs = 15000, notify = macosNotify, fetchState, fetchOpenCards, setTimer = setInterval, clearTimer = clearInterval, routing, fetchNodeEvents, fetchSessions, fetchAlerts, fetchSourceAudits, setBadge, syncState = null, onSyncPrompt = null, onEvent = null, now = Date.now, log = undefined } = {}) {
     // 路由装配复用本轮询周期；无数据目录（如纯通知测试）则不启用。
     this.config = config || null;
     this.now = now;
@@ -132,7 +133,12 @@ export class CardNotifier {
     this.routing = routing === undefined ? getCardRouting(config) : routing;
     this.intervalMs = intervalMs;
     this.notify = notify;
-    this.fetchState = fetchState || (() => hubRequest(config, '/v1/state'));
+    this.fetchState = fetchState || (() => readHubSnapshotState(config));
+    const localCardsEnabled = Boolean(config?.root) && process.env.HUB_SNAPSHOT_ENABLED !== '0' && config?.hubSnapshot !== false;
+    const cardReaders = fetchOpenCards === undefined && localCardsEnabled
+      ? createHubCardReaders(config.root, { rulesFile: config.rulesFile || path.join(config.root, 'rules.json') })
+      : null;
+    this.fetchOpenCards = fetchOpenCards !== undefined ? fetchOpenCards : (cardReaders ? () => cardReaders.readCards() : null);
     this.fetchNodeEvents = fetchNodeEvents || null;
     this.fetchSourceAudits = typeof fetchSourceAudits === 'function'
       ? fetchSourceAudits
@@ -331,6 +337,12 @@ export class CardNotifier {
     // 多设备同步：已被任意设备处理的卡片从本地待办/角标视图移除；失败时沿用上次一致状态。
     await this.loadSharedState();
     let hubOpen = (state?.cards || []).filter(card => card?.state === 'open');
+    if (this.fetchOpenCards) {
+      try {
+        const localOpen = await this.fetchOpenCards();
+        if (Array.isArray(localOpen)) hubOpen = localOpen.filter(card => card?.state === 'open');
+      } catch { /* 本地库不可读时沿用快照卡片，不把旧待办静默清空 */ }
+    }
     const processed = processedCardKeys(this.sharedSyncState);
     if (processed.size) hubOpen = hubOpen.filter(card => !processed.has(String(card?.id)));
     if (this.routing) {
