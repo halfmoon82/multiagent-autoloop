@@ -9,6 +9,8 @@ import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
+process.env.HUB_SNAPSHOT_ENABLED = '0'; // 本文件直接改桩验证前端页内交互；快照路径见 test/hub-snapshot.test.mjs
+
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(REPO_ROOT, 'public');
 

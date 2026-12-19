@@ -2,6 +2,7 @@
 // 依据：hub.db 的 runs 行自带 usage（tokens/费用）；按 id 水位增量查询走 projection_runs_0 索引，
 // 实测 472 行 4ms，而一次 /v1/state 查询 5–19 秒、483KB —— 后者曾把单线程中台压满。
 import { DatabaseSync } from 'node:sqlite';
+import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 // 已结束与在跑两类都要读：在跑轮次要记「节点最近一轮」，结束后再刷新用量。
@@ -105,6 +106,7 @@ export function createUsageRunsReader(root, { filename = 'hub.db' } = {}) {
     const rows = handle.prepare(`SELECT data FROM projections WHERE collection = 'runs' AND json_extract(data,'$.id') IN (${placeholders})`).all(...list);
     return rows.map(row => toRun(JSON.parse(row.data)));
   };
+  read.readRunsByIds = read.byIds;
   // 首次补账起点：轮次编号随创建时间单调增长，按编号二分找到「创建时间不早于 sinceIso」之前的最后一个编号。
   // 只走编号索引（每次探测一次索引定位，约 17 次），不扫全表 —— 同步读库会卡住单线程控制台。
   read.idBefore = async sinceIso => {
@@ -127,4 +129,66 @@ export function createUsageRunsReader(root, { filename = 'hub.db' } = {}) {
     return lo;
   };
   return read;
+}
+
+// 按 rules.json 当前规则标签补齐卡片 tags（与 /v1/state 契约一致：规则改名/删除或未写标签时为空数组）。
+function createRuleTagsLoader(rulesFile) {
+  let cached = { stamp: null, map: new Map() };
+  return () => {
+    if (!rulesFile) return cached.map;
+    let stamp = null;
+    try {
+      const stat = statSync(rulesFile);
+      stamp = `${stat.mtimeMs}:${stat.size}`;
+    } catch { return new Map(); }
+    if (stamp === cached.stamp) return cached.map;
+    const map = new Map();
+    try {
+      const raw = JSON.parse(readFileSync(rulesFile, 'utf8'));
+      for (const rule of Array.isArray(raw.rules) ? raw.rules : []) {
+        if (typeof rule?.name !== 'string' || !rule.name) continue;
+        map.set(rule.name, Array.isArray(rule.tags) ? rule.tags.filter(tag => typeof tag === 'string') : []);
+      }
+    } catch { /* 规则文件损坏不阻断卡片读取，标签退化为空 */ }
+    cached = { stamp, map };
+    return map;
+  };
+}
+
+export function createHubCardReaders(root, { filename = 'hub.db', rulesFile = path.join(root, 'rules.json') } = {}) {
+  const file = path.join(root, filename);
+  let db = null;
+  let opened = false;
+  let openError = null;
+  const loadTags = createRuleTagsLoader(rulesFile);
+  const open = () => {
+    if (opened) {
+      if (!db) throw openError;
+      return db;
+    }
+    opened = true;
+    try {
+      db = new DatabaseSync(file, { readOnly: true });
+      db.exec('PRAGMA busy_timeout = 2000');
+    } catch (error) { db = null; openError = unreadable(file, error); }
+    if (!db) throw openError;
+    return db;
+  };
+  const readCardsWhere = async (where, params) => {
+    let rows;
+    try {
+      rows = open().prepare(`SELECT data FROM projections WHERE collection = 'cards' AND ${where} ORDER BY CAST(json_extract(data,'$.id') AS INTEGER) DESC LIMIT ?`).all(...params);
+    } catch (error) {
+      throw error?.code === 'USAGE_DB_UNREADABLE' ? error : unreadable(file, error);
+    }
+    const tagsByRule = loadTags();
+    return rows.map(row => {
+      const card = JSON.parse(row.data);
+      return { ...card, tags: [...(tagsByRule.get(String(card.rule || '')) || [])] };
+    });
+  };
+  return {
+    readCards: () => readCardsWhere("json_extract(data,'$.state') = 'open'", [-1]),
+    readRecentCards: (limit = 20) => readCardsWhere("COALESCE(json_extract(data,'$.state'), 'open') <> 'open'", [Math.max(1, Math.min(200, Number(limit) || 20))]),
+  };
 }

@@ -353,6 +353,11 @@ try {
   await page.setViewportSize({ width: 1264, height: 1848 });
   await page.evaluate(() => document.querySelector('.navigation [data-view="dag"]')?.click());
   await page.waitForFunction(() => document.querySelectorAll('#view-dag [data-harmony-dag-capsule]').length >= 2);
+  // 胶囊来自 run 列表，扇区要等 DAG 详情异步到达后才渲染；只等胶囊会在详情未到时读到空环。
+  await page.waitForFunction(() => {
+    const segs = [...document.querySelectorAll('#harmony-dag-stage .ring-seg[data-ring-node]')];
+    return segs.some(s => s.classList.contains('selected')) && segs.some(s => !s.classList.contains('selected'));
+  });
 
   const dagBeforeSwitch = await page.evaluate(() => {
     const capsules = [...document.querySelectorAll('#view-dag [data-harmony-dag-capsule]')];

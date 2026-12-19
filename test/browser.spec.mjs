@@ -11,6 +11,8 @@ import { encodeQr } from '../public/qr.mjs';
 import { decodeQrMatrix } from './qr-helpers.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
+process.env.HUB_SNAPSHOT_ENABLED = '0'; // 本文件验证 2s 实时轮询与未通知桩变更的即时刷新；30s 快照路径见 test/hub-snapshot.test.mjs
+
 const root = mkdtempSync(path.join(tmpdir(), 'console-browser-data-'));
 writeFileSync(path.join(root, 'config.json'), JSON.stringify({ projectRoots: [root] }));
 const demoRepo = path.join(root, 'demo-repo'); mkdirSync(path.join(demoRepo, '.git'), { recursive: true });
