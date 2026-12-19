@@ -1226,7 +1226,13 @@ test('UI 节点前置单测失败时设计验证标记 not-run，重派提示打
 });
 
 test('控制器调用 buildLedgerInjection 合并 node.contract.files 与顶层 node.files，命中 Open Factory 台账决策', async () => {
-  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  // 只取真实台账里的两条 Open Factory 决策放进临时项目：真实台账持续增长，字节上限会把旧条目挤出注入。
+  const repoLedger = readFileSync(path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'docs', 'fix-ledger.jsonl'), 'utf8');
+  const openFactoryRows = repoLedger.split('\n').filter(line => /"id": ?"decision-open-factory-(no-hub-scope|fusion-plan-confirmed)-20261213"/.test(line));
+  assert.equal(openFactoryRows.length, 2, '真实台账须保留两条 Open Factory 决策');
+  const repoRoot = mkdtempSync(path.join(tmpdir(), 'dag-ledger-project-'));
+  mkdirSync(path.join(repoRoot, 'docs'));
+  writeFileSync(path.join(repoRoot, 'docs', 'fix-ledger.jsonl'), `${openFactoryRows.join('\n')}\n`);
   const topLevelOnlyNode = {
     id: 'top-files-node',
     depends_on: [],
@@ -1235,28 +1241,22 @@ test('控制器调用 buildLedgerInjection 合并 node.contract.files 与顶层 
     contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: [] },
   };
   const dir = mkdtempSync(path.join(tmpdir(), 'dag-ledger-top-'));
-  // 只取真实台账里这两条决策：全量台账按日期倒序有字节上限，新登记条目会把它们挤出注入窗口。
-  const project = path.join(dir, 'proj');
-  mkdirSync(path.join(project, 'docs'), { recursive: true });
-  const openFactoryLines = readFileSync(path.join(repoRoot, 'docs', 'fix-ledger.jsonl'), 'utf8').split('\n')
-    .filter(line => /"id": ?"decision-open-factory-(no-hub-scope|fusion-plan-confirmed)-20261213"/.test(line));
-  assert.equal(openFactoryLines.length, 2, '真实台账必须仍含两条 Open Factory 决策');
-  writeFileSync(path.join(project, 'docs', 'fix-ledger.jsonl'), `${openFactoryLines.join('\n')}\n`);
   try {
-    const store = createRunStore({ directory: path.join(dir, 'runs') });
+    const store = createRunStore({ directory: dir });
     const root = store.createRun({
-      project, planId: 'p-ledger', planDigest: 'd',
+      project: repoRoot, planId: 'p-ledger', planDigest: 'd',
       confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true,
       nodeId: ROOT_NODE, role: 'dev', nodes: [topLevelOnlyNode],
     });
     const hub = new FakeHub();
-    const ctl = createController({ store, rootRunId: root.runId, hub, rt: fakeRt(project), wip: fakeWip(), publisher: fakePublisher() });
+    const ctl = createController({ store, rootRunId: root.runId, hub, rt: fakeRt(repoRoot), wip: fakeWip(), publisher: fakePublisher() });
     await ctl.tick();
     const dispatchedPrompt = hub.last('top-files-node', 'dev').prompt;
     assert.match(dispatchedPrompt, /decision-open-factory-no-hub-scope-20261213/);
     assert.match(dispatchedPrompt, /decision-open-factory-fusion-plan-confirmed-20261213/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+    rmSync(repoRoot, { recursive: true, force: true });
   }
 });
 

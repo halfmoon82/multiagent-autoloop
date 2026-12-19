@@ -1642,7 +1642,7 @@ async function handleApi(config, req, res, url) {
     // Read after the budget because intervening writes invalidate the cached snapshot.
     const previous = recentConsoleState(cache);
     if (previous) return sendCachedJson(req, res, previous, { ...securityHeaders(), 'x-nomoto-state-stale': '1' });
-    const live = cache.getOrCompute('state:live', async () => {
+    const live = cache.getOrCompute('state:live', { signature: null, ttlMs: STATE_PROJECTION_WAIT_MS }, async () => {
       const state = await hubRequest(config, '/v1/state', { timeout: LIVE_HUB_STATE_TIMEOUT_MS });
       if (!Array.isArray(state?.runs) || !Array.isArray(state?.cards)) return { value: null, signature: null };
       const cards = await enrichStateCards(config, state.cards);
