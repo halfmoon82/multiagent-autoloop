@@ -26,6 +26,8 @@ import { createCrossPlatformApproachChooser, NO_CROSS_PLATFORM_ROUTE } from './d
 import { dagAgentHost, dagEventType, dagPlatformRoute, dagRoute, dagRouteTarget, dagSource, isDagHostDetoured, readDagRules } from './dag-routing.mjs';
 import { readDetours } from './detour.mjs';
 import { collectHubRuns, withHubUsage } from './dag-service.mjs';
+import { createHubCardReaders, createUsageRunsReader } from './hub-usage-db.mjs';
+import { readHubSnapshotState } from './card-closeout.mjs';
 import { readRuleOptions } from './rules.mjs';
 import { attachOfficialCostToNodeRuns } from './official-cost.mjs';
 import { resolveRunModel } from './run-model.mjs';
@@ -40,7 +42,7 @@ const msg = error => String(error?.message || error).replace(/[\r\n]+/g, ' ');
 // Hub 适配：hubRunId 即 Hub 事件号；事件 id 由 runId 决定，重复派发由 Hub 按 id 去重（幂等，不重复执行）。
 // getRun 从事件结果推导状态：没有 run=queued；有多个 run 取最新；Hub 不可达抛错（由控制器本轮记 lastError，不改状态）。
 // 授权按中台规则分治：/v1/events 的读与写用 source 密钥（中台要求事件「来源自己的密钥」），
-// /v1/runs/:id/cancel 与 /v1/state 仍走 hubRequest 的 owner 默认（cancel 用 source 会被中台以「要本人自己的密钥」拒）。
+// /v1/runs/:id/cancel 仍走 hubRequest 的 owner 默认（cancel 用 source 会被中台以「要本人自己的密钥」拒）。
 // 纯文本回执兜底：worker 有时把回执写成 "advanceId=x runId=y ..." 而非 JSON。
 // 能解析出 advanceId 即视为合法回执（evaluateAdvance 再校验字段一致性）；解析不出标记 malformed，
 // 由 evaluateAdvance 判 stale（不计失败），避免同一次审阅被非结构化输出误计失败。
@@ -211,10 +213,27 @@ export const defaultRunTests = (cwd, { timeoutMs = 20 * 60 * 1000 } = {}) => new
 
 // blocked 证据复查：从未派发（阻塞源是本地）且 Hub 可达 → 证据消失；已派发 → 以 Hub run 活性为证据，
 // 终态即证据消失自动复活，存活/探测失败保守维持。已派发后回执畸形不再永久卡死（2026-11-22 回执韧性改造）。
-export function createBlockedEvidence({ request, config }) {
+export async function probeHubLiveness(config, { request = hubRequest, fetchImpl = globalThis.fetch } = {}) {
+  // 未派发探活只确认中台进程在线：走免鉴权 GET /healthz（不带 owner 密钥），不再读全量 /v1/state。
+  if (request !== hubRequest) return request(config, '/healthz');
+  if (!config?.hubUrl) throw new Error('缺少中台地址，无法探活');
+  const base = String(config.hubUrl).replace(/\/+$/, '');
+  let response;
+  try {
+    response = await fetchImpl(`${base}/healthz`, { signal: AbortSignal.timeout(5000) });
+  } catch (error) {
+    throw new Error(`中台 /healthz 探活失败：${error.message}`);
+  }
+  if (!response.ok) throw new Error(`中台 /healthz 探活返回 ${response.status}`);
+  const body = await response.json().catch(() => null);
+  if (body && body.ok === false) throw new Error('中台 /healthz 报告未就绪');
+  return body;
+}
+
+export function createBlockedEvidence({ request = hubRequest, config }) {
   return async ({ run }) => {
     if (!run.hub?.hubRunId) {
-      await request(config, '/v1/state');
+      await probeHubLiveness(config, { request });
       return { blocked: false, detail: '从未派发，Hub 可达，自动复活' };
     }
     // 已派发：以 Hub run 活性为阻塞证据。hubRunId 存在性恒真，拿它当证据等于永久阻塞
@@ -264,12 +283,43 @@ export async function createDagRuntime({ rootRun, config, store, request = hubRe
   const publisher = createPublisher({ store, rootRunId: rootRun.runId, rt, gh: adapter, runTests, verifyDesign, baseRef: `refs/heads/${rootRun.baseBranch}`, readToken });
   const hub = createHubAdapter({ config, request, project: rootRun.project });
   const baseRef = rootRun.baseBranch ? `refs/heads/${rootRun.baseBranch}` : 'origin/main';
-  // 节点关联卡片结案通道（#713）：只读 /v1/state 卡片列表 + 按 id 结案，失败由控制器兜底不阻断 DAG。
-  const cards = {
-    list: async () => mergeHubCards(await request(config, '/v1/state')),
+  const cards = createDagCardChannel({ config, request });
+  return createController({ store, rootRunId: rootRun.runId, hub, rt, wip, publisher, baseRef, now, chooseApproach, blockedEvidence: createBlockedEvidence({ request, config }), cards, onVerifySettled });
+}
+
+// hub.db 投影里 options 是 JSON 字符串，/v1/state 的 cardView 则是数组；对齐供 ownerAnswer 按 choice 取选项文案。
+function parseLocalCardOptions(card) {
+  if (typeof card?.options !== 'string') return card;
+  let options = [];
+  try { const parsed = JSON.parse(card.options); if (Array.isArray(parsed)) options = parsed; } catch { /* 非法 JSON 按空选项 */ }
+  return { ...card, options };
+}
+
+// 节点关联卡片通道（#713）：open 卡 + recentCards 并集（含本地库实时已答复卡），同 id 以 open 卡为准。
+export function createDagCardChannel({ config, request = hubRequest, cardReaders = null } = {}) {
+  const localReaders = cardReaders || (config?.root && process.env.HUB_SNAPSHOT_ENABLED !== '0' && config?.hubSnapshot !== false
+    ? createHubCardReaders(config.root, { rulesFile: config.rulesFile || path.join(config.root, 'rules.json') })
+    : null);
+  return {
+    list: async () => {
+      const state = await readHubSnapshotState(config, { hub: request });
+      if (!localReaders) return mergeHubCards(state);
+      try {
+        const [openCards, recentCards] = await Promise.all([localReaders.readCards(), localReaders.readRecentCards(20)]);
+        return mergeHubCards({
+          cards: [...(state?.cards || []), ...openCards.map(parseLocalCardOptions)],
+          recentCards: [...recentCards.map(parseLocalCardOptions), ...(state?.recentCards || [])],
+        });
+      } catch { /* 本地库不可读时退回快照卡片，不阻断控制器 */ return mergeHubCards(state); }
+    },
     resolve: (id, reason) => request(config, `/v1/cards/${encodeURIComponent(id)}/resolve`, { method: 'POST', body: { reason } }),
   };
-  return createController({ store, rootRunId: rootRun.runId, hub, rt, wip, publisher, baseRef, now, chooseApproach, blockedEvidence: createBlockedEvidence({ request, config }), cards, onVerifySettled });
+}
+
+const finalReportRunsReaders = new Map();
+function finalReportRunsReader(root) {
+  if (!finalReportRunsReaders.has(root)) finalReportRunsReaders.set(root, createUsageRunsReader(root));
+  return finalReportRunsReaders.get(root);
 }
 
 // ---- DAG 终态完整报告生成、显式产物登记与幂等收口交付（R5 · #864）----
@@ -1047,8 +1097,13 @@ async function enrichFinalReportNodeRuns({ nodeRuns = [], config = null, request
   } catch { /* rules.json 不可读时不阻断报告生成 */ }
 
   let hubRuns = [];
+  const localDbFile = path.join(config.root, 'hub.db');
+  if (existsSync(localDbFile) && process.env.HUB_SNAPSHOT_ENABLED !== '0') {
+    try { hubRuns = await finalReportRunsReader(config.root).readRunsByIds(wanted); }
+    catch { /* 本地库读取失败时保留本地日志探针能力 */ }
+  }
   const fetchFn = typeof request === 'function' ? request : (config.hubUrl ? hubRequest : null);
-  if (fetchFn) {
+  if (!hubRuns.length && fetchFn) {
     try {
       hubRuns = await collectHubRuns(
         before => fetchFn(config, '/v1/state' + (before == null ? '' : `?before=${before}`)),

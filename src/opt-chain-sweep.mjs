@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { isWithin } from './session-permission.mjs';
 import { withStateLockAsync, readDetours } from './detour.mjs';
+import { readHubSnapshotState } from './card-closeout.mjs';
 import { defaultGit, hardenedGitArgs, parseStatusEntries, removeWorktree, sanitizedGitEnv } from './git-safe.mjs';
 import { normalizeProjectPath } from './dag.mjs';
 import { defaultModelOf, resolveSessionExecution } from './session-execution.mjs';
@@ -925,7 +926,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
         const [{ loadConsoleConfig }, { hubRequest }] = await Promise.all([import('./config.mjs'), import('./hub.mjs')]);
         const cfg = loadConsoleConfig(root);
         if (cfg?.hubUrl) {
-          fetchState ||= () => hubRequest(cfg, '/v1/state');
+          fetchState ||= () => readHubSnapshotState(cfg);
           callResume ||= (name, reason) => hubRequest(cfg, `/v1/rules/${encodeURIComponent(name)}/resume`, { method: 'POST', body: { reason } });
         }
       } catch { return false; }
