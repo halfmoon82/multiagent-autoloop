@@ -2,7 +2,7 @@
 
 - 关联 Issue：https://github.com/halfmoon82/multiagent-autoloop/issues/1214
 - Epic：https://github.com/halfmoon82/multiagent-autoloop/issues/1209
-- 上游 PR：https://github.com/KKKKhazix/agent-autoloop/pull/589（提交 `be52721`，分支 `codex/feat-summary-plugin`）
+- 上游 PR：https://github.com/KKKKhazix/agent-autoloop/pull/589（提交 `be52721`，分支 `codex/feat-summary-plugin`，Ubuntu / macOS / Windows CI 全部通过）
 - 状态：上游 PR 已提交，待上游作者审阅合并；控制台侧适配层与回退已就绪。
 
 ## 1. 目标与边界
@@ -41,6 +41,6 @@
 ## 5. 验证命令
 
 ```bash
-node scripts/run-tests.mjs test/hub-summary-contract.test.mjs test/hub-snapshot.test.mjs test/hub-state-readers-guard.test.mjs
+node scripts/run-tests.mjs test/hub-snapshot.test.mjs test/hub-state-readers-guard.test.mjs test/hub-state-cache.test.mjs test/usage-settlement-accuracy.test.mjs test/project-usage.test.mjs test/notifier.test.mjs test/card-routing-notifier.test.mjs test/decided-card-closeout.test.mjs test/chain-closeout.test.mjs test/dag-stall.test.mjs test/dag-runtime.test.mjs test/pr-review-sweep.test.mjs test/mobile-write-api.test.mjs test/mobile-console-hub.test.mjs test/hub-scheduling-session.test.mjs test/service-restart.test.mjs test/hub-summary-contract.test.mjs
 npm test
 ```
