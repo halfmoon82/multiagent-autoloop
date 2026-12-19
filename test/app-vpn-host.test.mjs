@@ -430,3 +430,42 @@ test('重启后复用上次的局域网端口，端口被占用时回退到新�
   await third.stop();
   await second.stop();
 });
+
+test('中转服务重启：主机必须持续退避重试直到连回（曾因只重试一次，撞上中转还没起来就永久离线）', async t => {
+  const root = makeTempDir(t, 'app-vpn-reconnect-');
+  const store = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const fakeConsole = http.createServer((_req, res) => res.end('{}'));
+  const consolePort = await listen(fakeConsole);
+  t.after(() => closeServer(fakeConsole));
+
+  let relay = createVpnServiceServer({});
+  const relayPort = await listen(relay.server);
+  const relayOrigin = `http://127.0.0.1:${relayPort}`;
+  t.after(() => closeServer(relay.server));
+
+  const appVpn = createAppVpnHost({
+    root, consolePort, deviceAuth: store, relayOrigin,
+    enableLanBridge: false, reconnectDelayMs: 40, reconnectMaxDelayMs: 160,
+  });
+  await appVpn.start();
+  t.after(() => appVpn.stop());
+  const waitFor = async (fn, ms, label) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { if (await fn()) return; await new Promise(r => setTimeout(r, 25)); }
+    assert.fail(`超时未满足: ${label}`);
+  };
+  await waitFor(() => relay.hosts.get(appVpn.identity.peerId), 3000, '首次上线');
+
+  // 中转宕机，且停留足够久，让主机的前几次重试必然失败
+  await closeServer(relay.server);
+  await waitFor(() => appVpn.getStatus().relayConnected === false, 3000, '感知断线');
+  await new Promise(r => setTimeout(r, 600));
+  assert.equal(appVpn.getStatus().relayConnected, false, '中转还没起来时不应显示在线');
+
+  // 中转在同一端口重新起来：主机必须自己连回，不需要任何人手动重新开启
+  relay = createVpnServiceServer({});
+  await new Promise((resolve, reject) => { relay.server.once('error', reject); relay.server.listen(relayPort, '127.0.0.1', resolve); });
+  t.after(() => closeServer(relay.server));
+  await waitFor(() => relay.hosts.get(appVpn.identity.peerId), 5000, '中转恢复后主机自动重连');
+  await waitFor(() => appVpn.getStatus().relayConnected === true, 3000, '状态回到在线');
+});

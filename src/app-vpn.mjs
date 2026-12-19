@@ -382,6 +382,7 @@ export function createAppVpnHost({
   getNetworkInterfaces = () => os.networkInterfaces(),
   autoReconnect = true,
   reconnectDelayMs = 600,
+  reconnectMaxDelayMs = 30000,
   now = () => Date.now(),
 } = {}) {
   if (!Number.isInteger(consolePort) || consolePort <= 0) {
@@ -401,6 +402,7 @@ export function createAppVpnHost({
   let lanServer = null;
   let lanOrigin = null;
   let reconnectTimer = null;
+  let reconnectAttempt = 0;
 
   function trackStream(handle, { deviceId, tokenHash }) {
     if (deviceId) {
@@ -758,15 +760,29 @@ export function createAppVpnHost({
         }
         muxStreams.clear();
         tunnel = null;
-        if (running && autoReconnect) {
-          clearTimeout(reconnectTimer);
-          reconnectTimer = setTimeout(() => {
-            registerAndConnectRelay().catch(() => {});
-          }, reconnectDelayMs);
-          reconnectTimer.unref?.();
-        }
+        scheduleReconnect();
       },
     );
+    reconnectAttempt = 0;
+  }
+
+  // 重连必须持续重试直到成功：2026-12-19 中转服务重启时，主机 600ms 后只试一次，
+  // 恰逢中转尚未起来就失败，且错误被吞掉，此后永久离线（鸿蒙/安卓端一直 502）。
+  // 指数退避（reconnectDelayMs 起，封顶 reconnectMaxDelayMs），关闭或停用后不再重试。
+  function scheduleReconnect() {
+    if (!running || !autoReconnect) return;
+    clearTimeout(reconnectTimer);
+    const delay = Math.min(reconnectMaxDelayMs, reconnectDelayMs * (2 ** Math.min(reconnectAttempt, 16)));
+    reconnectAttempt += 1;
+    reconnectTimer = setTimeout(async () => {
+      if (!running) return;
+      try {
+        await registerAndConnectRelay();
+      } catch {
+        scheduleReconnect();
+      }
+    }, delay);
+    reconnectTimer.unref?.();
   }
 
   return {
