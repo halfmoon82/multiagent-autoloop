@@ -1,6 +1,7 @@
 // 鸿蒙原生能力桥（PushKit platform:'harmony'、userAuth 面容/指纹门禁、asset 硬件安全存储、ScanKit/图库识码）：
 // 严格执行 isMainFrame === true && origin === 'nomoto://console' 顶层来源守卫，对插件无源沙箱 iframe 零暴露。
 import type { common } from '@kit.AbilityKit';
+import type { BusinessError } from '@kit.BasicServicesKit';
 import { pushService } from '@kit.PushKit';
 import { userAuth } from '@kit.UserAuthenticationKit';
 import { asset } from '@kit.AssetStoreKit';
@@ -12,15 +13,18 @@ import type {
   HarmonyFetchInit,
   HarmonyHttpResponse,
   HarmonyPeerRecord,
+  HarmonyTunnelClient,
   RevokePeerResult,
   WifiPairInput,
 } from './HarmonyTunnelClient';
 
 export const TRUSTED_CONSOLE_ORIGIN = 'nomoto://console';
+// 客户端版本：构建时由 scripts/build-harmony.mjs 按 package.json 改写（源码里的值只是占位）
+export const HARMONY_APP_VERSION = '2.3.1';
 export const HARMONY_PUSH_PLATFORM = 'harmony';
 export const REVOKE_DEADLINE_MS = 1000;
 
-export type BiometricMethod = 'FACE' | 'FINGERPRINT';
+export type BiometricMethod = 'FACE' | 'FINGERPRINT' | 'PIN';
 export type HarmonySelfClassification = 'unconfigured' | 'pending' | 'approved';
 export type AssetValue = Uint8Array | number | boolean;
 export type AssetMapLike = Map<number, AssetValue>;
@@ -67,6 +71,7 @@ export interface RevokeCredentialResult {
 export interface PushRegistrationPayload {
   token: string;
   platform: 'harmony';
+  consoleId: string;
 }
 
 export interface PushRegistrationReport {
@@ -157,6 +162,7 @@ export interface UserAuthInstanceLike {
 }
 
 export interface UserAuthTypeTable {
+  PIN?: number;
   FACE?: number;
   FINGERPRINT?: number;
 }
@@ -281,7 +287,7 @@ export interface TunnelClientForNativeLike {
 export interface NativeCapabilitiesDeps {
   context?: AbilityContextInfoLike;
   abilityContext?: common.UIAbilityContext;
-  tunnelClient?: TunnelClientForNativeLike;
+  tunnelClient?: HarmonyTunnelClient;
   userAuthApi?: UserAuthApiLike;
   assetApi?: AssetApiLike;
   pushApi?: PushApiLike;
@@ -295,6 +301,7 @@ export interface NativeCapabilitiesDeps {
 }
 
 export interface NativeCapabilitiesBridge {
+  getDeviceInstallId: () => Promise<string>;
   isTrustedMainFrame: (frame: BridgeFrameContext | null | undefined) => boolean;
   assertTrustedMainFrame: (frame: BridgeFrameContext | null | undefined) => void;
   canAccess: () => boolean;
@@ -359,6 +366,7 @@ function assetAliasForConsole(consoleId: string): Uint8Array {
 }
 
 const CATALOG_ASSET_KEY = '__catalog_v1__';
+const INSTALL_ID_ASSET_KEY = '__install_id_v1__';
 
 function buildAuthChallengeBytes(): Uint8Array {
   try {
@@ -382,6 +390,8 @@ async function verifyWithInjectedUserAuth(api: UserAuthApiLike): Promise<Biometr
   }
   const faceType = api.UserAuthType?.FACE ?? 2;
   const fingerType = api.UserAuthType?.FINGERPRINT ?? 4;
+  // 真机实测：系统认证弹窗拒绝「仅面容+指纹」组合（CheckAuthWidgetParam: only face+finger not support），必须带锁屏密码兜底
+  const pinType = api.UserAuthType?.PIN ?? 1;
   const trustLevel = api.AuthTrustLevel?.ATL3 ?? 30000;
   const successCode = api.UserAuthResultCode?.SUCCESS ?? 12500000;
   const challenge = buildAuthChallengeBytes();
@@ -397,15 +407,15 @@ async function verifyWithInjectedUserAuth(api: UserAuthApiLike): Promise<Biometr
     const timer = setTimeout(() => {
       const timeoutOutcome: BiometricAuthResult = { ok: false, method: 'FACE', error: 'USER_AUTH_TIMEOUT' };
       finish(timeoutOutcome);
-    }, 15000);
+    }, 60000);
 
     try {
       const authParam: UserAuthParamLike = {
         challenge: challenge,
-        authType: [faceType, fingerType],
+        authType: [faceType, fingerType, pinType],
         authTrustLevel: trustLevel,
       };
-      const widgetParam: UserAuthWidgetParamLike = { title: '验证面容或指纹以解锁 NoMoTo' };
+      const widgetParam: UserAuthWidgetParamLike = { title: '验证面容、指纹或锁屏密码以解锁 NoMoTo' };
       const instance = getAuth(authParam, widgetParam);
       const cb: UserAuthCallbackLike = {
         onResult: (res: UserAuthResultLike): void => {
@@ -416,7 +426,8 @@ async function verifyWithInjectedUserAuth(api: UserAuthApiLike): Promise<Biometr
             // ignore
           }
           const ok = Number(res?.result) === successCode;
-          const method: BiometricMethod = Number(res?.authType) === fingerType ? 'FINGERPRINT' : 'FACE';
+          const authTypeNum = Number(res?.authType);
+          const method: BiometricMethod = authTypeNum === fingerType ? 'FINGERPRINT' : (authTypeNum === pinType ? 'PIN' : 'FACE');
           if (ok) {
             const passOutcome: BiometricAuthResult = { ok: true, method: method };
             finish(passOutcome);
@@ -446,10 +457,10 @@ async function verifyWithNativeUserAuthKit(): Promise<BiometricAuthResult> {
   try {
     const authParam: userAuth.AuthParam = {
       challenge: challenge,
-      authType: [userAuth.UserAuthType.FACE, userAuth.UserAuthType.FINGERPRINT],
+      authType: [userAuth.UserAuthType.FACE, userAuth.UserAuthType.FINGERPRINT, userAuth.UserAuthType.PIN],
       authTrustLevel: userAuth.AuthTrustLevel.ATL3,
     };
-    const widgetParam: userAuth.WidgetParam = { title: '验证面容或指纹以解锁 NoMoTo' };
+    const widgetParam: userAuth.WidgetParam = { title: '验证面容、指纹或锁屏密码以解锁 NoMoTo' };
     instance = userAuth.getUserAuthInstance(authParam, widgetParam);
   } catch {
     // 缺少真实系统生物识别 Kit 时严格 fail-closed，绝不默认放行
@@ -467,7 +478,7 @@ async function verifyWithNativeUserAuthKit(): Promise<BiometricAuthResult> {
     const timer = setTimeout(() => {
       const timeoutOutcome: BiometricAuthResult = { ok: false, method: 'FACE', error: 'USER_AUTH_TIMEOUT' };
       finish(timeoutOutcome);
-    }, 15000);
+    }, 60000);
 
     try {
       const callback: userAuth.IAuthCallback = {
@@ -475,7 +486,7 @@ async function verifyWithNativeUserAuthKit(): Promise<BiometricAuthResult> {
           clearTimeout(timer);
           try { instance.off('result'); } catch { /* ignore */ }
           const ok = Number(res.result) === Number(userAuth.UserAuthResultCode.SUCCESS);
-          const method: BiometricMethod = res.authType === userAuth.UserAuthType.FINGERPRINT ? 'FINGERPRINT' : 'FACE';
+          const method: BiometricMethod = res.authType === userAuth.UserAuthType.FINGERPRINT ? 'FINGERPRINT' : (res.authType === userAuth.UserAuthType.PIN ? 'PIN' : 'FACE');
           if (ok) {
             const passOutcome: BiometricAuthResult = { ok: true, method: method };
             finish(passOutcome);
@@ -500,6 +511,32 @@ async function verifyWithNativeUserAuthKit(): Promise<BiometricAuthResult> {
 }
 
 export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): NativeCapabilitiesBridge {
+  let installIdPromise: Promise<string> | null = null;
+
+  const getDeviceInstallId = (): Promise<string> => {
+    if (installIdPromise) return installIdPromise;
+    installIdPromise = (async (): Promise<string> => {
+      let stored: string | null = null;
+      try {
+        stored = await readHardwareCredential(INSTALL_ID_ASSET_KEY);
+      } catch (err) {
+        // AssetStore rejects an absent alias instead of returning an empty result.
+        if ((err as BusinessError)?.code !== 24000002) throw err as Error;
+      }
+      if (stored) {
+        if (!/^[A-Za-z0-9._:-]{3,128}$/.test(stored)) throw new Error('INVALID_INSTALL_ID');
+        return stored;
+      }
+      // Installation identity is a non-secret identifier, shared by every bound console.
+      const id = `hm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+      await writeHardwareCredential(INSTALL_ID_ASSET_KEY, id);
+      return id;
+    })().catch((err: Error) => {
+      installIdPromise = null;
+      throw err;
+    });
+    return installIdPromise;
+  };
   // 仅用于已从硬件 AssetStore 读取/写入后的同步协议桥头部注入缓存；持久化权威源始终为硬件 AssetStoreKit
   const hydratedTokenCache = new Map<string, string>();
   let unlocked = false;
@@ -514,7 +551,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
   const conflictTag = injectedAsset?.Tag?.CONFLICT_RESOLUTION ?? 4;
   const returnTypeTag = injectedAsset?.Tag?.RETURN_TYPE ?? 5;
 
-  async function writeHardwareCredential(consoleId: string, deviceToken: string): Promise<void> {
+  const writeHardwareCredential = async (consoleId: string, deviceToken: string): Promise<void> => {
     if (injectedAsset) {
       if (typeof injectedAsset.add !== 'function' || typeof injectedAsset.query !== 'function' || typeof injectedAsset.remove !== 'function') {
         throw new Error('ASSET_STORE_UNAVAILABLE: 硬件 AssetStoreKit 不可用，拒绝退回内存明文存储');
@@ -534,7 +571,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
           updateMap.set(secretTag, encodeHarmonyUtf8(deviceToken));
           await injectedAsset.update(query, updateMap);
         } else {
-          throw err;
+          throw err as Error;
         }
       }
       hydratedTokenCache.set(consoleId, deviceToken);
@@ -559,9 +596,9 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       await asset.update(nativeQuery, nativeUpdate);
     }
     hydratedTokenCache.set(consoleId, deviceToken);
-  }
+  };
 
-  async function readHardwareCredential(consoleId: string): Promise<string | null> {
+  const readHardwareCredential = async (consoleId: string): Promise<string | null> => {
     if (injectedAsset) {
       if (typeof injectedAsset.query !== 'function' || typeof injectedAsset.add !== 'function' || typeof injectedAsset.remove !== 'function') {
         throw new Error('ASSET_STORE_UNAVAILABLE: 硬件 AssetStoreKit 不可用，拒绝退回内存明文存储');
@@ -603,9 +640,9 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     }
     hydratedTokenCache.set(consoleId, token);
     return token;
-  }
+  };
 
-  async function removeHardwareCredential(consoleId: string): Promise<void> {
+  const removeHardwareCredential = async (consoleId: string): Promise<void> => {
     hydratedTokenCache.delete(consoleId);
     if (injectedAsset) {
       if (typeof injectedAsset.remove === 'function') {
@@ -628,24 +665,24 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
         // 条目已不存在时幂等放行
       }
     }
-  }
+  };
 
-  function canAccess(): boolean {
+  const canAccess = (): boolean => {
     return !biometricEnabled || unlocked;
-  }
+  };
 
-  function getCachedDeviceToken(consoleId: string): string | null {
+  const getCachedDeviceToken = (consoleId: string): string | null => {
     if (biometricEnabled && !unlocked) return null;
     return hydratedTokenCache.get(String(consoleId ?? '').trim()) ?? null;
-  }
+  };
 
-  async function hydrateConsoleCredential(consoleId: string): Promise<string | null> {
+  const hydrateConsoleCredential = async (consoleId: string): Promise<string | null> => {
     const cleanId = String(consoleId ?? '').trim();
     if (!cleanId) return null;
     return readHardwareCredential(cleanId);
-  }
+  };
 
-  async function authenticateBiometric(frame: BridgeFrameContext): Promise<BiometricAuthResult> {
+  const authenticateBiometric = async (frame: BridgeFrameContext): Promise<BiometricAuthResult> => {
     assertTrustedMainFrame(frame);
     let res: BiometricAuthResult;
     if (deps?.biometricVerify) {
@@ -662,9 +699,9 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     }
     const out: BiometricAuthResult = { ok: unlocked, method: res.method ?? 'FACE' };
     return out;
-  }
+  };
 
-  async function storeConsoleCredential(frame: BridgeFrameContext, consoleId: string, deviceToken: string): Promise<BridgeAckResult> {
+  const storeConsoleCredential = async (frame: BridgeFrameContext, consoleId: string, deviceToken: string): Promise<BridgeAckResult> => {
     assertTrustedMainFrame(frame);
     const cleanId = String(consoleId ?? '').trim();
     const cleanTok = String(deviceToken ?? '').trim();
@@ -672,24 +709,24 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     await writeHardwareCredential(cleanId, cleanTok);
     const ack: BridgeAckResult = { ok: true };
     return ack;
-  }
+  };
 
-  async function readConsoleCredential(frame: BridgeFrameContext, consoleId: string): Promise<string | null> {
+  const readConsoleCredential = async (frame: BridgeFrameContext, consoleId: string): Promise<string | null> => {
     assertTrustedMainFrame(frame);
     const cleanId = String(consoleId ?? '').trim();
     if (!cleanId) return null;
     return readHardwareCredential(cleanId);
-  }
+  };
 
-  async function storeConsoleCatalog(frame: BridgeFrameContext, consoles: PersistedConsoleMeta[]): Promise<BridgeAckResult> {
+  const storeConsoleCatalog = async (frame: BridgeFrameContext, consoles: PersistedConsoleMeta[]): Promise<BridgeAckResult> => {
     assertTrustedMainFrame(frame);
     const entries: PersistedConsoleMeta[] = Array.isArray(consoles) ? consoles : [];
     await writeHardwareCredential(CATALOG_ASSET_KEY, JSON.stringify(entries));
     const ack: BridgeAckResult = { ok: true };
     return ack;
-  }
+  };
 
-  async function readConsoleCatalog(frame: BridgeFrameContext): Promise<PersistedConsoleMeta[]> {
+  const readConsoleCatalog = async (frame: BridgeFrameContext): Promise<PersistedConsoleMeta[]> => {
     assertTrustedMainFrame(frame);
     const raw = await readHardwareCredential(CATALOG_ASSET_KEY);
     const empty: PersistedConsoleMeta[] = [];
@@ -700,9 +737,9 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     } catch {
       return empty;
     }
-  }
+  };
 
-  async function revokeConsoleCredential(frame: BridgeFrameContext, consoleId: string): Promise<RevokeCredentialResult> {
+  const revokeConsoleCredential = async (frame: BridgeFrameContext, consoleId: string): Promise<RevokeCredentialResult> => {
     assertTrustedMainFrame(frame);
     const startedAt = Date.now();
     const cleanId = String(consoleId ?? '').trim();
@@ -719,13 +756,13 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       abortedStreams: tunnelRevoke.abortedStreams,
     };
     return out;
-  }
+  };
 
-  async function registerPushToken(
+  const registerPushToken = async (
     frame: BridgeFrameContext,
     consoleId: string,
     explicitPushToken?: string,
-  ): Promise<PushRegistrationReport> {
+  ): Promise<PushRegistrationReport> => {
     assertTrustedMainFrame(frame);
     const cleanId = String(consoleId ?? '').trim();
     let pushToken = String(explicitPushToken ?? '').trim();
@@ -742,7 +779,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       }
       throw new Error('INVALID_PUSH_TOKEN');
     }
-    const payload: PushRegistrationPayload = { token: pushToken, platform: 'harmony' };
+    const payload: PushRegistrationPayload = { token: pushToken, platform: 'harmony', consoleId: cleanId };
     if (deps?.sendPushRegistration) {
       const report = await deps.sendPushRegistration(cleanId, payload);
       if (report.harmonySelfClassification) {
@@ -785,9 +822,9 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       return out;
     }
     throw new Error('PUSH_TRANSPORT_UNAVAILABLE: 未绑定控制台通道，无法上报 PushKit 令牌');
-  }
+  };
 
-  async function scanQrCode(frame: BridgeFrameContext): Promise<QrDecodeResult> {
+  const scanQrCode = async (frame: BridgeFrameContext): Promise<QrDecodeResult> => {
     assertTrustedMainFrame(frame);
     if (deps?.scanBarcodeImpl) {
       return decodeHarmonyBindQr(await deps.scanBarcodeImpl());
@@ -816,9 +853,9 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     }
     const unavailable: QrDecodeResult = { ok: false, error: 'SCAN_KIT_UNAVAILABLE' };
     return unavailable;
-  }
+  };
 
-  async function pickQrFromGallery(frame: BridgeFrameContext): Promise<QrDecodeResult> {
+  const pickQrFromGallery = async (frame: BridgeFrameContext): Promise<QrDecodeResult> => {
     assertTrustedMainFrame(frame);
     if (deps?.pickQrImpl) {
       return decodeHarmonyBindQr(await deps.pickQrImpl());
@@ -870,24 +907,24 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       const unavailable: QrDecodeResult = { ok: false, error: 'PHOTO_PICKER_UNAVAILABLE' };
       return unavailable;
     }
-  }
+  };
 
-  async function pairWifiSixDigit(frame: BridgeFrameContext, input: WifiPairInput): Promise<HarmonyPeerRecord> {
+  const pairWifiSixDigit = async (frame: BridgeFrameContext, input: WifiPairInput): Promise<HarmonyPeerRecord> => {
     assertTrustedMainFrame(frame);
     if (!deps?.tunnelClient || typeof deps.tunnelClient.pairWithSixDigitCode !== 'function') {
       throw new Error('WIFI_PAIR_UNAVAILABLE');
     }
     return deps.tunnelClient.pairWithSixDigitCode(input);
-  }
+  };
 
-  async function checkHarmonyUpdate(
+  const checkHarmonyUpdate = async (
     frame: BridgeFrameContext,
     consoleId: string,
     currentVersion?: string,
-  ): Promise<HarmonyUpdateCheckResult> {
+  ): Promise<HarmonyUpdateCheckResult> => {
     assertTrustedMainFrame(frame);
     const cleanId = String(consoleId ?? '').trim();
-    const ver = encodeURIComponent(String(currentVersion ?? '2.3.1'));
+    const ver = encodeURIComponent(String(currentVersion ?? HARMONY_APP_VERSION));
     if (!deps?.tunnelClient || !cleanId) {
       throw new Error('TUNNEL_UNAVAILABLE: 请先绑定并连接控制台再检查更新');
     }
@@ -897,9 +934,9 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     );
     const raw = await res.text();
     return JSON.parse(raw) as HarmonyUpdateCheckResult;
-  }
+  };
 
-  async function getDevicePreferences(frame: BridgeFrameContext): Promise<DevicePreferencesState> {
+  const getDevicePreferences = async (frame: BridgeFrameContext): Promise<DevicePreferencesState> => {
     assertTrustedMainFrame(frame);
     const state: DevicePreferencesState = {
       platform: HARMONY_PUSH_PLATFORM,
@@ -909,12 +946,12 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       harmonySelfClassification: harmonySelfClassification,
     };
     return state;
-  }
+  };
 
-  async function setDevicePreferences(
+  const setDevicePreferences = async (
     frame: BridgeFrameContext,
     prefs: NativeBridgeInvokeParams,
-  ): Promise<DevicePreferencesUpdateResult> {
+  ): Promise<DevicePreferencesUpdateResult> => {
     assertTrustedMainFrame(frame);
     if (typeof prefs.biometricEnabled === 'boolean') {
       biometricEnabled = prefs.biometricEnabled;
@@ -928,13 +965,13 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       fontScale: fontScale,
     };
     return updated;
-  }
+  };
 
-  async function invoke(
+  const invoke = async (
     frame: BridgeFrameContext,
     method: string,
     params?: NativeBridgeInvokeParams,
-  ): Promise<NativeBridgeInvokeResult> {
+  ): Promise<NativeBridgeInvokeResult> => {
     assertTrustedMainFrame(frame);
     const emptyArgs: NativeBridgeInvokeParams = {};
     const args: NativeBridgeInvokeParams = params ?? emptyArgs;
@@ -976,7 +1013,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       default:
         throw new Error(`UNKNOWN_BRIDGE_METHOD: ${method}`);
     }
-  }
+  };
 
   const bridge: NativeCapabilitiesBridge = {
     isTrustedMainFrame: isTrustedMainFrame,
@@ -987,6 +1024,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     authenticateBiometric: authenticateBiometric,
     storeConsoleCredential: storeConsoleCredential,
     readConsoleCredential: readConsoleCredential,
+    getDeviceInstallId: getDeviceInstallId,
     storeConsoleCatalog: storeConsoleCatalog,
     readConsoleCatalog: readConsoleCatalog,
     revokeConsoleCredential: revokeConsoleCredential,

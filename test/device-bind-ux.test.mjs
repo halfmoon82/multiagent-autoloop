@@ -16,7 +16,7 @@ function makeNode(tag) {
   };
 }
 
-const ids = ['device-state', 'device-qr', 'device-list', 'device-count-label', 'device-count', 'device-audit', 'device-qr-create', 'device-refresh'];
+const ids = ['device-state', 'device-qr', 'device-list', 'device-count-label', 'device-count', 'device-audit', 'device-qr-create', 'device-pair-create', 'device-refresh'];
 const els = Object.fromEntries(ids.map(id => [id, makeNode('div')]));
 globalThis.document = {
   createElement: makeNode,
@@ -46,9 +46,10 @@ function setup() {
   copied = null;
   const notes = [];
   const view = initDevices({
-    api: async path => {
+    api: async (path, opts) => {
       if (path === '/api/devices') return { devices: [], audit: [] };
-      if (path === '/api/devices/bindings') return QR;
+      if (path === '/api/devices/bindings') return JSON.parse(opts.body).mode === 'wifi'
+        ? { pairCode: '123456', bindingId: 'bind_2', expiresAt: QR.expiresAt } : QR;
       throw new Error(`unexpected api: ${path}`);
     },
     notify: message => notes.push(message),
@@ -78,4 +79,14 @@ test('备用码框显示完整二维码载荷、可一键复制，文案是「�
   assert.equal(copied, QR.qrPayload, '一键复制应复制完整二维码载荷');
   assert.match(textOf(host), /复制后在手机粘贴即可/);
   assert.ok(notes.some(message => message.includes('已复制')), '复制后应给人话提示');
+});
+
+test('同网配对独立显示六位码，不生成二维码', async () => {
+  const { view } = setup();
+  await view.onShow();
+  await els['device-pair-create'].emit('click');
+  const host = els['device-qr'];
+  assert.equal(find(host, node => node.id === 'device-pair-code')?.textContent, '123 456');
+  assert.equal(find(host, node => node.className === 'qr-grid'), undefined);
+  assert.match(textOf(host), /自动发现/);
 });

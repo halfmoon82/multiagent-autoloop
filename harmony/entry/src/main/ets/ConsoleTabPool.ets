@@ -179,7 +179,7 @@ export function createConsoleTabPool(options?: ConsoleTabPoolOptions): ConsoleTa
   let foldMode: TabFoldMode = 'inner';
   let seq = 0;
 
-  function cloneState(entry: ConsoleTabState): ConsoleTabState {
+  const cloneState = (entry: ConsoleTabState): ConsoleTabState => {
     const snapCopy: TabSnapshot = {
       draftText: entry.snapshot.draftText,
       scrollX: entry.snapshot.scrollX,
@@ -203,9 +203,9 @@ export function createConsoleTabPool(options?: ConsoleTabPoolOptions): ConsoleTa
       controller: entry.controller,
     };
     return stateCopy;
-  }
+  };
 
-  function evictOverflowHotTabs(protectedId: string): void {
+  const evictOverflowHotTabs = (protectedId: string): void => {
     const allEntries = collectMapTabs(tabs);
     const hotEntries = allEntries
       .filter((item: ConsoleTabState) => item.hot && item.consoleId !== protectedId)
@@ -219,9 +219,9 @@ export function createConsoleTabPool(options?: ConsoleTabPoolOptions): ConsoleTa
       victim.controller = null;
       hotCount -= 1;
     }
-  }
+  };
 
-  function openOrActivateTab(input: OpenTabInput): ConsoleTabState {
+  const openOrActivateTab = (input: OpenTabInput): ConsoleTabState => {
     const consoleId = String(input?.consoleId ?? '').trim();
     const partition = storagePartitionForConsole(consoleId);
     seq += 1;
@@ -255,13 +255,13 @@ export function createConsoleTabPool(options?: ConsoleTabPoolOptions): ConsoleTa
     activeConsoleId = consoleId;
     evictOverflowHotTabs(consoleId);
     return cloneState(entry);
-  }
+  };
 
-  function updateTabSnapshot(
+  const updateTabSnapshot = (
     consoleId: string,
     patch: TabSnapshotPatch,
     frameCtx?: FrameRouteContext,
-  ): ConsoleTabState | null {
+  ): ConsoleTabState | null => {
     const entry = tabs.get(consoleId);
     if (!entry) return null;
     if (frameCtx && !shouldRecordMainFrameRoute(frameCtx.isMainFrame, frameCtx.url)) {
@@ -276,53 +276,53 @@ export function createConsoleTabPool(options?: ConsoleTabPoolOptions): ConsoleTa
       entry.snapshot.cardSelections = copyCardSelections(entry.snapshot.cardSelections, patch.cardSelections);
     }
     return cloneState(entry);
-  }
+  };
 
-  function setTabOffline(consoleId: string, reason: string): ConsoleTabState | null {
+  const setTabOffline = (consoleId: string, reason: string): ConsoleTabState | null => {
     const entry = tabs.get(consoleId);
     if (!entry) return null;
     entry.offline = true;
     entry.offlineReason = String(reason || '目标电脑控制台当前离线');
     return cloneState(entry);
-  }
+  };
 
-  function clearTabOffline(consoleId: string): ConsoleTabState | null {
+  const clearTabOffline = (consoleId: string): ConsoleTabState | null => {
     const entry = tabs.get(consoleId);
     if (!entry) return null;
     entry.offline = false;
     entry.offlineReason = '';
     return cloneState(entry);
-  }
+  };
 
-  function getTabState(consoleId: string): ConsoleTabState | null {
+  const getTabState = (consoleId: string): ConsoleTabState | null => {
     const entry = tabs.get(consoleId);
     return entry ? cloneState(entry) : null;
-  }
+  };
 
-  function listTabs(): ConsoleTabState[] {
+  const listTabs = (): ConsoleTabState[] => {
     return collectMapTabs(tabs).map((item: ConsoleTabState) => cloneState(item));
-  }
+  };
 
-  function getHotConsoleIds(): string[] {
+  const getHotConsoleIds = (): string[] => {
     return collectMapTabs(tabs)
       .filter((item: ConsoleTabState) => item.hot)
       .map((item: ConsoleTabState) => item.consoleId);
-  }
+  };
 
-  function getActiveConsoleId(): string | null {
+  const getActiveConsoleId = (): string | null => {
     return activeConsoleId;
-  }
+  };
 
-  function setFoldMode(mode: TabFoldMode): TabFoldMode {
+  const setFoldMode = (mode: TabFoldMode): TabFoldMode => {
     foldMode = mode === 'outer' ? 'outer' : 'inner';
     return foldMode;
-  }
+  };
 
-  function getFoldMode(): TabFoldMode {
+  const getFoldMode = (): TabFoldMode => {
     return foldMode;
-  }
+  };
 
-  function closeTab(consoleId: string): void {
+  const closeTab = (consoleId: string): void => {
     tabs.delete(consoleId);
     if (activeConsoleId === consoleId) {
       const remaining = collectMapTabs(tabs).sort(
@@ -330,16 +330,16 @@ export function createConsoleTabPool(options?: ConsoleTabPoolOptions): ConsoleTa
       );
       activeConsoleId = remaining.length > 0 ? remaining[0].consoleId : null;
     }
-  }
+  };
 
-  function revokeTab(consoleId: string): void {
+  const revokeTab = (consoleId: string): void => {
     const entry = tabs.get(consoleId);
     if (entry) {
       entry.controller = null;
       entry.snapshot = emptySnapshot();
     }
     closeTab(consoleId);
-  }
+  };
 
   const pool: ConsoleTabPool = {
     storagePartitionForConsole: storagePartitionForConsole,

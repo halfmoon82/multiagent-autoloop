@@ -2568,10 +2568,10 @@ async function handleApi(config, req, res, url) {
       return jsonResponse(res, 200, { ok: true, vpn: status });
     }
     if (req.method === 'POST' && url.pathname === '/api/devices/bindings') {
-      const origin = config.publicHost ? `https://${config.publicHost}` : requestOrigin(req);
-      const created = config._vpnController
-        ? await config._vpnController.createBinding({ origin })
-        : config.deviceAuth.createBinding('admin', { origin });
+      const mode = body.mode ?? 'remote';
+      if (!['wifi', 'remote'].includes(mode)) throw new RequestError(400, '绑定方式无效');
+      if (!config._vpnController) throw new RequestError(503, '设备绑定通道不可用');
+      const created = await config._vpnController.createBinding({ mode });
       return jsonResponse(res, 201, created);
     }
     if (req.method === 'POST' && url.pathname === '/api/devices/bind') return jsonResponse(res, 201, config.deviceAuth.bindDevice(body));
@@ -2791,20 +2791,20 @@ function createConsoleVpnController(configRef) {
       persistSettings();
       return getStatus();
     },
-    async createBinding({ origin }) {
+    async createBinding({ mode }) {
       const cfg = configRef.current;
-      if (!enabled) {
-        return cfg.deviceAuth.createBinding('admin', { origin });
-      }
+      if (!enabled) throw new RequestError(503, '请先开启设备连接通道');
       if (!appVpnHost) await startHostIfReady();
-      if (!appVpnHost) {
-        return cfg.deviceAuth.createBinding('admin', { origin });
-      }
-      const binding = appVpnHost.createThreeWayBinding('admin', { origin });
+      if (!appVpnHost) throw new RequestError(503, '设备连接通道未就绪');
       const hostStatus = appVpnHost.getStatus();
+      if (mode === 'remote' && (!relayOrigin || !hostStatus.relayConnected)) {
+        throw new RequestError(503, '新服务中转未连接，请检查通道状态后重试');
+      }
+      if (mode === 'remote' && wifiPairManager) await wifiPairManager.closeWindow();
+      const binding = appVpnHost.createThreeWayBinding('admin');
       const wifi = ensureWifiPair();
       let wifiStatus = null;
-      if (wifi) {
+      if (wifi && mode === 'wifi') {
         const baseWindowOpts = {
           bindingId: binding.bindingId,
           consoleId: hostStatus.consoleId,
@@ -2826,8 +2826,11 @@ function createConsoleVpnController(configRef) {
           }
         }
       }
+      const visibleBinding = mode === 'wifi'
+        ? { bindingId: binding.bindingId, pairCode: binding.pairCode, expiresAt: binding.expiresAt }
+        : { bindingId: binding.bindingId, qrPayload: binding.qrPayload, backupCode: binding.backupCode, expiresAt: binding.expiresAt };
       return {
-        ...binding,
+        ...visibleBinding,
         peerId: hostStatus.peerId,
         consoleId: hostStatus.consoleId,
         hostPubKeyFp: hostStatus.hostPubKeyFp,

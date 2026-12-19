@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from '@playwright/test';
 import { createConsoleServer } from '../src/server.mjs';
+import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 const root = mkdtempSync(path.join(tmpdir(), 'billing-view-'));
@@ -27,7 +28,8 @@ const runs = modes.map((mode, i) => {
 const rulesFile = path.join(root, 'rules.json');
 writeFileSync(rulesFile, JSON.stringify({ agents: { fixture: { use: 'codex' } }, rules: [{ name: '费用核对', when: { cron: '* * * * *' }, to: 'fixture', cwd: root }] }));
 const hub = await fakeHub((req, res) => json(res, { totals: { doneToday: 4 }, spending: { today: { cost: 8, rounds: 4, tokens: 40 } }, runs, lines: [], cards: [], agents: [], channels: [], timers: [] }));
-const server = createConsoleServer({ root, rulesFile, projectRoots: [], hubUrl: hub.url, ownerKey: 'fixture' }, { list: async () => [], listArchived: async () => [], dispose() {} });
+const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+const server = createConsoleServer({ root, rulesFile, projectRoots: [], hubUrl: hub.url, ownerKey: 'fixture', deviceAuth }, { list: async () => [], listArchived: async () => [], dispose() {} });
 const url = await listen(server);
 let browser;
 try {
@@ -37,9 +39,7 @@ try {
   for (const surface of ['web', 'app']) {
     if (surface === 'web') await page.goto(url);
     else {
-      const response = await fetch(url + '/api/devices/bindings', { method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: '{}' });
-      assert.equal(response.status, 201);
-      const binding = await response.json();
+      const binding = deviceAuth.createBinding('admin', { origin: url });
       await page.addInitScript(() => {
         let credential = null;
         window.AutoloopSecureStorage = { get: async () => credential, set: async v => { credential = v; }, remove: async () => { credential = null; } };
