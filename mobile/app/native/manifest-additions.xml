@@ -13,7 +13,8 @@
   <uses-permission android:name="com.huawei.android.launcher.permission.CHANGE_BADGE" />
   <!-- 键盘弹起时调整 WebView 尺寸，供 app.mjs 的 keyboard-height CSS 变量 固定底部输入栏。 -->
   <activity-config android:windowSoftInputMode="adjustResize" />
-  <application>
+  <!-- 同 Wi-Fi 6 位码配对与局域网直连走私网明文 HTTP（载荷自身加密）；Java 侧只允许私网 IPv4 字面量。 -->
+  <application android:usesCleartextTraffic="true">
     <!-- 直复接收器用显式 Intent 投递，必须在清单声明（动态注册在 Android 14 起缺 flag 会崩溃）。 -->
     <receiver
       android:name="cool.autoloop.console.notify.NotifyReplyReceiver"

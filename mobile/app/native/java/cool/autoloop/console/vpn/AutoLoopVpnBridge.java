@@ -21,13 +21,8 @@ import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.security.KeyFactory;
-import java.security.KeyPair;
-import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
-import java.security.PublicKey;
 import java.security.SecureRandom;
-import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.Map;
@@ -38,7 +33,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import javax.crypto.Cipher;
-import javax.crypto.KeyAgreement;
 import javax.crypto.Mac;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
@@ -79,6 +73,8 @@ public class AutoLoopVpnBridge extends Plugin {
     }
     return pathOnly.startsWith("/api/mobile/");
   }
+
+  private static final byte[] X25519_SPKI_PREFIX = {0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00};
 
   private static byte[] hkdfSha256(byte[] ikm, byte[] salt, byte[] info, int length) throws Exception {
     Mac prkMac = Mac.getInstance("HmacSHA256");
@@ -153,25 +149,60 @@ public class AutoLoopVpnBridge extends Plugin {
     final String host = call.getString("host", "255.255.255.255");
     final int udpPort = call.getInt("udpPort", 41761);
     final int timeoutMs = call.getInt("timeoutMs", 800);
+    android.util.Log.w("NomotoDiscover", "discoverWifi called host=" + host + " port=" + udpPort);
     ioPool.execute(() -> {
-      if (udpPort <= 0) {
-        JSObject empty = new JSObject();
-        empty.put("found", false);
-        call.resolve(empty);
-        return;
+      JSObject out = new JSObject();
+      out.put("found", false);
+      if (udpPort > 0) {
+        try (DatagramSocket socket = new DatagramSocket()) {
+          socket.setBroadcast(true);
+          byte[] probe = DISCOVER_MAGIC.getBytes(StandardCharsets.UTF_8);
+          JSObject found = null;
+          try {
+            socket.send(new DatagramPacket(probe, probe.length, InetAddress.getByName(host), udpPort));
+            found = receiveDiscoverReply(socket, Math.max(200, timeoutMs));
+          } catch (Exception broadcastFailed) {
+            android.util.Log.w("NomotoDiscover", "broadcast failed: " + broadcastFailed);
+          }
+          // 路由器常丢弃 UDP 广播（AP 隔离）：广播无回应时，向本机所在 /24 逐个单播探测。
+          // shortcut: 只覆盖 /24 私网段，更大网段需用备用绑定码，何时升级：出现非 /24 的家庭网络。
+          if (found == null) {
+            byte[] self = localIpv4Prefix();
+            android.util.Log.w("NomotoDiscover", "unicast sweep prefix=" + (self == null ? "null" : (self[0] & 255) + "." + (self[1] & 255) + "." + (self[2] & 255)));
+            if (self != null) {
+              for (int i = 1; i <= 254; i++) {
+                byte[] ip = {self[0], self[1], self[2], (byte) i};
+                try {
+                  socket.send(new DatagramPacket(probe, probe.length, InetAddress.getByAddress(ip), udpPort));
+                } catch (Exception oneFailed) {
+                  android.util.Log.w("NomotoDiscover", "send failed: " + oneFailed);
+                }
+              }
+              found = receiveDiscoverReply(socket, 1500);
+            }
+          }
+          if (found != null) out = found;
+        } catch (Exception ignored) {
+          android.util.Log.w("NomotoDiscover", "discover failed: " + ignored);
+        }
       }
-      try (DatagramSocket socket = new DatagramSocket()) {
-        socket.setBroadcast(true);
-        socket.setSoTimeout(Math.max(200, timeoutMs));
-        byte[] probe = DISCOVER_MAGIC.getBytes(StandardCharsets.UTF_8);
-        DatagramPacket pkt = new DatagramPacket(probe, probe.length, InetAddress.getByName(host), udpPort);
-        socket.send(pkt);
+      call.resolve(out);
+    });
+  }
 
-        byte[] recv = new byte[4096];
+  /** 等一个发现回包；超时返回 null。只接受协议字段合法的 JSON，杂包忽略。 */
+  private JSObject receiveDiscoverReply(DatagramSocket socket, int timeoutMs) {
+    long deadline = System.currentTimeMillis() + timeoutMs;
+    byte[] recv = new byte[4096];
+    while (true) {
+      long left = deadline - System.currentTimeMillis();
+      if (left <= 0) return null;
+      try {
+        socket.setSoTimeout((int) left);
         DatagramPacket reply = new DatagramPacket(recv, recv.length);
         socket.receive(reply);
-        String jsonText = new String(reply.getData(), 0, reply.getLength(), StandardCharsets.UTF_8);
-        JSONObject parsed = new JSONObject(jsonText);
+        JSONObject parsed = new JSONObject(new String(reply.getData(), 0, reply.getLength(), StandardCharsets.UTF_8));
+        if (!"nomoto-wifi-pair-v1".equals(parsed.optString("protocol")) || parsed.optInt("tcpPort", 0) <= 0) continue;
         JSObject out = new JSObject();
         out.put("found", true);
         out.put("host", reply.getAddress().getHostAddress());
@@ -180,13 +211,35 @@ public class AutoLoopVpnBridge extends Plugin {
         out.put("consoleName", parsed.optString("consoleName", "同 Wi-Fi 控制台"));
         out.put("peerId", parsed.optString("peerId", ""));
         out.put("hostPubKeyFp", parsed.optString("hostPubKeyFp", ""));
-        call.resolve(out);
-      } catch (Exception ignored) {
-        JSObject out = new JSObject();
-        out.put("found", false);
-        call.resolve(out);
+        return out;
+      } catch (java.net.SocketTimeoutException e) {
+        return null;
+      } catch (Exception e) {
+        // 非本协议的包：继续等
       }
-    });
+    }
+  }
+
+  /** 取 Wi-Fi 网卡（wlan*）的私网 IPv4 前三字节；蜂窝等其他网卡不参与（配对只发生在同一 Wi-Fi 内）。 */
+  private byte[] localIpv4Prefix() throws java.net.SocketException {
+    for (java.net.NetworkInterface nif : Collections.list(java.net.NetworkInterface.getNetworkInterfaces())) {
+      if (!nif.isUp() || !nif.getName().startsWith("wlan")) continue;
+      for (InetAddress a : Collections.list(nif.getInetAddresses())) {
+        if (a instanceof java.net.Inet4Address && a.isSiteLocalAddress()) return a.getAddress();
+      }
+    }
+    return null;
+  }
+
+  /** 明文 HTTP 只许发往私网 IPv4 字面量（应用清单放开了 cleartext，这里是唯一的收口）。 */
+  static boolean isPrivateIpv4Literal(String host) {
+    if (host == null || !host.matches("^\\d{1,3}(\\.\\d{1,3}){3}$")) return false;
+    try {
+      InetAddress a = InetAddress.getByName(host);
+      return a instanceof java.net.Inet4Address && a.isSiteLocalAddress();
+    } catch (Exception e) {
+      return false;
+    }
   }
 
   @PluginMethod
@@ -197,7 +250,7 @@ public class AutoLoopVpnBridge extends Plugin {
     final String deviceName = call.getString("name", "Android 设备");
     final String platform = call.getString("platform", "Android");
 
-    if (host == null || host.isEmpty() || tcpPort <= 0 || pairCode == null || !pairCode.matches("^\\d{6}$")) {
+    if (host == null || !isPrivateIpv4Literal(host) || tcpPort <= 0 || pairCode == null || !pairCode.matches("^\\d{6}$")) {
       call.reject("请输入有效的同 Wi-Fi 控制台地址与 6 位数字对位码", "INVALID_PAIR_INPUT");
       return;
     }
@@ -216,16 +269,23 @@ public class AutoLoopVpnBridge extends Plugin {
         String challengeId = hello.getString("challengeId");
         String serverPubB64 = hello.getString("serverPubKey");
 
-        KeyPairGenerator kpg = KeyPairGenerator.getInstance("X25519");
-        KeyPair clientKp = kpg.generateKeyPair();
-        String clientPubB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(clientKp.getPublic().getEncoded());
+        // 系统 JCA 在部分机型（含 vivo）没有 X25519：改用已随 security-crypto 打进包里的 Tink。
+        // 线上格式是 SPKI DER = 固定 12 字节前缀 + 32 字节裸公钥。
+        byte[] clientPriv = com.google.crypto.tink.subtle.X25519.generatePrivateKey();
+        byte[] clientPubRaw = com.google.crypto.tink.subtle.X25519.publicFromPrivate(clientPriv);
+        byte[] clientSpki = new byte[X25519_SPKI_PREFIX.length + 32];
+        System.arraycopy(X25519_SPKI_PREFIX, 0, clientSpki, 0, X25519_SPKI_PREFIX.length);
+        System.arraycopy(clientPubRaw, 0, clientSpki, X25519_SPKI_PREFIX.length, 32);
+        String clientPubB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(clientSpki);
 
-        PublicKey serverPub = KeyFactory.getInstance("X25519")
-            .generatePublic(new X509EncodedKeySpec(Base64.getUrlDecoder().decode(serverPubB64)));
-        KeyAgreement ka = KeyAgreement.getInstance("X25519");
-        ka.init(clientKp.getPrivate());
-        ka.doPhase(serverPub, true);
-        byte[] sharedSecret = ka.generateSecret();
+        byte[] serverSpki = Base64.getUrlDecoder().decode(serverPubB64);
+        if (serverSpki.length != X25519_SPKI_PREFIX.length + 32
+            || !java.util.Arrays.equals(java.util.Arrays.copyOf(serverSpki, X25519_SPKI_PREFIX.length), X25519_SPKI_PREFIX)) {
+          call.reject("控制台临时公钥格式无效", "INVALID_PUBLIC_KEY");
+          return;
+        }
+        byte[] sharedSecret = com.google.crypto.tink.subtle.X25519.computeSharedSecret(
+            clientPriv, java.util.Arrays.copyOfRange(serverSpki, X25519_SPKI_PREFIX.length, serverSpki.length));
 
         byte[] codeBytes = pairCode.getBytes(StandardCharsets.UTF_8);
         ByteBuffer ikmBuf = ByteBuffer.allocate(sharedSecret.length + codeBytes.length);

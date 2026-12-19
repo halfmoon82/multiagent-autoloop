@@ -12,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createVpnServiceServer } from '../vpn-service/src/server.mjs';
 import { createConsoleServer, resolveMobileAsset } from '../src/server.mjs';
+import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen } from './helpers.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -125,6 +126,7 @@ test('端到端：同 Wi-Fi 6 位码绑定（切中转无缝续连且 consoleId 
     ownerKey: 'owner-secret',
     sourceKey: 'source-secret',
     root: consoleRoot,
+    publicHost: 'old.example.com',
     rulesFile,
     consoleName: '家里主力控制台',
     wifiPair: { allowLoopback: true, bindHost: '127.0.0.1' },
@@ -137,6 +139,27 @@ test('端到端：同 Wi-Fi 6 位码绑定（切中转无缝续连且 consoleId 
     'x-console-request': '1',
     origin: consoleUrl,
   };
+
+  const unavailableRemote = await fetch(`${consoleUrl}/api/devices/bindings`, {
+    method: 'POST', headers: adminWriteHeaders, body: JSON.stringify({ mode: 'remote' }),
+  });
+  assert.equal(unavailableRemote.status, 503, '中转未启用时不能回退到旧域名二维码');
+
+  const lanOnly = await fetch(`${consoleUrl}/api/devices/vpn`, {
+    method: 'POST', headers: adminWriteHeaders, body: JSON.stringify({ enabled: true }),
+  });
+  assert.equal(lanOnly.status, 200);
+  const noRelay = await fetch(`${consoleUrl}/api/devices/bindings`, {
+    method: 'POST', headers: adminWriteHeaders, body: JSON.stringify({ mode: 'remote' }),
+  });
+  assert.equal(noRelay.status, 503, '没有中转时远端二维码不能回退旧域名');
+  const lanBinding = await fetch(`${consoleUrl}/api/devices/bindings`, {
+    method: 'POST', headers: adminWriteHeaders, body: JSON.stringify({ mode: 'wifi' }),
+  });
+  const lanBody = await lanBinding.json();
+  assert.equal(lanBinding.status, 201);
+  assert.match(lanBody.pairCode, /^\d{6}$/);
+  assert.equal(lanBody.wifiPair.active, true);
 
   // 1) 管理后台开启官方免域名应用级 VPN 通道
   const enableRes = await fetch(`${consoleUrl}/api/devices/vpn`, {
@@ -157,17 +180,12 @@ test('端到端：同 Wi-Fi 6 位码绑定（切中转无缝续连且 consoleId 
   const bindGen1 = await (await fetch(`${consoleUrl}/api/devices/bindings`, {
     method: 'POST',
     headers: adminWriteHeaders,
-    body: '{}',
+    body: JSON.stringify({ mode: 'wifi' }),
   })).json();
   assert.match(bindGen1.pairCode, /^\d{6}$/);
-  assert.ok(bindGen1.qrPayload.startsWith('autoloop://bind?'));
-  assert.equal(bindGen1.backupCode, bindGen1.qrPayload);
+  assert.equal(bindGen1.qrPayload, undefined, '同网配对不返回二维码载荷');
   assert.equal(bindGen1.wifiPair?.active, true);
   assert.ok(bindGen1.wifiPair?.tcpPort > 0);
-  const parsedOfficial = parseOfficialBindCode(bindGen1.backupCode);
-  assert.equal(parsedOfficial.kind, 'official-vpn');
-  assert.equal(parsedOfficial.peerId, enabledBody.vpn.peerId);
-  assert.equal(parsedOfficial.consoleId, expectedConsoleId);
 
   // 3) 方式一：同 Wi-Fi 自动发现 + 6 位对位码加密绑定（零明文令牌，一次配齐局域网直连与外网中转凭证）
   clientBridge = createVpnClientBridge({ dir: clientDir });
@@ -192,15 +210,7 @@ test('端到端：同 Wi-Fi 6 位码绑定（切中转无缝续连且 consoleId 
   assert.ok(wifiBound.lanOrigin, '同 Wi-Fi 配对必须同时交付局域网直连地址');
   assert.equal(wifiBound.vpnRoute, relayOrigin, '同 Wi-Fi 配对必须同时交付外网 vpn-service 寻址');
 
-  // 单次消费门禁：6 位码兑换成功后，同一 bindingId 的备用绑定码/二维码立即失效返回 409
-  await assert.rejects(
-    () => clientBridge.bindWithOfficialCode({
-      bindCode: bindGen1.backupCode,
-      name: '重复兑换设备',
-      platform: 'Android',
-    }),
-    err => err.status === 409,
-  );
+  // 重复消费与配对窗口关闭由 wifi-6digit-pair.test.mjs 覆盖。
 
   // 移动端 ConsoleRegistry 统一按 peerId 派生稳定 consoleId，使内外网切换共享同一令牌与草稿分区
   const memStore = new Map();
@@ -275,6 +285,8 @@ test('端到端：同 Wi-Fi 6 位码绑定（切中转无缝续连且 consoleId 
     headers: adminWriteHeaders,
     body: '{}',
   })).json();
+  assert.equal(parseOfficialBindCode(bindGen2.qrPayload).route, relayOrigin);
+  assert.doesNotMatch(bindGen2.qrPayload, /old\.example\.com/);
   const pasteBound = await clientBridge.bindWithOfficialCode({
     bindCode: bindGen2.backupCode,
     name: '无相机 Mac 台式机',
@@ -336,13 +348,13 @@ test('端到端：同 Wi-Fi 6 位码绑定（切中转无缝续连且 consoleId 
   assert.equal(formatRouteStateLabel('custom-domain'), '自有域名');
   assert.equal(resolveConsoleRouteLabel({ peerId: null, routeMode: 'custom-domain', connection: 'online' }), '自有域名');
 
-  // 自有域名模式兼容：关闭官方通道后，生成绑定码恢复为 https://<publicHost>/mobile/#bind=<64hex> 或本机 URL
-  const legacyGen = await (await fetch(`${consoleUrl}/api/devices/bindings`, {
+  // 关闭官方通道后禁止回退生成旧域名二维码。
+  const legacyGen = await fetch(`${consoleUrl}/api/devices/bindings`, {
     method: 'POST',
     headers: adminWriteHeaders,
     body: '{}',
-  })).json();
-  assert.equal(legacyGen.qrPayload, `${consoleUrl}/mobile/#bind=${legacyGen.token}`);
+  });
+  assert.equal(legacyGen.status, 503);
 });
 
 test('安全边界与卡片接线：x-app-vpn-forward 严格限定 /api/mobile/*、/api/state 劣质卡隐藏与控制面维护卡双端退回、原生桥零系统 VPN 与 Playbook 同步', async t => {
@@ -434,11 +446,13 @@ test('安全边界与卡片接线：x-app-vpn-forward 严格限定 /api/mobile/*
     return json(res, { ok: true });
   });
 
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
   server = createConsoleServer({
     hubUrl: hub.url,
     ownerKey: 'owner-secret',
     sourceKey: 'source-secret',
     root,
+    deviceAuth,
     rulesFile,
     projectRoots: [root],
   }, false);
@@ -474,11 +488,7 @@ test('安全边界与卡片接线：x-app-vpn-forward 严格限定 /api/mobile/*
   assert.equal(JSON.parse(postedEvents[0].detail).kind, 'card.delegate.control-plane');
 
   // 绑定一台移动设备并用 x-app-vpn-forward: 1 调用 /api/mobile/cards/903/delegate
-  const qr = await (await fetch(`${url}/api/devices/bindings`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-console-request': '1', origin: url },
-    body: '{}',
-  })).json();
+  const qr = deviceAuth.createBinding();
   const bound = await (await fetch(`${url}/api/mobile/bind`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-forwarded-proto': 'https', 'x-app-vpn-forward': '1' },
@@ -505,7 +515,7 @@ test('安全边界与卡片接线：x-app-vpn-forward 严格限定 /api/mobile/*
   assert.ok(asset && asset.body.length > 0, 'resolveMobileAsset 必须放行 /mobile/src/features/vpn-bind/index.mjs');
 
   // 5) Android 原生桥 AutoLoopVpnBridge.java 存在且严禁引用操作系统全局 VpnService
-  const javaBridge = readFileSync(path.join(REPO_ROOT, 'mobile/app/native/AutoLoopVpnBridge.java'), 'utf8');
+  const javaBridge = readFileSync(path.join(REPO_ROOT, 'mobile/app/native/java/cool/autoloop/console/vpn/AutoLoopVpnBridge.java'), 'utf8');
   assert.doesNotMatch(javaBridge, /android\.net\.VpnService|\bextends\s+VpnService\b/, '严禁调用 Android 系统全局 VpnService');
   assert.match(javaBridge, /AES\/GCM\/NoPadding/);
 
@@ -597,9 +607,10 @@ test('浏览器端到端（Chromium）：Surface 3 管理后台官方通道开�
   await page.locator('#device-vpn-toggle').click();
   await page.waitForFunction(() => document.getElementById('device-vpn-status')?.textContent?.includes('官方通道在线'));
 
+  await page.locator('#device-pair-create').click();
+  const pairCode = await page.locator('#device-pair-code').getAttribute('data-pair-code');
   await page.locator('#device-qr-create').click();
   await page.locator('#device-qr .qr-grid').waitFor({ state: 'visible' });
-  const pairCode = await page.locator('#device-pair-code').getAttribute('data-pair-code');
   const backupCode = await page.locator('#device-qr-token').inputValue();
   assert.match(pairCode, /^\d{6}$/);
   assert.ok(backupCode.startsWith('autoloop://bind?route='));

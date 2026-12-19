@@ -126,6 +126,13 @@ function mergeManifest(manifestPath, additionsXml) {
       else manifest = manifest.replace(/(<manifest\b[^>]*>)/, `$1\n    ${block}`);
     }
   }
+  // 补充清单里 <application> 自身的属性（如 usesCleartextTraffic）；生成清单已有同名属性则不覆盖。
+  const appAttrs = appMatch ? /^<application\b([^>]*)>/.exec(appMatch[0])?.[1] ?? "" : "";
+  for (const attribute of appAttrs.matchAll(/([\w:]+)="([^"]*)"/g)) {
+    const [, name, value] = attribute;
+    const tag = /<application\b[^>]*>/.exec(manifest)?.[0] ?? "";
+    if (tag && !tag.includes(`${name}="`)) manifest = manifest.replace(/<application\b/, `<application ${name}="${value}"`);
+  }
   if (appInner) {
     if (!/<application\b[^>]*>/.test(manifest)) fail(10, '生成的 AndroidManifest 缺少 <application>，无法合并前台服务声明');
     manifest = manifest.replace(/(<application\b[^>]*>)/, `$1\n    ${appInner}`);

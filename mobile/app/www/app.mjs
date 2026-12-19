@@ -324,6 +324,7 @@ function boot() {
         onTransportError,
         timeline: startup,
         ...(peerFetch ? { fetchImpl: peerFetch } : {}),
+        allowPrivateLanHttp: Boolean(peerMeta?.peerId), // 已绑定 peerId 的局域网应用内通道端点才放行私网 http
       }); // 内部强制 HTTPS / 站点根校验
       const origApi = rawClient.api.bind(rawClient);
       rawClient.api = async key => {

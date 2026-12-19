@@ -1,0 +1,146 @@
+:root {
+  --bg: #f4f6f8;
+  --surface: #ffffff;
+  --ink: #172521;
+  --muted: #607068;
+  --line: #dce4e0;
+  --accent: #157a65;
+  --accent-dark: #0c5c4b;
+  --accent-soft: #e6f4ef;
+  --danger: #b44141;
+  --danger-bg: #fdf0f0;
+  --bar: #eaeeec;
+  font-family: "HarmonyOS Sans SC", "PingFang SC", -apple-system, sans-serif;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); min-height: 100vh; display: flex; flex-direction: column; }
+button, input, select { font: inherit; }
+button { cursor: pointer; }
+
+.hm-tabbar {
+  height: 44px;
+  background: var(--bar);
+  padding: 6px 10px 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+  /* 窄屏下按钮太多时横向滚动，而不是把标签挤成圆点、徽标竖排（真机实测） */
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.hm-tabbar > * { flex: none; }
+.badge { white-space: nowrap; }
+
+.tabs-list { display: flex; align-items: flex-end; gap: 6px; overflow-x: auto; flex: 1 0 auto; min-width: 0; align-self: flex-end; }
+.ctab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 9px 9px 0 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+  background: #dfe5e2;
+  border: 1px solid transparent;
+  border-bottom: 0;
+  white-space: nowrap;
+  max-width: 52vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ctab.active { background: var(--surface); color: var(--ink); border-color: var(--line); }
+
+.console-capsule {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* <600vp 合盖外屏与分屏窄窗：顶层多标签栏退化为快切胶囊，共享同一保活池 */
+html[data-fold-mode="outer"] .tabs-list { display: none; }
+html[data-fold-mode="outer"] .console-capsule { display: inline-flex; }
+html[data-fold-mode="outer"] .add-tab { padding: 4px 8px; font-size: 11.5px; }
+
+.add-tab, .prefs-btn, .notify-perm-pill, .btn-sm {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.btn-sm.primary { background: var(--accent); border-color: var(--accent); color: #ffffff; }
+.dl-entry {
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--accent-dark);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.shell-banner {
+  padding: 7px 12px;
+  background: var(--danger-bg);
+  color: var(--danger);
+  border-bottom: 1px solid #f0caca;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.shell-stage { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.arkweb-slot { flex: 1; min-height: 0; }
+.bind-shell { max-width: 720px; width: 100%; margin: 18px auto; padding: 0 14px; display: flex; flex-direction: column; gap: 12px; }
+.box-inner { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+.bind-form { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+.field { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
+.field input { padding: 7px 10px; border: 1px solid var(--line); border-radius: 7px; }
+.bind-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.subtle { margin: 0; color: var(--muted); font-size: 12.5px; }
+.badge { font-size: 11.5px; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-dark); }
+
+.dl-popup, .prefs-popup {
+  position: fixed;
+  top: 50px;
+  right: 12px;
+  width: 420px;
+  max-width: calc(100vw - 24px);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+  box-shadow: 0 12px 32px rgba(20, 36, 30, 0.16);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dl-popup-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.dl-popup-head h3 { margin: 0; font-size: 14px; }
+.toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; }
+
+/* 带 display 的类（弹层、徽标、胶囊）会盖掉 hidden 属性，导致启动后弹层永远显示（真机验证发现）。必须最后兜底。 */
+[hidden] { display: none !important; }

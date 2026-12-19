@@ -408,3 +408,25 @@ test('lanBindHost 为 0.0.0.0 时 lanOrigin 与中转注册 directEndpoints 自�
   const registeredHost = vpnSvc.hosts.get(appVpn.identity.peerId);
   assert.deepEqual(registeredHost.directEndpoints, [started.lanOrigin]);
 });
+
+test('重启后复用上次的局域网端口，端口被占用时回退到新端口', async t => {
+  const root = makeTempDir(t, 'app-vpn-lan-port-');
+  const store = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const fakeConsole = http.createServer((_req, res) => res.end('{}'));
+  const consolePort = await listen(fakeConsole);
+  t.after(() => closeServer(fakeConsole));
+  const make = () => createAppVpnHost({ root, consolePort, deviceAuth: store, enableLanBridge: true, lanBindHost: '127.0.0.1' });
+
+  const first = make();
+  const firstPort = new URL((await first.start()).lanOrigin).port;
+  await first.stop();
+  const second = make();
+  const secondPort = new URL((await second.start()).lanOrigin).port;
+  assert.equal(secondPort, firstPort, '重启后端口应保持不变，否则已绑定手机的局域网地址会失效');
+
+  const third = make();
+  const thirdPort = new URL((await third.start()).lanOrigin).port;
+  assert.notEqual(thirdPort, firstPort, '端口被占用时必须回退到新端口而不是启动失败');
+  await third.stop();
+  await second.stop();
+});

@@ -1,0 +1,141 @@
+{
+  "plan_id": "2026-12-18-harmony-pura-x-max",
+  "title": "NoMoTo 原生鸿蒙独立客户端与华为 Pura X Max 双面 √2:1 阔屏多控制台工作台",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-18",
+  "decisionRef": "决策卡 d1-pura-x-max-client-form-confirm（2026-12-18T01:41:10.174Z）、d2-pura-x-max-fold-experience（01:53:07.635Z）、d3-pura-x-max-inner-workbench（02:01:07.137Z）；conversation:eb1a3775-2344-4be9-8691-ab4939f93db2 主人 v2～v5 四轮设计审稿定案；opt-chain:opt-bb038c0a31e2fd6018cbd3fa 跨平台只读设计挑战轨 A 工程补漏；2026-12-18T12:51:14+08:00 主人在控制台界面确认计划并放行落盘",
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "design": {
+    "manifestPath": "docs/design/2026-12-18-harmony-pura-x-max/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-18-harmony-pura-x-max/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "harmony-server-push-artifacts-and-update",
+      "title": "控制台服务端鸿蒙 Push Kit REST v3 双平台分流、根级 hap/ 产物下载二进制汇总与 harmony-v 更新检查优雅降级",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "1) 现网 src/device-auth.mjs 硬锁 PUSH_PLATFORMS=['hms']，src/push-dispatch.mjs 硬锁安卓包名 cool.autoloop.console 与 message.android / #Intent;compo= 载荷，HarmonyOS NEXT 原生端无法注册与接收推送。2) src/artifacts.mjs DOWNLOAD_EXTENSIONS 不含 .hap/.app/.sha256 且跨会话汇总默认 includeFiles=false，顶栏下载列表看不到鸿蒙二进制包。3) src/update-check.mjs 仅支持 console/app/desktop 且硬锁 nomoto-*.apk。",
+        "output": "1) src/device-auth.mjs 扩展 PUSH_PLATFORMS=['hms', 'harmony']，兼容登记与更新 platform:'harmony' 设备推送令牌且既有安卓 'hms' 零改动。2) src/push-dispatch.mjs 保留安卓 'hms' 路径 100% 不变；新增 'harmony' 分支读取独立 huaweiHarmony 应用凭据（独立 OAuth 缓存），按 HarmonyOS NEXT Push Kit REST v3 发送通知（请求头 push-type: 0、payload.notification、clickAction:{actionType:1,action:'autoloop.intent.OPEN',data:{consoleOrigin,consoleId,route,tag}}、4000B UTF-8 预算与双层脱敏）及桌面角标（BADGE_KINDS 命中 todo/permission-request 时发 push-type: 6 / badge.setNum），并在状态对象暴露 { harmonyPushConfigured, harmonySelfClassification }（未配凭据仅鸿蒙推送静默降级）。3) src/artifacts.mjs DOWNLOAD_EXTENSIONS 新增 '.hap'、'.app'（严格保持 stat.isFile()/entry.isFile() 仅认单文件包、自动排除 macOS .app 目录）与 '.sha256'；src/server.mjs 跨会话产物/下载查询支持 includeFiles=1 透传 listSessionArtifacts(..., { includeFiles: true })；.gitignore 新增 /hap/。4) src/update-check.mjs TAG_PREFIX 新增 harmony:'harmony-v' 与 pickHarmonyAsset（匹配 /^nomoto-.*\\.(hap|app)$/i 及同名 .sha256）；src/server.mjs /api/mobile/update-check?kind=harmony 在双源尚无公开 harmony-v* Release 时优雅返回 HTTP 200 { ok: true, kind: 'harmony', status: 'no-release', channel: 'internal', currentVersion, hasUpdate: false, message: '当前为个人内部分发构建' }。",
+        "error_behavior": "严禁修改或破坏既有安卓 'hms' 推送报文、OAuth 缓存与 APK 更新检查默认行为；严禁放宽 artifacts.mjs realpath 越界/符号链接逃逸校验或把目录型 macOS .app 当作单文件放行；所有临时文件只写项目工作区内（禁写 /tmp）；不触碰 public/、mobile/ 或 harmony/ 文件。",
+        "acceptance_example": "先 RED 后实现：1) test/push-dispatch.test.mjs 覆盖 'harmony' Push Kit v3 通知/角标报文构建、双应用 OAuth 缓存隔离、未配凭据静默降级、自分类状态字段与 'hms' 零回归；2) test/artifacts.test.mjs 覆盖根级 hap/ 下 .hap/.app(单文件)/.sha256 发现与下载、macOS .app 目录拒绝、listSessionArtifacts includeFiles:true 二进制汇总；3) test/update-check.test.mjs 覆盖 harmony-v Release 资产匹配与无公开 Release 时 HTTP 200 no-release 优雅返回；npm test 与 git diff --check 全绿。",
+        "files": [
+          "src/device-auth.mjs",
+          "src/push-dispatch.mjs",
+          "src/artifacts.mjs",
+          "src/update-check.mjs",
+          "src/server.mjs",
+          ".gitignore",
+          "test/push-dispatch.test.mjs",
+          "test/artifacts.test.mjs",
+          "test/update-check.test.mjs"
+        ]
+      },
+      "issue": 1188,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1188"
+    },
+    {
+      "id": "harmony-stage-shell-and-multiconsole-bridge",
+      "title": "原生鸿蒙独立包名薄 Stage 壳、DMG 同款多控制台保活协议桥、进程内用户态直连通道与两级构建核验脚本",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "1) 主人经 d1-pura-x-max-client-form-confirm 拍板交付独立正式鸿蒙包名的纯正原生鸿蒙客户端（个人自用内部分发装机、预留原地转正上架零返工），且 Pura X Max 尚未到手（暂无真机 UDID .p7b）、GitHub Node 24 CI 无闭源 hvigorw。2) 吸收挑战极值架构与 Surface 3（harmony-app-dmg-full-parity-matrix）：采用对标 desktop/ 的薄原生 Stage 壳 + 每控制台独立存储 ArkWeb 拦截 nomoto://console/* 同源复用控制台前端，严禁纯 ArkUI 分叉重写业务前端、严禁声明麦克风或全局 VPN 权限。",
+        "output": "1) 建立 harmony/ Stage 工程：harmony/AppScope/app.json5 设置 bundleName 为 'cool.autoloop.console.hm'；harmony/entry/src/main/module.json5 仅声明 ohos.permission.INTERNET、ohos.permission.GET_NETWORK_INFO、ohos.permission.ACCESS_BIOMETRIC（严禁出现 ohos.permission.MICROPHONE 与 ohos.permission.MANAGE_VPN），支持 fullscreen/split/floating 窗口模式与 autoloop.intent.OPEN Want 路由。2) harmony/entry/src/main/ets/ 实现 EntryAbility.ets（监听 windowSizeChange 与 foldStatusChange 按 600vp 同步 outer/inner 折叠态）、ConsoleTabPool.ets（多控制台独立存储保活池、热实例上限 + LRU 草稿与滚动快照恢复、单台离线非阻塞重试隔离）、NomotoSchemeHandler.ets（拦截 nomoto://console/* 注入 data-shell='harmony' 与 data-fold-mode，并按与 desktopDevicePath 同构的白名单将 /api/* 映射至 /api/mobile/* 附 x-device-token，硬拦截 /api/devices）、HarmonyTunnelClient.ets（进程内用户态同 Wi-Fi 6 位加密对位码、autoloop://bind 解析与 vpn-service 多路复用流）及 NativeCapabilities.ets（PushKit platform:'harmony' 上报、userAuth 面容/指纹门禁、asset 硬件安全存储解绑 1 秒内断流销毁、scanBarcode/photoViewPicker 识码，JS 原生桥强制校验 isMainFrame && origin === 'nomoto://console' 对插件沙箱 iframe 零暴露）；配套 harmony/entry/src/main/resources/rawfile/shell.html、shell.css、shell.mjs 实现顶层 DMG 多控制台标签栏（<600vp 退化为顶栏快切胶囊共享同一保活池）、三合一新增绑定、下载内容弹窗与独立设备与偏好面板。3) 新增 scripts/build-harmony.mjs（支持 --unsigned-verify 在缺 hvigorw 或缺 ~/.config/autoloop/harmony-signing.env 真机 .p7b 时执行工程结构/权限禁令/协议白名单/ArkTS 语法契约核验并打印 SIGNING_PROFILE_PENDING_DEVICE_UDID 以 exit 0 返回；配置真机 .p7b 后打包输出 hap/nomoto-harmony-<version>-arm64.hap 及同名 .sha256）并更新 docs/install/playbook.md 原生鸿蒙内部分发与转正章节。",
+        "error_behavior": "严禁在仓库内硬编码任何签名证书、私钥或生产令牌；严禁在 module.json5 声明麦克风或全局 VPN 权限；严禁向非顶层 frame 暴露原生凭据/通知/扫码桥；临时文件一律写项目工作区内（禁写 /tmp）；不触碰 src/、public/ 或 mobile/ 文件。",
+        "acceptance_example": "先 RED 后实现：新增 test/harmony-shell-contract.test.mjs 在标准 Node 24 npm test 中断言——① app.json5 包名为 cool.autoloop.console.hm 且 module.json5 零 ohos.permission.MICROPHONE / 零 ohos.permission.MANAGE_VPN；② NomotoSchemeHandler 路由白名单与 desktop/src/device-view.mjs desktopDevicePath 完全一致且拦截 /api/devices；③ NativeCapabilities 顶层 isMainFrame + nomoto://console 来源守卫生效；④ node scripts/build-harmony.mjs --unsigned-verify 退出码为 0 并输出 SIGNING_PROFILE_PENDING_DEVICE_UDID；设计 verifier Surface 3 通过，npm test 与 git diff --check 全绿。",
+        "design": {
+          "surfaceIds": [
+            "harmony-app-dmg-full-parity-matrix"
+          ]
+        },
+        "files": [
+          "harmony/AppScope/app.json5",
+          "harmony/build-profile.json5",
+          "harmony/hvigorfile.ts",
+          "harmony/entry/src/main/module.json5",
+          "harmony/entry/src/main/ets/EntryAbility.ets",
+          "harmony/entry/src/main/ets/ConsoleTabPool.ets",
+          "harmony/entry/src/main/ets/NomotoSchemeHandler.ets",
+          "harmony/entry/src/main/ets/HarmonyTunnelClient.ets",
+          "harmony/entry/src/main/ets/NativeCapabilities.ets",
+          "harmony/entry/src/main/resources/rawfile/shell.html",
+          "harmony/entry/src/main/resources/rawfile/shell.css",
+          "harmony/entry/src/main/resources/rawfile/shell.mjs",
+          "scripts/build-harmony.mjs",
+          "docs/install/playbook.md",
+          "test/harmony-shell-contract.test.mjs"
+        ]
+      },
+      "issue": 1189,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1189"
+    },
+    {
+      "id": "pura-dual-screen-adaptive-workbench",
+      "title": "Pura X Max 外屏精简 5 栏多活跃 DAG 膨出环、内屏左竖向图标轨与 38px 单行会话顶栏波次环开关项目任务进度及四视口回归",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "1) 主人经 v2～v5 四轮审稿定稿 Pura X Max 双面 √2:1 工作台（Surface 1 外屏 1264×1848 / <600vp 分屏 440×640；Surface 2 内屏 2584×1828 14:10 横阔 / 1828×2584 10:14 竖阔）：鸿蒙端零语音按钮、无独立产物 Tab、外屏精简 5 栏底栏与多活跃 DAG 粘性胶囊秒切 RING_BULGE 膨出环、内屏左竖向图标轨 7 工作区、会话顶栏硬锁 38px 单行 nowrap 且默认收起右侧栏、点波次环图标按钮按需展开/收起『项目任务进度』、全端纯生产标准文案。2) 吸收挑战 C2/C3/C4：严格限定在 html[data-shell='harmony'] 下生效，确保常规网页、Mac DMG 与现有安卓 mobile/app/www 100% 零回归。",
+        "output": "1) 在 public/app.mjs、public/index.html、public/styles.css 支持鸿蒙壳模式（原生注入或 URL ?shell=harmony 设置 document.documentElement.dataset.shell = 'harmony'，并随视口 <600 / >=600 自动同步 data-fold-mode='outer' | 'inner'）：在 html[data-shell='harmony'] 下全界面隐藏 .voice-mic 并跳过自建语音按钮挂载，同时完整保留 dom-stable 输入聚焦/IME 组词/[data-inline-prompt] 防刷新失焦锁；在 .navigation 新增默认隐藏的鸿蒙专属一级导航项 [data-view='dag']（仅 html[data-shell='harmony'] 显示）。2) data-fold-mode='outer'（<600vp，覆盖 5.4 英寸外屏与分屏窄窗）：底栏固定精简 5 栏（overview / sessions / dag / cards / admin，隐藏 rules 与 runs，无独立产物 Tab）；在 public/progress-view.mjs 与 public/dag.css 为 DAG 视图渲染顶部粘性横向在途 DAG 切换胶囊条（[data-harmony-dag-capsule]）+ 单主舞台完整 RING_BULGE 扇区点击膨出 SVG 圆环 + 紧邻下方节点详情 + 底部已归档任务环折叠（零横滑冲突）；外屏会话列表与会话详情无缝切换并完整保留新建会话、三类筛选、归档恢复、会话插件一键导入与无源沙箱切换、本会话产物、100 倍挑战与放行/派发。3) data-fold-mode='inner'（>=600vp，覆盖 7.7 英寸 √2:1 横阔与竖阔内屏）：.navigation 转为左侧 54px 深色竖向图标导航轨承载 7 大工作区；会话工作区左侧会话列表定宽 212px（可收成 28px 窄条），会话顶栏硬锁 height: 38px; flex-wrap: nowrap 单行不折行（右侧紧凑并列详情、产物、插件、SVG 波次环图标按钮 [data-harmony-progress-toggle]、100倍挑战与确认放行/派发按钮绝不掉行）；右侧 276px 副栏默认收起（100% 宽度给对话），点击 [data-harmony-progress-toggle] 按需展开/收起标题严格为『项目任务进度』的实时任务环与四组动态面板（点击插件或产物按钮对应展开/收起无源沙箱插件面板或本会话产物）；动态切换 data-fold-mode 时零销毁重建会话 DOM，100% 保留当前会话、滚动位置、未发草稿与卡片已选进度。4) 新增 test/browser-harmony-pura.spec.mjs 并追加到 package.json test:browser。",
+        "error_behavior": "未带 data-shell='harmony' 的桌面浏览器与 Mac DMG 界面、6 项导航及 .voice-mic 必须保持 100% 原样零变化；严禁新增未在 src/server.mjs FILES 白名单注册的 public/*.mjs 文件；浏览器测试读写定时重建节点必须用单个原子 page.evaluate 通过 test/browser-atomic-lint.test.mjs；不触碰 src/、mobile/ 或 harmony/ 文件；临时文件禁写 /tmp。",
+        "acceptance_example": "先 RED 后实现：test/browser-harmony-pura.spec.mjs 自动化验证——① ?shell=harmony 在 1264×1848 与 440×640 视口下呈现 5 栏底栏、零可见 .voice-mic、多活跃 DAG [data-harmony-dag-capsule] 点选秒切 RING_BULGE 膨出环及会话插件/产物完整可用；② 在 2584×1828 与 1828×2584 视口下呈现左侧竖向 7 工作区图标轨、会话顶栏单行高度 38px 不换行、默认收起右侧副栏、点击 [data-harmony-progress-toggle] 展开『项目任务进度』再点收起；③ 从 2584×1828 动态切至 1264×1848 再切至 440×640 期间输入框草稿与卡片选项 100% 保留；④ 无 ?shell=harmony 的默认页面 6 项导航与既有 browser 回归全绿；设计 verifier Surface 1 & Surface 2、npm test、npm run test:browser 与 git diff --check 全绿。",
+        "design": {
+          "surfaceIds": [
+            "pura-outer-5tab-multidag-and-plugins",
+            "pura-inner-dmg-multiconsole-and-left-rail"
+          ]
+        },
+        "files": [
+          "public/index.html",
+          "public/styles.css",
+          "public/dag.css",
+          "public/app.mjs",
+          "public/views.mjs",
+          "public/progress-view.mjs",
+          "package.json",
+          "test/browser-harmony-pura.spec.mjs"
+        ]
+      },
+      "issue": 1190,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1190"
+    },
+    {
+      "id": "integration-review",
+      "title": "只读整合审阅：3 个业务节点合并证据、3 设计面主备校验器、四视口双屏连续性、鸿蒙无签名编译契约及安卓/网页零回归把关",
+      "depends_on": [
+        "harmony-server-push-artifacts-and-update",
+        "harmony-stage-shell-and-multiconsole-bridge",
+        "pura-dual-screen-adaptive-workbench"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "Wave 1 全部 3 个业务节点（#1188、#1189、#1190）实际合入 main 的提交与独立审阅结论、可交互 3 设计面基线 docs/2026-12-18-harmony-pura-x-max-design.html 与主备 verifier、跨平台设计挑战 opt-bb038c0a31e2fd6018cbd3fa 补漏清单。",
+        "output": "1) 逐节点核对真实合并到 main 的 PR 与 commit SHA 及独立审阅 P0–P2 清零证据。2) 核对 harmony/ Stage 壳 NomotoSchemeHandler 路由白名单、PushKit platform:'harmony'、下载汇总 includeFiles=1 与 src/ 服务端实现端到端精确对齐，module.json5 零 MICROPHONE / 零 MANAGE_VPN 权限且原生桥仅向顶层 nomoto://console 开放，mobile/app/www 安卓目录 0 行被改且常规桌面网页零回归。3) 完整复跑 npm test、npm run test:browser、node scripts/build-harmony.mjs --unsigned-verify、git diff --check 四套验收命令并核对 3 设计面主备 verifier 全通过，输出只读整合审阅报告与 Pura X Max 真机到手后签名装机终验步骤。",
+        "error_behavior": "发现任何满足拦截三条件的 P0–P2 缺陷、安全越权、跨节点协议错位或 Playbook 漏更新时，按原 DAG 整合审阅返工契约报 waiting(anchor=upstream) 触发修复复审；全程保持工作区只读，临时文件禁写 /tmp。",
+        "acceptance_example": "输出完整只读整合审阅报告：列出 #1188/#1189/#1190 合并 PR 与 commit SHA、3 设计面主备 verifier 结果、四套验收命令实际通过数、安卓/网页零回归证据及真机 UDID 签名待验收步骤；工作区零修改。",
+        "files": []
+      },
+      "issue": 1191,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1191"
+    }
+  ],
+  "epic_issue": 1187,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1187"
+}

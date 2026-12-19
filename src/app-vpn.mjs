@@ -807,16 +807,23 @@ export function createAppVpnHost({
     async start() {
       running = true;
       if (enableLanBridge && !lanServer) {
-        lanServer = http.createServer(handleLanHttpRequest);
-        await new Promise((resolve, reject) => {
-          lanServer.once('error', reject);
-          lanServer.listen(lanPort, lanBindHost, () => {
-            const addr = lanServer.address();
-            const hostForUrl = resolveLanAdvertiseHost(lanBindHost, getNetworkInterfaces());
-            lanOrigin = `http://${hostForUrl}:${addr.port}`;
-            resolve();
-          });
+        // 复用上次的局域网端口，避免重启后已绑定手机里的 lanOrigin 失效；被占用时才换随机端口
+        const lanPortFile = path.join(path.dirname(keyFile || path.join(root, 'vpn-host-key.json')), 'vpn-lan-port');
+        let savedPort = 0;
+        try { savedPort = Number.parseInt(readFileSync(lanPortFile, 'utf8'), 10) || 0; } catch { /* 首次启动 */ }
+        const listenOn = port => new Promise((resolve, reject) => {
+          const srv = http.createServer(handleLanHttpRequest);
+          srv.once('error', reject);
+          srv.listen(port, lanBindHost, () => resolve(srv));
         });
+        if (lanPort === 0 && savedPort > 0) {
+          lanServer = await listenOn(savedPort).catch(() => null);
+        }
+        lanServer = lanServer || await listenOn(lanPort);
+        const addr = lanServer.address();
+        const hostForUrl = resolveLanAdvertiseHost(lanBindHost, getNetworkInterfaces());
+        lanOrigin = `http://${hostForUrl}:${addr.port}`;
+        try { writeFileSync(lanPortFile, String(addr.port), { mode: 0o600 }); } catch { /* 记不住只影响下次端口是否稳定 */ }
       }
       if (relayOrigin) {
         await registerAndConnectRelay();

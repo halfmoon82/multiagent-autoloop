@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
 import { createConsoleServer } from '../src/server.mjs';
+import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -279,12 +280,14 @@ test('Mac Electron 禁 prompt 环境下：待办结案、规则暂停、设计�
     dispose() {},
   };
 
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
   const server = createConsoleServer({
     hubUrl: hub.url,
     ownerKey: 'owner-k',
     sourceKey: 'source-k',
     rulesFile: path.join(root, 'rules.json'),
     root,
+    deviceAuth,
     projectRoots: [root],
     designConfirm: {
       annotate(list) { return list; },
@@ -299,16 +302,8 @@ test('Mac Electron 禁 prompt 环境下：待办结案、规则暂停、设计�
   }, sessions);
 
   // 预置一台已绑定授权设备供管理后台重命名测试
-  const binding = server.deviceAuth?.createBinding
-    ? null
-    : null;
   const url = await listen(server);
-  const bindCreateRes = await fetch(`${url}/api/devices/bindings`, {
-    method: 'POST',
-    headers: { 'x-console-request': '1', 'content-type': 'application/json' },
-    body: '{}',
-  });
-  const bindCreate = await bindCreateRes.json();
+  const bindCreate = deviceAuth.createBinding();
   const bindRes = await fetch(`${url}/api/devices/bind`, {
     method: 'POST',
     headers: { 'x-console-request': '1', 'content-type': 'application/json' },

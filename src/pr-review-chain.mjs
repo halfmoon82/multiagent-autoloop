@@ -183,6 +183,16 @@ function verdictOfLine(line) {
     return { kind: 'rework-done', count: cnt ? Number(cnt[1]) : null, line };
   }
   if (/^(REWORK-BLOCKED|BLOCKED):/.test(line)) return { kind: 'blocked', line };
+  // 结论接在过程说明后面（「…占位。VERDICT: CHANGES」）：中台回执只保留最后一条消息的第一行，
+  // 行首判定认不到就整轮变 unknown（2026-12-18 实证 run 62500：OpenMontage PR #10 第 2 轮复审的 P1
+  // 至今没人返工，链静默停摆）。只放宽 CHANGES——漏判会让整条链停摆且没人发现，误判最多多跑一轮返工；
+  // MERGED / CLEAN 仍要求行首，避免把过程里顺口提到的词当成已合并。
+  if (/(?:^|[\s。；;：:、，,])VERDICT[:：]\s*CHANGES\s*$/i.test(line)) return { kind: 'changes', line };
+  // 返工轮的 REWORK-DONE 同样常被接在句末（run 62711：`…context.REWORK-DONE: 2`）。
+  // 放宽它的代价很小：误判最多多派一轮复审（复审会按当时 head 重新判定）；漏判时 head 变动的兜底还在，
+  // 但作者少一次「返工完成」的回传。MERGED 不放宽——误判成已合并会把条目结案、把作者叫去回收 worktree，
+  // 比漏判更糟，宁可等占位对账按 PR 实际状态收尾。
+  if ((m = /(?:^|[\s。；;：:、，,.])REWORK-DONE[:：]\s*(\d+)\s*$/i.exec(line))) return { kind: 'rework-done', count: Number(m[1]), line };
   return null;
 }
 

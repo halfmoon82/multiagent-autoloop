@@ -125,8 +125,13 @@ export function renderRules(snapshot, rules, models = {}) {
     card.append(top, description, meta, actions); return card;
   });
 }
-// 语音按钮：事件委托由 voice-ui.mjs 统一处理；是否可用在点击时才检查（环境不满足时显示原因，不隐藏）。
-function micButton() { const node = el('button', 'button secondary voice-mic', '🎤'); node.type = 'button'; node.title = '语音输入'; node.setAttribute('aria-label', '语音输入'); return node; }
+// 语音按钮：事件委托由 voice-ui.mjs 统一处理；鸿蒙壳 html[data-shell='harmony'] 下统一走系统输入法语音，跳过自建按钮挂载。
+const isHarmonyShell = () => typeof document !== 'undefined' && document.documentElement?.dataset?.shell === 'harmony';
+function micButton() {
+  if (isHarmonyShell()) return document.createDocumentFragment();
+  const node = el('button', 'button secondary voice-mic', '🎤');
+  node.type = 'button'; node.title = '语音输入'; node.setAttribute('aria-label', '语音输入'); return node;
+}
 function button(text, action, id, style = 'secondary', disabled = false) { const node = el('button', `button ${style}`, text); node.type = 'button'; node.dataset.action = action; node.dataset.id = id; node.disabled = disabled; return node; }
 export function renderRuns(snapshot, rules = []) {
   const runs = snapshot.runs || [];
@@ -198,7 +203,7 @@ export function extractFinalReportMeta(message) {
   };
 }
 
-function renderArtifactPanel(sessionId, artifactsPanel) {
+export function renderArtifactPanel(sessionId, artifactsPanel) {
   const panel = el('div', 'artifact-panel');
   panel.setAttribute('aria-label', '会话产物文件');
   if (!artifactsPanel.files.length) panel.append(el('p', 'row-meta', '没有找到会话产物文件。'));
@@ -656,10 +661,119 @@ function designDispatchButtonSpec(dispatch, ui = null) {
   };
 }
 
-export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '', pending = [], attachments = [], dispatchState = null } = {}) {
+function buildHarmonyWaveRingSvg() {
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('width', '14');
+  svg.setAttribute('height', '14');
+  svg.setAttribute('viewBox', '0 0 18 18');
+  svg.setAttribute('aria-hidden', 'true');
+  const bg = document.createElementNS(NS, 'circle');
+  bg.setAttribute('cx', '9'); bg.setAttribute('cy', '9'); bg.setAttribute('r', '6');
+  bg.setAttribute('fill', 'none'); bg.setAttribute('stroke', '#bdd8cc'); bg.setAttribute('stroke-width', '2.6');
+  const arc = document.createElementNS(NS, 'circle');
+  arc.setAttribute('cx', '9'); arc.setAttribute('cy', '9'); arc.setAttribute('r', '6');
+  arc.setAttribute('fill', 'none'); arc.setAttribute('stroke', '#137c64'); arc.setAttribute('stroke-width', '2.6');
+  arc.setAttribute('stroke-dasharray', '24 38'); arc.setAttribute('transform', 'rotate(-90 9 9)');
+  svg.append(bg, arc);
+  return svg;
+}
+
+// 鸿蒙端会话工作区 38px nowrap 单行顶栏：标题单行省略，右侧紧凑并列详情、产物、插件、波次环按钮（项目任务进度）、100倍挑战与放行/派发。
+export function buildHarmonySessionTopbar(session, { dispatchState = null, harmonyUi = null, closed = false } = {}) {
+  const bar = el('div', 'harmony-session-topbar');
+  const left = el('div', 'harmony-ws-title');
+  const backBtn = el('button', 'harmony-ws-btn harmony-back-btn', '‹');
+  backBtn.type = 'button';
+  backBtn.dataset.action = 'harmony-back-sessions';
+  backBtn.dataset.id = session.id;
+  backBtn.title = '返回会话列表';
+  backBtn.setAttribute('aria-label', '返回会话列表');
+  const titleStrong = el('strong', '', sessionTitle(session));
+  titleStrong.title = sessionTitle(session);
+  const kindBadge = badge(SESSION_KIND_LABELS[session.kind] || '调度', session.status === 'error' ? 'bad' : session.status === 'idle' ? 'good' : '');
+  left.append(backBtn, titleStrong, kindBadge);
+
+  const actions = el('div', 'harmony-ws-actions');
+  const subMode = harmonyUi?.subpaneMode || 'none';
+  const metaOpen = Boolean(harmonyUi?.metaOpen);
+  const pluginOpen = Boolean(harmonyUi?.pluginOpen);
+  const artCount = harmonyUi?.artifactsCount;
+
+  const mkBtn = (text, action, cls = '') => {
+    const b = el('button', `harmony-ws-btn ${cls}`.trim(), text);
+    b.type = 'button';
+    b.dataset.action = action;
+    b.dataset.id = session.id;
+    return b;
+  };
+
+  const infoBtn = mkBtn('详情', 'harmony-session-info', metaOpen ? 'active' : '');
+  infoBtn.title = '会话详情';
+  infoBtn.setAttribute('aria-expanded', metaOpen ? 'true' : 'false');
+
+  const artBtn = mkBtn(Number.isFinite(artCount) && artCount > 0 ? `📄 ${artCount}` : '📄 产物', 'harmony-toggle-artifacts', subMode === 'artifacts' ? 'active' : '');
+  artBtn.title = '产物';
+  artBtn.setAttribute('aria-label', '产物');
+  artBtn.setAttribute('aria-expanded', subMode === 'artifacts' ? 'true' : 'false');
+
+  const plugBtn = mkBtn('🔌', 'harmony-toggle-plugins', pluginOpen ? 'active' : '');
+  plugBtn.title = '会话插件';
+  plugBtn.setAttribute('aria-label', '会话插件');
+  plugBtn.setAttribute('aria-expanded', pluginOpen ? 'true' : 'false');
+
+  const progressBtn = mkBtn('', 'harmony-toggle-progress', `harmony-progress-btn${subMode === 'progress' ? ' active' : ''}`);
+  progressBtn.dataset.harmonyProgressToggle = '1';
+  progressBtn.title = '项目任务进度';
+  progressBtn.setAttribute('aria-label', '项目任务进度');
+  progressBtn.setAttribute('aria-expanded', subMode === 'progress' ? 'true' : 'false');
+  progressBtn.append(buildHarmonyWaveRingSvg());
+
+  actions.append(infoBtn, artBtn, plugBtn, progressBtn);
+
+  if ((session.kind || 'scheduling') === 'design' && !closed) {
+    const spec = designChallengeButtonSpec(session.designChallenge);
+    const challengeBtn = mkBtn('100倍挑战', 'design-challenge', spec.color === 'green' ? 'soft' : '');
+    challengeBtn.disabled = spec.disabled;
+    challengeBtn.dataset.challengeColor = spec.color;
+    challengeBtn.dataset.challengeStatus = spec.status;
+    if (spec.phase) challengeBtn.dataset.challengePhase = spec.phase;
+    if (spec.wishDigest) challengeBtn.dataset.wishDigest = spec.wishDigest;
+    challengeBtn.title = spec.reason || spec.text;
+    actions.append(challengeBtn);
+
+    if (!session.planApproved) {
+      const approveBtn = mkBtn('确认计划 · 放行落盘', 'approve-plan', 'primary');
+      approveBtn.title = '确认计划 · 放行落盘';
+      actions.append(approveBtn);
+    } else {
+      const dispatchSpec = designDispatchButtonSpec(session.designDispatch, dispatchState);
+      if (dispatchSpec) {
+        const dispatchBtn = mkBtn(dispatchSpec.text, 'dispatch-plan', dispatchSpec.color === 'green' ? 'primary' : '');
+        dispatchBtn.disabled = dispatchSpec.disabled;
+        dispatchBtn.dataset.dispatchState = dispatchSpec.state;
+        dispatchBtn.dataset.dispatchColor = dispatchSpec.color;
+        if (dispatchSpec.planId) dispatchBtn.dataset.planId = dispatchSpec.planId;
+        if (dispatchSpec.runId) dispatchBtn.dataset.runId = dispatchSpec.runId;
+        if (dispatchSpec.reason) dispatchBtn.title = dispatchSpec.reason;
+        actions.append(dispatchBtn);
+      }
+    }
+  }
+
+  bar.append(left, actions);
+  return bar;
+}
+
+export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '', pending = [], attachments = [], dispatchState = null, harmonyUi = null } = {}) {
   const card = el('article', 'run-card session-card');
   card.dataset.session = session.id; card.dataset.ws = `s:${session.id}`;
-  const top = el('div', 'run-top');
+  const harmony = isHarmonyShell();
+  const closed = ['closing', 'closed'].includes(session.status);
+  if (harmony) {
+    card.append(buildHarmonySessionTopbar(session, { dispatchState, harmonyUi, closed }));
+  }
+  const top = el('div', `run-top${harmony && !harmonyUi?.metaOpen ? ' harmony-meta-hidden' : ''}`);
   const title = el('div');
   const status = session.statusText || session.status || '未知';
   title.append(
@@ -668,7 +782,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     el('div', 'row-meta', `${SESSION_KIND_LABELS[session.kind] || '调度'}会话 · ACP · ${session.sessionId || '未识别'} · ${formatTime(session.createdAt)}${session.stopReason ? ` · ${session.stopReason}` : ''}`),
   );
   top.append(title, badge(status, session.status === 'error' ? 'bad' : session.status === 'idle' ? 'good' : ''));
-  const meta = el('div', 'rule-meta');
+  const meta = el('div', `rule-meta${harmony && !harmonyUi?.metaOpen ? ' harmony-meta-hidden' : ''}`);
   const projectChip = el('span', 'chip', `项目 · ${projectName(session.project || '')}`); if (session.project) projectChip.title = session.project;
   meta.append(projectChip, el('span', 'chip', `更新 · ${formatTime(session.updatedAt)}`));
   card.append(top, meta);
@@ -689,7 +803,6 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   card.append(...renderUpgradeCard(session));
   card.append(...renderCloseoutAskCard(session));
 
-  const closed = ['closing', 'closed'].includes(session.status);
   // 设计会话顶栏操作区（design-challenge-button + design-dispatch-button）：
   // 放行前右侧显示「确认计划 · 放行落盘」；放行后同一按钮位换成「派发调度会话」（灰/绿/派发中/已派发/失败五态），两按钮永不并存。
   if ((session.kind || 'scheduling') === 'design' && !closed) {
