@@ -454,6 +454,119 @@ test('三码单次原子消费：二维码、备用绑定串、6 位对位码任
   );
 });
 
+test('高并发抢兑与扫码并发消费下，败方在途连接稳定返回 409 BINDING_ALREADY_USED 而非 ECONNRESET，排空后端口真实关闭', async t => {
+  const { store, now } = makeFixture(t);
+  const manager = createWifiPairManager({
+    deviceAuth: store,
+    now,
+    allowLoopback: true,
+    bindHost: '127.0.0.1',
+  });
+  t.after(() => manager.closeWindow());
+
+  const openRaceWindow = async tag => {
+    const binding = store.createBinding('admin', {
+      vpn: { route: 'https://vpn.nomoto.example.cn', peerId: `peer_${tag}`, fp: `fp_${tag}` },
+    });
+    const win = await manager.openWindow({
+      bindingId: binding.bindingId,
+      peerId: `peer_${tag}`,
+      hostPubKeyFp: `fp_${tag}`,
+      lanOrigin: 'http://192.168.1.50:50900',
+      vpnRoute: 'https://vpn.nomoto.example.cn',
+    });
+    const base = `http://127.0.0.1:${win.tcpPort}`;
+    const challenges = await Promise.all(
+      Array.from({ length: 8 }, () => fetch(`${base}/pair/discover`).then(r => r.json())),
+    );
+    return { binding, win, challenges };
+  };
+
+  const assertSingleWinnerWith409Losers = settled => {
+    assert.equal(settled.filter(x => x.status === 'fulfilled').length, 1, '并发抢兑必须且只能有 1 个成功');
+    const losers = settled.filter(x => x.status === 'rejected');
+    assert.equal(losers.length, settled.length - 1);
+    for (const loser of losers) {
+      assert.equal(loser.reason.status, 409, `败方必须返回明确 HTTP 状态而非连接错误: ${loser.reason.cause?.code || loser.reason.message}`);
+      assert.equal(loser.reason.code, 'BINDING_ALREADY_USED');
+    }
+    assert.equal(manager.activePortCount(), 0, '任一胜方产生后逻辑端口必须立即归零');
+  };
+
+  // 1) 8 路并发局域网对位码抢兑同一 bindingId：多轮覆盖高负载下监听 socket 关闭与 TCP accept 队列的竞争
+  for (let round = 0; round < 4; round++) {
+    const { binding, win, challenges } = await openRaceWindow(`lan_race_${round}`);
+    const settled = await Promise.allSettled(
+      challenges.map((challenge, idx) => exchangeWifiPairCode({
+        host: '127.0.0.1',
+        tcpPort: win.tcpPort,
+        pairCode: binding.pairCode,
+        name: `并发对位设备${idx}`,
+        platform: 'Android',
+        challenge,
+      })),
+    );
+    assertSingleWinnerWith409Losers(settled);
+  }
+
+  // 2) 扫码端与 8 路并发局域网对位码同时抢兑：扫码路径在请求头解析前（inFlightResponses=0）消费 binding 时，
+  //    已在途的 TCP 连接也不得被 closeAllConnections 重置，必须收到明确 409
+  for (let round = 0; round < 4; round++) {
+    const { binding, win, challenges } = await openRaceWindow(`qr_race_${round}`);
+    const racers = challenges.map((challenge, idx) => exchangeWifiPairCode({
+      host: '127.0.0.1',
+      tcpPort: win.tcpPort,
+      pairCode: binding.pairCode,
+      name: `扫码并发对位${idx}`,
+      platform: 'Android',
+      challenge,
+    }));
+    const qrWinner = Promise.resolve().then(() =>
+      store.consumeBinding({ qrPayload: binding.qrPayload, name: '扫码设备', platform: 'iOS' }));
+    const settled = await Promise.allSettled([...racers, qrWinner]);
+    assertSingleWinnerWith409Losers(settled);
+  }
+
+  // 3) 裸 TCP 连接已完成三次握手但尚未发出 HTTP 请求时被胜方消费：不得直接 RST；
+  //    排空窗口结束后底层监听端口必须真实释放（重新连接被拒绝）
+  const { binding, win } = await openRaceWindow('raw_tcp_race');
+  const rawSock = net.createConnection({ host: '127.0.0.1', port: win.tcpPort });
+  t.after(() => rawSock.destroy());
+  await new Promise((resolve, reject) => {
+    rawSock.once('connect', resolve);
+    rawSock.once('error', reject);
+  });
+  store.consumeBinding({ qrPayload: binding.qrPayload, name: '抢先扫码', platform: 'Android' });
+  const rawResponse = new Promise((resolve, reject) => {
+    const chunks = [];
+    rawSock.on('data', chunk => chunks.push(chunk));
+    rawSock.once('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    rawSock.once('error', reject);
+  });
+  rawSock.write(
+    'POST /pair/exchange HTTP/1.1\r\n'
+    + `Host: 127.0.0.1:${win.tcpPort}\r\n`
+    + 'content-type: application/json\r\n'
+    + 'content-length: 2\r\n'
+    + 'connection: close\r\n\r\n{}',
+  );
+  const rawText = await rawResponse;
+  assert.match(rawText, /^HTTP\/1\.1 409 /);
+  assert.match(rawText, /BINDING_ALREADY_USED/);
+
+  await new Promise(resolve => setTimeout(resolve, 90));
+  const probe = net.createConnection({ host: '127.0.0.1', port: win.tcpPort });
+  await assert.rejects(
+    new Promise((resolve, reject) => {
+      probe.once('connect', resolve);
+      probe.once('error', reject);
+    }),
+    err => err.code === 'ECONNREFUSED',
+    '排空窗口结束后配对 TCP 端口必须真实关闭，不得残留监听',
+  );
+  probe.destroy();
+});
+
 test('公网绑定入口拒收 6 位对位码且不计错码：bindDevice/consumeBinding 连提 3 次错码后原二维码仍可绑定，明文正确码也拿不到设备令牌', async t => {
   const { store } = makeFixture(t);
   const binding = store.createBinding('admin', {
