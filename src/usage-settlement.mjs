@@ -1,6 +1,6 @@
 // 全页去重结算源（R6 · Spec §3.2）：统一为 /api/state、/api/project-usage、/api/dag-runs/:id 与 /api/archive
 // 提供跨页同日归集、失败/取消已生用量入账、按 hubRunId 全局去重及规范化项目根路径建账。
-import { readdirSync, readFileSync, renameSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, renameSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { hubRequest } from './hub.mjs';
 import { createUsageRunsReader } from './hub-usage-db.mjs';
@@ -580,12 +580,24 @@ async function persistSettlementLedger(config, ledger) {
 }
 
 // 每个数据目录只开一次只读库连接；测试可经 config.usageRuns 注入。
+const EMPTY_LOCAL_READER = Object.assign(async () => [], { byIds: async () => [], idBefore: async () => 0 });
 const settlementReaders = new Map();
+const missingDbLogged = new Set();
 function settlementRunsReader(config) {
   if (typeof config?.usageRuns === 'function') return config.usageRuns;
-  if (!config?.root) return Object.assign(async () => [], { byIds: async () => [] }); // 无数据目录就没有本地库，只能用中台首页
+  if (!config?.root) return EMPTY_LOCAL_READER; // 无数据目录就没有本地库，只能用中台首页
   const key = path.resolve(config?.root || '');
-  if (!settlementReaders.has(key)) settlementReaders.set(key, createUsageRunsReader(key));
+  if (!settlementReaders.has(key)) {
+    // hub.db 尚未生成（临时目录或中台未启动）按无本地库回退首页结算；不缓存该状态，库生成后自动接入。
+    if (!existsSync(path.join(key, 'hub.db'))) {
+      if (!missingDbLogged.has(key)) {
+        missingDbLogged.add(key);
+        console.info('[usage-settlement] 数据目录无本地中台库 hub.db，今日结算按中台首页计算');
+      }
+      return EMPTY_LOCAL_READER;
+    }
+    settlementReaders.set(key, createUsageRunsReader(key));
+  }
   return settlementReaders.get(key);
 }
 async function localStartId(readRuns, nowMs) {

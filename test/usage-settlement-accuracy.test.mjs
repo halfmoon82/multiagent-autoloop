@@ -562,6 +562,33 @@ test('本地中台库不可读时保持保守如实展示未上报，绝不写�
   assert.ok(Math.abs(sumUsage(dagFixed.nodeRuns).cost - 0.22) < 1e-9);
 });
 
+test('数据目录无本地 hub.db 时回退首页结算，而 hub.db 损坏仍保持未对账', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'settlement-no-db-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const now = new Date('2026-12-12T06:00:00Z');
+  const nowIso = now.toISOString();
+  const { store: hubStore, handler } = makePagedHub({ pageSize: 1 });
+  hubStore.runs = [
+    { id: 2, rule: 'demo', agent: 'claude', state: 'done', attempts: 1, createdAt: nowIso, claimedAt: nowIso, finishedAt: nowIso, usage: { input: 100, output: 20, cost: 0.02 } },
+  ];
+  const hub = await fakeHub(handler);
+  t.after(() => close(hub.server));
+  const config = { hubUrl: hub.url, root, timeZone: 'Asia/Shanghai', usageNow: () => now };
+
+  // hub.db 尚未生成（如临时目录或中台未启动）：不算读取失败，按首页结算
+  const missing = await settleTodayHubRuns({ config });
+  assert.equal(missing.incomplete, false);
+  assert.equal(missing.backfillPending, false);
+  assert.equal(missing.todayRuns.length, 1);
+  assert.equal(missing.todayRuns[0].usage.cost, 0.02);
+
+  // hub.db 存在但损坏：真实读取错误仍保持未对账
+  writeFileSync(path.join(root, 'hub.db'), 'not a sqlite database');
+  const corrupt = await settleTodayHubRuns({ config });
+  assert.equal(corrupt.incomplete, true);
+  assert.equal(corrupt.backfillPending, true);
+});
+
 test('回归：首页并入旧在途轮次不掩盖首页之外的中间轮次、深处轮次完结回读故障后不丢账、共用轮次优先保留已水合终态记录且缓存 Token 不二次累加、mirror 槽位 cwd 归回真实项目', async t => {
   process.env.CHAIN_USAGE_TTL_MS = '0';
   process.env.HUB_STATE_CACHE_MS = '0';
