@@ -363,8 +363,12 @@ test('buildLedgerInjection：去重规范化 contract.files + node.files，保�
   assert.match(dirPrefixHit, /hub-guard/, '节点写范围声明目录末尾 / 时必须命中目录下受守护文件');
   assert.match(dirPrefixHit, /dir-guard/);
 
+  // 只取真实台账里这两条决策：全量台账按日期倒序有字节上限，新登记条目会把它们挤出注入窗口。
   const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
-  const openFactoryHit = buildLedgerInjection(repoRoot, ['src/hub.mjs', 'src/dag-controller.mjs']);
+  const openFactoryLines = readFileSync(path.join(repoRoot, 'docs', 'fix-ledger.jsonl'), 'utf8').split('\n')
+    .filter(line => /"id": ?"decision-open-factory-(no-hub-scope|fusion-plan-confirmed)-20261213"/.test(line));
+  assert.equal(openFactoryLines.length, 2, '真实台账必须仍含两条 Open Factory 决策');
+  const openFactoryHit = buildLedgerInjection(withLedger(openFactoryLines).project, ['src/hub.mjs', 'src/dag-controller.mjs']);
   assert.match(openFactoryHit, /decision-open-factory-no-hub-scope-20261213/);
   assert.match(openFactoryHit, /decision-open-factory-fusion-plan-confirmed-20261213/);
 });

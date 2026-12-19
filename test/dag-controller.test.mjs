@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { mkNode, setup, fakeRt, fakeWip, fakePublisher, FakeHub } from './dag-fakes.mjs';
@@ -1235,15 +1235,22 @@ test('控制器调用 buildLedgerInjection 合并 node.contract.files 与顶层 
     contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: [] },
   };
   const dir = mkdtempSync(path.join(tmpdir(), 'dag-ledger-top-'));
+  // 只取真实台账里这两条决策：全量台账按日期倒序有字节上限，新登记条目会把它们挤出注入窗口。
+  const project = path.join(dir, 'proj');
+  mkdirSync(path.join(project, 'docs'), { recursive: true });
+  const openFactoryLines = readFileSync(path.join(repoRoot, 'docs', 'fix-ledger.jsonl'), 'utf8').split('\n')
+    .filter(line => /"id": ?"decision-open-factory-(no-hub-scope|fusion-plan-confirmed)-20261213"/.test(line));
+  assert.equal(openFactoryLines.length, 2, '真实台账必须仍含两条 Open Factory 决策');
+  writeFileSync(path.join(project, 'docs', 'fix-ledger.jsonl'), `${openFactoryLines.join('\n')}\n`);
   try {
-    const store = createRunStore({ directory: dir });
+    const store = createRunStore({ directory: path.join(dir, 'runs') });
     const root = store.createRun({
-      project: repoRoot, planId: 'p-ledger', planDigest: 'd',
+      project, planId: 'p-ledger', planDigest: 'd',
       confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true,
       nodeId: ROOT_NODE, role: 'dev', nodes: [topLevelOnlyNode],
     });
     const hub = new FakeHub();
-    const ctl = createController({ store, rootRunId: root.runId, hub, rt: fakeRt(repoRoot), wip: fakeWip(), publisher: fakePublisher() });
+    const ctl = createController({ store, rootRunId: root.runId, hub, rt: fakeRt(project), wip: fakeWip(), publisher: fakePublisher() });
     await ctl.tick();
     const dispatchedPrompt = hub.last('top-files-node', 'dev').prompt;
     assert.match(dispatchedPrompt, /decision-open-factory-no-hub-scope-20261213/);
