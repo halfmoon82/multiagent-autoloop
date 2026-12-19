@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
 import { completePrFiles } from './pr-files.mjs';
-import { prDispatchTier, prDispatchType, prNumberFromSubject, sameRepo } from './pr-review-chain.mjs';
+import { prDispatchTier, prDispatchType, prNumberFromSubject, sameDir, sameRepo } from './pr-review-chain.mjs';
 import { gitRepoOf } from './pr-review-sweep.mjs';
 import { consumes } from './dag-routing.mjs';
 
@@ -37,7 +37,7 @@ export async function routePrEvents({ events, project, rules, readRules = async 
     const currentRules = await readRules();
     const type = prDispatchType(currentRules, event.type, prDispatchTier(files, role === 'review' ? 'review' : 'dev'));
     if (type === event.type) throw new Error('PR 分档规则不可用');
-    const base = currentRules.find(rule => rule.cwd === project && rule.when?.types?.includes(event.type));
+    const base = currentRules.find(rule => sameDir(rule.cwd, project) && rule.when?.types?.includes(event.type));
     if (!base || currentRules.filter(rule => consumes(rule, base.when.source, type)).length !== 1) throw new Error('PR 分档事件没有唯一接收规则');
     const id = `pr-tier:${createHash('sha256').update(String(event.id || '')).digest('hex').slice(0, 48)}`;
     if (!event.id) throw new Error('PR 事件缺少幂等标识');
