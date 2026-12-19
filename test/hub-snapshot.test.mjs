@@ -63,7 +63,7 @@ test('10 个并发前端 × 60 秒固定周期：中台只收到 2 次 /v1/state
   assert.equal(hub.requests.length, 1);
   await Promise.all(Array.from({ length: 10 }, async () => {
     for (let i = 0; i < 30; i += 1) {
-      const view = snapshot.readSnapshot();
+      const view = await snapshot.readSnapshot();
       assert.equal(view.state.seq, 1);
       assert.equal(view.stale, false);
     }
@@ -115,7 +115,7 @@ test('慢读在途不叠加，写请求推进写代际后立即调度刷新', as
 
   const config = { hubUrl: hub.url, ownerKey: 'owner-k', root };
   await snapshot.start();
-  const before = snapshot.readSnapshot().state.seq;
+  const before = (await snapshot.readSnapshot()).state.seq;
   await hubRequest(config, '/v1/cards/1/resolve', { method: 'POST', body: '{}' });
   const after = await snapshot.readSnapshot();
   assert.equal(after.state.seq, before + 1, '写后读取命中失效并拿到新状态');
@@ -142,7 +142,7 @@ test('失败指数退避，保留上一份成功快照并按 120s/300s 阈值标
   broken = true;
   await scheduler.advance(30_000);
   await snapshot.readSnapshot();
-  let view = snapshot.readSnapshot();
+  let view = await snapshot.readSnapshot();
   assert.equal(view.state.seq, 7);
   assert.equal(view.error, 'hub-down');
   assert.equal(view.stale, false, '120 秒内的短暂失败不把旧数据误判为 stale');
@@ -157,14 +157,14 @@ test('失败指数退避，保留上一份成功快照并按 120s/300s 阈值标
   await scheduler.advance(121_000);
   await snapshot.readSnapshot();
   assert.equal(hub.requests.length, 4, '退避间隔按指数增长');
-  view = snapshot.readSnapshot();
+  view = await snapshot.readSnapshot();
   assert.equal(view.state.seq, 7);
   assert.equal(view.stale, true, '失败且快照年龄超过 120 秒标记 stale');
 
   broken = false;
   await scheduler.advance(240_000);
   await snapshot.readSnapshot();
-  assert.equal(snapshot.readSnapshot().stale, false, '恢复成功后清除 stale 与错误');
+  assert.equal((await snapshot.readSnapshot()).stale, false, '恢复成功后清除 stale 与错误');
 });
 
 test('中台故障时前端请求反复 start() 不越过退避：有旧快照与无快照两种情况都不连打 /v1/state', async t => {
@@ -187,7 +187,7 @@ test('中台故障时前端请求反复 start() 不越过退避：有旧快照�
   assert.equal(hub.requests.length, 2);
   for (let i = 0; i < 10; i += 1) await snapshot.start();
   assert.equal(hub.requests.length, 2, '退避窗口内前端请求不触发额外中台读取');
-  assert.equal(snapshot.readSnapshot().state.seq, 3, '仍返回上一份成功快照');
+  assert.equal((await snapshot.readSnapshot()).state.seq, 3, '仍返回上一份成功快照');
 
   const coldRoot = makeRoot(t, 'hub-snap-cold-');
   const cold = createHubSnapshot({ config: { ...config, root: coldRoot }, intervalMs: 30_000, readState, ...manualScheduler() });
@@ -211,7 +211,7 @@ test('磁盘快照原子写入 0600，重启先载磁盘快照；readSnapshotFil
   const file = path.join(root, 'state', 'hub-snapshot.json');
   assert.equal(statSync(file).mode & 0o777, 0o600, '磁盘快照权限必须是 0600');
 
-  const view = first.readSnapshot();
+  const view = await first.readSnapshot();
   view.state.nested.items.push(999);
   const fromFile = readSnapshotFile(root);
   assert.deepEqual(fromFile.state.nested.items, [1], '篡改内存副本不影响磁盘快照');
@@ -219,10 +219,10 @@ test('磁盘快照原子写入 0600，重启先载磁盘快照；readSnapshotFil
   const offline = createHubSnapshot({ config: { hubUrl: 'http://127.0.0.1:1', ownerKey: 'owner-k', root }, intervalMs: 30_000 });
   t.after(() => offline.stop());
   await offline.start();
-  const restored = offline.readSnapshot();
+  const restored = await offline.readSnapshot();
   assert.equal(restored.state.seq, 3, '中台不可达时重启仍从磁盘快照恢复总览');
   restored.state.nested.items.push(42);
-  assert.deepEqual(offline.readSnapshot().state.nested.items, [1], 'readSnapshot 每次返回独立 structuredClone');
+  assert.deepEqual((await offline.readSnapshot()).state.nested.items, [1], 'readSnapshot 每次返回独立 structuredClone');
   assert.deepEqual(readSnapshotFile(root, { maxAgeMs: 1, now: Date.now() + 10_000 }), null);
   assert.deepEqual(readSnapshotFile(root, { maxAgeMs: 1, fallback: { state: { seq: 0 } }, now: Date.now() + 10_000 }), { state: { seq: 0 } });
 });
@@ -331,4 +331,70 @@ test('/api/state 返回预计算结果 + 本地卡片覆盖，库故障退回快
   assert.equal(existsSync(path.join(legacyRoot, 'state', 'hub-snapshot.json')), false, '回退开关关闭快照落盘');
   const legacyMeta = await fetch(`${legacyUrl}/api/hub-snapshot/meta`).then(r => r.json());
   assert.equal(legacyMeta.enabled, false);
+});
+
+test('写后刷新预计算在途时 /api/state 等待本轮预计算完成，不短暂退回未投影 runs 与 incomplete 费用', async t => {
+  resetHubStateCache();
+  const root = makeRoot(t, 'hub-snap-precompute-');
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ rules: [], agents: {} }));
+  makeHubDb(root, []);
+  const nowIso = new Date().toISOString();
+  const run = { id: 1, rule: 'V6开发', agent: 'codex', state: 'done', createdAt: nowIso, claimedAt: nowIso, finishedAt: nowIso, usage: { input: 10, output: 5 } };
+  const hub = await fakeHub((req, res) => {
+    if (req.method === 'POST') return json(res, { ok: true });
+    return json(res, { seq: 1, runs: [run], cards: [], lines: [], spending: {} });
+  });
+  t.after(() => close(hub.server));
+  const gate = Promise.withResolvers();
+  const secondStarted = Promise.withResolvers();
+  let calls = 0;
+  const usageProjector = {
+    async project(input) {
+      calls += 1;
+      if (calls === 2) { secondStarted.resolve(); await gate.promise; }
+      return { frontRuns: input.front.map(item => ({ ...item, projected: true })), todayRuns: input.front };
+    },
+  };
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'owner-k', host: '127.0.0.1', root, rulesFile: path.join(root, 'rules.json'), usageProjector, sessionPlugins: false }, false);
+  t.after(() => close(server));
+  const url = await listen(server);
+
+  const first = await fetch(`${url}/api/state`).then(r => r.json());
+  assert.equal(first.runs[0].projected, true);
+  assert.equal(first.spending.today.rounds, 1);
+  assert.notEqual(first.spending.today.incomplete, true);
+
+  await hubRequest({ hubUrl: hub.url, ownerKey: 'owner-k' }, '/v1/cards/1/resolve', { method: 'POST', body: '{}' });
+  const refreshing = fetch(`${url}/api/state`).then(r => r.json());
+  await secondStarted.promise;
+  const concurrentPromise = fetch(`${url}/api/state`).then(r => r.json());
+  await new Promise(resolve => setTimeout(resolve, 50));
+  gate.resolve();
+  const [after, concurrent] = await Promise.all([refreshing, concurrentPromise]);
+  assert.equal(after.runs[0].projected, true);
+  assert.equal(concurrent.runs[0].projected, true, '预计算在途时不得把未投影的原始 runs 当成新快照返回');
+  assert.equal(concurrent.spending.today.rounds, 1, '预计算在途时不得返回空 todayRuns 凑出的 0 轮');
+  assert.notEqual(concurrent.spending.today.incomplete, true, '预计算在途时不得短暂误报今日费用未对账');
+});
+
+test('控制台启动时 hub.db 尚未生成，后续生成后自动恢复本地实时卡片，无需重启控制台', async t => {
+  resetHubStateCache();
+  const root = makeRoot(t, 'hub-snap-late-db-');
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ rules: [], agents: {} }));
+  const hub = await fakeHub((req, res) => json(res, {
+    seq: 1, runs: [], cards: [{ id: 1, state: 'open', title: '快照卡片' }], recentCards: [], lines: [], spending: {},
+  }));
+  t.after(() => close(hub.server));
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'owner-k', host: '127.0.0.1', root, rulesFile: path.join(root, 'rules.json'), sessionPlugins: false }, false);
+  t.after(() => close(server));
+  const url = await listen(server);
+
+  const before = await fetch(`${url}/api/state`);
+  assert.equal((await before.json()).cardsStale, true);
+
+  makeHubDb(root, [{ id: 1, state: 'open', title: '本地新卡片' }]);
+  const after = await fetch(`${url}/api/state`);
+  const body = await after.json();
+  assert.equal(body.cardsStale, undefined, 'hub.db 生成后不再停留在卡片降级状态');
+  assert.equal(body.cards[0].title, '本地新卡片');
 });

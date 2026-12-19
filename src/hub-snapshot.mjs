@@ -65,6 +65,7 @@ export function createHubSnapshot({
   let started = false;
   let source = 'none';
   let readTimes = [];
+  let precomputing = Promise.resolve();
   const listeners = new Set();
 
   const pruneReads = () => {
@@ -119,10 +120,13 @@ export function createHubSnapshot({
           source = 'memory';
           persistSnapshot(config.root, { state, fetchedAt: current.fetchedAt, generation: writeGeneration });
           const snapshotView = viewOf();
-          for (const listener of listeners) {
-            try { await listener(snapshotView); }
-            catch (error) { console.error(`[hub-snapshot] 每轮预计算失败：${error.message}`); }
-          }
+          precomputing = (async () => {
+            for (const listener of listeners) {
+              try { await listener(snapshotView); }
+              catch (error) { console.error(`[hub-snapshot] 每轮预计算失败：${error.message}`); }
+            }
+          })();
+          await precomputing;
           break;
         }
       } catch (error) {
@@ -151,12 +155,15 @@ export function createHubSnapshot({
       }
       return refresh({ force: true }).catch(() => {});
     },
-    readSnapshot() {
-      if (current && current.generation === getHubWriteGeneration(config.hubUrl)) return viewOf();
-      return refresh().then(() => {
-        if (!current) throw new Error(lastError || '中台状态快照尚未就绪');
+    async readSnapshot() {
+      // 后台周期刷新已更新 current 时，等本轮 onTick 预计算落妥再返回，避免 /api/state 短暂退回未投影结果。
+      if (current && current.generation === getHubWriteGeneration(config.hubUrl)) {
+        await precomputing;
         return viewOf();
-      });
+      }
+      await refresh();
+      if (!current) throw new Error(lastError || '中台状态快照尚未就绪');
+      return viewOf();
     },
     onTick(fn) {
       if (typeof fn === 'function') listeners.add(fn);

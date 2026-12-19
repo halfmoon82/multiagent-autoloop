@@ -170,7 +170,12 @@ export function createHubCardReaders(root, { filename = 'hub.db', rulesFile = pa
     try {
       db = new DatabaseSync(file, { readOnly: true });
       db.exec('PRAGMA busy_timeout = 2000');
-    } catch (error) { db = null; openError = unreadable(file, error); }
+    } catch (error) {
+      try { db?.close(); } catch { /* 未成功打开 */ }
+      db = null;
+      opened = false; // 控制台可能先于中台启动；hub.db 稍后生成或恢复可读后按请求重试，无需重启控制台。
+      openError = unreadable(file, error);
+    }
     if (!db) throw openError;
     return db;
   };
