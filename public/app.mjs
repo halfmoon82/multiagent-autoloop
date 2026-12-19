@@ -527,7 +527,8 @@ function replaceKeyedPreserving(containerId, freshNodes, keyAttr, skipKey) {
     const card = active.closest(`[data-${keyAttr}]`);
     if (card && freshNodes.some(node => node.dataset?.[keyAttr] === card.dataset[keyAttr])) pinned = card;
   }
-  if (!pinned && active && (active.value || active.isComposing || editingQueue || composerTouched.has(active)) && ['INPUT', 'TEXTAREA'].includes(active.tagName) && list.contains(active)) {
+  const composerGrace = Boolean(active && ['INPUT', 'TEXTAREA'].includes(active.tagName) && Date.now() < composerGraceUntil);
+  if (!pinned && active && (active.value || active.isComposing || editingQueue || composerGrace) && ['INPUT', 'TEXTAREA'].includes(active.tagName) && list.contains(active)) {
     const card = active.closest(`[data-${keyAttr}]`);
     if (card && card.dataset[keyAttr] === skipKey) {
       // 提交后本轮：跳过更新，让新消息/新状态立即呈现
@@ -1807,12 +1808,12 @@ function autoGrow(node) {
   node.style.height = 'auto';
   node.style.height = `${Math.min(node.scrollHeight, cap)}px`;
 }
-// 手机端软键盘保护：用户点按或按键聚焦会话输入框即视为交互中，2s 轮询不得替换节点收起键盘；
-// 程序清空发送时会 delete 标记，不影响刚发消息上屏。
-for (const evt of ['pointerdown', 'keydown', 'compositionstart']) {
+// 手机端软键盘保护：用户点按或按键会话输入框后的 2.5s 内不重建卡片，避免刚点开或删空时软键盘被收起；
+// 停止操作后自动解除钉住，不影响 busy 状态与打断按钮刷新。
+for (const evt of ['pointerdown', 'compositionstart']) {
   document.addEventListener(evt, event => {
     if (event.target?.matches?.('form[data-action="session-message"] textarea, form[data-action="decision-other"] textarea')) {
-      composerTouched.add(event.target);
+      composerGraceUntil = Date.now() + 2500;
     }
   }, true);
 }
@@ -1823,7 +1824,6 @@ document.addEventListener('input', event => {
   const messageForm = event.target.closest?.('form[data-action="session-message"]');
   if (messageForm) {
     state.sessionDrafts[messageForm.dataset.id] = event.target.value; // 切换会话后草稿仍保留
-    if (event.target.tagName === 'TEXTAREA') composerTouched.add(event.target);
   }
 });
 document.addEventListener('submit', async event => {
@@ -1857,7 +1857,7 @@ document.addEventListener('submit', async event => {
 // 等待回包期间输入框原文仍在，用户以为没发出而再点一次（2026-12-02 两起网页重复发送事故）。
 // 失败回滚为「发送失败」气泡并保留原文与附件，点「重试」复用同一条（同一 localId，不重复入账）。
 const sendOutbox = new Map(); // localId → { sessionId, text, attachments, interrupt }
-const composerTouched = new WeakSet(); // 用户聚焦后真实输入过的编辑框：空草稿也钉住，防手机端 2s 轮询替换节点收起软键盘
+let composerGraceUntil = 0; // 用户最近点按/按键会话输入框的时间宽限：空草稿也短暂钉住，防手机端 2s 轮询收起软键盘
 let sendSeq = 0;
 function sendSessionMessage(sessionId, text, { interrupt = false } = {}) {
   // 打断带内容 = 停止当前轮并立即发送：服务端按 interrupt 只取文本（附件留在输入区，不随打断丢失）
@@ -1866,7 +1866,7 @@ function sendSessionMessage(sessionId, text, { interrupt = false } = {}) {
   sendOutbox.set(localId, { sessionId, text, attachments, interrupt });
   (state.pendingMessages[sessionId] ||= []).push({ localId, text, sendState: 'sending' });
   const input = liveFormInput('session-message', sessionId, 'message');
-  if (input) { composerTouched.delete(input); input.value = ''; } // 先清空再渲染：清除用户输入标记，避免发送后卡片冻结（2026-11-15 钉住语义）
+  if (input) { composerGraceUntil = 0; input.value = ''; } // 先清空再渲染：清除宽限标记，避免发送后卡片冻结（2026-11-15 钉住语义）
   delete state.sessionDrafts[sessionId];
   if (!interrupt) state.attachments[sessionId] = [];
   state.skipPinOnce = sessionId;
