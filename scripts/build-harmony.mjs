@@ -158,6 +158,8 @@ export function buildDeterministicAppIconPng() {
 
 // 品牌图标：取 Android/控制台同源的 mobile/app/www/icon.svg 里内嵌的 PNG，避免鸿蒙包用占位色块（用户实测发现 logo 被换掉）
 export function loadBrandIconPng(repoRoot = DEFAULT_REPO_ROOT) {
+  const harmonyIcon = path.join(repoRoot, 'harmony/AppScope/resources/base/media/app_icon.png');
+  if (existsSync(harmonyIcon)) return readFileSync(harmonyIcon);
   const svg = readFileSync(path.join(repoRoot, 'mobile/app/www/icon.svg'), 'utf8');
   const m = /href="data:image\/png;base64,([A-Za-z0-9+/=]+)"/.exec(svg);
   if (!m) throw new Error('mobile/app/www/icon.svg 中未找到内嵌 PNG，无法生成鸿蒙应用图标');

@@ -102,3 +102,15 @@ test('壳页面 DOM：下载弹窗为每个产物渲染可点的「预览」「�
     '下载列表不得再把产物渲染成无按钮的纯文本行',
   );
 });
+
+test('鸿蒙品牌图标：构建脚本优先读取鸿蒙专属 app_icon.png（定稿闭合 O 环 + 居中 N+M），不回退到旧蓝色双斜 T', async () => {
+  const { loadBrandIconPng } = await import('../scripts/build-harmony.mjs');
+  const { createHash } = await import('node:crypto');
+  const committed = readFileSync(path.join(repoRoot, 'harmony/AppScope/resources/base/media/app_icon.png'));
+  const built = loadBrandIconPng(repoRoot);
+  assert.equal(
+    createHash('sha256').update(built).digest('hex'),
+    createHash('sha256').update(committed).digest('hex'),
+    'loadBrandIconPng 必须返回鸿蒙专属定稿图标',
+  );
+});
