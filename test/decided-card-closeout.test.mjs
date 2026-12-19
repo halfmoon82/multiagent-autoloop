@@ -1,6 +1,9 @@
 // #713：已回答（decided）决策卡的收口——DAG 生命周期联动结案 + 孤儿 decided 卡巡检 + 网页端渲染修复。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { mkNode, setup } from './dag-fakes.mjs';
 import { findOrphanDecidedCards } from '../src/card-closeout.mjs';
 
@@ -99,4 +102,97 @@ test('网页端 decided 卡：选项下标映射文案、提供结案按钮（#7
     assert.ok(!texts.some(text => /已选择：0/.test(text)), '不得裸露数组下标');
     assert.ok(flat.some(node => node.dataset?.action === 'resolve'), 'decided 卡必须有人工结案逃生口');
   } finally { globalThis.document = saved; }
+});
+
+// wave-2（background-consumers）：后台消费方统一经 readHubSnapshotState 读快照，
+// 磁盘快照缺失/超期（>5 分钟）时降级直读一次（跨进程限频 + 日志），不静默返回空。
+test('readHubSnapshotState：新鲜磁盘快照直接命中不读中台；超期降级直读一次并跨进程限频、写日志', async t => {
+  const { readHubSnapshotState } = await import('../src/card-closeout.mjs');
+  const root = mkdtempSync(path.join(tmpdir(), 'hub-snap-reader-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(path.join(root, 'state'), { recursive: true });
+  const snapFile = path.join(root, 'state', 'hub-snapshot.json');
+  const now = Date.now();
+  writeFileSync(snapFile, JSON.stringify({ state: { seq: 7, cards: [{ id: 1 }] }, fetchedAt: now, generation: 1 }), { mode: 0o600 });
+
+  let hits = 0;
+  const logs = [];
+  const hub = async (_cfg, url) => {
+    assert.equal(url, '/v1/state');
+    hits += 1;
+    return { seq: 99 };
+  };
+  const config = { root, hubUrl: 'http://127.0.0.1:9', ownerKey: 'k' };
+  const fresh = await readHubSnapshotState(config, { hub, log: line => logs.push(line) });
+  assert.equal(fresh.seq, 7);
+  assert.equal(hits, 0, '新鲜磁盘快照命中时不发 /v1/state');
+
+  // 超期快照（>5 分钟）：降级直读一次并记日志；后续直读返回最新状态。
+  writeFileSync(snapFile, JSON.stringify({ state: { seq: 7 }, fetchedAt: now - 400_000, generation: 1 }), { mode: 0o600 });
+  const fallback1 = await readHubSnapshotState(config, { hub, log: line => logs.push(line) });
+  assert.equal(fallback1.seq, 99);
+  assert.equal(hits, 1, '快照超期允许降级直读一次');
+  assert.ok(logs.some(line => /降级直读/.test(line)), `超期降级必须写日志：${logs.join(' | ')}`);
+
+  // 无快照且处于跨进程限频窗口：另一进程不重复打中台，也不静默返回空。
+  const emptyRoot = mkdtempSync(path.join(tmpdir(), 'hub-snap-empty-'));
+  t.after(() => rmSync(emptyRoot, { recursive: true, force: true }));
+  const childScript = `
+    import { readHubSnapshotState } from './src/card-closeout.mjs';
+    import { writeFileSync } from 'node:fs';
+    const file = process.argv[1];
+    const hub = async () => { writeFileSync(file, 'hit'); return { ok: true }; };
+    try {
+      const out = await readHubSnapshotState({ root: process.argv[2] }, { hub, log: () => {} });
+      console.log(out.ok ? 'ok' : 'unexpected');
+    } catch (error) { console.log('blocked:' + error.message); }
+  `;
+  const { execFileSync } = await import('node:child_process');
+  const marker = path.join(emptyRoot, 'child-hit.txt');
+  const runChild = () => execFileSync(process.execPath, ['--input-type=module', '-e', childScript, marker, emptyRoot], { cwd: process.cwd(), encoding: 'utf8' }).trim();
+  assert.equal(runChild(), 'ok');
+  unlinkSync(marker);
+  assert.equal(runChild(), 'blocked:中台磁盘快照缺失，且降级直读处于跨进程限频窗口，请稍后重试');
+  assert.equal(existsSync(marker), false, '同一限频窗口内第二个进程不再直读中台');
+});
+
+test('readHubSnapshotState：进程内优先读注入的内存快照；HUB_SNAPSHOT_ENABLED=0 回退直读', async t => {
+  const { readHubSnapshotState } = await import('../src/card-closeout.mjs');
+  let direct = 0;
+  const hub = async () => { direct += 1; return { seq: 'direct' }; };
+  const config = {
+    hubUrl: 'http://127.0.0.1:9',
+    ownerKey: 'k',
+    hubSnapshot: { readSnapshot: async () => ({ state: { seq: 'memory' } }) },
+  };
+  assert.equal((await readHubSnapshotState(config, { hub })).seq, 'memory');
+  assert.equal(direct, 0);
+
+  const prev = process.env.HUB_SNAPSHOT_ENABLED;
+  process.env.HUB_SNAPSHOT_ENABLED = '0';
+  t.after(() => { if (prev === undefined) delete process.env.HUB_SNAPSHOT_ENABLED; else process.env.HUB_SNAPSHOT_ENABLED = prev; });
+  assert.equal((await readHubSnapshotState(config, { hub })).seq, 'direct');
+  assert.equal(direct, 1, 'HUB_SNAPSHOT_ENABLED=0 时不读快照，保持回退路径');
+});
+
+test('createCardCloseoutSweeper：读快照发现孤儿 decided 卡并经 Hub 写接口结案', async () => {
+  const { createCardCloseoutSweeper } = await import('../src/card-closeout.mjs');
+  const now = Date.now();
+  const state = {
+    cards: [{ id: 9, state: 'decided', decided_at: new Date(now - 3600_000).toISOString(), answer_event: 500 }],
+    runs: [{ id: 88, state: 'done', events: [{ id: 500 }] }],
+  };
+  const writes = [];
+  const sweeper = createCardCloseoutSweeper({
+    config: { root: '/nonexistent-snapshot-root' },
+    hub: async (_cfg, url, opts = {}) => {
+      if (opts.method === 'POST') { writes.push([url, opts.body]); return { ok: true }; }
+      return state;
+    },
+    fetchState: async () => state,
+    log: () => {},
+  });
+  await sweeper.tick();
+  assert.equal(writes.length, 1);
+  assert.match(writes[0][0], /^\/v1\/cards\/9\/resolve$/);
 });
