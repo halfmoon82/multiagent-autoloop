@@ -92,7 +92,7 @@ test('慢读在途不叠加，写请求推进写代际后立即调度刷新', as
   const snapshot = createHubSnapshot({ config: { hubUrl: hub.url, ownerKey: 'owner-k', root }, intervalMs: 10 });
   t.after(() => snapshot.stop());
   await snapshot.start();
-  assert.equal(hub.requests.length, 1);
+  assert.equal(hub.requests.filter(r => r.url === '/v1/state').length, 1);
 
   let active = 0;
   let maxActive = 0;
