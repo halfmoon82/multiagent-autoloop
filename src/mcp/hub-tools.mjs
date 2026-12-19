@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadConsoleConfig } from '../config.mjs';
 import { hubRequest } from '../hub.mjs';
+import { readHubSnapshotState } from '../card-closeout.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPOSITORY_ROOT = path.resolve(MODULE_DIR, '..', '..');
@@ -47,7 +48,7 @@ function readRules(config) {
 }
 
 async function fetchState(deps) {
-  return deps.request(deps.config, '/v1/state');
+  return readHubSnapshotState(deps.config, { hub: deps.request });
 }
 
 async function listRules(args, deps) {
