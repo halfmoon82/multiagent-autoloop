@@ -73,7 +73,7 @@ export async function readHubSnapshotState(config, {
   }
   try {
     mkdirSync(stateDir, { recursive: true });
-    const fd = openSync(stampFile, 'w');
+    const fd = openSync(stampFile, 'wx');
     writeFileSync(fd, `${process.pid}:0`);
     closeSync(fd);
   } catch (error) {

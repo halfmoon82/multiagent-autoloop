@@ -156,6 +156,45 @@ test('readHubSnapshotState：新鲜磁盘快照直接命中不读中台；超期
   assert.equal(existsSync(marker), false, '同一限频窗口内第二个进程不再直读中台');
 });
 
+test('readHubSnapshotState：多个独立进程同时遇到快照缺失时原子占位，只有一个进程直读中台', async t => {
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const execFileAsync = promisify(execFile);
+  const root = mkdtempSync(path.join(tmpdir(), 'hub-snap-race-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  // 在子进程内同步阻塞到全部进程都完成占位检查后再真正创建 stamp，稳定复现并发占位竞争窗口。
+  const childScript = `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { appendFileSync } from 'node:fs';
+    const realOpen = fs.openSync;
+    let delayed = false;
+    fs.openSync = (file, flags, ...rest) => {
+      if (!delayed && String(file).endsWith('hub-snapshot-fallback.stamp')) {
+        delayed = true;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+      }
+      return realOpen(file, flags, ...rest);
+    };
+    syncBuiltinESMExports();
+    const { readHubSnapshotState } = await import('./src/card-closeout.mjs');
+    const hub = async () => {
+      appendFileSync(process.argv[1], 'hit\\n');
+      return { ok: true };
+    };
+    try {
+      await readHubSnapshotState({ root: process.argv[2] }, { hub, log: () => {} });
+      console.log('hit');
+    } catch (error) { console.log('blocked:' + error.message); }
+  `;
+  const hitsFile = path.join(root, 'hits.log');
+  const runChild = async () => (await execFileAsync(process.execPath, ['--input-type=module', '-e', childScript, hitsFile, root], { cwd: process.cwd() })).stdout.trim();
+  const results = await Promise.all(Array.from({ length: 6 }, runChild));
+  const hits = results.filter(line => line === 'hit');
+  assert.equal(hits.length, 1, `并发独立进程只允许一次降级直读，实际：${results.join(', ')}`);
+  assert.ok(results.filter(line => line.startsWith('blocked:')).length >= 1, '未抢到占位的进程必须显式报限频而非静默返回空');
+});
+
 test('readHubSnapshotState：进程内优先读注入的内存快照；HUB_SNAPSHOT_ENABLED=0 回退直读', async t => {
   const { readHubSnapshotState } = await import('../src/card-closeout.mjs');
   let direct = 0;
