@@ -39,23 +39,23 @@ export function initDevices({ api, notify, showView }) {
     statusBadge.className = `status${tone ? ` ${tone}` : ''}`;
     statusBadge.textContent = isOnline
       ? (vpn.relayConnected ? '运行中 · 官方通道在线' : '运行中 · 同 Wi-Fi 直连就绪')
-      : '未启用 · 自有域名或本机模式';
+      : '未启用';
     toggleBtn.textContent = vpn.enabled ? '暂停本机远程通道' : '开启官方免域名通道';
 
     bodyHost.replaceChildren();
     const row = el('div', 'list-row');
     const info = el('div');
-    const peerSummary = vpn.peerId ? `主机标识 ${vpn.peerId}` : '启用后自动生成本机 0600 身份密钥（本机仍仅监听 127.0.0.1 回环，严格隔离 /api/mobile/*）';
+    const peerSummary = vpn.peerId ? `主机标识 ${vpn.peerId}` : '开启后可绑定新设备';
     const routeSummary = vpn.relayOrigin
-      ? `官方中转寻址：${vpn.relayOrigin}（autoloop://bind 自带完整寻址）`
-      : '兼容自有域名 HTTPS 入口；填轻量云 vpn-service 地址即可跨网免域名直连';
+      ? `服务中转：${vpn.relayOrigin}`
+      : '远端绑定需要配置服务中转地址';
     info.append(el('div', 'row-title', peerSummary), el('div', 'row-meta', routeSummary));
 
     const controls = el('div', 'device-row-actions');
     const relayInput = el('input', 'qr-token');
     relayInput.type = 'url';
     relayInput.id = 'device-vpn-relay';
-    relayInput.placeholder = 'https://vpn.example.com（轻量云 vpn-service 地址，可选）';
+    relayInput.placeholder = '服务中转地址';
     relayInput.value = vpn.relayOrigin || '';
     relayInput.setAttribute('aria-label', '官方应用级 VPN 轻量云地址');
     controls.append(relayInput);
@@ -70,6 +70,14 @@ export function initDevices({ api, notify, showView }) {
     host.replaceChildren();
     host.hidden = !s.qr;
     if (!s.qr) return;
+    if (s.qr.pairCode) {
+      const title = el('strong', '', '同一 Wi-Fi 对位码');
+      const code = el('div', 'device-pair-code', fmtPairPin(s.qr.pairCode));
+      code.id = 'device-pair-code';
+      code.dataset.pairCode = s.qr.pairCode;
+      host.append(title, code, el('p', 'subtle', '在新设备点击“自动发现”，选择控制台后输入此码。连续输错 3 次或绑定成功后失效。'), el('p', 'subtle', `失效时间：${fmtTime(s.qr.expiresAt)}`));
+      return;
+    }
     const backupPayload = s.qr.backupCode || s.qr.qrPayload;
     const { modules, size } = encodeQr(s.qr.qrPayload);
     const grid = el('div', 'qr-grid');
@@ -78,18 +86,6 @@ export function initDevices({ api, notify, showView }) {
     grid.setAttribute('aria-label', '一次性绑定二维码');
     grid.style.setProperty('--qr-size', String(size));
     for (const row of modules) for (const dark of row) grid.append(el('span', dark ? 'on' : ''));
-
-    let pairCard = null;
-    if (s.qr.pairCode) {
-      pairCard = el('div', 'inline-prompt-sheet');
-      pairCard.dataset.wifi6digitHost = '1';
-      const pinTitle = el('strong', '', '同 Wi-Fi 6 位一次性对位码（免扫码 · 免复制）');
-      const pinCode = el('div', 'row-title', fmtPairPin(s.qr.pairCode));
-      pinCode.id = 'device-pair-code';
-      pinCode.dataset.pairCode = s.qr.pairCode;
-      const pinHint = el('p', 'subtle', '仅 10 分钟配对窗口内在同局域网加密响应发现；连续输错 3 次立即作废；一次配对同时写好局域网与外网应用级 VPN 凭证。');
-      pairCard.append(pinTitle, pinCode, pinHint);
-    }
 
     const token = el('input', 'qr-token');
     token.type = 'text'; token.readOnly = true; token.id = 'device-qr-token';
@@ -111,9 +107,8 @@ export function initDevices({ api, notify, showView }) {
     label.dataset.backupBindCopy = '1';
     label.append(document.createTextNode('备用绑定码（无相机或手机无法扫码时一键复制粘贴）'), token, copy);
     host.append(
-      el('p', 'subtle', '用手机 App 或 Mac 客户端扫描上方二维码，或同 Wi-Fi 输入 6 位对位码；复制后在手机粘贴即可，一次性有效（单次消费），过期请重新生成。'),
+      el('p', 'subtle', '用新设备扫描二维码，或复制后在手机粘贴即可。绑定码一次性有效，过期请重新生成。'),
       grid,
-      ...(pairCard ? [pairCard] : []),
       label,
       el('p', 'subtle', `失效时间：${fmtTime(s.qr.expiresAt)}`),
       el('p', 'subtle', '等待设备绑定：任一方式绑定成功后该凭证自动失效，设备会出现在下方「已绑定设备」列表。'),
@@ -130,7 +125,7 @@ export function initDevices({ api, notify, showView }) {
     badge.textContent = String(active);
     badge.hidden = active === 0;
     if (!s.devices.length) {
-      host.append(el('div', 'empty', '还没有已绑定设备。先生成一次性二维码，再用手机扫码完成绑定。'));
+      host.append(el('div', 'empty', '还没有已绑定设备。'));
       return;
     }
     for (const device of s.devices) {
@@ -229,8 +224,17 @@ export function initDevices({ api, notify, showView }) {
   }, s.vpn?.enabled ? '已暂停本机官方免域名远程通道。' : '官方免域名远程通道已开启。'));
 
   $('device-qr-create').addEventListener('click', () => act(async () => {
-    s.qr = await api('/api/devices/bindings', { method: 'POST', body: '{}' });
-    notify('三合一绑定凭证已生成（10 分钟内单次有效），支持扫码、同 Wi-Fi 6 位对位码或一键复制粘贴。');
+    s.qr = null;
+    renderQr();
+    s.qr = await api('/api/devices/bindings', { method: 'POST', body: JSON.stringify({ mode: 'remote' }) });
+    notify('远端绑定二维码已生成。');
+  }));
+
+  $('device-pair-create')?.addEventListener('click', () => act(async () => {
+    s.qr = null;
+    renderQr();
+    s.qr = await api('/api/devices/bindings', { method: 'POST', body: JSON.stringify({ mode: 'wifi' }) });
+    notify('同 Wi-Fi 对位码已生成。');
   }));
 
   $('device-refresh').addEventListener('click', load);

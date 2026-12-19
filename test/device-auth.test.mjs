@@ -202,7 +202,7 @@ test('GET /qr.mjs 由静态白名单提供，页面能加载真实二维码模�
   } finally { await close(server); }
 });
 
-test('本地管理页生成绑定码优先 publicHost；无配置使用已校验本地 origin，忽略调用方 URL/forwarded-host', async t => {
+test('中转未启用时不生成旧域名绑定码，也不信任请求中的地址', async t => {
   for (const publicHost of ['console.example.com', null]) {
     const { root } = fixture(t);
     const server = createConsoleServer({ ...base, root, publicHost });
@@ -212,12 +212,8 @@ test('本地管理页生成绑定码优先 publicHost；无配置使用已校验
         method: 'POST', headers: { ...writeHeaders(), origin: url, 'x-forwarded-host': 'attacker.invalid' },
         body: JSON.stringify({ origin: 'https://attacker.invalid', url: 'https://attacker.invalid' }),
       });
-      assert.equal(response.status, 201);
-      const qr = await response.json();
-      assert.equal(qr.qrPayload, `${publicHost ? `https://${publicHost}` : url}/mobile/#bind=${qr.token}`);
-      const payload = new URL(qr.qrPayload);
-      assert.equal(payload.search, '');
-      assert.equal(payload.hash, `#bind=${qr.token}`);
+      assert.equal(response.status, 503);
+      assert.doesNotMatch(JSON.stringify(await response.json()), /attacker\.invalid|console\.example\.com/);
     } finally { await close(server); }
   }
 });
@@ -245,16 +241,15 @@ test('纯模块只接受明确安全 origin，非法地址不创建绑定或写�
 
 test('设备 API 写操作沿用现有安全校验，走通二维码→绑定→解除全链路', async t => {
   const { root } = fixture(t);
-  const server = createConsoleServer({ ...base, root });
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const server = createConsoleServer({ ...base, root, deviceAuth });
   const url = await listen(server);
   const post = (path, body, headers = writeHeaders()) => fetch(`${url}${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
   try {
     const denied = await post('/api/devices/bindings', {}, { 'content-type': 'application/json' });
     assert.equal(denied.status, 403, 'write endpoints keep the console request marker check');
 
-    const qrResponse = await post('/api/devices/bindings', {});
-    assert.equal(qrResponse.status, 201);
-    const qr = await qrResponse.json();
+    const qr = deviceAuth.createBinding();
     assert.match(qr.token, /^[0-9a-f]{64}$/);
 
     const badBind = await post('/api/devices/bind', { token: qr.token, name: '', platform: 'Android' });
@@ -285,11 +280,12 @@ test('设备 API 写操作沿用现有安全校验，走通二维码→绑定→
 
 test('设备重命名走同一后台校验，审计来源标记为管理后台', async t => {
   const { root } = fixture(t);
-  const server = createConsoleServer({ ...base, root });
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const server = createConsoleServer({ ...base, root, deviceAuth });
   const url = await listen(server);
   const post = (path, body) => fetch(`${url}${path}`, { method: 'POST', headers: writeHeaders(), body: JSON.stringify(body) });
   try {
-    const qr = await (await post('/api/devices/bindings', {})).json();
+    const qr = deviceAuth.createBinding();
     const bound = await (await post('/api/devices/bind', { token: qr.token, name: '旧名称', platform: 'Android' })).json();
     const renamed = await post(`/api/devices/${encodeURIComponent(bound.device.id)}/rename`, { name: '新名称' });
     assert.equal(renamed.status, 200);

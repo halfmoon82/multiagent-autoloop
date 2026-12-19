@@ -37,7 +37,7 @@ import type {
   WifiDiscoveredConsole,
   WifiPairInput,
 } from './HarmonyTunnelClient';
-import { createNativeCapabilitiesBridge, TRUSTED_CONSOLE_ORIGIN } from './NativeCapabilities';
+import { createNativeCapabilitiesBridge, HARMONY_APP_VERSION, TRUSTED_CONSOLE_ORIGIN } from './NativeCapabilities';
 import type {
   AbilityContextInfoLike,
   AssetApiLike,
@@ -345,11 +345,11 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
   const stateListeners = new Set<() => void>();
   const shellWebController: WebControllerLike = createRawWebController();
 
-  function emitStateChange(): void {
+  const emitStateChange = (): void => {
     stateListeners.forEach((fn: () => void) => {
       try { fn(); } catch { /* ignore listener error */ }
     });
-  }
+  };
 
   // 先声明引用槽以便 tunnelClient / tabPool / nativeBridge 双向联动
   let tabPoolRef: ConsoleTabPool | null = null;
@@ -374,31 +374,30 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
   };
   const tunnelClient = createHarmonyTunnelClient(tunnelOpts);
 
-  const nativeDeps: NativeCapabilitiesDeps = {
-    context: options?.contextInfo,
-    abilityContext: options?.abilityContext,
-    tunnelClient: tunnelClient,
-    userAuthApi: options?.userAuthApi,
-    assetApi: options?.assetApi,
-    pushApi: options?.pushApi,
-    scanBarcodeApi: options?.scanBarcodeApi,
-    detectBarcodeApi: options?.detectBarcodeApi,
-    pickerApi: options?.pickerApi,
-    biometricVerify: options?.biometricVerify,
-    scanBarcodeImpl: options?.scanBarcodeImpl,
-    pickQrImpl: options?.pickQrImpl,
-  };
+  const nativeDeps = new NativeDepsHolder();
+  nativeDeps.context = options?.contextInfo;
+  nativeDeps.abilityContext = options?.abilityContext;
+  nativeDeps.tunnelClient = tunnelClient;
+  nativeDeps.userAuthApi = options?.userAuthApi;
+  nativeDeps.assetApi = options?.assetApi;
+  nativeDeps.pushApi = options?.pushApi;
+  nativeDeps.scanBarcodeApi = options?.scanBarcodeApi;
+  nativeDeps.detectBarcodeApi = options?.detectBarcodeApi;
+  nativeDeps.pickerApi = options?.pickerApi;
+  nativeDeps.biometricVerify = options?.biometricVerify;
+  nativeDeps.scanBarcodeImpl = options?.scanBarcodeImpl;
+  nativeDeps.pickQrImpl = options?.pickQrImpl;
   const nativeBridge = createNativeCapabilitiesBridge(nativeDeps);
 
-  function readBundledConsoleAsset(relativePath: string): string | null {
+  const readBundledConsoleAsset = (relativePath: string): string | null => {
     if (options?.readStaticAsset) return options.readStaticAsset(relativePath);
     if (!options?.readRawFileBytes) return null;
     const bytes = options.readRawFileBytes(`console/${relativePath}`);
     if (!bytes) return null;
     return decodeHarmonyUtf8(bytes);
-  }
+  };
 
-  function attachConsoleWebController(consoleId: string, controller: WebControllerLike | null): void {
+  const attachConsoleWebController = (consoleId: string, controller: WebControllerLike | null): void => {
     if (!controller) return;
     const partition = storagePartitionForConsole(consoleId);
     if (!isNativeArkWebController(controller)) {
@@ -446,19 +445,26 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       webviewApi: injectedWebviewApi,
     };
     registerArkWebSchemeHandler(controller, handler, regOpts);
-  }
+  };
 
   const poolOpts: ConsoleTabPoolOptions = {
     maxHotInstances: options?.maxHotInstances,
     createWebController: (_cid: string, _part: string): WebControllerLike => createRawWebController(),
     onAttachController: (consoleId: string, _partition: string, ctrl: WebControllerLike): void => {
-      attachConsoleWebController(consoleId, ctrl);
+      // 真机实测：原生 WebviewController 在 Web 组件挂载前调用 setWebSchemeHandler 会抛
+      // "The WebviewController must be associated with a Web component"，导致绑定后打开控制台整体失败。
+      // 这里提前尝试，失败就吞掉；真正生效的是 Index 页 Web 组件 onControllerAttached 里的那次注册。
+      try {
+        attachConsoleWebController(consoleId, ctrl);
+      } catch (err) {
+        if (!isNativeArkWebController(ctrl)) throw err as Error;
+      }
     },
   };
   const tabPool = createConsoleTabPool(poolOpts);
   tabPoolRef = tabPool;
 
-  async function persistConsoleCatalog(): Promise<void> {
+  const persistConsoleCatalog = async (): Promise<void> => {
     const items: PersistedConsoleMeta[] = tabPool.listTabs().map((t: ConsoleTabState): PersistedConsoleMeta => {
       const peer = tunnelClient.getPeer(t.consoleId);
       const item: PersistedConsoleMeta = {
@@ -477,9 +483,9 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     } catch {
       // 未挂载硬件 AssetStore 时忽略目录落盘
     }
-  }
+  };
 
-  async function restorePersistedConsoles(): Promise<void> {
+  const restorePersistedConsoles = async (): Promise<void> => {
     if (catalogHydrated || !nativeBridge.canAccess()) return;
     catalogHydrated = true;
     try {
@@ -512,20 +518,20 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     } catch {
       // 无已保存目录时保持空池待绑
     }
-  }
+  };
 
-  function getShellBarHeightVp(): number | string {
+  const getShellBarHeightVp = (): number | string => {
     if (!nativeBridge.canAccess() || shellOverlayExpanded) return '100%';
     const activeId = tabPool.getActiveConsoleId();
     if (!activeId) return '100%';
     const activeTab = tabPool.getTabState(activeId);
     if (!activeTab) return '100%';
     return activeTab.offline ? 82 : 44;
-  }
+  };
 
-  function notifyShellJs(code: string): void {
+  const notifyShellJs = (code: string): void => {
     executeControllerJs(shellWebController, code);
-  }
+  };
 
   const shellBridge: HarmonyShellBridge = {
     getActiveConsoleId: (): string => tabPool.getActiveConsoleId() ?? '',
@@ -620,12 +626,13 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
         deviceName: input?.deviceName,
         host: input?.host,
         tcpPort: input?.tcpPort,
+        consoleName: input?.consoleName,
       };
       const paired = await nativeBridge.pairWifiSixDigit(mainFrame, pairReq);
       await nativeBridge.storeConsoleCredential(mainFrame, paired.consoleId, paired.deviceToken);
       const openInput: OpenTabInput = {
         consoleId: paired.consoleId,
-        title: paired.consoleId,
+        title: String(input?.consoleName ?? '').trim() || paired.consoleId,
         origin: paired.origin,
       };
       const tab = tabPool.openOrActivateTab(openInput);
@@ -683,24 +690,30 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     },
 
     checkHarmonyUpdate: async (consoleId: string, currentVersion?: string): Promise<HarmonyUpdateCheckResult> => {
-      return nativeBridge.checkHarmonyUpdate(mainFrame, consoleId, currentVersion ?? '2.3.1');
+      return nativeBridge.checkHarmonyUpdate(mainFrame, consoleId, currentVersion ?? HARMONY_APP_VERSION);
     },
 
     getDevicePreferences: async (): Promise<DevicePreferencesState> => nativeBridge.getDevicePreferences(mainFrame),
 
     setDevicePreferences: async (prefs: NativeBridgeInvokeParams): Promise<DevicePreferencesUpdateResult> => {
-      return nativeBridge.setDevicePreferences(mainFrame, prefs);
+      const updated = await nativeBridge.setDevicePreferences(mainFrame, prefs);
+      // 关闭生物识别门禁后无需再解锁即可访问：此时也要恢复已保存的控制台，否则重启后标签栏是空的（真机实测）。
+      if (nativeBridge.canAccess()) {
+        await restorePersistedConsoles();
+        emitStateChange();
+      }
+      return updated;
     },
   };
 
-  function subscribeState(listener: () => void): () => void {
+  const subscribeState = (listener: () => void): () => void => {
     stateListeners.add(listener);
     return (): void => {
       stateListeners.delete(listener);
     };
-  }
+  };
 
-  function attachShellWebController(controller?: WebControllerLike): void {
+  const attachShellWebController = (controller?: WebControllerLike): void => {
     const targetCtrl: WebControllerLike = controller ?? shellWebController;
     ensureNomotoCustomSchemeRegistered(injectedWebviewApi);
     if (!targetCtrl || typeof targetCtrl !== 'object') return;
@@ -713,16 +726,16 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     if (typeof tagged.registerJavaScriptProxy === 'function') {
       tagged.registerJavaScriptProxy(shellBridge, 'nomotoHarmonyShell', SHELL_PROXY_METHODS);
     }
-  }
+  };
 
-  function syncFoldMode(mode: FoldMode): FoldMode {
+  const syncFoldMode = (mode: FoldMode): FoldMode => {
     const next = tabPool.setFoldMode(mode);
     notifyShellJs(`document.documentElement.dataset.foldMode=${JSON.stringify(next)};`);
     emitStateChange();
     return next;
-  }
+  };
 
-  function handleWantRoute(route: ActiveWantRoute): void {
+  const handleWantRoute = (route: ActiveWantRoute): void => {
     if (route.kind === 'bind') {
       pendingBindUri = route.bindUri;
       shellOverlayExpanded = true;
@@ -745,7 +758,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
         executeControllerJs(tab.controller, `location.hash=${JSON.stringify(route.route)};`);
       }
     }
-  }
+  };
 
   const runtime: HarmonyStageRuntime = {
     getShellWebController: (): WebControllerLike => shellWebController,
@@ -794,6 +807,22 @@ function mergeRuntimeOptions(
     maxHotInstances: overrides?.maxHotInstances,
   };
   return merged;
+}
+
+// ArkTS 不允许用对象字面量初始化接口（arkts-no-untyped-obj-literals），这里用显式类实例承载依赖。
+class NativeDepsHolder implements NativeCapabilitiesDeps {
+  context?: AbilityContextInfoLike;
+  abilityContext?: common.UIAbilityContext;
+  tunnelClient?: HarmonyTunnelClient;
+  userAuthApi?: UserAuthApiLike;
+  assetApi?: AssetApiLike;
+  pushApi?: PushApiLike;
+  scanBarcodeApi?: ScanBarcodeApiLike;
+  detectBarcodeApi?: DetectBarcodeApiLike;
+  pickerApi?: PickerApiLike;
+  biometricVerify?: () => Promise<BiometricAuthResult>;
+  scanBarcodeImpl?: () => Promise<string[]>;
+  pickQrImpl?: () => Promise<string[]>;
 }
 
 export class EntryAbility extends UIAbility {

@@ -1,0 +1,188 @@
+{
+  "plan_id": "hub-snapshot-single-reader",
+  "title": "中台快照：30 秒单读者 + 本地库读写分离，上游摘要插件热插拔交付（#1209）",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-19",
+  "decisionRef": "2026-12-19 三张决策卡全部 approved：hub-refresh-mode=保留每 30 秒固定读取；unauthorized-restart-scope=本次只做中台减负，重启另开排查（#1215）；hub-upstream-scope=热插拔摘要插件 + 提 PR 到 KKKKhazix/agent-autoloop",
+  "documents": {
+    "prd": "docs/2026-12-19-hub-snapshot-prd.md",
+    "spec": "docs/2026-12-19-hub-snapshot-spec.md",
+    "issues": "docs/2026-12-19-hub-snapshot-issues.md"
+  },
+  "optionalHighRiskActions": [],
+  "revision": 3,
+  "epic_issue": 1209,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1209",
+  "nodes": [
+    {
+      "id": "snapshot-core",
+      "title": "30 秒单读者快照、预计算总览、本地库卡片契约与守卫测试（#1210）",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": "wave-1",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "已确认 PRD 与 Spec revision 2；前置 PR #1202 合并入 main；复用 hub.mjs 现有 1s 共享缓存与写代际。",
+        "output": "复用 hub.mjs 现有 1s 共享缓存与写代际；新增 src/hub-snapshot.mjs：每 30 秒唯一读取 /v1/state，单请求在途不叠加，失败指数退避，内存 + 原子磁盘快照（0600），readSnapshot/readSnapshotFile/onTick/meta 返回 structuredClone；stale 阈值与冷读自洽。hub.mjs 增加调用来源计数探针；hub-usage-db.mjs 新增 readCards + readRecentCards（20 条，含 tags）+ readRunsByIds；server.mjs 的 /api/state 返回预计算结果并移除 1.8s 超时绕缓存分支，新增 /api/hub-snapshot/meta；usage-settlement.mjs 移入每轮计算；提供 HUB_SNAPSHOT_ENABLED=0 回退开关；新增快照测试与剥离注释 + 运行时计数的守卫测试。",
+        "error_behavior": "中台读失败保留上一份成功快照并带 stale 头，不出空白、不把旧数据当新数据；本地库不可读显式抛错，不静默返回空；纯后端改动，不触碰 public/、mobile/ 与真实调度规则，不重启服务。",
+        "acceptance_example": "10 个并发前端 × 60 秒中台桩只收到 2 次 /v1/state；热读约 0.04–1.2s；连续失败返回旧快照带 stale；recentCards 与 tags 契约一致；快照副本防篡改；HUB_SNAPSHOT_ENABLED=0 切回原路径；守卫测试在旧代码上为红。",
+        "files": [
+          "src/hub-snapshot.mjs",
+          "src/hub.mjs",
+          "src/hub-usage-db.mjs",
+          "src/server.mjs",
+          "src/usage-settlement.mjs",
+          "test/hub-snapshot.test.mjs",
+          "test/hub-state-readers-guard.test.mjs"
+        ]
+      },
+      "issue": 1210,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1210"
+    },
+    {
+      "id": "realtime-local",
+      "title": "写前核对、决策卡、历史翻页与会话状态改读本地库保持实时（#1212）",
+      "depends_on": [
+        "snapshot-core"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "snapshot-core 已提供 readCards/readRecentCards/readRunsByIds、/healthz 与守卫测试。",
+        "output": "mobile-write.mjs、server.mjs 卡片写前核对与 settleDelegations 改读本地库；server.mjs 的 hubStatePage 改读 readRunsByIds；hub-scheduling-session.mjs 及 scheduling-session.mjs 会话主路径经参数注入的全量读取改按轮次号读本地库，单条事件对账仍走 /v1/events/<id>；将依赖 HTTP /v1/state 桩的相关单测迁移为注入读取器或临时 hub.db。",
+        "error_behavior": "实时性不比现状慢；本地库读取失败显式报错，不当作无卡片或无在跑任务；不改写操作规则与 service-restart 重启前检查；不触碰 UI 文件。",
+        "acceptance_example": "归档、DAG 详情与写前核对不再触发 /v1/state 或 ?before= 翻页；决策卡、会话与写操作速度不降；守卫测试保持绿。",
+        "files": [
+          "src/mobile-write.mjs",
+          "src/server.mjs",
+          "src/hub-scheduling-session.mjs",
+          "test/mobile-write-api.test.mjs",
+          "test/mobile-console-hub.test.mjs",
+          "test/hub-scheduling-session.test.mjs"
+        ]
+      },
+      "issue": 1212,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1212"
+    },
+    {
+      "id": "background-consumers",
+      "title": "通知、收口、DAG 巡检与独立脚本改读快照，守卫白名单收紧至 3 个文件（#1211）",
+      "depends_on": [
+        "snapshot-core"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "heavy",
+      "contract": {
+        "input": "snapshot-core 快照接口与 /healthz 探活可用。",
+        "output": "notifier.mjs 轮次与规则读快照、新决策卡读本地库；card-closeout、chain-closeout、dag-stall 读快照；dag-runtime.mjs 卡片合并保持 cards + recentCards 契约，自动复活探活改用 /healthz（不再用缓存年龄），终态报告历史翻页改读 readRunsByIds；opt-chain-sweep、sched-action、mcp/hub-tools、scripts/pr-review-sweep、scripts/opt-chain-sweep 进程内读内存快照、独立进程读 readSnapshotFile（>5 分钟降级直读带跨进程限频与日志）；不修改守卫测试文件。",
+        "error_behavior": "独立脚本在磁盘快照缺失或超期时按约定降级并写日志，不静默返回空；通知、巡检最多晚 30 秒；不触碰 UI 与真实规则。",
+        "acceptance_example": "全部消费方不再直接读 /v1/state 或翻历史页；守卫测试白名单严格等于 3 个文件；相关单测全绿。",
+        "files": [
+          "src/notifier.mjs",
+          "src/card-closeout.mjs",
+          "src/chain-closeout.mjs",
+          "src/dag-stall.mjs",
+          "src/dag-runtime.mjs",
+          "src/opt-chain-sweep.mjs",
+          "src/sched-action.mjs",
+          "src/mcp/hub-tools.mjs",
+          "scripts/pr-review-sweep.mjs",
+          "scripts/opt-chain-sweep.mjs",
+          "test/notifier.test.mjs",
+          "test/card-routing-notifier.test.mjs",
+          "test/decided-card-closeout.test.mjs",
+          "test/chain-closeout.test.mjs",
+          "test/dag-stall.test.mjs",
+          "test/dag-runtime.test.mjs",
+          "test/pr-review-sweep.test.mjs",
+          "test/hub-state-readers-guard.test.mjs"
+        ]
+      },
+      "issue": 1211,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1211"
+    },
+    {
+      "id": "upstream-summary-plugin",
+      "title": "中台热插拔只读摘要插件、上游 PR 与控制台摘要适配层（#1214）",
+      "depends_on": [
+        "snapshot-core"
+      ],
+      "integration_after": [],
+      "parallel_group": "wave-2",
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "snapshot-core 快照接口已就绪；上游仓库 KKKKhazix/agent-autoloop 独立 worktree / fork。",
+        "output": "向上游实现并提交热插拔只读摘要插件 PR（避免全表 GROUP BY 与逐源 COUNT 全表扫描，必要时补最小只读插件路由钩子，通过上游 format/typecheck/test:quick）；本机不改中台核心；控制台新增 docs/2026-12-19-hub-summary-plugin.md、src/hub-snapshot.mjs 摘要适配层（插件可用走摘要，否则回退 /v1/state）与 test/hub-summary-contract.test.mjs。",
+        "error_behavior": "插件未安装、上游未合并或摘要返回异常时自动回退 /v1/state，不影响快照可用性；不修改本机中台核心代码。",
+        "acceptance_example": "上游 PR 链接回填 #1214；契约测试验证字段映射与回退；本机中台核心 git diff 为空。",
+        "files": [
+          "src/hub-snapshot.mjs",
+          "test/hub-summary-contract.test.mjs",
+          "docs/2026-12-19-hub-summary-plugin.md"
+        ]
+      },
+      "issue": 1214,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1214"
+    },
+    {
+      "id": "integration-review",
+      "title": "只读整合审阅：核验读取计数、实时性、重启恢复与守卫白名单（#1213）",
+      "depends_on": [
+        "snapshot-core",
+        "realtime-local",
+        "background-consumers",
+        "upstream-summary-plugin"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "三个业务节点全部合入 main。",
+        "output": "只读复审：运行时 10 分钟 /v1/state 计数达标且与前端数无关；cards/recentCards/tags 与副本隔离无回归；归档/详情/终态报告不翻历史页；决策卡、会话与 /healthz 探活未变慢；HUB_SNAPSHOT_ENABLED=0 可回退；本机中台核心零改动且摘要插件缺失时回退正常；实跑全部验收测试。",
+        "error_behavior": "发现 P0–P2 按审阅规则阻断并在原链返工；不修改代码、不部署、不重启线上服务。",
+        "acceptance_example": "Spec §4 全部 node --test 命令通过，P0–P2 为 0。",
+        "files": []
+      },
+      "issue": 1213,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1213"
+    }
+  ],
+  "decisions": [
+    {
+      "id": "hub-refresh-mode",
+      "question": "实测中台平均每 8 秒就有一次内部变更（含心跳与任务回报），快照刷新方式最终选哪种？",
+      "status": "approved",
+      "selected": "保留每 30 秒固定读取",
+      "chosen": "保留每 30 秒固定读取",
+      "decidedAt": "2026-12-19",
+      "decisionSource": "主人在会话中明确「就保持 30 秒固定读取不变吧」"
+    },
+    {
+      "id": "unauthorized-restart-scope",
+      "question": "过去 4 小时那两次非授权重启，要在这次一起做，还是另开任务排查？",
+      "status": "approved",
+      "selected": "本次只做中台减负，重启另开排查",
+      "chosen": "本次只做中台减负，重启另开排查",
+      "decidedAt": "2026-12-19T05:18:18.328Z",
+      "decisionSource": "主人 · App 卡片"
+    },
+    {
+      "id": "hub-upstream-scope",
+      "question": "要不要顺便改中台本身，给它加一个更轻量的状态接口？",
+      "status": "approved",
+      "selected": "作为可热插拔在中台上的插件设计，并提 PR 到上游仓库（不改本机中台核心）",
+      "chosen": "作为可热插拔在中台上的插件设计，并提 PR 到上游仓库（不改本机中台核心）",
+      "decidedAt": "2026-12-19T05:19:27.550Z",
+      "decisionSource": "主人 · App 卡片"
+    }
+  ]
+}

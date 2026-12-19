@@ -10,7 +10,7 @@
 //    hap/nomoto-harmony-<version>-arm64.hap 及同名 .hap.sha256（全程禁写系统 /tmp，不污染受跟踪 build-profile.json5）。
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -154,6 +154,16 @@ export function buildDeterministicAppIconPng() {
     pngChunk('IDAT', idat),
     pngChunk('IEND', Buffer.alloc(0)),
   ]);
+}
+
+// 品牌图标：取 Android/控制台同源的 mobile/app/www/icon.svg 里内嵌的 PNG，避免鸿蒙包用占位色块（用户实测发现 logo 被换掉）
+export function loadBrandIconPng(repoRoot = DEFAULT_REPO_ROOT) {
+  const svg = readFileSync(path.join(repoRoot, 'mobile/app/www/icon.svg'), 'utf8');
+  const m = /href="data:image\/png;base64,([A-Za-z0-9+/=]+)"/.exec(svg);
+  if (!m) throw new Error('mobile/app/www/icon.svg 中未找到内嵌 PNG，无法生成鸿蒙应用图标');
+  const png = Buffer.from(m[1], 'base64');
+  if (png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') throw new Error('icon.svg 内嵌数据不是合法 PNG');
+  return png;
 }
 
 function parseImportBindings(clause, rhsExpr) {
@@ -387,6 +397,7 @@ const ARKTS_STRICT_FORBIDDEN_RULES = [
   },
   { id: 'arkts-no-as-const', pattern: /\bas\s+const\b/, reason: '禁止使用 as const 断言' },
   { id: 'arkts-no-keyof', pattern: /\bkeyof\b/, reason: '禁止使用 keyof 操作符' },
+  { id: 'arkts-no-nested-funcs', pattern: /^[ \t]+(?:async\s+)?function\s+\w+/m, reason: '禁止在函数/方法内部声明嵌套 function（改用 const 箭头函数）' },
   { id: 'arkts-no-var', pattern: /\bvar\b/, reason: '禁止使用 var 声明' },
   {
     id: 'arkts-no-destruct-decls',
@@ -501,6 +512,70 @@ function copyPublicConsoleAssets(publicDir, targetConsoleDir) {
   }
 }
 
+
+// 控制台前端的依赖解析：与 src/server.mjs 的静态路由同一套映射——
+//   /mobile/src/**   -> 仓库 mobile/src/**
+//   /mobile/**       -> 仓库 mobile/app/www/**（含 /mobile/pages/**）
+//   其余 /**         -> 仓库 public/**
+// 真机实测：app.mjs 从 /mobile/src/core/*.mjs 导入，鸿蒙包没带这些文件 => 导入 404 => 整个脚本不执行 => 页面所有按钮失效。
+export function resolveConsoleAssetSource(urlPath, repoRoot = DEFAULT_REPO_ROOT) {
+  const clean = urlPath.replace(/[?#].*$/, '');
+  if (clean.includes('..')) return null;
+  if (clean.startsWith('/mobile/src/')) return path.join(repoRoot, 'mobile', clean.slice('/mobile/'.length));
+  if (clean.startsWith('/mobile/')) return path.join(repoRoot, 'mobile', 'app', 'www', clean.slice('/mobile/'.length));
+  return path.join(repoRoot, 'public', clean.slice(1));
+}
+
+const CONSOLE_ASSET_EXTS = new Set(['.html', '.mjs', '.css', '.svg']);
+
+export function listLocalReferences(source, ext) {
+  const refs = new Set();
+  const add = spec => {
+    if (!spec || /^(?:[a-z][a-z0-9+.-]*:|#|\/\/)/i.test(spec)) return;
+    refs.add(spec);
+  };
+  if (ext === '.mjs') {
+    for (const m of source.matchAll(/(?:^|[;\s}])(?:import|export)\s[^'";]*?from\s*['"]([^'"]+)['"]/g)) add(m[1]);
+    for (const m of source.matchAll(/(?:^|[;\s}])import\s*['"]([^'"]+)['"]/g)) add(m[1]);
+    for (const m of source.matchAll(/import\(\s*['"]([^'"]+)['"]\s*\)/g)) add(m[1]);
+  } else if (ext === '.html') {
+    for (const m of source.matchAll(/<(?:script|link|img)\b[^>]*?\b(?:src|href)=["']([^"']+)["']/g)) add(m[1]);
+  } else if (ext === '.css') {
+    for (const m of source.matchAll(/@import\s+(?:url\()?['"]?([^'")\s;]+)/g)) add(m[1]);
+  }
+  return [...refs].filter(r => r.startsWith('/') || r.startsWith('./') || r.startsWith('../'));
+}
+
+// 从 index.html 出发爬取本地依赖并按服务器规则拷进 rawfile/console；解析不到的依赖直接报错，不再静默漏文件。
+export function bundleConsoleDependencies({ repoRoot = DEFAULT_REPO_ROOT, consoleDir }) {
+  const copied = [];
+  const missing = [];
+  const queue = ['/index.html'];
+  const seen = new Set();
+  while (queue.length) {
+    const urlPath = queue.shift();
+    if (seen.has(urlPath)) continue;
+    seen.add(urlPath);
+    const ext = path.extname(urlPath).toLowerCase();
+    if (!CONSOLE_ASSET_EXTS.has(ext)) continue; // 图片/清单等不在鸿蒙静态白名单内，不属于脚本依赖
+    const target = path.join(consoleDir, urlPath.slice(1));
+    let file = target;
+    if (!existsSync(target)) {
+      const src = resolveConsoleAssetSource(urlPath, repoRoot);
+      if (!src || !existsSync(src) || !statSync(src).isFile()) { missing.push(urlPath); continue; }
+      mkdirSync(path.dirname(target), { recursive: true });
+      cpSync(src, target);
+      copied.push(urlPath);
+    }
+    for (const ref of listLocalReferences(readFileSync(file, 'utf8'), ext)) {
+      const next = ref.startsWith('/') ? ref : path.posix.normalize(path.posix.join(path.posix.dirname(urlPath), ref));
+      queue.push(next.replace(/[?#].*$/, ''));
+    }
+  }
+  if (missing.length) throw new Error(`控制台前端依赖在仓库中找不到（会导致页面脚本整体失效）: ${missing.join(', ')}`);
+  return { copied, scanned: seen.size };
+}
+
 function buildIndexPageArkTs() {
   return [
     `// HarmonyOS NEXT Stage 主页面（由 scripts/build-harmony.mjs 在打包工作区合成）：`,
@@ -545,6 +620,7 @@ function buildIndexPageArkTs() {
     `  }`,
     ``,
     `  aboutToAppear(): void {`,
+    ...(process.env.HARMONY_WEB_DEBUG === '1' ? [`    webview.WebviewController.setWebDebuggingAccess(true); // 仅排错构建（HARMONY_WEB_DEBUG=1），正式包不带`] : []),
     `    this.syncFromRuntime();`,
     `    const rt = getActiveHarmonyStageRuntime();`,
     `    if (rt) {`,
@@ -610,22 +686,60 @@ function buildIndexPageArkTs() {
   ].join('\n');
 }
 
+const HVIGOR_MODEL_VERSION = '6.0.0';
+
 export function stageHarmonyWorkspace({ repoRoot = DEFAULT_REPO_ROOT, stageDir } = {}) {
   if (!stageDir) throw new Error('stageHarmonyWorkspace 需要提供目标 stageDir');
   rmSync(stageDir, { recursive: true, force: true });
   mkdirSync(stageDir, { recursive: true });
   cpSync(path.join(repoRoot, 'harmony'), stageDir, { recursive: true });
 
+  // 真机实测：页面来自 resource://rawfile，ArkWeb 的 CORS 规则拒绝加载 <script type="module">（只允许 arkweb/http(s)/nomoto 等协议），
+  // 界面脚本因此从未执行。暂存时把 ESM 的 shell.mjs 转成普通脚本 shell.js（仅去掉顶层 export），并改 html 引用；
+  // 仓库里的 shell.mjs/shell.html 保持不变，单测和浏览器预览照常按模块加载。
+  const rawfileDir = path.join(stageDir, 'entry/src/main/resources/rawfile');
+  const shellMjs = readFileSync(path.join(rawfileDir, 'shell.mjs'), 'utf8');
+  if (/^import\s/m.test(shellMjs)) throw new Error('shell.mjs 含 import，无法转为普通脚本；请改为单文件或加入打包步骤');
+  writeFileSync(path.join(rawfileDir, 'shell.js'), shellMjs.replace(/^export\s+(?=(?:async\s+)?(?:function|const|let|class)\b)/gm, ''), 'utf8');
+  const shellHtmlPath = path.join(rawfileDir, 'shell.html');
+  const shellHtml = readFileSync(shellHtmlPath, 'utf8');
+  const classicHtml = shellHtml.replace('<script type="module" src="./shell.mjs"></script>', '<script src="./shell.js" defer></script>');
+  if (classicHtml === shellHtml) throw new Error('shell.html 未找到 <script type="module" src="./shell.mjs">，无法转为普通脚本引用');
+  writeFileSync(shellHtmlPath, classicHtml, 'utf8');
+
   const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
   const version = String(pkg.version || '2.3.1');
 
+  // 应用版本以 package.json 为准：app.json5 的 versionName/versionCode 与客户端更新检查里的当前版本都在暂存时改写，
+  // 否则装到真机上的 2.4.0 仍自报 2.3.1（真机实测）。
+  const vm = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
+  if (!vm) throw new Error(`package.json 版本号不合法: ${version}`);
+  const versionCode = Number(vm[1]) * 10000 + Number(vm[2]) * 100 + Number(vm[3]);
+  const appJsonPath = path.join(stageDir, 'AppScope/app.json5');
+  const appJson = readFileSync(appJsonPath, 'utf8')
+    .replace(/"versionName":\s*"[^"]*"/, `"versionName": "${version}"`)
+    .replace(/"versionCode":\s*\d+/, `"versionCode": ${versionCode}`);
+  writeFileSync(appJsonPath, appJson, 'utf8');
+  const nativeEtsPath = path.join(stageDir, 'entry/src/main/ets/NativeCapabilities.ets');
+  const nativeEts = readFileSync(nativeEtsPath, 'utf8');
+  const nativeEtsNext = nativeEts.replace(/export const HARMONY_APP_VERSION = '[^']*';/, `export const HARMONY_APP_VERSION = '${version}';`);
+  if (nativeEtsNext === nativeEts && !nativeEts.includes(`HARMONY_APP_VERSION = '${version}'`)) throw new Error('NativeCapabilities.ets 缺少 HARMONY_APP_VERSION 常量，无法写入构建版本');
+  writeFileSync(nativeEtsPath, nativeEtsNext, 'utf8');
+
   writeFileSync(path.join(stageDir, 'oh-package.json5'), `${JSON.stringify({
-    modelVersion: '5.0.0',
+    modelVersion: HVIGOR_MODEL_VERSION,
     name: 'nomoto-harmony',
     version,
     description: 'NoMoTo HarmonyOS NEXT Stage Client',
     dependencies: {},
     devDependencies: {},
+  }, null, 2)}\n`, 'utf8');
+
+  // 真实 hvigor 要求工程根有 hvigor/hvigor-config.json5（2026-12-18 真机构建实测）
+  mkdirSync(path.join(stageDir, 'hvigor'), { recursive: true });
+  writeFileSync(path.join(stageDir, 'hvigor/hvigor-config.json5'), `${JSON.stringify({
+    modelVersion: HVIGOR_MODEL_VERSION,
+    dependencies: {},
   }, null, 2)}\n`, 'utf8');
 
   writeFileSync(path.join(stageDir, 'entry/oh-package.json5'), `${JSON.stringify({
@@ -662,7 +776,7 @@ export function stageHarmonyWorkspace({ repoRoot = DEFAULT_REPO_ROOT, stageDir }
     string: [{ name: 'app_name', value: 'NoMoTo' }],
   }, null, 2)}\n`, 'utf8');
 
-  const iconPng = buildDeterministicAppIconPng();
+  const iconPng = loadBrandIconPng(repoRoot);
   writeFileSync(path.join(appScopeMediaDir, 'app_icon.png'), iconPng);
 
   const entryResBase = path.join(stageDir, 'entry/src/main/resources/base');
@@ -697,6 +811,15 @@ export function stageHarmonyWorkspace({ repoRoot = DEFAULT_REPO_ROOT, stageDir }
     path.join(repoRoot, 'public'),
     path.join(stageDir, 'entry/src/main/resources/rawfile/console'),
   );
+  const bundled = bundleConsoleDependencies({
+    repoRoot,
+    consoleDir: path.join(stageDir, 'entry/src/main/resources/rawfile/console'),
+  });
+  void bundled;
+  // 控制台顶栏 logo 引用 /mobile/icon.svg（服务端从 mobile/app/www 提供），public/ 里没有，不补会在鸿蒙里显示破图
+  const consoleMobileDir = path.join(stageDir, 'entry/src/main/resources/rawfile/console/mobile');
+  mkdirSync(consoleMobileDir, { recursive: true });
+  cpSync(path.join(repoRoot, 'mobile/app/www/icon.svg'), path.join(consoleMobileDir, 'icon.svg'));
 
   return stageDir;
 }
@@ -964,25 +1087,20 @@ export async function runBuildHarmony(argv = process.argv.slice(2), { repoRoot =
 
   const hvigorBin = signingEnv.HARMONY_HVIGORW || process.env.HARMONY_HVIGORW || 'hvigorw';
   // 临时构建目录严格落在项目工作区内（禁写 /tmp），用完即删，保持受跟踪 harmony/build-profile.json5 零凭据污染
-  const workStageDir = path.join(repoRoot, `.harmony-build-${process.pid}`);
+  // hvigor 只接受 [A-Za-z0-9 -_.()@/] 组成的工程路径；仓库路径含中文时改放 ~/.cache（同样在仓库外、用完即删）
+  const hvigorSafePath = p => /^[A-Za-z0-9 \-_.()@/]+$/.test(p);
+  const stageParent = hvigorSafePath(repoRoot) ? repoRoot : path.join(process.env.HOME || homedir(), '.cache');
+  mkdirSync(stageParent, { recursive: true });
+  const workStageDir = path.join(stageParent, `.harmony-build-${process.pid}`);
   rmSync(workStageDir, { recursive: true, force: true });
   try {
     stageHarmonyWorkspace({ repoRoot, stageDir: workStageDir });
     const stagedProfilePath = path.join(workStageDir, 'build-profile.json5');
     const stagedProfile = parseJson5(readFileSync(stagedProfilePath, 'utf8'));
-    stagedProfile.app.signingConfigs = [{
-      name: 'default',
-      type: 'HarmonyOS',
-      material: {
-        profile: p7bFile,
-        storeFile,
-        certpath: certFile,
-        keyAlias,
-        storePassword,
-        keyPassword,
-        signAlg: 'SHA256withECDSA',
-      },
-    }];
+    // hvigor 的 SignHap 只接受 DevEco 加密口令，明文口令会崩（ENOENT .../material）。
+    // 所以让 hvigor 只出未签名包，签名交给华为 hap-sign-tool（见下）。
+    stagedProfile.app.signingConfigs = [];
+    for (const product of stagedProfile.app.products || []) delete product.signingConfig;
     writeFileSync(stagedProfilePath, `${JSON.stringify(stagedProfile, null, 2)}\n`, { mode: 0o600 });
 
     const buildProc = spawnSync(hvigorBin, [
@@ -999,9 +1117,24 @@ export async function runBuildHarmony(argv = process.argv.slice(2), { repoRoot =
       throw new Error(`hvigorw 打包失败 (exit=${buildProc.status}): ${buildProc.stderr || buildProc.stdout}`);
     }
 
-    const builtHap = findSignedHapFile(path.join(workStageDir, 'entry', 'build'));
-    if (!builtHap) {
+    const unsignedHap = findSignedHapFile(path.join(workStageDir, 'entry', 'build'));
+    if (!unsignedHap) {
       throw new Error('hvigorw 执行成功但未在 entry/build 下找到生成的 .hap 产物');
+    }
+    // shortcut: 口令经 argv 传给 hap-sign-tool，签名期间本机其他进程可见；仅限单用户个人机，多人机器需改走证书密码文件
+    const signTool = signingEnv.HARMONY_SIGN_TOOL || process.env.HARMONY_SIGN_TOOL
+      || path.resolve(path.dirname(hvigorBin), '..', 'sdk', 'default', 'openharmony', 'toolchains', 'lib', 'hap-sign-tool.jar');
+    if (!existsSync(signTool)) throw new Error(`找不到 hap-sign-tool.jar: ${signTool}（可用 HARMONY_SIGN_TOOL 指定）`);
+    const builtHap = path.join(workStageDir, 'entry', 'build', 'nomoto-signed.hap');
+    const signProc = spawnSync(signingEnv.HARMONY_JAVA || process.env.HARMONY_JAVA || 'java', [
+      '-jar', signTool, 'sign-app',
+      '-keyAlias', keyAlias, '-signAlg', 'SHA256withECDSA', '-mode', 'localSign',
+      '-appCertFile', certFile, '-profileFile', p7bFile, '-profileSigned', '1',
+      '-inFile', unsignedHap, '-keystoreFile', storeFile, '-outFile', builtHap,
+      '-keyPwd', keyPassword, '-keystorePwd', storePassword,
+    ], { encoding: 'utf8' });
+    if (signProc.status !== 0 || !existsSync(builtHap)) {
+      throw new Error(`hap-sign-tool 签名失败 (exit=${signProc.status}): ${String(signProc.stdout || '').split('\n').slice(-4).join(' ')}`);
     }
 
     const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
@@ -1029,7 +1162,8 @@ export async function runBuildHarmony(argv = process.argv.slice(2), { repoRoot =
     }
     return result;
   } finally {
-    rmSync(workStageDir, { recursive: true, force: true });
+    // HARMONY_KEEP_BUILD=1 时保留构建目录（内含明文签名配置，仅排错用，用后手动删除）
+    if (process.env.HARMONY_KEEP_BUILD !== '1') rmSync(workStageDir, { recursive: true, force: true });
   }
 }
 

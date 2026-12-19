@@ -590,6 +590,7 @@ export interface WifiPairInput {
   tcpPort?: number;
   pairCode: string;
   deviceName?: string;
+  consoleName?: string;
 }
 
 export interface WifiDiscoverOptions {
@@ -677,10 +678,10 @@ function encodeBase64Url(bytes: Uint8Array): string {
     const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
     const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
     const triple = (b0 << 16) | (b1 << 8) | b2;
-    out += B64_ALPHABET[(triple >>> 18) & 0x3f];
-    out += B64_ALPHABET[(triple >>> 12) & 0x3f];
-    out += i + 1 < bytes.length ? B64_ALPHABET[(triple >>> 6) & 0x3f] : '';
-    out += i + 2 < bytes.length ? B64_ALPHABET[triple & 0x3f] : '';
+    out += B64_ALPHABET.charAt((triple >>> 18) & 0x3f);
+    out += B64_ALPHABET.charAt((triple >>> 12) & 0x3f);
+    out += i + 1 < bytes.length ? B64_ALPHABET.charAt((triple >>> 6) & 0x3f) : '';
+    out += i + 2 < bytes.length ? B64_ALPHABET.charAt(triple & 0x3f) : '';
   }
   return out.replace(/\+/g, '-').replace(/\//g, '_');
 }
@@ -1184,14 +1185,14 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
   const peers = new Map<string, HarmonyPeerRecord>();
   const activeStreams = new Map<string, Set<() => void>>();
 
-  async function getDeviceInstallId(): Promise<string> {
+  const getDeviceInstallId = async (): Promise<string> => {
     if (!options?.getDeviceInstallId) throw new Error('INSTALL_ID_STORE_UNAVAILABLE');
     const id = await options.getDeviceInstallId();
     if (!/^[A-Za-z0-9._:-]{3,128}$/.test(id)) throw new Error('INVALID_INSTALL_ID');
     return id;
-  }
+  };
 
-  function setRouteState(consoleId: string, next: PeerRouteState): void {
+  const setRouteState = (consoleId: string, next: PeerRouteState): void => {
     const peer = peers.get(consoleId);
     if (!peer) return;
     if (peer.routeState !== next) {
@@ -1201,9 +1202,9 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
         options.onRouteChange(ev);
       }
     }
-  }
+  };
 
-  function createUdpAdapter(): UdpSocketLike {
+  const createUdpAdapter = (): UdpSocketLike => {
     if (options?.socketApi && typeof options.socketApi.constructUDPSocketInstance === 'function') {
       return options.socketApi.constructUDPSocketInstance();
     }
@@ -1236,9 +1237,9 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
     } catch {
       throw new Error('WIFI_DISCOVER_UNAVAILABLE: NetworkKit UDP 广播不可用');
     }
-  }
+  };
 
-  async function discoverViaUdpSocket(opts?: WifiDiscoverOptions): Promise<WifiDiscoveredConsole> {
+  const discoverViaUdpSocket = async (opts?: WifiDiscoverOptions): Promise<WifiDiscoveredConsole> => {
     if (options?.discoverWifiImpl) return options.discoverWifiImpl(opts);
     const targetHost = String(opts?.host || '255.255.255.255');
     const udpPort = Number(opts?.udpPort || DEFAULT_WIFI_DISCOVERY_UDP_PORT);
@@ -1293,22 +1294,22 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
         }
       })();
     });
-  }
+  };
 
-  function getPeer(consoleId: string): HarmonyPeerRecord | null {
+  const getPeer = (consoleId: string): HarmonyPeerRecord | null => {
     const entry = peers.get(consoleId);
     return entry ? clonePeerRecord(entry) : null;
-  }
+  };
 
-  function listPeers(): HarmonyPeerRecord[] {
+  const listPeers = (): HarmonyPeerRecord[] => {
     const out: HarmonyPeerRecord[] = [];
     peers.forEach((item: HarmonyPeerRecord) => {
       out.push(clonePeerRecord(item));
     });
     return out;
-  }
+  };
 
-  function registerPeer(meta: RegisterPeerInput): HarmonyPeerRecord {
+  const registerPeer = (meta: RegisterPeerInput): HarmonyPeerRecord => {
     const consoleId = String(meta.consoleId ?? '').trim();
     if (!consoleId) throw new Error('INVALID_CONSOLE_ID');
     const prev = peers.get(consoleId);
@@ -1329,9 +1330,9 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
     };
     peers.set(consoleId, record);
     return clonePeerRecord(record);
-  }
+  };
 
-  function trackActiveStream(consoleId: string, abortStream: () => void): () => void {
+  const trackActiveStream = (consoleId: string, abortStream: () => void): () => void => {
     let bucket = activeStreams.get(consoleId);
     if (!bucket) {
       bucket = new Set<() => void>();
@@ -1342,9 +1343,9 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
     return (): void => {
       targetBucket.delete(abortStream);
     };
-  }
+  };
 
-  async function bindWithCode(input: BindWithCodeInput): Promise<BindWithCodeResult> {
+  const bindWithCode = async (input: BindWithCodeInput): Promise<BindWithCodeResult> => {
     const parsed = parseHarmonyBindUri(input.bindCode);
     if (!parsed) {
       throw new Error('BIND_INVALID: 绑定码格式无效，请在控制台重新生成');
@@ -1360,7 +1361,7 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
     if (parsed.kind === 'app-vpn' && parsed.vpnRoute && parsed.peerId) {
       const bindUrl = `${parsed.vpnRoute.replace(/\/$/, '')}/v1/relay/${encodeURIComponent(parsed.peerId)}/api/mobile/bind`;
       const headers: Record<string, string> = {
-        accept: 'application/json',
+        'accept': 'application/json',
         'content-type': 'application/json',
         'x-console-request': '1',
         'x-device-install-id': bindPayload.deviceInstallId,
@@ -1403,7 +1404,7 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
       throw new Error('ORIGIN_REQUIRED: 裸令牌绑定需要提供控制台地址');
     }
     const directHeaders: Record<string, string> = {
-      accept: 'application/json',
+      'accept': 'application/json',
       'content-type': 'application/json',
       'x-console-request': '1',
       'x-device-install-id': bindPayload.deviceInstallId,
@@ -1439,9 +1440,9 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
       peer: peer,
     };
     return out;
-  }
+  };
 
-  async function pairWithSixDigitCode(input: WifiPairInput): Promise<HarmonyPeerRecord> {
+  const pairWithSixDigitCode = async (input: WifiPairInput): Promise<HarmonyPeerRecord> => {
     const cleanPin = String(input.pairCode ?? '').replace(/[\s-]+/g, '');
     if (!/^\d{6}$/.test(cleanPin)) {
       throw new Error('PAIR_CODE_FORMAT: 请输入电脑屏幕上的 6 位数字对位码');
@@ -1503,13 +1504,13 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
       deviceToken: deviceToken,
     };
     return registerPeer(meta);
-  }
+  };
 
-  async function fetchForConsole(
+  const fetchForConsole = async (
     consoleId: string,
     pathWithQuery: string,
     init?: HarmonyFetchInit,
-  ): Promise<HarmonyHttpResponse> {
+  ): Promise<HarmonyHttpResponse> => {
     const safePath = validateHarmonyForwardPath(pathWithQuery);
     if (!safePath) {
       return jsonErrorResponse(403, '应用级直连通道仅允许访问 /api/mobile/* 设备接口', 'APP_VPN_FORBIDDEN_PATH');
@@ -1609,9 +1610,9 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
     } finally {
       untrack();
     }
-  }
+  };
 
-  function revokePeer(consoleId: string): RevokePeerResult {
+  const revokePeer = (consoleId: string): RevokePeerResult => {
     const peer = peers.get(consoleId);
     if (peer) {
       peer.revoked = true;
@@ -1634,9 +1635,9 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
     }
     const out: RevokePeerResult = { abortedStreams: abortedStreams };
     return out;
-  }
+  };
 
-  function handleMuxControlFrame(consoleId: string, frameType: number, payloadCode?: string): MuxControlResult {
+  const handleMuxControlFrame = (consoleId: string, frameType: number, payloadCode?: string): MuxControlResult => {
     if (frameType === MUX_FRAME.CONTROL_REVOKE || (frameType === MUX_FRAME.STREAM_RST && payloadCode === 'DEVICE_REVOKED')) {
       const res = revokePeer(consoleId);
       const revokedRes: MuxControlResult = { revoked: true, abortedStreams: res.abortedStreams };
@@ -1644,7 +1645,7 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
     }
     const noopRes: MuxControlResult = { revoked: false, abortedStreams: 0 };
     return noopRes;
-  }
+  };
 
   const client: HarmonyTunnelClient = {
     parseHarmonyBindUri: parseHarmonyBindUri,
