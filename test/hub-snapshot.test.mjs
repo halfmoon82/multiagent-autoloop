@@ -167,6 +167,38 @@ test('失败指数退避，保留上一份成功快照并按 120s/300s 阈值标
   assert.equal(snapshot.readSnapshot().stale, false, '恢复成功后清除 stale 与错误');
 });
 
+test('中台故障时前端请求反复 start() 不越过退避：有旧快照与无快照两种情况都不连打 /v1/state', async t => {
+  resetHubStateCache();
+  const root = makeRoot(t);
+  const scheduler = manualScheduler();
+  let broken = false;
+  const hub = await fakeHub((req, res) => {
+    if (broken) { res.writeHead(500, { 'content-type': 'application/json' }); return res.end('{"error":"hub-down"}'); }
+    return json(res, { seq: 3, runs: [], cards: [] });
+  });
+  t.after(() => close(hub.server));
+  const config = { hubUrl: hub.url, ownerKey: 'owner-k', root };
+  const readState = cfg => hubRequest(cfg, '/v1/state', { cacheMs: 0 });
+  const snapshot = createHubSnapshot({ config, intervalMs: 30_000, readState, ...scheduler });
+  t.after(() => snapshot.stop());
+  await snapshot.start();
+  broken = true;
+  await scheduler.advance(30_000);
+  assert.equal(hub.requests.length, 2);
+  for (let i = 0; i < 10; i += 1) await snapshot.start();
+  assert.equal(hub.requests.length, 2, '退避窗口内前端请求不触发额外中台读取');
+  assert.equal(snapshot.readSnapshot().state.seq, 3, '仍返回上一份成功快照');
+
+  const coldRoot = makeRoot(t, 'hub-snap-cold-');
+  const cold = createHubSnapshot({ config: { ...config, root: coldRoot }, intervalMs: 30_000, readState, ...manualScheduler() });
+  t.after(() => cold.stop());
+  const before = hub.requests.length;
+  await cold.start();
+  for (let i = 0; i < 10; i += 1) await cold.start();
+  assert.equal(hub.requests.length, before + 1, '无快照且中台故障时也按退避，不随前端轮询连打');
+  await assert.rejects(Promise.resolve().then(() => cold.readSnapshot()), /hub-down/);
+});
+
 test('磁盘快照原子写入 0600，重启先载磁盘快照；readSnapshotFile 遵守 maxAgeMs 与副本隔离', async t => {
   resetHubStateCache();
   const root = makeRoot(t);

@@ -58,6 +58,7 @@ export function createHubSnapshot({
   let current = null;
   let lastError = null;
   let failures = 0;
+  let retryAt = 0;
   let inFlight = null;
   let timer = null;
   let stopped = false;
@@ -88,13 +89,17 @@ export function createHubSnapshot({
   const schedule = delayMs => {
     if (stopped) return;
     clearTimer(timer);
-    timer = setTimer(() => refresh(), delayMs);
+    timer = setTimer(() => refresh({ force: true }), delayMs);
     timer.unref?.();
   };
 
   const refresh = ({ force = false } = {}) => {
     if (stopped) return Promise.resolve(current);
     if (inFlight) return inFlight;
+    // 前端请求也走 start()/readSnapshot()；故障退避窗口内且无新写操作时不额外读中台。
+    if (!force && failures > 0 && now() < retryAt && (!current || current.generation === getHubWriteGeneration(config.hubUrl))) {
+      return Promise.resolve(current);
+    }
     if (!force && current && now() - current.fetchedAt < intervalMs && current.generation === getHubWriteGeneration(config.hubUrl)) {
       return Promise.resolve(current);
     }
@@ -126,6 +131,7 @@ export function createHubSnapshot({
       } finally {
         inFlight = null;
         const delay = failures > 0 ? Math.min(intervalMs * 2 ** failures, maxBackoffMs) : intervalMs;
+        retryAt = now() + delay;
         schedule(delay);
       }
       return current;
