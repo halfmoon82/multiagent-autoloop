@@ -4,7 +4,7 @@
 // 并额外要求 x-device-token（由 server 的 requireMobileDevice 验证后传入 ctx.device）。
 // 自包含响应助手与同步 handleMobileWrite 签名，避免改动 server.mjs 或与它形成循环依赖。
 
-import { createReadStream, readFileSync, openSync, closeSync, fstatSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync, openSync, closeSync, fstatSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { MAX_ATTACHMENT_REQUEST_BYTES } from './session-attachments.mjs';
 import { consoleRestartManager, publicRestartRecord } from './service-restart.mjs';
@@ -253,12 +253,37 @@ function auditFailure(ctx, req, action, fields) {
   try { audit(ctx, req, action, fields, 'failed'); } catch { /* 保留原始错误 */ }
 }
 
+// 卡片写前核对：优先只读本地 hub.db（开放卡 + 最近 20 条已结卡），避免每次点卡都打 5–60 秒的 /v1/state。
+// 库尚未生成（控制台先于中台启动或无运行目录）回退 HTTP；库已存在但不可读必须抛错，绝不冒充「无卡片」。
+export async function readCardForWrite(config, cardId) {
+  if (config.hubCardReaders) {
+    try {
+      const [openCards, recentCards] = await Promise.all([
+        config.hubCardReaders.readCards(),
+        config.hubCardReaders.readRecentCards(20),
+      ]);
+      const card = [...openCards, ...recentCards].find(item => Number(item?.id) === Number(cardId));
+      if (!card) return null;
+      // hub.db 投影里 options 是 JSON 字符串，/v1/state 的 cardView 则是数组；对齐供唤醒取选项文案。
+      if (typeof card.options === 'string') {
+        let options = [];
+        try { const parsed = JSON.parse(card.options); if (Array.isArray(parsed)) options = parsed; } catch { /* 非法 JSON 按空选项 */ }
+        return { ...card, options };
+      }
+      return card;
+    } catch (error) {
+      if (error?.code !== 'USAGE_DB_UNREADABLE' || !config.root || existsSync(path.join(config.root, 'hub.db'))) throw error;
+    }
+  }
+  const state = await hubRequest(config, '/v1/state');
+  return (state?.cards || []).find(item => Number(item?.id) === Number(cardId)) || null;
+}
+
 async function cardWrite(route, req, res, url, ctx, body) {
   const { config, device } = ctx;
   const cardId = parseId(url.pathname.match(route.pattern)[1]);
   // 与网页回答一致：先读状态确认卡片与可答性，再调用同一 /v1/cards/:id/answer。
-  const state = await hubRequest(config, '/v1/state');
-  const card = (state?.cards || []).find(item => Number(item?.id) === cardId);
+  const card = await readCardForWrite(config, cardId);
   if (!card) fail(404);
   if (card.state !== 'open') {
     // 重复提交幂等：返回当前状态，不再触发 hub 写入。
@@ -301,8 +326,7 @@ async function cardWrite(route, req, res, url, ctx, body) {
 async function cardResolveRoute(req, res, url, route, ctx, body) {
   const { config, device } = ctx;
   const cardId = parseId(url.pathname.match(route.pattern)[1]);
-  const state = await hubRequest(config, '/v1/state');
-  const card = (state?.cards || []).find(item => Number(item?.id) === cardId);
+  const card = await readCardForWrite(config, cardId);
   // 卡已不在 Hub 状态里 = 已办结，按幂等成功收口（另一处已处理时点「已处理」不再残留）。
   if (!card) { idempotentCardResponse(res, cardId); return; }
   if (card.state !== 'open') {
@@ -328,8 +352,7 @@ async function cardResolveRoute(req, res, url, route, ctx, body) {
 async function cardDelegateRoute(req, res, url, route, ctx) {
   const { config, device } = ctx;
   const cardId = parseId(url.pathname.match(route.pattern)[1]);
-  const state = await hubRequest(config, '/v1/state');
-  const card = (state?.cards || []).find(item => Number(item?.id) === cardId);
+  const card = await readCardForWrite(config, cardId);
   if (!card) fail(404);
   if (card.state !== 'open') {
     jsonResponse(res, 200, { id: card.id, state: card.state, idempotent: true });
