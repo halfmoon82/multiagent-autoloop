@@ -23,7 +23,7 @@ import {
 import { createDesignConfirmService, DesignConfirmError, isSpokenConfirm } from './design-confirm.mjs';
 import { ConsoleWorkerRequests } from './console-acp-worker.mjs';
 import { DEFAULT_MAX_SESSIONS, MIN_SESSIONS, MAX_SESSIONS_UPPER_BOUND, maxSessionsIssue, saveMaxSessions, ConfigWriteError, sessionLimitPayload, parseMaxSessionsValue, readSessionCloseoutSetting, saveSessionCloseoutSetting } from './config.mjs';
-import { HubSchedulingSessionAdapter } from './hub-scheduling-session.mjs';
+import { HubSchedulingSessionAdapter, readLocalRunsByLanes } from './hub-scheduling-session.mjs';
 import {
   ApprovedProjectsError,
   collectProjectActivityMap,
@@ -53,7 +53,7 @@ import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
 import { computeTodayOverview, dedupeDagNodeRuns, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
 import { createHubSnapshot } from './hub-snapshot.mjs';
-import { createHubCardReaders } from './hub-usage-db.mjs';
+import { createHubCardReaders, createUsageRunsReader } from './hub-usage-db.mjs';
 import { createUsageProjector } from './usage-projection-worker.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
 import { createDagService, createDagBounded, DagServiceError, withHubUsage, collectHubRuns, slimDagRing } from './dag-service.mjs';
@@ -64,7 +64,7 @@ import { addBilling } from '../mobile/src/core/billing.mjs';
 import { attachOfficialCostToRuns, projectDagNodeRuns } from './official-cost.mjs';
 import { buildDagRing } from './dag-model.mjs';
 import { createDagEnrichCache, createDagHubRunCache, dagEnrichCacheKey, DAG_ENRICH_CACHE_MS } from './dag-enrich-cache.mjs';
-import { CardDelegateError, CONTROL_PLANE_PROJECT_LABEL, MAX_DELEGATE_RETRIES, buildDelegateRetryEvent, createCardDelegateStore, delegateOpenCard, readCardProjectionFromHubDb, resolveDelegateProject, resolveProjectFromRunCwd, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
+import { CardDelegateError, CONTROL_PLANE_PROJECT_LABEL, MAX_DELEGATE_RETRIES, buildDelegateRetryEvent, createCardDelegateStore, delegateOpenCard, delegateSubject, readCardProjectionFromHubDb, resolveDelegateProject, resolveProjectFromRunCwd, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
 import { detectConsoleOrRuntimeDir } from './dag-wiring.mjs';
 import { getCardRouting, CardFilterError, shouldHideCardFromHumanTodo, decorateFallbackHumanCard } from './card-routing.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
@@ -76,6 +76,7 @@ import { checkDualSourceUpdate, checkHarmonyAppUpdate, checkMobileAppUpdate, rea
 import { checkHubUpdate } from './hub-update-check.mjs';
 import {
   handleMobileWrite,
+  readCardForWrite,
   redeemPreviewTicket,
   retryRegisteredProjectWiring,
   sendPreviewHtml,
@@ -504,6 +505,18 @@ const hubStatePage = (config, before) => hubRequest(
   Number.isFinite(config.dagHubPageCacheMs) ? { cacheMs: config.dagHubPageCacheMs } : {},
 );
 
+// 本地中台库存在时按轮次号索引点查（readRunsByIds），不再翻 ?before= 历史页；库未生成时回退旧分页。
+const localRunReaders = new Map();
+function localRunsReader(config) {
+  if (typeof config.usageRuns?.readRunsByIds === 'function' || typeof config.usageRuns?.byIds === 'function') return config.usageRuns;
+  if (!config.root) return null;
+  const key = path.resolve(config.root);
+  if (!existsSync(path.join(key, 'hub.db'))) return null;
+  if (!localRunReaders.has(key)) localRunReaders.set(key, createUsageRunsReader(key));
+  return localRunReaders.get(key);
+}
+const readRunsByIds = (reader, ids) => (reader.readRunsByIds || reader.byIds).call(reader, ids);
+
 // 节点轮次只存 Hub 轮次号；已终态轮次的 Agent/用量是终值，按轮次号复用长 TTL 缓存，
 // 刷新时只重取在途节点轮次（通常 1 页），不再为历史轮次把 12 页翻满。
 // 同一 Hub run 可被多个节点轮次共享（线上 24038/24061/24098/24100 等）：必须所有引用它的
@@ -526,13 +539,26 @@ async function hubRunsForDetail(config, detail) {
   }
   let paginationFailed = false;
   if (missing.length) {
-    const fetched = await collectHubRuns(async before => {
-      try { return await hubStatePage(config, before); }
-      catch (error) { paginationFailed = true; throw error; }
-    }, missing, { maxPages: Math.max(12, missing.length + 1) });
-    for (const run of fetched) {
-      const id = Number(run?.id);
-      if (terminalById.has(id)) byId.set(id, run);
+    const reader = localRunsReader(config);
+    if (reader) {
+      try {
+        for (const run of await readRunsByIds(reader, missing)) {
+          const id = Number(run?.id);
+          if (terminalById.has(id)) byId.set(id, run);
+        }
+      } catch (error) {
+        paginationFailed = true;
+        console.error(`[dag] 本地中台库按轮次号回读失败：${error.message}`);
+      }
+    } else {
+      const fetched = await collectHubRuns(async before => {
+        try { return await hubStatePage(config, before); }
+        catch (error) { paginationFailed = true; throw error; }
+      }, missing, { maxPages: Math.max(12, missing.length + 1) });
+      for (const run of fetched) {
+        const id = Number(run?.id);
+        if (terminalById.has(id)) byId.set(id, run);
+      }
     }
   }
   const incomplete = paginationFailed && missing.some(id => !byId.has(id));
@@ -1914,7 +1940,14 @@ async function handleApi(config, req, res, url) {
         return { retry: { result } };
       };
       try { await settleDelegationsByEvents(config.cardDelegateStore, eventId => readSchedulingEvent(config, eventId), () => new Date(), { onCancelled }); } catch { /* Hub 不可用：保留列表现状 */ }
-      try { settleDelegations(config.cardDelegateStore, await hubRequest(config, '/v1/state')); } catch { /* Hub 不可用：保留列表现状 */ }
+      try {
+        if (localRunsReader(config)) {
+          const lanes = (config.cardDelegateStore.listPending?.() || []).map(record => delegateSubject(record.originId));
+          settleDelegations(config.cardDelegateStore, { runs: await readLocalRunsByLanes(config, lanes) });
+        } else {
+          settleDelegations(config.cardDelegateStore, await hubRequest(config, '/v1/state'));
+        }
+      } catch (error) { console.error(`[delegated-cards] 退回收口轮次读取失败：${error.message}`); }
     }
     const list = config.cardDelegateStore?.listPending?.() || [];
     // failed 浮出一周：给主人看到「退回未跑成」的原因；超期自动不再展示（台账记录仍保留）。
@@ -2522,9 +2555,11 @@ async function handleApi(config, req, res, url) {
     let card = null; let stateFailed = false;
     if (canWake) {
       try {
-        const state = await hubRequest(config, '/v1/state');
-        card = (state?.cards || []).find(item => Number(item?.id) === id) || null;
-      } catch { stateFailed = true; }
+        card = await readCardForWrite(config, id);
+      } catch (error) {
+        stateFailed = true;
+        if (error?.code === 'USAGE_DB_UNREADABLE') console.error(`[cards] 本地库读取失败：${error.message}`);
+      }
     }
     if (action === 'answer' && card && card.state !== 'open') {
       const routingFeedback = recordCardFeedback(config, id, 'direct-answer');
@@ -2580,8 +2615,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/cards\/([^/]+)\/delegate$/))) {
     const id = idOf(match[1]);
-    const state = await hubRequest(config, '/v1/state');
-    const card = (state?.cards || []).find(item => Number(item?.id) === id);
+    const card = await readCardForWrite(config, id);
     if (!card) throw new RequestError(404, '卡片不存在或已结案');
     const consoleDir = path.resolve(MODULE_DIR, '..');
     const delegated = await delegateOpenCard({

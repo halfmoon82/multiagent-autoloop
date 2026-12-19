@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { chromium } from '@playwright/test';
 import {
   MobileShellError, createConsoleRegistry, createKeyedSecureStorage, consoleTokenKey, bootScreen,
@@ -247,6 +248,9 @@ async function closedLocalOrigin() {
 
 async function makeConsole(label) {
   const root = mkdtempSync(path.join(tmpdir(), `console-hub-${label}-`));
+  const db = new DatabaseSync(path.join(root, 'hub.db'));
+  db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+  db.close();
   const hub = await fakeHub((req, res) => {
     if (req.url === '/v1/state') return json(res, { runs: [], cards: [], lines: [], spending: {} });
     return json(res, { ok: true });
@@ -257,7 +261,7 @@ async function makeConsole(label) {
   const server = createConsoleServer({ hubUrl: hub.url, ownerKey: `secret-${label}`, host: '127.0.0.1', root, rulesFile, deviceAuth, projectRoots: [root] });
   const url = await listen(server);
   return {
-    url, deviceAuth,
+    url, deviceAuth, hub,
     async dispose() { await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); },
   };
 }
@@ -392,6 +396,10 @@ test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离�
   const text = await page.locator('body').innerText();
   assert.ok(!text.includes(tokenA) && !text.includes(qrB.token), '页面不得出现设备凭证或一次性码');
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, '无横向溢出');
+  for (const [label, item] of [['A', a], ['B', b]]) {
+    const stateReads = item.hub.requests.filter(req => req.url.startsWith('/v1/state')).length;
+    assert.ok(stateReads <= 3 && !item.hub.requests.some(req => req.url.includes('?before=')), `${label} 切换/解锁只读本地 hub.db，/v1/state 不得随前端轮询叠加，实际 ${stateReads}`);
+  }
   assert.deepEqual(errors, []);
 });
 
