@@ -23,6 +23,16 @@ import { archiveUsageLabel } from '../mobile/src/core/contract.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 process.env.HUB_SNAPSHOT_ENABLED = '0'; // 本文件验证 30s 快照上线前的实时读取路径；快照路径见 test/hub-snapshot.test.mjs
+// 本地中台库读取器的测试替身：与 createUsageRunsReader 同形（按编号水位 + byIds 回读），可按需模拟库不可读。
+function localUsageRuns(hubStore, isDown = () => false) {
+  const guard = () => { if (isDown()) throw Object.assign(new Error('本地中台库不可读'), { code: 'USAGE_DB_UNREADABLE' }); };
+  const read = async (after, limit) => {
+    guard();
+    return hubStore.runs.filter(run => Number(run.id) > after).sort((a, b) => a.id - b.id).slice(0, limit);
+  };
+  read.byIds = async ids => { guard(); return hubStore.runs.filter(run => ids.includes(Number(run.id))); };
+  return read;
+}
 
 function makePagedHub({ pageSize = 2 } = {}) {
   const store = { runs: [], failBefore: false, lines: [] };
@@ -457,7 +467,7 @@ test('规范化项目根建账：同名尾目录双项目独立建账并附父�
   assert.equal(solo.key, 'unique-svc');
 });
 
-test('Hub 翻页不可达时保持保守如实展示未上报，绝不写入偏低的残缺最终缓存值；恢复后立即可读完整账单', async t => {
+test('本地中台库不可读时保持保守如实展示未上报，绝不写入偏低的残缺最终缓存值；恢复后立即可读完整账单', async t => {
   process.env.CHAIN_USAGE_TTL_MS = '0';
   process.env.CHAIN_USAGE_BACKOFF_MS = '0';
   const root = mkdtempSync(path.join(tmpdir(), 'settlement-fail-'));
@@ -482,8 +492,9 @@ test('Hub 翻页不可达时保持保守如实展示未上报，绝不写入偏�
   const nowIso = '2026-12-12T04:00:00Z';
   const now = new Date('2026-12-12T06:00:00Z');
   const { store: hubStore, handler } = makePagedHub({ pageSize: 1 });
-  // Page 1 has #2 ($0.02), Page 2 has #1 ($0.20) — and pagination (?before=) is initially broken!
-  hubStore.failBefore = true;
+  // Hub 首页只有 #2 ($0.02)，#1 ($0.20) 只在本地中台库里 —— 而本地库起初读不出来！
+  let localDown = true;
+  hubStore.failBefore = true; // 归档页与 DAG 详情仍按需翻中台页，一并模拟不可达
   hubStore.runs = [
     { id: 2, rule: 'res-dev', agent: 'claude', state: 'done', attempts: 1, createdAt: nowIso, claimedAt: nowIso, finishedAt: nowIso, usage: { input: 100, output: 20, cost: 0.02 } },
     { id: 1, rule: 'res-dev', agent: 'claude', state: 'done', attempts: 1, createdAt: nowIso, claimedAt: nowIso, finishedAt: nowIso, usage: { input: 1000, output: 200, cost: 0.20 } },
@@ -494,7 +505,7 @@ test('Hub 翻页不可达时保持保守如实展示未上报，绝不写入偏�
   const hub = await fakeHub(handler);
   const server = createConsoleServer({
     hubUrl: hub.url,
-    usageRuns: async (after, limit) => hubStore.runs.filter(run => Number(run.id) > after).sort((a, b) => a.id - b.id).slice(0, limit),
+    usageRuns: localUsageRuns(hubStore, () => localDown),
     ownerKey: 'secret-owner',
     host: '127.0.0.1',
     root,
@@ -520,7 +531,7 @@ test('Hub 翻页不可达时保持保守如实展示未上报，绝不写入偏�
   });
   dagStore.finishRoot(rootRun.runId, 'done');
 
-  // While ?before= fails: NEVER report or cache partial $0.02 as today/archive/DAG final usage!
+  // While the local hub db is unreadable: NEVER report or cache partial $0.02 as today/archive/DAG final usage!
   const [stateBroken, projBroken, archiveBroken, dagBroken] = await Promise.all([
     fetch(`${url}/api/state`).then(r => r.json()),
     fetch(`${url}/api/project-usage`).then(r => r.json()),
@@ -528,15 +539,16 @@ test('Hub 翻页不可达时保持保守如实展示未上报，绝不写入偏�
     fetch(`${url}/api/dag-runs/${rootRun.runId}`).then(r => r.json()),
   ]);
 
-  assert.equal(formatState(stateBroken).cost, '未上报', `翻页不可达时总览不得展示偏低的 $0.02：${JSON.stringify(stateBroken.spending)}`);
+  assert.equal(formatState(stateBroken).cost, '未上报', `本地库不可读时总览不得展示偏低的 $0.02：${JSON.stringify(stateBroken.spending)}`);
   const projItemBroken = projBroken.projects.find(p => p.name === 'resilient-proj');
-  assert.equal(projItemBroken.today.cost, null, `翻页不可达时项目今日不得展示偏低的 $0.02：${JSON.stringify(projItemBroken.today)}`);
+  assert.equal(projItemBroken.today.cost, null, `本地库不可读时项目今日不得展示偏低的 $0.02：${JSON.stringify(projItemBroken.today)}`);
   assert.equal(projItemBroken.today.reported, false);
   const archItemBroken = archiveBroken.archived.find(item => item.runId === rootRun.runId);
-  assert.equal(archItemBroken.usage, null, '归档翻页取不全必须返回 null（用量未上报）且不进最终缓存');
-  assert.equal(sumUsage(dagBroken.nodeRuns).cost, null, 'DAG 详情翻页失败缺轮次时不得把残缺 $0.02 冒充整链用量');
+  assert.equal(archItemBroken.usage, null, '归档本地库读不到必须返回 null（用量未上报）且不进最终缓存');
+  assert.equal(sumUsage(dagBroken.nodeRuns).cost, null, 'DAG 详情本地库读失败缺轮次时不得把残缺 $0.02 冒充整链用量');
 
-  // Now Hub pagination recovers: next requests must immediately compute full $0.22 (proving no partial final value was cached!)
+  // Now the local db recovers: next requests must immediately compute full $0.22 (proving no partial final value was cached!)
+  localDown = false;
   hubStore.failBefore = false;
   const [stateFixed, projFixed, archiveFixed, dagFixed] = await Promise.all([
     fetch(`${url}/api/state`).then(r => r.json()),
@@ -552,7 +564,34 @@ test('Hub 翻页不可达时保持保守如实展示未上报，绝不写入偏�
   assert.ok(Math.abs(sumUsage(dagFixed.nodeRuns).cost - 0.22) < 1e-9);
 });
 
-test('回归：首页并入旧在途轮次不掩盖中间翻页缺口、深处轮次完结探针故障后不丢账、共用轮次优先保留已水合终态记录且缓存 Token 不二次累加、mirror 槽位 cwd 归回真实项目', async t => {
+test('数据目录无本地 hub.db 时回退首页结算，而 hub.db 损坏仍保持未对账', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'settlement-no-db-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const now = new Date('2026-12-12T06:00:00Z');
+  const nowIso = now.toISOString();
+  const { store: hubStore, handler } = makePagedHub({ pageSize: 1 });
+  hubStore.runs = [
+    { id: 2, rule: 'demo', agent: 'claude', state: 'done', attempts: 1, createdAt: nowIso, claimedAt: nowIso, finishedAt: nowIso, usage: { input: 100, output: 20, cost: 0.02 } },
+  ];
+  const hub = await fakeHub(handler);
+  t.after(() => close(hub.server));
+  const config = { hubUrl: hub.url, root, timeZone: 'Asia/Shanghai', usageNow: () => now };
+
+  // hub.db 尚未生成（如临时目录或中台未启动）：不算读取失败，按首页结算
+  const missing = await settleTodayHubRuns({ config });
+  assert.equal(missing.incomplete, false);
+  assert.equal(missing.backfillPending, false);
+  assert.equal(missing.todayRuns.length, 1);
+  assert.equal(missing.todayRuns[0].usage.cost, 0.02);
+
+  // hub.db 存在但损坏：真实读取错误仍保持未对账
+  writeFileSync(path.join(root, 'hub.db'), 'not a sqlite database');
+  const corrupt = await settleTodayHubRuns({ config });
+  assert.equal(corrupt.incomplete, true);
+  assert.equal(corrupt.backfillPending, true);
+});
+
+test('回归：首页并入旧在途轮次不掩盖首页之外的中间轮次、深处轮次完结回读故障后不丢账、共用轮次优先保留已水合终态记录且缓存 Token 不二次累加、mirror 槽位 cwd 归回真实项目', async t => {
   process.env.CHAIN_USAGE_TTL_MS = '0';
   process.env.HUB_STATE_CACHE_MS = '0';
   const root = mkdtempSync(path.join(tmpdir(), 'settlement-edges-'));
@@ -574,6 +613,7 @@ test('回归：首页并入旧在途轮次不掩盖中间翻页缺口、深处�
     rules: [{ name: 'nomoto-dev', cwd: project, to: 'agy', when: { cron: '*/15 * * * *' }, prompt: 'dev' }],
   }));
 
+  let localDown = false;
   const now = new Date('2026-12-12T06:00:00Z');
   const sameDay = '2026-12-12T04:00:00Z';
   const yesterday = '2026-12-11T10:00:00Z';
@@ -590,7 +630,7 @@ test('回归：首页并入旧在途轮次不掩盖中间翻页缺口、深处�
   const hub = await fakeHub(handler);
   const server = createConsoleServer({
     hubUrl: hub.url,
-    usageRuns: async (after, limit) => hubStore.runs.filter(run => Number(run.id) > after).sort((a, b) => a.id - b.id).slice(0, limit),
+    usageRuns: localUsageRuns(hubStore, () => localDown),
     ownerKey: 'secret-owner',
     host: '127.0.0.1',
     root,
@@ -629,21 +669,21 @@ test('回归：首页并入旧在途轮次不掩盖中间翻页缺口、深处�
     fetch(`${url}/api/project-usage`).then(r => r.json()),
   ]);
   // #100 ($0.10) + #101 ($0.20) + #102 ($0.01) + #103 ($0.02) = $0.33, tokens = 1200 + 2500 + 120 + 240 = 4060
-  assert.ok(Math.abs(s2.spending.today.cost - 0.33) < 1e-9, `首页挂着旧在途 #50 时仍必须补翻拿回中间页 #101 ($0.20)：${JSON.stringify(s2.spending.today)}`);
+  assert.ok(Math.abs(s2.spending.today.cost - 0.33) < 1e-9, `首页挂着旧在途 #50 时仍必须读本地库拿回首页之外的 #101 #101 ($0.20)：${JSON.stringify(s2.spending.today)}`);
   assert.equal(s2.spending.today.tokens, 4060);
   assert.equal(p2.projects.length, 1, `mirror 槽位 cwd 不得另建假项目桶：${JSON.stringify(p2.projects)}`);
   assert.equal(p2.projects[0].name, 'nomoto');
   assert.ok(Math.abs(p2.projects[0].today.cost - 0.33) < 1e-9);
 
-  // Step 3: Deep active run #50 finally finishes ($0.50, 3000 tokens), dropping off front page — first poll hits transient ?before= failure, second poll recovers and MUST NOT lose #50!
+  // Step 3: Deep active run #50 finally finishes ($0.50, 3000 tokens), dropping off front page — first poll hits a transient local-db failure, second poll recovers and MUST NOT lose #50!
   const run50 = hubStore.runs.find(r => r.id === 50);
   Object.assign(run50, { state: 'done', finishedAt: sameDay, usage: { input: 2500, output: 500, cost: 0.50 } });
-  hubStore.failBefore = true;
+  localDown = true;
   const s3Broken = await fetch(`${url}/api/state`).then(r => r.json());
   assert.equal(formatState(s3Broken).cost, '未上报');
-  hubStore.failBefore = false;
+  localDown = false;
   const s3Recovered = await fetch(`${url}/api/state`).then(r => r.json());
-  assert.ok(Math.abs(s3Recovered.spending.today.cost - 0.83) < 1e-9, `深处在途 #50 探针失败恢复后不得丢账：${JSON.stringify(s3Recovered.spending.today)}`);
+  assert.ok(Math.abs(s3Recovered.spending.today.cost - 0.83) < 1e-9, `深处在途 #50 回读失败恢复后不得丢账：${JSON.stringify(s3Recovered.spending.today)}`);
   assert.equal(s3Recovered.spending.today.tokens, 7060);
 
   // Step 4: Shared hubRun #200 (ACP run whose usage comes ONLY from Wave 1 worker stdout log!) shared by claimed node-a and done node-b.
@@ -680,14 +720,13 @@ test('回归：首页并入旧在途轮次不掩盖中间翻页缺口、深处�
   assert.deepEqual(dagSum.billing, { subscription: 1 });
 });
 
-test('真机规模 P1 回归：PAGE=60 × 12 天 6300 轮首次扫描在昨日终态页即停且稳态零翻页；单日超 maxPages 保留已入账结果并断点续翻到底，跨零点在途轮次不丢账', async t => {
+test('真机规模 P1 回归：12 天 6300 轮首次扫描只读本地库、零 before= 历史翻页，稳态零翻页；单日 6300 轮一次补齐；跨零点在途轮次不丢账', async t => {
   process.env.CHAIN_USAGE_TTL_MS = '0';
   process.env.HUB_STATE_CACHE_MS = '0';
   const root = mkdtempSync(path.join(tmpdir(), 'settlement-scale-'));
   t.after(() => {
     delete process.env.CHAIN_USAGE_TTL_MS;
     delete process.env.HUB_STATE_CACHE_MS;
-    delete process.env.USAGE_SETTLEMENT_MAX_PAGES;
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -730,10 +769,13 @@ test('真机规模 P1 回归：PAGE=60 × 12 天 6300 轮首次扫描在昨日�
     }
   }
 
+  // #5700 从一开始就在途（昨日创建）：首次补账从本地库读到它，登记为在途，跨零点完结后按编号回读入账。
+  Object.assign(hubStore.runs.find(r => r.id === 5700), { state: 'running', finishedAt: null, usage: null });
+
   const hub = await fakeHub(countedHandler);
   const server = createConsoleServer({
     hubUrl: hub.url,
-    usageRuns: async (after, limit) => hubStore.runs.filter(run => Number(run.id) > after).sort((a, b) => a.id - b.id).slice(0, limit),
+    usageRuns: localUsageRuns(hubStore),
     ownerKey: 'secret-owner',
     host: '127.0.0.1',
     root,
@@ -745,14 +787,14 @@ test('真机规模 P1 回归：PAGE=60 × 12 天 6300 轮首次扫描在昨日�
   const url = await listen(server);
   t.after(async () => { await close(server); await close(hub.server); });
 
-  // Part A: Cold start on 6,300-run (105-page) Hub must stop on the first full yesterday page (~9 before= pages, << 100).
+  // Part A: Cold start on a 6,300-run Hub settles today's 525 runs from the local db with ZERO ?before= requests.
   const firstState = await fetch(`${url}/api/state`).then(r => r.json());
   assert.equal(firstState.spending.today.rounds, 525, `首次扫描必须精准结清今日 525 轮而非卡在 0/未上报：${JSON.stringify(firstState.spending.today)}`);
   assert.ok(Math.abs(firstState.spending.today.cost - 5.25) < 1e-6);
   assert.equal(firstState.spending.today.tokens, 52500);
   assert.equal(firstState.spending.today.incomplete, undefined);
   assert.equal(firstState.spending.today.backfillPending, undefined);
-  assert.ok(beforeRequests <= 12, `今日仅 9 页时首次回扫不得翻穿 100 页，实测 before= 请求数：${beforeRequests}`);
+  assert.equal(beforeRequests, 0, `首次补账只读本地库，不得再翻中台历史页，实测 before= 请求数：${beforeRequests}`);
 
   // Second poll: steady state must do ZERO ?before= requests!
   beforeRequests = 0;
@@ -769,15 +811,11 @@ test('真机规模 P1 回归：PAGE=60 × 12 天 6300 轮首次扫描在昨日�
   assert.equal(beforeRequests, 0, '已到底的今日稳态轮询 /api/state 必须零 before= 翻页请求');
   assert.equal(thirdState.spending.today.rounds, 525);
 
-  // Part B: Cross-midnight deep active run rollover (#5700 sits 10 pages behind 2026-12-12 boundary!)
-  // + single-day > maxPages progressive convergence without discarding already-absorbed runs.
+  // Part B: Cross-midnight deep active run rollover: #5700 (running since yesterday) finishes at 00:05 on 2026-12-13 ($1.00)
+  // AND 300 new runs ($0.01 each = $3.00) finish on 2026-12-13 — all read from the local db, zero ?before= requests.
   const deepCarryRun = hubStore.runs.find(r => r.id === 5700);
-  Object.assign(deepCarryRun, { state: 'running', finishedAt: null, usage: null });
   await fetch(`${url}/api/state`).then(r => r.json());
 
-  // Advance clock to 2026-12-13 Asia/Shanghai! #5700 finishes at 00:05 on 2026-12-13 ($1.00),
-  // AND 300 new runs (5 pages at pageSize=60, $0.01 each = $3.00) finish on 2026-12-13 while USAGE_SETTLEMENT_MAX_PAGES=2!
-  process.env.USAGE_SETTLEMENT_MAX_PAGES = '2';
   currentNow = new Date('2026-12-13T04:00:00Z'); // 12:00 Asia/Shanghai on 2026-12-13
   const afterMidnightEarly = '2026-12-12T16:05:00Z'; // 00:05 Asia/Shanghai on 2026-12-13
   Object.assign(deepCarryRun, { state: 'done', finishedAt: afterMidnightEarly, usage: { input: 800, output: 200, cost: 1.00 } });
@@ -797,36 +835,20 @@ test('真机规模 P1 回归：PAGE=60 × 12 天 6300 轮首次扫描在昨日�
     });
   }
 
-  // Call 1 on new day with maxPages=2: absorbs front page (60) + 2 backward pages (120) = 180 runs ($1.80) and keeps them (not 0/未上报!), marking backfillPending=true.
   beforeRequests = 0;
-  const [burstCall1, burstProj1] = await Promise.all([
+  const [dayTwoState, dayTwoProj] = await Promise.all([
     fetch(`${url}/api/state`).then(r => r.json()),
     fetch(`${url}/api/project-usage`).then(r => r.json()),
   ]);
-  assert.equal(burstCall1.spending.today.rounds, 180, `超页上限未报错时不得丢弃已吸收的 180 轮：${JSON.stringify(burstCall1.spending.today)}`);
-  assert.ok(Math.abs(burstCall1.spending.today.cost - 1.80) < 1e-6);
-  assert.equal(burstCall1.spending.today.backfillPending, true);
-  const burstLiveProj1 = burstProj1.projects.find(p => p.name === 'nomoto-live');
-  assert.ok(Math.abs(burstLiveProj1.today.cost - 1.80) < 1e-6);
-  assert.equal(burstLiveProj1.today.backfillPending, true);
+  assert.equal(dayTwoState.spending.today.rounds, 301, `新一天必须一次读全 300 轮新任务 + 跨零点深处在途完结 #5700：${JSON.stringify(dayTwoState.spending.today)}`);
+  assert.ok(Math.abs(dayTwoState.spending.today.cost - 4.00) < 1e-6);
+  assert.equal(dayTwoState.spending.today.backfillPending, undefined);
+  const dayTwoLive = dayTwoProj.projects.find(p => p.name === 'nomoto-live');
+  assert.ok(Math.abs(dayTwoLive.today.cost - 4.00) < 1e-6);
+  assert.equal(dayTwoLive.today.backfillPending, undefined);
+  assert.equal(beforeRequests, 0, '跨零点补账不得翻中台历史页');
 
-  // Call 2 resumes from backfillCursor (absorbs remaining 120 new runs); Call 3 hits yesterday boundary in 1 page + probes #5700 in 1 page!
-  const burstCall2 = await fetch(`${url}/api/state`).then(r => r.json());
-  assert.equal(burstCall2.spending.today.rounds, 300);
-  assert.equal(burstCall2.spending.today.backfillPending, true);
-  const [burstCall3, burstProj3] = await Promise.all([
-    fetch(`${url}/api/state`).then(r => r.json()),
-    fetch(`${url}/api/project-usage`).then(r => r.json()),
-  ]);
-  assert.equal(burstCall3.spending.today.rounds, 301, `断点续翻完成后必须包含 300 轮新任务 + 跨零点深处在途完结 #5700：${JSON.stringify(burstCall3.spending.today)}`);
-  assert.ok(Math.abs(burstCall3.spending.today.cost - 4.00) < 1e-6);
-  assert.equal(burstCall3.spending.today.backfillPending, undefined);
-  const burstLiveProj3 = burstProj3.projects.find(p => p.name === 'nomoto-live');
-  assert.ok(Math.abs(burstLiveProj3.today.cost - 4.00) < 1e-6);
-  assert.equal(burstLiveProj3.today.backfillPending, undefined);
-
-  // Part C: Direct settleTodayHubRuns with default maxPages=100 & PAGE=60 × 6,300 SAME-DAY runs (105 pages all today).
-  delete process.env.USAGE_SETTLEMENT_MAX_PAGES;
+  // Part C: Direct settleTodayHubRuns on 6,300 SAME-DAY runs: one catch-up from the local db, the hub only serves the front page.
   const sameDayRoot = mkdtempSync(path.join(tmpdir(), 'settlement-6300-today-'));
   t.after(() => rmSync(sameDayRoot, { recursive: true, force: true }));
   const sameDayHub = makePagedHub({ pageSize: 60 });
@@ -848,25 +870,23 @@ test('真机规模 P1 回归：PAGE=60 × 12 天 6300 轮首次扫描在昨日�
   let hubReqs = 0;
   const hub6300 = await fakeHub((req, res) => { hubReqs += 1; return sameDayHub.handler(req, res); });
   t.after(async () => { await close(hub6300.server); });
-  const cfg6300 = { hubUrl: hub6300.url, root: sameDayRoot, timeZone: 'Asia/Shanghai' };
+  const cfg6300 = {
+    hubUrl: hub6300.url,
+    root: sameDayRoot,
+    timeZone: 'Asia/Shanghai',
+    usageRuns: localUsageRuns(sameDayHub.store),
+  };
 
   const c1 = await settleTodayHubRuns({ config: cfg6300, now: sameDayNow });
-  assert.equal(c1.incomplete, false, '单日 6300 轮第 1 次触达 100 页上限不得判为故障丢失');
-  assert.equal(c1.backfillPending, true);
-  assert.equal(c1.todayRuns.length, 6060);
-  assert.equal(hubReqs, 101);
+  assert.equal(c1.incomplete, false);
+  assert.equal(c1.backfillPending, false, '单日 6300 轮在本地库里一次补齐，不再分 100 页续翻');
+  assert.equal(c1.todayRuns.length, 6300);
+  assert.equal(hubReqs, 1, '补账只请求 1 次中台首页，其余读本地库');
 
   hubReqs = 0;
   const c2 = await settleTodayHubRuns({ config: cfg6300, now: sameDayNow });
-  assert.equal(c2.incomplete, false);
-  assert.equal(c2.backfillPending, false);
   assert.equal(c2.todayRuns.length, 6300);
-  assert.equal(hubReqs, 5, '第 2 次必须从 backfillCursor 续翻仅剩 4 页（1 首页 + 4 历史页），不得重扫 100 页');
-
-  hubReqs = 0;
-  const c3 = await settleTodayHubRuns({ config: cfg6300, now: sameDayNow });
-  assert.equal(c3.todayRuns.length, 6300);
-  assert.equal(hubReqs, 1, '到底后稳态仅请求 1 次首页');
+  assert.equal(hubReqs, 1, '稳态仅请求 1 次首页');
 });
 
 test('真机大轮次 P2 回归：1500 轮带运行目录快照与日志时稳态刷新及单轮增量均不逐个重读重算，日志或快照变更仍即时失效更新', async t => {
@@ -945,6 +965,7 @@ test('真机大轮次 P2 回归：1500 轮带运行目录快照与日志时稳�
     usageNow: () => now,
     timeZone: 'Asia/Shanghai',
     usageProjector: createUsageProjector(root),
+    usageRuns: async (after, limit) => hubStore.runs.filter(run => Number(run.id) > after).sort((a, b) => a.id - b.id).slice(0, limit),
   };
   const server = createConsoleServer(cfg, { async list() { return []; }, async listArchived() { return []; }, dispose() {} });
   const url = await listen(server);

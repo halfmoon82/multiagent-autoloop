@@ -1,8 +1,9 @@
 // 全页去重结算源（R6 · Spec §3.2）：统一为 /api/state、/api/project-usage、/api/dag-runs/:id 与 /api/archive
 // 提供跨页同日归集、失败/取消已生用量入账、按 hubRunId 全局去重及规范化项目根路径建账。
-import { readdirSync, readFileSync, renameSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, renameSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { hubRequest } from './hub.mjs';
+import { createUsageRunsReader } from './hub-usage-db.mjs';
 import { withStateLockAsync, DetourError } from './detour.mjs';
 import { addBilling } from '../mobile/src/core/billing.mjs';
 import { attemptIndex, attachOfficialCostToRuns, hasBillingSnapshot, runBilling } from './official-cost.mjs';
@@ -11,7 +12,10 @@ import { attachActualModels } from './run-model.mjs';
 export const DEFAULT_USAGE_TIMEZONE = 'Asia/Shanghai';
 export const SETTLEMENT_FILE = 'usage-settlement.json';
 const SETTLEMENT_VERSION = 2;
-const DEFAULT_MAX_PAGES = 100;
+// 本地库补账：每批 2000 轮、单次最多 50 批（10 万轮，远超单日量）；首次补账回看 36 小时覆盖时区边界与跨夜在途轮次。
+const LOCAL_BATCH = 2000;
+const LOCAL_MAX_BATCHES = 50;
+const LOCAL_LOOKBACK_MS = 36 * 3600 * 1000;
 const CARRIED_ACTIVE_MAX = 50;
 
 const isNum = value => typeof value === 'number' && Number.isFinite(value);
@@ -575,10 +579,29 @@ async function persistSettlementLedger(config, ledger) {
   }
 }
 
-const nextCursor = state => (Number.isSafeInteger(state?.nextBefore) && state.nextBefore > 0 ? state.nextBefore : null);
-function numEnv(name, fallback) {
-  const raw = Number(process.env[name]);
-  return Number.isSafeInteger(raw) && raw > 0 ? raw : fallback;
+// 每个数据目录只开一次只读库连接；测试可经 config.usageRuns 注入。
+const EMPTY_LOCAL_READER = Object.assign(async () => [], { byIds: async () => [], idBefore: async () => 0 });
+const settlementReaders = new Map();
+const missingDbLogged = new Set();
+function settlementRunsReader(config) {
+  if (typeof config?.usageRuns === 'function') return config.usageRuns;
+  if (!config?.root) return EMPTY_LOCAL_READER; // 无数据目录就没有本地库，只能用中台首页
+  const key = path.resolve(config?.root || '');
+  if (!settlementReaders.has(key)) {
+    // hub.db 尚未生成（临时目录或中台未启动）按无本地库回退首页结算；不缓存该状态，库生成后自动接入。
+    if (!existsSync(path.join(key, 'hub.db'))) {
+      if (!missingDbLogged.has(key)) {
+        missingDbLogged.add(key);
+        console.info('[usage-settlement] 数据目录无本地中台库 hub.db，今日结算按中台首页计算');
+      }
+      return EMPTY_LOCAL_READER;
+    }
+    settlementReaders.set(key, createUsageRunsReader(key));
+  }
+  return settlementReaders.get(key);
+}
+async function localStartId(readRuns, nowMs) {
+  return typeof readRuns.idBefore === 'function' ? readRuns.idBefore(new Date(nowMs - LOCAL_LOOKBACK_MS).toISOString()) : 0;
 }
 
 export function projectUsageRuns({ config, front, today, noModelAgents, referenceNowMs }) {
@@ -627,174 +650,80 @@ export async function settleTodayHubRuns({ config, frontState = null, now = null
   const runScan = async () => {
     const state = frontState || await hubRequest(config, '/v1/state');
     const ledger = readSettlementLedger(config, dayKey);
-    const seenIdsInScan = new Set();
     let dirty = false;
 
     const absorbRawPage = runs => {
-      let pageMin = Infinity;
-      let pageMax = -Infinity;
-      let validCount = 0;
-      let allBeforeToday = true;
       for (const run of Array.isArray(runs) ? runs : []) {
         const id = Number(run?.id);
         if (!Number.isInteger(id)) continue;
-        validCount += 1;
-        seenIdsInScan.add(id);
-        pageMin = Math.min(pageMin, id);
-        pageMax = Math.max(pageMax, id);
-        const active = isRunActive(run);
-        const settledDay = settlementDayKey(run.finishedAt || run.createdAt, tz);
-        if (active || !settledDay || settledDay >= dayKey) {
-          allBeforeToday = false;
-        }
-        if (!active && settledDay === dayKey) {
-          const compact = compactHubRun(run);
-          const settleKey = hubRunSettlementKey(run) || String(id);
-          const prev = ledger.runs[settleKey] ?? ledger.runs[id];
-          const chosen = preferHubRun(prev, compact);
-          if (JSON.stringify(prev) !== JSON.stringify(chosen) || !(settleKey in ledger.runs)) {
-            if (id in ledger.runs && settleKey !== String(id)) delete ledger.runs[id];
-            ledger.runs[settleKey] = chosen;
-            dirty = true;
-          }
+        if (isRunActive(run) || settlementDayKey(run.finishedAt || run.createdAt, tz) !== dayKey) continue;
+        const compact = compactHubRun(run);
+        const settleKey = hubRunSettlementKey(run) || String(id);
+        const prev = ledger.runs[settleKey] ?? ledger.runs[id];
+        const chosen = preferHubRun(prev, compact);
+        if (JSON.stringify(prev) !== JSON.stringify(chosen) || !(settleKey in ledger.runs)) {
+          if (id in ledger.runs && settleKey !== String(id)) delete ledger.runs[id];
+          ledger.runs[settleKey] = chosen;
+          dirty = true;
         }
       }
-      return { pageMin, pageMax, validCount, allBeforeToday: validCount > 0 && allBeforeToday };
     };
 
-    const frontMeta = absorbRawPage(state?.runs);
-    const frontMax = Number.isFinite(frontMeta.pageMax) ? frontMeta.pageMax : 0;
+    absorbRawPage(state?.runs);
     const currentActive = new Set();
     for (const run of Array.isArray(state?.runs) ? state.runs : []) {
       const id = Number(run?.id);
       if (Number.isInteger(id) && isRunActive(run)) currentActive.add(id);
     }
 
-    const firstNext = nextCursor(state);
-    // 首页会把更早的在途轮次（如 #50）一并置顶，导致 frontMeta.pageMin 低于真实连续分页边界 firstNext。
-    const frontContiguousMin = firstNext ?? frontMeta.pageMin;
+    // 补账改读本地中台库（hub.db 只读，按轮次编号水位增量），不再翻 /v1/state?before= 历史页：
+    // 单次翻页 5–60 秒，曾把单线程中台压到超时。首页仍是权威，已在首页或已入册的轮次不重复入账。
+    const frontIds = new Set();
+    for (const run of Array.isArray(state?.runs) ? state.runs : []) {
+      const id = Number(run?.id);
+      if (Number.isInteger(id)) frontIds.add(id);
+    }
+    const storedIds = new Set(Object.values(ledger.runs).map(run => Number(run?.id)).filter(Number.isInteger));
+    const localActive = new Set();
     let fetchFailed = false;
-    let topGapOpen = false;
-    let unprobedDropped = new Set();
-
-    if (firstNext === null) {
-      const nextCovered = Math.max(ledger.coveredUpToId ?? 0, frontMax);
-      if (!ledger.complete || ledger.coveredUpToId !== nextCovered || ledger.backfillCursor !== null) {
-        ledger.complete = true;
-        ledger.coveredUpToId = nextCovered;
+    try {
+      const readRuns = settlementRunsReader(config);
+      let after = ledger.complete && Number.isInteger(ledger.coveredUpToId)
+        ? ledger.coveredUpToId
+        : await localStartId(readRuns, referenceNow.getTime());
+      let batches = 0;
+      let exhausted = false;
+      while (batches < LOCAL_MAX_BATCHES) {
+        const rows = await readRuns(after, LOCAL_BATCH);
+        batches += 1;
+        if (!rows.length) { exhausted = true; break; }
+        const fresh = rows.filter(run => !frontIds.has(run.id) && !storedIds.has(run.id));
+        absorbRawPage(fresh);
+        for (const run of fresh) if (isRunActive(run)) localActive.add(run.id);
+        after = Math.max(after, ...rows.map(run => run.id));
+        if (rows.length < LOCAL_BATCH) { exhausted = true; break; }
+      }
+      // 上一轮在途、本轮已不在首页的轮次：按编号回读本地库核实是否已结束；库里查不到即不再追踪。
+      const dropped = ledger.activeIds
+        .filter(id => !frontIds.has(id) && !storedIds.has(id) && !localActive.has(id))
+        .slice(0, LOCAL_BATCH);
+      if (dropped.length) {
+        const found = await readRuns.byIds(dropped);
+        absorbRawPage(found);
+        for (const run of found) if (isRunActive(run)) localActive.add(run.id);
+      }
+      if (ledger.coveredUpToId !== after || ledger.complete !== exhausted || ledger.backfillCursor !== null) {
+        ledger.coveredUpToId = after;
+        ledger.complete = exhausted;
         ledger.backfillCursor = null;
         dirty = true;
       }
-    } else {
-      const maxPages = numEnv('USAGE_SETTLEMENT_MAX_PAGES', DEFAULT_MAX_PAGES);
-      let pages = 0;
-      if (!Number.isInteger(ledger.coveredUpToId)) {
-        ledger.coveredUpToId = frontMax;
-        ledger.backfillCursor = firstNext;
-        ledger.complete = false;
-        dirty = true;
-      }
-
-      topGapOpen = firstNext > ledger.coveredUpToId + 1;
-      if (!topGapOpen) {
-        const nextTop = Math.max(ledger.coveredUpToId, frontMax);
-        if (nextTop !== ledger.coveredUpToId) {
-          ledger.coveredUpToId = nextTop;
-          dirty = true;
-        }
-      } else {
-        let cursor = firstNext;
-        let gapPages = 0;
-        while (pages < maxPages && cursor != null && topGapOpen) {
-          let pageState;
-          try {
-            pageState = await hubRequest(config, `/v1/state?before=${cursor}`, { cacheMs: 0 });
-          } catch {
-            fetchFailed = true;
-            break;
-          }
-          pages += 1;
-          gapPages += 1;
-          const meta = absorbRawPage(pageState?.runs);
-          const next = nextCursor(pageState);
-          // Hub 已把在途轮次置顶首页：翻到整页均已终态且完结日早于今日即可安全收口。
-          if (next === null || meta.allBeforeToday) {
-            topGapOpen = false;
-            ledger.coveredUpToId = Math.max(ledger.coveredUpToId, frontMax);
-            ledger.complete = true;
-            ledger.backfillCursor = null;
-            dirty = true;
-            break;
-          }
-          const pageBottom = next ?? meta.pageMin;
-          if (Number.isFinite(pageBottom) && pageBottom <= ledger.coveredUpToId + 1) {
-            topGapOpen = false;
-            ledger.coveredUpToId = Math.max(ledger.coveredUpToId, frontMax);
-            dirty = true;
-            break;
-          }
-          cursor = next;
-        }
-        if (topGapOpen && !fetchFailed && gapPages > 0 && cursor != null) {
-          topGapOpen = false;
-          ledger.coveredUpToId = Math.max(ledger.coveredUpToId, frontMax);
-          ledger.backfillCursor = cursor;
-          ledger.complete = false;
-          dirty = true;
-        }
-      }
-
-      // 阶段二：尚未翻到昨日边界时从 backfillCursor 断点续翻，避免每轮从首页重扫造成活锁。
-      if (!ledger.complete && !topGapOpen && !fetchFailed) {
-        let cursor = ledger.backfillCursor ?? firstNext;
-        while (pages < maxPages && cursor != null) {
-          let pageState;
-          try {
-            pageState = await hubRequest(config, `/v1/state?before=${cursor}`, { cacheMs: 0 });
-          } catch {
-            fetchFailed = true;
-            break;
-          }
-          pages += 1;
-          const meta = absorbRawPage(pageState?.runs);
-          const next = nextCursor(pageState);
-          if (next === null || meta.allBeforeToday) {
-            ledger.complete = true;
-            ledger.backfillCursor = null;
-            dirty = true;
-            break;
-          }
-          cursor = next;
-          if (ledger.backfillCursor !== cursor) {
-            ledger.backfillCursor = cursor;
-            dirty = true;
-          }
-        }
-      }
-
-      // 上一轮（含跨零点继承）在途、本轮已不在首页的深处轮次：定向探针核实是否于今日完结；探针未成功前保留在册防丢账。
-      const storedIds = new Set(Object.values(ledger.runs).map(run => Number(run?.id)).filter(Number.isInteger));
-      const dropped = ledger.activeIds
-        .filter(id => !currentActive.has(id) && !seenIdsInScan.has(id) && !storedIds.has(id) && (!Number.isFinite(frontContiguousMin) || id < frontContiguousMin))
-        .sort((a, b) => a - b);
-      unprobedDropped = new Set(dropped);
-      if (!fetchFailed) {
-        for (const id of dropped) {
-          if (pages >= maxPages) break;
-          try {
-            const probed = await hubRequest(config, `/v1/state?before=${id + 1}`, { cacheMs: 0 });
-            pages += 1;
-            absorbRawPage(probed?.runs);
-            unprobedDropped.delete(id);
-          } catch {
-            fetchFailed = true;
-            break;
-          }
-        }
-      }
+    } catch (error) {
+      fetchFailed = true;
+      console.error(`[usage-settlement] 本地中台库读取失败，今日结算标为未对账：${error.message}`);
     }
 
-    const nextActiveList = [...new Set([...currentActive, ...unprobedDropped])].sort((a, b) => a - b);
+    const nextActiveList = [...new Set([...currentActive, ...localActive, ...(fetchFailed ? ledger.activeIds : [])])].sort((a, b) => a - b);
     if (JSON.stringify(ledger.activeIds) !== JSON.stringify(nextActiveList)) {
       ledger.activeIds = nextActiveList;
       dirty = true;
@@ -809,7 +738,7 @@ export async function settleTodayHubRuns({ config, frontState = null, now = null
     if (dirty) await persistSettlementLedger(config, ledger);
 
     const incomplete = fetchFailed;
-    const backfillPending = incomplete || topGapOpen || !ledger.complete || unprobedDropped.size > 0;
+    const backfillPending = incomplete || !ledger.complete;
     const front = Array.isArray(state?.runs) ? state.runs : [];
     const today = incomplete ? null : dedupeHubRuns([...Object.values(ledger.runs), ...front])
       .filter(run => !isRunActive(run) && settlementDayKey(run.finishedAt || run.createdAt, tz) === dayKey);
