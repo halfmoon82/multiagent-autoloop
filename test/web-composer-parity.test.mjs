@@ -411,3 +411,22 @@ test('真实服务端：12 个文本附件不会把提示词撑过上限，单�
   assert.equal(tooBig.status, 400, '单个超过 5MB 仍由服务端拒绝');
   assert.match((await tooBig.json()).error, /photo\.jpg/);
 });
+
+test('网页浏览器：空会话输入框聚焦时，2s 后台轮询不得替换节点或打断输入焦点（防手机端软键盘被收起）', { skip: browserSkip }, async t => {
+  const { page, errors } = await openWebSession(t, webRecord());
+  const selector = 'form[data-action="session-message"][data-id="w1"] textarea';
+  await page.locator(selector).click();
+  await page.keyboard.type('a');
+  await page.keyboard.press('Backspace'); // 输入后又删空：仍是用户正在交互的空输入框
+  await page.evaluate(sel => {
+    window.__composerBefore = document.querySelector(sel);
+  }, selector);
+  await page.waitForTimeout(2600);
+  const sameNode = await page.evaluate(sel => {
+    const now = document.querySelector(sel);
+    return { same: now === window.__composerBefore, focused: document.activeElement === now };
+  }, selector);
+  assert.equal(sameNode.same, true, '空输入框聚焦时也被 2s 轮询替换重建，手机端会收起软键盘导致无法正常输入');
+  assert.equal(sameNode.focused, true, '轮询后输入框焦点丢失');
+  assert.deepEqual(errors, []);
+});

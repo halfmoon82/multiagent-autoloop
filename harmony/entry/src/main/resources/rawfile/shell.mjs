@@ -181,21 +181,31 @@ function mountHarmonyShellDom() {
 
     const tabsList = $('tabs-list');
     if (tabsList) {
-      tabsList.replaceChildren();
+      // DOM 固化：按 consoleId 复用已有按钮，只更新变化属性，避免 800ms 状态同步打断按压/焦点
+      const existing = new Map(Array.from(tabsList.children).map(el => [el.dataset.consoleId, el]));
+      const keep = new Set();
       for (const tab of tabs) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = `ctab${tab.consoleId === state.activeConsoleId ? ' active' : ''}`;
-        btn.setAttribute('role', 'tab');
-        btn.setAttribute('aria-selected', String(tab.consoleId === state.activeConsoleId));
-        btn.textContent = tab.title;
-        btn.addEventListener('click', () => {
-          showBindOverlay = false;
-          ctrl.switchConsole(tab.consoleId);
-          renderShellState();
-        });
+        keep.add(tab.consoleId);
+        let btn = existing.get(tab.consoleId);
+        if (!btn) {
+          btn = document.createElement('button');
+          btn.type = 'button';
+          btn.dataset.consoleId = tab.consoleId;
+          btn.setAttribute('role', 'tab');
+          btn.addEventListener('click', () => {
+            showBindOverlay = false;
+            ctrl.switchConsole(tab.consoleId);
+            renderShellState();
+          });
+        }
+        const cls = `ctab${tab.consoleId === state.activeConsoleId ? ' active' : ''}`;
+        if (btn.className !== cls) btn.className = cls;
+        const selected = String(tab.consoleId === state.activeConsoleId);
+        if (btn.getAttribute('aria-selected') !== selected) btn.setAttribute('aria-selected', selected);
+        if (btn.textContent !== tab.title) btn.textContent = tab.title;
         tabsList.appendChild(btn);
       }
+      for (const [id, el] of existing) { if (!keep.has(id)) el.remove(); }
     }
 
     const boundBox = $('bound-consoles-box');
@@ -228,8 +238,10 @@ function mountHarmonyShellDom() {
       }
     }
 
-    if (state.pendingBindUri && $('input-bind-code')) {
-      $('input-bind-code').value = state.pendingBindUri;
+    const bindInput = $('input-bind-code');
+    if (state.pendingBindUri && bindInput && document.activeElement !== bindInput && bindInput.value !== state.pendingBindUri) {
+      // 正在输入/编辑绑定码时不覆盖用户草稿
+      bindInput.value = state.pendingBindUri;
       showBindOverlay = true;
     }
   }
@@ -429,6 +441,7 @@ function mountHarmonyShellDom() {
     const listEl = $('downloads-list');
     const activeId = bridge.getActiveConsoleId?.() || '';
     if (!listEl) return;
+    const prevScrollTop = listEl.scrollTop;
     listEl.replaceChildren();
     if (!activeId) {
       const empty = document.createElement('p');
@@ -484,6 +497,7 @@ function mountHarmonyShellDom() {
       errEl.textContent = '读取下载列表失败';
       listEl.appendChild(errEl);
     }
+    listEl.scrollTop = prevScrollTop;
   }
   $('btn-downloads')?.addEventListener('click', async () => {
     if (!downloadsPopup) return;

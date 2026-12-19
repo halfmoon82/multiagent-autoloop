@@ -47,6 +47,7 @@ const OPERATIONS: RouteOperationRule[] = [
   op('POST', /^\/cards\/([^/]+)\/(answer|authorize|resolve|delegate)$/, '/cards/$1/$2'),
   op('POST', /^\/rules\/([^/]+)\/(run|pause|resume)$/, '/rules/$1/$2'),
   op('POST', /^\/scheduling-sessions$/, '/sessions'),
+  op('GET', /^\/archive\/(artifacts|file|download)$/, '/archive/$1'),
   op('GET', /^\/scheduling-sessions\/([^/]+)\/(artifacts|download|file)$/, '/sessions/$1/$2'),
   op('HEAD', /^\/scheduling-sessions\/([^/]+)\/download$/, '/sessions/$1/download'),
   op('POST', /^\/scheduling-sessions\/([^/]+)\/(continue|close|approve-plan|dispatch-plan|messages|upgrade|design-confirm|design-challenge)$/, '/sessions/$1/$2'),

@@ -114,3 +114,11 @@ test('鸿蒙品牌图标：构建脚本优先读取鸿蒙专属 app_icon.png（�
     'loadBrandIconPng 必须返回鸿蒙专属定稿图标',
   );
 });
+
+test('DOM 固化：鸿蒙壳层标签栏按键复用不整棵重建，编辑中的绑定码不被状态同步覆盖', () => {
+  const src = readRepoText('harmony/entry/src/main/resources/rawfile/shell.mjs');
+  assert.match(src, /tabsList\.children/, '标签栏应复用已有子节点');
+  assert.doesNotMatch(src, /tabsList\.replaceChildren\(\)/, '标签栏不得每次状态同步都 replaceChildren');
+  assert.match(src, /document\.activeElement\s*!==\s*bindInput/, '绑定码输入框聚焦编辑时不得被 pendingBindUri 覆盖');
+  assert.match(src, /listEl\.scrollTop\s*=\s*prevScrollTop/, '下载列表重绘后应恢复滚动位置');
+});
