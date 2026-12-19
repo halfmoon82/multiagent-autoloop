@@ -37,9 +37,16 @@ import type {
   WifiDiscoveredConsole,
   WifiPairInput,
 } from './HarmonyTunnelClient';
-import { createNativeCapabilitiesBridge, HARMONY_APP_VERSION, TRUSTED_CONSOLE_ORIGIN } from './NativeCapabilities';
+import {
+  createNativeCapabilitiesBridge,
+  HARMONY_APP_VERSION,
+  TRUSTED_CONSOLE_ORIGIN,
+} from './NativeCapabilities';
 import type {
   AbilityContextInfoLike,
+  ArtifactActionInput,
+  ArtifactDownloadResult,
+  ArtifactPreviewResult,
   AssetApiLike,
   BiometricAuthResult,
   BridgeFrameContext,
@@ -89,6 +96,8 @@ export const SHELL_PROXY_METHODS: string[] = [
   'retryTab',
   'revokeConsole',
   'listDownloads',
+  'downloadArtifact',
+  'readArtifactPreview',
   'checkHarmonyUpdate',
   'getDevicePreferences',
   'setDevicePreferences',
@@ -229,6 +238,8 @@ export interface HarmonyShellBridge {
   retryTab: (consoleId: string) => Promise<ShellRetryResult>;
   revokeConsole: (consoleId: string) => Promise<RevokeCredentialResult>;
   listDownloads: (consoleId: string, opts?: ListDownloadsOptions) => Promise<ConsoleDownloadsResult>;
+  downloadArtifact: (consoleId: string, input: ArtifactActionInput) => Promise<ArtifactDownloadResult>;
+  readArtifactPreview: (consoleId: string, input: ArtifactActionInput) => Promise<ArtifactPreviewResult>;
   checkHarmonyUpdate: (consoleId: string, currentVersion?: string) => Promise<HarmonyUpdateCheckResult>;
   getDevicePreferences: () => Promise<DevicePreferencesState>;
   setDevicePreferences: (prefs: NativeBridgeInvokeParams) => Promise<DevicePreferencesUpdateResult>;
@@ -687,6 +698,14 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       const res = await tunnelClient.fetchForConsole(consoleId, `/api/mobile/artifacts${query}`);
       const raw = await res.text();
       return JSON.parse(raw) as ConsoleDownloadsResult;
+    },
+
+    downloadArtifact: async (consoleId: string, input: ArtifactActionInput): Promise<ArtifactDownloadResult> => {
+      return nativeBridge.downloadArtifact(mainFrame, consoleId, input);
+    },
+
+    readArtifactPreview: async (consoleId: string, input: ArtifactActionInput): Promise<ArtifactPreviewResult> => {
+      return nativeBridge.readArtifactPreview(mainFrame, consoleId, input);
     },
 
     checkHarmonyUpdate: async (consoleId: string, currentVersion?: string): Promise<HarmonyUpdateCheckResult> => {

@@ -6,7 +6,7 @@ import { pushService } from '@kit.PushKit';
 import { userAuth } from '@kit.UserAuthenticationKit';
 import { asset } from '@kit.AssetStoreKit';
 import { scanBarcode, scanCore, detectBarcode } from '@kit.ScanKit';
-import { picker } from '@kit.CoreFileKit';
+import { picker, fileIo } from '@kit.CoreFileKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { decodeHarmonyUtf8, encodeHarmonyUtf8 } from './HarmonyTunnelClient';
 import type {
@@ -120,6 +120,8 @@ export interface DevicePreferencesUpdateResult {
 
 export interface NativeBridgeInvokeParams {
   consoleId?: string;
+  sessionId?: string;
+  path?: string;
   deviceToken?: string;
   consoles?: PersistedConsoleMeta[];
   pushToken?: string;
@@ -256,6 +258,42 @@ export interface DetectBarcodeApiLike {
   decode?: (inputImage: DetectInputImageLike, options: DetectScanOptionsLike) => Promise<ScanResultItemLike[]>;
 }
 
+
+export interface ArtifactActionInput {
+  sessionId: string;
+  path: string;
+}
+
+export interface ValidatedArtifactInput {
+  sessionId: string;
+  path: string;
+}
+
+export interface ArtifactPreviewResult {
+  ok: boolean;
+  kind?: string;
+  mimeType?: string;
+  content?: string;
+  name?: string;
+  error?: string;
+}
+
+export interface ArtifactDownloadResult {
+  ok: boolean;
+  saved?: boolean;
+  cancelled?: boolean;
+  fileName?: string;
+  error?: string;
+}
+
+export interface ArtifactSaveResult {
+  saved: boolean;
+  cancelled?: boolean;
+  fileName?: string;
+}
+
+export type SaveArtifactFn = (fileName: string, bytes: Uint8Array) => Promise<ArtifactSaveResult>;
+
 export interface PhotoSelectOptionsLike {
   MIMEType?: string;
   maxSelectNumber?: number;
@@ -298,6 +336,7 @@ export interface NativeCapabilitiesDeps {
   biometricVerify?: () => Promise<BiometricAuthResult>;
   scanBarcodeImpl?: () => Promise<string[]>;
   pickQrImpl?: () => Promise<string[]>;
+  saveArtifactImpl?: SaveArtifactFn;
 }
 
 export interface NativeCapabilitiesBridge {
@@ -318,6 +357,8 @@ export interface NativeCapabilitiesBridge {
   pickQrFromGallery: (frame: BridgeFrameContext) => Promise<QrDecodeResult>;
   pairWifiSixDigit: (frame: BridgeFrameContext, input: WifiPairInput) => Promise<HarmonyPeerRecord>;
   checkHarmonyUpdate: (frame: BridgeFrameContext, consoleId: string, currentVersion?: string) => Promise<HarmonyUpdateCheckResult>;
+  readArtifactPreview: (frame: BridgeFrameContext, consoleId: string, input: ArtifactActionInput) => Promise<ArtifactPreviewResult>;
+  downloadArtifact: (frame: BridgeFrameContext, consoleId: string, input: ArtifactActionInput) => Promise<ArtifactDownloadResult>;
   getDevicePreferences: (frame: BridgeFrameContext) => Promise<DevicePreferencesState>;
   setDevicePreferences: (frame: BridgeFrameContext, prefs: NativeBridgeInvokeParams) => Promise<DevicePreferencesUpdateResult>;
   invoke: (frame: BridgeFrameContext, method: string, params?: NativeBridgeInvokeParams) => Promise<NativeBridgeInvokeResult>;
@@ -359,6 +400,96 @@ export function decodeHarmonyBindQr(candidates: string[]): QrDecodeResult {
   });
   const okRes: QrDecodeResult = { ok: true, bindCode: matchedCode };
   return okRes;
+}
+
+
+const ARTIFACT_SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const ARTIFACT_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.pdf': 'application/pdf',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.m4v': 'video/mp4',
+};
+const ARTIFACT_MAX_PREVIEW_BYTES = 20 * 1024 * 1024;
+const ARTIFACT_MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024;
+
+export function validateArtifactActionInput(input: ArtifactActionInput): ValidatedArtifactInput {
+  const sessionId = String(input?.sessionId ?? '').trim();
+  if (!ARTIFACT_SESSION_RE.test(sessionId)) {
+    throw new Error('INVALID_ARTIFACT_SESSION');
+  }
+  const relPath = String(input?.path ?? '').trim();
+  if (
+    !relPath || relPath.length > 512 || relPath.startsWith('/') || relPath.startsWith('\\')
+    || relPath.includes('\\') || /%2e|%2f|%5c|%25/i.test(relPath) || /[\x00-\x1f\x7f]/.test(relPath)
+  ) {
+    throw new Error('INVALID_ARTIFACT_PATH');
+  }
+  const segments = relPath.split('/');
+  for (let i = 0; i < segments.length; i += 1) {
+    if (!segments[i] || segments[i] === '.' || segments[i] === '..') {
+      throw new Error('INVALID_ARTIFACT_PATH');
+    }
+  }
+  const out: ValidatedArtifactInput = { sessionId: sessionId, path: relPath };
+  return out;
+}
+
+export function artifactMimeForPath(relPath: string): string {
+  const lower = relPath.toLowerCase();
+  const dot = lower.lastIndexOf('.');
+  const ext = dot >= 0 ? lower.slice(dot) : '';
+  return ARTIFACT_MIME_BY_EXT[ext] ?? '';
+}
+
+export function encodeHarmonyBase64(bytes: Uint8Array): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    out += alphabet.charAt(b0 >> 2);
+    out += alphabet.charAt((b0 & 3) << 4 | (b1 >> 4));
+    out += i + 1 < bytes.length ? alphabet.charAt((b1 & 15) << 2 | (b2 >> 6)) : '=';
+    out += i + 2 < bytes.length ? alphabet.charAt(b2 & 63) : '=';
+  }
+  return out;
+}
+
+async function defaultSaveArtifact(fileName: string, bytes: Uint8Array): Promise<ArtifactSaveResult> {
+  try {
+    const docPicker = new picker.DocumentViewPicker();
+    const saveOpts = new picker.DocumentSaveOptions();
+    saveOpts.newFileNames = [fileName];
+    const uris = await docPicker.save(saveOpts);
+    const uri = String(uris?.[0] ?? '').trim();
+    if (!uri) {
+      const cancelledRes: ArtifactSaveResult = { saved: false, cancelled: true, fileName: fileName };
+      return cancelledRes;
+    }
+    const file = fileIo.openSync(uri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+    try {
+      fileIo.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+    } finally {
+      fileIo.closeSync(file);
+    }
+    const okRes: ArtifactSaveResult = { saved: true, fileName: fileName };
+    return okRes;
+  } catch (err) {
+    const code = Number((err as BusinessError)?.code ?? 0);
+    if (code === 13900042 || code === 201) {
+      const cancelledRes: ArtifactSaveResult = { saved: false, cancelled: true, fileName: fileName };
+      return cancelledRes;
+    }
+    throw new Error('SAVE_ARTIFACT_FAILED');
+  }
 }
 
 function assetAliasForConsole(consoleId: string): Uint8Array {
@@ -967,6 +1098,107 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     return updated;
   };
 
+
+  const readArtifactPreview = async (
+    frame: BridgeFrameContext,
+    consoleId: string,
+    input: ArtifactActionInput,
+  ): Promise<ArtifactPreviewResult> => {
+    assertTrustedMainFrame(frame);
+    const clean = validateArtifactActionInput(input);
+    const cleanId = String(consoleId ?? '').trim();
+    if (!cleanId || !deps?.tunnelClient) {
+      const unavailable: ArtifactPreviewResult = { ok: false, error: '控制台未连接' };
+      return unavailable;
+    }
+    const mime = artifactMimeForPath(clean.path);
+    const basePath = `/api/mobile/sessions/${encodeURIComponent(clean.sessionId)}`;
+    const queryPath = encodeURIComponent(clean.path);
+    try {
+      if (!mime) {
+        const textRes = await deps.tunnelClient.fetchForConsole(cleanId, `${basePath}/file?path=${queryPath}`);
+        if (!textRes.ok) {
+          const failText: ArtifactPreviewResult = { ok: false, error: `读取文本失败（${textRes.status}）` };
+          return failText;
+        }
+        const parsed = JSON.parse(await textRes.text()) as Record<string, string>;
+        const textOut: ArtifactPreviewResult = {
+          ok: true,
+          kind: 'text',
+          mimeType: 'text/plain',
+          content: String(parsed?.content ?? ''),
+          name: String(parsed?.name ?? clean.path.split('/').pop() ?? ''),
+        };
+        return textOut;
+      }
+      const binRes = await deps.tunnelClient.fetchForConsole(cleanId, `${basePath}/download?path=${queryPath}&inline=1`);
+      if (!binRes.ok) {
+        const failBin: ArtifactPreviewResult = { ok: false, error: `读取预览失败（${binRes.status}）` };
+        return failBin;
+      }
+      const bytes = new Uint8Array(await binRes.arrayBuffer());
+      if (bytes.byteLength > ARTIFACT_MAX_PREVIEW_BYTES) {
+        const tooLarge: ArtifactPreviewResult = { ok: false, error: '文件超过 20MB，请下载后查看' };
+        return tooLarge;
+      }
+      const ext = clean.path.toLowerCase();
+      const kind = mime.startsWith('image/') ? 'image' : (mime.startsWith('video/') ? 'video' : 'pdf');
+      const binOut: ArtifactPreviewResult = {
+        ok: true,
+        kind: kind,
+        mimeType: mime,
+        content: encodeHarmonyBase64(bytes),
+        name: clean.path.split('/').pop() ?? '',
+      };
+      return binOut;
+    } catch (err) {
+      const failed: ArtifactPreviewResult = { ok: false, error: String((err as Error)?.message ?? '预览加载失败') };
+      return failed;
+    }
+  };
+
+  const downloadArtifact = async (
+    frame: BridgeFrameContext,
+    consoleId: string,
+    input: ArtifactActionInput,
+  ): Promise<ArtifactDownloadResult> => {
+    assertTrustedMainFrame(frame);
+    const clean = validateArtifactActionInput(input);
+    const cleanId = String(consoleId ?? '').trim();
+    if (!cleanId || !deps?.tunnelClient) {
+      const unavailable: ArtifactDownloadResult = { ok: false, error: '控制台未连接' };
+      return unavailable;
+    }
+    const fileName = clean.path.split('/').pop() ?? 'download';
+    try {
+      const res = await deps.tunnelClient.fetchForConsole(
+        cleanId,
+        `/api/mobile/sessions/${encodeURIComponent(clean.sessionId)}/download?path=${encodeURIComponent(clean.path)}`,
+      );
+      if (!res.ok) {
+        const failRes: ArtifactDownloadResult = { ok: false, error: `下载失败（${res.status}）` };
+        return failRes;
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (bytes.byteLength > ARTIFACT_MAX_DOWNLOAD_BYTES) {
+        const tooLarge: ArtifactDownloadResult = { ok: false, error: '文件超过 300MB 上限' };
+        return tooLarge;
+      }
+      const saver: SaveArtifactFn = deps.saveArtifactImpl ?? defaultSaveArtifact;
+      const saved = await saver(fileName, bytes);
+      const out: ArtifactDownloadResult = {
+        ok: true,
+        saved: saved.saved,
+        cancelled: Boolean(saved.cancelled),
+        fileName: saved.fileName ?? fileName,
+      };
+      return out;
+    } catch (err) {
+      const failed: ArtifactDownloadResult = { ok: false, error: String((err as Error)?.message ?? '下载失败，请重试') };
+      return failed;
+    }
+  };
+
   const invoke = async (
     frame: BridgeFrameContext,
     method: string,
@@ -1006,6 +1238,16 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       }
       case 'checkHarmonyUpdate':
         return checkHarmonyUpdate(frame, String(args.consoleId ?? ''), args.currentVersion);
+      case 'readArtifactPreview':
+        return readArtifactPreview(frame, String(args.consoleId ?? ''), {
+          sessionId: String(args.sessionId ?? ''),
+          path: String(args.path ?? ''),
+        });
+      case 'downloadArtifact':
+        return downloadArtifact(frame, String(args.consoleId ?? ''), {
+          sessionId: String(args.sessionId ?? ''),
+          path: String(args.path ?? ''),
+        });
       case 'getDevicePreferences':
         return getDevicePreferences(frame);
       case 'setDevicePreferences':
@@ -1033,6 +1275,8 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     pickQrFromGallery: pickQrFromGallery,
     pairWifiSixDigit: pairWifiSixDigit,
     checkHarmonyUpdate: checkHarmonyUpdate,
+    readArtifactPreview: readArtifactPreview,
+    downloadArtifact: downloadArtifact,
     getDevicePreferences: getDevicePreferences,
     setDevicePreferences: setDevicePreferences,
     invoke: invoke,

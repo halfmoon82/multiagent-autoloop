@@ -43,6 +43,36 @@ export function formatRouteBadgeText(routeState) {
   return '控制台离线';
 }
 
+
+const IMAGE_MIME_BY_EXT = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
+
+export function artifactFileKind(fileOrPath) {
+  const name = String(typeof fileOrPath === 'object' ? (fileOrPath?.path || fileOrPath?.name || '') : (fileOrPath || '')).toLowerCase();
+  const dot = name.lastIndexOf('.');
+  const ext = dot >= 0 ? name.slice(dot) : '';
+  if (ext === '.html' || ext === '.htm') return 'html';
+  if (Object.prototype.hasOwnProperty.call(IMAGE_MIME_BY_EXT, ext)) return 'image';
+  if (ext === '.md' || ext === '.markdown') return 'text';
+  if (ext === '.pdf') return 'pdf';
+  if (['.mp4', '.webm', '.mov', '.m4v'].includes(ext)) return 'video';
+  return 'binary';
+}
+
+export function formatArtifactSize(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${Math.round(n)} B`;
+  const units = ['KB', 'MB', 'GB'];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
+  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1).replace(/\.0$/, '')} ${units[i]}`;
+}
+
+export function buildArtifactPreviewUrl(sessionId, relPath) {
+  return `nomoto://console/api/scheduling-sessions/${encodeURIComponent(String(sessionId || ''))}/preview?path=${encodeURIComponent(String(relPath || ''))}`;
+}
+
 export function createHarmonyShellController({ bridge }) {
   if (!bridge) throw new TypeError('createHarmonyShellController 需要原生壳桥接对象');
   return {
@@ -73,6 +103,8 @@ export function createHarmonyShellController({ bridge }) {
     retryOfflineConsole: consoleId => bridge.retryTab(consoleId),
     unbindConsole: consoleId => bridge.revokeConsole(consoleId),
     listDownloads: consoleId => bridge.listDownloads(consoleId, { includeFiles: true }),
+    downloadArtifact: (consoleId, sessionId, relPath) => bridge.downloadArtifact(consoleId, { sessionId, path: relPath }),
+    readArtifactPreview: (consoleId, sessionId, relPath) => bridge.readArtifactPreview(consoleId, { sessionId, path: relPath }),
     checkHarmonyUpdate: consoleId => bridge.checkHarmonyUpdate(consoleId),
     getDevicePreferences: () => bridge.getDevicePreferences(),
     setDevicePreferences: prefs => bridge.setDevicePreferences(prefs),
@@ -149,21 +181,31 @@ function mountHarmonyShellDom() {
 
     const tabsList = $('tabs-list');
     if (tabsList) {
-      tabsList.replaceChildren();
+      // DOM 固化：按 consoleId 复用已有按钮，只更新变化属性，避免 800ms 状态同步打断按压/焦点
+      const existing = new Map(Array.from(tabsList.children).map(el => [el.dataset.consoleId, el]));
+      const keep = new Set();
       for (const tab of tabs) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = `ctab${tab.consoleId === state.activeConsoleId ? ' active' : ''}`;
-        btn.setAttribute('role', 'tab');
-        btn.setAttribute('aria-selected', String(tab.consoleId === state.activeConsoleId));
-        btn.textContent = tab.title;
-        btn.addEventListener('click', () => {
-          showBindOverlay = false;
-          ctrl.switchConsole(tab.consoleId);
-          renderShellState();
-        });
+        keep.add(tab.consoleId);
+        let btn = existing.get(tab.consoleId);
+        if (!btn) {
+          btn = document.createElement('button');
+          btn.type = 'button';
+          btn.dataset.consoleId = tab.consoleId;
+          btn.setAttribute('role', 'tab');
+          btn.addEventListener('click', () => {
+            showBindOverlay = false;
+            ctrl.switchConsole(tab.consoleId);
+            renderShellState();
+          });
+        }
+        const cls = `ctab${tab.consoleId === state.activeConsoleId ? ' active' : ''}`;
+        if (btn.className !== cls) btn.className = cls;
+        const selected = String(tab.consoleId === state.activeConsoleId);
+        if (btn.getAttribute('aria-selected') !== selected) btn.setAttribute('aria-selected', selected);
+        if (btn.textContent !== tab.title) btn.textContent = tab.title;
         tabsList.appendChild(btn);
       }
+      for (const [id, el] of existing) { if (!keep.has(id)) el.remove(); }
     }
 
     const boundBox = $('bound-consoles-box');
@@ -196,8 +238,10 @@ function mountHarmonyShellDom() {
       }
     }
 
-    if (state.pendingBindUri && $('input-bind-code')) {
-      $('input-bind-code').value = state.pendingBindUri;
+    const bindInput = $('input-bind-code');
+    if (state.pendingBindUri && bindInput && document.activeElement !== bindInput && bindInput.value !== state.pendingBindUri) {
+      // 正在输入/编辑绑定码时不覆盖用户草稿
+      bindInput.value = state.pendingBindUri;
       showBindOverlay = true;
     }
   }
@@ -315,53 +359,163 @@ function mountHarmonyShellDom() {
 
   const downloadsPopup = $('downloads-popup');
   const prefsPanel = $('device-prefs-panel');
+  const previewPanel = $('artifact-preview-panel');
+  let previewTarget = null;
   function syncOverlayExpansion() {
-    const anyPopupOpen = Boolean((downloadsPopup && !downloadsPopup.hidden) || (prefsPanel && !prefsPanel.hidden));
+    const anyPopupOpen = Boolean(
+      (downloadsPopup && !downloadsPopup.hidden)
+      || (prefsPanel && !prefsPanel.hidden)
+      || (previewPanel && !previewPanel.hidden),
+    );
     ctrl.setShellOverlayExpanded(showBindOverlay || anyPopupOpen);
+  }
+  function showPreviewStatus(text, isError = false) {
+    const statusEl = $('artifact-preview-status');
+    if (!statusEl) return;
+    statusEl.hidden = !text;
+    statusEl.textContent = text || '';
+    statusEl.classList.toggle('err', Boolean(isError));
+  }
+  async function downloadArtifactItem(item, statusEl, button) {
+    const activeId = bridge.getActiveConsoleId?.() || '';
+    if (!activeId) return;
+    if (button) button.disabled = true;
+    if (statusEl) statusEl.textContent = '正在下载…';
+    try {
+      const res = await ctrl.downloadArtifact(activeId, String(item?.sessionId || ''), String(item?.path || ''));
+      if (statusEl) statusEl.textContent = res?.cancelled ? '已取消保存' : (res?.ok ? `已保存：${res.fileName || item?.name || ''}` : `下载失败：${res?.error || '请重试'}`);
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `下载失败：${err?.message || '请重试'}`;
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+  async function previewArtifactItem(item) {
+    const activeId = bridge.getActiveConsoleId?.() || '';
+    if (!previewPanel || !activeId) return;
+    previewTarget = item;
+    const titleEl = $('artifact-preview-title');
+    const frame = $('artifact-preview-frame');
+    const img = $('artifact-preview-image');
+    const pre = $('artifact-preview-text');
+    if (titleEl) titleEl.textContent = String(item?.name || item?.path || '产物预览');
+    if (frame) { frame.hidden = true; frame.removeAttribute('src'); }
+    if (img) { img.hidden = true; img.removeAttribute('src'); }
+    if (pre) { pre.hidden = true; pre.textContent = ''; }
+    previewPanel.hidden = false;
+    syncOverlayExpansion();
+    const kind = artifactFileKind(item);
+    if (kind === 'html') {
+      if (frame) {
+        frame.src = buildArtifactPreviewUrl(String(item?.sessionId || ''), String(item?.path || ''));
+        frame.hidden = false;
+      }
+      showPreviewStatus('');
+      return;
+    }
+    showPreviewStatus('正在加载预览…');
+    try {
+      const res = await ctrl.readArtifactPreview(activeId, String(item?.sessionId || ''), String(item?.path || ''));
+      if (!res?.ok) throw new Error(res?.error || '无法读取预览');
+      if (res.kind === 'image' && img) {
+        img.src = `data:${res.mimeType || 'image/png'};base64,${res.content}`;
+        img.hidden = false;
+      } else if (res.kind === 'video' && img) {
+        // 视频在 ArkWeb 中用原生 video 标签播放；复用 img 槽位不安全，改为提示下载或用 iframe
+        if (frame) {
+          frame.src = `data:${res.mimeType || 'video/mp4'};base64,${res.content}`;
+          frame.hidden = false;
+        }
+      } else if (res.kind === 'pdf') {
+        showPreviewStatus('PDF 请点右上角「下载此文件」保存后查看');
+      } else if (pre) {
+        pre.textContent = String(res.content ?? '');
+        pre.hidden = false;
+      }
+      showPreviewStatus('');
+    } catch (err) {
+      showPreviewStatus(`预览失败：${err?.message || '可重试或下载查看'}`, true);
+    }
+  }
+  async function renderDownloadsList() {
+    const listEl = $('downloads-list');
+    const activeId = bridge.getActiveConsoleId?.() || '';
+    if (!listEl) return;
+    const prevScrollTop = listEl.scrollTop;
+    listEl.replaceChildren();
+    if (!activeId) {
+      const empty = document.createElement('p');
+      empty.className = 'subtle';
+      empty.textContent = '请先绑定并打开控制台以查看产物与下载包';
+      listEl.appendChild(empty);
+      return;
+    }
+    try {
+      const data = await ctrl.listDownloads(activeId);
+      const files = Array.isArray(data?.files) ? data.files : (Array.isArray(data?.artifacts) ? data.artifacts : []);
+      if (files.length === 0) {
+        const empty = document.createElement('p');
+        empty.className = 'subtle';
+        empty.textContent = '暂无可下载产物';
+        listEl.appendChild(empty);
+        return;
+      }
+      for (const item of files) {
+        const row = document.createElement('div');
+        row.className = 'dl-item';
+        const nameEl = document.createElement('div');
+        nameEl.className = 'dl-item-name';
+        nameEl.textContent = String(item?.name || String(item?.path || '').split('/').pop() || '未命名产物');
+        const metaEl = document.createElement('div');
+        metaEl.className = 'subtle';
+        const parts = [String(item?.path || ''), item?.task ? String(item.task) : '', item?.size ? formatArtifactSize(item.size) : ''].filter(Boolean);
+        metaEl.textContent = parts.join(' · ');
+        const actions = document.createElement('div');
+        actions.className = 'dl-item-actions';
+        const statusEl = document.createElement('span');
+        statusEl.className = 'dl-item-status';
+        if (artifactFileKind(item) !== 'binary' && artifactFileKind(item) !== 'video') {
+          const previewBtn = document.createElement('button');
+          previewBtn.type = 'button';
+          previewBtn.className = 'btn-sm';
+          previewBtn.textContent = '预览';
+          previewBtn.addEventListener('click', () => previewArtifactItem(item));
+          actions.appendChild(previewBtn);
+        }
+        const dlBtn = document.createElement('button');
+        dlBtn.type = 'button';
+        dlBtn.className = 'btn-sm primary';
+        dlBtn.textContent = '下载';
+        dlBtn.addEventListener('click', () => downloadArtifactItem(item, statusEl, dlBtn));
+        actions.append(dlBtn, statusEl);
+        row.append(nameEl, metaEl, actions);
+        listEl.appendChild(row);
+      }
+    } catch {
+      const errEl = document.createElement('p');
+      errEl.className = 'subtle';
+      errEl.textContent = '读取下载列表失败';
+      listEl.appendChild(errEl);
+    }
+    listEl.scrollTop = prevScrollTop;
   }
   $('btn-downloads')?.addEventListener('click', async () => {
     if (!downloadsPopup) return;
     downloadsPopup.hidden = !downloadsPopup.hidden;
+    if (!downloadsPopup.hidden && previewPanel) previewPanel.hidden = true;
     syncOverlayExpansion();
-    if (!downloadsPopup.hidden) {
-      const listEl = $('downloads-list');
-      const activeId = bridge.getActiveConsoleId?.() || '';
-      if (!listEl) return;
-      listEl.replaceChildren();
-      if (!activeId) {
-        const empty = document.createElement('p');
-        empty.className = 'subtle';
-        empty.textContent = '请先绑定并打开控制台以查看产物与下载包';
-        listEl.appendChild(empty);
-        return;
-      }
-      try {
-        const data = await ctrl.listDownloads(activeId);
-        const files = Array.isArray(data?.files) ? data.files : (Array.isArray(data?.artifacts) ? data.artifacts : []);
-        if (files.length === 0) {
-          const empty = document.createElement('p');
-          empty.className = 'subtle';
-          empty.textContent = '暂无可下载产物';
-          listEl.appendChild(empty);
-        } else {
-          for (const item of files) {
-            const row = document.createElement('div');
-            row.className = 'subtle';
-            row.textContent = String(item?.path || item?.name || '');
-            listEl.appendChild(row);
-          }
-        }
-      } catch {
-        const errEl = document.createElement('p');
-        errEl.className = 'subtle';
-        errEl.textContent = '读取下载列表失败';
-        listEl.appendChild(errEl);
-      }
-    }
+    if (!downloadsPopup.hidden) await renderDownloadsList();
   });
   $('btn-downloads-close')?.addEventListener('click', () => {
     if (downloadsPopup) downloadsPopup.hidden = true;
     syncOverlayExpansion();
+  });
+  $('btn-artifact-preview-close')?.addEventListener('click', () => {
+    if (previewPanel) previewPanel.hidden = true;
+    syncOverlayExpansion();
+  });
+  $('btn-artifact-preview-download')?.addEventListener('click', () => {
+    if (previewTarget) downloadArtifactItem(previewTarget, $('artifact-preview-status'), $('btn-artifact-preview-download'));
   });
 
   $('btn-device-prefs')?.addEventListener('click', async () => {

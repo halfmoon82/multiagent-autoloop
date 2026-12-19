@@ -527,7 +527,8 @@ function replaceKeyedPreserving(containerId, freshNodes, keyAttr, skipKey) {
     const card = active.closest(`[data-${keyAttr}]`);
     if (card && freshNodes.some(node => node.dataset?.[keyAttr] === card.dataset[keyAttr])) pinned = card;
   }
-  if (!pinned && active && (active.value || active.isComposing || editingQueue) && ['INPUT', 'TEXTAREA'].includes(active.tagName) && list.contains(active)) {
+  const composerGrace = Boolean(active && ['INPUT', 'TEXTAREA'].includes(active.tagName) && Date.now() < composerGraceUntil);
+  if (!pinned && active && (active.value || active.isComposing || editingQueue || composerGrace) && ['INPUT', 'TEXTAREA'].includes(active.tagName) && list.contains(active)) {
     const card = active.closest(`[data-${keyAttr}]`);
     if (card && card.dataset[keyAttr] === skipKey) {
       // 提交后本轮：跳过更新，让新消息/新状态立即呈现
@@ -799,9 +800,12 @@ function renderSessionsChrome(sessions) {
       const sel = document.getSelection?.();
       const selectingLog = Boolean(sel && !sel.isCollapsed && sel.anchorNode && liveLog?.contains(sel.anchorNode));
       if (liveLog && freshLog && !selectingLog && liveLog.innerHTML !== freshLog.innerHTML) {
-        const atBottom = !liveLog.offsetHeight || liveLog.scrollHeight - liveLog.scrollTop - liveLog.clientHeight < 40;
+        const hasBox = Boolean(liveLog.offsetHeight);
+        const prevTop = liveLog.scrollTop;
+        const atBottom = !hasBox || liveLog.scrollHeight - prevTop - liveLog.clientHeight < 40;
         liveLog.replaceChildren(...freshLog.childNodes);
-        if (atBottom && liveLog.offsetHeight) liveLog.scrollTop = liveLog.scrollHeight;
+        // 阅读历史（不在底部）时恢复滚动锚点，防止局部替换子节点后被浏览器/ArkWeb 重排回顶部
+        if (hasBox) liveLog.scrollTop = atBottom ? liveLog.scrollHeight : Math.min(prevTop, Math.max(liveLog.scrollHeight - liveLog.clientHeight, 0));
       }
     }
     syncComposerStatusLine(selected);
@@ -1804,12 +1808,23 @@ function autoGrow(node) {
   node.style.height = 'auto';
   node.style.height = `${Math.min(node.scrollHeight, cap)}px`;
 }
+// 手机端软键盘保护：用户点按或按键会话输入框后的 2.5s 内不重建卡片，避免刚点开或删空时软键盘被收起；
+// 停止操作后自动解除钉住，不影响 busy 状态与打断按钮刷新。
+for (const evt of ['pointerdown', 'compositionstart']) {
+  document.addEventListener(evt, event => {
+    if (event.target?.matches?.('form[data-action="session-message"] textarea, form[data-action="decision-other"] textarea')) {
+      composerGraceUntil = Date.now() + 2500;
+    }
+  }, true);
+}
 document.addEventListener('input', event => {
   if (event.target?.dataset?.autogrow !== undefined) autoGrow(event.target);
   // 排队消息编辑草稿进 state：失焦后卡片照常重建，编辑框按草稿恢复，不丢已改内容
   if (event.target?.classList?.contains('queue-editor') && state.queueEditing) state.queueEditing.draft = event.target.value;
   const messageForm = event.target.closest?.('form[data-action="session-message"]');
-  if (messageForm) state.sessionDrafts[messageForm.dataset.id] = event.target.value; // 切换会话后草稿仍保留
+  if (messageForm) {
+    state.sessionDrafts[messageForm.dataset.id] = event.target.value; // 切换会话后草稿仍保留
+  }
 });
 document.addEventListener('submit', async event => {
   const decisionForm = event.target.closest('form[data-action="decision-other"]');
@@ -1842,6 +1857,7 @@ document.addEventListener('submit', async event => {
 // 等待回包期间输入框原文仍在，用户以为没发出而再点一次（2026-12-02 两起网页重复发送事故）。
 // 失败回滚为「发送失败」气泡并保留原文与附件，点「重试」复用同一条（同一 localId，不重复入账）。
 const sendOutbox = new Map(); // localId → { sessionId, text, attachments, interrupt }
+let composerGraceUntil = 0; // 用户最近点按/按键会话输入框的时间宽限：空草稿也短暂钉住，防手机端 2s 轮询收起软键盘
 let sendSeq = 0;
 function sendSessionMessage(sessionId, text, { interrupt = false } = {}) {
   // 打断带内容 = 停止当前轮并立即发送：服务端按 interrupt 只取文本（附件留在输入区，不随打断丢失）
@@ -1850,7 +1866,7 @@ function sendSessionMessage(sessionId, text, { interrupt = false } = {}) {
   sendOutbox.set(localId, { sessionId, text, attachments, interrupt });
   (state.pendingMessages[sessionId] ||= []).push({ localId, text, sendState: 'sending' });
   const input = liveFormInput('session-message', sessionId, 'message');
-  if (input) input.value = ''; // 先清空再渲染：输入框有内容会钉住卡片，乐观气泡就进不来（2026-11-15 钉住语义）
+  if (input) { composerGraceUntil = 0; input.value = ''; } // 先清空再渲染：清除宽限标记，避免发送后卡片冻结（2026-11-15 钉住语义）
   delete state.sessionDrafts[sessionId];
   if (!interrupt) state.attachments[sessionId] = [];
   state.skipPinOnce = sessionId;
