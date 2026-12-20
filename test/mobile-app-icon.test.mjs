@@ -5,7 +5,7 @@
 //   legacy/round 图标由母版等比缩放；adaptive 前景缩至 72% 居中保留透明外边距，避免被圆形遮罩裁切；
 //   通知小图标由母版提取单色剪影（24dp 基准），不再使用旧交叉格纹原图标；
 // - 素材生成器可复现（母版只读 + sips 缩放），不再引用 docs/design/ 下的 old-*.png；
-//   sips 为 macOS 专属工具，逐字节哈希比对仅在 darwin 跑，Linux CI 走纯 JS 像素抽样校验。
+//   sips 为 macOS 专属工具，逐字节哈希比对仅在 darwin 且 sips 可用时跑，其余环境走纯 JS 像素抽样校验。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
@@ -40,12 +40,15 @@ function withSipsResize(px, fn) {
   try {
     const out = path.join(dir, `master-${px}.png`);
     const r = spawnSync('sips', ['-z', String(px), String(px), MASTER_ICON, '--out', out], { encoding: 'utf8' });
-    assert.equal(r.status, 0, `sips 缩放 ${px}px 失败：${r.stderr}`);
+    assert.equal(r.status, 0, `sips 缩放 ${px}px 失败：${r.error?.message || r.stderr}`);
     return fn(out);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+// 仅在 macOS 且 PATH 中能找到 sips 时执行逐字节哈希比对；Linux CI 或缺少 sips 的环境走纯 Node 像素校验。
+const SKIP_SIPS_HASH = process.platform !== 'darwin' || spawnSync('sips', ['--version'], { encoding: 'utf8' }).status !== 0;
 
 // 跨平台像素校验（不依赖 macOS sips）：核对尺寸、中心蓝色笔画、白底与闭合 O 环蓝/黄像素占比。
 function assertMasterLogoPixels(input, px, label) {
@@ -108,7 +111,7 @@ test('www/icon.svg：内嵌定稿新 Logo（192px 母版缩放图），不再是
   assert.ok(b64, '应内嵌 PNG 新 Logo');
   const embedded = Buffer.from(b64, 'base64');
   assertMasterLogoPixels(embedded, 192, 'icon.svg 内嵌 PNG');
-  if (process.platform === 'darwin') {
+  if (!SKIP_SIPS_HASH) {
     withSipsResize(192, resized => {
       assert.equal(sha(embedded), shaOf(resized), 'icon.svg 内嵌 PNG 应为定稿母版的 192px 缩放图');
     });
@@ -149,7 +152,7 @@ test('native/res/mipmap-*：adaptive 前景尺寸符合 108dp 画布（108 … x
   }
 });
 
-test('图标哈希与定稿新 Logo 母版一致（legacy/round 各密度逐字节等于母版缩放图，仅 macOS）', { skip: process.platform !== 'darwin' }, () => {
+test('图标哈希与定稿新 Logo 母版一致（legacy/round 各密度逐字节等于母版缩放图，仅 macOS 且 sips 可用）', { skip: SKIP_SIPS_HASH }, () => {
   for (const [density, px] of DENSITIES) {
     withSipsResize(px, resized => {
       for (const base of ['ic_launcher.png', 'ic_launcher_round.png']) {
