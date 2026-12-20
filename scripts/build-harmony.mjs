@@ -158,6 +158,8 @@ export function buildDeterministicAppIconPng() {
 
 // 品牌图标：取 Android/控制台同源的 mobile/app/www/icon.svg 里内嵌的 PNG，避免鸿蒙包用占位色块（用户实测发现 logo 被换掉）
 export function loadBrandIconPng(repoRoot = DEFAULT_REPO_ROOT) {
+  const harmonyIcon = path.join(repoRoot, 'harmony/AppScope/resources/base/media/app_icon.png');
+  if (existsSync(harmonyIcon)) return readFileSync(harmonyIcon);
   const svg = readFileSync(path.join(repoRoot, 'mobile/app/www/icon.svg'), 'utf8');
   const m = /href="data:image\/png;base64,([A-Za-z0-9+/=]+)"/.exec(svg);
   if (!m) throw new Error('mobile/app/www/icon.svg 中未找到内嵌 PNG，无法生成鸿蒙应用图标');
@@ -576,13 +578,14 @@ export function bundleConsoleDependencies({ repoRoot = DEFAULT_REPO_ROOT, consol
   return { copied, scanned: seen.size };
 }
 
-function buildIndexPageArkTs() {
+export function buildIndexPageArkTs() {
   return [
     `// HarmonyOS NEXT Stage 主页面（由 scripts/build-harmony.mjs 在打包工作区合成）：`,
     `// 顶层 Web 承载 rawfile/shell.html 并注册 window.nomotoHarmonyShell，下方 Stack 保活挂载多控制台独立分区 ArkWeb 实例。`,
     `import { webview } from '@kit.ArkWeb';`,
     `import { getActiveHarmonyStageRuntime } from '../EntryAbility';`,
     `import { isNativeArkWebController } from '../ConsoleTabPool';`,
+    `import { getHarmonyQueryParam } from '../HarmonyTunnelClient';`,
     `import type { ConsoleTabState } from '../ConsoleTabPool';`,
     ``,
     `@Entry`,
@@ -590,6 +593,8 @@ function buildIndexPageArkTs() {
     `struct Index {`,
     `  @State hotTabs: ConsoleTabState[] = [];`,
     `  @State activeConsoleId: string = '';`,
+    `  @State failedConsoleId: string = '';`,
+    `  @State loadErrorText: string = '';`,
     `  @State shellHeight: number | string = '100%';`,
     `  private fallbackWebController: webview.WebviewController = new webview.WebviewController();`,
     `  private unsubscribeState?: () => void;`,
@@ -664,6 +669,26 @@ function buildIndexPageArkTs() {
     `              .javaScriptAccess(true)`,
     `              .domStorageAccess(true)`,
     `              .fileAccess(false)`,
+    `              .onErrorReceive((event) => {`,
+    `                if (event && event.request && event.request.isMainFrame()) {`,
+    `                  this.failedConsoleId = tab.consoleId;`,
+    `                  this.loadErrorText = event.error ? event.error.getErrorInfo() : '页面加载失败';`,
+    `                }`,
+    `              })`,
+    `              .onDownloadStart((event) => {`,
+    `                const rt = getActiveHarmonyStageRuntime();`,
+    `                const raw = String(event?.url ?? '');`,
+    `                const prefix = 'nomoto://console/api/scheduling-sessions/';`,
+    `                if (rt && raw.startsWith(prefix)) {`,
+    `                  const rest = raw.slice(prefix.length);`,
+    `                  const dlIdx = rest.indexOf('/download');`,
+    `                  if (dlIdx > 0) {`,
+    `                    const sessionId = decodeURIComponent(rest.slice(0, dlIdx));`,
+    `                    const relPath = getHarmonyQueryParam(rest.slice(dlIdx + 9), 'path');`,
+    `                    if (relPath) rt.getShellBridge().downloadArtifact(tab.consoleId, { sessionId: sessionId, path: relPath });`,
+    `                  }`,
+    `                }`,
+    `              })`,
     `              .onControllerAttached(() => {`,
     `                const rt = getActiveHarmonyStageRuntime();`,
     `                if (rt) rt.attachConsoleWebController(tab.consoleId, tab.controller);`,
@@ -674,6 +699,23 @@ function buildIndexPageArkTs() {
     `          },`,
     `          (tab: ConsoleTabState) => tab.partition,`,
     `        )`,
+    `        if (this.failedConsoleId && this.failedConsoleId === this.activeConsoleId) {`,
+    `          Column({ space: 10 }) {`,
+    `            Text('控制台页面加载失败').fontSize(16).fontWeight(FontWeight.Medium)`,
+    `            Text(this.loadErrorText).fontSize(12).fontColor('#607068').maxLines(3)`,
+    `            Button('重新加载').onClick(() => {`,
+    `              this.failedConsoleId = '';`,
+    `              const rt = getActiveHarmonyStageRuntime();`,
+    `              if (rt) rt.getShellBridge().retryTab(this.activeConsoleId);`,
+    `              const tab = this.hotTabs.find(t => t.consoleId === this.activeConsoleId);`,
+    `              if (tab) this.resolveTabController(tab).loadUrl(tab.consoleUrl);`,
+    `            })`,
+    `          }`,
+    `          .width('100%')`,
+    `          .height('100%')`,
+    `          .justifyContent(FlexAlign.Center)`,
+    `          .backgroundColor('#f4f6f8')`,
+    `        }`,
     `      }`,
     `      .layoutWeight(1)`,
     `      .width('100%')`,

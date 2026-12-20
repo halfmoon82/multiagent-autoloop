@@ -1564,6 +1564,54 @@ function recentConsoleState(cache) {
   return Array.isArray(snapshot?.value?.runs) && Array.isArray(snapshot?.value?.cards) ? snapshot : null;
 }
 
+// 已归档任务的只读产物查询：浏览器 /api/archive/* 与设备 /api/mobile/archive/* 共用同一套越界与类型校验。
+async function serveArchiveRead(config, req, res, url, basePath) {
+  const taskId = String(url.searchParams.get('taskId') || '').trim();
+  const filePath = String(url.searchParams.get('path') || '');
+  if (!taskId) throw new RequestError(400, '缺少归档任务');
+  let projects = [];
+  try { projects = (await ensureKnownProjects(config, (cachedRuleOptions(config).options.rules || []))).map(entry => entry.path); }
+  catch { projects = []; }
+  const item = readArchive({ root: config.root, projects }).archived.find(entry => entry.taskId === taskId);
+  if (!item) throw new RequestError(404, '归档任务不存在或已失效');
+  try {
+    if (url.pathname === `${basePath}artifacts`) return jsonResponse(res, 200, { files: listArchiveArtifacts({ root: config.root, item }) });
+    if (url.pathname === `${basePath}file`) return jsonResponse(res, 200, readArchiveArtifact({ item, filePath }));
+    if (url.pathname === `${basePath}preview`) {
+      const file = readArchiveArtifact({ item, filePath });
+      return sendPreviewHtml(res, file.content);
+    }
+    if (url.pathname === `${basePath}download`) {
+      const file = resolveArchiveDownload({ item, filePath });
+      const asciiName = file.name.replace(/[^\x20-\x7e]|["\\]/g, '_');
+      const inlineType = url.searchParams.get('inline') === '1' ? INLINE_MIME[path.extname(file.name).toLowerCase()] : null;
+      const headers = {
+        ...securityHeaders(),
+        'content-type': inlineType || 'application/octet-stream',
+        'content-length': String(file.size),
+        'content-disposition': `${inlineType ? 'inline' : 'attachment'}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+      };
+      if (inlineType === 'application/pdf') {
+        headers['x-frame-options'] = 'SAMEORIGIN';
+        headers['content-security-policy'] = headers['content-security-policy'].replace("frame-ancestors 'none'", "frame-ancestors 'self'");
+      }
+      res.writeHead(200, headers);
+      if (req.method === 'HEAD') return res.end();
+      await new Promise(resolve => {
+        const stream = createReadStream(file.real);
+        stream.on('error', () => { res.destroy(); resolve(); });
+        res.on('close', () => { stream.destroy(); resolve(); });
+        stream.pipe(res);
+      });
+      return true;
+    }
+  } catch (error) {
+    if (error instanceof ArchiveError) throw error;
+    throw new RequestError(404, readableArtifactError(error));
+  }
+  return false;
+}
+
 async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/hub-snapshot/meta') {
     if (!config.hubSnapshot) {
@@ -2150,6 +2198,9 @@ async function handleApi(config, req, res, url) {
       return jsonResponse(res, 200, { device, secure: true, consoleName: config.consoleName || null, ...harmonyPushStatusFields(config) });
     }
     const device = requireMobileDevice(req, config);
+    if (['GET', 'HEAD'].includes(req.method) && url.pathname.startsWith('/api/mobile/archive/')) {
+      return serveArchiveRead(config, req, res, url, '/api/mobile/archive/');
+    }
     if (req.method === 'GET' && url.pathname === '/api/mobile/push-status') {
       return jsonResponse(res, 200, config._pushDispatcher ? config._pushDispatcher.status() : { enabled: false, hmsPushConfigured: false, harmonyPushConfigured: false, harmonySelfClassification: 'unconfigured' });
     }
