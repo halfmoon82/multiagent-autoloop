@@ -54,7 +54,7 @@ test('recordDetour flips named rules to the fallback and snapshots the original 
   assert.equal(JSON.parse(readFileSync(path.join(config.root, 'rules.json.bak-detour-wb-hy4-1'), 'utf8')).rules[0].to, 'workbuddy');
 });
 
-test('recordDetour resolves hub-session antigravity bridge to a one-shot -p probe without duplicate --model', () => {
+test('recordDetour resolves hub-session antigravity bridge to an ACP probe without duplicate --model', () => {
   const { config, initial } = fixture();
   initial.agents['antigravity-tier-heavy'] = { use: 'hub-acp', access: 'edit', command: ['/fixture/agy', 'acp', '--model', 'gemini-4-carbon-medium'], model: 'gemini-4-carbon-medium' };
   initial.agents['coord-acp-antigravity-tier-heavy'] = { use: 'hub-acp', access: 'edit', command: ['hub-session', 'antigravity-tier-heavy'], model: 'gemini-4-carbon-medium' };
@@ -66,7 +66,8 @@ test('recordDetour resolves hub-session antigravity bridge to a one-shot -p prob
     evidence: 'Individual quota reached', fallbackAgent: 'coord-acp-codex-full-tier-heavy', ruleNames: ['开发'],
     probe: { command: ['hub-session', 'antigravity-tier-heavy', '-p', '只回复ok两个字母'], cooldownMinutes: 30 },
   }, T0);
-  assert.deepEqual(record.probe.command, ['/fixture/agy', '-p', '只回复ok两个字母', '--model', 'gemini-4-carbon-medium']);
+  assert.equal(record.probe.command[2], '--acp-probe');
+  assert.deepEqual(JSON.parse(record.probe.command[3]), { command: ['/fixture/agy', 'acp'], model: 'gemini-4-carbon-medium' });
 });
 
 test('recordDetour keeps the rest of rules.json (agents/sources/other rules) intact', () => {
