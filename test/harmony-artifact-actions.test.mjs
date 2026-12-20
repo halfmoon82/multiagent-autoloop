@@ -19,7 +19,7 @@ async function importArkTs(relPath) {
 }
 
 test('产物类型识别：HTML、图片、文本、PDF、视频、安装包/压缩包分类正确，大小格式化正确', async () => {
-  const { artifactFileKind, formatArtifactSize, buildArtifactPreviewUrl } = await importShell();
+  const { artifactFileKind, formatArtifactSize, buildArtifactPreviewSrcdoc } = await importShell();
   assert.equal(artifactFileKind('docs/report.html'), 'html');
   assert.equal(artifactFileKind('docs/a.md'), 'text');
   assert.equal(artifactFileKind('docs/a.markdown'), 'text');
@@ -30,8 +30,10 @@ test('产物类型识别：HTML、图片、文本、PDF、视频、安装包/压
   assert.equal(artifactFileKind('hap/nomoto-harmony-2.4.0.app.sha256'), 'binary');
   assert.equal(formatArtifactSize(0), '0 B');
   assert.equal(formatArtifactSize(1536), '1.5 KB');
-  assert.equal(buildArtifactPreviewUrl('sess 1', 'docs/a b.html'),
-    'nomoto://console/api/scheduling-sessions/sess%201/preview?path=docs%2Fa%20b.html');
+  const srcdoc = buildArtifactPreviewSrcdoc('<!doctype html><html><head><title>T</title></head><body>hi</body></html>');
+  assert.match(srcdoc, /http-equiv="Content-Security-Policy"/);
+  assert.match(srcdoc, /default-src 'none'/);
+  assert.match(srcdoc, /<title>T<\/title><\/head><body>hi<\/body>/);
 });
 
 test('壳控制器：downloadArtifact 与 readArtifactPreview 透传到原生桥', async () => {
@@ -51,6 +53,97 @@ test('壳控制器：downloadArtifact 与 readArtifactPreview 透传到原生桥
     ['dl', 'peer_a', { sessionId: 's1', path: 'docs/a.zip' }],
     ['pv', 'peer_a', { sessionId: 's1', path: 'docs/a.md' }],
   ]);
+});
+
+
+test('原生桥 readArtifactPreview：HTML 产物经 /file 读取并标记为 kind=html，供壳层 srcdoc 渲染', async () => {
+  const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  const html = '<!doctype html><html><body><h1>设计稿</h1></body></html>';
+  const bridge = nativeMod.createNativeCapabilitiesBridge({
+    tunnelClient: {
+      fetchForConsole: async (consoleId, target) => {
+        assert.equal(consoleId, 'peer_a');
+        assert.equal(target, '/api/mobile/sessions/s1/file?path=docs%2Freport.html');
+        return new Response(JSON.stringify({ name: 'report.html', content: html }), { status: 200 });
+      },
+    },
+  });
+  const res = await bridge.readArtifactPreview({ isMainFrame: true, origin: 'nomoto://console' }, 'peer_a', { sessionId: 's1', path: 'docs/report.html' });
+  assert.equal(res.ok, true);
+  assert.equal(res.kind, 'html');
+  assert.equal(res.mimeType, 'text/html');
+  assert.equal(res.content, html);
+});
+
+test('壳页面 HTML 产物预览：经原生桥按 consoleId 拉取 HTML 并用 sandbox srcdoc 渲染，不依赖 nomoto:// scheme handler', async () => {
+  const bridgeCalls = [];
+  const created = [];
+  const els = new Map();
+  const makeEl = id => {
+    const el = {
+      id, hidden: false, textContent: '', value: '', scrollTop: 0, dataset: {}, children: [],
+      attrs: {}, listeners: {}, style: {},
+      classList: { add() {}, remove() {}, toggle() {} },
+      addEventListener(type, fn) { this.listeners[type] = fn; },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      removeAttribute(k) { delete this.attrs[k]; },
+      appendChild(child) { this.children.push(child); return child; },
+      append(...kids) { this.children.push(...kids); },
+      replaceChildren() { this.children = []; },
+      remove() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    created.push(el);
+    return el;
+  };
+  const fakeDoc = {
+    getElementById: id => (els.get(id) || els.set(id, makeEl(id)).get(id)),
+    documentElement: { dataset: {} },
+    createElement: tag => makeEl(`tag:${tag}`),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const fakeWin = {
+    innerWidth: 800,
+    addEventListener() {},
+    setInterval() {},
+    nomotoHarmonyShell: {
+      getShellState: () => ({ unlocked: true, activeConsoleId: 'peer_a', tabs: [{ consoleId: 'peer_a', title: '控制台A', routeState: 'direct' }] }),
+      getActiveConsoleId: () => 'peer_a',
+      listDownloads: async () => ({ files: [{ name: 'report.html', path: 'docs/report.html', sessionId: 's1', size: 128 }] }),
+      readArtifactPreview: async (consoleId, input) => {
+        bridgeCalls.push([consoleId, input]);
+        return { ok: true, kind: 'html', mimeType: 'text/html', content: '<!doctype html><html><head></head><body><h1>预览正文</h1></body></html>' };
+      },
+    },
+  };
+  const prev = { document: globalThis.document, window: globalThis.window };
+  globalThis.document = fakeDoc;
+  globalThis.window = fakeWin;
+  try {
+    fakeDoc.getElementById('downloads-popup').hidden = true;
+    const mod = await import(`../harmony/entry/src/main/resources/rawfile/shell.mjs?html-srcdoc=${Date.now()}-${Math.random()}`);
+    assert.equal(typeof mod.buildArtifactPreviewSrcdoc, 'function');
+    await els.get('btn-downloads').listeners.click();
+    const listEl = els.get('downloads-list');
+    const row = listEl.children[0];
+    const actions = row.children[2];
+    const previewBtn = actions.children[0];
+    assert.equal(previewBtn.textContent, '预览');
+    await previewBtn.listeners.click();
+    const frame = els.get('artifact-preview-frame');
+    assert.equal(els.get('artifact-preview-panel').hidden, false);
+    assert.deepEqual(bridgeCalls, [['peer_a', { sessionId: 's1', path: 'docs/report.html' }]]);
+    assert.equal(frame.hidden, false);
+    assert.equal(frame.getAttribute('src'), null, '壳 WebView 未注册 nomoto scheme handler，不得给 iframe 设置 nomoto:// src');
+    assert.match(frame.srcdoc, /http-equiv="Content-Security-Policy"/);
+    assert.match(frame.srcdoc, /预览正文/);
+  } finally {
+    globalThis.document = prev.document;
+    globalThis.window = prev.window;
+  }
 });
 
 test('原生桥白名单与实现：必须暴露 downloadArtifact / readArtifactPreview，且拒绝越界路径', async () => {

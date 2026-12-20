@@ -69,8 +69,15 @@ export function formatArtifactSize(bytes) {
   return `${v >= 100 ? v.toFixed(0) : v.toFixed(1).replace(/\.0$/, '')} ${units[i]}`;
 }
 
-export function buildArtifactPreviewUrl(sessionId, relPath) {
-  return `nomoto://console/api/scheduling-sessions/${encodeURIComponent(String(sessionId || ''))}/preview?path=${encodeURIComponent(String(relPath || ''))}`;
+// 壳 WebView（resource://rawfile/shell.html）未注册 nomoto scheme handler，
+// HTML 产物统一经原生桥读取后用 srcdoc 渲染，并注入与 sendPreviewHtml 等价的 CSP 限制外连。
+export const ARTIFACT_PREVIEW_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'";
+export function buildArtifactPreviewSrcdoc(html) {
+  const source = String(html ?? '');
+  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${ARTIFACT_PREVIEW_CSP}">`;
+  if (/<head\b[^>]*>/i.test(source)) return source.replace(/<head\b[^>]*>/i, tag => `${tag}${cspMeta}`);
+  if (/<html\b[^>]*>/i.test(source)) return source.replace(/<html\b[^>]*>/i, tag => `${tag}<head>${cspMeta}</head>`);
+  return `${cspMeta}${source}`;
 }
 
 export function createHarmonyShellController({ bridge }) {
@@ -399,20 +406,11 @@ function mountHarmonyShellDom() {
     const img = $('artifact-preview-image');
     const pre = $('artifact-preview-text');
     if (titleEl) titleEl.textContent = String(item?.name || item?.path || '产物预览');
-    if (frame) { frame.hidden = true; frame.removeAttribute('src'); }
+    if (frame) { frame.hidden = true; frame.removeAttribute('src'); frame.srcdoc = ''; }
     if (img) { img.hidden = true; img.removeAttribute('src'); }
     if (pre) { pre.hidden = true; pre.textContent = ''; }
     previewPanel.hidden = false;
     syncOverlayExpansion();
-    const kind = artifactFileKind(item);
-    if (kind === 'html') {
-      if (frame) {
-        frame.src = buildArtifactPreviewUrl(String(item?.sessionId || ''), String(item?.path || ''));
-        frame.hidden = false;
-      }
-      showPreviewStatus('');
-      return;
-    }
     showPreviewStatus('正在加载预览…');
     try {
       const res = await ctrl.readArtifactPreview(activeId, String(item?.sessionId || ''), String(item?.path || ''));
@@ -426,6 +424,9 @@ function mountHarmonyShellDom() {
           frame.src = `data:${res.mimeType || 'video/mp4'};base64,${res.content}`;
           frame.hidden = false;
         }
+      } else if (res.kind === 'html' && frame) {
+        frame.srcdoc = buildArtifactPreviewSrcdoc(res.content);
+        frame.hidden = false;
       } else if (res.kind === 'pdf') {
         showPreviewStatus('PDF 请点右上角「下载此文件」保存后查看');
       } else if (pre) {

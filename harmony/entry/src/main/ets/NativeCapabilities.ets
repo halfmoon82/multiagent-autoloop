@@ -1122,10 +1122,11 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
           return failText;
         }
         const parsed = JSON.parse(await textRes.text()) as Record<string, string>;
+        const isHtml = /\.html?$/i.test(clean.path);
         const textOut: ArtifactPreviewResult = {
           ok: true,
-          kind: 'text',
-          mimeType: 'text/plain',
+          kind: isHtml ? 'html' : 'text',
+          mimeType: isHtml ? 'text/html' : 'text/plain',
           content: String(parsed?.content ?? ''),
           name: String(parsed?.name ?? clean.path.split('/').pop() ?? ''),
         };
