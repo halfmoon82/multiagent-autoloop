@@ -5,19 +5,22 @@
 //  quota-scan 自动登记绕行时把拼出的命令存进 detour.probe.command；verify 阶段直接执行。
 //  本脚本只读 rules.json，不写任何文件。
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { loadConsoleConfig } from '../src/config.mjs';
+import { classifyProbe, runAcp } from '../src/model-probe.mjs';
 
 const PING = '只回复ok两个字母';
+const isAntigravity = command => path.basename(command[0] || '') === 'agy';
 
 /** 各平台最便宜的试活方式（只发一条短提示词，收到任何正常退出即视为恢复）。 */
 const PING_ARGS = {
-  // codebuddy/ACP 直出模式：去掉 --acp 或 agy 的 acp 子命令后单轮 -p，无会话持续负担
+  // codebuddy/ACP 直出模式：去掉 --acp 后单轮 -p，无会话持续负担
   // 注意：过滤是 token-exact，--acp=1 / --acp stdio 这类带值形式不会命中，
-  //  当前生产定义都是裸 '--acp' 或裸 'acp' 子命令，若以后有变需同步这里。
-  acp: (command) => [...command.map(String).filter((item, index) => item !== '--acp' && !(index === 1 && item === 'acp')), '-p', PING],
+  //  当前生产定义都是裸 '--acp'，若以后有变需同步这里。
+  acp: (command) => [...command.map(String).filter((item) => item !== '--acp'), '-p', PING],
   // claude CLI：一次性 -p
   claude: (command) => [...command.map(String), '-p', PING],
   // codex CLI：exec 子命令；--model 放在 PROMPT 前，符合 clap 习惯位置
@@ -43,6 +46,10 @@ export function probeCommand(agent) {
   if (!base) return null;
   const model = String(agent.model || '').trim() || null;
   const effectiveBase = model ? withoutModelArgs(base) : base;
+  if (isAntigravity(effectiveBase)) {
+    // Antigravity 的 CLI -p 打印模式固定误报「地区不可用」，而真实派活走 ACP 通道（见 model-probe.mjs）。
+    return [process.execPath, fileURLToPath(import.meta.url), '--acp-probe', JSON.stringify({ command: effectiveBase, model })];
+  }
   if (agent.use === 'codex') {
     // exec [OPTIONS] [PROMPT]：--model 必须在 PROMPT 前
     return [...effectiveBase, 'exec', ...(model ? ['--model', model] : []), PING];
@@ -76,6 +83,24 @@ export function run(command, timeoutMs) {
 const isCli = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isCli) {
   const options = args();
+  if (typeof options['acp-probe'] === 'string') {
+    const { command, model } = JSON.parse(options['acp-probe']);
+    const cwd = mkdtempSync(path.join(tmpdir(), 'autoloop-detour-probe-'));
+    try {
+      const result = await runAcp(command, model, { cwd, timeoutMs: Number(options.timeout || 30000), env: process.env });
+      const classified = classifyProbe({ ...result, timeoutMs: Number(options.timeout || 30000) });
+      const output = `${result.stdout || ''}${result.stderr ? `\n${result.stderr}` : ''}`.trim();
+      if (output) console.log(output);
+      if (classified.status !== 'ok') {
+        console.error(`探测未通过：${classified.reason}`);
+        process.exit(1);
+      }
+      console.log(`探测通过：${model || command[0]}`);
+      process.exit(0);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }
   const agentId = String(options._[0] || '').trim();
   const timeoutMs = Number(options.timeout || 30000);
   if (!agentId || !Number.isFinite(timeoutMs) || timeoutMs < 1000) {
