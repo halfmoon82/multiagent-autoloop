@@ -939,3 +939,34 @@ test('整合审阅 P1 回归：全局产物聚合包含已关闭归档会话的�
   assert.equal(files[0].task, '已关闭调度会话');
   assert.equal(files[0].archived, true);
 });
+
+test('下载走官方 VPN 点对点/中转通道：HTTP 局域网基址与中转基址都不再误报需要 HTTPS', () => {
+  const b = createArtifactBrowser({ id: 'artifacts', artifacts: rawArtifacts() });
+  const vpn = {
+    consoleId: 'con_0123456789abcdef',
+    peerId: 'peer_6367d304c7280770f729e375',
+    lanOrigin: 'http://192.168.50.214:60160',
+    vpnRoute: 'https://relay.westatement.cn',
+    hostPubKeyFp: 'a'.repeat(64),
+  };
+  for (const base of [vpn.lanOrigin, vpn.vpnRoute]) {
+    const res = downloadArtifact(b, 'a1', base, vpn);
+    assert.equal(res.browser.error, null);
+    assert.equal(res.effects.length, 1);
+    const effect = res.effects[0];
+    assert.equal(effect.type, 'download');
+    assert.equal(effect.name, 'plan.md');
+    assert.equal(effect.sessionId, 's1');
+    assert.equal(effect.path, 'docs/plan.md');
+    assert.equal(effect.vpn.peerId, vpn.peerId);
+    assert.equal(effect.vpn.consoleId, vpn.consoleId);
+    assert.equal(Object.hasOwn(effect, 'url'), false, 'VPN 下载由原生桥拼装路由，不复用缺 /v1/relay 前缀的普通 URL');
+  }
+  const missingPath = downloadArtifact(b, 'a1', vpn.lanOrigin, vpn);
+  assert.equal(missingPath.effects.length, 1);
+  const bad = downloadArtifact(createArtifactBrowser({
+    id: 'artifacts', artifacts: [{ ...rawArtifacts()[0], path: '' }],
+  }), 'a1', vpn.lanOrigin, vpn);
+  assert.ok(bad.browser.error, '缺少产物路径时拒绝下载');
+  assert.equal(bad.effects.length, 0);
+});

@@ -221,3 +221,17 @@ test('注入名与 H5 使用方逐字一致：Biometric / SecureStorage / Downlo
   assert.match(bridge, /window\.AutoloopBiometric\s*=/);
   assert.match(bridge, /window\.AutoloopDownload\s*=/);
 });
+
+test('官方 VPN 产物下载：原生桥支持点对点直连探测回退中转，并按 consoleId 读取分域凭证', () => {
+  const vpn = read('mobile/app/native/java/cool/autoloop/console/vpn/AutoLoopVpnBridge.java');
+  assert.match(vpn, /void\s+downloadArtifact\s*\(\s*PluginCall\s+call\s*\)/);
+  assert.match(vpn, /isPrivateIpv4Literal/);
+  assert.match(vpn, /\/v1\/relay\//);
+  assert.match(vpn, /x-vpn-peer-fp/);
+  assert.match(vpn, /x-device-install-id/);
+  assert.match(vpn, /DIRECTORY_DOWNLOADS/);
+  assert.match(vpn, /AutoLoopSecureStorage\.readTokenForConsole/);
+  const storage = readAuth('AutoLoopSecureStorage.java');
+  assert.match(storage, /readTokenForConsole/);
+  assert.match(storage, /con_\[0-9a-f\]/);
+});

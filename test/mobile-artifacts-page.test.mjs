@@ -231,3 +231,33 @@ test('全局装载进行中切到会话入口：迟到的全局响应不得冲�
   assert.equal(rows.length, 1, '迟到的全局响应不得覆盖会话产物');
   assert.match(rows[0], /session-b\.md/);
 });
+
+test('点对点直连（HTTP 局域网基址）下点下载走原生 VPN 桥，不再弹「需要 HTTPS」', { skip }, async t => {
+  const page = await boot(t, { artifacts: ROW, artifactFile: {}, downloadImpl: 'ok' });
+  await page.evaluate(() => {
+    window.AutoloopConsoleBase = 'http://192.168.50.214:60160';
+    window.__ctx.peerMeta = {
+      consoleId: 'con_0123456789abcdef',
+      peerId: 'peer_6367d304c7280770f729e375',
+      lanOrigin: 'http://192.168.50.214:60160',
+      vpnRoute: 'https://relay.westatement.cn',
+      hostPubKeyFp: 'a'.repeat(64),
+    };
+    window.__vpnDl = [];
+    window.__ctx.hooks.downloadVpn = effect => {
+      window.__vpnDl.push(effect);
+      return Promise.resolve({ started: true });
+    };
+    window.__mod.mount(window.__ctx, { feature: window.__F });
+  });
+  await page.waitForSelector('.artifacts-row');
+  await page.locator('.artifacts-row').click();
+  await page.locator('.artifacts-download').click();
+  await page.waitForSelector('.artifacts-download-feedback[data-phase="success"]');
+  assert.equal(await page.locator('.artifacts-error').count(), 0);
+  const sent = await page.evaluate(() => window.__vpnDl);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].sessionId, 's1');
+  assert.equal(sent[0].path, 'a.md');
+  assert.equal(sent[0].vpn.peerId, 'peer_6367d304c7280770f729e375');
+});
