@@ -21,6 +21,9 @@ const GH_DOCS = 'https://github.com/halfmoon82/multiagent-autoloop/blob/main/doc
 // 否则页面停在上一版本时，「上一版本」归档链接会让写死旧版本的断言继续通过。
 const CURRENT_VERSION = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')).version;
 const CURRENT_VERSION_RE = CURRENT_VERSION.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// Android 客户端可独立发热修版（app-v*），版本号单独取 mobile/app/package.json
+const APP_VERSION = JSON.parse(readFileSync(join(REPO, 'mobile/app/package.json'), 'utf8')).version;
+const APP_VERSION_RE = APP_VERSION.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const SYSTEM_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const hasBundledChromium = (() => {
@@ -156,13 +159,13 @@ for (const page of PAGES) {
       `desktop-v${CURRENT_VERSION}/NoMoTo-${CURRENT_VERSION}-macOS-arm64.dmg`,
       `desktop-v${CURRENT_VERSION}/NoMoTo-${CURRENT_VERSION}-macOS-arm64.dmg.sha256`,
     ]) assert.ok(html.includes(`href="${DL}${asset}"`), `缺下载直链：${asset}`);
-    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${CURRENT_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${CURRENT_VERSION_RE}\\.apk"`));
-    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${CURRENT_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${CURRENT_VERSION_RE}\\.apk\\.sha256"`));
+    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${APP_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${APP_VERSION_RE}\\.apk"`));
+    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${APP_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${APP_VERSION_RE}\\.apk\\.sha256"`));
     assert.equal((html.match(/class="pkg-card"/g) || []).length, 3);
     assert.equal((html.match(/SHA-256[：:]\s*<code[^>]*>[0-9a-f]{64}<\/code>/g) || []).length, 3, '三端都要列出 SHA-256 值');
     assert.match(html, page.prevArchive);
     assert.ok(html.includes(`href="${DL}v2.0.0/multiagent-autoloop-2.0.0.tar.gz"`));
-    for (const tag of [`v${CURRENT_VERSION}`, `app-v${CURRENT_VERSION}`, `desktop-v${CURRENT_VERSION}`]) {
+    for (const tag of [`v${CURRENT_VERSION}`, `app-v${APP_VERSION}`, `desktop-v${CURRENT_VERSION}`]) {
       assert.ok(
         [...html.matchAll(/href="([^"]+)"/g)].some((m) => m[1] === `https://github.com/halfmoon82/multiagent-autoloop/releases/tag/${tag}`),
         `GitHub 备用缺 ${tag}`,
