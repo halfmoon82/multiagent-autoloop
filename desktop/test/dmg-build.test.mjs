@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   cpSync,
@@ -19,6 +20,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveOfficialIcons } from '../src/main.mjs';
 import {
+  DEFAULT_APP_ICON_SOURCE,
   assertFullBleedNoDoubleWhiteIcon,
   assertMonochromeTemplateIcon,
   cropTransparentOuterMargin,
@@ -45,7 +47,9 @@ const ORIGINALS_DIR = path.join(
   REPO_ROOT,
   'docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons',
 );
-const OFFICIAL_APP_ICON = path.join(ORIGINALS_DIR, 'old-o-.png');
+const OFFICIAL_APP_ICON = path.join(REPO_ROOT, 'harmony/AppScope/resources/base/media/app_icon.png');
+const OFFICIAL_APP_ICON_SHA256 = 'f6486ea05ad196b4b84c0d89dec3fd449c46d19c831e3f6ad690bc3beadfa4b2';
+const LEGACY_APP_ICON = path.join(ORIGINALS_DIR, 'old-o-.png');
 const OFFICIAL_TRAY_ICON = path.join(ORIGINALS_DIR, 'old-Tr.png');
 const IS_MAC_ARM64 = process.platform === 'darwin' && process.arch === 'arm64';
 
@@ -170,11 +174,17 @@ function copyCleanDesktopSource(dstDir) {
   cpSync(path.join(DESKTOP_ROOT, 'src'), path.join(dstDir, 'src'), { recursive: true });
 }
 
-test('官方图标自动裁去透明外留白与阴影，生成满幅无白底 .icns 及透明单色菜单栏模板图', { skip: !IS_MAC_ARM64 }, t => {
+test('定稿新 Logo 生成满幅无白底 .icns 及透明单色菜单栏模板图（#1239 默认源切至鸿蒙定稿母版）', { skip: !IS_MAC_ARM64 }, t => {
   const tmp = makeTempDir();
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
 
+  assert.equal(DEFAULT_APP_ICON_SOURCE, OFFICIAL_APP_ICON, 'Mac 默认图标源必须切到鸿蒙入库定稿母版');
   const beforeAppSha = readFileSync(OFFICIAL_APP_ICON);
+  assert.equal(
+    createHash('sha256').update(beforeAppSha).digest('hex'),
+    OFFICIAL_APP_ICON_SHA256,
+    'Mac 图标源必须是定稿闭合 O 环新 Logo',
+  );
   const beforeTraySha = readFileSync(OFFICIAL_TRAY_ICON);
 
   const outDir = path.join(tmp, 'icons');
@@ -185,9 +195,11 @@ test('官方图标自动裁去透明外留白与阴影，生成满幅无白底 .
   assert.ok(existsSync(generated.trayTemplatePath), '必须产出 1x trayTemplate.png');
   assert.ok(existsSync(generated.trayTemplate2xPath), '必须产出 2x trayTemplate@2x.png');
 
-  // 裁切框必须确实去掉了 old-o-.png 外围 ~20px 的透明边与底部阴影
-  assert.ok(generated.cropBox.x >= 18 && generated.cropBox.y >= 18, '应自动裁除透明外留白');
-  assert.ok(generated.cropBox.size >= 148 && generated.cropBox.size <= 156, '裁切后主体保持正方形');
+  // 定稿母版为 1024x1024 满幅正方形（无透明外留白），生成器为 macOS 补圆角透明通道后输出满幅无白底图标
+  assert.deepEqual(generated.cropBox, { x: 0, y: 0, size: 1024 });
+  const generatedPng = decodePngRgba(generated.appIconPngPath);
+  const centerIdx = (256 * generatedPng.width + 256) * 4;
+  assert.ok(generatedPng.rgba[centerIdx + 2] > 200 && generatedPng.rgba[centerIdx] < 120, 'icon.png 中央应为新 Logo 的蓝色 N 笔画');
 
   assertFullBleedNoDoubleWhiteIcon(generated.appIconPngPath, { label: 'icon.png' });
   assertMonochromeTemplateIcon(generated.trayTemplatePath, { label: 'trayTemplate.png' });
@@ -214,11 +226,11 @@ test('图标门禁拦截：未裁边透明外留白、铺白底四角不透明�
   const tmp = makeTempDir();
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
 
-  const rawOfficial = decodePngRgba(OFFICIAL_APP_ICON);
+  const rawOfficial = decodePngRgba(LEGACY_APP_ICON);
 
   // 1) 未裁除透明外留白的原始图直接当满幅图标 -> 必须拦截
   assert.throws(
-    () => assertFullBleedNoDoubleWhiteIcon(OFFICIAL_APP_ICON),
+    () => assertFullBleedNoDoubleWhiteIcon(LEGACY_APP_ICON),
     /未满幅|透明外留白/,
   );
 
@@ -239,7 +251,7 @@ test('图标门禁拦截：未裁边透明外留白、铺白底四角不透明�
   );
 
   // 4) 裁剪后再校验则合法通过
-  const cropped = cropTransparentOuterMargin(OFFICIAL_APP_ICON);
+  const cropped = cropTransparentOuterMargin(LEGACY_APP_ICON);
   assert.doesNotThrow(() => assertFullBleedNoDoubleWhiteIcon(cropped.pngBuffer));
 
   // 5) 把双层白底坏源图喂给 generateMacIcons / buildDmg 必须失败退出，不得静默产出坏包

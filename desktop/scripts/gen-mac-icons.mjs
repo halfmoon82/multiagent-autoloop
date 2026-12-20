@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // 官方 macOS 图标生成器（Spec §2.6）：
-// 1) 从官方 old-o-.png 自动裁去外围透明留白与阴影，保留圆角透明通道生成满幅无白底 .icns 与 icon.png（禁止额外铺白底或双层白框）；
+// 1) 默认从鸿蒙已入库的定稿闭合 O 环新 Logo（harmony/AppScope/resources/base/media/app_icon.png）生成 Mac 图标：
+//    若母版为满幅不透明白底正方形（无透明外留白），按 macOS 圆角比例补透明圆角通道；若自带透明外留白则自动裁边；
+//    统一经满幅无白底/无双层白框守门后生成 .icns 与 icon.png；
 // 2) 从官方 old-Tr.png 生成透明单色菜单栏模板图标 trayTemplate.png (18x18) 与 trayTemplate@2x.png (36x36)。
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -17,7 +19,10 @@ export const OFFICIAL_ORIGINALS_DIR = path.join(
   REPO_ROOT,
   'docs/design/2026-12-03-app-parity-fixes-baseline/assets/original-icons',
 );
-export const DEFAULT_APP_ICON_SOURCE = path.join(OFFICIAL_ORIGINALS_DIR, 'old-o-.png');
+export const DEFAULT_APP_ICON_SOURCE = path.join(
+  REPO_ROOT,
+  'harmony/AppScope/resources/base/media/app_icon.png',
+);
 export const DEFAULT_TRAY_ICON_SOURCE = path.join(OFFICIAL_ORIGINALS_DIR, 'old-Tr.png');
 export const DEFAULT_ICONS_OUT_DIR = path.join(DESKTOP_ROOT, 'build/icons');
 
@@ -248,6 +253,30 @@ export function cropTransparentOuterMargin(input, { alphaThreshold = 200 } = {})
   };
 }
 
+// 鸿蒙定稿母版为 1024x1024 满幅不透明白底正方形；macOS Dock/Finder 图标需透明圆角外框（半径约 22.37%）。
+// 对无透明外留白的满幅源图按圆角裁去四角白底；已带透明圆角的源图原样返回。
+export function applyMacRoundedCorners(input, { radiusRatio = 0.2237 } = {}) {
+  const { width, height, rgba } = decodePngRgba(input);
+  const alphaAt = (x, y) => rgba[(y * width + x) * 4 + 3];
+  if (alphaAt(0, 0) <= 32 && alphaAt(width - 1, 0) <= 32 && alphaAt(0, height - 1) <= 32 && alphaAt(width - 1, height - 1) <= 32) {
+    return input;
+  }
+  const radius = Math.round(Math.min(width, height) * radiusRatio);
+  const out = Buffer.from(rgba);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const dx = x < radius ? radius - x - 0.5 : (x >= width - radius ? x - (width - 1 - radius) + 0.5 : 0);
+      const dy = y < radius ? radius - y - 0.5 : (y >= height - radius ? y - (height - 1 - radius) + 0.5 : 0);
+      if (dx <= 0 || dy <= 0) continue;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      const coverage = Math.max(0, Math.min(1, radius + 0.5 - dist));
+      const idx = (y * width + x) * 4 + 3;
+      out[idx] = Math.round(out[idx] * coverage);
+    }
+  }
+  return encodePngRgba({ width, height, rgba: out });
+}
+
 // 守门校验：必须满幅贴边、四角保持圆角透明（无矩形白底），且不存在「外层白框 + 阴影/边框接缝 + 内层白卡」的双层白底。
 export function assertFullBleedNoDoubleWhiteIcon(input, { label = 'icon' } = {}) {
   const { width, height, rgba } = decodePngRgba(input);
@@ -431,7 +460,8 @@ export function generateMacIcons({
 
   // 1) 裁除透明外留白与外投影，立即执行满幅 + 无双层白底守门校验
   const cropped = cropTransparentOuterMargin(appSourcePath);
-  assertFullBleedNoDoubleWhiteIcon(cropped.pngBuffer, { label: path.basename(appSourcePath) });
+  const macMaster = applyMacRoundedCorners(cropped.pngBuffer);
+  assertFullBleedNoDoubleWhiteIcon(macMaster, { label: path.basename(appSourcePath) });
 
   // 2) 生成透明单色菜单栏模板图标（18x18 1x + 36x36 @2x）并核验
   const decodedTray = decodePngRgba(traySourcePath);
@@ -444,7 +474,7 @@ export function generateMacIcons({
   const workDir = mkdtempSync(path.join(tmpdir(), 'nomoto-iconset-'));
   try {
     const masterPng = path.join(workDir, 'cropped-master.png');
-    writeFileSync(masterPng, cropped.pngBuffer);
+    writeFileSync(masterPng, macMaster);
 
     const iconsetDir = path.join(workDir, 'NoMoTo.iconset');
     mkdirSync(iconsetDir, { recursive: true });
