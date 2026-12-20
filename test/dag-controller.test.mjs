@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { mkNode, setup, fakeRt, fakeWip, fakePublisher, FakeHub } from './dag-fakes.mjs';
@@ -1226,7 +1226,13 @@ test('UI 节点前置单测失败时设计验证标记 not-run，重派提示打
 });
 
 test('控制器调用 buildLedgerInjection 合并 node.contract.files 与顶层 node.files，命中 Open Factory 台账决策', async () => {
-  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  // 只取真实台账里的两条 Open Factory 决策放进临时项目：真实台账持续增长，字节上限会把旧条目挤出注入。
+  const repoLedger = readFileSync(path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'docs', 'fix-ledger.jsonl'), 'utf8');
+  const openFactoryRows = repoLedger.split('\n').filter(line => /"id": ?"decision-open-factory-(no-hub-scope|fusion-plan-confirmed)-20261213"/.test(line));
+  assert.equal(openFactoryRows.length, 2, '真实台账须保留两条 Open Factory 决策');
+  const repoRoot = mkdtempSync(path.join(tmpdir(), 'dag-ledger-project-'));
+  mkdirSync(path.join(repoRoot, 'docs'));
+  writeFileSync(path.join(repoRoot, 'docs', 'fix-ledger.jsonl'), `${openFactoryRows.join('\n')}\n`);
   const topLevelOnlyNode = {
     id: 'top-files-node',
     depends_on: [],
@@ -1250,6 +1256,7 @@ test('控制器调用 buildLedgerInjection 合并 node.contract.files 与顶层 
     assert.match(dispatchedPrompt, /decision-open-factory-fusion-plan-confirmed-20261213/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+    rmSync(repoRoot, { recursive: true, force: true });
   }
 });
 

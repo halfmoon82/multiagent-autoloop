@@ -4,8 +4,10 @@
 import { loadConsoleConfig } from './config.mjs';
 import { hubRequest, postSchedulingEvent, readSchedulingEvent } from './hub.mjs';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
+import { createHubCardReaders } from './hub-usage-db.mjs';
 
 export const HUB_SCHEDULING_AGENT_LABEL = 'Hub 事项';
 
@@ -164,6 +166,129 @@ export function hubStateCompletionText(state) {
 }
 
 // 默认 Hub 客户端：所有 HTTP 都经 hub.mjs 的固定路径允许列表，不暴露任意 URL 代理。
+// 会话主路径只读本地 hub.db：最近 100 轮 + 全部在途轮次（附事件 subject）、开放卡片与规则行。
+// 单次 <2ms，替代 5–60 秒的 /v1/state 全量读取；单条事件对账仍由 readStatus 走 /v1/events/<id>。
+const LOCAL_RECENT_RUNS = 100;
+const localDbs = new Map();
+const unreadableDb = (file, cause) => Object.assign(
+  new Error(`本地中台库不可读（${file}）：${cause?.message || cause}`),
+  { code: 'USAGE_DB_UNREADABLE' },
+);
+
+function openLocalHubDb(root) {
+  if (!root) return null;
+  const cached = localDbs.get(root);
+  if (cached) return cached;
+  const file = path.join(root, 'hub.db');
+  if (!existsSync(file)) return null; // 库尚未生成：不缓存缺失状态，下次自动接入
+  let db;
+  try {
+    db = new DatabaseSync(file, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 2000');
+  } catch (error) {
+    try { db?.close(); } catch { /* 未成功打开 */ }
+    throw unreadableDb(file, error);
+  }
+  const entry = { db, cardReaders: createHubCardReaders(root) };
+  localDbs.set(root, entry);
+  return entry;
+}
+
+const toLocalRun = row => ({
+  id: Number(row.id),
+  rule: row.rule || '',
+  agent: row.agent || '',
+  state: row.state || '',
+  attempts: Number(row.attempts) || 1,
+  createdAt: row.created_at || null,
+  claimedAt: row.claimed_at || null,
+  finishedAt: row.finished_at || null,
+  notBefore: row.not_before || null,
+  summary: row.summary || '',
+  error: row.error || '',
+  link: row.link || '',
+  session: row.session || null,
+  usage: (() => {
+    if (typeof row.usage !== 'string' || !row.usage) return row.usage || null;
+    try { return JSON.parse(row.usage); } catch { return null; }
+  })(),
+  events: [],
+});
+
+function attachRunEvents(db, runs) {
+  if (!runs.length) return runs;
+  const byRun = new Map();
+  try {
+    const ids = runs.map(run => run.id);
+    const ph = ids.map(() => '?').join(',');
+    const links = db.prepare(`SELECT json_extract(data,'$.run_id') AS run_id, json_extract(data,'$.event_id') AS event_id
+      FROM projections WHERE collection = 'run_events' AND json_extract(data,'$.run_id') IN (${ph})`).all(...ids);
+    const eventIds = [...new Set(links.map(link => Number(link.event_id)).filter(Boolean))];
+    if (eventIds.length) {
+      const events = db.prepare(`SELECT json_extract(data,'$.id') AS id, json_extract(data,'$.subject') AS subject
+        FROM projections WHERE collection = 'events' AND json_extract(data,'$.id') IN (${eventIds.map(() => '?').join(',')})`).all(...eventIds);
+      const byEvent = new Map(events.map(ev => [Number(ev.id), { id: Number(ev.id), subject: ev.subject || '' }]));
+      for (const link of links) {
+        const ev = byEvent.get(Number(link.event_id));
+        if (!ev) continue;
+        const list = byRun.get(Number(link.run_id)) || [];
+        list.push(ev);
+        byRun.set(Number(link.run_id), list);
+      }
+    }
+  } catch { /* 事件关联失败不影响轮次状态本身 */ }
+  for (const run of runs) run.events = byRun.get(run.id) || [];
+  return runs;
+}
+
+// 供 /api/delegated-cards 旧式收口按 lane 定向读取退回轮次；库不可读显式抛错。
+export async function readLocalRunsByLanes(config, lanes) {
+  const subjects = [...new Set((Array.isArray(lanes) ? lanes : []).filter(Boolean))];
+  if (!subjects.length) return [];
+  const entry = openLocalHubDb(config?.root);
+  if (!entry) return [];
+  const ph = subjects.map(() => '?').join(',');
+  const rows = entry.db.prepare(`SELECT data FROM projections WHERE collection = 'runs'
+    AND json_extract(data,'$.lane') IN (${ph}) ORDER BY json_extract(data,'$.id') DESC LIMIT 200`).all(...subjects);
+  return attachRunEvents(entry.db, rows.map(row => toLocalRun(JSON.parse(row.data))));
+}
+
+function localRuleLines(root, db) {
+  let rules = [];
+  try { rules = JSON.parse(readFileSync(path.join(root, 'rules.json'), 'utf8'))?.rules || []; } catch { /* 无规则文件则空表 */ }
+  const pausedByName = new Map();
+  try {
+    for (const row of db.prepare("SELECT data FROM projections WHERE collection = 'pauses'").all()) {
+      const item = JSON.parse(row.data);
+      if (item?.name && (!item.until || Date.parse(item.until) > Date.now())) pausedByName.set(item.name, { reason: item.reason || '' });
+    }
+  } catch { /* 暂停表缺失不阻断会话资料 */ }
+  return rules.filter(rule => rule?.name).map(rule => ({
+    name: rule.name,
+    types: Array.isArray(rule.when?.types) ? rule.when.types : [],
+    every: rule.every || null,
+    agent: rule.agent || null,
+    paused: pausedByName.get(rule.name) || null,
+  }));
+}
+
+async function readLocalSchedulingState(config) {
+  const entry = openLocalHubDb(config?.root);
+  if (!entry) return null;
+  const active = entry.db.prepare(`SELECT data FROM projections WHERE collection = 'runs'
+    AND json_extract(data,'$.state') IN ('queued','claimed','running','active','in_progress','unknown')`).all();
+  const recent = entry.db.prepare(`SELECT data FROM projections WHERE collection = 'runs'
+    ORDER BY json_extract(data,'$.id') DESC LIMIT ${LOCAL_RECENT_RUNS}`).all();
+  const byId = new Map();
+  for (const row of [...active, ...recent]) {
+    const run = toLocalRun(JSON.parse(row.data));
+    if (Number.isInteger(run.id) && !byId.has(run.id)) byId.set(run.id, run);
+  }
+  const runs = attachRunEvents(entry.db, [...byId.values()].sort((a, b) => a.id - b.id));
+  const cards = await entry.cardReaders.readCards();
+  return { runs, cards, lines: localRuleLines(config.root, entry.db) };
+}
+
 const defaultHubClient = {
   async postEvent(config, event) { return postSchedulingEvent(config, event); },
   async readEvent(config, eventId) { return readSchedulingEvent(config, eventId); },
@@ -279,7 +404,12 @@ export class HubSchedulingSessionAdapter {
   async readState() {
     const client = this.hubClient?.readState;
     if (typeof client !== 'function') throw new HubSchedulingError('Hub 状态读取不可用', { status: 503 });
-    try { return await client(this.#config()); }
+    try {
+      const config = this.#config();
+      const local = await readLocalSchedulingState(config);
+      if (local) return local;
+      return await client(config);
+    }
     catch (error) {
       if (error instanceof HubSchedulingError) throw error;
       throw new HubSchedulingError(`读取 Hub 状态失败：${safeMessage(error)}`, { status: error?.status >= 400 && error.status < 600 ? error.status : 502 });

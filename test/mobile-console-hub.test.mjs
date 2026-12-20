@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { chromium } from '@playwright/test';
 import {
   MobileShellError, createConsoleRegistry, createKeyedSecureStorage, consoleTokenKey, bootScreen,
@@ -247,6 +248,9 @@ async function closedLocalOrigin() {
 
 async function makeConsole(label) {
   const root = mkdtempSync(path.join(tmpdir(), `console-hub-${label}-`));
+  const db = new DatabaseSync(path.join(root, 'hub.db'));
+  db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+  db.close();
   const hub = await fakeHub((req, res) => {
     if (req.url === '/v1/state') return json(res, { runs: [], cards: [], lines: [], spending: {} });
     return json(res, { ok: true });
@@ -257,10 +261,34 @@ async function makeConsole(label) {
   const server = createConsoleServer({ hubUrl: hub.url, ownerKey: `secret-${label}`, host: '127.0.0.1', root, rulesFile, deviceAuth, projectRoots: [root] });
   const url = await listen(server);
   return {
-    url, deviceAuth,
+    url, deviceAuth, hub,
     async dispose() { await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); },
   };
 }
+
+test('冷启动实时回退：错开的网页与移动端状态读取共用一次限时直读，不叠加 /v1/state', { timeout: 8000 }, async t => {
+  const run = { id: 12, state: 'claimed', rule: 'live' };
+  const card = { id: 8, lane: 'scheduling:local-s', state: 'open' };
+  const hub = await fakeHub((_req, res) => json(res, { seq: 12, runs: [run], cards: [card] }));
+  const finish = Promise.withResolvers();
+  const deviceAuth = createDeviceStore();
+  const { deviceToken } = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'staggered state', platform: 'macOS' });
+  const server = createConsoleServer({
+    hubUrl: hub.url, ownerKey: 'server-secret', host: '127.0.0.1', hubSnapshot: false, deviceAuth,
+    usageProjector: { project: async () => finish.promise },
+  }, { list: () => [{ id: 'local-s', project: '/workspace/acme-project' }] });
+  const url = await listen(server);
+  t.after(async () => { finish.resolve({ frontRuns: [run], todayRuns: [] }); await close(server); await close(hub.server); });
+  const first = fetch(`${url}/api/state`, { signal: AbortSignal.timeout(5000) });
+  // 错开 50ms：首个请求完成 1.8s 限时直读后，第二个请求才越过 2s 投影预算。
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const second = fetch(`${url}/api/mobile/api/state`, { headers: { 'x-device-token': deviceToken }, signal: AbortSignal.timeout(5000) });
+  for (const response of await Promise.all([first, second])) {
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).seq, 12);
+  }
+  assert.equal(hub.requests.length, 2, '全量读取与限时直读各一次，不因两个入口计时错开重复打中台');
+});
 
 test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离、设置页移除、不可达地址不入列表', { skip: browserSkip }, async t => {
   const a = await makeConsole('a');
@@ -392,6 +420,10 @@ test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离�
   const text = await page.locator('body').innerText();
   assert.ok(!text.includes(tokenA) && !text.includes(qrB.token), '页面不得出现设备凭证或一次性码');
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, '无横向溢出');
+  for (const [label, item] of [['A', a], ['B', b]]) {
+    const stateReads = item.hub.requests.filter(req => req.url.startsWith('/v1/state')).length;
+    assert.ok(stateReads <= 3 && !item.hub.requests.some(req => req.url.includes('?before=')), `${label} 切换/解锁只读本地 hub.db，/v1/state 不得随前端轮询叠加，实际 ${stateReads}`);
+  }
   assert.deepEqual(errors, []);
 });
 

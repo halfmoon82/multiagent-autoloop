@@ -1,4 +1,5 @@
 import test from 'node:test';
+
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -21,6 +22,7 @@ import { buildOverview } from '../mobile/src/core/pages.mjs';
 import { archiveUsageLabel } from '../mobile/src/core/contract.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
+process.env.HUB_SNAPSHOT_ENABLED = '0'; // 本文件验证 30s 快照上线前的实时读取路径；快照路径见 test/hub-snapshot.test.mjs
 // 本地中台库读取器的测试替身：与 createUsageRunsReader 同形（按编号水位 + byIds 回读），可按需模拟库不可读。
 function localUsageRuns(hubStore, isDown = () => false) {
   const guard = () => { if (isDown()) throw Object.assign(new Error('本地中台库不可读'), { code: 'USAGE_DB_UNREADABLE' }); };

@@ -13,6 +13,8 @@ import { createDeviceStore } from '../src/device-auth.mjs';
 import { createDeviceView } from '../desktop/src/device-view.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
+process.env.HUB_SNAPSHOT_ENABLED = '0'; // 本文件验证前端刷新按钮交互（手动刷新立即直读中台）；快照路径见 test/hub-snapshot.test.mjs
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const makeTmp = prefix => mkdtempSync(path.join(tmpdir(), prefix));

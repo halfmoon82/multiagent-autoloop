@@ -1243,3 +1243,33 @@ test('审阅僵死判定（#823）：接单超 20 分钟但仍有输出增长不
   rmSync(deadRoot, { recursive: true, force: true });
   rmSync(rig.root, { recursive: true, force: true });
 });
+
+test('CLI 有新鲜磁盘快照时从快照读 runs/cards，不直读 /v1/state', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-snap-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ rules: RULES }));
+  mkdirSync(path.join(root, 'state'), { recursive: true });
+  writeFileSync(path.join(root, 'state', 'hub-snapshot.json'), JSON.stringify({
+    state: { runs: [], cards: [] },
+    fetchedAt: Date.now(),
+    generation: 1,
+  }), { mode: 0o600 });
+  let stateHits = 0;
+  const hub = http.createServer((req, res) => {
+    if (req.url === '/v1/state') stateHits += 1;
+    res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+    res.end(JSON.stringify({ runs: [], cards: [] }));
+  });
+  await new Promise(resolve => hub.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => hub.close(resolve)));
+  const url = `http://127.0.0.1:${hub.address().port}`;
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ url, owner: 'test', source: { name: 'local', key: 'test' } }));
+
+  const { stdout } = await execFileAsync(process.execPath, ['scripts/pr-review-sweep.mjs', '--console', url, '--json'], {
+    env: { ...process.env, AGENT_AUTOLOOP_HOME: root },
+    timeout: 15000,
+  });
+  const out = JSON.parse(stdout);
+  assert.equal(out.errors.length, 0);
+  assert.equal(stateHits, 0, '磁盘快照新鲜时 CLI 不直读 /v1/state');
+});

@@ -23,7 +23,7 @@ import {
 import { createDesignConfirmService, DesignConfirmError, isSpokenConfirm } from './design-confirm.mjs';
 import { ConsoleWorkerRequests } from './console-acp-worker.mjs';
 import { DEFAULT_MAX_SESSIONS, MIN_SESSIONS, MAX_SESSIONS_UPPER_BOUND, maxSessionsIssue, saveMaxSessions, ConfigWriteError, sessionLimitPayload, parseMaxSessionsValue, readSessionCloseoutSetting, saveSessionCloseoutSetting } from './config.mjs';
-import { HubSchedulingSessionAdapter } from './hub-scheduling-session.mjs';
+import { HubSchedulingSessionAdapter, readLocalRunsByLanes } from './hub-scheduling-session.mjs';
 import {
   ApprovedProjectsError,
   collectProjectActivityMap,
@@ -51,18 +51,20 @@ import { listArchiveArtifacts, readArchiveArtifact, resolveArchiveDownload } fro
 import { listSessionArtifacts, readableArtifactError } from './artifacts.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
-import { dedupeDagNodeRuns, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
+import { computeTodayOverview, dedupeDagNodeRuns, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
+import { createHubSnapshot } from './hub-snapshot.mjs';
+import { createHubCardReaders, createUsageRunsReader } from './hub-usage-db.mjs';
 import { createUsageProjector } from './usage-projection-worker.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
 import { createDagService, createDagBounded, DagServiceError, withHubUsage, collectHubRuns, slimDagRing } from './dag-service.mjs';
-import { createProjectionCache, sendCachedJson } from './hub-state-cache.mjs';
+import { createProjectionCache, sendCachedJson, serializeJsonPayload } from './hub-state-cache.mjs';
 import { isTerminal } from './dag-run.mjs';
 import { attachActualModels, resolveRunModel } from './run-model.mjs';
 import { addBilling } from '../mobile/src/core/billing.mjs';
 import { attachOfficialCostToRuns, projectDagNodeRuns } from './official-cost.mjs';
 import { buildDagRing } from './dag-model.mjs';
 import { createDagEnrichCache, createDagHubRunCache, dagEnrichCacheKey, DAG_ENRICH_CACHE_MS } from './dag-enrich-cache.mjs';
-import { CardDelegateError, CONTROL_PLANE_PROJECT_LABEL, MAX_DELEGATE_RETRIES, buildDelegateRetryEvent, createCardDelegateStore, delegateOpenCard, readCardProjectionFromHubDb, resolveDelegateProject, resolveProjectFromRunCwd, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
+import { CardDelegateError, CONTROL_PLANE_PROJECT_LABEL, MAX_DELEGATE_RETRIES, buildDelegateRetryEvent, createCardDelegateStore, delegateOpenCard, delegateSubject, readCardProjectionFromHubDb, resolveDelegateProject, resolveProjectFromRunCwd, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
 import { detectConsoleOrRuntimeDir } from './dag-wiring.mjs';
 import { getCardRouting, CardFilterError, shouldHideCardFromHumanTodo, decorateFallbackHumanCard } from './card-routing.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
@@ -74,6 +76,7 @@ import { checkDualSourceUpdate, checkHarmonyAppUpdate, checkMobileAppUpdate, rea
 import { checkHubUpdate } from './hub-update-check.mjs';
 import {
   handleMobileWrite,
+  readCardForWrite,
   redeemPreviewTicket,
   retryRegisteredProjectWiring,
   sendPreviewHtml,
@@ -502,6 +505,18 @@ const hubStatePage = (config, before) => hubRequest(
   Number.isFinite(config.dagHubPageCacheMs) ? { cacheMs: config.dagHubPageCacheMs } : {},
 );
 
+// 本地中台库存在时按轮次号索引点查（readRunsByIds），不再翻 ?before= 历史页；库未生成时回退旧分页。
+const localRunReaders = new Map();
+function localRunsReader(config) {
+  if (typeof config.usageRuns?.readRunsByIds === 'function' || typeof config.usageRuns?.byIds === 'function') return config.usageRuns;
+  if (!config.root) return null;
+  const key = path.resolve(config.root);
+  if (!existsSync(path.join(key, 'hub.db'))) return null;
+  if (!localRunReaders.has(key)) localRunReaders.set(key, createUsageRunsReader(key));
+  return localRunReaders.get(key);
+}
+const readRunsByIds = (reader, ids) => (reader.readRunsByIds || reader.byIds).call(reader, ids);
+
 // 节点轮次只存 Hub 轮次号；已终态轮次的 Agent/用量是终值，按轮次号复用长 TTL 缓存，
 // 刷新时只重取在途节点轮次（通常 1 页），不再为历史轮次把 12 页翻满。
 // 同一 Hub run 可被多个节点轮次共享（线上 24038/24061/24098/24100 等）：必须所有引用它的
@@ -524,13 +539,26 @@ async function hubRunsForDetail(config, detail) {
   }
   let paginationFailed = false;
   if (missing.length) {
-    const fetched = await collectHubRuns(async before => {
-      try { return await hubStatePage(config, before); }
-      catch (error) { paginationFailed = true; throw error; }
-    }, missing, { maxPages: Math.max(12, missing.length + 1) });
-    for (const run of fetched) {
-      const id = Number(run?.id);
-      if (terminalById.has(id)) byId.set(id, run);
+    const reader = localRunsReader(config);
+    if (reader) {
+      try {
+        for (const run of await readRunsByIds(reader, missing)) {
+          const id = Number(run?.id);
+          if (terminalById.has(id)) byId.set(id, run);
+        }
+      } catch (error) {
+        paginationFailed = true;
+        console.error(`[dag] 本地中台库按轮次号回读失败：${error.message}`);
+      }
+    } else {
+      const fetched = await collectHubRuns(async before => {
+        try { return await hubStatePage(config, before); }
+        catch (error) { paginationFailed = true; throw error; }
+      }, missing, { maxPages: Math.max(12, missing.length + 1) });
+      for (const run of fetched) {
+        const id = Number(run?.id);
+        if (terminalById.has(id)) byId.set(id, run);
+      }
     }
   }
   const incomplete = paginationFailed && missing.some(id => !byId.has(id));
@@ -1585,7 +1613,51 @@ async function serveArchiveRead(config, req, res, url, basePath) {
 }
 
 async function handleApi(config, req, res, url) {
+  if (req.method === 'GET' && url.pathname === '/api/hub-snapshot/meta') {
+    if (!config.hubSnapshot) {
+      return jsonResponse(res, 200, { enabled: false, fetchedAt: null, ageMs: null, lastError: null, stateReads10m: 0, source: 'disabled' });
+    }
+    void config.hubSnapshot.start();
+    return jsonResponse(res, 200, { enabled: true, ...config.hubSnapshot.meta() });
+  }
   if (req.method === 'GET' && url.pathname === '/api/state') {
+    if (config.hubSnapshot && process.env.HUB_STATE_CACHE_MS !== '0') {
+      // 快照就绪前给每轮预计算最多 2s；超时或已有旧快照直接返回，不再发 1.8s 绕缓存直读。
+      let snapshotTimer;
+      try {
+        await Promise.race([
+          config.hubSnapshot.start(),
+          new Promise(resolve => { snapshotTimer = setTimeout(resolve, STATE_PROJECTION_WAIT_MS, null); }),
+        ]);
+      } finally { clearTimeout(snapshotTimer); }
+      const snap = await config.hubSnapshot.readSnapshot();
+      if (!snap.state) throw new Error(snap.error || '中台状态快照尚未就绪');
+      const precomputed = config.hubSnapshotPrecomputed?.();
+      let value = precomputed && precomputed.seq === snap.state.seq && precomputed.fetchedAt === snap.fetchedAt
+        ? { ...precomputed.value }
+        : { ...snap.state, spending: summarizeTodaySpending(snap.state, [], { incomplete: true }) };
+      let localCardsFailed = false;
+      if (config.hubCardReaders) {
+        try {
+          const [openCards, recentCards] = await Promise.all([config.hubCardReaders.readCards(), config.hubCardReaders.readRecentCards(20)]);
+          const cards = await enrichStateCards(config, openCards);
+          value = { ...value, cards, recentCards };
+        } catch (error) {
+          localCardsFailed = true;
+          console.error(`[hub-snapshot] 本地卡片读取失败，退回快照卡片：${error.message}`);
+          if (Array.isArray(value.cards)) value = { ...value, cards: await enrichStateCards(config, value.cards) };
+        }
+      } else if (Array.isArray(value.cards)) {
+        value = { ...value, cards: await enrichStateCards(config, value.cards) };
+      }
+      // 全局 stale 头会让前端冻结整份快照；仅在中台快照本身过期时下发，本地卡片降级单独标 cardsStale。
+      if (localCardsFailed) value = { ...value, cardsStale: true };
+      const payload = config.pollProjectionCache.set('state', serializeJsonPayload(value));
+      return sendCachedJson(req, res, payload, {
+        ...securityHeaders(),
+        ...(snap.stale ? { 'x-nomoto-state-stale': '1' } : {}),
+      });
+    }
     const cache = config.pollProjectionCache;
     const refresh = cache.getOrCompute('state', async () => {
       const noModelAgents = cachedNoModelAgents(config);
@@ -1618,7 +1690,7 @@ async function handleApi(config, req, res, url) {
     // Read after the budget because intervening writes invalidate the cached snapshot.
     const previous = recentConsoleState(cache);
     if (previous) return sendCachedJson(req, res, previous, { ...securityHeaders(), 'x-nomoto-state-stale': '1' });
-    const live = cache.getOrCompute('state:live', async () => {
+    const live = cache.getOrCompute('state:live', { signature: null, ttlMs: STATE_PROJECTION_WAIT_MS }, async () => {
       const state = await hubRequest(config, '/v1/state', { timeout: LIVE_HUB_STATE_TIMEOUT_MS });
       if (!Array.isArray(state?.runs) || !Array.isArray(state?.cards)) return { value: null, signature: null };
       const cards = await enrichStateCards(config, state.cards);
@@ -1916,7 +1988,14 @@ async function handleApi(config, req, res, url) {
         return { retry: { result } };
       };
       try { await settleDelegationsByEvents(config.cardDelegateStore, eventId => readSchedulingEvent(config, eventId), () => new Date(), { onCancelled }); } catch { /* Hub 不可用：保留列表现状 */ }
-      try { settleDelegations(config.cardDelegateStore, await hubRequest(config, '/v1/state')); } catch { /* Hub 不可用：保留列表现状 */ }
+      try {
+        if (localRunsReader(config)) {
+          const lanes = (config.cardDelegateStore.listPending?.() || []).map(record => delegateSubject(record.originId));
+          settleDelegations(config.cardDelegateStore, { runs: await readLocalRunsByLanes(config, lanes) });
+        } else {
+          settleDelegations(config.cardDelegateStore, await hubRequest(config, '/v1/state'));
+        }
+      } catch (error) { console.error(`[delegated-cards] 退回收口轮次读取失败：${error.message}`); }
     }
     const list = config.cardDelegateStore?.listPending?.() || [];
     // failed 浮出一周：给主人看到「退回未跑成」的原因；超期自动不再展示（台账记录仍保留）。
@@ -2527,9 +2606,11 @@ async function handleApi(config, req, res, url) {
     let card = null; let stateFailed = false;
     if (canWake) {
       try {
-        const state = await hubRequest(config, '/v1/state');
-        card = (state?.cards || []).find(item => Number(item?.id) === id) || null;
-      } catch { stateFailed = true; }
+        card = await readCardForWrite(config, id);
+      } catch (error) {
+        stateFailed = true;
+        if (error?.code === 'USAGE_DB_UNREADABLE') console.error(`[cards] 本地库读取失败：${error.message}`);
+      }
     }
     if (action === 'answer' && card && card.state !== 'open') {
       const routingFeedback = recordCardFeedback(config, id, 'direct-answer');
@@ -2585,8 +2666,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/cards\/([^/]+)\/delegate$/))) {
     const id = idOf(match[1]);
-    const state = await hubRequest(config, '/v1/state');
-    const card = (state?.cards || []).find(item => Number(item?.id) === id);
+    const card = await readCardForWrite(config, id);
     if (!card) throw new RequestError(404, '卡片不存在或已结案');
     const consoleDir = path.resolve(MODULE_DIR, '..');
     const delegated = await delegateOpenCard({
@@ -2965,11 +3045,28 @@ export function createConsoleServer(config, schedulingSessions) {
   const dagEnrichCache = config.dagEnrichCache || createDagEnrichCache({ ttlMs: config.dagEnrichCacheMs ?? DAG_ENRICH_CACHE_MS, now: config.dagEnrichNow });
   const dagHubRunCache = config.dagHubRunCache || createDagHubRunCache({ now: config.dagEnrichNow });
   const pollProjectionCache = config.pollProjectionCache || createProjectionCache({ maxEntries: config.pollCacheMaxEntries ?? 128, now: config.dagEnrichNow });
+  const hubSnapshotEnabled = config.hubSnapshot !== false && process.env.HUB_SNAPSHOT_ENABLED !== '0';
+  const hubSnapshot = !hubSnapshotEnabled ? null : (config.hubSnapshot || createHubSnapshot({ config, intervalMs: config.hubSnapshotIntervalMs }));
+  const hubCardReaders = config.hubCardReaders || (config.root ? createHubCardReaders(config.root, { rulesFile: config.rulesFile }) : null);
+  let hubSnapshotPrecomputed = null;
+  hubSnapshot?.onTick(async view => {
+    if (!view?.state) return;
+    const overview = await computeTodayOverview({ config, state: view.state, noModelAgents: cachedNoModelAgents(config) });
+    hubSnapshotPrecomputed = {
+      seq: view.state.seq,
+      fetchedAt: view.fetchedAt,
+      value: {
+        ...view.state,
+        ...(overview.spending ? { spending: overview.spending } : {}),
+        runs: overview.frontRuns,
+      },
+    };
+  });
   const configRef = { current: null };
   wrapSpokenSourceAudit(schedulingSessions, configRef);
   const usageProjector = config.usageProjector || (config.root ? createUsageProjector(config.root) : null);
   const archiveUsageProjector = config.archiveUsageProjector || (config.root ? createUsageProjector(config.root) : null);
-  const baseConfig = { ...config, sessionPlugins, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache, usageProjector, archiveUsageProjector };
+  const baseConfig = { ...config, sessionPlugins, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache, usageProjector, archiveUsageProjector, hubSnapshot, hubCardReaders, hubSnapshotPrecomputed: () => hubSnapshotPrecomputed };
   const cardRouting = config.cardRouting === false ? null : (config.cardRouting || getCardRouting(baseConfig));
   const vpnController = createConsoleVpnController(configRef);
   config = { ...baseConfig, cardRouting, _vpnController: vpnController };
@@ -3083,6 +3180,7 @@ export function createConsoleServer(config, schedulingSessions) {
     return rawServerClose(callback);
   };
   server.on('close', () => {
+    hubSnapshot?.stop();
     vpnController.dispose();
     schedulingSessions.dispose?.();
     sessionPlugins?.dispose?.();

@@ -1,8 +1,11 @@
 import test from 'node:test';
+
 import assert from 'node:assert/strict';
 import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
+
+process.env.HUB_SNAPSHOT_ENABLED = '0'; // 本文件验证 30s 快照上线前的实时读取路径；快照路径见 test/hub-snapshot.test.mjs
 
 const configFor = url => ({ hubUrl: url, ownerKey: 'server-secret', host: '127.0.0.1' });
 

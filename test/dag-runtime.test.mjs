@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { createController } from '../src/dag-controller.mjs';
-import { createBlockedEvidence, createHubAdapter, createDagRuntime, dagEventType, defaultRunTests, mergeHubCards, startDagControllers, MIN_POLL_MS, authorizationSessionId, isSchedulingSessionLive } from '../src/dag-runtime.mjs';
+import { createBlockedEvidence, createDagCardChannel, createHubAdapter, createDagRuntime, dagEventType, defaultRunTests, deliverDagFinalReport, mergeHubCards, startDagControllers, MIN_POLL_MS, authorizationSessionId, isSchedulingSessionLive } from '../src/dag-runtime.mjs';
 import { designContractDigest } from '../src/design-baseline.mjs';
 import { ensureMirror } from '../src/dag-mirror.mjs';
 import { buildRules } from '../src/platform-models.mjs';
@@ -145,10 +145,11 @@ test('hub 适配器按中台授权规则选密钥：事件读写用 source，can
     assert.equal(cancelPost.auth, undefined, 'run cancel 必须走 owner 默认，不能带 source（否则中台回「要本人自己的密钥」401）');
   }
   {
-    const { calls, request } = recorder({ 'GET /v1/state': {} });
+    const { calls, request } = recorder({ 'GET /healthz': { ok: true } });
     await createBlockedEvidence({ config: {}, request })({ run: {} });
-    const state = calls.find(c => c.p === '/v1/state' && c.method === 'GET');
-    assert.equal(state.auth, undefined, 'state 读取保持 owner 默认');
+    const health = calls.find(c => c.p === '/healthz' && c.method === 'GET');
+    assert.ok(health, '未派发探活改用免鉴权 /healthz，不再读 /v1/state');
+    assert.equal(calls.some(c => c.p.startsWith('/v1/state')), false);
   }
 });
 
@@ -177,9 +178,9 @@ test('blocked 证据（2026-11-22 回执韧性）：已派发以 Hub run 活性�
   await createBlockedEvidence({ request, config: {} })({ run: { hub: { hubRunId: 7 } } });
   assert.equal(calls.find(c => c.p === '/v1/events/7').auth, 'source');
   // 从未派发：保持原口径（Hub 可达即复活；Hub 不可达抛错由控制器记 lastError）
-  const ok = createBlockedEvidence({ request: recorder({ 'GET /v1/state': {} }).request, config: {} });
+  const ok = createBlockedEvidence({ request: recorder({ 'GET /healthz': { ok: true } }).request, config: {} });
   assert.equal((await ok({ run: {} })).blocked, false);
-  const down = createBlockedEvidence({ request: recorder({ 'GET /v1/state': new Error('down') }).request, config: {} });
+  const down = createBlockedEvidence({ request: recorder({ 'GET /healthz': new Error('down') }).request, config: {} });
   await assert.rejects(() => down({ run: {} }));
 });
 
@@ -727,4 +728,126 @@ test('decision card answers reach the controller: open and answered cards are me
   assert.equal(merged[1].state, 'done', '已答复的卡必须能读到，否则 owner-decision 永远醒不来');
   assert.deepEqual(mergeHubCards(null), []);
   assert.deepEqual(mergeHubCards({}), []);
+});
+
+test('createBlockedEvidence 未派发探活走真实 /healthz（不带密钥），Hub 故障抛错维持阻塞', async t => {
+  const http = await import('node:http');
+  const paths = [];
+  const server = http.createServer((req, res) => {
+    paths.push([req.url, req.headers.authorization || null]);
+    if (req.url === '/healthz') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, commit: 'test' }));
+      return;
+    }
+    res.writeHead(500).end('{}');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const config = { hubUrl: `http://127.0.0.1:${server.address().port}`, ownerKey: 'secret-owner' };
+  const verdict = await createBlockedEvidence({ config })({ run: {} });
+  assert.equal(verdict.blocked, false);
+  assert.deepEqual(paths, [['/healthz', null]], '只请求免鉴权 /healthz，不携带 owner 密钥，也不读 /v1/state');
+
+  server.removeAllListeners('request');
+  server.on('request', (_req, res) => res.writeHead(503).end('{}'));
+  await assert.rejects(() => createBlockedEvidence({ config })({ run: {} }), /healthz|中台|503/);
+});
+
+test('createDagRuntime 卡片通道读内存快照与本地库（合并 cards + recentCards），不直读 /v1/state', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-cards-snap-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ agents: {}, sources: {}, rules: [] }));
+  const db = new DatabaseSync(path.join(root, 'hub.db'));
+  db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+  db.prepare('INSERT INTO projections(collection,key,data) VALUES(?,?,?)').run('cards', '12', JSON.stringify({ id: 12, state: 'done', answer: '已答复', lane: 'dag-n1' }));
+  db.close();
+  const { calls, request } = recorder();
+  const config = {
+    root,
+    rulesFile: path.join(root, 'rules.json'),
+    hubUrl: 'http://127.0.0.1:9',
+    ownerKey: 'k',
+    hubSnapshot: { readSnapshot: async () => ({ state: { cards: [{ id: 11, state: 'open', title: '等确认' }], recentCards: [{ id: 11, state: 'done' }] } }) },
+  };
+  const cards = createDagCardChannel({ config, request });
+  const list = await cards.list();
+  assert.deepEqual(list.map(c => c.id).sort(), [11, 12], '快照 open 卡、recentCards 与本地库已答复卡按 id 合并去重');
+  assert.equal(list.find(c => c.id === 11).state, 'open', '同 id 以 open 卡为准');
+  assert.equal(calls.some(c => c.p.startsWith('/v1/state')), false, '卡片读取不直读 /v1/state');
+});
+
+test('DAG 终态报告历史轮次改读本地 hub.db readRunsByIds，不再翻 /v1/state 历史页', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-final-snap-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = mkdtempSync(path.join(tmpdir(), 'dag-final-proj-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({
+    agents: { claude: { name: 'Claude', use: 'claude', model: 'claude-opus-5-5' } },
+    rules: [{ name: '开发', to: 'claude', cwd: project }],
+  }));
+  const db = new DatabaseSync(path.join(root, 'hub.db'));
+  db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+  db.prepare('INSERT INTO projections(collection,key,data) VALUES(?,?,?)').run('runs', '931', JSON.stringify({
+    id: 931, rule: '开发', agent: 'claude', state: 'done', attempts: 1,
+    created_at: '2026-12-11T05:00:00Z', finished_at: '2026-12-11T05:30:00Z',
+    usage: JSON.stringify({ input: 2000, output: 500, cost: 0.8 }),
+  }));
+  db.close();
+
+  const store = createRunStore({ directory: path.join(root, 'dag-runs') });
+  const rootRun = store.createRun({ project, planId: 'p1', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('n1')] });
+  const child = store.createNodeRun(rootRun.runId, { nodeId: 'n1', role: 'dev' });
+  store.claim(child.runId, { slot: 1 });
+  store.updateRun(child.runId, { hub: { hubRunId: 1, hubRun: 931 } });
+  store.advance(child.runId, { advanceId: `${child.runId}:n1:dev:1:1`, runId: child.runId, nodeId: 'n1', role: 'dev', generation: 1, attempt: 1, outcome: 'done', detail: { prUrl: 'https://github.com/halfmoon82/multiagent-autoloop/pull/1', commit: 'abc', tests: 'ok' } });
+  store.finishRoot(rootRun.runId, 'done');
+
+  const { calls, request } = recorder();
+  const result = await deliverDagFinalReport({ rootRun: store.getRun(rootRun.runId), store, config: { root, rulesFile: path.join(root, 'rules.json') }, request, deliverMessage: async () => {} });
+  assert.equal(result.ok, true);
+  assert.equal(calls.some(c => c.p.startsWith('/v1/state')), false, '本地库有轮次时不翻 /v1/state 历史页');
+  const markdown = readFileSync(path.join(project, result.reportPath), 'utf8');
+  assert.match(markdown, /已上报 \$0\.80 · 2,500 Token/, '本地库轮次用量进入终态报告');
+});
+
+test('本地库已答复卡的字符串 options 解析为数组：choice=0 时 ownerAnswer 取选项文字而非字符 [', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-cards-options-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ agents: {}, sources: {}, rules: [] }));
+  const db = new DatabaseSync(path.join(root, 'hub.db'));
+  db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+  db.close();
+  mkdirSync(path.join(root, 'state'), { recursive: true });
+  writeFileSync(path.join(root, 'state', 'hub-snapshot.json'), JSON.stringify({
+    state: { seq: 1, cards: [], recentCards: [], runs: [], lines: [] }, fetchedAt: Date.now(), generation: 1,
+  }), { mode: 0o600 });
+  const config = { root, rulesFile: path.join(root, 'rules.json'), hubUrl: 'http://127.0.0.1:9', ownerKey: 'k' };
+  const cards = createDagCardChannel({ config });
+  const s = setup([mkNode('n1')], { cards });
+  t.after(() => rmSync(s.directory, { recursive: true, force: true }));
+
+  await s.ctl.tick();
+  s.claimAll();
+  const first = s.runOf('n1');
+  const answerOptions = ['先出 1 镜 720p pilot', '直接批量生成'];
+  const dbWriter = new DatabaseSync(path.join(root, 'hub.db'));
+  dbWriter.prepare('INSERT INTO projections(collection,key,data) VALUES(?,?,?)').run('cards', '555', JSON.stringify({
+    id: 555, state: 'done', title: '视频生成方式？', text: '先小样还是直接批量',
+    choice: 0, options: JSON.stringify(answerOptions),
+    rootRunId: s.root.runId, nodeId: 'n1', generation: 1, attempt: 1, run_id: first.hub.hubRunId,
+    lane: 'dag-n1', project: '/proj', createdAt: new Date(s.clock.t).toISOString(),
+  }));
+  dbWriter.close();
+
+  s.receipt('n1', 'dev', 'waiting', { detail: { anchor: 'owner-decision', cardId: 555, dueAt: new Date(s.clock.t + 24 * 3600_000).toISOString(), reason: '等本人确认' } });
+  await s.ctl.tick();
+  await s.ctl.tick();
+
+  const saved = s.store.getRun(s.root.runId).publish.nodes.n1;
+  assert.equal(saved.lastOwnerDecision?.answerText, '先出 1 镜 720p pilot', 'hub.db 字符串 options 必须解析为数组，否则 ownerAnswer 取到字符 [');
+  assert.equal(s.runOf('n1').attempt, 2);
 });

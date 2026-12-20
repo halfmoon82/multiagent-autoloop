@@ -18,6 +18,8 @@ import { numericEventId } from '../src/hub-scheduling-session.mjs';
 import { canonicalizeRepo } from '../src/pr-review-chain.mjs';
 import { checkSweepVersion, createPrReviewSweeper, readRecentAudit } from '../src/pr-review-sweep.mjs';
 import { createReviewClaims } from '../src/review-claim.mjs';
+import { readHubSnapshotState } from '../src/card-closeout.mjs';
+import { createUsageRunsReader } from '../src/hub-usage-db.mjs';
 
 const execFileAsync = promisify(execFile);
 const CONSOLE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -121,10 +123,18 @@ async function resolveBranch({ project }) {
 
 const reviewClaims = createReviewClaims({ gh: GH });
 
-// 已滚出 /v1/state 首页的终态审阅 run 按 ?before=<id+1> 单次定向取回（与 dag-service collectHubRuns 同口径）。
+let localRunsReader = null;
+// 已滚出快照首页的终态审阅 run 优先按编号读本地 hub.db（复用同一连接），无本地库时按 ?before=<id+1> 定向取回。
 async function findHubRun(runId) {
   const num = Number(runId);
   if (!Number.isSafeInteger(num) || num <= 0) return null;
+  if (process.env.HUB_SNAPSHOT_ENABLED !== '0' && existsSync(path.join(config.root, 'hub.db'))) {
+    try {
+      localRunsReader ||= createUsageRunsReader(config.root);
+      const rows = await localRunsReader.readRunsByIds([num]);
+      if (rows.length) return rows[0];
+    } catch { /* 本地库不可读时退回定向页 */ }
+  }
   const snapshot = await hubRequest(config, `/v1/state?before=${num + 1}`);
   return (snapshot?.runs || []).find(r => Number(r?.id) === num) || null;
 }
@@ -143,7 +153,7 @@ if (versionCheck.mismatch && versionCheck.warning) {
 
 let cachedStatePromise = null;
 const readHubState = () => {
-  cachedStatePromise ||= hubRequest(config, '/v1/state');
+  cachedStatePromise ||= readHubSnapshotState(config, { log: line => console.error(line) });
   return cachedStatePromise;
 };
 

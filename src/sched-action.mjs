@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { CONTROL_PLANE_DELEGATE_KIND, CONTROL_PLANE_PROJECT_LABEL, createCardDelegateStore, delegateEventId } from './card-delegate.mjs';
+import { readHubSnapshotState } from './card-closeout.mjs';
 
 export class SchedActionError extends Error {
   constructor(message, { status = 400, permanent = true } = {}) { super(message); this.status = status; this.permanent = permanent; }
@@ -164,7 +165,7 @@ async function pauseRule({ params, hub, rules, now }) {
   return hub(`/v1/rules/${encodeURIComponent(name)}/pause`, { method: 'POST', body: { reason: String(params.reason || '调度会话 sched.command 暂停'), until: String(params.until) } });
 }
 
-async function controlPlaneDelegateCheck({ params, root, hub, now, eventId }) {
+async function controlPlaneDelegateCheck({ params, root, config = null, hub, now, eventId }) {
   const cardId = params?.cardId;
   if (cardId === undefined || cardId === null || String(cardId).trim() === '') {
     throw new SchedActionError('card.delegate.control-plane 缺 cardId');
@@ -175,7 +176,7 @@ async function controlPlaneDelegateCheck({ params, root, hub, now, eventId }) {
     : 1;
   let hubSummary = null;
   if (typeof hub === 'function') {
-    const state = await hub('/v1/state', { method: 'GET' });
+    const state = await readHubSnapshotState({ ...(config || {}), root: config?.root || root }, { hub: (_cfg, pathname, opts) => hub(pathname, opts) });
     hubSummary = {
       onlineAgents: (Array.isArray(state?.agents) ? state.agents : []).filter(a => a?.online).length,
       openCards: (Array.isArray(state?.cards) ? state.cards : []).filter(c => c?.state === 'open').length,
@@ -241,7 +242,7 @@ const HANDLERS = {
  * 幂等标记只在「成功」或「永久失败（4xx/校验拒绝）」时写入；临时失败（连不上、5xx）不写标记，
  * 交由 Hub 重派后再试。返回 {processed, results, skipped, failed}。
  */
-export async function runSchedActions({ context, root, hub, rules = [], fetch: consoleCall = consoleFetch, now = new Date() } = {}) {
+export async function runSchedActions({ context, root, config = null, hub, rules = [], fetch: consoleCall = consoleFetch, now = new Date() } = {}) {
   if (!root) throw new SchedActionError('缺运行目录 root');
   const actions = parseActions(context);
   const results = [];
@@ -262,7 +263,7 @@ export async function runSchedActions({ context, root, hub, rules = [], fetch: c
     let result;
     let permanent = true;
     try {
-      result = await HANDLERS[action]({ params, root, hub, rules, consoleCall, now, eventId: item.eventId });
+      result = await HANDLERS[action]({ params, root, config, hub, rules, consoleCall, now, eventId: item.eventId });
     } catch (error) {
       result = { error: String(error?.message || error) };
       // 校验拒绝与 4xx 是永久失败；连不上、5xx、无状态码的异常按临时失败交给 Hub 重派。
@@ -292,7 +293,7 @@ export async function main({ env = process.env } = {}) {
   const config = loadConsoleConfig(root);
   const rules = readJson(config.rulesFile)?.rules || [];
   const hub = (pathname, opts) => hubRequest(config, pathname, opts);
-  const out = await runSchedActions({ context, root, hub, rules });
+  const out = await runSchedActions({ context, root, config, hub, rules });
   const transient = out.failed.filter(item => !item.permanent);
   // 第一行结论遵循 Hub 回执协议：临时失败写「没跑成」并以非零退出让中台重派；永久拒绝如实记录但不重派。
   if (transient.length) console.log(`没跑成：${transient.length} 个调度动作临时失败（${transient.map(item => item.result.error).join('；').slice(0, 300)}）`);
