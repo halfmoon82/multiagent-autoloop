@@ -88,6 +88,17 @@ function showActionError(text) { noticeError = false; actionErrorAt = Date.now()
 let toastTimer;
 function showToast(text) { const box = $('toast'); box.textContent = text; box.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { box.hidden = true; }, 2800); }
 function setConnection(online, text) { const node = $('connection'); node.className = `connection ${online ? 'online' : 'offline'}`; node.replaceChildren(el('span', 'dot'), document.createTextNode(text)); }
+let lastRefreshErrorKey = '';
+function reportRefreshFailure(message, { connected = false, hasData = false } = {}) {
+  if (!hasData) {
+    replace('summary', [el('div', 'empty', '暂时无法读取控制台数据，请检查自有域名是否指向控制台服务，或点击右上角「刷新」重试。')]);
+  }
+  const key = `${connected ? 'delayed' : hasData ? 'stale' : 'offline'}:${message}`;
+  if (key === lastRefreshErrorKey) return;
+  lastRefreshErrorKey = key;
+  setConnection(connected, connected ? '数据更新延迟' : (hasData ? '数据更新延迟' : '连接失败'));
+  showErrorNotice(`无法更新：${message}${hasData ? '（已保留上次内容）' : ''}`);
+}
 export const API_GET_TIMEOUT_MS = 10000;
 export const API_WRITE_TIMEOUT_MS = 30000;
 export const SESSION_POLL_TIMEOUT_MS = 8000;
@@ -131,7 +142,21 @@ export async function api(path, options = {}) {
       fetch(path, { ...fetchOptions, signal, headers: { ...(fetchOptions.body ? { 'content-type': 'application/json', 'x-console-request': '1' } : {}), ...fetchOptions.headers } }),
       timedOut,
     ]);
-    const data = await Promise.race([response.json(), timedOut]);
+    const rawText = await Promise.race([response.text(), timedOut]);
+    let data;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      const contentType = String(response.headers?.get('content-type') || '');
+      const trimmed = String(rawText || '').trimStart();
+      const isHtml = /text\/html/i.test(contentType) || /^<!doctype\s+html[\s>]|^<html[\s>]/i.test(trimmed);
+      const error = new Error(isHtml
+        ? `接口 ${path} 返回了网页（HTML）而非数据，请检查自有域名是否指向控制台服务`
+        : `接口 ${path} 返回的数据不是有效 JSON，请检查服务状态`);
+      error.code = isHtml ? 'NON_JSON_HTML_RESPONSE' : 'INVALID_JSON_RESPONSE';
+      error.status = response.status;
+      throw error;
+    }
     if (!response.ok) {
       const error = new Error(data.error || `请求失败（${response.status}）`);
       error.status = response.status;
@@ -353,11 +378,12 @@ export function refresh(options = {}) {
     try {
       let staleState = false;
       const due = (enabled, route) => !macAuto || enabled ? api(route, reqOpts) : Promise.resolve(undefined);
-      const [snapshot, ruleData, projectData, serial, archives, detourData, projectUsage, delegatedData, sourceAuditData] = await Promise.all([
-        (!macAuto || view !== 'sessions' || !state.snapshot)
-          ? api('/api/state', { ...reqOpts, onStale: () => { staleState = true; } }) : undefined,
-        api('/api/rules', reqOpts),
-        api('/api/projects', reqOpts),
+      const settleCore = promise => Promise.resolve(promise).then(value => ({ ok: true, value }), error => ({ ok: false, error }));
+      const [stateRes, rulesRes, projectsRes, serial, archives, detourData, projectUsage, delegatedData, sourceAuditData] = await Promise.all([
+        settleCore((!macAuto || view !== 'sessions' || !state.snapshot)
+          ? api('/api/state', { ...reqOpts, onStale: () => { staleState = true; } }) : undefined),
+        settleCore(api('/api/rules', reqOpts)),
+        settleCore(api('/api/projects', reqOpts)),
         due(progress, '/api/serial-progress').catch(() => null),
         due(view === 'sessions' && state.archivedOpen, '/api/session-archives?summary=1').catch(() => null),
         due(progress || view === 'admin', '/api/detours').catch(() => null),
@@ -368,6 +394,10 @@ export function refresh(options = {}) {
       if (sessionsThrow) await sessionsTask;
       else if (!macAuto) await sessionsTask.catch(() => {});
       if (seq !== fullRefreshSeq || manualReloadScheduled) return;
+      const snapshot = stateRes.value;
+      const ruleData = rulesRes.value;
+      const projectData = projectsRes.value;
+      const coreError = (stateRes.ok ? null : stateRes.error) || (rulesRes.ok ? null : rulesRes.error) || (projectsRes.ok ? null : projectsRes.error);
       if (sourceAuditData) state.sourceAudits = { active: sourceAuditData.active || [], pendingCards: sourceAuditData.pendingCards || [], history: sourceAuditData.history || [] };
       if (delegatedData) state.delegatedCards = [...(delegatedData.cards || []), ...(delegatedData.failed || [])];
       // 加载失败保留最后成功数据，不把未知当完成（设计基线状态契约）
@@ -406,6 +436,14 @@ export function refresh(options = {}) {
       }
       if (snapshot && (!staleState || !state.snapshot)) state.snapshot = snapshot;
       if (state.snapshot) state.snapshot.models = state.models;
+      if (coreError) {
+        const connected = isMacDevice && (Boolean(state.snapshot) || await sessionsTask.catch(() => false));
+        render();
+        reportRefreshFailure(coreError.message, { connected, hasData: Boolean(state.snapshot) });
+        if (throwOnError) throw coreError;
+        return;
+      }
+      lastRefreshErrorKey = '';
       lastRefreshAt = Date.now();
       if (snapshot || !macAuto) {
         const delayed = staleState || (macAuto && [serial, archives, detourData, projectUsage, sourceAuditData].includes(null));
@@ -423,8 +461,7 @@ export function refresh(options = {}) {
     } catch (error) {
       const connected = isMacDevice && (Boolean(state.snapshot) || await sessionsTask.catch(() => false));
       if (seq === fullRefreshSeq && !manualReloadScheduled) {
-        setConnection(connected, isMacDevice ? '数据更新延迟' : '连接失败');
-        showErrorNotice(`无法更新：${error.message}`);
+        reportRefreshFailure(error.message, { connected, hasData: Boolean(state.snapshot) });
       }
       if (throwOnError) throw error;
     } finally {
