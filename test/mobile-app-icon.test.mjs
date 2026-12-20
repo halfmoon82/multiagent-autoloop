@@ -4,7 +4,8 @@
 // - Android 图标资源走 native/res 源码目录（构建期复制，生成 android/ 不入库）：
 //   legacy/round 图标由母版等比缩放；adaptive 前景缩至 72% 居中保留透明外边距，避免被圆形遮罩裁切；
 //   通知小图标由母版提取单色剪影（24dp 基准），不再使用旧交叉格纹原图标；
-// - 素材生成器可复现（母版只读 + sips 缩放），不再引用 docs/design/ 下的 old-*.png。
+// - 素材生成器可复现（母版只读 + sips 缩放），不再引用 docs/design/ 下的 old-*.png；
+//   sips 为 macOS 专属工具，逐字节哈希比对仅在 darwin 跑，Linux CI 走纯 JS 像素抽样校验。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
@@ -46,6 +47,34 @@ function withSipsResize(px, fn) {
   }
 }
 
+// 跨平台像素校验（不依赖 macOS sips）：核对尺寸、中心蓝色笔画、白底与闭合 O 环蓝/黄像素占比。
+function assertMasterLogoPixels(input, px, label) {
+  const { width, height, rgba } = decodePngRgba(input);
+  assert.deepEqual({ width, height }, { width: px, height: px }, `${label} 应为 ${px}×${px}`);
+  const center = ((px >> 1) * px + (px >> 1)) * 4;
+  assert.ok(
+    rgba[center + 2] > 150 && rgba[center] < 120 && rgba[center + 2] - rgba[center] > 60,
+    `${label} 中心应为新 Logo 蓝色笔画`,
+  );
+  assert.ok(
+    rgba[0] > 240 && rgba[1] > 240 && rgba[2] > 240,
+    `${label} 左上角应保持母版白底`,
+  );
+  let blue = 0;
+  let yellow = 0;
+  for (let i = 0; i < px * px; i += 1) {
+    const r = rgba[i * 4];
+    const g = rgba[i * 4 + 1];
+    const b = rgba[i * 4 + 2];
+    if (b > 150 && r < 100 && b > r + 60) blue += 1;
+    if (r > 180 && g > 140 && b < 120) yellow += 1;
+  }
+  const blueRatio = blue / (px * px);
+  const yellowRatio = yellow / (px * px);
+  assert.ok(blueRatio > 0.05 && blueRatio < 0.09, `${label} 蓝色笔画占比 ${blueRatio.toFixed(4)} 应接近母版闭合 O 环`);
+  assert.ok(yellowRatio > 0.003 && yellowRatio < 0.012, `${label} 黄色点缀占比 ${yellowRatio.toFixed(4)} 应接近母版`);
+}
+
 test('定稿母版：harmony AppScope app_icon.png 与定稿 SHA-256 一致', () => {
   assert.ok(existsSync(MASTER_ICON), '缺少已入库的定稿母版 app_icon.png');
   assert.equal(shaOf(MASTER_ICON), MASTER_SHA256, '母版必须是主人定稿的闭合 O 环新 Logo');
@@ -78,9 +107,12 @@ test('www/icon.svg：内嵌定稿新 Logo（192px 母版缩放图），不再是
   const b64 = svg.match(/href="data:image\/png;base64,([^"]+)"/)?.[1];
   assert.ok(b64, '应内嵌 PNG 新 Logo');
   const embedded = Buffer.from(b64, 'base64');
-  withSipsResize(192, resized => {
-    assert.equal(sha(embedded), shaOf(resized), 'icon.svg 内嵌 PNG 应为定稿母版的 192px 缩放图');
-  });
+  assertMasterLogoPixels(embedded, 192, 'icon.svg 内嵌 PNG');
+  if (process.platform === 'darwin') {
+    withSipsResize(192, resized => {
+      assert.equal(sha(embedded), shaOf(resized), 'icon.svg 内嵌 PNG 应为定稿母版的 192px 缩放图');
+    });
+  }
 });
 
 test('native/res/values：ic_launcher_background 为原图标的白色底', () => {
@@ -104,6 +136,7 @@ test('native/res/mipmap-*：各密度 legacy/round 图标尺寸符合 mdpi 48 �
       const file = path.join(NATIVE_RES, `mipmap-${density}`, base);
       assert.ok(existsSync(file), `缺少 mipmap-${density}/${base}`);
       assert.deepEqual(pngSize(file), { width: px, height: px }, `mipmap-${density}/${base} 应为 ${px}px`);
+      assertMasterLogoPixels(file, px, `mipmap-${density}/${base}`);
     }
   }
 });
@@ -116,7 +149,7 @@ test('native/res/mipmap-*：adaptive 前景尺寸符合 108dp 画布（108 … x
   }
 });
 
-test('图标哈希与定稿新 Logo 母版一致（legacy/round 各密度逐字节等于母版缩放图）', () => {
+test('图标哈希与定稿新 Logo 母版一致（legacy/round 各密度逐字节等于母版缩放图，仅 macOS）', { skip: process.platform !== 'darwin' }, () => {
   for (const [density, px] of DENSITIES) {
     withSipsResize(px, resized => {
       for (const base of ['ic_launcher.png', 'ic_launcher_round.png']) {
