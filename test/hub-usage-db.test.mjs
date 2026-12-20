@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createUsageRunsReader } from '../src/hub-usage-db.mjs';
+import { createUsageRunsReader, createHubCardReaders } from '../src/hub-usage-db.mjs';
 
 function makeDb(dir) {
   const db = new DatabaseSync(path.join(dir, 'hub.db'));
@@ -54,5 +54,32 @@ test('byIds 按编号回读（含在跑轮次），idBefore 给出首次补账�
     assert.deepEqual(await read.byIds([]), []);
     assert.equal(await read.idBefore('2026-12-17T00:02:00Z'), 1, '第一条不早于该时刻的是 #2，起点是它减一');
     assert.equal(await read.idBefore('2027-01-01T00:00:00Z'), 3, '没有更新的轮次时取当前最大编号，不重放历史');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('本地卡片读取：options 为 JSON 字符串时安全解析为数组，异常值兜底空数组', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'hub-card-options-'));
+  try {
+    const db = new DatabaseSync(path.join(dir, 'hub.db'));
+    db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+    const put = (collection, key, data) => db.prepare('INSERT INTO projections(collection,key,data) VALUES(?,?,?)').run(collection, key, JSON.stringify(data));
+    put('cards', '562', { id: 562, state: 'open', title: '字符串数组选项', options: '[{"label":"继续"},{"label":"暂停"}]' });
+    put('cards', '561', { id: 561, state: 'done', title: '非法 JSON 字符串', options: '[{"label":' });
+    put('cards', '560', { id: 560, state: 'done', title: '非数组 JSON 字符串', options: '{"label":"不是数组"}' });
+    put('cards', '559', { id: 559, state: 'open', title: '原生数组选项', options: ['A', 'B'] });
+    put('cards', '558', { id: 558, state: 'open', title: '无选项' });
+    db.close();
+
+    const readers = createHubCardReaders(dir);
+    const open = await readers.readCards();
+    assert.deepEqual(open.map(card => card.id), [562, 559, 558]);
+    assert.deepEqual(open.find(card => card.id === 562).options, [{ label: '继续' }, { label: '暂停' }]);
+    assert.deepEqual(open.find(card => card.id === 559).options, ['A', 'B']);
+    assert.equal('options' in open.find(card => card.id === 558), false);
+
+    const recent = await readers.readRecentCards();
+    assert.deepEqual(recent.map(card => card.id), [561, 560]);
+    assert.deepEqual(recent.find(card => card.id === 561).options, [], '非法 JSON 字符串兜底空数组，不抛错');
+    assert.deepEqual(recent.find(card => card.id === 560).options, [], '非数组 JSON 字符串兜底空数组');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
