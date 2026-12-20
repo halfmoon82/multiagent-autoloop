@@ -6,6 +6,13 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import android.app.DownloadManager;
+import android.content.Context;
+import android.net.Uri;
+import android.os.Environment;
+
+import cool.autoloop.console.auth.AutoLoopSecureStorage;
+
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -533,5 +540,113 @@ public class AutoLoopVpnBridge extends Plugin {
     res.put("ok", true);
     res.put("terminated", terminated);
     call.resolve(res);
+  }
+
+  /**
+   * 产物下载：探测同网直连（1.5s 不可达自动切官方 HTTPS 中转），交给系统 DownloadManager 落盘到「下载」。
+   * 中转使用长期有效的 x-vpn-peer-fp 而非会过期的 x-vpn-ticket，避免 512KB/s 限速大文件下到一半票据失效。
+   */
+  @PluginMethod
+  public void downloadArtifact(PluginCall call) {
+    final String peerId = call.getString("peerId", "");
+    final String consoleId = call.getString("consoleId", "");
+    final String sessionId = call.getString("sessionId", "");
+    final String relPath = call.getString("path", "");
+    final String lanOrigin = call.getString("lanOrigin", "");
+    final String vpnRoute = call.getString("vpnRoute", "");
+    final String hostPubKeyFp = call.getString("hostPubKeyFp", "");
+    final String vpnTicket = call.getString("vpnTicket", "");
+    final String rawName = call.getString("name", "download");
+    final String fileName = (rawName == null || rawName.isEmpty() ? "download" : rawName)
+        .replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_");
+
+    if (!peerId.matches("^[a-z0-9_]{6,64}$") || sessionId.isEmpty()
+        || sessionId.matches(".*[/\\\\?#\\p{Cntrl}].*") || relPath.isEmpty()
+        || relPath.startsWith("/") || relPath.contains("..") || relPath.contains("\\")
+        || relPath.contains("\0") || relPath.contains("\r") || relPath.contains("\n")) {
+      call.reject("AUTOLOOP_DOWNLOAD_INVALID_URL", "下载参数不合法");
+      return;
+    }
+    final String token = AutoLoopSecureStorage.readTokenForConsole(getContext(), consoleId);
+    if (token == null || token.isEmpty()) {
+      call.reject("AUTOLOOP_DOWNLOAD_NO_TOKEN", "设备凭据不可用，请重新绑定后再下载");
+      return;
+    }
+    final String targetPath;
+    try {
+      targetPath = "/api/mobile/sessions/"
+          + URLEncoder.encode(sessionId, StandardCharsets.UTF_8.name()).replace("+", "%20")
+          + "/download?path=" + URLEncoder.encode(relPath, StandardCharsets.UTF_8.name());
+    } catch (Exception e) {
+      call.reject("AUTOLOOP_DOWNLOAD_INVALID_URL", "下载参数编码失败");
+      return;
+    }
+    if (!isAllowedMobilePath(targetPath)) {
+      call.reject("AUTOLOOP_DOWNLOAD_INVALID_URL", "下载路径不合法");
+      return;
+    }
+
+    ioPool.execute(() -> {
+      try {
+        boolean useLan = false;
+        if (!lanOrigin.isEmpty()) {
+          try {
+            if (isPrivateIpv4Literal(new URL(lanOrigin).getHost())) {
+              HttpURLConnection probe = null;
+              try {
+                probe = (HttpURLConnection) new URL(lanOrigin.replaceAll("/+$", "") + targetPath).openConnection();
+                probe.setRequestMethod("GET");
+                probe.setRequestProperty("Range", "bytes=0-0");
+                probe.setRequestProperty("x-console-request", "1");
+                probe.setRequestProperty("x-device-token", token);
+                probe.setConnectTimeout(1500);
+                probe.setReadTimeout(3000);
+                int st = probe.getResponseCode();
+                useLan = st >= 200 && st < 300;
+              } catch (Exception ignored) {
+                useLan = false;
+              } finally {
+                if (probe != null) probe.disconnect();
+              }
+            }
+          } catch (Exception ignored) {
+            useLan = false;
+          }
+        }
+
+        DownloadManager.Request request;
+        if (useLan) {
+          request = new DownloadManager.Request(Uri.parse(lanOrigin.replaceAll("/+$", "") + targetPath));
+          request.addRequestHeader("x-device-token", token);
+          request.addRequestHeader("x-console-request", "1");
+        } else {
+          if (!vpnRoute.startsWith("https://") || (hostPubKeyFp.isEmpty() && vpnTicket.isEmpty())) {
+            call.reject("AUTOLOOP_DOWNLOAD_INVALID_URL", "当前网络无法直连控制台，且缺少可用的中转通道");
+            return;
+          }
+          String relayUrl = vpnRoute.replaceAll("/+$", "") + "/v1/relay/"
+              + URLEncoder.encode(peerId, StandardCharsets.UTF_8.name()) + targetPath;
+          request = new DownloadManager.Request(Uri.parse(relayUrl));
+          request.addRequestHeader("x-device-token", token);
+          request.addRequestHeader("x-console-request", "1");
+          request.addRequestHeader("x-device-install-id", ensureInstallId());
+          if (!hostPubKeyFp.isEmpty()) request.addRequestHeader("x-vpn-peer-fp", hostPubKeyFp);
+          else request.addRequestHeader("x-vpn-ticket", vpnTicket);
+        }
+        request.setTitle(fileName);
+        request.setDescription("正在下载 " + fileName);
+        request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+        request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+        DownloadManager manager =
+            (DownloadManager) getContext().getSystemService(Context.DOWNLOAD_SERVICE);
+        long id = manager.enqueue(request);
+        JSObject out = new JSObject();
+        out.put("started", true);
+        out.put("id", id);
+        call.resolve(out);
+      } catch (Exception e) {
+        call.reject("AUTOLOOP_DOWNLOAD_FAILED", "下载任务创建失败，请重试");
+      }
+    });
   }
 }

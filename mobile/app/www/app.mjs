@@ -422,6 +422,27 @@ function boot() {
   if (window.AutoloopDownload && typeof window.AutoloopDownload.start === 'function') {
     hooks.download = (url, name) => window.AutoloopDownload.start(url, name);
   }
+  // 点对点直连 / 官方中转：由原生 VPN 桥探测局域网直连（不可达自动切 HTTPS 中转）并落盘到系统「下载」。
+  hooks.downloadVpn = effect => {
+    const plugin = window.AutoloopVpn || window.Capacitor?.Plugins?.AutoloopVpn;
+    if (!plugin || typeof plugin.downloadArtifact !== 'function') {
+      return Promise.resolve({ started: false, reason: 'NO_BRIDGE' });
+    }
+    return plugin.downloadArtifact({
+      consoleId: effect.vpn.consoleId,
+      peerId: effect.vpn.peerId,
+      lanOrigin: effect.vpn.lanOrigin,
+      vpnRoute: effect.vpn.vpnRoute,
+      hostPubKeyFp: effect.vpn.hostPubKeyFp,
+      vpnTicket: effect.vpn.vpnTicket,
+      sessionId: effect.sessionId,
+      path: effect.path,
+      name: effect.name,
+    }).catch(error => ({
+      started: false,
+      reason: `${String(error?.message || '')} ${String(error?.code || '')}`.trim(),
+    }));
+  };
   // 产物数据源（artifacts-sync）：全局聚合 / 会话级列表都走设备鉴权移动网关，返回 Promise；
   // 产物页负责异步接管与失败降级，此处不阻塞启动。未绑定时直接空列表——不发起必然 401 的请求，
   // 避免绑定前页面装载产生资源错误噪音（2026-11-24 移动端壳回归实测）。
@@ -432,6 +453,7 @@ function boot() {
   const ctx = {
     // 绑定前不让后台页面用备用地址创建客户端；错误手填值交由 doBind 就地处理。
     get client() { return !state.token || (hub.enabled && !hub.registry.current()) ? null : getClient(); },
+    get peerMeta() { return currentPeerMeta(); },
     state,
     hooks,
   };

@@ -267,7 +267,7 @@ function setup(ctx, doc, win, root, F) {
       reader.appendChild(el(doc, 'p', 'artifacts-reader-meta',
         `${plan.selected.path} · ${plan.selected.kindLabel} · 只读`));
       reader.appendChild(button(doc, 'artifacts-download', `下载 ${plan.selected.name}`, () => {
-        apply(downloadArtifact(browser, plan.selected.id, baseUrl()));
+        apply(downloadArtifact(browser, plan.selected.id, baseUrl(), ctx.peerMeta));
       }));
       if (/\.html?$/i.test(plan.selected.name)) {
         reader.appendChild(button(doc, 'artifacts-preview-toggle', '预览', () => {
@@ -358,13 +358,14 @@ function setup(ctx, doc, win, root, F) {
 
   function runDownload(effect) {
     pending = null;
-    if (typeof hooks.download !== 'function') {
+    const bridge = effect.vpn ? hooks.downloadVpn : hooks.download;
+    if (typeof bridge !== 'function') {
       showFeedback({ ...downloadFeedback('failure', { name: effect.name, reason: 'NO_BRIDGE' }), effect });
       return;
     }
     showFeedback(downloadFeedback('downloading', { name: effect.name }));
     let result;
-    try { result = hooks.download(effect.url, effect.name); }
+    try { result = effect.vpn ? bridge(effect) : bridge(effect.url, effect.name); }
     catch (error) { result = Promise.reject(error); }
     const fail = reason => showFeedback({ ...downloadFeedback('failure', { name: effect.name, reason }), effect });
     Promise.resolve(result).then(r => {

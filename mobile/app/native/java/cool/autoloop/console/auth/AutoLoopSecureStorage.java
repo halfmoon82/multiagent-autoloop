@@ -190,6 +190,25 @@ public class AutoLoopSecureStorage extends Plugin {
     return store.getString(KEY_DEVICE_TOKEN, null);
   }
 
+  /** 官方 VPN 控制台的凭证按稳定 con_<16hex>:device-token 分域（局域网与中转共用），读不到再回退当前控制台键。 */
+  public static String readTokenForConsole(Context context, String consoleId) {
+    if (context != null && consoleId != null && consoleId.matches("^con_[0-9a-f]{16}$")) {
+      SharedPreferences store;
+      try {
+        store = prefs(context);
+      } catch (Exception keystoreBroken) {
+        store = plain(context);
+      }
+      String value = store.getString(consoleId + TOKEN_SUFFIX, null);
+      if (value != null && !value.isEmpty()) return value;
+    }
+    try {
+      return readToken(context);
+    } catch (Exception e) {
+      return null;
+    }
+  }
+
   private static SharedPreferences plain(Context context) {
     return context.getSharedPreferences(PREFS_FALLBACK_NAME, Context.MODE_PRIVATE);
   }
