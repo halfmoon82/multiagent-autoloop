@@ -1062,6 +1062,19 @@ export async function verifyHarmonyContract({ repoRoot = DEFAULT_REPO_ROOT } = {
   if (bareAuth?.ok !== false || bareBridge.canAccess() !== false) {
     throw new Error('NativeCapabilities 默认生物识别未做到 fail-closed');
   }
+  const bareNotify = await bareBridge.invoke({ isMainFrame: true, origin: 'nomoto://console' }, 'getNotificationPermission');
+  if (bareNotify?.enabled !== false) {
+    throw new Error('NativeCapabilities 无 NotificationKit 时必须如实返回未开启系统通知');
+  }
+  for (const method of ['getNotificationPermission', 'requestNotificationPermission']) {
+    let blocked = false;
+    try {
+      await bareBridge.invoke({ isMainFrame: false, origin: 'nomoto://console' }, method);
+    } catch {
+      blocked = true;
+    }
+    if (!blocked) throw new Error(`NativeCapabilities 未拦截非顶层 frame 调用 ${method}`);
+  }
 
   return {
     ok: true,
