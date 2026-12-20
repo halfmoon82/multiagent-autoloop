@@ -6,8 +6,9 @@ import { UIAbility } from '@kit.AbilityKit';
 import type { AbilityConstant, Want, common } from '@kit.AbilityKit';
 import { display } from '@kit.ArkUI';
 import type { window } from '@kit.ArkUI';
-import type { webview } from '@kit.ArkWeb';
+import { webview } from '@kit.ArkWeb';
 import {
+  applyHarmonyWebDebuggingAccess,
   createConsoleTabPool,
   isNativeArkWebController,
   storagePartitionForConsole,
@@ -21,6 +22,7 @@ import type {
   TabSnapshotPatch,
   TaggedWebController,
   WebControllerLike,
+  WebDebuggingStaticLike,
 } from './ConsoleTabPool';
 import { createHarmonyTunnelClient, decodeHarmonyUtf8 } from './HarmonyTunnelClient';
 import type {
@@ -152,6 +154,7 @@ export interface HarmonyStageRuntimeOptions {
   pickQrImpl?: () => Promise<string[]>;
   pairExchangeImpl?: (req: PairExchangeRequest) => Promise<PairExchangeResult>;
   maxHotInstances?: number;
+  webDebugging?: boolean;
 }
 
 export interface ShellOverlayResult {
@@ -257,6 +260,7 @@ export interface HarmonyStageRuntime {
   attachShellWebController: (controller?: WebControllerLike) => void;
   syncFoldMode: (mode: FoldMode) => FoldMode;
   handleWantRoute: (route: ActiveWantRoute) => void;
+  isWebDebuggingEnabled: () => boolean;
 }
 
 export function computeFoldMode(widthVp: number): FoldMode {
@@ -341,6 +345,10 @@ function executeControllerJs(ctrl: WebControllerLike | null | undefined, script:
 export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions): HarmonyStageRuntime {
   const mainFrame: BridgeFrameContext = { isMainFrame: true, origin: TRUSTED_CONSOLE_ORIGIN };
   const injectedWebviewApi = options?.webviewApi;
+  const webDebuggingActive = applyHarmonyWebDebuggingAccess(
+    injectedWebviewApi ? (injectedWebviewApi as WebDebuggingStaticLike) : webview.WebviewController,
+    options?.webDebugging === true,
+  );
   ensureNomotoCustomSchemeRegistered(injectedWebviewApi);
 
   const createRawWebController = (): WebControllerLike => {
@@ -791,6 +799,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     attachShellWebController: attachShellWebController,
     syncFoldMode: syncFoldMode,
     handleWantRoute: handleWantRoute,
+    isWebDebuggingEnabled: (): boolean => webDebuggingActive,
   };
   return runtime;
 }
@@ -824,6 +833,7 @@ function mergeRuntimeOptions(
     pickQrImpl: overrides?.pickQrImpl,
     pairExchangeImpl: overrides?.pairExchangeImpl,
     maxHotInstances: overrides?.maxHotInstances,
+    webDebugging: overrides?.webDebugging ?? false,
   };
   return merged;
 }

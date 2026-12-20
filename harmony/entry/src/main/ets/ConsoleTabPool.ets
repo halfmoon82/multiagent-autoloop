@@ -19,6 +19,17 @@ export class TaggedWebController {
 
 export type WebControllerLike = webview.WebviewController | TaggedWebController;
 
+export interface WebDebuggingStaticLike {
+  setWebDebuggingAccess?: (enabled: boolean) => void;
+}
+
+// ArkWeb 远程调试（CDP）全局开关：仅显式调试构建传入 true 时开启，默认 release 保持关闭。
+export function applyHarmonyWebDebuggingAccess(api: WebDebuggingStaticLike | null | undefined, enabled: boolean): boolean {
+  if (enabled !== true || !api || typeof api.setWebDebuggingAccess !== 'function') return false;
+  api.setWebDebuggingAccess(true);
+  return true;
+}
+
 const nativeArkWebControllers = new Set<WebControllerLike>();
 
 export function tryCreateNativeArkWebController(): WebControllerLike {

@@ -34,6 +34,21 @@ export const FORBIDDEN_PERMISSION_TOKENS = [
   'ohos.permission.MANAGE_VPN',
 ];
 export const PENDING_UDID_STATUS = 'SIGNING_PROFILE_PENDING_DEVICE_UDID';
+export const EXPECTED_PUSH_CLIENT_ID = '6917624813723295469';
+
+// 显式调试构建才开启 ArkWeb CDP 调试（NOMOTO_HARMONY_WEB_DEBUG=1，兼容旧 HARMONY_WEB_DEBUG=1），默认 release 关闭
+export function isHarmonyWebDebugEnabled(env = process.env) {
+  return String(env?.NOMOTO_HARMONY_WEB_DEBUG ?? '') === '1' || String(env?.HARMONY_WEB_DEBUG ?? '') === '1';
+}
+
+function verifyPushClientIdMetadata(moduleJson) {
+  const metadata = moduleJson?.module?.metadata;
+  const entry = Array.isArray(metadata) ? metadata.find(item => item?.name === 'ohos.client_id') : null;
+  if (String(entry?.value ?? '') !== EXPECTED_PUSH_CLIENT_ID) {
+    throw new Error(`module.json5 缺少 Push Kit 必需的 ohos.client_id 元数据或值不符（期望 ${EXPECTED_PUSH_CLIENT_ID}）`);
+  }
+  return EXPECTED_PUSH_CLIENT_ID;
+}
 
 export const REQUIRED_HARMONY_FILES = [
   'harmony/AppScope/app.json5',
@@ -578,7 +593,7 @@ export function bundleConsoleDependencies({ repoRoot = DEFAULT_REPO_ROOT, consol
   return { copied, scanned: seen.size };
 }
 
-export function buildIndexPageArkTs() {
+export function buildIndexPageArkTs({ webDebugging = isHarmonyWebDebugEnabled() } = {}) {
   return [
     `// HarmonyOS NEXT Stage 主页面（由 scripts/build-harmony.mjs 在打包工作区合成）：`,
     `// 顶层 Web 承载 rawfile/shell.html 并注册 window.nomotoHarmonyShell，下方 Stack 保活挂载多控制台独立分区 ArkWeb 实例。`,
@@ -625,7 +640,7 @@ export function buildIndexPageArkTs() {
     `  }`,
     ``,
     `  aboutToAppear(): void {`,
-    ...(process.env.HARMONY_WEB_DEBUG === '1' ? [`    webview.WebviewController.setWebDebuggingAccess(true); // 仅排错构建（HARMONY_WEB_DEBUG=1），正式包不带`] : []),
+    ...(webDebugging === true ? [`    webview.WebviewController.setWebDebuggingAccess(true); // 仅显式调试构建（NOMOTO_HARMONY_WEB_DEBUG=1），默认 release 关闭`] : []),
     `    this.syncFromRuntime();`,
     `    const rt = getActiveHarmonyStageRuntime();`,
     `    if (rt) {`,
@@ -730,11 +745,12 @@ export function buildIndexPageArkTs() {
 
 const HVIGOR_MODEL_VERSION = '6.0.0';
 
-export function stageHarmonyWorkspace({ repoRoot = DEFAULT_REPO_ROOT, stageDir } = {}) {
+export function stageHarmonyWorkspace({ repoRoot = DEFAULT_REPO_ROOT, stageDir, webDebugging = isHarmonyWebDebugEnabled() } = {}) {
   if (!stageDir) throw new Error('stageHarmonyWorkspace 需要提供目标 stageDir');
   rmSync(stageDir, { recursive: true, force: true });
   mkdirSync(stageDir, { recursive: true });
   cpSync(path.join(repoRoot, 'harmony'), stageDir, { recursive: true });
+  verifyPushClientIdMetadata(parseJson5(readFileSync(path.join(stageDir, 'entry/src/main/module.json5'), 'utf8')));
 
   // 真机实测：页面来自 resource://rawfile，ArkWeb 的 CORS 规则拒绝加载 <script type="module">（只允许 arkweb/http(s)/nomoto 等协议），
   // 界面脚本因此从未执行。暂存时把 ESM 的 shell.mjs 转成普通脚本 shell.js（仅去掉顶层 export），并改 html 引用；
@@ -847,7 +863,7 @@ export function stageHarmonyWorkspace({ repoRoot = DEFAULT_REPO_ROOT, stageDir }
 
   const pagesDir = path.join(stageDir, 'entry/src/main/ets/pages');
   mkdirSync(pagesDir, { recursive: true });
-  writeFileSync(path.join(pagesDir, 'Index.ets'), buildIndexPageArkTs(), 'utf8');
+  writeFileSync(path.join(pagesDir, 'Index.ets'), buildIndexPageArkTs({ webDebugging }), 'utf8');
 
   copyPublicConsoleAssets(
     path.join(repoRoot, 'public'),
@@ -964,6 +980,7 @@ export async function verifyHarmonyContract({ repoRoot = DEFAULT_REPO_ROOT } = {
   }
 
   const moduleJson = parseJson5(readFileSync(path.join(repoRoot, 'harmony/entry/src/main/module.json5'), 'utf8'));
+  const pushClientId = verifyPushClientIdMetadata(moduleJson);
   const perms = (moduleJson?.module?.requestPermissions || []).map(item => item.name);
   if (JSON.stringify(perms) !== JSON.stringify(ALLOWED_PERMISSIONS)) {
     throw new Error(`module.json5 权限声明不符: ${JSON.stringify(perms)}`);
@@ -1050,6 +1067,7 @@ export async function verifyHarmonyContract({ repoRoot = DEFAULT_REPO_ROOT } = {
     ok: true,
     bundleName: EXPECTED_BUNDLE_NAME,
     permissions: perms,
+    pushClientId,
     checkedFiles: REQUIRED_HARMONY_FILES.length,
   };
 }
