@@ -155,6 +155,18 @@ function createRuleTagsLoader(rulesFile) {
   };
 }
 
+// Hub 投影偶尔把 options 存成 JSON 字符串（如卡片 #562），前端按数组 forEach 会整页抛错；
+// 只在出口解析字符串且数组才采用，非法 JSON / 非数组统一兜底 []，不阻断整页状态。
+function normalizeCardOptions(card) {
+  if (typeof card?.options !== 'string') return card;
+  let options = [];
+  try {
+    const parsed = JSON.parse(card.options);
+    if (Array.isArray(parsed)) options = parsed;
+  } catch { /* 非法 JSON 按空选项 */ }
+  return { ...card, options };
+}
+
 export function createHubCardReaders(root, { filename = 'hub.db', rulesFile = path.join(root, 'rules.json') } = {}) {
   const file = path.join(root, filename);
   let db = null;
@@ -188,7 +200,7 @@ export function createHubCardReaders(root, { filename = 'hub.db', rulesFile = pa
     }
     const tagsByRule = loadTags();
     return rows.map(row => {
-      const card = JSON.parse(row.data);
+      const card = normalizeCardOptions(JSON.parse(row.data));
       return { ...card, tags: [...(tagsByRule.get(String(card.rule || '')) || [])] };
     });
   };
