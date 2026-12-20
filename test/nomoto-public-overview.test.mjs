@@ -153,11 +153,12 @@ for (const page of PAGES) {
     for (const asset of [
       `v${CURRENT_VERSION}/multiagent-autoloop-${CURRENT_VERSION}.tar.gz`,
       `v${CURRENT_VERSION}/SHA256SUMS-${CURRENT_VERSION}`,
-      `desktop-v${CURRENT_VERSION}/NoMoTo-${CURRENT_VERSION}-macOS-arm64.dmg`,
-      `desktop-v${CURRENT_VERSION}/NoMoTo-${CURRENT_VERSION}-macOS-arm64.dmg.sha256`,
     ]) assert.ok(html.includes(`href="${DL}${asset}"`), `缺下载直链：${asset}`);
-    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${CURRENT_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${CURRENT_VERSION_RE}\\.apk"`));
-    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${CURRENT_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${CURRENT_VERSION_RE}\\.apk\\.sha256"`));
+    for (const suffix of [`.dmg`, `.dmg.sha256`]) {
+      assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}desktop-v${CURRENT_VERSION_RE}(?:-newlogo)?/NoMoTo-${CURRENT_VERSION_RE}-macOS-arm64${suffix}"`), `缺下载直链：desktop${suffix}`);
+    }
+    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${CURRENT_VERSION_RE}(?:-newlogo)?/nomoto-\\d{4}-\\d{2}-\\d{2}-v${CURRENT_VERSION_RE}\\.apk"`));
+    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${CURRENT_VERSION_RE}(?:-newlogo)?/nomoto-\\d{4}-\\d{2}-\\d{2}-v${CURRENT_VERSION_RE}\\.apk\\.sha256"`));
     assert.equal((html.match(/class="pkg-card"/g) || []).length, 3);
     assert.equal((html.match(/SHA-256[：:]\s*<code[^>]*>[0-9a-f]{64}<\/code>/g) || []).length, 3, '三端都要列出 SHA-256 值');
     assert.match(html, page.prevArchive);
