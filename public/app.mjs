@@ -1768,7 +1768,10 @@ document.addEventListener('click', async event => {
       if (!check.ok) throw new Error('产物不存在、无法读取或超过下载上限');
       const link = el('a');
       link.href = url;
-      link.download = '';
+      // 鸿蒙 ArkWeb 会吞掉 nomoto:// 下带 download 属性的点击；改用普通导航，由外层 onLoadIntercept 转原生保存。
+      if (typeof document === 'undefined' || document.documentElement?.dataset?.shell !== 'harmony') {
+        link.download = '';
+      }
       document.body.append(link);
       link.click();
       link.remove();
