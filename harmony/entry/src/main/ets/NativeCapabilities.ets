@@ -242,6 +242,20 @@ export interface NotificationManagerApiLike {
   requestEnableNotification?: (context?: common.UIAbilityContext) => Promise<void>;
 }
 
+class NotificationKitAdapter implements NotificationManagerApiLike {
+  async isNotificationEnabled(): Promise<boolean> {
+    return notificationManager.isNotificationEnabled();
+  }
+
+  async requestEnableNotification(context?: common.UIAbilityContext): Promise<void> {
+    if (context) {
+      await notificationManager.requestEnableNotification(context);
+    } else {
+      await notificationManager.requestEnableNotification();
+    }
+  }
+}
+
 export interface ScanOptionsLike {
   scanTypes: number[];
   enableMultiMode?: boolean;
@@ -933,8 +947,9 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
 
   const requestNotificationPermission = async (frame: BridgeFrameContext): Promise<NotificationPermissionState> => {
     assertTrustedMainFrame(frame);
-    const api = deps?.notificationApi ?? notificationManager;
-    if (!api || typeof api.requestEnableNotification !== 'function') {
+    // ArkTS 禁止把 Kit 命名空间当对象赋值（arkts-no-ns-as-obj），用类实例适配器包装默认 notificationManager 调用。
+    const api: NotificationManagerApiLike = deps?.notificationApi ?? new NotificationKitAdapter();
+    if (typeof api.requestEnableNotification !== 'function') {
       const unavailable: NotificationPermissionState = { ok: false, enabled: false, error: 'NOTIFICATION_KIT_UNAVAILABLE' };
       return unavailable;
     }
