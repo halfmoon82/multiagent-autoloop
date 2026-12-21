@@ -16,6 +16,7 @@ const SITE_HTML = join(SITE_DIR, 'index.html');
 const SITE_HTML_EN = join(SITE_DIR, 'en.html');
 const MANIFEST_PATH = join(REPO, 'docs/design/2026-12-13-nomoto-ade-landing/design-manifest.json');
 const DL = 'https://dl.nomoto.socialmore.net/releases/';
+const DL_RE = DL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const GH_DOCS = 'https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/';
 // 落地页主下载入口必须与仓库当前版本一致：版本号取自 package.json，
 // 否则页面停在上一版本时，「上一版本」归档链接会让写死旧版本的断言继续通过。
@@ -159,8 +160,8 @@ for (const page of PAGES) {
       `desktop-v${CURRENT_VERSION}/NoMoTo-${CURRENT_VERSION}-macOS-arm64.dmg`,
       `desktop-v${CURRENT_VERSION}/NoMoTo-${CURRENT_VERSION}-macOS-arm64.dmg.sha256`,
     ]) assert.ok(html.includes(`href="${DL}${asset}"`), `缺下载直链：${asset}`);
-    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${APP_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${APP_VERSION_RE}\\.apk"`));
-    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${APP_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${APP_VERSION_RE}\\.apk\\.sha256"`));
+    assert.match(html, new RegExp(`href="${DL_RE}app-v${APP_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${APP_VERSION_RE}\\.apk"`));
+    assert.match(html, new RegExp(`href="${DL_RE}app-v${APP_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${APP_VERSION_RE}\\.apk\\.sha256"`));
     assert.equal((html.match(/class="pkg-card"/g) || []).length, 3);
     assert.equal((html.match(/SHA-256[：:]\s*<code[^>]*>[0-9a-f]{64}<\/code>/g) || []).length, 3, '三端都要列出 SHA-256 值');
     assert.match(html, page.prevArchive);
