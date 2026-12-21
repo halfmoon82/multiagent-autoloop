@@ -69,6 +69,10 @@ test('网页浏览器：会话输入框有麦克风按钮；录音→转写→�
   await mic.click();
   await page.waitForFunction(() => document.querySelector('button.voice-mic')?.classList.contains('rec'));
   assert.match(await page.locator('.voice-status').innerText(), /录音中/);
+  await page.evaluate(() => {
+    const form = document.querySelector('form[data-action="session-message"]');
+    form.replaceWith(form.cloneNode(true));
+  });
   await page.waitForTimeout(600);
   await mic.click();
   await page.waitForFunction(() => document.querySelector('form[data-action="session-message"] textarea[name="message"]')?.value.includes('账单 API'), null, { timeout: 15000 });
