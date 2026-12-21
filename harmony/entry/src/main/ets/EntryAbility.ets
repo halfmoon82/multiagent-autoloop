@@ -59,6 +59,8 @@ import type {
   NativeBridgeInvokeParams,
   NativeCapabilitiesBridge,
   NativeCapabilitiesDeps,
+  NotificationManagerApiLike,
+  NotificationPermissionState,
   PersistedConsoleMeta,
   PickerApiLike,
   PushApiLike,
@@ -81,6 +83,7 @@ import type {
 } from './NomotoSchemeHandler';
 
 export const FOLD_BREAKPOINT_VP = 600;
+export const PUSH_TOKEN_SYNC_THROTTLE_MS = 30000;
 export const MAIN_STAGE_PAGE_ROUTE = 'pages/Index';
 export type FoldMode = 'outer' | 'inner';
 
@@ -103,6 +106,8 @@ export const SHELL_PROXY_METHODS: string[] = [
   'checkHarmonyUpdate',
   'getDevicePreferences',
   'setDevicePreferences',
+  'getNotificationPermission',
+  'requestNotificationPermission',
 ];
 
 export interface OpenConsoleWantRoute {
@@ -144,6 +149,7 @@ export interface HarmonyStageRuntimeOptions {
   assetApi?: AssetApiLike;
   userAuthApi?: UserAuthApiLike;
   pushApi?: PushApiLike;
+  notificationApi?: NotificationManagerApiLike;
   scanBarcodeApi?: ScanBarcodeApiLike;
   detectBarcodeApi?: DetectBarcodeApiLike;
   pickerApi?: PickerApiLike;
@@ -155,6 +161,7 @@ export interface HarmonyStageRuntimeOptions {
   pairExchangeImpl?: (req: PairExchangeRequest) => Promise<PairExchangeResult>;
   maxHotInstances?: number;
   webDebugging?: boolean;
+  pushTokenThrottleMs?: number;
 }
 
 export interface ShellOverlayResult {
@@ -246,6 +253,8 @@ export interface HarmonyShellBridge {
   checkHarmonyUpdate: (consoleId: string, currentVersion?: string) => Promise<HarmonyUpdateCheckResult>;
   getDevicePreferences: () => Promise<DevicePreferencesState>;
   setDevicePreferences: (prefs: NativeBridgeInvokeParams) => Promise<DevicePreferencesUpdateResult>;
+  getNotificationPermission: () => Promise<NotificationPermissionState>;
+  requestNotificationPermission: () => Promise<NotificationPermissionState>;
 }
 
 export interface HarmonyStageRuntime {
@@ -400,6 +409,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
   nativeDeps.userAuthApi = options?.userAuthApi;
   nativeDeps.assetApi = options?.assetApi;
   nativeDeps.pushApi = options?.pushApi;
+  nativeDeps.notificationApi = options?.notificationApi;
   nativeDeps.scanBarcodeApi = options?.scanBarcodeApi;
   nativeDeps.detectBarcodeApi = options?.detectBarcodeApi;
   nativeDeps.pickerApi = options?.pickerApi;
@@ -482,6 +492,39 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
   };
   const tabPool = createConsoleTabPool(poolOpts);
   tabPoolRef = tabPool;
+
+  // 解锁或切换/激活标签时为已绑定控制台补注册 PushKit 令牌：按控制台节流、并发去重、失败静默，绝不阻塞主流程。
+  const pushTokenThrottleMs = options?.pushTokenThrottleMs ?? PUSH_TOKEN_SYNC_THROTTLE_MS;
+  const lastPushSyncAt = new Map<string, number>();
+  const pushSyncInFlight = new Set<string>();
+  const ensurePushTokenRegistered = async (consoleId: string, force: boolean): Promise<void> => {
+    const cid = String(consoleId ?? '').trim();
+    if (!cid || !nativeBridge.canAccess() || !nativeBridge.getCachedDeviceToken(cid)) return;
+    const peer = tunnelClient.getPeer(cid);
+    if (!peer || peer.revoked || !peer.deviceToken) return;
+    const now = Date.now();
+    const lastAt = lastPushSyncAt.get(cid) ?? 0;
+    if (!force && pushTokenThrottleMs > 0 && now - lastAt < pushTokenThrottleMs) return;
+    if (pushSyncInFlight.has(cid)) return;
+    lastPushSyncAt.set(cid, now);
+    pushSyncInFlight.add(cid);
+    try {
+      await nativeBridge.registerPushToken(mainFrame, cid);
+    } catch {
+      // 未签发 PushKit 令牌或控制台暂不可达时静默，下个节流窗口再补注册
+    } finally {
+      pushSyncInFlight.delete(cid);
+    }
+  };
+  const syncPushTokenInBackground = (consoleId: string, force = false): void => {
+    void ensurePushTokenRegistered(consoleId, force).catch(() => {});
+  };
+  const syncAllBoundPushTokens = (): void => {
+    const allTabs = tabPool.listTabs();
+    for (let i = 0; i < allTabs.length; i += 1) {
+      syncPushTokenInBackground(allTabs[i].consoleId);
+    }
+  };
 
   const persistConsoleCatalog = async (): Promise<void> => {
     const items: PersistedConsoleMeta[] = tabPool.listTabs().map((t: ConsoleTabState): PersistedConsoleMeta => {
@@ -598,6 +641,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       const res = await nativeBridge.authenticateBiometric(mainFrame);
       if (res.ok) {
         await restorePersistedConsoles();
+        syncAllBoundPushTokens();
       }
       emitStateChange();
       return res;
@@ -622,11 +666,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       shellOverlayExpanded = false;
       await persistConsoleCatalog();
       emitStateChange();
-      try {
-        await nativeBridge.registerPushToken(mainFrame, bound.consoleId);
-      } catch {
-        // 未签发系统 PushKit 令牌时不阻断绑定主流程
-      }
+      await ensurePushTokenRegistered(bound.consoleId, true);
       const out: ShellBindResult = {
         ok: true,
         consoleId: bound.consoleId,
@@ -658,11 +698,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       shellOverlayExpanded = false;
       await persistConsoleCatalog();
       emitStateChange();
-      try {
-        await nativeBridge.registerPushToken(mainFrame, paired.consoleId);
-      } catch {
-        // PushKit availability does not block a successful Wi-Fi pairing.
-      }
+      await ensurePushTokenRegistered(paired.consoleId, true);
       const out: ShellWifiPairResult = {
         ok: true,
         consoleId: paired.consoleId,
@@ -680,6 +716,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       shellOverlayExpanded = false;
       const openInput: OpenTabInput = { consoleId: consoleId };
       const tab = tabPool.openOrActivateTab(openInput);
+      syncPushTokenInBackground(consoleId);
       emitStateChange();
       return tab;
     },
@@ -722,11 +759,20 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
 
     getDevicePreferences: async (): Promise<DevicePreferencesState> => nativeBridge.getDevicePreferences(mainFrame),
 
+    getNotificationPermission: async (): Promise<NotificationPermissionState> => {
+      return nativeBridge.getNotificationPermission(mainFrame);
+    },
+
+    requestNotificationPermission: async (): Promise<NotificationPermissionState> => {
+      return nativeBridge.requestNotificationPermission(mainFrame);
+    },
+
     setDevicePreferences: async (prefs: NativeBridgeInvokeParams): Promise<DevicePreferencesUpdateResult> => {
       const updated = await nativeBridge.setDevicePreferences(mainFrame, prefs);
       // 关闭生物识别门禁后无需再解锁即可访问：此时也要恢复已保存的控制台，否则重启后标签栏是空的（真机实测）。
       if (nativeBridge.canAccess()) {
         await restorePersistedConsoles();
+        syncAllBoundPushTokens();
         emitStateChange();
       }
       return updated;
@@ -774,6 +820,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       shellOverlayExpanded = false;
       const openInput: OpenTabInput = { consoleId: route.consoleId, origin: route.consoleOrigin };
       const tab = tabPool.openOrActivateTab(openInput);
+      syncPushTokenInBackground(route.consoleId);
       const hashRoute = typeof route.route === 'string' ? route.route : '#overview';
       const patch: TabSnapshotPatch = { route: hashRoute };
       tabPool.updateTabSnapshot(route.consoleId, patch);
@@ -823,6 +870,7 @@ function mergeRuntimeOptions(
     assetApi: overrides?.assetApi,
     userAuthApi: overrides?.userAuthApi,
     pushApi: overrides?.pushApi,
+    notificationApi: overrides?.notificationApi,
     scanBarcodeApi: overrides?.scanBarcodeApi,
     detectBarcodeApi: overrides?.detectBarcodeApi,
     pickerApi: overrides?.pickerApi,
@@ -834,6 +882,7 @@ function mergeRuntimeOptions(
     pairExchangeImpl: overrides?.pairExchangeImpl,
     maxHotInstances: overrides?.maxHotInstances,
     webDebugging: overrides?.webDebugging ?? false,
+    pushTokenThrottleMs: overrides?.pushTokenThrottleMs,
   };
   return merged;
 }

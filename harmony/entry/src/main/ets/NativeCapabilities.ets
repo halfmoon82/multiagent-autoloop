@@ -3,6 +3,7 @@
 import type { common } from '@kit.AbilityKit';
 import type { BusinessError } from '@kit.BasicServicesKit';
 import { pushService } from '@kit.PushKit';
+import { notificationManager } from '@kit.NotificationKit';
 import { userAuth } from '@kit.UserAuthenticationKit';
 import { asset } from '@kit.AssetStoreKit';
 import { scanBarcode, scanCore, detectBarcode } from '@kit.ScanKit';
@@ -81,6 +82,12 @@ export interface PushRegistrationReport {
   harmonySelfClassification?: HarmonySelfClassification;
 }
 
+export interface NotificationPermissionState {
+  ok: boolean;
+  enabled: boolean;
+  error?: string;
+}
+
 interface PushTokenUpstreamBody {
   ok?: boolean;
   harmonyPushConfigured?: boolean;
@@ -139,6 +146,7 @@ export type NativeBridgeInvokeResult =
   | BridgeAckResult
   | RevokeCredentialResult
   | PushRegistrationReport
+  | NotificationPermissionState
   | QrDecodeResult
   | HarmonyPeerRecord
   | HarmonyUpdateCheckResult
@@ -227,6 +235,11 @@ export interface AssetApiLike {
 
 export interface PushApiLike {
   getToken?: () => Promise<string>;
+}
+
+export interface NotificationManagerApiLike {
+  isNotificationEnabled?: () => Promise<boolean>;
+  requestEnableNotification?: (context?: common.UIAbilityContext) => Promise<void>;
 }
 
 export interface ScanOptionsLike {
@@ -329,6 +342,7 @@ export interface NativeCapabilitiesDeps {
   userAuthApi?: UserAuthApiLike;
   assetApi?: AssetApiLike;
   pushApi?: PushApiLike;
+  notificationApi?: NotificationManagerApiLike;
   scanBarcodeApi?: ScanBarcodeApiLike;
   detectBarcodeApi?: DetectBarcodeApiLike;
   pickerApi?: PickerApiLike;
@@ -353,6 +367,8 @@ export interface NativeCapabilitiesBridge {
   readConsoleCatalog: (frame: BridgeFrameContext) => Promise<PersistedConsoleMeta[]>;
   revokeConsoleCredential: (frame: BridgeFrameContext, consoleId: string) => Promise<RevokeCredentialResult>;
   registerPushToken: (frame: BridgeFrameContext, consoleId: string, pushToken?: string) => Promise<PushRegistrationReport>;
+  getNotificationPermission: (frame: BridgeFrameContext) => Promise<NotificationPermissionState>;
+  requestNotificationPermission: (frame: BridgeFrameContext) => Promise<NotificationPermissionState>;
   scanQrCode: (frame: BridgeFrameContext) => Promise<QrDecodeResult>;
   pickQrFromGallery: (frame: BridgeFrameContext) => Promise<QrDecodeResult>;
   pairWifiSixDigit: (frame: BridgeFrameContext, input: WifiPairInput) => Promise<HarmonyPeerRecord>;
@@ -889,6 +905,64 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     return out;
   };
 
+  const queryNotificationEnabled = async (): Promise<boolean> => {
+    if (deps?.notificationApi && typeof deps.notificationApi.isNotificationEnabled === 'function') {
+      return Boolean(await deps.notificationApi.isNotificationEnabled());
+    }
+    if (typeof notificationManager.isNotificationEnabled === 'function') {
+      return Boolean(await notificationManager.isNotificationEnabled());
+    }
+    return false;
+  };
+
+  const getNotificationPermission = async (frame: BridgeFrameContext): Promise<NotificationPermissionState> => {
+    assertTrustedMainFrame(frame);
+    try {
+      const enabled = await queryNotificationEnabled();
+      const out: NotificationPermissionState = { ok: true, enabled: enabled };
+      return out;
+    } catch (err) {
+      const failed: NotificationPermissionState = {
+        ok: false,
+        enabled: false,
+        error: String((err as Error)?.message ?? 'NOTIFICATION_QUERY_FAILED'),
+      };
+      return failed;
+    }
+  };
+
+  const requestNotificationPermission = async (frame: BridgeFrameContext): Promise<NotificationPermissionState> => {
+    assertTrustedMainFrame(frame);
+    const api = deps?.notificationApi ?? notificationManager;
+    if (!api || typeof api.requestEnableNotification !== 'function') {
+      const unavailable: NotificationPermissionState = { ok: false, enabled: false, error: 'NOTIFICATION_KIT_UNAVAILABLE' };
+      return unavailable;
+    }
+    try {
+      if (deps?.abilityContext) {
+        await api.requestEnableNotification(deps.abilityContext);
+      } else {
+        await api.requestEnableNotification();
+      }
+      const enabled = await queryNotificationEnabled();
+      const out: NotificationPermissionState = { ok: true, enabled: enabled };
+      return out;
+    } catch (err) {
+      let enabled = false;
+      try {
+        enabled = await queryNotificationEnabled();
+      } catch {
+        // 查询失败时按未开启返回，绝不向壳层抛未捕获异常
+      }
+      const denied: NotificationPermissionState = {
+        ok: false,
+        enabled: enabled,
+        error: String((err as Error)?.message ?? 'NOTIFICATION_REQUEST_FAILED'),
+      };
+      return denied;
+    }
+  };
+
   const registerPushToken = async (
     frame: BridgeFrameContext,
     consoleId: string,
@@ -909,6 +983,17 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
         throw new Error('PUSH_TRANSPORT_UNAVAILABLE: 未绑定控制台通道，无法上报 PushKit 令牌');
       }
       throw new Error('INVALID_PUSH_TOKEN');
+    }
+    if (deps?.tunnelClient && !deps?.sendPushRegistration) {
+      const peer = deps.tunnelClient.getPeer(cleanId);
+      if (!peer || peer.revoked || !peer.deviceToken) {
+        const invalidCred: PushRegistrationReport = {
+          ok: false,
+          platform: HARMONY_PUSH_PLATFORM,
+          harmonySelfClassification: harmonySelfClassification,
+        };
+        return invalidCred;
+      }
     }
     const payload: PushRegistrationPayload = { token: pushToken, platform: 'harmony', consoleId: cleanId };
     if (deps?.sendPushRegistration) {
@@ -1224,6 +1309,10 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
         return revokeConsoleCredential(frame, String(args.consoleId ?? ''));
       case 'registerPushToken':
         return registerPushToken(frame, String(args.consoleId ?? ''), args.pushToken);
+      case 'getNotificationPermission':
+        return getNotificationPermission(frame);
+      case 'requestNotificationPermission':
+        return requestNotificationPermission(frame);
       case 'scanQrCode':
         return scanQrCode(frame);
       case 'pickQrFromGallery':
@@ -1272,6 +1361,8 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     readConsoleCatalog: readConsoleCatalog,
     revokeConsoleCredential: revokeConsoleCredential,
     registerPushToken: registerPushToken,
+    getNotificationPermission: getNotificationPermission,
+    requestNotificationPermission: requestNotificationPermission,
     scanQrCode: scanQrCode,
     pickQrFromGallery: pickQrFromGallery,
     pairWifiSixDigit: pairWifiSixDigit,

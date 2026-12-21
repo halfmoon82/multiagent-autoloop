@@ -36,6 +36,12 @@ export function formatSelfClassificationText(status) {
   return '平台标识：harmony · 华为「工作事项提醒」自分类权益：未配置（未获批前每日通知受系统频控限制）';
 }
 
+export function formatNotificationPermissionPill(enabled) {
+  if (enabled === true) return { text: '通知：已开启', permission: 'granted' };
+  if (enabled === false) return { text: '通知：未开启', permission: 'denied' };
+  return { text: '通知：待核实', permission: 'unknown' };
+}
+
 export function formatRouteBadgeText(routeState) {
   if (routeState === 'p2p') return '点对点直连';
   if (routeState === 'relay') return '官方中转在线';
@@ -115,6 +121,12 @@ export function createHarmonyShellController({ bridge }) {
     checkHarmonyUpdate: consoleId => bridge.checkHarmonyUpdate(consoleId),
     getDevicePreferences: () => bridge.getDevicePreferences(),
     setDevicePreferences: prefs => bridge.setDevicePreferences(prefs),
+    getNotificationPermission: () => (typeof bridge.getNotificationPermission === 'function'
+      ? bridge.getNotificationPermission()
+      : Promise.resolve({ ok: false, enabled: null })),
+    requestNotificationPermission: () => (typeof bridge.requestNotificationPermission === 'function'
+      ? bridge.requestNotificationPermission()
+      : Promise.resolve({ ok: false, enabled: null })),
   };
 }
 
@@ -134,7 +146,7 @@ function mountWhenBridgeReady(waitedMs = 0) {
   setTimeout(() => mountWhenBridgeReady(waitedMs + BRIDGE_WAIT_STEP_MS), BRIDGE_WAIT_STEP_MS);
 }
 
-function mountHarmonyShellDom() {
+export function mountHarmonyShellDom() {
   if (typeof document === 'undefined' || typeof window === 'undefined') return;
   const bridge = window.nomotoHarmonyShell;
   if (!bridge) return;
@@ -143,6 +155,31 @@ function mountHarmonyShellDom() {
 
   let showBindOverlay = false;
   let discoveredWifiHost = { host: '', tcpPort: 0, consoleName: '' };
+  let notificationEnabled = null;
+  let notificationBusy = false;
+
+  function renderNotificationPill() {
+    if (typeof document === 'undefined') return;
+    const pill = $('btn-notify-perm');
+    if (!pill) return;
+    const view = formatNotificationPermissionPill(notificationEnabled);
+    if (pill.textContent !== view.text) pill.textContent = view.text;
+    if (pill.dataset.permission !== view.permission) pill.dataset.permission = view.permission;
+    pill.disabled = notificationBusy;
+  }
+
+  async function refreshNotificationPermission() {
+    try {
+      const res = await ctrl.getNotificationPermission();
+      if (res && typeof res.enabled === 'boolean') {
+        notificationEnabled = res.enabled;
+      }
+    } catch { /* 桥不可用时保持待核实 */ }
+    renderNotificationPill();
+  }
+
+  renderNotificationPill();
+  refreshNotificationPermission();
 
   const applyFold = () => {
     const mode = ctrl.syncFoldMode(window.innerWidth || 800);
@@ -258,6 +295,7 @@ function mountHarmonyShellDom() {
     try {
       const res = await ctrl.authenticateBiometric();
       if (statusEl) statusEl.textContent = res?.ok ? '' : '生物识别未通过，请重试';
+      if (res?.ok) refreshNotificationPermission();
       renderShellState();
     } catch (err) {
       if (statusEl) statusEl.textContent = err?.message || '生物识别暂不可用';
@@ -280,6 +318,21 @@ function mountHarmonyShellDom() {
       if (next) ctrl.switchConsole(next.consoleId);
     }
     renderShellState();
+  });
+
+  $('btn-notify-perm')?.addEventListener('click', async () => {
+    if (notificationBusy) return;
+    notificationBusy = true;
+    renderNotificationPill();
+    try {
+      const res = await ctrl.requestNotificationPermission();
+      if (res && typeof res.enabled === 'boolean') notificationEnabled = res.enabled;
+    } catch {
+      notificationEnabled = false;
+    } finally {
+      notificationBusy = false;
+      renderNotificationPill();
+    }
   });
 
   $('btn-retry-tab')?.addEventListener('click', async () => {
@@ -569,10 +622,13 @@ function mountHarmonyShellDom() {
   // 原生侧状态（恢复控制台、偏好、标签离线等）变化不会主动通知壳页面，只在用户点页面按钮时才重绘，
   // 真机上表现为「状态已解锁却仍显示解锁页」。这里定期比对状态签名，变化才重绘。
   let lastStateSig = '';
+  let notifyPollTick = 0;
   const syncShellState = () => {
     try {
       const sig = JSON.stringify(ctrl.getShellState());
       if (sig !== lastStateSig) { lastStateSig = sig; renderShellState(); }
+      notifyPollTick += 1;
+      if (notifyPollTick % 4 === 0) refreshNotificationPermission();
     } catch { /* 桥暂不可用时下一轮再试 */ }
   };
   if (typeof window.setInterval === 'function') window.setInterval(syncShellState, 800);
