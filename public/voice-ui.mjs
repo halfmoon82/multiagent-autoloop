@@ -56,6 +56,9 @@ export function mountVoiceUi({ document: doc = document, window: win = window, d
 
   function paint() {
     const state = voice?.state || 'idle';
+    if (state !== 'idle' && activeButton && !activeButton.isConnected && locator) {
+      activeButton = currentTarget()?.closest('form')?.querySelector('button.voice-mic') || activeButton;
+    }
     for (const button of doc.querySelectorAll('button.voice-mic')) {
       const mine = state !== 'idle' && button === activeButton;
       const show = mine ? state : 'idle';
