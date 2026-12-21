@@ -308,3 +308,19 @@ test('failed native request-body reads terminate interception without forwarding
   assert.equal(failed, -2);
   assert.equal(f.requests.length, 0);
 });
+
+test('鸿蒙转发路径校验：子目录产物的 %2F / %25 查询参数放行，路径部分编码穿越仍拒绝', async () => {
+  globalThis.__harmonyReworkKits = globalThis.__harmonyReworkKits || {};
+  const mod = await import(arkUrl('HarmonyTunnelClient'));
+  assert.equal(typeof mod.validateHarmonyForwardPath, 'function');
+  const sub = '/api/mobile/sessions/s1/download?path=' + encodeURIComponent('docs/报告 100%.md');
+  assert.equal(mod.validateHarmonyForwardPath(sub), sub, '子目录与百分号文件名的查询参数不得被误判为路径穿越');
+    for (const bad of [
+    '/api/mobile/sessions/s1/%2e%2e/download?path=a.md',
+    '/api/mobile/sessions/s1%2Fdownload?path=a.md',
+    '/api/mobile/sessions/s1/download\\x?path=a.md',
+    '/api/mobile/sessions/s1/download?path=a.md\r\nX-Injected:1',
+  ]) {
+    assert.equal(mod.validateHarmonyForwardPath(bad), null, `非法路径或换行必须拒绝: ${bad}`);
+  }
+});

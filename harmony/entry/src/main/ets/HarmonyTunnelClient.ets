@@ -1039,9 +1039,12 @@ export function parseHarmonyBindUri(raw: string): ParsedHarmonyBind | null {
 }
 
 export function validateHarmonyForwardPath(pathWithQuery: string): string | null {
-  if (typeof pathWithQuery !== 'string') return null;
-  if (/%2f|%5c|%25|\.\./i.test(pathWithQuery)) return null;
-  if (pathWithQuery.startsWith('/api/mobile/')) return pathWithQuery;
+  if (typeof pathWithQuery !== 'string' || /[\0\r\n\\]/.test(pathWithQuery)) return null;
+  // 只对路径部分查编码穿越；子目录产物的 ?path=docs%2F... 必须放行（与安卓 validateMobileForwardPath 同口径）
+  const qIdx = pathWithQuery.indexOf('?');
+  const pathname = (qIdx >= 0 ? pathWithQuery.slice(0, qIdx) : pathWithQuery).split('#')[0];
+  if (/%2e|%2f|%5c|%00|%25|\.\./i.test(pathname)) return null;
+  if (pathname.startsWith('/api/mobile/')) return pathWithQuery;
   if (/^\/mobile\/preview\?ticket=[A-Za-z0-9._~%-]+$/.test(pathWithQuery)) return pathWithQuery;
   return null;
 }
