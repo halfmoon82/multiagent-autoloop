@@ -6,7 +6,8 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
-import { buildRelease, ReleaseError } from '../scripts/release.mjs';
+import { buildRelease, ReleaseError, streamFileSha256Sync } from '../scripts/release.mjs';
+import { validateReleaseNotes } from '../scripts/lib/oss-release-mirror.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -220,4 +221,38 @@ test('发布脚本自身可通过守门（不含触发自身规则的字面量�
   const root = fakeSource();
   put(root, 'scripts/release.mjs', readFileSync(join(REPO, 'scripts/release.mjs'), 'utf8'));
   buildRelease({ sourceRoot: root, outDir: join(workdir(), 'rel') });
+});
+
+test('2.4.2 发行准备生成说明和双语发布页，页面摘要与未改写的实际压缩包一致', () => {
+  const root = fakeSource();
+  put(root, 'package.json', JSON.stringify({ name: 'demo-console', version: '2.4.2' }));
+  for (const name of ['index.html', 'en.html']) {
+    put(root, `scripts/lib/nomoto-site/${name}`, [
+      `<small>Previous v2.4.1 SHA-256: <code data-console-checksum>${'a'.repeat(64)}</code></small>`,
+      `<small>SHA-256: <code>${'b'.repeat(64)}</code></small>`,
+      `<small>SHA-256: <code>${'c'.repeat(64)}</code></small>`,
+    ].join('\n'));
+  }
+  for (const name of ['harness.html', 'robots.txt', 'sitemap.xml', 'llms.txt']) {
+    put(root, `scripts/lib/nomoto-site/${name}`, name);
+  }
+  const out = join(workdir(), 'release');
+  const result = buildRelease({ sourceRoot: root, outDir: out, tarball: true, sha256sums: true, releaseNotes: true });
+  const digest = streamFileSha256Sync(result.tarball).sha256;
+  const notes = readFileSync(result.releaseNotes, 'utf8');
+  validateReleaseNotes(notes, { tag: 'v2.4.2', previousTag: 'v2.4.1' });
+  assert.match(notes, /v2\.4\.1/);
+  assert.match(readFileSync(result.sha256sums, 'utf8'), new RegExp(digest));
+  for (const name of ['index.html', 'en.html']) {
+    const source = readFileSync(join(root, 'scripts/lib/nomoto-site', name), 'utf8');
+    const packaged = readFileSync(join(out, 'scripts/lib/nomoto-site', name), 'utf8');
+    assert.equal(packaged, source, '发行包中的网页必须保留源码字节');
+    const generated = readFileSync(join(result.siteDir, name), 'utf8');
+    assert.match(generated, new RegExp(`SHA-256[：:]\\s*<code[^>]*>${digest}</code>`));
+    assert.equal((generated.match(/SHA-256[：:]\s*<code[^>]*>[0-9a-f]{64}<\/code>/g) || []).length, 3);
+    assert.doesNotMatch(generated, /data-console-checksum/);
+  }
+  for (const name of ['harness.html', 'robots.txt', 'sitemap.xml', 'llms.txt']) {
+    assert.equal(readFileSync(join(result.siteDir, name), 'utf8'), readFileSync(join(root, 'scripts/lib/nomoto-site', name), 'utf8'));
+  }
 });
