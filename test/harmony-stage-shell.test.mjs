@@ -61,6 +61,31 @@ test('默认构建关闭 ArkWeb DevTools，仅显式调试构建（NOMOTO_HARMON
   }
 });
 
+test('生成的 ArkWeb 页面接管网页对话框与文件选择并回传结果', async () => {
+  const buildMod = await import('../scripts/build-harmony.mjs');
+  const indexSource = buildMod.buildIndexPageArkTs();
+
+  for (const required of [
+    '.onConfirm(',
+    '.onAlert(',
+    '.onPrompt(',
+    '.onBeforeUnload(',
+    'result.handleConfirm()',
+    'result.handleCancel()',
+    '.handlePromptConfirm(',
+    '.onShowFileSelector(',
+    'result.handleFileList(',
+  ]) {
+    assert.ok(indexSource.includes(required), `生成的 Index.ets 缺少 ${required}`);
+  }
+  for (const callback of ['.onConfirm((event)', '.onAlert((event)', '.onPrompt((event)', '.onBeforeUnload((event)', '.onShowFileSelector((event)']) {
+    assert.equal(indexSource.split(callback).length - 1, 2, `${callback} 必须同时覆盖 shell 与控制台 Web`);
+  }
+  assert.equal(indexSource.split('this.promptDialogController.close()').length - 1, 2, 'prompt 的取消与确定都必须关闭原生对话框');
+  assert.match(indexSource, /FileSelectorMode\.FileOpenMultipleMode/, '文件多选必须使用 ArkWeb 枚举，不得猜测数字值');
+  assert.doesNotThrow(() => buildMod.verifyArkTsStrictSubset(indexSource, 'entry/src/main/ets/pages/Index.ets'));
+});
+
 test('原生运行时仅在显式 webDebugging=true 时调用 setWebDebuggingAccess(true)，默认关闭', async () => {
   const poolMod = await importArkTsModule('harmony/entry/src/main/ets/ConsoleTabPool.ets');
   const abilityMod = await importArkTsModule('harmony/entry/src/main/ets/EntryAbility.ets');
