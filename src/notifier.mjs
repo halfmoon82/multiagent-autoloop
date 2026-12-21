@@ -3,7 +3,12 @@ import path from 'node:path';
 import { createNodeEventSource } from './node-events.mjs';
 import { withPush } from './push-dispatch.mjs';
 import { getCardRouting } from './card-routing.mjs';
-import { decorateFallbackHumanCard, shouldHideCardFromHumanTodo } from './card-router.mjs';
+import {
+  decorateFallbackHumanCard,
+  shouldHideCardFromHumanTodo,
+  classifyCardSessionScope,
+  buildDecisionCardDedupKey,
+} from './card-router.mjs';
 import { createMemAlertSource } from './mem-throttle.mjs';
 import {
   buildTodoNotification, buildNodeDoneNotification, buildSessionReplyNotification, buildPermissionNotification, isNotifiableNodeEvent, badgeCount,
@@ -105,9 +110,14 @@ export function createConsoleNotifier({ config, server, ...options } = {}) {
     || (config?.root ? createNodeEventSource({ directory: path.join(config.root, 'dag-runs') }) : undefined);
   // 内存告警（PRD 8.2）：读 mem-monitor 状态文件，配置缺省关闭（关闭时不产生任何通知）。
   const fetchAlerts = options.fetchAlerts || (config?.root ? createMemAlertSource({ root: config.root }) : undefined);
-  // 自动退回与控制台共用同一 cardRouting / cardDelegateStore（原始 config 不含 server 装配出的持久化台账）。
-  const effectiveConfig = config && !config.cardDelegateStore && server?.cardDelegateStore
-    ? { ...config, cardDelegateStore: server.cardDelegateStore }
+  // 自动退回与控制台共用同一 cardRouting / cardDelegateStore / sessionDecisions（原始 config 不含 server 装配出的持久化台账）。
+  const effectiveConfig = config
+    ? {
+        ...config,
+        ...(!config.cardDelegateStore && server?.cardDelegateStore ? { cardDelegateStore: server.cardDelegateStore } : {}),
+        ...(!config.sessionDecisions && server?.sessionDecisions ? { sessionDecisions: server.sessionDecisions } : {}),
+        ...(!config.schedulingSessions && server?.schedulingSessions ? { schedulingSessions: server.schedulingSessions } : {}),
+      }
     : config;
   const routing = options.routing !== undefined ? options.routing : server?.cardRouting;
   const notifier = new CardNotifier({ config: effectiveConfig, ...options, routing, notify, fetchSessions, fetchNodeEvents, fetchAlerts, fetchSourceAudits });
@@ -342,6 +352,8 @@ export class CardNotifier {
     }
     this.hubFailures = 0;
 
+    const sessions = await this.sessionList();
+
     // 多设备同步：已被任意设备处理的卡片从本地待办/角标视图移除；失败时沿用上次一致状态。
     await this.loadSharedState();
     let hubOpen = (state?.cards || []).filter(card => card?.state === 'open');
@@ -353,13 +365,46 @@ export class CardNotifier {
     }
     const processed = processedCardKeys(this.sharedSyncState);
     if (processed.size) hubOpen = hubOpen.filter(card => !processed.has(String(card?.id)));
+    let implementationOpen = [];
     if (this.routing) {
       try {
         const delegated = new Set((await this.routing.routeOpenCards(hubOpen)).map(String));
-        hubOpen = hubOpen
-          .filter(card => !delegated.has(String(card.id)) && !shouldHideCardFromHumanTodo(card, this.routing))
+        const remaining = hubOpen.filter(card => !delegated.has(String(card.id)));
+        if (typeof this.routing.reconcileOpenCards === 'function') {
+          const reconciled = this.routing.reconcileOpenCards(remaining, {
+            sessions,
+            sessionDecisions: this.config?.sessionDecisions || null,
+            rawSessions: this.config?.schedulingSessions || null,
+          });
+          implementationOpen = Array.isArray(reconciled?.implementationCards) ? reconciled.implementationCards : [];
+        }
+        hubOpen = remaining
+          .filter(card => !shouldHideCardFromHumanTodo(card, this.routing))
           .map(card => (typeof this.routing.decorateHumanCard === 'function' ? this.routing.decorateHumanCard(card) : (card?.fallbackPresented ? decorateFallbackHumanCard(card) : card)));
       } catch { /* 路由失败不隐藏卡片、不影响通知 */ }
+    } else {
+      const seenDedup = new Set();
+      hubOpen = hubOpen.filter(card => {
+        if (classifyCardSessionScope(card, { sessions }).scope === 'session') return false;
+        const dKey = buildDecisionCardDedupKey(card);
+        if (dKey) {
+          if (seenDedup.has(dKey)) return false;
+          seenDedup.add(dKey);
+        }
+        return true;
+      });
+      if (typeof this.config?.sessionDecisions?.reconcileImplementationTodos === 'function') {
+        implementationOpen = this.config.sessionDecisions.reconcileImplementationTodos(sessions, hubOpen);
+      }
+    }
+    if (implementationOpen.length) {
+      const existingIds = new Set(hubOpen.map(card => String(card?.id)));
+      for (const item of implementationOpen) {
+        if (item && !existingIds.has(String(item.id)) && !processed.has(String(item.id))) {
+          existingIds.add(String(item.id));
+          hubOpen.push(item);
+        }
+      }
     }
     // 后台源码体检待批准确认卡只由主人拍板，不进调度退回路由；与 Hub 开放卡同源计入通知与角标。
     const hubIds = new Set(hubOpen.map(card => String(card?.id)));
@@ -367,7 +412,6 @@ export class CardNotifier {
       .filter(card => !hubIds.has(String(card.id)) && !processed.has(String(card.id)));
     const open = [...hubOpen, ...auditOpen];
     const events = await this.nodeCompletionEvents(state);
-    const sessions = await this.sessionList();
 
     // 待办/待我允许描述符携带 badgeCount（开放待办+未决权限），供 Push Kit 角标 set_num 精确设置（#450）。
     const badge = badgeCount(open, sessions);
