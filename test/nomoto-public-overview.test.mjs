@@ -16,7 +16,7 @@ const SITE_HTML = join(SITE_DIR, 'index.html');
 const SITE_HTML_EN = join(SITE_DIR, 'en.html');
 const MANIFEST_PATH = join(REPO, 'docs/design/2026-12-13-nomoto-ade-landing/design-manifest.json');
 const DL = 'https://dl.nomoto.socialmore.net/releases/';
-const DL_RE = DL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const DL_RE = 'https://dl\\.nomoto\\.socialmore\\.net/releases/';
 const GH_DOCS = 'https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/';
 // 落地页主下载入口必须与仓库当前版本一致：版本号取自 package.json，
 // 否则页面停在上一版本时，「上一版本」归档链接会让写死旧版本的断言继续通过。
@@ -182,6 +182,12 @@ for (const page of PAGES) {
     }
   });
 }
+
+test('下载站前缀正则：主机名中的点号必须全部转义，避免匹配到其他域名', () => {
+  const re = new RegExp(`^${DL_RE}`);
+  assert.ok(re.test(DL));
+  assert.equal(re.test(DL.replaceAll('.', 'X')), false);
+});
 
 test('两页事实一致：版本、下载直链、SHA-256 与统计属性完全相同', () => {
   const zh = readFileSync(SITE_HTML, 'utf8');
