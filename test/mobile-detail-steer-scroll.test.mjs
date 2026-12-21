@@ -3,7 +3,7 @@
 // ②关键盘后输入栏下方悬空。真实 Chromium + 视口缩放模拟 adjustResize 键盘。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from '@playwright/test';
@@ -18,9 +18,11 @@ const browserSkip = (() => {
 
 async function openDetail(t, sessionState) {
   const root = mkdtempSync(path.join(tmpdir(), 'mobile-steer-scroll-'));
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
   const hub = await fakeHub((req, res) => json(res, req.url === '/v1/state' ? { runs: [], cards: [], lines: [], spending: {} } : { ok: true }));
   const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
-  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'server-secret', host: '127.0.0.1', root, deviceAuth, projectRoots: [root] });
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'server-secret', host: '127.0.0.1', root, deviceAuth, projectRoots: [root], rulesFile });
   const url = await listen(server);
   const browser = await chromium.launch({ headless: true });
   t.after(async () => { await browser.close(); await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); });

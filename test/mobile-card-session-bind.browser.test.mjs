@@ -3,7 +3,7 @@
 // 切到同项目另一会话不串卡；回答失败就地报错并保留卡与选项。无 Chromium 时显式跳过。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from '@playwright/test';
@@ -18,18 +18,20 @@ const browserSkip = (() => {
 
 test('浏览器：会话卡按会话归属，回答→卡消失→切会话不串卡；失败保留卡与选项', { skip: browserSkip }, async t => {
   const cards = [
-    { id: 41, title: '会话A的问题', state: 'open', options: ['继续', '结案'], project: '/work/p', lane: 'scheduling:sess-a' },
+    { id: 41, title: '会话A的问题', state: 'open', options: ['继续', '暂缓'], project: '/work/p', lane: 'scheduling:sess-a' },
     { id: 42, title: '会话B的问题', state: 'open', options: ['好', '不好'], project: '/work/p', lane: 'scheduling:sess-b' },
-    { id: 43, title: '规则卡无会话', state: 'open', options: ['是'], project: '/work/other' },
+    { id: 43, title: '规则卡无会话', state: 'open', options: ['继续', '暂停'], project: '/work/other' },
   ];
   const sessions = [
     { id: 'sess-a', kind: 'scheduling', hubSubject: 'scheduling:sess-a', project: '/work/p', status: 'idle', prompt: '调度会话 A', updatedAt: '2026-11-25T02:00:00Z' },
     { id: 'sess-b', kind: 'scheduling', hubSubject: 'scheduling:sess-b', project: '/work/p', status: 'idle', prompt: '调度会话 B', updatedAt: '2026-11-25T01:00:00Z' },
   ];
   const root = mkdtempSync(path.join(tmpdir(), 'mobile-card-bind-ui-'));
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
   const hub = await fakeHub((req, res) => json(res, req.url === '/v1/state' ? { runs: [], cards, lines: [], spending: {} } : { ok: true }));
   const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
-  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'server-secret', host: '127.0.0.1', root, deviceAuth, projectRoots: [root] });
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'server-secret', host: '127.0.0.1', root, deviceAuth, projectRoots: [root], rulesFile });
   const url = await listen(server);
   const browser = await chromium.launch({ headless: true });
   t.after(async () => { await browser.close(); await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); });
@@ -59,8 +61,10 @@ test('浏览器：会话卡按会话归属，回答→卡消失→切会话不�
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();
   await page.locator('#app-main').waitFor({ state: 'visible' });
+  const stateLoaded = page.waitForResponse(res => res.url().endsWith('/api/mobile/api/state') && res.ok());
   await page.locator('[data-tab="sessions"]').click();
   await page.locator('[data-session-id="sess-a"].sessions-item').waitFor({ state: 'visible' });
+  await stateLoaded;
 
   const openSession = id => page.evaluate(sessionId => document.querySelector(`[data-session-id="${sessionId}"].sessions-item`).click(), id);
   const questionText = () => page.evaluate(() => {
@@ -77,7 +81,7 @@ test('浏览器：会话卡按会话归属，回答→卡消失→切会话不�
   assert.match(textA, /问题 1 \/ 1/, '本会话只有 1 道题');
 
   // 回答失败：就地报错，卡与选项保留。
-  await page.evaluate(() => [...document.querySelectorAll('.sessions-option')].find(button => button.textContent === '结案').click());
+  await page.evaluate(() => [...document.querySelectorAll('.sessions-option')].find(button => button.textContent === '暂缓').click());
   await page.evaluate(() => document.querySelector('.sessions-question-submit').click());
   await page.waitForFunction(() => document.querySelector('.sessions-question .status.error')?.textContent?.trim());
   assert.match(await questionText(), /会话A的问题/);

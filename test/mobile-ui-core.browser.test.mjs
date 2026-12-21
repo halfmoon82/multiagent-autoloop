@@ -31,8 +31,10 @@ const browserSkip = (() => {
 test('浏览器：五页渲染真实字段，回答一条待办后列表更新，501 时草稿保留', { skip: browserSkip }, async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'mobile-ui-core-'));
   const profile = mkdtempSync(path.join(tmpdir(), 'mobile-ui-core-profile-'));
+  const todayIso = new Date().toISOString();
   const hubState = {
-    runs: [{ id: 7, rule: '移动控制台 · 设计推进', project: '/work/移动控制台', state: 'claimed', attempts: 0, agent: 'codex', usage: { input: 100, output: 50 }, events: [{ subject: 'dag-ui-core-pages', summary: '开发核心页面' }], createdAt: '2026-11-20T09:00:00+08:00' }],
+    runs: [{ id: 7, rule: '移动控制台 · 设计推进', project: '/work/移动控制台', state: 'claimed', attempts: 0, agent: 'codex', usage: { input: 100, output: 50 }, events: [{ subject: 'dag-ui-core-pages', summary: '开发核心页面' }], createdAt: '2026-11-20T09:00:00+08:00' },
+      { id: 8, rule: '移动控制台 · 设计推进', project: '/work/移动控制台', state: 'done', attempts: 1, agent: 'codex', usage: { input: 100, output: 50, cost: 0.25 }, events: [{ subject: 'dag-ui-core-pages-done', summary: '今日已完成核心任务' }], createdAt: todayIso, finishedAt: todayIso }],
     cards: [{ id: 9, title: '移动网络的访问边界', text: '任意网络还是仅私网？', rule: '移动控制台 · 设计推进', project: '/work/移动控制台', state: 'open', options: ['任意网络', '仅私网'], createdAt: '2026-11-20T09:38:00+08:00' }],
     lines: [{ name: '移动控制台 · 设计推进', paused: null, totals: { running: 1, queued: 0, retrying: 0, unknown: 0, doneToday: 0 } }],
     spending: { today: { tokens: 150, cost: 0.25 } },
