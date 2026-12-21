@@ -500,32 +500,36 @@ test('浏览器：中台不可达自动退避重连，持续连不上进重连�
   // 退避档位走完（1+2+4+8 秒）仍连不上：进带「立即重试」的重连页，页面本体只隐藏不销毁。
   for (const ms of [1000, 2000, 4000, 8000]) {
     await page.clock.runFor(ms);
-    await page.waitForFunction(() => !document.getElementById('reconnect-banner').hidden);
+    await page.waitForFunction(() => !document.getElementById('reconnect-banner').hidden || !document.getElementById('keepalive-banner').hidden);
   }
-  await page.waitForFunction(() => !document.getElementById('reconnect-panel').hidden);
-  assert.match(await page.locator('#reconnect-panel').innerText(), /立即重试/);
-  assert.equal(await page.evaluate(() => document.querySelector('.content').hidden), true);
+  await page.waitForFunction(() => !document.getElementById('keepalive-banner').hidden);
+  assert.match(await page.locator('#keepalive-banner').innerText(), /立即重试/);
+  assert.match(await page.locator('#keepalive-banner').innerText(), /已保留当前页面与输入草稿/);
+  assert.equal(await page.evaluate(() => document.querySelector('.content').hidden), false);
+  assert.equal(await page.evaluate(() => document.getElementById('reconnect-panel').hidden), true);
   assert.equal(await page.evaluate(() => document.getElementById('app-main').hidden), false, '不回锁屏、不要求重新绑定');
+  assert.equal(await page.evaluate(() => document.querySelector('.sessions-composer-input').value), '写了一半的消息');
 
   // 立即重试进行中防止重复点击，失败时留在重连页并显示本地时间与原因。
   const held = Promise.withResolvers();
   holdRetry = held.promise;
-  await page.locator('#reconnect-now').click();
+  await page.locator('#keepalive-retry').click();
   const retryStatus = await page.evaluate(() => {
-    const button = document.getElementById('reconnect-now');
+    const button = document.getElementById('keepalive-retry');
     return { text: button.textContent, disabled: button.disabled };
   });
   holdRetry = null;
   held.resolve();
   assert.deepEqual(retryStatus, { text: '正在重试…', disabled: true });
+  await page.waitForFunction(() => /\d{2}:\d{2}:\d{2} 重试失败：无法连接控制台/.test(document.getElementById('keepalive-banner')?.textContent || ''));
   await page.waitForFunction(() => /\d{2}:\d{2}:\d{2} 重试失败：无法连接控制台/.test(document.getElementById('reconnect-feedback')?.textContent || ''));
-  await page.waitForFunction(() => !document.getElementById('reconnect-panel').hidden && /第 6 次/.test(document.getElementById('reconnect-banner').textContent));
+  await page.waitForFunction(() => !document.getElementById('keepalive-banner').hidden && /第 6 次/.test(document.getElementById('reconnect-banner').textContent));
 
   // 中台恢复：到点自动重连成功，回到原来的会话页，输入保留。
   down = false;
   await page.clock.runFor(15000);
   await page.waitForFunction(() => document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接'));
-  await page.waitForFunction(() => document.getElementById('reconnect-panel').hidden && document.getElementById('reconnect-banner').hidden);
+  await page.waitForFunction(() => document.getElementById('keepalive-banner').hidden && document.getElementById('reconnect-panel').hidden && document.getElementById('reconnect-banner').hidden);
   assert.equal(await page.evaluate(() => document.querySelector('.content').hidden), false);
   assert.equal(await page.evaluate(() => document.getElementById('app-main').dataset.activeTab), 'sessions', '恢复后回到原来的页面');
   assert.equal(await page.evaluate(() => document.querySelector('.sessions-composer-input').value), '写了一半的消息', '重连全程不清空输入');
@@ -535,10 +539,10 @@ test('浏览器：中台不可达自动退避重连，持续连不上进重连�
   down = true;
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
   for (const ms of [1000, 2000, 4000, 8000]) await page.clock.runFor(ms);
-  await page.waitForFunction(() => !document.getElementById('reconnect-panel').hidden);
+  await page.waitForFunction(() => !document.getElementById('keepalive-banner').hidden);
   down = false;
-  await page.locator('#reconnect-now').click();
-  await page.waitForFunction(() => document.getElementById('reconnect-panel').hidden && document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接'));
+  await page.locator('#keepalive-retry').click();
+  await page.waitForFunction(() => document.getElementById('keepalive-banner').hidden && document.getElementById('reconnect-panel').hidden && document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接'));
   assert.equal(await page.evaluate(() => document.getElementById('app-main').dataset.activeTab), 'sessions');
   assert.equal(await page.evaluate(() => window.__onlineDispatches), 2, '「立即重试」恢复同样让各页重取数据，且不重复派发');
   assert.deepEqual(errors, []);
