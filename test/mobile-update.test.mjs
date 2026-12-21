@@ -108,8 +108,10 @@ test('原生更新：清单声明安装权限与受限 FileProvider，插件已�
   assert.match(readFileSync(new URL('../mobile/app/native/java/cool/autoloop/console/MainActivity.java', import.meta.url), 'utf8'), /registerPlugin\(AutoloopUpdate\.class\)/);
   const build = readFileSync(new URL('../mobile/app/build-apk.mjs', import.meta.url), 'utf8');
   assert.match(build, /app-version\.json/);
-  // 2026-12-04 发布口径：App 版本必须与控制台根版本同步（#599 起不再把版本号写死在测试里，避免每次发版必红）。
-  const rootVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
-  assert.match(rootVersion, /^\d+\.\d+\.\d+$/);
-  assert.equal(JSON.parse(readFileSync(new URL('../mobile/app/package.json', import.meta.url), 'utf8')).version, rootVersion);
+  // App 独立发布，版本声明与官网下载入口相互核验。
+  const appVersion = JSON.parse(readFileSync(new URL('../mobile/app/package.json', import.meta.url), 'utf8')).version;
+  assert.match(appVersion, /^\d+\.\d+\.\d+$/);
+  const landing = readFileSync(new URL('../scripts/lib/nomoto-site/index.html', import.meta.url), 'utf8');
+  const appTag = landing.match(/releases\/tag\/app-v(\d+\.\d+\.\d+)"/)?.[1];
+  assert.equal(appTag, appVersion);
 });

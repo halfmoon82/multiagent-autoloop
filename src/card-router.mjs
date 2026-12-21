@@ -38,8 +38,10 @@ const HUB_FAILURE_NOTICE_TEXT_RE = /连续\s*\d+\s*次.{0,20}(?:没跑完|没跑
 const EXHAUSTED_ESCALATION_RE = /穷尽|穷举|均失败|均报错|全部失败|所有方案|已无可行|替代方式.{0,12}(?:失败|报错|未解决|无法|无效|卡住)|换打法.{0,12}(?:失败|报错|未解决|无法|无效|卡住)|(?:满|累计|连续)?\s*[3-9]\s*次.{0,16}(?:失败|报错|仍失败|仍报错|未解决|未恢复|无法|换打法)|重试.{0,10}(?:穷尽|上限|用尽|耗尽)|升级给用户|升级人工|需人工介入|请求人工/i;
 const EXHAUSTED_ATTEMPT_RE = /失败|报错|异常|升级|人工|穷尽|换打法|未解决|卡住/i;
 const NON_EXHAUSTED_GATES = Object.entries(HUMAN_GATES).filter(([gate]) => gate !== 'exhausted');
-const SESSION_THREAD_RE = /^(?:thread:(?:调度会话|设计会话)[^:]*:|(?:scheduling|design):(?!(?:card-delegate|dag):)[0-9a-zA-Z_-]+)/i;
-const SESSION_RULE_RE = /^(?:调度会话|设计会话)(?:执行)?(?:[·:\s-].*)?$/;
+const SESSION_THREAD_RE = /^(?:thread:(?:调度会话|设计会话|普通会话)[^:]*:|(?:scheduling|design|normal):(?!(?:card-delegate|dag):)[0-9a-zA-Z_-]+)/i;
+const SESSION_RULE_RE = /^(?:调度会话|设计会话|普通会话)(?:执行)?(?:[·:\s-].*)?$/;
+const THREAD_KIND_ID_RE = /(?:^|:)(normal|design|scheduling):(?!(?:card-delegate|dag):)([0-9a-zA-Z_-]+)/i;
+const THREAD_ZH_KIND_RE = /^thread:(普通会话|设计会话|调度会话)/;
 
 const hit = (haystack, words) => words.some(word => haystack.includes(word.toLowerCase()));
 
@@ -89,7 +91,7 @@ export function isExhaustedEscalation(card = {}) {
   return Number.isFinite(attempts) && attempts >= 3 && EXHAUSTED_ATTEMPT_RE.test(haystack);
 }
 
-// 调度/设计会话线程（thread:调度会话执行:... 等）发出且带 ≥2 个真实选项的决策卡。
+// 调度/设计/普通会话线程（thread:调度会话执行:... 等）发出且带 ≥2 个真实选项的决策卡。
 export function isSessionDecisionCard(card = {}) {
   if (!card || typeof card !== 'object') return false;
   if (isHubFailureNoticeCard(card)) return false;
@@ -99,7 +101,127 @@ export function isSessionDecisionCard(card = {}) {
   if (threads.some(value => SESSION_THREAD_RE.test(value.trim()))) return true;
   if (SESSION_RULE_RE.test(String(card.rule || '').trim())) return true;
   const kind = String(card.sessionKind || '').trim().toLowerCase();
-  return kind === 'scheduling' || kind === 'design';
+  return kind === 'scheduling' || kind === 'design' || kind === 'normal';
+}
+
+export function isFallbackPresentedCard(card = {}) {
+  if (!card || typeof card !== 'object') return false;
+  return card.fallbackPresented === true
+    || String(card.title ?? '').includes('系统兜底呈报')
+    || String(card.text ?? '').includes('系统兜底呈报');
+}
+
+function normalizeQuestionForDedup(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim().replace(/[?？。！!：:；;，,.\s]+$/g, '').toLowerCase();
+}
+
+// 判定卡片归属范围：
+// - 活跃普通/设计会话（normal/design，未关闭、非 worker）且带 ≥2 个真实选项、非兜底呈报 → scope:'session'（只在会话内）
+// - 孤儿/已关闭普通或设计会话卡、无选项/单选凭据卡、兜底卡、调度会话与 DAG/规则实施卡 → scope:'todo'（进入待我处理，绝不丢待办）
+// - Hub 失败/停止通知卡 → scope:'scheduler'
+export function classifyCardSessionScope(card = {}, { sessions = [] } = {}) {
+  if (!card || typeof card !== 'object') {
+    return { scope: 'todo', sessionKind: null, sessionId: null, liveSession: null };
+  }
+  if (isHubFailureNoticeCard(card)) {
+    return { scope: 'scheduler', sessionKind: null, sessionId: null, liveSession: null };
+  }
+  if (card.sourceAuditId || String(card.id ?? '').startsWith('audit-')) {
+    return { scope: 'todo', sessionKind: null, sessionId: null, liveSession: null };
+  }
+
+  let sessionKind = ['normal', 'design', 'scheduling'].includes(String(card.sessionKind || '').trim().toLowerCase())
+    ? String(card.sessionKind).trim().toLowerCase()
+    : null;
+  let sessionId = typeof card.sessionId === 'string' && card.sessionId.trim() ? card.sessionId.trim() : null;
+
+  const threads = [card.lane, card.thread, card.sourceThread, card.sessionLane]
+    .filter(value => typeof value === 'string' && value.trim())
+    .map(value => value.trim());
+
+  for (const item of threads) {
+    const match = THREAD_KIND_ID_RE.exec(item);
+    if (match) {
+      if (!sessionKind) sessionKind = match[1].toLowerCase();
+      if (!sessionId) sessionId = match[2];
+      break;
+    }
+    const zh = THREAD_ZH_KIND_RE.exec(item);
+    if (zh && !sessionKind) {
+      sessionKind = zh[1] === '普通会话' ? 'normal' : zh[1] === '设计会话' ? 'design' : 'scheduling';
+    }
+  }
+
+  const ruleText = String(card.rule || '').trim();
+  if (!sessionKind && ruleText) {
+    if (/^普通会话(?:执行)?(?:[·:\s-].*)?$/.test(ruleText)) sessionKind = 'normal';
+    else if (/^设计会话(?:执行)?(?:[·:\s-].*)?$/.test(ruleText)) sessionKind = 'design';
+    else if (/^调度会话(?:执行)?(?:[·:\s-].*)?$/.test(ruleText)) sessionKind = 'scheduling';
+  }
+
+  const lane = typeof card.lane === 'string' ? card.lane.trim() : '';
+  const list = Array.isArray(sessions) ? sessions : [];
+  const matched = list.find(item => {
+    if (!item || typeof item !== 'object' || item.workerSession) return false;
+    const sid = String(item.id ?? '').trim();
+    if (!sid) return false;
+    if (sessionId && sid === sessionId) return true;
+    if (lane && item.hubSubject && String(item.hubSubject).trim() === lane) return true;
+    if (lane && (`normal:${sid}` === lane || `design:${sid}` === lane || `scheduling:${sid}` === lane)) return true;
+    return false;
+  }) || null;
+
+  if (matched) {
+    sessionId = String(matched.id);
+    sessionKind = matched.kind || sessionKind;
+  }
+
+  const liveSession = matched && !['closing', 'closed'].includes(matched.status) ? matched : null;
+  const isOptionCard = realDecisionOptions(card).length >= 2;
+  const inSession = Boolean(
+    liveSession
+    && (sessionKind === 'normal' || sessionKind === 'design')
+    && isOptionCard
+    && !isFallbackPresentedCard(card),
+  );
+
+  return {
+    scope: inSession ? 'session' : 'todo',
+    sessionKind,
+    sessionId,
+    liveSession: inSession ? liveSession : null,
+  };
+}
+
+function normalizeBodyForDedup(card = {}) {
+  const primary = [card.text, card.detail, card.background].find(v => typeof v === 'string' && v.trim()) ?? '';
+  const impact = typeof card.impact === 'string' && card.impact.trim() ? card.impact : '';
+  const pNorm = normalizeQuestionForDedup(primary);
+  const iNorm = normalizeQuestionForDedup(impact);
+  if (pNorm && iNorm && pNorm !== iNorm) return `${pNorm}\n${iNorm}`;
+  return pNorm || iNorm;
+}
+
+// 待我处理开放决策卡去重键：仅在同归属域（lane / sessionId / project / rule）且 key 相同（或两者均无 key）、标题与正文规范化后相同、真实选项一致时合并。
+export function buildDecisionCardDedupKey(card = {}) {
+  if (!card || typeof card !== 'object') return '';
+  if (isHubFailureNoticeCard(card)) return '';
+  if (card.sourceAuditId || String(card.id ?? '').startsWith('audit-')) return '';
+  const scope = String(card.lane || card.sessionId || card.project || card.cwd || card.rule || 'global')
+    .trim()
+    .toLowerCase();
+  const title = normalizeQuestionForDedup(card.title ?? card.question);
+  if (!title) return '';
+  const key = String(card.key ?? '').trim();
+  const body = normalizeBodyForDedup(card);
+  const options = realDecisionOptions(card).map(opt => opt.replace(/\s+/g, ' ').trim().toLowerCase());
+  if (options.length >= 2) {
+    return `${scope}\0k:${key}\0q:${title}\0t:${body}\0o:${options.join('|')}`;
+  }
+  if (key && !/^run:\d+:/i.test(key)) {
+    return `${scope}\0k:${key}\0q:${title}\0t:${body}`;
+  }
+  return '';
 }
 
 // 仅对携带结构化收益/代价质量合同的卡片来源（对象 options，或显式携带 background/decisionReason/impact/recommendation/recommendationReason）启用完整收益代价质量门；
@@ -329,9 +451,6 @@ export function shouldHideCardFromHumanTodo(card, routingState = null) {
   }
 
   const status = typeof routingState.status === 'function' ? routingState.status() : routingState;
-  const mode = status?.mode ?? routingState.mode;
-  if (mode !== 'active') return false;
-
   const cardId = String(card.id ?? '');
   const originId = String(card.originId ?? card.id ?? '');
   const hasIn = (collection, value) => {
@@ -342,14 +461,22 @@ export function shouldHideCardFromHumanTodo(card, routingState = null) {
   };
 
   if (
-    card.fallbackPresented === true
-    || String(card.title ?? '').includes('系统兜底呈报')
-    || String(card.text ?? '').includes('系统兜底呈报')
+    isFallbackPresentedCard(card)
     || hasIn(status?.fallbackCardIds ?? routingState.fallbackCardIds, cardId)
     || hasIn(status?.fallbackOriginIds ?? routingState.fallbackOriginIds, originId)
   ) {
     return false;
   }
+
+  if (
+    hasIn(status?.inSessionCardIds ?? routingState.inSessionCardIds, cardId)
+    || hasIn(status?.dedupedCardIds ?? routingState.dedupedCardIds, cardId)
+  ) {
+    return true;
+  }
+
+  const mode = status?.mode ?? routingState.mode;
+  if (mode !== 'active') return false;
 
   if (
     hasIn(status?.suppressedCardIds ?? routingState.suppressedCardIds, cardId)

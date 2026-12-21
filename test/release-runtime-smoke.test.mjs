@@ -1,18 +1,28 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { buildRelease } from '../scripts/release.mjs';
+import { buildRelease, streamFileSha256Sync } from '../scripts/release.mjs';
 
 test('real tarball contains runtime dependencies, mobile assets and portable contracts', { timeout: 180000 }, t => {
   const root = resolve('.');
   const dir = mkdtempSync(join(root, '.release-smoke-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const result = buildRelease({ sourceRoot: root, outDir: join(dir, 'release'), tarball: true });
+  const result = buildRelease({ sourceRoot: root, outDir: join(dir, 'release'), tarball: true, sha256sums: true });
   const unpack = spawnSync('tar', ['-xzf', result.tarball, '-C', dir], { encoding: 'utf8' });
   assert.equal(unpack.status, 0, unpack.stderr);
   const pkg = join(dir, `${result.manifest.name}-${result.manifest.version}`);
+  const manifest = JSON.parse(readFileSync(join(pkg, 'manifest.json'), 'utf8'));
+  assert.deepEqual(manifest, result.manifest);
+  for (const file of manifest.files) {
+    const expected = { sha256: file.sha256, size: file.size };
+    assert.deepEqual(streamFileSha256Sync(join(pkg, file.path)), expected, file.path);
+    assert.deepEqual(streamFileSha256Sync(join(root, file.path)), expected, file.path);
+  }
+  const sums = readFileSync(result.sha256sums, 'utf8');
+  assert.ok(sums.includes(`${streamFileSha256Sync(result.tarball).sha256}  release.tar.gz\n`));
+  assert.ok(sums.includes(`${streamFileSha256Sync(join(pkg, 'manifest.json')).sha256}  manifest.json\n`));
   for (const file of ['mobile/src/features/notifications/index.mjs', 'mobile/app/www/index.html', 'docs/install/portable-agent-contract.md']) {
     assert.ok(existsSync(join(pkg, file)), `missing ${file}`);
   }

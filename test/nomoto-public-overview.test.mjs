@@ -17,10 +17,12 @@ const SITE_HTML_EN = join(SITE_DIR, 'en.html');
 const MANIFEST_PATH = join(REPO, 'docs/design/2026-12-13-nomoto-ade-landing/design-manifest.json');
 const DL = 'https://dl.nomoto.socialmore.net/releases/';
 const GH_DOCS = 'https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/';
-// 落地页主下载入口必须与仓库当前版本一致：版本号取自 package.json，
+// 落地页主下载入口必须与各端当前版本一致：版本号取自各自的 package.json，
 // 否则页面停在上一版本时，「上一版本」归档链接会让写死旧版本的断言继续通过。
 const CURRENT_VERSION = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')).version;
-const CURRENT_VERSION_RE = CURRENT_VERSION.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const APP_VERSION = JSON.parse(readFileSync(join(REPO, 'mobile/app/package.json'), 'utf8')).version;
+const DESKTOP_VERSION = JSON.parse(readFileSync(join(REPO, 'desktop/package.json'), 'utf8')).version;
+const APP_VERSION_RE = APP_VERSION.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const SYSTEM_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const hasBundledChromium = (() => {
@@ -148,21 +150,27 @@ for (const page of PAGES) {
     assert.ok(stats.includes('dl.nomoto.socialmore.net'));
     assert.ok(/预算耗尽态|Budget-exhausted state/.test(stats));
 
-    // 10) 下载区：v当前版本 控制台 / APK / DMG 三直链 + 校验文件 + SHA-256 值；全部 OSS 链接走 dl.；保留 v2.0.0 归档与 GitHub 备用
+    // 10) 下载区：各端当前版本的三直链、校验文件与 SHA-256 值。
     assert.doesNotMatch(html, /href="releases\//, 'OSS 下载链接必须走 dl. 绝对地址');
+    const cards = [...html.matchAll(/<div class="pkg-card">([\s\S]*?)<\/div>/g)].map(match => match[1]);
+    assert.equal(cards.length, 3);
+    const currentLinks = cards.map(card => card.split('<p class="sec-intro"')[0]);
+    assert.ok(currentLinks[0].includes(`href="${DL}v${CURRENT_VERSION}/multiagent-autoloop-${CURRENT_VERSION}.tar.gz"`));
+    assert.ok(currentLinks[1].includes(`href="${DL}app-v${APP_VERSION}/`));
+    assert.ok(currentLinks[2].includes(`href="${DL}desktop-v${DESKTOP_VERSION}/NoMoTo-${DESKTOP_VERSION}-macOS-arm64.dmg"`));
     for (const asset of [
       `v${CURRENT_VERSION}/multiagent-autoloop-${CURRENT_VERSION}.tar.gz`,
       `v${CURRENT_VERSION}/SHA256SUMS-${CURRENT_VERSION}`,
-      `desktop-v${CURRENT_VERSION}/NoMoTo-${CURRENT_VERSION}-macOS-arm64.dmg`,
-      `desktop-v${CURRENT_VERSION}/NoMoTo-${CURRENT_VERSION}-macOS-arm64.dmg.sha256`,
+      `desktop-v${DESKTOP_VERSION}/NoMoTo-${DESKTOP_VERSION}-macOS-arm64.dmg`,
+      `desktop-v${DESKTOP_VERSION}/NoMoTo-${DESKTOP_VERSION}-macOS-arm64.dmg.sha256`,
     ]) assert.ok(html.includes(`href="${DL}${asset}"`), `缺下载直链：${asset}`);
-    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${CURRENT_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${CURRENT_VERSION_RE}\\.apk"`));
-    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${CURRENT_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${CURRENT_VERSION_RE}\\.apk\\.sha256"`));
+    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${APP_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${APP_VERSION_RE}\\.apk"`));
+    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${APP_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${APP_VERSION_RE}\\.apk\\.sha256"`));
     assert.equal((html.match(/class="pkg-card"/g) || []).length, 3);
     assert.equal((html.match(/SHA-256[：:]\s*<code[^>]*>[0-9a-f]{64}<\/code>/g) || []).length, 3, '三端都要列出 SHA-256 值');
     assert.match(html, page.prevArchive);
     assert.ok(html.includes(`href="${DL}v2.0.0/multiagent-autoloop-2.0.0.tar.gz"`));
-    for (const tag of [`v${CURRENT_VERSION}`, `app-v${CURRENT_VERSION}`, `desktop-v${CURRENT_VERSION}`]) {
+    for (const tag of [`v${CURRENT_VERSION}`, `app-v${APP_VERSION}`, `desktop-v${DESKTOP_VERSION}`]) {
       assert.ok(
         [...html.matchAll(/href="([^"]+)"/g)].some((m) => m[1] === `https://github.com/halfmoon82/multiagent-autoloop/releases/tag/${tag}`),
         `GitHub 备用缺 ${tag}`,
