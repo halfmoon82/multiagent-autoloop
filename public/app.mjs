@@ -565,7 +565,11 @@ function replaceKeyedPreserving(containerId, freshNodes, keyAttr, skipKey) {
     if (card && freshNodes.some(node => node.dataset?.[keyAttr] === card.dataset[keyAttr])) pinned = card;
   }
   const composerGrace = Boolean(active && ['INPUT', 'TEXTAREA'].includes(active.tagName) && Date.now() < composerGraceUntil);
-  if (!pinned && active && (active.value || active.isComposing || editingQueue || composerGrace) && ['INPUT', 'TEXTAREA'].includes(active.tagName) && list.contains(active)) {
+  // 手机空输入框也保留原节点：重建后 focus 会重新唤起用户刚收起的软键盘。
+  const focusedComposer = (isHarmonyShell() || window.matchMedia('(pointer: coarse)').matches)
+    && containerId === 'session-workspace-body' && active?.matches?.('form[data-action="session-message"] textarea')
+    && active.closest('[data-ws]')?.dataset.ws !== skipKey;
+  if (!pinned && active && (active.value || active.isComposing || editingQueue || composerGrace || focusedComposer) && ['INPUT', 'TEXTAREA'].includes(active.tagName) && list.contains(active)) {
     const card = active.closest(`[data-${keyAttr}]`);
     if (card && card.dataset[keyAttr] === skipKey) {
       // 提交后本轮：跳过更新，让新消息/新状态立即呈现
@@ -640,8 +644,9 @@ function restoreFocus(info) {
   const form = [...document.querySelectorAll(`form[data-action="${info.action}"]`)].find(item => (item.dataset.id || '') === info.id);
   const input = form?.elements?.[info.name];
   if (!input) return;
-  input.focus({ preventScroll: true });
   if (input === info.element) return;
+  if (isHarmonyShell() || window.matchMedia('(pointer: coarse)').matches) return;
+  input.focus({ preventScroll: true });
   if (info.start !== null && typeof input.setSelectionRange === 'function') { try { input.setSelectionRange(info.start, info.end); } catch { /* 非文本控件 */ } }
 }
 

@@ -128,6 +128,34 @@ try {
   assert.ok(buddyChoices.some(text => text.includes('Hy4 Preview') && text.includes('x0.29')));
   assert.ok(buddyChoices.some(text => text.includes('Hy3') && text.includes('x0.00')));
   assert.equal(buddyChoices.some(text => /hy4flash-free|免费/.test(text)), false);
+  await page.setViewportSize({ width: 390, height: 700 });
+  const adminPosition = await page.evaluate(() => {
+    const input = document.querySelector('[aria-label="WorkBuddy AI 高档"]');
+    input.scrollIntoView({ block: 'center' });
+    input.focus({ preventScroll: true });
+    const scrolls = [];
+    window.__adminScrollParents = [];
+    for (let parent = input.parentElement; parent; parent = parent.parentElement) {
+      if (parent.scrollTop > 0) { window.__adminScrollParents.push(parent); scrolls.push(parent.scrollTop); }
+    }
+    const before = { y: window.scrollY, scrolls };
+    input.value = 'hy3';
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return before;
+  });
+  const adminAfter = await page.evaluate(() => ({
+    focus: document.activeElement?.getAttribute('aria-label'),
+    y: window.scrollY,
+    scrolls: window.__adminScrollParents.map(node => node.scrollTop),
+  }));
+  assert.equal(adminAfter.focus, 'WorkBuddy AI 高档', 'changing a model retains the focused control');
+  assert.equal(adminAfter.y, adminPosition.y, 'changing a model retains page scroll');
+  assert.deepEqual(adminAfter.scrolls, adminPosition.scrolls, 'changing a model retains ancestor scroll');
+  assert.equal(await page.evaluate(() => {
+    const input = document.querySelector('[aria-label="WorkBuddy AI 高档"]');
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return input === document.querySelector('[aria-label="WorkBuddy AI 高档"]');
+  }), true, 'an unchanged form is not rebuilt');
   for (const width of [1104, 1440, 390]) {
     await page.setViewportSize({ width, height: 1000 });
     const clipped = await page.evaluate(() => {

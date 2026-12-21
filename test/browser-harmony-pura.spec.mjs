@@ -226,6 +226,11 @@ const sessionsFake = {
   ],
   async list() { return this.records; },
   async listArchived() { return this.archived; },
+  async send(id, text) {
+    const session = this.records.find(item => item.id === id);
+    session.messages.push({ role: 'user', text }, { role: 'agent', text: `收到：${text}` });
+    return session;
+  },
   async listSessionArtifacts(id) {
     if (!this.records.some(s => s.id === id)) { const err = new Error('会话不存在'); err.status = 404; throw err; }
     return [
@@ -446,6 +451,35 @@ try {
   assert.equal(outerSessionCheck.hasChallengeBtn, true, '外屏会话详情应保留 100 倍挑战入口');
   assert.equal(outerSessionCheck.hasApproveBtn, true, '外屏设计会话应保留放行落盘入口');
 
+  for (const viewport of [{ width: 1264, height: 1848 }, { width: 2584, height: 1828 }]) {
+    await page.setViewportSize(viewport);
+    const focusResult = await page.evaluate(async () => {
+      const { refreshSessions } = await import('/app.mjs');
+      const input = document.querySelector('#session-workspace textarea[name="message"]');
+      input.focus();
+      input.value = '';
+      const originalFocus = HTMLElement.prototype.focus;
+      let focusCalls = 0;
+      HTMLElement.prototype.focus = function (...args) {
+        if (this.matches('textarea[name="message"]')) focusCalls++;
+        return originalFocus.apply(this, args);
+      };
+      try {
+        await refreshSessions({ force: true });
+        const sameInput = input === document.querySelector('#session-workspace textarea[name="message"]');
+        const stillFocused = document.activeElement === input;
+        document.activeElement.blur();
+        await refreshSessions({ force: true });
+        return { sameInput, stillFocused, focusCalls, blurred: document.activeElement.tagName !== 'TEXTAREA' };
+      } finally { HTMLElement.prototype.focus = originalFocus; }
+    });
+    assert.equal(focusResult.sameInput, true, 'polling retains the focused empty composer node');
+    assert.equal(focusResult.stillFocused, true, 'polling retains existing focus without requesting the keyboard');
+    assert.equal(focusResult.focusCalls, 0, 'polling never calls focus on a mobile composer, including after blur');
+    assert.equal(focusResult.blurred, true, 'keyboard dismissal is not undone by polling');
+  }
+  await page.setViewportSize({ width: 1264, height: 1848 });
+
   // 返回列表验证新建会话、三类筛选与已归档入口仍在，再重新点进会话详情
   await page.evaluate(() => document.querySelector('#session-workspace [data-action="harmony-back-sessions"]')?.click());
   await page.waitForFunction(() => document.getElementById('view-sessions')?.dataset.outerSessionPane === 'list');
@@ -457,6 +491,31 @@ try {
   assert.equal(outerListCheck.hasNewBtn, true);
   assert.equal(outerListCheck.kindCount, 3);
   assert.equal(outerListCheck.hasArchiveToggle, true);
+
+  // Native click completion can arrive after pointer capture was lost to the shell.
+  await page.evaluate(() => {
+    const button = document.querySelector('#session-items [data-session="sess-pura-design"] .session-select');
+    button.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch', pointerId: 7 }));
+    button.dispatchEvent(new PointerEvent('lostpointercapture', { bubbles: true, pointerType: 'touch', pointerId: 7 }));
+    button.click();
+  });
+  designSession.title = '外屏轮询更新后的会话';
+  const newOuterSession = { ...designSession, id: 'sess-outer-new', title: '外屏新增会话' };
+  sessionsFake.records.push(newOuterSession);
+  await page.evaluate(async () => { await (await import('/app.mjs')).refreshSessions({ force: true }); });
+  const outerPoll = await page.evaluate(() => ({
+    title: document.querySelector('#session-items [data-session="sess-pura-design"] strong')?.textContent,
+    added: Boolean(document.querySelector('#session-items [data-session="sess-outer-new"]')),
+  }));
+  assert.equal(outerPoll.title, designSession.title, 'outer list updates after native click completion even while hidden');
+  assert.equal(outerPoll.added, true, 'outer polling mounts newly discovered sessions');
+  designSession.title = '外屏手动刷新后的会话';
+  await page.evaluate(async () => {
+    document.querySelector('#session-workspace [data-action="harmony-back-sessions"]')?.click();
+    await (await import('/app.mjs')).manualRefresh();
+  });
+  assert.equal(await page.locator('#session-items [data-session="sess-pura-design"] strong').textContent(), designSession.title, 'manual refresh updates the visible outer list');
+  sessionsFake.records.splice(sessionsFake.records.indexOf(newOuterSession), 1);
 
   await page.evaluate(() => document.querySelector('#session-items .session-item[data-session="sess-pura-design"] .session-select')?.click());
   await page.waitForFunction(() => document.getElementById('view-sessions')?.dataset.outerSessionPane === 'detail');
@@ -696,6 +755,19 @@ try {
   assert.deepEqual(baselineDesktop.navTexts, ['总览', '调度规则', '会话管理', '执行轮次', '待我处理', '管理后台'], '常规桌面页必须保持 6 项基线导航零变化');
   assert.equal(baselineDesktop.dagNavHidden, true, '常规桌面页不得显示鸿蒙专属 DAG 顶级导航项');
   assert.ok(baselineDesktop.visibleMicCount >= 1, '常规桌面页会话输入栏必须原样保留可见 .voice-mic');
+  await page.evaluate(() => {
+    const input = document.querySelector('#session-workspace textarea[name="message"]');
+    input.focus(); input.value = 'desktop Enter focus regression';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelector('#session-workspace')?.textContent.includes('收到：desktop Enter focus regression'));
+  assert.equal(await page.evaluate(async () => {
+    await (await import('/app.mjs')).refreshSessions({ force: true });
+    return document.activeElement === document.querySelector('#session-workspace textarea[name="message"]');
+  }), true, 'desktop Enter send retains focus through polling');
+  await page.keyboard.type('continued typing');
+  assert.equal(await page.locator('#session-workspace textarea[name="message"]').inputValue(), 'continued typing', 'desktop users can continue typing without clicking again');
   assert.deepEqual(pageErrors, [], `浏览器运行期不得抛出未捕获异常：${pageErrors.join('; ')}`);
 } finally {
   if (context) await context.close().catch(() => {});
