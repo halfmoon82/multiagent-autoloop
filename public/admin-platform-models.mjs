@@ -74,7 +74,31 @@ export function initAdmin({ api, toast }) {
   // 一键配置（设计稿 ①–④）：status idle|probing|ready|applied；applied 时 marks 记下被建议改动的格子与理由，before 用于撤回。
   let oneClick = { status: 'idle', result: null, error: '', marks: {}, before: null, run: 0, started: 0 };
 
-  const rerender = () => { if (data) root.replaceChildren(...render()); };
+  let renderedSignature = '';
+  const rerender = () => {
+    if (!data) return;
+    const nodes = render();
+    const signature = JSON.stringify(nodes.map(node => [node.outerHTML,
+      [...node.querySelectorAll('input,textarea,select')].map(field => [field.value, field.checked])]));
+    if (signature === renderedSignature) return;
+    const active = root.contains(document.activeElement) ? document.activeElement : null;
+    const label = active?.getAttribute('aria-label');
+    const scrolls = [];
+    for (let parent = root; parent; parent = parent.parentElement) scrolls.push([parent, parent.scrollTop, parent.scrollLeft]);
+    const pageX = window.scrollX; const pageY = window.scrollY;
+    root.replaceChildren(...nodes);
+    renderedSignature = signature;
+    const replacement = active?.id ? document.getElementById(active.id)
+      : label ? root.querySelector(`[aria-label="${CSS.escape(label)}"]`) : null;
+    if (replacement && !replacement.disabled) {
+      replacement.focus({ preventScroll: true });
+      if (typeof active.selectionStart === 'number' && typeof replacement.setSelectionRange === 'function') {
+        replacement.setSelectionRange(active.selectionStart, active.selectionEnd);
+      }
+    }
+    for (const [node, top, left] of scrolls) { node.scrollTop = top; node.scrollLeft = left; }
+    window.scrollTo(pageX, pageY);
+  };
   const change = mutate => { mutate(draft); error = ''; rerender(); };
 
   function switchPanel() {
@@ -438,7 +462,7 @@ export function initAdmin({ api, toast }) {
       data = next; limit = limitData; limitDraft = limitData ? String(limitData.maxSessions) : '';
       draft = initialDraft(data); oneClick = { ...oneClick, status: oneClick.result ? 'ready' : 'idle', marks: {}, before: null }; error = ''; limitError = limitData ? '' : '上限读取失败，请刷新重试'; rerender();
     }
-    catch (failure) { root.replaceChildren(el('div', 'dialog-error', `读取失败：${failure.message}`)); }
+    catch (failure) { renderedSignature = ''; root.replaceChildren(el('div', 'dialog-error', `读取失败：${failure.message}`)); }
   }
 
   return { load, loaded: () => Boolean(data) };

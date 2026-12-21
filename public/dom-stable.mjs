@@ -19,6 +19,8 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
   document.addEventListener('pointerdown', event => { pressTarget = event.target; }, true);
   document.addEventListener('pointerup', () => { pressTarget = null; }, true);
   document.addEventListener('pointercancel', () => { pressTarget = null; }, true);
+  document.addEventListener('lostpointercapture', () => { pressTarget = null; }, true);
+  document.addEventListener('click', () => { pressTarget = null; }, true);
   // 窗口外释放收不到 pointerup（鼠标无隐式捕获，拖选复制极易拖出窗口）：
   // 窗口失焦即清，否则 pressTarget 残留会让容器永久冻结、内容永不过期
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
