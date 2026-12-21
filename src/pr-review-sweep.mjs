@@ -13,10 +13,11 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import {
-  MAX_REVIEW_ROUNDS, buildReviewReport, buildReviewRequest, canonicalizeRepo, extractFindingsSummary, parsePrCreate, parseReviewVerdict,
+  MAX_REVIEW_ROUNDS, buildReviewReport, buildReviewRequest, canonicalizeRepo, extractFindingsSummary, parsePrCreate, parseReviewVerdict, summaryTail,
   prNumberFromEventId, prNumberFromSubject, prNumberFromText, repoAliasesFor, repoFromRemote, resolvePrRoute, reviewRoundsExhausted, sameRepo,
 } from './pr-review-chain.mjs';
 import { parseHubReviewHolder } from './review-claim.mjs';
+import { readFinalMessage } from './run-output.mjs';
 
 export const SWEEP_STATE_FILE = 'pr-review-chain-state.json';
 export const CLAIM_RELEASE_AUDIT_FILE = 'pr-review-claim-releases.jsonl';
@@ -358,6 +359,26 @@ function realHeadSha(value) {
   const s = typeof value === 'string' ? value.trim() : '';
   if (!s || /^(?:rework-|merge-retry-)/i.test(s)) return null;
   return s;
+}
+
+const runOrder = run => runFinishedAt(run) || Number(run?.id) || 0;
+
+// run 的结论：先按中台 summary 判；认不出时读本机执行目录里的完整最终回复再判一次
+// （中台 summary 只留最后一条消息的第一行，换行丢失或结论落在后面几行时 summary 里根本没有结论）。
+const runVerdictCache = new WeakMap();
+function runVerdict(root, run) {
+  if (run && typeof run === 'object' && runVerdictCache.has(run)) return runVerdictCache.get(run);
+  let text = String(run?.summary ?? '');
+  let verdict = parseReviewVerdict(text);
+  if (verdict.kind === 'unknown' && root) {
+    let full = null;
+    try { full = readFinalMessage({ root, runId: run?.id }); } catch { full = null; }
+    const fromFull = full ? parseReviewVerdict(full) : null;
+    if (fromFull && fromFull.kind !== 'unknown') { text = full; verdict = fromFull; }
+  }
+  const value = { text, verdict };
+  if (run && typeof run === 'object') runVerdictCache.set(run, value);
+  return value;
 }
 
 function extractHeadShaFromRun(run) {
@@ -1073,7 +1094,7 @@ export function createPrReviewSweeper({
   const stateFile = path.join(root, SWEEP_STATE_FILE);
 
   async function sweep() {
-    const result = { requested: [], reported: [], reworked: [], healed: [], releasedClaims: [], errors: [] };
+    const result = { requested: [], reported: [], reworked: [], healed: [], releasedClaims: [], unparsed: [], reconciled: [], errors: [] };
     const cancelledRunIds = new Set();
     const effectiveStuckMs = resolveStuckReviewMs(stuckReviewMs);
     const effectiveSilenceMs = resolveReviewSilenceMs(reviewSilenceMs, effectiveStuckMs);
@@ -1269,7 +1290,7 @@ export function createPrReviewSweeper({
         }
         if (!pending) {
           pending = item.pendingWake[wakeKey] = {
-            repo, wakeKey, verdict, text, runId: positiveInt(runId), reportKey, reportVerdict, attempts: 0, markPr: Boolean(repo && !['changes', 'rework-empty'].includes(verdict)),
+            repo, wakeKey, verdict, text, runId: positiveInt(runId), reportKey, reportVerdict, attempts: 0, markPr: Boolean(repo && !['changes', 'rework-empty', 'unparsed'].includes(verdict)),
           };
         }
         if (pending.deliveredAt && reportKey && pending.reportKey !== reportKey) {
@@ -1406,13 +1427,93 @@ export function createPrReviewSweeper({
         if (!hit) continue; // 不是本巡检登记的 PR（人工或其他会话触发），不插手
         const { item, route, review } = hit;
         const reportKey = `run-${run.id}`;
-        if (state.reported[reportKey]) continue;
+        const prior = state.reported[reportKey];
+        // 旧版解析把有结论的轮次误标为 unknown（本机已累积 59 条）。未对账过的 unknown 记录重新判一次；
+        // 对账后写 reconciled，之后不再重复。
+        if (prior && (prior.verdict !== 'unknown' || prior.reconciled)) continue;
         if (Object.values(item.pendingWake || {}).some(pending => pending.reportKey === reportKey)) continue;
-        const verdict = parseReviewVerdict(run.summary);
-        if (item.done && (verdict.kind === 'changes' || verdict.kind === 'rework-done')) continue;
-        const findingsSummary = extractFindingsSummary(run.summary);
-        const round = Number(item.round) || 1;
+        const { text: verdictText, verdict } = runVerdict(root, run);
         const subject = route.subject(number);
+        if (prior) {
+          // 只对账仍在跟踪、且之后没有审阅/返工轮给出有效结论的那一轮：已被后续轮次取代的旧结论重放只会多派返工。
+          const superseded = runs.some(other => other !== run && other?.state === 'done'
+            && (matchesPrRule(other.rule, route.reviewRule) || matchesPrRule(other.rule, route.reworkRule))
+            && runPrNumber(other) === number && runOrder(other) > runOrder(run)
+            && !['unknown', 'skipped'].includes(runVerdict(root, other).verdict.kind));
+          // 仍认不出结论的旧记录只对账该 PR 最近的一轮（之后有任何已完成的审阅/返工轮就算过时），免得连续几轮都去打扰作者。
+          const laterDone = verdict.kind === 'unknown' && runs.some(other => other !== run && other?.state === 'done'
+            && (matchesPrRule(other.rule, route.reviewRule) || matchesPrRule(other.rule, route.reworkRule))
+            && runPrNumber(other) === number && runOrder(other) > runOrder(run));
+          if (item.done || superseded || laterDone || (verdict.kind === 'unknown' && !review)) { prior.reconciled = true; continue; }
+          // 结论审的是旧提交、PR 已前进到新提交（#294：7a5c901 的 CHANGES 被吞，080cdcb 无人复审）：
+          // 不按旧 findings 派返工，改为对当前提交重新请求审阅。同 head 的原审阅事件 ID 已被 Hub 去重，换新 ID。
+          // 登记项里的 reviewHead 可能还是旧提交（作者推了新提交、自愈阶段尚未刷新），重放前必须查 GitHub 当前 head；
+          // 查不到就保留 unknown 记录待下轮对账，既不重放也不标记完成，免得同一轮既按旧 findings 返工又对新提交派审阅。
+          const actionable = review && ['changes', 'clean', 'needs-owner'].includes(verdict.kind);
+          const reviewedHead = review ? (extractHeadShaFromRun(run) || realHeadSha(item.reviewHead)) : null;
+          let currentHead = null;
+          if (actionable) {
+            let livePr = null;
+            try { livePr = await lookupWithRepoAliases(lookupPr, { repo: item.repo, head: item.branch, project: item.project }); }
+            catch (error) {
+              result.errors.push(`${item.repo} PR #${number}：对账前查 PR 当前 head 失败，保留待对账：${error.message}`);
+              continue;
+            }
+            currentHead = realHeadSha(livePr?.headSha);
+            if (!livePr?.number || !currentHead) {
+              result.errors.push(`${item.repo} PR #${number}：对账前未查到 PR 当前 head，保留待对账`);
+              continue;
+            }
+          }
+          if (reviewedHead && currentHead && reviewedHead !== currentHead) {
+            const busy = runs.some(other => matchesPrRule(other?.rule, route.reviewRule) && runPrNumber(other) === number
+              && !TERMINAL_RUN_STATES.has(String(other?.state ?? '').toLowerCase()));
+            if (!busy) {
+              const roundNum = Number(item.round) || 1;
+              const event = buildReviewRequest({
+                repo: item.repo, pr: number, branch: item.branch, headSha: currentHead, session: item.session, project: item.project,
+                round: roundNum, type: route.reviewType, subject,
+                ...(item.overLimitReviewActive ? { overLimit: true } : {}),
+                ...(roundNum >= 2 && item.priorReview ? { priorReview: item.priorReview } : {}),
+              });
+              event.id = `${event.id}:reconcile-${run.id}`;
+              event.summary = `PR #${number} 旧结论对账后对新提交重新审阅`;
+              // 投递失败保留原 unknown 记录，下轮重试对账（不能删记录，否则下轮会按旧 findings 派返工）。
+              try { await postEvent(event); }
+              catch (error) { result.errors.push(`${item.repo} PR #${number}：对账重审投递失败：${error.message}`); continue; }
+              item.reviewHead = currentHead; delete item.reviewHeadPending;
+              item.lastHealAt = at;
+              result.healed.push(number);
+            }
+            item.releaseLegacyClaim = true;
+            result.reconciled.push(number);
+            log(`[pr-review-chain] 对账旧 unknown 记录：${item.repo || ''} PR #${number} run ${run.id} 实为 ${verdict.kind}（审的是旧提交 ${String(reviewedHead).slice(0, 8)}），${busy ? '已有在途审阅' : '对当前提交重新请求审阅'}`);
+            state.reported[reportKey] = { at, pr: number, repo: item.repo, verdict: verdict.kind, reconciled: true, staleHead: reviewedHead };
+            continue;
+          }
+          delete state.reported[reportKey];
+          result.reconciled.push(number);
+          if (review) item.releaseLegacyClaim = true;
+          log(`[pr-review-chain] 对账旧 unknown 记录：${item.repo || ''} PR #${number} run ${run.id} 重新判定为 ${verdict.kind}，补做回传`);
+        }
+        if (item.done && (verdict.kind === 'changes' || verdict.kind === 'rework-done')) continue;
+        const findingsSummary = extractFindingsSummary(verdictText);
+        const round = Number(item.round) || 1;
+        // 审阅轮跑完却认不出结论是异常：不能当「无需回传」静默结案，否则返工、合并、复审全都不触发，
+        // 占位也没人收（2026-12-19 实证 run 67180，本机已累积 59 条）。回传作者会话并附输出尾部，
+        // 由作者判断重审或交主人；送达后才写 reported（verdict: unparsed），送达失败按回传重试上限重试。
+        if (review && verdict.kind === 'unknown' && !item.done) {
+          item.unparsedReviewRun = String(run.id);
+          // 这轮可能没走到「释放占位」那一步；新式 holder 按 run 终态自动释放，旧式单段 holder 在无在途审阅时释放。
+          item.releaseLegacyClaim = true;
+          result.unparsed.push(number);
+          log(`[pr-review-chain] ${item.repo || ''} PR #${number} 审阅 run ${run.id} 已结束但认不出结论，回传作者会话`);
+          const text = buildReviewReport({ verdict: { kind: 'unparsed', stage: 'review', runId: run.id, tail: summaryTail(verdictText) }, pr: number, round });
+          const formatted = item.repo ? text.replace(`PR #${number}`, `${item.repo} PR #${number}`) : text;
+          try { await queueWake(item, 'unparsed', formatted, { runId: run.id, reportKey, scope: positiveInt(run.id) || round }); }
+          catch (error) { result.errors.push(`${item.repo} PR #${number}：未识别结论回传失败：${error.message}`); }
+          continue;
+        }
         try {
           // 项目自带闭环（审阅规则自己发返工）时只转告结论；轮次按审阅结论计数
           let overrideReportVerdict = null;
@@ -1481,7 +1582,7 @@ export function createPrReviewSweeper({
             let priorReview = item.priorReview || null;
             if (!priorReview || Number(priorReview.round) !== round) {
               const prevReviewRun = [...runs]
-                .filter(r => matchesPrRule(r?.rule, route.reviewRule) && r?.state === 'done' && runPrNumber(r) === number && parseReviewVerdict(r.summary).kind === 'changes')
+                .filter(r => matchesPrRule(r?.rule, route.reviewRule) && r?.state === 'done' && runPrNumber(r) === number && runVerdict(root, r).verdict.kind === 'changes')
                 .sort((a, b) => (runFinishedAt(b) || Number(b.id) || 0) - (runFinishedAt(a) || Number(a.id) || 0))[0];
               if (prevReviewRun) priorReview = buildPriorReviewClue(root, prevReviewRun, { round, headSha: baselineHead, verdict: 'changes' });
               if (priorReview) item.priorReview = priorReview;
@@ -1523,13 +1624,15 @@ export function createPrReviewSweeper({
               scope: positiveInt(run.id) || round,
             });
           } else {
-            state.reported[reportKey] = { at, pr: number, repo: item.repo, verdict: verdict.kind };
+            state.reported[reportKey] = { at, pr: number, repo: item.repo, verdict: verdict.kind, ...(verdict.kind === 'unknown' ? { reconciled: true } : {}) };
           }
         } catch (error) { result.errors.push(`${item.repo} PR #${number}：回传失败：${error.message}`); }
       }
 
       // 从 PR 当前有效占位解析真实 holder（hub-pr-review-<runId>-<attempt>），仅当对应 Hub run 已终态或刚被僵死取消时精确释放并留审计。
-      const reconcileTerminalClaims = async (item, { trigger = 'terminal-run' } = {}) => {
+      // releaseLegacy：旧式单段占位 hub-pr-review-<号> 不带 runId，无法按 run 终态判定；只在调用方确认
+      // 该 PR 没有在途审阅 run、且这条占位来自一轮认不出结论/对账过的审阅时才释放（#294 的 7a5c901 占位）。
+      const reconcileTerminalClaims = async (item, { trigger = 'terminal-run', releaseLegacy = false } = {}) => {
         if (!inspectClaim || !releaseClaim || !item?.number || item.done) return;
         let claimState;
         try { claimState = await inspectClaim({ repo: item.repo, pr: item.number }); }
@@ -1577,7 +1680,7 @@ export function createPrReviewSweeper({
             } catch (error) {
               result.errors.push(`${item.repo} PR #${item.number}：释放终态占位 ${holder} 失败：${error.message}`);
             }
-          } else if (trigger === 'stuck-cancel' && holder === `hub-pr-review-${item.number}`) {
+          } else if ((trigger === 'stuck-cancel' || releaseLegacy) && holder === `hub-pr-review-${item.number}`) {
             try {
               const rel = await releaseClaim({ repo: item.repo, pr: item.number, holder });
               if (rel?.ok !== false) {
@@ -1588,8 +1691,8 @@ export function createPrReviewSweeper({
                   holder,
                   runId: null,
                   attempt: null,
-                  runState: 'stuck-cancelled',
-                  trigger: 'stuck-cancel',
+                  runState: trigger === 'stuck-cancel' ? 'stuck-cancelled' : 'unparsed-idle',
+                  trigger: trigger === 'stuck-cancel' ? 'stuck-cancel' : 'unparsed-verdict',
                 };
                 appendClaimReleaseAudit(root, record);
                 result.releasedClaims.push(record);
@@ -1673,7 +1776,10 @@ export function createPrReviewSweeper({
           log(`[pr-review-chain] 审阅僵死自愈：${item.repo} PR #${item.number} 取消 run ${stuck.id}，按同 head 重投（第 ${retries + 1} 次）`);
           continue;
         }
-        await reconcileTerminalClaims(item);
+        const releaseLegacy = Boolean(item.releaseLegacyClaim && route
+          && !inflight.some(run => matchesPrRule(run.rule, route.reviewRule)));
+        await reconcileTerminalClaims(item, { releaseLegacy });
+        if (releaseLegacy) delete item.releaseLegacyClaim;
         if (item.done || item.stuck || !route || withinHealGrace) continue;
         const busy = inflight.length > 0;
         if (busy) continue;
@@ -1732,7 +1838,7 @@ export function createPrReviewSweeper({
         // 死锁 b：最新审阅结论 CLEAN 但过了宽限仍 open。
         const latestReview = runs.filter(run => matchesPrRule(run.rule, route.reviewRule) && run.state === 'done' && runPrNumber(run) === item.number)
           .sort((a, b) => (runFinishedAt(b) || 0) - (runFinishedAt(a) || 0))[0];
-        if (!latestReview || parseReviewVerdict(latestReview.summary).kind !== 'clean') continue;
+        if (!latestReview || runVerdict(root, latestReview).verdict.kind !== 'clean') continue;
         const finishedAt = runFinishedAt(latestReview);
         // 结论先于最近一次 head 前进重派 → 它审的是旧 head，不能作为「当前 head 审过未合并」的依据
         if (item.reheadAt && finishedAt && finishedAt <= item.reheadAt) continue;
