@@ -4,13 +4,38 @@
 // 3) release 构建权限保持零新增（不申请通知控制器等多余权限）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const mainFrame = { isMainFrame: true, origin: 'nomoto://console' };
+const WORKSPACE_TMP_BASE = path.join(repoRoot, '.harmony-test-tmp');
+
+function makeWorkspaceTempDir(prefix) {
+  mkdirSync(WORKSPACE_TMP_BASE, { recursive: true });
+  return mkdtempSync(path.join(WORKSPACE_TMP_BASE, prefix));
+}
+
+function cleanupWorkspaceTempDir(dir) {
+  rmSync(dir, { recursive: true, force: true });
+  try {
+    if (existsSync(WORKSPACE_TMP_BASE) && readdirSync(WORKSPACE_TMP_BASE).length === 0) {
+      rmSync(WORKSPACE_TMP_BASE, { recursive: true, force: true });
+    }
+  } catch { /* 并发清理时忽略 */ }
+}
+
+function makeRepoFixture(tempRoot) {
+  for (const rel of ['harmony', 'public', 'mobile/src']) {
+    cpSync(path.join(repoRoot, rel), path.join(tempRoot, rel), { recursive: true });
+  }
+  mkdirSync(path.join(tempRoot, 'mobile/app/www'), { recursive: true });
+  cpSync(path.join(repoRoot, 'mobile/app/www/icon.svg'), path.join(tempRoot, 'mobile/app/www/icon.svg'));
+  cpSync(path.join(repoRoot, 'package.json'), path.join(tempRoot, 'package.json'));
+  return tempRoot;
+}
 
 function readRepoText(relPath) {
   return readFileSync(path.join(repoRoot, relPath), 'utf8');
@@ -20,6 +45,13 @@ async function importArkTsModule(relPath) {
   const { compileArkTsSource } = await import('../scripts/build-harmony.mjs');
   const jsCode = compileArkTsSource(readRepoText(relPath), relPath);
   return import(`data:text/javascript;base64,${Buffer.from(jsCode, 'utf8').toString('base64')}`);
+}
+
+function withoutHolderNotificationApi(source) {
+  return source.replace(
+    /(class NativeDepsHolder implements NativeCapabilitiesDeps \{[\s\S]*?)  notificationApi\?: NotificationManagerApiLike;\n/,
+    '$1',
+  );
 }
 
 function makeAssetStore() {
@@ -253,4 +285,127 @@ test('release 构建零多余权限且 verifyHarmonyContract 全绿', async () =
   ]);
   const report = await buildMod.verifyHarmonyContract({ repoRoot });
   assert.equal(report.ok, true);
+});
+
+test('通知权限默认分支：未注入 notificationApi 时直接调用 notificationManager，不把命名空间当对象', async () => {
+  const { compileArkTsSource } = await import('../scripts/build-harmony.mjs');
+  const relPath = 'harmony/entry/src/main/ets/NativeCapabilities.ets';
+  const runnable = compileArkTsSource(readRepoText(relPath), relPath);
+  const calls = [];
+  const stubbed = runnable.replace(
+    /const notificationManager = \{\};/,
+    `const notificationManager = {
+      async isNotificationEnabled() { return globalThis.__harmonyNotifyMock.enabled; },
+      async requestEnableNotification(ctx) { globalThis.__harmonyNotifyMock.calls.push(ctx ?? null); globalThis.__harmonyNotifyMock.enabled = true; },
+    };`,
+  );
+  assert.notEqual(stubbed, runnable, '测试夹具必须能替换 NotificationKit 默认桩');
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(stubbed, 'utf8').toString('base64')}`);
+  const mock = { enabled: false, calls };
+  globalThis.__harmonyNotifyMock = mock;
+  try {
+    const bridge = mod.createNativeCapabilitiesBridge({
+      abilityContext: { abilityInfo: { bundleName: 'cool.autoloop.console.hm' } },
+    });
+    const before = await bridge.invoke(mainFrame, 'getNotificationPermission');
+    assert.deepEqual(before, { ok: true, enabled: false });
+    const after = await bridge.invoke(mainFrame, 'requestNotificationPermission');
+    assert.equal(calls.length, 1, '默认分支必须直接调用 notificationManager.requestEnableNotification');
+    assert.equal(calls[0]?.abilityInfo?.bundleName, 'cool.autoloop.console.hm');
+    assert.deepEqual(after, { ok: true, enabled: true });
+  } finally {
+    delete globalThis.__harmonyNotifyMock;
+  }
+});
+
+test('ArkTS 静态守门：拦截 Kit 命名空间当对象使用（arkts-no-ns-as-obj）', async () => {
+  const buildMod = await import('../scripts/build-harmony.mjs');
+  assert.equal(typeof buildMod.verifyArkTsNoNamespaceAsObject, 'function', '构建脚本必须导出 verifyArkTsNoNamespaceAsObject');
+
+  const header = "import { notificationManager } from '@kit.NotificationKit';\nimport { common } from '@kit.AbilityKit';\n";
+  for (const bad of [
+    'const api = deps?.notificationApi ?? notificationManager;',
+    'const api = notificationManager;',
+    'consume(notificationManager);',
+    'const opts = { notificationManager };',
+    'const list = [notificationManager];',
+  ]) {
+    assert.throws(
+      () => buildMod.verifyArkTsNoNamespaceAsObject(`${header}${bad}`, 'NativeCapabilities.ets'),
+      /arkts-no-ns-as-obj/,
+      `必须拦截命名空间当对象：${bad}`,
+    );
+  }
+  assert.throws(
+    () => buildMod.verifyArkTsNoNamespaceAsObject(
+      "import { notificationManager as nm } from '@kit.NotificationKit';\nconst api = nm;",
+      'NativeCapabilities.ets',
+    ),
+    /arkts-no-ns-as-obj/,
+    '别名导入的命名空间当对象也必须拦截',
+  );
+
+  assert.doesNotThrow(() => buildMod.verifyArkTsNoNamespaceAsObject(`${header}
+    async function ok(ctx: common.UIAbilityContext): Promise<void> {
+      if (typeof notificationManager.isNotificationEnabled === 'function') {
+        await notificationManager.requestEnableNotification(ctx);
+      }
+    }
+  `, 'NativeCapabilities.ets'), '直接静态调用与类型位置引用不得误报');
+});
+
+test('ArkTS 静态守门：拦截 class implements 接口缺字段（NativeDepsHolder 漏 notificationApi）', async () => {
+  const buildMod = await import('../scripts/build-harmony.mjs');
+  assert.equal(typeof buildMod.verifyArkTsImplementsContract, 'function', '构建脚本必须导出 verifyArkTsImplementsContract');
+
+  const entryDir = path.join(repoRoot, 'harmony/entry/src/main/ets');
+  const entryFile = path.join(entryDir, 'EntryAbility.ets');
+  const original = readRepoText('harmony/entry/src/main/ets/EntryAbility.ets');
+  const missingField = withoutHolderNotificationApi(original);
+  assert.notEqual(missingField, original, '必须能构造缺失 notificationApi 的 EntryAbility 样本');
+  assert.throws(
+    () => buildMod.verifyArkTsImplementsContract(missingField, entryFile, { repoRoot }),
+    /arkts-implements-missing-member[\s\S]*notificationApi/,
+    'NativeDepsHolder 缺少 notificationApi 字段时必须报错',
+  );
+  assert.doesNotThrow(() => buildMod.verifyArkTsImplementsContract(original, entryFile, { repoRoot }));
+  assert.doesNotThrow(() => buildMod.verifyArkTsImplementsContract(
+    readRepoText('harmony/entry/src/main/ets/HarmonyTunnelClient.ets'),
+    path.join(entryDir, 'HarmonyTunnelClient.ets'),
+    { repoRoot },
+  ));
+});
+
+test('verifyHarmonyContract 在临时副本上拦截命名空间当对象与 Holder 缺字段回归', async () => {
+  const buildMod = await import('../scripts/build-harmony.mjs');
+  const tempRoot = makeWorkspaceTempDir('harmony-arkts-ns-holder-');
+  try {
+    makeRepoFixture(tempRoot);
+    const nativePath = path.join(tempRoot, 'harmony/entry/src/main/ets/NativeCapabilities.ets');
+    const entryPath = path.join(tempRoot, 'harmony/entry/src/main/ets/EntryAbility.ets');
+    const nativeOrig = readFileSync(nativePath, 'utf8');
+    const entryOrig = readFileSync(entryPath, 'utf8');
+
+    const nsRegression = nativeOrig.replace(
+      'const api: NotificationManagerApiLike = deps?.notificationApi ?? new NotificationKitAdapter();',
+      'const api = deps?.notificationApi ?? notificationManager;',
+    );
+    assert.notEqual(nsRegression, nativeOrig, '必须能构造 ?? notificationManager 回归样本');
+    writeFileSync(nativePath, nsRegression, 'utf8');
+    await assert.rejects(
+      () => buildMod.verifyHarmonyContract({ repoRoot: tempRoot }),
+      /arkts-no-ns-as-obj/,
+      'verifyHarmonyContract 必须拦截 ?? notificationManager 回归',
+    );
+    writeFileSync(nativePath, nativeOrig, 'utf8');
+
+    writeFileSync(entryPath, withoutHolderNotificationApi(entryOrig), 'utf8');
+    await assert.rejects(
+      () => buildMod.verifyHarmonyContract({ repoRoot: tempRoot }),
+      /arkts-implements-missing-member[\s\S]*notificationApi/,
+      'verifyHarmonyContract 必须拦截 NativeDepsHolder 缺字段回归',
+    );
+  } finally {
+    cleanupWorkspaceTempDir(tempRoot);
+  }
 });

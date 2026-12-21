@@ -64,8 +64,11 @@ import type {
   PersistedConsoleMeta,
   PickerApiLike,
   PushApiLike,
+  PushRegistrationPayload,
+  PushRegistrationReport,
   QrDecodeResult,
   RevokeCredentialResult,
+  SaveArtifactFn,
   ScanBarcodeApiLike,
   UserAuthApiLike,
 } from './NativeCapabilities';
@@ -895,12 +898,15 @@ class NativeDepsHolder implements NativeCapabilitiesDeps {
   userAuthApi?: UserAuthApiLike;
   assetApi?: AssetApiLike;
   pushApi?: PushApiLike;
+  notificationApi?: NotificationManagerApiLike;
   scanBarcodeApi?: ScanBarcodeApiLike;
   detectBarcodeApi?: DetectBarcodeApiLike;
   pickerApi?: PickerApiLike;
+  sendPushRegistration?: (consoleId: string, payload: PushRegistrationPayload) => Promise<PushRegistrationReport>;
   biometricVerify?: () => Promise<BiometricAuthResult>;
   scanBarcodeImpl?: () => Promise<string[]>;
   pickQrImpl?: () => Promise<string[]>;
+  saveArtifactImpl?: SaveArtifactFn;
 }
 
 export class EntryAbility extends UIAbility {

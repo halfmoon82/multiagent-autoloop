@@ -454,6 +454,139 @@ export function verifyArkTsStrictSubset(rawSource, filename = 'module.ets') {
       throw new Error(`ArkTS 严格模式禁止 [${rule.id}] (${filename}:${lineNo}): ${rule.reason} -> "${match[0].trim()}"`);
     }
   }
+  verifyArkTsNoNamespaceAsObject(rawSource, filename);
+  return true;
+}
+
+function extractKitNamespaceBindings(rawSource) {
+  const names = new Set();
+  const importRe = /^\s*import\s+(?!type\b)([\s\S]+?)\s+from\s+['"](?:@kit\.[^'"]+|@ohos\/[^'"]+)['"];?\s*$/gm;
+  for (const match of String(rawSource ?? '').matchAll(importRe)) {
+    const clause = match[1];
+    const openBrace = clause.indexOf('{');
+    const closeBrace = clause.lastIndexOf('}');
+    if (openBrace < 0 || closeBrace <= openBrace) continue;
+    for (const part of clause.slice(openBrace + 1, closeBrace).split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed || trimmed.startsWith('type ')) continue;
+      const bits = trimmed.split(/\s+as\s+/);
+      const localName = (bits[1] || bits[0]).trim();
+      if (/^[a-z_$][A-Za-z0-9_$]*$/.test(localName)) names.add(localName);
+    }
+  }
+  return [...names];
+}
+
+// hvigor 真实编译器报 arkts-no-ns-as-obj：@kit.* 导入的命名空间不能作为值赋给变量、参与 ?? 回退或当参数传递，
+// 只允许直接做静态成员/类型访问（如 notificationManager.requestEnableNotification(...)）。
+export function verifyArkTsNoNamespaceAsObject(rawSource, filename = 'module.ets') {
+  const namespaces = extractKitNamespaceBindings(rawSource);
+  if (namespaces.length === 0) return true;
+  const withoutImports = String(rawSource ?? '')
+    .replace(/^\s*import[\s\S]+?from\s+['"][^'"]+['"];?(?=[ \t]*(?:\r?\n|$))/gm, m => m.replace(/[^\n]/g, ' '));
+  const sanitized = neutralizeArkTsLiteralsAndComments(withoutImports);
+  for (const ns of namespaces) {
+    const pattern = new RegExp(`(?<![.\\w$])${ns}(?![\\w$])(?!\\s*[.:])`);
+    const match = pattern.exec(sanitized);
+    if (match) {
+      const lineNo = sanitized.slice(0, match.index).split('\n').length;
+      throw new Error(`ArkTS 严格模式禁止 [arkts-no-ns-as-obj] (${filename}:${lineNo}): 禁止把 Kit 命名空间 ${ns} 当对象使用，请直接调用 ${ns}.<method>(...) 或用类实例适配器包装直接调用`);
+    }
+  }
+  return true;
+}
+
+function findMatchingBrace(text, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < text.length; i += 1) {
+    if (text[i] === '{') depth += 1;
+    else if (text[i] === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function extractTopLevelMemberNames(body) {
+  const names = new Set();
+  let depth = 0;
+  let current = '';
+  const flush = () => {
+    const stmt = current.trim();
+    current = '';
+    if (!stmt) return;
+    const match = /^(?:(?:public|private|protected|readonly|static|async|abstract|declare|override)\s+)*(?:get\s+|set\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\??\s*(?=[:(=])/.exec(stmt);
+    if (match && match[1] !== 'constructor') names.add(match[1]);
+  };
+  for (const ch of body) {
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    if ((ch === ';' || ch === '\n') && depth === 0) flush();
+    else current += ch;
+  }
+  flush();
+  return names;
+}
+
+function collectLocalInterfaces(sanitized) {
+  const interfaces = new Map();
+  const re = /(?:export\s+)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s+extends\s+[^{]+)?\s*\{/g;
+  for (const match of sanitized.matchAll(re)) {
+    const openIdx = match.index + match[0].lastIndexOf('{');
+    const closeIdx = findMatchingBrace(sanitized, openIdx);
+    if (closeIdx > openIdx) interfaces.set(match[1], sanitized.slice(openIdx + 1, closeIdx));
+  }
+  return interfaces;
+}
+
+function collectRelativeImportedInterfaces(filename, repoRoot) {
+  const resolvedFile = path.isAbsolute(filename) ? filename : path.join(repoRoot, filename);
+  const baseDir = path.dirname(resolvedFile);
+  const imported = new Map();
+  const rawSource = readFileSync(resolvedFile, 'utf8');
+  const importRe = /^\s*import\s+(?!type\b)([\s\S]+?)\s+from\s+['"](\.\/[^'"]+)['"];?\s*$/gm;
+  for (const match of rawSource.matchAll(importRe)) {
+    const spec = match[2];
+    const depPath = spec.endsWith('.ets') ? path.resolve(baseDir, spec) : path.resolve(baseDir, `${spec}.ets`);
+    if (!existsSync(depPath)) continue;
+    const depSanitized = neutralizeArkTsLiteralsAndComments(readFileSync(depPath, 'utf8'));
+    for (const [name, body] of collectLocalInterfaces(depSanitized)) {
+      imported.set(name, body);
+    }
+  }
+  return imported;
+}
+
+// 轻量类型契约守门：stripTypeScriptTypes + vm.Script 不做类型检查，类 implements 接口漏声明可选字段
+// （如 NativeDepsHolder 漏 notificationApi）会在 hvigor 真机编译才暴露，这里提前拦截。
+export function verifyArkTsImplementsContract(rawSource, filename = 'module.ets', { repoRoot = DEFAULT_REPO_ROOT } = {}) {
+  const sanitized = neutralizeArkTsLiteralsAndComments(rawSource);
+  const localInterfaces = collectLocalInterfaces(sanitized);
+  const classRe = /\bclass\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s+extends\s+[^{]+?)?\s+implements\s+([^{]+)\{/g;
+  let importedInterfaces = null;
+  for (const match of sanitized.matchAll(classRe)) {
+    const className = match[1];
+    const openIdx = match.index + match[0].lastIndexOf('{');
+    const closeIdx = findMatchingBrace(sanitized, openIdx);
+    if (closeIdx <= openIdx) continue;
+    const classMembers = extractTopLevelMemberNames(sanitized.slice(openIdx + 1, closeIdx));
+    const ifaceNames = match[2].split(',').map(item => item.trim().split('<')[0].trim()).filter(Boolean);
+    for (const ifaceName of ifaceNames) {
+      let ifaceBody = localInterfaces.get(ifaceName);
+      if (!ifaceBody) {
+        if (!importedInterfaces) importedInterfaces = collectRelativeImportedInterfaces(filename, repoRoot);
+        ifaceBody = importedInterfaces.get(ifaceName);
+      }
+      if (!ifaceBody) continue;
+      for (const member of extractTopLevelMemberNames(ifaceBody)) {
+        if (!classMembers.has(member)) {
+          const lineNo = sanitized.slice(0, match.index).split('\n').length;
+          throw new Error(`ArkTS implements 契约缺字段 [arkts-implements-missing-member] (${filename}:${lineNo}): class ${className} implements ${ifaceName} 缺少成员 "${member}"`);
+        }
+      }
+    }
+  }
   return true;
 }
 
@@ -1135,7 +1268,9 @@ export async function verifyHarmonyContract({ repoRoot = DEFAULT_REPO_ROOT } = {
   // 编译语法与契约行为自检
   compileArkTsSource(readFileSync(path.join(repoRoot, 'harmony/hvigorfile.ts'), 'utf8'), 'harmony/hvigorfile.ts', { repoRoot });
   for (const etsRel of REQUIRED_HARMONY_FILES.filter(f => f.endsWith('.ets'))) {
-    compileArkTsSource(readFileSync(path.join(repoRoot, etsRel), 'utf8'), etsRel, { repoRoot });
+    const etsSource = readFileSync(path.join(repoRoot, etsRel), 'utf8');
+    compileArkTsSource(etsSource, etsRel, { repoRoot });
+    verifyArkTsImplementsContract(etsSource, etsRel, { repoRoot });
   }
 
   // 合成临时 Stage 工作区（严格位于工作区内，禁写 /tmp）并核验所有 $profile/$string/$color/$media 与 pages/Index.ets 完整性
