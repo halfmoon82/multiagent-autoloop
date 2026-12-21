@@ -4,7 +4,7 @@
 // 无 Chromium 时显式跳过。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from '@playwright/test';
@@ -27,6 +27,10 @@ test('浏览器：退回调度入待代理列表，Hub 不可用时可读重试�
   const events = [];
   const resolves = [];
   const root = mkdtempSync(path.join(tmpdir(), 'card-quick-actions-browser-'));
+  const project = mkdtempSync(path.join(tmpdir(), 'card-quick-project-'));
+  mkdirSync(path.join(project, '.git'));
+  for (const card of cards) card.project = project;
+  t.after(() => rmSync(project, { recursive: true, force: true }));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const hub = await fakeHub((req, res, body) => {
     let payload = {};
@@ -47,7 +51,7 @@ test('浏览器：退回调度入待代理列表，Hub 不可用时可读重试�
   const delegateStore = createCardDelegateStore({ file: path.join(root, 'card-delegates.json') });
   const server = createConsoleServer({
     hubUrl: hub.url, ownerKey: 'owner-key', sourceKey: 'source-key', host: '127.0.0.1',
-    root, deviceAuth, cardDelegateStore: delegateStore, projectRoots: [root],
+    root, deviceAuth, cardDelegateStore: delegateStore, projectRoots: [project],
   });
   const url = await listen(server);
   const browser = await chromium.launch({ headless: true });
