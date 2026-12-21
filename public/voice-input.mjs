@@ -1,3 +1,4 @@
+import { t, i18nTable } from './i18n.mjs';
 // 网页版语音输入：环境检查 → 录音 → 上传控制台转写接口 → 文字交给调用方写入输入框。
 // 依赖全部注入（不碰全局），便于 Node 测试；识别文字只经 onText 回调，永不自动发送。
 export const VOICE_MAX_SECONDS = 60;
@@ -5,7 +6,7 @@ export const STATUS_CACHE_MS = 60000;
 export const TRANSCRIBE_PATH = '/api/speech/transcribe';
 export const STATUS_PATH = '/api/speech/status';
 
-export const MESSAGES = {
+export const MESSAGES = i18nTable({
   insecure: '浏览器只允许在 HTTPS 或 localhost 页面使用麦克风。请通过 HTTPS 地址访问控制台。',
   unsupported: '当前浏览器不支持录音，请换用最新版 Chrome、Edge、Safari 或 Firefox。',
   noMic: '没有检测到麦克风。请接入麦克风后再试。',
@@ -17,7 +18,7 @@ export const MESSAGES = {
   failed: '转写失败，请重试。',
   offline: '无法连接控制台，请重试。',
   empty: '没有识别到内容，请靠近麦克风再试一次。',
-};
+});
 
 const MIME_CANDIDATES = ['audio/webm', 'audio/mp4', 'audio/ogg'];
 export function pickRecordMime(MediaRecorderCtor) {
@@ -170,7 +171,7 @@ export function browserDeps(fetchImpl = (...args) => globalThis.fetch(...args)) 
   return {
     fetchStatus: async () => {
       const response = await fetchImpl(STATUS_PATH, { headers: { 'x-console-request': '1' } });
-      if (!response.ok) throw new Error(`状态查询失败（${response.status}）`);
+      if (!response.ok) throw new Error(t('状态查询失败（{0}）', response.status));
       return response.json();
     },
     upload: async blob => {

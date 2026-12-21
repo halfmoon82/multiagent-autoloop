@@ -1,7 +1,8 @@
+import { t } from './i18n.mjs';
 import { el } from './views.mjs';
 export function openRuleForm({ rule, agents, sources, projects = [], api, onSaved }) {
   const dialog = document.getElementById('rule-dialog'); const container = document.getElementById('rule-form-container');
-  const form = el('form', 'dialog-form'); const title = el('h2', '', rule ? '编辑调度规则' : '新建调度规则'); title.id = 'rule-dialog-title';
+  const form = el('form', 'dialog-form'); const title = el('h2', '', rule ? t('编辑调度规则') : t('新建调度规则')); title.id = 'rule-dialog-title';
   const grid = el('div', 'form-grid');
   const fields = {};
   function field(name, label, type = 'text', options = {}) {
@@ -12,23 +13,23 @@ export function openRuleForm({ rule, agents, sources, projects = [], api, onSave
     if (options.hint) { const small = el('small', '', options.hint); box.append(input, small); } else box.append(input);
     fields[name] = input; grid.append(box); return input;
   }
-  field('name', '规则名称', 'text', { placeholder: '例如：每日项目摘要' });
-  const trigger = field('trigger', '触发方式', 'select'); trigger.append(new Option('定时执行', 'cron'), new Option('外部事件', 'event'));
-  field('cron', 'Cron 表达式', 'text', { placeholder: '0 9 * * *', hint: '例如每天 09:00；时区沿用中台配置' });
-  const source = field('source', '事件来源', 'select', { optional: true }); sources.forEach(item => source.append(new Option(item.name, item.id)));
-  field('types', '事件类型', 'text', { optional: true, placeholder: 'issues.opened, issues.edited', hint: '多个类型用逗号分隔' });
-  const agent = field('to', '执行 Agent', 'select'); agents.forEach(item => agent.append(new Option(`${item.name} · ${item.access}`, item.id)));
-  const cwd = field('cwd', '工作目录', 'select', { full: true });
-  cwd.append(new Option('选择项目工作区', ''));
+  field('name', t('规则名称'), 'text', { placeholder: t('例如：每日项目摘要') });
+  const trigger = field('trigger', t('触发方式'), 'select'); trigger.append(new Option(t('定时执行'), 'cron'), new Option(t('外部事件'), 'event'));
+  field('cron', t('Cron 表达式'), 'text', { placeholder: '0 9 * * *', hint: t('例如每天 09:00；时区沿用中台配置') });
+  const source = field('source', t('事件来源'), 'select', { optional: true }); sources.forEach(item => source.append(new Option(item.name, item.id)));
+  field('types', t('事件类型'), 'text', { optional: true, placeholder: 'issues.opened, issues.edited', hint: t('多个类型用逗号分隔') });
+  const agent = field('to', t('执行 Agent'), 'select'); agents.forEach(item => agent.append(new Option(`${item.name} · ${item.access}`, item.id)));
+  const cwd = field('cwd', t('工作目录'), 'select', { full: true });
+  cwd.append(new Option(t('选择项目工作区'), ''));
   for (const project of projects) cwd.append(new Option(project.label || project.name, project.path));
-  if (rule?.cwd && !projects.some(project => project.path === rule.cwd)) cwd.append(new Option(`未配置 · ${rule.cwd}`, rule.cwd));
-  field('prompt', '处理说明', 'textarea', { full: true, placeholder: '要完成什么、怎样算完成、哪些事必须先问人' });
-  field('parallel', '并发上限（可留空）', 'number', { optional: true, hint: '填写后按事件对象区分事项' });
-  const resumeBox = el('label', 'field'); const resume = el('input'); resume.type = 'checkbox'; resume.name = 'resume'; const resumeLabel = el('span', '', '续接上一轮的会话'); resumeBox.append(resumeLabel, resume, el('small', '', '长期任务建议关闭，改为从磁盘状态恢复'));
+  if (rule?.cwd && !projects.some(project => project.path === rule.cwd)) cwd.append(new Option(t('未配置 · {0}', rule.cwd), rule.cwd));
+  field('prompt', t('处理说明'), 'textarea', { full: true, placeholder: t('要完成什么、怎样算完成、哪些事必须先问人') });
+  field('parallel', t('并发上限（可留空）'), 'number', { optional: true, hint: t('填写后按事件对象区分事项') });
+  const resumeBox = el('label', 'field'); const resume = el('input'); resume.type = 'checkbox'; resume.name = 'resume'; const resumeLabel = el('span', '', t('续接上一轮的会话')); resumeBox.append(resumeLabel, resume, el('small', '', t('长期任务建议关闭，改为从磁盘状态恢复')));
   grid.append(resumeBox);
-  const actions = el('div', 'dialog-actions'); const cancel = el('button', 'button secondary', '取消'); cancel.type = 'button'; cancel.addEventListener('click', () => dialog.close());
-  const submit = el('button', 'button primary', rule ? '保存规则' : '创建规则'); submit.type = 'submit'; actions.append(cancel, submit);
-  form.append(title, el('p', 'subtle', '保存前会使用当前版本校验，失败不会改动正式规则。'), grid, actions);
+  const actions = el('div', 'dialog-actions'); const cancel = el('button', 'button secondary', t('取消')); cancel.type = 'button'; cancel.addEventListener('click', () => dialog.close());
+  const submit = el('button', 'button primary', rule ? t('保存规则') : t('创建规则')); submit.type = 'submit'; actions.append(cancel, submit);
+  form.append(title, el('p', 'subtle', t('保存前会使用当前版本校验，失败不会改动正式规则。')), grid, actions);
   if (rule) {
     fields.name.value = rule.name; fields.name.readOnly = true; fields.cwd.value = rule.cwd; fields.prompt.value = rule.prompt; fields.to.value = rule.to; fields.parallel.value = rule.parallel || ''; resume.checked = !!rule.resume;
     const isCron = !!rule.when?.cron; fields.trigger.value = isCron ? 'cron' : 'event'; fields.cron.value = rule.when?.cron || ''; fields.source.value = rule.when?.source || sources[0]?.id; fields.types.value = (rule.when?.types || []).join(', ');

@@ -1,9 +1,10 @@
+import { t, i18nTable } from './i18n.mjs';
 // 网页版语音输入的 DOM 层：事件委托处理所有 button.voice-mic，同一时间只允许一个输入框在录音。
 // 文字只写入目标输入框（光标处插入并触发 input 事件以保存草稿/自动增高），永不自动发送。
 import { createWebVoice, browserDeps, insertAtCursor, VOICE_MAX_SECONDS } from './voice-input.mjs';
 
 const ICON = { idle: '🎤', checking: '…', recording: '■', transcribing: '…' };
-const LABEL = { idle: '语音输入', checking: '正在检查语音环境', recording: '停止录音', transcribing: '正在转写' };
+const LABEL = i18nTable({ idle: '语音输入', checking: '正在检查语音环境', recording: '停止录音', transcribing: '正在转写' });
 
 function targetOf(button, doc) {
   if (button.dataset.voiceTarget) return doc.getElementById(button.dataset.voiceTarget);
@@ -36,7 +37,7 @@ export function mountVoiceUi({ document: doc = document, window: win = window, d
     node.append(doc.createTextNode(message));
     if (kind !== 'info') {
       const close = doc.createElement('button');
-      close.type = 'button'; close.className = 'voice-hint-close'; close.textContent = '关闭'; close.setAttribute('aria-label', '关闭提示');
+      close.type = 'button'; close.className = 'voice-hint-close'; close.textContent = t('关闭'); close.setAttribute('aria-label', t('关闭提示'));
       close.addEventListener('click', () => { node.hidden = true; });
       node.append(close);
     }
@@ -69,8 +70,8 @@ export function mountVoiceUi({ document: doc = document, window: win = window, d
       const locked = state !== 'idle' && !mine; // 其他输入框的按钮在录音期间不可用
       if (button.disabled !== locked) button.disabled = locked;
       const status = button.nextElementSibling?.classList?.contains('voice-status') ? button.nextElementSibling : null;
-      if (mine && show === 'recording') setText(statusOf(button), `● 录音中 ${pad(Math.floor(seconds / 60))}:${pad(seconds % 60)} / 最长 ${VOICE_MAX_SECONDS} 秒`);
-      else if (mine && show === 'transcribing') setText(statusOf(button), '转写中…');
+      if (mine && show === 'recording') setText(statusOf(button), t('● 录音中 {0}:{1} / 最长 {2} 秒', pad(Math.floor(seconds / 60)), pad(seconds % 60), VOICE_MAX_SECONDS));
+      else if (mine && show === 'transcribing') setText(statusOf(button), t('转写中…'));
       else if (status) setText(status, '');
     }
   }
@@ -105,13 +106,13 @@ export function mountVoiceUi({ document: doc = document, window: win = window, d
         if (state === 'recording') { seconds = 0; ticker = setInterval(() => { seconds += 1; paint(); }, 1000); }
         if (state === 'error' && activeButton) {
           const button = activeButton.isConnected ? activeButton : doc.querySelector('button.voice-mic');
-          if (button) showHint(button, detail?.message || '语音输入失败，请重试。', 'bad');
+          if (button) showHint(button, detail?.message || t('语音输入失败，请重试。'), 'bad');
         }
         if (state === 'idle' || state === 'error') { paint(); if (state === 'error') { activeButton = null; } return; }
         paint();
       },
       onText: text => {
-        if (!insert(text) && activeButton?.isConnected) showHint(activeButton, '输入框已刷新，识别结果未能写入，请重新录一次。', 'warn');
+        if (!insert(text) && activeButton?.isConnected) showHint(activeButton, t('输入框已刷新，识别结果未能写入，请重新录一次。'), 'warn');
       },
     });
   }

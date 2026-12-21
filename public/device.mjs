@@ -1,15 +1,16 @@
+import { t, i18nTable, onLangChange, locale } from './i18n.mjs';
 // 网页设备授权管理后台：一次性二维码、设备列表、解除授权与审计。
 // 所有文本走 textContent，不拼接不可信 HTML；令牌只在生成时展示一次，不写入页面持久化结构。
 // 绑定只由设备端提交：网页生成真实二维码并等待设备扫码，绝不代替设备点击绑定而丢弃设备凭证。
 import { el } from './views.mjs';
 import { encodeQr } from './qr.mjs';
 
-const ACTION_LABEL = {
+const ACTION_LABEL = i18nTable({
   'qr.create': '生成二维码', bind: '绑定设备', rename: '重命名设备', revoke: '解除授权',
   'sync.submit': '同步提交结论', 'sync.denied': '越权访问同步（已拒绝）', 'card.answer': '手机回答卡片', 'card.authorize': '手机授权卡片', 'rule.action': '手机操作规则',
-};
-const RESULT_LABEL = { ok: ['good', '成功'], denied: ['bad', '已拒绝'], failed: ['bad', '失败'] };
-const fmtTime = value => (value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '从未');
+});
+const RESULT_LABEL = i18nTable({ ok: ['good', '成功'], denied: ['bad', '已拒绝'], failed: ['bad', '失败'] });
+const fmtTime = value => (value ? new Date(value).toLocaleString(locale(), { hour12: false }) : t('从未'));
 
 export function initDevices({ api, notify, showView }) {
   const $ = id => document.getElementById(id);
@@ -17,7 +18,7 @@ export function initDevices({ api, notify, showView }) {
 
   function banner() {
     const box = $('device-state');
-    box.textContent = s.failed ? `加载失败：${s.failed}。可点击“刷新”重试，已显示的数据保留。` : '';
+    box.textContent = s.failed ? t('加载失败：{0}。可点击“刷新”重试，已显示的数据保留。', s.failed) : '';
     box.hidden = !box.textContent;
     box.className = `state-banner${s.failed ? ' error' : ''}`;
   }
@@ -31,61 +32,61 @@ export function initDevices({ api, notify, showView }) {
     const grid = el('div', 'qr-grid');
     grid.setAttribute('data-size', String(size));
     grid.setAttribute('role', 'img');
-    grid.setAttribute('aria-label', '一次性绑定二维码');
+    grid.setAttribute('aria-label', t('一次性绑定二维码'));
     grid.style.setProperty('--qr-size', String(size));
     for (const row of modules) for (const dark of row) grid.append(el('span', dark ? 'on' : ''));
     const token = el('input', 'qr-token');
     token.type = 'text'; token.readOnly = true; token.id = 'device-qr-token';
     // 手输码必须和二维码内容一致：显示完整 qrPayload，用户复制到手机直接粘贴即可。
     token.value = s.qr.qrPayload;
-    token.setAttribute('aria-label', '绑定码（复制后在手机粘贴即可）');
-    const copy = el('button', 'button text-button', '一键复制');
+    token.setAttribute('aria-label', t('绑定码（复制后在手机粘贴即可）'));
+    const copy = el('button', 'button text-button', t('一键复制'));
     copy.type = 'button';
     copy.dataset.action = 'copy-bind';
     copy.addEventListener('click', async () => {
       try {
         await navigator.clipboard.writeText(s.qr.qrPayload);
-        notify('绑定码已复制，去手机粘贴即可');
+        notify(t('绑定码已复制，去手机粘贴即可'));
       } catch {
-        notify('复制失败，请长按选中上面的绑定码手动复制');
+        notify(t('复制失败，请长按选中上面的绑定码手动复制'));
       }
     });
     const label = el('label', 'qr-token-label');
-    label.append(document.createTextNode('备用绑定码（手机无法扫码时复制粘贴）'), token, copy);
+    label.append(document.createTextNode(t('备用绑定码（手机无法扫码时复制粘贴）')), token, copy);
     host.append(
-      el('p', 'subtle', '用手机 App 扫描上方二维码完成绑定；复制后在手机粘贴即可，一次性有效，过期请重新生成。'),
+      el('p', 'subtle', t('用手机 App 扫描上方二维码完成绑定；复制后在手机粘贴即可，一次性有效，过期请重新生成。')),
       grid,
       label,
-      el('p', 'subtle', `失效时间：${fmtTime(s.qr.expiresAt)}`),
-      el('p', 'subtle', '等待设备扫码绑定：绑定成功后该二维码自动失效，设备会出现在下方「已绑定设备」列表。'),
+      el('p', 'subtle', t('失效时间：{0}', fmtTime(s.qr.expiresAt))),
+      el('p', 'subtle', t('等待设备扫码绑定：绑定成功后该二维码自动失效，设备会出现在下方「已绑定设备」列表。')),
     );
   }
 
   function renderDevices() {
     const host = $('device-list');
     host.replaceChildren();
-    $('device-count-label').textContent = `共 ${s.devices.length} 台`;
+    $('device-count-label').textContent = t('共 {0} 台', s.devices.length);
     const badge = $('device-count');
     const active = s.devices.filter(device => device.status === 'authorized').length;
     badge.textContent = String(active);
     badge.hidden = active === 0;
     if (!s.devices.length) {
-      host.append(el('div', 'empty', '还没有已绑定设备。先生成一次性二维码，再用手机扫码完成绑定。'));
+      host.append(el('div', 'empty', t('还没有已绑定设备。先生成一次性二维码，再用手机扫码完成绑定。')));
       return;
     }
     for (const device of s.devices) {
       const row = el('div', 'list-row');
       const main = el('div');
-      const meta = `${device.platform || '未标注系统'} · 绑定 ${fmtTime(device.boundAt)} · 最近活跃 ${fmtTime(device.lastActiveAt)}`;
+      const meta = t('{0} · 绑定 {1} · 最近活跃 {2}', device.platform || t('未标注系统'), fmtTime(device.boundAt), fmtTime(device.lastActiveAt));
       main.append(el('div', 'row-title', device.name), el('div', 'row-meta', meta));
       const side = el('div', 'device-row-actions');
       const authorized = device.status === 'authorized';
-      side.append(el('span', `status ${authorized ? 'good' : 'bad'}`, authorized ? '已授权' : '已解除'));
+      side.append(el('span', `status ${authorized ? 'good' : 'bad'}`, authorized ? t('已授权') : t('已解除')));
       if (authorized) {
-        const rename = el('button', 'text-button', '重命名');
+        const rename = el('button', 'text-button', t('重命名'));
         rename.type = 'button';
         rename.addEventListener('click', () => onRename(device));
-        const revoke = el('button', 'button danger', '解除授权');
+        const revoke = el('button', 'button danger', t('解除授权'));
         revoke.type = 'button';
         revoke.addEventListener('click', () => onRevoke(device));
         side.append(rename, revoke);
@@ -98,16 +99,16 @@ export function initDevices({ api, notify, showView }) {
   function renderAudit() {
     const host = $('device-audit');
     host.replaceChildren();
-    if (!s.audit.length) { host.append(el('div', 'empty', '暂无审计记录。')); return; }
+    if (!s.audit.length) { host.append(el('div', 'empty', t('暂无审计记录。'))); return; }
     for (const item of s.audit) {
       const row = el('div', 'list-row');
       const main = el('div');
       const byName = item.byDevice ? (s.devices.find(device => device.id === item.byDevice)?.name || item.byDevice) : '';
-      const target = item.ruleName ? `${item.ruleName}${item.ruleAction ? `（${item.ruleAction}）` : ''}` : (item.cardId ? `卡片 ${item.cardId}` : '');
-      const detail = [item.deviceName, item.platform, target, byName ? `来源设备 ${byName}` : ''].filter(Boolean).join(' · ');
+      const target = item.ruleName ? `${item.ruleName}${item.ruleAction ? t('（{0}）', item.ruleAction) : ''}` : (item.cardId ? t('卡片 {0}', item.cardId) : '');
+      const detail = [item.deviceName, item.platform, target, byName ? t('来源设备 {0}', byName) : ''].filter(Boolean).join(' · ');
       main.append(el('div', 'row-title', ACTION_LABEL[item.action] || item.action), el('div', 'row-meta', `${detail || '—'} · ${fmtTime(item.at)}`));
       const side = el('div', 'device-row-actions');
-      const [tone, label] = RESULT_LABEL[item.result] || ['bad', '失败'];
+      const [tone, label] = RESULT_LABEL[item.result] || ['bad', t('失败')];
       side.append(el('span', `status ${tone}`, label), el('span', 'subtle', item.source || '—'));
       row.append(main, side);
       host.append(row);
@@ -132,27 +133,28 @@ export function initDevices({ api, notify, showView }) {
     if (s.busy) return;
     s.busy = true;
     try { await task(); if (success) notify(success); await load(); }
-    catch (error) { notify(`操作失败：${error.message}`); }
+    catch (error) { notify(t('操作失败：{0}', error.message)); }
     finally { s.busy = false; }
   }
 
   async function onRename(device) {
-    const name = window.prompt('输入新的设备名称', device.name);
+    const name = window.prompt(t('输入新的设备名称'), device.name);
     if (!name) return;
-    await act(() => api(`/api/devices/${encodeURIComponent(device.id)}/rename`, { method: 'POST', body: JSON.stringify({ name }) }), '设备已重命名。');
+    await act(() => api(`/api/devices/${encodeURIComponent(device.id)}/rename`, { method: 'POST', body: JSON.stringify({ name }) }), t('设备已重命名。'));
   }
 
   async function onRevoke(device) {
-    if (!window.confirm(`解除 ${device.name} 的授权？该设备会立即失去访问与通知资格。`)) return;
-    await act(() => api(`/api/devices/${encodeURIComponent(device.id)}/revoke`, { method: 'POST', body: '{}' }), '已解除授权。');
+    if (!window.confirm(t('解除 {0} 的授权？该设备会立即失去访问与通知资格。', device.name))) return;
+    await act(() => api(`/api/devices/${encodeURIComponent(device.id)}/revoke`, { method: 'POST', body: '{}' }), t('已解除授权。'));
   }
 
   $('device-qr-create').addEventListener('click', () => act(async () => {
     s.qr = await api('/api/devices/bindings', { method: 'POST', body: '{}' });
-    notify('一次性二维码已生成，5 分钟内有效，等待设备扫码。');
+    notify(t('一次性二维码已生成，5 分钟内有效，等待设备扫码。'));
   }));
 
   $('device-refresh').addEventListener('click', load);
 
+  onLangChange(() => render());
   return { onShow: load, showView };
 }

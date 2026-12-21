@@ -1,3 +1,4 @@
+import { t, i18nTable } from './i18n.mjs';
 // #75 统一进度视图模型：串行链与 DAG 运行都先映射成同一个 view model，
 // 再共用同一套「分段环形总进度 + 节点卡片 + 分组 + 运行详情」渲染。
 // 波次（DAG）/ 执行顺序分段（串行）映射到同一分组语言；四栏节点卡片字段一律如实标注，缺失写未上报。
@@ -15,7 +16,7 @@ function badge(text, kind = '') { return el('span', `status ${kind}`.trim(), tex
 const num = new Intl.NumberFormat('zh-CN');
 
 // ---------- 统一视图模型 ----------
-const SERIAL_STATUS = {
+const SERIAL_STATUS = i18nTable({
   done: { label: '已完成', kind: 'done', icon: '✓' },
   dev_dispatched: { label: '开发中', kind: 'active', icon: '●' },
   in_progress: { label: '进行中', kind: 'active', icon: '●' },
@@ -25,64 +26,64 @@ const SERIAL_STATUS = {
   external_in_progress: { label: '外部验证中', kind: 'active', icon: '●' },
   blocked: { label: '卡住', kind: 'blocked', icon: '!' },
   pending: { label: '未开始', kind: 'pending', icon: '○' },
-};
-export const serialStatus = state => SERIAL_STATUS[state] || { label: state ? String(state) : '未知状态', kind: 'unknown', icon: '?' };
+});
+export const serialStatus = state => SERIAL_STATUS[state] || { label: state ? String(state) : t('未知状态'), kind: 'unknown', icon: '?' };
 // 串行链：全部节点同一色相，深浅表达状态；阻塞保留琥珀色且带图标，不只靠颜色。
 const SERIAL_COLORS = { done: '#157a65', active: '#2f8d76', review: '#6fae9d', rework: '#c08a2e', blocked: '#d59a37', external: '#3f9b88', pending: '#cfdad6', unknown: '#cfdad6' };
 
-const UNKNOWN_USAGE = '费用未上报 · Token 未上报';
+const UNKNOWN_USAGE = '费用未上报 · Token 未上报'; // i18n-key：使用处 t() 翻译
 
 // 串行链 → 统一视图模型。usageText 由调用方按整条链的真实 Hub 计费口径提供，不编造节点级费用。
 // executors：{ [nodeId]: { agent, model, usage, running } }，每个节点自己最近一轮的实际执行者与自报用量（见 chainNodeExecutors）。
 const reported = usage => usage?.billing || usage && ['input', 'output', 'cost'].some(key => typeof usage[key] === 'number' && Number.isFinite(usage[key]));
 function serialNodeUsage(round) {
-  if (round && reported(round.usage)) return `${round.running ? '本轮' : '最近一轮'} · ${formatUsage(sumUsage([{ usage: round.usage }]))}`;
-  if (round?.running) return '本轮进行中 · 费用未上报 · Token 未上报';
-  if (round?.unreportable) return '该执行者不上报用量';
-  if (round?.noModel) return '不需要模型';
-  return UNKNOWN_USAGE;
+  if (round && reported(round.usage)) return `${round.running ? t('本轮') : t('最近一轮')} · ${formatUsage(sumUsage([{ usage: round.usage }]))}`;
+  if (round?.running) return t('本轮进行中 · 费用未上报 · Token 未上报');
+  if (round?.unreportable) return t('该执行者不上报用量');
+  if (round?.noModel) return t('不需要模型');
+  return t(UNKNOWN_USAGE);
 }
-export function buildSerialView(chain, usageText = UNKNOWN_USAGE, executors = {}) {
+export function buildSerialView(chain, usageText = t(UNKNOWN_USAGE), executors = {}) {
   const nodesRaw = (chain?.order || []).map(id => (chain.nodes || []).find(node => node.id === id)).filter(Boolean);
   const currentId = chain?.current?.id;
   const nodes = nodesRaw.map(node => {
     const status = serialStatus(node.status);
-    const group = status.kind === 'done' ? '已完成' : node.id === currentId ? '当前' : '待开始';
+    const group = status.kind === 'done' ? t('已完成') : node.id === currentId ? t('当前') : t('待开始');
     return {
-      id: node.id, title: node.title || node.id, status, group, groupOrder: group === '已完成' ? 1 : group === '当前' ? 2 : 3,
-      summary: node.summary || '暂无任务摘要：节点推进后由开发/审阅上报一句话进展。',
+      id: node.id, title: node.title || node.id, status, group, groupOrder: group === t('已完成') ? 1 : group === t('当前') ? 2 : 3,
+      summary: node.summary || t('暂无任务摘要：节点推进后由开发/审阅上报一句话进展。'),
       // 串行状态文件不含执行 Agent/模型/节点费用：取该节点自己在 Hub 上最近一轮的实际执行者与自报用量，查不到如实标注。
-      agent: executors?.[node.id]?.agent || '未上报',
-      model: executors?.[node.id]?.model || (node.id === currentId ? '模型待选择' : '未上报'),
+      agent: executors?.[node.id]?.agent || t('未上报'),
+      model: executors?.[node.id]?.model || (node.id === currentId ? t('模型待选择') : t('未上报')),
       usageText: serialNodeUsage(executors?.[node.id]),
       part: node.part || '', percent: node.percent || 0, prUrl: node.prUrl || '', color: SERIAL_COLORS[status.kind] || SERIAL_COLORS.unknown,
       contract: {},
     };
   });
-  const groups = ['已完成', '当前', '待开始'].map(label => {
+  const groups = [t('已完成'), t('当前'), t('待开始')].map(label => {
     const list = nodes.filter(node => node.group === label);
-    return { label, sublabel: label === '已完成' ? `前 ${list.length} 个节点` : label === '当前' ? (chain?.current ? `第 ${nodesRaw.indexOf(nodesRaw.find(n => n.id === currentId)) + 1} 个节点` : '暂无') : '等待上游完成', nodes: list };
+    return { label, sublabel: label === t('已完成') ? t('前 {0} 个节点', list.length) : label === t('当前') ? (chain?.current ? t('第 {0} 个节点', nodesRaw.indexOf(nodesRaw.find(n => n.id === currentId)) + 1) : t('暂无')) : t('等待上游完成'), nodes: list };
   }).filter(group => group.nodes.length);
   const current = chain?.current ? nodes.find(node => node.id === chain.current.id) : null;
   return {
     key: `serial:${chain?.sourceFile || ''}`, kind: 'serial', id: chain?.sourceFile || '', project: chain?.project || '',
-    title: projectName(chain?.project || ''), subtitle: `${nodes.length} 个节点 · 按执行顺序排列${current ? ` · 当前 ${current.title}` : ''}${chain?.createdAt ? ` · 创建于 ${formatDateTime(chain.createdAt)}` : ''}`,
-    percent: Math.round(chain?.percent || 0), segmentNote: '同一色相 · 深浅 = 状态',
+    title: projectName(chain?.project || ''), subtitle: t('{0} 个节点 · 按执行顺序排列{1}{2}', nodes.length, current ? t(' · 当前 {0}', current.title) : '', chain?.createdAt ? t(' · 创建于 {0}', formatDateTime(chain.createdAt)) : ''),
+    percent: Math.round(chain?.percent || 0), segmentNote: t('同一色相 · 深浅 = 状态'),
     nodes, groups, usageText,
-    metrics: [['总进度', `${Math.round(chain?.percent || 0)}%`], ['节点', `${nodes.length} 个`], ['当前节点', current?.title || '—'], ['节点内', current ? `${current.percent}%` : '—'], ['状态', current?.status.label || '—']],
+    metrics: [[t('总进度'), `${Math.round(chain?.percent || 0)}%`], [t('节点'), t('{0} 个', nodes.length)], [t('当前节点'), current?.title || '—'], [t('节点内'), current ? `${current.percent}%` : '—'], [t('状态'), current?.status.label || '—']],
     detailFacts(node) {
       return [
-        ['状态', `${node.status.label}${node.part ? ` · ${node.part}` : ''}`],
-        ['节点内进度', `${node.percent}%`],
-        ['执行 Agent', node.agent],
-        ['模型', node.model],
-        ['费用 / Token', node.usageText],
-        ['证据', node.prUrl ? '查看 PR' : '暂无 PR', node.prUrl],
+        [t('状态'), `${node.status.label}${node.part ? ` · ${node.part}` : ''}`],
+        [t('节点内进度'), `${node.percent}%`],
+        [t('执行 Agent'), node.agent],
+        [t('模型'), node.model],
+        [t('费用 / Token'), node.usageText],
+        [t('证据'), node.prUrl ? t('查看 PR') : t('暂无 PR'), node.prUrl],
       ];
     },
     detailContracts(node) {
-      const blocks = [{ title: '当前任务摘要', lines: [node.summary] }];
-      if (node.part) blocks.push({ title: '当前部分', lines: [node.part] });
+      const blocks = [{ title: t('当前任务摘要'), lines: [node.summary] }];
+      if (node.part) blocks.push({ title: t('当前部分'), lines: [node.part] });
       return blocks;
     },
     extra: { current },
@@ -95,40 +96,40 @@ export function buildDagView(detail) {
   const waves = groupWaves(nodesRaw);
   const sum = dagRunSummary(detail, nodesRaw);
   const nodes = nodesRaw.map(node => ({
-    ...node, color: segmentColor(node), group: `第 ${node.wave} 波`, groupOrder: node.wave,
-    summary: node.summary || '暂无任务摘要', usageText: formatUsage(node.usage),
+    ...node, color: segmentColor(node), group: t('第 {0} 波', node.wave), groupOrder: node.wave,
+    summary: node.summary || t('暂无任务摘要'), usageText: formatUsage(node.usage),
   }));
   const groups = waves.map(wave => ({
-    label: `第 ${wave.wave} 波`,
-    sublabel: wave.nodes.every(node => node.status.kind === 'done') ? `${wave.nodes.length} 个已完成` : `${wave.nodes.filter(node => ['active', 'review'].includes(node.status.kind)).length} 路在途`,
+    label: t('第 {0} 波', wave.wave),
+    sublabel: wave.nodes.every(node => node.status.kind === 'done') ? t('{0} 个已完成', wave.nodes.length) : t('{0} 路在途', wave.nodes.filter(node => ['active', 'review'].includes(node.status.kind)).length),
     nodes: nodes.filter(node => node.wave === wave.wave),
   }));
   return {
     key: `dag:${detail?.run?.runId || ''}`, kind: 'dag', id: detail?.run?.runId || '', runId: detail?.run?.runId || '', project: detail?.run?.project || '',
-    title: projectName(detail?.run?.project || ''), subtitle: `${detail?.run?.planId || detail?.run?.runId || ''} · ${nodes.length} 个节点 · 第 ${sum.currentWave}/${sum.totalWaves} 波${detail?.run?.createdAt ? ` · 创建于 ${formatDateTime(detail.run.createdAt)}` : ''}`,
-    percent: donutModel(nodesRaw).percent, segmentNote: '颜色 = 波次 · 深浅 = 完成度',
-    nodes, groups, usageText: `本次运行 · ${formatUsage(sum.usage)}`,
-    metrics: [['当前波次', `${sum.currentWave} / ${sum.totalWaves}`], ['业务槽位', `${sum.slotsUsed} / 5`], ['已完成', `${sum.doneCount} / ${sum.nodeCount}`], ['换打法', `${(detail?.run?.publish?.approachChanges || []).length} 次`], ['隔离槽位', `${sum.quarantined.length} 个`]],
+    title: projectName(detail?.run?.project || ''), subtitle: t('{0} · {1} 个节点 · 第 {2}/{3} 波{4}', detail?.run?.planId || detail?.run?.runId || '', nodes.length, sum.currentWave, sum.totalWaves, detail?.run?.createdAt ? t(' · 创建于 {0}', formatDateTime(detail.run.createdAt)) : ''),
+    percent: donutModel(nodesRaw).percent, segmentNote: t('颜色 = 波次 · 深浅 = 完成度'),
+    nodes, groups, usageText: t('本次运行 · {0}', formatUsage(sum.usage)),
+    metrics: [[t('当前波次'), `${sum.currentWave} / ${sum.totalWaves}`], [t('业务槽位'), `${sum.slotsUsed} / 5`], [t('已完成'), `${sum.doneCount} / ${sum.nodeCount}`], [t('换打法'), t('{0} 次', (detail?.run?.publish?.approachChanges || []).length)], [t('隔离槽位'), t('{0} 个', sum.quarantined.length)]],
     detailFacts(node) {
       return [
-        ['槽位', node.slot != null ? `dag-slot-${node.slot}` : '未占用'],
-        ['分支', node.branch || '未创建'],
-        ['执行 Agent', node.agent],
-        ['模型', node.model],
-        ['费用 / Token', node.usageText],
-        ['证据', node.prUrl ? '查看 PR' : '暂无 PR', node.prUrl],
-        ['合并提交', node.mergeCommit || '尚未合并'],
-        ['终审结果', node.review?.rounds > 1 ? `${node.review.text}（共 ${node.review.rounds} 轮）` : (node.review?.text || '尚未审阅')],
+        [t('槽位'), node.slot != null ? `dag-slot-${node.slot}` : t('未占用')],
+        [t('分支'), node.branch || t('未创建')],
+        [t('执行 Agent'), node.agent],
+        [t('模型'), node.model],
+        [t('费用 / Token'), node.usageText],
+        [t('证据'), node.prUrl ? t('查看 PR') : t('暂无 PR'), node.prUrl],
+        [t('合并提交'), node.mergeCommit || t('尚未合并')],
+        [t('终审结果'), node.review?.rounds > 1 ? t('{0}（共 {1} 轮）', node.review.text, node.review.rounds) : (node.review?.text || t('尚未审阅'))],
       ];
     },
     detailContracts(node) {
-      const blocks = [{ title: '当前任务摘要', lines: [node.summary] }];
+      const blocks = [{ title: t('当前任务摘要'), lines: [node.summary] }];
       const lines = [];
-      for (const [key, label] of [['input', '输入'], ['output', '输出'], ['error_behavior', '异常行为'], ['acceptance_example', '验收示例']]) {
-        if (node.contract?.[key]) lines.push(`${label}：${node.contract[key]}`);
+      for (const [key, label] of [['input', t('输入')], ['output', t('输出')], ['error_behavior', t('异常行为')], ['acceptance_example', t('验收示例')]]) {
+        if (node.contract?.[key]) lines.push(t('{0}：{1}', label, node.contract[key]));
       }
-      lines.push(`文件范围：${(node.contract?.files || []).join('、') || '只读，无写入'}`);
-      blocks.push({ title: '节点契约', lines });
+      lines.push(t('文件范围：{0}', (node.contract?.files || []).join(t('、')) || t('只读，无写入')));
+      blocks.push({ title: t('节点契约'), lines });
       return blocks;
     },
     extra: { detail, sum },
@@ -153,7 +154,7 @@ export function overviewDefaultNode(view) {
 
 function overviewRingCenter(view) {
   const center = el('div', 'overview-ring-center');
-  center.append(el('strong', '', `${view.percent}%`), el('span', '', `总进度 · ${view.nodes.length} 个节点`));
+  center.append(el('strong', '', `${view.percent}%`), el('span', '', t('总进度 · {0} 个节点', view.nodes.length)));
   return center;
 }
 
@@ -206,7 +207,7 @@ export function progressRing(view, { selectedId = '', onPick = null } = {}) {
   const wrap = el('div', 'overview-ring');
   wrap.dataset.segments = String(view.nodes.length);
   wrap.setAttribute('role', 'group');
-  wrap.setAttribute('aria-label', `${view.title} 节点环，共 ${view.nodes.length} 个节点，点击扇区切换详情`);
+  wrap.setAttribute('aria-label', t('{0} 节点环，共 {1} 个节点，点击扇区切换详情', view.title, view.nodes.length));
   const size = RING_SIZE, radius = RING_RADIUS, center = size / 2;
   const circumference = 2 * Math.PI * radius;
   const svg = document.createElementNS(NS, 'svg');
@@ -268,8 +269,8 @@ export function progressRing(view, { selectedId = '', onPick = null } = {}) {
     seg.setAttribute('aria-pressed', String(selected));
     const inner = nodeInnerProgress(node);
     // 实测 percent 才报「节点内进度 N%」；回落状态完成度档的是推导值，只报「完成度档」（不编造数据）。
-    const innerText = inner.reported ? `节点内进度 ${Math.round(inner.value * 100)}%` : `完成度档 ${Math.round(inner.value * 100)}%`;
-    seg.setAttribute('aria-label', `${node.title}，${node.status.label}，${innerText}${selected ? '，当前选中' : ''}`);
+    const innerText = inner.reported ? t('节点内进度 {0}%', Math.round(inner.value * 100)) : t('完成度档 {0}%', Math.round(inner.value * 100));
+    seg.setAttribute('aria-label', t('{0}，{1}，{2}{3}', node.title, node.status.label, innerText, selected ? t('，当前选中') : ''));
     const tip = document.createElementNS(NS, 'title');
     tip.textContent = `${node.title} · ${node.status.label} · ${innerText}`;
     seg.append(tip);
@@ -302,8 +303,8 @@ export function progressRing(view, { selectedId = '', onPick = null } = {}) {
       dot.dataset.ringPointerMode = pointerMode;
       const pointerTip = document.createElementNS(NS, 'title');
       pointerTip.textContent = pointerMode === 'waiting'
-        ? `${node.status.label || '等待'}：${node.title}`
-        : `进行中：${node.title}（${node.status.label}）`;
+        ? t('{0}：{1}', node.status.label || t('等待'), node.title)
+        : t('进行中：{0}（{1}）', node.title, node.status.label);
       dot.append(pointerTip);
       pointers.append(dot);
     }
@@ -357,30 +358,30 @@ export function progressRing(view, { selectedId = '', onPick = null } = {}) {
 // 右侧只显示一个节点：标题 + 状态 + 四栏事实；内容超出在面板内滚动，卡片高度不变。
 function overviewNodePanel(node, view, { open = '', runId = '' } = {}) {
   const panel = el('div', 'overview-node');
-  if (!node) { panel.append(el('div', 'empty', '暂无节点。')); return panel; }
+  if (!node) { panel.append(el('div', 'empty', t('暂无节点。'))); return panel; }
   const head = el('div', 'overview-node-head');
   head.append(el('strong', '', node.title), badge(node.status.label, node.status.kind === 'done' ? 'good' : node.status.kind === 'blocked' ? 'warn' : ''));
   panel.append(head);
-  panel.append(el('p', 'overview-node-note', `${view.segmentNote} · 点扇区切换节点`));
+  panel.append(el('p', 'overview-node-note', t('{0} · 点扇区切换节点', view.segmentNote)));
   const facts = el('div', 'overview-node-facts');
   const fact = (label, value, cls = '') => {
     const row = el('div', 'node-field');
     row.append(el('span', 'node-field-label', label), el('span', `node-field-value ${cls}`.trim(), value));
     facts.append(row);
   };
-  fact('状态', `${node.status.label}${node.part ? ` · ${node.part}` : ''}`);
-  if (Number.isFinite(node.wave)) fact('波次', `第 ${node.wave} 波`);
-  if (node.slot != null) fact('槽位', `dag-slot-${node.slot}`);
-  if (node.branch) fact('分支', node.branch);
-  if (Number.isFinite(node.percent)) fact('节点内进度', `${node.percent}%`);
-  fact('任务摘要', node.summary, 'node-task-summary');
-  fact('执行 Agent', node.agent, 'node-agent');
-  fact('模型', node.model, 'node-model');
-  fact('费用 Token', node.usageText, 'node-usage');
+  fact(t('状态'), `${node.status.label}${node.part ? ` · ${node.part}` : ''}`);
+  if (Number.isFinite(node.wave)) fact(t('波次'), t('第 {0} 波', node.wave));
+  if (node.slot != null) fact(t('槽位'), `dag-slot-${node.slot}`);
+  if (node.branch) fact(t('分支'), node.branch);
+  if (Number.isFinite(node.percent)) fact(t('节点内进度'), `${node.percent}%`);
+  fact(t('任务摘要'), node.summary, 'node-task-summary');
+  fact(t('执行 Agent'), node.agent, 'node-agent');
+  fact(t('模型'), node.model, 'node-model');
+  fact(t('费用 Token'), node.usageText, 'node-usage');
   panel.append(facts);
-  if (node.prUrl) { const link = el('a', 'pr-link', '查看 PR'); link.href = node.prUrl; link.rel = 'noreferrer'; link.target = '_blank'; panel.append(link); }
+  if (node.prUrl) { const link = el('a', 'pr-link', t('查看 PR')); link.href = node.prUrl; link.rel = 'noreferrer'; link.target = '_blank'; panel.append(link); }
   if (open === 'serial') {
-    const btn = el('button', 'text-button', '查看运行详情 →');
+    const btn = el('button', 'text-button', t('查看运行详情 →'));
     btn.type = 'button'; btn.dataset.serialNode = node.id; btn.dataset.serialRun = runId;
     panel.append(btn);
   }
@@ -419,10 +420,10 @@ export function progressDonut(view, { label = '', cls = '' } = {}) {
   const stops = nodes.map((node, index) => `${node.color} ${(index * share).toFixed(3)}% ${((index + 1) * share).toFixed(3)}%`);
   const box = el('div', `dag-donut ${cls}`.trim());
   box.setAttribute('role', 'img');
-  box.setAttribute('aria-label', `${label}总进度 ${view.percent}%，${nodes.length} 个节点，逐节点分段`);
+  box.setAttribute('aria-label', t('{0}总进度 {1}%，{2} 个节点，逐节点分段', label, view.percent, nodes.length));
   box.dataset.segments = String(nodes.length);
   if (stops.length) box.style.backgroundImage = `conic-gradient(${stops.join(',')})`;
-  const inner = el('div'); inner.append(el('strong', '', `${view.percent}%`), el('span', '', '总进度')); box.append(inner);
+  const inner = el('div'); inner.append(el('strong', '', `${view.percent}%`), el('span', '', t('总进度'))); box.append(inner);
   return box;
 }
 
@@ -434,7 +435,7 @@ export function progressNodeCard(node, { cls = 'progress-node', selected = false
   else { button.dataset.serialNode = node.id; button.dataset.serialRun = runId; }
   button.append(el('span', 'node-status-icon', node.status.icon));
   button.append(el('strong', '', node.title));
-  button.append(el('small', '', `${node.status.label}${node.slot != null ? ` · 槽位 ${node.slot}` : ''}${node.part ? ` · ${node.part}` : ''}`));
+  button.append(el('small', '', `${node.status.label}${node.slot != null ? t(' · 槽位 {0}', node.slot) : ''}${node.part ? ` · ${node.part}` : ''}`));
   const fields = el('div', 'node-fields');
   const field = (label, value, valueClass) => {
     const row = el('div', 'node-field');
@@ -442,10 +443,10 @@ export function progressNodeCard(node, { cls = 'progress-node', selected = false
     return row;
   };
   fields.append(
-    field('任务摘要', node.summary, 'node-task-summary'),
-    field('执行 Agent', node.agent, 'node-agent'),
-    field('模型', node.model, 'node-model'),
-    field('费用 Token', node.usageText, 'node-usage'),
+    field(t('任务摘要'), node.summary, 'node-task-summary'),
+    field(t('执行 Agent'), node.agent, 'node-agent'),
+    field(t('模型'), node.model, 'node-model'),
+    field(t('费用 Token'), node.usageText, 'node-usage'),
   );
   button.append(fields);
   if (selectedRun) button.dataset.selectedRun = selectedRun;
@@ -477,7 +478,7 @@ function fact(label, value, link = '') {
 
 function nodeDetailPanel(view, node) {
   const panel = el('section', 'panel node-detail'); panel.id = 'dag-node-detail';
-  if (!node) { panel.append(el('div', 'empty', '点击左侧节点查看任务摘要、执行 Agent、模型、费用与证据。')); return panel; }
+  if (!node) { panel.append(el('div', 'empty', t('点击左侧节点查看任务摘要、执行 Agent、模型、费用与证据。'))); return panel; }
   const head = el('div', 'panel-heading');
   head.append(el('h3', '', node.title), badge(node.status.label, node.status.kind === 'done' ? 'good' : node.status.kind === 'blocked' ? 'warn' : ''));
   const dl = el('dl', 'fact-list');
@@ -504,33 +505,33 @@ export function renderProgressDetail(view, opts = {}) {
 
   const heading = el('div', 'page-heading compact-heading');
   const left = el('div'); const tl = el('div', 'title-with-badge');
-  tl.append(el('h2', '', titleOverride || view.title), badge(statusText || (view.kind === 'dag' ? '并行 DAG' : '串行链'), statusKind || (view.kind === 'dag' && active ? 'good' : '')));
+  tl.append(el('h2', '', titleOverride || view.title), badge(statusText || (view.kind === 'dag' ? t('并行 DAG') : t('串行链')), statusKind || (view.kind === 'dag' && active ? 'good' : '')));
   left.append(tl, el('p', 'subtle', view.subtitle));
   const actions = el('div', 'heading-actions');
   if (view.kind === 'dag' && active && !cancelRequested) {
-    const cancel = el('button', 'button danger-outline', '取消运行'); cancel.type = 'button'; cancel.dataset.dagCancel = view.id; actions.append(cancel);
+    const cancel = el('button', 'button danger-outline', t('取消运行')); cancel.type = 'button'; cancel.dataset.dagCancel = view.id; actions.append(cancel);
   }
   heading.append(left, actions);
 
   const metrics = el('div', 'run-metrics');
   for (const [label, value] of view.metrics) { const cell = el('div'); cell.append(el('span', '', label), el('strong', '', value)); metrics.append(cell); }
-  const usage = el('p', 'subtle dag-usage', `${view.usageText}（以实际上报为准，未上报不计为 0）`);
+  const usage = el('p', 'subtle dag-usage', t('{0}（以实际上报为准，未上报不计为 0）', view.usageText));
 
   const layout = el('div', 'dag-layout');
   const wavesPanel = el('section', 'panel waves-panel'); const wh = el('div', 'panel-heading');
-  wh.append(el('div', '', view.kind === 'dag' ? '执行波次' : '节点序列'), el('span', 'subtle', view.kind === 'dag' ? '只有 PR 合并后，下游节点才会启动' : '按执行顺序排列 · 点击节点看详情'));
+  wh.append(el('div', '', view.kind === 'dag' ? t('执行波次') : t('节点序列')), el('span', 'subtle', view.kind === 'dag' ? t('只有 PR 合并后，下游节点才会启动') : t('按执行顺序排列 · 点击节点看详情')));
   wavesPanel.append(wh, progressGroups(view, { cls: 'dag-node', key: view.kind === 'dag' ? 'dagNode' : 'serialNode', runId: view.id, selectedNode, selectedRun: view.id }));
   const side = el('aside', 'dag-sidebar'); side.append(nodeDetailPanel(view, view.nodes.find(node => node.id === selectedNode)));
 
   if (view.kind === 'dag') {
     const quarantined = view.extra?.sum?.quarantined || [];
     const quarantine = el('section', 'panel side-card'); const qh = el('div', 'panel-heading');
-    qh.append(el('h3', '', '隔离槽位'), badge(`${quarantined.length} 个`, quarantined.length ? 'warn' : '')); quarantine.append(qh);
-    if (!quarantined.length) quarantine.append(el('p', 'side-copy', '没有隔离槽位。'));
+    qh.append(el('h3', '', t('隔离槽位')), badge(t('{0} 个', quarantined.length), quarantined.length ? 'warn' : '')); quarantine.append(qh);
+    if (!quarantined.length) quarantine.append(el('p', 'side-copy', t('没有隔离槽位。')));
     for (const item of quarantined) {
-      quarantine.append(el('p', 'side-copy', `槽位 ${item.slot} · 节点 ${item.nodeId} · 失联，旧回执已作废，仍占 1 路名额。`));
-      const label = el('label', 'confirm-check'); const box = el('input'); box.type = 'checkbox'; box.dataset.slotVerify = String(item.slot); label.append(box, el('span', '', '我已确认该槽位的进程组已退出'));
-      const release = el('button', 'button secondary full', `释放槽位 ${item.slot}`); release.type = 'button'; release.dataset.slotRelease = String(item.slot); release.dataset.dagRun = view.id;
+      quarantine.append(el('p', 'side-copy', t('槽位 {0} · 节点 {1} · 失联，旧回执已作废，仍占 1 路名额。', item.slot, item.nodeId)));
+      const label = el('label', 'confirm-check'); const box = el('input'); box.type = 'checkbox'; box.dataset.slotVerify = String(item.slot); label.append(box, el('span', '', t('我已确认该槽位的进程组已退出')));
+      const release = el('button', 'button secondary full', t('释放槽位 {0}', item.slot)); release.type = 'button'; release.dataset.slotRelease = String(item.slot); release.dataset.dagRun = view.id;
       quarantine.append(label, release);
       if (slotNote[item.slot]) quarantine.append(el('p', 'side-copy', slotNote[item.slot]));
     }

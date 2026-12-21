@@ -1,45 +1,46 @@
+import { t, i18nTable } from './i18n.mjs';
 import { billingLabel } from '../mobile/src/core/billing.mjs';
 import { statusLabel, projectName , modelDisplay } from './format.mjs';
 export function billingText(run) {
   const usage = run.usage || {};
-  if (run?.usageNoModel) return '不需要模型';
+  if (run?.usageNoModel) return t('不需要模型');
   if (usage.billing) {
     const tokens = Number.isFinite(usage.input) || Number.isFinite(usage.output) ? ((usage.input || 0) + (usage.output || 0)).toLocaleString('en-US') + ' Token' : '';
     return [billingLabel(usage), tokens].filter(Boolean).join(' · ');
   }
-  if (typeof usage.cost === 'number') return `$${usage.cost.toFixed(2)}${typeof usage.officialCost?.amount === 'number' ? ` · 官价估算 $${usage.officialCost.amount.toFixed(2)}` : ''}`;
-  if (typeof usage.officialCost?.amount === 'number') return `官价估算 $${usage.officialCost.amount.toFixed(2)}`;
-  if (typeof usage.input === 'number' || typeof usage.output === 'number') return `${(usage.input || 0) + (usage.output || 0)} Token · 费用未上报`;
-  return '费用未上报';
+  if (typeof usage.cost === 'number') return `$${usage.cost.toFixed(2)}${typeof usage.officialCost?.amount === 'number' ? t(' · 官价估算 ${0}', usage.officialCost.amount.toFixed(2)) : ''}`;
+  if (typeof usage.officialCost?.amount === 'number') return t('官价估算 ${0}', usage.officialCost.amount.toFixed(2));
+  if (typeof usage.input === 'number' || typeof usage.output === 'number') return t('{0} Token · 费用未上报', (usage.input || 0) + (usage.output || 0));
+  return t('费用未上报');
 }
 // 项目级今日/累计用量的展示口径：已上报费用 → Token + 费用未上报 → 暂无用量。
 // Hub 实报与 Codex 官价估算分开展示，缺项如实标注。
 export function projectUsageText(label, usage) {
   // 如实标注必须在任何分支都跟着走：既无费用又无 Token 时也要交代"补全中/未上报/长期未完成"。
   const notes = usageNotes(usage);
-  if (!usage || (!usage.reported && !usage.billing)) return `${label} · 暂无用量${notes}`;
+  if (!usage || (!usage.reported && !usage.billing)) return t('{0} · 暂无用量{1}', label, notes);
   const fmt = value => Number(value || 0).toLocaleString('en-US');
   const tokens = fmt(usage.tokens);
-  const split = (usage.input > 0 || usage.output > 0) ? `（入 ${fmt(usage.input)} / 出 ${fmt(usage.output)}）` : '';
-  const cost = billingLabel(usage) || [typeof usage.cost === 'number' ? `费用 $${usage.cost.toFixed(2)}` : null, typeof usage.officialCost === 'number' ? `官价估算 $${usage.officialCost.toFixed(2)}` : null].filter(Boolean).join(' · ') || null;
+  const split = (usage.input > 0 || usage.output > 0) ? t('（入 {0} / 出 {1}）', fmt(usage.input), fmt(usage.output)) : '';
+  const cost = billingLabel(usage) || [typeof usage.cost === 'number' ? t('费用 ${0}', usage.cost.toFixed(2)) : null, typeof usage.officialCost === 'number' ? t('官价估算 ${0}', usage.officialCost.toFixed(2)) : null].filter(Boolean).join(' · ') || null;
   const token = usage.tokens > 0 ? `Token ${tokens}${split}` : null;
   if (cost && token) return `${label} · ${cost} · ${token}${notes}`;
   if (cost) return `${label} · ${cost}${notes}`;
-  if (token) return `${label} · ${token} · 费用未上报${notes}`;
-  return `${label} · 暂无用量${notes}`;
+  if (token) return t('{0} · {1} · 费用未上报{2}', label, token, notes);
+  return t('{0} · 暂无用量{1}', label, notes);
 }
 
 export function projectForRun(run, rules = []) {
   const direct = String(run.project || run.cwd || '').trim();
   if (direct) return direct;
   const rule = rules.find(item => item.name === run.rule);
-  return String(rule?.cwd || '').trim() || '未识别';
+  return String(rule?.cwd || '').trim() || '未识别'; // i18n-key：项目哨兵值，显示时由 projectName 翻译
 }
 export function projectForCard(card, rules = []) {
   const direct = String(card.project || card.cwd || '').trim();
   if (direct) return direct;
   const rule = rules.find(item => item.name === card.rule);
-  return String(rule?.cwd || '').trim() || '未识别';
+  return String(rule?.cwd || '').trim() || '未识别'; // i18n-key：项目哨兵值，显示时由 projectName 翻译
 }
 // 触发事件：run.events 来自 Hub 的 run_events（每条 run 附带其 triggered 事件）。
 // 优先取带 summary/subject 的那条（dag.node.dev / chain.pr.review / run.manual），
@@ -54,7 +55,7 @@ export function triggeringEvent(run) {
 // 任务编号 = 触发事件 subject（稳定任务编号）；subject 为空时用可见的轮次 #id，不虚构成别的任务。
 // DAG 派发事件类型为 dag.<项目>.<角色>[.<分档>]（src/dag-runtime.mjs dagEventType）；
 // 只认 dev/review 两种派发角色，回执（dag.*.advance）等其他事件不加标签。
-const DAG_ROLE_LABELS = { dev: '开发', review: '审阅' };
+const DAG_ROLE_LABELS = i18nTable({ dev: '开发', review: '审阅' });
 export function dagRoleLabel(run) {
   for (const event of Array.isArray(run?.events) ? run.events : []) {
     const match = /^dag\.[^.]+\.(dev|review)(?:\.[a-z0-9-]+)?$/.exec(String(event?.type || ''));
@@ -69,10 +70,10 @@ export function runTaskInfo(run) {
   const eventSummary = String(event.summary || '').trim();
   const subject = String(event.subject || '').trim();
   const roleLabel = dagRoleLabel(run);
-  const summary = runText || eventSummary || String(run?.rule || '').trim() || '暂无概要';
+  const summary = runText || eventSummary || String(run?.rule || '').trim() || t('暂无概要');
   return {
     roleLabel,
-    taskSummary: roleLabel ? `【${roleLabel}】${summary}` : summary,
+    taskSummary: roleLabel ? t('【{0}】{1}', roleLabel, summary) : summary,
     taskNumber: subject || String(run?.id ?? ''),
   };
 }
@@ -82,7 +83,7 @@ export function runLine(run, models = {}, rules = [], agentNames = {}) {
   const project = projectForRun(run, rules);
   const agentId = String(run.agent || '').trim();
   const agent = agentId ? (agentNames[agentId] || agentId) : '';
-  return { id: run.id, rule: run.rule, project, projectName: projectName(project), state: run.state, status: run.state === 'queued' && run.attempts > 0 ? '等待重试' : statusLabel(run.state), text: task.taskSummary, taskSummary: task.taskSummary, roleLabel: task.roleLabel, taskNumber: task.taskNumber, attempts: run.attempts || 0, agent, model: modelDisplay({ actual: run.actualModel, configured: models[run.agent] || '未配置' }), billing: billingText(run) };
+  return { id: run.id, rule: run.rule, project, projectName: projectName(project), state: run.state, status: run.state === 'queued' && run.attempts > 0 ? t('等待重试') : statusLabel(run.state), text: task.taskSummary, taskSummary: task.taskSummary, roleLabel: task.roleLabel, taskNumber: task.taskNumber, attempts: run.attempts || 0, agent, model: modelDisplay({ actual: run.actualModel, configured: models[run.agent] || t('未配置') }), billing: billingText(run) };
 }
 const sameLocalDay = (iso, now = new Date()) => {
   if (!iso) return false;
@@ -126,7 +127,7 @@ export function collectProjects({ rules = [], runs = [], cards = [], sessions = 
 }
 
 export function ruleProject(rules = [], name) {
-  return String(rules.find(rule => rule.name === name)?.cwd || '').trim() || '未识别';
+  return String(rules.find(rule => rule.name === name)?.cwd || '').trim() || '未识别'; // i18n-key：项目哨兵值，显示时由 projectName 翻译
 }
 
 function scopedLines(snapshot, rules, filter) {
@@ -173,9 +174,9 @@ export function timersForProject(timers = [], rules = [], filter = '') {
 // 台账如实标注：未补全到底、未上报费用、长期未完成未计入，任何用量文案都要带上。
 export function usageNotes(usage) {
   const parts = [];
-  if (usage?.backfillPending) parts.push('历史补全中');
-  if (usage?.missingCostRounds > 0) parts.push(`${usage.missingCostRounds} 轮未上报费用`);
-  if (usage?.unresolvedRounds > 0) parts.push(`${usage.unresolvedRounds} 轮长期未完成未计入`);
+  if (usage?.backfillPending) parts.push(t('历史补全中'));
+  if (usage?.missingCostRounds > 0) parts.push(t('{0} 轮未上报费用', usage.missingCostRounds));
+  if (usage?.unresolvedRounds > 0) parts.push(t('{0} 轮长期未完成未计入', usage.unresolvedRounds));
   return parts.length ? ` · ${parts.join(' · ')}` : '';
 }
 
@@ -271,7 +272,7 @@ export function chainNodeExecutors(chain, rules = [], runs = [], allChains = [],
   }
   const out = {};
   for (const [nodeId, round] of Object.entries(latest)) {
-    const entry = { agent: agentNames[round.agent] || round.agent, model: modelDisplay({ actual: round.actualModel, configured: models[round.agent] || '未配置' }), usage: round.usage, running: round.state === 'claimed' };
+    const entry = { agent: agentNames[round.agent] || round.agent, model: modelDisplay({ actual: round.actualModel, configured: models[round.agent] || t('未配置') }), usage: round.usage, running: round.state === 'claimed' };
     const adapter = String(adapters[round.agent] || '');
     if (!round.usage && UNREPORTABLE_USAGE_ADAPTERS.has(adapter)) entry.unreportable = true;
     else if (!round.usage && NO_MODEL_ADAPTERS.has(adapter)) entry.noModel = true;

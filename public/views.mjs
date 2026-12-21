@@ -1,3 +1,4 @@
+import { t, i18nTable } from './i18n.mjs';
 import { billingLabel } from '../mobile/src/core/billing.mjs';
 import { formatState, formatTime, formatDateTime, formatElapsed, statusLabel, scheduleLabel, projectName, ruleLineStatus , formatModel } from './format.mjs';
 import { billingText, splitRunSections, projectForRun, projectForCard, projectActivity, matchesProject, latestChainsByProject, ruleProject, chainUsage, chainNodeExecutors, projectUsageText, usageNotes } from './status-sections.mjs';
@@ -6,65 +7,65 @@ import { splitPassphrases } from '../mobile/src/features/passphrase/index.mjs';
 export function el(tag, className, text) { const node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node; }
 function empty(container, text) { container.replaceChildren(el('div', 'empty', text)); }
 function badge(text, kind = '') { return el('span', `status ${kind}`, text); }
-const projectText = project => `项目 · ${project}`;
+const projectText = project => t('项目 · {0}', project);
 export function renderSummary(snapshot) {
   const view = formatState(snapshot);
   const items = [
-    ['正在运行', view.active, 'Agent 正在处理', ''],
-    ['等待重试', view.waiting, '排队或等待下一次尝试', ''],
-    ['今日完成', view.doneToday, `输入与输出合计 ${view.tokens} Token · 今日费用 ${view.cost}`, ''],
+    [t('正在运行'), view.active, t('Agent 正在处理'), ''],
+    [t('等待重试'), view.waiting, t('排队或等待下一次尝试'), ''],
+    [t('今日完成'), view.doneToday, t('输入与输出合计 {0} Token · 今日费用 {1}', view.tokens, view.cost), ''],
     // D-09（parity 复审 2026-12-03）：第 4 格与 App 同名同源——「待调度处理」，计数取 formatState.attention
     // （runs unknown/cancelled，与下方「待调度处理」面板同源同值）；「需要您处理」口径收敛到待我处理页/卡片区。
-    ['待调度处理', view.attention, '失联或已停止的任务，调度方按契约自行处理', 'attention'],
+    [t('待调度处理'), view.attention, t('失联或已停止的任务，调度方按契约自行处理'), 'attention'],
   ];
   return items.map(([label, value, note, kind]) => { const card = el('article', `metric ${kind}`); card.append(el('div', 'metric-label', label), el('div', 'metric-value', String(value)), el('div', 'metric-note', note)); return card; });
 }
 export function renderEnvironment(snapshot) {
   const items = [...(snapshot.agents || []), ...(snapshot.channels || [])];
-  if (!items.length) return [el('div', 'empty', '还没有在线运行环境。')];
-  return items.map(item => { const row = el('div', 'list-row'); const text = el('div'); text.append(el('div', 'row-title', item.name || item.id), el('div', 'row-meta', item.worker || '通知通道')); row.append(text, badge(item.online ? '在线' : '离线', item.online ? 'good' : 'bad')); return row; });
+  if (!items.length) return [el('div', 'empty', t('还没有在线运行环境。'))];
+  return items.map(item => { const row = el('div', 'list-row'); const text = el('div'); text.append(el('div', 'row-title', item.name || item.id), el('div', 'row-meta', item.worker || t('通知通道'))); row.append(text, badge(item.online ? t('在线') : t('离线'), item.online ? 'good' : 'bad')); return row; });
 }
 export function renderTimers(snapshot) {
-  if (!(snapshot.timers || []).length) return [el('div', 'empty', '没有等待到期的复查。')];
+  if (!(snapshot.timers || []).length) return [el('div', 'empty', t('没有等待到期的复查。'))];
   return snapshot.timers.map(timer => { const row = el('div', 'list-row'); const text = el('div'); text.append(el('div', 'row-title', timer.rule), el('div', 'row-meta', timer.about || timer.key)); row.append(text, el('time', 'row-meta', formatTime(timer.at))); return row; });
 }
 function projectChip(cwd) {
   const full = String(cwd || '').trim();
-  const chip = el('span', 'chip', `项目 · ${projectName(full)}`);
+  const chip = el('span', 'chip', t('项目 · {0}', projectName(full)));
   if (full) chip.title = full;
   return chip;
 }
 export function renderRules(snapshot, rules, models = {}) {
-  if (!rules.length) return [el('div', 'empty', '还没有调度规则，点击“新建规则”开始。')];
+  if (!rules.length) return [el('div', 'empty', t('还没有调度规则，点击“新建规则”开始。'))];
   return rules.map(rule => {
     const line = (snapshot.lines || []).find(item => item.name === rule.name);
     const status = ruleLineStatus(line);
     const card = el('article', `rule-card${line?.paused ? ' paused' : ''}`); card.dataset.rule = rule.name;
     const top = el('div', 'rule-top'); top.append(el('div', 'rule-name', rule.name), badge(status.label, status.kind));
-    const description = el('p', 'rule-description', rule.prompt || '未填写处理说明');
-    const meta = el('div', 'rule-meta'); meta.append(el('span', 'chip', scheduleLabel(rule)), projectChip(rule.cwd), el('span', 'chip', `Agent · ${rule.to}`), el('span', 'chip', `模型 · ${formatModel(models[rule.to] || '未配置')}`), el('span', 'chip', rule.resume ? '续接会话' : '新会话'));
+    const description = el('p', 'rule-description', rule.prompt || t('未填写处理说明'));
+    const meta = el('div', 'rule-meta'); meta.append(el('span', 'chip', scheduleLabel(rule)), projectChip(rule.cwd), el('span', 'chip', `Agent · ${rule.to}`), el('span', 'chip', t('模型 · {0}', formatModel(models[rule.to] || t('未配置')))), el('span', 'chip', rule.resume ? t('续接会话') : t('新会话')));
     if (status.detail) meta.append(el('span', 'chip', status.detail));
     const actions = el('div', 'actions');
-    actions.append(button('立即运行', 'run', rule.name, 'secondary', !!line?.paused));
-    actions.append(button(line?.paused ? '恢复' : '暂停', line?.paused ? 'resume' : 'pause', rule.name, 'secondary'));
-    actions.append(button('编辑', 'edit', rule.name, 'secondary'));
+    actions.append(button(t('立即运行'), 'run', rule.name, 'secondary', !!line?.paused));
+    actions.append(button(line?.paused ? t('恢复') : t('暂停'), line?.paused ? 'resume' : 'pause', rule.name, 'secondary'));
+    actions.append(button(t('编辑'), 'edit', rule.name, 'secondary'));
     card.append(top, description, meta, actions); return card;
   });
 }
 // 语音按钮：事件委托由 voice-ui.mjs 统一处理；是否可用在点击时才检查（环境不满足时显示原因，不隐藏）。
-function micButton() { const node = el('button', 'button secondary voice-mic', '🎤'); node.type = 'button'; node.title = '语音输入'; node.setAttribute('aria-label', '语音输入'); return node; }
+function micButton() { const node = el('button', 'button secondary voice-mic', '🎤'); node.type = 'button'; node.title = t('语音输入'); node.setAttribute('aria-label', t('语音输入')); return node; }
 function button(text, action, id, style = 'secondary', disabled = false) { const node = el('button', `button ${style}`, text); node.type = 'button'; node.dataset.action = action; node.dataset.id = id; node.disabled = disabled; return node; }
 export function renderRuns(snapshot, rules = []) {
   const runs = snapshot.runs || [];
-  if (!runs.length) return [el('div', 'empty', '还没有执行轮次。')];
+  if (!runs.length) return [el('div', 'empty', t('还没有执行轮次。'))];
   return runs.map(run => {
-    const card = el('article', 'run-card'); const top = el('div', 'run-top'); const title = el('div'); title.append(el('div', 'run-name', `#${run.id} · ${run.rule}`), el('div', 'row-meta', `${run.agent} · ${formatTime(run.createdAt)} · 尝试 ${run.attempts || 0} 次`)); top.append(title, badge(statusLabel(run.state), run.state === 'unknown' ? 'bad' : run.state === 'done' ? 'good' : ''));
+    const card = el('article', 'run-card'); const top = el('div', 'run-top'); const title = el('div'); title.append(el('div', 'run-name', `#${run.id} · ${run.rule}`), el('div', 'row-meta', t('{0} · {1} · 尝试 {2} 次', run.agent, formatTime(run.createdAt), run.attempts || 0))); top.append(title, badge(statusLabel(run.state), run.state === 'unknown' ? 'bad' : run.state === 'done' ? 'good' : ''));
     const project = projectForRun(run, rules);
-    const summary = el('p', `run-summary${run.error ? ' run-error' : ''}`, `${run.error || run.summary || '这一轮还没有结论。'}`);
+    const summary = el('p', `run-summary${run.error ? ' run-error' : ''}`, `${run.error || run.summary || t('这一轮还没有结论。')}`);
     card.append(top, projectChip(project), summary);
     if (run.usage?.billing || run.usageNoModel) card.append(el('div', 'row-meta', billingText(run)));
-    if (run.link && /^(https?:|codex:|claude:)/.test(run.link)) { const link = el('a', 'text-button', '打开原会话'); link.href = run.link; link.rel = 'noreferrer'; card.append(link); }
-    if (['claimed', 'queued'].includes(run.state)) { const actions = el('div', 'actions'); actions.append(button('停止这一轮', 'cancel', String(run.id), 'danger')); card.append(actions); }
+    if (run.link && /^(https?:|codex:|claude:)/.test(run.link)) { const link = el('a', 'text-button', t('打开原会话')); link.href = run.link; link.rel = 'noreferrer'; card.append(link); }
+    if (['claimed', 'queued'].includes(run.state)) { const actions = el('div', 'actions'); actions.append(button(t('停止这一轮'), 'cancel', String(run.id), 'danger')); card.append(actions); }
     return card;
   });
 }
@@ -81,14 +82,14 @@ async function copyPassphrase(value) {
 
 function passphraseNode(value) {
   const wrap = el('span', 'passphrase');
-  wrap.append(`「${value}」`);
-  const button = el('button', 'copy-phrase', '复制');
+  wrap.append(t('「{0}」', value));
+  const button = el('button', 'copy-phrase', t('复制'));
   button.type = 'button';
-  button.title = '复制这句口令（不含引号）';
+  button.title = t('复制这句口令（不含引号）');
   button.addEventListener('click', async () => {
     const ok = await copyPassphrase(value);
-    button.textContent = ok ? '已复制' : '复制失败';
-    setTimeout(() => { button.textContent = '复制'; }, 1200);
+    button.textContent = ok ? t('已复制') : t('复制失败');
+    setTimeout(() => { button.textContent = t('复制'); }, 1200);
   });
   wrap.append(button);
   return wrap;
@@ -105,11 +106,11 @@ function chatBubble(message) {
 // 乐观上屏气泡（对齐 App composer-ux）：已点发送、服务端尚未确认的消息；失败回滚为「发送失败」并保留原文可重试。
 function pendingMessageBubble(sessionId, item) {
   const bubble = el('div', 'bubble user');
-  bubble.append(el('div', 'bubble-text', item.text), el('div', 'bubble-time', item.sendState === 'failed' ? '发送失败' : '发送中…'));
+  bubble.append(el('div', 'bubble-text', item.text), el('div', 'bubble-time', item.sendState === 'failed' ? t('发送失败') : t('发送中…')));
   if (item.sendState === 'failed') {
-    const retry = queueOp('重试', 'retry-send', `${sessionId}:${item.localId}`, '用原文重发这条消息');
+    const retry = queueOp(t('重试'), 'retry-send', `${sessionId}:${item.localId}`, t('用原文重发这条消息'));
     retry.classList.add('session-retry');
-    retry.title = '原文与附件已保留，点击重发';
+    retry.title = t('原文与附件已保留，点击重发');
     bubble.append(retry);
   }
   return bubble;
@@ -122,37 +123,37 @@ export function renderSessionAttachmentChips(sessionId, items = []) {
     const chip = el('span', 'chip session-attachment-chip');
     if (String(item.type || '').startsWith('image/')) {
       const preview = el('img', 'session-attachment-image');
-      preview.alt = `预览 ${item.name}`;
+      preview.alt = t('预览 {0}', item.name);
       preview.src = `data:${item.type};base64,${item.dataBase64}`;
       preview.style.maxWidth = '72px';
       preview.style.maxHeight = '48px';
       preview.style.borderRadius = '4px';
       chip.append(preview);
     }
-    const remove = queueOp('✕', 'session-attachment-remove', `${sessionId}:${index}`, `移除附件 ${item.name}`);
+    const remove = queueOp('✕', 'session-attachment-remove', `${sessionId}:${index}`, t('移除附件 {0}', item.name));
     chip.append(el('span', '', `${item.name} · ${Math.ceil(item.size / 1024)}KB`), remove);
     return chip;
   });
 }
 // 队列为空时「立即引导」不可用的就地提示（设计稿 ② E，与 App 同文案）。
-export const QUEUE_EMPTY_HINT = '队列里没有消息，无需引导';
+export const QUEUE_EMPTY_HINT = '队列里没有消息，无需引导'; // i18n-key：使用处 t() 翻译
 // 「立即引导」结果提示：按服务端 steered 区分送进当前轮 / 适配器暂不支持而置顶等待（与 App 同文案）。
 export const steerNotice = result => result?.steered === 'queued'
-  ? '当前平台暂不支持运行中引导，这条已置顶，本轮结束后第一个发出。'
-  : result?.steered === 'started' ? '已立即发送：会话空闲，这条已作为新一轮发出。' : '已立即引导：这条排队消息已送进当前轮。';
+  ? t('当前平台暂不支持运行中引导，这条已置顶，本轮结束后第一个发出。')
+  : result?.steered === 'started' ? t('已立即发送：会话空闲，这条已作为新一轮发出。') : t('已立即引导：这条排队消息已送进当前轮。');
 // 状态行文字（设计稿 ② B，与 App buildRunStatus 同源字段）：最近活动 + 已运行时长；空闲返回空串（整行隐藏）。
 export function composerStatusText(session, now = Date.now()) {
   if (!session || !(session.busy === true || session.turnStartedAt)) return '';
   const activity = String(session.activity || '').trim();
   const elapsed = session.turnStartedAt ? formatElapsed(session.turnStartedAt, now) : '';
-  const text = [activity, elapsed ? `已运行 ${elapsed}` : ''].filter(Boolean).join(' · ');
-  return text || '处理中…';
+  const text = [activity, elapsed ? t('已运行 {0}', elapsed) : ''].filter(Boolean).join(' · ');
+  return text || t('处理中…');
 }
 // 状态行节点：可见部分只有变化的小字；「Agent 正在响应」只给读屏（与 App 的读屏标签同做法），视觉上不出现。
 export function renderComposerStatusLine(text) {
   const line = el('div', 'composer-status-line agent-working');
   line.setAttribute('role', 'status');
-  line.append(el('span', 'sr-only', 'Agent 正在响应 · '), el('span', 'composer-status-text', text));
+  line.append(el('span', 'sr-only', t('Agent 正在响应 · ')), el('span', 'composer-status-text', text));
   return line;
 }
 function queueOp(text, action, id, ariaLabel) {
@@ -164,11 +165,11 @@ function queueOp(text, action, id, ariaLabel) {
   return node;
 }
 
-export const SESSION_KIND_LABELS = { normal: '普通', scheduling: '调度', design: '设计' };
+export const SESSION_KIND_LABELS = i18nTable({ normal: '普通', scheduling: '调度', design: '设计' });
 
 // 会话管理屏（设计基线 screen-design）：左侧紧凑条目列表；点击条目在右侧工作区打开会话。
 export function renderSessionItems(sessions = [], { collapsed = {} } = {}) {
-  if (!sessions.length) return [el('div', 'empty', '还没有该类型的会话。')];
+  if (!sessions.length) return [el('div', 'empty', t('还没有该类型的会话。'))];
   return sessions.map(session => {
     const kind = session.kind || 'scheduling';
     const item = el('article', `session-item${collapsed[session.id] ? ' collapsed' : ''}`);
@@ -179,21 +180,21 @@ export function renderSessionItems(sessions = [], { collapsed = {} } = {}) {
     const preview = String(last?.text || session.prompt || '').trim().replace(/\s+/g, ' ');
     const select = el('button', 'session-select');
     select.type = 'button'; select.dataset.action = 'select-session'; select.dataset.id = session.id;
-    select.setAttribute('aria-label', `选择会话 ${session.id}`);
+    select.setAttribute('aria-label', t('选择会话 {0}', session.id));
     select.append(
       el('strong', '', title.length > 36 ? `${title.slice(0, 36)}…` : title),
       el('span', '', `${projectName(session.project || '')} · ${created}`),
-      el('small', '', `${preview.length > 28 ? `${preview.slice(0, 28)}…` : preview}${session.queuedCount ? ` · 排队 ${session.queuedCount}` : ''}`),
+      el('small', '', `${preview.length > 28 ? `${preview.slice(0, 28)}…` : preview}${session.queuedCount ? t(' · 排队 {0}', session.queuedCount) : ''}`),
     );
     const actions = el('div', 'session-item-actions');
     const collapse = el('button', '', '⌃');
     collapse.type = 'button'; collapse.dataset.action = 'collapse-session'; collapse.dataset.id = session.id;
-    collapse.title = collapsed[session.id] ? '展开会话摘要' : '折叠会话摘要';
+    collapse.title = collapsed[session.id] ? t('展开会话摘要') : t('折叠会话摘要');
     collapse.setAttribute('aria-label', collapse.title);
     const archive = el('button', '', '□');
     archive.type = 'button'; archive.dataset.action = 'archive-session'; archive.dataset.id = session.id;
-    archive.title = '归档会话（保留转录，可在已归档与历史查看或继续）';
-    archive.setAttribute('aria-label', '归档会话');
+    archive.title = t('归档会话（保留转录，可在已归档与历史查看或继续）');
+    archive.setAttribute('aria-label', t('归档会话'));
     actions.append(collapse, archive);
     item.append(select, actions);
     return item;
@@ -203,17 +204,17 @@ export function renderSessionItems(sessions = [], { collapsed = {} } = {}) {
 // 会话搜索（设计基线 session-search）：跨「进行中」与「已归档」两组匹配，不受当前类型 tab 限制。
 // 覆盖：标题 / 首轮提示词 / 项目名 / 归档摘要（另含会话 ID）。归档摘要来自 /api/session-archives 的只读 searchSummary；
 // 摘要缺失或读取失败时该条降级为只比对首轮提示词/项目名，并在结果上标注 degraded。
-export const SEARCH_SCOPE_TEXT = '搜索范围：标题、首轮提示词、项目名、归档摘要（不含完整转录）。';
+export const SEARCH_SCOPE_TEXT = '搜索范围：标题、首轮提示词、项目名、归档摘要（不含完整转录）。'; // i18n-key：使用处 t() 翻译
 const flat = value => String(value ?? '').replace(/\s+/g, ' ').trim();
 // 续跑会话的提示词带「【会话续跑】」包装，标题要还原成原任务说明（同口径：src/session-title.mjs，契约测试守门）。
 export function originalPromptText(value) {
   let text = String(value ?? '').trim();
-  for (let depth = 0; depth < 10 && text.startsWith('【会话续跑】'); depth += 1) {
-    const mark = '【首轮调度说明】\n';
+  for (let depth = 0; depth < 10 && text.startsWith('【会话续跑】'); depth += 1) { // i18n-ignore：协议标记，非界面文案
+    const mark = '【首轮调度说明】\n'; // i18n-ignore：协议标记，非界面文案
     const start = text.indexOf(mark);
     if (start >= 0) {
       const body = text.slice(start + mark.length);
-      const end = body.indexOf('\n\n【最近转录】');
+      const end = body.indexOf('\n\n【最近转录】'); // i18n-ignore：协议标记，非界面文案
       text = (end >= 0 ? body.slice(0, end) : body).trim();
       if (text) continue;
     }
@@ -231,14 +232,14 @@ export function searchSessions({ query = '', active = [], archived = [] } = {}) 
   if (!needle) return null;
   const activeHits = [];
   for (const session of active) {
-    const sources = sourcesOf([['标题', sessionTitle(session)], ['首轮提示词', session.prompt], ['项目名', projectName(session.project || '')], ['会话 ID', session.id]], needle);
+    const sources = sourcesOf([['标题', sessionTitle(session)], ['首轮提示词', session.prompt], ['项目名', projectName(session.project || '')], ['会话 ID', session.id]], needle); // i18n-key：命中来源为数据，显示处 t()
     if (sources.length) activeHits.push({ session, sources });
   }
   const archivedHits = [];
   for (const session of archived) {
     const summary = session.summaryError ? null : session.searchSummary;
     const degraded = !summary;
-    const fields = [['标题', summary?.title], ['首轮提示词', session.prompt], ['项目名', projectName(session.project || '')], ['归档摘要', summary?.summary]];
+    const fields = [['标题', summary?.title], ['首轮提示词', session.prompt], ['项目名', projectName(session.project || '')], ['归档摘要', summary?.summary]]; // i18n-key：命中来源为数据，显示处 t()
     const sources = sourcesOf(fields, needle);
     if (sources.length) archivedHits.push({ session, sources, degraded });
   }
@@ -262,7 +263,7 @@ export function renderSessionSearchResults(result) {
   const total = result.active.length + result.archived.length;
   const nodes = [];
   const group = (label, hits, kind) => {
-    const head = el('div', 'row-meta search-group-head', `${label} ${hits.length} 条`);
+    const head = el('div', 'row-meta search-group-head', t('{0} {1} 条', label, hits.length));
     head.dataset.searchGroup = kind;
     nodes.push(head);
     for (const hit of hits) {
@@ -274,27 +275,27 @@ export function renderSessionSearchResults(result) {
       const select = el('button', 'session-select'); select.type = 'button';
       select.dataset.action = isArchive ? 'view-archive' : 'select-session'; select.dataset.id = session.id;
       if (!isArchive) select.dataset.kind = session.kind || 'scheduling';
-      select.setAttribute('aria-label', `${isArchive ? '查看已归档会话' : '打开会话'} ${session.id}`);
+      select.setAttribute('aria-label', `${isArchive ? t('查看已归档会话') : t('打开会话')} ${session.id}`);
       const title = clip(isArchive ? flat(originalPromptText(session.searchSummary?.title || session.prompt || session.id)) : sessionTitle(session), 40);
       const strong = el('strong'); strong.append(...highlightNodes(title, result.query));
-      const meta = el('span'); meta.append(...highlightNodes(`${projectName(session.project || '')}${isArchive ? ' · 已归档' : ` · ${SESSION_KIND_LABELS[session.kind || 'scheduling'] || ''}`}`, result.query));
-      const small = el('small', 'search-source', `命中：${hit.sources.join('、')}${hit.degraded ? '（摘要不可用，仅按提示词/项目名匹配）' : ''}`);
+      const meta = el('span'); meta.append(...highlightNodes(`${projectName(session.project || '')}${isArchive ? t(' · 已归档') : ` · ${SESSION_KIND_LABELS[session.kind || 'scheduling'] || ''}`}`, result.query));
+      const small = el('small', 'search-source', t('命中：{0}{1}', hit.sources.map(source => t(source)).join(t('、')), hit.degraded ? t('（摘要不可用，仅按提示词/项目名匹配）') : ''));
       select.append(strong, meta, small);
-      if (isArchive && session.searchSummary?.summary && hit.sources.includes('归档摘要')) {
+      if (isArchive && session.searchSummary?.summary && hit.sources.includes('归档摘要')) { // i18n-key：命中来源为数据
         const excerpt = el('small', 'search-excerpt'); excerpt.append(...highlightNodes(clip(session.searchSummary.summary, 60), result.query)); select.append(excerpt);
       }
       item.append(select); nodes.push(item);
     }
   };
-  group('进行中', result.active, 'active');
-  group('已归档', result.archived, 'archived');
-  if (!total) nodes.push(el('div', 'empty', `没有找到匹配“${result.query}”的会话。${SEARCH_SCOPE_TEXT}`));
+  group(t('进行中'), result.active, 'active');
+  group(t('已归档'), result.archived, 'archived');
+  if (!total) nodes.push(el('div', 'empty', t('没有找到匹配“{0}”的会话。{1}', result.query, t(SEARCH_SCOPE_TEXT))));
   return nodes;
 }
 
 // 设计会话产品决策卡（设计稿 ⑨，与 App 同文案）：待决 / 已选定 / 不合格退回三态。
 // design:decision-pick-option 每个选项一颗「选这个」，点选即记录并回写设计会话；选定后只显示结果，不可再改。
-export const DECISION_REJECTED_TEXT = '这张卡不合格，已退回设计会话重写，不会展示给你';
+export const DECISION_REJECTED_TEXT = '这张卡不合格，已退回设计会话重写，不会展示给你'; // i18n-key：使用处 t() 翻译
 export function renderDecisionCards(session) {
   const nodes = [];
   for (const decision of session?.decisions || []) {
@@ -302,7 +303,7 @@ export function renderDecisionCards(session) {
     card.dataset.decision = decision.id;
     card.append(el('strong', 'permission-title', decision.question));
     if (decision.status === 'chosen' && decision.chosen) {
-      card.append(el('div', 'decision-banner ok', `已选：${decision.chosen.option} · ${decision.chosen.by || '主人'} · ${formatDateTime(decision.chosen.at)}`));
+      card.append(el('div', 'decision-banner ok', t('已选：{0} · {1} · {2}', decision.chosen.option, decision.chosen.by || t('主人'), formatDateTime(decision.chosen.at))));
       nodes.push(card); continue;
     }
     card.setAttribute('role', 'alert');
@@ -311,22 +312,22 @@ export function renderDecisionCards(session) {
     for (const option of decision.options || []) {
       const item = el('div', 'decision-option');
       const body = el('span', 'decision-option-text');
-      body.append(el('b', '', `${option.label}${option.recommended ? '（推荐）' : ''}`), el('span', 'decision-gain', `收益：${option.benefit}`), el('span', 'decision-cost', `代价：${option.cost}`));
-      item.append(body, button('选这个', 'pick-decision', `${session.id}|${decision.id}|${option.label}`, option.recommended ? 'primary' : 'secondary'));
+      body.append(el('b', '', `${option.label}${option.recommended ? t('（推荐）') : ''}`), el('span', 'decision-gain', t('收益：{0}', option.benefit)), el('span', 'decision-cost', t('代价：{0}', option.cost)));
+      item.append(body, button(t('选这个'), 'pick-decision', `${session.id}|${decision.id}|${option.label}`, option.recommended ? 'primary' : 'secondary'));
       list.append(item);
     }
     card.append(list);
-    if (decision.reason) card.append(el('p', 'decision-reason', `推荐理由：${decision.reason}`));
+    if (decision.reason) card.append(el('p', 'decision-reason', t('推荐理由：{0}', decision.reason)));
     const form = el('form', 'decision-other'); form.dataset.action = 'decision-other'; form.dataset.id = `${session.id}|${decision.id}`;
-    const label = el('label', '', '我有其他想法');
-    const input = el('textarea'); input.name = 'answer'; input.placeholder = '写下你的决定'; input.required = true; input.maxLength = 4000;
+    const label = el('label', '', t('我有其他想法'));
+    const input = el('textarea'); input.name = 'answer'; input.placeholder = t('写下你的决定'); input.required = true; input.maxLength = 4000;
     label.append(input);
-    const submit = el('button', 'button primary', '提交想法'); submit.type = 'submit';
+    const submit = el('button', 'button primary', t('提交想法')); submit.type = 'submit';
     form.append(label, submit); card.append(form);
     nodes.push(card);
   }
   for (const reject of session?.decisionRejects || []) {
-    const ban = el('div', 'decision-banner bad', DECISION_REJECTED_TEXT); ban.dataset.decisionRejected = reject.id;
+    const ban = el('div', 'decision-banner bad', t(DECISION_REJECTED_TEXT)); ban.dataset.decisionRejected = reject.id;
     nodes.push(ban);
   }
   return nodes;
@@ -335,14 +336,14 @@ export function renderDecisionCards(session) {
 // 「建议改开设计会话」卡（设计稿 ②，与 App 同文案）。
 // design:upgrade-card-suggest 普通会话首轮按 S1 建议升级时出卡：评分行 + 理由 + 两个按钮。
 // design:upgrade-stay 选定后只显示结果、不再有按钮；留在本会话后不再就此提醒。新建失败如实显示原因，卡仍可再选。
-export const UPGRADE_TEXT = Object.freeze({
+export const UPGRADE_TEXT = i18nTable({
   title: '建议改开设计会话',
   open: '开设计会话', stay: '留在本会话',
   choseDesign: '已选：开设计会话',
   choseStay: '已选：留在本会话。本会话不再就此提醒。',
   closed: '已新建设计会话，并带上了本会话的摘要。本会话已自动关闭，转录保留在归档里。',
   closePending: '已新建设计会话。本会话还在运行一轮，不会被打断，这一轮结束后自动关闭。',
-  failed: reason => `没能新建设计会话：${reason}。本会话保持不变，不会关闭。`,
+  failed: reason => t('没能新建设计会话：{0}。本会话保持不变，不会关闭。', reason),
 });
 export function renderUpgradeCard(session) {
   const upgrade = session?.upgrade;
@@ -353,8 +354,8 @@ export function renderUpgradeCard(session) {
   if (upgrade.status === 'design') { card.append(el('p', 'permission-reason', UPGRADE_TEXT.choseDesign)); return [card]; }
   if (upgrade.status === 'stay') { card.append(el('p', 'permission-reason', UPGRADE_TEXT.choseStay)); return [card]; }
   card.setAttribute('role', 'alert');
-  card.append(el('p', 'permission-reason', `S1：${upgrade.score} → 建议设计会话`));
-  if (upgrade.reason) card.append(el('p', 'permission-reason', `理由：${upgrade.reason}`));
+  card.append(el('p', 'permission-reason', t('S1：{0} → 建议设计会话', upgrade.score)));
+  if (upgrade.reason) card.append(el('p', 'permission-reason', t('理由：{0}', upgrade.reason)));
   const actions = el('div', 'actions');
   actions.append(button(UPGRADE_TEXT.open, 'session-upgrade', `${session.id}|design`, 'primary'), button(UPGRADE_TEXT.stay, 'session-upgrade', `${session.id}|stay`));
   card.append(actions);
@@ -366,10 +367,10 @@ export function renderUpgradeCard(session) {
 // design:closeout-ask-close-card 收口汇报全部处理完后出的会话内决策卡：关闭会话 / 保留。
 // design:closeout-ask-close-keep 选保留后卡收起，同一轮不再问。design:closeout-ask-close-no-auto 关闭只由主人点出。
 // 关闭失败（如会话仍在运行一轮）如实显示原因，卡保持待选；一直不点则一直在，不催。
-export const CLOSEOUT_ASK_TEXT = Object.freeze({
+export const CLOSEOUT_ASK_TEXT = i18nTable({
   title: '收口已完成，是否关闭本会话',
   close: '关闭会话', keep: '保留',
-  failed: reason => `没能关闭会话：${reason}。卡片保持待选，你可以稍后再点。`,
+  failed: reason => t('没能关闭会话：{0}。卡片保持待选，你可以稍后再点。', reason),
 });
 export function renderCloseoutAskCard(session) {
   const ask = session?.closeoutAsk;
@@ -391,28 +392,28 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   card.dataset.session = session.id; card.dataset.ws = `s:${session.id}`;
   const top = el('div', 'run-top');
   const title = el('div');
-  const status = session.statusText || session.status || '未知';
+  const status = session.statusText || session.status || t('未知');
   title.append(
     el('div', 'run-name', sessionTitle(session)),
     el('div', 'row-meta', `${session.agent || 'Codex ACP'}${session.model ? ` · ${formatModel(session.model)}` : ''} · ${session.id.slice(0, 8)}`),
-    el('div', 'row-meta', `${SESSION_KIND_LABELS[session.kind] || '调度'}会话 · ACP · ${session.sessionId || '未识别'} · ${formatTime(session.createdAt)}${session.stopReason ? ` · ${session.stopReason}` : ''}`),
+    el('div', 'row-meta', t('{0}会话 · ACP · {1} · {2}{3}', SESSION_KIND_LABELS[session.kind] || t('调度'), session.sessionId || t('未识别'), formatTime(session.createdAt), session.stopReason ? ` · ${session.stopReason}` : '')),
   );
   top.append(title, badge(status, session.status === 'error' ? 'bad' : session.status === 'idle' ? 'good' : ''));
   const meta = el('div', 'rule-meta');
-  const projectChip = el('span', 'chip', `项目 · ${projectName(session.project || '')}`); if (session.project) projectChip.title = session.project;
-  meta.append(projectChip, el('span', 'chip', `更新 · ${formatTime(session.updatedAt)}`));
+  const projectChip = el('span', 'chip', t('项目 · {0}', projectName(session.project || ''))); if (session.project) projectChip.title = session.project;
+  meta.append(projectChip, el('span', 'chip', t('更新 · {0}', formatTime(session.updatedAt))));
   card.append(top, meta);
   if (session.error) card.append(el('p', 'run-summary run-error', session.error));
   // 会话内决策卡：需要主人确认的越权请求（推送受保护分支、越界写入等）。与调度会话的决策卡同一交互，不再弹原生窗口。
   for (const request of session.pendingPermissions || []) {
     const ask = el('div', 'permission-card'); ask.setAttribute('role', 'alert'); ask.dataset.permission = request.id;
-    ask.append(el('strong', 'permission-title', '需要您确认'), el('p', 'permission-reason', request.reason || '这个操作需要您决定'));
+    ask.append(el('strong', 'permission-title', t('需要您确认')), el('p', 'permission-reason', request.reason || t('这个操作需要您决定')));
     const detail = request.command || request.title || (request.paths || []).join('\n');
     if (detail) ask.append(el('pre', 'permission-detail', detail));
     const actions = el('div', 'actions');
-    actions.append(button('允许一次', 'session-permission', `${session.id}|${request.id}|allow`, 'primary'));
-    if (request.canAlways) actions.append(button('始终允许', 'session-permission', `${session.id}|${request.id}|always`));
-    actions.append(button('拒绝', 'session-permission', `${session.id}|${request.id}|reject`, 'danger'));
+    actions.append(button(t('允许一次'), 'session-permission', `${session.id}|${request.id}|allow`, 'primary'));
+    if (request.canAlways) actions.append(button(t('始终允许'), 'session-permission', `${session.id}|${request.id}|always`));
+    actions.append(button(t('拒绝'), 'session-permission', `${session.id}|${request.id}|reject`, 'danger'));
     ask.append(actions); card.append(ask);
   }
   card.append(...renderDecisionCards(session));
@@ -425,10 +426,10 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   for (const item of pending) log.append(pendingMessageBubble(session.id, item));
   if (session.liveText) {
     const streaming = el('div', 'bubble agent streaming');
-    streaming.append(el('div', 'bubble-text', session.liveText), el('div', 'bubble-time', '正在输出…'));
+    streaming.append(el('div', 'bubble-text', session.liveText), el('div', 'bubble-time', t('正在输出…')));
     log.append(streaming);
   }
-  if (!(session.messages || []).length && !session.liveText && !pending.length) log.append(el('div', 'empty', session.busy ? 'Agent 正在处理首轮分析…' : '还没有对话，发一条消息开始。'));
+  if (!(session.messages || []).length && !session.liveText && !pending.length) log.append(el('div', 'empty', session.busy ? t('Agent 正在处理首轮分析…') : t('还没有对话，发一条消息开始。')));
 
   card.append(log);
   // 状态行（设计稿 ② B，与 App 同源同义）：只剩一行变化的小字（最近活动 + 已运行时长），无胶囊、无圆点、无「正在运行」字样；空闲整行不渲染。
@@ -443,16 +444,16 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     if (queued.length || session.busy) {
       const queueList = el('div', 'queue-list');
       const queueHead = el('div', 'queue-head');
-      queueHead.append(el('span', 'queue-head-label', `排队消息 · ${queued.length}`));
-      const steerFirst = queueOp('立即引导', 'queue-steer-first', session.id, queued.length ? `立即引导第一条排队消息 ${queued[0].text}` : '立即引导（队列为空）');
+      queueHead.append(el('span', 'queue-head-label', t('排队消息 · {0}', queued.length)));
+      const steerFirst = queueOp(t('立即引导'), 'queue-steer-first', session.id, queued.length ? t('立即引导第一条排队消息 {0}', queued[0].text) : t('立即引导（队列为空）'));
       steerFirst.classList.add('queue-steer-now');
       steerFirst.disabled = !queued.length;
-      if (!queued.length) steerFirst.title = QUEUE_EMPTY_HINT;
+      if (!queued.length) steerFirst.title = t(QUEUE_EMPTY_HINT);
       queueHead.append(steerFirst);
-      if (queued.length) queueHead.append(queueOp('清空队列', 'queue-clear', session.id, null));
+      if (queued.length) queueHead.append(queueOp(t('清空队列'), 'queue-clear', session.id, null));
       queueList.append(queueHead);
-      if (!queued.length) queueList.append(el('div', 'queue-empty-hint', QUEUE_EMPTY_HINT));
-      queueList.setAttribute('aria-label', '排队中的消息');
+      if (!queued.length) queueList.append(el('div', 'queue-empty-hint', t(QUEUE_EMPTY_HINT)));
+      queueList.setAttribute('aria-label', t('排队中的消息'));
       for (const item of queued) {
         const row = el('div', 'queue-item');
         if (queueEditing && queueEditing.sessionId === session.id && queueEditing.itemId === item.id) {
@@ -462,11 +463,11 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
           editor.rows = 2;
           editor.dataset.autogrow = '';
           editor.dataset.autogrowMax = '76'; // 高度最多 3 行：横向展开阅读，纵向符合阅读习惯
-          editor.setAttribute('aria-label', '编辑排队消息内容');
+          editor.setAttribute('aria-label', t('编辑排队消息内容'));
           const ops = el('span', 'queue-ops');
           ops.append(
-            queueOp('保存', 'queue-save', `${session.id}:${item.id}`, '保存编辑'),
-            queueOp('取消', 'queue-cancel', `${session.id}:${item.id}`, '取消编辑'),
+            queueOp(t('保存'), 'queue-save', `${session.id}:${item.id}`, t('保存编辑')),
+            queueOp(t('取消'), 'queue-cancel', `${session.id}:${item.id}`, t('取消编辑')),
           );
           row.append(editor, ops);
         } else {
@@ -474,22 +475,22 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
           chip.type = 'button';
           chip.dataset.action = 'queue-steer';
           chip.dataset.id = `${session.id}:${item.id}`;
-          chip.title = '立即发送这条（steer in：注入当前轮，agent 马上看到）';
+          chip.title = t('立即发送这条（steer in：注入当前轮，agent 马上看到）');
           const ops = el('span', 'queue-ops');
-          const steerNow = queueOp('立即引导', 'queue-steer', `${session.id}:${item.id}`, `立即引导排队消息 ${item.text}`);
+          const steerNow = queueOp(t('立即引导'), 'queue-steer', `${session.id}:${item.id}`, t('立即引导排队消息 {0}', item.text));
           steerNow.classList.add('queue-steer-now');
           ops.append(
-            queueOp('编辑', 'queue-edit', `${session.id}:${item.id}`, `编辑排队消息 ${item.text}`),
-            queueOp('↑', 'queue-move', `${session.id}:${item.id}:up`, `上移排队消息 ${item.text}`),
-            queueOp('↓', 'queue-move', `${session.id}:${item.id}:down`, `下移排队消息 ${item.text}`),
+            queueOp(t('编辑'), 'queue-edit', `${session.id}:${item.id}`, t('编辑排队消息 {0}', item.text)),
+            queueOp('↑', 'queue-move', `${session.id}:${item.id}:up`, t('上移排队消息 {0}', item.text)),
+            queueOp('↓', 'queue-move', `${session.id}:${item.id}:down`, t('下移排队消息 {0}', item.text)),
             steerNow,
           );
           const remove = el('button', 'queue-op queue-remove', '×');
           remove.type = 'button';
           remove.dataset.action = 'queue-delete';
           remove.dataset.id = `${session.id}:${item.id}`;
-          remove.title = '从队列删除这条消息';
-          remove.setAttribute('aria-label', `删除队列消息 ${item.text}`);
+          remove.title = t('从队列删除这条消息');
+          remove.setAttribute('aria-label', t('删除队列消息 {0}', item.text));
           ops.append(remove);
           row.append(chip, ops);
         }
@@ -499,8 +500,8 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     }
     // 输入框 → 待发附件芯片（自动换行，多少个都完整显示）→ 工具行「＋ 添加附件 … 打断 发送/排队」（设计稿 ② A–D，与 App 同一套）。
     const input = el('textarea'); input.name = 'message'; input.rows = 1; input.dataset.autogrow = ''; input.value = draft;
-    input.placeholder = session.busy ? '排队跟进：本轮结束后自动发送；点「打断」停止当前轮，有内容会立即发送' : '继续指挥这次会话，例如：现在重点看哪一项？回车发送，Alt/Shift+回车换行';
-    input.setAttribute('aria-label', `发消息给会话 ${session.id}`);
+    input.placeholder = session.busy ? t('排队跟进：本轮结束后自动发送；点「打断」停止当前轮，有内容会立即发送') : t('继续指挥这次会话，例如：现在重点看哪一项？回车发送，Alt/Shift+回车换行');
+    input.setAttribute('aria-label', t('发消息给会话 {0}', session.id));
     const attachmentChips = el('div', 'session-attachments');
     attachmentChips.replaceChildren(...renderSessionAttachmentChips(session.id, attachments));
     const attachmentInput = el('input', 'session-attachment-input');
@@ -511,25 +512,25 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     attachmentInput.dataset.id = session.id;
     attachmentInput.setAttribute('aria-hidden', 'true');
     const tools = el('div', 'session-composer-tools');
-    const attach = button('＋ 添加附件', 'session-attach', session.id, 'secondary');
-    attach.setAttribute('aria-label', '添加附件');
-    attach.title = '可一次多选，单个文件不超过 5MB';
+    const attach = button(t('＋ 添加附件'), 'session-attach', session.id, 'secondary');
+    attach.setAttribute('aria-label', t('添加附件'));
+    attach.title = t('可一次多选，单个文件不超过 5MB');
     tools.append(attach, attachmentInput, micButton(), el('span', 'session-composer-spacer'));
     if (session.busy) {
-      const stop = button('打断', 'interrupt-session', session.id, 'danger');
-      stop.title = '输入为空：只停止当前轮；有内容：停止并立即发送';
+      const stop = button(t('打断'), 'interrupt-session', session.id, 'danger');
+      stop.title = t('输入为空：只停止当前轮；有内容：停止并立即发送');
       tools.append(stop);
     }
-    const submit = button(session.busy ? '排队' : '发送', '', '', 'primary');
+    const submit = button(session.busy ? t('排队') : t('发送'), '', '', 'primary');
     submit.type = 'submit';
-    if (session.busy) submit.title = '本轮结束后自动发送';
+    if (session.busy) submit.title = t('本轮结束后自动发送');
     tools.append(submit);
     form.append(input, attachmentChips, tools);
     card.append(form);
     if (artifactsPanel && artifactsPanel.sessionId === session.id) {
       const panel = el('div', 'artifact-panel');
-      panel.setAttribute('aria-label', '会话产物文件');
-      if (!artifactsPanel.files.length) panel.append(el('p', 'row-meta', '没有找到会话产物文件。'));
+      panel.setAttribute('aria-label', t('会话产物文件'));
+      if (!artifactsPanel.files.length) panel.append(el('p', 'row-meta', t('没有找到会话产物文件。')));
       for (const file of artifactsPanel.files) {
         const row = el('div', 'artifact-row');
         const item = el('span', 'artifact-name', file.path);
@@ -538,11 +539,11 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
         // 所有产物都可下载；文档、图片、PDF 额外给「预览」（浏览器能渲染的类型），与 App 端能力对齐。
         // apk/zip/office 等二进制无法在网页内预览，只给下载并在悬停说明，不假装能看。
         const previewable = /\.(md|markdown|html?|png|jpe?g|gif|webp|pdf)$/i.test(file.path);
-        for (const [label, action] of previewable ? [['预览', 'artifact-view'], ['下载', 'artifact-download']] : [['下载', 'artifact-download']]) {
+        for (const [label, action] of previewable ? [[t('预览'), 'artifact-view'], [t('下载'), 'artifact-download']] : [[t('下载'), 'artifact-download']]) {
           const control = button(label, action, session.id, 'secondary');
           control.dataset.path = file.path;
           control.setAttribute('aria-label', `${label} ${file.path}`);
-          if (!previewable) control.title = '该类型无法在线预览，下载后用本机应用打开';
+          if (!previewable) control.title = t('该类型无法在线预览，下载后用本机应用打开');
           row.append(control);
         }
         panel.append(row);
@@ -550,10 +551,10 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
       card.append(panel);
     }
     const actions = el('div', 'actions');
-    actions.append(button('产物', 'artifact-list', session.id, 'secondary'));
-    if ((session.kind || 'scheduling') === 'design' && !session.planApproved) actions.append(button('确认计划 · 放行落盘', 'approve-plan', session.id, 'primary'));
-    if ((session.kind || 'scheduling') === 'design') actions.append(button('确认执行范围 →', 'design-authorize', session.id, 'secondary'));
-    actions.append(button('关闭会话', 'close-session', session.id, 'danger'));
+    actions.append(button(t('产物'), 'artifact-list', session.id, 'secondary'));
+    if ((session.kind || 'scheduling') === 'design' && !session.planApproved) actions.append(button(t('确认计划 · 放行落盘'), 'approve-plan', session.id, 'primary'));
+    if ((session.kind || 'scheduling') === 'design') actions.append(button(t('确认执行范围 →'), 'design-authorize', session.id, 'secondary'));
+    actions.append(button(t('关闭会话'), 'close-session', session.id, 'danger'));
     card.append(actions);
   }
   return card;
@@ -561,8 +562,8 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
 
 // 设计稿确认卡（设计稿 ⑥，与 App 同文案）：待确认 / 已确认 / 需要修改 / 设计稿改动后失效 四态。
 // design:confirm-by-click 点卡即确认（与会话里口头确认等效）；确认只由主人产生，系统不代确认。
-export const DESIGN_INVALIDATED_TEXT = '设计稿已更新，之前的确认失效，需重新确认';
-export const DESIGN_REVISE_TEXT = '请输入修改意见（回到设计会话，旧确认作废）';
+export const DESIGN_INVALIDATED_TEXT = '设计稿已更新，之前的确认失效，需重新确认'; // i18n-key：使用处 t() 翻译
+export const DESIGN_REVISE_TEXT = '请输入修改意见（回到设计会话，旧确认作废）'; // i18n-key：使用处 t() 翻译
 export function designConfirmSessions(sessions = []) {
   return (sessions || []).filter(session => (session.kind || 'scheduling') === 'design' && session.designConfirm);
 }
@@ -572,18 +573,18 @@ export function renderDesignConfirmCards(sessions = []) {
     const box = el('article', `decision-card design-confirm-card ${info.status}`);
     box.dataset.card = `design-${session.id}`; box.dataset.designConfirm = info.status;
     const top = el('div', 'run-top');
-    top.append(el('div', 'run-name', '设计稿待确认'), badge(info.status === 'confirmed' ? '已确认' : info.status === 'revise' ? '需要修改' : '待确认', info.status === 'confirmed' ? 'good' : 'warn'));
+    top.append(el('div', 'run-name', t('设计稿待确认')), badge(info.status === 'confirmed' ? t('已确认') : info.status === 'revise' ? t('需要修改') : t('待确认'), info.status === 'confirmed' ? 'good' : 'warn'));
     box.append(top, el('p', 'decision-text', info.summary));
     if (info.status === 'confirmed' && info.confirmation) {
-      box.append(el('div', 'decision-banner ok', `已确认 · 确认人：${info.confirmation.by} · ${formatDateTime(info.confirmation.at)}${info.confirmation.sourceLabel ? ` · ${info.confirmation.sourceLabel}` : ''}`));
+      box.append(el('div', 'decision-banner ok', t('已确认 · 确认人：{0} · {1}{2}', info.confirmation.by, formatDateTime(info.confirmation.at), info.confirmation.sourceLabel ? ` · ${info.confirmation.sourceLabel}` : '')));
       return box;
     }
-    if (info.status === 'invalidated') box.append(el('div', 'decision-banner bad', DESIGN_INVALIDATED_TEXT));
-    if (info.status === 'revise') box.append(el('div', 'decision-banner', DESIGN_REVISE_TEXT));
+    if (info.status === 'invalidated') box.append(el('div', 'decision-banner bad', t(DESIGN_INVALIDATED_TEXT)));
+    if (info.status === 'revise') box.append(el('div', 'decision-banner', t(DESIGN_REVISE_TEXT)));
     const actions = el('div', 'actions');
-    if (info.previewPath) { const preview = button('打开预览', 'artifact-view', session.id, 'secondary'); preview.dataset.path = info.previewPath; actions.append(preview); }
+    if (info.previewPath) { const preview = button(t('打开预览'), 'artifact-view', session.id, 'secondary'); preview.dataset.path = info.previewPath; actions.append(preview); }
     // design:confirm-by-click（网页）：id = 会话|设计稿摘要，摘要随卡片带回，设计稿已变则服务端拒绝。
-    actions.append(button('确认设计稿', 'design-confirm', `${session.id}|${info.digest}`, 'primary'), button('需要修改', 'design-revise', `${session.id}|${info.digest}`, 'secondary'));
+    actions.append(button(t('确认设计稿'), 'design-confirm', `${session.id}|${info.digest}`, 'primary'), button(t('需要修改'), 'design-revise', `${session.id}|${info.digest}`, 'secondary'));
     box.append(actions);
     return box;
   });
@@ -592,25 +593,25 @@ export function renderDesignConfirmCards(sessions = []) {
 export function renderCards(snapshot, rules = [], sessions = []) {
   const cards = (snapshot.cards || []).filter(card => ['open', 'decided'].includes(card.state));
   const designCards = renderDesignConfirmCards(sessions);
-  if (!cards.length && !designCards.length) return [el('div', 'empty', '没有等待您回答的卡片。')];
+  if (!cards.length && !designCards.length) return [el('div', 'empty', t('没有等待您回答的卡片。'))];
   return [...designCards, ...cards.map(card => {
     const box = el('article', 'decision-card'); box.dataset.card = String(card.id); const top = el('div', 'run-top'); top.append(el('div', 'run-name', card.title), badge(statusLabel(card.state), card.state === 'open' ? 'warn' : 'good'));
-    const meta = el('div', 'row-meta', `规则 · ${card.rule || '未关联'} · ${formatTime(card.createdAt)}`);
+    const meta = el('div', 'row-meta', t('规则 · {0} · {1}', card.rule || t('未关联'), formatTime(card.createdAt)));
     box.append(top, projectChip(projectForCard(card, rules)), meta, el('p', 'decision-text', card.text || ''));
     if (card.state === 'open') {
       const options = el('div', 'option-list'); (card.options || []).forEach((option, index) => options.append(button(option, 'answer-choice', `${card.id}:${index}`, 'secondary')));
       box.append(options);
-      const delegate = button('退回调度处理', 'delegate-card', String(card.id), 'secondary'); box.append(delegate);
-      const resolve = button('结案', 'resolve', String(card.id), 'secondary'); box.append(resolve);
+      const delegate = button(t('退回调度处理'), 'delegate-card', String(card.id), 'secondary'); box.append(delegate);
+      const resolve = button(t('结案'), 'resolve', String(card.id), 'secondary'); box.append(resolve);
       const answer = el('form', 'text-answer'); answer.dataset.action = 'answer-text'; answer.dataset.id = card.id;
-      const input = el('textarea'); input.name = 'answer'; input.required = true; input.rows = 1; input.dataset.autogrow = ''; input.placeholder = '输入其他回答，回车发送，Alt/Shift+回车换行'; input.setAttribute('aria-label', `回答 ${card.title}`);
-      const submit = button('发送回答', '', '', 'primary'); submit.type = 'submit'; answer.append(input, micButton(), submit); box.append(answer);
+      const input = el('textarea'); input.name = 'answer'; input.required = true; input.rows = 1; input.dataset.autogrow = ''; input.placeholder = t('输入其他回答，回车发送，Alt/Shift+回车换行'); input.setAttribute('aria-label', t('回答 {0}', card.title));
+      const submit = button(t('发送回答'), '', '', 'primary'); submit.type = 'submit'; answer.append(input, micButton(), submit); box.append(answer);
     } else {
       // 下标必须映射回选项文案（choice 0 曾是裸露的「已选择：0」）；decided 卡同样给人工结案逃生口（#713）。
       const chosen = Number.isInteger(card.choice) && Array.isArray(card.options) && card.options[card.choice] !== undefined
         ? card.options[card.choice] : (card.answer ?? card.choice ?? '—');
-      box.append(el('p', 'row-meta', `已选择：${chosen}，等待后续执行。`));
-      box.append(button('结案', 'resolve', String(card.id), 'secondary'));
+      box.append(el('p', 'row-meta', t('已选择：{0}，等待后续执行。', chosen)));
+      box.append(button(t('结案'), 'resolve', String(card.id), 'secondary'));
     }
     return box;
   })];
@@ -618,35 +619,35 @@ export function renderCards(snapshot, rules = [], sessions = []) {
 
 // 已归档与历史（默认折叠区）：紧凑条目，提供只读查看与恢复入口。
 export function renderArchivedEntries(archived = [], discoveredProjects = []) {
-  if (!archived.length) return [el('div', 'empty', '还没有已存档的会话。')];
+  if (!archived.length) return [el('div', 'empty', t('还没有已存档的会话。'))];
   const known = new Set(discoveredProjects.map(project => projectName(project.path)));
   return archived.map(record => {
     const entry = el('div', 'archived-entry');
     entry.dataset.archive = record.id;
-    const [label, kind] = ARCHIVE_STATUS[record.endStatus] || ['已存档', ''];
+    const [label, kind] = ARCHIVE_STATUS[record.endStatus] || [t('已存档'), ''];
     const title = el('span', 'archived-entry-title');
-    title.append(el('strong', '', `${record.agent || 'Codex ACP'} · ${record.id.slice(0, 8)}`), document.createTextNode(` · ${projectName(record.project)} · ${record.messages.length} 条转录`));
+    title.append(el('strong', '', `${record.agent || 'Codex ACP'} · ${record.id.slice(0, 8)}`), document.createTextNode(t(' · {0} · {1} 条转录', projectName(record.project), record.messages.length)));
     const actions = el('span', 'archived-entry-actions');
-    const view = el('button', '', '查看'); view.type = 'button'; view.dataset.action = 'view-archive'; view.dataset.id = record.id; view.title = '在右侧工作区只读查看转录';
-    const restore = el('button', '', '恢复'); restore.type = 'button'; restore.dataset.action = 'continue-session'; restore.dataset.id = record.id;
+    const view = el('button', '', t('查看')); view.type = 'button'; view.dataset.action = 'view-archive'; view.dataset.id = record.id; view.title = t('在右侧工作区只读查看转录');
+    const restore = el('button', '', t('恢复')); restore.type = 'button'; restore.dataset.action = 'continue-session'; restore.dataset.id = record.id;
     const canContinue = known.has(projectName(record.project));
     restore.disabled = !canContinue;
-    restore.title = canContinue ? '继续 = 新建会话并注入最近 10 轮转录，会启动 Codex 消耗模型额度' : '该项目已不在已发现的 Git 仓库列表中';
+    restore.title = canContinue ? t('继续 = 新建会话并注入最近 10 轮转录，会启动 Codex 消耗模型额度') : t('该项目已不在已发现的 Git 仓库列表中');
     actions.append(view, restore);
     entry.append(title, badge(label, kind), actions);
     return entry;
   });
 }
 
-const ARCHIVE_STATUS = { interrupted: ['被重启中断', 'warn'], error: ['异常结束', 'bad'], closed: ['已关闭', ''] };
+const ARCHIVE_STATUS = i18nTable({ interrupted: ['被重启中断', 'warn'], error: ['异常结束', 'bad'], closed: ['已关闭', ''] });
 
 // design:resume-platform-dropdown：「继续调度」旁的平台下拉，留空 = 管理后台平台；不回退存档里的旧平台。
 export function platformOptionLabel(item) {
-  return `${item.name}${item.defaultModel ? ` · ${item.defaultModel}` : ''}${item.availability === 'unknown' ? ` · ⚠ 状态未知${item.unavailableReason ? `（${item.unavailableReason}）` : ''}，可试运行` : ''}`;
+  return `${item.name}${item.defaultModel ? ` · ${item.defaultModel}` : ''}${item.availability === 'unknown' ? t(' · ⚠ 状态未知{0}，可试运行', item.unavailableReason ? t('（{0}）', item.unavailableReason) : '') : ''}`;
 }
 // choices：{ 存档 id: 已选平台 id }，由调用方跨轮询保存；重建时据此恢复选中，避免轮询把选择冲回默认。
 export function renderArchivedSessions(archived = [], discoveredProjects = [], platforms = [], choices = {}) {
-  if (!archived.length) return [el('div', 'empty', '还没有已存档的会话。')];
+  if (!archived.length) return [el('div', 'empty', t('还没有已存档的会话。'))];
   const known = new Set(discoveredProjects.map(project => projectName(project.path)));
   return archived.map(record => {
     const card = el('article', 'run-card archived');
@@ -655,35 +656,35 @@ export function renderArchivedSessions(archived = [], discoveredProjects = [], p
     const title = el('div');
     title.append(
       el('div', 'run-name', `${record.agent || 'Codex ACP'} · ${record.id.slice(0, 8)}`),
-      el('div', 'row-meta', `${formatTime(record.createdAt)} 开始 · 最后更新 ${formatTime(record.updatedAt)} · 转录 ${record.messages.length} 条${record.truncated ? '（早期已截断）' : ''}`),
+      el('div', 'row-meta', t('{0} 开始 · 最后更新 {1} · 转录 {2} 条{3}', formatTime(record.createdAt), formatTime(record.updatedAt), record.messages.length, record.truncated ? t('（早期已截断）') : '')),
     );
-    const [label, kind] = ARCHIVE_STATUS[record.endStatus] || ['已存档', ''];
+    const [label, kind] = ARCHIVE_STATUS[record.endStatus] || [t('已存档'), ''];
     top.append(title, badge(label, kind));
     const meta = el('div', 'rule-meta');
-    meta.append(el('span', 'chip', `项目 · ${projectName(record.project)}`));
-    if (record.continuedFrom) meta.append(el('span', 'chip', `继续自 ${record.continuedFrom.slice(0, 8)}`));
+    meta.append(el('span', 'chip', t('项目 · {0}', projectName(record.project))));
+    if (record.continuedFrom) meta.append(el('span', 'chip', t('继续自 {0}', record.continuedFrom.slice(0, 8))));
     card.append(top, meta);
     const log = el('div', 'chat-log');
     for (const message of record.messages.slice(-6)) log.append(chatBubble(message));
-    if (record.messages.length > 6) log.prepend(el('div', 'row-meta', `… 更早 ${record.messages.length - 6} 条（继续时会注入最近 10 轮）`));
-    if (!record.messages.length) log.append(el('div', 'empty', '没有对话记录。'));
+    if (record.messages.length > 6) log.prepend(el('div', 'row-meta', t('… 更早 {0} 条（继续时会注入最近 10 轮）', record.messages.length - 6)));
+    if (!record.messages.length) log.append(el('div', 'empty', t('没有对话记录。')));
     card.append(log);
     const actions = el('div', 'actions');
     const canContinue = known.has(projectName(record.project));
-    const resume = button(canContinue ? '继续调度' : '项目已不可用', 'continue-session', record.id, 'primary', !canContinue);
-    if (!canContinue) resume.title = '该项目已不在已发现的 Git 仓库列表中';
+    const resume = button(canContinue ? t('继续调度') : t('项目已不可用'), 'continue-session', record.id, 'primary', !canContinue);
+    if (!canContinue) resume.title = t('该项目已不在已发现的 Git 仓库列表中');
     // 平台分档只管设计/普通会话；调度会话由中台规则分派执行者，下拉置灰并说明（服务端同样拒绝指定平台）。
     const tiered = record.kind === 'design' || record.kind === 'normal';
-    const platform = el('select', 'resume-platform'); platform.dataset.resumePlatform = record.id; platform.setAttribute('aria-label', '继续调度的平台'); platform.disabled = !canContinue || !tiered;
-    if (!tiered) platform.title = '调度会话由中台规则分派执行者，不按平台启动';
+    const platform = el('select', 'resume-platform'); platform.dataset.resumePlatform = record.id; platform.setAttribute('aria-label', t('继续调度的平台')); platform.disabled = !canContinue || !tiered;
+    if (!tiered) platform.title = t('调度会话由中台规则分派执行者，不按平台启动');
     const chosen = tiered ? String(choices?.[record.id] || '') : '';
     const listed = tiered ? platforms.map(item => new Option(platformOptionLabel(item), item.id, false, item.id === chosen)) : [];
     // 所选平台已不在清单（下线/读取失败）：保留该选择并标注，由服务端报不可用；不退回默认、不回退存档旧平台。
-    if (chosen && !listed.some(option => option.value === chosen)) listed.push(new Option(`${chosen} · ⚠ 当前不在平台清单`, chosen, false, true));
-    platform.append(new Option(tiered ? '默认（管理后台设置）' : '中台规则分派', '', false, !chosen), ...listed);
+    if (chosen && !listed.some(option => option.value === chosen)) listed.push(new Option(t('{0} · ⚠ 当前不在平台清单', chosen), chosen, false, true));
+    platform.append(new Option(tiered ? t('默认（管理后台设置）') : t('中台规则分派'), '', false, !chosen), ...listed);
     platform.value = chosen;
     actions.append(platform, resume);
-    card.append(actions, el('div', 'row-meta', '继续 = 新建会话并注入最近 10 轮转录，会启动 Codex 消耗模型额度。'));
+    card.append(actions, el('div', 'row-meta', t('继续 = 新建会话并注入最近 10 轮转录，会启动 Codex 消耗模型额度。')));
     return card;
   });
 }
@@ -699,13 +700,13 @@ function countsChips(activity, cardsHere, today) {
   const chips = el('div', 'row-meta chips-line');
   // 今日费用只认 /api/project-usage 的 today（当天完成轮次的服务端聚合）；Hub lines 的 totals.usage
   // 是规则累计台账，拿它当今日费用会把项目累计冒充今日（2026-11-30 计费口径修复）。
-  const cost = typeof today?.cost === 'number' ? `$${today.cost.toFixed(2)}` : '未上报';
-  const official = typeof today?.officialCost === 'number' ? ` · 官价估算 $${today.officialCost.toFixed(2)}` : '';
+  const cost = typeof today?.cost === 'number' ? `$${today.cost.toFixed(2)}` : t('未上报');
+  const official = typeof today?.officialCost === 'number' ? t(' · 官价估算 ${0}', today.officialCost.toFixed(2)) : '';
   chips.append(
-    el('span', 'chip', `等待重试 ${activity.waiting}`),
-    el('span', 'chip', `今日完成 ${activity.doneToday}`),
-    el('span', 'chip', `待您处理 ${cardsHere} 张`),
-    el('span', 'chip', `今日费用 ${billingLabel(today) || cost + official}`),
+    el('span', 'chip', t('等待重试 {0}', activity.waiting)),
+    el('span', 'chip', t('今日完成 {0}', activity.doneToday)),
+    el('span', 'chip', t('待您处理 {0} 张', cardsHere)),
+    el('span', 'chip', t('今日费用 {0}', billingLabel(today) || cost + official)),
   );
   return chips;
 }
@@ -717,24 +718,24 @@ export function chainUsageText(usage) {
   const tokens = (usage.tokens || 0).toLocaleString('en-US');
   // 台账还没翻到底（历史回填中）与未上报轮次都要如实标注，不把部分覆盖冒充全量。
   const notes = usageNotes(usage);
-  if (usage.billing) return `链累计 · ${tokens} Token · ${billingLabel(usage)}${notes}`;
-  if (typeof usage.cost === 'number') return `链累计 · ${tokens} Token · $${usage.cost.toFixed(2)}${typeof usage.officialCost === 'number' ? ` · 官价估算 $${usage.officialCost.toFixed(2)}` : ''}${notes}`;
-  if (typeof usage.officialCost === 'number') return `链累计 · ${tokens} Token · 官价估算 $${usage.officialCost.toFixed(2)}${notes}`;
-  if (usage.tokens > 0) return `链累计 · ${tokens} Token · 费用未上报${notes}`;
-  return `链累计 · 暂无用量${notes}`;
+  if (usage.billing) return t('链累计 · {0} Token · {1}{2}', tokens, billingLabel(usage), notes);
+  if (typeof usage.cost === 'number') return t('链累计 · {0} Token · ${1}{2}{3}', tokens, usage.cost.toFixed(2), typeof usage.officialCost === 'number' ? t(' · 官价估算 ${0}', usage.officialCost.toFixed(2)) : '', notes);
+  if (typeof usage.officialCost === 'number') return t('链累计 · {0} Token · 官价估算 ${1}{2}', tokens, usage.officialCost.toFixed(2), notes);
+  if (usage.tokens > 0) return t('链累计 · {0} Token · 费用未上报{1}', tokens, notes);
+  return t('链累计 · 暂无用量{0}', notes);
 }
 
 // 项目级今日/累计费用与 Token：只展示服务端聚合的 Hub 自报值，读取失败如实标注。
 function projectUsageChips(project, projectUsage = [], loadError = false) {
   const wrap = el('div', 'row-meta chips-line project-usage');
   if (loadError) {
-    wrap.append(el('span', 'chip', '项目用量读取失败，请刷新重试'));
+    wrap.append(el('span', 'chip', t('项目用量读取失败，请刷新重试')));
     return wrap;
   }
   const found = findProjectUsage(project, projectUsage);
   wrap.append(
-    el('span', 'chip', projectUsageText('项目今日', found?.today)),
-    el('span', 'chip', projectUsageText('项目累计', found?.cumulative)),
+    el('span', 'chip', projectUsageText(t('项目今日'), found?.today)),
+    el('span', 'chip', projectUsageText(t('项目累计'), found?.cumulative)),
   );
   return wrap;
 }
@@ -762,7 +763,7 @@ export function renderProjectProgress({ chains: rawChains = [], sessions = [], r
   // 没有链文件的项目不进这块面板：空壳行只有计数没有任务，随规则运行/卡片忽隐忽现，被误认为无法归档的幽灵任务。
   // 运行中、等待重试、待处理卡片各有专门面板；DAG 进度在 DAG 视图里看。
 
-  if (!rows.length) return [el('div', 'empty', loadError ? '节点进度读取失败，请刷新重试。' : '还没有节点计划。串行推进编排器写入 *-serial.json 后，这里按项目展示任务进度。')];
+  if (!rows.length) return [el('div', 'empty', loadError ? t('节点进度读取失败，请刷新重试。') : t('还没有节点计划。串行推进编排器写入 *-serial.json 后，这里按项目展示任务进度。'))];
   return rows;
 }
 
@@ -774,10 +775,10 @@ function renderChainRow(chain, sessions, rules, openCards, lines, allChains = []
 
     const head = el('div', 'progress-head');
     const titleLine = el('div', 'title-with-badge');
-    titleLine.append(el('span', 'row-title', name), badge('串行链'));
+    titleLine.append(el('span', 'row-title', name), badge(t('串行链')));
     head.append(titleLine);
     const session = sessions.find(item => matchesProject(item.project || '', chain.project));
-    if (session) head.append(badge(session.statusText || session.status || '未知', session.status === 'error' ? 'bad' : session.status === 'idle' ? 'good' : ''));
+    if (session) head.append(badge(session.statusText || session.status || t('未知'), session.status === 'error' ? 'bad' : session.status === 'idle' ? 'good' : ''));
     head.append(el('span', 'progress-pct', `${Math.round(chain.percent)}%`));
     main.append(head);
 
@@ -789,7 +790,7 @@ function renderChainRow(chain, sessions, rules, openCards, lines, allChains = []
     const cardsHere = openCards.filter(card => matchesProject(projectForCard(card, rules), chain.project)).length;
     const chips = countsChips(activity, cardsHere, findProjectUsage(chain.project, projectUsage)?.today);
     chips.append(el('span', 'chip chain-usage', chainUsageText(chainUsage(chain, rules, lines, allChains))));
-    if (chain.createdAt) chips.append(el('span', 'chip chain-created', `创建于 ${formatDateTime(chain.createdAt)}`));
+    if (chain.createdAt) chips.append(el('span', 'chip chain-created', t('创建于 {0}', formatDateTime(chain.createdAt))));
     main.append(chips);
     main.append(projectUsageChips(chain.project, projectUsage, usageLoadError));
     row.append(main);
@@ -799,16 +800,16 @@ function renderChainRow(chain, sessions, rules, openCards, lines, allChains = []
 function runRow(item) {
   const row = el('div', 'list-row'); row.dataset.run = String(item.id);
   const text = el('div');
-  const project = el('span', 'chip', `项目 · ${item.projectName || projectName(item.project)}`); if (item.project && item.project !== '未识别') project.title = item.project;
-  const metaLine = el('div', 'row-meta'); metaLine.append(project, document.createTextNode(` · ${item.status}${item.attempts ? ` · 第 ${item.attempts} 次` : ''}${item.agent ? ` · 执行 · ${item.agent}` : ''} · 模型 · ${item.model}`));
+  const project = el('span', 'chip', t('项目 · {0}', item.projectName || projectName(item.project))); if (item.project && item.project !== '未识别') project.title = item.project; // i18n-key：项目哨兵值
+  const metaLine = el('div', 'row-meta'); metaLine.append(project, document.createTextNode(t(' · {0}{1}{2} · 模型 · {3}', item.status, item.attempts ? t(' · 第 {0} 次', item.attempts) : '', item.agent ? t(' · 执行 · {0}', item.agent) : '', item.model)));
   text.append(el('div', 'row-title', `#${item.id} · ${item.rule}`), metaLine);
   // #75：每条在途轮次都显式显示任务摘要 + 任务编号。上游文本一律 textContent。
   const task = el('div', 'run-task-line');
-  task.append(el('span', 'run-task-label', '任务摘要'), el('span', 'run-task-value', item.taskSummary || item.text || '暂无概要'));
+  task.append(el('span', 'run-task-label', t('任务摘要')), el('span', 'run-task-value', item.taskSummary || item.text || t('暂无概要')));
   const number = el('div', 'run-task-line');
-  number.append(el('span', 'run-task-label', '任务编号'), el('span', 'run-task-number', item.taskNumber || `#${item.id}`));
+  number.append(el('span', 'run-task-label', t('任务编号')), el('span', 'run-task-number', item.taskNumber || `#${item.id}`));
   text.append(task, number);
-  if (item.state === 'done' || item.state === 'nothing') text.append(el('div', 'row-meta', `计费 · ${item.billing}`));
+  if (item.state === 'done' || item.state === 'nothing') text.append(el('div', 'row-meta', t('计费 · {0}', item.billing)));
   row.append(text);
   return row;
 }
@@ -833,13 +834,13 @@ function detourItems(detours, rules, now = new Date()) {
       const lastMs = detour.lastProbeAt ? Date.parse(detour.lastProbeAt) : NaN;
       const nextIn = Number.isFinite(lastMs) ? Math.max(0, Math.ceil((lastMs + cooldown * 60000 - now.getTime()) / 60000)) : null;
       const status = detour.verification === 'manual'
-        ? '绕行中 · 需人工回归（未配置自动探测）'
-        : `绕行中 · 自动核实 ${count > 0 ? `已探测 ${count} 次` : '待首次探测'}${nextIn !== null ? `，约 ${nextIn} 分后下一次` : ''}`;
+        ? t('绕行中 · 需人工回归（未配置自动探测）')
+        : t('绕行中 · 自动核实 {0}{1}', count > 0 ? t('已探测 {0} 次', count) : t('待首次探测'), nextIn !== null ? t('，约 {0} 分后下一次', nextIn) : '');
       return {
-        id: detour.id, rule: '频限绕行',
+        id: detour.id, rule: t('频限绕行'),
         ...(project ? { project, projectName: projectName(project) } : {}),
         status,
-        agent: detour.fallbackAgent || '未配置', model: blocked || '未配置', text: detour.evidence || '',
+        agent: detour.fallbackAgent || t('未配置'), model: blocked || t('未配置'), text: detour.evidence || '',
       };
     });
 }
@@ -853,30 +854,30 @@ function delegatedCardItems(delegated = [], rules = []) {
     .slice(0, 5)
     .map((record) => (record.failed ? {
       id: `delegate-${record.cardId}-r${record.revision ?? 1}-failed`,
-      rule: '待代理决策',
-      status: '退回未跑成，需要处理',
-      agent: '调度会话', model: '—',
-      text: `卡片 #${record.cardId} 退回后调度未能处理：${record.error || '原因未上报'}。可在调度会话中让它重新处理这张卡。`,
+      rule: t('待代理决策'),
+      status: t('退回未跑成，需要处理'),
+      agent: t('调度会话'), model: '—',
+      text: t('卡片 #{0} 退回后调度未能处理：{1}。可在调度会话中让它重新处理这张卡。', record.cardId, record.error || t('原因未上报')),
     } : {
       id: `delegate-${record.cardId}-r${record.revision ?? 1}`,
-      rule: '待代理决策',
-      status: '已退回调度，等待代理结论',
-      agent: '调度会话', model: '—',
-      text: `卡片 #${record.cardId}（第 ${record.revision ?? 1} 次退回）已于 ${String(record.at || '').slice(0, 19).replace('T', ' ')} 退回调度处理`,
+      rule: t('待代理决策'),
+      status: t('已退回调度，等待代理结论'),
+      agent: t('调度会话'), model: '—',
+      text: t('卡片 #{0}（第 {1} 次退回）已于 {2} 退回调度处理', record.cardId, record.revision ?? 1, String(record.at || '').slice(0, 19).replace('T', ' ')),
     }));
 }
 
 export function renderAttention(snapshot, rules = [], agentNames = {}, detours = [], delegated = [], now = new Date()) {
   const sections = splitRunSections(snapshot, snapshot.models || {}, now, rules, agentNames);
-  return renderRunSection([...delegatedCardItems(delegated, rules), ...detourItems(detours, rules, now), ...sections.needsAttention], '没有等待调度处理的事。');
+  return renderRunSection([...delegatedCardItems(delegated, rules), ...detourItems(detours, rules, now), ...sections.needsAttention], t('没有等待调度处理的事。'));
 }
 export function renderWorkSections(snapshot, rules = [], agentNames = {}, detours = [], delegated = []) {
   const sections = splitRunSections(snapshot, snapshot.models || {}, new Date(), rules, agentNames);
   const retrying = [...detourItems(detours, rules), ...sections.retrying];
   return {
-    running: renderRunSection(sections.running, '没有正在运行的任务。'),
-    retrying: renderRunSection(retrying, '没有等待重试的任务。'),
-    doneToday: renderRunSection(sections.doneToday, '今天还没有完成任务。'),
+    running: renderRunSection(sections.running, t('没有正在运行的任务。')),
+    retrying: renderRunSection(retrying, t('没有等待重试的任务。')),
+    doneToday: renderRunSection(sections.doneToday, t('今天还没有完成任务。')),
     attention: renderAttention(snapshot, rules, agentNames, detours, delegated),
   };
 }
@@ -887,10 +888,10 @@ export function projectNameValid(name) { return typeof name === 'string' && name
 export function renderProjectCreatePreview(name, root) {
   const text = String(name || '').trim();
   const box = el('div');
-  if (!text) { box.textContent = '输入名称后预览将创建的路径'; return box; }
-  if (!projectNameValid(text)) { box.append(el('span', 'invalid-hint', '名称需为 kebab-case：小写字母/数字/中划线，不能以中划线开头结尾')); return box; }
+  if (!text) { box.textContent = t('输入名称后预览将创建的路径'); return box; }
+  if (!projectNameValid(text)) { box.append(el('span', 'invalid-hint', t('名称需为 kebab-case：小写字母/数字/中划线，不能以中划线开头结尾'))); return box; }
   const base = String(root || '').replace(/\/+$/, '');
   const line = (label, strong, tail) => { const row = el('div'); row.append(document.createTextNode(label), el('b', '', strong), document.createTextNode(tail)); return row; };
-  box.append(line('将创建：', `${base}/${text}`, '（git init + 初始提交）'), line('远端：', `GitHub 私有仓库 ${text}`, '（gh 当前登录账号下，关联 origin 并首次推送）'));
+  box.append(line(t('将创建：'), `${base}/${text}`, t('（git init + 初始提交）')), line(t('远端：'), t('GitHub 私有仓库 {0}', text), t('（gh 当前登录账号下，关联 origin 并首次推送）')));
   return box;
 }

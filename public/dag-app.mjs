@@ -1,3 +1,4 @@
+import { t, onLangChange } from './i18n.mjs';
 // DAG 页面控制器：拉取 /api/dag-runs、渲染总览分组/详情/历史，授权确认与取消/释放槽位。
 import { renderDagOverview, renderDagDetail, renderDagHistory, isDagActive, renderOptionalGrants } from './dag-views.mjs';
 import { renderSerialDetail } from './progress-view.mjs';
@@ -8,7 +9,7 @@ const elapsedSince = iso => {
   const seconds = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
   if (!Number.isFinite(seconds)) return '';
   const minutes = Math.floor(seconds / 60);
-  return minutes ? `${minutes} 分 ${seconds % 60} 秒` : `${seconds} 秒`;
+  return minutes ? t('{0} 分 {1} 秒', minutes, seconds % 60) : t('{0} 秒', seconds);
 };
 
 export function initDag({ api, notify, showView, getProjects, getOverviewContext = () => null }) {
@@ -20,10 +21,10 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
     const box = $('dag-state');
     // 创建中/刚失败的 DAG 优先展示：创建可能跑几十分钟，用户必须看得到「在跑、跑到哪、失败原因」。
     const creating = (s.creations || []).filter(item => !item.finishedAt || item.stage === 'failed');
-    const creatingText = creating.map(item => `${item.stage === 'failed' ? '创建失败' : '正在创建 DAG'}（${item.planId}）：${item.text}${item.finishedAt ? '' : `，已用 ${elapsedSince(item.startedAt)}`}`).join('\n');
-    const text = creatingText || (s.failed ? `加载失败：${s.failed}。保留最后成功数据，可点击顶部“刷新”重试；不会把未知当成完成。`
-      : !s.loaded ? '加载中：正在读取 DAG 运行…'
-      : !s.details.length ? '空状态：当前没有 DAG 运行。从“新建 DAG（执行授权）”开始。' : '');
+    const creatingText = creating.map(item => t('{0}（{1}）：{2}{3}', item.stage === 'failed' ? t('创建失败') : t('正在创建 DAG'), item.planId, item.text, item.finishedAt ? '' : t('，已用 {0}', elapsedSince(item.startedAt)))).join('\n');
+    const text = creatingText || (s.failed ? t('加载失败：{0}。保留最后成功数据，可点击顶部“刷新”重试；不会把未知当成完成。', s.failed)
+      : !s.loaded ? t('加载中：正在读取 DAG 运行…')
+      : !s.details.length ? t('空状态：当前没有 DAG 运行。从“新建 DAG（执行授权）”开始。') : '');
     const tone = creating.some(item => item.stage === 'failed') || (!creatingText && s.failed) ? 'error' : creatingText ? 'loading' : s.loaded ? 'empty' : 'loading';
     box.textContent = text; box.hidden = !text; box.className = `state-banner ${tone}`;
   }
@@ -65,7 +66,7 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
     const select = $('authorize-project'); const projects = getProjects();
     const key = projects.map(p => p.path).join('|'); if (select.dataset.key === key) return;
     select.dataset.key = key; const prev = select.value;
-    select.replaceChildren(...[['', projects.length ? '选择目标仓库' : '未发现 Git 项目'], ...projects.map(p => [p.path, p.label || p.name])].map(([value, label]) => { const o = document.createElement('option'); o.value = value; o.textContent = label; return o; }));
+    select.replaceChildren(...[['', projects.length ? t('选择目标仓库') : t('未发现 Git 项目')], ...projects.map(p => [p.path, p.label || p.name])].map(([value, label]) => { const o = document.createElement('option'); o.value = value; o.textContent = label; return o; }));
     if (projects.some(p => p.path === prev)) select.value = prev;
   }
   async function refreshDag() {
@@ -83,7 +84,7 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
   async function loadPlan() {
     const project = $('authorize-project').value; const planId = $('authorize-plan').value.trim();
     s.checked = false; s.created = null; s.planError = ''; s.preflightError = ''; s.optionalGrants = [];
-    if (!project || !planId) { s.plan = null; s.planError = '请选择项目并填写计划编号'; renderAuth(); return; }
+    if (!project || !planId) { s.plan = null; s.planError = t('请选择项目并填写计划编号'); renderAuth(); return; }
     s.authProject = project;
     const [plan, pre] = await Promise.allSettled([api(`/api/dag-plan?project=${encodeURIComponent(project)}&planId=${encodeURIComponent(planId)}`), api(`/api/dag-preflight?project=${encodeURIComponent(project)}&planId=${encodeURIComponent(planId)}`)]);
     if (plan.status === 'fulfilled') s.plan = plan.value; else { s.plan = null; s.planError = plan.reason.message; }
@@ -96,9 +97,9 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
     try {
       const result = await post('/api/dag-runs', { project: s.plan.project, planId: s.plan.planId, planDigest: s.plan.planDigest, remoteUrl: s.plan.remoteUrl, confirm: true, confirmedActionIds: s.plan.allowedActions, selectedOptionalActions: s.optionalGrants });
       // 202：后台创建中（设计预检可能几十分钟）。告诉用户在跑什么，回 DAG 页看进度横幅，不要重复提交。
-      if (result?.creating) { notify(result.message || 'DAG 正在后台创建，刷新可看进度。'); await refreshDag(); showView('dag'); return; }
+      if (result?.creating) { notify(result.message || t('DAG 正在后台创建，刷新可看进度。')); await refreshDag(); showView('dag'); return; }
       s.created = result;
-      notify('已创建 DAG，授权快照由服务端生成。'); s.selectedRun = s.created.runId; await refreshDag(); showView('dag');
+      notify(t('已创建 DAG，授权快照由服务端生成。')); s.selectedRun = s.created.runId; await refreshDag(); showView('dag');
     } catch (error) { s.planError = error.message; }
     finally { s.submitting = false; renderAuth(); }
   }
@@ -114,13 +115,13 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
       if ((hit = find('[data-dag-open]'))) { s.serialDetail = null; s.selectedRun = hit.dataset.dagOpen; s.selectedNode = ''; renderAll(); showView('dag'); return; }
       if (find('[data-dag-history-toggle]')) { s.historyOpen = !s.historyOpen; renderAll(); return; }
       if ((hit = find('[data-dag-cancel]'))) {
-        if (!confirm('取消 DAG 运行？将先等待节点 run 终态，再由控制器按证据释放槽位。')) return;
-        hit.disabled = true; await post(`/api/dag-runs/${encodeURIComponent(hit.dataset.dagCancel)}/cancel`); notify('已请求取消，等待节点 run 终态。'); await refreshDag(); return;
+        if (!confirm(t('取消 DAG 运行？将先等待节点 run 终态，再由控制器按证据释放槽位。'))) return;
+        hit.disabled = true; await post(`/api/dag-runs/${encodeURIComponent(hit.dataset.dagCancel)}/cancel`); notify(t('已请求取消，等待节点 run 终态。')); await refreshDag(); return;
       }
       if ((hit = find('[data-slot-release]'))) {
         const slot = hit.dataset.slotRelease; const verified = document.querySelector(`[data-slot-verify="${CSS.escape(slot)}"]`)?.checked === true;
-        try { await post(`/api/dag-runs/${encodeURIComponent(hit.dataset.dagRun)}/slots/${encodeURIComponent(slot)}/slot-release`, { processGroupVerified: verified }); s.slotNote[slot] = '槽位已释放。'; }
-        catch (error) { s.slotNote[slot] = `释放被拒绝：${error.message}`; }
+        try { await post(`/api/dag-runs/${encodeURIComponent(hit.dataset.dagRun)}/slots/${encodeURIComponent(slot)}/slot-release`, { processGroupVerified: verified }); s.slotNote[slot] = t('槽位已释放。'); }
+        catch (error) { s.slotNote[slot] = t('释放被拒绝：{0}', error.message); }
         await refreshDag(); return;
       }
       if (find('#dag-new')) { showView('authorize'); return; }
@@ -137,5 +138,6 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
     }
   });
   renderAuth(); renderAll();
+  onLangChange(() => { banner(); renderAuth(); renderAll(); });
   return { refreshDag, openSerialDetail };
 }
