@@ -1447,9 +1447,25 @@ export function createPrReviewSweeper({
           if (item.done || superseded || laterDone || (verdict.kind === 'unknown' && !review)) { prior.reconciled = true; continue; }
           // 结论审的是旧提交、PR 已前进到新提交（#294：7a5c901 的 CHANGES 被吞，080cdcb 无人复审）：
           // 不按旧 findings 派返工，改为对当前提交重新请求审阅。同 head 的原审阅事件 ID 已被 Hub 去重，换新 ID。
-          const reviewedHead = review ? extractHeadShaFromRun(run) : null;
-          const currentHead = realHeadSha(item.reviewHead);
-          if (reviewedHead && currentHead && reviewedHead !== currentHead && ['changes', 'clean', 'needs-owner'].includes(verdict.kind)) {
+          // 登记项里的 reviewHead 可能还是旧提交（作者推了新提交、自愈阶段尚未刷新），重放前必须查 GitHub 当前 head；
+          // 查不到就保留 unknown 记录待下轮对账，既不重放也不标记完成，免得同一轮既按旧 findings 返工又对新提交派审阅。
+          const actionable = review && ['changes', 'clean', 'needs-owner'].includes(verdict.kind);
+          const reviewedHead = review ? (extractHeadShaFromRun(run) || realHeadSha(item.reviewHead)) : null;
+          let currentHead = null;
+          if (actionable) {
+            let livePr = null;
+            try { livePr = await lookupWithRepoAliases(lookupPr, { repo: item.repo, head: item.branch, project: item.project }); }
+            catch (error) {
+              result.errors.push(`${item.repo} PR #${number}：对账前查 PR 当前 head 失败，保留待对账：${error.message}`);
+              continue;
+            }
+            currentHead = realHeadSha(livePr?.headSha);
+            if (!livePr?.number || !currentHead) {
+              result.errors.push(`${item.repo} PR #${number}：对账前未查到 PR 当前 head，保留待对账`);
+              continue;
+            }
+          }
+          if (reviewedHead && currentHead && reviewedHead !== currentHead) {
             const busy = runs.some(other => matchesPrRule(other?.rule, route.reviewRule) && runPrNumber(other) === number
               && !TERMINAL_RUN_STATES.has(String(other?.state ?? '').toLowerCase()));
             if (!busy) {
@@ -1465,6 +1481,7 @@ export function createPrReviewSweeper({
               // 投递失败保留原 unknown 记录，下轮重试对账（不能删记录，否则下轮会按旧 findings 派返工）。
               try { await postEvent(event); }
               catch (error) { result.errors.push(`${item.repo} PR #${number}：对账重审投递失败：${error.message}`); continue; }
+              item.reviewHead = currentHead; delete item.reviewHeadPending;
               item.lastHealAt = at;
               result.healed.push(number);
             }

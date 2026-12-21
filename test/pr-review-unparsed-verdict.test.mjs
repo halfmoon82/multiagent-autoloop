@@ -145,9 +145,8 @@ test('历史对账（#294）：结论审的是旧提交 7a5c901、PR 已到 080c
   const rig = makeRig(t, { head: '7a5c901', claimHolder: 'hub-pr-review-294' });
   rig.world.head = '080cdcb';
   rig.world.runs.push(rig.reviewRun(67180, `${RUN_67180}VERDICT: CHANGES`, '7a5c901'));
+  // 不预写 reviewHead：登记项仍停在旧提交 7a5c901，只有 GitHub 当前 head 是 080cdcb（升级后首轮巡检的真实状态）。
   const state = rig.readState();
-  const key = Object.keys(state.prs)[0];
-  state.prs[key].reviewHead = '080cdcb';
   state.reported['run-67180'] = { at: T0, pr: 294, repo: 'halfmoon82/tjfund', verdict: 'unknown' };
   rig.writeState(state);
   const res = await rig.sweeper.sweep();
@@ -161,6 +160,57 @@ test('历史对账（#294）：结论审的是旧提交 7a5c901、PR 已到 080c
   assert.equal(rig.readState().reported['run-67180'].staleHead, '7a5c901');
   await rig.sweeper.sweep();
   assert.equal(rig.posted.filter(e => e.type === 'chain.pr.review').length, 1, '对账只做一次');
+});
+
+test('历史对账回归（PR #1262 审阅）：持久化 head=A、审阅事件不带 head、实际 head=B → 同一轮只对 B 派一次审阅，不按 A 返工', async t => {
+  const rig = makeRig(t, { head: '7a5c901' });
+  rig.world.head = '080cdcb';
+  const run = rig.reviewRun(67180, `${RUN_67180}VERDICT: CHANGES`);
+  run.events = [{ type: 'chain.pr.review', subject: 'pr-294', detail: JSON.stringify({ pr: 294 }) }];
+  rig.world.runs.push(run);
+  const state = rig.readState();
+  state.reported['run-67180'] = { at: T0, pr: 294, repo: 'halfmoon82/tjfund', verdict: 'unknown' };
+  rig.writeState(state);
+  const res = await rig.sweeper.sweep();
+  assert.deepEqual(res.reworked, []);
+  assert.equal(rig.posted.filter(e => e.type === 'chain.pr.rework').length, 0, '不按旧提交 A 的 findings 返工');
+  const reviews = rig.posted.filter(e => e.type === 'chain.pr.review');
+  assert.equal(reviews.length, 1, '对账与自愈不得在同一轮各派一次审阅');
+  assert.equal(JSON.parse(reviews[0].detail).headSha, '080cdcb');
+  assert.equal(Object.values(rig.readState().prs)[0].reviewHead, '080cdcb');
+  rig.clock.t += 24 * 3600_000;
+  await rig.sweeper.sweep();
+  assert.equal(rig.posted.filter(e => e.type === 'chain.pr.review').length, 1, '宽限期过后也不对 B 重复派审阅');
+  assert.equal(rig.posted.filter(e => e.type === 'chain.pr.rework').length, 0);
+});
+
+test('历史对账：重放旧结论前查当前 head 失败 → 不重放、不标记完成，下轮查到后再对账', async t => {
+  const rig = makeRig(t);
+  let fail = true;
+  rig.world.runs.push(rig.reviewRun(67180, `${RUN_67180}VERDICT: CHANGES`));
+  const state = rig.readState();
+  state.reported['run-67180'] = { at: T0, pr: 294, repo: 'halfmoon82/tjfund', verdict: 'unknown' };
+  rig.writeState(state);
+  const sweeper = createPrReviewSweeper({
+    root: rig.root, now: () => rig.clock.t, log: () => {},
+    readAudit: async () => [], readRules: async () => RULES, repoOf: async () => 'halfmoon82/tjfund',
+    lookupPr: async () => { if (fail) throw new Error('gh 超时'); return { number: 294, headSha: rig.world.head }; },
+    postEvent: async event => { rig.posted.push(event); },
+    readRuns: async () => rig.world.runs,
+    wake: async (id, text) => { rig.woken.push({ id, text }); },
+  });
+  const first = await sweeper.sweep();
+  assert.deepEqual(first.reconciled, []);
+  assert.equal(rig.posted.length, 0);
+  assert.equal(rig.woken.length, 0);
+  assert.ok(first.errors.some(e => /对账前查 PR 当前 head 失败/.test(e)));
+  const kept = rig.readState().reported['run-67180'];
+  assert.equal(kept.verdict, 'unknown');
+  assert.notEqual(kept.reconciled, true);
+  fail = false;
+  const second = await sweeper.sweep();
+  assert.deepEqual(second.reconciled, [294]);
+  assert.equal(rig.posted.filter(e => e.type === 'chain.pr.rework').length, 1);
 });
 
 test('历史对账：已被后续轮次取代、仍认不出结论但不是最近一轮的旧记录只标记，不补动作', async t => {
