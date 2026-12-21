@@ -2,7 +2,7 @@
 // 背景：会话曾继承用户全局 ~/.codex/config.toml 的 approval_policy="never"，旁路控制台权限门。
 // 做法：每次启动会话前重写 <home>/config.toml（不信任残留内容）：强制 approval_policy="on-request"，
 // 只从用户配置白名单继承模型/供应商段；hooks（notify）、MCP、项目信任、沙箱/审批相关项一律不继承。
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,6 +10,7 @@ import path from 'node:path';
 const INHERITED_KEYS = new Set([
   'model', 'model_provider', 'model_reasoning_effort', 'model_reasoning_summary', 'model_verbosity',
   'model_context_window', 'model_auto_compact_token_limit', 'model_catalog_json', 'web_search', 'preferred_auth_method',
+  'cli_auth_credentials_store', 'chatgpt_base_url', 'openai_base_url', 'forced_login_method', 'forced_chatgpt_workspace_id',
 ]);
 // 取舍：model_providers.* 整段继承，可能带内联敏感头（如 api key）；专用配置文件 0600、目录 0700、位于控制台数据目录，不进 git。
 const INHERITED_TABLE = /^model_providers(\.|$)/;
@@ -64,8 +65,26 @@ export function mergeInheritedConfig(userToml) {
   return kept.join('\n');
 }
 
-export function defaultUserCodexHome(env = process.env) {
-  return env.CODEX_HOME_USER || env.CODEX_HOME || path.join(os.homedir(), '.codex');
+const CONSOLE_MANAGED_HEADER_PREFIX = '# 由控制台生成，每次开会话前重写';
+
+function isConsoleManagedOrExcludedHome(candidate, excludeDir) {
+  if (!candidate) return false;
+  const resolved = path.resolve(String(candidate));
+  if (excludeDir) {
+    const excluded = path.resolve(String(excludeDir));
+    if (resolved === excluded || resolved.startsWith(`${excluded}${path.sep}`)) return true;
+  }
+  try {
+    return readFileSync(path.join(resolved, 'config.toml'), 'utf8').startsWith(CONSOLE_MANAGED_HEADER_PREFIX);
+  } catch {
+    return false;
+  }
+}
+
+export function defaultUserCodexHome(env = process.env, { home = null, excludeDir = null } = {}) {
+  if (env.CODEX_HOME_USER) return env.CODEX_HOME_USER;
+  if (env.CODEX_HOME && !isConsoleManagedOrExcludedHome(env.CODEX_HOME, excludeDir)) return env.CODEX_HOME;
+  return path.join(home || env.HOME || os.homedir(), '.codex');
 }
 
 // 返回专用 CODEX_HOME 绝对路径；任何一步失败都抛错，由调用方拒绝启动（不回退全局配置）。
@@ -109,13 +128,17 @@ export function prepareSessionCodexHome({ targetDir, userCodexHome = defaultUser
   const temp = path.join(target, `config.toml.${randomUUID()}.tmp`);
   writeFileSync(temp, content, { mode: 0o600 });
   renameSync(temp, path.join(target, 'config.toml'));
-  // 凭证沿用用户登录态：软链而非复制，避免复制出第二份密钥
+  // 凭证沿用用户登录态：软链而非复制，避免复制出第二份密钥；防止 userCodexHome 误指当前 target 造成自指 ELOOP。
   const authSource = path.join(userCodexHome, 'auth.json');
   const authLink = path.join(target, 'auth.json');
-  if (existsSync(authSource)) {
-    const authTemp = `${authLink}.${randomUUID()}.tmp`;
-    try { symlinkSync(authSource, authTemp); renameSync(authTemp, authLink); }
-    finally { rmSync(authTemp, { force: true }); }
+  if (path.resolve(authSource) !== path.resolve(authLink) && existsSync(authSource)) {
+    let resolvedAuth = path.resolve(authSource);
+    try { resolvedAuth = realpathSync(authSource); } catch { /* keep resolved path */ }
+    if (resolvedAuth !== path.resolve(authLink)) {
+      const authTemp = `${authLink}.${randomUUID()}.tmp`;
+      try { symlinkSync(resolvedAuth, authTemp); renameSync(authTemp, authLink); }
+      finally { rmSync(authTemp, { force: true }); }
+    }
   }
   try { chmodSync(target, 0o700); } catch { /* 非致命 */ }
   return target;

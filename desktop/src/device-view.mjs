@@ -226,7 +226,9 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
           ? inlineTypes.get(path.extname(url.searchParams.get('path') || '').toLowerCase()) : null;
         if (!binary && !/^application\/json(?:;|$)/i.test(type)) {
           await response.body?.cancel();
-          return startingAudit ? uncertainAudit() : fail(502, '控制台没有返回设备接口响应');
+          if (startingAudit) return uncertainAudit();
+          if (creatingSession && response.status >= 500) return uncertainSessionCreate();
+          return fail(502, '控制台没有返回设备接口响应');
         }
         if (remote === `${deviceApi}/desktop-plugins` && response.status === 404) {
           await response.body?.cancel();

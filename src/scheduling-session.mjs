@@ -132,8 +132,10 @@ export function hydrateServiceAntigravityAuthEnv(targetEnv = process.env, { home
 
 export function prepareAntigravitySessionEnv(baseEnv, { home = null } = {}) {
   const env = { ...baseEnv };
+  const effectiveHome = home || env.HOME || homedir();
+  if (!env.HOME && effectiveHome) env.HOME = effectiveHome;
   for (const key of ANTIGRAVITY_STRIPPED_ENV_KEYS) delete env[key];
-  return hydrateServiceAntigravityAuthEnv(env, { home: home || env.HOME || homedir() });
+  return hydrateServiceAntigravityAuthEnv(env, { home: effectiveHome });
 }
 const authenticationFailure = message => /auth(?:entication|orization)?[ _:-]*(?:failed|failure|required|error)|unauthori[sz]ed|(?:invalid|expired|missing)[ _:-]*(?:credentials?|token|api.?key)|(?:credentials?|token).*(?:invalid|expir)|(?:log.?in|sign.?in)[ _:-]*(?:required|failed)|please (?:log.?in|sign.?in)|not (?:authenticated|logged in)|(?:登录|认证).*(?:失败|过期|失效)/i.test(message || '');
 
@@ -949,7 +951,8 @@ export class SchedulingSessionManager {
       : value ? `${base}\n\n【本次附加说明】\n${value}` : base;
     let text = this.#validatePrompt(compose(prompt), 64000);
     const checkSlot = () => {
-      const duplicate = [...this.sessions.values()].find(session => {
+      const activeItems = [...this.sessions.values(), ...this.startingAcpSessions.values()];
+      const duplicate = activeItems.find(session => {
         if (session.hub && this.archive?.root && isHubSessionClosedOnDisk(this.archive.root, session.id)) {
           session.status = 'closed';
           session.closed = true;
@@ -965,42 +968,9 @@ export class SchedulingSessionManager {
       if (duplicate) throw new SchedulingSessionError(`项目 ${projectId} 已有进行中的${SESSION_KIND_LABELS[sessionKind]}（${duplicate.id.slice(0, 8)}），请先关闭再开启`, { status: 409, conflict: { sessionId: duplicate.id, kind: sessionKind, project: projectId } });
       // Hub already limits workers through worker.capacity. A bridge child is the
       // execution of its parent, not an additional user-created conversation.
-      const inFlightUserCount = [...this.startingAcpSessions.values()].filter(item => item !== acpStartup).length;
-      if (!workerLaunch && [...this.sessions.values()].filter(session => !session.workerSession).length + inFlightUserCount >= this.maxSessions) throw new SchedulingSessionError(`最多同时开启 ${this.maxSessions} 个会话`);
+      if (!workerLaunch && activeItems.filter(session => !session.workerSession).length >= this.maxSessions) throw new SchedulingSessionError(`最多同时开启 ${this.maxSessions} 个会话`);
     };
-    let acpStartup = null;
     checkSlot();
-    const trackAcpStart = !workerLaunch && !workerReceiptRepair && !(sessionKind === 'scheduling' && this.hubScheduling);
-    let acpSlotKey = null;
-    let acpDone = null;
-    if (trackAcpStart) {
-      const acpFingerprint = JSON.stringify([
-        sessionKind,
-        sessionCwd,
-        platform || null,
-        String(prompt ?? '').trim(),
-        continuedFrom,
-        Boolean(planApproved),
-        Array.isArray(attachments)
-          ? attachments.map(a => [a?.name || '', a?.type || '', createHash('sha256').update(String(a?.data || '')).digest('hex')])
-          : [],
-      ]);
-      const existingAcp = [...this.startingAcpSessions.values()].find(
-        item => item.sessionKind === sessionKind && (item.projectId === projectId || item.sessionCwd === sessionCwd),
-      );
-      if (existingAcp) {
-        if (existingAcp.fingerprint !== acpFingerprint) {
-          throw new SchedulingSessionError(`项目 ${projectId} 已有进行中的${SESSION_KIND_LABELS[sessionKind]}正在创建，请稍后重试`, { status: 409 });
-        }
-        return existingAcp.promise;
-      }
-      acpSlotKey = `${sessionKind}:${sessionCwd}`;
-      acpDone = Promise.withResolvers();
-      acpDone.promise.catch(() => {});
-      acpStartup = { sessionKind, projectId, sessionCwd, fingerprint: acpFingerprint, promise: acpDone.promise };
-      this.startingAcpSessions.set(acpSlotKey, acpStartup);
-    }
-    try {
     // 新建会话随首轮带附件：冲突/上限校验通过后才落盘（目录用独立 id，会话 id 此时尚未生成），清单附在用户原话后。
     if (Array.isArray(attachments) && attachments.length) {
       if (!this.runtimeRoot) throw new SchedulingSessionError('会话附件存储不可用', { status: 500 });
@@ -1066,117 +1036,134 @@ export class SchedulingSessionManager {
     if (!launch) launch = this.sessionLaunch ? await this.sessionLaunch(sessionKind, platform || null) : null;
     checkSlot();
     if (platform && !launch) throw new SchedulingSessionError(`所选平台「${platform}」不可用于${SESSION_KIND_LABELS[sessionKind]}（未登记、只读或缺少启动命令）`, { status: 400 });
+    const sessionRecordId = randomUUID();
+    this.startingAcpSessions.set(sessionRecordId, {
+      id: sessionRecordId,
+      kind: sessionKind,
+      project: projectId,
+      cwd: sessionCwd,
+      hub: false,
+      readOnlyWorker: workerLaunch?.readOnly === true,
+      workerSession: Boolean(workerLaunch),
+      workerParent: workerLaunch ? workerParent : null,
+    });
     const use = launch?.use || 'codex';
     const baseChildEnv = { ...process.env, NO_BROWSER: process.env.NO_BROWSER || '1' };
     const env = isAntigravityLaunch(launch)
       ? prepareAntigravitySessionEnv(baseChildEnv, { home: this.userHome || process.env.HOME || homedir() })
       : baseChildEnv;
     let record;
-    const nativeGuard = launch?.fullAccess?.guardedNative && launch.fullAccess.enabled && !workerReceiptRepair
-      ? await NativePermissionBridge.create({ directory: path.join(this.codexHomeDir, 'permission-bridges'),
-        decide: params => record ? this.#decidePermission(params, record) : { outcome: 'cancelled' },
-        audit: (params, key) => this.#auditPermission(record, params, { allow: true, toolKind: params?.toolCall?.kind ?? null,
-          title: params?.toolCall?.title || '', command: String(params?.toolCall?.rawInput?.command || '').slice(0, 400), paths: [],
-          reason: `始终允许命中（${key}）：主人在本会话已授权同类请求` }, 'policy') }) : null;
-    if (nativeGuard && use === 'codex') {
-      // Only our generated session hooks are trusted; no user-global hooks/config.
-      env.CODEX_CONFIG = JSON.stringify({ hooks: nativeGuard.hooks, features: { hooks: true } });
-      env.INITIAL_AGENT_MODE = 'read-only';
-    }
-    let command;
-    try {
-      if (use === 'codex') {
-        if (this.spawnFn === spawn && !existsSync(this.adapterPath)) throw new SchedulingSessionError('找不到 Codex ACP 适配器，请先运行 npm ci', { status: 500 });
-        // fail closed：专用 CODEX_HOME 准备失败就不启动，绝不回退到继承全局 approval_policy 的环境。
-        try {
-          if (existsSync(this.codexHomeDir) && lstatSync(this.codexHomeDir).isSymbolicLink()) throw new Error('会话专用 CODEX_HOME 不能是符号链接');
-          const targetDir = launch?.model ? path.join(this.codexHomeDir, 'model-' + createHash('sha256').update(launch.model).digest('hex').slice(0, 24)) : this.codexHomeDir;
-          env.CODEX_HOME = prepareSessionCodexHome({ targetDir, userCodexHome: this.userCodexHome || defaultUserCodexHome(), model: launch?.model || null });
-        }
-        catch (error) { throw new SchedulingSessionError(`无法准备会话专用 CODEX_HOME：${safeMessage(error)}`, { status: 500 }); }
-        command = [process.execPath, this.adapterPath];
-        if (launch?.program) env.CODEX_PATH = prepareNativeLauncher(this.codexHomeDir, launch);
-      } else if (use === 'claude') {
-        if (this.spawnFn === spawn && !existsSync(this.claudeAdapterPath)) throw new SchedulingSessionError('找不到 Claude Code ACP 适配器，请先运行 npm ci', { status: 500 });
-        command = [process.execPath, this.claudeAdapterPath];
-        if (launch?.program) env.CLAUDE_CODE_EXECUTABLE = prepareNativeLauncher(this.codexHomeDir, launch);
-      } else if (use === 'acp') {
-        command = [...launch.command, ...(launch.model && !isAntigravityLaunch(launch) ? ['--model', launch.model] : [])];
-      } else throw new SchedulingSessionError(`不支持的会话平台类型：${use}`, { status: 400 });
-    } catch (error) { await nativeGuard?.close(); throw error; }
-    const runtimeValidation = beginRuntimeValidation(launch?.runtimeValidation, this.now());
-    const workerProcessGroup = Boolean(workerLaunch || nativeGuard) && process.platform !== 'win32';
-    const sessionRecordId = randomUUID();
+    let nativeGuard = null;
     let child;
+    let stderrTail = '';
     try {
-      this.#checkWorkspace({
-        project: projectId,
+      nativeGuard = launch?.fullAccess?.guardedNative && launch.fullAccess.enabled && !workerReceiptRepair
+        ? await NativePermissionBridge.create({ directory: path.join(this.codexHomeDir, 'permission-bridges'),
+          decide: params => record ? this.#decidePermission(params, record) : { outcome: 'cancelled' },
+          audit: (params, key) => this.#auditPermission(record, params, { allow: true, toolKind: params?.toolCall?.kind ?? null,
+            title: params?.toolCall?.title || '', command: String(params?.toolCall?.rawInput?.command || '').slice(0, 400), paths: [],
+            reason: `始终允许命中（${key}）：主人在本会话已授权同类请求` }, 'policy') }) : null;
+      if (nativeGuard && use === 'codex') {
+        // Only our generated session hooks are trusted; no user-global hooks/config.
+        env.CODEX_CONFIG = JSON.stringify({ hooks: nativeGuard.hooks, features: { hooks: true } });
+        env.INITIAL_AGENT_MODE = 'read-only';
+      }
+      let command;
+      try {
+        if (use === 'codex') {
+          if (this.spawnFn === spawn && !existsSync(this.adapterPath)) throw new SchedulingSessionError('找不到 Codex ACP 适配器，请先运行 npm ci', { status: 500 });
+          // fail closed：专用 CODEX_HOME 准备失败就不启动，绝不回退到继承全局 approval_policy 的环境。
+          try {
+            if (existsSync(this.codexHomeDir) && lstatSync(this.codexHomeDir).isSymbolicLink()) throw new Error('会话专用 CODEX_HOME 不能是符号链接');
+            const targetDir = launch?.model ? path.join(this.codexHomeDir, 'model-' + createHash('sha256').update(launch.model).digest('hex').slice(0, 24)) : this.codexHomeDir;
+            const resolvedUserCodexHome = this.userCodexHome || defaultUserCodexHome(process.env, { home: this.userHome, excludeDir: this.codexHomeDir });
+            env.CODEX_HOME = prepareSessionCodexHome({ targetDir, userCodexHome: resolvedUserCodexHome, model: launch?.model || null });
+            env.CODEX_HOME_USER = resolvedUserCodexHome;
+          }
+          catch (error) { throw new SchedulingSessionError(`无法准备会话专用 CODEX_HOME：${safeMessage(error)}`, { status: 500 }); }
+          command = [process.execPath, this.adapterPath];
+          if (launch?.program) env.CODEX_PATH = prepareNativeLauncher(this.codexHomeDir, launch);
+        } else if (use === 'claude') {
+          if (this.spawnFn === spawn && !existsSync(this.claudeAdapterPath)) throw new SchedulingSessionError('找不到 Claude Code ACP 适配器，请先运行 npm ci', { status: 500 });
+          command = [process.execPath, this.claudeAdapterPath];
+          if (launch?.program) env.CLAUDE_CODE_EXECUTABLE = prepareNativeLauncher(this.codexHomeDir, launch);
+        } else if (use === 'acp') {
+          command = [...launch.command, ...(launch.model && !isAntigravityLaunch(launch) ? ['--model', launch.model] : [])];
+        } else throw new SchedulingSessionError(`不支持的会话平台类型：${use}`, { status: 400 });
+      } catch (error) { await nativeGuard?.close(); throw error; }
+      const runtimeValidation = beginRuntimeValidation(launch?.runtimeValidation, this.now());
+      const workerProcessGroup = Boolean(workerLaunch || nativeGuard) && process.platform !== 'win32';
+      try {
+        this.#checkWorkspace({
+          project: projectId,
+          cwd: sessionCwd,
+          workerSession: Boolean(workerLaunch),
+          workerParent: workerLaunch ? workerParent : null,
+          workerScheduling: Boolean(workerLaunch && workerScheduling),
+        });
+        if (this.runtimeRoot && !workerLaunch) {
+          try { captureSessionBillingSnapshot({ root: this.runtimeRoot, sessionId: sessionRecordId, platform: launch?.platform || 'unknown' }); }
+          catch (error) { console.error(`[billing] 会话计费快照不可用：${error.message}`); }
+        }
+        child = this.spawnFn(command[0], command.slice(1), { cwd: sessionCwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
+          ...(workerProcessGroup ? { detached: true } : {}) });
+        if (!child?.stdin || !child?.stdout || !child?.stderr) throw new SchedulingSessionError(`无法启动 ${launch?.label || 'Codex'} ACP 适配器`, { status: 500 });
+      } catch (error) { await nativeGuard?.close(); finishRuntimeValidation(runtimeValidation, { at: this.now() }); throw error; }
+
+      record = {
+        id: sessionRecordId,
+        kind: sessionKind,
+        sessionId: null,
+        agent: launch ? `${launch.label} ACP` : 'Codex ACP',
+        use,
+        platform: launch?.platform || null,
+        antigravity: isAntigravityLaunch(launch),
+        platformLabel: launch?.label || 'Codex',
+        model: launch?.model || null,
+        runtimeValidation,
+        reportedModel: null,
+        tier: launch?.tier || null,
+        fullAccess: launch?.fullAccess || null,
+        nativeGuard,
         cwd: sessionCwd,
+        status: 'initializing',
+        project: projectId,
+        writableDir: this.writableDir,
+        continuedFrom,
+        taskTitle,
+        taskTitleLocked: Boolean(inheritedTitleLocked || workerLaunch),
+        planApproved: sessionKind === 'design' && planApproved === true,
+        prompt: text,
+        queue: [],
+        interruptRequested: false,
+        stopReason: null,
+        error: null,
+        messages: [],
+        liveText: '',
+        createdAt: this.now().toISOString(),
+        updatedAt: this.now().toISOString(),
+        child,
+        connection: null,
+        promptTurn: null,
+        closed: false,
+        knownCalls: new Map(),
+        reviewCalls: new Set(),
+        workerReceiptRepair,
+        readOnlyWorker: workerLaunch?.readOnly === true,
         workerSession: Boolean(workerLaunch),
         workerParent: workerLaunch ? workerParent : null,
         workerScheduling: Boolean(workerLaunch && workerScheduling),
-      });
-      if (this.runtimeRoot && !workerLaunch) {
-        try { captureSessionBillingSnapshot({ root: this.runtimeRoot, sessionId: sessionRecordId, platform: launch?.platform || 'unknown' }); }
-        catch (error) { console.error(`[billing] 会话计费快照不可用：${error.message}`); }
-      }
-      child = this.spawnFn(command[0], command.slice(1), { cwd: sessionCwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
-        ...(workerProcessGroup ? { detached: true } : {}) });
-      if (!child?.stdin || !child?.stdout || !child?.stderr) throw new SchedulingSessionError(`无法启动 ${launch?.label || 'Codex'} ACP 适配器`, { status: 500 });
-    } catch (error) { await nativeGuard?.close(); finishRuntimeValidation(runtimeValidation, { at: this.now() }); throw error; }
-    let stderrTail = '';
-
-    record = {
-      id: sessionRecordId,
-      kind: sessionKind,
-      sessionId: null,
-      agent: launch ? `${launch.label} ACP` : 'Codex ACP',
-      use,
-      platform: launch?.platform || null,
-      antigravity: isAntigravityLaunch(launch),
-      platformLabel: launch?.label || 'Codex',
-      model: launch?.model || null,
-      runtimeValidation,
-      reportedModel: null,
-      tier: launch?.tier || null,
-      fullAccess: launch?.fullAccess || null,
-      nativeGuard,
-      cwd: sessionCwd,
-      status: 'initializing',
-      project: projectId,
-      writableDir: this.writableDir,
-      continuedFrom,
-      taskTitle,
-      taskTitleLocked: Boolean(inheritedTitleLocked || workerLaunch),
-      planApproved: sessionKind === 'design' && planApproved === true,
-      prompt: text,
-      queue: [],
-      interruptRequested: false,
-      stopReason: null,
-      error: null,
-      messages: [],
-      liveText: '',
-      createdAt: this.now().toISOString(),
-      updatedAt: this.now().toISOString(),
-      child,
-      connection: null,
-      promptTurn: null,
-      closed: false,
-      knownCalls: new Map(),
-      reviewCalls: new Set(),
-      workerReceiptRepair,
-      readOnlyWorker: workerLaunch?.readOnly === true,
-      workerSession: Boolean(workerLaunch),
-      workerParent: workerLaunch ? workerParent : null,
-      workerScheduling: Boolean(workerLaunch && workerScheduling),
-      workerProcessGroup,
-      // 决策卡状态只属于人类设计会话；续跑时接上原会话的决策卡（已选定的仍不可改）。
-      decisions: sessionKind === 'design' && !workerLaunch ? (continuedFrom ? readDecisionState(this.archive?.root, continuedFrom) : createDecisionState()) : null,
-      upgrade: null,
-      closeAfterTurn: false,
-      ...((nonSchedulingPassphrase || acpSchedulingPassphrase) ? { passphraseDag: nonSchedulingPassphrase || acpSchedulingPassphrase } : {}),
-    };
-    this.sessions.set(record.id, record);
+        workerProcessGroup,
+        // 决策卡状态只属于人类设计会话；续跑时接上原会话的决策卡（已选定的仍不可改）。
+        decisions: sessionKind === 'design' && !workerLaunch ? (continuedFrom ? readDecisionState(this.archive?.root, continuedFrom) : createDecisionState()) : null,
+        upgrade: null,
+        closeAfterTurn: false,
+        ...((nonSchedulingPassphrase || acpSchedulingPassphrase) ? { passphraseDag: nonSchedulingPassphrase || acpSchedulingPassphrase } : {}),
+      };
+      this.sessions.set(record.id, record);
+    } finally {
+      this.startingAcpSessions.delete(sessionRecordId);
+    }
     // 续跑接上的决策卡立刻写到新会话名下：下一次续跑读的是本会话的旁车，不能等到出新卡或选定才落盘。
     if (record.decisions && continuedFrom) this.#saveDecisions(record);
     const stderrDecoder = new StringDecoder('utf8');
@@ -1340,9 +1327,7 @@ export class SchedulingSessionManager {
       if (ponytailMode === 'dev') startupBlocks.push(PONYTAIL_DEV_PROMPT);
       if (johariBlock) startupBlocks.push(johariBlock);
       this.#runTurn(record, text, startupBlocks);
-      const publicSession = toPublicSession(record);
-      acpDone?.resolve(publicSession);
-      return publicSession;
+      return toPublicSession(record);
     } catch (error) {
       this.#recordRuntimeValidation(record, false, error);
       record.status = 'error';
@@ -1352,12 +1337,6 @@ export class SchedulingSessionManager {
       throw new SchedulingSessionError(`${openLabel}：${record.error}`, { status: 502 });
     } finally {
       workerSignal?.removeEventListener('abort', abortStartup);
-    }
-    } catch (outerError) {
-      acpDone?.reject(outerError);
-      throw outerError;
-    } finally {
-      if (acpSlotKey) this.startingAcpSessions.delete(acpSlotKey);
     }
   }
 
@@ -2491,6 +2470,7 @@ ${manifest}`;
   }
 
   dispose() {
+    this.startingAcpSessions.clear();
     for (const record of this.sessions.values()) this.#destroyRecord(record);
   }
 

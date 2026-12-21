@@ -1818,16 +1818,24 @@ test('Antigravity 设计会话在精简服务环境中加载白名单 Gemini 认
   assert.equal(lastFake.requests.filter(r => r.method === 'session/prompt').length, 0, 'Plan Mode 未核实时严禁发送提示词');
 });
 
-test('并发开启同项目同类型 ACP 会话：相同请求幂等合并为单次派生，不同提示词在初始化阶段即返回 409 不得重复创建', async t => {
+test('并发开启同项目同类型 ACP 会话（含异步许可桥窗口）：仅单次派生，并发重复请求返回 409 conflict 不得重复创建', async t => {
   const gate = Promise.withResolvers();
+  const codexHomeDir = mkdtempSync(path.join(tmpdir(), 'concurrent-guard-home-'));
   let spawnCount = 0;
   const manager = new SchedulingSessionManager({
     hubScheduling: false,
     cwd: '/workspace/control-plane',
     adapterPath: '/fixed/codex-acp.js',
+    codexHomeDir,
     sessionLaunch: async () => {
       await gate.promise;
-      return { use: 'acp', platform: 'antigravity', label: 'Antigravity', command: ['/fixed/agy', 'acp'] };
+      return {
+        use: 'acp',
+        platform: 'antigravity',
+        label: 'Antigravity',
+        command: ['/fixed/agy', 'acp'],
+        fullAccess: { supported: true, enabled: true, guardedNative: true, configId: 'mode', modeId: 'default' },
+      };
     },
     spawnFn: () => {
       spawnCount += 1;
@@ -1837,17 +1845,26 @@ test('并发开启同项目同类型 ACP 会话：相同请求幂等合并为单
   t.after(() => {
     gate.resolve();
     manager.dispose();
+    rmSync(codexHomeDir, { recursive: true, force: true });
   });
 
   const projectA = fixtureProject('owner/concurrent-dedup-a');
   const p1 = manager.start({ kind: 'design', project: projectA, prompt: '同一设计请求' });
   const p2 = manager.start({ kind: 'design', project: projectA, prompt: '同一设计请求' });
-  const pConflict = manager.start({ kind: 'design', project: projectA, prompt: '不同提示词并发冲突' });
+  const p3 = manager.start({ kind: 'design', project: projectA, prompt: '不同提示词并发冲突' });
 
-  await assert.rejects(() => pConflict, err => err instanceof SchedulingSessionError && err.status === 409);
   gate.resolve();
-  const [s1, s2] = await Promise.all([p1, p2]);
-  assert.equal(s1.id, s2.id, '相同并发创建必须幂等返回同一会话 ID');
-  assert.equal(spawnCount, 1, '相同并发创建只能派生 1 个 ACP 子进程');
+  const outcomes = await Promise.allSettled([p1, p2, p3]);
+  const fulfilled = outcomes.filter(item => item.status === 'fulfilled');
+  const rejected = outcomes.filter(item => item.status === 'rejected');
+  assert.equal(fulfilled.length, 1, '同项目同类型并发请求只能成功创建 1 个会话');
+  assert.equal(rejected.length, 2, '其余并发请求必须返回 409 冲突');
+  const created = fulfilled[0].value;
+  for (const item of rejected) {
+    assert.ok(item.reason instanceof SchedulingSessionError);
+    assert.equal(item.reason.status, 409);
+    assert.equal(item.reason.conflict?.sessionId, created.id);
+  }
+  assert.equal(spawnCount, 1, '任何情况下都只能派生 1 个 ACP 子进程');
   assert.equal(manager.list().length, 1);
 });

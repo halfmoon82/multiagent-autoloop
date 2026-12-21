@@ -962,3 +962,176 @@ test('Mac 通道桥与设备视图创建会话防重：慢启动直连不因短�
   assert.match(uncertainBody.error, /刷新/);
   assert.equal(startCalls.length, 1, '超时中止后不得在中转补发第二次创建');
 });
+
+test('Mac 官方中转结合真实会话管理器（服务等价认证环境）：普通与设计会话均单次创建并核验护栏，并发不重复派生', async t => {
+  const { createVpnClientBridge } = await import('../desktop/src/vpn-client.mjs');
+  const { createDeviceView, DEVICE_VIEW } = await import('../desktop/src/device-view.mjs');
+  const { SchedulingSessionManager } = await import('../src/scheduling-session.mjs');
+  const { fakeAcp } = await import('./fake-acp.mjs');
+  const { mkdirSync } = await import('node:fs');
+
+  const vpnDataDir = makeTempDir('mac-real-mgr-vpn-');
+  const pushDataDir = makeTempDir('mac-real-mgr-push-');
+  const consoleRoot = makeTempDir('mac-real-mgr-root-');
+  const clientDir = makeTempDir('mac-real-mgr-client-');
+  const userHome = makeTempDir('mac-real-mgr-home-');
+  const projectsDir = path.join(consoleRoot, 'projects');
+  const repoA = path.join(projectsDir, 'mac-relay-a');
+  const repoB = path.join(projectsDir, 'mac-relay-b');
+  mkdirSync(path.join(repoA, '.git'), { recursive: true });
+  mkdirSync(path.join(repoB, '.git'), { recursive: true });
+  writeFileSync(path.join(consoleRoot, 'rules.json'), JSON.stringify({ sources: { local: { name: '本机' } }, agents: {}, rules: [] }));
+
+  mkdirSync(path.join(userHome, '.gemini', 'antigravity-cli'), { recursive: true });
+  writeFileSync(path.join(userHome, '.gemini', 'antigravity-cli', '.env'), [
+    'GEMINI_API_KEY="mac-relay-gemini-key"',
+    'AGY_LLM_GATEWAY_URL="https://gw-mac-relay.example"',
+    'AGY_LLM_GATEWAY_API_KEY="mac-relay-gw-key"',
+    'LOVBROWSER_ANTIGRAVITY_FULL_PERMISSIONS="1"',
+  ].join('\n'), { mode: 0o600 });
+
+  const envKeys = ['GEMINI_API_KEY', 'AGY_LLM_GATEWAY_URL', 'AGY_LLM_GATEWAY_API_KEY', 'LOVBROWSER_ANTIGRAVITY_FULL_PERMISSIONS'];
+  const savedEnv = Object.fromEntries(envKeys.map(k => [k, process.env[k]]));
+  for (const k of envKeys) delete process.env[k];
+  process.env.LOVBROWSER_ANTIGRAVITY_FULL_PERMISSIONS = '1';
+
+  let hub;
+  let vpnService;
+  let consoleServer;
+  let clientBridge;
+  let manager;
+  t.after(async () => {
+    manager?.dispose();
+    await teardownResources({
+      bridges: [clientBridge],
+      servers: [consoleServer, vpnService?.server, hub?.server],
+      dirs: [vpnDataDir, pushDataDir, consoleRoot, clientDir, userHome],
+    });
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  hub = await fakeHub((req, res) => {
+    if (req.url.startsWith('/v1/state')) {
+      return json(res, { seq: 1, totals: {}, cards: [], agents: [], channels: [], lines: [], runs: [], timers: [] });
+    }
+    return json(res, { ok: true });
+  });
+  vpnService = createVpnServiceServer({ dataDir: vpnDataDir, pushDataDir });
+  const relayOrigin = await listenHttpServer(vpnService.server);
+
+  const spawns = [];
+  manager = new SchedulingSessionManager({
+    hubScheduling: false,
+    cwd: consoleRoot,
+    adapterPath: '/fixed/codex-acp.js',
+    archiveRoot: consoleRoot,
+    userHome,
+    sessionLaunch: async () => ({
+      use: 'acp',
+      platform: 'antigravity',
+      label: 'Antigravity',
+      command: ['/fixed/agy', 'acp'],
+    }),
+    spawnFn: (_cmd, _args, opts) => {
+      const fake = fakeAcp({ sessionId: `mac-agy-${spawns.length + 1}` });
+      spawns.push({ env: { ...opts.env }, requests: fake.requests });
+      return fake.child;
+    },
+  });
+
+  consoleServer = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'owner-secret',
+    sourceKey: 'source-secret',
+    root: consoleRoot,
+    rulesFile: path.join(consoleRoot, 'rules.json'),
+    projectRoots: [projectsDir],
+    consoleName: 'Mac 中转真实验证台',
+    wifiPair: { allowLoopback: true, bindHost: '127.0.0.1' },
+    appVpn: { lanBindHost: '127.0.0.1' },
+  }, manager);
+  const consoleUrl = await listen(consoleServer);
+  const adminHeaders = { 'content-type': 'application/json', 'x-console-request': '1', origin: consoleUrl };
+
+  await fetch(`${consoleUrl}/api/devices/vpn`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ enabled: true, relayOrigin }),
+  });
+  const wifiGen = await (await fetch(`${consoleUrl}/api/devices/bindings`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ mode: 'wifi' }),
+  })).json();
+
+  clientBridge = createVpnClientBridge({ dir: clientDir, directTimeoutMs: 120 });
+  const bound = await clientBridge.pairWithSixDigitCode({
+    host: '127.0.0.1',
+    tcpPort: wifiGen.wifiPair.tcpPort,
+    pairCode: wifiGen.pairCode,
+    name: 'Mac 中转端',
+    platform: 'macOS',
+  });
+  // 强制走官方中转链路（模拟跨网/外网环境）
+  clientBridge.setDirectBlockedForTest(bound.consoleId, true);
+
+  const macView = createDeviceView({
+    consoleId: bound.consoleId,
+    canAccess: () => true,
+    vpnClient: clientBridge,
+    jsonTimeoutMs: 5000,
+    bindingStore: {
+      getConsole: () => ({
+        id: bound.consoleId,
+        consoleId: bound.consoleId,
+        origin: bound.lanOrigin,
+        peerId: bound.peerId,
+        hostPubKeyFp: bound.hostPubKeyFp,
+        lanOrigin: bound.lanOrigin,
+        vpnRoute: bound.vpnRoute,
+        vpnTicket: bound.vpnTicket,
+      }),
+      getDeviceToken: () => bound.deviceToken,
+    },
+  });
+
+  // 1) Mac 官方中转创建普通会话 + 设计会话
+  for (const [kind, expectedMode] of [['normal', 'default'], ['design', 'plan']]) {
+    const before = spawns.length;
+    const res = await macView(new Request(`${DEVICE_VIEW}api/scheduling-sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind, project: repoA, prompt: `Mac 中转 ${kind} 验证` }),
+    }));
+    assert.equal(res.status, 201, `Mac 官方中转创建 ${kind} 应返回 201`);
+    const created = await res.json();
+    assert.equal(created.kind, kind);
+    if (kind === 'design') assert.equal(created.planApproved, false);
+    assert.equal(clientBridge.getRouteState(bound.consoleId).state, 'relay');
+    assert.equal(spawns.length, before + 1);
+    const spawned = spawns[spawns.length - 1];
+    assert.equal(spawned.env.GEMINI_API_KEY, 'mac-relay-gemini-key');
+    assert.equal(spawned.env.AGY_LLM_GATEWAY_API_KEY, 'mac-relay-gw-key');
+    assert.equal(spawned.env.LOVBROWSER_ANTIGRAVITY_FULL_PERMISSIONS, undefined);
+    const steps = spawned.requests.map(r => r.method === 'session/set_config_option' ? `config:${r.params.configId}=${r.params.value}` : r.method);
+    assert.ok(steps.indexOf(`config:mode=${expectedMode}`) > 0, `Mac 中转 ${kind} 必须先切 mode=${expectedMode}`);
+  }
+
+  // 2) Mac 官方中转并发提交两次相同设计会话创建请求：仅成功 1 次（201），另一次返回 409 冲突且不重复派生
+  const beforeConcurrent = spawns.length;
+  const makeConcurrentReq = () => macView(new Request(`${DEVICE_VIEW}api/scheduling-sessions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'design', project: repoB, prompt: 'Mac 中转并发设计会话防重' }),
+  }));
+  const [c1, c2] = await Promise.all([makeConcurrentReq(), makeConcurrentReq()]);
+  assert.deepEqual([c1.status, c2.status].sort((a, b) => a - b), [201, 409]);
+  const winner = c1.status === 201 ? await c1.json() : await c2.json();
+  const loser = c1.status === 201 ? await c2.json() : await c1.json();
+  assert.match(loser.error || '', /已有进行中的设计会话/);
+  assert.ok((loser.error || '').includes(winner.id.slice(0, 8)));
+  assert.equal(spawns.length, beforeConcurrent + 1, 'Mac 官方中转并发创建不得重复派生第二个 ACP 进程');
+});
