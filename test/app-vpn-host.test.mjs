@@ -1,12 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { createDeviceStore, parseBindPayload } from '../src/device-auth.mjs';
-import { createAppVpnHost, ensureVpnHostKey, validateAppVpnForwardPath } from '../src/app-vpn.mjs';
+import {
+  OFFICIAL_VPN_RELAY_ORIGIN,
+  createAppVpnHost,
+  ensureVpnHostKey,
+  normalizeVpnRelayOrigin,
+  resolveFixedVpnRelayOrigin,
+  validateAppVpnForwardPath,
+} from '../src/app-vpn.mjs';
 import { createConsoleServer } from '../src/server.mjs';
 import { createVpnServiceServer } from '../vpn-service/src/server.mjs';
 
@@ -468,4 +475,66 @@ test('中转服务重启：主机必须持续退避重试直到连回（曾因�
   t.after(() => closeServer(relay.server));
   await waitFor(() => relay.hosts.get(appVpn.identity.peerId), 5000, '中转恢复后主机自动重连');
   await waitFor(() => appVpn.getStatus().relayConnected === true, 3000, '状态回到在线');
+});
+
+test('官方中转地址规范化与固定约束：仅放行官方根地址并拒绝更改与凭据泄露', () => {
+  assert.equal(OFFICIAL_VPN_RELAY_ORIGIN, 'https://relay.westatement.cn');
+  assert.equal(normalizeVpnRelayOrigin('https://relay.westatement.cn/'), OFFICIAL_VPN_RELAY_ORIGIN);
+  assert.equal(normalizeVpnRelayOrigin('HTTPS://RELAY.WESTATEMENT.CN:443/'), OFFICIAL_VPN_RELAY_ORIGIN);
+  assert.equal(normalizeVpnRelayOrigin('wss://relay.westatement.cn'), OFFICIAL_VPN_RELAY_ORIGIN);
+  assert.equal(normalizeVpnRelayOrigin(''), null);
+  assert.equal(normalizeVpnRelayOrigin(null), null);
+
+  assert.equal(resolveFixedVpnRelayOrigin(undefined), OFFICIAL_VPN_RELAY_ORIGIN);
+  assert.equal(resolveFixedVpnRelayOrigin(null), OFFICIAL_VPN_RELAY_ORIGIN);
+  assert.equal(resolveFixedVpnRelayOrigin(''), OFFICIAL_VPN_RELAY_ORIGIN);
+  assert.equal(resolveFixedVpnRelayOrigin('https://relay.westatement.cn/'), OFFICIAL_VPN_RELAY_ORIGIN);
+  assert.equal(resolveFixedVpnRelayOrigin('wss://relay.westatement.cn'), OFFICIAL_VPN_RELAY_ORIGIN);
+
+  const credUrl = ['https://', 'alice', ':', 'dummy-cred-88', '@relay.westatement.cn'].join('');
+  for (const rejected of [
+    'https://evil.example.com',
+    'http://127.0.0.1:9999',
+    'https://relay.westatement.cn:8443',
+    'https://relay.westatement.cn/path',
+    'https://relay.westatement.cn?a=1',
+    'https://relay.westatement.cn.evil.com',
+    credUrl,
+    'http://relay.westatement.cn',
+    12345,
+  ]) {
+    assert.throws(
+      () => resolveFixedVpnRelayOrigin(rejected),
+      err => !String(err?.message || '').includes('dummy-cred-88'),
+      `非法或非官方中转地址必须被拒绝: ${String(rejected)}`,
+    );
+  }
+});
+
+test('createAppVpnHost 拒绝非官方远端中转地址（触盘前拦截，不泄露凭据），同时保留本机回环与官方地址规范化', t => {
+  const root = makeTempDir(t, 'app-vpn-reject-relay-');
+  const store = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const credUrl = ['https://', 'alice', ':', 'host-cred-77', '@relay.westatement.cn'].join('');
+
+  for (const badRelay of [
+    'https://evil.example.com',
+    credUrl,
+    'http://192.168.1.10:8080',
+    'https://relay.westatement.cn/hijack',
+  ]) {
+    assert.throws(
+      () => createAppVpnHost({ root, consolePort: 50761, deviceAuth: store, relayOrigin: badRelay }),
+      err => !String(err?.message || '').includes('host-cred-77'),
+      `createAppVpnHost 必须拒绝非官方中转: ${badRelay}`,
+    );
+  }
+  assert.equal(existsSync(path.join(root, 'vpn-host-key.json')), false, '拒绝非法中转时不得提前写入主机密钥文件');
+
+  const officialHost = createAppVpnHost({
+    root,
+    consolePort: 50761,
+    deviceAuth: store,
+    relayOrigin: 'wss://relay.westatement.cn/',
+  });
+  assert.equal(officialHost.getStatus().relayOrigin, OFFICIAL_VPN_RELAY_ORIGIN);
 });

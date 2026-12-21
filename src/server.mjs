@@ -68,7 +68,14 @@ import { CardDelegateError, CONTROL_PLANE_PROJECT_LABEL, MAX_DELEGATE_RETRIES, b
 import { detectConsoleOrRuntimeDir } from './dag-wiring.mjs';
 import { getCardRouting, CardFilterError, shouldHideCardFromHumanTodo, decorateFallbackHumanCard } from './card-routing.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
-import { createAppVpnHost, validateAppVpnForwardPath } from './app-vpn.mjs';
+import {
+  OFFICIAL_VPN_RELAY_ORIGIN,
+  createAppVpnHost,
+  isLoopbackVpnRelayOrigin,
+  normalizeVpnRelayOrigin,
+  resolveFixedVpnRelayOrigin,
+  validateAppVpnForwardPath,
+} from './app-vpn.mjs';
 import { createWifiPairManager } from './wifi-pair.mjs';
 import { createPushDispatcher, resolveHuaweiHarmony } from './push-dispatch.mjs';
 import { createNotificationLog } from './notification-log.mjs';
@@ -2772,28 +2779,30 @@ function wrapSpokenSourceAudit(sessions, configRef) {
   Object.defineProperty(sessions, SPOKEN_AUDIT_WRAPPED, { value: true });
 }
 
-function normalizeVpnRelayOrigin(raw) {
-  if (raw === null || raw === undefined || raw === '') return null;
-  if (typeof raw !== 'string') throw new RequestError(400, '官方通道中转地址格式无效');
-  try {
-    const u = new URL(raw.trim());
-    const local = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
-    const okHttps = u.protocol === 'https:' || u.protocol === 'wss:';
-    const okLocal = local && (u.protocol === 'http:' || u.protocol === 'ws:');
-    if ((!okHttps && !okLocal) || u.username || u.password || u.hash || (u.pathname !== '/' && u.pathname !== '')) {
-      throw new Error();
-    }
-    return u.origin;
-  } catch {
-    throw new RequestError(400, '官方通道中转地址必须是 HTTPS/WSS 站点根地址（仅本机调试允许 HTTP）');
-  }
-}
-
 function createConsoleVpnController(configRef) {
   let enabled = false;
   let relayOrigin = null;
   let appVpnHost = null;
   let wifiPairManager = null;
+  let initialized = false;
+
+  function resolveRelayPolicy() {
+    const cfg = configRef.current || {};
+    const configuredRaw = cfg.appVpn?.relayOrigin ?? cfg.vpnRelayOrigin ?? null;
+    if (configuredRaw !== null && configuredRaw !== undefined && configuredRaw !== '') {
+      try {
+        const normalized = normalizeVpnRelayOrigin(configuredRaw, { allowLoopback: true });
+        if (normalized === OFFICIAL_VPN_RELAY_ORIGIN || isLoopbackVpnRelayOrigin(normalized)) {
+          return { fixedOrigin: normalized, allowLoopbackOverride: false };
+        }
+      } catch { /* 非法或非官方外部配置忽略，回落固定官方地址 */ }
+      return { fixedOrigin: OFFICIAL_VPN_RELAY_ORIGIN, allowLoopbackOverride: false };
+    }
+    if (cfg.wifiPair?.allowLoopback === true) {
+      return { fixedOrigin: null, allowLoopbackOverride: true };
+    }
+    return { fixedOrigin: OFFICIAL_VPN_RELAY_ORIGIN, allowLoopbackOverride: false };
+  }
 
   const settingsPath = () => {
     const root = configRef.current?.root;
@@ -2802,18 +2811,21 @@ function createConsoleVpnController(configRef) {
 
   function loadPersisted() {
     const cfg = configRef.current || {};
-    const initialRelay = cfg.vpnRelayOrigin || cfg.appVpn?.relayOrigin || process.env.AUTOLOOP_VPN_RELAY_ORIGIN || null;
-    if (initialRelay) {
-      try { relayOrigin = normalizeVpnRelayOrigin(initialRelay); } catch { relayOrigin = null; }
-    }
+    const policy = resolveRelayPolicy();
+    initialized = true;
+    relayOrigin = policy.fixedOrigin;
     if (cfg.appVpn?.enabled === true) enabled = true;
     const file = settingsPath();
     if (file && existsSync(file)) {
       try {
         const parsed = JSON.parse(readFileSync(file, 'utf8'));
         if (typeof parsed?.enabled === 'boolean') enabled = parsed.enabled;
-        if (typeof parsed?.relayOrigin === 'string' && parsed.relayOrigin.trim()) {
-          relayOrigin = normalizeVpnRelayOrigin(parsed.relayOrigin);
+        if (policy.allowLoopbackOverride
+          && typeof parsed?.relayOrigin === 'string' && parsed.relayOrigin.trim()) {
+          const saved = normalizeVpnRelayOrigin(parsed.relayOrigin, { allowLoopback: true });
+          if (saved === OFFICIAL_VPN_RELAY_ORIGIN || isLoopbackVpnRelayOrigin(saved)) {
+            relayOrigin = saved;
+          }
         }
       } catch { /* 损坏配置保持默认关闭，fail-closed */ }
     }
@@ -2855,7 +2867,8 @@ function createConsoleVpnController(configRef) {
       await appVpnHost.stop();
       appVpnHost = null;
     }
-    appVpnHost = createAppVpnHost({
+    const createHost = typeof cfg.appVpn?.createHost === 'function' ? cfg.appVpn.createHost : createAppVpnHost;
+    appVpnHost = createHost({
       root: cfg.root,
       keyFile,
       consolePort,
@@ -2871,6 +2884,8 @@ function createConsoleVpnController(configRef) {
 
   function getStatus() {
     const cfg = configRef.current;
+    const policy = resolveRelayPolicy();
+    const effectiveRelayOrigin = initialized ? (relayOrigin || null) : (policy.fixedOrigin || null);
     const available = Boolean(cfg?.root || cfg?.appVpn?.keyFile);
     const hostStatus = appVpnHost?.getStatus?.() || null;
     const wifiStatus = wifiPairManager?.getStatus?.() || {
@@ -2888,7 +2903,8 @@ function createConsoleVpnController(configRef) {
       peerId: hostStatus?.peerId || null,
       consoleId: hostStatus?.consoleId || null,
       hostPubKeyFp: hostStatus?.hostPubKeyFp || null,
-      relayOrigin: relayOrigin || null,
+      relayOrigin: effectiveRelayOrigin,
+      relayFixed: Boolean(policy.fixedOrigin),
       relayConnected: Boolean(hostStatus?.relayConnected),
       lanOrigin: hostStatus?.lanOrigin || null,
       bindScheme: 'autoloop://bind',
@@ -2906,18 +2922,39 @@ function createConsoleVpnController(configRef) {
       }
     },
     async setEnabled({ enabled: nextEnabled, relayOrigin: nextRelay } = {}) {
-      if (nextRelay !== undefined) {
-        relayOrigin = normalizeVpnRelayOrigin(nextRelay);
+      const policy = resolveRelayPolicy();
+      if (!initialized) {
+        initialized = true;
+        relayOrigin = policy.fixedOrigin;
       }
+      let resolvedRelay;
+      try {
+        resolvedRelay = resolveFixedVpnRelayOrigin(nextRelay, {
+          fixedOrigin: policy.fixedOrigin,
+          allowLoopbackOverride: policy.allowLoopbackOverride,
+          fallbackOrigin: relayOrigin,
+        });
+      } catch (err) {
+        throw new RequestError(400, err.message);
+      }
+      const prevEnabled = enabled;
+      const prevRelay = relayOrigin;
+      relayOrigin = resolvedRelay;
       enabled = Boolean(nextEnabled);
-      if (enabled) {
-        await startHostIfReady();
-      } else {
-        if (wifiPairManager) await wifiPairManager.closeWindow();
-        if (appVpnHost) {
-          await appVpnHost.stop();
-          appVpnHost = null;
+      try {
+        if (enabled) {
+          await startHostIfReady();
+        } else {
+          if (wifiPairManager) await wifiPairManager.closeWindow();
+          if (appVpnHost) {
+            await appVpnHost.stop();
+            appVpnHost = null;
+          }
         }
+      } catch (err) {
+        enabled = prevEnabled;
+        relayOrigin = prevRelay;
+        throw err;
       }
       persistSettings();
       return getStatus();
