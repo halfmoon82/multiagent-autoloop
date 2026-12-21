@@ -674,3 +674,217 @@ test('audit-opt-5: web archived views render transcriptCount from summaries and 
   assert.match(textOf(failedCard), /转录 14 条/);
   assert.match(textOf(failedCard), /该存档文件已损坏/);
 });
+
+test('Web 与移动端/Mac 并发创建同一设计会话时仅单次派生，重复请求返回 409 conflict 不重复创建', async () => {
+  const { createDeviceStore } = await import('../src/device-auth.mjs');
+  const { fakeAcp } = await import('./fake-acp.mjs');
+  const root = mkdtempSync(path.join(tmpdir(), 'api-concurrent-design-'));
+  const repo = path.join(root, 'demo-design-repo');
+  mkdirSync(path.join(repo, '.git'), { recursive: true });
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [], elsewhere: [] }));
+
+  const launchGate = Promise.withResolvers();
+  let spawnCount = 0;
+  const manager = new SchedulingSessionManager({
+    hubScheduling: false,
+    cwd: root,
+    adapterPath: '/fixed/codex-acp.js',
+    archiveRoot: root,
+    sessionLaunch: async () => {
+      await launchGate.promise;
+      return { use: 'acp', platform: 'antigravity', label: 'Antigravity', command: ['/fixed/agy', 'acp'] };
+    },
+    spawnFn: () => {
+      spawnCount += 1;
+      return fakeAcp().child;
+    },
+  });
+  const origStart = manager.start.bind(manager);
+  let startEntered = 0;
+  manager.start = (...args) => {
+    startEntered += 1;
+    if (startEntered >= 2) queueMicrotask(() => launchGate.resolve());
+    return origStart(...args);
+  };
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const bound = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'Mac', platform: 'macOS' });
+  const server = createConsoleServer({ ...config, root, rulesFile, projectRoots: [root], deviceAuth }, manager);
+  const url = await listen(server);
+  try {
+    const payload = JSON.stringify({ kind: 'design', project: repo, prompt: '跨端并发防重验证' });
+    const webReq = fetch(`${url}/api/scheduling-sessions`, {
+      method: 'POST',
+      headers: { ...writeHeaders, origin: url },
+      body: payload,
+    });
+    const mobileReq = fetch(`${url}/api/mobile/sessions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-console-request': '1',
+        'x-device-token': bound.deviceToken,
+        'x-forwarded-proto': 'https',
+        'x-app-vpn-forward': '1',
+      },
+      body: payload,
+    });
+    const [webRes, mobileRes] = await Promise.all([webReq, mobileReq]);
+    assert.deepEqual([webRes.status, mobileRes.status].sort((a, b) => a - b), [201, 409]);
+    const winnerRes = webRes.status === 201 ? webRes : mobileRes;
+    const loserRes = webRes.status === 201 ? mobileRes : webRes;
+    const [winnerBody, loserBody] = await Promise.all([winnerRes.json(), loserRes.json()]);
+    assert.match(loserBody.error || '', /已有进行中的设计会话/);
+    assert.ok((loserBody.error || '').includes(winnerBody.id.slice(0, 8)), '409 冲突响应必须指明已创建的会话标识');
+    if (loserRes === webRes) assert.equal(loserBody.conflict?.sessionId, winnerBody.id);
+    assert.equal(spawnCount, 1, '不得重复派生第二个 ACP 进程');
+    assert.equal(manager.list().length, 1);
+  } finally {
+    launchGate.resolve();
+    await close(server);
+    manager.dispose();
+  }
+});
+
+test('服务等价认证环境下网页、Android、鸿蒙创建普通与设计会话：注入白名单凭据、核验模式护栏且拒绝重复创建', async () => {
+  const { createDeviceStore } = await import('../src/device-auth.mjs');
+  const { fakeAcp } = await import('./fake-acp.mjs');
+  const root = mkdtempSync(path.join(tmpdir(), 'api-multi-client-auth-'));
+  const userHome = path.join(root, 'service-user-home');
+  mkdirSync(path.join(userHome, '.gemini', 'antigravity-cli'), { recursive: true });
+  writeFileSync(path.join(userHome, '.gemini', 'antigravity-cli', '.env'), [
+    'GEMINI_API_KEY="svc-gemini-key"',
+    'AGY_LLM_GATEWAY_URL="https://gw-svc.example"',
+    'AGY_LLM_GATEWAY_API_KEY="svc-gw-key"',
+    'LOVBROWSER_ANTIGRAVITY_FULL_PERMISSIONS="1"',
+    'EXTRA_SECRET_TOKEN="must-not-leak"',
+  ].join('\n'), { mode: 0o600 });
+
+  const envKeys = [
+    'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'AGY_LLM_GATEWAY_URL', 'AGY_LLM_GATEWAY_API_KEY',
+    'LOVBROWSER_ANTIGRAVITY_FULL_PERMISSIONS', 'ANTIGRAVITY_AGENT', 'EXTRA_SECRET_TOKEN',
+  ];
+  const savedEnv = Object.fromEntries(envKeys.map(k => [k, process.env[k]]));
+  for (const k of envKeys) delete process.env[k];
+  process.env.LOVBROWSER_ANTIGRAVITY_FULL_PERMISSIONS = '1';
+  process.env.ANTIGRAVITY_AGENT = '1';
+
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [], elsewhere: [] }));
+  const projectsRoot = path.join(root, 'projects');
+  const makeRepo = name => {
+    const dir = path.join(projectsRoot, name);
+    mkdirSync(path.join(dir, '.git'), { recursive: true });
+    return dir;
+  };
+  const repos = {
+    web: makeRepo('web-repo'),
+    android: makeRepo('android-repo'),
+    harmony: makeRepo('harmony-repo'),
+  };
+
+  const spawns = [];
+  const manager = new SchedulingSessionManager({
+    hubScheduling: false,
+    cwd: root,
+    adapterPath: '/fixed/codex-acp.js',
+    archiveRoot: root,
+    userHome,
+    sessionLaunch: async () => ({
+      use: 'acp',
+      platform: 'antigravity',
+      label: 'Antigravity',
+      command: ['/fixed/agy', 'acp'],
+    }),
+    spawnFn: (_cmd, _args, opts) => {
+      if (!opts.env?.GEMINI_API_KEY || !opts.env?.AGY_LLM_GATEWAY_API_KEY) {
+        const failing = fakeAcp({ promptError: 'Authentication required' });
+        spawns.push({ env: { ...opts.env }, requests: failing.requests });
+        return failing.child;
+      }
+      const fake = fakeAcp({ sessionId: `agy-${spawns.length + 1}` });
+      spawns.push({ env: { ...opts.env }, requests: fake.requests });
+      return fake.child;
+    },
+  });
+
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const androidBound = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'Pixel', platform: 'Android' });
+  const harmonyBound = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'Pura X Max', platform: 'HarmonyOS' });
+  const server = createConsoleServer({ ...config, root, rulesFile, projectRoots: [projectsRoot], deviceAuth }, manager);
+  const url = await listen(server);
+
+  const postSession = (clientKey, body) => {
+    if (clientKey === 'web') {
+      return fetch(`${url}/api/scheduling-sessions`, {
+        method: 'POST',
+        headers: { ...writeHeaders, origin: url },
+        body: JSON.stringify(body),
+      });
+    }
+    const token = clientKey === 'android' ? androidBound.deviceToken : harmonyBound.deviceToken;
+    return fetch(`${url}/api/mobile/sessions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-console-request': '1',
+        'x-device-token': token,
+        'x-forwarded-proto': 'https',
+        'x-app-vpn-forward': '1',
+      },
+      body: JSON.stringify(body),
+    });
+  };
+
+  try {
+    for (const clientKey of ['web', 'android', 'harmony']) {
+      for (const [kind, expectedMode] of [['normal', 'default'], ['design', 'plan']]) {
+        const beforeSpawns = spawns.length;
+        const res = await postSession(clientKey, {
+          kind,
+          project: repos[clientKey],
+          prompt: `${clientKey}-${kind} 会话创建验证`,
+        });
+        assert.equal(res.status, 201, `${clientKey} 创建 ${kind} 会话应返回 201`);
+        const created = await res.json();
+        assert.equal(created.kind, kind);
+        if (kind === 'design') assert.equal(created.planApproved, false);
+        assert.equal(spawns.length, beforeSpawns + 1);
+
+        const lastSpawn = spawns[spawns.length - 1];
+        assert.equal(lastSpawn.env.GEMINI_API_KEY, 'svc-gemini-key');
+        assert.equal(lastSpawn.env.AGY_LLM_GATEWAY_API_KEY, 'svc-gw-key');
+        assert.equal(lastSpawn.env.LOVBROWSER_ANTIGRAVITY_FULL_PERMISSIONS, undefined);
+        assert.equal(lastSpawn.env.ANTIGRAVITY_AGENT, undefined);
+        assert.equal(lastSpawn.env.EXTRA_SECRET_TOKEN, undefined);
+
+        const steps = lastSpawn.requests.map(r => r.method === 'session/set_config_option' ? `config:${r.params.configId}=${r.params.value}` : r.method);
+        const modeIdx = steps.indexOf(`config:mode=${expectedMode}`);
+        const promptIdx = steps.indexOf('session/prompt');
+        assert.ok(modeIdx > 0 && (promptIdx === -1 || modeIdx < promptIdx), `${clientKey} ${kind} 首轮提示前必须核实 mode=${expectedMode}: ${steps.join(' -> ')}`);
+
+        // 同端同项目同类型重复点击/重试：必须 409 返回既有会话 conflict，不得重复派生进程
+        const dupRes = await postSession(clientKey, {
+          kind,
+          project: repos[clientKey],
+          prompt: `${clientKey}-${kind} 重复创建`,
+        });
+        assert.equal(dupRes.status, 409, `${clientKey} 重复创建 ${kind} 必须返回 409`);
+        const dupBody = await dupRes.json();
+        assert.match(dupBody.error || '', /已有进行中/);
+        assert.ok((dupBody.error || '').includes(created.id.slice(0, 8)));
+        if (clientKey === 'web') assert.equal(dupBody.conflict?.sessionId, created.id);
+        assert.equal(spawns.length, beforeSpawns + 1, `${clientKey} 重复创建 ${kind} 不得新增 ACP 进程`);
+      }
+    }
+    assert.equal(spawns.length, 6);
+    assert.equal(manager.list().length, 6);
+  } finally {
+    await close(server);
+    manager.dispose();
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});

@@ -1672,3 +1672,199 @@ test('design approvePlan: 投递失败时不回滚放行，返回 notifyError �
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('Antigravity 设计会话在精简服务环境中加载白名单 Gemini 认证变量、剥离全权限与父会话变量并严格保持 Plan Mode 护栏', async t => {
+  const userHome = mkdtempSync(path.join(tmpdir(), 'agy-service-home-'));
+  const archiveRoot = mkdtempSync(path.join(tmpdir(), 'agy-service-archive-'));
+  mkdirSync(path.join(userHome, '.gemini', 'antigravity-cli'), { recursive: true });
+  writeFileSync(path.join(userHome, '.gemini', 'antigravity-cli', '.env'), [
+    'GEMINI_API_KEY="fixture-gemini-key"',
+    'GOOGLE_GEMINI_BASE_URL="https://gemini-fixture.example"',
+    'AGY_LLM_GATEWAY_URL="https://gw-fixture.example"',
+    'AGY_LLM_GATEWAY_API_KEY="fixture-gw-key"',
+    'AGY_LLM_GATEWAY_WIRE_PROTOCOL="openai"',
+    'LOVBROWSER_ANTIGRAVITY_FULL_PERMISSIONS="1"',
+    'LOVBROWSER_ANTIGRAVITY_CLI_MODEL="override-model"',
+    'LOVBROWSER_API_TOKEN="should-not-leak"',
+  ].join('\n'), { mode: 0o600 });
+
+  const touchedKeys = [
+    'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GEMINI_BASE_URL',
+    'AGY_LLM_GATEWAY_URL', 'AGY_LLM_GATEWAY_API_KEY', 'AGY_LLM_GATEWAY_WIRE_PROTOCOL',
+    'LOVBROWSER_ANTIGRAVITY_FULL_PERMISSIONS', 'LOVBROWSER_ANTIGRAVITY_CLI_MODEL',
+    'LOVBROWSER_API_TOKEN', 'ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_AGENT',
+  ];
+  const savedEnv = Object.fromEntries(touchedKeys.map(k => [k, process.env[k]]));
+  for (const k of touchedKeys) delete process.env[k];
+  process.env.LOVBROWSER_ANTIGRAVITY_FULL_PERMISSIONS = '1';
+  process.env.ANTIGRAVITY_CONVERSATION_ID = 'parent-conv-id';
+  process.env.ANTIGRAVITY_AGENT = '1';
+
+  let spawnedEnv = null;
+  let rejectPlanMode = false;
+  const makeAgyFake = () => {
+    const requests = [];
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let buffer = '';
+    const child = {
+      stdin, stdout, stderr, pid: 5151,
+      kill() { stdout.end(); },
+    };
+    const respond = (req, result) => stdout.write(jsonLine({ jsonrpc: '2.0', id: req.id, result }));
+    stdin.on('data', chunk => {
+      buffer += chunk.toString();
+      let nl;
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        const req = JSON.parse(line);
+        requests.push(req);
+        if (req.method === 'initialize') {
+          respond(req, { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'antigravity-acp', title: 'Antigravity ACP Server' } });
+        } else if (req.method === 'session/new') {
+          if (!spawnedEnv?.GEMINI_API_KEY || !spawnedEnv?.AGY_LLM_GATEWAY_API_KEY) {
+            stdout.write(jsonLine({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: 'Authentication required' } }));
+          } else {
+            respond(req, {
+              sessionId: 'agy-design-1',
+              configOptions: [
+                { id: 'model', currentValue: 'gemini-4-carbon', options: [{ value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' }] },
+                { id: 'thought_level', currentValue: 'medium', options: [{ value: 'medium', name: 'Medium' }] },
+                { id: 'mode', currentValue: 'default', options: [{ value: 'default', name: 'Default' }, { value: 'plan', name: 'Plan' }] },
+              ],
+            });
+          }
+        } else if (req.method === 'session/set_mode') {
+          respond(req, {});
+        } else if (req.method === 'session/set_config_option') {
+          const appliedValue = rejectPlanMode && req.params.configId === 'mode' ? 'default' : req.params.value;
+          respond(req, { configOptions: [{ id: req.params.configId, currentValue: appliedValue }] });
+        } else if (req.method === 'session/prompt') {
+          stdout.write(jsonLine({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'agy-design-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '规划就绪' } } } }));
+          respond(req, { stopReason: 'end_turn' });
+        } else if (req.method === 'session/close' || req.method === 'session/cancel') {
+          respond(req, {});
+        }
+      }
+    });
+    return { child, requests };
+  };
+
+  let lastFake = null;
+  const manager = new SchedulingSessionManager({
+    hubScheduling: false,
+    cwd: '/workspace/control-plane',
+    adapterPath: '/fixed/codex-acp.js',
+    archiveRoot,
+    userHome,
+    sessionLaunch: async () => ({
+      use: 'acp',
+      platform: 'antigravity',
+      label: 'Antigravity',
+      model: 'gemini-4-carbon-medium',
+      command: ['/fixed/agy', 'acp'],
+    }),
+    spawnFn: (_cmd, _args, opts) => {
+      spawnedEnv = { ...opts.env };
+      lastFake = makeAgyFake();
+      return lastFake.child;
+    },
+  });
+
+  t.after(() => {
+    manager.dispose();
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(userHome, { recursive: true, force: true });
+    rmSync(archiveRoot, { recursive: true, force: true });
+  });
+
+  const started = await manager.start({
+    kind: 'design',
+    project: fixtureProject('owner/agy-service-auth'),
+    prompt: '只读规划验证',
+  });
+  await waitFor(() => manager.list()[0]?.status === 'idle');
+  assert.equal(started.planApproved, false);
+  assert.equal(spawnedEnv.GEMINI_API_KEY, 'fixture-gemini-key');
+  assert.equal(spawnedEnv.GOOGLE_GEMINI_BASE_URL, 'https://gemini-fixture.example');
+  assert.equal(spawnedEnv.AGY_LLM_GATEWAY_URL, 'https://gw-fixture.example');
+  assert.equal(spawnedEnv.AGY_LLM_GATEWAY_API_KEY, 'fixture-gw-key');
+  assert.equal(spawnedEnv.AGY_LLM_GATEWAY_WIRE_PROTOCOL, 'openai');
+  assert.equal(spawnedEnv.LOVBROWSER_ANTIGRAVITY_FULL_PERMISSIONS, undefined, '禁止将全权限环境变量传入子会话');
+  assert.equal(spawnedEnv.LOVBROWSER_ANTIGRAVITY_CLI_MODEL, undefined, '禁止外部默认模型环境变量干扰 ACP 选型');
+  assert.equal(spawnedEnv.LOVBROWSER_API_TOKEN, undefined, '非白名单变量不得注入');
+  assert.equal(spawnedEnv.ANTIGRAVITY_CONVERSATION_ID, undefined, '父会话标识必须剥离');
+  assert.equal(spawnedEnv.ANTIGRAVITY_AGENT, undefined, '父代理标记必须剥离');
+
+  const methodsCalled = lastFake.requests.map(r => r.method === 'session/set_config_option' ? `${r.method}:${r.params.configId}=${r.params.value}` : r.method);
+  const planIdx = methodsCalled.indexOf('session/set_config_option:mode=plan');
+  const promptIdx = methodsCalled.indexOf('session/prompt');
+  assert.ok(planIdx > 0 && planIdx < promptIdx, `发送首轮提示词前必须先切换并核实 mode=plan: ${methodsCalled.join(' -> ')}`);
+
+  await manager.close(started.id);
+
+  // Plan Mode 护栏失守时必须 fail-closed 关闭且绝不发首轮提示词
+  rejectPlanMode = true;
+  await assert.rejects(
+    () => manager.start({ kind: 'design', project: fixtureProject('owner/agy-plan-guard'), prompt: '不应发出' }),
+    /只读 \+ Plan Mode/,
+  );
+  assert.equal(lastFake.requests.filter(r => r.method === 'session/prompt').length, 0, 'Plan Mode 未核实时严禁发送提示词');
+});
+
+test('并发开启同项目同类型 ACP 会话（含异步许可桥窗口）：仅单次派生，并发重复请求返回 409 conflict 不得重复创建', async t => {
+  const gate = Promise.withResolvers();
+  const codexHomeDir = mkdtempSync(path.join(tmpdir(), 'concurrent-guard-home-'));
+  let spawnCount = 0;
+  const manager = new SchedulingSessionManager({
+    hubScheduling: false,
+    cwd: '/workspace/control-plane',
+    adapterPath: '/fixed/codex-acp.js',
+    codexHomeDir,
+    sessionLaunch: async () => {
+      await gate.promise;
+      return {
+        use: 'acp',
+        platform: 'antigravity',
+        label: 'Antigravity',
+        command: ['/fixed/agy', 'acp'],
+        fullAccess: { supported: true, enabled: true, guardedNative: true, configId: 'mode', modeId: 'default' },
+      };
+    },
+    spawnFn: () => {
+      spawnCount += 1;
+      return fakeAdapter().process;
+    },
+  });
+  t.after(() => {
+    gate.resolve();
+    manager.dispose();
+    rmSync(codexHomeDir, { recursive: true, force: true });
+  });
+
+  const projectA = fixtureProject('owner/concurrent-dedup-a');
+  const p1 = manager.start({ kind: 'design', project: projectA, prompt: '同一设计请求' });
+  const p2 = manager.start({ kind: 'design', project: projectA, prompt: '同一设计请求' });
+  const p3 = manager.start({ kind: 'design', project: projectA, prompt: '不同提示词并发冲突' });
+
+  gate.resolve();
+  const outcomes = await Promise.allSettled([p1, p2, p3]);
+  const fulfilled = outcomes.filter(item => item.status === 'fulfilled');
+  const rejected = outcomes.filter(item => item.status === 'rejected');
+  assert.equal(fulfilled.length, 1, '同项目同类型并发请求只能成功创建 1 个会话');
+  assert.equal(rejected.length, 2, '其余并发请求必须返回 409 冲突');
+  const created = fulfilled[0].value;
+  for (const item of rejected) {
+    assert.ok(item.reason instanceof SchedulingSessionError);
+    assert.equal(item.reason.status, 409);
+    assert.equal(item.reason.conflict?.sessionId, created.id);
+  }
+  assert.equal(spawnCount, 1, '任何情况下都只能派生 1 个 ACP 子进程');
+  assert.equal(manager.list().length, 1);
+});

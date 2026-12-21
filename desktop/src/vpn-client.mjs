@@ -6,6 +6,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import dgram from 'node:dgram';
+import net from 'node:net';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -241,6 +242,7 @@ function openDeviceMuxTunnel(relayOrigin, peerId, headers, { onRevoke, onDisconn
             let respHeaders = {};
             const chunks = [];
             let done = false;
+            let dispatched = false;
 
             const finishErr = (code, errStatus = null) => {
               if (done) return;
@@ -262,6 +264,7 @@ function openDeviceMuxTunnel(relayOrigin, peerId, headers, { onRevoke, onDisconn
               }
               const e = new Error(`MUX_${code}`);
               e.code = code;
+              e.requestDispatched = dispatched;
               rejStream(e);
             };
 
@@ -296,6 +299,7 @@ function openDeviceMuxTunnel(relayOrigin, peerId, headers, { onRevoke, onDisconn
               onReset: finishErr,
             });
 
+            dispatched = true;
             sendRaw(0x02, encodeMuxPacket(
               MUX_FRAME.STREAM_OPEN,
               streamId,
@@ -367,13 +371,60 @@ function normalizeHeadersObject(headers) {
   return out;
 }
 
+const DEFAULT_FETCH = (...args) => globalThis.fetch(...args);
+const TRANSPORT_OFFLINE_CODES = new Set([
+  'HOST_OFFLINE', 'SOCKET_CLOSE', 'SOCKET_END', 'SOCKET_ERROR', 'REMOTE_CLOSE', 'BUFFER_OVERFLOW',
+]);
+const PRE_CONNECT_ERROR_CODES = new Set([
+  'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'ENOTFOUND', 'EAI_AGAIN', 'EADDRNOTAVAIL',
+]);
+
+async function isTransportOffline502(res) {
+  if (!res || res.status !== 502) return false;
+  const type = res.headers?.get?.('content-type') || '';
+  if (!/^application\/json(?:;|$)/i.test(type)) return true;
+  const payload = await res.clone().json().catch(() => null);
+  if (!payload || typeof payload !== 'object') return true;
+  return TRANSPORT_OFFLINE_CODES.has(payload.code);
+}
+
+function isPreConnectError(err) {
+  const code = err?.cause?.code || err?.code || '';
+  return PRE_CONNECT_ERROR_CODES.has(code);
+}
+
+function probeDirectTcpReachable(origin, timeoutMs, signal = null) {
+  if (signal?.aborted) return Promise.resolve(false);
+  let parsed;
+  try { parsed = new URL(origin); } catch { return Promise.resolve(false); }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  const port = Number(parsed.port) || (parsed.protocol === 'https:' ? 443 : 80);
+  return new Promise(resolve => {
+    let settled = false;
+    const sock = net.connect({ host, port });
+    const finish = ok => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      try { sock.destroy(); } catch { /* ignore */ }
+      resolve(ok);
+    };
+    const onAbort = () => finish(false);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    sock.setTimeout(Math.max(50, Number(timeoutMs) || 1500), () => finish(false));
+    sock.once('connect', () => finish(true));
+    sock.once('error', () => finish(false));
+  });
+}
+
 export function createVpnClientBridge({
   dir = null,
-  fetchImpl = (...args) => globalThis.fetch(...args),
+  fetchImpl = DEFAULT_FETCH,
   directTimeoutMs = 1500,
   onRouteChange = null,
   onRevoked = null,
 } = {}) {
+  const usesDefaultFetch = fetchImpl === DEFAULT_FETCH;
   const deviceInstallId = ensureDeviceInstallId(dir);
   const peers = new Map(); // consoleId -> peerMeta & active tunnel
   const directBlockedTest = new Set();
@@ -553,22 +604,35 @@ export function createVpnClientBridge({
     }
 
     const method = String(init.method || 'GET').toUpperCase();
+    const isReadOnly = method === 'GET' || method === 'HEAD';
     const inHeaders = normalizeHeadersObject(init.headers);
     const token = inHeaders['x-device-token'] || entry.deviceToken || '';
     if (token) entry.deviceToken = token;
-    const bodyBuf = method === 'GET' || method === 'HEAD' ? null : await readBodyBuffer(init.body);
+    const bodyBuf = isReadOnly ? null : await readBodyBuffer(init.body);
 
-    // 1) 同网点对点直连优先
+    // 1) 同网点对点直连优先（非幂等写请求先以 TCP 预检确认直连端口可达，发出后不再因短超时中断或跨通道二次重发）
     if (!directBlockedTest.has(consoleId)) {
       if (!entry.lanOrigin && entry.vpnRoute) {
         await refreshRendezvous(entry);
       }
       const candidates = [...new Set([entry.lanOrigin, ...(entry.directEndpoints || [])].filter(Boolean))];
       for (const directOrigin of candidates) {
+        if (init.signal?.aborted) {
+          throw init.signal.reason || new DOMException('Aborted', 'AbortError');
+        }
+        if (!isReadOnly && usesDefaultFetch) {
+          const reachable = await probeDirectTcpReachable(directOrigin, directTimeoutMs, init.signal);
+          if (!reachable) {
+            if (init.signal?.aborted) {
+              throw init.signal.reason || new DOMException('Aborted', 'AbortError');
+            }
+            continue;
+          }
+        }
         try {
-          const directSignal = init.signal
-            ? AbortSignal.any([init.signal, AbortSignal.timeout(directTimeoutMs)])
-            : AbortSignal.timeout(directTimeoutMs);
+          const directSignal = isReadOnly
+            ? (init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(directTimeoutMs)]) : AbortSignal.timeout(directTimeoutMs))
+            : (init.signal || AbortSignal.timeout(30000));
           const directRes = await fetchImpl(`${directOrigin.replace(/\/$/, '')}${safePath}`, {
             method,
             headers: {
@@ -584,14 +648,25 @@ export function createVpnClientBridge({
             if (directRes.status === 401 || cloneJson?.code === 'DEVICE_REVOKED') {
               markPeerRevoked(consoleId);
             }
-          } else if (directRes.status === 502) {
+          } else if (directRes.status === 502 && await isTransportOffline502(directRes)) {
             setRouteState(consoleId, 'offline');
-            continue;
+            if (isReadOnly) continue;
+            return directRes;
           }
           setRouteState(consoleId, 'p2p');
           return directRes;
-        } catch {
-          // 直连不可达（跨网/切 5G/防火墙拦截），立即无缝回退官方兜底中转
+        } catch (directErr) {
+          if (init.signal?.aborted) throw directErr;
+          if (!isReadOnly && !isPreConnectError(directErr)) {
+            return new Response(JSON.stringify({
+              error: '请求已向局域网控制台发出但连接中断，为避免重复创建或重复执行未自动重发，请刷新确认结果',
+              code: 'REQUEST_OUTCOME_UNCERTAIN',
+            }), {
+              status: 502,
+              headers: { 'content-type': 'application/json; charset=utf-8' },
+            });
+          }
+          // 直连在建连前不可达（跨网/切 5G/防火墙拦截），立即无缝回退官方兜底中转
         }
       }
     }
@@ -620,7 +695,7 @@ export function createVpnClientBridge({
           signal: init.signal || null,
         });
         if (muxRes.status === 502) {
-          setRouteState(consoleId, 'offline');
+          setRouteState(consoleId, await isTransportOffline502(muxRes) ? 'offline' : 'relay');
           return muxRes;
         }
         if (muxRes.status === 401 || muxRes.status === 403) {
@@ -634,10 +709,20 @@ export function createVpnClientBridge({
         return muxRes;
       }
     } catch (err) {
+      if (init.signal?.aborted) throw err;
       if (err?.status === 403 || err?.status === 401) {
         markPeerRevoked(consoleId);
         return new Response(JSON.stringify({ error: '设备授权已失效或已被解除授权', code: 'DEVICE_REVOKED' }), {
           status: err.status,
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+        });
+      }
+      if (!isReadOnly && err?.requestDispatched) {
+        return new Response(JSON.stringify({
+          error: '请求已通过官方中转发出但连接中断，为避免重复创建或重复执行未自动重发，请刷新确认结果',
+          code: 'REQUEST_OUTCOME_UNCERTAIN',
+        }), {
+          status: 502,
           headers: { 'content-type': 'application/json; charset=utf-8' },
         });
       }
@@ -650,10 +735,10 @@ export function createVpnClientBridge({
         method,
         headers: buildRelayAuthHeaders(entry, inHeaders),
         ...(bodyBuf ? { body: bodyBuf } : {}),
-        signal: init.signal || AbortSignal.timeout(15000),
+        signal: init.signal || AbortSignal.timeout(isReadOnly ? 15000 : 30000),
       });
       if (relayRes.status === 502) {
-        setRouteState(consoleId, 'offline');
+        setRouteState(consoleId, await isTransportOffline502(relayRes) ? 'offline' : 'relay');
         return relayRes;
       }
       if (relayRes.status === 401 || relayRes.status === 403) {
@@ -665,7 +750,8 @@ export function createVpnClientBridge({
       }
       setRouteState(consoleId, 'relay');
       return relayRes;
-    } catch {
+    } catch (relayErr) {
+      if (init.signal?.aborted) throw relayErr;
       setRouteState(consoleId, 'offline');
       return new Response(JSON.stringify({ error: '无法连接官方中转与目标控制台', code: 'HOST_OFFLINE' }), {
         status: 502,

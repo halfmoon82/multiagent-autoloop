@@ -206,3 +206,25 @@ test('defaultUserCodexHome prefers CODEX_HOME_USER, then CODEX_HOME, then ~/.cod
   assert.equal(defaultUserCodexHome({ CODEX_HOME: '/b' }), '/b');
   assert.match(defaultUserCodexHome({}), /\.codex$/);
 });
+
+test('服务环境 CODEX_HOME 误指控制台专用目录时自动回退真实 ~/.codex 且不破坏 auth.json 软链', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'service-codex-home-'));
+  const realHome = path.join(root, 'user-home');
+  const realCodex = path.join(realHome, '.codex');
+  mkdirSync(realCodex, { recursive: true });
+  writeFileSync(path.join(realCodex, 'config.toml'), 'model = "gpt-5"\ncli_auth_credentials_store = "keychain"\n');
+  writeFileSync(path.join(realCodex, 'auth.json'), '{"token":"real-user-auth"}');
+
+  const dedicated = path.join(root, 'console-codex-home');
+  prepareSessionCodexHome({ targetDir: dedicated, userCodexHome: realCodex });
+  assert.equal(readFileSync(path.join(dedicated, 'auth.json'), 'utf8'), '{"token":"real-user-auth"}');
+  assert.match(readFileSync(path.join(dedicated, 'config.toml'), 'utf8'), /^cli_auth_credentials_store = "keychain"$/m);
+
+  // 服务进程若继承了 dedicated 作为 CODEX_HOME，不得把它当成用户源目录
+  assert.equal(defaultUserCodexHome({ CODEX_HOME: dedicated, HOME: realHome }, { excludeDir: dedicated }), realCodex);
+  assert.equal(defaultUserCodexHome({ CODEX_HOME: dedicated, HOME: realHome }), realCodex);
+
+  // 即使直接误传 userCodexHome === targetDir，也不得生成自指 ELOOP 软链覆盖已有 auth.json
+  prepareSessionCodexHome({ targetDir: dedicated, userCodexHome: dedicated });
+  assert.equal(readFileSync(path.join(dedicated, 'auth.json'), 'utf8'), '{"token":"real-user-auth"}');
+});
