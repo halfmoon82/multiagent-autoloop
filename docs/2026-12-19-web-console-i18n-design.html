@@ -1,0 +1,1399 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>可交互设计稿：NoMoTo 网页控制台中英双语（顶栏语言切换器 · 全视图英文示意 · 窄屏表现）</title>
+<style>
+  :root {
+    --bg: #f4f6f8;
+    --surface: #ffffff;
+    --ink: #172521;
+    --muted: #68756f;
+    --line: #dde4e0;
+    --accent: #157a65;
+    --accent-dark: #0c5c4b;
+    --accent-soft: #e4f3ee;
+    --warning: #a55b12;
+    --warning-soft: #fff3df;
+    --danger: #b44141;
+    --danger-soft: #fbeaea;
+    --blue-soft: #eaf2f9;
+    --blue-ink: #1d4f7a;
+    --shadow: 0 8px 24px rgba(22, 42, 34, 0.05);
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    padding: 20px 16px 64px;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+    font-size: 14px;
+    line-height: 1.55;
+    color: var(--ink);
+    background: #e9efec;
+  }
+  .doc-shell { max-width: 1320px; margin: 0 auto; }
+
+  /* 顶部设计评审说明卡（非控制台本体，供主人检视切换与视口） */
+  .review-banner {
+    background: var(--surface);
+    border: 1px solid #c7dad2;
+    border-radius: 14px;
+    padding: 16px 20px;
+    margin-bottom: 16px;
+    box-shadow: var(--shadow);
+  }
+  .review-eyebrow {
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin: 0 0 4px;
+  }
+  .review-banner h1 { font-size: 19px; margin: 0 0 6px; }
+  .review-banner p { margin: 0; color: var(--muted); font-size: 13px; }
+  .review-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px dashed var(--line);
+  }
+  .ctrl-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--bg);
+    padding: 4px 8px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .ctrl-label { color: var(--muted); margin-right: 2px; }
+  .ctrl-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink);
+    padding: 5px 10px;
+    border-radius: 7px;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .ctrl-btn:hover { background: #fff; border-color: var(--line); }
+  .ctrl-btn.active { background: var(--accent); color: #fff; }
+  .boot-toast {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    border: 1px solid #bfe0d4;
+    color: var(--accent-dark);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  /* 模拟视口外框 */
+  .viewport-stage {
+    margin: 0 auto 24px;
+    background: var(--bg);
+    border: 2px solid #bfd1c9;
+    border-radius: 16px;
+    overflow: hidden;
+    box-shadow: 0 14px 36px rgba(17, 38, 31, 0.09);
+    transition: max-width 0.2s ease;
+    max-width: 1280px;
+  }
+  .viewport-stage[data-vp="768"] { max-width: 768px; }
+  .viewport-stage[data-vp="390"] { max-width: 390px; }
+
+  .browser-chrome {
+    background: #dfe7e3;
+    border-bottom: 1px solid #c8d5cf;
+    padding: 7px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 11.5px;
+    color: #4c5d56;
+  }
+  .chrome-dots { display: inline-flex; gap: 6px; }
+  .chrome-dots i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; background: #b7c5be; }
+  .chrome-dots i:nth-child(1) { background: #e27b72; }
+  .chrome-dots i:nth-child(2) { background: #e5b567; }
+  .chrome-dots i:nth-child(3) { background: #5fb483; }
+  .chrome-url {
+    background: #f5f8f6;
+    border: 1px solid #cbd7d1;
+    border-radius: 6px;
+    padding: 2px 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* ==================== NoMoTo 真实控制台样式复刻 + 新增 .lang-switch ==================== */
+  .topbar {
+    min-height: 68px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 22px;
+    gap: 14px;
+  }
+  .brand {
+    color: var(--ink);
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 17px;
+    flex: none;
+  }
+  .brand-mark {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: var(--accent);
+    color: #fff;
+    display: inline-grid;
+    place-items: center;
+    font-weight: 800;
+    font-size: 16px;
+    flex: none;
+  }
+  .brand-credit {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-right: auto;
+    margin-left: 4px;
+  }
+  .brand-powered {
+    font-size: 11px;
+    color: var(--muted);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .brand-star {
+    display: inline-grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 13px;
+  }
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .project-filter {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .project-filter select, .form-select, .form-input {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 7px 10px;
+    font: inherit;
+    font-size: 13px;
+    color: var(--ink);
+    background: var(--surface);
+  }
+  .project-create-entry {
+    width: 32px;
+    height: 32px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--accent);
+    font-size: 16px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-grid;
+    place-items: center;
+    padding: 0;
+    flex: none;
+  }
+  .button {
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 8px 13px;
+    font: inherit;
+    font-weight: 600;
+    font-size: 13px;
+    min-height: 36px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .button.primary { background: var(--accent); color: #fff; }
+  .button.primary:hover { background: var(--accent-dark); }
+  .button.secondary { background: var(--surface); border-color: var(--line); color: var(--ink); }
+  .button.secondary:hover { background: #f8fbf9; border-color: #bfd2c9; }
+  .button.green { background: #12805c; border-color: #0e6a4c; color: #fff; }
+  .button.sm { min-height: 30px; padding: 5px 10px; font-size: 12px; }
+  .project-manage-entry { padding: 6px 10px; min-height: 32px; font-size: 12.5px; }
+  .connection {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    color: var(--accent-dark);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .connection .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #199473;
+    display: inline-block;
+    flex: none;
+  }
+  .count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: #fde8e8;
+    color: var(--danger);
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .count.info { background: var(--accent-soft); color: var(--accent-dark); }
+
+  /* 核心新增组件：顶栏「中文 / EN」两段式语言切换器 (.lang-switch) */
+  .lang-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    min-height: 36px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--bg);
+    flex: none;
+  }
+  .lang-switch-btn {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 650;
+    line-height: 1;
+    padding: 6px 9px;
+    min-height: 30px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .lang-switch-btn:hover { color: var(--ink); }
+  .lang-switch-btn[aria-pressed="true"] {
+    background: var(--accent);
+    color: #ffffff;
+    box-shadow: 0 1px 2px rgba(12, 92, 75, 0.18);
+  }
+  .lang-switch-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  /* 窄屏适配（模拟 <=800px 与 <=560px 真实断点行为，含英文伪元素覆盖） */
+  .viewport-stage[data-vp="768"] .topbar { padding: 0 16px; gap: 10px; }
+  .viewport-stage[data-vp="768"] .brand-text,
+  .viewport-stage[data-vp="768"] .brand-powered { display: none; }
+  .viewport-stage[data-vp="768"] .header-actions { gap: 6px; }
+  .viewport-stage[data-vp="768"] .project-filter select { max-width: 108px; padding: 5px 7px; font-size: 12px; }
+  .viewport-stage[data-vp="768"] .project-create-entry { width: 28px; height: 28px; }
+  .viewport-stage[data-vp="768"] .project-manage-entry { padding: 5px 7px; min-height: 28px; font-size: 12px; }
+  .viewport-stage[data-vp="768"] .project-manage-count { display: none; }
+  .viewport-stage[data-vp="768"] .project-manage-label { font-size: 0; }
+  .viewport-stage[data-vp="768"] .project-manage-label::before { content: "管理"; font-size: 12px; }
+  html[lang="en"] .viewport-stage[data-vp="768"] .project-manage-label::before { content: "Manage"; }
+  .viewport-stage[data-vp="768"] .connection { font-size: 0; gap: 0; }
+  .viewport-stage[data-vp="768"] .device-entry { padding: 6px 8px; min-height: 30px; }
+  .viewport-stage[data-vp="768"] .device-entry .count { display: none; }
+  .viewport-stage[data-vp="768"] .device-entry-text { font-size: 0; }
+  .viewport-stage[data-vp="768"] .device-entry-text::before { content: "设备"; font-size: 12.5px; }
+  html[lang="en"] .viewport-stage[data-vp="768"] .device-entry-text::before { content: "Devices"; }
+  .viewport-stage[data-vp="768"] .js-refresh-btn { padding: 6px 9px; min-height: 30px; font-size: 12px; }
+  .viewport-stage[data-vp="768"] .lang-switch { min-height: 30px; padding: 2px; }
+  .viewport-stage[data-vp="768"] .lang-switch-btn { min-height: 24px; padding: 4px 7px; font-size: 11.5px; }
+
+  /* <=560px (390px 手机窄屏)：零横向溢出，保留全部顶栏按钮可点 */
+  .viewport-stage[data-vp="390"] .topbar {
+    padding: 8px 12px;
+    min-height: 56px;
+    height: auto;
+    gap: 8px;
+    align-items: center;
+  }
+  .viewport-stage[data-vp="390"] .brand-text,
+  .viewport-stage[data-vp="390"] .brand-credit,
+  .viewport-stage[data-vp="390"] .project-filter-prefix,
+  .viewport-stage[data-vp="390"] .project-manage-count,
+  .viewport-stage[data-vp="390"] .device-entry .count { display: none; }
+  .viewport-stage[data-vp="390"] .header-actions {
+    gap: 5px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .viewport-stage[data-vp="390"] .project-filter select { max-width: 96px; padding: 4px 6px; font-size: 12px; }
+  .viewport-stage[data-vp="390"] .project-create-entry { width: 28px; height: 28px; }
+  .viewport-stage[data-vp="390"] .project-manage-entry { padding: 4px 7px; min-height: 28px; }
+  .viewport-stage[data-vp="390"] .project-manage-label { font-size: 0; }
+  .viewport-stage[data-vp="390"] .project-manage-label::before { content: "管理"; font-size: 11.5px; }
+  html[lang="en"] .viewport-stage[data-vp="390"] .project-manage-label::before { content: "Manage"; }
+  .viewport-stage[data-vp="390"] .connection { font-size: 0; gap: 0; }
+  .viewport-stage[data-vp="390"] .device-entry { padding: 4px 7px; min-height: 28px; }
+  .viewport-stage[data-vp="390"] .device-entry-text { font-size: 0; }
+  .viewport-stage[data-vp="390"] .device-entry-text::before { content: "设备"; font-size: 11.5px; }
+  html[lang="en"] .viewport-stage[data-vp="390"] .device-entry-text::before { content: "Devices"; }
+  .viewport-stage[data-vp="390"] .js-refresh-btn { padding: 4px 8px; min-height: 28px; font-size: 11.5px; }
+  .viewport-stage[data-vp="390"] .lang-switch { min-height: 28px; padding: 2px; }
+  .viewport-stage[data-vp="390"] .lang-switch-btn { min-height: 22px; padding: 3px 6px; font-size: 11px; }
+
+  /* 控制台一级导航 */
+  .navigation {
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+    padding: 0 22px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+  }
+  .nav-item {
+    border: 0;
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    padding: 12px 13px 10px;
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .nav-item:hover { color: var(--ink); }
+  .nav-item.active { color: var(--accent-dark); border-bottom-color: var(--accent); }
+
+  /* 主内容区 */
+  .console-main { padding: 24px 22px 32px; }
+  .viewport-stage[data-vp="390"] .console-main { padding: 16px 12px 24px; }
+  .page-heading {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 14px;
+    margin-bottom: 18px;
+  }
+  .viewport-stage[data-vp="390"] .page-heading { flex-direction: column; align-items: stretch; }
+  .eyebrow {
+    margin: 0 0 3px;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    color: var(--accent);
+    text-transform: uppercase;
+  }
+  .page-heading h2 { margin: 0 0 4px; font-size: 22px; }
+  .subtle { color: var(--muted); font-size: 13px; margin: 0; }
+
+  .summary-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .viewport-stage[data-vp="768"] .summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .viewport-stage[data-vp="390"] .summary-grid { grid-template-columns: 1fr; }
+  .metric-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .metric-label { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .metric-value { font-size: 24px; font-weight: 800; margin: 4px 0 2px; }
+  .metric-note { font-size: 12px; color: var(--muted); }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    margin-bottom: 16px;
+    overflow: hidden;
+  }
+  .panel-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--line);
+    flex-wrap: wrap;
+  }
+  .panel-heading h3 { margin: 0; font-size: 15px; }
+  .panel-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .panel-body { padding: 14px 18px; }
+
+  .dag-ring-row {
+    display: grid;
+    grid-template-columns: 128px minmax(0, 1fr);
+    gap: 18px;
+    align-items: center;
+  }
+  .viewport-stage[data-vp="390"] .dag-ring-row { grid-template-columns: 1fr; justify-items: center; }
+  .donut-svg { width: 112px; height: 112px; }
+  .work-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .viewport-stage[data-vp="390"] .work-grid { grid-template-columns: 1fr; }
+
+  .list-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .list-row:last-child { border-bottom: 0; padding-bottom: 0; }
+  .list-row:first-child { padding-top: 0; }
+  .row-title { font-weight: 650; font-size: 13.5px; }
+  .row-meta { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 650;
+    background: var(--bg);
+    color: var(--muted);
+    border: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  .badge.ok { background: var(--accent-soft); color: var(--accent-dark); border-color: #bfe0d4; }
+  .badge.warn { background: var(--warning-soft); color: var(--warning); border-color: #edd5ae; }
+  .badge.err { background: var(--danger-soft); color: var(--danger); border-color: #efc9c9; }
+  .badge.skip-tag {
+    background: var(--blue-soft);
+    color: var(--blue-ink);
+    border-color: #c5dcf5;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+  }
+
+  /* 会话视图两栏 */
+  .session-layout {
+    display: grid;
+    grid-template-columns: 250px minmax(0, 1fr);
+    min-height: 380px;
+  }
+  .viewport-stage[data-vp="768"] .session-layout,
+  .viewport-stage[data-vp="390"] .session-layout { grid-template-columns: 1fr; }
+  .session-sidebar {
+    border-right: 1px solid var(--line);
+    padding: 12px;
+    background: #fafcfb;
+  }
+  .viewport-stage[data-vp="768"] .session-sidebar,
+  .viewport-stage[data-vp="390"] .session-sidebar { border-right: 0; border-bottom: 1px solid var(--line); }
+  .kind-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin: 8px 0 10px; }
+  .kind-tab {
+    border: 1px solid var(--line);
+    background: #fff;
+    border-radius: 7px;
+    padding: 5px 4px;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .kind-tab.active { background: var(--accent-soft); border-color: #afd4c6; color: var(--accent-dark); }
+  .session-item {
+    padding: 9px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: #fff;
+    margin-bottom: 8px;
+  }
+  .session-item.active { border-color: var(--accent); background: #f4fbf8; }
+  .session-workspace { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+  .session-action-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 9px 12px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: #f7faf8;
+  }
+  .chat-bubble {
+    padding: 10px 13px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: #fff;
+    font-size: 13px;
+  }
+  .chat-bubble.user { background: #f2f8f5; border-color: #cbe2d8; }
+  .composer-box textarea {
+    width: 100%;
+    min-height: 68px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 9px 11px;
+    font: inherit;
+    font-size: 13px;
+    resize: vertical;
+  }
+
+  /* 管理后台表格 + 窄屏 data-label 卡片化 */
+  .admin-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .admin-table th, .admin-table td {
+    text-align: left;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+  }
+  .admin-table th { color: var(--muted); font-size: 12px; font-weight: 700; background: #fafcfb; }
+  .viewport-stage[data-vp="390"] .admin-table thead { display: none; }
+  .viewport-stage[data-vp="390"] .admin-table,
+  .viewport-stage[data-vp="390"] .admin-table tbody,
+  .viewport-stage[data-vp="390"] .admin-table tr,
+  .viewport-stage[data-vp="390"] .admin-table td { display: block; width: 100%; }
+  .viewport-stage[data-vp="390"] .admin-table tr { padding: 8px 0; border-bottom: 1px solid var(--line); }
+  .viewport-stage[data-vp="390"] .admin-table td { border: 0; padding: 4px 2px; }
+  .viewport-stage[data-vp="390"] .admin-table td:not(:first-child)::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--muted);
+    margin-bottom: 2px;
+  }
+
+  /* 弹窗预览抽屉 */
+  .modal-preview-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 14px;
+    padding: 10px 14px;
+    background: #eef5f2;
+    border: 1px solid #cde0d8;
+    border-radius: 10px;
+  }
+  .sim-dialog {
+    margin-top: 12px;
+    background: var(--surface);
+    border: 1px solid #b9d0c6;
+    border-radius: 12px;
+    padding: 16px 18px;
+    box-shadow: 0 10px 28px rgba(15, 46, 36, 0.08);
+  }
+
+  /* 底部设计基线规格卡片 */
+  .spec-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 14px;
+    margin-top: 18px;
+  }
+  .spec-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 16px 18px;
+  }
+  .spec-card h3 { margin: 0 0 8px; font-size: 14.5px; color: var(--accent-dark); }
+  .spec-card ul { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--ink); }
+  .spec-card li { margin-bottom: 5px; }
+  code {
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 1px 5px;
+    font-size: 11.5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+</style>
+</head>
+<body>
+<div class="doc-shell">
+
+  <!-- 设计评审控制条（供主人在产物页一键验收语言切换、三档视口与连续刷新持久化） -->
+  <section class="review-banner" aria-label="设计稿交互评审栏">
+    <p class="review-eyebrow">INTERACTIVE DESIGN BASELINE · 2026-12-19-WEB-CONSOLE-I18N</p>
+    <h1>NoMoTo 网页控制台中英双语可交互设计稿（基于 v2.4.0 最新主干）</h1>
+    <p>您可以直接点击下方模拟控制台顶栏右侧的 <strong>「中文 / EN」</strong> 切换器，或切换工作区标签、弹窗与窄屏视口，实时检视双语表现与用户原文保护边界。</p>
+    <div class="review-controls">
+      <div class="ctrl-group">
+        <span class="ctrl-label">预览语言：</span>
+        <button type="button" class="ctrl-btn" data-lang-trigger="zh-CN">中文（原版逐字一致）</button>
+        <button type="button" class="ctrl-btn active" data-lang-trigger="en">EN（英文模式示意）</button>
+      </div>
+      <div class="ctrl-group">
+        <span class="ctrl-label">视口宽度：</span>
+        <button type="button" class="ctrl-btn active" data-vp-trigger="1440">桌面宽屏 1440px</button>
+        <button type="button" class="ctrl-btn" data-vp-trigger="768">平板/分屏 768px (≤800px)</button>
+        <button type="button" class="ctrl-btn" data-vp-trigger="390">手机窄屏 390px (≤560px)</button>
+      </div>
+      <button type="button" class="ctrl-btn" id="sim-reload-btn" style="background:#fff;border-color:var(--line)">↻ 模拟连续刷新 ×2</button>
+      <span class="boot-toast" id="boot-status">html[lang="en"] · localStorage="en" · 首屏零闪烁</span>
+    </div>
+  </section>
+
+  <!-- ==================== 交互式 NoMoTo 网页控制台仿真器 ==================== -->
+  <div class="viewport-stage" id="viewport-stage" data-vp="1440">
+    <div class="browser-chrome">
+      <span class="chrome-dots"><i></i><i></i><i></i></span>
+      <span class="chrome-url" id="chrome-url">http://127.0.0.1:50761/#overview</span>
+      <span id="vp-indicator">1440 × 900</span>
+    </div>
+
+    <!-- Surface 1: 顶栏 + 中文/EN 两段切换器 -->
+    <header class="topbar">
+      <a class="brand" href="#overview" onclick="return false" data-i18n-aria="NoMoTo 首页" data-i18n-title="NoMoTo 首页">
+        <span class="brand-mark" aria-hidden="true">N</span>
+        <span class="brand-text"><strong data-i18n-skip>NoMoTo</strong></span>
+      </a>
+      <span class="brand-credit">
+        <a class="brand-powered" href="#repo" onclick="return false" data-i18n-skip>powered by halfmoon82</a>
+        <a class="brand-star" href="#star" onclick="return false" aria-label="在 GitHub 上给项目加星（新窗口）" title="在 GitHub 上给项目加星" data-i18n-aria="在 GitHub 上给项目加星（新窗口）" data-i18n-title="在 GitHub 上给项目加星">☆</a>
+      </span>
+
+      <div class="header-actions">
+        <label class="project-filter">
+          <span class="project-filter-prefix" data-i18n="项目">项目</span>
+          <select aria-label="按项目筛选" data-i18n-aria="按项目筛选">
+            <option data-i18n="全部项目">全部项目</option>
+            <option data-i18n-skip>multiagent-autoloop</option>
+            <option data-i18n-skip>loacl-token-mcp</option>
+          </select>
+        </label>
+        <button class="project-create-entry" type="button" data-open-modal="new-project" aria-label="新建项目" title="新建项目" data-i18n-aria="新建项目" data-i18n-title="新建项目">＋</button>
+        <button class="button secondary project-manage-entry" type="button" data-open-modal="manage-projects" aria-label="管理项目" title="管理已登记项目或添加已有项目" data-i18n-aria="管理项目" data-i18n-title="管理已登记项目或添加已有项目">
+          <span class="project-manage-label" data-i18n="管理项目">管理项目</span>
+          <span class="project-manage-count"> (3)</span>
+        </button>
+        <span class="connection" role="status" title="已连接" data-i18n-title="已连接">
+          <span class="dot"></span><span data-i18n="已连接">已连接</span>
+        </span>
+        <button class="button secondary device-entry" type="button" data-sim-nav="admin" aria-label="设备授权" title="设备授权管理" data-i18n-aria="设备授权" data-i18n-title="设备授权管理">
+          <span class="device-entry-text" data-i18n="设备授权">设备授权</span>
+          <span class="count info">2</span>
+        </button>
+        <button class="button secondary js-refresh-btn" type="button" id="topbar-refresh" data-i18n="刷新">刷新</button>
+
+        <!-- 顶栏核心新增：中文 / EN 两段切换器 -->
+        <div class="lang-switch" role="group" aria-label="界面语言" data-i18n-aria="界面语言">
+          <button type="button" class="lang-switch-btn" data-set-lang="zh-CN" aria-pressed="false" title="切换到中文" data-i18n-title="切换到中文">中文</button>
+          <button type="button" class="lang-switch-btn" data-set-lang="en" aria-pressed="true" title="切换到英文 (English)" data-i18n-title="切换到英文 (English)">EN</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 一级工作区导航 -->
+    <nav class="navigation" aria-label="控制台工作区" data-i18n-aria="控制台工作区">
+      <button class="nav-item active" type="button" data-sim-nav="overview"><span data-i18n="总览">总览</span></button>
+      <button class="nav-item" type="button" data-sim-nav="rules"><span data-i18n="调度规则">调度规则</span></button>
+      <button class="nav-item" type="button" data-sim-nav="sessions"><span data-i18n="会话管理">会话管理</span> <span class="count info">3</span></button>
+      <button class="nav-item" type="button" data-sim-nav="runs"><span data-i18n="执行轮次">执行轮次</span></button>
+      <button class="nav-item" type="button" data-sim-nav="dag"><span data-i18n="DAG 与授权">DAG 与授权</span></button>
+      <button class="nav-item" type="button" data-sim-nav="cards"><span data-i18n="待我处理">待我处理</span> <span class="count">1</span></button>
+      <button class="nav-item" type="button" data-sim-nav="admin"><span data-i18n="管理后台">管理后台</span></button>
+    </nav>
+
+    <main class="console-main">
+      <!-- ==================== 视图 1：总览 (Overview) ==================== -->
+      <section data-view-pane="overview">
+        <div class="page-heading">
+          <div>
+            <p class="eyebrow">PILOT OVERVIEW</p>
+            <h2 data-i18n="今天的自动化">今天的自动化</h2>
+            <p class="subtle" data-i18n="看见进展，只处理真正需要你的事。">看见进展，只处理真正需要你的事。</p>
+          </div>
+          <button class="button primary" type="button" data-open-modal="new-session"><span>＋</span><span data-i18n="新建会话">新建会话</span></button>
+        </div>
+
+        <div class="summary-grid">
+          <div class="metric-card">
+            <div class="metric-label" data-i18n="正在运行">正在运行</div>
+            <div class="metric-value">2</div>
+            <div class="metric-note" data-i18n="2 个并行工作区活跃">2 个并行工作区活跃</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-label" data-i18n="等待重试">等待重试</div>
+            <div class="metric-value">0</div>
+            <div class="metric-note" data-i18n="无阻塞或频限冷却项">无阻塞或频限冷却项</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-label" data-i18n="今日完成">今日完成</div>
+            <div class="metric-value">14</div>
+            <!-- 服务端返回计费句式覆盖示意 -->
+            <div class="metric-note" data-i18n="实报 $4.82 · 计费方式未确定">实报 $4.82 · 计费方式未确定</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-label" data-i18n="待我处理">待我处理</div>
+            <div class="metric-value">1</div>
+            <div class="metric-note" data-i18n="仅最小门禁事项升级给您">仅最小门禁事项升级给您</div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-heading">
+            <div>
+              <h3 data-i18n="项目任务进度">项目任务进度</h3>
+              <p class="subtle" data-i18n="串行链、并行 DAG 与后台源码体检统一在此汇总 · 环形扇区 = 节点，点扇区切换右侧详情">串行链、并行 DAG 与后台源码体检统一在此汇总 · 环形扇区 = 节点，点扇区切换右侧详情</p>
+            </div>
+            <div class="panel-actions">
+              <button class="button green sm" type="button" data-open-modal="source-audit" data-i18n="🔍 源码优化体检">🔍 源码优化体检</button>
+              <button class="button secondary sm" type="button" data-sim-nav="dag" data-i18n="新建 DAG（执行授权）">新建 DAG（执行授权）</button>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div class="dag-ring-row">
+              <svg class="donut-svg" viewBox="0 0 120 120" aria-label="DAG progress ring">
+                <circle cx="60" cy="60" r="44" fill="none" stroke="#e4ebe8" stroke-width="16"></circle>
+                <circle cx="60" cy="60" r="44" fill="none" stroke="#157a65" stroke-width="16" stroke-dasharray="165 276" transform="rotate(-90 60 60)"></circle>
+                <circle cx="60" cy="60" r="44" fill="none" stroke="#2f9e84" stroke-width="16" stroke-dasharray="55 276" stroke-dashoffset="-168" transform="rotate(-90 60 60)"></circle>
+                <text x="60" y="57" text-anchor="middle" font-size="16" font-weight="800" fill="#172521">3/5</text>
+                <text x="60" y="73" text-anchor="middle" font-size="10" font-weight="600" fill="#68756f" id="ring-center-sub">In Progress</text>
+              </svg>
+              <div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+                  <strong data-i18n-skip>multiagent-autoloop · 2026-12-19-web-console-i18n</strong>
+                  <span class="badge ok" data-i18n="波次 2 并行开发中">波次 2 并行开发中</span>
+                  <span class="badge skip-tag">data-i18n-skip: 项目与计划名保持原样</span>
+                </div>
+                <p class="subtle" style="margin-bottom:8px" data-i18n="当前扇区：i18n-dict-dag-admin · 产出契约：DAG、管理后台与服务端返回句式英文词典及覆盖守卫">当前扇区：i18n-dict-dag-admin · 产出契约：DAG、管理后台与服务端返回句式英文词典及覆盖守卫</p>
+                <details>
+                  <summary style="cursor:pointer;font-size:12.5px;font-weight:650;color:var(--accent-dark)" data-i18n="已归档（2 条已完结 DAG 运行）">已归档（2 条已完结 DAG 运行）</summary>
+                  <div style="margin-top:8px;padding:8px 10px;background:var(--bg);border-radius:8px;font-size:12px">
+                    <span data-i18n-skip>2026-12-18-harmony-pura-x-max</span> · <span data-i18n="全部 7 个节点已验收合并 · 实报 $11.40">全部 7 个节点已验收合并 · 实报 $11.40</span>
+                  </div>
+                </details>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="work-grid">
+          <div class="panel">
+            <div class="panel-heading"><h3 data-i18n="正在运行">正在运行</h3><span class="subtle" data-i18n="最近 5 条">最近 5 条</span></div>
+            <div class="panel-body">
+              <div class="list-row">
+                <div>
+                  <div class="row-title" data-i18n-skip>multiagent-autoloop · pr-review #1206</div>
+                  <div class="row-meta" data-i18n="独立审阅执行中 · 已耗时 1 分 20 秒">独立审阅执行中 · 已耗时 1 分 20 秒</div>
+                </div>
+                <span class="badge ok" data-i18n="运行中">运行中</span>
+              </div>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-heading"><h3 data-i18n="今日完成">今日完成</h3><span class="subtle" data-i18n="最近 5 条">最近 5 条</span></div>
+            <div class="panel-body">
+              <div class="list-row">
+                <div>
+                  <div class="row-title" data-i18n-skip>fix(harmony): 首次真机编译打通 (#1205)</div>
+                  <div class="row-meta" data-i18n="费用未上报 · 24.6k Tokens · 官价估算 $0.18">费用未上报 · 24.6k Tokens · 官价估算 $0.18</div>
+                </div>
+                <span class="badge ok" data-i18n="已完成">已完成</span>
+              </div>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-heading"><h3 data-i18n="等待重试">等待重试</h3><span class="subtle" data-i18n="最近 5 条">最近 5 条</span></div>
+            <div class="panel-body"><p class="subtle" data-i18n="当前没有等待重试的任务。">当前没有等待重试的任务。</p></div>
+          </div>
+          <div class="panel">
+            <div class="panel-heading"><h3 data-i18n="待调度处理">待调度处理</h3><span class="subtle" data-i18n="调度会话按契约自行处理，不升级给您 · 最近 5 条">调度会话按契约自行处理，不升级给您 · 最近 5 条</span></div>
+            <div class="panel-body"><p class="subtle" data-i18n="当前没有待调度处理的工程异常。">当前没有待调度处理的工程异常。</p></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 视图 2：会话管理 (Sessions) ==================== -->
+      <section data-view-pane="sessions" hidden>
+        <div class="page-heading">
+          <div>
+            <p class="eyebrow">SESSIONS</p>
+            <h2 data-i18n="会话管理">会话管理</h2>
+            <p class="subtle" data-i18n="普通对话、调度协调与 PRD 设计，在同一个项目工作区里各就其位。">普通对话、调度协调与 PRD 设计，在同一个项目工作区里各就其位。</p>
+          </div>
+          <button class="button primary" type="button" data-open-modal="new-session"><span>＋</span><span data-i18n="新建会话">新建会话</span></button>
+        </div>
+
+        <div class="panel session-layout">
+          <aside class="session-sidebar">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+              <strong style="font-size:13px" data-i18n="会话管理">会话管理</strong>
+              <span style="font-size:12px;color:var(--accent);font-weight:600" data-i18n="⇤ 收起">⇤ 收起</span>
+            </div>
+            <input class="form-input" style="width:100%" type="search" placeholder="搜索会话" aria-label="搜索会话" data-i18n-placeholder="搜索会话" data-i18n-aria="搜索会话">
+            <div class="kind-tabs">
+              <button type="button" class="kind-tab"><span data-i18n="普通">普通</span> <span>1</span></button>
+              <button type="button" class="kind-tab"><span data-i18n="调度">调度</span> <span>1</span></button>
+              <button type="button" class="kind-tab active"><span data-i18n="设计">设计</span> <span>1</span></button>
+            </div>
+            <div class="session-item active">
+              <div style="display:flex;justify-content:space-between;gap:6px;font-size:12.5px;font-weight:700">
+                <span data-i18n-skip>网页控制台中英双语设计</span>
+                <span class="badge ok" data-i18n="空闲">空闲</span>
+              </div>
+              <div class="row-meta"><span data-i18n="设计会话">设计会话</span> · <span data-i18n-skip>multiagent-autoloop</span></div>
+            </div>
+            <div style="font-size:12px;color:var(--muted);padding-top:6px" data-i18n="已归档与历史 (12) ⌄">已归档与历史 (12) ⌄</div>
+          </aside>
+
+          <div class="session-workspace">
+            <div class="session-action-bar">
+              <div>
+                <strong data-i18n="设计会话 · 规划与设计稿门禁">设计会话 · 规划与设计稿门禁</strong>
+                <div class="row-meta" data-i18n="产物已就绪：2 份可预览文件（.html / .md）">产物已就绪：2 份可预览文件（.html / .md）</div>
+              </div>
+              <div class="panel-actions">
+                <button type="button" class="button secondary sm" data-i18n="📄 产物 (2)">📄 产物 (2)</button>
+                <button type="button" class="button secondary sm" data-i18n="🔌 会话插件">🔌 会话插件</button>
+                <button type="button" class="button green sm" data-i18n="🔥 启动设计挑战">🔥 启动设计挑战</button>
+                <button type="button" class="button primary sm" data-i18n="确认计划 · 放行落盘">确认计划 · 放行落盘</button>
+              </div>
+            </div>
+
+            <!-- 用户与 Agent 消息正文：data-i18n-skip 严格保留原文不翻译 -->
+            <div class="chat-bubble user" data-i18n-skip>
+              <div style="font-size:11px;font-weight:700;color:var(--accent-dark);margin-bottom:3px">Owner · data-i18n-skip（用户消息原文绝不翻译）</div>
+              把网页控制台做成中英双语，顶栏放“中文 / EN”切换器，会话里的中文对话和项目名保持原样不要被误翻。
+            </div>
+            <div class="chat-bubble" data-i18n-skip>
+              <div style="font-size:11px;font-weight:700;color:var(--muted);margin-bottom:3px">Agent Markdown · data-i18n-skip（Markdown 正文与代码块绝不翻译）</div>
+              已为您生成可交互设计稿 <code>docs/2026-12-19-web-console-i18n-design.html</code>，修复了基准测试中的 <code>&lt;textarea placeholder&gt;</code> 与窄屏 CSS 伪元素漏翻问题。
+            </div>
+
+            <!-- 修复基准缺口：textarea placeholder 与语音按钮 title/aria-label 完整进词典 -->
+            <div class="composer-box">
+              <textarea placeholder="输入消息与设计会话继续对齐（Shift+Enter 换行）…" aria-label="会话消息输入框" data-i18n-placeholder="输入消息与设计会话继续对齐（Shift+Enter 换行）…" data-i18n-aria="会话消息输入框"></textarea>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;gap:8px;flex-wrap:wrap">
+                <div class="panel-actions">
+                  <button type="button" class="button secondary sm" data-i18n="＋ 添加附件">＋ 添加附件</button>
+                  <button type="button" class="button secondary sm" title="语音输入" aria-label="语音输入" data-i18n-title="语音输入" data-i18n-aria="语音输入">🎤 <span data-i18n="语音输入">语音输入</span></button>
+                </div>
+                <button type="button" class="button primary sm" data-i18n="发送">发送</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 视图 3：调度规则 (Rules) ==================== -->
+      <section data-view-pane="rules" hidden>
+        <div class="page-heading">
+          <div>
+            <p class="eyebrow">SCHEDULING</p>
+            <h2 data-i18n="调度规则">调度规则</h2>
+            <p class="subtle" data-i18n="定义何时工作，由谁执行，以及在哪里执行。">定义何时工作，由谁执行，以及在哪里执行。</p>
+          </div>
+          <button class="button primary" type="button" data-i18n="新建规则">新建规则</button>
+        </div>
+        <div class="panel">
+          <div class="panel-body">
+            <div class="list-row">
+              <div>
+                <div class="row-title"><span data-i18n-skip>dag-stall-watchdog</span> · <span class="badge ok" data-i18n="已启用">已启用</span></div>
+                <div class="row-meta" data-i18n="定时触发：每 3 分钟 · 无模型巡检脚本 · 异常时按需唤醒调度会话">定时触发：每 3 分钟 · 无模型巡检脚本 · 异常时按需唤醒调度会话</div>
+              </div>
+              <div class="panel-actions">
+                <button class="button secondary sm" type="button" data-i18n="立即触发">立即触发</button>
+                <button class="button secondary sm" type="button" data-i18n="编辑">编辑</button>
+                <button class="button secondary sm" type="button" data-i18n="暂停">暂停</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 视图 4：执行轮次 (Runs) ==================== -->
+      <section data-view-pane="runs" hidden>
+        <div class="page-heading">
+          <div>
+            <p class="eyebrow">EXECUTION</p>
+            <h2 data-i18n="执行轮次">执行轮次</h2>
+            <p class="subtle" data-i18n="每个结果都能追溯，异常不会被静默吞掉。">每个结果都能追溯，异常不会被静默吞掉。</p>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-body">
+            <div class="list-row">
+              <div>
+                <div class="row-title"><span data-i18n-skip>run_98f4c12a</span> · <span data-i18n="标准档执行者">标准档执行者</span> (<span data-i18n-skip>gpt-5.4</span>)</div>
+                <div class="row-meta" data-i18n="耗时 42 秒 · 输入 31.2k / 输出 1.8k Tokens · 实报 $0.14">耗时 42 秒 · 输入 31.2k / 输出 1.8k Tokens · 实报 $0.14</div>
+              </div>
+              <span class="badge ok" data-i18n="成功">成功</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 视图 5：DAG 详情与执行授权 (DAG & Authorize) ==================== -->
+      <section data-view-pane="dag" hidden>
+        <div class="page-heading">
+          <div>
+            <p class="eyebrow">EXECUTION CONFIRMATION</p>
+            <h2 data-i18n="确认 PRD、DAG 与执行范围">确认 PRD、DAG 与执行范围</h2>
+            <p class="subtle" data-i18n="这是进入 Hub 事件链的唯一授权确认。">这是进入 Hub 事件链的唯一授权确认。</p>
+          </div>
+          <button class="button secondary" type="button" data-sim-nav="sessions" data-i18n="返回会话管理">返回会话管理</button>
+        </div>
+        <div class="panel">
+          <div class="panel-heading">
+            <h3 data-i18n="接入预检（服务端返回文案由前端固定句式覆盖）">接入预检（服务端返回文案由前端固定句式覆盖）</h3>
+            <span class="badge ok" data-i18n="预检全部通过">预检全部通过</span>
+          </div>
+          <div class="panel-body">
+            <div class="list-row">
+              <div>
+                <div class="row-title" data-i18n="UI 计划设计基线">UI 计划设计基线</div>
+                <div class="row-meta" data-i18n="已校验 design-manifest.json 冻结哈希与一次批准记录（4 个设计面全部归属唯一节点）">已校验 design-manifest.json 冻结哈希与一次批准记录（4 个设计面全部归属唯一节点）</div>
+              </div>
+              <span class="badge ok" data-i18n="通过">通过</span>
+            </div>
+            <div class="list-row">
+              <div>
+                <div class="row-title" data-i18n="节点暂停白话状态示例">节点暂停白话状态示例</div>
+                <div class="row-meta" data-i18n="调度处理中：连续返工达上限已暂停（待项目调度会话整理审阅意见并换打法续跑）">调度处理中：连续返工达上限已暂停（待项目调度会话整理审阅意见并换打法续跑）</div>
+              </div>
+              <span class="badge warn" data-i18n="调度处理中">调度处理中</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 视图 6：待我处理 (Human Decisions) ==================== -->
+      <section data-view-pane="cards" hidden>
+        <div class="page-heading">
+          <div>
+            <p class="eyebrow">HUMAN DECISIONS</p>
+            <h2 data-i18n="待我处理">待我处理</h2>
+            <p class="subtle" data-i18n="只有 AGENTS.md 约定的最小门禁才会出现在这里：产品功能、个人隐私、财务、对外影响、只有您掌握的凭据授权。">只有 AGENTS.md 约定的最小门禁才会出现在这里：产品功能、个人隐私、财务、对外影响、只有您掌握的凭据授权。</p>
+          </div>
+        </div>
+        <div class="panel" style="border-left:4px solid var(--warning)">
+          <div class="panel-heading">
+            <div>
+              <span class="badge warn" data-i18n="产品决策卡 #518 · 已选定">产品决策卡 #518 · 已选定</span>
+              <h3 style="margin-top:6px" data-i18n-skip>网页控制台中英双语化正式合入主线方案</h3>
+            </div>
+            <span class="badge skip-tag">data-i18n-skip: 卡片业务题干保留原文</span>
+          </div>
+          <div class="panel-body">
+            <p class="subtle" data-i18n="推荐方案已确认 · 回答后任务自动接回原会话继续推进">推荐方案已确认 · 回答后任务自动接回原会话继续推进</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 视图 7：管理后台 & 设备授权 (Admin & Devices) ==================== -->
+      <section data-view-pane="admin" hidden>
+        <div class="page-heading">
+          <div>
+            <p class="eyebrow">ADMIN &amp; DEVICE ACCESS</p>
+            <h2 data-i18n="管理后台">管理后台</h2>
+            <p class="subtle" data-i18n="控制台的长期配置与移动设备授权管理。保存前自动备份。">控制台的长期配置与移动设备授权管理。保存前自动备份。</p>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-heading">
+            <h3 data-i18n="平台与模型（窄屏 390px 下表头通过 data-label 自动译为英文卡片标签）">平台与模型（窄屏 390px 下表头通过 data-label 自动译为英文卡片标签）</h3>
+            <span class="badge ok" data-i18n="3 个平台已验证可用">3 个平台已验证可用</span>
+          </div>
+          <div class="panel-body" style="padding:0">
+            <table class="admin-table">
+              <thead>
+                <tr>
+                  <th data-i18n="工作档位">工作档位</th>
+                  <th data-i18n="分配平台与模型">分配平台与模型</th>
+                  <th data-i18n="可用性实证状态（服务端探测文案）">可用性实证状态（服务端探测文案）</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong data-i18n="重型档（复杂开发 / 独立审阅）">重型档（复杂开发 / 独立审阅）</strong></td>
+                  <td data-label="分配平台与模型" data-i18n-datalabel="分配平台与模型"><span data-i18n-skip>Codex CLI · gpt-5.4</span></td>
+                  <td data-label="可用性实证状态" data-i18n-datalabel="可用性实证状态"><span class="badge ok" data-i18n="已验证：ACP 握手与登录态正常">已验证：ACP 握手与登录态正常</span></td>
+                </tr>
+                <tr>
+                  <td><strong data-i18n="轻量档（巡检 / 简单提取）">轻量档（巡检 / 简单提取）</strong></td>
+                  <td data-label="分配平台与模型" data-i18n-datalabel="分配平台与模型"><span data-i18n-skip>Antigravity · Gemini Flash</span></td>
+                  <td data-label="可用性实证状态" data-i18n-datalabel="可用性实证状态"><span class="badge ok" data-i18n="已验证：虚拟注册与本地凭据就绪">已验证：虚拟注册与本地凭据就绪</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="work-grid">
+          <div class="panel">
+            <div class="panel-heading"><h3 data-i18n="软件更新与服务重启">软件更新与服务重启</h3><span class="badge ok" data-i18n="已是最新版本 v2.4.0">已是最新版本 v2.4.0</span></div>
+            <div class="panel-body">
+              <div class="panel-actions">
+                <button class="button primary sm" type="button" data-i18n="检查更新">检查更新</button>
+                <button class="button secondary sm" type="button" data-i18n="重启控制台">重启控制台</button>
+                <button class="button secondary sm" type="button" data-i18n="重启 Hub 中台">重启 Hub 中台</button>
+              </div>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-heading"><h3 data-i18n="设备授权管理">设备授权管理</h3><span class="subtle" data-i18n="已绑定 2 台设备">已绑定 2 台设备</span></div>
+            <div class="panel-body">
+              <div class="panel-actions">
+                <button class="button primary sm" type="button" data-i18n="同一 Wi-Fi：生成对位码">同一 Wi-Fi：生成对位码</button>
+                <button class="button secondary sm" type="button" data-i18n="远端：生成绑定二维码">远端：生成绑定二维码</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 常用弹窗快捷预览栏 -->
+      <div class="modal-preview-bar">
+        <strong style="font-size:12.5px;color:var(--accent-dark)" data-i18n="弹窗双语预览：">弹窗双语预览：</strong>
+        <button type="button" class="button secondary sm" data-open-modal="new-session" data-i18n="新建会话弹窗">新建会话弹窗</button>
+        <button type="button" class="button secondary sm" data-open-modal="manage-projects" data-i18n="管理项目弹窗">管理项目弹窗</button>
+        <button type="button" class="button secondary sm" data-open-modal="source-audit" data-i18n="源码优化体检弹窗">源码优化体检弹窗</button>
+        <button type="button" class="button secondary sm" id="close-modal-btn" hidden data-i18n="收起弹窗">收起弹窗</button>
+      </div>
+
+      <div class="sim-dialog" id="sim-modal-box" hidden>
+        <div id="modal-new-session" hidden>
+          <p class="eyebrow">NEW SESSION</p>
+          <h3 style="margin:0 0 6px" data-i18n="新建会话">新建会话</h3>
+          <p class="subtle" style="margin-bottom:10px" data-i18n="默认普通会话，您也可以手动选择设计会话或调度会话。">默认普通会话，您也可以手动选择设计会话或调度会话。</p>
+          <textarea class="form-input" style="width:100%;min-height:64px" placeholder="例如：分析一下账单 API 的依赖；排查失败的调度任务；设计一个多租户计费方案…" data-i18n-placeholder="例如：分析一下账单 API 的依赖；排查失败的调度任务；设计一个多租户计费方案…"></textarea>
+        </div>
+        <div id="modal-manage-projects" hidden>
+          <p class="eyebrow">PROJECT REGISTRY</p>
+          <h3 style="margin:0 0 6px" data-i18n="管理控制台项目">管理控制台项目</h3>
+          <p class="subtle" data-i18n="仅展示已批准登记的项目（Agent 自建临时仓库与 .worktrees 不会自动混入）。「移出列表」只取消登记，绝不删除本地文件或远端仓库。">仅展示已批准登记的项目（Agent 自建临时仓库与 .worktrees 不会自动混入）。「移出列表」只取消登记，绝不删除本地文件或远端仓库。</p>
+        </div>
+        <div id="modal-source-audit" hidden>
+          <p class="eyebrow">SOURCE AUDIT</p>
+          <h3 style="margin:0 0 6px" data-i18n="发起后台源码优化体检">发起后台源码优化体检</h3>
+          <p class="subtle" data-i18n="免开会话，Hub 后台只读扫描并异构挑刺；筛出高价值存活项后才在「待我处理」发确认卡。">免开会话，Hub 后台只读扫描并异构挑刺；筛出高价值存活项后才在「待我处理」发确认卡。</p>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- 底部：4 个冻结设计面（Design Surfaces）与基准缺口闭环说明 -->
+  <section class="spec-grid" aria-label="设计基线技术契约摘要">
+    <div class="spec-card">
+      <h3>1. 顶栏切换器位置与样式（Surface: topbar-language-switcher）</h3>
+      <ul>
+        <li>锚定在 <code>.header-actions</code> 最右侧（紧邻「刷新 / Refresh」右侧），所有工作区位置恒定。</li>
+        <li>采用轻量两段胶囊组 <code>.lang-switch</code>（<code>role="group"</code>），按钮为 <code>中文</code> 与 <code>EN</code>，激活态使用控制台主色 <code>--accent (#157a65)</code> 与 <code>aria-pressed="true"</code>。</li>
+        <li>首屏由外链同源 <code>/i18n-boot.js</code> 同步读取 <code>localStorage['nomoto.lang']</code> 设置 <code>html[lang]</code> 与 <code>i18n-pending</code>（1500ms 兜底解锁），符合 <code>script-src 'self'</code> 且零闪烁。</li>
+      </ul>
+    </div>
+    <div class="spec-card">
+      <h3>2. 窄屏响应式零溢出与伪元素覆盖</h3>
+      <ul>
+        <li><strong>≤800px（平板/分屏）</strong>：顶栏维持单行，隐藏品牌文字与连接文字（仅留圆点），切换器紧凑化至 <code>30px</code> 高；新增 <code>html[lang="en"]</code> 伪元素规则将 <code>::before</code> 硬编码的「管理 / 设备」译为 <code>Manage / Devices</code>。</li>
+        <li><strong>≤560px（390px 手机）</strong>：隐藏冗余「项目 / Project」前缀（下拉内已显示「All Projects」），<code>.header-actions</code> 允许安全折行，消除英文词长增加导致的横向裁切。</li>
+        <li><strong>≤600px 管理后台表格</strong>：将 <code>data-label</code> 纳入翻译白名单属性，手机卡片化表头同步显示英文。</li>
+      </ul>
+    </div>
+    <div class="spec-card">
+      <h3>3. 基准测试共同缺口 100% 闭环</h3>
+      <ul>
+        <li><strong>缺口 ① 服务端返回中文</strong>：前端词典按固定词条 + 参数化句式（正则捕获不递归翻译）覆盖计费摘要、授权预检、平台探测证据与版本提示，服务端接口零改动。</li>
+        <li><strong>缺口 ② <code>&lt;textarea placeholder&gt;</code></strong>：<code>i18n.mjs</code> 统一覆盖文本节点及 <code>placeholder / title / aria-label / alt / value / data-label</code> 六类属性。</li>
+        <li><strong>缺口 ③ 切换器自身属性写死中文</strong>：切换器自身的 <code>aria-label</code> 与 <code>title</code> 随当前语言双向切换。</li>
+        <li><strong>用户原文严格保护</strong>：会话气泡、Markdown 正文、项目名、规则名、卡片业务原文标记 <code>data-i18n-skip</code>，<code>WeakMap</code> 保存原文实现切回中文逐字无损还原。</li>
+      </ul>
+    </div>
+  </section>
+
+</div>
+
+<script>
+  const DICT_EN = {
+    "NoMoTo 首页": "NoMoTo Home",
+    "在 GitHub 上给项目加星（新窗口）": "Star this project on GitHub (opens in new tab)",
+    "在 GitHub 上给项目加星": "Star on GitHub",
+    "项目": "Project",
+    "按项目筛选": "Filter by project",
+    "全部项目": "All Projects",
+    "新建项目": "New Project",
+    "管理项目": "Manage Projects",
+    "管理已登记项目或添加已有项目": "Manage registered projects or add existing ones",
+    "已连接": "Connected",
+    "设备授权": "Device Access",
+    "设备授权管理": "Device Access Management",
+    "刷新": "Refresh",
+    "界面语言": "Interface language",
+    "切换到中文": "Switch to Chinese (中文)",
+    "切换到英文 (English)": "Current language: English",
+    "控制台工作区": "Console workspaces",
+    "总览": "Overview",
+    "调度规则": "Rules",
+    "会话管理": "Sessions",
+    "执行轮次": "Runs",
+    "DAG 与授权": "DAG & Authorize",
+    "待我处理": "Decisions",
+    "管理后台": "Admin",
+    "今天的自动化": "Today's Automation",
+    "看见进展，只处理真正需要你的事。": "Track progress at a glance and step in only when your decision is needed.",
+    "新建会话": "New Session",
+    "正在运行": "Running",
+    "2 个并行工作区活跃": "2 parallel worktrees active",
+    "等待重试": "Retrying",
+    "无阻塞或频限冷却项": "No blocked or rate-limited items",
+    "今日完成": "Completed Today",
+    "实报 $4.82 · 计费方式未确定": "Reported $4.82 · Billing mode undetermined",
+    "仅最小门禁事项升级给您": "Only minimum-gate decisions escalate to you",
+    "项目任务进度": "Project Task Progress",
+    "串行链、并行 DAG 与后台源码体检统一在此汇总 · 环形扇区 = 节点，点扇区切换右侧详情": "Serial chains, parallel DAGs, and background source audits in one place · Click a ring sector to inspect node details",
+    "🔍 源码优化体检": "🔍 Source Audit",
+    "新建 DAG（执行授权）": "New DAG (Authorize)",
+    "波次 2 并行开发中": "Wave 2 In Progress",
+    "当前扇区：i18n-dict-dag-admin · 产出契约：DAG、管理后台与服务端返回句式英文词典及覆盖守卫": "Selected sector: i18n-dict-dag-admin · Output: English dictionary & coverage guard for DAG, Admin, and server-returned phrases",
+    "已归档（2 条已完结 DAG 运行）": "Archived (2 completed DAG runs)",
+    "全部 7 个节点已验收合并 · 实报 $11.40": "All 7 nodes accepted & merged · Reported $11.40",
+    "最近 5 条": "Latest 5",
+    "独立审阅执行中 · 已耗时 1 分 20 秒": "Independent review running · Elapsed 1m 20s",
+    "运行中": "Running",
+    "费用未上报 · 24.6k Tokens · 官价估算 $0.18": "Cost unreported · 24.6k Tokens · Official API Est. $0.18",
+    "已完成": "Completed",
+    "当前没有等待重试的任务。": "No tasks waiting for retry.",
+    "待调度处理": "Handled by Scheduler",
+    "调度会话按契约自行处理，不升级给您 · 最近 5 条": "Handled autonomously by scheduling sessions without interrupting you · Latest 5",
+    "当前没有待调度处理的工程异常。": "No engineering issues awaiting scheduler recovery.",
+    "普通对话、调度协调与 PRD 设计，在同一个项目工作区里各就其位。": "Normal chat, scheduling coordination, and PRD design—organized together in each project workspace.",
+    "⇤ 收起": "⇤ Collapse",
+    "搜索会话": "Search sessions",
+    "普通": "Normal",
+    "调度": "Scheduling",
+    "设计": "Design",
+    "空闲": "Idle",
+    "设计会话": "Design Session",
+    "已归档与历史 (12) ⌄": "Archived & History (12) ⌄",
+    "设计会话 · 规划与设计稿门禁": "Design Session · Planning & Design Baseline Gate",
+    "产物已就绪：2 份可预览文件（.html / .md）": "Artifacts ready: 2 previewable files (.html / .md)",
+    "📄 产物 (2)": "📄 Artifacts (2)",
+    "🔌 会话插件": "🔌 Plugins",
+    "🔥 启动设计挑战": "🔥 Design Challenge",
+    "确认计划 · 放行落盘": "Confirm Plan & Release",
+    "输入消息与设计会话继续对齐（Shift+Enter 换行）…": "Message this design session to align on requirements (Shift+Enter for new line)…",
+    "会话消息输入框": "Session message input",
+    "＋ 添加附件": "＋ Attach",
+    "语音输入": "Voice Input",
+    "发送": "Send",
+    "定义何时工作，由谁执行，以及在哪里执行。": "Define when tasks run, which executor runs them, and in which workspace.",
+    "新建规则": "New Rule",
+    "已启用": "Enabled",
+    "定时触发：每 3 分钟 · 无模型巡检脚本 · 异常时按需唤醒调度会话": "Cron: Every 3 min · Model-free watchdog · Wakes scheduler only on anomalies",
+    "立即触发": "Run Now",
+    "编辑": "Edit",
+    "暂停": "Pause",
+    "每个结果都能追溯，异常不会被静默吞掉。": "Every execution is traceable; failures are never silently swallowed.",
+    "标准档执行者": "Standard Tier Executor",
+    "耗时 42 秒 · 输入 31.2k / 输出 1.8k Tokens · 实报 $0.14": "Duration 42s · In 31.2k / Out 1.8k Tokens · Reported $0.14",
+    "成功": "Succeeded",
+    "确认 PRD、DAG 与执行范围": "Confirm PRD, DAG & Execution Scope",
+    "这是进入 Hub 事件链的唯一授权确认。": "The single authorization gate before entering the Hub execution chain.",
+    "返回会话管理": "Back to Sessions",
+    "接入预检（服务端返回文案由前端固定句式覆盖）": "Preflight Checks (Server-returned messages translated via frontend patterns)",
+    "预检全部通过": "All Preflight Checks Passed",
+    "UI 计划设计基线": "UI Plan Design Baseline",
+    "已校验 design-manifest.json 冻结哈希与一次批准记录（4 个设计面全部归属唯一节点）": "Verified frozen design-manifest.json digest and approval record (all 4 surfaces uniquely owned)",
+    "通过": "Passed",
+    "节点暂停白话状态示例": "Human-Readable Paused Node Example",
+    "调度处理中：连续返工达上限已暂停（待项目调度会话整理审阅意见并换打法续跑）": "Handled by Scheduler: Paused after max rework attempts (awaiting project scheduler to switch strategy)",
+    "调度处理中": "Scheduler Handling",
+    "只有 AGENTS.md 约定的最小门禁才会出现在这里：产品功能、个人隐私、财务、对外影响、只有您掌握的凭据授权。": "Only minimum-gate items defined in AGENTS.md appear here: product features, privacy, finance, external impact, or owner-only credentials.",
+    "产品决策卡 #518 · 已选定": "Product Decision Card #518 · Chosen",
+    "推荐方案已确认 · 回答后任务自动接回原会话继续推进": "Recommended option confirmed · Tasks automatically resume in their origin session",
+    "控制台的长期配置与移动设备授权管理。保存前自动备份。": "Long-term console settings and mobile device access. Backed up automatically before saving.",
+    "平台与模型（窄屏 390px 下表头通过 data-label 自动译为英文卡片标签）": "Platforms & Models (At 390px, table headers translate via data-label card headers)",
+    "3 个平台已验证可用": "3 Platforms Verified",
+    "工作档位": "Workload Tier",
+    "分配平台与模型": "Assigned Platform & Model",
+    "可用性实证状态（服务端探测文案）": "Empirical Probe Status (Server Probe Phrase)",
+    "可用性实证状态": "Empirical Probe Status",
+    "重型档（复杂开发 / 独立审阅）": "Heavy Tier (Complex Dev / Independent Review)",
+    "已验证：ACP 握手与登录态正常": "Verified: ACP handshake & auth session ready",
+    "轻量档（巡检 / 简单提取）": "Light Tier (Watchdog / Simple Extraction)",
+    "已验证：虚拟注册与本地凭据就绪": "Verified: Virtual registration & local credentials ready",
+    "软件更新与服务重启": "Software Updates & Service Restart",
+    "已是最新版本 v2.4.0": "Up to date (v2.4.0)",
+    "检查更新": "Check for Updates",
+    "重启控制台": "Restart Console",
+    "重启 Hub 中台": "Restart Hub",
+    "已绑定 2 台设备": "2 Devices Bound",
+    "同一 Wi-Fi：生成对位码": "Same Wi-Fi: Pairing Code",
+    "远端：生成绑定二维码": "Remote: Pairing QR Code",
+    "弹窗双语预览：": "Modal Previews:",
+    "新建会话弹窗": "New Session Modal",
+    "管理项目弹窗": "Manage Projects Modal",
+    "源码优化体检弹窗": "Source Audit Modal",
+    "收起弹窗": "Hide Modal",
+    "默认普通会话，您也可以手动选择设计会话或调度会话。": "Defaults to a normal session; you can also manually choose Design or Scheduling.",
+    "例如：分析一下账单 API 的依赖；排查失败的调度任务；设计一个多租户计费方案…": "e.g. Analyze billing API dependencies; diagnose a failed scheduled task; design a multi-tenant billing flow…",
+    "管理控制台项目": "Manage Console Projects",
+    "仅展示已批准登记的项目（Agent 自建临时仓库与 .worktrees 不会自动混入）。「移出列表」只取消登记，绝不删除本地文件或远端仓库。": "Shows only explicitly approved projects (temporary agent repos and .worktrees are never auto-added). Removing a project only unregisters it and never deletes local files or GitHub remotes.",
+    "发起后台源码优化体检": "Start Background Source Optimization Audit",
+    "免开会话，Hub 后台只读扫描并异构挑刺；筛出高价值存活项后才在「待我处理」发确认卡。": "No chat session required—Hub runs a read-only cross-model audit in the background and posts a decision card only if high-value findings survive."
+  };
+
+  let currentLang = "en";
+  let reloadCount = 0;
+
+  function applyLanguage(lang) {
+    currentLang = lang === "en" ? "en" : "zh-CN";
+    document.documentElement.lang = currentLang;
+    try { localStorage.setItem("nomoto.design.lang", currentLang); } catch (_) {}
+
+    document.querySelectorAll("[data-i18n]").forEach((el) => {
+      if (el.closest("[data-i18n-skip]")) return;
+      const zh = el.getAttribute("data-i18n");
+      el.textContent = currentLang === "en" ? (DICT_EN[zh] || zh) : zh;
+    });
+    document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
+      const zh = el.getAttribute("data-i18n-placeholder");
+      el.setAttribute("placeholder", currentLang === "en" ? (DICT_EN[zh] || zh) : zh);
+    });
+    document.querySelectorAll("[data-i18n-title]").forEach((el) => {
+      const zh = el.getAttribute("data-i18n-title");
+      let val = currentLang === "en" ? (DICT_EN[zh] || zh) : zh;
+      if (zh === "切换到中文" && currentLang === "zh-CN") val = "当前为中文";
+      if (zh === "切换到英文 (English)" && currentLang === "zh-CN") val = "切换到英文 (English)";
+      el.setAttribute("title", val);
+    });
+    document.querySelectorAll("[data-i18n-aria]").forEach((el) => {
+      const zh = el.getAttribute("data-i18n-aria");
+      el.setAttribute("aria-label", currentLang === "en" ? (DICT_EN[zh] || zh) : zh);
+    });
+    document.querySelectorAll("[data-i18n-datalabel]").forEach((el) => {
+      const zh = el.getAttribute("data-i18n-datalabel");
+      el.setAttribute("data-label", currentLang === "en" ? (DICT_EN[zh] || zh) : zh);
+    });
+
+    document.querySelectorAll("[data-set-lang]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.getAttribute("data-set-lang") === currentLang));
+    });
+    document.querySelectorAll("[data-lang-trigger]").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-lang-trigger") === currentLang);
+    });
+    const ringSub = document.getElementById("ring-center-sub");
+    if (ringSub) ringSub.textContent = currentLang === "en" ? "In Progress" : "进行中";
+    const boot = document.getElementById("boot-status");
+    if (boot) {
+      boot.textContent = `html[lang="${currentLang}"] · localStorage="${currentLang}" · ${
+        currentLang === "en" ? "首屏零中文闪烁" : "中文逐字无损还原"
+      }`;
+    }
+  }
+
+  document.querySelectorAll("[data-set-lang]").forEach((btn) => {
+    btn.addEventListener("click", () => applyLanguage(btn.getAttribute("data-set-lang")));
+  });
+  document.querySelectorAll("[data-lang-trigger]").forEach((btn) => {
+    btn.addEventListener("click", () => applyLanguage(btn.getAttribute("data-lang-trigger")));
+  });
+
+  document.querySelectorAll("[data-vp-trigger]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const vp = btn.getAttribute("data-vp-trigger");
+      document.getElementById("viewport-stage").setAttribute("data-vp", vp);
+      document.querySelectorAll("[data-vp-trigger]").forEach((b) => b.classList.toggle("active", b === btn));
+      const map = { "1440": "1440 × 900", "768": "768 × 900 (≤800px)", "390": "390 × 844 (≤560px)" };
+      document.getElementById("vp-indicator").textContent = map[vp] || vp;
+    });
+  });
+
+  document.querySelectorAll("[data-sim-nav]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.getAttribute("data-sim-nav");
+      document.querySelectorAll("[data-view-pane]").forEach((pane) => {
+        pane.hidden = pane.getAttribute("data-view-pane") !== target;
+      });
+      document.querySelectorAll(".navigation .nav-item").forEach((nav) => {
+        nav.classList.toggle("active", nav.getAttribute("data-sim-nav") === target);
+      });
+      document.getElementById("chrome-url").textContent = `http://127.0.0.1:50761/#${target}`;
+    });
+  });
+
+  document.querySelectorAll("[data-open-modal]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-open-modal");
+      const box = document.getElementById("sim-modal-box");
+      box.hidden = false;
+      document.getElementById("close-modal-btn").hidden = false;
+      ["new-session", "manage-projects", "source-audit"].forEach((key) => {
+        document.getElementById(`modal-${key}`).hidden = key !== id;
+      });
+    });
+  });
+  document.getElementById("close-modal-btn").addEventListener("click", () => {
+    document.getElementById("sim-modal-box").hidden = true;
+    document.getElementById("close-modal-btn").hidden = true;
+  });
+
+  document.getElementById("sim-reload-btn").addEventListener("click", () => {
+    reloadCount += 2;
+    let saved = currentLang;
+    try { saved = localStorage.getItem("nomoto.design.lang") || currentLang; } catch (_) {}
+    applyLanguage(saved);
+    document.getElementById("boot-status").textContent =
+      `已模拟连续刷新 ×${reloadCount} · 读取 localStorage="${saved}" → 保持 ${saved === "en" ? "英文模式" : "中文模式"}`;
+  });
+
+  applyLanguage("en");
+</script>
+</body>
+</html>
