@@ -212,6 +212,15 @@ test('CLI：守门失败退出码 1 且 stderr 列出命中文件；成功退出
   const bad = spawnSync('node', [join(REPO, 'scripts/release.mjs'), '--source', root, '--out', join(workdir(), 'x')], { encoding: 'utf8' });
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /src\/app\/k\.mjs/);
+  const cleanRoot = fakeSource();
+  for (const flag of ['source', 'out', 'notes', 'previous-tag', 'notes-file', 'apk', 'dmg']) {
+    const args = flag === 'source'
+      ? [join(REPO, 'scripts/release.mjs'), '--source', '--tarball']
+      : [join(REPO, 'scripts/release.mjs'), '--source', cleanRoot, `--${flag}`, '--tarball'];
+    const missingVal = spawnSync('node', args, { encoding: 'utf8' });
+    assert.equal(missingVal.status, 1);
+    assert.match(missingVal.stderr, new RegExp(`命令行参数 --${flag} 缺少对应值`));
+  }
 });
 
 test('发布脚本自身可通过守门（不含触发自身规则的字面量），package.json 有 release 入口', () => {
@@ -220,4 +229,72 @@ test('发布脚本自身可通过守门（不含触发自身规则的字面量�
   const root = fakeSource();
   put(root, 'scripts/release.mjs', readFileSync(join(REPO, 'scripts/release.mjs'), 'utf8'));
   buildRelease({ sourceRoot: root, outDir: join(workdir(), 'rel') });
+});
+
+test('2.4.2 版本号与多端真实性：控制台根包与锁文件同步 2.4.2，不伪造未发布的桌面端版本', () => {
+  const pkg = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8'));
+  const lock = JSON.parse(readFileSync(join(REPO, 'package-lock.json'), 'utf8'));
+  const desktopPkg = JSON.parse(readFileSync(join(REPO, 'desktop/package.json'), 'utf8'));
+  assert.equal(pkg.version, '2.4.2');
+  assert.equal(lock.version, '2.4.2');
+  assert.equal(lock.packages?.['']?.version, '2.4.2');
+  assert.equal(desktopPkg.version, '2.4.1', '不得伪造尚未发布的 Mac 桌面端 2.4.2 版本');
+});
+
+test('发行说明与附件守门：生成并校验 release-notes-<version>.md，非法说明或缺失显式附件即失败且不留半成品', () => {
+  const root = fakeSource();
+  const base = workdir();
+  const out = join(base, 'rel');
+  const validNotes = '## 新增\n- 支持官方跨网中转地址固定约束。\n\n## 修复\n- 修复设计会话认证环境接线问题。\n';
+
+  const built = buildRelease({
+    sourceRoot: root,
+    outDir: out,
+    tarball: true,
+    sha256sums: true,
+    notes: validNotes,
+    previousTag: 'v1.2.2',
+  });
+  assert.equal(built.releaseNotes, join(base, 'release-notes-1.2.3.md'));
+  assert.match(built.notesSha256, /^[0-9a-f]{64}$/);
+  assert.match(readFileSync(built.releaseNotes, 'utf8'), /## 新增[\s\S]*## 修复/);
+
+  // 控制台 2.4.2 内置发行说明生成与 CLI 参数贯通
+  put(root, 'package.json', JSON.stringify({ name: 'multiagent-autoloop', version: '2.4.2' }));
+  const cliBase = workdir();
+  const cliOut = join(cliBase, 'multiagent-autoloop-2.4.2');
+  const cli = spawnSync('node', [
+    join(REPO, 'scripts/release.mjs'),
+    '--source', root,
+    '--out', cliOut,
+    '--tarball',
+    '--sha256sums',
+    '--release-notes',
+    '--previous-tag', 'v2.4.1',
+    '--json',
+  ], { encoding: 'utf8' });
+  assert.equal(cli.status, 0, cli.stderr);
+  const cliJson = JSON.parse(cli.stdout);
+  assert.equal(cliJson.manifest.version, '2.4.2');
+  assert.equal(existsSync(cliJson.releaseNotes), true);
+  const generatedNotes = readFileSync(cliJson.releaseNotes, 'utf8');
+  assert.match(generatedNotes, /## 新增/);
+  assert.match(generatedNotes, /## 修复/);
+  assert.doesNotMatch(generatedNotes, /DMG.*自身更新|Mac.*自更新/);
+
+  // 非法说明（缺「修复」段或含本机路径或 previousTag 不早于当前版本）必须原子失败，不留半成品
+  for (const badOpts of [
+    { notes: '只写了新增没有修复段', previousTag: 'v2.4.1' },
+    { notes: `## 新增\n- 路径 /${'Users'}/alice/secret\n## 修复\n- 修好了`, previousTag: 'v2.4.1' },
+    { notes: validNotes, previousTag: 'v2.4.2' },
+    { apk: join(cliBase, 'missing-2.4.2.apk') },
+    { dmg: join(cliBase, 'missing-2.4.2.dmg') },
+  ]) {
+    const failBase = workdir();
+    assert.throws(
+      () => buildRelease({ sourceRoot: root, outDir: join(failBase, 'bad'), tarball: true, sha256sums: true, ...badOpts }),
+      ReleaseError
+    );
+    assert.deepEqual(readdirSync(failBase), [], '校验失败不得留下任何半成品文件或目录');
+  }
 });

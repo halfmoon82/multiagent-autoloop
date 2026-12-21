@@ -3,8 +3,8 @@
 // - 合并不自动触发线上发布或 DNS 切换；远端网络同步必须显式带 --confirm-publish。
 // - 支持 --dry-run 本地预检 tag、发布说明（「新增 / 修复」与脱敏）及 <=300MB 资产流式 SHA-256。
 // - 支持 --refresh-stats 解析 OSS/CDN 访问日志，更新零明文 IP 的 SQLite global_sources 并静态回写 index.html。
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { openDownloadStatsDb, updateLandingPageStats } from './lib/oss-download-stats.mjs';
@@ -21,10 +21,66 @@ import {
   validateReleaseNotes,
 } from './lib/oss-release-mirror.mjs';
 
+const CLIENT_PACKAGE_PATHS = Object.freeze({
+  console: 'package.json',
+  app: 'mobile/app/package.json',
+  desktop: 'desktop/package.json',
+});
+const STRICT_SEMVER_RE = /^\d+\.\d+\.\d+$/;
+const ASSET_SEMVER_RE = /(?:^|[-_v])(\d+\.\d+\.\d+)(?=[-_.]|$)/g;
+
+export function inspectClientVersions(sourceRoot) {
+  if (!sourceRoot || typeof sourceRoot !== 'string') {
+    throw new MirrorError('SOURCE_ROOT_REQUIRED', '需要提供有效的仓库根路径以核对各端真实版本');
+  }
+  const root = resolve(sourceRoot);
+  const versions = {};
+  for (const [kind, relPath] of Object.entries(CLIENT_PACKAGE_PATHS)) {
+    const pkgPath = join(root, relPath);
+    if (!existsSync(pkgPath)) {
+      throw new MirrorError('SOURCE_PACKAGE_MISSING', `缺少 ${kind} 端版本声明文件：${relPath}`);
+    }
+    const version = String(JSON.parse(readFileSync(pkgPath, 'utf8'))?.version ?? '').trim();
+    if (!STRICT_SEMVER_RE.test(version)) {
+      throw new MirrorError('INVALID_VERSION', `${relPath} 版本号非法：${version}`);
+    }
+    versions[kind] = version;
+  }
+  return versions;
+}
+
+export function verifyClientReleaseVersion({ sourceRoot, tag, assets = [] } = {}) {
+  const parsed = parseReleaseTag(tag);
+  const versions = inspectClientVersions(sourceRoot);
+  const actual = versions[parsed.kind];
+  if (actual !== parsed.version) {
+    throw new MirrorError(
+      'CLIENT_VERSION_MISMATCH',
+      `${parsed.kind} 端真实版本为 ${actual}（${CLIENT_PACKAGE_PATHS[parsed.kind]}），拒绝伪造或发布不匹配的 ${tag}`
+    );
+  }
+  for (const item of assets) {
+    const name = typeof item === 'object' && item?.name
+      ? String(item.name)
+      : basename(String(typeof item === 'string' ? item : item?.path || ''));
+    const embedded = [...name.matchAll(ASSET_SEMVER_RE)].map(match => match[1]);
+    for (const foundVersion of embedded) {
+      if (foundVersion !== parsed.version) {
+        throw new MirrorError(
+          'ASSET_VERSION_MISMATCH',
+          `发布资产 ${name} 内嵌版本 ${foundVersion} 与目标 ${tag}（${parsed.version}）不一致`
+        );
+      }
+    }
+  }
+  return { tag: parsed.tag, kind: parsed.kind, version: parsed.version, clientVersions: versions };
+}
+
 export async function runMirrorCli(argv = process.argv.slice(2)) {
   const { values } = parseArgs({
     args: argv,
     options: {
+      source: { type: 'string' },
       tag: { type: 'string' },
       'previous-tag': { type: 'string' },
       notes: { type: 'string' },
@@ -81,6 +137,13 @@ export async function runMirrorCli(argv = process.argv.slice(2)) {
     previousTag: values['previous-tag'] || null,
   });
   const assetList = values.asset || [];
+  if (values.source) {
+    verifyClientReleaseVersion({
+      sourceRoot: values.source,
+      tag: values.tag,
+      assets: assetList,
+    });
+  }
 
   if (values['dry-run']) {
     const checked = await inspectAndVerifyLocalAssets(parsedTag.kind, assetList);

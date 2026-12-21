@@ -16,7 +16,7 @@ import {
   syncSingleRelease,
   validateReleaseNotes,
 } from '../scripts/lib/oss-release-mirror.mjs';
-import { runMirrorCli } from '../scripts/oss-release-mirror.mjs';
+import { inspectClientVersions, runMirrorCli, verifyClientReleaseVersion } from '../scripts/oss-release-mirror.mjs';
 import { buildRelease } from '../scripts/release.mjs';
 
 function sha256Hex(buf) {
@@ -447,4 +447,88 @@ test('信任边界加固：GitHub 回读不向任意外链泄露令牌、冲突�
   );
   const persisted = JSON.parse(readFileSync(stateFile, 'utf8'));
   assert.equal(persisted.tags['desktop-v2.1.0'].status, 'partial_failed');
+});
+
+test('多端版本真实性守门（--source）：控制台 v2.4.2 预检通过，拒绝伪造未发布的 desktop-v2.4.2 或混入跨版本资产', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'oss-mirror-242-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const repoRoot = join(import.meta.dirname, '..');
+
+  const versions = inspectClientVersions(repoRoot);
+  assert.equal(versions.console, '2.4.2');
+  assert.equal(versions.desktop, '2.4.1');
+
+  const outDir = join(dir, 'multiagent-autoloop-2.4.2');
+  const built = buildRelease({
+    sourceRoot: repoRoot,
+    outDir,
+    tarball: true,
+    sha256sums: true,
+    releaseNotes: true,
+    previousTag: 'v2.4.1',
+  });
+
+  // 1) 控制台 v2.4.2 带 --source 校验真实版本、发行说明与 SHA256SUMS 全部通过
+  const dry = await runMirrorCli([
+    '--dry-run',
+    '--source', repoRoot,
+    '--tag', 'v2.4.2',
+    '--previous-tag', 'v2.4.1',
+    '--notes-file', built.releaseNotes,
+    '--asset', built.tarball,
+    '--asset', join(outDir, 'manifest.json'),
+    '--asset', built.sha256sums,
+  ]);
+  assert.equal(dry.ok, true);
+  assert.equal(dry.version, '2.4.2');
+  assert.equal(dry.kind, 'console');
+
+  // 2) 拒绝伪造尚未发布的 Mac 桌面端 desktop-v2.4.2（desktop/package.json 仍为 2.4.1）
+  const fakeDmg = join(dir, 'NoMoTo-2.4.2-macOS-arm64.dmg');
+  const fakeDmgSha = `${fakeDmg}.sha256`;
+  writeFileSync(fakeDmg, 'fake-dmg');
+  writeFileSync(fakeDmgSha, `${sha256Hex(Buffer.from('fake-dmg'))}  NoMoTo-2.4.2-macOS-arm64.dmg\n`);
+  await assert.rejects(
+    () => runMirrorCli([
+      '--dry-run',
+      '--source', repoRoot,
+      '--tag', 'desktop-v2.4.2',
+      '--previous-tag', 'desktop-v2.4.1',
+      '--notes', VALID_NOTES,
+      '--asset', fakeDmg,
+      '--asset', fakeDmgSha,
+    ]),
+    err => err instanceof MirrorError && err.code === 'CLIENT_VERSION_MISMATCH'
+  );
+
+  // 3) 拒绝在 v2.4.2 tag 下混入旧版 2.4.1 命名的资产
+  const staleTar = join(dir, 'multiagent-autoloop-2.4.1.tar.gz');
+  writeFileSync(staleTar, 'stale');
+  assert.throws(
+    () => verifyClientReleaseVersion({ sourceRoot: repoRoot, tag: 'v2.4.2', assets: [staleTar] }),
+    err => err instanceof MirrorError && err.code === 'ASSET_VERSION_MISMATCH'
+  );
+
+  // 4) 单端同步控制台 v2.4.2 时，catalog 中已有的 app-v2.4.2 与 desktop-v2.4.1 原样保留，不伪造 desktop-v2.4.2
+  const ossStore = createLocalOssStore(join(dir, 'oss'));
+  const githubStore = makeFakeGithubStore();
+  await ossStore.putAtomic('catalog.json', JSON.stringify({
+    schema: 1,
+    releases: [
+      { tag: 'v2.4.1', kind: 'console', version: '2.4.1', assets: [] },
+      { tag: 'app-v2.4.2', kind: 'app', version: '2.4.2', assets: [] },
+      { tag: 'desktop-v2.4.1', kind: 'desktop', version: '2.4.1', assets: [] },
+    ],
+  }));
+  const synced = await syncSingleRelease({
+    tag: 'v2.4.2',
+    previousTag: 'v2.4.1',
+    notes: readFileSync(built.releaseNotes, 'utf8'),
+    assets: [built.tarball, join(outDir, 'manifest.json'), built.sha256sums],
+    githubStore,
+    ossStore,
+  });
+  assert.equal(synced.catalog.latest.console.tag, 'v2.4.2');
+  assert.equal(synced.catalog.latest.app.tag, 'app-v2.4.2');
+  assert.equal(synced.catalog.latest.desktop.tag, 'desktop-v2.4.1');
 });

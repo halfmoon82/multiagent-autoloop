@@ -1,15 +1,35 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { validateReleaseNotes } from '../scripts/lib/oss-release-mirror.mjs';
 import { buildRelease } from '../scripts/release.mjs';
 
 test('real tarball contains runtime dependencies, mobile assets and portable contracts', { timeout: 180000 }, t => {
   const root = resolve('.');
-  const dir = mkdtempSync(join(root, '.release-smoke-'));
+  const stagingRoot = join(root, '.release-staging');
+  mkdirSync(stagingRoot, { recursive: true });
+  const dir = mkdtempSync(join(stagingRoot, 'smoke-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const result = buildRelease({ sourceRoot: root, outDir: join(dir, 'release'), tarball: true });
+  const result = buildRelease({
+    sourceRoot: root,
+    outDir: join(dir, 'release'),
+    tarball: true,
+    sha256sums: true,
+    releaseNotes: true,
+    previousTag: 'v2.4.1',
+  });
+  assert.equal(result.manifest.version, '2.4.2');
+  assert.equal(existsSync(result.sha256sums), true);
+  assert.equal(existsSync(result.releaseNotes), true);
+  const validated = validateReleaseNotes(readFileSync(result.releaseNotes, 'utf8'), { tag: 'v2.4.2', previousTag: 'v2.4.1' });
+  assert.equal(validated.sha256, result.notesSha256);
+  const sumsText = readFileSync(result.sha256sums, 'utf8');
+  const tarSha = createHash('sha256').update(readFileSync(result.tarball)).digest('hex');
+  assert.match(sumsText, new RegExp(`^${tarSha}  release\\.tar\\.gz$`, 'm'));
+  assert.match(sumsText, new RegExp(`^${result.manifestSha256}  manifest\\.json$`, 'm'));
   const unpack = spawnSync('tar', ['-xzf', result.tarball, '-C', dir], { encoding: 'utf8' });
   assert.equal(unpack.status, 0, unpack.stderr);
   const pkg = join(dir, `${result.manifest.name}-${result.manifest.version}`);
@@ -25,7 +45,14 @@ test('real tarball contains runtime dependencies, mobile assets and portable con
     import { createConsoleServer } from './src/server.mjs';
     import { handleToolCall } from './src/mcp/hub-tools.mjs';
     import { buildSchedulingPrompt } from './src/scheduling-session.mjs';
+    import { readConsoleVersion } from './src/update-check.mjs';
+    import { OFFICIAL_VPN_RELAY_ORIGIN } from './src/app-vpn.mjs';
+    import { createCardRouting } from './src/card-routing.mjs';
     import { existsSync } from 'node:fs';
+    import { resolve } from 'node:path';
+    if (readConsoleVersion(resolve('package.json')) !== '2.4.2') throw new Error('unpacked console version mismatch');
+    if (OFFICIAL_VPN_RELAY_ORIGIN !== 'https://relay.westatement.cn') throw new Error('missing 2.4.2 official relay constant');
+    if (typeof createCardRouting !== 'function') throw new Error('missing 2.4.2 card routing module');
     const hub = http.createServer((req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ seq: 1, lines: [], runs: [], cards: [] })); });
     await new Promise(resolve => hub.listen(0, '127.0.0.1', resolve));
     const server = createConsoleServer({ hubUrl: 'http://127.0.0.1:' + hub.address().port, ownerKey: 'test' }, false);
