@@ -33,6 +33,7 @@ import {
   DEFAULT_MAX_DMG_BYTES,
   DESKTOP_BUNDLE_ID,
   buildDmg,
+  stageDesktopSharedModules,
   readBinarySigningIdentifier,
   verifyBinarySigningIdentifier,
   verifyBuiltDmg,
@@ -173,6 +174,21 @@ function copyCleanDesktopSource(dstDir) {
   cpSync(path.join(DESKTOP_ROOT, 'package.json'), path.join(dstDir, 'package.json'));
   cpSync(path.join(DESKTOP_ROOT, 'src'), path.join(dstDir, 'src'), { recursive: true });
 }
+
+test('安装资源布局包含 VPN 客户端的完整模块依赖', t => {
+  const tmp = makeTempDir();
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const resources = path.join(tmp, 'NoMoTo.app/Contents/Resources');
+  const appSrc = path.join(resources, 'app/src');
+  mkdirSync(appSrc, { recursive: true });
+  cpSync(path.join(DESKTOP_ROOT, 'src/vpn-client.mjs'), path.join(appSrc, 'vpn-client.mjs'));
+  stageDesktopSharedModules(resources);
+  const load = () => spawnSync(process.execPath, ['--input-type=module', '-e', 'await import(process.argv[1])', path.join(appSrc, 'vpn-client.mjs')], { encoding: 'utf8' });
+  const ok = load();
+  assert.equal(ok.status, 0, ok.stderr);
+  rmSync(path.join(resources, 'src/device-auth.mjs'));
+  assert.notEqual(load().status, 0, '缺少共享模块时必须检测到加载失败');
+});
 
 test('定稿新 Logo 生成满幅无白底 .icns 及透明单色菜单栏模板图（#1239 默认源切至鸿蒙定稿母版）', { skip: !IS_MAC_ARM64 }, t => {
   const tmp = makeTempDir();
