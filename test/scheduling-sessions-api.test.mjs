@@ -674,3 +674,71 @@ test('audit-opt-5: web archived views render transcriptCount from summaries and 
   assert.match(textOf(failedCard), /转录 14 条/);
   assert.match(textOf(failedCard), /该存档文件已损坏/);
 });
+
+test('Web 与移动端/Mac 并发创建同一设计会话时幂等合并为同一会话，不重复派生 ACP 进程', async () => {
+  const { createDeviceStore } = await import('../src/device-auth.mjs');
+  const { fakeAcp } = await import('./fake-acp.mjs');
+  const root = mkdtempSync(path.join(tmpdir(), 'api-concurrent-design-'));
+  const repo = path.join(root, 'demo-design-repo');
+  mkdirSync(path.join(repo, '.git'), { recursive: true });
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [], elsewhere: [] }));
+
+  const launchGate = Promise.withResolvers();
+  let spawnCount = 0;
+  const manager = new SchedulingSessionManager({
+    hubScheduling: false,
+    cwd: root,
+    adapterPath: '/fixed/codex-acp.js',
+    archiveRoot: root,
+    sessionLaunch: async () => {
+      await launchGate.promise;
+      return { use: 'acp', platform: 'antigravity', label: 'Antigravity', command: ['/fixed/agy', 'acp'] };
+    },
+    spawnFn: () => {
+      spawnCount += 1;
+      return fakeAcp().child;
+    },
+  });
+  const origStart = manager.start.bind(manager);
+  let startEntered = 0;
+  manager.start = (...args) => {
+    startEntered += 1;
+    if (startEntered >= 2) queueMicrotask(() => launchGate.resolve());
+    return origStart(...args);
+  };
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const bound = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'Mac', platform: 'macOS' });
+  const server = createConsoleServer({ ...config, root, rulesFile, projectRoots: [root], deviceAuth }, manager);
+  const url = await listen(server);
+  try {
+    const payload = JSON.stringify({ kind: 'design', project: repo, prompt: '跨端并发防重验证' });
+    const webReq = fetch(`${url}/api/scheduling-sessions`, {
+      method: 'POST',
+      headers: { ...writeHeaders, origin: url },
+      body: payload,
+    });
+    const mobileReq = fetch(`${url}/api/mobile/sessions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-console-request': '1',
+        'x-device-token': bound.deviceToken,
+        'x-forwarded-proto': 'https',
+        'x-app-vpn-forward': '1',
+      },
+      body: payload,
+    });
+    const [webRes, mobileRes] = await Promise.all([webReq, mobileReq]);
+    assert.equal(webRes.status, 201);
+    assert.equal(mobileRes.status, 201);
+    const [webSession, mobileSession] = await Promise.all([webRes.json(), mobileRes.json()]);
+    assert.equal(webSession.id, mobileSession.id, '跨端相同并发创建必须返回同一会话 ID');
+    assert.equal(spawnCount, 1, '不得重复派生第二个 ACP 进程');
+    assert.equal(manager.list().length, 1);
+  } finally {
+    launchGate.resolve();
+    await close(server);
+    manager.dispose();
+  }
+});

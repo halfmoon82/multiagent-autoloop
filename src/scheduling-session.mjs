@@ -2,7 +2,8 @@ import { ChildProcess, spawn, execFile } from 'node:child_process';
 import { isRestartActive } from './service-restart.mjs';
 import { existsSync, statSync, lstatSync, readFileSync, writeFileSync, renameSync, readdirSync, realpathSync, mkdirSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
+import { parseEnv } from 'node:util';
 import { appendFileSync } from 'node:fs';
 import { decideByKind, mergeCall, detectPrCreated, isReadOnlyInspectionCommand } from './session-permission.mjs';
 import { buildReviewRequest } from './pr-review-chain.mjs';
@@ -66,6 +67,74 @@ const antigravityModelConfig = model => {
   return match ? { model: match[1], thoughtLevel: match[2] } : { model, thoughtLevel: null };
 };
 const isAntigravityLaunch = launch => launch?.use === 'acp' && (path.basename(launch.command?.[0] || '') === 'agy' || /^antigravity(?:-tier-(?:light|standard|heavy))?$/.test(launch.platform || ''));
+const ANTIGRAVITY_AUTH_ENV_KEYS = Object.freeze([
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_GEMINI_BASE_URL',
+  'GOOGLE_GENAI_USE_VERTEXAI',
+  'GOOGLE_GENAI_USE_GCA',
+  'GOOGLE_CLOUD_PROJECT',
+  'GOOGLE_CLOUD_LOCATION',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'AGY_LLM_GATEWAY_URL',
+  'AGY_LLM_GATEWAY_API_KEY',
+  'AGY_LLM_GATEWAY_WIRE_PROTOCOL',
+  'AGY_LLM_GATEWAY_MODELS',
+  'AGY_LLM_GATEWAY_TIER_PRO',
+  'AGY_LLM_GATEWAY_TIER_FLASH',
+  'AGY_LLM_GATEWAY_TIER_FLASH_LITE',
+]);
+const ANTIGRAVITY_STRIPPED_ENV_KEYS = Object.freeze([
+  'LOVBROWSER_ANTIGRAVITY_FULL_PERMISSIONS',
+  'LOVBROWSER_ANTIGRAVITY_CLI_MODEL',
+  'ANTIGRAVITY_AGENT',
+  'ANTIGRAVITY_CONVERSATION_ID',
+  'ANTIGRAVITY_ROOT_CONVERSATION_ID',
+  'ANTIGRAVITY_TRAJECTORY_ID',
+  'ANTIGRAVITY_CSRF_TOKEN',
+  'ANTIGRAVITY_LS_ADDRESS',
+  'ANTIGRAVITY_LS_VERSION',
+  'ANTIGRAVITY_SOURCE_METADATA',
+]);
+
+function readAntigravityAuthEnvFiles(home) {
+  const resolvedHome = home ? path.resolve(String(home)) : '';
+  if (!resolvedHome) return {};
+  const candidates = [
+    path.join(resolvedHome, '.gemini', 'antigravity-cli', '.env'),
+    path.join(resolvedHome, '.gemini', '.env'),
+  ];
+  const out = {};
+  for (const file of candidates) {
+    try {
+      const parsed = parseEnv(readFileSync(file, 'utf8'));
+      for (const key of ANTIGRAVITY_AUTH_ENV_KEYS) {
+        if (!out[key] && typeof parsed[key] === 'string' && parsed[key].trim()) {
+          out[key] = parsed[key].trim();
+        }
+      }
+    } catch { /* ignore missing or unreadable env file; never log secrets */ }
+  }
+  return out;
+}
+
+export function hydrateServiceAntigravityAuthEnv(targetEnv = process.env, { home = null } = {}) {
+  if (!targetEnv || typeof targetEnv !== 'object') return targetEnv;
+  const effectiveHome = home || targetEnv.HOME || homedir();
+  const fromFiles = readAntigravityAuthEnvFiles(effectiveHome);
+  for (const key of ANTIGRAVITY_AUTH_ENV_KEYS) {
+    if ((!targetEnv[key] || !String(targetEnv[key]).trim()) && fromFiles[key]) {
+      targetEnv[key] = fromFiles[key];
+    }
+  }
+  return targetEnv;
+}
+
+export function prepareAntigravitySessionEnv(baseEnv, { home = null } = {}) {
+  const env = { ...baseEnv };
+  for (const key of ANTIGRAVITY_STRIPPED_ENV_KEYS) delete env[key];
+  return hydrateServiceAntigravityAuthEnv(env, { home: home || env.HOME || homedir() });
+}
 const authenticationFailure = message => /auth(?:entication|orization)?[ _:-]*(?:failed|failure|required|error)|unauthori[sz]ed|(?:invalid|expired|missing)[ _:-]*(?:credentials?|token|api.?key)|(?:credentials?|token).*(?:invalid|expir)|(?:log.?in|sign.?in)[ _:-]*(?:required|failed)|please (?:log.?in|sign.?in)|not (?:authenticated|logged in)|(?:登录|认证).*(?:失败|过期|失效)/i.test(message || '');
 
 // ACP cancel/close 请求必须带超时：对端（实证为 agy acp，2026-12-06 两个会话永久卡在
@@ -459,7 +528,7 @@ function defaultReviewDispatch(hubConfig) {
 export const PLAN_APPROVED_NOTIFY_TEXT = '【控制台】主人已在界面确认计划并放行落盘：现在可以写工作区，请按 AGENTS.md §10 立即落盘并登记 GitHub 事项；docs/dag-plans/<plan>.json 顶层必须带 "status": "confirmed"，多业务节点计划必须包含 integration-review（"integration_review": true, "files": []）。';
 
 export class SchedulingSessionManager {
-  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false, summarizeTitle = null, titleTimeoutMs = 8000, sessionPlugins = null, dagService = null, designConfirm = null, consoleDir = null, projectRoots = null, rulesFile = null, dagCreateWaitMs = undefined } = {}) {
+  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, userHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false, summarizeTitle = null, titleTimeoutMs = 8000, sessionPlugins = null, dagService = null, designConfirm = null, consoleDir = null, projectRoots = null, rulesFile = null, dagCreateWaitMs = undefined } = {}) {
     this.cwd = path.resolve(cwd);
     this.designConfirm = designConfirm;
     // 本机 worker 容量：只用来把排队原因说准（同会话/同规则/容量满），不参与调度裁定；缺失时界面不编造数字。
@@ -487,6 +556,11 @@ export class SchedulingSessionManager {
     this.now = now;
     this.sessions = new Map();
     this.startingHubSessions = new Map();
+    this.startingAcpSessions = new Map();
+    this.userHome = userHome ? path.resolve(String(userHome)) : null;
+    if (realAcpDefaults && !backgroundWorker) {
+      hydrateServiceAntigravityAuthEnv(process.env, { home: this.userHome || process.env.HOME || homedir() });
+    }
     // 会话存档：写穿到运行目录，重启后留档可继续；不可用时降级为纯内存。
     this.archive = archiveRoot ? new SessionArchive(archiveRoot) : null;
     // 运行目录（AGENT_AUTOLOOP_HOME）：资料文件、dag-runs、rules.json、worker/runs 都在这里；
@@ -891,9 +965,42 @@ export class SchedulingSessionManager {
       if (duplicate) throw new SchedulingSessionError(`项目 ${projectId} 已有进行中的${SESSION_KIND_LABELS[sessionKind]}（${duplicate.id.slice(0, 8)}），请先关闭再开启`, { status: 409, conflict: { sessionId: duplicate.id, kind: sessionKind, project: projectId } });
       // Hub already limits workers through worker.capacity. A bridge child is the
       // execution of its parent, not an additional user-created conversation.
-      if (!workerLaunch && [...this.sessions.values()].filter(session => !session.workerSession).length >= this.maxSessions) throw new SchedulingSessionError(`最多同时开启 ${this.maxSessions} 个会话`);
+      const inFlightUserCount = [...this.startingAcpSessions.values()].filter(item => item !== acpStartup).length;
+      if (!workerLaunch && [...this.sessions.values()].filter(session => !session.workerSession).length + inFlightUserCount >= this.maxSessions) throw new SchedulingSessionError(`最多同时开启 ${this.maxSessions} 个会话`);
     };
+    let acpStartup = null;
     checkSlot();
+    const trackAcpStart = !workerLaunch && !workerReceiptRepair && !(sessionKind === 'scheduling' && this.hubScheduling);
+    let acpSlotKey = null;
+    let acpDone = null;
+    if (trackAcpStart) {
+      const acpFingerprint = JSON.stringify([
+        sessionKind,
+        sessionCwd,
+        platform || null,
+        String(prompt ?? '').trim(),
+        continuedFrom,
+        Boolean(planApproved),
+        Array.isArray(attachments)
+          ? attachments.map(a => [a?.name || '', a?.type || '', createHash('sha256').update(String(a?.data || '')).digest('hex')])
+          : [],
+      ]);
+      const existingAcp = [...this.startingAcpSessions.values()].find(
+        item => item.sessionKind === sessionKind && (item.projectId === projectId || item.sessionCwd === sessionCwd),
+      );
+      if (existingAcp) {
+        if (existingAcp.fingerprint !== acpFingerprint) {
+          throw new SchedulingSessionError(`项目 ${projectId} 已有进行中的${SESSION_KIND_LABELS[sessionKind]}正在创建，请稍后重试`, { status: 409 });
+        }
+        return existingAcp.promise;
+      }
+      acpSlotKey = `${sessionKind}:${sessionCwd}`;
+      acpDone = Promise.withResolvers();
+      acpDone.promise.catch(() => {});
+      acpStartup = { sessionKind, projectId, sessionCwd, fingerprint: acpFingerprint, promise: acpDone.promise };
+      this.startingAcpSessions.set(acpSlotKey, acpStartup);
+    }
+    try {
     // 新建会话随首轮带附件：冲突/上限校验通过后才落盘（目录用独立 id，会话 id 此时尚未生成），清单附在用户原话后。
     if (Array.isArray(attachments) && attachments.length) {
       if (!this.runtimeRoot) throw new SchedulingSessionError('会话附件存储不可用', { status: 500 });
@@ -960,7 +1067,10 @@ export class SchedulingSessionManager {
     checkSlot();
     if (platform && !launch) throw new SchedulingSessionError(`所选平台「${platform}」不可用于${SESSION_KIND_LABELS[sessionKind]}（未登记、只读或缺少启动命令）`, { status: 400 });
     const use = launch?.use || 'codex';
-    const env = { ...process.env, NO_BROWSER: process.env.NO_BROWSER || '1' };
+    const baseChildEnv = { ...process.env, NO_BROWSER: process.env.NO_BROWSER || '1' };
+    const env = isAntigravityLaunch(launch)
+      ? prepareAntigravitySessionEnv(baseChildEnv, { home: this.userHome || process.env.HOME || homedir() })
+      : baseChildEnv;
     let record;
     const nativeGuard = launch?.fullAccess?.guardedNative && launch.fullAccess.enabled && !workerReceiptRepair
       ? await NativePermissionBridge.create({ directory: path.join(this.codexHomeDir, 'permission-bridges'),
@@ -1230,7 +1340,9 @@ export class SchedulingSessionManager {
       if (ponytailMode === 'dev') startupBlocks.push(PONYTAIL_DEV_PROMPT);
       if (johariBlock) startupBlocks.push(johariBlock);
       this.#runTurn(record, text, startupBlocks);
-      return toPublicSession(record);
+      const publicSession = toPublicSession(record);
+      acpDone?.resolve(publicSession);
+      return publicSession;
     } catch (error) {
       this.#recordRuntimeValidation(record, false, error);
       record.status = 'error';
@@ -1240,6 +1352,12 @@ export class SchedulingSessionManager {
       throw new SchedulingSessionError(`${openLabel}：${record.error}`, { status: 502 });
     } finally {
       workerSignal?.removeEventListener('abort', abortStartup);
+    }
+    } catch (outerError) {
+      acpDone?.reject(outerError);
+      throw outerError;
+    } finally {
+      if (acpSlotKey) this.startingAcpSessions.delete(acpSlotKey);
     }
   }
 

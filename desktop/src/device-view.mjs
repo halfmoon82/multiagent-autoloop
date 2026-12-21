@@ -161,6 +161,11 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
       const uncertainAudit = () => Response.json({
         error: '控制台响应超时，体检可能已在后台开始，请在列表里查看', code: 'SOURCE_AUDIT_START_UNCERTAIN',
       }, { status: 502 });
+      const creatingSession = request.method === 'POST' && pathname === '/api/scheduling-sessions';
+      const uncertainSessionCreate = () => Response.json({
+        error: '控制台响应超时或连接中断，会话可能已在后台创建，请先刷新会话列表确认，避免重复创建',
+        code: 'SESSION_CREATE_UNCERTAIN',
+      }, { status: 502 });
       const headers = { 'x-device-token': token, 'x-console-request': '1' };
       const contentType = request.headers.get('content-type');
       if (contentType) headers['content-type'] = contentType;
@@ -175,12 +180,12 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
       // 一键探测含真实模型请求（单模型上限 40s），不能用普通 JSON 30s 超时掐断。
       const timeoutMs = remote.endsWith('/admin/platform-models/probe') ? Math.max(jsonTimeoutMs, 120000) : jsonTimeoutMs;
       const signal = download ? request.signal : AbortSignal.any([request.signal, AbortSignal.timeout(timeoutMs)]);
+      let response, payload, jsonRead = false;
       try {
         const body = request.body ? { body: request.body, duplex: 'half' } : {};
         const options = {
           method: request.method === 'HEAD' ? 'GET' : request.method, headers, redirect: 'error', signal, ...body,
         };
-        let response, payload, jsonRead = false;
         for (let attempt = 0; ; attempt += 1) {
           try {
             response = await sendToConsole(remote + search, options);
@@ -245,8 +250,12 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
           ...downloadHeaders,
           ...(!inlineType ? { 'content-disposition': response.headers.get('content-disposition') || 'attachment' } : {}),
         } });
-      } catch {
-        return startingAudit ? uncertainAudit() : fail(502, '无法连接控制台设备接口');
+      } catch (error) {
+        if (startingAudit) return uncertainAudit();
+        if (creatingSession && (!request.signal?.aborted && (signal?.aborted || error?.code === 'RESPONSE_STREAM_ERROR'))) {
+          return uncertainSessionCreate();
+        }
+        return fail(502, '无法连接控制台设备接口');
       }
     }
 

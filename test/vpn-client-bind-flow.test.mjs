@@ -770,3 +770,195 @@ test('保活连接与并发清理回归：空闲 keep-alive 连接不挂起服�
     });
   }
 });
+
+test('Mac 通道桥与设备视图创建会话防重：慢启动直连不因短超时二次重发中转，应用层 502 原样透传不误判离线不重发，断网直连自动切中转单次创建', async t => {
+  const { createVpnClientBridge } = await import('../desktop/src/vpn-client.mjs');
+  const { createDeviceView, DEVICE_VIEW } = await import('../desktop/src/device-view.mjs');
+  const { SchedulingSessionError } = await import('../src/scheduling-session.mjs');
+
+  const vpnDataDir = makeTempDir('mac-dedup-vpn-');
+  const pushDataDir = makeTempDir('mac-dedup-push-');
+  const consoleRoot = makeTempDir('mac-dedup-root-');
+  const clientDir = makeTempDir('mac-dedup-client-');
+  const repoDir = path.join(consoleRoot, 'demo-project');
+  writeFileSync(path.join(consoleRoot, 'rules.json'), JSON.stringify({ sources: { local: { name: '本机' } }, agents: {}, rules: [] }));
+  rmSync(repoDir, { recursive: true, force: true });
+  writeFileSync(path.join(consoleRoot, 'placeholder'), '');
+  const { mkdirSync } = await import('node:fs');
+  mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+
+  let hub;
+  let vpnService;
+  let consoleServer;
+  let clientBridge;
+  t.after(async () => {
+    await teardownResources({
+      bridges: [clientBridge],
+      servers: [consoleServer, vpnService?.server, hub?.server],
+      dirs: [vpnDataDir, pushDataDir, consoleRoot, clientDir],
+    });
+  });
+
+  hub = await fakeHub((req, res) => {
+    if (req.url.startsWith('/v1/state')) {
+      return json(res, { seq: 1, totals: {}, cards: [], agents: [], channels: [], lines: [], runs: [], timers: [] });
+    }
+    return json(res, { ok: true });
+  });
+  vpnService = createVpnServiceServer({ dataDir: vpnDataDir, pushDataDir });
+  const relayOrigin = await listenHttpServer(vpnService.server);
+
+  let startBehavior = async () => ({ id: 'sess-1', kind: 'design', status: 'running' });
+  const startCalls = [];
+  const fakeSessions = {
+    list() { return []; },
+    async listArchived() { return []; },
+    restoreFromArchive() {},
+    dispose() {},
+    async start(opts) {
+      startCalls.push({ kind: opts.kind, prompt: opts.prompt, project: opts.project });
+      return startBehavior(opts);
+    },
+  };
+
+  consoleServer = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'owner-secret',
+    sourceKey: 'source-secret',
+    root: consoleRoot,
+    rulesFile: path.join(consoleRoot, 'rules.json'),
+    projectRoots: [consoleRoot],
+    consoleName: 'Mac 防重控制台',
+    wifiPair: { allowLoopback: true, bindHost: '127.0.0.1' },
+    appVpn: { lanBindHost: '127.0.0.1' },
+  }, fakeSessions);
+  const consoleUrl = await listen(consoleServer);
+  const adminHeaders = { 'content-type': 'application/json', 'x-console-request': '1', origin: consoleUrl };
+
+  const enableRes = await fetch(`${consoleUrl}/api/devices/vpn`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ enabled: true, relayOrigin }),
+  });
+  assert.equal(enableRes.status, 200);
+
+  const wifiGen = await (await fetch(`${consoleUrl}/api/devices/bindings`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ mode: 'wifi' }),
+  })).json();
+
+  clientBridge = createVpnClientBridge({ dir: clientDir, directTimeoutMs: 120 });
+  const bound = await clientBridge.pairWithSixDigitCode({
+    host: '127.0.0.1',
+    tcpPort: wifiGen.wifiPair.tcpPort,
+    pairCode: wifiGen.pairCode,
+    name: 'Mac 客户端测试机',
+    platform: 'macOS',
+  });
+
+  let currentMeta = {
+    id: bound.consoleId,
+    consoleId: bound.consoleId,
+    origin: bound.lanOrigin,
+    peerId: bound.peerId,
+    hostPubKeyFp: bound.hostPubKeyFp,
+    lanOrigin: bound.lanOrigin,
+    vpnRoute: bound.vpnRoute,
+    vpnTicket: bound.vpnTicket,
+  };
+  const makeView = (timeoutMs = 3000) => createDeviceView({
+    consoleId: bound.consoleId,
+    canAccess: () => true,
+    vpnClient: clientBridge,
+    jsonTimeoutMs: timeoutMs,
+    bindingStore: {
+      getConsole: () => currentMeta,
+      getDeviceToken: () => bound.deviceToken,
+    },
+  });
+  const macView = makeView(3000);
+
+  // 1) 直连可达但 ACP 会话创建耗时 350ms（超过 directTimeoutMs=120ms）：必须在直连一次完成，严禁中途掐断并重发到官方中转造成二次创建
+  startCalls.length = 0;
+  startBehavior = async opts => {
+    await new Promise(r => setTimeout(r, 350));
+    return { id: 'sess-slow-direct', kind: opts.kind, project: opts.project, status: 'running' };
+  };
+  const slowDirectRes = await macView(new Request(`${DEVICE_VIEW}api/scheduling-sessions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'design', project: repoDir, prompt: '慢启动直连防重' }),
+  }));
+  assert.equal(slowDirectRes.status, 201);
+  assert.equal((await slowDirectRes.json()).id, 'sess-slow-direct');
+  assert.equal(startCalls.length, 1, '直连慢创建只能向控制台发送 1 次请求，不得回退中转重复创建');
+  assert.equal(clientBridge.getRouteState(bound.consoleId).state, 'p2p');
+
+  // 2) 控制台返回应用层 502（如 Authentication required，经移动写网关脱敏为 502 JSON）：直连与官方中转都必须原样返回错误、不误标离线、不二次重发
+  startCalls.length = 0;
+  startBehavior = async () => {
+    throw new SchedulingSessionError('开启会话失败（设计会话，已按只读 + Plan Mode 要求关闭）：Authentication required', { status: 502 });
+  };
+  const direct502 = await macView(new Request(`${DEVICE_VIEW}api/scheduling-sessions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'design', project: repoDir, prompt: '认证报错直连反馈' }),
+  }));
+  assert.equal(direct502.status, 502);
+  assert.match((await direct502.json()).error, /操作暂时不可用/);
+  assert.equal(startCalls.length, 1, '直连收到控制台应用层 502 时严禁回退中转再发第二次 POST');
+  assert.equal(clientBridge.getRouteState(bound.consoleId).state, 'p2p', '应用层 502 不得误标为目标电脑离线');
+
+  clientBridge.setDirectBlockedForTest(bound.consoleId, true);
+  startCalls.length = 0;
+  const relay502 = await macView(new Request(`${DEVICE_VIEW}api/scheduling-sessions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'design', project: repoDir, prompt: '认证报错中转反馈' }),
+  }));
+  assert.equal(relay502.status, 502);
+  assert.match((await relay502.json()).error, /操作暂时不可用/);
+  assert.equal(startCalls.length, 1, '官方中转收到控制台应用层 502 时只能发送 1 次');
+  assert.equal(clientBridge.getRouteState(bound.consoleId).state, 'relay', '官方中转透传应用层 502 不得误标离线');
+
+  // 3) 局域网直连端口不可达（离家切外网）：在发送 HTTP POST 前探测不可达并无缝切官方中转单次创建成功
+  clientBridge.setDirectBlockedForTest(bound.consoleId, false);
+  const deadPortServer = net.createServer();
+  const deadPort = await new Promise(resolve => deadPortServer.listen(0, '127.0.0.1', () => {
+    const p = deadPortServer.address().port;
+    deadPortServer.close(() => resolve(p));
+  }));
+  currentMeta = { ...currentMeta, lanOrigin: `http://127.0.0.1:${deadPort}` };
+  // 刷新桥内缓存的 lanOrigin：断开旧 peer 让新请求按不可达直连 -> 官方中转走通
+  clientBridge.disconnectConsolePeer(bound.consoleId);
+  startCalls.length = 0;
+  startBehavior = async opts => ({ id: 'sess-via-relay', kind: opts.kind, project: opts.project, status: 'running' });
+  const failoverCreateRes = await macView(new Request(`${DEVICE_VIEW}api/scheduling-sessions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'design', project: repoDir, prompt: '跨网中转单次创建' }),
+  }));
+  assert.equal(failoverCreateRes.status, 201);
+  assert.equal((await failoverCreateRes.json()).id, 'sess-via-relay');
+  assert.equal(startCalls.length, 1, '直连不可达切官方中转必须仅在控制台执行 1 次创建');
+  assert.equal(clientBridge.getRouteState(bound.consoleId).state, 'relay');
+
+  // 4) 客户端等待创建响应超时时返回明确 SESSION_CREATE_UNCERTAIN 提示，防止盲目二次点击重复创建
+  startCalls.length = 0;
+  startBehavior = async () => {
+    await new Promise(r => setTimeout(r, 250));
+    return { id: 'sess-late', kind: 'normal', project: repoDir, status: 'running' };
+  };
+  const shortTimeoutView = makeView(80);
+  const uncertainRes = await shortTimeoutView(new Request(`${DEVICE_VIEW}api/scheduling-sessions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'normal', project: repoDir, prompt: '客户端超时提示' }),
+  }));
+  assert.equal(uncertainRes.status, 502);
+  const uncertainBody = await uncertainRes.json();
+  assert.equal(uncertainBody.code, 'SESSION_CREATE_UNCERTAIN');
+  assert.match(uncertainBody.error, /刷新/);
+  assert.equal(startCalls.length, 1, '超时中止后不得在中转补发第二次创建');
+});
