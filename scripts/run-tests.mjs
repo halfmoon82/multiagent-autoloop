@@ -36,14 +36,19 @@ const files = positionals.length ? positionals : globSync('test/*.test.mjs', { c
 // 运行时变量；测试会因此读写真实运行目录，约百项用例假失败（卡 406：worker 反复
 // 追查这些假失败直到会话超时）。测试一律在干净环境下跑，需要的用例自行设置。
 function testEnv(env) {
-  return Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('AGENT_AUTOLOOP_')));
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('AGENT_AUTOLOOP_') && key !== 'CODEX_HOME'));
 }
 
 const code = await withSandbox(async (tmp) => {
+  const env = testEnv(process.env);
+  if (!env.PLAYWRIGHT_BROWSERS_PATH && env.HOME && process.platform !== 'win32') {
+    const cache = process.platform === 'darwin' ? join(env.HOME, 'Library', 'Caches') : (env.XDG_CACHE_HOME || join(env.HOME, '.cache'));
+    env.PLAYWRIGHT_BROWSERS_PATH = join(cache, 'ms-playwright');
+  }
   const child = spawn(process.execPath, ['--test', ...options, '--', ...files], {
     stdio: 'inherit',
     cwd: root,
-    env: { ...testEnv(process.env), TMPDIR: tmp, TMP: tmp, TEMP: tmp },
+    env: { ...env, HOME: tmp, TMPDIR: tmp, TMP: tmp, TEMP: tmp },
   });
 
   const forward = (sig) => {
