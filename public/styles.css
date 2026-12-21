@@ -477,6 +477,8 @@ html[data-shell="harmony"][data-fold-mode="outer"] .navigation .nav-item{positio
 html[data-shell="harmony"][data-fold-mode="outer"] .navigation .nav-item.active{background:var(--accent-soft);color:var(--accent-dark);font-weight:700}
 html[data-shell="harmony"][data-fold-mode="outer"] .navigation .count{position:absolute;top:2px;right:8px;margin:0;padding:0 4px;font-size:9.5px;line-height:14px;min-width:14px;height:14px}
 html[data-shell="harmony"][data-fold-mode="outer"] main{margin-left:0;width:100%;padding:12px 10px 72px}
+html[data-shell="harmony"][data-fold-mode="outer"][data-keyboard-open] .navigation{display:none}
+html[data-shell="harmony"][data-fold-mode="outer"][data-keyboard-open] main{padding-bottom:12px}
 html[data-shell="harmony"][data-fold-mode="outer"] .session-layout{grid-template-columns:minmax(0,1fr)!important}
 html[data-shell="harmony"][data-fold-mode="outer"] #session-sidebar{border-right:0;border-bottom:0}
 html[data-shell="harmony"][data-fold-mode="outer"] .session-items{max-height:none}

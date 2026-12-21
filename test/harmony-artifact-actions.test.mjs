@@ -217,3 +217,21 @@ test('DOM 固化：鸿蒙壳层标签栏按键复用不整棵重建，编辑中�
   assert.match(src, /document\.activeElement\s*!==\s*bindInput/, '绑定码输入框聚焦编辑时不得被 pendingBindUri 覆盖');
   assert.match(src, /listEl\.scrollTop\s*=\s*prevScrollTop/, '下载列表重绘后应恢复滚动位置');
 });
+
+test('大文件下载（#1275）：按 Range 分块取回，避免整包单次响应撞上中转上限', () => {
+  const src = readRepoText('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  assert.match(src, /ARTIFACT_DOWNLOAD_CHUNK_BYTES\s*=\s*8 \* 1024 \* 1024/);
+  assert.match(src, /'range':\s*`bytes=0-\$\{ARTIFACT_DOWNLOAD_CHUNK_BYTES - 1\}`/, '首块带 Range');
+  assert.match(src, /res\.status === 206/, '对端支持 Range 时走分块');
+  assert.match(src, /parseContentRangeTotal\(readResponseHeader\(res, 'content-range'\)\)/, '从 content-range 读总大小');
+  assert.match(src, /total > ARTIFACT_MAX_DOWNLOAD_BYTES/, '分配整块内存前先校验 300MB 上限');
+  assert.match(src, /part\.status !== 206/, '后续块必须是 206，否则报错而非拼出残缺文件');
+});
+
+test('键盘遮挡（#1272）：鸿蒙外屏文本框聚焦时收起 fixed 底部导航', () => {
+  const app = readRepoText('public/app.mjs');
+  const css = readRepoText('public/styles.css');
+  assert.match(app, /addEventListener\('focusin'[\s\S]*?setAttribute\('data-keyboard-open', '1'\)/);
+  assert.match(app, /addEventListener\('focusout'[\s\S]*?removeAttribute\('data-keyboard-open'\)/);
+  assert.match(css, /html\[data-shell="harmony"\]\[data-fold-mode="outer"\]\[data-keyboard-open\] \.navigation\{display:none\}/);
+});

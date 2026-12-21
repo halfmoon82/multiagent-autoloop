@@ -448,6 +448,26 @@ const ARTIFACT_MIME_BY_EXT: Record<string, string> = {
 };
 const ARTIFACT_MAX_PREVIEW_BYTES = 20 * 1024 * 1024;
 const ARTIFACT_MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024;
+const ARTIFACT_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+
+function readResponseHeader(res: HarmonyHttpResponse, name: string): string {
+  let found = '';
+  const headers = res.headers;
+  if (headers && headers.forEach) {
+    headers.forEach((value: string, key: string) => {
+      if (key.toLowerCase() === name) found = value;
+    });
+  }
+  return found;
+}
+
+// "bytes 0-8388607/134217728" → 134217728；解析不出返回 0。
+function parseContentRangeTotal(value: string): number {
+  const slash = value.lastIndexOf('/');
+  if (slash < 0) return 0;
+  const total = Number(value.slice(slash + 1).trim());
+  return Number.isSafeInteger(total) && total > 0 ? total : 0;
+}
 
 export function validateArtifactActionInput(input: ArtifactActionInput): ValidatedArtifactInput {
   const sessionId = String(input?.sessionId ?? '').trim();
@@ -1272,15 +1292,49 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     }
     const fileName = clean.path.split('/').pop() ?? 'download';
     try {
-      const res = await deps.tunnelClient.fetchForConsole(
-        cleanId,
-        `/api/mobile/sessions/${encodeURIComponent(clean.sessionId)}/download?path=${encodeURIComponent(clean.path)}`,
-      );
+      const downloadPath = `/api/mobile/sessions/${encodeURIComponent(clean.sessionId)}/download?path=${encodeURIComponent(clean.path)}`;
+      // 大文件整包一次取回会撞上中转的单次响应上限/超时（128MB APK 报 502），
+      // 所以按 Range 分块取；对端不支持 Range 时第一块返回 200，等同整包下载。
+      const firstHeaders: Record<string, string> = { 'range': `bytes=0-${ARTIFACT_DOWNLOAD_CHUNK_BYTES - 1}` };
+      const firstInit: HarmonyFetchInit = { headers: firstHeaders };
+      const res = await deps.tunnelClient.fetchForConsole(cleanId, downloadPath, firstInit);
       if (!res.ok) {
         const failRes: ArtifactDownloadResult = { ok: false, error: `下载失败（${res.status}）` };
         return failRes;
       }
-      const bytes = new Uint8Array(await res.arrayBuffer());
+      let bytes = new Uint8Array(await res.arrayBuffer());
+      if (res.status === 206) {
+        const total = parseContentRangeTotal(readResponseHeader(res, 'content-range'));
+        if (total <= 0) {
+          const badRange: ArtifactDownloadResult = { ok: false, error: '下载失败（无法确定文件大小）' };
+          return badRange;
+        }
+        if (total > ARTIFACT_MAX_DOWNLOAD_BYTES) {
+          const tooBig: ArtifactDownloadResult = { ok: false, error: '文件超过 300MB 上限' };
+          return tooBig;
+        }
+        const whole = new Uint8Array(total);
+        whole.set(bytes, 0);
+        let filled = bytes.byteLength;
+        while (filled < total) {
+          const last = Math.min(filled + ARTIFACT_DOWNLOAD_CHUNK_BYTES, total) - 1;
+          const chunkHeaders: Record<string, string> = { 'range': `bytes=${filled}-${last}` };
+          const chunkInit: HarmonyFetchInit = { headers: chunkHeaders };
+          const part = await deps.tunnelClient.fetchForConsole(cleanId, downloadPath, chunkInit);
+          if (part.status !== 206) {
+            const partFail: ArtifactDownloadResult = { ok: false, error: `下载失败（分块 ${part.status}）` };
+            return partFail;
+          }
+          const chunk = new Uint8Array(await part.arrayBuffer());
+          if (chunk.byteLength === 0 || filled + chunk.byteLength > total) {
+            const partBad: ArtifactDownloadResult = { ok: false, error: '下载失败（分块大小异常）' };
+            return partBad;
+          }
+          whole.set(chunk, filled);
+          filled += chunk.byteLength;
+        }
+        bytes = whole;
+      }
       if (bytes.byteLength > ARTIFACT_MAX_DOWNLOAD_BYTES) {
         const tooLarge: ArtifactDownloadResult = { ok: false, error: '文件超过 300MB 上限' };
         return tooLarge;
