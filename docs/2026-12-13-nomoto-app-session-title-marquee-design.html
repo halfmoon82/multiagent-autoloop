@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NoMoTo 手机端 · 会话标题固定一行 + 跑马灯 设计稿</title>
+<style>
+  :root { --ink:#17322a; --brand-ink:#0f5a3f; --mint:#e3f4ea; --line:#d9e6df; --secondary:#5d6f68; --bg:#f3f8f5; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:-apple-system,"PingFang SC","Noto Sans SC",sans-serif; background:#eef1ef; color:var(--ink); }
+  header.doc { max-width:1180px; margin:0 auto; padding:24px 20px 8px; }
+  header.doc h1 { font-size:20px; margin:0 0 8px; }
+  header.doc p { margin:4px 0; font-size:14px; line-height:1.6; color:#33453e; }
+  .grid { max-width:1180px; margin:0 auto; padding:12px 20px 32px; display:flex; flex-wrap:wrap; gap:28px; }
+  .col { display:flex; flex-direction:column; align-items:center; gap:8px; }
+  .col h2 { font-size:15px; margin:0; }
+  .tag { font-size:12px; color:#8a5a00; background:#fff3d6; padding:2px 8px; border-radius:999px; }
+  .tag.new { color:#0f5a3f; background:var(--mint); }
+  .phone { width:360px; height:600px; border-radius:30px; border:10px solid #1c1f1e; background:var(--bg); overflow:hidden; display:flex; flex-direction:column; }
+  .status { height:24px; background:#6b6f6d; }
+  .top { padding:8px 12px 6px; display:flex; align-items:center; gap:8px; }
+  .logo { width:34px; height:34px; border-radius:8px; background:#fff; border:1px solid var(--line); display:grid; place-items:center; color:#2f9be0; font-weight:700; }
+  .brand b { font-size:17px; display:block; } .brand span { font-size:11px; color:var(--secondary); }
+  .sel { margin-left:auto; border:1px solid var(--line); background:#fff; border-radius:12px; padding:6px 12px; font-size:12px; }
+  .hero { padding:4px 12px 8px; display:flex; align-items:flex-start; gap:8px; }
+  .hero .back { font-size:18px; padding-top:2px; }
+  .hero .t { flex:1; min-width:0; }
+  .hero .t .meta { font-size:11px; color:var(--secondary); display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .hero .art { flex:none; font-size:12px; border:1px solid var(--line); background:#fff; border-radius:999px; padding:4px 10px; }
+  .hero .plug { flex:none; font-size:16px; }
+  .title-old { font-size:18px; font-weight:700; line-height:1.3; display:block; }
+  /* 新：固定一行，超出时跑马灯 */
+  .title-one { font-size:18px; font-weight:700; line-height:1.4; height:1.4em; overflow:hidden; white-space:nowrap; position:relative;
+    -webkit-mask-image: linear-gradient(90deg,#000 0,#000 calc(100% - 18px),transparent); mask-image: linear-gradient(90deg,#000 0,#000 calc(100% - 18px),transparent); }
+  .title-one.fits { -webkit-mask-image:none; mask-image:none; }
+  .title-one span { display:inline-block; padding-right:40px; }
+  .title-one.run span { animation: marquee 9s linear infinite; }
+  @keyframes marquee { 0%,18% { transform:translateX(0) } 82%,100% { transform:translateX(var(--shift)) } }
+  .mark { outline:2px dashed #e08a00; outline-offset:3px; }
+  .mark-new { outline:2px dashed #1f9d63; outline-offset:3px; }
+  .body { padding:0 12px; flex:1; display:flex; flex-direction:column; min-height:0; }
+  .ctx { display:flex; align-items:center; gap:8px; padding:6px 6px 6px 11px; border:1px solid var(--line); border-radius:12px; background:#fff; color:var(--secondary); font-size:11px; min-height:36px; }
+  .ctx .txt { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .seg { flex:none; display:flex; padding:2px; border:1px solid var(--line); border-radius:999px; background:#f7faf8; }
+  .seg button { height:24px; padding:0 9px; border:0; border-radius:999px; background:transparent; font-size:11px; color:var(--secondary); }
+  .seg button.on { background:var(--mint); color:var(--brand-ink); font-weight:600; }
+  .msgs { flex:1; min-height:0; margin-top:8px; background:#fff; border:1px solid var(--line); border-radius:12px; padding:10px 12px; font-size:13px; line-height:1.7; overflow:hidden; }
+  .msgs p { margin:0 0 8px; }
+  .tab { height:54px; background:#fff; border-top:1px solid var(--line); display:flex; justify-content:space-around; align-items:center; font-size:11px; color:var(--secondary); }
+  .tab .on { color:var(--brand-ink); font-weight:700; }
+  .note { max-width:1180px; margin:0 auto; padding:0 20px 40px; font-size:14px; line-height:1.7; }
+  .note table { border-collapse:collapse; width:100%; background:#fff; }
+  .note td, .note th { border:1px solid #d6dfdb; padding:8px 10px; text-align:left; vertical-align:top; }
+  .note th { background:#f4f8f6; }
+</style>
+</head>
+<body>
+<header class="doc">
+  <h1>NoMoTo 手机端 · 会话标题固定一行 + 跑马灯 设计稿</h1>
+  <p><b>问题</b>：会话详情页的大标题会换成两三行，把下面的内容往下推。</p>
+  <p><b>改法</b>（只改手机 App）：大标题字号不变，<b>永远只占一行</b>。放得下就静止显示；放不下就<b>跑马灯</b>：先停约 1.5 秒让人看清开头，再慢慢向左滚到结尾，停一下后回到开头循环。右侧边缘淡出，提示后面还有字。</p>
+  <p>下面第 ② 部手机是实际动画效果（打开本页就能看到在滚）。</p>
+</header>
+
+<div class="grid">
+  <div class="col">
+    <span class="tag">现状</span>
+    <h2>① 标题换成三行</h2>
+    <div class="phone">
+      <div class="status"></div>
+      <div class="top"><div class="logo">✕</div><div class="brand"><b>NoMoTo</b><span>控制台：公司</span></div><div class="sel">全部 ▾</div></div>
+      <div class="hero"><span class="back">‹</span><div class="t"><b class="title-old mark">评审 open-factory-spec 借鉴点</b><span class="meta">普通会话 · Codex · gpt-6.1-terra · 待命</span></div><span class="art">📄 产物</span><span class="plug">🔌</span></div>
+      <div class="body">
+        <div class="ctx"><span class="txt">项目 multiagent-autoloop · 会话上下文</span><span class="seg"><button class="on">对话</button><button>插件</button></span></div>
+        <div class="msgs"><p>已完成一轮实际运行记录审计，并按你的三个目标重新排序优化建议。</p></div>
+      </div>
+      <div class="tab"><span>总览</span><span>规则</span><span class="on">会话</span><span>轮次</span><span>待办</span><span>管理后台</span></div>
+    </div>
+  </div>
+
+  <div class="col">
+    <span class="tag new">改后 · 标题太长</span>
+    <h2>② 一行 + 跑马灯</h2>
+    <div class="phone">
+      <div class="status"></div>
+      <div class="top"><div class="logo">✕</div><div class="brand"><b>NoMoTo</b><span>控制台：公司</span></div><div class="sel">全部 ▾</div></div>
+      <div class="hero"><span class="back">‹</span><div class="t"><div class="title-one mark-new" data-marquee><span>评审 open-factory-spec 借鉴点</span></div><span class="meta">普通会话 · Codex · gpt-6.1-terra · 待命</span></div><span class="art">📄 产物</span><span class="plug">🔌</span></div>
+      <div class="body">
+        <div class="ctx"><span class="txt">项目 multiagent-autoloop · 会话上下文</span><span class="seg"><button class="on">对话</button><button>插件</button></span></div>
+        <div class="msgs"><p>已完成一轮实际运行记录审计，并按你的三个目标重新排序优化建议。</p><p>审计中最值得继续追踪的是两条路径：</p><p>1. 会话插件的面板在手机端的占位与切换……</p></div>
+      </div>
+      <div class="tab"><span>总览</span><span>规则</span><span class="on">会话</span><span>轮次</span><span>待办</span><span>管理后台</span></div>
+    </div>
+  </div>
+
+  <div class="col">
+    <span class="tag new">改后 · 标题较短</span>
+    <h2>③ 放得下就不滚</h2>
+    <div class="phone">
+      <div class="status"></div>
+      <div class="top"><div class="logo">✕</div><div class="brand"><b>NoMoTo</b><span>控制台：公司</span></div><div class="sel">全部 ▾</div></div>
+      <div class="hero"><span class="back">‹</span><div class="t"><div class="title-one mark-new" data-marquee><span>发布插件 0.2.0</span></div><span class="meta">调度会话 · Claude · 运行中</span></div><span class="art">📄 产物</span><span class="plug">🔌</span></div>
+      <div class="body">
+        <div class="ctx"><span class="txt">项目 MCP A2A · 会话上下文</span><span class="seg"><button class="on">对话</button><button>插件</button></span></div>
+        <div class="msgs"><p>专家侧插件 0.2.0 已发布，并在本机完成安装和验证。</p></div>
+      </div>
+      <div class="tab"><span>总览</span><span>规则</span><span class="on">会话</span><span>轮次</span><span>待办</span><span>管理后台</span></div>
+    </div>
+  </div>
+</div>
+
+<div class="note">
+  <table>
+    <tr><th>项目</th><th>说明</th></tr>
+    <tr><td>高度</td><td>标题永远一行（约 25 像素），长标题比现在最多省出约 50 像素。</td></tr>
+    <tr><td>滚动节奏</td><td>只在放不下时滚：开头停约 1.5 秒 → 匀速左移到结尾 → 停约 1.5 秒 → 回到开头循环。滚动速度按文字长度自动调整，长标题不会滚得飞快。</td></tr>
+    <tr><td>看全标题</td><td>保留现在的“点标题看完整标题”。</td></tr>
+    <tr><td>系统开了“减少动态效果”</td><td>不滚动，改成一行末尾省略号，点标题看完整标题。</td></tr>
+    <tr><td>不变的部分</td><td>字号、产物按钮、插件图标、标题下面那行小字、电脑网页端都不变。</td></tr>
+  </table>
+</div>
+<script>
+  for (const box of document.querySelectorAll('[data-marquee]')) {
+    const span = box.firstElementChild;
+    const overflow = span.scrollWidth - 40 - box.clientWidth;
+    if (overflow > 0) { box.style.setProperty('--shift', `-${overflow + 18}px`); box.classList.add('run'); }
+    else box.classList.add('fits');
+  }
+</script>
+</body>
+</html>
