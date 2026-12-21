@@ -67,6 +67,8 @@ import { createDagEnrichCache, createDagHubRunCache, dagEnrichCacheKey, DAG_ENRI
 import { CardDelegateError, CONTROL_PLANE_PROJECT_LABEL, MAX_DELEGATE_RETRIES, buildDelegateRetryEvent, createCardDelegateStore, delegateOpenCard, delegateSubject, readCardProjectionFromHubDb, resolveDelegateProject, resolveProjectFromRunCwd, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
 import { detectConsoleOrRuntimeDir } from './dag-wiring.mjs';
 import { getCardRouting, CardFilterError, shouldHideCardFromHumanTodo, decorateFallbackHumanCard } from './card-routing.mjs';
+import { buildDecisionCardDedupKey, classifyCardSessionScope } from './card-router.mjs';
+import { createSessionDecisionService, resolveDecisionSource, wrapSessionDecisions } from './decision-card.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
 import {
   OFFICIAL_VPN_RELAY_ORIGIN,
@@ -718,10 +720,11 @@ async function mobileDecision(config, req, res, url, device) {
   const body = await readJson(req);
   const [, rawId, rawDecision] = url.pathname.match(MOBILE_DECISION);
   const id = decodeURIComponent(rawId); const decisionId = decodeURIComponent(rawDecision);
-  const fields = { sessionId: id, decisionId, sourceDeviceId: device?.id };
+  const source = resolveDecisionSource('app', { platform: device?.platform });
+  const fields = { sessionId: id, decisionId, source, sourceDeviceId: device?.id };
   const audit = result => { try { config.deviceAuth?.recordDeviceEvent?.(req.headers['x-device-token'], 'session.decision', fields, result); } catch { /* 审计失败不影响结果 */ } };
   let result;
-  try { result = await sessions.pickDecision(id, decisionId, String(body.option ?? ''), { by: '主人', source: 'app', other: body.other === true }); }
+  try { result = await sessions.pickDecision(id, decisionId, String(body.option ?? ''), { by: '主人', source, other: body.other === true }); }
   catch (error) { audit('failed'); throw error; }
   audit('ok');
   return jsonResponse(res, 200, { ...result, sourceDeviceId: device?.id });
@@ -1348,8 +1351,27 @@ function isControlPlaneRuleEntry(rule) {
   return Array.isArray(rule.when?.types) && rule.when.types.some(t => t === 'scheduling.message' || t === 'sched.command');
 }
 
+async function readLocalOpenHubCards(cfg) {
+  if (!cfg) return [];
+  if (cfg.hubCardReaders) {
+    try {
+      const list = await cfg.hubCardReaders.readCards();
+      if (Array.isArray(list) && list.length) {
+        return list.map(card => {
+          if (typeof card?.options !== 'string') return card;
+          try { const parsed = JSON.parse(card.options); return { ...card, options: Array.isArray(parsed) ? parsed : [] }; }
+          catch { return { ...card, options: [] }; }
+        });
+      }
+    } catch { /* 本地库不可读时降级内存快照 */ }
+  }
+  const pre = cfg.hubSnapshotPrecomputed?.()?.value?.cards;
+  if (Array.isArray(pre) && pre.length) return pre.filter(c => c && (!c.state || c.state === 'open'));
+  return Array.isArray(cfg._latestOpenHubCards) ? cfg._latestOpenHubCards : [];
+}
+
 async function enrichStateCards(config, cards = []) {
-  if (!Array.isArray(cards) || !cards.length) return cards;
+  if (!Array.isArray(cards)) return cards;
   const consoleDir = path.resolve(MODULE_DIR, '..');
   let rules = [];
   try { rules = cachedRuleOptions(config).options.rules || []; } catch { rules = []; }
@@ -1362,7 +1384,52 @@ async function enrichStateCards(config, cards = []) {
       if (item.hubSubject) sessionProjects.set(String(item.hubSubject).trim(), proj);
     }
   };
-  try { addSessions(await config.schedulingSessions?.list?.()); } catch { /* 会话列表异常不阻塞状态页 */ }
+  let liveSessions = [];
+  try {
+    const listed = await config.schedulingSessions?.list?.();
+    if (Array.isArray(listed)) liveSessions = listed;
+  } catch { /* 会话列表异常不阻塞状态页 */ }
+  addSessions(liveSessions);
+  config._latestOpenHubCards = cards.filter(item => item && typeof item === 'object' && (!item.state || item.state === 'open'));
+
+  let implementationCards = [];
+  const localHiddenIds = new Set();
+  if (config.cardRouting && typeof config.cardRouting.reconcileOpenCards === 'function') {
+    const reconciled = config.cardRouting.reconcileOpenCards(cards, {
+      sessions: liveSessions,
+      sessionDecisions: config.sessionDecisions || null,
+      rawSessions: config.schedulingSessions || null,
+    });
+    implementationCards = Array.isArray(reconciled?.implementationCards) ? reconciled.implementationCards : [];
+  } else {
+    const seenDedup = new Set();
+    for (const rawCard of cards) {
+      if (!rawCard || typeof rawCard !== 'object' || (rawCard.state && rawCard.state !== 'open')) continue;
+      const scopeInfo = classifyCardSessionScope(rawCard, { sessions: liveSessions });
+      if (scopeInfo.scope === 'session' && scopeInfo.liveSession) {
+        if (config.sessionDecisions?.hostHubCard) {
+          const hosted = config.sessionDecisions.hostHubCard(config.schedulingSessions || null, scopeInfo.liveSession, rawCard);
+          if (hosted?.hosted) { localHiddenIds.add(String(rawCard.id)); continue; }
+        } else {
+          localHiddenIds.add(String(rawCard.id));
+          continue;
+        }
+      }
+      const dKey = buildDecisionCardDedupKey(rawCard);
+      if (dKey) {
+        if (seenDedup.has(dKey)) { localHiddenIds.add(String(rawCard.id)); continue; }
+        seenDedup.add(dKey);
+      }
+    }
+    if (config.sessionDecisions?.reconcileImplementationTodos) {
+      implementationCards = config.sessionDecisions.reconcileImplementationTodos(
+        liveSessions,
+        cards.filter(c => c && !localHiddenIds.has(String(c.id))),
+      );
+    }
+  }
+
+  if (!cards.length && !implementationCards.length) return cards;
   let archivedLoaded = false;
   const loadArchivedIfNeeded = async () => {
     if (archivedLoaded) return;
@@ -1386,6 +1453,7 @@ async function enrichStateCards(config, cards = []) {
   for (const rawCard of cards) {
     if (!rawCard || typeof rawCard !== 'object') { out.push(rawCard); continue; }
     if (!rawCard.state || rawCard.state === 'open') {
+      if (localHiddenIds.has(String(rawCard.id))) continue;
       if (shouldHideCardFromHumanTodo(rawCard, config.cardRouting)) continue;
     }
     const card = (!rawCard.state || rawCard.state === 'open')
@@ -1472,6 +1540,15 @@ async function enrichStateCards(config, cards = []) {
       }
     }
     out.push(card);
+  }
+  if (implementationCards.length) {
+    const existingIds = new Set(out.map(item => String(item?.id)));
+    for (const implCard of implementationCards) {
+      if (implCard && !existingIds.has(String(implCard.id))) {
+        existingIds.add(String(implCard.id));
+        out.push(implCard);
+      }
+    }
   }
   return out;
 }
@@ -2264,18 +2341,68 @@ async function handleApi(config, req, res, url) {
       }));
     }
     // 写路由钩子：设备鉴权之后、GET-only 闸之前。返回 true 表示已处理（当前为 501 占位）。
-    if (req.method === 'POST' && /^\/api\/mobile\/cards\/[^/]+\/answer$/.test(url.pathname)) {
+    const mobileCardMatch = req.method === 'POST' && /^\/api\/mobile\/cards\/([1-9][0-9]*)\/(answer|authorize|resolve|delegate)$/.exec(url.pathname);
+    if (mobileCardMatch) {
+      const mobileCardId = Number(mobileCardMatch[1]);
+      const mobileAction = mobileCardMatch[2];
+      if (config.sessionDecisions?.isImplementationTodoId?.(mobileCardId)) {
+        checkMobilePostHeaders(req);
+        const implBody = await readJson(req);
+        const op = mobileAction === 'authorize' ? 'answer' : mobileAction;
+        const implPayload = op === 'answer'
+          ? (implBody.choice !== undefined ? { choice: Number(implBody.choice) } : { text: String(implBody.text || '') })
+          : { reason: String(implBody.reason || '已处理') };
+        const settledImpl = await config.sessionDecisions.settleImplementationTodo(mobileCardId, op, implPayload, { sessions: config.schedulingSessions });
+        return jsonResponse(res, 200, { ...settledImpl, sourceDeviceId: device?.id });
+      }
+      const rawChunks = [];
+      let rawBytes = 0;
+      const origIter = req[Symbol.asyncIterator]?.bind(req);
+      if (origIter) {
+        req[Symbol.asyncIterator] = async function* () {
+          for await (const chunk of origIter()) {
+            if (rawBytes <= 65536) {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              rawChunks.push(buf);
+              rawBytes += buf.length;
+            }
+            yield chunk;
+          }
+        };
+      }
       const origEnd = res.end.bind(res);
       res.end = (chunk, ...rest) => {
-        if ((res.statusCode === 200 || res.statusCode === 409) && (typeof chunk === 'string' || Buffer.isBuffer(chunk))) {
+        let outChunk = chunk;
+        if (mobileAction === 'answer' && (res.statusCode === 200 || res.statusCode === 409) && (typeof chunk === 'string' || Buffer.isBuffer(chunk))) {
           try {
             const parsed = JSON.parse(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
             if (parsed && typeof parsed === 'object' && parsed.idempotent === true && !parsed.alreadyAnswered) {
-              return origEnd(JSON.stringify({ ...parsed, alreadyAnswered: true, message: '这张卡已经回答过了' }), ...rest);
+              outChunk = JSON.stringify({ ...parsed, alreadyAnswered: true, message: '这张卡已经回答过了' });
             }
           } catch { /* 非 JSON 原样透传 */ }
         }
-        return origEnd(chunk, ...rest);
+        if (res.statusCode === 200) {
+          const op = mobileAction === 'authorize' ? 'answer' : mobileAction;
+          let reqBody = {};
+          if (rawChunks.length) {
+            try { reqBody = JSON.parse(Buffer.concat(rawChunks).toString('utf8')) || {}; } catch { reqBody = {}; }
+          }
+          const payload = op === 'answer'
+            ? (reqBody.choice !== undefined ? { choice: Number(reqBody.choice) } : { text: String(reqBody.text || '') })
+            : { reason: String(reqBody.reason || '已处理') };
+          if (op === 'answer' || op === 'resolve' || op === 'delegate') {
+            config.sessionDecisions?.syncFromHubAction?.(config.schedulingSessions, mobileCardId, {
+              action: op,
+              choice: payload.choice,
+              text: payload.text,
+            });
+          }
+          Promise.resolve(config.cardRouting?.settleLinkedCards?.(mobileCardId, { action: op, payload }))
+            .catch(() => {})
+            .finally(() => origEnd(outChunk, ...rest));
+          return res;
+        }
+        return origEnd(outChunk, ...rest);
       };
     }
     if (handleMobileWrite(req, res, url, {
@@ -2605,6 +2732,9 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/cards\/([^/]+)\/(answer|resolve)$/))) {
     const id = idOf(match[1]); const action = match[2];
     const payload = action === 'answer' ? (body.choice !== undefined ? { choice: Number(body.choice) } : { text: String(body.text || '') }) : { reason: String(body.reason || '') };
+    if (config.sessionDecisions?.isImplementationTodoId?.(id)) {
+      return jsonResponse(res, 200, await config.sessionDecisions.settleImplementationTodo(id, action, payload, { sessions: config.schedulingSessions }));
+    }
     // 先读状态再结案：已结案卡片可能从 /v1/state 的 cards 列表消失，lane 必须在结案前取到。
     // 读失败不拦回答（answer 本身才是用户动作），只把唤醒标记为 failed。
     // 只有注入了支持唤醒的会话管理器才查状态；生产由 createConsoleServer 自动装配，
@@ -2669,10 +2799,17 @@ async function handleApi(config, req, res, url) {
       }
     }
     const routingFeedback = action === 'answer' ? recordCardFeedback(config, id, 'direct-answer') : undefined;
+    await config.cardRouting?.settleLinkedCards?.(id, { action, payload });
+    if (action === 'answer') {
+      config.sessionDecisions?.syncFromHubAction?.(config.schedulingSessions, id, { action: 'answer', choice: payload.choice, text: payload.text });
+    }
     return jsonResponse(res, 200, { ...result, schedulingWake, ...(routingFeedback ? { routingFeedback } : {}) });
   }
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/cards\/([^/]+)\/delegate$/))) {
     const id = idOf(match[1]);
+    if (config.sessionDecisions?.isImplementationTodoId?.(id)) {
+      return jsonResponse(res, 200, await config.sessionDecisions.settleImplementationTodo(id, 'delegate', {}, { sessions: config.schedulingSessions }));
+    }
     const card = await readCardForWrite(config, id);
     if (!card) throw new RequestError(404, '卡片不存在或已结案');
     const consoleDir = path.resolve(MODULE_DIR, '..');
@@ -2691,6 +2828,7 @@ async function handleApi(config, req, res, url) {
       postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
       resolveCard: (cardId, reason) => hubRequest(config, `/v1/cards/${cardId}/resolve`, { method: 'POST', body: { reason } }),
     });
+    await config.cardRouting?.settleLinkedCards?.(id, { action: 'delegate' });
     return jsonResponse(res, 200, { ...delegated, routingFeedback: recordCardFeedback(config, id, 'manual-return') });
   }
   // 设备授权管理后台：与规则/会话写操作共用 checkWrite，不新增弱认证入口。
@@ -3101,9 +3239,21 @@ export function createConsoleServer(config, schedulingSessions) {
   });
   const configRef = { current: null };
   wrapSpokenSourceAudit(schedulingSessions, configRef);
+  const sessionDecisions = config.sessionDecisions || createSessionDecisionService({
+    root: config.root || null,
+    answerHubCard: (cardId, body) => hubRequest(configRef.current || config, `/v1/cards/${cardId}/answer`, { method: 'POST', body }),
+    postEvent: event => hubRequest(configRef.current || config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
+  });
+  if (schedulingSessions !== NULL_SESSIONS) {
+    wrapSessionDecisions(schedulingSessions, {
+      service: sessionDecisions,
+      getOpenHubCards: () => readLocalOpenHubCards(configRef.current),
+      ErrorClass: SchedulingSessionError,
+    });
+  }
   const usageProjector = config.usageProjector || (config.root ? createUsageProjector(config.root) : null);
   const archiveUsageProjector = config.archiveUsageProjector || (config.root ? createUsageProjector(config.root) : null);
-  const baseConfig = { ...config, sessionPlugins, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache, usageProjector, archiveUsageProjector, hubSnapshot, hubCardReaders, hubSnapshotPrecomputed: () => hubSnapshotPrecomputed };
+  const baseConfig = { ...config, sessionPlugins, designConfirm, sessionDecisions, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache, usageProjector, archiveUsageProjector, hubSnapshot, hubCardReaders, hubSnapshotPrecomputed: () => hubSnapshotPrecomputed };
   const cardRouting = config.cardRouting === false ? null : (config.cardRouting || getCardRouting(baseConfig));
   const vpnController = createConsoleVpnController(configRef);
   config = { ...baseConfig, cardRouting, _vpnController: vpnController };
@@ -3192,6 +3342,7 @@ export function createConsoleServer(config, schedulingSessions) {
   });
   // 会话新回复与后台源码体检确认卡的事件源：启动脚本手里只有原始 config，故由 server 暴露只读列表与通知器绑定。
   server.schedulingSessions = schedulingSessions;
+  server.sessionDecisions = sessionDecisions;
   server.cardRouting = cardRouting;
   server.cardDelegateStore = cardDelegateStore;
   server.listSessions = () => schedulingSessions.list();
