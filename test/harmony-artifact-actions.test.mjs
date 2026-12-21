@@ -182,6 +182,8 @@ test('ArkWeb 容器：控制台 Web 组件必须接 onErrorReceive（白屏可�
   const src = buildIndexPageArkTs();
   assert.match(src, /\.onErrorReceive\(/, '缺少 onErrorReceive，页面加载失败只会白屏');
   assert.match(src, /\.onDownloadStart\(/, '缺少 onDownloadStart，控制台内 <a download> 点击无反应');
+  assert.match(src, /\.onLoadIntercept\(/, '缺少 onLoadIntercept，鸿蒙壳内普通下载导航无法转原生保存');
+  assert.match(src, /onLoadIntercept[\s\S]{0,1000}getShellBridge\(\)\.downloadArtifact\(tab\.consoleId/);
 });
 
 test('壳页面 DOM：下载弹窗为每个产物渲染可点的「预览」「下载」按钮，而非纯文本', async () => {

@@ -61,7 +61,7 @@ test('网页产物面板：文档/图片可预览且可下载，apk 只给下载
   assert.deepEqual(errors, []);
 });
 
-test('鸿蒙壳内点下载：直接调用原生 downloadArtifact 并提示已保存，不依赖 <a download>', { skip: browserSkip }, async t => {
+test('鸿蒙壳内点下载：生成普通下载导航（无 download 属性）交由外层 onLoadIntercept 接管', { skip: browserSkip }, async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'artifact-hm-dl-'));
   const hub = await fakeHub((req, res) => json(res, req.url === '/v1/state' ? { runs: [], cards: [], lines: [], spending: {} } : { ok: true }));
   const server = createConsoleServer({
@@ -73,18 +73,11 @@ test('鸿蒙壳内点下载：直接调用原生 downloadArtifact 并提示已�
   t.after(async () => { await browser.close(); await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); });
   const page = await (await browser.newContext()).newPage();
   await page.addInitScript(() => {
-    window.__hmCalls = [];
-    window.nomotoHarmonyShell = {
-      getActiveConsoleId: () => 'c-home',
-      downloadArtifact: async (cid, input) => {
-        window.__hmCalls.push([cid, input]);
-        return { ok: true, saved: true, fileName: input.path.split('/').pop() };
-      },
-    };
+    document.documentElement.dataset.shell = 'harmony';
   });
   await page.route('**/api/scheduling-sessions/panel1/download?*', route => {
     if (route.request().method() === 'HEAD') return route.fulfill({ status: 200, headers: { 'content-length': '10' } });
-    return route.fulfill({ status: 200, body: '0123456789' });
+    return route.fulfill({ status: 200, headers: { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="report.md"' }, body: '0123456789' });
   });
   await page.goto(url);
   await page.evaluate(async () => {
@@ -95,9 +88,9 @@ test('鸿蒙壳内点下载：直接调用原生 downloadArtifact 并提示已�
     }, { artifactsPanel: { sessionId: 'panel1', files: [{ path: 'docs/report.md', name: 'report.md', size: 10, kind: 'doc' }] } });
     document.body.append(card);
   });
-  await page.locator('[data-action="artifact-download"][data-path="docs/report.md"]').click();
-  await page.waitForFunction(() => window.__hmCalls.length === 1);
-  const calls = await page.evaluate(() => window.__hmCalls);
-  assert.deepEqual(calls, [['c-home', { sessionId: 'panel1', path: 'docs/report.md' }]]);
-  await page.waitForFunction(() => document.body.innerText.includes('已保存：report.md'));
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.locator('[data-action="artifact-download"][data-path="docs/report.md"]').click(),
+  ]);
+  assert.match(download.url(), /\/api\/scheduling-sessions\/panel1\/download\?path=docs%2Freport\.md$/);
 });
