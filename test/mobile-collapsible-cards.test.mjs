@@ -173,12 +173,12 @@ test('多张卡片各有独立右下角按钮，逐张展开互不影响', { ski
   await page.route('**/collapsible-cards.mjs', route => route.fulfill({
     status: 200, contentType: 'text/javascript', body: moduleSource(),
   }));
-  await page.addStyleTag({ content: readFileSync('mobile/app/www/styles.css', 'utf8') });
   await page.setContent(`<!doctype html><meta charset="utf-8"><div class="app"><main id="app-main"><div class="content" id="page-core">
     <div id="card-a" class="card">${LONG}</div>
     <div id="card-b" class="card">${LONG}</div>
     <div id="card-c" class="card">${LONG}</div>
   </div></main></div>`);
+  await page.addStyleTag({ content: readFileSync('mobile/app/www/styles.css', 'utf8') });
   await page.addScriptTag({ type: 'module', content: "import { attachCollapsibleCards } from 'https://test.local/collapsible-cards.mjs'; attachCollapsibleCards(document);" });
   await page.waitForFunction(() => document.querySelectorAll('.card-expand').length === 3, null, { timeout: 3000 });
 
