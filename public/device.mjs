@@ -46,19 +46,12 @@ export function initDevices({ api, notify, showView }) {
     const row = el('div', 'list-row');
     const info = el('div');
     const peerSummary = vpn.peerId ? `主机标识 ${vpn.peerId}` : '开启后可绑定新设备';
-    const routeSummary = vpn.relayOrigin
-      ? `服务中转：${vpn.relayOrigin}`
-      : '远端绑定需要配置服务中转地址';
+    const routeSummary = vpn.enabled
+      ? '远程通道：官方中转'
+      : '开启官方免域名通道后可远端绑定';
     info.append(el('div', 'row-title', peerSummary), el('div', 'row-meta', routeSummary));
 
     const controls = el('div', 'device-row-actions');
-    const relayInput = el('input', 'qr-token');
-    relayInput.type = 'url';
-    relayInput.id = 'device-vpn-relay';
-    relayInput.placeholder = '服务中转地址';
-    relayInput.value = vpn.relayOrigin || '';
-    relayInput.setAttribute('aria-label', '官方应用级 VPN 轻量云地址');
-    controls.append(relayInput);
 
     row.append(info, controls);
     bodyHost.append(row);
@@ -211,12 +204,10 @@ export function initDevices({ api, notify, showView }) {
 
   $('device-vpn-toggle')?.addEventListener('click', () => act(async () => {
     const nextEnabled = !s.vpn?.enabled;
-    const relayVal = $('device-vpn-relay')?.value?.trim() || '';
     const res = await api('/api/devices/vpn', {
       method: 'POST',
       body: JSON.stringify({
         enabled: nextEnabled,
-        ...(relayVal ? { relayOrigin: relayVal } : {}),
       }),
     });
     if (res?.vpn) s.vpn = res.vpn;
