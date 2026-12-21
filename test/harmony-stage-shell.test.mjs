@@ -86,6 +86,42 @@ test('生成的 ArkWeb 页面接管网页对话框与文件选择并回传结果
   assert.doesNotThrow(() => buildMod.verifyArkTsStrictSubset(indexSource, 'entry/src/main/ets/pages/Index.ets'));
 });
 
+test('系统返回/遮罩关闭 prompt（#1264）：onWillDismiss 回传 handleCancel 且关闭原生对话框各一次', async () => {
+  const buildMod = await import('../scripts/build-harmony.mjs');
+  const indexSource = buildMod.buildIndexPageArkTs();
+
+  // 提取生成的 onWillDismiss 回调（行为测试，非字符串匹配）：转成普通 function 以便注入 this 上下文
+  const match = /onWillDismiss:\s*\(([^)]*)\)\s*=>\s*\{([\s\S]*?)\n\s*\},/.exec(indexSource);
+  assert.ok(match, '生成的 Index.ets 必须带 onWillDismiss 回调（系统返回键 / 点击遮罩关闭路径）');
+  const onWillDismiss = new Function('action', match[2]);
+
+  const cancelled = [];
+  let dismissed = 0;
+  const action = { dismiss: () => { dismissed += 1; } };
+  onWillDismiss.call({ promptResult: { handleCancel: () => cancelled.push('cancel') } }, action);
+  assert.equal(cancelled.length, 1, '遮罩/返回键取消必须恰好回传一次 handleCancel');
+  assert.equal(dismissed, 1, '取消后必须调用 DismissDialogAction.dismiss() 关闭原生对话框，否则对话框残留');
+
+  // 结合生成方法验证 prompt 状态清理：showPrompt 打开 -> onWillDismiss 取消 -> handleCancel 恰好一次且 promptResult 清空
+  const methodMatch = /private showPrompt\(message: string, value: string, result: JsResult\): void \{([\s\S]*?)\n  \}/.exec(indexSource);
+  assert.ok(methodMatch, '生成的 Index.ets 必须带 showPrompt 方法');
+  const showPrompt = new Function('message', 'value', 'result', methodMatch[1]);
+  let openCount = 0;
+  let promptCancelCount = 0;
+  const page = {
+    promptResult: null,
+    promptMessage: '',
+    promptValue: '',
+    promptDialogController: { open: () => { openCount += 1; } },
+  };
+  showPrompt.call(page, '请输入内容', 'seed', { handleCancel: () => { promptCancelCount += 1; } });
+  assert.equal(openCount, 1, 'showPrompt 必须打开原生 prompt 对话框');
+  onWillDismiss.call(page, action);
+  assert.equal(promptCancelCount, 1, '取消时 prompt 结果必须恰好回传一次 handleCancel');
+  assert.equal(page.promptResult, null, '取消后必须清空 promptResult 状态');
+  assert.equal(dismissed, 2, 'dismissed 应累计为两次（独立回调 + showPrompt 流程各一次）');
+});
+
 test('原生运行时仅在显式 webDebugging=true 时调用 setWebDebuggingAccess(true)，默认关闭', async () => {
   const poolMod = await importArkTsModule('harmony/entry/src/main/ets/ConsoleTabPool.ets');
   const abilityMod = await importArkTsModule('harmony/entry/src/main/ets/EntryAbility.ets');
