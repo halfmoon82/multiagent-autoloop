@@ -113,13 +113,16 @@ test('入口剥离父进程的 AGENT_AUTOLOOP_* 运行时变量', () => {
       join(repo, 'test/tiny.test.mjs'),
       "import test from 'node:test';\n" +
         "import { writeFileSync } from 'node:fs';\n" +
-        `test('record env', () => writeFileSync(${JSON.stringify(marker)}, JSON.stringify(Object.keys(process.env).filter(k => k.startsWith('AGENT_AUTOLOOP_') || k === 'KEEP_ME'))));\n`,
+        `test('record env', () => writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ keys: Object.keys(process.env).filter(k => k.startsWith('AGENT_AUTOLOOP_') || k === 'KEEP_ME' || k === 'CODEX_HOME'), home: process.env.HOME, tmp: process.env.TMPDIR })));\n`,
     );
-    const env = { ...process.env, AGENT_AUTOLOOP_HOME: '/nonexistent-home', AGENT_AUTOLOOP_RUN: '1', KEEP_ME: 'x' };
+    const env = { ...process.env, HOME: '/real-user-home', CODEX_HOME: '/real-codex-home', AGENT_AUTOLOOP_HOME: '/nonexistent-home', AGENT_AUTOLOOP_RUN: '1', KEEP_ME: 'x' };
     delete env.NODE_TEST_CONTEXT;
     const run = spawnSync(process.execPath, [join(repo, 'scripts/run-tests.mjs')], { encoding: 'utf8', env });
     assert.equal(run.status, 0, `入口应成功退出：${run.stderr}`);
-    assert.deepEqual(JSON.parse(readFileSync(marker, 'utf8')), ['KEEP_ME']);
+    const seen = JSON.parse(readFileSync(marker, 'utf8'));
+    assert.deepEqual(seen.keys, ['KEEP_ME']);
+    assert.equal(seen.home, seen.tmp);
+    assert.notEqual(seen.home, env.HOME);
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }
