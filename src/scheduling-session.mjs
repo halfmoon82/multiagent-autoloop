@@ -418,6 +418,18 @@ function activityOf(update) {
   return '';
 }
 
+/**
+ * 追加一段 ACP agent 文本分片。同一条消息内的分片原样拼接（分片可能切在词或汉字中间）；
+ * 新消息开始（messageId 变化，或中间隔了工具调用）时补一个换行。不补的话多段 assistant 文本首尾相接，
+ * 「…failure modes.」与下一段的「VERDICT: CHANGES」粘成一行，结论行解析失效（2026-12-19 实证 run 67180）。
+ */
+export function appendAgentChunk(previous, chunk, { newMessage = false } = {}) {
+  const before = String(previous ?? '');
+  const text = String(chunk ?? '');
+  if (!newMessage || !before || !text || /\n\s*$/.test(before) || /^\s*\n/.test(text)) return before + text;
+  return `${before}\n${text}`;
+}
+
 function summarizeUpdate(update) {
   if (!update || typeof update !== 'object') return '收到会话更新';
   if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') return '正在输出调度分析';
@@ -1104,7 +1116,16 @@ export class SchedulingSessionManager {
           if (update.status === 'completed') this.#maybeDispatchReview(record, update.toolCallId);
         }
         if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
-          record.liveText += update.content.text;
+          record.liveText = appendAgentChunk(record.liveText, update.content.text, {
+            newMessage: record.liveTextBreak === true
+              || Boolean(update.messageId && record.liveMessageId && update.messageId !== record.liveMessageId),
+          });
+          record.liveTextBreak = false;
+          if (update.messageId) record.liveMessageId = update.messageId;
+        } else if (update.sessionUpdate === 'tool_call') {
+          // 工具调用两侧的说明文字是两段 assistant 消息，聚合时要留段落边界（见 appendAgentChunk）。
+          // 只认新起的 tool_call：tool_call_update 可能在一段文字流式输出中途到达，不能据此断行。
+          record.liveTextBreak = true;
         }
       });
 
