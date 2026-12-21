@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 发布包组装 CLI：把控制台源码、docs/install/、examples/、README、LICENSE 组装成确定性发布目录与可选 tarball。
 // 用法：
-//   node scripts/release.mjs [--source <仓库根>] [--out <发布目录>] [--tarball] [--apk <apk路径>] [--json]
+//   node scripts/release.mjs [--source <仓库根>] [--out <发布目录>] [--tarball] [--sha256sums] [--release-notes] [--apk <apk路径>] [--json]
 //   默认 --source=本仓库根，--out=<source>/dist/release/<name>-<version>；--tarball 另写 <out>.tar.gz。
 // 排除：上游内核（根 app/）、node_modules、运行状态（config.json/rules.json/数据库/日志）。
 // 守门（命中即构建失败并列出文件，不静默跳过）：内核路径、密钥文件、私钥/token 内容、本机绝对路径。
@@ -50,6 +50,29 @@ const CONTENT_RULES = [
 const MAX_SCAN_BYTES = 8 * 1024 * 1024;
 export const MAX_RELEASE_ASSET_BYTES = 300 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 64 * 1024;
+
+const RELEASE_NOTES = {
+  '2.4.2': [
+    '# NoMoTo 控制台 v2.4.2',
+    '',
+    '相对控制台 v2.4.1 的变更说明',
+    '',
+    '## 新增',
+    '',
+    '- 官方跨网通道统一使用固定的官方中转地址，兼容已绑定设备。',
+    '- 网页与移动端会话采用定稿的闭合 O 环品牌标志。',
+    '',
+    '## 修复',
+    '',
+    '- 修复本机服务环境中创建设计会话时的认证接线，以及 Mac 中转创建失败时的反馈。',
+    '- 普通及设计会话的选项卡留在所属会话，实施期间需要拍板的事项进入待我处理，减少重复卡片。',
+    '- 修复旧决策卡选项以字符串保存时解析失败的问题。',
+    '- 修复网页会话刷新冻结、输入焦点跳动和管理后台滚动位置丢失的问题。',
+    '- 修复语音录制时页面刷新导致停止录音和转写回填失效的问题。',
+    '- 修复官方直连及中转下的会话产物下载路径、子目录预览与下载问题。',
+    '- 修复 Antigravity 绕行恢复探测的地区误判，以及独立审阅长叙述结论无法识别的问题。',
+  ].join('\n') + '\n',
+};
 
 function sha256(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
@@ -186,7 +209,7 @@ function binaryAttachment(kind, filePath, defaultName) {
   return { kind, name: filePath ? basename(filePath) : defaultName, status: 'pending', sha256: null, size: null };
 }
 
-export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null, dmg = null, sha256sums = false } = {}) {
+export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null, dmg = null, sha256sums = false, releaseNotes = false } = {}) {
   const root = resolve(sourceRoot);
   const files = collectFiles(root);
   const hits = scanFiles(files);
@@ -195,6 +218,10 @@ export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null, 
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   const name = String(pkg.name || 'release');
   const version = String(pkg.version || '0.0.0');
+  const notes = releaseNotes ? RELEASE_NOTES[version] : null;
+  if (releaseNotes && (!notes || !tarball || !sha256sums)) {
+    throw new ReleaseError('生成发行说明需要已登记版本及 --tarball --sha256sums');
+  }
   const target = resolve(outDir || join(root, 'dist', 'release', `${name}-${version}`));
   if (target === root || root.startsWith(target + sep)) throw new ReleaseError('输出目录不能是发布源或其上级');
 
@@ -218,6 +245,8 @@ export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null, 
   const backup = `${stage}.old`;
   const tarPath = `${target}.tar.gz`;
   const sumsPath = join(dirname(target), `SHA256SUMS-${version}`);
+  const notesPath = join(dirname(target), `release-notes-${version}.md`);
+  const siteDir = `${target}-site`;
   const manifestDigest = sha256(Buffer.from(manifestText));
   try {
     for (const entry of entries) {
@@ -244,15 +273,38 @@ export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null, 
       sumsStage = `${stage}.sha256sums`;
       writeFileSync(sumsStage, formatSha256Sums(sumItems));
     }
+    if (notes) {
+      const digest = streamFileSha256Sync(tarStage).sha256;
+      mkdirSync(`${stage}.site`);
+      for (const file of ['index.html', 'en.html', 'harness.html', 'robots.txt', 'sitemap.xml', 'llms.txt']) {
+        let body = readFileSync(join(stage, 'scripts/lib/nomoto-site', file), 'utf8');
+        if (file === 'index.html' || file === 'en.html') {
+          // 包内页面参与 tarball 哈希，待压缩包生成后才回填独立的发布页。
+          const marker = /<small>[^<]*SHA-256([：:])\s*<code data-console-checksum([^>]*)>[0-9a-f]{64}<\/code><\/small>/g;
+          if ([...body.matchAll(marker)].length !== 1) throw new ReleaseError(`缺少唯一控制台校验值标记：${file}`);
+          body = body.replace(marker, `<small>SHA-256$1 <code$2>${digest}</code></small>`);
+        }
+        writeFileSync(join(`${stage}.site`, file), body);
+      }
+      writeFileSync(`${stage}.notes`, notes);
+    }
     if (existsSync(target)) renameSync(target, backup);
     renameSync(stage, target);
     if (tarStage) renameSync(tarStage, tarPath);
     if (sumsStage) renameSync(sumsStage, sumsPath);
+    if (notes) {
+      mkdirSync(siteDir, { recursive: true });
+      for (const name of readdirSync(`${stage}.site`)) renameSync(join(`${stage}.site`, name), join(siteDir, name));
+      rmSync(`${stage}.site`, { recursive: true, force: true });
+      renameSync(`${stage}.notes`, notesPath);
+    }
     rmSync(backup, { recursive: true, force: true });
   } catch (error) {
     rmSync(stage, { recursive: true, force: true });
     rmSync(`${stage}.tar.gz`, { force: true });
     rmSync(`${stage}.sha256sums`, { force: true });
+    rmSync(`${stage}.site`, { recursive: true, force: true });
+    rmSync(`${stage}.notes`, { force: true });
     if (existsSync(backup) && !existsSync(target)) renameSync(backup, target);
     throw error;
   }
@@ -260,6 +312,7 @@ export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null, 
     outDir: target,
     tarball: tarball ? tarPath : null,
     ...(sha256sums ? { sha256sums: sumsPath } : {}),
+    ...(notes ? { releaseNotes: notesPath, siteDir } : {}),
     manifest,
     manifestSha256: manifestDigest,
     fileCount: entries.length
@@ -285,7 +338,8 @@ function main() {
       tarball: Boolean(options.tarball),
       apk: options.apk && options.apk !== true ? options.apk : null,
       dmg: options.dmg && options.dmg !== true ? options.dmg : null,
-      sha256sums: Boolean(options.sha256sums)
+      sha256sums: Boolean(options.sha256sums),
+      releaseNotes: Boolean(options['release-notes'])
     });
     if (options.json) console.log(JSON.stringify({ ok: true, ...result }, null, 2));
     else console.log(`发布包已生成：${result.outDir}（${result.fileCount} 个文件，manifest sha256=${result.manifestSha256.slice(0, 12)}）${result.tarball ? `\ntarball：${result.tarball}` : ''}`);
