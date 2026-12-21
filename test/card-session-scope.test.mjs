@@ -858,3 +858,215 @@ test('移动端 /api/mobile/cards 回答同步重复卡，且普通会话关闭�
   assert.equal(hubCards.find(c => c.id === 703).state, 'decided');
   assert.equal(hubCards.find(c => c.id === 703).choice, 1);
 });
+
+test('回归：普通消息不触发额外 list、普通会话点卡错误码 400/404/409、authorize 同步与关会话后实施卡答复不丢', async t => {
+  const env = createTestEnv();
+  const hubEvents = [];
+  const hubCards = [
+    {
+      id: 801,
+      kind: 'ask',
+      state: 'open',
+      rule: '调度会话执行',
+      project: env.project,
+      title: '是否批准线上导出任务执行？',
+      text: '相同授权待办去重验证。',
+      options: ['允许', '拒绝'],
+      recommend: 0,
+    },
+    {
+      id: 802,
+      kind: 'ask',
+      state: 'open',
+      rule: '调度会话执行',
+      project: env.project,
+      title: '是否批准线上导出任务执行？',
+      text: '相同授权待办去重验证。',
+      options: ['允许', '拒绝'],
+      recommend: 0,
+    },
+  ];
+  const hub = await fakeHub((req, res, rawBody) => {
+    if (req.url === '/v1/state') return json(res, { runs: [], cards: hubCards, lines: [], spending: {} });
+    if (req.url === '/v1/events' && req.method === 'POST') {
+      const ev = rawBody ? JSON.parse(rawBody) : {};
+      hubEvents.push(ev);
+      return json(res, { event: hubEvents.length, duplicate: false, routed: ['调度会话执行'], paused: [] });
+    }
+    const ansMatch = /^\/v1\/cards\/(\d+)\/(answer|resolve)$/.exec(req.url);
+    if (ansMatch && req.method === 'POST') {
+      const cid = Number(ansMatch[1]);
+      const action = ansMatch[2];
+      const payload = rawBody ? JSON.parse(rawBody) : {};
+      const target = hubCards.find(c => c.id === cid);
+      if (target) {
+        target.state = action === 'answer' ? 'decided' : 'closed';
+        if (payload.choice !== undefined) target.choice = payload.choice;
+        if (payload.text !== undefined) target.answer = payload.text;
+      }
+      return json(res, { ok: true, id: cid, state: target?.state || 'decided' });
+    }
+    return json(res, { ok: true });
+  });
+
+  // 1) 替身会话管理器发送普通消息不得产生额外 list() 调用
+  const stubCalls = [];
+  const stubManager = {
+    async listArchived() { stubCalls.push('listArchived'); return []; },
+    async list() {
+      stubCalls.push('list');
+      return [{
+        id: 'sched-closed',
+        kind: 'scheduling',
+        status: 'idle',
+        project: env.project,
+        hubSubject: 'scheduling:sched-closed',
+        messages: [{ role: 'agent', text: decisionBlock([SAMPLE_DECISION]), at: AT.toISOString() }],
+      }];
+    },
+    async start({ prompt, project } = {}) {
+      stubCalls.push('start');
+      return { id: 'two', project, prompt, status: 'running', statusText: '运行中' };
+    },
+    async send(id, text) {
+      stubCalls.push('send');
+      if (id === 'sched-closed') throw new Error('会话已关闭');
+      return { id, status: 'running', messages: [{ role: 'user', text, at: AT.toISOString() }], busy: true };
+    },
+  };
+  const deviceAuth = createDeviceStore({ file: path.join(env.home, 'device-auth.json') });
+  const appToken = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: '手机', platform: 'Android' }).deviceToken;
+
+  const stubServer = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'owner-secret',
+    sourceKey: 'source-secret',
+    host: '127.0.0.1',
+    root: env.home,
+    rulesFile: env.rulesFile,
+    projectRoots: [env.root],
+    deviceAuth,
+    hubSnapshot: false,
+  }, stubManager);
+  const stubUrl = await listen(stubServer);
+
+  const fake = fakeAcp({ updates: [acpReply(decisionBlock([SAMPLE_DECISION]))] });
+  const realHome = mkdtempSync(path.join(env.root, 'real-home-'));
+  const realRules = path.join(realHome, 'rules.json');
+  writeFileSync(realRules, JSON.stringify({ rules: [{ name: 'demo', cwd: env.project }], agents: {}, sources: {} }));
+  const realManager = new SchedulingSessionManager({
+    cwd: env.project,
+    adapterPath: '/fixed/acp.js',
+    spawnFn: () => fake.child,
+    writableDir: env.scripts,
+    archiveRoot: realHome,
+    userCodexHome: env.userCodex,
+    hubScheduling: false,
+    now,
+    settleMs: 5,
+  });
+  const realServer = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'owner-secret',
+    sourceKey: 'source-secret',
+    host: '127.0.0.1',
+    root: realHome,
+    rulesFile: realRules,
+    projectRoots: [env.root],
+    hubSnapshot: false,
+  }, realManager);
+  const realUrl = await listen(realServer);
+
+  t.after(async () => {
+    await closeServer(stubServer);
+    await closeServer(realServer);
+    realManager.dispose();
+    await closeServer(hub.server);
+    rmSync(env.root, { recursive: true, force: true });
+  });
+
+  const webHeaders = { 'content-type': 'application/json', 'x-console-request': '1' };
+  await fetch(`${stubUrl}/api/scheduling-sessions`);
+  await fetch(`${stubUrl}/api/scheduling-sessions`, {
+    method: 'POST',
+    headers: webHeaders,
+    body: JSON.stringify({ prompt: '检查调度', project: env.project }),
+  });
+  const msgRes = await fetch(`${stubUrl}/api/scheduling-sessions/two/messages`, {
+    method: 'POST',
+    headers: webHeaders,
+    body: JSON.stringify({ text: '重点看卡片' }),
+  });
+  assert.equal(msgRes.status, 200);
+  assert.deepEqual(stubCalls, ['list', 'start', 'send']);
+
+  // 2) 移动端 authorize { approved: false } 同步 choice=1 到同源重复卡 802；关会话后回答实施待办回退 postEvent 不丢答复
+  const stateStub = await (await fetch(`${stubUrl}/api/state`)).json();
+  const synthTodo = stateStub.cards.find(c => c.title === SAMPLE_DECISION.question);
+  assert.ok(synthTodo);
+  const authRes = await fetch(`${stubUrl}/api/mobile/cards/801/authorize`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-console-request': '1',
+      'x-forwarded-proto': 'https',
+      origin: new URL(stubUrl).origin,
+      'x-device-token': appToken,
+    },
+    body: JSON.stringify({ approved: false }),
+  });
+  assert.equal(authRes.status, 200);
+  assert.equal(hubCards.find(c => c.id === 802).state, 'decided');
+  assert.equal(hubCards.find(c => c.id === 802).choice, 1);
+
+  const synthAns = await fetch(`${stubUrl}/api/cards/${synthTodo.id}/answer`, {
+    method: 'POST',
+    headers: webHeaders,
+    body: JSON.stringify({ choice: 0 }),
+  });
+  assert.equal(synthAns.status, 200);
+  const synthAnsBody = await synthAns.json();
+  assert.equal(synthAnsBody.answer, '仅汇总金额与日期');
+  assert.equal(synthAnsBody.schedulingWake, 'sent');
+  assert.ok(hubEvents.some(ev => ev.type === 'scheduling.message' && String(ev.detail || '').includes('仅汇总金额与日期')));
+
+  // 3) 普通会话点选错误码：404 / 400 / 409（不得抛 500）
+  const norm = await realManager.start({ kind: 'normal', project: env.project, prompt: '导出配置' });
+  await waitFor(() => realManager.list().find(s => s.id === norm.id)?.status === 'idle');
+  await fetch(`${realUrl}/api/scheduling-sessions`);
+
+  const miss404 = await fetch(`${realUrl}/api/scheduling-sessions/${norm.id}/decisions/missing-id`, {
+    method: 'POST',
+    headers: webHeaders,
+    body: JSON.stringify({ option: '仅汇总金额与日期' }),
+  });
+  assert.equal(miss404.status, 404);
+
+  const badOpt400 = await fetch(`${realUrl}/api/scheduling-sessions/${norm.id}/decisions/export-scope`, {
+    method: 'POST',
+    headers: webHeaders,
+    body: JSON.stringify({ option: '不存在的选项' }),
+  });
+  assert.equal(badOpt400.status, 400);
+
+  const emptyOther400 = await fetch(`${realUrl}/api/scheduling-sessions/${norm.id}/decisions/export-scope`, {
+    method: 'POST',
+    headers: webHeaders,
+    body: JSON.stringify({ option: '   ', other: true }),
+  });
+  assert.equal(emptyOther400.status, 400);
+
+  const ok200 = await fetch(`${realUrl}/api/scheduling-sessions/${norm.id}/decisions/export-scope`, {
+    method: 'POST',
+    headers: webHeaders,
+    body: JSON.stringify({ option: '仅汇总金额与日期' }),
+  });
+  assert.equal(ok200.status, 200);
+
+  const dup409 = await fetch(`${realUrl}/api/scheduling-sessions/${norm.id}/decisions/export-scope`, {
+    method: 'POST',
+    headers: webHeaders,
+    body: JSON.stringify({ option: '含脱敏客户编号与明细' }),
+  });
+  assert.equal(dup409.status, 409);
+});

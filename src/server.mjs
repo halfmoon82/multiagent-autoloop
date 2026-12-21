@@ -68,7 +68,7 @@ import { CardDelegateError, CONTROL_PLANE_PROJECT_LABEL, MAX_DELEGATE_RETRIES, b
 import { detectConsoleOrRuntimeDir } from './dag-wiring.mjs';
 import { getCardRouting, CardFilterError, shouldHideCardFromHumanTodo, decorateFallbackHumanCard } from './card-routing.mjs';
 import { buildDecisionCardDedupKey, classifyCardSessionScope } from './card-router.mjs';
-import { createSessionDecisionService, resolveDecisionSource, wrapSessionDecisions } from './decision-card.mjs';
+import { DecisionCardError, createSessionDecisionService, resolveDecisionSource, wrapSessionDecisions } from './decision-card.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
 import {
   OFFICIAL_VPN_RELAY_ORIGIN,
@@ -2345,15 +2345,43 @@ async function handleApi(config, req, res, url) {
     if (mobileCardMatch) {
       const mobileCardId = Number(mobileCardMatch[1]);
       const mobileAction = mobileCardMatch[2];
+      const toMobileCardPayload = (actionName, reqBody = {}) => {
+        if (actionName === 'authorize') {
+          if (reqBody.choice !== undefined) return { choice: Number(reqBody.choice) };
+          if (reqBody.approved !== undefined) return { choice: reqBody.approved === true ? 0 : 1 };
+          return {};
+        }
+        if (actionName === 'answer') {
+          return reqBody.choice !== undefined ? { choice: Number(reqBody.choice) } : { text: String(reqBody.text || '') };
+        }
+        return { reason: String(reqBody.reason || '已处理') };
+      };
       if (config.sessionDecisions?.isImplementationTodoId?.(mobileCardId)) {
         checkMobilePostHeaders(req);
         const implBody = await readJson(req);
+        const auditAction = `card.${mobileAction}`;
+        const recordAudit = result => {
+          try { config.deviceAuth?.recordDeviceEvent?.(req.headers['x-device-token'], auditAction, { cardId: String(mobileCardId), sourceDeviceId: device?.id }, result); }
+          catch { /* 审计失败不影响结果 */ }
+        };
+        if (mobileAction === 'authorize' && implBody.approved === undefined && implBody.choice === undefined) {
+          recordAudit('failed');
+          throw new RequestError(400, '缺少授权选项');
+        }
+        if (mobileAction === 'answer' && implBody.choice === undefined && typeof implBody.text !== 'string') {
+          recordAudit('failed');
+          throw new RequestError(400, '缺少回答内容');
+        }
         const op = mobileAction === 'authorize' ? 'answer' : mobileAction;
-        const implPayload = op === 'answer'
-          ? (implBody.choice !== undefined ? { choice: Number(implBody.choice) } : { text: String(implBody.text || '') })
-          : { reason: String(implBody.reason || '已处理') };
-        const settledImpl = await config.sessionDecisions.settleImplementationTodo(mobileCardId, op, implPayload, { sessions: config.schedulingSessions });
-        return jsonResponse(res, 200, { ...settledImpl, sourceDeviceId: device?.id });
+        const implPayload = toMobileCardPayload(mobileAction, implBody);
+        try {
+          const settledImpl = await config.sessionDecisions.settleImplementationTodo(mobileCardId, op, implPayload, { sessions: config.schedulingSessions });
+          recordAudit('ok');
+          return jsonResponse(res, 200, { ...settledImpl, sourceDeviceId: device?.id });
+        } catch (error) {
+          recordAudit('failed');
+          throw error;
+        }
       }
       const rawChunks = [];
       let rawBytes = 0;
@@ -2387,9 +2415,7 @@ async function handleApi(config, req, res, url) {
           if (rawChunks.length) {
             try { reqBody = JSON.parse(Buffer.concat(rawChunks).toString('utf8')) || {}; } catch { reqBody = {}; }
           }
-          const payload = op === 'answer'
-            ? (reqBody.choice !== undefined ? { choice: Number(reqBody.choice) } : { text: String(reqBody.text || '') })
-            : { reason: String(reqBody.reason || '已处理') };
+          const payload = toMobileCardPayload(mobileAction, reqBody);
           if (op === 'answer' || op === 'resolve' || op === 'delegate') {
             config.sessionDecisions?.syncFromHubAction?.(config.schedulingSessions, mobileCardId, {
               action: op,
@@ -2715,8 +2741,11 @@ async function handleApi(config, req, res, url) {
     const { httpStatus = 200, ...payload } = await decideSourceAuditAction(config, decodeURIComponent(match[1]), body, { source: 'web' });
     return jsonResponse(res, httpStatus, payload);
   }
-  // design:decision-pick-option 网页点决策卡：记录所选并回写设计会话，选后不可再改。
-  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/decisions\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.pickDecision(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.option ?? ''), { by: '主人', source: 'web', other: body.other === true }));
+  // design:decision-pick-option 网页点决策卡：记录所选并回写会话，选后不可再改。
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/decisions\/([^/]+)$/))) {
+    const webSource = /openharmony|harmonyos/i.test(String(req.headers['user-agent'] || '')) ? 'harmony' : 'web';
+    return jsonResponse(res, 200, await config.schedulingSessions.pickDecision(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.option ?? ''), { by: '主人', source: webSource, other: body.other === true }));
+  }
   // design:upgrade-open-design / design:upgrade-stay 网页点「建议改开设计会话」卡：choice = design | stay，来源记 web。
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/upgrade$/))) return jsonResponse(res, 200, await config.schedulingSessions.upgradeSession(decodeURIComponent(match[1]), String(body.choice ?? ''), { by: '主人', source: 'web' }));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/approve-plan$/)))return jsonResponse(res, 200, await config.schedulingSessions.approvePlan(decodeURIComponent(match[1])));
@@ -2800,9 +2829,7 @@ async function handleApi(config, req, res, url) {
     }
     const routingFeedback = action === 'answer' ? recordCardFeedback(config, id, 'direct-answer') : undefined;
     await config.cardRouting?.settleLinkedCards?.(id, { action, payload });
-    if (action === 'answer') {
-      config.sessionDecisions?.syncFromHubAction?.(config.schedulingSessions, id, { action: 'answer', choice: payload.choice, text: payload.text });
-    }
+    config.sessionDecisions?.syncFromHubAction?.(config.schedulingSessions, id, { action, choice: payload.choice, text: payload.text });
     return jsonResponse(res, 200, { ...result, schedulingWake, ...(routingFeedback ? { routingFeedback } : {}) });
   }
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/cards\/([^/]+)\/delegate$/))) {
@@ -2829,6 +2856,7 @@ async function handleApi(config, req, res, url) {
       resolveCard: (cardId, reason) => hubRequest(config, `/v1/cards/${cardId}/resolve`, { method: 'POST', body: { reason } }),
     });
     await config.cardRouting?.settleLinkedCards?.(id, { action: 'delegate' });
+    config.sessionDecisions?.syncFromHubAction?.(config.schedulingSessions, id, { action: 'delegate' });
     return jsonResponse(res, 200, { ...delegated, routingFeedback: recordCardFeedback(config, id, 'manual-return') });
   }
   // 设备授权管理后台：与规则/会话写操作共用 checkWrite，不新增弱认证入口。
@@ -3288,7 +3316,7 @@ export function createConsoleServer(config, schedulingSessions) {
     }
     try { if (url.pathname.startsWith('/api/') && await handleApi(config, req, res, url) !== false) return; }
     catch (error) {
-      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError || error instanceof RestartError || error instanceof SessionPluginError || error instanceof ApprovedProjectsError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
+      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof DecisionCardError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError || error instanceof RestartError || error instanceof SessionPluginError || error instanceof ApprovedProjectsError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
       return jsonResponse(res, status, { error: error.message, ...(error instanceof DagServiceError && error.code ? { code: error.code } : {}), ...(error instanceof DagServiceError && error.details?.designHandoff ? { designHandoff: error.details.designHandoff } : {}), ...(error instanceof SessionPluginError && error.code ? { code: error.code } : {}), ...(error instanceof ApprovedProjectsError && error.code ? { code: error.code } : {}), ...(error instanceof RestartError && error.operationId ? { operationId: error.operationId } : {}), ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}), ...(error.remote !== undefined ? { remote: error.remote } : {}) } : {}) });
     } finally {
       if (isWrite) pollProjectionCache.invalidate();

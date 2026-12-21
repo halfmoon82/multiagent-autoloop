@@ -569,11 +569,16 @@ export function createSessionDecisionService({
     let dirty = false;
     const allRejects = [];
     const messages = Array.isArray(session?.messages) ? session.messages : [];
+    let agentIdx = 0;
     for (let i = 0; i < messages.length; i += 1) {
       const msg = messages[i];
-      if (!msg || msg.role !== 'agent' || !msg.text || !msg.text.includes('```')) continue;
-      const sig = `${i}:${fingerprint(msg.text)}`;
-      if (seen.has(sig)) continue;
+      if (!msg || msg.role !== 'agent') continue;
+      const curAgentIdx = agentIdx++;
+      if (!msg.text || !msg.text.includes('```')) continue;
+      const print = fingerprint(msg.text);
+      const sig = `a${curAgentIdx}:${print}`;
+      const legacySig = `${i}:${print}`;
+      if (seen.has(sig) || seen.has(legacySig)) continue;
       seen.add(sig);
       state.ingested.push(sig);
       dirty = true;
@@ -738,20 +743,41 @@ export function createSessionDecisionService({
         };
       }
       if (action === 'answer') {
+        if (payload.choice !== undefined) {
+          const idx = Number(payload.choice);
+          if (!Number.isInteger(idx) || idx < 0 || (Array.isArray(entry.options) && entry.options.length > 0 && idx >= entry.options.length)) {
+            throw new DecisionCardError('所选不在这张卡的选项里', { status: 400 });
+          }
+        } else if (!String(payload.text ?? '').trim()) {
+          throw new DecisionCardError('请填写回答内容', { status: 400 });
+        }
         const answerText = payload.choice !== undefined
           ? String(entry.options?.[Number(payload.choice)] ?? `选项 ${payload.choice}`)
           : String(payload.text ?? '').trim();
         entry.state = 'decided';
+        entry.answer = answerText;
         if (payload.choice !== undefined) entry.choice = Number(payload.choice);
-        else entry.answer = answerText;
         entry.decidedAt = now().toISOString();
         saveImplTodos();
+        const wakeText = `用户已回答卡片 ${entry.id}《${entry.title}》：${answerText || '（未记录答复内容）'}。请继续推进并在本轮给出结论。`;
         let schedulingWake = 'no-session';
         if (typeof sessions?.send === 'function') {
           try {
-            await sessions.send(entry.sessionId, `用户已回答卡片 ${entry.id}《${entry.title}》：${answerText || '（未记录答复内容）'}。请继续推进并在本轮给出结论。`);
+            await sessions.send(entry.sessionId, wakeText);
             schedulingWake = 'sent';
           } catch { schedulingWake = 'failed'; }
+        }
+        if (schedulingWake !== 'sent' && typeof postEvent === 'function' && entry.project) {
+          try {
+            await postEvent({
+              id: `card-answer:impl:${entry.id}:${Date.now()}`,
+              type: 'scheduling.message',
+              subject: entry.lane || `scheduling:${entry.sessionId}`,
+              summary: wakeText.slice(0, 120),
+              detail: JSON.stringify({ project: entry.project, text: wakeText, cardId: entry.id }),
+            });
+            schedulingWake = 'sent';
+          } catch { /* 保持原有 schedulingWake 状态 */ }
         }
         return { changed: true, id: entry.id, state: 'decided', answer: entry.answer, choice: entry.choice, schedulingWake };
       }
@@ -834,9 +860,17 @@ export function wrapSessionDecisions(sessions, {
   }
   const decisionService = service || createSessionDecisionService({ now });
   const rawList = sessions.list.bind(sessions);
+  const rawStart = typeof sessions.start === 'function' ? sessions.start.bind(sessions) : null;
+  const rawContinue = typeof sessions.continueSession === 'function' ? sessions.continueSession.bind(sessions) : null;
   const rawSend = typeof sessions.send === 'function' ? sessions.send.bind(sessions) : null;
   const rawPick = typeof sessions.pickDecision === 'function' ? sessions.pickDecision.bind(sessions) : null;
   const rawApprove = typeof sessions.approvePlan === 'function' ? sessions.approvePlan.bind(sessions) : null;
+  const knownSessions = new Map();
+  const rememberSessions = items => {
+    for (const item of Array.isArray(items) ? items : [items]) {
+      if (item && typeof item === 'object' && item.id) knownSessions.set(String(item.id), item);
+    }
+  };
 
   const makeError = (message, status = 400) => {
     const err = new ErrorClass(message, { status });
@@ -848,11 +882,13 @@ export function wrapSessionDecisions(sessions, {
     const rawResult = rawList(...args);
     if (rawResult && typeof rawResult.then === 'function') {
       return rawResult.then(async list => {
+        rememberSessions(list);
         let openHubCards = [];
         try { openHubCards = (await getOpenHubCards()) || []; } catch { openHubCards = []; }
         return decisionService.annotateSessions(sessions, list, { openHubCards, rawSend });
       });
     }
+    rememberSessions(rawResult);
     let openHubCards = [];
     try {
       const maybeCards = getOpenHubCards();
@@ -861,12 +897,35 @@ export function wrapSessionDecisions(sessions, {
     return decisionService.annotateSessions(sessions, rawResult, { openHubCards, rawSend });
   };
 
+  if (rawStart) {
+    sessions.start = async (...args) => {
+      const started = await rawStart(...args);
+      rememberSessions(started);
+      return started;
+    };
+  }
+
+  if (rawContinue) {
+    sessions.continueSession = async (...args) => {
+      const continued = await rawContinue(...args);
+      rememberSessions(continued);
+      return continued;
+    };
+  }
+
   if (rawSend) {
     sessions.send = async (id, messageText, options = {}) => {
-      if (!options?.interrupt && messageText && !isSystemDecisionTurnText(messageText)) {
-        let list = [];
-        try { list = await rawList(); } catch { list = []; }
-        const session = (Array.isArray(list) ? list : []).find(item => item?.id === id);
+      if (!options?.interrupt && messageText && !isSystemDecisionTurnText(messageText) && spokenTarget(messageText)) {
+        let session = sessions.sessions instanceof Map
+          ? sessions.sessions.get(String(id)) || null
+          : knownSessions.get(String(id)) || null;
+        if (!session && !(sessions.sessions instanceof Map)) {
+          try {
+            const list = await rawList();
+            rememberSessions(list);
+            session = (Array.isArray(list) ? list : []).find(item => item?.id === id) || null;
+          } catch { session = null; }
+        }
         if (session && (session.kind || 'scheduling') === 'normal' && !session.workerSession) {
           const state = decisionService.getStateForSession(sessions, session);
           const chosen = [];
@@ -940,7 +999,13 @@ export function wrapSessionDecisions(sessions, {
       const annotatedList = decisionService.annotateSessions(sessions, [session], { openHubCards, rawSend });
       const currentSession = annotatedList[0] || session;
       const state = decisionService.getStateForSession(sessions, currentSession);
-      const pickedCard = pickOption(state, decisionIdStr, option, { by, source: resolvedSource, other, now });
+      let pickedCard;
+      try {
+        pickedCard = pickOption(state, decisionIdStr, option, { by, source: resolvedSource, other, now });
+      } catch (error) {
+        if (error instanceof DecisionCardError) throw makeError(error.message, error.status);
+        throw error;
+      }
       try {
         decisionService.persistSessionState(currentSession.id, state);
       } catch {
