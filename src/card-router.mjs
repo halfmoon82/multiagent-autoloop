@@ -193,7 +193,16 @@ export function classifyCardSessionScope(card = {}, { sessions = [] } = {}) {
   };
 }
 
-// 待我处理开放决策卡去重键：仅在同归属域（lane / sessionId / project / rule）且问题与真实选项完全一致（或同非通知 key + 同问题）时合并。
+function normalizeBodyForDedup(card = {}) {
+  const primary = [card.text, card.detail, card.background].find(v => typeof v === 'string' && v.trim()) ?? '';
+  const impact = typeof card.impact === 'string' && card.impact.trim() ? card.impact : '';
+  const pNorm = normalizeQuestionForDedup(primary);
+  const iNorm = normalizeQuestionForDedup(impact);
+  if (pNorm && iNorm && pNorm !== iNorm) return `${pNorm}\n${iNorm}`;
+  return pNorm || iNorm;
+}
+
+// 待我处理开放决策卡去重键：仅在同归属域（lane / sessionId / project / rule）且 key 相同（或两者均无 key）、标题与正文规范化后相同、真实选项一致时合并。
 export function buildDecisionCardDedupKey(card = {}) {
   if (!card || typeof card !== 'object') return '';
   if (isHubFailureNoticeCard(card)) return '';
@@ -203,13 +212,14 @@ export function buildDecisionCardDedupKey(card = {}) {
     .toLowerCase();
   const title = normalizeQuestionForDedup(card.title ?? card.question);
   if (!title) return '';
+  const key = String(card.key ?? '').trim();
+  const body = normalizeBodyForDedup(card);
   const options = realDecisionOptions(card).map(opt => opt.replace(/\s+/g, ' ').trim().toLowerCase());
   if (options.length >= 2) {
-    return `${scope}\0q:${title}\0o:${options.join('|')}`;
+    return `${scope}\0k:${key}\0q:${title}\0t:${body}\0o:${options.join('|')}`;
   }
-  const key = String(card.key || '').trim().toLowerCase();
   if (key && !/^run:\d+:/i.test(key)) {
-    return `${scope}\0k:${key}\0q:${title}`;
+    return `${scope}\0k:${key}\0q:${title}\0t:${body}`;
   }
   return '';
 }

@@ -245,14 +245,28 @@ export function ingestHubSessionCard(state, card, { now = () => new Date() } = {
   if (!question) return { hosted: false };
 
   const cardIdStr = String(card.id ?? '');
+  const rawCardKey = String(card.key ?? '').trim();
   const cardKey = text(card.key, 72);
+  const rawCardBody = [card.impact, card.background, card.text, card.detail].find(v => typeof v === 'string' && v.trim()) ?? '';
+  const normalizeBody = val => text(val, MAX_TEXT).replace(/[?？。！!：:；;，,.\s]+$/g, '').toLowerCase();
+  const cardBodyNorm = normalizeBody(rawCardBody);
+  const optionSig = list => list.map(opt => String(opt?.label ?? '').replace(/\s+/g, ' ').trim().toLowerCase()).join('|');
+  const cardOptSig = optionSig(parsedOptions);
   let matched = null;
   for (const id of state.order) {
     const item = state.decisions[id];
     if (!item) continue;
     if (Array.isArray(item.hubCardIds) && item.hubCardIds.some(hid => String(hid) === cardIdStr)) { matched = item; break; }
-    if (cardKey && item.id === cardKey) { matched = item; break; }
-    if (normalizeDecisionQuestion(item.question) === normalizeDecisionQuestion(question)) { matched = item; break; }
+    const sameKey = item.hubKey !== undefined ? item.hubKey === rawCardKey : (!rawCardKey || item.id === rawCardKey);
+    if (
+      sameKey
+      && normalizeDecisionQuestion(item.question) === normalizeDecisionQuestion(question)
+      && normalizeBody(item.impact) === cardBodyNorm
+      && optionSig(item.options || []) === cardOptSig
+    ) {
+      matched = item;
+      break;
+    }
   }
 
   if (matched) {
@@ -278,13 +292,14 @@ export function ingestHubSessionCard(state, card, { now = () => new Date() } = {
   state.decisions[id] = {
     id,
     question,
-    impact: text(card.impact ?? card.background ?? card.text),
+    impact: text(rawCardBody),
     options: parsedOptions,
     recommendation,
     reason: text(card.recommendationReason ?? card.reason ?? card.about ?? card.text) || '请在本会话内确认方案取舍',
     status: 'pending',
     chosen: null,
     createdAt: card.createdAt || now().toISOString(),
+    hubKey: rawCardKey,
     hubCardIds: [Number.isSafeInteger(Number(card.id)) ? Number(card.id) : card.id],
   };
   return { hosted: true, deduplicated: false, changed: true, decisionId: id, syncToHub: null };

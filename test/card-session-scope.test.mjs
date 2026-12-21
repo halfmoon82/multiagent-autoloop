@@ -1070,3 +1070,305 @@ test('回归：普通消息不触发额外 list、普通会话点卡错误码 40
   });
   assert.equal(dup409.status, 409);
 });
+
+test('审阅 P1 回归：不同 key 或不同正文的同标题同选项决策卡/权限卡不合并、不隐藏、不连带回答', async t => {
+  const baseCard = {
+    project: '/work/demo',
+    rule: '调度会话执行',
+    title: '要不要继续推进',
+    text: '待人工确认。',
+    options: ['继续', '停止'],
+  };
+
+  // 1) 纯函数去重键边界：仅在 key 相同（或均无 key）且正文规范化后相同时合并
+  const kPr10 = cardRouter.buildDecisionCardDedupKey({ ...baseCard, key: 'pr-10-ci' });
+  const kDbDrop = cardRouter.buildDecisionCardDedupKey({ ...baseCard, key: 'db-migrate-drop' });
+  const kNoKey = cardRouter.buildDecisionCardDedupKey({ ...baseCard });
+  const kEmptyKey = cardRouter.buildDecisionCardDedupKey({ ...baseCard, key: '   ' });
+  assert.ok(kPr10 && kDbDrop && kNoKey);
+  assert.notEqual(kPr10, kDbDrop, '不同 key 不得生成相同去重键');
+  assert.notEqual(kPr10, kNoKey, '有 key 与无 key 不得生成相同去重键');
+  assert.equal(kNoKey, kEmptyKey, '均无有效 key 且正文一致时生成相同去重键');
+
+  const kTextA = cardRouter.buildDecisionCardDedupKey({ ...baseCard, key: 'pr-10-ci', text: 'PR #10 CI 构建失败' });
+  const kTextB = cardRouter.buildDecisionCardDedupKey({ ...baseCard, key: 'pr-10-ci', text: '生产库迁移将删除旧表' });
+  const kNoKeyTextA = cardRouter.buildDecisionCardDedupKey({ ...baseCard, text: '授权读取构建日志' });
+  const kNoKeyTextB = cardRouter.buildDecisionCardDedupKey({ ...baseCard, text: '授权删除生产备份表' });
+  assert.notEqual(kTextA, kTextB, '同 key 不同正文不得合并');
+  assert.notEqual(kNoKeyTextA, kNoKeyTextB, '均无 key 但不同正文不得合并');
+
+  const kNorm1 = cardRouter.buildDecisionCardDedupKey({ ...baseCard, key: 'pr-10-ci', text: '待人工确认。' });
+  const kNorm2 = cardRouter.buildDecisionCardDedupKey({ ...baseCard, key: 'pr-10-ci', text: '  待人工确认 \n ' });
+  assert.equal(kNorm1, kNorm2, '同 key 且正文规范化后一致时应合并');
+
+  // 2) 端到端：列表展示、通知推送、网页 answer、移动端 answer/authorize 与会话内投射均不误合并/连带回答
+  const env = createTestEnv();
+  const hubCards = [
+    {
+      id: 901,
+      kind: 'ask',
+      state: 'open',
+      key: 'pr-10-ci',
+      rule: '调度会话执行',
+      project: env.project,
+      title: '要不要继续推进',
+      text: '待人工确认。',
+      options: ['继续', '停止'],
+      recommend: 0,
+    },
+    {
+      id: 902,
+      kind: 'ask',
+      state: 'open',
+      key: 'db-migrate-drop',
+      rule: '调度会话执行',
+      project: env.project,
+      title: '要不要继续推进',
+      text: '待人工确认。',
+      options: ['继续', '停止'],
+      recommend: 0,
+    },
+    {
+      id: 903,
+      kind: 'ask',
+      state: 'open',
+      key: 'deploy-check',
+      rule: '调度会话执行',
+      project: env.project,
+      title: '要不要继续推进',
+      text: '待人工确认。',
+      options: ['继续', '停止'],
+      recommend: 0,
+    },
+    {
+      id: 904,
+      kind: 'ask',
+      state: 'open',
+      rule: '调度会话执行',
+      project: env.project,
+      title: '要不要继续推进',
+      text: '待人工确认。',
+      options: ['继续', '停止'],
+      recommend: 0,
+    },
+    {
+      id: 905,
+      kind: 'ask',
+      state: 'open',
+      rule: '调度会话执行',
+      project: env.project,
+      title: '是否允许执行操作？',
+      text: '授权读取构建日志',
+      options: ['允许', '拒绝'],
+      recommend: 0,
+    },
+    {
+      id: 906,
+      kind: 'ask',
+      state: 'open',
+      rule: '调度会话执行',
+      project: env.project,
+      title: '是否允许执行操作？',
+      text: '授权删除生产备份表',
+      options: ['允许', '拒绝'],
+      recommend: 0,
+    },
+    {
+      id: 907,
+      kind: 'ask',
+      state: 'open',
+      key: 'same-gate',
+      rule: '调度会话执行',
+      project: env.project,
+      title: '是否放行灰度批次？',
+      text: '批次 A 健康检查已绿。',
+      options: ['放行', '暂停'],
+      recommend: 0,
+    },
+    {
+      id: 908,
+      kind: 'ask',
+      state: 'open',
+      key: 'same-gate',
+      rule: '调度会话执行',
+      project: env.project,
+      title: '是否放行灰度批次?',
+      text: '  批次 A 健康检查已绿  ',
+      options: ['放行', '暂停'],
+      recommend: 0,
+    },
+    {
+      id: 909,
+      kind: 'ask',
+      state: 'open',
+      key: 'pr-10-ci',
+      lane: 'normal:__NORM_ID__',
+      project: env.project,
+      title: '要不要继续推进',
+      text: 'PR #10 构建修复',
+      options: ['继续', '停止'],
+      recommend: 0,
+    },
+    {
+      id: 910,
+      kind: 'ask',
+      state: 'open',
+      key: 'db-migrate-drop',
+      lane: 'normal:__NORM_ID__',
+      project: env.project,
+      title: '要不要继续推进',
+      text: '删表迁移确认',
+      options: ['继续', '停止'],
+      recommend: 0,
+    },
+  ];
+
+  const hub = await fakeHub((req, res, rawBody) => {
+    if (req.url === '/v1/state') return json(res, { runs: [], cards: hubCards, lines: [], spending: {} });
+    const ansMatch = /^\/v1\/cards\/(\d+)\/(answer|resolve)$/.exec(req.url);
+    if (ansMatch && req.method === 'POST') {
+      const cid = Number(ansMatch[1]);
+      const action = ansMatch[2];
+      const payload = rawBody ? JSON.parse(rawBody) : {};
+      const target = hubCards.find(c => c.id === cid);
+      if (target) {
+        target.state = action === 'answer' ? 'decided' : 'closed';
+        if (payload.choice !== undefined) target.choice = payload.choice;
+        if (payload.text !== undefined) target.answer = payload.text;
+      }
+      return json(res, { ok: true, id: cid, state: target?.state || 'decided' });
+    }
+    return json(res, { ok: true });
+  });
+
+  const fake = fakeAcp({ updates: [acpReply('普通会话已就绪。')] });
+  const manager = new SchedulingSessionManager({
+    cwd: env.project,
+    adapterPath: '/fixed/acp.js',
+    spawnFn: () => fake.child,
+    writableDir: env.scripts,
+    archiveRoot: env.home,
+    userCodexHome: env.userCodex,
+    hubScheduling: false,
+    now,
+    settleMs: 5,
+  });
+
+  const deviceAuth = createDeviceStore({ file: path.join(env.home, 'device-auth.json') });
+  const appToken = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: '手机', platform: 'Android' }).deviceToken;
+
+  const server = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'owner-secret',
+    sourceKey: 'source-secret',
+    host: '127.0.0.1',
+    root: env.home,
+    rulesFile: env.rulesFile,
+    projectRoots: [env.root],
+    deviceAuth,
+    hubSnapshot: false,
+  }, manager);
+  const url = await listen(server);
+  t.after(async () => {
+    await closeServer(server);
+    manager.dispose();
+    await closeServer(hub.server);
+    rmSync(env.root, { recursive: true, force: true });
+  });
+
+  const norm = await manager.start({ kind: 'normal', project: env.project, prompt: '并行检查两项待确认' });
+  await waitFor(() => manager.list().find(s => s.id === norm.id)?.status === 'idle');
+  hubCards.find(c => c.id === 909).lane = `normal:${norm.id}`;
+  hubCards.find(c => c.id === 910).lane = `normal:${norm.id}`;
+
+  const stateBefore = await (await fetch(`${url}/api/state`)).json();
+  assert.deepEqual(
+    stateBefore.cards.filter(c => c.state === 'open').map(c => c.id),
+    [901, 902, 903, 904, 905, 906, 907],
+    '不同 key 或不同正文均不隐藏，仅同 key 同规范化正文的 908 被合并隐藏',
+  );
+
+  const sessionsView = await (await fetch(`${url}/api/scheduling-sessions`)).json();
+  const normView = sessionsView.find(s => s.id === norm.id);
+  assert.equal(normView.decisions.length, 2, '活跃普通会话内不同 key/正文的两张中台卡不误合并');
+
+  const pushed = [];
+  const notifier = new CardNotifier({
+    config: { root: env.home, rulesFile: env.rulesFile, projectRoots: [env.root], hubSnapshot: false, sessionDecisions: server.sessionDecisions },
+    routing: server.cardRouting,
+    fetchState: async () => ({ runs: [], cards: hubCards }),
+    fetchSessions: () => server.listSessions(),
+    notify: d => pushed.push(d),
+    now: () => AT.getTime(),
+  });
+  notifier.seeded = true;
+  await notifier.poll();
+  assert.deepEqual(
+    pushed.filter(d => d.kind === 'todo').map(d => d.click?.cardId),
+    [901, 902, 903, 904, 905, 906, 907],
+  );
+
+  const webHeaders = { 'content-type': 'application/json', 'x-console-request': '1' };
+  const mobileHeaders = {
+    'content-type': 'application/json',
+    'x-console-request': '1',
+    'x-forwarded-proto': 'https',
+    origin: new URL(url).origin,
+    'x-device-token': appToken,
+  };
+
+  // 网页回答 901（key=pr-10-ci）不得连带回答 902（key=db-migrate-drop）、903 或 904
+  const webAns901 = await fetch(`${url}/api/cards/901/answer`, {
+    method: 'POST',
+    headers: webHeaders,
+    body: JSON.stringify({ choice: 0 }),
+  });
+  assert.equal(webAns901.status, 200);
+  assert.equal(hubCards.find(c => c.id === 901).state, 'decided');
+  assert.equal(hubCards.find(c => c.id === 902).state, 'open');
+  assert.equal(hubCards.find(c => c.id === 903).state, 'open');
+  assert.equal(hubCards.find(c => c.id === 904).state, 'open');
+
+  // 移动端回答 903（key=deploy-check）不得连带回答无 key 的 904
+  const mobAns903 = await fetch(`${url}/api/mobile/cards/903/answer`, {
+    method: 'POST',
+    headers: mobileHeaders,
+    body: JSON.stringify({ choice: 1 }),
+  });
+  assert.equal(mobAns903.status, 200);
+  assert.equal(hubCards.find(c => c.id === 903).state, 'decided');
+  assert.equal(hubCards.find(c => c.id === 904).state, 'open');
+
+  // 移动端 authorize 905（读取日志权限）不得连带批准不同正文的 906（删除生产表权限）
+  const mobAuth905 = await fetch(`${url}/api/mobile/cards/905/authorize`, {
+    method: 'POST',
+    headers: mobileHeaders,
+    body: JSON.stringify({ approved: true }),
+  });
+  assert.equal(mobAuth905.status, 200);
+  assert.equal(hubCards.find(c => c.id === 905).state, 'decided');
+  assert.equal(hubCards.find(c => c.id === 905).choice, 0);
+  assert.equal(hubCards.find(c => c.id === 906).state, 'open');
+  assert.equal(hubCards.find(c => c.id === 906).choice, undefined);
+
+  // 同 key 且正文规范化后一致的 907/908 仍连带回答收口
+  const webAns907 = await fetch(`${url}/api/cards/907/answer`, {
+    method: 'POST',
+    headers: webHeaders,
+    body: JSON.stringify({ choice: 0 }),
+  });
+  assert.equal(webAns907.status, 200);
+  assert.equal(hubCards.find(c => c.id === 907).state, 'decided');
+  assert.equal(hubCards.find(c => c.id === 908).state, 'decided');
+  assert.equal(hubCards.find(c => c.id === 908).choice, 0);
+
+  // 普通会话内点选 pr-10-ci 只回答 909，不得连带回答 db-migrate-drop 对应的 910
+  const pick909 = await fetch(`${url}/api/scheduling-sessions/${norm.id}/decisions/pr-10-ci`, {
+    method: 'POST',
+    headers: webHeaders,
+    body: JSON.stringify({ option: '继续' }),
+  });
+  assert.equal(pick909.status, 200);
+  await waitFor(() => hubCards.find(c => c.id === 909).state === 'decided');
+  assert.equal(hubCards.find(c => c.id === 910).state, 'open');
+});
