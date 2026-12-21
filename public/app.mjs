@@ -1766,6 +1766,17 @@ document.addEventListener('click', async event => {
         : `/api/scheduling-sessions/${encodeURIComponent(id)}/download?path=${encodeURIComponent(filePath)}`;
       const check = await fetch(url, { method: 'HEAD' });
       if (!check.ok) throw new Error('产物不存在、无法读取或超过下载上限');
+      // 鸿蒙壳内 <a download> 对 nomoto:// 自定义协议不可靠且无反馈，直接走已注入的原生保存桥。
+      const harmonyShell = typeof window !== 'undefined' ? window.nomotoHarmonyShell : null;
+      if (!task && harmonyShell && typeof harmonyShell.downloadArtifact === 'function' && typeof harmonyShell.getActiveConsoleId === 'function') {
+        const consoleId = harmonyShell.getActiveConsoleId();
+        if (consoleId) {
+          const res = await harmonyShell.downloadArtifact(consoleId, { sessionId: id, path: filePath });
+          if (res?.ok) showNotice(`已保存：${res.fileName || filePath.split('/').pop()}`);
+          else if (!res?.cancelled) throw new Error(res?.error || '下载失败，请重试');
+          return;
+        }
+      }
       const link = el('a');
       link.href = url;
       link.download = '';
