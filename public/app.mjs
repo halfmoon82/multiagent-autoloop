@@ -628,7 +628,7 @@ function restoreFocus(info) {
 }
 
 function render() {
-  if (!state.snapshot) return;
+  if (!state.snapshot) { renderSessionsChrome(state.sessions || []); return; } // 中台快照未就绪时仍渲染会话卡与乐观气泡
   const focus = captureFocus();
   const view = projectView();
   const draftAnswers = Object.fromEntries([...document.querySelectorAll('form[data-action="answer-text"]')].map(form => [form.dataset.id, form.elements.answer.value]));
