@@ -628,7 +628,7 @@ function restoreFocus(info) {
 }
 
 function render() {
-  if (!state.snapshot) { renderSessionsChrome(state.sessions || []); return; } // 中台快照未就绪时仍渲染会话卡与乐观气泡
+  if (!state.snapshot) return;
   const focus = captureFocus();
   const view = projectView();
   const draftAnswers = Object.fromEntries([...document.querySelectorAll('form[data-action="answer-text"]')].map(form => [form.dataset.id, form.elements.answer.value]));
@@ -1580,7 +1580,7 @@ function sendSessionMessage(sessionId, text, { interrupt = false } = {}) {
   delete state.sessionDrafts[sessionId];
   if (!interrupt) state.attachments[sessionId] = [];
   state.skipPinOnce = sessionId;
-  render(); // 立即呈现「发送中」气泡，不等回包也不等轮询
+  if (state.snapshot) render(); else renderSessionsChrome(state.sessions || []); // 立即呈现「发送中」气泡；快照未就绪时只刷会话区不等轮询
   const liveInput = liveFormInput('session-message', sessionId, 'message');
   if (liveInput) { autoGrow(liveInput); liveInput.focus({ preventScroll: true }); }
   void deliverSessionMessage(localId);
