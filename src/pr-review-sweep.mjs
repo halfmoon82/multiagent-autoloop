@@ -8,7 +8,7 @@
 //   自愈：跟踪中的 PR 卡住时无模型重派（2026-12-08 实证两个死锁：审阅中 head 前进，旧结论合并不了、新 head 无人审；
 //         审阅通过但当时 CI 未跑完，审阅员收工后无人合并）。合并/关闭的 PR 标记 done 停止跟踪。
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
@@ -636,7 +636,7 @@ export async function registerPrForReview({ repo, pr, round = 1, session = null,
   const verdict = reviewablePr(found);
   if (!verdict.ok) return { registered: false, reason: verdict.reason };
   const actualRepo = String(found?.repo || repo || '').trim();
-  const event = buildReviewRequest({ repo: actualRepo, pr: verdict.number, branch: found.headRefName ?? null, headSha: found.headSha ?? '', session, project, round,
+  const event = buildReviewRequest({ repo: actualRepo, pr: verdict.number, branch: found.headRefName ?? null, headSha: found.headSha ?? '', session, project: route.project, round,
     type: route.route.reviewType, subject: route.route.subject(verdict.number) });
   const res = await postEvent(event);
   return { registered: true, repo: actualRepo, number: verdict.number, branch: found.headRefName ?? null, event: event.id, rule: route.route.reviewRule, duplicate: Boolean(res?.duplicate) };
@@ -1003,23 +1003,28 @@ export function recordRegisteredPr(root, { repo, pr, branch, session = null, pro
   const rawRepo = String(repo || '').trim();
   const existingKey = findTrackedPrKey(state.prs, rawRepo, branch) || findTrackedPrByNumber(state.prs, rawRepo, pr);
   if (existingKey && state.prs[existingKey]?.number === Number(pr)) {
+    const existing = state.prs[existingKey];
+    const mainProject = normalizePrProject(existing.project || project);
     if (rawRepo && existingKey.startsWith('#')) {
-      const existing = state.prs[existingKey];
       const nextKey = `${rawRepo}#${branch}`;
       delete state.prs[existingKey];
       state.prs[nextKey] = {
         ...existing,
         repo: rawRepo,
+        project: mainProject,
         ...(session && (!existing.session || isLikelyWorkerSession(root, existing.session)) ? { session } : {}),
       };
       writeJsonAtomic(stateFile, state);
+    } else if (existing.project !== mainProject) {
+      existing.project = mainProject;
+      writeJsonAtomic(stateFile, state);
     }
-    return true; // 幂等：同分支（含新旧等价仓库名）同 PR 重复登记不改动
+    return true; // 同 PR 保留审阅进度，仅修正历史项目路径
   }
   const key = existingKey || `${rawRepo}#${branch}`;
   const validHead = realHeadSha(headSha);
   state.prs[key] = {
-    number: Number(pr), repo: rawRepo || null, session, project, branch, round, at,
+    number: Number(pr), repo: rawRepo || null, session, project: normalizePrProject(project), branch, round, at,
     ...(validHead ? { reviewHead: validHead, lastReviewedHead: validHead } : {}),
   };
   dedupeTrackedPrs(state.prs, { root });
@@ -1055,10 +1060,20 @@ export async function prRouteFor({ repo, project, rules, repoOf = gitRepoOf, roo
   try { projectRepo = await repoOf(project); } catch { projectRepo = null; }
   if (!sameRepo(projectRepo, repo)) return { ok: false, reason: `项目 ${project || '?'} 的远端（${projectRepo || '未知'}）不是 ${repo}，不登记（防拿错仓库审阅）` };
   // 在项目的 worktree 里开的 PR：规则按主 checkout 登记，回退到主 checkout 再找
-  let route = resolvePrRoute(rules, project);
-  if (!route) { let root = null; try { root = await rootOf(project); } catch { root = null; } if (root) route = resolvePrRoute(rules, root); }
+  let mainProject = project;
+  try { mainProject = await rootOf(project) || project; } catch { /* 非 Git 目录保留原值 */ }
+  const route = resolvePrRoute(rules, project) || resolvePrRoute(rules, mainProject);
   if (!route) return { ok: false, reason: `项目 ${project} 尚未接入审阅规则（在管理后台保存一次平台配置即可接入）` };
-  return { ok: true, route };
+  return { ok: true, route, project: mainProject };
+}
+
+/** 同步登记入口共用的项目归一；非 Git 目录或无法识别主 checkout 时保留原值。 */
+export function normalizePrProject(project) {
+  if (typeof project !== 'string' || !path.isAbsolute(project)) return project;
+  try {
+    const common = execFileSync('git', ['-C', project, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    return common && path.basename(common) === '.git' ? path.dirname(common) : project;
+  } catch { return project; }
 }
 
 /** worktree → 主 checkout 目录（git common dir 的上一级）；读不到返回 null。 */
@@ -1139,7 +1154,13 @@ export function createPrReviewSweeper({
       const routeForItem = async item => {
         if (trackedRoutes.has(item)) return trackedRoutes.get(item);
         let route = resolvePrRoute(rules, item.project);
-        if (!route && item.repo) route = (await prRouteFor({ repo: item.repo, project: item.project, rules, repoOf, rootOf })).route || null;
+        if (!route && item.repo) {
+          const routed = await prRouteFor({ repo: item.repo, project: item.project, rules, repoOf, rootOf });
+          route = routed.route || null;
+          if (route) item.project = routed.project;
+        } else if (route) {
+          try { item.project = await rootOf(item.project) || item.project; } catch { /* 保留原目录 */ }
+        }
         trackedRoutes.set(item, route);
         return route;
       };
@@ -1369,8 +1390,7 @@ export function createPrReviewSweeper({
           continue;
         }
         const { route } = routed;
-        let trackProject = workProject;
-        try { trackProject = await rootOf(workProject) || workProject; } catch { /* 保留原目录 */ }
+        const trackProject = routed.project;
         try {
           await postEvent(buildReviewRequest({ repo, pr: pr.number, branch: created.head, headSha: pr.headSha, session: effectiveSession, project: trackProject, round: 1, type: route.reviewType, subject: route.subject(pr.number) }));
         } catch (error) { result.errors.push(`${repo} PR #${pr.number}：投审阅请求失败：${error.message}`); continue; }
