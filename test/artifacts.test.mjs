@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, utimesSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { listArtifacts, readArtifact, snapshotArtifacts, diffArtifactSnapshots } from '../src/artifacts.mjs';
+import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
+import { fakeAcp, waitFor } from './fake-acp.mjs';
+import { fixtureProject } from './session-project-fixture.mjs';
 
 function fixture() {
   const root = mkdtempSync(path.join(tmpdir(), 'artifacts-'));
@@ -26,18 +29,18 @@ function fixture() {
   return root;
 }
 
-test('listArtifacts finds md/html files within depth, excluding VCS/dependency/worktree dirs', () => {
+test('listArtifacts 深度 3 内列出所有文件类型（不再按扩展名白名单过滤），排除隐藏/VCS/依赖/worktree 目录', () => {
   const root = fixture();
   const files = listArtifacts(root);
   const names = files.map(file => file.path).sort();
-  assert.deepEqual(names, ['README.md', 'docs/dashboard.html', 'docs/report.md']);
+  assert.deepEqual(names, ['README.md', 'docs/dashboard.html', 'docs/deep.txt', 'docs/report.md']);
   assert.ok(files.every(file => typeof file.size === 'number' && typeof file.at === 'string'));
 });
 
 test('listArtifacts with since keeps only files touched after session start, newest first', () => {
   const root = fixture();
   const old = new Date('2026-01-01T00:00:00Z');
-  for (const rel of ['README.md', 'docs/report.md', 'docs/dashboard.html']) utimesSync(path.join(root, rel), old, old);
+  for (const rel of ['README.md', 'docs/report.md', 'docs/dashboard.html', 'docs/deep.txt']) utimesSync(path.join(root, rel), old, old);
   writeFileSync(path.join(root, 'docs', 'session-plan.md'), '# 本会话计划\n');
   writeFileSync(path.join(root, 'summary.html'), '<p>本会话总结</p>');
   utimesSync(path.join(root, 'docs', 'session-plan.md'), new Date('2026-11-19T03:00:00Z'), new Date('2026-11-19T03:00:00Z'));
@@ -46,21 +49,35 @@ test('listArtifacts with since keeps only files touched after session start, new
   assert.deepEqual(files.map(file => file.path), ['summary.html', 'docs/session-plan.md']);
 });
 
-test('readArtifact reads a file and rejects traversal, absolute escape and unknown extensions', () => {
+test('readArtifact 读取任意文本文件（含 .txt 纯文本回退），拒绝越界、绝对路径逃逸与二进制文件', () => {
   const root = fixture();
   const content = readArtifact(root, 'docs/report.md');
   assert.match(content.content, /# 报告/);
   assert.equal(content.name, 'report.md');
+  const txt = readArtifact(root, 'docs/deep.txt');
+  assert.equal(txt.content, '不是产物');
+  assert.equal(txt.name, 'deep.txt');
+  // 含 NUL 字节的二进制文件不支持文本读取
+  writeFileSync(path.join(root, 'docs', 'blob.bin'), Buffer.from([0x50, 0x41, 0x52, 0x31, 0x00, 0x01]));
+  assert.throws(() => readArtifact(root, 'docs/blob.bin'), /不支持/);
   assert.throws(() => readArtifact(root, '../outside.md'), /越界/);
   assert.throws(() => readArtifact(root, '/etc/passwd'), /越界/);
-  assert.throws(() => readArtifact(root, 'docs/deep.txt'), /不支持/);
   assert.throws(() => readArtifact(root, 'missing.md'), /不存在/);
   // 符号链接逃逸同样被拒
   symlinkSync('/etc/passwd', path.join(root, 'docs', 'evil.md'));
   assert.throws(() => readArtifact(root, 'docs/evil.md'), /越界/);
 });
 
-import { resolveDownload, DOWNLOAD_EXTENSIONS, MAX_DOWNLOAD_BYTES } from '../src/artifacts.mjs';
+import {
+  resolveDownload,
+  validateArtifactPath,
+  registerSessionArtifact,
+  resolveSessionArtifacts,
+  DOWNLOAD_EXTENSIONS,
+  MAX_DOWNLOAD_BYTES,
+  MAX_FILES,
+  MAX_DEPTH,
+} from '../src/artifacts.mjs';
 
 function binFixture() {
   const root = fixture();
@@ -68,34 +85,63 @@ function binFixture() {
   writeFileSync(path.join(root, 'work', 'apk', 'app.apk'), Buffer.from([0x50, 0x4b, 3, 4]));
   writeFileSync(path.join(root, 'work', 'apk', 'app.apk.sha256'), 'abc  app.apk\n');
   writeFileSync(path.join(root, 'docs', 'shot.png'), Buffer.from([0x89, 0x50]));
+  // 全类型产物：parquet / exe / mp3 / 无扩展名 Makefile 也须被发现
+  writeFileSync(path.join(root, 'work', 'data.parquet'), Buffer.from([0x50, 0x41, 0x52, 0x31]));
+  writeFileSync(path.join(root, 'work', 'tool.exe'), Buffer.from([0x4d, 0x5a, 0x90, 0x00]));
+  writeFileSync(path.join(root, 'docs', 'voice.mp3'), Buffer.from([0x49, 0x44, 0x33]));
+  writeFileSync(path.join(root, 'Makefile'), 'all:\n\techo build\n');
   return root;
 }
 
-test('listArtifacts 默认只列文档（手机产物页口径不变），includeFiles 才带二进制交付物并标 kind', () => {
+test('listArtifacts 不再按扩展名白名单过滤：apk/png/parquet/exe/mp3/无扩展名与 txt 均可列出并标 kind', () => {
   const root = binFixture();
-  assert.ok(listArtifacts(root).every(file => /\.(md|html)$/.test(file.path)), '默认口径不得出现 apk/png');
-  const files = listArtifacts(root, { includeFiles: true });
-  const byPath = Object.fromEntries(files.map(file => [file.path, file.kind]));
-  assert.equal(byPath['work/apk/app.apk'], 'file');
-  assert.equal(byPath['docs/shot.png'], 'file');
-  assert.equal(byPath['docs/report.md'], 'doc');
-  assert.equal(byPath['work/apk/app.apk.sha256'], 'file', '.sha256 作为安装包配套校验文件可下载');
-  assert.equal(byPath['docs/deep.txt'], undefined, 'txt 仍不算产物');
+  const files = listArtifacts(root);
+  const byPath = Object.fromEntries(files.map(file => [file.path, file]));
+  assert.equal(byPath['work/apk/app.apk'].kind, 'file');
+  assert.equal(byPath['docs/shot.png'].kind, 'file');
+  assert.equal(byPath['work/data.parquet'].kind, 'file');
+  assert.equal(byPath['work/tool.exe'].kind, 'file');
+  assert.equal(byPath['docs/voice.mp3'].kind, 'file');
+  assert.equal(byPath['Makefile'].kind, 'file', '无扩展名文件同样算产物');
+  assert.equal(byPath['docs/report.md'].kind, 'doc');
+  assert.equal(byPath['work/apk/app.apk.sha256'].kind, 'file', '.sha256 作为安装包配套校验文件可下载');
+  assert.ok(byPath['docs/deep.txt'], 'txt 也是产物（全类型口径）');
 });
 
-test('resolveDownload 返回真实路径与大小，拒绝越界、符号链接逃逸、未知类型、过大文件', () => {
+test('snapshotArtifacts 与 validateArtifactPath 与 registerSessionArtifact 接受 parquet/exe/mp3/无扩展名文件', () => {
+  const root = binFixture();
+  const snap = snapshotArtifacts(root);
+  for (const rel of ['work/data.parquet', 'work/tool.exe', 'docs/voice.mp3', 'Makefile', 'docs/deep.txt']) {
+    assert.ok(snap.has(rel), `快照须包含 ${rel}`);
+    const ok = validateArtifactPath(root, rel);
+    assert.ok(ok, `${rel} 须通过 validateArtifactPath`);
+  }
+  const regRoot = mkdtempSync(path.join(tmpdir(), 'artifacts-reg-'));
+  for (const rel of ['work/data.parquet', 'work/tool.exe', 'docs/voice.mp3', 'Makefile']) {
+    const entry = registerSessionArtifact({ root: regRoot, sessionId: 'sess-types', cwd: root, path: rel });
+    assert.equal(entry.path, rel, `${rel} 须可显式登记`);
+    assert.equal(entry.explicit, true);
+  }
+  assert.equal(resolveDownload(root, 'work/data.parquet').size, 4);
+  assert.equal(resolveDownload(root, 'work/tool.exe').size, 4);
+  assert.equal(resolveDownload(root, 'docs/voice.mp3').size, 3);
+  assert.ok(resolveDownload(root, 'Makefile').size > 0);
+  assert.equal(resolveDownload(root, 'docs/deep.txt').name, 'deep.txt');
+});
+
+test('resolveDownload 返回真实路径与大小，拒绝越界、符号链接逃逸、隐藏/排除/超深与过大文件，放行全类型', () => {
   const root = binFixture();
   const ok = resolveDownload(root, 'work/apk/app.apk');
   assert.equal(ok.name, 'app.apk');
   assert.equal(ok.size, 4);
+  assert.equal(resolveDownload(root, 'docs/deep.txt').name, 'deep.txt');
   assert.throws(() => resolveDownload(root, '../outside.apk'), /越界/);
   assert.throws(() => resolveDownload(root, '/etc/hosts'), /越界/);
-  assert.throws(() => resolveDownload(root, 'docs/deep.txt'), /不支持/);
   assert.throws(() => resolveDownload(root, 'missing.apk'), /不存在/);
   symlinkSync('/bin/ls', path.join(root, 'work', 'evil.apk'));
   assert.throws(() => resolveDownload(root, 'work/evil.apk'), /越界/);
   assert.throws(() => resolveDownload(root, 'work/apk/app.apk', { maxBytes: 3 }), /过大/);
-  assert.ok(DOWNLOAD_EXTENSIONS.has('.apk') && MAX_DOWNLOAD_BYTES >= 100 * 1024 * 1024);
+  assert.ok(DOWNLOAD_EXTENSIONS.has('.apk') && MAX_DOWNLOAD_BYTES === 300 * 1024 * 1024);
 });
 
 test('snapshotArtifacts 与 diffArtifactSnapshots 只报告快照后新增或改动的产物', () => {
@@ -130,8 +176,8 @@ test('根级 hap/ 下 .hap/.app(单文件)/.sha256 发现与下载，拒绝目�
   mkdirSync(path.join(root, 'hap', 'NoMoToMac.app', 'Contents', 'MacOS'), { recursive: true });
   writeFileSync(path.join(root, 'hap', 'NoMoToMac.app', 'Contents', 'MacOS', 'NoMoTo'), 'mach-o');
 
-  const docsOnly = listArtifacts(root);
-  assert.equal(docsOnly.some(f => f.path.startsWith('hap/')), false, '默认 includeFiles=false 不列出二进制包');
+  const allListed = listArtifacts(root);
+  assert.ok(allListed.some(f => f.path === 'hap/nomoto-harmony-1.0.0-arm64.hap'), '全类型口径下默认列表同样包含 .hap');
 
   const withFiles = listArtifacts(root, { includeFiles: true });
   const paths = withFiles.map(f => f.path);
@@ -148,9 +194,9 @@ test('根级 hap/ 下 .hap/.app(单文件)/.sha256 发现与下载，拒绝目�
   symlinkSync('/bin/ls', path.join(root, 'hap', 'escape.hap'));
   assert.throws(() => resolveDownload(root, 'hap/escape.hap'), /越界/);
 
-  // 跨会话汇总 includeFiles: true 与 server.mjs includeFiles=1 透传
+  // 跨会话汇总全类型口径：不再按白名单过滤 .hap/.sha256
   const sessionList = [{ id: 'sess-hm', cwd: root, task: '构建鸿蒙包' }];
-  assert.equal(listSessionArtifacts(sessionList).some(f => f.path.endsWith('.hap')), false);
+  assert.ok(listSessionArtifacts(sessionList).some(f => f.path === 'hap/nomoto-harmony-1.0.0-arm64.hap'));
   const aggregated = listSessionArtifacts(sessionList, { includeFiles: true });
   assert.ok(aggregated.some(f => f.path === 'hap/nomoto-harmony-1.0.0-arm64.hap' && f.kind === 'file' && f.sessionId === 'sess-hm'));
   assert.ok(aggregated.some(f => f.path === 'hap/nomoto-harmony-1.0.0-arm64.hap.sha256' && f.kind === 'file'));
@@ -187,10 +233,10 @@ test('server 跨会话产物/下载查询支持 includeFiles=1 透传 listSessio
     rmSync(projRoot, { recursive: true, force: true });
   });
 
-  const docsRes = await fetch(`${baseUrl}/api/artifacts`);
-  assert.equal(docsRes.status, 200);
-  const docsBody = await docsRes.json();
-  assert.equal(docsBody.files.some(f => f.path.endsWith('.hap')), false, '默认不含二进制包');
+  const allRes = await fetch(`${baseUrl}/api/artifacts`);
+  assert.equal(allRes.status, 200);
+  const allBody = await allRes.json();
+  assert.ok(allBody.files.some(f => f.path === 'hap/nomoto-harmony-2.3.1-arm64.hap'), '全类型口径下 /api/artifacts 默认列出 .hap');
 
   const binRes = await fetch(`${baseUrl}/api/artifacts?includeFiles=1`);
   assert.equal(binRes.status, 200);
@@ -205,4 +251,263 @@ test('server 跨会话产物/下载查询支持 includeFiles=1 透传 listSessio
   assert.equal(mobRes.status, 200);
   const mobBody = await mobRes.json();
   assert.ok(mobBody.files.some(f => f.path === 'hap/nomoto-harmony-2.3.1-arm64.hap' && f.sessionId === 's-hm-1'));
+});
+
+test('五处资格判断统一：隐藏/排除目录/超深/符号链接/macOS .app 目录在扫描、快照、登记、读取、下载全部拒绝', () => {
+  const root = binFixture();
+  writeFileSync(path.join(root, '.env'), 'SECRET=1\n');
+  mkdirSync(path.join(root, 'hap', 'MacApp.app', 'Contents'), { recursive: true });
+  writeFileSync(path.join(root, 'hap', 'MacApp.app', 'Contents', 'Info.plist'), '<plist/>');
+  symlinkSync(path.join(root, 'README.md'), path.join(root, 'docs', 'link.md'));
+
+  const listed = new Set(listArtifacts(root).map(f => f.path));
+  const snap = snapshotArtifacts(root);
+  const forbidden = [
+    '.env',
+    '.dotfile.md',
+    '.hidden-dir/secret.md',
+    'node_modules/pkg/readme.md',
+    '.worktrees/w1/draft.md',
+    '.git/note.md',
+    'd1/d2/d3/toodeep.md',
+    'docs/link.md',
+    'hap/MacApp.app',
+    'hap/MacApp.app/Contents/Info.plist',
+  ];
+  for (const rel of forbidden) {
+    assert.equal(listed.has(rel), false, `listArtifacts 不得列出 ${rel}`);
+    assert.equal(snap.has(rel), false, `snapshotArtifacts 不得收录 ${rel}`);
+    assert.throws(() => validateArtifactPath(root, rel), /越界|深度|隐藏|排除|不允许|不存在|符号链接/, `validateArtifactPath 须拒绝 ${rel}`);
+    assert.throws(() => readArtifact(root, rel), /越界|深度|隐藏|排除|不允许|不存在|符号链接/, `readArtifact 须拒绝 ${rel}`);
+    assert.throws(() => resolveDownload(root, rel), /越界|深度|隐藏|排除|不允许|不存在|符号链接/, `resolveDownload 须拒绝 ${rel}`);
+  }
+  // 无扩展名纯文本文件支持 readArtifact 纯文本预览回退
+  const makefile = readArtifact(root, 'Makefile');
+  assert.match(makefile.content, /echo build/);
+});
+
+test('先归属过滤、再显式交付优先排序、最后截断 50 项；共享目录下并行会话互不串产物', async () => {
+  const { listSessionArtifacts } = await import('../src/artifacts.mjs');
+  const root = mkdtempSync(path.join(tmpdir(), 'artifacts-order-'));
+  const regRoot = mkdtempSync(path.join(tmpdir(), 'artifacts-order-reg-'));
+  mkdirSync(path.join(root, 'out'), { recursive: true });
+
+  // 显式交付物时间更早，再写入 55 个更新时间更晚的普通产物
+  const explicitRel = 'out/explicit-delivery.parquet';
+  writeFileSync(path.join(root, explicitRel), Buffer.from([0x50, 0x41, 0x52, 0x31]));
+  const older = new Date('2026-12-01T00:00:00Z');
+  utimesSync(path.join(root, explicitRel), older, older);
+  registerSessionArtifact({ root: regRoot, sessionId: 'sess-50', cwd: root, path: explicitRel, label: '显式交付', at: older.toISOString() });
+
+  const tracked = [];
+  for (let i = 1; i <= 55; i += 1) {
+    const rel = `out/item-${String(i).padStart(2, '0')}.bin`;
+    writeFileSync(path.join(root, rel), `data-${i}`);
+    const t = new Date(Date.parse('2026-12-20T00:00:00Z') + i * 1000);
+    utimesSync(path.join(root, rel), t, t);
+    tracked.push({ path: rel, size: 7, at: t.toISOString(), kind: 'file' });
+  }
+
+  const resolved = resolveSessionArtifacts({
+    session: { id: 'sess-50', cwd: root, artifacts: tracked },
+    root: regRoot,
+  });
+  assert.equal(resolved.length, MAX_FILES, '最终截断到 50 项');
+  assert.equal(resolved[0].path, explicitRel, '超过 50 项时显式交付排在最前，不被挤出');
+  assert.equal(resolved[0].explicit, true);
+  assert.equal(resolved[1].path, 'out/item-55.bin', '其余按修改时间倒序保留最新');
+
+  // 旧会话（无 artifacts 数组，走回退扫描）：先按 since 归属过滤，再排序，最后截断 50
+  const fallback = listArtifacts(root, { since: '2026-12-20T00:00:10Z' });
+  assert.equal(fallback.length, 46, '先按 since 过滤掉早于起点项，剩余 46 项全部保留');
+  assert.equal(fallback[0].path, 'out/item-55.bin', '先排序后截断，最新项排最前');
+
+  // 共享目录下两个并行会话互不串产物（含 .parquet/.exe/.mp3/无扩展名）
+  writeFileSync(path.join(root, 'a.parquet'), 'p');
+  writeFileSync(path.join(root, 'b.exe'), 'e');
+  writeFileSync(path.join(root, 'c.mp3'), 'm');
+  writeFileSync(path.join(root, 'README'), 'r');
+  const nowIso = new Date().toISOString();
+  const sA = { id: 's-a', cwd: root, task: 'A', artifacts: [{ path: 'a.parquet', at: nowIso }, { path: 'README', at: nowIso }] };
+  const sB = { id: 's-b', cwd: root, task: 'B', artifacts: [{ path: 'b.exe', at: nowIso }, { path: 'c.mp3', at: nowIso }] };
+  const listA = resolveSessionArtifacts({ session: sA, root: regRoot });
+  const listB = resolveSessionArtifacts({ session: sB, root: regRoot });
+  assert.deepEqual(listA.map(f => f.path).sort(), ['README', 'a.parquet']);
+  assert.deepEqual(listB.map(f => f.path).sort(), ['b.exe', 'c.mp3']);
+  assert.equal(listA.some(f => f.path === 'b.exe' || f.path === 'c.mp3'), false);
+  assert.equal(listB.some(f => f.path === 'a.parquet' || f.path === 'README'), false);
+
+  const cross = listSessionArtifacts([
+    { id: 'sess-50', cwd: root, task: '显式', artifacts: tracked },
+    sA,
+  ], { root: regRoot });
+  assert.equal(cross.length, MAX_FILES);
+  assert.equal(cross[0].path, explicitRel, '跨会话汇总同样显式交付优先');
+});
+
+test('超下载上限文件照常列出并标 overDownloadLimit，resolveDownload 拒绝下载', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'artifacts-limit-'));
+  writeFileSync(path.join(root, 'small.parquet'), '1234');
+  writeFileSync(path.join(root, 'huge.bin'), Buffer.alloc(32, 0x41));
+  const listed = listArtifacts(root, { maxDownloadBytes: 10 });
+  const byPath = Object.fromEntries(listed.map(f => [f.path, f]));
+  assert.equal(byPath['small.parquet'].overDownloadLimit, false);
+  assert.equal(byPath['huge.bin'].overDownloadLimit, true, '超限文件照常列出并标 overDownloadLimit');
+  const snap = snapshotArtifacts(root, { maxDownloadBytes: 10 });
+  assert.equal(snap.get('huge.bin').overDownloadLimit, true);
+  assert.equal(snap.get('small.parquet').overDownloadLimit, false);
+  const resolved = resolveSessionArtifacts({
+    session: { id: 's-lim', cwd: root, artifacts: [{ path: 'huge.bin' }, { path: 'small.parquet' }] },
+    maxDownloadBytes: 10,
+  });
+  assert.equal(resolved.find(f => f.path === 'huge.bin').overDownloadLimit, true);
+  assert.equal(resolved.find(f => f.path === 'small.parquet').overDownloadLimit, false);
+  assert.throws(() => resolveDownload(root, 'huge.bin', { maxBytes: 10 }), /过大/);
+});
+
+test('共享工作目录里的两条会话只能直接读取和下载各自的产物', async () => {
+  const root = binFixture();
+  const manager = new SchedulingSessionManager({ cwd: root, hubScheduling: false });
+  const legacyStart = '2026-12-01T00:00:00Z';
+  manager.sessions.set('one', { id: 'one', cwd: root, artifacts: [{ path: 'Makefile' }] });
+  manager.sessions.set('two', { id: 'two', cwd: root, artifacts: [{ path: 'work/tool.exe' }] });
+  manager.sessions.set('legacy', { id: 'legacy', cwd: root, startedAt: legacyStart });
+  utimesSync(path.join(root, 'README.md'), new Date('2026-01-01'), new Date('2026-01-01'));
+  assert.equal((await manager.readSessionArtifact('one', 'Makefile')).name, 'Makefile');
+  assert.equal((await manager.resolveSessionDownload('two', 'work/tool.exe')).size, 4);
+  await assert.rejects(manager.readSessionArtifact('two', 'Makefile'), { status: 404 });
+  await assert.rejects(manager.resolveSessionDownload('one', 'work/tool.exe'), { status: 404 });
+  assert.deepEqual(await manager.listSessionArtifacts('legacy'), [], '共享目录没有会话清单时，不回退至整个目录');
+  await assert.rejects(manager.resolveSessionDownload('legacy', 'work/tool.exe'), { status: 404 });
+  manager.sessions.delete('one');
+  manager.sessions.delete('two');
+  await assert.rejects(manager.resolveSessionDownload('legacy', 'README.md'), { status: 404 });
+  assert.equal((await manager.resolveSessionDownload('legacy', 'Makefile')).name, 'Makefile');
+});
+
+test('共享目录的同名文件被另一会话更新后，旧会话不再列出或读取新版本', async () => {
+  const root = fixture();
+  const file = 'docs/report.md';
+  const manager = new SchedulingSessionManager({ cwd: root, hubScheduling: false });
+  manager.sessions.set('first', { id: 'first', cwd: root, artifacts: [{ path: file, ...snapshotArtifacts(root).get(file) }] });
+  assert.deepEqual((await manager.listSessionArtifacts('first')).map(item => item.path), [file]);
+
+  writeFileSync(path.join(root, file), '# 第二个会话的新版本\n');
+  manager.sessions.set('second', { id: 'second', cwd: root, artifacts: [{ path: file, ...snapshotArtifacts(root).get(file) }] });
+  assert.deepEqual(await manager.listSessionArtifacts('first'), []);
+  await assert.rejects(manager.readSessionArtifact('first', file), { status: 404 });
+  await assert.rejects(manager.resolveSessionDownload('first', file), { status: 404 });
+  assert.equal((await manager.readSessionArtifact('second', file)).content, '# 第二个会话的新版本\n');
+});
+
+test('显式登记后同名文件被另一会话更新，旧登记不能读取或下载新版本', async t => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'artifact-shared-explicit-'));
+  const root = mkdtempSync(path.join(tmpdir(), 'artifact-shared-registry-'));
+  const manager = new SchedulingSessionManager({ hubScheduling: false, archiveRoot: root });
+  t.after(() => { manager.dispose(); rmSync(cwd, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
+  const file = 'delivery';
+  const target = path.join(cwd, file);
+  manager.sessions.set('first', { id: 'first', cwd, artifacts: [] });
+  manager.sessions.set('second', { id: 'second', cwd, artifacts: [] });
+  writeFileSync(target, '旧文件');
+  registerSessionArtifact({ root, sessionId: 'first', cwd, path: file });
+  writeFileSync(target, '新会话的文件');
+  registerSessionArtifact({ root, sessionId: 'second', cwd, path: file });
+  assert.deepEqual(await manager.listSessionArtifacts('first'), []);
+  await assert.rejects(manager.readSessionArtifact('first', file), { status: 404 });
+  await assert.rejects(manager.resolveSessionDownload('first', file), { status: 404 });
+  assert.equal((await manager.readSessionArtifact('second', file)).content, '新会话的文件');
+});
+
+test('共享工作目录的重叠轮次只认该会话已确认的文件修改', async t => {
+  const cwd = fixtureProject('artifact-overlapping-turns');
+  const root = mkdtempSync(path.join(tmpdir(), 'artifact-overlapping-registry-'));
+  const first = fakeAcp({ manualPrompt: true });
+  const second = fakeAcp({ manualPrompt: true });
+  const adapters = [first, second];
+  const manager = new SchedulingSessionManager({ hubScheduling: false, archiveRoot: root, adapterPath: '/fixed/codex-acp.js', spawnFn: () => adapters.shift().child });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const a = await manager.start({ kind: 'normal', project: cwd, prompt: '交付报表' });
+  await waitFor(() => first.pendingPrompts.length === 1);
+  const b = await manager.start({ kind: 'scheduling', project: cwd, prompt: '交付音频' });
+  await waitFor(() => second.pendingPrompts.length === 1);
+  const write = (adapter, file) => {
+    const target = path.join(cwd, file);
+    writeFileSync(target, `内容：${file}`);
+    const update = { sessionUpdate: 'tool_call', toolCallId: file, title: '写入产物', kind: 'edit', status: 'completed', locations: [{ path: target }] };
+    adapter.child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'fake-session', update } })}\n`);
+  };
+  write(first, 'report.parquet');
+  write(second, 'audio.mp3');
+  writeFileSync(path.join(cwd, 'delivery'), '显式交付');
+  registerSessionArtifact({ root, sessionId: b.id, cwd, path: 'delivery' });
+  first.finishNextPrompt();
+  await waitFor(() => manager.list().find(session => session.id === a.id)?.status === 'idle');
+  second.finishNextPrompt();
+  await waitFor(() => manager.list().find(session => session.id === b.id)?.status === 'idle');
+  assert.deepEqual((await manager.listSessionArtifacts(a.id)).map(file => file.path), ['report.parquet']);
+  assert.deepEqual((await manager.listSessionArtifacts(b.id)).map(file => file.path), ['delivery', 'audio.mp3']);
+  await assert.rejects(manager.resolveSessionDownload(a.id, 'audio.mp3'), { status: 404 });
+  await assert.rejects(manager.resolveSessionDownload(b.id, 'report.parquet'), { status: 404 });
+});
+
+test('网页 renderArtifactPanel 列出全类型产物并可下载，超下载上限标「超过上限」且禁用下载', async () => {
+  const { renderArtifactPanel } = await import('../public/views.mjs');
+  const makeNode = (tag) => {
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      className: '',
+      _text: '',
+      title: '',
+      type: '',
+      disabled: false,
+      dataset: {},
+      attrs: {},
+      children: [],
+      classList: { add(...cls) { node.className = `${node.className} ${cls.join(' ')}`.trim(); } },
+      get textContent() { return this._text; },
+      set textContent(v) { this._text = String(v ?? ''); },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      append(...kids) { this.children.push(...kids); },
+    };
+    return node;
+  };
+  const collectNodes = (node, out = []) => {
+    out.push(node);
+    for (const c of node.children || []) if (c && typeof c === 'object') collectNodes(c, out);
+    return out;
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement: makeNode,
+    createTextNode: text => ({ textContent: String(text ?? '') }),
+  };
+  try {
+    const panel = renderArtifactPanel('sess-web', {
+      sessionId: 'sess-web',
+      files: [
+        { path: 'data/table.parquet', name: 'table.parquet', size: 1024, kind: 'file' },
+        { path: 'bin/tool.exe', name: 'tool.exe', size: 2048, kind: 'file' },
+        { path: 'audio/clip.mp3', name: 'clip.mp3', size: 4096, kind: 'file' },
+        { path: 'Makefile', name: 'Makefile', size: 256, kind: 'file' },
+        { path: 'dump/giant.bin', name: 'giant.bin', size: 301 * 1024 * 1024, kind: 'file', overDownloadLimit: true },
+      ],
+    });
+    const rows = panel.children.filter(n => n.className.includes('artifact-row'));
+    assert.equal(rows.length, 5, '5 个产物（含超限文件）全部列出');
+    for (let i = 0; i < 4; i += 1) {
+      const btns = collectNodes(rows[i]).filter(n => n.tagName === 'BUTTON');
+      const dl = btns.find(b => b.dataset.action === 'artifact-download');
+      assert.ok(dl, `第 ${i + 1} 项提供下载按钮`);
+      assert.equal(dl.disabled, false);
+    }
+    const overRow = rows[4];
+    const overTexts = collectNodes(overRow).map(n => n.textContent || '').join(' ');
+    assert.match(overTexts, /超过上限/, '超下载上限文件必须标注「超过上限」');
+    const overBtns = collectNodes(overRow).filter(n => n.tagName === 'BUTTON');
+    assert.ok(overBtns.every(b => b.disabled === true), '超限文件禁止下载（按钮禁用）');
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });

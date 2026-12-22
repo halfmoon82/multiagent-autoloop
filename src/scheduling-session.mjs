@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 import { ArchiveError, ARCHIVE_SUMMARY, isArchiveId, SessionArchive, toArchiveSummary } from './session-archive.mjs';
 import { isQuotaNotice, parseSwitchPlatformCommand, platformLabelFor, resolveCommandTarget, buildSwitchPrompt } from './session-platform-switch.mjs';
-import { readArtifact, resolveDownload, resolveSessionArtifacts, snapshotArtifacts, diffArtifactSnapshots, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
+import { readArtifact, resolveDownload, resolveSessionArtifacts, snapshotArtifacts, diffArtifactSnapshots, validateArtifactPath, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { PONYTAIL_DEV_PROMPT, PONYTAIL_DESIGN_PROMPT } from './ponytail-guide.mjs';
@@ -259,11 +259,10 @@ const listExt = (set) => [...set].join(' ');
 export const ARTIFACT_OUTPUT_PROMPT = [
   '【产物输出纪律】',
   '- 主人在本控制台的会话「产物」页看你的交付。凡是需要主人确认的内容，以及需要主人审阅、打开看、下载安装的东西（设计稿、方案、PRD/Spec、预览页、报告、APK、安装包），都必须出现在产物页；没出现在产物页，等于没有交付。',
-  `- 产物页的发现规则：只认本会话开始后新建或修改的文件；只扫工作目录下 ${MAX_DEPTH} 层（根目录、docs/、docs/子目录/ 依次是第 1、2、3 层，再往下的文件看不到）；最多列 ${MAX_FILES} 个，超出的可能不显示，所以产物要少而集中；跳过以 . 开头的目录和文件，以及 ${[...EXCLUDED_DIRS].filter((n) => !n.startsWith('.')).join('、')}、.worktrees。`,
-  `- 能在产物页直接预览的只有：${listExt(ARTIFACT_EXTENSIONS)}（预览上限 ${MAX_BYTES / 1024}KB，超大的改成 zip）。作为可下载文件列出的：${listExt(DOWNLOAD_EXTENSIONS)}（单个不超过 ${MAX_DOWNLOAD_BYTES / 1024 / 1024}MB），手机和桌面产物页都能看到；其中 png/jpg/jpeg/gif/webp 图片在手机端可以直接查看，太大的只能下载，其余类型（apk、zip、pdf 等）只能下载、不预览；mp4/webm/mov 视频在桌面端可在线播放，手机端下载后播放。`,
-  '- .txt、.json、.csv、.log、代码文件等其他扩展名不会出现在产物页。需要主人看内容时，改写成 .md 或 .html；需要主人拿走原文件时，打成 .zip 并同时给一份 .md 说明。',
+  `- 产物页的发现规则：只认本会话开始后新建或修改的文件（按轮次归属过滤，先显式交付优先排序、最后截断 ${MAX_FILES} 个）；只扫工作目录下 ${MAX_DEPTH} 层（根目录、docs/、docs/子目录/ 依次是第 1、2、3 层，再往下的文件看不到）；跳过以 . 开头的目录和文件，以及 ${[...EXCLUDED_DIRS].filter((n) => !n.startsWith('.')).join('、')}、.worktrees。`,
+  `- 产物页支持全部文件类型列出并下载（单个下载上限 ${MAX_DOWNLOAD_BYTES / 1024 / 1024}MB，超限照常列出并标「超过上限」不可下载）：含 ${listExt(ARTIFACT_EXTENSIONS)}（富文本/HTML 预览上限 ${MAX_BYTES / 1024}KB）、${listExt(DOWNLOAD_EXTENSIONS)} 及 .txt 等其他或无扩展名可下载文件；其中 png/jpg/jpeg/gif/webp 图片在手机端可以直接查看，其余二进制类型只能下载、不预览。`,
   '- 必须落在本会话工作目录（主 checkout）内。在 .worktrees/ 里或工作目录之外产出的文件，主人看不到；要拷回主 checkout（设计稿、方案放 docs/，安装包放 apk/，不要埋在三层以下），并在回复里给出相对路径。',
-  '- 交付前自查：你在回复里给出的每个路径，扩展名是否在上面两类里、是否在主 checkout 内、深度是否不超过限制、不在被跳过的目录里、是本会话写的或改过的。有任何一项不满足，先改好再请主人确认；确认类材料只在文件已落到产物页后才请主人确认。',
+  '- 交付前自查：你在回复里给出的每个路径，是否在主 checkout 内、深度是否不超过限制、不在被跳过的目录里、是本会话写的或改过的。有任何一项不满足，先改好再请主人确认；确认类材料只在文件已落到产物页后才请主人确认。',
   '- 可下载的安装包附同名 .sha256，并在回复里写明校验值。',
 ].join('\n');
 
@@ -1300,9 +1299,13 @@ export class SchedulingSessionManager {
         touch(summarizeUpdate(update));
         { const activity = activityOf(update); if (activity) record.activity = activity; }
         if ((update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') && update.toolCallId) {
-          record.knownCalls.set(update.toolCallId, mergeCall(record.knownCalls.get(update.toolCallId), update));
+          const call = mergeCall(record.knownCalls.get(update.toolCallId), update);
+          record.knownCalls.set(update.toolCallId, call);
           if (record.knownCalls.size > 500) record.knownCalls.delete(record.knownCalls.keys().next().value);
-          if (update.status === 'completed') this.#maybeDispatchReview(record, update.toolCallId);
+          if (update.status === 'completed') {
+            if (notification?.params?.sessionId === record.sessionId) this.#recordArtifactEdits(record, call);
+            this.#maybeDispatchReview(record, update.toolCallId);
+          }
         }
         if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
           record.liveText = appendAgentChunk(record.liveText, update.content.text, {
@@ -1618,8 +1621,8 @@ export class SchedulingSessionManager {
     const effectiveGuide = passphraseDag ? `${guide}${passphraseContextNote(passphraseDag)}` : guide;
     const text = await this.#hubTurnText({ id, project: projectId, messages: [], guide: effectiveGuide }, turn, rawText);
     record.prompt = text;
-    let artifactBaseline = null;
-    try { artifactBaseline = snapshotArtifacts(sessionCwd); } catch { artifactBaseline = null; }
+    startup.record = record;
+    this.#beginArtifactTurn(record);
     let result;
     try {
       result = await this.hubScheduling.postTurn({ sessionId: id, turn, project: projectId, text });
@@ -1636,7 +1639,6 @@ export class SchedulingSessionManager {
     record.hub.pendingEventIds = eventId ? [eventId] : [];
     record.updatedAt = this.now().toISOString();
     this.sessions.set(record.id, record);
-    record.artifactTurn = artifactBaseline;
     // 先记用户消息再对账：worker 结论追加在用户消息之后，转录顺序才正确。
     this.#pushMessage(record, 'user', rawText);
     if (file) {
@@ -2271,10 +2273,19 @@ ${manifest}`;
     try {
       if (!record.cwd || !statSync(record.cwd).isDirectory()) throw new Error('工作目录不存在');
       // 归属口径（主人 2026-12-09 定 + #864 显式登记通道）：合并本会话轮次快照差与按 sessionId 显式登记的产物。
-      return resolveSessionArtifacts({ session: record, root: this.runtimeRoot, includeFiles: true });
+      return resolveSessionArtifacts({ session: this.#artifactView(record), root: this.runtimeRoot });
     } catch (error) {
       throw new SchedulingSessionError(`产物目录不可读：${safeMessage(error)}`, { status: 404 });
     }
+  }
+
+  #artifactView(record) {
+    if (Array.isArray(record.artifacts)) return record;
+    // 首轮未收尾或旧会话缺快照时，仅对独占目录使用 mtime 回退。
+    for (const other of this.sessions.values()) {
+      if (other.id !== record.id && other.cwd === record.cwd) return { ...record, artifacts: [] };
+    }
+    return record;
   }
 
   // 实时调度会话接收后台终态收口消息：原子同步更新内存消息并持久化存档，避免下次 #persist 覆盖丢失。
@@ -2329,25 +2340,60 @@ ${manifest}`;
     return { delivered: true, live: true, idempotent: false };
   }
 
-  // 每轮开始前拍快照（上一轮若未收尾先结掉），轮末用差异更新本会话产物清单。
-  // 同目录并行会话按「同一路径 + 同一修改时间」先收轮者认领，后来者跳过，避免一份文件挂到两个会话名下。
+  // 重叠轮次的快照只能证明文件变动，已完成的编辑回报才能证明归属。
   #beginArtifactTurn(record) {
     if (!record?.cwd) return;
     if (record.artifactTurn) this.#finishArtifactTurn(record);
-    try { record.artifactTurn = snapshotArtifacts(record.cwd); }
-    catch { record.artifactTurn = null; }
+    let before;
+    try { before = snapshotArtifacts(record.cwd); }
+    catch { return; }
+    const turn = { before, edits: new Map(), overlapped: false };
+    const pendingHub = this.startingHubSessions.get(record.cwd)?.record;
+    for (const other of [...this.sessions.values(), pendingHub]) {
+      if (other?.cwd !== record.cwd || !other.artifactTurn || (other.workerParent || other.id) === (record.workerParent || record.id)) continue;
+      turn.overlapped = true;
+      other.artifactTurn.overlapped = true;
+    }
+    record.artifactTurn = turn;
+  }
+
+  #recordArtifactEdits(record, call) {
+    const turn = record.artifactTurn;
+    if (!turn || call.kind !== 'edit' || !Array.isArray(call.locations)) return;
+    const parent = record.workerParent && (this.sessions.get(record.workerParent) || this.startingHubSessions.get(record.cwd)?.record);
+    for (const location of call.locations) {
+      const target = location?.path;
+      if (typeof target !== 'string' || !target) continue;
+      try {
+        const relative = path.relative(record.cwd, path.resolve(record.cwd, target));
+        const info = validateArtifactPath(record.cwd, relative);
+        turn.edits.set(info.path, info);
+        if (parent?.id === record.workerParent && parent.cwd === record.cwd) parent.artifactTurn?.edits.set(info.path, info);
+      } catch { /* 仅记录符合产物规则的已完成编辑 */ }
+    }
   }
 
   #finishArtifactTurn(record) {
-    const before = record?.artifactTurn;
+    const turn = record?.artifactTurn;
     record.artifactTurn = null;
-    if (!before || !record.cwd) return;
+    if (!turn || !record.cwd) return;
     let after;
     try { after = snapshotArtifacts(record.cwd); } catch { return; }
     const tracked = new Map((Array.isArray(record.artifacts) ? record.artifacts : []).map(entry => [entry.path, entry]));
-    for (const change of diffArtifactSnapshots(before, after)) {
+    for (const change of diffArtifactSnapshots(turn.before, after)) {
+      if (turn.overlapped) {
+        const edit = turn.edits.get(change.path);
+        if (!edit || edit.mtimeMs !== change.mtimeMs || edit.size !== change.size) continue;
+      }
       if (this.#claimedByOther(record, change)) continue;
-      tracked.set(change.path, { path: change.path, size: change.size, at: change.at, kind: change.kind });
+      tracked.set(change.path, {
+        path: change.path,
+        size: change.size,
+        mtimeMs: change.mtimeMs,
+        at: change.at,
+        kind: change.kind,
+        overDownloadLimit: Boolean(change.overDownloadLimit),
+      });
     }
     record.artifacts = [...tracked.values()]
       .filter(entry => after.has(entry.path))
@@ -2357,7 +2403,7 @@ ${manifest}`;
 
   #claimedByOther(record, change) {
     for (const other of this.sessions.values()) {
-      if (other === record || other.cwd !== record.cwd || !Array.isArray(other.artifacts)) continue;
+      if ((other.workerParent || other.id) === (record.workerParent || record.id) || other.cwd !== record.cwd || !Array.isArray(other.artifacts)) continue;
       if (other.artifacts.some(entry => entry.path === change.path && entry.at === change.at)) return true;
     }
     return false;
@@ -2367,18 +2413,18 @@ ${manifest}`;
   async resolveSessionDownload(id, relPath) {
     const record = await this.#resolveArtifactSession(id);
     try {
-      return resolveDownload(record.cwd, relPath);
+      return resolveDownload(record.cwd, relPath, { session: this.#artifactView(record), root: this.runtimeRoot });
     } catch (error) {
-      throw new SchedulingSessionError(error.message, { status: /越界|不支持|过大/.test(error.message) ? 400 : 404 });
+      throw new SchedulingSessionError(error.message, { status: /越界|不支持|过大|深度|隐藏|排除|不允许/.test(error.message) ? 400 : 404 });
     }
   }
 
   async readSessionArtifact(id, relPath) {
     const record = await this.#resolveArtifactSession(id);
     try {
-      return readArtifact(record.cwd, relPath);
+      return readArtifact(record.cwd, relPath, { session: this.#artifactView(record), root: this.runtimeRoot });
     } catch (error) {
-      throw new SchedulingSessionError(error.message, { status: /越界|不支持|过大/.test(error.message) ? 400 : 404 });
+      throw new SchedulingSessionError(error.message, { status: /越界|不支持|过大|深度|隐藏|排除|不允许/.test(error.message) ? 400 : 404 });
     }
   }
 
