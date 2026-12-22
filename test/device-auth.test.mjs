@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -34,6 +35,21 @@ function bind(store, name = 'Pixel 8', platform = 'Android') {
   const result = store.bindDevice({ token: qr.token, name, platform });
   return { qr, ...result };
 }
+
+test('未授权设备拒绝审计去敏且按来源限流', t => {
+  const { store } = makeStore(t);
+  const token = 'forged-device-token';
+  assert.equal(store.recordDeniedDeviceEvent(token, 'dag.cancel.denied', { path: '/api/mobile/dag-runs/r1/cancel' }, 'https://console.example'), true);
+  assert.equal(store.recordDeniedDeviceEvent(token, 'dag.cancel.denied', { path: '/api/mobile/dag-runs/r2/cancel' }, 'https://console.example'), false);
+  assert.equal(store.recordDeniedDeviceEvent(token, 'dag.cancel.denied', {}, 'https://other.example'), true);
+  const audit = store.listAudit().filter(item => item.action === 'dag.cancel.denied');
+  assert.equal(audit.length, 2);
+  assert.equal(audit[0].result, 'denied');
+  assert.equal(audit[0].source, 'https://console.example');
+  assert.equal(audit[0].tokenHashPrefix, createHash('sha256').update(token).digest('hex').slice(0, 12));
+  assert.equal(JSON.stringify(audit).includes(token), false);
+  assert.ok(audit[0].at);
+});
 
 test('createBinding 生成一次性二维码令牌并按 TTL 过期，令牌本身不进入公开结构', t => {
   const { store } = makeStore(t);

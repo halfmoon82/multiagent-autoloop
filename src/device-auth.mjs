@@ -148,6 +148,7 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
   const pairSlots = new Map();
   const invalidationListeners = new Set();
   const revokeListeners = new Set();
+  const deniedAuditBuckets = new Map();
 
   function emitBindingInvalidated(bindingId, reason) {
     for (const fn of invalidationListeners) {
@@ -183,6 +184,27 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
   function record(action, fields, source, result = 'ok') {
     data.audit.push({ id: random(16).toString('hex'), at: stamp(), action, source, result, ...fields });
     if (data.audit.length > MAX_AUDIT) data.audit = data.audit.slice(-MAX_AUDIT);
+  }
+  // 未授权请求也要留痕，但同一来源每分钟最多一条，避免攻击流量挤掉正常审计。
+  function recordDeniedDeviceEvent(token, action, fields = {}, source = 'mobile') {
+    if (typeof action !== 'string' || !/^[a-z][a-z.]{1,40}$/.test(action)) return false;
+    const sourceText = String(source || 'unknown').replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200) || 'unknown';
+    const bucket = Math.floor(now().getTime() / 60000);
+    const key = `${sourceText}:${bucket}`;
+    if (deniedAuditBuckets.has(key)) return false;
+    deniedAuditBuckets.set(key, true);
+    for (const oldKey of deniedAuditBuckets.keys()) {
+      const oldBucket = Number(oldKey.slice(oldKey.lastIndexOf(':') + 1));
+      if (Number.isFinite(oldBucket) && oldBucket < bucket - 1) deniedAuditBuckets.delete(oldKey);
+    }
+    const safe = {};
+    for (const [field, value] of Object.entries(fields || {})) {
+      if (['string', 'number', 'boolean'].includes(typeof value)) safe[field] = typeof value === 'string' ? value.slice(0, 200) : value;
+    }
+    const tokenText = typeof token === 'string' ? token : '';
+    record(action, { ...safe, tokenHashPrefix: tokenText ? sha256(tokenText).slice(0, 12) : '缺失' }, sourceText, 'denied');
+    flush();
+    return true;
   }
   function checkActor(actor, device) {
     if (actor?.type === 'admin') return;
@@ -500,6 +522,8 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
     isAuthorizedToken(token) {
       return Boolean(authorizedByToken(token));
     },
+
+    recordDeniedDeviceEvent,
 
     touch(token, { recordActivity = true } = {}) {
       const device = authorizedByToken(token);

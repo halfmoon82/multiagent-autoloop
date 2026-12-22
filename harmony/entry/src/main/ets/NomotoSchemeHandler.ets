@@ -2,12 +2,63 @@
 import { webview } from '@kit.ArkWeb';
 import { isNativeArkWebController } from './ConsoleTabPool';
 import type { TaggedWebController, TabFoldMode, WebControllerLike } from './ConsoleTabPool';
-import { copyStringRecord, encodeHarmonyUtf8, getHarmonyQueryParam, parseHarmonyUrl } from './HarmonyTunnelClient';
+import { copyStringRecord, decodeHarmonyUtf8, encodeHarmonyUtf8, getHarmonyQueryParam, parseHarmonyUrl } from './HarmonyTunnelClient';
 import type { ParsedHarmonyUrl } from './HarmonyTunnelClient';
+import {
+  artifactMimeForPath,
+  sanitizeShareFileName,
+  shareArtifactBytes,
+  triggerHapticFeedback,
+  validateArtifactActionInput,
+  verifyOperationWithSystemAuth,
+} from './NativeCapabilities';
+import type {
+  ArtifactShareResult,
+  BiometricAuthResult,
+  HapticPattern,
+  HapticResult,
+  OperationAuthAction,
+  OperationAuthRequest,
+} from './NativeCapabilities';
 
 export const CONSOLE_ORIGIN = 'nomoto://console';
 export const CONSOLE_SCHEME_PREFIX = 'nomoto://console/';
+export const OPERATION_AUTH_FAILED_MESSAGE = '验证未通过，操作未执行';
 const DEVICE_API = '/api/mobile';
+const SHARE_ARTIFACT_NATIVE_PATH = '/__harmony_native__/share-artifact';
+const HAPTIC_NATIVE_PATH = '/__harmony_native__/haptic';
+const HARMONY_WRITE_AUTH_STYLE_ID = 'harmony-native-write-auth-style';
+const HARMONY_SHARE_CHUNK_BYTES = 8 * 1024 * 1024;
+const HARMONY_SHARE_MAX_BYTES = 300 * 1024 * 1024;
+
+let harmonyActiveConsoleProvider: (() => string) | null = null;
+
+export function setHarmonyActiveConsoleProvider(provider: (() => string) | null): void {
+  harmonyActiveConsoleProvider = provider;
+}
+
+export interface OperationAuthMatch {
+  action: OperationAuthAction;
+  targetId: string;
+  label: string;
+}
+
+export function matchOperationAuthRule(method: string, pathname: string): OperationAuthMatch | null {
+  if (method !== 'POST') return null;
+  const approveMatch = /^\/api\/scheduling-sessions\/([^/]+)\/approve-plan$/.exec(pathname);
+  if (approveMatch) {
+    let targetId = approveMatch[1];
+    try { targetId = decodeURIComponent(approveMatch[1]); } catch { targetId = approveMatch[1]; }
+    const out: OperationAuthMatch = { action: 'approve-plan', targetId: targetId, label: '放行计划' };
+    return out;
+  }
+  const cancelMatch = /^\/api\/dag-runs\/([a-zA-Z0-9_-]+)\/cancel$/.exec(pathname);
+  if (cancelMatch) {
+    const out: OperationAuthMatch = { action: 'dag-cancel', targetId: cancelMatch[1], label: '取消运行' };
+    return out;
+  }
+  return null;
+}
 
 interface RouteOperationRule {
   verb: string;
@@ -42,6 +93,7 @@ const OPERATIONS: RouteOperationRule[] = [
   op('GET', /^\/admin\/platform-models\/probe$/, '/admin/platform-models/probe'),
   op('POST', /^\/admin\/(service-restart)$/, '/$1'),
   op('POST', /^\/(dag-runs|projects|source-audits|session-classify)$/, '/$1'),
+  op('POST', /^\/dag-runs\/([a-zA-Z0-9_-]+)\/cancel$/, '/dag-runs/$1/cancel'),
   op('GET', /^\/projects\/candidates$/, '/projects/candidates'),
   op('POST', /^\/projects\/(import-candidates|remove)$/, '/projects/$1'),
   op('POST', /^\/source-audits\/([^/]+)\/decision$/, '/source-audits/$1/decision'),
@@ -111,38 +163,115 @@ export function injectHarmonyShellAttributes(html: string, foldMode: TabFoldMode
       .replace(/\s*data-storage-partition="[^"]*"/gi, '');
     return `<html${cleaned} data-shell="harmony" data-fold-mode="${mode}"${partAttr}>`;
   });
-  if (!safePart) return withHtmlAttrs;
-  return withHtmlAttrs.replace(/<head\b([^>]*)>/i, `<head$1><script src="${PARTITION_BOOTSTRAP_PATH}"></script>`);
+  const hideStyle = `<style id="${HARMONY_WRITE_AUTH_STYLE_ID}">html[data-shell="harmony"] #dag-detail [data-slot-release],html[data-shell="harmony"] #dag-detail label.confirm-check:has([data-slot-verify]),html[data-shell="harmony"] #dag-detail [data-slot-verify],html[data-shell="harmony"] #dag-detail [data-dag-revive]{display:none !important;}</style>`;
+  const bootTag = `<script src="${PARTITION_BOOTSTRAP_PATH}"></script>`;
+  const injection = `${withHtmlAttrs.includes(HARMONY_WRITE_AUTH_STYLE_ID) ? '' : hideStyle}${withHtmlAttrs.includes(PARTITION_BOOTSTRAP_PATH) ? '' : bootTag}`;
+  if (!injection) return withHtmlAttrs;
+  return withHtmlAttrs.replace(/<head\b([^>]*)>/i, `<head$1>${injection}`);
 }
 
-function buildPartitionIsolationScript(partition: string): string {
-  const prefix = `${partition.replace(/[^A-Za-z0-9._-]/g, '_')}:`;
-  return [
+function buildPartitionIsolationScript(partition?: string): string {
+  const lines: string[] = [];
+  if (partition) {
+    const prefix = `${partition.replace(/[^A-Za-z0-9._-]/g, '_')}:`;
+    lines.push(
+      `(() => {`,
+      `  const PREFIX = ${JSON.stringify(prefix)};`,
+      `  window.__NOMOTO_STORAGE_PARTITION__ = ${JSON.stringify(partition)};`,
+      `  for (const name of ['localStorage', 'sessionStorage']) {`,
+      `    try {`,
+      `      const raw = window[name];`,
+      `      if (!raw) continue;`,
+      `      const scoped = {`,
+      `        getItem: k => raw.getItem(PREFIX + String(k)),`,
+      `        setItem: (k, v) => raw.setItem(PREFIX + String(k), String(v)),`,
+      `        removeItem: k => raw.removeItem(PREFIX + String(k)),`,
+      `        clear: () => {`,
+      `          const keys = [];`,
+      `          for (let i = 0; i < raw.length; i += 1) {`,
+      `            const key = raw.key(i);`,
+      `            if (key && key.startsWith(PREFIX)) keys.push(key);`,
+      `          }`,
+      `          for (const key of keys) raw.removeItem(key);`,
+      `        },`,
+      `      };`,
+      `      Object.defineProperty(window, name, { configurable: true, get: () => scoped });`,
+      `    } catch { /* ignore locked storage */ }`,
+      `  }`,
+      `})();`,
+    );
+  }
+  lines.push(
     `(() => {`,
-    `  const PREFIX = ${JSON.stringify(prefix)};`,
-    `  window.__NOMOTO_STORAGE_PARTITION__ = ${JSON.stringify(partition)};`,
-    `  for (const name of ['localStorage', 'sessionStorage']) {`,
+    `  if (window.__NOMOTO_HARMONY_NATIVE_INSTALLED__) return;`,
+    `  window.__NOMOTO_HARMONY_NATIVE_INSTALLED__ = true;`,
+    `  const pulseWeb = pattern => {`,
     `    try {`,
-    `      const raw = window[name];`,
-    `      if (!raw) continue;`,
-    `      const scoped = {`,
-    `        getItem: k => raw.getItem(PREFIX + String(k)),`,
-    `        setItem: (k, v) => raw.setItem(PREFIX + String(k), String(v)),`,
-    `        removeItem: k => raw.removeItem(PREFIX + String(k)),`,
-    `        clear: () => {`,
-    `          const keys = [];`,
-    `          for (let i = 0; i < raw.length; i += 1) {`,
-    `            const key = raw.key(i);`,
-    `            if (key && key.startsWith(PREFIX)) keys.push(key);`,
-    `          }`,
-    `          for (const key of keys) raw.removeItem(key);`,
-    `        },`,
-    `      };`,
-    `      Object.defineProperty(window, name, { configurable: true, get: () => scoped });`,
-    `    } catch { /* ignore locked storage */ }`,
+    `      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {`,
+    `        navigator.vibrate(pattern === 'error' ? [35, 65, 35] : 25);`,
+    `      }`,
+    `    } catch { /* ignore */ }`,
+    `  };`,
+    `  const nativeFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;`,
+    `  const shareArtifact = async (sessionId, filePath) => {`,
+    `    if (!nativeFetch) return { ok: false, shared: false, error: 'FETCH_UNAVAILABLE' };`,
+    `    const res = await nativeFetch(${JSON.stringify(SHARE_ARTIFACT_NATIVE_PATH)}, {`,
+    `      method: 'POST',`,
+    `      headers: { 'content-type': 'application/json', 'x-console-request': '1' },`,
+    `      body: JSON.stringify({ sessionId: String(sessionId || ''), path: String(filePath || '') }),`,
+    `    });`,
+    `    try { return await res.json(); } catch { return { ok: res.ok, shared: res.ok }; }`,
+    `  };`,
+    `  const vibrate = async pattern => {`,
+    `    const normalized = pattern === 'error' ? 'error' : 'success';`,
+    `    pulseWeb(normalized);`,
+    `    if (!nativeFetch) return { ok: true, pattern: normalized };`,
+    `    try {`,
+    `      const res = await nativeFetch(${JSON.stringify(HAPTIC_NATIVE_PATH)}, {`,
+    `        method: 'POST',`,
+    `        headers: { 'content-type': 'application/json', 'x-console-request': '1' },`,
+    `        body: JSON.stringify({ pattern: normalized }),`,
+    `      });`,
+    `      return await res.json();`,
+    `    } catch { return { ok: false, pattern: normalized }; }`,
+    `  };`,
+    `  window.nomotoHarmonyNative = Object.freeze({ shareArtifact, vibrate });`,
+    `  if (nativeFetch) {`,
+    `    window.fetch = async (input, init) => {`,
+    `      const urlStr = typeof input === 'string' ? input : (input && typeof input.url === 'string' ? input.url : '');`,
+    `      const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();`,
+    `      const isMsg = method === 'POST' && /\\/api\\/scheduling-sessions\\/[^/]+\\/messages(?:\\?|$)/.test(urlStr);`,
+    `      const isCancel = method === 'POST' && /\\/api\\/dag-runs\\/[a-zA-Z0-9_-]+\\/cancel(?:\\?|$)/.test(urlStr);`,
+    `      const isApprove = method === 'POST' && /\\/api\\/scheduling-sessions\\/[^/]+\\/approve-plan(?:\\?|$)/.test(urlStr);`,
+    `      try {`,
+    `        const res = await nativeFetch(input, init);`,
+    `        if (isMsg) pulseWeb(res.ok ? 'success' : 'error');`,
+    `        if ((isCancel || isApprove) && res.status === 403) {`,
+    `          pulseWeb('error');`,
+    `          try {`,
+    `            const selector = isCancel ? '[data-dag-cancel]' : '[data-approve-plan]';`,
+    `            document.querySelectorAll(selector).forEach(btn => { if (btn && 'disabled' in btn) btn.disabled = false; });`,
+    `          } catch { /* ignore */ }`,
+    `        }`,
+    `        return res;`,
+    `      } catch (err) {`,
+    `        if (isMsg || isCancel || isApprove) pulseWeb('error');`,
+    `        throw err;`,
+    `      }`,
+    `    };`,
     `  }`,
+    `  document.addEventListener('click', event => {`,
+    `    const btn = event.target && event.target.closest ? event.target.closest('[data-harmony-share],[data-action="share-artifact"]') : null;`,
+    `    if (!btn) return;`,
+    `    const sid = btn.getAttribute('data-session-id') || '';`,
+    `    const fpath = btn.getAttribute('data-path') || '';`,
+    `    if (!sid || !fpath) return;`,
+    `    event.preventDefault();`,
+    `    void shareArtifact(sid, fpath);`,
+    `  });`,
     `})();`,
-  ].join('\n');
+  );
+  return lines.join('\n');
 }
 
 export interface SchemeRequest {
@@ -183,6 +312,11 @@ export interface NomotoSchemeHandlerDeps {
   getDeviceToken: (consoleId: string) => string | null;
   readStaticAsset: (relativePath: string) => string | null;
   forwardApi: (targetPathWithQuery: string, init: ForwardApiInit) => Promise<ForwardApiResponse>;
+  verifyOperationAuth?: (req: OperationAuthRequest) => Promise<BiometricAuthResult>;
+  getActiveConsoleId?: () => string;
+  getOperationTargetFingerprint?: (req: OperationAuthRequest) => string;
+  triggerHaptic?: (pattern: HapticPattern) => Promise<HapticResult>;
+  shareArtifact?: (fileName: string, bytes: Uint8Array, mimeType: string) => Promise<ArtifactShareResult>;
 }
 
 interface SchemeErrorJsonPayload {
@@ -197,6 +331,59 @@ interface PreviewTicketRequestPayload {
 interface PreviewTicketResponsePayload {
   ticket?: string;
   error?: string;
+}
+
+interface ShareArtifactRequestPayload {
+  sessionId?: string;
+  path?: string;
+}
+
+interface HapticRequestPayload {
+  pattern?: string;
+}
+
+function decodeRequestBodyText(body?: string | Uint8Array | null): string {
+  if (typeof body === 'string') return body;
+  if (body instanceof Uint8Array) return decodeHarmonyUtf8(body);
+  return '';
+}
+
+function responseBodyToBytes(res: ForwardApiResponse): Uint8Array {
+  if (res.bodyBytes instanceof Uint8Array) return res.bodyBytes;
+  return encodeHarmonyUtf8(res.body ?? '');
+}
+
+function parseRangeTotal(headerValue?: string): number {
+  const raw = String(headerValue ?? '');
+  const slash = raw.lastIndexOf('/');
+  if (slash < 0) return 0;
+  const total = Number(raw.slice(slash + 1).trim());
+  return Number.isSafeInteger(total) && total > 0 ? total : 0;
+}
+
+function jsonOkReply(payload: Object, status: number = 200): SchemeResponse {
+  const headers: Record<string, string> = {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  };
+  const res: SchemeResponse = {
+    status: status,
+    headers: headers,
+    body: JSON.stringify(payload),
+  };
+  return res;
+}
+
+function isTrustedNativeFetchHeaders(inHeaders: Record<string, string>): boolean {
+  if (inHeaders['x-console-request'] !== '1') return false;
+  const fetchSite = inHeaders['sec-fetch-site'];
+  if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') return false;
+  const origin = inHeaders['origin'];
+  if (origin && origin !== CONSOLE_ORIGIN) return false;
+  const referer = inHeaders['referer'];
+  if (referer && !referer.startsWith(CONSOLE_SCHEME_PREFIX)) return false;
+  return true;
 }
 
 function jsonReply(status: number, errorText: string, errorCode?: string, extraHeaders?: Record<string, string>): SchemeResponse {
@@ -234,8 +421,27 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
     const method = String(request.method ?? 'GET').toUpperCase();
     const pathname = parsed.pathname;
     const search = parsed.search;
+    const inHeaders = lowerCaseHeaders(request.headers);
 
-    if (method === 'GET' && pathname === PARTITION_BOOTSTRAP_PATH && deps.storagePartition) {
+    const resolveActiveConsoleId = (): string => {
+      if (deps.getActiveConsoleId) return String(deps.getActiveConsoleId() ?? '').trim();
+      if (harmonyActiveConsoleProvider) return String(harmonyActiveConsoleProvider() ?? '').trim();
+      return deps.consoleId;
+    };
+
+    const fireHaptic = async (pattern: HapticPattern): Promise<HapticResult> => {
+      try {
+        if (deps.triggerHaptic) {
+          return await deps.triggerHaptic(pattern);
+        }
+        return await triggerHapticFeedback(pattern);
+      } catch {
+        const failed: HapticResult = { ok: false, pattern: pattern, pulses: 0, error: 'HAPTIC_FAILED' };
+        return failed;
+      }
+    };
+
+    if (method === 'GET' && pathname === PARTITION_BOOTSTRAP_PATH) {
       const bootHeaders: Record<string, string> = {
         'content-type': 'text/javascript; charset=utf-8',
         'cache-control': 'no-store',
@@ -247,6 +453,100 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
         body: buildPartitionIsolationScript(deps.storagePartition),
       };
       return bootRes;
+    }
+
+    if (pathname === HAPTIC_NATIVE_PATH) {
+      if (method !== 'POST' || !isTrustedNativeFetchHeaders(inHeaders)) {
+        return jsonReply(403, '拒绝非同源原生能力调用');
+      }
+      let pattern: HapticPattern = 'success';
+      try {
+        const bodyText = decodeRequestBodyText(request.body);
+        if (bodyText) {
+          const parsedBody: HapticRequestPayload = JSON.parse(bodyText) as HapticRequestPayload;
+          if (parsedBody.pattern === 'error') pattern = 'error';
+        }
+      } catch {
+        return jsonReply(400, '无效触觉请求');
+      }
+      const hapticRes = await fireHaptic(pattern);
+      return jsonOkReply(hapticRes, 200);
+    }
+
+    if (pathname === SHARE_ARTIFACT_NATIVE_PATH) {
+      if (method !== 'POST' || !isTrustedNativeFetchHeaders(inHeaders)) {
+        return jsonReply(403, '拒绝非同源原生分享调用');
+      }
+      let shareBody: ShareArtifactRequestPayload;
+      try {
+        shareBody = JSON.parse(decodeRequestBodyText(request.body) || '{}') as ShareArtifactRequestPayload;
+      } catch {
+        return jsonReply(400, '无效分享参数');
+      }
+      let cleanSessionId = '';
+      let cleanRelPath = '';
+      try {
+        const validated = validateArtifactActionInput({
+          sessionId: String(shareBody.sessionId ?? ''),
+          path: String(shareBody.path ?? ''),
+        });
+        cleanSessionId = validated.sessionId;
+        cleanRelPath = validated.path;
+      } catch {
+        return jsonReply(400, '非法产物路径或会话标识');
+      }
+      const fileName = sanitizeShareFileName(cleanRelPath.split('/').pop() ?? 'artifact.bin');
+      const mime = artifactMimeForPath(cleanRelPath) || 'application/octet-stream';
+      const downloadPath = `${DEVICE_API}/sessions/${encodeURIComponent(cleanSessionId)}/download?path=${encodeURIComponent(cleanRelPath)}`;
+      try {
+        const firstHeaders: Record<string, string> = {
+          'x-device-token': token,
+          'x-console-request': '1',
+          'range': `bytes=0-${HARMONY_SHARE_CHUNK_BYTES - 1}`,
+        };
+        const firstInit: ForwardApiInit = { method: 'GET', headers: firstHeaders };
+        const firstRes = await deps.forwardApi(downloadPath, firstInit);
+        if (firstRes.status < 200 || firstRes.status >= 300) {
+          return jsonReply(firstRes.status >= 400 ? firstRes.status : 502, '读取产物失败，无法分享');
+        }
+        let bytes = responseBodyToBytes(firstRes);
+        if (firstRes.status === 206) {
+          const upHeaders = lowerCaseHeaders(firstRes.headers);
+          const total = parseRangeTotal(upHeaders['content-range']);
+          if (total <= 0) return jsonReply(502, '分享失败（无法确定文件大小）');
+          if (total > HARMONY_SHARE_MAX_BYTES) return jsonReply(413, '文件超过 300MB 上限，无法分享');
+          const whole = new Uint8Array(total);
+          whole.set(bytes, 0);
+          let filled = bytes.byteLength;
+          while (filled < total) {
+            const last = Math.min(filled + HARMONY_SHARE_CHUNK_BYTES, total) - 1;
+            const partHeaders: Record<string, string> = {
+              'x-device-token': token,
+              'x-console-request': '1',
+              'range': `bytes=${filled}-${last}`,
+            };
+            const partInit: ForwardApiInit = { method: 'GET', headers: partHeaders };
+            const partRes = await deps.forwardApi(downloadPath, partInit);
+            if (partRes.status !== 206) return jsonReply(502, '读取产物分块失败，无法分享');
+            const chunk = responseBodyToBytes(partRes);
+            if (chunk.byteLength === 0 || filled + chunk.byteLength > total) {
+              return jsonReply(502, '产物分块大小异常，无法分享');
+            }
+            whole.set(chunk, filled);
+            filled += chunk.byteLength;
+          }
+          bytes = whole;
+        }
+        if (bytes.byteLength > HARMONY_SHARE_MAX_BYTES) {
+          return jsonReply(413, '文件超过 300MB 上限，无法分享');
+        }
+        const shared: ArtifactShareResult = deps.shareArtifact
+          ? await deps.shareArtifact(fileName, bytes, mime)
+          : await shareArtifactBytes(fileName, bytes, mime);
+        return jsonOkReply(shared, shared.ok ? 200 : 502);
+      } catch {
+        return jsonReply(502, '分享产物失败');
+      }
     }
 
     if (pathname.startsWith('/api/')) {
@@ -303,12 +603,70 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
       if (!remote) {
         return jsonReply(403, '此操作需要在控制台浏览器中完成');
       }
+      const opAuth = matchOperationAuthRule(method, pathname);
+      if (opAuth !== null) {
+        const opReq: OperationAuthRequest = {
+          action: opAuth.action,
+          targetId: opAuth.targetId,
+          consoleId: deps.consoleId,
+          label: opAuth.label,
+        };
+        const preActive = resolveActiveConsoleId();
+        if (preActive && preActive !== deps.consoleId) {
+          await fireHaptic('error');
+          return jsonReply(403, OPERATION_AUTH_FAILED_MESSAGE, 'OPERATION_AUTH_CONSOLE_MISMATCH');
+        }
+        if (inHeaders['x-nomoto-console-id'] && inHeaders['x-nomoto-console-id'] !== deps.consoleId) {
+          await fireHaptic('error');
+          return jsonReply(403, OPERATION_AUTH_FAILED_MESSAGE, 'OPERATION_AUTH_CONSOLE_MISMATCH');
+        }
+        if (inHeaders['x-nomoto-target-id'] && inHeaders['x-nomoto-target-id'] !== opAuth.targetId) {
+          await fireHaptic('error');
+          return jsonReply(403, OPERATION_AUTH_FAILED_MESSAGE, 'OPERATION_AUTH_TARGET_MISMATCH');
+        }
+        const preFingerprint = deps.getOperationTargetFingerprint
+          ? String(deps.getOperationTargetFingerprint(opReq) ?? '')
+          : '';
+        let authOutcome: BiometricAuthResult;
+        try {
+          authOutcome = deps.verifyOperationAuth
+            ? await deps.verifyOperationAuth(opReq)
+            : await verifyOperationWithSystemAuth(opReq);
+        } catch {
+          authOutcome = { ok: false, method: 'FACE', error: 'OPERATION_AUTH_ERROR' };
+        }
+        if (!authOutcome || authOutcome.ok !== true) {
+          await fireHaptic('error');
+          return jsonReply(403, OPERATION_AUTH_FAILED_MESSAGE, 'OPERATION_AUTH_FAILED');
+        }
+        if (!deps.canAccess()) {
+          await fireHaptic('error');
+          return jsonReply(403, OPERATION_AUTH_FAILED_MESSAGE, 'OPERATION_AUTH_LOCKED');
+        }
+        if (deps.getDeviceToken(deps.consoleId) !== token) {
+          await fireHaptic('error');
+          return jsonReply(403, OPERATION_AUTH_FAILED_MESSAGE, 'OPERATION_AUTH_CREDENTIAL_CHANGED');
+        }
+        const postActive = resolveActiveConsoleId();
+        if (postActive && postActive !== deps.consoleId) {
+          await fireHaptic('error');
+          return jsonReply(403, OPERATION_AUTH_FAILED_MESSAGE, 'OPERATION_AUTH_CONSOLE_SWITCHED');
+        }
+        const postFingerprint = deps.getOperationTargetFingerprint
+          ? String(deps.getOperationTargetFingerprint(opReq) ?? '')
+          : '';
+        if (postFingerprint !== preFingerprint) {
+          await fireHaptic('error');
+          return jsonReply(403, OPERATION_AUTH_FAILED_MESSAGE, 'OPERATION_AUTH_TARGET_CHANGED');
+        }
+      }
+
       const startingAudit = method === 'POST' && pathname === '/api/source-audits';
+      const isMessageSend = method === 'POST' && /^\/api\/scheduling-sessions\/[^/]+\/messages$/.test(pathname);
       const outHeaders: Record<string, string> = {
         'x-device-token': token,
         'x-console-request': '1',
       };
-      const inHeaders = lowerCaseHeaders(request.headers);
       if (inHeaders['content-type']) outHeaders['content-type'] = inHeaders['content-type'];
       const isDownload = remote.endsWith('/download');
       if (isDownload) {
@@ -318,11 +676,16 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
       const pluginFrame = remote.startsWith(`${DEVICE_API}/desktop-plugins/`) && remote.endsWith('/panel-frame');
       try {
         const upInit: ForwardApiInit = {
-          method: method === 'HEAD' ? 'GET' : method,
+          method: method,
           headers: outHeaders,
-          body: request.body ?? null,
+          body: method === 'HEAD' ? null : (request.body ?? null),
         };
         const upstream = await deps.forwardApi(`${remote}${search}`, upInit);
+        if (isMessageSend) {
+          await fireHaptic(upstream.status >= 200 && upstream.status < 300 ? 'success' : 'error');
+        } else if (opAuth !== null && upstream.status >= 400) {
+          await fireHaptic('error');
+        }
         const upHeaders = lowerCaseHeaders(upstream.headers);
         if (pluginFrame && upstream.status >= 200 && upstream.status < 300) {
           const pluginHeaders: Record<string, string> = {
@@ -361,6 +724,9 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
         };
         return apiRes;
       } catch {
+        if (isMessageSend || opAuth !== null) {
+          await fireHaptic('error');
+        }
         if (startingAudit) {
           return jsonReply(
             502,

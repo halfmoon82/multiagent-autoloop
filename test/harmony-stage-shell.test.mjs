@@ -147,3 +147,535 @@ test('原生运行时仅在显式 webDebugging=true 时调用 setWebDebuggingAcc
   assert.equal(debugRt.isWebDebuggingEnabled(), true);
   assert.deepEqual(calls, [true], '调试运行时启动即开启 Web 调试，覆盖壳层与全部控制台标签页');
 });
+
+// ---------- harmony-native-write-auth：操作级认证、运行取消、分享、触觉与先查体积预览 ----------
+function makeFakeUserAuthApi({ result = 12500000, authType = 4, onStart } = {}) {
+  const seen = [];
+  return {
+    seen,
+    api: {
+      UserAuthType: { PIN: 1, FACE: 2, FINGERPRINT: 4 },
+      AuthTrustLevel: { ATL3: 30000 },
+      UserAuthResultCode: { SUCCESS: 12500000 },
+      getUserAuthInstance(authParam, widgetParam) {
+        seen.push({ authParam, widgetParam });
+        let cb = null;
+        return {
+          on(_type, callback) { cb = callback; },
+          off() {},
+          start() {
+            if (onStart) onStart({ authParam, widgetParam });
+            cb?.onResult({ result, authType });
+          },
+        };
+      },
+    },
+  };
+}
+
+test('harmony-native-write-auth：确认设计稿（design-confirm）与关闭会话（close）不走操作级生物识别，直接放行', async () => {
+  const schemeMod = await importArkTsModule('harmony/entry/src/main/ets/NomotoSchemeHandler.ets');
+  const authCalls = [];
+  const forwarded = [];
+  const handler = schemeMod.createNomotoSchemeHandler({
+    consoleId: 'c1',
+    getFoldMode: () => 'inner',
+    canAccess: () => true,
+    getDeviceToken: () => 'tok-1',
+    readStaticAsset: () => null,
+    verifyOperationAuth: async req => { authCalls.push(req); return { ok: true, method: 'FINGERPRINT' }; },
+    forwardApi: async (target, init) => {
+      forwarded.push({ target, method: init.method });
+      return { status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":true}' };
+    },
+  });
+
+  const confirmRes = await handler({
+    url: 'nomoto://console/api/scheduling-sessions/sess-1/design-confirm',
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(confirmRes.status, 200);
+
+  const closeRes = await handler({
+    url: 'nomoto://console/api/scheduling-sessions/sess-1/close',
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(closeRes.status, 200);
+
+  assert.equal(authCalls.length, 0, '确认设计稿与关闭会话不应触发操作级生物识别');
+  assert.deepEqual(forwarded, [
+    { target: '/api/mobile/sessions/sess-1/design-confirm', method: 'POST' },
+    { target: '/api/mobile/sessions/sess-1/close', method: 'POST' },
+  ]);
+});
+
+test('harmony-native-write-auth：放行计划（approve-plan）操作级生物识别通过才转发，失败/取消/切控制台/目标变化零请求+403+双震', async () => {
+  const schemeMod = await importArkTsModule('harmony/entry/src/main/ets/NomotoSchemeHandler.ets');
+  const cases = [
+    {
+      name: '认证失败',
+      verify: async () => ({ ok: false, method: 'FINGERPRINT', error: 'USER_AUTH_CODE_12500001' }),
+      code: 'OPERATION_AUTH_FAILED',
+    },
+    {
+      name: '用户取消认证',
+      verify: async () => ({ ok: false, method: 'FACE', error: 'USER_AUTH_CODE_12500003' }),
+      code: 'OPERATION_AUTH_FAILED',
+    },
+    {
+      name: '认证期间切换控制台',
+      verify: async (_req, state) => { state.activeConsoleId = 'c2'; return { ok: true, method: 'FINGERPRINT' }; },
+      code: 'OPERATION_AUTH_CONSOLE_SWITCHED',
+    },
+    {
+      name: '认证期间目标对象变化',
+      verify: async (_req, state) => { state.fingerprint = 'plan-v2'; return { ok: true, method: 'PIN' }; },
+      code: 'OPERATION_AUTH_TARGET_CHANGED',
+    },
+  ];
+
+  for (const item of cases) {
+    const state = { activeConsoleId: 'c1', fingerprint: 'plan-v1' };
+    const forwarded = [];
+    const haptics = [];
+    const handler = schemeMod.createNomotoSchemeHandler({
+      consoleId: 'c1',
+      getFoldMode: () => 'outer',
+      canAccess: () => true,
+      getDeviceToken: () => 'tok-1',
+      readStaticAsset: () => null,
+      getActiveConsoleId: () => state.activeConsoleId,
+      getOperationTargetFingerprint: () => state.fingerprint,
+      verifyOperationAuth: req => item.verify(req, state),
+      triggerHaptic: async pattern => { haptics.push(pattern); return { ok: true, pattern, pulses: pattern === 'error' ? 2 : 1 }; },
+      forwardApi: async (target, init) => {
+        forwarded.push({ target, method: init.method });
+        return { status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":true}' };
+      },
+    });
+    const res = await handler({
+      url: 'nomoto://console/api/scheduling-sessions/sess-approve/approve-plan',
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(res.status, 403, `${item.name} 必须返回 403`);
+    const body = JSON.parse(res.body);
+    assert.equal(body.error, '验证未通过，操作未执行', `${item.name} 必须返回固定拒绝文案`);
+    assert.equal(body.code, item.code);
+    assert.equal(forwarded.length, 0, `${item.name} 不得发出任何写请求`);
+    assert.deepEqual(haptics, ['error'], `${item.name} 必须触发错误双震`);
+  }
+
+  // 验证通过且上下文稳定时正常放行
+  const forwardedOk = [];
+  const authReqs = [];
+  const handlerOk = schemeMod.createNomotoSchemeHandler({
+    consoleId: 'c1',
+    getFoldMode: () => 'inner',
+    canAccess: () => true,
+    getDeviceToken: () => 'tok-1',
+    readStaticAsset: () => null,
+    getActiveConsoleId: () => 'c1',
+    getOperationTargetFingerprint: () => 'plan-v1',
+    verifyOperationAuth: async req => { authReqs.push(req); return { ok: true, method: 'PIN' }; },
+    forwardApi: async (target, init) => {
+      forwardedOk.push({ target, method: init.method });
+      return { status: 200, headers: { 'content-type': 'application/json' }, body: '{"approved":true}' };
+    },
+  });
+  const okRes = await handlerOk({
+    url: 'nomoto://console/api/scheduling-sessions/sess-approve/approve-plan',
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(okRes.status, 200);
+  assert.equal(authReqs.length, 1);
+  assert.equal(authReqs[0].action, 'approve-plan');
+  assert.equal(authReqs[0].targetId, 'sess-approve');
+  assert.deepEqual(forwardedOk, [{ target: '/api/mobile/sessions/sess-approve/approve-plan', method: 'POST' }]);
+});
+
+test('harmony-native-write-auth：取消运行（POST /api/dag-runs/:id/cancel）受操作级认证保护，且其余运行写按钮隐藏并硬拦截', async () => {
+  const schemeMod = await importArkTsModule('harmony/entry/src/main/ets/NomotoSchemeHandler.ets');
+  assert.equal(schemeMod.harmonyDevicePath('POST', '/api/dag-runs/dagrun-123/cancel'), '/api/mobile/dag-runs/dagrun-123/cancel');
+  assert.equal(schemeMod.harmonyDevicePath('POST', '/api/dag-runs/dagrun-123/slot-release'), null);
+  assert.equal(schemeMod.harmonyDevicePath('POST', '/api/dag-runs/dagrun-123/revive'), null);
+
+  const html = schemeMod.injectHarmonyShellAttributes('<!doctype html><html><head><title>x</title></head><body></body></html>', 'outer', 'p1');
+  assert.match(html, /harmony-native-write-auth-style/);
+  assert.match(html, /\[data-slot-release\]/);
+  assert.match(html, /\[data-slot-verify\]/);
+  assert.match(html, /\[data-dag-revive\]/);
+
+  const state = { activeConsoleId: 'c1', targetFp: 'run-active' };
+  const forwarded = [];
+  const haptics = [];
+  let allow = false;
+  const handler = schemeMod.createNomotoSchemeHandler({
+    consoleId: 'c1',
+    getFoldMode: () => 'outer',
+    canAccess: () => true,
+    getDeviceToken: () => 'tok-1',
+    readStaticAsset: () => null,
+    getActiveConsoleId: () => state.activeConsoleId,
+    getOperationTargetFingerprint: () => state.targetFp,
+    verifyOperationAuth: async req => {
+      assert.equal(req.action, 'dag-cancel');
+      assert.equal(req.targetId, 'dagrun-123');
+      return allow ? { ok: true, method: 'FINGERPRINT' } : { ok: false, method: 'FINGERPRINT', error: 'USER_AUTH_CANCELLED' };
+    },
+    triggerHaptic: async pattern => { haptics.push(pattern); return { ok: true, pattern, pulses: pattern === 'error' ? 2 : 1 }; },
+    forwardApi: async (target, init) => {
+      forwarded.push({ target, method: init.method });
+      return { status: 200, headers: { 'content-type': 'application/json' }, body: '{"runId":"dagrun-123","publish":{"cancelRequested":true}}' };
+    },
+  });
+
+  // 认证失败：0 请求 + 403 固定文案 + 双震
+  const denied = await handler({
+    url: 'nomoto://console/api/dag-runs/dagrun-123/cancel',
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(denied.status, 403);
+  assert.equal(JSON.parse(denied.body).error, '验证未通过，操作未执行');
+  assert.equal(forwarded.length, 0);
+  assert.deepEqual(haptics, ['error']);
+
+  // slot-release / revive 硬拦截
+  for (const blockedPath of ['/api/dag-runs/dagrun-123/slot-release', '/api/dag-runs/dagrun-123/revive']) {
+    const blocked = await handler({
+      url: `nomoto://console${blockedPath}`,
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(blocked.status, 403);
+  }
+  assert.equal(forwarded.length, 0);
+
+  // 认证通过：转发至 /api/mobile/dag-runs/dagrun-123/cancel
+  allow = true;
+  const ok = await handler({
+    url: 'nomoto://console/api/dag-runs/dagrun-123/cancel',
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(forwarded, [{ target: '/api/mobile/dag-runs/dagrun-123/cancel', method: 'POST' }]);
+});
+
+test('harmony-native-write-auth：操作级系统认证含系统锁屏密码兜底，不因 biometricEnabled=false 或已解锁跳过，且拒绝子 frame', async () => {
+  const nativeMod = await importArkTsModule('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  const fakeAuth = makeFakeUserAuthApi({ result: 12500000, authType: 1 });
+  const bridge = nativeMod.createNativeCapabilitiesBridge({ userAuthApi: fakeAuth.api });
+  const trusted = { isMainFrame: true, origin: 'nomoto://console' };
+
+  // 即便先解锁并关闭应用生物识别开关，操作级确认仍必须触发系统级验证（含系统锁屏 PIN 兜底）
+  await bridge.authenticateBiometric(trusted);
+  await bridge.setDevicePreferences(trusted, { biometricEnabled: false });
+  fakeAuth.seen.length = 0;
+
+  const resApprove = await bridge.authenticateOperationBiometric(trusted, { action: 'approve-plan', targetId: 'sess-9' });
+  assert.equal(resApprove.ok, true);
+  assert.equal(resApprove.method, 'PIN');
+  assert.equal(fakeAuth.seen.length, 1);
+  assert.deepEqual(fakeAuth.seen[0].authParam.authType, [2, 4, 1], '必须传 FACE/FINGERPRINT/PIN（系统锁屏密码兜底）');
+  assert.match(fakeAuth.seen[0].widgetParam.title, /放行计划/);
+
+  const resCancel = await bridge.authenticateOperationBiometric(trusted, { action: 'dag-cancel', targetId: 'dagrun-9' });
+  assert.equal(resCancel.ok, true);
+  assert.equal(fakeAuth.seen.length, 2);
+  assert.match(fakeAuth.seen[1].widgetParam.title, /取消运行/);
+
+  // 子 frame / 无源沙箱一律拒绝
+  await assert.rejects(
+    () => bridge.authenticateOperationBiometric({ isMainFrame: false, origin: 'nomoto://console' }, { action: 'dag-cancel', targetId: 'dagrun-9' }),
+    /BRIDGE_FORBIDDEN_FRAME/,
+  );
+  await assert.rejects(
+    () => bridge.authenticateOperationBiometric({ isMainFrame: true, origin: 'null' }, { action: 'approve-plan', targetId: 'sess-9' }),
+    /BRIDGE_FORBIDDEN_FRAME/,
+  );
+});
+
+test('harmony-native-write-auth：产物系统分享（bridge + scheme 端点）强制同源/顶层与路径校验', async () => {
+  const nativeMod = await importArkTsModule('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  const schemeMod = await importArkTsModule('harmony/entry/src/main/ets/NomotoSchemeHandler.ets');
+  const sharedCalls = [];
+  const sampleBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+
+  const bridge = nativeMod.createNativeCapabilitiesBridge({
+    tunnelClient: {
+      fetchForConsole: async () => new Response(sampleBytes, { status: 200, headers: { 'content-type': 'image/png' } }),
+    },
+  });
+  const trusted = { isMainFrame: true, origin: 'nomoto://console' };
+  const bridgeShare = await bridge.shareArtifact(
+    trusted,
+    'c1',
+    { sessionId: 'sess-1', path: 'docs/report.png' },
+    {
+      shareImpl: async (fileName, bytes, mimeType) => {
+        sharedCalls.push({ fileName, size: bytes.byteLength, mimeType });
+        return { ok: true, shared: true, fileName };
+      },
+    },
+  );
+  assert.equal(bridgeShare.ok, true);
+  assert.equal(bridgeShare.shared, true);
+  assert.deepEqual(sharedCalls, [{ fileName: 'report.png', size: 4, mimeType: 'image/png' }]);
+
+  await assert.rejects(
+    () => bridge.shareArtifact({ isMainFrame: false, origin: 'nomoto://console' }, 'c1', { sessionId: 'sess-1', path: 'docs/report.png' }),
+    /BRIDGE_FORBIDDEN_FRAME/,
+  );
+  await assert.rejects(
+    () => bridge.shareArtifact(trusted, 'c1', { sessionId: 'sess-1', path: '../secret.png' }),
+    /INVALID_ARTIFACT_PATH/,
+  );
+
+  // scheme 内部同源分享端点
+  const schemeShared = [];
+  const handler = schemeMod.createNomotoSchemeHandler({
+    consoleId: 'c1',
+    getFoldMode: () => 'inner',
+    canAccess: () => true,
+    getDeviceToken: () => 'tok-1',
+    readStaticAsset: () => null,
+    shareArtifact: async (fileName, bytes, mimeType) => {
+      schemeShared.push({ fileName, size: bytes.byteLength, mimeType });
+      return { ok: true, shared: true, fileName };
+    },
+    forwardApi: async target => {
+      assert.equal(target, '/api/mobile/sessions/sess-1/download?path=docs%2Fpic.png');
+      return { status: 200, headers: { 'content-type': 'image/png' }, body: '', bodyBytes: sampleBytes };
+    },
+  });
+
+  // 缺控制台头或跨站/无源沙箱拒绝
+  assert.equal((await handler({
+    url: 'nomoto://console/__harmony_native__/share-artifact',
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: 'sess-1', path: 'docs/pic.png' }),
+  })).status, 403);
+  assert.equal((await handler({
+    url: 'nomoto://console/__harmony_native__/share-artifact',
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-console-request': '1', 'sec-fetch-site': 'cross-site' },
+    body: JSON.stringify({ sessionId: 'sess-1', path: 'docs/pic.png' }),
+  })).status, 403);
+  assert.equal((await handler({
+    url: 'nomoto://console/__harmony_native__/share-artifact',
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-console-request': '1', origin: 'null' },
+    body: JSON.stringify({ sessionId: 'sess-1', path: 'docs/pic.png' }),
+  })).status, 403);
+  // 越界路径 400
+  assert.equal((await handler({
+    url: 'nomoto://console/__harmony_native__/share-artifact',
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-console-request': '1', 'sec-fetch-site': 'same-origin' },
+    body: JSON.stringify({ sessionId: 'sess-1', path: '../etc/passwd' }),
+  })).status, 400);
+  // 合法同源请求触发系统分享
+  const okShare = await handler({
+    url: 'nomoto://console/__harmony_native__/share-artifact',
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-console-request': '1', 'sec-fetch-site': 'same-origin' },
+    body: JSON.stringify({ sessionId: 'sess-1', path: 'docs/pic.png' }),
+  });
+  assert.equal(okShare.status, 200);
+  assert.equal(JSON.parse(okShare.body).shared, true);
+  assert.deepEqual(schemeShared, [{ fileName: 'pic.png', size: 4, mimeType: 'image/png' }]);
+});
+
+test('harmony-native-write-auth：触觉反馈（发送成功轻震一次，失败双震）', async () => {
+  const nativeMod = await importArkTsModule('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  const schemeMod = await importArkTsModule('harmony/entry/src/main/ets/NomotoSchemeHandler.ets');
+
+  const pulses = [];
+  const fakeVibrator = {
+    startVibration: async (effect, attr) => { pulses.push({ duration: effect.duration, usage: attr.usage }); },
+  };
+  const okVib = await nativeMod.triggerHapticFeedback('success', fakeVibrator);
+  assert.equal(okVib.ok, true);
+  assert.equal(okVib.pulses, 1);
+  assert.equal(pulses.length, 1);
+  assert.equal(pulses[0].duration, 25);
+
+  pulses.length = 0;
+  const errVib = await nativeMod.triggerHapticFeedback('error', fakeVibrator);
+  assert.equal(errVib.ok, true);
+  assert.equal(errVib.pulses, 2);
+  assert.equal(pulses.length, 2);
+
+  // 消息发送 200 -> success，500/网络异常 -> error
+  const triggered = [];
+  let mode = 'ok';
+  const handler = schemeMod.createNomotoSchemeHandler({
+    consoleId: 'c1',
+    getFoldMode: () => 'inner',
+    canAccess: () => true,
+    getDeviceToken: () => 'tok-1',
+    readStaticAsset: () => null,
+    triggerHaptic: async pattern => { triggered.push(pattern); return { ok: true, pattern, pulses: pattern === 'error' ? 2 : 1 }; },
+    forwardApi: async () => {
+      if (mode === 'throw') throw new Error('network down');
+      return { status: mode === 'ok' ? 200 : 500, headers: { 'content-type': 'application/json' }, body: '{}' };
+    },
+  });
+
+  const msgOk = await handler({
+    url: 'nomoto://console/api/scheduling-sessions/s1/messages',
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text: 'hello' }),
+  });
+  assert.equal(msgOk.status, 200);
+
+  mode = 'fail';
+  const msgFail = await handler({
+    url: 'nomoto://console/api/scheduling-sessions/s1/messages',
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text: 'hello' }),
+  });
+  assert.equal(msgFail.status, 500);
+
+  mode = 'throw';
+  const msgErr = await handler({
+    url: 'nomoto://console/api/scheduling-sessions/s1/messages',
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text: 'hello' }),
+  });
+  assert.equal(msgErr.status, 502);
+  assert.deepEqual(triggered, ['success', 'error', 'error']);
+});
+
+test('harmony-native-write-auth：原生预览先查体积（HEAD 优先、1 字节 Range 兜底），>20MB 不下载正文', async () => {
+  const nativeMod = await importArkTsModule('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  const schemeMod = await importArkTsModule('harmony/entry/src/main/ets/NomotoSchemeHandler.ets');
+  const trusted = { isMainFrame: true, origin: 'nomoto://console' };
+  const over20Mb = 21 * 1024 * 1024;
+
+  // 1) HEAD 返回 >20MB：零 GET 请求、零 arrayBuffer 读取
+  const callsHead = [];
+  let arrayBufferReads = 0;
+  const bridgeHead = nativeMod.createNativeCapabilitiesBridge({
+    tunnelClient: {
+      fetchForConsole: async (_cid, target, init) => {
+        const method = init?.method ?? 'GET';
+        callsHead.push({ method, target, range: init?.headers?.range ?? null });
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-length': String(over20Mb) }),
+          arrayBuffer: async () => { arrayBufferReads += 1; return new ArrayBuffer(0); },
+          text: async () => '',
+        };
+      },
+    },
+  });
+  const resHead = await bridgeHead.readArtifactPreview(trusted, 'c1', { sessionId: 's1', path: 'media/huge.mp4' });
+  assert.equal(resHead.ok, false);
+  assert.equal(resHead.error, '文件超过 20MB，请下载后查看');
+  assert.equal(callsHead.length, 1);
+  assert.equal(callsHead[0].method, 'HEAD');
+  assert.equal(arrayBufferReads, 0, 'HEAD 命中超限后不得触发任何正文读取');
+
+  // 2) HEAD 返回 405 时降级 1 字节 Range 探测：零全量 GET、零全量正文读取
+  const callsRange = [];
+  const bridgeRange = nativeMod.createNativeCapabilitiesBridge({
+    tunnelClient: {
+      fetchForConsole: async (_cid, target, init) => {
+        const method = init?.method ?? 'GET';
+        const range = init?.headers?.range ?? null;
+        callsRange.push({ method, target, range });
+        if (method === 'HEAD') {
+          return { ok: false, status: 405, headers: new Headers(), arrayBuffer: async () => new ArrayBuffer(0), text: async () => '' };
+        }
+        if (range === 'bytes=0-0') {
+          return {
+            ok: true,
+            status: 206,
+            headers: new Headers({ 'content-range': `bytes 0-0/${over20Mb}` }),
+            arrayBuffer: async () => { arrayBufferReads += 1; return new ArrayBuffer(1); },
+            text: async () => '',
+          };
+        }
+        throw new Error('不应发起全量 GET');
+      },
+    },
+  });
+  const resRange = await bridgeRange.readArtifactPreview(trusted, 'c1', { sessionId: 's1', path: 'media/huge.pdf' });
+  assert.equal(resRange.ok, false);
+  assert.equal(resRange.error, '文件超过 20MB，请下载后查看');
+  assert.deepEqual(callsRange.map(c => [c.method, c.range]), [['HEAD', null], ['GET', 'bytes=0-0']]);
+  assert.equal(arrayBufferReads, 0);
+
+  // 3) 小图（<=20MB）：HEAD + GET 成功返回 base64
+  const callsSmall = [];
+  const tinyPng = new Uint8Array([1, 2, 3, 4]);
+  const bridgeSmall = nativeMod.createNativeCapabilitiesBridge({
+    tunnelClient: {
+      fetchForConsole: async (_cid, _target, init) => {
+        const method = init?.method ?? 'GET';
+        callsSmall.push(method);
+        if (method === 'HEAD') {
+          return { ok: true, status: 200, headers: new Headers({ 'content-length': String(tinyPng.byteLength) }), arrayBuffer: async () => new ArrayBuffer(0), text: async () => '' };
+        }
+        return new Response(tinyPng, { status: 200, headers: { 'content-length': String(tinyPng.byteLength), 'content-type': 'image/png' } });
+      },
+    },
+  });
+  const resSmall = await bridgeSmall.readArtifactPreview(trusted, 'c1', { sessionId: 's1', path: 'docs/tiny.png' });
+  assert.equal(resSmall.ok, true);
+  assert.equal(resSmall.kind, 'image');
+  assert.equal(resSmall.mimeType, 'image/png');
+  assert.deepEqual(callsSmall, ['HEAD', 'GET']);
+
+  // 4) NomotoSchemeHandler 转发 HEAD /download 保持 HEAD 方法而非退化成 GET
+  const forwardedMethods = [];
+  const schemeHandler = schemeMod.createNomotoSchemeHandler({
+    consoleId: 'c1',
+    getFoldMode: () => 'inner',
+    canAccess: () => true,
+    getDeviceToken: () => 'tok-1',
+    readStaticAsset: () => null,
+    forwardApi: async (_target, init) => {
+      forwardedMethods.push(init.method);
+      return { status: 200, headers: { 'content-length': '2048', 'content-type': 'image/png' }, body: '' };
+    },
+  });
+  const headResp = await schemeHandler({
+    url: 'nomoto://console/api/scheduling-sessions/s1/download?path=docs%2Ftiny.png&inline=1',
+    method: 'HEAD',
+  });
+  assert.equal(headResp.status, 200);
+  assert.equal(headResp.headers['content-length'], '2048');
+  assert.equal(headResp.body, '');
+  assert.deepEqual(forwardedMethods, ['HEAD']);
+});
+
+test('harmony-native-write-auth：生成的 Index.ets 接线当前控制台提供者与系统分享上下文提供者并过严格 ArkTS 守门', async () => {
+  const buildMod = await import('../scripts/build-harmony.mjs');
+  const indexSource = buildMod.buildIndexPageArkTs();
+  assert.match(indexSource, /import \{ setHarmonyActiveConsoleProvider \} from '\.\.\/NomotoSchemeHandler';/);
+  assert.match(indexSource, /import \{ setHarmonyShareContextProvider \} from '\.\.\/NativeCapabilities';/);
+  assert.match(indexSource, /setHarmonyActiveConsoleProvider\(/);
+  assert.match(indexSource, /setHarmonyShareContextProvider\(/);
+  assert.match(indexSource, /setHarmonyActiveConsoleProvider\(null\)/);
+  assert.match(indexSource, /setHarmonyShareContextProvider\(null\)/);
+  assert.doesNotThrow(() => buildMod.verifyArkTsStrictSubset(indexSource, 'entry/src/main/ets/pages/Index.ets'));
+});
