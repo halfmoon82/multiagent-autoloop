@@ -1,0 +1,37 @@
+/* 华为 Pura X Max 双面 √2:1 原生鸿蒙壳：顶栏与导航（html[data-shell="harmony"] 严格隔离） */
+html[data-shell="harmony"] .voice-mic,html[data-shell="harmony"] .voice-status,html[data-shell="harmony"] .voice-hint{display:none!important}
+html[data-shell="harmony"] .topbar{position:sticky;top:0;z-index:30;height:48px;padding-inline:12px}
+html[data-shell="harmony"] .navigation [data-view="overview"]{order:1}
+html[data-shell="harmony"] .navigation [data-view="sessions"]{order:2}
+html[data-shell="harmony"] .navigation [data-view="runs"]{order:4}
+html[data-shell="harmony"] .navigation [data-view="rules"]{order:5}
+html[data-shell="harmony"] .navigation [data-view="cards"]{order:6}
+html[data-shell="harmony"] .navigation [data-view="admin"]{order:7}
+html[data-shell="harmony"] .navigation [data-view]::before{display:block;font-size:15px;line-height:1.1}
+html[data-shell="harmony"] .navigation [data-view="overview"]::before{content:"🏠"}
+html[data-shell="harmony"] .navigation [data-view="sessions"]::before{content:"💬"}
+html[data-shell="harmony"] .navigation [data-view="runs"]::before{content:"⚡"}
+html[data-shell="harmony"] .navigation [data-view="rules"]::before{content:"📋"}
+html[data-shell="harmony"] .navigation [data-view="cards"]::before{content:"📥"}
+html[data-shell="harmony"] .navigation [data-view="admin"]::before{content:"🛠️"}
+
+/* 外屏（data-fold-mode="outer"）：底部精简 5 栏与键盘态导航隐藏 */
+html[data-shell="harmony"][data-fold-mode="outer"]{--harmony-bottom-nav-height:56px}
+html[data-shell="harmony"][data-fold-mode="outer"] .navigation{position:fixed;left:0;right:0;bottom:0;height:var(--harmony-bottom-nav-height);z-index:35;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));padding:4px 4px 6px;gap:2px;background:#fff;border-top:1px solid var(--line);border-bottom:0;overflow:hidden}
+html[data-shell="harmony"][data-fold-mode="outer"] .navigation [data-view="rules"],html[data-shell="harmony"][data-fold-mode="outer"] .navigation [data-view="runs"]{display:none!important}
+html[data-shell="harmony"][data-fold-mode="outer"] .navigation .nav-item{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:4px 2px;border:0;border-radius:8px;font-size:11px;line-height:1.15;color:var(--muted)}
+html[data-shell="harmony"][data-fold-mode="outer"] .navigation .nav-item.active{background:var(--accent-soft);color:var(--accent-dark);font-weight:700}
+html[data-shell="harmony"][data-fold-mode="outer"] .navigation .count{position:absolute;top:2px;right:8px;margin:0;padding:0 4px;font-size:9.5px;line-height:14px;min-width:14px;height:14px}
+html[data-shell="harmony"][data-fold-mode="outer"] main{margin-left:0;width:100%;padding:12px 10px 72px}
+html[data-shell="harmony"][data-fold-mode="outer"]:not([data-keyboard-open]) .toast{bottom:calc(var(--harmony-bottom-nav-height) + 12px)}
+html[data-shell="harmony"][data-fold-mode="outer"][data-keyboard-open] .navigation{display:none}
+html[data-shell="harmony"][data-fold-mode="outer"][data-keyboard-open] main{padding-bottom:12px}
+
+/* 内屏（data-fold-mode="inner"，>=600vp）：左侧 54px 竖向 7 工作区图标轨 */
+html[data-shell="harmony"][data-fold-mode="inner"] .navigation{position:fixed;top:48px;left:0;bottom:0;width:54px;min-width:54px;max-width:54px;z-index:25;display:flex;flex-direction:column;align-items:center;padding:8px 3px;gap:6px;background:#102a21;color:#c4ddd3;border-bottom:0;border-right:1px solid #22473a;overflow-x:hidden;overflow-y:auto}
+html[data-shell="harmony"][data-fold-mode="inner"] .navigation [data-view="admin"]{margin-top:auto}
+html[data-shell="harmony"][data-fold-mode="inner"] .navigation .nav-item{position:relative;width:48px;min-height:44px;padding:4px 1px;border:0;border-radius:10px;background:transparent;color:#bcd7cc;font-size:9.5px;line-height:1.2;font-weight:600;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+html[data-shell="harmony"][data-fold-mode="inner"] .navigation .nav-item:hover{background:rgba(255,255,255,.08);color:#fff}
+html[data-shell="harmony"][data-fold-mode="inner"] .navigation .nav-item.active{background:#1d614d;color:#fff;font-weight:700}
+html[data-shell="harmony"][data-fold-mode="inner"] .navigation .count{position:absolute;top:2px;right:2px;margin:0;padding:0 3px;font-size:9px;line-height:14px;min-width:14px;height:14px;background:#e0533f;color:#fff}
+html[data-shell="harmony"][data-fold-mode="inner"] main{margin-left:54px;width:calc(100% - 54px);padding:12px 14px 24px}
