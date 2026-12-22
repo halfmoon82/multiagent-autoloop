@@ -88,7 +88,7 @@ const result = await registerPrForReview({
 if (!result.registered) { console.error(`未投递：${result.reason}`); process.exit(2); }
 // 写巡检跟踪表：不写的话 CHANGES 结论不会被串返工（巡检只认自己登记的 PR）。
 const registeredRepo = result.repo || repo;
-try { recordRegisteredPr(config.root, { repo: registeredRepo, pr: result.number, branch: result.branch, session: effectiveSession, project, round }); }
+try { recordRegisteredPr(config.root, { repo: registeredRepo, pr: result.number, branch: result.branch, session: effectiveSession, project, round, headSha: result.headSha || null, eventId: result.event || null, hubEventId: result.hubEventId || null }); }
 catch (error) { console.error(`跟踪表写入失败（审阅仍会跑，CHANGES 返工需人工串）：${error.message}`); }
 console.log(`已登记审阅：${registeredRepo} PR #${result.number}（事件 ${result.event}${result.duplicate ? '，中台已有同一条，按重复处理' : ''}）。审阅与合并由 Hub 链承接，别自己派 reviewer、别轮询。`);
 process.exit(0);

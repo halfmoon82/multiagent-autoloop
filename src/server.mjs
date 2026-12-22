@@ -103,14 +103,18 @@ import {
   isSourceAuditUiNode,
   isSpokenSourceAuditTrigger,
   normalizeAuditDirections,
+  OPT_SWEEP_RULE_NAME,
   optStageAgentId,
   optStageEventType,
   redactOptText,
+  resumeHubRule,
   resolveSourceAuditFindingSubset,
   SOURCE_AUDIT_DIRECTIONS,
   summarizeOptChainProgress,
 } from './opt-chain.mjs';
 import { createOptChainSweeper, readOptChainState } from './opt-chain-sweep.mjs';
+import { createConsoleReviewDispatch } from './pr-review-sweep.mjs';
+import { reconcileSessionCloseoutRule } from './session-closeout.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(MODULE_DIR, '..', 'public');
@@ -803,6 +807,18 @@ async function publishSourceAuditCard(config, card, chainOrId) {
   return { ok: true, id };
 }
 
+async function ensureOptSweepRuleActive(config) {
+  try {
+    if (!config?.hubUrl || !config?.root) return;
+    const rulesFile = config.rulesFile || path.join(config.root, 'rules.json');
+    if (existsSync(rulesFile)) {
+      const list = JSON.parse(readFileSync(rulesFile, 'utf8'))?.rules || [];
+      if (!list.some(rule => rule?.name === OPT_SWEEP_RULE_NAME)) return;
+    }
+    await resumeHubRule(config, OPT_SWEEP_RULE_NAME);
+  } catch (error) { console.error(`[console] 恢复优化编排巡检规则失败（sweeper 下轮补恢复）：${error.message}`); }
+}
+
 function getOptChainSweeper(config) {
   if (config.optChainSweeper) return config.optChainSweeper;
   if (!config.root) return null;
@@ -985,6 +1001,7 @@ async function triggerDesignChallengeAction(config, sessionId, { source, expecte
     if (/盲审|digest|不一致|方案正文/.test(error?.message || '')) throw new RequestError(409, error.message);
     throw error;
   }
+  if (chain.status === 'active') await ensureOptSweepRuleActive(config);
   if (chain.status === 'failed') {
     throw new RequestError(chain.roster?.mode === 'unavailable' ? 409 : 502, chain.error || '启动设计挑战失败');
   }
@@ -1029,6 +1046,7 @@ async function startSourceAuditAction(config, body, { source }) {
       guardrails: ['全程只读体检', '未经主人点击确认卡绝不擅自建 DAG 或改动代码'],
     },
   });
+  if (chain.status === 'active') await ensureOptSweepRuleActive(config);
   if (chain.status === 'failed') {
     throw new RequestError(chain.roster?.mode === 'unavailable' ? 409 : 502, chain.error || '启动后台源码优化体检失败');
   }
@@ -3240,7 +3258,7 @@ export function createConsoleServer(config, schedulingSessions) {
       try { mkdirSync(allowedDir, { recursive: true }); }
       catch (error) { console.error(`[console] 脚本目录 ${allowedDir} 创建失败，会话按只读处理：${error.message}`); allowedDir = null; }
     }
-    schedulingSessions = new SchedulingSessionManager({ maxSessions: config.maxSessions, workerCapacity: config.workerCapacity, writableDir: allowedDir, archiveRoot: config.root, hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: config }), sessionLaunch: (kind, platform) => sessionLaunch(config, kind, platform), sessionPlugins });
+    schedulingSessions = new SchedulingSessionManager({ maxSessions: config.maxSessions, workerCapacity: config.workerCapacity, writableDir: allowedDir, archiveRoot: config.root, hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: config }), sessionLaunch: (kind, platform) => sessionLaunch(config, kind, platform), sessionPlugins, reviewDispatch: config.reviewDispatch !== undefined ? config.reviewDispatch : (config.root && config.hubUrl ? createConsoleReviewDispatch(config) : false) });
   }
   // 设计稿确认卡服务（设计稿 ⑥）：状态存在会话旁车；口头确认挂在会话 send 上，网页与 App 的会话消息同一入口。
   const designConfirm = config.designConfirm || createDesignConfirmService({ root: config.root || null });
@@ -3368,6 +3386,9 @@ export function createConsoleServer(config, schedulingSessions) {
       try { refreshConsoleAcpPlugin(config); }
       catch (error) { console.error(`[console] 刷新 Antigravity ACP 桥接地址失败：${error.message}`); }
       vpnController.onListening();
+      if (baseConfig.root && baseConfig.hubUrl) {
+        reconcileSessionCloseoutRule(baseConfig, { log: line => console.error(line) }).catch(error => console.error(`[console] 会话收口规则启动对账失败：${error.message}`));
+      }
     }
   });
   // §6.3 重启后按 Hub 事项恢复调度会话视图；由启动脚本在 listen 后调用。失败只记录，不阻止控制台启动。

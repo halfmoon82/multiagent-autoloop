@@ -16,7 +16,10 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { hubRequest } from './hub.mjs';
+import { withStateLockAsync } from './detour.mjs';
+import { readSessionCloseoutSetting } from './config.mjs';
 import { defaultGit } from './git-safe.mjs';
 import { LEDGER_RELATIVE_PATH, readLedger } from './fix-ledger.mjs';
 import { detectStall } from './closeout-stall.mjs';
@@ -43,6 +46,81 @@ export const RENUDGE_INTERVAL_MS = 10 * 60 * 1000;
 // 会话被唤醒后按这段标记汇报收口结果；scheduling-session 据此把汇报写进转录且不推送。
 export const CLOSEOUT_MARKER = '【会话收口自检】';
 export const CLOSEOUT_REPORT_MARKER = '【收口汇报】';
+
+export const SESSION_CLOSEOUT_RULE_NAME = '会话收口扫描';
+export const SESSION_CLOSEOUT_CRON = '*/15 * * * *';
+
+// Hub 无改 cron 的 HTTP 接口，每次 tick 重读 rules.json；只最小改目标规则的 when.cron，其余字段与规则原样保留。
+export async function ensureSessionCloseoutCron(config, cron = SESSION_CLOSEOUT_CRON) {
+  const rulesFile = config.rulesFile || path.join(config.root, 'rules.json');
+  if (!existsSync(rulesFile)) return { found: false, changed: false };
+  return withStateLockAsync(config, async () => {
+    let raw;
+    try { raw = JSON.parse(readFileSync(rulesFile, 'utf8')); } catch { return { found: false, changed: false }; }
+    const rule = Array.isArray(raw?.rules) ? raw.rules.find(item => item?.name === SESSION_CLOSEOUT_RULE_NAME) : null;
+    if (!rule) return { found: false, changed: false };
+    if (rule.when?.cron === cron) return { found: true, changed: false };
+    rule.when = { ...(rule.when || {}), cron };
+    const temp = `${rulesFile}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      writeFileSync(temp, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
+      renameSync(temp, rulesFile);
+    } finally { try { unlinkSync(temp); } catch { /* 已替换 */ } }
+    return { found: true, changed: true };
+  });
+}
+
+// 同步「会话收口扫描」规则：失败只记日志不抛出，绝不让 Hub 故障阻塞本地开关持久化或启动对账。
+export async function syncSessionCloseoutRule(config, enabled, deps = {}) {
+  const log = deps.log || (line => console.error(line));
+  if (!config?.root || (!config.hubUrl && !deps.request)) return { ok: false, reason: '缺少中台配置' };
+  const rulesFile = config.rulesFile || path.join(config.root, 'rules.json');
+  try {
+    if (existsSync(rulesFile)) {
+      const localRules = JSON.parse(readFileSync(rulesFile, 'utf8'))?.rules || [];
+      if (!localRules.some(rule => rule?.name === SESSION_CLOSEOUT_RULE_NAME)) {
+        log(`[session-closeout] 本地规则表未登记「${SESSION_CLOSEOUT_RULE_NAME}」，跳过 Hub 同步`);
+        return { ok: false, missing: true };
+      }
+    }
+  } catch { /* 本地规则表读取失败时不阻断，继续尝试 Hub */ }
+  const request = deps.request || ((pathname, options) => hubRequest(config, pathname, options));
+  const base = `/v1/rules/${encodeURIComponent(SESSION_CLOSEOUT_RULE_NAME)}`;
+  if (!enabled) {
+    try {
+      await request(`${base}/pause`, { method: 'POST', body: { reason: '会话收口自检全局开关已关闭', until: null } });
+      return { ok: true, paused: true };
+    } catch (error) {
+      if (error?.status === 404) { log(`[session-closeout] 规则「${SESSION_CLOSEOUT_RULE_NAME}」不存在，跳过暂停`); return { ok: false, missing: true }; }
+      log(`[session-closeout] 暂停规则失败（待对账补偿）：${error.message}`);
+      return { ok: false, error: error.message };
+    }
+  }
+  let cronResult = null;
+  try { cronResult = await ensureSessionCloseoutCron(config, SESSION_CLOSEOUT_CRON); }
+  catch (error) { log(`[session-closeout] 调整 cron 为 ${SESSION_CLOSEOUT_CRON} 失败：${error.message}`); }
+  try {
+    await request(`${base}/resume`, { method: 'POST', body: {} });
+    return { ok: true, resumed: true, cron: cronResult };
+  } catch (error) {
+    if (error?.status === 404) { log(`[session-closeout] 规则「${SESSION_CLOSEOUT_RULE_NAME}」不存在，跳过恢复`); return { ok: false, missing: true }; }
+    log(`[session-closeout] 恢复规则失败（待对账补偿）：${error.message}`);
+    return { ok: false, error: error.message };
+  }
+}
+
+export async function reconcileSessionCloseoutRule(config, deps = {}) {
+  const log = deps.log || (line => console.error(line));
+  try {
+    if (!config?.root || !existsSync(path.join(config.root, 'config.json'))) return { ok: false, skipped: true };
+    const enabled = typeof deps.enabled === 'boolean' ? deps.enabled : readSessionCloseoutSetting(config.root);
+    return await syncSessionCloseoutRule(config, enabled, { log, ...deps });
+  } catch (error) {
+    log(`[session-closeout] 启动对账失败（不影响启动）：${error.message}`);
+    return { ok: false, error: error.message };
+  }
+}
+
 const NUDGE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 催办计数保留期：事项键带状态，过期条目自然失效
 const NUDGE_LIMIT = 1000;
 const MAX_EVIDENCE_CHARS = 300;

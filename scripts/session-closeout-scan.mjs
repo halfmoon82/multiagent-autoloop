@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 会话收口扫描 CLI（无模型）：跑一轮 src/session-closeout.mjs 的扫描后退出。
-// 运行形态：Hub 规则「会话收口扫描」cron */5 调用本脚本（规则登记属运行目录，部署时按授权写入）。
+// 运行形态：Hub 规则「会话收口扫描」cron */15 调用本脚本（规则登记属运行目录，部署时按授权写入）。
 // 用法：AGENT_AUTOLOOP_HOME=<运行目录> node scripts/session-closeout-scan.mjs [--console http://127.0.0.1:50761] [--json]
 // 会话列表与直达唤醒走本机控制台 API；session.closeout 审计事件走中台 POST /v1/events（source 密钥）。
 // 单项失败只打印、退出码仍为 0（巡检不阻塞主流程，下轮重试）；读不到运行目录配置才以 1 退出。

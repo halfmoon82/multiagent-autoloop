@@ -8,6 +8,7 @@
 //   自愈：跟踪中的 PR 卡住时无模型重派（2026-12-08 实证两个死锁：审阅中 head 前进，旧结论合并不了、新 head 无人审；
 //         审阅通过但当时 CI 未跑完，审阅员收工后无人合并）。合并/关闭的 PR 标记 done 停止跟踪。
 import path from 'node:path';
+import { tmpdir } from 'node:os';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -18,6 +19,7 @@ import {
 } from './pr-review-chain.mjs';
 import { parseHubReviewHolder } from './review-claim.mjs';
 import { readFinalMessage } from './run-output.mjs';
+import { hubRequest, postReviewRequestEvent } from './hub.mjs';
 
 export const SWEEP_STATE_FILE = 'pr-review-chain-state.json';
 export const CLAIM_RELEASE_AUDIT_FILE = 'pr-review-claim-releases.jsonl';
@@ -639,7 +641,7 @@ export async function registerPrForReview({ repo, pr, round = 1, session = null,
   const event = buildReviewRequest({ repo: actualRepo, pr: verdict.number, branch: found.headRefName ?? null, headSha: found.headSha ?? '', session, project: route.project, round,
     type: route.route.reviewType, subject: route.route.subject(verdict.number) });
   const res = await postEvent(event);
-  return { registered: true, repo: actualRepo, number: verdict.number, branch: found.headRefName ?? null, event: event.id, rule: route.route.reviewRule, duplicate: Boolean(res?.duplicate) };
+  return { registered: true, repo: actualRepo, number: verdict.number, branch: found.headRefName ?? null, headSha: found.headSha ?? null, event: event.id, hubEventId: positiveInt(res?.event), round, rule: route.route.reviewRule, duplicate: Boolean(res?.duplicate) };
 }
 
 export function isSessionUnavailableError(error) {
@@ -995,41 +997,105 @@ export function dedupeTrackedPrs(prs, { root = null, sessions = null, cache = nu
  * 不写的话，审阅出 CHANGES 时巡检回传循环认不出这条 run（「不是本巡检登记的 PR，不插手」），
  * 返工永远不会被串上——2026-12-07 PR #701 实证：round 1 CHANGES 后卡死一夜。
  */
-export function recordRegisteredPr(root, { repo, pr, branch, session = null, project = null, round = 1, headSha = null, at = Date.now() } = {}) {
+const reviewEventId = event => (typeof event?.id === 'string' && event.id ? event.id : null);
+
+function appendUniqueCapped(list, value, cap = 30) {
+  const out = (Array.isArray(list) ? list : []).filter(v => v !== undefined && v !== null && v !== '');
+  if (value !== undefined && value !== null && value !== '') {
+    const filtered = out.filter(v => String(v) !== String(value));
+    filtered.push(value);
+    return filtered.slice(-cap);
+  }
+  return out.slice(-cap);
+}
+
+// 统一追踪表写入逻辑：CLI 登记、普通会话直接送审、巡检补登共用同一份合并口径，避免多入口各写一套状态。
+function upsertTrackedPrEntry(state, { repo, pr, branch, session = null, project = null, round = 1, headSha = null, eventId = null, hubEventId = null, runId = null, at = Date.now(), keyOverride = null } = {}, root = null) {
+  state.prs ||= {};
+  const rawRepo = String(repo || '').trim();
+  const existingKey = findTrackedPrKey(state.prs, rawRepo, branch) || findTrackedPrByNumber(state.prs, rawRepo, pr);
+  const validHead = realHeadSha(headSha);
+  const numHubEventId = positiveInt(hubEventId);
+  const numRunId = positiveInt(runId);
+  const eventIdText = typeof eventId === 'string' && eventId.trim() ? eventId.trim() : null;
+
+  if (existingKey && state.prs[existingKey]?.number === Number(pr)) {
+    const existing = state.prs[existingKey];
+    const mainProject = normalizePrProject(existing.project || project);
+    const nextKey = rawRepo && existingKey.startsWith('#') ? `${rawRepo}#${branch}` : existingKey;
+    if (nextKey !== existingKey) delete state.prs[existingKey];
+    const next = {
+      ...existing,
+      number: Number(pr),
+      repo: rawRepo || existing.repo || null,
+      project: mainProject,
+      branch: existing.branch || branch,
+      ...(session && (!existing.session || (nextKey === existingKey && root && isLikelyWorkerSession(root, existing.session))) ? { session } : {}),
+      ...(validHead ? { head: validHead, ...(realHeadSha(existing.reviewHead) ? {} : { reviewHead: validHead }) } : {}),
+      ...(eventIdText ? { eventId: eventIdText, eventIds: appendUniqueCapped(existing.eventIds, eventIdText) } : {}),
+      ...(numHubEventId ? { hubEventId: numHubEventId, hubEventIds: appendUniqueCapped(existing.hubEventIds, numHubEventId) } : {}),
+      ...(numRunId ? { runId: numRunId, reviewRunIds: appendUniqueCapped(existing.reviewRunIds, numRunId) } : {}),
+    };
+    state.prs[nextKey] = next;
+    return nextKey;
+  }
+
+  const key = keyOverride || existingKey || `${rawRepo}#${branch}`;
+  state.prs[key] = {
+    number: Number(pr), repo: rawRepo || null, session, project: normalizePrProject(project), branch, round, at,
+    ...(validHead ? { head: validHead, reviewHead: validHead, lastReviewedHead: validHead } : {}),
+    ...(eventIdText ? { eventId: eventIdText, eventIds: [eventIdText] } : {}),
+    ...(numHubEventId ? { hubEventId: numHubEventId, hubEventIds: [numHubEventId] } : {}),
+    ...(numRunId ? { runId: numRunId, reviewRunIds: [numRunId] } : {}),
+  };
+  dedupeTrackedPrs(state.prs, { root });
+  return key;
+}
+
+export function recordRegisteredPr(root, { repo, pr, branch, session = null, project = null, round = 1, headSha = null, eventId = null, hubEventId = null, runId = null, at = Date.now() } = {}) {
   if (!root || !branch || !Number.isSafeInteger(Number(pr))) return false;
   const stateFile = path.join(root, SWEEP_STATE_FILE);
   const state = readJson(stateFile, { prs: {}, reported: {} });
   state.prs ||= {};
-  const rawRepo = String(repo || '').trim();
-  const existingKey = findTrackedPrKey(state.prs, rawRepo, branch) || findTrackedPrByNumber(state.prs, rawRepo, pr);
-  if (existingKey && state.prs[existingKey]?.number === Number(pr)) {
-    const existing = state.prs[existingKey];
-    const mainProject = normalizePrProject(existing.project || project);
-    if (rawRepo && existingKey.startsWith('#')) {
-      const nextKey = `${rawRepo}#${branch}`;
-      delete state.prs[existingKey];
-      state.prs[nextKey] = {
-        ...existing,
-        repo: rawRepo,
-        project: mainProject,
-        ...(session && (!existing.session || isLikelyWorkerSession(root, existing.session)) ? { session } : {}),
-      };
-      writeJsonAtomic(stateFile, state);
-    } else if (existing.project !== mainProject) {
-      existing.project = mainProject;
-      writeJsonAtomic(stateFile, state);
-    }
-    return true; // 同 PR 保留审阅进度，仅修正历史项目路径
-  }
-  const key = existingKey || `${rawRepo}#${branch}`;
-  const validHead = realHeadSha(headSha);
-  state.prs[key] = {
-    number: Number(pr), repo: rawRepo || null, session, project: normalizePrProject(project), branch, round, at,
-    ...(validHead ? { reviewHead: validHead, lastReviewedHead: validHead } : {}),
-  };
-  dedupeTrackedPrs(state.prs, { root });
+  upsertTrackedPrEntry(state, { repo, pr, branch, session, project, round, headSha, eventId, hubEventId, runId, at }, root);
   writeJsonAtomic(stateFile, state);
   return true;
+}
+
+/**
+ * 普通会话开 PR 后直接送审的装配（与 defaultReviewDispatch 同接口）：投递审阅事件的同一轮内同步写入追踪表，
+ * 消除「1–2 分钟快合并在下次 5 分钟巡检补登前完结而永久丢回传」的盲区。
+ */
+export function createConsoleReviewDispatch(config, { lookupPr = null, readRules = null, log = line => console.error(line) } = {}) {
+  const doLookupPr = lookupPr || (async ({ target, repo, cwd }) => {
+    const ghArgs = ['pr', 'view', ...(target ? [String(target)] : []), '--json', 'number,headRefOid,headRefName,title,url', ...(repo ? ['--repo', repo] : [])];
+    const { stdout } = await execFileAsync(process.env.AUTOLOOP_GH || 'gh', ghArgs, { cwd: cwd || config.root, timeout: 30000, maxBuffer: 1024 * 1024 });
+    const pr = JSON.parse(String(stdout || '{}'));
+    const match = /github\.com\/([^/]+\/[^/]+)\/pull\//.exec(String(pr.url || ''));
+    return pr?.number ? { number: pr.number, headSha: pr.headRefOid, headRefName: pr.headRefName, title: pr.title, repo: match ? match[1] : repo || null } : null;
+  });
+  const doReadRules = readRules || (async () => {
+    try { return JSON.parse(readFileSync(config.rulesFile || path.join(config.root, 'rules.json'), 'utf8')).rules || []; }
+    catch { return []; }
+  });
+  return {
+    lookupPr: doLookupPr,
+    readRules: doReadRules,
+    post: async event => {
+      const res = await postReviewRequestEvent(config, event);
+      try {
+        const detail = typeof event?.detail === 'string' ? JSON.parse(event.detail) : (event?.detail || {});
+        if (detail?.pr && detail?.branch) {
+          recordRegisteredPr(config.root, {
+            repo: detail.repo || null, pr: detail.pr, branch: detail.branch,
+            session: detail.authorSession || null, project: detail.project || null, round: detail.round || 1,
+            headSha: detail.headSha || null, eventId: event.id || null, hubEventId: positiveInt(res?.event),
+          });
+        }
+      } catch (error) { log(`[review-dispatch] 审阅事件已投递，但追踪表同步写入失败：${error.message}`); }
+      return res;
+    },
+  };
 }
 
 /** 巡检落盘前合并运行期间外部（登记 CLI）写入的条目，避免整文件覆写把别人的登记抹掉，并消除无 repo 重复条目。 */
@@ -1067,12 +1133,39 @@ export async function prRouteFor({ repo, project, rules, repoOf = gitRepoOf, roo
   return { ok: true, route, project: mainProject };
 }
 
+// git 返回 realpath（macOS 上 /var → /private/var），映射回调用方路径里的符号链接前缀，避免与未解析路径比较时误判。
+function logicalPathForReal(realTarget, referencePath) {
+  let realRef;
+  try { realRef = realpathSync(referencePath); } catch { return realTarget; }
+  const absSegs = path.resolve(referencePath).split(path.sep).filter(Boolean);
+  const realSegs = path.resolve(realRef).split(path.sep).filter(Boolean);
+  let prefix = 0;
+  while (prefix < absSegs.length && prefix < realSegs.length && absSegs[prefix] === realSegs[prefix]) prefix += 1;
+  let suffix = 0;
+  while (suffix < absSegs.length - prefix && suffix < realSegs.length - prefix
+    && absSegs[absSegs.length - 1 - suffix] === realSegs[realSegs.length - 1 - suffix]) suffix += 1;
+  const logicalHead = path.join(path.sep, ...absSegs.slice(0, absSegs.length - suffix));
+  const realHead = path.join(path.sep, ...realSegs.slice(0, realSegs.length - suffix));
+  let logicalTarget = realTarget;
+  if (realTarget === realHead) logicalTarget = logicalHead;
+  else if (realTarget.startsWith(realHead + path.sep)) logicalTarget = path.join(logicalHead, realTarget.slice(realHead.length + 1));
+  // 子进程 process.cwd() 可能已是 realpath：若落在临时目录内，沿用 tmpdir() 的前缀写法（如 /var 而非 /private/var）。
+  try {
+    const tmpLogical = path.resolve(tmpdir());
+    const tmpReal = realpathSync(tmpLogical);
+    if (logicalTarget === tmpReal || logicalTarget.startsWith(tmpReal + path.sep)) {
+      return logicalTarget === tmpReal ? tmpLogical : path.join(tmpLogical, logicalTarget.slice(tmpReal.length + 1));
+    }
+  } catch { /* 临时目录不可读时保留原结果 */ }
+  return logicalTarget;
+}
+
 /** 同步登记入口共用的项目归一；非 Git 目录或无法识别主 checkout 时保留原值。 */
 export function normalizePrProject(project) {
   if (typeof project !== 'string' || !path.isAbsolute(project)) return project;
   try {
     const common = execFileSync('git', ['-C', project, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-    return common && path.basename(common) === '.git' ? path.dirname(common) : project;
+    return common && path.basename(common) === '.git' ? logicalPathForReal(path.dirname(common), project) : project;
   } catch { return project; }
 }
 
@@ -1081,7 +1174,7 @@ export async function gitMainCheckout(project) {
   if (!project || !path.isAbsolute(project)) return null;
   const { stdout } = await execFileAsync('git', ['-C', project, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeout: 10000 });
   const common = stdout.trim();
-  return common && path.basename(common) === '.git' ? path.dirname(common) : null;
+  return common && path.basename(common) === '.git' ? logicalPathForReal(path.dirname(common), project) : null;
 }
 
 /**
@@ -1102,7 +1195,7 @@ export async function gitMainCheckout(project) {
 export function createPrReviewSweeper({
   root, readAudit, lookupPr, resolveBranch = async () => null, readRules, repoOf = gitRepoOf, rootOf = gitMainCheckout, postEvent, readRuns, readCards = async () => [], listSessions = null, readDagRuns = null, wake, now = () => Date.now(), log = console.log,
   // 僵死审阅轮次自愈（#790 / #823）与终态真实持有者即时释放（#938）：取消卡住的 run、查询并按真实 holder 释放占位。
-  cancelRun = null, releaseClaim = null, inspectClaim = null, findRun = null, lookupPrState = null, ensureWakeMarker = null,
+  cancelRun = null, releaseClaim = null, inspectClaim = null, findRun = null, lookupPrState = null, ensureWakeMarker = null, readEvent = null, readRuleRuns = null,
   stuckReviewMs = null, reviewSilenceMs = null, isProcessAlive = defaultIsProcessAlive,
 } = {}) {
   if (!root) throw new Error('PR 审阅巡检需要运行目录');
@@ -1391,15 +1484,21 @@ export function createPrReviewSweeper({
         }
         const { route } = routed;
         const trackProject = routed.project;
-        try {
-          await postEvent(buildReviewRequest({ repo, pr: pr.number, branch: created.head, headSha: pr.headSha, session: effectiveSession, project: trackProject, round: 1, type: route.reviewType, subject: route.subject(pr.number) }));
-        } catch (error) { result.errors.push(`${repo} PR #${pr.number}：投审阅请求失败：${error.message}`); continue; }
+        const reviewRequestEvent = buildReviewRequest({ repo, pr: pr.number, branch: created.head, headSha: pr.headSha, session: effectiveSession, project: trackProject, round: 1, type: route.reviewType, subject: route.subject(pr.number) });
+        let postedReview = null;
+        try { postedReview = await postEvent(reviewRequestEvent); }
+        catch (error) { result.errors.push(`${repo} PR #${pr.number}：投审阅请求失败：${error.message}`); continue; }
         const initialHead = realHeadSha(pr.headSha);
-        state.prs[key] = {
-          number: pr.number, repo, session: effectiveSession, project: trackProject, branch: created.head, round: 1, at,
-          reviewHead: initialHead,
-          ...(initialHead ? { lastReviewedHead: initialHead } : { reviewHeadPending: true }),
-        };
+        upsertTrackedPrEntry(state, {
+          repo, pr: pr.number, branch: created.head, session: effectiveSession, project: trackProject, round: 1, at,
+          headSha: initialHead, eventId: reviewEventId(reviewRequestEvent), hubEventId: positiveInt(postedReview?.event), keyOverride: key,
+        }, root);
+        const trackedEntry = state.prs[key];
+        if (trackedEntry) {
+          trackedEntry.reviewHead = initialHead;
+          if (initialHead) { trackedEntry.lastReviewedHead = initialHead; delete trackedEntry.reviewHeadPending; }
+          else trackedEntry.reviewHeadPending = true;
+        }
         result.requested.push(pr.number);
         log(`[pr-review-chain] 已登记审阅：${repo} PR #${pr.number}（会话 ${String(effectiveSession).slice(0, 8)}${author.resolvedFromWorker ? '，已由调度轮解析' : ''}，规则 ${route.reviewRule}）`);
       }
@@ -1408,6 +1507,13 @@ export function createPrReviewSweeper({
       // 不同仓库的 PR 号会重复：按「规则所属项目的仓库 + PR 号」对应登记项，不按号码单独对应。
       const tracked = new Map();
       const trackedRuleNames = new Set();
+      const notePostedEvent = (item, event, response) => {
+        if (!item) return;
+        if (event?.id) { item.eventId = event.id; item.eventIds = appendUniqueCapped(item.eventIds, event.id, 30); }
+        const numericId = positiveInt(response?.event);
+        if (numericId) { item.hubEventId = numericId; item.hubEventIds = appendUniqueCapped(item.hubEventIds, numericId, 30); }
+      };
+
       for (const item of Object.values(state.prs)) {
         if (!item?.number) continue;
         const route = await routeForItem(item);
@@ -1419,7 +1525,110 @@ export function createPrReviewSweeper({
           }
         }
       }
-      const runs = (await readRuns()) || [];
+      const snapshotRuns = (await readRuns()) || [];
+      const runById = new Map();
+      for (const run of snapshotRuns) if (run && (run.id ?? run.run) != null) runById.set(String(run.id ?? run.run), run);
+      const runHintById = new Map(); // runId → { item, route, review }：仅来自该条目自身登记的事件/轮次标识，归属确定
+      const openTrackedItems = Object.values(state.prs).filter(item => item?.number && !item.done);
+
+      let hubCfgPromise = null;
+      const getHubCfg = () => (hubCfgPromise ||= import('./config.mjs').then(m => m.loadConsoleConfig(root)).catch(() => null));
+      const readEventTargeted = async evId => {
+        try {
+          if (typeof readEvent === 'function') return await readEvent(evId);
+          const cfg = await getHubCfg();
+          if (!cfg?.hubUrl || !cfg?.sourceKey) return null;
+          return await hubRequest(cfg, `/v1/events/${encodeURIComponent(evId)}`, { auth: 'source' });
+        } catch { return null; }
+      };
+      const readRuleRecentRuns = async (ruleName, limit = 30) => {
+        try {
+          if (typeof readRuleRuns === 'function') return (await readRuleRuns(ruleName, limit)) || [];
+          const cfg = await getHubCfg();
+          if (!cfg?.hubUrl || !cfg?.ownerKey) return [];
+          const out = [];
+          const seen = new Set();
+          let before = null;
+          for (let page = 0; page < 3 && out.length < limit; page += 1) {
+            const params = new URLSearchParams({ rule: ruleName });
+            if (before) params.set('before', String(before));
+            const payload = await hubRequest(cfg, `/v1/runs?${params.toString()}`, { cacheMs: 0 });
+            const batch = Array.isArray(payload?.runs) ? payload.runs : [];
+            for (const run of batch) {
+              const idKey = String(run?.id ?? '');
+              if (idKey && !seen.has(idKey)) { seen.add(idKey); out.push(run); }
+            }
+            before = payload?.nextBefore ?? null;
+            if (!before || !batch.length) break;
+          }
+          return out.slice(0, limit);
+        } catch { return []; }
+      };
+      const findRunById = async runId => {
+        if (typeof findRun !== 'function') return null;
+        try { return (await findRun(runId)) || null; } catch { return null; }
+      };
+
+      const eventOutcomeCache = new Map();
+      const fallbackRuleNames = new Set();
+      for (const item of openTrackedItems) {
+        const route = await routeForItem(item);
+        if (!route) continue;
+        for (const name of [route.reviewRule, route.reworkRule].filter(Boolean)) fallbackRuleNames.add(name);
+        for (const rule of Array.isArray(rules) ? rules : []) {
+          if (rule?.name && (matchesPrRule(rule.name, route.reviewRule) || matchesPrRule(rule.name, route.reworkRule))) fallbackRuleNames.add(rule.name);
+        }
+
+        // ① 已知 runId 直接点查
+        const knownRunIds = [...new Set([...(Array.isArray(item.reviewRunIds) ? item.reviewRunIds : []), item.runId, item.reviewRunId].map(positiveInt).filter(Boolean))];
+        for (const runId of knownRunIds) {
+          const run = runById.get(String(runId)) || await findRunById(runId);
+          if (!run || run.id == null) continue;
+          if (run.rule && !matchesPrRule(run.rule, route.reviewRule) && !matchesPrRule(run.rule, route.reworkRule)) continue;
+          runById.set(String(run.id), run);
+          runHintById.set(String(run.id), { item, route, review: !run.rule || matchesPrRule(run.rule, route.reviewRule) });
+        }
+
+        // ② 已登记 Hub 事件单号 → 查事件关联 runs → 取完整 run（不被全机滚动窗口冲掉）
+        const eventIds = [...new Set([...(Array.isArray(item.hubEventIds) ? item.hubEventIds : []), item.hubEventId].map(positiveInt).filter(Boolean))];
+        for (const evId of eventIds) {
+          if (!eventOutcomeCache.has(evId)) eventOutcomeCache.set(evId, await readEventTargeted(evId));
+          const outcome = eventOutcomeCache.get(evId);
+          for (const entry of Array.isArray(outcome?.runs) ? outcome.runs : []) {
+            const rid = positiveInt(entry?.run ?? entry?.id);
+            if (!rid) continue;
+            const ruleName = entry?.rule || route.reviewRule;
+            if (entry?.rule && !matchesPrRule(ruleName, route.reviewRule) && !matchesPrRule(ruleName, route.reworkRule)) continue;
+            const cachedRun = runById.get(String(rid));
+            const full = await findRunById(rid);
+            // 本地 run 库单条记录可能不带 events：保留快照/事件里已有的 events，避免把在途审阅误判为无事件归属。
+            const mergedEvents = Array.isArray(full?.events) && full.events.length
+              ? full.events
+              : (Array.isArray(cachedRun?.events) ? cachedRun.events : full?.events);
+            const run = full ? { ...full, ...(mergedEvents !== undefined ? { events: mergedEvents } : {}) } : cachedRun || {
+              id: rid, rule: ruleName, state: entry?.state || 'unknown', summary: entry?.summary || '',
+              error: entry?.error || '', finishedAt: entry?.finishedAt || null, createdAt: entry?.createdAt || null,
+              events: Array.isArray(entry?.events) ? entry.events : [],
+            };
+            if (!run.rule) run.rule = ruleName;
+            if (entry?.state && run.state === 'unknown') run.state = entry.state;
+            runById.set(String(run.id), run);
+            runHintById.set(String(run.id), { item, route, review: matchesPrRule(run.rule, route.reviewRule) });
+            item.reviewRunIds = appendUniqueCapped(item.reviewRunIds, positiveInt(run.id) || rid, 30);
+          }
+        }
+      }
+      // ③ 兜底：按该仓专属审阅/返工规则过滤最近 30 轮（每轮规则只查一次，互不混入全机窗口）
+      const ruleRunsCache = new Map();
+      for (const ruleName of [...fallbackRuleNames].slice(0, 24)) {
+        if (!ruleRunsCache.has(ruleName)) ruleRunsCache.set(ruleName, await readRuleRecentRuns(ruleName, 30));
+        for (const run of ruleRunsCache.get(ruleName) || []) {
+          if (!run || (run.id ?? run.run) == null) continue;
+          const idKey = String(run.id ?? run.run);
+          if (!runById.has(idKey)) runById.set(idKey, run);
+        }
+      }
+      const runs = [...runById.values()];
       let cards = [];
       try { cards = (await readCards()) || []; } catch { cards = []; }
       const resolvedRunPrCache = new Map();
@@ -1435,17 +1644,20 @@ export function createPrReviewSweeper({
       for (const run of runs) {
         if (run?.state !== 'done') continue;
         if (String(run.agent || '').startsWith('pr-dispatch-router-') || String(run.summary || '').startsWith('PR 分档路由已投递 ')) continue;
+        const hint = runHintById.get(String(run.id)) || null;
         const resolvedPr = prOfRun(run);
-        const number = resolvedPr.number;
+        const number = resolvedPr.number || (hint ? hint.item.number : null);
         if (!number) {
           if (trackedRuleNames.has(run.rule)) {
             log(`[pr-review-chain] 跳过 run ${run.id}（${run.rule}）：${resolvedPr.reason}`);
           }
           continue;
         }
-        const hit = tracked.get(`${run.rule}#${number}`) || null;
+        const hit = tracked.get(`${run.rule}#${number}`) || (hint && hint.item.number === number && (!run.rule || trackedRuleNames.has(run.rule))
+          ? { item: hint.item, route: hint.route, review: hint.review } : null);
         if (!hit) continue; // 不是本巡检登记的 PR（人工或其他会话触发），不插手
         const { item, route, review } = hit;
+        if (positiveInt(run.id)) item.reviewRunIds = appendUniqueCapped(item.reviewRunIds, positiveInt(run.id), 30);
         const reportKey = `run-${run.id}`;
         const prior = state.reported[reportKey];
         // 旧版解析把有结论的轮次误标为 unknown（本机已累积 59 条）。未对账过的 unknown 记录重新判一次；
@@ -1552,8 +1764,9 @@ export function createPrReviewSweeper({
             overrideReportVerdict = { ...verdict, kind: 'over-limit-changes' };
           } else if (!route.selfLoop && review && verdict.kind === 'changes' && route.reworkType && !reviewRoundsExhausted(round)) {
             const canonicalItemRepo = canonicalizeRepo(item.repo) || item.repo;
-            await postEvent({ id: `console:pr-rework:${String(canonicalItemRepo).replace(/[^A-Za-z0-9._-]/g, '_')}:${number}:${run.id}`, type: route.reworkType, subject, summary: `PR #${number} 返工（第 ${round} 轮审阅有 P0–P2）`,
-              detail: JSON.stringify({ pr: number, branch: item.branch, repo: item.repo, round, reviewRun: run.id, ...(findingsSummary ? { findingsSummary } : {}) }) });
+            const reworkEvent = { id: `console:pr-rework:${String(canonicalItemRepo).replace(/[^A-Za-z0-9._-]/g, '_')}:${number}:${run.id}`, type: route.reworkType, subject, summary: `PR #${number} 返工（第 ${round} 轮审阅有 P0–P2）`,
+              detail: JSON.stringify({ pr: number, branch: item.branch, repo: item.repo, round, reviewRun: run.id, ...(findingsSummary ? { findingsSummary } : {}) }) };
+            notePostedEvent(item, reworkEvent, await postEvent(reworkEvent));
             result.reworked.push(number);
           } else if (!route.selfLoop && !review && verdict.kind === 'rework-done') {
             let prInfo = null;
@@ -1617,7 +1830,7 @@ export function createPrReviewSweeper({
             } else if (isOverLimit && baselineHead && realHead === baselineHead) {
               reviewEvent.id = `${reviewEvent.id}:over-limit`;
             }
-            await postEvent(reviewEvent);
+            notePostedEvent(item, reviewEvent, await postEvent(reviewEvent));
             item.round = nextRound; // 投成功后才推进轮次，失败重试不会多算
             item.reviewHead = realHead;
             delete item.emptyReworkNotifiedHead;
