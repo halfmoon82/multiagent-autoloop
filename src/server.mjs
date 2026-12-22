@@ -1,7 +1,6 @@
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { RestartError, consoleRestartManager, publicRestartRecord } from './service-restart.mjs';
-import { createReadStream } from 'node:fs';
 import { classifySessionRequest } from './session-classify.mjs';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, lstatSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -47,7 +46,7 @@ import { loadChains, chainRuleNames } from './serial-progress.mjs';
 import { mergeDagProgress } from './overview-progress.mjs';
 import { aggregateProjectUsage } from './project-usage.mjs';
 import { readArchive } from './archive.mjs';
-import { listArchiveArtifacts, readArchiveArtifact, resolveArchiveDownload } from './archive-artifacts.mjs';
+import { isSvgPreviewBlocked, listArchiveArtifacts, readArchiveArtifact, resolveArchiveDownload, streamFileDownload } from './archive-artifacts.mjs';
 import { listSessionArtifacts, readableArtifactError } from './artifacts.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
@@ -327,8 +326,6 @@ async function desktopPlugins(config, req, res, url, device) {
   const result = await service.callTool(pluginId, { name: body.name, arguments: body.arguments ?? {} }, { panelOnly: true });
   return jsonResponse(res, 200, { result });
 }
-// 允许 inline 预览的类型（浏览器原生可渲染，无脚本执行面）。
-const INLINE_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf', '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.m4v': 'video/mp4' };
 class RequestError extends Error { constructor(status, message) { super(message); this.status = status; } }
 // Host 为 publicHost（公网入口，终结 HTTPS）时 Origin 只认 https://<publicHost>；否则沿用本机同源口径，并额外允许 https://<publicHost>。
 // 一键配置（设计稿 ①–⑤）：真实探测 + 第三方评分 + 建议，只读不保存；同一控制台同一时刻只跑一轮，重复点击复用进行中的那轮。
@@ -1677,35 +1674,18 @@ async function serveArchiveRead(config, req, res, url, basePath) {
     if (url.pathname === `${basePath}artifacts`) return jsonResponse(res, 200, { files: listArchiveArtifacts({ root: config.root, item }) });
     if (url.pathname === `${basePath}file`) return jsonResponse(res, 200, readArchiveArtifact({ item, filePath }));
     if (url.pathname === `${basePath}preview`) {
+      if (isSvgPreviewBlocked(filePath)) throw new RequestError(400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
       const file = readArchiveArtifact({ item, filePath });
       return sendPreviewHtml(res, file.content);
     }
     if (url.pathname === `${basePath}download`) {
       const file = resolveArchiveDownload({ item, filePath });
-      const asciiName = file.name.replace(/[^\x20-\x7e]|["\\]/g, '_');
-      const inlineType = url.searchParams.get('inline') === '1' ? INLINE_MIME[path.extname(file.name).toLowerCase()] : null;
-      const headers = {
-        ...securityHeaders(),
-        'content-type': inlineType || 'application/octet-stream',
-        'content-length': String(file.size),
-        'content-disposition': `${inlineType ? 'inline' : 'attachment'}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
-      };
-      if (inlineType === 'application/pdf') {
-        headers['x-frame-options'] = 'SAMEORIGIN';
-        headers['content-security-policy'] = headers['content-security-policy'].replace("frame-ancestors 'none'", "frame-ancestors 'self'");
-      }
-      res.writeHead(200, headers);
-      if (req.method === 'HEAD') return res.end();
-      await new Promise(resolve => {
-        const stream = createReadStream(file.real);
-        stream.on('error', () => { res.destroy(); resolve(); });
-        res.on('close', () => { stream.destroy(); resolve(); });
-        stream.pipe(res);
-      });
+      await streamFileDownload(req, res, file, { inline: url.searchParams.get('inline') === '1', baseHeaders: securityHeaders() });
       return true;
     }
   } catch (error) {
-    if (error instanceof ArchiveError) throw error;
+    if (error instanceof ArchiveError || error instanceof RequestError) throw error;
+    if (error?.status === 400) throw new RequestError(400, error.message);
     throw new RequestError(404, readableArtifactError(error));
   }
   return false;
@@ -2049,34 +2029,20 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/file$/))) return jsonResponse(res, 200, await config.schedulingSessions.readSessionArtifact(decodeURIComponent(sessionMatch[1]), String(url.searchParams.get('path') || '')));
   if (req.method === 'GET' && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/preview$/))) {
     // A+ 产物预览：同源 GET（与 download 同姿态），HTML 流带独立宽松 CSP，配合 sandbox="allow-scripts" iframe。
-    const file = await config.schedulingSessions.readSessionArtifact(decodeURIComponent(sessionMatch[1]), String(url.searchParams.get('path') || ''));
+    const filePath = String(url.searchParams.get('path') || '');
+    if (isSvgPreviewBlocked(filePath)) throw new RequestError(400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
+    const file = await config.schedulingSessions.readSessionArtifact(decodeURIComponent(sessionMatch[1]), filePath);
     return sendPreviewHtml(res, file.content);
   }
   if (['GET', 'HEAD'].includes(req.method) && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/download$/))) {
-    // 二进制交付物下载：默认 attachment 流式输出（nosniff）。inline=1 只放行浏览器原生可渲染的图片/PDF，
-    // 供网页产物「预览」使用；其他类型即使带 inline=1 也退回 attachment，避免把任意文件当页面渲染。
+    // 二进制交付物下载与单段 Range：默认 attachment 流式输出（nosniff）；inline=1 走服务端与 Mac 共用的预览类型判定。
     const file = await config.schedulingSessions.resolveSessionDownload(decodeURIComponent(sessionMatch[1]), String(url.searchParams.get('path') || ''));
-    const asciiName = file.name.replace(/[^\x20-\x7e]|["\\]/g, '_');
-    const inlineType = url.searchParams.get('inline') === '1' ? INLINE_MIME[path.extname(file.name).toLowerCase()] : null;
-    const headers = {
-      ...securityHeaders(),
-      'content-type': inlineType || 'application/octet-stream',
-      'content-length': String(file.size),
-      'content-disposition': `${inlineType ? 'inline' : 'attachment'}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
-    };
-    // PDF 预览要放进同源 iframe：只对 PDF 内联放行 frame，其他响应维持 DENY/none（图片走 <img>，不需要）。
-    if (inlineType === 'application/pdf') {
-      headers['x-frame-options'] = 'SAMEORIGIN';
-      headers['content-security-policy'] = headers['content-security-policy'].replace("frame-ancestors 'none'", "frame-ancestors 'self'");
+    try {
+      await streamFileDownload(req, res, file, { inline: url.searchParams.get('inline') === '1', baseHeaders: securityHeaders() });
+    } catch (error) {
+      if (error?.status === 400) throw new RequestError(400, error.message);
+      throw error;
     }
-    res.writeHead(200, headers);
-    if (req.method === 'HEAD') return res.end();
-    await new Promise(resolve => {
-      const stream = createReadStream(file.real);
-      stream.on('error', () => { res.destroy(); resolve(); });
-      res.on('close', () => { stream.destroy(); resolve(); });
-      stream.pipe(res);
-    });
     return true;
   }
   if (req.method === 'GET' && url.pathname === '/api/detours') return jsonResponse(res, 200, { detours: readDetours(config).map(publicDetour).filter(Boolean) });
@@ -2190,31 +2156,13 @@ async function handleApi(config, req, res, url) {
       if (url.pathname === '/api/archive/artifacts') return jsonResponse(res, 200, { files: listArchiveArtifacts({ root: config.root, item }) });
       if (url.pathname === '/api/archive/file') return jsonResponse(res, 200, readArchiveArtifact({ item, filePath }));
       if (url.pathname === '/api/archive/preview') {
+        if (isSvgPreviewBlocked(filePath)) throw new RequestError(400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
         const file = readArchiveArtifact({ item, filePath });
         return sendPreviewHtml(res, file.content);
       }
       if (url.pathname === '/api/archive/download') {
         const file = resolveArchiveDownload({ item, filePath });
-        const asciiName = file.name.replace(/[^\x20-\x7e]|["\\]/g, '_');
-        const inlineType = url.searchParams.get('inline') === '1' ? INLINE_MIME[path.extname(file.name).toLowerCase()] : null;
-        const headers = {
-          ...securityHeaders(),
-          'content-type': inlineType || 'application/octet-stream',
-          'content-length': String(file.size),
-          'content-disposition': `${inlineType ? 'inline' : 'attachment'}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
-        };
-        if (inlineType === 'application/pdf') {
-          headers['x-frame-options'] = 'SAMEORIGIN';
-          headers['content-security-policy'] = headers['content-security-policy'].replace("frame-ancestors 'none'", "frame-ancestors 'self'");
-        }
-        res.writeHead(200, headers);
-        if (req.method === 'HEAD') return res.end();
-        await new Promise(resolve => {
-          const stream = createReadStream(file.real);
-          stream.on('error', () => { res.destroy(); resolve(); });
-          res.on('close', () => { stream.destroy(); resolve(); });
-          stream.pipe(res);
-        });
+        await streamFileDownload(req, res, file, { inline: url.searchParams.get('inline') === '1', baseHeaders: securityHeaders() });
         return true;
       }
     } catch (error) {
@@ -3369,6 +3317,7 @@ export function createConsoleServer(config, schedulingSessions) {
       try {
         const entry = redeemPreviewTicket(url.searchParams.get('ticket'));
         if (!entry) return jsonResponse(res, 404, { error: '预览凭证无效或已过期，请重试' });
+        if (isSvgPreviewBlocked(entry.path)) return jsonResponse(res, 400, { error: 'SVG 仅支持按图片预览，不能作为 HTML 执行' });
         const file = await config.schedulingSessions.readSessionArtifact(entry.id, entry.path);
         return sendPreviewHtml(res, file.content);
       } catch (error) {
