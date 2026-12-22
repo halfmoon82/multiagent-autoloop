@@ -12,7 +12,7 @@ import { normalizeProjectPath } from './dag.mjs';
 import { defaultModelOf, resolveSessionExecution } from './session-execution.mjs';
 import { resolveExecutable } from './platform-probe.mjs';
 import { localConsoleUrl } from './console-acp-plugin.mjs';
-import { readSessionDesign } from './design-confirm.mjs';
+import { createDesignConfirmService } from './design-confirm.mjs';
 import {
   applyOptStageFailover,
   buildOptReport,
@@ -284,7 +284,7 @@ function loadArchivedChallengeSession(root, session) {
     }
   }
   if (!designConfirm && (archived.cwd || archived.project)) {
-    designConfirm = readSessionDesign(archived.cwd || archived.project);
+    designConfirm = createDesignConfirmService().view(archived);
   }
   const extraArtifacts = [];
   const regFile = path.join(root, 'session-artifacts', `${session}.json`);
