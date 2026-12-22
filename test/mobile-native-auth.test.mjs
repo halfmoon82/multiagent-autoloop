@@ -115,6 +115,15 @@ test('BiometricPrompt 必须在主线程创建与展示（Capacitor 插件方法
   assert.ok(src.indexOf('prompt.authenticate(') > ui, 'prompt.authenticate 必须在 runOnUiThread 回调内');
 });
 
+test('仅在系统明确无锁屏密码且无可用生物识别时自动放行', () => {
+  const src = readAuth('AutoLoopBiometric.java');
+  assert.match(src, /isDeviceSecure\s*\(\)/);
+  assert.match(src, /BIOMETRIC_ERROR_NO_HARDWARE/);
+  assert.match(src, /BIOMETRIC_ERROR_NONE_ENROLLED/);
+  assert.match(src, /nativeIsUnprotected\s*\(/);
+  assert.match(readAuth('AutoLoopBridge.java'), /isUnprotected:function/);
+});
+
 test('生物识别桥把成功映射为 true、取消/失败映射为 false，不放行', () => {
   const src = readAuth('AutoLoopBridge.java');
   assert.match(src, /BIOMETRIC_SHIM/);
