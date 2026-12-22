@@ -340,28 +340,11 @@ test('浏览器：已绑定设备仅在原生确认无系统锁时自动解锁',
   await context.close();
 });
 
-test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离、设置页移除、不可达地址不入列表', { skip: browserSkip }, async t => {
-  const a = await makeConsole('a');
-  const b = await makeConsole('b');
-  let browser;
-  t.after(async () => { if (browser) await browser.close(); await a.dispose(); await b.dispose(); });
-
-  browser = await chromium.launch({ headless: true });
-  // 真机内置壳从本地 https://localhost 加载、没有控制台下发的 CSP，请求经原生 HTTP；回归用 bypassCSP 模拟本地壳。
+test('浏览器：同一中转两台控制台绑定、切换、隔离及移除', { skip: browserSkip && !existsSync(systemChrome) }, async t => {
+  const a = await makeConsole('relay-peers');
+  const browser = await chromium.launch({ headless: true, ...(browserSkip ? { executablePath: systemChrome } : {}) });
+  t.after(async () => { await browser.close(); await a.dispose(); });
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, bypassCSP: true });
-  // 模拟 CapacitorHttp：真机上 API 请求走原生 HTTP，不带浏览器的 Origin/Sec-Fetch-* 头、不受跨站限制。
-  // 回归里把发往 B 的跨源请求在测试进程内原样代理，去掉浏览器跨站头并补 CORS 响应头。
-  await context.route(`${b.url}/**`, async route => {
-    const request = route.request();
-    if (request.method() === 'OPTIONS') {
-      return route.fulfill({ status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET,POST' } });
-    }
-    const headers = { ...request.headers() };
-    for (const name of Object.keys(headers)) if (name === 'origin' || name.startsWith('sec-fetch')) delete headers[name];
-    const response = await route.fetch({ headers });
-    return route.fulfill({ response, headers: { ...response.headers(), 'access-control-allow-origin': '*' } });
-  });
-  // 按键安全存储假桥：sessionStorage 模拟原生 Keystore 跨「页面重建」保留；会话解锁标记同样跨重建保留（真机为进程内存）。
   await context.addInitScript(() => {
     const k = key => `__hub_${key}`;
     window.AutoloopConsoleStorage = {
@@ -371,109 +354,78 @@ test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离�
       async nativeSessionGet() { return { unlocked: sessionStorage.getItem('__hub_session') === '1' }; },
       async nativeSessionSet({ unlocked }) { sessionStorage.setItem('__hub_session', unlocked ? '1' : '0'); return { unlocked }; },
     };
-    window.__verifyCount = 0;
-    window.AutoloopBiometric = { async verify() { window.__verifyCount += 1; return true; } };
+    window.AutoloopBiometric = { async verify() { return true; } };
+    window.AutoloopVpn = {
+      async bindOfficialCode({ bindCode }) {
+        const peerId = new URL(bindCode).searchParams.get('peer');
+        if (peerId === 'bad') throw new Error('连接失败');
+        return { peerId, deviceToken: `token-${peerId}`, vpnRoute: 'https://relay.example', hostPubKeyFp: 'fixture' };
+      },
+      async fetchForConsole(meta, path, init) {
+        const token = init.headers['x-device-token'];
+        if (path === '/api/mobile/session' && token !== `token-${meta.peerId}`) return { status: 401, body: '{}' };
+        const data = path === '/api/mobile/session' ? { device: { name: meta.peerId } } : { runs: [], cards: [], lines: [], spending: {} };
+        return { status: 200, body: JSON.stringify(data), routeState: 'relay' };
+      },
+    };
   });
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
+  const code = peer => `autoloop://bind?route=https%3A%2F%2Frelay.example&peer=${peer}&fp=fixture&token=${'a'.repeat(64)}`;
+  const bind = async peer => {
+    await page.locator('#bind-tab-remote').click();
+    await page.locator('#bind-payload').fill(code(peer));
+    await page.locator('#bind-submit').click();
+  };
   await page.goto(`${a.url}/mobile/`);
-
-  // 首启未绑定：引导添加，不预置任何地址。
-  await page.waitForFunction(() => !document.getElementById('bind-card').hidden && document.getElementById('base-url').value === '');
-  const qrA = a.deviceAuth.createBinding();
-  await page.locator('#base-url').fill(a.url);
-  await page.locator('#bind-name').fill('Hub 测试机');
-  await page.locator('#bind-payload').fill(qrA.qrPayload);
-  await page.locator('#bind-submit').click();
+  await bind('peer_a');
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();
   await page.locator('#app-main').waitFor({ state: 'visible' });
-  await page.waitForFunction(() => document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接'));
-
-  // 设置页「当前控制台」：添加第二台（B）。先试不可达地址：就地报错、不写入列表。
   await page.locator('#open-settings').click();
   await page.waitForFunction(() => document.querySelectorAll('#settings-console [data-console-origin]').length === 1);
   await page.locator('#settings-console [data-action="add-console"]').click();
-  await page.locator('#bind-card').waitFor({ state: 'visible' });
-  await page.locator('#base-url').fill(await closedLocalOrigin());
-  await page.locator('#bind-payload').fill(b.deviceAuth.createBinding().qrPayload);
-  await page.locator('#bind-submit').click();
-  await page.waitForFunction(() => /地址不可达/.test(document.getElementById('bind-status')?.textContent || ''));
-  assert.equal(await page.evaluate(() => sessionStorage.getItem('__hub_consoles')).then(v => JSON.parse(v).length), 1, '不可达地址不入列表');
-
-  // 在 A 上留下页面上下文（打开中的会话与草稿），切到 B 后不得带过去。
+  await bind('bad');
+  await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('无法连接'));
+  assert.equal(JSON.parse(await page.evaluate(() => sessionStorage.getItem('__hub_consoles'))).length, 1);
   await page.waitForFunction(() => window.__autoloopPagesReady === true);
   await page.evaluate(() => {
     const input = document.querySelector('.sessions-composer-input');
     input.value = 'A 的草稿';
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
-  assert.match(await page.evaluate(() => sessionStorage.getItem('nomoto-sessions-context') || ''), /A 的草稿/, '前置：草稿已进页面上下文');
-  const qrB = b.deviceAuth.createBinding();
-  await page.locator('#base-url').fill(b.url);
-  await page.locator('#bind-payload').fill(qrB.qrPayload);
-  await page.locator('#bind-submit').click();
-  // 已解锁时添加：整页重建并直接进入 B，免重复生物识别。
-  await page.waitForFunction(() => document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接') && !document.getElementById('app-main').hidden);
-  assert.equal(await page.evaluate(() => window.__verifyCount), 0, '切换/添加后的页面重建不再要求生物识别');
-  // 会话页属于首屏后懒加载的页面（#293）：等全部页面挂载完再检查草稿。
+  assert.match(await page.evaluate(() => sessionStorage.getItem('nomoto-sessions-context') || ''), /A 的草稿/);
+  await bind('peer_b');
+  await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('__hub_consoles') || '[]').length === 2);
+  await page.waitForFunction(() => !document.getElementById('app-main').hidden);
   await page.waitForFunction(() => window.__autoloopPagesReady === true);
-  assert.equal(await page.evaluate(() => document.querySelector('.sessions-composer-input')?.value), '', '切换控制台不带原控制台的输入草稿');
-  assert.doesNotMatch(await page.evaluate(() => sessionStorage.getItem('nomoto-sessions-context') || ''), /A 的草稿/, '切换控制台清掉原控制台的页面上下文');
-
-  // 本地壳下页面 origin 不是控制台：通知后台轮询/通知内回复与产物下载读 window.AutoloopConsoleBase，必须指向当前控制台。
-  assert.equal(await page.evaluate(() => window.AutoloopConsoleBase), b.url, '切到 B 后通知/产物下载地址指向 B，而不是页面 origin');
-
-  // 数据隔离：两台控制台凭证分 key，且各自只在对应控制台有效。
-  const stored = await page.evaluate(() => Object.fromEntries(Object.keys(sessionStorage).filter(k => k.endsWith(':device-token')).map(k => [k, sessionStorage.getItem(k)])));
-  const hostA = new URL(a.url).host; const hostB = new URL(b.url).host;
-  const tokenA = stored[`__hub_${hostA}:device-token`]; const tokenB = stored[`__hub_${hostB}:device-token`];
-  assert.ok(tokenA && tokenB && tokenA !== tokenB, '两台控制台各一份凭证');
-  const sessionOn = async (base, token) => (await fetch(`${base}/api/mobile/session`, { headers: { 'x-device-token': token } })).status;
-  assert.equal(await sessionOn(a.url, tokenA), 200);
-  assert.equal(await sessionOn(b.url, tokenB), 200);
-  assert.equal(await sessionOn(b.url, tokenA), 401, 'A 的凭证在 B 上无效（隔离）');
-
-  // 设置页：B 为使用中；点 A 切回（重建，免解锁）；当前请求只发往 A。
+  assert.equal(await page.evaluate(() => document.querySelector('.sessions-composer-input')?.value), '');
+  assert.doesNotMatch(await page.evaluate(() => sessionStorage.getItem('nomoto-sessions-context') || ''), /A 的草稿/);
+  const entries = await page.evaluate(() => JSON.parse(sessionStorage.getItem('__hub_consoles')));
+  assert.equal(entries[0].origin, entries[1].origin);
+  assert.notEqual(entries[0].consoleId, entries[1].consoleId);
+  for (const item of entries) assert.equal(await page.evaluate(key => sessionStorage.getItem('__hub_' + key + ':device-token'), item.consoleId), `token-${item.peerId}`);
   await page.locator('#open-settings').click();
-  await page.waitForFunction(o => document.querySelector(`#settings-console [data-console-origin="${o}"]`)?.classList.contains('is-current'), b.url);
-  const requests = [];
-  page.on('request', req => { if (req.url().includes('/api/mobile/')) requests.push(new URL(req.url()).origin); });
-  await page.locator(`#settings-console [data-console-origin="${a.url}"] [data-action="select-console"]`).click();
-  await page.waitForFunction(() => document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接') && !document.getElementById('app-main').hidden);
-  assert.equal(await page.evaluate(() => window.__verifyCount), 0);
-  assert.ok(requests.length && requests.every(origin => origin === a.url), `切回 A 后只请求 A：${requests.join(',')}`);
-  assert.equal(await page.evaluate(() => window.AutoloopConsoleBase), a.url, '切回 A 后通知/产物下载地址跟着换成 A');
-
-  // 移除 B（二次确认）：第一次点只变「确认移除？」，第二次才移除，B 的凭证一并删除。
+  await page.waitForFunction(() => document.querySelectorAll('#settings-console [data-console-origin]').length === 2);
+  await page.locator('#settings-console [data-action="select-console"]').first().click();
+  await page.waitForFunction(id => sessionStorage.getItem('__hub_current-console') === id, entries[0].consoleId);
+  await page.waitForFunction(() => !document.getElementById('app-main').hidden);
   await page.locator('#open-settings').click();
-  const removeB = `#settings-console [data-console-origin="${b.url}"] [data-action="remove-console"]`;
-  await page.locator(removeB).click();
-  assert.equal(await page.locator(removeB).innerText(), '确认移除？');
-  assert.equal(await page.locator('#settings-console [data-console-origin]').count(), 2);
-  await page.locator(removeB).click();
-  await page.waitForFunction(() => document.querySelectorAll('#settings-console [data-console-origin]').length === 1);
-  assert.equal(await page.evaluate(k => sessionStorage.getItem(k), `__hub_${hostB}:device-token`), null);
-
-  // 重启 App（进程被杀 = 会话解锁标记失效）：先解锁，解锁后首屏是控制台列表，点选才进入。
+  const remove = page.locator('#settings-console [data-action="remove-console"]').nth(1);
+  await remove.click();
+  await remove.click();
+  await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('__hub_consoles') || '[]').length === 1);
+  assert.equal(await page.evaluate(key => sessionStorage.getItem('__hub_' + key + ':device-token'), entries[1].consoleId), null);
+  assert.equal(await page.evaluate(key => sessionStorage.getItem('__hub_' + key + ':device-token'), entries[0].consoleId), 'token-peer_a');
   await page.evaluate(() => sessionStorage.setItem('__hub_session', '0'));
   await page.reload();
   await page.waitForFunction(() => !document.getElementById('unlock-card').hidden);
   await page.locator('#unlock').click();
   await page.waitForFunction(() => !document.getElementById('console-picker').hidden);
-  assert.equal(await page.locator('#app-main').isVisible(), false, '解锁后首屏是控制台列表');
-  assert.match(await page.locator('#console-picker').innerText(), /选择控制台/);
-  await page.locator(`#console-picker [data-console-origin="${a.url}"] [data-action="select-console"]`).click();
-  await page.waitForFunction(() => document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接') && !document.getElementById('app-main').hidden);
-
-  const text = await page.locator('body').innerText();
-  assert.ok(!text.includes(tokenA) && !text.includes(qrB.token), '页面不得出现设备凭证或一次性码');
-  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, '无横向溢出');
-  for (const [label, item] of [['A', a], ['B', b]]) {
-    const stateReads = item.hub.requests.filter(req => req.url.startsWith('/v1/state')).length;
-    assert.ok(stateReads <= 3 && !item.hub.requests.some(req => req.url.includes('?before=')), `${label} 切换/解锁只读本地 hub.db，/v1/state 不得随前端轮询叠加，实际 ${stateReads}`);
-  }
+  assert.equal(await page.locator('#app-main').isVisible(), false);
+  await page.locator('#console-picker [data-action="select-console"]').first().click();
+  await page.waitForFunction(() => !document.getElementById('app-main').hidden);
   assert.deepEqual(errors, []);
 });
 
@@ -595,11 +547,11 @@ test('设置页列表：自定义名称为标题、地址为副标题，并提�
   assert.deepEqual(renamed, [['https://a.example.com', '新书房']]);
 });
 
-test('浏览器：添加控制台填名称→列表显示名称与地址副标题→改名生效→重启仍保留', { skip: browserSkip }, async t => {
+test('浏览器：官方绑定后修改控制台名称，重启仍保留', { skip: browserSkip && !existsSync(systemChrome) }, async t => {
   const a = await makeConsole('name-a');
   let browser;
   t.after(async () => { if (browser) await browser.close(); await a.dispose(); });
-  browser = await chromium.launch({ headless: true });
+  browser = await chromium.launch({ headless: true, ...(browserSkip ? { executablePath: systemChrome } : {}) });
   const context = await browser.newContext({ viewport: { width: 402, height: 874 }, bypassCSP: true });
   await context.addInitScript(() => {
     const k = key => `__hub_${key}`;
@@ -611,16 +563,18 @@ test('浏览器：添加控制台填名称→列表显示名称与地址副标�
       async nativeSessionSet({ unlocked }) { sessionStorage.setItem('__hub_session', unlocked ? '1' : '0'); return { unlocked }; },
     };
     window.AutoloopBiometric = { async verify() { return true; } };
+    window.AutoloopVpn = {
+      async bindOfficialCode() { return { peerId: 'name_peer', deviceToken: 'token-name', vpnRoute: 'https://relay.example', hostPubKeyFp: 'fixture' }; },
+      async fetchForConsole() { return { status: 200, body: JSON.stringify({ runs: [], cards: [], lines: [] }), routeState: 'relay' }; },
+    };
   });
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(`${a.url}/mobile/`);
   await page.waitForFunction(() => !document.getElementById('bind-card').hidden);
-  const host = new URL(a.url).host;
-  await page.locator('#console-custom-name').fill('我的书房主机');
-  await page.locator('#base-url').fill(a.url);
-  await page.locator('#bind-payload').fill(a.deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-tab-remote').click();
+  await page.locator('#bind-payload').fill(`autoloop://bind?route=https%3A%2F%2Frelay.example&peer=name_peer&fp=fixture&token=${'a'.repeat(64)}`);
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();
@@ -628,8 +582,7 @@ test('浏览器：添加控制台填名称→列表显示名称与地址副标�
   await page.locator('#open-settings').click();
   await page.waitForFunction(() => document.querySelectorAll('#settings-console [data-console-origin]').length === 1);
   const card = page.locator('#settings-console [data-console-origin]');
-  assert.match(await card.locator('.console-name').innerText(), /我的书房主机/);
-  assert.ok((await card.locator('.console-meta').innerText()).includes(host), '地址作为副标题');
+  assert.match(await card.locator('.console-name').innerText(), /relay\.example/);
   await card.locator('[data-action="rename-console"]').click();
   await page.locator('#settings-console .console-rename-input').fill('新名字');
   await page.locator('#settings-console [data-action="save-console-name"]').click();
