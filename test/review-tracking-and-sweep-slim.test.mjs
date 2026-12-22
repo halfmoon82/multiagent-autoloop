@@ -419,3 +419,136 @@ test('server 设计挑战首棒启动登记后立即恢复「优化编排巡检�
   assert.equal(res.status, 201, JSON.stringify(await res.clone().json().catch(() => ({}))));
   assert.equal(h.state.paused.has(OPT_RULE), false, '设计挑战首棒登记后规则恢复推进');
 });
+
+function makeOptRuleSweeper(t, { root, wake, postCard, readHubState, extraState = {} }) {
+  const pauses = [];
+  const resumes = [];
+  let hubPaused = false;
+  const readState = () => JSON.parse(readFileSync(path.join(root, 'opt-chain-state.json'), 'utf8'));
+  const writeChains = chains => writeFileSync(path.join(root, 'opt-chain-state.json'), JSON.stringify({ ...extraState, chains }));
+  return {
+    pauses, resumes,
+    isPaused: () => hubPaused,
+    writeChains,
+    readState,
+    sweeper: createOptChainSweeper({
+      root,
+      postEvent: async () => ({}), readEvent: async () => ({ runs: [] }),
+      wake: wake || (async () => {}),
+      ...(postCard ? { postCard } : {}),
+      readHubState: readHubState || (async () => ({ pauses: hubPaused ? [{ name: OPT_RULE, until: null }] : [] })),
+      pauseRule: async (name, reason) => { pauses.push({ name, reason }); hubPaused = true; return { ok: true }; },
+      resumeRule: async (name) => { resumes.push(name); hubPaused = false; return { ok: true }; },
+    }),
+  };
+}
+
+const baseRoster = { mode: 'single-platform', note: '单平台核验', stages: { explore: { id: 'p1', name: '平台甲' } } };
+
+test('设计挑战结果唤醒失败时巡检不暂停，下一轮补送成功后才暂停', async t => {
+  const root = makeRoot(t);
+  mkdirSync(path.join(root, 'opt-chains'), { recursive: true });
+  let failWake = true;
+  let wakeAttempts = 0;
+  const rig = makeOptRuleSweeper(t, {
+    root,
+    wake: async () => { wakeAttempts += 1; if (failWake) throw new Error('控制台正在重启'); },
+  });
+  const chain = {
+    id: 'opt-dc-retry', mode: 'design-challenge', status: 'done', reported: false, session: 'sess-design',
+    project: '/p', request: { goal: '优化方案' }, roster: baseRoster, evidence: [{ stage: 'verify', round: 1, summary: '结论摘要' }],
+    evidencePath: path.join(root, 'opt-chains', 'opt-dc-retry-evidence.json'),
+  };
+  rig.writeChains({ [chain.id]: chain });
+  rig.sweeper; // 初次暂停模拟：规则原本在跑
+  await rig.sweeper.sweep();
+  assert.equal(wakeAttempts, 1);
+  assert.equal(rig.pauses.length, 0, '存在未送达终态链时不暂停巡检规则');
+  assert.equal(rig.isPaused(), false);
+  assert.equal(rig.readState().chains[chain.id].reported, false);
+
+  failWake = false;
+  await rig.sweeper.sweep();
+  assert.equal(wakeAttempts, 2, '下一轮巡检补送结果');
+  assert.equal(rig.readState().chains[chain.id].reported, true);
+  assert.equal(rig.pauses.length, 1, '结果送达后才允许休眠巡检规则');
+  assert.equal(rig.isPaused(), true);
+});
+
+test('体检确认卡投递失败时巡检不暂停，下一轮补投成功后才暂停', async t => {
+  const root = makeRoot(t);
+  mkdirSync(path.join(root, 'opt-chains'), { recursive: true });
+  let failCard = true;
+  let cardAttempts = 0;
+  const rig = makeOptRuleSweeper(t, {
+    root,
+    postCard: async () => { cardAttempts += 1; if (failCard) throw new Error('发卡超时'); return { id: 555 }; },
+  });
+  const summary = [
+    'OPT-AUDIT-STATUS: FINDINGS', '```opt-audit-findings',
+    JSON.stringify({ findings: [{ title: '缓存测试结果', benefit: '省时', risk: '低', files: ['src/a.mjs'] }] }),
+    '```',
+  ].join('\n');
+  const chain = {
+    id: 'opt-audit-retry', mode: 'source-audit', backgroundAudit: true, status: 'done', reported: false, session: null,
+    project: '/p', request: { goal: '体检' }, roster: baseRoster, evidence: [{ stage: 'verify', round: 1, summary }],
+    evidencePath: path.join(root, 'opt-chains', 'opt-audit-retry-evidence.json'),
+  };
+  rig.writeChains({ [chain.id]: chain });
+  await rig.sweeper.sweep();
+  assert.equal(cardAttempts, 1);
+  assert.equal(rig.pauses.length, 0, '确认卡未投递成功时不暂停巡检规则');
+  assert.equal(rig.isPaused(), false);
+
+  failCard = false;
+  await rig.sweeper.sweep();
+  assert.equal(cardAttempts, 2);
+  assert.equal(rig.readState().chains[chain.id].reported, true);
+  assert.equal(rig.pauses.length, 1, '确认卡投递成功后才休眠巡检规则');
+  assert.equal(rig.isPaused(), true);
+});
+
+test('存在在途链时不信旧快照跳过 resume，恢复成功后清掉本地暂停/待恢复标记', async t => {
+  const root = makeRoot(t);
+  const staleReadHubState = async () => ({ pauses: [] }); // 旧快照尚未反映已暂停
+  const rig = makeOptRuleSweeper(t, { root, readHubState: staleReadHubState, extraState: { sweepRulePaused: true, sweepResumePending: true } });
+  rig.writeChains({
+    'opt-live-stale': { id: 'opt-live-stale', mode: 'design-challenge', status: 'active', reported: true, project: '/p' },
+  });
+  await rig.sweeper.sweep();
+  assert.equal(rig.resumes.length, 1, '即使快照显示未暂停也直接调用幂等 resume');
+  const state = rig.readState();
+  assert.equal(state.sweepRulePaused, false);
+  assert.equal(state.sweepResumePending, undefined, '恢复成功不误写 sweepResumePending=true');
+});
+
+test('定向查回拿到不带事件的本地 run 时保留快照 events，不误判无在途审阅而释放旧占位', async t => {
+  const h = await makeHub(t);
+  const rules = prRules('/p');
+  const root = makeRoot(t, { rules, hubUrl: h.hub.url });
+  const oldHead = 'a'.repeat(40);
+  recordRegisteredPr(root, { repo: 'o/r', pr: 401, branch: 'feat/inflight', session: 'sess-inflight', project: '/p', round: 1, headSha: oldHead, hubEventId: 6699 });
+  const key = Object.keys(readTracking(root).prs)[0];
+  const saved = readTracking(root);
+  saved.prs[key].releaseLegacyClaim = true;
+  writeFileSync(path.join(root, SWEEP_STATE_FILE), JSON.stringify(saved));
+
+  h.state.events.set(6699, { id: 6699, body: { id: 'ev-inflight' }, runIds: [] });
+  const claimed = addReviewRun(h, { id: 73001, eventId: 6699, summary: '', pr: 401, branch: 'feat/inflight', headSha: oldHead, state: 'claimed' });
+  const localWithoutEvents = { ...claimed, events: undefined };
+  let released = 0;
+  const sweeper = createPrReviewSweeper({
+    root, now: () => T0 + 5 * 60_000, log: () => {}, ...routingFor(rules),
+    readAudit: async () => [],
+    lookupPr: async () => ({ number: 401, state: 'OPEN', headSha: 'b'.repeat(40) }),
+    lookupPrState: async () => ({ number: 401, state: 'OPEN' }),
+    postEvent: async () => ({ event: 1 }),
+    readRuns: async () => [claimed],
+    findRun: async id => (id === 73001 ? localWithoutEvents : null),
+    releaseClaim: async () => { released += 1; return { ok: true }; },
+    inspectClaim: async () => ({ active: { holder: 'hub-pr-review-401' }, live: [{ holder: 'hub-pr-review-401' }] }),
+    wake: async () => {},
+  });
+  await sweeper.sweep();
+  assert.equal(released, 0, '快照里的 events 被保留并识别为在途审阅，不释放旧式占位');
+});

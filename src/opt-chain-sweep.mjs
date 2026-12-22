@@ -979,28 +979,29 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
     if (cfg) return pauseHubRule(cfg, OPT_SWEEP_RULE_NAME, reason);
     throw new Error('缺少暂停规则通道');
   };
-  async function ensureSweepRuleResumed({ force = false } = {}) {
+  async function ensureSweepRuleResumed() {
     const cfg = getHubCfg();
     if (!readHubState && !resumeRule && (!cfg || !sweepRuleKnownLocally(cfg))) return false;
-    if (readHubState) {
-      const hubState = await fetchSweepHubState();
-      if (hubState && !sweepRulePausedInState(hubState)) return true;
-    }
+    // Hub 恢复操作幂等，不凭约 30 秒才刷新的快照判断是否已暂停（快照滞后会让新链卡在暂停态）。
     try {
       await callSweepResume('启动设计挑战或源码体检，自动恢复优化编排巡检');
       return true;
     } catch { return false; }
   }
+  // 在途链或未成功回传的终态链都需要巡检继续跑（下一轮重试投递），缺一条都不能休眠。
+  const hasUnfinishedOrUnreported = state => Object.values(state.chains).some(chain => chain?.status === 'active' || !chain?.reported);
   async function alignSweepRuleAfterSweep() {
     const current = readState(root);
-    const hasActive = Object.values(current.chains).some(chain => chain?.status === 'active');
-    if (hasActive) {
-      const pendingBefore = Boolean(current.sweepResumePending);
-      const resumed = await ensureSweepRuleResumed({ force: pendingBefore });
-      if ((pendingBefore && resumed) || (!pendingBefore && !resumed) || (resumed && current.sweepRulePaused)) {
-        if (pendingBefore && resumed) delete current.sweepResumePending;
-        else current.sweepResumePending = true;
-        if (resumed) current.sweepRulePaused = false;
+    if (hasUnfinishedOrUnreported(current)) {
+      const resumed = await ensureSweepRuleResumed();
+      if (resumed) {
+        if (current.sweepResumePending || current.sweepRulePaused) {
+          delete current.sweepResumePending;
+          current.sweepRulePaused = false;
+          save(current);
+        }
+      } else if (!current.sweepResumePending) {
+        current.sweepResumePending = true;
         save(current);
       }
       return;
@@ -1010,11 +1011,12 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
     if (alreadyPaused) return;
     if (!pauseRule && !getHubCfg()) return;
     if (!pauseRule && !sweepRuleKnownLocally(getHubCfg())) return;
-    // 暂停前重查一次在途状态表，防网络往返/收尾期间新登记了编排链
-    if (Object.values(readState(root).chains).some(chain => chain?.status === 'active')) return;
+    // 暂停前重查一次状态表，防网络往返/收尾期间新登记了编排链或新增未回传终态链
+    if (hasUnfinishedOrUnreported(readState(root))) return;
     try {
       await callSweepPause('无在途设计挑战或源码体检，自动休眠优化编排巡检');
       current.sweepRulePaused = true;
+      delete current.sweepResumePending;
       save(current);
     } catch { /* 下轮巡检重试，不阻塞链结论 */ }
   }

@@ -1599,8 +1599,13 @@ export function createPrReviewSweeper({
             if (!rid) continue;
             const ruleName = entry?.rule || route.reviewRule;
             if (entry?.rule && !matchesPrRule(ruleName, route.reviewRule) && !matchesPrRule(ruleName, route.reworkRule)) continue;
+            const cachedRun = runById.get(String(rid));
             const full = await findRunById(rid);
-            const run = full || runById.get(String(rid)) || {
+            // 本地 run 库单条记录可能不带 events：保留快照/事件里已有的 events，避免把在途审阅误判为无事件归属。
+            const mergedEvents = Array.isArray(full?.events) && full.events.length
+              ? full.events
+              : (Array.isArray(cachedRun?.events) ? cachedRun.events : full?.events);
+            const run = full ? { ...full, ...(mergedEvents !== undefined ? { events: mergedEvents } : {}) } : cachedRun || {
               id: rid, rule: ruleName, state: entry?.state || 'unknown', summary: entry?.summary || '',
               error: entry?.error || '', finishedAt: entry?.finishedAt || null, createdAt: entry?.createdAt || null,
               events: Array.isArray(entry?.events) ? entry.events : [],
