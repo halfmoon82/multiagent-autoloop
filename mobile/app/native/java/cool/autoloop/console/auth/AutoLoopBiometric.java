@@ -1,6 +1,7 @@
 package cool.autoloop.console.auth;
 
 import android.app.Activity;
+import android.app.KeyguardManager;
 import android.content.Context;
 
 import androidx.biometric.BiometricManager;
@@ -18,7 +19,7 @@ import java.util.concurrent.Executor;
 /**
  * 系统生物识别插件。用 androidx.biometric，BIOMETRIC_WEAK | DEVICE_CREDENTIAL 兜底：
  * 旧鸿蒙没有生物硬件但有设备密码（PIN/图案/密码）时仍可解锁，不依赖谷歌服务。
- * 成功 resolve ok=true；取消/失败 reject，H5 createBiometricGate 捕获后按 false 处理，绝不静默放行。
+ * 系统确认无生物识别和设备密码时允许进入；取消、失败或系统状态不明时拒绝。
  */
 @CapacitorPlugin(name = "AutoloopBiometric")
 public class AutoLoopBiometric extends Plugin {
@@ -39,6 +40,24 @@ public class AutoLoopBiometric extends Plugin {
     AutoLoopBridge.inject(this, AutoLoopBridge.BIOMETRIC_SHIM);
   }
 
+  private boolean isUnprotected(Context context) {
+    if (context == null) return false;
+    try {
+      KeyguardManager keyguard = (KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
+      if (keyguard == null || keyguard.isDeviceSecure()) return false;
+      int biometric = BiometricManager.from(context).canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK);
+      return biometric == BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE ||
+          biometric == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED;
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
+  @PluginMethod
+  public void nativeIsUnprotected(PluginCall call) {
+    call.resolve(new JSObject().put("ok", isUnprotected(getContext())));
+  }
+
   @PluginMethod
   public void nativeVerify(PluginCall call) {
     Context context = getContext();
@@ -56,6 +75,10 @@ public class AutoLoopBiometric extends Plugin {
       }
     }
     if (authenticators == -1) {
+      if (isUnprotected(context)) {
+        call.resolve(new JSObject().put("ok", true));
+        return;
+      }
       call.reject(ERR_UNAVAILABLE, "当前设备没有可用的系统生物识别或设备密码");
       return;
     }
