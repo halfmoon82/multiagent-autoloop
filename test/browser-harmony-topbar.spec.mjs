@@ -1,0 +1,119 @@
+// 华为 Pura X Max 鸿蒙壳：顶栏、折叠态导航（外屏 5 栏 / 内屏 54px 7 栏）与常规桌面页零回归
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export async function runHarmonyTopbarSpec({ page, url, assertNoOverflow, pageErrors }) {
+  // ① 外屏与 <600vp 分屏窄窗（?shell=harmony @ 1264×1848 与 440×640）
+  await page.setViewportSize({ width: 1264, height: 1848 });
+  await page.goto(`${url}/?shell=harmony`);
+  await page.getByRole('heading', { name: '今天的自动化' }).waitFor();
+
+  for (const vp of [{ width: 1264, height: 1848, label: 'outer-1264x1848' }, { width: 440, height: 640, label: 'split-440x640' }]) {
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    await page.waitForFunction(() => document.documentElement.getAttribute('data-fold-mode') === 'outer');
+    const outerMeta = await page.evaluate(() => {
+      const html = document.documentElement;
+      const isVisible = el => {
+        if (!el || el.hidden) return false;
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const navButtons = [...document.querySelectorAll('.navigation [data-view]')].filter(isVisible);
+      const visibleMics = [...document.querySelectorAll('.voice-mic')].filter(isVisible);
+      const navRect = document.querySelector('.navigation')?.getBoundingClientRect();
+      return {
+        shell: html.dataset.shell,
+        foldMode: html.dataset.foldMode,
+        visibleViews: navButtons.map(btn => btn.dataset.view),
+        visibleLabels: navButtons.map(btn => btn.textContent.replace(/\s+/g, ' ').trim()),
+        visibleMicCount: visibleMics.length,
+        navBottomAnchored: Boolean(navRect && Math.abs(navRect.bottom - window.innerHeight) <= 2),
+      };
+    });
+    assert.equal(outerMeta.shell, 'harmony', `${vp.label}: data-shell 应为 harmony`);
+    assert.equal(outerMeta.foldMode, 'outer', `${vp.label}: data-fold-mode 应为 outer`);
+    assert.deepEqual(outerMeta.visibleViews, ['overview', 'sessions', 'dag', 'cards', 'admin'], `${vp.label}: 外屏底栏应固定精简为 5 栏`);
+    assert.equal(outerMeta.visibleLabels.some(t => t.includes('产物')), false, `${vp.label}: 不得存在独立产物主导航 Tab`);
+    assert.equal(outerMeta.visibleMicCount, 0, `${vp.label}: 鸿蒙端全界面必须零可见 .voice-mic`);
+    assert.equal(outerMeta.navBottomAnchored, true, `${vp.label}: 外屏 5 栏导航应固定于底部`);
+    await assertNoOverflow(vp.label);
+  }
+
+  // ② 内屏 54px 竖向 7 工作区图标轨（2584×1828 与 1828×2584）
+  for (const vp of [{ width: 2584, height: 1828, label: 'inner-topbar-2584x1828' }, { width: 1828, height: 2584, label: 'inner-topbar-1828x2584' }]) {
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    await page.waitForFunction(() => document.documentElement.getAttribute('data-fold-mode') === 'inner');
+    const innerNav = await page.evaluate(() => {
+      const isVisible = el => {
+        if (!el || el.hidden) return false;
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const nav = document.querySelector('.navigation');
+      const navRect = nav?.getBoundingClientRect();
+      const navItems = [...document.querySelectorAll('.navigation [data-view]')].filter(isVisible);
+      return {
+        foldMode: document.documentElement.dataset.foldMode,
+        navWidth: Math.round(navRect?.width || 0),
+        navLeft: Math.round(navRect?.left ?? -1),
+        visibleViews: navItems.map(b => b.dataset.view),
+      };
+    });
+    assert.equal(innerNav.foldMode, 'inner', `${vp.label}: data-fold-mode 应为 inner`);
+    assert.equal(innerNav.navWidth, 54, `${vp.label}: 内屏左侧竖向图标轨定宽应为 54px`);
+    assert.equal(innerNav.navLeft, 0, `${vp.label}: 内屏竖向图标轨应贴左展示`);
+    assert.equal(innerNav.visibleViews.length, 7, `${vp.label}: 内屏竖轨应完整承载 7 大工作区`);
+    for (const expected of ['overview', 'sessions', 'dag', 'runs', 'rules', 'cards', 'admin']) {
+      assert.equal(innerNav.visibleViews.includes(expected), true, `${vp.label}: 内屏竖轨缺少工作区 ${expected}`);
+    }
+    await assertNoOverflow(vp.label);
+  }
+
+  // ③ 无 ?shell=harmony 的默认桌面页面 100% 零回归（1440×900）
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(url);
+  await page.getByRole('heading', { name: '今天的自动化' }).waitFor();
+  await page.evaluate(() => {
+    document.querySelector('.navigation .nav-item[data-view="sessions"]')?.click();
+  });
+  await page.waitForFunction(() => Boolean(document.querySelector('#session-workspace textarea[name="message"]')));
+  const baselineDesktop = await page.evaluate(() => {
+    const isVisible = el => Boolean(el && !el.hidden && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 0);
+    return {
+      shell: document.documentElement.dataset.shell || '',
+      foldMode: document.documentElement.dataset.foldMode || '',
+      navTexts: [...document.querySelectorAll('.navigation .nav-item')].map(n => n.innerText.replace(/\s+\d+$/, '').replace(/\s+/g, ' ').trim()),
+      dagNavHidden: document.querySelector('.navigation [data-view="dag"]')?.hidden !== false,
+      visibleMicCount: [...document.querySelectorAll('#session-workspace button.voice-mic')].filter(isVisible).length,
+    };
+  });
+  assert.equal(baselineDesktop.shell, '', '常规桌面页不得带 data-shell');
+  assert.equal(baselineDesktop.foldMode, '', '常规桌面页不得带 data-fold-mode');
+  assert.deepEqual(baselineDesktop.navTexts, ['总览', '调度规则', '会话管理', '执行轮次', '待我处理', '管理后台'], '常规桌面页必须保持 6 项基线导航零变化');
+  assert.equal(baselineDesktop.dagNavHidden, true, '常规桌面页不得显示鸿蒙专属 DAG 顶级导航项');
+  assert.ok(baselineDesktop.visibleMicCount >= 1, '常规桌面页会话输入栏必须原样保留可见 .voice-mic');
+  await page.evaluate(() => {
+    const input = document.querySelector('#session-workspace textarea[name="message"]');
+    input.focus(); input.value = 'desktop Enter focus regression';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelector('#session-workspace')?.textContent.includes('收到：desktop Enter focus regression'));
+  assert.equal(await page.evaluate(async () => {
+    await (await import('/app.mjs')).refreshSessions({ force: true });
+    return document.activeElement === document.querySelector('#session-workspace textarea[name="message"]');
+  }), true, 'desktop Enter send retains focus through polling');
+  await page.keyboard.type('continued typing');
+  assert.equal(await page.locator('#session-workspace textarea[name="message"]').inputValue(), 'continued typing', 'desktop users can continue typing without clicking again');
+  assert.deepEqual(pageErrors, [], `浏览器运行期不得抛出未捕获异常：${pageErrors.join('; ')}`);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const { withHarmonyPuraEnv } = await import('./browser-harmony-pura.spec.mjs');
+  await withHarmonyPuraEnv(runHarmonyTopbarSpec);
+}

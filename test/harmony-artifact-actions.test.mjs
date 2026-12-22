@@ -229,9 +229,9 @@ test('大文件下载（#1275）：按 Range 分块取回，避免整包单次�
 });
 
 test('键盘遮挡（#1272）：鸿蒙外屏文本框聚焦时收起 fixed 底部导航', () => {
-  const app = readRepoText('public/app.mjs');
-  const css = readRepoText('public/styles.css');
-  assert.match(app, /addEventListener\('focusin'[\s\S]*?setAttribute\('data-keyboard-open', '1'\)/);
-  assert.match(app, /addEventListener\('focusout'[\s\S]*?removeAttribute\('data-keyboard-open'\)/);
+  const topbar = readRepoText('public/harmony-topbar.mjs');
+  const css = readRepoText('public/harmony-topbar.css');
+  assert.match(topbar, /addEventListener\('focusin'[\s\S]*?setAttribute\('data-keyboard-open', '1'\)/);
+  assert.match(topbar, /addEventListener\('focusout'[\s\S]*?removeAttribute\('data-keyboard-open'\)/);
   assert.match(css, /html\[data-shell="harmony"\]\[data-fold-mode="outer"\]\[data-keyboard-open\] \.navigation\{display:none\}/);
 });
