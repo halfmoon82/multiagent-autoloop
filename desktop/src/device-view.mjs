@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isSvgPreviewBlocked, resolveInlineDownload } from '../../src/archive-artifacts.mjs';
 
 export const DEVICE_VIEW = 'nomoto://console/';
 const desktopRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -57,25 +58,6 @@ export function desktopDevicePath(method, pathname) {
 }
 
 const csp = "default-src 'self' nomoto://console; connect-src 'self' nomoto://console; img-src 'self' nomoto://console data: blob:; style-src 'self' nomoto://console 'unsafe-inline'; frame-src 'self' nomoto://console; object-src 'none'; base-uri 'none'; form-action 'none'";
-
-// 与服务端共用同一份「预览类型 / 回退」判定（src/archive-artifacts.mjs）。
-// shortcut: 若在未更新 DMG 打包模块列表（build-dmg.mjs）前运行，缺共享模块时按安全闭环回退为 attachment 下载（不崩溃、不放行内联），更新 stageDesktopSharedModules 后即全量一致。
-let sharedPreview = null;
-try {
-  sharedPreview = await import('../../src/archive-artifacts.mjs');
-} catch (error) {
-  if (error?.code !== 'ERR_MODULE_NOT_FOUND') throw error;
-}
-function resolveSharedInlineDownload(filePath, { inline = false } = {}) {
-  if (sharedPreview?.resolveInlineDownload) {
-    return sharedPreview.resolveInlineDownload(filePath, { inline });
-  }
-  return { inline: false, kind: 'other', contentType: 'application/octet-stream', disposition: 'attachment', allowSameOriginFrame: false, cspOverride: null };
-}
-function isSharedSvgPreviewBlocked(filePath) {
-  if (sharedPreview?.isSvgPreviewBlocked) return sharedPreview.isSvgPreviewBlocked(filePath);
-  return path.extname(String(filePath || '')).toLowerCase() === '.svg';
-}
 
 const MAX_JSON_BYTES = 32 * 1024 * 1024;
 
@@ -157,7 +139,7 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
         const headers = { 'x-device-token': token, 'x-console-request': '1', 'content-type': 'application/json' };
         try {
           const requested = url.searchParams.get('path');
-          if (isSharedSvgPreviewBlocked(requested)) return fail(400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
+          if (isSvgPreviewBlocked(requested)) return fail(400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
           const ticketPath = `${deviceApi}/sessions/${preview[1]}/preview-ticket?path=${encodeURIComponent(requested || '')}`;
           const issued = await sendToConsole(ticketPath, {
             method: 'POST', headers, redirect: 'error', signal, body: JSON.stringify({ path: requested }),
@@ -244,7 +226,7 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
         const binary = download && (response.ok || response.status === 416);
         const inlineRequested = binary && response.status !== 416 && url.searchParams.get('inline') === '1';
         const preview = binary
-          ? resolveSharedInlineDownload(url.searchParams.get('path') || '', { inline: inlineRequested })
+          ? resolveInlineDownload(url.searchParams.get('path') || '', { inline: inlineRequested })
           : null;
         if (!binary && !/^application\/json(?:;|$)/i.test(type)) {
           await response.body?.cancel();
