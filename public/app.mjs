@@ -1167,6 +1167,19 @@ function syncHarmonyShell() {
 }
 syncHarmonyShell();
 window.addEventListener('resize', () => syncHarmonyShell());
+// 鸿蒙外屏：底部导航是 fixed。键盘压矮视口后它会盖住输入框，所以文本框聚焦时收起它，失焦后恢复。
+const isHarmonyTextField = el => !!el && el.matches?.('textarea, input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]), [contenteditable=""], [contenteditable="true"]');
+document.addEventListener('focusin', event => {
+  if (!isHarmonyShell() || !isHarmonyTextField(event.target)) return;
+  document.documentElement.setAttribute('data-keyboard-open', '1');
+  // 键盘动画结束后视口才稳定，再把输入框滚进可视区。
+  setTimeout(() => { if (document.activeElement === event.target) event.target.scrollIntoView?.({ block: 'center' }); }, 300);
+});
+document.addEventListener('focusout', () => {
+  setTimeout(() => {
+    if (!isHarmonyTextField(document.activeElement)) document.documentElement.removeAttribute('data-keyboard-open');
+  }, 50);
+});
 new MutationObserver(() => syncHarmonyShell()).observe(document.documentElement, { attributes: true, attributeFilter: ['data-shell'] });
 document.querySelectorAll('.navigation [data-view]').forEach(item => item.addEventListener('click', () => showView(item.dataset.view)));
 dag = initDag({ api: dagApi, notify: showNotice, showView, getProjects: () => state.projects,
