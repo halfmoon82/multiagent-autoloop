@@ -6,7 +6,7 @@ import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { createConsoleServer } from '../src/server.mjs';
 import { loadConsoleConfig } from '../src/config.mjs';
-import { discoverGitProjects } from '../src/projects.mjs';
+import { discoverGitProjects, readRegisteredProjects } from '../src/projects.mjs';
 import { createProject, retryProjectRemote, previewProject, ProjectCreateError, DEFAULT_PROJECTS_ROOT, isProjectName } from '../src/project-create.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
@@ -315,7 +315,7 @@ test('POST /api/projects：同名 409；远端失败 502 带结构化字段并�
     const retried = await api(url, 'POST', '/api/projects', { name: 'later-remote', retryRemote: true });
     assert.equal(retried.status, 200);
     assert.equal(retried.body.remote.url, 'https://github.com/tester/later-remote');
-    assert.ok(discoverGitProjects({ roots: [projectsRoot] }).some(item => item.name === 'later-remote'));
+    assert.ok(readRegisteredProjects({ root: data }).some(item => item.name === 'later-remote'), '远端重试后保留已登记项目');
   } finally { await close(server); await close(hub.server); }
 });
 
