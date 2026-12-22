@@ -236,6 +236,7 @@ const browserSkip = (() => {
     return existsSync(chromium.executablePath()) ? false : 'npm test 阶段未安装 Playwright Chromium，跳过浏览器回归';
   } catch { return '无法探测 Playwright Chromium，跳过浏览器回归'; }
 })();
+const systemChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
 // 一个刚关闭的本机端口：连接被拒，模拟「地址不可达」。
 async function closedLocalOrigin() {
@@ -288,6 +289,43 @@ test('冷启动实时回退：错开的网页与移动端状态读取共用一�
     assert.equal((await response.json()).seq, 12);
   }
   assert.equal(hub.requests.length, 2, '全量读取与限时直读各一次，不因两个入口计时错开重复打中台');
+});
+
+test('浏览器：已绑定设备仅在原生确认无系统锁时自动解锁', { skip: browserSkip && !existsSync(systemChrome) }, async t => {
+  const server = await makeConsole('no-lock');
+  const binding = server.deviceAuth.createBinding();
+  const { deviceToken } = server.deviceAuth.bindDevice({ token: binding.token, name: 'test', platform: 'Android' });
+  const browser = await chromium.launch({ headless: true, ...(browserSkip ? { executablePath: systemChrome } : {}) });
+  t.after(async () => { await browser.close(); await server.dispose(); });
+  for (const mode of ['unprotected', 'protected', 'error']) {
+    const context = await browser.newContext({ bypassCSP: true });
+    await context.addInitScript(({ token, mode }) => {
+      window.AutoloopSecureStorage = { get: async () => token, set: async () => {}, remove: async () => {} };
+      window.AutoloopBiometric = {
+        isUnprotected: async () => { if (mode === 'error') throw new Error('probe failed'); return mode === 'unprotected'; },
+        verify: async () => true,
+      };
+    }, { token: deviceToken, mode });
+    const page = await context.newPage();
+    await page.goto(`${server.url}/mobile/`);
+    if (mode === 'unprotected') await page.waitForFunction(() => !document.getElementById('app-main').hidden);
+    else await page.waitForFunction(() => !document.getElementById('unlock-card').hidden);
+    assert.equal(await page.evaluate(() => document.getElementById('app-main').hidden), mode !== 'unprotected');
+    await context.close();
+  }
+  const context = await browser.newContext({ bypassCSP: true });
+  await context.addInitScript(() => {
+    let token = null;
+    window.AutoloopSecureStorage = { get: async () => token, set: async value => { token = value; }, remove: async () => { token = null; } };
+    window.AutoloopBiometric = { isUnprotected: async () => true, verify: async () => true };
+  });
+  const page = await context.newPage();
+  await page.goto(`${server.url}/mobile/`);
+  await page.locator('#base-url').fill(server.url);
+  await page.locator('#bind-payload').fill(server.deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-submit').click();
+  await page.waitForFunction(() => !document.getElementById('app-main').hidden);
+  await context.close();
 });
 
 test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离、设置页移除、不可达地址不入列表', { skip: browserSkip }, async t => {

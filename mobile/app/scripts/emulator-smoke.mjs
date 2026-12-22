@@ -214,7 +214,7 @@ function main() {
       adb(serialA, ['shell', 'locksettings', 'set-pin', pin]);
       adb(serialA, ['shell', 'am', 'force-stop', PACKAGE]);
       launch(serialA);
-      tap(serialA, waitFor(serialA, '使用生物识别解锁'));
+      tap(serialA, waitFor(serialA, '使用系统验证解锁'));
       pause(2);
       adb(serialA, ['emu', 'finger', 'touch', '1']);
       waitFor(serialA, '总览', 15000);

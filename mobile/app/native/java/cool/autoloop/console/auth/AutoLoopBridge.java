@@ -54,6 +54,10 @@ public final class AutoLoopBridge {
 
   static final String BIOMETRIC_SHIM =
       "window.AutoloopBiometric={"
+          + "isUnprotected:function(){"
+          + "var p=window.Capacitor&&window.Capacitor.Plugins&&window.Capacitor.Plugins.AutoloopBiometric;"
+          + "if(!p)return Promise.resolve(false);"
+          + "return p.nativeIsUnprotected().then(function(r){return !!(r&&r.ok);}).catch(function(){return false;});},"
           + "verify:function(){"
           + "var p=window.Capacitor&&window.Capacitor.Plugins&&window.Capacitor.Plugins.AutoloopBiometric;"
           + "if(!p)return Promise.resolve(false);"
