@@ -1,1 +1,348 @@
-/* 网页产物预览样式入口（供全屏预览节点扩展） */
+/* 网页 / Mac / 鸿蒙壳全屏产物预览样式（预览打开即全屏，顶栏 ‹ 返回 / 文件名 / 下载 / 分享） */
+
+.artifact-dialog,
+.artifact-dialog.artifact-dialog-fullscreen {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  max-width: 100vw;
+  height: 100dvh;
+  max-height: 100dvh;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--bg, #f7f8f7);
+  color: var(--ink, #14221d);
+  box-shadow: none;
+  overflow: hidden;
+}
+
+.artifact-dialog::backdrop {
+  background: rgba(12, 22, 18, 0.72);
+}
+
+.artifact-viewer {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  max-height: 100dvh;
+}
+
+.artifact-viewer-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 52px;
+  padding: 8px 14px;
+  background: #fff;
+  border-bottom: 1px solid var(--line, #d9e2dc);
+  flex-shrink: 0;
+}
+
+.artifact-viewer-top #artifact-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+}
+
+.artifact-preview-back,
+.artifact-preview-share {
+  white-space: nowrap;
+}
+
+/* 鸿蒙壳顶栏只保留 ‹ 返回 / 文件名 / 下载 / 分享四项 */
+html[data-shell="harmony"] .artifact-viewer-top button[data-action="artifact-close"] {
+  display: none;
+}
+
+.artifact-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: auto;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+/* HTML / PDF 全屏展开 */
+.artifact-dialog[data-preview-kind="html"] .artifact-body,
+.artifact-dialog[data-preview-kind="pdf"] .artifact-body {
+  overflow: hidden;
+  background: #fff;
+}
+
+.artifact-frame {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  background: #fff;
+}
+
+/* 视频全屏影院区 */
+.artifact-dialog[data-preview-kind="video"] .artifact-body {
+  background: #0b110f;
+  overflow: hidden;
+}
+
+.artifact-media-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 12px;
+}
+
+.artifact-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-height: calc(100dvh - 120px);
+  object-fit: contain;
+  border-radius: 0;
+  background: #000;
+}
+
+.artifact-media-controls {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.artifact-rate-btn {
+  padding: 4px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  color: #f3f7f5;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.artifact-rate-btn.active {
+  background: var(--accent, #0f3d2e);
+  border-color: var(--accent, #0f3d2e);
+  color: #fff;
+}
+
+/* 音频卡片播放器 */
+.artifact-dialog[data-preview-kind="audio"] .artifact-body {
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: var(--bg, #f4f7f5);
+}
+
+.artifact-audio-card {
+  width: min(560px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 22px;
+  border: 1px solid var(--line, #d9e2dc);
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 10px 30px rgba(15, 28, 23, 0.08);
+}
+
+.artifact-audio-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.artifact-audio-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  height: 44px;
+  padding: 0 10px;
+  border-radius: 12px;
+  background: #e6f2ec;
+  color: var(--accent, #0f3d2e);
+  font-weight: 700;
+  font-size: 13px;
+}
+
+.artifact-audio-title-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.artifact-audio-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+}
+
+.artifact-audio-meta {
+  color: var(--muted, #5c6e67);
+  font-size: 12px;
+}
+
+.artifact-audio {
+  width: 100%;
+}
+
+.artifact-audio-card .artifact-rate-btn {
+  border-color: var(--line, #d9e2dc);
+  background: #f4f7f5;
+  color: var(--ink, #14221d);
+}
+
+.artifact-audio-card .artifact-rate-btn.active {
+  background: var(--accent, #0f3d2e);
+  border-color: var(--accent, #0f3d2e);
+  color: #fff;
+}
+
+/* 图片全屏缩放 */
+.artifact-dialog[data-preview-kind="image"] .artifact-body {
+  background: #101714;
+  overflow: hidden;
+}
+
+.artifact-image-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.artifact-zoom-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: rgba(16, 23, 20, 0.88);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  flex-shrink: 0;
+}
+
+.artifact-zoom-btn {
+  min-width: 38px;
+  padding: 4px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #f3f7f5;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.artifact-image-canvas {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.artifact-image {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  height: auto;
+  margin: auto;
+  border-radius: 4px;
+  transform-origin: center center;
+  transition: transform 0.12s ease;
+}
+
+/* Markdown 与纯文本全屏文档 */
+.artifact-doc-wrap,
+.artifact-text-preview {
+  width: min(960px, 100%);
+  margin: 0 auto;
+  padding: 20px 24px;
+}
+
+.artifact-text-preview {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+}
+
+/* 不可预览类型（含可执行文件）居中卡片 */
+.artifact-dialog[data-preview-kind="other"] .artifact-body {
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.artifact-other-card {
+  width: min(460px, 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  padding: 28px 24px;
+  border: 1px solid var(--line, #d9e2dc);
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 10px 30px rgba(15, 28, 23, 0.08);
+}
+
+.artifact-other-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 68px;
+  height: 68px;
+  padding: 0 14px;
+  border-radius: 16px;
+  background: #eef4f1;
+  color: var(--accent, #0f3d2e);
+  font-weight: 700;
+  font-size: 16px;
+}
+
+.artifact-other-name {
+  margin: 0;
+  font-size: 16px;
+  overflow-wrap: anywhere;
+}
+
+.artifact-other-meta {
+  margin: 0;
+  color: var(--muted, #5c6e67);
+  font-size: 13px;
+}
+
+.artifact-other-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.artifact-preview-feedback {
+  margin: 0;
+  font-size: 12px;
+  color: var(--accent, #0f3d2e);
+}
