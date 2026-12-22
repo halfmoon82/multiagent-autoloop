@@ -134,6 +134,15 @@ const FILES = new Map([
   ['/session-plugins.mjs', ['session-plugins.mjs', 'text/javascript; charset=utf-8']],
   ['/update-check.mjs', ['update-check.mjs', 'text/javascript; charset=utf-8']],
   ['/notify-banner.mjs', ['notify-banner.mjs', 'text/javascript; charset=utf-8']],
+  ['/harmony-topbar.mjs', ['harmony-topbar.mjs', 'text/javascript; charset=utf-8']],
+  ['/harmony-dag.mjs', ['harmony-dag.mjs', 'text/javascript; charset=utf-8']],
+  ['/harmony-session.mjs', ['harmony-session.mjs', 'text/javascript; charset=utf-8']],
+  ['/artifact-preview.mjs', ['artifact-preview.mjs', 'text/javascript; charset=utf-8']],
+  ['/connection-state.mjs', ['connection-state.mjs', 'text/javascript; charset=utf-8']],
+  ['/harmony-topbar.css', ['harmony-topbar.css', 'text/css; charset=utf-8']],
+  ['/harmony-dag.css', ['harmony-dag.css', 'text/css; charset=utf-8']],
+  ['/harmony-session.css', ['harmony-session.css', 'text/css; charset=utf-8']],
+  ['/artifact-preview.css', ['artifact-preview.css', 'text/css; charset=utf-8']],
 ]);
 // 移动端壳资源（独立前端，不与 public/ 网页控制台混用）：固定白名单，不读取任意路径。
 const MOBILE = path.join(MODULE_DIR, '..', 'mobile', 'app', 'www');
