@@ -10,7 +10,7 @@
     "test": "node scripts/run-tests.mjs",
     "release": "node scripts/release.mjs",
     "start": "node scripts/start.mjs",
-    "test:browser": "node test/browser.spec.mjs && node test/browser-dag.spec.mjs && node test/browser-archive.spec.mjs && node test/browser-design-verify.spec.mjs && node test/browser-admin.spec.mjs && node test/browser-update-agents.spec.mjs && node test/browser-restart.spec.mjs && node test/browser-cost-view.spec.mjs && node test/browser-session-plugins.spec.mjs && node test/browser-challenge-audit.spec.mjs && node test/browser-reply-copy.spec.mjs && node test/browser-approved-projects.spec.mjs && node test/browser-harmony-pura.spec.mjs && node test/browser-session-switch.spec.mjs"
+    "test:browser": "node test/browser.spec.mjs && node test/browser-dag.spec.mjs && node test/browser-archive.spec.mjs && node test/browser-design-verify.spec.mjs && node test/browser-admin.spec.mjs && node test/browser-update-agents.spec.mjs && node test/browser-restart.spec.mjs && node test/browser-cost-view.spec.mjs && node test/browser-session-plugins.spec.mjs && node test/browser-challenge-audit.spec.mjs && node test/browser-reply-copy.spec.mjs && node test/browser-approved-projects.spec.mjs && node test/browser-harmony-pura.spec.mjs && node test/browser-session-switch.spec.mjs && node test/browser-mission-drawer.spec.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.0"
