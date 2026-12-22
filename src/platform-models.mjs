@@ -202,7 +202,7 @@ function loadSettings(config) {
 // 成本由低到高的偏好清单：只在平台可选模型里挑；挑不到用平台默认模型。只用于「恢复建议值」与首次预填。
 const PREFERENCE = [
   ['deepseek-v4.1-flash', 'hy3', 'haiku', 'glm-5.3-flash', 'qwen3.8-flash'],
-  ['hy4std', 'kimi-for-coding', 'claude-sonnet-5-5', 'sonnet', 'glm-5.3'],
+  ['hy4std', 'k3.2-flash', 'claude-sonnet-5-5', 'sonnet', 'glm-5.3'],
   ['deepseek-v4-pro', 'k3.1-pro', 'opus', 'kimi-k3.1-pro'],
 ];
 export function suggestedSettings(platforms, roles = {}) {

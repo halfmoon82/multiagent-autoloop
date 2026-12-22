@@ -39,6 +39,7 @@ const OPERATIONS: RouteOperationRule[] = [
   op('GET', /^\/admin\/(service-restart)$/, '/$1'),
   op('PUT', /^\/admin\/(platform-models)$/, '/admin/$1'),
   op('POST', /^\/admin\/platform-models\/probe$/, '/admin/platform-models/probe'),
+  op('GET', /^\/admin\/platform-models\/probe$/, '/admin/platform-models/probe'),
   op('POST', /^\/admin\/(service-restart)$/, '/$1'),
   op('POST', /^\/(dag-runs|projects|source-audits|session-classify)$/, '/$1'),
   op('GET', /^\/projects\/candidates$/, '/projects/candidates'),

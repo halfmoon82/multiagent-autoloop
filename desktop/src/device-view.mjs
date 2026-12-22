@@ -25,6 +25,7 @@ const operation = [
   ['GET', /^\/admin\/(service-restart)$/, '/$1'],
   ['PUT', /^\/admin\/(platform-models)$/, '/admin/$1'],
   ['POST', /^\/admin\/platform-models\/probe$/, '/admin/platform-models/probe'],
+  ['GET', /^\/admin\/platform-models\/probe$/, '/admin/platform-models/probe'],
   ['POST', /^\/admin\/(service-restart)$/, '/$1'],
   ['POST', /^\/(dag-runs|projects|source-audits|session-classify)$/, '/$1'],
   ['GET', /^\/projects\/candidates$/, '/projects/candidates'],
