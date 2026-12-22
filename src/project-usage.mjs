@@ -71,6 +71,7 @@ export function aggregateProjectUsage({
   cumulativeByRule = null,
   historicalProjects = null,
   todayRuns = null,
+  todayCompletionRuns = null,
   todayIncomplete = false,
   todayBackfillPending = false,
 } = {}) {
@@ -87,7 +88,7 @@ export function aggregateProjectUsage({
   const ensure = (root, representative, ruleOwned = false) => {
     let bucket = buckets.get(root);
     if (!bucket) {
-      bucket = { root, project: representative || root, ruleOwned, today: emptyAcc(), cumulative: emptyAcc() };
+      bucket = { root, project: representative || root, ruleOwned, today: emptyAcc(), cumulative: emptyAcc(), doneToday: 0 };
       buckets.set(root, bucket);
     } else if (representative && ((!bucket.project) || (ruleOwned && !bucket.ruleOwned))) {
       bucket.project = representative;
@@ -150,6 +151,19 @@ export function aggregateProjectUsage({
     }
   }
 
+  if (!todayIncomplete && !todayBackfillPending && Array.isArray(todayCompletionRuns)) {
+    for (const run of dedupeHubRuns(todayCompletionRuns)) {
+      if (!['done', 'nothing'].includes(run?.state) || !isSameSettlementDay(run.finishedAt || run.createdAt, now, tz)) continue;
+      const explicitProject = cleaned(run.project);
+      const rawCwd = cleaned(run.cwd);
+      const direct = explicitProject || (rawCwd && !isMirrorSlotWorktree(rawCwd) ? rawCwd : '');
+      const rule = ruleByName.get(cleaned(run.rule)) || historicalByName.get(cleaned(run.rule));
+      const root = direct ? normalizeProjectRoot(direct, { explicitRoots }) : rule?.root;
+      if (!root) continue;
+      const rep = rule && rule.root === root ? rule.cwd : (direct ? resolvedDisplayPath(direct) : rule?.cwd);
+      ensure(root, rep).doneToday += 1;
+    }
+  }
   const bucketList = [...buckets.values()];
   const displayNames = formatProjectDisplayNames(bucketList);
   const projects = bucketList
@@ -160,6 +174,7 @@ export function aggregateProjectUsage({
         projectRoot: bucket.root,
         name,
         key: name,
+        ...(Array.isArray(todayCompletionRuns) && !todayIncomplete && !todayBackfillPending ? { doneToday: bucket.doneToday } : {}),
         today: finish(bucket.today),
         cumulative: finish(bucket.cumulative),
       };

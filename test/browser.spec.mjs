@@ -284,7 +284,7 @@ try {
   assert.match(await metric(2), /1/, 'unfiltered summary counts completed runs on the device local day');
   await page.locator('#project-filter').selectOption(root);
   assert.match(await metric(0), /正在运行[\s\S]*1/, 'scoped summary counts only the filtered project running rounds');
-  assert.match(await metric(2), /今日完成[\s\S]*2[\s\S]*1,000 Token/, 'scoped summary totals come from that project rule lines');
+  assert.match(await metric(2), /今日完成[\s\S]*0[\s\S]*1,000 Token/, 'scoped today count uses device-local settlement');
   assert.match(await metric(2), /今日费用 \$0\.50/, 'scoped summary cost comes from that project usage');
   await page.locator('#project-filter').selectOption('/elsewhere/beta');
   assert.match(await metric(1), /等待重试[\s\S]*2/, 'switching the filter rescopes every metric');

@@ -79,6 +79,7 @@ test('状态 API 对同一缓存中不同客户端采用各自时区', async t =
   assert.equal(la.totals.doneToday, 2);
   const project = await fetch(`${url}/api/project-usage?timeZone=America%2FLos_Angeles`).then(r => r.json());
   assert.equal(project.projects.find(item => item.name === 'demo').today.cost, 2);
+  assert.equal(project.projects.find(item => item.name === 'demo').doneToday, 2);
   assert.equal((await fetch(`${url}/api/state?timeZone=invalid-zone`)).status, 400);
 });
 
