@@ -31,31 +31,28 @@
 
       <div id="bind-card" class="card">
         <h2>设备绑定</h2>
-        <p class="hint">在电脑控制台「设备授权管理」开启官方通道或生成绑定凭证：并列支持「同 Wi-Fi 自动发现输 6 位码」「粘贴完整备用绑定码连接」「相机扫码/选截图」三合一单次消费绑定（应用内专属加密通道，不占系统全局 VPN）。</p>
-        <div id="wifi-pair-box" class="card" data-wifi-6digit-client>
-          <strong>同 Wi-Fi 自动发现输 6 位码</strong>
-          <p id="wifi-discover-status" class="hint" role="status">同一局域网内输入电脑屏幕上的 6 位对位码，一次配齐内外网凭证</p>
-          <div class="row">
-            <button id="wifi-discover-btn" type="button">扫描同 Wi-Fi</button>
-            <button id="wifi-pair-submit" type="button">6 位码一键绑定</button>
-          </div>
+        <div class="bind-tabs" role="tablist" aria-label="连接方式"><button id="bind-tab-wifi" type="button" role="tab" aria-selected="true">同一 Wi-Fi</button><button id="bind-tab-remote" type="button" role="tab" aria-selected="false">远程连接</button></div>
+        <div id="wifi-pair-box" data-wifi-6digit-client>
+          <label for="wifi-pair-code">6 位对位码</label>
           <input id="wifi-pair-code" type="text" inputmode="numeric" maxlength="7" placeholder="输入 6 位对位码" autocomplete="off">
+          <p id="wifi-discover-status" class="hint" role="status"></p>
+          <button id="wifi-discover-btn" type="button" hidden>扫描同 Wi-Fi</button>
+          <button id="wifi-pair-submit" class="primary" type="button">连接</button>
         </div>
-        <label for="base-url">控制台地址（旧版绑定码或自有域名备用）</label>
-        <input id="base-url" type="url" placeholder="https://console.example.com" autocomplete="off" autocapitalize="off" spellcheck="false">
-        <label for="bind-name">设备名称</label>
-        <input id="bind-name" type="text" value="Android 设备" maxlength="80" autocomplete="off">
-        <label for="bind-payload">备用完整绑定码 / 二维码内容</label>
-        <input id="bind-payload" type="text" placeholder="粘贴完整备用绑定码（autoloop://bind?... 或带网址绑定串）" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <input id="base-url" type="hidden" hidden><input id="bind-name" type="hidden" value="Android 设备">
+        <div id="bind-remote" hidden>
+        <label for="bind-payload">远程绑定码</label>
+        <input id="bind-payload" type="text" placeholder="粘贴绑定码" autocomplete="off" autocapitalize="off" spellcheck="false">
         <div class="row" data-backup-bind-paste>
-          <button id="paste-bind-submit" type="button">粘贴完整备用绑定码连接</button>
-          <button id="scan-bind" type="button">相机扫码/选截图</button>
-          <button id="album-bind" type="button">从相册选择</button>
+          <button id="paste-bind-submit" type="button">粘贴</button>
+          <button id="scan-bind" type="button">扫码</button>
+          <button id="album-bind" type="button">选择图片</button>
         </div>
         <button id="scan-cancel" type="button" hidden>取消</button>
         <video id="scan-video" playsinline muted autoplay hidden aria-label="扫码取景"></video>
         <p id="scan-status" class="status" role="status"></p>
-        <button id="bind-submit" class="primary" type="button">绑定设备</button>
+        <button id="bind-submit" class="primary" type="button">连接</button>
+        </div>
         <p id="bind-status" class="status" role="status"></p>
       </div>
 
