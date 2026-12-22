@@ -5,7 +5,11 @@ export async function listen(server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 export async function close(server) {
-  await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  const sweep = setInterval(() => server.closeIdleConnections?.(), 25);
+  sweep.unref?.();
+  try {
+    await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  } finally { clearInterval(sweep); }
 }
 export async function fakeHub(handler) {
   const requests = [];
