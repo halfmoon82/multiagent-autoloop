@@ -1,4 +1,4 @@
-// 控制台「新建项目」：在项目根目录下建文件夹 → git init → 初始提交 → gh 创建私有远端 → 关联 origin → 首次推送。
+// 控制台「新建项目」：在项目根目录下建文件夹 → git init → 初始提交 → gh 创建所选可见性的远端 → 关联 origin → 首次推送。
 // 失败按类型分类：validation（名称非法，400）/ local（本地失败，已清理新建目录）/ remote（远端失败，保留本地并可重试关联）。
 // Git 一律走 git-safe 的 hardened 执行器；远端创建走 gh CLI 既有登录态，不读取、不保存任何 token。
 import { execFile } from 'node:child_process';
@@ -13,11 +13,10 @@ const execFileAsync = promisify(execFile);
 
 // 默认放在当前用户主目录下，不写死任何机器的路径；需要别处时在 config.json 设置绝对路径 projectsRoot。
 export const DEFAULT_PROJECTS_ROOT = path.join(homedir(), 'Projects');
-const NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const NAME_PATTERN = /^[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*$/u;
+const REMOTE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const MAX_NAME_LENGTH = 100; // GitHub 仓库名上限
 const GH_URL = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const CREATE_VISIBILITY_FLAG = '--private';
-const EXPECTED_VISIBILITY = 'PRIVATE';
 const INITIAL_MESSAGE = 'chore: 初始提交（控制台新建项目）';
 // 全局 git 配置被 hardened 执行器屏蔽，初始提交必须自带身份，不依赖本机 user.name/email。
 const COMMIT_IDENTITY = {
@@ -42,7 +41,13 @@ export function isProjectName(name) {
   return typeof name === 'string' && name.length <= MAX_NAME_LENGTH && NAME_PATTERN.test(name);
 }
 function assertName(name) {
-  if (!isProjectName(name)) throw new ProjectCreateError('validation', 'invalid-name', '名称需为 kebab-case：小写字母/数字/中划线，不能以中划线开头结尾（最长 100 个字符）');
+  if (!isProjectName(name)) throw new ProjectCreateError('validation', 'invalid-name', '名称仅支持字母、数字与中划线，不能以中划线开头结尾（最长 100 个字符）');
+}
+function remoteOptions(name, remoteName, visibility) {
+  const remote = remoteName === undefined ? name : remoteName;
+  if (typeof remote !== 'string' || remote.length > MAX_NAME_LENGTH || !REMOTE_NAME_PATTERN.test(remote)) throw new ProjectCreateError('validation', 'invalid-remote-name', 'GitHub 仓库名称仅支持英文字母、数字、点、下划线及中划线，且须以字母或数字开头');
+  if (!['private', 'public'].includes(visibility)) throw new ProjectCreateError('validation', 'invalid-visibility', '请选择私有或公开仓库');
+  return { remoteName: remote, visibility };
 }
 
 /** 预览：只做字符串拼接，不触碰文件系统（真实路径以创建时 realpath 为准）。 */
@@ -99,14 +104,14 @@ function repoViewArgs(repoUrl) {
   const slug = repoUrl && GH_URL.test(repoUrl) ? repoUrl.slice('https://github.com/'.length) : null;
   return slug ? ['repo', 'view', slug, '--json', 'visibility'] : ['repo', 'view', '--json', 'visibility'];
 }
-async function verifyPrivateVisibility({ gh, repoUrl, target, project }) {
+async function verifyRemoteVisibility({ gh, repoUrl, target, project, expectedVisibility }) {
   let output;
   try { output = await gh(repoViewArgs(repoUrl), { cwd: target }); }
   catch (error) { throw classifyVisibilityCheck(error, project); }
   const visibility = parseVisibility(output);
   if (!visibility) throw new ProjectCreateError('remote', 'visibility-check-failed', '远端可见性核验失败（已中止推送）：无法解析 gh 返回的 visibility 字段。本地仓库已建好并保留，修复后可重试关联，不会重复建本地目录。', { retryable: true, project });
-  if (visibility !== EXPECTED_VISIBILITY) {
-    throw new ProjectCreateError('remote', 'remote-not-private', `远端仓库实际可见性为 ${visibility}（要求 ${EXPECTED_VISIBILITY}），已中止推送。本地仓库已建好并保留，请将远端仓库改为私有后重试关联。`, { retryable: true, project, visibility });
+  if (visibility !== expectedVisibility) {
+    throw new ProjectCreateError('remote', expectedVisibility === 'PRIVATE' ? 'remote-not-private' : 'remote-visibility-mismatch', `远端仓库实际可见性为 ${visibility}（要求 ${expectedVisibility}），已中止推送。本地仓库已建好并保留，请核实远端可见性后重试关联。`, { retryable: true, project, visibility });
   }
   return visibility;
 }
@@ -134,24 +139,24 @@ async function remoteUrlOf(git, target) {
   } catch { return null; }
 }
 
-/** gh 创建私有远端并关联 origin（origin 已存在则跳过创建）→ 核验可见性为 PRIVATE → 首次推送。幂等：重复调用只补缺的步骤。 */
-async function linkRemote({ target, name, gh, git }) {
+/** 创建并关联远端后核验可见性，再首次推送；origin 已存在时只补缺的步骤。 */
+async function linkRemote({ target, name, remoteName, visibility, gh, git }) {
   const project = { name, path: target };
   let hasOrigin = true;
   try { await git(target, ['remote', 'get-url', 'origin']); } catch { hasOrigin = false; }
   let url = null;
   if (!hasOrigin) {
     let output;
-    try { output = await gh(['repo', 'create', name, CREATE_VISIBILITY_FLAG, '--source', target, '--remote', 'origin'], { cwd: target }); }
+    try { output = await gh(['repo', 'create', remoteName, `--${visibility}`, '--source', target, '--remote', 'origin'], { cwd: target }); }
     catch (error) { throw classifyRemote(error, project); }
     const printed = String(output || '').trim().split(/\s+/).find(item => GH_URL.test(item.replace(/\.git$/, '')));
     url = printed ? printed.replace(/\.git$/, '') : null;
   }
   const repoUrl = url || await remoteUrlOf(git, target);
-  const visibility = await verifyPrivateVisibility({ gh, repoUrl, target, project });
+  const actualVisibility = await verifyRemoteVisibility({ gh, repoUrl, target, project, expectedVisibility: visibility.toUpperCase() });
   try { await git(target, ['push', '-u', 'origin', await currentBranch(git, target)], pushEnv()); }
   catch (error) { throw classifyPush(error, project); }
-  return { name, path: target, visibility, remote: { url: repoUrl, visibility } };
+  return { name, path: target, visibility: actualVisibility, remote: { url: repoUrl, visibility: actualVisibility } };
 }
 
 async function localSteps({ target, name, git, agentsMd, directDeploy }) {
@@ -168,8 +173,9 @@ async function localSteps({ target, name, git, agentsMd, directDeploy }) {
 }
 
 // agentsMd / directDeploy 必须是严格布尔 true 才生效；directDeploy 只在 agentsMd 开启时有意义，否则忽略。
-export async function createProject({ name, root = DEFAULT_PROJECTS_ROOT, gh = defaultGh, git = defaultGit, agentsMd = false, directDeploy = false } = {}) {
+export async function createProject({ name, remoteName, visibility = 'private', root = DEFAULT_PROJECTS_ROOT, gh = defaultGh, git = defaultGit, agentsMd = false, directDeploy = false } = {}) {
   assertName(name);
+  ({ remoteName, visibility } = remoteOptions(name, remoteName, visibility));
   agentsMd = agentsMd === true;
   directDeploy = agentsMd && directDeploy === true;
   const realRoot = resolveRoot(root, { create: true });
@@ -187,13 +193,14 @@ export async function createProject({ name, root = DEFAULT_PROJECTS_ROOT, gh = d
       rmSync(target, { recursive: true, force: true }); // 只清理本次新建的目录
       throw new ProjectCreateError('local', 'local-failed', `创建失败：本地初始化出错（${String(error?.message || error).split('\n')[0].slice(0, 160)}）。已清理，本地与远端均未产生任何变更。`);
     }
-    return linkRemote({ target, name, gh, git });
+    return linkRemote({ target, name, remoteName, visibility, gh, git });
   });
 }
 
 /** 远端失败后的重试入口：本地仓库已在，只补建远端 / origin / 推送，不重复建目录。 */
-export async function retryProjectRemote({ name, root = DEFAULT_PROJECTS_ROOT, gh = defaultGh, git = defaultGit } = {}) {
+export async function retryProjectRemote({ name, remoteName, visibility = 'private', root = DEFAULT_PROJECTS_ROOT, gh = defaultGh, git = defaultGit } = {}) {
   assertName(name);
+  ({ remoteName, visibility } = remoteOptions(name, remoteName, visibility));
   const realRoot = resolveRoot(root, { create: false });
   const target = path.join(realRoot, name);
   return withLock(target, async () => {
@@ -202,6 +209,6 @@ export async function retryProjectRemote({ name, root = DEFAULT_PROJECTS_ROOT, g
     if (!stat.isDirectory() || !inside(realRoot, realpathSync(target))) throw new ProjectCreateError('local', 'not-found', `本地项目不存在（${target}），无法重试关联远端`, { status: 404 });
     try { lstatSync(path.join(target, '.git')); await git(target, ['rev-parse', '--verify', 'HEAD']); }
     catch { throw new ProjectCreateError('local', 'not-a-repo', '该文件夹不是带提交的 Git 仓库，无法重试关联远端', { status: 409 }); }
-    return linkRemote({ target, name, gh, git });
+    return linkRemote({ target, name, remoteName, visibility, gh, git });
   });
 }

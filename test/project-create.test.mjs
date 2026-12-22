@@ -14,7 +14,7 @@ const tmp = prefix => realpathSync(mkdtempSync(path.join(tmpdir(), prefix)));
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 
 // 假 gh：在临时目录建一个裸仓库当"远端"，并按 gh 的 --source/--remote 语义给本地加 origin；支持 repo view 可见性核验；不联网、不碰真实账号。
-function fakeGh(base, { fail = null, viewFail = null, visibility = 'PRIVATE', calls = [] } = {}) {
+function fakeGh(base, { fail = null, viewFail = null, visibility = 'PRIVATE', createVisibility = 'private', calls = [] } = {}) {
   const run = async (args, { cwd } = {}) => {
     calls.push({ args, cwd });
     if (args[0] === 'repo' && args[1] === 'view') {
@@ -26,8 +26,7 @@ function fakeGh(base, { fail = null, viewFail = null, visibility = 'PRIVATE', ca
     if (fail) { const error = new Error(fail.message); error.stderr = fail.message; throw error; }
     assert.equal(args[0], 'repo'); assert.equal(args[1], 'create');
     const name = args[2];
-    assert.ok(args.includes('--private'), '远端必须私有');
-    assert.ok(!args.includes('--public'));
+    assert.ok(args.includes(`--${createVisibility}`), '创建时必须使用指定可见性');
     const bare = path.join(base, `${name}.git`);
     execFileSync('git', ['init', '--bare', '-b', 'main', bare]);
     const source = args[args.indexOf('--source') + 1];
@@ -38,9 +37,35 @@ function fakeGh(base, { fail = null, viewFail = null, visibility = 'PRIVATE', ca
   return run;
 }
 
-test('名称校验：只接受 kebab-case', () => {
-  for (const ok of ['a', 'my-tool', 'a1-b2-c3', '2026-plan']) assert.equal(isProjectName(ok), true, ok);
-  for (const bad of ['', 'My-Tool', 'a_b', 'a b', '-a', 'a-', 'a--b', '../x', 'a/b', '.hidden', 'x'.repeat(101), null, 5]) assert.equal(isProjectName(bad), false, String(bad));
+test('中文本地名称可指定公开远端，实际可见性匹配才推送', async () => {
+  const root = tmp('pc-root-'); const base = tmp('pc-remote-');
+  const gh = fakeGh(base, { visibility: 'PUBLIC', createVisibility: 'public' });
+  const result = await createProject({ name: '我的Project', remoteName: 'MyProject', visibility: 'public', root, gh });
+  assert.equal(result.name, '我的Project');
+  assert.equal(result.remote.visibility, 'PUBLIC');
+  assert.equal(gh.calls[0].args[2], 'MyProject');
+  assert.equal(git(path.join(base, 'MyProject.git'), 'rev-parse', 'main'), git(path.join(root, '我的Project'), 'rev-parse', 'HEAD'));
+});
+
+test('公开仓库实际为私有时中止推送，重试沿用选择并核验', async () => {
+  const root = tmp('pc-root-'); const base = tmp('pc-remote-');
+  await assert.rejects(createProject({ name: 'PublicProject', visibility: 'public', root, gh: fakeGh(base, { visibility: 'PRIVATE', createVisibility: 'public' }) }), error => error.kind === 'remote');
+  assert.throws(() => git(path.join(base, 'PublicProject.git'), 'rev-parse', '--verify', 'refs/heads/main'));
+  const retried = await retryProjectRemote({ name: 'PublicProject', visibility: 'public', root, gh: fakeGh(base, { visibility: 'PUBLIC' }) });
+  assert.equal(retried.remote.visibility, 'PUBLIC');
+});
+
+test('无效远端名称或可见性在任何文件创建前拒绝', async () => {
+  const root = tmp('pc-root-');
+  for (const options of [{ name: '中文' }, { name: 'ok', remoteName: '../escape' }, { name: 'ok', visibility: 'PUBLIC' }]) {
+    await assert.rejects(createProject({ ...options, root, gh: fakeGh(tmp('pc-r-')) }), error => error.kind === 'validation');
+  }
+  assert.deepEqual(readdirSync(root), []);
+});
+
+test('名称校验：接受 Unicode 字母数字并保留路径保护', () => {
+  for (const ok of ['a', 'my-tool', 'My-Tool', '中文', 'a1-b2-c3', '2026-plan']) assert.equal(isProjectName(ok), true, ok);
+  for (const bad of ['', 'a_b', 'a b', '-a', 'a-', 'a--b', '../x', 'a/b', '.hidden', 'x'.repeat(101), null, 5]) assert.equal(isProjectName(bad), false, String(bad));
 });
 
 test('默认根目录取当前用户主目录下的 Projects，不写死开发机路径，预览给出路径', () => {
@@ -225,7 +250,7 @@ test('重试关联：目录不存在或不是本流程创建的仓库时拒绝',
   await assert.rejects(retryProjectRemote({ name: 'ghost', root, gh: fakeGh(tmp('pc-r-')) }), error => error.kind === 'local' && error.code === 'not-found' && error.status === 404);
   mkdirSync(path.join(root, 'plain'));
   await assert.rejects(retryProjectRemote({ name: 'plain', root, gh: fakeGh(tmp('pc-r-')) }), error => error.kind === 'local' && error.code === 'not-a-repo');
-  await assert.rejects(retryProjectRemote({ name: 'Bad', root, gh: fakeGh(tmp('pc-r-')) }), error => error.kind === 'validation');
+  await assert.rejects(retryProjectRemote({ name: '../Bad', root, gh: fakeGh(tmp('pc-r-')) }), error => error.kind === 'validation');
 });
 
 test('并发同名：只有一个成功，其余拒绝，目录只创建一次', async () => {
