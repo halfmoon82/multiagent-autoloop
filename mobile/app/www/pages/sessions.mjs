@@ -106,8 +106,9 @@ export function createLoadRetry({ setTimeoutFn = (fn, ms) => setTimeout(fn, ms),
 }
 
 // ---- 新建项目（app-project-create）：纯逻辑，便于脱离 DOM 测试 ----
-// 名称口径与服务端 src/project-create.mjs 的 isProjectName 一致（kebab-case，≤100）。
-export const PROJECT_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+// 名称口径与服务端 src/project-create.mjs 的 isProjectName 一致。
+export const PROJECT_NAME_PATTERN = /^[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*$/u;
+const PROJECT_REMOTE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 export const PROJECT_NAME_MAX = 100;
 export const PROJECT_REMOTE_OWNER = 'halfmoon82';
 // 设备鉴权写路由：App 经设备令牌访问，不直连需会话头的网页路由；服务端登记该路由前请求会以 404 失败并如实提示。
@@ -125,7 +126,7 @@ export function validateProjectName(name) {
   const text = String(name ?? '');
   if (!text) return { ok: false, reason: 'empty', message: '输入名称后预览将创建的路径' };
   if (text.length > PROJECT_NAME_MAX || !PROJECT_NAME_PATTERN.test(text)) {
-    return { ok: false, reason: 'invalid', message: '需为 kebab-case：小写字母/数字/中划线，不能以中划线开头结尾（最长 100 个字符）' };
+    return { ok: false, reason: 'invalid', message: '仅支持字母、数字与中划线，不能以中划线开头结尾（最长 100 个字符）' };
   }
   return { ok: true, reason: null, message: '' };
 }
@@ -146,7 +147,7 @@ export function previewProjectPaths(name) {
  * success / invalid（名称非法）/ local-error（本地失败，未产生变更）/ remote-error（远端失败，本地保留可重试）/ network-error。
  * 不抛异常：界面按结局就地展示。
  */
-export async function requestProjectCreate(client, { name, retryRemote = false, retryWiring = false, agentsMd = false, directDeploy = false } = {}, { fetchImpl } = {}) {
+export async function requestProjectCreate(client, { name, remoteName, visibility, retryRemote = false, retryWiring = false, agentsMd = false, directDeploy = false } = {}, { fetchImpl } = {}) {
   const clean = String(name ?? '').trim();
   const check = validateProjectName(clean);
   if (!check.ok) return { status: 'invalid', message: check.message };
@@ -163,9 +164,7 @@ export async function requestProjectCreate(client, { name, retryRemote = false, 
       body: JSON.stringify(
         retryWiring
           ? { name: clean, retryWiring: true }
-          : (retryRemote
-            ? { name: clean, retryRemote: true }
-            : (agentsMd === true ? { name: clean, agentsMd: true, directDeploy: directDeploy === true } : { name: clean })),
+          : { name: clean, ...(remoteName !== undefined ? { remoteName } : {}), ...(visibility !== undefined ? { visibility } : {}), ...(retryRemote ? { retryRemote: true } : {}), ...(agentsMd === true && !retryRemote ? { agentsMd: true, directDeploy: directDeploy === true } : {}) },
       ),
     });
   } catch { return { status: 'network-error', message: '无法连接控制台，操作未提交，请重试' }; }
@@ -826,6 +825,9 @@ export function mount(ctx) {
   // ---- 新建项目 bottom sheet（固定节点，仅更新内部文本，不整块重建） ----
   const pcMask = node('div', { className: 'project-create-mask', attrs: { hidden: '' } });
   const pcName = node('input', { className: 'project-create-input', attrs: { type: 'text', id: 'project-create-name', placeholder: '例如 my-new-tool', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', 'aria-describedby': 'project-create-preview' } });
+  const pcRemoteName = node('input', { className: 'project-create-input', attrs: { type: 'text', id: 'project-create-remote-name', placeholder: '例如 my-project', autocomplete: 'off', maxlength: '100' } });
+  const pcPrivate = node('input', { attrs: { type: 'radio', name: 'project-create-visibility', value: 'private', checked: '' } });
+  const pcPublic = node('input', { attrs: { type: 'radio', name: 'project-create-visibility', value: 'public' } });
   const pcPreview = node('div', { className: 'project-create-preview', attrs: { id: 'project-create-preview', 'aria-live': 'polite' } });
   const pcLocal = node('p', { className: 'project-create-path' });
   const pcRemote = node('p', { className: 'project-create-path' });
@@ -851,9 +853,13 @@ export function mount(ctx) {
   const pcSubmit = node('button', { type: 'button', className: 'primary project-create-submit', text: '创建项目', attrs: { disabled: '' } });
   const pcSheet = node('div', { className: 'project-create-sheet', attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-label': '新建项目', hidden: '' } }, [
     node('h2', { className: 'project-create-title', text: '新建项目' }),
-    node('p', { className: 'hint', text: '在本机项目根目录创建文件夹并初始化为 Git 仓库，同时在 GitHub 创建同名私有远端并关联推送；创建后自动进入项目列表并选中。' }),
-    node('label', { className: 'project-create-label', text: '项目名称（kebab-case）', attrs: { for: 'project-create-name' } }),
-    pcName, pcAgentsBox, pcPreview, pcBusy, pcOk, pcErr, pcRemoteLink,
+    node('p', { className: 'hint', text: '创建本地项目并关联 GitHub 仓库。' }),
+    node('label', { className: 'project-create-label', text: '项目名称', attrs: { for: 'project-create-name' } }),
+    pcName, node('label', { className: 'project-create-label', text: 'GitHub 仓库名称', attrs: { for: 'project-create-remote-name' } }), pcRemoteName,
+    node('p', { className: 'hint', text: '支持英文字母、数字、点、下划线和中划线，须以字母或数字开头。' }),
+    node('div', { className: 'project-create-label', text: '远端仓库可见性' }),
+    node('label', {}, [pcPrivate, node('span', { text: '私有' })]), node('label', {}, [pcPublic, node('span', { text: '公开' })]),
+    node('p', { className: 'hint', text: '公开仓库及其内容可被任何人查看。' }), pcAgentsBox, pcPreview, pcBusy, pcOk, pcErr, pcRemoteLink,
     node('div', { className: 'project-create-actions' }, [pcCancel, pcSubmit]),
   ]);
 
@@ -2469,7 +2475,7 @@ export function mount(ctx) {
   }
 
   // ---- 新建项目（app-project-create） ----
-  const pc = { busy: false, retryName: null, retryMode: null, closeTimer: null };
+  const pc = { busy: false, retryName: null, retryMode: null, closeTimer: null, remoteEdited: false };
   const pcShow = (el, text) => { el.textContent = text || ''; el.hidden = !text; };
   const pcClearMessages = () => {
     pcShow(pcOk, ''); pcShow(pcErr, ''); pcShow(pcBusy, '');
@@ -2482,14 +2488,15 @@ export function mount(ctx) {
     pcName.classList.toggle('invalid', name.length > 0 && !check.ok);
     pcName.setAttribute('aria-invalid', String(name.length > 0 && !check.ok));
     pcLocal.textContent = preview ? preview.localText : '';
-    pcRemote.textContent = preview ? preview.remoteText : '';
+    pcRemote.textContent = preview ? `远端：GitHub ${pcPublic.checked ? '公开' : '私有'}仓库 ${pcRemoteName.value.trim() || '请填写名称'}` : '';
     pcLocal.hidden = pcRemote.hidden = !preview;
     pcHint.textContent = preview ? '' : check.message;
     pcHint.hidden = Boolean(preview);
     pcHint.classList.toggle('project-create-invalid', name.length > 0 && !check.ok);
-    pcSubmit.disabled = pc.busy || !check.ok;
+    pcSubmit.disabled = pc.busy || !check.ok || !PROJECT_REMOTE_PATTERN.test(pcRemoteName.value.trim()) || pcRemoteName.value.trim().length > 100;
     pcCancel.disabled = pc.busy;
     pcName.disabled = pc.busy;
+    pcRemoteName.disabled = pcPrivate.disabled = pcPublic.disabled = pc.busy || pc.retryMode === 'remote';
     pcAgents.disabled = pc.busy || Boolean(pc.retryName);
     pcDeploy.disabled = pc.busy || Boolean(pc.retryName);
     // 子选项依赖父选项：只有勾选 AGENTS.md 才显示「直接部署」，取消父选项时子选项复位。
@@ -2500,7 +2507,7 @@ export function mount(ctx) {
   const openProjectCreate = () => {
     if (pc.closeTimer) { clearTimeout(pc.closeTimer); pc.closeTimer = null; }
     pc.busy = false; pc.retryName = null; pc.retryMode = null;
-    pcName.value = ''; pcAgents.checked = false; pcDeploy.checked = false;
+    pcName.value = ''; pcRemoteName.value = ''; pc.remoteEdited = false; pcPrivate.checked = true; pcPublic.checked = false; pcAgents.checked = false; pcDeploy.checked = false;
     pcClearMessages();
     pcSubmit.textContent = '创建项目';
     pcMask.hidden = false; pcSheet.hidden = false;
@@ -2547,7 +2554,7 @@ export function mount(ctx) {
   const submitProjectCreate = async () => {
     if (pc.busy) return;
     const name = pcName.value.trim();
-    if (!validateProjectName(name).ok) { pcRefresh(); return; }
+    if (!validateProjectName(name).ok || !PROJECT_REMOTE_PATTERN.test(pcRemoteName.value.trim()) || pcRemoteName.value.trim().length > 100) { pcRefresh(); return; }
     const isRetry = pc.retryName === name;
     const retryWiring = isRetry && pc.retryMode === 'wiring';
     const retryRemote = isRetry && pc.retryMode !== 'wiring';
@@ -2559,6 +2566,8 @@ export function mount(ctx) {
     pcRefresh();
     const outcome = await requestProjectCreate(ctx.client, {
       name,
+      remoteName: pcRemoteName.value.trim(),
+      visibility: pcPublic.checked ? 'public' : 'private',
       retryRemote,
       retryWiring,
       agentsMd: pcAgents.checked,
@@ -2573,7 +2582,7 @@ export function mount(ctx) {
       ctx.hooks?.haptic?.success?.();
       pcShow(pcOk, retryWiring
         ? `✓ 规则接线已补齐：${outcome.project.name} 已保留在项目列表并选中。`
-        : `✓ 创建成功：本地 + GitHub 私有远端就绪，${outcome.project.name} 已加入项目列表并选中。`);
+        : `✓ 创建成功：本地 + GitHub ${pcPublic.checked ? '公开' : '私有'}远端就绪，${outcome.project.name} 已加入项目列表并选中。`);
       if (outcome.remoteUrl && /^https:\/\/github\.com\//.test(outcome.remoteUrl)) {
         pcRemoteLink.href = outcome.remoteUrl;
         pcRemoteLink.textContent = outcome.remoteUrl.replace(/^https:\/\//, '');
@@ -2617,10 +2626,14 @@ export function mount(ctx) {
   pcName.addEventListener('input', () => {
     // 名称改动即作废「重试关联 / 补齐规则接线」状态与旧提示，回到普通创建。
     if (pc.retryName && pcName.value.trim() !== pc.retryName) { pc.retryName = null; pc.retryMode = null; pcSubmit.textContent = '创建项目'; }
+    if (!pc.remoteEdited) pcRemoteName.value = PROJECT_REMOTE_PATTERN.test(pcName.value.trim()) ? pcName.value.trim() : '';
     pcClearMessages();
     pcRefresh();
   });
-  pcName.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); void submitProjectCreate(); } });
+  pcRemoteName.addEventListener('input', () => { pc.remoteEdited = true; pcRefresh(); });
+  pcPrivate.addEventListener('change', pcRefresh);
+  pcPublic.addEventListener('change', pcRefresh);
+  pcSheet.addEventListener('keydown', event => { if (event.key === 'Enter' && !event.isComposing) event.preventDefault(); });
   pcAgents.addEventListener('change', pcRefresh);
   pcDeploy.addEventListener('change', pcRefresh);
   pcSubmit.addEventListener('click', () => { void submitProjectCreate(); });
