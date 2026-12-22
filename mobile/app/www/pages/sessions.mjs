@@ -28,6 +28,46 @@ const loadNotifyModel = typeof window === 'undefined'
   : () => import('../src/features/notifications/index.mjs');
 const OPEN_SESSION_EVENT_NAME = 'autoloop:open-session';
 // 队列为空时「立即引导」不可用的提示（设计稿 ② E，与网页 public/views.mjs QUEUE_EMPTY_HINT 同文案）。
+export const MOBILE_MISSION_GATE_PREFIX = '【回合末本地门检】';
+export function mobileMissionGateKind(text) {
+  const value = String(text ?? '').trimStart();
+  if (!value.startsWith('【回合末本地门检')) return '';
+  return /(停止自动续推|安全停靠|已停靠|停靠在|等待主人拍板|连续自动推进\s*\d+\s*轮仍停)/.test(value) ? 'warn' : 'info';
+}
+
+// 走移动端设备鉴权写通道 PUT /api/mobile/sessions/:id/mission（服务端同一 updateMission 合并完整 items / goal）。
+export async function putSessionMission(client, sessionId, patch, { fetchImpl } = {}) {
+  const base = client?.origin || (typeof location !== 'undefined' ? location.origin : '');
+  const url = new URL(`/api/mobile/sessions/${encodeURIComponent(String(sessionId || ''))}/mission`, base);
+  const token = typeof client?.tokenStore?.get === 'function' ? await client.tokenStore.get() : null;
+  const doFetch = fetchImpl || ((u, init) => globalThis.fetch(u, init));
+  const response = await doFetch(url.toString(), {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', 'x-console-request': '1', ...(token ? { 'x-device-token': token } : {}) },
+    body: JSON.stringify(patch || {}),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(payload?.error || `主线保存失败（${response.status}）`);
+  return payload.mission || null;
+}
+
+// 经移动端只读中继按 id 读取完整会话 mission（摘要投影不带 mission 字段），不另起定时器。
+export async function readSessionMission(client, sessionId, { fetchImpl } = {}) {
+  const base = client?.origin || (typeof location !== 'undefined' ? location.origin : '');
+  const url = new URL('/api/mobile/api/sessions', base);
+  url.searchParams.set('id', String(sessionId || ''));
+  const token = typeof client?.tokenStore?.get === 'function' ? await client.tokenStore.get() : null;
+  const doFetch = fetchImpl || ((u, init) => globalThis.fetch(u, init));
+  const response = await doFetch(url.toString(), {
+    method: 'GET',
+    headers: { 'accept': 'application/json', 'x-console-request': '1', ...(token ? { 'x-device-token': token } : {}) },
+  });
+  if (!response.ok) return null;
+  const payload = await response.json().catch(() => null);
+  const list = Array.isArray(payload) ? payload : (Array.isArray(payload?.sessions) ? payload.sessions : []);
+  return list.find(item => item?.id === sessionId)?.mission || null;
+}
+
 export const QUEUE_EMPTY_HINT = '队列里没有消息，无需引导';
 // 「立即引导」退回队列时的提示（与网页 public/views.mjs steerNotice 同文案）；成功注入不弹提示，转录即可见。
 export const STEER_QUEUED_HINT = '当前平台暂不支持运行中引导，这条已置顶，本轮结束后第一个发出。';
@@ -714,9 +754,11 @@ export function mount(ctx) {
   const detailContext = node('div', { className: 'sessions-context-bar' }, [detailContextText]);
   const infoToggle = node('button', { type: 'button', className: 'sessions-info-toggle', text: '会话详情', attrs: { 'aria-expanded': 'false' } });
   const queueToggle = node('button', { type: 'button', className: 'sessions-queue-toggle', attrs: { 'aria-expanded': 'false' } });
-  const sessionTools = node('div', { className: 'sessions-tools' }, [infoToggle, queueToggle]);
+  const missionToggle = node('button', { type: 'button', className: 'sessions-mission-toggle mission-drawer-trigger', text: '主线 (0/0) ▾', attrs: { type: 'button', 'aria-expanded': 'false', 'data-mission-action': 'toggle-drawer' } });
+  const sessionTools = node('div', { className: 'sessions-tools' }, [infoToggle, queueToggle, missionToggle]);
   const infoPanel = node('div', { className: 'sessions-info-panel', attrs: { hidden: '' } }, [detailPrompt]);
   const queuePanel = node('div', { className: 'sessions-queue-panel', attrs: { hidden: '' } });
+  const missionPanel = node('div', { className: 'sessions-mission-panel', attrs: { hidden: '', 'data-mission-panel': '' } });
   const pendingStrip = node('button', { type: 'button', className: 'sessions-pending-strip', attrs: { hidden: '' } });
   pendingStrip.addEventListener('click', () => { questionBox.scrollIntoView({ block: 'start', behavior: 'smooth' }); });
   const questionBox = node('div', { className: 'sessions-question' });
@@ -777,7 +819,7 @@ export function mount(ctx) {
   const queuePreview = node('div', { className: 'sessions-queue-preview', attrs: { hidden: '' } });
   const detailActions = node('div', { className: 'sessions-detail-actions' });
   const detailTop = node('div', { className: 'sessions-detail-top' }, [
-    detailActions, detailContext, sessionTools, infoPanel, queuePanel, pendingStrip, cardNoticeEl,
+    detailActions, detailContext, sessionTools, infoPanel, queuePanel, missionPanel, pendingStrip, cardNoticeEl,
   ]);
   const pluginTabs = {
     chat: node('button', { text: '对话', attrs: { type: 'button', 'aria-pressed': 'true' } }),
@@ -978,6 +1020,146 @@ export function mount(ctx) {
   queueToggle.addEventListener('click', () => {
     queuePanel.hidden = !queuePanel.hidden;
     queueToggle.setAttribute('aria-expanded', String(!queuePanel.hidden));
+  });
+
+  // ---- 主线目标抽屉（与网页 session.mission 同源，复用详情轮询节奏同步，无新增定时器） ----
+  const missionById = new Map();
+  const mobileMissionUi = { sessionId: '', open: false, editing: false, saving: false, draftGoal: null };
+  let missionFetchInflight = false;
+  let lastMissionFetchAt = 0;
+  const currentMobileMission = session => (session?.mission && typeof session.mission === 'object' ? session.mission : (missionById.get(session?.id) || null));
+  const mobileGateNotice = session => {
+    const messages = Array.isArray(session?.messages) ? session.messages : [];
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const kind = mobileMissionGateKind(messages[i]?.text);
+      if (kind) return { text: String(messages[i].text), kind };
+    }
+    return null;
+  };
+
+  function renderMissionSection(session) {
+    if (!session?.id) { missionToggle.hidden = true; missionPanel.hidden = true; return; }
+    missionToggle.hidden = false;
+    if (mobileMissionUi.sessionId !== session.id) {
+      mobileMissionUi.sessionId = session.id;
+      mobileMissionUi.open = false;
+      mobileMissionUi.editing = false;
+      mobileMissionUi.draftGoal = null;
+    }
+    const mission = currentMobileMission(session);
+    const items = Array.isArray(mission?.items) ? mission.items : [];
+    const done = items.filter(item => item?.done === true).length;
+    const gate = mobileGateNotice(session);
+    const hard = gate?.kind === 'warn';
+    const open = mobileMissionUi.open;
+    missionToggle.textContent = `主线 (${done}/${items.length})${hard && !open ? ' · 待拍板' : ''}${open ? ' ▴' : ' ▾'}`;
+    missionToggle.setAttribute('aria-expanded', String(open));
+    missionToggle.classList.toggle('active', open);
+    missionToggle.classList.toggle('warn', hard && !open);
+    missionPanel.hidden = !open;
+    if (!open) { missionPanel.replaceChildren(); return; }
+    const active = document.activeElement;
+    if (active && active.tagName === 'INPUT' && missionPanel.contains(active)) return;
+
+    missionPanel.classList.toggle('paused-hard', hard);
+    missionPanel.replaceChildren();
+    if (mobileMissionUi.editing || !mission) {
+      const goalInput = node('input', { className: 'sessions-mission-goal-input', attrs: { type: 'text', maxlength: '500', placeholder: '一句话说明本次主线目标', 'aria-label': '一句话主线目标' } });
+      goalInput.value = mobileMissionUi.draftGoal !== null ? mobileMissionUi.draftGoal : (mission?.goal || '');
+      const saveBtn = node('button', { type: 'button', className: 'sessions-mission-save', text: '保存', attrs: { type: 'button', 'data-mission-action': 'save-goal' } });
+      const editorRow = node('div', { className: 'sessions-mission-editor' }, [goalInput, saveBtn]);
+      if (mission) {
+        const cancelBtn = node('button', { type: 'button', className: 'sessions-mission-cancel', text: '取消', attrs: { type: 'button', 'data-mission-action': 'cancel-edit-goal' } });
+        editorRow.appendChild(cancelBtn);
+      }
+      missionPanel.appendChild(editorRow);
+    } else {
+      const editBtn = node('button', { type: 'button', className: 'sessions-mission-edit', text: '编辑主线', attrs: { type: 'button', 'data-mission-action': 'edit-goal' } });
+      missionPanel.appendChild(node('div', { className: 'sessions-mission-goal-line' }, [
+        node('span', { className: 'sessions-mission-goal-text', text: `主线目标：${mission.goal || '（未填写）'}` }), editBtn,
+      ]));
+    }
+
+    const listBox = node('div', { className: 'sessions-mission-checklist' });
+    for (const item of items) {
+      const box = node('input', { className: 'sessions-mission-checkbox', attrs: { type: 'checkbox', 'data-mission-check': String(item.id || '') } });
+      box.checked = item?.done === true;
+      listBox.appendChild(node('label', { className: `sessions-mission-item mission-check-item${item?.done === true ? ' done' : ''}` }, [
+        box, node('span', { text: item?.text || '' }),
+      ]));
+    }
+    missionPanel.appendChild(listBox);
+
+    const authCard = node('div', { className: 'sessions-mission-bound mission-bound-auth' }, [
+      node('strong', { text: '✓ 已获授权可直接推进的范围' }),
+      node('div', { className: 'sessions-mission-bound-text', text: mission?.authorizedScope || '未填写' }),
+    ]);
+    const ownerCard = node('div', { className: 'sessions-mission-bound mission-bound-owner' }, [
+      node('strong', { text: '⚑ 需主人拍板的边界' }),
+      node('div', { className: 'sessions-mission-bound-text', text: mission?.ownerBoundary || '未填写' }),
+    ]);
+    missionPanel.appendChild(node('div', { className: 'sessions-mission-bounds' }, [authCard, ownerCard]));
+    if (hard) missionPanel.appendChild(node('div', { className: 'sessions-mission-hard-stop', text: `已停靠等待主人查看：${gate.text}` }));
+  }
+
+  async function syncMobileMission(sessionId, force = false) {
+    if (!sessionId || missionFetchInflight) return;
+    if (!force && Date.now() - lastMissionFetchAt < 1500) return;
+    missionFetchInflight = true;
+    lastMissionFetchAt = Date.now();
+    try {
+      const mission = await readSessionMission(ctx.client, sessionId);
+      if (mission) missionById.set(sessionId, mission);
+      if (state.session?.id === sessionId) renderMissionSection(state.session);
+    } catch { /* 轮询同步失败保留下次 */ } finally { missionFetchInflight = false; }
+  }
+
+  async function saveMobileMission(patch) {
+    const session = state.session;
+    if (!session?.id || mobileMissionUi.saving) return false;
+    mobileMissionUi.saving = true;
+    try {
+      const mission = await putSessionMission(ctx.client, session.id, patch);
+      if (mission) missionById.set(session.id, mission);
+      mobileMissionUi.editing = false;
+      mobileMissionUi.draftGoal = null;
+      renderMissionSection(session);
+      return true;
+    } catch (error) {
+      showBanner(`主线保存失败：${error?.message || '请重试'}`);
+      return false;
+    } finally { mobileMissionUi.saving = false; }
+  }
+
+  missionToggle.addEventListener('click', () => {
+    if (!state.session?.id) return;
+    mobileMissionUi.open = !mobileMissionUi.open;
+    renderMissionSection(state.session);
+    if (mobileMissionUi.open) void syncMobileMission(state.session.id, true);
+  });
+  missionPanel.addEventListener('input', event => {
+    if (event.target?.classList?.contains('sessions-mission-goal-input')) mobileMissionUi.draftGoal = event.target.value;
+  });
+  missionPanel.addEventListener('click', event => {
+    const btn = event.target?.closest?.('button[data-mission-action]');
+    if (!btn || !state.session?.id) return;
+    const action = btn.dataset.missionAction;
+    if (action === 'edit-goal') { mobileMissionUi.editing = true; renderMissionSection(state.session); }
+    else if (action === 'cancel-edit-goal') { mobileMissionUi.editing = false; mobileMissionUi.draftGoal = null; renderMissionSection(state.session); }
+    else if (action === 'save-goal') {
+      const goal = String(missionPanel.querySelector('.sessions-mission-goal-input')?.value || '').trim();
+      if (!goal) { showBanner('请填写一句话主线目标'); return; }
+      void saveMobileMission({ goal });
+    }
+  });
+  missionPanel.addEventListener('change', event => {
+    const box = event.target?.closest?.('input[data-mission-check]');
+    if (!box || !state.session?.id) return;
+    const mission = currentMobileMission(state.session);
+    const items = (Array.isArray(mission?.items) ? mission.items : []).map(item => ({
+      id: String(item.id || ''), text: String(item.text || ''), done: item.id === box.dataset.missionCheck ? box.checked : item.done === true,
+    }));
+    void saveMobileMission({ items });
   });
 
   const goList = () => {
@@ -1734,6 +1916,8 @@ export function mount(ctx) {
       return chip;
     }));
     renderQueuePanel(session);
+    renderMissionSection(session);
+    void syncMobileMission(session?.id);
   }
 
   // 运行状态行：忙时「正在运行 / 最近活动（工具调用带标题）/ 已运行时长」，空闲整行隐藏。
@@ -2198,10 +2382,12 @@ export function mount(ctx) {
   }
 
   function messageNode(message) {
-    const box = node('div', { className: `sessions-message${message.role === '主人' ? ' user' : ''}` }, [
-      node('span', { className: 'sessions-role', text: message.role || '会话' }),
+    const gateKind = mobileMissionGateKind(message.text);
+    const box = node('div', { className: `sessions-message${message.role === '主人' ? ' user' : ''}${gateKind ? ` sessions-gate-notice ${gateKind}` : ''}` }, [
+      ...(gateKind ? [] : [node('span', { className: 'sessions-role', text: message.role || '会话' })]),
       bubbleContent(message),
     ]);
+    if (gateKind) box.dataset.gateNotice = gateKind;
     if (message.at) box.appendChild(node('span', { className: 'sessions-time', text: message.at }));
     if (message.sendState === 'sending') box.appendChild(node('span', { className: 'sessions-time sessions-send-state', text: '发送中…' }));
     if (message.sendState === 'failed') {
