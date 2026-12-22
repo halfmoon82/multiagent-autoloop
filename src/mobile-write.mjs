@@ -107,6 +107,7 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'admin-platform-models-probe', method: 'GET', pattern: /^\/api\/mobile\/admin\/platform-models\/probe$/ },
   { key: 'session-queue-clear', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/queue\/clear$/ },
   { key: 'session-queue-update', method: 'PUT', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/queue\/([^/]+)$/ },
+  { key: 'session-mission-update', method: 'PUT', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/mission$/ },
   { key: 'session-queue-move', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/queue\/([^/]+)\/move$/ },
   { key: 'session-queue-remove', method: 'DELETE', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/queue\/([^/]+)$/ },
   { key: 'session-queue-steer', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/queue\/([^/]+)\/steer$/ },
@@ -568,14 +569,16 @@ async function sessionQueueRoute(res, url, route, ctx, body, req) {
     'session-queue-move': ['moveQueued', [id, itemId, String(body.direction ?? '')]],
     'session-queue-remove': ['removeQueued', [id, itemId]],
     'session-queue-steer': ['steerQueued', [id, itemId]],
+    'session-mission-update': ['updateMission', [id, body]],
   };
   const [method, args] = methods[route.key] || [];
   if (!method || typeof sessions?.[method] !== 'function') fail(503, '会话队列通道不可用');
+  const action = route.key === 'session-mission-update' ? 'session.mission' : 'session.queue';
   const fields = { sessionId: id, queueItemId: itemId, sourceDeviceId: ctx.device.id };
   let result;
   try { result = await sessions[method](...args); }
-  catch (error) { auditFailure(ctx, req, 'session.queue', fields); throw error; }
-  audit(ctx, req, 'session.queue', fields);
+  catch (error) { auditFailure(ctx, req, action, fields); throw error; }
+  audit(ctx, req, action, fields);
   jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
 }
 
@@ -1339,7 +1342,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'session-artifacts') return await sessionArtifactsRoute(res, url, route, ctx);
     if (route.key === 'session-artifact-file') return await sessionArtifactFileRoute(res, url, route, ctx);
     if (route.key === 'preview-ticket') return await previewTicketRoute(res, url, route, ctx);
-    if (route.key.startsWith('session-queue-')) return await sessionQueueRoute(res, url, route, ctx, body, req);
+    if (route.key.startsWith('session-queue-') || route.key === 'session-mission-update') return await sessionQueueRoute(res, url, route, ctx, body, req);
     jsonResponse(res, 501, { error: '该写操作尚未实现', route: route.key, declared: true });
   } catch (error) {
     writeError(res, error);

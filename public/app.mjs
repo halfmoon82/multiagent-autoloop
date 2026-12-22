@@ -16,6 +16,7 @@ import { createConnectionState } from './connection-state.mjs';
 import { isHarmonyShell, initHarmonyShellFlag, createHarmonyTopbar } from './harmony-topbar.mjs';
 import { createHarmonyDag, sourceAuditStartedToast } from './harmony-dag.mjs';
 import { createHarmonySession } from './harmony-session.mjs';
+import { initMissionDrawer } from './mission-drawer.mjs';
 const isMacDevice = location.protocol === 'nomoto:' && location.hostname === 'console';
 const state = { snapshot: null, rules: [], sessions: [], projects: [], excludedProjects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {}, sourceAudits: { active: [], pendingCards: [], history: [] }, harmonyOuterPane: 'list', harmonyOuterPview: 'plugin', harmonySubpaneMode: 'none', harmonySelectedDagRun: '', harmonyDagArchiveOpen: false, harmonySessionMetaOpen: {} };
 const dismissedQuotaKeys = new Set();
@@ -831,6 +832,16 @@ function renderSessionsChrome(sessions) {
 }
 // design:composer-status-line —— 状态行只剩一行变化的小字（最近活动 + 已运行时长），无胶囊无圆点；空闲整行隐藏。
 // 卡片被输入草稿/排队编辑钉住时不重建，这里就地只改这一行文字，输入与编辑不受打扰。
+initMissionDrawer({
+  api,
+  getSession: id => state.sessions.find(item => item.id === id) || null,
+  onUpdated: (id, mission) => {
+    state.sessions = state.sessions.map(item => item.id === id ? { ...item, mission: mission || item.mission || null } : item);
+    if (state.snapshot) render(); else renderSessionsStandalone();
+  },
+  onError: message => showActionError(message),
+});
+
 function syncComposerStatusLine(session) {
   const card = document.querySelector(`#session-workspace-body .session-card[data-session="${CSS.escape(session.id)}"]`);
   if (!card) return;

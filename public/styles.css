@@ -438,3 +438,35 @@ label.project-manage-row.muted{cursor:not-allowed}
 .switch-card .actions{border-top:0;padding-top:10px}
 .switch-divider{align-self:center;max-width:100%;background:var(--accent-soft);color:var(--accent-dark);border:1px solid #c4e4d8;border-radius:20px;padding:6px 14px;font-size:12px;font-weight:600;text-align:center;overflow-wrap:anywhere}
 .switch-target-select{max-width:180px}
+
+/* 主线抽屉（仅追加样式，不改顶栏/工具行原有规则） */
+.mission-drawer-trigger{border:1px solid #bfd7cd;background:#eff8f4;color:#0c5c4b;border-radius:8px;padding:2px 9px;min-height:26px;font-size:11.5px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:4px;white-space:nowrap;flex:none}
+.mission-drawer-trigger.open{background:#157a65;border-color:#157a65;color:#fff}
+.mission-drawer-trigger.warn{background:#fff3df;border-color:#ecd09a;color:#8a4b0d}
+.mission-drawer-mount{margin:0 0 8px}
+.mission-drawer{border:1px solid #cde0d8;border-radius:10px;background:#f4faf7;padding:9px 11px;display:flex;flex-direction:column;gap:6px;font-size:12px;margin:4px 0 8px;min-width:0}
+.mission-drawer.paused-hard{border-color:#ecd09a;background:#fff8eb}
+.mission-drawer.saving{opacity:.75}
+.mission-goal-line{font-weight:650;color:var(--ink);display:flex;justify-content:space-between;align-items:flex-start;gap:8px;overflow-wrap:anywhere}
+.mission-edit-link{border:0;background:none;color:var(--accent);font-size:11.5px;font-weight:600;cursor:pointer;padding:0;white-space:nowrap}
+.mission-goal-editor{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.mission-goal-input{flex:1 1 200px;min-width:0;padding:5px 8px;border:1px solid #9bc9ba;border-radius:6px;font-size:12px;background:#fff;color:var(--ink)}
+.mission-goal-save,.mission-goal-cancel{border:1px solid var(--line);background:#fff;color:var(--accent-dark);border-radius:6px;padding:3px 10px;font-size:12px;font-weight:600;cursor:pointer}
+.mission-goal-save{background:var(--accent);border-color:var(--accent);color:#fff}
+.mission-checklist{display:flex;flex-direction:column;gap:4px;margin:2px 0}
+.mission-check-item{display:flex;align-items:flex-start;gap:6px;cursor:pointer;line-height:1.45;overflow-wrap:anywhere}
+.mission-check-item input{margin-top:2px;accent-color:#157a65;flex:none}
+.mission-check-item.done .mission-check-text{text-decoration:line-through;color:#6f8078}
+.mission-bounds{display:flex;flex-direction:column;gap:5px}
+.mission-bound{background:rgba(255,255,255,.88);border:1px solid #dce8e2;border-radius:7px;padding:5px 8px;font-size:11.5px;color:#33473f}
+.mission-bound-title{font-weight:700;color:#0f4c3c;margin-bottom:2px}
+.mission-bound-owner .mission-bound-title{color:#8a4b0d}
+.mission-bound-text{white-space:pre-wrap;overflow-wrap:anywhere}
+.mission-hard-stop{border-radius:7px;padding:5px 8px;background:#fff3df;border:1px solid #ecd09a;color:#8a4b0d;font-size:11.5px;line-height:1.45;overflow-wrap:anywhere}
+.mission-empty-hint{font-size:11.5px;color:var(--muted)}
+.mission-gate-notice{border-radius:8px;padding:6px 10px;font-size:11.5px;line-height:1.45;align-self:stretch;border:1px solid #c3dfd4;border-left:3px solid #157a65;background:#eef7f4;color:#0f4c3c;overflow-wrap:anywhere}
+.mission-gate-notice.warn{background:#fff3df;border-color:#ecd09a;border-left-color:#c77818;color:#7c430b}
+.mission-gate-text{white-space:pre-wrap}
+html[data-shell="harmony"] .mission-drawer-trigger{height:28px;min-height:28px;padding:0 8px;font-size:11px}
+html[data-shell="harmony"] .mission-drawer-mount{margin:0}
+html[data-shell="harmony"] .mission-drawer{margin:4px 8px 0;padding:7px 9px}
