@@ -4,6 +4,8 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
+export const SCHEMA_2_ROLLOUT_AT = '2026-12-22T04:45:00.000Z';
+
 const HEX_64 = /^[0-9a-f]{64}$/;
 const VIEWPORT = /^\d+x\d+$/;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
@@ -47,8 +49,10 @@ function stringArray(value, label, { empty = false } = {}) {
   return [...new Set(value)];
 }
 
-function validateManifest(manifest) {
-  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest) || manifest.schema !== 1) fail('INVALID_DESIGN_MANIFEST', '设计清单 schema 必须为 1');
+export function validateManifest(manifest, { requireSchema2 = false } = {}) {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest) || (requireSchema2 ? manifest.schema !== 2 : !(manifest.schema === 1 || manifest.schema === 2))) {
+    fail('INVALID_DESIGN_MANIFEST', requireSchema2 ? '设计清单 schema 必须为 2' : '设计清单 schema 必须为 1 或 2');
+  }
   if (typeof manifest.designId !== 'string' || !manifest.designId.trim()) fail('INVALID_DESIGN_MANIFEST', '设计清单缺少 designId');
   if (!Array.isArray(manifest.artifacts) || manifest.artifacts.length === 0) fail('INVALID_DESIGN_MANIFEST', '设计产物 artifacts 必须是非空数组');
   for (const artifact of manifest.artifacts) {
@@ -65,12 +69,20 @@ function validateManifest(manifest) {
     stringArray(surface.states, `surface ${surface.id}.states`);
     stringArray(surface.interactions, `surface ${surface.id}.interactions`, { empty: true });
     stringArray(surface.referencePaths, `surface ${surface.id}.referencePaths`);
+    if (manifest.schema === 2) {
+      if (surface.change !== 'modify' && surface.change !== 'new') fail('INVALID_DESIGN_MANIFEST', `surface ${surface.id} 的 change 必须为 modify 或 new`);
+      if (surface.change === 'modify') {
+        if (typeof surface.comparisonPath !== 'string' || !surface.comparisonPath.trim()) fail('DESIGN_COMPARISON_MISSING', `surface ${surface.id} 为改现有界面（change=modify），缺少改动前/改动后对照文件 comparisonPath`);
+      } else if (surface.comparisonPath !== undefined && surface.comparisonPath !== null && (typeof surface.comparisonPath !== 'string' || !surface.comparisonPath.trim())) {
+        fail('INVALID_DESIGN_MANIFEST', `surface ${surface.id} 的 comparisonPath 必须是非空字符串`);
+      }
+    }
   }
 }
 
-export function loadDesignManifest({ projectRoot, manifestPath } = {}) {
+export function loadDesignManifest({ projectRoot, manifestPath, requireSchema2 = false } = {}) {
   const { data: manifest, relativePath } = readJson(projectRoot, manifestPath, '设计清单');
-  validateManifest(manifest);
+  validateManifest(manifest, { requireSchema2 });
   const artifactPaths = new Set();
   for (const artifact of manifest.artifacts) {
     const file = projectFile(projectRoot, artifact.path, '设计产物');
@@ -82,6 +94,19 @@ export function loadDesignManifest({ projectRoot, manifestPath } = {}) {
     for (const reference of surface.referencePaths) {
       const file = projectFile(projectRoot, reference, '设计参考图');
       if (!artifactPaths.has(file.relativePath)) fail('UNHASHED_DESIGN_REFERENCE', `referencePaths 必须包含在 artifacts 产物 hash 中：${reference}`);
+    }
+  }
+  if (manifest.schema === 2) {
+    for (const surface of manifest.surfaces) {
+      if (surface.comparisonPath === undefined || surface.comparisonPath === null) continue;
+      let comparison;
+      try {
+        comparison = projectFile(projectRoot, surface.comparisonPath, `surface ${surface.id} 改动对照文件`);
+      } catch (error) {
+        if (error?.code === 'DESIGN_FILE_MISSING') fail('DESIGN_COMPARISON_MISSING', `surface ${surface.id} 改动对照文件不存在：${surface.comparisonPath}`);
+        throw error;
+      }
+      if (!artifactPaths.has(comparison.relativePath)) fail('DESIGN_COMPARISON_UNHASHED', `surface ${surface.id} 的 comparisonPath 必须包含在 artifacts 产物 hash 中：${surface.comparisonPath}`);
     }
   }
   if (manifest.verifierPath !== undefined) {
@@ -96,13 +121,19 @@ export function loadDesignManifest({ projectRoot, manifestPath } = {}) {
   };
 }
 
-export function loadDesignBaseline({ projectRoot, manifestPath, approvalPath } = {}) {
+export function loadDesignBaseline({ projectRoot, manifestPath, approvalPath, schema2Cutoff = SCHEMA_2_ROLLOUT_AT, allowLegacySchema1 = false } = {}) {
   const loaded = loadDesignManifest({ projectRoot, manifestPath });
   const { data: approval, relativePath: normalizedApproval } = readJson(projectRoot, approvalPath, '设计批准记录');
   if (!approval || approval.schema !== 1 || !HEX_64.test(String(approval.designDigest || '')) || !Number.isFinite(Date.parse(approval.confirmedAt))) {
     fail('DESIGN_APPROVAL_INVALID', '设计批准记录必须包含 schema=1、designDigest 与有效 confirmedAt');
   }
   if (approval.designDigest !== loaded.designDigest) fail('DESIGN_APPROVAL_MISMATCH', '设计批准记录 designDigest 与当前设计清单不一致，请重新确认');
+  if (loaded.manifest.schema === 1 && !allowLegacySchema1) {
+    const cutoffMs = Date.parse(schema2Cutoff);
+    if (Number.isFinite(cutoffMs) && Date.parse(approval.confirmedAt) >= cutoffMs) {
+      fail('INVALID_DESIGN_MANIFEST', '新计划的设计清单 schema 必须为 2（仅批准时间早于门禁上线的旧计划兼容 schema 1）');
+    }
+  }
   return { ...loaded, approvalPath: normalizedApproval, approval: JSON.parse(JSON.stringify(approval)), readOnlyPaths: [...loaded.readOnlyPaths, normalizedApproval] };
 }
 
