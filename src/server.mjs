@@ -2263,6 +2263,7 @@ async function handleApi(config, req, res, url) {
       cumulativeByRule: usage?.byRule,
       historicalProjects: usage?.projects,
       todayRuns: settled.todayRuns,
+      todayCompletionRuns: settled.todayCompletionRuns,
       todayIncomplete: settled.incomplete,
       todayBackfillPending: settled.backfillPending,
     }));

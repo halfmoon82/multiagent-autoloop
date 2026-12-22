@@ -442,7 +442,10 @@ export function filterSnapshotByProject(fullSnapshot, filter, filterModel) {
   const lines = fullSnapshot.state
     ? byProject(fullSnapshot.state.lines || [], filter, item => projectByRule.get(item?.name) || '')
     : [];
-  const projectToday = byProject(fullSnapshot.projectUsage?.projects || [], filter, item => item?.project)[0]?.today;
+  const projectUsage = byProject(fullSnapshot.projectUsage?.projects || [], filter, item => item?.project)[0];
+  const projectToday = projectUsage?.today;
+  const totals = overviewTotalsFromLines(lines);
+  if (Number.isInteger(projectUsage?.doneToday)) totals.doneToday = projectUsage.doneToday;
   const state = fullSnapshot.state ? {
     ...fullSnapshot.state,
     ...(projectToday?.billing ? { spending: { today: projectToday } } : {}),
@@ -451,7 +454,7 @@ export function filterSnapshotByProject(fullSnapshot, filter, filterModel) {
     lines,
     // 待复查与网页 timersForProject 同口径：按规则所属项目过滤。
     timers: byProject(fullSnapshot.state.timers || [], filter, item => projectByRule.get(item?.rule) || ''),
-    totals: overviewTotalsFromLines(lines),
+    totals,
   } : null;
   return {
     ...fullSnapshot,

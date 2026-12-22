@@ -751,7 +751,7 @@ export async function settleTodayHubRuns({ config, frontState = null, now = null
       ? await config.usageProjector.project(input)
       : projectUsageRuns({ ...input, config });
     const doneToday = today === null ? null : today.filter(run => ['done', 'nothing'].includes(run.state)).length;
-    return { state, ...projection, doneToday, incomplete, backfillPending, now: referenceNow, timeZone: tz };
+    return { state, ...projection, doneToday, todayCompletionRuns: today, incomplete, backfillPending, now: referenceNow, timeZone: tz };
   };
 
   if (!frontState && config && typeof config === 'object') {
