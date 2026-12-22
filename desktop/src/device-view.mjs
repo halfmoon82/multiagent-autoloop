@@ -57,7 +57,7 @@ export function desktopDevicePath(method, pathname) {
   return match ? deviceApi + route.replace(match[1], match[2]) : null;
 }
 
-const csp = "default-src 'self' nomoto://console; connect-src 'self' nomoto://console; img-src 'self' nomoto://console data: blob:; style-src 'self' nomoto://console 'unsafe-inline'; frame-src 'self' nomoto://console; object-src 'none'; base-uri 'none'; form-action 'none'";
+const csp = "default-src 'self' nomoto://console; connect-src 'self' nomoto://console; img-src 'self' nomoto://console data: blob:; media-src 'self' nomoto://console data: blob:; style-src 'self' nomoto://console 'unsafe-inline'; frame-src 'self' nomoto://console; object-src 'none'; base-uri 'none'; form-action 'none'";
 
 const MAX_JSON_BYTES = 32 * 1024 * 1024;
 
@@ -153,7 +153,7 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
           if (!html.ok) return fail(html.status, '预览内容不可用');
           return new Response(html.body, { headers: {
             'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
-            'content-security-policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:",
+            'content-security-policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data: blob:",
           } });
         } catch { return fail(502, '无法读取控制台预览'); }
       }
