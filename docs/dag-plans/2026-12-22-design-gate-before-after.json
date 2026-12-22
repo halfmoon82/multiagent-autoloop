@@ -1,0 +1,37 @@
+{
+  "plan_id": "2026-12-22-design-gate-before-after",
+  "title": "设计稿门禁：改现有界面必须交付改动前/改动后对照（schema 2 清单校验、提示词、鸿蒙与 Mac UI 识别）",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-22",
+  "decisionRef": "docs/fix-ledger.jsonl decision-design-gate-before-after-20261222；opt-chain:opt-432f49f2eca7e3725c0f6338 设计挑战补漏；2026-12-22 主人在控制台界面确认计划并放行落盘",
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "nodes": [
+    {
+      "id": "design-gate-before-after",
+      "title": "设计稿门禁增加改动前/改动后对照：schema 2 change/comparisonPath 校验、DESIGN_COMPARISON_MISSING、提示词与 isUiNode 补鸿蒙/Mac",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD docs/2026-12-22-design-gate-before-after-prd.md 第 3–5、7 节；范例 docs/2026-12-21-harmony-v7-before-after.pdf；src/design-baseline.mjs validateManifest、src/dag-plan.mjs isUiNode、src/design-publish.mjs、src/scheduling-session.mjs【设计稿门禁·落盘契约】。 设计主稿 docs/2026-12-21-harmony-v7-before-after.pdf；PRD docs/2026-12-21-harmony-v7-prd.md；对照索引 docs/2026-12-21-harmony-v7-before-after.md；计划 docs/dag-plans/2026-12-22-harmony-v7.json。改动只在生产页面上做，需求没提的元素保持原样、保留原逻辑。worker 须在 .worktrees/<任务名> 独立 worktree 开发，命令 cwd 不出项目工作区、不写 /tmp。",
+        "output": "设计清单 schema 2：每个 surface 必填 change（modify|new），modify 必带 comparisonPath 且纳入 artifacts hash，缺失拒绝 DESIGN_COMPARISON_MISSING（写出 surface id），change 非法 INVALID_DESIGN_MANIFEST；发布、计划预检、新建 DAG 三处共用同一校验；schema 1 旧快照照常恢复执行，批准时间早于上线的 schema 1 计划仍可建链，其余新计划只收 schema 2；isUiNode 补 harmony/**/*.ets、harmony/**/rawfile/**、desktop/src 界面文件；提示词写入 PRD 第 3 节规则（含 PDF ≤5MiB 供控制台确认）；docs/scheduling-contract.md 与 AGENTS.md §10 各补一句；可选 scripts/design-compare.mjs 生成单文件对照 HTML（无本机路径）。",
+        "error_behavior": "验证未过时定位原因后修复；同一原因累计 3 次失败按 AGENTS.md §4.9 换打法；不扩大写范围，不改需求未提及的界面与逻辑。",
+        "acceptance_example": "modify 缺对照时预检与新建 DAG 都被拒且不创建 run；改对照文件后原批准失效；new 不要求对照；只声明 .ets 的 UI 节点缺设计基线被拒；schema 1 旧快照与早批准计划仍可运行；npm test 全部通过。",
+        "files": [
+          "src/design-baseline.mjs",
+          "src/dag-plan.mjs",
+          "src/design-publish.mjs",
+          "src/scheduling-session.mjs",
+          "docs/scheduling-contract.md",
+          "AGENTS.md",
+          "scripts/design-compare.mjs",
+          "test/design-baseline.test.mjs",
+          "test/design-gate-integration.test.mjs"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,368 @@
+{
+  "plan_id": "2026-12-22-harmony-v7",
+  "title": "鸿蒙 Pura X Max 第七版：顶部合一行、总览与 DAG 页重组、会话层级照安卓、全类型产物与全屏预览、离线超时提示统一",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-22",
+  "decisionRef": "docs/fix-ledger.jsonl decision-harmony-v7-scope-20261221、decision-artifacts-any-type-inline-media-20261221、decision-harmony-v7-top-row-rules-20261222、decision-harmony-v7-overview-no-progress-20261222、decision-archive-no-confirm-20261222、decision-preview-fullscreen-20261222、decision-offline-hint-after-timeout-20261222、decision-harmony-v7-top-row-brand-stack-conn-route-20261222、decision-harmony-v7-progress-to-dag-page-20261222、decision-archive-no-confirm-all-clients-20261222；决策卡 artifact-swipe-action；opt-chain:opt-432f49f2eca7e3725c0f6338 只读设计挑战补漏；2026-12-22 主人在控制台界面确认计划并放行落盘",
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "design": {
+    "manifestPath": "docs/design/2026-12-22-harmony-v7/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-22-harmony-v7/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "artifact-all-types",
+      "title": "产物放开全部文件类型：五处统一资格判断，先归属后排序再截断 50 项",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD R8、§9.2「全类型产物」；src/artifacts.mjs ARTIFACT_EXTENSIONS 白名单与回退扫描、轮次快照、显式登记、读取、下载五处资格判断。 设计主稿 docs/2026-12-21-harmony-v7-before-after.pdf；PRD docs/2026-12-21-harmony-v7-prd.md；对照索引 docs/2026-12-21-harmony-v7-before-after.md；计划 docs/dag-plans/2026-12-22-harmony-v7.json。改动只在生产页面上做，需求没提的元素保持原样、保留原逻辑。worker 须在 .worktrees/<任务名> 独立 worktree 开发，命令 cwd 不出项目工作区、不写 /tmp。",
+        "output": "去掉扩展名白名单，保留 3 层、50 项、300MB、跳过隐藏目录与 node_modules；五处共用一个资格函数，先按会话归属过滤，再排序（显式交付优先），最后截断 50；超下载上限照常列出并标「超过上限」不可下载；网页与安卓产物列表展示该状态。",
+        "error_behavior": "验证未过时定位原因后修复；同一原因累计 3 次失败按 AGENTS.md §4.9 换打法；不扩大写范围，不改需求未提及的界面与逻辑。",
+        "acceptance_example": "会话工作目录放 .parquet/.exe/.mp3/无扩展名文件，网页与安卓产物列表都列出并可下载；共享目录下的并行会话互不串产物；超过 50 项时显式交付在前；超限文件标「超过上限」。npm test、npm run test:browser 通过。",
+        "files": [
+          "src/artifacts.mjs",
+          "src/scheduling-session.mjs",
+          "src/mobile-write.mjs",
+          "public/views.mjs",
+          "mobile/app/www/pages/artifacts.mjs",
+          "test/artifacts.test.mjs",
+          "test/mobile-artifacts.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "v7-artifacts-all-types"
+          ]
+        }
+      }
+    },
+    {
+      "id": "session-archive-artifacts",
+      "title": "会话归档保留产物清单：关闭时快照产物，归档后可列出、预览、下载",
+      "depends_on": [
+        "artifact-all-types"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD §9.1 阻断项 3、R7「产物随会话归档」；src/scheduling-session.mjs #resolveArtifactSession 对已关闭会话只返回显式产物；src/session-archive.mjs 存档。 设计主稿 docs/2026-12-21-harmony-v7-before-after.pdf；PRD docs/2026-12-21-harmony-v7-prd.md；对照索引 docs/2026-12-21-harmony-v7-before-after.md；计划 docs/dag-plans/2026-12-22-harmony-v7.json。改动只在生产页面上做，需求没提的元素保持原样、保留原逻辑。worker 须在 .worktrees/<任务名> 独立 worktree 开发，命令 cwd 不出项目工作区、不写 /tmp。",
+        "output": "关闭会话时把当时发现的产物清单（路径、大小、时间、所属轮次）写进会话存档；归档后按清单列出、预览、下载；原文件已不在时条目标「原文件已不在工作区」并禁用下载，不报错不消失。注意 public/archive-view.mjs 是归档 DAG 入口，不是会话归档。",
+        "error_behavior": "验证未过时定位原因后修复；同一原因累计 3 次失败按 AGENTS.md §4.9 换打法；不扩大写范围，不改需求未提及的界面与逻辑。",
+        "acceptance_example": "选一份只由轮次快照发现的产物，关闭会话并重启服务后仍能列出、预览、下载；删除原文件后条目保留且下载禁用。npm test、npm run test:browser 通过。",
+        "files": [
+          "src/scheduling-session.mjs",
+          "src/session-archive.mjs",
+          "public/app.mjs",
+          "test/session-archive.test.mjs",
+          "test/archive-artifacts.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "v7-archived-session-artifacts"
+          ]
+        }
+      }
+    },
+    {
+      "id": "media-range",
+      "title": "媒体传输：三条下载路由补单段 Range（206/416），设备会话改可内联，Mac 共用预览类型判定",
+      "depends_on": [
+        "artifact-all-types"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD §9.2「媒体传输与全屏预览」、工程缺口；src/mobile-write.mjs 已有 Range 实现可参照；desktop/src/device-view.mjs 内联类型表。 设计主稿 docs/2026-12-21-harmony-v7-before-after.pdf；PRD docs/2026-12-21-harmony-v7-prd.md；对照索引 docs/2026-12-21-harmony-v7-before-after.md；计划 docs/dag-plans/2026-12-22-harmony-v7.json。改动只在生产页面上做，需求没提的元素保持原样、保留原逻辑。worker 须在 .worktrees/<任务名> 独立 worktree 开发，命令 cwd 不出项目工作区、不写 /tmp。",
+        "output": "网页会话、网页归档、设备归档三条下载路由支持单段 Range，返回 206，越界 416；设备会话 Range 改为可内联；内联类型表补音频，SVG 只按图片显示；服务端与 Mac 共用同一份「预览类型 / 回退」判定；desktop/package.json 测试清单补上 desktop-downloads.test.mjs。",
+        "error_behavior": "验证未过时定位原因后修复；同一原因累计 3 次失败按 AGENTS.md §4.9 换打法；不扩大写范围，不改需求未提及的界面与逻辑。",
+        "acceptance_example": "mp4 拖动进度请求返回 206 且字节正确，越界返回 416；SVG 不作为 HTML 执行；desktop 下 npm test 包含并通过 desktop-downloads.test.mjs；npm test 通过。",
+        "files": [
+          "src/server.mjs",
+          "src/mobile-write.mjs",
+          "src/archive-artifacts.mjs",
+          "desktop/src/device-view.mjs",
+          "desktop/package.json",
+          "test/artifact-download-api.test.mjs",
+          "desktop/test/desktop-downloads.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "attachment-all-types",
+      "title": "附件放开全部类型：网页与安卓四个输入点加鸿蒙两处系统选择器，单个 5MB 合计 30MB 逐个提示",
+      "depends_on": [
+        "media-range"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD R8、§9.2 附件四个网页输入点（网页和安卓各自的会话内、新建会话）外加鸿蒙两处系统选择器；public/views.mjs accept 限制。 设计主稿 docs/2026-12-21-harmony-v7-before-after.pdf；PRD docs/2026-12-21-harmony-v7-prd.md；对照索引 docs/2026-12-21-harmony-v7-before-after.md；计划 docs/dag-plans/2026-12-22-harmony-v7.json。改动只在生产页面上做，需求没提的元素保持原样、保留原逻辑。worker 须在 .worktrees/<任务名> 独立 worktree 开发，命令 cwd 不出项目工作区、不写 /tmp。",
+        "output": "各输入点 accept 放开全部类型；保留单个 5MB、合计 30MB 上限，超限文件逐个提示未添加；鸿蒙系统选择器不再限定类型；服务端附件接收同口径。",
+        "error_behavior": "验证未过时定位原因后修复；同一原因累计 3 次失败按 AGENTS.md §4.9 换打法；不扩大写范围，不改需求未提及的界面与逻辑。",
+        "acceptance_example": "网页、安卓、鸿蒙会话内与新建会话都能附加 .parquet/.exe/无扩展名文件；6MB 文件单独提示未添加，其余照常发送。npm test、npm run test:browser 通过。",
+        "files": [
+          "public/views.mjs",
+          "mobile/app/www/pages/sessions.mjs",
+          "harmony/entry/src/main/ets/NativeCapabilities.ets",
+          "src/mobile-write.mjs",
+          "test/mobile-newsession-attach.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "v7-attachments-all-types"
+          ]
+        }
+      }
+    },
+    {
+      "id": "harmony-native-write-auth",
+      "title": "鸿蒙取消运行写入路由与操作级生物识别（放行计划、取消 DAG），系统分享与震动反馈",
+      "depends_on": [
+        "attachment-all-types"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "complex",
+      "contract": {
+        "input": "PRD R7、§9.1 阻断项 2；POST /api/dag-runs/:id/cancel 未在 NomotoSchemeHandler.ets 与 src/mobile-write.mjs 写入表登记。 设计主稿 docs/2026-12-21-harmony-v7-before-after.pdf；PRD docs/2026-12-21-harmony-v7-prd.md；对照索引 docs/2026-12-21-harmony-v7-before-after.md；计划 docs/dag-plans/2026-12-22-harmony-v7.json。改动只在生产页面上做，需求没提的元素保持原样、保留原逻辑。worker 须在 .worktrees/<任务名> 独立 worktree 开发，命令 cwd 不出项目工作区、不写 /tmp。",
+        "output": "新增取消运行写入路由，沿用设备鉴权、动作允许列表和审计；放行计划、取消运行用操作级指纹/人脸确认，未录入时退回系统锁屏密码，不能用应用 PIN 代替；认证失败、取消、中途切换控制台或对象变化都不发写请求并提示「验证未通过，操作未执行」；运行详情其他写按钮在鸿蒙隐藏；产物分享调起系统分享面板；发送成功轻震一次、失败连震两次。",
+        "error_behavior": "验证未过时定位原因后修复；同一原因累计 3 次失败按 AGENTS.md §4.9 换打法；不扩大写范围，不改需求未提及的界面与逻辑。 安全相关：写入路由必须走现有鉴权与允许列表，不新增绕过路径；高风险判断不清时停下报告。",
+        "acceptance_example": "分别测「确认设计稿」「放行计划」「取消运行」：认证通过才发请求，失败/取消不发；未登记设备调用取消路由被拒并留审计；node scripts/build-harmony.mjs --unsigned-verify、npm test 通过；签名机 Pura X Max 真机复核生物识别与分享。",
+        "files": [
+          "src/mobile-write.mjs",
+          "harmony/entry/src/main/ets/NomotoSchemeHandler.ets",
+          "harmony/entry/src/main/ets/NativeCapabilities.ets",
+          "scripts/build-harmony.mjs",
+          "test/mobile-write-api.test.mjs",
+          "test/harmony-stage-shell.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "v7-harmony-native-auth-share"
+          ]
+        }
+      }
+    },
+    {
+      "id": "preview-fullscreen",
+      "title": "预览打开即全屏：网页、Mac、安卓、鸿蒙内外屏，顶栏返回/文件名/下载/分享，鸿蒙先查大小再读",
+      "depends_on": [
+        "session-archive-artifacts",
+        "harmony-native-write-auth"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "complex",
+      "contract": {
+        "input": "PRD R9、§9.2「媒体传输与全屏预览」；对照图 12、15；media-range 提供的 Range 与内联判定。 设计主稿 docs/2026-12-21-harmony-v7-before-after.pdf；PRD docs/2026-12-21-harmony-v7-prd.md；对照索引 docs/2026-12-21-harmony-v7-before-after.md；计划 docs/dag-plans/2026-12-22-harmony-v7.json。改动只在生产页面上做，需求没提的元素保持原样、保留原逻辑。worker 须在 .worktrees/<任务名> 独立 worktree 开发，命令 cwd 不出项目工作区、不写 /tmp。",
+        "output": "各端预览打开即全屏，顶栏「‹ 返回 / 文件名 / 下载 / 分享」；视频原生控件含拖动、倍速、音量、全屏；音频卡片播放器（原生控件，波形不作要求），离开预览自动暂停；图片可缩放；HTML 全屏且仍在沙箱；其他类型显示图标、名称、大小与「下载 / 用系统打开 / 分享」，可执行文件不运行；鸿蒙原生预览先查大小再读，不先整读再判 20MiB；App 内 CSP media-src 允许控制台来源。",
+        "error_behavior": "验证未过时定位原因后修复；同一原因累计 3 次失败按 AGENTS.md §4.9 换打法；不扩大写范围，不改需求未提及的界面与逻辑。",
+        "acceptance_example": "网页、Mac、安卓、鸿蒙内外屏预览 mp4、m4a、png、html 都全屏打开并在预览内播放/显示；拖动进度生效；退出或折叠时停播；.exe/.hap 只给下载、用系统打开、分享。npm test、npm run test:browser、desktop npm test、node scripts/build-harmony.mjs --unsigned-verify 通过。",
+        "files": [
+          "public/app.mjs",
+          "public/views.mjs",
+          "public/styles.css",
+          "mobile/app/www/pages/artifacts.mjs",
+          "mobile/app/www/pages/artifacts.css",
+          "desktop/src/device-view.mjs",
+          "harmony/entry/src/main/ets/NativeCapabilities.ets",
+          "test/browser-harmony-pura.spec.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "v7-preview-fullscreen"
+          ]
+        }
+      }
+    },
+    {
+      "id": "offline-timer",
+      "title": "离线提示统一约 15 秒计时：超时前静默重试，超时后按原因提示，三端一致",
+      "depends_on": [
+        "preview-fullscreen"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD R1、§9.2「离线计时统一」；安卓 mobile/app/www/shell.mjs 断网立即置离线、Mac desktop/src/main.mjs 加载失败立即标离线、鸿蒙 EntryAbility.ets 与 rawfile/shell.mjs 路由离线直接弹横幅。 设计主稿 docs/2026-12-21-harmony-v7-before-after.pdf；PRD docs/2026-12-21-harmony-v7-prd.md；对照索引 docs/2026-12-21-harmony-v7-before-after.md；计划 docs/dag-plans/2026-12-22-harmony-v7.json。改动只在生产页面上做，需求没提的元素保持原样、保留原逻辑。worker 须在 .worktrees/<任务名> 独立 worktree 开发，命令 cwd 不出项目工作区、不写 /tmp。",
+        "output": "三端都走同一个约 15 秒计时：超时前不提示、内容照常、写操作照常排队；超时后才提示「正在重连」「手机网络不通」（Mac「这台电脑没有网络」）「控制台没有回应：<主机名>」，带立即重试、切换主机；内容保留变浅，任何一次成功立即恢复；首次连接、切换控制台、缓存响应、恢复同一口径；网页只有「正在重连」与「控制台没有回应」。",
+        "error_behavior": "验证未过时定位原因后修复；同一原因累计 3 次失败按 AGENTS.md §4.9 换打法；不扩大写范围，不改需求未提及的界面与逻辑。",
+        "acceptance_example": "单次请求超时（<15 秒）不出提示；控制台停止响应满 15 秒出提示且内容仍在，恢复后自动在线；系统断网显示网络不通；鸿蒙、安卓、Mac 一致。npm test、npm run test:browser、desktop npm test 通过。",
+        "files": [
+          "mobile/app/www/shell.mjs",
+          "desktop/src/main.mjs",
+          "harmony/entry/src/main/ets/EntryAbility.ets",
+          "harmony/entry/src/main/resources/rawfile/shell.mjs",
+          "public/app.mjs",
+          "test/mobile-session-offline-resilience.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "v7-offline-hint-after-timeout"
+          ]
+        }
+      }
+    },
+    {
+      "id": "close-no-confirm",
+      "title": "关闭/归档会话所有客户端去掉确认框，直接归档并给一条轻提示",
+      "depends_on": [
+        "offline-timer"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "light",
+      "contract": {
+        "input": "PRD R7、§9.1 阻断项 3 运行中关闭；public/app.mjs:1379 关闭调度会话 confirm、:1543 归档会话 confirm；安卓行内确认。 设计主稿 docs/2026-12-21-harmony-v7-before-after.pdf；PRD docs/2026-12-21-harmony-v7-prd.md；对照索引 docs/2026-12-21-harmony-v7-before-after.md；计划 docs/dag-plans/2026-12-22-harmony-v7.json。改动只在生产页面上做，需求没提的元素保持原样、保留原逻辑。worker 须在 .worktrees/<任务名> 独立 worktree 开发，命令 cwd 不出项目工作区、不写 /tmp。",
+        "output": "网页、Mac、安卓、鸿蒙关闭会话与归档会话不弹确认、不验证，直接归档；运行中关闭时一条轻提示：本地 ACP「已归档，进行中的一轮已停止」，Hub「已归档，进行中的一轮会继续」；其他确认（立即运行、停止轮次、放行计划、清空队列等）不变。",
+        "error_behavior": "验证未过时定位原因后修复；同一原因累计 3 次失败按 AGENTS.md §4.9 换打法；不扩大写范围，不改需求未提及的界面与逻辑。",
+        "acceptance_example": "各端点关闭/归档无确认框，会话进入「已归档」且转录保留；运行中关闭出对应轻提示；其余 confirm 未变。npm test、npm run test:browser 通过。",
+        "files": [
+          "public/app.mjs",
+          "mobile/app/www/pages/sessions.mjs",
+          "test/browser-archive.spec.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "v7-close-archive-no-confirm"
+          ]
+        }
+      }
+    },
+    {
+      "id": "harmony-topbar-overview",
+      "title": "鸿蒙顶部合一行 57px（两层品牌、控制台下拉、连接颜色加方式）与总览去掉项目任务进度",
+      "depends_on": [
+        "close-no-confirm"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD R6、R2、§9.2「顶部行补充」；对照图 01–04；harmony rawfile shell.mjs formatRouteBadgeText（custom-domain/p2p/relay）。 设计主稿 docs/2026-12-21-harmony-v7-before-after.pdf；PRD docs/2026-12-21-harmony-v7-prd.md；对照索引 docs/2026-12-21-harmony-v7-before-after.md；计划 docs/dag-plans/2026-12-22-harmony-v7.json。改动只在生产页面上做，需求没提的元素保持原样、保留原逻辑。worker 须在 .worktrees/<任务名> 独立 worktree 开发，命令 cwd 不出项目工作区、不写 /tmp。",
+        "output": "原生壳第 1 行与网页 topbar 合成一行 57px：品牌两层（Logo+NoMoTo ／ powered by halfmoon82+☆）｜控制台下拉（末项「＋ 添加控制台」）｜全部项目▾｜管理项目（含新建项目）｜全部（有筛选时）｜●连接方式｜刷新｜下载｜通知｜设置；绿写自有域名/点对点/官方中转，无方式写「在线」，黄「重连中」，红「已断开」；无点对点直连徽标、无「已连接」、无单独新建项目＋、远端无设备授权；文字 ≤4 字；外屏手动滑不自动滚。总览移除项目任务进度整块；费用与 Token 单独一行在四格上方；「今日完成」注释改「今天已完成的轮次」。",
+        "error_behavior": "验证未过时定位原因后修复；同一原因累计 3 次失败按 AGENTS.md §4.9 换打法；不扩大写范围，不改需求未提及的界面与逻辑。",
+        "acceptance_example": "内屏标准字号一行放下（scrollWidth ≤ clientWidth），外屏可手动滑；内外屏总览无「项目任务进度」；常规网页（非 harmony 壳）顶部与总览零变化。npm test、npm run test:browser、node scripts/build-harmony.mjs --unsigned-verify 通过。",
+        "files": [
+          "public/app.mjs",
+          "public/views.mjs",
+          "public/styles.css",
+          "harmony/entry/src/main/resources/rawfile/shell.mjs",
+          "harmony/entry/src/main/resources/rawfile/shell.css",
+          "harmony/entry/src/main/resources/rawfile/shell.html",
+          "test/browser-harmony-pura.spec.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "v7-harmony-top-row",
+            "v7-harmony-overview"
+          ]
+        }
+      }
+    },
+    {
+      "id": "harmony-dag-page",
+      "title": "鸿蒙 DAG 页：环顶圆点滑动切换、承接串行链/体检/已归档环与体检入口、运行详情放开",
+      "depends_on": [
+        "harmony-topbar-overview"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "complex",
+      "contract": {
+        "input": "PRD R2（迁入内容与顺序）、R3；对照图 05–07；public/app.mjs buildHarmonyDagModel 只含 DAG run。 设计主稿 docs/2026-12-21-harmony-v7-before-after.pdf；PRD docs/2026-12-21-harmony-v7-prd.md；对照索引 docs/2026-12-21-harmony-v7-before-after.md；计划 docs/dag-plans/2026-12-22-harmony-v7.json。改动只在生产页面上做，需求没提的元素保持原样、保留原逻辑。worker 须在 .worktrees/<任务名> 独立 worktree 开发，命令 cwd 不出项目工作区、不写 /tmp。",
+        "output": "DAG 页从上到下：工具栏（新建 DAG、🔍 源码优化体检）→ 在途 DAG 环 → 串行任务链 → 源码体检进度与历史 → 已归档任务环；体检启动提示改「进度在 DAG 页」；去掉切换胶囊，环顶圆点与「n / N」，环上左右滑切换不循环、到头回弹、页面不写「不循环」；右侧节点详情不变，「查看运行详情 →」贴其顶部，进入复用网页运行详情视图并有「‹ 返回 DAG」回到原那条；运行详情的取消运行走 harmony-native-write-auth 的生物识别与写入路由，其他写按钮隐藏。",
+        "error_behavior": "验证未过时定位原因后修复；同一原因累计 3 次失败按 AGENTS.md §4.9 换打法；不扩大写范围，不改需求未提及的界面与逻辑。",
+        "acceptance_example": "鸿蒙 DAG 页无胶囊、有环顶圆点，滑动切换到头不循环；工具栏有源码优化体检；串行链、体检历史、已归档环出现在 DAG 页；查看运行详情进入并返回原 DAG；常规网页零变化。npm test、npm run test:browser 通过。",
+        "files": [
+          "public/app.mjs",
+          "public/dag-views.mjs",
+          "public/dag.css",
+          "public/progress-view.mjs",
+          "test/browser-harmony-pura.spec.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "v7-harmony-dag-page"
+          ]
+        }
+      }
+    },
+    {
+      "id": "harmony-session-layers",
+      "title": "鸿蒙会话层级：内屏产物移到会话下方与右侧栏运行详情，外屏各层照安卓（保留插件、收起、折叠、归档勾选）",
+      "depends_on": [
+        "harmony-dag-page"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "complex",
+      "contract": {
+        "input": "PRD R4、R5、R7（左滑归档、下拉刷新）、§9.2「外屏逐层验收」；对照图 08–12。 设计主稿 docs/2026-12-21-harmony-v7-before-after.pdf；PRD docs/2026-12-21-harmony-v7-prd.md；对照索引 docs/2026-12-21-harmony-v7-before-after.md；计划 docs/dag-plans/2026-12-22-harmony-v7.json。改动只在生产页面上做，需求没提的元素保持原样、保留原逻辑。worker 须在 .worktrees/<任务名> 独立 worktree 开发，命令 cwd 不出项目工作区、不写 /tmp。",
+        "output": "内屏产物区在对话与输入框下方，文件名完整可换行；右侧栏只留本会话 DAG 环与「查看运行详情 →」。外屏会话列表、详情（对话/产物分段）、更多菜单按安卓布局与文案，保留 🔌 插件 (n)、「⇤ 收起」、卡片折叠摘要、归档勾选，底部仍是鸿蒙 5 标签；会话卡片左滑露出红色「归档」，点击或滑过约 60% 直接归档；会话列表与产物列表下拉刷新；产物列表不做左滑。",
+        "error_behavior": "验证未过时定位原因后修复；同一原因累计 3 次失败按 AGENTS.md §4.9 换打法；不扩大写范围，不改需求未提及的界面与逻辑。",
+        "acceptance_example": "外屏逐层核对搜索、收起、折叠摘要、归档勾选与返回路径，结构文案与安卓一致；内屏最长产物名完整显示；左滑归档与下拉刷新可用；常规网页零变化。npm test、npm run test:browser、node scripts/build-harmony.mjs --unsigned-verify 通过。",
+        "files": [
+          "public/app.mjs",
+          "public/views.mjs",
+          "public/styles.css",
+          "test/browser-harmony-pura.spec.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "v7-harmony-inner-session",
+            "v7-harmony-outer-session-layers"
+          ]
+        }
+      }
+    },
+    {
+      "id": "integration-review",
+      "title": "只读整合审阅：11 个业务节点合并证据、12 设计面对照主稿、三端离线与预览一致性、鸿蒙无签名编译与安卓/网页/Mac 零回归",
+      "depends_on": [
+        "artifact-all-types",
+        "session-archive-artifacts",
+        "media-range",
+        "attachment-all-types",
+        "harmony-native-write-auth",
+        "preview-fullscreen",
+        "offline-timer",
+        "close-no-confirm",
+        "harmony-topbar-overview",
+        "harmony-dag-page",
+        "harmony-session-layers"
+      ],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "standard",
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "全部 11 个业务节点实际合入 main 的提交与独立审阅结论；设计主稿 docs/2026-12-21-harmony-v7-before-after.pdf 与设计清单 docs/design/2026-12-22-harmony-v7/design-manifest.json；PRD docs/2026-12-21-harmony-v7-prd.md §6 成功标准与 §9 补漏清单。",
+        "output": "1) 逐节点核对合入 main 的 PR、commit SHA 与 P0–P2 清零证据。2) 对照 12 个设计面逐项核对改动点与「完整保留」清单，确认需求未提的元素没被改。3) 核对 PRD §6 成功标准 1–11，三端离线计时与全屏预览一致，鸿蒙取消运行写入路由走鉴权与审计。4) 复跑 npm test、npm run test:browser、desktop npm test、node scripts/build-harmony.mjs --unsigned-verify、git diff --check，输出只读整合审阅报告与签名机 Pura X Max 真机终验步骤（折叠视口、系统选择器、分享、生物识别、媒体播放）。",
+        "error_behavior": "发现满足拦截三条件的 P0–P2 缺陷、跨节点错位或设计面偏离时，按整合审阅返工契约报 waiting(anchor=upstream) 触发修复复审；全程工作区只读，临时文件不写 /tmp。",
+        "acceptance_example": "输出完整只读整合审阅报告：列出 11 个节点合并 PR 与 SHA、12 设计面核对结果、五套验收命令通过数、零回归证据与真机终验步骤；工作区零修改。",
+        "files": []
+      }
+    }
+  ]
+}

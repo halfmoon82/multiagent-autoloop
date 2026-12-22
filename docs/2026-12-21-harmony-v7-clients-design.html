@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>可交互设计稿（待确认）：第七版离线提示与产物预览 · 安卓 App / Mac 客户端 / 网页</title>
+<style>
+:root{--bg:#ecf2ef;--ink:#172521;--muted:#5f7068;--line:#d5e2dc;--accent:#157a65;--accent-dark:#0c5c4b;--accent-soft:#e3f3ed;--amber:#7a490a;--amber-soft:#fff5df;--amber-line:#ebd08c;--red:#a3312a;--red-soft:#fdeceb}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;padding:18px 14px 60px;font:14px/1.55 "PingFang SC",-apple-system,BlinkMacSystemFont,sans-serif;color:var(--ink);background:var(--bg)}
+.page{max-width:1380px;margin:auto}.box{background:#fff;border:1px solid var(--line);border-radius:15px;padding:18px 20px;margin-bottom:18px}
+.eyebrow{margin:0 0 4px;font-size:11px;font-weight:800;letter-spacing:.08em;color:var(--accent)}h1{margin:0 0 6px;font-size:20px}h2{margin:0 0 6px;font-size:16px}h3{margin:0 0 6px;font-size:13.5px}
+.subtle{margin:0;color:var(--muted);font-size:12.5px}
+.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:9px 11px;margin:12px 0;background:#f4f9f6;border:1px solid var(--line);border-radius:11px}.lbl{font-size:12px;font-weight:700;color:var(--muted)}
+.btn{border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:8px;padding:5px 11px;min-height:30px;font:inherit;font-size:12.5px;font-weight:600;cursor:pointer;white-space:nowrap}.btn.active,.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}.btn.sm{min-height:26px;padding:3px 8px;font-size:11.5px}
+.tag{display:inline-block;padding:1px 7px;border-radius:6px;font-size:11px;font-weight:700;background:var(--accent-soft);color:var(--accent-dark)}
+.stage{display:flex;gap:22px;justify-content:center;align-items:flex-start;flex-wrap:wrap;padding:10px 0}
+.cap{text-align:center;font-size:12px;color:var(--muted);margin-top:6px}
+.phone{width:402px;height:820px;border:10px solid #1d2622;border-radius:38px;background:#f4f8f6;overflow:hidden;display:flex;flex-direction:column;position:relative}
+.mac{width:900px;height:560px;border:1px solid #b9c4bf;border-radius:12px;background:#fff;overflow:hidden;display:flex;flex-direction:column;box-shadow:0 18px 40px rgba(16,42,33,.15);position:relative}
+.web{width:900px;height:420px;border:1px solid #b9c4bf;border-radius:10px;background:#f4f6f8;overflow:hidden;display:flex;flex-direction:column;position:relative}
+.ahead{display:flex;align-items:center;gap:8px;padding:12px 14px 8px}.gem{width:30px;height:30px;border-radius:9px;background:conic-gradient(from 210deg,#137c64,#5fc7a4,#0f3d2e,#137c64)}
+.dot{width:10px;height:10px;border-radius:50%;margin-left:auto}.dot.ok{background:#2fa37f}.dot.re{background:#d39a2a}.dot.bad{background:#c4473e}
+.mbar{height:38px;display:flex;align-items:center;gap:8px;padding:0 12px;background:#eef2f0;border-bottom:1px solid var(--line)}.tl{display:flex;gap:6px}.tl i{width:11px;height:11px;border-radius:50%;display:block}
+.mtab{padding:4px 12px;border-radius:7px 7px 0 0;font-size:12px;font-weight:700;background:#fff;border:1px solid var(--line);border-bottom:0}.mtab.off{background:transparent;border-color:transparent;color:var(--muted)}
+.banner{margin:6px 12px;padding:7px 10px;border-radius:9px;font-size:12.5px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}.banner.re{background:var(--amber-soft);color:var(--amber);border:1px solid var(--amber-line)}.banner.bad{background:var(--red-soft);color:var(--red);border:1px solid #efc2be}
+.content{flex:1;overflow:auto;padding:8px 12px}.dim{opacity:.6;pointer-events:none}
+.card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-bottom:8px}.row{display:flex;justify-content:space-between;gap:6px;padding:5px 0;border-bottom:1px solid #eef2f0;font-size:12.5px}
+.tabbar{height:58px;display:grid;grid-template-columns:repeat(6,1fr);border-top:1px solid var(--line);background:#fff;font-size:10.5px;color:var(--muted);text-align:center;align-items:center}
+.pv{position:absolute;inset:0;background:#fff;display:flex;flex-direction:column;z-index:5}.pvtop{display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid var(--line);font-size:12.5px}
+.video{position:relative;background:#000;aspect-ratio:16/9;border-radius:10px;overflow:hidden}.video .scene{position:absolute;inset:0;background:linear-gradient(135deg,#0f3d2e,#157a65 55%,#5fc7a4)}
+.ctrl{position:absolute;left:0;right:0;bottom:0;display:flex;align-items:center;gap:8px;padding:8px 10px;color:#fff;background:linear-gradient(transparent,rgba(0,0,0,.6));font-size:11.5px}
+.prog{flex:1;height:4px;background:#ffffff55;border-radius:2px;position:relative}.prog i{position:absolute;left:0;top:0;bottom:0;width:34%;background:#5fc7a4;border-radius:2px}
+.wave{display:flex;gap:2px;align-items:center;height:36px;margin:6px 0}.wave b{width:3px;background:#9cc9b8;border-radius:2px}.wave b.on{background:var(--accent)}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#172521;color:#fff;padding:8px 14px;border-radius:10px;font-size:13px;z-index:99}
+table.rules{border-collapse:collapse;width:100%;font-size:12.5px}table.rules td,table.rules th{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}table.rules th{background:#f4f9f6}
+</style>
+</head>
+<body>
+<div class="page">
+<div class="box"><p class="eyebrow">NOMOTO V7 · CLIENTS</p><h1>第七版离线提示与产物预览：安卓 App、Mac 客户端、网页（待主人确认）</h1>
+<p class="subtle">与鸿蒙内外屏同一套规则和文案。内外屏稿件见 <a href="./2026-12-21-harmony-v7-design.html">鸿蒙 Pura X Max 第七版设计稿</a>。切换下方连接状态，三个客户端同步变化。</p></div>
+<div class="toolbar"><span class="lbl">连接状态</span><button class="btn active" data-conn="ok">在线</button><button class="btn" data-conn="re">正在重连</button><button class="btn" data-conn="net">本机网络不通</button><button class="btn" data-conn="console">控制台没有回应</button>
+<span class="lbl" style="margin-left:10px">产物预览</span><button class="btn" data-pv="">关闭预览</button><button class="btn" data-pv="video">视频</button><button class="btn" data-pv="audio">音频</button><button class="btn" data-pv="image">图片</button><button class="btn" data-pv="none">不可预览类型</button></div>
+<div class="stage">
+<div><div class="phone" id="android"></div><p class="cap">安卓 App（402×820 视口）</p></div>
+<div><div class="mac" id="mac"></div><p class="cap">Mac 客户端（窗口 900×560）</p></div>
+</div>
+<div class="stage"><div><div class="web" id="web"></div><p class="cap">网页控制台（浏览器内）</p></div></div>
+<div class="box"><h2>三端统一规则</h2><table class="rules"><tr><th>状态</th><th>何时出现</th><th>页面内容</th><th>提示文案</th><th>可做的事</th></tr>
+<tr><td>正在重连</td><td>单次刷新超时或失败，距上次成功不到约 15 秒</td><td>保留上次内容，可继续浏览和输入</td><td>刷新慢，正在重连。下面是 n 秒前的内容。</td><td>自动重试</td></tr>
+<tr><td>网络不通</td><td>系统报告本机无网络</td><td>保留内容，变浅，发送等写操作暂不可用</td><td>手机网络不通：请检查 Wi-Fi 或移动数据，恢复后自动刷新。（Mac 写“这台电脑没有网络”）</td><td>重试</td></tr>
+<tr><td>控制台没有回应</td><td>本机有网，但连续约 15 秒没有任何成功响应</td><td>保留内容，变浅，写操作暂不可用</td><td>控制台没有回应：&lt;主机名&gt; 已 15 秒无响应，可能休眠、断电或断网。</td><td>立即重试、切换主机</td></tr>
+</table><p class="subtle" style="margin-top:8px">任何状态都不清空已显示的页面；任何一次请求成功立即回到在线并刷新数据。网页控制台跑在主机本机浏览器里，不区分“网络不通”，只显示“正在重连”与“控制台没有回应”。</p></div>
+<div class="box"><h2>产物预览（四端同口径）</h2><table class="rules"><tr><th>类型</th><th>预览里的表现</th></tr>
+<tr><td>视频（mp4、mov、webm、m4v 等系统能解码的）</td><td>预览内直接播放：播放/暂停、进度拖动、时间、倍速、音量、全屏</td></tr>
+<tr><td>音频（mp3、m4a、wav、aac、flac 等）</td><td>预览内卡片播放器：波形进度、播放/暂停、拖动、倍速</td></tr>
+<tr><td>图片（png、jpg、gif、webp、svg 等）</td><td>预览内直接查看，可缩放</td></tr>
+<tr><td>Markdown、HTML、纯文本</td><td>渲染查看；HTML 在沙箱内，不执行外部脚本</td></tr>
+<tr><td>其他任何类型（含 apk、hap、dmg、exe、zip 等）</td><td>列出并可下载；预览页显示类型图标、名称、大小，按钮“下载 / 用系统打开 / 分享”；可执行文件不在预览中运行</td></tr>
+<tr><td>超过下载上限（300MB）</td><td>照常列出，标“超过上限”，不能下载</td></tr>
+</table></div>
+</div>
+<div id="toast" class="toast" hidden></div>
+<script>
+const S={conn:'ok',pv:''};const HOST='MacBook Pro';
+const $=id=>document.getElementById(id);let tT;function toast(m){const t=$('toast');t.textContent=m;t.hidden=false;clearTimeout(tT);tT=setTimeout(()=>t.hidden=true,2000);}
+function banner(kind){if(S.conn==='re')return '<div class="banner re">刷新慢，正在重连。下面是 6 秒前的内容。</div>';if(S.conn==='net'){if(kind==='web')return '<div class="banner re">刷新慢，正在重连。下面是 15 秒前的内容。</div>';return '<div class="banner bad">'+(kind==='mac'?'这台电脑没有网络：请检查 Wi-Fi 或网线，恢复后自动刷新。':'手机网络不通：请检查 Wi-Fi 或移动数据，恢复后自动刷新。')+'<button class="btn sm" data-retry>重试</button></div>';}if(S.conn==='console')return '<div class="banner bad">控制台没有回应：'+HOST+' 已 15 秒无响应，可能休眠、断电或断网。<button class="btn sm" data-retry>立即重试</button>'+(kind==='web'?'':'<button class="btn sm" data-switch>切换主机</button>')+'</div>';return '';}
+const off=()=>S.conn==='console'||S.conn==='net';
+function body(){return '<div class="card"><h3>待我处理 <span class="tag">3</span></h3><div class="row"><span>放行计划：鸿蒙第七版</span><span class="tag">待放行</span></div><div class="row"><span>设计稿确认：第七版</span><span class="tag">待确认</span></div></div><div class="card"><h3>会话 · 鸿蒙第七版界面设计</h3><div class="row"><span>设计稿已更新，请查看产物</span><span class="subtle">2 分钟前</span></div><div class="row"><span>产物：dag-swipe-demo.mp4 · 18.4MB</span><button class="btn sm" data-open="video">预览</button></div><div class="row"><span>产物：voice-note-review.m4a · 2.1MB</span><button class="btn sm" data-open="audio">预览</button></div><div class="row"><span>产物：NoMoTo-harmony-v7.hap · 86MB</span><button class="btn sm" data-open="none">详情</button></div><div style="display:flex;gap:6px;margin-top:8px"><input placeholder="输入消息…" style="flex:1;border:1px solid var(--line);border-radius:8px;padding:6px"><button class="btn primary sm">发送</button></div></div>';}
+function preview(){if(!S.pv)return '';let inner='';if(S.pv==='video')inner='<div class="video"><div class="scene"></div><div class="ctrl"><span>❚❚</span><div class="prog"><i></i></div><span>0:32 / 1:34</span><span>1.5x</span><span>🔊</span><span>⛶</span></div></div><p class="subtle" style="margin-top:6px">预览内直接播放，不跳到其他应用。</p>';else if(S.pv==='audio')inner='<div class="card"><strong>voice-note-review.m4a</strong><div class="wave">'+Array.from({length:40},(_,i)=>'<b class="'+(i<14?'on':'')+'" style="height:'+(8+Math.abs(Math.sin(i*1.7))*26)+'px"></b>').join('')+'</div><div style="display:flex;gap:8px;align-items:center;font-size:12px"><button class="btn sm">❚❚</button><div class="prog" style="background:#dfe9e4"><i></i></div><span>0:47 / 2:18</span><button class="btn sm">1x</button></div></div>';else if(S.pv==='image')inner='<div style="display:flex;justify-content:center;background:#f4f6f8;border-radius:10px;padding:14px"><div style="width:150px;height:220px;border:6px solid #1d2622;border-radius:14px;background:linear-gradient(160deg,#fff 0 12%,#e3f3ed 12% 30%,#fff 30%)"></div></div><p class="subtle" style="text-align:center;margin-top:6px">可缩放 · 不需要先下载</p>';else inner='<div style="text-align:center;padding:24px 8px"><div style="width:72px;height:90px;margin:0 auto 8px;border-radius:10px;background:#eef1f0;border:1px solid var(--line);display:flex;align-items:flex-end;justify-content:center;padding-bottom:10px;font-weight:800;color:var(--muted)">.HAP</div><strong>NoMoTo-harmony-v7.hap</strong><p class="subtle">HAP 安装包 · 86MB</p><p style="font-size:12.5px">此类型不能在预览里打开。可执行文件不会在预览中运行。</p><button class="btn primary sm" data-t="已开始下载">下载</button> <button class="btn sm" data-t="已交给系统选择打开方式">用系统打开</button> <button class="btn sm" data-t="已调起系统分享">分享</button></div>';return '<div class="pv"><div class="pvtop"><button class="btn sm" data-close>‹ 返回</button><strong style="flex:1">产物预览</strong><button class="btn sm" data-t="已调起系统分享">分享</button></div><div style="padding:10px;overflow:auto">'+inner+'</div></div>';}
+const dotCls=()=>S.conn==='ok'?'ok':S.conn==='re'?'re':'bad';
+function render(){
+$('android').innerHTML='<div class="ahead"><span class="gem"></span><div><strong>NoMoTo</strong><div class="subtle" style="font-size:11px">Android 设备</div></div><span class="dot '+dotCls()+'"></span><span style="font-size:18px;color:var(--muted)">⚙</span></div>'+banner('android')+'<div class="content"><div class="'+(off()?'dim':'')+'">'+body()+'</div></div><div class="tabbar"><span>🏠<br>总览</span><span>📋<br>规则</span><span>💬<br>会话</span><span>⚡<br>轮次</span><span>📥<br>待办</span><span>🛠️<br>后台</span></div>'+preview();
+$('mac').innerHTML='<div class="mbar"><div class="tl"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i></div><span class="mtab">'+HOST+(S.conn==='console'?'（没有回应）':S.conn==='re'?'（重连中）':'')+'</span><span class="mtab off">Mac mini</span><span class="dot '+dotCls()+'"></span></div>'+banner('mac')+'<div class="content"><div class="'+(off()?'dim':'')+'">'+body()+'</div></div>'+preview();
+$('web').innerHTML='<div class="mbar"><strong style="font-size:13px">NoMoTo 控制台</strong><span class="dot '+(S.conn==='net'?'re':dotCls())+'"></span></div>'+banner('web')+'<div class="content"><div class="'+(S.conn==='console'?'dim':'')+'">'+body()+'</div></div>'+preview();}
+document.addEventListener('click',e=>{const t=e.target.closest('button');if(!t)return;if(t.dataset.conn!==undefined){S.conn=t.dataset.conn;document.querySelectorAll('[data-conn]').forEach(b=>b.classList.toggle('active',b===t));render();return;}if(t.dataset.pv!==undefined){S.pv=t.dataset.pv;render();return;}if(t.dataset.open){S.pv=t.dataset.open;render();return;}if(t.hasAttribute('data-close')){S.pv='';render();return;}if(t.hasAttribute('data-retry')){toast('正在重试…');setTimeout(()=>{S.conn='ok';document.querySelectorAll('[data-conn]').forEach(b=>b.classList.toggle('active',b.dataset.conn==='ok'));render();toast('已重新连上');},800);return;}if(t.hasAttribute('data-switch')){toast('已切换到 Mac mini');S.conn='ok';render();return;}if(t.dataset.t){toast(t.dataset.t);}});
+render();
+</script>
+</body>
+</html>

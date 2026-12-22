@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Harmony V7 设计稿</title>
+<style>
+:root{--bg:#ecf2ef;--card:#fff;--ink:#172521;--muted:#5f7068;--line:#d5e2dc;--accent:#157a65;--accent-dark:#0c5c4b;--accent-soft:#e3f3ed;--amber:#7a490a;--amber-soft:#fff5df;--amber-line:#ebd08c;--red:#a3312a;--red-soft:#fdeceb;--blue:#1c4e78;--blue-soft:#e8f1fb}
+*{box-sizing:border-box}
+body{margin:0;font-family:"HarmonyOS Sans SC","PingFang SC",sans-serif;background:var(--bg);color:var(--ink);font-size:14px}
+.page{max-width:1120px;margin:auto;padding:20px 16px 60px}
+.box{background:var(--card);border:1px solid var(--line);border-radius:15px;padding:18px;margin-bottom:16px}
+.eyebrow{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--accent);font-weight:700;margin:0 0 4px}
+h1{font-size:22px;margin:0 0 6px}h2{font-size:17px;margin:0 0 8px}h3{font-size:14.5px;margin:0 0 6px}
+.muted{color:var(--muted)}
+.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:var(--accent-soft);border-radius:10px;padding:8px 10px;margin-bottom:12px}
+.btn{border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:9px;padding:7px 12px;font-size:13px;cursor:pointer}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.danger{background:var(--red-soft);border-color:var(--red);color:var(--red)}
+.btn.sm{padding:4px 8px;font-size:12px;border-radius:7px}
+.btn.active{background:var(--accent-dark);border-color:var(--accent-dark);color:#fff}
+.tag{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11.5px;background:var(--accent-soft);color:var(--accent);border:1px solid var(--line)}
+.tag.amber{background:var(--amber-soft);color:var(--amber);border-color:var(--amber-line)}
+.tag.red{background:var(--red-soft);color:var(--red);border-color:var(--red)}
+.tag.blue{background:var(--blue-soft);color:var(--blue);border-color:var(--blue)}
+.tag.gray{background:#f0f2f1;color:var(--muted)}
+[hidden]{display:none!important}
+.stage{display:flex;justify-content:center;overflow-x:auto;padding:14px 0}
+.device{border:9px solid #1d2622;border-radius:26px;background:#f4f6f8;overflow:hidden;display:flex;flex-direction:column;position:relative;flex:none}
+.device.inner{width:1034px;height:731px}
+.device.outer{width:506px;height:739px}
+.topline{height:44px;display:flex;align-items:center;gap:8px;padding:0 12px;background:#fff;border-bottom:1px solid var(--line);white-space:nowrap;overflow:hidden}
+.logo{display:flex;align-items:center;gap:6px;font-weight:700;font-size:13px;flex:none}
+.gem{width:22px;height:22px;border-radius:6px;background:conic-gradient(from 210deg,#137c64,#5fc7a4,#0f3d2e,#137c64)}
+.hosts{display:flex;gap:6px;flex:1;overflow-x:auto;scrollbar-width:none}
+.host{border:1px solid var(--line);border-radius:14px;padding:3px 10px;font-size:12px;background:#fff;display:inline-flex;align-items:center;gap:5px;cursor:pointer;flex:none}
+.host.on{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
+.host .d{width:7px;height:7px;border-radius:50%;background:var(--accent);display:inline-block}
+.host .d.warn{background:#e0a63a}
+.host .d.off{background:#aab5af}
+.conn{display:inline-flex;align-items:center;gap:5px;border-radius:14px;padding:3px 10px;font-size:11.5px;border:1px solid var(--line);background:#fff;flex:none}
+.conn.ok{background:var(--accent-soft);color:var(--accent);border-color:var(--accent)}
+.conn.re{background:var(--amber-soft);color:var(--amber);border-color:var(--amber-line)}
+.conn.bad{background:var(--red-soft);color:var(--red);border-color:var(--red)}
+.gear{border:0;background:none;font-size:16px;cursor:pointer;color:var(--muted);flex:none}
+.body{flex:1;min-height:0;display:flex;position:relative}
+.rail{width:62px;flex:none;background:#fff;border-right:1px solid var(--line);display:flex;flex-direction:column;align-items:center;padding-top:8px;gap:4px}
+.rail button{border:0;background:none;width:54px;padding:7px 0;border-radius:9px;cursor:pointer;color:var(--muted);display:flex;flex-direction:column;align-items:center;gap:2px;font-size:10px}
+.rail button .ic{font-size:17px}
+.rail button.on{background:var(--accent-soft);color:var(--accent);font-weight:700}
+.main{flex:1;min-width:0;overflow:auto;position:relative;padding:12px}
+.bottomnav{height:56px;flex:none;background:#fff;border-top:1px solid var(--line);display:grid;grid-template-columns:repeat(5,1fr)}
+.bottomnav button{border:0;background:none;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:10.5px;color:var(--muted);cursor:pointer}
+.bottomnav button .ic{font-size:18px}
+.bottomnav button.on{color:var(--accent);font-weight:700}
+.banner{margin:0 0 10px;padding:7px 10px;border-radius:9px;font-size:12.5px;display:flex;gap:8px;align-items:center;background:var(--accent-soft);color:var(--accent)}
+.banner.re{background:var(--amber-soft);color:var(--amber);border:1px solid var(--amber-line)}
+.banner.bad{background:var(--red-soft);color:var(--red);border:1px solid var(--red)}
+.dim{opacity:.6;pointer-events:none}
+.card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.device.outer .grid2{grid-template-columns:1fr}
+.row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 2px;border-bottom:1px solid var(--line);font-size:13px}
+.row:last-child{border-bottom:0}
+.badge{min-width:18px;height:18px;border-radius:9px;background:var(--red);color:#fff;font-size:11px;display:inline-flex;align-items:center;justify-content:center;padding:0 5px}
+.sess3{display:grid;grid-template-columns:240px minmax(0,1fr) 250px;height:100%;gap:0}
+.sess3>div{overflow:auto;border-right:1px solid var(--line);padding:8px}
+.sess3>div:last-child{border-right:0}
+.sitem{border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin-bottom:6px;cursor:pointer;background:#fff}
+.sitem.on{border-color:var(--accent);background:var(--accent-soft)}
+.sitem .t{font-size:13px;font-weight:600}
+.sitem .s{font-size:11.5px;color:var(--muted);margin-top:2px}
+.msg{display:flex;margin-bottom:10px}
+.bubble{max-width:78%;padding:8px 11px;border-radius:12px;font-size:13px;line-height:1.5}
+.bubble.user{background:var(--accent);color:#fff;border-bottom-right-radius:4px;margin-left:auto}
+.bubble.agent{background:#eef1f0;color:var(--ink);border-bottom-left-radius:4px;margin-right:auto}
+.composer{display:flex;gap:8px;align-items:center;padding:8px;border-top:1px solid var(--line);background:#fff}
+.composer input{flex:1;border:1px solid var(--line);border-radius:18px;padding:8px 12px;font-size:13px;outline:none}
+.artifacts{display:flex;flex-direction:column;gap:6px}
+.art{display:flex;align-items:flex-start;gap:6px;border:1px solid var(--line);border-radius:8px;padding:6px 8px;font-size:12px;background:#fff;word-break:break-all}
+.swipe{position:relative;overflow:hidden;border-radius:10px;margin-bottom:8px}
+.swipe .act{position:absolute;right:0;top:0;bottom:0;width:72px;background:var(--red);color:#fff;border:0;border-radius:0 10px 10px 0;font-size:12.5px;cursor:pointer}
+.swipe .fg{position:relative;background:#fff;transition:transform .2s;touch-action:pan-y;border:1px solid var(--line);border-radius:10px;padding:9px 11px;font-size:13px}
+.ptr{height:0;overflow:hidden;text-align:center;font-size:12px;color:var(--muted);transition:height .2s}
+.ringwrap{position:relative;overflow:hidden;touch-action:pan-y;user-select:none}
+.ringtrack{display:flex;transition:transform .25s}
+.ringslide{flex:0 0 100%;display:flex;flex-direction:column;align-items:center}
+.dots{display:flex;gap:6px;justify-content:center;margin-top:8px}
+.dots span{width:7px;height:7px;border-radius:50%;background:#c4d2cc;display:inline-block}
+.dots span.on{background:var(--accent);width:16px;border-radius:4px}
+.edge-tip{position:absolute;background:#172521;color:#fff;font-size:11.5px;padding:5px 9px;border-radius:7px;z-index:30;max-width:200px;pointer-events:none}
+.sheet-mask{position:absolute;inset:0;background:rgba(10,20,16,.45);display:flex;align-items:flex-end;justify-content:center;z-index:50}
+.sheet{background:#fff;width:100%;max-width:520px;border-radius:18px 18px 0 0;padding:16px}
+.device.inner .sheet-mask{align-items:center}
+.device.inner .sheet{border-radius:16px}
+.preview{position:absolute;inset:0;background:#fff;z-index:40;display:flex;flex-direction:column}
+.preview-top{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line);font-size:13.5px;font-weight:600;flex:none}
+.preview-main{flex:1;overflow:auto;padding:12px}
+.video{background:#000;aspect-ratio:16/9;position:relative;border-radius:10px;overflow:hidden}
+.video .big{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:52px;height:52px;border-radius:50%;background:rgba(255,255,255,.9);color:#111;border:0;font-size:19px;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.ctrl{position:absolute;left:0;right:0;bottom:0;display:flex;align-items:center;gap:8px;padding:8px 10px;color:#fff;font-size:11.5px;background:linear-gradient(transparent,rgba(0,0,0,.75))}
+.ctrl button{border:0;background:none;color:#fff;font-size:14px;cursor:pointer}
+.prog{flex:1;height:4px;background:#ffffff55;border-radius:2px;position:relative}
+.prog i{position:absolute;left:0;top:0;bottom:0;background:#5fc7a4;border-radius:2px}
+.audio{border:1px solid var(--line);border-radius:10px;padding:10px;background:#fff}
+.wave{display:flex;gap:2px;align-items:center;height:40px}
+.wave b{width:3px;background:#9cc9b8;border-radius:2px}
+.wave b.on{background:var(--accent)}
+.noprev{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:30px 10px;color:var(--muted);font-size:12.5px;text-align:center}
+.noprev .ic{font-size:38px}
+.toast{position:absolute;left:50%;bottom:70px;transform:translateX(-50%);background:rgba(23,37,33,.92);color:#fff;font-size:12.5px;padding:8px 14px;border-radius:9px;z-index:60;white-space:nowrap}
+.chip{display:inline-flex;gap:4px;padding:3px 8px;border:1px solid var(--line);border-radius:14px;font-size:11.5px;background:#fff;align-items:center}
+.chip.err{border-color:var(--red);color:var(--red)}
+.pending{border:1.5px dashed #d9b25c;background:var(--amber-soft);color:var(--amber);border-radius:10px;padding:10px;font-size:12.5px}
+</style>
+</head>
+<body>
+<div style="background:#fde7cf;color:#8a4a00;padding:10px 16px;font-weight:700;border-bottom:2px dashed #d98a2b">本页布局已作废，以 docs/2026-12-21-harmony-v7-before-after.md 的生产页面对照图为准；本页只用来演示手势与动效（左右滑回弹、左滑归档、下拉刷新、指纹、播放器）。</div>
+<div class="page">
+<div class="box">
+<p class="eyebrow">HARMONY PURA X MAX · V7</p>
+<h1>鸿蒙 Pura X Max 第七版界面设计稿（待主人确认）</h1>
+<p class="subtle">可交互：切换视口与连接状态，点导航、滑动 DAG 环、左滑会话、点产物预览。另一份稿件：<a href="./2026-12-21-harmony-v7-clients-design.html">离线提示 · 安卓 App 与 Mac 客户端</a>。</p>
+<ol class="change-list">
+<li>离线误报：保留上次内容标"正在重连"，连续约 15 秒无响应才判离线，区分"手机网络不通"与"控制台没有回应"<span class="tag">主人已定</span></li>
+<li>内外屏总览去掉 DAG<span class="tag">主人已定</span></li>
+<li>DAG 环区左右滑动切换（不循环），加"查看运行详情"并可返回<span class="tag">主人已定</span></li>
+<li>外屏总览与安卓 App 一致<span class="tag">主人已定</span></li>
+<li>外屏会话全部层级照安卓 App（底部标签图标除外）<span class="tag">主人已定</span></li>
+<li>内屏会话产物移到会话下方<span class="tag">主人已定</span></li>
+<li>顶部主机标签行与 Logo 行合为一行<span class="tag">主人已定</span></li>
+<li>指纹/人脸确认不可逆操作、下拉刷新与左滑归档、震动反馈、系统分享<span class="tag">主人已定</span></li>
+<li>产物与附件放开全部文件类型（大小上限保留）<span class="tag">主人已定</span></li>
+<li>产物预览内直接播放音视频、查看图片<span class="tag">主人已定</span></li>
+</ol>
+</div>
+<div class="toolbar">
+<span class="lbl">视口</span>
+<button class="btn active" data-vp="inner">内屏 2584×1828</button>
+<button class="btn" data-vp="outer">外屏 1264×1848</button>
+<span class="lbl">连接状态</span>
+<button class="btn active" data-conn="ok">在线</button>
+<button class="btn" data-conn="re">正在重连</button>
+<button class="btn" data-conn="net">手机网络不通</button>
+<button class="btn" data-conn="console">控制台没有回应</button>
+<span class="lbl">页面</span>
+<button class="btn" data-jump="overview">总览</button>
+<button class="btn" data-jump="dag">DAG</button>
+<button class="btn" data-jump="sessions">会话</button>
+<button class="btn" data-jump="preview-video">视频预览</button>
+<button class="btn" data-jump="preview-audio">音频预览</button>
+<button class="btn" data-jump="preview-none">不可预览类型</button>
+</div>
+<div class="stage"><div id="dev" class="device inner"></div></div>
+<p class="subtle" id="dimnote" style="text-align:center">内屏真实分辨率 2584×1828，此处按 1/2.5 缩放</p>
+<div class="box">
+<h2>判定规则与边界</h2>
+<ul>
+<li>单次请求慢或失败不算离线，只标"正在重连"并保留内容。</li>
+<li>连续约 15 秒没有任何成功响应才显示离线提示。</li>
+<li>手机系统报告无网络 → "手机网络不通"。</li>
+<li>手机有网但控制台无响应 → "控制台没有回应"，可立即重试或切换主机。</li>
+<li>任何状态都不清空已显示内容。</li>
+<li>产物与附件：任意类型可列出、下载、作为附件发送。</li>
+<li>产物下载上限 300MB，附件单个 5MB、合计 30MB。</li>
+<li>HTML 在沙箱内预览、不执行外部脚本；可执行文件不在预览中运行。</li>
+<li>不能内嵌预览的类型只给下载、用系统打开、分享。</li>
+</ul>
+</div>
+<div class="box">
+<h2>其他说明</h2>
+<p>已另行修复、本稿按已修好处理：确认框按钮无反应、外屏会话列表不刷新、输入框反复弹键盘、管理后台改选项跳回顶部。</p>
+<p>本次不做：锁屏实况窗、桌面服务卡片、通知内直接操作、折叠开合接续。</p>
+<div class="card"><strong>主人已定（2026-12-21）：</strong>产物不单独归档，随会话归档。产物列表没有左滑，只保留下拉刷新；会话左滑归档后，它的产物随会话进入“已归档”。</div>
+</div>
+</div>
+<div id="toast" class="toast" hidden></div>
+<script>
+const S={vp:'inner',conn:'ok',page:'overview',dagIdx:1,sub:null,outerSess:'list',sessPane:'chat',sessId:'s1',preview:null,host:0,archived:[],sheet:null};
+const HOSTS=[{n:'MacBook Pro',d:''},{n:'Mac mini',d:'warn'},{n:'公司服务器',d:'off'}];
+const DAGS=[{t:'鸿蒙第七版界面',st:'运行中',nodes:['done','done','run','run','wait','wait','wait']},{t:'产物全类型放开',st:'运行中',nodes:['done','done','done','run','wait']},{t:'离线误报修复',st:'已完成',nodes:['done','done','done','done','done','done']},{t:'Mac 客户端更新',st:'失败待处理',nodes:['done','done','fail','wait','wait','wait','wait','wait','wait']}];
+const SESS=[{id:'s1',t:'鸿蒙第七版界面设计',st:'进行中',p:'multiagent-autoloop',last:'设计稿已更新，请查看产物'},{id:'s2',t:'产物全类型放开评审',st:'等待回复',p:'multiagent-autoloop',last:'附件上限保持 5MB 吗？'},{id:'s3',t:'Mac 客户端 2.5 发布',st:'进行中',p:'nomoto-desktop',last:'DMG 已打包'},{id:'s4',t:'安卓离线提示对齐',st:'空闲',p:'mobile-app',last:'已合并 PR #1270'}];
+const ARTS=[{n:'docs/2026-12-21-harmony-v7-prd.md',k:'md',s:'28KB'},{n:'docs/2026-12-21-harmony-v7-design.html',k:'html',s:'96KB'},{n:'outputs/dag-swipe-demo.mp4',k:'video',s:'18.4MB'},{n:'outputs/voice-note-review.m4a',k:'audio',s:'2.1MB'},{n:'outputs/outer-screen-screenshot.png',k:'image',s:'640KB'},{n:'logs/build-harmony-v7.log',k:'none',s:'1.2MB'},{n:'apk/NoMoTo-harmony-v7.hap',k:'none',s:'86MB'},{n:'outputs/raw-recording-full.mov',k:'toobig',s:'420MB'}];
+const KIND={md:['MD',''],html:['HTML','blue'],video:['视频','blue'],audio:['音频','blue'],image:['图片','blue'],none:['仅下载','gray'],toobig:['超限','red']};
+const dev=document.getElementById('dev');const ACT={};const PAGES={};window.AFTER=[];
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let toastT;function toast(msg,buzz){const t=document.getElementById('toast');let m=msg;if(buzz==='ok'){m+=' · 📳 轻震一次';navigator.vibrate&&navigator.vibrate(30);}if(buzz==='fail'){m+=' · 📳 连震两次';navigator.vibrate&&navigator.vibrate([40,60,40]);}t.textContent=m;t.hidden=false;clearTimeout(toastT);toastT=setTimeout(()=>{t.hidden=true;},2200);}
+const CONN={ok:['ok','● 已连接'],re:['re','正在重连…'],net:['bad','手机网络不通'],console:['bad','控制台没有回应']};
+function topline(){return '<div class="topline"><div class="logo"><span class="gem"></span>NoMoTo</div><div class="hosts">'+HOSTS.map((h,i)=>'<button class="host'+(i===S.host?' on':'')+'" data-act="host" data-arg="'+i+'"><span class="d '+h.d+'"></span>'+esc(h.n)+'</button>').join('')+'</div><span class="conn '+CONN[S.conn][0]+'">'+CONN[S.conn][1]+'</span><button class="gear" data-act="sheet" data-arg="device" aria-label="设备与偏好">⚙</button></div>';}
+function banner(){if(S.conn==='re')return '<div class="banner re">刷新慢，正在重连。下面是 6 秒前的内容，不会清空。</div>';if(S.conn==='net')return '<div class="banner bad">手机网络不通：请检查 Wi-Fi 或移动数据，恢复后自动刷新。<button class="btn sm" data-act="retry">重试</button></div>';if(S.conn==='console')return '<div class="banner bad">控制台没有回应：'+esc(HOSTS[S.host].n)+' 已 15 秒无响应，可能休眠、断电或断网。<button class="btn sm" data-act="retry">立即重试</button><button class="btn sm" data-act="host" data-arg="'+(S.host===0?1:0)+'">切换主机</button></div>';return '';}
+// ---- part A2 ----
+const NAV_IN=[['overview','🏠','总览'],['sessions','💬','会话'],['dag','◎','DAG'],['runs','⚡','轮次'],['rules','📋','规则'],['cards','📥','待办'],['admin','🛠️','后台']];
+const NAV_OUT=[['overview','🏠','总览'],['sessions','💬','会话'],['dag','◎','DAG'],['cards','📥','待办'],['admin','🛠️','后台']];
+function nav(){const list=S.vp==='inner'?NAV_IN:NAV_OUT;return '<nav class="'+(S.vp==='inner'?'rail':'bottomnav')+'">'+list.map(n=>'<button class="'+(S.page===n[0]?'on':'')+'" data-act="nav" data-arg="'+n[0]+'"><b>'+n[1]+'</b>'+n[2]+'</button>').join('')+'</nav>';}
+function overlay(){let o='';if(S.preview!==null&&window.previewHtml)o+=previewHtml();if(S.sheet&&window.sheetHtml)o+=sheetHtml();return o;}
+function render(){dev.className='device '+S.vp;const off=S.conn==='net'||S.conn==='console';const content=(PAGES[S.page]||PAGES._ph)();const main='<div class="main">'+banner()+'<div class="'+(off?'dim':'')+'">'+content+'</div></div>';dev.innerHTML=S.vp==='inner'?topline()+'<div class="body">'+nav()+main+overlay()+'</div>':topline()+'<div class="body">'+main+overlay()+'</div>'+nav();window.AFTER.forEach(f=>f());document.getElementById('dimnote').textContent=(S.vp==='inner'?'内屏真实分辨率 2584×1828':'外屏真实分辨率 1264×1848')+'，此处按 1/2.5 缩放';}
+dev.addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(!b||!dev.contains(b))return;const f=ACT[b.dataset.act];if(f){e.preventDefault();f(b.dataset.arg,b,e);}});
+ACT.nav=a=>{S.page=a;S.sub=null;S.preview=null;S.sheet=null;S.outerSess='list';render();};
+ACT.host=a=>{S.host=+a;if(S.conn==='console')S.conn='ok';toast('已切换到 '+HOSTS[+a].n);render();};
+ACT.retry=()=>{toast('正在重试…');setTimeout(()=>{S.conn='ok';syncBar('conn','ok');render();toast('已重新连上','ok');},800);};
+ACT.toastMsg=a=>toast(a);
+ACT.openSess=a=>{S.page='sessions';S.sessId=a;S.outerSess='detail';S.sessPane='chat';render();};
+function syncBar(attr,val){document.querySelectorAll('[data-'+attr+']').forEach(x=>x.classList.toggle('active',x.dataset[attr]===val));}
+document.querySelectorAll('[data-vp]').forEach(b=>b.onclick=()=>{S.vp=b.dataset.vp;syncBar('vp',S.vp);render();});
+document.querySelectorAll('[data-conn]').forEach(b=>b.onclick=()=>{S.conn=b.dataset.conn;syncBar('conn',S.conn);render();});
+document.querySelectorAll('[data-jump]').forEach(b=>b.onclick=()=>{const j=b.dataset.jump;S.sheet=null;S.preview=null;if(j.startsWith('preview')){S.page='sessions';S.outerSess='detail';S.preview={'preview-video':2,'preview-audio':3,'preview-none':6}[j];}else{S.page=j;S.sub=null;}render();});
+PAGES._ph=()=>'<div class="card"><h2>'+(NAV_IN.find(n=>n[0]===S.page)||['','','页面'])[2]+'</h2><p class="subtle">本版不改，沿用现有界面。</p></div>';
+PAGES.overview=()=>{const row=(t,tag,cls,act,arg)=>'<div class="row" data-act="'+act+'" data-arg="'+arg+'" style="cursor:pointer"><span>'+esc(t)+'</span><span class="tag '+cls+'">'+tag+'</span></div>';
+return '<p class="eyebrow">PILOT OVERVIEW</p><h2>今天的自动化</h2><p class="subtle" style="margin-bottom:10px">看见进展，只处理真正需要你的事。</p><div class="grid2">'
++'<div class="card"><h3>待我处理 <span class="badge">3</span></h3>'+row('放行计划：鸿蒙第七版','待放行','amber','nav','cards')+row('示例待办：会话提问待回答','待回答','amber','nav','cards')+row('设计稿确认：第七版','待确认','amber','nav','cards')+'</div>'
++'<div class="card"><h3>运行中的会话</h3>'+[SESS[0],SESS[2]].map(s=>row(s.t,s.st,'','openSess',s.id)).join('')+'</div>'
++'<div class="card"><h3>最近轮次 · 最近 5 条</h3>'+[['#1281 设计会话 · $0.42','已完成',''],['#1280 鸿蒙壳修复 · $0.88','运行中','blue'],['#1279 网页焦点修复 · $0.61','已完成',''],['#1278 Mac 打包 · $0.20','失败','red'],['#1277 安卓重连 · $0.35','已完成','']].map(r=>row(r[0],r[1],r[2],'nav','runs')).join('')+'</div>'
++'<div class="card"><h3>快捷操作</h3><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" data-act="toastMsg" data-arg="示意：沿用现有源码优化体检流程">🔍 源码优化体检</button><button class="btn" data-act="toastMsg" data-arg="示意：沿用现有语音口述">🎤 语音口述</button></div></div>'
++'</div><p class="subtle" style="margin-top:8px">DAG 已移到 DAG 页，总览不再显示。</p>';};
+S.sideIdx=0;S.nodeSel=2;S.runFrom='dag';
+const NCOLOR={done:'#2fa37f',run:'#3b82c4',wait:'#c3ccc8',fail:'#c4473e'};const NLABEL={done:'已完成',run:'运行中',wait:'等待中',fail:'失败'};
+function ringSvg(d,size,key){const n=d.nodes.length,r=size/2-10,c=size/2,gap=0.06;let p='';d.nodes.forEach((st,i)=>{const a0=i/n*Math.PI*2-Math.PI/2+gap/2,a1=(i+1)/n*Math.PI*2-Math.PI/2-gap/2;const x0=c+r*Math.cos(a0),y0=c+r*Math.sin(a0),x1=c+r*Math.cos(a1),y1=c+r*Math.sin(a1);const sel=key==='dagIdx'&&i===S.nodeSel;p+='<path d="M'+x0.toFixed(1)+' '+y0.toFixed(1)+' A'+r+' '+r+' 0 '+((a1-a0)>Math.PI?1:0)+' 1 '+x1.toFixed(1)+' '+y1.toFixed(1)+'" stroke="'+NCOLOR[st]+'" stroke-width="'+(sel?18:13)+'" fill="none" stroke-linecap="butt" data-act="node" data-arg="'+i+'" style="cursor:pointer"/>';});const done=d.nodes.filter(x=>x==='done').length;return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 '+size+' '+size+'">'+p+'<text x="'+c+'" y="'+(c-2)+'" text-anchor="middle" font-size="'+(size/7)+'" font-weight="800" fill="#172521">'+Math.round(done/n*100)+'%</text><text x="'+c+'" y="'+(c+size/9)+'" text-anchor="middle" font-size="'+(size/16)+'" fill="#5f7068">'+done+' / '+n+' 节点</text></svg>';}
+function ringCarousel(key,size){const idx=S[key];return '<div class="ringwrap" data-key="'+key+'"><div class="ringtrack" style="transform:translateX('+(-idx*100)+'%)">'+DAGS.map(d=>'<div class="ringslide"><div style="font-weight:800;margin:4px 0 2px;text-align:center">'+esc(d.t)+' <span class="tag '+(d.st==='失败待处理'?'red':d.st==='已完成'?'':'blue')+'">'+d.st+'</span></div>'+ringSvg(d,size,key)+'</div>').join('')+'</div><div class="edge-tip" hidden></div></div>'
++'<div style="display:flex;align-items:center;justify-content:center;gap:10px;margin:4px 0 8px"><button class="btn sm" data-act="ringStep" data-arg="'+key+':-1" '+(idx===0?'disabled':'')+' aria-label="上一条">‹</button><span class="dots">'+DAGS.map((_,i)=>'<span class="'+(i===idx?'on':'')+'"></span>').join('')+'</span><span class="subtle">第 '+(idx+1)+' / '+DAGS.length+' 条</span><button class="btn sm" data-act="ringStep" data-arg="'+key+':1" '+(idx===DAGS.length-1?'disabled':'')+' aria-label="下一条">›</button></div><p class="subtle" style="text-align:center;font-size:11.5px">在环上左右滑动切换 DAG · 到头不循环</p>';}
+// ---- part B2 ----
+ACT.ringStep=a=>{const [k,dir]=a.split(':');const ni=S[k]+(+dir);if(ni<0||ni>=DAGS.length)return;S[k]=ni;if(k==='dagIdx')S.nodeSel=0;render();};
+ACT.node=a=>{S.nodeSel=+a;render();};
+window.AFTER.push(()=>{dev.querySelectorAll('.ringwrap').forEach(w=>{const k=w.dataset.key,tr=w.querySelector('.ringtrack'),tip=w.querySelector('.edge-tip');let x0=null,dx=0,moved=false;
+w.addEventListener('pointerdown',e=>{x0=e.clientX;dx=0;moved=false;tr.style.transition='none';});
+w.addEventListener('pointermove',e=>{if(x0===null)return;dx=e.clientX-x0;if(Math.abs(dx)>6)moved=true;const idx=S[k];const atEdge=(dx>0&&idx===0)||(dx<0&&idx===DAGS.length-1);const shown=atEdge?dx/3:dx;tr.style.transform='translateX(calc('+(-idx*100)+'% + '+shown+'px))';});
+const end=()=>{if(x0===null)return;tr.style.transition='';const idx=S[k];x0=null;if(dx<-60&&idx<DAGS.length-1){S[k]=idx+1;if(k==='dagIdx')S.nodeSel=0;render();return;}if(dx>60&&idx>0){S[k]=idx-1;if(k==='dagIdx')S.nodeSel=0;render();return;}if(Math.abs(dx)>30&&((dx>0&&idx===0)||(dx<0&&idx===DAGS.length-1))){tip.textContent=idx===0?'已是第一条':'已是最后一条';tip.hidden=false;setTimeout(()=>{tip.hidden=true;},900);}tr.style.transform='translateX('+(-idx*100)+'%)';};
+w.addEventListener('pointerup',end);w.addEventListener('pointerleave',end);w.addEventListener('pointercancel',end);
+w.addEventListener('click',e=>{if(moved){e.stopPropagation();e.preventDefault();moved=false;}},true);});});
+function nodeDetail(){const d=DAGS[S.dagIdx];const i=Math.min(S.nodeSel,d.nodes.length-1);const st=d.nodes[i];return '<div class="card"><div style="display:flex;justify-content:space-between;align-items:center"><strong>节点 n'+(i+1)+' · '+['需求对齐','界面改造','壳层能力','网页改造','客户端同步','测试','整合审阅','发布','回写'][i%9]+'</strong><span class="tag '+(st==='fail'?'red':st==='run'?'blue':st==='wait'?'gray':'')+'">'+NLABEL[st]+'</span></div><p class="subtle" style="margin:6px 0">点环上的扇区切换节点 · 耗时 '+(12+i*7)+' 分钟 · 费用 $'+(0.18+i*0.11).toFixed(2)+'</p><button class="btn primary" data-act="openRun" data-arg="dag">查看运行详情 →</button></div>';}
+PAGES.dag=()=>{if(S.sub==='run')return runDetail();return '<p class="eyebrow">DAG</p><h2>任务编排</h2><div class="card" style="padding:10px 6px">'+ringCarousel('dagIdx',S.vp==='inner'?250:230)+'</div>'+nodeDetail();};
+ACT.openRun=a=>{S.runFrom=a;if(a==='side'){S.dagIdx=S.sideIdx;}S.page='dag';S.sub='run';render();};
+ACT.backRun=()=>{S.sub=null;if(S.runFrom==='side'){S.page='sessions';}render();};
+function runDetail(){const d=DAGS[S.dagIdx];const groups={run:[],fail:[],wait:[],done:[]};d.nodes.forEach((st,i)=>groups[st].push(i));let g='';['run','fail','wait','done'].forEach(st=>{if(!groups[st].length)return;g+='<div class="card"><h3>'+NLABEL[st]+' · '+groups[st].length+' 个节点</h3>'+groups[st].map(i=>'<div class="row"><span>n'+(i+1)+' · 节点 '+(i+1)+(st==='done'?' · PR #'+(1270+i):'')+'</span><span class="subtle">'+(12+i*7)+' 分钟 · $'+(0.18+i*0.11).toFixed(2)+'</span></div>').join('')+'</div>';});
+return '<button class="btn" data-act="backRun">‹ 返回'+(S.runFrom==='side'?'会话':' DAG')+'</button><h2 style="margin:10px 0 2px">'+esc(d.t)+'</h2><p class="subtle" style="margin-bottom:10px">'+d.st+' · 开始于 今天 14:02 · 已用 $'+(d.nodes.length*0.3).toFixed(2)+' · 第 '+(S.dagIdx+1)+' / '+DAGS.length+' 条</p>'+g+(d.st==='已完成'?'':'<button class="btn danger" data-act="bio" data-arg="cancelDag">取消 DAG</button>');}
+S.attach=false;S.msgs=[['agent','设计稿第一版已落到 docs/，请在下方产物里查看。'],['user','DAG 环滑动到头要有回弹。'],['agent','已加：到第一条或最后一条只回弹，并提示“已是第一条”。']];
+const curSess=()=>SESS.find(s=>s.id===S.sessId)||SESS[0];
+function sessCard(s){return '<div class="swipe" data-swipe="'+s.id+'"><button class="act" data-act="archiveAsk" data-arg="'+s.id+'">归档</button><div class="fg sitem" data-act="openSess" data-arg="'+s.id+'" style="padding:9px 10px;cursor:pointer'+(s.id===S.sessId&&S.vp==='inner'?';background:var(--accent-soft)':'')+'"><div style="display:flex;justify-content:space-between;gap:6px"><strong style="font-size:13px">'+esc(s.t)+'</strong><span class="tag '+(s.st==='等待回复'?'amber':s.st==='空闲'?'gray':'')+'">'+s.st+'</span></div><div class="subtle" style="font-size:11.5px">'+esc(s.p)+'</div><div style="font-size:12px;margin-top:2px">'+esc(s.last)+'</div>'+(S.vp==='outer'?'<div style="text-align:right;font-size:12px;color:var(--accent-dark);font-weight:700">进入会话 ›</div>':'')+'</div></div>';}
+function sessList(){const live=SESS.filter(s=>!S.archived.includes(s.id));const arch=SESS.filter(s=>S.archived.includes(s.id));return '<div class="ptr" data-ptr="sess"></div><div data-pull="sess">'+live.map(sessCard).join('')+'</div>'+(arch.length?'<details class="card" style="padding:8px 10px"><summary style="cursor:pointer;font-weight:700">已归档 · '+arch.length+'</summary>'+arch.map(s=>'<div class="row"><span>'+esc(s.t)+'</span><span class="tag gray">已归档 · 产物随会话</span></div>').join('')+'</details>':'')+'<p class="subtle" style="font-size:11px;margin-top:6px">下拉刷新 · 左滑卡片露出“归档”（需指纹或人脸确认）</p>';}
+function bubbles(){return '<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px">'+S.msgs.map(m=>'<div class="bubble '+m[0]+'" style="max-width:80%;padding:7px 10px;border-radius:12px;font-size:12.5px;'+(m[0]==='user'?'align-self:flex-end':'align-self:flex-start')+'">'+esc(m[1])+'</div>').join('')+'</div>';}
+function composer(){return (S.attach?'<div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:6px"><span class="chip">📄 report.pdf · 1.2MB</span><span class="chip">🎞 clip.mov · 4.8MB</span><span class="chip">🗃 data.parquet · 860KB</span><span class="chip">⚙ setup.exe · 3.1MB</span><span class="chip err">✕ full-video.mp4 · 超过 5MB，未添加</span></div><p class="subtle" style="font-size:11px;margin-bottom:6px">任意类型都可发送 · 单个 ≤5MB · 合计 ≤30MB</p>':'')+'<div class="composer" style="display:flex;gap:6px;align-items:center"><button class="btn sm" data-act="attach">📎 添加附件</button><input id="msgIn" placeholder="输入消息…" style="flex:1;min-width:0;border:1px solid var(--line);border-radius:8px;padding:6px 8px;font:inherit;font-size:12.5px"><button class="btn primary sm" data-act="send">发送</button></div>';}
+function artRow(a,i){const k=KIND[a.k];return '<div class="art" style="display:flex;align-items:flex-start;gap:6px;padding:7px 0;border-bottom:1px solid var(--line)"><span class="tag '+k[1]+'">'+k[0]+'</span><span style="flex:1;min-width:0;word-break:break-all;font-size:12.5px">'+esc(a.n)+' <span class="subtle" style="font-size:11px">· '+a.s+'</span></span><span style="display:flex;gap:4px;flex:none">'+(a.k==='toobig'?'':'<button class="btn sm" data-act="preview" data-arg="'+i+'">'+(a.k==='none'?'详情':'预览')+'</button><button class="btn sm" data-act="download" data-arg="'+i+'">下载</button>')+'<button class="btn sm" data-act="share" data-arg="'+i+'">分享</button></span></div>';}
+function artList(){return '<div class="ptr" data-ptr="art"></div><div data-pull="art">'+ARTS.map(artRow).join('')+'</div><p class="subtle" style="font-size:11px;margin-top:6px">下拉刷新 · 产物不单独归档，随会话一起归档</p>';}
+// ---- part C2 ----
+PAGES.sessions=()=>{const s=curSess();if(S.vp==='inner'){return '<div class="sess3" style="margin:-12px;height:calc(100% + 24px)"><div style="padding:10px;border-right:1px solid var(--line);overflow:auto"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><strong>会话</strong><button class="btn sm primary" data-act="toastMsg" data-arg="示意：沿用现有新建会话">＋ 新建</button></div>'+sessList()+'</div>'
++'<div style="padding:10px 14px;overflow:auto;border-right:1px solid var(--line)"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><strong>'+esc(s.t)+'</strong><span style="display:flex;gap:4px"><button class="btn sm" data-act="bio" data-arg="approvePlan">放行计划</button><button class="btn sm" data-act="bio" data-arg="closeSess">关闭会话</button></span></div>'+bubbles()+composer()
++'<div class="artifacts" style="margin-top:14px"><h3>产物 · '+ARTS.length+' 个 <span class="subtle" style="font-weight:400;font-size:11.5px">（放在会话下方，文件名完整显示）</span></h3>'+artList()+'</div></div>'
++'<div style="padding:10px;overflow:auto"><h3 style="text-align:center">本会话的 DAG</h3>'+ringCarousel('sideIdx',170)+'<div style="text-align:center"><button class="btn primary sm" data-act="openRun" data-arg="side">查看运行详情 →</button></div></div></div>';}
+if(S.outerSess==='list')return '<p class="eyebrow">SESSIONS</p><h2>会话管理</h2><p class="subtle" style="margin-bottom:8px">对话、调度与 PRD 设计，各就其位。</p><button class="btn primary" style="width:100%;margin-bottom:10px" data-act="toastMsg" data-arg="示意：照安卓 App 新建会话页">＋ 新建会话</button>'+sessList();
+return '<div style="display:flex;align-items:center;gap:6px;margin-bottom:8px"><button class="btn sm" data-act="sessBack">‹ 会话列表</button><strong style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(s.t)+'</strong><button class="btn sm" data-act="sheet" data-arg="more">⋯</button></div><div style="display:flex;gap:4px;margin-bottom:10px"><button class="btn sm '+(S.sessPane==='chat'?'active':'')+'" data-act="pane" data-arg="chat">对话</button><button class="btn sm '+(S.sessPane==='art'?'active':'')+'" data-act="pane" data-arg="art">产物 '+ARTS.length+'</button></div>'+(S.sessPane==='chat'?bubbles()+'<div style="text-align:center;margin-bottom:6px"><button class="btn sm" data-act="toastMsg" data-arg="已回到底部">回到底部 ↓</button></div>'+composer():artList());};
+ACT.sessBack=()=>{S.outerSess='list';render();};ACT.pane=a=>{S.sessPane=a;render();};
+ACT.attach=()=>{S.attach=!S.attach;render();};
+ACT.send=()=>{const v=(document.getElementById('msgIn')||{}).value||'帮我把外屏总览再对一下安卓 App';S.msgs.push(['user',v]);S.attach=false;render();toast('已发送','ok');};
+ACT.download=a=>toast('已开始下载 '+ARTS[+a].n.split('/').pop());
+ACT.preview=a=>{S.preview=+a;render();};
+window.AFTER.push(()=>{dev.querySelectorAll('[data-swipe]').forEach(w=>{const fg=w.querySelector('.fg');let x0=null,dx=0,open=false;fg.addEventListener('pointerdown',e=>{x0=e.clientX;dx=0;fg.style.transition='none';});fg.addEventListener('pointermove',e=>{if(x0===null)return;dx=e.clientX-x0;const base=open?-72:0;fg.style.transform='translateX('+Math.min(0,Math.max(-90,base+dx))+'px)';});const end=()=>{if(x0===null)return;x0=null;fg.style.transition='';const base=open?-72:0;open=base+dx<-40;fg.style.transform='translateX('+(open?-72:0)+'px)';if(Math.abs(dx)>6){fg.dataset.dragged='1';setTimeout(()=>{delete fg.dataset.dragged;},50);}};fg.addEventListener('pointerup',end);fg.addEventListener('pointerleave',end);fg.addEventListener('click',e=>{if(fg.dataset.dragged){e.stopPropagation();}},true);});
+dev.querySelectorAll('[data-pull]').forEach(list=>{const ptr=list.previousElementSibling;let y0=null,dy=0;list.addEventListener('pointerdown',e=>{if(list.parentElement.scrollTop>0)return;y0=e.clientY;dy=0;});list.addEventListener('pointermove',e=>{if(y0===null)return;dy=e.clientY-y0;if(dy>4){ptr.style.height=Math.min(44,dy/2)+'px';ptr.textContent=dy>70?'松开刷新':'下拉刷新';}});const end=()=>{if(y0===null)return;y0=null;if(dy>70){ptr.style.height='32px';ptr.textContent='刷新中…';setTimeout(()=>{ptr.textContent='已更新';setTimeout(()=>{ptr.style.height='0';},600);},800);}else ptr.style.height='0';};list.addEventListener('pointerup',end);list.addEventListener('pointerleave',end);});});
+S.play=false;S.pos=0;S.rate=1;S.zoom=1;let playT=null;
+function fmt(s){s=Math.floor(s);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');}
+function mediaCtrl(total){const pct=(S.pos/total*100).toFixed(1);return '<div class="ctrl" style="display:flex;align-items:center;gap:8px;padding:8px 10px"><button class="btn sm" data-act="play">'+(S.play?'❚❚':'▶')+'</button><div class="prog" data-act="seek" data-arg="'+total+'" style="cursor:pointer"><i style="width:'+pct+'%"></i></div><span style="font-size:11.5px;white-space:nowrap">'+fmt(S.pos)+' / '+fmt(total)+'</span><button class="btn sm" data-act="rate">'+S.rate+'x</button>';}
+function previewBody(a){if(a.k==='video'){const T=94;return '<div class="video"><div style="position:absolute;inset:0;background:linear-gradient(135deg,#0f3d2e,#157a65 55%,#5fc7a4)"></div>'+(S.play?'':'<button class="big" data-act="play" style="position:absolute;left:50%;top:45%;transform:translate(-50%,-50%);width:64px;height:64px;border-radius:50%;border:0;background:#ffffffdd;font-size:24px;cursor:pointer">▶</button>')+'<div style="position:absolute;left:0;right:0;bottom:0;color:#fff">'+mediaCtrl(T)+'<button class="btn sm" data-act="toastMsg" data-arg="音量：系统音量">🔊</button><button class="btn sm" data-act="toastMsg" data-arg="已进入全屏播放">⛶</button></div></div></div><p class="subtle" style="margin-top:8px">在预览里直接播放，使用系统内置播放能力，不跳到其他应用。</p>';}
+if(a.k==='audio'){const T=138;const bars=Array.from({length:48},(_,i)=>'<b class="'+(i/48<S.pos/T?'on':'')+'" style="height:'+(8+Math.abs(Math.sin(i*1.7))*30)+'px"></b>').join('');return '<div class="audio card"><div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span style="font-size:26px">🎧</span><div><strong style="word-break:break-all">'+esc(a.n.split('/').pop())+'</strong><div class="subtle">音频 · '+a.s+'</div></div></div><div class="wave">'+bars+'</div><div style="color:var(--ink)">'+mediaCtrl(T)+'</div></div></div><p class="subtle">在预览里直接播放；切到其他页面自动暂停。</p>';}
+if(a.k==='image')return '<div style="overflow:auto;border:1px solid var(--line);border-radius:10px;height:62%;display:flex;align-items:center;justify-content:center;background:#f4f6f8"><div style="width:'+(240*S.zoom)+'px;height:'+(360*S.zoom)+'px;border-radius:14px;background:linear-gradient(160deg,#fff 0 12%,#e3f3ed 12% 30%,#fff 30% 100%);border:6px solid #1d2622;flex:none"></div></div><div style="display:flex;gap:6px;justify-content:center;margin-top:8px"><button class="btn sm" data-act="zoom" data-arg="-1">－ 缩小</button><span class="subtle">'+Math.round(S.zoom*100)+'%</span><button class="btn sm" data-act="zoom" data-arg="1">＋ 放大</button></div><p class="subtle" style="text-align:center">支持双指缩放</p>';
+if(a.k==='md')return '<div class="card"><h2>鸿蒙第七版 PRD</h2><p>问题：刷新慢时误报离线并清空页面……</p><ul><li>成功标准一</li><li>成功标准二</li></ul></div>';
+if(a.k==='html')return '<div class="tag amber" style="margin-bottom:6px">沙箱预览：不执行外部脚本，不访问网络</div><div style="border:1px solid var(--line);border-radius:10px;height:60%;background:repeating-linear-gradient(45deg,#fff 0 12px,#f4f9f6 12px 24px);display:flex;align-items:center;justify-content:center" class="subtle">HTML 页面内容</div>';
+const ext=a.n.split('.').pop().toUpperCase();const big=a.k==='toobig';return '<div class="noprev" style="text-align:center;padding:30px 10px"><div style="width:84px;height:104px;margin:0 auto 10px;border-radius:10px;background:#eef1f0;border:1px solid var(--line);display:flex;align-items:flex-end;justify-content:center;padding-bottom:12px;font-weight:800;color:var(--muted)">.'+ext+'</div><strong style="word-break:break-all">'+esc(a.n.split('/').pop())+'</strong><p class="subtle">'+ext+' 文件 · '+a.s+'</p><p style="font-size:13px">'+(big?'文件 420MB，超过 300MB 下载上限，不能下载。':'此类型不能在预览里打开。可执行文件不会在预览中运行。')+'</p><div style="display:flex;gap:6px;justify-content:center">'+(big?'':'<button class="btn primary" data-act="download" data-arg="'+S.preview+'">下载</button><button class="btn" data-act="toastMsg" data-arg="已交给系统选择打开方式">用系统打开</button>')+'<button class="btn" data-act="share" data-arg="'+S.preview+'">分享</button></div></div>';}
+window.previewHtml=()=>{const a=ARTS[S.preview];return '<div class="preview" style="'+(S.vp==='inner'?'inset:30px 80px;border-radius:14px;box-shadow:0 20px 50px rgba(0,0,0,.3)':'')+'"><div class="preview-top" style="display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid var(--line)"><button class="btn sm" data-act="closePreview">‹ 返回会话</button><strong style="flex:1;min-width:0;word-break:break-all;font-size:12.5px">'+esc(a.n)+'</strong><button class="btn sm" data-act="share" data-arg="'+S.preview+'">分享</button></div><div style="flex:1;overflow:auto;padding:12px">'+previewBody(a)+'</div></div>';};
+ACT.closePreview=()=>{S.preview=null;S.play=false;clearInterval(playT);S.pos=0;S.zoom=1;render();};
+ACT.play=()=>{S.play=!S.play;clearInterval(playT);if(S.play){const T=ARTS[S.preview].k==='video'?94:138;playT=setInterval(()=>{S.pos=Math.min(T,S.pos+0.5*S.rate);if(S.pos>=T){S.play=false;clearInterval(playT);}render();},500);}render();};
+ACT.seek=(a,b,e)=>{const r=b.getBoundingClientRect();S.pos=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width))*(+a);render();};
+ACT.rate=()=>{S.rate=S.rate===1?1.5:S.rate===1.5?2:1;render();};ACT.zoom=a=>{S.zoom=Math.max(0.5,Math.min(3,S.zoom+(+a)*0.25));render();};
+const BIO={closeSess:['确认关闭会话','关闭后转录保留在归档里，会话不能再继续。'],approvePlan:['确认放行计划','放行后将按计划派发开发任务并产生费用。'],cancelDag:['确认取消 DAG','正在运行的节点会被停止，已产生的费用不退回。'],unbind:['确认解除设备授权','解除后这台设备需要重新绑定才能使用。'],archive:['确认归档会话','归档后会话关闭，转录和产物随会话保留在“已归档”里。']};
+const DONE={closeSess:'会话已关闭，转录保留在归档里',approvePlan:'计划已放行',cancelDag:'已请求取消 DAG',unbind:'已解除这台设备的授权'};
+ACT.bio=a=>{S.sheet={k:'bio',op:a};render();};ACT.archiveAsk=a=>{S.sheet={k:'bio',op:'archive',id:a};render();};
+ACT.sheet=a=>{S.sheet={k:a};render();};ACT.closeSheet=()=>{S.sheet=null;render();};
+ACT.share=a=>{S.sheet={k:'share',i:+a};render();};
+ACT.bioOk=()=>{const op=S.sheet.op,id=S.sheet.id;S.sheet=null;if(op==='archive'){S.archived.push(id);render();toast('已归档，转录保留','ok');return;}render();toast(DONE[op],'ok');};
+ACT.bioFail=()=>{S.sheet.fail=true;render();toast('验证未通过，操作未执行','fail');};
+ACT.shareTo=a=>{S.sheet=null;render();toast('已交给 '+a);};
+ACT.maskClose=(a,b,e)=>{if(e.target===b){S.sheet=null;render();}};
+window.sheetHtml=()=>{const sh=S.sheet;let inner='';if(sh.k==='bio'){const t=BIO[sh.op];inner='<div style="text-align:center"><svg width="64" height="64" viewBox="0 0 64 64" fill="none" stroke="'+(sh.fail?'#a3312a':'#157a65')+'" stroke-width="3" stroke-linecap="round"><path d="M20 26a12 12 0 0 1 24 0v6"/><path d="M14 28a18 18 0 0 1 36 0v4"/><path d="M26 28a6 6 0 0 1 12 0v8c0 6-3 10-6 14"/><path d="M32 30v8c0 5-2 9-5 12"/><path d="M44 36c0 6-2 11-5 15"/></svg><h3>'+t[0]+'</h3><p class="subtle">'+t[1]+'<br>这是不可逆操作，请验证指纹或人脸。</p>'+(sh.fail?'<p style="color:var(--red);font-weight:700">验证未通过，操作未执行</p>':'')+'<div style="display:flex;gap:6px;justify-content:center;margin-top:8px"><button class="btn primary" data-act="bioOk">模拟验证通过</button><button class="btn" data-act="bioFail">模拟验证失败</button><button class="btn" data-act="closeSheet">取消</button></div></div>';}
+else if(sh.k==='share'){inner='<h3>分享 '+esc(ARTS[sh.i].n.split('/').pop())+'</h3><p class="subtle" style="font-size:11.5px">调起系统分享面板（示意，非自绘）</p><div style="display:flex;gap:10px;justify-content:space-around;margin:12px 0">'+['微信','邮件','信息','华为分享','更多'].map(x=>'<button class="btn" data-act="shareTo" data-arg="'+x+'">'+x+'</button>').join('')+'</div><button class="btn" style="width:100%" data-act="closeSheet">取消</button>';}
+else if(sh.k==='more'){inner='<div style="display:flex;flex-direction:column;gap:6px"><button class="btn" data-act="toastMsg" data-arg="示意：照安卓 App 插件页">插件</button><button class="btn" data-act="toastMsg" data-arg="示意：继续调度并新建会话">继续调度 · 新建会话</button><button class="btn" data-act="bio" data-arg="approvePlan">放行计划</button><button class="btn danger" data-act="bio" data-arg="closeSess">关闭会话</button><button class="btn" data-act="closeSheet">取消</button></div>';}
+else if(sh.k==='device'){inner='<h3>设备与偏好</h3><div class="row"><span>本机：HUAWEI Pura X Max</span><span class="tag">已授权</span></div><div class="row"><span>当前主机</span><span>'+esc(HOSTS[S.host].n)+'</span></div><div style="display:flex;gap:6px;margin-top:10px"><button class="btn danger" data-act="bio" data-arg="unbind">解除授权</button><button class="btn" data-act="closeSheet">关闭</button></div>';}
+return '<div class="sheet-mask" data-act="maskClose"><div class="sheet">'+inner+'</div></div>';};
+render();
+</script>
+</body>
+</html>
