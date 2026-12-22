@@ -506,7 +506,10 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       lines.push(`主人决策卡 #${cardId} 已答复（请严格按此决定继续推进，勿重复发卡）：${answerText}`);
       if (question) lines.push(`决策卡问题：${question}`);
     }
-    if (run.role === 'dev') lines.push(PONYTAIL_DEV_PROMPT);
+    if (run.role === 'dev') {
+      lines.push(PONYTAIL_DEV_PROMPT);
+      lines.push('DAG worker 容量边界：在已授权范围内完成节点；确实因容量无法完成时按回执报 failed，tests 写明实际障碍，由调度侧决定升档或拆批。');
+    }
     else if (run.role === 'review') lines.push(PONYTAIL_REVIEW_PROMPT);
     // 回执模板写进派发提示：worker 只看到契约与 expectedAdvanceId 时容易漏掉 detail，
     // 中台解析出空 detail 会被判 malformed，Hub run 终态却没有合法 advance，节点白跑一轮（2026-11-19 device-binding review）。
