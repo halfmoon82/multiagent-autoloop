@@ -73,8 +73,18 @@
     {
       "path": "docs/harmony-v7/15-all-types-preview.jpg",
       "sha256": "900a1075647219ede9771ebcc163c9d75feef66f7d8e0623a63c3237e0bd7610"
+    },
+    {
+      "path": "docs/design/2026-12-22-harmony-v7/verifier.mjs",
+      "sha256": "0093a20821cfe4746ac7e7830d204d4912eee67973ee3cbf84940a81b4c1d280"
+    },
+    {
+      "path": "docs/design/2026-12-22-harmony-v7/fallback.mjs",
+      "sha256": "c8c4dfced4d956c0282fd48bf2b004c0e6497163786468bc838f0e211089cd83"
     }
   ],
+  "verifierPath": "docs/design/2026-12-22-harmony-v7/verifier.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-22-harmony-v7/fallback.mjs",
   "surfaces": [
     {
       "id": "v7-harmony-top-row",
