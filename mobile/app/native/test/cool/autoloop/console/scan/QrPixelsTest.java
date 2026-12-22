@@ -24,6 +24,10 @@ public class QrPixelsTest {
     catch (QrPixels.ScanFailure e) { assertEquals(code, e.code); assertFalse(e.getMessage().contains(BIND)); }
   }
   @Test public void syntheticBindingImage() throws Exception { assertEquals(BIND, QrPixels.decode(image(BIND), 500, 500)); }
+  @Test public void officialRelayBindingImage() throws Exception {
+    String payload = "autoloop://bind?route=https%3A%2F%2Frelay.westatement.cn&peer=peer_example&fp=example&token=" + repeat('a');
+    assertEquals(payload, QrPixels.decode(image(payload), 500, 500));
+  }
   @Test public void selfContainedHttpsAndPort() throws Exception {
     for (String origin : new String[] { "https://console.example.com", "https://console.example.com:8443", "http://127.0.0.1:50761", "http://[::1]:50761" }) {
       String payload = origin + "/mobile/#bind=" + repeat('a');

@@ -139,7 +139,7 @@ function createFakeSafeStorage({ available = true } = {}) {
 }
 
 // 轻量假控制台 HTTP 服务：使用真实 createDeviceStore 验证绑定、会话、API 鉴权、撤销与离线模拟。
-async function startFakeConsoleServer({ name = '测试控制台' } = {}) {
+async function startFakeConsoleServer({ name = '测试控制台', withPeer = false } = {}) {
   const deviceAuth = createDeviceStore();
   let offline = false;
   let statePayload = { cards: [], nodeEvents: [], runs: [] };
@@ -169,9 +169,14 @@ async function startFakeConsoleServer({ name = '测试控制台' } = {}) {
       res.end(JSON.stringify(body));
     };
     try {
+      if (req.method === 'POST' && url.pathname === '/api/devices/bindings') {
+        const body = await readJson();
+        if (body.mode !== 'local') return send(400, { error: 'unsupported' });
+        return send(201, deviceAuth.createBinding());
+      }
       if (req.method === 'POST' && url.pathname === '/api/mobile/bind') {
         const body = await readJson();
-        return send(201, deviceAuth.bindDevice(body));
+        return send(201, { ...deviceAuth.bindDevice(body), ...(withPeer ? { peerId: 'peer_fixture', vpnRoute: 'https://relay.example' } : {}) });
       }
       if (url.pathname.startsWith('/api/mobile/')) {
         const token = req.headers['x-device-token'];
@@ -491,6 +496,25 @@ test('绑定码解析与地址校验：支持三类格式、拒绝非 HTTPS 远�
     ]).error,
     'AMBIGUOUS',
   );
+});
+
+test('Mac 扫码器识别官方中转绑定码并拒绝多个绑定码', () => {
+  const code = `autoloop://bind?route=https%3A%2F%2Frelay.westatement.cn&peer=peer_test&fp=fingerprint&token=${'a'.repeat(64)}`;
+  assert.deepEqual(decodeQrFromTextList([code]), { ok: true, bindCode: code });
+  assert.equal(decodeQrFromTextList([code, `autoloop://bind?token=${'b'.repeat(64)}`]).error, 'AMBIGUOUS');
+});
+
+test('Mac 本机连接只允许回环地址并完成设备授权', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = await startFakeConsoleServer({ withPeer: true });
+  t.after(() => server.close());
+  const store = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await store.load();
+  const result = await store.bindLocalConsole({ origin: server.origin });
+  assert.ok(store.getDeviceToken(result.console.id));
+  assert.ok(!result.console.peerId);
+  await assert.rejects(() => store.bindLocalConsole({ origin: 'https://example.com' }), /本机/);
 });
 
 test('未绑定设备无法进入主界面；双控制台绑定与 safeStorage 隔离、绝不泄露主密钥与明文令牌', async t => {

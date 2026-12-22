@@ -377,7 +377,7 @@ export const DESKTOP_ROUTE_LABELS = Object.freeze({
 
 export function resolveDesktopRouteLabel({ consoleInfo, status = 'online', vpnClient = null } = {}) {
   if (status === 'offline') return DESKTOP_ROUTE_LABELS.offline;
-  if (!consoleInfo?.peerId) return DESKTOP_ROUTE_LABELS['custom-domain'];
+  if (!consoleInfo?.peerId) return consoleInfo?.origin?.startsWith('http://127.0.0.1:') ? '本机连接' : '需要重新绑定';
   const st = vpnClient?.getRouteState?.(consoleInfo.id, { hasPeer: true });
   if (st?.state && DESKTOP_ROUTE_LABELS[st.state]) return DESKTOP_ROUTE_LABELS[st.state];
   return consoleInfo.lanOrigin ? DESKTOP_ROUTE_LABELS.p2p : DESKTOP_ROUTE_LABELS.relay;
@@ -2522,6 +2522,16 @@ export function createDesktopApp({
     handleShell('desktop:unlock', async () => ({ ok: await unlock() }));
     handleShell('desktop:bind-console', async (_ev, payload) => {
       const res = await bindingStore.bindConsole(payload);
+      if (unlocked) {
+        if (downloadManager.isPanelOpen()) downloadManager.setPanelOpen(false);
+        tabManager.openTab(res.console.id);
+        void notifier.pollConsole(res.console.id);
+      }
+      pushStateToRenderer();
+      return { ok: true, console: res.console, state: getStateSnapshot() };
+    });
+    handleShell('desktop:bind-local-console', async (_ev, payload) => {
+      const res = await bindingStore.bindLocalConsole(payload);
       if (unlocked) {
         if (downloadManager.isPanelOpen()) downloadManager.setPanelOpen(false);
         tabManager.openTab(res.console.id);

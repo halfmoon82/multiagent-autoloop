@@ -53,6 +53,7 @@ export function createPreloadApi({ ipcRenderer, isShell = false, getPermission =
       };
     },
     bindConsole: payload => ipcRenderer.invoke('desktop:bind-console', payload),
+    bindLocalConsole: payload => ipcRenderer.invoke('desktop:bind-local-console', payload),
     discoverWifiConsoles: opts => ipcRenderer.invoke('desktop:discover-wifi-consoles', opts),
     pairWifiConsole: payload => ipcRenderer.invoke('desktop:pair-wifi-console', payload),
     unbindConsole: consoleId => ipcRenderer.invoke('desktop:unbind-console', consoleId),
@@ -108,6 +109,14 @@ export function wireShellVpnUi({ doc, api }) {
     const statusEl = $(`${prefix}-bind-status`);
     let discovered = null;
 
+    $(`${prefix}-local-connect`)?.addEventListener('click', async () => {
+      setLine(statusEl, '正在连接本机控制台…');
+      try {
+        await api.bindLocalConsole({ origin: String(originInput?.value || '').trim() });
+        setLine(statusEl, '本机控制台已连接');
+      } catch (err) { setLine(statusEl, err?.message || '本机连接失败', true); }
+    });
+
     discoverBtn?.addEventListener('click', async () => {
       setLine(discoverStatus, '正在扫描同 Wi-Fi 控制台…');
       try {
@@ -158,7 +167,7 @@ export function wireShellVpnUi({ doc, api }) {
       try {
         await api.bindConsole({
           bindCode: code,
-          fallbackOrigin: String(originInput?.value || '').trim(),
+          fallbackOrigin: '',
           deviceName: String(deviceInput?.value || '').trim(),
           consoleName: String(nameInput?.value || '').trim(),
         });
@@ -179,7 +188,7 @@ export function wireShellVpnUi({ doc, api }) {
       try {
         await api.bindConsole({
           bindCode: code,
-          fallbackOrigin: String(originInput?.value || '').trim(),
+          fallbackOrigin: '',
           deviceName: String(deviceInput?.value || '').trim(),
           consoleName: String(nameInput?.value || '').trim(),
         });

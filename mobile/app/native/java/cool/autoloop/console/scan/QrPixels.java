@@ -16,10 +16,11 @@ import java.net.URISyntaxException;
 /** ZXing owns QR detection/decoding; selection only rejects ambiguous binding codes. */
 public final class QrPixels {
   private static final Pattern BIND = Pattern.compile("(?:autoloop://bind\\?token=)?[0-9a-f]{64}");
+  private static final Pattern OFFICIAL_BIND = Pattern.compile("autoloop://bind\\?route=[^&#\\s]+&peer=[^&#\\s]+&fp=[^&#\\s]+&token=[0-9a-f]{64}");
   private static final Pattern FRAGMENT = Pattern.compile("bind=[0-9a-f]{64}");
   private static boolean isBinding(String text) {
     String value = text.trim();
-    if (BIND.matcher(value).matches()) return true;
+    if (BIND.matcher(value).matches() || OFFICIAL_BIND.matcher(value).matches()) return true;
     try {
       URI uri = new URI(value);
       String host = uri.getHost();
