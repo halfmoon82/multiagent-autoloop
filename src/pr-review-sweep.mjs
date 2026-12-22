@@ -8,6 +8,7 @@
 //   自愈：跟踪中的 PR 卡住时无模型重派（2026-12-08 实证两个死锁：审阅中 head 前进，旧结论合并不了、新 head 无人审；
 //         审阅通过但当时 CI 未跑完，审阅员收工后无人合并）。合并/关闭的 PR 标记 done 停止跟踪。
 import path from 'node:path';
+import { tmpdir } from 'node:os';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -1132,12 +1133,39 @@ export async function prRouteFor({ repo, project, rules, repoOf = gitRepoOf, roo
   return { ok: true, route, project: mainProject };
 }
 
+// git 返回 realpath（macOS 上 /var → /private/var），映射回调用方路径里的符号链接前缀，避免与未解析路径比较时误判。
+function logicalPathForReal(realTarget, referencePath) {
+  let realRef;
+  try { realRef = realpathSync(referencePath); } catch { return realTarget; }
+  const absSegs = path.resolve(referencePath).split(path.sep).filter(Boolean);
+  const realSegs = path.resolve(realRef).split(path.sep).filter(Boolean);
+  let prefix = 0;
+  while (prefix < absSegs.length && prefix < realSegs.length && absSegs[prefix] === realSegs[prefix]) prefix += 1;
+  let suffix = 0;
+  while (suffix < absSegs.length - prefix && suffix < realSegs.length - prefix
+    && absSegs[absSegs.length - 1 - suffix] === realSegs[realSegs.length - 1 - suffix]) suffix += 1;
+  const logicalHead = path.join(path.sep, ...absSegs.slice(0, absSegs.length - suffix));
+  const realHead = path.join(path.sep, ...realSegs.slice(0, realSegs.length - suffix));
+  let logicalTarget = realTarget;
+  if (realTarget === realHead) logicalTarget = logicalHead;
+  else if (realTarget.startsWith(realHead + path.sep)) logicalTarget = path.join(logicalHead, realTarget.slice(realHead.length + 1));
+  // 子进程 process.cwd() 可能已是 realpath：若落在临时目录内，沿用 tmpdir() 的前缀写法（如 /var 而非 /private/var）。
+  try {
+    const tmpLogical = path.resolve(tmpdir());
+    const tmpReal = realpathSync(tmpLogical);
+    if (logicalTarget === tmpReal || logicalTarget.startsWith(tmpReal + path.sep)) {
+      return logicalTarget === tmpReal ? tmpLogical : path.join(tmpLogical, logicalTarget.slice(tmpReal.length + 1));
+    }
+  } catch { /* 临时目录不可读时保留原结果 */ }
+  return logicalTarget;
+}
+
 /** 同步登记入口共用的项目归一；非 Git 目录或无法识别主 checkout 时保留原值。 */
 export function normalizePrProject(project) {
   if (typeof project !== 'string' || !path.isAbsolute(project)) return project;
   try {
     const common = execFileSync('git', ['-C', project, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-    return common && path.basename(common) === '.git' ? path.dirname(common) : project;
+    return common && path.basename(common) === '.git' ? logicalPathForReal(path.dirname(common), project) : project;
   } catch { return project; }
 }
 
@@ -1146,7 +1174,7 @@ export async function gitMainCheckout(project) {
   if (!project || !path.isAbsolute(project)) return null;
   const { stdout } = await execFileAsync('git', ['-C', project, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeout: 10000 });
   const common = stdout.trim();
-  return common && path.basename(common) === '.git' ? path.dirname(common) : null;
+  return common && path.basename(common) === '.git' ? logicalPathForReal(path.dirname(common), project) : null;
 }
 
 /**

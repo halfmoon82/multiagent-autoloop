@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -16,7 +16,9 @@ import {
   checkSweepVersion,
   createPrReviewSweeper,
   dedupeTrackedPrs,
+  gitMainCheckout,
   mergeExternalTables,
+  normalizePrProject,
   readClaimReleaseAudit,
   recordRegisteredPr,
   resolveRunPr,
@@ -1272,4 +1274,24 @@ test('CLI 有新鲜磁盘快照时从快照读 runs/cards，不直读 /v1/state'
   const out = JSON.parse(stdout);
   assert.equal(out.errors.length, 0);
   assert.equal(stateHits, 0, '磁盘快照新鲜时 CLI 不直读 /v1/state');
+});
+
+test('main checkout resolution preserves the logical symlink prefix of the caller project', async t => {
+  const base = mkdtempSync(path.join(tmpdir(), 'pr-sweep-logical-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const realRepo = path.join(base, 'real', 'repo');
+  mkdirSync(realRepo, { recursive: true });
+  await execFileAsync('git', ['init', '-q'], { cwd: realRepo });
+  await execFileAsync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture'], { cwd: realRepo });
+  const worktree = path.join(realRepo, '.worktrees', 'wt');
+  await execFileAsync('git', ['worktree', 'add', '-qb', 'fix/wt', worktree], { cwd: realRepo });
+  symlinkSync(path.join(base, 'real'), path.join(base, 'alias'));
+
+  const logicalWorktree = path.join(base, 'alias', 'repo', '.worktrees', 'wt');
+  const logicalRepo = path.join(base, 'alias', 'repo');
+  assert.equal(await gitMainCheckout(logicalWorktree), logicalRepo);
+  assert.equal(normalizePrProject(logicalWorktree), logicalRepo);
+  const realCwd = (await execFileAsync('git', ['-C', logicalWorktree, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' })).stdout.trim();
+  const tmpReal = realpathSync(tmpdir());
+  assert.equal(normalizePrProject(realCwd), path.join(tmpdir(), path.relative(tmpReal, realCwd.split('/.worktrees/')[0])));
 });
