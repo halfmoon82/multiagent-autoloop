@@ -650,7 +650,7 @@ test('EntryAbility P1-1 端到端接线：loadContent(pages/Index)、注册 wind
 
   // 三合一绑定 ①：粘贴完整备用码 -> 写入硬件 asset -> 打开独立存储保活标签 -> 挂载 nomoto 协议拦截器
   const bindAlpha = await shellCtrl.bindByCode({
-    bindCode: 'autoloop://bind?route=https%3A%2F%2Fvpn.nomoto.example&peer=alpha01&token=' + 'd'.repeat(64),
+    bindCode: 'autoloop://bind?route=https%3A%2F%2Fvpn.nomoto.example&peer=alpha01&fp=fixture&token=' + 'd'.repeat(64),
     deviceName: 'HUAWEI Pura X Max',
     consoleName: '主力机 Alpha',
   });
@@ -900,7 +900,7 @@ test('EntryAbility + ConsoleTabPool + rawfile/shell：600vp 双屏折叠同步�
   assert.match(shellHtml, /data-keepalive-banner/);
   assert.match(shellHtml, /设备与偏好/);
   assert.equal(typeof shellMod.isValidHarmonyBindInput, 'function');
-  assert.equal(shellMod.isValidHarmonyBindInput('autoloop://bind?route=https%3A%2F%2Fvpn.nomoto.example&peer=p1&token=' + 'b'.repeat(64)), true);
+  assert.equal(shellMod.isValidHarmonyBindInput('autoloop://bind?route=https%3A%2F%2Fvpn.nomoto.example&peer=p1&fp=fixture&token=' + 'b'.repeat(64)), true);
 });
 
 test('scripts/build-harmony.mjs：--unsigned-verify 退出码 0 输出 SIGNING_PROFILE_PENDING_DEVICE_UDID，配置真机签名后产出 .hap 与 .sha256', () => {
@@ -1140,6 +1140,65 @@ test('shell.css 必须有全局 [hidden] 兜底，否则带 display 的弹层/�
   const html = readRepoText('harmony/entry/src/main/resources/rawfile/shell.html');
   const hiddenIds = [...html.matchAll(/<(?:aside|section|div|button|span)\b[^>]*\bid="([^"]+)"[^>]*\bhidden\b/g)].map(m => m[1]);
   assert.ok(hiddenIds.includes('downloads-popup') && hiddenIds.includes('device-prefs-panel'), '两个弹层默认应带 hidden');
+});
+
+test('鸿蒙绑定码在 WebView 没有 URL 解析器时仍可接受完整官方通道格式', async () => {
+  const shell = await import('../harmony/entry/src/main/resources/rawfile/shell.mjs');
+  const code = `autoloop://bind?route=https%3A%2F%2Frelay.westatement.cn&peer=peer_test&fp=fingerprint&token=${'a'.repeat(64)}`;
+  const original = globalThis.URL;
+  try {
+    globalThis.URL = undefined;
+    assert.equal(shell.isValidHarmonyBindInput(code), true);
+    assert.equal(shell.isValidHarmonyBindInput(`https://example.com/mobile/#bind=${'a'.repeat(64)}`), false);
+    assert.equal(shell.isValidHarmonyBindInput(code + '&token=' + 'b'.repeat(64)), false);
+    assert.equal(shell.isValidHarmonyBindInput(code.replace('fp=fingerprint', 'fp=bad%0Aheader')), false);
+  } finally { globalThis.URL = original; }
+});
+
+test('鸿蒙绑定页切换连接方式，扫码结果与六位码分别交给原生桥', async () => {
+  const handlers = new Map();
+  const elements = new Map();
+  const el = id => {
+    if (!elements.has(id)) elements.set(id, {
+      id, value: '', hidden: false, textContent: '', dataset: {}, children: [],
+      classList: { toggle() {} }, setAttribute() {}, appendChild() {}, replaceChildren() {}, append() {},
+      addEventListener(type, fn) { handlers.set(`${id}:${type}`, fn); },
+    });
+    return elements.get(id);
+  };
+  const calls = [];
+  const code = `autoloop://bind?route=https%3A%2F%2Frelay.westatement.cn&peer=peer_test&fp=fixture&token=${'a'.repeat(64)}`;
+  const oldCode = code.replace('peer_test', 'peer_old');
+  let tick;
+  let stateTick = 0;
+  const bridge = {
+    getShellState: () => ({ unlocked: true, tabs: [], pendingBindUri: oldCode, stateTick }),
+    scanQrCode: async () => ({ ok: true, bindCode: code }),
+    bindConsole: async input => { calls.push(input); },
+    discoverWifiConsoles: async () => ({ host: '192.168.1.2', tcpPort: 41762 }),
+    pairWifiSixDigit: async input => { calls.push(input); },
+  };
+  const before = { document: globalThis.document, window: globalThis.window };
+  globalThis.document = { getElementById: el, documentElement: { dataset: {} }, createElement: () => el('created') };
+  globalThis.window = { innerWidth: 400, nomotoHarmonyShell: bridge, addEventListener() {}, setInterval(fn) { tick = fn; } };
+  try {
+    await import(`../harmony/entry/src/main/resources/rawfile/shell.mjs?bind-ui=${Date.now()}`);
+    handlers.get('bind-mode-remote:click')();
+    assert.equal(el('bind-form').hidden, false);
+    assert.equal(el('bind-wifi').hidden, true);
+    await handlers.get('btn-scan-qr:click')();
+    assert.equal(el('input-bind-code').value, code);
+    stateTick++;
+    tick();
+    assert.equal(el('input-bind-code').value, code, '状态刷新不能用旧深链覆盖扫码结果');
+    await handlers.get('bind-form:submit')({ preventDefault() {} });
+    assert.equal(calls[0].bindCode, code);
+    handlers.get('bind-mode-wifi:click')();
+    el('input-wifi-pin').value = '123456';
+    await handlers.get('btn-wifi-bind:click')();
+    assert.equal(calls[1].pairCode, '123456');
+    assert.equal(calls[1].host, '192.168.1.2');
+  } finally { globalThis.document = before.document; globalThis.window = before.window; }
 });
 
 test('shell.mjs：原生桥晚于脚本注入（ArkWeb 真机时序）时仍会挂载事件，超时则给出可见错误而不是静默死页', async () => {

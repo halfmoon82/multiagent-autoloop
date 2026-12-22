@@ -7,23 +7,21 @@ const BARE_TOKEN_RE = /^[0-9a-f]{64}$/i;
 export function isValidHarmonyBindInput(raw) {
   if (typeof raw !== 'string') return false;
   const value = raw.trim();
-  if (!value) return false;
-  if (BARE_TOKEN_RE.test(value)) return true;
-  if (value.startsWith('autoloop://bind')) {
-    try {
-      const parsed = new URL(value);
-      const token = (parsed.searchParams.get('token') || '').trim();
-      return parsed.protocol === 'autoloop:' && parsed.hostname === 'bind' && BARE_TOKEN_RE.test(token);
-    } catch {
-      return false;
-    }
-  }
+  if (!value.startsWith('autoloop://bind?') || /[\s#]/.test(value)) return false;
   try {
-    const webUrl = new URL(value);
-    return /^#bind=[0-9a-f]{64}$/i.test(webUrl.hash) && !webUrl.username && !webUrl.password;
-  } catch {
-    return false;
-  }
+    const fields = new Map();
+    for (const item of value.slice('autoloop://bind?'.length).split('&')) {
+      const split = item.indexOf('=');
+      if (split < 1) return false;
+      const key = decodeURIComponent(item.slice(0, split));
+      if (!['route', 'peer', 'fp', 'token'].includes(key) || fields.has(key)) return false;
+      fields.set(key, decodeURIComponent(item.slice(split + 1)));
+    }
+    return fields.size === 4 && /^https:\/\/[a-z0-9.-]+(?::[0-9]{1,5})?\/?$/i.test(fields.get('route'))
+      && /^[A-Za-z0-9._:-]{1,128}$/.test(fields.get('peer') || '')
+      && /^[A-Za-z0-9._:-]{1,128}$/.test(fields.get('fp') || '')
+      && BARE_TOKEN_RE.test(fields.get('token') || '');
+  } catch { return false; }
 }
 
 export function isValidSixDigitPin(raw) {
@@ -155,8 +153,24 @@ export function mountHarmonyShellDom() {
 
   let showBindOverlay = false;
   let discoveredWifiHost = { host: '', tcpPort: 0, consoleName: '' };
+  let lastPendingBindUri = '';
   let notificationEnabled = null;
   let notificationBusy = false;
+
+  function setBindMode(remote) {
+    const wifi = $('bind-wifi');
+    const form = $('bind-form');
+    const wifiTab = $('bind-mode-wifi');
+    const remoteTab = $('bind-mode-remote');
+    if (wifi) wifi.hidden = remote;
+    if (form) form.hidden = !remote;
+    wifiTab?.setAttribute('aria-selected', String(!remote));
+    remoteTab?.setAttribute('aria-selected', String(remote));
+    wifiTab?.classList.toggle('active', !remote);
+    remoteTab?.classList.toggle('active', remote);
+  }
+  $('bind-mode-wifi')?.addEventListener('click', () => setBindMode(false));
+  $('bind-mode-remote')?.addEventListener('click', () => setBindMode(true));
 
   function renderNotificationPill() {
     if (typeof document === 'undefined') return;
@@ -283,10 +297,12 @@ export function mountHarmonyShellDom() {
     }
 
     const bindInput = $('input-bind-code');
-    if (state.pendingBindUri && bindInput && document.activeElement !== bindInput && bindInput.value !== state.pendingBindUri) {
+    if (state.pendingBindUri && state.pendingBindUri !== lastPendingBindUri && bindInput && document.activeElement !== bindInput) {
       // 正在输入/编辑绑定码时不覆盖用户草稿
       bindInput.value = state.pendingBindUri;
+      lastPendingBindUri = state.pendingBindUri;
       showBindOverlay = true;
+      setBindMode(true);
     }
   }
 
@@ -342,20 +358,16 @@ export function mountHarmonyShellDom() {
     renderShellState();
   });
 
-  $('btn-wifi-discover')?.addEventListener('click', async () => {
-    const bindStatus = $('bind-status');
-    try {
-      const found = await ctrl.discoverWifiConsoles();
-      discoveredWifiHost = { host: found?.host || '', tcpPort: Number(found?.tcpPort || 0), consoleName: String(found?.consoleName || '') };
-      if (bindStatus) bindStatus.textContent = `已发现同 Wi-Fi 控制台 ${found?.consoleName || discoveredWifiHost.host}，请输入 6 位对位码`;
-    } catch (err) {
-      if (bindStatus) bindStatus.textContent = err?.message || '未发现已开启配对窗口的同 Wi-Fi 控制台';
-    }
-  });
-
   $('btn-wifi-bind')?.addEventListener('click', async () => {
     const bindStatus = $('bind-status');
     try {
+      if (!isValidSixDigitPin($('input-wifi-pin')?.value || '')) throw new Error('请输入电脑屏幕上的 6 位数字对位码');
+      if (!discoveredWifiHost.host || !discoveredWifiHost.tcpPort) {
+        if (bindStatus) bindStatus.textContent = '正在查找同一 Wi-Fi 的控制台…';
+        const found = await ctrl.discoverWifiConsoles();
+        discoveredWifiHost = { host: found?.host || '', tcpPort: Number(found?.tcpPort || 0), consoleName: String(found?.consoleName || '') };
+        if (!discoveredWifiHost.host || !discoveredWifiHost.tcpPort) throw new Error('未发现已开启配对的控制台');
+      }
       await ctrl.bindByWifiPin({
         pairCode: $('input-wifi-pin')?.value || '',
         deviceName: $('input-device-name')?.value || 'HUAWEI Pura X Max',
@@ -367,6 +379,7 @@ export function mountHarmonyShellDom() {
       if (bindStatus) bindStatus.textContent = '同 Wi-Fi 6 位码绑定成功';
       renderShellState();
     } catch (err) {
+      discoveredWifiHost = { host: '', tcpPort: 0, consoleName: '' };
       if (bindStatus) bindStatus.textContent = err?.message || '6 位码绑定失败';
     }
   });
@@ -613,6 +626,7 @@ export function mountHarmonyShellDom() {
     if (ev?.detail && $('input-bind-code')) {
       $('input-bind-code').value = String(ev.detail);
       showBindOverlay = true;
+      setBindMode(true);
       renderShellState();
     }
   });
