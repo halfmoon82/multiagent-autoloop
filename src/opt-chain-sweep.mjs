@@ -284,7 +284,7 @@ function loadArchivedChallengeSession(root, session) {
     }
   }
   if (!designConfirm && (archived.cwd || archived.project)) {
-    designConfirm = createDesignConfirmService().view(archived);
+    designConfirm = createDesignConfirmService().view({ ...archived, cwd: archived.cwd || archived.project });
   }
   const extraArtifacts = [];
   const regFile = path.join(root, 'session-artifacts', `${session}.json`);
