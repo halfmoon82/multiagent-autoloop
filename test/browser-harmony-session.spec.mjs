@@ -378,6 +378,47 @@ export async function runHarmonySessionSpec({ page, url, repoA, designSession, s
   assert.equal(dialogs[0].includes('立即运行'), true, `确认弹窗文案应为立即运行，实际：${dialogs[0]}`);
   dialogs.length = 0;
 
+  await page.goto(`${url}/?shell=harmony`);
+  await page.locator('.navigation [data-view="sessions"]').click();
+  await page.locator('.session-kind-tabs [data-kind="scheduling"]').click();
+  for (const { width, height } of [{ width: 1264, height: 1848 }, { width: 440, height: 640 }]) {
+    await page.setViewportSize({ width, height });
+    await page.waitForFunction(() => document.documentElement.dataset.foldMode === 'outer');
+    for (const [kind, message] of [
+      ['acp', '已归档，进行中的一轮已停止'],
+      ['hub', '已归档，进行中的一轮会继续'],
+    ]) {
+      const id = `sess-close-outer-${kind}-${width}`;
+      sessionsFake.records.push({
+        id,
+        kind: 'scheduling',
+        project: repoA,
+        status: 'running',
+        busy: true,
+        ...(kind === 'hub' ? { hubSubject: `scheduling:${id}` } : {}),
+        prompt: '外屏运行中会话归档验证',
+        createdAt: '2026-12-22T01:00:00Z',
+        updatedAt: '2026-12-22T01:08:00Z',
+      });
+      await page.evaluate(async () => (await import('/app.mjs')).refreshSessions({ force: true }));
+      const archiveButton = page.locator(`#session-items [data-action="archive-session"][data-id="${id}"]`);
+      await archiveButton.click();
+      await archiveButton.waitFor({ state: 'detached' });
+      const toast = await page.evaluate(() => {
+        const box = document.querySelector('#toast');
+        const rect = box.getBoundingClientRect();
+        const nav = document.querySelector('.navigation').getBoundingClientRect();
+        const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        return { message: box.textContent, bottom: rect.bottom, navTop: nav.top, centerHitsToast: hit === box };
+      });
+      const label = `${width}×${height} ${kind}`;
+      assert.equal(dialogs.length, 0, `${label} 归档不得弹出确认`);
+      assert.equal(toast.message, message, `${label} 归档轻提示文案`);
+      assert.ok(toast.bottom <= toast.navTop, `${label} 轻提示底边 ${toast.bottom} 不得低于导航顶边 ${toast.navTop}`);
+      assert.equal(toast.centerHitsToast, true, `${label} 轻提示中心必须命中 #toast`);
+    }
+  }
+
   assert.deepEqual(pageErrors, [], `浏览器运行期不得抛出未捕获异常：${pageErrors.join('; ')}`);
 }
 
