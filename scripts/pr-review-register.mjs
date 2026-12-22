@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 import { loadConsoleConfig } from '../src/config.mjs';
 import { hubRequest } from '../src/hub.mjs';
 import { canonicalizeRepo } from '../src/pr-review-chain.mjs';
-import { gitMainCheckout, registerPrForReview, recordRegisteredPr, resolveAuthorSession } from '../src/pr-review-sweep.mjs';
+import { gitMainCheckout, normalizePrProject, registerPrForReview, recordRegisteredPr, resolveAuthorSession } from '../src/pr-review-sweep.mjs';
 
 const execFileAsync = promisify(execFile);
 const GH_FALLBACK = existsSync('/opt/homebrew/bin/gh') ? '/opt/homebrew/bin/gh' : (existsSync('/usr/local/bin/gh') ? '/usr/local/bin/gh' : null);
@@ -64,10 +64,11 @@ const lookupPr = async ({ repo: name, pr: number }) => {
 };
 
 // 从调度轮登记的 PR：若传入的是调度轮 worker 会话 ID，自动解析为控制台调度会话 ID，避免结论回传找不到会话。
+const project = normalizePrProject(process.cwd());
 const resolvedAuthor = await resolveAuthorSession({
   root: config.root,
   session,
-  project: process.cwd(),
+  project,
   repo,
   pr,
   rootOf: gitMainCheckout,
@@ -79,7 +80,7 @@ if (resolvedAuthor.resolvedFromWorker) {
 
 const result = await registerPrForReview({
   repo, pr, round, session: effectiveSession,
-  project: process.cwd(), // 按当前目录（PR 所在项目）找该项目的审阅规则
+  project, // 按主工作区（PR 所在项目）找该项目的审阅规则
   rules: JSON.parse(readFileSync(config.rulesFile, 'utf8')).rules || [],
   lookupPr,
   postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
@@ -87,7 +88,7 @@ const result = await registerPrForReview({
 if (!result.registered) { console.error(`未投递：${result.reason}`); process.exit(2); }
 // 写巡检跟踪表：不写的话 CHANGES 结论不会被串返工（巡检只认自己登记的 PR）。
 const registeredRepo = result.repo || repo;
-try { recordRegisteredPr(config.root, { repo: registeredRepo, pr: result.number, branch: result.branch, session: effectiveSession, project: process.cwd(), round }); }
+try { recordRegisteredPr(config.root, { repo: registeredRepo, pr: result.number, branch: result.branch, session: effectiveSession, project, round }); }
 catch (error) { console.error(`跟踪表写入失败（审阅仍会跑，CHANGES 返工需人工串）：${error.message}`); }
 console.log(`已登记审阅：${registeredRepo} PR #${result.number}（事件 ${result.event}${result.duplicate ? '，中台已有同一条，按重复处理' : ''}）。审阅与合并由 Hub 链承接，别自己派 reviewer、别轮询。`);
 process.exit(0);

@@ -23,7 +23,8 @@ test('register CLI rejects malformed session ids', () => {
   assert.match(run.stderr, /--session/);
 });
 
-test('register CLI resolves scheduling worker session id to console scheduling session id (#1058)', async t => {
+for (const linked of [false, true]) {
+test(`register CLI resolves scheduling worker session and main project (${linked ? 'linked worktree' : 'main checkout'})`, async t => {
   const base = mkdtempSync(path.join(tmpdir(), 'pr-register-1058-'));
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const root = path.join(base, 'home');
@@ -33,6 +34,11 @@ test('register CLI resolves scheduling worker session id to console scheduling s
 
   execFileSync('git', ['init', '-q'], { cwd: repoDir });
   execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/owner/name.git'], { cwd: repoDir });
+  const cwd = linked ? path.join(repoDir, '.worktrees', 'cli-test') : repoDir;
+  if (linked) {
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture'], { cwd: repoDir });
+    execFileSync('git', ['worktree', 'add', '-qb', 'fix/cli-test', cwd], { cwd: repoDir });
+  }
 
   const schedSid = '581335f5-1111-4111-8111-111111111111';
   const workerSid = 'af36a02c-2222-4222-8222-222222222222';
@@ -83,7 +89,7 @@ test('register CLI resolves scheduling worker session id to console scheduling s
     '--pr', '15',
     '--session', workerSid,
   ], {
-    cwd: repoDir,
+    cwd,
     encoding: 'utf8',
     env: { ...process.env, AGENT_AUTOLOOP_HOME: root, AUTOLOOP_GH: fakeGh },
     timeout: 15000,
@@ -92,7 +98,10 @@ test('register CLI resolves scheduling worker session id to console scheduling s
   assert.match(run.stderr, /改为控制台调度会话/);
   assert.equal(posted.length, 1);
   assert.equal(JSON.parse(posted[0].detail).authorSession, schedSid, '投递事件的 authorSession 应自动解析为控制台调度会话 ID');
+  assert.equal(JSON.parse(posted[0].detail).project, repoDir);
   const state = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
   assert.equal(state.prs['owner/name#feat/benchmark-plan-docs']?.session, schedSid);
+  assert.equal(state.prs['owner/name#feat/benchmark-plan-docs']?.project, repoDir);
   assert.equal(state.prs['#feat/benchmark-plan-docs'], undefined);
 });
+}
