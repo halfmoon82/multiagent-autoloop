@@ -19,6 +19,125 @@ export function computeHarmonyFoldMode() {
 const isHarmonyTextField = node => !!node && node.matches?.('textarea, input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]), [contenteditable=""], [contenteditable="true"]');
 
 export function createHarmonyTopbar({ onSync } = {}) {
+  let nativeState;
+  let consoleSelect;
+  let notificationButton;
+  let lastRouteState;
+  let renderedConnectionText;
+  let webConnectionText;
+  let spendingNote;
+  let polling = false;
+
+  function syncConnection() {
+    if (!isHarmonyShell()) return;
+    const connection = document.getElementById('connection');
+    if (!connection) return;
+    if (connection.textContent !== renderedConnectionText) webConnectionText = connection.textContent;
+    const online = connection.classList.contains('online');
+    const offline = connection.classList.contains('offline');
+    if (nativeState && nativeState.routeState !== 'offline') lastRouteState = nativeState.routeState;
+    const route = { 'custom-domain': '自有域名', p2p: '点对点', relay: '官方中转' }[lastRouteState] || '在线';
+    const status = nativeState?.offline || (offline && !/重连/.test(webConnectionText)) ? 'offline' : online ? 'online' : 'reconnecting';
+    const text = status === 'offline' ? '已断开' : status === 'online' ? route : '重连中';
+    connection.dataset.harmonyStatus = status;
+    renderedConnectionText = text;
+    if (connection.textContent !== text) {
+      const dot = connection.querySelector('.dot') || document.createElement('span');
+      dot.className = 'dot';
+      connection.replaceChildren(dot, document.createTextNode(text));
+    }
+  }
+
+  function syncOverview() {
+    if (!isHarmonyShell()) return;
+    const summary = document.getElementById('summary');
+    if (!summary) return;
+    const done = [...summary.querySelectorAll('.metric')].find(card => card.querySelector('.metric-label')?.textContent === '今日完成');
+    const note = done?.querySelector('.metric-note');
+    const usage = note?.textContent.match(/^输入与输出合计 (.+) Token · 今日费用 (.+)$/);
+    let row = document.getElementById('harmony-overview-spending');
+    if (usage) {
+      if (!row) {
+        row = document.createElement('div');
+        row.id = 'harmony-overview-spending';
+        summary.before(row);
+      }
+      spendingNote = usage[0];
+      row.textContent = `今日费用 ${usage[2]} · Token ${usage[1]}`;
+      note.textContent = '今天已完成的轮次';
+    }
+    if (row) row.hidden = !note;
+  }
+
+  async function performAction(action, consoleId) {
+    try {
+      const result = await window.nomotoHarmonyNative?.topbarAction(action, consoleId);
+      if (!result?.ok) throw new Error('操作未完成');
+    } catch {
+      window.alert('本机操作未完成，请重试');
+    }
+    await refreshNativeState();
+  }
+
+  async function refreshNativeState() {
+    if (polling || !isHarmonyShell() || !window.nomotoHarmonyNative?.topbarState) return;
+    polling = true;
+    try {
+      const state = await window.nomotoHarmonyNative.topbarState();
+      if (!Array.isArray(state?.tabs) || !isHarmonyShell()) return;
+      nativeState = state;
+      if (document.activeElement !== consoleSelect) {
+        const options = [...state.tabs.map(tab => new Option(tab.title, tab.consoleId)), new Option('＋ 添加控制台', '+')];
+        if (consoleSelect.options.length !== options.length || options.some((option, i) => {
+          const current = consoleSelect.options[i];
+          return current?.value !== option.value || current?.text !== option.text;
+        })) consoleSelect.replaceChildren(...options);
+        consoleSelect.value = state.activeConsoleId;
+      }
+      consoleSelect.disabled = false;
+      for (const button of document.querySelectorAll('[data-harmony-topbar-action]')) button.disabled = false;
+      notificationButton.dataset.permission = state.notificationEnabled === true ? 'granted' : state.notificationEnabled === false ? 'denied' : 'unknown';
+      notificationButton.title = state.notificationEnabled === true ? '通知已开启' : state.notificationEnabled === false ? '通知未开启' : '通知待核实';
+      document.querySelector('.topbar').dataset.fontScale = state.fontScale > 1 ? 'large' : state.fontScale < 1 ? 'compact' : 'standard';
+      syncConnection();
+    } catch { /* 原生桥暂不可用时保留上次状态 */ }
+    finally { polling = false; }
+  }
+
+  function mountTopbar() {
+    if (consoleSelect) return;
+    const actions = document.querySelector('.header-actions');
+    if (!actions) return;
+    consoleSelect = document.createElement('select');
+    consoleSelect.id = 'harmony-console-select';
+    consoleSelect.setAttribute('aria-label', '切换控制台');
+    consoleSelect.append(new Option('控制台', ''), new Option('＋ 添加控制台', '+'));
+    consoleSelect.disabled = true;
+    consoleSelect.addEventListener('change', () => {
+      const target = consoleSelect.value;
+      consoleSelect.value = nativeState?.activeConsoleId || '';
+      if (target === '+') void performAction('add-console');
+      else if (target) void performAction('switch-console', target);
+    });
+    actions.prepend(consoleSelect);
+    for (const [action, label] of [['downloads', '下载'], ['notification', '通知'], ['settings', '设置']]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'button secondary';
+      button.textContent = label;
+      button.dataset.harmonyTopbarAction = action;
+      button.disabled = true;
+      button.addEventListener('click', () => void performAction(action));
+      actions.append(button);
+      if (action === 'notification') notificationButton = button;
+    }
+    const connection = document.getElementById('connection');
+    new MutationObserver(syncConnection).observe(connection, { childList: true, attributes: true, attributeFilter: ['class'] });
+    new MutationObserver(syncOverview).observe(document.getElementById('summary'), { childList: true });
+    void refreshNativeState();
+    window.setInterval(refreshNativeState, 2000);
+  }
+
   function syncShell() {
     const harmony = isHarmonyShell();
     const dagNav = document.querySelector('.navigation [data-view="dag"]');
@@ -29,14 +148,25 @@ export function createHarmonyTopbar({ onSync } = {}) {
     }
     let fold = '';
     if (harmony) {
+      mountTopbar();
+      syncConnection();
+      syncOverview();
       // 鸿蒙端全界面隐藏并禁用自建 .voice-mic，统一由系统输入法提供语音
       document.querySelectorAll('.voice-mic').forEach(btn => { btn.hidden = true; btn.disabled = true; });
       fold = computeHarmonyFoldMode();
       if (document.documentElement.getAttribute('data-fold-mode') !== fold) {
         document.documentElement.setAttribute('data-fold-mode', fold);
       }
-    } else if (document.documentElement.hasAttribute('data-fold-mode')) {
+    } else {
       document.documentElement.removeAttribute('data-fold-mode');
+      if (consoleSelect) {
+        const note = [...document.querySelectorAll('#summary .metric-note')].find(node => node.textContent === '今天已完成的轮次');
+        if (note && spendingNote) note.textContent = spendingNote;
+        const connection = document.getElementById('connection');
+        if (connection && connection.textContent === renderedConnectionText && webConnectionText !== undefined) {
+          connection.replaceChildren(connection.querySelector('.dot'), document.createTextNode(webConnectionText));
+        }
+      }
     }
     onSync?.({ harmony, fold });
   }

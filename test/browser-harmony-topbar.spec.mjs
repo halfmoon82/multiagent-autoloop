@@ -4,10 +4,98 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export async function runHarmonyTopbarSpec({ page, url, assertNoOverflow, pageErrors }) {
+  await page.addInitScript(() => {
+    window.topbarActions = [];
+    window.topbarState = {
+      activeConsoleId: 'home',
+      tabs: [{ consoleId: 'home', title: '家里很长的 Mac Studio 控制台名称' }, { consoleId: 'office', title: '公司主力机' }],
+      routeState: 'custom-domain', offline: false, notificationEnabled: true, fontScale: 1,
+    };
+    window.nomotoHarmonyNative = {
+      topbarState: async () => window.topbarState,
+      topbarAction: async (action, consoleId) => {
+        window.topbarActions.push({ action, consoleId });
+        return { ok: true };
+      },
+    };
+  });
   // ① 外屏与 <600vp 分屏窄窗（?shell=harmony @ 1264×1848 与 440×640）
   await page.setViewportSize({ width: 1264, height: 1848 });
   await page.goto(`${url}/?shell=harmony`);
   await page.getByRole('heading', { name: '今天的自动化' }).waitFor();
+
+  for (const width of [416, 850]) {
+    await page.setViewportSize({ width, height: 608 });
+    await page.waitForFunction(() => document.querySelector('#connection')?.textContent === '自有域名');
+    const layout = await page.evaluate(() => {
+      const bar = document.querySelector('.topbar');
+      const hidden = selector => !document.querySelector(selector)?.getClientRects().length;
+      const summary = document.querySelector('#summary');
+      const consoleSelect = document.querySelector('#harmony-console-select');
+      const count = document.getElementById('manage-projects-count');
+      const clear = document.getElementById('clear-project-filter');
+      const original = { count: count.textContent, hidden: clear.hidden };
+      count.textContent = '（99）';
+      clear.hidden = false;
+      const result = {
+        height: bar.getBoundingClientRect().height,
+        fits: bar.scrollWidth <= bar.clientWidth,
+        overflow: getComputedStyle(bar).overflowX,
+        hidden: ['#new-project-entry', '.device-entry', 'section[aria-labelledby="progress-title"]'].every(hidden),
+        brand: ['.brand-text', '.brand-powered', '.brand-star'].every(selector => !hidden(selector)),
+        addOption: consoleSelect?.lastElementChild?.textContent,
+        note: [...summary.querySelectorAll('.metric')].find(el => el.querySelector('.metric-label')?.textContent === '今日完成')?.querySelector('.metric-note')?.textContent,
+        spending: summary.previousElementSibling?.textContent,
+        notification: document.querySelector('[data-harmony-topbar-action="notification"]')?.dataset.permission,
+      };
+      count.textContent = original.count;
+      clear.hidden = original.hidden;
+      return result;
+    });
+    assert.equal(layout.height, 57);
+    assert.equal(layout.fits, width === 850, `顶栏宽度 ${width}`);
+    assert.equal(layout.overflow, 'auto');
+    assert.equal(layout.hidden, true);
+    assert.equal(layout.brand, true);
+    assert.equal(layout.addOption, '＋ 添加控制台');
+    assert.equal(layout.note, '今天已完成的轮次');
+    assert.match(layout.spending, /今日费用.+Token/);
+    assert.equal(layout.notification, 'granted');
+  }
+  await page.setViewportSize({ width: 416, height: 608 });
+  await page.evaluate(() => { document.querySelector('.topbar').scrollLeft = 220; });
+  await page.waitForFunction(() => document.querySelector('.topbar').scrollLeft > 0);
+  const scrollLeft = await page.evaluate(() => document.querySelector('.topbar').scrollLeft);
+  await page.waitForTimeout(2200);
+  assert.equal(await page.evaluate(() => document.querySelector('.topbar').scrollLeft), scrollLeft, '状态轮询不得自动移动顶栏');
+  await page.setViewportSize({ width: 850, height: 608 });
+  await page.evaluate(() => {
+    const select = document.querySelector('#harmony-console-select');
+    select.value = 'office';
+    select.dispatchEvent(new Event('change'));
+  });
+  await page.waitForFunction(() => window.topbarActions.some(item => item.action === 'switch-console' && item.consoleId === 'office'));
+  await page.evaluate(() => {
+    const select = document.querySelector('#harmony-console-select');
+    select.value = select.lastElementChild.value;
+    select.dispatchEvent(new Event('change'));
+    for (const action of ['downloads', 'notification', 'settings']) document.querySelector(`[data-harmony-topbar-action="${action}"]`).click();
+  });
+  await page.waitForFunction(() => ['add-console', 'downloads', 'notification', 'settings'].every(action => window.topbarActions.some(item => item.action === action)));
+  for (const [routeState, offline, text] of [['p2p', false, '点对点'], ['relay', false, '官方中转'], ['', false, '在线'], ['offline', true, '已断开']]) {
+    await page.evaluate(({ routeState, offline }) => Object.assign(window.topbarState, { routeState, offline }), { routeState, offline });
+    await page.waitForFunction(text => document.querySelector('#connection')?.textContent === text, text);
+  }
+  await page.evaluate(() => Object.assign(window.topbarState, { routeState: 'custom-domain', offline: false }));
+  await page.waitForFunction(() => document.querySelector('#connection')?.textContent === '自有域名');
+  const reconnecting = await page.evaluate(async () => {
+    const connection = document.querySelector('#connection');
+    connection.className = 'connection offline';
+    connection.replaceChildren(document.createElement('span'), document.createTextNode('正在重连'));
+    await Promise.resolve();
+    return { text: connection.textContent, status: connection.dataset.harmonyStatus };
+  });
+  assert.deepEqual(reconnecting, { text: '重连中', status: 'reconnecting' });
 
   for (const vp of [{ width: 1264, height: 1848, label: 'outer-1264x1848' }, { width: 440, height: 640, label: 'split-440x640' }]) {
     await page.setViewportSize({ width: vp.width, height: vp.height });
@@ -78,6 +166,10 @@ export async function runHarmonyTopbarSpec({ page, url, assertNoOverflow, pageEr
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(url);
   await page.getByRole('heading', { name: '今天的自动化' }).waitFor();
+  await page.waitForFunction(() => document.querySelector('#summary .metric-note'));
+  assert.equal(await page.evaluate(() => Boolean(document.querySelector('#harmony-console-select'))), false);
+  assert.equal(await page.evaluate(() => Boolean(document.querySelector('section[aria-labelledby="progress-title"]').getClientRects().length)), true);
+  assert.match(await page.evaluate(() => document.querySelector('#summary').textContent), /输入与输出合计.+Token · 今日费用/);
   await page.evaluate(() => {
     document.querySelector('.navigation .nav-item[data-view="sessions"]')?.click();
   });

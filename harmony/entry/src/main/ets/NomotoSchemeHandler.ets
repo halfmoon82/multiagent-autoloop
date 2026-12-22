@@ -27,6 +27,7 @@ export const OPERATION_AUTH_FAILED_MESSAGE = '验证未通过，操作未执行'
 const DEVICE_API = '/api/mobile';
 const SHARE_ARTIFACT_NATIVE_PATH = '/__harmony_native__/share-artifact';
 const HAPTIC_NATIVE_PATH = '/__harmony_native__/haptic';
+const TOPBAR_NATIVE_PATH = '/__harmony_native__/topbar';
 const HARMONY_WRITE_AUTH_STYLE_ID = 'harmony-native-write-auth-style';
 const HARMONY_SHARE_CHUNK_BYTES = 8 * 1024 * 1024;
 const HARMONY_SHARE_MAX_BYTES = 300 * 1024 * 1024;
@@ -235,7 +236,17 @@ function buildPartitionIsolationScript(partition?: string): string {
     `      return await res.json();`,
     `    } catch { return { ok: false, pattern: normalized }; }`,
     `  };`,
-    `  window.nomotoHarmonyNative = Object.freeze({ shareArtifact, vibrate });`,
+    `  const topbarRequest = async (action, consoleId) => {`,
+    `    if (!nativeFetch || window !== window.top) return { ok: false };`,
+    `    const res = await nativeFetch(${JSON.stringify(TOPBAR_NATIVE_PATH)}, {`,
+    `      method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' },`,
+    `      body: JSON.stringify({ action, consoleId }),`,
+    `    });`,
+    `    if (!res.ok) return { ok: false };`,
+    `    return res.json();`,
+    `  };`,
+    `  const topbarState = () => topbarRequest('state');`,
+    `  window.nomotoHarmonyNative = Object.freeze({ shareArtifact, vibrate, topbarState, topbarAction: topbarRequest });`,
     `  if (nativeFetch) {`,
     `    window.fetch = async (input, init) => {`,
     `      const urlStr = typeof input === 'string' ? input : (input && typeof input.url === 'string' ? input.url : '');`,
@@ -317,6 +328,31 @@ export interface NomotoSchemeHandlerDeps {
   getOperationTargetFingerprint?: (req: OperationAuthRequest) => string;
   triggerHaptic?: (pattern: HapticPattern) => Promise<HapticResult>;
   shareArtifact?: (fileName: string, bytes: Uint8Array, mimeType: string) => Promise<ArtifactShareResult>;
+  getTopbarState?: () => Promise<HarmonyTopbarState>;
+  performTopbarAction?: (action: string, consoleId: string) => Promise<boolean>;
+}
+
+export interface HarmonyTopbarConsole {
+  consoleId: string;
+  title: string;
+}
+
+export interface HarmonyTopbarState {
+  activeConsoleId: string;
+  tabs: HarmonyTopbarConsole[];
+  routeState: string;
+  offline: boolean;
+  notificationEnabled: boolean | null;
+  fontScale: number;
+}
+
+interface TopbarRequestPayload {
+  action?: string;
+  consoleId?: string;
+}
+
+interface TopbarActionResult {
+  ok: boolean;
 }
 
 interface SchemeErrorJsonPayload {
@@ -453,6 +489,37 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
         body: buildPartitionIsolationScript(deps.storagePartition),
       };
       return bootRes;
+    }
+
+    if (pathname === TOPBAR_NATIVE_PATH) {
+      const referer = inHeaders['referer'];
+      const source = referer ? parseHarmonyUrl(referer) : null;
+      if (method !== 'POST' || request.isMainFrame !== true || !isTrustedNativeFetchHeaders(inHeaders)
+        || (referer && (!source || (source.pathname !== '/' && source.pathname !== '/index.html')))
+        || resolveActiveConsoleId() !== deps.consoleId) {
+        return jsonReply(403, '拒绝非活跃主框架顶栏调用');
+      }
+      let payload: TopbarRequestPayload;
+      try {
+        payload = JSON.parse(decodeRequestBodyText(request.body)) as TopbarRequestPayload;
+      } catch {
+        return jsonReply(400, '无效顶栏请求');
+      }
+      if (!payload || typeof payload.action !== 'string') return jsonReply(400, '无效顶栏动作');
+      if (payload.action === 'state' && deps.getTopbarState) {
+        const snapshot = await deps.getTopbarState();
+        if (resolveActiveConsoleId() !== deps.consoleId || !deps.canAccess()) return jsonReply(403, '控制台已切换或锁定');
+        return jsonOkReply(snapshot);
+      }
+      const action = payload.action;
+      const target = payload.consoleId ?? '';
+      if (!deps.performTopbarAction || !['switch-console', 'add-console', 'downloads', 'notification', 'settings'].includes(action)
+        || (action === 'switch-console' ? typeof target !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(target) : target !== '')) {
+        return jsonReply(400, '无效顶栏动作');
+      }
+      const performed = await deps.performTopbarAction(action, target);
+      const result: TopbarActionResult = { ok: performed };
+      return jsonOkReply(result, performed ? 200 : 400);
     }
 
     if (pathname === HAPTIC_NATIVE_PATH) {

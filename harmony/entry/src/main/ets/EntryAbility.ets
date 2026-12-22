@@ -81,6 +81,8 @@ import type {
   ArkWebviewApiLike,
   ForwardApiInit,
   ForwardApiResponse,
+  HarmonyTopbarConsole,
+  HarmonyTopbarState,
   NomotoSchemeHandlerDeps,
   RegisterSchemeOptions,
 } from './NomotoSchemeHandler';
@@ -471,6 +473,38 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       getFoldMode: (): FoldMode => tabPool.getFoldMode(),
       canAccess: (): boolean => nativeBridge.canAccess(),
       getDeviceToken: (id: string): string | null => nativeBridge.getCachedDeviceToken(id),
+      getActiveConsoleId: (): string => tabPool.getActiveConsoleId() ?? '',
+      getTopbarState: async (): Promise<HarmonyTopbarState> => {
+        const notification = await nativeBridge.getNotificationPermission(mainFrame);
+        const prefs = await nativeBridge.getDevicePreferences(mainFrame);
+        const tabs: HarmonyTopbarConsole[] = tabPool.listTabs().map((tab: ConsoleTabState): HarmonyTopbarConsole => {
+          return { consoleId: tab.consoleId, title: tab.title };
+        });
+        const state: HarmonyTopbarState = {
+          activeConsoleId: tabPool.getActiveConsoleId() ?? '',
+          tabs: tabs,
+          routeState: tunnelClient.getPeer(consoleId)?.routeState ?? '',
+          offline: tabPool.getTabState(consoleId)?.offline ?? false,
+          notificationEnabled: notification.ok ? notification.enabled : null,
+          fontScale: prefs.fontScale,
+        };
+        return state;
+      },
+      performTopbarAction: async (action: string, target: string): Promise<boolean> => {
+        if (!nativeBridge.canAccess() || tabPool.getActiveConsoleId() !== consoleId) return false;
+        if (action === 'switch-console') {
+          if (!tabPool.getTabState(target) || !tunnelClient.getPeer(target)) return false;
+          shellBridge.switchTab(target);
+          return true;
+        }
+        if (action === 'notification') {
+          const permission = await nativeBridge.requestNotificationPermission(mainFrame);
+          return permission.ok;
+        }
+        if (!['add-console', 'downloads', 'settings'].includes(action)) return false;
+        notifyShellJs(`window.dispatchEvent(new CustomEvent('nomoto:topbar-action',{detail:${JSON.stringify(action)}}));`);
+        return true;
+      },
       readStaticAsset: readBundledConsoleAsset,
       forwardApi: async (targetPathWithQuery: string, init: ForwardApiInit): Promise<ForwardApiResponse> => {
         const fetchInit: HarmonyFetchInit = {
@@ -617,7 +651,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     if (!activeId) return '100%';
     const activeTab = tabPool.getTabState(activeId);
     if (!activeTab) return '100%';
-    return activeTab.offline ? 82 : 44;
+    return activeTab.offline ? 82 : 0;
   };
 
   const notifyShellJs = (code: string): void => {

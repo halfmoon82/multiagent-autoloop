@@ -8,19 +8,11 @@
   <link rel="stylesheet" href="./shell.css">
 </head>
 <body>
-  <header id="tabbar" class="hm-tabbar" aria-label="多控制台保活标签栏">
-    <button id="outer-console-capsule" class="console-capsule" type="button" data-console-capsule aria-label="切换控制台" hidden>
-      <span id="outer-console-label">未绑定控制台</span>
-      <span aria-hidden="true">▾</span>
-    </button>
-    <div id="tabs-list" class="tabs-list" role="tablist"></div>
-    <span id="active-route-badge" class="badge muted" data-route-badge hidden>点对点直连</span>
-    <button id="btn-go-bind" class="add-tab" type="button">＋ 添加 / 打开控制台</button>
-    <button id="btn-downloads" class="dl-entry" type="button" title="下载内容" aria-label="下载内容" aria-expanded="false" aria-controls="downloads-popup">
-      <span class="dl-arrow" aria-hidden="true">↓</span>
-    </button>
-    <button id="btn-notify-perm" class="notify-perm-pill" type="button" data-permission="unknown">通知：待核实</button>
-    <button id="btn-device-prefs" class="prefs-btn" type="button" aria-label="设备与偏好" title="设备与偏好（本机设置）">⚙ 设备与偏好</button>
+  <header id="tabbar" class="hm-tabbar" aria-label="控制台与本机设置">
+    <select id="shell-console-select" aria-label="切换控制台"></select>
+    <button id="btn-downloads" class="btn-sm" type="button" title="下载内容" aria-label="下载内容" aria-controls="downloads-popup">下载</button>
+    <button id="btn-notify-perm" class="notify-perm-pill" type="button" data-permission="unknown">通知</button>
+    <button id="btn-device-prefs" class="prefs-btn" type="button" aria-label="设备与偏好" title="设备与偏好（本机设置）">设置</button>
   </header>
 
   <div id="offline-banner" class="banner err shell-banner" role="alert" data-keepalive-banner hidden>

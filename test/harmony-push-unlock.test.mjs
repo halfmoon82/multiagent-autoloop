@@ -222,9 +222,9 @@ test('通知权限桥：顶层来源守卫 + requestEnableNotification 申请与
 test('shell.mjs：顶栏「通知」胶囊点击申请系统通知权限并反映真实状态', async () => {
   const shellMod = await import('../harmony/entry/src/main/resources/rawfile/shell.mjs');
   assert.equal(typeof shellMod.formatNotificationPermissionPill, 'function');
-  assert.equal(shellMod.formatNotificationPermissionPill(true).text, '通知：已开启');
-  assert.equal(shellMod.formatNotificationPermissionPill(false).text, '通知：未开启');
-  assert.equal(shellMod.formatNotificationPermissionPill(null).text, '通知：待核实');
+  assert.deepEqual(shellMod.formatNotificationPermissionPill(true), { text: '通知', permission: 'granted' });
+  assert.deepEqual(shellMod.formatNotificationPermissionPill(false), { text: '通知', permission: 'denied' });
+  assert.deepEqual(shellMod.formatNotificationPermissionPill(null), { text: '通知', permission: 'unknown' });
 
   const listeners = new Map();
   const makeEl = id => ({
@@ -263,13 +263,13 @@ test('shell.mjs：顶栏「通知」胶囊点击申请系统通知权限并反�
     await flushMicrotasks();
     const pill = getEl('btn-notify-perm');
     assert.equal(pill.dataset.permission, 'denied');
-    assert.equal(pill.textContent, '通知：未开启');
+    assert.equal(pill.textContent, '通知');
     const handlers = listeners.get('btn-notify-perm:click') || [];
     assert.equal(handlers.length, 1, '通知胶囊必须挂载点击处理');
     await handlers[0]();
     assert.equal(requestCount, 1, '点击通知胶囊必须申请系统通知权限');
     assert.equal(pill.dataset.permission, 'granted');
-    assert.equal(pill.textContent, '通知：已开启');
+    assert.equal(pill.textContent, '通知');
   } finally {
     globalThis.document = prev.document;
     globalThis.window = prev.window;
