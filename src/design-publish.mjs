@@ -50,7 +50,7 @@ async function defaultRunner(command, args, { cwd, env } = {}) {
 const json = value => `${JSON.stringify(value, null, 2)}\n`;
 
 export async function publishProductSpec({
-  projectRoot, planId, transcript, specDigest, designDigest, confirm, runner = defaultRunner, vibeCommand = 'vibe', env, now = Date.now, requireSchema2 = false,
+  projectRoot, planId, transcript, specDigest, designDigest, confirm, runner = defaultRunner, vibeCommand = 'vibe', env, now = Date.now,
 } = {}) {
   if (confirm !== true) return fail('confirmation_required', 'publish 需要 confirm=true');
   let root;
@@ -66,7 +66,7 @@ export async function publishProductSpec({
   const designRef = extracted.productSpec.design;
   if (designRef != null) {
     if (typeof designRef !== 'object' || !String(designRef.manifestPath || '').trim()) return fail('invalid_design_reference', 'productSpec.design 必须声明 manifestPath');
-    try { design = loadDesignManifest({ projectRoot: root, manifestPath: designRef.manifestPath, requireSchema2 }); }
+    try { design = loadDesignManifest({ projectRoot: root, manifestPath: designRef.manifestPath, requireSchema2: true }); }
     catch (error) { return fail(error.code || 'invalid_design_baseline', error.message); }
     if (!designDigest) return fail('design_confirmation_required', '声明了设计基线，publish 需要当前 designDigest 与 confirm=true');
     if (design.designDigest !== designDigest) return fail('design_digest_mismatch', 'designDigest 与当前设计产物不一致，请重新确认');
