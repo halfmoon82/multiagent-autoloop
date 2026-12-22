@@ -37,6 +37,7 @@ test('新建项目：打开面板 → 输入 → 实时预览 → 创建 → 就
   t.after(async () => { await browser.close(); await close(server); await close(hub.server); for (const dir of [root, projectsRoot, remotes]) rmSync(dir, { recursive: true, force: true }); });
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const errors = []; page.on('pageerror', error => errors.push(error.message));
+  page.on('console', msg => { if (msg.type() === 'error' && /content security policy/i.test(msg.text())) errors.push(msg.text()); });
   await page.goto(url);
   await page.waitForSelector('#new-project-entry');
 
