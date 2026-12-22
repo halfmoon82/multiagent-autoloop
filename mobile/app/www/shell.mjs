@@ -154,7 +154,7 @@ export function parseBindTarget(text) {
       const u = new URL(value);
       const keys = [...u.searchParams.keys()];
       const allowed = new Set(['route', 'peer', 'fp', 'token']);
-      if (!u.username && !u.password && !u.hash && keys.length === 4 && keys.every(k => allowed.has(k))) {
+      if (u.protocol === 'autoloop:' && u.hostname === 'bind' && !u.username && !u.password && !u.hash && keys.length === 4 && new Set(keys).size === 4 && keys.every(k => allowed.has(k))) {
         const tok = u.searchParams.get('token') || '';
         const peerId = (u.searchParams.get('peer') || '').trim();
         const fp = (u.searchParams.get('fp') || '').trim();
@@ -188,6 +188,14 @@ export function parseBindTarget(text) {
 
 // 保持扫码、相册及其他消费者的 token-only 接口。
 export function parseBindPayload(text) { return parseBindTarget(text).token; }
+
+export function parseAndroidBindTarget(text) {
+  const target = parseBindTarget(text);
+  if (target.kind !== 'official-vpn') throw new MobileShellError('BIND_REQUIRES_REISSUE', '旧版绑定码已停用，请在控制台重新生成绑定码');
+  return target;
+}
+
+export function androidBindingNeedsMigration(entry) { return Boolean(entry && !entry.peerId); }
 
 // 设备凭证存储：优先用 App 注入的原生安全存储（Android Keystore / Capacitor Preferences）。
 // 没有原生桥时只放内存，绝不写入 localStorage / sessionStorage / DOM / 日志。
