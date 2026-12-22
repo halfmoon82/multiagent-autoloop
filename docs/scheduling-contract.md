@@ -302,7 +302,7 @@ cron 规则模板（每 30 分钟，提示词只调用 verify 并汇报，不手
 - **发现（`src/dag-stall.mjs`，控制台进程内每 5 分钟）**：非终态 DAG 中同一错误持续 ≥10 分钟的节点即为卡住；
   经中台原生 `POST /v1/events`（来源密钥）投 `scheduling.message`，`subject=scheduling:dag-stall:<runId>`，
   `detail={project,text}`，由现有「调度会话执行」规则接住，同一条链复用同一事项会话。
-- **去重**：事件 ID `console:dag-stall:<runId>:<nodeId>:<errorSince>`，中台对重复 ID 不重复执行，同一次卡住最多唤醒一次；进程内另记已投递 ID 免重复请求。投递失败下轮重试。
+- **去重**：普通停靠事件 ID `console:dag-stall:<runId>:<nodeId>:<errorSince>`，中台对重复 ID 不重复执行，同一次卡住最多唤醒一次。`patchWait` 补丁等待超过短宽限后，无论是否已登记补丁，均沿用 30 分钟冷却持续提醒，ID 追加 `:reminder:<序号>`；正文注明提醒次数、停靠时长与当前补丁 PR 状态（控制器最近一次核实的 `statusReason`），连续提醒 3 次仍无进展标注需要换打法。已投递 ID 与唤醒历史持久化，重启保留冷却；投递失败下轮重试，不消耗提醒序号。
 - **处理**：唤醒文本要求调度方定位根因、工程问题自行修复或派 worker、修好后由控制器自动重试；只有用户掌握的凭据/授权才提问；文本以「核实后本轮结束」收尾，防止单轮空转。
 - **唤醒路由与前情摘要（2026-12-15，#995）**：
   - `progress` 与 `stall` 唤醒优先解析根 run 的 `publish.authorizationBasis.sessionId`（复用 `src/dag-runtime.mjs` 口径），仅当该调度会话存活（未关闭，或在控制台重启后仍存在未关闭的有效 `.hub.json` 旁车可续接）时，使用 `subject=scheduling:<sessionId>` 直投回创建该 DAG 的调度会话，`detail` 内带 `runId`、节点与原因，不另起一次性孤儿会话。
