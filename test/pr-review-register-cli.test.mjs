@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import http from 'node:http';
 import path from 'node:path';
@@ -25,7 +25,7 @@ test('register CLI rejects malformed session ids', () => {
 
 for (const linked of [false, true]) {
 test(`register CLI resolves scheduling worker session and main project (${linked ? 'linked worktree' : 'main checkout'})`, async t => {
-  const base = mkdtempSync(path.join(tmpdir(), 'pr-register-1058-'));
+  const base = realpathSync(mkdtempSync(path.join(tmpdir(), 'pr-register-1058-')));
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const root = path.join(base, 'home');
   const repoDir = path.join(base, 'repo');

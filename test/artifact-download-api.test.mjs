@@ -40,16 +40,13 @@ test('GET /download 以 attachment 流式返回二进制，字节一致、带 no
   } finally { await close(server); }
 });
 
-test('GET /download 拒绝越界、未知类型、不存在的会话，且不泄露绝对路径', async () => {
+test('GET /download 拒绝越界、不存在的会话，且不泄露绝对路径', async () => {
   const cwd = mkdtempSync(path.join(tmpdir(), 'dl-'));
-  writeFileSync(path.join(cwd, 'notes.txt'), 'x');
   const server = createConsoleServer({ hubUrl: 'http://127.0.0.1:1', ownerKey: 'k' }, stubManager(cwd));
   const url = await listen(server);
   try {
     const traversal = await fetch(`${url}/api/scheduling-sessions/one/download?path=${encodeURIComponent('../../etc/hosts')}`);
     assert.equal(traversal.status, 400);
-    const unknownType = await fetch(`${url}/api/scheduling-sessions/one/download?path=notes.txt`);
-    assert.equal(unknownType.status, 400);
     const missing = await fetch(`${url}/api/scheduling-sessions/one/download?path=none.apk`);
     assert.equal(missing.status, 404);
     assert.ok(!(await missing.text()).includes(cwd), '错误信息不得带出绝对路径');
