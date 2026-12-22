@@ -737,6 +737,8 @@ export function buildIndexPageArkTs({ webDebugging = isHarmonyWebDebugEnabled() 
     `import { getActiveHarmonyStageRuntime } from '../EntryAbility';`,
     `import { isNativeArkWebController } from '../ConsoleTabPool';`,
     `import { getHarmonyQueryParam } from '../HarmonyTunnelClient';`,
+    `import { setHarmonyActiveConsoleProvider } from '../NomotoSchemeHandler';`,
+    `import { setHarmonyShareContextProvider } from '../NativeCapabilities';`,
     `import type { ConsoleTabState } from '../ConsoleTabPool';`,
     ``,
     `@Entry`,
@@ -837,6 +839,17 @@ export function buildIndexPageArkTs({ webDebugging = isHarmonyWebDebugEnabled() 
     ``,
     `  aboutToAppear(): void {`,
     ...(webDebugging === true ? [`    webview.WebviewController.setWebDebuggingAccess(true); // 仅显式调试构建（NOMOTO_HARMONY_WEB_DEBUG=1），默认 release 关闭`] : []),
+    `    setHarmonyActiveConsoleProvider(() => {`,
+    `      const current = getActiveHarmonyStageRuntime();`,
+    `      return current ? (current.getTabPool().getActiveConsoleId() ?? '') : '';`,
+    `    });`,
+    `    setHarmonyShareContextProvider(() => {`,
+    `      try {`,
+    `        return this.getUIContext().getHostContext() as common.UIAbilityContext;`,
+    `      } catch {`,
+    `        return undefined;`,
+    `      }`,
+    `    });`,
     `    this.syncFromRuntime();`,
     `    const rt = getActiveHarmonyStageRuntime();`,
     `    if (rt) {`,
@@ -847,6 +860,8 @@ export function buildIndexPageArkTs({ webDebugging = isHarmonyWebDebugEnabled() 
     `  }`,
     ``,
     `  aboutToDisappear(): void {`,
+    `    setHarmonyActiveConsoleProvider(null);`,
+    `    setHarmonyShareContextProvider(null);`,
     `    if (this.unsubscribeState) {`,
     `      this.unsubscribeState();`,
     `      this.unsubscribeState = undefined;`,
@@ -1307,6 +1322,14 @@ export async function verifyHarmonyContract({ repoRoot = DEFAULT_REPO_ROOT } = {
   if (schemeMod.harmonyDevicePath('GET', '/api/devices') !== null) {
     throw new Error('NomotoSchemeHandler 未硬拦截 /api/devices');
   }
+  if (schemeMod.harmonyDevicePath('POST', '/api/dag-runs/dagrun-demo/cancel') !== '/api/mobile/dag-runs/dagrun-demo/cancel') {
+    throw new Error('NomotoSchemeHandler 缺少 POST /api/dag-runs/:id/cancel 白名单映射');
+  }
+  for (const blocked of ['/api/dag-runs/dagrun-demo/slot-release', '/api/dag-runs/dagrun-demo/revive']) {
+    if (schemeMod.harmonyDevicePath('POST', blocked) !== null) {
+      throw new Error(`NomotoSchemeHandler 未硬拦截 ${blocked}`);
+    }
+  }
 
   const nativeMod = await importCompiledArkTs(
     readFileSync(path.join(repoRoot, 'harmony/entry/src/main/ets/NativeCapabilities.ets'), 'utf8'),
@@ -1327,11 +1350,20 @@ export async function verifyHarmonyContract({ repoRoot = DEFAULT_REPO_ROOT } = {
   if (bareAuth?.ok !== false || bareBridge.canAccess() !== false) {
     throw new Error('NativeCapabilities 默认生物识别未做到 fail-closed');
   }
+  await bareBridge.setDevicePreferences({ isMainFrame: true, origin: 'nomoto://console' }, { biometricEnabled: false });
+  const bareOpAuth = await bareBridge.invoke(
+    { isMainFrame: true, origin: 'nomoto://console' },
+    'authenticateOperationBiometric',
+    { action: 'approve-plan', targetId: 'sess-demo' },
+  );
+  if (bareOpAuth?.ok !== false) {
+    throw new Error('NativeCapabilities 操作级生物识别未做到 fail-closed 或被 biometricEnabled=false 跳过');
+  }
   const bareNotify = await bareBridge.invoke({ isMainFrame: true, origin: 'nomoto://console' }, 'getNotificationPermission');
   if (bareNotify?.enabled !== false) {
     throw new Error('NativeCapabilities 无 NotificationKit 时必须如实返回未开启系统通知');
   }
-  for (const method of ['getNotificationPermission', 'requestNotificationPermission']) {
+  for (const method of ['getNotificationPermission', 'requestNotificationPermission', 'authenticateOperationBiometric', 'shareArtifact', 'triggerHaptic']) {
     let blocked = false;
     try {
       await bareBridge.invoke({ isMainFrame: false, origin: 'nomoto://console' }, method);

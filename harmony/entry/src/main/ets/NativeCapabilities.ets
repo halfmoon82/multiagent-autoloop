@@ -7,7 +7,10 @@ import { notificationManager } from '@kit.NotificationKit';
 import { userAuth } from '@kit.UserAuthenticationKit';
 import { asset } from '@kit.AssetStoreKit';
 import { scanBarcode, scanCore, detectBarcode } from '@kit.ScanKit';
-import { picker, fileIo } from '@kit.CoreFileKit';
+import { picker, fileIo, fileUri } from '@kit.CoreFileKit';
+import { systemShare } from '@kit.ShareKit';
+import { uniformTypeDescriptor } from '@kit.ArkData';
+import { vibrator } from '@kit.SensorServiceKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { decodeHarmonyUtf8, encodeHarmonyUtf8 } from './HarmonyTunnelClient';
 import type {
@@ -26,6 +29,8 @@ export const HARMONY_PUSH_PLATFORM = 'harmony';
 export const REVOKE_DEADLINE_MS = 1000;
 
 export type BiometricMethod = 'FACE' | 'FINGERPRINT' | 'PIN';
+export type OperationAuthAction = 'approve-plan' | 'dag-cancel';
+export type HapticPattern = 'success' | 'error';
 export type HarmonySelfClassification = 'unconfigured' | 'pending' | 'approved';
 export type AssetValue = Uint8Array | number | boolean;
 export type AssetMapLike = Map<number, AssetValue>;
@@ -57,6 +62,34 @@ export interface BiometricAuthResult {
   ok: boolean;
   method: BiometricMethod;
   error?: string;
+}
+
+export interface OperationAuthRequest {
+  action: OperationAuthAction;
+  targetId: string;
+  consoleId?: string;
+  label?: string;
+}
+
+export interface HapticResult {
+  ok: boolean;
+  pattern: HapticPattern;
+  pulses: number;
+  error?: string;
+}
+
+export interface VibrateTimeEffectLike {
+  type: 'time';
+  duration: number;
+}
+
+export interface VibrateAttributeLike {
+  id: number;
+  usage: 'touch';
+}
+
+export interface VibratorApiLike {
+  startVibration?: (effect: VibrateTimeEffectLike, attribute: VibrateAttributeLike) => Promise<void>;
 }
 
 export interface BridgeAckResult {
@@ -139,6 +172,10 @@ export interface NativeBridgeInvokeParams {
   currentVersion?: string;
   biometricEnabled?: boolean;
   fontScale?: number;
+  action?: OperationAuthAction;
+  targetId?: string;
+  label?: string;
+  pattern?: HapticPattern;
 }
 
 export type NativeBridgeInvokeResult =
@@ -152,6 +189,10 @@ export type NativeBridgeInvokeResult =
   | HarmonyUpdateCheckResult
   | DevicePreferencesState
   | DevicePreferencesUpdateResult
+  | ArtifactPreviewResult
+  | ArtifactDownloadResult
+  | ArtifactShareResult
+  | HapticResult
   | PersistedConsoleMeta[]
   | string
   | null;
@@ -319,7 +360,29 @@ export interface ArtifactSaveResult {
   fileName?: string;
 }
 
+export interface ArtifactShareResult {
+  ok: boolean;
+  shared: boolean;
+  cancelled?: boolean;
+  fileName?: string;
+  uri?: string;
+  utd?: string;
+  error?: string;
+}
+
 export type SaveArtifactFn = (fileName: string, bytes: Uint8Array) => Promise<ArtifactSaveResult>;
+export type ShareArtifactFn = (fileName: string, bytes: Uint8Array, mimeType: string) => Promise<ArtifactShareResult>;
+
+export interface ShareArtifactOptions {
+  abilityContext?: common.UIAbilityContext;
+  shareImpl?: ShareArtifactFn;
+}
+
+interface ArtifactBytesFetchOutcome {
+  ok: boolean;
+  bytes?: Uint8Array;
+  error?: string;
+}
 
 export interface PhotoSelectOptionsLike {
   MIMEType?: string;
@@ -375,6 +438,7 @@ export interface NativeCapabilitiesBridge {
   getCachedDeviceToken: (consoleId: string) => string | null;
   hydrateConsoleCredential: (consoleId: string) => Promise<string | null>;
   authenticateBiometric: (frame: BridgeFrameContext) => Promise<BiometricAuthResult>;
+  authenticateOperationBiometric: (frame: BridgeFrameContext, req: OperationAuthRequest) => Promise<BiometricAuthResult>;
   storeConsoleCredential: (frame: BridgeFrameContext, consoleId: string, deviceToken: string) => Promise<BridgeAckResult>;
   readConsoleCredential: (frame: BridgeFrameContext, consoleId: string) => Promise<string | null>;
   storeConsoleCatalog: (frame: BridgeFrameContext, consoles: PersistedConsoleMeta[]) => Promise<BridgeAckResult>;
@@ -389,6 +453,13 @@ export interface NativeCapabilitiesBridge {
   checkHarmonyUpdate: (frame: BridgeFrameContext, consoleId: string, currentVersion?: string) => Promise<HarmonyUpdateCheckResult>;
   readArtifactPreview: (frame: BridgeFrameContext, consoleId: string, input: ArtifactActionInput) => Promise<ArtifactPreviewResult>;
   downloadArtifact: (frame: BridgeFrameContext, consoleId: string, input: ArtifactActionInput) => Promise<ArtifactDownloadResult>;
+  shareArtifact: (
+    frame: BridgeFrameContext,
+    consoleId: string,
+    input: ArtifactActionInput,
+    options?: ShareArtifactOptions,
+  ) => Promise<ArtifactShareResult>;
+  triggerHaptic: (frame: BridgeFrameContext, pattern: HapticPattern, api?: VibratorApiLike) => Promise<HapticResult>;
   getDevicePreferences: (frame: BridgeFrameContext) => Promise<DevicePreferencesState>;
   setDevicePreferences: (frame: BridgeFrameContext, prefs: NativeBridgeInvokeParams) => Promise<DevicePreferencesUpdateResult>;
   invoke: (frame: BridgeFrameContext, method: string, params?: NativeBridgeInvokeParams) => Promise<NativeBridgeInvokeResult>;
@@ -467,6 +538,164 @@ function parseContentRangeTotal(value: string): number {
   if (slash < 0) return 0;
   const total = Number(value.slice(slash + 1).trim());
   return Number.isSafeInteger(total) && total > 0 ? total : 0;
+}
+
+function parsePositiveContentLength(res: HarmonyHttpResponse): number {
+  const raw = readResponseHeader(res, 'content-length').trim();
+  if (!raw) return 0;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+}
+
+let harmonyShareContextProvider: (() => common.UIAbilityContext | undefined) | null = null;
+
+export function setHarmonyShareContextProvider(provider: (() => common.UIAbilityContext | undefined) | null): void {
+  harmonyShareContextProvider = provider;
+}
+
+export function sanitizeShareFileName(rawName: string): string {
+  const base = String(rawName ?? '').split('/').pop()?.split('\\').pop() ?? '';
+  const cleaned = base.replace(/[\x00-\x1f\x7f<>:"|?*]/g, '_').trim();
+  if (!cleaned || cleaned === '.' || cleaned === '..') return 'artifact.bin';
+  return cleaned.length > 180 ? cleaned.slice(0, 180) : cleaned;
+}
+
+function resolveUniformDataType(fileName: string): string {
+  const lower = fileName.toLowerCase();
+  const dot = lower.lastIndexOf('.');
+  const ext = dot >= 0 ? lower.slice(dot) : '';
+  if (ext && typeof uniformTypeDescriptor.getUniformDataTypeByFilenameExtension === 'function') {
+    try {
+      const detected = String(uniformTypeDescriptor.getUniformDataTypeByFilenameExtension(ext) ?? '').trim();
+      if (detected) return detected;
+    } catch {
+      // 回落通用文件类型
+    }
+  }
+  return uniformTypeDescriptor.UniformDataType?.GENERAL_FILE ?? 'general.file';
+}
+
+export async function shareArtifactBytes(
+  fileName: string,
+  bytes: Uint8Array,
+  mimeType: string,
+  options?: ShareArtifactOptions,
+): Promise<ArtifactShareResult> {
+  const safeName = sanitizeShareFileName(fileName);
+  if (options?.shareImpl) {
+    return options.shareImpl(safeName, bytes, mimeType);
+  }
+  const abilityContext = options?.abilityContext ?? (harmonyShareContextProvider ? harmonyShareContextProvider() : undefined);
+  if (!abilityContext || typeof systemShare.ShareController !== 'function' || typeof systemShare.SharedData !== 'function') {
+    const unavailable: ArtifactShareResult = { ok: false, shared: false, fileName: safeName, error: 'SHARE_KIT_UNAVAILABLE' };
+    return unavailable;
+  }
+  const baseDir = String(abilityContext.tempDir || abilityContext.cacheDir || '').replace(/\/+$/, '');
+  if (!baseDir) {
+    const noDir: ArtifactShareResult = { ok: false, shared: false, fileName: safeName, error: 'SHARE_TEMP_DIR_UNAVAILABLE' };
+    return noDir;
+  }
+  const tempPath = `${baseDir}/nomoto-share-${Date.now()}-${safeName}`;
+  try {
+    const opened = fileIo.openSync(tempPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+    try {
+      fileIo.writeSync(opened.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+    } finally {
+      fileIo.closeSync(opened);
+    }
+    const utd = resolveUniformDataType(safeName);
+    const uri = fileUri.getUriFromPath(tempPath);
+    const record: systemShare.SharedRecord = {
+      utd: utd,
+      uri: uri,
+      title: safeName,
+      label: safeName,
+    };
+    const sharedData = new systemShare.SharedData(record);
+    const controller = new systemShare.ShareController(sharedData);
+    const showOpts: systemShare.ShareControllerOptions = {
+      previewMode: systemShare.SharePreviewMode.DEFAULT,
+      selectionMode: systemShare.SelectionMode.SINGLE,
+    };
+    await controller.show(abilityContext, showOpts);
+    const okRes: ArtifactShareResult = { ok: true, shared: true, fileName: safeName, uri: uri, utd: utd };
+    return okRes;
+  } catch (err) {
+    const code = Number((err as BusinessError)?.code ?? 0);
+    if (code === 13900042 || code === 201) {
+      const cancelledRes: ArtifactShareResult = { ok: true, shared: false, cancelled: true, fileName: safeName };
+      return cancelledRes;
+    }
+    const failedRes: ArtifactShareResult = {
+      ok: false,
+      shared: false,
+      fileName: safeName,
+      error: String((err as Error)?.message ?? 'SHARE_ARTIFACT_FAILED'),
+    };
+    return failedRes;
+  }
+}
+
+async function waitHapticGapMs(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setTimeout(() => { resolve(); }, ms);
+  });
+}
+
+async function triggerSingleVibration(duration: number, api?: VibratorApiLike): Promise<boolean> {
+  if (api && typeof api.startVibration === 'function') {
+    const effect: VibrateTimeEffectLike = { type: 'time', duration: duration };
+    const attr: VibrateAttributeLike = { id: 0, usage: 'touch' };
+    await api.startVibration(effect, attr);
+    return true;
+  }
+  if (typeof vibrator.startVibration !== 'function') return false;
+  const nativeEffect: vibrator.VibrateTime = { type: 'time', duration: duration };
+  const nativeAttr: vibrator.VibrateAttribute = { id: 0, usage: 'touch' };
+  await vibrator.startVibration(nativeEffect, nativeAttr);
+  return true;
+}
+
+export async function triggerHapticFeedback(pattern: HapticPattern, api?: VibratorApiLike): Promise<HapticResult> {
+  const normalized: HapticPattern = pattern === 'error' ? 'error' : 'success';
+  try {
+    if (normalized === 'success') {
+      const ran = await triggerSingleVibration(25, api);
+      const okOne: HapticResult = {
+        ok: ran,
+        pattern: 'success',
+        pulses: ran ? 1 : 0,
+        error: ran ? undefined : 'VIBRATOR_UNAVAILABLE',
+      };
+      return okOne;
+    }
+    const first = await triggerSingleVibration(35, api);
+    if (!first) {
+      const noVib: HapticResult = { ok: false, pattern: 'error', pulses: 0, error: 'VIBRATOR_UNAVAILABLE' };
+      return noVib;
+    }
+    await waitHapticGapMs(65);
+    await triggerSingleVibration(35, api);
+    const okTwo: HapticResult = { ok: true, pattern: 'error', pulses: 2 };
+    return okTwo;
+  } catch (err) {
+    const failed: HapticResult = {
+      ok: false,
+      pattern: normalized,
+      pulses: 0,
+      error: String((err as Error)?.message ?? 'VIBRATOR_FAILED'),
+    };
+    return failed;
+  }
+}
+
+export function formatOperationAuthTitle(req: OperationAuthRequest): string {
+  if (req.label && req.label.trim()) {
+    return `验证面容、指纹或锁屏密码以${req.label.trim()}`;
+  }
+  return req.action === 'dag-cancel'
+    ? '验证面容、指纹或锁屏密码以取消运行'
+    : '验证面容、指纹或锁屏密码以放行计划';
 }
 
 export function validateArtifactActionInput(input: ArtifactActionInput): ValidatedArtifactInput {
@@ -564,7 +793,7 @@ function normalizeClassification(raw: string | undefined): HarmonySelfClassifica
   return null;
 }
 
-async function verifyWithInjectedUserAuth(api: UserAuthApiLike): Promise<BiometricAuthResult> {
+async function verifyWithInjectedUserAuth(api: UserAuthApiLike, title?: string): Promise<BiometricAuthResult> {
   if (typeof api.getUserAuthInstance !== 'function') {
     const unavailable: BiometricAuthResult = { ok: false, method: 'FACE', error: 'USER_AUTH_UNAVAILABLE' };
     return unavailable;
@@ -577,6 +806,7 @@ async function verifyWithInjectedUserAuth(api: UserAuthApiLike): Promise<Biometr
   const successCode = api.UserAuthResultCode?.SUCCESS ?? 12500000;
   const challenge = buildAuthChallengeBytes();
   const getAuth = api.getUserAuthInstance;
+  const widgetTitle = title && title.trim() ? title.trim() : '验证面容、指纹或锁屏密码以解锁 NoMoTo';
 
   return new Promise<BiometricAuthResult>((resolve) => {
     let settled = false;
@@ -596,7 +826,7 @@ async function verifyWithInjectedUserAuth(api: UserAuthApiLike): Promise<Biometr
         authType: [faceType, fingerType, pinType],
         authTrustLevel: trustLevel,
       };
-      const widgetParam: UserAuthWidgetParamLike = { title: '验证面容、指纹或锁屏密码以解锁 NoMoTo' };
+      const widgetParam: UserAuthWidgetParamLike = { title: widgetTitle };
       const instance = getAuth(authParam, widgetParam);
       const cb: UserAuthCallbackLike = {
         onResult: (res: UserAuthResultLike): void => {
@@ -632,8 +862,9 @@ async function verifyWithInjectedUserAuth(api: UserAuthApiLike): Promise<Biometr
   });
 }
 
-async function verifyWithNativeUserAuthKit(): Promise<BiometricAuthResult> {
+async function verifyWithNativeUserAuthKit(title?: string): Promise<BiometricAuthResult> {
   const challenge = buildAuthChallengeBytes();
+  const widgetTitle = title && title.trim() ? title.trim() : '验证面容、指纹或锁屏密码以解锁 NoMoTo';
   let instance: userAuth.UserAuthInstance;
   try {
     const authParam: userAuth.AuthParam = {
@@ -641,7 +872,7 @@ async function verifyWithNativeUserAuthKit(): Promise<BiometricAuthResult> {
       authType: [userAuth.UserAuthType.FACE, userAuth.UserAuthType.FINGERPRINT, userAuth.UserAuthType.PIN],
       authTrustLevel: userAuth.AuthTrustLevel.ATL3,
     };
-    const widgetParam: userAuth.WidgetParam = { title: '验证面容、指纹或锁屏密码以解锁 NoMoTo' };
+    const widgetParam: userAuth.WidgetParam = { title: widgetTitle };
     instance = userAuth.getUserAuthInstance(authParam, widgetParam);
   } catch {
     // 缺少真实系统生物识别 Kit 时严格 fail-closed，绝不默认放行
@@ -689,6 +920,24 @@ async function verifyWithNativeUserAuthKit(): Promise<BiometricAuthResult> {
       finish(errOutcome);
     }
   });
+}
+
+// 操作级系统生物识别/系统锁屏密码复核：放行计划、取消运行必须走系统级即时核验，
+// 绝不以应用解锁态或应用自建 PIN 替代；未录生物识别时由系统 UserAuthType.PIN（系统锁屏密码）兜底。
+export async function verifyOperationWithSystemAuth(
+  req: OperationAuthRequest,
+  userAuthApi?: UserAuthApiLike,
+): Promise<BiometricAuthResult> {
+  const cleanTarget = String(req?.targetId ?? '').trim();
+  if (!cleanTarget || (req?.action !== 'approve-plan' && req?.action !== 'dag-cancel')) {
+    const invalid: BiometricAuthResult = { ok: false, method: 'FACE', error: 'INVALID_OPERATION_AUTH_REQUEST' };
+    return invalid;
+  }
+  const title = formatOperationAuthTitle(req);
+  if (userAuthApi) {
+    return verifyWithInjectedUserAuth(userAuthApi, title);
+  }
+  return verifyWithNativeUserAuthKit(title);
 }
 
 export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): NativeCapabilitiesBridge {
@@ -879,6 +1128,32 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       return outWithErr;
     }
     const out: BiometricAuthResult = { ok: unlocked, method: res.method ?? 'FACE' };
+    return out;
+  };
+
+  const authenticateOperationBiometric = async (
+    frame: BridgeFrameContext,
+    req: OperationAuthRequest,
+  ): Promise<BiometricAuthResult> => {
+    assertTrustedMainFrame(frame);
+    const cleanTarget = String(req?.targetId ?? '').trim();
+    if (!cleanTarget || (req?.action !== 'approve-plan' && req?.action !== 'dag-cancel')) {
+      const invalid: BiometricAuthResult = { ok: false, method: 'FACE', error: 'INVALID_OPERATION_AUTH_REQUEST' };
+      return invalid;
+    }
+    let res: BiometricAuthResult;
+    if (deps?.userAuthApi) {
+      res = await verifyOperationWithSystemAuth(req, deps.userAuthApi);
+    } else if (deps?.biometricVerify) {
+      res = await deps.biometricVerify();
+    } else {
+      res = await verifyOperationWithSystemAuth(req);
+    }
+    if (res.error) {
+      const outWithErr: BiometricAuthResult = { ok: Boolean(res.ok), method: res.method ?? 'FACE', error: res.error };
+      return outWithErr;
+    }
+    const out: BiometricAuthResult = { ok: Boolean(res.ok), method: res.method ?? 'FACE' };
     return out;
   };
 
@@ -1252,17 +1527,54 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
         };
         return textOut;
       }
-      const binRes = await deps.tunnelClient.fetchForConsole(cleanId, `${basePath}/download?path=${queryPath}&inline=1`);
+      const downloadUrl = `${basePath}/download?path=${queryPath}&inline=1`;
+      // 先查体积再决定是否拉正文：HEAD 零正文探测，不把 >20MB 文件整包读进内存；
+      // 旧版控制台若返回 404/405/501 或未带 content-length，再退 1 字节 Range 探测。
+      let knownLength = 0;
+      const headInit: HarmonyFetchInit = { method: 'HEAD' };
+      const headRes = await deps.tunnelClient.fetchForConsole(cleanId, downloadUrl, headInit);
+      if (headRes.ok) {
+        knownLength = parsePositiveContentLength(headRes);
+        if (knownLength > ARTIFACT_MAX_PREVIEW_BYTES) {
+          const tooLargeHead: ArtifactPreviewResult = { ok: false, error: '文件超过 20MB，请下载后查看' };
+          return tooLargeHead;
+        }
+      } else if (headRes.status !== 404 && headRes.status !== 405 && headRes.status !== 501) {
+        const failHead: ArtifactPreviewResult = { ok: false, error: `读取预览失败（${headRes.status}）` };
+        return failHead;
+      }
+      if (knownLength === 0) {
+        const probeHeaders: Record<string, string> = { 'range': 'bytes=0-0' };
+        const probeInit: HarmonyFetchInit = { method: 'GET', headers: probeHeaders };
+        const probeRes = await deps.tunnelClient.fetchForConsole(cleanId, downloadUrl, probeInit);
+        if (probeRes.status === 206) {
+          knownLength = parseContentRangeTotal(readResponseHeader(probeRes, 'content-range'));
+        } else if (probeRes.ok) {
+          knownLength = parsePositiveContentLength(probeRes);
+        } else if (probeRes.status !== 416) {
+          const failProbe: ArtifactPreviewResult = { ok: false, error: `读取预览失败（${probeRes.status}）` };
+          return failProbe;
+        }
+        if (knownLength > ARTIFACT_MAX_PREVIEW_BYTES) {
+          const tooLargeProbe: ArtifactPreviewResult = { ok: false, error: '文件超过 20MB，请下载后查看' };
+          return tooLargeProbe;
+        }
+      }
+      const binRes = await deps.tunnelClient.fetchForConsole(cleanId, downloadUrl);
       if (!binRes.ok) {
         const failBin: ArtifactPreviewResult = { ok: false, error: `读取预览失败（${binRes.status}）` };
         return failBin;
+      }
+      const binLength = parsePositiveContentLength(binRes);
+      if (binLength > ARTIFACT_MAX_PREVIEW_BYTES) {
+        const tooLargeHeader: ArtifactPreviewResult = { ok: false, error: '文件超过 20MB，请下载后查看' };
+        return tooLargeHeader;
       }
       const bytes = new Uint8Array(await binRes.arrayBuffer());
       if (bytes.byteLength > ARTIFACT_MAX_PREVIEW_BYTES) {
         const tooLarge: ArtifactPreviewResult = { ok: false, error: '文件超过 20MB，请下载后查看' };
         return tooLarge;
       }
-      const ext = clean.path.toLowerCase();
       const kind = mime.startsWith('image/') ? 'image' : (mime.startsWith('video/') ? 'video' : 'pdf');
       const binOut: ArtifactPreviewResult = {
         ok: true,
@@ -1276,6 +1588,65 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       const failed: ArtifactPreviewResult = { ok: false, error: String((err as Error)?.message ?? '预览加载失败') };
       return failed;
     }
+  };
+
+  const fetchArtifactBytesForConsole = async (
+    cleanId: string,
+    clean: ValidatedArtifactInput,
+  ): Promise<ArtifactBytesFetchOutcome> => {
+    if (!deps?.tunnelClient) {
+      const noClient: ArtifactBytesFetchOutcome = { ok: false, error: '控制台未连接' };
+      return noClient;
+    }
+    const downloadPath = `/api/mobile/sessions/${encodeURIComponent(clean.sessionId)}/download?path=${encodeURIComponent(clean.path)}`;
+    // 大文件整包一次取回会撞上中转的单次响应上限/超时（128MB APK 报 502），
+    // 所以按 Range 分块取；对端不支持 Range 时第一块返回 200，等同整包下载。
+    const firstHeaders: Record<string, string> = { 'range': `bytes=0-${ARTIFACT_DOWNLOAD_CHUNK_BYTES - 1}` };
+    const firstInit: HarmonyFetchInit = { headers: firstHeaders };
+    const res = await deps.tunnelClient.fetchForConsole(cleanId, downloadPath, firstInit);
+    if (!res.ok) {
+      const failRes: ArtifactBytesFetchOutcome = { ok: false, error: `下载失败（${res.status}）` };
+      return failRes;
+    }
+    let bytes = new Uint8Array(await res.arrayBuffer());
+    if (res.status === 206) {
+      const total = parseContentRangeTotal(readResponseHeader(res, 'content-range'));
+      if (total <= 0) {
+        const badRange: ArtifactBytesFetchOutcome = { ok: false, error: '下载失败（无法确定文件大小）' };
+        return badRange;
+      }
+      if (total > ARTIFACT_MAX_DOWNLOAD_BYTES) {
+        const tooBig: ArtifactBytesFetchOutcome = { ok: false, error: '文件超过 300MB 上限' };
+        return tooBig;
+      }
+      const whole = new Uint8Array(total);
+      whole.set(bytes, 0);
+      let filled = bytes.byteLength;
+      while (filled < total) {
+        const last = Math.min(filled + ARTIFACT_DOWNLOAD_CHUNK_BYTES, total) - 1;
+        const chunkHeaders: Record<string, string> = { 'range': `bytes=${filled}-${last}` };
+        const chunkInit: HarmonyFetchInit = { headers: chunkHeaders };
+        const part = await deps.tunnelClient.fetchForConsole(cleanId, downloadPath, chunkInit);
+        if (part.status !== 206) {
+          const partFail: ArtifactBytesFetchOutcome = { ok: false, error: `下载失败（分块 ${part.status}）` };
+          return partFail;
+        }
+        const chunk = new Uint8Array(await part.arrayBuffer());
+        if (chunk.byteLength === 0 || filled + chunk.byteLength > total) {
+          const partBad: ArtifactBytesFetchOutcome = { ok: false, error: '下载失败（分块大小异常）' };
+          return partBad;
+        }
+        whole.set(chunk, filled);
+        filled += chunk.byteLength;
+      }
+      bytes = whole;
+    }
+    if (bytes.byteLength > ARTIFACT_MAX_DOWNLOAD_BYTES) {
+      const tooLarge: ArtifactBytesFetchOutcome = { ok: false, error: '文件超过 300MB 上限' };
+      return tooLarge;
+    }
+    const okBytes: ArtifactBytesFetchOutcome = { ok: true, bytes: bytes };
+    return okBytes;
   };
 
   const downloadArtifact = async (
@@ -1292,55 +1663,13 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     }
     const fileName = clean.path.split('/').pop() ?? 'download';
     try {
-      const downloadPath = `/api/mobile/sessions/${encodeURIComponent(clean.sessionId)}/download?path=${encodeURIComponent(clean.path)}`;
-      // 大文件整包一次取回会撞上中转的单次响应上限/超时（128MB APK 报 502），
-      // 所以按 Range 分块取；对端不支持 Range 时第一块返回 200，等同整包下载。
-      const firstHeaders: Record<string, string> = { 'range': `bytes=0-${ARTIFACT_DOWNLOAD_CHUNK_BYTES - 1}` };
-      const firstInit: HarmonyFetchInit = { headers: firstHeaders };
-      const res = await deps.tunnelClient.fetchForConsole(cleanId, downloadPath, firstInit);
-      if (!res.ok) {
-        const failRes: ArtifactDownloadResult = { ok: false, error: `下载失败（${res.status}）` };
+      const fetched = await fetchArtifactBytesForConsole(cleanId, clean);
+      if (!fetched.ok || !fetched.bytes) {
+        const failRes: ArtifactDownloadResult = { ok: false, error: fetched.error ?? '下载失败，请重试' };
         return failRes;
       }
-      let bytes = new Uint8Array(await res.arrayBuffer());
-      if (res.status === 206) {
-        const total = parseContentRangeTotal(readResponseHeader(res, 'content-range'));
-        if (total <= 0) {
-          const badRange: ArtifactDownloadResult = { ok: false, error: '下载失败（无法确定文件大小）' };
-          return badRange;
-        }
-        if (total > ARTIFACT_MAX_DOWNLOAD_BYTES) {
-          const tooBig: ArtifactDownloadResult = { ok: false, error: '文件超过 300MB 上限' };
-          return tooBig;
-        }
-        const whole = new Uint8Array(total);
-        whole.set(bytes, 0);
-        let filled = bytes.byteLength;
-        while (filled < total) {
-          const last = Math.min(filled + ARTIFACT_DOWNLOAD_CHUNK_BYTES, total) - 1;
-          const chunkHeaders: Record<string, string> = { 'range': `bytes=${filled}-${last}` };
-          const chunkInit: HarmonyFetchInit = { headers: chunkHeaders };
-          const part = await deps.tunnelClient.fetchForConsole(cleanId, downloadPath, chunkInit);
-          if (part.status !== 206) {
-            const partFail: ArtifactDownloadResult = { ok: false, error: `下载失败（分块 ${part.status}）` };
-            return partFail;
-          }
-          const chunk = new Uint8Array(await part.arrayBuffer());
-          if (chunk.byteLength === 0 || filled + chunk.byteLength > total) {
-            const partBad: ArtifactDownloadResult = { ok: false, error: '下载失败（分块大小异常）' };
-            return partBad;
-          }
-          whole.set(chunk, filled);
-          filled += chunk.byteLength;
-        }
-        bytes = whole;
-      }
-      if (bytes.byteLength > ARTIFACT_MAX_DOWNLOAD_BYTES) {
-        const tooLarge: ArtifactDownloadResult = { ok: false, error: '文件超过 300MB 上限' };
-        return tooLarge;
-      }
       const saver: SaveArtifactFn = deps.saveArtifactImpl ?? defaultSaveArtifact;
-      const saved = await saver(fileName, bytes);
+      const saved = await saver(fileName, fetched.bytes);
       const out: ArtifactDownloadResult = {
         ok: true,
         saved: saved.saved,
@@ -1352,6 +1681,52 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       const failed: ArtifactDownloadResult = { ok: false, error: String((err as Error)?.message ?? '下载失败，请重试') };
       return failed;
     }
+  };
+
+  const shareArtifact = async (
+    frame: BridgeFrameContext,
+    consoleId: string,
+    input: ArtifactActionInput,
+    options?: ShareArtifactOptions,
+  ): Promise<ArtifactShareResult> => {
+    assertTrustedMainFrame(frame);
+    const clean = validateArtifactActionInput(input);
+    const cleanId = String(consoleId ?? '').trim();
+    if (!cleanId || !deps?.tunnelClient) {
+      const unavailable: ArtifactShareResult = { ok: false, shared: false, error: '控制台未连接' };
+      return unavailable;
+    }
+    const fileName = sanitizeShareFileName(clean.path.split('/').pop() ?? 'artifact.bin');
+    const mime = artifactMimeForPath(clean.path) || 'application/octet-stream';
+    try {
+      const fetched = await fetchArtifactBytesForConsole(cleanId, clean);
+      if (!fetched.ok || !fetched.bytes) {
+        const failShare: ArtifactShareResult = { ok: false, shared: false, fileName: fileName, error: fetched.error ?? '分享失败，请重试' };
+        return failShare;
+      }
+      const shareOpts: ShareArtifactOptions = {
+        abilityContext: options?.abilityContext ?? deps.abilityContext,
+        shareImpl: options?.shareImpl,
+      };
+      return await shareArtifactBytes(fileName, fetched.bytes, mime, shareOpts);
+    } catch (err) {
+      const failed: ArtifactShareResult = {
+        ok: false,
+        shared: false,
+        fileName: fileName,
+        error: String((err as Error)?.message ?? '分享失败，请重试'),
+      };
+      return failed;
+    }
+  };
+
+  const triggerHaptic = async (
+    frame: BridgeFrameContext,
+    pattern: HapticPattern,
+    api?: VibratorApiLike,
+  ): Promise<HapticResult> => {
+    assertTrustedMainFrame(frame);
+    return triggerHapticFeedback(pattern, api);
   };
 
   const invoke = async (
@@ -1366,6 +1741,15 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     switch (method) {
       case 'authenticateBiometric':
         return authenticateBiometric(frame);
+      case 'authenticateOperationBiometric': {
+        const opReq: OperationAuthRequest = {
+          action: args.action === 'dag-cancel' ? 'dag-cancel' : 'approve-plan',
+          targetId: String(args.targetId ?? ''),
+          consoleId: args.consoleId,
+          label: args.label,
+        };
+        return authenticateOperationBiometric(frame, opReq);
+      }
       case 'storeConsoleCredential':
         return storeConsoleCredential(frame, String(args.consoleId ?? ''), String(args.deviceToken ?? ''));
       case 'readConsoleCredential':
@@ -1407,6 +1791,13 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
           sessionId: String(args.sessionId ?? ''),
           path: String(args.path ?? ''),
         });
+      case 'shareArtifact':
+        return shareArtifact(frame, String(args.consoleId ?? ''), {
+          sessionId: String(args.sessionId ?? ''),
+          path: String(args.path ?? ''),
+        });
+      case 'triggerHaptic':
+        return triggerHaptic(frame, args.pattern === 'error' ? 'error' : 'success');
       case 'getDevicePreferences':
         return getDevicePreferences(frame);
       case 'setDevicePreferences':
@@ -1423,6 +1814,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     getCachedDeviceToken: getCachedDeviceToken,
     hydrateConsoleCredential: hydrateConsoleCredential,
     authenticateBiometric: authenticateBiometric,
+    authenticateOperationBiometric: authenticateOperationBiometric,
     storeConsoleCredential: storeConsoleCredential,
     readConsoleCredential: readConsoleCredential,
     getDeviceInstallId: getDeviceInstallId,
@@ -1438,6 +1830,8 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     checkHarmonyUpdate: checkHarmonyUpdate,
     readArtifactPreview: readArtifactPreview,
     downloadArtifact: downloadArtifact,
+    shareArtifact: shareArtifact,
+    triggerHaptic: triggerHaptic,
     getDevicePreferences: getDevicePreferences,
     setDevicePreferences: setDevicePreferences,
     invoke: invoke,
