@@ -4,11 +4,15 @@
 //   2) git 向上发现到仓库自身，导致测试对真实远端 fetch。
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+
+// macOS /var→/private/var：模块加载时先把 TMPDIR 归一为真实路径，保证 dir.startsWith(tmpdir()) 及 realpath 夹具前缀一致
+if (process.platform !== 'win32') {
+  try { process.env.TMPDIR = realpathSync(tmpdir()); } catch { /* tmpdir 不可读时沿用原值 */ }
+}
 import { join } from 'node:path';
 
 export async function withSandbox(fn) {
-  // 解析符号链接（macOS /var→/private/var），保证子进程 TMPDIR 与 realpath 夹具同前缀
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'autoloop-test-')));
+  const dir = mkdtempSync(join(tmpdir(), 'autoloop-test-'));
   try {
     return await fn(dir);
   } finally {

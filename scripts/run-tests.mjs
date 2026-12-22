@@ -5,6 +5,7 @@
 import { globSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { basename, dirname, join } from 'node:path';
+import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { withSandbox } from './lib/with-sandbox.mjs';
@@ -50,7 +51,10 @@ const code = await withSandbox(async (tmp) => {
     const cache = process.platform === 'darwin' ? join(env.HOME, 'Library', 'Caches') : (env.XDG_CACHE_HOME || join(env.HOME, '.cache'));
     env.PLAYWRIGHT_BROWSERS_PATH = join(cache, 'ms-playwright');
   }
-  const child = spawn(process.execPath, ['--test', ...options, '--', ...files], {
+  // 默认并发上限 5：多浏览器测试并行过高时本机 CPU 抢占会触发 5s waitForFunction 偶发超时；显式传入 --test-concurrency 时不干预。
+  const hasConcurrency = options.some(token => token === '--test-concurrency' || token.startsWith('--test-concurrency='));
+  const concurrencyArgs = hasConcurrency ? [] : ['--test-concurrency', String(Math.min(availableParallelism(), 5))];
+  const child = spawn(process.execPath, ['--test', ...concurrencyArgs, ...options, '--', ...files], {
     stdio: 'inherit',
     cwd: root,
     env: { ...env, HOME: tmp, TMPDIR: tmp, TMP: tmp, TEMP: tmp },
