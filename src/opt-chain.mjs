@@ -3,9 +3,20 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { normalizeProjectPath, writeScopeOverlap } from './dag.mjs';
 import { vendorOf } from './platform-recommend.mjs';
+import { hubRequest } from './hub.mjs';
 
 export const MAX_OPT_ROUNDS = 2;
 export const OPT_SWEEP_RULE_NAME = '优化编排巡检';
+
+// Hub resume 接口只收空对象（多带 reason 会被 400 拒）；pause 支持 reason + until（null 表示无限期暂停）。
+export function resumeHubRule(config, name) {
+  return hubRequest(config, `/v1/rules/${encodeURIComponent(name)}/resume`, { method: 'POST', body: {} });
+}
+
+export function pauseHubRule(config, name, reason = '暂停定时规则') {
+  return hubRequest(config, `/v1/rules/${encodeURIComponent(name)}/pause`, { method: 'POST', body: { reason, until: null } });
+}
+
 export const OPT_MODES = Object.freeze(['design-challenge', 'source-audit']);
 export const OPT_CHALLENGE_PROPOSAL_PATH = 'docs/.opt-challenge-proposal.md';
 export const OPT_CHALLENGE_MATERIAL_MAX_BYTES = 64 * 1024;

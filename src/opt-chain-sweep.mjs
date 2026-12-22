@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { isWithin } from './session-permission.mjs';
 import { withStateLockAsync, readDetours } from './detour.mjs';
 import { readHubSnapshotState } from './card-closeout.mjs';
+import { loadConsoleConfig as loadConsoleConfigSync } from './config.mjs';
 import { defaultGit, hardenedGitArgs, parseStatusEntries, removeWorktree, sanitizedGitEnv } from './git-safe.mjs';
 import { normalizeProjectPath } from './dag.mjs';
 import { defaultModelOf, resolveSessionExecution } from './session-execution.mjs';
@@ -29,6 +30,8 @@ import {
   OPT_CHALLENGE_PROPOSAL_PATH,
   OPT_MODES,
   OPT_SWEEP_RULE_NAME,
+  pauseHubRule,
+  resumeHubRule,
   optKey,
   optStageAgentId,
   optStageEventType,
@@ -774,7 +777,7 @@ export async function readOptEnvironment(root, { probePlatform: probe } = {}) {
 }
 
 export function createOptChainSweeper({ root, readEnvironment = () => readOptEnvironment(root), postEvent, readEvent, wake, postCard = null,
-  readHubState = null, resumeRule = null, snapshot = null, git = defaultGit, removeSnapshot = removeWorktree, now = Date.now, stageTimeoutMs = STAGE_TIMEOUT_MS } = {}) {
+  readHubState = null, resumeRule = null, pauseRule = null, snapshot = null, git = defaultGit, removeSnapshot = removeWorktree, now = Date.now, stageTimeoutMs = STAGE_TIMEOUT_MS } = {}) {
   if (!path.isAbsolute(root || '') || ![postEvent, readEvent, wake].every(fn => typeof fn === 'function')) throw new Error('opt-chain 需要运行目录和 Hub/会话接口');
   const directory = path.join(root, 'opt-chains');
   const save = state => atomic(path.join(root, OPT_STATE_FILE), state);
@@ -918,31 +921,102 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
     const legacyFn = customSnapshot || snapshotOptWorkspace;
     return (await legacyFn(chain.project, { git, isolated: true, lockedFiles: chain.lockedFiles || [], chain })) === chain.baseline;
   }
-  async function ensureSweepRuleResumed() {
-    let fetchState = readHubState;
-    let callResume = resumeRule;
-    if ((!fetchState || !callResume) && existsSync(path.join(root, 'config.json'))) {
-      try {
-        const [{ loadConsoleConfig }, { hubRequest }] = await Promise.all([import('./config.mjs'), import('./hub.mjs')]);
-        const cfg = loadConsoleConfig(root);
-        if (cfg?.hubUrl) {
-          fetchState ||= () => readHubSnapshotState(cfg);
-          callResume ||= (name, reason) => hubRequest(cfg, `/v1/rules/${encodeURIComponent(name)}/resume`, { method: 'POST', body: { reason } });
-        }
-      } catch { return false; }
-    }
-    if (typeof fetchState !== 'function' || typeof callResume !== 'function') return false;
+  let hubCfgCache;
+  const getHubCfg = () => {
+    if (hubCfgCache !== undefined) return hubCfgCache;
+    hubCfgCache = null;
     try {
-      const hubState = await fetchState();
-      const nowMs = now();
-      const pausedInList = Array.isArray(hubState?.pauses) && hubState.pauses.some(p =>
-        p?.name === OPT_SWEEP_RULE_NAME && (!p.until || Date.parse(String(p.until)) > nowMs));
-      const pausedInRules = Array.isArray(hubState?.rules) && hubState.rules.some(r =>
-        r?.name === OPT_SWEEP_RULE_NAME && (r.paused === true || r.status === 'paused'));
-      if (!pausedInList && !pausedInRules) return false;
-      await callResume(OPT_SWEEP_RULE_NAME, '启动设计挑战或源码体检，自动恢复优化编排巡检');
+      if (existsSync(path.join(root, 'config.json'))) {
+        hubCfgCache = loadConsoleConfigSync(root);
+      }
+    } catch { hubCfgCache = null; }
+    return hubCfgCache;
+  };
+  const sweepRulePausedInState = hubState => {
+    const nowMs = now();
+    const pausedInList = Array.isArray(hubState?.pauses) && hubState.pauses.some(p =>
+      p?.name === OPT_SWEEP_RULE_NAME && (!p.until || Date.parse(String(p.until)) > nowMs));
+    const pausedInRules = Array.isArray(hubState?.rules) && hubState.rules.some(r =>
+      r?.name === OPT_SWEEP_RULE_NAME && (r.paused === true || Boolean(r.paused && typeof r.paused === 'object') || r.status === 'paused'));
+    const pausedInLines = Array.isArray(hubState?.lines) && hubState.lines.some(r =>
+      r?.name === OPT_SWEEP_RULE_NAME && Boolean(r.paused));
+    return Boolean(pausedInList || pausedInRules || pausedInLines);
+  };
+  const fetchSweepHubState = async () => {
+    const fetchState = readHubState || (getHubCfg() ? () => readHubSnapshotState(getHubCfg()) : null);
+    if (!fetchState) return null;
+    try { return await fetchState(); } catch { return null; }
+  };
+  const sweepRuleKnownLocally = cfg => {
+    try {
+      const file = cfg?.rulesFile || path.join(root, 'rules.json');
+      if (!existsSync(file)) return true;
+      const rules = JSON.parse(readFileSync(file, 'utf8'))?.rules || [];
+      return rules.some(rule => rule?.name === OPT_SWEEP_RULE_NAME);
+    } catch { return false; }
+  };
+  const callSweepResume = async reason => {
+    const cfg = getHubCfg();
+    if (resumeRule) {
+      try { return await resumeRule(OPT_SWEEP_RULE_NAME, reason); }
+      catch (error) {
+        if (!cfg) throw error;
+        return await resumeHubRule(cfg, OPT_SWEEP_RULE_NAME);
+      }
+    }
+    if (cfg) return resumeHubRule(cfg, OPT_SWEEP_RULE_NAME);
+    throw new Error('缺少恢复规则通道');
+  };
+  const callSweepPause = async reason => {
+    const cfg = getHubCfg();
+    if (pauseRule) {
+      try { return await pauseRule(OPT_SWEEP_RULE_NAME, reason); }
+      catch (error) {
+        if (!cfg) throw error;
+        return await pauseHubRule(cfg, OPT_SWEEP_RULE_NAME, reason);
+      }
+    }
+    if (cfg) return pauseHubRule(cfg, OPT_SWEEP_RULE_NAME, reason);
+    throw new Error('缺少暂停规则通道');
+  };
+  async function ensureSweepRuleResumed({ force = false } = {}) {
+    const cfg = getHubCfg();
+    if (!readHubState && !resumeRule && (!cfg || !sweepRuleKnownLocally(cfg))) return false;
+    if (readHubState) {
+      const hubState = await fetchSweepHubState();
+      if (hubState && !sweepRulePausedInState(hubState)) return true;
+    }
+    try {
+      await callSweepResume('启动设计挑战或源码体检，自动恢复优化编排巡检');
       return true;
     } catch { return false; }
+  }
+  async function alignSweepRuleAfterSweep() {
+    const current = readState(root);
+    const hasActive = Object.values(current.chains).some(chain => chain?.status === 'active');
+    if (hasActive) {
+      const pendingBefore = Boolean(current.sweepResumePending);
+      const resumed = await ensureSweepRuleResumed({ force: pendingBefore });
+      if ((pendingBefore && resumed) || (!pendingBefore && !resumed) || (resumed && current.sweepRulePaused)) {
+        if (pendingBefore && resumed) delete current.sweepResumePending;
+        else current.sweepResumePending = true;
+        if (resumed) current.sweepRulePaused = false;
+        save(current);
+      }
+      return;
+    }
+    const hubState = readHubState ? await fetchSweepHubState() : null;
+    const alreadyPaused = hubState ? sweepRulePausedInState(hubState) : Boolean(current.sweepRulePaused);
+    if (alreadyPaused) return;
+    if (!pauseRule && !getHubCfg()) return;
+    if (!pauseRule && !sweepRuleKnownLocally(getHubCfg())) return;
+    // 暂停前重查一次在途状态表，防网络往返/收尾期间新登记了编排链
+    if (Object.values(readState(root).chains).some(chain => chain?.status === 'active')) return;
+    try {
+      await callSweepPause('无在途设计挑战或源码体检，自动休眠优化编排巡检');
+      current.sweepRulePaused = true;
+      save(current);
+    } catch { /* 下轮巡检重试，不阻塞链结论 */ }
   }
   async function recoverCheckpoint(entries, { effectiveMode, session, project, effectiveDigest, request, baseline, roster }) {
     if (!roster || roster.mode === 'unavailable') return null;
@@ -1516,6 +1590,7 @@ export function createOptChainSweeper({ root, readEnvironment = () => readOptEnv
         if (chain.status !== 'active') await report(state, chain, result);
         save(state);
       }
+      await alignSweepRuleAfterSweep();
       return result;
     });
   }
