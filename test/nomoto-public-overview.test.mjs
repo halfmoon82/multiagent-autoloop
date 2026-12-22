@@ -17,8 +17,8 @@ const SITE_HTML_EN = join(SITE_DIR, 'en.html');
 const MANIFEST_PATH = join(REPO, 'docs/design/2026-12-13-nomoto-ade-landing/design-manifest.json');
 const DL = 'https://dl.nomoto.socialmore.net/releases/';
 const GH_DOCS = 'https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/';
-// 落地页主下载入口必须与各端当前版本一致：版本号取自各自的 package.json，
-// 否则页面停在上一版本时，「上一版本」归档链接会让写死旧版本的断言继续通过。
+// 控制台与 App 主下载入口须匹配各自 package.json；Mac 使用官网已发布版本，
+// 不得高于开发包版本。主链接单独校验，避免归档链接掩盖错误。
 const CURRENT_VERSION = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')).version;
 const APP_VERSION = JSON.parse(readFileSync(join(REPO, 'mobile/app/package.json'), 'utf8')).version;
 const DESKTOP_VERSION = JSON.parse(readFileSync(join(REPO, 'desktop/package.json'), 'utf8')).version;
@@ -157,12 +157,41 @@ for (const page of PAGES) {
     const currentLinks = cards.map(card => card.split('<p class="sec-intro"')[0]);
     assert.ok(currentLinks[0].includes(`href="${DL}v${CURRENT_VERSION}/multiagent-autoloop-${CURRENT_VERSION}.tar.gz"`));
     assert.ok(currentLinks[1].includes(`href="${DL}app-v${APP_VERSION}/`));
-    assert.ok(currentLinks[2].includes(`href="${DL}desktop-v${DESKTOP_VERSION}/NoMoTo-${DESKTOP_VERSION}-macOS-arm64.dmg"`));
+    // Mac 以官网卡片标题的已发布版本为准，允许落后于开发包版本。
+    const desktopPublished = cards[2].match(/<strong>[^<]*?\sv(\d+\.\d+\.\d+)\b/)?.[1];
+    assert.ok(desktopPublished, 'macOS 桌面客户端卡片标题必须带已发布版本号');
+    assert.ok(
+      currentLinks[2].includes(`href="${DL}desktop-v${desktopPublished}/NoMoTo-${desktopPublished}-macOS-arm64.dmg"`),
+      `Mac DMG 直链版本必须与官网已发布版本 ${desktopPublished} 一致`,
+    );
+    assert.ok(
+      currentLinks[2].includes(`href="${DL}desktop-v${desktopPublished}/NoMoTo-${desktopPublished}-macOS-arm64.dmg.sha256"`),
+      `Mac .sha256 直链版本必须与官网已发布版本 ${desktopPublished} 一致`,
+    );
+    assert.ok(
+      currentLinks[2].includes(`href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/desktop-v${desktopPublished}"`),
+      `Mac GitHub 备用 tag 必须与官网已发布版本 ${desktopPublished} 一致`,
+    );
+    assert.match(
+      currentLinks[2],
+      /SHA-256[：:]\s*<code[^>]*>[0-9a-f]{64}<\/code>/,
+      'Mac 卡片 SHA-256 必须是有效 64 位十六进制值',
+    );
+    const cmpSemver = (a, b) => {
+      const pa = a.split('.').map(Number);
+      const pb = b.split('.').map(Number);
+      for (let i = 0; i < 3; i += 1) if (pa[i] !== pb[i]) return pa[i] - pb[i];
+      return 0;
+    };
+    assert.ok(
+      cmpSemver(desktopPublished, DESKTOP_VERSION) <= 0,
+      `官网 Mac 版本 ${desktopPublished} 按 semver 比较不得高于 desktop/package.json ${DESKTOP_VERSION}`,
+    );
     for (const asset of [
       `v${CURRENT_VERSION}/multiagent-autoloop-${CURRENT_VERSION}.tar.gz`,
       `v${CURRENT_VERSION}/SHA256SUMS-${CURRENT_VERSION}`,
-      `desktop-v${DESKTOP_VERSION}/NoMoTo-${DESKTOP_VERSION}-macOS-arm64.dmg`,
-      `desktop-v${DESKTOP_VERSION}/NoMoTo-${DESKTOP_VERSION}-macOS-arm64.dmg.sha256`,
+      `desktop-v${desktopPublished}/NoMoTo-${desktopPublished}-macOS-arm64.dmg`,
+      `desktop-v${desktopPublished}/NoMoTo-${desktopPublished}-macOS-arm64.dmg.sha256`,
     ]) assert.ok(html.includes(`href="${DL}${asset}"`), `缺下载直链：${asset}`);
     assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${APP_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${APP_VERSION_RE}\\.apk"`));
     assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${APP_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${APP_VERSION_RE}\\.apk\\.sha256"`));
@@ -170,7 +199,7 @@ for (const page of PAGES) {
     assert.equal((html.match(/SHA-256[：:]\s*<code[^>]*>[0-9a-f]{64}<\/code>/g) || []).length, 3, '三端都要列出 SHA-256 值');
     assert.match(html, page.prevArchive);
     assert.ok(html.includes(`href="${DL}v2.0.0/multiagent-autoloop-2.0.0.tar.gz"`));
-    for (const tag of [`v${CURRENT_VERSION}`, `app-v${APP_VERSION}`, `desktop-v${DESKTOP_VERSION}`]) {
+    for (const tag of [`v${CURRENT_VERSION}`, `app-v${APP_VERSION}`, `desktop-v${desktopPublished}`]) {
       assert.ok(
         [...html.matchAll(/href="([^"]+)"/g)].some((m) => m[1] === `https://github.com/halfmoon82/multiagent-autoloop/releases/tag/${tag}`),
         `GitHub 备用缺 ${tag}`,
