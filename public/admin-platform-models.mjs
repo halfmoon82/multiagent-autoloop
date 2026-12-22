@@ -363,6 +363,7 @@ export function initAdmin({ api, toast }) {
         await new Promise(resolve => setTimeout(resolve, 2000));
         if (oneClick.run !== run) return;
         const poll = await api('/api/admin/platform-models/probe', { method: 'GET' });
+        if (poll.status === 'failed') throw new Error(poll.error || '探测未完成');
         if (poll.status === 'done' && poll.result) {
           oneClick = { ...oneClick, status: 'ready', result: poll.result }; rerender(); return;
         }

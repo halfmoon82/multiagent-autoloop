@@ -66,3 +66,34 @@ test('一键配置：探测→填入建议标黄带理由→撤回恢复，不�
   assert.notEqual(await page.getByLabel('Claude Code 高档').inputValue(), 'claude-opus-5-5');
   assert.deepEqual(errors, []);
 });
+
+test('一键配置：后台探测返回 failed 时停止轮询并显示失败原因', { skip: browserSkip }, async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'oneclick-browser-fail-'));
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: { local: { name: '本机' } }, agents: {
+    claude: { name: 'Claude Code', worker: 'w', use: 'claude', access: 'full' },
+  }, rules: [] }));
+  const hub = await fakeHub((req, res) => json(res, { seq: 1, totals: {}, spending: { today: {} }, cards: [], agents: [], channels: [], lines: [], runs: [], timers: [] }));
+  const server = createConsoleServer({
+    hubUrl: hub.url, ownerKey: 'k', rulesFile, root, projectRoots: [root], platformCheck: async () => {},
+    platformCatalog: { claude: () => ['claude-opus-5-5'], acp: () => [] },
+    modelProbeOptions: { run: async () => ({ stdout: 'OK' }), acp: async () => ({ stdout: 'OK' }) },
+    scoreOptions: { fetchFn: async () => { throw new Error('offline'); } },
+  }, { async list() { return []; }, async listArchived() { return []; }, dispose() {} });
+  const url = await listen(server);
+  const profile = mkdtempSync(path.join(tmpdir(), 'oneclick-fail-profile-'));
+  const context = await chromium.launchPersistentContext(profile, { headless: true, viewport: { width: 1440, height: 1000 } });
+  t.after(async () => { await context.close(); await close(server); await close(hub.server); rmSync(profile, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
+  const page = await context.newPage(); const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/api/admin/platform-models/probe', route => {
+    if (route.request().method() === 'POST') return route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ status: 'running' }) });
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: 'failed', error: '规则文件读取失败' }) });
+  });
+  await page.goto(url);
+  await page.getByRole('button', { name: '管理后台', exact: true }).click();
+  await page.locator('#admin-oneclick-probe').click();
+  await page.locator('#admin-oneclick [role="alert"]').filter({ hasText: '探测失败：规则文件读取失败' }).waitFor();
+  assert.ok(await page.locator('#admin-oneclick-probe').isEnabled(), '失败后应退出探测中并允许重试');
+  assert.deepEqual(errors, []);
+});

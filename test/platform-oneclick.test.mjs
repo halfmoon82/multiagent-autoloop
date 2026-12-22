@@ -203,3 +203,54 @@ test('接口：POST 开工回 202，GET 轮询取探测结果、评分来源与�
   assert.equal(cached.status, 200);
   assert.equal((await cached.json()).status, 'done');
 });
+
+test('接口：探测中途失败返回 failed 而非击落进程或回吐旧结果，恢复后重试可成功', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'oneclick-fail-')); t.after(() => rmSync(root, { recursive: true, force: true }));
+  const rulesFile = path.join(root, 'rules.json');
+  const rules = { sources: { local: { name: 'local' } }, agents: { claude: { name: 'Claude Code', worker: 'w', use: 'claude', access: 'full' } }, rules: [] };
+  const goodRules = JSON.stringify(rules);
+  writeFileSync(rulesFile, goodRules);
+  const fake = async () => ({ stdout: 'OK' });
+  const config = {
+    root, rulesFile, host: '127.0.0.1', hubUrl: 'http://127.0.0.1:1', ownerKey: 'k',
+    platformCatalog: { claude: () => ['claude-opus-5-5'], codex: () => [], acp: () => [] },
+    modelProbeOptions: { run: fake, acp: fake },
+    scoreOptions: { fetchFn: async () => { throw new Error('offline'); } },
+  };
+  const server = createConsoleServer(config);
+  const url = await listen(server); t.after(() => close(server));
+  const headers = { origin: url, 'x-console-request': '1', 'content-type': 'application/json' };
+  const post = () => fetch(`${url}/api/admin/platform-models/probe`, { method: 'POST', headers, body: '{}' });
+  const pollUntilSettled = async () => {
+    for (let i = 0; i < 100; i += 1) {
+      const poll = await fetch(`${url}/api/admin/platform-models/probe`, { headers });
+      assert.equal(poll.status, 200);
+      const doc = await poll.json();
+      if (doc.status !== 'running') return doc;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail('探测应在限定轮询内结束');
+  };
+
+  writeFileSync(rulesFile, '{ broken json');
+  assert.equal((await post()).status, 202, '探测配置损坏也应先接受后台任务');
+  const failed = await pollUntilSettled();
+  assert.equal(failed.status, 'failed');
+  assert.ok(failed.error, '失败状态必须带错误原因');
+  // 控制台进程仍存活：修好 rules.json 后重新探测能成功。
+  writeFileSync(rulesFile, goodRules);
+  assert.equal((await post()).status, 202);
+  const recovered = await pollUntilSettled();
+  assert.equal(recovered.status, 'done');
+  assert.ok(recovered.result?.suggestion?.settings);
+
+  // 已有成功结果后再失败：不能回吐上一轮 done 冒充新结果。
+  writeFileSync(rulesFile, '{ broken again');
+  assert.equal((await post()).status, 202);
+  const failedAfterSuccess = await pollUntilSettled();
+  assert.equal(failedAfterSuccess.status, 'failed');
+  assert.equal(failedAfterSuccess.result, undefined);
+  assert.ok(failedAfterSuccess.error);
+  writeFileSync(rulesFile, goodRules);
+  assert.equal((await fetch(`${url}/api/rules`, { headers })).status, 200, '失败后控制台其他接口照常服务');
+});

@@ -536,6 +536,28 @@ test('平台与模型一键探测经移动网关：未绑定 401，绑定开工�
   assert.ok(audit.some(entry => entry.action === 'admin.platform.models.probe' && entry.result === 'ok'));
 });
 
+test('平台与模型一键探测失败经移动网关：GET 返回 failed 原因而非 409 或旧结果，进程存活', async t => {
+  const ctx = await setup(t);
+  const rulesPath = path.join(ctx.root, 'rules.json');
+  const goodRules = readFileSync(rulesPath, 'utf8');
+  writeFileSync(rulesPath, '{ bad json');
+  const route = '/api/mobile/admin/platform-models/probe';
+  const post = await mobileFetch(ctx.url, route, { method: 'POST', token: ctx.deviceToken, body: {} });
+  assert.equal(post.status, 202);
+  let failed = null;
+  for (let i = 0; i < 100; i += 1) {
+    const poll = await mobileFetch(ctx.url, route, { token: ctx.deviceToken });
+    assert.equal(poll.status, 200);
+    const doc = await poll.json();
+    if (doc.status === 'failed') { failed = doc; break; }
+    assert.equal(doc.status, 'running');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.ok(failed && failed.error, '移动端应拿到 failed 状态与错误原因');
+  writeFileSync(rulesPath, goodRules);
+  assert.equal((await mobileFetch(ctx.url, '/api/mobile/admin/platform-models', { token: ctx.deviceToken })).status, 200, '失败后移动网关其他接口照常服务');
+});
+
 test('平台与模型经移动网关保存成功：200、落盘且审计留痕', async t => {
   const ctx = await setup(t);
   writeFileSync(path.join(ctx.root, 'rules.json'), JSON.stringify({

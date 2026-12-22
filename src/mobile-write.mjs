@@ -629,6 +629,7 @@ async function adminPlatformModelsProbeRoute(res, ctx, req) {
   if (req.method === 'GET') {
     const job = ctx.oneClickProbeJob?.();
     if (job?.run) return jsonResponse(res, 200, { status: 'running' });
+    if (job?.error) return jsonResponse(res, 200, { status: 'failed', error: job.error });
     if (job?.result) return jsonResponse(res, 200, { status: 'done', result: job.result });
     throw new WriteError(409, '还没有探测结果，请先开始探测');
   }

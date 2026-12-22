@@ -340,8 +340,10 @@ function startOneClickProbeJob(config) {
   let job = oneClickJobs.get(config);
   if (!job) { job = { run: null, result: null }; oneClickJobs.set(config, job); }
   if (!job.run) {
+    job.error = null;
     job.run = runOneClickProbe(config)
       .then(result => { job.result = result; })
+      .catch(error => { job.error = String(error?.message || error); job.result = null; })
       .finally(() => { job.run = null; });
   }
   return job;
@@ -1816,6 +1818,7 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/admin/platform-models/probe') {
     const job = oneClickJobs.get(config);
     if (job?.run) return jsonResponse(res, 200, { status: 'running' });
+    if (job?.error) return jsonResponse(res, 200, { status: 'failed', error: job.error });
     if (job?.result) return jsonResponse(res, 200, { status: 'done', result: job.result });
     throw new RequestError(409, '还没有探测结果，请先点「探测并生成建议」');
   }
@@ -2740,6 +2743,7 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/admin/platform-models/probe') {
     const job = oneClickJobs.get(config);
     if (job?.run) return jsonResponse(res, 200, { status: 'running' });
+    if (job?.error) return jsonResponse(res, 200, { status: 'failed', error: job.error });
     if (job?.result) return jsonResponse(res, 200, { status: 'done', result: job.result });
     throw new RequestError(409, '还没有探测结果，请先点「探测并生成建议」');
   }
