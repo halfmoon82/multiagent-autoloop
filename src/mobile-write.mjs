@@ -37,6 +37,8 @@ import { redactDiagText } from './dag-run.mjs';
 import { checkForUpdate } from './update-check.mjs';
 import { saveMaxSessions, sessionLimitPayload, parseMaxSessionsValue, readSessionCloseoutSetting, saveSessionCloseoutSetting } from './config.mjs';
 
+import { compareArtifacts, MAX_DOWNLOAD_BYTES, MAX_FILES } from './artifacts.mjs';
+
 function securityHeaders() {
   // 帧隔离只依赖 CSP 的 frame-ancestors 'none'：它与旧式 DENY 帧头等价、现代浏览器均支持，
   // 不再重复设置，避免该字面量出现在预览实现文件里干扰 artifacts-preview 设计核对。
@@ -53,8 +55,7 @@ function jsonResponse(res, status, value) {
   res.end(JSON.stringify(value));
 }
 
-// artifact-image-preview：移动端产物页只额外列可在线查看的图片（png/jpg/jpeg/webp/gif）。
-// DOWNLOAD_EXTENSIONS（apk/zip/pdf 等）与网页版同口径进列表（issue #364），下载走 session-download。
+// artifact-image-preview：图片（png/jpg/jpeg/webp/gif）补充在线查看元信息，全部文件类型共用下载路由。
 // 文档沿用 500KB 口径；图片按需放宽到 5MB，超封顶标注 overCap 并保留下载备选。
 const MOBILE_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 const MOBILE_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
@@ -71,14 +72,14 @@ function mobileImageExt(name) {
 function isDocArtifact(name) {
   return DOC_EXTENSIONS.has(path.extname(String(name || '')).toLowerCase());
 }
-function withImageMeta(artifact, sessionId, task) {
-  const ext = mobileImageExt(artifact?.name || artifact?.path);
-  if (!ext) return artifact;
+function withArtifactMeta(artifact) {
+  const overDownloadLimit = Boolean(artifact?.overDownloadLimit) || num(artifact?.size) > MAX_DOWNLOAD_BYTES;
+  const base = { ...artifact, overDownloadLimit };
+  const ext = mobileImageExt(base?.name || base?.path);
+  if (!ext) return base;
   return {
-    ...artifact, kind: 'image', mimeType: MOBILE_IMAGE_MIME[ext],
-    overCap: num(artifact?.size) > MOBILE_IMAGE_MAX_BYTES,
-    ...(sessionId == null ? {} : { sessionId: String(sessionId) }),
-    ...(task == null ? {} : { task: String(task) }),
+    ...base, kind: 'image', mimeType: MOBILE_IMAGE_MIME[ext],
+    overCap: num(base?.size) > MOBILE_IMAGE_MAX_BYTES,
   };
 }
 
@@ -424,14 +425,14 @@ export function redeemPreviewTicket(ticket) {
 // 预览文档的响应头：放行内联脚本与样式（设计稿交互需要），其余默认全禁；仍可被沙箱 iframe 安全嵌。
 // 不设旧式 SAMEORIGIN 帧头：预览只在 sandbox="allow-scripts"（无 allow-same-origin）的不透明源 iframe 中打开，
 // 源比对对不透明源必然失败，浏览器会直接拒绝渲染（artifact-preview-fix 事故根因）。
-// 安全边界不依赖该响应头：iframe sandbox + CSP default-src 'none' 已阻断外连与同源控制台访问，
+// iframe 与响应 CSP 都保留不透明来源，链接被单独打开时同样隔离控制台，
 // 票据仍是 60 秒一次性兑换，去掉它不会放宽预览的隔离。
 export function sendPreviewHtml(res, html) {
   res.writeHead(200, {
     'content-type': 'text/html; charset=utf-8',
     // media-src data:/blob: ——试听类产物把音频内联成 data:URI，default-src 'none' 会把播放器一起挡掉，
     // 主人只看到播放器不出声（2026-12-17 苏州话试听事故）。只放开本地内联媒体，外连仍全禁。
-    'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src data: blob:; base-uri 'none'; form-action 'none'",
+    'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src data: blob:; base-uri 'none'; form-action 'none'; sandbox allow-scripts",
     'cache-control': 'no-store',
   });
   res.end(String(html ?? ''));
@@ -441,7 +442,7 @@ async function previewTicketRoute(res, url, route, ctx) {
   const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
   const requested = String(url.searchParams.get('path') || '');
   if (!requested) return jsonResponse(res, 400, { error: '缺少产物路径' });
-  // 先做一次受路径白名单保护的读取：文件不存在/越界在此失败，不给无效票据。
+  // 签发前验证会话归属、文件路径与预览上限。
   await ctx.config.schedulingSessions.readSessionArtifact(id, requested);
   const ticket = issuePreviewTicket(id, requested);
   jsonResponse(res, 200, { device: ctx.device, ticket, url: '/mobile/preview?ticket=' + ticket });
@@ -463,7 +464,7 @@ async function artifactsRoute(res, ctx) {
       const found = await ctx.config.schedulingSessions.listSessionArtifacts(view?.id);
       for (const artifact of Array.isArray(found) ? found : []) {
         const entry = { ...artifact, sessionId: id, task: taskOf(view), ...extra };
-        files.push(mobileImageExt(artifact?.name || artifact?.path) ? withImageMeta(entry) : entry);
+        files.push(withArtifactMeta(entry));
       }
     } catch { /* 单个会话不可读不影响全局聚合 */ }
   };
@@ -478,26 +479,21 @@ async function artifactsRoute(res, ctx) {
   for (const view of archived) await collect(view, { archived: true });
   jsonResponse(res, 200, {
     device: ctx.device,
-    files: files
-      .sort((a, b) => String(b?.at || '').localeCompare(String(a?.at || ''))
-        || String(a?.path || '').localeCompare(String(b?.path || ''))
-        || String(a?.sessionId || '').localeCompare(String(b?.sessionId || '')))
-      .slice(0, 50),
+    files: files.sort(compareArtifacts).slice(0, MAX_FILES),
   });
 }
 
-// 会话产物列表：与网页版会话产物面板同一口径（issue #364 回归恢复，#348 曾误把非图片
-// 二进制挡在列表外）——文档、图片与 apk 等二进制交付物全部列出；图片标注在线查看元信息，
-// 二进制点击走既有 session-download 路由，越界/封顶校验不变。
+// 会话产物列表：与网页版会话产物面板同一口径（issue #364 + R8 全类型产物）——全部文件类型列出，
+// 图片标注在线查看元信息，超 300MB 标 overDownloadLimit；下载走既有 session-download 路由。
 async function sessionArtifactsRoute(res, url, route, ctx) {
   const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
   const found = await ctx.config.schedulingSessions.listSessionArtifacts(id);
   const files = (Array.isArray(found) ? found : [])
-    .map(artifact => withImageMeta(artifact));
+    .map(artifact => withArtifactMeta(artifact));
   jsonResponse(res, 200, { device: ctx.device, files });
 }
 
-// 产物文件内容：文档与网页 /file 同一 readSessionArtifact（路径白名单与 500KB 封顶）。
+// 文本走网页 /file 共用的会话归属、路径校验与 500KB 上限。
 // 图片：复用下载路由的越界/符号链接校验，按 5MB 封顶，返回 base64 供 WebView 就地 data URL 在线查看；
 // 超出 5MB 明确拒绝并给下载备选，绝不退化成静默下载或普通跳转链接。
 async function sessionArtifactFileRoute(res, url, route, ctx) {
@@ -528,6 +524,10 @@ async function sessionDownload(req, res, url, route, ctx) {
   const fd = openSync(file.real, 'r');
   const stat = fstatSync(fd, { bigint: true });
   const size = Number(stat.size);
+  if (size > MAX_DOWNLOAD_BYTES) {
+    closeSync(fd);
+    fail(400, '文件超过 300MB 下载上限');
+  }
   const etag = `"${stat.dev.toString(16)}-${stat.ino.toString(16)}-${stat.size.toString(16)}-${stat.mtimeNs.toString(16)}-${stat.ctimeNs.toString(16)}"`;
   let start = 0;
   let end = size - 1;

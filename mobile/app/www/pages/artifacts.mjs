@@ -15,6 +15,7 @@ export { loadViewModel };
 
 const str = value => String(value ?? '');
 const FOLD_MIN_WIDTH = 900;
+const MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024;
 
 function detectLayout(win) {
   return win && typeof win.innerWidth === 'number' && win.innerWidth >= FOLD_MIN_WIDTH ? 'fold' : 'phone';
@@ -79,6 +80,22 @@ function setup(ctx, doc, win, root, F) {
   // 可见性驱动的原因：App 启动即挂载全部页面模块，绑定/解锁前取数必然 401/403，
   // 资源错误会污染壳级「无脚本错误」断言与真机控制台（2026-11-24 回归实测）。
   const normalize = value => (Array.isArray(value) ? value : []);
+  let overLimitIds = new Set();
+  function rememberOverLimit(list, fallbackSessionId = '') {
+    const next = new Set();
+    for (const item of normalize(list)) {
+      if (!item || typeof item !== 'object') continue;
+      const id = str(item.id || `${str(item.sessionId ?? fallbackSessionId)}:${str(item.path)}`);
+      if (Boolean(item.overDownloadLimit) || Number(item.size) > MAX_DOWNLOAD_BYTES) next.add(id);
+    }
+    overLimitIds = next;
+  }
+  function isOverDownloadLimit(rowId) {
+    const id = str(rowId);
+    if (overLimitIds.has(id)) return true;
+    const raw = (browser.artifacts || []).find(item => str(item.id) === id);
+    return Number(raw?.size) > MAX_DOWNLOAD_BYTES;
+  }
   let initialStarted = false;
   // 返回是否真正启动。会话入口已带数据（entry=session）时不得启动/不得覆盖：
   // 2026-12-05 主人实证——首开先看到别会话产物、退出重进才正确，即懒加载把会话列表冲成全局聚合。
@@ -86,11 +103,13 @@ function setup(ctx, doc, win, root, F) {
     if (initialStarted || browser.entry !== 'global') return false;
     initialStarted = true;
     const initial = typeof hooks.artifacts === 'function' ? hooks.artifacts() : [];
-    browser = createArtifactBrowser({ ...browser, artifacts: normalize(initial) });
+    const initialList = normalize(initial);
+    rememberOverLimit(initialList);
+    browser = createArtifactBrowser({ ...browser, artifacts: initialList });
     if (initial && typeof initial.then === 'function') {
       // 全局响应迟到时用户可能已进入会话入口：只在全球入口仍生效时落地，不冲掉会话产物。
       initial
-        .then(list => { if (browser.entry !== 'global') return; browser = createArtifactBrowser({ ...browser, artifacts: normalize(list) }); render(); })
+        .then(list => { if (browser.entry !== 'global') return; const items = normalize(list); rememberOverLimit(items); browser = createArtifactBrowser({ ...browser, artifacts: items }); render(); })
         .catch(() => { if (browser.entry !== 'global') return; browser = setError(browser, '产物列表加载失败，可重试'); render(); });
     }
     return true;
@@ -252,10 +271,13 @@ function setup(ctx, doc, win, root, F) {
     const list = el(doc, 'div', 'artifacts-list');
     list.hidden = !plan.listVisible;
     for (const row of plan.artifacts) {
-      const item = button(doc, 'artifacts-row', `${row.name} · ${row.taskLabel} · ${row.sizeText}`, () => {
+      const overLimit = isOverDownloadLimit(row.id);
+      const label = `${row.name} · ${row.taskLabel} · ${row.sizeText}${overLimit ? ' · 超过上限' : ''}`;
+      const item = button(doc, overLimit ? 'artifacts-row artifacts-row-over-limit' : 'artifacts-row', label, () => {
         apply(openArtifactReader(browser, row.id));
       });
       if (row.selected) item.setAttribute('data-selected', '1');
+      if (overLimit) item.setAttribute('data-over-limit', '1');
       list.appendChild(item);
     }
     nodes.push(list);
@@ -263,13 +285,22 @@ function setup(ctx, doc, win, root, F) {
     const reader = el(doc, 'div', 'artifacts-reader');
     reader.hidden = !plan.readerVisible;
     if (plan.selected) {
+      const selectedOverLimit = isOverDownloadLimit(plan.selected.id);
       reader.appendChild(el(doc, 'h3', 'artifacts-reader-title', plan.selected.name));
       reader.appendChild(el(doc, 'p', 'artifacts-reader-meta',
         `${plan.selected.path} · ${plan.selected.kindLabel} · 只读`));
-      reader.appendChild(button(doc, 'artifacts-download', `下载 ${plan.selected.name}`, () => {
-        apply(downloadArtifact(browser, plan.selected.id, baseUrl(), ctx.peerMeta));
-      }));
-      if (/\.html?$/i.test(plan.selected.name)) {
+      if (selectedOverLimit) {
+        const dlBtn = button(doc, 'artifacts-download artifacts-download-disabled', '超过上限，无法下载', () => {});
+        dlBtn.disabled = true;
+        dlBtn.setAttribute('disabled', 'disabled');
+        dlBtn.setAttribute('aria-disabled', 'true');
+        reader.appendChild(dlBtn);
+      } else {
+        reader.appendChild(button(doc, 'artifacts-download', `下载 ${plan.selected.name}`, () => {
+          apply(downloadArtifact(browser, plan.selected.id, baseUrl(), ctx.peerMeta));
+        }));
+      }
+      if (!selectedOverLimit && /\.html?$/i.test(plan.selected.name)) {
         reader.appendChild(button(doc, 'artifacts-preview-toggle', '预览', () => {
           void togglePreview(plan.selected);
         }));
@@ -280,7 +311,7 @@ function setup(ctx, doc, win, root, F) {
         frame.setAttribute('sandbox', 'allow-scripts');
         previewBox.appendChild(frame);
         reader.appendChild(previewBox);
-      } else if (plan.selected.previewKind === 'image') {
+      } else if (!selectedOverLimit && plan.selected.previewKind === 'image') {
         if (plan.selected.imageOverCap) {
           // 超封顶不静默失败：明确提示 + 保留下载按钮作为落盘备选。
           reader.appendChild(el(doc, 'div', 'artifacts-image-cap',
@@ -294,7 +325,7 @@ function setup(ctx, doc, win, root, F) {
           previewBox.appendChild(el(doc, 'img', 'artifacts-preview-image'));
           reader.appendChild(previewBox);
         }
-      } else if (plan.selected.previewKind === 'text') {
+      } else if (!selectedOverLimit && plan.selected.previewKind === 'text') {
         if (plan.selected.textOverCap) {
           // 超封顶不静默失败：明确提示 + 保留下载按钮作为落盘备选。
           reader.appendChild(el(doc, 'div', 'artifacts-text-cap',
@@ -313,7 +344,7 @@ function setup(ctx, doc, win, root, F) {
           previewBox.appendChild(textNode);
           reader.appendChild(previewBox);
         }
-      } else if (plan.selected.previewKind === 'unsupported') {
+      } else if (!selectedOverLimit && plan.selected.previewKind === 'unsupported') {
         // pdf/word 等无法在线渲染：如实提示，下载按钮已在上方保留。
         reader.appendChild(el(doc, 'div', 'artifacts-unsupported-preview',
           '该格式暂不支持在线预览，请下载后查看'));
@@ -391,10 +422,14 @@ function setup(ctx, doc, win, root, F) {
     const value = supplied.artifacts !== undefined
       ? supplied.artifacts
       : (typeof hooks.artifactsForSession === 'function' ? hooks.artifactsForSession(sessionId) : []);
-    const open = artifacts => apply(wireOpenSessionArtifacts(browser, {
-      artifacts: Array.isArray(artifacts) ? artifacts : [],
-      sessionId, returnState: supplied.returnState, layout: detectLayout(win),
-    }));
+    const open = artifacts => {
+      const items = Array.isArray(artifacts) ? artifacts : [];
+      rememberOverLimit(items, sessionId);
+      apply(wireOpenSessionArtifacts(browser, {
+        artifacts: items,
+        sessionId, returnState: supplied.returnState, layout: detectLayout(win),
+      }));
+    };
     if (value && typeof value.then === 'function') {
       value.then(open).catch(() => { browser = setError(browser, '产物列表加载失败，可重试'); render(); });
       return;

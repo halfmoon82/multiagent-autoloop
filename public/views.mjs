@@ -216,8 +216,23 @@ export function renderArtifactPanel(sessionId, artifactsPanel) {
     if (file.source === 'dag-final-report' || file.label) {
       row.append(el('span', 'chip artifact-tag', file.label || 'DAG 终态交付报告'));
     }
-    // 所有产物都可下载；文档、图片、PDF 额外给「预览」（浏览器能渲染的类型），与 App 端能力对齐。
-    // apk/zip/office 等二进制无法在网页内预览，只给下载并在悬停说明，不假装能看。
+    const overLimit = Boolean(file.overDownloadLimit) || Number(file.size) > 300 * 1024 * 1024;
+    if (overLimit) {
+      row.classList.add('artifact-row-over-limit');
+      row.dataset.overDownloadLimit = '1';
+      row.append(el('span', 'chip artifact-limit-tag', '超过上限'));
+      const control = button('下载', 'artifact-download', sessionId, 'secondary');
+      control.dataset.path = file.path;
+      control.disabled = true;
+      control.setAttribute('aria-disabled', 'true');
+      control.setAttribute('aria-label', `超过上限，无法下载 ${file.path}`);
+      control.title = '文件超过 300MB 下载上限，无法下载';
+      row.append(control);
+      panel.append(row);
+      continue;
+    }
+    // 所有未超限产物都可下载；文档、图片、PDF 额外给「预览」（浏览器能渲染的类型），与 App 端能力对齐。
+    // 其他二进制无法在网页内预览，只给下载并在悬停说明，不假装能看。
     const previewable = /\.(md|markdown|html?|png|jpe?g|gif|webp|pdf)$/i.test(file.path);
     for (const [label, action] of previewable ? [['预览', 'artifact-view'], ['下载', 'artifact-download']] : [['下载', 'artifact-download']]) {
       const control = button(label, action, sessionId, 'secondary');
