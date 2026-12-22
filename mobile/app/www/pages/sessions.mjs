@@ -1424,7 +1424,7 @@ export function mount(ctx) {
     }
   }
 
-  // 会话行：左滑露出「关闭」→ 再点一次「确认关闭」才真正关闭。滑动中不触发点击进入。
+  // 会话行：左滑露出「关闭」→ 点一次即归档，不再二次确认。滑动中不触发点击进入。
   let openSwipeRow = null;
   let activeRowGestures = 0; // 正在进行的行内手势数（pointerdown 起、pointerup/cancel 止）
   // 列表是否正被主人操作：有展开的左滑行、处于二次确认态、或手指还按在某行上。供自动刷新判断是否让路。
@@ -1499,13 +1499,8 @@ export function mount(ctx) {
     });
     closeBtn.addEventListener('click', event => {
       event.stopPropagation();
-      const step = closeConfirm.press();
-      if (step === 'arm') {
-        closeBtn.dataset.confirm = '1'; closeBtn.textContent = closeConfirm.label;
-        setTimeout(() => { if (closeBtn.isConnected && closeConfirm.state === 'confirm' && !closeBtn.disabled) resetConfirm(); }, 5000);
-        return;
-      }
-      if (step === 'submit') void closeSessionRow(item, closeBtn, errorLine, collapse);
+      if (closeBtn.disabled) return;
+      void closeSessionRow(item, closeBtn, errorLine, collapse);
     });
 
     const wrap = node('div', { className: 'sessions-card-wrap' }, [row, errorLine]);
@@ -1516,12 +1511,16 @@ export function mount(ctx) {
 
   async function closeSessionRow(item, button, errorLine, collapse) {
     if (!write || !smodel) return;
+    const target = (state.snapshot?.sessions || []).find(entry => entry.id === item.id) || item;
+    const running = Boolean(target && (target.busy === true || target.status === 'running'));
+    const isHub = Boolean(target && (target.hubSubject || target.hubRunId || target.hub));
     button.disabled = true; button.textContent = '关闭中…';
     try {
       await write.closeSession(item.id);
       state.snapshot.sessions = (state.snapshot.sessions || []).filter(entry => entry.id !== item.id);
       if (state.snapshot.currentId === item.id) state.snapshot.currentId = state.snapshot.sessions[0]?.id || null;
       ctx.hooks?.haptic?.success?.();
+      if (running) showBanner(isHub ? '已归档，进行中的一轮会继续' : '已归档，进行中的一轮已停止');
       applyFilters();
       void reload({ quiet: true });
     } catch (error) {
