@@ -10,6 +10,8 @@ import { assertNoRuntimeMaintenance } from '../src/runtime-maintenance.mjs';
 const config = loadConsoleConfig();
 assertNoRuntimeMaintenance(config.root);
 const server = createConsoleServer(config);
+// 内存快照挂回共享 config：下方 notifier / 收口 / DAG 控制器与巡检统一走内存快照，不再落进磁盘兜底。
+config.hubSnapshot = server.hubSnapshot || null;
 // 新出现的「待我处理」卡片发 macOS 系统通知；AUTOLOOP_NOTIFY=0 可关闭。
 // 仅在 listen 成功后启动：启动失败（如端口占用）时 error 路径要停掉轮询，避免定时器保活导致进程僵死。
 const notifier = process.env.AUTOLOOP_NOTIFY === '0' ? null : createConsoleNotifier({ config, server });

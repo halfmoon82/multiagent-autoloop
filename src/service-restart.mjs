@@ -363,10 +363,18 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
     const response = await fetchImpl(`http://127.0.0.1:${ports.console}/api/scheduling-sessions`, { signal: AbortSignal.timeout(10000) }).catch(() => null);
     return judgeSessions(response?.ok ? await response.json().catch(() => null) : null);
   }
+  async function readHubForPreflight() {
+    if (typeof config.hubSnapshot?.readSnapshot === 'function') {
+      const view = await config.hubSnapshot.readSnapshot().catch(() => null);
+      const state = view?.state ?? view;
+      if (state && Array.isArray(state.runs)) return state;
+    }
+    return hubRequest(config, '/v1/state', { timeout: 8000 }).catch(() => null);
+  }
   async function preflight(target, { force = false } = {}) {
     const found = await identify(target, { force });
     if (!found.ok) return found;
-    const hub = judgeHub(await hubRequest(config, '/v1/state', { cacheMs: 0 }).catch(() => null));
+    const hub = judgeHub(await readHubForPreflight());
     const sessions = await sessionsIdle();
     const blockers = [hub, sessions].filter(item => !item.idle);
     // force：空闲门禁整体跳过（含 Hub 挂死读不到状态），把将被中断的清单交回记录与界面。
@@ -432,7 +440,11 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
     else await run(exec, 'systemctl', ['--user', 'restart', identity.unit], 60000);
   }
   async function healthy(target) {
-    if (target === 'hub') return hubRequest(config, '/v1/state', { cacheMs: 0 }).then(() => true, () => false);
+    if (target === 'hub') {
+      const base = String(config.hubUrl || '').replace(/\/$/, '');
+      const response = await fetchImpl(`${base}/healthz`, { signal: AbortSignal.timeout(5000) }).catch(() => null);
+      return Boolean(response?.ok);
+    }
     const response = await fetchImpl(`http://127.0.0.1:${ports.console}/api/session-limit`, { signal: AbortSignal.timeout(5000) }).catch(() => null);
     return Boolean(response?.ok);
   }

@@ -1,5 +1,4 @@
 // 中台状态读取守卫：静态剥离注释扫描 /v1/state 字面量 + hub.mjs 运行时调用来源计数。
-// wave-1（snapshot-core）先冻结现状白名单并挡住新增直读；wave-2（background-consumers）收紧至 3 个文件。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -10,15 +9,11 @@ import { DatabaseSync } from 'node:sqlite';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-// wave-1 现状白名单：后续节点每迁移一个调用方就从此列表移除，最终只剩 hub.mjs / hub-snapshot.mjs / service-restart.mjs。
-const WAVE1_ALLOWED_STATE_READERS = new Set([
-  'scripts/opt-chain-sweep.mjs',
+// 现有白名单（2026-12-22 复盘后从 25 个文件收紧到 14 个）：只允许这些文件保留 /v1/state 字面量，新增文件一律拒绝。
+const ALLOWED_STATE_READERS = new Set([
   'scripts/pr-review-sweep.mjs',
   'src/card-closeout.mjs',
   'src/card-delegate.mjs',
-  'src/card-routing.mjs',
-  'src/chain-closeout.mjs',
-  'src/chain-usage.mjs',
   'src/dag-controller.mjs',
   'src/dag-runtime.mjs',
   'src/dag-service.mjs',
@@ -26,14 +21,7 @@ const WAVE1_ALLOWED_STATE_READERS = new Set([
   'src/hub-scheduling-session.mjs',
   'src/hub-snapshot.mjs',
   'src/hub.mjs',
-  'src/mcp/hub-tools.mjs',
   'src/mobile-write.mjs',
-  'src/notifier.mjs',
-  'src/opt-chain-sweep.mjs',
-  'src/rules.mjs',
-  'src/sched-action.mjs',
-  'src/scheduling-context.mjs',
-  'src/scheduling-session.mjs',
   'src/server.mjs',
   'src/service-restart.mjs',
   'src/usage-settlement.mjs',
@@ -87,7 +75,7 @@ test('注释剥离器：注释里的 /v1/state 不计入，字符串里的地址
   assert.ok(stripped.includes('const s = `/v1/state?before=${1}`;'));
 });
 
-test('静态守卫：src/ 与 scripts/ 代码中的 /v1/state 字面量不超出 wave-1 白名单', () => {
+test('静态守卫：src/ 与 scripts/ 代码中的 /v1/state 字面量不超出收紧后的白名单', () => {
   const found = [];
   for (const dir of ['src', 'scripts']) {
     for (const file of listMjsFiles(path.join(ROOT, dir))) {
@@ -96,8 +84,21 @@ test('静态守卫：src/ 与 scripts/ 代码中的 /v1/state 字面量不超出
     }
   }
   assert.ok(found.includes('src/hub-snapshot.mjs'), '快照模块必须是唯一新增的全量状态读取者');
-  const unexpected = found.filter(file => !WAVE1_ALLOWED_STATE_READERS.has(file));
+  const unexpected = found.filter(file => !ALLOWED_STATE_READERS.has(file));
   assert.deepEqual(unexpected, [], `新增未经守卫登记的直接 /v1/state 读取：${unexpected.join(', ')}`);
+  assert.ok(!ALLOWED_STATE_READERS.has('src/notifier.mjs'), '桌面通知必须走快照，不得出现在直读白名单');
+
+  // 启动脚本必须把 server 的内存快照挂回共享 config（防 PR #1232 式接线漏挂回归）
+  const startCode = readFileSync(path.join(ROOT, 'scripts/start.mjs'), 'utf8');
+  assert.ok(startCode.includes('config.hubSnapshot = server.hubSnapshot || null;'), 'start.mjs 必须把 server.hubSnapshot 挂回共享 config');
+
+  // readHubSnapshotState 的 /v1/state 只出现在 directRead 定义一处，且 disk.state 返回在其之前
+  const closeoutCode = stripJsComments(readFileSync(path.join(ROOT, 'src/card-closeout.mjs'), 'utf8'));
+  const fnStart = closeoutCode.indexOf('export async function readHubSnapshotState');
+  const fnEnd = closeoutCode.indexOf('export function createCardCloseoutSweeper', fnStart);
+  const fnCode = closeoutCode.slice(fnStart, fnEnd);
+  assert.equal(fnCode.split('/v1/state').length - 1, 1, 'readHubSnapshotState 内 /v1/state 只能出现在 directRead 定义一处');
+  assert.ok(fnCode.indexOf('return disk.state') < fnCode.lastIndexOf('return directRead();'), '磁盘已有快照必须先返回，不得落入直读');
 });
 
 test('运行时守卫：并发总览读取与写后刷新只由 hub-snapshot.mjs 发起 /v1/state', async t => {
@@ -122,6 +123,7 @@ test('运行时守卫：并发总览读取与写后刷新只由 hub-snapshot.mjs
   });
   t.after(() => close(hub.server));
   const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'owner-k', host: '127.0.0.1', root: base, rulesFile: path.join(base, 'rules.json'), sessionPlugins: false }, false);
+  assert.ok(server.hubSnapshot, 'createConsoleServer 必须暴露 hubSnapshot 供启动脚本接线');
   t.after(() => close(server));
   const url = await listen(server);
 

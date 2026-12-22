@@ -9,64 +9,7 @@ const DEFAULT_MAX_AGE_MS = 300_000;
 const STALE_AFTER_ERROR_MS = 120_000;
 const STALE_MAX_AGE_MS = 300_000;
 const READS_WINDOW_MS = 600_000;
-const SUMMARY_PLUGIN_PATH = '/v1/plugins/summary';
-const SUMMARY_VERSION = 1;
-const SUMMARY_ARRAY_FIELDS = [
-  'rules', 'agents', 'channels', 'sources', 'activeRuns', 'recentRuns',
-  'cards', 'recentCards', 'timers', 'pauses', 'skipped', 'elsewhere', 'blocked', 'unrouted',
-];
-const validSummaryRun = run => Boolean(
-  run && Number.isSafeInteger(run.id) && run.id > 0 && typeof run.rule === 'string' && typeof run.state === 'string',
-);
-
-export function mapHubSummaryToState(summary) {
-  const byId = new Map([...summary.recentRuns, ...summary.activeRuns].map(run => [run.id, run]));
-  return {
-    seq: summary.seq,
-    now: summary.now,
-    timezone: summary.timezone,
-    totals: summary.totals,
-    spending: summary.spending,
-    cards: summary.cards,
-    recentCards: summary.recentCards,
-    timers: summary.timers,
-    sources: summary.sources,
-    lines: summary.rules,
-    pauses: summary.pauses,
-    skipped: summary.skipped,
-    elsewhere: summary.elsewhere,
-    agents: summary.agents,
-    channels: summary.channels,
-    runs: [...byId.values()].sort((a, b) => b.id - a.id),
-    hasMore: Boolean(summary.hasMore),
-    nextBefore: summary.nextBefore ?? null,
-    blocked: summary.blocked,
-    unrouted: summary.unrouted,
-  };
-}
-
-function isValidSummary(value) {
-  return Boolean(
-    value && typeof value === 'object' && value.version === SUMMARY_VERSION
-    && Number.isSafeInteger(value.seq) && value.seq >= 0
-    && typeof value.now === 'string' && typeof value.timezone === 'string'
-    && value.totals && typeof value.totals === 'object'
-    && value.spending && typeof value.spending === 'object'
-    && SUMMARY_ARRAY_FIELDS.every(key => Array.isArray(value[key]))
-    && value.activeRuns.every(validSummaryRun) && value.recentRuns.every(validSummaryRun),
-  );
-}
-
-// 上游 summary 插件可用时走轻量摘要；未安装（404）、未升级或返回异常时自动回退 /v1/state。
-async function readStateWithSummaryFallback(cfg) {
-  try {
-    const summary = await hubRequest(cfg, SUMMARY_PLUGIN_PATH, { timeout: cfg.hubSummaryTimeoutMs ?? 30_000 });
-    if (!isValidSummary(summary)) throw new Error('摘要插件返回结构不完整');
-    return { state: mapHubSummaryToState(summary), transport: 'summary' };
-  } catch {
-    return { state: await hubRequest(cfg, '/v1/state'), transport: 'state' };
-  }
-}
+const readFullState = async cfg => ({ state: await hubRequest(cfg, '/v1/state'), transport: 'state' });
 
 export function snapshotFilePath(root) {
   return path.join(root, 'state', 'hub-snapshot.json');
@@ -110,7 +53,7 @@ export function createHubSnapshot({
   now = Date.now,
   setTimer = setTimeout,
   clearTimer = clearTimeout,
-  readState = readStateWithSummaryFallback,
+  readState = readFullState,
 } = {}) {
   let current = null;
   let lastError = null;
