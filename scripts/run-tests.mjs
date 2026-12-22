@@ -51,9 +51,10 @@ const code = await withSandbox(async (tmp) => {
     const cache = process.platform === 'darwin' ? join(env.HOME, 'Library', 'Caches') : (env.XDG_CACHE_HOME || join(env.HOME, '.cache'));
     env.PLAYWRIGHT_BROWSERS_PATH = join(cache, 'ms-playwright');
   }
-  // 默认并发上限 5：多浏览器测试并行过高时本机 CPU 抢占会触发 5s waitForFunction 偶发超时；显式传入 --test-concurrency 时不干预。
+  // macOS 本地默认并发上限 3（共享机常并行多个 agent 会话，多组 Chromium 抢 CPU 会触发浏览器测试 5s 偶发超时）；Linux/CI 与显式传参不变。
   const hasConcurrency = options.some(token => token === '--test-concurrency' || token.startsWith('--test-concurrency='));
-  const concurrencyArgs = hasConcurrency ? [] : ['--test-concurrency', String(Math.min(availableParallelism(), 5))];
+  const defaultConcurrency = process.platform === 'darwin' ? Math.min(availableParallelism(), 3) : availableParallelism();
+  const concurrencyArgs = hasConcurrency ? [] : ['--test-concurrency', String(defaultConcurrency)];
   const child = spawn(process.execPath, ['--test', ...concurrencyArgs, ...options, '--', ...files], {
     stdio: 'inherit',
     cwd: root,
