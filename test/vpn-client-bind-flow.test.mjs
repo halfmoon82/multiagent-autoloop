@@ -577,7 +577,8 @@ test('浏览器端到端（Chromium）：Surface 3 管理后台官方通道开�
     rulesFile,
     consoleName: '浏览器测试主力台',
     wifiPair: { allowLoopback: true, bindHost: '127.0.0.1' },
-    appVpn: { lanBindHost: '127.0.0.1' },
+    // 假中转通过服务端 cfg.appVpn.relayOrigin 的本机回环覆盖注入，设备页不再提供中转地址输入框
+    appVpn: { lanBindHost: '127.0.0.1', relayOrigin },
   }, false);
   const consoleUrl = await listen(consoleServer);
 
@@ -603,9 +604,21 @@ test('浏览器端到端（Chromium）：Surface 3 管理后台官方通道开�
   await page.goto(consoleUrl);
   await page.locator('.header-actions [data-go="devices"]').click();
   await page.locator('#device-vpn-panel').waitFor({ state: 'visible' });
-  await page.locator('#device-vpn-relay').fill(relayOrigin);
+  await page.waitForFunction(() => document.getElementById('device-vpn-body')?.children.length > 0);
+  const assertRelayAddressHidden = async () => {
+    const view = await page.evaluate(() => ({
+      inputs: document.querySelectorAll('#device-vpn-relay').length,
+      text: document.getElementById('view-devices').innerText,
+    }));
+    assert.equal(view.inputs, 0, '设备页不得提供中转地址输入框');
+    assert.equal(view.text.includes(relayOrigin), false, '设备页不得显示中转地址');
+  };
+  await assertRelayAddressHidden();
+  const enableRequest = page.waitForRequest(req => req.method() === 'POST' && new URL(req.url()).pathname === '/api/devices/vpn');
   await page.locator('#device-vpn-toggle').click();
+  assert.deepEqual((await enableRequest).postDataJSON(), { enabled: true }, '开启请求不得携带 relayOrigin');
   await page.waitForFunction(() => document.getElementById('device-vpn-status')?.textContent?.includes('官方通道在线'));
+  await assertRelayAddressHidden();
 
   await page.locator('#device-pair-create').click();
   const pairCode = await page.locator('#device-pair-code').getAttribute('data-pair-code');
@@ -674,6 +687,11 @@ test('浏览器端到端（Chromium）：Surface 3 管理后台官方通道开�
   await mobilePage.waitForFunction(() => window.__autoloopPagesReady === true);
   await mobilePage.waitForFunction(() => document.getElementById('route-mode-badge')?.textContent?.includes('官方兜底中转'));
   assert.equal(await mobilePage.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, '402x874 主界面无横向溢出');
+  const disableRequest = page.waitForRequest(req => req.method() === 'POST' && new URL(req.url()).pathname === '/api/devices/vpn');
+  await page.locator('#device-vpn-toggle').click();
+  assert.deepEqual((await disableRequest).postDataJSON(), { enabled: false }, '关闭请求不得携带 relayOrigin');
+  await page.waitForFunction(() => document.getElementById('device-vpn-status')?.textContent === '未启用');
+  await assertRelayAddressHidden();
   assert.deepEqual(errors, [], `浏览器运行零 CSP / JS 错误: ${JSON.stringify(errors)}`);
 });
 
