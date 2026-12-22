@@ -7,7 +7,8 @@ import { parseEnv } from 'node:util';
 import { appendFileSync } from 'node:fs';
 import { decideByKind, mergeCall, detectPrCreated, isReadOnlyInspectionCommand } from './session-permission.mjs';
 import { buildReviewRequest } from './pr-review-chain.mjs';
-import { prRouteFor, skipReview } from './pr-review-sweep.mjs';
+import { prRouteFor, skipReview, SWEEP_STATE_FILE } from './pr-review-sweep.mjs';
+import { MissionValidationError, buildMissionPromptBlock, evaluateTurnGate, hasSessionOpenReviewTracking, mergeMission } from './session-mission.mjs';
 import { postReviewRequestEvent } from './hub.mjs';
 import { extractDesignChallengeMaterial, extractOptChainRequest, optKey, redactOptText } from './opt-chain.mjs';
 import { validateCardQuality } from './card-quality.mjs';
@@ -444,6 +445,7 @@ function toPublicSession(record) {
     switching: Boolean(record.switchingPromise),
     prompt: record.prompt,
     stopReason: record.stopReason,
+    mission: record.mission ? structuredClone(record.mission) : null,
     ...(record.billingUsage ? { billingUsage: structuredClone(record.billingUsage) } : {}),
     error: record.error,
     messages: record.messages.map(message => ({ ...message })),
@@ -633,6 +635,7 @@ export class SchedulingSessionManager {
     this.#streamActiveHubSessions(selected);
     const switchSettings = this.#switchSettings();
     return selected.map(record => {
+      this.#ensureMissionLoaded(record);
       const view = this.#decorateSwitchView(toPublicSession(record), record, switchSettings);
       // A bridged worker stays pollable, but its user-facing authorization belongs only to its Hub parent.
       if (record.workerParent && sessions.some(parent => parent.id === record.workerParent && parent.hub && sameProject(parent.project, record.project))) view.pendingPermissions = [];
@@ -783,9 +786,13 @@ export class SchedulingSessionManager {
       // Closed Hub sessions still clear delivery markers but need no live workspace.
       if (hub.closed === true) continue;
       const nowIso = this.now().toISOString();
+      const savedMission = this.#readMissionSidecar(item.id);
       const record = {
         id: item.id,
         kind: 'scheduling',
+        mission: savedMission?.mission || null,
+        missionAutoContinue: { consecutiveCount: savedMission?.missionAutoContinue?.consecutiveCount || 0 },
+        _missionLoaded: true,
         sessionId: item.id,
         agent: HUB_SCHEDULING_AGENT_LABEL,
         cwd: sessionCwd,
@@ -1216,6 +1223,9 @@ export class SchedulingSessionManager {
         id: sessionRecordId,
         kind: sessionKind,
         sessionId: null,
+        mission: continuedFrom ? (this.#readMissionSidecar(continuedFrom)?.mission || null) : null,
+        missionAutoContinue: { consecutiveCount: 0 },
+        _missionLoaded: true,
         agent: launch ? `${launch.label} ACP` : 'Codex ACP',
         use,
         platform: launch?.platform || null,
@@ -1263,6 +1273,7 @@ export class SchedulingSessionManager {
         ...((nonSchedulingPassphrase || acpSchedulingPassphrase) ? { passphraseDag: nonSchedulingPassphrase || acpSchedulingPassphrase } : {}),
       };
       this.sessions.set(record.id, record);
+      if (record.mission) { try { this.#writeMissionSidecar(record); } catch { /* #persist 稍后再写 */ } }
     } finally {
       this.startingAcpSessions.delete(sessionRecordId);
     }
@@ -1465,7 +1476,8 @@ export class SchedulingSessionManager {
       exchanges: exchangesFrom(record.messages, { rounds: HANDOVER_ROUNDS }),
     }).catch(() => null);
     if (this.runtimeRoot && !file) throw new SchedulingSessionError('无法保存本轮上下文资料，调度消息未派发', { status: 503 });
-    return composeTurnText({ text, trailer: contextTrailer(file), project: record.project });
+    const turnText = record.mission ? `${buildMissionPromptBlock(record.mission, record.id)}\n\n${text}` : text;
+    return composeTurnText({ text: turnText, trailer: contextTrailer(file), project: record.project });
   }
 
   // 本轮读一次 /v1/state；读不到返回 null（调用方据此降级，绝不当成「没有未收尾事项」）。
@@ -1553,6 +1565,9 @@ export class SchedulingSessionManager {
     const record = {
       id,
       kind: 'scheduling',
+      mission: continuedFrom ? (this.#readMissionSidecar(continuedFrom)?.mission || null) : null,
+      missionAutoContinue: { consecutiveCount: 0 },
+      _missionLoaded: true,
       sessionId: id,
       agent: HUB_SCHEDULING_AGENT_LABEL,
       cwd: sessionCwd,
@@ -1870,7 +1885,7 @@ export class SchedulingSessionManager {
     return toPublicSession(record);
   }
 
-  async send(id, text, { interrupt = false, attachments = [], passphraseInput, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null } = {}) {
+  async send(id, text, { interrupt = false, attachments = [], passphraseInput, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null, gateAuto = false } = {}) {
     const record = this.sessions.get(String(id || ''));
     if (!record) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
     if (record.hub && this.archive?.root && isHubSessionClosedOnDisk(this.archive.root, record.id)) {
@@ -1883,6 +1898,11 @@ export class SchedulingSessionManager {
     if (record.status === 'error') throw new SchedulingSessionError('会话处于异常状态，请关闭后重新开启', { status: 409 });
     this.#assertNotRestarting();
     const raw = String(text ?? '').trim();
+    this.#ensureMissionLoaded(record);
+    if (!gateAuto && record.missionAutoContinue.consecutiveCount > 0) {
+      record.missionAutoContinue.consecutiveCount = 0;
+      try { this.#writeMissionSidecar(record); } catch { /* 内存已重置 */ }
+    }
     if (!interrupt && !(attachments && attachments.length) && !record.hub && !record.workerSession && ['normal', 'design'].includes(record.kind || 'scheduling')) {
       const switchToken = parseSwitchPlatformCommand(raw);
       if (switchToken) {
@@ -3361,10 +3381,156 @@ ${manifest}`;
     this.#pushMessage(record, 'system', `【控制台】${label} 的审阅登记失败（${reason}），PR 本身不受影响。不要自己派发审阅或等待结果；控制台巡检会稍后重试登记，仍未派发请告诉主人。`);
   }
 
-  #pushMessage(record, role, text) {
+
+  // 主线目标部分更新（省略的顶层字段保留原值，额外字段忽略）；存档侧车同步落盘，重启/继续会话可读回。
+  async updateMission(id, patch) {
+    const key = String(id || '');
+    const record = this.sessions.get(key);
+    if (!record) {
+      if (!this.archive) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
+      try { await this.archive.read(key); }
+      catch (error) { throw new SchedulingSessionError('调度会话不存在', { status: error.status || 404 }); }
+      const saved = this.#readMissionSidecar(key);
+      const mission = this.#mergeMissionInput(saved?.mission || null, patch);
+      const count = saved?.missionAutoContinue?.consecutiveCount || 0;
+      try { this.#writeMissionSidecarData(key, mission, count); }
+      catch { throw new SchedulingSessionError('主线目标保存失败，请重试', { status: 500 }); }
+      return { mission };
+    }
+    this.#ensureMissionLoaded(record);
+    const mission = this.#mergeMissionInput(record.mission, patch);
+    record.mission = mission;
+    try { this.#writeMissionSidecar(record); }
+    catch { throw new SchedulingSessionError('主线目标保存失败，请重试', { status: 500 }); }
+    this.#persist(record);
+    return { mission };
+  }
+
+  #mergeMissionInput(current, patch) {
+    try { return mergeMission(current, patch, { now: this.now }); }
+    catch (error) {
+      if (error instanceof MissionValidationError) throw new SchedulingSessionError(error.message, { status: 400 });
+      throw error;
+    }
+  }
+
+  #missionSidecarFile(id) {
+    return this.archive?.root && id ? path.join(this.archive.root, `${id}.mission.json`) : null;
+  }
+
+  #readMissionSidecar(id) {
+    const file = this.#missionSidecarFile(id);
+    if (!file) return null;
+    try {
+      const data = JSON.parse(readFileSync(file, 'utf8'));
+      if (!data || typeof data !== 'object') return null;
+      let mission = null;
+      if (data.mission) {
+        try { mission = mergeMission(null, data.mission); } catch { mission = null; }
+        if (mission && typeof data.mission.updatedAt === 'string' && !Number.isNaN(Date.parse(data.mission.updatedAt))) {
+          mission.updatedAt = data.mission.updatedAt;
+        }
+      }
+      const rawCount = data.missionAutoContinue?.consecutiveCount ?? data.consecutiveCount;
+      return { mission, missionAutoContinue: { consecutiveCount: Number.isSafeInteger(rawCount) && rawCount > 0 ? rawCount : 0 } };
+    } catch { return null; }
+  }
+
+  #ensureMissionLoaded(record) {
+    if (record._missionLoaded) return;
+    record._missionLoaded = true;
+    const saved = this.#readMissionSidecar(record.id);
+    if (saved?.mission && !record.mission) record.mission = saved.mission;
+    const savedCount = saved?.missionAutoContinue?.consecutiveCount || 0;
+    if (!record.missionAutoContinue || (!record.missionAutoContinue.consecutiveCount && savedCount)) {
+      record.missionAutoContinue = { consecutiveCount: savedCount };
+    }
+    record.mission ??= null;
+    record.missionAutoContinue ||= { consecutiveCount: 0 };
+  }
+
+  #writeMissionSidecarData(id, mission, consecutiveCount) {
+    const file = this.#missionSidecarFile(id);
+    if (!file || (!mission && !consecutiveCount)) return;
+    mkdirSync(this.archive.root, { recursive: true, mode: 0o700 });
+    const payload = { mission: mission || null, missionAutoContinue: { consecutiveCount: Math.max(0, Number(consecutiveCount) || 0) } };
+    const tmp = `${file}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
+    writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
+    try { renameSync(tmp, file); }
+    finally { try { unlinkSync(tmp); } catch { /* 已重命名 */ } }
+  }
+
+  #writeMissionSidecar(record) {
+    this.#writeMissionSidecarData(record.id, record.mission || null, record.missionAutoContinue?.consecutiveCount || 0);
+  }
+
+  // 回合末本地门检（0 额外模型调用）：只读本地账本与状态，单测可直接驱动。
+  runMissionGate(record, reply, overrides = {}) {
+    try {
+      this.#ensureMissionLoaded(record);
+      const facts = {};
+      if (overrides.hasOpenReviewTracking === undefined) {
+        facts.hasOpenReviewTracking = false;
+        if (this.runtimeRoot) {
+          try {
+            const state = JSON.parse(readFileSync(path.join(this.runtimeRoot, SWEEP_STATE_FILE), 'utf8'));
+            facts.hasOpenReviewTracking = hasSessionOpenReviewTracking(state, record.id);
+          } catch { facts.hasOpenReviewTracking = false; }
+        }
+      }
+      if (overrides.hasScheduledTimer === undefined || overrides.hasExternalWake === undefined) {
+        facts.hasScheduledTimer = false;
+        facts.hasExternalWake = Boolean(record.hub?.pendingEventIds?.length);
+        if (this.runtimeRoot) {
+          try {
+            const snap = JSON.parse(readFileSync(path.join(this.runtimeRoot, 'state', 'hub-snapshot.json'), 'utf8'));
+            const hubState = snap?.state && typeof snap.state === 'object' ? snap.state : snap;
+            const laneSuffix = `:${record.id}`;
+            facts.hasScheduledTimer = (Array.isArray(hubState?.timers) ? hubState.timers : []).some(item => item
+              && (item.sessionId === record.id || String(item.lane || '') === `scheduling:${record.id}` || String(item.lane || '').endsWith(laneSuffix)));
+            if (!facts.hasExternalWake) {
+              facts.hasExternalWake = (Array.isArray(hubState?.runs) ? hubState.runs : []).some(run => run
+                && ['queued', 'claimed', 'running'].includes(String(run.state || '')) && String(run.subject || '').includes(String(record.id)));
+            }
+          } catch { /* 无本地 Hub 快照时按无定时/外部在途处理 */ }
+        }
+      }
+      let openDecisions = Array.isArray(record.pendingDecisions) ? record.pendingDecisions : [];
+      try { openDecisions = record.decisions ? pendingDecisions(record.decisions) : openDecisions; } catch { /* 保留数组兜底 */ }
+      const decision = evaluateTurnGate({
+        kind: record.kind || 'scheduling',
+        status: record.status || 'idle',
+        closed: record.closed === true,
+        closing: record.status === 'closing',
+        pendingPermissions: record.pendingPermissions,
+        pendingDecisions: openDecisions,
+        reply,
+        mission: record.mission,
+        consecutiveCount: record.missionAutoContinue?.consecutiveCount || 0,
+        queueLength: record.queue?.length || 0,
+        workerSession: record.workerSession === true,
+        ...facts,
+        ...overrides,
+      });
+      if (decision.action === 'continue') {
+        record.missionAutoContinue = { consecutiveCount: decision.consecutiveCount };
+        this.#pushMessage(record, 'system', decision.prompt, { gateAuto: true });
+        try { this.#writeMissionSidecar(record); } catch { /* 内存计数已生效 */ }
+        this.#runTurn(record, decision.prompt, [], { gateAuto: true });
+      } else if (decision.action === 'stop') {
+        this.#pushMessage(record, 'system', decision.prompt, { gateAuto: true });
+        try { this.#writeMissionSidecar(record); } catch { /* 保持当前计数 */ }
+      }
+      return decision;
+    } catch {
+      return { action: 'skip', reason: 'gate-error' };
+    }
+  }
+
+  #pushMessage(record, role, text, extra = {}) {
     if (role === 'user') record.quotaNotice = false;
     if (role === 'user' && !isCloseoutNudge(text) && record.closeoutAsk?.status === 'pending') record.closeoutAsk = null;
-    record.messages.push({ role, text, at: this.now().toISOString() });
+    record.messages.push({ role, text, at: this.now().toISOString(), ...extra });
     record.updatedAt = this.now().toISOString();
     this.#persist(record);
   }
@@ -3462,6 +3628,8 @@ ${manifest}`;
   #persist(record) {
     if ((this.backgroundWorker || record.readOnlyWorker) && record.workerSession) return;
     if (!this.archive) return;
+    this.#ensureMissionLoaded(record);
+    try { this.#writeMissionSidecar(record); } catch { /* 主存档写穿仍继续 */ }
     const saved = this.archive.save({
       id: record.id,
       kind: record.kind || 'scheduling',
@@ -3819,7 +3987,9 @@ ${manifest}`;
     return run;
   }
 
-  #runTurn(record, text, extraBlocks = []) {
+  #runTurn(record, text, extraBlocks = [], { gateAuto = false } = {}) {
+    this.#ensureMissionLoaded(record);
+    if (!gateAuto) record.missionAutoContinue.consecutiveCount = 0;
     record.billingUsage = null;
     record.claudeUsage = new ClaudeUsageCollector();
     record.multiplePromptResponses = false;
@@ -3842,7 +4012,7 @@ ${manifest}`;
       this.#checkWorkspace(record);
       let response = await record.connection.agent.request(methods.agent.session.prompt, {
         sessionId: record.sessionId,
-        prompt: [{ type: 'text', text }, ...extraBlocks.map(block => ({ type: 'text', text: block }))],
+        prompt: [{ type: 'text', text: record.mission ? `${buildMissionPromptBlock(record.mission, record.id)}\n\n${text}` : text }, ...extraBlocks.map(block => ({ type: 'text', text: block }))],
       });
       // Antigravity 引导：原 prompt 可能先于引导 prompt 返回（甚至以 cancelled 让位），等全部返回才算本轮结束，
       // 以最后一个成功返回的结果为准；全部失败则沿用原结果。
@@ -3935,6 +4105,10 @@ ${manifest}`;
         return;
       }
       // 被打断的轮次收尾后，给适配器一段取消窗口再续跑队列；正常结束的轮次立即续跑
+      if (!error && !interrupted && stopReason === 'end_turn' && record.status === 'idle' && !record.closed) {
+        const gateDecision = this.runMissionGate(record, reply || '');
+        if (gateDecision.action === 'continue' || gateDecision.action === 'stop') return;
+      }
       if (interrupted) {
         setTimeout(() => {
           try { this.#drainQueue(record); } catch (error) { record.status = 'error'; record.error = safeMessage(error); }

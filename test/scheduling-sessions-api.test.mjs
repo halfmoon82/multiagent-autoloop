@@ -888,3 +888,68 @@ test('服务等价认证环境下网页、Android、鸿蒙创建普通与设计�
     }
   }
 });
+
+test('PUT /api/scheduling-sessions/:id/mission：checkWrite 校验、部分更新勾选、GET 同步、400/404 与旁车持久化', async () => {
+  const { fakeAcp } = await import('./fake-acp.mjs');
+  const { fixtureProject } = await import('./session-project-fixture.mjs');
+  const { mkdtempSync: mkdtemp, rmSync } = await import('node:fs');
+  const root = mkdtemp(path.join(tmpdir(), 'api-mission-'));
+  const manager = new SchedulingSessionManager({
+    archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    spawnFn: () => fakeAcp().child,
+  });
+  const server = createConsoleServer({ ...config, root, rulesFile: path.join(root, 'rules.json') }, manager);
+  const url = await listen(server);
+  try {
+    const started = await manager.start({ kind: 'normal', project: fixtureProject('api-mission-put'), prompt: '建立主线' });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    const endpoint = `${url}/api/scheduling-sessions/${started.id}/mission`;
+
+    const forbidden = await fetch(endpoint, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(forbidden.status, 403, '无 x-console-request 头按 checkWrite 拒绝');
+
+    const firstRes = await fetch(endpoint, { method: 'PUT', headers: writeHeaders, body: JSON.stringify({
+      goal: '主线目标：修好登录', items: [{ id: 'a', text: '修后端' }, { id: 'b', text: '修前端', done: false }],
+      authorizedScope: '允许提交 PR', ownerBoundary: '不部署', missionAutoContinue: { consecutiveCount: 99 }, extra: 1,
+    }) });
+    assert.equal(firstRes.status, 200);
+    const firstBody = await firstRes.json();
+    assert.equal(firstBody.mission.goal, '主线目标：修好登录');
+    assert.equal(firstBody.mission.items.length, 2);
+    assert.equal(Object.hasOwn(firstBody.mission, 'missionAutoContinue'), false);
+
+    // 勾选语义：UI 发完整 items 更新 done，省略的 goal/范围/边界保留原值。
+    const toggleRes = await fetch(endpoint, { method: 'PUT', headers: writeHeaders, body: JSON.stringify({
+      items: [{ id: 'a', text: '修后端', done: true }, { id: 'b', text: '修前端', done: false }],
+    }) });
+    assert.equal(toggleRes.status, 200);
+    const toggled = (await toggleRes.json()).mission;
+    assert.equal(toggled.goal, '主线目标：修好登录');
+    assert.equal(toggled.authorizedScope, '允许提交 PR');
+    assert.equal(toggled.items[0].done, true);
+
+    const getRes = await fetch(`${url}/api/scheduling-sessions?id=${encodeURIComponent(started.id)}`);
+    assert.equal(getRes.status, 200);
+    const listBody = await getRes.json();
+    const listItems = Array.isArray(listBody) ? listBody : (listBody.sessions || []);
+    const found = listItems.find(item => item.id === started.id);
+    assert.ok(found, 'GET 公开会话包含刚创建的会话');
+    assert.deepEqual(found.mission, toggled);
+
+    const sidecar = JSON.parse(readFileSync(path.join(root, 'console-sessions', `${started.id}.mission.json`), 'utf8'));
+    assert.equal(sidecar.mission.goal, '主线目标：修好登录');
+
+    for (const bad of [{ goal: 'x'.repeat(501) }, { items: [{ text: '' }] }, { items: [{ text: 'ok', done: '1' }] }, { ownerBoundary: 7 }]) {
+      const badRes = await fetch(endpoint, { method: 'PUT', headers: writeHeaders, body: JSON.stringify(bad) });
+      assert.equal(badRes.status, 400, `非法 body 返回 400：${JSON.stringify(bad)}`);
+    }
+    const missing = await fetch(`${url}/api/scheduling-sessions/00000000-0000-4000-8000-000000000000/mission`, {
+      method: 'PUT', headers: writeHeaders, body: JSON.stringify({ goal: 'x' }),
+    });
+    assert.equal(missing.status, 404, '未知会话返回 404');
+  } finally {
+    await close(server);
+    manager.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
