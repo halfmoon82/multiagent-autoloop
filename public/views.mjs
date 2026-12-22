@@ -211,10 +211,24 @@ export function renderArtifactPanel(sessionId, artifactsPanel) {
     const row = el('div', 'artifact-row');
     const item = el('span', 'artifact-name', file.path);
     const sizeText = file.size >= 1048576 ? `${Math.round(file.size / 1048576)}MB` : `${Math.max(1, Math.round(file.size / 1024))}KB`;
-    item.title = `${file.name} · ${sizeText}${file.sha256 ? ` · .sha256 ${file.sha256.slice(0, 12)}` : ''}`;
+    item.title = `${file.name || file.path} · ${sizeText}${Number.isInteger(file.turn) && file.turn > 0 ? ` · 第 ${file.turn} 轮` : ''}${file.sha256 ? ` · .sha256 ${file.sha256.slice(0, 12)}` : ''}`;
     row.append(item);
     if (file.source === 'dag-final-report' || file.label) {
       row.append(el('span', 'chip artifact-tag', file.label || 'DAG 终态交付报告'));
+    }
+    if (file.missing === true) {
+      row.classList.add('artifact-row-missing');
+      row.dataset.missing = '1';
+      row.append(el('span', 'chip artifact-missing-tag', '原文件已不在工作区'));
+      const control = button('下载', 'artifact-download', sessionId, 'secondary');
+      control.dataset.path = file.path;
+      control.disabled = true;
+      control.setAttribute('aria-disabled', 'true');
+      control.setAttribute('aria-label', `原文件已不在工作区，无法下载 ${file.path}`);
+      control.title = '原文件已不在工作区，无法下载';
+      row.append(control);
+      panel.append(row);
+      continue;
     }
     const overLimit = Boolean(file.overDownloadLimit) || Number(file.size) > 300 * 1024 * 1024;
     if (overLimit) {

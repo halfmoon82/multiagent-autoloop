@@ -19,6 +19,7 @@ export const CONTINUATION_TURNS = 10;
 const ARCHIVE_VERSION = 1;
 const MAX_MESSAGE_BYTES = 4096;
 const MAX_ARCHIVE_BYTES = 1024 * 1024;
+const MAX_ARCHIVE_ARTIFACTS = 100;
 const ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const isArchiveId = value => ID_PATTERN.test(String(value || ''));
 export const archiveTranscriptCount = record => (Array.isArray(record?.messages)
@@ -31,6 +32,38 @@ const text = (value, max) => String(value ?? '').slice(0, max);
 const collectionOf = (items, emptyReason) => ({
   items, empty: items.length === 0, reason: items.length ? null : emptyReason,
 });
+
+function normalizeArtifacts(list) {
+  if (!Array.isArray(list)) return [];
+  const byPath = new Map();
+  for (const item of list) {
+    if (!item || typeof item !== 'object' || typeof item.path !== 'string') continue;
+    const relPath = item.path.replace(/\\/g, '/').trim().slice(0, 500);
+    if (!relPath || relPath.includes('\0')) continue;
+    const rawSize = Number(item.size);
+    const size = Number.isFinite(rawSize) && rawSize >= 0 ? Math.trunc(rawSize) : 0;
+    const rawMtime = Number(item.mtimeMs);
+    const turn = Number.isInteger(item.turn) && item.turn > 0 ? item.turn : null;
+    byPath.set(relPath, {
+      path: relPath,
+      name: typeof item.name === 'string' && item.name.trim() ? text(item.name.trim(), 255) : path.basename(relPath),
+      size,
+      ...(Number.isFinite(rawMtime) && rawMtime >= 0 ? { mtimeMs: rawMtime } : {}),
+      at: iso(item.at) || new Date(0).toISOString(),
+      turn,
+      ...(typeof item.kind === 'string' && item.kind ? { kind: text(item.kind, 40) } : {}),
+      ...(item.overDownloadLimit === true ? { overDownloadLimit: true } : {}),
+      ...(item.explicit === true ? { explicit: true } : {}),
+      ...(typeof item.source === 'string' && item.source ? { source: text(item.source, 80) } : {}),
+      ...(typeof item.label === 'string' && item.label ? { label: text(item.label, 120) } : {}),
+      ...(typeof item.runId === 'string' && item.runId ? { runId: text(item.runId, 120) } : {}),
+      ...(typeof item.planId === 'string' && item.planId ? { planId: text(item.planId, 120) } : {}),
+      ...(typeof item.sha256 === 'string' && item.sha256 ? { sha256: text(item.sha256, 128) } : {}),
+    });
+    if (byPath.size >= MAX_ARCHIVE_ARTIFACTS) break;
+  }
+  return [...byPath.values()];
+}
 
 function normalizeRecord(input) {
   if (!input || typeof input !== 'object') throw new ArchiveError('存档内容不是对象');
@@ -55,6 +88,7 @@ function normalizeRecord(input) {
     taskTitleLocked: typeof input.taskTitleLocked === 'boolean' ? input.taskTitleLocked : Boolean(input.taskTitle),
     continuedFrom: ID_PATTERN.test(input.continuedFrom || '') ? input.continuedFrom : null,
     messages,
+    artifacts: normalizeArtifacts(input.artifacts),
     createdAt: iso(input.createdAt) || new Date().toISOString(),
     updatedAt: iso(input.updatedAt) || new Date().toISOString(),
     closedAt: iso(input.closedAt),
