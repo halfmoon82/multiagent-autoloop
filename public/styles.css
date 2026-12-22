@@ -521,3 +521,10 @@ html[data-shell="harmony"][data-fold-mode="inner"] #session-workspace>.session-p
 .harmony-work-mini-card{background:#fff;border:1px solid var(--line);border-radius:8px;padding:6px 8px;display:flex;flex-direction:column;gap:2px;font-size:11px;min-width:0}
 .harmony-work-mini-card strong{font-size:11px;color:var(--ink)}
 .harmony-work-mini-card span{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+.switch-card{border:1px solid #edd5ae;background:#fffaf0;border-left:3px solid var(--warning);border-radius:10px;padding:13px 14px;font-size:13px;line-height:1.6}
+.switch-card h3{font-size:14px;margin:0 0 6px}
+.switch-card p{margin:0;color:#4b5b54}
+.switch-card .actions{border-top:0;padding-top:10px}
+.switch-divider{align-self:center;max-width:100%;background:var(--accent-soft);color:var(--accent-dark);border:1px solid #c4e4d8;border-radius:20px;padding:6px 14px;font-size:12px;font-weight:600;text-align:center;overflow-wrap:anywhere}
+.switch-target-select{max-width:180px}
