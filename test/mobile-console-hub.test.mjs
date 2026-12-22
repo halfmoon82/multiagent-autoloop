@@ -318,13 +318,25 @@ test('浏览器：已绑定设备仅在原生确认无系统锁时自动解锁',
     let token = null;
     window.AutoloopSecureStorage = { get: async () => token, set: async value => { token = value; }, remove: async () => { token = null; } };
     window.AutoloopBiometric = { isUnprotected: async () => true, verify: async () => true };
+    window.__bindCalls = [];
+    window.AutoloopVpn = {
+      bindOfficialCode: async input => {
+        window.__bindCalls.push(input);
+        return { deviceToken: 'bound-fixture', peerId: 'peer1', vpnRoute: 'https://relay.example', hostPubKeyFp: 'fixture-fp' };
+      },
+      fetchForConsole: async (_meta, path) => ({ status: 200, body: JSON.stringify(path === '/api/mobile/session' ? { device: { name: 'Fixture' } } : { runs: [], cards: [], lines: [] }) }),
+    };
   });
   const page = await context.newPage();
   await page.goto(`${server.url}/mobile/`);
-  await page.locator('#base-url').fill(server.url);
-  await page.locator('#bind-payload').fill(server.deviceAuth.createBinding().qrPayload);
+  const code = `autoloop://bind?route=https%3A%2F%2Frelay.example&peer=peer1&fp=fixture-fp&token=${'a'.repeat(64)}`;
+  await page.locator('#bind-tab-remote').click();
+  await page.locator('#bind-payload').fill(code);
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => !document.getElementById('app-main').hidden);
+  assert.equal(await page.evaluate(() => window.__bindCalls.length), 1);
+  assert.equal(await page.evaluate(() => window.__bindCalls[0].bindCode), code);
+  assert.equal(await page.evaluate(() => window.AutoloopSecureStorage.get()), 'bound-fixture');
   await context.close();
 });
 
