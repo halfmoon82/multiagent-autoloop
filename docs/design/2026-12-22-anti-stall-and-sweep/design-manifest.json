@@ -1,0 +1,120 @@
+{
+  "schema": 2,
+  "designId": "anti-stall-and-sweep-2026-12-22",
+  "artifacts": [
+    {
+      "path": "docs/2026-12-22-anti-stall-and-sweep-design.html",
+      "sha256": "b493ae07fe8314a5c9d8aa81ad04f79fcfc31e71ab8cf3fbda2370c538b99a11"
+    },
+    {
+      "path": "docs/2026-12-22-anti-stall-and-sweep-prd.md",
+      "sha256": "77750879c60c024cdccc957fb5138ac45761a7ab1c6650fb52387c1f700a75ef"
+    },
+    {
+      "path": "docs/design/2026-12-22-anti-stall-and-sweep/verifier.mjs",
+      "sha256": "3cd5f375200fcb39426ab6581cdd468c957e754bfd3baca1749c8e68404637a0"
+    },
+    {
+      "path": "docs/design/2026-12-22-anti-stall-and-sweep/fallback.mjs",
+      "sha256": "4151cec7cd2e6607bef3138d02ba5b5c4179cc0b8751e354b7be136d39ed8608"
+    }
+  ],
+  "surfaces": [
+    {
+      "id": "web-session-mission-drawer",
+      "route": "#core",
+      "viewports": [
+        "1440x900"
+      ],
+      "states": [
+        "collapsed",
+        "drawer-open",
+        "auto-continue",
+        "hard-stop"
+      ],
+      "interactions": [
+        "toggle-mission-drawer",
+        "toggle-mission-item",
+        "edit-mission-goal"
+      ],
+      "referencePaths": [
+        "docs/2026-12-22-anti-stall-and-sweep-design.html"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-22-anti-stall-and-sweep-design.html"
+    },
+    {
+      "id": "mobile-session-mission-drawer",
+      "route": "#core",
+      "viewports": [
+        "390x844"
+      ],
+      "states": [
+        "collapsed",
+        "drawer-open",
+        "auto-continue",
+        "hard-stop"
+      ],
+      "interactions": [
+        "toggle-mission-drawer",
+        "toggle-mission-item",
+        "edit-mission-goal"
+      ],
+      "referencePaths": [
+        "docs/2026-12-22-anti-stall-and-sweep-design.html"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-22-anti-stall-and-sweep-design.html"
+    },
+    {
+      "id": "harmony-outer-session-mission-drawer",
+      "route": "#core",
+      "viewports": [
+        "416x608",
+        "440x640"
+      ],
+      "states": [
+        "collapsed",
+        "drawer-open",
+        "auto-continue",
+        "hard-stop"
+      ],
+      "interactions": [
+        "toggle-mission-drawer",
+        "toggle-mission-item",
+        "edit-mission-goal"
+      ],
+      "referencePaths": [
+        "docs/2026-12-22-anti-stall-and-sweep-design.html"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-22-anti-stall-and-sweep-design.html"
+    },
+    {
+      "id": "harmony-inner-session-mission-drawer",
+      "route": "#core",
+      "viewports": [
+        "850x601",
+        "2584x1828"
+      ],
+      "states": [
+        "collapsed",
+        "drawer-open",
+        "auto-continue",
+        "hard-stop"
+      ],
+      "interactions": [
+        "toggle-mission-drawer",
+        "toggle-mission-item",
+        "edit-mission-goal"
+      ],
+      "referencePaths": [
+        "docs/2026-12-22-anti-stall-and-sweep-design.html"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-22-anti-stall-and-sweep-design.html"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-22-anti-stall-and-sweep/verifier.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-22-anti-stall-and-sweep/fallback.mjs"
+}
