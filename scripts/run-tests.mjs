@@ -4,13 +4,18 @@
 // 堆在系统 $TMPDIR 里（曾累积 121 万个目录、每天新增约 15 万个）。
 import { globSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { withSandbox } from './lib/with-sandbox.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..');
+
+if (process.platform === 'darwin' && !process.env.CI && basename(dirname(root)) === '.worktrees') {
+  const { prepareWorktreeDeps } = await import('./worktree-deps.mjs');
+  if (prepareWorktreeDeps(root) === 'cloned') console.log('已从 DAG 缓存克隆工作树依赖');
+}
 
 const extra = process.argv.slice(2);
 // Node 24 的带值测试选项；值（如名称正则、reporter 路径）不能被当成测试目标。
