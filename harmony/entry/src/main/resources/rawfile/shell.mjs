@@ -1,5 +1,5 @@
 // 鸿蒙原生 Stage 顶层壳前端（零 innerHTML，全程 createElement + textContent，零自建语音麦克风）：
-// 承载 >=600vp DMG 同款多控制台保活标签栏、<600vp 顶栏控制台快切胶囊、三合一新增绑定、下载内容弹窗与独立「设备与偏好」面板。
+// 承载多控制台下拉、三合一新增绑定、下载内容弹窗与独立「设备与偏好」面板。
 
 const SIX_DIGIT_RE = /^\d{6}$/;
 const BARE_TOKEN_RE = /^[0-9a-f]{64}$/i;
@@ -37,18 +37,10 @@ export function formatSelfClassificationText(status) {
 }
 
 export function formatNotificationPermissionPill(enabled) {
-  if (enabled === true) return { text: '通知：已开启', permission: 'granted' };
-  if (enabled === false) return { text: '通知：未开启', permission: 'denied' };
-  return { text: '通知：待核实', permission: 'unknown' };
+  if (enabled === true) return { text: '通知', permission: 'granted' };
+  if (enabled === false) return { text: '通知', permission: 'denied' };
+  return { text: '通知', permission: 'unknown' };
 }
-
-export function formatRouteBadgeText(routeState) {
-  if (routeState === 'p2p') return '点对点直连';
-  if (routeState === 'relay') return '官方中转在线';
-  if (routeState === 'custom-domain') return '自有域名直连';
-  return '控制台离线';
-}
-
 
 const IMAGE_MIME_BY_EXT = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
 
@@ -157,6 +149,7 @@ export function mountHarmonyShellDom() {
   let discoveredWifiHost = { host: '', tcpPort: 0, consoleName: '' };
   let notificationEnabled = null;
   let notificationBusy = false;
+  let consoleOptionsSig = '';
 
   function renderNotificationPill() {
     if (typeof document === 'undefined') return;
@@ -165,6 +158,8 @@ export function mountHarmonyShellDom() {
     const view = formatNotificationPermissionPill(notificationEnabled);
     if (pill.textContent !== view.text) pill.textContent = view.text;
     if (pill.dataset.permission !== view.permission) pill.dataset.permission = view.permission;
+    const title = view.permission === 'granted' ? '通知已开启' : view.permission === 'denied' ? '通知未开启' : '通知待核实';
+    pill.setAttribute('aria-label', title);
     pill.disabled = notificationBusy;
   }
 
@@ -203,16 +198,18 @@ export function mountHarmonyShellDom() {
     if (hostSlot) hostSlot.hidden = !state.unlocked || shouldShowBind || !activeTab;
     syncOverlayExpansion();
 
-    const capsule = $('outer-console-capsule');
-    const capsuleLabel = $('outer-console-label');
-    if (capsule) capsule.hidden = tabs.length === 0;
-    if (capsuleLabel) capsuleLabel.textContent = activeTab ? activeTab.title : '未绑定控制台';
-
-    const routeBadge = $('active-route-badge');
-    if (routeBadge) {
-      routeBadge.hidden = !activeTab;
-      if (activeTab) routeBadge.textContent = formatRouteBadgeText(activeTab.routeState);
+    const consoleSelect = $('shell-console-select');
+    if (consoleSelect && document.activeElement !== consoleSelect) {
+      const optionsSig = JSON.stringify(tabs.map(tab => [tab.consoleId, tab.title]));
+      if (optionsSig !== consoleOptionsSig) {
+        const options = [newOption('', '控制台'), ...tabs.map(tab => newOption(tab.consoleId, tab.title)), newOption('+', '＋ 添加控制台')];
+        consoleSelect.replaceChildren(...options);
+        consoleOptionsSig = optionsSig;
+      }
+      consoleSelect.value = showBindOverlay ? '' : state.activeConsoleId || '';
     }
+    const tabbar = $('tabbar');
+    if (tabbar) tabbar.hidden = Boolean(state.unlocked && activeTab && !showBindOverlay && !state.shellOverlayExpanded);
 
     const offlineBanner = $('offline-banner');
     const offlineText = $('offline-banner-text');
@@ -224,35 +221,6 @@ export function mountHarmonyShellDom() {
           ? '手机网络不通：请检查 Wi-Fi 或移动数据，恢复后自动刷新'
           : `控制台没有回应：${activeTab.title || '当前控制台'} 已 15 秒无响应，可能休眠、断电或断网（其他在线控制台标签不受影响）`;
       }
-    }
-
-    const tabsList = $('tabs-list');
-    if (tabsList) {
-      // DOM 固化：按 consoleId 复用已有按钮，只更新变化属性，避免 800ms 状态同步打断按压/焦点
-      const existing = new Map(Array.from(tabsList.children).map(el => [el.dataset.consoleId, el]));
-      const keep = new Set();
-      for (const tab of tabs) {
-        keep.add(tab.consoleId);
-        let btn = existing.get(tab.consoleId);
-        if (!btn) {
-          btn = document.createElement('button');
-          btn.type = 'button';
-          btn.dataset.consoleId = tab.consoleId;
-          btn.setAttribute('role', 'tab');
-          btn.addEventListener('click', () => {
-            showBindOverlay = false;
-            ctrl.switchConsole(tab.consoleId);
-            renderShellState();
-          });
-        }
-        const cls = `ctab${tab.consoleId === state.activeConsoleId ? ' active' : ''}`;
-        if (btn.className !== cls) btn.className = cls;
-        const selected = String(tab.consoleId === state.activeConsoleId);
-        if (btn.getAttribute('aria-selected') !== selected) btn.setAttribute('aria-selected', selected);
-        if (btn.textContent !== tab.title) btn.textContent = tab.title;
-        tabsList.appendChild(btn);
-      }
-      for (const [id, el] of existing) { if (!keep.has(id)) el.remove(); }
     }
 
     const boundBox = $('bound-consoles-box');
@@ -305,22 +273,32 @@ export function mountHarmonyShellDom() {
     }
   });
 
-  $('btn-go-bind')?.addEventListener('click', () => {
-    showBindOverlay = !showBindOverlay;
+  function newOption(value, label) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    return option;
+  }
+
+  function showConsolePicker() {
+    showBindOverlay = true;
     renderShellState();
+  }
+
+  $('shell-console-select')?.addEventListener('change', event => {
+    const id = event.target.value;
+    if (id === '+') showConsolePicker();
+    else if (id && ctrl.getShellState()?.tabs?.some(tab => tab.consoleId === id)) {
+      showBindOverlay = false;
+      ctrl.switchConsole(id);
+      renderShellState();
+    }
   });
 
-  $('outer-console-capsule')?.addEventListener('click', () => {
-    const state = ctrl.getShellState();
-    const tabs = state?.tabs || [];
-    if (tabs.length <= 1) {
-      showBindOverlay = true;
-    } else {
-      const idx = tabs.findIndex(t => t.consoleId === state.activeConsoleId);
-      const next = tabs[(idx + 1) % tabs.length];
-      if (next) ctrl.switchConsole(next.consoleId);
-    }
-    renderShellState();
+  window.addEventListener('nomoto:topbar-action', event => {
+    if (event.detail === 'add-console') showConsolePicker();
+    if (event.detail === 'downloads') $('btn-downloads')?.click();
+    if (event.detail === 'settings') $('btn-device-prefs')?.click();
   });
 
   $('btn-notify-perm')?.addEventListener('click', async () => {
@@ -345,7 +323,7 @@ export function mountHarmonyShellDom() {
     renderShellState();
   });
 
-  $('btn-switch-tab')?.addEventListener('click', () => { $('outer-console-capsule')?.click(); });
+  $('btn-switch-tab')?.addEventListener('click', showConsolePicker);
 
   $('btn-wifi-discover')?.addEventListener('click', async () => {
     const bindStatus = $('bind-status');
