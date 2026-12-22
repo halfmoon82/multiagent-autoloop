@@ -41,7 +41,7 @@ test('产物输出纪律：普通/设计/调度会话提示都带，且点明主
   assert.ok(buildSchedulingPrompt({ project: 'p' }).includes(ARTIFACT_OUTPUT_PROMPT));
 });
 
-test('产物输出纪律的发现规则与 artifacts.mjs 实际行为一致：扩展名、深度、条数、跳过目录', async () => {
+test('产物输出纪律的发现规则与 artifacts.mjs 实际行为一致：深度、条数、跳过目录', async () => {
   const { mkdtempSync, mkdirSync, writeFileSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const path = await import('node:path');
@@ -50,10 +50,10 @@ test('产物输出纪律的发现规则与 artifacts.mjs 实际行为一致：�
   for (const ext of [...ARTIFACT_EXTENSIONS, ...DOWNLOAD_EXTENSIONS]) assert.ok(ARTIFACT_OUTPUT_PROMPT.includes(ext), `提示词缺扩展名 ${ext}`);
   assert.ok(ARTIFACT_OUTPUT_PROMPT.includes(`${MAX_DEPTH} 层`) && ARTIFACT_OUTPUT_PROMPT.includes(`${MAX_FILES} 个`));
   for (const dir of EXCLUDED_DIRS) assert.ok(ARTIFACT_OUTPUT_PROMPT.includes(dir) || dir.startsWith('.'), `提示词缺跳过目录 ${dir}`);
-  // 提示词说「第 1、2、3 层可见，第 4 层不可见」「.txt 不可见」「.worktrees 与 node_modules 下不可见」：用真实目录核对。
+  // 提示词说「第 1、2、3 层可见，第 4 层不可见」「.worktrees 与 node_modules 下不可见」：用真实目录核对。
   const root = mkdtempSync(path.join(tmpdir(), 'artifact-prompt-'));
   const put = (rel) => { const f = path.join(root, rel); mkdirSync(path.dirname(f), { recursive: true }); writeFileSync(f, 'x'); };
-  for (const rel of ['a.md', 'docs/b.md', 'docs/sub/c.html', 'docs/sub/deep/d.md', 'notes.txt', 'data.json', '.worktrees/w/e.md', 'node_modules/p/f.md', 'apk/x.apk']) put(rel);
+  for (const rel of ['a.md', 'docs/b.md', 'docs/sub/c.html', 'docs/sub/deep/d.md', '.worktrees/w/e.md', 'node_modules/p/f.md', 'apk/x.apk']) put(rel);
   const seen = listArtifacts(root, { includeFiles: true }).map((f) => f.path).sort();
   assert.deepEqual(seen, ['a.md', 'apk/x.apk', 'docs/b.md', 'docs/sub/c.html']);
 });

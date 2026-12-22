@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SWEEP_STATE_FILE, createPrReviewSweeper, recordRegisteredPr, registerPrForReview } from '../src/pr-review-sweep.mjs';
@@ -10,7 +10,7 @@ const AT = Date.parse('2026-12-22T00:00:00Z');
 const HEAD = 'a'.repeat(40);
 
 function fixture(t) {
-  const base = mkdtempSync(path.join(tmpdir(), 'pr-project-root-'));
+  const base = realpathSync(mkdtempSync(path.join(tmpdir(), 'pr-project-root-')));
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const project = path.join(base, 'repo');
   const worktree = path.join(project, '.worktrees', 'fix-review');
