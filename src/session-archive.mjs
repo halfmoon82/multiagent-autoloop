@@ -37,7 +37,8 @@ function normalizeRecord(input) {
   const id = String(input.id || '');
   if (!ID_PATTERN.test(id)) throw new ArchiveError(`存档 id 非法：${id || '空'}`);
   const messages = Array.isArray(input.messages) ? input.messages.map(message => ({
-    role: message.role === 'user' ? 'user' : 'agent',
+    role: message.switchDivider === true ? 'system' : message.role === 'user' ? 'user' : 'agent',
+    ...(message.switchDivider === true ? { switchDivider: true } : {}),
     text: text(message.text, MAX_MESSAGE_BYTES),
     at: iso(message.at) || new Date(0).toISOString(),
   })) : [];
