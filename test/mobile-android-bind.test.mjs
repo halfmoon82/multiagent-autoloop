@@ -86,15 +86,18 @@ test('Android 页面官方码粘贴和扫码均调用原生通道，旧码不会
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   const scanner = await context.newPage();
   await scanner.goto(`${origin}/mobile/`);
+  // atomic-ok: scanner is a Playwright Page, not a locator.
   await scanner.evaluate(value => { window.__scannedCode = value; }, code);
   await scanner.locator('#bind-tab-remote').click();
   await scanner.locator('#scan-bind').click();
   await scanner.waitForFunction(() => window.__bindCalls.length === 1);
+  // atomic-ok: scanner is a Playwright Page, not a locator.
   assert.equal(await scanner.evaluate(() => window.__bindCalls[0].bindCode), code);
   const wifi = await context.newPage();
   await wifi.goto(`${origin}/mobile/`);
   await wifi.locator('#wifi-pair-code').fill('123456');
   await wifi.locator('#wifi-pair-submit').click();
   await wifi.waitForFunction(() => window.__wifiPair);
+  // atomic-ok: wifi is a Playwright Page, not a locator.
   assert.equal(await wifi.evaluate(() => window.__wifiPair.pairCode), '123456');
 });
