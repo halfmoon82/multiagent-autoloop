@@ -19,6 +19,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 import { ArchiveError, ARCHIVE_SUMMARY, isArchiveId, SessionArchive, toArchiveSummary } from './session-archive.mjs';
+import { isQuotaNotice, parseSwitchPlatformCommand, platformLabelFor, resolveCommandTarget, buildSwitchPrompt } from './session-platform-switch.mjs';
 import { readArtifact, resolveDownload, resolveSessionArtifacts, snapshotArtifacts, diffArtifactSnapshots, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
@@ -429,6 +430,9 @@ function toPublicSession(record) {
     writableDir: record.writableDir,
     continuedFrom: record.continuedFrom || null,
     planApproved: record.planApproved === true,
+    quotaNotice: record.quotaNotice === true,
+    quotaNoticeAt: record.quotaNotice === true ? (record.messages?.at(-1)?.at || null) : null,
+    switching: Boolean(record.switchingPromise),
     prompt: record.prompt,
     stopReason: record.stopReason,
     ...(record.billingUsage ? { billingUsage: structuredClone(record.billingUsage) } : {}),
@@ -618,8 +622,9 @@ export class SchedulingSessionManager {
     // Hub 会话没有 ACP 分片通道：运行中从本机 worker stdout 回显部分输出到 liveText（1s 节流），
     // 让 App/网页的流式气泡对 Hub 会话同样生效（2026-11-25 真机反馈：Hub 会话整条等对账无增量）。
     this.#streamActiveHubSessions(selected);
+    const switchSettings = this.#switchSettings();
     return selected.map(record => {
-      const view = toPublicSession(record);
+      const view = this.#decorateSwitchView(toPublicSession(record), record, switchSettings);
       // A bridged worker stays pollable, but its user-facing authorization belongs only to its Hub parent.
       if (record.workerParent && sessions.some(parent => parent.id === record.workerParent && parent.hub && sameProject(parent.project, record.project))) view.pendingPermissions = [];
       if (record.hub) {
@@ -840,6 +845,92 @@ export class SchedulingSessionManager {
     if (failures.length) throw new HubSchedulingError(`部分调度会话状态待复核：${failures.join('；')}`);
   }
 
+  // 会话内中途切换平台：先把目标平台新会话起好，再自动关闭并归档旧会话；任何启动失败都不动旧会话。
+  async switchPlatform(id, { platform = null } = {}) {
+    const record = this.sessions.get(String(id || ''));
+    if (!record) throw new SchedulingSessionError('会话不存在或已关闭', { status: 404 });
+    if (record.switchingPromise) return record.switchingPromise;
+    const task = this.#switchPlatformInner(record, platform).finally(() => { record.switchingPromise = null; });
+    record.switchingPromise = task;
+    return task;
+  }
+
+  #switchSettings() {
+    if (!this.runtimeRoot) return null;
+    const file = path.join(this.runtimeRoot, 'platform-models.json');
+    try {
+      const mtime = statSync(file).mtimeMs;
+      if (this._switchSettingsCache?.mtime === mtime) return this._switchSettingsCache.value;
+      const value = JSON.parse(readFileSync(file, 'utf8'));
+      this._switchSettingsCache = { mtime, value };
+      return value;
+    } catch { return null; }
+  }
+
+  #fallbackPlatformInfo(kind, settings = this.#switchSettings()) {
+    const id = String(settings?.sessions?.[kind]?.fallback || '').trim();
+    return id ? { id, label: platformLabelFor(id) } : null;
+  }
+
+  #decorateSwitchView(view, record, settings = this.#switchSettings()) {
+    const kind = record.kind || 'scheduling';
+    if (record.hub || record.workerSession || !['normal', 'design'].includes(kind)) return view;
+    const fallback = this.#fallbackPlatformInfo(kind, settings);
+    return { ...view, fallbackPlatform: fallback?.id || null, fallbackPlatformLabel: fallback?.label || null };
+  }
+
+  async #switchPlatformInner(record, platform) {
+    const kind = record.kind || 'scheduling';
+    if (record.hub || record.workerSession || !['normal', 'design'].includes(kind)) {
+      throw new SchedulingSessionError('只有普通会话或设计会话支持中途切换平台（调度会话由中台规则分派）', { status: 400 });
+    }
+    if (record.closed || ['closing', 'closed'].includes(record.status)) {
+      throw new SchedulingSessionError('会话已关闭，请在已归档列表继续', { status: 409 });
+    }
+    const fallback = this.#fallbackPlatformInfo(kind);
+    const targetId = String(platform || '').trim() || fallback?.id || '';
+    if (!targetId) throw new SchedulingSessionError('未配置备用平台，请先选择要切换的平台', { status: 400 });
+    if (targetId === record.platform) throw new SchedulingSessionError('当前已经在使用该平台，无需切换', { status: 400 });
+    if (record.status === 'running' || record.status === 'initializing') {
+      throw new SchedulingSessionError('当前正在生成回复，请等本轮结束或先停止本轮后再切换平台', { status: 409 });
+    }
+    this.#assertNotRestarting();
+
+    const oldLabel = record.platformLabel || platformLabelFor(record.platform) || '原平台';
+    const newLabelGuess = platformLabelFor(targetId);
+    const rawPrompt = String(record.prompt || '');
+    const briefMark = '【本次附加说明】';
+    const taskBrief = rawPrompt.includes(briefMark) ? rawPrompt.split(briefMark).at(-1).trim() : rawPrompt;
+    const priorMessages = (Array.isArray(record.messages) ? record.messages : []).map(message => ({ ...message }));
+    const turnsForPrompt = priorMessages.filter(message => !(message.role === 'user' && message.text === record.prompt));
+    const switchPrompt = buildSwitchPrompt({ oldLabel, newLabel: newLabelGuess, taskBrief, turns: turnsForPrompt, quotaBlocked: record.quotaNotice === true });
+
+    let nextView;
+    try {
+      nextView = await this.start({
+        kind, prompt: switchPrompt, project: record.project, continuedFrom: record.id,
+        planApproved: record.planApproved === true, platform: targetId, switchReplaceId: record.id,
+      });
+    } catch (error) {
+      throw new SchedulingSessionError(`未创建新会话、原会话未关闭：${safeMessage(error)}`, { status: error.status || 502, conflict: error.conflict || null });
+    }
+
+    const nextRecord = this.sessions.get(nextView.id);
+    const newLabel = nextRecord?.platformLabel || platformLabelFor(nextView.platform || targetId) || newLabelGuess;
+    const divider = { role: 'system', switchDivider: true, text: `已从 ${oldLabel} 切换到 ${newLabel}（原会话已自动归档）`, at: this.now().toISOString() };
+    if (nextRecord) {
+      const ownInitial = nextRecord.messages.filter(message => message.role === 'user' && message.text === nextRecord.prompt);
+      const ownRest = nextRecord.messages.filter(message => !ownInitial.includes(message));
+      nextRecord.messages = [...priorMessages, divider, ...ownRest];
+      nextRecord.quotaNotice = false;
+      nextRecord.updatedAt = this.now().toISOString();
+      this.#persist(nextRecord);
+    }
+    try { await this.close(record.id); }
+    catch (closeError) { console.error(`[session-switch] 新会话已启动，原会话关闭清理异常：${safeMessage(closeError)}`); }
+    return this.list({ id: nextView.id })[0] || this.#decorateSwitchView(toPublicSession(nextRecord || nextView), nextRecord || {});
+  }
+
   // 用存档转录新建会话续跑（ACP 无法跨进程重连，只能新建）。
   // kind 可选：缺省沿用原类型；换类型时按新类型注入提示词与权限矩阵（设计会话的放行状态不跨类型继承）。
   async continueSession(id, { kind = null } = {}) {
@@ -903,7 +994,7 @@ export class SchedulingSessionManager {
     if (isRestartActive(this.runtimeRoot)) throw new SchedulingSessionError('控制台或 Hub 正在安全重启，暂不接受新任务，请稍后再试', { status: 503 });
   }
 
-  async start({ kind = 'scheduling', prompt, project, attachments = [], continuedFrom = null, planApproved = false, platform = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null } = {}) {
+  async start({ kind = 'scheduling', prompt, project, attachments = [], continuedFrom = null, planApproved = false, platform = null, switchReplaceId = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null } = {}) {
     workerSignal?.throwIfAborted();
     this.#assertNotRestarting();
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
@@ -953,6 +1044,7 @@ export class SchedulingSessionManager {
     const checkSlot = () => {
       const activeItems = [...this.sessions.values(), ...this.startingAcpSessions.values()];
       const duplicate = activeItems.find(session => {
+        if (session.id === switchReplaceId) return false;
         if (session.hub && this.archive?.root && isHubSessionClosedOnDisk(this.archive.root, session.id)) {
           session.status = 'closed';
           session.closed = true;
@@ -968,7 +1060,7 @@ export class SchedulingSessionManager {
       if (duplicate) throw new SchedulingSessionError(`项目 ${projectId} 已有进行中的${SESSION_KIND_LABELS[sessionKind]}（${duplicate.id.slice(0, 8)}），请先关闭再开启`, { status: 409, conflict: { sessionId: duplicate.id, kind: sessionKind, project: projectId } });
       // Hub already limits workers through worker.capacity. A bridge child is the
       // execution of its parent, not an additional user-created conversation.
-      if (!workerLaunch && activeItems.filter(session => !session.workerSession).length >= this.maxSessions) throw new SchedulingSessionError(`最多同时开启 ${this.maxSessions} 个会话`);
+      if (!workerLaunch && activeItems.filter(session => !session.workerSession && session.id !== switchReplaceId).length >= this.maxSessions) throw new SchedulingSessionError(`最多同时开启 ${this.maxSessions} 个会话`);
     };
     checkSlot();
     // 新建会话随首轮带附件：冲突/上限校验通过后才落盘（目录用独立 id，会话 id 此时尚未生成），清单附在用户原话后。
@@ -1778,6 +1870,13 @@ export class SchedulingSessionManager {
     if (record.status === 'error') throw new SchedulingSessionError('会话处于异常状态，请关闭后重新开启', { status: 409 });
     this.#assertNotRestarting();
     const raw = String(text ?? '').trim();
+    if (!interrupt && !(attachments && attachments.length) && !record.hub && !record.workerSession && ['normal', 'design'].includes(record.kind || 'scheduling')) {
+      const switchToken = parseSwitchPlatformCommand(raw);
+      if (switchToken) {
+        const targetId = resolveCommandTarget(switchToken, { fallbackId: this.#fallbackPlatformInfo(record.kind)?.id || null });
+        return this.switchPlatform(id, { platform: targetId });
+      }
+    }
     const candidatePassphrase = passphraseInput === undefined ? raw : String(passphraseInput ?? '').trim();
     // A lost HTTP response can make the sweeper resend an already accepted terminal report.
     if (record.kind === 'design' && /(?:^|\n)opt-chain:opt-[a-f0-9]{24}(?:\n|$)/.test(raw)
@@ -3130,6 +3229,7 @@ ${manifest}`;
   }
 
   #pushMessage(record, role, text) {
+    if (role === 'user') record.quotaNotice = false;
     if (role === 'user' && !isCloseoutNudge(text) && record.closeoutAsk?.status === 'pending') record.closeoutAsk = null;
     record.messages.push({ role, text, at: this.now().toISOString() });
     record.updatedAt = this.now().toISOString();
@@ -3191,6 +3291,7 @@ ${manifest}`;
     record.closeoutRound = false;
     if (report) text = ensureCloseoutMission(text);
     this.#pushMessage(record, report ? 'closeout' : 'agent', text);
+    record.quotaNotice = !report && isQuotaNotice(text);
     // design:closeout-ask-close-card 主线有完成陈述且收口事项完成时才可发关闭卡。
     // 卡待选时不重发、不催（一直不点则一直在）；选保留后，只有下一次收口汇报再次全部完成才会再问。
     if (report) {

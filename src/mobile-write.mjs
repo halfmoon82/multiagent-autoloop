@@ -116,6 +116,7 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'session-platforms', method: 'GET', pattern: /^\/api\/mobile\/session-platforms$/ },
   { key: 'session-create', method: 'POST', pattern: /^\/api\/mobile\/sessions$/ },
   { key: 'session-close', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/close$/ },
+  { key: 'session-switch-platform', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/switch-platform$/ },
   { key: 'session-approve-plan', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/approve-plan$/ },
   { key: 'session-upgrade', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/upgrade$/ },
   { key: 'session-permission', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/permissions\/([^/]+)$/ },
@@ -682,6 +683,22 @@ async function sessionCreateRoute(res, body, ctx, req) {
   } catch (error) { auditFailure(ctx, req, 'session.create', fields); throw error; }
   audit(ctx, req, 'session.create', fields);
   jsonResponse(res, 201, { ...result, sourceDeviceId: ctx.device.id });
+}
+
+
+// 会话内中途切换平台：与网页 /api/scheduling-sessions/:id/switch-platform 同一 sessions.switchPlatform。
+async function sessionSwitchPlatformRoute(res, url, route, ctx, body, req) {
+  const sessions = ctx.config.schedulingSessions;
+  if (!sessions || typeof sessions.switchPlatform !== 'function') fail(503, '会话通道不可用');
+  const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
+  if (!id) fail(404);
+  const platform = body.platform == null || body.platform === '' ? null : String(body.platform);
+  const fields = { sessionId: id, sourceDeviceId: ctx.device.id };
+  let result;
+  try { result = await sessions.switchPlatform(id, { platform }); }
+  catch (error) { auditFailure(ctx, req, 'session.switchPlatform', fields); throw error; }
+  audit(ctx, req, 'session.switchPlatform', fields);
+  jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
 }
 
 // 关闭会话：与网页 /api/scheduling-sessions/:id/close 同一 sessions.close。
@@ -1316,6 +1333,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'admin-platform-models-probe') return await adminPlatformModelsProbeRoute(res, ctx, req);
     if (route.key === 'session-platforms') return jsonResponse(res, 200, { platforms: await sessionPlatformsAsync(ctx.config) });
     if (route.key === 'session-create') return await sessionCreateRoute(res, body, ctx, req);
+    if (route.key === 'session-switch-platform') return await sessionSwitchPlatformRoute(res, url, route, ctx, body, req);
     if (route.key === 'session-close') return await sessionCloseRoute(res, url, route, ctx, req);
     if (route.key === 'session-approve-plan') return await sessionApprovePlanRoute(res, url, route, ctx, req);
     if (route.key === 'session-permission') return await sessionPermissionRoute(res, url, route, ctx, req, body);
