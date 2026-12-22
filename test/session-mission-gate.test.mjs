@@ -188,6 +188,9 @@ test('evaluateTurnGate：设计会话、关闭/异常、未决权限与决策卡
     '【隐藏区互动】\n接下来需要我怎么做？',
     '建议方案：\n```json\n{"decisions":[{"id":"d1","question":"选哪个"}]}\n```\n要不要继续？',
     '这一步需要密钥才能推进，是否继续下一步？',
+    '接下来要删除线上旧数据，要不要继续推进？',
+    '对外发消息并公开发布新版本前需要拍板，是否继续下一步？',
+    '涉及用户隐私与付费财务取舍，需要主人决定，要我继续吗？',
   ];
   for (const reply of hardStops) {
     assert.equal(evaluateTurnGate(baseGateInput({ reply })).action, 'skip', `硬卡点不应续推：${reply}`);
