@@ -729,7 +729,7 @@ export function mount(ctx) {
   composerSend.appendChild(sendQueueLabel);
   // 运行中的发送口径说明只留给读屏，不再占一行可见文字（设计稿 ② B 只有状态小字一行）。
   const sendMode = node('span', { className: 'sessions-send-mode sessions-sr-only', attrs: { hidden: '' } });
-  const attachmentInput = node('input', { className: 'sessions-attachment-input', attrs: { type: 'file', hidden: '', multiple: '', accept: 'image/*,text/*,.md,.json,.mjs,.js,.ts,.css,.html,.csv,.yaml,.yml,.xml,.log,.pdf' } });
+  const attachmentInput = node('input', { className: 'sessions-attachment-input', attrs: { type: 'file', hidden: '', multiple: '', accept: '*/*' } });
   const attachBtn = node('button', { type: 'button', className: 'sessions-attach-btn', attrs: { 'aria-label': '添加附件', title: '可一次多选，单个文件不超过 5MB' } }, [
     node('span', { attrs: { 'data-icon': 'plus', 'aria-hidden': 'true' } }),
     node('span', { className: 'sessions-attach-label', text: '添加附件' }),
@@ -806,7 +806,7 @@ export function mount(ctx) {
   const newRecommend = node('p', { className: 'hint sessions-recommend' });
   // design:newsession-attach 新建会话附件：按钮 + 芯片列表，复用 composer 同款样式与多选口径。
   // 独立 class（sessions-new-*）：与详情 composer 的同名控件区分，浏览器测试与样式互不干扰。
-  const newAttachmentInput = node('input', { className: 'sessions-new-attachment-input', attrs: { type: 'file', hidden: '', multiple: '', accept: 'image/*,text/*,.md,.json,.mjs,.js,.ts,.css,.html,.csv,.yaml,.yml,.xml,.log,.pdf' } });
+  const newAttachmentInput = node('input', { className: 'sessions-new-attachment-input', attrs: { type: 'file', hidden: '', multiple: '', accept: '*/*' } });
   const newAttachBtn = node('button', { type: 'button', className: 'sessions-new-attach-btn', attrs: { 'aria-label': '添加附件', title: '可一次多选，单个文件不超过 5MB' } }, [
     node('span', { 'aria-hidden': 'true', text: '＋' }),
     node('span', { className: 'sessions-attach-label', text: '添加附件' }),

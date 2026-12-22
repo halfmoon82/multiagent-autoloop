@@ -324,8 +324,8 @@ function pendingMessageBubble(sessionId, item) {
   }
   return bubble;
 }
-// 附件 accept 列表与 App composer（mobile/app/www/pages/sessions.mjs）逐字一致；数量/大小服务端为唯一权威，客户端仅预检。
-export const SESSION_ATTACHMENT_ACCEPT = 'image/*,text/*,.md,.json,.mjs,.js,.ts,.css,.html,.csv,.yaml,.yml,.xml,.log,.pdf';
+// 附件 accept 列表与 App composer（mobile/app/www/pages/sessions.mjs）逐字一致；放开全部文件类型，数量/大小服务端为唯一权威，客户端仅预检。
+export const SESSION_ATTACHMENT_ACCEPT = '*/*';
 // 待发附件芯片：渲染路径（renderSessionCard）与命令式刷新（app.mjs，卡片被钉住时）共用同一状态源。
 export function renderSessionAttachmentChips(sessionId, items = []) {
   return items.map((item, index) => {
