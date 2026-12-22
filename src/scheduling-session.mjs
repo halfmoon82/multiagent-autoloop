@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 import { ArchiveError, ARCHIVE_SUMMARY, isArchiveId, SessionArchive, toArchiveSummary } from './session-archive.mjs';
 import { isQuotaNotice, parseSwitchPlatformCommand, platformLabelFor, resolveCommandTarget, buildSwitchPrompt } from './session-platform-switch.mjs';
-import { readArtifact, resolveDownload, resolveSessionArtifacts, snapshotArtifacts, diffArtifactSnapshots, validateArtifactPath, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
+import { compareArtifacts, listExplicitSessionArtifacts, readArtifact, resolveDownload, resolveSessionArtifacts, snapshotArtifacts, diffArtifactSnapshots, validateArtifactPath, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { PONYTAIL_DEV_PROMPT, PONYTAIL_DESIGN_PROMPT } from './ponytail-guide.mjs';
@@ -53,6 +53,16 @@ import { loadEnabledAcpMcpServers } from './session-plugins.mjs';
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 // 单会话产物清单上限：长期会话只保留最近改动，避免清单无限增长。
 const MAX_TRACKED_ARTIFACTS = 100;
+function isSafeArchivedArtifactPath(relPath, maxDepth = MAX_DEPTH) {
+  const raw = String(relPath ?? '');
+  if (!raw || raw.includes('\0') || path.isAbsolute(raw) || /^[A-Za-z]:/.test(raw) || raw.startsWith('/') || raw.startsWith('\\')) return false;
+  const normalized = raw.replace(/\\/g, '/');
+  const segments = normalized.split('/');
+  if (!segments.length || segments.length > maxDepth) return false;
+  if (segments.some(seg => !seg || seg === '.' || seg === '..' || seg.startsWith('.') || EXCLUDED_DIRS.has(seg))) return false;
+  if (segments.slice(0, -1).some(seg => path.extname(seg).toLowerCase() === '.app')) return false;
+  return true;
+}
 const REPOSITORY_ROOT = path.resolve(MODULE_DIR, '..');
 export const DEFAULT_ADAPTER_PATH = path.join(REPOSITORY_ROOT, 'node_modules', '@agentclientprotocol', 'codex-acp', 'dist', 'index.js');
 export const DEFAULT_CLAUDE_ADAPTER_PATH = path.join(REPOSITORY_ROOT, 'node_modules', '@agentclientprotocol', 'claude-agent-acp', 'dist', 'index.js');
@@ -791,6 +801,7 @@ export class SchedulingSessionManager {
         stopReason: item.endStatus === 'interrupted' ? 'interrupted' : null,
         error: null,
         messages: Array.isArray(item.messages) ? item.messages.map(message => ({ ...message })) : [],
+        ...(Array.isArray(item.artifacts) && item.artifacts.length ? { artifacts: item.artifacts.map(entry => ({ ...entry })) } : {}),
         liveText: '',
         createdAt: item.createdAt || nowIso,
         updatedAt: nowIso,
@@ -1622,7 +1633,7 @@ export class SchedulingSessionManager {
     const text = await this.#hubTurnText({ id, project: projectId, messages: [], guide: effectiveGuide }, turn, rawText);
     record.prompt = text;
     startup.record = record;
-    this.#beginArtifactTurn(record);
+    this.#beginArtifactTurn(record, turn);
     let result;
     try {
       result = await this.hubScheduling.postTurn({ sessionId: id, turn, project: projectId, text });
@@ -1745,7 +1756,7 @@ export class SchedulingSessionManager {
       let result;
       try {
         this.#checkWorkspace(record);
-        this.#beginArtifactTurn(record);
+        this.#beginArtifactTurn(record, turn);
         result = await this.hubScheduling.postTurn({ sessionId: record.hub.sessionId, turn, project: record.project, text: messageText });
       } catch (error) {
         throw new SchedulingSessionError(`发送失败：${safeMessage(error)}（内容已保留，请重试）`, { status: error.status || 502 });
@@ -1817,7 +1828,7 @@ export class SchedulingSessionManager {
     let result;
     try {
       this.#checkWorkspace(record);
-      this.#beginArtifactTurn(record);
+      this.#beginArtifactTurn(record, turn);
       result = await this.hubScheduling.postTurn({ sessionId: record.hub.sessionId, turn, project: record.project, text: messageText });
     } catch (error) {
       // 输入保留：不记入转录、不推进轮次，让调用方/界面保留草稿可重试。
@@ -2250,6 +2261,7 @@ ${manifest}`;
     let archived;
     try { archived = await this.archive.read(sid); }
     catch { throw new SchedulingSessionError('调度会话不存在', { status: 404 }); }
+    const savedArtifacts = Array.isArray(archived.artifacts) ? archived.artifacts : [];
     let cwd = null;
     if (this.archive.root) {
       try {
@@ -2264,12 +2276,49 @@ ${manifest}`;
         if (statSync(archived.project).isDirectory()) cwd = realpathSync(archived.project);
       } catch { cwd = null; }
     }
-    if (!cwd) throw new SchedulingSessionError('产物目录不可读：已归档会话工作目录不可用', { status: 404 });
-    return { id: archived.id, cwd, createdAt: archived.createdAt, startedAt: archived.createdAt, artifacts: [] };
+    if (!cwd) {
+      const hasSaved = savedArtifacts.length > 0
+        || listExplicitSessionArtifacts({ root: this.runtimeRoot, sessionId: archived.id, cwd: null, maxFiles: 1 }).length > 0;
+      if (!hasSaved) throw new SchedulingSessionError('产物目录不可读：已归档会话工作目录不可用', { status: 404 });
+      return { id: archived.id, cwd: null, createdAt: archived.createdAt, startedAt: archived.createdAt, artifacts: savedArtifacts, archived: true };
+    }
+    return { id: archived.id, cwd, createdAt: archived.createdAt, startedAt: archived.createdAt, artifacts: savedArtifacts, archived: true };
   }
 
   async listSessionArtifacts(id) {
     const record = await this.#resolveArtifactSession(id);
+    if (record.archived === true) {
+      const cwdReady = Boolean(record.cwd) && (() => {
+        try { return statSync(record.cwd).isDirectory(); } catch { return false; }
+      })();
+      const existing = cwdReady
+        ? resolveSessionArtifacts({ session: this.#artifactView(record), root: this.runtimeRoot, maxFiles: Number.POSITIVE_INFINITY })
+        : [];
+      const existingPaths = new Set(existing.map(item => item.path));
+      const fallbackExplicit = listExplicitSessionArtifacts({ root: this.runtimeRoot, sessionId: record.id, cwd: null, maxFiles: Number.POSITIVE_INFINITY });
+      const candidates = new Map();
+      for (const entry of Array.isArray(record.artifacts) ? record.artifacts : []) {
+        const key = String(entry?.path || '').replace(/\\/g, '/');
+        if (key && !existingPaths.has(key) && isSafeArchivedArtifactPath(key)) candidates.set(key, entry);
+      }
+      for (const entry of fallbackExplicit) {
+        const key = String(entry?.path || '').replace(/\\/g, '/');
+        if (key && !existingPaths.has(key) && isSafeArchivedArtifactPath(key)) {
+          candidates.set(key, { ...candidates.get(key), ...entry, explicit: true });
+        }
+      }
+      const missing = [...candidates.entries()].map(([key, entry]) => ({
+        ...entry,
+        path: key,
+        name: entry.name || path.basename(key),
+        size: Number.isFinite(Number(entry.size)) && Number(entry.size) >= 0 ? Math.trunc(Number(entry.size)) : 0,
+        at: typeof entry.at === 'string' && !Number.isNaN(Date.parse(entry.at)) ? entry.at : (record.createdAt || new Date(0).toISOString()),
+        ...(Number.isInteger(entry.turn) && entry.turn > 0 ? { turn: entry.turn } : {}),
+        overDownloadLimit: Boolean(entry.overDownloadLimit) || Number(entry.size) > MAX_DOWNLOAD_BYTES,
+        missing: true,
+      }));
+      return [...existing, ...missing].sort(compareArtifacts).slice(0, MAX_FILES);
+    }
     try {
       if (!record.cwd || !statSync(record.cwd).isDirectory()) throw new Error('工作目录不存在');
       // 归属口径（主人 2026-12-09 定 + #864 显式登记通道）：合并本会话轮次快照差与按 sessionId 显式登记的产物。
@@ -2326,6 +2375,7 @@ ${manifest}`;
           taskTitleLocked: record.taskTitleLocked,
           continuedFrom: record.continuedFrom,
           messages: record.messages,
+          artifacts: Array.isArray(record.artifacts) ? record.artifacts : [],
           createdAt: record.createdAt,
           updatedAt: record.updatedAt,
           closedAt: ['closing', 'closed'].includes(record.status) ? record.updatedAt : null,
@@ -2341,13 +2391,17 @@ ${manifest}`;
   }
 
   // 重叠轮次的快照只能证明文件变动，已完成的编辑回报才能证明归属。
-  #beginArtifactTurn(record) {
+  #beginArtifactTurn(record, turnNumber = null) {
     if (!record?.cwd) return;
     if (record.artifactTurn) this.#finishArtifactTurn(record);
     let before;
     try { before = snapshotArtifacts(record.cwd); }
     catch { return; }
-    const turn = { before, edits: new Map(), overlapped: false };
+    const nextTurn = Number.isInteger(turnNumber) && turnNumber > 0
+      ? turnNumber
+      : ((Number.isInteger(record.turnCount) && record.turnCount > 0 ? record.turnCount : 0) + 1);
+    record.turnCount = nextTurn;
+    const turn = { before, edits: new Map(), overlapped: false, turn: nextTurn };
     const pendingHub = this.startingHubSessions.get(record.cwd)?.record;
     for (const other of [...this.sessions.values(), pendingHub]) {
       if (other?.cwd !== record.cwd || !other.artifactTurn || (other.workerParent || other.id) === (record.workerParent || record.id)) continue;
@@ -2388,9 +2442,11 @@ ${manifest}`;
       if (this.#claimedByOther(record, change)) continue;
       tracked.set(change.path, {
         path: change.path,
+        name: path.basename(change.path),
         size: change.size,
         mtimeMs: change.mtimeMs,
         at: change.at,
+        turn: Number.isInteger(turn.turn) && turn.turn > 0 ? turn.turn : null,
         kind: change.kind,
         overDownloadLimit: Boolean(change.overDownloadLimit),
       });
@@ -2409,9 +2465,37 @@ ${manifest}`;
     return false;
   }
 
+  #snapshotArtifactsForClose(record) {
+    if (!record) return;
+    if (record.artifactTurn) this.#finishArtifactTurn(record);
+    if (!record.cwd) {
+      if (!Array.isArray(record.artifacts)) record.artifacts = [];
+      return;
+    }
+    try {
+      if (!statSync(record.cwd).isDirectory()) {
+        if (!Array.isArray(record.artifacts)) record.artifacts = [];
+        return;
+      }
+      const discovered = resolveSessionArtifacts({
+        session: this.#artifactView(record),
+        root: this.runtimeRoot,
+        maxFiles: MAX_TRACKED_ARTIFACTS,
+      });
+      record.artifacts = discovered.map(entry => ({
+        ...entry,
+        name: entry.name || path.basename(entry.path),
+        turn: Number.isInteger(entry.turn) && entry.turn > 0 ? entry.turn : null,
+      }));
+    } catch {
+      if (!Array.isArray(record.artifacts)) record.artifacts = [];
+    }
+  }
+
   // 下载：返回已校验的真实路径与元信息；调用方（server）流式输出，不整文件读入内存。
   async resolveSessionDownload(id, relPath) {
     const record = await this.#resolveArtifactSession(id);
+    if (!record.cwd) throw new SchedulingSessionError('原文件已不在工作区', { status: 404 });
     try {
       return resolveDownload(record.cwd, relPath, { session: this.#artifactView(record), root: this.runtimeRoot });
     } catch (error) {
@@ -2421,6 +2505,7 @@ ${manifest}`;
 
   async readSessionArtifact(id, relPath) {
     const record = await this.#resolveArtifactSession(id);
+    if (!record.cwd) throw new SchedulingSessionError('原文件已不在工作区', { status: 404 });
     try {
       return readArtifact(record.cwd, relPath, { session: this.#artifactView(record), root: this.runtimeRoot });
     } catch (error) {
@@ -2576,11 +2661,12 @@ ${manifest}`;
       // #102：先把终态写进既有旁车——写失败抛可诊断错误且内存完全不变（与磁盘一致），
       // 绝不出现「内存已关、磁盘仍活跃」导致重启复活。写成功后再落写穿存档并移出活跃表。
       this.#persistHubState({ ...record, status: 'closed' }, { throwOnError: true });
+      this.#snapshotArtifactsForClose(record);
       this.#invalidateWorkerPermissions(record);
       record.status = 'closed';
       record.updatedAt = this.now().toISOString();
       this.#lockTaskTitle(record);
-      this.#persist(record);
+      await this.#persist(record);
       this.sessions.delete(record.id);
       return toPublicSession(record);
     }
@@ -2605,8 +2691,9 @@ ${manifest}`;
       }
     } finally {
       if (record.workerSession) record.status = 'closed';
+      this.#snapshotArtifactsForClose(record);
       record.updatedAt = this.now().toISOString();
-      this.#persist(record);
+      await this.#persist(record);
       await this.#destroyRecord(record);
     }
     const cleanupWarning = cleanupWarnings.length ? `ACP cleanup required process termination: ${cleanupWarnings.join('; ')}` : null;
@@ -3375,7 +3462,7 @@ ${manifest}`;
   #persist(record) {
     if ((this.backgroundWorker || record.readOnlyWorker) && record.workerSession) return;
     if (!this.archive) return;
-    this.archive.save({
+    const saved = this.archive.save({
       id: record.id,
       kind: record.kind || 'scheduling',
       planApproved: record.planApproved === true,
@@ -3387,6 +3474,7 @@ ${manifest}`;
       taskTitleLocked: record.taskTitleLocked,
       continuedFrom: record.continuedFrom,
       messages: record.messages,
+      artifacts: Array.isArray(record.artifacts) ? record.artifacts : [],
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
       closedAt: ['closing', 'closed'].includes(record.status) ? record.updatedAt : null,
@@ -3395,6 +3483,7 @@ ${manifest}`;
       if (!this.archiveWarned) { this.archiveWarned = true; console.error('[scheduling-session] 会话存档写入失败，已降级为内存会话'); }
     });
     if (record.hub) this.#persistHubState(record);
+    return saved;
   }
 
   // #92 Hub 恢复凭据旁车：通用存档 normalizeRecord 只保留固定字段，数字 event id / turn
@@ -3559,7 +3648,7 @@ ${manifest}`;
         try {
           const messageText = await this.#hubTurnText(turnRecord, turn, next.text, { hubState });
           this.#checkWorkspace(record);
-          this.#beginArtifactTurn(record);
+          this.#beginArtifactTurn(record, turn);
           result = await this.hubScheduling.postTurn({ sessionId: hub.sessionId, turn, project: record.project, text: messageText });
         } catch (error) {
           record.status = 'unknown';
