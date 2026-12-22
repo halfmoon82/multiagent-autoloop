@@ -21,7 +21,7 @@ html[data-shell="harmony"] .harmony-ws-btn.primary{background:var(--accent);bord
 html[data-shell="harmony"] .harmony-ws-btn:disabled{opacity:.5;cursor:not-allowed}
 
 /* 鸿蒙会话产物区：文件名完整换行不截断 + 下拉刷新提示条 */
-html[data-shell="harmony"] #session-workspace-body .artifact-panel{background:#fff;border:1px solid var(--line);border-radius:10px;padding:10px 12px;gap:6px;overflow-y:auto}
+html[data-shell="harmony"] #session-workspace-body .artifact-panel{background:#fff;border:1px solid var(--line);border-radius:10px;padding:10px 12px;gap:6px;overflow-y:auto;overscroll-behavior-y:contain}
 html[data-shell="harmony"] #session-workspace-body .artifact-panel .artifact-row{align-items:flex-start;gap:8px;padding:6px 0;border-bottom:1px solid #eef3f0}
 html[data-shell="harmony"] #session-workspace-body .artifact-panel .artifact-row:last-child{border-bottom:0}
 html[data-shell="harmony"] #session-workspace-body .artifact-panel .artifact-name{white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;word-break:break-word;line-height:1.45;font-size:12.5px;color:var(--ink)}
@@ -51,7 +51,7 @@ html[data-shell="harmony"][data-fold-mode="outer"] .session-page-heading{display
 html[data-shell="harmony"][data-fold-mode="outer"] .session-heading-actions{display:flex;flex-direction:column;gap:8px;width:100%}
 html[data-shell="harmony"][data-fold-mode="outer"] #session-new{order:1;width:100%;min-height:42px;border-radius:12px;font-size:14px;font-weight:700;justify-content:center}
 html[data-shell="harmony"][data-fold-mode="outer"] #session-plugins-entry{order:2;align-self:flex-start;min-height:30px;padding:4px 10px;border-radius:999px;font-size:12px;background:#fff}
-html[data-shell="harmony"][data-fold-mode="outer"] #session-sidebar{border-right:0;border-bottom:0;background:transparent;gap:8px}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-sidebar{border-right:0;border-bottom:0;background:transparent;gap:8px;overscroll-behavior-y:contain}
 html[data-shell="harmony"][data-fold-mode="outer"] .session-search{order:1;padding:0}
 html[data-shell="harmony"][data-fold-mode="outer"] .session-search input{border-radius:12px;min-height:40px;background:#fff;padding:0 12px;font-size:13.5px}
 html[data-shell="harmony"][data-fold-mode="outer"] .session-sidebar-heading{order:2;padding:2px 2px 0;font-size:12px;color:var(--muted)}
@@ -60,7 +60,7 @@ html[data-shell="harmony"][data-fold-mode="outer"] .session-kind-tabs button{fle
 html[data-shell="harmony"][data-fold-mode="outer"] .session-kind-tabs button.active{background:#124433;border-color:#124433;color:#fff;font-weight:700}
 html[data-shell="harmony"][data-fold-mode="outer"] .session-kind-tabs button.active .kind-count{background:rgba(255,255,255,.22);color:#fff}
 html[data-shell="harmony"][data-fold-mode="outer"] .harmony-ptr-sessions{order:4}
-html[data-shell="harmony"][data-fold-mode="outer"] .session-items{order:5;max-height:none;display:flex;flex-direction:column;gap:8px;padding:0}
+html[data-shell="harmony"][data-fold-mode="outer"] .session-items{order:5;max-height:none;display:flex;flex-direction:column;gap:8px;padding:0;overscroll-behavior-y:contain}
 html[data-shell="harmony"][data-fold-mode="outer"] .archived-sessions{order:6;border-top:1px solid var(--line);margin-top:6px;padding:8px 2px}
 html[data-shell="harmony"][data-fold-mode="outer"] .archived-sessions>button{font-size:12.5px;color:var(--muted)}
 /* 外屏 L1 收起列表后显示可点击展开条，不再锁死隐藏 */

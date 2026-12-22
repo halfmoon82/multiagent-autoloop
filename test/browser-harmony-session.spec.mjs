@@ -586,21 +586,63 @@ export async function runHarmonySessionSpec({ page, url, repoA, designSession, s
   assert.equal(outerRetainedOps.afterCollapsed, !outerRetainedOps.beforeCollapsed, '卡片折叠摘要按钮应切换折叠态');
   assert.equal(outerRetainedOps.filteredHasSched, true, '搜索会话应按关键词筛选出匹配会话');
 
-  // 外屏会话列表下拉刷新
-  await page.evaluate(() => document.querySelector('.session-kind-tabs [data-harmony-kind="all"]')?.click());
-  const ptrTitle = '下拉刷新后的会话标题';
-  designSession.title = ptrTitle;
-  await page.evaluate(() => {
-    const list = document.getElementById('session-items');
-    list.scrollTop = 0;
-    const r = list.getBoundingClientRect();
-    const x = r.left + r.width / 2;
-    const y = r.top + 20;
-    list.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: x, clientY: y, pointerId: 21, pointerType: 'touch' }));
-    list.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: x, clientY: y + 110, pointerId: 21, pointerType: 'touch' }));
-    list.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: x, clientY: y + 110, pointerId: 21, pointerType: 'touch' }));
-  });
-  await page.waitForFunction(expected => (document.querySelector('#session-items [data-session="sess-pura-design"] strong')?.textContent || '').includes(expected), ptrTitle);
+  // 外屏会话列表下拉刷新（真实触摸 CDP Input.dispatchTouchEvent，验证下拉进入 ready 态并调用刷新接口）
+  const touchCdp = await page.context().newCDPSession(page);
+  await touchCdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+  const dispatchTouchPullDown = async (selector, indicatorSelector, deltaY = 150) => {
+    const pt = await page.evaluate(sel => {
+      const target = document.querySelector(sel);
+      if (!target) return null;
+      const scroller = target.closest('.artifact-panel, #session-items') || target;
+      scroller.scrollTop = 0;
+      window.scrollTo(0, 0);
+      const r = target.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + Math.min(24, Math.max(8, r.height / 2))) };
+    }, selector);
+    assert.ok(pt, `下拉刷新触摸目标不存在：${selector}`);
+    await touchCdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x: pt.x, y: pt.y, id: 1 }],
+    });
+    const steps = 10;
+    for (let i = 1; i <= steps; i++) {
+      const y = Math.round(pt.y + (deltaY * i) / steps);
+      await touchCdp.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: [{ x: pt.x, y, id: 1 }],
+      });
+    }
+    const stateBeforeRelease = await page.evaluate(sel => document.querySelector(sel)?.dataset.ptrState || '', indicatorSelector);
+    await touchCdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    return { stateBeforeRelease };
+  };
+
+  try {
+    await page.evaluate(() => document.querySelector('.session-kind-tabs [data-harmony-kind="all"]')?.click());
+    const ptrTitle = '下拉刷新后的会话标题';
+    designSession.title = ptrTitle;
+    let sessionRefreshCalls = 0;
+    let archiveRefreshCalls = 0;
+    const onSessionReq = req => {
+      if (req.method() !== 'GET') return;
+      const pathname = new URL(req.url()).pathname;
+      if (pathname === '/api/scheduling-sessions') sessionRefreshCalls++;
+      if (pathname === '/api/session-archives') archiveRefreshCalls++;
+    };
+    page.on('request', onSessionReq);
+    try {
+      const ptrRes = await dispatchTouchPullDown(
+        '#session-items .session-item[data-session="sess-pura-design"] .harmony-swipe-fg',
+        '.harmony-ptr[data-harmony-ptr="sessions"]',
+        150,
+      );
+      assert.equal(ptrRes.stateBeforeRelease, 'ready', `外屏会话列表真实触摸下拉松手前应进入 ready 态（不得被浏览器 pointercancel 重置），实际：${ptrRes.stateBeforeRelease}`);
+      await page.waitForFunction(expected => (document.querySelector('#session-items [data-session="sess-pura-design"] strong')?.textContent || '').includes(expected), ptrTitle, { timeout: 5000 });
+    } finally {
+      page.off('request', onSessionReq);
+    }
+    assert.equal(sessionRefreshCalls >= 1, true, `外屏会话列表真实触摸下拉刷新应调用 /api/scheduling-sessions，实际：${sessionRefreshCalls}`);
+    assert.equal(archiveRefreshCalls >= 1, true, `外屏会话列表真实触摸下拉刷新应调用 /api/session-archives，实际：${archiveRefreshCalls}`);
 
   // 外屏会话卡片左滑归档：1) 左滑露出红色「归档」按钮点击直接归档 2) 左滑超过 60% 松手直接归档
   sessionsFake.records.push(
@@ -611,18 +653,32 @@ export async function runHarmonySessionSpec({ page, url, repoA, designSession, s
   await page.evaluate(async () => (await import('/app.mjs')).refreshSessions({ force: true }));
   await page.waitForFunction(() => Boolean(document.querySelector('#session-items .session-item[data-session="sess-swipe-btn"] .harmony-swipe-fg')));
 
+  const swipeRevealPt = await page.evaluate(() => {
+    const fg = document.querySelector('#session-items .session-item[data-session="sess-swipe-btn"] .harmony-swipe-fg');
+    if (!fg) return null;
+    const r = fg.getBoundingClientRect();
+    return { x0: Math.round(r.left + r.width * 0.55), y0: Math.round(r.top + r.height / 2) };
+  });
+  assert.ok(swipeRevealPt, '左滑目标会话卡片前景层应存在');
+  await touchCdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: swipeRevealPt.x0, y: swipeRevealPt.y0, id: 2 }] });
+  for (let i = 1; i <= 6; i++) {
+    await touchCdp.send('Input.dispatchTouchEvent', {
+      type: 'touchMove',
+      touchPoints: [{ x: Math.round(swipeRevealPt.x0 - (80 * i) / 6), y: swipeRevealPt.y0, id: 2 }],
+    });
+  }
+  await touchCdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   const swipeReveal = await page.evaluate(() => {
     const item = document.querySelector('#session-items .session-item[data-session="sess-swipe-btn"]');
-    const fg = item?.querySelector('.harmony-swipe-fg');
-    const r = fg.getBoundingClientRect();
-    const x0 = r.right - 20, y0 = r.top + r.height / 2;
-    fg.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: x0, clientY: y0, pointerId: 31, pointerType: 'touch' }));
-    fg.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: x0 - 80, clientY: y0, pointerId: 31, pointerType: 'touch' }));
-    fg.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: x0 - 80, clientY: y0, pointerId: 31, pointerType: 'touch' }));
-    return { isOpen: item.classList.contains('is-swipe-open'), btnText: item.querySelector('[data-harmony-swipe-archive="sess-swipe-btn"]')?.textContent?.trim() || '' };
+    return {
+      isOpen: Boolean(item?.classList.contains('is-swipe-open')),
+      btnText: item?.querySelector('[data-harmony-swipe-archive="sess-swipe-btn"]')?.textContent?.trim() || '',
+      ptrState: document.querySelector('.harmony-ptr[data-harmony-ptr="sessions"]')?.dataset.ptrState || '',
+    };
   });
-  assert.equal(swipeReveal.isOpen, true, '左滑会话卡片应停在展开态并露出「归档」按钮');
+  assert.equal(swipeReveal.isOpen, true, '真实触摸左滑会话卡片应停在展开态并露出「归档」按钮');
   assert.equal(swipeReveal.btnText, '归档', '左滑露出的红色按钮文案应为「归档」');
+  assert.equal(swipeReveal.ptrState, 'idle', '横向左滑不得误触发下拉刷新');
   await page.evaluate(() => document.querySelector('#session-items [data-harmony-swipe-archive="sess-swipe-btn"]')?.click());
   await page.waitForFunction(() => !document.querySelector('#session-items .session-item[data-session="sess-swipe-btn"]'));
   assert.equal(dialogs.length, 0, '点击左滑「归档」按钮不得弹确认框');
@@ -672,8 +728,10 @@ export async function runHarmonySessionSpec({ page, url, repoA, designSession, s
   await page.waitForFunction(() => Boolean(document.getElementById('harmony-outer-more-menu')?.hidden));
 
   let artVersion = 1;
+  let artRefreshCalls = 0;
   const origListArtOuter = sessionsFake.listSessionArtifacts.bind(sessionsFake);
   sessionsFake.listSessionArtifacts = async id => {
+    artRefreshCalls++;
     const base = await origListArtOuter(id);
     return artVersion === 1 ? base : [...base, { path: 'outputs/refreshed-outer-artifact.md', name: 'refreshed-outer-artifact.md', size: 1024, at: '2026-12-22T05:00:00Z', kind: 'doc' }];
   };
@@ -696,16 +754,15 @@ export async function runHarmonySessionSpec({ page, url, repoA, designSession, s
     assert.equal(outerArtCheck.swipeArchiveCount, 0, '外屏产物列表不得有左滑归档控件');
 
     artVersion = 2;
-    await page.evaluate(() => {
-      const panel = document.querySelector('#session-workspace-body .artifact-panel');
-      panel.scrollTop = 0;
-      const r = panel.getBoundingClientRect();
-      const x = r.left + r.width / 2, y = r.top + 16;
-      panel.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: x, clientY: y, pointerId: 41, pointerType: 'touch' }));
-      panel.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: x, clientY: y + 110, pointerId: 41, pointerType: 'touch' }));
-      panel.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: x, clientY: y + 110, pointerId: 41, pointerType: 'touch' }));
-    });
-    await page.waitForFunction(() => (document.querySelector('#session-workspace-body .artifact-panel')?.textContent || '').includes('outputs/refreshed-outer-artifact.md'));
+    artRefreshCalls = 0;
+    const artPtrRes = await dispatchTouchPullDown(
+      '#session-workspace-body .artifact-panel',
+      '#session-workspace-body .harmony-ptr[data-harmony-ptr="artifacts"]',
+      150,
+    );
+    assert.equal(artPtrRes.stateBeforeRelease, 'ready', `外屏产物列表真实触摸下拉松手前应进入 ready 态，实际：${artPtrRes.stateBeforeRelease}`);
+    await page.waitForFunction(() => (document.querySelector('#session-workspace-body .artifact-panel')?.textContent || '').includes('outputs/refreshed-outer-artifact.md'), null, { timeout: 5000 });
+    assert.equal(artRefreshCalls >= 1, true, `外屏产物列表真实触摸下拉刷新应调用产物刷新接口，实际：${artRefreshCalls}`);
 
     await page.evaluate(() => document.querySelector('#session-workspace [data-action="harmony-back-sessions"]')?.click());
     await page.waitForFunction(() => document.getElementById('session-workspace')?.dataset.outerDetailTab === 'chat' && document.getElementById('view-sessions')?.dataset.outerSessionPane === 'detail');
@@ -713,6 +770,10 @@ export async function runHarmonySessionSpec({ page, url, repoA, designSession, s
     await page.waitForFunction(() => document.getElementById('view-sessions')?.dataset.outerSessionPane === 'list');
   } finally {
     sessionsFake.listSessionArtifacts = origListArtOuter;
+  }
+  } finally {
+    await touchCdp.send('Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => {});
+    await touchCdp.detach().catch(() => {});
   }
 
   // ⑥ 常规网页零变化（非 ?shell=harmony）

@@ -255,56 +255,53 @@ export function createHarmonySession({
     });
   }
 
-  function attachPullToRefresh(scroller, indicator, { idleText, onRefresh }) {
+  function attachPullToRefresh(scroller, indicator, { idleText, onRefresh, checkPageTop = false }) {
     if (!scroller || !indicator || scroller.dataset.harmonyPtrBound === '1') return;
     scroller.dataset.harmonyPtrBound = '1';
     let startY = null;
     let startX = null;
+    let activeTouchId = null;
+    let activePointerId = null;
     let pulling = false;
     let ready = false;
     let refreshing = false;
+
+    const isAtTop = () => {
+      if (scroller.scrollTop > 0) return false;
+      if (checkPageTop) {
+        if ((scroller.parentElement?.scrollTop || 0) > 0) return false;
+        if ((document.scrollingElement?.scrollTop || window.scrollY || 0) > 0) return false;
+      }
+      return true;
+    };
 
     const reset = () => {
       pulling = false;
       ready = false;
       startY = null;
       startX = null;
+      activeTouchId = null;
+      activePointerId = null;
       indicator.dataset.ptrState = 'idle';
       indicator.style.removeProperty('--ptr-pull');
       indicator.textContent = idleText;
     };
 
-    scroller.addEventListener('pointerdown', event => {
-      if (!isHarmonyShell() || refreshing || swipeGestureActive) return;
-      if (event.pointerType === 'mouse' && event.button !== 0) return;
-      if (scroller.scrollTop > 0) return;
-      startY = event.clientY;
-      startX = event.clientX;
-      pulling = false;
-      ready = false;
-    });
-
-    scroller.addEventListener('pointermove', event => {
-      if (startY === null || refreshing || swipeGestureActive) return;
-      const dy = event.clientY - startY;
-      const dx = event.clientX - startX;
-      if (!pulling) {
-        if (dy < 10) return;
-        if (Math.abs(dy) <= Math.abs(dx) * 1.15) { startY = null; return; }
-        pulling = true;
-      }
+    const updatePull = dy => {
       const pull = Math.min(80, Math.max(0, dy * 0.55));
       ready = pull >= PTR_THRESHOLD;
       indicator.dataset.ptrState = ready ? 'ready' : 'pulling';
       indicator.style.setProperty('--ptr-pull', `${Math.round(pull)}px`);
       indicator.textContent = ready ? '松开立即刷新' : idleText;
-    });
+    };
 
     const end = async () => {
       if (startY === null) return;
       const shouldRefresh = pulling && ready && !refreshing;
       startY = null;
       startX = null;
+      activeTouchId = null;
+      activePointerId = null;
       pulling = false;
       if (!shouldRefresh) { reset(); return; }
       refreshing = true;
@@ -318,8 +315,89 @@ export function createHarmonySession({
       }
     };
 
-    scroller.addEventListener('pointerup', () => { void end(); });
-    scroller.addEventListener('pointercancel', reset);
+    // 真实触摸路径：顶部向下拉时在 non-passive touchmove 内 preventDefault，防止浏览器接管纵向拖动并发 pointercancel
+    scroller.addEventListener('touchstart', event => {
+      if (!isHarmonyShell() || refreshing || swipeGestureActive) return;
+      if (event.touches.length !== 1 || !isAtTop()) return;
+      const touch = event.touches[0];
+      activeTouchId = touch.identifier;
+      activePointerId = null;
+      startY = touch.clientY;
+      startX = touch.clientX;
+      pulling = false;
+      ready = false;
+    }, { passive: true });
+
+    scroller.addEventListener('touchmove', event => {
+      if (activeTouchId === null || startY === null || refreshing || swipeGestureActive) return;
+      if (event.touches.length !== 1) { reset(); return; }
+      const touch = [...event.touches].find(t => t.identifier === activeTouchId);
+      if (!touch) return;
+      const dy = touch.clientY - startY;
+      const dx = touch.clientX - startX;
+      if (!pulling) {
+        if (!isAtTop()) { reset(); return; }
+        if (dy <= 0) {
+          if (dy < -6) reset();
+          return;
+        }
+        if (Math.abs(dx) > 6 && Math.abs(dx) >= Math.abs(dy)) { reset(); return; }
+        if (Math.abs(dy) <= Math.abs(dx) * 1.15) return;
+        if (event.cancelable) event.preventDefault();
+        if (dy < 6) return;
+        pulling = true;
+      } else if (event.cancelable) {
+        event.preventDefault();
+      }
+      updatePull(dy);
+    }, { passive: false });
+
+    scroller.addEventListener('touchend', event => {
+      if (activeTouchId === null) return;
+      if (![...event.changedTouches].some(t => t.identifier === activeTouchId)) return;
+      void end();
+    }, { passive: true });
+
+    scroller.addEventListener('touchcancel', event => {
+      if (activeTouchId === null) return;
+      if (![...event.changedTouches].some(t => t.identifier === activeTouchId)) return;
+      reset();
+    }, { passive: true });
+
+    // 非触摸指针（鼠标/触控笔）回退；忽略 touch pointerType 避免浏览器 pointercancel 打断触摸下拉
+    scroller.addEventListener('pointerdown', event => {
+      if (event.pointerType === 'touch') return;
+      if (!isHarmonyShell() || refreshing || swipeGestureActive) return;
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      if (!isAtTop()) return;
+      activePointerId = event.pointerId;
+      startY = event.clientY;
+      startX = event.clientX;
+      pulling = false;
+      ready = false;
+    });
+
+    scroller.addEventListener('pointermove', event => {
+      if (event.pointerType === 'touch' || event.pointerId !== activePointerId) return;
+      if (startY === null || refreshing || swipeGestureActive) return;
+      const dy = event.clientY - startY;
+      const dx = event.clientX - startX;
+      if (!pulling) {
+        if (dy < 10) return;
+        if (Math.abs(dy) <= Math.abs(dx) * 1.15) { reset(); return; }
+        pulling = true;
+      }
+      updatePull(dy);
+    });
+
+    scroller.addEventListener('pointerup', event => {
+      if (event.pointerType === 'touch' || event.pointerId !== activePointerId) return;
+      void end();
+    });
+    scroller.addEventListener('pointercancel', event => {
+      if (event.pointerType === 'touch' || event.pointerId !== activePointerId) return;
+      reset();
+    });
   }
 
   async function refreshSessionArtifacts(sessionId) {
@@ -532,6 +610,7 @@ export function createHarmonySession({
       }
       attachPullToRefresh(listEl, ptr, {
         idleText: '↓ 下拉刷新 · 松开刷新',
+        checkPageTop: true,
         onRefresh: async () => {
           const [liveRes, archRes] = await Promise.allSettled([
             api('/api/scheduling-sessions'),
