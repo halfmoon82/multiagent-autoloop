@@ -105,6 +105,7 @@ npm test
 npm run test:browser
 ```
 
+- 本仓 macOS 的 `.worktrees/<任务名>` 开发、PR 审阅和返工先直接运行 `npm test`，入口会从匹配的 DAG 缓存克隆独立依赖。单跑 `node --test` 或浏览器测试前可执行 `node scripts/worktree-deps.mjs`。不要例行先跑 `npm ci` 或 `npm install`，它们会重建大文件。缓存缺失或依赖变化时才在自己的工作树独立安装，已有共享软链不得原地重装。CI、发布和主 checkout 的安装流程不变。
 - 纯逻辑和 API 修改至少运行 `npm test`。
 - UI、交互或安全响应头修改同时运行浏览器回归。
 - CI 使用 Node.js 24 和 `npm ci`，不得依赖本机私有状态。
