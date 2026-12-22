@@ -231,7 +231,33 @@ export function renderArtifactPanel(sessionId, artifactsPanel) {
   return panel;
 }
 
+export const switchPlatformTargetLabel = id => ({ 'codex-full': 'Codex', codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity', workbuddy: 'WorkBuddy' }[id] || String(id || ''));
+
+// 会话内切换平台（design:session-switch-platform）：限额确认卡与切换分隔条；文案与 App 写路由同源口径。
+export function renderSwitchPlatformCard(session) {
+  if (!session?.quotaNotice || ['closing', 'closed'].includes(session.status)) return null;
+  if (!['normal', 'design'].includes(session.kind || 'normal')) return null;
+  const targetId = session.fallbackPlatform || null;
+  if (!targetId || targetId === session.platform) return null;
+  const targetLabel = session.fallbackPlatformLabel || switchPlatformTargetLabel(targetId);
+  const originLabel = session.platformLabel || session.platform || '当前平台';
+  const box = el('div', 'switch-card'); box.dataset.switchCard = 'quota';
+  const h = el('h3', '', `${originLabel} 额度已用完`);
+  const p = el('p', '', `切到备用平台 ${targetLabel} 接着当前进度继续吗？不用手动关闭会话，历史对话和已选决策都会带过去。`);
+  const row = el('div', 'actions');
+  const go = button(`切换到 ${targetLabel} 继续`, 'switch-session-platform', session.id, 'primary'); go.dataset.platform = targetId;
+  const skip = button('暂不切换', 'dismiss-quota-switch', session.id, 'secondary'); skip.dataset.key = `${session.id}:${session.quotaNoticeAt || session.messages?.at(-1)?.at || ''}`;
+  row.append(go, skip);
+  box.append(h, p, row);
+  return box;
+}
+
 function chatBubble(message, session = null) {
+  if (message.switchDivider) {
+    const divider = el('div', 'switch-divider', message.text ?? '');
+    divider.dataset.switchDivider = '1';
+    return divider;
+  }
   const bubble = el('div', `bubble ${message.role === 'user' ? 'user' : 'agent'}`);
   const text = el('div', 'bubble-text');
   if (message.role === 'user') text.textContent = message.text ?? '';
@@ -765,7 +791,7 @@ export function buildHarmonySessionTopbar(session, { dispatchState = null, harmo
   return bar;
 }
 
-export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '', pending = [], attachments = [], dispatchState = null, harmonyUi = null } = {}) {
+export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '', pending = [], attachments = [], dispatchState = null, harmonyUi = null, hideQuotaCard = false, switchPlatforms = [] } = {}) {
   const card = el('article', 'run-card session-card');
   card.dataset.session = session.id; card.dataset.ws = `s:${session.id}`;
   const harmony = isHarmonyShell();
@@ -937,6 +963,8 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   }
   if (!(session.messages || []).length && !session.liveText && !pending.length) log.append(el('div', 'empty', session.busy ? 'Agent 正在处理首轮分析…' : '还没有对话，发一条消息开始。'));
 
+  const switchCard = hideQuotaCard ? null : renderSwitchPlatformCard(session);
+  if (switchCard) card.append(switchCard);
   card.append(log);
   // 状态行（设计稿 ② B，与 App 同源同义）：只剩一行变化的小字（最近活动 + 已运行时长），无胶囊、无圆点、无「正在运行」字样；空闲整行不渲染。
   const statusText = closed ? '' : composerStatusText(session);
@@ -1040,6 +1068,21 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   }
   const actions = el('div', 'actions');
   actions.append(button('产物', 'artifact-list', session.id, 'secondary'));
+  if (!closed && !session.hub && ['normal', 'design'].includes(session.kind || 'normal')) {
+    const fbId = session.fallbackPlatform && session.fallbackPlatform !== session.platform ? session.fallbackPlatform : null;
+    if (fbId) {
+      const label = session.fallbackPlatformLabel || switchPlatformTargetLabel(fbId);
+      const sw = button(`切到 ${label} 继续`, 'switch-session-platform', session.id, 'secondary'); sw.dataset.platform = fbId;
+      actions.append(sw);
+    } else {
+      const targets = (switchPlatforms || []).filter(item => item.id && item.id !== session.platform);
+      if (targets.length) {
+        const select = el('select', 'switch-target-select'); select.dataset.switchTarget = session.id;
+        for (const item of targets) select.append(new Option(item.name || switchPlatformTargetLabel(item.id), item.id));
+        actions.append(select, button('切换平台', 'switch-session-platform', session.id, 'secondary'));
+      }
+    }
+  }
   if (!closed) {
     if ((session.kind || 'scheduling') === 'design') actions.append(button('确认执行范围 →', 'design-authorize', session.id, 'secondary'));
     actions.append(button('关闭会话', 'close-session', session.id, 'danger'));

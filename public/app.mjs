@@ -15,6 +15,7 @@ import { refreshArchiveView } from './archive-view.mjs';
 import { renderMarkdown } from './markdown-view.mjs';
 const isMacDevice = location.protocol === 'nomoto:' && location.hostname === 'console';
 const state = { snapshot: null, rules: [], sessions: [], projects: [], excludedProjects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {}, sourceAudits: { active: [], pendingCards: [], history: [] }, harmonyOuterPane: 'list', harmonyOuterPview: 'plugin', harmonySubpaneMode: 'none', harmonySelectedDagRun: '', harmonyDagArchiveOpen: false, harmonySessionMetaOpen: {} };
+const dismissedQuotaKeys = new Set();
 const harmonyDagState = { runs: [], detailsById: new Map() };
 const isHarmonyShell = () => document.documentElement.dataset.shell === 'harmony';
 if (new URLSearchParams(location.search).get('shell') === 'harmony') {
@@ -814,7 +815,7 @@ function renderSessionsChrome(sessions) {
       artifactsCount: state.artifactsPanel?.sessionId === selected.id ? state.artifactsPanel.files.length : null,
     } : null;
     const inlineArtifacts = isHarmonyShell() && document.documentElement.dataset.foldMode === 'inner' ? null : state.artifactsPanel;
-    const card = renderSessionCard(selected, { queueEditing: state.queueEditing, artifactsPanel: inlineArtifacts, draft: state.sessionDrafts[selected.id] || '', pending: state.pendingMessages[selected.id] || [], attachments: state.attachments[selected.id] || [], dispatchState: designDispatchUi.get(selected.id) || null, harmonyUi });
+    const card = renderSessionCard(selected, { queueEditing: state.queueEditing, artifactsPanel: inlineArtifacts, draft: state.sessionDrafts[selected.id] || '', pending: state.pendingMessages[selected.id] || [], attachments: state.attachments[selected.id] || [], dispatchState: designDispatchUi.get(selected.id) || null, harmonyUi, hideQuotaCard: dismissedQuotaKeys.has(`${selected.id}:${selected.quotaNoticeAt || ''}`), switchPlatforms: state.sessionPlatforms });
     sessionPlugins.attachComposerButton(card, selected);
     workspaceNodes = [card];
   } else {
@@ -942,7 +943,7 @@ function showView(name) {
   const prevView = state.view;
   state.view = name;
   if (name === 'admin' && !admin.loaded()) admin.load();
-  if (name === 'sessions') sessionPlugins.load();
+  if (name === 'sessions') { sessionPlugins.load(); if (!state.sessionPlatforms.length) loadSessionPlatforms(); }
   document.querySelectorAll('.view').forEach(view => { view.hidden = view.id !== `view-${name}`; });
   if (name === 'devices' && devices) devices.onShow();
   if (name === 'dag') dag?.ensureSelectedDetail?.();
@@ -1374,6 +1375,25 @@ document.addEventListener('click', async event => {
   }
   try {
     button.disabled = true;
+    if (action === 'dismiss-quota-switch') {
+      dismissedQuotaKeys.add(button.dataset.key || `${id}:`);
+      render();
+      return;
+    }
+    if (action === 'switch-session-platform') {
+      const targetPlatform = button.dataset.platform || button.closest('.session-card')?.querySelector('[data-switch-target]')?.value || '';
+      showNotice('正在切换平台：新平台准备好前原会话不会被关闭，请稍候…');
+      const switched = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/switch-platform`, { method: 'POST', body: JSON.stringify(targetPlatform ? { platform: targetPlatform } : {}) });
+      dismissedQuotaKeys.clear();
+      delete state.pendingMessages[id];
+      state.selectedSession = switched.id;
+      state.sessionTab = switched.kind || state.sessionTab || 'normal';
+      state.artifactsPanel = null;
+      state.skipPinOnce = switched.id;
+      showNotice(`已切换到 ${switched.platformLabel || switched.platform || '新平台'} 继续，原会话已自动归档。`);
+      await refresh();
+      return;
+    }
     if (action === 'run' && !confirm(`立即运行“${id}”？这会启动对应 Agent，并可能消耗模型额度。`)) return;
     if (action === 'cancel' && !confirm(`确定停止第 ${id} 轮？`)) return;
     if (action === 'close-session' && !confirm(`关闭调度会话“${id}”？`)) return;
@@ -1944,6 +1964,15 @@ async function deliverSessionMessage(localId) {
     sendOutbox.delete(localId);
     state.pendingMessages[sessionId] = (state.pendingMessages[sessionId] || []).filter(pending => pending.localId !== localId);
     if (!state.pendingMessages[sessionId].length) delete state.pendingMessages[sessionId];
+    if (result?.id && result.id !== sessionId) {
+      dismissedQuotaKeys.clear();
+      state.selectedSession = result.id;
+      state.sessionTab = result.kind || state.sessionTab || 'normal';
+      state.skipPinOnce = result.id;
+      showNotice(`已切换到 ${result.platformLabel || result.platform || '新平台'} 继续，原会话已自动归档。`);
+      await refresh();
+      return;
+    }
     state.skipPinOnce = sessionId;
     const queued = result.queuedCount || 0;
     await refresh();

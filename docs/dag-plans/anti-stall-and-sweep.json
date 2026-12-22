@@ -1,0 +1,118 @@
+{
+  "plan_id": "anti-stall-and-sweep",
+  "title": "NoMoTo 控制台防半路停摆与巡检瘦身：合并单单点记账精准查回、收口/优化巡检按需零空转、四端无开关主线抽屉与默认持续推进门检",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-22",
+  "decisionRef": "docs/fix-ledger.jsonl: decision-anti-stall-session-scope-20261222, decision-anti-stall-continue-limit-20261222, decision-no-continue-switch-mission-drawer-20261222, decision-closeout-interval-and-runtime-rules-20261222, decision-anti-stall-design-and-topbar-boundary-20261222（主人确认虚线内抽屉面板定稿、顶栏不按本稿开发）",
+  "optionalHighRiskActions": [],
+  "design": {
+    "manifestPath": "docs/design/2026-12-22-anti-stall-and-sweep/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-22-anti-stall-and-sweep/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "review-tracking-and-sweep-slim",
+      "title": "合并单直接送审同步记账与按单号精准查回，收口扫描与优化编排巡检按需零空转",
+      "depends_on": [],
+      "contract": {
+        "input": "依据文档：PRD docs/2026-12-22-anti-stall-and-sweep-prd.md；工程规格 docs/2026-12-22-anti-stall-and-sweep-spec.md；设计主稿 docs/2026-12-22-anti-stall-and-sweep-design.html；DAG docs/dag-plans/anti-stall-and-sweep.json。只做目标内最小完备改动，不顺手加开关或预埋扩展。 负责规格 §3 全部内容（纯后端与 Hub 规则同步，不改 public/ 或 mobile/ 前端）：① 直接送审与巡检补登共用同一追踪表写入函数，未结案条目按已登记事件单号/关联 runId 定向查回审阅与返工结论（辅以该仓专属审阅/返工规则过滤最近 30 轮兜底），按 PR+head+轮次去重；② 在 src/config.mjs 的 saveSessionCloseoutSetting 联动 Hub「会话收口扫描」（关=POST /v1/rules/<编码名>/pause，开=cron 改 */15 * * * * 并 resume，URL 编码与 src/hub.mjs hubRequest 用法参照 src/opt-chain-sweep.mjs 的 ensureSweepRuleResumed），并在 src/session-closeout.mjs 提供启动对账函数由 src/server.mjs 启动段异步调用一次（Hub 不可达只记日志不阻塞开关保存或服务启动）；③ src/opt-chain-sweep.mjs 在无在途链时自动 pause 优化编排巡检规则、有在途时恢复，首棒设计挑战/源码体检启动登记时确保规则 resume（可调用 src/opt-chain-sweep.mjs 导出的恢复辅助函数，启动登记处若在其他模块需修改则先在本合同范围内用 Hub API 完成，严禁扩大到未列出文件；如需新增导出由 src/opt-chain.mjs 提供通用 resume/pause 包装供 src/server.mjs 启动挑战/体检处调用——src/server.mjs 已在 files 内，可直接在 server.mjs 的挑战/源码体检启动路由处调该包装），src/opt-chain-wiring.mjs 新建默认规则按当前有无在途链对齐 paused。注意 src/server.mjs 会与后续节点 2 共享但已通过 depends_on 串行，本节点对 server.mjs 改动控制在启动对账调用与首棒启动恢复两处小补丁。 【执行纪律】worker 必须先 git worktree add .worktrees/<任务名-kebab-ascii> -b feat/<topic> 建独立 worktree，所有命令 cwd 落在该工作区内、不写 /tmp、命令不串链；git add/commit 与 git push 分开执行，git push 显式写远端与分支（如 git push origin feat/xxx），gh pr create 必须显式 --head <分支>。若属后台/调度 worker 会话开的 PR（不在普通会话自动登记范围），开完立即跑 node scripts/pr-review-register.mjs --repo halfmoon82/multiagent-autoloop --pr <号> --session <作者会话ID> 补登记；本仓库 PR 审阅与合并由 Hub 审阅链承接，不自行派 reviewer、不轮询、不用 review-claim.mjs 抢审。测试只用临时目录与假 Hub，不调真实模型、不改真实运行目录规则、不部署。",
+        "output": "1) 普通会话直接送审 1–2 分钟快合并也能凭同步写入的追踪记录与事件标识找回结论唤醒作者会话，>20 分钟长审不再被全机高频运行记录冲出 60 条窗口；同 PR+head+轮次不重复唤醒。2) 全局会话收口开关关闭时「会话收口扫描」规则暂停、开启时为 */15 * * * * 且恢复，服务启动自动对账修正历史不一致。3) 无在途优化编排时「优化编排巡检」规则暂停 0 空跑，首棒登记启动恢复推进、全部终态后重新休眠。npm test 全绿。",
+        "error_behavior": "验证未过先定位原因并修复或换打法；同一原因累计 3 次失败按 AGENTS.md §4.9 换打法（换模型/拆小/脚本辅助），禁止同因空转重试；Hub 暂时不可达不得弄丢本地开关持久化，写日志待对账补偿；不扩大写范围、不修改真实运行规则。",
+        "acceptance_example": "假 Hub 测试中：普通会话 PR 开出 90 秒合并完成即触发一次且仅一次作者唤醒，而模拟期间插入 150 条其他 cron 运行记录也不丢；并发慢审 25 分钟后结论按单号精准查回；关闭收口开关后假 Hub 收到 pause 且规则暂停，开启后 cron 变为 */15 * * * * 且 resume，模拟重启不一致状态被启动对账修正；优化编排全部终态后 sweeper 调用 pause，发起新挑战首棒后调用 resume；相关单测 npm test 通过。",
+        "files": [
+          "src/pr-review-sweep.mjs",
+          "src/pr-review-chain.mjs",
+          "src/session-closeout.mjs",
+          "src/config.mjs",
+          "src/opt-chain-sweep.mjs",
+          "src/opt-chain-wiring.mjs",
+          "src/opt-chain.mjs",
+          "src/server.mjs",
+          "scripts/session-closeout-scan.mjs",
+          "scripts/pr-review-register.mjs",
+          "test/pr-review-sweep.test.mjs",
+          "test/pr-review-chain.test.mjs",
+          "test/session-closeout-setting.test.mjs",
+          "test/session-closeout.test.mjs",
+          "test/opt-chain-wiring.test.mjs",
+          "test/opt-chain.test.mjs",
+          "test/opt-chain-isolation-resume.test.mjs",
+          "test/review-tracking-and-sweep-slim.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "session-mission-and-turn-gate",
+      "title": "会话主线目标数据模型与接口、每轮置顶注入及 0 模型额度回合末本地门检",
+      "depends_on": [
+        "review-tracking-and-sweep-slim"
+      ],
+      "contract": {
+        "input": "依据文档：PRD docs/2026-12-22-anti-stall-and-sweep-prd.md；工程规格 docs/2026-12-22-anti-stall-and-sweep-spec.md；设计主稿 docs/2026-12-22-anti-stall-and-sweep-design.html；DAG docs/dag-plans/anti-stall-and-sweep.json。只做目标内最小完备改动，不顺手加开关或预埋扩展。 负责规格 §4 全部内容：新建 src/session-mission.mjs（纯函数校验/规范化与门检判定逻辑，便于单测）+ 在 src/scheduling-session.mjs 存取持久化 record.mission 与 record.missionAutoContinue.consecutiveCount、toPublicSession 增加 mission 字段、每轮发往模型的提示（含普通新轮与续推轮）固定置顶插入主线卡块、本地 ACP 回合正常收尾前跑门检。PUT 路由在 src/server.mjs 参照现有 PUT /^\\/api\\/scheduling-sessions\\/([^/]+)\\/queue\\// 的写法加在 checkWrite 之后，整体字段部分更新语义（省略字段保留原值），上限 goal≤500 字、items≤50 项且 text 1–300 字、authorizedScope/ownerBoundary≤2000 字。门检仅对普通与调度会话生效（kind === design 直接跳过），未决权限 pendingPermissions、pendingDecisions 非空、缺凭据/真机/产品拍板/隐藏区互动等硬卡点一律停靠；A 空口等待需先查无本会话在途审阅追踪项与已登记回传/复查再驳回（节点 1 已稳定 pr-review-sweep 账本接口，直接只读复用），B 有已授权未完成项且客气反问则续推；连续上限 3 轮，门检自身消息带内部 gateAuto 标记不重置计数，主人新发言或真实外部回传事件消息重置为 0；每次触发先写一条带「【回合末本地门检】」前缀的会话消息再原地启动下一轮，达到 3 轮上限时只写停靠提示消息并保持 idle。 【执行纪律】worker 必须先 git worktree add .worktrees/<任务名-kebab-ascii> -b feat/<topic> 建独立 worktree，所有命令 cwd 落在该工作区内、不写 /tmp、命令不串链；git add/commit 与 git push 分开执行，git push 显式写远端与分支（如 git push origin feat/xxx），gh pr create 必须显式 --head <分支>。若属后台/调度 worker 会话开的 PR（不在普通会话自动登记范围），开完立即跑 node scripts/pr-review-register.mjs --repo halfmoon82/multiagent-autoloop --pr <号> --session <作者会话ID> 补登记；本仓库 PR 审阅与合并由 Hub 审阅链承接，不自行派 reviewer、不轮询、不用 review-claim.mjs 抢审。测试只用临时目录与假 Hub，不调真实模型、不改真实运行目录规则、不部署。",
+        "output": "会话 mission 可通过公开会话对象读取、经 PUT /api/scheduling-sessions/:id/mission 勾选/编辑并持久化；三类会话每轮模型输入开头固定携带主线目标卡；普通与调度会话空口等通知与客气反问被本地规则原地续推（消息流出现【回合末本地门检】提示），硬卡点/设计会话/满 3 轮严格停下，计数按主人新发言或真实回传重置；门检本身 0 模型调用。npm test 通过。",
+        "error_behavior": "先写复现测试（RED）再最小实现至 GREEN；失败先定位原因，同一原因累计 3 次未解决按 §4.9 换打法；拿不准是否属于主人拍板问题时门检必须安全停靠而非续推；不扩大 contract.files 范围。",
+        "acceptance_example": "新建 test/session-mission-gate.test.mjs 与既有测试通过：PUT 更新勾选后 GET/公开会话 mission 同步且重启重载后保留；普通会话未登记回传却说「等后台审阅完通知我」触发 1 次 gateAuto 续推且 consecutiveCount=1，存在该会话未结案审阅追踪时不触发；「测试已绿，要不要继续提交？」在主线有未完项时自动续推，第 3 次后第 4 次只写停靠提示不再续推；主人发一句话或收到外部事件回传后计数归零；设计会话即使出现同样话术也 0 自动轮；有未决决策卡/权限卡时 0 自动轮；全程无额外模型调用。",
+        "files": [
+          "src/session-mission.mjs",
+          "src/scheduling-session.mjs",
+          "src/server.mjs",
+          "test/session-mission-gate.test.mjs",
+          "test/scheduling-session.test.mjs",
+          "test/scheduling-sessions-api.test.mjs",
+          "test/scheduling-turn-order-no-timers.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "mission-drawer-ui-four-surfaces",
+      "title": "网页、安卓 App 与鸿蒙内外屏四端主线抽屉接入（顶栏零改动、只挂现有容器）",
+      "depends_on": [
+        "session-mission-and-turn-gate"
+      ],
+      "contract": {
+        "input": "依据文档：PRD docs/2026-12-22-anti-stall-and-sweep-prd.md；工程规格 docs/2026-12-22-anti-stall-and-sweep-spec.md；设计主稿 docs/2026-12-22-anti-stall-and-sweep-design.html；DAG docs/dag-plans/anti-stall-and-sweep.json。只做目标内最小完备改动，不顺手加开关或预埋扩展。 负责规格 §1（顶栏隔离最高优先级）与 §5 全部内容，实现已确认设计主稿橙色虚线①框出的抽屉面板四要素（一句话主线 + 编辑保存、勾选清单即时调 PUT 同步、已授权直推范围卡、需主人拍板边界卡）以及门检提示消息（【回合末本地门检】前缀）的高亮渲染。【顶栏硬约束】原型中的顶栏、38px 高度、按钮位置与顺序均只是示意背景：严禁修改或重排网页/鸿蒙顶栏高度与样式、外层顶部合一栏（含 V7 57px 顶部行）、顶栏按钮顺序/文案、V7 会话分层结构或 .voice-mic 隐藏规则；开工与交付前都以最新 origin/main（rebase 解决与在途 V7 在 public/app.mjs、views.mjs、styles.css 上的冲突）上真实存在的会话工具行/操作按钮组/更多菜单为准，仅向其中「追加」一个紧凑入口按钮（形如 主线 (n/N) ▾），抽屉展开优先复用当时主干现有抽屉/副栏/内联容器。核心渲染逻辑集中在新文件 public/mission-drawer.mjs，public/views.mjs、public/app.mjs、public/styles.css 只做最小挂载与样式追加；上游文本一律 textContent/createElement 安全渲染不拼 HTML。安卓端改 mobile/app/www/pages/sessions.mjs 与 sessions.css 走 session.mission 同数据源。无 mission 时也显示轻量入口，空抽屉提供一句话主线输入框供主人建立。package.json 仅在 test:browser 脚本末尾 && node test/browser-mission-drawer.spec.mjs 追加一条；新浏览器测试遵循 AGENTS.md §7 原子纪律（单个 page.evaluate 内定位并完成点击/读取，禁用 locator boundingBox/evaluate 链，text/html 非必须不用）并覆盖临时假 Hub 数据。 【执行纪律】worker 必须先 git worktree add .worktrees/<任务名-kebab-ascii> -b feat/<topic> 建独立 worktree，所有命令 cwd 落在该工作区内、不写 /tmp、命令不串链；git add/commit 与 git push 分开执行，git push 显式写远端与分支（如 git push origin feat/xxx），gh pr create 必须显式 --head <分支>。若属后台/调度 worker 会话开的 PR（不在普通会话自动登记范围），开完立即跑 node scripts/pr-review-register.mjs --repo halfmoon82/multiagent-autoloop --pr <号> --session <作者会话ID> 补登记；本仓库 PR 审阅与合并由 Hub 审阅链承接，不自行派 reviewer、不轮询、不用 review-claim.mjs 抢审。测试只用临时目录与假 Hub，不调真实模型、不改真实运行目录规则、不部署。",
+        "output": "网页、安卓 App、鸿蒙外屏（<600vp）与鸿蒙内屏（>=600vp）均有轻量主线入口，点开后四要素与勾选/编辑一致并写入服务端同步，平时默认收起，无持续推进开关；消息流中的【回合末本地门检】提示有高亮细条；顶栏布局/高度/按钮顺序与 V7 会话分层未被本节点改动，鸿蒙仍零语音按钮。npm test、npm run test:browser 通过。",
+        "error_behavior": "先写浏览器/前端测试复现再最小实现；同一原因 3 次失败换打法；若发现所改位置与 V7 顶栏或会话分层重排冲突，调整挂载点到最新主干现有容器而非回改顶栏；写范围越界即停止扩权；PR 合并必须经 Hub 审阅链。",
+        "acceptance_example": "test/browser-mission-drawer.spec.mjs（含进 npm run test:browser）在临时假 Hub 下验证：网页 1440x900 点击主线按钮展开四要素并勾选第 3 项，重新读取会话 mission 该项 done=true；安卓会话工具行入口展开同一 mission；?shell=harmony 在 440x640 与 850x601 下点击入口可展开/收起主线面板、无 .voice-mic、无「持续推进」开关按钮，且未新增改变顶栏高度或按钮顺序的规则；消息流含【回合末本地门检】消息时呈现高亮提示；npm test 与 npm run test:browser 全绿。",
+        "files": [
+          "public/mission-drawer.mjs",
+          "public/app.mjs",
+          "public/views.mjs",
+          "public/styles.css",
+          "mobile/app/www/pages/sessions.mjs",
+          "mobile/app/www/pages/sessions.css",
+          "package.json",
+          "test/browser-mission-drawer.spec.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "web-session-mission-drawer",
+            "mobile-session-mission-drawer",
+            "harmony-outer-session-mission-drawer",
+            "harmony-inner-session-mission-drawer"
+          ]
+        }
+      }
+    },
+    {
+      "id": "integration-review",
+      "title": "只读整合审阅：合并单快慢回传、巡检零空转、四端主线抽屉与顶栏零冲突整体核验",
+      "integration_review": true,
+      "files": [],
+      "depends_on": [
+        "review-tracking-and-sweep-slim",
+        "session-mission-and-turn-gate",
+        "mission-drawer-ui-four-surfaces"
+      ],
+      "contract": {
+        "input": "依据文档：PRD docs/2026-12-22-anti-stall-and-sweep-prd.md；工程规格 docs/2026-12-22-anti-stall-and-sweep-spec.md；设计主稿 docs/2026-12-22-anti-stall-and-sweep-design.html；DAG docs/dag-plans/anti-stall-and-sweep.json。只做目标内最小完备改动，不顺手加开关或预埋扩展。 对三个业务节点合并后的结果做独立只读整合审阅（不修改任何文件、不派 worker、不部署、不改真实规则）：核对 product-spec 六条成功标准逐条有代码与测试证据；重点审查 1) 顶栏/外层顶部行/V7 会话分层是否被顺手改动（diff 只允许最小挂载追加，不得改顶栏高度、重排或按钮顺序规则，不得动 .voice-mic 规则）；2) 设计会话是否完全无自动驳回/自动续推，门检自身是否不消耗模型、计数重置与 3 轮上限无死循环；3) 追踪表是否单点写入、快慢合并与长审都能精准唤醒且不重复回传，Hub 暂停/恢复失败是否有日志且不丢本地状态；4) 四端 design surfaceIds 归属与实现一致、测试使用临时目录与假 Hub。",
+        "output": "只读审阅报告：列出 P0–P2（按 docs/review-severity.md 拦截三条件）与 P3 清单、每条成功标准的核验证据（代码位置 + 测试名 + 实际运行命令与通过数），P0–P2 为零时给出可合并结论。本身 files 为空不改仓库文件。",
+        "error_behavior": "发现 P0–P2 如实列出触发路径与证据供审阅返工链处理，不自行改代码或强合；若测试环境瞬时失败最多重跑一次确认并记录，不循环空转。",
+        "acceptance_example": "在合并后最新主干运行 npm test 与 npm run test:browser 均绿；逐条核对成功标准 1–6 与顶栏非目标，确认无 P0–P2 问题并给出书面结论。",
+        "files": []
+      }
+    }
+  ],
+  "epic_issue": 1305,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1305"
+}
