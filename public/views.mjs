@@ -1569,7 +1569,7 @@ function delegatedCardItems(delegated = [], rules = []) {
       rule: '待代理决策',
       status: '已退回调度，等待代理结论',
       agent: '调度会话', model: '—',
-      text: `卡片 #${record.cardId}（第 ${record.revision ?? 1} 次退回）已于 ${String(record.at || '').slice(0, 19).replace('T', ' ')} 退回调度处理`,
+      text: `卡片 #${record.cardId}（第 ${record.revision ?? 1} 次退回）已于 ${formatDateTime(record.at)} 退回调度处理`,
     }));
 }
 

@@ -9,7 +9,7 @@ import { createConsoleServer } from '../src/server.mjs';
 import { aggregateProjectUsage } from '../src/project-usage.mjs';
 import { resolveChainRules } from '../src/chain-usage.mjs';
 import { attachArchiveUsage, sumRunUsage } from '../src/archive-usage.mjs';
-import { settleTodayHubRuns } from '../src/usage-settlement.mjs';
+import { settlementDayKey, settleTodayHubRuns } from '../src/usage-settlement.mjs';
 import { createUsageProjector } from '../src/usage-projection-worker.mjs';
 import { createDagService } from '../src/dag-service.mjs';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
@@ -33,6 +33,78 @@ function localUsageRuns(hubStore, isDown = () => false) {
   read.byIds = async ids => { guard(); return hubStore.runs.filter(run => ids.includes(Number(run.id))); };
   return read;
 }
+
+test('时区隔离：同一天不同设备的结算互不串账', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'usage-zones-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const now = new Date('2026-12-12T12:00:00Z');
+  const store = { runs: [
+    { id: 1, project: '/repo/demo', state: 'done', createdAt: '2026-12-12T01:00:00Z', finishedAt: '2026-12-12T01:00:00Z', usage: { input: 10, output: 0, cost: 1 } },
+    { id: 2, project: '/repo/demo', state: 'done', createdAt: '2026-12-12T09:00:00Z', finishedAt: '2026-12-12T09:00:00Z', usage: { input: 20, output: 0, cost: 2 } },
+  ] };
+  const config = { root, usageRuns: localUsageRuns(store) };
+  const frontState = { runs: [] };
+  const la = await settleTodayHubRuns({ config, frontState, now, timeZone: 'America/Los_Angeles' });
+  const utc = await settleTodayHubRuns({ config, frontState, now, timeZone: 'UTC' });
+  assert.deepEqual(utc.todayRuns.map(run => run.id).sort(), [1, 2]);
+  assert.deepEqual(la.todayRuns.map(run => run.id), [2]);
+});
+
+test('夏令时切换时按本地日期归属', () => {
+  assert.equal(settlementDayKey('2026-03-08T07:30:00Z', 'America/New_York'), '2026-03-08');
+  assert.equal(settlementDayKey('2026-03-09T03:30:00Z', 'America/New_York'), '2026-03-08');
+  assert.equal(settlementDayKey('2026-03-09T04:00:00Z', 'America/New_York'), '2026-03-09');
+});
+
+test('状态 API 对同一缓存中不同客户端采用各自时区', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'usage-api-zones-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
+  const { store, handler } = makePagedHub();
+  store.runs = [
+    { id: 1, project: '/repo/demo', state: 'done', createdAt: '2026-12-12T01:00:00Z', finishedAt: '2026-12-12T01:00:00Z', usage: { input: 10, output: 0, cost: 1 } },
+    { id: 2, project: '/repo/demo', state: 'done', createdAt: '2026-12-12T09:00:00Z', finishedAt: '2026-12-12T09:00:00Z', usage: { input: 20, output: 0, cost: 2 } },
+    { id: 3, project: '/repo/demo', state: 'done', createdAt: '2026-12-12T09:30:00Z', finishedAt: '2026-12-12T09:30:00Z' },
+  ];
+  const hub = await fakeHub(handler);
+  const server = createConsoleServer({ root, rulesFile, hubUrl: hub.url, ownerKey: 'fixture', host: '127.0.0.1', hubSnapshot: false, usageRuns: localUsageRuns(store), usageNow: () => new Date('2026-12-12T12:00:00Z') }, false);
+  const url = await listen(server);
+  t.after(async () => { await close(server); await close(hub.server); });
+  const utc = await fetch(`${url}/api/state?timeZone=UTC`).then(r => r.json());
+  const la = await fetch(`${url}/api/state?timeZone=America%2FLos_Angeles`).then(r => r.json());
+  assert.equal(utc.spending.today.cost, 3);
+  assert.equal(la.spending.today.cost, 2);
+  assert.equal(utc.totals.doneToday, 3);
+  assert.equal(la.totals.doneToday, 2);
+  const project = await fetch(`${url}/api/project-usage?timeZone=America%2FLos_Angeles`).then(r => r.json());
+  assert.equal(project.projects.find(item => item.name === 'demo').today.cost, 2);
+  assert.equal((await fetch(`${url}/api/state?timeZone=invalid-zone`)).status, 400);
+});
+
+test('快照状态按各客户端时区分别结算且跨午夜失效', async t => {
+  const previous = process.env.HUB_SNAPSHOT_ENABLED;
+  process.env.HUB_SNAPSHOT_ENABLED = '1';
+  t.after(() => { if (previous === undefined) delete process.env.HUB_SNAPSHOT_ENABLED; else process.env.HUB_SNAPSHOT_ENABLED = previous; });
+  const root = mkdtempSync(path.join(tmpdir(), 'usage-snapshot-zone-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = { runs: [
+    { id: 1, state: 'done', createdAt: '2026-12-12T01:00:00Z', finishedAt: '2026-12-12T01:00:00Z', usage: { input: 1, output: 0, cost: 1 } },
+    { id: 2, state: 'done', createdAt: '2026-12-12T09:00:00Z', finishedAt: '2026-12-12T09:00:00Z', usage: { input: 2, output: 0, cost: 2 } },
+  ] };
+  const view = { state: { seq: 1, totals: {}, spending: {}, runs: store.runs, cards: [] }, fetchedAt: '2026-12-12T12:00:00Z', stale: false };
+  const snapshot = { onTick() {}, async start() {}, async readSnapshot() { return view; }, stop() {} };
+  let now = new Date('2026-12-12T12:00:00Z');
+  const server = createConsoleServer({ root, host: '127.0.0.1', hubSnapshot: snapshot, usageRuns: localUsageRuns(store), usageNow: () => now }, false);
+  const url = await listen(server);
+  t.after(() => close(server));
+  const read = zone => fetch(`${url}/api/state?timeZone=${encodeURIComponent(zone)}`).then(r => r.json());
+  assert.equal((await read('UTC')).spending.today.cost, 3);
+  assert.equal((await read('America/Los_Angeles')).spending.today.cost, 2);
+  now = new Date('2026-12-13T01:00:00Z');
+  assert.equal((await read('UTC')).spending.today.rounds, 0);
+  assert.equal((await read('America/Los_Angeles')).spending.today.cost, 2);
+});
 
 function makePagedHub({ pageSize = 2 } = {}) {
   const store = { runs: [], failBefore: false, lines: [] };
