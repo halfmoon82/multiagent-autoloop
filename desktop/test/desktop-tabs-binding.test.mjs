@@ -28,7 +28,7 @@ import {
   resolveOfficialIcons,
   shouldAutoStartElectronMain,
 } from '../src/main.mjs';
-import { createPreloadApi, isShellLocation } from '../src/preload.mjs';
+import { createPreloadApi, isShellLocation, wireShellVpnUi } from '../src/preload.mjs';
 import {
   createShellController,
   decodeQrFromTextList,
@@ -36,6 +36,38 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
+
+for (const prefix of ['first', 'multi']) {
+  test(`${prefix} local connect preserves the entered device name and console alias`, async () => {
+    const listeners = new Map();
+    const elements = new Map([
+      [`${prefix}-local-connect`, {
+        addEventListener: (event, handler) => listeners.set(event, handler),
+      }],
+      [`${prefix}-fallback-origin`, { value: ' http://127.0.0.1:50761 ' }],
+      [`${prefix}-device-name`, { value: ' Office Mac ' }],
+      [`${prefix}-console-name`, { value: ' Office Console ' }],
+      [`${prefix}-bind-status`, { textContent: '', classList: { toggle() {} } }],
+    ]);
+    const calls = [];
+    wireShellVpnUi({
+      doc: { getElementById: id => elements.get(id) || null },
+      api: {
+        onStateChange() {},
+        bindLocalConsole: async payload => { calls.push(payload); },
+      },
+    });
+
+    await listeners.get('click')();
+
+    assert.deepEqual(calls, [{
+      origin: 'http://127.0.0.1:50761',
+      deviceName: 'Office Mac',
+      consoleName: 'Office Console',
+    }]);
+    assert.equal(elements.get(`${prefix}-bind-status`).textContent, '本机控制台已连接');
+  });
+}
 
 test('source audit proxy explains uncertain starts after non-JSON, invalid JSON, or a broken stream', async t => {
   const message = '控制台响应超时，体检可能已在后台开始，请在列表里查看';

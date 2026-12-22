@@ -112,7 +112,11 @@ export function wireShellVpnUi({ doc, api }) {
     $(`${prefix}-local-connect`)?.addEventListener('click', async () => {
       setLine(statusEl, '正在连接本机控制台…');
       try {
-        await api.bindLocalConsole({ origin: String(originInput?.value || '').trim() });
+        await api.bindLocalConsole({
+          origin: String(originInput?.value || '').trim(),
+          deviceName: String(deviceInput?.value || '').trim(),
+          consoleName: String(nameInput?.value || '').trim(),
+        });
         setLine(statusEl, '本机控制台已连接');
       } catch (err) { setLine(statusEl, err?.message || '本机连接失败', true); }
     });
