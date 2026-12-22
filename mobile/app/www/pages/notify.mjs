@@ -79,8 +79,8 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
   const prefsStorage = win?.AutoloopSecureStorage && typeof win.AutoloopSecureStorage.get === 'function' && win.AutoloopSecureStorage.get.length > 0
     ? win.AutoloopSecureStorage : null;
   const doFetch = fetchWithTimeout(fetchImpl);
-  const consolePrefs = { on: {}, pending: {} }; // on[origin]=false 表示已屏蔽；pending[origin]={master?,on?} 待补报
-  const rows = new Map();                       // origin -> { origin, name, offline, revoked }
+  const consolePrefs = { on: {}, pending: {} }; // 按 consoleId（旧直连按 origin）保存开关与待补报值
+  const rows = new Map();                       // 控制台身份 -> { key, origin, name, offline, revoked }
   let listError = false;
   let lastSaved = JSON.stringify({ on: {}, pending: {} });
   const persistPrefs = async () => {
@@ -111,6 +111,24 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
   function consoleItems() {
     try { const list = hooks.consoles?.list?.(); return Array.isArray(list) ? list : []; } catch { return []; }
   }
+  const migrateLegacyPrefs = items => {
+    for (const origin of new Set([...Object.keys(consolePrefs.on), ...Object.keys(consolePrefs.pending)])) {
+      if (rows.has(origin)) continue;
+      const matches = items.filter(item => item?.origin === origin);
+      // 共用地址或暂缺的绑定无法确定旧设置属于谁，保留原记录，等待清单可唯一解析。
+      if (matches.length !== 1 || !matches[0].consoleId) continue;
+      const key = matches[0].consoleId;
+      const pending = { ...consolePrefs.pending[origin], ...consolePrefs.pending[key] };
+      const on = consolePrefs.pending[key]?.on ?? consolePrefs.on[key] ?? pending.on ?? consolePrefs.on[origin];
+      if (typeof on === 'boolean') {
+        consolePrefs.on[key] = on;
+        pending.on = on;
+      }
+      if (Object.keys(pending).length) consolePrefs.pending[key] = pending;
+      delete consolePrefs.on[origin];
+      delete consolePrefs.pending[origin];
+    }
+  };
   // 与控制台通讯：返回 { ok, status, body }；网络失败 ok=false,status=0。
   const callPrefs = async (key, method, body) => {
     const item = consoleItems().find(entry => (entry.consoleId || entry.origin) === key);
@@ -139,7 +157,7 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
   const inflight = new Set();
   const flushOne = async origin => {
     const patch = consolePrefs.pending[origin];
-    if (!patch || inflight.has(origin)) return;
+    if (!patch || inflight.has(origin) || !rows.has(origin)) return;
     inflight.add(origin);
     try {
       const body = {};
@@ -182,9 +200,13 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
         rows.set(key, row);
       }
       for (const origin of [...rows.keys()]) if (!seen.has(origin)) rows.delete(origin);
+      migrateLegacyPrefs(items);
+      await persistPrefs();
       render();
       await Promise.all([...rows.values()].map(async row => {
         if (consolePrefs.pending[row.key]) { await flushOne(row.key); return; }
+        // 歧义旧键未迁移前，不用远端旧值制造一个看似更新的身份键偏好。
+        if (row.key !== row.origin && (Object.hasOwn(consolePrefs.on, row.origin) || Object.hasOwn(consolePrefs.pending, row.origin))) return;
         // 数据隔离：挂载/刷新只读当前控制台；其他控制台仅在用户改动或有暂存时才发请求。
         if (!row.current) return;
         const result = await callPrefs(row.key, 'GET');

@@ -112,6 +112,104 @@ test('共用中转地址的主机按各自 peer 通道更新通知偏好', async
   assert.equal(switches(h.root)[0].attrs['aria-pressed'], 'true');
 });
 
+function legacyPeerPrefs({ ambiguous = false, offline = false, pending = true, identity = null } = {}) {
+  const origin = 'https://relay.example';
+  const consoleId = 'con_aaaaaaaaaaaaaaaa';
+  const storage = keyedStorage();
+  const saved = { on: { [origin]: false }, pending: pending ? { [origin]: { on: false, master: false } } : {} };
+  if (identity) {
+    saved.on[consoleId] = identity.on;
+    saved.pending[consoleId] = identity;
+  }
+  storage.data.set(CONSOLE_PREFS_KEY, JSON.stringify(saved));
+  const consoles = [{ origin, consoleId, peerId: 'peer_a', current: true }];
+  if (ambiguous) consoles.push({ origin, consoleId: 'con_bbbbbbbbbbbbbbbb', peerId: 'peer_b', current: false });
+  const h = build({ consoles, storage });
+  const calls = [];
+  h.hub.current = () => consoleId;
+  h.hub.fetchForConsole = async (entry, _path, init) => {
+    calls.push({ consoleId: entry.consoleId, method: init.method, body: init.body ? JSON.parse(init.body) : null });
+    if (offline) throw new Error('offline');
+    return { ok: true, status: 200, json: async () => ({ consoles: { [origin]: true } }) };
+  };
+  return { ...h, origin, consoleId, calls, saved: () => JSON.parse(storage.data.get(CONSOLE_PREFS_KEY)) };
+}
+
+test('升级：唯一 peer 的旧地址偏好先补报，再清空待报记录', async () => {
+  const h = legacyPeerPrefs();
+  await flush();
+  assert.deepEqual(h.calls, [{ consoleId: h.consoleId, method: 'PUT', body: { master: false, consoles: { [h.origin]: false } } }]);
+  assert.deepEqual(h.saved(), { on: { [h.consoleId]: false }, pending: {} });
+  assert.equal(switches(h.root)[0].attrs['aria-pressed'], 'false');
+  h.dispose();
+});
+
+test('升级：只有旧本机开关也不会被远端旧开启值覆盖', async () => {
+  const h = legacyPeerPrefs({ pending: false });
+  await flush();
+  assert.equal(h.calls[0]?.method, 'PUT');
+  assert.deepEqual(h.calls[0]?.body, { consoles: { [h.origin]: false } });
+  assert.deepEqual(h.saved(), { on: { [h.consoleId]: false }, pending: {} });
+  h.dispose();
+});
+
+test('升级：离线迁移结果重挂载仍保留，恢复后补报', async () => {
+  const h = legacyPeerPrefs({ offline: true });
+  await flush();
+  assert.deepEqual(h.saved(), { on: { [h.consoleId]: false }, pending: { [h.consoleId]: { on: false, master: false } } });
+  h.dispose();
+  const next = build({ consoles: h.list, storage: h.storage });
+  next.hub.current = () => h.consoleId;
+  const puts = [];
+  next.hub.fetchForConsole = async (_entry, _path, init) => {
+    if (init.method === 'PUT') puts.push(JSON.parse(init.body));
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  await flush();
+  assert.deepEqual(puts, [{ master: false, consoles: { [h.origin]: false } }]);
+  assert.deepEqual(h.saved().pending, {});
+  next.dispose();
+});
+
+test('升级：共用地址保留旧记录且定时补报不猜目标，唯一后再迁移', async () => {
+  const h = legacyPeerPrefs({ ambiguous: true });
+  await flush();
+  await assert.doesNotReject(async () => { for (const timer of h.timers) await timer(); await flush(); });
+  assert.equal(h.calls.filter(c => c.method === 'PUT').length, 0);
+  assert.deepEqual(h.saved().pending[h.origin], { on: false, master: false });
+  assert.equal(h.saved().on[h.origin], false);
+  h.list.pop();
+  for (const timer of h.timers) await timer();
+  await flush();
+  assert.deepEqual(h.calls.filter(c => c.method === 'PUT'), [{ consoleId: h.consoleId, method: 'PUT', body: { master: false, consoles: { [h.origin]: false } } }]);
+  assert.deepEqual(h.saved(), { on: { [h.consoleId]: false }, pending: {} });
+  h.dispose();
+});
+
+test('升级：身份键已有的较新设置优先于旧地址设置', async () => {
+  const h = legacyPeerPrefs({ identity: { on: true, master: true } });
+  await flush();
+  assert.deepEqual(h.calls[0]?.body, { master: true, consoles: { [h.origin]: true } });
+  assert.deepEqual(h.saved(), { on: { [h.consoleId]: true }, pending: {} });
+  h.dispose();
+});
+
+test('升级：列表暂缺时保留旧记录，定时补报不抛错', async () => {
+  const h = legacyPeerPrefs();
+  const [entry] = h.list.splice(0);
+  await flush();
+  for (const timer of h.timers) await timer();
+  await flush();
+  assert.deepEqual(h.calls, []);
+  assert.deepEqual(h.saved().pending[h.origin], { on: false, master: false });
+  h.list.push(entry);
+  for (const timer of h.timers) await timer();
+  await flush();
+  assert.deepEqual(h.calls[0]?.body, { master: false, consoles: { [h.origin]: false } });
+  assert.deepEqual(h.saved().pending, {});
+  h.dispose();
+});
+
 test('按控制台开关往返：关闭上报 false、不解绑；再开恢复', async () => {
   const h = build();
   await flush();
