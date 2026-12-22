@@ -13,6 +13,13 @@ import { fakeHub, json, listen, close } from './helpers.mjs';
 const tmp = prefix => realpathSync(mkdtempSync(path.join(tmpdir(), prefix)));
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 
+test('新建项目对话框不包含违反 CSP 的内联样式', () => {
+  const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  const dialog = html.match(/<dialog id="project-create-dialog"[\s\S]*?<\/dialog>/)?.[0];
+  assert.ok(dialog);
+  assert.doesNotMatch(dialog, /\sstyle\s*=/i);
+});
+
 // 假 gh：在临时目录建一个裸仓库当"远端"，并按 gh 的 --source/--remote 语义给本地加 origin；支持 repo view 可见性核验；不联网、不碰真实账号。
 function fakeGh(base, { fail = null, viewFail = null, visibility = 'PRIVATE', createVisibility = 'private', calls = [] } = {}) {
   const run = async (args, { cwd } = {}) => {
