@@ -16,7 +16,7 @@ const fmtPairPin = code => (typeof code === 'string' && code.length === 6 ? `${c
 
 export function initDevices({ api, notify, showView }) {
   const $ = id => document.getElementById(id);
-  const s = { devices: [], audit: [], qr: null, vpn: null, failed: '', busy: false };
+  const s = { devices: [], audit: [], qr: null, mode: 'wifi', vpn: null, failed: '', busy: false };
 
   function banner() {
     const box = $('device-state');
@@ -40,7 +40,7 @@ export function initDevices({ api, notify, showView }) {
     statusBadge.textContent = isOnline
       ? (vpn.relayConnected ? '运行中 · 官方通道在线' : '运行中 · 同 Wi-Fi 直连就绪')
       : '未启用';
-    toggleBtn.textContent = vpn.enabled ? '暂停本机远程通道' : '开启官方免域名通道';
+    toggleBtn.textContent = vpn.enabled ? '暂停连接通道' : '开启连接通道';
 
     bodyHost.replaceChildren();
     const row = el('div', 'list-row');
@@ -48,7 +48,7 @@ export function initDevices({ api, notify, showView }) {
     const peerSummary = vpn.peerId ? `主机标识 ${vpn.peerId}` : '开启后可绑定新设备';
     const routeSummary = vpn.enabled
       ? '远程通道：官方中转'
-      : '开启官方免域名通道后可远端绑定';
+      : '开启连接通道后可远端绑定';
     info.append(el('div', 'row-title', peerSummary), el('div', 'row-meta', routeSummary));
 
     const controls = el('div', 'device-row-actions');
@@ -61,8 +61,8 @@ export function initDevices({ api, notify, showView }) {
     const host = $('device-qr');
     if (!host) return;
     host.replaceChildren();
-    host.hidden = !s.qr;
-    if (!s.qr) return;
+    host.hidden = !s.qr || (s.mode === 'wifi') !== Boolean(s.qr.pairCode);
+    if (host.hidden) return;
     if (s.qr.pairCode) {
       const title = el('strong', '', '同一 Wi-Fi 对位码');
       const code = el('div', 'device-pair-code', fmtPairPin(s.qr.pairCode));
@@ -71,7 +71,7 @@ export function initDevices({ api, notify, showView }) {
       host.append(title, code, el('p', 'subtle', '在新设备点击“自动发现”，选择控制台后输入此码。连续输错 3 次或绑定成功后失效。'), el('p', 'subtle', `失效时间：${fmtTime(s.qr.expiresAt)}`));
       return;
     }
-    const backupPayload = s.qr.backupCode || s.qr.qrPayload;
+    const backupPayload = s.qr.qrPayload;
     const { modules, size } = encodeQr(s.qr.qrPayload);
     const grid = el('div', 'qr-grid');
     grid.setAttribute('data-size', String(size));
@@ -82,7 +82,7 @@ export function initDevices({ api, notify, showView }) {
 
     const token = el('input', 'qr-token');
     token.type = 'text'; token.readOnly = true; token.id = 'device-qr-token';
-    // 手输码必须和二维码内容一致：显示完整 qrPayload（如 autoloop://bind?... 或自有域名网址），用户复制到手机/Mac 直接粘贴即可。
+    // 复制内容必须与二维码编码的字节一致。
     token.value = backupPayload;
     token.setAttribute('aria-label', '绑定码（复制后在手机粘贴即可）');
     const copy = el('button', 'button text-button', '一键复制');
@@ -202,6 +202,16 @@ export function initDevices({ api, notify, showView }) {
     await act(() => api(`/api/devices/${encodeURIComponent(device.id)}/revoke`, { method: 'POST', body: '{}' }), '已解除授权。');
   }
 
+  function selectMode(mode) {
+    s.mode = mode;
+    for (const name of ['wifi', 'remote']) $(`device-mode-${name}`)?.setAttribute('aria-selected', String(name === mode));
+    if ($('device-pair-create')) $('device-pair-create').hidden = mode !== 'wifi';
+    if ($('device-qr-create')) $('device-qr-create').hidden = mode !== 'remote';
+    renderQr();
+  }
+  $('device-mode-wifi')?.addEventListener('click', () => selectMode('wifi'));
+  $('device-mode-remote')?.addEventListener('click', () => selectMode('remote'));
+
   $('device-vpn-toggle')?.addEventListener('click', () => act(async () => {
     const nextEnabled = !s.vpn?.enabled;
     const res = await api('/api/devices/vpn', {
@@ -212,9 +222,10 @@ export function initDevices({ api, notify, showView }) {
     });
     if (res?.vpn) s.vpn = res.vpn;
     if (!nextEnabled) s.qr = null;
-  }, s.vpn?.enabled ? '已暂停本机官方免域名远程通道。' : '官方免域名远程通道已开启。'));
+  }, s.vpn?.enabled ? '已暂停连接通道。' : '连接通道已开启。'));
 
   $('device-qr-create').addEventListener('click', () => act(async () => {
+    selectMode('remote');
     s.qr = null;
     renderQr();
     s.qr = await api('/api/devices/bindings', { method: 'POST', body: JSON.stringify({ mode: 'remote' }) });
@@ -222,6 +233,7 @@ export function initDevices({ api, notify, showView }) {
   }));
 
   $('device-pair-create')?.addEventListener('click', () => act(async () => {
+    selectMode('wifi');
     s.qr = null;
     renderQr();
     s.qr = await api('/api/devices/bindings', { method: 'POST', body: JSON.stringify({ mode: 'wifi' }) });
