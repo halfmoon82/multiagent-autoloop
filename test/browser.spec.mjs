@@ -1197,9 +1197,11 @@ try {
   await page.locator('#app-main').waitFor({ state: 'visible' });
   await page.waitForFunction(() => document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接'));
 
-  // 断线：标记离线；网络恢复：自动重连回安全连接。
+  // 断线：离线计时统一（PRD R1），不足约 15 秒顶栏仍显示在线、内容照常；网络恢复：自动重连回安全连接。
   await page.evaluate(() => window.dispatchEvent(new Event('offline')));
-  await page.waitForFunction(() => document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('网络已断开'));
+  await page.waitForTimeout(300);
+  assert.match(await page.locator('#connection-status').getAttribute('aria-label'), /已安全连接/, '断网不足 15 秒不改成离线');
+  assert.equal(await page.locator('#keepalive-banner').isVisible(), false, '断网不足 15 秒不出横幅');
   assert.equal(await page.locator('#app-main').isVisible(), true);
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await page.waitForFunction(() => document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接'));

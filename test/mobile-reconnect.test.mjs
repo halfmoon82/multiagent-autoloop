@@ -39,8 +39,9 @@ const netError = () => new MobileShellError('NETWORK', '无法连接控制台，
 function setup({ results = [], backoffMs = [1000, 2000, 4000, 8000, 15000], heartbeatMs = 0, unreachableAfter = 5 } = {}) {
   const state = unlocked({ backoffMs });
   const clock = fakeClock();
-  const calls = { probe: 0, change: 0, resume: 0, transitions: [] };
+  const calls = { probe: 0, change: 0, resume: 0, transitions: [], setNow: v => { nowMs = v; } };
   const queue = [...results];
+  let nowMs = 0;
   const controller = createReconnectController({
     state,
     probe: async () => {
@@ -57,6 +58,7 @@ function setup({ results = [], backoffMs = [1000, 2000, 4000, 8000, 15000], hear
     onChange: (previous, next) => { calls.change += 1; calls.transitions.push([previous, next]); },
     resumePage: () => { calls.resume += 1; },
     setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+    now: () => nowMs, setGraceTimer: () => null, clearGraceTimer: () => {},
     heartbeatMs, unreachableAfter,
   });
   return { state, clock, calls, controller };
@@ -169,6 +171,7 @@ test('手动探测本身挂起时，重试按钮有超时结果，随后继续�
   const controller = createReconnectController({
     state, probe: () => new Promise(() => {}),
     setTimer: clock.setTimer, clearTimer: clock.clearTimer, heartbeatMs: 0,
+    setGraceTimer: () => null, clearGraceTimer: () => {},
   });
   const retry = controller.manualRetry();
   assert.equal(controller.view().manualRetrying, true);
@@ -217,6 +220,25 @@ test('断网：标记离线并按退避排一次兜底探测（旧 WebView onlin
   assert.equal(state.connection, 'error');
   assert.equal(await controller.onOnline(), true);
   assert.equal(state.connection, 'online');
+});
+
+test('离线计时统一：连续失败不足 15 秒 view.alert 为空，满 15 秒按原因给出 console/network，任何一次成功立即清零', async () => {
+  const { state, calls, controller } = setup({ results: [netError(), netError(), 'ok'] });
+  state.connectSuccess();
+  calls.setNow(1000);
+  assert.equal(await controller.attempt(), false);
+  assert.equal(controller.view().alert, null, '首次失败不提示');
+  calls.setNow(15999);
+  assert.equal(controller.view().alert, null, '不足 15 秒不提示');
+  calls.setNow(16000);
+  assert.equal(controller.view().alert, 'console', '满 15 秒控制台无响应');
+  controller.onOffline();
+  assert.equal(controller.view().alert, 'network', '系统断网时提示网络不通');
+  assert.equal(await controller.onOnline(), false);
+  assert.equal(controller.view().alert, 'console', '网络回来但控制台仍不通，计时不重置');
+  assert.equal(await controller.attempt(), true);
+  assert.equal(controller.view().alert, null, '任何一次成功立即恢复');
+  assert.equal(state.failingSince, null);
 });
 
 test('在线心跳发现中台不可达；心跳成功时不把状态条闪成「正在连接」', async () => {
@@ -410,10 +432,13 @@ test('浏览器：连不上页和顶部指示器均可打开控制台列表，�
   await page.clock.install();
   await page.goto(`${origin}/mobile/`);
   await page.locator(`#console-picker [data-console-origin="${origin}"] button`).click();
-  for (const [index, ms] of [1000, 2000, 4000, 8000].entries()) {
-    await page.waitForFunction(attempt => document.getElementById('reconnect-banner')?.textContent?.includes(`第 ${attempt} 次，退避`), index + 1);
+  // 离线计时统一（PRD R1）：首连失败不足约 15 秒不出重连提示，满 15 秒才进连不上页。
+  for (const ms of [1000, 2000, 4000]) {
     await page.clock.runFor(ms);
+    assert.equal(await page.evaluate(() => document.getElementById('reconnect-banner').hidden && document.getElementById('reconnect-panel').hidden), true, '不足 15 秒不出重连提示');
   }
+  await page.clock.runFor(8000);
+  await page.waitForFunction(() => !document.getElementById('reconnect-panel').hidden && /第 \d+ 次，退避/.test(document.getElementById('reconnect-banner')?.textContent || ''));
   assert.ok(failedProbes >= 4);
   await page.locator('#reconnect-switch').click({ timeout: 5000 });
   const backupButton = page.locator(`#reconnect-console-list [data-console-origin="${backup}"] button`);
@@ -493,16 +518,17 @@ test('浏览器：中台不可达自动退避重连，持续连不上进重连�
   // 中台挂掉；切回前台立即探测 → 「重连中」，页面仍在、不跳错误页。
   down = true;
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-  await page.waitForFunction(() => /重连中（第 1 次，退避 1 秒后重试）/.test(document.getElementById('reconnect-banner')?.textContent || ''));
+  await page.waitForTimeout(500);
+  // 离线计时统一（PRD R1）：不足约 15 秒的断联不出任何提示，顶栏仍显示在线，内容照常。
+  assert.match(await page.locator('#connection-status').getAttribute('aria-label'), /已安全连接/, '宽限期内顶栏不改成离线');
+  assert.equal(await page.evaluate(() => document.getElementById('reconnect-banner').hidden && document.getElementById('keepalive-banner').hidden), true, '短暂断联不出提示');
   assert.equal(await page.evaluate(() => document.getElementById('reconnect-panel').hidden), true, '短暂断联只显示状态条，不进重连页');
   assert.equal(await page.evaluate(() => document.querySelector('.content').hidden), false);
 
   // 退避档位走完（1+2+4+8 秒）仍连不上：进带「立即重试」的重连页，页面本体只隐藏不销毁。
-  for (const ms of [1000, 2000, 4000, 8000]) {
-    await page.clock.runFor(ms);
-    await page.waitForFunction(() => !document.getElementById('reconnect-banner').hidden || !document.getElementById('keepalive-banner').hidden);
-  }
+  for (const ms of [1000, 2000, 4000, 8000]) await page.clock.runFor(ms);
   await page.waitForFunction(() => !document.getElementById('keepalive-banner').hidden);
+  assert.match(await page.locator('#keepalive-banner').innerText(), /控制台没有回应：.+已 15 秒无响应/, '满约 15 秒按原因提示控制台没有回应');
   assert.match(await page.locator('#keepalive-banner').innerText(), /立即重试/);
   assert.match(await page.locator('#keepalive-banner').innerText(), /已保留当前页面与输入草稿/);
   assert.equal(await page.evaluate(() => document.querySelector('.content').hidden), false);

@@ -73,7 +73,7 @@ test('Mac 控制台/Hub 检查更新映射到设备只读镜像路由，不撞 A
   assert.equal(desktopDevicePath('GET', '/api/update-check'), '/api/mobile/console-update-check');
   assert.equal(desktopDevicePath('GET', '/api/hub-update-check'), '/api/mobile/hub-update-check');
   assert.equal(desktopDevicePath('POST', '/api/admin/platform-models/probe'), '/api/mobile/admin/platform-models/probe');
-  assert.equal(desktopDevicePath('GET', '/api/admin/platform-models/probe'), null);
+  assert.equal(desktopDevicePath('GET', '/api/admin/platform-models/probe'), '/api/mobile/admin/platform-models/probe');
   assert.equal(desktopDevicePath('POST', '/api/update-check'), null);
   assert.equal(desktopDevicePath('POST', '/api/hub-update-check'), null);
   assert.equal(desktopDevicePath('POST', '/api/scheduling-sessions'), '/api/mobile/sessions');
@@ -1462,7 +1462,17 @@ test('Rework P1 回归：Chromium 加载失败后的 chrome-error did-finish-loa
   tab.view.webContents.emit('did-finish-load');
   assert.equal(tab.status, 'offline', 'chrome-error 页的 did-finish-load 绝不可把离线状态覆盖回 online');
   assert.equal(tab.loadFailed, true);
-  assert.equal(tab.view.bounds.y, 92, '离线横幅出现时视图必须下移 44px 不遮挡重连条');
+  assert.equal(tab.view.bounds.y, 48, '加载失败不足约 15 秒不出离线横幅，视图不下移');
+  assert.equal(desktopApp.tabManager.offlineAlert(con.id), null);
+  const realNow = Date.now;
+  Date.now = () => realNow() + 16000;
+  try {
+    assert.equal(desktopApp.tabManager.offlineAlert(con.id), 'console', '满约 15 秒控制台无响应');
+    desktopApp.tabManager.switchTab(con.id);
+    assert.equal(tab.view.bounds.y, 92, '离线横幅出现时视图必须下移 44px 不遮挡重连条');
+  } finally {
+    Date.now = realNow;
+  }
 
   // 2) 恢复正常页面后，通知权限变为 denied 时视图必须立即下移 44px 露出「前往系统设置开启」横幅
   simulatedUrl = `${server.origin}/`;

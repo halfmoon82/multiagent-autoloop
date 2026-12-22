@@ -219,7 +219,10 @@ export function mountHarmonyShellDom() {
     if (offlineBanner) {
       offlineBanner.hidden = !activeTab || !activeTab.offline;
       if (activeTab?.offline && offlineText) {
-        offlineText.textContent = `${activeTab.offlineReason || '当前控制台离线'}（其他在线控制台标签不受影响）`;
+        // 离线计时统一（PRD R1）：原生侧满约 15 秒才置 offline；按原因写手机网络不通或控制台没有回应。
+        offlineText.textContent = globalThis.navigator?.onLine === false
+          ? '手机网络不通：请检查 Wi-Fi 或移动数据，恢复后自动刷新'
+          : `控制台没有回应：${activeTab.title || '当前控制台'} 已 15 秒无响应，可能休眠、断电或断网（其他在线控制台标签不受影响）`;
       }
     }
 
@@ -341,6 +344,8 @@ export function mountHarmonyShellDom() {
     await ctrl.retryOfflineConsole(activeId);
     renderShellState();
   });
+
+  $('btn-switch-tab')?.addEventListener('click', () => { $('outer-console-capsule')?.click(); });
 
   $('btn-wifi-discover')?.addEventListener('click', async () => {
     const bindStatus = $('bind-status');

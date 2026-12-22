@@ -384,6 +384,32 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
 
   // 先声明引用槽以便 tunnelClient / tabPool / nativeBridge 双向联动
   let tabPoolRef: ConsoleTabPool | null = null;
+  // 离线计时统一（PRD R1）：路由连续约 15 秒离线才标记标签离线并弹横幅；任何一次成功立即清除。
+  const offlineGraceMs: number = 15000;
+  const offlineSince: Map<string, number> = new Map<string, number>();
+  const offlineTimers: Map<string, number> = new Map<string, number>();
+  const clearOfflineGrace = (consoleId: string): void => {
+    offlineSince.delete(consoleId);
+    const timer: number | undefined = offlineTimers.get(consoleId);
+    if (timer !== undefined) { clearTimeout(timer); offlineTimers.delete(consoleId); }
+  };
+  const markOfflineAfterGrace = (consoleId: string, reason: string): void => {
+    if (!offlineSince.has(consoleId)) offlineSince.set(consoleId, Date.now());
+    const since: number = offlineSince.get(consoleId) as number;
+    const remaining: number = offlineGraceMs - (Date.now() - since);
+    if (remaining <= 0) {
+      if (tabPoolRef) tabPoolRef.setTabOffline(consoleId, reason);
+      return;
+    }
+    if (offlineTimers.has(consoleId)) return;
+    const timer: number = setTimeout((): void => {
+      offlineTimers.delete(consoleId);
+      if (!offlineSince.has(consoleId)) return;
+      if (tabPoolRef) tabPoolRef.setTabOffline(consoleId, reason);
+      emitStateChange();
+    }, remaining);
+    offlineTimers.set(consoleId, timer);
+  };
 
   const tunnelOpts: HarmonyTunnelClientOptions = {
     getDeviceInstallId: (): Promise<string> => nativeBridge.getDeviceInstallId(),
@@ -391,8 +417,8 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     pairExchangeImpl: options?.pairExchangeImpl,
     onRouteChange: (ev: RouteChangeEvent): void => {
       if (tabPoolRef) {
-        if (ev.state === 'offline') tabPoolRef.setTabOffline(ev.consoleId, '目标电脑控制台当前离线');
-        else tabPoolRef.clearTabOffline(ev.consoleId);
+        if (ev.state === 'offline') markOfflineAfterGrace(ev.consoleId, '目标电脑控制台当前离线');
+        else { clearOfflineGrace(ev.consoleId); tabPoolRef.clearTabOffline(ev.consoleId); }
       }
       emitStateChange();
     },
@@ -726,8 +752,8 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
 
     retryTab: async (consoleId: string): Promise<ShellRetryResult> => {
       const res = await tunnelClient.fetchForConsole(consoleId, '/api/mobile/api/state');
-      if (res.ok) tabPool.clearTabOffline(consoleId);
-      else tabPool.setTabOffline(consoleId, '目标电脑控制台当前离线');
+      if (res.ok) { clearOfflineGrace(consoleId); tabPool.clearTabOffline(consoleId); }
+      else markOfflineAfterGrace(consoleId, '目标电脑控制台当前离线');
       emitStateChange();
       const out: ShellRetryResult = { ok: res.ok, status: res.status };
       return out;

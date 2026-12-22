@@ -389,14 +389,14 @@ function boot() {
     });
   };
 
-  const connectionLabel = () => {
+  const connectionLabel = (connection = state.connection) => {
     const routeText = currentRouteLabel();
     return ({
       connecting: '正在连接…',
       online: `已安全连接 · ${routeText}`,
       offline: `网络已断开，等待重连 · ${routeText}`,
       error: `连接异常，准备重试 · ${routeText}`,
-    })[state.connection] || '未连接';
+    })[connection] || '未连接';
   };
 
   // ---- 路由与接缝 ----
@@ -997,6 +997,7 @@ function boot() {
       keepaliveBanner.hidden = true;
       reconnectPanel.hidden = true;
       closeReconnectSwitcher();
+      if (contentEl) { contentEl.classList.remove('connection-stale'); contentEl.style.opacity = ''; }
       if (contentEl) contentEl.hidden = true;
     } else {
       if (view.connection === 'online') {
@@ -1004,32 +1005,38 @@ function boot() {
         keepaliveSwitching = false;
       }
       // 首次连接中不算重连；失败过（error/offline）或第二次起的探测才显示「重连中」。
-      const reconnecting = view.connection !== 'online'
-        && (view.unreachable || view.connection !== 'connecting' || view.attempt > 1);
+      // 离线计时统一（PRD R1）：连续约 15 秒没有任何成功响应前不出任何重连提示，内容照常。
+      const reconnecting = view.connection !== 'online' && Boolean(view.alert);
       const keepAlive = hasKeepaliveContent(showMain);
       const failure = view.manualError;
       const feedback = failure ? `${failure.at.toLocaleTimeString('zh-CN', { hourCycle: 'h23' })} 重试失败：${failure.message}` : '';
       if (reconnectFeedback.textContent !== feedback) reconnectFeedback.textContent = feedback;
       reconnectFeedback.hidden = !failure;
       const statusText = reconnecting ? reconnectStatusText(view) : '';
-      const showKeepalive = reconnecting && keepAlive && (view.unreachable || view.connection === 'offline');
+      const showKeepalive = reconnecting && keepAlive;
       keepaliveBanner.hidden = !showKeepalive;
       keepaliveRetry.disabled = view.manualRetrying;
       keepaliveRetry.textContent = view.manualRetrying ? '正在重试…' : '立即重试';
+      const consoleLabel = (hooks.consoles?.list?.() || []).find(item => item.current)?.name || '控制台';
+      const reason = view.alert === 'network'
+        ? '手机网络不通：请检查 Wi-Fi 或移动数据，恢复后自动刷新'
+        : `控制台没有回应：${consoleLabel} 已 15 秒无响应，可能休眠、断电或断网`;
       const bannerMsg = failure
-        ? `连接中断（${feedback}）· 已保留当前页面与输入草稿`
-        : `连接中断，正在自动重连（已保留当前页面与输入草稿）${statusText ? ` · ${statusText}` : ''}`;
+        ? `${reason}（${feedback}）· 已保留当前页面与输入草稿`
+        : `${reason} · 已保留当前页面与输入草稿`;
       if (keepaliveText.textContent !== bannerMsg) keepaliveText.textContent = bannerMsg;
       reconnectBanner.hidden = !reconnecting || showKeepalive;
       reconnectBanner.textContent = statusText;
       reconnectPanel.hidden = keepAlive
         ? !(showKeepalive && keepaliveSwitching)
-        : !(reconnecting && view.unreachable);
+        : !reconnecting;
       if (reconnectPanel.hidden) closeReconnectSwitcher();
       reconnectSwitch.hidden = !hub.enabled;
       reconnectNow.disabled = view.manualRetrying;
       reconnectNow.textContent = view.manualRetrying ? '正在重试…' : '立即重试';
       if (contentEl) contentEl.hidden = keepAlive ? false : !reconnectPanel.hidden;
+      // 超时后内容保留但变浅；任何一次成功立即恢复。
+      if (contentEl) { contentEl.classList.toggle('connection-stale', showKeepalive); contentEl.style.opacity = showKeepalive ? '0.55' : ''; }
     }
     els.bindStatus.textContent = bindMessage;
     els.lockError.textContent = state.lockError || '';
@@ -1053,10 +1060,13 @@ function boot() {
       const nextSettingsRoute = `当前链路状态：${routeBadgeText}`;
       if (els.settingsRouteStatus.textContent !== nextSettingsRoute) els.settingsRouteStatus.textContent = nextSettingsRoute;
     }
-    els.connectionStatus.setAttribute('aria-label', connectionLabel());
-    els.connectionStatus.title = connectionLabel();
-    els.connectionStatus.dataset.state = state.connection;
-    els.connectionError.textContent = ['error', 'offline'].includes(state.connection) ? (state.error || '') : '';
+    // 宽限期内失败不改顶栏圆点与文字：已有内容时仍显示在线，首连时显示正在连接。
+    const inGrace = ['error', 'offline'].includes(state.connection) && !view.alert && !state.needsBind;
+    const shownConnection = inGrace ? (hasInitialContent ? 'online' : 'connecting') : state.connection;
+    els.connectionStatus.setAttribute('aria-label', connectionLabel(shownConnection));
+    els.connectionStatus.title = connectionLabel(shownConnection);
+    els.connectionStatus.dataset.state = shownConnection;
+    els.connectionError.textContent = ['error', 'offline'].includes(shownConnection) ? (state.error || '') : '';
     els.unlock.disabled = state.phase === 'unlocking';
     renderViewState();
   }

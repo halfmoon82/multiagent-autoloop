@@ -562,3 +562,35 @@ test('Mac 客户端设备视图（createDeviceView）下手动刷新在总览/�
   assert.ok(!forbiddenPaths.includes('/api/admin/platform-models'), `管理后台映射不得 403：${forbiddenPaths}`);
   assert.ok(!forbiddenPaths.includes('/api/dag-runs'), `DAG 映射不得 403：${forbiddenPaths}`);
 });
+
+test('网页自动刷新：控制台无响应不足 15 秒不提示，满约 15 秒才提示正在重连与控制台没有回应，恢复后自动回到已连接', { skip: browserSkip, timeout: 60000 }, async t => {
+  const fixture = await startFixture();
+  const browser = await getBrowser();
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  t.after(async () => {
+    await context.close().catch(() => {});
+    await fixture.closeAll();
+  });
+  const page = await context.newPage();
+  await page.goto(fixture.url);
+  await page.waitForFunction(() => document.querySelector('#connection')?.textContent?.includes('已连接'));
+
+  // 不点刷新按钮：只靠约 2 秒一次的后台自动刷新撞上无响应。
+  let down = true;
+  await page.route('**/api/state', route => down ? route.abort('connectionrefused') : route.continue());
+  const t0 = Date.now();
+  await page.waitForTimeout(8000);
+  assert.ok((await page.locator('#connection').textContent()).includes('已连接'), '不足 15 秒连接状态保持已连接');
+  assert.doesNotMatch(await page.evaluate(() => document.getElementById('notice')?.textContent || ''), /控制台没有回应|正在重连/, '不足 15 秒不得出任何离线提示');
+
+  await page.waitForFunction(() => document.querySelector('#connection')?.textContent === '正在重连', null, { timeout: 15000 });
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed >= 14000, `约 15 秒后才提示，实测 ${elapsed}ms`);
+  assert.match(await page.evaluate(() => document.getElementById('notice')?.textContent || ''), /控制台没有回应：.+已 15 秒无响应/);
+  assert.equal(await page.evaluate(() => document.querySelector('main')?.hasAttribute('data-connection-stale')), true, '超时后内容保留并变浅');
+  assert.ok((await page.locator('main').innerText()).trim().length > 0, '超时后不清空页面');
+
+  down = false;
+  await page.waitForFunction(() => document.querySelector('#connection')?.textContent === '已连接', null, { timeout: 10000 });
+  assert.equal(await page.evaluate(() => document.querySelector('main')?.hasAttribute('data-connection-stale')), false, '任何一次成功立即恢复');
+});

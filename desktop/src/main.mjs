@@ -56,6 +56,8 @@ const DESKTOP_HEX64_RE = /^[0-9a-fA-F]{64}/;
 const DESKTOP_REDIRECT_HOSTS = new Set(['objects.githubusercontent.com', 'release-assets.githubusercontent.com']);
 const TABBAR_HEIGHT = 48;
 const BANNER_HEIGHT = 44;
+// 离线计时统一（PRD R1）：连续约 15 秒没有成功响应才对用户提示离线，内部 status 仍立即记 offline 供重连逻辑使用。
+export const OFFLINE_GRACE_MS = 15000;
 
 const SECRET_PATTERNS = Object.freeze([
   [/\b(token|password|passwd|secret|api[_-]?key|apikey|private[_-]?key|credentials?|authorization)\s*[:=]\s*\S+/gi, '$1=[已隐藏]'],
@@ -400,6 +402,8 @@ export function createTabManager({
   onRouteNotice = null,
   canAccess = () => true,
   routeTimeoutMs = 15000,
+  offlineGraceMs = OFFLINE_GRACE_MS,
+  now = () => Date.now(),
 } = {}) {
   const resolveWindow = () => (typeof getMainWindow === 'function' ? getMainWindow() : mainWindow);
   const tabs = new Map(); // consoleId -> tab state
@@ -428,9 +432,36 @@ export function createTabManager({
 
   function ensureHealth(consoleId) {
     if (!consoleHealth.has(consoleId)) {
-      consoleHealth.set(consoleId, { status: 'online', lastError: null, unreadCount: 0 });
+      consoleHealth.set(consoleId, { status: 'online', lastError: null, unreadCount: 0, offlineSince: null });
     }
     return consoleHealth.get(consoleId);
+  }
+
+  const graceTimers = new Map(); // consoleId -> timer：宽限到期重绘一次横幅
+  function offlineAlert(consoleId) {
+    const health = consoleHealth.get(consoleId);
+    if (!health || health.status !== 'offline' || health.offlineSince == null) return null;
+    if (now() - health.offlineSince < offlineGraceMs) return null;
+    return electron?.net?.isOnline?.() === false ? 'network' : 'console';
+  }
+  function noteOffline(consoleId) {
+    const health = ensureHealth(consoleId);
+    if (health.offlineSince == null) health.offlineSince = now();
+    if (graceTimers.has(consoleId)) return;
+    const timer = setTimeout(() => {
+      graceTimers.delete(consoleId);
+      if (ensureHealth(consoleId).status !== 'offline') return;
+      syncVisibilityAndBounds();
+      onChange();
+    }, Math.max(0, offlineGraceMs - (now() - health.offlineSince)));
+    timer?.unref?.();
+    graceTimers.set(consoleId, timer);
+  }
+  function clearOffline(consoleId) {
+    const health = consoleHealth.get(consoleId);
+    if (health) health.offlineSince = null;
+    const timer = graceTimers.get(consoleId);
+    if (timer) { clearTimeout(timer); graceTimers.delete(consoleId); }
   }
 
   function computeViewBounds() {
@@ -440,8 +471,8 @@ export function createTabManager({
     }
     const content = win.getContentBounds();
     const activeTab = activeConsoleId ? tabs.get(activeConsoleId) : null;
-    const defaultTop = TABBAR_HEIGHT + (activeTab && activeTab.status === 'offline' ? BANNER_HEIGHT : 0);
-    const y = typeof getTopOffset === 'function' ? getTopOffset({ activeTab }) : defaultTop;
+    const defaultTop = TABBAR_HEIGHT + (activeTab && offlineAlert(activeTab.consoleId) ? BANNER_HEIGHT : 0);
+    const y = typeof getTopOffset === 'function' ? getTopOffset({ activeTab, alert: activeTab ? offlineAlert(activeTab.consoleId) : null }) : defaultTop;
     return {
       x: 0,
       y,
@@ -562,6 +593,7 @@ export function createTabManager({
       finishPendingRoute(tab, false);
       health.status = 'offline';
       health.lastError = desc ? `网络异常（${cleanOneLine(desc, 80)}）` : '无法连接控制台，请检查网络';
+      noteOffline(consoleId);
       syncVisibilityAndBounds();
       onChange();
     });
@@ -581,6 +613,7 @@ export function createTabManager({
         tab.view.webContents?.send?.('desktop:notification-permission', getNotificationPermission());
       }
       if (health.status !== 'revoked') {
+        clearOffline(consoleId);
         health.status = 'online';
         health.lastError = null;
         finishPendingRoute(tab, true);
@@ -666,12 +699,14 @@ export function createTabManager({
     const health = ensureHealth(consoleId);
     health.status = 'offline';
     health.lastError = cleanOneLine(message, 120);
+    noteOffline(consoleId);
     syncVisibilityAndBounds();
     onChange();
   }
 
   function markOnline(consoleId) {
     if (!bindingStore.isBound(consoleId)) return;
+    clearOffline(consoleId);
     const health = ensureHealth(consoleId);
     if (health.status !== 'online' || health.lastError) {
       health.status = 'online';
@@ -694,6 +729,7 @@ export function createTabManager({
       const health = ensureHealth(consoleId);
       health.status = 'revoked';
       health.lastError = result.error;
+      clearOffline(consoleId);
       if (typeof onRevoked === 'function') await onRevoked(consoleId);
       else onChange();
       return result;
@@ -723,6 +759,7 @@ export function createTabManager({
           health.lastError = error?.message
             ? `网络异常（${cleanOneLine(error.message, 80)}）`
             : '无法连接控制台，请检查网络';
+          noteOffline(tab.consoleId);
           syncVisibilityAndBounds();
           onChange();
         }
@@ -896,6 +933,7 @@ export function createTabManager({
         status: tab.status,
         routeLabel: resolveDesktopRouteLabel({ consoleInfo: info, status: tab.status, vpnClient }),
         lastError: tab.lastError,
+        alert: offlineAlert(tab.consoleId),
         unreadCount: tab.unreadCount,
         active: tab.consoleId === activeConsoleId && !manageVisible,
       };
@@ -922,7 +960,8 @@ export function createTabManager({
     listTabs,
     getTab: id => tabs.get(id) || null,
     getActiveConsoleId: () => activeConsoleId,
-    getConsoleHealth: id => ({ ...(consoleHealth.get(id) || { status: 'online', lastError: null, unreadCount: 0 }) }),
+    getConsoleHealth: id => ({ ...(consoleHealth.get(id) || { status: 'online', lastError: null, unreadCount: 0 }), alert: offlineAlert(id) }),
+    offlineAlert,
     getLastRouteNotice: () => (lastRouteNotice ? { ...lastRouteNotice } : null),
   };
 }
@@ -2105,14 +2144,14 @@ export function createDesktopApp({
       downloadManager?.cancelDownloadsForConsole?.(consoleId);
       if (notifier) await notifier.unbindAndCleanup(consoleId);
     },
-    getTopOffset: ({ activeTab }) => {
+    getTopOffset: ({ activeTab, alert }) => {
       let y = TABBAR_HEIGHT;
       const permState = notifier?.getNotificationPermission?.();
       const permDetail = notifier?.getNotificationPermissionDetail?.();
       if (permState === 'denied' || (permState === 'granted' && permDetail?.alertStyle === 'banner')) {
         y += BANNER_HEIGHT;
       }
-      if (activeTab && activeTab.status === 'offline') y += BANNER_HEIGHT;
+      if (activeTab && alert) y += BANNER_HEIGHT;
       return y;
     },
     isOverlayOpen: () => Boolean(downloadManager?.isPanelOpen?.()),
@@ -2197,6 +2236,7 @@ export function createDesktopApp({
         status,
         routeLabel: resolveDesktopRouteLabel({ consoleInfo: item, status, vpnClient: activeVpnClient }),
         lastError: openTab ? openTab.lastError : health.lastError,
+        alert: openTab ? openTab.alert : health.alert,
         unreadCount: openTab ? openTab.unreadCount : health.unreadCount,
       };
     });
@@ -2254,7 +2294,7 @@ export function createDesktopApp({
       ? [{ label: '解锁 NoMoTo', click: () => { revealWindow(); void unlock(); } }]
       : snapshot.consoles.length
       ? snapshot.consoles.map(item => ({
-          label: `${item.status === 'offline' ? '○' : '●'} ${item.name}${item.unreadCount > 0 ? `（${item.unreadCount} 项待处理）` : item.status === 'offline' ? '（断线重连中）' : ''}`,
+          label: `${item.alert ? '○' : '●'} ${item.name}${item.unreadCount > 0 ? `（${item.unreadCount} 项待处理）` : item.alert ? '（断线重连中）' : ''}`,
           click: () => {
             if (!bindingStore.isBound(item.id)) return;
             revealWindow();

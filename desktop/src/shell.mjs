@@ -178,6 +178,7 @@ function mountShellUi() {
     offlineBanner: $('offline-banner'),
     offlineBannerText: $('offline-banner-text'),
     btnRetryTab: $('btn-retry-tab'),
+    btnSwitchTab: $('btn-switch-tab'),
     stage: $('shell-stage'),
     viewLocked: $('view-locked'),
     unlock: $('unlock-app'),
@@ -504,11 +505,11 @@ function mountShellUi() {
       tabEl.dataset.console = tab.consoleId;
 
       const dot = document.createElement('span');
-      dot.className = `dot ${tab.status === 'offline' ? 'err' : 'ok'}`;
+      dot.className = `dot ${tab.alert ? 'err' : 'ok'}`;
       tabEl.appendChild(dot);
 
       const label = document.createElement('span');
-      label.textContent = tab.status === 'offline' ? `${tab.name}（离线）` : tab.name;
+      label.textContent = tab.alert ? `${tab.name}（离线）` : tab.name;
       tabEl.appendChild(label);
 
       if (tab.unreadCount > 0) {
@@ -552,7 +553,7 @@ function mountShellUi() {
       titleLine.className = 'p-title-line';
 
       const dot = document.createElement('span');
-      dot.className = `dot ${item.status === 'offline' ? 'err' : item.tabOpen ? 'ok' : 'warn'}`;
+      dot.className = `dot ${item.alert ? 'err' : item.tabOpen ? 'ok' : 'warn'}`;
       titleLine.appendChild(dot);
 
       const strong = document.createElement('strong');
@@ -560,8 +561,8 @@ function mountShellUi() {
       titleLine.appendChild(strong);
 
       const badge = document.createElement('span');
-      badge.className = `badge ${item.status === 'offline' ? 'err' : item.tabOpen ? 'ok' : 'muted'}`;
-      badge.textContent = item.status === 'offline' ? '离线' : (item.tabOpen ? '已开标签' : '未开标签');
+      badge.className = `badge ${item.alert ? 'err' : item.tabOpen ? 'ok' : 'muted'}`;
+      badge.textContent = item.alert ? '离线' : (item.tabOpen ? '已开标签' : '未开标签');
       titleLine.appendChild(badge);
       meta.appendChild(titleLine);
 
@@ -706,10 +707,13 @@ function mountShellUi() {
     }
 
     const activeTab = (state.tabs || []).find(t => t.active) || null;
-    const showOffline = state.uiMode === 'tabs' && activeTab && activeTab.status === 'offline';
+    // 离线计时统一（PRD R1）：连续约 15 秒没有成功响应才出横幅，按原因写这台电脑没有网络或控制台没有回应。
+    const showOffline = state.uiMode === 'tabs' && activeTab && Boolean(activeTab.alert);
     els.offlineBanner.hidden = !showOffline;
     if (showOffline) {
-      els.offlineBannerText.textContent = `无法连接「${activeTab.name}」：${activeTab.lastError || '网络超时，正在自动重连'}。其他标签页不受影响。`;
+      els.offlineBannerText.textContent = activeTab.alert === 'network'
+        ? '这台电脑没有网络：请检查 Wi-Fi 或网线，恢复后自动刷新。其他标签页不受影响。'
+        : `控制台没有回应：${activeTab.name} 已 15 秒无响应，可能休眠、断电或断网。其他标签页不受影响。`;
     }
 
     els.viewFirst.hidden = state.uiMode !== 'bind-first';
@@ -886,6 +890,7 @@ function mountShellUi() {
   els.btnRetryTab.addEventListener('click', () => {
     if (currentState?.activeConsoleId) void controller.reconnectTab(currentState.activeConsoleId);
   });
+  els.btnSwitchTab?.addEventListener('click', () => { void controller.showManageView(); });
   els.chkLaunchLogin.addEventListener('change', () => {
     void controller.setLaunchAtLogin(els.chkLaunchLogin.checked);
   });

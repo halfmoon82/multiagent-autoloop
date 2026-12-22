@@ -754,6 +754,14 @@ const flush = async (rounds = 6) => {
   for (let i = 0; i < rounds; i += 1) await new Promise(resolve => setTimeout(resolve, 0));
 };
 
+// 离线计时统一（PRD R1）：把 Date.now 往后拨，模拟连续失败已满约 15 秒，返回还原函数。
+const shiftNow = () => {
+  const realNow = Date.now;
+  let offset = 0;
+  Date.now = () => realNow() + offset;
+  return { advance(ms) { offset += ms; }, restore() { Date.now = realNow; } };
+};
+
 function makeHubState({ cards = [], rules = [] } = {}) {
   return {
     state: {
@@ -1224,6 +1232,8 @@ test('app.mjs 保活横幅与安全门禁：锁屏不泄露，已渲染进入 un
   assert.ok(env.sessionStorage.getItem(`nomoto-todo-draft:${origin}:401`), '草稿已写入 sessionStorage');
 
   // 模拟连续断联直至进入 unreachable（触发 >= 6 次探测失败）
+  const clock = shiftNow();
+  t.after(() => clock.restore());
   serverDown = true;
   for (let i = 0; i < 6; i += 1) {
     env.document.getElementById('reconnect').click();
@@ -1232,7 +1242,14 @@ test('app.mjs 保活横幅与安全门禁：锁屏不泄露，已渲染进入 un
 
   const keepaliveBanner = env.document.querySelector('[data-keepalive-banner]');
   assert.ok(keepaliveBanner, '存在 [data-keepalive-banner] 非阻塞重连横幅');
+  assert.equal(keepaliveBanner.hidden, true, '连续失败不足 15 秒不出保活横幅');
+  assert.equal(contentEl.hidden, false, '不足 15 秒内容照常显示');
+  // 满约 15 秒仍无成功响应：再探测一次后才亮出横幅。
+  clock.advance(16000);
+  env.document.getElementById('reconnect').click();
+  await flush(6);
   assert.equal(keepaliveBanner.hidden, false, '进入 unreachable 后展示 [data-keepalive-banner]');
+  assert.match(keepaliveBanner.textContent, /控制台没有回应/, '满 15 秒控制台无响应按原因提示');
   assert.equal(contentEl.hidden, false, '已有首屏内容或未提交草稿时，进入 unreachable 仍保持 contentEl.hidden === false');
   assert.match(keepaliveBanner.textContent, /立即重试/, '横幅包含立即重试');
   assert.match(keepaliveBanner.textContent, /切换控制台/, '横幅包含切换控制台');
@@ -1319,6 +1336,7 @@ test('边界加固：冷启动首连失败不被偏好 checkbox 默认 value="on
       }
       return { ok: true, status: 200, json: async () => (makeHubState()[u.pathname.replace('/api/mobile/api/', '')] ?? {}) };
     });
+    const clock = shiftNow();
     try {
       env.window.location.hash = '#enter';
       await import(`${pathToFileURL(path.join(served, 'app.mjs')).href}?cold=${Date.now()}`);
@@ -1332,6 +1350,10 @@ test('边界加固：冷启动首连失败不被偏好 checkbox 默认 value="on
         env.document.getElementById('reconnect').click();
         await flush(6);
       }
+      assert.equal(env.document.getElementById('reconnect-panel').hidden, true, '首连失败不足 15 秒不出重连面板');
+      clock.advance(16000);
+      env.document.getElementById('reconnect').click();
+      await flush(6);
 
       const keepaliveBanner = env.document.querySelector('[data-keepalive-banner]');
       const reconnectPanel = env.document.getElementById('reconnect-panel');
@@ -1349,13 +1371,20 @@ test('边界加固：冷启动首连失败不被偏好 checkbox 默认 value="on
       serverDown = true;
       env.window.dispatchEvent(new env.FakeEvent('offline'));
       await flush(4);
-      assert.equal(keepaliveBanner.hidden, false, '已加载内容后进入 offline 立即展示非阻塞保活横幅');
+      assert.equal(keepaliveBanner.hidden, true, '系统断网不足 15 秒不出横幅，内容照常');
+      assert.equal(contentEl.hidden, false);
+      clock.advance(16000);
+      env.window.dispatchEvent(new env.FakeEvent('offline'));
+      await flush(4);
+      assert.equal(keepaliveBanner.hidden, false, '已加载内容后断网满约 15 秒展示非阻塞保活横幅');
+      assert.match(keepaliveBanner.textContent, /手机网络不通/, '系统断网按原因提示手机网络不通');
       const switchBtn = env.document.getElementById('keepalive-switch');
       switchBtn.click();
       await flush(4);
       assert.equal(reconnectPanel.hidden, false, 'offline 态点击保活横幅「切换控制台」应能立即展开控制台切换面板');
       assert.equal(contentEl.hidden, false, '展开切换面板期间仍不隐藏已有主内容区');
     } finally {
+      clock.restore();
       restore1();
     }
   }
