@@ -101,6 +101,7 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'admin-platform-models', method: 'GET', pattern: /^\/api\/mobile\/admin\/platform-models$/ },
   { key: 'admin-platform-models', method: 'PUT', pattern: /^\/api\/mobile\/admin\/platform-models$/ },
   { key: 'admin-platform-models-probe', method: 'POST', pattern: /^\/api\/mobile\/admin\/platform-models\/probe$/ },
+  { key: 'admin-platform-models-probe', method: 'GET', pattern: /^\/api\/mobile\/admin\/platform-models\/probe$/ },
   { key: 'session-queue-clear', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/queue\/clear$/ },
   { key: 'session-queue-update', method: 'PUT', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/queue\/([^/]+)$/ },
   { key: 'session-queue-move', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/queue\/([^/]+)\/move$/ },
@@ -623,10 +624,17 @@ async function adminPlatformModelsRoute(res, ctx, body, req) {
 }
 
 async function adminPlatformModelsProbeRoute(res, ctx, req) {
-  if (typeof ctx.oneClickProbe !== 'function') throw new WriteError(501, '当前控制台不支持一键探测');
-  const result = await ctx.oneClickProbe();
+  if (typeof ctx.startOneClickProbeJob !== 'function') throw new WriteError(501, '当前控制台不支持一键探测');
+  // 与网页同一任务语义：POST 开工回 202（整轮可能超 2 分钟，远程长连接会被入口掐断），GET 轮询取结果。
+  if (req.method === 'GET') {
+    const job = ctx.oneClickProbeJob?.();
+    if (job?.run) return jsonResponse(res, 200, { status: 'running' });
+    if (job?.result) return jsonResponse(res, 200, { status: 'done', result: job.result });
+    throw new WriteError(409, '还没有探测结果，请先开始探测');
+  }
+  ctx.startOneClickProbeJob();
   audit(ctx, req, 'admin.platform.models.probe', { sourceDeviceId: ctx.device.id });
-  jsonResponse(res, 200, result);
+  jsonResponse(res, 202, { status: 'running' });
 }
 
 // 服务重启：与网页 /api/admin/service-restart 同一 consoleRestartManager（互斥/门禁/审计一致），

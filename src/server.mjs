@@ -333,6 +333,19 @@ class RequestError extends Error { constructor(status, message) { super(message)
 // Host 为 publicHost（公网入口，终结 HTTPS）时 Origin 只认 https://<publicHost>；否则沿用本机同源口径，并额外允许 https://<publicHost>。
 // 一键配置（设计稿 ①–⑤）：真实探测 + 第三方评分 + 建议，只读不保存；同一控制台同一时刻只跑一轮，重复点击复用进行中的那轮。
 const oneClickRuns = new WeakMap();
+// 探测任务登记：整轮可能超过 2 分钟，远程入口（Cloudflare）对单条连接有总时长限制，挂起等整轮会被边缘掐断，
+// 所以 POST 只开工立即回 202，结果由 GET 轮询；最近一轮完成的完整结果保留到下一次开工。
+const oneClickJobs = new WeakMap();
+function startOneClickProbeJob(config) {
+  let job = oneClickJobs.get(config);
+  if (!job) { job = { run: null, result: null }; oneClickJobs.set(config, job); }
+  if (!job.run) {
+    job.run = runOneClickProbe(config)
+      .then(result => { job.result = result; })
+      .finally(() => { job.run = null; });
+  }
+  return job;
+}
 function runOneClickProbe(config) {
   if (oneClickRuns.has(config)) return oneClickRuns.get(config);
   const run = (async () => {
@@ -1799,6 +1812,13 @@ async function handleApi(config, req, res, url) {
     try { routing = buildEffectiveRouting({ rulesFile: config.rulesFile, detours: readDetours(config) }); } catch { routing = []; }
     return jsonResponse(res, 200, { ...payload, routing });
   }
+  // 一键探测轮询：POST（写路径）只开工回 202，这里返回进行中/最近一轮结果。
+  if (req.method === 'GET' && url.pathname === '/api/admin/platform-models/probe') {
+    const job = oneClickJobs.get(config);
+    if (job?.run) return jsonResponse(res, 200, { status: 'running' });
+    if (job?.result) return jsonResponse(res, 200, { status: 'done', result: job.result });
+    throw new RequestError(409, '还没有探测结果，请先点「探测并生成建议」');
+  }
   if (req.method === 'GET' && url.pathname === '/api/session-platforms') return jsonResponse(res, 200, { platforms: await sessionPlatformsAsync(config, config.platformCatalog ? { catalog: config.platformCatalog } : {}) });
   // 设计会话附带 designConfirm（设计稿确认卡状态）、designChallenge（灰/绿设计挑战就绪状态）与 designDispatch（已放行后派发调度会话就绪状态）。
   if (req.method === 'GET' && url.pathname === '/api/scheduling-sessions') {
@@ -2435,6 +2455,8 @@ async function handleApi(config, req, res, url) {
       device,
       config,
       oneClickProbe: () => runOneClickProbe(config),
+      startOneClickProbeJob: () => startOneClickProbeJob(config),
+      oneClickProbeJob: () => oneClickJobs.get(config),
       annotateDesignSession: async session => {
         if (!session || (session.kind || 'scheduling') !== 'design') return session;
         const withConfirm = config.designConfirm ? config.designConfirm.annotate([session]) : [session];
@@ -2711,7 +2733,16 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, record.phase === 'blocked' ? 409 : 202, publicRestart(record));
   }
   if (req.method === 'POST' && url.pathname === '/api/rules') return jsonResponse(res, 201, await saveRule(config, body, null));
-  if (req.method === 'POST' && url.pathname === '/api/admin/platform-models/probe') return jsonResponse(res, 200, await runOneClickProbe(config));
+  if (req.method === 'POST' && url.pathname === '/api/admin/platform-models/probe') {
+    startOneClickProbeJob(config);
+    return jsonResponse(res, 202, { status: 'running' });
+  }
+  if (req.method === 'GET' && url.pathname === '/api/admin/platform-models/probe') {
+    const job = oneClickJobs.get(config);
+    if (job?.run) return jsonResponse(res, 200, { status: 'running' });
+    if (job?.result) return jsonResponse(res, 200, { status: 'done', result: job.result });
+    throw new RequestError(409, '还没有探测结果，请先点「探测并生成建议」');
+  }
   if (req.method === 'PUT' && url.pathname === '/api/admin/platform-models') {
     // DAG 分档规则只为控制台已发现的 Git 项目生成；事件类型由 dagEventType 统一计算（与派发方一致）。
     const dagProjects = (await ensureKnownProjects(config, readRuleOptions(config).rules || [])).map(item => item.path);

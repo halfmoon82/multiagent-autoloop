@@ -513,13 +513,23 @@ test('平台与模型走设备鉴权移动网关：未绑定 401，绑定可读�
 // 回归：保存成功路径的审计动作名必须过 device-auth 的 /^[a-z][a-z.]{1,40}$/ 校验。
 // 曾用带连字符的 'admin.platform-models'，保存实际写盘成功后审计抛 400，
 // 手机端收到「请求无效」误以为保存失败（2026-11-23 真机事故）。
-test('平台与模型一键探测经移动网关：未绑定 401，绑定返回建议并留审计', async t => {
+test('平台与模型一键探测经移动网关：未绑定 401，绑定开工后轮询取建议并留审计', async t => {
   const ctx = await setup(t);
   const route = '/api/mobile/admin/platform-models/probe';
   assert.equal((await mobileFetch(ctx.url, route, { method: 'POST', body: {} })).status, 401);
   const res = await mobileFetch(ctx.url, route, { method: 'POST', token: ctx.deviceToken, body: {} });
-  if (res.status !== 200) assert.fail(await res.text());
-  const body = await res.json();
+  if (res.status !== 202) assert.fail(await res.text());
+  assert.equal((await res.json()).status, 'running');
+  let body = null;
+  for (let i = 0; i < 100; i += 1) {
+    const poll = await mobileFetch(ctx.url, route, { token: ctx.deviceToken });
+    if (poll.status !== 200) assert.fail(await poll.text());
+    const doc = await poll.json();
+    if (doc.status === 'done') { body = doc.result; break; }
+    assert.equal(doc.status, 'running');
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.ok(body, '轮询应拿到探测结果');
   assert.ok(Array.isArray(body.probes) && body.suggestion?.settings);
   assert.equal(body.scores.source, 'snapshot');
   const audit = JSON.parse(readFileSync(path.join(ctx.root, 'device-auth.json'), 'utf8')).audit || [];

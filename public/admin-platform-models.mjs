@@ -356,9 +356,17 @@ export function initAdmin({ api, toast }) {
     const run = oneClick.run + 1;
     oneClick = { ...oneClick, status: 'probing', error: '', run, started: Date.now() }; rerender();
     try {
-      const result = await api('/api/admin/platform-models/probe', { method: 'POST', body: '{}' });
-      if (oneClick.run !== run) return; // 已取消：丢弃这轮结果
-      oneClick = { ...oneClick, status: 'ready', result }; rerender();
+      // POST 立即开工回 202，结果轮询取：整轮可能超 2 分钟，远程入口对长连接有总时长限制，挂起等待会被掐断。
+      await api('/api/admin/platform-models/probe', { method: 'POST', body: '{}' });
+      if (oneClick.run !== run) return; // 已取消：停止轮询，服务端那轮继续跑完
+      for (;;) {
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        if (oneClick.run !== run) return;
+        const poll = await api('/api/admin/platform-models/probe', { method: 'GET' });
+        if (poll.status === 'done' && poll.result) {
+          oneClick = { ...oneClick, status: 'ready', result: poll.result }; rerender(); return;
+        }
+      }
     } catch (failure) {
       if (oneClick.run !== run) return;
       oneClick = { ...oneClick, status: oneClick.result ? 'ready' : 'idle', error: `探测失败：${failure.message}` }; rerender();

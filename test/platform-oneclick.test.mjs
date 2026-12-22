@@ -156,7 +156,7 @@ test('页面对比：只标出与草稿不同的格子，带原值与理由', ()
   assert.equal(Object.values(marks).filter(mark => mark.changed).length, 2);
 });
 
-test('接口：POST /api/admin/platform-models/probe 返回探测结果、评分来源与建议，不写配置', async t => {
+test('接口：POST 开工回 202，GET 轮询取探测结果、评分来源与建议，不写配置', async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'oneclick-api-')); t.after(() => rmSync(root, { recursive: true, force: true }));
   const rulesFile = path.join(root, 'rules.json');
   const rules = { sources: { local: { name: 'local' } }, agents: { claude: { name: 'Claude Code', worker: 'w', use: 'claude', access: 'full' }, 'codex-full': { name: 'Codex', worker: 'w', use: 'codex', access: 'full' } }, rules: [] };
@@ -171,13 +171,30 @@ test('接口：POST /api/admin/platform-models/probe 返回探测结果、评分
   };
   const server = createConsoleServer(config);
   const url = await listen(server); t.after(() => close(server));
-  const response = await fetch(`${url}/api/admin/platform-models/probe`, { method: 'POST', headers: { origin: url, 'x-console-request': '1', 'content-type': 'application/json' }, body: '{}' });
-  assert.equal(response.status, 200);
-  const body = await response.json();
+  const post = await fetch(`${url}/api/admin/platform-models/probe`, { method: 'POST', headers: { origin: url, 'x-console-request': '1', 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(post.status, 202, 'POST 只开工，应立即返回');
+  assert.equal((await post.json()).status, 'running');
+  // 进行中重复开工复用同一轮，不另起探测。
+  const again = await fetch(`${url}/api/admin/platform-models/probe`, { method: 'POST', headers: { origin: url, 'x-console-request': '1', 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(again.status, 202);
+  let body = null;
+  for (let i = 0; i < 100; i += 1) {
+    const poll = await fetch(`${url}/api/admin/platform-models/probe`, { headers: { origin: url, 'x-console-request': '1' } });
+    assert.equal(poll.status, 200);
+    const doc = await poll.json();
+    if (doc.status === 'done') { body = doc.result; break; }
+    assert.equal(doc.status, 'running');
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.ok(body, '轮询应拿到探测结果');
   assert.equal(body.scores.source, 'snapshot');
   assert.match(body.scores.attribution.text, /Epoch AI/);
   assert.ok(Array.isArray(body.probes));
   assert.ok(body.suggestion?.settings?.roles && body.suggestion.reasons);
   assert.equal(readFileSync(rulesFile, 'utf8'), JSON.stringify(rules), '探测不应改动 rules.json');
   assert.equal(existsSync(path.join(root, 'platform-models.json')), false, '探测不应保存设置');
+  // 完成后 GET 直接返回最近一轮结果；从未探测过的控制台给 409。
+  const cached = await fetch(`${url}/api/admin/platform-models/probe`, { headers: { origin: url, 'x-console-request': '1' } });
+  assert.equal(cached.status, 200);
+  assert.equal((await cached.json()).status, 'done');
 });
