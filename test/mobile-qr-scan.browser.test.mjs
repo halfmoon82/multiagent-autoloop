@@ -11,9 +11,12 @@ import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { encodeQr } from '../public/qr.mjs';
 import { decodeQrMatrix } from './qr-helpers.mjs';
+import { consoleTokenKey } from '../mobile/app/www/shell.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
-const payloadOf = seed => `autoloop://bind?token=${seed.repeat(64)}`;
+const legacyPayloadOf = seed => `autoloop://bind?token=${seed.repeat(64)}`;
+const payloadOf = (seed, route) => `autoloop://bind?route=${encodeURIComponent(route)}&peer=peer_${seed}&fp=fixture-${seed}&token=${seed.repeat(64)}`;
+const relayBindUrl = (route, peer) => `${route}/v1/relay/${encodeURIComponent(peer)}/api/mobile/bind`;
 
 const nativeInit = () => {
   window.Capacitor = {};
@@ -57,6 +60,7 @@ async function openBindPage(t, initScript, { keyed = false, publicHost = null } 
   const held = [];
   await page.route('**/api/mobile/bind', route => { held.push(route); });
   await page.goto(`${url}/mobile/`);
+  await page.locator('#bind-tab-remote').click();
   await page.locator('#scan-bind').waitFor({ state: 'visible' });
   if (keyed) await page.waitForFunction(() => document.getElementById('base-url').value === '');
   t.after(async () => { while (held.length) await held.pop().abort().catch(() => {}); });
@@ -68,8 +72,7 @@ for (const mode of ['camera', 'album', 'paste']) for (const keyed of [true, fals
     const ctx = await openBindPage(t, nativeInit, { keyed }); if (!ctx) return;
     const { page, held, deviceAuth, url, pageErrors } = ctx;
     const target = 'https://console.example.com:8443';
-    const qr = deviceAuth.createBinding('admin', { origin: target });
-    await page.locator('#base-url').fill(keyed ? '' : 'https://wrong.example.com/not-root');
+    const qr = deviceAuth.createBinding('admin', { vpn: { route: target, peerId: 'peer_fixture', fp: 'fixture-fingerprint' } });
     // 覆盖运行壳残留的地址：新码必须比该值优先。
     await page.evaluate(() => { window.AutoloopConsoleBase = 'https://stale.example.com'; });
     if (mode === 'paste') {
@@ -84,9 +87,10 @@ for (const mode of ['camera', 'album', 'paste']) for (const keyed of [true, fals
     await page.waitForTimeout(100);
     assert.equal(held.length, 1);
     const route = held.shift();
-    assert.equal(route.request().url(), `${target}/api/mobile/bind`);
+    assert.equal(route.request().url(), relayBindUrl(target, 'peer_fixture'));
     const body = route.request().postDataJSON();
-    assert.deepEqual(body, { token: qr.token, name: 'Android 设备', platform: 'Android' });
+    assert.equal(body.backupCode, qr.qrPayload);
+    assert.deepEqual({ name: body.name, platform: body.platform }, { name: 'Android 设备', platform: 'Android' });
     // 测试进程转发至假服务器；页面仍收到来自码内 origin 的响应，不访问公网。
     const response = await fetch(`${url}/api/mobile/bind`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: JSON.stringify(body) });
     assert.equal(response.status, 201);
@@ -98,27 +102,20 @@ for (const mode of ['camera', 'album', 'paste']) for (const keyed of [true, fals
       const keys = await page.evaluate(() => window.__keys);
       assert.equal(keys['current-console'], target);
       assert.equal(JSON.parse(keys.consoles)[0].origin, target);
-      assert.ok(keys['console.example.com:8443:device-token']);
+      assert.ok(keys[consoleTokenKey(target, 'peer_fixture')], '官方码凭证按 peer 派生键隔离保存');
       assert.ok(!keys['stale.example.com:device-token']);
     } else assert.equal(await page.evaluate(() => window.AutoloopConsoleBase), target);
     assert.deepEqual(pageErrors, []);
   });
 }
 
-test('旧码缺地址给兼容提示并聚焦地址，补齐后仍能绑定；错误码不回显', async t => {
+test('旧码明确拒绝且不发起绑定；错误码不回显', async t => {
   const ctx = await openBindPage(t, nativeInit, { keyed: true }); if (!ctx) return;
   const { page, held } = ctx;
-  await page.locator('#bind-payload').fill(payloadOf('a'));
+  await page.locator('#bind-payload').fill(legacyPayloadOf('a'));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status').textContent.includes('旧版绑定码'));
-  assert.equal(await page.evaluate(() => document.activeElement.id), 'base-url');
   assert.equal(held.length, 0);
-  await page.locator('#base-url').fill(ctx.url);
-  await page.locator('#bind-submit').click();
-  await page.waitForTimeout(100);
-  assert.equal(held.length, 1);
-  await held.shift().fulfill({ status: 410, contentType: 'application/json', body: JSON.stringify({ error: 'expired' }) });
-  await page.waitForFunction(() => document.getElementById('bind-status').textContent.includes('已过期'));
   const malicious = `https://console.example.com/mobile/#bind=${'b'.repeat(64)}&x=1`;
   await page.locator('#bind-payload').fill(malicious);
   await page.locator('#bind-submit').click();
@@ -166,18 +163,17 @@ test('浏览器：绑定请求在途时不能开始新扫码，旧请求结果�
   const ctx = await openBindPage(t, fakeCameraInit);
   if (!ctx) return;
   const { page, held, pageErrors } = ctx;
-  await page.locator('#base-url').fill('https://wrong.example.com/not-root');
-  await setQr(page, `${ctx.url}/mobile/#bind=${'a'.repeat(64)}`);
+  await setQr(page, payloadOf('a', ctx.url));
   await page.locator('#scan-bind').click();
   await page.waitForFunction(() => document.getElementById('bind-submit').disabled === true);
   await page.waitForFunction(() => document.getElementById('scan-video').hidden === true);
   assert.equal(held.length, 1, '第一个码已提交一次');
-  assert.equal(held[0].request().url(), `${ctx.url}/api/mobile/bind`);
+  assert.equal(held[0].request().url(), relayBindUrl(ctx.url, 'peer_a'));
   let snapshot = await state(page);
   assert.equal(snapshot.scanDisabled, true, '绑定请求在途期间扫码按钮必须保持禁用');
   assert.equal(snapshot.closes, 1);
   // 在途期间强行触发第二次扫码（绕过 disabled 的点击也必须无效）。
-  await setQr(page, payloadOf('b'));
+  await setQr(page, payloadOf('b', ctx.url));
   await page.evaluate(() => { const button = document.getElementById('scan-bind'); button.disabled = false; button.click(); });
   await page.waitForTimeout(300);
   snapshot = await state(page);
@@ -195,7 +191,7 @@ test('浏览器：绑定网络失败后失败原因留在状态行，之后才�
   const ctx = await openBindPage(t, fakeCameraInit);
   if (!ctx) return;
   const { page, held, pageErrors } = ctx;
-  await setQr(page, payloadOf('c'));
+  await setQr(page, payloadOf('c', ctx.url));
   await page.locator('#scan-bind').click();
   await page.waitForFunction(() => document.getElementById('bind-submit').disabled === true);
   assert.equal((await state(page)).scanDisabled, true);
@@ -206,7 +202,7 @@ test('浏览器：绑定网络失败后失败原因留在状态行，之后才�
   assert.equal(snapshot.submitDisabled, false);
   assert.ok(!snapshot.bindStatus.includes('绑定成功'), '失败时不得出现成功信号');
   // 重新扫码：只提交一次，成功后失败文案被清掉。
-  await setQr(page, payloadOf('d'));
+  await setQr(page, payloadOf('d', ctx.url));
   await page.locator('#scan-bind').click();
   await page.waitForFunction(() => document.getElementById('bind-submit').disabled === true);
   assert.equal(held.length, 1);
@@ -275,7 +271,7 @@ test('原生页面：相机/相册/手工共用忙守卫，Activity 暂停不取
   await page.waitForFunction(() => document.getElementById('scan-status').textContent.includes('已取消'));
   await page.locator('#album-bind').click();
   await page.waitForFunction(() => window.__native.calls.length === 2);
-  await page.evaluate(text => window.__native.replies.shift()({ text }), payloadOf('b'));
+  await page.evaluate(text => window.__native.replies.shift()({ text }), payloadOf('b', ctx.url));
   await page.waitForFunction(() => document.getElementById('bind-submit').disabled && document.getElementById('scan-status').textContent.includes('正在绑定'));
   assert.equal(held.length, 1);
   await page.evaluate(() => { for (const id of ['album-bind', 'scan-bind', 'bind-submit']) { const b = document.getElementById(id); b.disabled = false; b.click(); } });
@@ -294,7 +290,7 @@ test('原生页面：导航取消丢弃晚回调，图片错误/多码/权限拒
   await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
   await page.locator('#scan-bind').click();
   await page.waitForFunction(() => window.__native.calls.length === 2);
-  await page.evaluate(text => window.__native.replies.shift()({ text }), payloadOf('c'));
+  await page.evaluate(text => window.__native.replies.shift()({ text }), payloadOf('c', ctx.url));
   assert.equal(held.length, 0);
   await page.evaluate(() => window.__native.replies.shift()({ error: 'PERMISSION_DENIED' }));
   await page.waitForFunction(() => document.getElementById('scan-status').textContent.includes('权限被拒绝'));
@@ -332,8 +328,8 @@ test('浏览器相册：合成图片本地识别后仅提交绑定码，取消�
   assert.equal(held.length, 0);
   await page.locator('#album-bind').click();
   await page.waitForFunction(() => document.querySelector('input[accept="image/*"]'));
-  await page.locator('#base-url').fill('');
-  const { size, modules } = encodeQr(`${ctx.url}/mobile/#bind=${'e'.repeat(64)}`);
+  const payload = payloadOf('e', ctx.url);
+  const { size, modules } = encodeQr(payload);
   const dataUrl = await page.evaluate(({ size, modules }) => {
     const dim = (size + 8) * 8; const canvas = document.createElement('canvas'); canvas.width = canvas.height = dim;
     const ctx = canvas.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, dim, dim); ctx.fillStyle = '#000';
@@ -346,8 +342,8 @@ test('浏览器相册：合成图片本地识别后仅提交绑定码，取消�
   await page.waitForFunction(() => document.getElementById('bind-submit').disabled && document.getElementById('scan-status').textContent.includes('正在绑定'));
   assert.equal(held.length, 1);
   const body = held[0].request().postDataJSON();
-  assert.equal(held[0].request().url(), `${ctx.url}/api/mobile/bind`);
-  assert.equal(body.token, 'e'.repeat(64));
+  assert.equal(held[0].request().url(), relayBindUrl(ctx.url, 'peer_e'));
+  assert.equal(body.backupCode, payload);
   assert.ok(!JSON.stringify(body).includes('image/png'));
   await held.shift().fulfill({ status: 503, contentType: 'application/json', body: '{}' });
   await page.waitForFunction(() => document.getElementById('scan-status').textContent.includes('绑定未完成'));
@@ -362,7 +358,7 @@ test('浏览器相册：合成图片本地识别后仅提交绑定码，取消�
 test('新码绑定失败明确区分过期、无效、已用与网络错误，不回显 token 或误报成功', async t => {
   const ctx = await openBindPage(t, nativeInit, { keyed: true }); if (!ctx) return;
   const { page, held } = ctx;
-  const text = `${ctx.url}/mobile/#bind=${'f'.repeat(64)}`;
+  const text = payloadOf('f', ctx.url);
   for (const [status, expected] of [[410, '已过期'], [400, '无效'], [409, '已使用'], [null, '无法连接']]) {
     await page.locator('#album-bind').click();
     await page.waitForFunction(() => window.__native.replies.length === 1);

@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // 双端会话复制回归（Chromium）：覆盖短口令、围栏原文以及剪贴板降级反馈。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -56,7 +57,7 @@ async function openApp({ page, url, deviceAuth }, messages) {
   await page.route('**/api/mobile/api/session-archives', route => route.fulfill({ json: { sessions: [] } }));
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

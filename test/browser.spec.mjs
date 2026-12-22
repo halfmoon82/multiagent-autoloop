@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -1140,8 +1141,8 @@ try {
   console.log('PASS browser: header manual refresh busy state, toast time, admin reload, failure fallback reload without loop');
 
   // ===== 移动端 App 壳（wave-2）：绑定 → 生物识别门禁 → 安全连接 → 断线重连 → 授权失效重绑 =====
-  const qr = deviceAuth.createBinding('admin', { origin: url });
-  assert.equal(qr.qrPayload, `${url}/mobile/#bind=${qr.token}`);
+  const qr = deviceAuth.createBinding('admin', { vpn: { route: url, peerId: 'browser-peer', fp: 'browser-fingerprint' } });
+  assert.match(qr.qrPayload, /^autoloop:\/\/bind\?route=/);
 
   // 模拟 App 原生桥：生物识别结果可切换；设备凭证只放在安全存储桥里，不落 localStorage / DOM / 日志。
   await page.addInitScript(() => {
@@ -1157,19 +1158,16 @@ try {
 
   await page.goto(`${url}/mobile/`);
   await page.locator('#lock-screen').waitFor();
+  await page.locator('#bind-tab-remote').click();
   assert.equal(await page.locator('#app-main').isVisible(), false, '生物识别前主界面必须隐藏');
 
-  // 远程地址必须 HTTPS：明文 http 的非本机地址在绑定阶段直接给出可读错误。
-  const shellOrigin = await page.evaluate(() => window.location.origin);
-  await page.locator('#base-url').fill('http://console.example.com');
-  await page.locator('#bind-payload').fill(qr.token); // 旧码仍按备用地址的 HTTPS 边界校验。
+  // 旧版裸令牌明确拒绝，不能绕过官方通道协议。
+  await page.locator('#bind-payload').fill(qr.token);
   await page.locator('#bind-submit').click();
-  await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('HTTPS'));
-  assert.equal(await page.locator('#app-main').isVisible(), false, '不安全的地址不得建立连接');
-  await page.locator('#base-url').fill(shellOrigin);
+  await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('旧版绑定码'));
+  assert.equal(await page.locator('#app-main').isVisible(), false, '旧码不得建立连接');
 
-  await page.locator('#bind-name').fill('Mobile Shell 测试机');
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   assert.equal(await page.locator('#bind-payload').inputValue(), '', '一次性二维码内容绑定后即清空');
@@ -1185,7 +1183,7 @@ try {
   await page.locator('#app-main').waitFor({ state: 'visible' });
   await page.waitForFunction(() => document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接'));
   assert.equal(await page.locator('#lock-screen').isVisible(), false);
-  assert.ok((await page.locator('#device-name').innerText()).includes('Mobile Shell 测试机'), '只显示自身绑定信息');
+  assert.ok((await page.locator('#device-name').innerText()).includes('Android 设备'), '只显示自身绑定信息');
 
   // 重启 App（页面重载）：凭证已在安全存储里，必须回到「解锁」而不是再次要求绑定。
   await page.reload();
@@ -1206,7 +1204,7 @@ try {
 
   // 网页管理后台解除授权：移动端同一凭据立即失效，回锁定/重绑，主界面隐藏。
   const devices = await (await fetch(`${url}/api/devices`)).json();
-  const target = devices.devices.find(item => item.name === 'Mobile Shell 测试机');
+  const target = devices.devices.find(item => item.name === 'Android 设备');
   assert.ok(target, '新设备出现在网页管理后台');
   const revokeResponse = await fetch(`${url}/api/devices/${encodeURIComponent(target.id)}/revoke`, {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: '{}',
@@ -1226,10 +1224,11 @@ try {
   // 安全存储不可用（Keystore 失效等）：原生桥广播错误事件，绑定页必须给出可读的重新绑定指引，
   // 而不是停在一个毫无提示的绑定页（2026-11-24 真机：覆盖安装后 Keystore 失效，用户无从知晓原因）。
   // 重新走一次真实绑定拿到已授权凭证，再验证「重新绑定 / 退出」的二次确认与错误事件指引。
-  const qr2 = deviceAuth.createBinding('admin', { origin: url });
+  const qr2 = deviceAuth.createBinding('admin', { vpn: { route: url, peerId: 'browser-peer-2', fp: 'browser-fingerprint-2' } });
   await page.reload();
   await page.locator('#lock-screen').waitFor({ state: 'visible' });
-  await page.locator('#bind-payload').fill(qr2.qrPayload);
+  await page.locator('#bind-tab-remote').click();
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr2.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.evaluate(() => { window.__autoloopBiometricOutcome = 'success'; });
@@ -1258,8 +1257,8 @@ try {
   console.log('PASS browser: mobile shell bind, biometric gate, secure connection, reconnect, revoke rebind');
 
   // ===== 扫码绑定（qr-scan-bind）：假相机流喂真实 QR 帧 → 自带 vendor 解码 → 自动填入并提交绑定 =====
-  const scanQr = deviceAuth.createBinding('admin', { origin: url });
-  assert.equal(scanQr.qrPayload, `${url}/mobile/#bind=${scanQr.token}`);
+  const scanQr = deviceAuth.createBinding('admin', { vpn: { route: url, peerId: 'browser-scan-peer', fp: 'browser-scan-fingerprint' } });
+  assert.match(scanQr.qrPayload, /^autoloop:\/\/bind\?route=/);
   const scanMatrix = encodeQr(scanQr.qrPayload);
 
   // 假相机桥用页面里的模块矩阵画黑白帧；用 addInitScript 注入后重新导航到 /mobile/ 让其生效。
@@ -1292,6 +1291,7 @@ try {
   });
 
   await page.goto(`${url}/mobile/`);
+  await page.locator('#bind-tab-remote').click();
   await page.locator('#scan-bind').waitFor();
   await page.evaluate(matrix => { window.__scanMatrix = matrix; }, { size: scanMatrix.size, modules: scanMatrix.modules });
   assert.equal(await page.locator('#scan-video').isVisible(), false, '未扫码时取景框应隐藏');
@@ -1335,6 +1335,7 @@ try {
   const freshScanPage = async (mode, text) => {
     await page.evaluate(() => sessionStorage.removeItem('__fake_secure_token'));
     await page.goto(`${url}/mobile/`);
+    await page.locator('#bind-tab-remote').click();
     await page.locator('#scan-bind').waitFor({ state: 'visible' });
     const matrix = encodeQr(text);
     await page.evaluate(({ m, matrixValue }) => { window.__camMode = m; window.__scanMatrix = matrixValue; }, { m: mode, matrixValue: { size: matrix.size, modules: matrix.modules } });
@@ -1347,7 +1348,7 @@ try {
   page.on('request', request => { if (request.url().includes('/api/mobile/bind')) bindRequests.push(request.url()); });
 
   // 1) 识别成功但网络绑定失败：相机已关、取景框收起、失败原因在视口内，没有任何成功信号，且只提交一次。
-  const failQr = deviceAuth.createBinding('admin', { origin: url });
+  const failQr = deviceAuth.createBinding('admin', { vpn: { route: url, peerId: 'browser-fail-peer', fp: 'browser-fail-fingerprint' } });
   await freshScanPage('qr', failQr.qrPayload);
   await page.route('**/api/mobile/bind', route => route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }));
   bindRequests.length = 0;
@@ -1356,7 +1357,7 @@ try {
   await page.waitForFunction(() => document.getElementById('scan-status')?.textContent?.includes('绑定未完成'));
   const netFail = await scanStatusInViewport();
   assert.ok(netFail.visible, '绑定失败文案必须在手机视口内可见');
-  assert.match(netFail.text, /绑定失败（503）/);
+  assert.match(netFail.text, /无法连接控制台/);
   assert.equal(await page.locator('#scan-video').isVisible(), false, '失败后取景框收起');
   assert.equal(await page.evaluate(() => window.__camClosed), 1, '识别后相机恰好关闭一次');
   assert.equal(bindRequests.length, 1, '一次扫码只提交一次绑定');
@@ -1403,7 +1404,7 @@ try {
   assert.equal(errors.length, errorsBefore, '离开页面事件不得产生页面错误');
 
   // 5) 失败之后重新扫码可成功绑定（无残留状态），同时把页面恢复为后续回归期望的「已绑定待解锁」状态。
-  const retryQr = deviceAuth.createBinding('admin', { origin: url });
+  const retryQr = deviceAuth.createBinding('admin', { vpn: { route: url, peerId: 'browser-retry-peer', fp: 'browser-retry-fingerprint' } });
   await freshScanPage('qr', retryQr.qrPayload);
   bindRequests.length = 0;
   await page.locator('#scan-bind').click();

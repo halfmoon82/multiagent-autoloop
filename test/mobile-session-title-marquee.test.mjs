@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
@@ -35,7 +36,7 @@ async function openDetail(t) {
   await page.route('**/api/mobile/api/session-archives', route => route.fulfill({ json: { sessions: [] } }));
   await page.route('**/api/mobile/api/projects', route => route.fulfill({ json: { projects: [] } }));
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding('admin', { vpn: { route: url, peerId: 'title-peer', fp: 'title-fingerprint' } }).qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

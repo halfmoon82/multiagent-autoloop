@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BUILD_SCRIPT = path.join(ROOT, 'mobile', 'app', 'build-apk.mjs');
 const INDEX_HTML = path.join(ROOT, 'mobile', 'app', 'www', 'index.html');
+const SHELL_MJS = path.join(ROOT, 'mobile', 'app', 'www', 'shell.mjs');
 
 const MANIFEST_REL = path.join('android', 'app', 'src', 'main', 'AndroidManifest.xml');
 const VARS_REL = path.join('android', 'variables.gradle');
@@ -295,10 +296,11 @@ test('未授权时只提示并以退出码 2 拒绝，不改动任何文件', ()
   }
 });
 
-test('www/index.html 不烧死个人域名，地址字段仅供旧绑定码兼容', () => {
+test('www/index.html 不烧死个人域名，Android 明确拒绝旧绑定码', () => {
   const html = readFileSync(INDEX_HTML, 'utf8');
+  const shell = readFileSync(SHELL_MJS, 'utf8');
   assert.doesNotMatch(html, /auto\.socialmore\.net|打包版直接加载/);
-  assert.match(html, /旧版绑定码/);
+  assert.match(shell, /旧版绑定码已停用，请在控制台重新生成绑定码/);
 });
 
 // --- RED 9：原生权限与前台服务声明一次性合并进生成的 manifest ---

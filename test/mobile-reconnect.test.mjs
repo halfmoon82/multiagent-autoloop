@@ -1,3 +1,5 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
+import { consoleTokenKey } from '../mobile/app/www/shell.mjs';
 // console-hub 节点：断联重连状态机（纯逻辑，假时钟/假探测，不连网络）。
 // 覆盖：退避自动重连、持续连不上才进重连页、立即重试、回前台立即探测、页面请求失败立即探测、
 // 恢复后回原页（resumePage）、401 不重试、离线兜底探测、心跳与生命周期事件接线。
@@ -387,13 +389,13 @@ test('浏览器：连不上页和顶部指示器均可打开控制台列表，�
     if (new URL(route.request().url()).pathname === '/api/mobile/session') backupProbes += 1;
     return route.fulfill({ headers, json: { device: { name: '测试设备' }, consoleName: '家里' } });
   });
-  await context.addInitScript(({ origin, backup }) => {
+  await context.addInitScript(({ origin, backup, tokenKeys }) => {
     const key = value => `test-console:${value}`;
     const seeds = {
-      consoles: JSON.stringify([{ origin, name: '公司' }, { origin: backup, name: '家里' }]),
+      consoles: JSON.stringify([{ origin, name: '公司', peerId: 'primary-peer', lanOrigin: origin }, { origin: backup, name: '家里', peerId: 'backup-peer', lanOrigin: backup }]),
       'current-console': origin,
-      [`${new URL(origin).host}:device-token`]: 'primary-test-token',
-      [`${new URL(backup).host}:device-token`]: 'backup-test-token',
+      [tokenKeys[0]]: 'primary-test-token',
+      [tokenKeys[1]]: 'backup-test-token',
     };
     window.AutoloopConsoleStorage = {
       async nativeGet({ key: name }) { return { value: sessionStorage.getItem(key(name)) ?? seeds[name] ?? null }; },
@@ -405,7 +407,7 @@ test('浏览器：连不上页和顶部指示器均可打开控制台列表，�
       },
       async nativeSessionGet() { return { unlocked: true }; },
     };
-  }, { origin, backup });
+  }, { origin, backup, tokenKeys: [consoleTokenKey(origin, 'primary-peer'), consoleTokenKey(backup, 'backup-peer')] });
   const page = await context.newPage();
   await page.clock.install();
   await page.goto(`${origin}/mobile/`);
@@ -474,7 +476,7 @@ test('浏览器：中台不可达自动退避重连，持续连不上进重连�
     window.__onlineDispatches = 0;
     window.addEventListener('online', () => { window.__onlineDispatches += 1; });
   });
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

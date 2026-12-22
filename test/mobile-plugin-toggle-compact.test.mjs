@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -58,7 +59,7 @@ test('compact plugin toggle stays in the active context strip at phone widths', 
     window.AutoloopBiometric = { async verify() { return true; } };
   });
   await page.goto(url + '/mobile/');
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await expect(page.locator('#bind-status')).toContainText('绑定成功');
   await page.locator('#unlock').click();

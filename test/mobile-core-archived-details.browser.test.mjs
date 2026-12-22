@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // 浏览器回归（archived-dag-details）：App 总览「已归档」区每条显示摘要、创建日期、用量；缺失项走默认文案。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -56,7 +57,7 @@ test('浏览器：已归档区显示摘要、创建日期、用量（未上报�
     window.AutoloopBiometric = { async verify() { return true; } };
   });
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

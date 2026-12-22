@@ -5,7 +5,7 @@
 // ctx.hooks.consoles（app.mjs 装配的同一份 registry），渲染用本模块导出的 renderConsoleList。
 // 自定义名称：添加时填名、就地改名，名称优先地址作副标题，并同步给该控制台用于推送。
 import {
-  parseConsoleName, renameConsoleFor, CONSOLE_NAME_UNSET_HINT,
+  stageConsoleName, parseConsoleName, renameConsoleFor, CONSOLE_NAME_UNSET_HINT,
 } from '../shell.mjs';
 
 export const SETTINGS_SECTIONS = Object.freeze([
@@ -131,6 +131,35 @@ export function renderConsoleList(container, {
   }
 }
 
+/**
+ * 把「自定义名称」输入注入绑定卡：添加控制台的地址输入之前。app.mjs 的绑定流程不接收名称参数，
+ * 这里在填名时 stage 到 shell.mjs，提交时再 stage 一次（捕获阶段，先于绑定动作），由
+ * registry.addConsole 消费；成功后清空输入，不残留到下一次添加。名称只走本机安全存储。
+ */
+function injectConsoleNameField() {
+  const card = document.getElementById('bind-card');
+  if (!card || document.getElementById('console-custom-name')) return null;
+  const label = make(document, 'label', 'hint', '控制台自定义名称（可选，缺省显示地址）');
+  label.htmlFor = 'console-custom-name';
+  const input = make(document, 'input', 'console-custom-name-input');
+  input.id = 'console-custom-name';
+  input.type = 'text';
+  // 不静默截断：允许输入超长，由 parseConsoleName 给就地提示并按地址回落。
+  input.placeholder = '自定义名称（可选，缺省显示地址）';
+  input.autocomplete = 'off';
+  const note = make(document, 'span', 'console-name-note hint');
+  note.setAttribute('role', 'status');
+  const baseLabel = card.querySelector('label[for="base-url"]');
+  if (baseLabel) {
+    card.insertBefore(label, baseLabel);
+    card.insertBefore(input, baseLabel);
+    card.insertBefore(note, baseLabel);
+  } else {
+    card.append(label, input, note);
+  }
+  return { input, note };
+}
+
 /** 设置页「当前控制台」区块：插在设置页最上方，订阅同一数据源，切换/添加/移除/改名走同一组动作。 */
 function mountConsoleSection(ctx) {
   const page = document.getElementById('page-settings');
@@ -167,9 +196,33 @@ function mountConsoleSection(ctx) {
   const renameConsole = (origin, name) => run(() => renameConsoleFor(origin, name).then(() => { consoles().changed?.(); render(); }));
   add.addEventListener('click', () => run(() => consoles().addConsole()));
 
+  // 名称字段只注入一次；填名/改名都经 shell.mjs 的同一套校验口径。
+  const injected = injectConsoleNameField();
+  const nameInput = injected?.input || document.getElementById('console-custom-name');
+  const nameNote = injected?.note || document.querySelector('.console-name-note');
+  const stageName = () => {
+    if (!nameInput) return;
+    stageConsoleName(nameInput.value);
+    if (nameNote) nameNote.textContent = parseConsoleName(nameInput.value, document.getElementById('base-url')?.value || '').note;
+  };
+  nameInput?.addEventListener?.('input', stageName);
+  nameInput?.addEventListener?.('change', stageName);
+  // 捕获阶段先于 app.mjs 的提交监听：确保 addConsole 读到的是当前输入框里的名称。
+  document.addEventListener('click', event => {
+    if (event.target?.closest?.('#bind-submit')) stageName();
+  }, true);
+
+  let lastCount = null;
   const render = () => {
     const hub = consoles();
     const items = hub.list();
+    // 添加成功后清掉名称输入与暂存，避免上一次的名称残留到下一次添加。
+    if (lastCount !== null && items.length > lastCount) {
+      if (nameInput) nameInput.value = '';
+      stageConsoleName('');
+      if (nameNote) nameNote.textContent = '';
+    }
+    lastCount = items.length;
     const manageable = Boolean(hub.available);
     renderConsoleList(list, {
       consoles: items,

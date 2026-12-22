@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // App 会话列表断网韧性（2026-12-09 主人：隧道抖动时会话列表消失、要手动重试，要求自动恢复）。
 // 覆盖两条真浏览器路径：
 // ①读取失败时保留旧列表 + 横幅如实提示，网络恢复后自动重试补出新数据（全程无手动操作）；
@@ -58,7 +59,7 @@ async function setup(t) {
   });
   const qr = deviceAuth.createBinding();
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

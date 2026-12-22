@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // 浏览器回归（#842）：网页与 App 端 Agent 回复围栏文本块一键复制框。
 // 覆盖：1440x900 网页端与 402x874 App 端完整渲染、逐字复制（多行/缩进/>60 字）、块外引号口令共存、
 // 用户消息/普通引用/行内代码/未闭合围栏不出框、纯文本防 XSS、剪贴板降级成功与双失败「复制失败」态。
@@ -182,8 +183,8 @@ try {
     });
     await page.goto(`${url}/mobile/`);
     await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-    await page.locator('#base-url').fill(url);
-    await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+
+    await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
     await page.locator('#bind-submit').click();
     await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
     await page.locator('#unlock').click();

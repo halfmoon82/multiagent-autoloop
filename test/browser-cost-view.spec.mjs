@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -46,8 +47,8 @@ try {
         window.AutoloopBiometric = { verify: async () => true };
       });
       await page.goto(url + '/mobile/');
-      await page.locator('#base-url').fill(url);
-      await page.locator('#bind-payload').fill(binding.qrPayload);
+
+      await page.locator('#bind-payload').fill(await officialMobilePayload(page, binding.qrPayload));
       await page.locator('#bind-submit').click();
       await page.waitForFunction(() => document.getElementById('bind-status')?.textContent.includes('绑定成功'));
       await page.locator('#unlock').click();
