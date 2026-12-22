@@ -73,7 +73,7 @@ test('Mac 控制台/Hub 检查更新映射到设备只读镜像路由，不撞 A
   assert.equal(desktopDevicePath('GET', '/api/update-check'), '/api/mobile/console-update-check');
   assert.equal(desktopDevicePath('GET', '/api/hub-update-check'), '/api/mobile/hub-update-check');
   assert.equal(desktopDevicePath('POST', '/api/admin/platform-models/probe'), '/api/mobile/admin/platform-models/probe');
-  assert.equal(desktopDevicePath('GET', '/api/admin/platform-models/probe'), null);
+  assert.equal(desktopDevicePath('GET', '/api/admin/platform-models/probe'), '/api/mobile/admin/platform-models/probe');
   assert.equal(desktopDevicePath('POST', '/api/update-check'), null);
   assert.equal(desktopDevicePath('POST', '/api/hub-update-check'), null);
   assert.equal(desktopDevicePath('POST', '/api/scheduling-sessions'), '/api/mobile/sessions');
