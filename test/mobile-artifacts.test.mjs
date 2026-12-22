@@ -970,3 +970,114 @@ test('下载走官方 VPN 点对点/中转通道：HTTP 局域网基址与中转
   assert.ok(bad.browser.error, '缺少产物路径时拒绝下载');
   assert.equal(bad.effects.length, 0);
 });
+
+// ---------------------------------------------------------------------------
+// artifact-all-types（PRD R8 / §9.2）：全类型产物、显式优先、超下载上限标注「超过上限」且禁用下载。
+// ---------------------------------------------------------------------------
+test('移动端产物服务：列出 parquet/exe/mp3/无扩展名、显式交付排前、标注超 300MB 下载上限', async () => {
+  const ws = mkdtempSync(path.join(tmpdir(), 'mobile-all-types-'));
+  mkdirSync(path.join(ws, 'out'), { recursive: true });
+  writeFileSync(path.join(ws, 'out', 'table.parquet'), Buffer.from([0x50, 0x41, 0x52, 0x31]));
+  writeFileSync(path.join(ws, 'out', 'tool.exe'), Buffer.from([0x4d, 0x5a, 0x90, 0x00]));
+  writeFileSync(path.join(ws, 'out', 'voice.mp3'), Buffer.from([0x49, 0x44, 0x33]));
+  writeFileSync(path.join(ws, 'Makefile'), 'all:\n\techo ok\n');
+
+  const olderAt = '2026-12-01T00:00:00.000Z';
+  const many = Array.from({ length: 52 }, (_, i) => ({
+    path: `out/gen-${String(i + 1).padStart(2, '0')}.bin`,
+    name: `gen-${String(i + 1).padStart(2, '0')}.bin`,
+    size: 16,
+    at: new Date(Date.parse('2026-12-20T00:00:00Z') + i * 1000).toISOString(),
+    kind: 'file',
+  }));
+  const sessions = {
+    async list() {
+      return [
+        { id: 's-many', cwd: ws, prompt: '批量产出' },
+        { id: 's-exp', cwd: ws, prompt: '全类型与显式交付' },
+      ];
+    },
+    async listSessionArtifacts(id) {
+      if (id === 's-many') return many;
+      return [
+        { path: 'out/table.parquet', name: 'table.parquet', size: 4, at: olderAt, kind: 'file', explicit: true },
+        { path: 'out/tool.exe', name: 'tool.exe', size: 4, at: '2026-12-20T01:00:00.000Z', kind: 'file' },
+        { path: 'out/voice.mp3', name: 'voice.mp3', size: 3, at: '2026-12-20T01:00:01.000Z', kind: 'file' },
+        { path: 'Makefile', name: 'Makefile', size: 13, at: '2026-12-20T01:00:02.000Z', kind: 'file' },
+        { path: 'out/giant.bin', name: 'giant.bin', size: 301 * 1024 * 1024, at: '2026-12-20T01:00:03.000Z', kind: 'file', overDownloadLimit: true },
+      ];
+    },
+    async resolveSessionDownload(id, rel) { return resolveDownload(ws, rel); },
+  };
+  const ctx = { config: { schedulingSessions: sessions }, device: { id: 'dev' } };
+  const req = { method: 'GET', headers: { origin: 'https://auto.example', host: 'auto.example', 'x-console-request': '1', 'x-device-token': 'dev' } };
+  async function call(p) {
+    const res = {
+      status: null, body: null,
+      writeHead(status, headers) { this.status = status; this.headers = headers; },
+      end(body) { this.body = body; },
+    };
+    assert.equal(handleMobileWrite(req, res, new URL('https://auto.example' + p), ctx), true, p);
+    for (let i = 0; i < 40 && res.body === null; i += 1) await new Promise(r => setTimeout(r, 2));
+    return { status: res.status, data: JSON.parse(String(res.body)) };
+  }
+
+  const globalRes = await call('/api/mobile/artifacts');
+  assert.equal(globalRes.status, 200);
+  assert.equal(globalRes.data.files.length, 50, '全局产物列表最终截断到 50 项');
+  assert.equal(globalRes.data.files[0].path, 'out/table.parquet', '显式交付物在跨会话汇总中排在最前不被挤出');
+  const giantGlobal = globalRes.data.files.find(f => f.path === 'out/giant.bin');
+  assert.ok(giantGlobal && giantGlobal.overDownloadLimit === true, '超下载上限标记保留');
+
+  const sessRes = await call('/api/mobile/sessions/s-exp/artifacts');
+  assert.equal(sessRes.status, 200);
+  for (const name of ['table.parquet', 'tool.exe', 'voice.mp3', 'Makefile', 'giant.bin']) {
+    assert.ok(sessRes.data.files.some(f => f.name === name), `会话产物列表含 ${name}`);
+  }
+  assert.equal(sessRes.data.files.find(f => f.name === 'giant.bin').overDownloadLimit, true);
+});
+
+test('mount 安卓产物页：列出全类型可下载；超 300MB 文件标「超过上限」且禁用下载', () => {
+  const doc = fakeDoc();
+  const root = doc.add('page-artifacts');
+  const win = { innerWidth: 390, location: { origin: 'https://auto.example' }, addEventListener() {}, removeEventListener() {} };
+  const downloads = [];
+  const allTypes = [
+    { id: 't1', path: 'out/table.parquet', name: 'table.parquet', size: 1024, sessionId: 's1', task: '数据' },
+    { id: 't2', path: 'out/tool.exe', name: 'tool.exe', size: 2048, sessionId: 's1', task: '工具' },
+    { id: 't3', path: 'out/voice.mp3', name: 'voice.mp3', size: 4096, sessionId: 's1', task: '音频' },
+    { id: 't4', path: 'Makefile', name: 'Makefile', size: 256, sessionId: 's1', task: '构建' },
+    { id: 't5', path: 'out/giant.bin', name: 'giant.bin', size: 301 * 1024 * 1024, sessionId: 's1', task: '大文件', overDownloadLimit: true },
+  ];
+  const ctx = {
+    client: {},
+    state: {},
+    hooks: {
+      artifacts: () => allTypes,
+      download(url, name) { downloads.push([url, name]); return Promise.resolve({ started: true }); },
+    },
+  };
+  mountArtifactsPage(ctx, { doc, win, feature: artifactsFeature });
+  const listText = elText(root);
+  for (const name of ['table.parquet', 'tool.exe', 'voice.mp3', 'Makefile', 'giant.bin']) {
+    assert.ok(listText.includes(name), `列表显示 ${name}`);
+  }
+  const giantRow = buttonsNamed(root, 'giant.bin')[0];
+  assert.ok(giantRow, '超限文件照常列出');
+  assert.match(giantRow.textContent, /超过上限/, '列表行标注「超过上限」');
+
+  // 普通非白名单类型可正常下载
+  buttonsNamed(root, 'table.parquet')[0].click();
+  buttonsNamed(root, '下载')[0].click();
+  assert.equal(downloads.length, 1);
+  assert.equal(downloads[0][1], 'table.parquet');
+
+  // 超限文件进入详情：标「超过上限」且禁用下载，点击不触发 hooks.download
+  buttonsNamed(root, '返回列表')[0].click();
+  buttonsNamed(root, 'giant.bin')[0].click();
+  assert.match(elText(root), /超过上限/, '详情区标注「超过上限」');
+  const dlBtns = collect(root).filter(n => n.tag === 'button' && String(n.getAttribute('class') || '').includes('artifacts-download'));
+  assert.ok(dlBtns.length > 0 && dlBtns.every(b => b.disabled === true || b.getAttribute('disabled') !== null), '超限文件下载按钮禁用');
+  for (const b of dlBtns) b.click();
+  assert.equal(downloads.length, 1, '点击超限文件按钮不得触发下载');
+});

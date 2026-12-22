@@ -385,6 +385,7 @@ test('管理页展示长中转地址码：独立解码一致、静区保留、�
   await page.route('**/api/devices/bindings', route => route.fulfill({ status: 201, json: { qrPayload: binding.qrPayload, backupCode: binding.backupCode, bindingId: binding.bindingId, expiresAt: binding.expiresAt } }));
   await page.goto(url);
   await page.locator('.header-actions [data-go="devices"]').click();
+  await page.locator('#device-mode-remote').click();
   await page.locator('#device-qr-create').click();
   await page.waitForFunction(() => document.querySelector('#device-qr .qr-grid span'));
   const rendered = await page.evaluate(() => {
@@ -406,6 +407,6 @@ test('管理页展示长中转地址码：独立解码一致、静区保留、�
     assert.equal(layout.overflow, false);
     assert.ok(layout.right <= width && layout.cell > 0);
     assert.ok(layout.quiet >= layout.cell * 4 - 0.1);
-    await page.screenshot({ path: path.resolve(`work/address-fix-qr-${width}.png`), fullPage: true });
+    await page.screenshot({ path: path.join(tmpdir(), `address-fix-qr-${width}.png`), fullPage: true });
   }
 });

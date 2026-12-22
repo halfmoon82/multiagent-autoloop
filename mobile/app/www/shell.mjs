@@ -211,9 +211,14 @@ export function createTokenStore({ secureStorage = null } = {}) {
 }
 
 // 系统生物识别门禁：只认 App 注入的原生桥或测试注入的验证器。
-// 没有任何可用生物识别时明确失败，绝不静默放行——「生物识别失败不进入主界面」。
+// 自动放行只信原生桥明确确认设备没有任何系统锁。
 export function createBiometricGate({ verifier = null, bridge = null } = {}) {
   return {
+    async canAutoUnlock() {
+      const source = bridge || (typeof globalThis !== 'undefined' ? globalThis.AutoloopBiometric : null);
+      if (!source || typeof source.isUnprotected !== 'function') return false;
+      try { return (await source.isUnprotected()) === true; } catch { return false; }
+    },
     async verify() {
       if (verifier) return Boolean(await verifier());
       const source = bridge || (typeof globalThis !== 'undefined' ? globalThis.AutoloopBiometric : null);

@@ -1106,7 +1106,7 @@ function boot() {
     if (!hub.booted) hub.booted = hub.registry.current(); // 首启：本页还没连过任何控制台，无需重建
     hub.adding = false;
     hub.enterAfterUnlock = true;
-    return '绑定成功，请通过生物识别解锁';
+    return '绑定成功，请通过系统验证解锁';
   }
 
   async function doBind(payloadText) {
@@ -1139,12 +1139,13 @@ function boot() {
         singleVpnPeerMeta = res;
         activeRouteMode = 'relay';
         client = null;
-        bindMessage = '绑定成功，请通过生物识别解锁';
+        bindMessage = '绑定成功，请通过系统验证解锁';
       }
       els.bindPayload.value = ''; // 一次性二维码内容不留在输入框里
       hub.storageFailed = false;
       state.lockError = null;
       render();
+      await tryAutomaticUnlock();
       return true;
     } catch (error) {
       bindMessage = error?.message || '绑定失败，请检查二维码是否有效或已过期';
@@ -1247,8 +1248,9 @@ function boot() {
       activeRouteMode = res.lanOrigin ? 'p2p' : 'relay';
       client = null;
       if (els.wifiPairCode) els.wifiPairCode.value = '';
-      bindMessage = '同 Wi-Fi 6 位码配对成功（已同时开通内外网凭证），请通过生物识别解锁';
+      bindMessage = '同 Wi-Fi 6 位码配对成功，请通过系统验证解锁';
       render();
+      await tryAutomaticUnlock();
     } catch (error) {
       bindMessage = error?.message || '6 位对位码验证失败，请核对电脑屏幕上的数字';
       render();
@@ -1334,13 +1336,19 @@ function boot() {
   window.addEventListener('pagehide', stopCurrentScan);
   window.addEventListener('beforeunload', stopCurrentScan);
 
+  async function tryAutomaticUnlock() {
+    const token = state.token;
+    if (!token || state.phase !== 'locked' || !(await biometric.canAutoUnlock())) return;
+    if (state.token === token && state.phase === 'locked') els.unlock.click();
+  }
+
   els.unlock.addEventListener('click', async () => {
     state.beginUnlock();
     render();
     try {
       startup.mark('unlock-start');
       const ok = await startup.span('unlock-verify', () => biometric.verify());
-      if (!ok) { state.unlockFailure('生物识别未通过，请重试'); render(); return; }
+      if (!ok) { state.unlockFailure('系统验证未通过，请重试'); render(); return; }
       state.unlockSuccess();
       if (hub.enabled) {
         void hub.storage.markSessionUnlocked(true);
@@ -1844,11 +1852,12 @@ function boot() {
         }
       }
       render();
+      await tryAutomaticUnlock();
       return;
     }
     if (state.token) return; // 等待期间用户已手动绑定
     const stored = await tokenStore.get();
-    if (typeof stored === 'string' && stored) { state.setToken(stored); render(); }
+    if (typeof stored === 'string' && stored) { state.setToken(stored); render(); await tryAutomaticUnlock(); }
   })().catch(() => {});
 }
 

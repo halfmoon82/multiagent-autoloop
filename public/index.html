@@ -10,6 +10,10 @@
   <link rel="stylesheet" href="/dag.css">
   <link rel="stylesheet" href="/archive.css">
   <link rel="stylesheet" href="/brand.css">
+  <link rel="stylesheet" href="/harmony-topbar.css">
+  <link rel="stylesheet" href="/harmony-dag.css">
+  <link rel="stylesheet" href="/harmony-session.css">
+  <link rel="stylesheet" href="/artifact-preview.css">
 </head>
 <body>
   <header class="topbar">
@@ -115,14 +119,14 @@
             <span class="subtle">同网发现和远端连接共用此通道</span>
           </div>
           <div class="panel-heading-actions">
-            <span id="device-vpn-status" class="status">未启用 · 自有域名或本机模式</span>
-            <button id="device-vpn-toggle" class="button secondary" type="button">开启官方免域名通道</button>
+            <span id="device-vpn-status" class="status">未启用</span>
+            <button id="device-vpn-toggle" class="button secondary" type="button">开启连接通道</button>
           </div>
         </div>
         <div id="device-vpn-body" class="list"></div>
       </section>
       <div class="work-grid">
-        <section class="panel"><div class="panel-heading"><h2>绑定新设备</h2><span class="subtle">一次性授权 · 10 分钟内有效</span></div><div class="device-bind-actions"><button id="device-pair-create" class="button primary" type="button">同一 Wi-Fi：生成对位码</button><button id="device-qr-create" class="button secondary" type="button">远端：生成绑定二维码</button></div><div id="device-qr" class="device-qr" hidden></div></section>
+        <section class="panel"><div class="panel-heading"><h2>绑定新设备</h2><span class="subtle">一次性授权 · 10 分钟内有效</span></div><div class="device-mode" role="tablist" aria-label="绑定方式"><button id="device-mode-wifi" type="button" role="tab" aria-selected="true">同一 Wi-Fi</button><button id="device-mode-remote" type="button" role="tab" aria-selected="false">远程连接</button></div><div class="device-bind-actions"><button id="device-pair-create" class="button primary" type="button">生成 6 位码</button><button id="device-qr-create" class="button primary" type="button" hidden>生成二维码</button></div><div id="device-qr" class="device-qr" aria-live="polite" hidden></div></section>
         <section class="panel"><div class="panel-heading"><h2>已绑定设备</h2><span class="subtle" id="device-count-label">共 0 台</span></div><div id="device-list" class="list"></div></section>
       </div>
       <section class="panel"><div class="panel-heading"><h2>审计记录</h2><span class="subtle">生成二维码、绑定、重命名、解除均可追溯</span></div><div id="device-audit" class="list"></div></section>

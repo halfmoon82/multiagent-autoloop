@@ -134,6 +134,15 @@ const FILES = new Map([
   ['/session-plugins.mjs', ['session-plugins.mjs', 'text/javascript; charset=utf-8']],
   ['/update-check.mjs', ['update-check.mjs', 'text/javascript; charset=utf-8']],
   ['/notify-banner.mjs', ['notify-banner.mjs', 'text/javascript; charset=utf-8']],
+  ['/harmony-topbar.mjs', ['harmony-topbar.mjs', 'text/javascript; charset=utf-8']],
+  ['/harmony-dag.mjs', ['harmony-dag.mjs', 'text/javascript; charset=utf-8']],
+  ['/harmony-session.mjs', ['harmony-session.mjs', 'text/javascript; charset=utf-8']],
+  ['/artifact-preview.mjs', ['artifact-preview.mjs', 'text/javascript; charset=utf-8']],
+  ['/connection-state.mjs', ['connection-state.mjs', 'text/javascript; charset=utf-8']],
+  ['/harmony-topbar.css', ['harmony-topbar.css', 'text/css; charset=utf-8']],
+  ['/harmony-dag.css', ['harmony-dag.css', 'text/css; charset=utf-8']],
+  ['/harmony-session.css', ['harmony-session.css', 'text/css; charset=utf-8']],
+  ['/artifact-preview.css', ['artifact-preview.css', 'text/css; charset=utf-8']],
 ]);
 // 移动端壳资源（独立前端，不与 public/ 网页控制台混用）：固定白名单，不读取任意路径。
 const MOBILE = path.join(MODULE_DIR, '..', 'mobile', 'app', 'www');
@@ -2758,6 +2767,7 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)\/move$/))) return jsonResponse(res, 200, await config.schedulingSessions.moveQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.direction || '')));
   if (req.method === 'DELETE' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.removeQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)\/steer$/))) return jsonResponse(res, 200, await config.schedulingSessions.steerQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2])));
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/switch-platform$/))) return jsonResponse(res, 200, await config.schedulingSessions.switchPlatform(decodeURIComponent(match[1]), { platform: body.platform == null || body.platform === '' ? null : String(body.platform) }));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/close$/))) return jsonResponse(res, 200, await config.schedulingSessions.close(decodeURIComponent(match[1])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/permissions\/([^/]+)$/))) return jsonResponse(res, 200, config.schedulingSessions.answerPermission(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.choice || '')));
   // design:confirm-by-click 网页点设计稿确认卡：确认 / 需要修改，来源记 web。
@@ -3405,6 +3415,7 @@ export function createConsoleServer(config, schedulingSessions) {
   });
   // 会话新回复与后台源码体检确认卡的事件源：启动脚本手里只有原始 config，故由 server 暴露只读列表与通知器绑定。
   server.schedulingSessions = schedulingSessions;
+  server.hubSnapshot = hubSnapshot;
   server.sessionDecisions = sessionDecisions;
   server.cardRouting = cardRouting;
   server.cardDelegateStore = cardDelegateStore;

@@ -192,7 +192,7 @@ const hub = await fakeHub((req, res) => {
 // 台账改读本地中台库：用同一份夹具轮次注入读取器（含历史页与首页在跑轮次）。
 const usageRuns = async (after, limit) => [...(snapshot.runs || []), ...historyRuns].filter(run => Number(run.id) > after).sort((a, b) => Number(a.id) - Number(b.id)).slice(0, limit);
 const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
-const consoleServer = createConsoleServer({ hubUrl: hub.url, ownerKey: 'not-returned', sourceKey: 'source-key', rulesFile, cliPath, root, projectRoots: [root], usageRuns, deviceAuth, wifiPair: { allowLoopback: true, bindHost: '127.0.0.1', udpPort: 0 }, appVpn: { lanBindHost: '127.0.0.1' } }, schedulingSessions);
+const consoleServer = createConsoleServer({ hubUrl: hub.url, ownerKey: 'not-returned', sourceKey: 'source-key', rulesFile, cliPath, root, projectRoots: [root, demoRepo], usageRuns, deviceAuth, wifiPair: { allowLoopback: true, bindHost: '127.0.0.1', udpPort: 0 }, appVpn: { lanBindHost: '127.0.0.1' } }, schedulingSessions);
 const url = await listen(consoleServer);
 let context;
 try {
@@ -1079,6 +1079,9 @@ try {
   await page.locator('#device-list .list-row').filter({ hasText: 'Browser Test Phone' }).getByText('已解除').waitFor();
   assert.ok((await page.locator('#device-audit').innerText()).includes('解除授权'), 'revoke is audited');
   assert.equal(await page.locator('#device-qr-token').count(), 0, 'no binding code is rendered after revoke');
+  // 后续浏览器壳测试走假中转，不能继承跨端口的局域网通道。
+  await page.locator('#device-vpn-toggle').click();
+  await page.getByRole('button', { name: '开启连接通道' }).waitFor();
   await page.screenshot({ path: path.join(output, 'console-mobile.png'), fullPage: true });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.deepEqual(errors, []);
@@ -1174,7 +1177,7 @@ try {
 
   // 生物识别失败：不得进入主界面。
   await page.locator('#unlock').click();
-  await page.waitForFunction(() => document.getElementById('lock-error')?.textContent?.includes('生物识别'));
+  await page.waitForFunction(() => document.getElementById('lock-error')?.textContent?.includes('系统验证未通过'));
   assert.equal(await page.locator('#app-main').isVisible(), false, '生物识别失败不得进入主界面');
 
   // 生物识别成功：进入主界面，读取自身绑定信息并建立安全连接。

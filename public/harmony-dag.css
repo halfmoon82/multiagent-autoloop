@@ -1,0 +1,4 @@
+/* 华为 Pura X Max 原生鸿蒙壳：DAG 导航项与 DAG 页舞台样式 */
+.harmony-dag-nav{display:none}
+html[data-shell="harmony"] .navigation [data-view="dag"]{order:3}
+html[data-shell="harmony"] .navigation [data-view="dag"]::before{content:"◎"}

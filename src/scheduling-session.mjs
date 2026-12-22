@@ -19,7 +19,8 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 import { ArchiveError, ARCHIVE_SUMMARY, isArchiveId, SessionArchive, toArchiveSummary } from './session-archive.mjs';
-import { readArtifact, resolveDownload, resolveSessionArtifacts, snapshotArtifacts, diffArtifactSnapshots, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
+import { isQuotaNotice, parseSwitchPlatformCommand, platformLabelFor, resolveCommandTarget, buildSwitchPrompt } from './session-platform-switch.mjs';
+import { compareArtifacts, listExplicitSessionArtifacts, readArtifact, resolveDownload, resolveSessionArtifacts, snapshotArtifacts, diffArtifactSnapshots, validateArtifactPath, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { PONYTAIL_DEV_PROMPT, PONYTAIL_DESIGN_PROMPT } from './ponytail-guide.mjs';
@@ -52,6 +53,16 @@ import { loadEnabledAcpMcpServers } from './session-plugins.mjs';
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 // 单会话产物清单上限：长期会话只保留最近改动，避免清单无限增长。
 const MAX_TRACKED_ARTIFACTS = 100;
+function isSafeArchivedArtifactPath(relPath, maxDepth = MAX_DEPTH) {
+  const raw = String(relPath ?? '');
+  if (!raw || raw.includes('\0') || path.isAbsolute(raw) || /^[A-Za-z]:/.test(raw) || raw.startsWith('/') || raw.startsWith('\\')) return false;
+  const normalized = raw.replace(/\\/g, '/');
+  const segments = normalized.split('/');
+  if (!segments.length || segments.length > maxDepth) return false;
+  if (segments.some(seg => !seg || seg === '.' || seg === '..' || seg.startsWith('.') || EXCLUDED_DIRS.has(seg))) return false;
+  if (segments.slice(0, -1).some(seg => path.extname(seg).toLowerCase() === '.app')) return false;
+  return true;
+}
 const REPOSITORY_ROOT = path.resolve(MODULE_DIR, '..');
 export const DEFAULT_ADAPTER_PATH = path.join(REPOSITORY_ROOT, 'node_modules', '@agentclientprotocol', 'codex-acp', 'dist', 'index.js');
 export const DEFAULT_CLAUDE_ADAPTER_PATH = path.join(REPOSITORY_ROOT, 'node_modules', '@agentclientprotocol', 'claude-agent-acp', 'dist', 'index.js');
@@ -258,11 +269,10 @@ const listExt = (set) => [...set].join(' ');
 export const ARTIFACT_OUTPUT_PROMPT = [
   '【产物输出纪律】',
   '- 主人在本控制台的会话「产物」页看你的交付。凡是需要主人确认的内容，以及需要主人审阅、打开看、下载安装的东西（设计稿、方案、PRD/Spec、预览页、报告、APK、安装包），都必须出现在产物页；没出现在产物页，等于没有交付。',
-  `- 产物页的发现规则：只认本会话开始后新建或修改的文件；只扫工作目录下 ${MAX_DEPTH} 层（根目录、docs/、docs/子目录/ 依次是第 1、2、3 层，再往下的文件看不到）；最多列 ${MAX_FILES} 个，超出的可能不显示，所以产物要少而集中；跳过以 . 开头的目录和文件，以及 ${[...EXCLUDED_DIRS].filter((n) => !n.startsWith('.')).join('、')}、.worktrees。`,
-  `- 能在产物页直接预览的只有：${listExt(ARTIFACT_EXTENSIONS)}（预览上限 ${MAX_BYTES / 1024}KB，超大的改成 zip）。作为可下载文件列出的：${listExt(DOWNLOAD_EXTENSIONS)}（单个不超过 ${MAX_DOWNLOAD_BYTES / 1024 / 1024}MB），手机和桌面产物页都能看到；其中 png/jpg/jpeg/gif/webp 图片在手机端可以直接查看，太大的只能下载，其余类型（apk、zip、pdf 等）只能下载、不预览；mp4/webm/mov 视频在桌面端可在线播放，手机端下载后播放。`,
-  '- .txt、.json、.csv、.log、代码文件等其他扩展名不会出现在产物页。需要主人看内容时，改写成 .md 或 .html；需要主人拿走原文件时，打成 .zip 并同时给一份 .md 说明。',
+  `- 产物页的发现规则：只认本会话开始后新建或修改的文件（按轮次归属过滤，先显式交付优先排序、最后截断 ${MAX_FILES} 个）；只扫工作目录下 ${MAX_DEPTH} 层（根目录、docs/、docs/子目录/ 依次是第 1、2、3 层，再往下的文件看不到）；跳过以 . 开头的目录和文件，以及 ${[...EXCLUDED_DIRS].filter((n) => !n.startsWith('.')).join('、')}、.worktrees。`,
+  `- 产物页支持全部文件类型列出并下载（单个下载上限 ${MAX_DOWNLOAD_BYTES / 1024 / 1024}MB，超限照常列出并标「超过上限」不可下载）：含 ${listExt(ARTIFACT_EXTENSIONS)}（富文本/HTML 预览上限 ${MAX_BYTES / 1024}KB）、${listExt(DOWNLOAD_EXTENSIONS)} 及 .txt 等其他或无扩展名可下载文件；其中 png/jpg/jpeg/gif/webp 图片在手机端可以直接查看，其余二进制类型只能下载、不预览。`,
   '- 必须落在本会话工作目录（主 checkout）内。在 .worktrees/ 里或工作目录之外产出的文件，主人看不到；要拷回主 checkout（设计稿、方案放 docs/，安装包放 apk/，不要埋在三层以下），并在回复里给出相对路径。',
-  '- 交付前自查：你在回复里给出的每个路径，扩展名是否在上面两类里、是否在主 checkout 内、深度是否不超过限制、不在被跳过的目录里、是本会话写的或改过的。有任何一项不满足，先改好再请主人确认；确认类材料只在文件已落到产物页后才请主人确认。',
+  '- 交付前自查：你在回复里给出的每个路径，是否在主 checkout 内、深度是否不超过限制、不在被跳过的目录里、是本会话写的或改过的。有任何一项不满足，先改好再请主人确认；确认类材料只在文件已落到产物页后才请主人确认。',
   '- 可下载的安装包附同名 .sha256，并在回复里写明校验值。',
 ].join('\n');
 
@@ -429,6 +439,9 @@ function toPublicSession(record) {
     writableDir: record.writableDir,
     continuedFrom: record.continuedFrom || null,
     planApproved: record.planApproved === true,
+    quotaNotice: record.quotaNotice === true,
+    quotaNoticeAt: record.quotaNotice === true ? (record.messages?.at(-1)?.at || null) : null,
+    switching: Boolean(record.switchingPromise),
     prompt: record.prompt,
     stopReason: record.stopReason,
     ...(record.billingUsage ? { billingUsage: structuredClone(record.billingUsage) } : {}),
@@ -618,8 +631,9 @@ export class SchedulingSessionManager {
     // Hub 会话没有 ACP 分片通道：运行中从本机 worker stdout 回显部分输出到 liveText（1s 节流），
     // 让 App/网页的流式气泡对 Hub 会话同样生效（2026-11-25 真机反馈：Hub 会话整条等对账无增量）。
     this.#streamActiveHubSessions(selected);
+    const switchSettings = this.#switchSettings();
     return selected.map(record => {
-      const view = toPublicSession(record);
+      const view = this.#decorateSwitchView(toPublicSession(record), record, switchSettings);
       // A bridged worker stays pollable, but its user-facing authorization belongs only to its Hub parent.
       if (record.workerParent && sessions.some(parent => parent.id === record.workerParent && parent.hub && sameProject(parent.project, record.project))) view.pendingPermissions = [];
       if (record.hub) {
@@ -787,6 +801,7 @@ export class SchedulingSessionManager {
         stopReason: item.endStatus === 'interrupted' ? 'interrupted' : null,
         error: null,
         messages: Array.isArray(item.messages) ? item.messages.map(message => ({ ...message })) : [],
+        ...(Array.isArray(item.artifacts) && item.artifacts.length ? { artifacts: item.artifacts.map(entry => ({ ...entry })) } : {}),
         liveText: '',
         createdAt: item.createdAt || nowIso,
         updatedAt: nowIso,
@@ -838,6 +853,92 @@ export class SchedulingSessionManager {
       this.#persist(record);
     }
     if (failures.length) throw new HubSchedulingError(`部分调度会话状态待复核：${failures.join('；')}`);
+  }
+
+  // 会话内中途切换平台：先把目标平台新会话起好，再自动关闭并归档旧会话；任何启动失败都不动旧会话。
+  async switchPlatform(id, { platform = null } = {}) {
+    const record = this.sessions.get(String(id || ''));
+    if (!record) throw new SchedulingSessionError('会话不存在或已关闭', { status: 404 });
+    if (record.switchingPromise) return record.switchingPromise;
+    const task = this.#switchPlatformInner(record, platform).finally(() => { record.switchingPromise = null; });
+    record.switchingPromise = task;
+    return task;
+  }
+
+  #switchSettings() {
+    if (!this.runtimeRoot) return null;
+    const file = path.join(this.runtimeRoot, 'platform-models.json');
+    try {
+      const mtime = statSync(file).mtimeMs;
+      if (this._switchSettingsCache?.mtime === mtime) return this._switchSettingsCache.value;
+      const value = JSON.parse(readFileSync(file, 'utf8'));
+      this._switchSettingsCache = { mtime, value };
+      return value;
+    } catch { return null; }
+  }
+
+  #fallbackPlatformInfo(kind, settings = this.#switchSettings()) {
+    const id = String(settings?.sessions?.[kind]?.fallback || '').trim();
+    return id ? { id, label: platformLabelFor(id) } : null;
+  }
+
+  #decorateSwitchView(view, record, settings = this.#switchSettings()) {
+    const kind = record.kind || 'scheduling';
+    if (record.hub || record.workerSession || !['normal', 'design'].includes(kind)) return view;
+    const fallback = this.#fallbackPlatformInfo(kind, settings);
+    return { ...view, fallbackPlatform: fallback?.id || null, fallbackPlatformLabel: fallback?.label || null };
+  }
+
+  async #switchPlatformInner(record, platform) {
+    const kind = record.kind || 'scheduling';
+    if (record.hub || record.workerSession || !['normal', 'design'].includes(kind)) {
+      throw new SchedulingSessionError('只有普通会话或设计会话支持中途切换平台（调度会话由中台规则分派）', { status: 400 });
+    }
+    if (record.closed || ['closing', 'closed'].includes(record.status)) {
+      throw new SchedulingSessionError('会话已关闭，请在已归档列表继续', { status: 409 });
+    }
+    const fallback = this.#fallbackPlatformInfo(kind);
+    const targetId = String(platform || '').trim() || fallback?.id || '';
+    if (!targetId) throw new SchedulingSessionError('未配置备用平台，请先选择要切换的平台', { status: 400 });
+    if (targetId === record.platform) throw new SchedulingSessionError('当前已经在使用该平台，无需切换', { status: 400 });
+    if (record.status === 'running' || record.status === 'initializing') {
+      throw new SchedulingSessionError('当前正在生成回复，请等本轮结束或先停止本轮后再切换平台', { status: 409 });
+    }
+    this.#assertNotRestarting();
+
+    const oldLabel = record.platformLabel || platformLabelFor(record.platform) || '原平台';
+    const newLabelGuess = platformLabelFor(targetId);
+    const rawPrompt = String(record.prompt || '');
+    const briefMark = '【本次附加说明】';
+    const taskBrief = rawPrompt.includes(briefMark) ? rawPrompt.split(briefMark).at(-1).trim() : rawPrompt;
+    const priorMessages = (Array.isArray(record.messages) ? record.messages : []).map(message => ({ ...message }));
+    const turnsForPrompt = priorMessages.filter(message => !(message.role === 'user' && message.text === record.prompt));
+    const switchPrompt = buildSwitchPrompt({ oldLabel, newLabel: newLabelGuess, taskBrief, turns: turnsForPrompt, quotaBlocked: record.quotaNotice === true });
+
+    let nextView;
+    try {
+      nextView = await this.start({
+        kind, prompt: switchPrompt, project: record.project, continuedFrom: record.id,
+        planApproved: record.planApproved === true, platform: targetId, switchReplaceId: record.id,
+      });
+    } catch (error) {
+      throw new SchedulingSessionError(`未创建新会话、原会话未关闭：${safeMessage(error)}`, { status: error.status || 502, conflict: error.conflict || null });
+    }
+
+    const nextRecord = this.sessions.get(nextView.id);
+    const newLabel = nextRecord?.platformLabel || platformLabelFor(nextView.platform || targetId) || newLabelGuess;
+    const divider = { role: 'system', switchDivider: true, text: `已从 ${oldLabel} 切换到 ${newLabel}（原会话已自动归档）`, at: this.now().toISOString() };
+    if (nextRecord) {
+      const ownInitial = nextRecord.messages.filter(message => message.role === 'user' && message.text === nextRecord.prompt);
+      const ownRest = nextRecord.messages.filter(message => !ownInitial.includes(message));
+      nextRecord.messages = [...priorMessages, divider, ...ownRest];
+      nextRecord.quotaNotice = false;
+      nextRecord.updatedAt = this.now().toISOString();
+      this.#persist(nextRecord);
+    }
+    try { await this.close(record.id); }
+    catch (closeError) { console.error(`[session-switch] 新会话已启动，原会话关闭清理异常：${safeMessage(closeError)}`); }
+    return this.list({ id: nextView.id })[0] || this.#decorateSwitchView(toPublicSession(nextRecord || nextView), nextRecord || {});
   }
 
   // 用存档转录新建会话续跑（ACP 无法跨进程重连，只能新建）。
@@ -903,7 +1004,7 @@ export class SchedulingSessionManager {
     if (isRestartActive(this.runtimeRoot)) throw new SchedulingSessionError('控制台或 Hub 正在安全重启，暂不接受新任务，请稍后再试', { status: 503 });
   }
 
-  async start({ kind = 'scheduling', prompt, project, attachments = [], continuedFrom = null, planApproved = false, platform = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null } = {}) {
+  async start({ kind = 'scheduling', prompt, project, attachments = [], continuedFrom = null, planApproved = false, platform = null, switchReplaceId = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null } = {}) {
     workerSignal?.throwIfAborted();
     this.#assertNotRestarting();
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
@@ -953,6 +1054,7 @@ export class SchedulingSessionManager {
     const checkSlot = () => {
       const activeItems = [...this.sessions.values(), ...this.startingAcpSessions.values()];
       const duplicate = activeItems.find(session => {
+        if (session.id === switchReplaceId) return false;
         if (session.hub && this.archive?.root && isHubSessionClosedOnDisk(this.archive.root, session.id)) {
           session.status = 'closed';
           session.closed = true;
@@ -968,7 +1070,7 @@ export class SchedulingSessionManager {
       if (duplicate) throw new SchedulingSessionError(`项目 ${projectId} 已有进行中的${SESSION_KIND_LABELS[sessionKind]}（${duplicate.id.slice(0, 8)}），请先关闭再开启`, { status: 409, conflict: { sessionId: duplicate.id, kind: sessionKind, project: projectId } });
       // Hub already limits workers through worker.capacity. A bridge child is the
       // execution of its parent, not an additional user-created conversation.
-      if (!workerLaunch && activeItems.filter(session => !session.workerSession).length >= this.maxSessions) throw new SchedulingSessionError(`最多同时开启 ${this.maxSessions} 个会话`);
+      if (!workerLaunch && activeItems.filter(session => !session.workerSession && session.id !== switchReplaceId).length >= this.maxSessions) throw new SchedulingSessionError(`最多同时开启 ${this.maxSessions} 个会话`);
     };
     checkSlot();
     // 新建会话随首轮带附件：冲突/上限校验通过后才落盘（目录用独立 id，会话 id 此时尚未生成），清单附在用户原话后。
@@ -1208,9 +1310,13 @@ export class SchedulingSessionManager {
         touch(summarizeUpdate(update));
         { const activity = activityOf(update); if (activity) record.activity = activity; }
         if ((update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') && update.toolCallId) {
-          record.knownCalls.set(update.toolCallId, mergeCall(record.knownCalls.get(update.toolCallId), update));
+          const call = mergeCall(record.knownCalls.get(update.toolCallId), update);
+          record.knownCalls.set(update.toolCallId, call);
           if (record.knownCalls.size > 500) record.knownCalls.delete(record.knownCalls.keys().next().value);
-          if (update.status === 'completed') this.#maybeDispatchReview(record, update.toolCallId);
+          if (update.status === 'completed') {
+            if (notification?.params?.sessionId === record.sessionId) this.#recordArtifactEdits(record, call);
+            this.#maybeDispatchReview(record, update.toolCallId);
+          }
         }
         if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
           record.liveText = appendAgentChunk(record.liveText, update.content.text, {
@@ -1526,8 +1632,8 @@ export class SchedulingSessionManager {
     const effectiveGuide = passphraseDag ? `${guide}${passphraseContextNote(passphraseDag)}` : guide;
     const text = await this.#hubTurnText({ id, project: projectId, messages: [], guide: effectiveGuide }, turn, rawText);
     record.prompt = text;
-    let artifactBaseline = null;
-    try { artifactBaseline = snapshotArtifacts(sessionCwd); } catch { artifactBaseline = null; }
+    startup.record = record;
+    this.#beginArtifactTurn(record, turn);
     let result;
     try {
       result = await this.hubScheduling.postTurn({ sessionId: id, turn, project: projectId, text });
@@ -1544,7 +1650,6 @@ export class SchedulingSessionManager {
     record.hub.pendingEventIds = eventId ? [eventId] : [];
     record.updatedAt = this.now().toISOString();
     this.sessions.set(record.id, record);
-    record.artifactTurn = artifactBaseline;
     // 先记用户消息再对账：worker 结论追加在用户消息之后，转录顺序才正确。
     this.#pushMessage(record, 'user', rawText);
     if (file) {
@@ -1651,7 +1756,7 @@ export class SchedulingSessionManager {
       let result;
       try {
         this.#checkWorkspace(record);
-        this.#beginArtifactTurn(record);
+        this.#beginArtifactTurn(record, turn);
         result = await this.hubScheduling.postTurn({ sessionId: record.hub.sessionId, turn, project: record.project, text: messageText });
       } catch (error) {
         throw new SchedulingSessionError(`发送失败：${safeMessage(error)}（内容已保留，请重试）`, { status: error.status || 502 });
@@ -1723,7 +1828,7 @@ export class SchedulingSessionManager {
     let result;
     try {
       this.#checkWorkspace(record);
-      this.#beginArtifactTurn(record);
+      this.#beginArtifactTurn(record, turn);
       result = await this.hubScheduling.postTurn({ sessionId: record.hub.sessionId, turn, project: record.project, text: messageText });
     } catch (error) {
       // 输入保留：不记入转录、不推进轮次，让调用方/界面保留草稿可重试。
@@ -1778,6 +1883,13 @@ export class SchedulingSessionManager {
     if (record.status === 'error') throw new SchedulingSessionError('会话处于异常状态，请关闭后重新开启', { status: 409 });
     this.#assertNotRestarting();
     const raw = String(text ?? '').trim();
+    if (!interrupt && !(attachments && attachments.length) && !record.hub && !record.workerSession && ['normal', 'design'].includes(record.kind || 'scheduling')) {
+      const switchToken = parseSwitchPlatformCommand(raw);
+      if (switchToken) {
+        const targetId = resolveCommandTarget(switchToken, { fallbackId: this.#fallbackPlatformInfo(record.kind)?.id || null });
+        return this.switchPlatform(id, { platform: targetId });
+      }
+    }
     const candidatePassphrase = passphraseInput === undefined ? raw : String(passphraseInput ?? '').trim();
     // A lost HTTP response can make the sweeper resend an already accepted terminal report.
     if (record.kind === 'design' && /(?:^|\n)opt-chain:opt-[a-f0-9]{24}(?:\n|$)/.test(raw)
@@ -2149,6 +2261,7 @@ ${manifest}`;
     let archived;
     try { archived = await this.archive.read(sid); }
     catch { throw new SchedulingSessionError('调度会话不存在', { status: 404 }); }
+    const savedArtifacts = Array.isArray(archived.artifacts) ? archived.artifacts : [];
     let cwd = null;
     if (this.archive.root) {
       try {
@@ -2163,19 +2276,65 @@ ${manifest}`;
         if (statSync(archived.project).isDirectory()) cwd = realpathSync(archived.project);
       } catch { cwd = null; }
     }
-    if (!cwd) throw new SchedulingSessionError('产物目录不可读：已归档会话工作目录不可用', { status: 404 });
-    return { id: archived.id, cwd, createdAt: archived.createdAt, startedAt: archived.createdAt, artifacts: [] };
+    if (!cwd) {
+      const hasSaved = savedArtifacts.length > 0
+        || listExplicitSessionArtifacts({ root: this.runtimeRoot, sessionId: archived.id, cwd: null, maxFiles: 1 }).length > 0;
+      if (!hasSaved) throw new SchedulingSessionError('产物目录不可读：已归档会话工作目录不可用', { status: 404 });
+      return { id: archived.id, cwd: null, createdAt: archived.createdAt, startedAt: archived.createdAt, artifacts: savedArtifacts, archived: true };
+    }
+    return { id: archived.id, cwd, createdAt: archived.createdAt, startedAt: archived.createdAt, artifacts: savedArtifacts, archived: true };
   }
 
   async listSessionArtifacts(id) {
     const record = await this.#resolveArtifactSession(id);
+    if (record.archived === true) {
+      const cwdReady = Boolean(record.cwd) && (() => {
+        try { return statSync(record.cwd).isDirectory(); } catch { return false; }
+      })();
+      const existing = cwdReady
+        ? resolveSessionArtifacts({ session: this.#artifactView(record), root: this.runtimeRoot, maxFiles: Number.POSITIVE_INFINITY })
+        : [];
+      const existingPaths = new Set(existing.map(item => item.path));
+      const fallbackExplicit = listExplicitSessionArtifacts({ root: this.runtimeRoot, sessionId: record.id, cwd: null, maxFiles: Number.POSITIVE_INFINITY });
+      const candidates = new Map();
+      for (const entry of Array.isArray(record.artifacts) ? record.artifacts : []) {
+        const key = String(entry?.path || '').replace(/\\/g, '/');
+        if (key && !existingPaths.has(key) && isSafeArchivedArtifactPath(key)) candidates.set(key, entry);
+      }
+      for (const entry of fallbackExplicit) {
+        const key = String(entry?.path || '').replace(/\\/g, '/');
+        if (key && !existingPaths.has(key) && isSafeArchivedArtifactPath(key)) {
+          candidates.set(key, { ...candidates.get(key), ...entry, explicit: true });
+        }
+      }
+      const missing = [...candidates.entries()].map(([key, entry]) => ({
+        ...entry,
+        path: key,
+        name: entry.name || path.basename(key),
+        size: Number.isFinite(Number(entry.size)) && Number(entry.size) >= 0 ? Math.trunc(Number(entry.size)) : 0,
+        at: typeof entry.at === 'string' && !Number.isNaN(Date.parse(entry.at)) ? entry.at : (record.createdAt || new Date(0).toISOString()),
+        ...(Number.isInteger(entry.turn) && entry.turn > 0 ? { turn: entry.turn } : {}),
+        overDownloadLimit: Boolean(entry.overDownloadLimit) || Number(entry.size) > MAX_DOWNLOAD_BYTES,
+        missing: true,
+      }));
+      return [...existing, ...missing].sort(compareArtifacts).slice(0, MAX_FILES);
+    }
     try {
       if (!record.cwd || !statSync(record.cwd).isDirectory()) throw new Error('工作目录不存在');
       // 归属口径（主人 2026-12-09 定 + #864 显式登记通道）：合并本会话轮次快照差与按 sessionId 显式登记的产物。
-      return resolveSessionArtifacts({ session: record, root: this.runtimeRoot, includeFiles: true });
+      return resolveSessionArtifacts({ session: this.#artifactView(record), root: this.runtimeRoot });
     } catch (error) {
       throw new SchedulingSessionError(`产物目录不可读：${safeMessage(error)}`, { status: 404 });
     }
+  }
+
+  #artifactView(record) {
+    if (Array.isArray(record.artifacts)) return record;
+    // 首轮未收尾或旧会话缺快照时，仅对独占目录使用 mtime 回退。
+    for (const other of this.sessions.values()) {
+      if (other.id !== record.id && other.cwd === record.cwd) return { ...record, artifacts: [] };
+    }
+    return record;
   }
 
   // 实时调度会话接收后台终态收口消息：原子同步更新内存消息并持久化存档，避免下次 #persist 覆盖丢失。
@@ -2216,6 +2375,7 @@ ${manifest}`;
           taskTitleLocked: record.taskTitleLocked,
           continuedFrom: record.continuedFrom,
           messages: record.messages,
+          artifacts: Array.isArray(record.artifacts) ? record.artifacts : [],
           createdAt: record.createdAt,
           updatedAt: record.updatedAt,
           closedAt: ['closing', 'closed'].includes(record.status) ? record.updatedAt : null,
@@ -2230,25 +2390,66 @@ ${manifest}`;
     return { delivered: true, live: true, idempotent: false };
   }
 
-  // 每轮开始前拍快照（上一轮若未收尾先结掉），轮末用差异更新本会话产物清单。
-  // 同目录并行会话按「同一路径 + 同一修改时间」先收轮者认领，后来者跳过，避免一份文件挂到两个会话名下。
-  #beginArtifactTurn(record) {
+  // 重叠轮次的快照只能证明文件变动，已完成的编辑回报才能证明归属。
+  #beginArtifactTurn(record, turnNumber = null) {
     if (!record?.cwd) return;
     if (record.artifactTurn) this.#finishArtifactTurn(record);
-    try { record.artifactTurn = snapshotArtifacts(record.cwd); }
-    catch { record.artifactTurn = null; }
+    let before;
+    try { before = snapshotArtifacts(record.cwd); }
+    catch { return; }
+    const nextTurn = Number.isInteger(turnNumber) && turnNumber > 0
+      ? turnNumber
+      : ((Number.isInteger(record.turnCount) && record.turnCount > 0 ? record.turnCount : 0) + 1);
+    record.turnCount = nextTurn;
+    const turn = { before, edits: new Map(), overlapped: false, turn: nextTurn };
+    const pendingHub = this.startingHubSessions.get(record.cwd)?.record;
+    for (const other of [...this.sessions.values(), pendingHub]) {
+      if (other?.cwd !== record.cwd || !other.artifactTurn || (other.workerParent || other.id) === (record.workerParent || record.id)) continue;
+      turn.overlapped = true;
+      other.artifactTurn.overlapped = true;
+    }
+    record.artifactTurn = turn;
+  }
+
+  #recordArtifactEdits(record, call) {
+    const turn = record.artifactTurn;
+    if (!turn || call.kind !== 'edit' || !Array.isArray(call.locations)) return;
+    const parent = record.workerParent && (this.sessions.get(record.workerParent) || this.startingHubSessions.get(record.cwd)?.record);
+    for (const location of call.locations) {
+      const target = location?.path;
+      if (typeof target !== 'string' || !target) continue;
+      try {
+        const relative = path.relative(record.cwd, path.resolve(record.cwd, target));
+        const info = validateArtifactPath(record.cwd, relative);
+        turn.edits.set(info.path, info);
+        if (parent?.id === record.workerParent && parent.cwd === record.cwd) parent.artifactTurn?.edits.set(info.path, info);
+      } catch { /* 仅记录符合产物规则的已完成编辑 */ }
+    }
   }
 
   #finishArtifactTurn(record) {
-    const before = record?.artifactTurn;
+    const turn = record?.artifactTurn;
     record.artifactTurn = null;
-    if (!before || !record.cwd) return;
+    if (!turn || !record.cwd) return;
     let after;
     try { after = snapshotArtifacts(record.cwd); } catch { return; }
     const tracked = new Map((Array.isArray(record.artifacts) ? record.artifacts : []).map(entry => [entry.path, entry]));
-    for (const change of diffArtifactSnapshots(before, after)) {
+    for (const change of diffArtifactSnapshots(turn.before, after)) {
+      if (turn.overlapped) {
+        const edit = turn.edits.get(change.path);
+        if (!edit || edit.mtimeMs !== change.mtimeMs || edit.size !== change.size) continue;
+      }
       if (this.#claimedByOther(record, change)) continue;
-      tracked.set(change.path, { path: change.path, size: change.size, at: change.at, kind: change.kind });
+      tracked.set(change.path, {
+        path: change.path,
+        name: path.basename(change.path),
+        size: change.size,
+        mtimeMs: change.mtimeMs,
+        at: change.at,
+        turn: Number.isInteger(turn.turn) && turn.turn > 0 ? turn.turn : null,
+        kind: change.kind,
+        overDownloadLimit: Boolean(change.overDownloadLimit),
+      });
     }
     record.artifacts = [...tracked.values()]
       .filter(entry => after.has(entry.path))
@@ -2258,28 +2459,57 @@ ${manifest}`;
 
   #claimedByOther(record, change) {
     for (const other of this.sessions.values()) {
-      if (other === record || other.cwd !== record.cwd || !Array.isArray(other.artifacts)) continue;
+      if ((other.workerParent || other.id) === (record.workerParent || record.id) || other.cwd !== record.cwd || !Array.isArray(other.artifacts)) continue;
       if (other.artifacts.some(entry => entry.path === change.path && entry.at === change.at)) return true;
     }
     return false;
   }
 
+  #snapshotArtifactsForClose(record) {
+    if (!record) return;
+    if (record.artifactTurn) this.#finishArtifactTurn(record);
+    if (!record.cwd) {
+      if (!Array.isArray(record.artifacts)) record.artifacts = [];
+      return;
+    }
+    try {
+      if (!statSync(record.cwd).isDirectory()) {
+        if (!Array.isArray(record.artifacts)) record.artifacts = [];
+        return;
+      }
+      const discovered = resolveSessionArtifacts({
+        session: this.#artifactView(record),
+        root: this.runtimeRoot,
+        maxFiles: MAX_TRACKED_ARTIFACTS,
+      });
+      record.artifacts = discovered.map(entry => ({
+        ...entry,
+        name: entry.name || path.basename(entry.path),
+        turn: Number.isInteger(entry.turn) && entry.turn > 0 ? entry.turn : null,
+      }));
+    } catch {
+      if (!Array.isArray(record.artifacts)) record.artifacts = [];
+    }
+  }
+
   // 下载：返回已校验的真实路径与元信息；调用方（server）流式输出，不整文件读入内存。
   async resolveSessionDownload(id, relPath) {
     const record = await this.#resolveArtifactSession(id);
+    if (!record.cwd) throw new SchedulingSessionError('原文件已不在工作区', { status: 404 });
     try {
-      return resolveDownload(record.cwd, relPath);
+      return resolveDownload(record.cwd, relPath, { session: this.#artifactView(record), root: this.runtimeRoot });
     } catch (error) {
-      throw new SchedulingSessionError(error.message, { status: /越界|不支持|过大/.test(error.message) ? 400 : 404 });
+      throw new SchedulingSessionError(error.message, { status: /越界|不支持|过大|深度|隐藏|排除|不允许/.test(error.message) ? 400 : 404 });
     }
   }
 
   async readSessionArtifact(id, relPath) {
     const record = await this.#resolveArtifactSession(id);
+    if (!record.cwd) throw new SchedulingSessionError('原文件已不在工作区', { status: 404 });
     try {
-      return readArtifact(record.cwd, relPath);
+      return readArtifact(record.cwd, relPath, { session: this.#artifactView(record), root: this.runtimeRoot });
     } catch (error) {
-      throw new SchedulingSessionError(error.message, { status: /越界|不支持|过大/.test(error.message) ? 400 : 404 });
+      throw new SchedulingSessionError(error.message, { status: /越界|不支持|过大|深度|隐藏|排除|不允许/.test(error.message) ? 400 : 404 });
     }
   }
 
@@ -2431,11 +2661,12 @@ ${manifest}`;
       // #102：先把终态写进既有旁车——写失败抛可诊断错误且内存完全不变（与磁盘一致），
       // 绝不出现「内存已关、磁盘仍活跃」导致重启复活。写成功后再落写穿存档并移出活跃表。
       this.#persistHubState({ ...record, status: 'closed' }, { throwOnError: true });
+      this.#snapshotArtifactsForClose(record);
       this.#invalidateWorkerPermissions(record);
       record.status = 'closed';
       record.updatedAt = this.now().toISOString();
       this.#lockTaskTitle(record);
-      this.#persist(record);
+      await this.#persist(record);
       this.sessions.delete(record.id);
       return toPublicSession(record);
     }
@@ -2460,8 +2691,9 @@ ${manifest}`;
       }
     } finally {
       if (record.workerSession) record.status = 'closed';
+      this.#snapshotArtifactsForClose(record);
       record.updatedAt = this.now().toISOString();
-      this.#persist(record);
+      await this.#persist(record);
       await this.#destroyRecord(record);
     }
     const cleanupWarning = cleanupWarnings.length ? `ACP cleanup required process termination: ${cleanupWarnings.join('; ')}` : null;
@@ -3130,6 +3362,7 @@ ${manifest}`;
   }
 
   #pushMessage(record, role, text) {
+    if (role === 'user') record.quotaNotice = false;
     if (role === 'user' && !isCloseoutNudge(text) && record.closeoutAsk?.status === 'pending') record.closeoutAsk = null;
     record.messages.push({ role, text, at: this.now().toISOString() });
     record.updatedAt = this.now().toISOString();
@@ -3191,6 +3424,7 @@ ${manifest}`;
     record.closeoutRound = false;
     if (report) text = ensureCloseoutMission(text);
     this.#pushMessage(record, report ? 'closeout' : 'agent', text);
+    record.quotaNotice = !report && isQuotaNotice(text);
     // design:closeout-ask-close-card 主线有完成陈述且收口事项完成时才可发关闭卡。
     // 卡待选时不重发、不催（一直不点则一直在）；选保留后，只有下一次收口汇报再次全部完成才会再问。
     if (report) {
@@ -3228,7 +3462,7 @@ ${manifest}`;
   #persist(record) {
     if ((this.backgroundWorker || record.readOnlyWorker) && record.workerSession) return;
     if (!this.archive) return;
-    this.archive.save({
+    const saved = this.archive.save({
       id: record.id,
       kind: record.kind || 'scheduling',
       planApproved: record.planApproved === true,
@@ -3240,6 +3474,7 @@ ${manifest}`;
       taskTitleLocked: record.taskTitleLocked,
       continuedFrom: record.continuedFrom,
       messages: record.messages,
+      artifacts: Array.isArray(record.artifacts) ? record.artifacts : [],
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
       closedAt: ['closing', 'closed'].includes(record.status) ? record.updatedAt : null,
@@ -3248,6 +3483,7 @@ ${manifest}`;
       if (!this.archiveWarned) { this.archiveWarned = true; console.error('[scheduling-session] 会话存档写入失败，已降级为内存会话'); }
     });
     if (record.hub) this.#persistHubState(record);
+    return saved;
   }
 
   // #92 Hub 恢复凭据旁车：通用存档 normalizeRecord 只保留固定字段，数字 event id / turn
@@ -3412,7 +3648,7 @@ ${manifest}`;
         try {
           const messageText = await this.#hubTurnText(turnRecord, turn, next.text, { hubState });
           this.#checkWorkspace(record);
-          this.#beginArtifactTurn(record);
+          this.#beginArtifactTurn(record, turn);
           result = await this.hubScheduling.postTurn({ sessionId: hub.sessionId, turn, project: record.project, text: messageText });
         } catch (error) {
           record.status = 'unknown';
