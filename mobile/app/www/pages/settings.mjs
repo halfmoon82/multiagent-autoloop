@@ -58,7 +58,7 @@ function beginRename(doc, card, pick, item, onRename, onNote) {
     event.stopPropagation();
     const parsed = parseConsoleName(input.value, item.origin);
     onNote?.(parsed.note, parsed.overlong);
-    try { onRename(item.origin, input.value); } catch { /* 失败由调用方就近报告 */ }
+    try { onRename(item.consoleId || item.origin, input.value); } catch { /* 失败由调用方就近报告 */ }
     close();
   });
   cancel.addEventListener('click', event => { event.stopPropagation(); onNote?.('', false); close(); });
@@ -94,7 +94,7 @@ export function renderConsoleList(container, {
     const sub = customName ? item.origin : CONSOLE_NAME_UNSET_HINT;
     const meta = make(doc, 'span', 'console-meta', `${sub} · ${!item.peerId ? '需要重新绑定' : (item.current ? currentHint : otherHint)}`);
     pick.append(title, meta);
-    if (typeof onSelect === 'function') pick.addEventListener('click', () => onSelect(item.origin));
+    if (typeof onSelect === 'function') pick.addEventListener('click', () => onSelect(item.consoleId || item.origin));
     card.append(pick);
     if (typeof onRemove === 'function') {
       const remove = make(doc, 'button', 'console-remove', '移除');
@@ -112,7 +112,7 @@ export function renderConsoleList(container, {
           return;
         }
         reset();
-        onRemove(item.origin);
+        onRemove(item.consoleId || item.origin);
       });
       card.append(remove);
     }
