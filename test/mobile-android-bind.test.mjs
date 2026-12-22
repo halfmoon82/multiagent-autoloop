@@ -5,6 +5,17 @@ import { chromium } from '@playwright/test';
 import { createConsoleServer } from '../src/server.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 import { parseAndroidBindTarget, androidBindingNeedsMigration, createConsoleRegistry, CONSOLES_KEY, CURRENT_CONSOLE_KEY } from '../mobile/app/www/shell.mjs';
+import { createMobileVpnTransport } from '../mobile/src/features/vpn-bind/index.mjs';
+
+test('官方通道错误不回显绑定码，并区分过期、已用、无效与网络失败', async () => {
+  const code = `autoloop://bind?route=https%3A%2F%2Frelay.example&peer=peer1&fp=fixture&token=${'a'.repeat(64)}`;
+  for (const [status, expected] of [[400, '无效'], [409, '已使用'], [410, '已过期'], [503, '无法连接']]) {
+    const transport = createMobileVpnTransport({ fetchImpl: async () => new Response(JSON.stringify({ error: code }), { status }) });
+    await assert.rejects(transport.bindWithBackupOrQr({ payloadText: code }), error => error.message.includes(expected) && !error.message.includes(code));
+  }
+  const transport = createMobileVpnTransport({ bridge: { bindOfficialCode: async () => { throw Object.assign(new Error(code), { code: 'BINDING_ALREADY_USED' }); } } });
+  await assert.rejects(transport.bindWithBackupOrQr({ payloadText: code }), error => error.message.includes('已使用') && !error.message.includes(code));
+});
 
 test('Android 新绑定只接受完整官方绑定码并拒绝旧域名及裸令牌', () => {
   const token = 'a'.repeat(64);
