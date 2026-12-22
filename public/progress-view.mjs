@@ -355,9 +355,13 @@ export function progressRing(view, { selectedId = '', onPick = null } = {}) {
 }
 
 // 右侧只显示一个节点：标题 + 状态 + 四栏事实；内容超出在面板内滚动，卡片高度不变。
-function overviewNodePanel(node, view, { open = '', runId = '' } = {}) {
+function overviewNodePanel(node, view, { open = '', runId = '', topAction = null } = {}) {
   const panel = el('div', 'overview-node');
   if (!node) { panel.append(el('div', 'empty', '暂无节点。')); return panel; }
+  if (typeof topAction === 'function') {
+    const actionEl = topAction(node, view);
+    if (actionEl) panel.append(actionEl);
+  }
   const head = el('div', 'overview-node-head');
   head.append(el('strong', '', node.title), badge(node.status.label, node.status.kind === 'done' ? 'good' : node.status.kind === 'blocked' ? 'warn' : ''));
   panel.append(head);
@@ -389,7 +393,7 @@ function overviewNodePanel(node, view, { open = '', runId = '' } = {}) {
 
 
 // 总览项目进度：环形 + 单节点详情。高度由 CSS 固定，节点多少只改变扇区数量。
-export function progressOverview(view, { runId = '', open = '' } = {}) {
+export function progressOverview(view, { runId = '', open = '', topAction = null, ringHeader = null, onRingFrame = null } = {}) {
   const root = el('div', 'overview-progress');
   root.dataset.progressKind = view.kind;
   const paint = (pickedId = null) => {
@@ -399,9 +403,12 @@ export function progressOverview(view, { runId = '', open = '' } = {}) {
     const hadFocus = root.contains(document.activeElement) && document.activeElement !== document.body;
     const previous = root.querySelector('.overview-node');
     if (previous && !pickedId) overviewScroll.set(view.key, previous.scrollTop); // 切节点时不带走旧滚动位置
-    const panel = overviewNodePanel(node, view, { open, runId });
+    const panel = overviewNodePanel(node, view, { open, runId, topAction });
     panel.addEventListener('scroll', () => overviewScroll.set(view.key, panel.scrollTop));
-    root.replaceChildren(progressRing(view, { selectedId: node?.id || '', onPick: id => paint(id) }), panel);
+    const ring = progressRing(view, { selectedId: node?.id || '', onPick: id => paint(id) });
+    if (typeof ringHeader === 'function') { const hdr = ringHeader(); if (hdr) ring.prepend(hdr); }
+    if (typeof onRingFrame === 'function') { const frame = ring.querySelector('.overview-ring-frame'); if (frame) onRingFrame(frame); }
+    root.replaceChildren(ring, panel);
     // root 由调用方再挂进文档：等挂载后的下一帧再恢复滚动位置，否则赋值无效。
     // saved=0（切节点/无记忆）时不再回写，避免覆盖用户在新面板上的即时滚动。
     const saved = overviewScroll.get(view.key) || 0;
@@ -541,35 +548,22 @@ export function renderProgressDetail(view, opts = {}) {
   layout.append(wavesPanel, side); root.append(heading, metrics, usage, layout); return root;
 }
 
-// 鸿蒙 Pura X Max 双屏在途多活跃 DAG 舞台：顶部粘性切换胶囊（data-harmony-dag-capsule）+
-// 单主舞台完整 RING_BULGE 扇区膨出 SVG 圆环 + 紧邻节点详情 + 底部已归档任务环折叠（零横滑手势冲突）。
+// 鸿蒙 Pura X Max 双屏在途多活跃 DAG 舞台：环顶部圆点切换 + 左右滑动切换 DAG +
+// 单主舞台完整 RING_BULGE 扇区膨出 SVG 圆环 + 紧邻节点详情 + 底部已归档任务环折叠。
+// compact 模式（harmony-session 侧栏）不渲染圆点/滑动/详情按钮，由调用方自行添加。
 export function renderHarmonyDagStage(activeViews = [], archivedItems = [], {
   selectedRunId = '',
   archiveOpen = false,
   compact = false,
   onSelectRun = null,
   onToggleArchive = null,
+  onOpenDetail = null,
+  extraSections = [],
 } = {}) {
   const wrap = el('div', `harmony-dag-workbench${compact ? ' is-compact' : ''}`);
   if (activeViews.length) {
-    const current = activeViews.find(item => item.id === selectedRunId) || activeViews[0];
-    const bar = el('div', 'harmony-dag-capsules');
-    bar.setAttribute('role', 'tablist');
-    bar.setAttribute('aria-label', '在途项目任务');
-    for (const view of activeViews) {
-      const hasBlocked = (view.nodes || []).some(node => node.status?.kind === 'blocked');
-      const hasReview = (view.nodes || []).some(node => node.status?.kind === 'review');
-      const prefix = hasBlocked ? '!' : hasReview ? '◐' : '●';
-      const done = view.extra?.sum?.doneCount ?? (view.nodes || []).filter(node => node.status?.kind === 'done').length;
-      const total = view.extra?.sum?.nodeCount ?? (view.nodes || []).length;
-      const cap = el('button', `harmony-dag-capsule${view.id === current.id ? ' active' : ''}`, `${prefix} ${view.planId || view.title || view.id} (${done}/${total})`);
-      cap.type = 'button';
-      cap.setAttribute('role', 'tab');
-      cap.setAttribute('aria-selected', view.id === current.id ? 'true' : 'false');
-      cap.dataset.harmonyDagCapsule = view.id;
-      cap.addEventListener('click', () => onSelectRun?.(view.id));
-      bar.append(cap);
-    }
+    const currentIdx = Math.max(0, activeViews.findIndex(item => item.id === selectedRunId));
+    const current = activeViews[currentIdx];
     const stage = el('section', 'panel harmony-dag-main-stage');
     stage.dataset.harmonyActiveRun = current.id;
     const head = el('div', 'harmony-dag-stage-head');
@@ -579,8 +573,86 @@ export function renderHarmonyDagStage(activeViews = [], archivedItems = [], {
     const sum = current.extra?.sum;
     const waveLabel = sum ? `第 ${sum.currentWave}/${sum.totalWaves} 波 · ${current.percent}%` : `${current.percent}%`;
     head.append(el('strong', 'harmony-dag-stage-title', titleText), badge(waveLabel, 'good'));
-    const visual = progressOverview(current, { runId: current.id });
-    stage.append(head, bar, visual);
+    let visual;
+    if (!compact) {
+      // 环顶部圆点条 + 计数：切换在途 DAG。
+      const buildDotsBar = () => {
+        const bar = el('div', 'harmony-ring-dots');
+        bar.dataset.harmonyRingDots = '1';
+        activeViews.forEach((view, i) => {
+          const dot = el('button', `harmony-ring-dot${i === currentIdx ? ' active' : ''}`);
+          dot.type = 'button';
+          dot.dataset.harmonyRingDot = view.id;
+          dot.setAttribute('aria-label', `切换到第 ${i + 1} 条 DAG`);
+          dot.setAttribute('aria-pressed', i === currentIdx ? 'true' : 'false');
+          dot.addEventListener('click', () => onSelectRun?.(view.id));
+          bar.append(dot);
+        });
+        bar.append(el('span', 'harmony-ring-counter', `${currentIdx + 1} / ${activeViews.length}`));
+        return bar;
+      };
+      // 环形图横向滑动切换 DAG：到头/到尾带阻尼回弹，不越界。
+      const attachSwipe = frame => {
+        frame.dataset.harmonyRingSwipe = '1';
+        let x0 = null, y0 = null, dx = 0, suppressClickUntil = 0;
+        frame.addEventListener('pointerdown', event => {
+          if (event.pointerType === 'mouse' && event.button !== 0) return;
+          x0 = event.clientX; y0 = event.clientY; dx = 0;
+          frame.style.transition = '';
+        });
+        frame.addEventListener('pointermove', event => {
+          if (x0 === null) return;
+          const curDx = event.clientX - x0;
+          const curDy = event.clientY - y0;
+          if (Math.abs(curDx) > Math.abs(curDy) && Math.abs(curDx) >= 6) {
+            dx = curDx;
+            const atEdge = (dx > 0 && currentIdx === 0) || (dx < 0 && currentIdx === activeViews.length - 1);
+            const shift = atEdge ? Math.max(-24, Math.min(24, dx * 0.25)) : Math.max(-64, Math.min(64, dx * 0.5));
+            frame.style.transform = 'translateX(' + Math.round(shift) + 'px)';
+            if (atEdge) frame.dataset.harmonyRingBounce = dx > 0 ? 'start' : 'end';
+            else delete frame.dataset.harmonyRingBounce;
+          }
+        });
+        const finish = event => {
+          if (x0 === null) return;
+          const movedX = dx;
+          x0 = null; y0 = null; dx = 0;
+          const cancelled = event.type === 'pointercancel';
+          frame.style.transition = 'transform 180ms ease-out';
+          frame.style.transform = '';
+          delete frame.dataset.harmonyRingBounce;
+          if (Math.abs(movedX) >= 12) suppressClickUntil = Date.now() + 80;
+          if (!cancelled) {
+            if (movedX <= -40 && currentIdx < activeViews.length - 1) onSelectRun?.(activeViews[currentIdx + 1].id);
+            else if (movedX >= 40 && currentIdx > 0) onSelectRun?.(activeViews[currentIdx - 1].id);
+          }
+        };
+        frame.addEventListener('pointerup', finish);
+        frame.addEventListener('pointercancel', finish);
+        // 滑动结束后的惯性 click 不落回扇区选择。
+        frame.addEventListener('click', event => {
+          if (Date.now() < suppressClickUntil) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }, true);
+      };
+      const topAction = () => {
+        const box = el('div', 'harmony-node-top-action');
+        const btn = el('button', 'button secondary harmony-run-detail-btn', '查看运行详情 →');
+        btn.type = 'button';
+        btn.dataset.dagOpen = current.id;
+        btn.dataset.harmonyDagOpenDetail = current.id;
+        btn.addEventListener('click', () => onOpenDetail?.(current.id));
+        box.append(btn);
+        return box;
+      };
+      visual = progressOverview(current, { runId: current.id, ringHeader: buildDotsBar, onRingFrame: attachSwipe, topAction });
+    } else {
+      // compact：harmony-session.mjs 会自行插入圆点/滑动/详情按钮，这里不重复渲染。
+      visual = progressOverview(current, { runId: current.id });
+    }
+    stage.append(head, visual);
     wrap.append(stage);
   } else {
     const emptyPanel = el('section', 'panel harmony-dag-main-stage');
@@ -588,6 +660,9 @@ export function renderHarmonyDagStage(activeViews = [], archivedItems = [], {
     wrap.append(emptyPanel);
   }
   if (!compact) {
+    for (const sec of extraSections || []) {
+      if (sec) wrap.append(sec);
+    }
     const archPanel = el('section', 'panel harmony-dag-archive');
     const toggle = el('button', 'harmony-dag-archive-toggle');
     toggle.type = 'button';
@@ -605,7 +680,13 @@ export function renderHarmonyDagStage(activeViews = [], archivedItems = [], {
       list.append(el('div', 'empty', '暂无已归档的任务环。'));
     } else {
       for (const item of archivedItems) {
-        const row = el('div', 'harmony-dag-archive-row');
+        const row = item.runId ? el('button', 'harmony-dag-archive-row') : el('div', 'harmony-dag-archive-row');
+        if (item.runId) {
+          row.type = 'button';
+          row.dataset.dagOpen = item.runId;
+          row.dataset.harmonyDagOpenDetail = item.runId;
+          row.addEventListener('click', () => onOpenDetail?.(item.runId));
+        }
         row.append(
           el('strong', '', `${item.projectTitle} · ${item.planTitle}`),
           badge(item.statusLabel, item.statusKind || ''),
