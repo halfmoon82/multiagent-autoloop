@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>设计稿：会话内中途切换平台（A 手动/确认卡 · 甲 原页连续时间线）</title>
+<style>
+:root{--bg:#f4f6f8;--surface:#fff;--ink:#172521;--muted:#68756f;--line:#dde4e0;--accent:#157a65;--accent-dark:#0c5c4b;--accent-soft:#e4f3ee;--warning:#a55b12;--danger:#b44141;--shadow:0 8px 24px rgba(22,42,34,.05);font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;color:var(--ink);background:var(--bg)}
+*{box-sizing:border-box}
+body{margin:0;padding:18px 14px 48px}
+.page{max-width:1280px;margin:0 auto}
+h1{font-size:22px;margin:0 0 6px}
+.sub{color:var(--muted);font-size:13px;line-height:1.6;margin:0 0 16px}
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+.tabs button{border:1px solid var(--line);background:#fff;border-radius:8px;padding:9px 13px;font:inherit;font-size:13px;font-weight:600;cursor:pointer;color:var(--ink)}
+.tabs button.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+.toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px;background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px 16px}
+.toolbar label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:8px}
+.toolbar select{border:1px solid var(--line);border-radius:7px;padding:7px 10px;font:inherit;background:#fff}
+.note-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:16px}
+.note{background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px;font-size:13px;line-height:1.6}
+.note b{display:block;margin-bottom:4px;color:var(--accent-dark)}
+.stages{display:flex;flex-wrap:wrap;gap:18px;align-items:flex-start}
+.stage-wrap{flex:1 1 520px;min-width:300px}
+.stage-wrap.mobile{flex:0 0 390px}
+.stage-label{font-size:12px;font-weight:700;color:var(--muted);margin:0 0 8px}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);overflow:hidden}
+.session-card{display:flex;flex-direction:column;gap:12px;padding:18px}
+.run-top{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+.run-name{font-size:16px;font-weight:650}
+.row-meta{font-size:12px;color:var(--muted);margin-top:4px;line-height:1.5}
+.status{display:inline-flex;align-items:center;border-radius:20px;padding:4px 9px;background:#eef2f0;color:var(--muted);font-size:11px;white-space:nowrap}
+.status.good{background:var(--accent-soft);color:var(--accent-dark)}
+.status.warn{background:#fff3df;color:var(--warning)}
+.status.bad{background:#fbeaea;color:var(--danger)}
+.rule-meta{display:flex;gap:8px;flex-wrap:wrap}
+.chip{background:#f0f3f2;border-radius:5px;padding:4px 7px;font-size:11px;color:#58665f}
+.top-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.button{border:1px solid transparent;border-radius:8px;padding:9px 14px;font:inherit;font-weight:600;font-size:13px;min-height:38px;cursor:pointer}
+.button.primary{background:var(--accent);color:#fff}
+.button.primary:hover{background:var(--accent-dark)}
+.button.secondary{background:var(--surface);border-color:var(--line);color:var(--ink)}
+.button.danger{color:var(--danger);border-color:#e8caca;background:#fff}
+.button:disabled{opacity:.55;cursor:not-allowed}
+.button.small{padding:6px 11px;min-height:32px;font-size:12px}
+.chat-log{display:flex;flex-direction:column;gap:10px;border:1px solid var(--line);border-radius:10px;background:#fafcfb;padding:14px}
+.bubble{max-width:82%;border-radius:12px;padding:9px 12px;font-size:13px;line-height:1.65;overflow-wrap:anywhere}
+.bubble.user{align-self:flex-end;background:var(--accent);color:#fff;border-bottom-right-radius:4px}
+.bubble.agent{align-self:flex-start;background:#eef2f0;border:1px solid var(--line);border-bottom-left-radius:4px}
+.bubble-time{font-size:10px;color:var(--muted);margin-top:4px}
+.bubble.user .bubble-time{color:#d7ece6}
+.switch-divider{align-self:center;display:flex;align-items:center;gap:8px;max-width:100%;background:var(--accent-soft);color:var(--accent-dark);border:1px solid #c4e4d8;border-radius:20px;padding:6px 14px;font-size:12px;font-weight:600;text-align:center}
+.switch-divider.error{background:#fbeaea;color:var(--danger);border-color:#efc9c9}
+.switch-card{border:1px solid #edd5ae;background:#fffaf0;border-left:3px solid var(--warning);border-radius:10px;padding:13px 14px;font-size:13px;line-height:1.6}
+.switch-card.ok-card{border-color:#bfe0d4;background:#f3fbf8;border-left-color:var(--accent)}
+.switch-card.err-card{border-color:#efc9c9;background:#fff5f5;border-left-color:var(--danger)}
+.switch-card h3{font-size:14px;margin:0 0 6px}
+.switch-card p{margin:0;color:#4b5b54}
+.actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding-top:6px}
+.switch-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;background:#f4faf7;border:1px solid #cfe8df;border-radius:10px;padding:9px 12px;font-size:12px;color:var(--accent-dark)}
+.composer{display:flex;gap:8px;align-items:center;border-top:1px solid var(--line);padding-top:12px}
+.composer input{flex:1;min-width:0;border:1px solid var(--line);border-radius:7px;padding:10px;font:inherit;font-size:13px;background:#fff;color:var(--ink)}
+.hint{font-size:12px;color:var(--muted);line-height:1.6;margin:0}
+footer{margin-top:22px;color:var(--muted);font-size:12px;line-height:1.7}
+@media(max-width:700px){.note-grid{grid-template-columns:1fr}.bubble{max-width:92%}.run-top{flex-direction:column}.top-actions{justify-content:flex-start}}
+</style>
+</head>
+<body>
+<div class="page">
+  <h1>会话内中途切换平台 · 界面设计稿</h1>
+  <p class="sub">已按您选的 <b>A（手动一键 + 听懂「切到 Codex」指令 + 额度耗尽弹确认卡，不擅自直接切）</b>，以及默认的 <b>甲（留在原聊天页，历史连续显示 + 分隔提示条）</b> 绘制。点下面标签可逐个状态查看，也可以直接点卡片里的按钮体验流转。</p>
+
+  <div class="tabs" id="tabs"></div>
+
+  <div class="toolbar">
+    <label>切换目标平台预览：
+      <select id="targetPlatform">
+        <option value="codex">Codex（当前备用设置）</option>
+        <option value="claude">Claude Code</option>
+      </select>
+    </label>
+    <label><input type="checkbox" id="showMobile" checked> 同时显示手机端（390px）窄屏效果</label>
+  </div>
+
+  <div class="note-grid">
+    <div class="note"><b>不用手动关会话</b>后台先把 Codex 新进程开好，确认能正常对话后，才自动收掉旧的 agy 进程并归档。您全程不用点「关闭会话」。</div>
+    <div class="note"><b>历史和决策不断档</b>原聊天内容保留在同一条时间线上，已锁定的决策卡、是否已放行落盘等状态一起交接，中间只多一条分隔提示。</div>
+    <div class="note"><b>失败不丢原会话</b>如果 Codex 那边启动失败，旧会话原封不动留在原地，聊天内容和输入框草稿都不丢，只显示可重试的错误提示。</div>
+  </div>
+
+  <div class="stages" id="stages"></div>
+
+  <footer>
+    口径说明：仅用于「设计会话 / 普通会话」（走控制台 ACP 的会话）；由中台规则分派的「调度会话」不显示此切换按钮。<br>
+    切换中 / 正在生成保护：如果旧会话正在输出内容，提示先等本轮结束或手动停止本轮后再切换，避免切掉正在生成的回复。
+  </footer>
+</div>
+
+<script>
+const STATES = [
+  { id: 'normal', label: '① 平时：顶部一键切换入口' },
+  { id: 'quota', label: '② 额度耗尽：弹确认卡' },
+  { id: 'switching', label: '③ 切换中：加载与防重复点' },
+  { id: 'switched', label: '④ 切换完成：原页连续时间线' },
+  { id: 'failed', label: '⑤ 切换失败：原会话未动' },
+  { id: 'busy', label: '⑥ 正在生成时：保护提示' },
+];
+let currentState = 'quota';
+let commandInput = '切到 Codex';
+
+const tabsEl = document.getElementById('tabs');
+const stagesEl = document.getElementById('stages');
+const targetSel = document.getElementById('targetPlatform');
+const showMobileChk = document.getElementById('showMobile');
+
+function targetName(){ return targetSel.value === 'claude' ? 'Claude Code' : 'Codex'; }
+function targetModel(){ return targetSel.value === 'claude' ? 'claude-sonnet-5-5' : 'k3.2-flash'; }
+
+function renderTabs(){
+  tabsEl.innerHTML = '';
+  for (const s of STATES){
+    const b = document.createElement('button');
+    b.textContent = s.label;
+    b.className = s.id === currentState ? 'active' : '';
+    b.onclick = () => { currentState = s.id; render(); };
+    tabsEl.appendChild(b);
+  }
+}
+
+function chatLogHtml(mode){
+  const oldPart = `
+    <div class="bubble user"><div>设计稿本身没问题，但是缺鸿蒙版本的内外屏设计稿</div><div class="bubble-time">14:51</div></div>
+    <div class="bubble agent"><div>收到，我会补鸿蒙内屏（复用右侧副栏）与外屏（顶栏下抽屉）的设计稿对照，并保留已锁定的 4 项产品决策。</div><div class="bubble-time">14:53</div></div>`;
+  const quotaPart = `
+    <div class="bubble user"><div>继续</div><div class="bubble-time">15:20</div></div>
+    <div class="bubble agent" style="border-color:#edd5ae;background:#fffaf0"><div>⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 117h40m.</div><div class="bubble-time">15:20 · Antigravity</div></div>`;
+  if (mode === 'normal') return oldPart + quotaPart;
+  if (mode === 'switched') return oldPart + quotaPart + `
+    <div class="switch-divider">⇄ 已从 Antigravity 切换到 ${targetName()}（原会话已自动归档，可回看）</div>
+    <div class="bubble agent"><div>已切到 ${targetName()} 接着刚才的进度：上一轮缺的是鸿蒙内外屏设计稿，我现在基于已锁定的 4 项决策补齐内屏与外屏两版对照稿。</div><div class="bubble-time">刚刚 · ${targetName()}</div></div>`;
+  return oldPart + quotaPart;
+}
+
+function switchCardHtml(state){
+  const t = targetName();
+  if (state === 'quota') return `
+    <div class="switch-card">
+      <h3>Antigravity 额度已用完</h3>
+      <p>平台提示额度已达上限（预计约 5 天后恢复）。要切到备用平台 ${t} 接着当前进度继续吗？不用关闭会话，历史和已选决策都会带过去。</p>
+      <div class="actions">
+        <button class="button primary" data-go="switching" data-next="switched">切换到 ${t} 继续</button>
+        <button class="button secondary" data-go="normal">暂不切换</button>
+      </div>
+    </div>`;
+  if (state === 'switching') return `
+    <div class="switch-card ok-card">
+      <h3>正在切换到 ${t}…</h3>
+      <p>正在启动 ${t} 并交接最近对话与已选决策（通常几秒到十几秒）。新环境准备好之前，原会话不会被关闭，请勿重复点击。</p>
+      <div class="actions"><button class="button primary" disabled>正在切换…</button><span class="hint">页面保持在当前会话，不用手动刷新</span></div>
+    </div>`;
+  if (state === 'failed') return `
+    <div class="switch-card err-card">
+      <h3>没能切到 ${t}，原会话未关闭</h3>
+      <p>原因示例：${t} 启动握手超时。您的聊天记录、草稿和已选决策都还在原会话里，没有丢。可以稍后重试，或换一个平台。</p>
+      <div class="actions">
+        <button class="button primary" data-go="switching" data-next="switched">重试切到 ${t}</button>
+        <button class="button secondary" data-go="normal">知道了</button>
+      </div>
+    </div>`;
+  if (state === 'busy') return `
+    <div class="switch-bar"><span>正在生成回复中。等本轮结束后再切换平台；如果急着换，可先点「停止本轮」。</span></div>`;
+  return '';
+}
+
+function sessionCard(state, isMobile){
+  const switched = state === 'switched';
+  const platformText = switched ? `${targetName()} · ${targetModel()}` : 'Antigravity · gemini-4-carbon-medium';
+  const statusBadge = state === 'switching' ? '<span class="status warn">切换中</span>'
+    : state === 'busy' ? '<span class="status">运行中</span>'
+    : state === 'failed' ? '<span class="status warn">待命 · 可重试</span>'
+    : '<span class="status good">待命</span>';
+  const cmdTarget = targetSel.value === 'claude' ? 'Claude' : 'Codex';
+  const inputVal = currentState === 'normal' ? commandInput.replace('Codex', cmdTarget) : '';
+
+  const topActions = state === 'switching'
+    ? `<button class="button secondary small" disabled>正在切到 ${tLabel(targetSel.value)}…</button>`
+    : switched
+      ? `<span class="chip">已切换平台</span>`
+      : `<button class="button secondary small" data-go="switching" data-next="switched">⇄ 切到 ${targetName()} 继续</button>`;
+
+  const cardHtml = `
+    <div class="panel"><div class="session-card">
+      <div class="run-top">
+        <div>
+          <div class="run-name">Nomoto可靠性与巡检改造规划</div>
+          <div class="row-meta">${platformText} · ${switched ? '3dc85e30' : 'da1984ed'}</div>
+          <div class="row-meta">设计会话 · ${switched ? '当前使用 ' + targetName() : 'Antigravity 额度已满'}</div>
+        </div>
+        <div class="top-actions">${statusBadge}${topActions}</div>
+      </div>
+      <div class="rule-meta"><span class="chip">项目 · auto调度</span><span class="chip">${switched ? '已保留已选决策与放行状态' : '未放行落盘 · 方案评审中'}</span></div>
+      ${switchCardHtml(state)}
+      ${state === 'switched' ? `<div class="switch-bar"><span>已切到 ${targetName()}，输入框继续说话就会发给 ${targetName()}。想再换回来也可以点右上角切换。</span></div>` : ''}
+      <div class="chat-log">${chatLogHtml(state)}</div>
+      <div class="composer">
+        <input value="${inputVal}" placeholder="${state === 'switching' ? '正在切换平台，请稍候…' : '输入消息；也可直接输入「切到 Codex」'}" ${state === 'switching' ? 'disabled' : ''}>
+        <button class="button primary" data-demo-send="1" ${state === 'switching' ? 'disabled' : ''}>发送</button>
+      </div>
+    </div></div>`;
+
+  return `<div class="stage-wrap ${isMobile ? 'mobile' : ''}"><p class="stage-label">${isMobile ? '手机端（390px 窄屏，按钮与卡片自动换行不挤出）' : '桌面网页（会话详情卡片）'}</p>${cardHtml}</div>`;
+}
+function tLabel(v){ return v === 'claude' ? 'Claude Code' : 'Codex'; }
+
+function render(){
+  renderTabs();
+  const wrap = document.createElement('div');
+  wrap.style.display = 'contents';
+  stagesEl.innerHTML = '';
+  stagesEl.insertAdjacentHTML('beforeend', sessionCard(currentState, false));
+  if (showMobileChk.checked) stagesEl.insertAdjacentHTML('beforeend', sessionCard(currentState, true));
+}
+
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-go]');
+  if (btn){ currentState = btn.dataset.go; render(); return; }
+  const sendBtn = e.target.closest('[data-demo-send]');
+  if (sendBtn){
+    const card = sendBtn.closest('.session-card');
+    const inp = card.querySelector('input');
+    const val = (inp.value || '').trim();
+    if (/^(切到|切换到|换到|绕行到)?\s*(codex|claude)(\s*继续)?$/i.test(val) || /^(切到|切换到|换到|绕行到)(codex|claude)/i.test(val)){
+      currentState = 'switching';
+      render();
+      setTimeout(() => { currentState = 'switched'; render(); }, 900);
+    } else {
+      alert('普通聊天会发给当前平台。试试输入「切到 Codex」——这类纯切换指令会被控制台接住，直接走切换流程，不会再发给没额度的 agy。');
+    }
+  }
+});
+targetSel.addEventListener('change', render);
+showMobileChk.addEventListener('change', render);
+render();
+</script>
+</body>
+</html>
