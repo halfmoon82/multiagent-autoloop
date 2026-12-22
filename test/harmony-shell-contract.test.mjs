@@ -69,6 +69,7 @@ test('Stage 工程包名与权限禁令：bundleName 为 cool.autoloop.console.h
     'ohos.permission.INTERNET',
     'ohos.permission.GET_NETWORK_INFO',
     'ohos.permission.ACCESS_BIOMETRIC',
+    'ohos.permission.VIBRATE',
   ]);
 
   const ability = (moduleJson?.module?.abilities || []).find(item => item.name === 'EntryAbility');

@@ -282,6 +282,7 @@ test('release 构建零多余权限且 verifyHarmonyContract 全绿', async () =
     'ohos.permission.INTERNET',
     'ohos.permission.GET_NETWORK_INFO',
     'ohos.permission.ACCESS_BIOMETRIC',
+    'ohos.permission.VIBRATE',
   ]);
   const report = await buildMod.verifyHarmonyContract({ repoRoot });
   assert.equal(report.ok, true);

@@ -1094,3 +1094,96 @@ test('realtime-local：本地库损坏时卡片写前核对显式报错（502）
   assert.equal(res.status, 502);
   assert.equal((await res.json()).error, '操作暂时不可用，请稍后重试');
 });
+
+// ---------- harmony-native-write-auth：移动端取消 DAG 运行与产物 HEAD 探测 ----------
+test('POST /api/mobile/dag-runs/:id/cancel：设备鉴权、路由白名单与 dag.cancel 审计', async t => {
+  const ctx = await setup(t, { withDag: true });
+  const nodes = [{ id: 'n1', depends_on: [], contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: ['src/a.mjs'] } }];
+  const planDigest = createPlanDigest({ productSpec: { decisions: [] }, plan: { plan_id: 'p-cancel', decisions: [] }, nodes });
+  const rootRun = ctx.dagStore.createRun({
+    project: ctx.projectDir, planId: 'p-cancel', planDigest, nodeId: ROOT_NODE, role: 'dev', nodes, confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS],
+  });
+
+  // 未登记/伪造令牌一律 401，运行状态不得变化
+  const unauth = await mobileFetch(ctx.url, `/api/mobile/dag-runs/${rootRun.runId}/cancel`, { method: 'POST', body: {} });
+  assert.equal(unauth.status, 401);
+  const forged = await mobileFetch(ctx.url, `/api/mobile/dag-runs/${rootRun.runId}/cancel`, { method: 'POST', token: 'forged-token', body: {} });
+  assert.equal(forged.status, 401);
+  const deniedAudit = ctx.store.listAudit().filter(item => item.action === 'dag.cancel.denied');
+  assert.equal(deniedAudit.length, 1, '同一来源的未授权取消请求按分钟限流为一条审计');
+  assert.equal(deniedAudit[0].result, 'denied');
+  assert.equal(JSON.stringify(deniedAudit).includes('forged-token'), false);
+  assert.equal(ctx.dagStore.getRun(rootRun.runId).publish?.cancelRequested, undefined);
+
+  // 缺控制台头 403、非 JSON 415
+  const noConsoleHeader = await mobileFetch(ctx.url, `/api/mobile/dag-runs/${rootRun.runId}/cancel`, {
+    method: 'POST', token: ctx.deviceToken, body: {}, headers: { 'x-console-request': '' },
+  });
+  assert.equal(noConsoleHeader.status, 403);
+  const nonJson = await mobileFetch(ctx.url, `/api/mobile/dag-runs/${rootRun.runId}/cancel`, {
+    method: 'POST', token: ctx.deviceToken, headers: { 'content-type': 'text/plain' },
+  });
+  assert.equal(nonJson.status, 415);
+
+  // slot-release / revive 不在移动端写白名单，仍返回 404
+  const slotRelease = await mobileFetch(ctx.url, `/api/mobile/dag-runs/${rootRun.runId}/slot-release`, {
+    method: 'POST', token: ctx.deviceToken, body: { slotId: 'slot-1', verify: true },
+  });
+  assert.equal(slotRelease.status, 404);
+  const revive = await mobileFetch(ctx.url, `/api/mobile/dag-runs/${rootRun.runId}/revive`, {
+    method: 'POST', token: ctx.deviceToken, body: { nodeId: 'n1' },
+  });
+  assert.equal(revive.status, 404);
+
+  // 不存在的运行返回 404 并写入失败审计
+  const missing = await mobileFetch(ctx.url, '/api/mobile/dag-runs/dagrun-missing/cancel', {
+    method: 'POST', token: ctx.deviceToken, body: {},
+  });
+  assert.equal(missing.status, 404);
+
+  // 合法绑定设备成功取消并写入 dag.cancel ok 审计
+  const ok = await mobileFetch(ctx.url, `/api/mobile/dag-runs/${rootRun.runId}/cancel`, {
+    method: 'POST', token: ctx.deviceToken, body: {},
+  });
+  assert.equal(ok.status, 200);
+  const body = await ok.json();
+  assert.equal(body.runId, rootRun.runId);
+  assert.equal(body.publish?.cancelRequested, true);
+  assert.equal(body.sourceDeviceId, ctx.deviceId);
+  assert.equal(ctx.dagStore.getRun(rootRun.runId).publish?.cancelRequested, true);
+
+  const audit = JSON.parse(readFileSync(path.join(ctx.root, 'device-auth.json'), 'utf8')).audit || [];
+  assert.ok(audit.some(entry => entry.action === 'dag.cancel' && entry.result === 'failed' && entry.runId === 'dagrun-missing'));
+  assert.ok(audit.some(entry => entry.action === 'dag.cancel' && entry.result === 'ok' && entry.runId === rootRun.runId && entry.sourceDeviceId === ctx.deviceId));
+
+  // 已吊销设备再次调用返回 401
+  ctx.store.revokeDevice(ctx.deviceId, { type: 'device', deviceId: ctx.deviceId, token: ctx.deviceToken });
+  const revoked = await mobileFetch(ctx.url, `/api/mobile/dag-runs/${rootRun.runId}/cancel`, {
+    method: 'POST', token: ctx.deviceToken, body: {},
+  });
+  assert.equal(revoked.status, 401);
+});
+
+test('HEAD /api/mobile/sessions/:id/download：未绑定 401，已绑定仅返回体积头且零响应体', async t => {
+  const ctx = await setup(t);
+  const unauth = await mobileFetch(ctx.url, '/api/mobile/sessions/sess-1/download?path=deliverable.apk&inline=1', {
+    method: 'HEAD',
+    headers: { 'content-type': '' },
+  });
+  assert.equal(unauth.status, 401);
+
+  const headRes = await fetch(`${ctx.url}/api/mobile/sessions/sess-1/download?path=deliverable.apk&inline=1`, {
+    method: 'HEAD',
+    headers: {
+      'x-console-request': '1',
+      'x-forwarded-proto': 'https',
+      origin: new URL(ctx.url).origin,
+      'x-device-token': ctx.deviceToken,
+    },
+    signal: AbortSignal.timeout(6000),
+  });
+  assert.equal(headRes.status, 200);
+  assert.equal(Number(headRes.headers.get('content-length')), ctx.artifactBytes.length);
+  const buf = await headRes.arrayBuffer();
+  assert.equal(buf.byteLength, 0);
+});

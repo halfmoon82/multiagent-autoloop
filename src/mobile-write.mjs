@@ -96,6 +96,7 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'card-delegate', method: 'POST', pattern: /^\/api\/mobile\/cards\/([^/]+)\/delegate$/ },
   { key: 'session-continue', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/continue$/ },
   { key: 'session-download', method: 'GET', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/download$/ },
+  { key: 'session-download', method: 'HEAD', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/download$/ },
   { key: 'sync', method: 'GET', pattern: /^\/api\/mobile\/sync$/ },
   { key: 'sync', method: 'POST', pattern: /^\/api\/mobile\/sync$/ },
   { key: 'rule-action', method: 'POST', pattern: /^\/api\/mobile\/rules\/([^/]+)\/(run|pause|resume)$/ },
@@ -123,6 +124,7 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'session-upgrade', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/upgrade$/ },
   { key: 'session-permission', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/permissions\/([^/]+)$/ },
   { key: 'dag-run-create', method: 'POST', pattern: /^\/api\/mobile\/dag-runs$/ },
+  { key: 'dag-run-cancel', method: 'POST', pattern: /^\/api\/mobile\/dag-runs\/([^/]+)\/cancel$/ },
   { key: 'dag-plan', method: 'GET', pattern: /^\/api\/mobile\/dag-plan$/ },
   { key: 'dag-preflight', method: 'GET', pattern: /^\/api\/mobile\/dag-preflight$/ },
   { key: 'project-create', method: 'POST', pattern: /^\/api\/mobile\/projects$/ },
@@ -799,6 +801,21 @@ async function dagRunCreateRoute(res, ctx, body, req) {
   jsonResponse(res, outcome.status, outcome.body);
 }
 
+// 取消 DAG 运行：复用网页 /api/dag-runs/:id/cancel 同一 dagService.cancel；
+// 与设备鉴权、路由白名单和审计链（dag.cancel）保持同口径，不开放 slot-release / revive。
+async function dagRunCancelRoute(res, url, route, ctx, req) {
+  const dag = ctx.config.dagService;
+  if (!dag || typeof dag.cancel !== 'function') fail(503, 'DAG 通道不可用');
+  let id = '';
+  try { id = decodeURIComponent(url.pathname.match(route.pattern)[1]); } catch { fail(404); }
+  if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) fail(404);
+  const fields = { runId: id, sourceDeviceId: ctx.device.id };
+  let result;
+  try { result = await dag.cancel(id); } catch (error) { auditFailure(ctx, req, 'dag.cancel', fields); throw error; }
+  audit(ctx, req, 'dag.cancel', fields);
+  jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
+}
+
 function cleanWiringReason(error) {
   return redactDiagText(error?.message, 220) || '后台规则接线失败';
 }
@@ -1284,7 +1301,7 @@ async function sessionPluginsRoute(req, res, url, route, ctx, body) {
 // 实际业务处理；由同步 handleMobileWrite 以 fire-and-forget 方式调用，自行捕获全部错误。
 async function executeWrite(route, req, res, url, ctx) {
   try {
-    const body = req.method === 'GET' ? {} : await readJson(req, ['session-message', 'session-create'].includes(route.key) ? MAX_ATTACHMENT_REQUEST_BYTES : 65536);
+    const body = ['GET', 'HEAD'].includes(req.method) ? {} : await readJson(req, ['session-message', 'session-create'].includes(route.key) ? MAX_ATTACHMENT_REQUEST_BYTES : 65536);
     if (route.key === 'session-plugins-scan-local' || route.key === 'session-plugins-import-local') {
       return await sessionPluginsLocalRoute(req, res, route, ctx, body);
     }
@@ -1307,6 +1324,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'session-permission') return await sessionPermissionRoute(res, url, route, ctx, req, body);
     if (route.key === 'session-upgrade') return await sessionUpgradeRoute(res, url, route, ctx, req, body);
     if (route.key === 'dag-run-create') return await dagRunCreateRoute(res, ctx, body, req);
+    if (route.key === 'dag-run-cancel') return await dagRunCancelRoute(res, url, route, ctx, req);
     if (route.key === 'project-create') return await projectCreateRoute(res, ctx, body, req);
     if (route.key === 'projects-candidates' || route.key === 'projects-import-candidates' || route.key === 'projects-remove') {
       return await projectsRegistryRoute(req, res, route, ctx, body, url);
@@ -1334,9 +1352,13 @@ async function executeWrite(route, req, res, url, ctx) {
 export function handleMobileWrite(req, res, url, ctx) {
   const route = MOBILE_WRITE_ROUTES.find(item => item.method === req.method && item.pattern.test(url.pathname));
   if (!route) return false;
-  const failure = validate(req, req.method !== 'GET');
+  const failure = validate(req, !['GET', 'HEAD'].includes(req.method));
   if (failure) {
     jsonResponse(res, failure.status, { error: failure.error });
+    return true;
+  }
+  if (typeof ctx?.config?.deviceAuth?.isAuthorizedToken === 'function' && !ctx.config.deviceAuth.isAuthorizedToken(req.headers['x-device-token'])) {
+    jsonResponse(res, 401, { error: SAFE_ERRORS[401] });
     return true;
   }
   // scaffold 兼容：未提供可运行服务（如边界测试只传 device）时仍返回 501 占位。

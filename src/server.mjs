@@ -2261,6 +2261,18 @@ async function handleApi(config, req, res, url) {
       const device = requireMobileDevice(req, config, { recordActivity: false });
       return jsonResponse(res, 200, { device, secure: true, consoleName: config.consoleName || null, ...harmonyPushStatusFields(config) });
     }
+    // 取消 DAG 是高风险移动写入。未登记凭据仍返回 401，同时留一条限流、去敏拒绝审计。
+    const mobileDagCancel = req.method === 'POST' && /^\/api\/mobile\/dag-runs\/[^/]+\/cancel$/.test(url.pathname);
+    if (mobileDagCancel && (!config.deviceAuth || typeof req.headers['x-device-token'] !== 'string' || !config.deviceAuth.isAuthorizedToken(req.headers['x-device-token']))) {
+      try {
+        config.deviceAuth?.recordDeniedDeviceEvent?.(
+          req.headers['x-device-token'],
+          'dag.cancel.denied',
+          { path: url.pathname },
+          requestOrigin(req, config.publicHost),
+        );
+      } catch { /* 拒绝审计失败不改变 401 结果 */ }
+    }
     const device = requireMobileDevice(req, config);
     if (['GET', 'HEAD'].includes(req.method) && url.pathname.startsWith('/api/mobile/archive/')) {
       return serveArchiveRead(config, req, res, url, '/api/mobile/archive/');
