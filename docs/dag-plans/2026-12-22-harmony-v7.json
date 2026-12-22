@@ -38,7 +38,9 @@
             "v7-artifacts-all-types"
           ]
         }
-      }
+      },
+      "issue": 1289,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1289"
     },
     {
       "id": "session-archive-artifacts",
@@ -67,7 +69,9 @@
             "v7-archived-session-artifacts"
           ]
         }
-      }
+      },
+      "issue": 1290,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1290"
     },
     {
       "id": "media-range",
@@ -93,7 +97,9 @@
           "test/artifact-download-api.test.mjs",
           "desktop/test/desktop-downloads.test.mjs"
         ]
-      }
+      },
+      "issue": 1291,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1291"
     },
     {
       "id": "attachment-all-types",
@@ -122,7 +128,9 @@
             "v7-attachments-all-types"
           ]
         }
-      }
+      },
+      "issue": 1292,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1292"
     },
     {
       "id": "harmony-native-write-auth",
@@ -152,7 +160,9 @@
             "v7-harmony-native-auth-share"
           ]
         }
-      }
+      },
+      "issue": 1293,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1293"
     },
     {
       "id": "preview-fullscreen",
@@ -185,7 +195,9 @@
             "v7-preview-fullscreen"
           ]
         }
-      }
+      },
+      "issue": 1294,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1294"
     },
     {
       "id": "offline-timer",
@@ -215,7 +227,9 @@
             "v7-offline-hint-after-timeout"
           ]
         }
-      }
+      },
+      "issue": 1295,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1295"
     },
     {
       "id": "close-no-confirm",
@@ -242,7 +256,9 @@
             "v7-close-archive-no-confirm"
           ]
         }
-      }
+      },
+      "issue": 1296,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1296"
     },
     {
       "id": "harmony-topbar-overview",
@@ -274,7 +290,9 @@
             "v7-harmony-overview"
           ]
         }
-      }
+      },
+      "issue": 1297,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1297"
     },
     {
       "id": "harmony-dag-page",
@@ -303,7 +321,9 @@
             "v7-harmony-dag-page"
           ]
         }
-      }
+      },
+      "issue": 1298,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1298"
     },
     {
       "id": "harmony-session-layers",
@@ -332,7 +352,9 @@
             "v7-harmony-outer-session-layers"
           ]
         }
-      }
+      },
+      "issue": 1299,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1299"
     },
     {
       "id": "integration-review",
@@ -362,7 +384,11 @@
         "error_behavior": "发现满足拦截三条件的 P0–P2 缺陷、跨节点错位或设计面偏离时，按整合审阅返工契约报 waiting(anchor=upstream) 触发修复复审；全程工作区只读，临时文件不写 /tmp。",
         "acceptance_example": "输出完整只读整合审阅报告：列出 11 个节点合并 PR 与 SHA、12 设计面核对结果、五套验收命令通过数、零回归证据与真机终验步骤；工作区零修改。",
         "files": []
-      }
+      },
+      "issue": 1300,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1300"
     }
-  ]
+  ],
+  "epic_issue": 1288,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1288"
 }

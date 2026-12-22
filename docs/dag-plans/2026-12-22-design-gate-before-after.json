@@ -31,7 +31,11 @@
           "test/design-baseline.test.mjs",
           "test/design-gate-integration.test.mjs"
         ]
-      }
+      },
+      "issue": 1302,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1302"
     }
-  ]
+  ],
+  "epic_issue": 1301,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1301"
 }
