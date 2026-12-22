@@ -221,6 +221,18 @@ test('consoleName 缺省取来源地址的主机名，并做清洗截断', async
   assert.equal(JSON.parse(fake.calls.sends[0].body.message.data).consoleName, 'laptop.example.com');
 });
 
+test('Android 推送带已登记的控制台 ID 以区分共用中转的主机', async () => {
+  const fake = fakeHuawei();
+  const consoleId = 'con_0123456789abcdef';
+  const { dispatcher } = make(fake, [{ ...device('a'), consoleId }]);
+  await dispatcher.dispatch(nodeDone());
+  const body = fake.calls.sends[0].body.message;
+  assert.equal(JSON.parse(body.data).consoleId, consoleId);
+  const intent = body.android.notification.click_action.intent;
+  const encoded = /S\.data=([^;]+)/.exec(intent)?.[1];
+  assert.equal(JSON.parse(decodeURIComponent(encoded)).consoleId, consoleId);
+});
+
 test('设备名称优先，未命名时用公网域名，不影响点击来源', async () => {
   const fake = fakeHuawei();
   const devices = [{ ...device('a'), origin: 'http://127.0.0.1:50761', consoleName: '书房' }, { ...device('b'), origin: 'http://127.0.0.1:50761' }];

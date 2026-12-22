@@ -91,6 +91,27 @@ test('列表：每台已绑定控制台一行，显示名称+origin，解绑设�
   assert.doesNotMatch(text(h.root), /笔记本/);
 });
 
+test('共用中转地址的主机按各自 peer 通道更新通知偏好', async () => {
+  const origin = 'https://relay.example';
+  const h = build({ consoles: [
+    { origin, name: 'A', peerId: 'peer_a', consoleId: 'con_aaaaaaaaaaaaaaaa', current: true },
+    { origin, name: 'B', peerId: 'peer_b', consoleId: 'con_bbbbbbbbbbbbbbbb', current: false },
+  ] });
+  const calls = [];
+  h.hub.current = () => 'con_aaaaaaaaaaaaaaaa';
+  h.hub.fetchForConsole = async (entry, _path, init) => {
+    calls.push({ id: entry.consoleId, token: init.headers['x-device-token'], method: init.method });
+    return { ok: true, status: 200, json: async () => ({ consoles: { [origin]: true } }) };
+  };
+  await flush();
+  assert.equal(switches(h.root).length, 2);
+  await switches(h.root)[1].click();
+  await flush();
+  assert.ok(calls.some(c => c.id === 'con_bbbbbbbbbbbbbbbb' && c.method === 'PUT' && c.token.includes(':device-token')));
+  assert.equal(switches(h.root)[1].attrs['aria-pressed'], 'false');
+  assert.equal(switches(h.root)[0].attrs['aria-pressed'], 'true');
+});
+
 test('按控制台开关往返：关闭上报 false、不解绑；再开恢复', async () => {
   const h = build();
   await flush();

@@ -184,7 +184,7 @@ function boot() {
   // window.AutoloopConsoleBase 取控制台地址，多控制台时让它始终跟随当前控制台（没有则清掉）。
   const syncConsoleBase = () => {
     if (!hub.enabled) return;
-    const current = hub.registry.current();
+    const current = hub.registry.currentEntry()?.origin;
     if (current) window.AutoloopConsoleBase = current;
     else delete window.AutoloopConsoleBase;
   };
@@ -239,7 +239,7 @@ function boot() {
   // 网页同源部署时用 location.origin；多控制台 App 由用户添加（不预置任何烧死的地址）。
   els.baseUrl.value = window.AutoloopConsoleBase || window.location.origin;
   const consoleBase = () => (hub.enabled
-    ? hub.registry.current()
+    ? hub.registry.currentEntry()?.origin
     : (window.AutoloopConsoleBase || els.baseUrl.value || window.location.origin));
   // 页面请求连不上控制台时立即探测；控制器在下方创建，这里按名字延迟引用。
   const onTransportError = () => { void reconnector?.onTransportError(); };
@@ -411,6 +411,13 @@ function boot() {
       } catch { return []; }
     },
     current() { return hub.enabled ? hub.registry.current() : null; },
+    fetchForConsole: (entry, path, init) => {
+      if (entry?.peerId) {
+        if (!vpnTransport) throw new Error('控制台连接通道未就绪');
+        return vpnTransport.createFetchForConsole(entry)(path, init);
+      }
+      return fetch(new URL(path, entry.origin), init);
+    },
     switchConsole: origin => selectConsole(origin),
     removeConsole: origin => removeConsole(origin),
     addConsole: () => startAddConsole(),
@@ -1392,7 +1399,7 @@ function boot() {
       if (hub.enabled) {
         hub.entered = false;
         void hub.storage.markSessionUnlocked(false);
-        if (hub.registry.current()) els.baseUrl.value = hub.registry.current();
+        if (hub.registry.currentEntry()) els.baseUrl.value = hub.registry.currentEntry().origin;
         hub.adding = true;
       }
       render();
@@ -1668,7 +1675,7 @@ function boot() {
     catch (error) { if (requireBound) throw error; hub.storageFailed = true; }
     if (!token) {
       if (requireBound) throw new MobileShellError('DEVICE_NOT_BOUND', '该控制台需要重新扫码绑定');
-      els.baseUrl.value = origin;
+      els.baseUrl.value = hub.registry.list().find(item => (item.consoleId || item.origin) === origin)?.origin || '';
       hub.adding = true;
       bindMessage = hub.storageFailed ? '安全存储读写失败，请重新添加控制台' : '该控制台需要重新扫码绑定';
       render();
@@ -1702,10 +1709,10 @@ function boot() {
   async function removeConsole(origin) {
     if (!hub.enabled) return;
     const wasCurrent = origin === hub.registry.current();
-    const removedEntry = hub.registry.list().find(item => item.origin === origin) || null;
+    const removedEntry = hub.registry.list().find(item => (item.consoleId || item.origin) === origin) || null;
     if (removedEntry?.consoleId) vpnTransport?.disconnectPeer?.(removedEntry.consoleId);
     // 解绑：先趁凭证还在向该控制台注销 push token（失败只丢注销，不挡解绑）。
-    if (push) { try { await push.unregister(origin, await hub.registry.tokenStoreFor(origin).get()); } catch { /* 同上 */ } }
+    if (push && removedEntry) { try { await push.unregister(removedEntry, await hub.registry.tokenStoreFor(origin).get()); } catch { /* 同上 */ } }
     clearTodoDraftsForOrigin(origin);
     await hub.registry.removeConsole(origin);
     notifyConsoles();
@@ -1729,7 +1736,7 @@ function boot() {
       const client = getClient();
       const result = await client.session({ signal });
       if (hub.enabled && !signal.aborted) {
-        void hub.registry.syncConsoleName(client.origin, result?.consoleName).catch(() => render());
+        void hub.registry.syncConsoleName(hub.registry.current(), result?.consoleName).catch(() => render());
       }
       return result;
     }),
@@ -1788,7 +1795,13 @@ function boot() {
         notice: showToast,
         openSession: N.openSessionFromNotification,
         onStatus: showPushStatus,
-        fetchImpl: (url, init) => fetch(url, init),
+        fetchImpl: (url, init, entry) => {
+          if (entry?.peerId) {
+            if (!vpnTransport) throw new Error('控制台连接通道未就绪');
+            return vpnTransport.createFetchForConsole(entry)(`${new URL(url).pathname}${new URL(url).search}`, init);
+          }
+          return fetch(url, init);
+        },
       });
       push.start();
       showPushStatus(push.registration.status);

@@ -28,18 +28,21 @@ export function createPushRegistration({
     status = next;
     try { onStatus?.({ ...status }); } catch { /* 订阅者异常不影响登记 */ }
   };
-  const call = async (method, origin, deviceToken, body) => {
+  const call = async (method, origin, deviceToken, body, entry = null) => {
     const headers = { accept: 'application/json', 'x-console-request': '1', 'x-device-token': deviceToken };
     if (body) headers['content-type'] = 'application/json';
-    const response = await fetchImpl(new URL(PUSH_TOKEN_PATH, origin).toString(), { method, headers, ...(body ? { body: JSON.stringify(body) } : {}) });
+    const response = await fetchImpl(new URL(PUSH_TOKEN_PATH, origin).toString(), { method, headers, ...(body ? { body: JSON.stringify(body) } : {}) }, entry);
     return response.status;
   };
   const retryable = code => code >= 500 || code === 408 || code === 429;
 
-  async function unregister(origin, deviceToken = deviceTokens.get(origin)) {
-    uploaded.delete(origin);
-    if (!deviceToken || typeof fetchImpl !== 'function') return false;
-    try { return (await call('DELETE', origin, deviceToken)) < 300; } catch { return false; }
+  async function unregister(target, deviceToken) {
+    const entry = typeof target === 'string' ? { origin: target } : target;
+    const key = entry?.consoleId || entry?.origin;
+    uploaded.delete(key);
+    const token = deviceToken || deviceTokens.get(key);
+    if (!entry?.origin || !token || typeof fetchImpl !== 'function') return false;
+    try { return (await call('DELETE', entry.origin, token, null, entry)) < 300; } catch { return false; }
   }
 
   async function syncOnce() {
@@ -47,24 +50,26 @@ export function createPushRegistration({
     let failed = false;
     let entries = [];
     try { entries = listConsoles() || []; } catch { return; }
-    for (const { origin, name } of entries) {
+    for (const entry of entries) {
+      const { origin, name, consoleId } = entry;
       if (!origin) continue;
+      const key = consoleId || origin;
       let fallback = '';
       try { fallback = new URL(origin).host; } catch { continue; }
       const consoleName = typeof name === 'string' && name.trim() !== fallback ? name.trim() : '';
       const registrationKey = JSON.stringify([pushToken, consoleName]);
-      if (uploaded.get(origin) === registrationKey) continue;
+      if (uploaded.get(key) === registrationKey) continue;
       let deviceToken = null;
-      try { deviceToken = await tokenFor(origin); } catch { failed = true; continue; }
-      if (!deviceToken || rejected.get(origin) === deviceToken) continue; // 未绑定/已被拒：不发必然 401 的请求
-      deviceTokens.set(origin, deviceToken);
+      try { deviceToken = await tokenFor(key); } catch { failed = true; continue; }
+      if (!deviceToken || rejected.get(key) === deviceToken) continue; // 未绑定/已被拒：不发必然 401 的请求
+      deviceTokens.set(key, deviceToken);
       try {
-        const code = await call('POST', origin, deviceToken, { token: pushToken, platform: PUSH_PLATFORM, ...(consoleName ? { consoleName } : {}) });
-        if (code >= 200 && code < 300) uploaded.set(origin, registrationKey);
+        const code = await call('POST', origin, deviceToken, { token: pushToken, platform: PUSH_PLATFORM, ...(consoleName ? { consoleName } : {}), ...(consoleId ? { consoleId } : {}) }, entry);
+        if (code >= 200 && code < 300) uploaded.set(key, registrationKey);
         else if (code === 401 || code === 403) {
-          rejected.set(origin, deviceToken);
-          try { onUnauthorized?.(origin); } catch { /* 同上 */ }
-          await unregister(origin, deviceToken);
+          rejected.set(key, deviceToken);
+          try { onUnauthorized?.(key); } catch { /* 同上 */ }
+          await unregister(entry, deviceToken);
         } else if (retryable(code)) failed = true;
         // 其他 4xx（载荷被拒）重试无意义，保留为未上传，等 token 刷新或下次 sync
       } catch { failed = true; }
