@@ -41,6 +41,11 @@ test('探测判定：回复含 OK 才算可用；额度/拒绝/地区/超时各�
   assert.equal(classifyProbe({ stderr: 'not eligible ... not currently available in your location' }).reason, '账号或所在地区不可用');
   assert.deepEqual(classifyProbe({ timedOut: true, timeoutMs: 40000 }), { status: 'timeout', reason: '超时（40 秒）' });
   assert.match(classifyProbe({ stderr: 'boom' }).reason, /^其他：boom/);
+  // ACP 通道宽判定：模型有实质回复即算可用（碳别名档不照搬固定回复，但确实在回答）；
+  // 明确的错误形态（额度/地区/未登录）仍被上面的模式兜住；CLI 通道保持严格判定。
+  assert.equal(classifyProbe({ stdout: 'Some lengthy model answer that ignores the fixed reply instruction.' , lenient: true }).status, 'ok');
+  assert.equal(classifyProbe({ stdout: 'Some lengthy model answer', lenient: true, stderr: '429 quota exceeded' }).reason, '限流或额度用尽');
+  assert.equal(classifyProbe({ stdout: 'Some lengthy model answer' }).status, 'fail', 'CLI 通道无固定回复字样仍判失败');
 });
 
 test('接入方式与派活一致：Codex 用 exec、Claude 用 -p（提示放最后）、ACP 平台走 ACP 会话；不可用平台不发请求', async () => {
