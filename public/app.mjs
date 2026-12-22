@@ -1240,6 +1240,16 @@ document.addEventListener('click', async event => {
       return;
     }
     if (action === 'select-session') { clearArchivedView(); state.selectedSession = id; if (button.dataset.kind) state.sessionTab = button.dataset.kind; harmonySession.setOuterPane('detail'); render(); return; }
+    if (action === 'interrupt-session') {
+      // design:composer-interrupt —— 与 App 同一套（设计稿 ② G/H）：输入为空 = 纯停止（不上屏、不动队列）；
+      // 有内容 = 停止当前轮并立即发送（乐观上屏）。失败显示红色提示，草稿保留。
+      const text = (liveFormInput('session-message', id, 'message')?.value || '').trim();
+      if (text) { sendSessionMessage(id, text, { interrupt: true }); return; }
+      await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/messages`, { method: 'POST', body: JSON.stringify({ text: '', interrupt: true }) });
+      await refresh();
+      showNotice('已停止当前轮');
+      return;
+    }
     if (await harmonySession.handleAction(action, id)) return;
     if (action === 'session-attach') { openAttachmentPicker(id); return; }
     if (action === 'session-attachment-remove') {
@@ -1401,16 +1411,6 @@ document.addEventListener('click', async event => {
       state.projectFilter = resumed.project || '';
       state.sessionTab = resumed.kind || 'scheduling'; state.selectedSession = resumed.id; clearArchivedView();
       await refresh();
-      return;
-    }
-    if (action === 'interrupt-session') {
-      // design:composer-interrupt —— 与 App 同一套（设计稿 ② G/H）：输入为空 = 纯停止（不上屏、不动队列）；
-      // 有内容 = 停止当前轮并立即发送（乐观上屏）。失败显示红色提示，草稿保留。
-      const text = (liveFormInput('session-message', id, 'message')?.value || '').trim();
-      if (text) { sendSessionMessage(id, text, { interrupt: true }); return; }
-      await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/messages`, { method: 'POST', body: JSON.stringify({ text: '', interrupt: true }) });
-      await refresh();
-      showNotice('已停止当前轮');
       return;
     }
     if (action === 'queue-edit') { const split = id.lastIndexOf(':'); state.queueEditing = { sessionId: id.slice(0, split), itemId: id.slice(split + 1) }; render(); return; }
