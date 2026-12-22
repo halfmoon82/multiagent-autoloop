@@ -2,7 +2,7 @@
 // 页面只改 #page-sessions 容器，跨页互调走 ctx.hooks；所有上游文本用 textContent 渲染，不拼接 HTML。
 // 视图模型经相对路径 ../src/... 加载（受限静态服务 /mobile/src/）；Node 下不装配 DOM。
 import { renderIcons } from '../icons.mjs';
-import { copyText, fetchWithTimeout, createInflightGate, attachForegroundResume } from '../shell.mjs';
+import { copyText, fetchWithTimeout, createInflightGate, attachForegroundResume, OFFLINE_GRACE_MS } from '../shell.mjs';
 import { looksLikeDispatchPrompt, DISPATCH_PRESELECT_HINT } from './dispatch-prompt.mjs';
 
 const loadViewModel = typeof window === 'undefined'
@@ -513,8 +513,32 @@ export function mount(ctx) {
   let connBanner = false;
   const loadRetry = createLoadRetry();
   const cacheStorage = (() => { try { return window.localStorage; } catch { return null; } })();
-  const showConnBanner = text => { connBanner = true; showBanner(text); };
-  const clearConnBanner = () => { if (connBanner) { connBanner = false; showBanner(''); } };
+  // 离线计时统一（PRD R1）：列表读取连续失败满约 15 秒才挂连接横幅，期间保留旧列表静默重试；任何一次成功清零。
+  let connFailingSince = null;
+  let connPendingText = '';
+  let connGraceTimer = null;
+  const showConnBanner = text => {
+    if (connFailingSince === null) connFailingSince = Date.now();
+    const remaining = OFFLINE_GRACE_MS - (Date.now() - connFailingSince);
+    if (remaining > 0) {
+      connPendingText = text;
+      if (connGraceTimer === null) {
+        connGraceTimer = setTimeout(() => {
+          connGraceTimer = null;
+          if (connFailingSince !== null && connPendingText) { connBanner = true; showBanner(connPendingText); }
+        }, remaining);
+      }
+      return;
+    }
+    connBanner = true;
+    showBanner(text);
+  };
+  const clearConnBanner = () => {
+    connFailingSince = null;
+    connPendingText = '';
+    if (connGraceTimer !== null) { clearTimeout(connGraceTimer); connGraceTimer = null; }
+    if (connBanner) { connBanner = false; showBanner(''); }
+  };
   const scheduleLoadRetry = () => loadRetry.failure(() => {
     // 与自动刷新同一 guard：左滑/手势进行中不整表重建，顺延到下一拍。
     if (state.view === 'list' && typeof listInteractionBusy === 'function' && listInteractionBusy()) { scheduleLoadRetry(); return; }

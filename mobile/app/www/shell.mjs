@@ -226,6 +226,9 @@ export function createBiometricGate({ verifier = null, bridge = null } = {}) {
 // 壳状态机：生物识别门禁与连接状态互相独立。主界面只在 phase === 'unlocked' 时可显示；
 // 只有 401（设备授权失效）才清除凭证、回锁定并要求重新绑定。
 // 403 可能是转发层误传 x-forwarded-proto 的传输问题，不是授权失效，不能逼已授权设备重绑。
+// PRD R1：连续约 15 秒没有任何成功响应才提示离线，三端同一口径
+export const OFFLINE_GRACE_MS = 15000;
+
 export class ShellState {
   constructor({ backoffMs = [1000, 2000, 4000, 8000, 15000] } = {}) {
     this.backoffMs = backoffMs;
@@ -239,6 +242,14 @@ export class ShellState {
     this.retryAttempt = 0;
     // 持续连不上（退避档位走完仍失败）才置位，由壳切到带「立即重试」的重连页；任何一次成功即清除。
     this.unreachable = false;
+    // 离线宽限计时起点与系统断网标记：只有成功才清零 failingSince。
+    this.failingSince = null;
+    this.networkDown = false;
+  }
+  noteFailure(now = Date.now()) { if (this.failingSince === null) this.failingSince = now; }
+  offlineAlert(now = Date.now(), graceMs = OFFLINE_GRACE_MS) {
+    if (this.failingSince === null || now - this.failingSince < graceMs) return null;
+    return this.networkDown ? 'network' : 'console';
   }
   canShowMain() { return this.phase === 'unlocked'; }
   setToken(token) { this.token = token ?? null; this.needsBind = !this.token; }
@@ -252,6 +263,7 @@ export class ShellState {
   connectStart() { this.connection = 'connecting'; this.error = null; }
   connectSuccess(device = null) {
     this.connection = 'online'; this.error = null; this.retryAttempt = 0; this.unreachable = false;
+    this.failingSince = null; this.networkDown = false;
     if (device) this.device = device;
   }
   connectFailure(message = '连接失败，请重试', status = null) {
@@ -262,9 +274,10 @@ export class ShellState {
     this.clearToken();
     this.phase = 'locked'; this.connection = 'offline';
     this.error = message; this.lockError = message; this.retryAttempt = 0; this.unreachable = false;
+    this.failingSince = null; this.networkDown = false;
   }
-  networkLost() { this.connection = 'offline'; this.error = '网络已断开，等待网络恢复后自动重连'; }
-  networkRestored() { this.error = null; this.retryAttempt = 0; return 0; }
+  networkLost() { this.connection = 'offline'; this.error = '网络已断开，等待网络恢复后自动重连'; this.networkDown = true; }
+  networkRestored() { this.error = null; this.retryAttempt = 0; this.networkDown = false; return 0; }
   retry() {
     this.connection = 'connecting'; this.error = null;
     const delay = this.nextRetryDelay(); // 先按当前档位取退避，再推进计数，首次重连才用得到第一档。
@@ -978,6 +991,10 @@ export function createReconnectController({
   unreachableAfter = 5,
   heartbeatMs = 30000,
   isVisible = () => true,
+  graceMs = OFFLINE_GRACE_MS,
+  now = () => Date.now(),
+  setGraceTimer = setTimer,
+  clearGraceTimer = clearTimer,
 } = {}) {
   if (!state || typeof probe !== 'function') throw new TypeError('createReconnectController 需要 state 与 probe');
   let retryTimer = null;
@@ -991,6 +1008,16 @@ export function createReconnectController({
   // 探测内部又 connectSuccess() 改回 online，直接比 connection 永远看不到 error/offline→online
   // （2026-12-02 返工：旧写法让退避重连/心跳恢复/回前台/立即重试成功后各页都不重取数据）。
   let settled = null;
+
+  // 宽限到期时重绘一次，让壳在满约 15 秒时才亮出离线提示；成功即撤销。
+  let graceTimer = null;
+  let graceArmed = false;
+  const clearGrace = () => { if (graceArmed) { clearGraceTimer(graceTimer); graceTimer = null; graceArmed = false; } };
+  const armGrace = () => {
+    if (graceArmed || stopped || state.failingSince === null) return;
+    graceArmed = true;
+    graceTimer = setGraceTimer(() => { graceTimer = null; graceArmed = false; onChange(settled, settled); }, Math.max(0, graceMs - (now() - state.failingSince)));
+  };
 
   const clearRetry = () => { if (retryTimer !== null) { clearTimer(retryTimer); retryTimer = null; } nextDelayMs = null; };
   const clearHeartbeat = () => { if (heartbeatTimer !== null) { clearTimer(heartbeatTimer); heartbeatTimer = null; } };
@@ -1045,6 +1072,7 @@ export function createReconnectController({
           manualError = null;
           job.manualRetrying = false;
           settled = 'online';
+          clearGrace();
           onChange(settledBefore, settled);
           if (wasUnreachable) resumePage(); // 恢复后回到原来的页面，不停留在错误页
           scheduleHeartbeat();
@@ -1055,12 +1083,14 @@ export function createReconnectController({
           job.manualRetrying = false;
           if (forceProbe) manualError = { message: error?.message || '连接失败，请重试', at: new Date() };
           if (state.connection === 'connecting' || state.connection === 'online') state.connectFailure(error?.message || '连接失败，请重试', error?.status ?? null);
+          if (!state.needsBind) state.noteFailure(now());
           if (shouldAutoRetry(error, state) && !stopped) {
             if (state.retryAttempt >= unreachableAfter) state.unreachable = true;
             scheduleRetry(delay ?? state.nextRetryDelay());
           }
           settled = state.connection;
           onChange(settledBefore, settled);
+          armGrace();
           return false;
         } finally {
           if (manualTimer !== undefined) clearTimer(manualTimer);
@@ -1089,9 +1119,11 @@ export function createReconnectController({
       clearHeartbeat();
       const previous = settled;
       state.networkLost();
+      state.noteFailure(now());
       settled = 'offline';
       onChange(previous, settled);
       if (active()) scheduleRetry(state.nextRetryDelay());
+      armGrace();
     },
     onOnline() {
       if (!active()) return Promise.resolve(false);
@@ -1099,7 +1131,7 @@ export function createReconnectController({
       return controller.attempt();
     },
     start() { stopped = false; },
-    stop() { stopped = true; clearRetry(); clearHeartbeat(); inFlight?.abort(); inFlight = null; },
+    stop() { stopped = true; clearRetry(); clearHeartbeat(); clearGrace(); inFlight?.abort(); inFlight = null; },
     view() {
       return {
         connection: state.connection,
@@ -1109,6 +1141,7 @@ export function createReconnectController({
         retrying: retryTimer !== null || Boolean(inFlight),
         manualRetrying: Boolean(inFlight?.manualRetrying),
         manualError,
+        alert: state.offlineAlert(now(), graceMs),
       };
     },
   };
