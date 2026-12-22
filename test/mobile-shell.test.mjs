@@ -393,7 +393,9 @@ test('createMobileClient.api 只允许固定 key，未知 key 在发请求前就
   await assert.rejects(() => client.api('../admin'), error => error instanceof MobileShellError && error.code === 'API_NOT_ALLOWED');
   assert.equal(ff.calls.length, 0, '非法 key 不得产生任何网络请求');
   await client.api('state');
-  assert.equal(ff.calls[0].url, 'https://console.example.com/api/mobile/api/state');
+  const stateUrl = new URL(ff.calls[0].url);
+  assert.equal(stateUrl.origin + stateUrl.pathname, 'https://console.example.com/api/mobile/api/state');
+  assert.equal(stateUrl.searchParams.get('timeZone'), Intl.DateTimeFormat().resolvedOptions().timeZone);
   assert.equal(ff.calls[0].init.headers['x-device-token'], 't');
 });
 
@@ -484,6 +486,7 @@ test('GET /api/mobile/api/<key>：固定中继既有控制台 API，不代理任
   assert.equal(relayed.status, 200);
   assert.equal((await relayed.json()).hubPath, '/v1/state', '中继复用既有控制台 API');
   assert.ok(hub.requests.some(request => request.url === '/v1/state'));
+  assert.equal((await fetch(`${url}/api/mobile/api/state?timeZone=not-a-zone`, { headers: auth })).status, 400, '设备请求的时区必须传给服务端验证');
 
   // 带任意目标参数也只会落到固定 /api/state，不形成开放代理。
   const withQuery = await fetch(`${url}/api/mobile/api/state?target=http://169.254.169.254/latest/meta-data`, { headers: auth });

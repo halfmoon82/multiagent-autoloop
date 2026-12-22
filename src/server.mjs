@@ -51,7 +51,7 @@ import { listArchiveArtifacts, readArchiveArtifact, resolveArchiveDownload } fro
 import { listSessionArtifacts, readableArtifactError } from './artifacts.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
-import { computeTodayOverview, dedupeDagNodeRuns, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
+import { computeTodayOverview, dedupeDagNodeRuns, settlementDayKey, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
 import { createHubSnapshot } from './hub-snapshot.mjs';
 import { createHubCardReaders, createUsageRunsReader } from './hub-usage-db.mjs';
 import { createUsageProjector } from './usage-projection-worker.mjs';
@@ -1658,9 +1658,22 @@ async function collectCrossSessionArtifacts(config, { includeFiles = false } = {
 const STATE_PROJECTION_WAIT_MS = 2000;
 const STATE_SNAPSHOT_MAX_AGE_MS = 60_000;
 const LIVE_HUB_STATE_TIMEOUT_MS = 1800;
-function recentConsoleState(cache) {
-  const snapshot = cache.get('state', { ttlMs: STATE_SNAPSHOT_MAX_AGE_MS });
+function recentConsoleState(cache, key = 'state') {
+  const snapshot = cache.get(key, { ttlMs: STATE_SNAPSHOT_MAX_AGE_MS });
   return Array.isArray(snapshot?.value?.runs) && Array.isArray(snapshot?.value?.cards) ? snapshot : null;
+}
+
+function requestedTimeZone(url) {
+  const raw = url.searchParams.get('timeZone');
+  if (raw === null) return null;
+  if (!raw || raw.length > 80) throw new RequestError(400, '无效的时区');
+  try { return new Intl.DateTimeFormat('en', { timeZone: raw }).resolvedOptions().timeZone; }
+  catch { throw new RequestError(400, '无效的时区'); }
+}
+
+function withTodayTotals(state, settled) {
+  if (settled.incomplete || settled.backfillPending || !Number.isInteger(settled.doneToday)) return state;
+  return { ...state, totals: { ...state.totals, doneToday: settled.doneToday } };
 }
 
 // 已归档任务的只读产物查询：浏览器 /api/archive/* 与设备 /api/mobile/archive/* 共用同一套越界与类型校验。
@@ -1720,6 +1733,8 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, { enabled: true, ...config.hubSnapshot.meta() });
   }
   if (req.method === 'GET' && url.pathname === '/api/state') {
+    const timeZone = requestedTimeZone(url);
+    const stateKey = timeZone ? `state:${timeZone}` : 'state';
     if (config.hubSnapshot && process.env.HUB_STATE_CACHE_MS !== '0') {
       // 快照就绪前给每轮预计算最多 2s；超时或已有旧快照直接返回，不再发 1.8s 绕缓存直读。
       let snapshotTimer;
@@ -1735,6 +1750,15 @@ async function handleApi(config, req, res, url) {
       let value = precomputed && precomputed.seq === snap.state.seq && precomputed.fetchedAt === snap.fetchedAt
         ? { ...precomputed.value }
         : { ...snap.state, spending: summarizeTodaySpending(snap.state, [], { incomplete: true }) };
+      if (timeZone) {
+        const now = typeof config.usageNow === 'function' ? config.usageNow() : new Date();
+        const signature = `${snap.state.seq}:${snap.fetchedAt}:${settlementDayKey(now, timeZone)}`;
+        const projected = await config.pollProjectionCache.getOrCompute(`${stateKey}:projection`, { signature }, async () => {
+          const overview = await computeTodayOverview({ config, state: snap.state, timeZone, noModelAgents: cachedNoModelAgents(config) });
+          return { value: { ...withTodayTotals(snap.state, overview), spending: overview.spending, runs: overview.frontRuns }, signature };
+        });
+        value = projected.value;
+      }
       let localCardsFailed = false;
       if (config.hubCardReaders) {
         try {
@@ -1751,16 +1775,16 @@ async function handleApi(config, req, res, url) {
       }
       // 全局 stale 头会让前端冻结整份快照；仅在中台快照本身过期时下发，本地卡片降级单独标 cardsStale。
       if (localCardsFailed) value = { ...value, cardsStale: true };
-      const payload = config.pollProjectionCache.set('state', serializeJsonPayload(value));
+      const payload = config.pollProjectionCache.set(stateKey, serializeJsonPayload(value));
       return sendCachedJson(req, res, payload, {
         ...securityHeaders(),
         ...(snap.stale ? { 'x-nomoto-state-stale': '1' } : {}),
       });
     }
     const cache = config.pollProjectionCache;
-    const refresh = cache.getOrCompute('state', async () => {
+    const refresh = cache.getOrCompute(stateKey, async () => {
       const noModelAgents = cachedNoModelAgents(config);
-      const settled = await settleTodayHubRuns({ config, noModelAgents });
+      const settled = await settleTodayHubRuns({ config, noModelAgents, timeZone });
       const spending = summarizeTodaySpending(settled.state, settled.todayRuns, {
         incomplete: settled.incomplete,
         backfillPending: settled.backfillPending,
@@ -1769,7 +1793,7 @@ async function handleApi(config, req, res, url) {
       const cards = await enrichStateCards(config, settled.state?.cards);
       return {
         value: {
-          ...settled.state,
+          ...(timeZone ? withTodayTotals(settled.state, settled) : settled.state),
           ...(Array.isArray(cards) ? { cards } : {}),
           ...(spending ? { spending } : {}),
           runs: settled.frontRuns,
@@ -1787,7 +1811,7 @@ async function handleApi(config, req, res, url) {
     } finally { clearTimeout(timer); }
 
     // Read after the budget because intervening writes invalidate the cached snapshot.
-    const previous = recentConsoleState(cache);
+    const previous = recentConsoleState(cache, stateKey);
     if (previous) return sendCachedJson(req, res, previous, { ...securityHeaders(), 'x-nomoto-state-stale': '1' });
     const live = cache.getOrCompute('state:live', { signature: null, ttlMs: STATE_PROJECTION_WAIT_MS }, async () => {
       const state = await hubRequest(config, '/v1/state', { timeout: LIVE_HUB_STATE_TIMEOUT_MS });
@@ -2223,12 +2247,13 @@ async function handleApi(config, req, res, url) {
     throw new RequestError(404, '没有这个控制台地址');
   }
   if (req.method === 'GET' && url.pathname === '/api/project-usage') {
+    const timeZone = requestedTimeZone(url);
     const options = cachedRuleOptions(config).options;
     const rules = options.rules || [];
     const noModelAgents = cachedNoModelAgents(config, options.agents);
     const [usage, settled] = await Promise.all([
       refreshUsage({ config, rules, chains: [], noModelAgents }),
-      settleTodayHubRuns({ config, noModelAgents }),
+      settleTodayHubRuns({ config, noModelAgents, timeZone }),
     ]);
     return jsonResponse(res, 200, aggregateProjectUsage({
       state: { ...settled.state, runs: settled.frontRuns },
@@ -2504,6 +2529,7 @@ async function handleApi(config, req, res, url) {
       // 目标路径来自服务端常量；仅把网页历史分页的游标与归档按需 id 传给对应只读查询。
       const mapped = new URL(target, 'http://localhost');
       if (relayMatch[1] === 'state' && url.searchParams.has('before')) mapped.searchParams.set('before', url.searchParams.get('before'));
+      if (['state', 'project-usage'].includes(relayMatch[1]) && url.searchParams.has('timeZone')) mapped.searchParams.set('timeZone', url.searchParams.get('timeZone'));
       if (relayMatch[1] === 'sessions' && url.searchParams.has('id')) mapped.searchParams.set('id', url.searchParams.get('id'));
       if (relayMatch[1] === 'session-archives') {
         if (url.searchParams.has('id')) mapped.searchParams.set('id', url.searchParams.get('id'));

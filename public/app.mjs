@@ -121,6 +121,10 @@ function createInflightGate({ staleMs = INFLIGHT_STALE_MS, now = () => Date.now(
   };
 }
 export async function api(path, options = {}) {
+  if (typeof path === 'string' && /^\/api\/(?:state|project-usage)(?:\?|$)/.test(path)) {
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (timeZone) path += `${path.includes('?') ? '&' : '?'}timeZone=${encodeURIComponent(timeZone)}`;
+  }
   const { timeoutMs: customTimeout, onStale, ...fetchOptions } = options;
   const method = String(fetchOptions.method || 'GET').toUpperCase();
   const timeoutMs = Number.isFinite(customTimeout) && customTimeout > 0

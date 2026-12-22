@@ -497,20 +497,20 @@ function blankSettlementLedger(dayKey, activeIds = []) {
   };
 }
 
-function settlementPath(root) {
-  return path.join(root, SETTLEMENT_FILE);
+function settlementPath(root, timeZone) {
+  return path.join(root, timeZone === DEFAULT_USAGE_TIMEZONE ? SETTLEMENT_FILE : `usage-settlement-${encodeURIComponent(timeZone)}.json`);
 }
 
-function readSettlementLedger(config, dayKey) {
+function readSettlementLedger(config, dayKey, timeZone) {
   if (!config?.root) {
-    const mem = memoryLedgers.get(config);
+    const mem = memoryLedgers.get(config)?.get(timeZone);
     if (!mem) return blankSettlementLedger(dayKey);
     if (mem.dayKey !== dayKey) {
       return blankSettlementLedger(dayKey, Array.isArray(mem.activeIds) ? mem.activeIds.filter(Number.isInteger).slice(-CARRIED_ACTIVE_MAX) : []);
     }
     return { ...mem, runs: { ...mem.runs }, activeIds: [...mem.activeIds] };
   }
-  const file = settlementPath(config.root);
+  const file = settlementPath(config.root, timeZone);
   try {
     const stat = statSync(file, { bigint: true });
     const hit = diskLedgerCache.get(file);
@@ -548,12 +548,16 @@ function readSettlementLedger(config, dayKey) {
   }
 }
 
-async function persistSettlementLedger(config, ledger) {
+async function persistSettlementLedger(config, ledger, timeZone) {
   if (!config?.root) {
-    if (config && typeof config === 'object') memoryLedgers.set(config, ledger);
+    if (config && typeof config === 'object') {
+      const ledgers = memoryLedgers.get(config) || new Map();
+      ledgers.set(timeZone, ledger);
+      memoryLedgers.set(config, ledgers);
+    }
     return;
   }
-  const file = settlementPath(config.root);
+  const file = settlementPath(config.root, timeZone);
   const payload = { ...ledger, runs: { ...ledger.runs }, activeIds: [...ledger.activeIds], version: SETTLEMENT_VERSION, updatedAt: new Date().toISOString() };
   const serialized = JSON.stringify(payload);
   const write = () => {
@@ -643,13 +647,13 @@ export async function settleTodayHubRuns({ config, frontState = null, now = null
   const dayKey = settlementDayKey(referenceNow, tz);
 
   if (!frontState && config && typeof config === 'object') {
-    const shared = inFlightSettlement.get(config);
+    const shared = inFlightSettlement.get(config)?.get(tz);
     if (shared && shared.dayKey === dayKey) return shared.promise;
   }
 
   const runScan = async () => {
     const state = frontState || await hubRequest(config, '/v1/state');
-    const ledger = readSettlementLedger(config, dayKey);
+    const ledger = readSettlementLedger(config, dayKey, tz);
     let dirty = false;
 
     const absorbRawPage = runs => {
@@ -735,7 +739,7 @@ export async function settleTodayHubRuns({ config, frontState = null, now = null
       for (const dropKey of ledgerKeys.slice(0, ledgerKeys.length - 20000)) delete ledger.runs[dropKey];
       dirty = true;
     }
-    if (dirty) await persistSettlementLedger(config, ledger);
+    if (dirty) await persistSettlementLedger(config, ledger, tz);
 
     const incomplete = fetchFailed;
     const backfillPending = incomplete || !ledger.complete;
@@ -746,15 +750,18 @@ export async function settleTodayHubRuns({ config, frontState = null, now = null
     const projection = config?.usageProjector
       ? await config.usageProjector.project(input)
       : projectUsageRuns({ ...input, config });
-    return { state, ...projection, incomplete, backfillPending, now: referenceNow, timeZone: tz };
+    const doneToday = today === null ? null : today.filter(run => ['done', 'nothing'].includes(run.state)).length;
+    return { state, ...projection, doneToday, incomplete, backfillPending, now: referenceNow, timeZone: tz };
   };
 
   if (!frontState && config && typeof config === 'object') {
     const entry = { dayKey, promise: null };
     entry.promise = runScan().finally(() => {
-      if (inFlightSettlement.get(config) === entry) inFlightSettlement.delete(config);
+      if (inFlightSettlement.get(config)?.get(tz) === entry) inFlightSettlement.get(config).delete(tz);
     });
-    inFlightSettlement.set(config, entry);
+    const active = inFlightSettlement.get(config) || new Map();
+    active.set(tz, entry);
+    inFlightSettlement.set(config, active);
     return entry.promise;
   }
   return runScan();

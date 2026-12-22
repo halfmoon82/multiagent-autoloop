@@ -281,7 +281,7 @@ try {
   const attentionBefore = await page.locator('#attention-list').innerText();
   assert.ok(attentionBefore.includes('wb-hy4-browser') || attentionBefore.includes('没有等待调度处理的事'), 'scheduling queue only lists scheduling-handleable items (detours count as scheduling-handled)');
   const metric = async index => page.locator('#summary .metric').nth(index).innerText();
-  assert.match(await metric(2), /9/, 'unfiltered summary uses the hub totals');
+  assert.match(await metric(2), /1/, 'unfiltered summary counts completed runs on the device local day');
   await page.locator('#project-filter').selectOption(root);
   assert.match(await metric(0), /正在运行[\s\S]*1/, 'scoped summary counts only the filtered project running rounds');
   assert.match(await metric(2), /今日完成[\s\S]*2[\s\S]*1,000 Token/, 'scoped summary totals come from that project rule lines');
