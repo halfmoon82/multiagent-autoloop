@@ -510,6 +510,38 @@ test('NativeCapabilities P1-2：默认生物识别必须 fail-closed，且 userA
   assert.equal(picked.bindCode, validQr);
 });
 
+test('合一顶栏原生路由只接受活跃主框架同源调用和固定动作', async () => {
+  const { createNomotoSchemeHandler } = await importArkTsModule('harmony/entry/src/main/ets/NomotoSchemeHandler.ets');
+  const actions = [];
+  let activeId = 'home';
+  const handler = createNomotoSchemeHandler({
+    consoleId: 'home', getFoldMode: () => 'inner', canAccess: () => true,
+    getDeviceToken: () => 'test-token', getActiveConsoleId: () => activeId,
+    readStaticAsset: () => null, forwardApi: async () => { assert.fail('原生顶栏不得向远端转发'); },
+    getTopbarState: async () => ({ activeConsoleId: 'home', tabs: [{ consoleId: 'home', title: '家里' }] }),
+    performTopbarAction: async (action, id) => { actions.push([action, id]); return true; },
+  });
+  const request = { url: 'nomoto://console/__harmony_native__/topbar', method: 'POST', isMainFrame: true, headers: { 'x-console-request': '1', origin: 'nomoto://console', referer: 'nomoto://console/' }, body: JSON.stringify({ action: 'state' }) };
+  const stateRes = await handler(request);
+  assert.equal(stateRes.status, 200);
+  assert.equal(JSON.parse(stateRes.body).activeConsoleId, 'home');
+  for (const action of ['switch-console', 'add-console', 'downloads', 'notification', 'settings']) {
+    assert.equal((await handler({ ...request, body: JSON.stringify({ action, consoleId: action === 'switch-console' ? 'office' : undefined }) })).status, 200);
+  }
+  assert.deepEqual(actions.map(([action]) => action), ['switch-console', 'add-console', 'downloads', 'notification', 'settings']);
+  for (const overrides of [
+    { isMainFrame: false },
+    { headers: { ...request.headers, referer: 'nomoto://console/api/session-plugins/test/panel-frame' } },
+    { headers: { ...request.headers, origin: 'https://other.example' } },
+    { headers: {} },
+    { body: JSON.stringify({ action: 'execute', script: 'alert(1)' }) },
+    { body: JSON.stringify({ action: 'switch-console', consoleId: 'https://other.example' }) },
+  ]) assert.ok((await handler({ ...request, ...overrides })).status >= 400);
+  activeId = 'office';
+  assert.equal((await handler(request)).status, 403);
+  assert.equal(actions.length, 5);
+});
+
 test('EntryAbility P1-1 端到端接线：loadContent(pages/Index)、注册 window.nomotoHarmonyShell、挂载 ArkWeb 自定义协议与每控制台独立存储分区', async () => {
   const abilityMod = await importArkTsModule('harmony/entry/src/main/ets/EntryAbility.ets');
   const shellMod = await import('../harmony/entry/src/main/resources/rawfile/shell.mjs');
@@ -671,16 +703,19 @@ test('EntryAbility P1-1 端到端接线：loadContent(pages/Index)、注册 wind
   assert.ok(alphaTab.controller.schemeHandlers.get('nomoto'), '每个热驻留控制台 Web 实例必须挂载专属 nomoto WebSchemeHandler');
 
   // 通过真实注册到 ArkWeb 的 WebSchemeHandler.onRequestStart 驱动顶层文档、设备 API 与产物预览
-  async function fireArkWebRequest(ctrl, url, isMainFrame = false) {
+  async function fireArkWebRequest(ctrl, url, isMainFrame = false, payload) {
     const sh = ctrl.schemeHandlers.get('nomoto');
     let capturedResp = null;
     const chunks = [];
+    const body = payload && new TextEncoder().encode(JSON.stringify(payload));
+    let read = false;
     await sh.startHandler(
       {
         getRequestUrl: () => url,
-        getRequestMethod: () => 'GET',
+        getRequestMethod: () => body ? 'POST' : 'GET',
         isMainFrame: () => isMainFrame,
-        getHeader: () => [],
+        getHeader: () => body ? [{ headerKey: 'x-console-request', headerValue: '1' }, { headerKey: 'origin', headerValue: 'nomoto://console' }] : [],
+        getHttpBodyStream: () => body ? { initialize: async () => {}, isEof: () => read, read: async () => { read = true; return body.buffer; } } : null,
       },
       {
         didReceiveResponse(resp) { capturedResp = resp; },
@@ -708,12 +743,29 @@ test('EntryAbility P1-1 端到端接线：loadContent(pages/Index)、注册 wind
   const downloadsRes = await shellCtrl.listDownloads('peer_alpha01');
   assert.equal(downloadsRes.files[0].path, 'hap/nomoto-harmony-2.3.1-arm64.hap');
 
+  const topbarUrl = 'nomoto://console/__harmony_native__/topbar';
+  const topbarRequest = (tab, action, consoleId) => fireArkWebRequest(tab.controller, topbarUrl, true, { action, consoleId });
+  const topbarRes = await topbarRequest(betaTab, 'state');
+  assert.equal(topbarRes.status, 200);
+  const topbar = JSON.parse(topbarRes.body);
+  assert.equal(topbar.activeConsoleId, betaTab.consoleId);
+  assert.deepEqual(topbar.tabs.map(tab => tab.consoleId).sort(), [alphaTab.consoleId, betaTab.consoleId].sort());
+  assert.deepEqual(Object.keys(topbar.tabs[0]).sort(), ['consoleId', 'title'], '顶栏状态不暴露凭据或原始连接信息');
+  assert.equal((await topbarRequest(betaTab, 'switch-console', 'unknown')).status, 400);
+  assert.equal((await topbarRequest(betaTab, 'switch-console', alphaTab.consoleId)).status, 200);
+  assert.equal(runtime.getTabPool().getActiveConsoleId(), alphaTab.consoleId);
+  assert.equal((await topbarRequest(betaTab, 'settings')).status, 403, '后台保活标签不能打开本机弹层');
+  for (const action of ['add-console', 'downloads', 'settings']) {
+    assert.equal((await topbarRequest(alphaTab, action)).status, 200);
+    assert.ok(shellWebCtrl.scripts.at(-1).includes(`detail:${JSON.stringify(action)}`));
+  }
+
   // 验证页面状态订阅与冷启动重启恢复：新起 EntryAbility 仅共享硬件 AssetStore，解锁后自动恢复已绑定控制台保活标签与令牌
-  assert.equal(runtime.getShellBarHeightVp(), 44, '解锁且有活跃在线标签时壳顶栏高度应为 44vp');
+  assert.equal(runtime.getShellBarHeightVp(), 0, '解锁且有活跃在线标签时网页统一承载 57px 顶栏');
   proxyEntry.obj.setShellOverlayExpanded(true);
   assert.equal(runtime.getShellBarHeightVp(), '100%', '打开绑定/弹窗浮层时壳 Web 扩展为 100%');
   proxyEntry.obj.setShellOverlayExpanded(false);
-  assert.equal(runtime.getShellBarHeightVp(), 44);
+  assert.equal(runtime.getShellBarHeightVp(), 0);
 
   const coldAbility = new abilityMod.EntryAbility();
   coldAbility.context = ability.context;
