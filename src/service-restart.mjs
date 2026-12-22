@@ -369,7 +369,8 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
       const state = view?.state ?? view;
       if (state && Array.isArray(state.runs)) return state;
     }
-    return hubRequest(config, '/v1/state', { timeout: 8000 }).catch(() => null);
+    // 独立执行进程无内存快照时直读全量状态，沿用 /v1/state 默认 90 秒超时（中台慢不等于挂死，8 秒会误判空闲服务）。
+    return hubRequest(config, '/v1/state').catch(() => null);
   }
   async function preflight(target, { force = false } = {}) {
     const found = await identify(target, { force });
