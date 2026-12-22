@@ -572,7 +572,7 @@ function resolveUniformDataType(fileName: string): string {
       // 回落通用文件类型
     }
   }
-  return uniformTypeDescriptor.UniformDataType?.GENERAL_FILE ?? 'general.file';
+  return uniformTypeDescriptor.UniformDataType?.FILE ?? 'general.file';
 }
 
 export async function shareArtifactBytes(
