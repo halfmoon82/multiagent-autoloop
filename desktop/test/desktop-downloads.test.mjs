@@ -8,7 +8,9 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createDeviceStore } from '../../src/device-auth.mjs';
 import { loadDesignManifest } from '../../src/design-baseline.mjs';
+import { classifyArtifactPreview, resolveInlineDownload } from '../../src/archive-artifacts.mjs';
 import { createBindingStore } from '../src/binding-store.mjs';
+import { createDeviceView } from '../src/device-view.mjs';
 import {
   DOWNLOAD_RETENTION_DAYS,
   MAX_DOWNLOAD_ENTRIES,
@@ -882,4 +884,96 @@ test('设计基线 mac-download-panel 实现校验器通过且保持 shell.html 
     approvedSamples: [],
   });
   assert.equal(result.ok, true, JSON.stringify(result.checks.filter(c => !c.ok), null, 2));
+});
+
+test('Mac device-view 与服务端共用预览类型/回退判定：支持音频与视频 Range 206/416，SVG 只按图片显示不作 HTML 执行', async () => {
+  const mediaPayload = Buffer.from('0123456789abcdefghijklmnopqrstuvwxyz');
+  const view = createDeviceView({
+    bindingStore: {
+      getConsole: () => ({ origin: 'http://127.0.0.1:50761' }),
+      getDeviceToken: () => 'tok-media',
+    },
+    consoleId: 'con-media',
+    canAccess: () => true,
+    fetchImpl: async (targetUrl, init = {}) => {
+      const range = init.headers?.range || '';
+      if (range === 'bytes=9999-') {
+        return new Response(null, { status: 416, headers: { 'content-range': `bytes */${mediaPayload.length}`, 'accept-ranges': 'bytes' } });
+      }
+      if (range === 'bytes=4-11') {
+        return new Response(mediaPayload.subarray(4, 12), {
+          status: 206,
+          headers: {
+            'content-type': 'application/octet-stream',
+            'content-length': '8',
+            'content-range': `bytes 4-11/${mediaPayload.length}`,
+            'accept-ranges': 'bytes',
+            etag: '"v1"',
+          },
+        });
+      }
+      return new Response(mediaPayload, {
+        status: 200,
+        headers: {
+          'content-type': 'application/octet-stream',
+          'content-length': String(mediaPayload.length),
+          'accept-ranges': 'bytes',
+          'content-disposition': 'attachment; filename="item"',
+        },
+      });
+    },
+  });
+
+  // 1. 音频 & 视频 inline=1 + Range 206 / 越界 416 与服务端共享判定一致
+  for (const [file, expectedMime] of [['clip.mp4', 'video/mp4'], ['voice.mp3', 'audio/mpeg'], ['tone.wav', 'audio/wav'], ['pic.png', 'image/png']]) {
+    assert.equal(resolveInlineDownload(file, { inline: true }).contentType, expectedMime);
+    const res = await view(new Request(`nomoto://console/api/scheduling-sessions/s1/download?path=${encodeURIComponent(file)}&inline=1`, {
+      headers: { range: 'bytes=4-11' },
+    }));
+    assert.equal(res.status, 206, `${file} Range 应透传 206`);
+    assert.equal(res.headers.get('content-type'), expectedMime);
+    assert.equal(res.headers.get('content-range'), `bytes 4-11/${mediaPayload.length}`);
+    assert.equal(res.headers.get('content-disposition'), null, `${file} 内联不应返回 attachment`);
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()), mediaPayload.subarray(4, 12));
+  }
+
+  const outOfRange = await view(new Request('nomoto://console/api/scheduling-sessions/s1/download?path=clip.mp4&inline=1', {
+    headers: { range: 'bytes=9999-' },
+  }));
+  assert.equal(outOfRange.status, 416);
+  assert.equal(outOfRange.headers.get('content-range'), `bytes */${mediaPayload.length}`);
+  await outOfRange.arrayBuffer();
+
+  // 2. SVG 只按图片显示，带严格禁脚本 sandbox CSP，绝不作为 HTML 预览执行
+  assert.equal(classifyArtifactPreview('diagram.svg').kind, 'image');
+  assert.equal(classifyArtifactPreview('diagram.svg').htmlExecutable, false);
+  const svgInline = await view(new Request('nomoto://console/api/scheduling-sessions/s1/download?path=diagram.svg&inline=1'));
+  assert.equal(svgInline.status, 200);
+  assert.equal(svgInline.headers.get('content-type'), 'image/svg+xml');
+  assert.equal(svgInline.headers.get('x-frame-options'), 'DENY');
+  const svgCsp = svgInline.headers.get('content-security-policy') || '';
+  assert.match(svgCsp, /\bsandbox\b/);
+  assert.doesNotMatch(svgCsp, /allow-scripts/);
+  assert.match(svgCsp, /script-src 'none'/);
+  await svgInline.arrayBuffer();
+
+  const svgAttach = await view(new Request('nomoto://console/api/scheduling-sessions/s1/download?path=diagram.svg'));
+  assert.equal(svgAttach.headers.get('content-type'), 'application/octet-stream');
+  assert.match(svgAttach.headers.get('content-disposition'), /^attachment/);
+  await svgAttach.arrayBuffer();
+
+  const svgPreview = await view(new Request('nomoto://console/api/scheduling-sessions/s1/preview?path=diagram.svg'));
+  assert.equal(svgPreview.status, 400, 'Mac /preview 必须拒绝 SVG，不得按 HTML 执行');
+  assert.doesNotMatch(svgPreview.headers.get('content-type') || '', /^text\/html/i);
+  await svgPreview.text();
+
+  // 3. HTML / APK 在 /download?inline=1 下回退为 attachment
+  for (const file of ['page.html', 'app.apk']) {
+    assert.equal(resolveInlineDownload(file, { inline: true }).inline, false);
+    const res = await view(new Request(`nomoto://console/api/scheduling-sessions/s1/download?path=${encodeURIComponent(file)}&inline=1`));
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'application/octet-stream');
+    assert.match(res.headers.get('content-disposition'), /^attachment/);
+    await res.arrayBuffer();
+  }
 });

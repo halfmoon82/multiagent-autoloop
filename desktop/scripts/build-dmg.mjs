@@ -437,7 +437,7 @@ function assertRequiredDesktopSource(sourceDir) {
 
 export function stageDesktopSharedModules(resourcesDir) {
   mkdirSync(path.join(resourcesDir, 'src'), { recursive: true });
-  for (const name of ['device-auth.mjs', 'app-vpn.mjs', 'wifi-pair.mjs']) {
+  for (const name of ['device-auth.mjs', 'app-vpn.mjs', 'wifi-pair.mjs', 'archive-artifacts.mjs', 'artifacts.mjs']) {
     copyFileSync(path.join(REPO_ROOT, 'src', name), path.join(resourcesDir, 'src', name));
   }
   const syncDir = 'mobile/src/features/device-sync';
@@ -451,6 +451,12 @@ function assertPackagedVpnLoads(resourcesDir) {
   const entry = path.join(resourcesDir, 'app/src/vpn-client.mjs');
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', 'await import(process.argv[1])', entry], { encoding: 'utf8' });
   if (result.status !== 0) throw new Error(`桌面 VPN 模块加载失败：${result.stderr || result.error?.message || '未知错误'}`);
+}
+
+function assertPackagedDeviceViewLoads(resourcesDir) {
+  const entry = path.join(resourcesDir, 'app/src/device-view.mjs');
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', 'await import(process.argv[1])', entry], { encoding: 'utf8' });
+  if (result.status !== 0) throw new Error(`桌面设备视图模块加载失败：${result.stderr || result.error?.message || '未知错误'}`);
 }
 
 export function verifyBuiltDmg(
@@ -500,6 +506,7 @@ export function verifyBuiltDmg(
       const packagedAppDir = path.join(appBundle, 'Contents/Resources/app');
       assertRequiredDesktopSource(packagedAppDir);
       assertPackagedVpnLoads(path.dirname(packagedAppDir));
+      assertPackagedDeviceViewLoads(path.dirname(packagedAppDir));
       assertFullBleedNoDoubleWhiteIcon(path.join(packagedAppDir, 'assets/icon.png'), { label: 'packaged icon.png' });
       assertMonochromeTemplateIcon(path.join(packagedAppDir, 'assets/trayTemplate.png'), { label: 'packaged trayTemplate.png' });
       assertCleanPayload({ rootDir: appBundle, autoloopHome, scanSecretContent: false });
@@ -605,6 +612,7 @@ export function buildDmg({
     cpSync(path.join(resolvedSource, 'src'), path.join(payloadDir, 'src'), { recursive: true });
     stageDesktopSharedModules(resourcesDir);
     assertPackagedVpnLoads(resourcesDir);
+    assertPackagedDeviceViewLoads(resourcesDir);
     const nativeUnlock = path.join(resolvedSource, 'native/device-unlock.swift');
     if (existsSync(nativeUnlock)) {
       const deviceUi = path.join(payloadDir, 'device-ui');

@@ -190,6 +190,48 @@ test('安装资源布局包含 VPN 客户端的完整模块依赖', t => {
   assert.notEqual(load().status, 0, '缺少共享模块时必须检测到加载失败');
 });
 
+test('安装资源布局包含设备视图共享的归档预览判定模块（archive-artifacts + artifacts）', t => {
+  const tmp = makeTempDir();
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const resources = path.join(tmp, 'NoMoTo.app/Contents/Resources');
+  const appSrc = path.join(resources, 'app/src');
+  mkdirSync(appSrc, { recursive: true });
+  cpSync(path.join(DESKTOP_ROOT, 'src/device-view.mjs'), path.join(appSrc, 'device-view.mjs'));
+  stageDesktopSharedModules(resources);
+
+  const archiveArtifactsPath = path.join(resources, 'src/archive-artifacts.mjs');
+  const artifactsPath = path.join(resources, 'src/artifacts.mjs');
+  assert.equal(existsSync(archiveArtifactsPath), true, 'Resources/src/archive-artifacts.mjs 必须被拷入 DMG 载荷');
+  assert.equal(existsSync(artifactsPath), true, 'Resources/src/artifacts.mjs 必须随依赖拷入 DMG 载荷');
+
+  const checkShared = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      "const m = await import(process.argv[1]); if (!m.resolveInlineDownload('report.pdf', { inline: true }).inline || !m.resolveInlineDownload('voice.mp3', { inline: true }).inline || !m.isSvgPreviewBlocked('icon.svg')) process.exit(2);",
+      archiveArtifactsPath,
+    ],
+    { encoding: 'utf8' },
+  );
+  assert.equal(checkShared.status, 0, checkShared.stderr);
+
+  const loadDeviceView = () => spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', 'await import(process.argv[1])', path.join(appSrc, 'device-view.mjs')],
+    { encoding: 'utf8' },
+  );
+  const ok = loadDeviceView();
+  assert.equal(ok.status, 0, ok.stderr);
+
+  rmSync(artifactsPath);
+  assert.notEqual(loadDeviceView().status, 0, '缺少 artifacts.mjs 依赖时必须检测到设备视图加载失败');
+
+  stageDesktopSharedModules(resources);
+  rmSync(archiveArtifactsPath);
+  assert.notEqual(loadDeviceView().status, 0, '缺少 archive-artifacts.mjs 时必须检测到设备视图加载失败');
+});
+
 test('定稿新 Logo 生成满幅无白底 .icns 及透明单色菜单栏模板图（#1239 默认源切至鸿蒙定稿母版）', { skip: !IS_MAC_ARM64 }, t => {
   const tmp = makeTempDir();
   t.after(() => rmSync(tmp, { recursive: true, force: true }));

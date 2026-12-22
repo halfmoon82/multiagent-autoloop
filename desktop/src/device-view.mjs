@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isSvgPreviewBlocked, resolveInlineDownload } from '../../src/archive-artifacts.mjs';
 
 export const DEVICE_VIEW = 'nomoto://console/';
 const desktopRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -35,6 +36,7 @@ const operation = [
   ['POST', /^\/rules\/([^/]+)\/(run|pause|resume)$/, '/rules/$1/$2'],
   ['POST', /^\/scheduling-sessions$/, '/sessions'],
   ['GET', /^\/archive\/(artifacts|file|download)$/, '/archive/$1'],
+  ['HEAD', /^\/archive\/download$/, '/archive/download'],
   ['GET', /^\/scheduling-sessions\/([^/]+)\/(artifacts|download|file)$/, '/sessions/$1/$2'],
   ['HEAD', /^\/scheduling-sessions\/([^/]+)\/download$/, '/sessions/$1/download'],
   ['POST', /^\/scheduling-sessions\/([^/]+)\/(continue|close|approve-plan|dispatch-plan|messages|upgrade|design-confirm|design-challenge)$/, '/sessions/$1/$2'],
@@ -56,8 +58,6 @@ export function desktopDevicePath(method, pathname) {
 }
 
 const csp = "default-src 'self' nomoto://console; connect-src 'self' nomoto://console; img-src 'self' nomoto://console data: blob:; style-src 'self' nomoto://console 'unsafe-inline'; frame-src 'self' nomoto://console; object-src 'none'; base-uri 'none'; form-action 'none'";
-const inlineTypes = new Map([['.png', 'image/png'], ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'],
-  ['.gif', 'image/gif'], ['.webp', 'image/webp'], ['.pdf', 'application/pdf']]);
 
 const MAX_JSON_BYTES = 32 * 1024 * 1024;
 
@@ -139,6 +139,7 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
         const headers = { 'x-device-token': token, 'x-console-request': '1', 'content-type': 'application/json' };
         try {
           const requested = url.searchParams.get('path');
+          if (isSvgPreviewBlocked(requested)) return fail(400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
           const ticketPath = `${deviceApi}/sessions/${preview[1]}/preview-ticket?path=${encodeURIComponent(requested || '')}`;
           const issued = await sendToConsole(ticketPath, {
             method: 'POST', headers, redirect: 'error', signal, body: JSON.stringify({ path: requested }),
@@ -223,8 +224,10 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
           } });
         }
         const binary = download && (response.ok || response.status === 416);
-        const inlineType = binary && url.searchParams.get('inline') === '1'
-          ? inlineTypes.get(path.extname(url.searchParams.get('path') || '').toLowerCase()) : null;
+        const inlineRequested = binary && response.status !== 416 && url.searchParams.get('inline') === '1';
+        const preview = binary
+          ? resolveInlineDownload(url.searchParams.get('path') || '', { inline: inlineRequested })
+          : null;
         if (!binary && !/^application\/json(?:;|$)/i.test(type)) {
           await response.body?.cancel();
           if (startingAudit) return uncertainAudit();
@@ -247,11 +250,25 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
           const value = response.headers.get(name);
           if (value) downloadHeaders[name] = value;
         }
+        if (response.status === 416) {
+          return new Response(response.body, { status: 416, headers: {
+            'x-content-type-options': 'nosniff', 'cache-control': 'no-store',
+            ...downloadHeaders,
+          } });
+        }
+        const previewHeaders = {};
+        if (preview.cspOverride) {
+          previewHeaders['content-security-policy'] = preview.cspOverride;
+          previewHeaders['x-frame-options'] = 'DENY';
+        } else if (preview.allowSameOriginFrame) {
+          previewHeaders['x-frame-options'] = 'SAMEORIGIN';
+        }
         return new Response(response.body, { status: response.status, headers: {
-          'content-type': inlineType || 'application/octet-stream',
+          'content-type': preview.contentType,
           'x-content-type-options': 'nosniff', 'cache-control': 'no-store',
           ...downloadHeaders,
-          ...(!inlineType ? { 'content-disposition': response.headers.get('content-disposition') || 'attachment' } : {}),
+          ...previewHeaders,
+          ...(!preview.inline ? { 'content-disposition': response.headers.get('content-disposition') || 'attachment' } : {}),
         } });
       } catch (error) {
         if (startingAudit) return uncertainAudit();
