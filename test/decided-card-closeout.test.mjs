@@ -1,7 +1,7 @@
 // #713：已回答（decided）决策卡的收口——DAG 生命周期联动结案 + 孤儿 decided 卡巡检 + 网页端渲染修复。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { mkNode, setup } from './dag-fakes.mjs';
@@ -104,9 +104,8 @@ test('网页端 decided 卡：选项下标映射文案、提供结案按钮（#7
   } finally { globalThis.document = saved; }
 });
 
-// wave-2（background-consumers）：后台消费方统一经 readHubSnapshotState 读快照，
-// 磁盘快照缺失/超期（>5 分钟）时降级直读一次（跨进程限频 + 日志），不静默返回空。
-test('readHubSnapshotState：新鲜磁盘快照直接命中不读中台；超期降级直读一次并跨进程限频、写日志', async t => {
+// 2026-12-22 卡死复盘回归：快照超期/缺失只回旧快照或报错等待，绝不直打 /v1/state，也无同进程免冷却豁免。
+test('readHubSnapshotState：超期磁盘快照直接沿用并写日志，即使残留 :1 戳记也不直读中台', async t => {
   const { readHubSnapshotState } = await import('../src/card-closeout.mjs');
   const root = mkdtempSync(path.join(tmpdir(), 'hub-snap-reader-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -117,82 +116,43 @@ test('readHubSnapshotState：新鲜磁盘快照直接命中不读中台；超期
 
   let hits = 0;
   const logs = [];
-  const hub = async (_cfg, url) => {
-    assert.equal(url, '/v1/state');
-    hits += 1;
-    return { seq: 99 };
-  };
+  const hub = async () => { hits += 1; return { seq: 99 }; };
   const config = { root, hubUrl: 'http://127.0.0.1:9', ownerKey: 'k' };
-  const fresh = await readHubSnapshotState(config, { hub, log: line => logs.push(line) });
-  assert.equal(fresh.seq, 7);
-  assert.equal(hits, 0, '新鲜磁盘快照命中时不发 /v1/state');
+  assert.equal((await readHubSnapshotState(config, { hub, log: line => logs.push(line) })).seq, 7);
+  assert.equal(hits, 0);
 
-  // 超期快照（>5 分钟）：降级直读一次并记日志；后续直读返回最新状态。
   writeFileSync(snapFile, JSON.stringify({ state: { seq: 7 }, fetchedAt: now - 400_000, generation: 1 }), { mode: 0o600 });
-  const fallback1 = await readHubSnapshotState(config, { hub, log: line => logs.push(line) });
-  assert.equal(fallback1.seq, 99);
-  assert.equal(hits, 1, '快照超期允许降级直读一次');
-  assert.ok(logs.some(line => /降级直读/.test(line)), `超期降级必须写日志：${logs.join(' | ')}`);
+  // 复刻线上 17:33 事故现场的残留戳记：同 PID + :1 曾让 60 秒冷却失效
+  writeFileSync(path.join(root, 'state', 'hub-snapshot-fallback.stamp'), `${process.pid}:1`, { mode: 0o600 });
+  for (let i = 0; i < 8; i += 1) {
+    const out = await readHubSnapshotState(config, { hub, log: line => logs.push(line) });
+    assert.equal(out.seq, 7, '超期快照必须继续提供旧数据');
+  }
+  assert.equal(hits, 0, '超期与同进程戳记都绝不能触发 /v1/state 直读');
+  assert.ok(logs.some(line => /不直读中台/.test(line)), `超期须写明沿用旧快照：${logs.join(' | ')}`);
+});
 
-  // 无快照且处于跨进程限频窗口：另一进程不重复打中台，也不静默返回空。
-  const emptyRoot = mkdtempSync(path.join(tmpdir(), 'hub-snap-empty-'));
-  t.after(() => rmSync(emptyRoot, { recursive: true, force: true }));
+test('readHubSnapshotState：冷启动完全无快照时跨进程 60 秒限频仍生效（不被 :1 豁免逻辑误伤）', async t => {
+  const { readHubSnapshotState } = await import('../src/card-closeout.mjs');
+  const root = mkdtempSync(path.join(tmpdir(), 'hub-snap-missing-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { execFileSync } = await import('node:child_process');
   const childScript = `
     import { readHubSnapshotState } from './src/card-closeout.mjs';
     import { writeFileSync } from 'node:fs';
-    const file = process.argv[1];
-    const hub = async () => { writeFileSync(file, 'hit'); return { ok: true }; };
+    const marker = process.argv[1];
+    const hub = async () => { writeFileSync(marker, (process.env.ADD || '')); return { seq: 99 }; };
     try {
       const out = await readHubSnapshotState({ root: process.argv[2] }, { hub, log: () => {} });
-      console.log(out.ok ? 'ok' : 'unexpected');
-    } catch (error) { console.log('blocked:' + error.message); }
+      console.log('read:' + out.seq);
+    } catch (e) { console.log('blocked:' + e.message); }
   `;
-  const { execFileSync } = await import('node:child_process');
-  const marker = path.join(emptyRoot, 'child-hit.txt');
-  const runChild = () => execFileSync(process.execPath, ['--input-type=module', '-e', childScript, marker, emptyRoot], { cwd: process.cwd(), encoding: 'utf8' }).trim();
-  assert.equal(runChild(), 'ok');
-  unlinkSync(marker);
-  assert.equal(runChild(), 'blocked:中台磁盘快照缺失，且降级直读处于跨进程限频窗口，请稍后重试');
-  assert.equal(existsSync(marker), false, '同一限频窗口内第二个进程不再直读中台');
-});
-
-test('readHubSnapshotState：多个独立进程同时遇到快照缺失时原子占位，只有一个进程直读中台', async t => {
-  const { execFile } = await import('node:child_process');
-  const { promisify } = await import('node:util');
-  const execFileAsync = promisify(execFile);
-  const root = mkdtempSync(path.join(tmpdir(), 'hub-snap-race-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  // 在子进程内同步阻塞到全部进程都完成占位检查后再真正创建 stamp，稳定复现并发占位竞争窗口。
-  const childScript = `
-    import fs from 'node:fs';
-    import { syncBuiltinESMExports } from 'node:module';
-    import { appendFileSync } from 'node:fs';
-    const realOpen = fs.openSync;
-    let delayed = false;
-    fs.openSync = (file, flags, ...rest) => {
-      if (!delayed && String(file).endsWith('hub-snapshot-fallback.stamp')) {
-        delayed = true;
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
-      }
-      return realOpen(file, flags, ...rest);
-    };
-    syncBuiltinESMExports();
-    const { readHubSnapshotState } = await import('./src/card-closeout.mjs');
-    const hub = async () => {
-      appendFileSync(process.argv[1], 'hit\\n');
-      return { ok: true };
-    };
-    try {
-      await readHubSnapshotState({ root: process.argv[2] }, { hub, log: () => {} });
-      console.log('hit');
-    } catch (error) { console.log('blocked:' + error.message); }
-  `;
-  const hitsFile = path.join(root, 'hits.log');
-  const runChild = async () => (await execFileAsync(process.execPath, ['--input-type=module', '-e', childScript, hitsFile, root], { cwd: process.cwd() })).stdout.trim();
-  const results = await Promise.all(Array.from({ length: 6 }, runChild));
-  const hits = results.filter(line => line === 'hit');
-  assert.equal(hits.length, 1, `并发独立进程只允许一次降级直读，实际：${results.join(', ')}`);
-  assert.ok(results.filter(line => line.startsWith('blocked:')).length >= 1, '未抢到占位的进程必须显式报限频而非静默返回空');
+  const marker = path.join(root, 'hit-marker');
+  const runChild = () => execFileSync(process.execPath, ['--input-type=module', '-e', childScript, marker, root], { cwd: process.cwd(), encoding: 'utf8' }).trim();
+  assert.equal(runChild(), 'read:99');
+  const second = runChild();
+  assert.ok(second.startsWith('blocked:中台磁盘快照尚未生成'), `第二个独立进程须被限频拦住：${second}`);
+  assert.equal(readFileSync(marker, 'utf8'), '', '第二个独立进程没有真正调用 Hub');
 });
 
 test('readHubSnapshotState：进程内优先读注入的内存快照；HUB_SNAPSHOT_ENABLED=0 回退直读', async t => {

@@ -645,3 +645,49 @@ test('judge* 给出具体忙碌项：run 编号与会话标题进入 items', () 
   assert.equal(sessions.idle, false);
   assert.ok(sessions.items[0].includes('修复登录页样式'));
 });
+
+test('重启健康检查走轻量 /healthz 而不再打 /v1/state，预检优先读快照', async t => {
+  const urls = [];
+  const fetchImpl = async (url) => { urls.push(String(url)); return { ok: true, json: async () => ({ runs: [] }) }; };
+  const { adapter } = darwinAdapter(t, { extra: { verifyTimeoutMs: 3000, fetchImpl } });
+  const result = await adapter.verify('hub', { ...identity, target: 'hub', pid: 1, unit: 'svc.hub', cwd: '/app' });
+  assert.equal(result.ok, true, result.reason);
+  assert.ok(urls.some(u => u.endsWith('/healthz')), `应请求 /healthz：${urls.join(', ')}`);
+  assert.ok(!urls.some(u => u.includes('/v1/state')), `健康检查不得请求 /v1/state：${urls.join(', ')}`);
+
+  urls.length = 0;
+  let snapReads = 0;
+  const snapConfig = {
+    hubUrl: 'http://127.0.0.1:3350', ownerKey: 'k',
+    hubSnapshot: { readSnapshot: async () => { snapReads += 1; return { state: { runs: [{ id: 1, state: 'claimed' }] } }; } },
+  };
+  const handlers = {
+    lsof: args => args.includes('cwd') ? 'n/app\n' : args.includes('-iTCP:3350') ? '301\n' : '',
+    ps: () => '1 0\n300 1\n301 300\n',
+    launchctl: args => (args[0] === 'print' && args[1].endsWith('svc.hub') ? '\tpid = 300\n' : ''),
+  };
+  const { adapter: preflightAdapter } = darwinAdapter(t, { handlers, extra: { config: snapConfig, fetchImpl, readSessions: () => [] } });
+  const check = await preflightAdapter.preflight('hub', { force: false });
+  assert.equal(check.ok, false, '快照里有 claimed run 时非 force 预检应拦下');
+  assert.equal(snapReads >= 1, true);
+  assert.deepEqual(urls, [], '预检走内存快照时不应再请求 Hub HTTP');
+});
+
+test('独立执行进程无内存快照时，Hub 超过 8 秒才返回空闲仍通过停服前复查', async t => {
+  const { url, server } = await fakeHub((req, res) => {
+    setTimeout(() => json(res, { runs: [{ id: 9, state: 'done' }] }), 8300);
+  });
+  t.after(() => close(server));
+  const port = new URL(url).port;
+  const handlers = {
+    lsof: args => args.includes('cwd') ? 'n/app\n' : args.includes(`-iTCP:${port}`) ? '301\n' : '',
+    ps: () => '1 0\n300 1\n301 300\n',
+    launchctl: args => (args[0] === 'print' && args[1].endsWith('svc.hub') ? '\tpid = 300\n' : ''),
+  };
+  const { adapter } = darwinAdapter(t, {
+    handlers,
+    extra: { config: { hubUrl: url, ownerKey: 'fixture-key' }, readSessions: () => [] },
+  });
+  const check = await adapter.preflight('hub', { force: false });
+  assert.equal(check.ok, true, `Hub 慢但空闲时预检不应失败：${check.reason || ''}`);
+});

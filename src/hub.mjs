@@ -46,7 +46,8 @@ function stateReadCaller(options) {
   for (const line of new Error().stack?.split('\n').slice(2) || []) {
     const match = line.match(/\(?([^\s()]+):(\d+):(\d+)\)?$/);
     if (!match) continue;
-    const file = match[1].replace(/^file:\/\//, '');
+    let file = match[1].replace(/^file:\/\//, '');
+    try { file = decodeURIComponent(file); } catch { /* 保留原始路径 */ }
     if (file === HUB_MODULE_FILE) continue;
     return file.startsWith(`${REPO_ROOT}${path.sep}`)
       ? file.slice(REPO_ROOT.length + 1).split(path.sep).join('/')

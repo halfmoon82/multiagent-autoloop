@@ -3406,6 +3406,7 @@ export function createConsoleServer(config, schedulingSessions) {
   });
   // 会话新回复与后台源码体检确认卡的事件源：启动脚本手里只有原始 config，故由 server 暴露只读列表与通知器绑定。
   server.schedulingSessions = schedulingSessions;
+  server.hubSnapshot = hubSnapshot;
   server.sessionDecisions = sessionDecisions;
   server.cardRouting = cardRouting;
   server.cardDelegateStore = cardDelegateStore;
