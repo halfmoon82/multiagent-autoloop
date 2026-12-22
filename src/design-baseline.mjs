@@ -85,7 +85,16 @@ export function loadDesignManifest({ projectRoot, manifestPath, requireSchema2 =
   validateManifest(manifest, { requireSchema2 });
   const artifactPaths = new Set();
   for (const artifact of manifest.artifacts) {
-    const file = projectFile(projectRoot, artifact.path, '设计产物');
+    let file;
+    try { file = projectFile(projectRoot, artifact.path, '设计产物'); }
+    catch (error) {
+      // 对照文件也属于 artifacts；在通用产物检查处保留界面级缺失原因。
+      if (manifest.schema === 2 && error?.code === 'DESIGN_FILE_MISSING') {
+        const surface = manifest.surfaces.find(item => item.change === 'modify' && item.comparisonPath === artifact.path);
+        if (surface) fail('DESIGN_COMPARISON_MISSING', `surface ${surface.id} 改动对照文件不存在：${artifact.path}`);
+      }
+      throw error;
+    }
     const actual = sha256(readFileSync(file.resolved));
     if (actual !== artifact.sha256) fail('DESIGN_ARTIFACT_DIGEST_MISMATCH', `设计产物 sha256 摘要不符：${artifact.path}`);
     artifactPaths.add(file.relativePath);

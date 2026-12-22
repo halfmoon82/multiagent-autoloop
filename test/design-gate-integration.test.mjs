@@ -464,6 +464,32 @@ test('schema 2：modify 带对照 HTML 与 new 免对照通过预检与建链，
   await expectCreationRejection(tampered, 'DESIGN_ARTIFACT_DIGEST_MISMATCH');
 });
 
+test('schema 2：已列入 artifacts 的对照文件被删除，发布、预检与建链统一拒绝且不留 run', async () => {
+  const fixture = makeProjectV2({ includeComparison: true });
+  rmSync(path.join(fixture.root, fixture.comparisonPath));
+  const harness = serviceHarness(fixture);
+  const preflight = harness.service.preflight(fixture.root, PLAN_ID);
+  assert.ok(preflight.checks.some(check => !check.ok && /DESIGN_COMPARISON_MISSING/.test(check.message) && /overview/.test(check.message)));
+  const spec = { title: 'Deleted comparison', goals: ['Compare'], decisions: [], design: { manifestPath: fixture.manifestPath } };
+  const transcript = `\`\`\`product-spec\n${JSON.stringify(spec)}\n\`\`\`\n`;
+  let runnerCalls = 0;
+  const published = await publishProductSpec({
+    projectRoot: fixture.root, planId: 'demo-plan', transcript,
+    specDigest: extractProductSpec(transcript).specDigest,
+    designDigest: JSON.parse(readFileSync(path.join(fixture.root, fixture.approvalPath), 'utf8')).designDigest,
+    confirm: true, runner: async () => { runnerCalls++; return { stdout: '' }; },
+  });
+  assert.equal(published.error?.code, 'DESIGN_COMPARISON_MISSING');
+  assert.match(published.error.message, /overview/);
+  assert.equal(runnerCalls, 0);
+  await assert.rejects(harness.create, error => {
+    assert.equal(error.code, 'DESIGN_COMPARISON_MISSING', String(error));
+    assert.match(error.message, /overview/);
+    return true;
+  });
+  assert.equal(harness.store.listRuns().length, 0, 'DESIGN_COMPARISON_MISSING 后不得创建 run');
+});
+
 test('schema 1 过渡：批准早于上线的 schema 1 计划仍可建链，晚于上线的 schema 1 计划被拒', async () => {
   const preRollout = makeProjectV2({ manifestSchema: 1, includeComparison: false, confirmedAt: '2026-12-22T04:36:48.189Z' });
   const preHarness = serviceHarness(preRollout);

@@ -286,6 +286,26 @@ test('schema 2 requires comparisonPath to be covered by artifacts hash and inval
   });
 });
 
+test('schema 2 maps a deleted hashed comparisonPath to DESIGN_COMPARISON_MISSING with surface id, digest mismatch stays original error', () => {
+  const fixture = projectV2();
+  writeApproval(fixture);
+  rmSync(path.join(fixture.root, fixture.comparisonPath));
+  assert.throws(() => loadDesignManifest(fixture), error => {
+    assert.equal(error.code, 'DESIGN_COMPARISON_MISSING');
+    assert.match(error.message, /overview-mod/);
+    return true;
+  });
+
+  // 文件仍在但内容被改：仍必须保持 DESIGN_ARTIFACT_DIGEST_MISMATCH，不得误映射。
+  const tampered = projectV2();
+  writeApproval(tampered);
+  writeFileSync(path.join(tampered.root, tampered.comparisonPath), '<html>tampered</html>');
+  assert.throws(() => loadDesignManifest(tampered), error => {
+    assert.equal(error.code, 'DESIGN_ARTIFACT_DIGEST_MISMATCH');
+    return true;
+  });
+});
+
 test('schema 2 allows new surface without comparisonPath', () => {
   const onlyNew = projectV2({
     includeComparisonArtifact: false,
