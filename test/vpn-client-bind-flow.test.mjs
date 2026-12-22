@@ -622,6 +622,7 @@ test('浏览器端到端（Chromium）：Surface 3 管理后台官方通道开�
 
   await page.locator('#device-pair-create').click();
   const pairCode = await page.locator('#device-pair-code').getAttribute('data-pair-code');
+  await page.locator('#device-mode-remote').click();
   await page.locator('#device-qr-create').click();
   await page.locator('#device-qr .qr-grid').waitFor({ state: 'visible' });
   const backupCode = await page.locator('#device-qr-token').inputValue();

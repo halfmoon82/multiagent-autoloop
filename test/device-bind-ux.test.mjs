@@ -16,7 +16,7 @@ function makeNode(tag) {
   };
 }
 
-const ids = ['device-state', 'device-qr', 'device-list', 'device-count-label', 'device-count', 'device-audit', 'device-qr-create', 'device-pair-create', 'device-refresh'];
+const ids = ['device-state', 'device-qr', 'device-list', 'device-count-label', 'device-count', 'device-audit', 'device-qr-create', 'device-pair-create', 'device-refresh', 'device-mode-wifi', 'device-mode-remote'];
 const els = Object.fromEntries(ids.map(id => [id, makeNode('div')]));
 globalThis.document = {
   createElement: makeNode,
@@ -35,6 +35,7 @@ const TOKEN = 'a'.repeat(64);
 const QR = {
   token: TOKEN,
   qrPayload: `autoloop://bind?token=${TOKEN}`,
+  backupCode: `autoloop://bind?token=${'b'.repeat(64)}`,
   bindingId: 'bind_1',
   expiresAt: '2026-11-21T00:00:00.000Z',
 };
@@ -89,4 +90,25 @@ test('同网配对独立显示六位码，不生成二维码', async () => {
   assert.equal(find(host, node => node.id === 'device-pair-code')?.textContent, '123 456');
   assert.equal(find(host, node => node.className === 'qr-grid'), undefined);
   assert.match(textOf(host), /自动发现/);
+});
+
+test('切换绑定方式只切换视图，不生成或复用另一种凭证', async () => {
+  const { view } = setup();
+  await view.onShow();
+  await els['device-pair-create'].emit('click');
+  assert.equal(els['device-qr'].hidden, false);
+  await els['device-mode-remote'].emit('click');
+  assert.equal(els['device-mode-remote'].attrs['aria-selected'], 'true');
+  assert.equal(els['device-qr'].hidden, true);
+  await els['device-mode-wifi'].emit('click');
+  assert.equal(els['device-qr'].hidden, false);
+  assert.equal(find(els['device-qr'], node => node.id === 'device-pair-code')?.textContent, '123 456');
+});
+
+test('二维码与复制码来自同一个载荷', async () => {
+  const { view } = setup();
+  await view.onShow();
+  await els['device-mode-remote'].emit('click');
+  await els['device-qr-create'].emit('click');
+  assert.equal(find(els['device-qr'], node => node.id === 'device-qr-token')?.value, QR.qrPayload);
 });
