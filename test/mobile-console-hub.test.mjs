@@ -322,8 +322,8 @@ test('浏览器：已绑定设备仅在原生确认无系统锁时自动解锁',
   });
   const page = await context.newPage();
   await page.goto(`${server.url}/mobile/`);
-  await page.locator('#base-url').fill(server.url);
-  await page.locator('#bind-payload').fill(server.deviceAuth.createBinding().qrPayload);
+  const qr = server.deviceAuth.createBinding('admin', { vpn: { route: server.url, peerId: 'no-lock-peer', fp: 'no-lock-fingerprint' } });
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => !document.getElementById('app-main').hidden);
   await context.close();
