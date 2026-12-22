@@ -55,7 +55,7 @@ async function startFixture() {
         agents: [{ id: 'codex', name: 'Codex', worker: 'w', online: true }],
         channels: [],
         lines: [],
-        runs: [{ id: 1, rule: '巡检', agent: 'codex', state: 'done', finishedAt: new Date().toISOString(), summary: `第 ${hubSeq} 次同步` }],
+        runs: Array.from({ length: hubSeq }, (_, index) => ({ id: index + 1, rule: '巡检', agent: 'codex', state: 'done', finishedAt: new Date().toISOString(), summary: `第 ${hubSeq} 次同步` })),
         timers: [],
         hasMore: false,
       });
@@ -149,7 +149,7 @@ test('refresh() 核心接口返回 HTML 时保留已有总览内容、提示明�
   await page.goto(fixture.url);
   await page.waitForFunction(() => document.querySelector('#summary')?.textContent?.includes('1'));
 
-  await page.route('**/api/state', route => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: HTML_BODY }));
+  await page.route('**/api/state{,?*}', route => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: HTML_BODY }));
   await page.evaluate(() => {
     window.__noticeMutations = 0;
     new MutationObserver(() => { window.__noticeMutations += 1; })

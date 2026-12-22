@@ -155,7 +155,7 @@ test('点击刷新立即显示「刷新中…」且禁用防重复，假 Hub 返
   // 1) 延迟下一次 /api/state，点击 #refresh 后立刻检查「刷新中…」+ disabled + aria-busy，并验证重复点击不发多余请求
   let holdState = true;
   let manualStateRequests = 0;
-  await page.route('**/api/state', async route => {
+  await page.route('**/api/state{,?*}', async route => {
     if (!holdState) return route.continue();
     manualStateRequests += 1;
     await new Promise(resolve => { releases.push(resolve); });
@@ -195,13 +195,13 @@ test('点击刷新立即显示「刷新中…」且禁用防重复，假 Hub 返
   assert.equal(afterDone.disabled, false);
   assert.equal(afterDone.busy, null);
   assert.match(afterDone.toast, /^已刷新 \d{2}:\d{2}:\d{2}$/);
-  await page.unroute('**/api/state');
+  await page.unroute('**/api/state{,?*}');
 
   // 2) 后台 2s 轮询进行中卡住时点击 #refresh：必须不被后台轮询闸门吞掉，立即发出新请求并采用最新结果
   let trappedBg = false;
   let releaseBg = null;
   let stateHits = 0;
-  await page.route('**/api/state', async route => {
+  await page.route('**/api/state{,?*}', async route => {
     stateHits += 1;
     if (!trappedBg) {
       trappedBg = true;
@@ -228,7 +228,7 @@ test('点击刷新立即显示「刷新中…」且禁用防重复，假 Hub 返
   releaseBg?.();
   await page.waitForTimeout(300);
   assert.ok((await page.evaluate(() => document.getElementById('done-list')?.innerText || '')).includes('穿透后台闸门的新摘要'));
-  await page.unroute('**/api/state');
+  await page.unroute('**/api/state{,?*}');
   assert.deepEqual(errors, []);
 });
 
@@ -341,7 +341,7 @@ test('接口失败时提示原因并触发一次整页重新加载，重载后�
   const navBefore = navigations;
 
   // 拦截 /api/state 返回 500，持续生效（包括 reload 之后）
-  await page.route('**/api/state', route => route.fulfill({
+  await page.route('**/api/state{,?*}', route => route.fulfill({
     status: 500,
     contentType: 'application/json',
     body: JSON.stringify({ error: '中台暂时不可用' }),
@@ -392,7 +392,7 @@ test('接口超过约 10 秒无结果时超时兜底触发一次整页重新加�
   await page.waitForFunction(() => document.querySelector('#connection')?.textContent?.includes('已连接'));
   const navBefore = navigations;
 
-  await page.route('**/api/state', async route => {
+  await page.route('**/api/state{,?*}', async route => {
     if (navigations > navBefore) {
       return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: '仍断网' }) });
     }
@@ -442,7 +442,7 @@ test('Mac 业务数据刷新失败时保留上次页面并提示更新延迟', {
   });
   let failState = true;
   let failSessions = false;
-  await page.route('**/api/state', route => failState
+  await page.route('**/api/state{,?*}', route => failState
     ? route.fulfill({ status: 503, json: { error: '状态暂不可用' } })
     : route.continue());
   await page.route('**/api/scheduling-sessions', route => failSessions

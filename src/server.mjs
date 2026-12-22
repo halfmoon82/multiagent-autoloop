@@ -1737,6 +1737,7 @@ async function handleApi(config, req, res, url) {
     const stateKey = timeZone ? `state:${timeZone}` : 'state';
     if (config.hubSnapshot && process.env.HUB_STATE_CACHE_MS !== '0') {
       // 快照就绪前给每轮预计算最多 2s；超时或已有旧快照直接返回，不再发 1.8s 绕缓存直读。
+      const projectionDeadline = Date.now() + STATE_PROJECTION_WAIT_MS;
       let snapshotTimer;
       try {
         await Promise.race([
@@ -1753,11 +1754,19 @@ async function handleApi(config, req, res, url) {
       if (timeZone) {
         const now = typeof config.usageNow === 'function' ? config.usageNow() : new Date();
         const signature = `${snap.state.seq}:${snap.fetchedAt}:${settlementDayKey(now, timeZone)}`;
-        const projected = await config.pollProjectionCache.getOrCompute(`${stateKey}:projection`, { signature }, async () => {
+        const refresh = config.pollProjectionCache.getOrCompute(`${stateKey}:projection`, { signature }, async () => {
           const overview = await computeTodayOverview({ config, state: snap.state, timeZone, noModelAgents: cachedNoModelAgents(config) });
           return { value: { ...withTodayTotals(snap.state, overview), spending: overview.spending, runs: overview.frontRuns }, signature };
         });
-        value = projected.value;
+        let projected;
+        try {
+          projected = await Promise.race([
+            refresh,
+            new Promise(resolve => { snapshotTimer = setTimeout(resolve, Math.max(0, projectionDeadline - Date.now()), null); }),
+          ]);
+        } finally { clearTimeout(snapshotTimer); }
+        // 主机预计算结果属于主机时区；设备投影未完成时只返回未结算费用。
+        value = projected?.value ?? { ...snap.state, spending: summarizeTodaySpending(snap.state, [], { incomplete: true }) };
       }
       let localCardsFailed = false;
       if (config.hubCardReaders) {

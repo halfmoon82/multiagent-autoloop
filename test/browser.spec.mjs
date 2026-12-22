@@ -1097,7 +1097,7 @@ try {
     if (route.request().method() === 'GET') adminReloads += 1;
     return route.continue();
   });
-  await page.route('**/api/state', async route => {
+  await page.route('**/api/state{,?*}', async route => {
     if (!releaseManualState) {
       await new Promise(resolve => { releaseManualState = resolve; });
     }
@@ -1113,7 +1113,7 @@ try {
   assert.equal(busySnapshot.disabled, true, '刷新中按钮必须禁用防重复点击');
   assert.equal(busySnapshot.busy, 'true', '刷新中按钮必须设置 aria-busy=true');
   releaseManualState?.();
-  await page.unroute('**/api/state');
+  await page.unroute('**/api/state{,?*}');
   await page.waitForFunction(() => {
     const btn = document.getElementById('refresh');
     const toast = document.getElementById('toast');
@@ -1126,7 +1126,7 @@ try {
   let refreshNavs = 0;
   const onNav = frame => { if (frame === page.mainFrame()) refreshNavs += 1; };
   page.on('framenavigated', onNav);
-  await page.route('**/api/state', route => route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: '假故障' }) }));
+  await page.route('**/api/state{,?*}', route => route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: '假故障' }) }));
   const reloadWait = page.waitForEvent('load', { timeout: 5000 });
   await page.locator('#refresh').click();
   await reloadWait;
@@ -1134,7 +1134,7 @@ try {
   await page.waitForTimeout(2600);
   assert.equal(refreshNavs, 1, '重载后自动刷新持续失败不得循环 reload');
   page.off('framenavigated', onNav);
-  await page.unroute('**/api/state');
+  await page.unroute('**/api/state{,?*}');
   for (let index = errors.length - 1; index >= 0; index--) if (/500|假故障|Failed to load resource/i.test(errors[index])) errors.splice(index, 1);
   assert.deepEqual(errors, [], '手动刷新回归不得产生脚本错误');
   console.log('PASS browser: header manual refresh busy state, toast time, admin reload, failure fallback reload without loop');

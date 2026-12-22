@@ -83,6 +83,61 @@ test('状态 API 对同一缓存中不同客户端采用各自时区', async t =
   assert.equal((await fetch(`${url}/api/state?timeZone=invalid-zone`)).status, 400);
 });
 
+test('快照慢投影在等待预算内返回状态，完成后仍按设备时区结算', { timeout: 12_000 }, async t => {
+  const previous = process.env.HUB_SNAPSHOT_ENABLED;
+  process.env.HUB_SNAPSHOT_ENABLED = '1';
+  t.after(() => { if (previous === undefined) delete process.env.HUB_SNAPSHOT_ENABLED; else process.env.HUB_SNAPSHOT_ENABLED = previous; });
+  const root = mkdtempSync(path.join(tmpdir(), 'usage-snapshot-slow-zone-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = { runs: [
+    { id: 1, state: 'done', createdAt: '2026-12-12T01:00:00Z', finishedAt: '2026-12-12T01:00:00Z', usage: { input: 1, output: 0, cost: 1 } },
+    { id: 2, state: 'done', createdAt: '2026-12-12T09:00:00Z', finishedAt: '2026-12-12T09:00:00Z', usage: { input: 2, output: 0, cost: 2 } },
+  ] };
+  const card = { id: 8, state: 'open', title: 'pending decision' };
+  const view = { state: { seq: 1, totals: {}, runs: store.runs, cards: [card] }, fetchedAt: '2026-12-12T12:00:00Z', stale: false };
+  const snapshot = { onTick() {}, async start() {}, async readSnapshot() { return view; }, stop() {} };
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const projector = createUsageProjector(root);
+  const server = createConsoleServer({
+    root, host: '127.0.0.1', hubSnapshot: snapshot,
+    hubCardReaders: { async readCards() { return [card]; }, async readRecentCards() { return []; } },
+    usageRuns: localUsageRuns(store), usageNow: () => new Date('2026-12-12T12:00:00Z'),
+    usageProjector: {
+      async project(input, options) { started.resolve(); await finish.promise; return projector.project(input, options); },
+      dispose() { projector.dispose(); },
+    },
+  }, false);
+  const url = await listen(server);
+  t.after(() => close(server));
+  const read = zone => fetch(`${url}/api/state?timeZone=${encodeURIComponent(zone)}`, { signal: AbortSignal.timeout(8000) }).then(async response => {
+    assert.equal(response.status, 200);
+    return response.json();
+  });
+  const pending = read('UTC');
+  let timer;
+  try {
+    await started.promise;
+    const state = await Promise.race([pending, new Promise(resolve => { timer = setTimeout(resolve, 3500, null); })]);
+    assert.ok(state, 'ready snapshot must return within the projection wait budget while usage is blocked');
+    assert.equal(state.seq, 1);
+    assert.deepEqual(state.cards, [card]);
+    assert.deepEqual(state.runs.map(run => run.id), [1, 2]);
+    assert.equal(state.spending.today.incomplete, true);
+    assert.equal(state.spending.today.cost, null);
+  } finally {
+    clearTimeout(timer);
+    finish.resolve();
+    await pending.catch(() => {});
+  }
+  const utc = await read('UTC');
+  const la = await read('America/Los_Angeles');
+  assert.equal(utc.spending.today.cost, 3);
+  assert.equal(utc.totals.doneToday, 2);
+  assert.equal(la.spending.today.cost, 2);
+  assert.equal(la.totals.doneToday, 1);
+});
+
 test('快照状态按各客户端时区分别结算且跨午夜失效', async t => {
   const previous = process.env.HUB_SNAPSHOT_ENABLED;
   process.env.HUB_SNAPSHOT_ENABLED = '1';
