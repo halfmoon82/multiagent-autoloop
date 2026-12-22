@@ -357,6 +357,7 @@ device-binding 链已 `done` 却留着一个 gen2att1 `queued` 孤儿。
 - 调度会话接手任何计划前，只认两个来源：`docs/dag-plans/<plan>.json`（节点、依赖、波次）与本仓库 GitHub Epic/issues（节点级验收与 PR 回写）。聊天记录、未落盘的口头条目一律不作为调度输入。
 - 设计会话在用户确认计划后必须立即完成落盘与登记（契约见 AGENTS.md §10）；两者不齐 = 设计会话未交付。调度会话退回设计会话补齐，不替它补设计、不凭空派发。
 - 发现计划文档状态与事实不符（如写着「待确认」但已在实现），由发现方（调度或设计会话均可，不互相等待）按最新事实直接修正，并在文档状态行加注日期与 commit 留痕。
+- 修改现有界面的设计清单统一采用 `schema: 2`：每个 surface 声明 `change`（`modify` / `new`），`modify` 必须提供基于生产真实截图的改动前/改动后单文件对照 HTML（`comparisonPath` 且纳入 `artifacts` hash）并同步导出 ≤5MiB PDF 供控制台确认卡使用，缺失在发布、计划预检与新建 DAG 三处按 `DESIGN_COMPARISON_MISSING` 统一拒绝（上线前已批准的 `schema: 1` 计划与已冻结快照继续兼容）。
 
 ## 16. 会话沉淀闭环（2026-11-28 主人定）
 

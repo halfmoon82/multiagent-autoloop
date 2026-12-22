@@ -66,7 +66,7 @@ export async function publishProductSpec({
   const designRef = extracted.productSpec.design;
   if (designRef != null) {
     if (typeof designRef !== 'object' || !String(designRef.manifestPath || '').trim()) return fail('invalid_design_reference', 'productSpec.design 必须声明 manifestPath');
-    try { design = loadDesignManifest({ projectRoot: root, manifestPath: designRef.manifestPath }); }
+    try { design = loadDesignManifest({ projectRoot: root, manifestPath: designRef.manifestPath, requireSchema2: true }); }
     catch (error) { return fail(error.code || 'invalid_design_baseline', error.message); }
     if (!designDigest) return fail('design_confirmation_required', '声明了设计基线，publish 需要当前 designDigest 与 confirm=true');
     if (design.designDigest !== designDigest) return fail('design_digest_mismatch', 'designDigest 与当前设计产物不一致，请重新确认');
@@ -75,7 +75,7 @@ export async function publishProductSpec({
     if (collisions.length) return fail('design_output_conflict', `设计产物不得覆盖 PRD 生成文件：${collisions.join(', ')}`);
     // hash 后立即快照到控制器目录，避免 vibe plan/copy 之间的 TOCTOU。
     designSnapshot = mkdtempSync(path.join(tmpdir(), 'design-snapshot-'));
-    const artifactHashes = new Map((design.manifest.artifacts || []).map(artifact => [artifact.path, artifact.sha256]));
+    const artifactHashes = new Map((design.manifest.artifacts || []).map(artifact => [artifact.path.split(path.sep).join('/'), artifact.sha256]));
     for (const relative of design.readOnlyPaths) {
       const target = path.join(designSnapshot, relative);
       mkdirSync(path.dirname(target), { recursive: true });

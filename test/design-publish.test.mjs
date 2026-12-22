@@ -184,17 +184,42 @@ test('publish refuses when the current branch is detached or equals the publish 
   assert.equal(git(root, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main');
 });
 
-function addDesign(root) {
+function addDesign(root, schema = 2) {
   mkdirSync(path.join(root, 'docs', 'design', 'demo'), { recursive: true });
   writeFileSync(path.join(root, 'docs', 'design', 'demo', 'reference.png'), 'reference');
   const manifest = {
-    schema: 1, designId: 'demo',
+    schema, designId: 'demo',
     artifacts: [{ path: 'docs/design/demo/reference.png', sha256: createHash('sha256').update('reference').digest('hex') }],
-    surfaces: [{ id: 'overview', route: '/', viewports: ['1440x900'], states: ['normal'], interactions: [], referencePaths: ['docs/design/demo/reference.png'] }],
+    surfaces: [{ id: 'overview', ...(schema === 2 ? { change: 'new' } : {}), route: '/', viewports: ['1440x900'], states: ['normal'], interactions: [], referencePaths: ['docs/design/demo/reference.png'] }],
   };
   const manifestPath = 'docs/design/demo/design-manifest.json';
   writeFileSync(path.join(root, manifestPath), JSON.stringify(manifest));
   return { manifestPath };
+}
+
+for (const options of [{}, { requireSchema2: false }]) {
+  test(`publish rejects schema 1 before planning or runner calls (${Object.keys(options).length ? 'explicit bypass' : 'default'})`, async () => {
+    const { root, origin } = makeProject();
+    const design = addDesign(root, 1);
+    const transcript = `\`\`\`product-spec\n${JSON.stringify({ ...SPEC, design })}\n\`\`\`\n`;
+    const designDigest = loadDesignManifest({ projectRoot: root, manifestPath: design.manifestPath }).designDigest;
+    const planDir = path.join(root, '.vibe', 'plans', 'demo-plan');
+    const planningFiles = ['plan.json', 'nodes.json'];
+    const before = planningFiles.map(file => readFileSync(path.join(planDir, file), 'utf8'));
+    const mainBefore = git(origin, 'rev-parse', 'main');
+    const { runner, calls } = makeRunner();
+    const result = await publishProductSpec(base(root, runner, {
+      transcript, specDigest: extractProductSpec(transcript).specDigest, designDigest,
+      now: () => '2026-12-23T00:00:00.000Z', ...options,
+    }));
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, 'INVALID_DESIGN_MANIFEST');
+    assert.equal(calls.length, 0);
+    assert.equal(existsSync(path.join(planDir, 'product-spec.input.json')), false);
+    assert.deepEqual(planningFiles.map(file => readFileSync(path.join(planDir, file), 'utf8')), before);
+    assert.equal(git(origin, 'rev-parse', 'main'), mainBefore);
+    assert.equal(git(origin, 'branch', '--format=%(refname:short)'), 'main');
+  });
 }
 
 test('publish requires the confirmed designDigest before writes and publishes one immutable approved design package', async () => {
@@ -211,16 +236,19 @@ test('publish requires the confirmed designDigest before writes and publishes on
   const designDigest = loadDesignManifest({ projectRoot: root, manifestPath: design.manifestPath }).designDigest;
   const wrong = await publishProductSpec(base(root, makeRunner().runner, { transcript, specDigest, designDigest: '0'.repeat(64) }));
   assert.equal(wrong.error.code, 'design_digest_mismatch');
-  result = await publishProductSpec(base(root, makeRunner().runner, { transcript, specDigest, designDigest, now: () => '2026-11-17T12:00:00.000Z' }));
+  result = await publishProductSpec(base(root, makeRunner().runner, { transcript, specDigest, designDigest, now: () => '2026-12-23T00:00:00.000Z' }));
   assert.equal(result.ok, true, JSON.stringify(result));
   const files = git(origin, 'ls-tree', '-r', '--name-only', 'docs/demo-plan').split('\n');
   assert.ok(files.includes('docs/design/demo/design-manifest.json'));
   assert.ok(files.includes('docs/design/demo/reference.png'));
   assert.ok(files.includes('docs/prd/demo-plan/design-approval.json'));
   const approval = JSON.parse(git(origin, 'show', 'docs/demo-plan:docs/prd/demo-plan/design-approval.json'));
-  assert.deepEqual(approval, { schema: 1, designDigest, confirmedAt: '2026-11-17T12:00:00.000Z' });
+  assert.deepEqual(approval, { schema: 1, designDigest, confirmedAt: '2026-12-23T00:00:00.000Z' });
+  const publishedManifest = JSON.parse(git(origin, 'show', `docs/demo-plan:${design.manifestPath}`));
+  assert.equal(publishedManifest.schema, 2);
+  assert.equal(publishedManifest.surfaces[0].change, 'new');
   const head = git(origin, 'rev-parse', 'docs/demo-plan');
-  const repeated = await publishProductSpec(base(root, makeRunner({ existingPr: { url: 'https://github.com/owner/repo/pull/7', number: 7 } }).runner, { transcript, specDigest, designDigest, now: () => '2026-11-18T12:00:00.000Z' }));
+  const repeated = await publishProductSpec(base(root, makeRunner({ existingPr: { url: 'https://github.com/owner/repo/pull/7', number: 7 } }).runner, { transcript, specDigest, designDigest, now: () => '2026-12-24T00:00:00.000Z' }));
   assert.equal(repeated.ok, true, JSON.stringify(repeated));
   assert.equal(git(origin, 'rev-parse', 'docs/demo-plan'), head, '同设计重复确认不得制造新提交');
 });

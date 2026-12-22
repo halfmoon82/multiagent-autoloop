@@ -22,13 +22,15 @@ const coverageFail = (code, message, details) => { throw new DesignCoverageError
 
 // 只用确定的写入范围识别 UI 节点，不猜测产品语义。已有 design 的节点始终属于 UI；
 // DAG 实际同时接受 contract.files 与顶层 node.files，两个来源必须做同一套判定。
-function isUiNode(node) {
+export function isUiNode(node) {
   if (node?.contract?.design != null) return true;
   const contractFiles = Array.isArray(node?.contract?.files) ? node.contract.files : [];
   const nodeFiles = Array.isArray(node?.files) ? node.files : [];
   return [...contractFiles, ...nodeFiles].some(file => {
     const name = String(file || '').replaceAll('\\', '/').replace(/^\.\//, '');
     if (name.startsWith('public/') || name.startsWith('mobile/app/www/')) return true;
+    if (name.startsWith('harmony/') && (/\.ets$/i.test(name) || /(?:^|\/)rawfile\//i.test(name))) return true;
+    if (name.startsWith('desktop/src/') && /\.(?:html|mjs)$/i.test(name)) return true;
     if (/\.(?:html|css|jsx|tsx|vue|svelte)$/i.test(name)) return true;
     // 不把全部 JS/TS 当 UI：仅认常见前端 App 入口、目录和 client/frontend/web 根。
     if (!/\.(?:js|ts|mjs|mts|cjs|cts)$/i.test(name)) return false;

@@ -11,6 +11,9 @@ import { createRunStore, ALLOWED_ACTIONS, ROOT_NODE } from '../src/dag-run.mjs';
 import { loadNativePlan } from '../src/dag-plan.mjs';
 import { createPlanDigest } from '../src/vibe-plan.mjs';
 import { designContractDigest, loadDesignBaseline, loadDesignManifest } from '../src/design-baseline.mjs';
+import { publishProductSpec } from '../src/design-publish.mjs';
+import { extractProductSpec } from '../src/vibe-adapter.mjs';
+import { buildDesignPrompt } from '../src/scheduling-session.mjs';
 import { validateDesignEvidence, verifyDesign } from '../src/design-verify.mjs';
 import { loadNodeStates } from '../src/dag-controller.mjs';
 import { mkNode, setup } from './dag-fakes.mjs';
@@ -369,4 +372,179 @@ test('fault-injection：UI 节点计划缺少 design 块在创建前拒绝（DES
     return true;
   });
   assert.equal(harness.store.listRuns().length, 0, 'DESIGN_BASELINE_MISSING 后不得留下可派发 run');
+});
+
+function makeProjectV2({
+  surfaces = null,
+  includeComparison = true,
+  confirmedAt = '2026-12-23T00:00:00.000Z',
+  nodeFiles = ['src/App.js'],
+  manifestSchema = 2,
+} = {}) {
+  const root = mkdtempSync(path.join(tmpdir(), 'design-gate-v2-'));
+  const manifestPath = 'docs/design/demo/design-manifest.json';
+  const approvalPath = 'docs/prd/demo/design-approval.json';
+  const verifierPath = 'docs/design/demo/primary.mjs';
+  const fallbackVerifierPath = 'docs/design/demo/fallback.mjs';
+  const referencePath = 'docs/design/demo/reference.png';
+  const comparisonPath = 'docs/design/demo/before-after.html';
+  for (const directory of ['docs/design/demo', 'docs/prd/demo', 'docs/dag-plans']) mkdirSync(path.join(root, directory), { recursive: true });
+  writeFileSync(path.join(root, verifierPath), verifierSource('primary', 'pass'));
+  writeFileSync(path.join(root, fallbackVerifierPath), verifierSource('fallback', 'pass'));
+  writeFileSync(path.join(root, referencePath), 'approved-reference');
+  writeFileSync(path.join(root, comparisonPath), '<html><body>before-after-v2</body></html>');
+  const artifactFiles = [referencePath, verifierPath, fallbackVerifierPath];
+  if (includeComparison) artifactFiles.push(comparisonPath);
+  const defaultSurfaces = manifestSchema === 2
+    ? [
+        {
+          id: 'overview', route: '#overview', viewports: ['1440x900'], states: ['normal'],
+          interactions: ['open'], referencePaths: [referencePath], change: 'modify',
+          ...(includeComparison ? { comparisonPath } : {}),
+        },
+        {
+          id: 'detail', route: '#detail', viewports: ['1440x900'], states: ['normal'],
+          interactions: ['close'], referencePaths: [referencePath], change: 'new',
+        },
+      ]
+    : [
+        { id: 'overview', route: '#overview', viewports: ['1440x900'], states: ['normal'], interactions: ['open'], referencePaths: [referencePath] },
+        { id: 'detail', route: '#detail', viewports: ['1440x900'], states: ['normal'], interactions: ['close'], referencePaths: [referencePath] },
+      ];
+  const manifest = {
+    schema: manifestSchema,
+    designId: 'before-after-v2',
+    verifierPath,
+    fallbackVerifierPath,
+    artifacts: artifactFiles.map(file => ({ path: file, sha256: sha256(readFileSync(path.join(root, file))) })),
+    surfaces: surfaces || defaultSurfaces,
+  };
+  writeFileSync(path.join(root, manifestPath), JSON.stringify(manifest));
+  let designDigest = '0'.repeat(64);
+  try { designDigest = loadDesignManifest({ projectRoot: root, manifestPath }).designDigest; } catch { /* negative fixture */ }
+  writeFileSync(path.join(root, approvalPath), JSON.stringify({ schema: 1, designDigest, confirmedAt }));
+  const node = {
+    id: 'ui', depends_on: [], status: 'pending',
+    contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: nodeFiles, design: uiDesign(['overview', 'detail']) },
+  };
+  const plan = { plan_id: PLAN_ID, title: 'before-after integration', design: { manifestPath, approvalPath }, nodes: [node] };
+  writeFileSync(path.join(root, 'docs/dag-plans', `${PLAN_ID}.json`), JSON.stringify(plan));
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }).trim();
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.invalid');
+  git('add', '.'); git('commit', '-qm', 'v2 fixture');
+  return { root, git, commit: git('rev-parse', 'HEAD'), manifestPath, approvalPath, verifierPath, fallbackVerifierPath, referencePath, comparisonPath, manifest, plan, node };
+}
+
+test('schema 2：modify 缺对照时预检与新建 DAG 都被 DESIGN_COMPARISON_MISSING 拒绝、写出 surface id 且不创建 run', async () => {
+  const fixture = makeProjectV2({ includeComparison: false });
+  const harness = serviceHarness(fixture);
+  const pre = harness.service.preflight(fixture.root, PLAN_ID);
+  assert.equal(pre.source, 'native');
+  assert.equal(pre.checks.some(item => item.ok === false && /DESIGN_COMPARISON_MISSING/.test(item.message) && /overview/.test(item.message)), true);
+  await assert.rejects(harness.create, error => {
+    assert.equal(error.code, 'DESIGN_COMPARISON_MISSING', String(error));
+    assert.match(error.message, /overview/);
+    return true;
+  });
+  assert.equal(harness.store.listRuns().length, 0, 'DESIGN_COMPARISON_MISSING 后不得创建 run');
+});
+
+test('schema 2：modify 带对照 HTML 与 new 免对照通过预检与建链，篡改对照 HTML 后建链被拒', async () => {
+  const fixture = makeProjectV2({ includeComparison: true });
+  const harness = serviceHarness(fixture);
+  const pre = harness.service.preflight(fixture.root, PLAN_ID);
+  assert.equal(pre.source, 'native');
+  assert.equal(pre.checks.every(item => item.ok === true), true);
+  const run = await harness.create();
+  assert.equal(run.status, 'queued');
+  assert.ok(run.designBaseline.snapshotFiles[fixture.comparisonPath]);
+
+  const tampered = makeProjectV2({ includeComparison: true });
+  writeFileSync(path.join(tampered.root, tampered.comparisonPath), '<html>tampered</html>');
+  await expectCreationRejection(tampered, 'DESIGN_ARTIFACT_DIGEST_MISMATCH');
+});
+
+test('schema 2：已列入 artifacts 的对照文件被删除，发布、预检与建链统一拒绝且不留 run', async () => {
+  const fixture = makeProjectV2({ includeComparison: true });
+  rmSync(path.join(fixture.root, fixture.comparisonPath));
+  const harness = serviceHarness(fixture);
+  const preflight = harness.service.preflight(fixture.root, PLAN_ID);
+  assert.ok(preflight.checks.some(check => !check.ok && /DESIGN_COMPARISON_MISSING/.test(check.message) && /overview/.test(check.message)));
+  const spec = { title: 'Deleted comparison', goals: ['Compare'], decisions: [], design: { manifestPath: fixture.manifestPath } };
+  const transcript = `\`\`\`product-spec\n${JSON.stringify(spec)}\n\`\`\`\n`;
+  let runnerCalls = 0;
+  const published = await publishProductSpec({
+    projectRoot: fixture.root, planId: 'demo-plan', transcript,
+    specDigest: extractProductSpec(transcript).specDigest,
+    designDigest: JSON.parse(readFileSync(path.join(fixture.root, fixture.approvalPath), 'utf8')).designDigest,
+    confirm: true, runner: async () => { runnerCalls++; return { stdout: '' }; },
+  });
+  assert.equal(published.error?.code, 'DESIGN_COMPARISON_MISSING');
+  assert.match(published.error.message, /overview/);
+  assert.equal(runnerCalls, 0);
+  await assert.rejects(harness.create, error => {
+    assert.equal(error.code, 'DESIGN_COMPARISON_MISSING', String(error));
+    assert.match(error.message, /overview/);
+    return true;
+  });
+  assert.equal(harness.store.listRuns().length, 0, 'DESIGN_COMPARISON_MISSING 后不得创建 run');
+});
+
+test('schema 1 过渡：批准早于上线的 schema 1 计划仍可建链，晚于上线的 schema 1 计划被拒', async () => {
+  const preRollout = makeProjectV2({ manifestSchema: 1, includeComparison: false, confirmedAt: '2026-12-22T04:36:48.189Z' });
+  const preHarness = serviceHarness(preRollout);
+  const run = await preHarness.create();
+  assert.equal(run.status, 'queued');
+
+  const postRollout = makeProjectV2({ manifestSchema: 1, includeComparison: false, confirmedAt: '2026-12-23T00:00:00.000Z' });
+  await expectCreationRejection(postRollout, 'INVALID_DESIGN_MANIFEST');
+});
+
+test('isUiNode：只声明鸿蒙 .ets / rawfile 或 Mac desktop/src 界面文件的节点缺设计基线均被拒', async () => {
+  for (const uiFile of [
+    'harmony/entry/src/main/ets/pages/Index.ets',
+    'harmony/entry/src/main/resources/rawfile/shell.mjs',
+    'desktop/src/shell.mjs',
+  ]) {
+    const fixture = makeProject();
+    const plan = {
+      plan_id: PLAN_ID,
+      title: `ui gate ${uiFile}`,
+      nodes: [{ id: 'ui-node', depends_on: [], status: 'pending', contract: contract(uiFile) }],
+    };
+    writePlan(fixture, plan);
+    const harness = serviceHarness(fixture);
+    const pre = harness.service.preflight(fixture.root, PLAN_ID);
+    assert.equal(pre.source, 'native', uiFile);
+    assert.equal(pre.checks.find(item => item.id === 'design-baseline')?.ok, false, uiFile);
+    await expectCreationRejection(fixture, 'DESIGN_BASELINE_MISSING');
+  }
+});
+
+test('publishProductSpec 共用同一校验函数：schema 2 modify 缺对照在落盘前即按 DESIGN_COMPARISON_MISSING 拒绝', async () => {
+  const fixture = makeProjectV2({ includeComparison: false });
+  const spec = { title: '对照门禁发布校验', goals: ['验真'], decisions: [], design: { manifestPath: fixture.manifestPath } };
+  const transcript = `\`\`\`product-spec\n${JSON.stringify(spec)}\n\`\`\`\n`;
+  const specDigest = extractProductSpec(transcript).specDigest;
+  let runnerCalls = 0;
+  const result = await publishProductSpec({
+    projectRoot: fixture.root,
+    planId: 'demo-plan',
+    transcript,
+    specDigest,
+    designDigest: '0'.repeat(64),
+    confirm: true,
+    runner: async () => { runnerCalls++; return { stdout: '' }; },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'DESIGN_COMPARISON_MISSING');
+  assert.match(result.error.message, /overview/);
+  assert.equal(runnerCalls, 0);
+});
+
+test('buildDesignPrompt 包含改动前/改动后对照规则与 ≤5MiB PDF 确认材料要求', () => {
+  const prompt = buildDesignPrompt({ project: 'demo' });
+  for (const token of ['改现有界面', '全新界面', '真实截图', '虚线框', '改动点', '完整保留', '并排', 'PDF', '5MiB', 'DESIGN_COMPARISON_MISSING', 'harmony', 'desktop/src']) {
+    assert.ok(prompt.includes(token), `设计会话提示词缺少：${token}`);
+  }
 });
