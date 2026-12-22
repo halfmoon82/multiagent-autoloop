@@ -1149,10 +1149,60 @@ test('鸿蒙绑定码在 WebView 没有 URL 解析器时仍可接受完整官方
   try {
     globalThis.URL = undefined;
     assert.equal(shell.isValidHarmonyBindInput(code), true);
-    assert.equal(shell.isValidHarmonyBindInput(`https://example.com/mobile/#bind=${'a'.repeat(64)}`), false);
+    assert.equal(shell.isValidHarmonyBindInput(`https://example.com/mobile/#bind=${'a'.repeat(64)}`), true);
     assert.equal(shell.isValidHarmonyBindInput(code + '&token=' + 'b'.repeat(64)), false);
     assert.equal(shell.isValidHarmonyBindInput(code.replace('fp=fingerprint', 'fp=bad%0Aheader')), false);
   } finally { globalThis.URL = original; }
+});
+
+test('鸿蒙自有域名绑定码从服务端生成后原样交给原生桥', async () => {
+  const { createDeviceStore } = await import('../src/device-auth.mjs');
+  const shell = await import('../harmony/entry/src/main/resources/rawfile/shell.mjs');
+  const store = createDeviceStore();
+  const bindings = ['https://console.example.com:50761', 'https://[2001:db8::1]:50761', 'http://localhost:50761', 'http://127.0.0.1:50761', 'http://[::1]:50761']
+    .map(origin => store.createBinding('fixture', { origin }));
+  const calls = [];
+  const ctrl = shell.createHarmonyShellController({ bridge: { bindConsole: async input => { calls.push(input); return { ok: true }; } } });
+  for (const urlAvailable of [true, false]) {
+    const original = globalThis.URL;
+    try {
+      if (!urlAvailable) globalThis.URL = undefined;
+      for (const binding of bindings) {
+        assert.equal(shell.isValidHarmonyBindInput(binding.qrPayload), true);
+        assert.deepEqual(await ctrl.bindByCode({ bindCode: binding.backupCode, deviceName: 'fixture' }), { ok: true });
+        assert.equal(calls.at(-1).bindCode, binding.qrPayload);
+      }
+    } finally { globalThis.URL = original; }
+  }
+});
+
+test('鸿蒙自有域名绑定继续拒绝不完整或夹带身份与参数的码', async () => {
+  const shell = await import('../harmony/entry/src/main/resources/rawfile/shell.mjs');
+  const token = 'a'.repeat(64);
+  const invalid = [
+    token,
+    `autoloop://bind?token=${token}`,
+    `http://console.example.com/mobile/#bind=${token}`,
+    `https://user:pass@console.example.com/mobile/#bind=${token}`,
+    `https://console.example.com:65536/mobile/#bind=${token}`,
+    `https://console.example.com/other/#bind=${token}`,
+    `https://console.example.com/mobile/?extra=1#bind=${token}`,
+    `https://console.example.com/mobile/#bind=${token}&extra=1`,
+    `https://console.example.com/mobile/#bind=${token.slice(1)}`,
+    `https://console.example.com\\evil/mobile/#bind=${token}`,
+    `https://console.example.com\u0000/mobile/#bind=${token}`,
+  ];
+  for (const urlAvailable of [true, false]) {
+    const original = globalThis.URL;
+    try {
+      if (!urlAvailable) globalThis.URL = undefined;
+      const ctrl = shell.createHarmonyShellController({ bridge: { bindConsole() { assert.fail('invalid code reached native bridge'); } } });
+      for (const bindCode of invalid) {
+        assert.equal(shell.isValidHarmonyBindInput(bindCode), false);
+        await assert.rejects(ctrl.bindByCode({ bindCode }), /绑定码格式无效/);
+      }
+    } finally { globalThis.URL = original; }
+  }
 });
 
 test('鸿蒙绑定页切换连接方式，扫码结果与六位码分别交给原生桥', async () => {

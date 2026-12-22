@@ -7,7 +7,23 @@ const BARE_TOKEN_RE = /^[0-9a-f]{64}$/i;
 export function isValidHarmonyBindInput(raw) {
   if (typeof raw !== 'string') return false;
   const value = raw.trim();
-  if (!value.startsWith('autoloop://bind?') || /[\s#]/.test(value)) return false;
+  if (/[\s\\\x00-\x1f\x7f]/.test(value)) return false;
+  if (!value.startsWith('autoloop://bind?')) {
+    try {
+      if (typeof URL === 'function') {
+        const url = new URL(value);
+        const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+        return /^#bind=[0-9a-f]{64}$/i.test(url.hash)
+          && value === `${url.origin}/mobile/${url.hash}`
+          && (url.protocol === 'https:' || (local && url.protocol === 'http:'));
+      }
+      // ArkWeb may lack URL; accept only the server's canonical origin/mobile/#bind payload.
+      const custom = /^(https?):\/\/([a-z0-9._-]+|\[[0-9a-f:]+\])(?::([0-9]{1,5}))?\/mobile\/#bind=([0-9a-f]{64})$/i.exec(value);
+      return Boolean(custom && (!custom[3] || Number(custom[3]) <= 65535)
+        && (custom[1].toLowerCase() === 'https' || ['localhost', '127.0.0.1', '[::1]'].includes(custom[2].toLowerCase())));
+    } catch { return false; }
+  }
+  if (value.includes('#')) return false;
   try {
     const fields = new Map();
     for (const item of value.slice('autoloop://bind?'.length).split('&')) {
