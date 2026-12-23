@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // 顶栏当前控制台指示（设计稿 docs/2026-12-05-app-header-console-indicator.md，主人 2026-12-05 确认）：
 // 不进设置页也能看到当前连的是哪个控制台；点按进设置；未绑定不显示。
 import test from 'node:test';
@@ -34,7 +35,7 @@ test('浏览器：顶栏常显当前控制台（地址 host），点按进入设
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
   assert.equal(await page.evaluate(() => document.getElementById('console-indicator').hidden), true, '绑定前不显示');
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

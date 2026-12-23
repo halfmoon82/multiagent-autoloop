@@ -2,7 +2,7 @@
 // 页面模块由下方清单登记：首屏页立即加载，其余延迟到首屏渲染后；各页导出 mount(ctx)，ctx 含 client / state / hooks。
 // 跨页互调一律走 ctx.hooks，不直接 import 其他页面模块。
 import {
-  ShellState, createTokenStore, createMobileClient, createBiometricGate, parseBindTarget, normalizeBaseUrl, MobileShellError,
+  ShellState, createTokenStore, createMobileClient, createBiometricGate, parseAndroidBindTarget, androidBindingNeedsMigration, MobileShellError,
   createKeyedSecureStorage, createConsoleRegistry, createReconnectController, attachReconnectLifecycle,
   bootScreen, reconnectStatusText, createStartupTimeline,
   createPullRefreshGesture, createVersionWatcher, extractMobileAssetVersion, isBundledShell,
@@ -855,7 +855,7 @@ function boot() {
   };
   const picker = make('div', { id: 'console-picker', className: 'card', hidden: true });
   const pickerList = make('div', { id: 'console-picker-list' });
-  const pickerAdd = make('button', { id: 'console-add', type: 'button' }, '＋ 添加新控制台（填地址 / 扫码）');
+  const pickerAdd = make('button', { id: 'console-add', type: 'button' }, '＋ 添加新控制台');
   const pickerError = make('p', { id: 'console-picker-error', className: 'status error' });
   pickerError.setAttribute('role', 'alert');
   picker.append(make('h2', {}, '选择控制台'), make('p', { className: 'hint' }, '解锁一次，管理全部已绑定的控制台'), pickerList, pickerAdd, pickerError);
@@ -1076,31 +1076,37 @@ function boot() {
   const reconnect = () => { reconnector.start(); return reconnector.attempt(); };
   const cancelRetry = () => reconnector.stop();
 
+  for (const mode of ['wifi', 'remote']) {
+    $(`bind-tab-${mode}`)?.addEventListener('click', () => {
+      for (const choice of ['wifi', 'remote']) $(`bind-tab-${choice}`)?.setAttribute('aria-selected', String(choice === mode));
+      const wifiBox = $('wifi-pair-box');
+      const remoteBox = $('bind-remote');
+      if (wifiBox) wifiBox.hidden = mode !== 'wifi';
+      if (remoteBox) remoteBox.hidden = mode !== 'remote';
+    });
+  }
+
   // 手工粘贴与扫码共用同一条绑定路径：一次性载荷只在内存里流转，不写日志/存储。
   // 多控制台：添加 = 在该地址上绑定；绑定成功才写入清单（地址非法/不可达不写入，就地报错）。
-  async function bindHubConsole(payloadText, targetMeta = null) {
+  async function bindHubConsole(payloadText, targetMeta) {
     const wasUnlocked = state.canShowMain();
     await hub.registry.addConsole({
-      base: targetMeta?.kind === 'official-vpn' ? targetMeta.route : els.baseUrl.value,
-      ...(targetMeta?.kind === 'official-vpn' ? {
-        peerId: targetMeta.peerId,
-        hostPubKeyFp: targetMeta.fp,
-        vpnRoute: targetMeta.route,
-      } : {}),
-    }, async (origin, consoleTokens) => {
-      const vt = targetMeta?.kind === 'official-vpn' ? await ensureVpnTransport() : null;
-      if (targetMeta?.kind === 'official-vpn' && vt) {
-        const res = await vt.bindWithBackupOrQr({
-          payloadText,
-          name: els.bindName.value || 'Android 设备',
-          platform: 'Android',
-        });
-        await consoleTokens.set(res.deviceToken);
-        state.setToken(res.deviceToken);
-        return res;
-      }
-      return createMobileClient({ base: origin, state, tokenStore: consoleTokens })
-        .bind(payloadText, els.bindName.value || 'Android 设备', 'Android');
+      base: targetMeta.route,
+      peerId: targetMeta.peerId,
+      hostPubKeyFp: targetMeta.fp,
+      vpnRoute: targetMeta.route,
+    }, async (_origin, consoleTokens) => {
+      const vt = await ensureVpnTransport();
+      if (!vt) throw new MobileShellError('VPN_UNAVAILABLE', '官方通道模块未就绪，请重试');
+      const res = await vt.bindWithBackupOrQr({
+        payloadText,
+        name: els.bindName.value || 'Android 设备',
+        platform: 'Android',
+      });
+      if (typeof res?.deviceToken !== 'string' || !res.deviceToken) throw new MobileShellError('BIND_FAILED', '绑定失败：未取得设备凭证');
+      await consoleTokens.set(res.deviceToken);
+      state.setToken(res.deviceToken);
+      return res;
     });
     notifyConsoles();
     if (wasUnlocked) {
@@ -1124,17 +1130,14 @@ function boot() {
     bindMessage = '';
     render();
     try {
-      const target = parseBindTarget(payloadText);
+      const target = parseAndroidBindTarget(payloadText);
       if (target.base) {
         els.baseUrl.value = target.base;
         // 单控制台壳可能有旧注入值；新码携带的目标同样优先于它。
         if (!hub.enabled) window.AutoloopConsoleBase = target.base;
-      } else {
-        if (!els.baseUrl.value.trim()) throw new MobileShellError('LEGACY_BIND_BASE', '旧版绑定码不含控制台地址，请重新生成二维码，或填写控制台地址后重试');
-        normalizeBaseUrl(els.baseUrl.value);
       }
       if (hub.enabled) bindMessage = await bindHubConsole(payloadText, target);
-      else if (target.kind === 'official-vpn') {
+      else {
         const vt = await ensureVpnTransport();
         if (!vt) throw new MobileShellError('VPN_UNAVAILABLE', '官方通道模块未就绪，请重试');
         const res = await vt.bindWithBackupOrQr({
@@ -1142,16 +1145,12 @@ function boot() {
           name: els.bindName.value || 'Android 设备',
           platform: 'Android',
         });
+        if (typeof res?.deviceToken !== 'string' || !res.deviceToken) throw new MobileShellError('BIND_FAILED', '绑定失败：未取得设备凭证');
         await tokenStore.set(res.deviceToken);
         state.setToken(res.deviceToken);
         singleVpnPeerMeta = res;
         activeRouteMode = 'relay';
         client = null;
-        bindMessage = '绑定成功，请通过系统验证解锁';
-      } else {
-        singleVpnPeerMeta = null;
-        activeRouteMode = 'custom-domain';
-        await getClient().bind(payloadText, els.bindName.value || 'Android 设备', 'Android');
         bindMessage = '绑定成功，请通过系统验证解锁';
       }
       els.bindPayload.value = ''; // 一次性二维码内容不留在输入框里
@@ -1163,7 +1162,6 @@ function boot() {
     } catch (error) {
       bindMessage = error?.message || '绑定失败，请检查二维码是否有效或已过期';
       render();
-      if (error?.code === 'LEGACY_BIND_BASE') els.baseUrl.focus();
       return false;
     } finally {
       bindPending = false;
@@ -1211,22 +1209,33 @@ function boot() {
 
   els.wifiPairSubmit?.addEventListener('click', async () => {
     const vt = await ensureVpnTransport();
-    if (bindPending || scanSession || !vt) return;
-    const pin = els.wifiPairCode?.value?.trim() || '';
+    if (bindPending || scanSession) return;
+    if (!vt) { bindMessage = '连接通道未就绪，请重试'; render(); return; }
+    const pin = (els.wifiPairCode?.value || '').replace(/[\s-]+/g, '');
     bindPending = true;
+    if (els.wifiPairSubmit) els.wifiPairSubmit.disabled = true;
+    els.bindSubmit.disabled = true;
+    els.scanBind.disabled = true;
+    els.albumBind.disabled = true;
     bindMessage = '';
     render();
     try {
+      if (!/^\d{6}$/.test(pin)) throw new MobileShellError('INVALID_PAIR', '请输入 6 位对位码');
+      const targetWifi = discoveredWifiConsole || await vt.discoverWifi();
+      discoveredWifiConsole = null;
+      if (!targetWifi?.found) throw new MobileShellError('WIFI_NOT_FOUND', '未发现同一 Wi-Fi 的控制台，请确认对位码已生成');
       const res = await vt.pairWithSixDigitCode({
         pairCode: pin,
         name: els.bindName.value || 'Android 设备',
         platform: 'Android',
-        host: discoveredWifiConsole?.host,
-        tcpPort: discoveredWifiConsole?.tcpPort,
-        udpPort: discoveredWifiConsole?.udpPort,
+        host: targetWifi?.host,
+        tcpPort: targetWifi?.tcpPort,
+        udpPort: targetWifi?.udpPort,
       });
+      if (typeof res?.deviceToken !== 'string' || !res.deviceToken || !res.peerId) throw new MobileShellError('BIND_FAILED', '绑定失败：未取得设备凭证');
       const targetOrigin = res.lanOrigin || res.vpnRoute || window.location.origin;
       if (hub.enabled) {
+        const wasUnlocked = state.canShowMain();
         await hub.registry.addConsole({
           base: targetOrigin,
           name: res.consoleName || undefined,
@@ -1240,6 +1249,14 @@ function boot() {
           return res;
         });
         notifyConsoles();
+        if (wasUnlocked) {
+          activeRouteMode = res.lanOrigin ? 'p2p' : 'relay';
+          client = null;
+          if (els.wifiPairCode) els.wifiPairCode.value = '';
+          bindMessage = '同 Wi-Fi 6 位码配对成功，正在切换到新控制台…';
+          rebuildShell(true);
+          return;
+        }
         tokenStore = hub.registry.tokenStoreFor(hub.registry.current());
         if (!hub.booted) hub.booted = hub.registry.current();
         hub.adding = false;
@@ -1254,14 +1271,21 @@ function boot() {
       activeRouteMode = res.lanOrigin ? 'p2p' : 'relay';
       client = null;
       if (els.wifiPairCode) els.wifiPairCode.value = '';
+      hub.storageFailed = false;
+      state.lockError = null;
       bindMessage = '同 Wi-Fi 6 位码配对成功，请通过系统验证解锁';
       render();
       await tryAutomaticUnlock();
     } catch (error) {
-      bindMessage = error?.message || '6 位对位码验证失败，请核对电脑屏幕上的数字';
+      const raw = String(error?.message || '').replace(/autoloop:\/\/bind\S*|[0-9a-f]{64}/gi, '').trim();
+      bindMessage = raw || '6 位对位码验证失败，请核对电脑屏幕上的数字';
       render();
     } finally {
       bindPending = false;
+      if (els.wifiPairSubmit) els.wifiPairSubmit.disabled = false;
+      els.bindSubmit.disabled = false;
+      if (!scanSession) els.scanBind.disabled = false;
+      if (!scanSession) els.albumBind.disabled = false;
     }
   });
 
@@ -1681,6 +1705,15 @@ function boot() {
   // 进入某台控制台：凭证不在位（被解除授权或读失败）回添加页并预填地址；不是本页当前构建的控制台则整页重建。
   async function enterConsole(origin, { requireBound = false } = {}) {
     if (!origin) { hub.adding = true; render(); return; }
+    const entry = hub.registry.list().find(item => item.origin === origin || item.consoleId === origin);
+    if (androidBindingNeedsMigration(entry)) {
+      const error = new MobileShellError('BIND_REQUIRES_REISSUE', '旧版自有域名连接已停用，请重新绑定控制台');
+      if (requireBound) throw error;
+      hub.adding = true;
+      bindMessage = error.message;
+      render();
+      return;
+    }
     let token = null;
     try { token = await hub.registry.tokenStoreFor(origin).get(); }
     catch (error) { if (requireBound) throw error; hub.storageFailed = true; }
@@ -1733,6 +1766,7 @@ function boot() {
   }
   function startAddConsole() {
     if (!hub.enabled) return;
+    discoveredWifiConsole = null;
     els.baseUrl.value = '';
     bindMessage = '';
     hub.adding = true;
@@ -1846,7 +1880,10 @@ function boot() {
       // 切换控制台的整页重建：原生进程内会话已解锁时免重复生物识别，直接进入目标控制台。
       if (!hub.storageFailed && hub.registry.list().length && await keyed.sessionUnlocked()) {
         state.unlockSuccess();
-        if (enterRequested) { await enterConsole(hub.registry.current()); return; }
+        if (enterRequested) {
+          try { await enterConsole(hub.registry.current()); return; }
+          catch (error) { hub.adding = true; bindMessage = error?.message || '连接失败，请重试'; }
+        }
       }
       render();
       await tryAutomaticUnlock();

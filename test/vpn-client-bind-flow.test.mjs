@@ -677,6 +677,7 @@ test('浏览器端到端（Chromium）：Surface 3 管理后台官方通道开�
   await mobilePage.goto(`${consoleUrl}/mobile/`);
   await mobilePage.locator('#bind-card').waitFor({ state: 'visible' });
   assert.equal(await mobilePage.locator('[data-wifi-6digit-client]').isVisible(), true);
+  await mobilePage.locator('#bind-tab-remote').click();
   assert.equal(await mobilePage.locator('#paste-bind-submit').isVisible(), true);
   assert.equal(await mobilePage.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, '402x874 绑定页无横向溢出');
 

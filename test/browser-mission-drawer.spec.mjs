@@ -2,6 +2,7 @@
 // 临时目录 + 假 Hub + 真实 console server（PUT /api/scheduling-sessions/:id/mission 走真实 updateMission），不调真实模型。
 // 原子纪律：DOM 定位/点击/读取一律在单个 page.evaluate 内完成，不用两步式 locator 读写，不拼 innerHTML。
 import assert from 'node:assert/strict';
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -302,11 +303,11 @@ try {
     });
     await page.goto(`${url}/mobile/`);
     await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-    await page.evaluate(({ base, payload }) => {
-      document.getElementById('base-url').value = base;
+    const officialPayload = await officialMobilePayload(page, deviceAuth.createBinding().qrPayload);
+    await page.evaluate(({ payload }) => {
       document.getElementById('bind-payload').value = payload;
       document.getElementById('bind-submit').click();
-    }, { base: url, payload: deviceAuth.createBinding().qrPayload });
+    }, { payload: officialPayload });
     await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
     await page.evaluate(() => document.getElementById('unlock').click());
     await page.waitForFunction(() => document.getElementById('app-main')?.offsetParent !== null);

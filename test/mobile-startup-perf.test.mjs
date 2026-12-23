@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // app-startup-perf：静态资源 hash 长缓存 + 非首屏页面懒加载。
 // 入口文档保持 no-store；hash 资源仅在 URL 版本与当前内容一致时才 immutable；路径校验不放松。
 import test from 'node:test';
@@ -123,7 +124,7 @@ async function openApp(t, { block } = {}) {
   return { page, qr, errors, requested };
 }
 async function unlock(page, qr) {
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

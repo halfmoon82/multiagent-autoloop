@@ -234,6 +234,23 @@ export function createMobileVpnTransport({
   };
   const routeStateByConsole = new Map();
 
+  function bindError(status, code, message) {
+    const httpStatus = Number.isInteger(status)
+      ? status
+      : (Number(/绑定失败（(\d{3})）/.exec(String(message || ''))?.[1]) || undefined);
+    const mapping = httpStatus === 410 || ['BINDING_EXPIRED', 'BINDING_DESTROYED'].includes(code)
+      ? ['BIND_EXPIRED', '绑定码已过期，请重新生成']
+      : httpStatus === 409 || code === 'BINDING_ALREADY_USED'
+        ? ['BIND_USED', '绑定码已使用，请重新生成']
+        : httpStatus === 400 || code === 'BINDING_INVALID'
+          ? ['BIND_INVALID', '绑定码无效，请重新生成']
+          : ['BIND_FAILED', '无法连接控制台，请检查连接后重试'];
+    const error = new Error(mapping[1]);
+    error.code = mapping[0];
+    if (Number.isInteger(httpStatus)) error.status = httpStatus;
+    return error;
+  }
+
   function recordRoute(consoleKey, state) {
     const label = formatRouteStateLabel(state);
     routeStateByConsole.set(consoleKey, { state, label });
@@ -269,33 +286,40 @@ export function createMobileVpnTransport({
       if (parsed.kind !== 'official-vpn') return null;
       const b = resolveBridge();
       if (b && typeof b.bindOfficialCode === 'function') {
-        const bound = await b.bindOfficialCode({ bindCode: String(payloadText).trim(), name, platform });
+        let bound;
+        try {
+          bound = await b.bindOfficialCode({ bindCode: String(payloadText).trim(), name, platform });
+        } catch (error) {
+          throw bindError(error?.status, error?.code, error?.message);
+        }
         recordRoute(parsed.consoleId, 'relay');
         return { ...bound, consoleId: parsed.consoleId };
       }
       const installId = resolveInstallId();
-      const res = await fetchImpl(`${parsed.route.replace(/\/$/, '')}/v1/relay/${encodeURIComponent(parsed.peerId)}/api/mobile/bind`, {
-        method: 'POST',
-        headers: {
-          accept: 'application/json',
-          'content-type': 'application/json',
-          'x-console-request': '1',
-          'x-device-install-id': installId,
-          'x-vpn-peer-fp': parsed.fp,
-        },
-        body: JSON.stringify({
-          backupCode: String(payloadText).trim(),
-          name,
-          platform,
-          deviceInstallId: installId,
-        }),
-      });
+      let res;
+      try {
+        res = await fetchImpl(`${parsed.route.replace(/\/$/, '')}/v1/relay/${encodeURIComponent(parsed.peerId)}/api/mobile/bind`, {
+          method: 'POST',
+          headers: {
+            accept: 'application/json',
+            'content-type': 'application/json',
+            'x-console-request': '1',
+            'x-device-install-id': installId,
+            'x-vpn-peer-fp': parsed.fp,
+          },
+          body: JSON.stringify({
+            backupCode: String(payloadText).trim(),
+            name,
+            platform,
+            deviceInstallId: installId,
+          }),
+        });
+      } catch {
+        throw bindError();
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const err = new Error(data.error || `绑定失败（${res.status}）`);
-        err.status = res.status;
-        err.code = data.code || 'BIND_FAILED';
-        throw err;
+        throw bindError(res.status, data.code);
       }
       recordRoute(parsed.consoleId, 'relay');
       return {

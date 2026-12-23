@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // #1010：设计会话放行后同位「派发调度会话」网页（1440x900）与手机 App（/mobile/ 402x874）五态交互回归：
 // 覆盖两按钮同位不并存、放行前后切换、灰（未确认+原因）/绿（已确认）/派发中（防重）/失败（红提示+恢复绿）/已派发（置灰+打开调度会话跳转）。
 import assert from 'node:assert/strict';
@@ -387,7 +388,7 @@ try {
   });
 
   await mobilePage.goto(`${baseUrl}/mobile/`, { waitUntil: 'domcontentloaded' });
-  await mobilePage.locator('#bind-payload').fill(qr.qrPayload);
+  await mobilePage.locator('#bind-payload').fill(await officialMobilePayload(mobilePage, qr.qrPayload));
   await mobilePage.locator('#bind-submit').click();
   await mobilePage.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await mobilePage.locator('#unlock').click();

@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // session-inputs 节点边界测试：输入框自动长高、控制台转写降级链、悬浮底部输入栏结构。
 // 纯逻辑部分在 Node 内验证；浏览器回归用假 Hub + 临时 profile，不调用真实模型。
 import test from 'node:test';
@@ -268,7 +269,7 @@ async function openSessionsNewForm(t, { initScript } = {}) {
   if (initScript) await page.addInitScript(initScript);
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // session-actions 节点浏览器回归（假 Hub + 路由拦截）：
 // 左滑→二次确认→行消失；滑动不触发进入；关闭失败保留原状；设计会话双按钮显隐；授权流程走通
 // （未勾选不可提交、planDigest 原样回传、提交失败不清空勾选）。无 Chromium 时显式跳过。
@@ -63,7 +64,7 @@ async function open(t, { sessions, routes, cards = [], holdReloads = false }) {
   });
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

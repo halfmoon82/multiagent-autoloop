@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadDesignManifest } from '../src/design-baseline.mjs';
+import { consoleTokenKey } from '../mobile/app/www/shell.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WWW_DIR = path.join(REPO_ROOT, 'mobile', 'app', 'www');
@@ -1314,10 +1315,10 @@ test('边界加固：冷启动首连失败不被偏好 checkbox 默认 value="on
     env.document.getElementById('notify-root').appendChild(prefCheckbox);
 
     const store = new Map([
-      ['consoles', JSON.stringify([{ origin, name: '主控' }, { origin: backup, name: '备用' }])],
+      ['consoles', JSON.stringify([{ origin, name: '主控', peerId: 'cold-peer', lanOrigin: origin }, { origin: backup, name: '备用', peerId: 'backup-peer', lanOrigin: backup }])],
       ['current-console', origin],
-      [`${new URL(origin).host}:device-token`, 'tok-cold'],
-      [`${new URL(backup).host}:device-token`, 'tok-backup'],
+      [consoleTokenKey(origin, 'cold-peer'), 'tok-cold'],
+      [consoleTokenKey(backup, 'backup-peer'), 'tok-backup'],
     ]);
     env.window.AutoloopConsoleStorage = {
       async nativeGet({ key }) { return { value: store.get(key) ?? null }; },

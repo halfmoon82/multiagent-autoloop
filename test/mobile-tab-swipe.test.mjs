@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // tab-swipe 节点边界测试：手势判定（纯逻辑）、DOM 接线（假元素）、真实浏览器合成事件回归。
 // 阈值内回弹、越阈切页、首/末页阻尼、可横向滚动容器内不拦截、点击仍可用、不支持 PointerEvent 退化。
 import test from 'node:test';
@@ -250,7 +251,7 @@ test('浏览器：双向滑动切页、aria 语义不变、横向滚动容器内
   });
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();
