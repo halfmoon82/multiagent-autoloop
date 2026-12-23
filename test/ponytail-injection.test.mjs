@@ -118,6 +118,9 @@ test('normal 会话首轮注入 DEV_PROMPT（用户输入逐字、分支纪律�
   const ponyIdx = extras.findIndex(t => t.includes(PONYTAIL_DEV_PROMPT));
   const johariIdx = extras.findIndex(t => t.includes('aligning-with-johari-windows'));
   assert.ok(ponyIdx > 0, 'normal 会话必须注入 PONYTAIL_DEV_PROMPT');
+  assert.match(extras[ponyIdx], /自行拆批/);
+  assert.match(extras[ponyIdx], /无法完成.*如实/);
+  assert.doesNotMatch(extras[ponyIdx], /报 failed|由调度侧升档/);
   assert.ok(johariIdx > ponyIdx, '乔哈里块应保持在启动上下文末尾');
   assert.ok(!extras.join('\n').includes(PONYTAIL_REVIEW_PROMPT), 'normal 不得注入 REVIEW_PROMPT');
   assert.ok(!extras.join('\n').includes(PONYTAIL_DESIGN_PROMPT), 'normal 不得注入 DESIGN_PROMPT');
@@ -166,6 +169,7 @@ test('DAG 控制器 prompt()：dev 注 DEV_PROMPT、review 注 REVIEW_PROMPT，�
   await s.ctl.tick();
   const devPrompt = s.hub.last('n1', 'dev').prompt;
   assert.ok(devPrompt.includes(PONYTAIL_DEV_PROMPT), 'DAG dev 必须注入 PONYTAIL_DEV_PROMPT');
+  assert.match(devPrompt, /DAG worker.*failed.*调度侧/);
   assert.ok(!devPrompt.includes(PONYTAIL_REVIEW_PROMPT), 'DAG dev 不得注入 REVIEW_PROMPT');
   const devPonyIdx = devPrompt.indexOf(PONYTAIL_DEV_PROMPT);
   const devReceiptIdx = devPrompt.indexOf('回执（写在最后一条消息的 agent-autoloop 代码块）');
@@ -178,6 +182,7 @@ test('DAG 控制器 prompt()：dev 注 DEV_PROMPT、review 注 REVIEW_PROMPT，�
   const reviewPrompt = s.hub.last('n1', 'review').prompt;
   assert.ok(reviewPrompt.includes(PONYTAIL_REVIEW_PROMPT), 'DAG review 必须注入 PONYTAIL_REVIEW_PROMPT');
   assert.ok(!reviewPrompt.includes(PONYTAIL_DEV_PROMPT), 'DAG review 不得注入 DEV_PROMPT');
+  assert.doesNotMatch(reviewPrompt, /DAG worker 容量边界/, 'DAG review 不得注入 dev 专属容量提示');
   const revPonyIdx = reviewPrompt.indexOf(PONYTAIL_REVIEW_PROMPT);
   const revReceiptIdx = reviewPrompt.indexOf('回执（写在最后一条消息的 agent-autoloop 代码块）');
   assert.ok(revReceiptIdx > revPonyIdx, 'REVIEW_PROMPT 应位于回执模板之前');
