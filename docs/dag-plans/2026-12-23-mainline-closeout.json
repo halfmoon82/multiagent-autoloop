@@ -48,7 +48,12 @@
           "test/mobile-app-project-create.test.mjs",
           "test/project-create.browser.test.mjs",
           "test/project-create.test.mjs"
-        ]
+        ],
+        "design": {
+          "surfaceIds": [
+            "web-project-create"
+          ]
+        }
       },
       "issue": 1350,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1350"
@@ -73,7 +78,12 @@
           "src/server.mjs",
           "src/usage-settlement.mjs",
           "test/usage-settlement-accuracy.test.mjs"
-        ]
+        ],
+        "design": {
+          "surfaceIds": [
+            "web-time-display"
+          ]
+        }
       },
       "issue": 1351,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1351"
@@ -150,7 +160,12 @@
           "harmony/entry/src/main/resources/rawfile/shell.html",
           "harmony/entry/src/main/resources/rawfile/shell.mjs",
           "test/harmony-shell-contract.test.mjs"
-        ]
+        ],
+        "design": {
+          "surfaceIds": [
+            "harmony-device-bind"
+          ]
+        }
       },
       "issue": 1355,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1355"
@@ -175,7 +190,12 @@
           "desktop/test/desktop-tabs-binding.test.mjs",
           "src/server.mjs",
           "test/official-relay-fixed.test.mjs"
-        ]
+        ],
+        "design": {
+          "surfaceIds": [
+            "mac-device-bind"
+          ]
+        }
       },
       "issue": 1356,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1356"
@@ -201,7 +221,12 @@
           "test/mobile-android-bind.test.mjs",
           "test/mobile-console-hub.test.mjs",
           "test/browser.spec.mjs"
-        ]
+        ],
+        "design": {
+          "surfaceIds": [
+            "android-device-bind"
+          ]
+        }
       },
       "issue": 1357,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1357"
@@ -227,7 +252,12 @@
           "src/push-dispatch.mjs",
           "test/mobile-peer-registry.test.mjs",
           "test/mobile-notify-prefs.test.mjs"
-        ]
+        ],
+        "design": {
+          "surfaceIds": [
+            "peer-isolation-layout"
+          ]
+        }
       },
       "issue": 1358,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1358"
@@ -255,7 +285,12 @@
           "test/mobile-qr-scan.browser.test.mjs",
           "test/harmony-shell-contract.test.mjs",
           "desktop/test/desktop-tabs-binding.test.mjs"
-        ]
+        ],
+        "design": {
+          "surfaceIds": [
+            "web-device-credentials"
+          ]
+        }
       },
       "issue": 1359,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1359"
@@ -290,5 +325,9 @@
     }
   ],
   "epic_issue": 1348,
-  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1348"
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1348",
+  "design": {
+    "manifestPath": "docs/design/2026-12-23-mainline-closeout/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-23-mainline-closeout/design-approval.json"
+  }
 }
