@@ -648,6 +648,7 @@ export interface HarmonyTunnelClientOptions {
   socketApi?: NetworkKitSocketApi;
   cryptoApi?: CryptoFrameworkLike;
   directTimeoutMs?: number;
+  remoteTimeoutMs?: number;
   discoverWifiImpl?: (opts?: WifiDiscoverOptions) => Promise<WifiDiscoveredConsole>;
   pairExchangeImpl?: (req: PairExchangeRequest) => Promise<PairExchangeResult>;
   onRouteChange?: (event: RouteChangeEvent) => void;
@@ -1182,6 +1183,7 @@ function invokeWithAbortAndTimeout(
 
 export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions): HarmonyTunnelClient {
   const directTimeoutMs = Number(options?.directTimeoutMs ?? 1500);
+  const remoteTimeoutMs = Number(options?.remoteTimeoutMs ?? 12000);
   const fetchFn: HarmonyFetchFn = options?.fetchImpl
     ?? createNetworkKitFetchAdapter(options?.httpApi, directTimeoutMs);
 
@@ -1576,8 +1578,9 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
             headers: relayHeaders,
             body: init?.body,
             abortToken: streamAbort,
+            timeoutMs: remoteTimeoutMs,
           };
-          const res = await invokeWithAbortAndTimeout(fetchFn, relayUrl, relayInit, streamAbort, 0);
+          const res = await invokeWithAbortAndTimeout(fetchFn, relayUrl, relayInit, streamAbort, remoteTimeoutMs + 5000);
           setRouteState(consoleId, res.status === 502 ? 'offline' : 'relay');
           return res;
         } catch {
@@ -1593,13 +1596,14 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
             headers: headers,
             body: init?.body,
             abortToken: streamAbort,
+            timeoutMs: remoteTimeoutMs,
           };
           const res = await invokeWithAbortAndTimeout(
             fetchFn,
             joinOriginAndPath(peer.origin, safePath),
             customInit,
             streamAbort,
-            0,
+            remoteTimeoutMs + 5000,
           );
           setRouteState(consoleId, res.status === 502 ? 'offline' : 'custom-domain');
           return res;

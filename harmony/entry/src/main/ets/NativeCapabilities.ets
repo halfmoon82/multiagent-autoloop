@@ -572,7 +572,7 @@ function resolveUniformDataType(fileName: string): string {
       // 回落通用文件类型
     }
   }
-  return uniformTypeDescriptor.UniformDataType?.GENERAL_FILE ?? 'general.file';
+  return uniformTypeDescriptor.UniformDataType?.FILE ?? 'general.file';
 }
 
 export async function shareArtifactBytes(
@@ -1333,10 +1333,12 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       } catch {
         rawText = '{}';
       }
+      let harmonyConfigured: boolean | undefined = undefined;
       try {
         const body: PushTokenUpstreamBody = JSON.parse(rawText || '{}') as PushTokenUpstreamBody;
         const normalized = normalizeClassification(body.harmonySelfClassification);
         if (normalized) harmonySelfClassification = normalized;
+        if (typeof body.harmonyPushConfigured === 'boolean') harmonyConfigured = body.harmonyPushConfigured;
       } catch {
         // ignore malformed upstream body
       }
@@ -1345,6 +1347,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
         platform: HARMONY_PUSH_PLATFORM,
         harmonySelfClassification: harmonySelfClassification,
       };
+      if (harmonyConfigured !== undefined) out.harmonyPushConfigured = harmonyConfigured;
       return out;
     }
     throw new Error('PUSH_TRANSPORT_UNAVAILABLE: 未绑定控制台通道，无法上报 PushKit 令牌');

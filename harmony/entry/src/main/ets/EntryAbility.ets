@@ -186,6 +186,14 @@ export interface ShellTabSummary {
   routeState: PeerRouteState;
 }
 
+export interface PushSyncSummary {
+  consoleId: string;
+  ok: boolean;
+  harmonyPushConfigured: boolean | null;
+  reason: string;
+  updatedAt: number;
+}
+
 export interface ShellStateSnapshot {
   foldMode: FoldMode;
   unlocked: boolean;
@@ -194,6 +202,7 @@ export interface ShellStateSnapshot {
   shellOverlayExpanded: boolean;
   shellHeight: number | string;
   tabs: ShellTabSummary[];
+  pushSync?: PushSyncSummary[];
 }
 
 export interface ShellBindInput {
@@ -559,12 +568,16 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
   // 解锁或切换/激活标签时为已绑定控制台补注册 PushKit 令牌：按控制台节流、并发去重、失败静默，绝不阻塞主流程。
   const pushTokenThrottleMs = options?.pushTokenThrottleMs ?? PUSH_TOKEN_SYNC_THROTTLE_MS;
   const lastPushSyncAt = new Map<string, number>();
+  const pushSyncResults = new Map<string, PushSyncSummary>();
+  const recordPushSync = (consoleId: string, ok: boolean, configured: boolean | null, reason: string): void => {
+    pushSyncResults.set(consoleId, { consoleId: consoleId, ok: ok, harmonyPushConfigured: configured, reason: reason, updatedAt: Date.now() });
+  };
   const pushSyncInFlight = new Set<string>();
   const ensurePushTokenRegistered = async (consoleId: string, force: boolean): Promise<void> => {
     const cid = String(consoleId ?? '').trim();
-    if (!cid || !nativeBridge.canAccess() || !nativeBridge.getCachedDeviceToken(cid)) return;
+    if (!cid || !nativeBridge.canAccess() || !nativeBridge.getCachedDeviceToken(cid)) { recordPushSync(cid, false, null, 'missing-credential'); return; }
     const peer = tunnelClient.getPeer(cid);
-    if (!peer || peer.revoked || !peer.deviceToken) return;
+    if (!peer || peer.revoked || !peer.deviceToken) { recordPushSync(cid, false, null, 'peer-unavailable'); return; }
     const now = Date.now();
     const lastAt = lastPushSyncAt.get(cid) ?? 0;
     if (!force && pushTokenThrottleMs > 0 && now - lastAt < pushTokenThrottleMs) return;
@@ -572,8 +585,10 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     lastPushSyncAt.set(cid, now);
     pushSyncInFlight.add(cid);
     try {
-      await nativeBridge.registerPushToken(mainFrame, cid);
+      const report = await nativeBridge.registerPushToken(mainFrame, cid);
+      recordPushSync(cid, report.ok, report.harmonyPushConfigured ?? null, report.ok ? 'ok' : 'upstream-rejected');
     } catch {
+      recordPushSync(cid, false, null, 'transport-error');
       // 未签发 PushKit 令牌或控制台暂不可达时静默，下个节流窗口再补注册
     } finally {
       pushSyncInFlight.delete(cid);
@@ -688,6 +703,8 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
         };
         return row;
       });
+      const pushSyncList: PushSyncSummary[] = [];
+      pushSyncResults.forEach(item => pushSyncList.push(item));
       const snap: ShellStateSnapshot = {
         foldMode: tabPool.getFoldMode(),
         unlocked: nativeBridge.canAccess(),
@@ -696,6 +713,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
         shellOverlayExpanded: shellOverlayExpanded,
         shellHeight: getShellBarHeightVp(),
         tabs: summaries,
+        pushSync: pushSyncList,
       };
       return snap;
     },
