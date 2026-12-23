@@ -36,7 +36,7 @@ async function launch() {
   return null;
 }
 
-async function openBindPage(t, initScript, { keyed = false, publicHost = null } = {}) {
+async function openBindPage(t, initScript, { keyed = false, publicHost = null, persistKeys = null } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'mobile-qr-scan-ui-'));
   const hub = await fakeHub((req, res) => json(res, { runs: [], cards: [], lines: [], spending: {} }));
   const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
@@ -49,7 +49,22 @@ async function openBindPage(t, initScript, { keyed = false, publicHost = null } 
   const pageErrors = [];
   page.on('pageerror', error => pageErrors.push(error.message));
   await page.addInitScript(initScript);
-  if (keyed) await page.addInitScript(() => {
+  if (keyed && persistKeys) {
+    await page.exposeFunction('__persistStorage', (op, key, value) => {
+      if (op === 'get') return persistKeys[key] ?? null;
+      if (op === 'set') { persistKeys[key] = value; return null; }
+      if (op === 'remove') { delete persistKeys[key]; return null; }
+      return null;
+    });
+    await page.addInitScript(() => {
+      window.AutoloopBiometric = { async verify() { return true; } };
+      window.AutoloopConsoleStorage = {
+        async nativeGet({ key }) { return { value: await window.__persistStorage('get', key) }; },
+        async nativeSet({ key, value }) { await window.__persistStorage('set', key, value); return {}; },
+        async nativeRemove({ key }) { await window.__persistStorage('remove', key); return {}; },
+      };
+    });
+  } else if (keyed) await page.addInitScript(() => {
     window.__keys = {};
     window.AutoloopConsoleStorage = {
       async nativeGet({ key }) { return { value: window.__keys[key] ?? null }; },
@@ -410,4 +425,73 @@ test('管理页展示长中转地址码：独立解码一致、静区保留、�
     assert.ok(layout.quiet >= layout.cell * 4 - 0.1);
     await page.screenshot({ path: path.join(tmpdir(), `address-fix-qr-${width}.png`), fullPage: true });
   }
+});
+
+test('同中转双控制台：扫码与绑定码分别绑定不同 peerId，凭证按 peer 隔离且互不覆盖', async t => {
+  const persistKeys = {};
+  const ctx = await openBindPage(t, nativeInit, { keyed: true, persistKeys }); if (!ctx) return;
+  const { page, held, deviceAuth, url, pageErrors } = ctx;
+  const target = 'https://relay.example';
+  const qrAlpha = deviceAuth.createBinding('admin', { vpn: { route: target, peerId: 'peer_alpha', fp: 'fp-alpha' } });
+  const qrBeta = deviceAuth.createBinding('admin', { vpn: { route: target, peerId: 'peer_beta', fp: 'fp-beta' } });
+
+  await page.route('**/v1/relay/*/api/mobile/**', async route => {
+    const reqUrl = route.request().url();
+    if (reqUrl.endsWith('/api/mobile/bind')) { held.push(route); return; }
+    const headers = { 'access-control-allow-origin': '*' };
+    if (reqUrl.endsWith('/api/mobile/session')) {
+      const peer = reqUrl.includes('/peer_beta/') ? 'peer_beta' : 'peer_alpha';
+      await route.fulfill({ status: 200, contentType: 'application/json', headers, body: JSON.stringify({ device: { id: `dev_${peer}`, name: 'Android 设备' }, consoleName: peer, secure: true }) });
+      return;
+    }
+    await route.fulfill({ status: 200, contentType: 'application/json', headers, body: JSON.stringify({ seq: 1, runs: [], cards: [], lines: [], totals: {}, spending: {} }) });
+  });
+
+  // 第一台：相机扫码绑定 peer_alpha
+  await page.locator('#scan-bind').click();
+  await page.waitForFunction(() => window.__native.replies.length === 1);
+  await page.evaluate(text => window.__native.replies.shift()({ text }), qrAlpha.qrPayload);
+  await page.waitForFunction(() => document.getElementById('bind-submit').disabled);
+  await page.waitForTimeout(100);
+  assert.equal(held.length, 1);
+  const routeAlpha = held.shift();
+  assert.equal(routeAlpha.request().url(), relayBindUrl(target, 'peer_alpha'));
+  const resAlpha = await fetch(`${url}/api/mobile/bind`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: JSON.stringify(routeAlpha.request().postDataJSON()) });
+  const dataAlpha = await resAlpha.json();
+  assert.equal(resAlpha.status, 201);
+  await routeAlpha.fulfill({ status: 201, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify({ ...dataAlpha, peerId: 'peer_alpha', vpnRoute: target, consoleName: '控制台甲' }) });
+  await page.waitForFunction(() => document.getElementById('bind-status').textContent.includes('绑定成功'));
+
+  // 解锁进入主界面 -> 设置页点击「＋ 添加控制台」 -> 粘贴绑定码绑定同中转的 peer_beta（模拟原生持久存储跨 rebuildShell 重载）
+  await page.locator('#unlock').click();
+  await page.locator('#app-main').waitFor({ state: 'visible' });
+  await page.locator('#open-settings').click();
+  await page.locator('[data-action="add-console"]').click();
+  await page.locator('#bind-card').waitFor({ state: 'visible' });
+  await page.locator('#bind-tab-remote').click();
+  await page.locator('#bind-payload').fill(qrBeta.qrPayload);
+  await page.locator('#bind-submit').click();
+  await page.waitForTimeout(100);
+  assert.equal(held.length, 1);
+  const routeBeta = held.shift();
+  assert.equal(routeBeta.request().url(), relayBindUrl(target, 'peer_beta'));
+  const resBeta = await fetch(`${url}/api/mobile/bind`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1' }, body: JSON.stringify(routeBeta.request().postDataJSON()) });
+  const dataBeta = await resBeta.json();
+  assert.equal(resBeta.status, 201);
+  await routeBeta.fulfill({ status: 201, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify({ ...dataBeta, peerId: 'peer_beta', vpnRoute: target, consoleName: '控制台乙' }) });
+  await page.locator('#unlock').waitFor({ state: 'visible' });
+  await page.locator('#unlock').click();
+  await page.locator('#console-picker').waitFor({ state: 'visible' });
+  await page.waitForFunction(() => document.querySelectorAll('#console-picker-list .console-row').length === 2 || document.getElementById('console-picker-list')?.children.length === 2);
+
+  const consoles = JSON.parse(persistKeys.consoles);
+  assert.equal(consoles.length, 2, '同中转双控制台必须各自保留独立条目');
+  assert.deepEqual(consoles.map(c => c.origin), [target, target]);
+  assert.deepEqual(consoles.map(c => c.peerId).sort(), ['peer_alpha', 'peer_beta']);
+  assert.deepEqual(consoles.map(c => c.consoleId).sort(), [consoleIdForPeer('peer_alpha'), consoleIdForPeer('peer_beta')].sort());
+  assert.equal(persistKeys[consoleTokenKey(target, 'peer_alpha')], dataAlpha.deviceToken, '新绑定不得覆盖第一台凭证');
+  assert.equal(persistKeys[consoleTokenKey(target, 'peer_beta')], dataBeta.deviceToken, '第二台凭证按独立 peer 键存储');
+  assert.notEqual(dataAlpha.deviceToken, dataBeta.deviceToken);
+  assert.equal(persistKeys['current-console'], consoleIdForPeer('peer_beta'));
+  assert.deepEqual(pageErrors, []);
 });
