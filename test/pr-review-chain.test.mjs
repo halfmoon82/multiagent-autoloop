@@ -111,6 +111,35 @@ test('审阅结论解析：前置对齐门卡片 + 英文进度播报 + 换行�
   assert.equal(parseReviewVerdict('VERDICT: CHANGES\n1. P1 修完后应得到 VERDICT: CLEAN').kind, 'changes');
 });
 
+// 2026-12-23 实证 run 21564：结论前是句末标点、结论后接「破折号 + 说明」，整句粘成第一行。
+// 回传行要从 VERDICT 开始、保留破折号后的说明，前面的过程叙述不进回传文案。
+test('审阅结论解析：句末标点 + CHANGES 后破折号说明（run 21564 实况）', () => {
+  const explanation = 'PR #1389（同一执行者…）暂不合并：代码没发现问题，但 PR 描述缺台账豁免说明，按规则必须拦。';
+  const run21564 = `…我跳过，只跑只读核对。VERDICT: CHANGES — ${explanation}`;
+  assert.deepEqual(parseReviewVerdict(run21564), { kind: 'changes', line: `VERDICT: CHANGES — ${explanation}` });
+  // VERDICT 前的句末标点集合：。 . ！ ! ； ;
+  for (const punct of ['。', '.', '！', '!', '；', ';']) {
+    const parsed = parseReviewVerdict(`核对完成${punct}VERDICT: CHANGES — ${explanation}`);
+    assert.equal(parsed.kind, 'changes', `VERDICT 前是「${punct}」也要认`);
+    assert.equal(parsed.line, `VERDICT: CHANGES — ${explanation}`, `「${punct}」前的叙述不进回传行`);
+  }
+  // CHANGES 后的破折号类分隔符：em dash / en dash / ASCII 连字符，前后空格可有可无
+  for (const dash of ['—', '–', '-']) {
+    for (const [before, after] of [['', ''], [' ', ''], ['', ' '], ['  ', '  ']]) {
+      const parsed = parseReviewVerdict(`核对完成。VERDICT: CHANGES${before}${dash}${after}${explanation}`);
+      assert.equal(parsed.kind, 'changes', `「${dash}」分隔符（前「${before}」后「${after}」）也要认`);
+      assert.equal(parsed.line, `VERDICT: CHANGES${before}${dash}${after}${explanation}`, '回传行从 VERDICT 开始并保留说明');
+    }
+  }
+  // 负例：VERDICT 前没有句末标点（假设/转述句）不放宽，照旧 unknown
+  assert.equal(parseReviewVerdict('如果 CI 红就输出 VERDICT: CHANGES — 说明').kind, 'unknown', '假设句不认');
+  assert.equal(parseReviewVerdict('规则要求输出 VERDICT: CHANGES–说明 这种格式').kind, 'unknown', '无句末标点不认');
+  // 负例：有句末标点但 CHANGES 后没有破折号分隔符，照旧 unknown
+  assert.equal(parseReviewVerdict('核对完成。VERDICT: CHANGES 但我还想补充').kind, 'unknown', '无破折号不认');
+  // 负例：破折号后没有说明文本（结尾只剩破折号）不认，避免把分隔符当结论尾巴
+  assert.equal(parseReviewVerdict('核对完成。VERDICT: CHANGES —').kind, 'unknown', '破折号后无说明不认');
+});
+
 test('未识别结论的回传文案：说明本轮没触发返工/合并/复审并附输出尾部', () => {
   const text = buildReviewReport({ verdict: { kind: 'unparsed', stage: 'review', runId: 67180, tail: '…failure modes.' }, pr: 294, round: 1 });
   assert.match(text, /未识别到结论/);
