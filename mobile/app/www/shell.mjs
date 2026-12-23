@@ -769,9 +769,10 @@ export function createKeyedSecureStorage(plugin) {
 }
 
 const sameConsoleEntry = (a, b) => {
-  if (a?.consoleId && b?.consoleId) return a.consoleId === b.consoleId;
+  if (a?.consoleId || b?.consoleId) return Boolean(a?.consoleId && a.consoleId === b?.consoleId);
   return a?.origin === b?.origin;
 };
+const consoleEntryKey = entry => entry?.consoleId || entry?.origin || null;
 
 /** 控制台清单：add（绑定成功才写入）/ select / remove，带 peerId 按稳定 consoleId 共享凭证，无 peerId 自有域名按 host 分 key 存凭证。 */
 export function createConsoleRegistry({ storage }) {
@@ -780,9 +781,15 @@ export function createConsoleRegistry({ storage }) {
   let current = null;
   let loaded = false;
 
-  const findConsole = originOrId => consoles.find(entry => entry.origin === originOrId || (entry.consoleId && entry.consoleId === originOrId)) || null;
+  const findConsole = originOrId => {
+    const exact = consoles.find(entry => entry.consoleId && entry.consoleId === originOrId);
+    if (exact) return exact;
+    const matches = consoles.filter(entry => entry.origin === originOrId);
+    return matches.length === 1 ? matches[0] : null;
+  };
   const tokenKeyForEntry = (entry, fallbackOrigin) => {
     if (entry?.peerId) return `${entry.consoleId || consoleIdForPeer(entry.peerId)}:device-token`;
+    if (typeof fallbackOrigin === 'string' && /^con_[0-9a-f]{16}$/.test(fallbackOrigin)) return `${fallbackOrigin}:device-token`;
     return consoleTokenKey(entry?.origin || fallbackOrigin);
   };
 
@@ -828,25 +835,39 @@ export function createConsoleRegistry({ storage }) {
       }
       const stored = await storage.get(CURRENT_CONSOLE_KEY);
       const matched = stored ? findConsole(stored) : null;
-      current = matched ? matched.origin : (consoles[0]?.origin ?? null);
+      current = matched ? consoleEntryKey(matched) : consoleEntryKey(consoles[0]);
+      if (current && stored !== current) await storage.set(CURRENT_CONSOLE_KEY, current);
       loaded = true;
       return registry.list();
     },
     get loaded() { return loaded; },
-    list() { return consoles.map(entry => ({ ...entry, current: entry.origin === current })); },
+    list() { return consoles.map(entry => ({ ...entry, current: consoleEntryKey(entry) === current })); },
     current() { return current; },
-    currentEntry() { return consoles.find(entry => entry.origin === current) || null; },
+    currentEntry() { return findConsole(current); },
     has(origin) { return Boolean(findConsole(origin)); },
     /** 某台控制台专属的凭证存储（带 peerId 为 `con_<16hex>:device-token`，无 peerId 为 `<host>:device-token`）。 */
     tokenStoreFor(origin, peerIdOverride = null) {
+      if (peerIdOverride === false) {
+        const directKey = consoleTokenKey(origin);
+        return createTokenStore({ secureStorage: {
+          get: () => storage.get(directKey),
+          set: token => storage.set(directKey, token),
+          remove: () => storage.remove(directKey),
+        } });
+      }
       const matched = findConsole(origin);
+      const ambiguous = !peerIdOverride && !matched && consoles.filter(entry => entry.origin === origin).length > 1;
       const key = peerIdOverride
         ? `${consoleIdForPeer(peerIdOverride)}:device-token`
-        : tokenKeyForEntry(matched, origin);
-      return createTokenStore({ secureStorage: {
+        : (ambiguous ? null : tokenKeyForEntry(matched, origin));
+      return createTokenStore({ secureStorage: key ? {
         get: () => storage.get(key),
         set: token => storage.set(key, token),
         remove: () => storage.remove(key),
+      } : {
+        get: async () => null,
+        set: async () => {},
+        remove: async () => {},
       } });
     },
     /**
@@ -857,8 +878,8 @@ export function createConsoleRegistry({ storage }) {
       const cleanPeerId = typeof peerId === 'string' && peerId.trim() ? peerId.trim() : null;
       const consoleId = cleanPeerId ? consoleIdForPeer(cleanPeerId) : null;
       const origin = normalizeBaseUrl(base, { allowPrivateLanHttp: Boolean(cleanPeerId) }); // INVALID_BASE / INSECURE_BASE 就地报错
-      const tokenStore = registry.tokenStoreFor(origin, cleanPeerId);
-      const existingBefore = consoles.find(entry => (consoleId && entry.consoleId === consoleId) || entry.origin === origin);
+      const tokenStore = registry.tokenStoreFor(origin, cleanPeerId || false);
+      const existingBefore = consoles.find(entry => consoleId ? entry.consoleId === consoleId : !entry.consoleId && entry.origin === origin);
       // 重绑已有控制台：先记下原凭证，清单写失败时恢复它，而不是把已在用的控制台变成无凭证。
       const previousToken = existingBefore ? await tokenStore.get() : null;
       let binding;
@@ -874,6 +895,7 @@ export function createConsoleRegistry({ storage }) {
       const resolvedConsoleId = resolvedPeerId ? consoleIdForPeer(resolvedPeerId) : null;
       if (resolvedPeerId && !cleanPeerId && typeof binding?.deviceToken === 'string' && binding.deviceToken) {
         await registry.tokenStoreFor(origin, resolvedPeerId).set(binding.deviceToken);
+        if (!existingBefore) await tokenStore.clear().catch(() => {});
       }
       // 显式 name 优先；否则取 settings.mjs 暂存的自定义名称；都没有则按地址回落。
       // 两种来源都消费暂存，避免上一次的名称残留到下一次添加。
@@ -881,7 +903,7 @@ export function createConsoleRegistry({ storage }) {
       const hostName = normalizeHostName(binding?.consoleName);
       const label = hostName || parseConsoleName(name !== undefined ? name : staged, origin).name;
       const snapshot = { consoles: consoles.map(entry => ({ ...entry })), current };
-      const existing = consoles.find(entry => (resolvedConsoleId && entry.consoleId === resolvedConsoleId) || entry.origin === origin);
+      const existing = consoles.find(entry => resolvedConsoleId ? entry.consoleId === resolvedConsoleId : !entry.consoleId && entry.origin === origin);
       const peerMeta = resolvedPeerId
         ? {
             peerId: resolvedPeerId,
@@ -895,12 +917,13 @@ export function createConsoleRegistry({ storage }) {
       const next = { origin, name: label, ...(hostName ? { nameFromHost: true } : {}), ...peerMeta };
       if (existing) consoles[consoles.indexOf(existing)] = next;
       else consoles.push(next);
-      current = origin;
+      current = consoleEntryKey(next);
       try { await persist(); }
       catch (error) {
         // 清单写不进去时整体回滚（清单、名称、当前指针），新控制台不留孤儿凭证、重绑的控制台恢复原凭证，fail-closed。
         consoles = snapshot.consoles;
         current = snapshot.current;
+        if (resolvedPeerId && !cleanPeerId) await registry.tokenStoreFor(origin, resolvedPeerId).clear().catch(() => {});
         if (previousToken) await tokenStore.set(previousToken).catch(() => {});
         else await tokenStore.clear().catch(() => {});
         throw error instanceof MobileShellError ? error : new MobileShellError('STORAGE_FAILED', '安全存储读写失败，请重新添加控制台');
@@ -927,9 +950,10 @@ export function createConsoleRegistry({ storage }) {
     async selectConsole(origin) {
       const target = findConsole(origin);
       if (!target) throw new MobileShellError('CONSOLE_UNKNOWN', '该控制台不在列表中');
-      await storage.set(CURRENT_CONSOLE_KEY, target.origin);
-      current = target.origin;
-      return target.origin;
+      const next = consoleEntryKey(target);
+      await storage.set(CURRENT_CONSOLE_KEY, next);
+      current = next;
+      return next;
     },
     /**
      * 改名（console-custom-name）：只改本机清单里的显示名，不动设备凭证与当前指针。
@@ -957,7 +981,7 @@ export function createConsoleRegistry({ storage }) {
       const tokenKey = tokenKeyForEntry(target, target.origin);
       const snapshot = { consoles, current };
       consoles = consoles.filter(entry => entry !== target);
-      if (current === target.origin) current = consoles[0]?.origin ?? null;
+      if (current === consoleEntryKey(target)) current = consoleEntryKey(consoles[0]);
       // 先改清单、再删凭证：清单写失败时整体回滚，列表与凭证保持一致（不会出现「在列表里却没有凭证」）。
       try { await persist(); }
       catch (error) {
