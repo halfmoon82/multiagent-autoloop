@@ -1478,7 +1478,7 @@ function findProjectUsage(project, projectUsage = []) {
   return (projectUsage || []).find(item => projectName(item.key || item.project) === key);
 }
 
-function countsChips(activity, cardsHere, today) {
+function countsChips(activity, cardsHere, today, doneToday = activity.doneToday) {
   const chips = el('div', 'row-meta chips-line');
   // 今日费用只认 /api/project-usage 的 today（当天完成轮次的服务端聚合）；Hub lines 的 totals.usage
   // 是规则累计台账，拿它当今日费用会把项目累计冒充今日（2026-11-30 计费口径修复）。
@@ -1486,7 +1486,7 @@ function countsChips(activity, cardsHere, today) {
   const official = typeof today?.officialCost === 'number' ? ` · 官价估算 $${today.officialCost.toFixed(2)}` : '';
   chips.append(
     el('span', 'chip', `等待重试 ${activity.waiting}`),
-    el('span', 'chip', `今日完成 ${activity.doneToday}`),
+    el('span', 'chip', `今日完成 ${doneToday}`),
     el('span', 'chip', `待您处理 ${cardsHere} 张`),
     el('span', 'chip', `今日费用 ${billingLabel(today) || cost + official}`),
   );
@@ -1526,7 +1526,8 @@ function projectUsageChips(project, projectUsage = [], loadError = false) {
 export function projectStatusChips(project, { rules = [], snapshot = {}, projectUsage = [], usageLoadError = false } = {}) {
   const activity = projectActivity(project, rules, snapshot.lines || []);
   const cardsHere = (snapshot.cards || []).filter(card => card.state === 'open' && matchesProject(projectForCard(card, rules), project)).length;
-  return [countsChips(activity, cardsHere, findProjectUsage(project, projectUsage)?.today), projectUsageChips(project, projectUsage, usageLoadError)];
+  const found = findProjectUsage(project, projectUsage);
+  return [countsChips(activity, cardsHere, found?.today, Number.isInteger(found?.doneToday) ? found.doneToday : activity.doneToday), projectUsageChips(project, projectUsage, usageLoadError)];
 }
 
 // 项目任务进度：每行一个项目（串行链或有活动但无链文件）。节点段可点击，展开卡显示节点摘要。
@@ -1570,7 +1571,8 @@ function renderChainRow(chain, sessions, rules, openCards, lines, allChains = []
 
     const activity = projectActivity(chain.project, rules, lines);
     const cardsHere = openCards.filter(card => matchesProject(projectForCard(card, rules), chain.project)).length;
-    const chips = countsChips(activity, cardsHere, findProjectUsage(chain.project, projectUsage)?.today);
+    const found = findProjectUsage(chain.project, projectUsage);
+    const chips = countsChips(activity, cardsHere, found?.today, Number.isInteger(found?.doneToday) ? found.doneToday : activity.doneToday);
     chips.append(el('span', 'chip chain-usage', chainUsageText(chainUsage(chain, rules, lines, allChains))));
     if (chain.createdAt) chips.append(el('span', 'chip chain-created', `创建于 ${formatDateTime(chain.createdAt)}`));
     main.append(chips);
@@ -1653,7 +1655,7 @@ function delegatedCardItems(delegated = [], rules = []) {
       rule: '待代理决策',
       status: '已退回调度，等待代理结论',
       agent: '调度会话', model: '—',
-      text: `卡片 #${record.cardId}（第 ${record.revision ?? 1} 次退回）已于 ${String(record.at || '').slice(0, 19).replace('T', ' ')} 退回调度处理`,
+      text: `卡片 #${record.cardId}（第 ${record.revision ?? 1} 次退回）已于 ${formatDateTime(record.at)} 退回调度处理`,
     }));
 }
 

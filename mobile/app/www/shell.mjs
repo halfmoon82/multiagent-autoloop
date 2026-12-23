@@ -626,8 +626,12 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
         throw error;
       }
     },
-    async api(key) {
-      const url = mobileApiUrl(origin, key); // 非法 key 在发请求前就抛错
+    async api(key, options = undefined) {
+      let url = mobileApiUrl(origin, key); // 非法 key 在发请求前就抛错
+      const timeZone = options?.timeZone;
+      if (timeZone && (key === 'state' || key === 'project-usage')) {
+        url += `?timeZone=${encodeURIComponent(timeZone)}`;
+      }
       const token = await tokenStore.get();
       if (!token) throw new MobileShellError('DEVICE_NOT_BOUND', '尚未绑定设备，请先扫码绑定');
       return request(url, { token });
