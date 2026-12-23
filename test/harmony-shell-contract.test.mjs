@@ -682,7 +682,7 @@ test('EntryAbility P1-1 端到端接线：loadContent(pages/Index)、注册 wind
 
   // 三合一绑定 ①：粘贴完整备用码 -> 写入硬件 asset -> 打开独立存储保活标签 -> 挂载 nomoto 协议拦截器
   const bindAlpha = await shellCtrl.bindByCode({
-    bindCode: 'autoloop://bind?route=https%3A%2F%2Fvpn.nomoto.example&peer=alpha01&token=' + 'd'.repeat(64),
+    bindCode: 'autoloop://bind?route=https%3A%2F%2Fvpn.nomoto.example&peer=alpha01&fp=fixture&token=' + 'd'.repeat(64),
     deviceName: 'HUAWEI Pura X Max',
     consoleName: '主力机 Alpha',
   });
@@ -952,7 +952,7 @@ test('EntryAbility + ConsoleTabPool + rawfile/shell：600vp 双屏折叠同步�
   assert.match(shellHtml, /data-keepalive-banner/);
   assert.match(shellHtml, /设备与偏好/);
   assert.equal(typeof shellMod.isValidHarmonyBindInput, 'function');
-  assert.equal(shellMod.isValidHarmonyBindInput('autoloop://bind?route=https%3A%2F%2Fvpn.nomoto.example&peer=p1&token=' + 'b'.repeat(64)), true);
+  assert.equal(shellMod.isValidHarmonyBindInput('autoloop://bind?route=https%3A%2F%2Fvpn.nomoto.example&peer=p1&fp=fixture&token=' + 'b'.repeat(64)), true);
 });
 
 test('scripts/build-harmony.mjs：--unsigned-verify 退出码 0 输出 SIGNING_PROFILE_PENDING_DEVICE_UDID，配置真机签名后产出 .hap 与 .sha256', () => {
@@ -1326,4 +1326,207 @@ test('控制台前端依赖必须随包带齐：app.mjs 从 /mobile/src/** 导�
   }
   // 仓库里任何一个依赖丢失，打包必须直接失败而不是静默漏文件
   assert.throws(() => buildMod.bundleConsoleDependencies({ repoRoot: path.join(repoRoot, 'docs'), consoleDir: path.join(repoRoot, `.harmony-stage-deps-neg-${process.pid}`) }), /找不到|ENOENT/);
+});
+
+test('鸿蒙绑定码在 WebView 没有 URL 解析器时仍可接受完整官方通道格式', async () => {
+  const shell = await import('../harmony/entry/src/main/resources/rawfile/shell.mjs');
+  const token = 'a'.repeat(64);
+  const code = `autoloop://bind?route=https%3A%2F%2Frelay.westatement.cn&peer=peer_test&fp=fingerprint&token=${token}`;
+  const loopbackRelay = `autoloop://bind?route=http%3A%2F%2F127.0.0.1%3A45678&peer=peer_test&fp=fingerprint&token=${token}`;
+  const original = globalThis.URL;
+  try {
+    globalThis.URL = undefined;
+    assert.equal(shell.isValidHarmonyBindInput(code), true);
+    assert.equal(shell.isValidHarmonyBindInput(loopbackRelay), true);
+    assert.equal(shell.isValidHarmonyBindInput(`https://example.com/mobile/#bind=${token}`), true);
+    assert.equal(shell.isValidHarmonyBindInput(`${code}&token=${'b'.repeat(64)}`), false);
+    assert.equal(shell.isValidHarmonyBindInput(code.replace('fp=fingerprint', 'fp=bad%0Aheader')), false);
+    assert.equal(shell.isValidHarmonyBindInput(`autoloop://bind?route=http%3A%2F%2Frelay.example.com&peer=peer_test&fp=fingerprint&token=${token}`), false);
+    assert.equal(shell.isValidHarmonyBindInput(`autoloop://bind?route=https%3A%2F%2Frelay.example.com%3A0&peer=peer_test&fp=fingerprint&token=${token}`), false);
+    assert.equal(shell.isValidHarmonyBindInput(`autoloop://bind?route=https%3A%2F%2Frelay.example.com%3A65536&peer=peer_test&fp=fingerprint&token=${token}`), false);
+    assert.equal(shell.isValidHarmonyBindInput(`${code}#frag`), false);
+  } finally {
+    globalThis.URL = original;
+  }
+});
+
+test('鸿蒙自有域名绑定码从服务端生成后原样交给原生桥', async () => {
+  const { createDeviceStore } = await import('../src/device-auth.mjs');
+  const shell = await import('../harmony/entry/src/main/resources/rawfile/shell.mjs');
+  const store = createDeviceStore();
+  const bindings = [
+    'https://console.example.com:50761',
+    'https://[2001:db8::1]:50761',
+    'http://localhost:50761',
+    'http://127.0.0.1:50761',
+    'http://[::1]:50761',
+  ].map(origin => store.createBinding('fixture', { origin }));
+  const calls = [];
+  const ctrl = shell.createHarmonyShellController({ bridge: { bindConsole: async input => { calls.push(input); return { ok: true }; } } });
+  for (const urlAvailable of [true, false]) {
+    const original = globalThis.URL;
+    try {
+      if (!urlAvailable) globalThis.URL = undefined;
+      for (const binding of bindings) {
+        assert.equal(shell.isValidHarmonyBindInput(binding.qrPayload), true);
+        assert.deepEqual(await ctrl.bindByCode({ bindCode: binding.backupCode, deviceName: 'fixture' }), { ok: true });
+        assert.equal(calls.at(-1).bindCode, binding.qrPayload);
+      }
+    } finally {
+      globalThis.URL = original;
+    }
+  }
+});
+
+test('鸿蒙自有域名绑定继续拒绝不完整或夹带身份与参数的码', async () => {
+  const shell = await import('../harmony/entry/src/main/resources/rawfile/shell.mjs');
+  const token = 'a'.repeat(64);
+  const invalid = [
+    token,
+    `autoloop://bind?token=${token}`,
+    `http://console.example.com/mobile/#bind=${token}`,
+    `https://user:pass@console.example.com/mobile/#bind=${token}`,
+    `https://console.example.com:0/mobile/#bind=${token}`,
+    `https://console.example.com:65536/mobile/#bind=${token}`,
+    `https://console.example.com/other/#bind=${token}`,
+    `https://console.example.com/mobile/?extra=1#bind=${token}`,
+    `https://console.example.com/mobile/#bind=${token}&extra=1`,
+    `https://console.example.com/mobile/#bind=${token.slice(1)}`,
+    `https://console.example.com\\evil/mobile/#bind=${token}`,
+    `https://console.example.com\u0000/mobile/#bind=${token}`,
+  ];
+  for (const urlAvailable of [true, false]) {
+    const original = globalThis.URL;
+    try {
+      if (!urlAvailable) globalThis.URL = undefined;
+      const ctrl = shell.createHarmonyShellController({ bridge: { bindConsole() { assert.fail('invalid code reached native bridge'); } } });
+      for (const bindCode of invalid) {
+        assert.equal(shell.isValidHarmonyBindInput(bindCode), false);
+        await assert.rejects(ctrl.bindByCode({ bindCode }), /绑定码格式无效/);
+      }
+    } finally {
+      globalThis.URL = original;
+    }
+  }
+});
+
+test('鸿蒙绑定页切换连接方式，扫码、选图识码、六位码交互及错误脱敏', async () => {
+  const handlers = new Map();
+  const elements = new Map();
+  const attrs = new Map();
+  const el = id => {
+    if (!elements.has(id)) {
+      const a = new Map();
+      attrs.set(id, a);
+      elements.set(id, {
+        id, value: '', hidden: false, textContent: '', dataset: {}, children: [],
+        classList: { toggle() {} },
+        setAttribute(k, v) { a.set(k, String(v)); },
+        getAttribute(k) { return a.get(k); },
+        appendChild() {}, replaceChildren() {}, append() {},
+        addEventListener(type, fn) { handlers.set(`${id}:${type}`, fn); },
+      });
+    }
+    return elements.get(id);
+  };
+  const calls = [];
+  const token = 'a'.repeat(64);
+  const code = `autoloop://bind?route=https%3A%2F%2Frelay.westatement.cn&peer=peer_test&fp=fixture&token=${token}`;
+  const pickedCode = code.replace('peer_test', 'peer_album');
+  const oldCode = code.replace('peer_test', 'peer_old');
+  let tick;
+  let stateTick = 0;
+  let scanImpl = async () => ({ ok: true, bindCode: code });
+  let pickImpl = async () => ({ ok: true, bindCode: pickedCode });
+  let bindImpl = async input => { calls.push(input); };
+  const bridge = {
+    getShellState: () => ({ unlocked: true, tabs: [], pendingBindUri: oldCode, stateTick }),
+    scanQrCode: () => scanImpl(),
+    pickQrFromGallery: () => pickImpl(),
+    bindConsole: input => bindImpl(input),
+    discoverWifiConsoles: async () => ({ host: '192.168.1.2', tcpPort: 41762 }),
+    pairWifiSixDigit: async input => { calls.push(input); },
+  };
+  const before = { document: globalThis.document, window: globalThis.window };
+  globalThis.document = { getElementById: el, documentElement: { dataset: {} }, createElement: () => el('created') };
+  globalThis.window = { innerWidth: 400, nomotoHarmonyShell: bridge, addEventListener() {}, setInterval(fn) { tick = fn; } };
+  try {
+    await import(`../harmony/entry/src/main/resources/rawfile/shell.mjs?bind-ui=${Date.now()}`);
+    handlers.get('bind-mode-remote:click')();
+    assert.equal(el('bind-form').hidden, false);
+    assert.equal(el('bind-wifi').hidden, true);
+    assert.equal(attrs.get('bind-mode-remote').get('aria-selected'), 'true');
+    assert.equal(attrs.get('bind-mode-wifi').get('aria-selected'), 'false');
+
+    await handlers.get('btn-scan-qr:click')();
+    assert.equal(el('input-bind-code').value, code);
+    assert.equal(el('bind-status').textContent.includes(token), false, '状态文案不得泄露绑定码');
+    stateTick++;
+    tick();
+    assert.equal(el('input-bind-code').value, code, '状态刷新不能用旧深链覆盖扫码结果');
+
+    await handlers.get('btn-pick-qr:click')();
+    assert.equal(el('input-bind-code').value, pickedCode);
+    pickImpl = async () => ({ ok: false, error: 'PHOTO_PICKER_UNAVAILABLE' });
+    await handlers.get('btn-pick-qr:click')();
+    assert.match(el('bind-status').textContent, /不可用/);
+    pickImpl = async () => { throw new Error(`gallery failed for ${code}`); };
+    await handlers.get('btn-pick-qr:click')();
+    assert.equal(el('bind-status').textContent.includes(token), false, '选图异常不得泄露绑定码');
+    assert.equal(el('bind-status').textContent.includes('autoloop://bind'), false);
+
+    scanImpl = async () => { throw new Error(`camera failed ${code}`); };
+    await handlers.get('btn-scan-qr:click')();
+    assert.equal(el('bind-status').textContent.includes(token), false, '扫码异常不得泄露绑定码');
+    assert.equal(el('bind-status').textContent.includes('autoloop://bind'), false);
+
+    el('input-bind-code').value = code;
+    bindImpl = async () => { throw new Error(`upstream rejected ${code}`); };
+    await handlers.get('bind-form:submit')({ preventDefault() {} });
+    assert.equal(el('bind-status').textContent.includes(token), false, '绑定失败提示不得泄露绑定码');
+    assert.equal(el('bind-status').textContent.includes('autoloop://bind'), false);
+
+    bindImpl = async input => { calls.push(input); };
+    await handlers.get('bind-form:submit')({ preventDefault() {} });
+    assert.equal(calls[0].bindCode, code);
+    assert.equal(el('input-bind-code').value, '', '绑定成功后应清空输入框里的一次性绑定码');
+
+    handlers.get('bind-mode-wifi:click')();
+    assert.equal(el('bind-wifi').hidden, false);
+    assert.equal(el('bind-form').hidden, true);
+    el('input-wifi-pin').value = '123456';
+    await handlers.get('btn-wifi-bind:click')();
+    assert.equal(calls[1].pairCode, '123456');
+    assert.equal(calls[1].host, '192.168.1.2');
+    assert.equal(el('input-wifi-pin').value, '', '6 位码绑定成功后应清空输入框');
+  } finally {
+    globalThis.document = before.document;
+    globalThis.window = before.window;
+  }
+});
+
+test('设计基线 harmony-device-bind（2026-12-23 主线收口）主备 verifier 校验通过', async () => {
+  const baseline = loadDesignBaseline({
+    projectRoot: repoRoot,
+    manifestPath: 'docs/design/2026-12-23-mainline-closeout/design-manifest.json',
+    approvalPath: 'docs/design/2026-12-23-mainline-closeout/design-approval.json',
+  });
+  const verifier = await import('../docs/design/2026-12-23-mainline-closeout/verifier.mjs');
+  const fallback = await import('../docs/design/2026-12-23-mainline-closeout/fallback.mjs');
+  const evidenceRoot = makeWorkspaceTempDir('harmony-device-bind-ev-');
+  const contract = { surfaceIds: ['harmony-device-bind'] };
+  const approvedSamples = [{
+    surfaceId: 'harmony-device-bind',
+    path: path.join(repoRoot, 'docs/2026-12-22-device-binding-redesign.html'),
+  }];
+  try {
+    for (const [name, mod] of [['primary', verifier], ['fallback', fallback]]) {
+      const evidenceDir = path.join(evidenceRoot, name);
+      const evidence = await mod.verify({ worktree: repoRoot, evidenceDir, designBaseline: baseline, contract, approvedSamples });
+      assert.equal(evidence.ok, true, `${name}: ${JSON.stringify(evidence.checks)}`);
+      validateDesignEvidence({ evidence, designBaseline: baseline, contract, nodeId: 'harmony-binding', evidenceDir });
+    }
+  } finally {
+    cleanupWorkspaceTempDir(evidenceRoot);
+  }
 });

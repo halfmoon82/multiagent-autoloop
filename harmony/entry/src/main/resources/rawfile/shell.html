@@ -29,42 +29,38 @@
       <p id="unlock-status" class="status-line" role="status"></p>
     </section>
 
-    <section id="view-bind-console" class="bind-shell" aria-label="三合一绑定控制台">
-      <h1 class="bind-heading">绑定或打开控制台</h1>
-      <p class="subtle">支持同 Wi-Fi 6 位加密对位码、鸿蒙扫码/选图识码、粘贴完整备用绑定码（进程内用户态直连，不占系统全局网络扩展）。</p>
+    <section id="view-bind-console" class="bind-shell" aria-label="添加控制台">
+      <h1 class="bind-heading">添加控制台</h1>
 
       <div id="bound-consoles-box" class="box-inner" hidden>
-        <h2>已绑定控制台（共享保活连接池）</h2>
+        <h2>已绑定控制台</h2>
         <div id="console-list" class="p-list"></div>
       </div>
 
-      <div class="box-inner" data-wifi-6digit-client>
-        <strong>① 同 Wi-Fi 自动发现输 6 位对位码</strong>
+      <div class="bind-modes" role="tablist" aria-label="连接方式">
+        <button id="bind-mode-wifi" class="btn-sm active" type="button" role="tab" aria-selected="true" aria-controls="bind-wifi">同一 Wi-Fi</button>
+        <button id="bind-mode-remote" class="btn-sm" type="button" role="tab" aria-selected="false" aria-controls="bind-form">远程连接</button>
+      </div>
+      <div id="bind-wifi" class="box-inner" data-wifi-6digit-client role="tabpanel">
+        <label for="input-wifi-pin">6 位对位码</label>
         <div class="bind-actions">
-          <button id="btn-wifi-discover" class="btn-sm" type="button">扫描同 Wi-Fi 控制台</button>
-          <input id="input-wifi-pin" type="text" inputmode="numeric" maxlength="7" placeholder="输入 6 位对位码" autocomplete="off">
-          <button id="btn-wifi-bind" class="btn-sm primary" type="button">6 位码一键绑定</button>
+          <input id="input-wifi-pin" type="text" inputmode="numeric" maxlength="7" placeholder="输入 6 位数字" autocomplete="off">
+          <button id="btn-wifi-bind" class="btn-sm primary" type="button">连接</button>
         </div>
       </div>
 
-      <form id="bind-form" class="bind-form" novalidate>
+      <input id="input-device-name" type="hidden" value="HUAWEI Pura X Max">
+      <input id="input-console-alias" type="hidden" value="">
+      <form id="bind-form" class="bind-form" novalidate role="tabpanel" hidden>
         <div class="field">
-          <label for="input-device-name">设备名称</label>
-          <input id="input-device-name" type="text" maxlength="80" placeholder="HUAWEI Pura X Max" autocomplete="off">
-        </div>
-        <div class="field">
-          <label for="input-bind-code">② / ③ 完整备用绑定码或二维码内容（autoloop://bind?... 或自有域名绑定串）</label>
-          <input id="input-bind-code" type="text" placeholder="粘贴完整备用绑定码，或点下方扫码/选截图" autocomplete="off">
-        </div>
-        <div class="field">
-          <label for="input-console-alias">控制台别名（可选）</label>
-          <input id="input-console-alias" type="text" maxlength="40" placeholder="家里 Mac Studio / 公司主力机" autocomplete="off">
+          <label for="input-bind-code">远程绑定码</label>
+          <input id="input-bind-code" type="text" placeholder="粘贴绑定码" autocomplete="off">
         </div>
         <div class="bind-actions" data-backup-bind-paste>
-          <button id="btn-paste-bind" class="btn-sm" type="button">粘贴完整备用码连接</button>
-          <button id="btn-scan-qr" class="btn-sm" type="button">相机扫码</button>
-          <button id="btn-pick-qr" class="btn-sm" type="button">相册选截图识码</button>
-          <button id="btn-bind-submit" class="btn-sm primary" type="submit">绑定并在保活标签打开</button>
+          <button id="btn-paste-bind" class="btn-sm" type="button">粘贴</button>
+          <button id="btn-scan-qr" class="btn-sm" type="button">扫码</button>
+          <button id="btn-pick-qr" class="btn-sm" type="button" data-action="pick-qr-image">选择图片</button>
+          <button id="btn-bind-submit" class="btn-sm primary" type="submit">连接</button>
         </div>
       </form>
       <div id="bind-status" class="status-line" role="status"></div>
