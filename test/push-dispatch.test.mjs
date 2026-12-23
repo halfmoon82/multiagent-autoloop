@@ -506,7 +506,7 @@ test('device-auth 支持登记与更新 platform=harmony 推送令牌，既有 h
   assert.throws(() => store.setPushToken(b1.deviceToken, { token: 'hm-token-updated-9999', platform: 'apns' }), /不支持的推送通道/);
 });
 
-test('harmony Push Kit REST v3：通知 push-type=0 载荷、clickAction、4000B 预算脱敏与角标 push-type=6', async () => {
+test('harmony Push Kit REST v3：通知 push-type=0 载荷、clickAction、4000B 预算脱敏与角标合并下发', async () => {
   const fake = fakeDualHuawei();
   const dispatcher = createPushDispatcher({
     huawei,
@@ -531,9 +531,9 @@ test('harmony Push Kit REST v3：通知 push-type=0 载荷、clickAction、4000B
   assert.deepEqual(await dispatcher.dispatch(card), ['pura']);
   assert.equal(fake.calls.hmsOauth, 0);
   assert.equal(fake.calls.harmonyOauth, 1);
-  assert.equal(fake.calls.harmonySends.length, 2, 'todo 命中 BADGE_KINDS：1 条通知(push-type:0) + 1 条角标(push-type:6)');
+  assert.equal(fake.calls.harmonySends.length, 1, 'todo 通知与角标合并为一条 push-type:0 通知，绝不发 push-type:6 后台消息');
 
-  const [notifSend, badgeSend] = fake.calls.harmonySends;
+  const notifSend = fake.calls.harmonySends[0];
   assert.equal(notifSend.url, `${huaweiHarmony.apiBase}/v3/${huaweiHarmony.projectId}/messages:send`);
   assert.equal(String(notifSend.headers['push-type']), '0');
   const serialized = JSON.stringify(notifSend.body);
@@ -559,17 +559,14 @@ test('harmony Push Kit REST v3：通知 push-type=0 载荷、clickAction、4000B
   assert.match(notif.clickAction.data.tag, /^todo:/);
   assert.deepEqual(notifSend.body.target, { token: ['hm-push-token-pura-yyyyyyyy'] });
 
-  assert.equal(String(badgeSend.headers['push-type']), '6');
-  assert.deepEqual(badgeSend.body, {
-    payload: { badge: { setNum: 7 } },
-    target: { token: ['hm-push-token-pura-yyyyyyyy'] },
-  });
+  assert.deepEqual(notif.badge, { setNum: 7 }, '角标放进官方 Notification.badge 字段');
 
-  // 非 BADGE_KINDS（如 session-reply）只发 push-type: 0，不发 push-type: 6
+  // 非 BADGE_KINDS（如 session-reply）只发 push-type: 0 且不带角标
   fake.calls.harmonySends.length = 0;
   await dispatcher.dispatch(sessionReply());
   assert.equal(fake.calls.harmonySends.length, 1);
   assert.equal(String(fake.calls.harmonySends[0].headers['push-type']), '0');
+  assert.equal(fake.calls.harmonySends[0].body.payload.notification.badge, undefined);
 });
 
 test('双应用 OAuth 缓存严格隔离：hms 与 harmony 各自认证刷新，安卓 hms 报文零回归', async () => {
@@ -666,10 +663,11 @@ test('server 集成与服务账号密钥：/api/mobile/push-token 接受 platfor
     },
   });
   assert.deepEqual(await saDispatcher.dispatch({ kind: 'permission-request', key: 'perm:1', title: 't', body: 'b', badgeCount: 120, click: { page: 'session', sessionId: 's1' } }), ['pura-sa']);
-  assert.equal(harmonySaSends.length, 2);
+  assert.equal(harmonySaSends.length, 1);
   assert.match(harmonySaSends[0].headers.authorization, /^Bearer eyJ/);
   assert.match(harmonySaSends[0].body.payload.notification.clickAction.data.consoleId, /^con_[0-9a-f]{16}$/);
-  assert.deepEqual(harmonySaSends[1].body.payload.badge, { setNum: 99 });
+  assert.deepEqual(harmonySaSends[0].body.payload.notification.badge, { setNum: 99 });
+  assert.equal(String(harmonySaSends[0].headers['push-type']), '0');
 
   const root = mkdtempSync(path.join(tmpdir(), 'hm-push-srv-'));
   const store = createDeviceStore({ file: path.join(root, 'device-auth.json') });

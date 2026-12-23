@@ -1,0 +1,40 @@
+{
+  "plan_id": "2026-12-23-console-recovery",
+  "title": "macOS 控制台升级失败自动回滚与独立救援",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-23",
+  "decisionRef": "2026-12-23 控制台恢复方案确认，包含安装升级 Playbook、独立审阅与合并",
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "nodes": [
+    {
+      "id": "console-recovery",
+      "title": "macOS 控制台升级失败自动回滚与独立救援",
+      "depends_on": [],
+      "integration_after": [],
+      "parallel_group": null,
+      "status": "planned",
+      "complexity": "complex",
+      "contract": {
+        "input": "docs/2026-12-23-console-recovery-prd.md 和 docs/2026-12-23-console-recovery-spec.md，现有安全重启契约",
+        "output": "同一版本交付固定启动器、独立看门狗、升级与回滚事务、隔离演练及安装升级指南。",
+        "error_behavior": "保留可用版本和故障记录，拒绝未知状态，禁止影响真实服务。",
+        "acceptance_example": "普通重启目标 30 秒，坏版本目标 90 秒内恢复旧版，意外注销目标 120 秒内重建。主动停服、维护中、身份不明或端口冲突不抢占。断电后接续，重试有界，耗尽后独立告警。离线假 Hub 和隔离 launchd 演练验证。",
+        "files": [
+          "scripts/console-recovery.mjs",
+          "src/console-recovery.mjs",
+          "test/console-recovery.test.mjs",
+          "docs/install/playbook.md",
+          "docs/install/skills/configuring-runtime/runtime-lifecycle.md",
+          "docs/install/console-recovery.md",
+          "scripts/console-recovery-drill.mjs",
+          "src/service-restart.mjs"
+        ]
+      },
+      "issue": 1364,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1364"
+    }
+  ],
+  "epic_issue": 1363,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1363"
+}

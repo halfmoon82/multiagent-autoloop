@@ -521,7 +521,7 @@ test('合一顶栏原生路由只接受活跃主框架同源调用和固定动�
     getTopbarState: async () => ({ activeConsoleId: 'home', tabs: [{ consoleId: 'home', title: '家里' }] }),
     performTopbarAction: async (action, id) => { actions.push([action, id]); return true; },
   });
-  const request = { url: 'nomoto://console/__harmony_native__/topbar', method: 'POST', isMainFrame: true, headers: { 'x-console-request': '1', origin: 'nomoto://console', referer: 'nomoto://console/' }, body: JSON.stringify({ action: 'state' }) };
+  const request = { url: 'nomoto://console/__harmony_native__/topbar', method: 'POST', isMainFrame: false, headers: { 'x-console-request': '1', origin: 'nomoto://console', referer: 'nomoto://console/' }, body: JSON.stringify({ action: 'state' }) };
   const stateRes = await handler(request);
   assert.equal(stateRes.status, 200);
   assert.equal(JSON.parse(stateRes.body).activeConsoleId, 'home');
@@ -530,7 +530,6 @@ test('合一顶栏原生路由只接受活跃主框架同源调用和固定动�
   }
   assert.deepEqual(actions.map(([action]) => action), ['switch-console', 'add-console', 'downloads', 'notification', 'settings']);
   for (const overrides of [
-    { isMainFrame: false },
     { headers: { ...request.headers, referer: 'nomoto://console/api/session-plugins/test/panel-frame' } },
     { headers: { ...request.headers, origin: 'https://other.example' } },
     { headers: {} },
@@ -744,7 +743,7 @@ test('EntryAbility P1-1 端到端接线：loadContent(pages/Index)、注册 wind
   assert.equal(downloadsRes.files[0].path, 'hap/nomoto-harmony-2.3.1-arm64.hap');
 
   const topbarUrl = 'nomoto://console/__harmony_native__/topbar';
-  const topbarRequest = (tab, action, consoleId) => fireArkWebRequest(tab.controller, topbarUrl, true, { action, consoleId });
+  const topbarRequest = (tab, action, consoleId) => fireArkWebRequest(tab.controller, topbarUrl, false, { action, consoleId }); // 真机 fetch() 子资源请求 isMainFrame=false
   const topbarRes = await topbarRequest(betaTab, 'state');
   assert.equal(topbarRes.status, 200);
   const topbar = JSON.parse(topbarRes.body);

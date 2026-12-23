@@ -229,6 +229,21 @@ test('NetworkKit adapter preserves ArrayBuffer responses and requests binary res
   assert.deepEqual(new Uint8Array(await res.arrayBuffer()), bytes);
 });
 
+test('custom-domain HTTPS forwarding uses remote connect timeout instead of 1.5s LAN probe timeout', async () => {
+  const { createHarmonyTunnelClient } = await import(arkUrl('HarmonyTunnelClient'));
+  const seenTimeouts = [];
+  const client = createHarmonyTunnelClient({ getDeviceInstallId: async () => 'hm_remote_timeout_fixture', httpApi: { createHttp: () => ({
+    async request(_url, opts) {
+      seenTimeouts.push(opts.connectTimeout);
+      return { responseCode: 200, result: '{}' };
+    }, destroy() {},
+  }) } });
+  client.registerPeer({ consoleId: 'origin_company', origin: 'https://auto2.example', deviceToken: 'a'.repeat(64) });
+  const res = await client.fetchForConsole('origin_company', '/api/mobile/push-token', { method: 'POST', body: '{}' });
+  assert.equal(res.status, 200);
+  assert.ok(seenTimeouts.length > 0 && seenTimeouts[0] >= 10000, `remote connectTimeout must be >=10000ms, got ${seenTimeouts[0]}`);
+});
+
 test('Wi-Fi pairing registers the local console ID for server push and structured Wants reach the selected tab', async () => {
   const f = await runtimeFixture({ pairExchangeImpl: async () => ({ consoleId: 'con_wifi', lanOrigin: 'http://wifi.example', deviceToken: 'c'.repeat(64) }) });
   await f.runtime.getShellBridge().pairWifiSixDigit({ pairCode: '123456' });

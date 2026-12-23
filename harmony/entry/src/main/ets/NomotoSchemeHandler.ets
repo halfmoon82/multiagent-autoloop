@@ -102,6 +102,7 @@ const OPERATIONS: RouteOperationRule[] = [
   op('POST', /^\/rules\/([^/]+)\/(run|pause|resume)$/, '/rules/$1/$2'),
   op('POST', /^\/scheduling-sessions$/, '/sessions'),
   op('GET', /^\/archive\/(artifacts|file|download)$/, '/archive/$1'),
+  op('HEAD', /^\/archive\/download$/, '/archive/download'),
   op('GET', /^\/scheduling-sessions\/([^/]+)\/(artifacts|download|file)$/, '/sessions/$1/$2'),
   op('HEAD', /^\/scheduling-sessions\/([^/]+)\/download$/, '/sessions/$1/download'),
   op('POST', /^\/scheduling-sessions\/([^/]+)\/(continue|close|approve-plan|dispatch-plan|messages|upgrade|design-confirm|design-challenge)$/, '/sessions/$1/$2'),
@@ -109,6 +110,7 @@ const OPERATIONS: RouteOperationRule[] = [
   op('POST', /^\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)\/(move|steer)$/, '/sessions/$1/queue/$2/$3'),
   op('POST', /^\/scheduling-sessions\/([^/]+)\/queue\/clear$/, '/sessions/$1/queue/clear'),
   op('PUT', /^\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)$/, '/sessions/$1/queue/$2'),
+  op('PUT', /^\/scheduling-sessions\/([^/]+)\/mission$/, '/sessions/$1/mission'),
   op('DELETE', /^\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)$/, '/sessions/$1/queue/$2'),
 ];
 
@@ -494,7 +496,7 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
     if (pathname === TOPBAR_NATIVE_PATH) {
       const referer = inHeaders['referer'];
       const source = referer ? parseHarmonyUrl(referer) : null;
-      if (method !== 'POST' || request.isMainFrame !== true || !isTrustedNativeFetchHeaders(inHeaders)
+      if (method !== 'POST' || !isTrustedNativeFetchHeaders(inHeaders)
         || (referer && (!source || (source.pathname !== '/' && source.pathname !== '/index.html')))
         || resolveActiveConsoleId() !== deps.consoleId) {
         return jsonReply(403, '拒绝非活跃主框架顶栏调用');
