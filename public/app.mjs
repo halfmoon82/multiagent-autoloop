@@ -99,6 +99,17 @@ function createInflightGate({ staleMs = INFLIGHT_STALE_MS, now = () => Date.now(
   };
 }
 export async function api(path, options = {}) {
+  let timeZoneHeader = null;
+  if (typeof path === 'string' && /^\/api\/(?:state|project-usage)(?:\?|$)/.test(path)) {
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (timeZone && !/[?&]timeZone=/.test(path)) {
+      if (window.location?.protocol === 'nomoto:') {
+        path += `${path.includes('?') ? '&' : '?'}timeZone=${encodeURIComponent(timeZone)}`;
+      } else {
+        timeZoneHeader = timeZone;
+      }
+    }
+  }
   const { timeoutMs: customTimeout, onStale, ...fetchOptions } = options;
   const method = String(fetchOptions.method || 'GET').toUpperCase();
   const timeoutMs = Number.isFinite(customTimeout) && customTimeout > 0
@@ -117,7 +128,7 @@ export async function api(path, options = {}) {
   timedOut.catch(() => {});
   try {
     const response = await Promise.race([
-      fetch(path, { ...fetchOptions, signal, headers: { ...(fetchOptions.body ? { 'content-type': 'application/json', 'x-console-request': '1' } : {}), ...fetchOptions.headers } }),
+      fetch(path, { ...fetchOptions, signal, headers: { ...(fetchOptions.body ? { 'content-type': 'application/json', 'x-console-request': '1' } : {}), ...(timeZoneHeader ? { 'x-nomoto-timezone': timeZoneHeader } : {}), ...fetchOptions.headers } }),
       timedOut,
     ]);
     const rawText = await Promise.race([response.text(), timedOut]);
@@ -641,7 +652,9 @@ function render() {
   const chatScrolls = Object.fromEntries([...document.querySelectorAll('.session-card, .run-card.archived')].map(card => { const key = card.dataset.session || card.dataset.archive; if (!key) return null; const log = card.querySelector('.chat-log'); if (!log || !log.offsetHeight) return null; return [key, { top: log.scrollTop, atBottom: log.scrollHeight - log.scrollTop - log.clientHeight < 40 }]; }).filter(Boolean));
   const filter = state.projectFilter;
   const scoped = scopedTotals(view.snapshot, view.rules, filter);
-  const projectToday = filter && state.projectUsage?.find(item => matchesProject(item.project, filter))?.today;
+  const projectUsage = filter && state.projectUsage?.find(item => matchesProject(item.project, filter));
+  const projectToday = projectUsage?.today;
+  if (scoped && Number.isInteger(projectUsage?.doneToday)) scoped.doneToday = projectUsage.doneToday;
   const spending = projectToday?.billing ? projectToday : scopedSpending(view.snapshot, view.rules, filter);
   const summarySnapshot = scoped ? { ...view.snapshot, totals: scoped, spending: { today: spending } } : state.snapshot;
   replace('summary', renderSummary(summarySnapshot));
