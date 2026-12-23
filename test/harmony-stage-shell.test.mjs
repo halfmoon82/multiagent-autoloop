@@ -31,6 +31,30 @@ async function importArkTsModule(relPath) {
   return import(`data:text/javascript;base64,${Buffer.from(jsCode, 'utf8').toString('base64')}`);
 }
 
+test('Harmony mission saves and archive HEAD use exact device bridge routes', async t => {
+  const { harmonyDevicePath } = await importArkTsModule('harmony/entry/src/main/ets/NomotoSchemeHandler.ets');
+  await t.test('mission PUT maps to the mobile session mission', () => {
+    assert.equal(harmonyDevicePath('PUT', '/api/scheduling-sessions/session-1/mission'), '/api/mobile/sessions/session-1/mission');
+  });
+  await t.test('archive download HEAD maps to the mobile archive download', () => {
+    assert.equal(harmonyDevicePath('HEAD', '/api/archive/download'), '/api/mobile/archive/download');
+  });
+  await t.test('other methods and neighboring paths remain blocked', () => {
+    for (const [method, pathname] of [
+      ['POST', '/api/scheduling-sessions/session-1/mission'],
+      ['PATCH', '/api/scheduling-sessions/session-1/mission'],
+      ['DELETE', '/api/scheduling-sessions/session-1/mission'],
+      ['PUT', '/api/scheduling-sessions//mission'],
+      ['PUT', '/api/scheduling-sessions/session-1/extra/mission'],
+      ['PUT', '/api/scheduling-sessions/session-1/mission/extra'],
+      ['HEAD', '/api/archive/file'],
+      ['HEAD', '/api/archive/download/extra'],
+    ]) {
+      assert.equal(harmonyDevicePath(method, pathname), null, `${method} ${pathname}`);
+    }
+  });
+});
+
 test('默认构建关闭 ArkWeb DevTools，仅显式调试构建（NOMOTO_HARMONY_WEB_DEBUG=1）开启', async () => {
   const buildMod = await import('../scripts/build-harmony.mjs');
   assert.equal(buildMod.isHarmonyWebDebugEnabled({}), false);

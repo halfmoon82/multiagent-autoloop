@@ -37,6 +37,20 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
 
+test('Mac mission PUT maps only the exact session mission route', () => {
+  assert.equal(desktopDevicePath('PUT', '/api/scheduling-sessions/session-1/mission'), '/api/mobile/sessions/session-1/mission');
+  for (const [method, pathname] of [
+    ['POST', '/api/scheduling-sessions/session-1/mission'],
+    ['PATCH', '/api/scheduling-sessions/session-1/mission'],
+    ['DELETE', '/api/scheduling-sessions/session-1/mission'],
+    ['PUT', '/api/scheduling-sessions//mission'],
+    ['PUT', '/api/scheduling-sessions/session-1/extra/mission'],
+    ['PUT', '/api/scheduling-sessions/session-1/mission/extra'],
+  ]) {
+    assert.equal(desktopDevicePath(method, pathname), null, `${method} ${pathname}`);
+  }
+});
+
 test('source audit proxy explains uncertain starts after non-JSON, invalid JSON, or a broken stream', async t => {
   const message = '控制台响应超时，体检可能已在后台开始，请在列表里查看';
   for (const [name, fetchImpl] of [
