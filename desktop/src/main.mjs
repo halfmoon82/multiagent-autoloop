@@ -2457,7 +2457,7 @@ export function createDesktopApp({
             label: '管理与绑定控制台',
             click: () => {
               revealWindow();
-              if (unlocked && bindingStore.hasAnyBinding()) tabManager.showManageView();
+              if (canUseApp() && bindingStore.hasAnyBinding()) tabManager.showManageView();
             },
           },
           {
@@ -2546,6 +2546,7 @@ export function createDesktopApp({
       bindingStore.setSettings({ fontScale: Number(patch.fontScale) });
     }
     applyDesktopZoom();
+    initializeUsableSession();
     pushStateToRenderer();
     return { ok: true, settings: bindingStore.getSettings(), state: getStateSnapshot() };
   }
@@ -2574,15 +2575,23 @@ export function createDesktopApp({
     electron.app?.quit?.();
   }
 
+  // 进入可用会话（无需锁屏或已解锁）后的统一初始化：幂等恢复首个已绑定标签并启动通知轮询。
+  let sessionInitialized = false;
+  function initializeUsableSession() {
+    if (!canUseApp() || quitting || tabManager.getUiMode() === 'startup-guide' || sessionInitialized) return;
+    sessionInitialized = true;
+    const first = bindingStore.listConsoles().find(item => bindingStore.isBound(item.id));
+    if (first && !tabManager.getActiveConsoleId()) tabManager.openTab(first.id);
+    notifier.start();
+  }
+
   function unlock() {
-    if (unlocked) { guideHandledInSession = true; return Promise.resolve(true); }
+    if (unlocked) { guideHandledInSession = true; initializeUsableSession(); return Promise.resolve(true); }
     unlockPending ??= Promise.resolve().then(authenticate).then(ok => {
       if (!ok || quitting) return false;
       unlocked = true;
       guideHandledInSession = true;
-      const first = bindingStore.listConsoles().find(item => bindingStore.isBound(item.id));
-      if (first) tabManager.openTab(first.id);
-      notifier.start();
+      initializeUsableSession();
       pushStateToRenderer();
       return true;
     }).catch(() => false).finally(() => { unlockPending = null; });
@@ -2811,6 +2820,7 @@ export function createDesktopApp({
     mainWindow.webContents?.on?.('did-finish-load', () => applyDesktopZoom());
 
     await notifier.refreshNotificationPermission();
+    initializeUsableSession();
     pushStateToRenderer();
     return { mainWindow, tray };
   }

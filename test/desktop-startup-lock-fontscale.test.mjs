@@ -73,22 +73,26 @@ function makeFakeElectron() {
     setTitle() {} setToolTip() {} setContextMenu() {} on() {} destroy() {}
   }
   class FakeNotification { static isSupported() { return false; } on() {} show() {} }
+  let applicationMenu = null;
   const electron = {
     BrowserWindow: FakeWindow,
     WebContentsView: FakeView,
     Tray: FakeTray,
     Notification: FakeNotification,
-    Menu: { buildFromTemplate: t => ({ template: t }) },
+    Menu: {
+      buildFromTemplate: t => ({ template: t }),
+      setApplicationMenu: menu => { applicationMenu = menu; },
+    },
     nativeImage: { createFromPath: p => ({ path: p, isEmpty: () => false, resize() { return this; }, setTemplateImage() {} }) },
     session: { fromPartition: ensurePartition },
     shell: { openExternal: async () => {} },
     app: { on() {}, setLoginItemSettings() {}, getLoginItemSettings: () => ({}) },
     ipcMain: { handle: (ch, fn) => handlers.set(ch, fn) },
   };
-  return { electron, handlers, views };
+  return { electron, handlers, views, getApplicationMenu: () => applicationMenu };
 }
 
-async function bootApp(dir, { authenticate = async () => true, bindOne = false } = {}) {
+async function bootApp(dir, { authenticate = async () => true, beforeStart = null } = {}) {
   const bindingStore = createBindingStore({ dir, safeStorage });
   await bindingStore.load();
   const fake = makeFakeElectron();
@@ -96,9 +100,10 @@ async function bootApp(dir, { authenticate = async () => true, bindOne = false }
     bindingStore, electron: fake.electron, authenticate, pollIntervalMs: 0,
     checkNotificationPermission: async () => ({ state: 'granted' }),
   });
+  if (beforeStart) beforeStart(app, bindingStore);
   await app.start();
   const call = (channel, payload) => fake.handlers.get(channel)({ sender: app.mainWindow.webContents }, payload);
-  return { app, bindingStore, fake, call, bindOne };
+  return { app, bindingStore, fake, call };
 }
 
 test('Mac bindingStore 持久化启动锁开关、版本提示记录与五档字号，默认关锁默认 100%', async t => {
@@ -223,4 +228,56 @@ test('Mac 壳 HTML 包含启动锁首屏、管理卡片五档选项', () => {
   assert.match(shellHtml, /id="chk-startup-lock"/);
   assert.match(shellHtml, /id="sel-font-scale"/);
   for (const v of ['0.95', '1', '1.15', '1.25', '1.35']) assert.ok(shellHtml.includes(`value="${v}"`), `缺档位 ${v}`);
+});
+
+test('Mac 启动锁关闭/暂不开启（默认路径）恢复绑定标签、启动通知轮询且应用菜单可进管理视图', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'mac-lock-off-session-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const seedBoundConsole = (app, store) => {
+    store.listConsoles = () => [{ id: 'con-bound-1', name: '主力控制台', origin: 'http://127.0.0.1:50761' }];
+    store.getConsole = id => (id === 'con-bound-1' ? { id: 'con-bound-1', name: '主力控制台', origin: 'http://127.0.0.1:50761', partition: 'persist:con-bound-1' } : null);
+    store.isBound = id => id === 'con-bound-1';
+    store.hasAnyBinding = () => true;
+    store.getDeviceToken = () => 'tok-bound-1';
+    const origStart = app.notifier.start.bind(app.notifier);
+    const counter = { starts: 0 };
+    app.notifier.start = () => { counter.starts += 1; origStart(); };
+    app.__notifierStarts = counter;
+  };
+
+  // 首次安装（未提示版本 + 默认关锁）：先进引导页，不提前开标签；点暂不开启后恢复主界面与通知。
+  const first = await bootApp(dir, { beforeStart: seedBoundConsole });
+  assert.equal(first.app.getStateSnapshot().uiMode, 'startup-guide');
+  assert.equal(first.app.tabManager.listTabs().length, 0);
+  assert.equal(first.app.__notifierStarts.starts, 0);
+
+  await first.call('desktop:set-local-prefs', { startupLockSkip: true });
+  const afterSkip = first.app.getStateSnapshot();
+  assert.equal(afterSkip.uiMode, 'tabs', '暂不开启后直接进入已绑定控制台标签页');
+  assert.equal(afterSkip.activeConsoleId, 'con-bound-1');
+  assert.equal(afterSkip.tabs.length, 1);
+  assert.equal(first.app.__notifierStarts.starts, 1, '暂不开启后启动通知轮询');
+
+  // 幂等：重复触发不重复 openTab / 不重复 notifier.start。
+  await first.call('desktop:set-local-prefs', { startupLockSkip: true });
+  assert.equal(first.app.tabManager.listTabs().length, 1);
+  assert.equal(first.app.__notifierStarts.starts, 1);
+
+  // 应用菜单「管理与绑定控制台」在关锁状态下可进入管理视图。
+  const menu = first.fake.getApplicationMenu();
+  assert.ok(menu, '已安装应用菜单');
+  const nomotoMenu = menu.template.find(item => item.label === 'NoMoTo');
+  const manageItem = nomotoMenu.submenu.find(item => item.label === '管理与绑定控制台');
+  first.app.tabManager.openTab('con-bound-1');
+  manageItem.click();
+  assert.equal(first.app.getStateSnapshot().uiMode, 'manage', '关锁状态点击应用菜单进入管理视图');
+  first.app.quit();
+
+  // 同版本再次冷启动（关锁且已提示过当前版本）：start() 直接恢复标签并启动通知轮询。
+  const second = await bootApp(dir, { beforeStart: seedBoundConsole });
+  assert.equal(second.app.getStateSnapshot().uiMode, 'tabs');
+  assert.equal(second.app.getStateSnapshot().activeConsoleId, 'con-bound-1');
+  assert.equal(second.app.tabManager.listTabs().length, 1);
+  assert.equal(second.app.__notifierStarts.starts, 1);
+  second.app.quit();
 });

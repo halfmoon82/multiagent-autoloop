@@ -1234,7 +1234,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       const fontVal = await prefsStore.get(KEY_FONT_SCALE, 1);
       startupLockEnabled = typeof enabledVal === 'boolean' ? enabledVal : false;
       startupLockPromptedVersion = typeof promptVal === 'string' ? promptVal : '';
-      fontScale = typeof fontVal === 'number' && fontVal >= 0.85 && fontVal <= 1.35 ? fontVal : 1;
+      fontScale = typeof fontVal === 'number' && SUPPORTED_FONT_SCALES.indexOf(fontVal) >= 0 ? fontVal : 1;
     } catch (err) {
       // 读取持久化失败按关闭处理（宁可默认不锁也不把人锁死），记日志。
       console.error('[startup-prefs] read failed, fallback to unlocked default', String((err as Error)?.message || err));

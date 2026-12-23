@@ -137,6 +137,10 @@ test('鸿蒙 五档字号持久化、重启保留、非法档不覆盖、Index �
   const reload = mod.createNativeCapabilitiesBridge({ preferencesApi: prefsApiFrom(h) });
   await reload.ready;
   assert.equal(reload.getFontScale(), 1.35, '重启后字号档位保留');
+  const legacy = makePrefsStore({ fontScale: 1.1 });
+  const legacyBridge = mod.createNativeCapabilitiesBridge({ preferencesApi: prefsApiFrom(legacy) });
+  await legacyBridge.ready;
+  assert.equal(legacyBridge.getFontScale(), 1, '旧版 110% 等非五档值重启回退 100%，与下拉框一致');
 
   const indexSrc = buildIndexPageArkTs();
   assert.equal((indexSrc.match(/\.textZoomRatio\(this\.fontScalePercent\)/g) || []).length >= 2, true, '壳 Web 与控制标签 Web 都要接原生整页缩放');
