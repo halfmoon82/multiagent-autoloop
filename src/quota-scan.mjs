@@ -5,7 +5,8 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { classifyKind, loadPolicy, resolveFallback } from './detour-policy.mjs';
-import { findActiveDetour, recordDetour } from './detour.mjs';
+import { findActiveDetour, readDetours, recordDetour } from './detour.mjs';
+import { isDagPlatformRule } from './dag-routing.mjs';
 import { probeCommand } from '../scripts/detour-probe.mjs';
 
 export class QuotaScanError extends Error {}
@@ -218,30 +219,42 @@ export function scanForQuotaDetours(config, options = {}) {
   const detours = [];
   const skipped = [];
   for (const candidate of candidates) {
-    const why = (reason) => skipped.push({ agent: candidate.agent, model: candidate.model, reason });
-    if (!candidate.kind) { why('判不出工作类型，未登记'); continue; }
-    if (findActiveDetour(config, { blockedAgent: candidate.agent, blockedModel: candidate.model })) { why('已有在途绕行，幂等跳过'); continue; }
     const rawRules = readJson(config.rulesFile);
     const rules = Array.isArray(rawRules?.rules) ? rawRules.rules : [];
-    const matching = rules.filter((rule) => rule.to === candidate.agent && classifyKind(rule.name) === candidate.kind);
-    if (!matching.length) { why('没有在被拦 Agent 上的该类型规则'); continue; }
-    const fallback = resolveFallback(candidate.kind, candidate.agent, { policy, cwd: matching[0].cwd });
-    if (!fallback) { why('非主 Agent 或已在政策链末端，不自动改派'); continue; }
-    const targets = matching.filter((rule) => resolveFallback(candidate.kind, candidate.agent, { policy, cwd: rule.cwd }) === fallback);
-    const ruleNames = targets.map((rule) => rule.name);
-    const id = `auto-${candidate.agent}-${candidate.model || 'unknown'}-${idStamp(now)}`.replace(/[^\w.-]/g, '_').replace(/\.\./g, '_');
-    const evidence = `自动侦测：${candidate.agent}${candidate.model ? `/${candidate.model}` : '/model未识别'} 连续 ${candidate.hits} 次额度拒绝（命中模式 ${patterns.join('|')}）；证据原文：${candidate.evidence}；最近命中 ${candidate.at}`;
-    candidate.plan = { id, fallbackAgent: fallback, ruleNames };
-    if (options.dryRun) { why('dry-run 预演，未写入'); continue; }
-    try {
-      detours.push(recordDetour(config, {
-        id, origin: 'auto-scan', blockedAgent: candidate.agent, blockedModel: candidate.model,
-        evidence, fallbackAgent: fallback, ruleNames,
-        probe: { ...(probeCommand ? { command: probeCommand } : autoProbe(rawRules?.agents?.[candidate.agent])), cooldownMinutes },
-      }, now));
-    } catch (error) {
-      why(`登记失败：${error.message}`);
+    const active = findActiveDetour(config, { blockedAgent: candidate.agent, blockedModel: candidate.model });
+    const activeRuleNames = new Set((active ? readDetours(config) : [])
+      .filter(item => item.status === 'detoured' && item.blockedAgent === candidate.agent
+        && (!candidate.model || item.blockedModel === candidate.model))
+      .flatMap(item => item.rules?.map(rule => rule.name) || []));
+    const plans = [];
+    for (const kind of ['coord', 'review', 'dev']) {
+      const why = (reason) => skipped.push({ agent: candidate.agent, model: candidate.model, kind, reason });
+      const matching = rules.filter((rule) => rule.to === candidate.agent
+        && classifyKind(rule.name) === kind && !isDagPlatformRule(rule));
+      if (!matching.length) continue;
+      const available = matching.filter((rule) => !activeRuleNames.has(rule.name));
+      if (!available.length) { why('该类型已有在途绕行，幂等跳过'); continue; }
+      const fallback = resolveFallback(kind, candidate.agent, { policy, cwd: available[0].cwd });
+      if (!fallback) { why('非主 Agent 或已在政策链末端，不自动改派'); continue; }
+      const targets = available.filter((rule) => resolveFallback(kind, candidate.agent, { policy, cwd: rule.cwd }) === fallback);
+      const ruleNames = targets.map((rule) => rule.name);
+      if (!ruleNames.length) continue;
+      const id = `auto-${candidate.agent}-${candidate.model || 'unknown'}-${kind}-${idStamp(now)}`.replace(/[^\w.-]/g, '_').replace(/\.\./g, '_');
+      plans.push({ id, kind, fallbackAgent: fallback, ruleNames });
+      if (options.dryRun) { why('dry-run 预演，未写入'); continue; }
+      const evidence = `自动侦测：${candidate.agent}${candidate.model ? `/${candidate.model}` : '/model未识别'} 连续 ${candidate.hits} 次额度拒绝（命中模式 ${patterns.join('|')}）；工作类型 ${kind}；证据原文：${candidate.evidence}；最近命中 ${candidate.at}`;
+      try {
+        detours.push(recordDetour(config, {
+          id, origin: 'auto-scan', blockedAgent: candidate.agent, blockedModel: candidate.model,
+          evidence, fallbackAgent: fallback, ruleNames,
+          probe: { ...(probeCommand ? { command: probeCommand } : autoProbe(rawRules?.agents?.[candidate.agent])), cooldownMinutes },
+        }, now));
+      } catch (error) {
+        why(`登记失败：${error.message}`);
+      }
     }
+    candidate.plans = plans;
+    candidate.plan = plans[0];
   }
 
   return { scanned: failures.length, candidates, detours, skipped, threshold, patterns };
