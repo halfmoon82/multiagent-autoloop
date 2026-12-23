@@ -1,0 +1,294 @@
+{
+  "plan_id": "2026-12-23-mainline-closeout",
+  "title": "项目创建、时区与跨端绑定主线收口",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-23",
+  "decisionRef": "conversation:b16ae85f 主人确认按主线收口 DAG 草案登记",
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "nodes": [
+    {
+      "id": "review-chain",
+      "title": "核实并恢复审阅链跟踪",
+      "depends_on": [],
+      "contract": {
+        "input": "旧巡检 1.9.8 报 gh ENOENT，PR 已登记；对照运行中 2.4.2、事件与审阅状态。",
+        "output": "定位并验证可授权范围内的恢复方案；真实规则变更另行授权。",
+        "error_behavior": "不改真实规则、不重复投递，不把 CI 当审阅结论。",
+        "acceptance_example": "隔离测试覆盖巡检 gh 解析、重复事件和结论回传；记录实际生效状态。",
+        "files": [
+          "scripts/pr-review-sweep.mjs",
+          "src/pr-review-sweep.mjs",
+          "test/pr-review-sweep.test.mjs"
+        ]
+      },
+      "issue": 1349,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1349"
+    },
+    {
+      "id": "project-create",
+      "title": "项目创建名称与远端可见性 #1311",
+      "depends_on": [
+        "test-baseline"
+      ],
+      "contract": {
+        "input": "PR #1311 最新 head、审阅意见与已确认项目创建设计。",
+        "output": "完成名称限制、回车误创建与远端可见性返工审阅和合并。",
+        "error_behavior": "保留必要安全校验及默认私有；不未经授权创建公开仓库。",
+        "acceptance_example": "npm test、npm run test:browser 及独立审阅通过，记录 PR 和合并提交。",
+        "files": [
+          "mobile/app/www/pages/sessions.mjs",
+          "public/app.mjs",
+          "public/index.html",
+          "public/styles.css",
+          "public/views.mjs",
+          "src/mobile-write.mjs",
+          "src/project-create.mjs",
+          "src/server.mjs",
+          "test/mobile-app-project-create.test.mjs",
+          "test/project-create.browser.test.mjs",
+          "test/project-create.test.mjs"
+        ]
+      },
+      "issue": 1350,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1350"
+    },
+    {
+      "id": "timezone",
+      "title": "按用户时区显示和统计 #1313",
+      "depends_on": [
+        "project-create"
+      ],
+      "contract": {
+        "input": "PR #1313 最新 head 和时区合同。",
+        "output": "各入口以用户设备时区展示并计算今日统计。",
+        "error_behavior": "不混用不同时区缓存，不推断用户地址。",
+        "acceptance_example": "覆盖跨日、夏令时和缓存隔离；npm test、npm run test:browser 及独立审阅通过。",
+        "files": [
+          "mobile/app/www/pages/core.mjs",
+          "mobile/app/www/shell.mjs",
+          "public/app.mjs",
+          "public/views.mjs",
+          "src/project-usage.mjs",
+          "src/server.mjs",
+          "src/usage-settlement.mjs",
+          "test/usage-settlement-accuracy.test.mjs"
+        ]
+      },
+      "issue": 1351,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1351"
+    },
+    {
+      "id": "capacity",
+      "title": "普通会话容量处理 #1312",
+      "depends_on": [],
+      "contract": {
+        "input": "PR #1312 最新 head 和独立审阅意见。",
+        "output": "容量问题按会话类别拆分或升档，由调度方处理。",
+        "error_behavior": "不削弱 DAG worker 失败回执或安全约束。",
+        "acceptance_example": "npm test 与独立审阅通过；记录实际 PR 和提交。",
+        "files": [
+          "AGENTS.md",
+          "docs/scheduling-contract.md",
+          "src/dag-controller.mjs",
+          "src/ponytail-guide.mjs",
+          "test/ponytail-injection.test.mjs"
+        ]
+      },
+      "issue": 1352,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1352"
+    },
+    {
+      "id": "design-card",
+      "title": "新设计会话旧确认卡 #1315",
+      "depends_on": [],
+      "contract": {
+        "input": "PR #1315 最新 head，归档会话 project 回退及台账审阅。",
+        "output": "只显示当前会话设计；有明确引用的归档设计仍能恢复。",
+        "error_behavior": "证据不足不引用其他会话设计。",
+        "acceptance_example": "真实归档形状回归、npm test 和独立审阅通过。",
+        "files": [
+          "src/design-confirm.mjs",
+          "src/opt-chain-sweep.mjs",
+          "test/design-confirm.test.mjs",
+          "test/opt-chain-frozen-snapshot.test.mjs"
+        ]
+      },
+      "issue": 1353,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1353"
+    },
+    {
+      "id": "test-baseline",
+      "title": "测试环境和回归收口 #1317",
+      "depends_on": [],
+      "contract": {
+        "input": "PR #1317 最新 head、主线测试环境及审阅记录。",
+        "output": "完成测试隔离和连接清理的验证与合并。",
+        "error_behavior": "不操作真实 Hub 或规则，不掩盖测试失败。",
+        "acceptance_example": "npm test、npm run test:browser 与独立审阅通过。",
+        "files": [
+          "test/browser.spec.mjs",
+          "test/helpers.mjs",
+          "test/project-create.test.mjs",
+          "test/test-server-close.test.mjs"
+        ]
+      },
+      "issue": 1354,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1354"
+    },
+    {
+      "id": "harmony-binding",
+      "title": "鸿蒙绑定码和扫码 #1314",
+      "depends_on": [],
+      "contract": {
+        "input": "PR #1314、已确认绑定设计、现有原生桥及审阅。",
+        "output": "完成鸿蒙绑定码与扫码交互及兼容性收口。",
+        "error_behavior": "不泄露绑定码，设备不可用如实记录。",
+        "acceptance_example": "npm test、npm run test:browser、适用鸿蒙无签名编译及独立审阅通过。",
+        "files": [
+          "harmony/entry/src/main/resources/rawfile/shell.css",
+          "harmony/entry/src/main/resources/rawfile/shell.html",
+          "harmony/entry/src/main/resources/rawfile/shell.mjs",
+          "test/harmony-shell-contract.test.mjs"
+        ]
+      },
+      "issue": 1355,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1355"
+    },
+    {
+      "id": "mac-binding",
+      "title": "Mac 本机及中转绑定 #1316",
+      "depends_on": [
+        "timezone"
+      ],
+      "contract": {
+        "input": "PR #1316 最新 head、冲突解决与台账。",
+        "output": "完成 Mac 本机和中转二维码绑定的审阅合并。",
+        "error_behavior": "保留绑定数据；不构建发布或部署。",
+        "acceptance_example": "npm test、npm run test:browser、npm --prefix desktop test 及独立审阅通过。",
+        "files": [
+          "desktop/src/binding-store.mjs",
+          "desktop/src/main.mjs",
+          "desktop/src/preload.mjs",
+          "desktop/src/shell.html",
+          "desktop/src/shell.mjs",
+          "desktop/test/desktop-tabs-binding.test.mjs",
+          "src/server.mjs",
+          "test/official-relay-fixed.test.mjs"
+        ]
+      },
+      "issue": 1356,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1356"
+    },
+    {
+      "id": "android-binding",
+      "title": "Android 绑定交互 #1318",
+      "depends_on": [
+        "timezone"
+      ],
+      "contract": {
+        "input": "PR #1318 head e6f6548c、已确认设计和 #1310 自动解锁。",
+        "output": "完成同 Wi-Fi、扫码、绑定码和失败反馈的精确 head 审阅合并。",
+        "error_behavior": "保留系统验证及无锁自动解锁；不部署、不发布。",
+        "acceptance_example": "npm test、npm run test:browser、原生编译和独立审阅通过；核验最新 CI。",
+        "files": [
+          "mobile/app/www/app.mjs",
+          "mobile/app/www/index.html",
+          "mobile/app/www/pages/settings.mjs",
+          "mobile/app/www/shell.mjs",
+          "mobile/app/www/styles.css",
+          "mobile/src/features/vpn-bind/index.mjs",
+          "test/mobile-android-bind.test.mjs",
+          "test/mobile-console-hub.test.mjs",
+          "test/browser.spec.mjs"
+        ]
+      },
+      "issue": 1357,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1357"
+    },
+    {
+      "id": "peer-isolation",
+      "title": "同中转多控制台隔离 #1319",
+      "depends_on": [
+        "android-binding"
+      ],
+      "contract": {
+        "input": "PR #1319 最新 head 与前置 Android 绑定。",
+        "output": "按控制台身份隔离凭证、通知和请求。",
+        "error_behavior": "旧数据迁移不明确时保留原记录，不跨控制台发送。",
+        "acceptance_example": "隔离、迁移、通知回归及 npm test、npm run test:browser 和独立审阅通过。",
+        "files": [
+          "mobile/app/www/app.mjs",
+          "mobile/app/www/pages/notify.mjs",
+          "mobile/app/www/pages/settings.mjs",
+          "mobile/app/www/shell.mjs",
+          "mobile/src/features/push-registration/registration.mjs",
+          "mobile/src/features/push-registration/routing.mjs",
+          "src/push-dispatch.mjs",
+          "test/mobile-peer-registry.test.mjs",
+          "test/mobile-notify-prefs.test.mjs"
+        ]
+      },
+      "issue": 1358,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1358"
+    },
+    {
+      "id": "binding-integration",
+      "title": "跨端绑定整合 #1322",
+      "depends_on": [
+        "project-create",
+        "timezone",
+        "harmony-binding",
+        "mac-binding",
+        "android-binding",
+        "peer-isolation",
+        "test-baseline"
+      ],
+      "contract": {
+        "input": "前置节点合并后的主线、PR #1322 审阅意见。",
+        "output": "核验跨端真实集成，收窄或更新既有整合 PR，避免重复引入已合并代码。",
+        "error_behavior": "不把缺少真机验收视为通过；不发布部署。",
+        "acceptance_example": "同网、扫码、绑定码、撤销和隔离的集成回归及适用全套检查通过。",
+        "files": [
+          "test/browser.spec.mjs",
+          "test/vpn-client-bind-flow.test.mjs",
+          "test/mobile-qr-scan.browser.test.mjs",
+          "test/harmony-shell-contract.test.mjs",
+          "desktop/test/desktop-tabs-binding.test.mjs"
+        ]
+      },
+      "issue": 1359,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1359"
+    },
+    {
+      "id": "integration-review",
+      "title": "只读整合审阅和交付证据",
+      "depends_on": [
+        "review-chain",
+        "project-create",
+        "timezone",
+        "capacity",
+        "design-card",
+        "test-baseline",
+        "harmony-binding",
+        "mac-binding",
+        "android-binding",
+        "peer-isolation",
+        "binding-integration"
+      ],
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "所有节点合并提交、独立审阅、测试、台账和批准设计。",
+        "output": "逐节点列明 PR、head、合并提交、审阅、检查结果与未完成真机验证。",
+        "error_behavior": "发现 P0–P2 退回对应节点；不写代码或部署。",
+        "acceptance_example": "适用测试全绿、独立审阅清零、报告真实未验证项。",
+        "files": []
+      },
+      "issue": 1360,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1360"
+    }
+  ],
+  "epic_issue": 1348,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1348"
+}
