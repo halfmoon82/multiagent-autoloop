@@ -25,7 +25,7 @@ test('名称校验与后端 isProjectName 同口径（kebab-case，≤100）', (
   }
   assert.equal(validateProjectName('').reason, 'empty');
   assert.equal(validateProjectName('Bad_Name').reason, 'invalid');
-  assert.match(validateProjectName('Bad_Name').message, /kebab-case/);
+  assert.match(validateProjectName('Bad_Name').message, /字母、数字/);
   assert.equal(validateProjectName('  ok-name  ').ok, false, '前后空格不静默吞掉，提交时由 trim 后再校验');
 });
 
@@ -36,7 +36,7 @@ test('路径预览：本地 Projects/<名> 与远端 github.com/halfmoon82/<名>
   assert.equal(preview.remote, 'github.com/halfmoon82/my-new-tool');
   assert.match(preview.localText, /^本地：Projects\/my-new-tool/);
   assert.match(preview.remoteText, /^远端：github\.com\/halfmoon82\/my-new-tool.*私有/);
-  assert.equal(previewProjectPaths('Bad'), null, '非法名称不出预览');
+  assert.equal(previewProjectPaths('Bad_Name'), null, '非法名称不出预览');
 });
 
 test('成功：201 返回项目与远端链接', async () => {
@@ -54,6 +54,17 @@ test('成功：201 返回项目与远端链接', async () => {
   assert.equal(init.headers['x-device-token'], 'dev-token');
   assert.equal(init.headers['content-type'], 'application/json');
   assert.deepEqual(JSON.parse(init.body), { name: 'my-tool' }, '名称 trim 后提交，且不含 retryRemote');
+});
+
+test('手机创建与重试均传递独立远端名称和公开选择', async () => {
+  const sent = [];
+  const fetchImpl = async (_url, init) => { sent.push(JSON.parse(init.body)); return reply(201, { project: { name: '中文', path: '/p/中文' } })(); };
+  await requestProjectCreate(client, { name: '中文', remoteName: 'MyProject', visibility: 'public' }, { fetchImpl });
+  await requestProjectCreate(client, { name: '中文', remoteName: 'MyProject', visibility: 'public', retryRemote: true }, { fetchImpl });
+  assert.deepEqual(sent, [
+    { name: '中文', remoteName: 'MyProject', visibility: 'public' },
+    { name: '中文', remoteName: 'MyProject', visibility: 'public', retryRemote: true },
+  ]);
 });
 
 test('本地失败：分类为 local，不可重试', async () => {
@@ -134,6 +145,8 @@ test('源码口径：入口纯图标与 aria-label/title、sheet 对话框、仅
   assert.match(src, /title: '新建项目'/);
   assert.match(src, /role: 'dialog'/);
   assert.match(src, /new-project/);
+  assert.ok(src.includes('project-create-repo-name'), '缺少远端仓库名输入');
+  assert.ok(src.includes('project-create-visibility'), '缺少远端可见性选择');
   assert.equal(/innerHTML|insertAdjacentHTML|outerHTML/.test(src), false, '上游文本只能 textContent');
   const css = read('mobile/app/www/pages/sessions.css');
   for (const cls of ['.sessions-project-create-btn', '.project-create-sheet', '.project-create-mask']) assert.ok(css.includes(cls), `缺样式 ${cls}`);
