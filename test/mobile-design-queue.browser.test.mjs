@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -45,7 +46,7 @@ test('会话忙碌发送、打断 steer 与队列管理全链路', { skip }, asy
   const errors=[]; page.on('pageerror',e=>errors.push(e.message));
   await page.addInitScript(() => { let stored=null; window.AutoloopSecureStorage={async get(){return stored;},async set(v){stored=v;},async remove(){stored=null;}}; window.AutoloopBiometric={async verify(){return true;}}; });
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.locator('#unlock').click();
   await page.locator('[data-tab="sessions"]').click();

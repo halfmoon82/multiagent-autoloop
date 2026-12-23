@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // 2026-12-16 真机反馈：App「管理项目」入口只在顶部全局出现一次；顶部右侧为网格——
 // 绿点独立一列，选项目与设置同高一行，管理项目在第二行拉通，宽度等于上行两列合计。
 import test from 'node:test';
@@ -30,7 +31,7 @@ test('App 顶部管理项目入口唯一，且与选项目/设置对齐', { skip
     window.AutoloopBiometric = { async verify() { return true; } };
   });
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.locator('#unlock').click();
   await page.waitForTimeout(800);

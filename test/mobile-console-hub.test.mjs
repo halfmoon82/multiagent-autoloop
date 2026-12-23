@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // console-hub 节点：多控制台存储/切换/移除（纯逻辑 + 原生契约 + 双控制台浏览器回归）。
 // 不调用真实模型、不碰真实规则；浏览器回归用两台临时控制台 + 假 Hub，按键安全存储用页面内假桥。
 import test from 'node:test';
@@ -321,8 +322,8 @@ test('浏览器：已绑定设备仅在原生确认无系统锁时自动解锁',
   });
   const page = await context.newPage();
   await page.goto(`${server.url}/mobile/`);
-  await page.locator('#base-url').fill(server.url);
-  await page.locator('#bind-payload').fill(server.deviceAuth.createBinding().qrPayload);
+  const qr = server.deviceAuth.createBinding('admin', { vpn: { route: server.url, peerId: 'no-lock-peer', fp: 'no-lock-fingerprint' } });
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => !document.getElementById('app-main').hidden);
   await context.close();
@@ -369,10 +370,8 @@ test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离�
 
   // 首启未绑定：引导添加，不预置任何地址。
   await page.waitForFunction(() => !document.getElementById('bind-card').hidden && document.getElementById('base-url').value === '');
-  const qrA = a.deviceAuth.createBinding();
-  await page.locator('#base-url').fill(a.url);
-  await page.locator('#bind-name').fill('Hub 测试机');
-  await page.locator('#bind-payload').fill(qrA.qrPayload);
+  const qrA = a.deviceAuth.createBinding('admin', { vpn: { route: a.url, peerId: 'hub-a', fp: 'hub-fp-a' } });
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qrA.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();
@@ -384,10 +383,10 @@ test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离�
   await page.waitForFunction(() => document.querySelectorAll('#settings-console [data-console-origin]').length === 1);
   await page.locator('#settings-console [data-action="add-console"]').click();
   await page.locator('#bind-card').waitFor({ state: 'visible' });
-  await page.locator('#base-url').fill(await closedLocalOrigin());
-  await page.locator('#bind-payload').fill(b.deviceAuth.createBinding().qrPayload);
+  const unreachable = b.deviceAuth.createBinding('admin', { vpn: { route: await closedLocalOrigin(), peerId: 'hub-b-unreachable', fp: 'hub-fp-b-unreachable' } });
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, unreachable.qrPayload));
   await page.locator('#bind-submit').click();
-  await page.waitForFunction(() => /地址不可达/.test(document.getElementById('bind-status')?.textContent || ''));
+  await page.waitForFunction(() => /无法连接/.test(document.getElementById('bind-status')?.textContent || ''));
   assert.equal(await page.evaluate(() => sessionStorage.getItem('__hub_consoles')).then(v => JSON.parse(v).length), 1, '不可达地址不入列表');
 
   // 在 A 上留下页面上下文（打开中的会话与草稿），切到 B 后不得带过去。
@@ -398,9 +397,8 @@ test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离�
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
   assert.match(await page.evaluate(() => sessionStorage.getItem('nomoto-sessions-context') || ''), /A 的草稿/, '前置：草稿已进页面上下文');
-  const qrB = b.deviceAuth.createBinding();
-  await page.locator('#base-url').fill(b.url);
-  await page.locator('#bind-payload').fill(qrB.qrPayload);
+  const qrB = b.deviceAuth.createBinding('admin', { vpn: { route: b.url, peerId: 'hub-b', fp: 'hub-fp-b' } });
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qrB.qrPayload));
   await page.locator('#bind-submit').click();
   // 已解锁时添加：整页重建并直接进入 B，免重复生物识别。
   await page.waitForFunction(() => document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接') && !document.getElementById('app-main').hidden);
@@ -415,8 +413,7 @@ test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离�
 
   // 数据隔离：两台控制台凭证分 key，且各自只在对应控制台有效。
   const stored = await page.evaluate(() => Object.fromEntries(Object.keys(sessionStorage).filter(k => k.endsWith(':device-token')).map(k => [k, sessionStorage.getItem(k)])));
-  const hostA = new URL(a.url).host; const hostB = new URL(b.url).host;
-  const tokenA = stored[`__hub_${hostA}:device-token`]; const tokenB = stored[`__hub_${hostB}:device-token`];
+  const tokenA = stored[`__hub_${consoleTokenKey(a.url, 'hub-a')}`]; const tokenB = stored[`__hub_${consoleTokenKey(b.url, 'hub-b')}`];
   assert.ok(tokenA && tokenB && tokenA !== tokenB, '两台控制台各一份凭证');
   const sessionOn = async (base, token) => (await fetch(`${base}/api/mobile/session`, { headers: { 'x-device-token': token } })).status;
   assert.equal(await sessionOn(a.url, tokenA), 200);
@@ -442,7 +439,7 @@ test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离�
   assert.equal(await page.locator('#settings-console [data-console-origin]').count(), 2);
   await page.locator(removeB).click();
   await page.waitForFunction(() => document.querySelectorAll('#settings-console [data-console-origin]').length === 1);
-  assert.equal(await page.evaluate(k => sessionStorage.getItem(k), `__hub_${hostB}:device-token`), null);
+  assert.equal(await page.evaluate(k => sessionStorage.getItem(k), `__hub_${consoleTokenKey(b.url, 'hub-b')}`), null);
 
   // 重启 App（进程被杀 = 会话解锁标记失效）：先解锁，解锁后首屏是控制台列表，点选才进入。
   await page.evaluate(() => sessionStorage.setItem('__hub_session', '0'));
@@ -607,8 +604,7 @@ test('浏览器：添加控制台填名称→列表显示名称与地址副标�
   await page.waitForFunction(() => !document.getElementById('bind-card').hidden);
   const host = new URL(a.url).host;
   await page.locator('#console-custom-name').fill('我的书房主机');
-  await page.locator('#base-url').fill(a.url);
-  await page.locator('#bind-payload').fill(a.deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, a.deviceAuth.createBinding('admin', { vpn: { route: a.url, peerId: 'name-peer', fp: 'name-fingerprint' } }).qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // #906 Android 推送/通知原生桥顶层隔离与 App 插件面板解封回归：
 // 1) 原生 Java 源码零 addJavascriptInterface，仅走 WebMessageListener + 严格顶层 HTTPS origin + isMainFrame 校验，不可用时不回退全局桥；
 // 2) H5 隔离能力判定（普通浏览器 / 新版隔离壳放行；旧版未隔离全局桥 / isolated:false / 异常标记全部 fail-closed 拒载 iframe）；
@@ -301,7 +302,7 @@ async function swipeOn(page, cdp, selector, dx) {
 
 async function bindAndOpenSession(page, url, deviceAuth) {
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await expect(page.locator('#bind-status')).toContainText('绑定成功');
   await page.locator('#unlock').click();
@@ -454,7 +455,7 @@ test('浏览器回归 ③：时序核验——顶层桥经 DOCUMENT_START_SCRIPT
   const pushUploads = [];
   page.on('pageerror', err => pageErrors.push(err.message));
   page.on('request', req => {
-    if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/mobile/push-token') {
+    if (req.method() === 'POST' && new URL(req.url()).pathname.endsWith('/api/mobile/push-token')) {
       pushUploads.push(req.postDataJSON());
     }
   });
@@ -488,8 +489,7 @@ test('浏览器回归 ③：时序核验——顶层桥经 DOCUMENT_START_SCRIPT
 
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => !document.getElementById('bind-card').hidden);
-  await page.locator('#base-url').fill(url);
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await expect(page.locator('#bind-status')).toContainText('绑定成功');
   await page.locator('#unlock').click();
