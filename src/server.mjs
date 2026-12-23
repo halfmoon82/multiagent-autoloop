@@ -378,6 +378,17 @@ function originAllowed(origin, host, publicHost) {
   if (publicHost && host === publicHost) return origin === publicOrigin;
   return origin === `http://${host}` || origin === `https://${host}` || origin === publicOrigin;
 }
+function revokeRequestMeta(req, channel) {
+  const xff = req.headers['x-forwarded-for'];
+  return {
+    channel,
+    remoteAddress: String(req.socket?.remoteAddress || ''),
+    forwardedFor: Array.isArray(xff) ? xff.join(',') : String(xff || ''),
+    userAgent: String(req.headers['user-agent'] || ''),
+    clientTag: String(req.headers['x-nomoto-client'] || ''),
+  };
+}
+
 function checkWrite(req, publicHost = null) {
   const origin = req.headers.origin;
   if (origin && !originAllowed(origin, req.headers.host, publicHost)) throw new RequestError(403, '拒绝跨站操作');
@@ -2317,7 +2328,7 @@ async function handleApi(config, req, res, url) {
         throw new RequestError(403, '设备令牌只能撤销本设备自身');
       }
       return jsonResponse(res, 200, {
-        device: config.deviceAuth.revokeDevice(selfDevice.id, { type: 'device', deviceId: selfDevice.id, token: deviceToken }),
+        device: config.deviceAuth.revokeDevice(selfDevice.id, { type: 'device', deviceId: selfDevice.id, token: deviceToken, meta: revokeRequestMeta(req, 'self-revoke-api') }),
       });
     }
     if (url.pathname === '/api/mobile/session' && url.searchParams.get('probe') === '1') {
@@ -2963,7 +2974,7 @@ async function handleApi(config, req, res, url) {
     }
     if (req.method === 'POST' && url.pathname === '/api/devices/bind') return jsonResponse(res, 201, config.deviceAuth.bindDevice(body));
     let deviceMatch;
-    if (req.method === 'POST' && (deviceMatch = url.pathname.match(/^\/api\/devices\/([^/]+)\/revoke$/))) return jsonResponse(res, 200, config.deviceAuth.revokeDevice(decodeURIComponent(deviceMatch[1]), { type: 'admin' }));
+    if (req.method === 'POST' && (deviceMatch = url.pathname.match(/^\/api\/devices\/([^/]+)\/revoke$/))) return jsonResponse(res, 200, config.deviceAuth.revokeDevice(decodeURIComponent(deviceMatch[1]), { type: 'admin', meta: revokeRequestMeta(req, 'admin-api') }));
     if (req.method === 'POST' && (deviceMatch = url.pathname.match(/^\/api\/devices\/([^/]+)\/rename$/))) return jsonResponse(res, 200, config.deviceAuth.renameDevice(decodeURIComponent(deviceMatch[1]), body.name, { type: 'admin' }));
   }
   return false;
