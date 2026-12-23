@@ -191,6 +191,10 @@ test('种子台账 docs/fix-ledger.jsonl：每行合法、回归测试路径真�
     ids.add(entry.id);
     if (entry.supersedes) assert.ok(ids.has(entry.supersedes), `${entry.id} supersedes 未知 id`);
     for (const f of entry.files) assert.ok(existsSync(path.join(repoRoot, f)), `${entry.id} 守护路径不存在：${f}`);
+    const publicText = [entry.title, entry.summary, entry.decisionRef].filter(Boolean).join('\n');
+    assert.doesNotMatch(publicText, /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i, `${entry.id} 不得写入邮箱等联系方式`);
+    assert.doesNotMatch(publicText, /(?<![0-9a-f])1[3-9]\d{9}(?![0-9a-f])/i, `${entry.id} 不得写入手机号`);
+    assert.doesNotMatch(publicText, /\b(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})\b/, `${entry.id} 不得写入内网 IP`);
   }
 });
 

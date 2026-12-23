@@ -381,12 +381,14 @@ export function createPushDispatcher({
     const tag = notifyTag(descriptor, consoleOrigin);
     const notifyId = Number.parseInt(sha256Hex(tag).slice(0, 8), 16) >>> 1;
 
+    const badge = harmonyBadgeField(descriptor);
     const assemble = bodyText => ({
       payload: {
         notification: {
           category: 'WORK',
           title,
           body: bodyText,
+          ...(badge ? { badge } : {}),
           notifyId,
           clickAction: {
             actionType: 1,
@@ -458,13 +460,8 @@ export function createPushDispatcher({
   async function sendToDevice(target, descriptor) {
     try {
       if ((target.platform || 'hms') === 'harmony') {
+        // 角标随 push-type:0 通知体下发；不发 push-type:6（官方 push-type:6 为后台消息，非角标且要求 IM 权益）
         await sendHarmonyWithRetry('0', buildHarmonyMessage(descriptor, target));
-        const badge = harmonyBadgeField(descriptor);
-        if (badge) {
-          try {
-            await sendHarmonyWithRetry('6', { payload: { badge }, target: { token: [target.pushToken] } });
-          } catch { /* 通知已送达设备，角标失败不回退去重键防重复弹通知 */ }
-        }
       } else {
         try { await sendOnce(target, descriptor, false); }
         catch (error) {

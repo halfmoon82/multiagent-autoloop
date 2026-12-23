@@ -46,7 +46,7 @@ export async function runHarmonyTopbarSpec({ page, url, assertNoOverflow, pageEr
         addOption: consoleSelect?.lastElementChild?.textContent,
         note: [...summary.querySelectorAll('.metric')].find(el => el.querySelector('.metric-label')?.textContent === '今日完成')?.querySelector('.metric-note')?.textContent,
         spending: summary.previousElementSibling?.textContent,
-        notification: document.querySelector('[data-harmony-topbar-action="notification"]')?.dataset.permission,
+        notificationAbsent: !document.querySelector('[data-harmony-topbar-action="notification"]'),
       };
       count.textContent = original.count;
       clear.hidden = original.hidden;
@@ -60,8 +60,22 @@ export async function runHarmonyTopbarSpec({ page, url, assertNoOverflow, pageEr
     assert.equal(layout.addOption, '＋ 添加控制台');
     assert.equal(layout.note, '今天已完成的轮次');
     assert.match(layout.spending, /今日费用.+Token/);
-    assert.equal(layout.notification, 'granted');
+    assert.equal(layout.notificationAbsent, true, '手机顶栏不要通知按钮');
   }
+  await page.setViewportSize({ width: 740, height: 700 });
+  await page.waitForTimeout(100);
+  const settingsVisibleAt740 = await page.evaluate(() => {
+    const b = document.querySelector('[data-harmony-topbar-action="settings"]');
+    const r = b.getBoundingClientRect();
+    return !b.disabled && r.left >= 0 && r.right <= window.innerWidth;
+  });
+  assert.equal(settingsVisibleAt740, true, '740px 宽度下设置按钮必须完整露在屏幕内');
+  await page.evaluate(() => { document.querySelector('.topbar').scrollLeft = 0; });
+  await page.evaluate(() => { document.querySelector('#connection').click(); });
+  await page.waitForFunction(() => !document.getElementById('harmony-conn-help')?.hidden);
+  assert.match(await page.locator('#harmony-conn-help').innerText(), /经官方中转/);
+  await page.evaluate(() => { document.querySelector('#connection').click(); });
+  await page.waitForFunction(() => document.getElementById('harmony-conn-help')?.hidden === true);
   await page.setViewportSize({ width: 416, height: 608 });
   await page.evaluate(() => { document.querySelector('.topbar').scrollLeft = 220; });
   await page.waitForFunction(() => document.querySelector('.topbar').scrollLeft > 0);
@@ -79,9 +93,10 @@ export async function runHarmonyTopbarSpec({ page, url, assertNoOverflow, pageEr
     const select = document.querySelector('#harmony-console-select');
     select.value = select.lastElementChild.value;
     select.dispatchEvent(new Event('change'));
-    for (const action of ['downloads', 'notification', 'settings']) document.querySelector(`[data-harmony-topbar-action="${action}"]`).click();
+    for (const action of ['downloads', 'settings']) document.querySelector(`[data-harmony-topbar-action="${action}"]`).click();
   });
-  await page.waitForFunction(() => ['add-console', 'downloads', 'notification', 'settings'].every(action => window.topbarActions.some(item => item.action === action)));
+  await page.waitForFunction(() => ['add-console', 'downloads', 'settings'].every(action => window.topbarActions.some(item => item.action === action)));
+  assert.equal(await page.evaluate(() => window.topbarActions.some(item => item.action === 'notification')), false);
   for (const [routeState, offline, text] of [['p2p', false, '点对点'], ['relay', false, '官方中转'], ['', false, '在线'], ['offline', true, '已断开']]) {
     await page.evaluate(({ routeState, offline }) => Object.assign(window.topbarState, { routeState, offline }), { routeState, offline });
     await page.waitForFunction(text => document.querySelector('#connection')?.textContent === text, text);
