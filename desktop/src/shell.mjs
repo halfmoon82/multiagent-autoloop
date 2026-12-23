@@ -612,7 +612,7 @@ function mountShellUi() {
       const armed = pendingUnbindId === item.id;
       unbindBtn.dataset.confirm = armed ? '1' : '';
       unbindBtn.textContent = armed ? '确认解绑？' : '解绑';
-      unbindBtn.addEventListener('click', () => {
+      unbindBtn.addEventListener('click', async () => {
         const step = unbindConfirmStep(pendingUnbindId, item.id);
         clearUnbindConfirm();
         pendingUnbindId = step.armedId;
@@ -625,7 +625,8 @@ function mountShellUi() {
           renderConsoleList(currentState);
           return;
         }
-        void controller.unbindConsole(item.id);
+        try { await controller.unbindConsole(item.id); } catch { /* 解绑失败保留列表供重试 */ }
+        if (currentState) renderConsoleList(currentState);
       });
       actions.appendChild(unbindBtn);
 

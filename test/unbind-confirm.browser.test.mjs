@@ -79,6 +79,7 @@ test('浏览器 Mac 管理页解绑：第一次点只提示确认不撤销，4 �
   await btn(0).click();
   await page.waitForFunction(() => window.__unbindCalls.length === 1);
   assert.equal(await page.evaluate(() => window.__unbindCalls[0]), 'con_mac_1');
+  await page.waitForFunction(() => document.querySelectorAll('#console-list button.danger-text')[0]?.textContent === '解绑');
   await context.close();
 });
 
