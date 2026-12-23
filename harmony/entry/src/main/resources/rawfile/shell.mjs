@@ -55,6 +55,11 @@ function formatQrUnavailableError(code, fallback) {
   return sanitizeBindError(code, fallback);
 }
 
+export function unbindConfirmStep(currentArmedId, clickedId) {
+  if (currentArmedId === clickedId) return { armedId: null, confirmed: true };
+  return { armedId: clickedId, confirmed: false };
+}
+
 export function isValidHarmonyBindInput(raw) {
   if (typeof raw !== 'string') return false;
   const value = raw.trim();
@@ -211,6 +216,12 @@ export function mountHarmonyShellDom() {
   let notificationEnabled = null;
   let notificationBusy = false;
   let consoleOptionsSig = '';
+  let pendingUnbindId = null;
+  let unbindConfirmTimer = null;
+  const clearUnbindConfirm = () => {
+    if (unbindConfirmTimer) clearTimeout(unbindConfirmTimer);
+    unbindConfirmTimer = null;
+  };
 
   function setBindMode(remote) {
     const wifi = $('bind-wifi');
@@ -333,9 +344,23 @@ export function mountHarmonyShellDom() {
         const revokeBtn = document.createElement('button');
         revokeBtn.type = 'button';
         revokeBtn.className = 'btn-sm';
-        revokeBtn.textContent = '解绑';
+        const armed = pendingUnbindId === tab.consoleId;
+        revokeBtn.dataset.confirm = armed ? '1' : '';
+        revokeBtn.textContent = armed ? '确认解绑？' : '解绑';
         revokeBtn.addEventListener('click', async () => {
-          await ctrl.unbindConsole(tab.consoleId);
+          const step = unbindConfirmStep(pendingUnbindId, tab.consoleId);
+          clearUnbindConfirm();
+          pendingUnbindId = step.armedId;
+          if (!step.confirmed) {
+            unbindConfirmTimer = setTimeout(() => {
+              pendingUnbindId = null;
+              unbindConfirmTimer = null;
+              renderShellState();
+            }, 4000);
+            renderShellState();
+            return;
+          }
+          try { await ctrl.unbindConsole(tab.consoleId); } catch { /* 撤销失败保留列表供重试 */ }
           renderShellState();
         });
         row.append(openBtn, revokeBtn);

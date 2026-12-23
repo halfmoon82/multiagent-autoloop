@@ -53,6 +53,11 @@ async function detectQrTextsFromBitmap(source) {
   throw new Error('BARCODE_UNSUPPORTED');
 }
 
+export function unbindConfirmStep(currentArmedId, clickedId) {
+  if (currentArmedId === clickedId) return { armedId: null, confirmed: true };
+  return { armedId: clickedId, confirmed: false };
+}
+
 export function formatShellPermissionState(permission, uiMode = 'tabs', detail = null) {
   const state = permission === 'granted' ? 'granted' : (permission === 'denied' ? 'denied' : 'unknown');
   const alertStyle = String(detail?.alertStyle ?? '').trim().toLowerCase();
@@ -243,6 +248,12 @@ function mountShellUi() {
   };
 
   let currentState = null;
+  let pendingUnbindId = null;
+  let unbindConfirmTimer = null;
+  const clearUnbindConfirm = () => {
+    if (unbindConfirmTimer) clearTimeout(unbindConfirmTimer);
+    unbindConfirmTimer = null;
+  };
   let activeScanStop = null;
   let downloadsFeedbackTimer = null;
   let lastDownloadsStructureKey = '';
@@ -598,8 +609,22 @@ function mountShellUi() {
       const unbindBtn = document.createElement('button');
       unbindBtn.type = 'button';
       unbindBtn.className = 'btn-sm danger-text';
-      unbindBtn.textContent = '解绑';
+      const armed = pendingUnbindId === item.id;
+      unbindBtn.dataset.confirm = armed ? '1' : '';
+      unbindBtn.textContent = armed ? '确认解绑？' : '解绑';
       unbindBtn.addEventListener('click', () => {
+        const step = unbindConfirmStep(pendingUnbindId, item.id);
+        clearUnbindConfirm();
+        pendingUnbindId = step.armedId;
+        if (!step.confirmed) {
+          unbindConfirmTimer = setTimeout(() => {
+            pendingUnbindId = null;
+            unbindConfirmTimer = null;
+            if (currentState) renderConsoleList(currentState);
+          }, 4000);
+          renderConsoleList(currentState);
+          return;
+        }
         void controller.unbindConsole(item.id);
       });
       actions.appendChild(unbindBtn);
