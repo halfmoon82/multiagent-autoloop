@@ -750,6 +750,7 @@ export function buildIndexPageArkTs({ webDebugging = isHarmonyWebDebugEnabled() 
     `  @State failedConsoleId: string = '';`,
     `  @State loadErrorText: string = '';`,
     `  @State shellHeight: number | string = '100%';`,
+    `  @State fontScalePercent: number = 100;`,
     `  @State promptMessage: string = '';`,
     `  @State promptValue: string = '';`,
     `  private fallbackWebController: webview.WebviewController = new webview.WebviewController();`,
@@ -836,6 +837,7 @@ export function buildIndexPageArkTs({ webDebugging = isHarmonyWebDebugEnabled() 
     `    this.hotTabs = rt.getTabPool().listTabs().filter((item: ConsoleTabState) => item.hot);`,
     `    this.activeConsoleId = rt.getTabPool().getActiveConsoleId() ?? '';`,
     `    this.shellHeight = rt.getShellBarHeightVp();`,
+    `    this.fontScalePercent = Math.round((rt.getNativeBridge().getFontScale() || 1) * 100);`,
     `  }`,
     ``,
     `  aboutToAppear(): void {`,
@@ -876,6 +878,7 @@ export function buildIndexPageArkTs({ webDebugging = isHarmonyWebDebugEnabled() 
     `        controller: this.resolveShellController(),`,
     `      })`,
     `        .javaScriptAccess(true)`,
+    `        .textZoomRatio(this.fontScalePercent)`,
     `        .domStorageAccess(true)`,
     `        .fileAccess(false)`,
     `        .onConfirm((event) => {`,
@@ -920,6 +923,7 @@ export function buildIndexPageArkTs({ webDebugging = isHarmonyWebDebugEnabled() 
     `              controller: this.resolveTabController(tab),`,
     `            })`,
     `              .javaScriptAccess(true)`,
+    `              .textZoomRatio(this.fontScalePercent)`,
     `              .domStorageAccess(true)`,
     `              .fileAccess(false)`,
     `              .onConfirm((event) => {`,
@@ -1347,11 +1351,33 @@ export async function verifyHarmonyContract({ repoRoot = DEFAULT_REPO_ROOT } = {
     throw new Error('NativeCapabilities 顶层 nomoto://console 守卫异常');
   }
   const bareBridge = nativeMod.createNativeCapabilitiesBridge();
+  await bareBridge.ready;
   const bareAuth = await bareBridge.invoke({ isMainFrame: true, origin: 'nomoto://console' }, 'authenticateBiometric');
-  if (bareAuth?.ok !== false || bareBridge.canAccess() !== false) {
-    throw new Error('NativeCapabilities 默认生物识别未做到 fail-closed');
+  if (bareAuth?.ok !== false || bareBridge.canAccess() !== true || bareBridge.getStartupLockState().enabled !== false) {
+    throw new Error('NativeCapabilities 默认启动锁应为关闭，且生物识别 Kit 不可用时认证本身必须 fail-closed');
   }
-  await bareBridge.setDevicePreferences({ isMainFrame: true, origin: 'nomoto://console' }, { biometricEnabled: false });
+  const makeMemPrefs = map => ({
+    open: async () => ({
+      get: async (k, d) => (map.has(k) ? map.get(k) : d),
+      put: async (k, v) => { map.set(k, v); },
+      flush: async () => {},
+    }),
+  });
+  const sharedPrefs = new Map();
+  const lockBridge = nativeMod.createNativeCapabilitiesBridge({
+    preferencesApi: makeMemPrefs(sharedPrefs),
+    hasSystemCredential: async () => true,
+    biometricVerify: async () => ({ ok: true, method: 'PIN' }),
+  });
+  await lockBridge.ready;
+  const lockOn = await lockBridge.setDevicePreferences({ isMainFrame: true, origin: 'nomoto://console' }, { startupLockEnabled: true });
+  if (!lockOn?.ok || lockBridge.canAccess() !== true) throw new Error('NativeCapabilities 验证通过后应开启启动锁并直接进入');
+  const lockedCold = nativeMod.createNativeCapabilitiesBridge({ preferencesApi: makeMemPrefs(sharedPrefs) });
+  await lockedCold.ready;
+  if (lockedCold.getStartupLockState().enabled !== true || lockedCold.canAccess() !== false) {
+    throw new Error('NativeCapabilities 开启启动锁后冷启动必须 fail-closed');
+  }
+  await bareBridge.setDevicePreferences({ isMainFrame: true, origin: 'nomoto://console' }, { startupLockEnabled: false });
   const bareOpAuth = await bareBridge.invoke(
     { isMainFrame: true, origin: 'nomoto://console' },
     'authenticateOperationBiometric',

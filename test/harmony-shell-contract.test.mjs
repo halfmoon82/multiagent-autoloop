@@ -415,7 +415,9 @@ test('NativeCapabilities P1-2：默认生物识别必须 fail-closed，且 userA
   assert.equal(bareBridge.canAccess(), false);
   const defaultAuth = await bareBridge.invoke(mainFrame, 'authenticateBiometric');
   assert.equal(defaultAuth.ok, false, '未接入真实 userAuth 时默认生物识别必须 fail-closed');
-  assert.equal(bareBridge.canAccess(), false);
+  await bareBridge.ready;
+  assert.equal(bareBridge.getStartupLockState().enabled, false, 'PRD 默认启动锁关闭');
+  assert.equal(bareBridge.canAccess(), true, '默认未开启启动锁时可直接访问，认证动作本身仍 fail-closed');
   await assert.rejects(
     () => bareBridge.invoke(mainFrame, 'storeConsoleCredential', { consoleId: 'c-1', deviceToken: 'tok-1' }),
     /ASSET_STORE_UNAVAILABLE/,
@@ -471,8 +473,10 @@ test('NativeCapabilities P1-2：默认生物识别必须 fail-closed，且 userA
     },
   };
   const sentPush = [];
+  const lockKv = new Map([['startupLockEnabled', true]]);
   const kitBridge = nativeMod.createNativeCapabilitiesBridge({
     context: { abilityInfo: { bundleName: 'cool.autoloop.console.hm' } },
+    preferencesApi: { open: async () => ({ get: async (k, d) => (lockKv.has(k) ? lockKv.get(k) : d), put: async (k, v) => { lockKv.set(k, v); }, flush: async () => {} }) },
     userAuthApi: mockUserAuth,
     pushApi: mockPush,
     scanBarcodeApi: mockScanBarcode,
@@ -760,6 +764,7 @@ test('EntryAbility P1-1 端到端接线：loadContent(pages/Index)、注册 wind
   }
 
   // 验证页面状态订阅与冷启动重启恢复：新起 EntryAbility 仅共享硬件 AssetStore，解锁后自动恢复已绑定控制台保活标签与令牌
+  await proxyEntry.obj.setDevicePreferences({ startupLockSkip: true });
   assert.equal(runtime.getShellBarHeightVp(), 0, '解锁且有活跃在线标签时网页统一承载 57px 顶栏');
   proxyEntry.obj.setShellOverlayExpanded(true);
   assert.equal(runtime.getShellBarHeightVp(), '100%', '打开绑定/弹窗浮层时壳 Web 扩展为 100%');

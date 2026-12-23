@@ -701,6 +701,7 @@ test('覆盖安装沿用已存绑定，系统验证失败保持锁定，成功�
   await previous.load();
   const { console: original } = await previous.bindConsole({ bindCode: consoleServer.createBinding().qrPayload });
   const storedToken = previous.getDeviceToken(original.id);
+  previous.setSettings({ startupLockEnabled: true, startupLockPromptedVersion: 'test-version' });
 
   const bindingStore = createBindingStore({ dir, safeStorage });
   const fake = createFakeElectron();
@@ -1814,6 +1815,7 @@ test('菜单栏未读等待定位回执，离线保留，待办结案、全部�
   const store = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
   await store.load();
   const { console: con } = await store.bindConsole({ bindCode: server.createBinding().qrPayload });
+  store.setSettings({ startupLockEnabled: true, startupLockPromptedVersion: 'test-version' });
   const fake = createFakeElectron();
   let sessionsOffline = false;
   const app = createDesktopApp({ bindingStore: store, electron: fake.electron,
@@ -2204,6 +2206,7 @@ test('#1068 真机断点回归：关窗常驻+遮罩唤醒、冷开单次派发�
   assert.ok(dialogMessages.some(m => /未绑定|已失效/.test(m.message || '')), '来源未绑定时应给出清晰用户提示');
 
   // 场景 8：锁定态下派发通知路由不得绕过解锁，并给出解锁提示
+  store.setSettings({ startupLockEnabled: true, startupLockPromptedVersion: 'test-version' });
   const lockedFake = createFakeElectron();
   const lockedDialogs = [];
   lockedFake.electron.dialog = { showMessageBox: async (_w, opts) => { lockedDialogs.push(opts); return { response: 0 }; } };

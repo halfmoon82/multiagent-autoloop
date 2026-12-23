@@ -139,6 +139,13 @@ export function buildArtifactPreviewSrcdoc(html) {
   return `${cspMeta}${source}`;
 }
 
+export function harmonyShellScreen(state) {
+  if (!state || state.startupReady === false) return 'loading';
+  if (state.startupGuideNeeded) return 'guide';
+  if (!state.unlocked) return 'locked';
+  return 'main';
+}
+
 export function createHarmonyShellController({ bridge }) {
   if (!bridge) throw new TypeError('createHarmonyShellController 需要原生壳桥接对象');
   return {
@@ -279,13 +286,27 @@ export function mountHarmonyShellDom() {
       setBindMode(true);
     }
 
+    const screen = harmonyShellScreen(state);
+    const viewLoading = $('view-startup-loading');
+    const viewGuide = $('view-startup-guide');
     const viewLocked = $('view-locked');
     const viewBind = $('view-bind-console');
     const hostSlot = $('arkweb-host-slot');
-    if (viewLocked) viewLocked.hidden = Boolean(state.unlocked);
-    const shouldShowBind = state.unlocked && (tabs.length === 0 || showBindOverlay);
+    if (viewLoading) viewLoading.hidden = screen !== 'loading';
+    if (viewGuide) viewGuide.hidden = screen !== 'guide';
+    if (viewLocked) viewLocked.hidden = screen !== 'locked';
+    const shouldShowBind = screen === 'main' && (tabs.length === 0 || showBindOverlay);
     if (viewBind) viewBind.hidden = !shouldShowBind;
-    if (hostSlot) hostSlot.hidden = !state.unlocked || shouldShowBind || !activeTab;
+    if (hostSlot) hostSlot.hidden = screen !== 'main' || shouldShowBind || !activeTab;
+    if (screen !== 'main') {
+      if (prefsPanel) prefsPanel.hidden = true;
+      if (downloadsPopup) downloadsPopup.hidden = true;
+      if (previewPanel) previewPanel.hidden = true;
+    }
+    if (screen !== 'locked') {
+      const lockStatus = $('unlock-status');
+      if (lockStatus && screen !== 'loading') lockStatus.textContent = '';
+    }
     syncOverlayExpansion();
 
     const consoleSelect = $('shell-console-select');
@@ -299,12 +320,12 @@ export function mountHarmonyShellDom() {
       consoleSelect.value = showBindOverlay ? '' : state.activeConsoleId || '';
     }
     const tabbar = $('tabbar');
-    if (tabbar) tabbar.hidden = Boolean(state.unlocked && activeTab && !showBindOverlay && !state.shellOverlayExpanded);
+    if (tabbar) tabbar.hidden = screen !== 'main' || Boolean(activeTab && !showBindOverlay && !state.shellOverlayExpanded);
 
     const offlineBanner = $('offline-banner');
     const offlineText = $('offline-banner-text');
     if (offlineBanner) {
-      offlineBanner.hidden = !activeTab || !activeTab.offline;
+      offlineBanner.hidden = screen !== 'main' || !activeTab || !activeTab.offline;
       if (activeTab?.offline && offlineText) {
         // 离线计时统一（PRD R1）：原生侧满约 15 秒才置 offline；按原因写手机网络不通或控制台没有回应。
         offlineText.textContent = globalThis.navigator?.onLine === false
@@ -670,8 +691,11 @@ export function mountHarmonyShellDom() {
     if (!prefsPanel.hidden) {
       try {
         const prefs = await ctrl.getDevicePreferences();
-        if ($('chk-biometric') && typeof prefs?.biometricEnabled === 'boolean') {
-          $('chk-biometric').checked = prefs.biometricEnabled;
+        if ($('chk-startup-lock') && typeof prefs?.startupLockEnabled === 'boolean') {
+          $('chk-startup-lock').checked = prefs.startupLockEnabled;
+        }
+        if ($('sel-font-scale') && typeof prefs?.fontScale === 'number') {
+          $('sel-font-scale').value = String(prefs.fontScale);
         }
         if ($('harmony-push-classification')) {
           $('harmony-push-classification').textContent = formatSelfClassificationText(prefs?.harmonySelfClassification);
@@ -683,11 +707,51 @@ export function mountHarmonyShellDom() {
     if (prefsPanel) prefsPanel.hidden = true;
     syncOverlayExpansion();
   });
-  $('chk-biometric')?.addEventListener('change', async ev => {
-    await ctrl.setDevicePreferences({ biometricEnabled: Boolean(ev.target?.checked) });
+  $('btn-startup-lock-enable')?.addEventListener('click', async () => {
+    const statusEl = $('startup-guide-status');
+    const btn = $('btn-startup-lock-enable');
+    if (btn) btn.disabled = true;
+    if (statusEl) statusEl.textContent = '正在调起系统验证…';
+    try {
+      const res = await ctrl.setDevicePreferences({ startupLockEnabled: true });
+      if (!res?.ok) {
+        if (statusEl) statusEl.textContent = res?.error || '未完成验证，启动锁未开启';
+      } else {
+        if (statusEl) statusEl.textContent = '';
+        showBindOverlay = false;
+      }
+      renderShellState();
+    } catch (err) {
+      if (statusEl) statusEl.textContent = err?.message || '未完成验证，启动锁未开启';
+    } finally { if (btn) btn.disabled = false; }
+  });
+
+  $('btn-startup-lock-skip')?.addEventListener('click', async () => {
+    const btn = $('btn-startup-lock-skip');
+    if (btn) btn.disabled = true;
+    try {
+      await ctrl.setDevicePreferences({ startupLockSkip: true });
+      showBindOverlay = false;
+      renderShellState();
+    } catch (err) {
+      const statusEl = $('startup-guide-status');
+      if (statusEl) statusEl.textContent = err?.message || '保存失败，请重试';
+    } finally { if (btn) btn.disabled = false; }
+  });
+
+  $('chk-startup-lock')?.addEventListener('change', async ev => {
+    const checked = Boolean(ev.target?.checked);
+    const res = await ctrl.setDevicePreferences({ startupLockEnabled: checked });
+    const statusEl = $('startup-lock-pref-status');
+    if (!res?.ok) {
+      if (ev.target) ev.target.checked = !checked;
+      if (statusEl) statusEl.textContent = res?.error || '未完成验证，启动锁未开启';
+    } else if (statusEl) statusEl.textContent = '';
+    renderShellState();
   });
   $('sel-font-scale')?.addEventListener('change', async ev => {
-    await ctrl.setDevicePreferences({ fontScale: Number(ev.target?.value || 1) });
+    const res = await ctrl.setDevicePreferences({ fontScale: Number(ev.target?.value || 1) });
+    if (res?.fontScale && $('sel-font-scale')) $('sel-font-scale').value = String(res.fontScale);
   });
   $('btn-harmony-check-update')?.addEventListener('click', async () => {
     const statusEl = $('harmony-update-status');

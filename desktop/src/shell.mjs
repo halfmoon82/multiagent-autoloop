@@ -193,6 +193,13 @@ function mountShellUi() {
     btnSwitchTab: $('btn-switch-tab'),
     stage: $('shell-stage'),
     viewLocked: $('view-locked'),
+    viewStartupGuide: $('view-startup-guide'),
+    startupGuideEnable: $('startup-guide-enable'),
+    startupGuideSkip: $('startup-guide-skip'),
+    startupGuideStatus: $('startup-guide-status'),
+    chkStartupLock: $('chk-startup-lock'),
+    selFontScale: $('sel-font-scale'),
+    startupLockStatus: $('startup-lock-status'),
     unlock: $('unlock-app'),
     unlockStatus: $('unlock-status'),
     viewFirst: $('view-bind-first'),
@@ -696,7 +703,10 @@ function mountShellUi() {
     els.chkLaunchLogin.checked = Boolean(state.settings?.launchAtLogin);
 
     const hasBindings = (state.consoles || []).length > 0;
-    els.btnGoBind.hidden = !hasBindings || state.uiMode === 'locked';
+    els.btnGoBind.hidden = !hasBindings || state.uiMode === 'locked' || state.uiMode === 'startup-guide';
+    els.tabbar.hidden = state.uiMode === 'locked' || state.uiMode === 'startup-guide';
+    if (els.chkStartupLock && document.activeElement !== els.chkStartupLock) els.chkStartupLock.checked = Boolean(state.settings?.startupLockEnabled);
+    if (els.selFontScale && document.activeElement !== els.selFontScale) els.selFontScale.value = String(state.settings?.fontScale || 1);
     renderTabs(state);
     renderDownloads(state);
 
@@ -710,7 +720,7 @@ function mountShellUi() {
       els.btnNotifyPerm.textContent = permView.pillText;
     }
     els.notifyBanner.dataset.state = permView.state;
-    els.notifyBanner.hidden = !permView.showBanner;
+    els.notifyBanner.hidden = !permView.showBanner || state.uiMode === 'locked' || state.uiMode === 'startup-guide';
     if (els.notifyBannerText && permView.bannerText) {
       els.notifyBannerText.textContent = permView.bannerText;
     }
@@ -730,6 +740,7 @@ function mountShellUi() {
 
     els.viewFirst.hidden = state.uiMode !== 'bind-first';
     els.viewLocked.hidden = state.uiMode !== 'locked';
+    els.viewStartupGuide.hidden = state.uiMode !== 'startup-guide';
     els.viewMulti.hidden = state.uiMode !== 'manage';
     els.stage.hidden = state.uiMode === 'tabs';
     if (state.uiMode === 'manage') {
@@ -902,6 +913,37 @@ function mountShellUi() {
     if (currentState?.activeConsoleId) void controller.reconnectTab(currentState.activeConsoleId);
   });
   els.btnSwitchTab?.addEventListener('click', () => { void controller.showManageView(); });
+  els.startupGuideEnable?.addEventListener('click', async () => {
+    els.startupGuideEnable.disabled = true;
+    els.startupGuideSkip.disabled = true;
+    setStatus(els.startupGuideStatus, '正在调起系统验证…');
+    try {
+      const res = await api.setLocalPreferences?.({ startupLockEnabled: true });
+      if (!res?.ok) setStatus(els.startupGuideStatus, res?.error || '未完成验证，启动锁未开启', true);
+      else setStatus(els.startupGuideStatus, '');
+    } catch { setStatus(els.startupGuideStatus, '无法打开系统验证，请重试。', true); }
+    finally { els.startupGuideEnable.disabled = false; els.startupGuideSkip.disabled = false; }
+  });
+  els.startupGuideSkip?.addEventListener('click', async () => {
+    els.startupGuideSkip.disabled = true;
+    try { await api.setLocalPreferences?.({ startupLockSkip: true }); }
+    catch { setStatus(els.startupGuideStatus, '保存本机偏好失败，请重试。', true); }
+    finally { els.startupGuideSkip.disabled = false; }
+  });
+  els.chkStartupLock?.addEventListener('change', async () => {
+    setStatus(els.startupLockStatus, '');
+    try {
+      const res = await api.setLocalPreferences?.({ startupLockEnabled: Boolean(els.chkStartupLock.checked) });
+      if (!res?.ok) {
+        els.chkStartupLock.checked = Boolean(res?.settings?.startupLockEnabled);
+        setStatus(els.startupLockStatus, res?.error || '未完成验证，启动锁未开启', true);
+      }
+    } catch { setStatus(els.startupLockStatus, '设置失败，请重试。', true); }
+  });
+  els.selFontScale?.addEventListener('change', async () => {
+    try { await api.setLocalPreferences?.({ fontScale: Number(els.selFontScale.value) }); }
+    catch { setStatus(els.startupLockStatus, '字号设置失败，请重试。', true); }
+  });
   els.chkLaunchLogin.addEventListener('change', () => {
     void controller.setLaunchAtLogin(els.chkLaunchLogin.checked);
   });

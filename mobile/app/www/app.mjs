@@ -8,8 +8,9 @@ import {
   createPullRefreshGesture, createVersionWatcher, extractMobileAssetVersion, isBundledShell,
   readSessionValue, writeSessionValue, restoreTab, REFRESH_TAB_KEY, REFRESH_VERSION_KEY,
   reloadAfterReconnect, TAB_REFRESH_EVENT, createAutoRefresher,
-  resolveConsoleRouteLabel,
+  resolveConsoleRouteLabel, normalizeAndroidStartupLock, decideStartupLockEnable,
 } from './shell.mjs';
+import { readAppVersion } from './update.mjs';
 import { createScanSession, createUserMediaCamera, SCAN_MESSAGES } from './scan.mjs';
 import { createNativeScanSession, nativeScanBridge } from './native-scan.mjs';
 import { pickBrowserImage } from './album.mjs';
@@ -144,6 +145,9 @@ function boot() {
   const $ = id => document.getElementById(id);
   const els = {
     lockScreen: $('lock-screen'), appMain: $('app-main'),
+    startupLoadingCard: $('startup-loading-card'), startupGuideCard: $('startup-guide-card'),
+    startupGuideEnable: $('startup-guide-enable'), startupGuideSkip: $('startup-guide-skip'), startupGuideStatus: $('startup-guide-status'),
+    chkStartupLock: $('chk-startup-lock'), startupLockStatus: $('startup-lock-status'),
     bindCard: $('bind-card'), unlockCard: $('unlock-card'), toast: $('toast'),
     baseUrl: $('base-url'), bindName: $('bind-name'), bindPayload: $('bind-payload'), bindSubmit: $('bind-submit'), bindStatus: $('bind-status'),
     scanBind: $('scan-bind'), albumBind: $('album-bind'), scanCancel: $('scan-cancel'), scanVideo: $('scan-video'), scanStatus: $('scan-status'),
@@ -155,6 +159,10 @@ function boot() {
   };
 
   const state = new ShellState();
+  const detectStartupBridge = () => typeof window.AutoloopBiometric?.getStartupLock === 'function';
+  const isAndroidNativeHost = () => detectStartupBridge()
+    || window.Capacitor?.getPlatform?.() === 'android' || window.Capacitor?.platform === 'android';
+  const startupLock = { active: isAndroidNativeHost(), ready: !isAndroidNativeHost(), enabled: false, promptedVersion: '', version: '', hasCredential: false, promptNeeded: false };
   // 原生桥由 Android App（Capacitor 插件）注入；网页回归注入等价的假桥。
   // 原生桥可能在页面脚本之后才被注入（远程页面加载时序），所以每次调用时才去取，不在启动时一次性捕获。
   // 没有桥（普通浏览器）时退回内存，绝不写 localStorage。
@@ -978,12 +986,18 @@ function boot() {
       bound: Boolean(state.token) && !state.needsBind,
       consoles: hub.enabled ? hub.registry.list().length : 0,
       entered: hub.entered, adding: hub.adding, storageFailed: hub.storageFailed,
+      startup: startupLock.active ? { ready: startupLock.ready, enabled: startupLock.enabled, promptNeeded: startupLock.promptNeeded } : null,
     });
     const showMain = screen === 'main' && state.canShowMain();
     if (showMain && !firstRenderMarked) { firstRenderMarked = true; startup.mark('first-render'); }
     els.lockScreen.hidden = showMain;
     els.appMain.hidden = !showMain;
     // 锁屏几态：添加（绑定）卡 / 解锁卡 / 控制台列表，同一时刻只显示一块。
+    if (els.startupLoadingCard) els.startupLoadingCard.hidden = screen !== 'startup-loading';
+    if (els.startupGuideCard) els.startupGuideCard.hidden = screen !== 'startup-guide';
+    if (els.chkStartupLock && document.activeElement !== els.chkStartupLock) els.chkStartupLock.checked = Boolean(startupLock.enabled);
+    const bindHint = document.getElementById('bind-security-hint');
+    if (bindHint) bindHint.hidden = screen !== 'bind';
     els.bindCard.hidden = screen !== 'bind';
     els.unlockCard.hidden = screen !== 'unlock';
     picker.hidden = screen !== 'picker';
@@ -1366,7 +1380,129 @@ function boot() {
   window.addEventListener('pagehide', stopCurrentScan);
   window.addEventListener('beforeunload', stopCurrentScan);
 
+  const refreshStartupPromptFlag = () => {
+    startupLock.promptNeeded = !startupLock.enabled && String(startupLock.promptedVersion || '') !== String(startupLock.version || '');
+  };
+
+  const loadStartupLockPrefs = async () => {
+    for (let i = 0; startupLock.active && !detectStartupBridge() && i < 20; i++) {
+      await new Promise(r => setTimeout(r, 100));
+    }
+    if (!detectStartupBridge()) { startupLock.active = false; startupLock.ready = true; render(); return; }
+    startupLock.active = true;
+    let appVersion = '';
+    try { appVersion = String((await readAppVersion()) || ''); } catch { appVersion = ''; }
+    let raw = null;
+    try { raw = await window.AutoloopBiometric.getStartupLock(); } catch { raw = null; }
+    const norm = normalizeAndroidStartupLock(raw || {});
+    startupLock.enabled = norm.enabled;
+    startupLock.promptedVersion = norm.promptedVersion;
+    startupLock.version = appVersion || norm.version || 'app';
+    startupLock.hasCredential = norm.hasCredential;
+    startupLock.ready = true;
+    refreshStartupPromptFlag();
+    if (!startupLock.enabled) {
+      if (!startupLock.promptNeeded) state.unlockSuccess();
+      else state.lock();
+    } else {
+      state.lock();
+    }
+    render();
+  };
+
+  const persistStartupLock = async (enabled, promptedVersion) => {
+    const res = await window.AutoloopBiometric?.setStartupLock?.(enabled, promptedVersion);
+    if (!res || res.ok !== true) throw new Error(res?.message || '启动锁偏好保存失败');
+    startupLock.enabled = Boolean(res.enabled);
+    startupLock.promptedVersion = String(res.promptedVersion ?? promptedVersion ?? '');
+    refreshStartupPromptFlag();
+  };
+
+  const afterStartupChoice = async () => {
+    state.unlockSuccess();
+    try { await hub.storage?.markSessionUnlocked?.(true); } catch { /* 标记失败只会下次多一次验证 */ }
+    notifyConsoles();
+    if (state.token && hub.registry?.current()) {
+      try { await enterConsole(hub.registry.current()); return; } catch { /* 进入失败回落普通列表页 */ }
+    }
+    render();
+  };
+
+  els.startupGuideSkip?.addEventListener('click', async () => {
+    els.startupGuideSkip.disabled = true;
+    els.startupGuideEnable.disabled = true;
+    if (els.startupGuideStatus) els.startupGuideStatus.textContent = '';
+    try {
+      await persistStartupLock(false, startupLock.version);
+      await afterStartupChoice();
+    } catch (error) {
+      if (els.startupGuideStatus) els.startupGuideStatus.textContent = error?.message || '保存失败，请重试';
+    } finally { els.startupGuideSkip.disabled = false; els.startupGuideEnable.disabled = false; }
+  });
+
+  els.startupGuideEnable?.addEventListener('click', async () => {
+    els.startupGuideEnable.disabled = true;
+    els.startupGuideSkip.disabled = true;
+    try {
+      try { startupLock.hasCredential = Boolean((await window.AutoloopBiometric?.getStartupLock?.())?.hasCredential); } catch { /* 用已读状态 */ }
+      if (!startupLock.hasCredential) {
+        if (els.startupGuideStatus) els.startupGuideStatus.textContent = '请先为设备设置锁屏密码';
+        return;
+      }
+      let verified = false;
+      try { verified = await biometric.verify(); } catch { verified = false; }
+      const decision = decideStartupLockEnable({ hasCredential: true, verified });
+      if (!decision.ok) {
+        if (els.startupGuideStatus) els.startupGuideStatus.textContent = decision.message;
+        return;
+      }
+      try {
+        await persistStartupLock(true, startupLock.version);
+      } catch (error) {
+        if (els.startupGuideStatus) els.startupGuideStatus.textContent = error?.message || '未完成验证，启动锁未开启';
+        return;
+      }
+      await afterStartupChoice();
+    } finally { els.startupGuideEnable.disabled = false; els.startupGuideSkip.disabled = false; }
+  });
+
+  els.chkStartupLock?.addEventListener('change', async () => {
+    const want = Boolean(els.chkStartupLock.checked);
+    els.chkStartupLock.disabled = true;
+    if (els.startupLockStatus) els.startupLockStatus.textContent = '';
+    try {
+      if (!want) {
+        await persistStartupLock(false, startupLock.version);
+        if (els.startupLockStatus) els.startupLockStatus.textContent = '已关闭启动锁，下次冷启动直接进入';
+        render();
+        return;
+      }
+      try { startupLock.hasCredential = Boolean((await window.AutoloopBiometric?.getStartupLock?.())?.hasCredential); } catch { /* 用已读状态 */ }
+      if (!startupLock.hasCredential) {
+        els.chkStartupLock.checked = false;
+        if (els.startupLockStatus) els.startupLockStatus.textContent = '请先为设备设置锁屏密码';
+        return;
+      }
+      let verified = false;
+      try { verified = await biometric.verify(); } catch { verified = false; }
+      const decision = decideStartupLockEnable({ hasCredential: true, verified });
+      if (!decision.ok) {
+        els.chkStartupLock.checked = false;
+        if (els.startupLockStatus) els.startupLockStatus.textContent = decision.message;
+        return;
+      }
+      await persistStartupLock(true, startupLock.version);
+      state.unlockSuccess();
+      try { await hub.storage?.markSessionUnlocked?.(true); } catch { /* 忽略标记失败 */ }
+      if (els.startupLockStatus) els.startupLockStatus.textContent = '已开启启动锁';
+    } catch (error) {
+      els.chkStartupLock.checked = Boolean(startupLock.enabled);
+      if (els.startupLockStatus) els.startupLockStatus.textContent = error?.message || '设置失败，请重试';
+    } finally { els.chkStartupLock.disabled = false; }
+  });
+
   async function tryAutomaticUnlock() {
+    if (startupLock.active) return; // 原生启动锁策略由首屏状态机决定，不在后台自动触发系统验证
     const token = state.token;
     if (!token || state.phase !== 'locked' || !(await biometric.canAutoUnlock())) return;
     if (state.token === token && state.phase === 'locked') els.unlock.click();
@@ -1876,9 +2012,10 @@ function boot() {
         hub.storageFailed = true; // 凭证读写失败 fail-closed 回添加页
         bindMessage = '安全存储读写失败，请重新添加控制台';
       }
+      if (startupLock.active) await loadStartupLockPrefs();
       notifyConsoles();
       // 切换控制台的整页重建：原生进程内会话已解锁时免重复生物识别，直接进入目标控制台。
-      if (!hub.storageFailed && hub.registry.list().length && await keyed.sessionUnlocked()) {
+      if (!hub.storageFailed && hub.registry.list().length && (!startupLock.active || !startupLock.promptNeeded) && await keyed.sessionUnlocked()) {
         state.unlockSuccess();
         if (enterRequested) {
           try { await enterConsole(hub.registry.current()); return; }
@@ -1889,10 +2026,12 @@ function boot() {
       await tryAutomaticUnlock();
       return;
     }
-    if (state.token) return; // 等待期间用户已手动绑定
+    if (startupLock.active) await loadStartupLockPrefs();
+    if (state.token) { render(); return; } // 等待期间用户已手动绑定
     const stored = await tokenStore.get();
     if (typeof stored === 'string' && stored) { state.setToken(stored); render(); await tryAutomaticUnlock(); }
-  })().catch(() => {});
+    else render();
+  })().catch(error => { console.error('[boot]', error?.message || 'boot failed'); render(); });
 }
 
 if (typeof document !== 'undefined') boot();

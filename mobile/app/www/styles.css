@@ -250,3 +250,6 @@ button:disabled { opacity: 0.6; cursor: default; }
   width: 100%; height: 2rem; min-height: 2rem; padding: 0 0.45rem;
   border: 1px solid var(--line); border-radius: 0.5rem; background: #fff;
 }
+
+.startup-guide-actions{display:flex;flex-direction:column;gap:8px}
+.startup-lock-row{display:flex;align-items:center;justify-content:space-between;gap:12px}

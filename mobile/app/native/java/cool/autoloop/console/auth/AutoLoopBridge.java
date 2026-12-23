@@ -62,7 +62,17 @@ public final class AutoLoopBridge {
           + "var p=window.Capacitor&&window.Capacitor.Plugins&&window.Capacitor.Plugins.AutoloopBiometric;"
           + "if(!p)return Promise.resolve(false);"
           + "return p.nativeVerify().then(function(r){return !!(r&&r.ok);})"
-          + ".catch(function(){return false;});}"
+          + ".catch(function(){return false;});},"
+          + "getStartupLock:function(){"
+          + "var p=window.Capacitor&&window.Capacitor.Plugins&&window.Capacitor.Plugins.AutoloopBiometric;"
+          + "if(!p||!p.nativeGetStartupLock)return Promise.resolve({enabled:false,promptedVersion:'',version:'',hasCredential:false});"
+          + "return p.nativeGetStartupLock().then(function(r){return {enabled:!!(r&&r.enabled),promptedVersion:(r&&r.promptedVersion)||'',version:String((r&&r.version)||''),hasCredential:!!(r&&r.hasCredential)};})"
+          + ".catch(function(){return {enabled:false,promptedVersion:'',version:'',hasCredential:false};});},"
+          + "setStartupLock:function(enabled,promptedVersion){"
+          + "var p=window.Capacitor&&window.Capacitor.Plugins&&window.Capacitor.Plugins.AutoloopBiometric;"
+          + "if(!p||!p.nativeSetStartupLock)return Promise.resolve({ok:false,message:'启动锁原生桥不可用'});"
+          + "return p.nativeSetStartupLock({enabled:!!enabled,promptedVersion:String(promptedVersion||'')}).then(function(r){return {ok:!!(r&&r.ok),enabled:!!(r&&r.enabled),promptedVersion:(r&&r.promptedVersion)||''};})"
+          + ".catch(function(e){return {ok:false,message:String((e&&e.message)||'启动锁设置失败')};});}"
           + "};";
 
   static final String DOWNLOAD_SHIM =
