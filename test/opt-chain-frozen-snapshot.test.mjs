@@ -16,6 +16,8 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
+import { SessionArchive } from '../src/session-archive.mjs';
+import { createDesignConfirmService } from '../src/design-confirm.mjs';
 import { computeDesignPlanDigest, extractDesignChallengeMaterial, OPT_CHALLENGE_PROPOSAL_PATH, optKey } from '../src/opt-chain.mjs';
 import {
   createFrozenOptSnapshot,
@@ -65,6 +67,108 @@ function makeSparseFile(filePath, sizeBytes) {
   try { ftruncateSync(fd, sizeBytes); }
   finally { closeSync(fd); }
 }
+
+function writeArchivedDesignProject(project) {
+  mkdirSync(path.join(project, 'docs/dag-plans'), { recursive: true });
+  mkdirSync(path.join(project, 'docs/design'), { recursive: true });
+  writeFileSync(path.join(project, 'docs/design/preview.html'), '<html>archived design</html>');
+  writeFileSync(path.join(project, 'docs/design/design-manifest.json'), JSON.stringify({
+    artifacts: [{ path: 'docs/design/preview.html' }],
+    surfaces: [{ id: 'main', referencePaths: ['docs/design/preview.html'] }],
+  }));
+  writeFileSync(path.join(project, 'docs/dag-plans/p1.json'), JSON.stringify({
+    title: 'Archived design', design: { manifestPath: 'docs/design/design-manifest.json' }, nodes: [],
+  }));
+}
+
+test('归档设计挑战：仅 project、无 cwd 与旁车时恢复会话引用设计并保持材料摘要', async t => {
+  const base = makeWorkspaceBase(t, 'opt-archived-design-');
+  const runtimeRoot = path.join(base, 'runtime');
+  const project = initGitRepo(path.join(base, 'project'));
+  writeArchivedDesignProject(project);
+  const archive = new SessionArchive(runtimeRoot);
+  const sid = '11111111-2222-3333-4444-555555555555';
+  await archive.save({
+    id: sid, kind: 'design', project,
+    messages: [{ role: 'agent', text: 'Plan: docs/dag-plans/p1.json\n```product-spec\n{"title":"Archived design","goals":["Recover referenced design"]}\n```' }],
+  });
+  const archived = await archive.read(sid);
+  assert.equal(archived.cwd, undefined);
+  assert.equal(archived.designConfirm, undefined);
+  assert.equal(existsSync(path.join(runtimeRoot, `${sid}.design-confirm.json`)), false);
+  assert.equal(existsSync(path.join(runtimeRoot, 'console-sessions', `${sid}.design-confirm.json`)), false);
+  const designConfirm = createDesignConfirmService().view(archived);
+  assert.equal(designConfirm.planId, 'p1');
+  const material = extractDesignChallengeMaterial({ ...archived, designConfirm });
+  assert.notEqual(material.digest, extractDesignChallengeMaterial(archived).digest);
+
+  const sweeper = createOptChainSweeper({
+    root: runtimeRoot,
+    readEnvironment: async () => ({ platforms: TRI_PLATFORMS, settings: {}, detours: [] }),
+    postEvent: async () => ({ event: 1 }),
+    readEvent: async () => ({ runs: [] }),
+    wake: async () => {},
+  });
+  const chain = await sweeper.register({
+    session: sid, project, mode: 'design-challenge', planDigest: material.digest,
+    request: { mode: 'design-challenge', goal: 'Recover archived design', digest: material.digest },
+  });
+  assert.equal(chain.status, 'active');
+  assert.equal(chain.planDigest, material.digest);
+  assert.equal(readFileSync(path.join(chain.snapshotPath, OPT_CHALLENGE_PROPOSAL_PATH), 'utf8'), material.content);
+});
+
+test('归档设计挑战：证据不足不引用其他会话设计，session-artifacts 明确引用时可恢复', async t => {
+  const base = makeWorkspaceBase(t, 'opt-archived-scope-');
+  const runtimeRoot = path.join(base, 'runtime');
+  const projectEmpty = initGitRepo(path.join(base, 'project-empty'));
+  const projectReg = initGitRepo(path.join(base, 'project-reg'));
+  writeArchivedDesignProject(projectEmpty);
+  writeArchivedDesignProject(projectReg);
+  const archive = new SessionArchive(runtimeRoot);
+  const sweeper = createOptChainSweeper({
+    root: runtimeRoot,
+    readEnvironment: async () => ({ platforms: TRI_PLATFORMS, settings: {}, detours: [] }),
+    postEvent: async () => ({ event: 1 }),
+    readEvent: async () => ({ runs: [] }),
+    wake: async () => {},
+  });
+
+  const sidEmpty = '22222222-2222-3333-4444-555555555555';
+  await archive.save({
+    id: sidEmpty, kind: 'design', project: projectEmpty,
+    messages: [{ role: 'agent', text: '```product-spec\n{"title":"Unrelated session","goals":["Do not borrow other design"]}\n```' }],
+  });
+  const archivedEmpty = await archive.read(sidEmpty);
+  assert.equal(createDesignConfirmService().view(archivedEmpty), null);
+  const noDesignMaterial = extractDesignChallengeMaterial(archivedEmpty);
+  const emptyChain = await sweeper.register({
+    session: sidEmpty, project: projectEmpty, mode: 'design-challenge', planDigest: noDesignMaterial.digest,
+    request: { mode: 'design-challenge', goal: 'No design ref', digest: noDesignMaterial.digest },
+  });
+  assert.equal(emptyChain.status, 'active');
+  assert.equal(emptyChain.planDigest, noDesignMaterial.digest);
+  assert.equal(readFileSync(path.join(emptyChain.snapshotPath, OPT_CHALLENGE_PROPOSAL_PATH), 'utf8'), noDesignMaterial.content);
+
+  const sidReg = '33333333-2222-3333-4444-555555555555';
+  await archive.save({
+    id: sidReg, kind: 'design', project: projectReg,
+    messages: [{ role: 'agent', text: '```product-spec\n{"title":"Artifact ref session","goals":["Recover via registered artifact"]}\n```' }],
+  });
+  mkdirSync(path.join(runtimeRoot, 'session-artifacts'), { recursive: true });
+  writeFileSync(path.join(runtimeRoot, 'session-artifacts', `${sidReg}.json`), JSON.stringify([{ path: './docs/design/preview.html' }]));
+  const archivedReg = await archive.read(sidReg);
+  const regDesignConfirm = createDesignConfirmService().view({ ...archivedReg, artifacts: [{ path: './docs/design/preview.html' }] });
+  assert.equal(regDesignConfirm.planId, 'p1');
+  const regMaterial = extractDesignChallengeMaterial({ ...archivedReg, designConfirm: regDesignConfirm }, { artifacts: [{ path: './docs/design/preview.html' }] });
+  const regChain = await sweeper.register({
+    session: sidReg, project: projectReg, mode: 'design-challenge', planDigest: regMaterial.digest,
+    request: { mode: 'design-challenge', goal: 'Recover via session-artifacts', digest: regMaterial.digest },
+  });
+  assert.equal(regChain.status, 'active');
+  assert.equal(regChain.planDigest, regMaterial.digest);
+  assert.equal(readFileSync(path.join(regChain.snapshotPath, OPT_CHALLENGE_PROPOSAL_PATH), 'utf8'), regMaterial.content);
+});
 
 test('冻结快照隔离：含 GB 级稀疏未跟踪缓存、未提交跟踪/暂存二进制改动与 <=5MB 会话未跟踪设计文档时，主工作区并行改动不中断三棒且终态回收快照', async t => {
   const base = makeWorkspaceBase(t, 'opt-frozen-e2e-');
