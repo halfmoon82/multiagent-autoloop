@@ -12,6 +12,7 @@ import { createDeviceStore } from '../src/device-auth.mjs';
 import { encodeQr } from '../public/qr.mjs';
 import { decodeQrMatrix } from './qr-helpers.mjs';
 import { consoleTokenKey } from '../mobile/app/www/shell.mjs';
+import { consoleIdForPeer } from '../mobile/src/features/vpn-bind/index.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 const legacyPayloadOf = seed => `autoloop://bind?token=${seed.repeat(64)}`;
@@ -100,7 +101,7 @@ for (const mode of ['camera', 'album', 'paste']) for (const keyed of [true, fals
     assert.equal(held.length, 0);
     if (keyed) {
       const keys = await page.evaluate(() => window.__keys);
-      assert.equal(keys['current-console'], target);
+      assert.equal(keys['current-console'], consoleIdForPeer('peer_fixture'));
       assert.equal(JSON.parse(keys.consoles)[0].origin, target);
       assert.ok(keys[consoleTokenKey(target, 'peer_fixture')], '官方码凭证按 peer 派生键隔离保存');
       assert.ok(!keys['stale.example.com:device-token']);
