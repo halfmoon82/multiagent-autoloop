@@ -27,9 +27,14 @@
           "docs/install/playbook.md",
           "docs/install/skills/configuring-runtime/runtime-lifecycle.md",
           "docs/install/console-recovery.md",
-          "scripts/console-recovery-drill.mjs"
+          "scripts/console-recovery-drill.mjs",
+          "src/service-restart.mjs"
         ]
-      }
+      },
+      "issue": 1364,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1364"
     }
-  ]
+  ],
+  "epic_issue": 1363,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1363"
 }

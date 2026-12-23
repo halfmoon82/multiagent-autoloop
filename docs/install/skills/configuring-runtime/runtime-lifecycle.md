@@ -65,6 +65,8 @@ git -C "$KERNEL_APP" checkout <最新tag>
 
 ## 3. 控制台登录自启（launchd / systemd）
 
+macOS 新装先用本节生成并验证初始服务，然后按[控制台独立恢复](../../console-recovery.md)完成一次性迁移。已迁移的安装以固定入口为准，日常换版只提交升级请求，绝不按本节重复替换 plist。计划停服、接线维护或卸载前先按该指南暂停巡检。
+
 单元六要素，缺一不可：
 
 - **绝对路径**：Node 与启动脚本都写绝对路径（先 `which node`）；launchd/systemd 环境没有交互 shell 的 PATH。
@@ -117,8 +119,8 @@ node "$CONSOLE_APP/scripts/service-restart.mjs" status --operation <操作编号
 - **授权强制重启**：主人明确同意打断在途工作后，从管理后台确认「强制重启」（提交 `force: true`）。强制请求允许跳过两源空闲检查并重启有链外进程的 Hub，仍须核验唯一监听进程和监管单元。用上面的 `status` 命令核对操作记录的 `force`、`interrupted`、`phase` 与 `reason`。`interrupted` 合并预检与停服前复查发现的可能中断项，包括发现的链外进程。去重后超过 20 项时，清单显示前 19 项和总数。
 - **状态与日志**：`$AGENT_AUTOLOOP_HOME/service-restart/<操作编号>.json`（0600）；执行者日志在系统临时目录 `autoloop-restart-<操作编号>.log`（执行者 plist 暂存 `~/Library/LaunchAgents`，两处都必须避开可能为 noowners 外置卷的运行目录，否则 launchd 拒绝 bootstrap 或执行者秒退）；不含环境值或 launchctl 全量输出。
 - **身份校验失败**：在本机用 `status --operation <操作编号>` 查看 `reason`，核对期望的监管单元、工作目录和旧 PID，以及实际查到的单元、目录和新 PID。网页和 App 显示失败摘要和操作编号。
-- **禁止**：在控制台承载的会话里裸执行 `launchctl bootout` 卸载控制台再等下一条命令拉起——宿主一卸载，后续命令就永远不会执行，KeepAlive 也不会复活被 bootout 的 job（2026-12-06 事故）。需要改 plist / 单元（换版本、换路径）时按 §3 在维护窗口由独立终端整体执行，不在控制台会话里分两轮做。
-- **不支持的情形**：目标未在监听（例如 job 已被卸载）、自定义监管、非本机 Hub —— 入口如实拒绝，按 §3 用独立终端恢复。
+- **禁止**：在控制台承载的会话里裸执行 `launchctl bootout` 卸载控制台再等下一条命令拉起——宿主一卸载，后续命令就永远不会执行，KeepAlive 也不会复活被 bootout 的 job（2026-12-06 事故）。macOS 换版走固定入口，其他确需修改单元的操作在维护窗口由独立终端整体执行。
+- **不支持的情形**：目标未在监听（例如 job 已被卸载）、自定义监管、非本机 Hub —— 普通重启入口如实拒绝。已迁移的 macOS 服务先查看独立恢复状态，避免并发操作。其他安装按 §3 用独立终端恢复。
 
 ## 5. 边界
 
