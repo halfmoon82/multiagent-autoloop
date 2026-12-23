@@ -15,8 +15,8 @@ import { loadConsoleConfig } from '../src/config.mjs';
 import { withStateLockAsync } from '../src/detour.mjs';
 import { hubRequest, readSchedulingEvent } from '../src/hub.mjs';
 import { numericEventId } from '../src/hub-scheduling-session.mjs';
-import { canonicalizeRepo } from '../src/pr-review-chain.mjs';
-import { checkSweepVersion, createPrReviewSweeper, readRecentAudit } from '../src/pr-review-sweep.mjs';
+import { canonicalizeRepo, repoAliasesFor } from '../src/pr-review-chain.mjs';
+import { checkSweepVersion, createPrReviewSweeper, readRecentAudit, resolveGhExecutable } from '../src/pr-review-sweep.mjs';
 import { createReviewClaims } from '../src/review-claim.mjs';
 import { readHubSnapshotState } from '../src/card-closeout.mjs';
 import { createUsageRunsReader } from '../src/hub-usage-db.mjs';
@@ -65,8 +65,8 @@ catch (error) { console.error(`没跑成：${error.message}`); process.exit(1); 
 
 const base = localConsole(options.console || process.env.AUTOLOOP_CONSOLE_URL || `http://127.0.0.1:${process.env.AUTOLOOP_CONSOLE_PORT || 50761}`);
 
-// gh 绝对路径：launchd 环境 PATH 不含 homebrew，裸 'gh' 会 ENOENT（2026-12-09 巡检实证），按 AGENTS §9 写绝对路径。
-const GH = process.env.AUTOLOOP_GH || (existsSync('/opt/homebrew/bin/gh') ? '/opt/homebrew/bin/gh' : (existsSync('/usr/local/bin/gh') ? '/usr/local/bin/gh' : 'gh'));
+// gh 绝对路径：优先 AUTOLOOP_GH，其次按 PATH 与常见安装目录（含 Homebrew）解析可执行文件，避免 launchd 极简 PATH 报 ENOENT（AGENTS §9）。
+const GH = resolveGhExecutable(process.env);
 
 // 分支查询只看 open；已知 PR 号时可核实 MERGED / CLOSED。
 async function lookupPr({ repo, head, pr, project }) {
@@ -90,13 +90,30 @@ async function ensureWakeMarker({ repo, pr, verdict, body }) {
   const canonical = canonicalizeRepo(repo);
   if (!canonical) throw new Error('PR 仓库缺失');
   const options = { timeout: 30000, maxBuffer: 16 * 1024 * 1024 };
-  // 先查同结论标记，覆盖 GitHub 已写入但请求响应中断的情况。
-  const { stdout } = await execFileAsync(GH, [
-    'api', '--paginate', '--slurp', `repos/${canonical}/issues/${pr}/comments?per_page=100`,
-  ], options);
+  const candidates = [];
+  for (const cand of [String(repo ?? '').trim(), ...repoAliasesFor(repo), canonical]) {
+    if (cand && !candidates.some(item => item.toLowerCase() === cand.toLowerCase())) candidates.push(cand);
+  }
   const prefix = `<!-- autoloop-review-wake:v1 {"pr":${pr},"verdict":"${verdict}","at":"`;
-  if (JSON.parse(stdout).flat().some(comment => String(comment.body || '').startsWith(prefix))) return;
-  await execFileAsync(GH, ['pr', 'comment', String(pr), '--repo', canonical, '--body', body], options);
+  let lastError;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const targetRepo = candidates[i];
+    try {
+      // 先查同结论标记，覆盖 GitHub 已写入但请求响应中断的情况。
+      const { stdout } = await execFileAsync(GH, [
+        'api', '--paginate', '--slurp', `repos/${targetRepo}/issues/${pr}/comments?per_page=100`,
+      ], options);
+      if (JSON.parse(stdout).flat().some(comment => String(comment.body || '').startsWith(prefix))) return;
+      await execFileAsync(GH, ['pr', 'comment', String(pr), '--repo', targetRepo, '--body', body], options);
+      return;
+    } catch (error) {
+      lastError = error;
+      const msg = String(error?.stderr || error?.message || error || '');
+      if (i + 1 < candidates.length && /Could not resolve to a Repository|repository.*not found|HTTP 404/i.test(msg)) continue;
+      throw error;
+    }
+  }
+  throw lastError;
 }
 
 async function wakeSession(id, text, { eventId, retry }) {
