@@ -62,6 +62,15 @@ export async function runHarmonyTopbarSpec({ page, url, assertNoOverflow, pageEr
     assert.match(layout.spending, /今日费用.+Token/);
     assert.equal(layout.notificationAbsent, true, '手机顶栏不要通知按钮');
   }
+  await page.setViewportSize({ width: 740, height: 700 });
+  await page.waitForTimeout(100);
+  const settingsVisibleAt740 = await page.evaluate(() => {
+    const b = document.querySelector('[data-harmony-topbar-action="settings"]');
+    const r = b.getBoundingClientRect();
+    return !b.disabled && r.left >= 0 && r.right <= window.innerWidth;
+  });
+  assert.equal(settingsVisibleAt740, true, '740px 宽度下设置按钮必须完整露在屏幕内');
+  await page.evaluate(() => { document.querySelector('.topbar').scrollLeft = 0; });
   await page.evaluate(() => { document.querySelector('#connection').click(); });
   await page.waitForFunction(() => !document.getElementById('harmony-conn-help')?.hidden);
   assert.match(await page.locator('#harmony-conn-help').innerText(), /经官方中转/);
