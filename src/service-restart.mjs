@@ -268,6 +268,16 @@ function ancestors(pid, parents) {
   return [...chain];
 }
 
+export async function readHubForPreflight(config) {
+  if (typeof config.hubSnapshot?.readSnapshot === 'function') {
+    const view = await config.hubSnapshot.readSnapshot().catch(() => null);
+    const state = view?.state ?? view;
+    if (state && Array.isArray(state.runs)) return state;
+  }
+  // 独立执行进程无内存快照时直读全量状态，沿用 /v1/state 默认 90 秒超时（中台慢不等于挂死，8 秒会误判空闲服务）。
+  return hubRequest(config, '/v1/state').catch(() => null);
+}
+
 export function createSystemAdapter({ root, config, consolePort, platform = process.platform, exec = execFile, uid = os.userInfo().uid, home = os.homedir(), tmpdir = os.tmpdir(), readSessions, fetchImpl = fetch, readSystemFile = readFileSafe, verifyTimeoutMs = 60000 }) {
   if (!['darwin', 'linux'].includes(platform)) return null;
   const kind = platform === 'darwin' ? 'launchd' : 'systemd';
@@ -363,19 +373,10 @@ export function createSystemAdapter({ root, config, consolePort, platform = proc
     const response = await fetchImpl(`http://127.0.0.1:${ports.console}/api/scheduling-sessions`, { signal: AbortSignal.timeout(10000) }).catch(() => null);
     return judgeSessions(response?.ok ? await response.json().catch(() => null) : null);
   }
-  async function readHubForPreflight() {
-    if (typeof config.hubSnapshot?.readSnapshot === 'function') {
-      const view = await config.hubSnapshot.readSnapshot().catch(() => null);
-      const state = view?.state ?? view;
-      if (state && Array.isArray(state.runs)) return state;
-    }
-    // 独立执行进程无内存快照时直读全量状态，沿用 /v1/state 默认 90 秒超时（中台慢不等于挂死，8 秒会误判空闲服务）。
-    return hubRequest(config, '/v1/state').catch(() => null);
-  }
   async function preflight(target, { force = false } = {}) {
     const found = await identify(target, { force });
     if (!found.ok) return found;
-    const hub = judgeHub(await readHubForPreflight());
+    const hub = judgeHub(await readHubForPreflight(config));
     const sessions = await sessionsIdle();
     const blockers = [hub, sessions].filter(item => !item.idle);
     // force：空闲门禁整体跳过（含 Hub 挂死读不到状态），把将被中断的清单交回记录与界面。
