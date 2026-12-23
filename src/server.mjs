@@ -2945,6 +2945,17 @@ async function handleApi(config, req, res, url) {
     }
     if (req.method === 'POST' && url.pathname === '/api/devices/bindings') {
       const mode = body.mode ?? 'remote';
+      if (mode === 'local') {
+        if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)
+          || !/^(?:127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(req.headers.host || '')
+          || req.headers['x-forwarded-for']
+          || req.headers['x-forwarded-host']
+          || req.headers.forwarded) {
+          throw new RequestError(403, '本机连接需要直接访问回环地址');
+        }
+        const binding = config.deviceAuth.createBinding('admin');
+        return jsonResponse(res, 201, { qrPayload: binding.qrPayload });
+      }
       if (!['wifi', 'remote'].includes(mode)) throw new RequestError(400, '绑定方式无效');
       if (!config._vpnController) throw new RequestError(503, '设备绑定通道不可用');
       const created = await config._vpnController.createBinding({ mode });

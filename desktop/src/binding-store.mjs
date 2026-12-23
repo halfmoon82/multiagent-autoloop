@@ -236,7 +236,7 @@ export function createBindingStore({
   };
 
   function resolveRouteLabelForEntry(entry) {
-    if (!entry.peerId) return '自有域名';
+    if (!entry.peerId) return /^http:\/\/(?:127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(entry.origin || '') ? '本机连接' : '需要重新绑定';
     const st = vpnClient?.getRouteState?.(entry.id, { hasPeer: true });
     return st?.label || (entry.lanOrigin ? '点对点直连' : '官方兜底中转');
   }
@@ -518,7 +518,34 @@ export function createBindingStore({
       });
     },
 
-    async bindConsole({ bindCode, fallbackOrigin = '', deviceName, consoleName, platform = 'macOS' } = {}) {
+    async bindLocalConsole({ origin, deviceName, consoleName } = {}) {
+      const target = normalizeConsoleOrigin(origin);
+      if (!/^http:\/\/(?:127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(target)) {
+        throw new DesktopBindingError('INVALID_ORIGIN', '本机连接只支持 127.0.0.1 回环地址');
+      }
+      const { response, data } = await fetchJsonWithTimeout(
+        fetchImpl,
+        new URL('/api/devices/bindings', target).toString(),
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-console-request': '1' },
+          body: JSON.stringify({ mode: 'local' }),
+        },
+        timeoutMs,
+      );
+      if (!response.ok || typeof data?.qrPayload !== 'string') {
+        throw new DesktopBindingError('BIND_FAILED', '本机控制台未能创建绑定，请确认服务版本和状态');
+      }
+      return this.bindConsole({
+        bindCode: data.qrPayload,
+        fallbackOrigin: target,
+        deviceName,
+        consoleName,
+        localOnly: true,
+      });
+    },
+
+    async bindConsole({ bindCode, fallbackOrigin = '', deviceName, consoleName, platform = 'macOS', localOnly = false } = {}) {
       const parsed = parseBindCode(bindCode);
       const safeDeviceName = sanitizeDeviceName(deviceName, state.defaultDeviceName);
       const safePlatform = stripControlChars(platform) || 'macOS';
@@ -597,16 +624,16 @@ export function createBindingStore({
         throw new DesktopBindingError('BIND_FAILED', '绑定失败：服务端未返回设备凭证');
       }
 
-      const peerId = typeof data?.peerId === 'string' && data.peerId.trim() ? data.peerId.trim() : null;
+      const peerId = !localOnly && typeof data?.peerId === 'string' && data.peerId.trim() ? data.peerId.trim() : null;
       const id = peerId ? consoleIdForPeer(peerId) : consoleIdForOrigin(origin);
       return saveBoundConsole({
         id,
         origin,
         peerId,
-        hostPubKeyFp: data?.hostPubKeyFp || null,
-        lanOrigin: data?.lanOrigin || null,
-        vpnRoute: data?.vpnRoute || null,
-        vpnTicket: data?.vpnTicket || null,
+        hostPubKeyFp: localOnly ? null : (data?.hostPubKeyFp || null),
+        lanOrigin: localOnly ? null : (data?.lanOrigin || null),
+        vpnRoute: localOnly ? null : (data?.vpnRoute || null),
+        vpnTicket: localOnly ? null : (data?.vpnTicket || null),
         deviceToken: data.deviceToken,
         device: data.device,
         hostConsoleName: data?.consoleName,
