@@ -11,6 +11,18 @@ export function isValidBindCodeText(raw) {
   if (BIND_SCHEME_RE.test(value) || BIND_BARE_RE.test(value)) return true;
   try {
     const url = new URL(value);
+    if (value.startsWith('autoloop://bind?')) {
+      const keys = [...url.searchParams.keys()];
+      const required = ['route', 'peer', 'fp', 'token'];
+      if (!url.username && !url.password && !url.hash && keys.length === required.length
+        && required.every(key => keys.filter(item => item === key).length === 1)
+        && required.slice(0, 3).every(key => Boolean(url.searchParams.get(key)?.trim()))
+        && /^[0-9a-f]{64}$/.test(url.searchParams.get('token') || '')) {
+        const routeUrl = new URL(url.searchParams.get('route').trim().replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:'));
+        return ['http:', 'https:'].includes(routeUrl.protocol) && !routeUrl.username && !routeUrl.password && routeUrl.pathname === '/' && !routeUrl.search && !routeUrl.hash;
+      }
+      return false;
+    }
     const hashMatch = /^#bind=([0-9a-f]{64})$/.exec(url.hash);
     return Boolean(hashMatch && !url.username && !url.password && value === `${url.origin}/mobile/${url.hash}`);
   } catch {
@@ -754,12 +766,11 @@ function mountShellUi() {
       try {
         await controller.submitBind({
           bindCode: codeInput.value,
-          fallbackOrigin: originInput.value,
+          fallbackOrigin: '',
           deviceName: deviceInput.value,
           consoleName: nameInput.value,
         });
         codeInput.value = '';
-        originInput.value = '';
         nameInput.value = '';
         setStatus(statusEl, '绑定成功，已在新标签打开控制台');
       } catch (error) {

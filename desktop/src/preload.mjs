@@ -53,6 +53,7 @@ export function createPreloadApi({ ipcRenderer, isShell = false, getPermission =
       };
     },
     bindConsole: payload => ipcRenderer.invoke('desktop:bind-console', payload),
+    bindLocalConsole: payload => ipcRenderer.invoke('desktop:bind-local-console', payload),
     discoverWifiConsoles: opts => ipcRenderer.invoke('desktop:discover-wifi-consoles', opts),
     pairWifiConsole: payload => ipcRenderer.invoke('desktop:pair-wifi-console', payload),
     unbindConsole: consoleId => ipcRenderer.invoke('desktop:unbind-console', consoleId),
@@ -106,7 +107,49 @@ export function wireShellVpnUi({ doc, api }) {
     const deviceInput = $(`${prefix}-device-name`);
     const nameInput = $(`${prefix}-console-name`);
     const statusEl = $(`${prefix}-bind-status`);
+    const tabWifi = $(`${prefix}-tab-wifi`);
+    const tabRemote = $(`${prefix}-tab-remote`);
+    const tabLocal = $(`${prefix}-tab-local`);
+    const panelWifi = $(`${prefix}-panel-wifi`);
+    const panelLocal = $(`${prefix}-panel-local`);
+    const connectLocalBtn = $(`${prefix}-connect-local`) || $(`${prefix}-local-connect`);
     let discovered = null;
+
+    const selectMode = mode => {
+      for (const [key, tab] of [['wifi', tabWifi], ['remote', tabRemote], ['local', tabLocal]]) {
+        if (!tab) continue;
+        const active = key === mode;
+        tab.setAttribute?.('aria-selected', active ? 'true' : 'false');
+        tab.classList?.toggle?.('primary', active);
+      }
+      if (panelWifi) panelWifi.hidden = mode !== 'wifi';
+      if (form) form.hidden = mode !== 'remote';
+      if (panelLocal) panelLocal.hidden = mode !== 'local';
+    };
+    tabWifi?.addEventListener('click', () => selectMode('wifi'));
+    tabRemote?.addEventListener('click', () => selectMode('remote'));
+    tabLocal?.addEventListener('click', () => selectMode('local'));
+
+    const connectLocal = async () => {
+      setLine(statusEl, '正在连接本机控制台…');
+      try {
+        await api.bindLocalConsole({
+          origin: String(originInput?.value || '').trim(),
+          deviceName: String(deviceInput?.value || '').trim(),
+          consoleName: String(nameInput?.value || '').trim(),
+        });
+        setLine(statusEl, '本机控制台已连接');
+      } catch (err) {
+        setLine(statusEl, err?.message || '本机连接失败', true);
+      }
+    };
+    connectLocalBtn?.addEventListener('click', connectLocal);
+    originInput?.addEventListener?.('keydown', ev => {
+      if (ev?.key === 'Enter') {
+        ev.preventDefault?.();
+        void connectLocal();
+      }
+    });
 
     discoverBtn?.addEventListener('click', async () => {
       setLine(discoverStatus, '正在扫描同 Wi-Fi 控制台…');
@@ -158,7 +201,7 @@ export function wireShellVpnUi({ doc, api }) {
       try {
         await api.bindConsole({
           bindCode: code,
-          fallbackOrigin: String(originInput?.value || '').trim(),
+          fallbackOrigin: '',
           deviceName: String(deviceInput?.value || '').trim(),
           consoleName: String(nameInput?.value || '').trim(),
         });
@@ -179,7 +222,7 @@ export function wireShellVpnUi({ doc, api }) {
       try {
         await api.bindConsole({
           bindCode: code,
-          fallbackOrigin: String(originInput?.value || '').trim(),
+          fallbackOrigin: '',
           deviceName: String(deviceInput?.value || '').trim(),
           consoleName: String(nameInput?.value || '').trim(),
         });
@@ -203,8 +246,8 @@ export function wireShellVpnUi({ doc, api }) {
       return;
     }
     routeBadge.hidden = false;
-    routeBadge.textContent = activeTab.routeLabel || '自有域名';
-    routeBadge.dataset.routeLabel = activeTab.routeLabel || '自有域名';
+    routeBadge.textContent = activeTab.routeLabel || '需要重新绑定';
+    routeBadge.dataset.routeLabel = activeTab.routeLabel || '需要重新绑定';
   });
 }
 

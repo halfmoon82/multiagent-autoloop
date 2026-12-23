@@ -25,17 +25,86 @@ import {
   createDesktopNotificationCenter,
   createTabManager,
   deriveNodeEventsFromDagRuns,
+  resolveDesktopRouteLabel,
   resolveOfficialIcons,
   shouldAutoStartElectronMain,
 } from '../src/main.mjs';
-import { createPreloadApi, isShellLocation } from '../src/preload.mjs';
+import { createPreloadApi, isShellLocation, wireShellVpnUi } from '../src/preload.mjs';
 import {
   createShellController,
   decodeQrFromTextList,
+  isValidBindCodeText,
 } from '../src/shell.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
+
+for (const prefix of ['first', 'multi']) {
+  test(`${prefix} 连接方式标签切换与连接本机保留设备名称和控制台别名`, async () => {
+    const makeTab = selected => {
+      const attrs = new Map([['aria-selected', selected ? 'true' : 'false']]);
+      const listeners = new Map();
+      const classes = new Set(selected ? ['primary'] : []);
+      return {
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        getAttribute: k => attrs.get(k) || null,
+        classList: {
+          toggle: (cls, force) => {
+            if (force) classes.add(cls);
+            else classes.delete(cls);
+          },
+          contains: cls => classes.has(cls),
+        },
+        addEventListener: (ev, fn) => listeners.set(ev, fn),
+        click: () => listeners.get('click')?.(),
+      };
+    };
+    const connectListeners = new Map();
+    const elements = new Map([
+      [`${prefix}-tab-wifi`, makeTab(false)],
+      [`${prefix}-tab-remote`, makeTab(false)],
+      [`${prefix}-tab-local`, makeTab(true)],
+      [`${prefix}-panel-wifi`, { hidden: true }],
+      [`${prefix}-bind-form`, { hidden: true, addEventListener() {} }],
+      [`${prefix}-panel-local`, { hidden: false }],
+      [`${prefix}-connect-local`, { addEventListener: (ev, fn) => connectListeners.set(ev, fn) }],
+      [`${prefix}-fallback-origin`, { value: ' http://127.0.0.1:50761 ' }],
+      [`${prefix}-device-name`, { value: ' Office Mac ' }],
+      [`${prefix}-console-name`, { value: ' Office Console ' }],
+      [`${prefix}-bind-status`, { textContent: '', classList: { toggle() {} } }],
+    ]);
+    const calls = [];
+    wireShellVpnUi({
+      doc: { getElementById: id => elements.get(id) || null },
+      api: {
+        onStateChange() {},
+        bindLocalConsole: async payload => { calls.push(payload); },
+      },
+    });
+
+    elements.get(`${prefix}-tab-wifi`).click();
+    assert.equal(elements.get(`${prefix}-panel-wifi`).hidden, false);
+    assert.equal(elements.get(`${prefix}-bind-form`).hidden, true);
+    assert.equal(elements.get(`${prefix}-panel-local`).hidden, true);
+    assert.equal(elements.get(`${prefix}-tab-wifi`).getAttribute('aria-selected'), 'true');
+
+    elements.get(`${prefix}-tab-remote`).click();
+    assert.equal(elements.get(`${prefix}-panel-wifi`).hidden, true);
+    assert.equal(elements.get(`${prefix}-bind-form`).hidden, false);
+    assert.equal(elements.get(`${prefix}-panel-local`).hidden, true);
+
+    elements.get(`${prefix}-tab-local`).click();
+    assert.equal(elements.get(`${prefix}-panel-local`).hidden, false);
+
+    await connectListeners.get('click')();
+    assert.deepEqual(calls, [{
+      origin: 'http://127.0.0.1:50761',
+      deviceName: 'Office Mac',
+      consoleName: 'Office Console',
+    }]);
+    assert.equal(elements.get(`${prefix}-bind-status`).textContent, '本机控制台已连接');
+  });
+}
 
 test('Mac mission PUT maps only the exact session mission route', () => {
   assert.equal(desktopDevicePath('PUT', '/api/scheduling-sessions/session-1/mission'), '/api/mobile/sessions/session-1/mission');
@@ -153,7 +222,7 @@ function createFakeSafeStorage({ available = true } = {}) {
 }
 
 // 轻量假控制台 HTTP 服务：使用真实 createDeviceStore 验证绑定、会话、API 鉴权、撤销与离线模拟。
-async function startFakeConsoleServer({ name = '测试控制台' } = {}) {
+async function startFakeConsoleServer({ name = '测试控制台', withPeer = false } = {}) {
   const deviceAuth = createDeviceStore();
   let offline = false;
   let statePayload = { cards: [], nodeEvents: [], runs: [] };
@@ -183,9 +252,17 @@ async function startFakeConsoleServer({ name = '测试控制台' } = {}) {
       res.end(JSON.stringify(body));
     };
     try {
+      if (req.method === 'POST' && url.pathname === '/api/devices/bindings') {
+        const body = await readJson();
+        if (body.mode !== 'local') return send(400, { error: 'unsupported' });
+        return send(201, deviceAuth.createBinding());
+      }
       if (req.method === 'POST' && url.pathname === '/api/mobile/bind') {
         const body = await readJson();
-        return send(201, deviceAuth.bindDevice(body));
+        return send(201, {
+          ...deviceAuth.bindDevice(body),
+          ...(withPeer ? { peerId: 'peer_fixture', vpnRoute: 'https://relay.example' } : {}),
+        });
       }
       if (url.pathname.startsWith('/api/mobile/')) {
         const token = req.headers['x-device-token'];
@@ -505,6 +582,52 @@ test('绑定码解析与地址校验：支持三类格式、拒绝非 HTTPS 远�
     ]).error,
     'AMBIGUOUS',
   );
+});
+
+test('Mac 扫码器识别官方中转绑定码并拒绝歧义或多余路径绑定码', () => {
+  const code = `autoloop://bind?route=https%3A%2F%2Frelay.westatement.cn&peer=peer_test&fp=fingerprint&token=${'a'.repeat(64)}`;
+  assert.equal(isValidBindCodeText(code), true);
+  assert.equal(isValidBindCodeText(`autoloop://bind/extra?route=https%3A%2F%2Frelay.westatement.cn&peer=peer_test&fp=fingerprint&token=${'a'.repeat(64)}`), false);
+  assert.deepEqual(decodeQrFromTextList([code]), { ok: true, bindCode: code });
+  assert.equal(decodeQrFromTextList([code, `autoloop://bind?token=${'b'.repeat(64)}`]).error, 'AMBIGUOUS');
+});
+
+test('Mac 本机连接只允许回环地址、忽略远端 peerId 并正确标记路由标签', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = await startFakeConsoleServer({ withPeer: true });
+  t.after(() => server.close());
+  const store = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await store.load();
+  const result = await store.bindLocalConsole({
+    origin: server.origin,
+    deviceName: 'Office Mac',
+    consoleName: '本机控制台',
+  });
+  assert.ok(store.getDeviceToken(result.console.id));
+  assert.ok(!result.console.peerId);
+  assert.equal(result.console.routeLabel, '本机连接');
+  assert.equal(resolveDesktopRouteLabel({ consoleInfo: result.console }), '本机连接');
+  assert.equal(resolveDesktopRouteLabel({ consoleInfo: { origin: 'https://legacy.example.com', peerId: null } }), '需要重新绑定');
+  await assert.rejects(() => store.bindLocalConsole({ origin: 'https://example.com' }), /127\.0\.0\.1|本机/);
+  await assert.rejects(() => store.bindLocalConsole({ origin: 'http://localhost:50761' }), /127\.0\.0\.1|本机/);
+});
+
+test('设计基线主 verifier 对 mac-device-bind 实现核对全绿', async t => {
+  const evidenceDir = makeTempDir('nomoto-mac-bind-verify-');
+  t.after(() => rmSync(evidenceDir, { recursive: true, force: true }));
+  const { manifest } = loadDesignManifest({
+    projectRoot: repoRoot,
+    manifestPath: 'docs/design/2026-12-23-mainline-closeout/design-manifest.json',
+  });
+  const { verify } = await import(pathToFileURL(path.join(repoRoot, manifest.verifierPath)).href);
+  const result = await verify({
+    worktree: repoRoot,
+    evidenceDir,
+    contract: { surfaceIds: ['mac-device-bind'] },
+    designBaseline: { manifest },
+  });
+  assert.equal(result.ok, true, JSON.stringify(result.checks));
 });
 
 test('未绑定设备无法进入主界面；双控制台绑定与 safeStorage 隔离、绝不泄露主密钥与明文令牌', async t => {
