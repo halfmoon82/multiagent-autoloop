@@ -13,7 +13,7 @@ import {
 import { createScanSession, createUserMediaCamera, SCAN_MESSAGES } from './scan.mjs';
 import { createNativeScanSession, nativeScanBridge } from './native-scan.mjs';
 import { pickBrowserImage } from './album.mjs';
-import { clearSessionsCaches, readSessionsCache } from './pages/sessions.mjs';
+import { clearSessionsCaches, readSessionsCache, sessionsCacheKey } from './pages/sessions.mjs';
 
 export const MOBILE_PAGES = Object.freeze([
   'core', 'sessions', 'artifacts', 'dag', 'project-filter', 'notify', 'voice', 'font-touch', 'devices', 'admin', 'settings',
@@ -178,7 +178,7 @@ function boot() {
   // ---- 多控制台（console-hub）----
   // App（原生安全存储支持按键分存）时启用多控制台：首屏控制台列表 + 设置页「当前控制台」，凭证按 <host>:device-token 分 key。
   // 网页同源部署（无按键存储）保持单控制台：地址即页面同源，行为与以前一致。
-  const hub = { enabled: false, registry: null, storage: null, booted: null, entered: false, adding: false, storageFailed: false, enterAfterUnlock: false };
+  const hub = { enabled: false, registry: null, storage: null, booted: null, bootedOrigin: null, entered: false, adding: false, storageFailed: false, enterAfterUnlock: false };
   const consoleListeners = new Set();
   // 本地壳下页面 origin 是 https://localhost 而不是控制台：通知后台轮询/通知内回复、产物下载都读
   // window.AutoloopConsoleBase 取控制台地址，多控制台时让它始终跟随当前控制台（没有则清掉）。
@@ -228,10 +228,54 @@ function boot() {
     } catch { /* 存储不可用时页面重建同样不带旧上下文 */ }
     try { hooks?.todos?.clearDrafts?.(''); } catch { /* ignore */ }
   };
+  const SESSIONS_CACHE_OWNER_PREFIX = 'autoloop:sessions-cache-owner:v1:';
+  const clearOriginSessionsCache = (origin, clearOwner = false) => {
+    if (!origin) return;
+    try {
+      window.localStorage.removeItem(sessionsCacheKey(origin));
+      if (clearOwner) window.localStorage.removeItem(`${SESSIONS_CACHE_OWNER_PREFIX}${origin}`);
+    } catch { /* 存储不可用 */ }
+  };
+  const clearRemovedPeerSessionsCache = entry => {
+    if (!entry?.origin) return;
+    const ownerKey = `${SESSIONS_CACHE_OWNER_PREFIX}${entry.origin}`;
+    const consoleKey = entry.consoleId || entry.origin;
+    try {
+      if (window.localStorage.getItem(ownerKey) === consoleKey) {
+        clearOriginSessionsCache(entry.origin, true);
+      }
+    } catch { /* 存储不可用 */ }
+  };
+  const syncSessionsCacheOwner = entry => {
+    if (!hub.enabled || !entry?.origin) return;
+    const ownerKey = `${SESSIONS_CACHE_OWNER_PREFIX}${entry.origin}`;
+    const consoleKey = entry.consoleId || entry.origin;
+    try {
+      const prevOwner = window.localStorage.getItem(ownerKey);
+      const sharedOrigin = (hub.registry?.list?.() || []).filter(item => item.origin === entry.origin).length > 1;
+      if ((prevOwner && prevOwner !== consoleKey) || (!prevOwner && sharedOrigin)) {
+        clearOriginSessionsCache(entry.origin);
+      }
+      window.localStorage.setItem(ownerKey, consoleKey);
+    } catch { /* 存储不可用 */ }
+  };
+  const clearPeerSwitchSessionsCache = () => {
+    if (!hub.enabled || !hub.booted) return;
+    const nextConsole = hub.registry?.current?.() || null;
+    if (nextConsole === hub.booted) return;
+    const nextOrigin = hub.registry?.currentEntry?.()?.origin || null;
+    if (hub.bootedOrigin && (!nextOrigin || hub.bootedOrigin === nextOrigin)) {
+      clearOriginSessionsCache(hub.bootedOrigin, !nextOrigin);
+    }
+  };
   const rebuildShell = enter => {
-    clearPageContext();
+    const clearBeforeReload = () => {
+      clearPageContext();
+      clearPeerSwitchSessionsCache();
+    };
+    clearBeforeReload();
     // 页面模块会在 pagehide 时再存一次上下文；本监听晚于它们注册，最后再清一次。
-    window.addEventListener('pagehide', clearPageContext, { once: true });
+    window.addEventListener('pagehide', clearBeforeReload, { once: true });
     window.location.hash = enter ? 'enter' : '';
     window.location.reload();
   };
@@ -1123,7 +1167,10 @@ function boot() {
       return '绑定成功，正在切换到新控制台…';
     }
     tokenStore = hub.registry.tokenStoreFor(hub.registry.current());
-    if (!hub.booted) hub.booted = hub.registry.current(); // 首启：本页还没连过任何控制台，无需重建
+    if (!hub.booted) {
+      hub.booted = hub.registry.current(); // 首启：本页还没连过任何控制台，无需重建
+      hub.bootedOrigin = hub.registry.currentEntry()?.origin || null;
+    }
     hub.adding = false;
     hub.enterAfterUnlock = true;
     return '绑定成功，请通过系统验证解锁';
@@ -1266,7 +1313,10 @@ function boot() {
           return;
         }
         tokenStore = hub.registry.tokenStoreFor(hub.registry.current());
-        if (!hub.booted) hub.booted = hub.registry.current();
+        if (!hub.booted) {
+          hub.booted = hub.registry.current();
+          hub.bootedOrigin = hub.registry.currentEntry()?.origin || null;
+        }
         hub.adding = false;
         hub.enterAfterUnlock = true;
       } else {
@@ -1432,7 +1482,12 @@ function boot() {
       clearPageContext();
       await tokenStore.clear();
       // 解除绑定同时清掉会话列表本地缓存：标题等摘要属于授权期数据，授权失效即清。
-      try { clearSessionsCaches(window.localStorage); } catch { /* 存储不可用 */ }
+      try {
+        clearSessionsCaches(window.localStorage);
+        for (const key of listStorageKeys(window.localStorage)) {
+          if (key.startsWith(SESSIONS_CACHE_OWNER_PREFIX)) window.localStorage.removeItem(key);
+        }
+      } catch { /* 存储不可用 */ }
       state.clearToken();
       state.lock();
       state.connection = 'offline';
@@ -1744,6 +1799,7 @@ function boot() {
       return;
     }
     tokenStore = hub.registry.tokenStoreFor(origin);
+    syncSessionsCacheOwner(entry);
     state.setToken(token);
     hub.entered = true;
     hub.adding = false;
@@ -1771,8 +1827,10 @@ function boot() {
     // 解绑：先趁凭证还在向该控制台注销 push token（失败只丢注销，不挡解绑）。
     if (push && removedEntry) { try { await push.unregister(removedEntry, await hub.registry.tokenStoreFor(origin).get()); } catch { /* 同上 */ } }
     clearTodoDraftsForOrigin(origin);
+    clearRemovedPeerSessionsCache(removedEntry);
     if (removedEntry?.origin && (wasCurrent || currentList.filter(item => item.origin === removedEntry.origin).length <= 1)) {
       clearTodoDraftsForOrigin(removedEntry.origin);
+      clearOriginSessionsCache(removedEntry.origin, true);
     }
     await hub.registry.removeConsole(origin);
     notifyConsoles();
@@ -1890,6 +1948,8 @@ function boot() {
       try {
         await startup.span('storage-load', () => hub.registry.load());
         hub.booted = hub.registry.current();
+        hub.bootedOrigin = hub.registry.currentEntry()?.origin || null;
+        syncSessionsCacheOwner(hub.registry.currentEntry());
         if (hub.booted) {
           tokenStore = hub.registry.tokenStoreFor(hub.booted);
           const stored = await startup.span('token-read', () => tokenStore.get());
