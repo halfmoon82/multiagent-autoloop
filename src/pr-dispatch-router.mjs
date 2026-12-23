@@ -35,7 +35,9 @@ export async function routePrEvents({ events, project, rules, readRules = async 
     if (detail.headSha && !String(detail.headSha).startsWith('rework-') && detail.headSha !== found.headRefOid) { superseded.push(pr); continue; }
     const files = await completePrFiles({ repo, number: pr, headSha: found.headRefOid, changedFiles: found.changedFiles, cwd: project, gh }, { execute });
     const currentRules = await readRules();
-    const type = prDispatchType(currentRules, event.type, prDispatchTier(files, role === 'review' ? 'review' : 'dev'));
+    // 分支合入最新 main 后净 diff 可能归零：仍经分页与 head 校验确认空清单，再按审阅底线（standard）或开发轻档派发，避免卡死同组其他事件。
+    const tier = files.length ? prDispatchTier(files, role === 'review' ? 'review' : 'dev') : (role === 'review' ? 'standard' : 'light');
+    const type = prDispatchType(currentRules, event.type, tier);
     if (type === event.type) throw new Error('PR 分档规则不可用');
     const base = currentRules.find(rule => rule.cwd === project && rule.when?.types?.includes(event.type));
     if (!base || currentRules.filter(rule => consumes(rule, base.when.source, type)).length !== 1) throw new Error('PR 分档事件没有唯一接收规则');

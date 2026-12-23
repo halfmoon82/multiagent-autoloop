@@ -37,6 +37,37 @@ test('文件分页必须完整且 head 不变，敏感文件不因截断漏判',
   await assert.rejects(completePrFiles({ ...input, changedFiles: 3001 }, { execute }), /上限/);
 });
 
+
+test('零文件 PR 核实清单为空后按审阅底线或开发轻档派发，缺字段仍拒绝', async () => {
+  const input = { repo: 'a/b', number: 5, headSha: 'sha1', changedFiles: 0 };
+  const emptyExecute = async (_gh, args) => args[0] === 'api'
+    ? { stdout: JSON.stringify([[]]) }
+    : { stdout: JSON.stringify({ headRefOid: 'sha1' }) };
+  assert.deepEqual(await completePrFiles(input, { execute: emptyExecute }), []);
+  for (const bad of [null, undefined, '', true, -1, 3001]) {
+    await assert.rejects(completePrFiles({ ...input, changedFiles: bad }, { execute: emptyExecute }), /上限/);
+  }
+  const nonEmptyExecute = async (_gh, args) => args[0] === 'api'
+    ? { stdout: JSON.stringify([[{ filename: 'src/a.mjs' }]]) }
+    : { stdout: JSON.stringify({ headRefOid: 'sha1' }) };
+  await assert.rejects(completePrFiles(input, { execute: nonEmptyExecute }), /不完整/);
+
+  const config = buildRules(structuredClone(raw), cfg, {}), posted = [];
+  const execute = async (_gh, args) => args[0] === 'api'
+    ? { stdout: JSON.stringify([[]]) }
+    : { stdout: JSON.stringify({ state: 'OPEN', headRefOid: 'sha', changedFiles: 0 }) };
+  const reviewEvent = { id: 'empty-review', type: 'chain.pr.review', subject: 'pr-5', detail: JSON.stringify({ pr: 5, repo: 'a/b', headSha: 'sha' }) };
+  const reworkEvent = { id: 'empty-rework', type: 'chain.pr.rework', subject: 'pr-5', detail: JSON.stringify({ pr: 5, repo: 'a/b', headSha: 'sha' }) };
+  const opts = { events: [reviewEvent, reworkEvent], project: '/control', rules: config.rules, repoOf: async () => 'a/b', execute, postEvent: async (event) => { posted.push(event); return { routed: ['x'] }; } };
+  const out = await routePrEvents(opts);
+  assert.equal(out.dispatched, 2);
+  assert.deepEqual(posted.map(item => item.type), ['chain.pr.review.standard', 'chain.pr.rework.light']);
+
+  const missingFieldExecute = async () => ({ stdout: JSON.stringify({ state: 'OPEN', headRefOid: 'sha', changedFiles: null }) });
+  await assert.rejects(routePrEvents({ ...opts, events: [reviewEvent], execute: missingFieldExecute }), /上限/);
+  assert.equal(posted.length, 2);
+});
+
 test('已有 PR 路由迁移按角色、档位与项目覆盖，保存改变即重建且幂等', () => {
   const first = buildRules(raw, cfg, { dagProjects: ['/new'] });
   const route = resolvePrRoute(first.rules, '/control');
