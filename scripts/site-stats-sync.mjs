@@ -7,6 +7,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { openDownloadStatsDb } from './lib/oss-download-stats.mjs';
+import { defaultRelayStatePath, readRelayStatsState } from './lib/relay-public-stats.mjs';
 import { createOssClient, sha256Hex } from './lib/oss-logs.mjs';
 import { SITE_DIR, publishSiteFiles, renderSiteFile, requireEnv, siteClientFromEnv } from './site-publish.mjs';
 
@@ -83,6 +84,7 @@ export async function runSiteStatsSync({ argv = process.argv.slice(2), env = pro
         budgetCny: Number(cfg.DL_MONTHLY_BUDGET_CNY),
         unitPricePerGb: Number(cfg.DL_EGRESS_UNIT_PRICE_CNY_PER_GB),
       });
+      summary.relay = readRelayStatsState(defaultRelayStatePath(env));
       const { budget } = summary;
       const [alertMonth, alertLevel] = String(store.getMeta('budget_alert') || ':ok').split(':');
       const prevRank = alertMonth === summary.month ? BUDGET_RANK[alertLevel] ?? 0 : 0;
