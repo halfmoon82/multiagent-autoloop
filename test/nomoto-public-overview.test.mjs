@@ -238,8 +238,8 @@ test('robots.txt / sitemap.xml / llms.txt：允许主流爬虫、收录两页、
 
   const sitemap = readFileSync(join(SITE_DIR, 'sitemap.xml'), 'utf8');
   const locs = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(m => m[1]);
-  assert.deepEqual(locs, ['https://nomoto.socialmore.net/', 'https://nomoto.socialmore.net/en.html', 'https://nomoto.socialmore.net/harness.html']);
-  assert.equal((sitemap.match(/<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>/g) || []).length, 3);
+  assert.deepEqual(locs, ['https://nomoto.socialmore.net/', 'https://nomoto.socialmore.net/en.html', 'https://nomoto.socialmore.net/harness.html', 'https://nomoto.socialmore.net/why-nomoto-vs-orca.html']);
+  assert.equal((sitemap.match(/<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>/g) || []).length, 4);
 
   const llms = readFileSync(join(SITE_DIR, 'llms.txt'), 'utf8');
   assert.ok(llms.includes('https://nomoto.socialmore.net/') && llms.includes('https://nomoto.socialmore.net/en.html'));
