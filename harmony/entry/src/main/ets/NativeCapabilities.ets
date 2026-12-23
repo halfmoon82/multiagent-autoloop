@@ -100,6 +100,7 @@ export interface RevokeCredentialResult {
   ok: boolean;
   elapsedMs: number;
   abortedStreams: number;
+  error?: string;
 }
 
 export interface PushRegistrationPayload {
@@ -438,6 +439,7 @@ export interface NativeCapabilitiesBridge {
   getCachedDeviceToken: (consoleId: string) => string | null;
   hydrateConsoleCredential: (consoleId: string) => Promise<string | null>;
   authenticateBiometric: (frame: BridgeFrameContext) => Promise<BiometricAuthResult>;
+  verifySystemAuth: (frame: BridgeFrameContext, title?: string) => Promise<BiometricAuthResult>;
   authenticateOperationBiometric: (frame: BridgeFrameContext, req: OperationAuthRequest) => Promise<BiometricAuthResult>;
   storeConsoleCredential: (frame: BridgeFrameContext, consoleId: string, deviceToken: string) => Promise<BridgeAckResult>;
   readConsoleCredential: (frame: BridgeFrameContext, consoleId: string) => Promise<string | null>;
@@ -1112,16 +1114,20 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     return readHardwareCredential(cleanId);
   };
 
+  const performSystemAuth = async (title?: string): Promise<BiometricAuthResult> => {
+    if (deps?.biometricVerify) return deps.biometricVerify();
+    if (deps?.userAuthApi) return verifyWithInjectedUserAuth(deps.userAuthApi, title);
+    return verifyWithNativeUserAuthKit(title);
+  };
+
+  const verifySystemAuth = async (frame: BridgeFrameContext, title?: string): Promise<BiometricAuthResult> => {
+    assertTrustedMainFrame(frame);
+    return performSystemAuth(title);
+  };
+
   const authenticateBiometric = async (frame: BridgeFrameContext): Promise<BiometricAuthResult> => {
     assertTrustedMainFrame(frame);
-    let res: BiometricAuthResult;
-    if (deps?.biometricVerify) {
-      res = await deps.biometricVerify();
-    } else if (deps?.userAuthApi) {
-      res = await verifyWithInjectedUserAuth(deps.userAuthApi);
-    } else {
-      res = await verifyWithNativeUserAuthKit();
-    }
+    const res = await performSystemAuth();
     unlocked = Boolean(res.ok);
     if (res.error) {
       const outWithErr: BiometricAuthResult = { ok: unlocked, method: res.method ?? 'FACE', error: res.error };
@@ -1817,6 +1823,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     getCachedDeviceToken: getCachedDeviceToken,
     hydrateConsoleCredential: hydrateConsoleCredential,
     authenticateBiometric: authenticateBiometric,
+    verifySystemAuth: verifySystemAuth,
     authenticateOperationBiometric: authenticateOperationBiometric,
     storeConsoleCredential: storeConsoleCredential,
     readConsoleCredential: readConsoleCredential,

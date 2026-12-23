@@ -20,6 +20,28 @@ export class DeviceAuthError extends Error {
   }
 }
 
+function cleanAuditMetaText(value, max) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function auditMetaFields(meta) {
+  if (!meta || typeof meta !== 'object') return {};
+  const out = {};
+  const channel = cleanAuditMetaText(meta.channel, 40);
+  const remoteAddress = cleanAuditMetaText(meta.remoteAddress, 80);
+  const forwardedFor = cleanAuditMetaText(meta.forwardedFor, 120);
+  const userAgent = cleanAuditMetaText(meta.userAgent, 120);
+  const clientTagRaw = cleanAuditMetaText(meta.clientTag, 32);
+  const clientTag = /^[A-Za-z0-9_-]+$/.test(clientTagRaw) ? clientTagRaw : '';
+  if (channel) out.channel = channel;
+  if (remoteAddress) out.remoteAddress = remoteAddress;
+  if (forwardedFor) out.forwardedFor = forwardedFor;
+  if (userAgent) out.userAgent = userAgent;
+  if (clientTag) out.clientTag = clientTag;
+  return out;
+}
+
 function sha256(text) {
   return createHash('sha256').update(text).digest('hex');
 }
@@ -502,7 +524,7 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
       device.status = 'revoked';
       device.revokedAt = stamp();
       delete device.push; // 解除授权即失效：推送 token 一并清除，不再接收推送
-      record('revoke', { deviceId: device.id, deviceName: device.name, byDevice: actorDeviceId(actor) }, actor.type);
+      record('revoke', { deviceId: device.id, deviceName: device.name, platform: device.platform, byDevice: actorDeviceId(actor), ...auditMetaFields(actor?.meta) }, actor.type);
       flush();
       emitRevoke({ deviceId: device.id, tokenHash: device.tokenHash, revokedAt: device.revokedAt });
       return publicDevice(device);
