@@ -53,7 +53,10 @@ test('renderStatsBarHtml 渲染在线与累计注册静态兜底值及 30 秒轮
 
 test('统计栏内脚本只按数值白名单更新 textContent，非法或负数响应不覆盖页面数字', async () => {
   const html = renderStatsBarHtml({ web: true, people: 1, downloads: 1, today: 0, updatedAt: null, relay: { online: 1, registered: 2, onlineUpdatedAt: '2026-12-23T07:10:00.000Z' } }, { lang: 'zh' });
-  const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+  const openTag = '<script>';
+  const start = html.indexOf(openTag);
+  const end = start >= 0 ? html.indexOf('</' + 'script>', start + openTag.length) : -1;
+  const script = end > start ? html.slice(start + openTag.length, end) : null;
   assert.ok(script, '应内嵌轮询脚本');
   const nodes = {};
   for (const k of ['relay-online', 'relay-registered', 'relay-updated']) nodes[k] = { textContent: 'init' };
