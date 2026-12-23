@@ -154,7 +154,9 @@ export function parseBindTarget(text) {
       const u = new URL(value);
       const keys = [...u.searchParams.keys()];
       const allowed = new Set(['route', 'peer', 'fp', 'token']);
-      if (u.protocol === 'autoloop:' && u.hostname === 'bind' && !u.port && !u.pathname && !u.username && !u.password && !u.hash && keys.length === 4 && new Set(keys).size === 4 && keys.every(k => allowed.has(k))) {
+      // Chromium 128 parses non-special autoloop://bind?... with empty hostname and '//bind' pathname; raw autoloop://bind${u.search} rejects ports/paths/fragments/whitespace.
+      const authorityOk = (u.hostname === 'bind' && !u.pathname) || (!u.hostname && u.pathname === '//bind');
+      if (u.protocol === 'autoloop:' && authorityOk && !u.port && !u.username && !u.password && !u.hash && value === `autoloop://bind${u.search}` && keys.length === 4 && new Set(keys).size === 4 && keys.every(k => allowed.has(k))) {
         const tok = u.searchParams.get('token') || '';
         const peerId = (u.searchParams.get('peer') || '').trim();
         const fp = (u.searchParams.get('fp') || '').trim();

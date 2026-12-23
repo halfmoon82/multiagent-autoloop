@@ -1211,7 +1211,7 @@ function boot() {
     const vt = await ensureVpnTransport();
     if (bindPending || scanSession) return;
     if (!vt) { bindMessage = '连接通道未就绪，请重试'; render(); return; }
-    const pin = els.wifiPairCode?.value?.trim() || '';
+    const pin = (els.wifiPairCode?.value || '').replace(/[\s-]+/g, '');
     bindPending = true;
     if (els.wifiPairSubmit) els.wifiPairSubmit.disabled = true;
     els.bindSubmit.disabled = true;

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -46,15 +47,194 @@ test('官方通道错误不回显绑定码，并区分过期、已用、无效�
   );
 });
 
-test('Android 新绑定只接受完整官方绑定码并拒绝旧域名及裸令牌', () => {
+test('Android 新绑定只接受完整官方绑定码并拒绝旧域名及裸令牌（兼容 Chromium 128/159 URL 解析）', () => {
   const token = 'a'.repeat(64);
   const code = `autoloop://bind?route=https%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=${token}`;
-  assert.equal(parseAndroidBindTarget(code).kind, 'official-vpn');
-  for (const bad of [token, `autoloop://bind?token=${token}`, `https://old.example/mobile/#bind=${token}`]) {
-    assert.throws(() => parseAndroidBindTarget(bad), error => error.code === 'BIND_REQUIRES_REISSUE');
+  const malformedList = [
+    'invalid',
+    `autoloop://bind:1234/evil?route=https%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=${token}`,
+    `autoloop://bind:1234?route=https%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=${token}`,
+    `autoloop://bind/evil?route=https%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=${token}`,
+    `autoloop://bind/?route=https%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=${token}`,
+    `autoloop://alice@bind?route=https%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=${token}`,
+    `${code}#extra`,
+    `${code}&extra=1`,
+    `autoloop://bind?route=https%3A%2F%2Frelay.example&peer=peer1&token=${token}&token=${token}`,
+  ];
+  const verifySuite = () => {
+    const parsed = parseAndroidBindTarget(code);
+    assert.equal(parsed.kind, 'official-vpn');
+    assert.equal(parsed.route, 'https://relay.example');
+    assert.equal(parsed.peerId, 'peer1');
+    assert.equal(parsed.fp, 'abcdef');
+    assert.equal(parsed.token, token);
+    for (const bad of [token, `autoloop://bind?token=${token}`, `https://old.example/mobile/#bind=${token}`]) {
+      assert.throws(() => parseAndroidBindTarget(bad), error => error.code === 'BIND_REQUIRES_REISSUE');
+    }
+    for (const malformed of malformedList) {
+      assert.throws(() => parseAndroidBindTarget(malformed), error => error.code === 'INVALID_BIND');
+    }
+  };
+  verifySuite();
+
+  // 模拟 Chromium 128 对非 special scheme (autoloop:) 的 opaque-path 解析：host 为空，pathname 为 //bind。
+  const RealURL = globalThis.URL;
+  class Chromium128URL {
+    constructor(input, base) {
+      const str = String(input);
+      if (base === undefined && /^autoloop:/i.test(str)) {
+        const real = new RealURL(str);
+        const rest = str.replace(/[\t\r\n]/g, '').slice('autoloop:'.length);
+        const hashIdx = rest.indexOf('#');
+        const beforeHash = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
+        const queryIdx = beforeHash.indexOf('?');
+        this.protocol = 'autoloop:';
+        this.username = '';
+        this.password = '';
+        this.host = '';
+        this.hostname = '';
+        this.port = '';
+        this.origin = 'null';
+        this.pathname = queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash;
+        this.search = real.search;
+        this.searchParams = real.searchParams;
+        this.hash = real.hash;
+        this.href = `autoloop:${this.pathname}${this.search}${this.hash}`;
+        return;
+      }
+      return new RealURL(input, base);
+    }
   }
-  for (const malformed of ['invalid', `autoloop://bind:1234/evil?route=https%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=${token}`]) {
-    assert.throws(() => parseAndroidBindTarget(malformed), error => error.code === 'INVALID_BIND');
+  globalThis.URL = Chromium128URL;
+  try {
+    verifySuite();
+  } finally {
+    globalThis.URL = RealURL;
+  }
+});
+
+test('QrPixels 原生解码器接受严格四参数官方码并拒绝多余、重复或变形参数', t => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const candidates = [
+    process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin') : null,
+    '/opt/homebrew/opt/openjdk/bin',
+    '/opt/homebrew/opt/openjdk@17/bin',
+    '/usr/local/opt/openjdk/bin',
+    '',
+  ].filter(v => v !== null);
+  const jdkBin = candidates.find(bin => {
+    const javac = bin ? path.join(bin, 'javac') : 'javac';
+    const java = bin ? path.join(bin, 'java') : 'java';
+    return spawnSync(javac, ['-version'], { encoding: 'utf8' }).status === 0
+      && spawnSync(java, ['-version'], { encoding: 'utf8' }).status === 0;
+  });
+  if (jdkBin === undefined) {
+    assert.ok(!process.env.CI, 'CI requires a JDK to execute QrPixels behavior tests');
+    return t.skip('JDK unavailable; QrPixels JVM behavior not verified');
+  }
+  const javacCmd = jdkBin ? path.join(jdkBin, 'javac') : 'javac';
+  const javaCmd = jdkBin ? path.join(jdkBin, 'java') : 'java';
+  const tempRoot = path.join(repoRoot, '.tmp');
+  mkdirSync(tempRoot, { recursive: true });
+  const dir = mkdtempSync(path.join(tempRoot, 'qrpixels-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const stubs = {
+    'com/google/zxing/BarcodeFormat.java': 'package com.google.zxing; public enum BarcodeFormat { QR_CODE }',
+    'com/google/zxing/DecodeHintType.java': 'package com.google.zxing; public enum DecodeHintType { TRY_HARDER }',
+    'com/google/zxing/NotFoundException.java': 'package com.google.zxing; public final class NotFoundException extends Exception { public static final NotFoundException INSTANCE = new NotFoundException(); }',
+    'com/google/zxing/LuminanceSource.java': 'package com.google.zxing; public class LuminanceSource { public LuminanceSource invert() { return this; } }',
+    'com/google/zxing/RGBLuminanceSource.java': 'package com.google.zxing; public final class RGBLuminanceSource extends LuminanceSource { public RGBLuminanceSource(int w, int h, int[] p) {} }',
+    'com/google/zxing/Binarizer.java': 'package com.google.zxing; public class Binarizer {}',
+    'com/google/zxing/common/BitMatrix.java': 'package com.google.zxing.common; public final class BitMatrix { public boolean get(int x, int y) { return false; } }',
+    'com/google/zxing/common/HybridBinarizer.java': 'package com.google.zxing.common; import com.google.zxing.*; public final class HybridBinarizer extends Binarizer { public HybridBinarizer(LuminanceSource s) {} }',
+    'com/google/zxing/qrcode/QRCodeWriter.java': 'package com.google.zxing.qrcode; import com.google.zxing.BarcodeFormat; import com.google.zxing.common.BitMatrix; public final class QRCodeWriter { public BitMatrix encode(String c, BarcodeFormat f, int w, int h) { return new BitMatrix(); } }',
+    'com/google/zxing/BinaryBitmap.java': 'package com.google.zxing; public final class BinaryBitmap { public BinaryBitmap(Binarizer b) {} }',
+    'com/google/zxing/Result.java': 'package com.google.zxing; public final class Result { private final String text; public Result(String t) { this.text = t; } public String getText() { return text; } }',
+    'org/junit/Test.java': 'package org.junit; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Test {}',
+    'org/junit/Assert.java': 'package org.junit; public class Assert { public static void assertEquals(Object a, Object b) {} public static void assertEquals(long a, long b) {} public static void assertFalse(boolean c) {} public static void fail(String m) {} }',
+    'com/google/zxing/multi/qrcode/QRCodeMultiReader.java': `package com.google.zxing.multi.qrcode;
+import com.google.zxing.*;
+import java.util.Map;
+public final class QRCodeMultiReader {
+  public static String[] NEXT = new String[0];
+  public Result[] decodeMultiple(BinaryBitmap img, Map<DecodeHintType, ?> hints) throws NotFoundException {
+    if (NEXT.length == 0) throw NotFoundException.INSTANCE;
+    Result[] out = new Result[NEXT.length];
+    for (int i = 0; i < NEXT.length; i++) out[i] = new Result(NEXT[i]);
+    return out;
+  }
+}`,
+    'QrPixelsHarness.java': `import com.google.zxing.multi.qrcode.QRCodeMultiReader;
+import cool.autoloop.console.scan.QrPixels;
+public final class QrPixelsHarness {
+  public static void main(String[] args) {
+    QRCodeMultiReader.NEXT = args;
+    try {
+      System.out.print("OK:" + QrPixels.decode(new int[]{0}, 1, 1));
+    } catch (QrPixels.ScanFailure e) {
+      System.out.print("ERR:" + e.code);
+    }
+  }
+}`,
+    'cool/autoloop/console/scan/QrImageSize.java': readFileSync(
+      path.join(repoRoot, 'mobile/app/native/java/cool/autoloop/console/scan/QrImageSize.java'),
+      'utf8',
+    ),
+    'cool/autoloop/console/scan/QrPixels.java': readFileSync(
+      path.join(repoRoot, 'mobile/app/native/java/cool/autoloop/console/scan/QrPixels.java'),
+      'utf8',
+    ),
+    'cool/autoloop/console/scan/QrPixelsTest.java': readFileSync(
+      path.join(repoRoot, 'mobile/app/native/test/cool/autoloop/console/scan/QrPixelsTest.java'),
+      'utf8',
+    ),
+  };
+  const files = Object.entries(stubs).map(([rel, src]) => {
+    const file = path.join(dir, rel);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, src);
+    return file;
+  });
+  const compiled = spawnSync(javacCmd, ['-encoding', 'UTF-8', '-d', dir, ...files], { cwd: repoRoot, encoding: 'utf8' });
+  assert.equal(compiled.status, 0, `javac failed: ${compiled.stderr}`);
+
+  const runDecode = (...qrTexts) => {
+    const res = spawnSync(javaCmd, ['-cp', dir, 'QrPixelsHarness', ...qrTexts], { cwd: repoRoot, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    return res.stdout;
+  };
+  const tokA = 'a'.repeat(64);
+  const tokB = 'b'.repeat(64);
+  const official = `autoloop://bind?route=https%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=${tokA}`;
+  for (const valid of [
+    official,
+    `autoloop://bind?token=${tokA}&fp=abcdef&peer=peer1&route=https%3A%2F%2Frelay.example`,
+    `autoloop://bind?route=wss%3A%2F%2Frelay.example%3A8443&peer=peer1&fp=abcdef&token=${tokA}`,
+    `autoloop://bind?route=http%3A%2F%2F127.0.0.1%3A50761&peer=peer1&fp=abcdef&token=${tokA}`,
+    `  ${official}  `,
+  ]) {
+    assert.equal(runDecode(valid), `OK:${valid}`);
+  }
+  assert.equal(runDecode('https://example.invalid/', official), `OK:${official}`);
+  assert.equal(runDecode(official, `autoloop://bind?token=${tokB}`), 'ERR:AMBIGUOUS');
+  assert.equal(runDecode(official, `autoloop://bind?route=https%3A%2F%2Frelay.example&peer=peer2&fp=abcdef&token=${tokB}`), 'ERR:AMBIGUOUS');
+  assert.equal(runDecode(), 'ERR:NO_QR');
+
+  for (const bad of [
+    `${official}&extra=1`,
+    `autoloop://bind?route=https%3A%2F%2Frelay.example&peer=peer1&token=${tokA}&token=${tokB}`,
+    `${official}&token=${tokB}`,
+    `autoloop://bind?route=https%3A%2F%2Frelay.example&peer=peer1&token=${tokA}`,
+    `autoloop://bind:1234?route=https%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=${tokA}`,
+    `autoloop://bind/evil?route=https%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=${tokA}`,
+    `autoloop://alice@bind?route=https%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=${tokA}`,
+    `${official}#extra`,
+    `autoloop://bind?route=http%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=${tokA}`,
+    `autoloop://bind?route=https%3A%2F%2Frelay.example&peer=%20&fp=abcdef&token=${tokA}`,
+    `autoloop://bind?route=https%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=%61${'a'.repeat(63)}`,
+  ]) {
+    assert.equal(runDecode(bad), 'ERR:INVALID_BIND', `expected INVALID_BIND for ${bad}`);
   }
 });
 
@@ -172,9 +352,24 @@ test('Android 页面官方码粘贴、扫码与同 Wi-Fi 连续配对均调用�
   // atomic-ok: 页面内一次性读取原生桥调用记录，不跨节点操作。
   assert.equal(await scanner.evaluate(() => window.__bindCalls[0].bindCode), code);
 
+  const album = await context.newPage();
+  await album.goto(`${origin}/mobile/`);
+  // atomic-ok: 页面只写入相册夹具的内存值，避免定时重建期间读取已摘除节点。
+  await album.evaluate(value => { window.__scannedCode = value; }, code);
+  await album.locator('#bind-tab-remote').click();
+  await album.locator('#album-bind').click();
+  await album.waitForFunction(() => window.__bindCalls.length === 1);
+  // atomic-ok: 页面内一次性读取原生桥调用记录，不跨节点操作。
+  assert.equal(await album.evaluate(() => window.__bindCalls[0].bindCode), code);
+
   const wifi = await context.newPage();
   await wifi.goto(`${origin}/mobile/`);
-  await wifi.locator('#wifi-pair-code').fill('123456');
+  await wifi.locator('#wifi-pair-code').fill('12 34');
+  await wifi.locator('#wifi-pair-submit').click();
+  await wifi.waitForFunction(() => document.getElementById('bind-status').textContent.includes('6 位对位码'));
+  // atomic-ok: 页面内一次性读取 Wi-Fi 扫描计数，不跨节点操作。
+  assert.equal(await wifi.evaluate(() => window.__readWifiState().discoverCount), 0);
+  await wifi.locator('#wifi-pair-code').fill('123 456');
   await wifi.locator('#wifi-pair-submit').click();
   await wifi.waitForFunction(() => window.__readWifiState().pairs.length === 1);
   // atomic-ok: 页面内一次性读取首次 Wi-Fi 配对参数，不跨节点操作。
@@ -193,7 +388,7 @@ test('Android 页面官方码粘贴、扫码与同 Wi-Fi 连续配对均调用�
   await wifi.locator('#app-main').waitFor({ state: 'visible' });
   // atomic-ok: 页面内调用控制台添加入口回到绑定卡，不跨节点操作。
   await wifi.evaluate(() => window.AutoloopHooks.consoles.addConsole());
-  await wifi.locator('#wifi-pair-code').fill('654321');
+  await wifi.locator('#wifi-pair-code').fill('654 321');
   await wifi.locator('#wifi-pair-submit').click();
   await wifi.waitForFunction(() => window.__readWifiState().pairs.length === 2);
   // atomic-ok: 页面内一次性读取第二次 Wi-Fi 配对参数，不跨节点操作。
