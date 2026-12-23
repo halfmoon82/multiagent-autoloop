@@ -1505,6 +1505,73 @@ test('鸿蒙绑定页切换连接方式，扫码、选图识码、六位码交�
   }
 });
 
+test('鸿蒙同 Wi-Fi 六位码连续绑定两台（主机与随机端口均变化）两次均一次成功', async () => {
+  const handlers = new Map();
+  const elements = new Map();
+  const el = id => {
+    if (!elements.has(id)) {
+      const a = new Map();
+      elements.set(id, {
+        id, value: '', hidden: false, textContent: '', dataset: {}, children: [],
+        classList: { toggle() {} },
+        setAttribute(k, v) { a.set(k, String(v)); },
+        getAttribute(k) { return a.get(k); },
+        appendChild() {}, replaceChildren() {}, append() {},
+        addEventListener(type, fn) { handlers.set(`${id}:${type}`, fn); },
+      });
+    }
+    return elements.get(id);
+  };
+  const targets = [
+    { host: '192.168.1.2', tcpPort: 50001, consoleName: '控制台一' },
+    { host: '192.168.1.9', tcpPort: 50002, consoleName: '控制台二' },
+  ];
+  let discoverCalls = 0;
+  const calls = [];
+  const bridge = {
+    getShellState: () => ({ unlocked: true, tabs: [] }),
+    discoverWifiConsoles: async () => {
+      const target = targets[Math.min(discoverCalls, targets.length - 1)];
+      discoverCalls += 1;
+      return { ...target };
+    },
+    pairWifiSixDigit: async input => {
+      const expected = targets[Math.min(calls.length, targets.length - 1)];
+      if (input.host !== expected.host || input.tcpPort !== expected.tcpPort) {
+        throw new Error(`发现的控制台与当前目标不一致: ${input.host}:${input.tcpPort}`);
+      }
+      calls.push(input);
+    },
+  };
+  const before = { document: globalThis.document, window: globalThis.window };
+  globalThis.document = { getElementById: el, documentElement: { dataset: {} }, createElement: () => el('created') };
+  globalThis.window = { innerWidth: 400, nomotoHarmonyShell: bridge, addEventListener() {}, setInterval() {} };
+  try {
+    await import(`../harmony/entry/src/main/resources/rawfile/shell.mjs?wifi-consecutive=${Date.now()}`);
+    el('input-wifi-pin').value = '123456';
+    await handlers.get('btn-wifi-bind:click')();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].host, '192.168.1.2');
+    assert.equal(calls[0].tcpPort, 50001);
+    assert.equal(calls[0].consoleName, '控制台一');
+    assert.equal(el('input-wifi-pin').value, '', '6 位码绑定成功后应清空输入框');
+    assert.equal(el('bind-status').textContent, '同 Wi-Fi 6 位码绑定成功');
+
+    el('input-wifi-pin').value = '654321';
+    await handlers.get('btn-wifi-bind:click')();
+    assert.equal(discoverCalls, 2, '第二次绑定应重新发现控制台而不是复用缓存');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].host, '192.168.1.9');
+    assert.equal(calls[1].tcpPort, 50002);
+    assert.equal(calls[1].consoleName, '控制台二');
+    assert.equal(el('input-wifi-pin').value, '', '6 位码绑定成功后应清空输入框');
+    assert.equal(el('bind-status').textContent, '同 Wi-Fi 6 位码绑定成功');
+  } finally {
+    globalThis.document = before.document;
+    globalThis.window = before.window;
+  }
+});
+
 test('设计基线 harmony-device-bind（2026-12-23 主线收口）主备 verifier 校验通过', async () => {
   const baseline = loadDesignBaseline({
     projectRoot: repoRoot,

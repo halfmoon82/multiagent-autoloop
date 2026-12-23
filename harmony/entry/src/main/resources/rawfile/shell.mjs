@@ -207,7 +207,6 @@ export function mountHarmonyShellDom() {
   const $ = id => document.getElementById(id);
 
   let showBindOverlay = false;
-  let discoveredWifiHost = { host: '', tcpPort: 0, consoleName: '' };
   let lastPendingBindUri = '';
   let notificationEnabled = null;
   let notificationBusy = false;
@@ -415,27 +414,26 @@ export function mountHarmonyShellDom() {
       if (!isValidSixDigitPin($('input-wifi-pin')?.value || '')) {
         throw new Error('请输入电脑屏幕上的 6 位数字对位码');
       }
-      if (!discoveredWifiHost.host || !discoveredWifiHost.tcpPort) {
-        if (bindStatus) bindStatus.textContent = '正在查找同一 Wi-Fi 的控制台…';
-        const found = await ctrl.discoverWifiConsoles();
-        discoveredWifiHost = { host: found?.host || '', tcpPort: Number(found?.tcpPort || 0), consoleName: String(found?.consoleName || '') };
-        if (!discoveredWifiHost.host || !discoveredWifiHost.tcpPort) {
-          throw new Error('未发现已开启配对的控制台');
-        }
+      if (bindStatus) bindStatus.textContent = '正在查找同一 Wi-Fi 的控制台…';
+      const found = await ctrl.discoverWifiConsoles();
+      const host = found?.host || '';
+      const tcpPort = Number(found?.tcpPort || 0);
+      const consoleName = String(found?.consoleName || '');
+      if (!host || !tcpPort) {
+        throw new Error('未发现已开启配对的控制台');
       }
       await ctrl.bindByWifiPin({
         pairCode: $('input-wifi-pin')?.value || '',
         deviceName: $('input-device-name')?.value || 'HUAWEI Pura X Max',
-        host: discoveredWifiHost.host,
-        tcpPort: discoveredWifiHost.tcpPort,
-        consoleName: ($('input-console-alias')?.value || '').trim() || discoveredWifiHost.consoleName,
+        host,
+        tcpPort,
+        consoleName: ($('input-console-alias')?.value || '').trim() || consoleName,
       });
       if ($('input-wifi-pin')) $('input-wifi-pin').value = '';
       showBindOverlay = false;
       if (bindStatus) bindStatus.textContent = '同 Wi-Fi 6 位码绑定成功';
       renderShellState();
     } catch (err) {
-      discoveredWifiHost = { host: '', tcpPort: 0, consoleName: '' };
       if (bindStatus) bindStatus.textContent = sanitizeBindError(err, '6 位码绑定失败');
     }
   });
