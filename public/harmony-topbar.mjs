@@ -21,7 +21,6 @@ const isHarmonyTextField = node => !!node && node.matches?.('textarea, input:not
 export function createHarmonyTopbar({ onSync } = {}) {
   let nativeState;
   let consoleSelect;
-  let notificationButton;
   let lastRouteState;
   let renderedConnectionText;
   let webConnectionText;
@@ -80,7 +79,7 @@ export function createHarmonyTopbar({ onSync } = {}) {
   }
 
   async function refreshNativeState() {
-    if (polling || !isHarmonyShell() || !window.nomotoHarmonyNative?.topbarState) return;
+    if (polling || document.visibilityState === 'hidden' || !isHarmonyShell() || !window.nomotoHarmonyNative?.topbarState) return;
     polling = true;
     try {
       const state = await window.nomotoHarmonyNative.topbarState();
@@ -96,8 +95,6 @@ export function createHarmonyTopbar({ onSync } = {}) {
       }
       consoleSelect.disabled = false;
       for (const button of document.querySelectorAll('[data-harmony-topbar-action]')) button.disabled = false;
-      notificationButton.dataset.permission = state.notificationEnabled === true ? 'granted' : state.notificationEnabled === false ? 'denied' : 'unknown';
-      notificationButton.title = state.notificationEnabled === true ? '通知已开启' : state.notificationEnabled === false ? '通知未开启' : '通知待核实';
       document.querySelector('.topbar').dataset.fontScale = state.fontScale > 1 ? 'large' : state.fontScale < 1 ? 'compact' : 'standard';
       syncConnection();
     } catch { /* 原生桥暂不可用时保留上次状态 */ }
@@ -120,7 +117,7 @@ export function createHarmonyTopbar({ onSync } = {}) {
       else if (target) void performAction('switch-console', target);
     });
     actions.prepend(consoleSelect);
-    for (const [action, label] of [['downloads', '下载'], ['notification', '通知'], ['settings', '设置']]) {
+    for (const [action, label] of [['downloads', '下载'], ['settings', '设置']]) {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'button secondary';
@@ -129,9 +126,49 @@ export function createHarmonyTopbar({ onSync } = {}) {
       button.disabled = true;
       button.addEventListener('click', () => void performAction(action));
       actions.append(button);
-      if (action === 'notification') notificationButton = button;
     }
     const connection = document.getElementById('connection');
+    const connHelp = document.createElement('div');
+    connHelp.id = 'harmony-conn-help';
+    connHelp.className = 'harmony-conn-help';
+    connHelp.hidden = true;
+    connHelp.setAttribute('role', 'tooltip');
+    const helpTitle = document.createElement('div');
+    helpTitle.className = 'harmony-conn-help-title';
+    helpTitle.textContent = '连接状态只看颜色，文字写连接方式';
+    connHelp.append(helpTitle);
+    for (const [tone, text] of [['green', '自有域名：已连接 · 点对点 · 自有域名'], ['green', '点对点：已连接 · 点对点直连'], ['green', '官方中转：已连接 · 经官方中转']]) {
+      const row = document.createElement('div');
+      row.className = 'harmony-conn-help-row';
+      const dot = document.createElement('span');
+      dot.className = 'harmony-conn-help-dot';
+      dot.dataset.tone = tone;
+      row.append(dot, document.createTextNode(text));
+      connHelp.append(row);
+    }
+    const foot = document.createElement('div');
+    foot.className = 'harmony-conn-help-foot';
+    for (const [tone, text] of [['yellow', '超时后正在重连'], ['red', '超时后已断开']]) {
+      const span = document.createElement('span');
+      const dot = document.createElement('span');
+      dot.className = 'harmony-conn-help-dot';
+      dot.dataset.tone = tone;
+      span.append(dot, document.createTextNode(text));
+      foot.append(span);
+    }
+    connHelp.append(foot);
+    document.body.append(connHelp);
+    connection.tabIndex = 0;
+    connection.title = '点击查看连接状态说明';
+    const toggleHelp = open => {
+      const next = open ?? connHelp.hidden;
+      connHelp.hidden = !next;
+      connection.setAttribute('aria-expanded', String(next));
+    };
+    connection.addEventListener('click', event => { event.stopPropagation(); toggleHelp(); });
+    connection.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggleHelp(); } });
+    document.addEventListener('click', event => { if (!connHelp.hidden && !connHelp.contains(event.target)) toggleHelp(false); });
+    document.addEventListener('keydown', event => { if (event.key === 'Escape') toggleHelp(false); });
     new MutationObserver(syncConnection).observe(connection, { childList: true, attributes: true, attributeFilter: ['class'] });
     new MutationObserver(syncOverview).observe(document.getElementById('summary'), { childList: true });
     void refreshNativeState();
@@ -174,6 +211,7 @@ export function createHarmonyTopbar({ onSync } = {}) {
   function bindLifecycle() {
     syncShell();
     window.addEventListener('resize', () => syncShell());
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') void refreshNativeState(); });
     // 鸿蒙外屏：底部导航是 fixed。键盘压矮视口后它会盖住输入框，所以文本框聚焦时收起它，失焦后恢复。
     document.addEventListener('focusin', event => {
       if (!isHarmonyShell() || !isHarmonyTextField(event.target)) return;

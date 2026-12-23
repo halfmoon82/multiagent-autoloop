@@ -494,7 +494,7 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
     if (pathname === TOPBAR_NATIVE_PATH) {
       const referer = inHeaders['referer'];
       const source = referer ? parseHarmonyUrl(referer) : null;
-      if (method !== 'POST' || request.isMainFrame !== true || !isTrustedNativeFetchHeaders(inHeaders)
+      if (method !== 'POST' || !isTrustedNativeFetchHeaders(inHeaders)
         || (referer && (!source || (source.pathname !== '/' && source.pathname !== '/index.html')))
         || resolveActiveConsoleId() !== deps.consoleId) {
         return jsonReply(403, '拒绝非活跃主框架顶栏调用');
