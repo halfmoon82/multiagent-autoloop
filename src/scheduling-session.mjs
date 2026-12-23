@@ -24,7 +24,7 @@ import { isQuotaNotice, parseSwitchPlatformCommand, platformLabelFor, resolveCom
 import { compareArtifacts, listExplicitSessionArtifacts, readArtifact, resolveDownload, resolveSessionArtifacts, snapshotArtifacts, diffArtifactSnapshots, validateArtifactPath, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
-import { PONYTAIL_DEV_PROMPT, PONYTAIL_DESIGN_PROMPT } from './ponytail-guide.mjs';
+import { PONYTAIL_DEV_PROMPT, PONYTAIL_DESIGN_PROMPT, CONTEXT_ECONOMY_PROMPT } from './ponytail-guide.mjs';
 import { prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
 import { HubSchedulingSessionAdapter, HubSchedulingError, HUB_SCHEDULING_AGENT_LABEL, HUB_RECONCILE_INTERVAL_MS, schedulingSubject, schedulingEventId, mapHubStateToStatus, numericEventId, readHubRun, hubEventBlockedReason, queuedActivityText, isHubSessionClosedOnDisk } from './hub-scheduling-session.mjs';
 import { buildSchedulingContext, contextTrailer, composeTurnText, prevAgentFrom, hasOpenCardsFor, snapshotLinesFrom, isBareContinuation, exchangesFrom, HANDOVER_ROUNDS } from './scheduling-context.mjs';
@@ -257,6 +257,7 @@ export function buildDesignPrompt({ project, ponytail = true } = {}) {
     '【系统优化编排】遇到系统优化、提速、降本或瘦身需求，在回复中输出一个 ```opt-chain JSON 围栏块 {"goal":"目标","metric":"极值标尺","guardrails":["不可削减的约束"],"focus":["关注路径"]} 后结束当轮。控制台按本机可用平台自动只读探索、独立挑刺与工程复核，最多两轮对质，结论会回到本会话；收到结论后继续原设计主线。简单明确的小修不触发。不得自行派发、虚构跨平台验证或把核验当成执行授权；相同目标不重复输出触发块。',
     PRD_GUIDE_PROMPT,
     ...(ponytail ? [PONYTAIL_DESIGN_PROMPT] : []),
+    CONTEXT_ECONOMY_PROMPT,
     '【产品决策卡】需要主人做产品取舍时不要用一段文字提问：在回复里输出 ```json 代码块 {"decisions":[{"id","question","impact","options":[{"label","benefit","cost"}],"recommendation","recommendationReason"}]}，控制台据此在会话内出决策卡（网页与 App 一致）。question 是一句完整的决策问题，impact 写不决定的后果；至少两个选项，每个写收益与代价（含金钱、时间或风险）；recommendation 必须是某个选项的 label，并写推荐理由；全部用产品语言。不合格的卡会被退回让你重写、不展示给主人。主人点卡或在会话里口头选定后，你会收到【决策卡已选定】或【决策已记录】，把该条 decision 的 chosen 写为所选，之后不得再改；还有未决的决策卡期间不替主人选、不进入拆解。',
     ARTIFACT_OUTPUT_PROMPT,
     '【设计稿门禁·落盘契约】计划含任何界面改动（新增/改动页面、布局、交互、视觉状态，或节点写范围命中 public/、mobile/app/www/、harmony/**/*.ets、harmony/**/rawfile/**、desktop/src/*.html|*.mjs、html/css/jsx/tsx/vue/svelte 及 App 入口、components/pages/views/layouts/hooks/contexts/client/frontend/web 目录的 js/ts）时，docs/dag-plans/<plan>.json 必须带 design 块：design.manifestPath 指向设计清单（design-manifest.json，新计划统一 schema: 2，含 surfaces/verifier/产物 hash），design.approvalPath 指向一次批准记录；每个 UI 节点另需 contract.design（surfaceIds 等归属）。纯后端/纯逻辑计划不写 design 块。设计稿对照规则：① 适用范围：每个 surface 必须声明 change（"modify" 改现有界面 / "new" 全新界面），只要是改现有界面就必须做改动前/改动后对照，全新界面只出改动后；② 改动前：用现有生产页面的真实截图（与目标设备尺寸一致），不用手画近似图；③ 改动后：在同一生产页面上叠加改动并用醒目虚线框标出改动处，未框部分必须与改动前一致；④ 两张清单：每个界面写编号「改动点」（从哪改到哪，移除/合并写明去向和原因）与「完整保留」（列出不动的元素）；⑤ 交付形态：单文件内嵌截图 HTML（放进会话产物，带目录、可切换「并排 / 只看改动前 / 只看改动后」、点击放大）并在 manifest.surfaces[].comparisonPath 指向该 HTML 且纳入 artifacts hash；同时导出一份 PDF（≤5MiB）供控制台确认卡与评审快照使用（控制台 HTML 预览有 500KB 上限且不放行内嵌图片，确认材料以 PDF 为准）。服务端在发布、「读取计划与预检」与「新建 DAG」三处共用同一校验强制门禁：UI 计划缺 design 块按 DESIGN_BASELINE_MISSING 拒绝且不创建 run，UI 节点漏 contract.design 按 DESIGN_CONTRACT_MISSING 拒绝，modify 缺对照按 DESIGN_COMPARISON_MISSING 拒绝，change 非法按 INVALID_DESIGN_MANIFEST 拒绝——落盘前先自查，不要让主人等到预检才被发现。',
@@ -1439,8 +1440,8 @@ export class SchedulingSessionManager {
 
       this.#startTaskTitle(record, titleInput);
       this.#pushMessage(record, 'user', text);
-      // 普通会话的用户输入保持逐字：分支纪律仍是首轮第一块，Ponytail 紧随产物纪律之后，乔哈里留在末尾作为启动上下文。
-      const startupBlocks = sessionKind === 'normal' && !workerLaunch && !workerReceiptRepair ? [BRANCH_DISCIPLINE_PROMPT, ARTIFACT_OUTPUT_PROMPT] : [];
+      // 普通会话的用户输入保持逐字：分支纪律仍是首轮第一块，产物/上下文/Ponytail 纪律随后，乔哈里留在末尾作为启动上下文。
+      const startupBlocks = sessionKind === 'normal' && !workerLaunch && !workerReceiptRepair ? [BRANCH_DISCIPLINE_PROMPT, ARTIFACT_OUTPUT_PROMPT, CONTEXT_ECONOMY_PROMPT] : [];
       if (ponytailMode === 'dev') startupBlocks.push(PONYTAIL_DEV_PROMPT);
       if (johariBlock) startupBlocks.push(johariBlock);
       this.#runTurn(record, text, startupBlocks);
