@@ -917,7 +917,9 @@ async function projectCreateRoute(res, ctx, body, req) {
   }
   const retry = body.retryRemote === true;
   const agentsMd = body.agentsMd === true;
-  const options = { name: body.name, remoteName: body.remoteName, visibility: body.visibility, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd, directDeploy: agentsMd && body.directDeploy === true, ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
+  let createRules = [];
+  try { createRules = readRuleOptions(config).rules || []; } catch { createRules = []; }
+  const options = { name: body.name, remoteName: body.remoteName, visibility: body.visibility, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd, directDeploy: agentsMd && body.directDeploy === true, existingProjects: knownProjects(config, createRules).map(item => item.path), ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
   const fields = { projectName: String(body.name ?? '').slice(0, 100), retryRemote: retry, agentsMd, directDeploy: options.directDeploy, sourceDeviceId: ctx.device.id };
   const action = retry ? 'project.remote.retry' : 'project.create'; // 审计动作只允许小写字母与点
   let created;

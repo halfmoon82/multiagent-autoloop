@@ -8,6 +8,8 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { createGitRunner } from './git-safe.mjs';
 import { renderAgentsMd } from './agents-md-template.mjs';
+import { dagEventType } from './dag-routing.mjs';
+import { prChainEventType } from './pr-review-chain.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -51,6 +53,14 @@ function remoteOptions(name, remoteName, visibility) {
   if (!isRemoteRepoName(remote)) throw new ProjectCreateError('validation', 'invalid-remote-name', 'GitHub 仓库名称仅支持英文字母、数字、点、下划线及中划线，须以字母或数字开头且不能以 .git 结尾');
   if (!['private', 'public'].includes(visibility)) throw new ProjectCreateError('validation', 'invalid-visibility', '请选择私有或公开仓库');
   return { remoteName: remote, visibility };
+}
+
+// 事件路由按目录名生成 ASCII 段：纯中文或仅大小写不同的名字会与已有项目撞成同一事件类型，派发会落到对方规则，建目录前拒绝。
+function assertRouteFree(name, existingProjects) {
+  const types = project => [dagEventType(project, 'dev'), prChainEventType(project, 'review')];
+  const mine = types(name);
+  const clash = existingProjects.find(project => path.basename(String(project)) !== name && types(project).some(type => mine.includes(type)));
+  if (clash) throw new ProjectCreateError('validation', 'route-conflict', `项目名「${name}」与已有项目「${path.basename(String(clash))}」的调度路由重名，请改用含不同英文字母或数字的名称`, { status: 409 });
 }
 
 /** 预览：只做字符串拼接，不触碰文件系统（真实路径以创建时 realpath 为准）。 */
@@ -176,9 +186,10 @@ async function localSteps({ target, name, git, agentsMd, directDeploy }) {
 }
 
 // agentsMd / directDeploy 必须是严格布尔 true 才生效；directDeploy 只在 agentsMd 开启时有意义，否则忽略。
-export async function createProject({ name, remoteName, visibility = 'private', root = DEFAULT_PROJECTS_ROOT, gh = defaultGh, git = defaultGit, agentsMd = false, directDeploy = false } = {}) {
+export async function createProject({ name, remoteName, visibility = 'private', root = DEFAULT_PROJECTS_ROOT, gh = defaultGh, git = defaultGit, agentsMd = false, directDeploy = false, existingProjects = [] } = {}) {
   assertName(name);
   ({ remoteName, visibility } = remoteOptions(name, remoteName, visibility));
+  assertRouteFree(name, existingProjects);
   agentsMd = agentsMd === true;
   directDeploy = agentsMd && directDeploy === true;
   const realRoot = resolveRoot(root, { create: true });

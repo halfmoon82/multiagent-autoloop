@@ -428,3 +428,24 @@ test('GET /api/update-check：控制台 kind，落后时提示，网络失败如
     assert.deepEqual([failed.body.status, failed.body.error], ['error', 'network']);
   } finally { await close(ahead); await close(down); await close(hub.server); }
 });
+
+test('事件类型撞名：纯中文/大小写名与已有项目路由撞型时在建目录前拒绝，不会落到他人规则', async () => {
+  const root = tmp('pc-root-'); const base = tmp('pc-remote-');
+  await createProject({ name: '我的工具', remoteName: 'my-tool', root, gh: fakeGh(base) });
+  const existing = [path.join(root, '我的工具')];
+  await assert.rejects(createProject({ name: '客户系统', remoteName: 'client-sys', root, gh: fakeGh(base), existingProjects: existing }), error => error.kind === 'validation' && error.code === 'route-conflict' && error.status === 409);
+  await assert.rejects(createProject({ name: 'Project', remoteName: 'p2', root, gh: fakeGh(base), existingProjects: [path.join(tmp('pc-o-'), 'project')] }), error => error.code === 'route-conflict');
+  assert.deepEqual(readdirSync(root).sort(), ['我的工具']);
+  const ok = await createProject({ name: 'other-tool', root, gh: fakeGh(base), existingProjects: existing });
+  assert.equal(ok.name, 'other-tool');
+});
+
+test('POST /api/projects：第二个路由撞型的中文项目返回 409，目录未创建', async () => {
+  await withServer({}, async ({ base, projectsRoot }) => {
+    assert.equal((await api(base, 'POST', '/api/projects', { name: '我的工具', remoteName: 'my-tool' })).status, 201);
+    const second = await api(base, 'POST', '/api/projects', { name: '客户系统', remoteName: 'client-sys' });
+    assert.equal(second.status, 409);
+    assert.equal(second.body.code, 'route-conflict');
+    assert.equal(existsSync(path.join(projectsRoot, '客户系统')), false);
+  });
+});
