@@ -154,6 +154,11 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     delete consolePrefs.pending[origin];
     delete consolePrefs.on[origin];
   };
+  const readOwnOrigin = body => {
+    const map = body?.consoles;
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return '';
+    return Object.keys(map).find(Boolean) || '';
+  };
   const inflight = new Set();
   const flushOne = async origin => {
     const patch = consolePrefs.pending[origin];
@@ -162,16 +167,39 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     try {
       const body = {};
       if (patch.master !== undefined) body.master = patch.master;
-      if (patch.on !== undefined) body.consoles = { [new URL(rows.get(origin)?.origin).origin]: patch.on };
+      let targetOrigin = '';
+      if (patch.on !== undefined) {
+        const pre = await callPrefs(origin, 'GET');
+        const row = rows.get(origin);
+        if (!pre.ok) {
+          if (isRevoked(pre)) markRevoked(origin);
+          else if (row) row.offline = true;
+          await persistPrefs();
+          return;
+        }
+        targetOrigin = readOwnOrigin(pre.body);
+        if (!targetOrigin) {
+          try { targetOrigin = new URL(row?.origin).origin; } catch { targetOrigin = ''; }
+        }
+        if (!targetOrigin) {
+          if (row) row.offline = true;
+          await persistPrefs();
+          return;
+        }
+        body.consoles = { [targetOrigin]: patch.on };
+      }
       const result = await callPrefs(origin, 'PUT', body);
       const row = rows.get(origin);
-      if (result.ok) {
+      const applied = result.ok
+        && (patch.master === undefined || result.body?.master === patch.master)
+        && (patch.on === undefined || result.body?.consoles?.[targetOrigin] === patch.on);
+      if (applied) {
         // 期间又有新改动则保留新的待报值，不被旧响应覆盖
         const latest = consolePrefs.pending[origin];
         if (latest === patch) delete consolePrefs.pending[origin];
         if (row) row.offline = false;
       } else if (isRevoked(result)) markRevoked(origin);
-      else if (row) row.offline = true; // 失败不打断：暂存，等重连口径补报
+      else if (row) row.offline = true; // 失败或响应值与所设不一致：保留待报记录，等下次补报
       await persistPrefs();
     } finally { inflight.delete(origin); }
   };
