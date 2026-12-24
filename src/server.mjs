@@ -507,12 +507,14 @@ async function readSingleFlight(key, read) {
 }
 
 const ruleOptionsCache = new Map();
+let ruleReadEpoch = 0;
 function cachedRuleOptions(config) {
   const file = config?.rulesFile;
-  return readSingleFlight(`rules:${file}`, () => loadRuleOptions(config));
+  const epoch = ruleReadEpoch;
+  return readSingleFlight(`rules:${epoch}:${file}`, () => loadRuleOptions(config, epoch));
 }
 
-async function loadRuleOptions(config) {
+async function loadRuleOptions(config, epoch) {
   const file = typeof config?.rulesFile === 'string' && config.rulesFile ? config.rulesFile : null;
   if (!file) return { options: await readRuleOptionsAsync(config), stamp: null };
   let st;
@@ -530,9 +532,11 @@ async function loadRuleOptions(config) {
   }
   const options = await readRuleOptionsAsync(config);
   const entry = { options, stamp };
-  ruleOptionsCache.delete(file);
-  ruleOptionsCache.set(file, entry);
-  while (ruleOptionsCache.size > 32) ruleOptionsCache.delete(ruleOptionsCache.keys().next().value);
+  if (epoch === ruleReadEpoch) {
+    ruleOptionsCache.delete(file);
+    ruleOptionsCache.set(file, entry);
+    while (ruleOptionsCache.size > 32) ruleOptionsCache.delete(ruleOptionsCache.keys().next().value);
+  }
   return entry;
 }
 
@@ -1830,7 +1834,7 @@ async function handleApi(config, req, res, url) {
       let localCardsFailed = false;
       if (config.hubCardReaders) {
         try {
-          const [openCards, recentCards] = await readSingleFlight(config.hubCardReaders, () => Promise.all([
+          const [openCards, recentCards] = await readSingleFlight(config.hubCardReadKey, () => Promise.all([
             config.hubCardReaders.readCards(), config.hubCardReaders.readRecentCards(20),
           ]));
           const cards = await enrichStateCards(config, openCards);
@@ -3413,7 +3417,7 @@ export function createConsoleServer(config, schedulingSessions) {
   const baseConfig = { ...config, sessionPlugins, designConfirm, sessionDecisions, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache, usageProjector, archiveUsageProjector, hubSnapshot, hubCardReaders, hubSnapshotPrecomputed: () => hubSnapshotPrecomputed };
   const cardRouting = config.cardRouting === false ? null : (config.cardRouting || getCardRouting(baseConfig));
   const vpnController = createConsoleVpnController(configRef);
-  config = { ...baseConfig, cardRouting, _vpnController: vpnController };
+  config = { ...baseConfig, cardRouting, _vpnController: vpnController, hubCardReadKey: Symbol() };
   configRef.current = config;
   const server = http.createServer(async (req, res) => {
     if (req.headers['x-app-vpn-forward'] !== undefined) {
@@ -3433,6 +3437,13 @@ export function createConsoleServer(config, schedulingSessions) {
       pollProjectionCache.invalidate();
       const invalidateOnDone = () => pollProjectionCache.invalidate();
       if (typeof res.once === 'function') {
+        res.once('finish', () => {
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            // Leave old reads counted until they settle, but never share them after a write.
+            ruleReadEpoch++;
+            config.hubCardReadKey = Symbol();
+          }
+        });
         res.once('finish', invalidateOnDone);
         res.once('close', invalidateOnDone);
       } else if (typeof res.end === 'function') {
