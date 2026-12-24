@@ -49,8 +49,9 @@ export function latestPerFamily(models = []) {
 
 // CLI 非交互模式：Codex 用 exec 子命令；Claude Code 为 --model <m> -p <提示>（提示必须放最后）。
 export function probeArgs(platform, model) {
-  if (platform.use === 'codex') return ['exec', '--skip-git-repo-check', '--ephemeral', '-s', 'read-only', '-m', model, PROBE_PROMPT];
-  return ['--model', model, '-p', PROBE_PROMPT];
+  const nativeArgs = platform.nativeArgs || [];
+  if (platform.use === 'codex') return [...nativeArgs, 'exec', '--skip-git-repo-check', '--ephemeral', '-s', 'read-only', '-m', model, PROBE_PROMPT];
+  return [...nativeArgs, '--model', model, '-p', PROBE_PROMPT];
 }
 
 const REASONS = [
@@ -159,7 +160,9 @@ export const runAcp = (command, model, { cwd, timeoutMs, env, verifyBinding = fa
         return void finish(stop === 'end_turn' ? {} : { error: new Error(`stopReason=${stop || 'unknown'}`) });
       }
       else if (message.method === 'session/update') {
-        const text = message.params?.update?.content?.text;
+        const update = message.params?.update;
+        if (verifyBinding && (message.params?.sessionId !== sessionId || update?.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text')) continue;
+        const text = update?.content?.text;
         if (typeof text === 'string') stdout = (stdout + text).slice(-4000);
       } else if (message.method && message.id != null) send({ id: message.id, result: { outcome: { outcome: 'cancelled' } } });
     }
@@ -193,7 +196,7 @@ export async function probeAllPlatforms(platforms, options = {}) {
     }
     let models = platform.models || [];
     if (options.includeDefault && platform.use === 'codex' && !models.length && !platform.defaultModel) {
-      const { stdout, error } = await runCli(platform.executablePath, ['debug', 'models'], {
+      const { stdout, error } = await runCli(platform.executablePath, [...(platform.nativeArgs || []), 'debug', 'models'], {
         cwd: tmpdir(), timeoutMs: 5000, env: options.env || process.env,
       });
       if (!error) {

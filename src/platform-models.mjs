@@ -268,7 +268,7 @@ function rolesByPlatform(raw, platforms, roles) {
   return Object.fromEntries(ROLES.map(role => [role, { primary: toPlatform(roles[role].primary), fallback: toPlatform(roles[role].fallback) }]));
 }
 
-export function readPlatformModels(config, { catalog = defaultCatalog, policy, probe = defaultProbe, fullAccessCapability = fullAccessCapabilityFor, includeAntigravity = true, env = process.env, now = () => new Date() } = {}) {
+export function readPlatformModels(config, { catalog = defaultCatalog, policy, probe = defaultProbe, fullAccessCapability = fullAccessCapabilityFor, includeAntigravity = true, env = process.env, now = () => new Date(), includeNativeArgs = false } = {}) {
   const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
   const saved = loadSettings(config);
   const policyRoles = currentRoles(config, policy);
@@ -302,6 +302,8 @@ export function readPlatformModels(config, { catalog = defaultCatalog, policy, p
     fullAccessByPlatform: saved?.fullAccessByPlatform || {},
     platforms: platforms.map(platform => ({
       ...platform,
+      ...(includeNativeArgs && ['codex', 'claude'].includes(platform.use)
+        ? { nativeArgs: withoutModelArguments(raw.agents[platform.id]?.command || [], platform.use).slice(1) } : {}),
       billingMode: ['subscription', 'pay-as-you-go'].includes(saved?.billingByPlatform?.[platform.id]) ? saved.billingByPlatform[platform.id] : 'unknown',
       fullAccess: platform.fullAccess.supported
         ? { ...platform.fullAccess, enabled: typeof saved?.fullAccessByPlatform?.[platform.id] === 'boolean' ? saved.fullAccessByPlatform[platform.id] : true }

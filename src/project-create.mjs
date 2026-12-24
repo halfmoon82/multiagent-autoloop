@@ -45,6 +45,12 @@ export function isProjectName(name) {
 export function isRemoteRepoName(name) {
   return typeof name === 'string' && name.length <= MAX_NAME_LENGTH && REMOTE_NAME_PATTERN.test(name) && !/\.git$/i.test(name);
 }
+// Older clients omit localOnly but specify remote fields when submitting a GitHub form.
+export function projectCreationModeMatches({ localOnly: requested, remoteName, visibility }, localOnly) {
+  if (requested !== undefined) return requested === localOnly;
+  return !localOnly || (remoteName === undefined && visibility === undefined);
+}
+
 function assertName(name) {
   if (!isProjectName(name)) throw new ProjectCreateError('validation', 'invalid-name', '名称仅支持字母、数字与中划线，不能以中划线开头结尾（最长 100 个字符）');
 }

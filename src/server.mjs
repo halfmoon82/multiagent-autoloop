@@ -36,7 +36,7 @@ import {
   scanProjectCandidatesSingleFlight,
   unregisterApprovedProject,
 } from './projects.mjs';
-import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
+import { createProject, retryProjectRemote, projectCreationModeMatches, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 import { readDetours, publicDetour } from './detour.mjs';
 import { buildEffectiveRouting } from './effective-routing.mjs';
 import { probeAllPlatforms } from './model-probe.mjs';
@@ -365,7 +365,7 @@ function runOneClickProbe(config, platformIds = null) {
   if (!platformIds && oneClickRuns.has(config)) return oneClickRuns.get(config);
   const run = (async () => {
     let policy = null; try { policy = loadPolicy(config); } catch { policy = null; }
-    const data = await readPlatformModelsAsync(config, { ...(config.platformCatalog ? { catalog: config.platformCatalog } : {}), policy });
+    const data = await readPlatformModelsAsync(config, { ...(config.platformCatalog ? { catalog: config.platformCatalog } : {}), policy, includeNativeArgs: Boolean(platformIds) });
     const platforms = platformIds ? data.platforms.filter(platform => platformIds.includes(platform.id)) : data.platforms;
     if (platformIds && platformIds.some(id => !platforms.some(platform => platform.id === id))) {
       throw new RequestError(400, '部分选中的平台尚未登记，请先完成接入');
@@ -373,7 +373,7 @@ function runOneClickProbe(config, platformIds = null) {
     const [probes, scores] = await Promise.all([probeAllPlatforms(platforms, { ...config.modelProbeOptions, includeDefault: Boolean(platformIds), verifyBinding: Boolean(platformIds) }), loadScores(config, config.scoreOptions || {})]);
     let detours = []; try { detours = readDetours(config); } catch { detours = []; }
     const current = { platforms: Object.fromEntries(data.platforms.map(platform => [platform.id, platform.tiers || { light: '', standard: '', heavy: '' }])), roles: data.roles, sessions: data.sessions };
-    const suggestion = recommendSettings({ platforms, probes, scores: scores.scores, current, stats: rateLimitStats(detours) });
+    const suggestion = recommendSettings({ platforms, probes, scores: scores.scores, current, stats: rateLimitStats(detours), firstInstall: Boolean(platformIds) });
     return { probedAt: new Date().toISOString(), platformIds, probes, scores: { source: scores.source, fetchedAt: scores.fetchedAt, ...(scores.error ? { error: scores.error } : {}), attribution: ECI_ATTRIBUTION }, suggestion };
   })().finally(() => { if (!platformIds) oneClickRuns.delete(config); });
   if (!platformIds) oneClickRuns.set(config, run);
@@ -2641,7 +2641,7 @@ async function handleApi(config, req, res, url) {
     }
     const localOnly = config.projectLocalOnly === true;
     if (localOnly && body.retryRemote === true) throw new RequestError(409, '当前仅使用本地 Git。请先在管理后台开启远端创建。');
-    if (typeof body.localOnly === 'boolean' && body.localOnly !== localOnly) throw new RequestError(409, '项目创建设置已变更，请刷新后确认远端选项。');
+    if (!projectCreationModeMatches(body, localOnly)) throw new RequestError(409, '项目创建设置已变更，请刷新后确认远端选项。');
     // 根目录只信服务端配置，不接受请求指定；创建成功后写入显式项目登记表（含远端失败或规则接线失败但本地已保留的项目）。
     let createRules = [];
     try { createRules = readRuleOptions(config).rules || []; } catch { createRules = []; }

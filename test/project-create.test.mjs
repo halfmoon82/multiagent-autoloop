@@ -341,7 +341,7 @@ test('POST /api/projects：创建成功后立即出现在 GET /api/projects（�
 });
 
 test('管理后台关闭远端创建后，项目只使用本地 Git，设置原子持久化', async () => {
-  await withServer({}, async ({ base, data, calls }) => {
+  await withServer({}, async ({ base, data, calls, projectsRoot }) => {
     const url = '/api/admin/project-creation';
     assert.deepEqual((await api(base, 'GET', url)).body, { localOnly: false });
     assert.equal((await api(base, 'PUT', url, { localOnly: 'true' })).status, 400);
@@ -351,10 +351,13 @@ test('管理后台关闭远端创建后，项目只使用本地 Git，设置原�
     assert.equal(JSON.parse(readFileSync(path.join(data, 'config.json'))).other, 'keep');
     assert.equal((await api(base, 'GET', '/api/projects')).body.localOnly, true);
     assert.equal((await api(base, 'POST', '/api/projects', { name: 'stale-remote-form', localOnly: false })).status, 409);
-    const created = await api(base, 'POST', '/api/projects', { name: '本地运行', visibility: 'public' });
+    assert.equal((await api(base, 'POST', '/api/projects', { name: 'legacy-form', remoteName: 'legacy-form', visibility: 'private' })).status, 409);
+    assert.equal(existsSync(path.join(projectsRoot, 'legacy-form')), false);
+    const created = await api(base, 'POST', '/api/projects', { name: '本地运行', localOnly: true });
     assert.equal(created.status, 201);
     assert.equal(created.body.remote, null);
     assert.equal(git(created.body.project.path, 'remote'), '');
+    assert.equal((await api(base, 'POST', '/api/projects', { name: 'mode-neutral' })).status, 201);
     assert.equal(calls.length, 0);
     assert.equal((await api(base, 'POST', '/api/projects', { name: '本地运行', retryRemote: true })).status, 409);
     assert.equal((await api(base, 'PUT', url, { localOnly: false })).status, 200);

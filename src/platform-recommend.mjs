@@ -32,7 +32,7 @@ function platformTiers(platform, usable) {
   return { picks: { light, standard, heavy }, why };
 }
 
-export function recommendSettings({ platforms = [], probes = [], scores = [], current = {}, stats = {} } = {}) {
+export function recommendSettings({ platforms = [], probes = [], scores = [], current = {}, stats = {}, firstInstall = false } = {}) {
   const reasons = {};
   const out = { platforms: {}, roles: {}, sessions: {} };
   const info = new Map();
@@ -78,6 +78,12 @@ export function recommendSettings({ platforms = [], probes = [], scores = [], cu
     const differentVendor = others.filter(entry => vendor(entry, tier) !== vendor(primary, tier));
     const pick = [...(differentVendor.length ? differentVendor : others)].sort(rank)[0];
     if (pick) { reasons[key] = `${pick.platform.name}：${differentVendor.length ? '与主平台不同厂商，避免同时出问题' : '没有其他厂商可用，取同标准第二名'}（${evidence(pick, tier)}）`; return pick; }
+    if (!firstInstall) {
+      const spare = list.find(entry => entry !== primary && (key.startsWith('roles.review') || writable(entry))
+        && Object.values(out.platforms[entry.platform.id] || {}).every(Boolean));
+      if (spare) reasons[key] = `${spare.platform.name}：没有其他可用平台，备用暂用已配分档的平台（本次探测不可用）`;
+      return spare || null;
+    }
     reasons[key] = '没有其他实测可用的平台，不启用频限绕行';
     return null;
   };
@@ -93,7 +99,7 @@ export function recommendSettings({ platforms = [], probes = [], scores = [], cu
   for (const [role, primary, pool, rank, tier] of [['dev', dev, usableWritable, byFast, 'light'], ['review', review, usableAny, byScore('heavy'), 'heavy'], ['coord', coord, usableWritable, byStable('standard'), 'standard']]) {
     if (!primary) { out.roles[role] = { ...(roles[role] || {}) }; reasons[`roles.${role}.primary`] = '没有可用平台，保持原设置'; continue; }
     const fallback = fallbackFor(`roles.${role}.fallback`, primary, pool, rank, tier);
-    out.roles[role] = { primary: primary.platform.id, fallback: fallback?.platform.id || '' };
+    out.roles[role] = { primary: primary.platform.id, fallback: fallback?.platform.id || (firstInstall ? '' : roles[role]?.fallback || primary.platform.id) };
   }
 
   const sessions = current.sessions || {};
@@ -103,6 +109,7 @@ export function recommendSettings({ platforms = [], probes = [], scores = [], cu
   const sessionSettings = (pick, kind, tier) => {
     if (!pick) return { ...(sessions[kind] || {}) };
     const platform = pick.platform.id;
+    if (!firstInstall) return { platform, tier };
     const fallback = sessions[kind]?.fallback;
     return { platform, tier, fallback: fallback !== platform && sessionPool.some(entry => entry.platform.id === fallback) ? fallback : '' };
   };

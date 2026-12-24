@@ -162,7 +162,7 @@ CHECK() {
     --data '{"localOnly":true}' "$CONSOLE_URL/api/admin/project-creation"
   curl -fsS "$CONSOLE_URL/api/admin/project-creation"
   ```
-  两次均返回 `{"localOnly":true}` 才算设好。日后接通 GitHub 后可关闭该开关。
+  两次均返回 `{"localOnly":true}` 才算设好。日后接通 GitHub 后可关闭该开关。在仅本地模式下，仍提交 GitHub 远端选项的旧客户端会收到 409。更新客户端或使用本机网页版。
 
 ### 1.2 安装依赖
 

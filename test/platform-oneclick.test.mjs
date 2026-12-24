@@ -91,7 +91,10 @@ test('ACP 真实探针拒绝非所选模型，并为 Antigravity 设置且读回
         respond(id, { configOptions: [{ id: params.configId, currentValue: params.value }] });
       }
       if (method === 'session/prompt') {
-        console.log(JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{update:{content:{text:'OK'}}}}));
+        const update = process.argv.includes('thought-only') ? 'agent_thought_chunk' : 'agent_message_chunk';
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: {
+          sessionId: params.sessionId, update: { sessionUpdate: update, content: { type: 'text', text: 'OK' } }
+        } }));
         respond(id, { stopReason: 'end_turn' });
       }
     }
@@ -104,6 +107,9 @@ test('ACP 真实探针拒绝非所选模型，并为 Antigravity 设置且读回
   const agy = path.join(root, 'agy');
   writeFileSync(agy, `#!/bin/sh\nexec "${process.execPath}" "${fake}"\n`, { mode: 0o700 });
   assert.equal(classifyProbe(await runAcp([agy, 'acp'], 'gemini-fixture-high', options)).status, 'ok');
+  const thoughtOnly = await runAcp([process.execPath, fake, 'thought-only'], 'provider-default', options);
+  assert.equal(thoughtOnly.stdout, '', '思考文本不能作为首装可用证据');
+  assert.equal(classifyProbe(thoughtOnly).status, 'fail');
 });
 
 test('Codex-only 首装从原生 cache 目录获得候选，不要求显式默认或私有 models.json', async t => {
@@ -199,20 +205,24 @@ test('建议：当前设置仍可用且评分差在 5% 内就保留，理由写�
 });
 
 test('只实测通过一个模型时，所有工作和三档使用它，不绕行到失败平台', () => {
-  const { settings } = recommendSettings({
+  const input = {
     platforms: platformsFixture(),
     probes: [ok('claude', 'claude-sonnet-5-5')],
     current: {
       platforms: { 'codex-full': { light: 'a', standard: 'b', heavy: 'c' } },
       sessions: { normal: { platform: 'codex-full', tier: 'standard', fallback: 'workbuddy' } },
     },
-  });
+  };
+  const { settings } = recommendSettings({ ...input, firstInstall: true });
   assert.deepEqual(settings.platforms.claude, Object.fromEntries(['light', 'standard', 'heavy'].map(tier => [tier, 'claude-sonnet-5-5'])));
   for (const role of ['dev', 'review', 'coord']) assert.deepEqual(settings.roles[role], { primary: 'claude', fallback: '' });
   for (const kind of ['normal', 'design']) {
     assert.equal(settings.sessions[kind].platform, 'claude');
     assert.equal(settings.sessions[kind].fallback, '');
   }
+  const existing = recommendSettings(input).settings;
+  for (const role of ['dev', 'review', 'coord']) assert.equal(existing.roles[role].fallback, 'codex-full');
+  assert.equal(Object.hasOwn(existing.sessions.normal, 'fallback'), false);
 });
 
 test('近 14 天限流统计：分档执行者归到平台，过期记录不计', () => {
@@ -288,7 +298,7 @@ test('安装引导：只探测选定平台，零可用不写配置，单模型�
   writeFileSync(rulesFile, JSON.stringify({
     sources: { local: {} }, rules: [],
     agents: {
-      claude: { name: 'Claude Code', worker: 'w', use: 'claude', access: 'edit', program: wrapper },
+      claude: { name: 'Claude Code', worker: 'w', use: 'claude', access: 'edit', program: wrapper, command: [wrapper, '--settings', 'fixture.json', '--model', 'claude-sonnet-5-5'] },
       codex: { name: 'Codex', worker: 'w', use: 'codex', access: 'edit', program: codex },
     },
   }));
@@ -298,7 +308,7 @@ test('安装引导：只探测选定平台，零可用不写配置，单模型�
     root, rulesFile, host: '127.0.0.1', hubUrl: 'http://127.0.0.1:1', ownerKey: 'k',
     platformCatalog: { claude: () => ['claude-sonnet-5-5'], codex: () => ['gpt-example'] },
     platformCheck: async () => {},
-    modelProbeOptions: { run: async command => { calls.push(command); return available ? { stdout: 'OK' } : { stderr: '429 quota exceeded' }; } },
+    modelProbeOptions: { run: async (command, args) => { calls.push({ command, args }); return available ? { stdout: 'OK' } : { stderr: '429 quota exceeded' }; } },
     scoreOptions: { fetchFn: async () => { throw new Error('offline'); } },
   });
   const url = await listen(server);
@@ -311,9 +321,10 @@ test('安装引导：只探测选定平台，零可用不写配置，单模型�
   assert.equal(result.status, 'configured');
   assert.deepEqual(result.platforms, { claude: { light: 'claude-sonnet-5-5', standard: 'claude-sonnet-5-5', heavy: 'claude-sonnet-5-5' } });
   assert.deepEqual(result.roles.coord, { primary: 'claude', fallback: 'claude' });
-  assert.deepEqual(calls, [wrapper, wrapper]);
+  assert.deepEqual(calls.map(call => call.command), [wrapper, wrapper]);
+  assert.deepEqual(calls[1].args, ['--settings', 'fixture.json', '--model', 'claude-sonnet-5-5', '-p', PROBE_PROMPT]);
   assert.equal((await run()).status, 'existing');
-  assert.deepEqual(calls, [wrapper, wrapper]);
+  assert.equal(calls.length, 2);
 });
 
 test('接口：探测中途失败返回 failed 而非击落进程或回吐旧结果，恢复后重试可成功', async t => {
