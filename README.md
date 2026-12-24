@@ -23,6 +23,8 @@ Agent Autoloop 本地化运行环境（上游内核跟随最新版本，不锁�
 
 ## 快速安装：交给你的 Agent
 
+**Windows 本机版**：把完整目录放在固定位置，双击 `NoMoTo.cmd`。首次安装和启动分别确认，不需要 WSL。支持范围、停止方式及自检见 [Windows 本机版说明](docs/install/windows.md)。以下命令按 macOS / Linux 书写。
+
 不想手工配置？用本机的 Agent 工具（Claude Code、Codex 等）打开本目录，对它说：
 
 > 读 `docs/install/playbook.md`，按步骤帮我装好。

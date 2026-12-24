@@ -45,8 +45,8 @@ const versionedBins = (root, toBin) => {
 
 // 常见安装位置回退：launchd 等极简 PATH 下 fnm/Homebrew/官方安装器装的 CLI 不会在 PATH 里。
 export function executableSearchDirs(env = process.env) {
-  const home = env.HOME || '';
-  const pathDirs = (env.PATH || '').split(path.delimiter).filter(Boolean);
+  const home = env.HOME || env.USERPROFILE || '';
+  const pathDirs = (env.PATH || env.Path || '').split(path.delimiter).filter(Boolean);
   const homeDirs = home ? [
     path.join(home, '.local', 'bin'),
     path.join(home, '.claude', 'local'),
@@ -54,7 +54,25 @@ export function executableSearchDirs(env = process.env) {
     ...versionedBins(path.join(env.FNM_DIR || path.join(home, '.local', 'share', 'fnm'), 'node-versions'), dir => path.join(dir, 'installation', 'bin')),
     ...versionedBins(path.join(home, '.nvm', 'versions', 'node'), dir => path.join(dir, 'bin')),
   ] : [];
-  return [...new Set([...pathDirs, ...homeDirs, '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'])];
+  const systemDirs = process.platform === 'win32' ? [] : ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'];
+  return [...new Set([...pathDirs, ...homeDirs, ...systemDirs])];
+}
+
+// npm 同时放置了同名 sh、.cmd 和 .ps1；Node 无 shell 启动必须找到真正的原生程序。
+function windowsPrograms(name) {
+  if (/\.exe$/i.test(name)) return [name];
+  if (!['codex', 'claude', 'git'].includes(name)) return [`${name}.exe`, name];
+  const candidates = [`${name}.exe`];
+  if (name === 'codex') {
+    const triple = `${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}-pc-windows-msvc`;
+    for (const dir of ['node_modules/@openai/codex/node_modules', 'node_modules']) {
+      const vendor = `${dir}/@openai/codex-win32-${process.arch}/vendor/${triple}`;
+      candidates.push(`${vendor}/bin/codex.exe`, `${vendor}/codex/codex.exe`);
+    }
+  }
+  if (name === 'claude') candidates.push('node_modules/@anthropic-ai/claude-code/bin/claude.exe',
+    `node_modules/@anthropic-ai/claude-code/node_modules/@anthropic-ai/claude-code-win32-${process.arch}/claude.exe`);
+  return candidates;
 }
 
 // 探测与实际启动用同一个解析结果：登记了绝对路径就原样用，裸命令先查 PATH 再回退常见安装位置。
@@ -62,11 +80,14 @@ export function resolveExecutable(command, env = process.env) {
   const value = String(command || '');
   if (!value) return null;
   if (value.includes(path.sep)) return isExecutable(value) ? { path: value, source: 'command' } : null;
-  const pathDirs = new Set((env.PATH || '').split(path.delimiter).filter(Boolean));
+  const pathDirs = new Set((env.PATH || env.Path || '').split(path.delimiter).filter(Boolean));
+  const files = process.platform === 'win32' ? windowsPrograms(value) : [value];
   for (const dir of executableSearchDirs(env)) {
-    const candidate = path.join(dir, value);
-    if (!isExecutable(candidate)) continue;
-    return { path: candidate, source: pathDirs.has(dir) ? 'PATH' : 'fallback' };
+    for (const file of files) {
+      const candidate = path.join(dir, file);
+      if (!isExecutable(candidate)) continue;
+      return { path: candidate, source: pathDirs.has(dir) ? 'PATH' : 'fallback' };
+    }
   }
   return null;
 }

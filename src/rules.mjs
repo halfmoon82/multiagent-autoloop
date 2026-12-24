@@ -54,7 +54,9 @@ function ruleFrom(input) {
   return { name, when, to, cwd, prompt, ...(parallelText ? { parallel: Number(parallelText) } : {}), resume: input.resume === true };
 }
 export function defaultCheck(config, draft) {
-  try { execFileSync(config.cliPath, ['check', draft], { env: { ...process.env, AGENT_AUTOLOOP_HOME: config.root }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000 }); }
+  const useNode = process.platform === 'win32' && config.cliPath?.endsWith('.ts');
+  const [file, ...args] = useNode ? [process.execPath, config.cliPath] : [config.cliPath];
+  try { execFileSync(file, [...args, 'check', draft], { env: { ...process.env, AGENT_AUTOLOOP_HOME: config.root }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000 }); }
   catch (error) { throw new RuleError(error.stderr?.toString().trim() || error.stdout?.toString().trim() || error.message); }
 }
 // 移动端只读摘要（Spec §8.2）：把正式规则投影成触屏列表所需的最小字段。
