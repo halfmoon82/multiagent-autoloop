@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // 仅网页下载统计同步（Spec 2026-12-13 §4.4），由 launchd 每 10 分钟调用：
 // 列出日志桶未处理对象 → 逐个按对象幂等 ingest（只认 dl. 主机）→ 预算 50/80/100% 告警 →
-// 渲染中英两页统计栏 → 带 --publish 时上传两页（no-cache + 回读校验）。失败写日志，连续 3 次失败告警。
+// 渲染中英两页统计栏 → 带 --publish 时以 OSS 线上页为底只换统计栏后上传两页（no-cache + 回读校验，仅 404 首启用本地模板）。失败写日志，连续 3 次失败告警。
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { openDownloadStatsDb } from './lib/oss-download-stats.mjs';
+import { openDownloadStatsDb, renderLandingPageStats } from './lib/oss-download-stats.mjs';
 import { defaultRelayStatePath, readRelayStatsState } from './lib/relay-public-stats.mjs';
 import { createOssClient, sha256Hex } from './lib/oss-logs.mjs';
 import { SITE_DIR, publishSiteFiles, renderSiteFile, requireEnv, siteClientFromEnv } from './site-publish.mjs';
@@ -97,14 +97,29 @@ export async function runSiteStatsSync({ argv = process.argv.slice(2), env = pro
       store.setMeta('budget_alert', `${summary.month}:${budget.level}`);
       store.setMeta('budget_exhausted', budget.exhausted ? '1' : '0');
 
-      const pages = htmlPaths.map(path => ({ key: basename(path), body: renderSiteFile(path, summary) }));
+      const localPages = htmlPaths.map(path => ({ key: basename(path), body: renderSiteFile(path, summary) }));
       if (values['out-dir']) {
         mkdirSync(resolve(values['out-dir']), { recursive: true });
-        for (const page of pages) writeFileSync(join(resolve(values['out-dir']), page.key), page.body);
+        for (const page of localPages) writeFileSync(join(resolve(values['out-dir']), page.key), page.body);
       }
-      const published = values.publish
-        ? await publishSiteFiles({ client: siteClientFromEnv(env, { fetchImpl }), files: pages })
-        : [];
+      let published = [];
+      if (values.publish) {
+        // 以 OSS 当前线上页为底只换统计栏，避免本地模板版本滞后把已发布的新版整页回退；读取失败（非 404）直接中止不覆盖。
+        const client = siteClientFromEnv(env, { fetchImpl });
+        const livePages = [];
+        for (const path of htmlPaths) {
+          const key = basename(path);
+          let html;
+          try {
+            html = (await client.getObjectBuffer(key)).toString('utf8');
+          } catch (error) {
+            if (error?.status !== 404) throw error;
+            html = readFileSync(path, 'utf8');
+          }
+          livePages.push({ key, body: renderLandingPageStats(html, summary) });
+        }
+        published = await publishSiteFiles({ client, files: livePages });
+      }
 
       store.setMeta('consecutive_failures', '0');
       log(`OK 处理 ${ingested} 个日志对象（跳过已处理 ${skipped}）；人数 ${summary.people} 次数 ${summary.downloads} 今日 ${summary.today}；预算 ${budget.level}${values.publish ? `；已上传 ${published.length} 页` : ''}`);
@@ -113,7 +128,7 @@ export async function runSiteStatsSync({ argv = process.argv.slice(2), env = pro
         ingested,
         skipped,
         summary,
-        pages: pages.map(p => ({ key: p.key, sha256: sha256Hex(p.body) })),
+        pages: localPages.map(p => ({ key: p.key, sha256: sha256Hex(p.body) })),
         published,
       };
     } catch (error) {
