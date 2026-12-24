@@ -14,7 +14,7 @@ import { readAppVersion } from './update.mjs';
 import { createScanSession, createUserMediaCamera, SCAN_MESSAGES } from './scan.mjs';
 import { createNativeScanSession, nativeScanBridge } from './native-scan.mjs';
 import { pickBrowserImage } from './album.mjs';
-import { clearSessionsCaches, readSessionsCache } from './pages/sessions.mjs';
+import { clearSessionsCaches, readSessionsCache, sessionsCacheKey } from './pages/sessions.mjs';
 
 export const MOBILE_PAGES = Object.freeze([
   'core', 'sessions', 'artifacts', 'dag', 'project-filter', 'notify', 'voice', 'font-touch', 'devices', 'admin', 'settings',
@@ -186,13 +186,13 @@ function boot() {
   // ---- 多控制台（console-hub）----
   // App（原生安全存储支持按键分存）时启用多控制台：首屏控制台列表 + 设置页「当前控制台」，凭证按 <host>:device-token 分 key。
   // 网页同源部署（无按键存储）保持单控制台：地址即页面同源，行为与以前一致。
-  const hub = { enabled: false, registry: null, storage: null, booted: null, entered: false, adding: false, storageFailed: false, enterAfterUnlock: false };
+  const hub = { enabled: false, registry: null, storage: null, booted: null, bootedOrigin: null, entered: false, adding: false, storageFailed: false, enterAfterUnlock: false };
   const consoleListeners = new Set();
   // 本地壳下页面 origin 是 https://localhost 而不是控制台：通知后台轮询/通知内回复、产物下载都读
   // window.AutoloopConsoleBase 取控制台地址，多控制台时让它始终跟随当前控制台（没有则清掉）。
   const syncConsoleBase = () => {
     if (!hub.enabled) return;
-    const current = hub.registry.current();
+    const current = hub.registry.currentEntry()?.origin;
     if (current) window.AutoloopConsoleBase = current;
     else delete window.AutoloopConsoleBase;
   };
@@ -236,10 +236,54 @@ function boot() {
     } catch { /* 存储不可用时页面重建同样不带旧上下文 */ }
     try { hooks?.todos?.clearDrafts?.(''); } catch { /* ignore */ }
   };
+  const SESSIONS_CACHE_OWNER_PREFIX = 'autoloop:sessions-cache-owner:v1:';
+  const clearOriginSessionsCache = (origin, clearOwner = false) => {
+    if (!origin) return;
+    try {
+      window.localStorage.removeItem(sessionsCacheKey(origin));
+      if (clearOwner) window.localStorage.removeItem(`${SESSIONS_CACHE_OWNER_PREFIX}${origin}`);
+    } catch { /* 存储不可用 */ }
+  };
+  const clearRemovedPeerSessionsCache = entry => {
+    if (!entry?.origin) return;
+    const ownerKey = `${SESSIONS_CACHE_OWNER_PREFIX}${entry.origin}`;
+    const consoleKey = entry.consoleId || entry.origin;
+    try {
+      if (window.localStorage.getItem(ownerKey) === consoleKey) {
+        clearOriginSessionsCache(entry.origin, true);
+      }
+    } catch { /* 存储不可用 */ }
+  };
+  const syncSessionsCacheOwner = entry => {
+    if (!hub.enabled || !entry?.origin) return;
+    const ownerKey = `${SESSIONS_CACHE_OWNER_PREFIX}${entry.origin}`;
+    const consoleKey = entry.consoleId || entry.origin;
+    try {
+      const prevOwner = window.localStorage.getItem(ownerKey);
+      const sharedOrigin = (hub.registry?.list?.() || []).filter(item => item.origin === entry.origin).length > 1;
+      if ((prevOwner && prevOwner !== consoleKey) || (!prevOwner && sharedOrigin)) {
+        clearOriginSessionsCache(entry.origin);
+      }
+      window.localStorage.setItem(ownerKey, consoleKey);
+    } catch { /* 存储不可用 */ }
+  };
+  const clearPeerSwitchSessionsCache = () => {
+    if (!hub.enabled || !hub.booted) return;
+    const nextConsole = hub.registry?.current?.() || null;
+    if (nextConsole === hub.booted) return;
+    const nextOrigin = hub.registry?.currentEntry?.()?.origin || null;
+    if (hub.bootedOrigin && (!nextOrigin || hub.bootedOrigin === nextOrigin)) {
+      clearOriginSessionsCache(hub.bootedOrigin, !nextOrigin);
+    }
+  };
   const rebuildShell = enter => {
-    clearPageContext();
+    const clearBeforeReload = () => {
+      clearPageContext();
+      clearPeerSwitchSessionsCache();
+    };
+    clearBeforeReload();
     // 页面模块会在 pagehide 时再存一次上下文；本监听晚于它们注册，最后再清一次。
-    window.addEventListener('pagehide', clearPageContext, { once: true });
+    window.addEventListener('pagehide', clearBeforeReload, { once: true });
     window.location.hash = enter ? 'enter' : '';
     window.location.reload();
   };
@@ -247,7 +291,7 @@ function boot() {
   // 网页同源部署时用 location.origin；多控制台 App 由用户添加（不预置任何烧死的地址）。
   els.baseUrl.value = window.AutoloopConsoleBase || window.location.origin;
   const consoleBase = () => (hub.enabled
-    ? hub.registry.current()
+    ? hub.registry.currentEntry()?.origin
     : (window.AutoloopConsoleBase || els.baseUrl.value || window.location.origin));
   // 页面请求连不上控制台时立即探测；控制器在下方创建，这里按名字延迟引用。
   const onTransportError = () => { void reconnector?.onTransportError(); };
@@ -419,6 +463,14 @@ function boot() {
       } catch { return []; }
     },
     current() { return hub.enabled ? hub.registry.current() : null; },
+    fetchForConsole: async (entry, path, init) => {
+      if (entry?.peerId) {
+        const vt = await ensureVpnTransport();
+        if (!vt) throw new Error('控制台连接通道未就绪');
+        return vt.createFetchForConsole(entry)(path, init);
+      }
+      return fetch(new URL(path, entry.origin), init);
+    },
     switchConsole: origin => selectConsole(origin),
     removeConsole: origin => removeConsole(origin),
     addConsole: () => startAddConsole(),
@@ -1129,7 +1181,10 @@ function boot() {
       return '绑定成功，正在切换到新控制台…';
     }
     tokenStore = hub.registry.tokenStoreFor(hub.registry.current());
-    if (!hub.booted) hub.booted = hub.registry.current(); // 首启：本页还没连过任何控制台，无需重建
+    if (!hub.booted) {
+      hub.booted = hub.registry.current(); // 首启：本页还没连过任何控制台，无需重建
+      hub.bootedOrigin = hub.registry.currentEntry()?.origin || null;
+    }
     hub.adding = false;
     hub.enterAfterUnlock = true;
     return '绑定成功，请通过系统验证解锁';
@@ -1272,7 +1327,10 @@ function boot() {
           return;
         }
         tokenStore = hub.registry.tokenStoreFor(hub.registry.current());
-        if (!hub.booted) hub.booted = hub.registry.current();
+        if (!hub.booted) {
+          hub.booted = hub.registry.current();
+          hub.bootedOrigin = hub.registry.currentEntry()?.origin || null;
+        }
         hub.adding = false;
         hub.enterAfterUnlock = true;
       } else {
@@ -1560,7 +1618,12 @@ function boot() {
       clearPageContext();
       await tokenStore.clear();
       // 解除绑定同时清掉会话列表本地缓存：标题等摘要属于授权期数据，授权失效即清。
-      try { clearSessionsCaches(window.localStorage); } catch { /* 存储不可用 */ }
+      try {
+        clearSessionsCaches(window.localStorage);
+        for (const key of listStorageKeys(window.localStorage)) {
+          if (key.startsWith(SESSIONS_CACHE_OWNER_PREFIX)) window.localStorage.removeItem(key);
+        }
+      } catch { /* 存储不可用 */ }
       state.clearToken();
       state.lock();
       state.connection = 'offline';
@@ -1570,7 +1633,7 @@ function boot() {
       if (hub.enabled) {
         hub.entered = false;
         void hub.storage.markSessionUnlocked(false);
-        if (hub.registry.current()) els.baseUrl.value = hub.registry.current();
+        if (hub.registry.currentEntry()) els.baseUrl.value = hub.registry.currentEntry().origin;
         hub.adding = true;
       }
       render();
@@ -1841,7 +1904,9 @@ function boot() {
   // 进入某台控制台：凭证不在位（被解除授权或读失败）回添加页并预填地址；不是本页当前构建的控制台则整页重建。
   async function enterConsole(origin, { requireBound = false } = {}) {
     if (!origin) { hub.adding = true; render(); return; }
-    const entry = hub.registry.list().find(item => item.origin === origin || item.consoleId === origin);
+    const list = hub.registry.list();
+    const entry = list.find(item => (item.consoleId || item.origin) === origin)
+      || (list.filter(item => item.origin === origin).length === 1 ? list.find(item => item.origin === origin) : undefined);
     if (androidBindingNeedsMigration(entry)) {
       const error = new MobileShellError('BIND_REQUIRES_REISSUE', '旧版自有域名连接已停用，请重新绑定控制台');
       if (requireBound) throw error;
@@ -1855,7 +1920,7 @@ function boot() {
     catch (error) { if (requireBound) throw error; hub.storageFailed = true; }
     if (!token) {
       if (requireBound) throw new MobileShellError('DEVICE_NOT_BOUND', '该控制台需要重新扫码绑定');
-      els.baseUrl.value = origin;
+      els.baseUrl.value = entry?.origin || '';
       hub.adding = true;
       bindMessage = hub.storageFailed ? '安全存储读写失败，请重新添加控制台' : '该控制台需要重新扫码绑定';
       render();
@@ -1863,12 +1928,14 @@ function boot() {
     }
     if (origin !== hub.booted) {
       const prevBooted = hub.booted;
+      const prevBootedOrigin = list.find(item => (item.consoleId || item.origin) === prevBooted)?.origin || prevBooted;
       await hub.registry.selectConsole(origin);
-      if (prevBooted) clearTodoDraftsForOrigin(prevBooted);
+      if (prevBootedOrigin) clearTodoDraftsForOrigin(prevBootedOrigin);
       rebuildShell(true);
       return;
     }
     tokenStore = hub.registry.tokenStoreFor(origin);
+    syncSessionsCacheOwner(entry);
     state.setToken(token);
     hub.entered = true;
     hub.adding = false;
@@ -1889,11 +1956,18 @@ function boot() {
   async function removeConsole(origin) {
     if (!hub.enabled) return;
     const wasCurrent = origin === hub.registry.current();
-    const removedEntry = hub.registry.list().find(item => item.origin === origin) || null;
+    const currentList = hub.registry.list();
+    const removedEntry = currentList.find(item => (item.consoleId || item.origin) === origin)
+      || (currentList.filter(item => item.origin === origin).length === 1 ? currentList.find(item => item.origin === origin) : null);
     if (removedEntry?.consoleId) vpnTransport?.disconnectPeer?.(removedEntry.consoleId);
     // 解绑：先趁凭证还在向该控制台注销 push token（失败只丢注销，不挡解绑）。
-    if (push) { try { await push.unregister(origin, await hub.registry.tokenStoreFor(origin).get()); } catch { /* 同上 */ } }
+    if (push && removedEntry) { try { await push.unregister(removedEntry, await hub.registry.tokenStoreFor(origin).get()); } catch { /* 同上 */ } }
     clearTodoDraftsForOrigin(origin);
+    clearRemovedPeerSessionsCache(removedEntry);
+    if (removedEntry?.origin && (wasCurrent || currentList.filter(item => item.origin === removedEntry.origin).length <= 1)) {
+      clearTodoDraftsForOrigin(removedEntry.origin);
+      clearOriginSessionsCache(removedEntry.origin, true);
+    }
     await hub.registry.removeConsole(origin);
     notifyConsoles();
     // 移除正在使用的控制台：重建页面回到控制台列表（没有剩余时引导添加）；移除其他控制台只刷新列表。
@@ -1917,7 +1991,7 @@ function boot() {
       const client = getClient();
       const result = await client.session({ signal });
       if (hub.enabled && !signal.aborted) {
-        void hub.registry.syncConsoleName(client.origin, result?.consoleName).catch(() => render());
+        void hub.registry.syncConsoleName(hub.registry.current(), result?.consoleName).catch(() => render());
       }
       return result;
     }),
@@ -1976,7 +2050,14 @@ function boot() {
         notice: showToast,
         openSession: N.openSessionFromNotification,
         onStatus: showPushStatus,
-        fetchImpl: (url, init) => fetch(url, init),
+        fetchImpl: async (url, init, entry) => {
+          if (entry?.peerId) {
+            const vt = await ensureVpnTransport();
+            if (!vt) throw new Error('控制台连接通道未就绪');
+            return vt.createFetchForConsole(entry)(`${new URL(url).pathname}${new URL(url).search}`, init);
+          }
+          return fetch(url, init);
+        },
       });
       push.start();
       showPushStatus(push.registration.status);
@@ -2003,6 +2084,8 @@ function boot() {
       try {
         await startup.span('storage-load', () => hub.registry.load());
         hub.booted = hub.registry.current();
+        hub.bootedOrigin = hub.registry.currentEntry()?.origin || null;
+        syncSessionsCacheOwner(hub.registry.currentEntry());
         if (hub.booted) {
           tokenStore = hub.registry.tokenStoreFor(hub.booted);
           const stored = await startup.span('token-read', () => tokenStore.get());

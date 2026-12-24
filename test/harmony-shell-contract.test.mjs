@@ -1602,3 +1602,115 @@ test('设计基线 harmony-device-bind（2026-12-23 主线收口）主备 verifi
     cleanupWorkspaceTempDir(evidenceRoot);
   }
 });
+
+test('同中转双控制台：相同中转地址按 peer 隔离存储分区与硬件凭据，撤销单台不影响另一台', async () => {
+  const abilityMod = await importArkTsModule('harmony/entry/src/main/ets/EntryAbility.ets');
+  const shellMod = await import('../harmony/entry/src/main/resources/rawfile/shell.mjs');
+
+  const backingAssets = new Map();
+  const mockAssetApi = {
+    Tag: { SECRET: 1, ALIAS: 2, ACCESSIBILITY: 3, CONFLICT_RESOLUTION: 4, RETURN_TYPE: 5 },
+    Accessibility: { DEVICE_FIRST_UNLOCKED: 1 },
+    ConflictResolution: { OVERWRITE: 1 },
+    ReturnType: { ALL: 0 },
+    async add(attr) { backingAssets.set(Buffer.from(attr.get(2)).toString('utf8'), Uint8Array.from(attr.get(1))); },
+    async query(attr) {
+      const hit = backingAssets.get(Buffer.from(attr.get(2)).toString('utf8'));
+      if (!hit) return [];
+      const row = new Map();
+      row.set(1, hit);
+      return [row];
+    },
+    async remove(attr) { backingAssets.delete(Buffer.from(attr.get(2)).toString('utf8')); },
+  };
+
+  class FakeWebSchemeHandler {
+    constructor() { this.startHandler = null; }
+    onRequestStart(fn) { this.startHandler = fn; }
+  }
+  class FakeWebSchemeHandlerResponse {
+    constructor() { this.status = 200; this.headers = {}; this.mimeType = ''; }
+    setStatus(code) { this.status = code; }
+    setStatusText() {}
+    setMimeType(mime) { this.mimeType = mime; }
+    setEncoding() {}
+    setHeaderByName(k, v) { this.headers[String(k).toLowerCase()] = v; }
+  }
+  class FakeWebviewController {
+    static customizeSchemes() {}
+    constructor() { this.proxies = new Map(); this.schemeHandlers = new Map(); this.scripts = []; }
+    registerJavaScriptProxy(obj, name, methodList) { this.proxies.set(name, { obj, methodList }); }
+    setWebSchemeHandler(scheme, handler) { this.schemeHandlers.set(scheme, handler); }
+    runJavaScript(code) { this.scripts.push(code); return Promise.resolve(''); }
+  }
+  const fakeWebviewApi = {
+    customizeSchemes: () => {},
+    createWebController: () => new FakeWebviewController(),
+    createSchemeHandler: () => new FakeWebSchemeHandler(),
+    createSchemeResponse: () => new FakeWebSchemeHandlerResponse(),
+  };
+
+  const ability = new abilityMod.EntryAbility();
+  ability.context = {
+    resourceManager: {
+      getRawFileContentSync(relPath) {
+        if (relPath === 'console/index.html') return Buffer.from('<!doctype html><html><body>console</body></html>', 'utf8');
+        throw new Error(`ENOENT: ${relPath}`);
+      },
+    },
+  };
+  ability.configureRuntimeForTest({
+    webviewApi: fakeWebviewApi,
+    assetApi: mockAssetApi,
+    biometricVerify: async () => ({ ok: true, method: 'FACE' }),
+    fetchImpl: async url => {
+      const u = String(url);
+      if (u.includes('/peer/alpha01/') || u.includes('/v1/relay/alpha01/')) {
+        return new Response(JSON.stringify({ ok: true, deviceToken: 'tok-hm-alpha', consoleName: '鸿蒙主机甲' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (u.includes('/peer/beta02/') || u.includes('/v1/relay/beta02/')) {
+        return new Response(JSON.stringify({ ok: true, deviceToken: 'tok-hm-beta', consoleName: '鸿蒙主机乙' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  ability.onCreate({ action: 'ohos.want.action.home' }, {});
+  ability.onWindowStageCreate({
+    getMainWindowSync: () => ({ getWindowProperties: () => ({ windowRect: { width: 2584, height: 1828 } }), on: () => {} }),
+    loadContent: (_route, cb) => cb?.(null),
+  });
+
+  const runtime = abilityMod.getActiveHarmonyStageRuntime();
+  const shellWebCtrl = runtime.getShellWebController();
+  runtime.attachShellWebController(shellWebCtrl);
+  const bridge = shellWebCtrl.proxies.get('nomotoHarmonyShell').obj;
+  const shellCtrl = shellMod.createHarmonyShellController({ bridge });
+  assert.equal((await bridge.authenticateBiometric()).ok, true);
+
+  const bindAlpha = await shellCtrl.bindByCode({
+    bindCode: 'autoloop://bind?route=https%3A%2F%2Fvpn.nomoto.example&peer=alpha01&fp=fp-a&token=' + 'a'.repeat(64),
+    deviceName: 'HUAWEI Pura X Max',
+    consoleName: '鸿蒙主机甲',
+  });
+  const bindBeta = await shellCtrl.bindByCode({
+    bindCode: 'autoloop://bind?route=https%3A%2F%2Fvpn.nomoto.example&peer=beta02&fp=fp-b&token=' + 'b'.repeat(64),
+    deviceName: 'HUAWEI Pura X Max',
+    consoleName: '鸿蒙主机乙',
+  });
+  assert.equal(bindAlpha.consoleId, 'peer_alpha01');
+  assert.equal(bindBeta.consoleId, 'peer_beta02');
+
+  const tabAlpha = runtime.getTabPool().getTabState('peer_alpha01');
+  const tabBeta = runtime.getTabPool().getTabState('peer_beta02');
+  assert.notEqual(tabAlpha.partition, tabBeta.partition, '同中转两台控制台必须使用独立存储分区');
+  assert.equal(runtime.getNativeBridge().getCachedDeviceToken('peer_alpha01'), 'tok-hm-alpha');
+  assert.equal(runtime.getNativeBridge().getCachedDeviceToken('peer_beta02'), 'tok-hm-beta');
+
+  // 撤销主机甲：仅清甲的凭据与标签，主机乙在同中转下保留凭据与标签
+  const revokeRes = await bridge.revokeConsole('peer_alpha01');
+  assert.equal(revokeRes.ok, true);
+  assert.equal(runtime.getNativeBridge().getCachedDeviceToken('peer_alpha01'), null);
+  assert.equal(runtime.getTabPool().getTabState('peer_alpha01'), null);
+  assert.equal(runtime.getNativeBridge().getCachedDeviceToken('peer_beta02'), 'tok-hm-beta');
+  assert.ok(runtime.getTabPool().getTabState('peer_beta02'), '同中转主机乙标签不得受主机甲撤销影响');
+});

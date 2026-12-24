@@ -497,7 +497,8 @@ test('浏览器回归 ③：时序核验——顶层桥经 DOCUMENT_START_SCRIPT
 
   // 1) app.mjs:1435 在 hub.enabled 尚为 false 时已同步命中 window.AutoloopPush，进入控制台后立即发 push.start 并上报冷启动 token
   await expect.poll(() => pushUploads.length, { timeout: 3000 }).toBe(1);
-  assert.deepEqual(pushUploads[0], { token: 'hms-docstart-token-906', platform: 'hms' });
+  assert.match(pushUploads[0]?.consoleId || '', /^con_[0-9a-f]{16}$/);
+  assert.deepEqual(pushUploads[0], { token: 'hms-docstart-token-906', platform: 'hms', consoleId: pushUploads[0].consoleId });
 
   // 2) pages/notify.mjs:66 挂载时同步捕获 window.AutoloopNotify，连上后真实经 AutoloopTopBridge 注册直复回调、下发直复上下文、清理已处理通知与同步角标
   await expect.poll(async () => page.evaluate(() => {

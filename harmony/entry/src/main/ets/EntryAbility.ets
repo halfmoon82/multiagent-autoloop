@@ -831,6 +831,14 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     },
 
     revokeConsole: async (consoleId: string): Promise<RevokeCredentialResult> => {
+      const startedAt = Date.now();
+      const auth = await nativeBridge.verifySystemAuth(mainFrame, '解绑控制台验证');
+      if (!auth.ok) {
+        const denied: RevokeCredentialResult = { ok: false, error: '未完成验证，未解绑', elapsedMs: Math.max(0, Date.now() - startedAt), abortedStreams: 0 };
+        notifyShellJs("var s=document.getElementById('bind-status');if(s)s.textContent='未完成验证，未解绑';");
+        emitStateChange();
+        return denied;
+      }
       const res = await nativeBridge.revokeConsoleCredential(mainFrame, consoleId);
       tabPool.revokeTab(consoleId);
       await persistConsoleCatalog();

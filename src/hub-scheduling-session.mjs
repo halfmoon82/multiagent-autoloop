@@ -5,6 +5,7 @@ import { loadConsoleConfig } from './config.mjs';
 import { hubRequest, postSchedulingEvent, readSchedulingEvent } from './hub.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { createHubCardReaders } from './hub-usage-db.mjs';
@@ -253,9 +254,9 @@ export async function readLocalRunsByLanes(config, lanes) {
   return attachRunEvents(entry.db, rows.map(row => toLocalRun(JSON.parse(row.data))));
 }
 
-function localRuleLines(root, db) {
+async function localRuleLines(root, db) {
   let rules = [];
-  try { rules = JSON.parse(readFileSync(path.join(root, 'rules.json'), 'utf8'))?.rules || []; } catch { /* 无规则文件则空表 */ }
+  try { rules = JSON.parse(await readFile(path.join(root, 'rules.json'), 'utf8'))?.rules || []; } catch { /* 无规则文件则空表 */ }
   const pausedByName = new Map();
   try {
     for (const row of db.prepare("SELECT data FROM projections WHERE collection = 'pauses'").all()) {
@@ -286,7 +287,7 @@ async function readLocalSchedulingState(config) {
   }
   const runs = attachRunEvents(entry.db, [...byId.values()].sort((a, b) => a.id - b.id));
   const cards = await entry.cardReaders.readCards();
-  return { runs, cards, lines: localRuleLines(config.root, entry.db) };
+  return { runs, cards, lines: await localRuleLines(config.root, entry.db) };
 }
 
 const defaultHubClient = {

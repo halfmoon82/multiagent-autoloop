@@ -1,5 +1,7 @@
 /* 华为 Pura X Max 原生鸿蒙壳：会话工作区顶栏、内屏下置产物与右侧 DAG 环、外屏安卓式 L1–L3 层级 */
 html[data-shell="harmony"] #session-workspace{position:relative;padding:0;min-width:0}
+html[data-shell="harmony"] .harmony-back-bottom{position:fixed;z-index:28;width:42px;height:42px;border:1px solid #a7d5c3;border-radius:50%;background:#fff;color:#07503d;font-size:22px;box-shadow:0 2px 8px #15382a25}
+html[data-shell="harmony"] .harmony-back-bottom[hidden]{display:none}
 html[data-shell="harmony"] #session-workspace-body .session-card{padding:0;border:0;border-radius:0;gap:0;box-shadow:none}
 html[data-shell="harmony"] #session-workspace-body .session-card>.run-top,html[data-shell="harmony"] #session-workspace-body .session-card>.rule-meta{padding:8px 12px 0}
 html[data-shell="harmony"] #session-workspace-body .session-card>.harmony-meta-hidden{display:none!important}
@@ -119,6 +121,9 @@ html[data-shell="harmony"][data-fold-mode="inner"] #session-sidebar[hidden]{disp
 html[data-shell="harmony"][data-fold-mode="inner"] #session-sidebar-rail{width:28px;padding:10px 0;font-size:11px}
 html[data-shell="harmony"][data-fold-mode="inner"] #session-sidebar-rail[hidden]{display:none!important}
 html[data-shell="harmony"][data-fold-mode="inner"] .session-items{max-height:none}
+html[data-shell="harmony"][data-fold-mode="inner"] .session-composer-tools .mission-drawer-trigger{order:1}
+html[data-shell="harmony"][data-fold-mode="inner"] .session-composer-tools [data-action="interrupt-session"]{order:2}
+html[data-shell="harmony"][data-fold-mode="inner"] .session-composer-tools button[type="submit"]{order:3;margin-left:8px}
 html[data-shell="harmony"][data-fold-mode="inner"] #session-workspace{display:grid;grid-template-columns:minmax(0,1fr);align-items:stretch}
 html[data-shell="harmony"][data-fold-mode="inner"] #session-workspace.has-harmony-subpane,html[data-shell="harmony"][data-fold-mode="inner"] #session-workspace.has-plugin-pane{grid-template-columns:minmax(0,1fr) 276px!important;gap:0!important;align-items:stretch}
 html[data-shell="harmony"][data-fold-mode="inner"] #session-workspace>.session-plugin-pane{width:276px;border:0;border-left:1px solid var(--line);border-radius:0}

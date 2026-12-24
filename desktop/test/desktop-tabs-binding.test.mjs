@@ -222,7 +222,7 @@ function createFakeSafeStorage({ available = true } = {}) {
 }
 
 // 轻量假控制台 HTTP 服务：使用真实 createDeviceStore 验证绑定、会话、API 鉴权、撤销与离线模拟。
-async function startFakeConsoleServer({ name = '测试控制台', withPeer = false } = {}) {
+async function startFakeConsoleServer({ name = '测试控制台', withPeer = false, peerId = 'peer_fixture' } = {}) {
   const deviceAuth = createDeviceStore();
   let offline = false;
   let statePayload = { cards: [], nodeEvents: [], runs: [] };
@@ -261,7 +261,7 @@ async function startFakeConsoleServer({ name = '测试控制台', withPeer = fal
         const body = await readJson();
         return send(201, {
           ...deviceAuth.bindDevice(body),
-          ...(withPeer ? { peerId: 'peer_fixture', vpnRoute: 'https://relay.example' } : {}),
+          ...(withPeer ? { peerId, vpnRoute: 'https://relay.example' } : {}),
         });
       }
       if (url.pathname.startsWith('/api/mobile/')) {
@@ -2226,4 +2226,74 @@ test('#1068 真机断点回归：关窗常驻+遮罩唤醒、冷开单次派发�
   assert.equal(lockedApp.tabManager.getTab(conA.id), null);
   assert.equal(lockedApp.getStateSnapshot().notificationRouteNotice?.code, 'APP_LOCKED');
   assert.ok(lockedDialogs.some(m => /解锁/.test(m.message || '')));
+});
+
+test('同中转双控制台按 peerId 隔离凭证与标签，撤销单台不影响另一台', async t => {
+  const dir = makeTempDir('nomoto-mac-same-relay-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const serverA = await startFakeConsoleServer({ name: '同中转主机甲', withPeer: true, peerId: 'peer_alpha' });
+  const serverB = await startFakeConsoleServer({ name: '同中转主机乙', withPeer: true, peerId: 'peer_beta' });
+  t.after(async () => { await serverA.close(); await serverB.close(); });
+
+  const relayOrigin = 'https://relay.example';
+  const serverByPeer = new Map([['peer_alpha', serverA], ['peer_beta', serverB]]);
+  const vpnClient = {
+    async bindWithOfficialCode({ bindCode, name, platform }) {
+      const parsed = parseBindCode(bindCode);
+      const targetServer = serverByPeer.get(parsed.peerId);
+      assert.ok(targetServer, `unknown peer ${parsed.peerId}`);
+      const res = await fetch(`${targetServer.origin}/api/mobile/bind`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-console-request': '1' },
+        body: JSON.stringify({ token: parsed.token, name, platform }),
+      });
+      assert.equal(res.status, 201);
+      return res.json();
+    },
+    async fetchForConsole(meta, targetPath, init = {}) {
+      const targetServer = serverByPeer.get(meta.peerId);
+      assert.ok(targetServer, `unknown peer ${meta.peerId}`);
+      return fetch(`${targetServer.origin}${targetPath}`, init);
+    },
+    getRouteState() { return { state: 'relay', label: '官方兜底中转' }; },
+    disconnectPeer() {},
+  };
+
+  const safeStorage = createFakeSafeStorage();
+  const bindingStore = createBindingStore({ dir, safeStorage, vpnClient });
+  await bindingStore.load();
+  const bindA = serverA.deviceAuth.createBinding('admin', { vpn: { route: relayOrigin, peerId: 'peer_alpha', fp: 'fp-alpha' } });
+  const bindB = serverB.deviceAuth.createBinding('admin', { vpn: { route: relayOrigin, peerId: 'peer_beta', fp: 'fp-beta' } });
+
+  const { console: conA } = await bindingStore.bindConsole({ bindCode: bindA.qrPayload, deviceName: 'MacBook Pro', consoleName: '同中转主机甲' });
+  const { console: conB } = await bindingStore.bindConsole({ bindCode: bindB.qrPayload, deviceName: 'MacBook Pro', consoleName: '同中转主机乙' });
+  assert.equal(bindingStore.listConsoles().length, 2);
+  assert.equal(conA.vpnRoute, relayOrigin);
+  assert.equal(conB.vpnRoute, relayOrigin);
+  assert.notEqual(conA.id, conB.id);
+  assert.notEqual(conA.partition, conB.partition);
+
+  const tokenA = bindingStore.getDeviceToken(conA.id);
+  const tokenB = bindingStore.getDeviceToken(conB.id);
+  assert.ok(tokenA && tokenB && tokenA !== tokenB);
+
+  const fake = createFakeElectron();
+  const tabManager = createTabManager({ bindingStore, electron: fake.electron });
+  const tabA = tabManager.openTab(conA.id);
+  const tabB = tabManager.openTab(conB.id);
+  assert.notEqual(tabA.partition, tabB.partition);
+
+  // 撤销同中转主机甲：甲凭证与服务端授权清除，主机乙在同中转下继续 200
+  const unbindRes = await bindingStore.unbindConsole(conA.id);
+  assert.equal(unbindRes.removed, true);
+  assert.equal(bindingStore.isBound(conA.id), false);
+  assert.equal(bindingStore.getDeviceToken(conA.id), null);
+  assert.equal(bindingStore.isBound(conB.id), true);
+  assert.equal(bindingStore.getDeviceToken(conB.id), tokenB);
+
+  const afterA = await fetch(`${serverA.origin}/api/mobile/session`, { headers: { 'x-device-token': tokenA } });
+  const afterB = await fetch(`${serverB.origin}/api/mobile/session`, { headers: { 'x-device-token': tokenB } });
+  assert.equal(afterA.status, 401);
+  assert.equal(afterB.status, 200);
+  assert.equal((await afterB.json()).consoleName, '同中转主机乙');
 });

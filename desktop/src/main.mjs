@@ -2658,6 +2658,12 @@ export function createDesktopApp({
       return { ok: true, console: res.console, state: getStateSnapshot() };
     });
     handleShell('desktop:unbind-console', async (_ev, consoleId) => {
+      let verified = false;
+      try { verified = Boolean(await authenticate()); } catch { verified = false; }
+      if (!verified) {
+        handleNotificationRouteNotice({ code: 'UNBIND_AUTH_FAILED', message: '未完成系统验证，未解绑该控制台。' });
+        return { ok: false, removed: false, error: '未完成验证，未解绑', state: getStateSnapshot() };
+      }
       const res = await notifier.unbindAndCleanup(consoleId);
       return { ok: true, ...res, state: getStateSnapshot() };
     });

@@ -35,7 +35,7 @@ const sessions = [
   {
     id: 'sess-mission-main',
     title: '主线抽屉四要素会话',
-    kind: 'scheduling',
+    kind: 'normal',
     project: '/work/health',
     status: 'idle',
     busy: false,
@@ -52,7 +52,7 @@ const sessions = [
   {
     id: 'sess-mission-empty',
     title: '无主线轻量入口会话',
-    kind: 'scheduling',
+    kind: 'normal',
     project: '/work/health',
     status: 'idle',
     busy: false,
@@ -62,6 +62,10 @@ const sessions = [
     queue: [],
     createdAt: now,
     updatedAt: now,
+  },
+  {
+    id: 'sess-scheduling', title: 'DAG 调度', kind: 'scheduling', project: '/work/health',
+    status: 'idle', busy: false, prompt: '调度 DAG', messages: [], mission: makeMission(), queue: [], createdAt: now, updatedAt: now,
   },
 ];
 
@@ -79,9 +83,15 @@ const server = createConsoleServer(
       puts.push({ id, patch });
       const target = sessions.find(item => item.id === id);
       if (!target) throw Object.assign(new Error('会话不存在'), { status: 404 });
-      target.mission = mergeMission(target.mission, patch);
-      target.updatedAt = target.mission.updatedAt;
-      return { mission: target.mission };
+      if (patch.autoSummary) {
+        target.missionSummary = { status: 'pending' };
+        setTimeout(() => {
+          target.mission = mergeMission(target.mission, { goal: id === 'sess-mission-empty' ? '<b>自动归纳的新主线</b>' : '完成日报接口、回归测试与合并单闭环' });
+          target.missionSummary = { status: 'ready' };
+          target.updatedAt = target.mission.updatedAt;
+        }, 60);
+      } else target.mission = mergeMission(target.mission, patch);
+      return { mission: target.mission, missionSummary: target.missionSummary };
     },
     dispose() {},
   },
@@ -106,6 +116,9 @@ try {
     await page.goto(url);
     await page.waitForFunction(() => Boolean(document.querySelector('.navigation [data-view="sessions"]')));
     await page.evaluate(() => document.querySelector('.navigation [data-view="sessions"]').click());
+    await page.waitForFunction(() => Boolean(document.querySelector('.session-card[data-session="sess-scheduling"]')));
+    assert.equal(await page.evaluate(() => Boolean(document.querySelector('.session-card[data-session="sess-scheduling"] .mission-drawer-trigger'))), false);
+    await page.evaluate(() => document.querySelector('.session-kind-tabs [data-kind="normal"]').click());
     await page.waitForFunction(() => Boolean(document.querySelector('.session-card[data-session="sess-mission-main"]')));
 
     // 态 1：collapsed（默认收起，入口可见）
@@ -125,9 +138,9 @@ try {
     assert.equal(collapsed.micVisible, 1, '网页原有语音按钮保持不变');
 
     // 展开态：四要素齐全、done 划线类、勾选第 3 项调 PUT 写服务端
+    await page.evaluate(() => document.querySelector('.session-card[data-session="sess-mission-main"] .mission-drawer-trigger').click());
+    await page.waitForFunction(() => document.querySelector('.session-card[data-session="sess-mission-main"] .mission-goal-line')?.textContent.includes('完成日报接口'), null, { timeout: 10000 });
     const opened = await page.evaluate(async () => {
-      document.querySelector('.session-card[data-session="sess-mission-main"] .mission-drawer-trigger').click();
-      await new Promise(r => setTimeout(r, 80));
       const panel = document.querySelector('.session-card[data-session="sess-mission-main"] .mission-drawer');
       return {
         exists: Boolean(panel),
@@ -142,7 +155,8 @@ try {
     });
     assert.equal(opened.exists, true, '点击入口应展开抽屉');
     assert.ok(opened.goalText.includes('完成日报接口、回归测试与合并单闭环'));
-    assert.ok(opened.editLabel.includes('编辑主线'));
+    assert.equal(opened.editLabel, '');
+    assert.ok(puts.some(item => item.id === 'sess-mission-main' && item.patch.autoSummary === true));
     assert.equal(opened.checkCount, 4);
     assert.equal(opened.doneCount, 2);
     assert.ok(opened.boundAuth.includes('✓') && opened.boundAuth.includes('已获授权可直接推进的范围') && opened.boundAuth.includes('建分支'));
@@ -154,7 +168,7 @@ try {
       const card = document.querySelector('.session-card[data-session="sess-mission-main"]');
       const box = card.querySelector('.mission-drawer input[type="checkbox"][data-mission-check="m3"]');
       box.click();
-      for (let i = 0; i < 50; i++) {
+      for (let i = 0; i < 150; i++) {
         await new Promise(r => setTimeout(r, 40));
         if (document.querySelector('.session-card[data-session="sess-mission-main"] .mission-drawer-trigger')?.textContent.includes('(3/4)')) break;
       }
@@ -172,25 +186,6 @@ try {
     assert.equal(toggled.serverDone, true, '重新读取会话 mission 第 3 项 done=true');
     assert.equal(toggled.checkedNow, true);
     assert.ok(toggled.trigger.includes('主线 (3/4)'));
-
-    // 编辑主线：就地输入框 + 保存调 PUT
-    const editedGoal = await page.evaluate(async () => {
-      document.querySelector('.session-card[data-session="sess-mission-main"] [data-mission-action="edit-goal"]').click();
-      await new Promise(r => setTimeout(r, 40));
-      const input = document.querySelector('.session-card[data-session="sess-mission-main"] .mission-goal-input');
-      input.value = '新一句话主线：完成日报上线前验收';
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      document.querySelector('.session-card[data-session="sess-mission-main"] [data-mission-action="save-goal"]').click();
-      for (let i = 0; i < 50; i++) {
-        await new Promise(r => setTimeout(r, 40));
-        const text = document.querySelector('.session-card[data-session="sess-mission-main"] .mission-goal-line')?.textContent || '';
-        if (text.includes('新一句话主线')) return { text };
-      }
-      return { text: document.querySelector('.session-card[data-session="sess-mission-main"] .mission-goal-line')?.textContent || '' };
-    });
-    assert.ok(editedGoal.text.includes('新一句话主线：完成日报上线前验收'));
-    assert.equal(puts.at(-1).patch.goal, '新一句话主线：完成日报上线前验收');
-    assert.equal(sessions[0].mission.goal, '新一句话主线：完成日报上线前验收');
 
     // 态 2/3：auto-continue 绿色门检条 + 无 mission 轻量入口建立
     sessions[0].messages.push({ role: 'system', text: GATE_CONTINUE, at: now });
@@ -224,33 +219,29 @@ try {
       btn.click();
       await new Promise(r => setTimeout(r, 50));
       card = document.querySelector('.session-card[data-session="sess-mission-empty"]');
-      const input = card.querySelector('.mission-goal-input');
-      if (!input) return { foundCard: true, label, hasInput: false };
-      input.value = '<b>主人建立的新主线</b>';
-      card.querySelector('[data-mission-action="save-goal"]').click();
-      for (let i = 0; i < 50; i++) {
+      for (let i = 0; i < 150; i++) {
         await new Promise(r => setTimeout(r, 40));
         if (sessionsGlobalFindGoal()) break;
       }
       function sessionsGlobalFindGoal() {
         const c = document.querySelector('.session-card[data-session="sess-mission-empty"]');
-        return c && c.textContent.includes('<b>主人建立的新主线</b>');
+        return c && c.textContent.includes('<b>自动归纳的新主线</b>');
       }
       const finalCard = document.querySelector('.session-card[data-session="sess-mission-empty"]');
       return {
         foundCard: true,
         label,
-        hasInput: true,
+        hasInput: Boolean(finalCard?.querySelector('.mission-goal-input')),
         text: finalCard?.textContent || '',
         hasBoldTag: Boolean(finalCard?.querySelector('.mission-drawer b')),
       };
     });
     assert.equal(emptyFlow.foundCard, true, '无 mission 会话应可进入');
     assert.ok(emptyFlow.label.includes('主线 (0/0)'), `无 mission 入口应显示轻量 0/0：${emptyFlow.label}`);
-    assert.equal(emptyFlow.hasInput, true, '空抽屉应提供一句话主线输入框');
-    assert.ok(emptyFlow.text.includes('<b>主人建立的新主线</b>'), '上游文本必须纯文本展示');
+    assert.equal(emptyFlow.hasInput, false, '空抽屉不得要求用户填写主线');
+    assert.ok(emptyFlow.text.includes('<b>自动归纳的新主线</b>'), '上游文本必须纯文本展示');
     assert.equal(emptyFlow.hasBoldTag, false, '禁止 innerHTML 注入');
-    assert.equal(sessions[1].mission.goal, '<b>主人建立的新主线</b>');
+    assert.equal(sessions[1].mission.goal, '<b>自动归纳的新主线</b>');
 
     // 态 4：hard-stop 琥珀停靠门检条 + 抽屉硬卡点样式 + 收起
     sessions[0].messages.push({ role: 'system', text: GATE_STOP, at: now });
@@ -322,6 +313,7 @@ try {
     await page.waitForFunction(() => Boolean(document.querySelector('.sessions-mission-toggle')));
     await page.waitForFunction(() => document.querySelector('.sessions-mission-toggle')?.textContent.includes('(3/4)'));
 
+    const beforeAppSummaryCount = puts.filter(item => item.patch.autoSummary).length;
     const appFlow = await page.evaluate(async () => {
       const btn = document.querySelector('.sessions-mission-toggle');
       const inTools = Boolean(btn.closest('.sessions-tools'));
@@ -357,35 +349,21 @@ try {
     assert.equal(appFlow.inTools, true, '安卓主线入口应与现有工具行同排');
     assert.ok(appFlow.beforeLabel.includes('主线 (3/4)'));
     assert.equal(appFlow.open, true);
-    assert.ok(appFlow.text.includes('新一句话主线：完成日报上线前验收') || appFlow.text.includes('主线'));
+    assert.ok(appFlow.text.includes('主线目标') || appFlow.text.includes('正在根据会话记录归纳'));
     assert.ok(appFlow.text.includes('✓') && appFlow.text.includes('⚑'), '安卓抽屉同样包含两块边界卡');
     assert.ok(appFlow.afterLabel.includes('(2/4)'), `安卓勾选后入口进度应同步：${appFlow.afterLabel}`);
     assert.equal(appFlow.serverM1Done, false, '安卓勾选第 1 项后服务端 mission done=false');
     assert.equal(appFlow.gateWarn, false, '安卓消息流门检消息应有高亮提示');
     assert.equal(appFlow.hasContinueSwitchBtn, false, '安卓不得出现持续推进开关按钮');
+    assert.ok(puts.filter(item => item.patch.autoSummary).length > beforeAppSummaryCount, '安卓展开主线自动发起归纳');
+    await page.waitForFunction(() => document.querySelector('.sessions-mission-panel .sessions-mission-goal-line')?.textContent.includes('完成日报接口'), null, { timeout: 10000 });
 
-    // 安卓编辑主线保存
-    const appEdit = await page.evaluate(async () => {
-      const btn = [...document.querySelectorAll('.sessions-mission-panel button')].find(b => b.textContent.includes('编辑主线'));
-      btn?.click();
-      await new Promise(r => setTimeout(r, 40));
-      const input = document.querySelector('.sessions-mission-panel input[type="text"]');
-      if (!input) return { ok: false };
-      input.value = '安卓同步主线目标';
-      const save = [...document.querySelectorAll('.sessions-mission-panel button')].find(b => b.dataset.missionAction === 'save-goal' || b.textContent === '保存');
-      save?.click();
-      for (let i = 0; i < 50; i++) {
-        await new Promise(r => setTimeout(r, 40));
-        if (document.querySelector('.sessions-mission-panel')?.textContent.includes('安卓同步主线目标')) return { ok: true };
-      }
-      return { ok: false };
-    });
-    assert.equal(appEdit.ok, true, '安卓抽屉编辑主线应保存成功');
-    assert.equal(sessions[0].mission.goal, '安卓同步主线目标');
+    assert.equal(await page.evaluate(() => Boolean(document.querySelector('.sessions-mission-panel input[type="text"]'))), false);
     await context.close();
   }
 
   // ---------- 3. 鸿蒙外屏 440x640 与内屏 850x601：顶栏零改动、零语音、抽屉开关勾选 ----------
+  sessions[0].busy = true;
   for (const viewport of [{ width: 440, height: 640, label: 'harmony-outer' }, { width: 850, height: 601, label: 'harmony-inner' }]) {
     const context = await browser.newContext({ viewport: { width: viewport.width, height: viewport.height } });
     const page = await context.newPage();
@@ -393,6 +371,7 @@ try {
     await page.goto(`${url}/?shell=harmony`);
     await page.waitForFunction(() => document.documentElement.dataset.shell === 'harmony');
     await page.evaluate(() => document.querySelector('.navigation [data-view="sessions"]')?.click());
+    await page.evaluate(() => document.querySelector('.session-kind-tabs [data-kind="normal"]').click());
     await page.waitForFunction(() => Boolean(document.querySelector('#session-items .session-item[data-session="sess-mission-main"]')));
     await page.evaluate(() => {
       const item = document.querySelector('#session-items .session-item[data-session="sess-mission-main"]');
@@ -411,6 +390,9 @@ try {
       const topActionsBefore = [...topbar.querySelectorAll('.harmony-ws-actions button')].map(b => b.textContent);
       const isVisible = el => Boolean(el && !el.hidden && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0);
       const btn = card.querySelector('.mission-drawer-trigger');
+      const tools = card.querySelector('.session-composer-tools');
+      const controls = [...tools.children].filter(item => item.tagName === 'BUTTON');
+      const order = controls.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left).map(item => item === btn ? 'mission' : item.dataset.action === 'interrupt-session' ? 'interrupt' : item.type === 'submit' ? 'send' : 'other');
       const labelBefore = btn.textContent;
       btn.click();
       await new Promise(r => setTimeout(r, 80));
@@ -436,6 +418,7 @@ try {
       const topActionsAfter = [...(liveTopbar?.querySelectorAll('.harmony-ws-actions button') || [])].map(b => b.textContent);
       return {
         fold: document.documentElement.dataset.foldMode,
+        order,
         labelBefore,
         openVisible,
         closedVisible,
@@ -449,6 +432,7 @@ try {
       };
     });
     assert.equal(harmony.fold, viewport.label === 'harmony-outer' ? 'outer' : 'inner');
+    if (viewport.label === 'harmony-inner') assert.ok(harmony.order.indexOf('mission') < harmony.order.indexOf('interrupt') && harmony.order.indexOf('interrupt') < harmony.order.indexOf('send'), `${viewport.label}: 主线应在打断之前且不挨发送`);
     assert.ok(harmony.labelBefore.includes('主线 ('), `鸿蒙入口文案：${harmony.labelBefore}`);
     assert.equal(harmony.openVisible, true, `${viewport.label} 抽屉应可展开`);
     assert.equal(harmony.closedVisible, false, `${viewport.label} 抽屉应可收起`);

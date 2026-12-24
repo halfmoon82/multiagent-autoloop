@@ -140,6 +140,41 @@ export function createHarmonySession({
     if (listenersBound || typeof document === 'undefined') return;
     listenersBound = true;
 
+    const backBottom = el('button', 'harmony-back-bottom', '↓');
+    backBottom.type = 'button';
+    backBottom.dataset.harmonyBackBottom = '1';
+    backBottom.setAttribute('aria-label', '回到底部');
+    backBottom.title = '回到底部';
+    backBottom.hidden = true;
+    document.body.append(backBottom);
+    let activeLog = null;
+    const syncBackBottom = () => {
+      const log = activeLog;
+      const rect = log?.getBoundingClientRect();
+      if (!isHarmonyShell() || !log?.isConnected || !rect?.height || rect.bottom <= 0 || rect.top >= window.innerHeight
+        || log.scrollHeight - log.scrollTop - log.clientHeight < 40) {
+        backBottom.hidden = true;
+        return;
+      }
+      backBottom.style.left = `${Math.max(0, rect.right - 50)}px`;
+      backBottom.style.top = `${Math.min(window.innerHeight, rect.bottom) - 50}px`;
+      backBottom.hidden = false;
+    };
+    document.addEventListener('scroll', event => {
+      if (event.target?.matches?.('#session-workspace .chat-log')) activeLog = event.target;
+      syncBackBottom();
+    }, true);
+    new MutationObserver(syncBackBottom).observe(document.getElementById('session-workspace'), { childList: true, subtree: true });
+    document.addEventListener('click', event => {
+      if (event.target?.closest?.('.navigation [data-view], #session-items [data-session]')) backBottom.hidden = true;
+    });
+    window.addEventListener('resize', syncBackBottom);
+    backBottom.addEventListener('click', () => {
+      if (!activeLog?.isConnected) return;
+      activeLog.scrollTop = activeLog.scrollHeight;
+      syncBackBottom();
+    });
+
     // 捕获阶段先切出「全部」态，避免 app.mjs 按钮监听先 render() 时仍落回全部
     document.addEventListener('click', event => {
       if (!isHarmonyShell()) return;

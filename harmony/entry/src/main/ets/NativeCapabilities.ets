@@ -100,6 +100,7 @@ export interface RevokeCredentialResult {
   ok: boolean;
   elapsedMs: number;
   abortedStreams: number;
+  error?: string;
 }
 
 export interface PushRegistrationPayload {
@@ -471,6 +472,7 @@ export interface NativeCapabilitiesBridge {
   getCachedDeviceToken: (consoleId: string) => string | null;
   hydrateConsoleCredential: (consoleId: string) => Promise<string | null>;
   authenticateBiometric: (frame: BridgeFrameContext) => Promise<BiometricAuthResult>;
+  verifySystemAuth: (frame: BridgeFrameContext, title?: string) => Promise<BiometricAuthResult>;
   authenticateOperationBiometric: (frame: BridgeFrameContext, req: OperationAuthRequest) => Promise<BiometricAuthResult>;
   storeConsoleCredential: (frame: BridgeFrameContext, consoleId: string, deviceToken: string) => Promise<BridgeAckResult>;
   readConsoleCredential: (frame: BridgeFrameContext, consoleId: string) => Promise<string | null>;
@@ -1272,6 +1274,11 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
 
   const getFontScale = (): number => fontScale;
 
+  const verifySystemAuth = async (frame: BridgeFrameContext, title?: string): Promise<BiometricAuthResult> => {
+    assertTrustedMainFrame(frame);
+    return performSystemAuth(title);
+  };
+
   const authenticateBiometric = async (frame: BridgeFrameContext): Promise<BiometricAuthResult> => {
     assertTrustedMainFrame(frame);
     await startupPrefsReady;
@@ -2007,6 +2014,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     getCachedDeviceToken: getCachedDeviceToken,
     hydrateConsoleCredential: hydrateConsoleCredential,
     authenticateBiometric: authenticateBiometric,
+    verifySystemAuth: verifySystemAuth,
     authenticateOperationBiometric: authenticateOperationBiometric,
     storeConsoleCredential: storeConsoleCredential,
     readConsoleCredential: readConsoleCredential,
