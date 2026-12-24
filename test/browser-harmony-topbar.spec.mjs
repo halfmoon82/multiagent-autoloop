@@ -165,11 +165,13 @@ export async function runHarmonyTopbarSpec({ page, url, assertNoOverflow, pageEr
         navWidth: Math.round(navRect?.width || 0),
         navLeft: Math.round(navRect?.left ?? -1),
         visibleViews: navItems.map(b => b.dataset.view),
+        consoleInNav: Boolean(nav?.contains(document.querySelector('#harmony-console-select'))),
       };
     });
     assert.equal(innerNav.foldMode, 'inner', `${vp.label}: data-fold-mode 应为 inner`);
     assert.equal(innerNav.navWidth, 54, `${vp.label}: 内屏左侧竖向图标轨定宽应为 54px`);
     assert.equal(innerNav.navLeft, 0, `${vp.label}: 内屏竖向图标轨应贴左展示`);
+    assert.equal(innerNav.consoleInNav, true, `${vp.label}: 控制台切换应放进原有深绿色导航栏`);
     assert.equal(innerNav.visibleViews.length, 7, `${vp.label}: 内屏竖轨应完整承载 7 大工作区`);
     for (const expected of ['overview', 'sessions', 'dag', 'runs', 'rules', 'cards', 'admin']) {
       assert.equal(innerNav.visibleViews.includes(expected), true, `${vp.label}: 内屏竖轨缺少工作区 ${expected}`);

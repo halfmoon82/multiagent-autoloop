@@ -9,7 +9,7 @@ import { closeoutSupersededRuns } from './dag-stall.mjs';
 import { repoFromRemote } from './pr-review-chain.mjs';
 import { mapKnownDeviations } from './dag-publish.mjs';
 import { buildLedgerInjection } from './scheduling-context.mjs';
-import { PONYTAIL_DEV_PROMPT, PONYTAIL_REVIEW_PROMPT } from './ponytail-guide.mjs';
+import { PONYTAIL_DEV_PROMPT, PONYTAIL_REVIEW_PROMPT, CONTEXT_ECONOMY_PROMPT } from './ponytail-guide.mjs';
 import { memThrottleFor } from './mem-throttle.mjs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -511,6 +511,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       lines.push('DAG worker 容量边界：在已授权范围内完成节点；确实因容量无法完成时按回执报 failed，tests 写明实际障碍，由调度侧决定升档或拆批。');
     }
     else if (run.role === 'review') lines.push(PONYTAIL_REVIEW_PROMPT);
+    lines.push(CONTEXT_ECONOMY_PROMPT);
     // 回执模板写进派发提示：worker 只看到契约与 expectedAdvanceId 时容易漏掉 detail，
     // 中台解析出空 detail 会被判 malformed，Hub run 终态却没有合法 advance，节点白跑一轮（2026-11-19 device-binding review）。
     // 模板必须逐字可被 evaluateAdvance 接受：runId 用节点 run（不是根 run），detail 只用字符串/数字/布尔/数组。

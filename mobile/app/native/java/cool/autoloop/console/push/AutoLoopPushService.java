@@ -88,6 +88,7 @@ public class AutoLoopPushService extends HmsMessageService {
         .put("shortBody", shortBody)
         .put("longBody", longBody)
         .put("consoleOrigin", optText(payload, "consoleOrigin", ""))
+        .put("consoleId", optText(payload, "consoleId", ""))
         .put("click", click);
     // 待办在存活场景保留文字直复（推送载荷不带选项，选项按钮仅 H5 转发路径有）。
     if ("todo".equals(kind)) {

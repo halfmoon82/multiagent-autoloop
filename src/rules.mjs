@@ -3,6 +3,7 @@ import { DetourError, withStateLockAsync } from './detour.mjs';
 import { defaultModelOf } from './platform-models.mjs';
 import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { readFile } from 'node:fs/promises';
 
 export class RuleError extends Error {}
 const text = (value, label, { optional = false } = {}) => {
@@ -81,8 +82,7 @@ export function mobileRuleSummaries(options = {}) {
   }).filter(Boolean);
 }
 
-export function readRuleOptions(config) {
-  const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
+function projectRuleOptions(raw) {
   const options = {
     rules: raw.rules.map(rule => ({ name: rule.name, when: rule.when, to: rule.to, cwd: rule.cwd, prompt: rule.prompt || '', parallel: rule.parallel, resume: !!rule.resume })),
     agents: Object.entries(raw.agents || {}).map(([id, agent]) => ({ id, name: agent.name || id, access: agent.access || 'edit', adapter: agent.use || '', model: defaultModelOf(agent) || '' })),
@@ -90,6 +90,14 @@ export function readRuleOptions(config) {
   };
   return { ...options, mobileRules: mobileRuleSummaries(options) };
 }
+export function readRuleOptions(config) {
+  return projectRuleOptions(JSON.parse(readFileSync(config.rulesFile, 'utf8')));
+}
+
+export async function readRuleOptionsAsync(config) {
+  return projectRuleOptions(JSON.parse(await readFile(config.rulesFile, 'utf8')));
+}
+
 export async function saveRule(config, input, existingName, check = defaultCheck) {
   // 与频限绕行等状态操作互斥（detour.mjs 的 withStateLock），整文件读-改-写不被交错。
   try {
