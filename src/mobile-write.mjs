@@ -918,7 +918,7 @@ async function projectCreateRoute(res, ctx, body, req) {
   const retry = body.retryRemote === true;
   const localOnly = config.projectLocalOnly === true;
   if (retry && localOnly) throw new ProjectCreateError('validation', 'local-only', '当前仅使用本地 Git。请先在网页管理后台开启远端创建。', { status: 409 });
-  if (!localOnly && body.localOnly === true) throw new ProjectCreateError('validation', 'mode-changed', '项目创建设置已变更，请重新打开表单后确认远端选项。', { status: 409 });
+  if (typeof body.localOnly === 'boolean' && body.localOnly !== localOnly) throw new ProjectCreateError('validation', 'mode-changed', '项目创建设置已变更，请重新打开表单后确认远端选项。', { status: 409 });
   const agentsMd = body.agentsMd === true;
   let createRules = [];
   try { createRules = readRuleOptions(config).rules || []; } catch { createRules = []; }

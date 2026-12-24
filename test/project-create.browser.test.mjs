@@ -121,6 +121,9 @@ test('新建项目：打开面板 → 输入 → 实时预览 → 创建 → 就
 
   await page.waitForFunction(() => !document.getElementById('project-create-dialog').open);
   const ghCalls = ghState.calls.length;
+  const secondTab = await browser.newPage();
+  await secondTab.goto(url);
+  await secondTab.waitForFunction(() => Array.from(document.querySelectorAll('#project-filter option')).some(option => option.textContent === 'fresh-tool'));
   await page.locator('[data-view="admin"]').click();
   await page.locator('[data-admin-pane="admin-environment"]').click();
   await page.getByRole('switch', { name: '仅使用本地 Git' }).click();
@@ -135,6 +138,11 @@ test('新建项目：打开面板 → 输入 → 实时预览 → 创建 → 就
   const localPath = path.join(projectsRoot, '本地新项目');
   assert.equal(execFileSync('git', ['remote'], { cwd: localPath, encoding: 'utf8' }).trim(), '');
   assert.equal(ghState.calls.length, ghCalls);
+  await secondTab.locator('#new-project-entry').click();
+  await secondTab.locator('#project-create-repo-name').waitFor({ state: 'hidden' });
+  await secondTab.locator('#project-create-name').fill('另一页本地项目');
+  assert.equal(await secondTab.locator('#project-create-submit').isEnabled(), true);
+  await secondTab.close();
 
   // 页面里的项目名只以文本渲染：名称校验保证无法注入标记
   assert.deepEqual(errors, []);

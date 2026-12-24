@@ -1554,6 +1554,8 @@ test('design approvePlan: 空闲首次放行后自动发送控制台放行通知
     assert.match(notifyPrompt, /^【控制台】/, '放行通知必须标明来自控制台');
     assert.match(notifyPrompt, /放行落盘/);
     assert.match(notifyPrompt, /AGENTS\.md §10/);
+    assert.match(notifyPrompt, /仅本地 Git 项目/);
+    assert.match(notifyPrompt, /已接通 GitHub/);
 
     const systemNotices = approved.messages.filter(m => m.role === 'system' && m.text.startsWith('【控制台】'));
     assert.equal(systemNotices.length, 1, '转录里有一条 role=system 的控制台放行通知');

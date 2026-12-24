@@ -350,6 +350,7 @@ test('管理后台关闭远端创建后，项目只使用本地 Git，设置原�
     assert.equal(loadConsoleConfig(data).projectLocalOnly, true);
     assert.equal(JSON.parse(readFileSync(path.join(data, 'config.json'))).other, 'keep');
     assert.equal((await api(base, 'GET', '/api/projects')).body.localOnly, true);
+    assert.equal((await api(base, 'POST', '/api/projects', { name: 'stale-remote-form', localOnly: false })).status, 409);
     const created = await api(base, 'POST', '/api/projects', { name: '本地运行', visibility: 'public' });
     assert.equal(created.status, 201);
     assert.equal(created.body.remote, null);

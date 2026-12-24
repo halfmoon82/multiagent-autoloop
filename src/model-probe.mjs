@@ -1,3 +1,4 @@
+import { antigravityModelConfig } from './model-catalog.mjs';
 // 一键配置的真实模型探测：每个平台的每类模型只探最新版，发一条最短提示，按输出判定能不能用。
 // 与 platform-probe.mjs（只查装没装、登没登录、不调用模型）互补：这里会消耗少量额度，只在主人点按钮时跑。
 // 走与真实派活相同的接入方式：Codex / Claude Code 用 CLI 非交互模式；ACP 平台（WorkBuddy、Antigravity…）走 ACP 会话
@@ -84,6 +85,15 @@ const runCli = (command, args, { cwd, timeoutMs, env }) => new Promise(resolve =
 // 不给任何工具权限：代理发来的权限请求一律回 cancelled。整个进程组在结束或超时时清理。
 export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(resolve => {
   const antigravity = isAntigravity(command);
+  const { model: expectedModel, thoughtLevel } = antigravity ? antigravityModelConfig(model) : { model };
+  let modelOptionId = 'model';
+  let thoughtOptionId = null;
+  const configOption = (metadata, id) =>
+    metadata?.configOptions?.find(option => option.id === id || option.category === id);
+  const modelReports = metadata => [
+    metadata?.models?.currentModelId,
+    ...((metadata?.configOptions || []).filter(option => option.id === modelOptionId || option.category === 'model').map(option => option.currentValue)),
+  ].filter(value => value !== undefined);
   const argv = antigravity ? command : [...command, '--model', model];
   const child = spawn(argv[0], argv.slice(1), { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' });
   let buffer = ''; let stdout = ''; let stderr = ''; let settled = false; let sessionId = null;
@@ -109,9 +119,34 @@ export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(r
       if (message.id === 1) send({ id: 2, method: 'session/new', params: { cwd, mcpServers: [] } });
       else if (message.id === 2) {
         sessionId = message.result?.sessionId;
-        if (antigravity) send({ id: 3, method: 'session/set_config_option', params: { sessionId, configId: 'model', value: model } });
-        else prompt();
-      } else if (message.id === 3) prompt();
+        const modelOption = configOption(message.result, 'model');
+        modelOptionId = modelOption?.id || 'model';
+        if (antigravity) {
+          const thoughtOption = configOption(message.result, 'thought_level');
+          thoughtOptionId = thoughtOption?.id;
+          if (!modelOption?.options?.some(item => item.value === expectedModel)
+            || (thoughtLevel && !thoughtOption?.options?.some(item => item.value === thoughtLevel))) {
+            return void finish({ error: new Error('ACP model or thought level not offered') });
+          }
+          send({ id: 3, method: 'session/set_config_option', params: { sessionId, configId: modelOptionId, value: expectedModel } });
+        } else {
+          const reports = modelReports(message.result);
+          if (reports.some(value => value !== expectedModel)) return void finish({ error: new Error('ACP model unavailable or mismatched') });
+          if (reports.length) prompt();
+          else send({ id: 3, method: 'session/set_config_option', params: { sessionId, configId: modelOptionId, value: expectedModel } });
+        }
+      } else if (message.id === 3 || message.id === 5) {
+        const reports = modelReports(message.result);
+        if (reports.some(value => value !== expectedModel)
+          || (message.id === 3 && (antigravity
+            ? configOption(message.result, modelOptionId)?.currentValue !== expectedModel : !reports.length))
+          || (message.id === 5 && configOption(message.result, thoughtOptionId)?.currentValue !== thoughtLevel)) {
+          return void finish({ error: new Error('ACP model or thought level unavailable or mismatched') });
+        }
+        if (message.id === 3 && thoughtLevel) {
+          send({ id: 5, method: 'session/set_config_option', params: { sessionId, configId: thoughtOptionId, value: thoughtLevel } });
+        } else prompt();
+      }
       else if (message.id === 4) {
         // WorkBuddy 额度用尽时不报错，只回 stopReason=refusal 且没有正文：转成可归类的说明。
         const stop = message.result?.stopReason;
@@ -150,7 +185,20 @@ export async function probeAllPlatforms(platforms, options = {}) {
       jobs.push(Promise.resolve([{ platformId: platform.id, family: '—', model: '', status: 'fail', reason: platform.unavailableReason || (platform.availability === 'unauthenticated' ? '未登录' : '平台不可用'), ms: 0, skipped: true }]));
       continue;
     }
-    const families = latestPerFamily(platform.models || []);
+    let models = platform.models || [];
+    if (options.includeDefault && platform.use === 'codex' && !models.length && !platform.defaultModel) {
+      const { stdout, error } = await runCli(platform.executablePath, ['debug', 'models'], {
+        cwd: tmpdir(), timeoutMs: 5000, env: options.env || process.env,
+      });
+      if (!error) {
+        try {
+          const catalog = JSON.parse(stdout);
+          const entries = Array.isArray(catalog) ? catalog : catalog?.models;
+          if (Array.isArray(entries)) models = entries.map(item => item?.slug || item?.id).filter(Boolean);
+        } catch { /* This installed CLI did not report a JSON model catalog. */ }
+      }
+    }
+    const families = latestPerFamily(models);
     // Fresh installs also try the account's registered default, which may predate the newest model in that family.
     if (options.includeDefault && platform.defaultModel && !ALIAS_SKIP.has(platform.defaultModel)
       && !families.some(item => item.model === platform.defaultModel)) {

@@ -2641,7 +2641,7 @@ async function handleApi(config, req, res, url) {
     }
     const localOnly = config.projectLocalOnly === true;
     if (localOnly && body.retryRemote === true) throw new RequestError(409, '当前仅使用本地 Git。请先在管理后台开启远端创建。');
-    if (!localOnly && body.localOnly === true) throw new RequestError(409, '项目创建设置已变更，请刷新后确认远端选项。');
+    if (typeof body.localOnly === 'boolean' && body.localOnly !== localOnly) throw new RequestError(409, '项目创建设置已变更，请刷新后确认远端选项。');
     // 根目录只信服务端配置，不接受请求指定；创建成功后写入显式项目登记表（含远端失败或规则接线失败但本地已保留的项目）。
     let createRules = [];
     try { createRules = readRuleOptions(config).rules || []; } catch { createRules = []; }

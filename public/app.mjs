@@ -423,7 +423,7 @@ export function refresh(options = {}) {
         state.projects = labelProjects(projectData.projects || []);
         state.excludedProjects = Array.isArray(projectData.excludedProjects) ? projectData.excludedProjects : [];
         state.projectsRoot = projectData.projectsRoot || state.projectsRoot;
-        if (state.projectLocalOnly === null) applyProjectCreationMode(projectData.localOnly === true);
+        if (!projectCreationLoading && !projectCreateBusy && state.projectLocalOnly !== (projectData.localOnly === true)) applyProjectCreationMode(projectData.localOnly === true);
         if (state.projectsRoot !== prevRoot && projectCreateDialog.open) createPathPreview();
       }
       if (snapshot && (!staleState || !state.snapshot)) state.snapshot = snapshot;
@@ -2071,7 +2071,7 @@ async function submitProjectCreate(retryMode) {
       ? { name, retryWiring: true }
       : (isRemoteRetry
         ? { name, remoteName, visibility, retryRemote: true }
-        : { name, ...(localOnly ? { localOnly: true } : { remoteName, visibility }), agentsMd: agentsCheck.checked, directDeploy: agentsCheck.checked && deployCheck.checked });
+        : { name, localOnly, ...(localOnly ? {} : { remoteName, visibility }), agentsMd: agentsCheck.checked, directDeploy: agentsCheck.checked && deployCheck.checked });
     const result = await api('/api/projects', { method: 'POST', body: JSON.stringify(payload) });
     projectCreateRetryMode = null;
     const created = result.project;

@@ -62,10 +62,16 @@ const home = () => process.env.HOME || os.homedir();
 const readJson = file => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
 export const defaultCatalog = {
   codex: () => {
-    const data = readJson(path.join(home(), '.codex', 'models.json'));
-    const list = Array.isArray(data) ? data : data?.models || (data && typeof data === 'object' ? Object.values(data) : []);
-    const names = list.map(item => (typeof item === 'string' ? item : item?.slug || item?.id || item?.model)).filter(Boolean);
-    return names.length ? names : null;
+    const dir = process.env.CODEX_HOME || path.join(home(), '.codex');
+    for (const filename of ['models.json', 'models_cache.json']) {
+      const data = readJson(path.join(dir, filename));
+      const list = Array.isArray(data) ? data : Array.isArray(data?.models) ? data.models
+        : data && typeof data === 'object' ? Object.values(data) : [];
+      const names = list.map(item => typeof item === 'string' ? item : item?.slug || item?.id || item?.model)
+        .filter(name => typeof name === 'string' && name.trim());
+      if (names.length) return [...new Set(names)];
+    }
+    return null;
   },
   claude: cachedModelCatalog,
   acp: cachedModelCatalog,

@@ -1,3 +1,4 @@
+import { antigravityModelConfig } from './model-catalog.mjs';
 import { ChildProcess, spawn, execFile } from 'node:child_process';
 import { isRestartActive } from './service-restart.mjs';
 import { existsSync, statSync, lstatSync, readFileSync, writeFileSync, renameSync, readdirSync, realpathSync, mkdirSync, unlinkSync } from 'node:fs';
@@ -74,10 +75,6 @@ export const HUB_TOOLS_PATH = path.join(REPOSITORY_ROOT, 'src', 'mcp', 'hub-tool
 // 注意：owner key 只经 AGENT_AUTOLOOP_HOME/config.json 在 MCP 子进程内读取，绝不进入这里的参数。
 export const SESSION_KIND_LABELS = { normal: '普通会话', scheduling: '调度会话', design: '设计会话' };
 const SESSION_KINDS = Object.keys(SESSION_KIND_LABELS);
-const antigravityModelConfig = model => {
-  const match = /^(.*)-(xhigh|high|medium|low)$/.exec(String(model || ''));
-  return match ? { model: match[1], thoughtLevel: match[2] } : { model, thoughtLevel: null };
-};
 const isAntigravityLaunch = launch => launch?.use === 'acp' && (path.basename(launch.command?.[0] || '') === 'agy' || /^antigravity(?:-tier-(?:light|standard|heavy))?$/.test(launch.platform || ''));
 const ANTIGRAVITY_AUTH_ENV_KEYS = Object.freeze([
   'GEMINI_API_KEY',
@@ -543,7 +540,7 @@ function defaultReviewDispatch(hubConfig) {
   return { lookupPr, post: event => postReviewRequestEvent(hubConfig(), event), readRules };
 }
 
-export const PLAN_APPROVED_NOTIFY_TEXT = '【控制台】主人已在界面确认计划并放行落盘：现在可以写工作区，请按 AGENTS.md §10 立即落盘并登记 GitHub 事项；docs/dag-plans/<plan>.json 顶层必须带 "status": "confirmed"，多业务节点计划必须包含 integration-review（"integration_review": true, "files": []）。';
+export const PLAN_APPROVED_NOTIFY_TEXT = '【控制台】主人已在界面确认计划并放行落盘：现在可以写工作区，请按目标项目 AGENTS.md（本仓约定见 AGENTS.md §10）立即落盘。项目已接通 GitHub 且得到相应授权时按约定登记事项；仅本地 Git 项目保存本地 PRD、规格与计划；docs/dag-plans/<plan>.json 顶层必须带 "status": "confirmed"，多业务节点计划必须包含 integration-review（"integration_review": true, "files": []）。';
 
 export class SchedulingSessionManager {
   constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, userHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false, summarizeTitle = null, titleTimeoutMs = 8000, sessionPlugins = null, dagService = null, designConfirm = null, consoleDir = null, projectRoots = null, rulesFile = null, dagCreateWaitMs = undefined } = {}) {

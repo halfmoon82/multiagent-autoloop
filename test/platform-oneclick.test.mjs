@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { deflateRawSync } from 'node:zlib';
-import { latestPerFamily, classifyProbe, probeModel, probeAllPlatforms, PROBE_PROMPT } from '../src/model-probe.mjs';
+import { latestPerFamily, classifyProbe, probeModel, probeAllPlatforms, runAcp, PROBE_PROMPT } from '../src/model-probe.mjs';
 import { zipEntry, scoresFromCsv, matchScore, loadScores, ECI_ENTRY, ECI_CACHE_FILE } from '../src/eci-scores.mjs';
 import { recommendSettings, rateLimitStats } from '../src/platform-recommend.mjs';
 import { suggestionChanges } from '../public/admin-platform-models.mjs';
@@ -71,6 +71,59 @@ test('接入方式与派活一致：Codex 用 exec、Claude 用 -p（提示放�
   let cwd;
   await probeModel(platforms[1], 'haiku', { run: async (_c, _a, options) => { cwd = options.cwd; assert.ok(existsSync(cwd)); return { stdout: 'OK' }; } });
   assert.equal(existsSync(cwd), false);
+});
+
+test('ACP 真实探针拒绝非所选模型，并为 Antigravity 设置且读回模型与思考档', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'probe-acp-model-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fake = path.join(root, 'fake.mjs');
+  writeFileSync(fake, `import readline from 'node:readline';
+    const respond = (id, result) => console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    for await (const line of readline.createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      if (method === 'initialize') respond(id, {});
+      if (method === 'session/new') respond(id, { sessionId: 'fixture', models: { currentModelId: 'provider-default' }, configOptions: [
+        { id: 'actual-model', category: 'model', options: [{ value: 'gemini-fixture' }] },
+        { id: 'effort', category: 'thought_level', options: [{ value: 'high' }] },
+      ] });
+      if (method === 'session/set_config_option') {
+        if (!['gemini-fixture', 'high'].includes(params.value)) process.exit(2);
+        respond(id, { configOptions: [{ id: params.configId, currentValue: params.value }] });
+      }
+      if (method === 'session/prompt') {
+        console.log(JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{update:{content:{text:'OK'}}}}));
+        respond(id, { stopReason: 'end_turn' });
+      }
+    }
+  `);
+  const options = { cwd: root, timeoutMs: 5000, env: process.env };
+  const wrong = await runAcp([process.execPath, fake], 'requested-model', options);
+  assert.equal(classifyProbe(wrong).status, 'fail');
+  assert.equal(wrong.stdout, '', '不应向错误模型发送 prompt');
+  if (process.platform === 'win32') return;
+  const agy = path.join(root, 'agy');
+  writeFileSync(agy, `#!/bin/sh\nexec "${process.execPath}" "${fake}"\n`, { mode: 0o700 });
+  assert.equal(classifyProbe(await runAcp([agy, 'acp'], 'gemini-fixture-high', options)).status, 'ok');
+});
+
+test('Codex-only 首装从原生 cache 目录获得候选，不要求显式默认或私有 models.json', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'native-codex-catalog-'));
+  const previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  writeFileSync(path.join(root, 'models_cache.json'), JSON.stringify({ models: [{ slug: 'gpt-catalog-model' }] }));
+  const { defaultCatalog } = await import('../src/platform-models.mjs');
+  const calls = [];
+  const probes = await probeAllPlatforms([{ id: 'agent', use: 'codex', executablePath: '/fixture/codex', availability: 'available', models: defaultCatalog.codex() }], {
+    includeDefault: true, run: async (_command, args) => { calls.push(args); return { stdout: 'OK' }; },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(probes[0]?.model, 'gpt-catalog-model');
+  assert.equal(probes[0]?.status, 'ok');
 });
 
 test('评分：解 zip 读 eci 表；名字匹配忽略大小写/标点/思考档位，日期后缀可匹配，不把 K3.1 误配成 K3.1 Pro', () => {

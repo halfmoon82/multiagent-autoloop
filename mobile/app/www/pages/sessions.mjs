@@ -188,7 +188,7 @@ export function previewProjectPaths(name) {
  * success / invalid（名称非法）/ local-error（本地失败，未产生变更）/ remote-error（远端失败，本地保留可重试）/ network-error。
  * 不抛异常：界面按结局就地展示。
  */
-export async function requestProjectCreate(client, { name, remoteName, visibility, localOnly = false, retryRemote = false, retryWiring = false, agentsMd = false, directDeploy = false } = {}, { fetchImpl } = {}) {
+export async function requestProjectCreate(client, { name, remoteName, visibility, localOnly, retryRemote = false, retryWiring = false, agentsMd = false, directDeploy = false } = {}, { fetchImpl } = {}) {
   const clean = String(name ?? '').trim();
   const check = validateProjectName(clean);
   if (!check.ok) return { status: 'invalid', message: check.message };
@@ -209,7 +209,7 @@ export async function requestProjectCreate(client, { name, remoteName, visibilit
               name: clean,
               ...(remoteName !== undefined ? { remoteName } : {}),
               ...(visibility !== undefined ? { visibility } : {}),
-              ...(localOnly === true ? { localOnly: true } : {}),
+              ...(typeof localOnly === 'boolean' ? { localOnly } : {}),
               ...(retryRemote ? { retryRemote: true } : {}),
               ...(agentsMd === true && !retryRemote ? { agentsMd: true, directDeploy: directDeploy === true } : {}),
             },
@@ -2810,7 +2810,8 @@ export function mount(ctx) {
     pcRefresh();
     const outcome = await requestProjectCreate(ctx.client, {
       name,
-      ...(pc.localOnly ? { localOnly: true } : { remoteName, visibility }),
+      localOnly: pc.localOnly,
+      ...(pc.localOnly ? {} : { remoteName, visibility }),
       retryRemote,
       retryWiring,
       agentsMd: pcAgents.checked,
