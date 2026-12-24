@@ -155,6 +155,16 @@ for (const page of PAGES) {
     const cards = [...html.matchAll(/<div class="pkg-card">([\s\S]*?)<\/div>/g)].map(match => match[1]);
     assert.equal(cards.length, 3);
     const currentLinks = cards.map(card => card.split('<p class="sec-intro"')[0]);
+    for (const [index, block] of currentLinks.entries()) {
+      for (const link of block.matchAll(/<a\s+href="([^"]+)"[^>]*>([^<]+)<\/a>/g)) {
+        const hrefName = decodeURIComponent(new URL(link[1]).pathname.split('/').pop());
+        const labelName = link[2].match(/[\w.-]+\.(?:apk|dmg|tar\.gz|zip|md)\b/)?.[0];
+        if (labelName) {
+          assert.equal(labelName, hrefName, `下载卡 ${index} 链接文字文件名 ${labelName} 与地址文件名 ${hrefName} 不一致`);
+        }
+      }
+    }
+    assert.ok(currentLinks[0].includes(`nomoto-install-docs-${CURRENT_VERSION}.zip`), '安装文档 zip 文件名版本须与控制台当前版本一致');
     assert.ok(currentLinks[0].includes(`href="${DL}v${CURRENT_VERSION}/multiagent-autoloop-${CURRENT_VERSION}.tar.gz"`));
     assert.ok(currentLinks[1].includes(`href="${DL}app-v${APP_VERSION}/`));
     // Mac 以官网卡片标题的已发布版本为准，允许落后于开发包版本。
