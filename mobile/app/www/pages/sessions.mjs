@@ -157,7 +157,7 @@ export const PROJECT_CREATE_PATH = '/api/mobile/projects';
 // design:update-check-agents-init 与网页 public/index.html 的 AGENTS.md 选项文案逐字一致（test/mobile-app-project-create.test.mjs 守门）。
 export const AGENTS_OPTION_TEXT = Object.freeze({
   label: '按架构规范初始化 AGENTS.md',
-  hint: '初始提交里附带 AGENTS.md：项目目标与边界、技术栈与命令、目录边界、AI 工作协议、测试、日志、Git/worktree、发布回滚、安全禁区。使用固定模板，只替换项目名与部署选项。',
+  hint: '初始提交里附带 AGENTS.md：项目目标与边界、技术栈与命令、目录边界、AI 工作协议、测试、日志、Git/worktree、发布回滚、安全禁区。按项目名、Git 模式和部署选项生成。',
   deployLabel: '同意 agent 验证通过后直接部署',
   deployOff: '关闭：AGENTS.md 写明「部署前须主人批准」。',
   deployOn: '开启：AGENTS.md 写明「验证绿后可直接部署；部署后须跑冒烟并保留回滚路径」。',
@@ -188,7 +188,7 @@ export function previewProjectPaths(name) {
  * success / invalid（名称非法）/ local-error（本地失败，未产生变更）/ remote-error（远端失败，本地保留可重试）/ network-error。
  * 不抛异常：界面按结局就地展示。
  */
-export async function requestProjectCreate(client, { name, remoteName, visibility, retryRemote = false, retryWiring = false, agentsMd = false, directDeploy = false } = {}, { fetchImpl } = {}) {
+export async function requestProjectCreate(client, { name, remoteName, visibility, localOnly, retryRemote = false, retryWiring = false, agentsMd = false, directDeploy = false } = {}, { fetchImpl } = {}) {
   const clean = String(name ?? '').trim();
   const check = validateProjectName(clean);
   if (!check.ok) return { status: 'invalid', message: check.message };
@@ -209,6 +209,7 @@ export async function requestProjectCreate(client, { name, remoteName, visibilit
               name: clean,
               ...(remoteName !== undefined ? { remoteName } : {}),
               ...(visibility !== undefined ? { visibility } : {}),
+              ...(typeof localOnly === 'boolean' ? { localOnly } : {}),
               ...(retryRemote ? { retryRemote: true } : {}),
               ...(agentsMd === true && !retryRemote ? { agentsMd: true, directDeploy: directDeploy === true } : {}),
             },
@@ -924,11 +925,8 @@ export function mount(ctx) {
     pcDeployBox,
   ]);
   const pcSubmit = node('button', { type: 'button', className: 'primary project-create-submit', text: '创建项目', attrs: { disabled: '' } });
-  const pcSheet = node('div', { className: 'project-create-sheet', attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-label': '新建项目', hidden: '' } }, [
-    node('h2', { className: 'project-create-title', text: '新建项目' }),
-    node('p', { className: 'hint', text: '创建本地项目并关联 GitHub 仓库。' }),
-    node('label', { className: 'project-create-label', text: '项目名称', attrs: { for: 'project-create-name' } }),
-    pcName,
+  const pcDescription = node('p', { className: 'hint' });
+  const pcRemoteFields = node('div', {}, [
     node('label', { className: 'project-create-label', text: 'GitHub 仓库名称', attrs: { for: 'project-create-repo-name' } }),
     pcRepoName,
     node('p', { className: 'hint', text: '支持英文字母、数字、点、下划线和中划线，须以字母或数字开头且不能以 .git 结尾。' }),
@@ -938,6 +936,13 @@ export function mount(ctx) {
       node('label', { className: 'project-create-check' }, [pcPublic, node('span', { text: '公开' })]),
     ]),
     node('p', { className: 'hint', text: '公开仓库及其内容可被任何人查看。' }),
+  ]);
+  const pcSheet = node('div', { className: 'project-create-sheet', attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-label': '新建项目', hidden: '' } }, [
+    node('h2', { className: 'project-create-title', text: '新建项目' }),
+    pcDescription,
+    node('label', { className: 'project-create-label', text: '项目名称', attrs: { for: 'project-create-name' } }),
+    pcName,
+    pcRemoteFields,
     pcAgentsBox, pcPreview, pcBusy, pcOk, pcErr, pcRemoteLink,
     node('div', { className: 'project-create-actions' }, [pcCancel, pcSubmit]),
   ]);
@@ -2697,7 +2702,7 @@ export function mount(ctx) {
   }
 
   // ---- 新建项目（app-project-create） ----
-  const pc = { busy: false, retryName: null, retryMode: null, closeTimer: null, remoteEdited: false };
+  const pc = { busy: false, retryName: null, retryMode: null, closeTimer: null, remoteEdited: false, localOnly: false, modeLoading: false };
   const pcShow = (el, text) => { el.textContent = text || ''; el.hidden = !text; };
   const pcClearMessages = () => {
     pcShow(pcOk, ''); pcShow(pcErr, ''); pcShow(pcBusy, '');
@@ -2706,7 +2711,7 @@ export function mount(ctx) {
   const pcRefresh = () => {
     const name = pcName.value.trim();
     const remoteName = pcRepoName.value.trim();
-    const remoteOk = validRemoteRepoName(remoteName);
+    const remoteOk = pc.localOnly || validRemoteRepoName(remoteName);
     const check = validateProjectName(name);
     const preview = previewProjectPaths(name);
     pcName.classList.toggle('invalid', name.length > 0 && !check.ok);
@@ -2715,11 +2720,14 @@ export function mount(ctx) {
     pcRepoName.setAttribute('aria-invalid', String(remoteName.length > 0 && !remoteOk));
     pcLocal.textContent = preview ? preview.localText : '';
     pcRemote.textContent = preview ? `远端：github.com/${PROJECT_REMOTE_OWNER}/${remoteName || '请填写名称'}（${pcPublic.checked ? '公开' : '私有'}，origin + 首推）` : '';
-    pcLocal.hidden = pcRemote.hidden = !preview;
+    pcLocal.hidden = !preview;
+    pcRemote.hidden = pc.localOnly || !preview;
+    pcRemoteFields.hidden = pc.localOnly;
+    pcDescription.textContent = pc.localOnly ? '创建本地 Git 仓库和初始提交。' : '创建本地项目并关联 GitHub 仓库。';
     pcHint.textContent = preview ? '' : check.message;
     pcHint.hidden = Boolean(preview);
     pcHint.classList.toggle('project-create-invalid', name.length > 0 && !check.ok);
-    pcSubmit.disabled = pc.busy || !check.ok || !remoteOk;
+    pcSubmit.disabled = pc.busy || pc.modeLoading || !check.ok || !remoteOk;
     pcCancel.disabled = pc.busy;
     pcName.disabled = pc.busy;
     pcRepoName.disabled = pcPrivate.disabled = pcPublic.disabled = pc.busy || pc.retryMode === 'remote';
@@ -2739,6 +2747,14 @@ export function mount(ctx) {
     pcMask.hidden = false; pcSheet.hidden = false;
     host.classList.add('project-create-open');
     pcRefresh();
+    pc.modeLoading = true;
+    pcRefresh();
+    void ctx.client.api('projects').then(result => {
+      pc.localOnly = result?.localOnly === true;
+    }).catch(() => {}).finally(() => {
+      pc.modeLoading = false;
+      pcRefresh();
+    });
     setTimeout(() => pcName.focus(), 0);
   };
   const closeProjectCreate = () => {
@@ -2782,7 +2798,7 @@ export function mount(ctx) {
     const name = pcName.value.trim();
     const remoteName = pcRepoName.value.trim();
     const visibility = pcPublic.checked ? 'public' : 'private';
-    if (!validateProjectName(name).ok || !validRemoteRepoName(remoteName)) { pcRefresh(); return; }
+    if (pc.modeLoading || !validateProjectName(name).ok || (!pc.localOnly && !validRemoteRepoName(remoteName))) { pcRefresh(); return; }
     const isRetry = pc.retryName === name;
     const retryWiring = isRetry && pc.retryMode === 'wiring';
     const retryRemote = isRetry && pc.retryMode !== 'wiring';
@@ -2790,12 +2806,12 @@ export function mount(ctx) {
     pcClearMessages();
     pcShow(pcBusy, retryWiring
       ? '正在补齐后台规则接线（零远端 Git 操作）…'
-      : (retryRemote ? '正在重试关联远端（创建远端 → 推送）…' : '正在创建（本地 → 远端 → 推送）…'));
+      : (retryRemote ? '正在重试关联远端…' : pc.localOnly ? '正在初始化本地 Git 仓库…' : '正在创建（本地 → 远端 → 推送）…'));
     pcRefresh();
     const outcome = await requestProjectCreate(ctx.client, {
       name,
-      remoteName,
-      visibility,
+      localOnly: pc.localOnly,
+      ...(pc.localOnly ? {} : { remoteName, visibility }),
       retryRemote,
       retryWiring,
       agentsMd: pcAgents.checked,
@@ -2810,7 +2826,9 @@ export function mount(ctx) {
       ctx.hooks?.haptic?.success?.();
       pcShow(pcOk, retryWiring
         ? `✓ 规则接线已补齐：${outcome.project.name} 已保留在项目列表并选中。`
-        : `✓ 创建成功：本地 + GitHub ${visibility === 'public' ? '公开' : '私有'}远端就绪，${outcome.project.name} 已加入项目列表并选中。`);
+        : outcome.remoteUrl
+          ? `✓ 创建成功：本地 + GitHub ${visibility === 'public' ? '公开' : '私有'}远端就绪，${outcome.project.name} 已加入项目列表并选中。`
+          : `✓ 本地 Git 仓库已创建并选中：${outcome.project.name}。`);
       if (outcome.remoteUrl && /^https:\/\/github\.com\//.test(outcome.remoteUrl)) {
         pcRemoteLink.href = outcome.remoteUrl;
         pcRemoteLink.textContent = outcome.remoteUrl.replace(/^https:\/\//, '');

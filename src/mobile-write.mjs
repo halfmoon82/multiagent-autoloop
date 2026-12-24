@@ -32,7 +32,7 @@ import { SchedulingSessionError } from './scheduling-session.mjs';
 import { SessionPluginError } from './session-plugins.mjs';
 import { DagServiceError, createDagBounded } from './dag-service.mjs';
 import { delegateOpenCard, resolveDelegateProject, resolveProjectFromRunCwd, CardDelegateError } from './card-delegate.mjs';
-import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
+import { createProject, retryProjectRemote, projectCreationModeMatches, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 import { redactDiagText } from './dag-run.mjs';
 import { checkForUpdate } from './update-check.mjs';
 import { saveMaxSessions, sessionLimitPayload, parseMaxSessionsValue, readSessionCloseoutSetting, saveSessionCloseoutSetting } from './config.mjs';
@@ -916,10 +916,13 @@ async function projectCreateRoute(res, ctx, body, req) {
     }
   }
   const retry = body.retryRemote === true;
+  const localOnly = config.projectLocalOnly === true;
+  if (retry && localOnly) throw new ProjectCreateError('validation', 'local-only', '当前仅使用本地 Git。请先在网页管理后台开启远端创建。', { status: 409 });
+  if (!projectCreationModeMatches(body, localOnly)) throw new ProjectCreateError('validation', 'mode-changed', '项目创建设置已变更，请重新打开表单后确认远端选项。', { status: 409 });
   const agentsMd = body.agentsMd === true;
   let createRules = [];
   try { createRules = readRuleOptions(config).rules || []; } catch { createRules = []; }
-  const options = { name: body.name, remoteName: body.remoteName, visibility: body.visibility, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd, directDeploy: agentsMd && body.directDeploy === true, existingProjects: knownProjects(config, createRules).map(item => item.path), ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
+  const options = { name: body.name, remoteName: body.remoteName, visibility: body.visibility, localOnly, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd, directDeploy: agentsMd && body.directDeploy === true, existingProjects: knownProjects(config, createRules).map(item => item.path), ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
   const fields = { projectName: String(body.name ?? '').slice(0, 100), retryRemote: retry, agentsMd, directDeploy: options.directDeploy, sourceDeviceId: ctx.device.id };
   const action = retry ? 'project.remote.retry' : 'project.create'; // 审计动作只允许小写字母与点
   let created;

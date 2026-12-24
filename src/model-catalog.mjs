@@ -59,3 +59,8 @@ export async function discoverModelCatalog(agent, { probe = probeAcpMetadata, pr
   if (cache.size > 64) cache.delete(cache.keys().next().value);
   return entry.pending;
 }
+
+export function antigravityModelConfig(model) {
+  const match = /^(.*)-(xhigh|high|medium|low)$/.exec(String(model || ''));
+  return match ? { model: match[1], thoughtLevel: match[2] } : { model, thoughtLevel: null }
+}

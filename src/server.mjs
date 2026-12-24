@@ -21,7 +21,7 @@ import {
 } from './scheduling-session.mjs';
 import { createDesignConfirmService, DesignConfirmError, isSpokenConfirm } from './design-confirm.mjs';
 import { ConsoleWorkerRequests } from './console-acp-worker.mjs';
-import { DEFAULT_MAX_SESSIONS, MIN_SESSIONS, MAX_SESSIONS_UPPER_BOUND, maxSessionsIssue, saveMaxSessions, ConfigWriteError, sessionLimitPayload, parseMaxSessionsValue, readSessionCloseoutSetting, saveSessionCloseoutSetting } from './config.mjs';
+import { DEFAULT_MAX_SESSIONS, MIN_SESSIONS, MAX_SESSIONS_UPPER_BOUND, maxSessionsIssue, saveMaxSessions, saveProjectLocalOnly, ConfigWriteError, sessionLimitPayload, parseMaxSessionsValue, readSessionCloseoutSetting, saveSessionCloseoutSetting } from './config.mjs';
 import { HubSchedulingSessionAdapter, readLocalRunsByLanes } from './hub-scheduling-session.mjs';
 import {
   ApprovedProjectsError,
@@ -36,7 +36,7 @@ import {
   scanProjectCandidatesSingleFlight,
   unregisterApprovedProject,
 } from './projects.mjs';
-import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
+import { createProject, retryProjectRemote, projectCreationModeMatches, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 import { readDetours, publicDetour } from './detour.mjs';
 import { buildEffectiveRouting } from './effective-routing.mjs';
 import { probeAllPlatforms } from './model-probe.mjs';
@@ -346,30 +346,37 @@ const oneClickRuns = new WeakMap();
 // 探测任务登记：整轮可能超过 2 分钟，远程入口（Cloudflare）对单条连接有总时长限制，挂起等整轮会被边缘掐断，
 // 所以 POST 只开工立即回 202，结果由 GET 轮询；最近一轮完成的完整结果保留到下一次开工。
 const oneClickJobs = new WeakMap();
-function startOneClickProbeJob(config) {
+function startOneClickProbeJob(config, platformIds = null) {
+  const scope = platformIds ? JSON.stringify([...platformIds].sort()) : null;
   let job = oneClickJobs.get(config);
   if (!job) { job = { run: null, result: null }; oneClickJobs.set(config, job); }
+  if (job.run && job.scope !== scope) throw new RequestError(409, '另一组平台正在探测，请等待本轮结束');
   if (!job.run) {
     job.error = null;
-    job.run = runOneClickProbe(config)
+    job.scope = scope;
+    job.run = runOneClickProbe(config, platformIds)
       .then(result => { job.result = result; })
       .catch(error => { job.error = String(error?.message || error); job.result = null; })
       .finally(() => { job.run = null; });
   }
   return job;
 }
-function runOneClickProbe(config) {
-  if (oneClickRuns.has(config)) return oneClickRuns.get(config);
+function runOneClickProbe(config, platformIds = null) {
+  if (!platformIds && oneClickRuns.has(config)) return oneClickRuns.get(config);
   const run = (async () => {
     let policy = null; try { policy = loadPolicy(config); } catch { policy = null; }
-    const data = await readPlatformModelsAsync(config, { ...(config.platformCatalog ? { catalog: config.platformCatalog } : {}), policy });
-    const [probes, scores] = await Promise.all([probeAllPlatforms(data.platforms, config.modelProbeOptions || {}), loadScores(config, config.scoreOptions || {})]);
+    const data = await readPlatformModelsAsync(config, { ...(config.platformCatalog ? { catalog: config.platformCatalog } : {}), policy, includeNativeArgs: Boolean(platformIds) });
+    const platforms = platformIds ? data.platforms.filter(platform => platformIds.includes(platform.id)) : data.platforms;
+    if (platformIds && platformIds.some(id => !platforms.some(platform => platform.id === id))) {
+      throw new RequestError(400, '部分选中的平台尚未登记，请先完成接入');
+    }
+    const [probes, scores] = await Promise.all([probeAllPlatforms(platforms, { ...config.modelProbeOptions, includeDefault: Boolean(platformIds), verifyBinding: Boolean(platformIds) }), loadScores(config, config.scoreOptions || {})]);
     let detours = []; try { detours = readDetours(config); } catch { detours = []; }
     const current = { platforms: Object.fromEntries(data.platforms.map(platform => [platform.id, platform.tiers || { light: '', standard: '', heavy: '' }])), roles: data.roles, sessions: data.sessions };
-    const suggestion = recommendSettings({ platforms: data.platforms, probes, scores: scores.scores, current, stats: rateLimitStats(detours) });
-    return { probedAt: new Date().toISOString(), probes, scores: { source: scores.source, fetchedAt: scores.fetchedAt, ...(scores.error ? { error: scores.error } : {}), attribution: ECI_ATTRIBUTION }, suggestion };
-  })().finally(() => oneClickRuns.delete(config));
-  oneClickRuns.set(config, run);
+    const suggestion = recommendSettings({ platforms, probes, scores: scores.scores, current, stats: rateLimitStats(detours), firstInstall: Boolean(platformIds) });
+    return { probedAt: new Date().toISOString(), platformIds, probes, scores: { source: scores.source, fetchedAt: scores.fetchedAt, ...(scores.error ? { error: scores.error } : {}), attribution: ECI_ATTRIBUTION }, suggestion };
+  })().finally(() => { if (!platformIds) oneClickRuns.delete(config); });
+  if (!platformIds) oneClickRuns.set(config, run);
   return run;
 }
 
@@ -1900,6 +1907,9 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/source-audits') {
     return sendCachedJson(req, res, listSourceAuditsPayload(config), securityHeaders());
   }
+  if (req.method === 'GET' && url.pathname === '/api/admin/project-creation') {
+    return jsonResponse(res, 200, { localOnly: config.projectLocalOnly === true });
+  }
   if (req.method === 'GET' && url.pathname === '/api/session-limit') return jsonResponse(res, 200, sessionLimitPayload(config));
   if (req.method === 'GET' && url.pathname === '/api/session-closeout-setting') return jsonResponse(res, 200, { enabled: readSessionCloseoutSetting(config.root) });
   // 会话标准插件（MCP / MCP Apps）：读取清单、只读扫描本机三宿主配置、一次性票据兑换隔离沙箱面板 HTML。
@@ -1993,6 +2003,7 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, {
       projects,
       projectsRoot: config.projectsRoot || DEFAULT_PROJECTS_ROOT,
+      localOnly: config.projectLocalOnly === true,
       excludedProjects,
     });
   }
@@ -2620,14 +2631,21 @@ async function handleApi(config, req, res, url) {
   }
   const continueMatch = req.method === 'POST' ? url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/continue$/) : null;
   if (continueMatch) return jsonResponse(res, 201, await continueArchivedSession(config, decodeURIComponent(continueMatch[1]), body.platform));
+  if (req.method === 'PUT' && url.pathname === '/api/admin/project-creation') {
+    config.projectLocalOnly = await saveProjectLocalOnly(config, body.localOnly);
+    return jsonResponse(res, 200, { localOnly: config.projectLocalOnly });
+  }
   if (req.method === 'POST' && url.pathname === '/api/projects') {
     if (body?.retryWiring === true) {
       return jsonResponse(res, 200, await retryRegisteredProjectWiring(config, body));
     }
+    const localOnly = config.projectLocalOnly === true;
+    if (localOnly && body.retryRemote === true) throw new RequestError(409, '当前仅使用本地 Git。请先在管理后台开启远端创建。');
+    if (!projectCreationModeMatches(body, localOnly)) throw new RequestError(409, '项目创建设置已变更，请刷新后确认远端选项。');
     // 根目录只信服务端配置，不接受请求指定；创建成功后写入显式项目登记表（含远端失败或规则接线失败但本地已保留的项目）。
     let createRules = [];
     try { createRules = readRuleOptions(config).rules || []; } catch { createRules = []; }
-    const options = { name: body.name, remoteName: body.remoteName, visibility: body.visibility, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd: body.agentsMd === true, directDeploy: body.directDeploy === true, existingProjects: knownProjects(config, createRules).map(item => item.path), ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
+    const options = { name: body.name, remoteName: body.remoteName, visibility: body.visibility, localOnly, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd: body.agentsMd === true, directDeploy: body.directDeploy === true, existingProjects: knownProjects(config, createRules).map(item => item.path), ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
     try {
       const created = body.retryRemote === true ? await retryProjectRemote(options) : await createProject(options);
       if (config.root) {
@@ -2783,7 +2801,12 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'POST' && url.pathname === '/api/rules') return jsonResponse(res, 201, await saveRule(config, body, null));
   if (req.method === 'POST' && url.pathname === '/api/admin/platform-models/probe') {
-    startOneClickProbeJob(config);
+    const ids = body.platformIds;
+    if (ids !== undefined && (!Array.isArray(ids) || !ids.length || ids.length > 30
+      || ids.some(id => typeof id !== 'string' || !id.trim() || id.length > 120))) {
+      throw new RequestError(400, '请提供已登记的平台 ID 列表');
+    }
+    startOneClickProbeJob(config, ids === undefined ? null : [...new Set(ids)]);
     return jsonResponse(res, 202, { status: 'running' });
   }
   if (req.method === 'GET' && url.pathname === '/api/admin/platform-models/probe') {

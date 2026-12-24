@@ -184,7 +184,7 @@ function fakeGh(base, state) {
     return `https://github.com/tester/${name}\n`;
   };
 }
-async function realConsole(t, { bindDevice = true } = {}) {
+async function realConsole(t, { bindDevice = true, projectLocalOnly = false } = {}) {
   const hub = await fakeHub((req, res) => json(res, {}));
   const data = tmp('apc-data-'); const projectsRoot = tmp('apc-proj-'); const remotes = tmp('apc-remote-');
   writeFileSync(path.join(data, 'rules.json'), JSON.stringify({ rules: [], agents: {}, sources: {} }));
@@ -193,7 +193,7 @@ async function realConsole(t, { bindDevice = true } = {}) {
   const gh = { calls: [], fail: null };
   const server = createConsoleServer({
     hubUrl: hub.url, ownerKey: 'k', host: '127.0.0.1', root: data, rulesFile: path.join(data, 'rules.json'),
-    projectRoots: [projectsRoot], projectsRoot, projectCreateGh: fakeGh(remotes, gh), deviceAuth,
+    projectRoots: [projectsRoot], projectsRoot, projectLocalOnly, projectCreateGh: fakeGh(remotes, gh), deviceAuth,
   }, false);
   const origin = await listen(server);
   t.after(async () => { await close(server); await close(hub.server); });
@@ -210,6 +210,18 @@ test('真实服务端：设备令牌新建项目成功，本地仓库落盘、�
   assert.equal(ctx.gh.calls.filter(args => args[1] === 'create').length, 1);
   assert.equal(ctx.gh.calls.filter(args => args[1] === 'view').length, 1);
   assert.ok(discoverGitProjects({ roots: [ctx.projectsRoot] }).some(item => item.name === 'app-made-tool'), '发现缓存已失效，新项目可选');
+});
+
+test('真实服务端：仅本地模式明确拒绝旧 App 已选的远端，支持新版显式本地创建', async t => {
+  const ctx = await realConsole(t, { projectLocalOnly: true });
+  const legacy = await requestProjectCreate(ctx.app, { name: 'legacy-remote', remoteName: 'legacy-remote', visibility: 'private' });
+  assert.equal(legacy.status, 'invalid');
+  assert.match(legacy.message, /项目创建设置已变更/);
+  assert.equal(existsSync(path.join(ctx.projectsRoot, 'legacy-remote')), false);
+  const local = await requestProjectCreate(ctx.app, { name: 'app-local', localOnly: true });
+  assert.equal(local.status, 'success');
+  assert.equal(local.remoteUrl, null);
+  assert.equal(ctx.gh.calls.length, 0);
 });
 
 test('真实服务端：远端失败保留本地并分类为 remote，retryRemote 重试关联成功且不重复建本地', async t => {

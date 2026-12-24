@@ -3,13 +3,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runDoctor, formatReport, UPSTREAM_URL } from '../src/doctor.mjs';
 import { buildRelease } from '../scripts/release.mjs';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { listen, close } from './helpers.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -26,10 +28,11 @@ test.after(() => { for (const dir of cleanups) rmSync(dir, { recursive: true, fo
 test('playbook：先选择七类受支持 CLI，并保存项目 roots 与精确模型核验状态', () => {
   for (const name of ['Codex CLI', 'Claude Code', 'WorkBuddy/CodeBuddy', 'Antigravity CLI', 'Gemini CLI', 'OpenCode', 'Qwen Code']) assert.ok(PLAYBOOK.includes(name), name);
   assert.match(PLAYBOOK, /selectedPlatforms/);
+  assert.match(PLAYBOOK, /scripts\/bootstrap-platform-models\.mjs/);
   assert.match(PLAYBOOK, /projectRoots/);
   assert.match(PLAYBOOK, /精确模型 ID/);
   assert.match(PLAYBOOK, /不调用模型|不运行模型请求/);
-  assert.match(PLAYBOOK, /完成 1\.6「保存平台选择」后运行 `CHECK selected-platform-antigravity`/);
+  assert.match(PLAYBOOK, /`CHECK selected-platform-antigravity` 通过后仍要发送最小验证请求/);
   assert.match(PLAYBOOK, /antigravity: \['--print'\]/);
   assert.match(PLAYBOOK, /const ids = \['codex', 'claude', 'codebuddy', 'antigravity'/);
   const antigravity = PLAYBOOK.match(/- \*\*Antigravity 安装与接入\*\*([\s\S]*?)- \*\*登录\*\*/)?.[1];
@@ -82,6 +85,34 @@ function listTree(dir, base = dir) {
     return entry.isDirectory() ? listTree(abs, base) : [`${path.relative(base, abs)}\n${readFileSync(abs, 'utf8')}`];
   }).sort();
 }
+
+test('常驻控制台：空 PATH 下上游 env node 仍能通过实际保存校验', { skip: process.platform === 'win32' }, async t => {
+  const { home } = freshMachine();
+  const cli = path.join(home, 'app/bin/agent-autoloop.ts');
+  writeFileSync(cli, '#!/usr/bin/env node\nprocess.exit(process.argv[2] === "check" ? 0 : 1);\n');
+  chmodSync(cli, 0o755);
+  const configFile = path.join(home, 'config.json');
+  writeFileSync(configFile, JSON.stringify({ url: 'http://127.0.0.1:1', owner: 'fake' }));
+  writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: { test: { use: 'command' } }, rules: [] }));
+  const child = spawn(process.execPath, [path.join(REPO, 'scripts/start.mjs')], {
+    env: { HOME: home, PATH: '', AGENT_AUTOLOOP_HOME: home, AUTOLOOP_CONSOLE_PORT: '0', AUTOLOOP_DAG: '0', AUTOLOOP_NOTIFY: '0', AUTOLOOP_CLOSEOUT: '0', AUTOLOOP_CARD_CLOSEOUT: '0' },
+  });
+  const stopped = once(child, 'exit');
+  t.after(async () => { child.kill(); await stopped; });
+  const lines = createInterface({ input: child.stdout, signal: AbortSignal.timeout(15000) });
+  let url;
+  for await (const line of lines) {
+    const hit = line.match(/http:\/\/127\.0\.0\.1:\d+/);
+    if (hit) { url = hit[0]; break; }
+  }
+  assert.ok(url, '控制台应在空 PATH 的服务环境启动');
+  const response = await fetch(`${url}/api/rules`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-console-request': '1' },
+    body: JSON.stringify({ name: 'preflight', cwd: home, to: 'test', prompt: 'ready', trigger: 'cron', cron: '0 8 * * *' }),
+  });
+  assert.equal(response.status, 201, await response.text());
+});
 
 test('doctor local：干净机器缺少调度规则时明确失败，结果可重复', async () => {
   const { home } = freshMachine(); const c = await fakeConsole();

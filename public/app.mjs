@@ -18,7 +18,7 @@ import { createHarmonyDag, sourceAuditStartedToast } from './harmony-dag.mjs';
 import { createHarmonySession } from './harmony-session.mjs';
 import { initMissionDrawer } from './mission-drawer.mjs';
 const isMacDevice = location.protocol === 'nomoto:' && location.hostname === 'console';
-const state = { snapshot: null, rules: [], sessions: [], projects: [], excludedProjects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {}, sourceAudits: { active: [], pendingCards: [], history: [] }, harmonyOuterPane: 'list', harmonyOuterPview: 'plugin', harmonySubpaneMode: 'none', harmonySelectedDagRun: '', harmonyDagArchiveOpen: false, harmonySessionMetaOpen: {} };
+const state = { snapshot: null, rules: [], sessions: [], projects: [], excludedProjects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', projectLocalOnly: null, createdProjects: [], pendingMessages: {}, attachments: {}, sourceAudits: { active: [], pendingCards: [], history: [] }, harmonyOuterPane: 'list', harmonyOuterPview: 'plugin', harmonySubpaneMode: 'none', harmonySelectedDagRun: '', harmonyDagArchiveOpen: false, harmonySessionMetaOpen: {} };
 const dismissedQuotaKeys = new Set();
 initHarmonyShellFlag();
 // shortcut: 浏览器内存最多缓存最近 32 条已打开归档转录, 超出按 FIFO 淘汰重取
@@ -423,6 +423,7 @@ export function refresh(options = {}) {
         state.projects = labelProjects(projectData.projects || []);
         state.excludedProjects = Array.isArray(projectData.excludedProjects) ? projectData.excludedProjects : [];
         state.projectsRoot = projectData.projectsRoot || state.projectsRoot;
+        if (!projectCreationLoading && !projectCreateBusy && state.projectLocalOnly !== (projectData.localOnly === true)) applyProjectCreationMode(projectData.localOnly === true);
         if (state.projectsRoot !== prevRoot && projectCreateDialog.open) createPathPreview();
       }
       if (snapshot && (!staleState || !state.snapshot)) state.snapshot = snapshot;
@@ -929,6 +930,7 @@ function showView(name) {
   const prevView = state.view;
   state.view = name;
   if (name === 'admin' && !admin.loaded()) admin.load();
+  if (name === 'admin') void loadProjectCreationMode();
   if (name === 'sessions') { sessionPlugins.load(); if (!state.sessionPlatforms.length) loadSessionPlatforms(); }
   document.querySelectorAll('.view').forEach(view => { view.hidden = view.id !== `view-${name}`; });
   if (name === 'devices' && devices) devices.onShow();
@@ -1981,14 +1983,54 @@ const validRemoteName = value => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value) && v
 let projectCreateRemoteEdited = false;
 let projectCreateBusy = false;
 let projectCreateRetryMode = null;
+const projectLocalOnlySwitch = $('project-local-only');
+let projectCreationLoading = false;
+function applyProjectCreationMode(localOnly) {
+  state.projectLocalOnly = localOnly;
+  projectLocalOnlySwitch.setAttribute('aria-checked', String(localOnly));
+  projectLocalOnlySwitch.classList.toggle('on', localOnly);
+  if (projectCreateDialog.open) createPathPreview();
+}
+async function loadProjectCreationMode() {
+  if (projectCreationLoading) return;
+  projectCreationLoading = true;
+  projectLocalOnlySwitch.disabled = true;
+  const status = $('project-creation-status');
+  status.textContent = '';
+  status.classList.remove('show');
+  try {
+    const result = await api('/api/admin/project-creation');
+    applyProjectCreationMode(result.localOnly);
+    projectLocalOnlySwitch.disabled = false;
+  } catch (error) { status.textContent = error.message; status.classList.add('show'); }
+  finally { projectCreationLoading = false; }
+}
+projectLocalOnlySwitch.addEventListener('click', async () => {
+  projectCreationLoading = true;
+  projectLocalOnlySwitch.disabled = true;
+  const status = $('project-creation-status');
+  status.textContent = '';
+  status.classList.remove('show');
+  try {
+    const result = await api('/api/admin/project-creation', { method: 'PUT', body: JSON.stringify({ localOnly: !state.projectLocalOnly }) });
+    applyProjectCreationMode(result.localOnly);
+    status.textContent = '已保存';
+  } catch (error) { status.textContent = error.message; }
+  finally { status.classList.add('show'); projectCreationLoading = false; projectLocalOnlySwitch.disabled = false; }
+});
 function createPathPreview() { // pathPreview：名称变化时实时刷新「将创建」的本地路径与远端地址
   const name = projectCreateName.value.trim();
   const remoteName = projectCreateRepoName.value.trim();
   const visibility = projectCreateVisibility.find(input => input.checked)?.value || 'private';
+  const localOnly = state.projectLocalOnly === true;
+  $('project-create-description').textContent = localOnly
+    ? '创建本地 Git 仓库和初始提交。'
+    : '创建本地项目并关联 GitHub 仓库。';
+  $('project-create-remote-fields').hidden = localOnly;
   projectCreateName.classList.toggle('invalid', name.length > 0 && !projectNameValid(name));
   projectCreateRepoName.classList.toggle('invalid', remoteName.length > 0 && !validRemoteName(remoteName));
-  projectCreateSubmit.disabled = projectCreateBusy || !projectNameValid(name) || !validRemoteName(remoteName);
-  $('project-create-preview').replaceChildren(renderProjectCreatePreview(name, state.projectsRoot, remoteName, visibility));
+  projectCreateSubmit.disabled = projectCreateBusy || !projectNameValid(name) || (!localOnly && !validRemoteName(remoteName));
+  $('project-create-preview').replaceChildren(renderProjectCreatePreview(name, state.projectsRoot, remoteName, visibility, localOnly));
 }
 const agentsCheck = $('project-create-agents');
 const deployCheck = $('project-create-deploy');
@@ -2016,19 +2058,20 @@ async function submitProjectCreate(retryMode) {
   const name = projectCreateName.value.trim();
   const remoteName = projectCreateRepoName.value.trim();
   const visibility = projectCreateVisibility.find(input => input.checked)?.value || 'private';
-  if (projectCreateBusy || !projectNameValid(name) || !validRemoteName(remoteName)) return;
+  const localOnly = state.projectLocalOnly === true;
+  if (projectCreateBusy || !projectNameValid(name) || (!localOnly && !validRemoteName(remoteName))) return;
   const isWiringRetry = retryMode === 'wiring';
   const isRemoteRetry = retryMode === 'remote' || retryMode === true;
   $('project-create-busy').textContent = isWiringRetry
     ? '正在补齐后台规则接线（零远端 Git 操作）…'
-    : (isRemoteRetry ? '正在重试关联远端（创建远端 → 推送）…' : '正在创建（本地 → 远端 → 推送）…');
+    : (isRemoteRetry ? '正在重试关联远端…' : localOnly ? '正在初始化本地 Git 仓库…' : '正在创建（本地 → 远端 → 推送）…');
   resetProjectCreateFeedback(); setProjectCreateBusy(true);
   try {
     const payload = isWiringRetry
       ? { name, retryWiring: true }
       : (isRemoteRetry
         ? { name, remoteName, visibility, retryRemote: true }
-        : { name, remoteName, visibility, agentsMd: agentsCheck.checked, directDeploy: agentsCheck.checked && deployCheck.checked });
+        : { name, localOnly, ...(localOnly ? {} : { remoteName, visibility }), agentsMd: agentsCheck.checked, directDeploy: agentsCheck.checked && deployCheck.checked });
     const result = await api('/api/projects', { method: 'POST', body: JSON.stringify(payload) });
     projectCreateRetryMode = null;
     const created = result.project;
@@ -2038,7 +2081,9 @@ async function submitProjectCreate(retryMode) {
     const ok = $('project-create-ok');
     ok.textContent = isWiringRetry
       ? `✓ 规则接线已补齐：${created.name} 已保留在项目列表中并自动选中，可直接新建调度会话。`
-      : `✓ 创建成功：本地仓库 + GitHub ${visibility === 'public' ? '公开' : '私有'}远端已就绪，${created.name} 已加入项目列表并自动选中，可直接新建调度会话。`;
+      : result.remote
+        ? `✓ 创建成功：本地仓库 + GitHub ${visibility === 'public' ? '公开' : '私有'}远端已就绪，${created.name} 已加入项目列表并自动选中，可直接新建调度会话。`
+        : `✓ 本地 Git 仓库已创建。已选中 ${created.name}，可以新建会话。`;
     if (result.remote?.url) { ok.append(document.createTextNode(' 远端：')); const link = el('a', '', result.remote.url); link.href = result.remote.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; ok.append(link); }
     ok.hidden = false;
     render(); refresh();

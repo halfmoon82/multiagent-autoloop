@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { loadConsoleConfig } from '../src/config.mjs';
 import { createConsoleServer } from '../src/server.mjs';
 import { createConsoleNotifier } from '../src/notifier.mjs';
@@ -7,6 +8,12 @@ import { startDagControllers } from '../src/dag-runtime.mjs';
 import { createDagStallSweeper } from '../src/dag-stall.mjs';
 import { createCardCloseoutSweeper } from '../src/card-closeout.mjs';
 import { assertNoRuntimeMaintenance } from '../src/runtime-maintenance.mjs';
+// launchd/systemd can start this file with an absolute Node and a PATH that cannot run Node-based CLI wrappers.
+if (process.platform !== 'win32') {
+  const inherited = (process.env.PATH || '').split(path.delimiter).filter(dir => path.isAbsolute(dir));
+  const common = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'];
+  process.env.PATH = [...new Set([path.dirname(process.execPath), ...inherited, ...common])].join(path.delimiter);
+}
 const config = loadConsoleConfig();
 assertNoRuntimeMaintenance(config.root);
 const server = createConsoleServer(config);

@@ -62,10 +62,16 @@ const home = () => process.env.HOME || os.homedir();
 const readJson = file => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
 export const defaultCatalog = {
   codex: () => {
-    const data = readJson(path.join(home(), '.codex', 'models.json'));
-    const list = Array.isArray(data) ? data : data?.models || (data && typeof data === 'object' ? Object.values(data) : []);
-    const names = list.map(item => (typeof item === 'string' ? item : item?.slug || item?.id || item?.model)).filter(Boolean);
-    return names.length ? names : null;
+    const dir = process.env.CODEX_HOME || path.join(home(), '.codex');
+    for (const filename of ['models.json', 'models_cache.json']) {
+      const data = readJson(path.join(dir, filename));
+      const list = Array.isArray(data) ? data : Array.isArray(data?.models) ? data.models
+        : data && typeof data === 'object' ? Object.values(data) : [];
+      const names = list.map(item => typeof item === 'string' ? item : item?.slug || item?.id || item?.model)
+        .filter(name => typeof name === 'string' && name.trim());
+      if (names.length) return [...new Set(names)];
+    }
+    return null;
   },
   claude: cachedModelCatalog,
   acp: cachedModelCatalog,
@@ -262,7 +268,7 @@ function rolesByPlatform(raw, platforms, roles) {
   return Object.fromEntries(ROLES.map(role => [role, { primary: toPlatform(roles[role].primary), fallback: toPlatform(roles[role].fallback) }]));
 }
 
-export function readPlatformModels(config, { catalog = defaultCatalog, policy, probe = defaultProbe, fullAccessCapability = fullAccessCapabilityFor, includeAntigravity = true, env = process.env, now = () => new Date() } = {}) {
+export function readPlatformModels(config, { catalog = defaultCatalog, policy, probe = defaultProbe, fullAccessCapability = fullAccessCapabilityFor, includeAntigravity = true, env = process.env, now = () => new Date(), includeNativeArgs = false } = {}) {
   const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
   const saved = loadSettings(config);
   const policyRoles = currentRoles(config, policy);
@@ -296,6 +302,8 @@ export function readPlatformModels(config, { catalog = defaultCatalog, policy, p
     fullAccessByPlatform: saved?.fullAccessByPlatform || {},
     platforms: platforms.map(platform => ({
       ...platform,
+      ...(includeNativeArgs && ['codex', 'claude'].includes(platform.use)
+        ? { nativeArgs: withoutModelArguments(raw.agents[platform.id]?.command || [], platform.use).slice(1) } : {}),
       billingMode: ['subscription', 'pay-as-you-go'].includes(saved?.billingByPlatform?.[platform.id]) ? saved.billingByPlatform[platform.id] : 'unknown',
       fullAccess: platform.fullAccess.supported
         ? { ...platform.fullAccess, enabled: typeof saved?.fullAccessByPlatform?.[platform.id] === 'boolean' ? saved.fullAccessByPlatform[platform.id] : true }
@@ -348,9 +356,16 @@ function validate(input, platforms, saved = null) {
   const roles = {};
   for (const role of ROLES) {
     const pair = input.roles?.[role];
-    const primary = String(pair?.primary ?? '').trim(); const fallback = String(pair?.fallback ?? '').trim();
+    const primary = String(pair?.primary ?? '').trim();
+    const noFallback = pair?.fallback === '';
+    const fallback = noFallback ? primary : String(pair?.fallback ?? '').trim();
     if (!known.has(primary) || !known.has(fallback)) throw new PlatformModelsError(`${role} 的主/备平台必须是已登记的平台`);
-    if (primary === fallback && platforms.filter(p => !WRITE_ROLES.has(role) || p.access !== 'read').length > 1) throw new PlatformModelsError(`${role} 的主平台和备用平台不能相同`);
+    // 空备用显式选择不绕行，存储沿用 detour-policy 的同主备约定。
+    const savedPair = saved?.roles?.[role];
+    if (!noFallback && primary === fallback && !(savedPair?.primary === primary && savedPair.fallback === primary)
+      && platforms.filter(p => !WRITE_ROLES.has(role) || p.access !== 'read').length > 1) {
+      throw new PlatformModelsError(`${role} 的主平台和备用平台不能相同，请选择「不设备用」`);
+    }
     for (const id of [primary, fallback]) {
       if (WRITE_ROLES.has(role) && known.get(id).access === 'read') throw new PlatformModelsError(`${known.get(id).name} 是只读执行者，不能承担${role === 'dev' ? '开发' : '调度会话'}`);
     }
@@ -715,9 +730,11 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
     return await withStateLockAsync(config, async () => {
       const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
       // 与读取接口同一偏好算平台 id（已保存设置 → 当前工作分配），页面提交的 id 才对得上。
+      const saved = loadSettings(config);
+      if (input?.firstInstall === true && saved) throw new PlatformModelsError('平台与模型已有保存设置，请先核对现有配置', 409);
       const probe = await asyncPlatformProbe(raw, { env, probePlatform });
-      const platforms = discoverPlatforms(raw, { catalog: Object.fromEntries(Object.keys(catalog).map(k => [k, () => null])), preferred: preferredIds(loadSettings(config), currentRoles(config)), probe, fullAccessCapability, env });
-      const settings = validate(input, platforms, loadSettings(config));
+      const platforms = discoverPlatforms(raw, { catalog: Object.fromEntries(Object.keys(catalog).map(k => [k, () => null])), preferred: preferredIds(saved, currentRoles(config)), probe, fullAccessCapability, env });
+      const settings = validate(input, platforms, saved);
       const coordNames = new Set(raw.rules.filter(rule => rule.when?.types?.includes('scheduling.message')).map(rule => rule.name));
 
       const nextRaw = { ...raw, agents: { ...(raw.agents || {}) } };

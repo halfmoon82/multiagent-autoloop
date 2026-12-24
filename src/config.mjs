@@ -83,11 +83,19 @@ export function parseMaxSessionsValue(value) {
   return issue ? { error: `最大会话数${issue}` } : { value: numeric };
 }
 
-// 管理后台保存最大会话数：只改 config.json 的 maxSessions 一个字段，其余内容原样保留。
-// 与规则保存共用状态锁（同款口径），先写临时文件再原子替换：中途失败不会留下半截配置。
+// 管理后台的独立设置在状态锁内合并，避免覆盖其他配置。
 export async function saveMaxSessions(config, value) {
   const issue = maxSessionsIssue(value);
   if (issue) throw new ConfigWriteError(`最大会话数${issue}`);
+  return saveConfigField(config, 'maxSessions', value, '最大会话数');
+}
+
+export async function saveProjectLocalOnly(config, value) {
+  if (typeof value !== 'boolean') throw new ConfigWriteError('仅本地 Git 设置必须为布尔值');
+  return saveConfigField(config, 'projectLocalOnly', value, '项目创建设置');
+}
+
+async function saveConfigField(config, field, value, label) {
   const file = path.join(config.root, 'config.json');
   const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
   return withStateLockAsync(config, async () => {
@@ -96,10 +104,10 @@ export async function saveMaxSessions(config, value) {
     catch (error) { throw new ConfigWriteError(`读不到 ${file}：${error.message}`, 500); }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new ConfigWriteError(`${file} 内容不是对象`, 500);
     try {
-      writeFileSync(temp, JSON.stringify({ ...parsed, maxSessions: value }, null, 2) + '\n', { mode: 0o600 });
+      writeFileSync(temp, JSON.stringify({ ...parsed, [field]: value }, null, 2) + '\n', { mode: 0o600 });
       renameSync(temp, file);
     } catch (error) {
-      throw new ConfigWriteError(`保存最大会话数失败：${error.message}`, 500);
+      throw new ConfigWriteError(`保存${label}失败：${error.message}`, 500);
     } finally {
       try { unlinkSync(temp); } catch { /* 已成功 rename 或从未创建 */ }
     }
@@ -220,6 +228,7 @@ export function loadConsoleConfig(root = process.env.AGENT_AUTOLOOP_HOME) {
     },
     projectsRoot,
     projectRoots,
+    projectLocalOnly: config.projectLocalOnly === true,
     huaweiPush: resolveHuaweiPush(config.huaweiPush) ?? resolveHuaweiPushFile(root),
     consoleName: resolveConsoleName(config.consoleName),
     trustedWritePaths: resolveTrustedWritePaths(config.trustedWritePaths),
