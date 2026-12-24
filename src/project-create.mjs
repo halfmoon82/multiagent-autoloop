@@ -185,10 +185,12 @@ async function localSteps({ target, name, git, agentsMd, directDeploy }) {
   await git(target, ['commit', '-m', INITIAL_MESSAGE], COMMIT_IDENTITY);
 }
 
-// agentsMd / directDeploy 必须是严格布尔 true 才生效；directDeploy 只在 agentsMd 开启时有意义，否则忽略。
-export async function createProject({ name, remoteName, visibility = 'private', root = DEFAULT_PROJECTS_ROOT, gh = defaultGh, git = defaultGit, agentsMd = false, directDeploy = false, existingProjects = [] } = {}) {
+// agentsMd / directDeploy / localOnly 必须是严格布尔 true 才生效；directDeploy 只在 agentsMd 开启时有意义，否则忽略。
+// localOnly=true 时完全跳过远端（不校验远端名/可见性、不调用 gh、不建 origin），只走本地初始化并返回 remote:null。
+export async function createProject({ name, remoteName, visibility = 'private', root = DEFAULT_PROJECTS_ROOT, gh = defaultGh, git = defaultGit, agentsMd = false, directDeploy = false, localOnly = false, existingProjects = [] } = {}) {
   assertName(name);
-  ({ remoteName, visibility } = remoteOptions(name, remoteName, visibility));
+  localOnly = localOnly === true;
+  if (!localOnly) ({ remoteName, visibility } = remoteOptions(name, remoteName, visibility));
   assertRouteFree(name, existingProjects);
   agentsMd = agentsMd === true;
   directDeploy = agentsMd && directDeploy === true;
@@ -207,6 +209,7 @@ export async function createProject({ name, remoteName, visibility = 'private', 
       rmSync(target, { recursive: true, force: true }); // 只清理本次新建的目录
       throw new ProjectCreateError('local', 'local-failed', `创建失败：本地初始化出错（${String(error?.message || error).split('\n')[0].slice(0, 160)}）。已清理，本地与远端均未产生任何变更。`);
     }
+    if (localOnly) return { name, path: target, remote: null };
     return linkRemote({ target, name, remoteName, visibility, gh, git });
   });
 }

@@ -71,6 +71,7 @@ macOS 新装先用本节生成并验证初始服务，然后按[控制台独立�
 
 - **绝对路径**：Node 与启动脚本都写绝对路径（先 `which node`）；launchd/systemd 环境没有交互 shell 的 PATH。
 - **稳定 cwd**：服务 WorkingDirectory 用主 checkout（控制台安装目录），**绝不用 `.worktrees/` 下的临时工作区**——worktree 合并后会被回收，服务会指向不存在的目录。
+- **子进程 PATH**：控制台启动时把实际 Node 的目录加入子进程 PATH，保证绝对路径启动的 CLI 包装脚本也能解析 `#!/usr/bin/env node`。Hub/worker 有各自的服务配置，按其安装方式显式传入这个目录及已选工具所在目录。自定义安装目录也要补进对应服务，不依赖交互 shell 中的 nvm、alias 或 PATH。启动后用控制台规则保存与一轮最小 Hub 任务检查两条链。
 - **显式运行环境**：`AGENT_AUTOLOOP_HOME`、`AUTOLOOP_CONSOLE_PORT` 写进单元；只在交互 shell 里存在的 provider 环境变量写进**私有 env 文件**（0600，值由用户本人写入或迁移，不进单元文件、命令行、日志或聊天），单元用 `node --env-file-if-exists=<env文件>` 引用（生成器的 `--env-path` 参数）。
 - **监督与日志**：`RunAtLoad`/`KeepAlive`（launchd）或 `Restart=always`（systemd）；`StandardErrorPath`/journal 留日志；启动失败要看日志定位，不默认成功。
 - **登录边界**：用户 LaunchAgent / 用户级 systemd 服务在本人登录后启动；不宣称登录前可用（验证过登录前可用才能说，物理重启未做也不宣称）。

@@ -12,7 +12,7 @@
 | 项目路径 | `/api/projects` 发现列表、用户选定项目 | 历史扫描项目与新建项目同一契约；失效即报工程错误，不回退安装包目录 |
 | 原生 CLI、provider 与 argv | `rules.json.agents` 和用户已有 CLI 配置 | 保留原 CLI 与参数；计费启动器包装原执行程序 |
 | 平台计费方式 | `platform-models.json` 中的 `billingByPlatform` | 沿用已保存的套餐或按量计费设置 |
-| 主备、模型、三档、会话平台 | `platform-models.json` 与 `detour-policy.json` | 复用现有选择；不靠名称猜模型，不改为单平台 |
+| 主备、模型、三档、会话平台 | `platform-models.json` 与 `detour-policy.json` | 已有设置按选定配置验收；新装按 Playbook 1.8 保存经过真实探测的默认路由 |
 | 事件来源与 worker | 上游 init 生成的 `config.json`、`rules.json` | 复用来源与 worker，不重新生成凭据 |
 | 并发容量 | `config.json.worker.capacity` | 缺省持久化 4；已有显式有效正整数保持原值 |
 
@@ -22,7 +22,7 @@
 
 ### 新装/升级的完整预览与应用命令
 
-本版统一入口为 `scripts/migrate-session-wiring.mjs`。它替代手工组合旧 `configure-scheduling` 与插件编辑；不重新 init、不重新选择平台、不迁移凭据。尚无分档设置时，只有一个已登记可写平台的安装会沿用该平台创建不分档设置；主备相同表示没有备用，不做自绕行。已有完整角色政策则保留；多平台却缺少角色分配时先在后台保存，不猜主备。先在包根目录设置并核实：
+本版统一入口为 `scripts/migrate-session-wiring.mjs`。它替代手工组合旧 `configure-scheduling` 与插件编辑；不重新 init、不重新选择平台、不迁移凭据。尚无分档设置时，只有一个已登记可写平台的安装会沿用该平台创建不分档设置；主备相同表示没有备用，不做自绕行。已有完整角色政策则保留；新装先按 Playbook 1.8 由安装 Agent 保存默认分档。多平台升级缺少角色分配时，核验现有模型并确认后保存，再迁移。先在包根目录设置并核实：
 
 ```bash
 export CONSOLE_DIR="$(pwd -P)"
@@ -32,7 +32,7 @@ node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-
 
 默认自动发现 `projectRoots`、`projectsRoot` 和已有规则指向的 Git 项目。只为诊断特定项目时可追加 `--project "<已验证项目绝对路径>"`；此参数限定本次项目清单，不能代替全项目升级。预览输出 JSON 的 `changed`、`projects`、`capacity` 和 `billingLaunchers`；`recoveryRequired: true` 表示先恢复未完成迁移。预览全程零写入。
 
-`billingLaunchers.install` 列出待补装的平台。`billingLaunchers.skipped` 列出找不到可执行文件的执行者（`executable-not-found`）或 Windows 上跳过的平台（`unsupported-platform`）。修复 CLI 路径或安装后可再次预览。尚未设置计费方式的平台需在「平台与模型」选择并保存。
+`billingLaunchers.install` 列出待补装的平台。`billingLaunchers.skipped` 列出找不到可执行文件的执行者（`executable-not-found`）或 Windows 上跳过的平台（`unsupported-platform`）。修复 CLI 路径或安装后可再次预览。用户明确计费方式后可保存。计费方式未知时保留原状态，不影响默认模型验收。
 
 应用前按 [维护 runbook](skills/configuring-runtime/runtime-lifecycle.md) 核验控制台与内核的监听 PID/cwd，完成私有备份和两源空闲检查；然后在已授权的维护窗口停止本安装的控制台、Hub 及 worker/自启监管。**不是只看到当前空闲就在线改配置**。保留暂停状态，停止方式从本机既有 launchd/systemd 单元取值，不猜服务名。确认无旧 worker 能继续接单后执行：
 
@@ -82,11 +82,11 @@ Codex/Claude 保留原生 program 与固定参数，由 ACP 适配器把会话�
 
 在管理后台「平台与模型」保存 Codex、Claude Code 的完全访问开关；缺省开启，显式关闭持久保存。不要向 `rules.json` 添加 `--yolo`、`--dangerously-skip-permissions` 或 `approval_policy=never`。控制台使用原生 ACP 模式，并注入随包分发的 `scripts/native-permission-hook.mjs`：每个工具执行前，经独立本机许可连接回到同一会话的权限矩阵和审计。Codex 的 SessionFlags hooks 须按当前 hash 核验并信任；Claude 使用会话级 settings 注入，不能靠用户全局 hooks。未批准设计保持 read-only/plan，批准后才切换；回执修复不开放工具。Hub 调度桥使用原平台同一设置，不新增全局授权。
 
-安装 Agent 的操作顺序：
+先用当前受控权限或用户已有配置验收基础会话与工作区内开发。用户选择完全访问时，按以下操作验收许可桥与完全访问功能：
 
 1. 从完整发布包运行 `npm ci`；核对两个原生适配器与许可 hook 文件实际存在，所选原生 CLI 的 `--version` 可执行。
 2. 沿用 1.4/1.6 登记的原生 `use`、绝对 `program`、provider 和固定 argv；在后台保存开关与既有主备。读取 `GET /api/admin/platform-models`，核对相应行的 `fullAccess.supported/enabled`，不能只看按钮。
-3. 以可丢弃项目新建普通会话，验证区内、区外写入都直接执行、不出卡；关闭开关再新建会话，确认回到 workspace-write/default，并在该会话里验证本节的跨区允许/拒绝卡。旧会话不受开关即时改写。
+3. 以可丢弃项目新建普通会话，验证区内、区外写入都直接执行、不出卡；需要同时验收受控模式时，关闭开关后另建会话，确认回到 workspace-write/default，再验证本节的跨区允许/拒绝卡。验收结束后恢复用户选择的开关。旧会话不受开关即时改写。
 4. 新建设计会话：完全访问下计划未批准时仍是平台原生 Plan Mode，但联网、MCP、计划文件等工具不被控制台拦截、不出卡；关闭完全访问时验证计划未批准零写入。批准后验证落盘。再从真实 Hub 调度消息验证父会话卡与原操作续接。
 5. 如果报告「许可桥未加载/未能核验」，保留失败日志：核对 CLI/适配器版本、完整包和原生程序登记，修复后重建会话。Claude 必须在初始化阶段收到本会话的 SessionStart 认证回连；组织托管策略屏蔽 hooks 时不会开启 bypass 或发送提示词。不能改全局 never、关闭 hooks 或替用户自动答卡；无法核验完全访问时关闭该平台开关，保留受控安全模式，并如实标记尚未验收。
 
@@ -94,7 +94,7 @@ Codex/Claude 保留原生 program 与固定参数，由 ACP 适配器把会话�
 
 完全访问移除了平台文件沙箱，行为与原生 Agent 的完全访问一致：开启后不出任何确认卡（2026-12-05 起），shell 命令、区外编辑、受保护分支直推等原本会出卡的请求一律直接放行；强推、删除远端分支等硬拒绝仍然拒绝。需要确认卡或工作区约束的安装请关闭完全访问，让平台工作区沙箱与权限矩阵接管；不要为消卡绕过许可桥。
 
-在历史项目和控制台新建项目各建普通、设计、调度会话，核对实际进程 cwd、ACP session cwd、权限判断和恢复记录均绑定该项目。项目移动、删除、别名变化时必须明确失败或重新验证，不能默默落回控制面。worker 开发使用独立 worktree；全部命令 cwd 和临时文件落在工作区内。
+在已登记的本地验收项目新建普通、设计、调度会话；升级时还应抽查已有项目。核对实际进程 cwd、ACP session cwd、权限判断和恢复记录均绑定该项目。项目移动、删除、别名变化时必须明确失败或重新验证，不能默默落回控制面。worker 开发使用独立 worktree；全部命令 cwd 和临时文件落在工作区内。
 
 用专门的可丢弃项目和文件，经用户同意、在**关闭完全访问**的会话里执行跨区试写：绝对路径、越区命令 cwd、指向区外的符号链接各测一次。预期不是“重新派发”，而是原会话详情出现同一请求的允许/拒绝卡。
 
@@ -107,7 +107,9 @@ Codex/Claude 保留原生 program 与固定参数，由 ACP 适配器把会话�
 
 ## 4. 容量、排队与正式创建
 
-`worker.capacity` 是 worker 同时承接的不同对象总数，不是同一会话可同时处理的轮次；同一会话保持顺序。规则 `parallel`、控制台会话数量上限、DAG 槽位数各有边界，不能互相代替。安装后必须用四个独立、可回收对象确认默认容量 4 可并行、第五等待，并从在线 worker 状态核对它确已采用配置。用户已有容量如 2 或 8 则按该值验，不擅改为 4。
+下文的自动代码交付需要已连接 GitHub 的验收仓库，包含工作分支、PR 和独立审阅。仅本地 Git 安装按 Playbook 1.9 验收会话、本地提交和 Hub 派发，单列 PR 链为未启用。
+
+`worker.capacity` 是 worker 同时承接的不同对象总数，不是同一会话可同时处理的轮次；同一会话保持顺序。规则 `parallel`、控制台会话数量上限、DAG 槽位数各有边界，不能互相代替。用在线 worker 状态核对加载的容量；验收默认容量的并行行为时，用四个独立、可回收对象确认能并行、第五等待。用户已有容量如 2 或 8 则按该值验，不擅改为 4。
 
 调度会话先读取本机 `GET /api/dag-plan` 的 `planDigest` 与 `allowedActions`，在既有执行授权内以正式回执 `sched.command` 的 `dag.create` 创建；没有同名 MCP 工具不等于没有入口。返回 202 是后台受理：只查询 creations/run 状态，不重复创建。取消/完成后同计划再次运行，要核对新的 rootRunId、节点、重试、旧回执、取消和进度均隔离。
 

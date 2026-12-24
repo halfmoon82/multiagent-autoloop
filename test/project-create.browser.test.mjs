@@ -8,7 +8,9 @@ import { chromium } from '@playwright/test';
 import { createConsoleServer } from '../src/server.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
-const skip = existsSync(chromium.executablePath()) ? false : '未安装 Playwright Chromium';
+const bundled = existsSync(chromium.executablePath());
+const installedChrome = process.platform === 'darwin' && existsSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+const skip = bundled || installedChrome ? false : '未安装 Chromium 或 Chrome';
 
 // 假 gh：本地裸仓库充当远端，不联网、不碰真实 GitHub 账号。mode 可切换 ok / not-logged-in。
 function makeGh(base, state) {
@@ -29,11 +31,12 @@ test('新建项目：打开面板 → 输入 → 实时预览 → 创建 → 就
   const projectsRoot = realpathSync(mkdtempSync(path.join(tmpdir(), 'pc-browser-proj-')));
   const remotes = realpathSync(mkdtempSync(path.join(tmpdir(), 'pc-browser-remote-')));
   const rulesFile = path.join(root, 'rules.json'); writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
+  writeFileSync(path.join(root, 'config.json'), '{}');
   const ghState = { mode: 'ok', calls: [] };
   const sessions = { async list() { return []; }, async listArchived() { return []; } };
   const hub = await fakeHub((req, res) => json(res, req.url === '/v1/state' ? { runs: [], cards: [], lines: [], spending: {}, totals: {} } : { ok: true }));
   const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'secret', host: '127.0.0.1', root, rulesFile, projectRoots: [projectsRoot], projectsRoot, projectCreateGh: makeGh(remotes, ghState) }, sessions);
-  const url = await listen(server); const browser = await chromium.launch({ headless: true });
+  const url = await listen(server); const browser = await chromium.launch({ headless: true, ...(bundled ? {} : { channel: 'chrome' }) });
   t.after(async () => { await browser.close(); await close(server); await close(hub.server); for (const dir of [root, projectsRoot, remotes]) rmSync(dir, { recursive: true, force: true }); });
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const errors = []; page.on('pageerror', error => errors.push(error.message));
@@ -115,6 +118,23 @@ test('新建项目：打开面板 → 输入 → 实时预览 → 创建 → 就
   assert.ok(existsSync(path.join(remotes, 'remote-later.git')));
   const remoteLaterPath = path.join(projectsRoot, 'remote-later');
   await page.waitForFunction(expected => document.getElementById('project-filter').value === expected, remoteLaterPath);
+
+  await page.waitForFunction(() => !document.getElementById('project-create-dialog').open);
+  const ghCalls = ghState.calls.length;
+  await page.locator('[data-view="admin"]').click();
+  await page.locator('[data-admin-pane="admin-environment"]').click();
+  await page.getByRole('switch', { name: '仅使用本地 Git' }).click();
+  await page.waitForFunction(() => document.getElementById('project-local-only').getAttribute('aria-checked') === 'true');
+  await page.locator('#new-project-entry').click();
+  await page.locator('#project-create-name').fill('本地新项目');
+  assert.equal(await page.locator('#project-create-repo-name').isHidden(), true);
+  assert.doesNotMatch(await page.locator('#project-create-preview').innerText(), /GitHub/);
+  await page.locator('#project-create-submit').click();
+  await page.locator('#project-create-ok').waitFor({ state: 'visible' });
+  assert.match(await page.locator('#project-create-ok').innerText(), /本地 Git 仓库已创建/);
+  const localPath = path.join(projectsRoot, '本地新项目');
+  assert.equal(execFileSync('git', ['remote'], { cwd: localPath, encoding: 'utf8' }).trim(), '');
+  assert.equal(ghState.calls.length, ghCalls);
 
   // 页面里的项目名只以文本渲染：名称校验保证无法注入标记
   assert.deepEqual(errors, []);

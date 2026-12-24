@@ -78,12 +78,9 @@ export function recommendSettings({ platforms = [], probes = [], scores = [], cu
     const differentVendor = others.filter(entry => vendor(entry, tier) !== vendor(primary, tier));
     const pick = [...(differentVendor.length ? differentVendor : others)].sort(rank)[0];
     if (pick) { reasons[key] = `${pick.platform.name}：${differentVendor.length ? '与主平台不同厂商，避免同时出问题' : '没有其他厂商可用，取同标准第二名'}（${evidence(pick, tier)}）`; return pick; }
-    // 只有一个可用平台：备用退回一个已配分档的其他平台，保证保存校验通过。
-    const spare = list.find(entry => entry !== primary && (!WRITE(key) || writable(entry)) && Object.values(out.platforms[entry.platform.id] || {}).every(Boolean));
-    if (spare) reasons[key] = `${spare.platform.name}：没有其他可用平台，备用暂用已配分档的平台（本次探测不可用）`;
-    return spare || null;
+    reasons[key] = '没有其他实测可用的平台，不启用频限绕行';
+    return null;
   };
-  const WRITE = key => !key.startsWith('roles.review');
   const usableWritable = list.filter(entry => entry.usable && writable(entry));
   const usableAny = list.filter(entry => entry.usable);
 
@@ -96,17 +93,23 @@ export function recommendSettings({ platforms = [], probes = [], scores = [], cu
   for (const [role, primary, pool, rank, tier] of [['dev', dev, usableWritable, byFast, 'light'], ['review', review, usableAny, byScore('heavy'), 'heavy'], ['coord', coord, usableWritable, byStable('standard'), 'standard']]) {
     if (!primary) { out.roles[role] = { ...(roles[role] || {}) }; reasons[`roles.${role}.primary`] = '没有可用平台，保持原设置'; continue; }
     const fallback = fallbackFor(`roles.${role}.fallback`, primary, pool, rank, tier);
-    out.roles[role] = { primary: primary.platform.id, fallback: fallback?.platform.id || roles[role]?.fallback || primary.platform.id };
+    out.roles[role] = { primary: primary.platform.id, fallback: fallback?.platform.id || '' };
   }
 
   const sessions = current.sessions || {};
   const sessionPool = usableWritable.filter(entry => entry.platform.sessionCapable);
   const design = choose({ key: 'sessions.design.platform', candidates: sessionPool, rank: byScore('heavy'), tier: 'heavy', keepId: sessions.design?.platform, label: '可开会话的平台里评分最高' });
   const normal = choose({ key: 'sessions.normal.platform', candidates: sessionPool, rank: (a, b) => (b.success ?? 0) - (a.success ?? 0) || byScore('standard')(a, b), tier: 'standard', keepId: sessions.normal?.platform, label: '可开会话的平台里标准档成功率与评分最好' });
+  const sessionSettings = (pick, kind, tier) => {
+    if (!pick) return { ...(sessions[kind] || {}) };
+    const platform = pick.platform.id;
+    const fallback = sessions[kind]?.fallback;
+    return { platform, tier, fallback: fallback !== platform && sessionPool.some(entry => entry.platform.id === fallback) ? fallback : '' };
+  };
   out.sessions = {
     coord: { tier: 'standard' },
-    design: design ? { platform: design.platform.id, tier: 'heavy' } : { ...(sessions.design || {}) },
-    normal: normal ? { platform: normal.platform.id, tier: 'standard' } : { ...(sessions.normal || {}) },
+    design: sessionSettings(design, 'design', 'heavy'),
+    normal: sessionSettings(normal, 'normal', 'standard'),
   };
   reasons['sessions.coord.tier'] = '调度会话看重稳定，用标准档';
   return { settings: out, reasons };

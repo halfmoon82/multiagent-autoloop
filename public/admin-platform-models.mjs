@@ -268,7 +268,22 @@ export function initAdmin({ api, toast }) {
         for (const side of ['primary', 'fallback']) {
           const roleOptions = data.platforms.map(p => { const reason = assignmentReason(p, row.key, draft); return [p.id, reason ? `${p.name}（${reason}）` : p.name]; });
           const disabledValues = new Set(data.platforms.filter(p => assignmentReason(p, row.key, draft)).map(p => p.id));
-          const cell = el('td'); cell.append(select(roleOptions, draft.roles[row.key][side], { label: `${row.title}${side === 'primary' ? '主平台' : '备用平台'}`, disabledValues, onChange: v => change(d => { d.roles[row.key][side] = v; }) }));
+          const pair = draft.roles[row.key];
+          const backup = side === 'fallback';
+          if (backup) {
+            roleOptions.unshift(['', '不设备用']);
+            disabledValues.add(pair.primary);
+          }
+          const value = backup && pair.fallback === pair.primary ? '' : pair[side];
+          const cell = el('td');
+          cell.append(select(roleOptions, value, { label: `${row.title}${backup ? '备用平台' : '主平台'}`, disabledValues, onChange: v => change(d => {
+            const role = d.roles[row.key];
+            if (backup) role.fallback = v || role.primary;
+            else {
+              if (role.fallback === role.primary) role.fallback = v;
+              role.primary = v;
+            }
+          }) }));
           markCell(cell, `roles.${row.key}.${side}`, platformName);
           tr.append(cell);
         }
@@ -453,8 +468,10 @@ export function initAdmin({ api, toast }) {
   async function submit() {
     saving = true; error = ''; rerender();
     const platforms = Object.fromEntries(Object.entries(draft.platforms).filter(([, tiers]) => TIERS.some(([tier]) => String(tiers?.[tier] || '').trim())));
+    const roles = Object.fromEntries(Object.entries(draft.roles).map(([role, pair]) =>
+      [role, { ...pair, fallback: pair.fallback === pair.primary ? '' : pair.fallback }]));
     try {
-      const result = await api('/api/admin/platform-models', { method: 'PUT', body: JSON.stringify({ ...draft, platforms, fullAccessByPlatform: draft.fullAccessByPlatform }) });
+      const result = await api('/api/admin/platform-models', { method: 'PUT', body: JSON.stringify({ ...draft, platforms, roles, fullAccessByPlatform: draft.fullAccessByPlatform }) });
       saving = false;
       const detourNotes = [
         ...(result.detours?.closed || []).map(item => `绕行 ${item.id} 已关闭（${item.reason}）`),

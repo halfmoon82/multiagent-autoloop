@@ -1,3 +1,4 @@
+import { bootstrapPlatformModels } from '../scripts/bootstrap-platform-models.mjs';
 // 一键配置：真实探测（分类、判定、接入方式）、第三方评分（zip 解析、缓存回退、名字匹配）、建议引擎、接口。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -36,6 +37,8 @@ test('每类只探最新版：去版本号与思考档位归类，Claude 别名�
 
 test('探测判定：回复含 OK 才算可用；额度/拒绝/地区/超时各有说明', () => {
   assert.equal(classifyProbe({ stdout: 'OK\n' }).status, 'ok');
+  assert.notEqual(classifyProbe({ stdout: 'OK\n', timedOut: true }).status, 'ok');
+  assert.notEqual(classifyProbe({ stdout: 'OK\n', error: new Error('early exit') }).status, 'ok');
   assert.equal(classifyProbe({ stderr: '429 额度已用尽' }).reason, '限流或额度用尽');
   assert.equal(classifyProbe({ stderr: 'stopReason=refusal' }).reason, '限流或额度用尽');
   assert.equal(classifyProbe({ stderr: 'not eligible ... not currently available in your location' }).reason, '账号或所在地区不可用');
@@ -142,6 +145,23 @@ test('建议：当前设置仍可用且评分差在 5% 内就保留，理由写�
   assert.match(reasons['sessions.design.platform'], /^保留 Claude Code/);
 });
 
+test('只实测通过一个模型时，所有工作和三档使用它，不绕行到失败平台', () => {
+  const { settings } = recommendSettings({
+    platforms: platformsFixture(),
+    probes: [ok('claude', 'claude-sonnet-5-5')],
+    current: {
+      platforms: { 'codex-full': { light: 'a', standard: 'b', heavy: 'c' } },
+      sessions: { normal: { platform: 'codex-full', tier: 'standard', fallback: 'workbuddy' } },
+    },
+  });
+  assert.deepEqual(settings.platforms.claude, Object.fromEntries(['light', 'standard', 'heavy'].map(tier => [tier, 'claude-sonnet-5-5'])));
+  for (const role of ['dev', 'review', 'coord']) assert.deepEqual(settings.roles[role], { primary: 'claude', fallback: '' });
+  for (const kind of ['normal', 'design']) {
+    assert.equal(settings.sessions[kind].platform, 'claude');
+    assert.equal(settings.sessions[kind].fallback, '');
+  }
+});
+
 test('近 14 天限流统计：分档执行者归到平台，过期记录不计', () => {
   const now = () => Date.parse('2026-12-06T00:00:00Z');
   const stats = rateLimitStats([
@@ -202,6 +222,45 @@ test('接口：POST 开工回 202，GET 轮询取探测结果、评分来源与�
   const cached = await fetch(`${url}/api/admin/platform-models/probe`, { headers: { origin: url, 'x-console-request': '1' } });
   assert.equal(cached.status, 200);
   assert.equal((await cached.json()).status, 'done');
+});
+
+test('安装引导：只探测选定平台，零可用不写配置，单模型自动保存并回读', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'platform-bootstrap-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const rulesFile = path.join(root, 'rules.json');
+  const wrapper = path.join(root, 'claude');
+  writeFileSync(wrapper, `#!/bin/sh\ncase "$1" in auth) echo '{"loggedIn":true}';; *) echo fake-claude;; esac\n`, { mode: 0o700 });
+  const codex = path.join(root, 'codex');
+  writeFileSync(codex, '#!/bin/sh\necho "Logged in"\n', { mode: 0o700 });
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: {} }, rules: [],
+    agents: {
+      claude: { name: 'Claude Code', worker: 'w', use: 'claude', access: 'edit', program: wrapper },
+      codex: { name: 'Codex', worker: 'w', use: 'codex', access: 'edit', program: codex },
+    },
+  }));
+  const calls = [];
+  let available = false;
+  const server = createConsoleServer({
+    root, rulesFile, host: '127.0.0.1', hubUrl: 'http://127.0.0.1:1', ownerKey: 'k',
+    platformCatalog: { claude: () => ['claude-sonnet-5-5'], codex: () => ['gpt-example'] },
+    platformCheck: async () => {},
+    modelProbeOptions: { run: async command => { calls.push(command); return available ? { stdout: 'OK' } : { stderr: '429 quota exceeded' }; } },
+    scoreOptions: { fetchFn: async () => { throw new Error('offline'); } },
+  });
+  const url = await listen(server);
+  t.after(() => close(server));
+  const run = () => bootstrapPlatformModels(url, ['claude'], { wait: () => new Promise(resolve => setTimeout(resolve, 20)) });
+  assert.equal((await run()).status, 'needs-platform');
+  assert.equal(existsSync(path.join(root, 'platform-models.json')), false);
+  available = true;
+  const result = await run();
+  assert.equal(result.status, 'configured');
+  assert.deepEqual(result.platforms, { claude: { light: 'claude-sonnet-5-5', standard: 'claude-sonnet-5-5', heavy: 'claude-sonnet-5-5' } });
+  assert.deepEqual(result.roles.coord, { primary: 'claude', fallback: 'claude' });
+  assert.deepEqual(calls, [wrapper, wrapper]);
+  assert.equal((await run()).status, 'existing');
+  assert.deepEqual(calls, [wrapper, wrapper]);
 });
 
 test('接口：探测中途失败返回 failed 而非击落进程或回吐旧结果，恢复后重试可成功', async t => {

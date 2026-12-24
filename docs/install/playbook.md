@@ -18,12 +18,12 @@
 
 | 当前状态 | 必须执行的路径 | 完成证据 |
 | --- | --- | --- |
-| 全新安装 | 1.1–1.8 初始化、登记所选平台与项目，然后 1.9 完整迁移与真实验证 | 控制台与 Hub 在线；所选能力逐项核实；项目开发/审阅及调度消息/动作各有唯一消费者 |
+| 全新安装 | 1.1–1.8 初始化、登记所选平台与项目，然后 1.9 完整迁移与真实验证 | 控制台与 Hub 在线；至少一个模型在默认会话和 Hub 中实测成功；项目开发/审阅及调度消息/动作各有唯一消费者 |
 | 已有安装升级 | 先读维护 runbook，确认原服务和私有备份；在稳定目录解包、npm ci，保留原配置，按接线教程 §2 预览、停服务、迁移、恢复服务；计费方式尚未设置的平台在「平台与模型」选择并保存（见 [v2.0.0 升级说明](2026-12-09-v200-upgrade.md)）。升级到 v2.3 还要按 [v2.3.0 升级说明](2026-12-16-v230-upgrade.md) 核对项目登记表 | 新进程来自新包；容量与插件已生效；再次预览 changed=false；原角色、模型、provider、项目与凭据保留；项目登记表条数与升级前列表一致；核对已有计费设置与原生启动器 |
 | 新增项目或修改平台设置 | 重新读取项目列表与平台设置，按 1.9 检查和补接线；未纳入的本地 Git 仓库在顶栏「管理项目 → 扫描本地项目」中多选后点「一键导入 NoMoTo」加入（自动配齐后台规则；若仅规则接线未完成则保留项目并点「补齐规则接线」单独重试），移出会记入 `removed`，不再自动带回 | 新项目与历史项目遵守同一工作区契约；DAG 开发/审阅含启用的分档路由，无重复消费者 |
 | 只有单轮 CLI 能力的平台 | 按七平台表登记 command，并明确 adapter:none 的能力范围 | 单轮任务可用不计为普通/设计/调度持续会话通过；不为凑全链路安装用户未选的平台 |
 
-阶段一交付前执行接线教程 §3–6：可丢弃项目内写入、跨区允许/拒绝与原操作续接、未批准设计零写、实际 Hub 派发、容量并行验证。最小真实推理和试写须处于用户授权范围；未授权则单列待验，不能拿 doctor 或假服务替代。阶段二独立记录 HTTPS、设备绑定、手机实际收到通知和答同卡，未连接手机就报告未验。
+阶段一按 1.9 的能力表验收。使用一个可丢弃的本地项目完成正常开发、设计和调度的真实验证。GitHub、远程客户端和更高权限功能按用户实际选择另验。最小推理和试写须在用户授权范围内，未执行项如实记录。阶段二单独核对 HTTPS、设备绑定、通知及同一卡片的答复；未连接手机记为未验。
 
 向用户交付当前安装的版本、稳定目录、监听来源、所选平台及支持范围、项目绑定、容量、事件消费者、真实许可和派发结果，以及尚未通过的项和恢复位置。不要只回复“安装成功”。
 
@@ -42,10 +42,10 @@
 
 | 阶段 | 次数上限 | 交互点 |
 | --- | --- | --- |
-| 阶段一（本机网页版） | **≤ 6 次** | ① 启动指令 ② 选择要安装/使用的平台 ③ 上游内核获取授权 ④ 用户在自己终端写入宿主密钥（已生成时跳过）⑤ 确认精确模型 ID ⑥ 确认 Git 项目根目录 |
+| 阶段一（本机网页版） | **≤ 6 次** | ① 启动指令 ② 选择要安装/使用的平台 ③ 上游内核获取授权 ④ 用户在自己终端写入宿主密钥（已生成时跳过）⑤ 本人登录/配置所选平台或 GitHub，并同意最小模型验证 ⑥ 确认 Git 项目根目录 |
 | 阶段二（公网 + 手机 App） | 按需，逐项标注 | 提供域名与登录邮箱、`cloudflared` 浏览器授权、写入 Cloudflare Token、手机安装 App 并扫码 |
 
-阶段一除这 6 次外不得再打扰用户；平台选择、模型确认和项目路径预览可以合并在一次交互中完成。
+尽量把平台选择、本人登录、最小模型调用授权和项目路径预览合并一次说明。需要用户在平台网页或终端操作时，等本人完成后立即复核。
 
 ### 约定变量
 
@@ -89,7 +89,7 @@ CHECK() {
 
 ---
 
-## 阶段一：本机网页版（无域名、零凭据门槛）
+## 阶段一：本机网页版（无需域名，GitHub 可选）
 
 完成后：用户在 `http://127.0.0.1:50761` 打开完整网页控制台。本阶段**不开启任何远程访问**。
 
@@ -104,11 +104,18 @@ CHECK() {
   （`CHECK node-version` 不依赖运行目录，此时其余项失败属正常。）
 - **失败修复**：Node 低于 24 → 用 nvm 等工具安装 `nvm install 24 && nvm use 24`，或用系统包管理器升级；缺 git → 用系统包管理器安装。Windows → 告知用户本期不支持 Windows 引导（升级口径，不要硬装）。
 
+- **固定运行时**：用 `node -p 'process.execPath'` 取得当前 Node 的绝对路径，设为 `NODE`。保留现有可用版本。用 nvm 时，自启单元和后台进程直接用该路径，不依赖 `nvm use` 或 shell 初始化文件；升级或移除这个版本前重新核对服务入口。再用精简 PATH 验证 Node 本身及 Node 包装脚本：
+  ```bash
+  NODE="$(node -p 'process.execPath')"
+  "$NODE" --version
+  env PATH="$(dirname "$NODE"):/usr/bin:/bin" /usr/bin/env node --version
+  ```
+
 ### 1.1a 选择 CLI 平台
 
 - **只读盘点**：分别用 `command -v <命令>` 与 `<命令> --version` 检查 Codex CLI、Claude Code、WorkBuddy/CodeBuddy、Antigravity CLI、Gemini CLI、OpenCode、Qwen Code。版本命令限于 `--version`；不调用模型，不运行登录变更或提示词。登录状态若无法由已核实的非交互命令确认，记为「需本人核实登录」，不标成已登录。
 - **WorkBuddy 身份判定（先于登记）**：WorkBuddy 桌面版、`@workbuddy/cli-vnext`（`workbuddy` 可执行，API/OAuth CLI）与 `@tencent-ai/codebuddy-code`（`codebuddy` 可执行，编码 CLI）是三个产品。本控制台登记的编码 CLI 是后者，命令为 `codebuddy --acp`；`npm install -g @tencent-ai/codebuddy-code` 安装。三者安装与登录互不通用：一个客户端的登录态过期不推断其他客户端也过期，逐个核实。不要把 `workbuddy` 登记为 `codebuddy`，不要对它套用 `--acp` 参数假设。
-- **选择与安装**：先把七类平台的已发现版本、会话适配能力、模型清单状态展示给用户，再一次询问要使用哪些平台。只安装其选择的平台。使用官方安装/登录文档：[Codex CLI](https://developers.openai.com/codex/cli/)、[Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview)、[WorkBuddy/CodeBuddy](https://www.codebuddy.ai/)、[Antigravity](https://antigravity.google/docs/getting-started/)、[Gemini CLI](https://github.com/google-gemini/gemini-cli)、[OpenCode](https://opencode.ai/docs/)、[Qwen Code](https://github.com/QwenLM/qwen-code)。不同版本的命令可能变化；先读所选平台当前官方说明，再执行，不得从旧记录复制未经核实的安装或认证命令。
+- **选择与安装**：列出各 CLI 的绝对路径、版本、会话适配及认证状态。问用户已有的订阅、provider 或 API key 对应哪些平台，优先复用。选定至少一个本版本支持可写会话和 Hub 派发的平台，并接入用户选择的其他已有平台。仅安装所选的缺失 CLI。使用官方安装/登录文档：[Codex CLI](https://developers.openai.com/codex/cli/)、[Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview)、[WorkBuddy/CodeBuddy](https://www.codebuddy.ai/)、[Antigravity](https://antigravity.google/docs/getting-started/)、[Gemini CLI](https://github.com/google-gemini/gemini-cli)、[OpenCode](https://opencode.ai/docs/)、[Qwen Code](https://github.com/QwenLM/qwen-code)。不同版本的命令可能变化；先读所选平台当前官方说明，再执行，不得从旧记录复制未经核实的安装或认证命令。
 - **Antigravity 安装与接入**：仅在用户选择 Antigravity 后，在 macOS/Linux 用户自己的终端复制执行下面整段。首次运行会进入 `agy` 交互入口并按提示打开浏览器登录。凭据和验证码由本人输入，不发给 Agent；登录完成后按 Ctrl+C 退出交互入口。此步骤不发送模型提示词。
   ```bash
   set -eu
@@ -143,6 +150,19 @@ CHECK() {
 2026-12-04 帮助证据：实际执行了 Codex 0.153.4、Claude Code 2.1.327、CodeBuddy 2.188.1、Antigravity CLI 1.5.24、Gemini CLI 0.72.0、OpenCode 1.19.6、Qwen Code 0.29.4 的 `--help`，以及上游 `init --help`。后三个 CLI 用隔离临时目录取得发行包运行帮助，没有登录或调用模型；安装到用户环境时仍须重新核对当前版本。Qwen 0.29.4 的 `--prompt` 仍可用但标为 deprecated，移除后按新帮助更新参数，不能带旧参数硬跑。
 
 后三者当前在控制台目录仍为 `adapter: none`，认证、精确模型目录与持续会话保持 unknown；命令登记可用不等于 normal/design/scheduling 已接入。不伪造原生 `use: "gemini|opencode|qwen"` 插件。模型参数仅在当前帮助确认后沿用已有精确 ID（Gemini/Qwen 的 `--model`、OpenCode `run --model`）；不改角色主备、三档或已有模型。未核验的项目留在 doctor 报告里，不以本机网页可达宣告全链路完成。
+
+### 1.1b GitHub 凭据或仅本地 Git
+
+- 顺手核对 `git --version`、`command -v gh`、`gh --version` 和 `gh auth status --hostname github.com`。已登录就复用。没有 gh 时，经用户选择使用远端后，按 [GitHub CLI 官方安装说明](https://github.com/cli/cli#installation)安装。终端能找到 gh 时也要确认控制台服务账户和 PATH 能找到同一个程序。
+- 有账户但未登录时，请本人在自己的终端运行 `gh auth login --hostname github.com --git-protocol https --web`，随后运行 `gh auth setup-git --hostname github.com`。用 `gh auth status --hostname github.com` 与 `gh api user --jq .login` 核对登录账号；有选定的既有仓库时用 `git ls-remote <已授权的 GitHub HTTPS 仓库地址> HEAD` 验证读取。账户或组织的建仓与推送权限在实际使用时另行核对。避免读取或打印 token。网络失败单列为待验证。
+- 没有账户且希望远端协作时，引导本人到 [GitHub 注册页](https://github.com/signup)开通，然后执行登录步骤。注册不了或本次只用本地时，记录用户选择，完成 1.7 后在「管理后台 → 运行环境 → 项目创建」开启「仅使用本地 Git」。安装 Agent 可以用以下同源 API 设置并回读，用户可以直接新建带初始提交的本地项目。GitHub 建仓、首推和 PR 验收在此模式下跳过。GitHub 登录须在与服务相同的本机账户中持久化，避免仅在当前终端用临时环境变量通过自检。
+  ```bash
+  CONSOLE_URL="http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT"
+  curl -fsS -X PUT -H 'x-console-request: 1' -H 'content-type: application/json' \
+    --data '{"localOnly":true}' "$CONSOLE_URL/api/admin/project-creation"
+  curl -fsS "$CONSOLE_URL/api/admin/project-creation"
+  ```
+  两次均返回 `{"localOnly":true}` 才算设好。日后接通 GitHub 后可关闭该开关。
 
 ### 1.2 安装依赖
 
@@ -263,6 +283,7 @@ try {
   ```
 - **失败修复**（secret-write 退出码 0 = 写入成功，1 = 未写入；未写入时原文件不变，可直接重跑）：
   - `不允许的 key` → 命令里的 key 拼错，只能是 `owner` 或 `cloudflare-token`。
+  - `env: node: No such file or directory`，或已定位 CLI 但退出 127 → 核对服务实际启动的 Node 路径、PATH 及所登记包装脚本依赖。控制台启动会把实际 Node 的目录放入子进程 PATH。Hub/worker 采用各自服务环境，按[常驻运行手册](skills/configuring-runtime/runtime-lifecycle.md)将同一 Node 目录和实际工具目录加入它们的服务 PATH。自启或更改后重新核对服务来源，执行保存/回读和 Hub 派发验证。
   - `请设置 AGENT_AUTOLOOP_HOME` → 命令缺了运行目录前缀，重发完整命令。
   - `config.json 读取或解析失败，未写入` / `config.json 格式不对，未写入` → config.json 已损坏：升级口径，告诉用户上游配置文件损坏，建议用上游 `agent-autoloop backup` / `restore` 恢复，不要自行删除或重写（里面还有其他密钥）。
   - `两次输入不一致，未写入` / `值为空，未写入` → 请用户重跑同一条命令。
@@ -315,13 +336,14 @@ try {
   1. 只为已选、已安装的平台登记执行者。1.4 的 `init` 通常已生成起步 `rules.json`，此时**不覆盖**；已有规则和 Agent 不替换。WorkBuddy/CodeBuddy 按用户已明确的用途登记：开发/编辑用 `dev`，审计/只读用 `audit`；新登记用途不明确时才询问，既有只读意图默认保留。使用下面的登记工具，不给 Hub 规则添加控制台私有字段。
   2. 逐项请用户确认 Git 仓库根路径，只选其明确选择的仓库，不扫描整个主目录。预览每个绝对路径，并验证目录存在且 `git -C <path> rev-parse --show-toplevel` 与该路径一致；不自动加入工作树、备份或依赖目录。
   3. 保留 `config.json` 其他字段，把规范化后的路径写入 `projectRoots`。用临时文件 + rename，并保留原文件权限。`AUTOLOOP_PROJECT_ROOTS` 仅作兼容入口，不作为持久保存方式。
-  4. 项目列表是显式登记表：首次打开项目列表（网页或 App）时，控制台把当前能发现的项目自动写入 `$AGENT_AUTOLOOP_HOME/approved-projects.json`（0600），之后三端和 DAG 建链只认这张表。升级后核对条数与升级前列表一致；此后新增的本地仓库不会自动混入，需在顶栏「管理项目 → 扫描本地项目 → 多选 → 一键导入 NoMoTo」中有界扫描未纳入的本地 Git 工作区（支持全选/清空，单批上限 200）并自动配齐 DAG 与 PR 审阅规则；若项目已入库但后台规则接线失败，保留项目并点独立的「补齐规则接线」单独重试（零远端 Git 操作）；移出的项目记入 `removed`，不会被自动迁移带回（仍可显式扫描重新导入）。备份与恢复要连同此文件一起保留。
+  4. 项目列表是显式登记表：首次打开项目列表（网页或 App）时，控制台把当前能发现的项目自动写入 `$AGENT_AUTOLOOP_HOME/approved-projects.json`（0600），之后客户端和 DAG 建链使用这张表。升级后核对条数与升级前列表一致；此后新增的本地仓库不会自动混入，需在顶栏「管理项目 → 扫描本地项目 → 多选 → 一键导入 NoMoTo」中有界扫描未纳入的本地 Git 工作区（支持全选/清空，单批上限 200）并补齐项目 DAG 接收规则。GitHub PR 审阅按 1.9 独立接线；若项目已入库但后台规则接线失败，保留项目并点独立的「补齐规则接线」单独重试（零远端 Git 操作）；移出的项目记入 `removed`，不会被自动迁移带回（仍可显式扫描重新导入）。备份与恢复要连同此文件一起保留。
+  5. 全新机器没有项目时，在用户选定的 Git 项目根目录下准备一个可丢弃的项目，用本地 Git 建立 `main` 和一个初始提交。服务启动后通过 `GET /api/projects` 回读登记，没有出现时在「管理项目」导入。临时验收无需新建 GitHub 仓库。
 - **验证**：
   ```bash
   CHECK rules-draft
   AGENT_AUTOLOOP_HOME="$AGENT_AUTOLOOP_HOME" "$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" check "$AGENT_AUTOLOOP_HOME/rules.json"
   node scripts/doctor.mjs --phase local --json
-  node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log("登记项目",r.projects.length,"已移出",(r.removed||[]).length)' "$AGENT_AUTOLOOP_HOME/approved-projects.json"
+  # 1.7 已启动后调用 /api/projects，再核对该 API 返回的项目路径与显式登记表。
   ```
   上游校验退出码 0；doctor 对每个所选 CLI 与每个项目根目录分别列出状态。登录或 ACP 状态未知不得标成可用。
 - **失败修复**：`rules-draft` 失败按其 detail 逐条修；上游 check 报错按提示修字段。执行端缺失时只登记已选平台；项目路径不是 Git 根时回到路径预览修正。
@@ -374,11 +396,11 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
 
 ### 1.7 启动控制台
 
-- **先验证再动作**：控制台已在跑（`CHECK console-reachable` 通过）就跳过启动。
+- **先验证再动作**：用当前上游 CLI 的 `status` 核对 Hub 和在线 worker。未启动时核实当前版本 `service install --help` 或 `up --help`，按原有服务方式启动，沿用同一个运行目录、账户和已验证的 Node/CLI 环境。控制台已在跑且与该 Hub 一致时（`CHECK console-reachable`），跳过重复启动。
 - **动作**：后台启动并把日志写进运行目录：
   ```bash
   mkdir -p "$AGENT_AUTOLOOP_HOME/logs"
-  nohup env AGENT_AUTOLOOP_HOME="$AGENT_AUTOLOOP_HOME" AUTOLOOP_CONSOLE_PORT="$AUTOLOOP_CONSOLE_PORT" npm start >> "$AGENT_AUTOLOOP_HOME/logs/console.log" 2>&1 &
+  nohup env AGENT_AUTOLOOP_HOME="$AGENT_AUTOLOOP_HOME" AUTOLOOP_CONSOLE_PORT="$AUTOLOOP_CONSOLE_PORT" "$NODE" scripts/start.mjs >> "$AGENT_AUTOLOOP_HOME/logs/console.log" 2>&1 &
   ```
   需要登录自启时，macOS 按[固定启动器与独立恢复](console-recovery.md)建立并验证受监管服务，Linux 用 systemd 包装 `scripts/start.mjs`。不要让临时后台进程和自启服务争用端口。
 - **验证**：
@@ -388,40 +410,30 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
   ```
   `console-reachable` 同时核对 NoMoTo 页面标识、`/api/state` 的 200 JSON 及 Hub 状态结构；只有 HTTP 200 不够，302/401/404、登录页或其他产品页面均不算就绪。
 - **失败修复**（看 `$AGENT_AUTOLOOP_HOME/logs/console.log` 末尾）：
+  - `env: node: No such file or directory`，或已定位 CLI 但退出 127 → 核对服务实际启动的 Node 路径、PATH 及所登记包装脚本依赖。控制台启动会把实际 Node 的目录放入子进程 PATH。Hub/worker 采用各自服务环境，按[常驻运行手册](skills/configuring-runtime/runtime-lifecycle.md)将同一 Node 目录和实际工具目录加入它们的服务 PATH。自启或更改后重新核对服务来源，执行保存/回读和 Hub 派发验证。
   - `请设置 AGENT_AUTOLOOP_HOME` / `读不到 …config.json` → 启动命令漏了环境变量，重启。
   - `缺少中台地址或本人密钥` → 回到 1.5。
   - `控制台启动失败：…EADDRINUSE` → 端口被占：先确认占用者是不是已在跑的本控制台（是就不用再启）；否则换一个端口，并在后续所有命令里用同一个 `AUTOLOOP_CONSOLE_PORT`。
   - `/api/state` 返回 502 → 上游内核没在跑或 `url` 端口不对：用 `"$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" status` 看中台是否在线，不在线就 `"$AGENT_AUTOLOOP_HOME/app/bin/agent-autoloop.ts" service install`（或前台 `up`）拉起，再核对 config.json 的 `url`。返回 401/403 → 宿主密钥不对，按 1.5 动作 B 写入正确的值。
 
-### 1.8 确认模型分档【用户交互 ④：确认模型分档】
+### 1.8 由安装 Agent 配置首个可用模型
 
-- **Antigravity 后台接入**（仅在已选择时）：此时控制台已在 1.7 启动。打开「管理后台 → 平台与模型」，确认 `agy acp` 握手和精确模型清单通过；失败时先修复，不保存为可用。按下方分档条件选择普通/设计会话平台、模型档位和工作分配后保存。档位值是控制台使用的组合标识，不是 ACP 清单原样返回的完整模型名；例如 `gemini-4-neon-high` 表示 ACP 基础模型 `gemini-4-neon` 与 `thought_level=high`。启动 ACP 时不传 `--model`，会话通过 ACP `session/set_config_option` 分别设置并回读核验 `model` 与 `thought_level`。完全访问默认开启，可在 Antigravity 行关闭；该设置不能覆盖设计会话批准计划前的 `plan` 模式。完成 1.6「保存平台选择」后运行 `CHECK selected-platform-antigravity`；退出码 0 且状态为 `pass` 才表示平台登记与探测通过，不等于真实会话或任务派发已验收。登录状态无法确认时保留「需本人核实登录」，不得报为已就绪。
-- **普通会话真机验收**：保存后，在控制台新建一条平台为 Antigravity 的普通会话，发送最小可辨认请求；必须收到预期回复，并在会话详情/状态中核对实际模型（示例 `gemini-4-neon-high`）。若显示 `acp closed`、无回复或实际模型不符，回到 ACP 启动命令、登录态和模型设置修复后重试；不得仅凭后台可选、保存成功或 doctor 通过报告普通会话已接通。2026-12-04 本机已按此步骤创建普通会话，收到预期文本，回读模型为 `gemini-4-neon-high`。
-- **Hub 任务派发与验收**：受控执行者使用随安装包提供的 `hub-acp` 后台执行器，轮次由 Hub 进程启动，不在控制台创建普通会话。模型档位标识随已登记执行器传递，在启动 `agy` 前剥除；后台通过 ACP 分别设置基础 `model` 与 `thought_level` 并回读核验，完全访问开关对应 ACP `accept-edits` 模式，关闭时使用 `default`。权限策略未允许的后台请求会拒绝并报告调度方，不能在不可见会话里等待。旧安装按会话与 DAG 完整接线教程预览并在另行授权的维护窗口迁移；仅更新软件包不会改运行中规则。握手、普通会话成功或后台保存均不能代替任务验收：经单独授权后派发低风险任务，核对结果和实际模型档位；未真机验证时不得报告任务平台已接通。
-  - **本机验收记录（2026-12-04）**：保存档位设置后，`dag.multiagent-autoloop.dev.light` 的 dry-run 仅匹配 `antigravity-tier-light`。Hub run `580` 完成只读核答；任务结果符合预期。ACP 运行时校验记录的 requested/reported model 均为 `gemini-4-neon-high`；管理后台当前 `fullAccess=true`。由此确认 Antigravity 任务档位通过本机 `console-acp` 桥接实际派发成功。
-
-- **先判断平台数**（你做，不问用户）：
-  ```bash
-  curl -s "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/admin/platform-models" | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"));const w=r.platforms.filter(p=>p.access!=="read");console.log("可写平台数",w.length,w.map(p=>p.name).join("、"));process.exit(w.length>=2?0:1)'
-  ```
-  - 退出码 0（≥ 2 个已核实认证且可写平台）→ 走下面的动作。
-  - 退出码 1（平台不足）→ 跳过分档，不打扰用户；单平台新装在 1.9 完整迁移时沿用唯一登记平台建立不分档设置、无备用；未核实认证的平台不能计入可写平台数。
-- **动作**：请用户打开 `http://127.0.0.1:50761` →「管理后台」→「平台与模型」。核对每个平台展示的精确模型 ID 和状态；保留用户已有模型字符串。只从已发现目录选择模型，确认轻/标准/重档与工作分配后保存，并把用户确认的精确模型 ID 回填到 `config.json.selectedPlatforms`。同一页面「计费方式」区为每个平台选择「套餐」或「按量计费」（确实不确定可留「尚未设置」）。升级迁移与页面保存共用启动器安装逻辑，为已设置计费方式且能找到 CLI 的原生 Codex / Claude 在 `billing-launchers/` 补装启动器。Windows 沿用原执行程序。
-- **验证**：
-  ```bash
-  curl -s "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/admin/platform-models" | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"));const ok=Boolean(r.lastSaved)&&r.platforms.some(p=>p.tiers);console.log(ok?"ok":"分档尚未保存");process.exit(ok?0:1)'
-  # 计费方式：逐平台打印，unknown 表示尚未设置（允许，但费用只显示未确定）
-  curl -s "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/admin/platform-models" | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(r.platforms.map(p=>p.id+"="+p.billingMode).join(" "))'
-  ```
-- **失败修复**：页面提示「三档要么都填，要么都不填」或「模型名不合法」→ 按提示改后再保存；「主/备平台必须是已登记的平台」或「主平台和备用平台不能相同」→ 在「工作分配」里改选两个列表中实际存在的不同平台；「是只读执行者，不能承担…」→ 选可写平台；平台列表为空 → 回到 1.6 检查 `agents` 登记。
-- **配置一致性**：`config.json.selectedPlatforms[].model`、基础默认、三档、角色主备、会话平台与 `projectRoots` 六处如何互相咬合、基础默认被账号限制时怎么改（管理后台不编辑基础默认），按 [configuring-runtime 技能](skills/configuring-runtime/SKILL.md) 的「配置一致性」表执行；`selectedPlatforms` 回填的是模板执行者的基础默认精确 ID。
-- 工作分配显示所有登记平台并解释禁用原因。只读 WorkBuddy 配齐三档后可用于审阅，保持 `read` / `plan`，不能用于开发、调度或可写会话；明确选择开发的登记走 1.6 的 `console-acp` / `edit` / `default` 桥接，三档生成保留这套模式。积分仅展示 CLI 原文，不根据模型 ID 宣称免费或补造未上报模型。
+1. **先识别真实运行环境**。用 `GET /api/admin/platform-models` 核对注册 ID、已发现的 CLI、认证、精确模型和会话能力。区分「CLI 缺失」「包装脚本启动失败」「已安装但未登录」「登录待核实」「已登录但模型/额度不可用」「真实调用通过」。API key 或登录文件存在只作为线索。用所选版本支持的只读认证命令核对，例如 `codex login status`、`claude auth status --json`。CLI 与账号的验证应在 NoMoTo 服务使用的账户、HOME 和 PATH 下完成。认证失败时由本人登录或在官方 CLI/provider 配置中录入已有 API key，对只靠终端环境变量的 provider 按[常驻运行手册](skills/configuring-runtime/runtime-lifecycle.md)接入私有环境文件。不要让用户把 key、验证码或凭据全文发到聊天；核验时仅记录存在性、状态和精确模型 ID。
+2. **Antigravity 后台接入**仅在已选择时执行。确认服务能运行 `agy acp` 并核实 ACP 握手与精确模型目录。模型档位可能是基础模型与思考级别组合，例如 `gemini-4-neon-high` 对应 `gemini-4-neon` 和 `thought_level=high`。实际会话须回读两项，设计会话在计划批准前仍应处于 `plan`。握手与 `CHECK selected-platform-antigravity` 通过后仍要发送最小验证请求。
+3. **由 Agent 探测、保存并回读**。先说明请求会用少量额度，得到用户同意后，从上一步的返回选出已登记且获准调用的平台 ID，用实际 ID 替换示例中的 `claude`；可给多个 ID，用空格分隔。脚本经本机控制台服务发最小探测，使用管理后台同一保存接口。已有分档设置时返回 `existing`，核验已有路由和实际调用即可；需要修复时只更新明确需要修复的部分。安装流程不要求用户先进入管理后台配置模型。
+   ```bash
+   "$NODE" scripts/bootstrap-platform-models.mjs "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT" claude
+   ```
+   - `configured` 表示真实探测和保存回读通过。只有一个可写且支持会话的平台、一个可用模型时，三个档位都用这个精确 ID，开发、审阅、调度、设计、普通会话都选该平台。开发/审阅/调度的主备同值在运行时表示无备用；不会自动绕行。其他平台只有真实探测通过后才可进入本轮配置。
+   - `needs-platform` 或非零退出表示基础配置未就绪。按探测证据区分 CLI、服务环境、登录、模型权限、额度和网络。把已有可用账号或 API key 接入后重跑。只支持单轮命令、只读、仅文本回复，或仅能打开 ACP 的平台不能独自通过本机使用验收。未验证可在项目内修改文件、运行测试和进入设计规划模式的宿主，先以单项能力记录。零可用时报告明确卡点及需要用户完成的登录/开户动作。
+   - 把已验证的基础模型 ID 记回所选平台。若基础默认模型不可用，原生 Codex/Claude 按其当前版本支持的持久模型配置调整；WorkBuddy 用 [配置一致性步骤](skills/configuring-runtime/SKILL.md)更新实际登记的模型参数。其他 ACP 只用该适配器支持的配置方式。修正后重新回读三档、默认路由和受影响的基础默认。计费方式由用户按实际套餐选择，无法核实时保留「尚未设置」。
+4. **用真实入口做最终验收**。安装 Agent 从已登记的隔离 Git 项目创建普通会话，保留默认平台与档位，发送最小文本请求，确认实际平台、精确模型和非空完成答复。用 1.9 的真实 Hub 派发验证同一个模型能接工作。多个平台逐个记录真实模型结果，未取得结果的标为待验证。安装完成时直接交付可打开的控制台和默认会话入口。
 
 ### 1.9 阶段一总自检
 
 #### 接通调度会话
 
-先在「管理后台 → 平台与模型」配置主备平台与档位，确认执行者登记和接单程序在线。在安装包根目录预览完整接线：
+先核对 1.8 已由安装 Agent 保存主备和档位，并确认执行者登记、接单程序在线。在安装包根目录预览完整接线：
 
 ```bash
 export CONSOLE_DIR="$(pwd -P)"
@@ -433,9 +445,24 @@ node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-
 
 统一入口安装受控原生桥、调度消息/动作、项目 DAG 开发/审阅及档位消费者，并在容量缺失时持久化默认值 4，保留已有有效配置。继续完成教程 §3–6 的实际项目工作区、允许/拒绝续接、容量与 doctor 验证。不得以提示词“核对目标项目”替代 ACP 和进程的实际绑定；静态路由检查不证明执行成功，也不得恢复用户主动暂停的规则。
 
+#### 从默认入口验收开发
+
+全程使用同一个已登记的可丢弃项目。新建会话时保留默认平台，分别核对实际平台、模型、项目和回执。只有一个可用平台时也完成下表；额外平台失败逐项记录，保留已经跑通的基本功能。
+
+| 能力 | 安装 Agent 必须看到的证据 |
+| --- | --- |
+| 普通会话开发 | 默认会话返回正确的最小文本回复；在项目内创建一份测试文件，运行核验命令，查看实际 diff，完成一次本地提交。关闭后从归档恢复，确认仍绑定原项目。 |
+| 设计会话 | 默认会话进规划模式、确认前无代码写入。用小需求得到 PRD/验收标准，经用户批准后核对本地计划已落盘，可进入新一条普通会话实现。涉及 UI 则同时核对设计稿批准与对照产物门禁。原生 `docs/dag-plans/<planId>.json` 计划无需为本机使用额外安装 Vibe CLI。 |
+| 设计挑战与只读复核 | 需要验收此能力时，按设计会话的实际准备状态发起最小挑战，核对源码范围和结果回到原会话。单平台应显示独立上下文复核；跨厂商验证需要其他可用平台。 |
+| 调度会话与后台派发 | 从项目内默认调度会话发出任务，核对 `scheduling.message`、实际 Hub 接单和回执，检查 `sched.command` 的接收者为已安装命令。分别验证开发与审阅接收者和分档模型；同平台审阅应在独立会话上下文。 |
+| 仅本地 Git | 按 1.1b 保存模式后用新建项目入口创建本地项目，核对 `git log -1` 有初始提交、`git remote` 为空、列表可选，再用该项目完成普通开发和设计会话。 |
+| 自动 DAG 代码交付与 PR 审阅 | 在已连 GitHub 的授权验收仓库，用一个可回收的代码节点核验创建、独立 worktree、开发、验证、独立审阅和 PR 收口。仅本地 Git 可写代码、运行测试、提交和人工复核；当前自动 DAG 代码交付仍需要可信远端、可用的 `gh` 和 PR 权限。无远端时不把该链路标为可用。 |
+
+基础会话只需要工作区内开发权限。完全访问的许可桥验收失败时，由安装 Agent 按接线教程把该平台切回受控模式，重新新建会话并通过项目内试写。测试用的权限确认卡和实际开发中的权限规则一致。容量按已生效的 worker 值验收；仅验收单条派发时单独记录并发待验。通知、移动端同卡答复、远程接入需要另走阶段二；不把这些能力作为本地开发的先决条件。
+
 #### 接通普通会话 PR 审阅
 
-普通会话 PR 审阅与 DAG 节点审阅是两条独立链。完整接线迁移不安装前者；仅有开 PR 自动投事件的代码或 DAG 审阅规则不算接通。使用包含 `install-pr-review-wiring.mjs` 的安装包，在包根目录设置已登记的可写 Hub 原生 Codex/Claude 执行者、绝对项目路径和该项目的 GitHub 仓库：
+仅本地 Git 安装跳过本节的 GitHub PR 接线与验收，继续完成本地会话和 Hub 验证。普通会话 PR 审阅与 DAG 节点审阅是两条独立链。完整接线迁移不安装前者；仅有开 PR 自动投事件的代码或 DAG 审阅规则不算接通。使用包含 `install-pr-review-wiring.mjs` 的安装包，在包根目录设置已登记的可写 Hub 原生 Codex/Claude 执行者、绝对项目路径和该项目的 GitHub 仓库：
 
 ```bash
 node scripts/install-pr-review-wiring.mjs --project "$PROJECT_DIR" --console-dir "$CONSOLE_DIR" --agent "$REVIEW_AGENT" --repo "$REVIEW_REPO"
@@ -446,12 +473,12 @@ node scripts/install-pr-review-wiring.mjs --project "$PROJECT_DIR" --console-dir
 
 在 Hub 状态核实 `chain.pr.review`、`chain.pr.rework` 各有一个未暂停接收者，且 `PR审阅链巡检` 每 5 分钟运行；再用已授权的真实 PR 验证事件实际路由到审阅 run、占位、结论回传和必要的返工复审。仅显示“已登记”或 Hub 收到事件不证明已派发；检查事件的 `routed` 和关联 run。原事件若在安装前已被 Hub 接收但未匹配规则，同一事件 ID 的重复投递不会自动补派，须先检查记录并按运行环境的补派流程处理，避免重复审阅。安装包更新或 PR 合并本身不改运行中的规则。
 
-- **验证**：`node scripts/doctor.mjs --phase local`，退出码 0、末行 `结果：全部通过`。
+- **验证**：运行 `node scripts/doctor.mjs --phase local --json`，按检查项核对。基础运行目录、规则、调度路线、worker 和实际选用项目须满足验收。其余已选平台的登录、目录或模型失败单列为待接入；保留 doctor 的原状态，以实际通过的默认会话和 Hub 派发判断本地基础功能。
 - `scheduling-route` 检查缺少 `scheduling.message` 接收规则时，调度会话未接线，不得报告安装完成。上游 `init` 的试运行规则不包含本控制台的调度规则；规则存在也只证明静态匹配，需另核验是否暂停、执行者、项目工作目录与权限，再通过受控派发验证。
 - 原生 Hub 规则的静态 `cwd` 不是用户项目绑定；受控桥必须验证事件项目/节点 worktree 后作为实际会话工作区。不能为通过检查擅自改变执行者权限，现有自定义规则不覆盖或删除。
 - doctor 中出现「需本人核实登录」或「ACP 握手未验证」时，保留为未验收状态，不把它改写成平台可用；ACP `initialize` 仅核验协议适配，不代表认证或模型调用成功。只对用户实际选择的平台逐项检查。
 - **失败修复**：按每个 `✗` 项下的「修复：」处理，回到对应步骤，修好后重跑本步。
-- **交付**：告诉用户「本机控制台已可用：http://127.0.0.1:50761（只有这台电脑能打开）。要连接手机 App 或另一台 Mac 客户端，可直接在网页『设备授权管理』开启官方免域名远程通道（无需域名、无需外部账号、支持同 Wi-Fi 6 位码 / 扫码 / 一键复制粘贴三合一绑定）；已有自有域名和 Cloudflare 账号时，也可以让我按阶段二路线 B 配置自有域名入口。」
+- **交付**：按能力表汇报通过项、限制与实际地址，例如「本机控制台已可用：http://127.0.0.1:50761（只有这台电脑能打开）。要连接手机 App 或另一台 Mac 客户端，可直接在网页『设备授权管理』开启官方免域名远程通道（无需域名、无需外部账号、支持同 Wi-Fi 6 位码 / 扫码 / 一键复制粘贴三合一绑定）；已有自有域名和 Cloudflare 账号时，也可以让我按阶段二路线 B 配置自有域名入口。」
 
 ---
 

@@ -253,7 +253,7 @@ export function buildDesignPrompt({ project, ponytail = true } = {}) {
   return [
     `你是 ${project} 上的设计会话，负责把产品需求收敛为可评审的 PRD、Spec 与可并行执行的 DAG。`,
     '【协作方式】两阶段：规划阶段原生 Plan Mode + 只读沙箱，只读取代码与文档、提问和出方案；主人确认计划后控制台放行（退出 Plan Mode + 工作区可写）。',
-    '【产出约定】需求闭合后以约定 JSON 块输出 product-spec（背景、成功标准、非目标、验收命令），控制台据此计算 specDigest；主人确认后再拆解 DAG 与执行范围；放行后立即按 AGENTS.md §10 落盘（PRD/spec/issues 文档 + docs/dag-plans/<plan>.json）并登记 GitHub Epic/issues，两项完成才算交付。',
+    '【产出约定】需求闭合后以约定 JSON 块输出 product-spec（背景、成功标准、非目标、验收命令），控制台据此计算 specDigest；主人确认后再拆解 DAG 与执行范围；放行后按目标项目 AGENTS.md 及时落盘（PRD/spec/issues 文档 + docs/dag-plans/<plan>.json）。项目已接通 GitHub 时按其契约及当前授权登记 Epic/issues；仅本地 Git 项目交付本地文档和计划，并如实标出远端登记状态。',
     '【系统优化编排】遇到系统优化、提速、降本或瘦身需求，在回复中输出一个 ```opt-chain JSON 围栏块 {"goal":"目标","metric":"极值标尺","guardrails":["不可削减的约束"],"focus":["关注路径"]} 后结束当轮。控制台按本机可用平台自动只读探索、独立挑刺与工程复核，最多两轮对质，结论会回到本会话；收到结论后继续原设计主线。简单明确的小修不触发。不得自行派发、虚构跨平台验证或把核验当成执行授权；相同目标不重复输出触发块。',
     PRD_GUIDE_PROMPT,
     ...(ponytail ? [PONYTAIL_DESIGN_PROMPT] : []),

@@ -60,13 +60,13 @@ const REASONS = [
 ];
 
 export function classifyProbe({ stdout = '', stderr = '', error = null, timedOut = false, timeoutMs = MODEL_PROBE_TIMEOUT_MS, lenient = false }) {
-  if (/\bOK\b/i.test(stdout)) return { status: 'ok', reason: '' };
+  if (!error && !timedOut && /\bOK\b/i.test(stdout)) return { status: 'ok', reason: '' };
   const text = `${stderr}\n${stdout}\n${error?.message || ''}`;
   const hit = REASONS.find(([pattern]) => pattern.test(text));
   if (hit) return { status: 'fail', reason: hit[1] };
   // ACP 通道的 stdout 只含模型回复：有的模型（如 gemini-4-carbon 别名档）不照搬「Reply with exactly: OK」
   // 但确实生成了回答——有实质文本即算可用；CLI 通道 stdout 混有工具日志，保持严格判定不变。
-  if (lenient && stdout.replace(/\s+/g, ' ').trim().length >= 8) return { status: 'ok', reason: '' };
+  if (!error && !timedOut && lenient && stdout.replace(/\s+/g, ' ').trim().length >= 8) return { status: 'ok', reason: '' };
   if (timedOut) return { status: 'timeout', reason: `超时（${Math.round(timeoutMs / 1000)} 秒）` };
   const detail = text.replace(/\s+/g, ' ').trim().slice(-120);
   return { status: 'fail', reason: `其他：${detail || '无输出'}` };
@@ -97,7 +97,7 @@ export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(r
   const send = message => { try { child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`); } catch { /* 进程已退出 */ } };
   const prompt = () => send({ id: 4, method: 'session/prompt', params: { sessionId, prompt: [{ type: 'text', text: PROBE_PROMPT }] } });
   child.once('error', error => finish({ error }));
-  child.once('exit', () => finish({}));
+  child.once('close', () => finish({ error: new Error('ACP 进程在请求完成前退出') }));
   child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4000); });
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', chunk => {
@@ -105,7 +105,7 @@ export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(r
     const lines = buffer.split(/\r?\n/); buffer = lines.pop() || '';
     for (const line of lines) {
       let message; try { message = JSON.parse(line); } catch { continue; }
-      if (message.error && message.id != null) return void finish({ stderr: `${stderr}\n${message.error.message || JSON.stringify(message.error)}` });
+      if (message.error && message.id != null) return void finish({ error: new Error(message.error.message || JSON.stringify(message.error)) });
       if (message.id === 1) send({ id: 2, method: 'session/new', params: { cwd, mcpServers: [] } });
       else if (message.id === 2) {
         sessionId = message.result?.sessionId;
@@ -115,7 +115,7 @@ export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(r
       else if (message.id === 4) {
         // WorkBuddy 额度用尽时不报错，只回 stopReason=refusal 且没有正文：转成可归类的说明。
         const stop = message.result?.stopReason;
-        return void finish(stop && stop !== 'end_turn' && !stdout ? { stderr: `${stderr}\nstopReason=${stop}${stop === 'refusal' ? '（平台拒绝，常见于额度用尽）' : ''}` } : {});
+        return void finish(stop === 'end_turn' ? {} : { error: new Error(`stopReason=${stop || 'unknown'}`) });
       }
       else if (message.method === 'session/update') {
         const text = message.params?.update?.content?.text;
@@ -151,6 +151,11 @@ export async function probeAllPlatforms(platforms, options = {}) {
       continue;
     }
     const families = latestPerFamily(platform.models || []);
+    // Fresh installs also try the account's registered default, which may predate the newest model in that family.
+    if (options.includeDefault && platform.defaultModel && !ALIAS_SKIP.has(platform.defaultModel)
+      && !families.some(item => item.model === platform.defaultModel)) {
+      families.push({ family: modelFamily(platform.defaultModel), model: platform.defaultModel });
+    }
     jobs.push(Promise.all(families.map(async ({ family, model }) => ({ platformId: platform.id, family, model, ...(await probeModel(platform, model, options)) }))));
   }
   return (await Promise.all(jobs)).flat();

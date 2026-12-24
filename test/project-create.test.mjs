@@ -278,6 +278,26 @@ test('并发同名：只有一个成功，其余拒绝，目录只创建一次',
   assert.equal(gh.calls.filter(c => c.args[1] === 'view').length, 1);
 });
 
+test('localOnly 严格布尔：仅本地模式不碰 gh、无 origin，返回 remote null', async () => {
+  const root = tmp('pc-root-');
+  const gh = fakeGh(tmp('pc-remote-'));
+  const result = await createProject({ name: '我的本地项目', root, gh, localOnly: true, agentsMd: true });
+  assert.equal(result.name, '我的本地项目');
+  assert.equal(result.path, path.join(root, '我的本地项目'));
+  assert.equal(result.remote, null);
+  assert.equal(gh.calls.length, 0, '仅本地模式绝不调用 gh');
+  const dir = path.join(root, '我的本地项目');
+  assert.equal(existsSync(path.join(dir, '.git')), true);
+  assert.match(git(dir, 'log', '--format=%s'), /初始/);
+  assert.equal(existsSync(path.join(dir, 'AGENTS.md')), true);
+  assert.equal(git(dir, 'remote').trim(), '', '仅本地模式不配置 origin');
+
+  // 严格布尔：非 true 的值不启用仅本地模式，中文名称仍按远端校验拒绝
+  const strict = fakeGh(tmp('pc-remote-'));
+  await assert.rejects(createProject({ name: '本地测试', root, gh: strict, localOnly: 'true' }), error => error.kind === 'validation');
+  assert.equal(strict.calls.length, 0, '校验拒绝发生在调用 gh 之前');
+});
+
 test('初始提交不依赖本机 git 身份配置', async () => {
   const root = tmp('pc-root-');
   const result = await createProject({ name: 'no-identity', root, gh: fakeGh(tmp('pc-r-')) });
@@ -294,9 +314,10 @@ async function withServer(extra, fn) {
   const hub = await fakeHub((req, res) => json(res, {}));
   const data = dataDir(); const projectsRoot = tmp('pc-proj-'); const remotes = tmp('pc-remote-');
   const calls = [];
+  writeFileSync(path.join(data, 'config.json'), JSON.stringify({ url: hub.url, owner: 'k', projectsRoot, other: 'keep' }));
   const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'k', host: '127.0.0.1', root: data, rulesFile: path.join(data, 'rules.json'), projectRoots: [projectsRoot], projectsRoot, projectCreateGh: fakeGh(remotes, { calls, ...extra }) }, false);
   const url = await listen(server);
-  try { return await fn({ base: url, projectsRoot, remotes, calls }); }
+  try { return await fn({ base: url, projectsRoot, remotes, calls, data }); }
   finally { await close(server); await close(hub.server); }
 }
 
@@ -313,6 +334,29 @@ test('POST /api/projects：创建成功后立即出现在 GET /api/projects（�
     assert.equal(created.body.remote.visibility, 'PRIVATE');
     const after = await api(base, 'GET', '/api/projects');
     assert.ok(after.body.projects.some(item => item.path === path.join(projectsRoot, 'fresh-one')));
+  });
+});
+
+test('管理后台关闭远端创建后，项目只使用本地 Git，设置原子持久化', async () => {
+  await withServer({}, async ({ base, data, calls }) => {
+    const url = '/api/admin/project-creation';
+    assert.deepEqual((await api(base, 'GET', url)).body, { localOnly: false });
+    assert.equal((await api(base, 'PUT', url, { localOnly: 'true' })).status, 400);
+    assert.equal((await api(base, 'PUT', url, { localOnly: true }, { origin: 'https://evil.example' })).status, 403);
+    assert.deepEqual((await api(base, 'PUT', url, { localOnly: true })).body, { localOnly: true });
+    assert.equal(loadConsoleConfig(data).projectLocalOnly, true);
+    assert.equal(JSON.parse(readFileSync(path.join(data, 'config.json'))).other, 'keep');
+    assert.equal((await api(base, 'GET', '/api/projects')).body.localOnly, true);
+    const created = await api(base, 'POST', '/api/projects', { name: '本地运行', visibility: 'public' });
+    assert.equal(created.status, 201);
+    assert.equal(created.body.remote, null);
+    assert.equal(git(created.body.project.path, 'remote'), '');
+    assert.equal(calls.length, 0);
+    assert.equal((await api(base, 'POST', '/api/projects', { name: '本地运行', retryRemote: true })).status, 409);
+    assert.equal((await api(base, 'PUT', url, { localOnly: false })).status, 200);
+    assert.equal((await api(base, 'POST', '/api/projects', { name: 'local-form-stale', localOnly: true })).status, 409);
+    assert.equal(calls.length, 0);
+    assert.equal((await api(base, 'POST', '/api/projects', { name: 'remote-mode-restored' })).status, 201);
   });
 });
 
