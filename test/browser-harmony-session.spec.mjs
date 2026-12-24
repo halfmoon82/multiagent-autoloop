@@ -33,6 +33,25 @@ export async function runHarmonySessionSpec({ page, url, repoA, designSession, s
   assert.equal(outerSessionCheck.hasChallengeBtn, true, '外屏会话详情应保留 100 倍挑战入口');
   assert.equal(outerSessionCheck.hasApproveBtn, true, '外屏设计会话应保留放行落盘入口');
 
+  const backBottom = await page.evaluate(async () => {
+    const log = document.querySelector('#session-workspace .chat-log');
+    const filler = document.createElement('div');
+    filler.style.height = '1800px';
+    filler.style.flex = 'none';
+    log.prepend(filler);
+    log.scrollTop = 0;
+    log.dispatchEvent(new Event('scroll'));
+    const button = document.querySelector('[data-harmony-back-bottom]');
+    const visible = Boolean(button && !button.hidden && button.getBoundingClientRect().height);
+    button?.click();
+    await new Promise(resolve => setTimeout(resolve, 80));
+    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 4;
+    const hidden = Boolean(button?.hidden);
+    filler.remove();
+    return { visible, atBottom, hidden };
+  });
+  assert.deepEqual(backBottom, { visible: true, atBottom: true, hidden: true }, '上翻显示回到底部，点击回到底部后隐藏');
+
   for (const viewport of [{ width: 1264, height: 1848 }, { width: 2584, height: 1828 }]) {
     await page.setViewportSize(viewport);
     const focusResult = await page.evaluate(async () => {
