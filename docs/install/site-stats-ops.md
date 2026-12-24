@@ -39,7 +39,7 @@
 # 只拉日志、算数、渲染到本地目录核对（不上传）
 node scripts/site-stats-sync.mjs --out-dir <核对目录> --json
 
-# 定时任务用：拉日志 → 渲染两页 → 上传两页（no-cache，回读校验）
+# 定时任务用：拉日志 → 以 OSS 线上两页为底只换统计栏 → 上传两页（no-cache，回读校验）
 node scripts/site-stats-sync.mjs --publish --log-file ~/Library/Logs/nomoto-site-stats.log
 
 # 回溯某时间之后的日志（仍受幂等保护）
@@ -50,7 +50,11 @@ node scripts/site-publish.mjs --dry-run --out-dir <核对目录>
 node scripts/site-publish.mjs --confirm-publish
 ```
 
-- 页面模板本身不被改写；渲染结果只写 `--out-dir` 或直接上传。
+- 页面模板本身不被改写；`--out-dir` 预览始终用本地模板渲染。
+- `--publish` 先从站点桶读取当前线上 `index.html` / `en.html`，只替换 `<!-- STATS:BEGIN -->…<!-- STATS:END -->` 统计栏后上传，不会把线上新版整页回退成本地旧模板：
+  - 只有 OSS 上该页不存在（HTTP 404，首次初始化）才回落用本地模板；
+  - 读取线上页失败（如 503、网络错误）或线上页缺少统计栏成对标记时直接报错中止，不用本地模板覆盖；
+  - 整站改版、上传 `robots.txt` 等仍走 `site-publish.mjs --confirm-publish`（或发布流水线的整站发布）。
 - 上传后逐个回读比对字节与 SHA-256；不一致时把上一版传回去并报错。统计库不回滚。
 
 ## 4. 预算
