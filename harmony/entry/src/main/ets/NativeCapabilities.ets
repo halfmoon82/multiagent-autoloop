@@ -9,7 +9,7 @@ import { asset } from '@kit.AssetStoreKit';
 import { scanBarcode, scanCore, detectBarcode } from '@kit.ScanKit';
 import { picker, fileIo, fileUri } from '@kit.CoreFileKit';
 import { systemShare } from '@kit.ShareKit';
-import { uniformTypeDescriptor } from '@kit.ArkData';
+import { preferences, uniformTypeDescriptor } from '@kit.ArkData';
 import { vibrator } from '@kit.SensorServiceKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { decodeHarmonyUtf8, encodeHarmonyUtf8 } from './HarmonyTunnelClient';
@@ -100,6 +100,7 @@ export interface RevokeCredentialResult {
   ok: boolean;
   elapsedMs: number;
   abortedStreams: number;
+  error?: string;
 }
 
 export interface PushRegistrationPayload {
@@ -147,15 +148,40 @@ export interface HarmonyUpdateCheckResult {
 export interface DevicePreferencesState {
   platform: string;
   bundleName: string;
-  biometricEnabled: boolean;
+  startupLockEnabled: boolean;
   fontScale: number;
   harmonySelfClassification: HarmonySelfClassification;
 }
 
 export interface DevicePreferencesUpdateResult {
   ok: boolean;
-  biometricEnabled: boolean;
+  startupLockEnabled: boolean;
   fontScale: number;
+  code?: string;
+  error?: string;
+}
+
+export interface StartupLockSnapshot {
+  ready: boolean;
+  enabled: boolean;
+  promptedVersion: string;
+  fontScale: number;
+}
+
+export type PreferenceValue = string | number | boolean;
+
+export interface PreferencesStoreLike {
+  get: (key: string, defValue: PreferenceValue) => Promise<PreferenceValue>;
+  put: (key: string, value: PreferenceValue) => Promise<void>;
+  flush: () => Promise<void>;
+}
+
+export interface PreferencesApiLike {
+  open: () => Promise<PreferencesStoreLike>;
+}
+
+interface PreferencesOptionsLike {
+  name: string;
 }
 
 export interface NativeBridgeInvokeParams {
@@ -172,6 +198,8 @@ export interface NativeBridgeInvokeParams {
   currentVersion?: string;
   biometricEnabled?: boolean;
   fontScale?: number;
+  startupLockEnabled?: boolean;
+  startupLockSkip?: boolean;
   action?: OperationAuthAction;
   targetId?: string;
   label?: string;
@@ -241,6 +269,7 @@ export interface UserAuthApiLike {
   AuthTrustLevel?: AuthTrustLevelTable;
   UserAuthResultCode?: UserAuthResultCodeTable;
   getUserAuthInstance?: (authParam: UserAuthParamLike, widgetParam: UserAuthWidgetParamLike) => UserAuthInstanceLike;
+  getAvailableStatus?: (authType: number, authTrustLevel: number) => number | void | Promise<number | void>;
 }
 
 export interface AssetTagTable {
@@ -417,6 +446,8 @@ export interface NativeCapabilitiesDeps {
   abilityContext?: common.UIAbilityContext;
   tunnelClient?: HarmonyTunnelClient;
   userAuthApi?: UserAuthApiLike;
+  preferencesApi?: PreferencesApiLike;
+  hasSystemCredential?: () => boolean | Promise<boolean>;
   assetApi?: AssetApiLike;
   pushApi?: PushApiLike;
   notificationApi?: NotificationManagerApiLike;
@@ -435,9 +466,13 @@ export interface NativeCapabilitiesBridge {
   isTrustedMainFrame: (frame: BridgeFrameContext | null | undefined) => boolean;
   assertTrustedMainFrame: (frame: BridgeFrameContext | null | undefined) => void;
   canAccess: () => boolean;
+  ready: Promise<void>;
+  getStartupLockState: () => StartupLockSnapshot;
+  getFontScale: () => number;
   getCachedDeviceToken: (consoleId: string) => string | null;
   hydrateConsoleCredential: (consoleId: string) => Promise<string | null>;
   authenticateBiometric: (frame: BridgeFrameContext) => Promise<BiometricAuthResult>;
+  verifySystemAuth: (frame: BridgeFrameContext, title?: string) => Promise<BiometricAuthResult>;
   authenticateOperationBiometric: (frame: BridgeFrameContext, req: OperationAuthRequest) => Promise<BiometricAuthResult>;
   storeConsoleCredential: (frame: BridgeFrameContext, consoleId: string, deviceToken: string) => Promise<BridgeAckResult>;
   readConsoleCredential: (frame: BridgeFrameContext, consoleId: string) => Promise<string | null>;
@@ -969,9 +1004,23 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
   };
   // 仅用于已从硬件 AssetStore 读取/写入后的同步协议桥头部注入缓存；持久化权威源始终为硬件 AssetStoreKit
   const hydratedTokenCache = new Map<string, string>();
+  const STARTUP_PREFS_NAME = 'nomoto_startup_lock';
+  const KEY_LOCK_ENABLED = 'startupLockEnabled';
+  const KEY_PROMPTED_VERSION = 'startupLockPromptedVersion';
+  const KEY_FONT_SCALE = 'fontScale';
+  const SUPPORTED_FONT_SCALES: number[] = [0.95, 1, 1.15, 1.25, 1.35];
   let unlocked = false;
-  let biometricEnabled = true;
+  let startupLockEnabled = false;
+  let startupLockPromptedVersion = '';
+  let startupPrefsLoaded = false;
   let fontScale = 1;
+  const memPrefsMap = new Map<string, PreferenceValue>();
+  const memPrefsStore: PreferencesStoreLike = {
+    get: async (key: string, defValue: PreferenceValue): Promise<PreferenceValue> => memPrefsMap.has(key) ? (memPrefsMap.get(key) as PreferenceValue) : defValue,
+    put: async (key: string, value: PreferenceValue): Promise<void> => { memPrefsMap.set(key, value); },
+    flush: async (): Promise<void> => {},
+  };
+  let prefsStore: PreferencesStoreLike = memPrefsStore;
   let harmonySelfClassification: HarmonySelfClassification = 'unconfigured';
 
   const injectedAsset = deps?.assetApi;
@@ -1098,11 +1147,11 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
   };
 
   const canAccess = (): boolean => {
-    return !biometricEnabled || unlocked;
+    return startupPrefsLoaded && (!startupLockEnabled || unlocked);
   };
 
   const getCachedDeviceToken = (consoleId: string): string | null => {
-    if (biometricEnabled && !unlocked) return null;
+    if (!startupPrefsLoaded || (startupLockEnabled && !unlocked)) return null;
     return hydratedTokenCache.get(String(consoleId ?? '').trim()) ?? null;
   };
 
@@ -1112,16 +1161,128 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     return readHardwareCredential(cleanId);
   };
 
+  const performSystemAuth = async (title?: string): Promise<BiometricAuthResult> => {
+    if (deps?.biometricVerify) return deps.biometricVerify();
+    if (deps?.userAuthApi) return verifyWithInjectedUserAuth(deps.userAuthApi, title);
+    return verifyWithNativeUserAuthKit(title);
+  };
+
+  const isPermissionDeniedError = (err: Error): boolean => {
+    const code = Number((err as BusinessError)?.code || 0);
+    return code === 201;
+  };
+
+  const checkSystemCredential = async (): Promise<boolean> => {
+    if (deps?.hasSystemCredential) {
+      try { return Boolean(await deps.hasSystemCredential()); } catch { return true; }
+    }
+    const trustLevel = deps?.userAuthApi?.AuthTrustLevel?.ATL3 ?? 30000;
+    const pinType = deps?.userAuthApi?.UserAuthType?.PIN ?? 1;
+    const fingerType = deps?.userAuthApi?.UserAuthType?.FINGERPRINT ?? 4;
+    const faceType = deps?.userAuthApi?.UserAuthType?.FACE ?? 2;
+    const types: number[] = [pinType, fingerType, faceType];
+    if (deps?.userAuthApi && typeof deps.userAuthApi.getAvailableStatus === 'function') {
+      const fn = deps.userAuthApi.getAvailableStatus;
+      for (let i = 0; i < types.length; i += 1) {
+        try {
+          const out = await fn(types[i], trustLevel);
+          return typeof out === 'number' ? out === 0 : true;
+        } catch (err) {
+          if (isPermissionDeniedError(err as Error)) return true;
+        }
+      }
+      return false;
+    }
+    const nativeTypes: userAuth.UserAuthType[] = [userAuth.UserAuthType.PIN, userAuth.UserAuthType.FINGERPRINT, userAuth.UserAuthType.FACE];
+    for (let i = 0; i < nativeTypes.length; i += 1) {
+      try { userAuth.getAvailableStatus(nativeTypes[i], userAuth.AuthTrustLevel.ATL3); return true; }
+      catch (err) { if (isPermissionDeniedError(err as Error)) return true; }
+    }
+    return false;
+  };
+
+  const openPreferencesStore = async (): Promise<PreferencesStoreLike | null> => {
+    if (deps?.preferencesApi) {
+      try { return await deps.preferencesApi.open(); } catch (err) { console.error('[startup-prefs] open failed', String((err as Error)?.message || err)); return null; }
+    }
+    if (deps?.abilityContext || deps?.context) {
+      try {
+        const ctx = (deps.abilityContext || deps.context) as common.UIAbilityContext;
+        const opt: PreferencesOptionsLike = { name: STARTUP_PREFS_NAME };
+        const raw = await preferences.getPreferences(ctx, opt);
+        const adapter: PreferencesStoreLike = {
+          get: async (key: string, defValue: PreferenceValue): Promise<PreferenceValue> => {
+            const v = await raw.get(key, defValue);
+            return (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') ? v : defValue;
+          },
+          put: async (key: string, value: PreferenceValue): Promise<void> => { await raw.put(key, value); },
+          flush: async (): Promise<void> => { await raw.flush(); },
+        };
+        return adapter;
+      } catch (err) {
+        console.error('[startup-prefs] native open failed', String((err as Error)?.message || err));
+        return null;
+      }
+    }
+    return null;
+  };
+
+  const loadStartupPreferences = async (): Promise<void> => {
+    const opened = await openPreferencesStore();
+    if (opened) prefsStore = opened;
+    try {
+      const enabledVal = await prefsStore.get(KEY_LOCK_ENABLED, false);
+      const promptVal = await prefsStore.get(KEY_PROMPTED_VERSION, '');
+      const fontVal = await prefsStore.get(KEY_FONT_SCALE, 1);
+      startupLockEnabled = typeof enabledVal === 'boolean' ? enabledVal : false;
+      startupLockPromptedVersion = typeof promptVal === 'string' ? promptVal : '';
+      fontScale = typeof fontVal === 'number' && SUPPORTED_FONT_SCALES.indexOf(fontVal) >= 0 ? fontVal : 1;
+    } catch (err) {
+      // 读取持久化失败按关闭处理（宁可默认不锁也不把人锁死），记日志。
+      console.error('[startup-prefs] read failed, fallback to unlocked default', String((err as Error)?.message || err));
+      startupLockEnabled = false;
+      startupLockPromptedVersion = '';
+      fontScale = 1;
+    }
+    startupPrefsLoaded = true;
+  };
+
+  const persistStartupPreferences = async (enabled: boolean, prompted: string, scale: number): Promise<boolean> => {
+    try {
+      await prefsStore.put(KEY_LOCK_ENABLED, enabled);
+      await prefsStore.put(KEY_PROMPTED_VERSION, prompted);
+      await prefsStore.put(KEY_FONT_SCALE, scale);
+      await prefsStore.flush();
+      return true;
+    } catch (err) {
+      console.error('[startup-prefs] write failed', String((err as Error)?.message || err));
+      return false;
+    }
+  };
+
+  const startupPrefsReady = loadStartupPreferences();
+
+  const getStartupLockState = (): StartupLockSnapshot => {
+    const snap: StartupLockSnapshot = {
+      ready: startupPrefsLoaded,
+      enabled: startupLockEnabled,
+      promptedVersion: startupLockPromptedVersion,
+      fontScale: fontScale,
+    };
+    return snap;
+  };
+
+  const getFontScale = (): number => fontScale;
+
+  const verifySystemAuth = async (frame: BridgeFrameContext, title?: string): Promise<BiometricAuthResult> => {
+    assertTrustedMainFrame(frame);
+    return performSystemAuth(title);
+  };
+
   const authenticateBiometric = async (frame: BridgeFrameContext): Promise<BiometricAuthResult> => {
     assertTrustedMainFrame(frame);
-    let res: BiometricAuthResult;
-    if (deps?.biometricVerify) {
-      res = await deps.biometricVerify();
-    } else if (deps?.userAuthApi) {
-      res = await verifyWithInjectedUserAuth(deps.userAuthApi);
-    } else {
-      res = await verifyWithNativeUserAuthKit();
-    }
+    await startupPrefsReady;
+    const res = await performSystemAuth();
     unlocked = Boolean(res.ok);
     if (res.error) {
       const outWithErr: BiometricAuthResult = { ok: unlocked, method: res.method ?? 'FACE', error: res.error };
@@ -1467,10 +1628,11 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
 
   const getDevicePreferences = async (frame: BridgeFrameContext): Promise<DevicePreferencesState> => {
     assertTrustedMainFrame(frame);
+    await startupPrefsReady;
     const state: DevicePreferencesState = {
       platform: HARMONY_PUSH_PLATFORM,
       bundleName: 'cool.autoloop.console.hm',
-      biometricEnabled: biometricEnabled,
+      startupLockEnabled: startupLockEnabled,
       fontScale: fontScale,
       harmonySelfClassification: harmonySelfClassification,
     };
@@ -1482,20 +1644,52 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     prefs: NativeBridgeInvokeParams,
   ): Promise<DevicePreferencesUpdateResult> => {
     assertTrustedMainFrame(frame);
-    if (typeof prefs.biometricEnabled === 'boolean') {
-      biometricEnabled = prefs.biometricEnabled;
+    await startupPrefsReady;
+    let nextEnabled = startupLockEnabled;
+    let nextPrompted = startupLockPromptedVersion;
+    const nextFont = typeof prefs.fontScale === 'number' && SUPPORTED_FONT_SCALES.indexOf(prefs.fontScale) >= 0 ? prefs.fontScale : fontScale;
+    let nextUnlocked = unlocked;
+
+    if (prefs.startupLockEnabled === true && !startupLockEnabled) {
+      const hasCredential = await checkSystemCredential();
+      if (!hasCredential) {
+        const noCred: DevicePreferencesUpdateResult = { ok: false, code: 'NO_SYSTEM_CREDENTIAL', error: '请先为设备设置锁屏密码', startupLockEnabled: false, fontScale: nextFont };
+        return noCred;
+      }
+      const auth = await performSystemAuth('开启启动锁验证');
+      if (!auth.ok) {
+        const authFail: DevicePreferencesUpdateResult = { ok: false, code: 'AUTH_FAILED', error: '未完成验证，启动锁未开启', startupLockEnabled: false, fontScale: nextFont };
+        return authFail;
+      }
+      nextEnabled = true;
+      nextPrompted = HARMONY_APP_VERSION;
+      nextUnlocked = true;
+    } else if (prefs.startupLockEnabled === false && startupLockEnabled) {
+      if (!canAccess()) {
+        const lockedErr: DevicePreferencesUpdateResult = { ok: false, code: 'LOCKED', error: '请先解锁后再关闭启动锁', startupLockEnabled: true, fontScale: nextFont };
+        return lockedErr;
+      }
+      nextEnabled = false;
+      nextPrompted = HARMONY_APP_VERSION;
+      nextUnlocked = true;
     }
-    if (typeof prefs.fontScale === 'number' && prefs.fontScale >= 0.85 && prefs.fontScale <= 1.35) {
-      fontScale = prefs.fontScale;
+    if (prefs.startupLockSkip === true && !nextEnabled) {
+      nextPrompted = HARMONY_APP_VERSION;
+      nextUnlocked = true;
     }
-    const updated: DevicePreferencesUpdateResult = {
-      ok: true,
-      biometricEnabled: biometricEnabled,
-      fontScale: fontScale,
-    };
+
+    const saved = await persistStartupPreferences(nextEnabled, nextPrompted, nextFont);
+    if (!saved) {
+      const saveErr: DevicePreferencesUpdateResult = { ok: false, code: 'SAVE_FAILED', error: '本机偏好保存失败，请重试', startupLockEnabled: startupLockEnabled, fontScale: fontScale };
+      return saveErr;
+    }
+    startupLockEnabled = nextEnabled;
+    startupLockPromptedVersion = nextPrompted;
+    fontScale = nextFont;
+    unlocked = nextUnlocked;
+    const updated: DevicePreferencesUpdateResult = { ok: true, startupLockEnabled: startupLockEnabled, fontScale: fontScale };
     return updated;
   };
-
 
   const readArtifactPreview = async (
     frame: BridgeFrameContext,
@@ -1814,9 +2008,13 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     isTrustedMainFrame: isTrustedMainFrame,
     assertTrustedMainFrame: assertTrustedMainFrame,
     canAccess: canAccess,
+    ready: startupPrefsReady,
+    getStartupLockState: getStartupLockState,
+    getFontScale: getFontScale,
     getCachedDeviceToken: getCachedDeviceToken,
     hydrateConsoleCredential: hydrateConsoleCredential,
     authenticateBiometric: authenticateBiometric,
+    verifySystemAuth: verifySystemAuth,
     authenticateOperationBiometric: authenticateOperationBiometric,
     storeConsoleCredential: storeConsoleCredential,
     readConsoleCredential: readConsoleCredential,

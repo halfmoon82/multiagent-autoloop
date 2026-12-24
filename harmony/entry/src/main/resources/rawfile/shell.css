@@ -120,3 +120,8 @@ button { cursor: pointer; }
 
 /* 主人 2026-12-23 拍板：手机版顶栏不要通知按钮（含原生壳弹层展开时的顶行胶囊） */
 #btn-notify-perm{display:none!important}
+
+.bind-modes { display: flex; gap: 8px; margin: 4px 0 0; }
+.bind-modes .active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+
+.startup-guide-actions { display: flex; flex-direction: column; gap: 8px; align-items: stretch; }

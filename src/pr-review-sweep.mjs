@@ -18,8 +18,19 @@ import {
   prNumberFromEventId, prNumberFromSubject, prNumberFromText, repoAliasesFor, repoFromRemote, resolvePrRoute, reviewRoundsExhausted, sameRepo,
 } from './pr-review-chain.mjs';
 import { parseHubReviewHolder } from './review-claim.mjs';
+import { resolveExecutable } from './platform-probe.mjs';
 import { readFinalMessage } from './run-output.mjs';
 import { hubRequest, postReviewRequestEvent } from './hub.mjs';
+
+/** 解析 gh 可执行文件路径：优先 AUTOLOOP_GH，其次按 PATH 与常见安装目录（含 Homebrew）查找可执行文件。 */
+export function resolveGhExecutable(env = process.env, { resolve = resolveExecutable } = {}) {
+  const explicit = String(env?.AUTOLOOP_GH ?? '').trim();
+  if (explicit) {
+    if (explicit.includes(path.sep)) return explicit;
+    return resolve(explicit, env)?.path || explicit;
+  }
+  return resolve('gh', env)?.path || 'gh';
+}
 
 export const SWEEP_STATE_FILE = 'pr-review-chain-state.json';
 export const CLAIM_RELEASE_AUDIT_FILE = 'pr-review-claim-releases.jsonl';
@@ -107,8 +118,7 @@ export function checkSweepVersion({ scriptDir = DEFAULT_SCRIPT_DIR, root = null,
       }
     }
   }
-  if (!currentVersion && root) {
-    const releasesDir = path.join(root, 'releases');
+  const scanReleasesDir = releasesDir => {
     try {
       for (const entry of readdirSync(releasesDir, { withFileTypes: true })) {
         if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
@@ -121,6 +131,23 @@ export function checkSweepVersion({ scriptDir = DEFAULT_SCRIPT_DIR, root = null,
         }
       }
     } catch { /* 无 releases 目录时跳过 */ }
+  };
+  if (!currentVersion && root) scanReleasesDir(path.join(root, 'releases'));
+  if (!explicit && resolvedScriptDir && path.basename(path.dirname(resolvedScriptDir)) === 'releases') {
+    const siblingReleases = path.dirname(resolvedScriptDir);
+    const rootReleases = root ? normalizeDirPath(path.join(root, 'releases')) : null;
+    if (normalizeDirPath(siblingReleases) !== rootReleases) {
+      if (!currentVersion) {
+        const siblingCurrent = path.join(siblingReleases, 'current');
+        const ver = readPackageVersion(siblingCurrent);
+        if (ver) {
+          currentVersion = ver;
+          currentDir = normalizeDirPath(siblingCurrent) || siblingCurrent;
+          currentSource = 'releases/current';
+        }
+      }
+      if (!currentVersion) scanReleasesDir(siblingReleases);
+    }
   }
   if (rawRules && typeof rawRules === 'object') {
     const dirs = new Set();
@@ -1069,7 +1096,8 @@ export function recordRegisteredPr(root, { repo, pr, branch, session = null, pro
 export function createConsoleReviewDispatch(config, { lookupPr = null, readRules = null, log = line => console.error(line) } = {}) {
   const doLookupPr = lookupPr || (async ({ target, repo, cwd }) => {
     const ghArgs = ['pr', 'view', ...(target ? [String(target)] : []), '--json', 'number,headRefOid,headRefName,title,url', ...(repo ? ['--repo', repo] : [])];
-    const { stdout } = await execFileAsync(process.env.AUTOLOOP_GH || 'gh', ghArgs, { cwd: cwd || config.root, timeout: 30000, maxBuffer: 1024 * 1024 });
+    const safeCwd = cwd && existsSync(cwd) ? cwd : (config?.root && existsSync(config.root) ? config.root : process.cwd());
+    const { stdout } = await execFileAsync(resolveGhExecutable(process.env), ghArgs, { cwd: safeCwd, timeout: 30000, maxBuffer: 1024 * 1024 });
     const pr = JSON.parse(String(stdout || '{}'));
     const match = /github\.com\/([^/]+\/[^/]+)\/pull\//.exec(String(pr.url || ''));
     return pr?.number ? { number: pr.number, headSha: pr.headRefOid, headRefName: pr.headRefName, title: pr.title, repo: match ? match[1] : repo || null } : null;
@@ -1499,8 +1527,8 @@ export function createPrReviewSweeper({
           if (initialHead) { trackedEntry.lastReviewedHead = initialHead; delete trackedEntry.reviewHeadPending; }
           else trackedEntry.reviewHeadPending = true;
         }
-        result.requested.push(pr.number);
-        log(`[pr-review-chain] 已登记审阅：${repo} PR #${pr.number}（会话 ${String(effectiveSession).slice(0, 8)}${author.resolvedFromWorker ? '，已由调度轮解析' : ''}，规则 ${route.reviewRule}）`);
+        if (!postedReview?.duplicate) result.requested.push(pr.number);
+        log(`[pr-review-chain] ${postedReview?.duplicate ? '已同步追踪（Hub 已登记重复事件）' : '已登记审阅'}：${repo} PR #${pr.number}（会话 ${String(effectiveSession).slice(0, 8)}${author.resolvedFromWorker ? '，已由调度轮解析' : ''}，规则 ${route.reviewRule}）`);
       }
 
       // 2. 回传：审阅/返工 run 完成 → 唤醒作者会话；CHANGES 串返工，REWORK-DONE 串复审。
@@ -1711,8 +1739,10 @@ export function createPrReviewSweeper({
               event.id = `${event.id}:reconcile-${run.id}`;
               event.summary = `PR #${number} 旧结论对账后对新提交重新审阅`;
               // 投递失败保留原 unknown 记录，下轮重试对账（不能删记录，否则下轮会按旧 findings 派返工）。
-              try { await postEvent(event); }
+              let postedReconcile = null;
+              try { postedReconcile = await postEvent(event); }
               catch (error) { result.errors.push(`${item.repo} PR #${number}：对账重审投递失败：${error.message}`); continue; }
+              notePostedEvent(item, event, postedReconcile);
               item.reviewHead = currentHead; delete item.reviewHeadPending;
               item.lastHealAt = at;
               result.healed.push(number);
@@ -2002,8 +2032,10 @@ export function createPrReviewSweeper({
           });
           event.id = `${event.id}:stuck-retry-${retries + 1}`;
           event.summary = `PR #${item.number} 审阅僵死已重投（第 ${retries + 1} 次）`;
-          try { await postEvent(event); }
+          let postedStuckRetry = null;
+          try { postedStuckRetry = await postEvent(event); }
           catch (error) { result.errors.push(`${item.repo} PR #${item.number}：僵死重投失败：${error.message}`); continue; }
+          notePostedEvent(item, event, postedStuckRetry);
           item.stuckRetry = { count: retries + 1, at }; item.lastHealAt = at;
           result.healed.push(item.number);
           log(`[pr-review-chain] 审阅僵死自愈：${item.repo} PR #${item.number} 取消 run ${stuck.id}，按同 head 重投（第 ${retries + 1} 次）`);
@@ -2039,13 +2071,14 @@ export function createPrReviewSweeper({
           if (isOverLimit) {
             if (item.overLimitStopped || item.overLimitReviewHead === head) continue;
             const nextRound = roundNum + 1;
+            const overLimitEvent = buildReviewRequest({
+              repo: item.repo, pr: item.number, branch: item.branch, headSha: head, session: item.session, project: item.project,
+              round: nextRound, type: route.reviewType, subject: route.subject(item.number),
+              overLimit: true,
+              ...(item.priorReview ? { priorReview: item.priorReview } : {}),
+            });
             try {
-              await postEvent(buildReviewRequest({
-                repo: item.repo, pr: item.number, branch: item.branch, headSha: head, session: item.session, project: item.project,
-                round: nextRound, type: route.reviewType, subject: route.subject(item.number),
-                overLimit: true,
-                ...(item.priorReview ? { priorReview: item.priorReview } : {}),
-              }));
+              notePostedEvent(item, overLimitEvent, await postEvent(overLimitEvent));
             } catch (error) { result.errors.push(`${item.repo} PR #${item.number}：超限复审投递失败：${error.message}`); continue; }
             item.round = nextRound; item.reviewHead = head; item.overLimitReviewHead = head; item.overLimitReviewActive = true;
             item.lastHealAt = at; item.reheadAt = at; delete item.emptyReworkNotifiedHead;
@@ -2053,12 +2086,13 @@ export function createPrReviewSweeper({
             log(`[pr-review-chain] 超限后 head 前进自愈：${item.repo} PR #${item.number} 对新提交 ${String(head).slice(0, 8)} 发起超限复审（第 ${nextRound} 轮）`);
             continue;
           }
+          const headEvent = buildReviewRequest({
+            repo: item.repo, pr: item.number, branch: item.branch, headSha: head, session: item.session, project: item.project,
+            round: roundNum, type: route.reviewType, subject: route.subject(item.number),
+            ...(roundNum >= 2 && item.priorReview ? { priorReview: item.priorReview } : {}),
+          });
           try {
-            await postEvent(buildReviewRequest({
-              repo: item.repo, pr: item.number, branch: item.branch, headSha: head, session: item.session, project: item.project,
-              round: roundNum, type: route.reviewType, subject: route.subject(item.number),
-              ...(roundNum >= 2 && item.priorReview ? { priorReview: item.priorReview } : {}),
-            }));
+            notePostedEvent(item, headEvent, await postEvent(headEvent));
           } catch (error) { result.errors.push(`${item.repo} PR #${item.number}：新提交重派审阅失败：${error.message}`); continue; }
           item.reviewHead = head; item.lastHealAt = at; item.reheadAt = at; delete item.emptyReworkNotifiedHead;
           result.healed.push(item.number);
@@ -2087,8 +2121,10 @@ export function createPrReviewSweeper({
         const event = buildReviewRequest({ repo: item.repo, pr: item.number, branch: item.branch, headSha: head || `merge-retry-${retries + 1}`, session: item.session, project: item.project, round: Number(item.round) || 1, type: route.reviewType, subject: route.subject(item.number) });
         event.id = `${event.id}:merge-retry-${retries + 1}`; // 同 head 的原始 ID 已被 Hub 去重，重试要换新 ID
         event.summary = `PR #${item.number} 审阅通过未合并，重派合并（第 ${retries + 1} 次）`;
-        try { await postEvent(event); }
+        let postedMergeRetry = null;
+        try { postedMergeRetry = await postEvent(event); }
         catch (error) { result.errors.push(`${item.repo} PR #${item.number}：合并重试投递失败：${error.message}`); continue; }
+        notePostedEvent(item, event, postedMergeRetry);
         item.mergeRetry = { count: retries + 1, at }; item.lastHealAt = at;
         result.healed.push(item.number);
         log(`[pr-review-chain] 合并未完成自愈：${item.repo} PR #${item.number} 重派合并审阅（第 ${retries + 1} 次）`);

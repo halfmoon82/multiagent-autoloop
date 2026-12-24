@@ -34,7 +34,7 @@
 | `src/hub.mjs` | Autoloop Hub 请求、超时和错误转换 | 路由级参数校验、任意 URL 代理 |
 | `src/rules.mjs` | 规则表单转换、草稿校验和原子替换 | Agent 权限定义、目标项目执行 |
 | `src/scheduling-session.mjs` | 本地 Codex/已登记 ACP 会话启动、模式核验、状态与关闭 | 浏览器直接启动进程、绕过控制台权限矩阵 |
-| `src/ponytail-guide.mjs` | 开发/设计/审阅三段纯提示词契约（最小完备改动、复用阶梯、实证审阅与 P3 精简边界） | 运行时副作用、UI 开关、权限裁定、上游内核改写 |
+| `src/ponytail-guide.mjs` | 开发/设计/审阅与上下文/工具调用纪律纯提示词契约（最小完备改动、复用阶梯、实证审阅与 P3 精简边界、跨平台上下文效率） | 运行时副作用、UI 开关、权限裁定、上游内核改写 |
 | `src/session-permission.mjs` / `src/session-codex-home.mjs` | 按 kind 的权限裁定矩阵；会话专用 CODEX_HOME（强制 on-request） | 不继承用户全局 approval_policy，不信任提示词护栏 |
 | `src/session-archive.mjs` | 调度会话写穿存档（console-sessions/）与继续提示词拼装 | ACP 进程恢复、会话业务逻辑 |
 | `src/protected-push.mjs` | 文档级小修直推 main/master 的 git 证据核验（docs/** 与根 Markdown，fail closed） | 权限矩阵裁定、feature 分支推送放行 |
@@ -118,6 +118,7 @@ npm run test:browser
 - `main` 是稳定线；功能开发使用 `feat/<topic>`，修复使用 `fix/<topic>`。
 - 小步原子提交，提交信息说明架构意图和验证证据；不把无关格式化混入行为修改。
 - 并行 AI 修改使用独立 worktree；不得同时编辑同一目录。
+- 普通会话遇到大任务应自行拆批持续推进，获授权且具备能力时可派 worker；不得仅凭预估容量不足停止或让用户决定工程分档。确实无法完成时如实报告已完成、障碍和未验证项；DAG worker 依派发回执契约向调度侧反馈。
 - 派发必开 worktree（硬约束，2026-11-14 多起共享 checkout 碰撞事故后确立）：任何 worker 会话（AI 开发/改造任务）必须先 `git worktree add .worktrees/<任务名> -b feat/<topic>` 开局（任务名 kebab-case ASCII）、在 worktree 内开发与提交，禁止在共享 checkout（仓库主 checkout）直接开发；监工派发 prompt 必须显式写入该指令；主 checkout 常驻 main，只保留给控制台服务运行与文档级小修。会话收尾须回收 worktree（合并后 archive/remove）。违反此约束造成的碰撞（分支被切走、垃圾文件混入提交、服务部署被堵）由当事会话负责清理。
 - 会话内命令 cwd 纪律（2026-12-02 主人多次被确认卡打扰后确立）：worker/审阅等被派发会话的所有命令 cwd 必须落在项目工作区内——审阅用 detached worktree 也建在 `.worktrees/` 下，临时文件写 worktree 内或项目内临时路径，不写 `/tmp`；命令不串链（串链触发 mutating 剥离预授权）。cwd 越出项目工作区会命中控制台权限层 fail-safe（`src/session-permission.mjs`），每条命令都向主人弹确认卡；派发 prompt 必须显式写入本条。
 - 提交前运行适用测试、`git diff --check`、敏感信息扫描，并审阅 staged diff。

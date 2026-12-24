@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -23,7 +24,7 @@ test('普通会话不伪造问题区，消息可见且可直接发送', { skip }
   t.after(async()=>{await browser.close();await close(server);await close(hub.server);rmSync(root,{recursive:true,force:true});});
   const page=await browser.newPage({viewport:{width:390,height:844}});
   await page.addInitScript(()=>{let stored=null;window.AutoloopSecureStorage={async get(){return stored;},async set(v){stored=v;},async remove(){stored=null;}};window.AutoloopBiometric={async verify(){return true;}};});
-  await page.goto(`${url}/mobile/`);await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);await page.locator('#bind-submit').click();await page.locator('#unlock').click();await page.locator('[data-tab="sessions"]').click();await page.locator('.sessions-item').click();
+  await page.goto(`${url}/mobile/`);await page.locator('#bind-tab-remote').click();await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding('admin', { vpn: { route: url, peerId: 'normal-peer', fp: 'normal-fingerprint' } }).qrPayload));await page.locator('#bind-submit').click();await page.locator('#unlock').click();await page.locator('[data-tab="sessions"]').click();await page.locator('.sessions-item').click();
   assert.match(await page.locator('.sessions-message').innerText(), /这是普通会话的真实回复。/);
   assert.equal(await page.locator('text=当前会话没有需要回答的事项').count(), 0, '普通会话不得显示假问题提示');
   await page.locator('.sessions-composer-input').fill('请继续回复');await page.locator('.sessions-composer-input').press('Enter');

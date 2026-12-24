@@ -19,6 +19,8 @@
 
 “待调度处理”默认由调度方推进，不能把所有开放卡片直接转嫁给用户。
 
+普通会话遇到较大任务时自行拆批并持续推进；具备派发能力且已获授权时可派 worker。不得仅凭预估单轮容量不足停止或让用户选择工程分档；确实无法完成时如实说明已完成内容、障碍和未验证项。DAG worker 按节点派发回执反馈实际障碍，由调度侧决定后续处理。
+
 ## 升级给用户的最小门禁（2026-11-14 收紧）
 
 用户是产品经理，只决策产品类问题（另加两类必经升级：用户独有凭据、穷举失败）；工程实现一律由调度方自行决定、执行并担责。
@@ -217,7 +219,8 @@ Agent 或改写成只读提示词。否定豁免只认紧邻动词的禁止（�
   `--patterns` 整体替换。编译失败、网络错误等**非额度失败不触发**，并打断同一 agent+model 的连续命中。
 - 同一 agent+model 连续 3 次额度命中（`--threshold` 可配）才自动登记：调 `recordDetour`，
   经 `withStateLock` 原子改派备选、失败回滚 `rules.json`，写穿 `detours.json` 留 `.bak`；
-  控制台 `/api/detours` 可见（展示经 `publicDetour` 剥掉探测命令）。已有同 agent+model 在途绕行则幂等跳过。
+  控制台 `/api/detours` 可见（展示经 `publicDetour` 剥掉探测命令）。同一执行者兼做多类工作时，
+  按 `coord/review/dev` 分别登记、分别核实和回归；已有某一类在途绕行只跳过它已覆盖的规则，其他类仍补登。
 - §12 必填字段全部由证据自动写入：`origin: auto-scan`、被拦 agent/model、`blockedAt` 时间、
   `evidence`（命中模式 + 各轮 `run <id>「证据原文」` + 最近命中时间）、被改派规则及原派发。
 - 探测命令按 Agent 而异：显式 `--probe` 优先；未传时按 `scripts/detour-probe.mjs` 的
@@ -228,7 +231,7 @@ Agent 或改写成只读提示词。否定豁免只认紧邻动词的禁止（�
 cron 规则模板 JSON（`to` 用 `command` 类无模型执行者，prompt 只汇报，不自行改规则）。
 **启用前必须先在 `agents` 里登记同名执行者**（如
 `"quota-scan":{"use":"command","command":["sh","-c","AGENT_AUTOLOOP_HOME=<root> node <repo>/scripts/quota-scan.mjs --json"],"access":"read"}`，
-`"detour-verify":{...verify-all...}`），否则 rules.json 保存校验会因 `to` 未注册而失败。
+`"detour-verify":{...detour.mjs verify...}`），否则 rules.json 保存校验会因 `to` 未注册而失败。
 
 ```json
 {
@@ -250,7 +253,9 @@ cron 规则模板 JSON（`to` 用 `command` 类无模型执行者，prompt 只�
 - 退出码约定（cron 据此判断是否告警）：`0`=核实完成或无到期项；`1`=至少一条探测未通过或处理出错；
   `2`=用法或配置错误（如 `--timeout` 非法）。`--json` 输出 `{due,ok,failed,errors,skipped,results,notes,exitCode}`。
   没有探测命令的登记计为跳过而非失败（提示用 `revert` 人工回归），不把跳过伪装成"已通过恢复"。
-- 旧 `verify` 保持兼容语义：只有处理出错才退出 1，探测未通过仍退出 0；cron 一律用 `verify-all`。
+- 旧 `verify` 保持兼容语义：只有处理出错才退出 1，探测未通过仍退出 0。中台的 `command`
+  执行者会把非零退出记为整轮失败，因此中台规则模板使用 `verify`，让“额度尚未恢复”保留为正常等待；
+  需要按未恢复状态告警的系统 cron 才使用 `verify-all`。
 
 cron 规则模板（每 30 分钟，提示词只调用 verify 并汇报，不手工改规则）：
 
@@ -260,7 +265,7 @@ cron 规则模板（每 30 分钟，提示词只调用 verify 并汇报，不手
   "when": { "cron": "*/30 * * * *" },
   "to": "detour-verify",
   "cwd": "<AGENT_AUTOLOOP_HOME>",
-  "prompt": "无模型核实：只运行 detour.mjs verify-all，按退出码汇报（0=全部核实完成，1=仍有未恢复，2=配置错误）；不要手工改 rules.json 或 detours.json，也不要跳过探测直接 revert。",
+  "prompt": "无模型核实：只运行 detour.mjs verify；探到恢复就自动回归，尚未恢复则保持绕行并正常结束；不要手工改 rules.json 或 detours.json，也不要跳过探测直接 revert。",
   "resume": false
 }
 ```

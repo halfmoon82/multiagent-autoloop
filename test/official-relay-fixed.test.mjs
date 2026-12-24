@@ -91,6 +91,30 @@ function makeFakeHostFactory(calls) {
   };
 }
 
+test('本机 Mac 获取一次性绑定码不依赖中转，跨站与代理转发请求被拒绝', async t => {
+  const root = makeTempDir(t);
+  const server = createConsoleServer({ hubUrl: 'http://127.0.0.1:1', ownerKey: 'fixture', root, rulesFile: writeMinimalRules(root) }, false);
+  const origin = await listen(server);
+  t.after(() => closeServer(server));
+  const headers = { 'content-type': 'application/json', 'x-console-request': '1' };
+  const response = await fetch(`${origin}/api/devices/bindings`, { method: 'POST', headers, body: JSON.stringify({ mode: 'local' }) });
+  assert.equal(response.status, 201);
+  assert.match((await response.json()).qrPayload, /^autoloop:\/\/bind\?token=[0-9a-f]{64}$/);
+  for (const extra of [
+    { origin: 'https://evil.example' },
+    { 'x-forwarded-for': '203.0.113.9' },
+    { 'x-forwarded-host': 'evil.example' },
+    { forwarded: 'for=203.0.113.9' },
+  ]) {
+    const denied = await fetch(`${origin}/api/devices/bindings`, {
+      method: 'POST',
+      headers: { ...headers, ...extra },
+      body: JSON.stringify({ mode: 'local' }),
+    });
+    assert.equal(denied.status, 403);
+  }
+});
+
 test('默认服务端固定官方中转地址并支持省略、清空或规范等价地址启用与关闭', async t => {
   const root = makeTempDir(t);
   const rulesFile = writeMinimalRules(root);

@@ -578,16 +578,60 @@ const WEB_STATS_TEXT = Object.freeze({
   },
 });
 
+const RELAY_STATS_POLL_SCRIPT = String.raw`<script>
+(function(){
+  if (typeof window === 'undefined' || typeof document === 'undefined' || typeof fetch !== 'function') return;
+  function fmtInt(n){ return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+  function fmtStamp(iso){
+    var ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return null;
+    var s = new Date(ms + 28800000).toISOString();
+    return s.slice(0, 10) + ' ' + s.slice(11, 16) + '（UTC+8）';
+  }
+  function setStat(key, val){ var el = document.querySelector('[data-stat="' + key + '"]'); if (el) el.textContent = val; }
+  function refresh(){
+    return fetch('/relay-stats.json?t=' + Date.now(), { cache: 'no-store', credentials: 'omit' }).then(function(r){
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function(d){
+      if (!d || typeof d !== 'object') return;
+      var on = Number(d.online), reg = Number(d.registered);
+      if (Number.isInteger(on) && on >= 0 && on <= 1000000000) setStat('relay-online', fmtInt(on));
+      if (Number.isInteger(reg) && reg >= 0 && reg <= 1000000000) setStat('relay-registered', fmtInt(reg));
+      var stamp = fmtStamp(d.onlineUpdatedAt);
+      if (stamp) setStat('relay-updated', stamp);
+    }).catch(function(){});
+  }
+  refresh();
+  window.setInterval(refresh, 30000);
+})();
+</script>`;
+
+function relayCountHtml(value) {
+  return Number.isInteger(value) && value >= 0 ? formatCount(value) : '—';
+}
+
 function renderWebStatsBarHtml(summary, lang) {
-  const t = WEB_STATS_TEXT[lang === 'en' ? 'en' : 'zh'];
+  const isEn = lang === 'en';
+  const t = WEB_STATS_TEXT[isEn ? 'en' : 'zh'];
+  const relay = summary.relay && typeof summary.relay === 'object' ? summary.relay : null;
+  const onlineHtml = relayCountHtml(relay?.online);
+  const registeredHtml = relayCountHtml(relay?.registered);
+  const relayOnlineSpan = isEn
+    ? `<span style="padding:2px 10px;border-radius:999px;background:#e6f4ee"><b data-stat="relay-online">${onlineHtml}</b> online via official relay</span>`
+    : `<span style="padding:2px 10px;border-radius:999px;background:#e6f4ee"><b data-stat="relay-online">${onlineHtml}</b> 台官方中转在线</span>`;
+  const relayRegisteredSpan = isEn
+    ? `<span><b data-stat="relay-registered">${registeredHtml}</b> registered in total</span>`
+    : `<span>累计注册 <b data-stat="relay-registered">${registeredHtml}</b> 台</span>`;
+  const relayStampLabel = isEn ? 'Relay data as of' : '中转数据更新于';
   const lines = [
     '<div class="stats-bar" role="status">',
     `          <strong>${t.title}</strong>`,
-    `          <span class="stats-numbers"><span><b data-stat="people">${formatCount(summary.people)}</b> ${t.people}</span><span><b data-stat="downloads">${formatCount(summary.downloads)}</b> ${t.downloads}</span><span><b data-stat="today">${formatCount(summary.today)}</b> ${t.today}</span></span>`,
-    `          <small>${t.asOf} <span data-stat="updated">${t.updated(summary.updatedAt)}</span> · ${t.footnote}<a href="#download">${t.refresh}</a></small>`,
+    `          <span class="stats-numbers"><span><b data-stat="people">${formatCount(summary.people)}</b> ${t.people}</span><span><b data-stat="downloads">${formatCount(summary.downloads)}</b> ${t.downloads}</span><span><b data-stat="today">${formatCount(summary.today)}</b> ${t.today}</span>${relayOnlineSpan}${relayRegisteredSpan}</span>`,
+    `          <small>${t.asOf} <span data-stat="updated">${t.updated(summary.updatedAt)}</span> · ${relayStampLabel} <span data-stat="relay-updated">${t.updated(relay?.onlineUpdatedAt || null)}</span> · ${t.footnote}<a href="#download">${t.refresh}</a></small>`,
   ];
   if (summary.budget?.exhausted) lines.push(`          <small data-stat="budget">${t.exhausted}</small>`);
-  lines.push('        </div>');
+  lines.push('        </div>', RELAY_STATS_POLL_SCRIPT);
   return lines.join('\n');
 }
 

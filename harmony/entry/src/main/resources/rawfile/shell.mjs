@@ -3,24 +3,90 @@
 
 const SIX_DIGIT_RE = /^\d{6}$/;
 const BARE_TOKEN_RE = /^[0-9a-f]{64}$/i;
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
-export function isValidHarmonyBindInput(raw) {
-  if (typeof raw !== 'string') return false;
-  const value = raw.trim();
-  if (!value) return false;
-  if (BARE_TOKEN_RE.test(value)) return true;
-  if (value.startsWith('autoloop://bind')) {
+function isSafeBindOrigin(raw, { allowTrailingSlash = false } = {}) {
+  if (typeof raw !== 'string' || !raw || /[\s\\\x00-\x1f\x7f]/.test(raw)) return false;
+  const normalized = allowTrailingSlash && raw.endsWith('/') ? raw.slice(0, -1) : raw;
+  if (typeof URL === 'function') {
     try {
-      const parsed = new URL(value);
-      const token = (parsed.searchParams.get('token') || '').trim();
-      return parsed.protocol === 'autoloop:' && parsed.hostname === 'bind' && BARE_TOKEN_RE.test(token);
+      const url = new URL(normalized);
+      if (url.username || url.password || url.search || url.hash || url.pathname !== '/') return false;
+      if (url.port && (Number(url.port) < 1 || Number(url.port) > 65535)) return false;
+      if (normalized !== url.origin) return false;
+      const local = LOOPBACK_HOSTS.has(url.hostname.toLowerCase());
+      return url.protocol === 'https:' || (local && url.protocol === 'http:');
     } catch {
       return false;
     }
   }
+  // ArkWeb 可能缺少全局 URL；仅接受规范 origin（https 或本机回环 http，端口 1..65535）。
+  const match = /^(https?):\/\/([a-z0-9._-]+|\[[0-9a-f:]+\])(?::([0-9]{1,5}))?$/i.exec(normalized);
+  if (!match) return false;
+  if (match[3] !== undefined) {
+    const port = Number(match[3]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  }
+  const scheme = match[1].toLowerCase();
+  const host = match[2].toLowerCase();
+  if (host.startsWith('.') || host.endsWith('.') || host.includes('..')) return false;
+  return scheme === 'https' || (scheme === 'http' && LOOPBACK_HOSTS.has(host));
+}
+
+function sanitizeBindError(err, fallback) {
+  const raw = typeof err === 'string' ? err : String(err?.message || '');
+  const text = raw.trim();
+  if (!text) return fallback;
+  if (/autoloop:\/\/bind|#bind=|[0-9a-f]{64}/i.test(text)) {
+    const cleaned = text
+      .replace(/autoloop:\/\/bind\S*/gi, '[绑定码已隐藏]')
+      .replace(/https?:\/\/\S*#bind=[0-9a-f]{64}\S*/gi, '[绑定码已隐藏]')
+      .replace(/[0-9a-f]{64}/gi, '[令牌已隐藏]')
+      .trim();
+    return cleaned || fallback;
+  }
+  return text;
+}
+
+function formatQrUnavailableError(code, fallback) {
+  if (code === 'SCAN_KIT_UNAVAILABLE') return '当前设备相机或扫码能力不可用';
+  if (code === 'PHOTO_PICKER_UNAVAILABLE') return '当前设备相册或图片识码能力不可用';
+  if (code === 'PICK_CANCELLED') return '已取消选择图片';
+  return sanitizeBindError(code, fallback);
+}
+
+export function unbindConfirmStep(currentArmedId, clickedId) {
+  if (currentArmedId === clickedId) return { armedId: null, confirmed: true };
+  return { armedId: clickedId, confirmed: false };
+}
+
+export function isValidHarmonyBindInput(raw) {
+  if (typeof raw !== 'string') return false;
+  const value = raw.trim();
+  if (!value || /[\s\\\x00-\x1f\x7f]/.test(value)) return false;
+  if (!value.startsWith('autoloop://bind?')) {
+    const marker = '/mobile/#bind=';
+    const idx = value.indexOf(marker);
+    if (idx < 1) return false;
+    const originPart = value.slice(0, idx);
+    const tokenPart = value.slice(idx + marker.length);
+    return BARE_TOKEN_RE.test(tokenPart) && isSafeBindOrigin(originPart);
+  }
+  if (value.includes('#')) return false;
   try {
-    const webUrl = new URL(value);
-    return /^#bind=[0-9a-f]{64}$/i.test(webUrl.hash) && !webUrl.username && !webUrl.password;
+    const fields = new Map();
+    for (const item of value.slice('autoloop://bind?'.length).split('&')) {
+      const split = item.indexOf('=');
+      if (split < 1) return false;
+      const key = decodeURIComponent(item.slice(0, split));
+      if (!['route', 'peer', 'fp', 'token'].includes(key) || fields.has(key)) return false;
+      fields.set(key, decodeURIComponent(item.slice(split + 1)));
+    }
+    return fields.size === 4
+      && isSafeBindOrigin(fields.get('route'), { allowTrailingSlash: true })
+      && /^[A-Za-z0-9._:-]{1,128}$/.test(fields.get('peer') || '')
+      && /^[A-Za-z0-9._:-]{1,128}$/.test(fields.get('fp') || '')
+      && BARE_TOKEN_RE.test(fields.get('token') || '');
   } catch {
     return false;
   }
@@ -76,6 +142,13 @@ export function buildArtifactPreviewSrcdoc(html) {
   if (/<head\b[^>]*>/i.test(source)) return source.replace(/<head\b[^>]*>/i, tag => `${tag}${cspMeta}`);
   if (/<html\b[^>]*>/i.test(source)) return source.replace(/<html\b[^>]*>/i, tag => `${tag}<head>${cspMeta}</head>`);
   return `${cspMeta}${source}`;
+}
+
+export function harmonyShellScreen(state) {
+  if (!state || state.startupReady === false) return 'loading';
+  if (state.startupGuideNeeded) return 'guide';
+  if (!state.unlocked) return 'locked';
+  return 'main';
 }
 
 export function createHarmonyShellController({ bridge }) {
@@ -146,10 +219,36 @@ export function mountHarmonyShellDom() {
   const $ = id => document.getElementById(id);
 
   let showBindOverlay = false;
-  let discoveredWifiHost = { host: '', tcpPort: 0, consoleName: '' };
+  let lastPendingBindUri = '';
   let notificationEnabled = null;
   let notificationBusy = false;
   let consoleOptionsSig = '';
+  let pendingUnbindId = null;
+  let unbindConfirmTimer = null;
+  const clearUnbindConfirm = () => {
+    if (unbindConfirmTimer) clearTimeout(unbindConfirmTimer);
+    unbindConfirmTimer = null;
+  };
+
+  function setBindMode(remote) {
+    const wifi = $('bind-wifi');
+    const form = $('bind-form');
+    const wifiTab = $('bind-mode-wifi');
+    const remoteTab = $('bind-mode-remote');
+    if (wifi) wifi.hidden = remote;
+    if (form) form.hidden = !remote;
+    wifiTab?.setAttribute('aria-selected', String(!remote));
+    remoteTab?.setAttribute('aria-selected', String(remote));
+    wifiTab?.classList.toggle('active', !remote);
+    remoteTab?.classList.toggle('active', remote);
+  }
+  $('bind-mode-wifi')?.addEventListener('click', () => setBindMode(false));
+  $('bind-mode-remote')?.addEventListener('click', () => setBindMode(true));
+
+  function rememberPendingBindUri() {
+    const pending = ctrl.getShellState()?.pendingBindUri;
+    if (pending) lastPendingBindUri = String(pending);
+  }
 
   function renderNotificationPill() {
     if (typeof document === 'undefined') return;
@@ -189,13 +288,36 @@ export function mountHarmonyShellDom() {
     const tabs = Array.isArray(state.tabs) ? state.tabs : [];
     const activeTab = tabs.find(t => t.consoleId === state.activeConsoleId) || null;
 
+    const bindInput = $('input-bind-code');
+    if (state.pendingBindUri && state.pendingBindUri !== lastPendingBindUri && bindInput && document.activeElement !== bindInput) {
+      // 正在输入/编辑绑定码时不覆盖用户草稿
+      bindInput.value = state.pendingBindUri;
+      lastPendingBindUri = state.pendingBindUri;
+      showBindOverlay = true;
+      setBindMode(true);
+    }
+
+    const screen = harmonyShellScreen(state);
+    const viewLoading = $('view-startup-loading');
+    const viewGuide = $('view-startup-guide');
     const viewLocked = $('view-locked');
     const viewBind = $('view-bind-console');
     const hostSlot = $('arkweb-host-slot');
-    if (viewLocked) viewLocked.hidden = Boolean(state.unlocked);
-    const shouldShowBind = state.unlocked && (tabs.length === 0 || showBindOverlay);
+    if (viewLoading) viewLoading.hidden = screen !== 'loading';
+    if (viewGuide) viewGuide.hidden = screen !== 'guide';
+    if (viewLocked) viewLocked.hidden = screen !== 'locked';
+    const shouldShowBind = screen === 'main' && (tabs.length === 0 || showBindOverlay);
     if (viewBind) viewBind.hidden = !shouldShowBind;
-    if (hostSlot) hostSlot.hidden = !state.unlocked || shouldShowBind || !activeTab;
+    if (hostSlot) hostSlot.hidden = screen !== 'main' || shouldShowBind || !activeTab;
+    if (screen !== 'main') {
+      if (prefsPanel) prefsPanel.hidden = true;
+      if (downloadsPopup) downloadsPopup.hidden = true;
+      if (previewPanel) previewPanel.hidden = true;
+    }
+    if (screen !== 'locked') {
+      const lockStatus = $('unlock-status');
+      if (lockStatus && screen !== 'loading') lockStatus.textContent = '';
+    }
     syncOverlayExpansion();
 
     const consoleSelect = $('shell-console-select');
@@ -209,12 +331,12 @@ export function mountHarmonyShellDom() {
       consoleSelect.value = showBindOverlay ? '' : state.activeConsoleId || '';
     }
     const tabbar = $('tabbar');
-    if (tabbar) tabbar.hidden = Boolean(state.unlocked && activeTab && !showBindOverlay && !state.shellOverlayExpanded);
+    if (tabbar) tabbar.hidden = screen !== 'main' || Boolean(activeTab && !showBindOverlay && !state.shellOverlayExpanded);
 
     const offlineBanner = $('offline-banner');
     const offlineText = $('offline-banner-text');
     if (offlineBanner) {
-      offlineBanner.hidden = !activeTab || !activeTab.offline;
+      offlineBanner.hidden = screen !== 'main' || !activeTab || !activeTab.offline;
       if (activeTab?.offline && offlineText) {
         // 离线计时统一（PRD R1）：原生侧满约 15 秒才置 offline；按原因写手机网络不通或控制台没有回应。
         offlineText.textContent = globalThis.navigator?.onLine === false
@@ -243,21 +365,28 @@ export function mountHarmonyShellDom() {
         const revokeBtn = document.createElement('button');
         revokeBtn.type = 'button';
         revokeBtn.className = 'btn-sm';
-        revokeBtn.textContent = '解绑';
+        const armed = pendingUnbindId === tab.consoleId;
+        revokeBtn.dataset.confirm = armed ? '1' : '';
+        revokeBtn.textContent = armed ? '确认解绑？' : '解绑';
         revokeBtn.addEventListener('click', async () => {
-          await ctrl.unbindConsole(tab.consoleId);
+          const step = unbindConfirmStep(pendingUnbindId, tab.consoleId);
+          clearUnbindConfirm();
+          pendingUnbindId = step.armedId;
+          if (!step.confirmed) {
+            unbindConfirmTimer = setTimeout(() => {
+              pendingUnbindId = null;
+              unbindConfirmTimer = null;
+              renderShellState();
+            }, 4000);
+            renderShellState();
+            return;
+          }
+          try { await ctrl.unbindConsole(tab.consoleId); } catch { /* 撤销失败保留列表供重试 */ }
           renderShellState();
         });
         row.append(openBtn, revokeBtn);
         consoleList.appendChild(row);
       }
-    }
-
-    const bindInput = $('input-bind-code');
-    if (state.pendingBindUri && bindInput && document.activeElement !== bindInput && bindInput.value !== state.pendingBindUri) {
-      // 正在输入/编辑绑定码时不覆盖用户草稿
-      bindInput.value = state.pendingBindUri;
-      showBindOverlay = true;
     }
   }
 
@@ -325,61 +454,85 @@ export function mountHarmonyShellDom() {
 
   $('btn-switch-tab')?.addEventListener('click', showConsolePicker);
 
-  $('btn-wifi-discover')?.addEventListener('click', async () => {
-    const bindStatus = $('bind-status');
-    try {
-      const found = await ctrl.discoverWifiConsoles();
-      discoveredWifiHost = { host: found?.host || '', tcpPort: Number(found?.tcpPort || 0), consoleName: String(found?.consoleName || '') };
-      if (bindStatus) bindStatus.textContent = `已发现同 Wi-Fi 控制台 ${found?.consoleName || discoveredWifiHost.host}，请输入 6 位对位码`;
-    } catch (err) {
-      if (bindStatus) bindStatus.textContent = err?.message || '未发现已开启配对窗口的同 Wi-Fi 控制台';
-    }
-  });
-
   $('btn-wifi-bind')?.addEventListener('click', async () => {
     const bindStatus = $('bind-status');
     try {
+      if (!isValidSixDigitPin($('input-wifi-pin')?.value || '')) {
+        throw new Error('请输入电脑屏幕上的 6 位数字对位码');
+      }
+      if (bindStatus) bindStatus.textContent = '正在查找同一 Wi-Fi 的控制台…';
+      const found = await ctrl.discoverWifiConsoles();
+      const host = found?.host || '';
+      const tcpPort = Number(found?.tcpPort || 0);
+      const consoleName = String(found?.consoleName || '');
+      if (!host || !tcpPort) {
+        throw new Error('未发现已开启配对的控制台');
+      }
       await ctrl.bindByWifiPin({
         pairCode: $('input-wifi-pin')?.value || '',
         deviceName: $('input-device-name')?.value || 'HUAWEI Pura X Max',
-        host: discoveredWifiHost.host,
-        tcpPort: discoveredWifiHost.tcpPort,
-        consoleName: ($('input-console-alias')?.value || '').trim() || discoveredWifiHost.consoleName,
+        host,
+        tcpPort,
+        consoleName: ($('input-console-alias')?.value || '').trim() || consoleName,
       });
+      if ($('input-wifi-pin')) $('input-wifi-pin').value = '';
       showBindOverlay = false;
       if (bindStatus) bindStatus.textContent = '同 Wi-Fi 6 位码绑定成功';
       renderShellState();
     } catch (err) {
-      if (bindStatus) bindStatus.textContent = err?.message || '6 位码绑定失败';
+      if (bindStatus) bindStatus.textContent = sanitizeBindError(err, '6 位码绑定失败');
     }
   });
 
   $('btn-paste-bind')?.addEventListener('click', async () => {
+    const bindStatus = $('bind-status');
     try {
       const clip = await navigator.clipboard?.readText?.();
-      if (clip && $('input-bind-code')) $('input-bind-code').value = clip.trim();
-    } catch { /* 剪贴板不可读时保持手动粘贴 */ }
+      const text = typeof clip === 'string' ? clip.trim() : '';
+      if (text && $('input-bind-code')) {
+        $('input-bind-code').value = text;
+        rememberPendingBindUri();
+        if (bindStatus) bindStatus.textContent = '已粘贴绑定码，点连接完成绑定';
+      } else if (bindStatus) {
+        bindStatus.textContent = '剪贴板为空，请先复制绑定码';
+      }
+    } catch {
+      if (bindStatus) bindStatus.textContent = '剪贴板暂不可读，请长按输入框手动粘贴';
+    }
   });
 
   $('btn-scan-qr')?.addEventListener('click', async () => {
     const bindStatus = $('bind-status');
-    const scanned = await ctrl.scanQrCode();
-    if (scanned?.ok && scanned.bindCode && $('input-bind-code')) {
-      $('input-bind-code').value = scanned.bindCode;
-      if (bindStatus) bindStatus.textContent = '已识别绑定二维码';
-    } else if (bindStatus) {
-      bindStatus.textContent = `扫码未成功：${scanned?.error || '未识别到有效绑定码'}`;
+    try {
+      const scanned = await ctrl.scanQrCode();
+      if (scanned?.ok && scanned.bindCode && $('input-bind-code')) {
+        $('input-bind-code').value = scanned.bindCode;
+        rememberPendingBindUri();
+        setBindMode(true);
+        if (bindStatus) bindStatus.textContent = '已识别绑定二维码';
+      } else if (bindStatus) {
+        bindStatus.textContent = `扫码未成功：${formatQrUnavailableError(scanned?.error, '未识别到有效绑定码')}`;
+      }
+    } catch (err) {
+      if (bindStatus) bindStatus.textContent = `扫码未成功：${sanitizeBindError(err, '扫码能力不可用')}`;
     }
   });
 
   $('btn-pick-qr')?.addEventListener('click', async () => {
     const bindStatus = $('bind-status');
-    const picked = await ctrl.pickQrFromGallery();
-    if (picked?.ok && picked.bindCode && $('input-bind-code')) {
-      $('input-bind-code').value = picked.bindCode;
-      if (bindStatus) bindStatus.textContent = '已从图片识别绑定二维码';
-    } else if (bindStatus) {
-      bindStatus.textContent = `识码未成功：${picked?.error || '未识别到有效绑定码'}`;
+    try {
+      const picked = await ctrl.pickQrFromGallery();
+      if (picked?.ok && picked.bindCode && $('input-bind-code')) {
+        $('input-bind-code').value = picked.bindCode;
+        rememberPendingBindUri();
+        setBindMode(true);
+        if (bindStatus) bindStatus.textContent = '已从图片识别绑定二维码';
+      } else if (bindStatus) {
+        const reason = formatQrUnavailableError(picked?.error, '未识别到有效绑定码');
+        bindStatus.textContent = picked?.error === 'PICK_CANCELLED' ? reason : `识码未成功：${reason}`;
+      }
+    } catch (err) {
+      if (bindStatus) bindStatus.textContent = `识码未成功：${sanitizeBindError(err, '选图识码能力不可用')}`;
     }
   });
 
@@ -392,11 +545,12 @@ export function mountHarmonyShellDom() {
         deviceName: $('input-device-name')?.value || 'HUAWEI Pura X Max',
         consoleName: $('input-console-alias')?.value || '',
       });
+      if ($('input-bind-code')) $('input-bind-code').value = '';
       showBindOverlay = false;
       if (bindStatus) bindStatus.textContent = '绑定成功';
       renderShellState();
     } catch (err) {
-      if (bindStatus) bindStatus.textContent = err?.message || '绑定失败';
+      if (bindStatus) bindStatus.textContent = sanitizeBindError(err, '绑定失败');
     }
   });
 
@@ -562,8 +716,11 @@ export function mountHarmonyShellDom() {
     if (!prefsPanel.hidden) {
       try {
         const prefs = await ctrl.getDevicePreferences();
-        if ($('chk-biometric') && typeof prefs?.biometricEnabled === 'boolean') {
-          $('chk-biometric').checked = prefs.biometricEnabled;
+        if ($('chk-startup-lock') && typeof prefs?.startupLockEnabled === 'boolean') {
+          $('chk-startup-lock').checked = prefs.startupLockEnabled;
+        }
+        if ($('sel-font-scale') && typeof prefs?.fontScale === 'number') {
+          $('sel-font-scale').value = String(prefs.fontScale);
         }
         if ($('harmony-push-classification')) {
           $('harmony-push-classification').textContent = formatSelfClassificationText(prefs?.harmonySelfClassification);
@@ -575,11 +732,51 @@ export function mountHarmonyShellDom() {
     if (prefsPanel) prefsPanel.hidden = true;
     syncOverlayExpansion();
   });
-  $('chk-biometric')?.addEventListener('change', async ev => {
-    await ctrl.setDevicePreferences({ biometricEnabled: Boolean(ev.target?.checked) });
+  $('btn-startup-lock-enable')?.addEventListener('click', async () => {
+    const statusEl = $('startup-guide-status');
+    const btn = $('btn-startup-lock-enable');
+    if (btn) btn.disabled = true;
+    if (statusEl) statusEl.textContent = '正在调起系统验证…';
+    try {
+      const res = await ctrl.setDevicePreferences({ startupLockEnabled: true });
+      if (!res?.ok) {
+        if (statusEl) statusEl.textContent = res?.error || '未完成验证，启动锁未开启';
+      } else {
+        if (statusEl) statusEl.textContent = '';
+        showBindOverlay = false;
+      }
+      renderShellState();
+    } catch (err) {
+      if (statusEl) statusEl.textContent = err?.message || '未完成验证，启动锁未开启';
+    } finally { if (btn) btn.disabled = false; }
+  });
+
+  $('btn-startup-lock-skip')?.addEventListener('click', async () => {
+    const btn = $('btn-startup-lock-skip');
+    if (btn) btn.disabled = true;
+    try {
+      await ctrl.setDevicePreferences({ startupLockSkip: true });
+      showBindOverlay = false;
+      renderShellState();
+    } catch (err) {
+      const statusEl = $('startup-guide-status');
+      if (statusEl) statusEl.textContent = err?.message || '保存失败，请重试';
+    } finally { if (btn) btn.disabled = false; }
+  });
+
+  $('chk-startup-lock')?.addEventListener('change', async ev => {
+    const checked = Boolean(ev.target?.checked);
+    const res = await ctrl.setDevicePreferences({ startupLockEnabled: checked });
+    const statusEl = $('startup-lock-pref-status');
+    if (!res?.ok) {
+      if (ev.target) ev.target.checked = !checked;
+      if (statusEl) statusEl.textContent = res?.error || '未完成验证，启动锁未开启';
+    } else if (statusEl) statusEl.textContent = '';
+    renderShellState();
   });
   $('sel-font-scale')?.addEventListener('change', async ev => {
-    await ctrl.setDevicePreferences({ fontScale: Number(ev.target?.value || 1) });
+    const res = await ctrl.setDevicePreferences({ fontScale: Number(ev.target?.value || 1) });
+    if (res?.fontScale && $('sel-font-scale')) $('sel-font-scale').value = String(res.fontScale);
   });
   $('btn-harmony-check-update')?.addEventListener('click', async () => {
     const statusEl = $('harmony-update-status');
@@ -594,8 +791,11 @@ export function mountHarmonyShellDom() {
 
   window.addEventListener('nomoto:bind-uri', ev => {
     if (ev?.detail && $('input-bind-code')) {
-      $('input-bind-code').value = String(ev.detail);
+      const uri = String(ev.detail);
+      $('input-bind-code').value = uri;
+      lastPendingBindUri = uri;
       showBindOverlay = true;
+      setBindMode(true);
       renderShellState();
     }
   });

@@ -1,0 +1,184 @@
+{
+  "schema": 2,
+  "designId": "mainline-closeout-2026-12-23",
+  "artifacts": [
+    {
+      "path": "docs/2026-12-22-project-time-design.html",
+      "sha256": "fbbf6c13fea74e62dcf6fea2f389a1ff36fcf52dfe60c9e1cdcbfb5a462246a7"
+    },
+    {
+      "path": "docs/2026-12-22-device-binding-redesign.html",
+      "sha256": "6124e571f6fc401616488896400b7c582a76cc484ec360494f4c0b6450f98383"
+    },
+    {
+      "path": "docs/design/2026-12-23-mainline-closeout/2026-12-22-project-time-design.pdf",
+      "sha256": "8d729311818236e3dbe737eb51047c99614aac67baaca27f1f312d1787951629"
+    },
+    {
+      "path": "docs/design/2026-12-23-mainline-closeout/2026-12-22-device-binding-redesign.pdf",
+      "sha256": "b0d7ee8441ce6c2dd5dcb76b8733d5cc052855d80201bfed2266ddda8759ce02"
+    },
+    {
+      "path": "docs/design/2026-12-23-mainline-closeout/verifier.mjs",
+      "sha256": "5264b93c74a5441b69d17aa9eb0815385e1ae4ac0d2c7b081d1c72bfb65840bf"
+    },
+    {
+      "path": "docs/design/2026-12-23-mainline-closeout/fallback.mjs",
+      "sha256": "b63d9d5907ba68ab50d06cf7dd67a6cd167ceb9af89e58f759b9d9d685b811d6"
+    }
+  ],
+  "surfaces": [
+    {
+      "id": "web-project-create",
+      "route": "#project-create-dialog",
+      "viewports": [
+        "1100x1865"
+      ],
+      "states": [
+        "form-ready"
+      ],
+      "interactions": [
+        "edit-project-name",
+        "edit-repository-name",
+        "select-visibility",
+        "toggle-agents-md",
+        "cancel-project-create",
+        "create-project"
+      ],
+      "referencePaths": [
+        "docs/2026-12-22-project-time-design.html"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-22-project-time-design.html"
+    },
+    {
+      "id": "web-device-credentials",
+      "route": "#devices",
+      "viewports": [
+        "1080x1952"
+      ],
+      "states": [
+        "wifi-code",
+        "remote-qr"
+      ],
+      "interactions": [
+        "select-wifi-mode",
+        "select-remote-mode",
+        "regenerate-credentials",
+        "copy-binding-code"
+      ],
+      "referencePaths": [
+        "docs/2026-12-22-device-binding-redesign.html"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-22-device-binding-redesign.html"
+    },
+    {
+      "id": "android-device-bind",
+      "route": "#bind-card",
+      "viewports": [
+        "1080x1952"
+      ],
+      "states": [
+        "wifi-code-entry",
+        "remote-code-entry"
+      ],
+      "interactions": [
+        "select-wifi-mode",
+        "select-remote-mode",
+        "connect-wifi",
+        "paste-binding-code",
+        "scan-qr",
+        "select-qr-image",
+        "connect-remote"
+      ],
+      "referencePaths": [
+        "docs/2026-12-22-device-binding-redesign.html"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-22-device-binding-redesign.html"
+    },
+    {
+      "id": "mac-device-bind",
+      "route": "#view-bind-first",
+      "viewports": [
+        "1080x1952"
+      ],
+      "states": [
+        "local-service"
+      ],
+      "interactions": [
+        "select-wifi-mode",
+        "select-remote-mode",
+        "select-local-mode",
+        "edit-local-address",
+        "connect-local"
+      ],
+      "referencePaths": [
+        "docs/2026-12-22-device-binding-redesign.html"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-22-device-binding-redesign.html"
+    },
+    {
+      "id": "harmony-device-bind",
+      "route": "#view-bind",
+      "viewports": [
+        "1080x1952"
+      ],
+      "states": [
+        "wifi-code-entry",
+        "remote-code-entry"
+      ],
+      "interactions": [
+        "select-wifi-mode",
+        "select-remote-mode",
+        "connect-wifi",
+        "paste-binding-code",
+        "scan-qr",
+        "select-qr-image",
+        "connect-remote"
+      ],
+      "referencePaths": [
+        "docs/2026-12-22-device-binding-redesign.html"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-22-device-binding-redesign.html"
+    },
+    {
+      "id": "web-time-display",
+      "route": "#overview",
+      "viewports": [
+        "1100x1865"
+      ],
+      "states": [
+        "device-timezone",
+        "cross-midnight"
+      ],
+      "interactions": [],
+      "referencePaths": [
+        "docs/2026-12-22-project-time-design.html"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-22-project-time-design.html"
+    },
+    {
+      "id": "peer-isolation-layout",
+      "route": "#settings",
+      "viewports": [
+        "1080x1952"
+      ],
+      "states": [
+        "layout-unchanged"
+      ],
+      "interactions": [],
+      "referencePaths": [
+        "docs/2026-12-22-device-binding-redesign.html"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-22-device-binding-redesign.html"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-23-mainline-closeout/verifier.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-23-mainline-closeout/fallback.mjs"
+}

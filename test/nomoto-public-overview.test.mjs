@@ -155,6 +155,16 @@ for (const page of PAGES) {
     const cards = [...html.matchAll(/<div class="pkg-card">([\s\S]*?)<\/div>/g)].map(match => match[1]);
     assert.equal(cards.length, 3);
     const currentLinks = cards.map(card => card.split('<p class="sec-intro"')[0]);
+    for (const [index, block] of currentLinks.entries()) {
+      for (const link of block.matchAll(/<a\s+href="([^"]+)"[^>]*>([^<]+)<\/a>/g)) {
+        const hrefName = decodeURIComponent(new URL(link[1]).pathname.split('/').pop());
+        const labelName = link[2].match(/[\w.-]+\.(?:apk|dmg|tar\.gz|zip|md)\b/)?.[0];
+        if (labelName) {
+          assert.equal(labelName, hrefName, `下载卡 ${index} 链接文字文件名 ${labelName} 与地址文件名 ${hrefName} 不一致`);
+        }
+      }
+    }
+    assert.ok(currentLinks[0].includes(`nomoto-install-docs-${CURRENT_VERSION}.zip`), '安装文档 zip 文件名版本须与控制台当前版本一致');
     assert.ok(currentLinks[0].includes(`href="${DL}v${CURRENT_VERSION}/multiagent-autoloop-${CURRENT_VERSION}.tar.gz"`));
     assert.ok(currentLinks[1].includes(`href="${DL}app-v${APP_VERSION}/`));
     // Mac 以官网卡片标题的已发布版本为准，允许落后于开发包版本。
@@ -216,6 +226,39 @@ for (const page of PAGES) {
   });
 }
 
+test('上一版本 Android 下载链接文件名与已发布资产记录一致（防日期写错导致 404）', () => {
+  // 从仓库内已核验的发布记录中提取 Android 资产名（如 app-v2.4.2 -> nomoto-2026-12-21-v2.4.2.apk）
+  const releaseDoc = readFileSync(join(REPO, 'docs/2026-12-22-v242-release.md'), 'utf8');
+  const assetsByTag = new Map();
+  for (const m of releaseDoc.matchAll(/\|\s*Android[^|]*\|\s*`(app-v[\d.]+)`\s*\|\s*`([^`]+\.(?:apk|apk\.sha256))`\s*\|/g)) {
+    const [, tag, file] = m;
+    if (!assetsByTag.has(tag)) assetsByTag.set(tag, new Set());
+    assetsByTag.get(tag).add(file);
+  }
+  assert.ok(assetsByTag.get('app-v2.4.2')?.size >= 2, '发布记录应包含 app-v2.4.2 的 APK 与校验文件资产名');
+
+  for (const page of PAGES) {
+    const html = readFileSync(page.path, 'utf8');
+    const blocks = html.match(/(?:上一版本|Previous version)[\s\S]*?<\/p>/g) || [];
+    const androidBlocks = blocks.filter(b => b.includes('app-v'));
+    assert.ok(androidBlocks.length >= 1, `${page.lang} 应有 Android 上一版本区块`);
+    for (const block of androidBlocks) {
+      const links = [...block.matchAll(/href="([^"]+)"/g)]
+        .map(m => m[1])
+        .filter(href => href.startsWith(DL + 'app-v'))
+        .map(href => href.slice(DL.length).match(/^(app-v(\d+(?:\.\d+)*))\/([^/]+)$/))
+        .filter(Boolean);
+      assert.ok(links.length >= 2, `${page.lang} 上一版本区块应有 APK 与校验文件链接`);
+      for (const [, tag, ver, file] of links) {
+        const known = assetsByTag.get(tag);
+        assert.ok(known, `${page.lang} 上一版本引用了未核验发布记录的 tag：${tag}`);
+        assert.ok(known.has(file), `${page.lang} 上一版本链接文件名不在已发布资产记录中：${file}（期望之一：${[...known].join(', ')}）`);
+        assert.ok(file.includes(`-v${ver}.apk`), `${page.lang} 链接文件名版本号应与目录 tag 一致：${file}`);
+      }
+    }
+  }
+});
+
 test('两页事实一致：版本、下载直链、SHA-256 与统计属性完全相同', () => {
   const zh = readFileSync(SITE_HTML, 'utf8');
   const en = readFileSync(SITE_HTML_EN, 'utf8');
@@ -238,8 +281,8 @@ test('robots.txt / sitemap.xml / llms.txt：允许主流爬虫、收录两页、
 
   const sitemap = readFileSync(join(SITE_DIR, 'sitemap.xml'), 'utf8');
   const locs = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(m => m[1]);
-  assert.deepEqual(locs, ['https://nomoto.socialmore.net/', 'https://nomoto.socialmore.net/en.html', 'https://nomoto.socialmore.net/harness.html']);
-  assert.equal((sitemap.match(/<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>/g) || []).length, 3);
+  assert.deepEqual(locs, ['https://nomoto.socialmore.net/', 'https://nomoto.socialmore.net/en.html', 'https://nomoto.socialmore.net/harness.html', 'https://nomoto.socialmore.net/why-nomoto-vs-orca.html']);
+  assert.equal((sitemap.match(/<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>/g) || []).length, 4);
 
   const llms = readFileSync(join(SITE_DIR, 'llms.txt'), 'utf8');
   assert.ok(llms.includes('https://nomoto.socialmore.net/') && llms.includes('https://nomoto.socialmore.net/en.html'));

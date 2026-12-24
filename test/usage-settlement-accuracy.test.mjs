@@ -2,14 +2,17 @@ import test from 'node:test';
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createConsoleServer } from '../src/server.mjs';
 import { aggregateProjectUsage } from '../src/project-usage.mjs';
 import { resolveChainRules } from '../src/chain-usage.mjs';
 import { attachArchiveUsage, sumRunUsage } from '../src/archive-usage.mjs';
-import { settleTodayHubRuns } from '../src/usage-settlement.mjs';
+import { settlementDayKey, settleTodayHubRuns } from '../src/usage-settlement.mjs';
+import { createDeviceStore } from '../src/device-auth.mjs';
+import { createMobileClient, createTokenStore } from '../mobile/app/www/shell.mjs';
+import { filterSnapshotByProject } from '../mobile/app/www/pages/core.mjs';
 import { createUsageProjector } from '../src/usage-projection-worker.mjs';
 import { createDagService } from '../src/dag-service.mjs';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
@@ -21,6 +24,11 @@ import { archiveUsageText } from '../public/archive-view.mjs';
 import { buildOverview } from '../mobile/src/core/pages.mjs';
 import { archiveUsageLabel } from '../mobile/src/core/contract.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
+import { chromium } from '@playwright/test';
+
+const CHROME_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const hasBundledChromium = () => { try { return existsSync(chromium.executablePath()); } catch { return false; } };
+const browserSkip = hasBundledChromium() || existsSync(CHROME_PATH) ? false : '未安装 Playwright Chromium，跳过浏览器双时区回归';
 
 process.env.HUB_SNAPSHOT_ENABLED = '0'; // 本文件验证 30s 快照上线前的实时读取路径；快照路径见 test/hub-snapshot.test.mjs
 // 本地中台库读取器的测试替身：与 createUsageRunsReader 同形（按编号水位 + byIds 回读），可按需模拟库不可读。
@@ -33,6 +41,275 @@ function localUsageRuns(hubStore, isDown = () => false) {
   read.byIds = async ids => { guard(); return hubStore.runs.filter(run => ids.includes(Number(run.id))); };
   return read;
 }
+
+test('时区隔离：同一天不同设备的结算与落盘账本互不串账', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'usage-tz-isolation-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const now = new Date('2026-12-12T12:00:00Z');
+  const store = {
+    runs: [
+      { id: 1, state: 'done', project: '/repo/demo', createdAt: '2026-12-12T01:00:00Z', finishedAt: '2026-12-12T01:00:00Z', usage: { input: 10, output: 0, cost: 1 } },
+      { id: 2, state: 'done', project: '/repo/demo', createdAt: '2026-12-12T09:00:00Z', finishedAt: '2026-12-12T09:00:00Z', usage: { input: 20, output: 0, cost: 2 } },
+    ],
+  };
+  const config = { root, usageRuns: localUsageRuns(store) };
+  const la = await settleTodayHubRuns({ config, frontState: { runs: [] }, now, timeZone: 'America/Los_Angeles' });
+  const utc = await settleTodayHubRuns({ config, frontState: { runs: [] }, now, timeZone: 'UTC' });
+  const shanghai = await settleTodayHubRuns({ config, frontState: { runs: [] }, now, timeZone: 'Asia/Shanghai' });
+
+  // 洛杉矶 12-12T12:00Z 仍是 12-12 凌晨（UTC-8），只有 09:00Z（01:00 本地）那条落在“今天”。
+  assert.deepEqual(la.todayRuns.map(run => run.id), [2]);
+  assert.equal(la.doneToday, 1);
+  // UTC 下两条都算今天。
+  assert.deepEqual(utc.todayRuns.map(run => run.id).sort(), [1, 2]);
+  assert.equal(utc.doneToday, 2);
+  // 上海已是 12-12 晚间，两条也都在今天。
+  assert.equal(shanghai.doneToday, 2);
+
+  // 落盘账本按 IANA 时区分文件，互不覆盖。
+  assert.equal(existsSync(path.join(root, 'usage-settlement.json')), true);
+  assert.equal(existsSync(path.join(root, 'usage-settlement-UTC.json')), true);
+  assert.equal(existsSync(path.join(root, 'usage-settlement-America%2FLos_Angeles.json')), true);
+});
+
+test('夏令时切换时按本地日期归属（入夏跳时与出夏回拨）', () => {
+  const ny = 'America/New_York';
+  // 入夏：03-08 02:00 本地跳时到 03:00。
+  assert.equal(settlementDayKey(new Date('2026-03-08T04:59:59Z'), ny), '2026-03-07');
+  assert.equal(settlementDayKey(new Date('2026-03-08T05:00:00Z'), ny), '2026-03-08');
+  assert.equal(settlementDayKey(new Date('2026-03-09T03:59:59Z'), ny), '2026-03-08');
+  assert.equal(settlementDayKey(new Date('2026-03-09T04:00:00Z'), ny), '2026-03-09');
+  // 出夏：11-01 02:00 本地回拨到 01:00。
+  assert.equal(settlementDayKey(new Date('2026-11-01T03:59:59Z'), ny), '2026-10-31');
+  assert.equal(settlementDayKey(new Date('2026-11-01T04:00:00Z'), ny), '2026-11-01');
+  assert.equal(settlementDayKey(new Date('2026-11-02T04:59:59Z'), ny), '2026-11-01');
+  assert.equal(settlementDayKey(new Date('2026-11-02T05:00:00Z'), ny), '2026-11-02');
+});
+
+test('状态、项目用量与设备中继 API 按客户端时区（查询参数与请求头）隔离计算并校验非法时区', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'usage-api-zones-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
+  const { store, handler } = makePagedHub();
+  store.runs = [
+    { id: 1, project: '/repo/demo', state: 'done', createdAt: '2026-12-12T01:00:00Z', finishedAt: '2026-12-12T01:00:00Z', usage: { input: 10, output: 0, cost: 1 } },
+    { id: 2, project: '/repo/demo', state: 'done', createdAt: '2026-12-12T09:00:00Z', finishedAt: '2026-12-12T09:00:00Z', usage: { input: 20, output: 0, cost: 2 } },
+    { id: 3, project: '/repo/demo', state: 'done', createdAt: '2026-12-12T09:30:00Z', finishedAt: '2026-12-12T09:30:00Z' },
+  ];
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const hub = await fakeHub(handler);
+  const server = createConsoleServer({
+    root, rulesFile, hubUrl: hub.url, ownerKey: 'fixture', host: '127.0.0.1',
+    hubSnapshot: false, deviceAuth, usageRuns: localUsageRuns(store),
+    usageNow: () => new Date('2026-12-12T12:00:00Z'),
+  }, false);
+  const url = await listen(server);
+  t.after(async () => { await close(server); await close(hub.server); });
+
+  const bindRes = await fetch(`${url}/api/mobile/bind`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: deviceAuth.createBinding().token, name: 'Pixel', platform: 'Android' }),
+  });
+  assert.equal(bindRes.status, 201);
+  const { deviceToken } = await bindRes.json();
+
+  const utc = await fetch(`${url}/api/state?timeZone=UTC`).then(r => r.json());
+  const la = await fetch(`${url}/api/state`, { headers: { 'x-nomoto-timezone': 'America/Los_Angeles' } }).then(r => r.json());
+  assert.equal(utc.spending.today.cost, 3);
+  assert.equal(utc.totals.doneToday, 3);
+  assert.equal(la.spending.today.cost, 2);
+  assert.equal(la.totals.doneToday, 2);
+
+  const projectLa = await fetch(`${url}/api/project-usage`, { headers: { 'x-nomoto-timezone': 'America/Los_Angeles' } }).then(r => r.json());
+  assert.equal(projectLa.projects.find(item => item.name === 'demo').today.cost, 2);
+  assert.equal(projectLa.projects.find(item => item.name === 'demo').doneToday, 2);
+  const projectUtc = await fetch(`${url}/api/project-usage?timeZone=UTC`).then(r => r.json());
+  assert.equal(projectUtc.projects.find(item => item.name === 'demo').today.cost, 3);
+  assert.equal(projectUtc.projects.find(item => item.name === 'demo').doneToday, 3);
+
+  const mobileLa = await fetch(`${url}/api/mobile/api/state?timeZone=America%2FLos_Angeles`, {
+    headers: { 'x-device-token': deviceToken },
+  }).then(r => r.json());
+  assert.equal(mobileLa.spending.today.cost, 2);
+  assert.equal(mobileLa.totals.doneToday, 2);
+
+  assert.equal((await fetch(`${url}/api/state?timeZone=invalid-zone`)).status, 400);
+  assert.equal((await fetch(`${url}/api/state`, { headers: { 'x-nomoto-timezone': 'invalid-zone' } })).status, 400);
+  assert.equal((await fetch(`${url}/api/mobile/api/state?timeZone=not-a-zone`, { headers: { 'x-device-token': deviceToken } })).status, 400);
+});
+
+test('快照慢投影在等待预算内降级且不串主机时区，完成后按各时区结算并跨午夜失效', { timeout: 12_000 }, async t => {
+  const previous = process.env.HUB_SNAPSHOT_ENABLED;
+  process.env.HUB_SNAPSHOT_ENABLED = '1';
+  t.after(() => { if (previous === undefined) delete process.env.HUB_SNAPSHOT_ENABLED; else process.env.HUB_SNAPSHOT_ENABLED = previous; });
+  const root = mkdtempSync(path.join(tmpdir(), 'usage-snapshot-slow-zone-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = {
+    runs: [
+      { id: 1, state: 'done', createdAt: '2026-12-12T01:00:00Z', finishedAt: '2026-12-12T01:00:00Z', usage: { input: 1, output: 0, cost: 1 } },
+      { id: 2, state: 'done', createdAt: '2026-12-12T09:00:00Z', finishedAt: '2026-12-12T09:00:00Z', usage: { input: 2, output: 0, cost: 2 } },
+    ],
+  };
+  const card = { id: 8, state: 'open', title: 'pending decision' };
+  const view = { state: { seq: 1, totals: { doneToday: 2 }, runs: store.runs, cards: [card] }, fetchedAt: '2026-12-12T12:00:00Z', stale: false };
+  const snapshot = { onTick() {}, async start() {}, async readSnapshot() { return view; }, stop() {} };
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const projector = createUsageProjector(root);
+  let now = new Date('2026-12-12T12:00:00Z');
+  const server = createConsoleServer({
+    root, host: '127.0.0.1', hubSnapshot: snapshot,
+    hubCardReaders: { async readCards() { return [card]; }, async readRecentCards() { return []; } },
+    usageRuns: localUsageRuns(store), usageNow: () => now,
+    usageProjector: {
+      async project(input, options) { started.resolve(); await finish.promise; return projector.project(input, options); },
+      dispose() { projector.dispose(); },
+    },
+  }, false);
+  const url = await listen(server);
+  t.after(() => close(server));
+  const read = zone => fetch(`${url}/api/state?timeZone=${encodeURIComponent(zone)}`, { signal: AbortSignal.timeout(8000) }).then(async response => {
+    assert.equal(response.status, 200);
+    return response.json();
+  });
+  const pending = read('UTC');
+  let timer;
+  try {
+    await started.promise;
+    const state = await Promise.race([pending, new Promise(resolve => { timer = setTimeout(resolve, 3500, null); })]);
+    assert.ok(state, 'ready snapshot must return within the projection wait budget while usage is blocked');
+    assert.equal(state.seq, 1);
+    assert.deepEqual(state.cards, [card]);
+    assert.deepEqual(state.runs.map(run => run.id), [1, 2]);
+    assert.equal(state.spending.today.incomplete, true);
+    assert.equal(state.spending.today.cost, null);
+  } finally {
+    clearTimeout(timer);
+    finish.resolve();
+    await pending.catch(() => {});
+  }
+  const utc = await read('UTC');
+  const la = await read('America/Los_Angeles');
+  assert.equal(utc.spending.today.cost, 3);
+  assert.equal(utc.totals.doneToday, 2);
+  assert.equal(la.spending.today.cost, 2);
+  assert.equal(la.totals.doneToday, 1);
+
+  // 推进时间至 2026-12-13T01:00:00Z：UTC 已跨午夜清零，而洛杉矶仍是 2026-12-12 17:00。
+  now = new Date('2026-12-13T01:00:00Z');
+  const utcNext = await read('UTC');
+  const laSame = await read('America/Los_Angeles');
+  assert.equal(utcNext.spending.today.rounds, 0);
+  assert.equal(utcNext.totals.doneToday, 0);
+  assert.equal(laSame.spending.today.cost, 2);
+  assert.equal(laSame.totals.doneToday, 1);
+});
+
+test('移动端客户端时区参数与项目筛选今日完成数口径一致', async () => {
+  const calls = [];
+  const tokenStore = createTokenStore();
+  await tokenStore.set('tok');
+  const client = createMobileClient({
+    base: 'https://console.example.com',
+    tokenStore,
+    fetchImpl: async url => {
+      calls.push(url);
+      return { ok: true, status: 200, async json() { return { ok: true }; }, async text() { return '{"ok":true}'; } };
+    },
+  });
+  await client.api('state');
+  await client.api('state', { timeZone: 'America/Los_Angeles' });
+  await client.api('project-usage', { timeZone: 'America/Los_Angeles' });
+  assert.deepEqual(calls, [
+    'https://console.example.com/api/mobile/api/state',
+    'https://console.example.com/api/mobile/api/state?timeZone=America%2FLos_Angeles',
+    'https://console.example.com/api/mobile/api/project-usage?timeZone=America%2FLos_Angeles',
+  ]);
+
+  const filtered = filterSnapshotByProject({
+    rules: { rules: [{ name: 'demo-rule', cwd: '/repo/demo' }], mobileRules: [] },
+    state: {
+      lines: [{ name: 'demo-rule', totals: { running: 0, queued: 0, retrying: 0, unknown: 0, doneToday: 5 } }],
+      runs: [], cards: [], timers: [],
+    },
+    projectUsage: {
+      projects: [{ project: '/repo/demo', doneToday: 2, today: { cost: 2, billing: { priced: 1 } } }],
+    },
+    projects: [{ path: '/repo/demo' }],
+    dagRuns: [],
+  }, '/repo/demo', {
+    filterByProject(list, filter, getPath = item => item?.project) {
+      return (list || []).filter(item => !filter || getPath(item) === filter);
+    },
+  });
+  assert.equal(filtered.state.totals.doneToday, 2);
+});
+
+test('浏览器双时区端到端：同一控制台下不同设备时区分别展示本地时间与今日统计且项目筛选不串账', { skip: browserSkip, timeout: 30_000 }, async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'usage-browser-zones-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const demoDir = path.join(root, 'demo');
+  mkdirSync(demoDir, { recursive: true });
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: { codex: { name: 'Codex', use: 'codex', model: 'gpt-5' } },
+    rules: [{ name: 'demo-rule', cwd: demoDir, to: 'codex', when: { cron: '*/30 * * * *' }, prompt: 'check' }],
+  }));
+  const { store, handler } = makePagedHub({ pageSize: 5 });
+  store.lines = [{ name: 'demo-rule', paused: null, totals: { running: 0, queued: 0, retrying: 0, unknown: 0, done: 9, nothing: 0, doneToday: 9 }, usage: { input: 30, output: 0, cost: 3 } }];
+  store.runs = [
+    { id: 1, rule: 'demo-rule', project: demoDir, agent: 'codex', state: 'done', createdAt: '2026-12-12T01:00:00Z', finishedAt: '2026-12-12T01:00:00Z', usage: { input: 10, output: 0, cost: 1 }, summary: 'UTC 凌晨完成' },
+    { id: 2, rule: 'demo-rule', project: demoDir, agent: 'codex', state: 'done', createdAt: '2026-12-12T09:00:00Z', finishedAt: '2026-12-12T09:00:00Z', usage: { input: 20, output: 0, cost: 2 }, summary: '双时区今日完成' },
+  ];
+  const hub = await fakeHub(handler);
+  const cardDelegateStore = {
+    listPending: () => [{ cardId: 12, revision: 1, at: '2026-12-12T01:30:00Z', project: demoDir }],
+    listFailed: () => [],
+  };
+  const server = createConsoleServer({
+    root, rulesFile, projectRoots: [demoDir], hubUrl: hub.url, ownerKey: 'fixture', host: '127.0.0.1',
+    hubSnapshot: false, sessionPlugins: false, cardDelegateStore, usageRuns: localUsageRuns(store),
+    usageNow: () => new Date('2026-12-12T12:00:00Z'),
+  }, { async list() { return []; }, async listArchived() { return []; } });
+  const url = await listen(server);
+  const browser = await chromium.launch({ headless: true, ...(hasBundledChromium() ? {} : { executablePath: CHROME_PATH }) });
+  t.after(async () => { await browser.close(); await close(server); await close(hub.server); });
+
+  const ctxUtc = await browser.newContext({ timezoneId: 'UTC', viewport: { width: 1100, height: 1865 } });
+  const ctxLa = await browser.newContext({ timezoneId: 'America/Los_Angeles', viewport: { width: 1100, height: 1865 } });
+  t.after(async () => { await ctxUtc.close().catch(() => {}); await ctxLa.close().catch(() => {}); });
+
+  const pageUtc = await ctxUtc.newPage();
+  const pageLa = await ctxLa.newPage();
+  await Promise.all([pageUtc.goto(url), pageLa.goto(url)]);
+  await Promise.all([
+    pageUtc.waitForFunction(() => document.querySelectorAll('#summary .metric')[2]?.innerText?.includes('$3.00')),
+    pageLa.waitForFunction(() => document.querySelectorAll('#summary .metric')[2]?.innerText?.includes('$2.00')),
+  ]);
+
+  const snapshotOf = page => page.evaluate(targetProject => {
+    const metric2 = document.querySelectorAll('#summary .metric')[2]?.innerText || '';
+    const attention = document.getElementById('attention-list')?.innerText || '';
+    const select = document.getElementById('project-filter');
+    if (select) {
+      select.value = targetProject;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    const scopedMetric2 = document.querySelectorAll('#summary .metric')[2]?.innerText || '';
+    return { metric2, scopedMetric2, attention };
+  }, demoDir);
+
+  const [utcView, laView] = await Promise.all([snapshotOf(pageUtc), snapshotOf(pageLa)]);
+  assert.match(utcView.metric2, /今日完成[\s\S]*2[\s\S]*\$3\.00/);
+  assert.match(utcView.scopedMetric2, /今日完成[\s\S]*2[\s\S]*\$3\.00/);
+  assert.match(utcView.attention, /2026\/12\/12 01:30/);
+  assert.match(laView.metric2, /今日完成[\s\S]*1[\s\S]*\$2\.00/);
+  assert.match(laView.scopedMetric2, /今日完成[\s\S]*1[\s\S]*\$2\.00/);
+  assert.match(laView.attention, /2026\/12\/11 17:30/);
+});
 
 function makePagedHub({ pageSize = 2 } = {}) {
   const store = { runs: [], failBefore: false, lines: [] };
@@ -1060,7 +1337,13 @@ test('真机大轮次 P2 回归：1500 轮带运行目录快照与日志时稳�
   assert.ok(Math.abs(invalidatedState.spending.today.officialCost - 378.75) < 1e-6);
 });
 
-test('零前端界面改动守卫：public/ 与 mobile/ 没有任何文件被改动', () => {
-  const out = execFileSync('git', ['status', '--porcelain', '--', 'public', 'mobile'], { encoding: 'utf8' }).trim();
-  assert.equal(out, '', `严禁触碰 public/ 或 mobile/ 文件，实测改动：\n${out}`);
+test('前端界面改动范围守卫：public/ 与 mobile/ 仅允许已确认时区合同声明的 4 个文件变动', () => {
+  const allowed = new Set(['public/app.mjs', 'public/views.mjs', 'mobile/app/www/pages/core.mjs', 'mobile/app/www/shell.mjs']);
+  const out = execFileSync('git', ['status', '--porcelain', '--', 'public', 'mobile'], { encoding: 'utf8' });
+  const unexpected = out
+    .split('\n')
+    .filter(Boolean)
+    .map(line => line.slice(3).trim())
+    .filter(file => !allowed.has(file));
+  assert.deepEqual(unexpected, [], `严禁触碰时区合同外的 public/ 或 mobile/ 文件，实测越界：\n${unexpected.join('\n')}`);
 });

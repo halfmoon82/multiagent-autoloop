@@ -14,6 +14,7 @@ import {
   CLAIM_RELEASE_AUDIT_FILE,
   SWEEP_STATE_FILE,
   checkSweepVersion,
+  createConsoleReviewDispatch,
   createPrReviewSweeper,
   dedupeTrackedPrs,
   gitMainCheckout,
@@ -21,6 +22,7 @@ import {
   normalizePrProject,
   readClaimReleaseAudit,
   recordRegisteredPr,
+  resolveGhExecutable,
   resolveRunPr,
 } from '../src/pr-review-sweep.mjs';
 
@@ -1294,4 +1296,228 @@ test('main checkout resolution preserves the logical symlink prefix of the calle
   const realCwd = (await execFileAsync('git', ['-C', logicalWorktree, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' })).stdout.trim();
   const tmpReal = realpathSync(tmpdir());
   assert.equal(normalizePrProject(realCwd), path.join(tmpdir(), path.relative(tmpReal, realCwd.split('/.worktrees/')[0])));
+});
+
+test('gh 解析与直接送审：极简 PATH 回退可执行路径、已删 worktree 目录不报 ENOENT', async t => {
+  assert.equal(
+    resolveGhExecutable({ PATH: '/usr/bin:/bin' }, { resolve: (cmd) => (cmd === 'gh' ? { path: '/opt/homebrew/bin/gh', source: 'fallback' } : null) }),
+    '/opt/homebrew/bin/gh',
+  );
+  assert.equal(
+    resolveGhExecutable({ AUTOLOOP_GH: '/custom/bin/gh', PATH: '/usr/bin:/bin' }, { resolve: () => null }),
+    '/custom/bin/gh',
+  );
+
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-gh-resolve-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fakeBin = path.join(root, 'bin');
+  mkdirSync(fakeBin, { recursive: true });
+  const fakeGh = path.join(fakeBin, 'gh');
+  writeFileSync(fakeGh, `#!${process.execPath}
+console.log(JSON.stringify({ number: 1349, headRefOid: 'a'.repeat(40), headRefName: 'feat/review-chain', title: 'review chain', url: 'https://github.com/halfmoon82/multiagent-autoloop/pull/1349' }));
+`, { mode: 0o700 });
+  assert.equal(resolveGhExecutable({ PATH: `${fakeBin}:/usr/bin:/bin` }), fakeGh);
+
+  const savedPath = process.env.PATH;
+  const savedGh = process.env.AUTOLOOP_GH;
+  t.after(() => {
+    process.env.PATH = savedPath;
+    if (savedGh === undefined) delete process.env.AUTOLOOP_GH;
+    else process.env.AUTOLOOP_GH = savedGh;
+  });
+  process.env.PATH = `${fakeBin}:/usr/bin:/bin`;
+  delete process.env.AUTOLOOP_GH;
+  const dispatch = createConsoleReviewDispatch({ root });
+  const pr = await dispatch.lookupPr({ target: '1349', repo: 'halfmoon82/multiagent-autoloop', cwd: path.join(root, 'deleted-worktree') });
+  assert.equal(pr?.number, 1349);
+  assert.equal(pr?.repo, 'halfmoon82/multiagent-autoloop');
+});
+
+test('CLI 优先按 PATH 解析 gh 且 PR 机器标记按仓库别名 404 回退，不重复唤醒', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-cli-gh-alias-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  recordRegisteredPr(root, {
+    repo: 'halfmoon82/multiagent-autoloop', pr: 1349, branch: 'feat/review-chain',
+    session: 'sess-author', project: '/p', at: T0,
+  });
+  const messages = [];
+  const hub = http.createServer(async (req, res) => {
+    let payload = [];
+    if (req.url === '/v1/state') {
+      payload = { runs: [{ id: 20901, rule: 'PR独立审阅', state: 'done', summary: 'MERGED: #1349', events: [{ subject: 'pr-1349' }] }], cards: [] };
+    } else if (req.method === 'GET' && req.url.startsWith('/api/scheduling-sessions')) {
+      payload = [{ id: 'sess-author', status: 'idle', messages: [] }];
+    } else if (req.method === 'POST' && req.url === '/api/scheduling-sessions/sess-author/messages') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      messages.push(JSON.parse(body));
+      payload = { ok: true };
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(payload));
+  });
+  await new Promise(resolve => hub.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => hub.close(resolve)));
+  const url = `http://127.0.0.1:${hub.address().port}`;
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ url, owner: 'test', source: { name: 'local', key: 'test' } }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ rules: RULES }));
+
+  const fakeBin = path.join(root, 'bin');
+  mkdirSync(fakeBin, { recursive: true });
+  const commentsFile = path.join(root, 'comments.jsonl');
+  const callsFile = path.join(root, 'gh-calls.jsonl');
+  writeFileSync(path.join(fakeBin, 'gh'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify(args) + '\\n');
+const joined = args.join(' ');
+if (joined.includes('halfmoon82/nomoto')) {
+  console.error('gh: Not Found (HTTP 404)');
+  process.exit(1);
+}
+if (args[0] === 'api') {
+  const rows = fs.existsSync(${JSON.stringify(commentsFile)})
+    ? fs.readFileSync(${JSON.stringify(commentsFile)}, 'utf8').trim().split('\\n').filter(Boolean).map(JSON.parse)
+    : [];
+  console.log(JSON.stringify([rows]));
+} else if (args[0] === 'pr' && args[1] === 'comment') {
+  fs.appendFileSync(${JSON.stringify(commentsFile)}, JSON.stringify({ body: args.at(-1) }) + '\\n');
+} else {
+  console.log(JSON.stringify({ number: 1349, state: 'MERGED' }));
+}
+`, { mode: 0o700 });
+
+  const env = { ...process.env, AGENT_AUTOLOOP_HOME: root, PATH: `${fakeBin}:${process.env.PATH || '/usr/bin:/bin'}` };
+  delete env.AUTOLOOP_GH;
+  const runCli = () => execFileAsync(process.execPath, ['scripts/pr-review-sweep.mjs', '--console', url, '--json'], { env, timeout: 15000 });
+  const first = JSON.parse((await runCli()).stdout);
+  const second = JSON.parse((await runCli()).stdout);
+  assert.deepEqual(first.reported, [1349]);
+  assert.deepEqual(second.reported, []);
+  assert.equal(messages.length, 1);
+  const auditRows = readFileSync(path.join(root, 'pr-review-wakes.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(auditRows.length, 1);
+  assert.equal(auditRows[0].ok, true);
+  assert.equal(auditRows[0].markerOk, true);
+  assert.equal(readFileSync(commentsFile, 'utf8').trim().split('\n').length, 1);
+});
+
+test('重复事件防重投：已登记 PR 与 Hub duplicate 响应不重复投递，自愈重派保留 hubEventId', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-dedupe-events-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, SWEEP_STATE_FILE), JSON.stringify({
+    prs: {
+      '#feat/already-reg': {
+        number: 1311, repo: 'halfmoon82/multiagent-autoloop', session: 'sess-author',
+        project: '/p', branch: 'feat/already-reg', round: 1, at: T0, reviewHead: '1'.repeat(40),
+      },
+    },
+    reported: {},
+  }));
+
+  const posted = [];
+  let lookupCount = 0;
+  let headFor1349 = 'a'.repeat(40);
+  const audit = [
+    { at: '2026-12-12T09:55:00Z', kind: 'normal', decision: 'allowed', toolKind: 'execute', session: 'sess-author', project: '/p', command: 'gh pr create --head feat/already-reg --repo halfmoon82/nomoto' },
+    { at: '2026-12-12T09:56:00Z', kind: 'normal', decision: 'allowed', toolKind: 'execute', session: 'sess-author', project: '/p', command: 'gh pr create --head feat/review-dup --repo halfmoon82/multiagent-autoloop' },
+  ];
+  let nowTs = T0;
+  const sweeper = createPrReviewSweeper({
+    root, now: () => nowTs, log: () => {},
+    readAudit: async () => audit,
+    readRules: async () => RULES,
+    repoOf: async () => 'halfmoon82/multiagent-autoloop',
+    rootOf: async p => p,
+    readRuns: async () => [],
+    wake: async () => {},
+    lookupPr: async ({ head }) => {
+      lookupCount += 1;
+      if (head === 'feat/already-reg') return { number: 1311, title: 'already', headSha: '1'.repeat(40), repo: 'halfmoon82/multiagent-autoloop' };
+      if (head === 'feat/review-dup') return { number: 1349, title: 'dup', headSha: headFor1349, repo: 'halfmoon82/multiagent-autoloop' };
+      return null;
+    },
+    postEvent: async event => {
+      posted.push(event);
+      if (posted.length === 1) return { event: 555, duplicate: true };
+      return { event: 666, duplicate: false };
+    },
+  });
+
+  const r1 = await sweeper.sweep();
+  assert.equal(posted.length, 1, '已登记的 #1311 不得重投');
+  assert.deepEqual(r1.requested, [], 'Hub 返回 duplicate:true 时不计为新投递');
+  const state1 = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
+  const tracked1349 = state1.prs['halfmoon82/multiagent-autoloop#feat/review-dup'];
+  assert.equal(tracked1349?.number, 1349);
+  assert.equal(tracked1349?.hubEventId, 555);
+
+  const lookupsBeforeR2 = lookupCount;
+  nowTs += 60_000;
+  const r2 = await sweeper.sweep();
+  assert.equal(posted.length, 1, '已落入追踪表的 PR 下轮不再重投');
+  assert.deepEqual(r2.requested, []);
+  assert.equal(lookupCount, lookupsBeforeR2 + 2, '登记阶段直接跳过已跟踪 PR，仅自愈阶段查开放 PR');
+
+  headFor1349 = 'b'.repeat(40);
+  nowTs += 20 * 60_000;
+  const r3 = await sweeper.sweep();
+  assert.ok(r3.healed.includes(1349));
+  const state3 = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
+  assert.equal(state3.prs['halfmoon82/multiagent-autoloop#feat/review-dup']?.hubEventId, 666);
+  assert.ok(state3.prs['halfmoon82/multiagent-autoloop#feat/review-dup']?.hubEventIds?.includes(666));
+});
+
+test('不把 CI 当审阅结论：仅报告 CI 全绿的审阅轮不标 clean/done、不触发合并重试且只唤醒一次 unparsed', async t => {
+  const posted = [];
+  const woken = [];
+  let nowTs = T0;
+  const rig = makeWakeRig(t, {
+    now: () => nowTs,
+    postEvent: async event => { posted.push(event); return { event: 777 }; },
+    wake: async (id, text) => { woken.push({ id, text }); },
+  });
+  rig.runs.push({
+    id: 20910,
+    rule: 'PR独立审阅',
+    state: 'done',
+    finishedAt: new Date(T0 - 60_000).toISOString(),
+    summary: 'CI passed: all 12 checks green (GitHub Actions)',
+    events: [{ subject: 'pr-42' }],
+  });
+
+  const r1 = await rig.sweep();
+  assert.deepEqual(r1.unparsed, [42]);
+  assert.deepEqual(r1.reported, [42]);
+  assert.equal(rig.item().done, undefined);
+  assert.equal(woken.length, 1);
+  assert.match(woken[0].text, /未识别到结论/);
+  assert.equal(posted.length, 0);
+
+  nowTs = T0 + 30 * 60_000;
+  const r2 = await rig.sweep();
+  assert.deepEqual(r2.healed, []);
+  assert.deepEqual(r2.reported, []);
+  assert.equal(posted.length, 0);
+  assert.equal(woken.length, 1);
+  assert.equal(rig.item().done, undefined);
+});
+
+test('版本自检识别同级 releases 目录中的新版发行目录（独立于 AGENT_AUTOLOOP_HOME）', async t => {
+  const base = mkdtempSync(path.join(tmpdir(), 'pr-sweep-sibling-releases-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const root = path.join(base, 'autoloop-home');
+  const oldDir = path.join(base, 'releases', 'multiagent-autoloop-1.9.8');
+  const newDir = path.join(base, 'releases', 'multiagent-autoloop-2.4.2-b95a718b');
+  mkdirSync(root, { recursive: true });
+  mkdirSync(oldDir, { recursive: true });
+  mkdirSync(newDir, { recursive: true });
+  writeFileSync(path.join(oldDir, 'package.json'), JSON.stringify({ name: 'multiagent-autoloop', version: '1.9.8' }));
+  writeFileSync(path.join(newDir, 'package.json'), JSON.stringify({ name: 'multiagent-autoloop', version: '2.4.3' }));
+
+  const check = checkSweepVersion({ scriptDir: oldDir, root });
+  assert.equal(check.mismatch, true);
+  assert.equal(check.scriptVersion, '1.9.8');
+  assert.equal(check.currentVersion, '2.4.3');
+  assert.match(check.warning || '', /1\.9\.8.*2\.4\.3/);
 });

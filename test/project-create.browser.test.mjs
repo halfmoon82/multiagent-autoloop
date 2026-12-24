@@ -15,7 +15,8 @@ function makeGh(base, state) {
   return async (args, { cwd } = {}) => {
     state.calls.push(args);
     if (state.mode === 'not-logged-in') { const error = new Error('gh auth login'); error.stderr = 'To get started with GitHub CLI, please run: gh auth login'; throw error; }
-    if (args[0] === 'repo' && args[1] === 'view') return '{"visibility":"PRIVATE"}\n';
+    if (args[0] === 'repo' && args[1] === 'view') return JSON.stringify({ visibility: state.visibility || 'PRIVATE' });
+    state.visibility = args.includes('--public') ? 'PUBLIC' : 'PRIVATE';
     const name = args[2]; const bare = path.join(base, `${name}.git`);
     execFileSync('git', ['init', '--bare', '-b', 'main', bare]);
     execFileSync('git', ['remote', 'add', 'origin', bare], { cwd });
@@ -36,6 +37,7 @@ test('新建项目：打开面板 → 输入 → 实时预览 → 创建 → 就
   t.after(async () => { await browser.close(); await close(server); await close(hub.server); for (const dir of [root, projectsRoot, remotes]) rmSync(dir, { recursive: true, force: true }); });
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const errors = []; page.on('pageerror', error => errors.push(error.message));
+  page.on('console', msg => { if (msg.type() === 'error' && /content security policy/i.test(msg.text())) errors.push(msg.text()); });
   await page.goto(url);
   await page.waitForSelector('#new-project-entry');
 
@@ -49,15 +51,19 @@ test('新建项目：打开面板 → 输入 → 实时预览 → 创建 → 就
 
   // 实时 kebab-case 校验
   await page.locator('#project-create-name').fill('Bad_Name');
-  assert.match(await page.locator('#project-create-preview').innerText(), /kebab-case/);
+  assert.match(await page.locator('#project-create-preview').innerText(), /字母、数字/);
   assert.equal(await page.locator('#project-create-submit').isDisabled(), true);
 
   // 合法名称：本地路径与远端地址实时预览
   await page.locator('#project-create-name').fill('fresh-tool');
+  await page.waitForFunction(rootPath => document.getElementById('project-create-preview')?.innerText?.includes(rootPath), projectsRoot);
   const preview = await page.locator('#project-create-preview').innerText();
   assert.ok(preview.includes(`将创建：${projectsRoot}/fresh-tool`), preview);
   assert.ok(preview.includes('GitHub 私有仓库 fresh-tool'), preview);
   assert.equal(await page.locator('#project-create-submit').isDisabled(), false);
+
+  await page.locator('#project-create-name').press('Enter');
+  assert.equal(existsSync(path.join(projectsRoot, 'fresh-tool')), false, '回车不得触发创建');
 
   await page.locator('#project-create-submit').click();
   await page.locator('#project-create-ok').waitFor({ state: 'visible' });
@@ -71,6 +77,21 @@ test('新建项目：打开面板 → 输入 → 实时预览 → 创建 → 就
   await page.waitForFunction(() => !document.getElementById('project-create-dialog').open, null, { timeout: 5000 });
   await page.waitForTimeout(2500);
   assert.equal(await page.evaluate(() => document.getElementById('project-filter').value), freshPath);
+
+  await page.locator('#new-project-entry').click();
+  assert.equal(await page.locator('input[name="project-create-visibility"][value="private"]').isChecked(), true, '每次打开默认私有');
+  await page.locator('#project-create-name').fill('我的Project');
+  assert.equal(await page.locator('#project-create-submit').isDisabled(), true, '中文本地名称未填合法远端名时不可提交');
+  await page.locator('#project-create-repo-name').fill('MyProject');
+  await page.locator('input[name="project-create-visibility"][value="public"]').check();
+  assert.match(await page.locator('#project-create-preview').innerText(), /GitHub 公开仓库 MyProject/);
+  await page.locator('#project-create-repo-name').press('Enter');
+  assert.equal(existsSync(path.join(projectsRoot, '我的Project')), false, '远端名称框回车不得触发创建');
+  await page.locator('#project-create-submit').click();
+  await page.locator('#project-create-ok').waitFor({ state: 'visible' });
+  assert.ok(existsSync(path.join(remotes, 'MyProject.git')));
+  assert.equal(ghState.visibility, 'PUBLIC');
+  await page.waitForFunction(() => !document.getElementById('project-create-dialog').open, null, { timeout: 5000 });
 
   // 同名：就地提示，不产生半截目录
   await page.locator('#new-project-entry').click();

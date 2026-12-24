@@ -79,8 +79,8 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
   const prefsStorage = win?.AutoloopSecureStorage && typeof win.AutoloopSecureStorage.get === 'function' && win.AutoloopSecureStorage.get.length > 0
     ? win.AutoloopSecureStorage : null;
   const doFetch = fetchWithTimeout(fetchImpl);
-  const consolePrefs = { on: {}, pending: {} }; // on[origin]=false 表示已屏蔽；pending[origin]={master?,on?} 待补报
-  const rows = new Map();                       // origin -> { origin, name, offline, revoked }
+  const consolePrefs = { on: {}, pending: {} }; // 按 consoleId（旧直连按 origin）保存开关与待补报值
+  const rows = new Map();                       // 控制台身份 -> { key, origin, name, offline, revoked }
   let listError = false;
   let lastSaved = JSON.stringify({ on: {}, pending: {} });
   const persistPrefs = async () => {
@@ -101,24 +101,46 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     } catch { /* 读取失败沿用内存值 */ }
   };
   const keyedConsoleStorage = () => createKeyedSecureStorage(win?.AutoloopConsoleStorage || win?.Capacitor?.Plugins?.AutoloopSecureStorage || null);
-  const tokenFor = async origin => {
+  const tokenFor = async key => {
     const current = typeof hooks.consoles?.current === 'function' ? hooks.consoles.current() : null;
-    const item = consoleItems().find(entry => entry.origin === origin);
-    if ((origin === current || item?.current) && ctx.client?.tokenStore?.get) return ctx.client.tokenStore.get();
+    const item = consoleItems().find(entry => (entry.consoleId || entry.origin) === key);
+    if ((key === current || item?.current) && ctx.client?.tokenStore?.get) return ctx.client.tokenStore.get();
     const keyed = keyedConsoleStorage();
-    return keyed ? keyed.get(consoleTokenKey(origin)) : null;
+    return keyed && item ? keyed.get(consoleTokenKey(item.origin, item.peerId)) : null;
   };
   function consoleItems() {
     try { const list = hooks.consoles?.list?.(); return Array.isArray(list) ? list : []; } catch { return []; }
   }
+  const migrateLegacyPrefs = items => {
+    for (const origin of new Set([...Object.keys(consolePrefs.on), ...Object.keys(consolePrefs.pending)])) {
+      if (rows.has(origin)) continue;
+      const matches = items.filter(item => item?.origin === origin);
+      // 共用地址或暂缺的绑定无法确定旧设置属于谁，保留原记录，等待清单可唯一解析。
+      if (matches.length !== 1 || !matches[0].consoleId) continue;
+      const key = matches[0].consoleId;
+      const pending = { ...consolePrefs.pending[origin], ...consolePrefs.pending[key] };
+      const on = consolePrefs.pending[key]?.on ?? consolePrefs.on[key] ?? pending.on ?? consolePrefs.on[origin];
+      if (typeof on === 'boolean') {
+        consolePrefs.on[key] = on;
+        pending.on = on;
+      }
+      if (Object.keys(pending).length) consolePrefs.pending[key] = pending;
+      delete consolePrefs.on[origin];
+      delete consolePrefs.pending[origin];
+    }
+  };
   // 与控制台通讯：返回 { ok, status, body }；网络失败 ok=false,status=0。
-  const callPrefs = async (origin, method, body) => {
-    const token = await tokenFor(origin);
-    if (!token) return { ok: false, status: 0 };
+  const callPrefs = async (key, method, body) => {
+    const item = consoleItems().find(entry => (entry.consoleId || entry.origin) === key);
+    const token = await tokenFor(key);
+    if (!token || !item) return { ok: false, status: 0 };
     const headers = { accept: 'application/json', 'x-console-request': '1', 'x-device-token': token };
     if (body !== undefined) headers['content-type'] = 'application/json';
     try {
-      const response = await doFetch(new URL(PREFS_PATH, origin).toString(), { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+      const init = { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) };
+      const response = item.peerId && hooks.consoles?.fetchForConsole
+        ? await hooks.consoles.fetchForConsole(item, PREFS_PATH, init)
+        : await doFetch(new URL(PREFS_PATH, item.origin).toString(), init);
       let payload = {};
       try { payload = await response.json(); } catch { /* 非 JSON */ }
       return { ok: response.ok, status: response.status, body: payload };
@@ -132,24 +154,52 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     delete consolePrefs.pending[origin];
     delete consolePrefs.on[origin];
   };
+  const readOwnOrigin = body => {
+    const map = body?.consoles;
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return '';
+    return Object.keys(map).find(Boolean) || '';
+  };
   const inflight = new Set();
   const flushOne = async origin => {
     const patch = consolePrefs.pending[origin];
-    if (!patch || inflight.has(origin)) return;
+    if (!patch || inflight.has(origin) || !rows.has(origin)) return;
     inflight.add(origin);
     try {
       const body = {};
       if (patch.master !== undefined) body.master = patch.master;
-      if (patch.on !== undefined) body.consoles = { [new URL(origin).origin]: patch.on };
+      let targetOrigin = '';
+      if (patch.on !== undefined) {
+        const pre = await callPrefs(origin, 'GET');
+        const row = rows.get(origin);
+        if (!pre.ok) {
+          if (isRevoked(pre)) markRevoked(origin);
+          else if (row) row.offline = true;
+          await persistPrefs();
+          return;
+        }
+        targetOrigin = readOwnOrigin(pre.body);
+        if (!targetOrigin) {
+          try { targetOrigin = new URL(row?.origin).origin; } catch { targetOrigin = ''; }
+        }
+        if (!targetOrigin) {
+          if (row) row.offline = true;
+          await persistPrefs();
+          return;
+        }
+        body.consoles = { [targetOrigin]: patch.on };
+      }
       const result = await callPrefs(origin, 'PUT', body);
       const row = rows.get(origin);
-      if (result.ok) {
+      const applied = result.ok
+        && (patch.master === undefined || result.body?.master === patch.master)
+        && (patch.on === undefined || result.body?.consoles?.[targetOrigin] === patch.on);
+      if (applied) {
         // 期间又有新改动则保留新的待报值，不被旧响应覆盖
         const latest = consolePrefs.pending[origin];
         if (latest === patch) delete consolePrefs.pending[origin];
         if (row) row.offline = false;
       } else if (isRevoked(result)) markRevoked(origin);
-      else if (row) row.offline = true; // 失败不打断：暂存，等重连口径补报
+      else if (row) row.offline = true; // 失败或响应值与所设不一致：保留待报记录，等下次补报
       await persistPrefs();
     } finally { inflight.delete(origin); }
   };
@@ -170,24 +220,30 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
       const seen = new Set();
       for (const item of items) {
         if (!item?.origin) continue;
-        seen.add(item.origin);
-        const row = rows.get(item.origin) || { origin: item.origin, offline: false, revoked: false };
+        const key = item.consoleId || item.origin;
+        seen.add(key);
+        const row = rows.get(key) || { key, origin: item.origin, offline: false, revoked: false };
+        row.origin = item.origin;
         row.name = str(item.name || item.origin);
         row.current = item.current === true;
-        rows.set(item.origin, row);
+        rows.set(key, row);
       }
       for (const origin of [...rows.keys()]) if (!seen.has(origin)) rows.delete(origin);
+      migrateLegacyPrefs(items);
+      await persistPrefs();
       render();
       await Promise.all([...rows.values()].map(async row => {
-        if (consolePrefs.pending[row.origin]) { await flushOne(row.origin); return; }
+        if (consolePrefs.pending[row.key]) { await flushOne(row.key); return; }
+        // 歧义旧键未迁移前，不用远端旧值制造一个看似更新的身份键偏好。
+        if (row.key !== row.origin && (Object.hasOwn(consolePrefs.on, row.origin) || Object.hasOwn(consolePrefs.pending, row.origin))) return;
         // 数据隔离：挂载/刷新只读当前控制台；其他控制台仅在用户改动或有暂存时才发请求。
         if (!row.current) return;
-        const result = await callPrefs(row.origin, 'GET');
+        const result = await callPrefs(row.key, 'GET');
         if (result.ok) {
           row.offline = false;
           const remote = Object.values(result.body?.consoles || {})[0];
-          if (typeof remote === 'boolean') consolePrefs.on[row.origin] = remote;
-        } else if (isRevoked(result)) markRevoked(row.origin);
+          if (typeof remote === 'boolean') consolePrefs.on[row.key] = remote;
+        } else if (isRevoked(result)) markRevoked(row.key);
         else row.offline = true;
       }));
       await persistPrefs();
@@ -196,7 +252,7 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     return refreshing;
   };
   const reportMaster = async value => {
-    for (const row of rows.values()) if (!row.revoked) queue(row.origin, { master: value });
+    for (const row of rows.values()) if (!row.revoked) queue(row.key, { master: value });
     await persistPrefs();
     await flushPending();
   };
@@ -464,7 +520,7 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     list.setAttribute('aria-label', '按控制台');
     if (listError) list.appendChild(node('p', 'notify-hint', '读取控制台列表失败，请稍后重试'));
     for (const row of visible) {
-      const muted = !consoleOn(row.origin);
+      const muted = !consoleOn(row.key);
       const item = node('div', 'notify-console-row');
       const meta = node('div', 'notify-console-meta');
       meta.appendChild(node('div', 'notify-console-name', row.name));
@@ -478,7 +534,7 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
       sw.setAttribute('aria-label', `屏蔽或恢复 ${row.name} 的通知`);
       sw.setAttribute('data-origin', row.origin);
       if (!enabled) { sw.setAttribute('disabled', ''); sw.setAttribute('aria-disabled', 'true'); }
-      sw.addEventListener('click', () => toggleConsole(row.origin));
+      sw.addEventListener('click', () => toggleConsole(row.key));
       item.appendChild(meta);
       item.appendChild(sw);
       list.appendChild(item);
@@ -579,7 +635,7 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
   const launch = F.takeLaunchRoute?.(win);
   if (launch) void locate(launch);
   // 定时检查顺带：控制台集合变化（单控制台模式绑定后才出现）即重读；有暂存则补报。
-  const signature = () => { try { return JSON.stringify((hooks.consoles?.list?.() || []).map(item => item?.origin)); } catch { return 'error'; } };
+  const signature = () => { try { return JSON.stringify((hooks.consoles?.list?.() || []).map(item => [item?.consoleId || item?.origin, item?.current])); } catch { return 'error'; } };
   let lastSignature = signature();
   const handle = setTimer(() => {
     const next = signature();

@@ -13,13 +13,36 @@ const STUBS = {
   'android/content/Context.java': `package android.content;
 public class Context {
   public static final String KEYGUARD_SERVICE = "keyguard";
+  public static final int MODE_PRIVATE = 0;
   public android.app.KeyguardManager keyguard = new android.app.KeyguardManager();
   public androidx.biometric.BiometricManager biometric = new androidx.biometric.BiometricManager();
+  public android.content.SharedPreferences prefs = new android.content.SharedPreferences();
   public boolean throwService;
   public Object getSystemService(String name) {
     if (throwService) throw new IllegalStateException("service failure");
     return keyguard;
   }
+  public android.content.SharedPreferences getSharedPreferences(String name, int mode) { return prefs; }
+  public String getPackageName() { return "cool.autoloop.console"; }
+  public android.content.pm.PackageManager getPackageManager() { return new android.content.pm.PackageManager(); }
+}`,
+  'android/content/SharedPreferences.java': `package android.content;
+public class SharedPreferences {
+  private final java.util.Map<String, Object> values = new java.util.HashMap<>();
+  public boolean getBoolean(String key, boolean def) { Object v = values.get(key); return v instanceof Boolean ? (Boolean) v : def; }
+  public String getString(String key, String def) { Object v = values.get(key); return v instanceof String ? (String) v : def; }
+  public Editor edit() { return new Editor(); }
+  public class Editor {
+    public Editor putBoolean(String key, boolean val) { values.put(key, val); return this; }
+    public Editor putString(String key, String val) { values.put(key, val); return this; }
+    public boolean commit() { return true; }
+  }
+}`,
+  'android/content/pm/PackageInfo.java': `package android.content.pm;
+public class PackageInfo { public String versionName = "2.4.3"; }`,
+  'android/content/pm/PackageManager.java': `package android.content.pm;
+public class PackageManager {
+  public PackageInfo getPackageInfo(String name, int flags) { return new PackageInfo(); }
 }`,
   'android/app/KeyguardManager.java': `package android.app;
 public class KeyguardManager {
@@ -79,7 +102,8 @@ public class ContextCompat {
   'com/getcapacitor/JSObject.java': `package com.getcapacitor;
 public class JSObject {
   public Object ok;
-  public JSObject put(String key, Object value) { ok = value; return this; }
+  public java.util.Map<String, Object> map = new java.util.HashMap<>();
+  public JSObject put(String key, Object value) { map.put(key, value); ok = value; return this; }
 }`,
   'com/getcapacitor/Plugin.java': `package com.getcapacitor;
 public class Plugin {
@@ -94,6 +118,9 @@ public class PluginCall {
   public JSObject result;
   public String error;
   public int resolved, rejected;
+  public java.util.Map<String, Object> data = new java.util.HashMap<>();
+  public String getString(String k, String def) { Object v = data.get(k); return v instanceof String ? (String) v : def; }
+  public boolean getBoolean(String k, boolean def) { Object v = data.get(k); return v instanceof Boolean ? (Boolean) v : def; }
   public void resolve(JSObject value) { result = value; resolved++; }
   public void reject(String code, String message) { error = code; rejected++; }
 }`,
@@ -128,6 +155,31 @@ public class BiometricHarness {
     if (scenario.contains("biometric-error")) context.biometric.throwAt = verify ? 4 : 1;
     AutoLoopBiometric plugin = new AutoLoopBiometric();
     plugin.context = scenario.contains("null-context") ? null : context;
+    if (scenario.equals("startup-lock-prefs")) {
+      PluginCall c1 = new PluginCall();
+      c1.data.put("enabled", Boolean.TRUE); c1.data.put("promptedVersion", "2.4.3");
+      plugin.nativeSetStartupLock(c1);
+      check(c1.rejected == 1, "unprotected device must reject enabling startup lock");
+      PluginCall g1 = new PluginCall(); plugin.nativeGetStartupLock(g1);
+      check(Boolean.FALSE.equals(g1.result.map.get("enabled")), "default startup lock off");
+      check(Boolean.FALSE.equals(g1.result.map.get("hasCredential")), "unprotected hasCredential false");
+      context.keyguard.secure = true;
+      PluginCall c2 = new PluginCall(); c2.data.put("enabled", Boolean.TRUE); c2.data.put("promptedVersion", "2.4.3");
+      plugin.nativeSetStartupLock(c2);
+      check(c2.resolved == 1, "secure device can enable startup lock");
+      AutoLoopBiometric reloaded = new AutoLoopBiometric(); reloaded.context = context;
+      PluginCall g2 = new PluginCall(); reloaded.nativeGetStartupLock(g2);
+      check(Boolean.TRUE.equals(g2.result.map.get("enabled")), "enabled persists across instances");
+      check("2.4.3".equals(g2.result.map.get("promptedVersion")), "prompted version persists");
+      check("2.4.3".equals(g2.result.map.get("version")), "version from package info");
+      check(Boolean.TRUE.equals(g2.result.map.get("hasCredential")), "secure hasCredential true");
+      PluginCall c3 = new PluginCall(); c3.data.put("enabled", Boolean.FALSE); c3.data.put("promptedVersion", "2.4.3");
+      reloaded.nativeSetStartupLock(c3);
+      PluginCall g3 = new PluginCall(); reloaded.nativeGetStartupLock(g3);
+      check(Boolean.FALSE.equals(g3.result.map.get("enabled")), "disabled persists");
+      System.out.println("OK startup-lock-prefs");
+      return;
+    }
     PluginCall call = new PluginCall();
     if (verify) plugin.nativeVerify(call); else plugin.nativeIsUnprotected(call);
     if (scenario.startsWith("verify-prompt")) {
@@ -195,6 +247,7 @@ test('native biometric decisions execute the production Java plugin', async t =>
     ['verify-null-context', 12], ['verify-missing-keyguard', 12],
     ['verify-keyguard-error', 12], ['verify-biometric-error', 12],
     ['verify-prompt-success', 0], ['verify-prompt-cancel', 0],
+    ['startup-lock-prefs', 12],
   ];
   for (const [scenario, status] of scenarios) {
     await t.test(`${scenario} (biometric status ${status})`, () => {

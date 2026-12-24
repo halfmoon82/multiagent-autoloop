@@ -835,7 +835,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   const closed = ['closing', 'closed'].includes(session.status);
   if (harmony) {
     card.append(buildHarmonySessionTopbar(session, { dispatchState, harmonyUi, closed }));
-    card.append(renderMissionDrawerMount(session));
+    if (['normal', 'design'].includes(session.kind)) card.append(renderMissionDrawerMount(session));
   }
   const top = el('div', `run-top${harmony && !harmonyUi?.metaOpen ? ' harmony-meta-hidden' : ''}`);
   const title = el('div');
@@ -849,9 +849,9 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   const meta = el('div', `rule-meta${harmony && !harmonyUi?.metaOpen ? ' harmony-meta-hidden' : ''}`);
   const projectChip = el('span', 'chip', `项目 · ${projectName(session.project || '')}`); if (session.project) projectChip.title = session.project;
   meta.append(projectChip, el('span', 'chip', `更新 · ${formatTime(session.updatedAt)}`));
-  if (!harmony) meta.append(missionTriggerButton(session));
+  if (!harmony && ['normal', 'design'].includes(session.kind)) meta.append(missionTriggerButton(session));
   card.append(top, meta);
-  if (!harmony) card.append(renderMissionDrawerMount(session));
+  if (!harmony && ['normal', 'design'].includes(session.kind)) card.append(renderMissionDrawerMount(session));
   if (session.error) card.append(el('p', 'run-summary run-error', session.error));
   // 会话内决策卡：需要主人确认的越权请求（推送受保护分支、越界写入等）。与调度会话的决策卡同一交互，不再弹原生窗口。
   for (const request of session.pendingPermissions || []) {
@@ -1099,7 +1099,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     submit.type = 'submit';
     if (session.busy) submit.title = '本轮结束后自动发送';
     tools.append(submit);
-    if (harmony) tools.append(missionTriggerButton(session));
+    if (harmony && ['normal', 'design'].includes(session.kind)) tools.append(missionTriggerButton(session));
     form.append(input, attachmentChips, tools);
     card.append(form);
   }
@@ -1478,7 +1478,7 @@ function findProjectUsage(project, projectUsage = []) {
   return (projectUsage || []).find(item => projectName(item.key || item.project) === key);
 }
 
-function countsChips(activity, cardsHere, today) {
+function countsChips(activity, cardsHere, today, doneToday = activity.doneToday) {
   const chips = el('div', 'row-meta chips-line');
   // 今日费用只认 /api/project-usage 的 today（当天完成轮次的服务端聚合）；Hub lines 的 totals.usage
   // 是规则累计台账，拿它当今日费用会把项目累计冒充今日（2026-11-30 计费口径修复）。
@@ -1486,7 +1486,7 @@ function countsChips(activity, cardsHere, today) {
   const official = typeof today?.officialCost === 'number' ? ` · 官价估算 $${today.officialCost.toFixed(2)}` : '';
   chips.append(
     el('span', 'chip', `等待重试 ${activity.waiting}`),
-    el('span', 'chip', `今日完成 ${activity.doneToday}`),
+    el('span', 'chip', `今日完成 ${doneToday}`),
     el('span', 'chip', `待您处理 ${cardsHere} 张`),
     el('span', 'chip', `今日费用 ${billingLabel(today) || cost + official}`),
   );
@@ -1526,7 +1526,8 @@ function projectUsageChips(project, projectUsage = [], loadError = false) {
 export function projectStatusChips(project, { rules = [], snapshot = {}, projectUsage = [], usageLoadError = false } = {}) {
   const activity = projectActivity(project, rules, snapshot.lines || []);
   const cardsHere = (snapshot.cards || []).filter(card => card.state === 'open' && matchesProject(projectForCard(card, rules), project)).length;
-  return [countsChips(activity, cardsHere, findProjectUsage(project, projectUsage)?.today), projectUsageChips(project, projectUsage, usageLoadError)];
+  const found = findProjectUsage(project, projectUsage);
+  return [countsChips(activity, cardsHere, found?.today, Number.isInteger(found?.doneToday) ? found.doneToday : activity.doneToday), projectUsageChips(project, projectUsage, usageLoadError)];
 }
 
 // 项目任务进度：每行一个项目（串行链或有活动但无链文件）。节点段可点击，展开卡显示节点摘要。
@@ -1570,7 +1571,8 @@ function renderChainRow(chain, sessions, rules, openCards, lines, allChains = []
 
     const activity = projectActivity(chain.project, rules, lines);
     const cardsHere = openCards.filter(card => matchesProject(projectForCard(card, rules), chain.project)).length;
-    const chips = countsChips(activity, cardsHere, findProjectUsage(chain.project, projectUsage)?.today);
+    const found = findProjectUsage(chain.project, projectUsage);
+    const chips = countsChips(activity, cardsHere, found?.today, Number.isInteger(found?.doneToday) ? found.doneToday : activity.doneToday);
     chips.append(el('span', 'chip chain-usage', chainUsageText(chainUsage(chain, rules, lines, allChains))));
     if (chain.createdAt) chips.append(el('span', 'chip chain-created', `创建于 ${formatDateTime(chain.createdAt)}`));
     main.append(chips);
@@ -1653,7 +1655,7 @@ function delegatedCardItems(delegated = [], rules = []) {
       rule: '待代理决策',
       status: '已退回调度，等待代理结论',
       agent: '调度会话', model: '—',
-      text: `卡片 #${record.cardId}（第 ${record.revision ?? 1} 次退回）已于 ${String(record.at || '').slice(0, 19).replace('T', ' ')} 退回调度处理`,
+      text: `卡片 #${record.cardId}（第 ${record.revision ?? 1} 次退回）已于 ${formatDateTime(record.at)} 退回调度处理`,
     }));
 }
 
@@ -1673,16 +1675,16 @@ export function renderWorkSections(snapshot, rules = [], agentNames = {}, detour
 }
 
 // 新建项目：名称实时校验与路径/远端预览（纯函数，渲染只用 textContent，不拼 HTML）。
-export const PROJECT_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export const PROJECT_NAME_PATTERN = /^[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*$/u;
 export function projectNameValid(name) { return typeof name === 'string' && name.length <= 100 && PROJECT_NAME_PATTERN.test(name); }
-export function renderProjectCreatePreview(name, root) {
+export function renderProjectCreatePreview(name, root, remoteName = name, visibility = 'private') {
   const text = String(name || '').trim();
   const box = el('div');
   if (!text) { box.textContent = '输入名称后预览将创建的路径'; return box; }
-  if (!projectNameValid(text)) { box.append(el('span', 'invalid-hint', '名称需为 kebab-case：小写字母/数字/中划线，不能以中划线开头结尾')); return box; }
+  if (!projectNameValid(text)) { box.append(el('span', 'invalid-hint', '名称仅支持字母、数字与中划线，不能以中划线开头结尾')); return box; }
   const base = String(root || '').replace(/\/+$/, '');
   const line = (label, strong, tail) => { const row = el('div'); row.append(document.createTextNode(label), el('b', '', strong), document.createTextNode(tail)); return row; };
-  box.append(line('将创建：', `${base}/${text}`, '（git init + 初始提交）'), line('远端：', `GitHub 私有仓库 ${text}`, '（gh 当前登录账号下，关联 origin 并首次推送）'));
+  box.append(line('将创建：', `${base}/${text}`, '（git init + 初始提交）'), line('远端：', `GitHub ${visibility === 'public' ? '公开' : '私有'}仓库 ${remoteName || '请填写名称'}`, '（gh 当前登录账号下，关联 origin 并首次推送）'));
   return box;
 }
 

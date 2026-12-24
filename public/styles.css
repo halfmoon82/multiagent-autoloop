@@ -286,6 +286,7 @@ form.session-message .button{white-space:nowrap}
 .project-create-entry:hover{border-color:#afd4c6;background:var(--accent-soft)}
 .form-field input[type=text]{border:1px solid var(--line);border-radius:8px;padding:10px;color:var(--ink);background:#fff;font-size:12px;font-weight:400}
 .form-field input.invalid{border-color:#d28a8a}
+.project-create-remote-hint{margin:0 22px 12px}
 .project-create-preview{margin:0 22px 14px;font-size:11px;line-height:1.8;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}
 .project-create-preview b{color:var(--ink);font-weight:650}
 .project-create-preview .invalid-hint{color:var(--danger);font-family:inherit}

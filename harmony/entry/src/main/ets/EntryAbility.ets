@@ -63,6 +63,7 @@ import type {
   NotificationPermissionState,
   PersistedConsoleMeta,
   PickerApiLike,
+  PreferencesApiLike,
   PushApiLike,
   PushRegistrationPayload,
   PushRegistrationReport,
@@ -153,6 +154,8 @@ export interface HarmonyStageRuntimeOptions {
   webviewApi?: ArkWebviewApiLike;
   assetApi?: AssetApiLike;
   userAuthApi?: UserAuthApiLike;
+  preferencesApi?: PreferencesApiLike;
+  hasSystemCredential?: () => boolean | Promise<boolean>;
   pushApi?: PushApiLike;
   notificationApi?: NotificationManagerApiLike;
   scanBarcodeApi?: ScanBarcodeApiLike;
@@ -197,6 +200,10 @@ export interface PushSyncSummary {
 export interface ShellStateSnapshot {
   foldMode: FoldMode;
   unlocked: boolean;
+  startupReady: boolean;
+  startupLockEnabled: boolean;
+  startupGuideNeeded: boolean;
+  fontScale: number;
   activeConsoleId: string | null;
   pendingBindUri: string;
   shellOverlayExpanded: boolean;
@@ -447,6 +454,8 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
   nativeDeps.abilityContext = options?.abilityContext;
   nativeDeps.tunnelClient = tunnelClient;
   nativeDeps.userAuthApi = options?.userAuthApi;
+  nativeDeps.preferencesApi = options?.preferencesApi;
+  nativeDeps.hasSystemCredential = options?.hasSystemCredential;
   nativeDeps.assetApi = options?.assetApi;
   nativeDeps.pushApi = options?.pushApi;
   nativeDeps.notificationApi = options?.notificationApi;
@@ -673,11 +682,16 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     executeControllerJs(shellWebController, code);
   };
 
+  const isStartupGuideNeeded = (): boolean => {
+    const ls = nativeBridge.getStartupLockState();
+    return !ls.enabled && ls.promptedVersion !== HARMONY_APP_VERSION;
+  };
+
   const shellBridge: HarmonyShellBridge = {
     getActiveConsoleId: (): string => tabPool.getActiveConsoleId() ?? '',
 
     setShellOverlayExpanded: (expanded: boolean): ShellOverlayResult => {
-      const next = Boolean(expanded);
+      const next = nativeBridge.canAccess() && !isStartupGuideNeeded() ? Boolean(expanded) : false;
       if (shellOverlayExpanded !== next) {
         shellOverlayExpanded = next;
         emitStateChange();
@@ -705,9 +719,14 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       });
       const pushSyncList: PushSyncSummary[] = [];
       pushSyncResults.forEach(item => pushSyncList.push(item));
+      const ls = nativeBridge.getStartupLockState();
       const snap: ShellStateSnapshot = {
         foldMode: tabPool.getFoldMode(),
         unlocked: nativeBridge.canAccess(),
+        startupReady: ls.ready,
+        startupLockEnabled: ls.enabled,
+        startupGuideNeeded: isStartupGuideNeeded(),
+        fontScale: ls.fontScale,
         activeConsoleId: tabPool.getActiveConsoleId(),
         pendingBindUri: pendingBindUri,
         shellOverlayExpanded: shellOverlayExpanded,
@@ -812,6 +831,14 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     },
 
     revokeConsole: async (consoleId: string): Promise<RevokeCredentialResult> => {
+      const startedAt = Date.now();
+      const auth = await nativeBridge.verifySystemAuth(mainFrame, '解绑控制台验证');
+      if (!auth.ok) {
+        const denied: RevokeCredentialResult = { ok: false, error: '未完成验证，未解绑', elapsedMs: Math.max(0, Date.now() - startedAt), abortedStreams: 0 };
+        notifyShellJs("var s=document.getElementById('bind-status');if(s)s.textContent='未完成验证，未解绑';");
+        emitStateChange();
+        return denied;
+      }
       const res = await nativeBridge.revokeConsoleCredential(mainFrame, consoleId);
       tabPool.revokeTab(consoleId);
       await persistConsoleCatalog();
@@ -850,12 +877,12 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
 
     setDevicePreferences: async (prefs: NativeBridgeInvokeParams): Promise<DevicePreferencesUpdateResult> => {
       const updated = await nativeBridge.setDevicePreferences(mainFrame, prefs);
-      // 关闭生物识别门禁后无需再解锁即可访问：此时也要恢复已保存的控制台，否则重启后标签栏是空的（真机实测）。
+      // 关闭启动锁或完成引导后可直接访问：恢复已保存的控制台并通知页面刷新（含字号缩放）。
       if (nativeBridge.canAccess()) {
         await restorePersistedConsoles();
         syncAllBoundPushTokens();
-        emitStateChange();
       }
+      emitStateChange();
       return updated;
     },
   };
@@ -915,6 +942,11 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     }
   };
 
+  void nativeBridge.ready.then(async (): Promise<void> => {
+    if (nativeBridge.canAccess()) await restorePersistedConsoles();
+    emitStateChange();
+  }).catch((): void => { emitStateChange(); });
+
   const runtime: HarmonyStageRuntime = {
     getShellWebController: (): WebControllerLike => shellWebController,
     getShellBridge: (): HarmonyShellBridge => shellBridge,
@@ -950,6 +982,8 @@ function mergeRuntimeOptions(
     webviewApi: overrides?.webviewApi,
     assetApi: overrides?.assetApi,
     userAuthApi: overrides?.userAuthApi,
+    preferencesApi: overrides?.preferencesApi,
+    hasSystemCredential: overrides?.hasSystemCredential,
     pushApi: overrides?.pushApi,
     notificationApi: overrides?.notificationApi,
     scanBarcodeApi: overrides?.scanBarcodeApi,
@@ -974,6 +1008,8 @@ class NativeDepsHolder implements NativeCapabilitiesDeps {
   abilityContext?: common.UIAbilityContext;
   tunnelClient?: HarmonyTunnelClient;
   userAuthApi?: UserAuthApiLike;
+  preferencesApi?: PreferencesApiLike;
+  hasSystemCredential?: () => boolean | Promise<boolean>;
   assetApi?: AssetApiLike;
   pushApi?: PushApiLike;
   notificationApi?: NotificationManagerApiLike;

@@ -13,6 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { createVpnServiceServer } from '../vpn-service/src/server.mjs';
 import { createConsoleServer, resolveMobileAsset } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
+import { loadDesignBaseline } from '../src/design-baseline.mjs';
+import { validateDesignEvidence } from '../src/design-verify.mjs';
 import { fakeHub, json, listen } from './helpers.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -511,7 +513,7 @@ test('安全边界与卡片接线：x-app-vpn-forward 严格限定 /api/mobile/*
   assert.equal(JSON.parse(postedEvents[1].detail).kind, 'card.delegate.control-plane');
 
   // 4) resolveMobileAsset 自动放行 mobile/src/features/vpn-bind/index.mjs
-  const asset = resolveMobileAsset('/mobile/src/features/vpn-bind/index.mjs');
+  const asset = await resolveMobileAsset('/mobile/src/features/vpn-bind/index.mjs');
   assert.ok(asset && asset.body.length > 0, 'resolveMobileAsset 必须放行 /mobile/src/features/vpn-bind/index.mjs');
 
   // 5) Android 原生桥 AutoLoopVpnBridge.java 存在且严禁引用操作系统全局 VpnService
@@ -594,6 +596,13 @@ test('浏览器端到端（Chromium）：Surface 3 管理后台官方通道开�
   }
 
   const page = await context.newPage();
+  await page.addInitScript(() => {
+    window.__copiedTexts = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { async writeText(text) { window.__copiedTexts.push(String(text)); } },
+    });
+  });
   const errors = [];
   page.on('pageerror', err => errors.push(err.message));
   page.on('console', msg => {
@@ -622,12 +631,32 @@ test('浏览器端到端（Chromium）：Surface 3 管理后台官方通道开�
 
   await page.locator('#device-pair-create').click();
   const pairCode = await page.locator('#device-pair-code').getAttribute('data-pair-code');
+  await page.locator('#device-pair-create').click();
+  const pairCodeRegenerated = await page.locator('#device-pair-code').getAttribute('data-pair-code');
+  assert.match(pairCode, /^\d{6}$/);
+  assert.match(pairCodeRegenerated, /^\d{6}$/);
   await page.locator('#device-mode-remote').click();
+  assert.equal(await page.locator('#device-pair-create').isHidden(), true, '切到远程连接后隐藏同网出码按钮');
+  assert.equal(await page.locator('#device-qr-create').isVisible(), true, '切到远程连接后展示远程二维码按钮');
   await page.locator('#device-qr-create').click();
   await page.locator('#device-qr .qr-grid').waitFor({ state: 'visible' });
+  const firstBackupCode = await page.locator('#device-qr-token').inputValue();
+  await page.locator('#device-qr-create').click();
+  await page.waitForFunction(prev => {
+    const cur = document.getElementById('device-qr-token')?.value || '';
+    return cur.startsWith('autoloop://bind?route=') && cur !== prev;
+  }, firstBackupCode);
   const backupCode = await page.locator('#device-qr-token').inputValue();
-  assert.match(pairCode, /^\d{6}$/);
+  assert.ok(firstBackupCode.startsWith('autoloop://bind?route='));
   assert.ok(backupCode.startsWith('autoloop://bind?route='));
+  assert.notEqual(backupCode, firstBackupCode, '重新生成远程凭证必须产出全新绑定码');
+  await page.locator('#device-qr button.text-button').click();
+  await page.waitForFunction(expected => window.__copiedTexts.at(-1) === expected, backupCode);
+  await page.locator('#device-mode-wifi').click();
+  assert.equal(await page.locator('#device-qr').isHidden(), true, '切回同一 Wi-Fi 时隐藏远程二维码');
+  assert.equal(await page.locator('#device-pair-create').isVisible(), true);
+  await page.locator('#device-mode-remote').click();
+  assert.equal(await page.locator('#device-qr .qr-grid').isVisible(), true, '切回远程连接后恢复当前远程二维码');
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, '1440x900 无横向溢出');
 
   // 2) 移动端 402x874 视口：注入原生客户端桥（模拟 Android AutoLoopVpnBridge）粘贴完整备用绑定码连接 -> 解锁 -> 顶栏展示「官方兜底中转」四态徽标
@@ -677,6 +706,7 @@ test('浏览器端到端（Chromium）：Surface 3 管理后台官方通道开�
   await mobilePage.goto(`${consoleUrl}/mobile/`);
   await mobilePage.locator('#bind-card').waitFor({ state: 'visible' });
   assert.equal(await mobilePage.locator('[data-wifi-6digit-client]').isVisible(), true);
+  await mobilePage.locator('#bind-tab-remote').click();
   assert.equal(await mobilePage.locator('#paste-bind-submit').isVisible(), true);
   assert.equal(await mobilePage.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, '402x874 绑定页无横向溢出');
 
@@ -1153,4 +1183,136 @@ test('Mac 官方中转结合真实会话管理器（服务等价认证环境）�
   assert.match(loser.error || '', /已有进行中的设计会话/);
   assert.ok((loser.error || '').includes(winner.id.slice(0, 8)));
   assert.equal(spawns.length, beforeConcurrent + 1, 'Mac 官方中转并发创建不得重复派生第二个 ACP 进程');
+});
+
+test('设计基线 web-device-credentials（2026-12-23 主线收口）主备 verifier 校验通过', async t => {
+  const baseline = loadDesignBaseline({
+    projectRoot: REPO_ROOT,
+    manifestPath: 'docs/design/2026-12-23-mainline-closeout/design-manifest.json',
+    approvalPath: 'docs/design/2026-12-23-mainline-closeout/design-approval.json',
+  });
+  const verifier = await import('../docs/design/2026-12-23-mainline-closeout/verifier.mjs');
+  const fallback = await import('../docs/design/2026-12-23-mainline-closeout/fallback.mjs');
+  const evidenceRoot = makeTempDir('web-device-credentials-ev-');
+  t.after(() => rmSync(evidenceRoot, { recursive: true, force: true }));
+  const contract = { surfaceIds: ['web-device-credentials'] };
+  const approvedSamples = [{
+    surfaceId: 'web-device-credentials',
+    path: path.join(REPO_ROOT, 'docs/2026-12-22-device-binding-redesign.html'),
+  }];
+  for (const [name, mod] of [['primary', verifier], ['fallback', fallback]]) {
+    const evidenceDir = path.join(evidenceRoot, name);
+    const evidence = await mod.verify({ worktree: REPO_ROOT, evidenceDir, designBaseline: baseline, contract, approvedSamples });
+    assert.equal(evidence.ok, true, `${name}: ${JSON.stringify(evidence.checks)}`);
+    validateDesignEvidence({ evidence, designBaseline: baseline, contract, nodeId: 'binding-integration', evidenceDir });
+  }
+});
+
+test('同中转双控制台跨端集成：同网 6 位码与远端绑定码分别绑定不同 peerId，请求严格隔离且单台撤销不影响另一台', async t => {
+  const { createVpnClientBridge } = await import('../desktop/src/vpn-client.mjs');
+  const { consoleIdForPeer } = await import('../mobile/src/features/vpn-bind/index.mjs');
+
+  const vpnDataDir = makeTempDir('vpn-iso-svc-');
+  const pushDataDir = makeTempDir('vpn-iso-push-');
+  const rootA = makeTempDir('vpn-iso-a-');
+  const rootB = makeTempDir('vpn-iso-b-');
+  const clientDir = makeTempDir('vpn-iso-client-');
+  let hub;
+  let vpnService;
+  let serverA;
+  let serverB;
+  let clientBridge;
+  t.after(async () => {
+    await teardownResources({
+      bridges: [clientBridge],
+      servers: [serverA, serverB, vpnService?.server, hub?.server],
+      dirs: [vpnDataDir, pushDataDir, rootA, rootB, clientDir],
+    });
+  });
+
+  hub = await fakeHub((req, res) => json(res, { seq: 1, totals: {}, cards: [], runs: [], lines: [] }));
+  for (const dir of [rootA, rootB]) {
+    writeFileSync(path.join(dir, 'rules.json'), JSON.stringify({ sources: { local: { name: '本机' } }, agents: {}, rules: [] }));
+  }
+  vpnService = createVpnServiceServer({ dataDir: vpnDataDir, pushDataDir });
+  const relayOrigin = await listenHttpServer(vpnService.server);
+
+  serverA = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'owner-a',
+    sourceKey: 'source-a',
+    root: rootA,
+    rulesFile: path.join(rootA, 'rules.json'),
+    consoleName: '控制台甲',
+    wifiPair: { allowLoopback: true, bindHost: '127.0.0.1' },
+    appVpn: { lanBindHost: '127.0.0.1' },
+  }, false);
+  serverB = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'owner-b',
+    sourceKey: 'source-b',
+    root: rootB,
+    rulesFile: path.join(rootB, 'rules.json'),
+    consoleName: '控制台乙',
+    wifiPair: { allowLoopback: true, bindHost: '127.0.0.1' },
+    appVpn: { lanBindHost: '127.0.0.1' },
+  }, false);
+  const [urlA, urlB] = await Promise.all([listen(serverA), listen(serverB)]);
+  const headersFor = origin => ({ 'content-type': 'application/json', 'x-console-request': '1', origin });
+
+  const [enA, enB] = await Promise.all([
+    fetch(`${urlA}/api/devices/vpn`, { method: 'POST', headers: headersFor(urlA), body: JSON.stringify({ enabled: true, relayOrigin }) }).then(r => r.json()),
+    fetch(`${urlB}/api/devices/vpn`, { method: 'POST', headers: headersFor(urlB), body: JSON.stringify({ enabled: true, relayOrigin }) }).then(r => r.json()),
+  ]);
+  assert.notEqual(enA.vpn.peerId, enB.vpn.peerId, '两台同中转控制台必须持有独立 peerId');
+
+  const wifiGenA = await fetch(`${urlA}/api/devices/bindings`, { method: 'POST', headers: headersFor(urlA), body: JSON.stringify({ mode: 'wifi' }) }).then(r => r.json());
+  const remoteGenB = await fetch(`${urlB}/api/devices/bindings`, { method: 'POST', headers: headersFor(urlB), body: JSON.stringify({ mode: 'remote' }) }).then(r => r.json());
+
+  clientBridge = createVpnClientBridge({ dir: clientDir });
+  const boundA = await clientBridge.pairWithSixDigitCode({
+    host: '127.0.0.1',
+    tcpPort: wifiGenA.wifiPair.tcpPort,
+    pairCode: wifiGenA.pairCode,
+    name: '共享设备（甲）',
+    platform: 'Android',
+  });
+  const boundB = await clientBridge.bindWithOfficialCode({
+    bindCode: remoteGenB.qrPayload,
+    name: '共享设备（乙）',
+    platform: 'Android',
+  });
+  assert.equal(boundA.consoleId, consoleIdForPeer(enA.vpn.peerId));
+  assert.equal(boundB.consoleId, consoleIdForPeer(enB.vpn.peerId));
+  assert.notEqual(boundA.consoleId, boundB.consoleId);
+
+  // 强制两台都经同一官方中转转发，验证按 peerId 严格隔离
+  clientBridge.setDirectBlockedForTest(boundA.consoleId, true);
+  clientBridge.setDirectBlockedForTest(boundB.consoleId, true);
+  const metaA = { consoleId: boundA.consoleId, peerId: boundA.peerId, hostPubKeyFp: boundA.hostPubKeyFp, lanOrigin: null, vpnRoute: relayOrigin, vpnTicket: boundA.vpnTicket };
+  const metaB = { consoleId: boundB.consoleId, peerId: boundB.peerId, hostPubKeyFp: boundB.hostPubKeyFp, lanOrigin: null, vpnRoute: relayOrigin, vpnTicket: boundB.vpnTicket };
+
+  const [sessA, sessB, crossRes] = await Promise.all([
+    clientBridge.fetchForConsole(metaA, '/api/mobile/session', { headers: { 'x-device-token': boundA.deviceToken, 'x-console-request': '1' } }),
+    clientBridge.fetchForConsole(metaB, '/api/mobile/session', { headers: { 'x-device-token': boundB.deviceToken, 'x-console-request': '1' } }),
+    clientBridge.fetchForConsole(metaB, '/api/mobile/session', { headers: { 'x-device-token': boundA.deviceToken, 'x-console-request': '1' } }),
+  ]);
+  assert.equal(sessA.status, 200);
+  assert.equal((await sessA.json()).consoleName, '控制台甲');
+  assert.equal(sessB.status, 200);
+  assert.equal((await sessB.json()).consoleName, '控制台乙');
+  assert.equal(crossRes.status, 401, '甲控制台凭证不得访问同中转的乙控制台');
+
+  // 撤销甲控制台设备：甲在 1 秒内失效，乙在同中转下继续 200
+  const t0 = Date.now();
+  const revokeA = await fetch(`${urlA}/api/devices/${encodeURIComponent(boundA.device.id)}/revoke`, { method: 'POST', headers: headersFor(urlA), body: '{}' });
+  assert.equal(revokeA.status, 200);
+  const [afterA, afterB] = await Promise.all([
+    clientBridge.fetchForConsole(metaA, '/api/mobile/session', { headers: { 'x-device-token': boundA.deviceToken, 'x-console-request': '1' } }),
+    clientBridge.fetchForConsole(metaB, '/api/mobile/session', { headers: { 'x-device-token': boundB.deviceToken, 'x-console-request': '1' } }),
+  ]);
+  assert.ok(Date.now() - t0 < 1000, '单台撤销断流应在 1 秒内生效');
+  assert.ok([401, 403].includes(afterA.status), `甲撤销后必须失效（实际 ${afterA.status}）`);
+  assert.equal(afterB.status, 200, '同中转乙控制台不得受甲撤销影响');
+  assert.equal((await afterB.json()).consoleName, '控制台乙');
 });

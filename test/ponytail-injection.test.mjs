@@ -11,6 +11,7 @@ import {
   PONYTAIL_DEV_PROMPT,
   PONYTAIL_DESIGN_PROMPT,
   PONYTAIL_REVIEW_PROMPT,
+  CONTEXT_ECONOMY_PROMPT,
 } from '../src/ponytail-guide.mjs';
 import {
   SchedulingSessionManager,
@@ -74,7 +75,7 @@ const startWith = async (manager, options) => {
   return { started, parts: prompt.params.prompt };
 };
 
-test('纯提示词模块：3 段中文契约覆盖全部核心条款且保持精炼', () => {
+test('纯提示词模块：各段中文契约覆盖核心条款且保持精炼', () => {
   // DEV
   for (const clause of ['调用方', '标准库', '新依赖', '抽象', 'shortcut:', '安全', '防丢数据', 'agent-autoloop', 'johari:v1']) {
     assert.ok(PONYTAIL_DEV_PROMPT.includes(clause), `PONYTAIL_DEV_PROMPT 缺少条款：${clause}`);
@@ -96,6 +97,13 @@ test('纯提示词模块：3 段中文契约覆盖全部核心条款且保持精
   }
   assert.match(PONYTAIL_REVIEW_PROMPT, /不拦合并|永不拦合并|不阻断合并/);
   assert.match(PONYTAIL_REVIEW_PROMPT, /未越过|未超/);
+
+  // CONTEXT_ECONOMY（跨平台通用，不强制宿主特定命令，不削减必要验证）
+  assert.ok(CONTEXT_ECONOMY_PROMPT.trim().split('\n').length <= 6, '上下文纪律保持精简');
+  for (const clause of ['局部补丁', '阻塞等待', '并行查完', '必要验证照跑', '.tmp/', '上下文膨胀']) {
+    assert.ok(CONTEXT_ECONOMY_PROMPT.includes(clause), `CONTEXT_ECONOMY_PROMPT 缺少条款：${clause}`);
+  }
+  assert.ok(CONTEXT_ECONOMY_PROMPT.includes('如 `/compact`'), '命令只作示例，须带如字避免对不支持平台硬指定');
 });
 
 test('会话注入矩阵：normal->dev、design->design、scheduling/worker/repair 零注入', () => {
@@ -116,8 +124,14 @@ test('normal 会话首轮注入 DEV_PROMPT（用户输入逐字、分支纪律�
   const extras = parts.slice(1).map(p => p.text);
   assert.equal(extras[0], BRANCH_DISCIPLINE_PROMPT, '分支纪律仍是第一块启动上下文');
   const ponyIdx = extras.findIndex(t => t.includes(PONYTAIL_DEV_PROMPT));
+  const econIdx = extras.indexOf(CONTEXT_ECONOMY_PROMPT);
+  assert.ok(econIdx > 0, 'normal 会话必须注入 CONTEXT_ECONOMY_PROMPT');
   const johariIdx = extras.findIndex(t => t.includes('aligning-with-johari-windows'));
+  assert.ok(johariIdx > econIdx, '乔哈里块应保持在启动上下文末尾');
   assert.ok(ponyIdx > 0, 'normal 会话必须注入 PONYTAIL_DEV_PROMPT');
+  assert.match(extras[ponyIdx], /自行拆批/);
+  assert.match(extras[ponyIdx], /无法完成.*如实/);
+  assert.doesNotMatch(extras[ponyIdx], /报 failed|由调度侧升档/);
   assert.ok(johariIdx > ponyIdx, '乔哈里块应保持在启动上下文末尾');
   assert.ok(!extras.join('\n').includes(PONYTAIL_REVIEW_PROMPT), 'normal 不得注入 REVIEW_PROMPT');
   assert.ok(!extras.join('\n').includes(PONYTAIL_DESIGN_PROMPT), 'normal 不得注入 DESIGN_PROMPT');
@@ -130,6 +144,7 @@ test('design 会话注入 DESIGN_PROMPT，scheduling 会话零注入', async (t)
   const design = await startWith(designManager, { kind: 'design', project: '/workspace/demo', prompt: '设计导出功能并拆 DAG' });
   const designAll = design.parts.map(p => p.text).join('\n');
   assert.ok(designAll.includes(PONYTAIL_DESIGN_PROMPT));
+  assert.ok(designAll.includes(CONTEXT_ECONOMY_PROMPT), 'design 会话必须注入 CONTEXT_ECONOMY_PROMPT');
   assert.ok(!designAll.includes(PONYTAIL_DEV_PROMPT));
   assert.ok(!designAll.includes(PONYTAIL_REVIEW_PROMPT));
   assert.match(design.parts[0].text, /aligning-with-johari-windows/, '乔哈里注入不得回退');
@@ -151,6 +166,7 @@ test('console-acp 防双注：workerLaunch 与 workerReceiptRepair 零注入', a
   });
   const workerAll = worker.parts.map(p => p.text).join('\n');
   assert.equal(workerAll.split(PONYTAIL_DEV_PROMPT).length - 1, 1, 'console-acp worker 不得双注 PONYTAIL_DEV_PROMPT');
+  assert.equal(workerAll.includes(CONTEXT_ECONOMY_PROMPT), false, 'workerLaunch 走启动器/包装器注入，不在首轮 startupBlocks 重复注入');
   assert.equal(worker.parts.slice(1).some(p => p.text.includes(PONYTAIL_DEV_PROMPT)), false);
 
   const repairManager = newManager(t);
@@ -166,8 +182,11 @@ test('DAG 控制器 prompt()：dev 注 DEV_PROMPT、review 注 REVIEW_PROMPT，�
   await s.ctl.tick();
   const devPrompt = s.hub.last('n1', 'dev').prompt;
   assert.ok(devPrompt.includes(PONYTAIL_DEV_PROMPT), 'DAG dev 必须注入 PONYTAIL_DEV_PROMPT');
+  assert.match(devPrompt, /DAG worker.*failed.*调度侧/);
   assert.ok(!devPrompt.includes(PONYTAIL_REVIEW_PROMPT), 'DAG dev 不得注入 REVIEW_PROMPT');
   const devPonyIdx = devPrompt.indexOf(PONYTAIL_DEV_PROMPT);
+  assert.ok(devPrompt.includes(CONTEXT_ECONOMY_PROMPT), 'DAG dev 必须注入 CONTEXT_ECONOMY_PROMPT');
+  assert.ok(devPrompt.indexOf('回执（写在最后一条消息的 agent-autoloop 代码块）') > devPrompt.indexOf(CONTEXT_ECONOMY_PROMPT), 'CONTEXT_ECONOMY_PROMPT 应位于回执模板之前');
   const devReceiptIdx = devPrompt.indexOf('回执（写在最后一条消息的 agent-autoloop 代码块）');
   assert.ok(devReceiptIdx > devPonyIdx, 'DEV_PROMPT 应位于回执模板之前');
   assert.match(devPrompt, /"type":"dag\.node\.advance"/, 'dev 回执 JSON 模板不受影响');
@@ -178,6 +197,7 @@ test('DAG 控制器 prompt()：dev 注 DEV_PROMPT、review 注 REVIEW_PROMPT，�
   const reviewPrompt = s.hub.last('n1', 'review').prompt;
   assert.ok(reviewPrompt.includes(PONYTAIL_REVIEW_PROMPT), 'DAG review 必须注入 PONYTAIL_REVIEW_PROMPT');
   assert.ok(!reviewPrompt.includes(PONYTAIL_DEV_PROMPT), 'DAG review 不得注入 DEV_PROMPT');
+  assert.doesNotMatch(reviewPrompt, /DAG worker 容量边界/, 'DAG review 不得注入 dev 专属容量提示');
   const revPonyIdx = reviewPrompt.indexOf(PONYTAIL_REVIEW_PROMPT);
   const revReceiptIdx = reviewPrompt.indexOf('回执（写在最后一条消息的 agent-autoloop 代码块）');
   assert.ok(revReceiptIdx > revPonyIdx, 'REVIEW_PROMPT 应位于回执模板之前');

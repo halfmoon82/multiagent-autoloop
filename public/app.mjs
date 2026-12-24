@@ -99,6 +99,17 @@ function createInflightGate({ staleMs = INFLIGHT_STALE_MS, now = () => Date.now(
   };
 }
 export async function api(path, options = {}) {
+  let timeZoneHeader = null;
+  if (typeof path === 'string' && /^\/api\/(?:state|project-usage)(?:\?|$)/.test(path)) {
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (timeZone && !/[?&]timeZone=/.test(path)) {
+      if (window.location?.protocol === 'nomoto:') {
+        path += `${path.includes('?') ? '&' : '?'}timeZone=${encodeURIComponent(timeZone)}`;
+      } else {
+        timeZoneHeader = timeZone;
+      }
+    }
+  }
   const { timeoutMs: customTimeout, onStale, ...fetchOptions } = options;
   const method = String(fetchOptions.method || 'GET').toUpperCase();
   const timeoutMs = Number.isFinite(customTimeout) && customTimeout > 0
@@ -117,7 +128,7 @@ export async function api(path, options = {}) {
   timedOut.catch(() => {});
   try {
     const response = await Promise.race([
-      fetch(path, { ...fetchOptions, signal, headers: { ...(fetchOptions.body ? { 'content-type': 'application/json', 'x-console-request': '1' } : {}), ...fetchOptions.headers } }),
+      fetch(path, { ...fetchOptions, signal, headers: { ...(fetchOptions.body ? { 'content-type': 'application/json', 'x-console-request': '1' } : {}), ...(timeZoneHeader ? { 'x-nomoto-timezone': timeZoneHeader } : {}), ...fetchOptions.headers } }),
       timedOut,
     ]);
     const rawText = await Promise.race([response.text(), timedOut]);
@@ -408,9 +419,11 @@ export function refresh(options = {}) {
         state.sources = ruleData.sources || [];
       }
       if (projectData) {
+        const prevRoot = state.projectsRoot;
         state.projects = labelProjects(projectData.projects || []);
         state.excludedProjects = Array.isArray(projectData.excludedProjects) ? projectData.excludedProjects : [];
         state.projectsRoot = projectData.projectsRoot || state.projectsRoot;
+        if (state.projectsRoot !== prevRoot && projectCreateDialog.open) createPathPreview();
       }
       if (snapshot && (!staleState || !state.snapshot)) state.snapshot = snapshot;
       if (state.snapshot) state.snapshot.models = state.models;
@@ -639,7 +652,9 @@ function render() {
   const chatScrolls = Object.fromEntries([...document.querySelectorAll('.session-card, .run-card.archived')].map(card => { const key = card.dataset.session || card.dataset.archive; if (!key) return null; const log = card.querySelector('.chat-log'); if (!log || !log.offsetHeight) return null; return [key, { top: log.scrollTop, atBottom: log.scrollHeight - log.scrollTop - log.clientHeight < 40 }]; }).filter(Boolean));
   const filter = state.projectFilter;
   const scoped = scopedTotals(view.snapshot, view.rules, filter);
-  const projectToday = filter && state.projectUsage?.find(item => matchesProject(item.project, filter))?.today;
+  const projectUsage = filter && state.projectUsage?.find(item => matchesProject(item.project, filter));
+  const projectToday = projectUsage?.today;
+  if (scoped && Number.isInteger(projectUsage?.doneToday)) scoped.doneToday = projectUsage.doneToday;
   const spending = projectToday?.billing ? projectToday : scopedSpending(view.snapshot, view.rules, filter);
   const summarySnapshot = scoped ? { ...view.snapshot, totals: scoped, spending: { today: spending } } : state.snapshot;
   replace('summary', renderSummary(summarySnapshot));
@@ -835,8 +850,8 @@ function renderSessionsChrome(sessions) {
 initMissionDrawer({
   api,
   getSession: id => state.sessions.find(item => item.id === id) || null,
-  onUpdated: (id, mission) => {
-    state.sessions = state.sessions.map(item => item.id === id ? { ...item, mission: mission || item.mission || null } : item);
+  onUpdated: (id, mission, missionSummary) => {
+    state.sessions = state.sessions.map(item => item.id === id ? { ...item, mission: mission || item.mission || null, ...(missionSummary ? { missionSummary } : {}) } : item);
     if (state.snapshot) render(); else renderSessionsStandalone();
   },
   onError: message => showActionError(message),
@@ -1960,13 +1975,20 @@ const projectCreateDialog = $('project-create-dialog');
 const projectCreateName = $('project-create-name');
 const projectCreateSubmit = $('project-create-submit');
 const projectCreateRetry = $('project-create-retry');
+const projectCreateRepoName = $('project-create-repo-name');
+const projectCreateVisibility = [...document.querySelectorAll('input[name="project-create-visibility"]')];
+const validRemoteName = value => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value) && value.length <= 100 && !/\.git$/i.test(value);
+let projectCreateRemoteEdited = false;
 let projectCreateBusy = false;
 let projectCreateRetryMode = null;
 function createPathPreview() { // pathPreview：名称变化时实时刷新「将创建」的本地路径与远端地址
   const name = projectCreateName.value.trim();
+  const remoteName = projectCreateRepoName.value.trim();
+  const visibility = projectCreateVisibility.find(input => input.checked)?.value || 'private';
   projectCreateName.classList.toggle('invalid', name.length > 0 && !projectNameValid(name));
-  projectCreateSubmit.disabled = projectCreateBusy || !projectNameValid(name);
-  $('project-create-preview').replaceChildren(renderProjectCreatePreview(name, state.projectsRoot));
+  projectCreateRepoName.classList.toggle('invalid', remoteName.length > 0 && !validRemoteName(remoteName));
+  projectCreateSubmit.disabled = projectCreateBusy || !projectNameValid(name) || !validRemoteName(remoteName);
+  $('project-create-preview').replaceChildren(renderProjectCreatePreview(name, state.projectsRoot, remoteName, visibility));
 }
 const agentsCheck = $('project-create-agents');
 const deployCheck = $('project-create-deploy');
@@ -1983,16 +2005,18 @@ function resetProjectCreateFeedback() {
   $('project-create-ok').hidden = true; $('project-create-error').hidden = true; projectCreateRetry.hidden = true;
 }
 function setProjectCreateBusy(busy) {
-  projectCreateBusy = busy; $('project-create-busy').hidden = !busy; projectCreateRetry.disabled = busy; projectCreateName.disabled = busy; agentsCheck.disabled = busy; deployCheck.disabled = busy; createPathPreview();
+  projectCreateBusy = busy; $('project-create-busy').hidden = !busy; projectCreateRetry.disabled = busy; projectCreateName.disabled = busy; projectCreateRepoName.disabled = busy || projectCreateRetryMode === 'remote'; projectCreateVisibility.forEach(input => { input.disabled = busy || projectCreateRetryMode === 'remote'; }); agentsCheck.disabled = busy; deployCheck.disabled = busy; createPathPreview();
 }
 function openProjectCreate() {
   projectCreateRetryMode = null; projectCreateRetry.textContent = '重试关联远端';
-  projectCreateName.value = ''; agentsCheck.checked = false; deployCheck.checked = false; paintAgentsOptions(); resetProjectCreateFeedback(); setProjectCreateBusy(false);
+  projectCreateName.value = ''; projectCreateRepoName.value = ''; projectCreateRemoteEdited = false; projectCreateVisibility.forEach(input => { input.checked = input.value === 'private'; }); agentsCheck.checked = false; deployCheck.checked = false; paintAgentsOptions(); resetProjectCreateFeedback(); setProjectCreateBusy(false);
   projectCreateDialog.showModal(); projectCreateName.focus();
 }
 async function submitProjectCreate(retryMode) {
   const name = projectCreateName.value.trim();
-  if (projectCreateBusy || !projectNameValid(name)) return;
+  const remoteName = projectCreateRepoName.value.trim();
+  const visibility = projectCreateVisibility.find(input => input.checked)?.value || 'private';
+  if (projectCreateBusy || !projectNameValid(name) || !validRemoteName(remoteName)) return;
   const isWiringRetry = retryMode === 'wiring';
   const isRemoteRetry = retryMode === 'remote' || retryMode === true;
   $('project-create-busy').textContent = isWiringRetry
@@ -2003,8 +2027,8 @@ async function submitProjectCreate(retryMode) {
     const payload = isWiringRetry
       ? { name, retryWiring: true }
       : (isRemoteRetry
-        ? { name, retryRemote: true }
-        : { name, agentsMd: agentsCheck.checked, directDeploy: agentsCheck.checked && deployCheck.checked });
+        ? { name, remoteName, visibility, retryRemote: true }
+        : { name, remoteName, visibility, agentsMd: agentsCheck.checked, directDeploy: agentsCheck.checked && deployCheck.checked });
     const result = await api('/api/projects', { method: 'POST', body: JSON.stringify(payload) });
     projectCreateRetryMode = null;
     const created = result.project;
@@ -2014,7 +2038,7 @@ async function submitProjectCreate(retryMode) {
     const ok = $('project-create-ok');
     ok.textContent = isWiringRetry
       ? `✓ 规则接线已补齐：${created.name} 已保留在项目列表中并自动选中，可直接新建调度会话。`
-      : `✓ 创建成功：本地仓库 + GitHub 私有远端已就绪，${created.name} 已加入项目列表并自动选中，可直接新建调度会话。`;
+      : `✓ 创建成功：本地仓库 + GitHub ${visibility === 'public' ? '公开' : '私有'}远端已就绪，${created.name} 已加入项目列表并自动选中，可直接新建调度会话。`;
     if (result.remote?.url) { ok.append(document.createTextNode(' 远端：')); const link = el('a', '', result.remote.url); link.href = result.remote.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; ok.append(link); }
     ok.hidden = false;
     render(); refresh();
@@ -2342,8 +2366,10 @@ projectManageBody?.addEventListener('click', event => {
     void submitConfirmRemoveProject();
   }
 });
-projectCreateName.addEventListener('input', () => { projectCreateRetryMode = null; resetProjectCreateFeedback(); createPathPreview(); });
-projectCreateName.addEventListener('keydown', event => { if (event.key === 'Enter' && !projectCreateSubmit.disabled) { event.preventDefault(); submitProjectCreate(false); } });
+projectCreateName.addEventListener('input', () => { projectCreateRetryMode = null; if (!projectCreateRemoteEdited) projectCreateRepoName.value = validRemoteName(projectCreateName.value.trim()) ? projectCreateName.value.trim() : ''; resetProjectCreateFeedback(); setProjectCreateBusy(false); });
+projectCreateRepoName.addEventListener('input', () => { projectCreateRemoteEdited = true; createPathPreview(); });
+projectCreateVisibility.forEach(input => input.addEventListener('change', createPathPreview));
+projectCreateDialog.addEventListener('keydown', event => { if (event.key === 'Enter' && !event.isComposing && event.target?.tagName !== 'BUTTON' && event.target?.tagName !== 'A') event.preventDefault(); });
 projectCreateSubmit.addEventListener('click', () => submitProjectCreate(false));
 projectCreateRetry.addEventListener('click', () => submitProjectCreate(projectCreateRetryMode || 'remote'));
 $('project-filter').addEventListener('change', event => { state.projectFilter = event.target.value; render(); });

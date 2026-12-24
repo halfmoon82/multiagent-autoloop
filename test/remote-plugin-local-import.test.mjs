@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // #1063（卡 444 / decision-remote-plugin-import-only-20261215）远程端一键导入本机配置回归：
 // 1) 设备路由 GET /api/mobile/session-plugins/scan-local 与 POST /api/mobile/session-plugins/import-local：
 //    鉴权、跨站、脱敏白名单（剔除 command/args/url/panelUri/originFile/明文密钥）、多余字段 400 拦截、设备级审计（成功与失败）、手工添加继续拒绝；
@@ -529,7 +530,7 @@ test('浏览器回归 ②：手机 App（402x874）会话插件弹窗五态与�
   });
 
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding('admin', { vpn: { route: url, peerId: 'plugin-peer', fp: 'plugin-fingerprint' } }).qrPayload));
   await page.locator('#bind-submit').click();
   await expect(page.locator('#bind-status')).toContainText('绑定成功');
   await page.locator('#unlock').click();

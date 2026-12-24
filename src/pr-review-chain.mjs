@@ -191,6 +191,13 @@ function verdictOfLine(line) {
   // （2026-12-19 实证 run 67180：`…failure modes.VERDICT: CHANGES`），只靠「落在行尾」防误判。
   // line 只留结论本身：前面粘着的对齐门卡片、进度播报不进回传文案的标题。
   if ((m = /VERDICT[:：]\s*CHANGES(?=[\s*`。.]*$)/i.exec(line))) return { kind: 'changes', line: m[0] };
+  // 结论前是句末标点、结论后接「破折号（em/en dash/连字符，空格可有可无）+ 说明」（2026-12-23 实证 run 21564：
+  // `…只跑只读核对。VERDICT: CHANGES — PR #1389…暂不合并…`）。同样只放宽 CHANGES 且要求破折号后确有说明文本：
+  // 假设句（`如果 CI 红就输出 VERDICT: CHANGES — 说明`）前面没有句末标点，不会被误认；
+  // MERGED / CLEAN / APPROVE 仍不放宽（理由见上）。回传行从 VERDICT 开始，前面的过程叙述不进标题。
+  if ((m = /[。.！!；;]\s*VERDICT[:：]\s*CHANGES[ \t]*[—–-][ \t]*(\S.*)$/.exec(line))) {
+    return { kind: 'changes', line: m[0].replace(/^[。.！!；;]\s*/, '') };
+  }
   // 返工轮的 REWORK-DONE 同样常被接在句末（run 62711：`…context.REWORK-DONE: 2`）。
   // 放宽它的代价很小：误判最多多派一轮复审（复审会按当时 head 重新判定）；漏判时 head 变动的兜底还在，
   // 但作者少一次「返工完成」的回传。MERGED 不放宽——误判成已合并会把条目结案、把作者叫去回收 worktree，
