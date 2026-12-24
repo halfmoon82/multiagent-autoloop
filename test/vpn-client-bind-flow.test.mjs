@@ -513,7 +513,7 @@ test('安全边界与卡片接线：x-app-vpn-forward 严格限定 /api/mobile/*
   assert.equal(JSON.parse(postedEvents[1].detail).kind, 'card.delegate.control-plane');
 
   // 4) resolveMobileAsset 自动放行 mobile/src/features/vpn-bind/index.mjs
-  const asset = resolveMobileAsset('/mobile/src/features/vpn-bind/index.mjs');
+  const asset = await resolveMobileAsset('/mobile/src/features/vpn-bind/index.mjs');
   assert.ok(asset && asset.body.length > 0, 'resolveMobileAsset 必须放行 /mobile/src/features/vpn-bind/index.mjs');
 
   // 5) Android 原生桥 AutoLoopVpnBridge.java 存在且严禁引用操作系统全局 VpnService

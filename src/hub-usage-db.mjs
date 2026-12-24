@@ -2,7 +2,7 @@
 // 依据：hub.db 的 runs 行自带 usage（tokens/费用）；按 id 水位增量查询走 projection_runs_0 索引，
 // 实测 472 行 4ms，而一次 /v1/state 查询 5–19 秒、483KB —— 后者曾把单线程中台压满。
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync, statSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 // 已结束与在跑两类都要读：在跑轮次要记「节点最近一轮」，结束后再刷新用量。
@@ -134,17 +134,17 @@ export function createUsageRunsReader(root, { filename = 'hub.db' } = {}) {
 // 按 rules.json 当前规则标签补齐卡片 tags（与 /v1/state 契约一致：规则改名/删除或未写标签时为空数组）。
 function createRuleTagsLoader(rulesFile) {
   let cached = { stamp: null, map: new Map() };
-  return () => {
+  return async () => {
     if (!rulesFile) return cached.map;
     let stamp = null;
     try {
-      const stat = statSync(rulesFile);
-      stamp = `${stat.mtimeMs}:${stat.size}`;
+      const info = await stat(rulesFile);
+      stamp = `${info.mtimeMs}:${info.size}`;
     } catch { return new Map(); }
     if (stamp === cached.stamp) return cached.map;
     const map = new Map();
     try {
-      const raw = JSON.parse(readFileSync(rulesFile, 'utf8'));
+      const raw = JSON.parse(await readFile(rulesFile, 'utf8'));
       for (const rule of Array.isArray(raw.rules) ? raw.rules : []) {
         if (typeof rule?.name !== 'string' || !rule.name) continue;
         map.set(rule.name, Array.isArray(rule.tags) ? rule.tags.filter(tag => typeof tag === 'string') : []);
@@ -198,7 +198,7 @@ export function createHubCardReaders(root, { filename = 'hub.db', rulesFile = pa
     } catch (error) {
       throw error?.code === 'USAGE_DB_UNREADABLE' ? error : unreadable(file, error);
     }
-    const tagsByRule = loadTags();
+    const tagsByRule = await loadTags();
     return rows.map(row => {
       const card = normalizeCardOptions(JSON.parse(row.data));
       return { ...card, tags: [...(tagsByRule.get(String(card.rule || '')) || [])] };
