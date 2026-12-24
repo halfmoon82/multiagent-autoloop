@@ -835,7 +835,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   const closed = ['closing', 'closed'].includes(session.status);
   if (harmony) {
     card.append(buildHarmonySessionTopbar(session, { dispatchState, harmonyUi, closed }));
-    card.append(renderMissionDrawerMount(session));
+    if (['normal', 'design'].includes(session.kind)) card.append(renderMissionDrawerMount(session));
   }
   const top = el('div', `run-top${harmony && !harmonyUi?.metaOpen ? ' harmony-meta-hidden' : ''}`);
   const title = el('div');
@@ -849,9 +849,9 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   const meta = el('div', `rule-meta${harmony && !harmonyUi?.metaOpen ? ' harmony-meta-hidden' : ''}`);
   const projectChip = el('span', 'chip', `项目 · ${projectName(session.project || '')}`); if (session.project) projectChip.title = session.project;
   meta.append(projectChip, el('span', 'chip', `更新 · ${formatTime(session.updatedAt)}`));
-  if (!harmony) meta.append(missionTriggerButton(session));
+  if (!harmony && ['normal', 'design'].includes(session.kind)) meta.append(missionTriggerButton(session));
   card.append(top, meta);
-  if (!harmony) card.append(renderMissionDrawerMount(session));
+  if (!harmony && ['normal', 'design'].includes(session.kind)) card.append(renderMissionDrawerMount(session));
   if (session.error) card.append(el('p', 'run-summary run-error', session.error));
   // 会话内决策卡：需要主人确认的越权请求（推送受保护分支、越界写入等）。与调度会话的决策卡同一交互，不再弹原生窗口。
   for (const request of session.pendingPermissions || []) {
@@ -1099,7 +1099,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     submit.type = 'submit';
     if (session.busy) submit.title = '本轮结束后自动发送';
     tools.append(submit);
-    if (harmony) tools.append(missionTriggerButton(session));
+    if (harmony && ['normal', 'design'].includes(session.kind)) tools.append(missionTriggerButton(session));
     form.append(input, attachmentChips, tools);
     card.append(form);
   }

@@ -244,6 +244,27 @@ test('10 秒内连发多条消息：双回复及排队第 3 条回复按时间�
   assert.deepEqual(archived.messages.filter(m => m.role === 'agent').map(m => m.text), agentReplies);
 });
 
+test('Hub 调度会话不启用主线归纳，也不产生额外调度轮次', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'hub-mission-history-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/hub-mission-history');
+  const hub = createLaneHub({ home });
+  const manager = new SchedulingSessionManager({
+    cwd: '/workspace/control', adapterPath: '/unused.js',
+    spawnFn: () => { throw new Error('Hub session must use its registered rule'); },
+    hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: { ...HUB_CONFIG, root: home }, hubClient: hub }),
+    archiveRoot: home, hubReconcileMs: 0,
+  });
+
+  const started = await manager.start({ project, prompt: '先修复支付导出' });
+  const [firstRun] = [...hub.runsByNum.keys()];
+  hub.finishRun(firstRun, '先检查支付导出。');
+  manager.list();
+  for (let i = 0; i < 20 && manager.list().find(item => item.id === started.id)?.status !== 'idle'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  await assert.rejects(manager.updateMission(started.id, { autoSummary: true }), /调度会话不使用会话主线/);
+  assert.equal(hub.posted.length, 1);
+});
+
 test('第一套无模型巡检投向 subject=scheduling:<id> 的被动唤醒处理回复按序可见且幂等不重复', async t => {
   const home = mkdtempSync(path.join(tmpdir(), 'passive-wake-home-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
