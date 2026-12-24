@@ -833,6 +833,7 @@ function isLikelyWorkerSession(root, sessionId, liveSessions = null, cache = nul
 
 /**
  * 作者会话不存在/不可用时的回落解析（#1058，供 #1055 复用）：
+ * 注：仅用于登记/作者归属解析；回传投递不再用其结果向调度会话发聊天（见 deliverWake 收窄策略）。
  * 优先 PR 所属 DAG 的 authorizationBasis.sessionId（存活时）；否则回落项目活跃调度会话（按最近更新优先）。
  */
 export async function resolveFallbackSchedulingSession({
@@ -1205,6 +1206,9 @@ export async function gitMainCheckout(project) {
   return common && path.basename(common) === '.git' ? logicalPathForReal(path.dirname(common), project) : null;
 }
 
+// 调度会话只接「链停手且没有可用普通作者会话接手」的窄口接力；其余结论不再往调度会话塞模型任务。
+export const SCHEDULING_HANDOFF_WAKE_VERDICTS = new Set(['blocked', 'over-limit-changes', 'review-stuck', 'merge-stuck']);
+
 /**
  * 巡检依赖全部可注入：
  * - readAudit()：审计记录；
@@ -1215,8 +1219,8 @@ export async function gitMainCheckout(project) {
  * - postEvent(event)：向 Hub 投事件；
  * - readRuns()：Hub 状态里的 runs；
  * - readCards()：Hub 状态里的 cards（用于 card.answered 续跑 run 追溯原 PR）；
- * - listSessions()：控制台活跃会话列表（用于作者会话不存在时回落与调度轮 worker 识别）；
- * - readDagRuns()：DAG 根 run 列表（用于优先回落 PR 所属 DAG 的 authorizationBasis.sessionId）；
+ * - listSessions()：控制台活跃会话列表（用于会话类型/状态识别与登记作者归属解析；回传不再回落调度会话聊天）；
+ * - readDagRuns()：DAG 根 run 列表（仅用于登记时的作者归属解析，不用于回传会话聊天回落）；
  * - wake(sessionId, text, { eventId, retry })：按稳定投递键唤醒作者会话；
  * - ensureWakeMarker({ repo, pr, verdict, body })：确认此结论的标记存在，缺失才追加。
  */
@@ -1296,6 +1300,14 @@ export function createPrReviewSweeper({
           && !sessions.some(s => s?.id === primary && !['closing', 'closed', 'error'].includes(s.status)),
         );
         const previous = pending.sessionPending;
+        const isSchedulingTarget = sessionId => {
+          if (!sessionId) return false;
+          const live = Array.isArray(sessions) ? sessions.find(entry => entry?.id === sessionId) : null;
+          if (live) return live.kind === 'scheduling' && live.workerSession !== true;
+          if (readExactContinuationParent(root, sessionId)) return true; // 原始临时调度 worker 会话号同样不塞聊天
+          const disk = sessionCache.getDisk().byId.get(sessionId);
+          return Boolean(disk && disk.kind === 'scheduling' && disk.workerSession !== true);
+        };
         const trySession = async (sessionId, { fallbackFrom = null, fallbackSource = null, reason = null } = {}) => {
           Object.assign(delivery, { channel: 'session', sessionId, fallbackFrom, fallbackSource, reason });
           if (!pending.sessionPending) {
@@ -1312,13 +1324,8 @@ export function createPrReviewSweeper({
           delete pending.sessionPending;
           return true;
         };
-        const tryFallback = async (reasonLabel) => {
-          const fallback = pending.hubPending ? null : await resolveFallbackSchedulingSession({
-            root, item, sessions, dagRuns: await getDagRuns(), rootOf, excludeSessionId: primary,
-          });
-          if (fallback?.sessionId && fallback.sessionId !== previous?.sessionId && await trySession(fallback.sessionId, {
-            fallbackFrom: primary, fallbackSource: fallback.source, reason: reasonLabel,
-          })) return;
+        // 修正版方案 1：停手接力只走独立 Hub 调度任务，绝不回落成任何既有调度会话的聊天消息。
+        const tryHubTask = async reasonLabel => {
           if (item?.project && path.isAbsolute(item.project) && typeof postEvent === 'function') {
             Object.assign(delivery, { channel: 'hub', sessionId: null, fallbackFrom: primary, fallbackSource: 'run-level-scheduling-event', reason: reasonLabel });
             if (!pending.hubPending) {
@@ -1329,37 +1336,61 @@ export function createPrReviewSweeper({
               id: pending.hubRetry ? `${eventId}:retry-${pending.hubRetry}` : eventId,
               type: 'scheduling.message',
               subject: `pr-review-wake-${item.number}`,
-              summary: `PR #${item.number} 审阅结论唤醒（无活跃调度会话，走 run 级回落）`,
+              summary: `PR #${item.number} 停手接力唤醒（无可用普通作者会话，走独立调度任务）`,
               detail: JSON.stringify({
                 project: item.project,
                 pr: item.number,
                 repo: item.repo || null,
                 idempotencyKey: eventId,
                 fallbackReason: reasonLabel,
-                text: `${message}\n（注：${reasonLabel}，已走 run 级唤醒）`,
+                text: `${message}\n（注：${reasonLabel}，已走独立调度任务接力）`,
               }),
             });
             delete pending.hubPending;
             if (Array.isArray(response?.routed) && !response.routed.length) {
               delivery.reason = 'Hub 回落没有接收规则';
-              // Hub 会持久化零路由事件，同一 ID 不会重新匹配规则。
               if (Number.isSafeInteger(response.event) && response.event > 0) pending.hubRetry = (pending.hubRetry || 0) + 1;
               return false;
             }
             return;
           }
-          delivery.reason = '没有可用的会话或 Hub 回落';
+          delivery.reason = '缺少项目路径或 Hub 投递接口，无法投递独立接力任务';
           return false;
         };
+        const skipScheduling = reasonLabel => {
+          Object.assign(delivery, { channel: 'skipped', sessionId: null, reason: reasonLabel });
+          delete pending.sessionPending;
+          delete pending.hubPending;
+          pending.markerOk = true; // 未向模型投递，不写「已回传唤醒」机器评论，也不重复重试。
+          delivery.markerSkipped = true;
+          return true;
+        };
 
-        // 先核实响应中断的原通道，避免会话状态变化后跨渠道重复送达。
-        if (pending.hubPending) return tryFallback('继续核实 Hub 回落');
-        if (previous && await trySession(previous.sessionId, previous)) return;
-        if (!primary || primaryKnownGone) {
-          return tryFallback(primary ? '作者会话不存在或已关闭' : '缺少作者会话');
+        const handoffAllowed = SCHEDULING_HANDOFF_WAKE_VERDICTS.has(pending.verdict);
+        const skipReason = primary && !primaryKnownGone && !isSchedulingTarget(primary)
+          ? `普通作者会话不可用且非停手接力：${pending.verdict} 不唤醒调度会话`
+          : (isSchedulingTarget(primary) ? `目标为调度会话：${pending.verdict} 不投递会话聊天` : `原作者会话不可用/缺失：${pending.verdict} 不回落调度会话`);
+
+        if (pending.hubPending) {
+          return handoffAllowed ? tryHubTask('继续核实 Hub 独立接力任务') : skipScheduling(skipReason);
         }
-        if (previous?.sessionId !== primary && await trySession(primary)) return;
-        return tryFallback('作者会话不可续接');
+        let triedPrimary = false;
+        if (previous) {
+          if (!isSchedulingTarget(previous.sessionId)) {
+            if (await trySession(previous.sessionId, previous)) return;
+            if (previous.sessionId === primary) triedPrimary = true;
+          } else {
+            delete pending.sessionPending;
+          }
+        }
+        // 可用的普通作者会话：merged / changes / needs-owner / unparsed / blocked 等全部保持原回传不变（含 2.5.0 门检契约）。
+        if (primary && !primaryKnownGone && !isSchedulingTarget(primary)) {
+          if (!triedPrimary && await trySession(primary)) return;
+          return handoffAllowed ? tryHubTask('普通作者会话不可续接') : skipScheduling(skipReason);
+        }
+        // 无作者、作者会话已关闭或目标本身是调度会话：非停手结论只落已处理记录与审计，不触发任何模型轮次。
+        if (!handoffAllowed) return skipScheduling(skipReason);
+        return tryHubTask(isSchedulingTarget(primary) && !primaryKnownGone ? 'PR 作者为调度会话，无可用普通作者会话接手' : (primary ? '作者会话不存在或已关闭' : '缺少作者会话'));
       };
 
       const attempted = new Set();
@@ -1394,7 +1425,7 @@ export function createPrReviewSweeper({
         } else if (!ensureWakeMarker || !pending.markPr || pending.markerOk || pending.markerAttempts >= MAX_WAKE_MARKER_ATTEMPTS) {
           return;
         }
-        if (ok && ensureWakeMarker && pending.markPr) {
+        if (ok && !delivery.markerSkipped && ensureWakeMarker && pending.markPr) {
           pending.markerAttempts = (pending.markerAttempts || 0) + 1;
           saveState();
           const body = `<!-- autoloop-review-wake:v1 ${JSON.stringify({ pr: item.number, verdict: pending.verdict, at: pending.deliveredAt })} -->`;
