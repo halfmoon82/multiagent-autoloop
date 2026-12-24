@@ -226,6 +226,35 @@ for (const page of PAGES) {
   });
 }
 
+test('上一版本 Android 下载链接文件名与已发布资产记录一致（防日期写错导致 404）', () => {
+  // 从仓库内已核验的发布记录中提取 Android 资产名（如 app-v2.4.2 -> nomoto-2026-12-21-v2.4.2.apk）
+  const releaseDoc = readFileSync(join(REPO, 'docs/2026-12-22-v242-release.md'), 'utf8');
+  const assetsByTag = new Map();
+  for (const m of releaseDoc.matchAll(/\|\s*Android[^|]*\|\s*`(app-v[\d.]+)`\s*\|\s*`([^`]+\.(?:apk|apk\.sha256))`\s*\|/g)) {
+    const [, tag, file] = m;
+    if (!assetsByTag.has(tag)) assetsByTag.set(tag, new Set());
+    assetsByTag.get(tag).add(file);
+  }
+  assert.ok(assetsByTag.get('app-v2.4.2')?.size >= 2, '发布记录应包含 app-v2.4.2 的 APK 与校验文件资产名');
+
+  for (const page of PAGES) {
+    const html = readFileSync(page.path, 'utf8');
+    const blocks = html.match(/(?:上一版本|Previous version)[\s\S]*?<\/p>/g) || [];
+    const androidBlocks = blocks.filter(b => b.includes('app-v'));
+    assert.ok(androidBlocks.length >= 1, `${page.lang} 应有 Android 上一版本区块`);
+    for (const block of androidBlocks) {
+      const links = [...block.matchAll(new RegExp(`href="${DL.replace(/[.]/g, '\\.')}(app-v([\\d.]+))/([^"]+)"`, 'g'))];
+      assert.ok(links.length >= 2, `${page.lang} 上一版本区块应有 APK 与校验文件链接`);
+      for (const [, tag, ver, file] of links) {
+        const known = assetsByTag.get(tag);
+        assert.ok(known, `${page.lang} 上一版本引用了未核验发布记录的 tag：${tag}`);
+        assert.ok(known.has(file), `${page.lang} 上一版本链接文件名不在已发布资产记录中：${file}（期望之一：${[...known].join(', ')}）`);
+        assert.ok(file.includes(`-v${ver}.apk`), `${page.lang} 链接文件名版本号应与目录 tag 一致：${file}`);
+      }
+    }
+  }
+});
+
 test('两页事实一致：版本、下载直链、SHA-256 与统计属性完全相同', () => {
   const zh = readFileSync(SITE_HTML, 'utf8');
   const en = readFileSync(SITE_HTML_EN, 'utf8');
