@@ -62,14 +62,37 @@ export async function runHarmonyTopbarSpec({ page, url, assertNoOverflow, pageEr
     assert.match(layout.spending, /今日费用.+Token/);
     assert.equal(layout.notificationAbsent, true, '手机顶栏不要通知按钮');
   }
-  await page.setViewportSize({ width: 740, height: 700 });
+  await page.setViewportSize({ width: 850, height: 608 });
+  await page.waitForFunction(() => document.documentElement.getAttribute('data-fold-mode') === 'inner');
+  const innerBrandLayout = await page.evaluate(() => {
+    const a = document.querySelector('.brand').getBoundingClientRect();
+    const b = document.querySelector('.brand-credit').getBoundingClientRect();
+    const c = document.querySelector('.header-actions').getBoundingClientRect();
+    return {
+      sameRow: Math.abs((a.top + a.bottom) / 2 - (b.top + b.bottom) / 2) < 4,
+      noOverlap: a.right <= b.left + 1 && b.right <= c.left + 1,
+      order: a.left < b.left && b.left < c.left,
+    };
+  });
+  assert.deepEqual(innerBrandLayout, { sameRow: true, noOverlap: true, order: true }, '内屏品牌 Logo/NoMoTo 与 powered by 平铺一行、不上下重叠');
+  await page.setViewportSize({ width: 440, height: 640 });
+  await page.waitForFunction(() => document.documentElement.getAttribute('data-fold-mode') === 'outer');
+  const outerStacked = await page.evaluate(() => {
+    const a = document.querySelector('.brand').getBoundingClientRect();
+    const b = document.querySelector('.brand-credit').getBoundingClientRect();
+    return b.top >= a.bottom - 2;
+  });
+  assert.equal(outerStacked, true, '外屏仍保持两层叠放不变');
+  await page.setViewportSize({ width: 850, height: 608 });
+  await page.waitForTimeout(100);
+  await page.setViewportSize({ width: 850, height: 608 });
   await page.waitForTimeout(100);
   const settingsVisibleAt740 = await page.evaluate(() => {
     const b = document.querySelector('[data-harmony-topbar-action="settings"]');
     const r = b.getBoundingClientRect();
     return !b.disabled && r.left >= 0 && r.right <= window.innerWidth;
   });
-  assert.equal(settingsVisibleAt740, true, '740px 宽度下设置按钮必须完整露在屏幕内');
+  assert.equal(settingsVisibleAt740, true, '内屏标准 850vp 宽度下设置按钮必须完整露在屏幕内');
   await page.evaluate(() => { document.querySelector('.topbar').scrollLeft = 0; });
   await page.evaluate(() => { document.querySelector('#connection').click(); });
   await page.waitForFunction(() => !document.getElementById('harmony-conn-help')?.hidden);
