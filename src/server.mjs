@@ -370,7 +370,7 @@ function runOneClickProbe(config, platformIds = null) {
     if (platformIds && platformIds.some(id => !platforms.some(platform => platform.id === id))) {
       throw new RequestError(400, '部分选中的平台尚未登记，请先完成接入');
     }
-    const [probes, scores] = await Promise.all([probeAllPlatforms(platforms, { ...config.modelProbeOptions, includeDefault: Boolean(platformIds) }), loadScores(config, config.scoreOptions || {})]);
+    const [probes, scores] = await Promise.all([probeAllPlatforms(platforms, { ...config.modelProbeOptions, includeDefault: Boolean(platformIds), verifyBinding: Boolean(platformIds) }), loadScores(config, config.scoreOptions || {})]);
     let detours = []; try { detours = readDetours(config); } catch { detours = []; }
     const current = { platforms: Object.fromEntries(data.platforms.map(platform => [platform.id, platform.tiers || { light: '', standard: '', heavy: '' }])), roles: data.roles, sessions: data.sessions };
     const suggestion = recommendSettings({ platforms, probes, scores: scores.scores, current, stats: rateLimitStats(detours) });

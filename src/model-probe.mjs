@@ -83,7 +83,7 @@ const runCli = (command, args, { cwd, timeoutMs, env }) => new Promise(resolve =
 
 // 最小 ACP 客户端：initialize → session/new →（Antigravity 选基础模型）→ session/prompt，收集回复文本。
 // 不给任何工具权限：代理发来的权限请求一律回 cancelled。整个进程组在结束或超时时清理。
-export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(resolve => {
+export const runAcp = (command, model, { cwd, timeoutMs, env, verifyBinding = false }) => new Promise(resolve => {
   const antigravity = isAntigravity(command);
   const { model: expectedModel, thoughtLevel } = antigravity ? antigravityModelConfig(model) : { model };
   let modelOptionId = 'model';
@@ -119,6 +119,11 @@ export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(r
       if (message.id === 1) send({ id: 2, method: 'session/new', params: { cwd, mcpServers: [] } });
       else if (message.id === 2) {
         sessionId = message.result?.sessionId;
+        if (!verifyBinding) {
+          if (antigravity) send({ id: 3, method: 'session/set_config_option', params: { sessionId, configId: 'model', value: model } });
+          else prompt();
+          continue;
+        }
         const modelOption = configOption(message.result, 'model');
         modelOptionId = modelOption?.id || 'model';
         if (antigravity) {
@@ -136,6 +141,7 @@ export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(r
           else send({ id: 3, method: 'session/set_config_option', params: { sessionId, configId: modelOptionId, value: expectedModel } });
         }
       } else if (message.id === 3 || message.id === 5) {
+        if (!verifyBinding) { prompt(); continue; }
         const reports = modelReports(message.result);
         if (reports.some(value => value !== expectedModel)
           || (message.id === 3 && (antigravity
@@ -161,14 +167,14 @@ export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(r
   send({ id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agent-autoloop-model-probe', version: '1.0.0' } } });
 });
 
-export async function probeModel(platform, model, { run = runCli, acp = runAcp, timeoutMs = MODEL_PROBE_TIMEOUT_MS, env = process.env, now = Date.now } = {}) {
+export async function probeModel(platform, model, { run = runCli, acp = runAcp, timeoutMs = MODEL_PROBE_TIMEOUT_MS, env = process.env, now = Date.now, verifyBinding = false } = {}) {
   const started = now();
   // 在临时空目录里跑：不让 CLI 读到任何项目文件，跑完即删。
   const cwd = mkdtempSync(path.join(tmpdir(), 'autoloop-model-probe-'));
   try {
     const acpProbe = isAcp(platform.use) && Array.isArray(platform.acpCommand) && platform.acpCommand.length;
     const result = acpProbe
-      ? await acp(platform.acpCommand, model, { cwd, timeoutMs, env })
+      ? await acp(platform.acpCommand, model, { cwd, timeoutMs, env, verifyBinding })
       : await run(platform.executablePath, probeArgs(platform, model), { cwd, timeoutMs, env });
     return { ...classifyProbe({ ...result, timeoutMs, lenient: acpProbe }), ms: now() - started };
   } catch (error) {

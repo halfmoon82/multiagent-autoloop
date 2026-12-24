@@ -96,7 +96,7 @@ test('ACP 真实探针拒绝非所选模型，并为 Antigravity 设置且读回
       }
     }
   `);
-  const options = { cwd: root, timeoutMs: 5000, env: process.env };
+  const options = { cwd: root, timeoutMs: 5000, env: process.env, verifyBinding: true };
   const wrong = await runAcp([process.execPath, fake], 'requested-model', options);
   assert.equal(classifyProbe(wrong).status, 'fail');
   assert.equal(wrong.stdout, '', '不应向错误模型发送 prompt');
