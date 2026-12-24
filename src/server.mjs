@@ -2,12 +2,13 @@ import http from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { RestartError, consoleRestartManager, publicRestartRecord } from './service-restart.mjs';
 import { classifySessionRequest } from './session-classify.mjs';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, lstatSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { readFile, readdir, lstat, stat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HubError, hubRequest, readSchedulingEvent } from './hub.mjs';
-import { readRuleOptions, saveRule, RuleError, defaultCheck } from './rules.mjs';
+import { readRuleOptionsAsync, saveRule, RuleError, defaultCheck } from './rules.mjs';
 import { readPlatformModelsAsync, applyPlatformModels, discoverPlatforms, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE, refreshConsoleAcpPlugin } from './platform-models.mjs';
 import { ArchiveError, ARCHIVE_STAMP, ARCHIVE_SEARCH_SUMMARY, archiveSearchSummary, archiveTranscriptCount, isArchiveId, resumeArchivedSession, toArchiveSummary } from './session-archive.mjs';
 import { loadPolicy } from './detour-policy.mjs';
@@ -198,26 +199,26 @@ async function consoleUpdateCheckResult(config, url, headers) {
   };
 }
 
-function readMobileFile(file, root, type) {
+async function readMobileFile(file, root, type) {
   try {
     const relative = path.relative(root, file);
     if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
-    if (lstatSync(root).isSymbolicLink()) return null;
+    if ((await lstat(root)).isSymbolicLink()) return null;
     let cursor = root;
     for (const segment of relative.split(path.sep)) {
       cursor = path.join(cursor, segment);
-      if (lstatSync(cursor).isSymbolicLink()) return null;
+      if ((await lstat(cursor)).isSymbolicLink()) return null;
     }
-    if (!statSync(file).isFile()) return null;
-    const real = realpathSync(file);
-    const realRoot = realpathSync(root);
+    if (!(await stat(file)).isFile()) return null;
+    const real = await realpath(file);
+    const realRoot = await realpath(root);
     if (real !== realRoot && !real.startsWith(realRoot + path.sep)) return null;
-    return { body: readFileSync(real), type };
+    return { body: await readFile(real), type };
   } catch {
     return null;
   }
 }
-export function resolveMobileAsset(pathname, { www = MOBILE, src = MOBILE_SRC } = {}) {
+export async function resolveMobileAsset(pathname, { www = MOBILE, src = MOBILE_SRC } = {}) {
   let decoded;
   try { decoded = decodeURIComponent(pathname); } catch { return null; }
   if (decoded.includes('\0') || decoded.includes('\\') || decoded.split('/').includes('..')) return null;
@@ -248,21 +249,21 @@ const MOBILE_API_ALLOWLIST = new Map([
 // 内容变化 → 版本变化 → 全部 URL 变化，旧缓存自然失效。不带或带错版本一律保持 no-store。符号链接不进入版本计算。
 const MOBILE_CACHE_IMMUTABLE = 'public, max-age=31536000, immutable';
 let mobileVersionMemo = null;
-function walkMobileFiles(root, rel = '') {
+async function walkMobileFiles(root, rel = '') {
   const out = [];
-  for (const entry of readdirSync(path.join(root, rel), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+  for (const entry of (await readdir(path.join(root, rel), { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : 1))) {
     const next = rel ? `${rel}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) out.push(...walkMobileFiles(root, next));
+    if (entry.isDirectory()) out.push(...await walkMobileFiles(root, next));
     else if (entry.isFile()) out.push(next);
   }
   return out;
 }
-export function mobileAssetVersion({ roots = [MOBILE, MOBILE_SRC], now = Date.now() } = {}) {
+export async function mobileAssetVersion({ roots = [MOBILE, MOBILE_SRC], now = Date.now() } = {}) {
   const key = roots.join('\0');
   if (mobileVersionMemo && mobileVersionMemo.key === key && now - mobileVersionMemo.at < 1000) return mobileVersionMemo.value;
   const hash = createHash('sha256');
   try {
-    for (const root of roots) for (const rel of walkMobileFiles(root)) hash.update(`${path.basename(root)}/${rel}\0`).update(readFileSync(path.join(root, rel)));
+    for (const root of roots) for (const rel of await walkMobileFiles(root)) hash.update(`${path.basename(root)}/${rel}\0`).update(await readFile(path.join(root, rel)));
   } catch { return null; }
   const value = hash.digest('hex').slice(0, 16);
   mobileVersionMemo = { key, at: now, value };
@@ -274,8 +275,8 @@ export function versionMobileText(text, type, version) {
   if (type.startsWith('text/html')) return text.replace(/\b(href|src)="(\.\/[^"?#]+\.(?:css|mjs))"/g, `$1="$2?v=${version}"`);
   return text;
 }
-function sendMobileAsset(res, url, body, type) {
-  const version = mobileAssetVersion();
+async function sendMobileAsset(res, url, body, type) {
+  const version = await readSingleFlight('mobile:version', () => mobileAssetVersion()).catch(() => null);
   const requested = url.searchParams.get('v');
   const immutable = Boolean(version) && requested === version && !type.startsWith('text/html');
   const payload = /^(text\/(javascript|html))/.test(type) ? versionMobileText(body.toString('utf8'), type, version) : body;
@@ -474,19 +475,51 @@ async function handleSpeechTranscribe(config, req, res) {
 function idOf(text) { const id = Number(text); if (!/^[1-9][0-9]*$/.test(text) || !Number.isSafeInteger(id)) throw new RequestError(400, '编号无效'); return id; }
 // 模型显示映射：每个执行者自己的模型（分档执行者命令里带 --model）优先，缺失才退回宿主默认标签。
 // /api/rules（总览、串行链）与 /api/dag-runs/:id（DAG 详情）共用这一个口径，避免两处各算各的。
-function modelMap(agents = []) {
-  return { ...modelLabels(), ...Object.fromEntries(agents.filter(agent => agent.model).map(agent => [agent.id, agent.model])) };
+async function modelMap(agents = []) {
+  const defaults = await readSingleFlight('models', modelLabels);
+  return { ...defaults, ...Object.fromEntries(agents.filter(agent => agent.model).map(agent => [agent.id, agent.model])) };
+}
+
+// Disk I/O can stall inside macOS EndpointSecurity. Coalesce requests for the same
+// file, and bound the HTTP wait without starting another read while the first is blocked.
+const DISK_READ_WAIT_MS = 5000;
+const MAX_PENDING_READS = 64;
+const pendingReads = new Map();
+async function waitForRead(promise) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new RequestError(503, '本机文件读取暂时超时，请稍后重试')), DISK_READ_WAIT_MS); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
+async function readSingleFlight(key, read) {
+  let pending = pendingReads.get(key);
+  if (!pending) {
+    if (pendingReads.size >= MAX_PENDING_READS) throw new RequestError(503, '本机文件读取暂时繁忙，请稍后重试');
+    const diskRead = Promise.resolve().then(read).finally(() => pendingReads.delete(key));
+    pending = waitForRead(diskRead);
+    pendingReads.set(key, pending);
+  }
+  return pending;
 }
 
 const ruleOptionsCache = new Map();
 function cachedRuleOptions(config) {
+  const file = config?.rulesFile;
+  return readSingleFlight(`rules:${file}`, () => loadRuleOptions(config));
+}
+
+async function loadRuleOptions(config) {
   const file = typeof config?.rulesFile === 'string' && config.rulesFile ? config.rulesFile : null;
-  if (!file) return { options: readRuleOptions(config), stamp: null };
+  if (!file) return { options: await readRuleOptionsAsync(config), stamp: null };
   let st;
-  try { st = statSync(file, { bigint: true }); }
+  try { st = await stat(file, { bigint: true }); }
   catch {
     ruleOptionsCache.delete(file);
-    return { options: readRuleOptions(config), stamp: null };
+    return { options: await readRuleOptionsAsync(config), stamp: null };
   }
   const stamp = `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
   const hit = ruleOptionsCache.get(file);
@@ -495,7 +528,7 @@ function cachedRuleOptions(config) {
     ruleOptionsCache.set(file, hit);
     return hit;
   }
-  const options = readRuleOptions(config);
+  const options = await readRuleOptionsAsync(config);
   const entry = { options, stamp };
   ruleOptionsCache.delete(file);
   ruleOptionsCache.set(file, entry);
@@ -503,9 +536,9 @@ function cachedRuleOptions(config) {
   return entry;
 }
 
-function cachedNoModelAgents(config, agents = null) {
+async function cachedNoModelAgents(config, agents = null) {
   try {
-    const list = Array.isArray(agents) ? agents : (cachedRuleOptions(config).options.agents || []);
+    const list = Array.isArray(agents) ? agents : (await cachedRuleOptions(config)).options.agents || [];
     return noModelAgentsOf(config, list);
   } catch {
     return new Set();
@@ -620,10 +653,10 @@ async function enrichActiveDagSummaries(config, runs = [], snapshot = config.dag
   const active = runs.filter(run => run?.mobileSummary?.ring && !isTerminal(run.status));
   if (!active.length) return { runs, enrichSig: '' };
   let ruleEntry = { options: { agents: [] }, stamp: null };
-  try { ruleEntry = cachedRuleOptions(config); } catch { /* 缺规则不阻断列表 */ }
+  try { ruleEntry = await cachedRuleOptions(config); } catch { /* 缺规则不阻断列表 */ }
   const agentMeta = ruleEntry.options.agents || [];
   const adapters = Object.fromEntries(agentMeta.map(agent => [agent.id, agent.adapter]));
-  const models = modelMap(agentMeta);
+  const models = await modelMap(agentMeta);
   const cache = config.dagEnrichCache;
   let memoByRun = cache ? activeRingMemo.get(cache) : null;
   if (cache && !memoByRun) { memoByRun = new Map(); activeRingMemo.set(cache, memoByRun); }
@@ -713,7 +746,7 @@ async function continueArchivedSession(config, id, platform) {
   const archived = typeof sessions.listArchivedSummaries === 'function' ? await sessions.listArchivedSummaries() : await sessions.listArchived();
   const record = (Array.isArray(archived) ? archived : archived?.sessions || []).find(item => item?.id === id);
   if (!record) throw new RequestError(404, '会话存档不存在');
-  const known = findProject(await ensureKnownProjects(config, readRuleOptions(config).rules || []), record.project);
+  const known = findProject(await ensureKnownProjects(config, (await readRuleOptionsAsync(config)).rules || []), record.project);
   if (!known) throw new RequestError(400, '该项目已不在已发现的 Git 仓库列表中，无法继续');
   if (platform !== undefined && platform !== null && typeof platform !== 'string') throw new RequestError(400, '平台必须是字符串');
   let tieringEnabled = false;
@@ -1025,7 +1058,7 @@ async function triggerDesignChallengeAction(config, sessionId, { source, expecte
 
 async function startSourceAuditAction(config, body, { source }) {
   const projectRaw = String(body?.project || '').trim();
-  const rules = readRuleOptions(config).rules || [];
+  const rules = (await readRuleOptionsAsync(config)).rules || [];
   const hasExplicitRegistry = Boolean(config.root && existsSync(path.join(config.root, 'approved-projects.json')));
   const known = findProject(
     hasExplicitRegistry
@@ -1424,7 +1457,7 @@ async function enrichStateCards(config, cards = []) {
   if (!Array.isArray(cards)) return cards;
   const consoleDir = path.resolve(MODULE_DIR, '..');
   let rules = [];
-  try { rules = cachedRuleOptions(config).options.rules || []; } catch { rules = []; }
+  try { rules = (await cachedRuleOptions(config)).options.rules || []; } catch { rules = []; }
   const sessionProjects = new Map();
   const addSessions = list => {
     for (const item of Array.isArray(list) ? list : []) {
@@ -1725,7 +1758,7 @@ async function serveArchiveRead(config, req, res, url, basePath) {
   const filePath = String(url.searchParams.get('path') || '');
   if (!taskId) throw new RequestError(400, '缺少归档任务');
   let projects = [];
-  try { projects = (await ensureKnownProjects(config, (cachedRuleOptions(config).options.rules || []))).map(entry => entry.path); }
+  try { projects = (await ensureKnownProjects(config, (await cachedRuleOptions(config)).options.rules || [])).map(entry => entry.path); }
   catch { projects = []; }
   const item = readArchive({ root: config.root, projects }).archived.find(entry => entry.taskId === taskId);
   if (!item) throw new RequestError(404, '归档任务不存在或已失效');
@@ -1781,7 +1814,7 @@ async function handleApi(config, req, res, url) {
         const now = typeof config.usageNow === 'function' ? config.usageNow() : new Date();
         const signature = `${snap.state.seq}:${snap.fetchedAt}:${settlementDayKey(now, timeZone)}`;
         const refresh = config.pollProjectionCache.getOrCompute(`${stateKey}:projection`, { signature }, async () => {
-          const overview = await computeTodayOverview({ config, state: snap.state, now, timeZone, noModelAgents: cachedNoModelAgents(config) });
+          const overview = await computeTodayOverview({ config, state: snap.state, now, timeZone, noModelAgents: await cachedNoModelAgents(config) });
           return { value: { ...withTodayTotals(snap.state, overview), spending: overview.spending, runs: overview.frontRuns }, signature };
         });
         let projected;
@@ -1797,7 +1830,9 @@ async function handleApi(config, req, res, url) {
       let localCardsFailed = false;
       if (config.hubCardReaders) {
         try {
-          const [openCards, recentCards] = await Promise.all([config.hubCardReaders.readCards(), config.hubCardReaders.readRecentCards(20)]);
+          const [openCards, recentCards] = await readSingleFlight(config.hubCardReaders, () => Promise.all([
+            config.hubCardReaders.readCards(), config.hubCardReaders.readRecentCards(20),
+          ]));
           const cards = await enrichStateCards(config, openCards);
           value = { ...value, cards, recentCards };
         } catch (error) {
@@ -1820,7 +1855,7 @@ async function handleApi(config, req, res, url) {
     const now = typeof config.usageNow === 'function' ? config.usageNow() : new Date();
     const daySignature = timeZone ? settlementDayKey(now, timeZone) : undefined;
     const refresh = cache.getOrCompute(stateKey, async () => {
-      const noModelAgents = cachedNoModelAgents(config);
+      const noModelAgents = await cachedNoModelAgents(config);
       const settled = await settleTodayHubRuns({ config, now, noModelAgents, timeZone });
       const spending = summarizeTodaySpending(settled.state, settled.todayRuns, {
         incomplete: settled.incomplete,
@@ -1858,7 +1893,7 @@ async function handleApi(config, req, res, url) {
     }).then(result => result.value ? result : refresh, () => refresh);
     return sendCachedJson(req, res, await Promise.race([refresh, live]), securityHeaders());
   }
-  if (req.method === 'GET' && url.pathname === '/api/rules') { const options = cachedRuleOptions(config).options; return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
+  if (req.method === 'GET' && url.pathname === '/api/rules') { const options = (await cachedRuleOptions(config)).options; return jsonResponse(res, 200, { ...options, models: await modelMap(options.agents) }); }
   if (req.method === 'GET' && url.pathname === '/api/admin/service-restart') {
     const restart = serviceRestart(config, req);
     if (!restart) return jsonResponse(res, 200, { supported: false, active: null });
@@ -1987,7 +2022,7 @@ async function handleApi(config, req, res, url) {
     return sendCachedJson(req, res, payload, securityHeaders());
   }
   if (req.method === 'GET' && url.pathname === '/api/projects') {
-    const rules = cachedRuleOptions(config).options.rules || [];
+    const rules = (await cachedRuleOptions(config)).options.rules || [];
     const projects = await ensureKnownProjects(config, rules);
     const excludedProjects = config.root ? readExcludedProjectPaths(projectRegistryConfig(config), rules) : [];
     return jsonResponse(res, 200, {
@@ -1997,7 +2032,7 @@ async function handleApi(config, req, res, url) {
     });
   }
   if (req.method === 'GET' && url.pathname === '/api/projects/candidates') {
-    const rules = cachedRuleOptions(config).options.rules || [];
+    const rules = (await cachedRuleOptions(config)).options.rules || [];
     const projects = readRegisteredProjects(config, rules);
     const scan = url.searchParams.get('scan') === '0' ? null : await scanProjectCandidatesSingleFlight({
       roots: config.projectRoots || [],
@@ -2052,7 +2087,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && (url.pathname === '/api/dag-plan' || url.pathname === '/api/dag-preflight')) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
-    const known = (await ensureKnownProjects(config, cachedRuleOptions(config).options.rules || [])).find(item => item.path === path.resolve(String(url.searchParams.get('project') || '')));
+    const known = (await ensureKnownProjects(config, (await cachedRuleOptions(config)).options.rules || [])).find(item => item.path === path.resolve(String(url.searchParams.get('project') || '')));
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
     return jsonResponse(res, 200, url.pathname === '/api/dag-plan' ? await config.dagService.preview(known.path, url.searchParams.get('planId')) : config.dagService.preflight(known.path, url.searchParams.get('planId')));
   }
@@ -2063,7 +2098,7 @@ async function handleApi(config, req, res, url) {
       const snapshot = await config.dagService.readSnapshot?.() || config.dagService;
       const detail = snapshot.get(runId);
       let ruleEntry = { options: { agents: [] }, stamp: null };
-      try { ruleEntry = cachedRuleOptions(config); } catch { /* 规则缺失不阻断详情页 */ }
+      try { ruleEntry = await cachedRuleOptions(config); } catch { /* 规则缺失不阻断详情页 */ }
       const allTerminal = isTerminal(detail.run?.status) && (detail.nodeRuns || []).every(nr => isTerminal(nr?.status));
       const preSig = allTerminal && Number.isInteger(snapshot?.revision)
         ? `term:${snapshot.revision}|r:${ruleEntry.stamp || ''}`
@@ -2088,7 +2123,7 @@ async function handleApi(config, req, res, url) {
       }
       const agentMeta = ruleEntry.options.agents || [];
       const adapters = Object.fromEntries(agentMeta.map(agent => [agent.id, agent.adapter]));
-      const full = withHubUsage(detail, hubRuns, modelMap(agentMeta), adapters);
+      const full = withHubUsage(detail, hubRuns, await modelMap(agentMeta), adapters);
       const dedupedNodes = dedupeDagNodeRuns(await projectDagNodes(config, full.nodeRuns));
       const nodeRuns = incomplete
         ? dedupedNodes.map(({ usage, sharedUsage, ...rest }) => rest)
@@ -2161,9 +2196,9 @@ async function handleApi(config, req, res, url) {
     });
   }
   if (req.method === 'GET' && url.pathname === '/api/serial-progress') {
-    const options = cachedRuleOptions(config).options;
+    const options = (await cachedRuleOptions(config)).options;
     const rules = options.rules || [];
-    const noModelAgents = cachedNoModelAgents(config, options.agents);
+    const noModelAgents = await cachedNoModelAgents(config, options.agents);
     const data = await loadChains({ root: config.root, rules });
     const usage = await refreshUsage({ config, rules, chains: data.chains, noModelAgents });
     for (const chain of data.chains) {
@@ -2189,9 +2224,9 @@ async function handleApi(config, req, res, url) {
     const payload = await config.pollProjectionCache.getOrCompute('archive', async () => {
       // 只读：规则文件缺失/损坏时退回只用项目根发现，不影响归档读取。
       let options = {};
-      try { options = cachedRuleOptions(config).options; } catch { /* 缺规则时仍可读取归档 */ }
+      try { options = (await cachedRuleOptions(config)).options; } catch { /* 缺规则时仍可读取归档 */ }
       const rules = options.rules || [];
-      const noModelAgents = cachedNoModelAgents(config, options.agents || []);
+      const noModelAgents = await cachedNoModelAgents(config, options.agents || []);
       const adapters = Object.fromEntries((options.agents || []).map(agent => [agent.id, agent.adapter]));
       let projects = [];
       try { projects = (await ensureKnownProjects(config, rules)).map(item => item.path); } catch { projects = []; }
@@ -2229,7 +2264,7 @@ async function handleApi(config, req, res, url) {
     const filePath = String(url.searchParams.get('path') || '');
     if (!taskId) throw new RequestError(400, '缺少归档任务');
     let projects = [];
-    try { projects = (await ensureKnownProjects(config, (cachedRuleOptions(config).options.rules || []))).map(entry => entry.path); }
+    try { projects = (await ensureKnownProjects(config, (await cachedRuleOptions(config)).options.rules || [])).map(entry => entry.path); }
     catch { projects = []; }
     const item = readArchive({ root: config.root, projects }).archived.find(entry => entry.taskId === taskId);
     if (!item) throw new RequestError(404, '归档任务不存在或已失效');
@@ -2253,9 +2288,9 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && url.pathname === '/api/project-usage') {
     const timeZone = requestedTimeZone(url, req);
-    const options = cachedRuleOptions(config).options;
+    const options = (await cachedRuleOptions(config)).options;
     const rules = options.rules || [];
-    const noModelAgents = cachedNoModelAgents(config, options.agents);
+    const noModelAgents = await cachedNoModelAgents(config, options.agents);
     const [usage, settled] = await Promise.all([
       refreshUsage({ config, rules, chains: [], noModelAgents }),
       settleTodayHubRuns({ config, noModelAgents, timeZone }),
@@ -2626,13 +2661,13 @@ async function handleApi(config, req, res, url) {
     }
     // 根目录只信服务端配置，不接受请求指定；创建成功后写入显式项目登记表（含远端失败或规则接线失败但本地已保留的项目）。
     let createRules = [];
-    try { createRules = readRuleOptions(config).rules || []; } catch { createRules = []; }
+    try { createRules = (await readRuleOptionsAsync(config)).rules || []; } catch { createRules = []; }
     const options = { name: body.name, remoteName: body.remoteName, visibility: body.visibility, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd: body.agentsMd === true, directDeploy: body.directDeploy === true, existingProjects: knownProjects(config, createRules).map(item => item.path), ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
     try {
       const created = body.retryRemote === true ? await retryProjectRemote(options) : await createProject(options);
       if (config.root) {
         let rules = [];
-        try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+        try { rules = (await readRuleOptionsAsync(config)).rules || []; } catch { rules = []; }
         await registerApprovedProjects(config, [created.path], { source: 'created', rules });
       }
       invalidateProjectDiscovery(config);
@@ -2642,7 +2677,7 @@ async function handleApi(config, req, res, url) {
       if (error instanceof ProjectCreateError && error.project?.path) {
         if (config.root) {
           let rules = [];
-          try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+          try { rules = (await readRuleOptionsAsync(config)).rules || []; } catch { rules = []; }
           await registerApprovedProjects(config, [error.project.path], { source: 'created', rules }).catch(() => {});
         }
         invalidateProjectDiscovery(config);
@@ -2657,7 +2692,7 @@ async function handleApi(config, req, res, url) {
       throw new RequestError(400, '只允许通过扫描出的 candidateKeys 勾选加入项目');
     }
     let rules = [];
-    try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+    try { rules = (await readRuleOptionsAsync(config)).rules || []; } catch { rules = []; }
     const result = await registerApprovedProjects(projectRegistryConfig(config), rawKeys, { source: 'imported', onlyCandidateKeys: true, rules });
     const wiringFailed = await wireImportedProjectsBatch(config, result.added);
     invalidateProjectDiscovery(config);
@@ -2679,7 +2714,7 @@ async function handleApi(config, req, res, url) {
     const wanted = String(body.project || '').trim();
     if (!wanted) throw new RequestError(400, '缺少要移出的项目');
     let rules = [];
-    try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+    try { rules = (await readRuleOptionsAsync(config)).rules || []; } catch { rules = []; }
     const projects = await ensureKnownProjects(config, rules);
     const target = projects.find(p => p.path === wanted || (p.aliases || []).includes(wanted)) || findProject(projects, wanted);
     if (!target) throw new RequestError(404, '该项目不在已登记项目列表中');
@@ -2712,7 +2747,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'POST' && url.pathname === '/api/scheduling-sessions') {
     const project = String(body.project || '');
-    const known = (await ensureKnownProjects(config, readRuleOptions(config).rules || [])).find(item => item.path === project);
+    const known = (await ensureKnownProjects(config, (await readRuleOptionsAsync(config)).rules || [])).find(item => item.path === project);
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
     // 创建流：首轮提示词必填，创建完成前会话不执行任何轮次。
     // design:newsession-default-normal kind 缺省恒为普通会话，不再按首句分类；显式 kind 视为用户手动选择，始终优先。
@@ -2727,7 +2762,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'POST' && url.pathname === '/api/dag-runs') {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
-    const known = (await ensureKnownProjects(config, readRuleOptions(config).rules || [])).find(item => item.path === path.resolve(String(body.project || '')));
+    const known = (await ensureKnownProjects(config, (await readRuleOptionsAsync(config)).rules || [])).find(item => item.path === path.resolve(String(body.project || '')));
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
     let createBody = body;
     if (!body.authorizationBasis) {
@@ -2795,7 +2830,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'PUT' && url.pathname === '/api/admin/platform-models') {
     // DAG 分档规则只为控制台已发现的 Git 项目生成；事件类型由 dagEventType 统一计算（与派发方一致）。
-    const dagProjects = (await ensureKnownProjects(config, readRuleOptions(config).rules || [])).map(item => item.path);
+    const dagProjects = (await ensureKnownProjects(config, (await readRuleOptionsAsync(config)).rules || [])).map(item => item.path);
     return jsonResponse(res, 200, await applyPlatformModels(config, body, { check: config.platformCheck || defaultCheck, dagProjects }));
   }
   let match;
@@ -3348,7 +3383,7 @@ export function createConsoleServer(config, schedulingSessions) {
   let hubSnapshotPrecomputed = null;
   hubSnapshot?.onTick(async view => {
     if (!view?.state) return;
-    const overview = await computeTodayOverview({ config, state: view.state, noModelAgents: cachedNoModelAgents(config) });
+    const overview = await computeTodayOverview({ config, state: view.state, noModelAgents: await cachedNoModelAgents(config) });
     hubSnapshotPrecomputed = {
       seq: view.state.seq,
       fetchedAt: view.fetchedAt,
@@ -3417,8 +3452,8 @@ export function createConsoleServer(config, schedulingSessions) {
     }
     const asset = FILES.get(url.pathname);
     if (asset && req.method === 'GET') {
-      try { const body = readFileSync(path.join(PUBLIC, asset[0])); res.writeHead(200, { ...securityHeaders(), 'content-type': asset[1] }); return res.end(body); }
-      catch { return jsonResponse(res, 404, { error: '控制台资源尚未安装' }); }
+      try { const file = path.join(PUBLIC, asset[0]); const body = await readSingleFlight(file, () => readFile(file)); res.writeHead(200, { ...securityHeaders(), 'content-type': asset[1] }); return res.end(body); }
+      catch (error) { return jsonResponse(res, error instanceof RequestError ? error.status : 404, { error: error instanceof RequestError ? error.message : '控制台资源尚未安装' }); }
     }
     // A+ 产物预览兑换：一次性票据 → HTML 流（iframe src 带不了设备头，票据在写路由里设备鉴权换发）。
     if (url.pathname === '/mobile/preview' && req.method === 'GET') {
@@ -3437,13 +3472,17 @@ export function createConsoleServer(config, schedulingSessions) {
     }
     const mobileAsset = MOBILE_FILES.get(url.pathname);
     if (mobileAsset && req.method === 'GET') {
-      try { return sendMobileAsset(res, url, readFileSync(path.join(MOBILE, mobileAsset[0])), mobileAsset[1]); }
-      catch { return jsonResponse(res, 404, { error: '移动端资源尚未安装' }); }
+      try {
+        const file = path.join(MOBILE, mobileAsset[0]);
+        return await sendMobileAsset(res, url, await readSingleFlight(file, () => readFile(file)), mobileAsset[1]);
+      } catch (error) { return jsonResponse(res, error instanceof RequestError ? error.status : 404, { error: error instanceof RequestError ? error.message : '移动端资源尚未安装' }); }
     }
     if (req.method === 'GET') {
-      const resolved = resolveMobileAsset(url.pathname);
-      if (resolved) {
-        return sendMobileAsset(res, url, resolved.body, resolved.type);
+      try {
+        const resolved = await readSingleFlight(`mobile:${url.pathname}`, () => resolveMobileAsset(url.pathname));
+        if (resolved) return await sendMobileAsset(res, url, resolved.body, resolved.type);
+      } catch (error) {
+        return jsonResponse(res, error instanceof RequestError ? error.status : 404, { error: error instanceof RequestError ? error.message : '移动端资源尚未安装' });
       }
     }
     return jsonResponse(res, 404, { error: '没有这个控制台地址' });
