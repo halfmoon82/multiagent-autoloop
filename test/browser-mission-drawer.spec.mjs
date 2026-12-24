@@ -385,6 +385,7 @@ try {
   }
 
   // ---------- 3. 鸿蒙外屏 440x640 与内屏 850x601：顶栏零改动、零语音、抽屉开关勾选 ----------
+  sessions[0].busy = true;
   for (const viewport of [{ width: 440, height: 640, label: 'harmony-outer' }, { width: 850, height: 601, label: 'harmony-inner' }]) {
     const context = await browser.newContext({ viewport: { width: viewport.width, height: viewport.height } });
     const page = await context.newPage();
@@ -410,6 +411,9 @@ try {
       const topActionsBefore = [...topbar.querySelectorAll('.harmony-ws-actions button')].map(b => b.textContent);
       const isVisible = el => Boolean(el && !el.hidden && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0);
       const btn = card.querySelector('.mission-drawer-trigger');
+      const tools = card.querySelector('.session-composer-tools');
+      const controls = [...tools.children].filter(item => item.tagName === 'BUTTON');
+      const order = controls.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left).map(item => item === btn ? 'mission' : item.dataset.action === 'interrupt-session' ? 'interrupt' : item.type === 'submit' ? 'send' : 'other');
       const labelBefore = btn.textContent;
       btn.click();
       await new Promise(r => setTimeout(r, 80));
@@ -435,6 +439,7 @@ try {
       const topActionsAfter = [...(liveTopbar?.querySelectorAll('.harmony-ws-actions button') || [])].map(b => b.textContent);
       return {
         fold: document.documentElement.dataset.foldMode,
+        order,
         labelBefore,
         openVisible,
         closedVisible,
@@ -448,6 +453,7 @@ try {
       };
     });
     assert.equal(harmony.fold, viewport.label === 'harmony-outer' ? 'outer' : 'inner');
+    if (viewport.label === 'harmony-inner') assert.ok(harmony.order.indexOf('mission') < harmony.order.indexOf('interrupt') && harmony.order.indexOf('interrupt') < harmony.order.indexOf('send'), `${viewport.label}: 主线应在打断之前且不挨发送`);
     assert.ok(harmony.labelBefore.includes('主线 ('), `鸿蒙入口文案：${harmony.labelBefore}`);
     assert.equal(harmony.openVisible, true, `${viewport.label} 抽屉应可展开`);
     assert.equal(harmony.closedVisible, false, `${viewport.label} 抽屉应可收起`);
