@@ -338,6 +338,7 @@ export function createMobileVpnTransport({
     createFetchForConsole(consoleMeta = {}) {
       const peerId = consoleMeta?.peerId || null;
       const consoleKey = consoleMeta?.consoleId || (peerId ? consoleIdForPeer(peerId) : consoleMeta?.origin || 'default');
+      let ticketRejected = false;
       if (!peerId) {
         recordRoute(consoleKey, 'custom-domain');
         return (url, init) => fetchImpl(url, init);
@@ -371,7 +372,7 @@ export function createMobileVpnTransport({
           return res;
         }
         if (b && typeof b.proxyMobileRequest === 'function') {
-          const raw = await b.proxyMobileRequest({
+          const proxyArgs = {
             consoleId: consoleKey,
             path: safePath,
             method: plainInit.method,
@@ -379,10 +380,18 @@ export function createMobileVpnTransport({
             vpnRoute: consoleMeta.vpnRoute || '',
             peerId,
             deviceToken: plainHeaders['x-device-token'] || consoleMeta.deviceToken || '',
-            vpnTicket: consoleMeta.vpnTicket || '',
+            vpnTicket: ticketRejected ? '' : (consoleMeta.vpnTicket || ''),
             hostPubKeyFp: consoleMeta.hostPubKeyFp || '',
             ...(plainInit.body !== undefined ? { body: plainInit.body } : {}),
-          });
+          };
+          let raw = await b.proxyMobileRequest(proxyArgs);
+          let code = '';
+          try { code = JSON.parse(raw?.body || '{}').code || ''; } catch { /* keep the original response */ }
+          if (raw?.status === 401 && raw?.routeState === 'relay' && code === 'INVALID_TICKET'
+            && proxyArgs.vpnTicket && proxyArgs.hostPubKeyFp && proxyArgs.deviceToken) {
+            ticketRejected = true;
+            raw = await b.proxyMobileRequest({ ...proxyArgs, vpnTicket: '' });
+          }
           const res = toFetchResponse(raw);
           recordRoute(consoleKey, raw?.routeState || (res.status === 502 ? 'offline' : 'relay'));
           return res;
