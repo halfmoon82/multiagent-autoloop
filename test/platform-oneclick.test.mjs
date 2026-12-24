@@ -292,13 +292,15 @@ test('安装引导：只探测选定平台，零可用不写配置，单模型�
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const rulesFile = path.join(root, 'rules.json');
   const wrapper = path.join(root, 'claude');
-  writeFileSync(wrapper, `#!/bin/sh\ncase "$1" in auth) echo '{"loggedIn":true}';; *) echo fake-claude;; esac\n`, { mode: 0o700 });
+  const fakeToken = 'fixture-credential-print-check';
+  const settingsArgument = JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: fakeToken } });
+  writeFileSync(wrapper, `#!/bin/sh\ncase "$1" in auth) echo '{"loggedIn":false}';; *) echo fake-claude;; esac\n`, { mode: 0o700 });
   const codex = path.join(root, 'codex');
   writeFileSync(codex, '#!/bin/sh\necho "Logged in"\n', { mode: 0o700 });
   writeFileSync(rulesFile, JSON.stringify({
     sources: { local: {} }, rules: [],
     agents: {
-      claude: { name: 'Claude Code', worker: 'w', use: 'claude', access: 'edit', program: wrapper, command: [wrapper, '--settings', 'fixture.json', '--model', 'claude-sonnet-5-5'] },
+      claude: { name: 'Claude Code', worker: 'w', use: 'claude', access: 'edit', program: wrapper, command: [wrapper, '--settings', settingsArgument, '--model', 'claude-sonnet-5-5'] },
       codex: { name: 'Codex', worker: 'w', use: 'codex', access: 'edit', program: codex },
     },
   }));
@@ -308,13 +310,19 @@ test('安装引导：只探测选定平台，零可用不写配置，单模型�
     root, rulesFile, host: '127.0.0.1', hubUrl: 'http://127.0.0.1:1', ownerKey: 'k',
     platformCatalog: { claude: () => ['claude-sonnet-5-5'], codex: () => ['gpt-example'] },
     platformCheck: async () => {},
-    modelProbeOptions: { run: async (command, args) => { calls.push({ command, args }); return available ? { stdout: 'OK' } : { stderr: '429 quota exceeded' }; } },
+    modelProbeOptions: { run: async (command, args) => { calls.push({ command, args }); return available ? { stdout: 'OK' } : { error: new Error(args.join(' ')), stderr: settingsArgument }; } },
     scoreOptions: { fetchFn: async () => { throw new Error('offline'); } },
   });
   const url = await listen(server);
   t.after(() => close(server));
   const run = () => bootstrapPlatformModels(url, ['claude'], { wait: () => new Promise(resolve => setTimeout(resolve, 20)) });
   assert.equal((await run()).status, 'needs-platform');
+  const publicSettings = await fetch(`${url}/api/admin/platform-models`).then(response => response.text());
+  assert.equal(publicSettings.includes(fakeToken), false);
+  const cached = await fetch(`${url}/api/admin/platform-models/probe`).then(response => response.text());
+  assert.equal(cached.includes(fakeToken), false);
+  assert.match(cached, /探测进程失败或未返回有效回复/);
+  assert.equal(calls.length, 1, '带登记 provider 的平台不被默认登录检查跳过');
   assert.equal(existsSync(path.join(root, 'platform-models.json')), false);
   available = true;
   const result = await run();
@@ -322,7 +330,7 @@ test('安装引导：只探测选定平台，零可用不写配置，单模型�
   assert.deepEqual(result.platforms, { claude: { light: 'claude-sonnet-5-5', standard: 'claude-sonnet-5-5', heavy: 'claude-sonnet-5-5' } });
   assert.deepEqual(result.roles.coord, { primary: 'claude', fallback: 'claude' });
   assert.deepEqual(calls.map(call => call.command), [wrapper, wrapper]);
-  assert.deepEqual(calls[1].args, ['--settings', 'fixture.json', '--model', 'claude-sonnet-5-5', '-p', PROBE_PROMPT]);
+  assert.deepEqual(calls[1].args, ['--settings', settingsArgument, '--model', 'claude-sonnet-5-5', '-p', PROBE_PROMPT]);
   assert.equal((await run()).status, 'existing');
   assert.equal(calls.length, 2);
 });

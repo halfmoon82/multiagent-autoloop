@@ -61,7 +61,7 @@ const REASONS = [
   [/model.*(not found|not exist|unknown|invalid|not supported|unavailable)|(unknown|invalid|unsupported) model|403|forbidden|permission|无权限|不支持/i, '无权限或模型未开通'],
 ];
 
-export function classifyProbe({ stdout = '', stderr = '', error = null, timedOut = false, timeoutMs = MODEL_PROBE_TIMEOUT_MS, lenient = false }) {
+export function classifyProbe({ stdout = '', stderr = '', error = null, timedOut = false, timeoutMs = MODEL_PROBE_TIMEOUT_MS, lenient = false, fixedReasons = false }) {
   if (!error && !timedOut && /\bOK\b/i.test(stdout)) return { status: 'ok', reason: '' };
   const text = `${stderr}\n${stdout}\n${error?.message || ''}`;
   const hit = REASONS.find(([pattern]) => pattern.test(text));
@@ -70,6 +70,7 @@ export function classifyProbe({ stdout = '', stderr = '', error = null, timedOut
   // 但确实生成了回答——有实质文本即算可用；CLI 通道 stdout 混有工具日志，保持严格判定不变。
   if (!error && !timedOut && lenient && stdout.replace(/\s+/g, ' ').trim().length >= 8) return { status: 'ok', reason: '' };
   if (timedOut) return { status: 'timeout', reason: `超时（${Math.round(timeoutMs / 1000)} 秒）` };
+  if (fixedReasons) return { status: 'fail', reason: '探测进程失败或未返回有效回复' };
   const detail = text.replace(/\s+/g, ' ').trim().slice(-120);
   return { status: 'fail', reason: `其他：${detail || '无输出'}` };
 }
@@ -179,9 +180,9 @@ export async function probeModel(platform, model, { run = runCli, acp = runAcp, 
     const result = acpProbe
       ? await acp(platform.acpCommand, model, { cwd, timeoutMs, env, verifyBinding })
       : await run(platform.executablePath, probeArgs(platform, model), { cwd, timeoutMs, env });
-    return { ...classifyProbe({ ...result, timeoutMs, lenient: acpProbe }), ms: now() - started };
+    return { ...classifyProbe({ ...result, timeoutMs, lenient: acpProbe, fixedReasons: verifyBinding }), ms: now() - started };
   } catch (error) {
-    return { ...classifyProbe({ error, timeoutMs }), ms: now() - started };
+    return { ...classifyProbe({ error, timeoutMs, fixedReasons: verifyBinding }), ms: now() - started };
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 }
 
@@ -190,7 +191,9 @@ export async function probeAllPlatforms(platforms, options = {}) {
   const jobs = [];
   for (const platform of platforms) {
     const runnable = isAcp(platform.use) ? platform.acpCommand?.length : platform.executablePath;
-    if (platform.availability === 'unavailable' || platform.availability === 'unauthenticated' || !runnable) {
+    // 登录状态命令检查的是默认 CLI 账户。显式运行参数可能选用另一个 provider。
+    const explicitNativeConfig = options.verifyBinding && !isAcp(platform.use) && platform.nativeArgs?.length;
+    if (platform.availability === 'unavailable' || (platform.availability === 'unauthenticated' && !explicitNativeConfig) || !runnable) {
       jobs.push(Promise.resolve([{ platformId: platform.id, family: '—', model: '', status: 'fail', reason: platform.unavailableReason || (platform.availability === 'unauthenticated' ? '未登录' : '平台不可用'), ms: 0, skipped: true }]));
       continue;
     }
