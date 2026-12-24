@@ -17,7 +17,7 @@ import { fixtureProject } from './session-project-fixture.mjs';
 
 const jsonLine = value => `${JSON.stringify(value)}\n`;
 
-function createScriptedProcess({ sentPrompts, getReply, replyDelay = 5 }) {
+function createScriptedProcess({ sentPrompts, getReply, replyDelay = 5, configCalls = [] }) {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const stderr = new PassThrough();
@@ -39,6 +39,7 @@ function createScriptedProcess({ sentPrompts, getReply, replyDelay = 5 }) {
       } else if (request.method === 'session/set_mode') {
         respond(request, {});
       } else if (request.method === 'session/set_config_option') {
+        configCalls.push(request.params);
         respond(request, { configOptions: [{ id: request.params.configId, currentValue: request.params.value }] });
       } else if (request.method === 'session/prompt') {
         const text = request.params.prompt.map(block => block.text || '').join('');
@@ -119,6 +120,22 @@ test('忙碌会话先完成原任务和排队消息，再用同一会话归纳',
   assert.equal(sentPrompts.length, 3);
   assert.match(sentPrompts[1], /排队消息/);
   assert.match(sentPrompts[2], /【主线归纳】/);
+});
+
+test('归纳前重新核验 ACP 所选模型', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-model-'));
+  const configCalls = [];
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], configCalls, getReply: text => text.includes('【主线归纳】') ? '{"goal":"任务"}' : '已收到' }).process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-model'), prompt: '任务' });
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  const record = manager.sessions.get(id);
+  record.use = 'acp'; record.model = 'selected-model'; record.modelOptionId = 'model';
+  const before = configCalls.length;
+  await manager.updateMission(id, { autoSummary: true });
+  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
+  assert.ok(configCalls.slice(before).some(call => call.configId === 'model' && call.value === 'selected-model'));
 });
 
 test('打断主线归纳后排队消息仍被执行', async t => {

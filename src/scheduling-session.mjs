@@ -3473,6 +3473,7 @@ ${manifest}`;
       let result;
       const summarize = this.summarizeMission || (async text => {
         record.liveText = '';
+        if (record.use === 'acp' && record.model) await this.#verifyAcpModel(record);
         const response = await record.connection.agent.request(methods.agent.session.prompt, {
           sessionId: record.sessionId,
           prompt: [{ type: 'text', text: `${MISSION_SUMMARY_PROMPT}\n${text}` }],
