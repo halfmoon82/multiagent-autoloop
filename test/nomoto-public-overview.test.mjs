@@ -243,7 +243,11 @@ test('上一版本 Android 下载链接文件名与已发布资产记录一致�
     const androidBlocks = blocks.filter(b => b.includes('app-v'));
     assert.ok(androidBlocks.length >= 1, `${page.lang} 应有 Android 上一版本区块`);
     for (const block of androidBlocks) {
-      const links = [...block.matchAll(new RegExp(`href="${DL.replace(/[.]/g, '\\.')}(app-v([\\d.]+))/([^"]+)"`, 'g'))];
+      const links = [...block.matchAll(/href="([^"]+)"/g)]
+        .map(m => m[1])
+        .filter(href => href.startsWith(DL + 'app-v'))
+        .map(href => href.slice(DL.length).match(/^(app-v(\d+(?:\.\d+)*))\/([^/]+)$/))
+        .filter(Boolean);
       assert.ok(links.length >= 2, `${page.lang} 上一版本区块应有 APK 与校验文件链接`);
       for (const [, tag, ver, file] of links) {
         const known = assetsByTag.get(tag);
