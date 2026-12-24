@@ -1,7 +1,7 @@
-// 新建项目时可选的 AGENTS.md 初始化模板（固定模板，只替换项目名与部署选项；不调用 LLM、不读任何外部文件）。
+// 新建项目时可选的 AGENTS.md 初始化模板（按项目名、Git 模式与部署选项渲染；不调用 LLM、不读任何外部文件）。
 // 章节来自 architecture-skill-pack 的 architecture-agents-md-contract「Required Sections」，
 // 部署条款对应 architecture-release-contract 的 Owner approval。
-// 模板里的占位符只有 {{PROJECT}}、{{DEPLOY_POLICY}} 与 {{REGISTER_SCRIPT}}（本控制台登记脚本的绝对路径）；渲染后不得残留 {{ }}。
+// 渲染后不得残留占位符。
 import { fileURLToPath } from 'node:url';
 
 const REGISTER_SCRIPT = fileURLToPath(new URL('../scripts/pr-review-register.mjs', import.meta.url));
@@ -16,6 +16,19 @@ const DEPLOY_DIRECT = [
   '- 部署后必须跑冒烟检查并记录结果；冒烟失败立即按回滚路径回退，并如实汇报。',
   '- 数据迁移、凭据/权限变更、对外发送内容仍须主人批准，不在直接部署授权范围内。',
 ].join('\n');
+
+const GIT_LOCAL = '- 使用本地分支交付，运行测试并提交，记录分支名与提交哈希。独立复核通过后按项目授权合入本地目标分支。';
+
+const GIT_REMOTE = `- 通过 PR 合并，合并前验证全绿并经独立审阅。
+- 禁止 force push 与删除远端分支，除非主人明确要求。
+
+### PR 审阅链（控制台自动承接）
+
+- 开 PR 后由控制台自动登记审阅：独立 reviewer 在本项目目录复跑测试并分级，P0–P2 清零、验证全绿即视为已获合并授权，由审阅方自动合并；有 P0–P2 时自动发返工，修完自动复审，满 3 轮仍未清零交主人。
+- 开 PR 的会话不要自己派 reviewer、不要轮询或等待结果，也不要自己合并；结论会回到本会话。
+- reviewer 以第 2 节「测试」命令为准，测试命令不明时不会合并——请保持第 2 节准确。
+- 在后台/调度会话里开的 PR 不会被自动发现，开完在本项目目录执行 \`node "${REGISTER_SCRIPT}" --repo <owner/name> --pr <号>\` 登记。
+- PR 描述里有未经主人确认的假设、或改了界面但没有主人确认的设计稿时，不会自动合并。`;
 
 const TEMPLATE = `# {{PROJECT}} — AGENTS.md
 
@@ -65,16 +78,7 @@ const TEMPLATE = `# {{PROJECT}} — AGENTS.md
 
 - 不直推 main/master；任何改动先建分支（\`feat/<topic>\`、\`fix/<topic>\`），并行任务用独立 worktree。
 - 提交信息写清做了什么、为什么；一个提交只做一件事。
-- 通过 PR 合并，合并前验证全绿并经独立审阅。
-- 禁止 force push 与删除远端分支，除非主人明确要求。
-
-### PR 审阅链（控制台自动承接）
-
-- 开 PR 后由控制台自动登记审阅：独立 reviewer 在本项目目录复跑测试并分级，P0–P2 清零、验证全绿即视为已获合并授权，由审阅方自动合并；有 P0–P2 时自动发返工，修完自动复审，满 3 轮仍未清零交主人。
-- 开 PR 的会话不要自己派 reviewer、不要轮询或等待结果，也不要自己合并；结论会回到本会话。
-- reviewer 以第 2 节「测试」命令为准，测试命令不明时不会合并——请保持第 2 节准确。
-- 在后台/调度会话里开的 PR 不会被自动发现，开完在本项目目录执行 \`node "{{REGISTER_SCRIPT}}" --repo <owner/name> --pr <号>\` 登记。
-- PR 描述里有未经主人确认的假设、或改了界面但没有主人确认的设计稿时，不会自动合并。
+{{GIT_POLICY}}
 
 ## 8. 发布与回滚
 
@@ -90,12 +94,12 @@ const TEMPLATE = `# {{PROJECT}} — AGENTS.md
 `;
 
 /** 渲染 AGENTS.md。directDeploy 缺省 false（部署须主人批准）。 */
-export function renderAgentsMd({ name, directDeploy = false } = {}) {
+export function renderAgentsMd({ name, directDeploy = false, localOnly = false } = {}) {
   if (typeof name !== 'string' || !name) throw new TypeError('renderAgentsMd 需要项目名称');
   const rendered = TEMPLATE
     .replaceAll('{{PROJECT}}', name)
     .replaceAll('{{DEPLOY_POLICY}}', directDeploy === true ? DEPLOY_DIRECT : DEPLOY_APPROVAL)
-    .replaceAll('{{REGISTER_SCRIPT}}', REGISTER_SCRIPT);
+    .replaceAll('{{GIT_POLICY}}', localOnly === true ? GIT_LOCAL : GIT_REMOTE);
   if (/\{\{[A-Z_]+\}\}/.test(rendered)) throw new Error('AGENTS.md 模板渲染后仍有未替换的占位符');
   return rendered;
 }

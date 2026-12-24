@@ -172,13 +172,13 @@ async function linkRemote({ target, name, remoteName, visibility, gh, git }) {
   return { name, path: target, visibility: actualVisibility, remote: { url: repoUrl, visibility: actualVisibility } };
 }
 
-async function localSteps({ target, name, git, agentsMd, directDeploy }) {
+async function localSteps({ target, name, git, agentsMd, directDeploy, localOnly }) {
   await git(target, ['init', '-b', 'main']);
   writeFileSync(path.join(target, 'README.md'), `# ${name}\n`);
   const files = ['README.md'];
-  // 可选：按架构规范固定模板初始化 AGENTS.md，随初始提交一起推到远端。
+  // 可选：将适用的架构与 Git 工作规则加入初始提交。
   if (agentsMd) {
-    writeFileSync(path.join(target, 'AGENTS.md'), renderAgentsMd({ name, directDeploy }));
+    writeFileSync(path.join(target, 'AGENTS.md'), renderAgentsMd({ name, directDeploy, localOnly }));
     files.push('AGENTS.md');
   }
   await git(target, ['add', '--', ...files]);
@@ -204,7 +204,7 @@ export async function createProject({ name, remoteName, visibility = 'private', 
     }
     try {
       if (!inside(realRoot, realpathSync(target))) throw new Error('目标路径越出项目根目录');
-      await localSteps({ target, name, git, agentsMd, directDeploy });
+      await localSteps({ target, name, git, agentsMd, directDeploy, localOnly });
     } catch (error) {
       rmSync(target, { recursive: true, force: true }); // 只清理本次新建的目录
       throw new ProjectCreateError('local', 'local-failed', `创建失败：本地初始化出错（${String(error?.message || error).split('\n')[0].slice(0, 160)}）。已清理，本地与远端均未产生任何变更。`);

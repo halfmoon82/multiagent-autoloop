@@ -160,7 +160,7 @@
     <p class="subtle project-create-remote-hint">GitHub 仓库名称支持英文字母、数字、点、下划线和中划线，须以字母或数字开头且不能以 .git 结尾。</p>
     <fieldset class="form-field"><legend>远端仓库可见性</legend><label><input type="radio" name="project-create-visibility" value="private" checked> 私有</label> <label><input type="radio" name="project-create-visibility" value="public"> 公开</label><p class="subtle">公开仓库及其内容可被任何人查看。</p></fieldset>
     </div>
-    <div class="form-field project-create-agents"><label class="check-row"><input id="project-create-agents" type="checkbox"> 按架构规范初始化 AGENTS.md</label><p class="subtle">初始提交里附带 AGENTS.md：项目目标与边界、技术栈与命令、目录边界、AI 工作协议、测试、日志、Git/worktree、发布回滚、安全禁区。使用固定模板，只替换项目名与部署选项。</p><div id="project-create-deploy-box" class="project-create-deploy" hidden><label class="check-row"><input id="project-create-deploy" type="checkbox"> 同意 agent 验证通过后直接部署</label><p id="project-create-deploy-hint" class="subtle"></p></div></div>
+    <div class="form-field project-create-agents"><label class="check-row"><input id="project-create-agents" type="checkbox"> 按架构规范初始化 AGENTS.md</label><p class="subtle">初始提交里附带 AGENTS.md：项目目标与边界、技术栈与命令、目录边界、AI 工作协议、测试、日志、Git/worktree、发布回滚、安全禁区。按项目名、Git 模式和部署选项生成。</p><div id="project-create-deploy-box" class="project-create-deploy" hidden><label class="check-row"><input id="project-create-deploy" type="checkbox"> 同意 agent 验证通过后直接部署</label><p id="project-create-deploy-hint" class="subtle"></p></div></div>
     <div id="project-create-preview" class="project-create-preview" aria-live="polite"></div>
     <div id="project-create-ok" class="project-create-ok" role="status" hidden></div>
     <div id="project-create-error" class="dialog-error" role="alert" hidden></div>

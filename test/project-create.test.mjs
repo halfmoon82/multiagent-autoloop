@@ -290,6 +290,9 @@ test('localOnly 严格布尔：仅本地模式不碰 gh、无 origin，返回 re
   assert.equal(existsSync(path.join(dir, '.git')), true);
   assert.match(git(dir, 'log', '--format=%s'), /初始/);
   assert.equal(existsSync(path.join(dir, 'AGENTS.md')), true);
+  const guidance = readFileSync(path.join(dir, 'AGENTS.md'), 'utf8');
+  assert.match(guidance, /本地分支/);
+  assert.doesNotMatch(guidance, /通过 PR 合并|pr-review-register/);
   assert.equal(git(dir, 'remote').trim(), '', '仅本地模式不配置 origin');
 
   // 严格布尔：非 true 的值不启用仅本地模式，中文名称仍按远端校验拒绝

@@ -157,7 +157,7 @@ export const PROJECT_CREATE_PATH = '/api/mobile/projects';
 // design:update-check-agents-init 与网页 public/index.html 的 AGENTS.md 选项文案逐字一致（test/mobile-app-project-create.test.mjs 守门）。
 export const AGENTS_OPTION_TEXT = Object.freeze({
   label: '按架构规范初始化 AGENTS.md',
-  hint: '初始提交里附带 AGENTS.md：项目目标与边界、技术栈与命令、目录边界、AI 工作协议、测试、日志、Git/worktree、发布回滚、安全禁区。使用固定模板，只替换项目名与部署选项。',
+  hint: '初始提交里附带 AGENTS.md：项目目标与边界、技术栈与命令、目录边界、AI 工作协议、测试、日志、Git/worktree、发布回滚、安全禁区。按项目名、Git 模式和部署选项生成。',
   deployLabel: '同意 agent 验证通过后直接部署',
   deployOff: '关闭：AGENTS.md 写明「部署前须主人批准」。',
   deployOn: '开启：AGENTS.md 写明「验证绿后可直接部署；部署后须跑冒烟并保留回滚路径」。',

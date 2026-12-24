@@ -154,7 +154,7 @@ CHECK() {
 ### 1.1b GitHub 凭据或仅本地 Git
 
 - 顺手核对 `git --version`、`command -v gh`、`gh --version` 和 `gh auth status --hostname github.com`。已登录就复用。没有 gh 时，经用户选择使用远端后，按 [GitHub CLI 官方安装说明](https://github.com/cli/cli#installation)安装。终端能找到 gh 时也要确认控制台服务账户和 PATH 能找到同一个程序。
-- 有账户但未登录时，请本人在自己的终端运行 `gh auth login --hostname github.com --git-protocol https --web`，随后运行 `gh auth setup-git --hostname github.com`。用 `gh auth status --hostname github.com` 与 `gh api user --jq .login` 核对登录账号；有选定的既有仓库时用 `git ls-remote <已授权的 GitHub HTTPS 仓库地址> HEAD` 验证读取。账户或组织的建仓与推送权限在实际使用时另行核对。避免读取或打印 token。网络失败单列为待验证。
+- 有账户但未登录时，请本人在自己的终端运行 `gh auth login --hostname github.com --git-protocol https --web`，随后运行 `GIT_CONFIG_GLOBAL="$HOME/.gitconfig" gh auth setup-git --hostname github.com`，让首推使用的 Git 配置与服务一致。用 `gh auth status --hostname github.com` 与 `gh api user --jq .login` 核对登录账号；有选定的既有仓库时用 `git ls-remote <已授权的 GitHub HTTPS 仓库地址> HEAD` 验证读取。用私有验收仓库或确实已获授权的仓库验证访问；公有仓库能读取无法证明凭据有效。账户或组织的建仓与推送权限在实际使用时另行核对。避免读取或打印 token。网络失败单列为待验证。
 - 没有账户且希望远端协作时，引导本人到 [GitHub 注册页](https://github.com/signup)开通，然后执行登录步骤。注册不了或本次只用本地时，记录用户选择，完成 1.7 后在「管理后台 → 运行环境 → 项目创建」开启「仅使用本地 Git」。安装 Agent 可以用以下同源 API 设置并回读，用户可以直接新建带初始提交的本地项目。GitHub 建仓、首推和 PR 验收在此模式下跳过。GitHub 登录须在与服务相同的本机账户中持久化，避免仅在当前终端用临时环境变量通过自检。
   ```bash
   CONSOLE_URL="http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT"
@@ -338,6 +338,7 @@ try {
   3. 保留 `config.json` 其他字段，把规范化后的路径写入 `projectRoots`。用临时文件 + rename，并保留原文件权限。`AUTOLOOP_PROJECT_ROOTS` 仅作兼容入口，不作为持久保存方式。
   4. 项目列表是显式登记表：首次打开项目列表（网页或 App）时，控制台把当前能发现的项目自动写入 `$AGENT_AUTOLOOP_HOME/approved-projects.json`（0600），之后客户端和 DAG 建链使用这张表。升级后核对条数与升级前列表一致；此后新增的本地仓库不会自动混入，需在顶栏「管理项目 → 扫描本地项目 → 多选 → 一键导入 NoMoTo」中有界扫描未纳入的本地 Git 工作区（支持全选/清空，单批上限 200）并补齐项目 DAG 接收规则。GitHub PR 审阅按 1.9 独立接线；若项目已入库但后台规则接线失败，保留项目并点独立的「补齐规则接线」单独重试（零远端 Git 操作）；移出的项目记入 `removed`，不会被自动迁移带回（仍可显式扫描重新导入）。备份与恢复要连同此文件一起保留。
   5. 全新机器没有项目时，在用户选定的 Git 项目根目录下准备一个可丢弃的项目，用本地 Git 建立 `main` 和一个初始提交。服务启动后通过 `GET /api/projects` 回读登记，没有出现时在「管理项目」导入。临时验收无需新建 GitHub 仓库。
+  6. 提交前在实际项目检查 `git var GIT_AUTHOR_IDENT >/dev/null` 和 `git var GIT_COMMITTER_IDENT >/dev/null`。新建项目的初始提交可以用控制台的内置身份，后续开发提交仍取当前 Git 身份。缺失时请用户确定署名和邮箱，再为该项目设置 `git config --local user.name` 与 `git config --local user.email`，无需 GitHub 账号。
 - **验证**：
   ```bash
   CHECK rules-draft
@@ -455,7 +456,7 @@ node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-
 | 设计会话 | 默认会话进规划模式、确认前无代码写入。用小需求得到 PRD/验收标准，经用户批准后核对本地计划已落盘，可进入新一条普通会话实现。涉及 UI 则同时核对设计稿批准与对照产物门禁。原生 `docs/dag-plans/<planId>.json` 计划无需为本机使用额外安装 Vibe CLI。 |
 | 设计挑战与只读复核 | 需要验收此能力时，按设计会话的实际准备状态发起最小挑战，核对源码范围和结果回到原会话。单平台应显示独立上下文复核；跨厂商验证需要其他可用平台。 |
 | 调度会话与后台派发 | 从项目内默认调度会话发出任务，核对 `scheduling.message`、实际 Hub 接单和回执，检查 `sched.command` 的接收者为已安装命令。分别验证开发与审阅接收者和分档模型；同平台审阅应在独立会话上下文。 |
-| 仅本地 Git | 按 1.1b 保存模式后用新建项目入口创建本地项目，核对 `git log -1` 有初始提交、`git remote` 为空、列表可选，再用该项目完成普通开发和设计会话。 |
+| 仅本地 Git | 按 1.1b 保存模式后用新建项目入口创建本地项目，核对 `git log -1` 有初始提交、`git remote` 为空、列表可选；如勾选初始化 `AGENTS.md`，核对其 Git 流程以本地分支和提交为交付，再用该项目完成普通开发和设计会话。 |
 | 自动 DAG 代码交付与 PR 审阅 | 在已连 GitHub 的授权验收仓库，用一个可回收的代码节点核验创建、独立 worktree、开发、验证、独立审阅和 PR 收口。仅本地 Git 可写代码、运行测试、提交和人工复核；当前自动 DAG 代码交付仍需要可信远端、可用的 `gh` 和 PR 权限。无远端时不把该链路标为可用。 |
 
 基础会话只需要工作区内开发权限。完全访问的许可桥验收失败时，由安装 Agent 按接线教程把该平台切回受控模式，重新新建会话并通过项目内试写。测试用的权限确认卡和实际开发中的权限规则一致。容量按已生效的 worker 值验收；仅验收单条派发时单独记录并发待验。通知、移动端同卡答复、远程接入需要另走阶段二；不把这些能力作为本地开发的先决条件。
