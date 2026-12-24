@@ -123,3 +123,5 @@ button { cursor: pointer; }
 
 .bind-modes { display: flex; gap: 8px; margin: 4px 0 0; }
 .bind-modes .active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+
+.startup-guide-actions { display: flex; flex-direction: column; gap: 8px; align-items: stretch; }

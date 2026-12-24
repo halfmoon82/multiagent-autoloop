@@ -22,10 +22,25 @@
   </div>
 
   <main id="shell-stage" class="shell-stage">
-    <section id="view-locked" class="bind-shell" aria-label="生物识别解锁" hidden>
-      <h1 class="bind-heading">解锁 NoMoTo</h1>
-      <p class="subtle">使用鸿蒙面容或指纹验证后访问已绑定控制台。</p>
-      <button id="btn-unlock-biometric" type="button" class="btn-sm primary">面容 / 指纹解锁</button>
+    <section id="view-startup-loading" class="bind-shell" aria-label="正在载入本机设置" hidden>
+      <h1 class="bind-heading">正在载入本机设置…</h1>
+    </section>
+
+    <section id="view-startup-guide" class="bind-shell" aria-label="启动锁设置引导" hidden>
+      <div class="box-inner">
+        <h1 class="bind-heading">开启启动锁，保护控制台</h1>
+        <p class="subtle">开启后，每次打开 App 都需使用系统指纹、人脸或锁屏密码验证才能进入。</p>
+        <p class="subtle">提示：未开启时，任何能打开本 App 的人都能直接进入您的控制台。</p>
+        <div class="startup-guide-actions">
+          <button id="btn-startup-lock-enable" type="button" class="btn-sm primary">开启启动锁（需验证一次）</button>
+          <button id="btn-startup-lock-skip" type="button" class="btn-sm">暂不开启，直接进入主界面</button>
+        </div>
+        <p id="startup-guide-status" class="status-line" role="status"></p>
+      </div>
+    </section>
+
+    <section id="view-locked" class="bind-shell" aria-label="系统验证解锁" hidden>
+      <button id="btn-unlock-biometric" type="button" class="btn-sm primary">使用系统验证解锁</button>
       <p id="unlock-status" class="status-line" role="status"></p>
     </section>
 
@@ -83,16 +98,19 @@
       <button id="btn-prefs-close" class="btn-sm" type="button" aria-label="关闭设备与偏好">关闭</button>
     </div>
     <div class="box-inner">
-      <label class="toggle-row">
-        <input id="chk-biometric" type="checkbox" checked>
-        <span>启用鸿蒙面容 / 指纹解锁门禁（硬件安全存储隔离每台控制台令牌）</span>
+      <label class="toggle-row" for="chk-startup-lock">
+        <span>启动锁（每次冷启动需面容、指纹或锁屏密码验证）</span>
+        <input id="chk-startup-lock" type="checkbox">
       </label>
+      <p id="startup-lock-pref-status" class="status-line" role="status"></p>
       <label class="toggle-row" for="sel-font-scale">
         <span>字号缩放</span>
         <select id="sel-font-scale">
-          <option value="0.95">紧凑 (95%)</option>
-          <option value="1" selected>标准 (100%)</option>
-          <option value="1.1">舒适 (110%)</option>
+          <option value="0.95">95%</option>
+          <option value="1" selected>100%</option>
+          <option value="1.15">115%</option>
+          <option value="1.25">125%</option>
+          <option value="1.35">135%</option>
         </select>
       </label>
     </div>

@@ -39,10 +39,21 @@
 
   <main id="shell-stage" class="shell-stage">
     <section id="view-locked" class="bind-shell" aria-label="解锁 NoMoTo" hidden>
-      <h1 class="bind-heading">解锁 NoMoTo</h1>
-      <p class="subtle">使用 Touch ID 或这台 Mac 的登录密码。</p>
       <button id="unlock-app" type="button" class="btn-sm primary">使用系统验证解锁</button>
       <p id="unlock-status" class="status-line" role="status"></p>
+    </section>
+    <!-- 状态：启动锁首屏引导（初次安装或版本更新后首次打开且未开启时显示） -->
+    <section id="view-startup-guide" class="bind-shell" aria-label="启动锁设置引导" hidden>
+      <div class="box-inner">
+        <h1 class="bind-heading">开启启动锁，保护控制台</h1>
+        <p class="subtle">开启后，每次打开 App 都需使用 Touch ID 或这台 Mac 的登录密码验证才能进入控制台。</p>
+        <p class="subtle">提示：未开启时，任何能打开本应用的人都能直接进入您的控制台。</p>
+        <div class="bind-actions" style="flex-direction:column;align-items:stretch">
+          <button id="startup-guide-enable" type="button" class="btn-sm primary">开启启动锁（需验证一次）</button>
+          <button id="startup-guide-skip" type="button" class="btn-sm">暂不开启，直接进入主界面</button>
+        </div>
+        <p id="startup-guide-status" class="status-line" role="status"></p>
+      </div>
     </section>
     <!-- 状态 A：首次启动 / 未绑定门禁（对标手机 App 绑定页，严格区分网页端发码页） -->
     <section id="view-bind-first" class="bind-shell" aria-label="首次绑定控制台">
@@ -174,6 +185,25 @@
           </div>
           <div id="multi-bind-status" class="status-line" role="status"></div>
         </div>
+      </div>
+
+      <div class="box-inner" id="local-security-prefs" aria-label="本机安全与偏好">
+        <h2>本机安全与偏好</h2>
+        <label class="toggle-login">
+          <input id="chk-startup-lock" type="checkbox">
+          <span>启动锁（每次冷启动需 Touch ID 或登录密码验证）</span>
+        </label>
+        <div class="field">
+          <label for="sel-font-scale">字号缩放</label>
+          <select id="sel-font-scale">
+            <option value="0.95">95%</option>
+            <option value="1" selected>100%</option>
+            <option value="1.15">115%</option>
+            <option value="1.25">125%</option>
+            <option value="1.35">135%</option>
+          </select>
+        </div>
+        <p id="startup-lock-status" class="status-line" role="status"></p>
       </div>
 
       <div id="desktop-update-panel" class="box-inner" aria-label="桌面客户端软件更新">

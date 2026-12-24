@@ -1006,8 +1006,31 @@ export function createConsoleRegistry({ storage }) {
  * - 多控制台 App 模式：未解锁时有已存控制台显示解锁卡（解锁一次管全部），否则引导添加；解锁后默认先到
  *   控制台列表，点选（或刚绑定/刚切换）且该控制台凭证在位才进主界面；凭证读写失败 fail-closed 回添加页。
  */
-export function bootScreen({ hub = false, phase = 'locked', bound = false, consoles = 0, entered = false, adding = false, storageFailed = false } = {}) {
+export function normalizeAndroidStartupLock(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    ready: true,
+    enabled: Boolean(src.enabled),
+    promptedVersion: String(src.promptedVersion || ''),
+    version: String(src.version || '') || 'app',
+    hasCredential: Boolean(src.hasCredential),
+  };
+}
+
+export function decideStartupLockEnable({ hasCredential = false, verified = false } = {}) {
+  if (!hasCredential) return { ok: false, message: '请先为设备设置锁屏密码' };
+  if (!verified) return { ok: false, message: '未完成验证，启动锁未开启' };
+  return { ok: true, message: '' };
+}
+
+export function bootScreen({ hub = false, phase = 'locked', bound = false, consoles = 0, entered = false, adding = false, storageFailed = false, startup = null } = {}) {
   if (storageFailed) return 'bind';
+  if (startup) {
+    if (!startup.ready) return 'startup-loading';
+    if (startup.enabled && phase !== 'unlocked') return 'unlock';
+    if (!startup.enabled && startup.promptNeeded && phase !== 'unlocked') return 'startup-guide';
+    if (!startup.enabled) phase = 'unlocked';
+  }
   if (!hub) {
     if (phase === 'unlocked') return 'main';
     return bound ? 'unlock' : 'bind';

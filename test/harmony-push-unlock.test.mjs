@@ -78,9 +78,21 @@ function flushMicrotasks() {
 
 const bindCode = (peer, tokenChar) => `autoloop://bind?route=https%3A%2F%2Fvpn.example&peer=${peer}&token=${tokenChar.repeat(64)}`;
 
+function lockedStartupPrefs() {
+  const kv = new Map([['startupLockEnabled', true], ['startupLockPromptedVersion', '2.4.3']]);
+  return {
+    open: async () => ({
+      get: async (k, d) => (kv.has(k) ? kv.get(k) : d),
+      put: async (k, v) => { kv.set(k, v); },
+      flush: async () => {},
+    }),
+  };
+}
+
 async function seedBoundConsoles(abilityMod, assets) {
   const seedRt = abilityMod.createHarmonyStageRuntime({
     assetApi: assets,
+    preferencesApi: lockedStartupPrefs(),
     biometricVerify: async () => ({ ok: true, method: 'FACE' }),
     pushApi: { getToken: async () => 'seed-token' },
     fetchImpl: async url => new Response(JSON.stringify({ ok: true, deviceToken: 'd'.repeat(64), vpnTicket: 'ticket' })),
@@ -100,6 +112,7 @@ test('解锁成功为已绑定控制台补注册 PushKit 令牌，带节流且�
   let tokenCalls = 0;
   const rt = abilityMod.createHarmonyStageRuntime({
     assetApi: assets,
+    preferencesApi: lockedStartupPrefs(),
     biometricVerify: async () => ({ ok: true, method: 'FACE' }),
     pushApi: { getToken: async () => { tokenCalls += 1; return `pura-push-token-${tokenCalls}`; } },
     pushTokenThrottleMs: 60_000,
@@ -135,6 +148,7 @@ test('解锁成功为已绑定控制台补注册 PushKit 令牌，带节流且�
   // 节流窗口外切标签重新补注册（模拟令牌轮换或控制台重启后补齐）
   const rtZero = abilityMod.createHarmonyStageRuntime({
     assetApi: assets,
+    preferencesApi: lockedStartupPrefs(),
     biometricVerify: async () => ({ ok: true, method: 'FACE' }),
     pushApi: { getToken: async () => { tokenCalls += 1; return `pura-push-token-${tokenCalls}`; } },
     pushTokenThrottleMs: 0,
@@ -153,6 +167,7 @@ test('解锁成功为已绑定控制台补注册 PushKit 令牌，带节流且�
   // PushKit 获取令牌失败：解锁与切标签均不抛错、不上报
   const failing = abilityMod.createHarmonyStageRuntime({
     assetApi: assets,
+    preferencesApi: lockedStartupPrefs(),
     biometricVerify: async () => ({ ok: true, method: 'FACE' }),
     pushApi: { getToken: async () => { throw new Error('PushKit unavailable'); } },
     pushTokenThrottleMs: 0,

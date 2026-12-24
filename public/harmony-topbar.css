@@ -3,8 +3,6 @@ html[data-shell="harmony"] .voice-mic,html[data-shell="harmony"] .voice-status,h
 #harmony-console-select,[data-harmony-topbar-action],#harmony-overview-spending{display:none}
 html[data-shell="harmony"] .topbar{--harmony-topbar-font:13px;position:sticky;top:0;z-index:30;height:57px;padding-inline:8px;display:grid;grid-template-columns:max-content max-content;grid-template-rows:26px 18px;align-content:center;align-items:center;justify-content:space-between;gap:0 8px;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;white-space:nowrap;font-size:var(--harmony-topbar-font)}
 html[data-shell="harmony"] .topbar::-webkit-scrollbar{display:none}
-html[data-shell="harmony"] .topbar[data-font-scale="large"]{--harmony-topbar-font:14.3px}
-html[data-shell="harmony"] .topbar[data-font-scale="compact"]{--harmony-topbar-font:12.35px}
 html[data-shell="harmony"] .topbar .brand{grid-column:1;grid-row:1;gap:6px;font-size:1.1em;position:sticky;left:0;background:#fff;z-index:2}
 html[data-shell="harmony"] .topbar .brand-mark{width:22px;height:22px}
 html[data-shell="harmony"] .topbar .brand-text{display:inline}

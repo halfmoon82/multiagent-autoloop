@@ -9,7 +9,7 @@ import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileS
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createBindingStore, partitionForConsole } from './binding-store.mjs';
+import { createBindingStore, FONT_SCALE_OPTIONS, partitionForConsole } from './binding-store.mjs';
 import { createUnreadStore } from './unread-store.mjs';
 import { createDeviceView, DEVICE_VIEW } from './device-view.mjs';
 import { createVpnClientBridge } from './vpn-client.mjs';
@@ -401,6 +401,8 @@ export function createTabManager({
   getNotificationPermission = null,
   onRouteNotice = null,
   canAccess = () => true,
+  getFontScale = () => 1,
+  startupGuideNeeded = () => false,
   routeTimeoutMs = 15000,
   offlineGraceMs = OFFLINE_GRACE_MS,
   now = () => Date.now(),
@@ -540,6 +542,7 @@ export function createTabManager({
         preload: preloadPath,
       },
     });
+    view.webContents?.setZoomFactor?.(Number(getFontScale()) || 1);
 
     view.webContents?.setWindowOpenHandler?.(({ url }) => {
       try {
@@ -916,8 +919,9 @@ export function createTabManager({
   }
 
   function getUiMode() {
-    if (!bindingStore.hasAnyBinding()) return 'bind-first';
     if (!canAccess()) return 'locked';
+    if (startupGuideNeeded()) return 'startup-guide';
+    if (!bindingStore.hasAnyBinding()) return 'bind-first';
     if (manageVisible || !activeConsoleId) return 'manage';
     return 'tabs';
   }
@@ -957,6 +961,10 @@ export function createTabManager({
     broadcastNotificationPermission,
     syncVisibilityAndBounds,
     getUiMode,
+    setZoomFactor(factor) {
+      const zoom = Number(factor) || 1;
+      for (const tab of tabs.values()) tab.view?.webContents?.setZoomFactor?.(zoom);
+    },
     listTabs,
     getTab: id => tabs.get(id) || null,
     getActiveConsoleId: () => activeConsoleId,
@@ -2072,6 +2080,8 @@ export function createDesktopApp({
 } = {}) {
   let quitting = false;
   let unlocked = false;
+  let guideHandledInSession = false;
+  const canUseApp = () => (!bindingStore.getSettings().startupLockEnabled || unlocked) && !quitting;
   let unlockPending = null;
   let pendingPermissionRecheck = false;
   let mainWindow = null;
@@ -2137,7 +2147,10 @@ export function createDesktopApp({
     vpnClient: activeVpnClient,
     getMainWindow: () => mainWindow,
     preloadPath,
-    canAccess: () => unlocked && !quitting,
+    canAccess: canUseApp,
+    startupGuideNeeded: () => !guideHandledInSession && !bindingStore.getSettings().startupLockEnabled
+      && String(bindingStore.getSettings().startupLockPromptedVersion || '') !== String(readDesktopVersion() || ''),
+    getFontScale: () => bindingStore.getSettings().fontScale || 1,
     onChange: pushStateToRenderer,
     onRouteNotice: handleNotificationRouteNotice,
     onRevoked: async consoleId => {
@@ -2161,7 +2174,7 @@ export function createDesktopApp({
     getNotificationPermission: () => notifier?.getNotificationPermission?.() || 'unknown',
   });
   downloadManager = createDownloadManager({
-    canResume: consoleId => unlocked && !quitting && Boolean(consoleId && bindingStore.isBound(consoleId)),
+    canResume: consoleId => canUseApp() && Boolean(consoleId && bindingStore.isBound(consoleId)),
     getDownloadsDir: () => (typeof electron.app?.getPath === 'function' ? electron.app.getPath('downloads') : null),
     storePath: resolvedLogDir ? path.join(resolvedLogDir, 'downloads.json') : null,
     shell: electron.shell,
@@ -2178,7 +2191,7 @@ export function createDesktopApp({
       });
     },
     onRetry: async record => {
-      if (!unlocked || quitting) return { ok: false, error: '请先解锁 NoMoTo 后重试下载' };
+      if (!canUseApp()) return { ok: false, error: '请先解锁 NoMoTo 后重试下载' };
       if (!record?.consoleId || !bindingStore.isBound(record.consoleId)) {
         return { ok: false, error: '来源控制台已解绑或授权失效，无法重试' };
       }
@@ -2313,7 +2326,7 @@ export function createDesktopApp({
           click: () => { void notifier.openUnread(item); },
         })),
         { label: '全部标为已读', enabled: snapshot.uiMode !== 'locked', click: () => {
-          if (unlocked) notifier.clearAllUnread();
+          if (canUseApp()) notifier.clearAllUnread();
         } },
       ] : [{ label: '当前无未读通知', enabled: false }]),
       { type: 'separator' },
@@ -2323,7 +2336,7 @@ export function createDesktopApp({
       { type: 'separator' },
       ...consoleItems,
       { type: 'separator' },
-      { label: '管理与绑定控制台', click: () => { revealWindow(); if (unlocked && bindingStore.hasAnyBinding()) tabManager.showManageView(); } },
+      { label: '管理与绑定控制台', click: () => { revealWindow(); if (canUseApp() && bindingStore.hasAnyBinding()) tabManager.showManageView(); } },
       { label: '检查桌面端更新…', click: () => { openDesktopUpdateFromMenu(); } },
       {
         label: '开机自动启动',
@@ -2343,7 +2356,7 @@ export function createDesktopApp({
       void runDesktopUpdateCheck();
       return;
     }
-    if (!unlocked) {
+    if (!canUseApp()) {
       void unlock().then(ok => {
         if (ok) {
           tabManager.showManageView();
@@ -2444,7 +2457,7 @@ export function createDesktopApp({
             label: '管理与绑定控制台',
             click: () => {
               revealWindow();
-              if (unlocked && bindingStore.hasAnyBinding()) tabManager.showManageView();
+              if (canUseApp() && bindingStore.hasAnyBinding()) tabManager.showManageView();
             },
           },
           {
@@ -2502,6 +2515,42 @@ export function createDesktopApp({
     return { ok: true, url: MACOS_NOTIFICATION_SETTINGS_URL };
   }
 
+  function applyDesktopZoom() {
+    const factor = Number(bindingStore.getSettings().fontScale) || 1;
+    mainWindow?.webContents?.setZoomFactor?.(factor);
+    tabManager.setZoomFactor?.(factor);
+  }
+
+  async function updateLocalPreferences(patch = {}) {
+    const settings = bindingStore.getSettings();
+    const appVersion = readDesktopVersion() || '';
+    if (patch.startupLockEnabled === true && !settings.startupLockEnabled) {
+      let ok = false;
+      try { ok = Boolean(await authenticate()); } catch { ok = false; }
+      if (!ok) {
+        return { ok: false, code: 'AUTH_FAILED', error: '未完成验证，启动锁未开启', settings: bindingStore.getSettings(), state: getStateSnapshot() };
+      }
+      unlocked = true;
+      guideHandledInSession = true;
+      bindingStore.setSettings({ startupLockEnabled: true, startupLockPromptedVersion: appVersion });
+    } else if (patch.startupLockEnabled === false) {
+      guideHandledInSession = true;
+      bindingStore.setSettings({ startupLockEnabled: false, startupLockPromptedVersion: appVersion });
+    } else if (patch.startupLockSkip === true) {
+      bindingStore.setSettings({ startupLockPromptedVersion: appVersion });
+    }
+    if (patch.fontScale !== undefined) {
+      if (!FONT_SCALE_OPTIONS.includes(Number(patch.fontScale))) {
+        return { ok: false, code: 'INVALID_FONT_SCALE', error: '不支持的字号档位', settings: bindingStore.getSettings(), state: getStateSnapshot() };
+      }
+      bindingStore.setSettings({ fontScale: Number(patch.fontScale) });
+    }
+    applyDesktopZoom();
+    initializeUsableSession();
+    pushStateToRenderer();
+    return { ok: true, settings: bindingStore.getSettings(), state: getStateSnapshot() };
+  }
+
   function setLaunchAtLogin(enabled) {
     const next = Boolean(enabled);
     bindingStore.setSettings({ launchAtLogin: next });
@@ -2526,14 +2575,23 @@ export function createDesktopApp({
     electron.app?.quit?.();
   }
 
+  // 进入可用会话（无需锁屏或已解锁）后的统一初始化：幂等恢复首个已绑定标签并启动通知轮询。
+  let sessionInitialized = false;
+  function initializeUsableSession() {
+    if (!canUseApp() || quitting || tabManager.getUiMode() === 'startup-guide' || sessionInitialized) return;
+    sessionInitialized = true;
+    const first = bindingStore.listConsoles().find(item => bindingStore.isBound(item.id));
+    if (first && !tabManager.getActiveConsoleId()) tabManager.openTab(first.id);
+    notifier.start();
+  }
+
   function unlock() {
-    if (unlocked) return Promise.resolve(true);
+    if (unlocked) { guideHandledInSession = true; initializeUsableSession(); return Promise.resolve(true); }
     unlockPending ??= Promise.resolve().then(authenticate).then(ok => {
       if (!ok || quitting) return false;
       unlocked = true;
-      const first = bindingStore.listConsoles().find(item => bindingStore.isBound(item.id));
-      if (first) tabManager.openTab(first.id);
-      notifier.start();
+      guideHandledInSession = true;
+      initializeUsableSession();
       pushStateToRenderer();
       return true;
     }).catch(() => false).finally(() => { unlockPending = null; });
@@ -2551,7 +2609,7 @@ export function createDesktopApp({
     const handleShell = (channel, handler) => {
       ipc.handle(channel, (ev, ...args) => {
         assertShellSender(ev);
-        if (!unlocked && bindingStore.hasAnyBinding()
+        if (!canUseApp()
             && !['desktop:get-state', 'desktop:unlock', 'desktop:quit'].includes(channel)) {
           throw new Error('请先解锁 NoMoTo');
         }
@@ -2562,7 +2620,8 @@ export function createDesktopApp({
     handleShell('desktop:unlock', async () => ({ ok: await unlock() }));
     handleShell('desktop:bind-console', async (_ev, payload) => {
       const res = await bindingStore.bindConsole(payload);
-      if (unlocked) {
+      guideHandledInSession = true;
+      if (canUseApp()) {
         if (downloadManager.isPanelOpen()) downloadManager.setPanelOpen(false);
         tabManager.openTab(res.console.id);
         void notifier.pollConsole(res.console.id);
@@ -2572,7 +2631,8 @@ export function createDesktopApp({
     });
     handleShell('desktop:bind-local-console', async (_ev, payload) => {
       const res = await bindingStore.bindLocalConsole(payload);
-      if (unlocked) {
+      guideHandledInSession = true;
+      if (canUseApp()) {
         if (downloadManager.isPanelOpen()) downloadManager.setPanelOpen(false);
         tabManager.openTab(res.console.id);
         void notifier.pollConsole(res.console.id);
@@ -2588,7 +2648,8 @@ export function createDesktopApp({
         throw new Error('当前绑定存储不支持同 Wi-Fi 6 位码配对');
       }
       const res = await bindingStore.pairWifiConsole(payload || {});
-      if (unlocked) {
+      guideHandledInSession = true;
+      if (canUseApp()) {
         if (downloadManager.isPanelOpen()) downloadManager.setPanelOpen(false);
         tabManager.openTab(res.console.id);
         void notifier.pollConsole(res.console.id);
@@ -2696,6 +2757,7 @@ export function createDesktopApp({
       return { ok: true };
     });
     handleShell('desktop:set-launch-at-login', (_ev, enabled) => setLaunchAtLogin(enabled));
+    handleShell('desktop:set-local-prefs', (_ev, patch = {}) => updateLocalPreferences(patch));
     handleShell('desktop:quit', () => { quit(); return { ok: true }; });
   }
 
@@ -2760,8 +2822,11 @@ export function createDesktopApp({
     registerIpcHandlers();
     setupApplicationMenu();
     mainWindow.loadFile?.(shellHtmlPath);
+    applyDesktopZoom();
+    mainWindow.webContents?.on?.('did-finish-load', () => applyDesktopZoom());
 
     await notifier.refreshNotificationPermission();
+    initializeUsableSession();
     pushStateToRenderer();
     return { mainWindow, tray };
   }
@@ -2775,6 +2840,7 @@ export function createDesktopApp({
     sendTestNotification: () => notifier.sendTestNotification(),
     getDeliveryLog: limit => notifier.getDeliveryLog(limit),
     setLaunchAtLogin,
+    updateLocalPreferences,
     checkDesktopUpdate: runDesktopUpdateCheck,
     downloadDesktopUpdate: runDesktopUpdateDownload,
     getStateSnapshot,
