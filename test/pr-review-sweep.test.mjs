@@ -96,23 +96,23 @@ test('Hub 回落空路由持续失败并留痕，后续有路由才确认送达'
       return { routed: events.length === 1 ? [] : ['调度'] };
     },
   });
-  rig.runs.push(rig.merged(103));
+  rig.runs.push({ id: 103, rule: 'PR独立审阅', state: 'done', summary: 'BLOCKED: CI 故障', events: [{ subject: 'pr-42' }] });
   await rig.sweep();
-  assert.equal(rig.item().pendingWake['o/r#42:merged'].deliveredAt, undefined);
+  assert.equal(rig.item().pendingWake['o/r#42:blocked:103'].deliveredAt, undefined);
   assert.equal(rig.audit()[0].ok, false);
   assert.equal(rig.audit()[0].channel, 'hub');
   await rig.sweep();
-  assert.ok(rig.item().pendingWake['o/r#42:merged'].deliveredAt);
-  assert.deepEqual(events.map(e => e.id), Array(2).fill('console:pr-review-wake:o/r:42:merged'));
+  assert.ok(rig.item().pendingWake['o/r#42:blocked:103'].deliveredAt);
+  assert.deepEqual(events.map(e => e.id), Array(2).fill('console:pr-review-wake:o/r:42:blocked:103'));
   assert.equal(rig.audit().at(-1).fallbackSource, 'run-level-scheduling-event');
 });
 
 test('Hub 确认空路由才换投递 ID，响应丢失沿用同一 ID', async t => {
   const ids = [];
   const woken = [];
-  const key = 'console:pr-review-wake:o/r:42:merged';
+  const key = 'console:pr-review-wake:o/r:42:blocked:105';
   const rig = makeWakeRig(t, {
-    listSessions: async () => ids.length < 2 ? [] : [{ id: 'sess-author', status: 'idle' }],
+    listSessions: async () => [],
     wake: async id => { woken.push(id); },
     postEvent: async event => {
       assert.equal(JSON.parse(event.detail).idempotencyKey, key);
@@ -122,7 +122,7 @@ test('Hub 确认空路由才换投递 ID，响应丢失沿用同一 ID', async t
       return { event: 11, duplicate: true, routed: ['调度'] };
     },
   });
-  rig.runs.push(rig.merged(105));
+  rig.runs.push({ id: 105, rule: 'PR独立审阅', state: 'done', summary: 'BLOCKED: CI 故障', events: [{ subject: 'pr-42' }] });
   for (let i = 0; i < 4; i += 1) await rig.sweep();
   assert.deepEqual(ids, [key, `${key}:retry-1`, `${key}:retry-1`]);
   assert.deepEqual(woken, []);
@@ -266,7 +266,7 @@ test('CLI 用事件来源身份确认响应丢失前已路由的 Hub 回落', as
   const readAuth = [];
   const hub = http.createServer(async (req, res) => {
     let payload = [];
-    if (req.url === '/v1/state') payload = { runs: [merged(108)], cards: [] };
+    if (req.url === '/v1/state') payload = { runs: [{ id: 108, rule: 'PR独立审阅', state: 'done', summary: 'BLOCKED: CI 故障', events: [{ subject: 'pr-42' }] }], cards: [] };
     if (req.url === '/v1/events/10') {
       readAuth.push(req.headers.authorization);
       if (req.headers.authorization !== 'Bearer source-fixture') res.statusCode = 401;
@@ -295,8 +295,8 @@ test('CLI 用事件来源身份确认响应丢失前已路由的 Hub 回落', as
   await sweep();
   await sweep();
   assert.deepEqual(readAuth, ['Bearer source-fixture']);
-  assert.deepEqual(ids, Array(2).fill('console:pr-review-wake:o/r:42:merged'));
-  assert.ok(item().pendingWake['o/r#42:merged'].deliveredAt);
+  assert.deepEqual(ids, Array(2).fill('console:pr-review-wake:o/r:42:blocked:108'));
+  assert.ok(item().pendingWake['o/r#42:blocked:108'].deliveredAt);
 });
 
 function makePrClaimRig({ head = 'sha1', initialHolder = null, clock = { t: T0 }, ttlMs } = {}) {
@@ -686,67 +686,51 @@ test('needs-owner 与 blocked 结论均唤醒作者会话；唤醒失败留痕�
   rmSync(rig.root, { recursive: true, force: true });
 });
 
-test('作者会话不存在时回落项目活跃调度会话，优先 PR 所属 DAG 的 authorizationBasis.sessionId（#1058）', async () => {
-  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1058-fallback-'));
-  const clock = { t: Date.parse('2026-12-15T06:30:00Z') };
-  const dagAuthSid = '11111111-1111-4111-8111-111111111111';
-  const otherSchedSid = '22222222-2222-4222-8222-222222222222';
-  const goneSid = '99999999-9999-4999-8999-999999999999';
+test('作者会话不存在时不再回落调度会话聊天：例行结论只落审计，停手结论走独立 Hub 任务（修正版方案 1 更新 #1058 口径）', async t => {
+  const runScenario = async (summary, liveSessions) => {
+    const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-narrow-fallback-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const clock = { t: Date.parse('2026-12-15T06:30:00Z') };
+    const dagAuthSid = '11111111-1111-4111-8111-111111111111';
+    const otherSchedSid = '22222222-2222-4222-8222-222222222222';
+    const goneSid = '33333333-3333-4333-8333-333333333333';
+    mkdirSync(path.join(root, 'dag-runs'), { recursive: true });
+    writeFileSync(path.join(root, 'dag-runs', 'dagrun-abc.json'), JSON.stringify({
+      runId: 'dagrun-abc', project: '/p', updatedAt: '2026-12-15T06:20:00Z',
+      publish: { authorizationBasis: { sessionId: dagAuthSid } },
+      prs: [{ prUrl: 'https://github.com/o/r/pull/42', prNumber: 42, repo: 'o/r', branch: 'feat/fallback', state: 'open' }],
+    }));
+    recordRegisteredPr(root, { repo: 'o/r', pr: 42, branch: 'feat/fallback', session: goneSid, project: '/p', round: 1, at: clock.t - 60_000 });
+    const woken = [];
+    const posted = [];
+    const sweeper = createPrReviewSweeper({
+      root, now: () => clock.t, log: () => {}, readAudit: async () => [],
+      lookupPr: async () => ({ number: 42, headSha: 'sha2', repo: 'o/r' }),
+      readRules: async () => RULES, repoOf: async () => 'o/r',
+      postEvent: async ev => { posted.push(ev); return { event: posted.length, routed: ['调度'] }; },
+      readRuns: async () => [{ id: summary.startsWith('MERGED') ? 3001 : 3002, rule: 'PR独立审阅', state: 'done', summary, events: [{ subject: 'pr-42' }] }],
+      listSessions: async () => liveSessions,
+      wake: async (id, text) => { woken.push({ id, text }); },
+    });
+    await sweeper.sweep();
+    return { woken, hubWakes: posted.filter(e => e.type === 'scheduling.message'), dagAuthSid, otherSchedSid };
+  };
+  const otherSched = '22222222-2222-4222-8222-222222222222';
+  const dagAuth = '11111111-1111-4111-8111-111111111111';
+  // merged 即便项目里有活跃调度会话，也不再往它们发聊天或投 Hub 任务
+  const a = await runScenario('MERGED: #42', [
+    { id: otherSched, kind: 'scheduling', project: '/p', status: 'idle', updatedAt: '2026-12-15T06:29:00Z' },
+    { id: dagAuth, kind: 'scheduling', project: '/p', status: 'idle', updatedAt: '2026-12-15T06:10:00Z' },
+  ]);
+  assert.equal(a.woken.length, 0, '不再回落 DAG 授权会话或项目活跃调度会话聊天');
+  assert.equal(a.hubWakes.length, 0, 'merged 无普通作者会话时不派 Hub 调度任务');
 
-  mkdirSync(path.join(root, 'dag-runs'), { recursive: true });
-  writeFileSync(path.join(root, 'dag-runs', 'dagrun-abc.json'), JSON.stringify({
-    runId: 'dagrun-abc',
-    project: '/p',
-    updatedAt: '2026-12-15T06:20:00Z',
-    publish: { authorizationBasis: { sessionId: dagAuthSid } },
-    prs: [{ prUrl: 'https://github.com/o/r/pull/42', prNumber: 42, repo: 'o/r', branch: 'feat/fallback', state: 'open' }],
-  }));
-
-  recordRegisteredPr(root, { repo: 'o/r', pr: 42, branch: 'feat/fallback', session: goneSid, project: '/p', round: 1, at: clock.t - 60_000 });
-
-  const woken = [];
-  let liveSessions = [
-    { id: otherSchedSid, kind: 'scheduling', project: '/p', status: 'idle', updatedAt: '2026-12-15T06:29:00Z' },
-    { id: dagAuthSid, kind: 'scheduling', project: '/p', status: 'idle', updatedAt: '2026-12-15T06:10:00Z' },
-  ];
-  const runs = [{ id: 3001, rule: 'PR独立审阅', state: 'done', summary: 'MERGED: #42', events: [{ subject: 'pr-42' }] }];
-
-  const sweeper = createPrReviewSweeper({
-    root,
-    now: () => clock.t,
-    log: () => {},
-    readAudit: async () => [],
-    lookupPr: async () => null,
-    readRules: async () => RULES,
-    repoOf: async () => 'o/r',
-    postEvent: async () => {},
-    readRuns: async () => runs,
-    listSessions: async () => liveSessions,
-    wake: async (id, text) => {
-      if (id === goneSid) {
-        const err = new Error('调度会话不存在');
-        err.status = 404;
-        throw err;
-      }
-      woken.push({ id, text });
-    },
-  });
-
-  // 场景 A：DAG authorizationBasis.sessionId 存活 → 优先唤醒它（即使另一个调度会话更新时间更新）
-  await sweeper.sweep();
-  assert.equal(woken.length, 1);
-  assert.equal(woken[0].id, dagAuthSid, '应优先回落 PR 所属 DAG 的 authorizationBasis.sessionId');
-
-  // 场景 B：DAG 授权会话已关闭 → 回落项目另一个活跃调度会话
-  liveSessions = [
-    { id: dagAuthSid, kind: 'scheduling', project: '/p', status: 'closed', updatedAt: '2026-12-15T06:10:00Z' },
-    { id: otherSchedSid, kind: 'scheduling', project: '/p', status: 'idle', updatedAt: '2026-12-15T06:29:00Z' },
-  ];
-  runs.push({ id: 3002, rule: 'PR独立审阅', state: 'done', summary: 'BLOCKED: CI 故障', events: [{ subject: 'pr-42' }] });
-  await sweeper.sweep();
-  assert.equal(woken.length, 2);
-  assert.equal(woken[1].id, otherSchedSid, 'DAG 授权会话关闭后应回落同项目活跃调度会话');
-  rmSync(root, { recursive: true, force: true });
+  // 停手结论不发给任何会话聊天，只投一次独立 Hub 任务
+  const b = await runScenario('BLOCKED: CI 故障', [
+    { id: otherSched, kind: 'scheduling', project: '/p', status: 'idle', updatedAt: '2026-12-15T06:29:00Z' },
+  ]);
+  assert.equal(b.woken.length, 0, '停手接力不走会话聊天');
+  assert.equal(b.hubWakes.length, 1, '停手接力投独立 Hub 任务');
 });
 
 test('调度轮登记的 PR 作者取控制台调度会话 id，审计扫描不再生成无 repo 重复条目（#1058）', async () => {
@@ -1098,33 +1082,35 @@ test('查 head 失败时 reviewHead 保持待补且不派审，下一轮取到�
   rmSync(root, { recursive: true, force: true });
 });
 
-test('作者会话不存在且项目无活跃调度会话时，走原 run 级 scheduling.message 唤醒并保留原因（#1055）', async () => {
-  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1055-run-wake-'));
-  const clock = { t: T0 };
-  const posted = [];
-  recordRegisteredPr(root, { repo: 'o/r', pr: 42, branch: 'feat/no-sched', session: 'gone-session-id', project: '/p', round: 1, at: clock.t - 60_000 });
-  const sweeper = createPrReviewSweeper({
-    root,
-    now: () => clock.t,
-    log: () => {},
-    readAudit: async () => [],
-    lookupPr: async () => null,
-    readRules: async () => RULES,
-    repoOf: async () => 'o/r',
-    postEvent: async ev => { posted.push(ev); },
-    readRuns: async () => [{ id: 501, rule: 'PR独立审阅', state: 'done', summary: 'MERGED: #42', events: [{ subject: 'pr-42' }] }],
-    listSessions: async () => [], // 无任何活跃调度会话
-    wake: async () => { const err = new Error('调度会话不存在'); err.status = 404; throw err; },
-  });
-  const res = await sweeper.sweep();
-  assert.deepEqual(res.reported, [42]);
-  const wakeEv = posted.find(e => e.type === 'scheduling.message');
-  assert.ok(wakeEv, '无活跃调度会话时必须回落为 run 级 scheduling.message 唤醒');
-  const detail = JSON.parse(wakeEv.detail);
+test('作者会话不存在且项目无活跃调度会话时：merged 不投 run 级调度唤醒，停手结论走独立任务并保留原因（修正版方案 1 更新 #1055 口径）', async t => {
+  const runOne = async summary => {
+    const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1055-run-wake-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const posted = [];
+    recordRegisteredPr(root, { repo: 'o/r', pr: 42, branch: 'feat/no-sched', session: 'gone-session-id', project: '/p', round: 1, at: T0 - 60_000 });
+    const sweeper = createPrReviewSweeper({
+      root, now: () => T0, log: () => {}, readAudit: async () => [], lookupPr: async () => null,
+      readRules: async () => RULES, repoOf: async () => 'o/r',
+      postEvent: async ev => { posted.push(ev); return { event: posted.length, routed: ['调度'] }; },
+      readRuns: async () => [{ id: 501, rule: 'PR独立审阅', state: 'done', summary, events: [{ subject: 'pr-42' }] }],
+      listSessions: async () => [],
+      wake: async () => { const err = new Error('调度会话不存在'); err.status = 404; throw err; },
+    });
+    const res = await sweeper.sweep();
+    return { res, posted, wakeEv: posted.find(e => e.type === 'scheduling.message') };
+  };
+  const m = await runOne('MERGED: #42');
+  assert.deepEqual(m.res.reported, [42], '例行结论记为已处理，不反复重试');
+  assert.equal(m.wakeEv, undefined, 'merged 作者会话已关时不再投 run 级调度任务');
+
+  const b = await runOne('BLOCKED: CI 故障');
+  assert.deepEqual(b.res.reported, [42]);
+  assert.ok(b.wakeEv, '停手结论在无普通作者会话时投 run 级独立调度任务');
+  const detail = JSON.parse(b.wakeEv.detail);
+  assert.equal(b.wakeEv.subject, 'pr-review-wake-42');
   assert.equal(detail.project, '/p');
-  assert.match(detail.fallbackReason || '', /不存在|无活跃调度会话/);
-  assert.match(detail.text || '', /MERGED: #42/);
-  rmSync(root, { recursive: true, force: true });
+  assert.match(detail.fallbackReason || '', /不存在|关闭/);
+  assert.match(detail.text || '', /BLOCKED/);
 });
 
 test('审阅僵死判定（#823）：接单超 20 分钟但仍有输出增长不被取消；无心跳超阈值或进程不存在才取消，重试上限与升级文案不回归', async () => {
