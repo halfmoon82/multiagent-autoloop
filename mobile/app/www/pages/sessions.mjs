@@ -48,7 +48,7 @@ export async function putSessionMission(client, sessionId, patch, { fetchImpl } 
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(payload?.error || `主线保存失败（${response.status}）`);
-  return payload.mission || null;
+  return payload;
 }
 
 // 经移动端只读中继按 id 读取完整会话 mission（摘要投影不带 mission 字段），不另起定时器。
@@ -65,7 +65,8 @@ export async function readSessionMission(client, sessionId, { fetchImpl } = {}) 
   if (!response.ok) return null;
   const payload = await response.json().catch(() => null);
   const list = Array.isArray(payload) ? payload : (Array.isArray(payload?.sessions) ? payload.sessions : []);
-  return list.find(item => item?.id === sessionId)?.mission || null;
+  const found = list.find(item => item?.id === sessionId);
+  return found ? { mission: found.mission || null, missionSummary: found.missionSummary || null } : null;
 }
 
 export const QUEUE_EMPTY_HINT = '队列里没有消息，无需引导';
@@ -1043,10 +1044,12 @@ export function mount(ctx) {
 
   // ---- 主线目标抽屉（与网页 session.mission 同源，复用详情轮询节奏同步，无新增定时器） ----
   const missionById = new Map();
-  const mobileMissionUi = { sessionId: '', open: false, editing: false, saving: false, draftGoal: null };
+  const summaryById = new Map();
+  const requestedHistory = new Map();
+  const mobileMissionUi = { sessionId: '', open: false, saving: false };
   let missionFetchInflight = false;
   let lastMissionFetchAt = 0;
-  const currentMobileMission = session => (session?.mission && typeof session.mission === 'object' ? session.mission : (missionById.get(session?.id) || null));
+  const currentMobileMission = session => missionById.get(session?.id) || session?.mission || null;
   const mobileGateNotice = session => {
     const messages = Array.isArray(session?.messages) ? session.messages : [];
     for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -1057,13 +1060,11 @@ export function mount(ctx) {
   };
 
   function renderMissionSection(session) {
-    if (!session?.id) { missionToggle.hidden = true; missionPanel.hidden = true; return; }
+    if (!session?.id || !['normal', 'design'].includes(session.kind)) { missionToggle.hidden = true; missionPanel.hidden = true; return; }
     missionToggle.hidden = false;
     if (mobileMissionUi.sessionId !== session.id) {
       mobileMissionUi.sessionId = session.id;
       mobileMissionUi.open = false;
-      mobileMissionUi.editing = false;
-      mobileMissionUi.draftGoal = null;
     }
     const mission = currentMobileMission(session);
     const items = Array.isArray(mission?.items) ? mission.items : [];
@@ -1082,21 +1083,16 @@ export function mount(ctx) {
 
     missionPanel.classList.toggle('paused-hard', hard);
     missionPanel.replaceChildren();
-    if (mobileMissionUi.editing || !mission) {
-      const goalInput = node('input', { className: 'sessions-mission-goal-input', attrs: { type: 'text', maxlength: '500', placeholder: '一句话说明本次主线目标', 'aria-label': '一句话主线目标' } });
-      goalInput.value = mobileMissionUi.draftGoal !== null ? mobileMissionUi.draftGoal : (mission?.goal || '');
-      const saveBtn = node('button', { type: 'button', className: 'sessions-mission-save', text: '保存', attrs: { type: 'button', 'data-mission-action': 'save-goal' } });
-      const editorRow = node('div', { className: 'sessions-mission-editor' }, [goalInput, saveBtn]);
-      if (mission) {
-        const cancelBtn = node('button', { type: 'button', className: 'sessions-mission-cancel', text: '取消', attrs: { type: 'button', 'data-mission-action': 'cancel-edit-goal' } });
-        editorRow.appendChild(cancelBtn);
-      }
-      missionPanel.appendChild(editorRow);
-    } else {
-      const editBtn = node('button', { type: 'button', className: 'sessions-mission-edit', text: '编辑主线', attrs: { type: 'button', 'data-mission-action': 'edit-goal' } });
-      missionPanel.appendChild(node('div', { className: 'sessions-mission-goal-line' }, [
-        node('span', { className: 'sessions-mission-goal-text', text: `主线目标：${mission.goal || '（未填写）'}` }), editBtn,
-      ]));
+    const summary = summaryById.get(session.id) || session.missionSummary;
+    const goalText = summary?.status === 'ready' && mission?.goal ? `主线目标：${mission.goal}${summary.historyIncomplete ? '（历史不完整）' : ''}`
+      : summary?.status === 'error' ? '自动归纳暂不可用' : '正在根据会话记录归纳';
+    missionPanel.appendChild(node('div', { className: 'sessions-mission-goal-line', text: goalText }));
+    const messages = (session.messages || []).filter(item => item?.role === 'user' || item?.role === 'agent');
+    const last = messages.at(-1);
+    const signature = `${messages.length}:${last?.at || ''}:${String(last?.text || '').length}:${summary?.status === 'stale' ? 'stale' : ''}`;
+    if (summary?.status !== 'pending' && !mobileMissionUi.saving && requestedHistory.get(session.id) !== signature) {
+      requestedHistory.set(session.id, signature);
+      queueMicrotask(() => { if (mobileMissionUi.open && state.session?.id === session.id) void saveMobileMission({ autoSummary: true }); });
     }
 
     const listBox = node('div', { className: 'sessions-mission-checklist' });
@@ -1127,8 +1123,9 @@ export function mount(ctx) {
     missionFetchInflight = true;
     lastMissionFetchAt = Date.now();
     try {
-      const mission = await readSessionMission(ctx.client, sessionId);
-      if (mission) missionById.set(sessionId, mission);
+      const result = await readSessionMission(ctx.client, sessionId);
+      if (result?.mission) missionById.set(sessionId, result.mission);
+      if (result?.missionSummary) summaryById.set(sessionId, result.missionSummary);
       if (state.session?.id === sessionId) renderMissionSection(state.session);
     } catch { /* 轮询同步失败保留下次 */ } finally { missionFetchInflight = false; }
   }
@@ -1138,13 +1135,13 @@ export function mount(ctx) {
     if (!session?.id || mobileMissionUi.saving) return false;
     mobileMissionUi.saving = true;
     try {
-      const mission = await putSessionMission(ctx.client, session.id, patch);
-      if (mission) missionById.set(session.id, mission);
-      mobileMissionUi.editing = false;
-      mobileMissionUi.draftGoal = null;
+      const result = await putSessionMission(ctx.client, session.id, patch);
+      if (result?.mission) missionById.set(session.id, result.mission);
+      if (result?.missionSummary) summaryById.set(session.id, result.missionSummary);
       renderMissionSection(session);
       return true;
     } catch (error) {
+      if (patch.autoSummary) summaryById.set(session.id, { status: 'error' });
       showBanner(`主线保存失败：${error?.message || '请重试'}`);
       return false;
     } finally { mobileMissionUi.saving = false; }
@@ -1153,23 +1150,9 @@ export function mount(ctx) {
   missionToggle.addEventListener('click', () => {
     if (!state.session?.id) return;
     mobileMissionUi.open = !mobileMissionUi.open;
+    if (!mobileMissionUi.open) requestedHistory.delete(state.session.id);
     renderMissionSection(state.session);
     if (mobileMissionUi.open) void syncMobileMission(state.session.id, true);
-  });
-  missionPanel.addEventListener('input', event => {
-    if (event.target?.classList?.contains('sessions-mission-goal-input')) mobileMissionUi.draftGoal = event.target.value;
-  });
-  missionPanel.addEventListener('click', event => {
-    const btn = event.target?.closest?.('button[data-mission-action]');
-    if (!btn || !state.session?.id) return;
-    const action = btn.dataset.missionAction;
-    if (action === 'edit-goal') { mobileMissionUi.editing = true; renderMissionSection(state.session); }
-    else if (action === 'cancel-edit-goal') { mobileMissionUi.editing = false; mobileMissionUi.draftGoal = null; renderMissionSection(state.session); }
-    else if (action === 'save-goal') {
-      const goal = String(missionPanel.querySelector('.sessions-mission-goal-input')?.value || '').trim();
-      if (!goal) { showBanner('请填写一句话主线目标'); return; }
-      void saveMobileMission({ goal });
-    }
   });
   missionPanel.addEventListener('change', event => {
     const box = event.target?.closest?.('input[data-mission-check]');

@@ -850,8 +850,8 @@ function renderSessionsChrome(sessions) {
 initMissionDrawer({
   api,
   getSession: id => state.sessions.find(item => item.id === id) || null,
-  onUpdated: (id, mission) => {
-    state.sessions = state.sessions.map(item => item.id === id ? { ...item, mission: mission || item.mission || null } : item);
+  onUpdated: (id, mission, missionSummary) => {
+    state.sessions = state.sessions.map(item => item.id === id ? { ...item, mission: mission || item.mission || null, ...(missionSummary ? { missionSummary } : {}) } : item);
     if (state.snapshot) render(); else renderSessionsStandalone();
   },
   onError: message => showActionError(message),

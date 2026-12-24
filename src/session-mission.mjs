@@ -102,6 +102,7 @@ export function evaluateTurnGate(input = {}) {
   const skip = reason => ({ action: 'skip', reason });
   const kind = input.kind || 'normal';
   const status = input.status || 'idle';
+  if (kind === 'scheduling') return skip('scheduling');
   if (kind === 'design') return skip('design');
   if (input.closed || input.closing || ['closing', 'closed', 'error'].includes(status)) return skip('closed-or-error');
   if (status !== 'idle') return skip('not-idle');
