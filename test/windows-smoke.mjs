@@ -36,22 +36,16 @@ function prepareFixtures(env) {
   const app = join(env.AGENT_AUTOLOOP_HOME, 'app');
   mkdirSync(join(app, 'bin'), { recursive: true });
   copyFileSync(join(import.meta.dirname, 'fixtures/windows-hub.ts'), join(app, 'bin/agent-autoloop.ts'));
-  const run = (cmd, ...args) => execFileSync(cmd, args, { cwd: app, env, windowsHide: true, timeout: 30000 });
+  const run = (cmd, ...args) => execFileSync(cmd, args, { cwd: app, env, windowsHide: true, encoding: 'utf8', timeout: 30000 });
   run('git.exe', 'init', '-q');
   run('git.exe', 'add', 'bin/agent-autoloop.ts');
   run('git.exe', '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture');
   // The launcher checks the URL and status locally. Network Git protocols are disabled.
   run('git.exe', 'remote', 'add', 'origin', `${UPSTREAM_URL}.git`);
-  run(join(env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'), '-NoProfile', '-NonInteractive', '-Command', `
-    $ErrorActionPreference = 'Stop'
-    Add-Type -OutputAssembly (Join-Path $env:HOME 'codex.exe') -OutputType ConsoleApplication -TypeDefinition '
-      public class Fixture {
-        public static int Main(string[] args) {
-          if (args.Length != 1 || args[0] != "--help") return 2;
-          System.Console.WriteLine("exec");
-          return 0;
-        }
-      }'`);
+  // Pass Unicode paths directly to csc; PowerShell 5.1 Add-Type can lose them in its temp files.
+  run(join(env.SystemRoot, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),
+    '/noconfig', '/nologo', '/target:exe', `/out:${join(env.HOME, 'codex.exe')}`,
+    join(import.meta.dirname, 'fixtures/windows-cli.cs'));
 }
 
 async function checkPage(origin) {
@@ -71,7 +65,7 @@ async function checkPage(origin) {
 
 test('Windows release, isolated install, browser, duplicate start and shutdown', async t => {
   assert.equal(process.platform, 'win32');
-  const home = mkdtempSync(join(tmpdir(), 'NoMoTo 中文 '));
+  const home = mkdtempSync(join(tmpdir(), 'NoMoTo 中文 \u{1F310} '));
   t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }));
   const release = join(home, 'release');
   buildRelease({ sourceRoot: repo, outDir: release });

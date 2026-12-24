@@ -36,7 +36,7 @@ node scripts/windows.mjs check
 
 ## 开发者复验（临时环境，无需模型账号）
 
-在单独检出的源码根目录运行。`npm ci` 会重建该目录的依赖，请勿直接在正在使用的安装目录执行。需要 Git for Windows 和 Windows PowerShell 5.1。测试在临时目录编译只接受 `--help` 的替身，使用假 Hub、本机随机回环端口和临时浏览器配置。测试不会执行真实上游下载、平台登录或模型任务。
+在单独检出的源码根目录运行。`npm ci` 会重建该目录的依赖，请勿直接在正在使用的安装目录执行。需要 Git for Windows 和 .NET Framework 4.x 的 64 位 C# 编译器（`%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`，仅集成测试需要）。测试在含空格和 Unicode 字符的临时目录编译只接受 `--help` 的替身，使用假 Hub、本机随机回环端口和临时浏览器配置。测试不会执行真实上游下载、平台登录或模型任务。
 
 ```powershell
 npm.cmd ci --ignore-scripts --no-audit --no-fund
