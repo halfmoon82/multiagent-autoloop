@@ -2,24 +2,24 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
   <url>
     <loc>https://nomoto.socialmore.net/</loc>
-    <lastmod>2026-12-22</lastmod>
+    <lastmod>2026-12-24</lastmod>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://nomoto.socialmore.net/"/>
     <xhtml:link rel="alternate" hreflang="en" href="https://nomoto.socialmore.net/en.html"/>
     <xhtml:link rel="alternate" hreflang="x-default" href="https://nomoto.socialmore.net/"/>
   </url>
   <url>
     <loc>https://nomoto.socialmore.net/en.html</loc>
-    <lastmod>2026-12-22</lastmod>
+    <lastmod>2026-12-24</lastmod>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://nomoto.socialmore.net/"/>
     <xhtml:link rel="alternate" hreflang="en" href="https://nomoto.socialmore.net/en.html"/>
     <xhtml:link rel="alternate" hreflang="x-default" href="https://nomoto.socialmore.net/"/>
   </url>
   <url>
     <loc>https://nomoto.socialmore.net/harness.html</loc>
-    <lastmod>2026-12-15</lastmod>
+    <lastmod>2026-12-24</lastmod>
   </url>
   <url>
     <loc>https://nomoto.socialmore.net/why-nomoto-vs-orca.html</loc>
-    <lastmod>2026-12-23</lastmod>
+    <lastmod>2026-12-24</lastmod>
   </url>
 </urlset>
