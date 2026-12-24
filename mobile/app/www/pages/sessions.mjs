@@ -1084,12 +1084,12 @@ export function mount(ctx) {
     missionPanel.classList.toggle('paused-hard', hard);
     missionPanel.replaceChildren();
     const summary = summaryById.get(session.id) || session.missionSummary;
-    const goalText = summary?.status === 'ready' && mission?.goal ? `主线目标：${mission.goal}${summary.historyIncomplete ? '（历史不完整）' : ''}`
+    const goalText = mission?.goal ? `主线目标：${mission.goal}${summary?.historyIncomplete ? '（历史不完整）' : ''}${summary?.outdated ? '（等待更新）' : ''}${summary?.status === 'error' ? '（更新失败）' : ''}`
       : summary?.status === 'error' ? '自动归纳暂不可用' : '正在根据会话记录归纳';
     missionPanel.appendChild(node('div', { className: 'sessions-mission-goal-line', text: goalText }));
     const messages = (session.messages || []).filter(item => item?.role === 'user' || item?.role === 'agent');
     const last = messages.at(-1);
-    const signature = `${messages.length}:${last?.at || ''}:${String(last?.text || '').length}:${summary?.status === 'stale' ? 'stale' : ''}`;
+    const signature = `${messages.length}:${last?.at || ''}:${String(last?.text || '').length}:${summary?.status === 'stale' ? 'stale' : ''}:${summary?.outdated ? Math.floor(Date.now() / 30000) : ''}`;
     if (summary?.status !== 'pending' && !mobileMissionUi.saving && requestedHistory.get(session.id) !== signature) {
       requestedHistory.set(session.id, signature);
       queueMicrotask(() => { if (mobileMissionUi.open && state.session?.id === session.id) void saveMobileMission({ autoSummary: true }); });

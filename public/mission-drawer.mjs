@@ -54,7 +54,7 @@ export function missionTriggerButton(session, { harmony = false } = {}) {
 
 function buildGoalSection(session, mission) {
   const state = session?.missionSummary;
-  const text = state?.status === 'ready' && mission?.goal ? `主线目标：${mission.goal}${state.historyIncomplete ? '（历史不完整）' : ''}`
+  const text = mission?.goal ? `主线目标：${mission.goal}${state?.historyIncomplete ? '（历史不完整）' : ''}${state?.outdated ? '（等待更新）' : ''}${state?.status === 'error' ? '（更新失败）' : ''}`
     : state?.status === 'error' ? '自动归纳暂不可用' : '正在根据会话记录归纳';
   return h('div', 'mission-goal-line', text);
 }
@@ -110,7 +110,7 @@ export function renderMissionDrawerMount(session) {
     mount.append(buildMissionDrawerPanel(session));
     const messages = (session?.messages || []).filter(item => item?.role === 'user' || item?.role === 'agent');
     const last = messages.at(-1);
-    const signature = `${messages.length}:${last?.at || ''}:${String(last?.text || '').length}:${session?.missionSummary?.status === 'stale' ? 'stale' : ''}`;
+    const signature = `${messages.length}:${last?.at || ''}:${String(last?.text || '').length}:${session?.missionSummary?.status === 'stale' ? 'stale' : ''}:${session?.missionSummary?.outdated ? Math.floor(Date.now() / 30000) : ''}`;
     if (session?.missionSummary?.status !== 'pending' && requestedHistory.get(id) !== signature && requestAutoSummary) {
       requestedHistory.set(id, signature);
       queueMicrotask(() => { if (openState.get(id)) void requestAutoSummary(id); });
