@@ -1,6 +1,6 @@
 {
   "name": "nomoto-desktop",
-  "version": "2.4.2",
+  "version": "2.5.0",
   "private": true,
   "type": "module",
   "description": "NoMoTo macOS 桌面客户端（Electron）：App 式绑定页、多控制台保活标签页与菜单栏常驻长文通知",
