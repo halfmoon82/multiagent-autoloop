@@ -575,6 +575,7 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
     if (!response.ok) {
       const error = new MobileShellError(`HTTP_${response.status}`, payload?.error || `请求失败（${response.status}）`);
       error.status = response.status;
+      error.relayCode = payload?.code;
       throw error;
     }
     return payload;
@@ -621,8 +622,9 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
         return result;
       } catch (error) {
         if (signal?.aborted) throw signal.reason;
-        state.connectFailure(error.message, error.status ?? null);
-        if (error.status === 401) await tokenStore.clear();
+        const relayAuthFailure = error.status === 401 && ['INVALID_TICKET', 'INSTALL_ID_MISMATCH', 'TOKEN_TICKET_MISMATCH'].includes(error.relayCode);
+        state.connectFailure(error.message, relayAuthFailure ? null : (error.status ?? null));
+        if (error.status === 401 && !relayAuthFailure) await tokenStore.clear();
         throw error;
       }
     },
