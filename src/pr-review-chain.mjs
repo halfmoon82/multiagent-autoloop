@@ -322,7 +322,7 @@ export function prChainEventType(project, role) {
   return `prchain.${slug}.pr.${role}`;
 }
 
-const sameDir = (a, b) => {
+export const sameDir = (a, b) => {
   if (!a || !b) return false;
   const real = value => { try { return realpathSync(value); } catch { return path.resolve(value); } };
   return real(a) === real(b);
