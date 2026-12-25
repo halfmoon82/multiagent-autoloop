@@ -758,7 +758,7 @@ test('EntryAbility P1-1 端到端接线：loadContent(pages/Index)、注册 wind
   assert.equal((await topbarRequest(betaTab, 'switch-console', alphaTab.consoleId)).status, 200);
   assert.equal(runtime.getTabPool().getActiveConsoleId(), alphaTab.consoleId);
   assert.equal((await topbarRequest(betaTab, 'settings')).status, 403, '后台保活标签不能打开本机弹层');
-  for (const action of ['downloads', 'settings']) {
+  for (const action of ['downloads']) {
     assert.equal((await topbarRequest(alphaTab, action)).status, 200);
     assert.ok(shellWebCtrl.scripts.at(-1).includes(`detail:${JSON.stringify(action)}`));
   }
@@ -770,6 +770,12 @@ test('EntryAbility P1-1 端到端接线：loadContent(pages/Index)、注册 wind
   assert.equal(runtime.getShellBarHeightVp(), '100%', '打开绑定/弹窗浮层时壳 Web 扩展为 100%');
   proxyEntry.obj.setShellOverlayExpanded(false);
   assert.equal(runtime.getShellBarHeightVp(), 0);
+  assert.equal((await topbarRequest(alphaTab, 'settings')).status, 200);
+  assert.equal(runtime.getShellBarHeightVp(), '100%', '设置动作要展开壳');
+  assert.equal(proxyEntry.obj.getShellState().pendingSettings, true, '设置动作应等待壳页面就绪');
+  proxyEntry.obj.acknowledgeSettings();
+  assert.equal(proxyEntry.obj.getShellState().pendingSettings, false);
+  proxyEntry.obj.setShellOverlayExpanded(false);
   assert.equal((await topbarRequest(alphaTab, 'add-console')).status, 200);
   assert.equal(runtime.getShellBarHeightVp(), '100%', '原生收到添加动作时应先展开壳，不能依赖尚未就绪的网页');
   assert.equal(proxyEntry.obj.getShellState().pendingAddConsole, true, '动作必须留在原生状态供迟到的网页领取');
@@ -1237,6 +1243,29 @@ test('shell.mjs：原生桥晚于脚本注入（ArkWeb 真机时序）时仍会�
     globalThis.document = prev.document;
     globalThis.window = prev.window;
     globalThis.setTimeout = prev.setTimeout;
+  }
+});
+
+test('设置动作在桥晚到后打开现有面板并只消费一次', async () => {
+  const els = new Map();
+  const makeEl = () => {
+    const handlers = {};
+    return { hidden: true, textContent: '', dataset: {}, value: '', classList: { add() {}, remove() {}, toggle() {} },
+      addEventListener: (name, fn) => { handlers[name] = fn; }, click: () => handlers.click?.(),
+      setAttribute() {}, appendChild() {}, replaceChildren() {}, append() {}, querySelector: () => null, querySelectorAll: () => [] };
+  };
+  const state = { startupReady: true, unlocked: true, startupGuideNeeded: false, activeConsoleId: 'peer_1', tabs: [{ consoleId: 'peer_1', title: 'Test' }], pendingSettings: true };
+  const previous = { document: globalThis.document, window: globalThis.window };
+  globalThis.document = { getElementById: id => els.get(id) || els.set(id, makeEl()).get(id), documentElement: { dataset: {} }, createElement: makeEl };
+  globalThis.window = { innerWidth: 400, addEventListener() {}, nomotoHarmonyShell: new Proxy({ getShellState: () => state, acknowledgeSettings: () => { state.pendingSettings = false; } }, { get: (target, key) => target[key] || (() => null) }) };
+  try {
+    const shell = await import('../harmony/entry/src/main/resources/rawfile/shell.mjs');
+    shell.mountHarmonyShellDom();
+    assert.equal(els.get('device-prefs-panel').hidden, false);
+    assert.equal(state.pendingSettings, false);
+  } finally {
+    globalThis.document = previous.document;
+    globalThis.window = previous.window;
   }
 });
 

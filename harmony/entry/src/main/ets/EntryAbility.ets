@@ -97,6 +97,7 @@ export const SHELL_PROXY_METHODS: string[] = [
   'getActiveConsoleId',
   'getShellState',
   'acknowledgeAddConsole',
+  'acknowledgeSettings',
   'setShellOverlayExpanded',
   'authenticateBiometric',
   'bindConsole',
@@ -208,6 +209,7 @@ export interface ShellStateSnapshot {
   activeConsoleId: string | null;
   pendingBindUri: string;
   pendingAddConsole: boolean;
+  pendingSettings: boolean;
   shellOverlayExpanded: boolean;
   shellHeight: number | string;
   tabs: ShellTabSummary[];
@@ -260,6 +262,7 @@ export interface ConsoleDownloadsResult {
 export interface HarmonyShellBridge {
   getActiveConsoleId: () => string;
   acknowledgeAddConsole: () => void;
+  acknowledgeSettings: () => void;
   setShellOverlayExpanded: (expanded: boolean) => ShellOverlayResult;
   getShellState: () => ShellStateSnapshot;
   authenticateBiometric: () => Promise<BiometricAuthResult>;
@@ -393,6 +396,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
 
   let pendingBindUri = '';
   let pendingAddConsole = false;
+  let pendingSettings = false;
   let shellOverlayExpanded = false;
   let catalogHydrated = false;
   const stateListeners = new Set<() => void>();
@@ -529,7 +533,13 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
           emitStateChange();
           return true;
         }
-        if (!['downloads', 'settings'].includes(action)) return false;
+        if (action === 'settings') {
+          pendingSettings = true;
+          shellOverlayExpanded = true;
+          emitStateChange();
+          return true;
+        }
+        if (action !== 'downloads') return false;
         notifyShellJs(`window.dispatchEvent(new CustomEvent('nomoto:topbar-action',{detail:${JSON.stringify(action)}}));`);
         return true;
       },
@@ -700,6 +710,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
   const shellBridge: HarmonyShellBridge = {
     getActiveConsoleId: (): string => tabPool.getActiveConsoleId() ?? '',
     acknowledgeAddConsole: (): void => { pendingAddConsole = false; },
+    acknowledgeSettings: (): void => { pendingSettings = false; },
 
     setShellOverlayExpanded: (expanded: boolean): ShellOverlayResult => {
       const next = nativeBridge.canAccess() && !isStartupGuideNeeded() ? Boolean(expanded) : false;
@@ -741,6 +752,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
         activeConsoleId: tabPool.getActiveConsoleId(),
         pendingBindUri: pendingBindUri,
         pendingAddConsole: pendingAddConsole,
+        pendingSettings: pendingSettings,
         shellOverlayExpanded: shellOverlayExpanded,
         shellHeight: getShellBarHeightVp(),
         tabs: summaries,

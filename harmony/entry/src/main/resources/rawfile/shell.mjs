@@ -159,6 +159,7 @@ export function createHarmonyShellController({ bridge }) {
     },
     getShellState: () => (typeof bridge.getShellState === 'function' ? bridge.getShellState() : null),
     acknowledgeAddConsole: () => bridge.acknowledgeAddConsole?.(),
+    acknowledgeSettings: () => bridge.acknowledgeSettings?.(),
     setShellOverlayExpanded: expanded => bridge.setShellOverlayExpanded?.(Boolean(expanded)),
     authenticateBiometric: () => bridge.authenticateBiometric(),
     async bindByCode({ bindCode, deviceName = '', consoleName = '' } = {}) {
@@ -302,6 +303,10 @@ export function mountHarmonyShellDom() {
     if (screen === 'main' && state.pendingAddConsole) {
       showBindOverlay = true;
       ctrl.acknowledgeAddConsole();
+    }
+    if (screen === 'main' && state.pendingSettings) {
+      ctrl.acknowledgeSettings();
+      if (prefsPanel?.hidden) $('btn-device-prefs')?.click();
     }
     const viewLoading = $('view-startup-loading');
     const viewGuide = $('view-startup-guide');
