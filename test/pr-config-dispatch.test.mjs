@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { buildRules } from '../src/platform-models.mjs';
 import { prDispatchTier, prDispatchType, resolvePrRoute, tieredPrType } from '../src/pr-review-chain.mjs';
 import { completePrFiles } from '../src/pr-files.mjs';
@@ -125,4 +128,26 @@ test('PR 在派发前已被关闭或合并时跳过而不判失败', async () =>
   assert.deepEqual(out, { dispatched: 0, stale: [], closed: [17] }, '已合并的 PR 没有可审的东西，不算失败');
   assert.equal(posted.length, 0, '已合并的 PR 不再派发审阅');
   await assert.rejects(routePrEvents({ ...opts, events: [{ id: 'x', type: 'other.type', subject: 'pr-17' }] }), /没有可分档/, '纯空轮仍算失败');
+});
+
+test('项目经符号链接登记、worker 以真实路径运行时仍能匹配路由', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'pr-router-symlink-'));
+  const real = path.join(dir, 'real');
+  const link = path.join(dir, 'link');
+  mkdirSync(real);
+  symlinkSync(real, link);
+  const source = structuredClone(raw);
+  source.rules.forEach(r => { r.cwd = real; });
+  const config = buildRules(source, cfg, {});
+  const route = resolvePrRoute(config.rules, real);
+  config.rules.find(r => r.name === route.reviewRule).cwd = link;
+  config.rules.find(r => r.name === `${route.reviewRule}·pr-tier-standard`).cwd = link;
+  const posted = [];
+  const event = { id: 'sym-1', type: route.reviewType, subject: 'pr-9', detail: JSON.stringify({ pr: 9, repo: 'a/b', headSha: 'sha' }) };
+  const execute = async (_gh, args) => args[0] === 'api'
+    ? { stdout: JSON.stringify([[{ filename: 'src/a.mjs' }]]) }
+    : { stdout: JSON.stringify({ state: 'OPEN', headRefOid: 'sha', changedFiles: 1 }) };
+  const out = await routePrEvents({ events: [event], project: realpathSync(link), rules: config.rules, repoOf: async () => 'a/b', execute, postEvent: async e => { posted.push(e); return { routed: ['ok'] }; } });
+  assert.deepEqual(out, { dispatched: 1, stale: [], closed: [] });
+  assert.equal(posted[0].type, 'chain.pr.review.standard');
 });
