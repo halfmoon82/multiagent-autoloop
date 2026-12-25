@@ -3287,7 +3287,7 @@ function createConsoleVpnController(configRef) {
           wifiStatus = await wifi.openWindow({ ...baseWindowOpts, udpPort: preferredUdpPort });
         } catch (err) {
           if (err?.code === 'EADDRINUSE' && preferredUdpPort !== 0) {
-            wifiStatus = await wifi.openWindow({ ...baseWindowOpts, udpPort: 0 });
+            throw new RequestError(503, `同网发现端口 ${preferredUdpPort} 已被占用，请关闭占用该端口的程序后重试`);
           } else {
             throw err;
           }

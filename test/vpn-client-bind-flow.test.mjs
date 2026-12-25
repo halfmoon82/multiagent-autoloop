@@ -5,6 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import dgram from 'node:dgram';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -68,6 +69,32 @@ async function teardownResources({ contexts = [], bridges = [], servers = [], di
     } catch { /* ignore */ }
   }
 }
+
+test('同网发现端口被占用时拒绝生成不可发现的配对码', async t => {
+  const root = makeTempDir('wifi-port-conflict-');
+  const socket = dgram.createSocket('udp4');
+  await new Promise((resolve, reject) => { socket.once('error', reject); socket.bind(0, '127.0.0.1', resolve); });
+  const port = socket.address().port;
+  const hub = await fakeHub((req, res) => json(res, { ok: true }));
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'owner-secret', sourceKey: 'source-secret', root,
+    rulesFile: path.join(root, 'rules.json'), wifiPair: { allowLoopback: true, bindHost: '127.0.0.1', udpPort: port },
+    appVpn: { lanBindHost: '127.0.0.1' } }, false);
+  t.after(async () => { try { socket.close(); } catch {} await teardownResources({ servers: [server, hub.server], dirs: [root] }); });
+  const url = await listen(server);
+  const headers = { 'content-type': 'application/json', 'x-console-request': '1', origin: url };
+  assert.equal((await fetch(`${url}/api/devices/vpn`, { method: 'POST', headers, body: JSON.stringify({ enabled: true }) })).status, 200);
+  const res = await fetch(`${url}/api/devices/bindings`, { method: 'POST', headers, body: JSON.stringify({ mode: 'wifi' }) });
+  assert.equal(res.status, 503);
+  const body = await res.json();
+  assert.match(body.error, /端口.*占用/);
+  assert.equal(body.pairCode, undefined);
+  await new Promise(resolve => socket.close(resolve));
+  const retry = await fetch(`${url}/api/devices/bindings`, { method: 'POST', headers, body: JSON.stringify({ mode: 'wifi' }) });
+  assert.equal(retry.status, 201);
+  const retried = await retry.json();
+  assert.equal(retried.wifiPair.udpPort, port);
+  assert.match(retried.pairCode, /^\d{6}$/);
+});
 
 test('端到端：同 Wi-Fi 6 位码绑定（切中转无缝续连且 consoleId 不变）、无相机备用码粘贴绑定、扫码绑定、四态链路与解绑秒断', async t => {
   const { createVpnClientBridge } = await import('../desktop/src/vpn-client.mjs');

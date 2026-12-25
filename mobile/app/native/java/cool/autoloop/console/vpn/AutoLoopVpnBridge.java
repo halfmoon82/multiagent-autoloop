@@ -8,6 +8,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 import android.app.DownloadManager;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Environment;
 
@@ -63,7 +64,15 @@ public class AutoLoopVpnBridge extends Plugin {
 
   private synchronized String ensureInstallId() {
     if (installId == null) {
-      installId = "apk_" + UUID.randomUUID().toString().replace("-", "");
+      SharedPreferences prefs = getContext().getSharedPreferences("nomoto_vpn_install", Context.MODE_PRIVATE);
+      String saved = prefs.getString("install_id", null);
+      if (saved == null || saved.isEmpty()) {
+        saved = "apk_" + UUID.randomUUID().toString().replace("-", "");
+        if (!prefs.edit().putString("install_id", saved).commit()) {
+          throw new IllegalStateException("Unable to persist installation identity");
+        }
+      }
+      installId = saved;
     }
     return installId;
   }
