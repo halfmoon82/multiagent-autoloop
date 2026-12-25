@@ -369,6 +369,10 @@ test('Android 页面官方码粘贴、扫码与同 Wi-Fi 连续配对均调用�
   await wifi.waitForFunction(() => document.getElementById('bind-status').textContent.includes('6 位对位码'));
   // atomic-ok: 页面内一次性读取 Wi-Fi 扫描计数，不跨节点操作。
   assert.equal(await wifi.evaluate(() => window.__readWifiState().discoverCount), 0);
+  assert.equal(await wifi.locator('#wifi-discover-btn').isVisible(), true);
+  assert.equal(await wifi.locator('#wifi-discover-btn').textContent(), '查找控制台');
+  await wifi.locator('#wifi-discover-btn').click();
+  await wifi.waitForFunction(() => document.getElementById('wifi-discover-status').textContent.includes('主机一'));
   await wifi.locator('#wifi-pair-code').fill('123 456');
   await wifi.locator('#wifi-pair-submit').click();
   await wifi.waitForFunction(() => window.__readWifiState().pairs.length === 1);
@@ -401,6 +405,54 @@ test('Android 页面官方码粘贴、扫码与同 Wi-Fi 连续配对均调用�
       tcpPort: st.pairs[1].tcpPort,
     };
   }), { discoverCount: 2, pairCode: '654321', host: '192.168.1.9', tcpPort: 50002 });
+
+  const stale = await context.newPage();
+  await stale.goto(`${origin}/mobile/`);
+  // atomic-ok: stale 是页面对象，直接设置测试桥。
+  await stale.evaluate(() => {
+    let count = 0;
+    window.AutoloopVpn.discoverWifi = async () => {
+      count += 1;
+      if (count === 1) return { found: true, host: '192.168.1.10', tcpPort: 50010, consoleName: '旧主机' };
+      if (count === 2) return { found: false };
+      return { found: true, host: '192.168.1.11', tcpPort: 50011, consoleName: '新主机' };
+    };
+  });
+  await stale.locator('#wifi-discover-btn').click();
+  await stale.waitForFunction(() => document.getElementById('wifi-discover-status').textContent.includes('旧主机'));
+  await stale.locator('#wifi-discover-btn').click();
+  await stale.waitForFunction(() => document.getElementById('wifi-discover-status').textContent.includes('未发现'));
+  await stale.locator('#wifi-pair-code').fill('123456');
+  await stale.locator('#wifi-pair-submit').click();
+  await stale.waitForFunction(() => window.__readWifiState().pairs.length === 1);
+  // atomic-ok: stale 是页面对象，读取测试桥调用记录。
+  assert.equal(await stale.evaluate(() => window.__readWifiState().pairs[0].host), '192.168.1.11');
+
+  const switched = await context.newPage();
+  await switched.goto(`${origin}/mobile/`);
+  // atomic-ok: switched 是页面对象，直接设置测试桥。
+  await switched.evaluate(() => {
+    let count = 0;
+    window.AutoloopVpn.discoverWifi = () => {
+      count += 1;
+      if (count === 1) return new Promise(resolve => { window.__finishWifiScan = resolve; });
+      return Promise.resolve({ found: true, host: '192.168.1.21', tcpPort: 50021 });
+    };
+  });
+  await switched.locator('#wifi-discover-btn').click();
+  await switched.waitForFunction(() => typeof window.__finishWifiScan === 'function');
+  assert.equal(await switched.locator('#wifi-pair-submit').isDisabled(), true);
+  await switched.locator('#bind-tab-remote').click();
+  await switched.locator('#bind-tab-wifi').click();
+  // atomic-ok: switched 是页面对象，释放测试桥中的等待。
+  await switched.evaluate(() => window.__finishWifiScan({ found: true, host: '192.168.1.20', tcpPort: 50020, consoleName: '过期主机' }));
+  await switched.waitForFunction(() => !document.getElementById('wifi-discover-btn').disabled);
+  assert.equal(await switched.locator('#wifi-discover-status').textContent(), '');
+  await switched.locator('#wifi-pair-code').fill('123456');
+  await switched.locator('#wifi-pair-submit').click();
+  await switched.waitForFunction(() => window.__readWifiState().pairs.length === 1);
+  // atomic-ok: switched 是页面对象，读取测试桥调用记录。
+  assert.equal(await switched.evaluate(() => window.__readWifiState().pairs[0].host), '192.168.1.21');
 });
 
 test('Android 绑定保留无系统锁自动解锁（#1310），有系统锁仍停在验证卡', async t => {
