@@ -228,14 +228,18 @@ for (const page of PAGES) {
 
 test('上一版本 Android 下载链接文件名与已发布资产记录一致（防日期写错导致 404）', () => {
   // 从仓库内已核验的发布记录中提取 Android 资产名（如 app-v2.4.2 -> nomoto-2026-12-21-v2.4.2.apk）
-  const releaseDoc = readFileSync(join(REPO, 'docs/2026-12-22-v242-release.md'), 'utf8');
+  const releaseDocs = [
+    readFileSync(join(REPO, 'docs/2026-12-22-v242-release.md'), 'utf8'),
+    readFileSync(join(REPO, 'docs/release-notes/2.5.0-assets.md'), 'utf8'),
+  ].join('\n');
   const assetsByTag = new Map();
-  for (const m of releaseDoc.matchAll(/\|\s*Android[^|]*\|\s*`(app-v[\d.]+)`\s*\|\s*`([^`]+\.(?:apk|apk\.sha256))`\s*\|/g)) {
+  for (const m of releaseDocs.matchAll(/\|\s*Android[^|]*\|\s*`(app-v[\d.]+)`\s*\|\s*`([^`]+\.(?:apk|apk\.sha256))`\s*\|/g)) {
     const [, tag, file] = m;
     if (!assetsByTag.has(tag)) assetsByTag.set(tag, new Set());
     assetsByTag.get(tag).add(file);
   }
   assert.ok(assetsByTag.get('app-v2.4.2')?.size >= 2, '发布记录应包含 app-v2.4.2 的 APK 与校验文件资产名');
+  assert.ok(assetsByTag.get('app-v2.5.0')?.size >= 2, '发布记录应包含 app-v2.5.0 的 APK 与校验文件资产名');
 
   for (const page of PAGES) {
     const html = readFileSync(page.path, 'utf8');
