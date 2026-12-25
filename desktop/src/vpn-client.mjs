@@ -417,6 +417,16 @@ function probeDirectTcpReachable(origin, timeoutMs, signal = null) {
   });
 }
 
+const RELAY_TICKET_ERROR_CODES = new Set(['INVALID_TICKET', 'INSTALL_ID_MISMATCH', 'TOKEN_TICKET_MISMATCH']);
+
+// 上层（binding-store / main）把所有 401 都视为设备撤权并自动解绑，因此中转票据失败耗尽重试后必须返回 502 而非 401。
+function relayAuthUnavailableResponse() {
+  return new Response(JSON.stringify({ error: '官方中转通道鉴权暂未通过，正在自动重连', code: 'RELAY_AUTH_FAILED' }), {
+    status: 502,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  });
+}
+
 export function createVpnClientBridge({
   dir = null,
   fetchImpl = DEFAULT_FETCH,
@@ -537,11 +547,12 @@ export function createVpnClientBridge({
     }
   }
 
-  async function getOrOpenTunnel(entry, tokenOverride = '') {
+  async function getOrOpenTunnel(entry, tokenOverride = '', withoutTicket = false) {
     if (entry.revoked) return null;
-    if (entry.tunnel && !entry.tunnel.isClosed()) return entry.tunnel;
+    if (!withoutTicket && entry.tunnel && !entry.tunnel.isClosed()) return entry.tunnel;
     if (entry.tunnelPromise) return entry.tunnelPromise;
-    const authHeaders = buildRelayAuthHeaders(entry, tokenOverride ? { 'x-device-token': tokenOverride } : {});
+    const headerEntry = withoutTicket ? { ...entry, vpnTicket: null } : entry;
+    const authHeaders = buildRelayAuthHeaders(headerEntry, tokenOverride ? { 'x-device-token': tokenOverride } : {});
     const p = openDeviceMuxTunnel(entry.vpnRoute, entry.peerId, authHeaders, {
       onRevoke: () => markPeerRevoked(entry.consoleId),
       onDisconnect: () => {
@@ -681,9 +692,13 @@ export function createVpnClientBridge({
     }
 
     // 优先走 RFC 6455 多路复用长连接隧道（支持中转端毫秒级推送 CONTROL_REVOKE 掐断）
-    try {
-      const tun = await getOrOpenTunnel(entry, token);
-      if (tun) {
+    let retryMuxWithoutTicket = false;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const withoutTicket = attempt === 1;
+      if (withoutTicket && !retryMuxWithoutTicket) break;
+      try {
+        const tun = await getOrOpenTunnel(entry, token, withoutTicket);
+        if (!tun) break;
         const muxRes = await tun.request({
           method,
           path: safePath,
@@ -694,12 +709,25 @@ export function createVpnClientBridge({
           body: bodyBuf,
           signal: init.signal || null,
         });
+        if (muxRes.status === 401 && !withoutTicket && entry.hostPubKeyFp) {
+          const firstJson = await muxRes.clone().json().catch(() => ({}));
+          if (RELAY_TICKET_ERROR_CODES.has(firstJson?.code)) {
+            retryMuxWithoutTicket = true;
+            if (entry.tunnel === tun) entry.tunnel = null;
+            try { tun.close('TICKET_RETRY'); } catch { /* ignore */ }
+            continue;
+          }
+        }
         if (muxRes.status === 502) {
           setRouteState(consoleId, await isTransportOffline502(muxRes) ? 'offline' : 'relay');
           return muxRes;
         }
         if (muxRes.status === 401 || muxRes.status === 403) {
           const cloneJson = await muxRes.clone().json().catch(() => ({}));
+          if (muxRes.status === 401 && RELAY_TICKET_ERROR_CODES.has(cloneJson?.code)) {
+            setRouteState(consoleId, 'offline');
+            return relayAuthUnavailableResponse();
+          }
           if (muxRes.status === 401 || cloneJson?.code === 'DEVICE_REVOKED') {
             markPeerRevoked(consoleId);
           }
@@ -707,57 +735,77 @@ export function createVpnClientBridge({
         }
         setRouteState(consoleId, 'relay');
         return muxRes;
-      }
-    } catch (err) {
-      if (init.signal?.aborted) throw err;
-      if (err?.status === 403 || err?.status === 401) {
-        markPeerRevoked(consoleId);
-        return new Response(JSON.stringify({ error: '设备授权已失效或已被解除授权', code: 'DEVICE_REVOKED' }), {
-          status: err.status,
-          headers: { 'content-type': 'application/json; charset=utf-8' },
-        });
-      }
-      if (!isReadOnly && err?.requestDispatched) {
-        return new Response(JSON.stringify({
-          error: '请求已通过官方中转发出但连接中断，为避免重复创建或重复执行未自动重发，请刷新确认结果',
-          code: 'REQUEST_OUTCOME_UNCERTAIN',
-        }), {
-          status: 502,
-          headers: { 'content-type': 'application/json; charset=utf-8' },
-        });
+      } catch (err) {
+        if (init.signal?.aborted) throw err;
+        if (err?.status === 401) {
+          // 中转隧道握手 401 来自票据/通道鉴权（真实设备撤权由中转返回 403）：先去票据回退重试
+          if (!withoutTicket && entry.hostPubKeyFp) {
+            retryMuxWithoutTicket = true;
+            continue;
+          }
+          setRouteState(consoleId, 'offline');
+          return relayAuthUnavailableResponse();
+        }
+        if (err?.status === 403) {
+          markPeerRevoked(consoleId);
+          return new Response(JSON.stringify({ error: '设备授权已失效或已被解除授权', code: 'DEVICE_REVOKED' }), {
+            status: 403,
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+          });
+        }
+        if (!isReadOnly && err?.requestDispatched) {
+          return new Response(JSON.stringify({
+            error: '请求已通过官方中转发出但连接中断，为避免重复创建或重复执行未自动重发，请刷新确认结果',
+            code: 'REQUEST_OUTCOME_UNCERTAIN',
+          }), {
+            status: 502,
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+          });
+        }
+        break;
       }
     }
 
     // HTTP /v1/relay/<peerId> 兜底转发
-    try {
-      const relayBase = entry.vpnRoute.replace(/\/$/, '');
-      const relayRes = await fetchImpl(`${relayBase}/v1/relay/${encodeURIComponent(entry.peerId)}${safePath}`, {
-        method,
-        headers: buildRelayAuthHeaders(entry, inHeaders),
-        ...(bodyBuf ? { body: bodyBuf } : {}),
-        signal: init.signal || AbortSignal.timeout(isReadOnly ? 15000 : 30000),
-      });
-      if (relayRes.status === 502) {
-        setRouteState(consoleId, await isTransportOffline502(relayRes) ? 'offline' : 'relay');
-        return relayRes;
-      }
-      if (relayRes.status === 401 || relayRes.status === 403) {
-        const cloneJson = await relayRes.clone().json().catch(() => ({}));
-        if (relayRes.status === 401 || cloneJson?.code === 'DEVICE_REVOKED') {
-          markPeerRevoked(consoleId);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const withoutTicket = attempt === 1;
+      try {
+        const relayBase = entry.vpnRoute.replace(/\/$/, '');
+        const headerEntry = withoutTicket ? { ...entry, vpnTicket: null } : entry;
+        const relayRes = await fetchImpl(`${relayBase}/v1/relay/${encodeURIComponent(entry.peerId)}${safePath}`, {
+          method,
+          headers: buildRelayAuthHeaders(headerEntry, inHeaders),
+          ...(bodyBuf ? { body: bodyBuf } : {}),
+          signal: init.signal || AbortSignal.timeout(isReadOnly ? 15000 : 30000),
+        });
+        const cloneJson = relayRes.status === 401 ? await relayRes.clone().json().catch(() => ({})) : null;
+        if (relayRes.status === 401 && RELAY_TICKET_ERROR_CODES.has(cloneJson?.code)) {
+          if (!withoutTicket && entry.hostPubKeyFp) continue;
+          setRouteState(consoleId, 'offline');
+          return relayAuthUnavailableResponse();
         }
+        if (relayRes.status === 502) {
+          setRouteState(consoleId, await isTransportOffline502(relayRes) ? 'offline' : 'relay');
+          return relayRes;
+        }
+        if (relayRes.status === 401 || relayRes.status === 403) {
+          if (relayRes.status === 401 || cloneJson?.code === 'DEVICE_REVOKED') {
+            markPeerRevoked(consoleId);
+          }
+          return relayRes;
+        }
+        setRouteState(consoleId, 'relay');
         return relayRes;
+      } catch (relayErr) {
+        if (init.signal?.aborted) throw relayErr;
+        break;
       }
-      setRouteState(consoleId, 'relay');
-      return relayRes;
-    } catch (relayErr) {
-      if (init.signal?.aborted) throw relayErr;
-      setRouteState(consoleId, 'offline');
-      return new Response(JSON.stringify({ error: '无法连接官方中转与目标控制台', code: 'HOST_OFFLINE' }), {
-        status: 502,
-        headers: { 'content-type': 'application/json; charset=utf-8' },
-      });
     }
+    setRouteState(consoleId, 'offline');
+    return new Response(JSON.stringify({ error: '无法连接官方中转与目标控制台', code: 'HOST_OFFLINE' }), {
+      status: 502,
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+    });
   }
 
   function probeLanUdp({ host = '255.255.255.255', udpPort = DEFAULT_WIFI_DISCOVERY_UDP_PORT, timeoutMs = 800 } = {}) {
