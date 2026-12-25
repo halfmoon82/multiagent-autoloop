@@ -755,6 +755,29 @@ function dagRunMatchesPr(dagRun, item, projectPaths) {
   return false;
 }
 
+// 只按节点自身分支/PR 认定 DAG 拥有（补丁 PR 与手动关联 PR 仍由独立 PR 审阅链接管）。
+function dagNodeMatchesPr(dagRun, item, projectPaths) {
+  if (!dagRun || typeof dagRun !== 'object' || !item?.number) return false;
+  const number = Number(item.number);
+  const sameProj = !dagRun.project || !projectPaths.length || projectPaths.some(p => sameProjectPath(dagRun.project, p));
+  for (const list of [dagRun.nodes, dagRun.publish?.nodes]) {
+    for (const node of Object.values(list || {})) {
+      if (!node || typeof node !== 'object') continue;
+      if (prUrlMatches(node.prUrl, item.repo, number)) return true;
+      if (item.branch && node.branch === item.branch && sameProj) return true;
+    }
+  }
+  return false;
+}
+
+// 进行中的根 DAG run 自己负责节点 PR 的审阅、返工与合并；独立 PR 审阅链不得并行接管同一节点 PR。
+export function isDagOwnedPr(dagRuns, item, projectPaths = []) {
+  if (!Array.isArray(dagRuns) || !item?.number) return false;
+  return dagRuns.some(dagRun => Boolean(dagRun?.status)
+    && !['done', 'cancelled', 'canceled', 'abandoned'].includes(String(dagRun.status))
+    && dagNodeMatchesPr(dagRun, item, projectPaths));
+}
+
 function readExactContinuationParent(root, sessionId) {
   if (!root || !sessionId) return null;
   const exact = readJson(path.join(root, 'console-worker-continuations', `${sessionId}.json`), null);
@@ -1220,7 +1243,7 @@ export const SCHEDULING_HANDOFF_WAKE_VERDICTS = new Set(['blocked', 'over-limit-
  * - readRuns()：Hub 状态里的 runs；
  * - readCards()：Hub 状态里的 cards（用于 card.answered 续跑 run 追溯原 PR）；
  * - listSessions()：控制台活跃会话列表（用于会话类型/状态识别与登记作者归属解析；回传不再回落调度会话聊天）；
- * - readDagRuns()：DAG 根 run 列表（仅用于登记时的作者归属解析，不用于回传会话聊天回落）；
+ * - readDagRuns()：DAG 根 run 列表（用于作者归属解析，以及跳过已由 DAG 节点审阅负责的 PR）；
  * - wake(sessionId, text, { eventId, retry })：按稳定投递键唤醒作者会话；
  * - ensureWakeMarker({ repo, pr, verdict, body })：确认此结论的标记存在，缺失才追加。
  */
@@ -1234,7 +1257,7 @@ export function createPrReviewSweeper({
   const stateFile = path.join(root, SWEEP_STATE_FILE);
 
   async function sweep() {
-    const result = { requested: [], reported: [], reworked: [], healed: [], releasedClaims: [], unparsed: [], reconciled: [], errors: [] };
+    const result = { requested: [], reported: [], reworked: [], skippedDag: [], healed: [], releasedClaims: [], unparsed: [], reconciled: [], errors: [] };
     const cancelledRunIds = new Set();
     const effectiveStuckMs = resolveStuckReviewMs(stuckReviewMs);
     const effectiveSilenceMs = resolveReviewSilenceMs(reviewSilenceMs, effectiveStuckMs);
@@ -1271,6 +1294,8 @@ export function createPrReviewSweeper({
         cachedDagRuns = readDagRunsFromDisk(root);
         return cachedDagRuns;
       };
+      const dagRuns = await getDagRuns();
+      const isDagOwnedItem = item => isDagOwnedPr(dagRuns, item, item?.project ? [item.project] : []);
       const sessionCache = createSessionLookupCache(root);
       const hasBareTrackedKeys = Object.keys(state.prs).some(k => k.startsWith('#'));
       if (hasBareTrackedKeys) dedupeTrackedPrs(state.prs, { root, sessions: await getLiveSessions(), cache: sessionCache });
@@ -1502,6 +1527,7 @@ export function createPrReviewSweeper({
 
       // 待回传独立于 PR 的跟踪状态，也独立于 Hub 最近轮次窗口。
       for (const item of Object.values(state.prs)) {
+        if (isDagOwnedItem(item)) continue;
         for (const pending of Object.values(item?.pendingWake || {})) await flushWake(item, pending);
       }
 
@@ -1543,6 +1569,11 @@ export function createPrReviewSweeper({
         }
         const { route } = routed;
         const trackProject = routed.project;
+        if (isDagOwnedItem({ repo, number: pr.number, branch: created.head, project: trackProject })) {
+          result.skippedDag.push(pr.number);
+          log(`[pr-review-chain] ${repo} PR #${pr.number} 属于进行中 DAG 节点，由 DAG 审阅负责，跳过独立审阅链重复登记`);
+          continue;
+        }
         const reviewRequestEvent = buildReviewRequest({ repo, pr: pr.number, branch: created.head, headSha: pr.headSha, session: effectiveSession, project: trackProject, round: 1, type: route.reviewType, subject: route.subject(pr.number) });
         let postedReview = null;
         try { postedReview = await postEvent(reviewRequestEvent); }
@@ -1574,7 +1605,7 @@ export function createPrReviewSweeper({
       };
 
       for (const item of Object.values(state.prs)) {
-        if (!item?.number) continue;
+        if (!item?.number || isDagOwnedItem(item)) continue;
         const route = await routeForItem(item);
         if (!route) continue;
         for (const name of [route.reviewRule, route.reworkRule].filter(Boolean)) {
@@ -1588,7 +1619,7 @@ export function createPrReviewSweeper({
       const runById = new Map();
       for (const run of snapshotRuns) if (run && (run.id ?? run.run) != null) runById.set(String(run.id ?? run.run), run);
       const runHintById = new Map(); // runId → { item, route, review }：仅来自该条目自身登记的事件/轮次标识，归属确定
-      const openTrackedItems = Object.values(state.prs).filter(item => item?.number && !item.done);
+      const openTrackedItems = Object.values(state.prs).filter(item => item?.number && !item.done && !isDagOwnedItem(item));
 
       let hubCfgPromise = null;
       const getHubCfg = () => (hubCfgPromise ||= import('./config.mjs').then(m => m.loadConsoleConfig(root)).catch(() => null));
@@ -2004,7 +2035,7 @@ export function createPrReviewSweeper({
       //    合并/关闭的 PR 标 done 停止跟踪；真实 holder 已进入终态的残留占位不受自愈宽限期限制、立即释放。
       const activeProbeIds = new Set();
       for (const item of Object.values(state.prs)) {
-        if (!item?.number || item.done) continue;
+        if (!item?.number || item.done || isDagOwnedItem(item)) continue;
         const route = await routeForItem(item);
         const withinHealGrace = Boolean(item.lastHealAt && at - item.lastHealAt < HEAL_GRACE_MS);
         const inflight = route
