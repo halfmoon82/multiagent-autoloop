@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -475,6 +476,49 @@ test('中转服务重启：主机必须持续退避重试直到连回（曾因�
   t.after(() => closeServer(relay.server));
   await waitFor(() => relay.hosts.get(appVpn.identity.peerId), 5000, '中转恢复后主机自动重连');
   await waitFor(() => appVpn.getStatus().relayConnected === true, 3000, '状态回到在线');
+});
+
+test('中转隧道半开无心跳响应时自动断线重连', async t => {
+  const root = makeTempDir(t, 'app-vpn-half-open-');
+  const consoleServer = http.createServer((_req, res) => res.end('{}'));
+  const consolePort = await listen(consoleServer);
+  t.after(() => closeServer(consoleServer));
+  let connections = 0;
+  const sockets = new Set();
+  const relay = http.createServer((_req, res) => { res.writeHead(200); res.end('{}'); });
+  relay.on('upgrade', (req, socket) => {
+    connections++;
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.on('error', () => {});
+    const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  });
+  const port = await listen(relay);
+  t.after(async () => { for (const socket of sockets) socket.destroy(); await closeServer(relay); });
+  const host = createAppVpnHost({ root, consolePort, deviceAuth: createDeviceStore(), relayOrigin: `http://127.0.0.1:${port}`, heartbeatIntervalMs: 40, reconnectDelayMs: 20 });
+  await host.start();
+  t.after(() => host.stop());
+  const end = Date.now() + 1500;
+  while (connections < 2 && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(connections >= 2, '无响应的半开隧道必须重新连接');
+});
+
+test('中转正常回应心跳时保持隧道在线', async t => {
+  const root = makeTempDir(t, 'app-vpn-heartbeat-');
+  const consoleServer = http.createServer((_req, res) => res.end('{}'));
+  const consolePort = await listen(consoleServer);
+  t.after(() => closeServer(consoleServer));
+  const relay = createVpnServiceServer({});
+  const port = await listen(relay.server);
+  t.after(() => closeServer(relay.server));
+  const host = createAppVpnHost({ root, consolePort, deviceAuth: createDeviceStore(), relayOrigin: `http://127.0.0.1:${port}`, heartbeatIntervalMs: 40 });
+  await host.start();
+  t.after(() => host.stop());
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(host.getStatus().relayConnected, true);
+  const response = await fetch(`http://127.0.0.1:${port}/v1/peers/${host.identity.peerId}/rendezvous`, { headers: { 'x-device-install-id': 'heartbeat-test', 'x-vpn-peer-fp': host.identity.hostPubKeyFp, 'x-device-token': '0'.repeat(64) } });
+  assert.equal((await response.json()).online, true);
 });
 
 test('官方中转地址规范化与固定约束：仅放行官方根地址并拒绝更改与凭据泄露', () => {
