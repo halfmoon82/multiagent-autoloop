@@ -7,7 +7,7 @@ import { PLATFORM_CATALOG, defaultCatalog, defaultModelOf, defaultProbeAsync, pa
 import { discoverModelCatalog } from './model-catalog.mjs';
 import { discoverGitProjects } from './projects.mjs';
 import { dagEventType } from './dag-runtime.mjs';
-import { resolveProjectsRoot } from './config.mjs';
+import { environmentProjectRoots, resolveProjectsRoot } from './config.mjs';
 
 export const UPSTREAM_URL = 'https://github.com/KKKKhazix/agent-autoloop';
 export const MIN_NODE_MAJOR = 24;
@@ -40,7 +40,7 @@ function checkNode(nodeVersion) {
 function checkLayout(home) {
   if (!home) return fail('home-layout', '未设置 AGENT_AUTOLOOP_HOME', '设置 AGENT_AUTOLOOP_HOME 为仓库外的运行目录绝对路径，参见 docs/setup.md 第 1 节');
   if (!existsSync(home) || !statSync(home).isDirectory()) return fail('home-layout', `运行目录不存在：${home}`, '创建该目录并放入 config.json、rules.json（examples/ 有样例），参见 docs/setup.md');
-  const missing = ['config.json', 'rules.json', path.join('app', 'bin', 'agent-autoloop.ts')].filter(rel => !existsSync(path.join(home, rel)));
+  const missing = ['config.json', 'rules.json', 'app/bin/agent-autoloop.ts'].filter(rel => !existsSync(path.join(home, rel)));
   if (!missing.length) return pass('home-layout', `运行目录布局完整：${home}`);
   const kernelMissing = missing.some(rel => rel.startsWith('app'));
   const detail = `运行目录缺少：${missing.join('、')}`;
@@ -71,7 +71,7 @@ async function probe(fetchImpl, url, init = {}, readBody = false) {
   } catch (error) { return { error: error?.cause?.code || error?.name || 'ERROR' }; }
 }
 
-async function checkConsole(fetchImpl, consoleUrl) {
+export async function checkConsole(fetchImpl, consoleUrl) {
   const res = await probe(fetchImpl, consoleUrl, {}, true);
   if (res.error) return fail('console-reachable', `控制台不可达 ${consoleUrl}（${res.error}）`, '启动控制台：AGENT_AUTOLOOP_HOME=<运行目录> npm start；或用 AUTOLOOP_CONSOLE_URL 指向实际地址');
   if (res.status !== 200 || !/text\/html/i.test(res.contentType)
@@ -137,7 +137,7 @@ function checkDagRoutes(home) {
   const raw = home && readJson(path.join(home, 'rules.json')).value;
   if (!config || !Array.isArray(raw?.rules)) return skip(id, '运行配置或规则不可用，无法核验 DAG 接收者');
   const roots = [...(Array.isArray(config.projectRoots) ? config.projectRoots : []),
-    ...(process.env.AUTOLOOP_PROJECT_ROOTS || '').split(/[,:]/), resolveProjectsRoot(config.projectsRoot)].filter(value => typeof value === 'string' && value.trim());
+    ...environmentProjectRoots(), resolveProjectsRoot(config.projectsRoot)].filter(value => typeof value === 'string' && value.trim());
   const all = discoverGitProjects({ roots, rules: raw.rules, exclude: [home] });
   if (!all.length) return pass(id, '尚无已发现项目；项目接入后必须补齐开发和独立审阅接收规则再创建 DAG');
   const enabled = readJson(path.join(home, 'platform-models.json')).value?.enabled === true;
@@ -240,7 +240,7 @@ function checkProjectRoots(home, options) {
   const { value, error } = readJson(path.join(home, 'config.json'));
   if (error) return [skip('project-roots', `无法读取项目根目录：${error}`)];
   const configured = Array.isArray(value?.projectRoots) ? value.projectRoots.filter(root => typeof root === 'string' && root.trim()) : [];
-  const environment = (process.env.AUTOLOOP_PROJECT_ROOTS || '').split(/[,:]/).map(root => root.trim()).filter(Boolean);
+  const environment = environmentProjectRoots();
   const roots = [...new Set([...configured, ...environment].map(root => path.resolve(root)))];
   if (!roots.length) return [pass('project-roots', '尚未选择 Git 项目根目录')];
   const probe = options.projectRootProbe || (root => {

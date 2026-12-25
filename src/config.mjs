@@ -173,6 +173,12 @@ export function resolveConsoleName(value) {
   return name || null;
 }
 
+// Windows 的分隔符是分号；兼容旧列表的逗号/冒号，但盘符后的冒号不切分。
+export function environmentProjectRoots(env = process.env) {
+  const separator = process.platform === 'win32' ? /[,;]|:(?![\\/])/ : /[,:]/;
+  return (env.AUTOLOOP_PROJECT_ROOTS || '').split(separator).map(item => item.trim()).filter(Boolean);
+}
+
 export function loadConsoleConfig(root = process.env.AGENT_AUTOLOOP_HOME) {
   if (!root) throw new Error('请设置 AGENT_AUTOLOOP_HOME 为试点数据目录');
   const file = path.join(root, 'config.json');
@@ -184,7 +190,7 @@ export function loadConsoleConfig(root = process.env.AGENT_AUTOLOOP_HOME) {
   if (!['http:', 'https:'].includes(hubUrl.protocol)) throw new Error('中台地址只支持 HTTP 或 HTTPS');
   const projectsRoot = resolveProjectsRoot(config.projectsRoot);
   const configuredRoots = Array.isArray(config.projectRoots) ? config.projectRoots.filter(item => typeof item === 'string' && item.trim()) : [];
-  const environmentRoots = (process.env.AUTOLOOP_PROJECT_ROOTS || '').split(/[,:]/).map(item => item.trim()).filter(Boolean);
+  const environmentRoots = environmentProjectRoots();
   const projectRoots = [];
   const seenRoots = new Set();
   for (const item of [...configuredRoots, ...environmentRoots]) {

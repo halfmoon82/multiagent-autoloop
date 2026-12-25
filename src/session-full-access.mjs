@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 // These presets bypass provider approval. Only the mandatory PreToolUse bridge
 // may enable them; acceptEdits is deliberately not treated as full access.
 export function nativeFullAccessCapability(agent, evidence) {
+  // The denial fallback below is POSIX shell syntax, not a reliable Windows hook.
+  if (process.platform === 'win32') return null;
   if (evidence?.sessionAdapter !== 'native' || !['codex', 'claude'].includes(agent?.use)) return null;
   return { configId: 'mode', modeId: agent.use === 'codex' ? 'agent-full-access' : 'bypassPermissions', guardedNative: true };
 }

@@ -23,7 +23,20 @@ export class ReleaseError extends Error {
   }
 }
 
-const ROOT_FILES = ['README.md', 'LICENSE', 'package.json', 'package-lock.json'];
+// A Windows scanner can briefly keep a just-written release directory open.
+// Retry the same atomic rename only; never replace an unexpected destination.
+function publishDirectory(stage, target) {
+  for (let attempt = 0; ; attempt++) {
+    try { renameSync(stage, target); return; }
+    catch (error) {
+      if (process.platform !== 'win32' || !['EPERM', 'EBUSY'].includes(error.code)
+        || attempt >= 5 || existsSync(target)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100 * (attempt + 1));
+    }
+  }
+}
+
+const ROOT_FILES = ['README.md', 'LICENSE', 'package.json', 'package-lock.json', 'NoMoTo.cmd'];
 // mobile/src 是服务端运行时依赖（会话/通知/同步模块），mobile/app/www 是 App 网页资源（/mobile/* 静态服务）：
 // 少了它们，装出来的控制台起不来（v1.6.0 发布包即因此不可全新安装）。android 工程与构建产物不入包。
 const ROOT_DIRS = ['src', 'public', 'scripts', 'examples', 'docs/install', 'mobile/src', 'mobile/app/www'];
@@ -352,7 +365,7 @@ export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null, 
       writeFileSync(`${stage}.notes`, notes);
     }
     if (existsSync(target)) renameSync(target, backup);
-    renameSync(stage, target);
+    publishDirectory(stage, target);
     if (tarStage) renameSync(tarStage, tarPath);
     if (sumsStage) renameSync(sumsStage, sumsPath);
     if (notes) {

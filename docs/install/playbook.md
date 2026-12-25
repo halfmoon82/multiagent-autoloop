@@ -2,7 +2,7 @@
 
 > 读者：用户本地的 Agent（Claude Code、Codex 等）。用户只需对你说一句「读 docs/install/playbook.md，帮我装好」。
 > 你负责全部工程动作；只在本文标注【用户交互】的地方打扰用户。
-> 适用：macOS / Linux，Node.js 24+。不支持 Windows 引导。
+> 以下 shell 步骤适用 macOS / Linux，Node.js 24+。Windows 请使用[原生安装入口](windows.md)，不要照搬 shell 命令。
 > **会话接线必读**：[正确接入会话与 DAG](session-wiring-guide.md) 定义输入来源、实际工作区绑定、受控执行链、容量及跨区允许后的续接；新装/升级均执行，不能只跑自检。
 > **v1.8 原生完全访问**：Codex / Claude 的后台开关经会话级执行前许可桥接入，跨区仍使用原会话允许卡。按接线教程 §3 的安装、保存、读回、实写和失败恢复顺序操作；不得用跳过权限参数替代。
 
@@ -102,7 +102,7 @@ CHECK() {
   CHECK node-version
   ```
   （`CHECK node-version` 不依赖运行目录，此时其余项失败属正常。）
-- **失败修复**：Node 低于 24 → 用 nvm 等工具安装 `nvm install 24 && nvm use 24`，或用系统包管理器升级；缺 git → 用系统包管理器安装。Windows → 告知用户本期不支持 Windows 引导（升级口径，不要硬装）。
+- **失败修复**：Node 低于 24 → 用 nvm 等工具安装 `nvm install 24 && nvm use 24`，或用系统包管理器升级；缺 git → 用系统包管理器安装。Windows → 改走 [Windows 本机版](windows.md)，不要运行本页的 POSIX 安装脚本。
 
 ### 1.1a 选择 CLI 平台
 
