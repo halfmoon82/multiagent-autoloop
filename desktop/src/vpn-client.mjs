@@ -458,26 +458,48 @@ export function createVpnClientBridge({
     const consoleId = meta.consoleId || (peerId ? consoleIdForPeer(peerId) : null);
     if (!consoleId) return null;
     const prev = peers.get(consoleId);
-    const initialState = !peerId
-      ? 'custom-domain'
-      : (prev?.routeState || (meta.lanOrigin ? 'p2p' : 'relay'));
+    if (prev) {
+      // 原地更新保持 peers 中的规范引用稳定：并发请求的握手清理闭包不会写到已脱表的旧对象上
+      const incomingTicket = meta.vpnTicket !== undefined ? meta.vpnTicket : (prev.vpnTicket || null);
+      if (incomingTicket && incomingTicket !== prev.rejectedVpnTicket) {
+        prev.rejectedVpnTicket = null;
+        prev.vpnTicket = incomingTicket;
+      } else if (!incomingTicket) {
+        prev.rejectedVpnTicket = null;
+        prev.vpnTicket = null;
+      } else {
+        // 调用方仍传回同一个已被中转拒绝的票据（如保险库旧值）：保持不携带票据，直接用主机指纹
+        prev.vpnTicket = null;
+      }
+      prev.hostPubKeyFp = meta.hostPubKeyFp || prev.hostPubKeyFp || null;
+      prev.lanOrigin = meta.lanOrigin !== undefined ? meta.lanOrigin : (prev.lanOrigin || null);
+      prev.vpnRoute = meta.vpnRoute !== undefined ? meta.vpnRoute : (prev.vpnRoute || null);
+      prev.deviceToken = meta.deviceToken !== undefined ? meta.deviceToken : (prev.deviceToken || null);
+      if (Array.isArray(meta.directEndpoints)) prev.directEndpoints = [...meta.directEndpoints];
+      prev.revoked = false;
+      return prev;
+    }
+    const initialState = !peerId ? 'custom-domain' : (meta.lanOrigin ? 'p2p' : 'relay');
     const next = {
       consoleId,
       peerId,
-      hostPubKeyFp: meta.hostPubKeyFp || prev?.hostPubKeyFp || null,
-      lanOrigin: meta.lanOrigin !== undefined ? meta.lanOrigin : (prev?.lanOrigin || null),
-      vpnRoute: meta.vpnRoute !== undefined ? meta.vpnRoute : (prev?.vpnRoute || null),
-      vpnTicket: meta.vpnTicket !== undefined ? meta.vpnTicket : (prev?.vpnTicket || null),
-      deviceToken: meta.deviceToken !== undefined ? meta.deviceToken : (prev?.deviceToken || null),
-      directEndpoints: Array.isArray(meta.directEndpoints) ? [...meta.directEndpoints] : (prev?.directEndpoints || []),
-      tunnel: prev?.tunnel || null,
-      tunnelPromise: prev?.tunnelPromise || null,
+      hostPubKeyFp: meta.hostPubKeyFp || null,
+      lanOrigin: meta.lanOrigin !== undefined ? meta.lanOrigin : null,
+      vpnRoute: meta.vpnRoute !== undefined ? meta.vpnRoute : null,
+      vpnTicket: meta.vpnTicket !== undefined ? meta.vpnTicket : null,
+      rejectedVpnTicket: null,
+      deviceToken: meta.deviceToken !== undefined ? meta.deviceToken : null,
+      directEndpoints: Array.isArray(meta.directEndpoints) ? [...meta.directEndpoints] : [],
+      tunnel: null,
+      tunnelPromise: null,
+      tunnelPromiseWithoutTicket: null,
       revoked: false,
       routeState: initialState,
       routeLabel: formatVpnRouteLabel(initialState),
     };
     peers.set(consoleId, next);
     return next;
+
   }
 
   function disconnectConsolePeer(consoleIdOrObj, reason = 'UNBOUND') {
@@ -521,15 +543,32 @@ export function createVpnClientBridge({
     return out;
   }
 
+  function markEntryTicketRejected(entry) {
+    if (entry.vpnTicket) entry.rejectedVpnTicket = entry.vpnTicket;
+    entry.vpnTicket = null;
+  }
+
   async function refreshRendezvous(entry) {
     if (!entry?.vpnRoute || !entry?.peerId) return null;
     const base = entry.vpnRoute.replace(/\/$/, '');
     try {
-      const res = await fetchImpl(`${base}/v1/peers/${encodeURIComponent(entry.peerId)}/rendezvous`, {
+      const rdvUrl = `${base}/v1/peers/${encodeURIComponent(entry.peerId)}/rendezvous`;
+      let res = await fetchImpl(rdvUrl, {
         method: 'GET',
         headers: buildRelayAuthHeaders(entry),
         signal: AbortSignal.timeout(2000),
       });
+      if (res.status === 401 && entry.vpnTicket && entry.hostPubKeyFp) {
+        const errBody = await res.clone().json().catch(() => ({}));
+        if (RELAY_TICKET_ERROR_CODES.has(errBody?.code)) {
+          markEntryTicketRejected(entry);
+          res = await fetchImpl(rdvUrl, {
+            method: 'GET',
+            headers: buildRelayAuthHeaders(entry),
+            signal: AbortSignal.timeout(2000),
+          });
+        }
+      }
       if (res.status === 403 || res.status === 401) {
         const errJson = await res.json().catch(() => ({}));
         if (errJson?.code === 'DEVICE_REVOKED') markPeerRevoked(entry.consoleId);
@@ -549,25 +588,29 @@ export function createVpnClientBridge({
 
   async function getOrOpenTunnel(entry, tokenOverride = '', withoutTicket = false) {
     if (entry.revoked) return null;
-    if (!withoutTicket && entry.tunnel && !entry.tunnel.isClosed()) return entry.tunnel;
-    if (entry.tunnelPromise) return entry.tunnelPromise;
+    const promiseKey = withoutTicket ? 'tunnelPromiseWithoutTicket' : 'tunnelPromise';
+    if (entry.tunnel && !entry.tunnel.isClosed()) return entry.tunnel;
+    // 无票据重试绝不复用仍在途的带票据握手（它注定会 401）
+    if (entry[promiseKey]) return entry[promiseKey];
     const headerEntry = withoutTicket ? { ...entry, vpnTicket: null } : entry;
     const authHeaders = buildRelayAuthHeaders(headerEntry, tokenOverride ? { 'x-device-token': tokenOverride } : {});
+    let openedTunnel = null;
     const p = openDeviceMuxTunnel(entry.vpnRoute, entry.peerId, authHeaders, {
       onRevoke: () => markPeerRevoked(entry.consoleId),
       onDisconnect: () => {
-        if (entry.tunnelPromise === p) entry.tunnelPromise = null;
-        entry.tunnel = null;
+        if (entry[promiseKey] === p) entry[promiseKey] = null;
+        if (openedTunnel && entry.tunnel === openedTunnel) entry.tunnel = null;
       },
     }).then(tun => {
+      openedTunnel = tun;
+      if (entry[promiseKey] === p) entry[promiseKey] = null;
       entry.tunnel = tun;
-      entry.tunnelPromise = null;
       return tun;
     }).catch(err => {
-      entry.tunnelPromise = null;
+      if (entry[promiseKey] === p) entry[promiseKey] = null;
       throw err;
     });
-    entry.tunnelPromise = p;
+    entry[promiseKey] = p;
     return p;
   }
 
@@ -713,6 +756,7 @@ export function createVpnClientBridge({
           const firstJson = await muxRes.clone().json().catch(() => ({}));
           if (RELAY_TICKET_ERROR_CODES.has(firstJson?.code)) {
             retryMuxWithoutTicket = true;
+            markEntryTicketRejected(entry);
             if (entry.tunnel === tun) entry.tunnel = null;
             try { tun.close('TICKET_RETRY'); } catch { /* ignore */ }
             continue;
@@ -741,6 +785,7 @@ export function createVpnClientBridge({
           // 中转隧道握手 401 来自票据/通道鉴权（真实设备撤权由中转返回 403）：先去票据回退重试
           if (!withoutTicket && entry.hostPubKeyFp) {
             retryMuxWithoutTicket = true;
+            markEntryTicketRejected(entry);
             continue;
           }
           setRouteState(consoleId, 'offline');
@@ -778,9 +823,12 @@ export function createVpnClientBridge({
           ...(bodyBuf ? { body: bodyBuf } : {}),
           signal: init.signal || AbortSignal.timeout(isReadOnly ? 15000 : 30000),
         });
-        const cloneJson = relayRes.status === 401 ? await relayRes.clone().json().catch(() => ({})) : null;
+        const cloneJson = (relayRes.status === 401 || relayRes.status === 403) ? await relayRes.clone().json().catch(() => ({})) : null;
         if (relayRes.status === 401 && RELAY_TICKET_ERROR_CODES.has(cloneJson?.code)) {
-          if (!withoutTicket && entry.hostPubKeyFp) continue;
+          if (!withoutTicket && entry.hostPubKeyFp) {
+            markEntryTicketRejected(entry);
+            continue;
+          }
           setRouteState(consoleId, 'offline');
           return relayAuthUnavailableResponse();
         }
