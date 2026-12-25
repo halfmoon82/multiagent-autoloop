@@ -87,14 +87,23 @@ export async function worktreeChanges({ git, cwd, base = 'HEAD' } = {}) {
   const head = new Map(headEntries.map(entry => [entry.file, entry.sha]));
   const index = new Map(indexEntries.map(entry => [entry.file, entry.sha]));
   const changed = new Set(untracked);
-  for (const [file, sha] of [...head, ...index]) {
+  const files = [...new Set([...head.keys(), ...index.keys()])];
+  const toHash = [];
+  for (const file of files) {
     if (changed.has(file)) continue;
     const target = path.join(root, file);
     if (!existsSync(target)) { changed.add(file); continue; }
     const stat = lstatSync(target);
     if (!stat.isFile()) { changed.add(file); continue; }
-    const actual = String(await git(cwd, ['hash-object', '-w', '--no-filters', '--', file])).trim();
-    if (actual !== head.get(file)) changed.add(file);
+    toHash.push(file);
+  }
+  // 批量 hash-object 避免数千个文件逐个 spawn git 进程把控制器单轮 tick 拖到数十分钟（2026-12-24 实测 ftune 槽位 tick 停摆 20 分钟）
+  const BATCH = 200;
+  for (let i = 0; i < toHash.length; i += BATCH) {
+    const chunk = toHash.slice(i, i + BATCH);
+    const out = String(await git(cwd, ['hash-object', '-w', '--no-filters', '--', ...chunk])).trim().split('\n').map(line => line.trim()).filter(Boolean);
+    if (out.length !== chunk.length) throw new Error(`批量 hash-object 返回行数不符：${out.length} != ${chunk.length}`);
+    chunk.forEach((file, idx) => { if (out[idx] !== head.get(file)) changed.add(file); });
   }
   return [...changed];
 }
