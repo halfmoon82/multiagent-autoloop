@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "designDigest": "88c1afc445ae84ab699bfa447f8e31bf6bef0889457a12501f411427190148bb",
+  "confirmedAt": "2026-12-22T04:36:48.189Z",
+  "confirmedBy": "主人",
+  "decisionRef": "docs/fix-ledger.jsonl decision-harmony-v7-scope-20261221、decision-artifacts-any-type-inline-media-20261221、decision-harmony-v7-top-row-rules-20261222、decision-harmony-v7-overview-no-progress-20261222、decision-archive-no-confirm-20261222、decision-preview-fullscreen-20261222、decision-offline-hint-after-timeout-20261222、decision-harmony-v7-top-row-brand-stack-conn-route-20261222、decision-harmony-v7-progress-to-dag-page-20261222、decision-archive-no-confirm-all-clients-20261222；决策卡 artifact-swipe-action；opt-chain:opt-432f49f2eca7e3725c0f6338 只读设计挑战补漏；2026-12-22 主人在控制台界面确认计划并放行落盘；2026-12-22 调度会话工程补漏（非主人重新批准）：清单增补主/备用 verifier 两个脚本并重算 designDigest，原值 de2d681a27191544a57ae6d71a6db8022a2952b7e0334eed1133a7227d6c0645；设计主稿、设计面与原确认时间未改",
+  "note": "主人确认鸿蒙 Pura X Max 第七版改动前/改动后对照稿（PDF 15 组为确认主稿，基于生产页面）与 12 节点 DAG 计划（11 业务节点 + 只读整合审阅）。"
+}

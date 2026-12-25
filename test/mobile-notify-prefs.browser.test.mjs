@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // settings-notify-ui 浏览器回归（假 Hub + 真实设备鉴权服务端）：
 // 通知偏好页渲染控制台行，总开关置灰联动，按控制台开关往返落到服务端偏好。无 Chromium 时显式跳过。
 import test from 'node:test';
@@ -33,7 +34,7 @@ test('浏览器：总开关置灰联动 + 按控制台开关往返到服务端',
   });
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

@@ -1,6 +1,6 @@
 // detour-probe.mjs 单测：拼探测命令与 CLI 退出码语义。
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -25,17 +25,57 @@ test('console-acp uses the ACP one-shot probe and preserves exact model argument
   assert.equal(probeCommand({ use: 'console-acp' }), null);
 });
 
-test('agy acp 子命令去掉 acp 改走单轮 -p，覆盖 model 时不重复 --model', () => {
-  assert.deepEqual(probeCommand({
-    use: 'hub-acp',
-    command: ['/Users/test/.local/bin/agy', 'acp', '--model', 'gemini-4-carbon-medium'],
-    model: 'gemini-4-carbon-medium',
-  }), ['/Users/test/.local/bin/agy', '-p', '只回复ok两个字母', '--model', 'gemini-4-carbon-medium']);
-  assert.deepEqual(probeCommand({
-    use: 'acp',
-    command: ['/fixture/agy', 'acp', '--model=old-model', '--sandbox'],
-    model: 'new-model',
-  }), ['/fixture/agy', '--sandbox', '-p', '只回复ok两个字母', '--model', 'new-model']);
+test('agy 探测保留 acp 子命令走 ACP 通道，覆盖 model 时不重复 --model', () => {
+  for (const [agent, expectedCommand, expectedModel] of [
+    [{ use: 'hub-acp', command: ['/Users/test/.local/bin/agy', 'acp', '--model', 'gemini-4-carbon-medium'], model: 'gemini-4-carbon-medium' },
+      ['/Users/test/.local/bin/agy', 'acp'], 'gemini-4-carbon-medium'],
+    [{ use: 'acp', command: ['/fixture/agy', 'acp', '--model=old-model', '--sandbox'], model: 'new-model' },
+      ['/fixture/agy', 'acp', '--sandbox'], 'new-model'],
+  ]) {
+    const command = probeCommand(agent);
+    assert.equal(command[0], process.execPath);
+    assert.equal(command[1], CLI);
+    assert.equal(command[2], '--acp-probe');
+    assert.deepEqual(JSON.parse(command[3]), { command: expectedCommand, model: expectedModel });
+  }
+});
+
+const fakeAgy = (dir, reply) => {
+  const scriptPath = path.join(dir, 'fake-agy.mjs');
+  const bin = path.join(dir, 'agy');
+  writeFileSync(scriptPath, `
+  let buffer = '';
+  process.stdin.on('data', chunk => {
+    buffer += chunk;
+    const lines = buffer.split('\\n'); buffer = lines.pop();
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const req = JSON.parse(line);
+      const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\\n');
+      if (req.id === 1) send({ id: 1, result: { protocolVersion: 1 } });
+      else if (req.id === 2) send({ id: 2, result: { sessionId: 's1' } });
+      else if (req.id === 3) send({ id: 3, result: {} });
+      else if (req.id === 4) {
+        ${reply}
+        send({ id: 4, result: { stopReason: 'end_turn' } });
+      }
+    }
+  });
+  setInterval(() => {}, 1000);
+`);
+  writeFileSync(bin, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)}\n`);
+  chmodSync(bin, 0o700);
+  return bin;
+};
+
+test('agy ACP 探测端到端：回 OK 退出 0，额度拒答退出 1', (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'probe-agy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const chunk = text => `send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ${JSON.stringify(text)} } } } });`;
+  const ok = spawnSync(process.execPath, [CLI, '--acp-probe', JSON.stringify({ command: [fakeAgy(dir, chunk('OK'))], model: 'gemini-4-neon-high' })], { encoding: 'utf8' });
+  assert.equal(ok.status, 0, ok.stderr);
+  const refused = spawnSync(process.execPath, [CLI, '--acp-probe', JSON.stringify({ command: [fakeAgy(dir, chunk('Individual quota reached. Resets in 2h.'))], model: 'gemini-4-neon-high' })], { encoding: 'utf8' });
+  assert.equal(refused.status, 1);
 });
 
 test('claude program 追加 -p ping 与 --model', () => {

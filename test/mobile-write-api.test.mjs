@@ -7,10 +7,15 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
+import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
+import { createPlanDigest } from '../src/vibe-plan.mjs';
+import { createDagService } from '../src/dag-service.mjs';
+import { createCardDelegateStore } from '../src/card-delegate.mjs';
 import { createDeviceView } from '../desktop/src/device-view.mjs';
 import { SchedulingSessionError } from '../src/scheduling-session.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
@@ -21,7 +26,10 @@ function makeHub(state) {
   return (req, res, body) => {
     let payload = {};
     try { payload = body ? JSON.parse(body) : {}; } catch { /* 交由被测代码处理畸形输入 */ }
-    if (req.url === '/v1/state') return json(res, { cards: state.cards });
+    if (req.url.startsWith('/v1/state')) {
+      state.stateReads = (state.stateReads || 0) + 1;
+      return json(res, { error: 'realtime-local 不应再走 /v1/state' }, 500);
+    }
     let match;
     if ((match = /^\/v1\/cards\/(\d+)\/answer$/.exec(req.url))) {
       const card = state.cards.find(item => item.id === Number(match[1]));
@@ -105,7 +113,23 @@ function makeSessions(artifact) {
   };
 }
 
-async function setup(t, { cards = [], conflictCards = new Set(), boomCards = new Set() } = {}) {
+function writeHubDb(root, { cards = [], runs = [], events = [] } = {}) {
+  const db = new DatabaseSync(path.join(root, 'hub.db'));
+  db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+  const put = (collection, key, data) => db.prepare('INSERT INTO projections(collection,key,data) VALUES(?,?,?)').run(collection, String(key), JSON.stringify(data));
+  for (const card of cards) put('cards', card.id, card);
+  for (const run of runs) put('runs', run.id, run);
+  for (const ev of events) put('events', ev.id, ev);
+  for (const run of runs) {
+    for (const ev of evsFor(run, events)) put('run_events', `${run.id}:${ev.id}`, { run_id: run.id, event_id: ev.id });
+  }
+  db.close();
+}
+function evsFor(run, events) {
+  return events.filter(ev => ev.runIds?.includes(run.id));
+}
+
+async function setup(t, { cards = [], runs = [], events = [], conflictCards = new Set(), boomCards = new Set(), delegations = [], withDag = false } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'mobile-write-api-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const artifactPath = path.join(root, '交付物.apk');
@@ -115,12 +139,19 @@ async function setup(t, { cards = [], conflictCards = new Set(), boomCards = new
   const rulesFile = path.join(root, 'rules.json');
   writeFileSync(rulesFile, JSON.stringify({ rules: [], agents: {}, sources: {} }));
 
-  const state = { cards, conflictCards, boomCards };
+  writeHubDb(root, { cards, runs, events });
+  const state = { cards, conflictCards, boomCards, stateReads: 0 };
   const hub = await fakeHub(makeHub(state));
   const store = createDeviceStore({ file: path.join(root, 'device-auth.json') });
   const qr = store.createBinding();
   const bound = store.bindDevice({ token: qr.token, name: '测试手机', platform: 'Android' });
   const sessions = makeSessions(artifact);
+  const projectDir = path.join(root, 'demo-project');
+  mkdirSync(path.join(projectDir, '.git'), { recursive: true });
+  const dagStore = withDag ? createRunStore({ directory: path.join(root, 'dag-runs') }) : null;
+  const dagService = withDag ? createDagService({ root, store: dagStore }) : undefined;
+  const cardDelegateStore = createCardDelegateStore();
+  for (const record of delegations) cardDelegateStore.set(record.key, record);
   const server = createConsoleServer({
     hubUrl: hub.url,
     ownerKey: 'owner-key',
@@ -128,8 +159,10 @@ async function setup(t, { cards = [], conflictCards = new Set(), boomCards = new
     host: '127.0.0.1',
     root,
     rulesFile,
-    projectRoots: [WORKTREE],
+    projectRoots: [WORKTREE, projectDir],
     deviceAuth: store,
+    cardDelegateStore,
+    ...(dagService ? { dagService } : {}),
     // 平台模型保存的 CLI 校验换成桩：本测试只验网关与审计链路，不跑真实 cli check。
     platformCheck: async () => {},
     modelProbeOptions: { run: async () => ({ stdout: 'OK' }), acp: async () => ({ stdout: 'OK' }) },
@@ -137,7 +170,7 @@ async function setup(t, { cards = [], conflictCards = new Set(), boomCards = new
   }, sessions);
   const url = await listen(server);
   t.after(async () => { await close(server); await close(hub.server); rmSync(sessions.workspace, { recursive: true, force: true }); });
-  return { url, hub, store, sessions, deviceToken: bound.deviceToken, deviceId: bound.device.id, artifactBytes, root };
+  return { url, hub, store, sessions, deviceToken: bound.deviceToken, deviceId: bound.device.id, artifactBytes, root, state, dagStore, projectDir };
 }
 
 function mobileFetch(base, pathname, { method = 'GET', token, body, headers = {} } = {}) {
@@ -480,17 +513,49 @@ test('平台与模型走设备鉴权移动网关：未绑定 401，绑定可读�
 // 回归：保存成功路径的审计动作名必须过 device-auth 的 /^[a-z][a-z.]{1,40}$/ 校验。
 // 曾用带连字符的 'admin.platform-models'，保存实际写盘成功后审计抛 400，
 // 手机端收到「请求无效」误以为保存失败（2026-11-23 真机事故）。
-test('平台与模型一键探测经移动网关：未绑定 401，绑定返回建议并留审计', async t => {
+test('平台与模型一键探测经移动网关：未绑定 401，绑定开工后轮询取建议并留审计', async t => {
   const ctx = await setup(t);
   const route = '/api/mobile/admin/platform-models/probe';
   assert.equal((await mobileFetch(ctx.url, route, { method: 'POST', body: {} })).status, 401);
   const res = await mobileFetch(ctx.url, route, { method: 'POST', token: ctx.deviceToken, body: {} });
-  if (res.status !== 200) assert.fail(await res.text());
-  const body = await res.json();
+  if (res.status !== 202) assert.fail(await res.text());
+  assert.equal((await res.json()).status, 'running');
+  let body = null;
+  for (let i = 0; i < 100; i += 1) {
+    const poll = await mobileFetch(ctx.url, route, { token: ctx.deviceToken });
+    if (poll.status !== 200) assert.fail(await poll.text());
+    const doc = await poll.json();
+    if (doc.status === 'done') { body = doc.result; break; }
+    assert.equal(doc.status, 'running');
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.ok(body, '轮询应拿到探测结果');
   assert.ok(Array.isArray(body.probes) && body.suggestion?.settings);
   assert.equal(body.scores.source, 'snapshot');
   const audit = JSON.parse(readFileSync(path.join(ctx.root, 'device-auth.json'), 'utf8')).audit || [];
   assert.ok(audit.some(entry => entry.action === 'admin.platform.models.probe' && entry.result === 'ok'));
+});
+
+test('平台与模型一键探测失败经移动网关：GET 返回 failed 原因而非 409 或旧结果，进程存活', async t => {
+  const ctx = await setup(t);
+  const rulesPath = path.join(ctx.root, 'rules.json');
+  const goodRules = readFileSync(rulesPath, 'utf8');
+  writeFileSync(rulesPath, '{ bad json');
+  const route = '/api/mobile/admin/platform-models/probe';
+  const post = await mobileFetch(ctx.url, route, { method: 'POST', token: ctx.deviceToken, body: {} });
+  assert.equal(post.status, 202);
+  let failed = null;
+  for (let i = 0; i < 100; i += 1) {
+    const poll = await mobileFetch(ctx.url, route, { token: ctx.deviceToken });
+    assert.equal(poll.status, 200);
+    const doc = await poll.json();
+    if (doc.status === 'failed') { failed = doc; break; }
+    assert.equal(doc.status, 'running');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.ok(failed && failed.error, '移动端应拿到 failed 状态与错误原因');
+  writeFileSync(rulesPath, goodRules);
+  assert.equal((await mobileFetch(ctx.url, '/api/mobile/admin/platform-models', { token: ctx.deviceToken })).status, 200, '失败后移动网关其他接口照常服务');
 });
 
 test('平台与模型经移动网关保存成功：200、落盘且审计留痕', async t => {
@@ -974,4 +1039,151 @@ test('手机新建项目（#1090）与三端批量导入自动生成 DAG/PR 规�
   assert.doesNotThrow(() => assertDagConsumers({ rulesFile, source: 'console', project: candB, tiers: true }));
   assert.equal(resolvePrRoute(JSON.parse(readFileSync(rulesFile, 'utf8')).rules, candB).reviewType, prChainEventType(candB, 'review'));
   assert.ok(callIdx >= 2);
+});
+
+// ---------- realtime-local：写前核对、DAG 详情、退回收口只读本地 hub.db ----------
+test('realtime-local：移动端/网页卡片写前核对、DAG 详情与退回收口零 /v1/state 与 ?before= 请求', async t => {
+  const now = '2026-12-20T01:00:00.000Z';
+  const ctx = await setup(t, {
+    cards: [
+      { id: 40, state: 'open', title: '是否重试', options: '["重试","跳过"]', lane: 'scheduling:s-1' },
+      { id: 41, state: 'open', title: '退回处理' },
+    ],
+    runs: [
+      { id: 900, rule: 'nomoto-dev', agent: 'codex', state: 'done', attempts: 1, created_at: now, claimed_at: now, finished_at: now, usage: '{"input":100,"output":20,"cost":0.2}', lane: 'n1' },
+      { id: 901, rule: '调度动作执行', agent: 'sched-action', state: 'done', attempts: 1, created_at: now, claimed_at: now, finished_at: now, lane: 'scheduling:card-delegate:41' },
+    ],
+    events: [{ id: 7001, subject: 'scheduling:card-delegate:41', type: 'scheduling.message', runIds: [901] }],
+    delegations: [{ key: 'console:card:41:delegate:r1', cardId: 41, originId: 41, revision: 1, at: '2026-12-20T00:59:00.000Z', status: 'delegated' }],
+    withDag: true,
+  });
+  const nodes = [{ id: 'n1', depends_on: [], contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: ['src/a.mjs'] } }];
+  const planDigest = createPlanDigest({ productSpec: { decisions: [] }, plan: { plan_id: 'p1', decisions: [] }, nodes });
+  const rootRun = ctx.dagStore.createRun({
+    project: ctx.projectDir, planId: 'p1', planDigest, nodeId: ROOT_NODE, role: 'dev', nodes, confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS],
+  });
+  const node = ctx.dagStore.createNodeRun(rootRun.runId, { nodeId: 'n1', role: 'dev' });
+  ctx.dagStore.updateRun(node.runId, { hub: { hubRun: 900 } });
+
+  const answer = await mobileFetch(ctx.url, '/api/mobile/cards/40/answer', { method: 'POST', token: ctx.deviceToken, body: { choice: 0 } });
+  assert.equal(answer.status, 200);
+  assert.equal((await answer.json()).schedulingWake, 'sent', '本地卡片的 options JSON 字符串应解析出真实选项文本用于唤醒');
+  const wakeCall = ctx.sessions.calls.find(call => call[0] === 'notify');
+  assert.equal(wakeCall?.[1]?.answerText, '重试');
+
+  const resolve = await webFetch(ctx.url, '/api/cards/41/resolve', { reason: '无需处理' });
+  assert.equal(resolve.status, 200);
+
+  const delegated = await fetch(`${ctx.url}/api/delegated-cards`).then(r => r.json());
+  assert.equal(delegated.cards.length, 0, '旧式退回记录应从本地库按 subject 收口');
+
+  const detail = await fetch(`${ctx.url}/api/dag-runs/${rootRun.runId}`).then(r => r.json());
+  const enriched = detail.nodeRuns.find(item => item.nodeId === 'n1');
+  assert.equal(enriched.agent, 'codex');
+  assert.equal(enriched.usage?.cost ?? enriched.sharedUsage?.cost, 0.2);
+  assert.equal(ctx.state.stateReads, 0, '卡片写前核对、DAG 详情与退回收口不得调用 /v1/state 或 ?before=');
+});
+
+test('realtime-local：本地库损坏时卡片写前核对显式报错（502），不冒充卡片不存在（404）', async t => {
+  const ctx = await setup(t, { cards: [{ id: 50, state: 'open' }] });
+  const dbFile = path.join(ctx.root, 'hub.db');
+  const db = new DatabaseSync(dbFile);
+  db.exec('DROP TABLE projections; CREATE TABLE projections(wrong_column TEXT);');
+  db.close();
+  const res = await mobileFetch(ctx.url, '/api/mobile/cards/50/answer', { method: 'POST', token: ctx.deviceToken, body: { choice: 0 } });
+  assert.equal(res.status, 502);
+  assert.equal((await res.json()).error, '操作暂时不可用，请稍后重试');
+});
+
+// ---------- harmony-native-write-auth：移动端取消 DAG 运行与产物 HEAD 探测 ----------
+test('POST /api/mobile/dag-runs/:id/cancel：设备鉴权、路由白名单与 dag.cancel 审计', async t => {
+  const ctx = await setup(t, { withDag: true });
+  const nodes = [{ id: 'n1', depends_on: [], contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: ['src/a.mjs'] } }];
+  const planDigest = createPlanDigest({ productSpec: { decisions: [] }, plan: { plan_id: 'p-cancel', decisions: [] }, nodes });
+  const rootRun = ctx.dagStore.createRun({
+    project: ctx.projectDir, planId: 'p-cancel', planDigest, nodeId: ROOT_NODE, role: 'dev', nodes, confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS],
+  });
+
+  // 未登记/伪造令牌一律 401，运行状态不得变化
+  const unauth = await mobileFetch(ctx.url, `/api/mobile/dag-runs/${rootRun.runId}/cancel`, { method: 'POST', body: {} });
+  assert.equal(unauth.status, 401);
+  const forged = await mobileFetch(ctx.url, `/api/mobile/dag-runs/${rootRun.runId}/cancel`, { method: 'POST', token: 'forged-token', body: {} });
+  assert.equal(forged.status, 401);
+  const deniedAudit = ctx.store.listAudit().filter(item => item.action === 'dag.cancel.denied');
+  assert.equal(deniedAudit.length, 1, '同一来源的未授权取消请求按分钟限流为一条审计');
+  assert.equal(deniedAudit[0].result, 'denied');
+  assert.equal(JSON.stringify(deniedAudit).includes('forged-token'), false);
+  assert.equal(ctx.dagStore.getRun(rootRun.runId).publish?.cancelRequested, undefined);
+
+  // 缺控制台头 403、非 JSON 415
+  const noConsoleHeader = await mobileFetch(ctx.url, `/api/mobile/dag-runs/${rootRun.runId}/cancel`, {
+    method: 'POST', token: ctx.deviceToken, body: {}, headers: { 'x-console-request': '' },
+  });
+  assert.equal(noConsoleHeader.status, 403);
+  const nonJson = await mobileFetch(ctx.url, `/api/mobile/dag-runs/${rootRun.runId}/cancel`, {
+    method: 'POST', token: ctx.deviceToken, headers: { 'content-type': 'text/plain' },
+  });
+  assert.equal(nonJson.status, 415);
+
+  // slot-release / revive 不在移动端写白名单，仍返回 404
+  const slotRelease = await mobileFetch(ctx.url, `/api/mobile/dag-runs/${rootRun.runId}/slot-release`, {
+    method: 'POST', token: ctx.deviceToken, body: { slotId: 'slot-1', verify: true },
+  });
+  assert.equal(slotRelease.status, 404);
+  const revive = await mobileFetch(ctx.url, `/api/mobile/dag-runs/${rootRun.runId}/revive`, {
+    method: 'POST', token: ctx.deviceToken, body: { nodeId: 'n1' },
+  });
+  assert.equal(revive.status, 404);
+
+  // 不存在的运行返回 404 并写入失败审计
+  const missing = await mobileFetch(ctx.url, '/api/mobile/dag-runs/dagrun-missing/cancel', {
+    method: 'POST', token: ctx.deviceToken, body: {},
+  });
+  assert.equal(missing.status, 404);
+
+  // 合法绑定设备成功取消并写入 dag.cancel ok 审计
+  const ok = await mobileFetch(ctx.url, `/api/mobile/dag-runs/${rootRun.runId}/cancel`, {
+    method: 'POST', token: ctx.deviceToken, body: {},
+  });
+  assert.equal(ok.status, 200);
+  const body = await ok.json();
+  assert.equal(body.runId, rootRun.runId);
+  assert.equal(body.publish?.cancelRequested, true);
+  assert.equal(body.sourceDeviceId, ctx.deviceId);
+  assert.equal(ctx.dagStore.getRun(rootRun.runId).publish?.cancelRequested, true);
+
+  const audit = JSON.parse(readFileSync(path.join(ctx.root, 'device-auth.json'), 'utf8')).audit || [];
+  assert.ok(audit.some(entry => entry.action === 'dag.cancel' && entry.result === 'failed' && entry.runId === 'dagrun-missing'));
+  assert.ok(audit.some(entry => entry.action === 'dag.cancel' && entry.result === 'ok' && entry.runId === rootRun.runId && entry.sourceDeviceId === ctx.deviceId));
+
+  // 已吊销设备再次调用返回 401
+  ctx.store.revokeDevice(ctx.deviceId, { type: 'device', deviceId: ctx.deviceId, token: ctx.deviceToken });
+  const revoked = await mobileFetch(ctx.url, `/api/mobile/dag-runs/${rootRun.runId}/cancel`, {
+    method: 'POST', token: ctx.deviceToken, body: {},
+  });
+  assert.equal(revoked.status, 401);
+});
+
+test('HEAD /api/mobile/sessions/:id/download：未绑定 401，已绑定仅返回体积头且零响应体', async t => {
+  const ctx = await setup(t);
+  const unauth = await mobileFetch(ctx.url, '/api/mobile/sessions/sess-1/download?path=deliverable.apk&inline=1', {
+    method: 'HEAD',
+    headers: { 'content-type': '' },
+  });
+  assert.equal(unauth.status, 401);
+
+  const headRes = await fetch(`${ctx.url}/api/mobile/sessions/sess-1/download?path=deliverable.apk&inline=1`, {
+    method: 'HEAD',
+    headers: {
+      'x-console-request': '1',
+      'x-forwarded-proto': 'https',
+      origin: new URL(ctx.url).origin,
+      'x-device-token': ctx.deviceToken,
+    },
+    signal: AbortSignal.timeout(6000),
+  });
+  assert.equal(headRes.status, 200);
+  assert.equal(Number(headRes.headers.get('content-length')), ctx.artifactBytes.length);
+  const buf = await headRes.arrayBuffer();
+  assert.equal(buf.byteLength, 0);
 });

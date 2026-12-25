@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 发布包组装 CLI：把控制台源码、docs/install/、examples/、README、LICENSE 组装成确定性发布目录与可选 tarball。
 // 用法：
-//   node scripts/release.mjs [--source <仓库根>] [--out <发布目录>] [--tarball] [--apk <apk路径>] [--json]
+//   node scripts/release.mjs [--source <仓库根>] [--out <发布目录>] [--tarball] [--sha256sums] [--release-notes] [--apk <apk路径>] [--json]
 //   默认 --source=本仓库根，--out=<source>/dist/release/<name>-<version>；--tarball 另写 <out>.tar.gz。
 // 排除：上游内核（根 app/）、node_modules、运行状态（config.json/rules.json/数据库/日志）。
 // 守门（命中即构建失败并列出文件，不静默跳过）：内核路径、密钥文件、私钥/token 内容、本机绝对路径。
@@ -50,6 +50,92 @@ const CONTENT_RULES = [
 const MAX_SCAN_BYTES = 8 * 1024 * 1024;
 export const MAX_RELEASE_ASSET_BYTES = 300 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 64 * 1024;
+
+const RELEASE_NOTES = {
+  '2.5.0': [
+    "# NoMoTo 控制台 v2.5.0",
+    "",
+    "相对控制台 v2.4.3 的变更说明（本次同时发布 Android App `app-v2.5.0` 与 Mac 桌面端 `desktop-v2.5.0` 正式版，建议搭配使用）。",
+    "",
+    "## 新增",
+    "",
+    "- **会话主线目标能力与回合末本地门检**：主线读写接口与每轮主线注入、回合结束本地检查目标推进情况，不消耗模型额度（#1340）",
+    "- **会话「主线目标」抽屉**：工具区新增默认收起的「主线」入口，可编辑一句话主线、勾选任务清单并即时同步，入口收起时顶栏保持不变，回合末门检提示分色高亮（#1343）",
+    "- **产物全类型列出与下载**：会话产物不再只显示少数类型，所有类型都能列出与下载，并按会话归属先过滤再展示（#1328）",
+    "- **产物打开即全屏预览**：预览页顶栏提供返回、文件名、下载与分享，视频支持拖动进度、图片支持缩放，HTML 在沙箱中全屏展示（#1335）",
+    "- **归档会话保留产物清单**：会话关闭归档时保留产物清单快照，之后仍能列出、预览与下载，原文件已清理的条目禁用下载（#1332）",
+    "- **下载支持分段读取与内联播放**：产物下载支持合法区间请求，音视频与媒体文件加载更顺畅（#1331）",
+    "- **附件放开全部文件类型**：单个不超过 5MB、合计不超过 30MB 时任意类型文件可附加，超限文件逐个提示不影响其余（#1338）",
+    "- **新建项目入口与冲突保护**：网页与手机端支持新建项目，远端仓库默认私有；名称对应的路由冲突时提示且不建目录（#1377）",
+    "- **macOS 控制台固定入口与独立恢复**：固定本机控制台启动入口，支持独立巡检执行换版、升级失败回滚与重建（#1367）",
+    "- **普通会话容量不足自动拆批**：会话任务超过单轮容量时可自行拆批继续推进（#1372）",
+    "- **下载页官方中转统计**：下载首页展示官方中转在线主机数与累计注册台数，自动定时更新（#1378）",
+    "",
+    "## 修复",
+    "",
+    "- **手动解绑安全与来源审计**：Mac 桌面与鸿蒙客户端手动解绑前需通过 Touch ID 或系统验证，取消不撤销绑定、后台自动清理不弹窗；服务端解绑审计记录来源通道、地址与客户端并在设备页展示（#1394）",
+    "- **今日统计按设备时区计算**：今日用量、费用与时间显示跟随用户设备时区，缓存与账本按时区隔离，非法时区拒绝（#1380）",
+    "- **同一中转多控制台隔离**：绑定多台电脑时凭证、推送通知与请求按控制台身份隔离，不跨控制台发送（#1390）",
+    "- **额度绕行按工作类型补齐**：同一执行者兼做调度、审阅或开发时，额度耗尽为每一类分别登记绕行与核实回归（#1389）",
+    "- **新项目接入保留已有绕行**：已有频限绕行时新建或补齐项目路由不再被整体阻挡，恢复后新旧规则一同回归（#1382）",
+    "- **审阅结论破折号识别**：审阅结论带破折号补充说明时也能识别为需返工，不再漏触发返工（#1391）",
+    "- **审阅链查回与巡检瘦身**：送审记录追踪表并按单号查回审阅结论，会话收口与优化编排巡检按需休眠减少空转（#1324）",
+    "- **审阅巡检查询恢复**：审阅链巡检找不到 gh 命令或工作目录变化时恢复查询，不再中断审阅跟踪（#1374）",
+    "- **设计确认卡不再串会话**：新设计会话只显示本会话的设计确认卡，有明确引用的归档设计仍可恢复（#1375）",
+    "- **主线计划设计基线绑定**：主线收口计划绑定已确认设计基线，各界面节点对应明确设计范围（#1370）",
+    "- **主线门检卡点补齐**：完善回合末门检硬卡点判定，避免检查误放行或反复空转（#1341）",
+    "- **主线保存路由与推送链路补齐**：补齐 Mac 端主线目标保存的协议桥接路由，修复连接状态与推送分发上报链路（#1346）",
+    "- **顶栏与推送链路修复**：修复顶栏连接状态链路、推送分发与上报问题（#1347）",
+    "- **Mac 本机直连与扫码绑定恢复**：Mac 客户端恢复「连接本机」与官方中转二维码绑定（#1384）",
+    "- **安卓绑定简化与格式容错**：绑定入口聚焦同 Wi-Fi、扫码与绑定码，带空格的 6 位码可配对，非法或变形码明确拒绝并提示原因（#1385）",
+    "- **跨端绑定整合回归**：同网、扫码、绑定码、撤销与多控制台隔离补齐整合回归测试（#1398）",
+    "- **提示词纪律减少无效额度消耗**：注入跨平台上下文与工具调用纪律，减少无效探索与重复调用（#1395）",
+    "- **测试环境隔离**：测试不再读取真实运行目录，服务关闭时清理空闲连接减少收尾超时（#1373）",
+  ].join('\n') + '\n',
+  '2.4.3': [
+    "## NoMoTo 控制台 v2.4.3",
+    "",
+    "相对控制台 v2.4.2 的紧急稳定性修复。Android 与 Mac 客户端继续沿用已发布的 `app-v2.4.2` 与 `desktop-v2.4.2`，无需重新安装。",
+    "",
+    "### 新增",
+    "",
+    "- **后台状态读取防刷守卫**（#1225 #1232 后续收口）：新增回归测试与静态守卫，固定“快照超期只回旧快照、绝不降级直打全量接口”，并确保启动脚本必须把内存快照传给所有后台巡检。",
+    "- **快照传输来源标识核验**：保留并核验快照来源字段，确认快照按固定周期单读者读取，不再混入额外的轻量接口探测。",
+    "",
+    "### 修复",
+    "",
+    "- **修复控制台内部巡检漏接内存快照的接线问题**：内存快照改由服务端直接暴露并在启动入口挂回共享配置，桌面通知、DAG 巡检与卡片收口不再因读不到内存句柄而退化到磁盘兜底路径。",
+    "- **修复快照超期后反复直打中台的正反馈卡死**：删除磁盘快照超期时的降级直读分支；快照超过 5 分钟未更新时只沿用最近一份快照并记录日志，后台巡检不再集中重压中台主线程。仅首次冷启动尚未生成快照文件时保留原有跨进程限频回退。",
+    "- **撤掉每轮无效的摘要插件探测**：上游已明确不采用路由插件，快照默认路径直接读取全量状态，去掉每 30 秒一次注定失败的探测请求。",
+    "- **重启预检与健康检查减负**：重启后健康检查改用轻量存活探测接口，不再反复请求全量状态接口导致“重启已成功却被误判超时”；重启前空闲预检优先读取内存快照；独立执行进程无内存快照时的兜底读取沿用全量状态接口默认超时，避免中台响应慢被误判为挂死。",
+    "- **修复非 ASCII 路径下读取来源追踪误判**：状态读取守卫的来源路径先解码再比对仓库根目录，中文或空格路径下也能准确识别真实调用方。",
+    "",
+    "### 客户端沿用（无需重新安装）",
+    "",
+    "- **Android `app-v2.4.2`**：继续沿用 `nomoto-2026-12-21-v2.4.2.apk`（SHA-256：`e14415bc2d67e569d98fc420181dc90683d126a9e96ed4d7c677f294e500430d`），已写入本版 `manifest.json` 与下载站。",
+    "- **Mac `desktop-v2.4.2`**：继续沿用 `NoMoTo-2.4.2-macOS-arm64.dmg`（SHA-256：`6d9827b54f03de49ccc87911e6bb919dcaf5c37b9d3f24d0add77e0ae388b829`）。",
+  ].join('\n') + '\n',
+  '2.4.2': [
+    '# NoMoTo 控制台 v2.4.2',
+    '',
+    '相对控制台 v2.4.1 的变更说明',
+    '',
+    '## 新增',
+    '',
+    '- 官方跨网通道统一使用固定的官方中转地址，兼容已绑定设备。',
+    '- 网页与移动端会话采用定稿的闭合 O 环品牌标志。',
+    '',
+    '## 修复',
+    '',
+    '- 修复本机服务环境中创建设计会话时的认证接线，以及 Mac 中转创建失败时的反馈。',
+    '- 普通及设计会话的选项卡留在所属会话，实施期间需要拍板的事项进入待我处理，减少重复卡片。',
+    '- 修复旧决策卡选项以字符串保存时解析失败的问题。',
+    '- 修复网页会话刷新冻结、输入焦点跳动和管理后台滚动位置丢失的问题。',
+    '- 修复语音录制时页面刷新导致停止录音和转写回填失效的问题。',
+    '- 修复官方直连及中转下的会话产物下载路径、子目录预览与下载问题。',
+    '- 修复 Antigravity 绕行恢复探测的地区误判，以及独立审阅长叙述结论无法识别的问题。',
+  ].join('\n') + '\n',
+};
 
 function sha256(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
@@ -186,7 +272,7 @@ function binaryAttachment(kind, filePath, defaultName) {
   return { kind, name: filePath ? basename(filePath) : defaultName, status: 'pending', sha256: null, size: null };
 }
 
-export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null, dmg = null, sha256sums = false } = {}) {
+export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null, dmg = null, sha256sums = false, releaseNotes = false } = {}) {
   const root = resolve(sourceRoot);
   const files = collectFiles(root);
   const hits = scanFiles(files);
@@ -195,6 +281,10 @@ export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null, 
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   const name = String(pkg.name || 'release');
   const version = String(pkg.version || '0.0.0');
+  const notes = releaseNotes ? RELEASE_NOTES[version] : null;
+  if (releaseNotes && (!notes || !tarball || !sha256sums)) {
+    throw new ReleaseError('生成发行说明需要已登记版本及 --tarball --sha256sums');
+  }
   const target = resolve(outDir || join(root, 'dist', 'release', `${name}-${version}`));
   if (target === root || root.startsWith(target + sep)) throw new ReleaseError('输出目录不能是发布源或其上级');
 
@@ -218,6 +308,8 @@ export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null, 
   const backup = `${stage}.old`;
   const tarPath = `${target}.tar.gz`;
   const sumsPath = join(dirname(target), `SHA256SUMS-${version}`);
+  const notesPath = join(dirname(target), `release-notes-${version}.md`);
+  const siteDir = `${target}-site`;
   const manifestDigest = sha256(Buffer.from(manifestText));
   try {
     for (const entry of entries) {
@@ -244,15 +336,38 @@ export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null, 
       sumsStage = `${stage}.sha256sums`;
       writeFileSync(sumsStage, formatSha256Sums(sumItems));
     }
+    if (notes) {
+      const digest = streamFileSha256Sync(tarStage).sha256;
+      mkdirSync(`${stage}.site`);
+      for (const file of ['index.html', 'en.html', 'harness.html', 'robots.txt', 'sitemap.xml', 'llms.txt']) {
+        let body = readFileSync(join(stage, 'scripts/lib/nomoto-site', file), 'utf8');
+        if (file === 'index.html' || file === 'en.html') {
+          // 包内页面参与 tarball 哈希，待压缩包生成后才回填独立的发布页。
+          const marker = /<small>[^<]*SHA-256([：:])\s*<code data-console-checksum([^>]*)>[0-9a-f]{64}<\/code><\/small>/g;
+          if ([...body.matchAll(marker)].length !== 1) throw new ReleaseError(`缺少唯一控制台校验值标记：${file}`);
+          body = body.replace(marker, `<small>SHA-256$1 <code$2>${digest}</code></small>`);
+        }
+        writeFileSync(join(`${stage}.site`, file), body);
+      }
+      writeFileSync(`${stage}.notes`, notes);
+    }
     if (existsSync(target)) renameSync(target, backup);
     renameSync(stage, target);
     if (tarStage) renameSync(tarStage, tarPath);
     if (sumsStage) renameSync(sumsStage, sumsPath);
+    if (notes) {
+      mkdirSync(siteDir, { recursive: true });
+      for (const name of readdirSync(`${stage}.site`)) renameSync(join(`${stage}.site`, name), join(siteDir, name));
+      rmSync(`${stage}.site`, { recursive: true, force: true });
+      renameSync(`${stage}.notes`, notesPath);
+    }
     rmSync(backup, { recursive: true, force: true });
   } catch (error) {
     rmSync(stage, { recursive: true, force: true });
     rmSync(`${stage}.tar.gz`, { force: true });
     rmSync(`${stage}.sha256sums`, { force: true });
+    rmSync(`${stage}.site`, { recursive: true, force: true });
+    rmSync(`${stage}.notes`, { force: true });
     if (existsSync(backup) && !existsSync(target)) renameSync(backup, target);
     throw error;
   }
@@ -260,6 +375,7 @@ export function buildRelease({ sourceRoot, outDir, tarball = false, apk = null, 
     outDir: target,
     tarball: tarball ? tarPath : null,
     ...(sha256sums ? { sha256sums: sumsPath } : {}),
+    ...(notes ? { releaseNotes: notesPath, siteDir } : {}),
     manifest,
     manifestSha256: manifestDigest,
     fileCount: entries.length
@@ -285,7 +401,8 @@ function main() {
       tarball: Boolean(options.tarball),
       apk: options.apk && options.apk !== true ? options.apk : null,
       dmg: options.dmg && options.dmg !== true ? options.dmg : null,
-      sha256sums: Boolean(options.sha256sums)
+      sha256sums: Boolean(options.sha256sums),
+      releaseNotes: Boolean(options['release-notes'])
     });
     if (options.json) console.log(JSON.stringify({ ok: true, ...result }, null, 2));
     else console.log(`发布包已生成：${result.outDir}（${result.fileCount} 个文件，manifest sha256=${result.manifestSha256.slice(0, 12)}）${result.tarball ? `\ntarball：${result.tarball}` : ''}`);

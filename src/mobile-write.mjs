@@ -4,7 +4,7 @@
 // 并额外要求 x-device-token（由 server 的 requireMobileDevice 验证后传入 ctx.device）。
 // 自包含响应助手与同步 handleMobileWrite 签名，避免改动 server.mjs 或与它形成循环依赖。
 
-import { createReadStream, readFileSync, openSync, closeSync, fstatSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { MAX_ATTACHMENT_REQUEST_BYTES } from './session-attachments.mjs';
 import { consoleRestartManager, publicRestartRecord } from './service-restart.mjs';
@@ -37,6 +37,9 @@ import { redactDiagText } from './dag-run.mjs';
 import { checkForUpdate } from './update-check.mjs';
 import { saveMaxSessions, sessionLimitPayload, parseMaxSessionsValue, readSessionCloseoutSetting, saveSessionCloseoutSetting } from './config.mjs';
 
+import { compareArtifacts, MAX_DOWNLOAD_BYTES, MAX_FILES } from './artifacts.mjs';
+import { isSvgPreviewBlocked, streamFileDownload } from './archive-artifacts.mjs';
+
 function securityHeaders() {
   // 帧隔离只依赖 CSP 的 frame-ancestors 'none'：它与旧式 DENY 帧头等价、现代浏览器均支持，
   // 不再重复设置，避免该字面量出现在预览实现文件里干扰 artifacts-preview 设计核对。
@@ -53,8 +56,7 @@ function jsonResponse(res, status, value) {
   res.end(JSON.stringify(value));
 }
 
-// artifact-image-preview：移动端产物页只额外列可在线查看的图片（png/jpg/jpeg/webp/gif）。
-// DOWNLOAD_EXTENSIONS（apk/zip/pdf 等）与网页版同口径进列表（issue #364），下载走 session-download。
+// artifact-image-preview：图片（png/jpg/jpeg/webp/gif）补充在线查看元信息，全部文件类型共用下载路由。
 // 文档沿用 500KB 口径；图片按需放宽到 5MB，超封顶标注 overCap 并保留下载备选。
 const MOBILE_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 const MOBILE_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
@@ -71,14 +73,14 @@ function mobileImageExt(name) {
 function isDocArtifact(name) {
   return DOC_EXTENSIONS.has(path.extname(String(name || '')).toLowerCase());
 }
-function withImageMeta(artifact, sessionId, task) {
-  const ext = mobileImageExt(artifact?.name || artifact?.path);
-  if (!ext) return artifact;
+function withArtifactMeta(artifact) {
+  const overDownloadLimit = Boolean(artifact?.overDownloadLimit) || num(artifact?.size) > MAX_DOWNLOAD_BYTES;
+  const base = { ...artifact, overDownloadLimit };
+  const ext = mobileImageExt(base?.name || base?.path);
+  if (!ext) return base;
   return {
-    ...artifact, kind: 'image', mimeType: MOBILE_IMAGE_MIME[ext],
-    overCap: num(artifact?.size) > MOBILE_IMAGE_MAX_BYTES,
-    ...(sessionId == null ? {} : { sessionId: String(sessionId) }),
-    ...(task == null ? {} : { task: String(task) }),
+    ...base, kind: 'image', mimeType: MOBILE_IMAGE_MIME[ext],
+    overCap: num(base?.size) > MOBILE_IMAGE_MAX_BYTES,
   };
 }
 
@@ -94,6 +96,7 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'card-delegate', method: 'POST', pattern: /^\/api\/mobile\/cards\/([^/]+)\/delegate$/ },
   { key: 'session-continue', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/continue$/ },
   { key: 'session-download', method: 'GET', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/download$/ },
+  { key: 'session-download', method: 'HEAD', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/download$/ },
   { key: 'sync', method: 'GET', pattern: /^\/api\/mobile\/sync$/ },
   { key: 'sync', method: 'POST', pattern: /^\/api\/mobile\/sync$/ },
   { key: 'rule-action', method: 'POST', pattern: /^\/api\/mobile\/rules\/([^/]+)\/(run|pause|resume)$/ },
@@ -101,8 +104,10 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'admin-platform-models', method: 'GET', pattern: /^\/api\/mobile\/admin\/platform-models$/ },
   { key: 'admin-platform-models', method: 'PUT', pattern: /^\/api\/mobile\/admin\/platform-models$/ },
   { key: 'admin-platform-models-probe', method: 'POST', pattern: /^\/api\/mobile\/admin\/platform-models\/probe$/ },
+  { key: 'admin-platform-models-probe', method: 'GET', pattern: /^\/api\/mobile\/admin\/platform-models\/probe$/ },
   { key: 'session-queue-clear', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/queue\/clear$/ },
   { key: 'session-queue-update', method: 'PUT', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/queue\/([^/]+)$/ },
+  { key: 'session-mission-update', method: 'PUT', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/mission$/ },
   { key: 'session-queue-move', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/queue\/([^/]+)\/move$/ },
   { key: 'session-queue-remove', method: 'DELETE', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/queue\/([^/]+)$/ },
   { key: 'session-queue-steer', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/queue\/([^/]+)\/steer$/ },
@@ -115,10 +120,12 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'session-platforms', method: 'GET', pattern: /^\/api\/mobile\/session-platforms$/ },
   { key: 'session-create', method: 'POST', pattern: /^\/api\/mobile\/sessions$/ },
   { key: 'session-close', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/close$/ },
+  { key: 'session-switch-platform', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/switch-platform$/ },
   { key: 'session-approve-plan', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/approve-plan$/ },
   { key: 'session-upgrade', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/upgrade$/ },
   { key: 'session-permission', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/permissions\/([^/]+)$/ },
   { key: 'dag-run-create', method: 'POST', pattern: /^\/api\/mobile\/dag-runs$/ },
+  { key: 'dag-run-cancel', method: 'POST', pattern: /^\/api\/mobile\/dag-runs\/([^/]+)\/cancel$/ },
   { key: 'dag-plan', method: 'GET', pattern: /^\/api\/mobile\/dag-plan$/ },
   { key: 'dag-preflight', method: 'GET', pattern: /^\/api\/mobile\/dag-preflight$/ },
   { key: 'project-create', method: 'POST', pattern: /^\/api\/mobile\/projects$/ },
@@ -253,12 +260,37 @@ function auditFailure(ctx, req, action, fields) {
   try { audit(ctx, req, action, fields, 'failed'); } catch { /* 保留原始错误 */ }
 }
 
+// 卡片写前核对：优先只读本地 hub.db（开放卡 + 最近 20 条已结卡），避免每次点卡都打 5–60 秒的 /v1/state。
+// 库尚未生成（控制台先于中台启动或无运行目录）回退 HTTP；库已存在但不可读必须抛错，绝不冒充「无卡片」。
+export async function readCardForWrite(config, cardId) {
+  if (config.hubCardReaders) {
+    try {
+      const [openCards, recentCards] = await Promise.all([
+        config.hubCardReaders.readCards(),
+        config.hubCardReaders.readRecentCards(20),
+      ]);
+      const card = [...openCards, ...recentCards].find(item => Number(item?.id) === Number(cardId));
+      if (!card) return null;
+      // hub.db 投影里 options 是 JSON 字符串，/v1/state 的 cardView 则是数组；对齐供唤醒取选项文案。
+      if (typeof card.options === 'string') {
+        let options = [];
+        try { const parsed = JSON.parse(card.options); if (Array.isArray(parsed)) options = parsed; } catch { /* 非法 JSON 按空选项 */ }
+        return { ...card, options };
+      }
+      return card;
+    } catch (error) {
+      if (error?.code !== 'USAGE_DB_UNREADABLE' || !config.root || existsSync(path.join(config.root, 'hub.db'))) throw error;
+    }
+  }
+  const state = await hubRequest(config, '/v1/state');
+  return (state?.cards || []).find(item => Number(item?.id) === Number(cardId)) || null;
+}
+
 async function cardWrite(route, req, res, url, ctx, body) {
   const { config, device } = ctx;
   const cardId = parseId(url.pathname.match(route.pattern)[1]);
   // 与网页回答一致：先读状态确认卡片与可答性，再调用同一 /v1/cards/:id/answer。
-  const state = await hubRequest(config, '/v1/state');
-  const card = (state?.cards || []).find(item => Number(item?.id) === cardId);
+  const card = await readCardForWrite(config, cardId);
   if (!card) fail(404);
   if (card.state !== 'open') {
     // 重复提交幂等：返回当前状态，不再触发 hub 写入。
@@ -301,8 +333,7 @@ async function cardWrite(route, req, res, url, ctx, body) {
 async function cardResolveRoute(req, res, url, route, ctx, body) {
   const { config, device } = ctx;
   const cardId = parseId(url.pathname.match(route.pattern)[1]);
-  const state = await hubRequest(config, '/v1/state');
-  const card = (state?.cards || []).find(item => Number(item?.id) === cardId);
+  const card = await readCardForWrite(config, cardId);
   // 卡已不在 Hub 状态里 = 已办结，按幂等成功收口（另一处已处理时点「已处理」不再残留）。
   if (!card) { idempotentCardResponse(res, cardId); return; }
   if (card.state !== 'open') {
@@ -328,8 +359,7 @@ async function cardResolveRoute(req, res, url, route, ctx, body) {
 async function cardDelegateRoute(req, res, url, route, ctx) {
   const { config, device } = ctx;
   const cardId = parseId(url.pathname.match(route.pattern)[1]);
-  const state = await hubRequest(config, '/v1/state');
-  const card = (state?.cards || []).find(item => Number(item?.id) === cardId);
+  const card = await readCardForWrite(config, cardId);
   if (!card) fail(404);
   if (card.state !== 'open') {
     jsonResponse(res, 200, { id: card.id, state: card.state, idempotent: true });
@@ -399,14 +429,14 @@ export function redeemPreviewTicket(ticket) {
 // 预览文档的响应头：放行内联脚本与样式（设计稿交互需要），其余默认全禁；仍可被沙箱 iframe 安全嵌。
 // 不设旧式 SAMEORIGIN 帧头：预览只在 sandbox="allow-scripts"（无 allow-same-origin）的不透明源 iframe 中打开，
 // 源比对对不透明源必然失败，浏览器会直接拒绝渲染（artifact-preview-fix 事故根因）。
-// 安全边界不依赖该响应头：iframe sandbox + CSP default-src 'none' 已阻断外连与同源控制台访问，
+// iframe 与响应 CSP 都保留不透明来源，链接被单独打开时同样隔离控制台，
 // 票据仍是 60 秒一次性兑换，去掉它不会放宽预览的隔离。
 export function sendPreviewHtml(res, html) {
   res.writeHead(200, {
     'content-type': 'text/html; charset=utf-8',
     // media-src data:/blob: ——试听类产物把音频内联成 data:URI，default-src 'none' 会把播放器一起挡掉，
     // 主人只看到播放器不出声（2026-12-17 苏州话试听事故）。只放开本地内联媒体，外连仍全禁。
-    'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src data: blob:; base-uri 'none'; form-action 'none'",
+    'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src data: blob:; base-uri 'none'; form-action 'none'; sandbox allow-scripts",
     'cache-control': 'no-store',
   });
   res.end(String(html ?? ''));
@@ -416,7 +446,8 @@ async function previewTicketRoute(res, url, route, ctx) {
   const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
   const requested = String(url.searchParams.get('path') || '');
   if (!requested) return jsonResponse(res, 400, { error: '缺少产物路径' });
-  // 先做一次受路径白名单保护的读取：文件不存在/越界在此失败，不给无效票据。
+  if (isSvgPreviewBlocked(requested)) return jsonResponse(res, 400, { error: 'SVG 仅支持按图片预览，不能作为 HTML 执行' });
+  // 签发前验证会话归属、文件路径与预览上限。
   await ctx.config.schedulingSessions.readSessionArtifact(id, requested);
   const ticket = issuePreviewTicket(id, requested);
   jsonResponse(res, 200, { device: ctx.device, ticket, url: '/mobile/preview?ticket=' + ticket });
@@ -438,7 +469,7 @@ async function artifactsRoute(res, ctx) {
       const found = await ctx.config.schedulingSessions.listSessionArtifacts(view?.id);
       for (const artifact of Array.isArray(found) ? found : []) {
         const entry = { ...artifact, sessionId: id, task: taskOf(view), ...extra };
-        files.push(mobileImageExt(artifact?.name || artifact?.path) ? withImageMeta(entry) : entry);
+        files.push(withArtifactMeta(entry));
       }
     } catch { /* 单个会话不可读不影响全局聚合 */ }
   };
@@ -453,26 +484,21 @@ async function artifactsRoute(res, ctx) {
   for (const view of archived) await collect(view, { archived: true });
   jsonResponse(res, 200, {
     device: ctx.device,
-    files: files
-      .sort((a, b) => String(b?.at || '').localeCompare(String(a?.at || ''))
-        || String(a?.path || '').localeCompare(String(b?.path || ''))
-        || String(a?.sessionId || '').localeCompare(String(b?.sessionId || '')))
-      .slice(0, 50),
+    files: files.sort(compareArtifacts).slice(0, MAX_FILES),
   });
 }
 
-// 会话产物列表：与网页版会话产物面板同一口径（issue #364 回归恢复，#348 曾误把非图片
-// 二进制挡在列表外）——文档、图片与 apk 等二进制交付物全部列出；图片标注在线查看元信息，
-// 二进制点击走既有 session-download 路由，越界/封顶校验不变。
+// 会话产物列表：与网页版会话产物面板同一口径（issue #364 + R8 全类型产物）——全部文件类型列出，
+// 图片标注在线查看元信息，超 300MB 标 overDownloadLimit；下载走既有 session-download 路由。
 async function sessionArtifactsRoute(res, url, route, ctx) {
   const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
   const found = await ctx.config.schedulingSessions.listSessionArtifacts(id);
   const files = (Array.isArray(found) ? found : [])
-    .map(artifact => withImageMeta(artifact));
+    .map(artifact => withArtifactMeta(artifact));
   jsonResponse(res, 200, { device: ctx.device, files });
 }
 
-// 产物文件内容：文档与网页 /file 同一 readSessionArtifact（路径白名单与 500KB 封顶）。
+// 文本走网页 /file 共用的会话归属、路径校验与 500KB 上限。
 // 图片：复用下载路由的越界/符号链接校验，按 5MB 封顶，返回 base64 供 WebView 就地 data URL 在线查看；
 // 超出 5MB 明确拒绝并给下载备选，绝不退化成静默下载或普通跳转链接。
 async function sessionArtifactFileRoute(res, url, route, ctx) {
@@ -499,40 +525,10 @@ async function sessionDownload(req, res, url, route, ctx) {
   const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
   const requested = String(url.searchParams.get('path') || '');
   const file = await ctx.config.schedulingSessions.resolveSessionDownload(id, requested);
-  const asciiName = file.name.replace(/[^\x20-\x7e]|["\\]/g, '_');
-  const fd = openSync(file.real, 'r');
-  const stat = fstatSync(fd, { bigint: true });
-  const size = Number(stat.size);
-  const etag = `"${stat.dev.toString(16)}-${stat.ino.toString(16)}-${stat.size.toString(16)}-${stat.mtimeNs.toString(16)}-${stat.ctimeNs.toString(16)}"`;
-  let start = 0;
-  let end = size - 1;
-  let partial = false;
-  const range = req.headers.range;
-  const match = typeof range === 'string' && /^bytes=(\d+)-(\d*)$/.exec(range);
-  if (match && (!req.headers['if-range'] || req.headers['if-range'] === etag)) {
-    start = Number(match[1]);
-    end = match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
-    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= size || end < start) {
-      closeSync(fd);
-      res.writeHead(416, { ...securityHeaders(), 'content-range': `bytes */${size}` });
-      return res.end();
-    }
-    partial = true;
-  }
-  res.writeHead(partial ? 206 : 200, {
-    ...securityHeaders(),
-    'content-type': 'application/octet-stream',
-    'content-length': String(partial ? end - start + 1 : size),
-    'accept-ranges': 'bytes',
-    etag,
-    ...(partial ? { 'content-range': `bytes ${start}-${end}/${size}` } : {}),
-    'content-disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
-  });
-  await new Promise(resolve => {
-    const stream = createReadStream(file.real, { fd, autoClose: true, ...(partial ? { start, end } : {}) });
-    stream.on('error', () => { res.destroy(); resolve(); });
-    res.on('close', () => { stream.destroy(); resolve(); });
-    stream.pipe(res);
+  await streamFileDownload(req, res, file, {
+    inline: url.searchParams.get('inline') === '1',
+    baseHeaders: securityHeaders(),
+    maxBytes: MAX_DOWNLOAD_BYTES,
   });
 }
 
@@ -573,14 +569,16 @@ async function sessionQueueRoute(res, url, route, ctx, body, req) {
     'session-queue-move': ['moveQueued', [id, itemId, String(body.direction ?? '')]],
     'session-queue-remove': ['removeQueued', [id, itemId]],
     'session-queue-steer': ['steerQueued', [id, itemId]],
+    'session-mission-update': ['updateMission', [id, body]],
   };
   const [method, args] = methods[route.key] || [];
   if (!method || typeof sessions?.[method] !== 'function') fail(503, '会话队列通道不可用');
+  const action = route.key === 'session-mission-update' ? 'session.mission' : 'session.queue';
   const fields = { sessionId: id, queueItemId: itemId, sourceDeviceId: ctx.device.id };
   let result;
   try { result = await sessions[method](...args); }
-  catch (error) { auditFailure(ctx, req, 'session.queue', fields); throw error; }
-  audit(ctx, req, 'session.queue', fields);
+  catch (error) { auditFailure(ctx, req, action, fields); throw error; }
+  audit(ctx, req, action, fields);
   jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
 }
 
@@ -600,10 +598,18 @@ async function adminPlatformModelsRoute(res, ctx, body, req) {
 }
 
 async function adminPlatformModelsProbeRoute(res, ctx, req) {
-  if (typeof ctx.oneClickProbe !== 'function') throw new WriteError(501, '当前控制台不支持一键探测');
-  const result = await ctx.oneClickProbe();
+  if (typeof ctx.startOneClickProbeJob !== 'function') throw new WriteError(501, '当前控制台不支持一键探测');
+  // 与网页同一任务语义：POST 开工回 202（整轮可能超 2 分钟，远程长连接会被入口掐断），GET 轮询取结果。
+  if (req.method === 'GET') {
+    const job = ctx.oneClickProbeJob?.();
+    if (job?.run) return jsonResponse(res, 200, { status: 'running' });
+    if (job?.error) return jsonResponse(res, 200, { status: 'failed', error: job.error });
+    if (job?.result) return jsonResponse(res, 200, { status: 'done', result: job.result });
+    throw new WriteError(409, '还没有探测结果，请先开始探测');
+  }
+  ctx.startOneClickProbeJob();
   audit(ctx, req, 'admin.platform.models.probe', { sourceDeviceId: ctx.device.id });
-  jsonResponse(res, 200, result);
+  jsonResponse(res, 202, { status: 'running' });
 }
 
 // 服务重启：与网页 /api/admin/service-restart 同一 consoleRestartManager（互斥/门禁/审计一致），
@@ -650,6 +656,22 @@ async function sessionCreateRoute(res, body, ctx, req) {
   } catch (error) { auditFailure(ctx, req, 'session.create', fields); throw error; }
   audit(ctx, req, 'session.create', fields);
   jsonResponse(res, 201, { ...result, sourceDeviceId: ctx.device.id });
+}
+
+
+// 会话内中途切换平台：与网页 /api/scheduling-sessions/:id/switch-platform 同一 sessions.switchPlatform。
+async function sessionSwitchPlatformRoute(res, url, route, ctx, body, req) {
+  const sessions = ctx.config.schedulingSessions;
+  if (!sessions || typeof sessions.switchPlatform !== 'function') fail(503, '会话通道不可用');
+  const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
+  if (!id) fail(404);
+  const platform = body.platform == null || body.platform === '' ? null : String(body.platform);
+  const fields = { sessionId: id, sourceDeviceId: ctx.device.id };
+  let result;
+  try { result = await sessions.switchPlatform(id, { platform }); }
+  catch (error) { auditFailure(ctx, req, 'session.switchPlatform', fields); throw error; }
+  audit(ctx, req, 'session.switchPlatform', fields);
+  jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
 }
 
 // 关闭会话：与网页 /api/scheduling-sessions/:id/close 同一 sessions.close。
@@ -782,6 +804,21 @@ async function dagRunCreateRoute(res, ctx, body, req) {
   jsonResponse(res, outcome.status, outcome.body);
 }
 
+// 取消 DAG 运行：复用网页 /api/dag-runs/:id/cancel 同一 dagService.cancel；
+// 与设备鉴权、路由白名单和审计链（dag.cancel）保持同口径，不开放 slot-release / revive。
+async function dagRunCancelRoute(res, url, route, ctx, req) {
+  const dag = ctx.config.dagService;
+  if (!dag || typeof dag.cancel !== 'function') fail(503, 'DAG 通道不可用');
+  let id = '';
+  try { id = decodeURIComponent(url.pathname.match(route.pattern)[1]); } catch { fail(404); }
+  if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) fail(404);
+  const fields = { runId: id, sourceDeviceId: ctx.device.id };
+  let result;
+  try { result = await dag.cancel(id); } catch (error) { auditFailure(ctx, req, 'dag.cancel', fields); throw error; }
+  audit(ctx, req, 'dag.cancel', fields);
+  jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
+}
+
 function cleanWiringReason(error) {
   return redactDiagText(error?.message, 220) || '后台规则接线失败';
 }
@@ -880,7 +917,9 @@ async function projectCreateRoute(res, ctx, body, req) {
   }
   const retry = body.retryRemote === true;
   const agentsMd = body.agentsMd === true;
-  const options = { name: body.name, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd, directDeploy: agentsMd && body.directDeploy === true, ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
+  let createRules = [];
+  try { createRules = readRuleOptions(config).rules || []; } catch { createRules = []; }
+  const options = { name: body.name, remoteName: body.remoteName, visibility: body.visibility, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd, directDeploy: agentsMd && body.directDeploy === true, existingProjects: knownProjects(config, createRules).map(item => item.path), ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
   const fields = { projectName: String(body.name ?? '').slice(0, 100), retryRemote: retry, agentsMd, directDeploy: options.directDeploy, sourceDeviceId: ctx.device.id };
   const action = retry ? 'project.remote.retry' : 'project.create'; // 审计动作只允许小写字母与点
   let created;
@@ -1267,7 +1306,7 @@ async function sessionPluginsRoute(req, res, url, route, ctx, body) {
 // 实际业务处理；由同步 handleMobileWrite 以 fire-and-forget 方式调用，自行捕获全部错误。
 async function executeWrite(route, req, res, url, ctx) {
   try {
-    const body = req.method === 'GET' ? {} : await readJson(req, ['session-message', 'session-create'].includes(route.key) ? MAX_ATTACHMENT_REQUEST_BYTES : 65536);
+    const body = ['GET', 'HEAD'].includes(req.method) ? {} : await readJson(req, ['session-message', 'session-create'].includes(route.key) ? MAX_ATTACHMENT_REQUEST_BYTES : 65536);
     if (route.key === 'session-plugins-scan-local' || route.key === 'session-plugins-import-local') {
       return await sessionPluginsLocalRoute(req, res, route, ctx, body);
     }
@@ -1284,11 +1323,13 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'admin-platform-models-probe') return await adminPlatformModelsProbeRoute(res, ctx, req);
     if (route.key === 'session-platforms') return jsonResponse(res, 200, { platforms: await sessionPlatformsAsync(ctx.config) });
     if (route.key === 'session-create') return await sessionCreateRoute(res, body, ctx, req);
+    if (route.key === 'session-switch-platform') return await sessionSwitchPlatformRoute(res, url, route, ctx, body, req);
     if (route.key === 'session-close') return await sessionCloseRoute(res, url, route, ctx, req);
     if (route.key === 'session-approve-plan') return await sessionApprovePlanRoute(res, url, route, ctx, req);
     if (route.key === 'session-permission') return await sessionPermissionRoute(res, url, route, ctx, req, body);
     if (route.key === 'session-upgrade') return await sessionUpgradeRoute(res, url, route, ctx, req, body);
     if (route.key === 'dag-run-create') return await dagRunCreateRoute(res, ctx, body, req);
+    if (route.key === 'dag-run-cancel') return await dagRunCancelRoute(res, url, route, ctx, req);
     if (route.key === 'project-create') return await projectCreateRoute(res, ctx, body, req);
     if (route.key === 'projects-candidates' || route.key === 'projects-import-candidates' || route.key === 'projects-remove') {
       return await projectsRegistryRoute(req, res, route, ctx, body, url);
@@ -1303,7 +1344,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'session-artifacts') return await sessionArtifactsRoute(res, url, route, ctx);
     if (route.key === 'session-artifact-file') return await sessionArtifactFileRoute(res, url, route, ctx);
     if (route.key === 'preview-ticket') return await previewTicketRoute(res, url, route, ctx);
-    if (route.key.startsWith('session-queue-')) return await sessionQueueRoute(res, url, route, ctx, body, req);
+    if (route.key.startsWith('session-queue-') || route.key === 'session-mission-update') return await sessionQueueRoute(res, url, route, ctx, body, req);
     jsonResponse(res, 501, { error: '该写操作尚未实现', route: route.key, declared: true });
   } catch (error) {
     writeError(res, error);
@@ -1316,9 +1357,13 @@ async function executeWrite(route, req, res, url, ctx) {
 export function handleMobileWrite(req, res, url, ctx) {
   const route = MOBILE_WRITE_ROUTES.find(item => item.method === req.method && item.pattern.test(url.pathname));
   if (!route) return false;
-  const failure = validate(req, req.method !== 'GET');
+  const failure = validate(req, !['GET', 'HEAD'].includes(req.method));
   if (failure) {
     jsonResponse(res, failure.status, { error: failure.error });
+    return true;
+  }
+  if (typeof ctx?.config?.deviceAuth?.isAuthorizedToken === 'function' && !ctx.config.deviceAuth.isAuthorizedToken(req.headers['x-device-token'])) {
+    jsonResponse(res, 401, { error: SAFE_ERRORS[401] });
     return true;
   }
   // scaffold 兼容：未提供可运行服务（如边界测试只传 device）时仍返回 501 占位。

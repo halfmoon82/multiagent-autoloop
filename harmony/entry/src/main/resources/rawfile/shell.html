@@ -8,70 +8,74 @@
   <link rel="stylesheet" href="./shell.css">
 </head>
 <body>
-  <header id="tabbar" class="hm-tabbar" aria-label="多控制台保活标签栏">
-    <button id="outer-console-capsule" class="console-capsule" type="button" data-console-capsule aria-label="切换控制台" hidden>
-      <span id="outer-console-label">未绑定控制台</span>
-      <span aria-hidden="true">▾</span>
-    </button>
-    <div id="tabs-list" class="tabs-list" role="tablist"></div>
-    <span id="active-route-badge" class="badge muted" data-route-badge hidden>点对点直连</span>
-    <button id="btn-go-bind" class="add-tab" type="button">＋ 添加 / 打开控制台</button>
-    <button id="btn-downloads" class="dl-entry" type="button" title="下载内容" aria-label="下载内容" aria-expanded="false" aria-controls="downloads-popup">
-      <span class="dl-arrow" aria-hidden="true">↓</span>
-    </button>
-    <button id="btn-notify-perm" class="notify-perm-pill" type="button" data-permission="unknown">通知：待核实</button>
-    <button id="btn-device-prefs" class="prefs-btn" type="button" aria-label="设备与偏好" title="设备与偏好（本机设置）">⚙ 设备与偏好</button>
+  <header id="tabbar" class="hm-tabbar" aria-label="控制台与本机设置">
+    <select id="shell-console-select" aria-label="切换控制台"></select>
+    <button id="btn-downloads" class="btn-sm" type="button" title="下载内容" aria-label="下载内容" aria-controls="downloads-popup">下载</button>
+    <button id="btn-notify-perm" class="notify-perm-pill" type="button" data-permission="unknown">通知</button>
+    <button id="btn-device-prefs" class="prefs-btn" type="button" aria-label="设备与偏好" title="设备与偏好（本机设置）">设置</button>
   </header>
 
   <div id="offline-banner" class="banner err shell-banner" role="alert" data-keepalive-banner hidden>
-    <span id="offline-banner-text">当前控制台离线，其他在线控制台标签不受影响。</span>
+    <span id="offline-banner-text">控制台没有回应，其他在线控制台标签不受影响。</span>
     <button id="btn-retry-tab" class="btn-sm" type="button">立即重试</button>
+    <button id="btn-switch-tab" class="btn-sm" type="button">切换主机</button>
   </div>
 
   <main id="shell-stage" class="shell-stage">
-    <section id="view-locked" class="bind-shell" aria-label="生物识别解锁" hidden>
-      <h1 class="bind-heading">解锁 NoMoTo</h1>
-      <p class="subtle">使用鸿蒙面容或指纹验证后访问已绑定控制台。</p>
-      <button id="btn-unlock-biometric" type="button" class="btn-sm primary">面容 / 指纹解锁</button>
+    <section id="view-startup-loading" class="bind-shell" aria-label="正在载入本机设置" hidden>
+      <h1 class="bind-heading">正在载入本机设置…</h1>
+    </section>
+
+    <section id="view-startup-guide" class="bind-shell" aria-label="启动锁设置引导" hidden>
+      <div class="box-inner">
+        <h1 class="bind-heading">开启启动锁，保护控制台</h1>
+        <p class="subtle">开启后，每次打开 App 都需使用系统指纹、人脸或锁屏密码验证才能进入。</p>
+        <p class="subtle">提示：未开启时，任何能打开本 App 的人都能直接进入您的控制台。</p>
+        <div class="startup-guide-actions">
+          <button id="btn-startup-lock-enable" type="button" class="btn-sm primary">开启启动锁（需验证一次）</button>
+          <button id="btn-startup-lock-skip" type="button" class="btn-sm">暂不开启，直接进入主界面</button>
+        </div>
+        <p id="startup-guide-status" class="status-line" role="status"></p>
+      </div>
+    </section>
+
+    <section id="view-locked" class="bind-shell" aria-label="系统验证解锁" hidden>
+      <button id="btn-unlock-biometric" type="button" class="btn-sm primary">使用系统验证解锁</button>
       <p id="unlock-status" class="status-line" role="status"></p>
     </section>
 
-    <section id="view-bind-console" class="bind-shell" aria-label="三合一绑定控制台">
-      <h1 class="bind-heading">绑定或打开控制台</h1>
-      <p class="subtle">支持同 Wi-Fi 6 位加密对位码、鸿蒙扫码/选图识码、粘贴完整备用绑定码（进程内用户态直连，不占系统全局网络扩展）。</p>
+    <section id="view-bind-console" class="bind-shell" aria-label="添加控制台">
+      <h1 class="bind-heading">添加控制台</h1>
 
       <div id="bound-consoles-box" class="box-inner" hidden>
-        <h2>已绑定控制台（共享保活连接池）</h2>
+        <h2>已绑定控制台</h2>
         <div id="console-list" class="p-list"></div>
       </div>
 
-      <div class="box-inner" data-wifi-6digit-client>
-        <strong>① 同 Wi-Fi 自动发现输 6 位对位码</strong>
+      <div class="bind-modes" role="tablist" aria-label="连接方式">
+        <button id="bind-mode-wifi" class="btn-sm active" type="button" role="tab" aria-selected="true" aria-controls="bind-wifi">同一 Wi-Fi</button>
+        <button id="bind-mode-remote" class="btn-sm" type="button" role="tab" aria-selected="false" aria-controls="bind-form">远程连接</button>
+      </div>
+      <div id="bind-wifi" class="box-inner" data-wifi-6digit-client role="tabpanel">
+        <label for="input-wifi-pin">6 位对位码</label>
         <div class="bind-actions">
-          <button id="btn-wifi-discover" class="btn-sm" type="button">扫描同 Wi-Fi 控制台</button>
-          <input id="input-wifi-pin" type="text" inputmode="numeric" maxlength="7" placeholder="输入 6 位对位码" autocomplete="off">
-          <button id="btn-wifi-bind" class="btn-sm primary" type="button">6 位码一键绑定</button>
+          <input id="input-wifi-pin" type="text" inputmode="numeric" maxlength="7" placeholder="输入 6 位数字" autocomplete="off">
+          <button id="btn-wifi-bind" class="btn-sm primary" type="button">连接</button>
         </div>
       </div>
 
-      <form id="bind-form" class="bind-form" novalidate>
+      <input id="input-device-name" type="hidden" value="HUAWEI Pura X Max">
+      <input id="input-console-alias" type="hidden" value="">
+      <form id="bind-form" class="bind-form" novalidate role="tabpanel" hidden>
         <div class="field">
-          <label for="input-device-name">设备名称</label>
-          <input id="input-device-name" type="text" maxlength="80" placeholder="HUAWEI Pura X Max" autocomplete="off">
-        </div>
-        <div class="field">
-          <label for="input-bind-code">② / ③ 完整备用绑定码或二维码内容（autoloop://bind?... 或自有域名绑定串）</label>
-          <input id="input-bind-code" type="text" placeholder="粘贴完整备用绑定码，或点下方扫码/选截图" autocomplete="off">
-        </div>
-        <div class="field">
-          <label for="input-console-alias">控制台别名（可选）</label>
-          <input id="input-console-alias" type="text" maxlength="40" placeholder="家里 Mac Studio / 公司主力机" autocomplete="off">
+          <label for="input-bind-code">远程绑定码</label>
+          <input id="input-bind-code" type="text" placeholder="粘贴绑定码" autocomplete="off">
         </div>
         <div class="bind-actions" data-backup-bind-paste>
-          <button id="btn-paste-bind" class="btn-sm" type="button">粘贴完整备用码连接</button>
-          <button id="btn-scan-qr" class="btn-sm" type="button">相机扫码</button>
-          <button id="btn-pick-qr" class="btn-sm" type="button">相册选截图识码</button>
-          <button id="btn-bind-submit" class="btn-sm primary" type="submit">绑定并在保活标签打开</button>
+          <button id="btn-paste-bind" class="btn-sm" type="button">粘贴</button>
+          <button id="btn-scan-qr" class="btn-sm" type="button">扫码</button>
+          <button id="btn-pick-qr" class="btn-sm" type="button" data-action="pick-qr-image">选择图片</button>
+          <button id="btn-bind-submit" class="btn-sm primary" type="submit">连接</button>
         </div>
       </form>
       <div id="bind-status" class="status-line" role="status"></div>
@@ -94,16 +98,19 @@
       <button id="btn-prefs-close" class="btn-sm" type="button" aria-label="关闭设备与偏好">关闭</button>
     </div>
     <div class="box-inner">
-      <label class="toggle-row">
-        <input id="chk-biometric" type="checkbox" checked>
-        <span>启用鸿蒙面容 / 指纹解锁门禁（硬件安全存储隔离每台控制台令牌）</span>
+      <label class="toggle-row" for="chk-startup-lock">
+        <span>启动锁（每次冷启动需面容、指纹或锁屏密码验证）</span>
+        <input id="chk-startup-lock" type="checkbox">
       </label>
+      <p id="startup-lock-pref-status" class="status-line" role="status"></p>
       <label class="toggle-row" for="sel-font-scale">
         <span>字号缩放</span>
         <select id="sel-font-scale">
-          <option value="0.95">紧凑 (95%)</option>
-          <option value="1" selected>标准 (100%)</option>
-          <option value="1.1">舒适 (110%)</option>
+          <option value="0.95">95%</option>
+          <option value="1" selected>100%</option>
+          <option value="1.15">115%</option>
+          <option value="1.25">125%</option>
+          <option value="1.35">135%</option>
         </select>
       </label>
     </div>
@@ -115,6 +122,23 @@
       <strong>鸿蒙客户端版本与更新检查（harmony-v）</strong>
       <p id="harmony-update-status" class="subtle">包名 cool.autoloop.console.hm · 当前为个人内部分发构建</p>
       <button id="btn-harmony-check-update" class="btn-sm primary" type="button">检查鸿蒙客户端更新</button>
+    </div>
+  </aside>
+
+
+  <aside id="artifact-preview-panel" class="dl-popup artifact-preview-popup" aria-label="产物预览" hidden>
+    <div class="dl-popup-head">
+      <h3 id="artifact-preview-title">产物预览</h3>
+      <div class="bind-actions">
+        <button id="btn-artifact-preview-download" class="btn-sm primary" type="button">下载此文件</button>
+        <button id="btn-artifact-preview-close" class="btn-sm" type="button" aria-label="关闭产物预览">关闭</button>
+      </div>
+    </div>
+    <p id="artifact-preview-status" class="subtle" role="status" hidden></p>
+    <div class="artifact-preview-body">
+      <iframe id="artifact-preview-frame" class="artifact-preview-frame" sandbox="allow-scripts" title="HTML 产物预览" hidden></iframe>
+      <img id="artifact-preview-image" class="artifact-preview-image" alt="图片产物预览" hidden>
+      <pre id="artifact-preview-text" class="artifact-preview-text" hidden></pre>
     </div>
   </aside>
 

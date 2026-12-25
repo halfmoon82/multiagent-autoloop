@@ -115,6 +115,15 @@ test('BiometricPrompt 必须在主线程创建与展示（Capacitor 插件方法
   assert.ok(src.indexOf('prompt.authenticate(') > ui, 'prompt.authenticate 必须在 runOnUiThread 回调内');
 });
 
+test('仅在系统明确无锁屏密码且无可用生物识别时自动放行', () => {
+  const src = readAuth('AutoLoopBiometric.java');
+  assert.match(src, /isDeviceSecure\s*\(\)/);
+  assert.match(src, /BIOMETRIC_ERROR_NO_HARDWARE/);
+  assert.match(src, /BIOMETRIC_ERROR_NONE_ENROLLED/);
+  assert.match(src, /nativeIsUnprotected\s*\(/);
+  assert.match(readAuth('AutoLoopBridge.java'), /isUnprotected:function/);
+});
+
 test('生物识别桥把成功映射为 true、取消/失败映射为 false，不放行', () => {
   const src = readAuth('AutoLoopBridge.java');
   assert.match(src, /BIOMETRIC_SHIM/);
@@ -220,4 +229,18 @@ test('注入名与 H5 使用方逐字一致：Biometric / SecureStorage / Downlo
   assert.match(bridge, /window\.AutoloopSecureStorage\s*=/);
   assert.match(bridge, /window\.AutoloopBiometric\s*=/);
   assert.match(bridge, /window\.AutoloopDownload\s*=/);
+});
+
+test('官方 VPN 产物下载：原生桥支持点对点直连探测回退中转，并按 consoleId 读取分域凭证', () => {
+  const vpn = read('mobile/app/native/java/cool/autoloop/console/vpn/AutoLoopVpnBridge.java');
+  assert.match(vpn, /void\s+downloadArtifact\s*\(\s*PluginCall\s+call\s*\)/);
+  assert.match(vpn, /isPrivateIpv4Literal/);
+  assert.match(vpn, /\/v1\/relay\//);
+  assert.match(vpn, /x-vpn-peer-fp/);
+  assert.match(vpn, /x-device-install-id/);
+  assert.match(vpn, /DIRECTORY_DOWNLOADS/);
+  assert.match(vpn, /AutoLoopSecureStorage\.readTokenForConsole/);
+  const storage = readAuth('AutoLoopSecureStorage.java');
+  assert.match(storage, /readTokenForConsole/);
+  assert.match(storage, /con_\[0-9a-f\]/);
 });

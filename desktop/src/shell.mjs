@@ -11,6 +11,18 @@ export function isValidBindCodeText(raw) {
   if (BIND_SCHEME_RE.test(value) || BIND_BARE_RE.test(value)) return true;
   try {
     const url = new URL(value);
+    if (value.startsWith('autoloop://bind?')) {
+      const keys = [...url.searchParams.keys()];
+      const required = ['route', 'peer', 'fp', 'token'];
+      if (!url.username && !url.password && !url.hash && keys.length === required.length
+        && required.every(key => keys.filter(item => item === key).length === 1)
+        && required.slice(0, 3).every(key => Boolean(url.searchParams.get(key)?.trim()))
+        && /^[0-9a-f]{64}$/.test(url.searchParams.get('token') || '')) {
+        const routeUrl = new URL(url.searchParams.get('route').trim().replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:'));
+        return ['http:', 'https:'].includes(routeUrl.protocol) && !routeUrl.username && !routeUrl.password && routeUrl.pathname === '/' && !routeUrl.search && !routeUrl.hash;
+      }
+      return false;
+    }
     const hashMatch = /^#bind=([0-9a-f]{64})$/.exec(url.hash);
     return Boolean(hashMatch && !url.username && !url.password && value === `${url.origin}/mobile/${url.hash}`);
   } catch {
@@ -39,6 +51,11 @@ async function detectQrTextsFromBitmap(source) {
     return (Array.isArray(barcodes) ? barcodes : []).map(item => String(item?.rawValue || '')).filter(Boolean);
   }
   throw new Error('BARCODE_UNSUPPORTED');
+}
+
+export function unbindConfirmStep(currentArmedId, clickedId) {
+  if (currentArmedId === clickedId) return { armedId: null, confirmed: true };
+  return { armedId: clickedId, confirmed: false };
 }
 
 export function formatShellPermissionState(permission, uiMode = 'tabs', detail = null) {
@@ -178,8 +195,16 @@ function mountShellUi() {
     offlineBanner: $('offline-banner'),
     offlineBannerText: $('offline-banner-text'),
     btnRetryTab: $('btn-retry-tab'),
+    btnSwitchTab: $('btn-switch-tab'),
     stage: $('shell-stage'),
     viewLocked: $('view-locked'),
+    viewStartupGuide: $('view-startup-guide'),
+    startupGuideEnable: $('startup-guide-enable'),
+    startupGuideSkip: $('startup-guide-skip'),
+    startupGuideStatus: $('startup-guide-status'),
+    chkStartupLock: $('chk-startup-lock'),
+    selFontScale: $('sel-font-scale'),
+    startupLockStatus: $('startup-lock-status'),
     unlock: $('unlock-app'),
     unlockStatus: $('unlock-status'),
     viewFirst: $('view-bind-first'),
@@ -230,6 +255,12 @@ function mountShellUi() {
   };
 
   let currentState = null;
+  let pendingUnbindId = null;
+  let unbindConfirmTimer = null;
+  const clearUnbindConfirm = () => {
+    if (unbindConfirmTimer) clearTimeout(unbindConfirmTimer);
+    unbindConfirmTimer = null;
+  };
   let activeScanStop = null;
   let downloadsFeedbackTimer = null;
   let lastDownloadsStructureKey = '';
@@ -504,11 +535,11 @@ function mountShellUi() {
       tabEl.dataset.console = tab.consoleId;
 
       const dot = document.createElement('span');
-      dot.className = `dot ${tab.status === 'offline' ? 'err' : 'ok'}`;
+      dot.className = `dot ${tab.alert ? 'err' : 'ok'}`;
       tabEl.appendChild(dot);
 
       const label = document.createElement('span');
-      label.textContent = tab.status === 'offline' ? `${tab.name}（离线）` : tab.name;
+      label.textContent = tab.alert ? `${tab.name}（离线）` : tab.name;
       tabEl.appendChild(label);
 
       if (tab.unreadCount > 0) {
@@ -552,7 +583,7 @@ function mountShellUi() {
       titleLine.className = 'p-title-line';
 
       const dot = document.createElement('span');
-      dot.className = `dot ${item.status === 'offline' ? 'err' : item.tabOpen ? 'ok' : 'warn'}`;
+      dot.className = `dot ${item.alert ? 'err' : item.tabOpen ? 'ok' : 'warn'}`;
       titleLine.appendChild(dot);
 
       const strong = document.createElement('strong');
@@ -560,8 +591,8 @@ function mountShellUi() {
       titleLine.appendChild(strong);
 
       const badge = document.createElement('span');
-      badge.className = `badge ${item.status === 'offline' ? 'err' : item.tabOpen ? 'ok' : 'muted'}`;
-      badge.textContent = item.status === 'offline' ? '离线' : (item.tabOpen ? '已开标签' : '未开标签');
+      badge.className = `badge ${item.alert ? 'err' : item.tabOpen ? 'ok' : 'muted'}`;
+      badge.textContent = item.alert ? '离线' : (item.tabOpen ? '已开标签' : '未开标签');
       titleLine.appendChild(badge);
       meta.appendChild(titleLine);
 
@@ -585,9 +616,24 @@ function mountShellUi() {
       const unbindBtn = document.createElement('button');
       unbindBtn.type = 'button';
       unbindBtn.className = 'btn-sm danger-text';
-      unbindBtn.textContent = '解绑';
-      unbindBtn.addEventListener('click', () => {
-        void controller.unbindConsole(item.id);
+      const armed = pendingUnbindId === item.id;
+      unbindBtn.dataset.confirm = armed ? '1' : '';
+      unbindBtn.textContent = armed ? '确认解绑？' : '解绑';
+      unbindBtn.addEventListener('click', async () => {
+        const step = unbindConfirmStep(pendingUnbindId, item.id);
+        clearUnbindConfirm();
+        pendingUnbindId = step.armedId;
+        if (!step.confirmed) {
+          unbindConfirmTimer = setTimeout(() => {
+            pendingUnbindId = null;
+            unbindConfirmTimer = null;
+            if (currentState) renderConsoleList(currentState);
+          }, 4000);
+          renderConsoleList(currentState);
+          return;
+        }
+        try { await controller.unbindConsole(item.id); } catch { /* 解绑失败保留列表供重试 */ }
+        if (currentState) renderConsoleList(currentState);
       });
       actions.appendChild(unbindBtn);
 
@@ -683,7 +729,10 @@ function mountShellUi() {
     els.chkLaunchLogin.checked = Boolean(state.settings?.launchAtLogin);
 
     const hasBindings = (state.consoles || []).length > 0;
-    els.btnGoBind.hidden = !hasBindings || state.uiMode === 'locked';
+    els.btnGoBind.hidden = !hasBindings || state.uiMode === 'locked' || state.uiMode === 'startup-guide';
+    els.tabbar.hidden = state.uiMode === 'locked' || state.uiMode === 'startup-guide';
+    if (els.chkStartupLock && document.activeElement !== els.chkStartupLock) els.chkStartupLock.checked = Boolean(state.settings?.startupLockEnabled);
+    if (els.selFontScale && document.activeElement !== els.selFontScale) els.selFontScale.value = String(state.settings?.fontScale || 1);
     renderTabs(state);
     renderDownloads(state);
 
@@ -697,7 +746,7 @@ function mountShellUi() {
       els.btnNotifyPerm.textContent = permView.pillText;
     }
     els.notifyBanner.dataset.state = permView.state;
-    els.notifyBanner.hidden = !permView.showBanner;
+    els.notifyBanner.hidden = !permView.showBanner || state.uiMode === 'locked' || state.uiMode === 'startup-guide';
     if (els.notifyBannerText && permView.bannerText) {
       els.notifyBannerText.textContent = permView.bannerText;
     }
@@ -706,14 +755,18 @@ function mountShellUi() {
     }
 
     const activeTab = (state.tabs || []).find(t => t.active) || null;
-    const showOffline = state.uiMode === 'tabs' && activeTab && activeTab.status === 'offline';
+    // 离线计时统一（PRD R1）：连续约 15 秒没有成功响应才出横幅，按原因写这台电脑没有网络或控制台没有回应。
+    const showOffline = state.uiMode === 'tabs' && activeTab && Boolean(activeTab.alert);
     els.offlineBanner.hidden = !showOffline;
     if (showOffline) {
-      els.offlineBannerText.textContent = `无法连接「${activeTab.name}」：${activeTab.lastError || '网络超时，正在自动重连'}。其他标签页不受影响。`;
+      els.offlineBannerText.textContent = activeTab.alert === 'network'
+        ? '这台电脑没有网络：请检查 Wi-Fi 或网线，恢复后自动刷新。其他标签页不受影响。'
+        : `控制台没有回应：${activeTab.name} 已 15 秒无响应，可能休眠、断电或断网。其他标签页不受影响。`;
     }
 
     els.viewFirst.hidden = state.uiMode !== 'bind-first';
     els.viewLocked.hidden = state.uiMode !== 'locked';
+    els.viewStartupGuide.hidden = state.uiMode !== 'startup-guide';
     els.viewMulti.hidden = state.uiMode !== 'manage';
     els.stage.hidden = state.uiMode === 'tabs';
     if (state.uiMode === 'manage') {
@@ -750,12 +803,11 @@ function mountShellUi() {
       try {
         await controller.submitBind({
           bindCode: codeInput.value,
-          fallbackOrigin: originInput.value,
+          fallbackOrigin: '',
           deviceName: deviceInput.value,
           consoleName: nameInput.value,
         });
         codeInput.value = '';
-        originInput.value = '';
         nameInput.value = '';
         setStatus(statusEl, '绑定成功，已在新标签打开控制台');
       } catch (error) {
@@ -885,6 +937,38 @@ function mountShellUi() {
   els.btnOpenNotifySettings.addEventListener('click', () => { void controller.openNotificationSettings(); });
   els.btnRetryTab.addEventListener('click', () => {
     if (currentState?.activeConsoleId) void controller.reconnectTab(currentState.activeConsoleId);
+  });
+  els.btnSwitchTab?.addEventListener('click', () => { void controller.showManageView(); });
+  els.startupGuideEnable?.addEventListener('click', async () => {
+    els.startupGuideEnable.disabled = true;
+    els.startupGuideSkip.disabled = true;
+    setStatus(els.startupGuideStatus, '正在调起系统验证…');
+    try {
+      const res = await api.setLocalPreferences?.({ startupLockEnabled: true });
+      if (!res?.ok) setStatus(els.startupGuideStatus, res?.error || '未完成验证，启动锁未开启', true);
+      else setStatus(els.startupGuideStatus, '');
+    } catch { setStatus(els.startupGuideStatus, '无法打开系统验证，请重试。', true); }
+    finally { els.startupGuideEnable.disabled = false; els.startupGuideSkip.disabled = false; }
+  });
+  els.startupGuideSkip?.addEventListener('click', async () => {
+    els.startupGuideSkip.disabled = true;
+    try { await api.setLocalPreferences?.({ startupLockSkip: true }); }
+    catch { setStatus(els.startupGuideStatus, '保存本机偏好失败，请重试。', true); }
+    finally { els.startupGuideSkip.disabled = false; }
+  });
+  els.chkStartupLock?.addEventListener('change', async () => {
+    setStatus(els.startupLockStatus, '');
+    try {
+      const res = await api.setLocalPreferences?.({ startupLockEnabled: Boolean(els.chkStartupLock.checked) });
+      if (!res?.ok) {
+        els.chkStartupLock.checked = Boolean(res?.settings?.startupLockEnabled);
+        setStatus(els.startupLockStatus, res?.error || '未完成验证，启动锁未开启', true);
+      }
+    } catch { setStatus(els.startupLockStatus, '设置失败，请重试。', true); }
+  });
+  els.selFontScale?.addEventListener('change', async () => {
+    try { await api.setLocalPreferences?.({ fontScale: Number(els.selFontScale.value) }); }
+    catch { setStatus(els.startupLockStatus, '字号设置失败，请重试。', true); }
   });
   els.chkLaunchLogin.addEventListener('change', () => {
     void controller.setLaunchAtLogin(els.chkLaunchLogin.checked);

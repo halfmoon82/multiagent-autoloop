@@ -12,6 +12,8 @@
 
 ### 执行顺序与完成标准
 
+**macOS 控制台自启和升级**先读[固定启动器与独立恢复](console-recovery.md)。已有安装先核对守护状态和上次可用版本。更新包放入新的独立目录，交由固定入口的 `upgrade` 命令处理。不要覆盖旧目录、临时编写卸载再加载的脚本或配置反复执行的升级任务。涉及接线、数据或配置迁移时单独安排维护，先暂停自动救援，完成后恢复并复核。
+
 不要把本机开发记录当成当前用户的配置或验收证据。所有路径、执行者 ID、服务名和模型均从当前安装发现；下文含占位符的命令先替换并核对，再运行。
 
 | 当前状态 | 必须执行的路径 | 完成证据 |
@@ -378,7 +380,7 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
   mkdir -p "$AGENT_AUTOLOOP_HOME/logs"
   nohup env AGENT_AUTOLOOP_HOME="$AGENT_AUTOLOOP_HOME" AUTOLOOP_CONSOLE_PORT="$AUTOLOOP_CONSOLE_PORT" npm start >> "$AGENT_AUTOLOOP_HOME/logs/console.log" 2>&1 &
   ```
-  需要开机自启时用 launchd（macOS）或 systemd（Linux）包装 `scripts/start.mjs`，退出码非 0 交给监管进程拉起。
+  需要登录自启时，macOS 按[固定启动器与独立恢复](console-recovery.md)建立并验证受监管服务，Linux 用 systemd 包装 `scripts/start.mjs`。不要让临时后台进程和自启服务争用端口。
 - **验证**：
   ```bash
   CHECK console-reachable

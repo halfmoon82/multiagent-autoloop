@@ -59,11 +59,14 @@ const REASONS = [
   [/model.*(not found|not exist|unknown|invalid|not supported|unavailable)|(unknown|invalid|unsupported) model|403|forbidden|permission|无权限|不支持/i, '无权限或模型未开通'],
 ];
 
-export function classifyProbe({ stdout = '', stderr = '', error = null, timedOut = false, timeoutMs = MODEL_PROBE_TIMEOUT_MS }) {
+export function classifyProbe({ stdout = '', stderr = '', error = null, timedOut = false, timeoutMs = MODEL_PROBE_TIMEOUT_MS, lenient = false }) {
   if (/\bOK\b/i.test(stdout)) return { status: 'ok', reason: '' };
   const text = `${stderr}\n${stdout}\n${error?.message || ''}`;
   const hit = REASONS.find(([pattern]) => pattern.test(text));
   if (hit) return { status: 'fail', reason: hit[1] };
+  // ACP 通道的 stdout 只含模型回复：有的模型（如 gemini-4-carbon 别名档）不照搬「Reply with exactly: OK」
+  // 但确实生成了回答——有实质文本即算可用；CLI 通道 stdout 混有工具日志，保持严格判定不变。
+  if (lenient && stdout.replace(/\s+/g, ' ').trim().length >= 8) return { status: 'ok', reason: '' };
   if (timedOut) return { status: 'timeout', reason: `超时（${Math.round(timeoutMs / 1000)} 秒）` };
   const detail = text.replace(/\s+/g, ' ').trim().slice(-120);
   return { status: 'fail', reason: `其他：${detail || '无输出'}` };
@@ -128,10 +131,11 @@ export async function probeModel(platform, model, { run = runCli, acp = runAcp, 
   // 在临时空目录里跑：不让 CLI 读到任何项目文件，跑完即删。
   const cwd = mkdtempSync(path.join(tmpdir(), 'autoloop-model-probe-'));
   try {
-    const result = isAcp(platform.use) && Array.isArray(platform.acpCommand) && platform.acpCommand.length
+    const acpProbe = isAcp(platform.use) && Array.isArray(platform.acpCommand) && platform.acpCommand.length;
+    const result = acpProbe
       ? await acp(platform.acpCommand, model, { cwd, timeoutMs, env })
       : await run(platform.executablePath, probeArgs(platform, model), { cwd, timeoutMs, env });
-    return { ...classifyProbe({ ...result, timeoutMs }), ms: now() - started };
+    return { ...classifyProbe({ ...result, timeoutMs, lenient: acpProbe }), ms: now() - started };
   } catch (error) {
     return { ...classifyProbe({ error, timeoutMs }), ms: now() - started };
   } finally { rmSync(cwd, { recursive: true, force: true }); }

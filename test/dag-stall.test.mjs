@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkNode, setup } from './dag-fakes.mjs';
 import { ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
-import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync, utimesSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createSentStore, wakeSentFile, wakeHistoryFile, createWakeHistoryStore, normalizeFailureSignature, buildProgressEvent, createProgressNotifier, createWorkerActivityProbe, WORKER_ACTIVITY_WINDOW_MS, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, findDagWaitingNeedsReview, findDagPatchWaitUnregistered, findDagControllerStalled, WAITING_DORMANT_THRESHOLD_MS, WAITING_REVIEW_THRESHOLD_MS, PATCH_WAIT_GRACE_MS, CONTROLLER_HEARTBEAT_STALL_MS, WAKE_COOLDOWN_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
@@ -1006,4 +1006,29 @@ test('#1139 findDagPatchWaitUnregistered 与 sweep：零登记 patchWait 满 5 �
   const r3 = await sweepDagStalls({ runs: [run], post, sent: new Set(), lastWoke, now: now + 60_000 });
   assert.equal(r3.posted.length, 0, '冷却期内即使去重表未命中也不得重复轰炸');
   assert.equal(posted.length, 1);
+});
+
+test('createDagStallSweeper：新鲜磁盘快照存在时读快照，不直读 /v1/state', async t => {
+  const { fakeHub, json, close } = await import('./helpers.mjs');
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-stall-snap-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(path.join(root, 'state'), { recursive: true });
+  writeFileSync(path.join(root, 'state', 'hub-snapshot.json'), JSON.stringify({
+    state: { pauses: [], runs: [], cards: [] },
+    fetchedAt: Date.now(),
+    generation: 1,
+  }), { mode: 0o600 });
+  let stateHits = 0;
+  const hub = await fakeHub((req, res) => {
+    if (req.url === '/v1/state') stateHits += 1;
+    return json(res, { ok: true });
+  });
+  t.after(() => close(hub.server));
+  const sweeper = createDagStallSweeper({
+    config: { root, hubUrl: hub.url, ownerKey: 'k', sourceKey: 's' },
+    directory: path.join(root, 'dag-runs'),
+    log: () => {},
+  });
+  await sweeper.tick();
+  assert.equal(stateHits, 0, '有新鲜磁盘快照时巡检不直读 /v1/state');
 });

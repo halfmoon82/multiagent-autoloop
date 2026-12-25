@@ -106,7 +106,7 @@ public final class NotifyChannels {
     String origin = descriptor.optString("consoleOrigin", "");
     if (!origin.isEmpty()) {
       JSONObject route = new JSONObject();
-      try { route.put("consoleOrigin", origin); route.put("route", descriptor.optJSONObject("click")); }
+      try { route.put("consoleOrigin", origin); route.put("consoleId", descriptor.optString("consoleId", "")); route.put("route", descriptor.optJSONObject("click")); }
       catch (org.json.JSONException ignored) { return null; }
       launch.putExtra("data", route.toString());
     } else {
@@ -114,7 +114,7 @@ public final class NotifyChannels {
       launch.putExtra(EXTRA_ROUTE_SESSION, sessionId);
       launch.putExtra(EXTRA_ROUTE_CARD, cardId);
     }
-    int code = (origin + ":" + (descriptor.optJSONObject("click") == null ? "" : descriptor.optJSONObject("click").toString())).hashCode();
+    int code = (origin + ":" + descriptor.optString("consoleId", "") + ":" + (descriptor.optJSONObject("click") == null ? "" : descriptor.optJSONObject("click").toString())).hashCode();
     return android.app.PendingIntent.getActivity(ctx, code, launch,
         android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
   }

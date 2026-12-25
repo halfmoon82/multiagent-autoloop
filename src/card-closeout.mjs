@@ -1,11 +1,17 @@
 // 孤儿 decided 卡收口巡检（无模型，#713）：card.answered 投递 run 全部终态（被取消/失败/场外交接）
-// 或已翻出 /v1/state 首页后，卡片不应无限期停在 decided「等待后续执行」误导主人。
-// 与 dag-stall 同一套路：只读 Hub 状态、失败只记日志下轮重试、不碰 open 卡与在途投递。
+// 或已翻出快照首页后，卡片不应无限期停在 decided「等待后续执行」误导主人。
+// 与 dag-stall 同一套路：只读快照、失败只记日志下轮重试、不碰 open 卡与在途投递。
+// 同时承载后台消费方共享的快照读取入口：进程内读内存快照、独立进程读磁盘快照。
+// 磁盘已有快照（含超期）时只回快照、绝不降级直打；仅冷启动快照文件完全缺失时按原跨进程限频回退一次。
+import path from 'node:path';
 import { hubRequest } from './hub.mjs';
+import { readSnapshotFile } from './hub-snapshot.mjs';
+import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 
 const TERMINAL_RUN = new Set(['done', 'failed', 'cancelled', 'nothing']);
 // 投递宽限：正常 card.answered 投递几分钟内完成；宽限期内不碰，避免与在途投递竞争。
 export const DECIDED_GRACE_MS = 30 * 60 * 1000;
+const FALLBACK_COOLDOWN_MS = 60 * 1000;
 
 export function findOrphanDecidedCards(state, { now = Date.now(), graceMs = DECIDED_GRACE_MS } = {}) {
   const runs = Array.isArray(state?.runs) ? state.runs : [];
@@ -15,7 +21,7 @@ export function findOrphanDecidedCards(state, { now = Date.now(), graceMs = DECI
     const decidedAt = Date.parse(card.decided_at || card.decidedAt || '');
     if (!Number.isFinite(decidedAt) || now - decidedAt < graceMs) continue;
     // answer_event 关联的投递 run：还有任何一条非终态（queued/claimed）就是在途投递，不动。
-    // 一条都找不到 = 投递 run 已翻出 /v1/state 首页（~60 轮），叠加宽限期视为已终结。
+    // 一条都找不到 = 投递 run 已翻出快照首页（~60 轮），叠加宽限期视为已终结。
     const linked = runs.filter(run => (Array.isArray(run?.events) ? run.events : []).some(event => String(event?.id) === String(card.answer_event)));
     if (linked.some(run => !TERMINAL_RUN.has(String(run?.state)))) continue;
     orphans.push(card);
@@ -23,14 +29,65 @@ export function findOrphanDecidedCards(state, { now = Date.now(), graceMs = DECI
   return orphans;
 }
 
-export function createCardCloseoutSweeper({ config, intervalMs = 5 * 60 * 1000, hub = hubRequest, log = console.log,
+export async function readHubSnapshotState(config, {
+  hub = hubRequest,
+  readSnapshot = typeof config?.hubSnapshot?.readSnapshot === 'function'
+    ? () => config.hubSnapshot.readSnapshot()
+    : null,
+  log = console.error,
+  now = Date.now,
+  maxAgeMs = 300_000,
+  cooldownMs = FALLBACK_COOLDOWN_MS,
+} = {}) {
+  const directRead = () => hub(config, '/v1/state');
+  if (process.env.HUB_SNAPSHOT_ENABLED === '0' || config?.hubSnapshot === false) return directRead();
+  if (typeof readSnapshot === 'function') return (await readSnapshot()).state;
+  if (!config?.root) return directRead();
+
+  // 只要磁盘已有快照（新鲜或超期）就只读快照：超期沿用旧数据并写明日志，绝不直打全量接口形成自我放大。
+  const disk = readSnapshotFile(config.root, { maxAgeMs: Number.MAX_SAFE_INTEGER, fallback: null, now });
+  if (disk?.state) {
+    const ageMs = now() - disk.fetchedAt;
+    if (ageMs > maxAgeMs) log(`[hub-snapshot] 磁盘快照超期（${Math.round(ageMs / 1000)} 秒未更新），沿用最近快照，不直读中台`);
+    return disk.state;
+  }
+
+  // 仅冷启动磁盘快照文件完全缺失时回退直读：跨进程 60 秒限频 + 启动窗口同进程复用（首份快照落盘后永不进入此分支）。
+  const wallNow = Date.now;
+  const stateDir = path.join(config.root, 'state');
+  const stampFile = path.join(stateDir, 'hub-snapshot-fallback.stamp');
+  let reusableOwnRead = false;
+  try {
+    const previous = readFileSync(stampFile, 'utf8').split(':');
+    if (wallNow() - statSync(stampFile).mtimeMs < cooldownMs) {
+      if (previous[0] === String(process.pid)) reusableOwnRead = true;
+      else throw new Error('中台磁盘快照尚未生成，且直读处于跨进程限频窗口，请稍后重试');
+    }
+    unlinkSync(stampFile);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  try {
+    mkdirSync(stateDir, { recursive: true });
+    const fd = openSync(stampFile, 'wx');
+    writeFileSync(fd, `${process.pid}:0`);
+    closeSync(fd);
+  } catch (error) {
+    if (error?.code === 'EEXIST' && !reusableOwnRead) {
+      throw new Error('中台磁盘快照尚未生成，且另一进程正在回退直读中台，请稍后重试');
+    }
+  }
+  return directRead();
+}
+
+export function createCardCloseoutSweeper({ config, intervalMs = 5 * 60 * 1000, hub = hubRequest, fetchState, log = console.log,
   setTimer = setInterval, clearTimer = clearInterval } = {}) {
   let timer = null; let running = false;
   const tick = async () => {
     if (running) return;
     running = true;
     try {
-      const state = await hub(config, '/v1/state');
+      const state = await (fetchState ? fetchState() : readHubSnapshotState(config, { hub, log: line => log(line) }));
       for (const card of findOrphanDecidedCards(state)) {
         await hub(config, `/v1/cards/${encodeURIComponent(card.id)}/resolve`, { method: 'POST', body: { reason: '投递已终结或已由调度场外接手，卡片收口（孤儿 decided 卡巡检）' } });
         log(`[card-closeout] 孤儿 decided 卡 #${card.id} 已结案`);

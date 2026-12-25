@@ -435,6 +435,30 @@ function assertRequiredDesktopSource(sourceDir) {
   }
 }
 
+export function stageDesktopSharedModules(resourcesDir) {
+  mkdirSync(path.join(resourcesDir, 'src'), { recursive: true });
+  for (const name of ['device-auth.mjs', 'app-vpn.mjs', 'wifi-pair.mjs', 'archive-artifacts.mjs', 'artifacts.mjs']) {
+    copyFileSync(path.join(REPO_ROOT, 'src', name), path.join(resourcesDir, 'src', name));
+  }
+  const syncDir = 'mobile/src/features/device-sync';
+  mkdirSync(path.join(resourcesDir, syncDir), { recursive: true });
+  for (const name of ['index.mjs', 'contract.mjs', 'sync.mjs', 'view.mjs']) {
+    copyFileSync(path.join(REPO_ROOT, syncDir, name), path.join(resourcesDir, syncDir, name));
+  }
+}
+
+function assertPackagedVpnLoads(resourcesDir) {
+  const entry = path.join(resourcesDir, 'app/src/vpn-client.mjs');
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', 'await import(process.argv[1])', entry], { encoding: 'utf8' });
+  if (result.status !== 0) throw new Error(`桌面 VPN 模块加载失败：${result.stderr || result.error?.message || '未知错误'}`);
+}
+
+function assertPackagedDeviceViewLoads(resourcesDir) {
+  const entry = path.join(resourcesDir, 'app/src/device-view.mjs');
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', 'await import(process.argv[1])', entry], { encoding: 'utf8' });
+  if (result.status !== 0) throw new Error(`桌面设备视图模块加载失败：${result.stderr || result.error?.message || '未知错误'}`);
+}
+
 export function verifyBuiltDmg(
   dmgPath,
   {
@@ -481,10 +505,14 @@ export function verifyBuiltDmg(
       }
       const packagedAppDir = path.join(appBundle, 'Contents/Resources/app');
       assertRequiredDesktopSource(packagedAppDir);
+      assertPackagedVpnLoads(path.dirname(packagedAppDir));
+      assertPackagedDeviceViewLoads(path.dirname(packagedAppDir));
       assertFullBleedNoDoubleWhiteIcon(path.join(packagedAppDir, 'assets/icon.png'), { label: 'packaged icon.png' });
       assertMonochromeTemplateIcon(path.join(packagedAppDir, 'assets/trayTemplate.png'), { label: 'packaged trayTemplate.png' });
       assertCleanPayload({ rootDir: appBundle, autoloopHome, scanSecretContent: false });
       assertCleanPayload({ rootDir: packagedAppDir, autoloopHome, scanSecretContent: true });
+      assertCleanPayload({ rootDir: path.join(appBundle, 'Contents/Resources/src'), autoloopHome, scanSecretContent: true });
+      assertCleanPayload({ rootDir: path.join(appBundle, 'Contents/Resources/mobile'), autoloopHome, scanSecretContent: true });
     } finally {
       if (attached) {
         const detach = spawnSync('/usr/bin/hdiutil', ['detach', mnt], { encoding: 'utf8' });
@@ -568,7 +596,8 @@ export function buildDmg({
     assertMonochromeTemplateIcon(icons.trayTemplate2xPath, { label: 'staged trayTemplate@2x.png' });
 
     // 3) 严格按白名单组装 Contents/Resources/app 载荷，并二次执行敏感内容与运行目录扫描
-    const payloadDir = path.join(workDir, 'app-payload');
+    const resourcesDir = path.join(workDir, 'resources-payload');
+    const payloadDir = path.join(resourcesDir, 'app');
     mkdirSync(path.join(payloadDir, 'assets'), { recursive: true });
     const runtimePkg = {
       name: pkgRaw.name || 'nomoto-desktop',
@@ -581,6 +610,9 @@ export function buildDmg({
     };
     writeFileSync(path.join(payloadDir, 'package.json'), `${JSON.stringify(runtimePkg, null, 2)}\n`);
     cpSync(path.join(resolvedSource, 'src'), path.join(payloadDir, 'src'), { recursive: true });
+    stageDesktopSharedModules(resourcesDir);
+    assertPackagedVpnLoads(resourcesDir);
+    assertPackagedDeviceViewLoads(resourcesDir);
     const nativeUnlock = path.join(resolvedSource, 'native/device-unlock.swift');
     if (existsSync(nativeUnlock)) {
       const deviceUi = path.join(payloadDir, 'device-ui');
@@ -598,9 +630,9 @@ export function buildDmg({
     copyFileSync(icons.trayTemplatePath, path.join(payloadDir, 'assets/trayTemplate.png'));
     copyFileSync(icons.trayTemplate2xPath, path.join(payloadDir, 'assets/trayTemplate@2x.png'));
 
-    assertCleanPayload({ rootDir: payloadDir, autoloopHome, scanSecretContent: true });
+    assertCleanPayload({ rootDir: resourcesDir, autoloopHome, scanSecretContent: true });
     const stagedFiles = listRelativeFiles(payloadDir);
-    const payloadBytes = directoryByteSize(payloadDir);
+    const payloadBytes = directoryByteSize(resourcesDir);
     if (payloadBytes >= maxBytes) {
       throw new Error(`应用载荷体积 (${payloadBytes}B) 已超过上限 (${maxBytes}B)`);
     }
@@ -626,7 +658,7 @@ export function buildDmg({
     rmSync(path.join(appBundleDir, 'Contents/Resources/default_app.asar'), { force: true });
     rmSync(path.join(appBundleDir, 'Contents/Resources/electron.icns'), { force: true });
     copyFileSync(icons.icnsPath, path.join(appBundleDir, 'Contents/Resources/icon.icns'));
-    cpSync(payloadDir, path.join(appBundleDir, 'Contents/Resources/app'), { recursive: true });
+    cpSync(resourcesDir, path.join(appBundleDir, 'Contents/Resources'), { recursive: true });
 
     const oldExec = path.join(appBundleDir, 'Contents/MacOS/Electron');
     const newExec = path.join(appBundleDir, 'Contents/MacOS/NoMoTo');
@@ -681,11 +713,9 @@ export function buildDmg({
 
     // 打包前对完整 .app 包再次做敏感文件扫描，确保运行时目录内也未夹带任何凭据/配置
     assertCleanPayload({ rootDir: appBundleDir, autoloopHome, scanSecretContent: false });
-    assertCleanPayload({
-      rootDir: path.join(appBundleDir, 'Contents/Resources/app'),
-      autoloopHome,
-      scanSecretContent: true,
-    });
+    for (const dir of ['app', 'src', 'mobile']) {
+      assertCleanPayload({ rootDir: path.join(appBundleDir, 'Contents/Resources', dir), autoloopHome, scanSecretContent: true });
+    }
 
     adHocSignAppBundle(appBundleDir);
     if (probeBin && existsSync(probeBin)) {

@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -25,7 +26,7 @@ test('输入框添加文本与图片附件并随消息发送', { skip }, async t
   const page = await browser.newPage({viewport:{width:390,height:844}});
   await page.addInitScript(() => { let stored=null; window.AutoloopSecureStorage={async get(){return stored;},async set(v){stored=v;},async remove(){stored=null;}}; window.AutoloopBiometric={async verify(){return true;}}; });
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.locator('#unlock').click();
   await page.locator('[data-tab="sessions"]').click();
@@ -64,7 +65,7 @@ test('附件「+」与发送键同处输入栏一行，窄屏不独占行', { sk
   const page = await browser.newPage({ viewport: { width: 320, height: 700 } });
   await page.addInitScript(() => { let stored = null; window.AutoloopSecureStorage = { async get() { return stored; }, async set(v) { stored = v; }, async remove() { stored = null; } }; window.AutoloopBiometric = { async verify() { return true; } }; });
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.locator('#unlock').click();
   await page.locator('[data-tab="sessions"]').click();

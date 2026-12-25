@@ -62,7 +62,7 @@ const rawRules = {
 writeFileSync(rulesFile, JSON.stringify(rawRules, null, 2));
 const catalog = {
   acp: () => [{ id: 'hy3', label: 'Hy3', credits: 'x0.00' }, { id: 'hy4-preview', label: 'Hy4 Preview with a very long metadata model name and detailed availability information', credits: 'x0.29' }],
-  codex: () => ['deepseek-v4.1-flash', 'kimi-for-coding', 'k3.1-pro'],
+  codex: () => ['deepseek-v4.1-flash', 'k3.2-flash', 'k3.1-pro'],
   claude: () => [{ id: 'haiku', label: 'Haiku5.5' }, { id: 'sonnet', label: 'Sonnet5.5' }, { id: 'opus', label: 'Opus5.5' }, { id: 'claude-sonnet-5-5', label: 'Sonnet5.5 exact' }],
 };
 const snapshot = { seq: 1, totals: { running: 0, queued: 0, retrying: 0, unknown: 0, doneToday: 0 }, spending: { today: { rounds: 0, tokens: 0, cost: 0, missingCost: 0 } }, cards: [], agents: [], channels: [], lines: [], runs: [], timers: [], hasMore: false };
@@ -121,13 +121,41 @@ try {
   await page.locator('.pill.off', { hasText: '已关闭' }).waitFor();
   assert.equal(await page.getByLabel('WorkBuddy AI 便宜档').inputValue(), 'hy3');
   assert.equal(await page.getByLabel('Claude Code 高档').inputValue(), 'opus');
-  assert.equal(await page.getByLabel('Codex 中档').inputValue(), 'kimi-for-coding');
+  assert.equal(await page.getByLabel('Codex 中档').inputValue(), 'k3.2-flash');
   assert.equal(await page.getByLabel('Claude Code 中档').inputValue(), 'claude-sonnet-5-5');
   assert.equal(await page.getByText('（不可用）').count(), 0, '预填值都必须是可选项');
   const buddyChoices = await page.getByLabel('WorkBuddy AI 便宜档').locator('option').evaluateAll(nodes => nodes.map(n => n.textContent));
   assert.ok(buddyChoices.some(text => text.includes('Hy4 Preview') && text.includes('x0.29')));
   assert.ok(buddyChoices.some(text => text.includes('Hy3') && text.includes('x0.00')));
   assert.equal(buddyChoices.some(text => /hy4flash-free|免费/.test(text)), false);
+  await page.setViewportSize({ width: 390, height: 700 });
+  const adminPosition = await page.evaluate(() => {
+    const input = document.querySelector('[aria-label="WorkBuddy AI 高档"]');
+    input.scrollIntoView({ block: 'center' });
+    input.focus({ preventScroll: true });
+    const scrolls = [];
+    window.__adminScrollParents = [];
+    for (let parent = input.parentElement; parent; parent = parent.parentElement) {
+      if (parent.scrollTop > 0) { window.__adminScrollParents.push(parent); scrolls.push(parent.scrollTop); }
+    }
+    const before = { y: window.scrollY, scrolls };
+    input.value = 'hy3';
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return before;
+  });
+  const adminAfter = await page.evaluate(() => ({
+    focus: document.activeElement?.getAttribute('aria-label'),
+    y: window.scrollY,
+    scrolls: window.__adminScrollParents.map(node => node.scrollTop),
+  }));
+  assert.equal(adminAfter.focus, 'WorkBuddy AI 高档', 'changing a model retains the focused control');
+  assert.equal(adminAfter.y, adminPosition.y, 'changing a model retains page scroll');
+  assert.deepEqual(adminAfter.scrolls, adminPosition.scrolls, 'changing a model retains ancestor scroll');
+  assert.equal(await page.evaluate(() => {
+    const input = document.querySelector('[aria-label="WorkBuddy AI 高档"]');
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return input === document.querySelector('[aria-label="WorkBuddy AI 高档"]');
+  }), true, 'an unchanged form is not rebuilt');
   for (const width of [1104, 1440, 390]) {
     await page.setViewportSize({ width, height: 1000 });
     const clipped = await page.evaluate(() => {

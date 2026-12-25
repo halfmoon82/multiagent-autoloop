@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "designDigest": "9e27b42645b16cc157a36aadd2d36538ba0a1f868e70b8354a251c325106f18f",
+  "confirmedAt": "2026-12-22T09:09:46.000Z",
+  "confirmedBy": "主人",
+  "decisionRef": "docs/fix-ledger.jsonl#decision-anti-stall-design-and-topbar-boundary-20261222（主人确认虚线①抽屉面板定稿；顶栏仅示意不照此开发，顶栏重排归 V7 Epic #1288）",
+  "note": "确认范围：四端主线抽屉面板四要素与勾选/编辑交互、回合末门检提示；顶栏/外层布局仅为位置示意，不作为开发或验收依据。设计 verifier 与备用采集器已纳入 hash 清单。"
+}

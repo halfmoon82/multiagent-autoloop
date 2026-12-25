@@ -19,6 +19,8 @@ export const WIFI_PAIR_WINDOW_MS = 10 * 60 * 1000;
 const DISCOVER_PROBE_MAGIC = 'NOMOTO_WIFI_DISCOVER_V1';
 const MAX_CHALLENGES = 256;
 const MAX_BODY_BYTES = 16 * 1024;
+// 关闭监听前先给在途连接一个极短排空窗口，避免内核 accept 队列中已完成握手的连接被 RST。
+const TCP_CLOSE_DRAIN_MS = 30;
 
 function normalizeIp(rawIp) {
   if (typeof rawIp !== 'string') return '';
@@ -196,11 +198,20 @@ export function createWifiPairManager({
       try { win.udpSocket.close(); } catch { /* ignore */ }
     }
     if (win.tcpListening && win.tcpServer) {
+      const srv = win.tcpServer;
       win.tcpListening = false;
-      try {
-        if (destroyConnections) win.tcpServer.closeAllConnections?.();
-        win.tcpServer.close();
-      } catch { /* ignore */ }
+      // 逻辑端口已立即归零（win.tcpListening = false），后续请求只会收到精确的 409/403/410；
+      // 底层监听 socket 延迟一个极短排空窗口、并在下一轮 I/O 轮询后的 setImmediate 再关闭，
+      // 让已完成 TCP 三次握手但尚在系统 accept 队列中的并发连接先被 Node 接收并返回明确状态码，
+      // 避免 server.close() / closeAllConnections() 直接重置内核 backlog 与刚建立的在途连接（ECONNRESET）。
+      let tcpClosed = false;
+      const closeNow = () => {
+        if (tcpClosed) return;
+        tcpClosed = true;
+        try { srv.closeAllConnections?.(); } catch { /* ignore */ }
+        try { srv.close(); } catch { /* ignore */ }
+      };
+      setTimeout(() => setImmediate(closeNow), TCP_CLOSE_DRAIN_MS).unref?.();
     }
     win.challenges.clear();
     if (current === win) current = null;
@@ -253,7 +264,7 @@ export function createWifiPairManager({
     if (srv) {
       await new Promise(resolve => {
         try { srv.once('close', resolve); } catch { resolve(); }
-        setTimeout(resolve, 50).unref?.();
+        setTimeout(resolve, TCP_CLOSE_DRAIN_MS + 50).unref?.();
       });
     }
   }
@@ -539,7 +550,7 @@ export function createWifiPairManager({
         if (srv) {
           await new Promise(resolve => {
             try { srv.once('close', resolve); } catch { resolve(); }
-            setTimeout(resolve, 50).unref?.();
+            setTimeout(resolve, TCP_CLOSE_DRAIN_MS + 50).unref?.();
           });
         }
         throw err;

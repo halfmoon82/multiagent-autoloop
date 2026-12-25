@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isSvgPreviewBlocked, resolveInlineDownload } from '../../src/archive-artifacts.mjs';
 
 export const DEVICE_VIEW = 'nomoto://console/';
 const desktopRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -25,6 +26,7 @@ const operation = [
   ['GET', /^\/admin\/(service-restart)$/, '/$1'],
   ['PUT', /^\/admin\/(platform-models)$/, '/admin/$1'],
   ['POST', /^\/admin\/platform-models\/probe$/, '/admin/platform-models/probe'],
+  ['GET', /^\/admin\/platform-models\/probe$/, '/admin/platform-models/probe'],
   ['POST', /^\/admin\/(service-restart)$/, '/$1'],
   ['POST', /^\/(dag-runs|projects|source-audits|session-classify)$/, '/$1'],
   ['GET', /^\/projects\/candidates$/, '/projects/candidates'],
@@ -33,6 +35,8 @@ const operation = [
   ['POST', /^\/cards\/([^/]+)\/(answer|authorize|resolve|delegate)$/, '/cards/$1/$2'],
   ['POST', /^\/rules\/([^/]+)\/(run|pause|resume)$/, '/rules/$1/$2'],
   ['POST', /^\/scheduling-sessions$/, '/sessions'],
+  ['GET', /^\/archive\/(artifacts|file|download)$/, '/archive/$1'],
+  ['HEAD', /^\/archive\/download$/, '/archive/download'],
   ['GET', /^\/scheduling-sessions\/([^/]+)\/(artifacts|download|file)$/, '/sessions/$1/$2'],
   ['HEAD', /^\/scheduling-sessions\/([^/]+)\/download$/, '/sessions/$1/download'],
   ['POST', /^\/scheduling-sessions\/([^/]+)\/(continue|close|approve-plan|dispatch-plan|messages|upgrade|design-confirm|design-challenge)$/, '/sessions/$1/$2'],
@@ -40,6 +44,7 @@ const operation = [
   ['POST', /^\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)\/(move|steer)$/, '/sessions/$1/queue/$2/$3'],
   ['POST', /^\/scheduling-sessions\/([^/]+)\/queue\/clear$/, '/sessions/$1/queue/clear'],
   ['PUT', /^\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)$/, '/sessions/$1/queue/$2'],
+  ['PUT', /^\/scheduling-sessions\/([^/]+)\/mission$/, '/sessions/$1/mission'],
   ['DELETE', /^\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)$/, '/sessions/$1/queue/$2'],
 ];
 
@@ -53,9 +58,7 @@ export function desktopDevicePath(method, pathname) {
   return match ? deviceApi + route.replace(match[1], match[2]) : null;
 }
 
-const csp = "default-src 'self' nomoto://console; connect-src 'self' nomoto://console; img-src 'self' nomoto://console data: blob:; style-src 'self' nomoto://console 'unsafe-inline'; frame-src 'self' nomoto://console; object-src 'none'; base-uri 'none'; form-action 'none'";
-const inlineTypes = new Map([['.png', 'image/png'], ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'],
-  ['.gif', 'image/gif'], ['.webp', 'image/webp'], ['.pdf', 'application/pdf']]);
+const csp = "default-src 'self' nomoto://console; connect-src 'self' nomoto://console; img-src 'self' nomoto://console data: blob:; media-src 'self' nomoto://console data: blob:; style-src 'self' nomoto://console 'unsafe-inline'; frame-src 'self' nomoto://console; object-src 'none'; base-uri 'none'; form-action 'none'";
 
 const MAX_JSON_BYTES = 32 * 1024 * 1024;
 
@@ -137,6 +140,7 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
         const headers = { 'x-device-token': token, 'x-console-request': '1', 'content-type': 'application/json' };
         try {
           const requested = url.searchParams.get('path');
+          if (isSvgPreviewBlocked(requested)) return fail(400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
           const ticketPath = `${deviceApi}/sessions/${preview[1]}/preview-ticket?path=${encodeURIComponent(requested || '')}`;
           const issued = await sendToConsole(ticketPath, {
             method: 'POST', headers, redirect: 'error', signal, body: JSON.stringify({ path: requested }),
@@ -150,7 +154,7 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
           if (!html.ok) return fail(html.status, '预览内容不可用');
           return new Response(html.body, { headers: {
             'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
-            'content-security-policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:",
+            'content-security-policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data: blob:",
           } });
         } catch { return fail(502, '无法读取控制台预览'); }
       }
@@ -159,6 +163,11 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
       const startingAudit = request.method === 'POST' && pathname === '/api/source-audits';
       const uncertainAudit = () => Response.json({
         error: '控制台响应超时，体检可能已在后台开始，请在列表里查看', code: 'SOURCE_AUDIT_START_UNCERTAIN',
+      }, { status: 502 });
+      const creatingSession = request.method === 'POST' && pathname === '/api/scheduling-sessions';
+      const uncertainSessionCreate = () => Response.json({
+        error: '控制台响应超时或连接中断，会话可能已在后台创建，请先刷新会话列表确认，避免重复创建',
+        code: 'SESSION_CREATE_UNCERTAIN',
       }, { status: 502 });
       const headers = { 'x-device-token': token, 'x-console-request': '1' };
       const contentType = request.headers.get('content-type');
@@ -174,12 +183,12 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
       // 一键探测含真实模型请求（单模型上限 40s），不能用普通 JSON 30s 超时掐断。
       const timeoutMs = remote.endsWith('/admin/platform-models/probe') ? Math.max(jsonTimeoutMs, 120000) : jsonTimeoutMs;
       const signal = download ? request.signal : AbortSignal.any([request.signal, AbortSignal.timeout(timeoutMs)]);
+      let response, payload, jsonRead = false;
       try {
         const body = request.body ? { body: request.body, duplex: 'half' } : {};
         const options = {
           method: request.method === 'HEAD' ? 'GET' : request.method, headers, redirect: 'error', signal, ...body,
         };
-        let response, payload, jsonRead = false;
         for (let attempt = 0; ; attempt += 1) {
           try {
             response = await sendToConsole(remote + search, options);
@@ -216,11 +225,15 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
           } });
         }
         const binary = download && (response.ok || response.status === 416);
-        const inlineType = binary && url.searchParams.get('inline') === '1'
-          ? inlineTypes.get(path.extname(url.searchParams.get('path') || '').toLowerCase()) : null;
+        const inlineRequested = binary && response.status !== 416 && url.searchParams.get('inline') === '1';
+        const preview = binary
+          ? resolveInlineDownload(url.searchParams.get('path') || '', { inline: inlineRequested })
+          : null;
         if (!binary && !/^application\/json(?:;|$)/i.test(type)) {
           await response.body?.cancel();
-          return startingAudit ? uncertainAudit() : fail(502, '控制台没有返回设备接口响应');
+          if (startingAudit) return uncertainAudit();
+          if (creatingSession && response.status >= 500) return uncertainSessionCreate();
+          return fail(502, '控制台没有返回设备接口响应');
         }
         if (remote === `${deviceApi}/desktop-plugins` && response.status === 404) {
           await response.body?.cancel();
@@ -238,14 +251,32 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
           const value = response.headers.get(name);
           if (value) downloadHeaders[name] = value;
         }
+        if (response.status === 416) {
+          return new Response(response.body, { status: 416, headers: {
+            'x-content-type-options': 'nosniff', 'cache-control': 'no-store',
+            ...downloadHeaders,
+          } });
+        }
+        const previewHeaders = {};
+        if (preview.cspOverride) {
+          previewHeaders['content-security-policy'] = preview.cspOverride;
+          previewHeaders['x-frame-options'] = 'DENY';
+        } else if (preview.allowSameOriginFrame) {
+          previewHeaders['x-frame-options'] = 'SAMEORIGIN';
+        }
         return new Response(response.body, { status: response.status, headers: {
-          'content-type': inlineType || 'application/octet-stream',
+          'content-type': preview.contentType,
           'x-content-type-options': 'nosniff', 'cache-control': 'no-store',
           ...downloadHeaders,
-          ...(!inlineType ? { 'content-disposition': response.headers.get('content-disposition') || 'attachment' } : {}),
+          ...previewHeaders,
+          ...(!preview.inline ? { 'content-disposition': response.headers.get('content-disposition') || 'attachment' } : {}),
         } });
-      } catch {
-        return startingAudit ? uncertainAudit() : fail(502, '无法连接控制台设备接口');
+      } catch (error) {
+        if (startingAudit) return uncertainAudit();
+        if (creatingSession && (!request.signal?.aborted && (signal?.aborted || error?.code === 'RESPONSE_STREAM_ERROR'))) {
+          return uncertainSessionCreate();
+        }
+        return fail(502, '无法连接控制台设备接口');
       }
     }
 

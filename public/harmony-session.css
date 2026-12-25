@@ -1,0 +1,140 @@
+/* 华为 Pura X Max 原生鸿蒙壳：会话工作区顶栏、内屏下置产物与右侧 DAG 环、外屏安卓式 L1–L3 层级 */
+html[data-shell="harmony"] #session-workspace{position:relative;padding:0;min-width:0}
+html[data-shell="harmony"] .harmony-back-bottom{position:fixed;z-index:28;width:42px;height:42px;border:1px solid #a7d5c3;border-radius:50%;background:#fff;color:#07503d;font-size:22px;box-shadow:0 2px 8px #15382a25}
+html[data-shell="harmony"] .harmony-back-bottom[hidden]{display:none}
+html[data-shell="harmony"] #session-workspace-body .session-card{padding:0;border:0;border-radius:0;gap:0;box-shadow:none}
+html[data-shell="harmony"] #session-workspace-body .session-card>.run-top,html[data-shell="harmony"] #session-workspace-body .session-card>.rule-meta{padding:8px 12px 0}
+html[data-shell="harmony"] #session-workspace-body .session-card>.harmony-meta-hidden{display:none!important}
+html[data-shell="harmony"] #session-workspace-body .session-card>.permission-card,html[data-shell="harmony"] #session-workspace-body .session-card>.challenge-banner,html[data-shell="harmony"] #session-workspace-body .session-card>.progress-strip,html[data-shell="harmony"] #session-workspace-body .session-card>.artifact-panel{margin:8px 12px 0}
+html[data-shell="harmony"] #session-workspace-body .session-card>.chat-log{margin:10px 12px 0;max-height:52vh}
+html[data-shell="harmony"] #session-workspace-body .session-card>.composer-status-line{padding:6px 14px 0}
+html[data-shell="harmony"] #session-workspace-body .session-card>form.session-message{margin:8px 12px}
+html[data-shell="harmony"] #session-workspace-body .session-card>.actions{margin:0 12px 10px;padding-top:10px}
+html[data-shell="harmony"] #session-workspace-body .session-card>.session-action-bar{display:none}
+html[data-shell="harmony"] .harmony-session-topbar{display:flex;flex-wrap:nowrap;align-items:center;justify-content:space-between;gap:6px;height:38px;min-height:38px;max-height:38px;padding:0 10px;border-bottom:1px solid var(--line);background:#fafdfb;overflow:hidden;box-sizing:border-box}
+html[data-shell="harmony"] .harmony-ws-title{display:flex;align-items:center;gap:6px;flex:1 1 0;min-width:0;overflow:hidden;white-space:nowrap}
+html[data-shell="harmony"] .harmony-ws-title strong{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+html[data-shell="harmony"] .harmony-ws-title .status{flex:none}
+html[data-shell="harmony"] .harmony-ws-actions{display:flex;flex-wrap:nowrap;align-items:center;gap:4px;flex:0 0 auto;white-space:nowrap}
+html[data-shell="harmony"] .harmony-ws-btn{display:inline-flex;align-items:center;justify-content:center;gap:3px;height:26px;min-height:26px;padding:0 7px;border-radius:7px;border:1px solid var(--line);background:#fff;color:var(--ink);font-size:11px;font-weight:600;white-space:nowrap;flex:none}
+html[data-shell="harmony"] .harmony-ws-btn:hover{background:var(--accent-soft);border-color:var(--accent)}
+html[data-shell="harmony"] .harmony-ws-btn.active,html[data-shell="harmony"] .harmony-ws-btn.soft{background:var(--accent-soft);border-color:var(--accent);color:var(--accent-dark);font-weight:700}
+html[data-shell="harmony"] .harmony-ws-btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+html[data-shell="harmony"] .harmony-ws-btn:disabled{opacity:.5;cursor:not-allowed}
+
+/* 鸿蒙会话产物区：文件名完整换行不截断 + 下拉刷新提示条 */
+html[data-shell="harmony"] #session-workspace-body .artifact-panel{background:#fff;border:1px solid var(--line);border-radius:10px;padding:10px 12px;gap:6px;overflow-y:auto;overscroll-behavior-y:contain}
+html[data-shell="harmony"] #session-workspace-body .artifact-panel .artifact-row{align-items:flex-start;gap:8px;padding:6px 0;border-bottom:1px solid #eef3f0}
+html[data-shell="harmony"] #session-workspace-body .artifact-panel .artifact-row:last-child{border-bottom:0}
+html[data-shell="harmony"] #session-workspace-body .artifact-panel .artifact-name{white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;word-break:break-word;line-height:1.45;font-size:12.5px;color:var(--ink)}
+html[data-shell="harmony"] #session-workspace-body .artifact-panel .artifact-row .button{flex:none}
+html[data-shell="harmony"] .harmony-artifact-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:4px;border-bottom:1px solid var(--line);font-size:12.5px;color:var(--ink)}
+html[data-shell="harmony"] .harmony-artifact-count{font-size:11.5px;color:var(--muted)}
+html[data-shell="harmony"] .harmony-ptr{display:flex;align-items:center;justify-content:center;font-size:11.5px;color:var(--muted);text-align:center;overflow:hidden;transition:height 140ms ease,padding 140ms ease}
+html[data-shell="harmony"] .harmony-ptr-artifacts{padding:3px 0 4px;min-height:20px}
+html[data-shell="harmony"] .harmony-ptr-sessions{height:0;padding:0;min-height:0}
+html[data-shell="harmony"][data-fold-mode="outer"] .harmony-ptr-sessions{height:auto;padding:4px 8px;min-height:22px}
+html[data-shell="harmony"] .harmony-ptr[data-ptr-state="pulling"],html[data-shell="harmony"] .harmony-ptr[data-ptr-state="ready"],html[data-shell="harmony"] .harmony-ptr[data-ptr-state="refreshing"]{height:calc(28px + var(--ptr-pull, 0px) * 0.4);color:var(--accent-dark);font-weight:600}
+
+/* 常规非外屏模式隐藏外屏专属元素（确保内屏 38px 单行顶栏与常规网页零变化） */
+.harmony-outer-kind-all,.harmony-outer-hero-meta,.harmony-more-btn,.harmony-outer-detail-segbar,.harmony-outer-more-menu,.harmony-swipe-archive,.harmony-run-detail-backbar{display:none}
+html[data-shell="harmony"] .harmony-outer-segbar[hidden],html[data-shell="harmony"] .harmony-outer-detail-segbar[hidden],html[data-shell="harmony"] .harmony-outer-more-menu[hidden],html[data-shell="harmony"] .harmony-run-detail-backbar[hidden]{display:none!important}
+html[data-shell="harmony"][data-fold-mode="inner"] .harmony-outer-segbar,html[data-shell="harmony"][data-fold-mode="inner"] .harmony-outer-detail-segbar,html[data-shell="harmony"][data-fold-mode="inner"] .harmony-outer-kind-all,html[data-shell="harmony"][data-fold-mode="inner"] .harmony-outer-hero-meta,html[data-shell="harmony"][data-fold-mode="inner"] .harmony-more-btn,html[data-shell="harmony"][data-fold-mode="inner"] .harmony-outer-more-menu,html[data-shell="harmony"][data-fold-mode="inner"] .harmony-swipe-archive{display:none!important}
+html[data-shell="harmony"][data-fold-mode="inner"] .harmony-swipe-fg{display:contents}
+
+/* 运行详情页从会话侧栏进入时放开 #dag-detail 并展示返回会话条 */
+html[data-shell="harmony"] #view-dag[data-harmony-run-detail="1"] #harmony-dag-stage{display:none!important}
+html[data-shell="harmony"] #view-dag[data-harmony-run-detail="1"] #dag-detail{display:block!important}
+html[data-shell="harmony"] #view-dag[data-harmony-run-detail="1"] .harmony-run-detail-backbar{display:flex;align-items:center;gap:8px;margin-bottom:10px}
+
+/* 外屏 L1 会话列表（对齐安卓 App 布局与文案，保留 🔌 插件、⇤ 收起、折叠摘要、归档勾选 + 左滑归档 + 下拉刷新） */
+html[data-shell="harmony"][data-fold-mode="outer"] .session-layout{grid-template-columns:minmax(0,1fr)!important;border:0;background:transparent;box-shadow:none}
+html[data-shell="harmony"][data-fold-mode="outer"] .session-page-heading{display:flex;flex-direction:column;align-items:stretch;gap:8px;margin-bottom:10px}
+html[data-shell="harmony"][data-fold-mode="outer"] .session-heading-actions{display:flex;flex-direction:column;gap:8px;width:100%}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-new{order:1;width:100%;min-height:42px;border-radius:12px;font-size:14px;font-weight:700;justify-content:center}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-plugins-entry{order:2;align-self:flex-start;min-height:30px;padding:4px 10px;border-radius:999px;font-size:12px;background:#fff}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-sidebar{border-right:0;border-bottom:0;background:transparent;gap:8px;overscroll-behavior-y:contain}
+html[data-shell="harmony"][data-fold-mode="outer"] .session-search{order:1;padding:0}
+html[data-shell="harmony"][data-fold-mode="outer"] .session-search input{border-radius:12px;min-height:40px;background:#fff;padding:0 12px;font-size:13.5px}
+html[data-shell="harmony"][data-fold-mode="outer"] .session-sidebar-heading{order:2;padding:2px 2px 0;font-size:12px;color:var(--muted)}
+html[data-shell="harmony"][data-fold-mode="outer"] .session-kind-tabs{order:3;display:flex;flex-wrap:nowrap;overflow-x:auto;gap:6px;padding:2px 0 4px;border-bottom:0}
+html[data-shell="harmony"][data-fold-mode="outer"] .session-kind-tabs button{flex:none;display:inline-flex;align-items:center;gap:4px;border:1px solid var(--line);border-radius:999px;background:#fff;padding:6px 12px;font-size:12.5px;color:var(--ink)}
+html[data-shell="harmony"][data-fold-mode="outer"] .session-kind-tabs button.active{background:#124433;border-color:#124433;color:#fff;font-weight:700}
+html[data-shell="harmony"][data-fold-mode="outer"] .session-kind-tabs button.active .kind-count{background:rgba(255,255,255,.22);color:#fff}
+html[data-shell="harmony"][data-fold-mode="outer"] .harmony-ptr-sessions{order:4}
+html[data-shell="harmony"][data-fold-mode="outer"] .session-items{order:5;max-height:none;display:flex;flex-direction:column;gap:8px;padding:0;overscroll-behavior-y:contain}
+html[data-shell="harmony"][data-fold-mode="outer"] .archived-sessions{order:6;border-top:1px solid var(--line);margin-top:6px;padding:8px 2px}
+html[data-shell="harmony"][data-fold-mode="outer"] .archived-sessions>button{font-size:12.5px;color:var(--muted)}
+/* 外屏 L1 收起列表后显示可点击展开条，不再锁死隐藏 */
+html[data-shell="harmony"][data-fold-mode="outer"] #view-sessions[data-outer-session-pane="list"] #session-workspace{display:none!important}
+html[data-shell="harmony"][data-fold-mode="outer"] #view-sessions[data-outer-session-pane="list"] #session-sidebar-rail:not([hidden]){display:flex;flex-direction:row;align-items:center;justify-content:center;gap:8px;width:100%;min-height:40px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:#fff}
+html[data-shell="harmony"][data-fold-mode="outer"] #view-sessions[data-outer-session-pane="list"] #session-sidebar-rail .session-sidebar-rail-label{writing-mode:horizontal-tb}
+html[data-shell="harmony"][data-fold-mode="outer"] #view-sessions[data-outer-session-pane="detail"] #session-sidebar,html[data-shell="harmony"][data-fold-mode="outer"] #view-sessions[data-outer-session-pane="detail"] #session-sidebar-rail,html[data-shell="harmony"][data-fold-mode="outer"] #view-sessions[data-outer-session-pane="detail"] .session-page-heading{display:none!important}
+
+/* 外屏 L1 会话卡片（安卓圆角白卡 + 保留折叠/归档勾选 + 左滑露出红色「归档」） */
+html[data-shell="harmony"][data-fold-mode="outer"] #session-items .session-item{position:relative;overflow:hidden;padding:0;margin:0;border:1px solid var(--line);border-radius:12px;background:#fff;display:block}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-items .session-item.active{border-color:#93c5b2;background:#f7fcf9}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-items .harmony-swipe-archive{display:flex;align-items:center;justify-content:center;position:absolute;top:0;right:0;bottom:0;width:76px;border:0;background:#c93b2b;color:#fff;font-size:13px;font-weight:700;cursor:pointer;z-index:1}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-items .harmony-swipe-fg{position:relative;z-index:2;display:flex;align-items:flex-start;gap:8px;padding:11px 12px;background:#fff;touch-action:pan-y;will-change:transform}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-items .session-item.active .harmony-swipe-fg{background:#f7fcf9}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-items .harmony-swipe-fg>.status{margin-top:2px;flex:none}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-items .session-item-actions{opacity:1;display:flex;align-items:center;gap:2px;flex:none}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-items .session-item-actions button{width:24px;height:24px;font-size:13px}
+
+/* 外屏 L2/L3 会话详情（安卓顶栏 + 对话/产物分段 + 更多菜单 + 插件分段） */
+html[data-shell="harmony"][data-fold-mode="outer"] #session-workspace .harmony-progress-btn{display:none}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-workspace .harmony-session-topbar{height:auto;min-height:48px;max-height:none;padding:8px 10px;flex-wrap:wrap;row-gap:6px;background:#fff;overflow:visible}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-workspace .harmony-ws-title{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:8px;row-gap:2px;align-items:center;white-space:normal}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-workspace .harmony-back-btn{grid-row:1 / span 2;height:32px;min-height:32px;padding:0 9px;font-size:15px}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-workspace .harmony-ws-title strong{font-size:14px;grid-column:2}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-workspace .harmony-ws-title .status{display:none}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-workspace .harmony-outer-hero-meta{display:block;grid-column:2;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-workspace .harmony-ws-actions{flex-wrap:wrap;justify-content:flex-end}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-workspace .harmony-more-btn{display:inline-flex;font-size:15px;padding:0 8px}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-workspace [data-action="harmony-session-info"]{display:none}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-workspace.has-plugin-pane{display:grid;grid-template-columns:minmax(0,1fr)!important;gap:0}
+html[data-shell="harmony"][data-fold-mode="outer"] .harmony-outer-segbar,html[data-shell="harmony"][data-fold-mode="outer"] .harmony-outer-detail-segbar{display:flex;align-items:center;gap:4px;padding:6px 10px;background:#f3f9f6;border-bottom:1px solid var(--line)}
+html[data-shell="harmony"] .harmony-seg-btn{flex:1 1 0;border:0;background:#e6f0eb;padding:6px 10px;border-radius:8px;font-size:12.5px;font-weight:700;color:var(--accent-dark)}
+html[data-shell="harmony"] .harmony-seg-btn.active{background:#fff;color:var(--ink);box-shadow:0 1px 2px rgba(0,0,0,.08)}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-workspace[data-outer-detail-tab="chat"] #session-workspace-body .session-card>.artifact-panel{display:none!important}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-workspace[data-outer-detail-tab="artifacts"] #session-workspace-body .session-card>:not(.harmony-session-topbar):not(.artifact-panel){display:none!important}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-workspace[data-outer-detail-tab="artifacts"] #session-workspace-body .session-card>.artifact-panel{margin:10px;max-height:66vh}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-workspace.has-plugin-pane[data-outer-pview="plugin"] #session-workspace-body .session-card>:not(.harmony-session-topbar){display:none!important}
+html[data-shell="harmony"][data-fold-mode="outer"] #session-workspace.has-plugin-pane[data-outer-pview="chat"]>#session-plugin-pane{display:none!important}
+html[data-shell="harmony"][data-fold-mode="outer"] .harmony-outer-more-menu{display:flex;flex-direction:column;position:absolute;top:48px;right:10px;z-index:45;min-width:176px;padding:6px;border:1px solid var(--line);border-radius:12px;background:#fff;box-shadow:0 10px 28px rgba(15,28,23,.16)}
+html[data-shell="harmony"][data-fold-mode="outer"] .harmony-more-item{border:0;background:transparent;text-align:left;padding:9px 10px;border-radius:8px;font-size:13px;font-weight:600;color:var(--ink);cursor:pointer}
+html[data-shell="harmony"][data-fold-mode="outer"] .harmony-more-item:hover{background:var(--accent-soft)}
+html[data-shell="harmony"][data-fold-mode="outer"] .harmony-more-item.danger{color:#c93b2b}
+
+/* 外屏 L2 新建会话对话框对齐安卓页风格 */
+html[data-shell="harmony"][data-fold-mode="outer"] #new-session-dialog[open]{width:min(100vw,460px);max-width:100vw;margin:auto;border-radius:16px;padding:16px}
+html[data-shell="harmony"][data-fold-mode="outer"] #new-session-dialog .classification-override{display:flex;flex-wrap:wrap;gap:6px}
+html[data-shell="harmony"][data-fold-mode="outer"] #new-session-dialog .classification-override button{border-radius:999px;padding:6px 12px}
+html[data-shell="harmony"][data-fold-mode="outer"] #new-session-dialog .classification-override button.active{background:#124433;border-color:#124433;color:#fff}
+
+/* 内屏左 212px(28px) 会话栏 + 右 276px 按需副栏（只留本会话 DAG 环与「查看运行详情 →」） */
+html[data-shell="harmony"][data-fold-mode="inner"] .harmony-back-btn{display:none!important}
+html[data-shell="harmony"][data-fold-mode="inner"] .session-layout{display:grid;grid-template-columns:212px minmax(0,1fr)!important;align-items:stretch}
+html[data-shell="harmony"][data-fold-mode="inner"] .session-layout.is-sidebar-collapsed{grid-template-columns:28px minmax(0,1fr)!important}
+html[data-shell="harmony"][data-fold-mode="inner"] #session-sidebar{width:212px;border-right:1px solid var(--line);border-bottom:0}
+html[data-shell="harmony"][data-fold-mode="inner"] #session-sidebar[hidden]{display:none!important}
+html[data-shell="harmony"][data-fold-mode="inner"] #session-sidebar-rail{width:28px;padding:10px 0;font-size:11px}
+html[data-shell="harmony"][data-fold-mode="inner"] #session-sidebar-rail[hidden]{display:none!important}
+html[data-shell="harmony"][data-fold-mode="inner"] .session-items{max-height:none}
+html[data-shell="harmony"][data-fold-mode="inner"] .session-composer-tools .mission-drawer-trigger{order:1}
+html[data-shell="harmony"][data-fold-mode="inner"] .session-composer-tools [data-action="interrupt-session"]{order:2}
+html[data-shell="harmony"][data-fold-mode="inner"] .session-composer-tools button[type="submit"]{order:3;margin-left:8px}
+html[data-shell="harmony"][data-fold-mode="inner"] #session-workspace{display:grid;grid-template-columns:minmax(0,1fr);align-items:stretch}
+html[data-shell="harmony"][data-fold-mode="inner"] #session-workspace.has-harmony-subpane,html[data-shell="harmony"][data-fold-mode="inner"] #session-workspace.has-plugin-pane{grid-template-columns:minmax(0,1fr) 276px!important;gap:0!important;align-items:stretch}
+html[data-shell="harmony"][data-fold-mode="inner"] #session-workspace>.session-plugin-pane{width:276px;border:0;border-left:1px solid var(--line);border-radius:0}
+html[data-shell="harmony"] .harmony-session-subpane{width:276px;min-width:0;border-left:1px solid var(--line);background:#f5faf7;display:flex;flex-direction:column;overflow-y:auto}
+html[data-shell="harmony"] .harmony-session-subpane[hidden]{display:none!important}
+html[data-shell="harmony"] .harmony-subpane-head{display:flex;align-items:center;justify-content:space-between;gap:8px;height:38px;min-height:38px;padding:0 10px;border-bottom:1px solid var(--line);background:#fafdfb}
+html[data-shell="harmony"] .harmony-subpane-title{font-size:12.5px;color:var(--ink)}
+html[data-shell="harmony"] .harmony-subpane-body{padding:10px;display:flex;flex-direction:column;gap:8px;min-width:0}
+html[data-shell="harmony"] .harmony-ring-dots{display:flex;align-items:center;justify-content:center;gap:6px;padding:4px 0 6px}
+html[data-shell="harmony"] .harmony-ring-dot{width:7px;height:7px;padding:0;border:0;border-radius:999px;background:#c5d8cf;cursor:pointer}
+html[data-shell="harmony"] .harmony-ring-dot.active{width:16px;background:var(--accent)}
+html[data-shell="harmony"] .harmony-ring-counter{margin-left:4px;font-size:11px;font-weight:700;color:var(--muted)}
+html[data-shell="harmony"] .harmony-session-subpane [data-harmony-ring-swipe]{touch-action:pan-y;user-select:none}
+html[data-shell="harmony"] .harmony-run-detail-btn{width:100%;margin-bottom:8px;font-size:12px;min-height:32px;justify-content:center}

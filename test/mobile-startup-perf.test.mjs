@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // app-startup-perf：静态资源 hash 长缓存 + 非首屏页面懒加载。
 // 入口文档保持 no-store；hash 资源仅在 URL 版本与当前内容一致时才 immutable；路径校验不放松。
 import test from 'node:test';
@@ -25,15 +26,15 @@ async function setup(t) {
   return { url, store };
 }
 
-test('版本号是内容 hash：16 位十六进制且稳定', () => {
-  const v = mobileAssetVersion();
+test('版本号是内容 hash：16 位十六进制且稳定', async () => {
+  const v = await mobileAssetVersion();
   assert.match(v, /^[0-9a-f]{16}$/);
-  assert.equal(mobileAssetVersion(), v);
+  assert.equal(await mobileAssetVersion(), v);
 });
 
 test('入口文档 no-store，且本地 css/mjs 引用被改写为带版本', async t => {
   const { url } = await setup(t);
-  const v = mobileAssetVersion();
+  const v = await mobileAssetVersion();
   for (const p of ['/mobile/', '/mobile/index.html']) {
     const res = await fetch(`${url}${p}`);
     assert.equal(res.headers.get('cache-control'), 'no-store', p);
@@ -47,7 +48,7 @@ test('入口文档 no-store，且本地 css/mjs 引用被改写为带版本', as
 
 test('hash 资产：版本匹配 → 长缓存 immutable；缺失/过期版本 → no-store；安全头不回退', async t => {
   const { url } = await setup(t);
-  const v = mobileAssetVersion();
+  const v = await mobileAssetVersion();
   for (const p of ['/mobile/app.mjs', '/mobile/shell.mjs', '/mobile/styles.css', '/mobile/pages/core.mjs', '/mobile/pages/core.css', '/mobile/src/core/index.mjs']) {
     const hit = await fetch(`${url}${p}?v=${v}`);
     assert.equal(hit.status, 200, p);
@@ -63,18 +64,18 @@ test('hash 资产：版本匹配 → 长缓存 immutable；缺失/过期版本 �
 
 test('JS 内部相对 import 被改写为带同一版本，改动内容会换版本', async t => {
   const { url } = await setup(t);
-  const v = mobileAssetVersion();
+  const v = await mobileAssetVersion();
   const app = await (await fetch(`${url}/mobile/app.mjs?v=${v}`)).text();
   assert.ok(app.includes(`'./pages/core.mjs?v=${v}'`));
   assert.ok(app.includes(`from './shell.mjs?v=${v}'`));
   assert.equal(versionMobileText("import x from './a.mjs'; import('../b/c.mjs');", 'text/javascript', 'abc'), "import x from './a.mjs?v=abc'; import('../b/c.mjs?v=abc');");
   assert.equal(versionMobileText('x', 'text/css', 'abc'), 'x');
-  assert.notEqual(mobileAssetVersion({ roots: [path.join(ROOT, 'mobile/app/www')], now: Date.now() + 5000 }), v, '根目录集合不同则版本不同');
+  assert.notEqual(await mobileAssetVersion({ roots: [path.join(ROOT, 'mobile/app/www')], now: Date.now() + 5000 }), v, '根目录集合不同则版本不同');
 });
 
 test('缓存不放松路径校验：.. / 编码 / 非 kebab / 非白名单仍 404', async t => {
   const { url } = await setup(t);
-  const v = mobileAssetVersion();
+  const v = await mobileAssetVersion();
   for (const p of ['/mobile/pages/..%2Fshell.mjs', '/mobile/pages/%252e%252e%252fshell.mjs', '/mobile/src/%2e%2e/%2e%2e/src/server.mjs', '/mobile/pages/Core.mjs', '/mobile/build-apk.mjs', '/mobile/package.json', '/mobile/vendor/LICENSE']) {
     assert.equal((await fetch(`${url}${p}?v=${v}`)).status, 404, p);
   }
@@ -102,10 +103,11 @@ const browserSkip = (() => {
 })();
 
 async function openApp(t, { block } = {}) {
-  const { url, store } = await setup(t);
-  const qr = store.createBinding();
+  // t.after 按注册顺序执行：先注册 browser.close，再注册 setup 的 close(server)，避免服务先关时移动页持续重连把 server.close 挂住。
   const browser = await chromium.launch({ headless: true });
   t.after(() => browser.close());
+  const { url, store } = await setup(t);
+  const qr = store.createBinding();
   const page = await (await browser.newContext()).newPage();
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
@@ -122,7 +124,7 @@ async function openApp(t, { block } = {}) {
   return { page, qr, errors, requested };
 }
 async function unlock(page, qr) {
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();
@@ -159,9 +161,9 @@ test('浏览器：延迟页加载失败不影响首屏与其他页', { skip: bro
 });
 
 test('浏览器：二次打开命中 HTTP 缓存，不重拉 hash 资产', { skip: browserSkip }, async t => {
-  const { url } = await setup(t);
   const browser = await chromium.launch({ headless: true });
   t.after(() => browser.close());
+  const { url } = await setup(t);
   const page = await (await browser.newContext()).newPage();
   const served = [];
   page.on('response', r => { if (/\/mobile\/.*\.(mjs|css)/.test(r.url())) served.push({ url: r.url(), cache: r.headers()['cache-control'], fromCache: r.fromServiceWorker() }); });

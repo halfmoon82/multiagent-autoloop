@@ -1,0 +1,36 @@
+/* 华为 Pura X Max 原生鸿蒙壳：DAG 导航项、工具栏、环顶圆点滑动舞台、迁入区块与运行详情隔离 */
+.harmony-dag-nav,.harmony-dag-source-audit-btn,.harmony-dag-detail-back{display:none}
+html[data-shell="harmony"] .navigation [data-view="dag"]{order:3}
+html[data-shell="harmony"] .navigation [data-view="dag"]::before{content:"◎"}
+
+/* 工具栏（新建 DAG、🔍 源码优化体检；进入运行详情时左侧出现「‹ 返回 DAG」） */
+html[data-shell="harmony"] #view-dag .dag-toolbar{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+html[data-shell="harmony"] #view-dag .harmony-dag-source-audit-btn:not([hidden]){display:inline-flex;align-items:center;gap:4px}
+html[data-shell="harmony"] #view-dag .harmony-dag-detail-back:not([hidden]){display:inline-flex;align-items:center;margin-right:auto}
+
+/* 运行详情放开，隐藏除取消运行外的其他写操作按钮 */
+html[data-shell="harmony"] #view-dag[data-harmony-run-detail="1"] #harmony-dag-stage{display:none!important}
+html[data-shell="harmony"] #view-dag[data-harmony-run-detail="1"] #dag-detail{display:block!important}
+html[data-shell="harmony"] #dag-detail [data-slot-release],
+html[data-shell="harmony"] #dag-detail label.confirm-check:has([data-slot-verify]),
+html[data-shell="harmony"] #dag-detail [data-slot-verify],
+html[data-shell="harmony"] #dag-detail [data-dag-revive]{display:none!important}
+
+/* 环顶圆点与 n / N、水平滑动宿主、「查看运行详情 →」贴右侧节点详情顶部 */
+html[data-shell="harmony"] #harmony-dag-stage .overview-progress{height:auto;min-height:280px}
+html[data-shell="harmony"] #harmony-dag-stage .overview-ring{flex-direction:column;align-items:center;justify-content:flex-start;gap:6px}
+html[data-shell="harmony"] #harmony-dag-stage [data-harmony-ring-swipe]{touch-action:pan-y;user-select:none;will-change:transform}
+html[data-shell="harmony"] #harmony-dag-stage .harmony-ring-dots{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:4px 10px;border-radius:999px;background:#f3f8f5;border:1px solid var(--line)}
+html[data-shell="harmony"] #harmony-dag-stage .harmony-ring-dot{width:7px;height:7px;padding:0;border:0;border-radius:999px;background:#c5d8cf;cursor:pointer}
+html[data-shell="harmony"] #harmony-dag-stage .harmony-ring-dot.active{width:16px;background:var(--accent)}
+html[data-shell="harmony"] #harmony-dag-stage .harmony-ring-counter{margin-left:4px;font-size:11px;font-weight:700;color:var(--muted)}
+html[data-shell="harmony"] #harmony-dag-stage .harmony-node-top-action{display:flex;justify-content:flex-end;margin-bottom:4px}
+html[data-shell="harmony"] #harmony-dag-stage .harmony-run-detail-btn{width:auto;min-height:30px;padding:4px 12px;font-size:12px;margin-bottom:0}
+
+/* 迁入区块：串行任务链、源码体检进度与历史、已归档任务环行点击 */
+html[data-shell="harmony"] #harmony-dag-stage .harmony-dag-serial-section,
+html[data-shell="harmony"] #harmony-dag-stage .harmony-dag-audit-section{padding:12px 14px}
+html[data-shell="harmony"] #harmony-dag-stage .harmony-dag-section-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:13px;color:var(--ink)}
+html[data-shell="harmony"] #harmony-dag-stage .harmony-dag-archive-row{width:100%;border:0;background:none;text-align:left;color:inherit;cursor:pointer}
+html[data-shell="harmony"][data-fold-mode="outer"] #harmony-dag-stage .harmony-dag-serial-section .overview-progress{grid-template-columns:minmax(0,1fr);height:auto;gap:10px}
+html[data-shell="harmony"][data-fold-mode="outer"] #harmony-dag-stage .harmony-dag-serial-section .overview-node{border-left:0;border-top:1px solid var(--line);padding:10px 0 0;max-height:260px}

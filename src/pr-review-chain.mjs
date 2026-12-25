@@ -187,25 +187,69 @@ function verdictOfLine(line) {
   // 行首判定认不到就整轮变 unknown（2026-12-18 实证 run 62500：OpenMontage PR #10 第 2 轮复审的 P1
   // 至今没人返工，链静默停摆）。只放宽 CHANGES——漏判会让整条链停摆且没人发现，误判最多多跑一轮返工；
   // MERGED / CLEAN 仍要求行首，避免把过程里顺口提到的词当成已合并。
-  if (/(?:^|[\s。；;：:、，,])VERDICT[:：]\s*CHANGES\s*$/i.test(line)) return { kind: 'changes', line };
+  // 不要求分隔符：ACP 流式聚合丢换行时结论会直接粘在英文句点或单词后面
+  // （2026-12-19 实证 run 67180：`…failure modes.VERDICT: CHANGES`），只靠「落在行尾」防误判。
+  // line 只留结论本身：前面粘着的对齐门卡片、进度播报不进回传文案的标题。
+  if ((m = /VERDICT[:：]\s*CHANGES(?=[\s*`。.]*$)/i.exec(line))) return { kind: 'changes', line: m[0] };
+  // 结论前是句末标点、结论后接「破折号（em/en dash/连字符，空格可有可无）+ 说明」（2026-12-23 实证 run 21564：
+  // `…只跑只读核对。VERDICT: CHANGES — PR #1389…暂不合并…`）。同样只放宽 CHANGES 且要求破折号后确有说明文本：
+  // 假设句（`如果 CI 红就输出 VERDICT: CHANGES — 说明`）前面没有句末标点，不会被误认；
+  // MERGED / CLEAN / APPROVE 仍不放宽（理由见上）。回传行从 VERDICT 开始，前面的过程叙述不进标题。
+  if ((m = /[。.！!；;]\s*VERDICT[:：]\s*CHANGES[ \t]*[—–-][ \t]*(\S.*)$/.exec(line))) {
+    return { kind: 'changes', line: m[0].replace(/^[。.！!；;]\s*/, '') };
+  }
   // 返工轮的 REWORK-DONE 同样常被接在句末（run 62711：`…context.REWORK-DONE: 2`）。
   // 放宽它的代价很小：误判最多多派一轮复审（复审会按当时 head 重新判定）；漏判时 head 变动的兜底还在，
   // 但作者少一次「返工完成」的回传。MERGED 不放宽——误判成已合并会把条目结案、把作者叫去回收 worktree，
   // 比漏判更糟，宁可等占位对账按 PR 实际状态收尾。
-  if ((m = /(?:^|[\s。；;：:、，,.])REWORK-DONE[:：]\s*(\d+)\s*$/i.exec(line))) return { kind: 'rework-done', count: Number(m[1]), line };
+  if ((m = /REWORK-DONE[:：]\s*(\d+)(?=[\s*`。.]*$)/i.exec(line))) return { kind: 'rework-done', count: Number(m[1]), line: m[0] };
+  return null;
+}
+
+// 全文末尾的结论（末尾优先）：模型先写对齐门卡片、进度播报，最后才给结论，且换行在聚合时丢失，
+// 整段粘成一行（run 67180）。只认整段输出的最后一个结论记号、且其后只剩空白或标点，
+// 所以正文中间顺口提到的「VERDICT: CLEAN」不会误判。MERGED 仍只认行首（理由见 verdictOfLine）。
+const TAIL_END = String.raw`[\s*\`。.!！]*$`;
+const TAIL_PATTERNS = [
+  [new RegExp(String.raw`VERDICT[:：]\s*APPROVE-PENDING-CONFIRM${TAIL_END}`), () => ({ kind: 'needs-owner' })],
+  [new RegExp(String.raw`NEED-DESIGN-CONFIRM${TAIL_END}`), () => ({ kind: 'needs-owner' })],
+  [new RegExp(String.raw`VERDICT[:：]\s*CHANGES${TAIL_END}`), () => ({ kind: 'changes' })],
+  [new RegExp(String.raw`VERDICT[:：]\s*(?:CLEAN|APPROVE)(?:\s+[0-9a-f]{7,40})?${TAIL_END}`), () => ({ kind: 'clean' })],
+  [new RegExp(String.raw`REWORK-DONE[:：]\s*(\d+)${TAIL_END}`), m => ({ kind: 'rework-done', count: Number(m[1]) })],
+];
+
+// 末尾的 agent-autoloop 回执代码块是给中台的结构化动作，不算正文；找末尾结论前先剥掉。
+const TRAILING_RECEIPT = /\n?[ \t]*```agent-autoloop[\s\S]*?```[\s]*$/;
+
+function verdictAtTail(text) {
+  for (const [re, build] of TAIL_PATTERNS) {
+    const m = re.exec(text);
+    if (m) return { ...build(m), line: m[0].replace(/[\s*`。.!！]+$/, '').trim() };
+  }
   return null;
 }
 
 export function parseReviewVerdict(summary) {
-  const lines = String(summary ?? '').trim().split('\n').map(part => part.trim());
+  const text = String(summary ?? '').trim();
+  const lines = text.split('\n').map(part => part.trim());
   const first = lines[0] ?? '';
+  // 顺序：协议规定的首行 → 开头几行里独立成行的结论 → 全文末尾（允许任意长的前置叙述）。
+  // 末尾放最后：结论行之后的 findings 里可能写着「修完应得到 VERDICT: CLEAN」，不能盖过前面真正的结论。
   const direct = verdictOfLine(first);
   if (direct) return direct;
   for (const line of lines.slice(1, VERDICT_SCAN_LINES)) {
     const found = line && verdictOfLine(line);
     if (found) return found;
   }
+  const tail = verdictAtTail(text.replace(TRAILING_RECEIPT, '').trim());
+  if (tail) return tail;
   return { kind: 'unknown', line: first };
+}
+
+/** 输出尾部片段（认不出结论时随回传附上，便于判断模型到底说了什么）。 */
+export function summaryTail(summary, maxChars = 400) {
+  const chars = [...String(summary ?? '').trim()];
+  return chars.length > maxChars ? `…${chars.slice(-(maxChars - 1)).join('')}` : chars.join('');
 }
 
 /**
@@ -225,7 +269,7 @@ export function extractFindingsSummary(summary, maxChars = 1200) {
  */
 export function buildReviewReport({ verdict, pr, round = 1, findingsSummary = '' } = {}) {
   const v = verdict?.kind;
-  const head = `【PR 审阅结论】PR #${pr}（第 ${round} 轮）：${clip(verdict?.line ?? '', 120)}`;
+  const head = `【PR 审阅结论】PR #${pr}（第 ${round} 轮）：${v === 'unparsed' ? '未识别到结论' : clip(verdict?.line ?? '', 120)}`;
   const extra = typeof findingsSummary === 'string' && findingsSummary.trim()
     ? `\n审阅轮输出摘要：\n${clip(findingsSummary.trim(), 1200)}`
     : '';
@@ -235,6 +279,12 @@ export function buildReviewReport({ verdict, pr, round = 1, findingsSummary = ''
   if (v === 'over-limit-changes') return `${head}\n超限复审仍发现 P0–P2，已停止自动循环，请项目调度会话接手处理分歧。${extra}`;
   if (v === 'rework-empty') return `${head}\nPR 返工本轮未产生新改动（REWORK-DONE: 0），未触发复审且不再续排定时复查，请项目调度会话确认下一步。${extra}`;
   if (v === 'blocked') return `${head}\n审阅或返工被阻塞，需要你看一下原因再决定是否重新请求审阅。${extra}`;
+  if (v === 'unparsed') {
+    const stage = verdict?.stage === 'rework' ? '返工' : '审阅';
+    const run = verdict?.runId ? `（run ${verdict.runId}）` : '';
+    const tail = typeof verdict?.tail === 'string' && verdict.tail.trim() ? `\n输出尾部：\n${clip(verdict.tail.trim(), 600)}` : '';
+    return `${head}\n${stage}轮${run}已结束，但输出里认不出结论行（MERGED / VERDICT / REWORK-DONE / BLOCKED 等），本轮没有触发返工、合并或复审。请看输出尾部判断结论；需要重审时重新登记审阅，或交主人人工处理。${tail}`;
+  }
   return null;
 }
 

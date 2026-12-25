@@ -296,7 +296,8 @@ export function createPushDispatcher({
 
     // 消息分类（2026-12-01 推送全灭事故；2026-12-02 更正层级）：category 置于 AndroidConfig（message.android）层级。
     // 杀 App 冷启动点击直达：S.data 只带 consoleOrigin+route，不复制正文。
-    const intentRoute = JSON.stringify({ consoleOrigin, route });
+    const targetConsoleId = typeof target?.consoleId === 'string' && /^con_[0-9a-f]{16}$/.test(target.consoleId) ? target.consoleId : null;
+    const intentRoute = JSON.stringify({ consoleOrigin, ...(targetConsoleId ? { consoleId: targetConsoleId } : {}), route });
     const intent = `#Intent;compo=${APP_PACKAGE}/.MainActivity;S.data=${encodeURIComponent(intentRoute)};launchFlags=0x04000000;end`;
     const tag = notifyTag(descriptor, consoleOrigin);
     const badge = badgeField(descriptor);
@@ -307,6 +308,7 @@ export function createPushDispatcher({
         kind: String(descriptor.kind || ''),
         key,
         consoleOrigin,
+        ...(targetConsoleId ? { consoleId: targetConsoleId } : {}),
         consoleName: resolvedConsoleName,
         title,
         body: shortText,
@@ -381,12 +383,14 @@ export function createPushDispatcher({
     const tag = notifyTag(descriptor, consoleOrigin);
     const notifyId = Number.parseInt(sha256Hex(tag).slice(0, 8), 16) >>> 1;
 
+    const badge = harmonyBadgeField(descriptor);
     const assemble = bodyText => ({
       payload: {
         notification: {
           category: 'WORK',
           title,
           body: bodyText,
+          ...(badge ? { badge } : {}),
           notifyId,
           clickAction: {
             actionType: 1,
@@ -458,13 +462,8 @@ export function createPushDispatcher({
   async function sendToDevice(target, descriptor) {
     try {
       if ((target.platform || 'hms') === 'harmony') {
+        // 角标随 push-type:0 通知体下发；不发 push-type:6（官方 push-type:6 为后台消息，非角标且要求 IM 权益）
         await sendHarmonyWithRetry('0', buildHarmonyMessage(descriptor, target));
-        const badge = harmonyBadgeField(descriptor);
-        if (badge) {
-          try {
-            await sendHarmonyWithRetry('6', { payload: { badge }, target: { token: [target.pushToken] } });
-          } catch { /* 通知已送达设备，角标失败不回退去重键防重复弹通知 */ }
-        }
       } else {
         try { await sendOnce(target, descriptor, false); }
         catch (error) {

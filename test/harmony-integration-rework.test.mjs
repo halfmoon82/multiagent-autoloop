@@ -229,6 +229,21 @@ test('NetworkKit adapter preserves ArrayBuffer responses and requests binary res
   assert.deepEqual(new Uint8Array(await res.arrayBuffer()), bytes);
 });
 
+test('custom-domain HTTPS forwarding uses remote connect timeout instead of 1.5s LAN probe timeout', async () => {
+  const { createHarmonyTunnelClient } = await import(arkUrl('HarmonyTunnelClient'));
+  const seenTimeouts = [];
+  const client = createHarmonyTunnelClient({ getDeviceInstallId: async () => 'hm_remote_timeout_fixture', httpApi: { createHttp: () => ({
+    async request(_url, opts) {
+      seenTimeouts.push(opts.connectTimeout);
+      return { responseCode: 200, result: '{}' };
+    }, destroy() {},
+  }) } });
+  client.registerPeer({ consoleId: 'origin_company', origin: 'https://auto2.example', deviceToken: 'a'.repeat(64) });
+  const res = await client.fetchForConsole('origin_company', '/api/mobile/push-token', { method: 'POST', body: '{}' });
+  assert.equal(res.status, 200);
+  assert.ok(seenTimeouts.length > 0 && seenTimeouts[0] >= 10000, `remote connectTimeout must be >=10000ms, got ${seenTimeouts[0]}`);
+});
+
 test('Wi-Fi pairing registers the local console ID for server push and structured Wants reach the selected tab', async () => {
   const f = await runtimeFixture({ pairExchangeImpl: async () => ({ consoleId: 'con_wifi', lanOrigin: 'http://wifi.example', deviceToken: 'c'.repeat(64) }) });
   await f.runtime.getShellBridge().pairWifiSixDigit({ pairCode: '123456' });
@@ -307,4 +322,20 @@ test('failed native request-body reads terminate interception without forwarding
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(failed, -2);
   assert.equal(f.requests.length, 0);
+});
+
+test('鸿蒙转发路径校验：子目录产物的 %2F / %25 查询参数放行，路径部分编码穿越仍拒绝', async () => {
+  globalThis.__harmonyReworkKits = globalThis.__harmonyReworkKits || {};
+  const mod = await import(arkUrl('HarmonyTunnelClient'));
+  assert.equal(typeof mod.validateHarmonyForwardPath, 'function');
+  const sub = '/api/mobile/sessions/s1/download?path=' + encodeURIComponent('docs/报告 100%.md');
+  assert.equal(mod.validateHarmonyForwardPath(sub), sub, '子目录与百分号文件名的查询参数不得被误判为路径穿越');
+    for (const bad of [
+    '/api/mobile/sessions/s1/%2e%2e/download?path=a.md',
+    '/api/mobile/sessions/s1%2Fdownload?path=a.md',
+    '/api/mobile/sessions/s1/download\\x?path=a.md',
+    '/api/mobile/sessions/s1/download?path=a.md\r\nX-Injected:1',
+  ]) {
+    assert.equal(mod.validateHarmonyForwardPath(bad), null, `非法路径或换行必须拒绝: ${bad}`);
+  }
 });

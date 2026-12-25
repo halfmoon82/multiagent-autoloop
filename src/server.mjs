@@ -1,14 +1,14 @@
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { RestartError, consoleRestartManager, publicRestartRecord } from './service-restart.mjs';
-import { createReadStream } from 'node:fs';
 import { classifySessionRequest } from './session-classify.mjs';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, lstatSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { readFile, readdir, lstat, stat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HubError, hubRequest, readSchedulingEvent } from './hub.mjs';
-import { readRuleOptions, saveRule, RuleError, defaultCheck } from './rules.mjs';
+import { readRuleOptionsAsync, saveRule, RuleError, defaultCheck } from './rules.mjs';
 import { readPlatformModelsAsync, applyPlatformModels, discoverPlatforms, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE, refreshConsoleAcpPlugin } from './platform-models.mjs';
 import { ArchiveError, ARCHIVE_STAMP, ARCHIVE_SEARCH_SUMMARY, archiveSearchSummary, archiveTranscriptCount, isArchiveId, resumeArchivedSession, toArchiveSummary } from './session-archive.mjs';
 import { loadPolicy } from './detour-policy.mjs';
@@ -23,7 +23,7 @@ import {
 import { createDesignConfirmService, DesignConfirmError, isSpokenConfirm } from './design-confirm.mjs';
 import { ConsoleWorkerRequests } from './console-acp-worker.mjs';
 import { DEFAULT_MAX_SESSIONS, MIN_SESSIONS, MAX_SESSIONS_UPPER_BOUND, maxSessionsIssue, saveMaxSessions, ConfigWriteError, sessionLimitPayload, parseMaxSessionsValue, readSessionCloseoutSetting, saveSessionCloseoutSetting } from './config.mjs';
-import { HubSchedulingSessionAdapter } from './hub-scheduling-session.mjs';
+import { HubSchedulingSessionAdapter, readLocalRunsByLanes } from './hub-scheduling-session.mjs';
 import {
   ApprovedProjectsError,
   collectProjectActivityMap,
@@ -47,26 +47,37 @@ import { loadChains, chainRuleNames } from './serial-progress.mjs';
 import { mergeDagProgress } from './overview-progress.mjs';
 import { aggregateProjectUsage } from './project-usage.mjs';
 import { readArchive } from './archive.mjs';
-import { listArchiveArtifacts, readArchiveArtifact, resolveArchiveDownload } from './archive-artifacts.mjs';
+import { isSvgPreviewBlocked, listArchiveArtifacts, readArchiveArtifact, resolveArchiveDownload, streamFileDownload } from './archive-artifacts.mjs';
 import { listSessionArtifacts, readableArtifactError } from './artifacts.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
-import { dedupeDagNodeRuns, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
+import { computeTodayOverview, dedupeDagNodeRuns, settlementDayKey, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
+import { createHubSnapshot } from './hub-snapshot.mjs';
+import { createHubCardReaders, createUsageRunsReader } from './hub-usage-db.mjs';
 import { createUsageProjector } from './usage-projection-worker.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
 import { createDagService, createDagBounded, DagServiceError, withHubUsage, collectHubRuns, slimDagRing } from './dag-service.mjs';
-import { createProjectionCache, sendCachedJson } from './hub-state-cache.mjs';
+import { createProjectionCache, sendCachedJson, serializeJsonPayload } from './hub-state-cache.mjs';
 import { isTerminal } from './dag-run.mjs';
 import { attachActualModels, resolveRunModel } from './run-model.mjs';
 import { addBilling } from '../mobile/src/core/billing.mjs';
 import { attachOfficialCostToRuns, projectDagNodeRuns } from './official-cost.mjs';
 import { buildDagRing } from './dag-model.mjs';
 import { createDagEnrichCache, createDagHubRunCache, dagEnrichCacheKey, DAG_ENRICH_CACHE_MS } from './dag-enrich-cache.mjs';
-import { CardDelegateError, CONTROL_PLANE_PROJECT_LABEL, MAX_DELEGATE_RETRIES, buildDelegateRetryEvent, createCardDelegateStore, delegateOpenCard, readCardProjectionFromHubDb, resolveDelegateProject, resolveProjectFromRunCwd, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
+import { CardDelegateError, CONTROL_PLANE_PROJECT_LABEL, MAX_DELEGATE_RETRIES, buildDelegateRetryEvent, createCardDelegateStore, delegateOpenCard, delegateSubject, readCardProjectionFromHubDb, resolveDelegateProject, resolveProjectFromRunCwd, settleDelegations, settleDelegationsByEvents } from './card-delegate.mjs';
 import { detectConsoleOrRuntimeDir } from './dag-wiring.mjs';
 import { getCardRouting, CardFilterError, shouldHideCardFromHumanTodo, decorateFallbackHumanCard } from './card-routing.mjs';
+import { buildDecisionCardDedupKey, classifyCardSessionScope } from './card-router.mjs';
+import { DecisionCardError, createSessionDecisionService, resolveDecisionSource, wrapSessionDecisions } from './decision-card.mjs';
 import { createDeviceStore, DeviceAuthError } from './device-auth.mjs';
-import { createAppVpnHost, validateAppVpnForwardPath } from './app-vpn.mjs';
+import {
+  OFFICIAL_VPN_RELAY_ORIGIN,
+  createAppVpnHost,
+  isLoopbackVpnRelayOrigin,
+  normalizeVpnRelayOrigin,
+  resolveFixedVpnRelayOrigin,
+  validateAppVpnForwardPath,
+} from './app-vpn.mjs';
 import { createWifiPairManager } from './wifi-pair.mjs';
 import { createPushDispatcher, resolveHuaweiHarmony } from './push-dispatch.mjs';
 import { createNotificationLog } from './notification-log.mjs';
@@ -74,6 +85,7 @@ import { checkDualSourceUpdate, checkHarmonyAppUpdate, checkMobileAppUpdate, rea
 import { checkHubUpdate } from './hub-update-check.mjs';
 import {
   handleMobileWrite,
+  readCardForWrite,
   redeemPreviewTicket,
   retryRegisteredProjectWiring,
   sendPreviewHtml,
@@ -92,14 +104,18 @@ import {
   isSourceAuditUiNode,
   isSpokenSourceAuditTrigger,
   normalizeAuditDirections,
+  OPT_SWEEP_RULE_NAME,
   optStageAgentId,
   optStageEventType,
   redactOptText,
+  resumeHubRule,
   resolveSourceAuditFindingSubset,
   SOURCE_AUDIT_DIRECTIONS,
   summarizeOptChainProgress,
 } from './opt-chain.mjs';
 import { createOptChainSweeper, readOptChainState } from './opt-chain-sweep.mjs';
+import { createConsoleReviewDispatch } from './pr-review-sweep.mjs';
+import { reconcileSessionCloseoutRule } from './session-closeout.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(MODULE_DIR, '..', 'public');
@@ -108,7 +124,7 @@ const FILES = new Map([
   ['/app.mjs', ['app.mjs', 'text/javascript; charset=utf-8']], ['/format.mjs', ['format.mjs', 'text/javascript; charset=utf-8']],
   ['/dom-stable.mjs', ['dom-stable.mjs', 'text/javascript; charset=utf-8']],
   ['/status-sections.mjs', ['status-sections.mjs', 'text/javascript; charset=utf-8']],
-  ['/views.mjs', ['views.mjs', 'text/javascript; charset=utf-8']], ['/rule-form.mjs', ['rule-form.mjs', 'text/javascript; charset=utf-8']],
+  ['/views.mjs', ['views.mjs', 'text/javascript; charset=utf-8']], ['/mission-drawer.mjs', ['mission-drawer.mjs', 'text/javascript; charset=utf-8']], ['/rule-form.mjs', ['rule-form.mjs', 'text/javascript; charset=utf-8']],
   ['/dag-model.mjs', ['dag-model.mjs', 'text/javascript; charset=utf-8']], ['/dag-views.mjs', ['dag-views.mjs', 'text/javascript; charset=utf-8']], ['/dag-authorize.mjs', ['dag-authorize.mjs', 'text/javascript; charset=utf-8']], ['/dag-app.mjs', ['dag-app.mjs', 'text/javascript; charset=utf-8']], ['/admin-platform-models.mjs', ['admin-platform-models.mjs', 'text/javascript; charset=utf-8']], ['/progress-view.mjs', ['progress-view.mjs', 'text/javascript; charset=utf-8']], ['/dag.css', ['dag.css', 'text/css; charset=utf-8']],
   ['/device.mjs', ['device.mjs', 'text/javascript; charset=utf-8']], ['/qr.mjs', ['qr.mjs', 'text/javascript; charset=utf-8']],
   ['/vendor/qrcode-generator.mjs', ['vendor/qrcode-generator.mjs', 'text/javascript; charset=utf-8']],
@@ -122,6 +138,15 @@ const FILES = new Map([
   ['/session-plugins.mjs', ['session-plugins.mjs', 'text/javascript; charset=utf-8']],
   ['/update-check.mjs', ['update-check.mjs', 'text/javascript; charset=utf-8']],
   ['/notify-banner.mjs', ['notify-banner.mjs', 'text/javascript; charset=utf-8']],
+  ['/harmony-topbar.mjs', ['harmony-topbar.mjs', 'text/javascript; charset=utf-8']],
+  ['/harmony-dag.mjs', ['harmony-dag.mjs', 'text/javascript; charset=utf-8']],
+  ['/harmony-session.mjs', ['harmony-session.mjs', 'text/javascript; charset=utf-8']],
+  ['/artifact-preview.mjs', ['artifact-preview.mjs', 'text/javascript; charset=utf-8']],
+  ['/connection-state.mjs', ['connection-state.mjs', 'text/javascript; charset=utf-8']],
+  ['/harmony-topbar.css', ['harmony-topbar.css', 'text/css; charset=utf-8']],
+  ['/harmony-dag.css', ['harmony-dag.css', 'text/css; charset=utf-8']],
+  ['/harmony-session.css', ['harmony-session.css', 'text/css; charset=utf-8']],
+  ['/artifact-preview.css', ['artifact-preview.css', 'text/css; charset=utf-8']],
 ]);
 // 移动端壳资源（独立前端，不与 public/ 网页控制台混用）：固定白名单，不读取任意路径。
 const MOBILE = path.join(MODULE_DIR, '..', 'mobile', 'app', 'www');
@@ -174,26 +199,26 @@ async function consoleUpdateCheckResult(config, url, headers) {
   };
 }
 
-function readMobileFile(file, root, type) {
+async function readMobileFile(file, root, type) {
   try {
     const relative = path.relative(root, file);
     if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
-    if (lstatSync(root).isSymbolicLink()) return null;
+    if ((await lstat(root)).isSymbolicLink()) return null;
     let cursor = root;
     for (const segment of relative.split(path.sep)) {
       cursor = path.join(cursor, segment);
-      if (lstatSync(cursor).isSymbolicLink()) return null;
+      if ((await lstat(cursor)).isSymbolicLink()) return null;
     }
-    if (!statSync(file).isFile()) return null;
-    const real = realpathSync(file);
-    const realRoot = realpathSync(root);
+    if (!(await stat(file)).isFile()) return null;
+    const real = await realpath(file);
+    const realRoot = await realpath(root);
     if (real !== realRoot && !real.startsWith(realRoot + path.sep)) return null;
-    return { body: readFileSync(real), type };
+    return { body: await readFile(real), type };
   } catch {
     return null;
   }
 }
-export function resolveMobileAsset(pathname, { www = MOBILE, src = MOBILE_SRC } = {}) {
+export async function resolveMobileAsset(pathname, { www = MOBILE, src = MOBILE_SRC } = {}) {
   let decoded;
   try { decoded = decodeURIComponent(pathname); } catch { return null; }
   if (decoded.includes('\0') || decoded.includes('\\') || decoded.split('/').includes('..')) return null;
@@ -224,21 +249,21 @@ const MOBILE_API_ALLOWLIST = new Map([
 // 内容变化 → 版本变化 → 全部 URL 变化，旧缓存自然失效。不带或带错版本一律保持 no-store。符号链接不进入版本计算。
 const MOBILE_CACHE_IMMUTABLE = 'public, max-age=31536000, immutable';
 let mobileVersionMemo = null;
-function walkMobileFiles(root, rel = '') {
+async function walkMobileFiles(root, rel = '') {
   const out = [];
-  for (const entry of readdirSync(path.join(root, rel), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+  for (const entry of (await readdir(path.join(root, rel), { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : 1))) {
     const next = rel ? `${rel}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) out.push(...walkMobileFiles(root, next));
+    if (entry.isDirectory()) out.push(...await walkMobileFiles(root, next));
     else if (entry.isFile()) out.push(next);
   }
   return out;
 }
-export function mobileAssetVersion({ roots = [MOBILE, MOBILE_SRC], now = Date.now() } = {}) {
+export async function mobileAssetVersion({ roots = [MOBILE, MOBILE_SRC], now = Date.now() } = {}) {
   const key = roots.join('\0');
   if (mobileVersionMemo && mobileVersionMemo.key === key && now - mobileVersionMemo.at < 1000) return mobileVersionMemo.value;
   const hash = createHash('sha256');
   try {
-    for (const root of roots) for (const rel of walkMobileFiles(root)) hash.update(`${path.basename(root)}/${rel}\0`).update(readFileSync(path.join(root, rel)));
+    for (const root of roots) for (const rel of await walkMobileFiles(root)) hash.update(`${path.basename(root)}/${rel}\0`).update(await readFile(path.join(root, rel)));
   } catch { return null; }
   const value = hash.digest('hex').slice(0, 16);
   mobileVersionMemo = { key, at: now, value };
@@ -250,8 +275,8 @@ export function versionMobileText(text, type, version) {
   if (type.startsWith('text/html')) return text.replace(/\b(href|src)="(\.\/[^"?#]+\.(?:css|mjs))"/g, `$1="$2?v=${version}"`);
   return text;
 }
-function sendMobileAsset(res, url, body, type) {
-  const version = mobileAssetVersion();
+async function sendMobileAsset(res, url, body, type) {
+  const version = await readSingleFlight('mobile:version', () => mobileAssetVersion()).catch(() => null);
   const requested = url.searchParams.get('v');
   const immutable = Boolean(version) && requested === version && !type.startsWith('text/html');
   const payload = /^(text\/(javascript|html))/.test(type) ? versionMobileText(body.toString('utf8'), type, version) : body;
@@ -315,12 +340,25 @@ async function desktopPlugins(config, req, res, url, device) {
   const result = await service.callTool(pluginId, { name: body.name, arguments: body.arguments ?? {} }, { panelOnly: true });
   return jsonResponse(res, 200, { result });
 }
-// 允许 inline 预览的类型（浏览器原生可渲染，无脚本执行面）。
-const INLINE_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf', '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.m4v': 'video/mp4' };
 class RequestError extends Error { constructor(status, message) { super(message); this.status = status; } }
 // Host 为 publicHost（公网入口，终结 HTTPS）时 Origin 只认 https://<publicHost>；否则沿用本机同源口径，并额外允许 https://<publicHost>。
 // 一键配置（设计稿 ①–⑤）：真实探测 + 第三方评分 + 建议，只读不保存；同一控制台同一时刻只跑一轮，重复点击复用进行中的那轮。
 const oneClickRuns = new WeakMap();
+// 探测任务登记：整轮可能超过 2 分钟，远程入口（Cloudflare）对单条连接有总时长限制，挂起等整轮会被边缘掐断，
+// 所以 POST 只开工立即回 202，结果由 GET 轮询；最近一轮完成的完整结果保留到下一次开工。
+const oneClickJobs = new WeakMap();
+function startOneClickProbeJob(config) {
+  let job = oneClickJobs.get(config);
+  if (!job) { job = { run: null, result: null }; oneClickJobs.set(config, job); }
+  if (!job.run) {
+    job.error = null;
+    job.run = runOneClickProbe(config)
+      .then(result => { job.result = result; })
+      .catch(error => { job.error = String(error?.message || error); job.result = null; })
+      .finally(() => { job.run = null; });
+  }
+  return job;
+}
 function runOneClickProbe(config) {
   if (oneClickRuns.has(config)) return oneClickRuns.get(config);
   const run = (async () => {
@@ -341,6 +379,17 @@ function originAllowed(origin, host, publicHost) {
   if (publicHost && host === publicHost) return origin === publicOrigin;
   return origin === `http://${host}` || origin === `https://${host}` || origin === publicOrigin;
 }
+function revokeRequestMeta(req, channel) {
+  const xff = req.headers['x-forwarded-for'];
+  return {
+    channel,
+    remoteAddress: String(req.socket?.remoteAddress || ''),
+    forwardedFor: Array.isArray(xff) ? xff.join(',') : String(xff || ''),
+    userAgent: String(req.headers['user-agent'] || ''),
+    clientTag: String(req.headers['x-nomoto-client'] || ''),
+  };
+}
+
 function checkWrite(req, publicHost = null) {
   const origin = req.headers.origin;
   if (origin && !originAllowed(origin, req.headers.host, publicHost)) throw new RequestError(403, '拒绝跨站操作');
@@ -426,19 +475,53 @@ async function handleSpeechTranscribe(config, req, res) {
 function idOf(text) { const id = Number(text); if (!/^[1-9][0-9]*$/.test(text) || !Number.isSafeInteger(id)) throw new RequestError(400, '编号无效'); return id; }
 // 模型显示映射：每个执行者自己的模型（分档执行者命令里带 --model）优先，缺失才退回宿主默认标签。
 // /api/rules（总览、串行链）与 /api/dag-runs/:id（DAG 详情）共用这一个口径，避免两处各算各的。
-function modelMap(agents = []) {
-  return { ...modelLabels(), ...Object.fromEntries(agents.filter(agent => agent.model).map(agent => [agent.id, agent.model])) };
+async function modelMap(agents = []) {
+  const defaults = await readSingleFlight('models', modelLabels);
+  return { ...defaults, ...Object.fromEntries(agents.filter(agent => agent.model).map(agent => [agent.id, agent.model])) };
+}
+
+// Disk I/O can stall inside macOS EndpointSecurity. Coalesce requests for the same
+// file, and bound the HTTP wait without starting another read while the first is blocked.
+const DISK_READ_WAIT_MS = 5000;
+const MAX_PENDING_READS = 64;
+const pendingReads = new Map();
+async function waitForRead(promise) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new RequestError(503, '本机文件读取暂时超时，请稍后重试')), DISK_READ_WAIT_MS); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
+async function readSingleFlight(key, read) {
+  let pending = pendingReads.get(key);
+  if (!pending) {
+    if (pendingReads.size >= MAX_PENDING_READS) throw new RequestError(503, '本机文件读取暂时繁忙，请稍后重试');
+    const diskRead = Promise.resolve().then(read).finally(() => pendingReads.delete(key));
+    pending = waitForRead(diskRead);
+    pendingReads.set(key, pending);
+  }
+  return pending;
 }
 
 const ruleOptionsCache = new Map();
+let ruleReadEpoch = 0;
 function cachedRuleOptions(config) {
+  const file = config?.rulesFile;
+  const epoch = ruleReadEpoch;
+  return readSingleFlight(`rules:${epoch}:${file}`, () => loadRuleOptions(config, epoch));
+}
+
+async function loadRuleOptions(config, epoch) {
   const file = typeof config?.rulesFile === 'string' && config.rulesFile ? config.rulesFile : null;
-  if (!file) return { options: readRuleOptions(config), stamp: null };
+  if (!file) return { options: await readRuleOptionsAsync(config), stamp: null };
   let st;
-  try { st = statSync(file, { bigint: true }); }
+  try { st = await stat(file, { bigint: true }); }
   catch {
     ruleOptionsCache.delete(file);
-    return { options: readRuleOptions(config), stamp: null };
+    return { options: await readRuleOptionsAsync(config), stamp: null };
   }
   const stamp = `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
   const hit = ruleOptionsCache.get(file);
@@ -447,17 +530,19 @@ function cachedRuleOptions(config) {
     ruleOptionsCache.set(file, hit);
     return hit;
   }
-  const options = readRuleOptions(config);
+  const options = await readRuleOptionsAsync(config);
   const entry = { options, stamp };
-  ruleOptionsCache.delete(file);
-  ruleOptionsCache.set(file, entry);
-  while (ruleOptionsCache.size > 32) ruleOptionsCache.delete(ruleOptionsCache.keys().next().value);
+  if (epoch === ruleReadEpoch) {
+    ruleOptionsCache.delete(file);
+    ruleOptionsCache.set(file, entry);
+    while (ruleOptionsCache.size > 32) ruleOptionsCache.delete(ruleOptionsCache.keys().next().value);
+  }
   return entry;
 }
 
-function cachedNoModelAgents(config, agents = null) {
+async function cachedNoModelAgents(config, agents = null) {
   try {
-    const list = Array.isArray(agents) ? agents : (cachedRuleOptions(config).options.agents || []);
+    const list = Array.isArray(agents) ? agents : (await cachedRuleOptions(config)).options.agents || [];
     return noModelAgentsOf(config, list);
   } catch {
     return new Set();
@@ -502,6 +587,18 @@ const hubStatePage = (config, before) => hubRequest(
   Number.isFinite(config.dagHubPageCacheMs) ? { cacheMs: config.dagHubPageCacheMs } : {},
 );
 
+// 本地中台库存在时按轮次号索引点查（readRunsByIds），不再翻 ?before= 历史页；库未生成时回退旧分页。
+const localRunReaders = new Map();
+function localRunsReader(config) {
+  if (typeof config.usageRuns?.readRunsByIds === 'function' || typeof config.usageRuns?.byIds === 'function') return config.usageRuns;
+  if (!config.root) return null;
+  const key = path.resolve(config.root);
+  if (!existsSync(path.join(key, 'hub.db'))) return null;
+  if (!localRunReaders.has(key)) localRunReaders.set(key, createUsageRunsReader(key));
+  return localRunReaders.get(key);
+}
+const readRunsByIds = (reader, ids) => (reader.readRunsByIds || reader.byIds).call(reader, ids);
+
 // 节点轮次只存 Hub 轮次号；已终态轮次的 Agent/用量是终值，按轮次号复用长 TTL 缓存，
 // 刷新时只重取在途节点轮次（通常 1 页），不再为历史轮次把 12 页翻满。
 // 同一 Hub run 可被多个节点轮次共享（线上 24038/24061/24098/24100 等）：必须所有引用它的
@@ -524,13 +621,26 @@ async function hubRunsForDetail(config, detail) {
   }
   let paginationFailed = false;
   if (missing.length) {
-    const fetched = await collectHubRuns(async before => {
-      try { return await hubStatePage(config, before); }
-      catch (error) { paginationFailed = true; throw error; }
-    }, missing, { maxPages: Math.max(12, missing.length + 1) });
-    for (const run of fetched) {
-      const id = Number(run?.id);
-      if (terminalById.has(id)) byId.set(id, run);
+    const reader = localRunsReader(config);
+    if (reader) {
+      try {
+        for (const run of await readRunsByIds(reader, missing)) {
+          const id = Number(run?.id);
+          if (terminalById.has(id)) byId.set(id, run);
+        }
+      } catch (error) {
+        paginationFailed = true;
+        console.error(`[dag] 本地中台库按轮次号回读失败：${error.message}`);
+      }
+    } else {
+      const fetched = await collectHubRuns(async before => {
+        try { return await hubStatePage(config, before); }
+        catch (error) { paginationFailed = true; throw error; }
+      }, missing, { maxPages: Math.max(12, missing.length + 1) });
+      for (const run of fetched) {
+        const id = Number(run?.id);
+        if (terminalById.has(id)) byId.set(id, run);
+      }
     }
   }
   const incomplete = paginationFailed && missing.some(id => !byId.has(id));
@@ -547,10 +657,10 @@ async function enrichActiveDagSummaries(config, runs = [], snapshot = config.dag
   const active = runs.filter(run => run?.mobileSummary?.ring && !isTerminal(run.status));
   if (!active.length) return { runs, enrichSig: '' };
   let ruleEntry = { options: { agents: [] }, stamp: null };
-  try { ruleEntry = cachedRuleOptions(config); } catch { /* 缺规则不阻断列表 */ }
+  try { ruleEntry = await cachedRuleOptions(config); } catch { /* 缺规则不阻断列表 */ }
   const agentMeta = ruleEntry.options.agents || [];
   const adapters = Object.fromEntries(agentMeta.map(agent => [agent.id, agent.adapter]));
-  const models = modelMap(agentMeta);
+  const models = await modelMap(agentMeta);
   const cache = config.dagEnrichCache;
   let memoByRun = cache ? activeRingMemo.get(cache) : null;
   if (cache && !memoByRun) { memoByRun = new Map(); activeRingMemo.set(cache, memoByRun); }
@@ -640,7 +750,7 @@ async function continueArchivedSession(config, id, platform) {
   const archived = typeof sessions.listArchivedSummaries === 'function' ? await sessions.listArchivedSummaries() : await sessions.listArchived();
   const record = (Array.isArray(archived) ? archived : archived?.sessions || []).find(item => item?.id === id);
   if (!record) throw new RequestError(404, '会话存档不存在');
-  const known = findProject(await ensureKnownProjects(config, readRuleOptions(config).rules || []), record.project);
+  const known = findProject(await ensureKnownProjects(config, (await readRuleOptionsAsync(config)).rules || []), record.project);
   if (!known) throw new RequestError(400, '该项目已不在已发现的 Git 仓库列表中，无法继续');
   if (platform !== undefined && platform !== null && typeof platform !== 'string') throw new RequestError(400, '平台必须是字符串');
   let tieringEnabled = false;
@@ -683,10 +793,11 @@ async function mobileDecision(config, req, res, url, device) {
   const body = await readJson(req);
   const [, rawId, rawDecision] = url.pathname.match(MOBILE_DECISION);
   const id = decodeURIComponent(rawId); const decisionId = decodeURIComponent(rawDecision);
-  const fields = { sessionId: id, decisionId, sourceDeviceId: device?.id };
+  const source = resolveDecisionSource('app', { platform: device?.platform });
+  const fields = { sessionId: id, decisionId, source, sourceDeviceId: device?.id };
   const audit = result => { try { config.deviceAuth?.recordDeviceEvent?.(req.headers['x-device-token'], 'session.decision', fields, result); } catch { /* 审计失败不影响结果 */ } };
   let result;
-  try { result = await sessions.pickDecision(id, decisionId, String(body.option ?? ''), { by: '主人', source: 'app', other: body.other === true }); }
+  try { result = await sessions.pickDecision(id, decisionId, String(body.option ?? ''), { by: '主人', source, other: body.other === true }); }
   catch (error) { audit('failed'); throw error; }
   audit('ok');
   return jsonResponse(res, 200, { ...result, sourceDeviceId: device?.id });
@@ -742,6 +853,18 @@ async function publishSourceAuditCard(config, card, chainOrId) {
     try { await config._notifier.poll(); } catch { /* 通知即时触发失败由轮询兜底，不阻断发卡 */ }
   }
   return { ok: true, id };
+}
+
+async function ensureOptSweepRuleActive(config) {
+  try {
+    if (!config?.hubUrl || !config?.root) return;
+    const rulesFile = config.rulesFile || path.join(config.root, 'rules.json');
+    if (existsSync(rulesFile)) {
+      const list = JSON.parse(readFileSync(rulesFile, 'utf8'))?.rules || [];
+      if (!list.some(rule => rule?.name === OPT_SWEEP_RULE_NAME)) return;
+    }
+    await resumeHubRule(config, OPT_SWEEP_RULE_NAME);
+  } catch (error) { console.error(`[console] 恢复优化编排巡检规则失败（sweeper 下轮补恢复）：${error.message}`); }
 }
 
 function getOptChainSweeper(config) {
@@ -926,6 +1049,7 @@ async function triggerDesignChallengeAction(config, sessionId, { source, expecte
     if (/盲审|digest|不一致|方案正文/.test(error?.message || '')) throw new RequestError(409, error.message);
     throw error;
   }
+  if (chain.status === 'active') await ensureOptSweepRuleActive(config);
   if (chain.status === 'failed') {
     throw new RequestError(chain.roster?.mode === 'unavailable' ? 409 : 502, chain.error || '启动设计挑战失败');
   }
@@ -938,7 +1062,7 @@ async function triggerDesignChallengeAction(config, sessionId, { source, expecte
 
 async function startSourceAuditAction(config, body, { source }) {
   const projectRaw = String(body?.project || '').trim();
-  const rules = readRuleOptions(config).rules || [];
+  const rules = (await readRuleOptionsAsync(config)).rules || [];
   const hasExplicitRegistry = Boolean(config.root && existsSync(path.join(config.root, 'approved-projects.json')));
   const known = findProject(
     hasExplicitRegistry
@@ -970,6 +1094,7 @@ async function startSourceAuditAction(config, body, { source }) {
       guardrails: ['全程只读体检', '未经主人点击确认卡绝不擅自建 DAG 或改动代码'],
     },
   });
+  if (chain.status === 'active') await ensureOptSweepRuleActive(config);
   if (chain.status === 'failed') {
     throw new RequestError(chain.roster?.mode === 'unavailable' ? 409 : 502, chain.error || '启动后台源码优化体检失败');
   }
@@ -1313,11 +1438,30 @@ function isControlPlaneRuleEntry(rule) {
   return Array.isArray(rule.when?.types) && rule.when.types.some(t => t === 'scheduling.message' || t === 'sched.command');
 }
 
+async function readLocalOpenHubCards(cfg) {
+  if (!cfg) return [];
+  if (cfg.hubCardReaders) {
+    try {
+      const list = await cfg.hubCardReaders.readCards();
+      if (Array.isArray(list) && list.length) {
+        return list.map(card => {
+          if (typeof card?.options !== 'string') return card;
+          try { const parsed = JSON.parse(card.options); return { ...card, options: Array.isArray(parsed) ? parsed : [] }; }
+          catch { return { ...card, options: [] }; }
+        });
+      }
+    } catch { /* 本地库不可读时降级内存快照 */ }
+  }
+  const pre = cfg.hubSnapshotPrecomputed?.()?.value?.cards;
+  if (Array.isArray(pre) && pre.length) return pre.filter(c => c && (!c.state || c.state === 'open'));
+  return Array.isArray(cfg._latestOpenHubCards) ? cfg._latestOpenHubCards : [];
+}
+
 async function enrichStateCards(config, cards = []) {
-  if (!Array.isArray(cards) || !cards.length) return cards;
+  if (!Array.isArray(cards)) return cards;
   const consoleDir = path.resolve(MODULE_DIR, '..');
   let rules = [];
-  try { rules = cachedRuleOptions(config).options.rules || []; } catch { rules = []; }
+  try { rules = (await cachedRuleOptions(config)).options.rules || []; } catch { rules = []; }
   const sessionProjects = new Map();
   const addSessions = list => {
     for (const item of Array.isArray(list) ? list : []) {
@@ -1327,7 +1471,52 @@ async function enrichStateCards(config, cards = []) {
       if (item.hubSubject) sessionProjects.set(String(item.hubSubject).trim(), proj);
     }
   };
-  try { addSessions(await config.schedulingSessions?.list?.()); } catch { /* 会话列表异常不阻塞状态页 */ }
+  let liveSessions = [];
+  try {
+    const listed = await config.schedulingSessions?.list?.();
+    if (Array.isArray(listed)) liveSessions = listed;
+  } catch { /* 会话列表异常不阻塞状态页 */ }
+  addSessions(liveSessions);
+  config._latestOpenHubCards = cards.filter(item => item && typeof item === 'object' && (!item.state || item.state === 'open'));
+
+  let implementationCards = [];
+  const localHiddenIds = new Set();
+  if (config.cardRouting && typeof config.cardRouting.reconcileOpenCards === 'function') {
+    const reconciled = config.cardRouting.reconcileOpenCards(cards, {
+      sessions: liveSessions,
+      sessionDecisions: config.sessionDecisions || null,
+      rawSessions: config.schedulingSessions || null,
+    });
+    implementationCards = Array.isArray(reconciled?.implementationCards) ? reconciled.implementationCards : [];
+  } else {
+    const seenDedup = new Set();
+    for (const rawCard of cards) {
+      if (!rawCard || typeof rawCard !== 'object' || (rawCard.state && rawCard.state !== 'open')) continue;
+      const scopeInfo = classifyCardSessionScope(rawCard, { sessions: liveSessions });
+      if (scopeInfo.scope === 'session' && scopeInfo.liveSession) {
+        if (config.sessionDecisions?.hostHubCard) {
+          const hosted = config.sessionDecisions.hostHubCard(config.schedulingSessions || null, scopeInfo.liveSession, rawCard);
+          if (hosted?.hosted) { localHiddenIds.add(String(rawCard.id)); continue; }
+        } else {
+          localHiddenIds.add(String(rawCard.id));
+          continue;
+        }
+      }
+      const dKey = buildDecisionCardDedupKey(rawCard);
+      if (dKey) {
+        if (seenDedup.has(dKey)) { localHiddenIds.add(String(rawCard.id)); continue; }
+        seenDedup.add(dKey);
+      }
+    }
+    if (config.sessionDecisions?.reconcileImplementationTodos) {
+      implementationCards = config.sessionDecisions.reconcileImplementationTodos(
+        liveSessions,
+        cards.filter(c => c && !localHiddenIds.has(String(c.id))),
+      );
+    }
+  }
+
+  if (!cards.length && !implementationCards.length) return cards;
   let archivedLoaded = false;
   const loadArchivedIfNeeded = async () => {
     if (archivedLoaded) return;
@@ -1351,6 +1540,7 @@ async function enrichStateCards(config, cards = []) {
   for (const rawCard of cards) {
     if (!rawCard || typeof rawCard !== 'object') { out.push(rawCard); continue; }
     if (!rawCard.state || rawCard.state === 'open') {
+      if (localHiddenIds.has(String(rawCard.id))) continue;
       if (shouldHideCardFromHumanTodo(rawCard, config.cardRouting)) continue;
     }
     const card = (!rawCard.state || rawCard.state === 'open')
@@ -1437,6 +1627,15 @@ async function enrichStateCards(config, cards = []) {
       }
     }
     out.push(card);
+  }
+  if (implementationCards.length) {
+    const existingIds = new Set(out.map(item => String(item?.id)));
+    for (const implCard of implementationCards) {
+      if (implCard && !existingIds.has(String(implCard.id))) {
+        existingIds.add(String(implCard.id));
+        out.push(implCard);
+      }
+    }
   }
   return out;
 }
@@ -1531,17 +1730,137 @@ async function collectCrossSessionArtifacts(config, { includeFiles = false } = {
 const STATE_PROJECTION_WAIT_MS = 2000;
 const STATE_SNAPSHOT_MAX_AGE_MS = 60_000;
 const LIVE_HUB_STATE_TIMEOUT_MS = 1800;
-function recentConsoleState(cache) {
-  const snapshot = cache.get('state', { ttlMs: STATE_SNAPSHOT_MAX_AGE_MS });
+function recentConsoleState(cache, key = 'state', signature = undefined) {
+  const snapshot = cache.get(key, { ...(signature !== undefined ? { signature } : {}), ttlMs: STATE_SNAPSHOT_MAX_AGE_MS });
   return Array.isArray(snapshot?.value?.runs) && Array.isArray(snapshot?.value?.cards) ? snapshot : null;
 }
 
+function requestedTimeZone(url, req) {
+  let raw = null;
+  if (url.searchParams.has('timeZone')) {
+    raw = url.searchParams.get('timeZone');
+  } else if (req?.headers?.['x-nomoto-timezone'] !== undefined) {
+    const header = req.headers['x-nomoto-timezone'];
+    raw = Array.isArray(header) ? header[0] : header;
+  }
+  if (raw === null) return null;
+  if (typeof raw !== 'string' || !raw || raw.length > 80 || raw.trim() !== raw) {
+    throw new RequestError(400, '无效的时区');
+  }
+  try { return new Intl.DateTimeFormat('en', { timeZone: raw }).resolvedOptions().timeZone; }
+  catch { throw new RequestError(400, '无效的时区'); }
+}
+
+function withTodayTotals(state, settled) {
+  if (settled.incomplete || settled.backfillPending || !Number.isInteger(settled.doneToday)) return state;
+  return { ...state, totals: { ...state.totals, doneToday: settled.doneToday } };
+}
+
+// 已归档任务的只读产物查询：浏览器 /api/archive/* 与设备 /api/mobile/archive/* 共用同一套越界与类型校验。
+async function serveArchiveRead(config, req, res, url, basePath) {
+  const taskId = String(url.searchParams.get('taskId') || '').trim();
+  const filePath = String(url.searchParams.get('path') || '');
+  if (!taskId) throw new RequestError(400, '缺少归档任务');
+  let projects = [];
+  try { projects = (await ensureKnownProjects(config, (await cachedRuleOptions(config)).options.rules || [])).map(entry => entry.path); }
+  catch { projects = []; }
+  const item = readArchive({ root: config.root, projects }).archived.find(entry => entry.taskId === taskId);
+  if (!item) throw new RequestError(404, '归档任务不存在或已失效');
+  try {
+    if (url.pathname === `${basePath}artifacts`) return jsonResponse(res, 200, { files: listArchiveArtifacts({ root: config.root, item }) });
+    if (url.pathname === `${basePath}file`) return jsonResponse(res, 200, readArchiveArtifact({ item, filePath }));
+    if (url.pathname === `${basePath}preview`) {
+      if (isSvgPreviewBlocked(filePath)) throw new RequestError(400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
+      const file = readArchiveArtifact({ item, filePath });
+      return sendPreviewHtml(res, file.content);
+    }
+    if (url.pathname === `${basePath}download`) {
+      const file = resolveArchiveDownload({ item, filePath });
+      await streamFileDownload(req, res, file, { inline: url.searchParams.get('inline') === '1', baseHeaders: securityHeaders() });
+      return true;
+    }
+  } catch (error) {
+    if (error instanceof ArchiveError || error instanceof RequestError) throw error;
+    if (error?.status === 400) throw new RequestError(400, error.message);
+    throw new RequestError(404, readableArtifactError(error));
+  }
+  return false;
+}
+
 async function handleApi(config, req, res, url) {
+  if (req.method === 'GET' && url.pathname === '/api/hub-snapshot/meta') {
+    if (!config.hubSnapshot) {
+      return jsonResponse(res, 200, { enabled: false, fetchedAt: null, ageMs: null, lastError: null, stateReads10m: 0, source: 'disabled' });
+    }
+    void config.hubSnapshot.start();
+    return jsonResponse(res, 200, { enabled: true, ...config.hubSnapshot.meta() });
+  }
   if (req.method === 'GET' && url.pathname === '/api/state') {
+    const timeZone = requestedTimeZone(url, req);
+    const stateKey = timeZone ? `state:${timeZone}` : 'state';
+    if (config.hubSnapshot && process.env.HUB_STATE_CACHE_MS !== '0') {
+      // 快照就绪前给每轮预计算最多 2s；超时或已有旧快照直接返回，不再发 1.8s 绕缓存直读。
+      const projectionDeadline = Date.now() + STATE_PROJECTION_WAIT_MS;
+      let snapshotTimer;
+      try {
+        await Promise.race([
+          config.hubSnapshot.start(),
+          new Promise(resolve => { snapshotTimer = setTimeout(resolve, STATE_PROJECTION_WAIT_MS, null); }),
+        ]);
+      } finally { clearTimeout(snapshotTimer); }
+      const snap = await config.hubSnapshot.readSnapshot();
+      if (!snap.state) throw new Error(snap.error || '中台状态快照尚未就绪');
+      const precomputed = config.hubSnapshotPrecomputed?.();
+      let value = precomputed && precomputed.seq === snap.state.seq && precomputed.fetchedAt === snap.fetchedAt
+        ? { ...precomputed.value }
+        : { ...snap.state, spending: summarizeTodaySpending(snap.state, [], { incomplete: true }) };
+      if (timeZone) {
+        const now = typeof config.usageNow === 'function' ? config.usageNow() : new Date();
+        const signature = `${snap.state.seq}:${snap.fetchedAt}:${settlementDayKey(now, timeZone)}`;
+        const refresh = config.pollProjectionCache.getOrCompute(`${stateKey}:projection`, { signature }, async () => {
+          const overview = await computeTodayOverview({ config, state: snap.state, now, timeZone, noModelAgents: await cachedNoModelAgents(config) });
+          return { value: { ...withTodayTotals(snap.state, overview), spending: overview.spending, runs: overview.frontRuns }, signature };
+        });
+        let projected;
+        try {
+          projected = await Promise.race([
+            refresh,
+            new Promise(resolve => { snapshotTimer = setTimeout(resolve, Math.max(0, projectionDeadline - Date.now()), null); }),
+          ]);
+        } finally { clearTimeout(snapshotTimer); }
+        // 主机预计算结果属于主机时区；设备投影未完成时只返回未结算费用，不混用不同时区缓存。
+        value = projected?.value ?? { ...snap.state, spending: summarizeTodaySpending(snap.state, [], { incomplete: true }) };
+      }
+      let localCardsFailed = false;
+      if (config.hubCardReaders) {
+        try {
+          const [openCards, recentCards] = await readSingleFlight(config.hubCardReadKey, () => Promise.all([
+            config.hubCardReaders.readCards(), config.hubCardReaders.readRecentCards(20),
+          ]));
+          const cards = await enrichStateCards(config, openCards);
+          value = { ...value, cards, recentCards };
+        } catch (error) {
+          localCardsFailed = true;
+          console.error(`[hub-snapshot] 本地卡片读取失败，退回快照卡片：${error.message}`);
+          if (Array.isArray(value.cards)) value = { ...value, cards: await enrichStateCards(config, value.cards) };
+        }
+      } else if (Array.isArray(value.cards)) {
+        value = { ...value, cards: await enrichStateCards(config, value.cards) };
+      }
+      // 全局 stale 头会让前端冻结整份快照；仅在中台快照本身过期时下发，本地卡片降级单独标 cardsStale。
+      if (localCardsFailed) value = { ...value, cardsStale: true };
+      const payload = config.pollProjectionCache.set(stateKey, serializeJsonPayload(value));
+      return sendCachedJson(req, res, payload, {
+        ...securityHeaders(),
+        ...(snap.stale ? { 'x-nomoto-state-stale': '1' } : {}),
+      });
+    }
     const cache = config.pollProjectionCache;
-    const refresh = cache.getOrCompute('state', async () => {
-      const noModelAgents = cachedNoModelAgents(config);
-      const settled = await settleTodayHubRuns({ config, noModelAgents });
+    const now = typeof config.usageNow === 'function' ? config.usageNow() : new Date();
+    const daySignature = timeZone ? settlementDayKey(now, timeZone) : undefined;
+    const refresh = cache.getOrCompute(stateKey, async () => {
+      const noModelAgents = await cachedNoModelAgents(config);
+      const settled = await settleTodayHubRuns({ config, now, noModelAgents, timeZone });
       const spending = summarizeTodaySpending(settled.state, settled.todayRuns, {
         incomplete: settled.incomplete,
         backfillPending: settled.backfillPending,
@@ -1550,12 +1869,12 @@ async function handleApi(config, req, res, url) {
       const cards = await enrichStateCards(config, settled.state?.cards);
       return {
         value: {
-          ...settled.state,
+          ...(timeZone ? withTodayTotals(settled.state, settled) : settled.state),
           ...(Array.isArray(cards) ? { cards } : {}),
           ...(spending ? { spending } : {}),
           runs: settled.frontRuns,
         },
-        signature: null,
+        signature: settlementDayKey(now, settled.timeZone),
       };
     });
     let timer;
@@ -1568,9 +1887,9 @@ async function handleApi(config, req, res, url) {
     } finally { clearTimeout(timer); }
 
     // Read after the budget because intervening writes invalidate the cached snapshot.
-    const previous = recentConsoleState(cache);
+    const previous = recentConsoleState(cache, stateKey, daySignature);
     if (previous) return sendCachedJson(req, res, previous, { ...securityHeaders(), 'x-nomoto-state-stale': '1' });
-    const live = cache.getOrCompute('state:live', async () => {
+    const live = cache.getOrCompute('state:live', { signature: null, ttlMs: STATE_PROJECTION_WAIT_MS }, async () => {
       const state = await hubRequest(config, '/v1/state', { timeout: LIVE_HUB_STATE_TIMEOUT_MS });
       if (!Array.isArray(state?.runs) || !Array.isArray(state?.cards)) return { value: null, signature: null };
       const cards = await enrichStateCards(config, state.cards);
@@ -1578,7 +1897,7 @@ async function handleApi(config, req, res, url) {
     }).then(result => result.value ? result : refresh, () => refresh);
     return sendCachedJson(req, res, await Promise.race([refresh, live]), securityHeaders());
   }
-  if (req.method === 'GET' && url.pathname === '/api/rules') { const options = cachedRuleOptions(config).options; return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
+  if (req.method === 'GET' && url.pathname === '/api/rules') { const options = (await cachedRuleOptions(config)).options; return jsonResponse(res, 200, { ...options, models: await modelMap(options.agents) }); }
   if (req.method === 'GET' && url.pathname === '/api/admin/service-restart') {
     const restart = serviceRestart(config, req);
     if (!restart) return jsonResponse(res, 200, { supported: false, active: null });
@@ -1594,6 +1913,14 @@ async function handleApi(config, req, res, url) {
     let routing = [];
     try { routing = buildEffectiveRouting({ rulesFile: config.rulesFile, detours: readDetours(config) }); } catch { routing = []; }
     return jsonResponse(res, 200, { ...payload, routing });
+  }
+  // 一键探测轮询：POST（写路径）只开工回 202，这里返回进行中/最近一轮结果。
+  if (req.method === 'GET' && url.pathname === '/api/admin/platform-models/probe') {
+    const job = oneClickJobs.get(config);
+    if (job?.run) return jsonResponse(res, 200, { status: 'running' });
+    if (job?.error) return jsonResponse(res, 200, { status: 'failed', error: job.error });
+    if (job?.result) return jsonResponse(res, 200, { status: 'done', result: job.result });
+    throw new RequestError(409, '还没有探测结果，请先点「探测并生成建议」');
   }
   if (req.method === 'GET' && url.pathname === '/api/session-platforms') return jsonResponse(res, 200, { platforms: await sessionPlatformsAsync(config, config.platformCatalog ? { catalog: config.platformCatalog } : {}) });
   // 设计会话附带 designConfirm（设计稿确认卡状态）、designChallenge（灰/绿设计挑战就绪状态）与 designDispatch（已放行后派发调度会话就绪状态）。
@@ -1699,7 +2026,7 @@ async function handleApi(config, req, res, url) {
     return sendCachedJson(req, res, payload, securityHeaders());
   }
   if (req.method === 'GET' && url.pathname === '/api/projects') {
-    const rules = cachedRuleOptions(config).options.rules || [];
+    const rules = (await cachedRuleOptions(config)).options.rules || [];
     const projects = await ensureKnownProjects(config, rules);
     const excludedProjects = config.root ? readExcludedProjectPaths(projectRegistryConfig(config), rules) : [];
     return jsonResponse(res, 200, {
@@ -1709,7 +2036,7 @@ async function handleApi(config, req, res, url) {
     });
   }
   if (req.method === 'GET' && url.pathname === '/api/projects/candidates') {
-    const rules = cachedRuleOptions(config).options.rules || [];
+    const rules = (await cachedRuleOptions(config)).options.rules || [];
     const projects = readRegisteredProjects(config, rules);
     const scan = url.searchParams.get('scan') === '0' ? null : await scanProjectCandidatesSingleFlight({
       roots: config.projectRoots || [],
@@ -1764,7 +2091,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && (url.pathname === '/api/dag-plan' || url.pathname === '/api/dag-preflight')) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
-    const known = (await ensureKnownProjects(config, cachedRuleOptions(config).options.rules || [])).find(item => item.path === path.resolve(String(url.searchParams.get('project') || '')));
+    const known = (await ensureKnownProjects(config, (await cachedRuleOptions(config)).options.rules || [])).find(item => item.path === path.resolve(String(url.searchParams.get('project') || '')));
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
     return jsonResponse(res, 200, url.pathname === '/api/dag-plan' ? await config.dagService.preview(known.path, url.searchParams.get('planId')) : config.dagService.preflight(known.path, url.searchParams.get('planId')));
   }
@@ -1775,7 +2102,7 @@ async function handleApi(config, req, res, url) {
       const snapshot = await config.dagService.readSnapshot?.() || config.dagService;
       const detail = snapshot.get(runId);
       let ruleEntry = { options: { agents: [] }, stamp: null };
-      try { ruleEntry = cachedRuleOptions(config); } catch { /* 规则缺失不阻断详情页 */ }
+      try { ruleEntry = await cachedRuleOptions(config); } catch { /* 规则缺失不阻断详情页 */ }
       const allTerminal = isTerminal(detail.run?.status) && (detail.nodeRuns || []).every(nr => isTerminal(nr?.status));
       const preSig = allTerminal && Number.isInteger(snapshot?.revision)
         ? `term:${snapshot.revision}|r:${ruleEntry.stamp || ''}`
@@ -1800,7 +2127,7 @@ async function handleApi(config, req, res, url) {
       }
       const agentMeta = ruleEntry.options.agents || [];
       const adapters = Object.fromEntries(agentMeta.map(agent => [agent.id, agent.adapter]));
-      const full = withHubUsage(detail, hubRuns, modelMap(agentMeta), adapters);
+      const full = withHubUsage(detail, hubRuns, await modelMap(agentMeta), adapters);
       const dedupedNodes = dedupeDagNodeRuns(await projectDagNodes(config, full.nodeRuns));
       const nodeRuns = incomplete
         ? dedupedNodes.map(({ usage, sharedUsage, ...rest }) => rest)
@@ -1822,34 +2149,20 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/file$/))) return jsonResponse(res, 200, await config.schedulingSessions.readSessionArtifact(decodeURIComponent(sessionMatch[1]), String(url.searchParams.get('path') || '')));
   if (req.method === 'GET' && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/preview$/))) {
     // A+ 产物预览：同源 GET（与 download 同姿态），HTML 流带独立宽松 CSP，配合 sandbox="allow-scripts" iframe。
-    const file = await config.schedulingSessions.readSessionArtifact(decodeURIComponent(sessionMatch[1]), String(url.searchParams.get('path') || ''));
+    const filePath = String(url.searchParams.get('path') || '');
+    if (isSvgPreviewBlocked(filePath)) throw new RequestError(400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
+    const file = await config.schedulingSessions.readSessionArtifact(decodeURIComponent(sessionMatch[1]), filePath);
     return sendPreviewHtml(res, file.content);
   }
   if (['GET', 'HEAD'].includes(req.method) && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/download$/))) {
-    // 二进制交付物下载：默认 attachment 流式输出（nosniff）。inline=1 只放行浏览器原生可渲染的图片/PDF，
-    // 供网页产物「预览」使用；其他类型即使带 inline=1 也退回 attachment，避免把任意文件当页面渲染。
+    // 二进制交付物下载与单段 Range：默认 attachment 流式输出（nosniff）；inline=1 走服务端与 Mac 共用的预览类型判定。
     const file = await config.schedulingSessions.resolveSessionDownload(decodeURIComponent(sessionMatch[1]), String(url.searchParams.get('path') || ''));
-    const asciiName = file.name.replace(/[^\x20-\x7e]|["\\]/g, '_');
-    const inlineType = url.searchParams.get('inline') === '1' ? INLINE_MIME[path.extname(file.name).toLowerCase()] : null;
-    const headers = {
-      ...securityHeaders(),
-      'content-type': inlineType || 'application/octet-stream',
-      'content-length': String(file.size),
-      'content-disposition': `${inlineType ? 'inline' : 'attachment'}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
-    };
-    // PDF 预览要放进同源 iframe：只对 PDF 内联放行 frame，其他响应维持 DENY/none（图片走 <img>，不需要）。
-    if (inlineType === 'application/pdf') {
-      headers['x-frame-options'] = 'SAMEORIGIN';
-      headers['content-security-policy'] = headers['content-security-policy'].replace("frame-ancestors 'none'", "frame-ancestors 'self'");
+    try {
+      await streamFileDownload(req, res, file, { inline: url.searchParams.get('inline') === '1', baseHeaders: securityHeaders() });
+    } catch (error) {
+      if (error?.status === 400) throw new RequestError(400, error.message);
+      throw error;
     }
-    res.writeHead(200, headers);
-    if (req.method === 'HEAD') return res.end();
-    await new Promise(resolve => {
-      const stream = createReadStream(file.real);
-      stream.on('error', () => { res.destroy(); resolve(); });
-      res.on('close', () => { stream.destroy(); resolve(); });
-      stream.pipe(res);
-    });
     return true;
   }
   if (req.method === 'GET' && url.pathname === '/api/detours') return jsonResponse(res, 200, { detours: readDetours(config).map(publicDetour).filter(Boolean) });
@@ -1868,7 +2181,14 @@ async function handleApi(config, req, res, url) {
         return { retry: { result } };
       };
       try { await settleDelegationsByEvents(config.cardDelegateStore, eventId => readSchedulingEvent(config, eventId), () => new Date(), { onCancelled }); } catch { /* Hub 不可用：保留列表现状 */ }
-      try { settleDelegations(config.cardDelegateStore, await hubRequest(config, '/v1/state')); } catch { /* Hub 不可用：保留列表现状 */ }
+      try {
+        if (localRunsReader(config)) {
+          const lanes = (config.cardDelegateStore.listPending?.() || []).map(record => delegateSubject(record.originId));
+          settleDelegations(config.cardDelegateStore, { runs: await readLocalRunsByLanes(config, lanes) });
+        } else {
+          settleDelegations(config.cardDelegateStore, await hubRequest(config, '/v1/state'));
+        }
+      } catch (error) { console.error(`[delegated-cards] 退回收口轮次读取失败：${error.message}`); }
     }
     const list = config.cardDelegateStore?.listPending?.() || [];
     // failed 浮出一周：给主人看到「退回未跑成」的原因；超期自动不再展示（台账记录仍保留）。
@@ -1880,9 +2200,9 @@ async function handleApi(config, req, res, url) {
     });
   }
   if (req.method === 'GET' && url.pathname === '/api/serial-progress') {
-    const options = cachedRuleOptions(config).options;
+    const options = (await cachedRuleOptions(config)).options;
     const rules = options.rules || [];
-    const noModelAgents = cachedNoModelAgents(config, options.agents);
+    const noModelAgents = await cachedNoModelAgents(config, options.agents);
     const data = await loadChains({ root: config.root, rules });
     const usage = await refreshUsage({ config, rules, chains: data.chains, noModelAgents });
     for (const chain of data.chains) {
@@ -1908,9 +2228,9 @@ async function handleApi(config, req, res, url) {
     const payload = await config.pollProjectionCache.getOrCompute('archive', async () => {
       // 只读：规则文件缺失/损坏时退回只用项目根发现，不影响归档读取。
       let options = {};
-      try { options = cachedRuleOptions(config).options; } catch { /* 缺规则时仍可读取归档 */ }
+      try { options = (await cachedRuleOptions(config)).options; } catch { /* 缺规则时仍可读取归档 */ }
       const rules = options.rules || [];
-      const noModelAgents = cachedNoModelAgents(config, options.agents || []);
+      const noModelAgents = await cachedNoModelAgents(config, options.agents || []);
       const adapters = Object.fromEntries((options.agents || []).map(agent => [agent.id, agent.adapter]));
       let projects = [];
       try { projects = (await ensureKnownProjects(config, rules)).map(item => item.path); } catch { projects = []; }
@@ -1948,7 +2268,7 @@ async function handleApi(config, req, res, url) {
     const filePath = String(url.searchParams.get('path') || '');
     if (!taskId) throw new RequestError(400, '缺少归档任务');
     let projects = [];
-    try { projects = (await ensureKnownProjects(config, (cachedRuleOptions(config).options.rules || []))).map(entry => entry.path); }
+    try { projects = (await ensureKnownProjects(config, (await cachedRuleOptions(config)).options.rules || [])).map(entry => entry.path); }
     catch { projects = []; }
     const item = readArchive({ root: config.root, projects }).archived.find(entry => entry.taskId === taskId);
     if (!item) throw new RequestError(404, '归档任务不存在或已失效');
@@ -1956,31 +2276,13 @@ async function handleApi(config, req, res, url) {
       if (url.pathname === '/api/archive/artifacts') return jsonResponse(res, 200, { files: listArchiveArtifacts({ root: config.root, item }) });
       if (url.pathname === '/api/archive/file') return jsonResponse(res, 200, readArchiveArtifact({ item, filePath }));
       if (url.pathname === '/api/archive/preview') {
+        if (isSvgPreviewBlocked(filePath)) throw new RequestError(400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
         const file = readArchiveArtifact({ item, filePath });
         return sendPreviewHtml(res, file.content);
       }
       if (url.pathname === '/api/archive/download') {
         const file = resolveArchiveDownload({ item, filePath });
-        const asciiName = file.name.replace(/[^\x20-\x7e]|["\\]/g, '_');
-        const inlineType = url.searchParams.get('inline') === '1' ? INLINE_MIME[path.extname(file.name).toLowerCase()] : null;
-        const headers = {
-          ...securityHeaders(),
-          'content-type': inlineType || 'application/octet-stream',
-          'content-length': String(file.size),
-          'content-disposition': `${inlineType ? 'inline' : 'attachment'}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
-        };
-        if (inlineType === 'application/pdf') {
-          headers['x-frame-options'] = 'SAMEORIGIN';
-          headers['content-security-policy'] = headers['content-security-policy'].replace("frame-ancestors 'none'", "frame-ancestors 'self'");
-        }
-        res.writeHead(200, headers);
-        if (req.method === 'HEAD') return res.end();
-        await new Promise(resolve => {
-          const stream = createReadStream(file.real);
-          stream.on('error', () => { res.destroy(); resolve(); });
-          res.on('close', () => { stream.destroy(); resolve(); });
-          stream.pipe(res);
-        });
+        await streamFileDownload(req, res, file, { inline: url.searchParams.get('inline') === '1', baseHeaders: securityHeaders() });
         return true;
       }
     } catch (error) {
@@ -1989,12 +2291,13 @@ async function handleApi(config, req, res, url) {
     throw new RequestError(404, '没有这个控制台地址');
   }
   if (req.method === 'GET' && url.pathname === '/api/project-usage') {
-    const options = cachedRuleOptions(config).options;
+    const timeZone = requestedTimeZone(url, req);
+    const options = (await cachedRuleOptions(config)).options;
     const rules = options.rules || [];
-    const noModelAgents = cachedNoModelAgents(config, options.agents);
+    const noModelAgents = await cachedNoModelAgents(config, options.agents);
     const [usage, settled] = await Promise.all([
       refreshUsage({ config, rules, chains: [], noModelAgents }),
-      settleTodayHubRuns({ config, noModelAgents }),
+      settleTodayHubRuns({ config, noModelAgents, timeZone }),
     ]);
     return jsonResponse(res, 200, aggregateProjectUsage({
       state: { ...settled.state, runs: settled.frontRuns },
@@ -2004,6 +2307,7 @@ async function handleApi(config, req, res, url) {
       cumulativeByRule: usage?.byRule,
       historicalProjects: usage?.projects,
       todayRuns: settled.todayRuns,
+      todayCompletionRuns: settled.todayCompletionRuns,
       todayIncomplete: settled.incomplete,
       todayBackfillPending: settled.backfillPending,
     }));
@@ -2063,14 +2367,29 @@ async function handleApi(config, req, res, url) {
         throw new RequestError(403, '设备令牌只能撤销本设备自身');
       }
       return jsonResponse(res, 200, {
-        device: config.deviceAuth.revokeDevice(selfDevice.id, { type: 'device', deviceId: selfDevice.id, token: deviceToken }),
+        device: config.deviceAuth.revokeDevice(selfDevice.id, { type: 'device', deviceId: selfDevice.id, token: deviceToken, meta: revokeRequestMeta(req, 'self-revoke-api') }),
       });
     }
     if (url.pathname === '/api/mobile/session' && url.searchParams.get('probe') === '1') {
       const device = requireMobileDevice(req, config, { recordActivity: false });
       return jsonResponse(res, 200, { device, secure: true, consoleName: config.consoleName || null, ...harmonyPushStatusFields(config) });
     }
+    // 取消 DAG 是高风险移动写入。未登记凭据仍返回 401，同时留一条限流、去敏拒绝审计。
+    const mobileDagCancel = req.method === 'POST' && /^\/api\/mobile\/dag-runs\/[^/]+\/cancel$/.test(url.pathname);
+    if (mobileDagCancel && (!config.deviceAuth || typeof req.headers['x-device-token'] !== 'string' || !config.deviceAuth.isAuthorizedToken(req.headers['x-device-token']))) {
+      try {
+        config.deviceAuth?.recordDeniedDeviceEvent?.(
+          req.headers['x-device-token'],
+          'dag.cancel.denied',
+          { path: url.pathname },
+          requestOrigin(req, config.publicHost),
+        );
+      } catch { /* 拒绝审计失败不改变 401 结果 */ }
+    }
     const device = requireMobileDevice(req, config);
+    if (['GET', 'HEAD'].includes(req.method) && url.pathname.startsWith('/api/mobile/archive/')) {
+      return serveArchiveRead(config, req, res, url, '/api/mobile/archive/');
+    }
     if (req.method === 'GET' && url.pathname === '/api/mobile/push-status') {
       return jsonResponse(res, 200, config._pushDispatcher ? config._pushDispatcher.status() : { enabled: false, hmsPushConfigured: false, harmonyPushConfigured: false, harmonySelfClassification: 'unconfigured' });
     }
@@ -2127,24 +2446,102 @@ async function handleApi(config, req, res, url) {
       }));
     }
     // 写路由钩子：设备鉴权之后、GET-only 闸之前。返回 true 表示已处理（当前为 501 占位）。
-    if (req.method === 'POST' && /^\/api\/mobile\/cards\/[^/]+\/answer$/.test(url.pathname)) {
+    const mobileCardMatch = req.method === 'POST' && /^\/api\/mobile\/cards\/([1-9][0-9]*)\/(answer|authorize|resolve|delegate)$/.exec(url.pathname);
+    if (mobileCardMatch) {
+      const mobileCardId = Number(mobileCardMatch[1]);
+      const mobileAction = mobileCardMatch[2];
+      const toMobileCardPayload = (actionName, reqBody = {}) => {
+        if (actionName === 'authorize') {
+          if (reqBody.choice !== undefined) return { choice: Number(reqBody.choice) };
+          if (reqBody.approved !== undefined) return { choice: reqBody.approved === true ? 0 : 1 };
+          return {};
+        }
+        if (actionName === 'answer') {
+          return reqBody.choice !== undefined ? { choice: Number(reqBody.choice) } : { text: String(reqBody.text || '') };
+        }
+        return { reason: String(reqBody.reason || '已处理') };
+      };
+      if (config.sessionDecisions?.isImplementationTodoId?.(mobileCardId)) {
+        checkMobilePostHeaders(req);
+        const implBody = await readJson(req);
+        const auditAction = `card.${mobileAction}`;
+        const recordAudit = result => {
+          try { config.deviceAuth?.recordDeviceEvent?.(req.headers['x-device-token'], auditAction, { cardId: String(mobileCardId), sourceDeviceId: device?.id }, result); }
+          catch { /* 审计失败不影响结果 */ }
+        };
+        if (mobileAction === 'authorize' && implBody.approved === undefined && implBody.choice === undefined) {
+          recordAudit('failed');
+          throw new RequestError(400, '缺少授权选项');
+        }
+        if (mobileAction === 'answer' && implBody.choice === undefined && typeof implBody.text !== 'string') {
+          recordAudit('failed');
+          throw new RequestError(400, '缺少回答内容');
+        }
+        const op = mobileAction === 'authorize' ? 'answer' : mobileAction;
+        const implPayload = toMobileCardPayload(mobileAction, implBody);
+        try {
+          const settledImpl = await config.sessionDecisions.settleImplementationTodo(mobileCardId, op, implPayload, { sessions: config.schedulingSessions });
+          recordAudit('ok');
+          return jsonResponse(res, 200, { ...settledImpl, sourceDeviceId: device?.id });
+        } catch (error) {
+          recordAudit('failed');
+          throw error;
+        }
+      }
+      const rawChunks = [];
+      let rawBytes = 0;
+      const origIter = req[Symbol.asyncIterator]?.bind(req);
+      if (origIter) {
+        req[Symbol.asyncIterator] = async function* () {
+          for await (const chunk of origIter()) {
+            if (rawBytes <= 65536) {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              rawChunks.push(buf);
+              rawBytes += buf.length;
+            }
+            yield chunk;
+          }
+        };
+      }
       const origEnd = res.end.bind(res);
       res.end = (chunk, ...rest) => {
-        if ((res.statusCode === 200 || res.statusCode === 409) && (typeof chunk === 'string' || Buffer.isBuffer(chunk))) {
+        let outChunk = chunk;
+        if (mobileAction === 'answer' && (res.statusCode === 200 || res.statusCode === 409) && (typeof chunk === 'string' || Buffer.isBuffer(chunk))) {
           try {
             const parsed = JSON.parse(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
             if (parsed && typeof parsed === 'object' && parsed.idempotent === true && !parsed.alreadyAnswered) {
-              return origEnd(JSON.stringify({ ...parsed, alreadyAnswered: true, message: '这张卡已经回答过了' }), ...rest);
+              outChunk = JSON.stringify({ ...parsed, alreadyAnswered: true, message: '这张卡已经回答过了' });
             }
           } catch { /* 非 JSON 原样透传 */ }
         }
-        return origEnd(chunk, ...rest);
+        if (res.statusCode === 200) {
+          const op = mobileAction === 'authorize' ? 'answer' : mobileAction;
+          let reqBody = {};
+          if (rawChunks.length) {
+            try { reqBody = JSON.parse(Buffer.concat(rawChunks).toString('utf8')) || {}; } catch { reqBody = {}; }
+          }
+          const payload = toMobileCardPayload(mobileAction, reqBody);
+          if (op === 'answer' || op === 'resolve' || op === 'delegate') {
+            config.sessionDecisions?.syncFromHubAction?.(config.schedulingSessions, mobileCardId, {
+              action: op,
+              choice: payload.choice,
+              text: payload.text,
+            });
+          }
+          Promise.resolve(config.cardRouting?.settleLinkedCards?.(mobileCardId, { action: op, payload }))
+            .catch(() => {})
+            .finally(() => origEnd(outChunk, ...rest));
+          return res;
+        }
+        return origEnd(outChunk, ...rest);
       };
     }
     if (handleMobileWrite(req, res, url, {
       device,
       config,
       oneClickProbe: () => runOneClickProbe(config),
+      startOneClickProbeJob: () => startOneClickProbeJob(config),
+      oneClickProbeJob: () => oneClickJobs.get(config),
       annotateDesignSession: async session => {
         if (!session || (session.kind || 'scheduling') !== 'design') return session;
         const withConfirm = config.designConfirm ? config.designConfirm.annotate([session]) : [session];
@@ -2189,6 +2586,7 @@ async function handleApi(config, req, res, url) {
       // 目标路径来自服务端常量；仅把网页历史分页的游标与归档按需 id 传给对应只读查询。
       const mapped = new URL(target, 'http://localhost');
       if (relayMatch[1] === 'state' && url.searchParams.has('before')) mapped.searchParams.set('before', url.searchParams.get('before'));
+      if (['state', 'project-usage'].includes(relayMatch[1]) && url.searchParams.has('timeZone')) mapped.searchParams.set('timeZone', url.searchParams.get('timeZone'));
       if (relayMatch[1] === 'sessions' && url.searchParams.has('id')) mapped.searchParams.set('id', url.searchParams.get('id'));
       if (relayMatch[1] === 'session-archives') {
         if (url.searchParams.has('id')) mapped.searchParams.set('id', url.searchParams.get('id'));
@@ -2266,12 +2664,14 @@ async function handleApi(config, req, res, url) {
       return jsonResponse(res, 200, await retryRegisteredProjectWiring(config, body));
     }
     // 根目录只信服务端配置，不接受请求指定；创建成功后写入显式项目登记表（含远端失败或规则接线失败但本地已保留的项目）。
-    const options = { name: body.name, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd: body.agentsMd === true, directDeploy: body.directDeploy === true, ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
+    let createRules = [];
+    try { createRules = (await readRuleOptionsAsync(config)).rules || []; } catch { createRules = []; }
+    const options = { name: body.name, remoteName: body.remoteName, visibility: body.visibility, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd: body.agentsMd === true, directDeploy: body.directDeploy === true, existingProjects: knownProjects(config, createRules).map(item => item.path), ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
     try {
       const created = body.retryRemote === true ? await retryProjectRemote(options) : await createProject(options);
       if (config.root) {
         let rules = [];
-        try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+        try { rules = (await readRuleOptionsAsync(config)).rules || []; } catch { rules = []; }
         await registerApprovedProjects(config, [created.path], { source: 'created', rules });
       }
       invalidateProjectDiscovery(config);
@@ -2281,7 +2681,7 @@ async function handleApi(config, req, res, url) {
       if (error instanceof ProjectCreateError && error.project?.path) {
         if (config.root) {
           let rules = [];
-          try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+          try { rules = (await readRuleOptionsAsync(config)).rules || []; } catch { rules = []; }
           await registerApprovedProjects(config, [error.project.path], { source: 'created', rules }).catch(() => {});
         }
         invalidateProjectDiscovery(config);
@@ -2296,7 +2696,7 @@ async function handleApi(config, req, res, url) {
       throw new RequestError(400, '只允许通过扫描出的 candidateKeys 勾选加入项目');
     }
     let rules = [];
-    try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+    try { rules = (await readRuleOptionsAsync(config)).rules || []; } catch { rules = []; }
     const result = await registerApprovedProjects(projectRegistryConfig(config), rawKeys, { source: 'imported', onlyCandidateKeys: true, rules });
     const wiringFailed = await wireImportedProjectsBatch(config, result.added);
     invalidateProjectDiscovery(config);
@@ -2318,7 +2718,7 @@ async function handleApi(config, req, res, url) {
     const wanted = String(body.project || '').trim();
     if (!wanted) throw new RequestError(400, '缺少要移出的项目');
     let rules = [];
-    try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+    try { rules = (await readRuleOptionsAsync(config)).rules || []; } catch { rules = []; }
     const projects = await ensureKnownProjects(config, rules);
     const target = projects.find(p => p.path === wanted || (p.aliases || []).includes(wanted)) || findProject(projects, wanted);
     if (!target) throw new RequestError(404, '该项目不在已登记项目列表中');
@@ -2351,7 +2751,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'POST' && url.pathname === '/api/scheduling-sessions') {
     const project = String(body.project || '');
-    const known = (await ensureKnownProjects(config, readRuleOptions(config).rules || [])).find(item => item.path === project);
+    const known = (await ensureKnownProjects(config, (await readRuleOptionsAsync(config)).rules || [])).find(item => item.path === project);
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
     // 创建流：首轮提示词必填，创建完成前会话不执行任何轮次。
     // design:newsession-default-normal kind 缺省恒为普通会话，不再按首句分类；显式 kind 视为用户手动选择，始终优先。
@@ -2366,7 +2766,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'POST' && url.pathname === '/api/dag-runs') {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
-    const known = (await ensureKnownProjects(config, readRuleOptions(config).rules || [])).find(item => item.path === path.resolve(String(body.project || '')));
+    const known = (await ensureKnownProjects(config, (await readRuleOptionsAsync(config)).rules || [])).find(item => item.path === path.resolve(String(body.project || '')));
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
     let createBody = body;
     if (!body.authorizationBasis) {
@@ -2421,18 +2821,30 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, record.phase === 'blocked' ? 409 : 202, publicRestart(record));
   }
   if (req.method === 'POST' && url.pathname === '/api/rules') return jsonResponse(res, 201, await saveRule(config, body, null));
-  if (req.method === 'POST' && url.pathname === '/api/admin/platform-models/probe') return jsonResponse(res, 200, await runOneClickProbe(config));
+  if (req.method === 'POST' && url.pathname === '/api/admin/platform-models/probe') {
+    startOneClickProbeJob(config);
+    return jsonResponse(res, 202, { status: 'running' });
+  }
+  if (req.method === 'GET' && url.pathname === '/api/admin/platform-models/probe') {
+    const job = oneClickJobs.get(config);
+    if (job?.run) return jsonResponse(res, 200, { status: 'running' });
+    if (job?.error) return jsonResponse(res, 200, { status: 'failed', error: job.error });
+    if (job?.result) return jsonResponse(res, 200, { status: 'done', result: job.result });
+    throw new RequestError(409, '还没有探测结果，请先点「探测并生成建议」');
+  }
   if (req.method === 'PUT' && url.pathname === '/api/admin/platform-models') {
     // DAG 分档规则只为控制台已发现的 Git 项目生成；事件类型由 dagEventType 统一计算（与派发方一致）。
-    const dagProjects = (await ensureKnownProjects(config, readRuleOptions(config).rules || [])).map(item => item.path);
+    const dagProjects = (await ensureKnownProjects(config, (await readRuleOptionsAsync(config)).rules || [])).map(item => item.path);
     return jsonResponse(res, 200, await applyPlatformModels(config, body, { check: config.platformCheck || defaultCheck, dagProjects }));
   }
   let match;
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/clear$/))) return jsonResponse(res, 200, await config.schedulingSessions.clearQueued(decodeURIComponent(match[1])));
   if (req.method === 'PUT' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.updateQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.text ?? '')));
+  if (req.method === 'PUT' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/mission$/))) return jsonResponse(res, 200, await config.schedulingSessions.updateMission(decodeURIComponent(match[1]), body));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)\/move$/))) return jsonResponse(res, 200, await config.schedulingSessions.moveQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.direction || '')));
   if (req.method === 'DELETE' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.removeQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)\/steer$/))) return jsonResponse(res, 200, await config.schedulingSessions.steerQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2])));
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/switch-platform$/))) return jsonResponse(res, 200, await config.schedulingSessions.switchPlatform(decodeURIComponent(match[1]), { platform: body.platform == null || body.platform === '' ? null : String(body.platform) }));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/close$/))) return jsonResponse(res, 200, await config.schedulingSessions.close(decodeURIComponent(match[1])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/permissions\/([^/]+)$/))) return jsonResponse(res, 200, config.schedulingSessions.answerPermission(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.choice || '')));
   // design:confirm-by-click 网页点设计稿确认卡：确认 / 需要修改，来源记 web。
@@ -2451,8 +2863,11 @@ async function handleApi(config, req, res, url) {
     const { httpStatus = 200, ...payload } = await decideSourceAuditAction(config, decodeURIComponent(match[1]), body, { source: 'web' });
     return jsonResponse(res, httpStatus, payload);
   }
-  // design:decision-pick-option 网页点决策卡：记录所选并回写设计会话，选后不可再改。
-  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/decisions\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.pickDecision(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.option ?? ''), { by: '主人', source: 'web', other: body.other === true }));
+  // design:decision-pick-option 网页点决策卡：记录所选并回写会话，选后不可再改。
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/decisions\/([^/]+)$/))) {
+    const webSource = /openharmony|harmonyos/i.test(String(req.headers['user-agent'] || '')) ? 'harmony' : 'web';
+    return jsonResponse(res, 200, await config.schedulingSessions.pickDecision(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.option ?? ''), { by: '主人', source: webSource, other: body.other === true }));
+  }
   // design:upgrade-open-design / design:upgrade-stay 网页点「建议改开设计会话」卡：choice = design | stay，来源记 web。
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/upgrade$/))) return jsonResponse(res, 200, await config.schedulingSessions.upgradeSession(decodeURIComponent(match[1]), String(body.choice ?? ''), { by: '主人', source: 'web' }));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/approve-plan$/)))return jsonResponse(res, 200, await config.schedulingSessions.approvePlan(decodeURIComponent(match[1])));
@@ -2468,6 +2883,9 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/cards\/([^/]+)\/(answer|resolve)$/))) {
     const id = idOf(match[1]); const action = match[2];
     const payload = action === 'answer' ? (body.choice !== undefined ? { choice: Number(body.choice) } : { text: String(body.text || '') }) : { reason: String(body.reason || '') };
+    if (config.sessionDecisions?.isImplementationTodoId?.(id)) {
+      return jsonResponse(res, 200, await config.sessionDecisions.settleImplementationTodo(id, action, payload, { sessions: config.schedulingSessions }));
+    }
     // 先读状态再结案：已结案卡片可能从 /v1/state 的 cards 列表消失，lane 必须在结案前取到。
     // 读失败不拦回答（answer 本身才是用户动作），只把唤醒标记为 failed。
     // 只有注入了支持唤醒的会话管理器才查状态；生产由 createConsoleServer 自动装配，
@@ -2476,9 +2894,11 @@ async function handleApi(config, req, res, url) {
     let card = null; let stateFailed = false;
     if (canWake) {
       try {
-        const state = await hubRequest(config, '/v1/state');
-        card = (state?.cards || []).find(item => Number(item?.id) === id) || null;
-      } catch { stateFailed = true; }
+        card = await readCardForWrite(config, id);
+      } catch (error) {
+        stateFailed = true;
+        if (error?.code === 'USAGE_DB_UNREADABLE') console.error(`[cards] 本地库读取失败：${error.message}`);
+      }
     }
     if (action === 'answer' && card && card.state !== 'open') {
       const routingFeedback = recordCardFeedback(config, id, 'direct-answer');
@@ -2530,12 +2950,16 @@ async function handleApi(config, req, res, url) {
       }
     }
     const routingFeedback = action === 'answer' ? recordCardFeedback(config, id, 'direct-answer') : undefined;
+    await config.cardRouting?.settleLinkedCards?.(id, { action, payload });
+    config.sessionDecisions?.syncFromHubAction?.(config.schedulingSessions, id, { action, choice: payload.choice, text: payload.text });
     return jsonResponse(res, 200, { ...result, schedulingWake, ...(routingFeedback ? { routingFeedback } : {}) });
   }
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/cards\/([^/]+)\/delegate$/))) {
     const id = idOf(match[1]);
-    const state = await hubRequest(config, '/v1/state');
-    const card = (state?.cards || []).find(item => Number(item?.id) === id);
+    if (config.sessionDecisions?.isImplementationTodoId?.(id)) {
+      return jsonResponse(res, 200, await config.sessionDecisions.settleImplementationTodo(id, 'delegate', {}, { sessions: config.schedulingSessions }));
+    }
+    const card = await readCardForWrite(config, id);
     if (!card) throw new RequestError(404, '卡片不存在或已结案');
     const consoleDir = path.resolve(MODULE_DIR, '..');
     const delegated = await delegateOpenCard({
@@ -2553,6 +2977,8 @@ async function handleApi(config, req, res, url) {
       postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
       resolveCard: (cardId, reason) => hubRequest(config, `/v1/cards/${cardId}/resolve`, { method: 'POST', body: { reason } }),
     });
+    await config.cardRouting?.settleLinkedCards?.(id, { action: 'delegate' });
+    config.sessionDecisions?.syncFromHubAction?.(config.schedulingSessions, id, { action: 'delegate' });
     return jsonResponse(res, 200, { ...delegated, routingFeedback: recordCardFeedback(config, id, 'manual-return') });
   }
   // 设备授权管理后台：与规则/会话写操作共用 checkWrite，不新增弱认证入口。
@@ -2569,6 +2995,17 @@ async function handleApi(config, req, res, url) {
     }
     if (req.method === 'POST' && url.pathname === '/api/devices/bindings') {
       const mode = body.mode ?? 'remote';
+      if (mode === 'local') {
+        if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)
+          || !/^(?:127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(req.headers.host || '')
+          || req.headers['x-forwarded-for']
+          || req.headers['x-forwarded-host']
+          || req.headers.forwarded) {
+          throw new RequestError(403, '本机连接需要直接访问回环地址');
+        }
+        const binding = config.deviceAuth.createBinding('admin');
+        return jsonResponse(res, 201, { qrPayload: binding.qrPayload });
+      }
       if (!['wifi', 'remote'].includes(mode)) throw new RequestError(400, '绑定方式无效');
       if (!config._vpnController) throw new RequestError(503, '设备绑定通道不可用');
       const created = await config._vpnController.createBinding({ mode });
@@ -2576,7 +3013,7 @@ async function handleApi(config, req, res, url) {
     }
     if (req.method === 'POST' && url.pathname === '/api/devices/bind') return jsonResponse(res, 201, config.deviceAuth.bindDevice(body));
     let deviceMatch;
-    if (req.method === 'POST' && (deviceMatch = url.pathname.match(/^\/api\/devices\/([^/]+)\/revoke$/))) return jsonResponse(res, 200, config.deviceAuth.revokeDevice(decodeURIComponent(deviceMatch[1]), { type: 'admin' }));
+    if (req.method === 'POST' && (deviceMatch = url.pathname.match(/^\/api\/devices\/([^/]+)\/revoke$/))) return jsonResponse(res, 200, config.deviceAuth.revokeDevice(decodeURIComponent(deviceMatch[1]), { type: 'admin', meta: revokeRequestMeta(req, 'admin-api') }));
     if (req.method === 'POST' && (deviceMatch = url.pathname.match(/^\/api\/devices\/([^/]+)\/rename$/))) return jsonResponse(res, 200, config.deviceAuth.renameDevice(decodeURIComponent(deviceMatch[1]), body.name, { type: 'admin' }));
   }
   return false;
@@ -2641,28 +3078,30 @@ function wrapSpokenSourceAudit(sessions, configRef) {
   Object.defineProperty(sessions, SPOKEN_AUDIT_WRAPPED, { value: true });
 }
 
-function normalizeVpnRelayOrigin(raw) {
-  if (raw === null || raw === undefined || raw === '') return null;
-  if (typeof raw !== 'string') throw new RequestError(400, '官方通道中转地址格式无效');
-  try {
-    const u = new URL(raw.trim());
-    const local = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
-    const okHttps = u.protocol === 'https:' || u.protocol === 'wss:';
-    const okLocal = local && (u.protocol === 'http:' || u.protocol === 'ws:');
-    if ((!okHttps && !okLocal) || u.username || u.password || u.hash || (u.pathname !== '/' && u.pathname !== '')) {
-      throw new Error();
-    }
-    return u.origin;
-  } catch {
-    throw new RequestError(400, '官方通道中转地址必须是 HTTPS/WSS 站点根地址（仅本机调试允许 HTTP）');
-  }
-}
-
 function createConsoleVpnController(configRef) {
   let enabled = false;
   let relayOrigin = null;
   let appVpnHost = null;
   let wifiPairManager = null;
+  let initialized = false;
+
+  function resolveRelayPolicy() {
+    const cfg = configRef.current || {};
+    const configuredRaw = cfg.appVpn?.relayOrigin ?? cfg.vpnRelayOrigin ?? null;
+    if (configuredRaw !== null && configuredRaw !== undefined && configuredRaw !== '') {
+      try {
+        const normalized = normalizeVpnRelayOrigin(configuredRaw, { allowLoopback: true });
+        if (normalized === OFFICIAL_VPN_RELAY_ORIGIN || isLoopbackVpnRelayOrigin(normalized)) {
+          return { fixedOrigin: normalized, allowLoopbackOverride: false };
+        }
+      } catch { /* 非法或非官方外部配置忽略，回落固定官方地址 */ }
+      return { fixedOrigin: OFFICIAL_VPN_RELAY_ORIGIN, allowLoopbackOverride: false };
+    }
+    if (cfg.wifiPair?.allowLoopback === true) {
+      return { fixedOrigin: null, allowLoopbackOverride: true };
+    }
+    return { fixedOrigin: OFFICIAL_VPN_RELAY_ORIGIN, allowLoopbackOverride: false };
+  }
 
   const settingsPath = () => {
     const root = configRef.current?.root;
@@ -2671,18 +3110,21 @@ function createConsoleVpnController(configRef) {
 
   function loadPersisted() {
     const cfg = configRef.current || {};
-    const initialRelay = cfg.vpnRelayOrigin || cfg.appVpn?.relayOrigin || process.env.AUTOLOOP_VPN_RELAY_ORIGIN || null;
-    if (initialRelay) {
-      try { relayOrigin = normalizeVpnRelayOrigin(initialRelay); } catch { relayOrigin = null; }
-    }
+    const policy = resolveRelayPolicy();
+    initialized = true;
+    relayOrigin = policy.fixedOrigin;
     if (cfg.appVpn?.enabled === true) enabled = true;
     const file = settingsPath();
     if (file && existsSync(file)) {
       try {
         const parsed = JSON.parse(readFileSync(file, 'utf8'));
         if (typeof parsed?.enabled === 'boolean') enabled = parsed.enabled;
-        if (typeof parsed?.relayOrigin === 'string' && parsed.relayOrigin.trim()) {
-          relayOrigin = normalizeVpnRelayOrigin(parsed.relayOrigin);
+        if (policy.allowLoopbackOverride
+          && typeof parsed?.relayOrigin === 'string' && parsed.relayOrigin.trim()) {
+          const saved = normalizeVpnRelayOrigin(parsed.relayOrigin, { allowLoopback: true });
+          if (saved === OFFICIAL_VPN_RELAY_ORIGIN || isLoopbackVpnRelayOrigin(saved)) {
+            relayOrigin = saved;
+          }
         }
       } catch { /* 损坏配置保持默认关闭，fail-closed */ }
     }
@@ -2724,7 +3166,8 @@ function createConsoleVpnController(configRef) {
       await appVpnHost.stop();
       appVpnHost = null;
     }
-    appVpnHost = createAppVpnHost({
+    const createHost = typeof cfg.appVpn?.createHost === 'function' ? cfg.appVpn.createHost : createAppVpnHost;
+    appVpnHost = createHost({
       root: cfg.root,
       keyFile,
       consolePort,
@@ -2740,6 +3183,8 @@ function createConsoleVpnController(configRef) {
 
   function getStatus() {
     const cfg = configRef.current;
+    const policy = resolveRelayPolicy();
+    const effectiveRelayOrigin = initialized ? (relayOrigin || null) : (policy.fixedOrigin || null);
     const available = Boolean(cfg?.root || cfg?.appVpn?.keyFile);
     const hostStatus = appVpnHost?.getStatus?.() || null;
     const wifiStatus = wifiPairManager?.getStatus?.() || {
@@ -2757,7 +3202,8 @@ function createConsoleVpnController(configRef) {
       peerId: hostStatus?.peerId || null,
       consoleId: hostStatus?.consoleId || null,
       hostPubKeyFp: hostStatus?.hostPubKeyFp || null,
-      relayOrigin: relayOrigin || null,
+      relayOrigin: effectiveRelayOrigin,
+      relayFixed: Boolean(policy.fixedOrigin),
       relayConnected: Boolean(hostStatus?.relayConnected),
       lanOrigin: hostStatus?.lanOrigin || null,
       bindScheme: 'autoloop://bind',
@@ -2775,18 +3221,39 @@ function createConsoleVpnController(configRef) {
       }
     },
     async setEnabled({ enabled: nextEnabled, relayOrigin: nextRelay } = {}) {
-      if (nextRelay !== undefined) {
-        relayOrigin = normalizeVpnRelayOrigin(nextRelay);
+      const policy = resolveRelayPolicy();
+      if (!initialized) {
+        initialized = true;
+        relayOrigin = policy.fixedOrigin;
       }
+      let resolvedRelay;
+      try {
+        resolvedRelay = resolveFixedVpnRelayOrigin(nextRelay, {
+          fixedOrigin: policy.fixedOrigin,
+          allowLoopbackOverride: policy.allowLoopbackOverride,
+          fallbackOrigin: relayOrigin,
+        });
+      } catch (err) {
+        throw new RequestError(400, err.message);
+      }
+      const prevEnabled = enabled;
+      const prevRelay = relayOrigin;
+      relayOrigin = resolvedRelay;
       enabled = Boolean(nextEnabled);
-      if (enabled) {
-        await startHostIfReady();
-      } else {
-        if (wifiPairManager) await wifiPairManager.closeWindow();
-        if (appVpnHost) {
-          await appVpnHost.stop();
-          appVpnHost = null;
+      try {
+        if (enabled) {
+          await startHostIfReady();
+        } else {
+          if (wifiPairManager) await wifiPairManager.closeWindow();
+          if (appVpnHost) {
+            await appVpnHost.stop();
+            appVpnHost = null;
+          }
         }
+      } catch (err) {
+        enabled = prevEnabled;
+        relayOrigin = prevRelay;
+        throw err;
       }
       persistSettings();
       return getStatus();
@@ -2901,7 +3368,7 @@ export function createConsoleServer(config, schedulingSessions) {
       try { mkdirSync(allowedDir, { recursive: true }); }
       catch (error) { console.error(`[console] 脚本目录 ${allowedDir} 创建失败，会话按只读处理：${error.message}`); allowedDir = null; }
     }
-    schedulingSessions = new SchedulingSessionManager({ maxSessions: config.maxSessions, workerCapacity: config.workerCapacity, writableDir: allowedDir, archiveRoot: config.root, hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: config }), sessionLaunch: (kind, platform) => sessionLaunch(config, kind, platform), sessionPlugins });
+    schedulingSessions = new SchedulingSessionManager({ maxSessions: config.maxSessions, workerCapacity: config.workerCapacity, writableDir: allowedDir, archiveRoot: config.root, hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: config }), sessionLaunch: (kind, platform) => sessionLaunch(config, kind, platform), sessionPlugins, reviewDispatch: config.reviewDispatch !== undefined ? config.reviewDispatch : (config.root && config.hubUrl ? createConsoleReviewDispatch(config) : false) });
   }
   // 设计稿确认卡服务（设计稿 ⑥）：状态存在会话旁车；口头确认挂在会话 send 上，网页与 App 的会话消息同一入口。
   const designConfirm = config.designConfirm || createDesignConfirmService({ root: config.root || null });
@@ -2914,14 +3381,43 @@ export function createConsoleServer(config, schedulingSessions) {
   const dagEnrichCache = config.dagEnrichCache || createDagEnrichCache({ ttlMs: config.dagEnrichCacheMs ?? DAG_ENRICH_CACHE_MS, now: config.dagEnrichNow });
   const dagHubRunCache = config.dagHubRunCache || createDagHubRunCache({ now: config.dagEnrichNow });
   const pollProjectionCache = config.pollProjectionCache || createProjectionCache({ maxEntries: config.pollCacheMaxEntries ?? 128, now: config.dagEnrichNow });
+  const hubSnapshotEnabled = config.hubSnapshot !== false && process.env.HUB_SNAPSHOT_ENABLED !== '0';
+  const hubSnapshot = !hubSnapshotEnabled ? null : (config.hubSnapshot || createHubSnapshot({ config, intervalMs: config.hubSnapshotIntervalMs }));
+  const hubCardReaders = config.hubCardReaders || (config.root ? createHubCardReaders(config.root, { rulesFile: config.rulesFile }) : null);
+  let hubSnapshotPrecomputed = null;
+  hubSnapshot?.onTick(async view => {
+    if (!view?.state) return;
+    const overview = await computeTodayOverview({ config, state: view.state, noModelAgents: await cachedNoModelAgents(config) });
+    hubSnapshotPrecomputed = {
+      seq: view.state.seq,
+      fetchedAt: view.fetchedAt,
+      value: {
+        ...view.state,
+        ...(overview.spending ? { spending: overview.spending } : {}),
+        runs: overview.frontRuns,
+      },
+    };
+  });
   const configRef = { current: null };
   wrapSpokenSourceAudit(schedulingSessions, configRef);
+  const sessionDecisions = config.sessionDecisions || createSessionDecisionService({
+    root: config.root || null,
+    answerHubCard: (cardId, body) => hubRequest(configRef.current || config, `/v1/cards/${cardId}/answer`, { method: 'POST', body }),
+    postEvent: event => hubRequest(configRef.current || config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
+  });
+  if (schedulingSessions !== NULL_SESSIONS) {
+    wrapSessionDecisions(schedulingSessions, {
+      service: sessionDecisions,
+      getOpenHubCards: () => readLocalOpenHubCards(configRef.current),
+      ErrorClass: SchedulingSessionError,
+    });
+  }
   const usageProjector = config.usageProjector || (config.root ? createUsageProjector(config.root) : null);
   const archiveUsageProjector = config.archiveUsageProjector || (config.root ? createUsageProjector(config.root) : null);
-  const baseConfig = { ...config, sessionPlugins, designConfirm, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache, usageProjector, archiveUsageProjector };
+  const baseConfig = { ...config, sessionPlugins, designConfirm, sessionDecisions, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache, usageProjector, archiveUsageProjector, hubSnapshot, hubCardReaders, hubSnapshotPrecomputed: () => hubSnapshotPrecomputed };
   const cardRouting = config.cardRouting === false ? null : (config.cardRouting || getCardRouting(baseConfig));
   const vpnController = createConsoleVpnController(configRef);
-  config = { ...baseConfig, cardRouting, _vpnController: vpnController };
+  config = { ...baseConfig, cardRouting, _vpnController: vpnController, hubCardReadKey: Symbol() };
   configRef.current = config;
   const server = http.createServer(async (req, res) => {
     if (req.headers['x-app-vpn-forward'] !== undefined) {
@@ -2941,6 +3437,13 @@ export function createConsoleServer(config, schedulingSessions) {
       pollProjectionCache.invalidate();
       const invalidateOnDone = () => pollProjectionCache.invalidate();
       if (typeof res.once === 'function') {
+        res.once('finish', () => {
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            // Leave old reads counted until they settle, but never share them after a write.
+            ruleReadEpoch++;
+            config.hubCardReadKey = Symbol();
+          }
+        });
         res.once('finish', invalidateOnDone);
         res.once('close', invalidateOnDone);
       } else if (typeof res.end === 'function') {
@@ -2953,15 +3456,15 @@ export function createConsoleServer(config, schedulingSessions) {
     }
     try { if (url.pathname.startsWith('/api/') && await handleApi(config, req, res, url) !== false) return; }
     catch (error) {
-      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError || error instanceof RestartError || error instanceof SessionPluginError || error instanceof ApprovedProjectsError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
+      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof DecisionCardError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError || error instanceof RestartError || error instanceof SessionPluginError || error instanceof ApprovedProjectsError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
       return jsonResponse(res, status, { error: error.message, ...(error instanceof DagServiceError && error.code ? { code: error.code } : {}), ...(error instanceof DagServiceError && error.details?.designHandoff ? { designHandoff: error.details.designHandoff } : {}), ...(error instanceof SessionPluginError && error.code ? { code: error.code } : {}), ...(error instanceof ApprovedProjectsError && error.code ? { code: error.code } : {}), ...(error instanceof RestartError && error.operationId ? { operationId: error.operationId } : {}), ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}), ...(error.remote !== undefined ? { remote: error.remote } : {}) } : {}) });
     } finally {
       if (isWrite) pollProjectionCache.invalidate();
     }
     const asset = FILES.get(url.pathname);
     if (asset && req.method === 'GET') {
-      try { const body = readFileSync(path.join(PUBLIC, asset[0])); res.writeHead(200, { ...securityHeaders(), 'content-type': asset[1] }); return res.end(body); }
-      catch { return jsonResponse(res, 404, { error: '控制台资源尚未安装' }); }
+      try { const file = path.join(PUBLIC, asset[0]); const body = await readSingleFlight(file, () => readFile(file)); res.writeHead(200, { ...securityHeaders(), 'content-type': asset[1] }); return res.end(body); }
+      catch (error) { return jsonResponse(res, error instanceof RequestError ? error.status : 404, { error: error instanceof RequestError ? error.message : '控制台资源尚未安装' }); }
     }
     // A+ 产物预览兑换：一次性票据 → HTML 流（iframe src 带不了设备头，票据在写路由里设备鉴权换发）。
     if (url.pathname === '/mobile/preview' && req.method === 'GET') {
@@ -2970,6 +3473,7 @@ export function createConsoleServer(config, schedulingSessions) {
       try {
         const entry = redeemPreviewTicket(url.searchParams.get('ticket'));
         if (!entry) return jsonResponse(res, 404, { error: '预览凭证无效或已过期，请重试' });
+        if (isSvgPreviewBlocked(entry.path)) return jsonResponse(res, 400, { error: 'SVG 仅支持按图片预览，不能作为 HTML 执行' });
         const file = await config.schedulingSessions.readSessionArtifact(entry.id, entry.path);
         return sendPreviewHtml(res, file.content);
       } catch (error) {
@@ -2979,13 +3483,17 @@ export function createConsoleServer(config, schedulingSessions) {
     }
     const mobileAsset = MOBILE_FILES.get(url.pathname);
     if (mobileAsset && req.method === 'GET') {
-      try { return sendMobileAsset(res, url, readFileSync(path.join(MOBILE, mobileAsset[0])), mobileAsset[1]); }
-      catch { return jsonResponse(res, 404, { error: '移动端资源尚未安装' }); }
+      try {
+        const file = path.join(MOBILE, mobileAsset[0]);
+        return await sendMobileAsset(res, url, await readSingleFlight(file, () => readFile(file)), mobileAsset[1]);
+      } catch (error) { return jsonResponse(res, error instanceof RequestError ? error.status : 404, { error: error instanceof RequestError ? error.message : '移动端资源尚未安装' }); }
     }
     if (req.method === 'GET') {
-      const resolved = resolveMobileAsset(url.pathname);
-      if (resolved) {
-        return sendMobileAsset(res, url, resolved.body, resolved.type);
+      try {
+        const resolved = await readSingleFlight(`mobile:${url.pathname}`, () => resolveMobileAsset(url.pathname));
+        if (resolved) return await sendMobileAsset(res, url, resolved.body, resolved.type);
+      } catch (error) {
+        return jsonResponse(res, error instanceof RequestError ? error.status : 404, { error: error instanceof RequestError ? error.message : '移动端资源尚未安装' });
       }
     }
     return jsonResponse(res, 404, { error: '没有这个控制台地址' });
@@ -2999,6 +3507,9 @@ export function createConsoleServer(config, schedulingSessions) {
       try { refreshConsoleAcpPlugin(config); }
       catch (error) { console.error(`[console] 刷新 Antigravity ACP 桥接地址失败：${error.message}`); }
       vpnController.onListening();
+      if (baseConfig.root && baseConfig.hubUrl) {
+        reconcileSessionCloseoutRule(baseConfig, { log: line => console.error(line) }).catch(error => console.error(`[console] 会话收口规则启动对账失败：${error.message}`));
+      }
     }
   });
   // §6.3 重启后按 Hub 事项恢复调度会话视图；由启动脚本在 listen 后调用。失败只记录，不阻止控制台启动。
@@ -3007,6 +3518,8 @@ export function createConsoleServer(config, schedulingSessions) {
   });
   // 会话新回复与后台源码体检确认卡的事件源：启动脚本手里只有原始 config，故由 server 暴露只读列表与通知器绑定。
   server.schedulingSessions = schedulingSessions;
+  server.hubSnapshot = hubSnapshot;
+  server.sessionDecisions = sessionDecisions;
   server.cardRouting = cardRouting;
   server.cardDelegateStore = cardDelegateStore;
   server.listSessions = () => schedulingSessions.list();
@@ -3032,6 +3545,7 @@ export function createConsoleServer(config, schedulingSessions) {
     return rawServerClose(callback);
   };
   server.on('close', () => {
+    hubSnapshot?.stop();
     vpnController.dispose();
     schedulingSessions.dispose?.();
     sessionPlugins?.dispose?.();

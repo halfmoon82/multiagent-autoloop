@@ -2,8 +2,7 @@ import { openRuleForm } from './rule-form.mjs';
 import { renderProjectCreatePreview, renderProjectManageBody, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, formatCardAnswer, safeProjectForCard, designConfirmSessions, renderSourceAuditProgress, renderWorkSections, renderSessionItems, sessionItemStatus, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
-import { el, openInlinePrompt, renderDecisionCards, renderArtifactPanel, buildHarmonySessionTopbar, SESSION_ATTACHMENT_ACCEPT } from './views.mjs';
-import { buildDagView, renderHarmonyDagStage } from './progress-view.mjs';
+import { el, openInlinePrompt, renderDecisionCards, SESSION_ATTACHMENT_ACCEPT } from './views.mjs';
 import { initDag } from './dag-app.mjs';
 import { initAdmin } from './admin-platform-models.mjs';
 import { initDevices } from './device.mjs';
@@ -12,27 +11,16 @@ import { stableReplace, hasLiveInteraction } from './dom-stable.mjs';
 import { looksLikeDispatchPrompt, DISPATCH_PRESELECT_HINT } from './dispatch-prompt.mjs';
 import { initSessionPlugins } from './session-plugins.mjs';
 import { refreshArchiveView } from './archive-view.mjs';
-import { renderMarkdown } from './markdown-view.mjs';
+import { openArtifactPreview, downloadArtifactFile, closeArtifactPreview } from './artifact-preview.mjs';
+import { createConnectionState } from './connection-state.mjs';
+import { isHarmonyShell, initHarmonyShellFlag, createHarmonyTopbar } from './harmony-topbar.mjs';
+import { createHarmonyDag, sourceAuditStartedToast } from './harmony-dag.mjs';
+import { createHarmonySession } from './harmony-session.mjs';
+import { initMissionDrawer } from './mission-drawer.mjs';
 const isMacDevice = location.protocol === 'nomoto:' && location.hostname === 'console';
 const state = { snapshot: null, rules: [], sessions: [], projects: [], excludedProjects: [], view: 'overview', loading: false, projectFilter: '', skipPinOnce: null, queueEditing: null, artifactsPanel: null, sessionTab: 'scheduling', selectedSession: '', sessionQuery: '', collapsedSessions: {}, archivedOpen: false, archivedView: '', sessionPlatforms: [], resumePlatformChoice: {}, sessionDrafts: {}, projectsRoot: '', createdProjects: [], pendingMessages: {}, attachments: {}, sourceAudits: { active: [], pendingCards: [], history: [] }, harmonyOuterPane: 'list', harmonyOuterPview: 'plugin', harmonySubpaneMode: 'none', harmonySelectedDagRun: '', harmonyDagArchiveOpen: false, harmonySessionMetaOpen: {} };
-const harmonyDagState = { runs: [], detailsById: new Map() };
-const isHarmonyShell = () => document.documentElement.dataset.shell === 'harmony';
-if (new URLSearchParams(location.search).get('shell') === 'harmony') {
-  document.documentElement.dataset.shell = 'harmony';
-}
-// Pura X Max 窗口折叠态（600vp 阈值）：兼容真机 vp 视口与 1264×1848 外屏 / 2584×1828 & 1828×2584 内屏物理像素仿真
-function computeHarmonyFoldMode() {
-  const w = window.innerWidth || document.documentElement.clientWidth || 0;
-  const h = window.innerHeight || document.documentElement.clientHeight || 0;
-  const dpr = window.devicePixelRatio || 1;
-  const vpWidth = (dpr < 2 && Math.max(w, h) >= 1800 && Math.min(w, h) >= 1200) ? (w / 3.04) : w;
-  return vpWidth < 600 ? 'outer' : 'inner';
-}
-function setHarmonyOuterPane(pane) {
-  state.harmonyOuterPane = pane === 'detail' ? 'detail' : 'list';
-  const viewEl = document.getElementById('view-sessions');
-  if (viewEl) viewEl.dataset.outerSessionPane = state.harmonyOuterPane;
-}
+const dismissedQuotaKeys = new Set();
+initHarmonyShellFlag();
 // shortcut: 浏览器内存最多缓存最近 32 条已打开归档转录, 超出按 FIFO 淘汰重取
 const archivedTranscriptCache = new Map();
 const archivedTranscriptInflight = new Map();
@@ -87,7 +75,8 @@ function showErrorNotice(text) { setNoticeDom(text, false); noticeError = true; 
 function showActionError(text) { noticeError = false; actionErrorAt = Date.now(); setNoticeDom(text, true); }
 let toastTimer;
 function showToast(text) { const box = $('toast'); box.textContent = text; box.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { box.hidden = true; }, 2800); }
-function setConnection(online, text) { const node = $('connection'); node.className = `connection ${online ? 'online' : 'offline'}`; node.replaceChildren(el('span', 'dot'), document.createTextNode(text)); }
+const connectionState = createConnectionState({ replace, showErrorNotice });
+function reportRefreshFailure(message, options) { connectionState.reportRefreshFailure(message, options); }
 export const API_GET_TIMEOUT_MS = 10000;
 export const API_WRITE_TIMEOUT_MS = 30000;
 export const SESSION_POLL_TIMEOUT_MS = 8000;
@@ -110,6 +99,17 @@ function createInflightGate({ staleMs = INFLIGHT_STALE_MS, now = () => Date.now(
   };
 }
 export async function api(path, options = {}) {
+  let timeZoneHeader = null;
+  if (typeof path === 'string' && /^\/api\/(?:state|project-usage)(?:\?|$)/.test(path)) {
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (timeZone && !/[?&]timeZone=/.test(path)) {
+      if (window.location?.protocol === 'nomoto:') {
+        path += `${path.includes('?') ? '&' : '?'}timeZone=${encodeURIComponent(timeZone)}`;
+      } else {
+        timeZoneHeader = timeZone;
+      }
+    }
+  }
   const { timeoutMs: customTimeout, onStale, ...fetchOptions } = options;
   const method = String(fetchOptions.method || 'GET').toUpperCase();
   const timeoutMs = Number.isFinite(customTimeout) && customTimeout > 0
@@ -128,10 +128,24 @@ export async function api(path, options = {}) {
   timedOut.catch(() => {});
   try {
     const response = await Promise.race([
-      fetch(path, { ...fetchOptions, signal, headers: { ...(fetchOptions.body ? { 'content-type': 'application/json', 'x-console-request': '1' } : {}), ...fetchOptions.headers } }),
+      fetch(path, { ...fetchOptions, signal, headers: { ...(fetchOptions.body ? { 'content-type': 'application/json', 'x-console-request': '1' } : {}), ...(timeZoneHeader ? { 'x-nomoto-timezone': timeZoneHeader } : {}), ...fetchOptions.headers } }),
       timedOut,
     ]);
-    const data = await Promise.race([response.json(), timedOut]);
+    const rawText = await Promise.race([response.text(), timedOut]);
+    let data;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      const contentType = String(response.headers?.get('content-type') || '');
+      const trimmed = String(rawText || '').trimStart();
+      const isHtml = /text\/html/i.test(contentType) || /^<!doctype\s+html[\s>]|^<html[\s>]/i.test(trimmed);
+      const error = new Error(isHtml
+        ? `接口 ${path} 返回了网页（HTML）而非数据，请检查自有域名是否指向控制台服务`
+        : `接口 ${path} 返回的数据不是有效 JSON，请检查服务状态`);
+      error.code = isHtml ? 'NON_JSON_HTML_RESPONSE' : 'INVALID_JSON_RESPONSE';
+      error.status = response.status;
+      throw error;
+    }
     if (!response.ok) {
       const error = new Error(data.error || `请求失败（${response.status}）`);
       error.status = response.status;
@@ -353,11 +367,12 @@ export function refresh(options = {}) {
     try {
       let staleState = false;
       const due = (enabled, route) => !macAuto || enabled ? api(route, reqOpts) : Promise.resolve(undefined);
-      const [snapshot, ruleData, projectData, serial, archives, detourData, projectUsage, delegatedData, sourceAuditData] = await Promise.all([
-        (!macAuto || view !== 'sessions' || !state.snapshot)
-          ? api('/api/state', { ...reqOpts, onStale: () => { staleState = true; } }) : undefined,
-        api('/api/rules', reqOpts),
-        api('/api/projects', reqOpts),
+      const settleCore = promise => Promise.resolve(promise).then(value => ({ ok: true, value }), error => ({ ok: false, error }));
+      const [stateRes, rulesRes, projectsRes, serial, archives, detourData, projectUsage, delegatedData, sourceAuditData] = await Promise.all([
+        settleCore((!macAuto || view !== 'sessions' || !state.snapshot)
+          ? api('/api/state', { ...reqOpts, onStale: () => { staleState = true; } }) : undefined),
+        settleCore(api('/api/rules', reqOpts)),
+        settleCore(api('/api/projects', reqOpts)),
         due(progress, '/api/serial-progress').catch(() => null),
         due(view === 'sessions' && state.archivedOpen, '/api/session-archives?summary=1').catch(() => null),
         due(progress || view === 'admin', '/api/detours').catch(() => null),
@@ -368,6 +383,10 @@ export function refresh(options = {}) {
       if (sessionsThrow) await sessionsTask;
       else if (!macAuto) await sessionsTask.catch(() => {});
       if (seq !== fullRefreshSeq || manualReloadScheduled) return;
+      const snapshot = stateRes.value;
+      const ruleData = rulesRes.value;
+      const projectData = projectsRes.value;
+      const coreError = (stateRes.ok ? null : stateRes.error) || (rulesRes.ok ? null : rulesRes.error) || (projectsRes.ok ? null : projectsRes.error);
       if (sourceAuditData) state.sourceAudits = { active: sourceAuditData.active || [], pendingCards: sourceAuditData.pendingCards || [], history: sourceAuditData.history || [] };
       if (delegatedData) state.delegatedCards = [...(delegatedData.cards || []), ...(delegatedData.failed || [])];
       // 加载失败保留最后成功数据，不把未知当完成（设计基线状态契约）
@@ -400,16 +419,26 @@ export function refresh(options = {}) {
         state.sources = ruleData.sources || [];
       }
       if (projectData) {
+        const prevRoot = state.projectsRoot;
         state.projects = labelProjects(projectData.projects || []);
         state.excludedProjects = Array.isArray(projectData.excludedProjects) ? projectData.excludedProjects : [];
         state.projectsRoot = projectData.projectsRoot || state.projectsRoot;
+        if (state.projectsRoot !== prevRoot && projectCreateDialog.open) createPathPreview();
       }
       if (snapshot && (!staleState || !state.snapshot)) state.snapshot = snapshot;
       if (state.snapshot) state.snapshot.models = state.models;
+      if (coreError) {
+        const connected = isMacDevice && (Boolean(state.snapshot) || await sessionsTask.catch(() => false));
+        render();
+        reportRefreshFailure(coreError.message, { connected, hasData: Boolean(state.snapshot) });
+        if (throwOnError) throw coreError;
+        return;
+      }
+      connectionState.resetErrorKey();
       lastRefreshAt = Date.now();
       if (snapshot || !macAuto) {
         const delayed = staleState || (macAuto && [serial, archives, detourData, projectUsage, sourceAuditData].includes(null));
-        setConnection(true, delayed ? '数据更新延迟' : '已连接');
+        connectionState.markConnected({ delayed });
       }
       if (noticeError || clearError || (actionErrorAt > 0 && (!background || refreshStartedAt >= actionErrorAt + 2500))) {
         clearNotifyFallbackNotice();
@@ -423,8 +452,7 @@ export function refresh(options = {}) {
     } catch (error) {
       const connected = isMacDevice && (Boolean(state.snapshot) || await sessionsTask.catch(() => false));
       if (seq === fullRefreshSeq && !manualReloadScheduled) {
-        setConnection(connected, isMacDevice ? '数据更新延迟' : '连接失败');
-        showErrorNotice(`无法更新：${error.message}`);
+        reportRefreshFailure(error.message, { connected, hasData: Boolean(state.snapshot) });
       }
       if (throwOnError) throw error;
     } finally {
@@ -527,7 +555,12 @@ function replaceKeyedPreserving(containerId, freshNodes, keyAttr, skipKey) {
     const card = active.closest(`[data-${keyAttr}]`);
     if (card && freshNodes.some(node => node.dataset?.[keyAttr] === card.dataset[keyAttr])) pinned = card;
   }
-  if (!pinned && active && (active.value || active.isComposing || editingQueue) && ['INPUT', 'TEXTAREA'].includes(active.tagName) && list.contains(active)) {
+  const composerGrace = Boolean(active && ['INPUT', 'TEXTAREA'].includes(active.tagName) && Date.now() < composerGraceUntil);
+  // 手机空输入框也保留原节点：重建后 focus 会重新唤起用户刚收起的软键盘。
+  const focusedComposer = (isHarmonyShell() || window.matchMedia('(pointer: coarse)').matches)
+    && containerId === 'session-workspace-body' && active?.matches?.('form[data-action="session-message"] textarea')
+    && active.closest('[data-ws]')?.dataset.ws !== skipKey;
+  if (!pinned && active && (active.value || active.isComposing || editingQueue || composerGrace || focusedComposer) && ['INPUT', 'TEXTAREA'].includes(active.tagName) && list.contains(active)) {
     const card = active.closest(`[data-${keyAttr}]`);
     if (card && card.dataset[keyAttr] === skipKey) {
       // 提交后本轮：跳过更新，让新消息/新状态立即呈现
@@ -602,8 +635,9 @@ function restoreFocus(info) {
   const form = [...document.querySelectorAll(`form[data-action="${info.action}"]`)].find(item => (item.dataset.id || '') === info.id);
   const input = form?.elements?.[info.name];
   if (!input) return;
-  input.focus({ preventScroll: true });
   if (input === info.element) return;
+  if (isHarmonyShell() || window.matchMedia('(pointer: coarse)').matches) return;
+  input.focus({ preventScroll: true });
   if (info.start !== null && typeof input.setSelectionRange === 'function') { try { input.setSelectionRange(info.start, info.end); } catch { /* 非文本控件 */ } }
 }
 
@@ -618,7 +652,9 @@ function render() {
   const chatScrolls = Object.fromEntries([...document.querySelectorAll('.session-card, .run-card.archived')].map(card => { const key = card.dataset.session || card.dataset.archive; if (!key) return null; const log = card.querySelector('.chat-log'); if (!log || !log.offsetHeight) return null; return [key, { top: log.scrollTop, atBottom: log.scrollHeight - log.scrollTop - log.clientHeight < 40 }]; }).filter(Boolean));
   const filter = state.projectFilter;
   const scoped = scopedTotals(view.snapshot, view.rules, filter);
-  const projectToday = filter && state.projectUsage?.find(item => matchesProject(item.project, filter))?.today;
+  const projectUsage = filter && state.projectUsage?.find(item => matchesProject(item.project, filter));
+  const projectToday = projectUsage?.today;
+  if (scoped && Number.isInteger(projectUsage?.doneToday)) scoped.doneToday = projectUsage.doneToday;
   const spending = projectToday?.billing ? projectToday : scopedSpending(view.snapshot, view.rules, filter);
   const summarySnapshot = scoped ? { ...view.snapshot, totals: scoped, spending: { today: spending } } : state.snapshot;
   replace('summary', renderSummary(summarySnapshot));
@@ -659,8 +695,8 @@ function render() {
   const openHubCards = (state.snapshot.cards || []).filter(card => card.state === 'open' && cardFeedback.get(String(card.id))?.status !== 'answered').length;
   const count = openHubCards + designConfirmSessions(state.sessions).filter(session => session.designConfirm.status !== 'confirmed').length + (state.sourceAudits?.pendingCards?.length || 0); $('card-count').textContent = String(count); $('card-count').hidden = !count;
   const sessionCount = state.sessions.length; $('session-nav-count').textContent = String(sessionCount); $('session-nav-count').hidden = !sessionCount;
-  syncHarmonyDagSurfaces();
-  syncHarmonySessionSubpane();
+  harmonyDag.syncSurfaces();
+  harmonySession.syncSubpane();
   restoreFocus(focus);
 }
 // 会话管理屏（设计基线 screen-design）：左侧类型 tab + 会话条目 + 默认折叠的已归档与历史；
@@ -763,15 +799,9 @@ function renderSessionsChrome(sessions) {
   if (archive) {
     workspaceNodes = renderArchivedSessions([archive], state.projects, state.sessionPlatforms, state.resumePlatformChoice, state.artifactsPanel);
   } else if (selected) {
-    const pluginPaneEl = document.getElementById('session-plugin-pane');
-    const harmonyUi = isHarmonyShell() ? {
-      subpaneMode: state.harmonySubpaneMode,
-      metaOpen: Boolean(state.harmonySessionMetaOpen[selected.id]),
-      pluginOpen: Boolean(pluginPaneEl && !pluginPaneEl.hidden),
-      artifactsCount: state.artifactsPanel?.sessionId === selected.id ? state.artifactsPanel.files.length : null,
-    } : null;
-    const inlineArtifacts = isHarmonyShell() && document.documentElement.dataset.foldMode === 'inner' ? null : state.artifactsPanel;
-    const card = renderSessionCard(selected, { queueEditing: state.queueEditing, artifactsPanel: inlineArtifacts, draft: state.sessionDrafts[selected.id] || '', pending: state.pendingMessages[selected.id] || [], attachments: state.attachments[selected.id] || [], dispatchState: designDispatchUi.get(selected.id) || null, harmonyUi });
+    const harmonyUi = harmonySession.getSessionUi(selected.id);
+    const inlineArtifacts = harmonySession.getInlineArtifacts();
+    const card = renderSessionCard(selected, { queueEditing: state.queueEditing, artifactsPanel: inlineArtifacts, draft: state.sessionDrafts[selected.id] || '', pending: state.pendingMessages[selected.id] || [], attachments: state.attachments[selected.id] || [], dispatchState: designDispatchUi.get(selected.id) || null, harmonyUi, hideQuotaCard: dismissedQuotaKeys.has(`${selected.id}:${selected.quotaNoticeAt || ''}`), switchPlatforms: state.sessionPlatforms });
     sessionPlugins.attachComposerButton(card, selected);
     workspaceNodes = [card];
   } else {
@@ -799,9 +829,12 @@ function renderSessionsChrome(sessions) {
       const sel = document.getSelection?.();
       const selectingLog = Boolean(sel && !sel.isCollapsed && sel.anchorNode && liveLog?.contains(sel.anchorNode));
       if (liveLog && freshLog && !selectingLog && liveLog.innerHTML !== freshLog.innerHTML) {
-        const atBottom = !liveLog.offsetHeight || liveLog.scrollHeight - liveLog.scrollTop - liveLog.clientHeight < 40;
+        const hasBox = Boolean(liveLog.offsetHeight);
+        const prevTop = liveLog.scrollTop;
+        const atBottom = !hasBox || liveLog.scrollHeight - prevTop - liveLog.clientHeight < 40;
         liveLog.replaceChildren(...freshLog.childNodes);
-        if (atBottom && liveLog.offsetHeight) liveLog.scrollTop = liveLog.scrollHeight;
+        // 阅读历史（不在底部）时恢复滚动锚点，防止局部替换子节点后被浏览器/ArkWeb 重排回顶部
+        if (hasBox) liveLog.scrollTop = atBottom ? liveLog.scrollHeight : Math.min(prevTop, Math.max(liveLog.scrollHeight - liveLog.clientHeight, 0));
       }
     }
     syncComposerStatusLine(selected);
@@ -810,10 +843,20 @@ function renderSessionsChrome(sessions) {
     }
   }
   sessionPlugins.syncWorkspace();
-  syncHarmonySessionSubpane();
+  harmonySession.syncSubpane();
 }
 // design:composer-status-line —— 状态行只剩一行变化的小字（最近活动 + 已运行时长），无胶囊无圆点；空闲整行隐藏。
 // 卡片被输入草稿/排队编辑钉住时不重建，这里就地只改这一行文字，输入与编辑不受打扰。
+initMissionDrawer({
+  api,
+  getSession: id => state.sessions.find(item => item.id === id) || null,
+  onUpdated: (id, mission, missionSummary) => {
+    state.sessions = state.sessions.map(item => item.id === id ? { ...item, mission: mission || item.mission || null, ...(missionSummary ? { missionSummary } : {}) } : item);
+    if (state.snapshot) render(); else renderSessionsStandalone();
+  },
+  onError: message => showActionError(message),
+});
+
 function syncComposerStatusLine(session) {
   const card = document.querySelector(`#session-workspace-body .session-card[data-session="${CSS.escape(session.id)}"]`);
   if (!card) return;
@@ -848,18 +891,8 @@ const dagApi = async (path, options) => {
   const isGet = !options?.method || String(options.method).toUpperCase() === 'GET';
   try {
     const res = await api(path, options);
-    if (path === '/api/dag-runs') {
-      lastDagListError = null;
-      if (isGet && Array.isArray(res?.runs)) {
-        harmonyDagState.runs = res.runs;
-        const live = new Set(res.runs.map(r => r.runId));
-        for (const k of [...harmonyDagState.detailsById.keys()]) if (!live.has(k)) harmonyDagState.detailsById.delete(k);
-        queueMicrotask(() => syncHarmonyDagSurfaces());
-      }
-    } else if (isGet && /^\/api\/dag-runs\/[^/]+$/.test(path) && res?.run?.runId) {
-      harmonyDagState.detailsById.set(res.run.runId, res);
-      queueMicrotask(() => syncHarmonyDagSurfaces());
-    }
+    if (path === '/api/dag-runs') lastDagListError = null;
+    harmonyDag.observeApiResponse(path, isGet, res);
     return res;
   } catch (error) {
     if (path === '/api/dag-runs') lastDagListError = error;
@@ -896,7 +929,7 @@ function showView(name) {
   const prevView = state.view;
   state.view = name;
   if (name === 'admin' && !admin.loaded()) admin.load();
-  if (name === 'sessions') sessionPlugins.load();
+  if (name === 'sessions') { sessionPlugins.load(); if (!state.sessionPlatforms.length) loadSessionPlatforms(); }
   document.querySelectorAll('.view').forEach(view => { view.hidden = view.id !== `view-${name}`; });
   if (name === 'devices' && devices) devices.onShow();
   if (name === 'dag') dag?.ensureSelectedDetail?.();
@@ -911,217 +944,29 @@ function showView(name) {
   requestAnimationFrame(() => { document.querySelectorAll(`#view-${name} .chat-log`).forEach(log => { log.scrollTop = log.scrollHeight; }); });
   document.querySelectorAll('.nav-item').forEach(item => { const active = item.dataset.view === name; item.classList.toggle('active', active); if (active) item.setAttribute('aria-current', 'page'); else item.removeAttribute('aria-current'); });
 }
-const HARMONY_DAG_TERMINAL = new Set(['done', 'cancelled', 'abandoned', 'blocked_unknown']);
-function buildHarmonyDagModel() {
-  const filter = state.projectFilter;
-  const runs = (harmonyDagState.runs || []).filter(run => matchesProject(run.project, filter, state.projects));
-  const activeViews = [];
-  const archivedItems = [];
-  for (const run of runs) {
-    if (!HARMONY_DAG_TERMINAL.has(run?.status)) {
-      const detail = harmonyDagState.detailsById.get(run.runId) || { run };
-      activeViews.push(buildDagView(detail));
-    } else {
-      archivedItems.push({
-        runId: run.runId,
-        projectTitle: projectName(run.project || ''),
-        planTitle: run.planId || run.runId,
-        statusLabel: run.status === 'done' ? '已完成' : '已归档',
-        statusKind: run.status === 'done' ? 'good' : '',
-      });
-    }
-  }
-  if (!activeViews.some(v => v.id === state.harmonySelectedDagRun)) {
-    state.harmonySelectedDagRun = activeViews[0]?.id || '';
-  }
-  return { activeViews, archivedItems };
-}
-function syncHarmonyDagSurfaces({ force = false } = {}) {
-  const stage = $('harmony-dag-stage');
-  const navCount = $('dag-nav-count');
-  if (!isHarmonyShell()) {
-    if (stage) { stage.hidden = true; stage.replaceChildren(); }
-    if (navCount) navCount.hidden = true;
-    return;
-  }
-  const { activeViews, archivedItems } = buildHarmonyDagModel();
-  if (navCount) {
-    navCount.textContent = String(activeViews.length);
-    navCount.hidden = !activeViews.length;
-  }
-  if (stage) {
-    stage.hidden = false;
-    const node = renderHarmonyDagStage(activeViews, archivedItems, {
-      selectedRunId: state.harmonySelectedDagRun,
-      archiveOpen: state.harmonyDagArchiveOpen,
-      onSelectRun: runId => {
-        state.harmonySelectedDagRun = runId;
-        syncHarmonyDagSurfaces({ force: true });
-        if (state.harmonySubpaneMode === 'progress') syncHarmonySessionSubpane({ force: true });
-      },
-      onToggleArchive: () => {
-        state.harmonyDagArchiveOpen = !state.harmonyDagArchiveOpen;
-        syncHarmonyDagSurfaces({ force: true });
-      },
-    });
-    stableReplace(stage, [node], { force });
-  }
-}
-function ensureHarmonySubpaneHost() {
-  const workspace = $('session-workspace');
-  if (!workspace) return null;
-  let seg = $('harmony-outer-segbar');
-  if (!seg) {
-    seg = el('div', 'harmony-outer-segbar');
-    seg.id = 'harmony-outer-segbar';
-    seg.setAttribute('role', 'group');
-    seg.setAttribute('aria-label', '会话页面切换');
-    seg.hidden = true;
-    for (const [mode, label] of [['chat', '对话'], ['plugin', '插件']]) {
-      const btn = el('button', 'harmony-seg-btn', label);
-      btn.type = 'button';
-      btn.dataset.action = 'harmony-outer-pview';
-      btn.dataset.id = mode;
-      seg.append(btn);
-    }
-    workspace.prepend(seg);
-  }
-  let sub = $('harmony-session-subpane');
-  if (!sub) {
-    sub = el('aside', 'harmony-session-subpane');
-    sub.id = 'harmony-session-subpane';
-    sub.setAttribute('aria-label', '会话右侧副栏');
-    sub.hidden = true;
-    workspace.append(sub);
-  }
-  return sub;
-}
-function syncHarmonyTopbarButtons() {
-  const selected = activeWorkspaceSession();
-  const card = selected ? document.querySelector(`#session-workspace-body .session-card[data-session="${CSS.escape(selected.id)}"]`) : null;
-  if (!card) return;
-  const pluginOpen = Boolean($('session-plugin-pane') && !$('session-plugin-pane').hidden);
-  const subMode = pluginOpen ? 'none' : state.harmonySubpaneMode;
-  const metaOpen = Boolean(state.harmonySessionMetaOpen[selected.id]);
-  const infoBtn = card.querySelector('[data-action="harmony-session-info"]');
-  if (infoBtn) { infoBtn.classList.toggle('active', metaOpen); infoBtn.setAttribute('aria-expanded', metaOpen ? 'true' : 'false'); }
-  const artOpen = (document.documentElement.dataset.foldMode === 'inner' ? subMode === 'artifacts' : state.artifactsPanel?.sessionId === selected.id);
-  const artBtn = card.querySelector('[data-action="harmony-toggle-artifacts"]');
-  if (artBtn) {
-    artBtn.classList.toggle('active', artOpen);
-    artBtn.setAttribute('aria-expanded', artOpen ? 'true' : 'false');
-    if (state.artifactsPanel?.sessionId === selected.id && state.artifactsPanel.files.length > 0) {
-      artBtn.textContent = `📄 ${state.artifactsPanel.files.length}`;
-    }
-  }
-  const plugBtn = card.querySelector('[data-action="harmony-toggle-plugins"]');
-  if (plugBtn) { plugBtn.classList.toggle('active', pluginOpen); plugBtn.setAttribute('aria-expanded', pluginOpen ? 'true' : 'false'); }
-  const progBtn = card.querySelector('[data-harmony-progress-toggle]');
-  if (progBtn) { progBtn.classList.toggle('active', subMode === 'progress'); progBtn.setAttribute('aria-expanded', subMode === 'progress' ? 'true' : 'false'); }
-}
-function syncHarmonySessionSubpane({ force = false } = {}) {
-  const workspace = $('session-workspace');
-  const sub = ensureHarmonySubpaneHost();
-  if (!workspace || !sub) return;
-  const pluginOpen = Boolean($('session-plugin-pane') && !$('session-plugin-pane').hidden);
-  if (pluginOpen && state.harmonySubpaneMode !== 'none') state.harmonySubpaneMode = 'none';
-  const isOuter = isHarmonyShell() && document.documentElement.dataset.foldMode === 'outer';
-  const seg = $('harmony-outer-segbar');
-  if (seg) {
-    seg.hidden = !(isOuter && pluginOpen);
-    workspace.dataset.outerPview = pluginOpen ? (state.harmonyOuterPview || 'plugin') : 'chat';
-    seg.querySelectorAll('[data-action="harmony-outer-pview"]').forEach(btn => {
-      const active = btn.dataset.id === workspace.dataset.outerPview;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-    });
-  } else {
-    delete workspace.dataset.outerPview;
-  }
-  const showInnerSub = isHarmonyShell()
-    && document.documentElement.dataset.foldMode === 'inner'
-    && !pluginOpen
-    && (state.harmonySubpaneMode === 'progress' || state.harmonySubpaneMode === 'artifacts');
-  workspace.classList.toggle('has-harmony-subpane', showInnerSub);
-  sub.hidden = !showInnerSub;
-  syncHarmonyTopbarButtons();
-  if (!showInnerSub) { sub.replaceChildren(); return; }
-  const head = el('div', 'harmony-subpane-head');
-  const titleText = state.harmonySubpaneMode === 'progress' ? '项目任务进度' : '产物';
-  const closeBtn = el('button', 'harmony-ws-btn', '×');
-  closeBtn.type = 'button';
-  closeBtn.dataset.action = 'harmony-close-subpane';
-  closeBtn.setAttribute('aria-label', '收起');
-  head.append(el('strong', 'harmony-subpane-title', titleText), closeBtn);
-  const body = el('div', 'harmony-subpane-body');
-  if (state.harmonySubpaneMode === 'progress') {
-    const { activeViews } = buildHarmonyDagModel();
-    body.append(renderHarmonyDagStage(activeViews, [], {
-      selectedRunId: state.harmonySelectedDagRun,
-      compact: true,
-      onSelectRun: runId => {
-        state.harmonySelectedDagRun = runId;
-        syncHarmonySessionSubpane({ force: true });
-        syncHarmonyDagSurfaces({ force: true });
-      },
-    }));
-    const grid = el('div', 'harmony-work-mini-grid');
-    const totals = state.snapshot?.totals || {};
-    const spend = state.snapshot?.spending?.today;
-    const spendText = typeof spend?.cost === 'number' && spend.cost > 0 ? `今日费用 $${spend.cost.toFixed(2)}` : `共 ${totals.doneToday || 0} 轮`;
-    const groups = [
-      ['正在运行', totals.running || 0, (state.snapshot?.runs || []).find(r => r.state === 'claimed')?.rule || '暂无进行中项'],
-      ['等待重试', totals.retrying || 0, (state.snapshot?.runs || []).find(r => r.state === 'queued' && r.attempts > 0)?.summary || '暂无'],
-      ['今日完成', totals.doneToday || 0, spendText],
-      ['待调度处理', totals.unknown || 0, (state.detours || []).length ? `绕行 ${state.detours.length} 条` : '暂无'],
-    ];
-    for (const [label, cnt, note] of groups) {
-      const box = el('div', 'harmony-work-mini-card');
-      box.append(el('strong', '', `${label} (${cnt})`), el('span', '', note));
-      grid.append(box);
-    }
-    body.append(grid);
-  } else if (state.harmonySubpaneMode === 'artifacts') {
-    const selected = activeWorkspaceSession();
-    if (selected && state.artifactsPanel?.sessionId === selected.id) {
-      body.append(renderArtifactPanel(selected.id, state.artifactsPanel));
-    } else {
-      body.append(el('p', 'row-meta', '正在读取会话产物…'));
-    }
-  }
-  stableReplace(sub, [head, body], { force });
-}
-function syncHarmonyShell() {
-  const harmony = isHarmonyShell();
-  const dagNav = document.querySelector('.navigation [data-view="dag"]');
-  if (dagNav) {
-    dagNav.hidden = !harmony;
-    dagNav.classList.toggle('nav-item', harmony);
-    if (!harmony) { dagNav.classList.remove('active'); dagNav.removeAttribute('aria-current'); }
-  }
-  if (harmony) {
-    // 鸿蒙端全界面隐藏并禁用自建 .voice-mic，统一由系统输入法提供语音
-    document.querySelectorAll('.voice-mic').forEach(btn => { btn.hidden = true; btn.disabled = true; });
-    const fold = computeHarmonyFoldMode();
-    if (document.documentElement.getAttribute('data-fold-mode') !== fold) {
-      document.documentElement.setAttribute('data-fold-mode', fold);
-    }
-    const sessionsView = $('view-sessions');
-    if (sessionsView && !sessionsView.dataset.outerSessionPane) {
-      sessionsView.dataset.outerSessionPane = state.harmonyOuterPane;
-    }
-    if (fold === 'inner' && document.querySelector('#session-workspace-body .session-card')) {
-      setHarmonyOuterPane('detail');
-    }
-  } else if (document.documentElement.hasAttribute('data-fold-mode')) {
-    document.documentElement.removeAttribute('data-fold-mode');
-  }
-  syncHarmonyDagSurfaces();
-  syncHarmonySessionSubpane();
-}
-syncHarmonyShell();
-window.addEventListener('resize', () => syncHarmonyShell());
-new MutationObserver(() => syncHarmonyShell()).observe(document.documentElement, { attributes: true, attributeFilter: ['data-shell'] });
+const harmonyDag = createHarmonyDag({
+  state,
+  isHarmonyShell,
+  onSessionSubpaneSync: opts => harmonySession.syncSubpane(opts),
+});
+const harmonySession = createHarmonySession({
+  state,
+  isHarmonyShell,
+  api,
+  activeWorkspaceSession,
+  buildHarmonyDagModel: () => harmonyDag.buildModel(),
+  syncHarmonyDagSurfaces: opts => harmonyDag.syncSurfaces(opts),
+  hasDagRuns: () => harmonyDag.hasRuns(),
+  refreshDagTracked,
+  render,
+});
+const harmonyTopbar = createHarmonyTopbar({
+  onSync: info => {
+    harmonyDag.syncSurfaces();
+    harmonySession.syncShellState(info);
+  },
+});
+harmonyTopbar.bindLifecycle();
 document.querySelectorAll('.navigation [data-view]').forEach(item => item.addEventListener('click', () => showView(item.dataset.view)));
 dag = initDag({ api: dagApi, notify: showNotice, showView, getProjects: () => state.projects,
   getDagProgress: () => state.serial?.dagRuns || [],
@@ -1180,6 +1025,18 @@ if (isMacDevice) {
   devices = initDevices({ api: devicesApi, notify: showNotice, showView });
 }
 document.querySelectorAll('[data-go]').forEach(item => item.addEventListener('click', () => showView(item.dataset.go)));
+async function closeAndArchiveSession(id) {
+  const target = (state.sessions || []).find(item => item.id === id) || null;
+  const running = Boolean(target && (target.busy === true || target.status === 'running'));
+  const isHub = Boolean(target && (target.hubSubject || target.hubRunId || target.hub));
+  await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/close`, { method: 'POST', body: JSON.stringify({}) });
+  showToast(running
+    ? (isHub ? '已归档，进行中的一轮会继续' : '已归档，进行中的一轮已停止')
+    : '会话已归档，转录保留在“已归档与历史”。');
+  if (state.selectedSession === id) state.selectedSession = '';
+  delete state.collapsedSessions[id];
+  await refresh();
+}
 async function perform(action, id, body = {}) {
   const paths = { resolve: `/api/cards/${id}/resolve`, run: `/api/rules/${encodeURIComponent(id)}/run`, pause: `/api/rules/${encodeURIComponent(id)}/pause`, resume: `/api/rules/${encodeURIComponent(id)}/resume`, cancel: `/api/runs/${id}/cancel`, 'close-session': `/api/scheduling-sessions/${encodeURIComponent(id)}/close` };
   if (!paths[action]) throw new Error('不支持的操作');
@@ -1315,9 +1172,28 @@ document.addEventListener('click', async event => {
   }
   try {
     button.disabled = true;
+    if (action === 'dismiss-quota-switch') {
+      dismissedQuotaKeys.add(button.dataset.key || `${id}:`);
+      render();
+      return;
+    }
+    if (action === 'switch-session-platform') {
+      const targetPlatform = button.dataset.platform || button.closest('.session-card')?.querySelector('[data-switch-target]')?.value || '';
+      showNotice('正在切换平台：新平台准备好前原会话不会被关闭，请稍候…');
+      const switched = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/switch-platform`, { method: 'POST', body: JSON.stringify(targetPlatform ? { platform: targetPlatform } : {}) });
+      dismissedQuotaKeys.clear();
+      delete state.pendingMessages[id];
+      state.selectedSession = switched.id;
+      state.sessionTab = switched.kind || state.sessionTab || 'normal';
+      state.artifactsPanel = null;
+      state.skipPinOnce = switched.id;
+      showNotice(`已切换到 ${switched.platformLabel || switched.platform || '新平台'} 继续，原会话已自动归档。`);
+      await refresh();
+      return;
+    }
     if (action === 'run' && !confirm(`立即运行“${id}”？这会启动对应 Agent，并可能消耗模型额度。`)) return;
     if (action === 'cancel' && !confirm(`确定停止第 ${id} 轮？`)) return;
-    if (action === 'close-session' && !confirm(`关闭调度会话“${id}”？`)) return;
+    if (action === 'close-session') { await closeAndArchiveSession(id); return; }
     if (action === 'edit') { const rule = state.rules.find(item => item.name === id); openRuleForm({ rule, agents: state.agents, sources: state.sources, projects: state.projects, api, onSaved: refresh }); return; }
     if (action === 'session-permission') { const [sessionId, requestId, choice] = id.split('|'); await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(requestId)}`, { method: 'POST', body: JSON.stringify({ choice }) }); showNotice(choice === 'allow' ? '已允许这一次。' : choice === 'always' ? '已始终允许，本会话内同类请求不再询问。' : '已拒绝。'); await refresh(); return; }
     // design:confirm-by-click 网页点设计稿确认卡：id = 会话|设计稿摘要；摘要随卡片带回，设计稿已更新则服务端拒绝并提示重新确认。
@@ -1389,82 +1265,18 @@ document.addEventListener('click', async event => {
       await refresh();
       return;
     }
-    if (action === 'select-session') { clearArchivedView(); state.selectedSession = id; if (button.dataset.kind) state.sessionTab = button.dataset.kind; setHarmonyOuterPane('detail'); render(); return; }
-    if (action === 'harmony-back-sessions') { setHarmonyOuterPane('list'); return; }
-    if (action === 'harmony-session-info') {
-      state.harmonySessionMetaOpen[id] = !state.harmonySessionMetaOpen[id];
-      const card = document.querySelector(`#session-workspace-body .session-card[data-session="${CSS.escape(String(id))}"]`);
-      card?.querySelectorAll('.run-top, .rule-meta').forEach(node => node.classList.toggle('harmony-meta-hidden', !state.harmonySessionMetaOpen[id]));
-      syncHarmonyTopbarButtons();
+    if (action === 'select-session') { clearArchivedView(); state.selectedSession = id; if (button.dataset.kind) state.sessionTab = button.dataset.kind; harmonySession.setOuterPane('detail'); render(); return; }
+    if (action === 'interrupt-session') {
+      // design:composer-interrupt —— 与 App 同一套（设计稿 ② G/H）：输入为空 = 纯停止（不上屏、不动队列）；
+      // 有内容 = 停止当前轮并立即发送（乐观上屏）。失败显示红色提示，草稿保留。
+      const text = (liveFormInput('session-message', id, 'message')?.value || '').trim();
+      if (text) { sendSessionMessage(id, text, { interrupt: true }); return; }
+      await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/messages`, { method: 'POST', body: JSON.stringify({ text: '', interrupt: true }) });
+      await refresh();
+      showNotice('已停止当前轮');
       return;
     }
-    if (action === 'harmony-close-subpane') {
-      state.harmonySubpaneMode = 'none';
-      syncHarmonySessionSubpane({ force: true });
-      return;
-    }
-    if (action === 'harmony-toggle-progress') {
-      if (state.harmonySubpaneMode === 'progress') {
-        state.harmonySubpaneMode = 'none';
-      } else {
-        const pluginPane = $('session-plugin-pane');
-        if (pluginPane && !pluginPane.hidden) document.querySelector('#session-workspace-body .session-plugin-trigger')?.click();
-        state.harmonySubpaneMode = 'progress';
-        if (!harmonyDagState.runs.length) void refreshDagTracked();
-      }
-      syncHarmonySessionSubpane({ force: true });
-      return;
-    }
-    if (action === 'harmony-outer-pview') {
-      state.harmonyOuterPview = id === 'chat' ? 'chat' : 'plugin';
-      syncHarmonySessionSubpane();
-      return;
-    }
-    if (action === 'harmony-toggle-plugins') {
-      state.harmonySubpaneMode = 'none';
-      state.harmonyOuterPview = 'plugin';
-      syncHarmonySessionSubpane({ force: true });
-      const trigger = document.querySelector('#session-workspace-body .session-plugin-trigger') || $('session-plugins-entry');
-      trigger?.click();
-      syncHarmonySessionSubpane();
-      return;
-    }
-    if (action === 'harmony-toggle-artifacts') {
-      const innerMode = isHarmonyShell() && document.documentElement.dataset.foldMode === 'inner';
-      if (innerMode) {
-        if (state.harmonySubpaneMode === 'artifacts') {
-          state.harmonySubpaneMode = 'none';
-          syncHarmonySessionSubpane({ force: true });
-          return;
-        }
-        const pluginPane = $('session-plugin-pane');
-        if (pluginPane && !pluginPane.hidden) document.querySelector('#session-workspace-body .session-plugin-trigger')?.click();
-        const data = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/artifacts`);
-        state.artifactsPanel = { sessionId: id, files: data.files || [] };
-        state.harmonySubpaneMode = 'artifacts';
-        syncHarmonySessionSubpane({ force: true });
-        return;
-      }
-      const card = document.querySelector(`#session-workspace-body .session-card[data-session="${CSS.escape(String(id))}"]`);
-      const existing = card?.querySelector('.artifact-panel');
-      if (existing) {
-        existing.remove();
-        if (state.artifactsPanel?.sessionId === id) state.artifactsPanel = null;
-        syncHarmonyTopbarButtons();
-        return;
-      }
-      const data = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/artifacts`);
-      state.artifactsPanel = { sessionId: id, files: data.files || [] };
-      if (card) {
-        const panel = renderArtifactPanel(id, state.artifactsPanel);
-        const anchor = card.querySelector('.actions');
-        if (anchor) anchor.before(panel); else card.append(panel);
-      } else {
-        render();
-      }
-      syncHarmonyTopbarButtons();
-      return;
-    }
+    if (await harmonySession.handleAction(action, id)) return;
     if (action === 'session-attach') { openAttachmentPicker(id); return; }
     if (action === 'session-attachment-remove') {
       const split = id.lastIndexOf(':');
@@ -1480,16 +1292,8 @@ document.addEventListener('click', async event => {
       return;
     }
     if (action === 'collapse-session') { state.collapsedSessions[id] = !state.collapsedSessions[id]; render(); return; }
-    if (action === 'archive-session') {
-      if (!confirm('归档这条会话？转录会保留在“已归档与历史”，可只读查看或继续。')) return;
-      await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/close`, { method: 'POST', body: JSON.stringify({}) });
-      showToast('会话已归档，转录保留在“已归档与历史”。');
-      if (state.selectedSession === id) state.selectedSession = '';
-      delete state.collapsedSessions[id];
-      await refresh();
-      return;
-    }
-    if (action === 'view-archive') { const seq = ++archivedViewSeq; archivedTranscriptCache.delete(id); await Promise.all([!state.sessionPlatforms.length ? loadSessionPlatforms() : null, ensureArchivedTranscript(id)]); if (seq !== archivedViewSeq) return; state.archivedView = id; state.selectedSession = ''; setHarmonyOuterPane('detail'); render(); return; }
+    if (action === 'archive-session') { await closeAndArchiveSession(id); return; }
+    if (action === 'view-archive') { const seq = ++archivedViewSeq; archivedTranscriptCache.delete(id); await Promise.all([!state.sessionPlatforms.length ? loadSessionPlatforms() : null, ensureArchivedTranscript(id)]); if (seq !== archivedViewSeq) return; state.archivedView = id; state.selectedSession = ''; harmonySession.setOuterPane('detail'); render(); return; }
     if (action === 'design-challenge') {
       const targetSess = state.sessions.find(item => item.id === id) || null;
       const digest = targetSess?.designChallenge?.digest || undefined;
@@ -1635,16 +1439,6 @@ document.addEventListener('click', async event => {
       await refresh();
       return;
     }
-    if (action === 'interrupt-session') {
-      // design:composer-interrupt —— 与 App 同一套（设计稿 ② G/H）：输入为空 = 纯停止（不上屏、不动队列）；
-      // 有内容 = 停止当前轮并立即发送（乐观上屏）。失败显示红色提示，草稿保留。
-      const text = (liveFormInput('session-message', id, 'message')?.value || '').trim();
-      if (text) { sendSessionMessage(id, text, { interrupt: true }); return; }
-      await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/messages`, { method: 'POST', body: JSON.stringify({ text: '', interrupt: true }) });
-      await refresh();
-      showNotice('已停止当前轮');
-      return;
-    }
     if (action === 'queue-edit') { const split = id.lastIndexOf(':'); state.queueEditing = { sessionId: id.slice(0, split), itemId: id.slice(split + 1) }; render(); return; }
     if (action === 'queue-cancel') { state.queueEditing = null; render(); return; }
     if (action === 'queue-save') {
@@ -1672,68 +1466,14 @@ document.addEventListener('click', async event => {
       return;
     }
     if (action === 'artifact-view') {
-      const filePath = button.dataset.path || '';
-      const dialog = $('artifact-dialog');
-      const body = $('artifact-body');
-      body.replaceChildren();
-      $('artifact-dialog-download').dataset.id = id;
-      $('artifact-dialog-download').dataset.path = filePath;
-      const ext = (/\.([a-z0-9]+)$/i.exec(filePath) || [])[1]?.toLowerCase() || '';
-      if (/\.html?$/i.test(filePath)) {
-        // HTML 产物：A+ 沙箱展示——专用预览路由放宽 CSP 放行内联脚本（设计稿交互需要），
-        // iframe sandbox="allow-scripts" 保持不透明源：脚本可运行、预览内跳转可用，
-        // 产物脚本读不到控制台 cookie/存储/父页面（2026-11-24 用户定）。
-        const file = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/file?path=${encodeURIComponent(filePath)}`);
-        $('artifact-title').textContent = file.name;
-        const frame = el('iframe', 'artifact-frame');
-        frame.setAttribute('sandbox', 'allow-scripts');
-        frame.src = `/api/scheduling-sessions/${encodeURIComponent(id)}/preview?path=${encodeURIComponent(filePath)}`;
-        body.append(frame);
-      } else if (['png', 'jpg', 'jpeg', 'gif', 'webp'].includes(ext)) {
-        // 图片：同源内联流打开，和 App 端「在线查看」同一能力；点击仍可走对话框里的下载。
-        $('artifact-title').textContent = filePath.split('/').pop();
-        const img = el('img', 'artifact-image');
-        img.src = `/api/scheduling-sessions/${encodeURIComponent(id)}/download?path=${encodeURIComponent(filePath)}&inline=1`;
-        img.alt = '产物图片预览';
-        body.append(img);
-      } else if (['mp4', 'webm', 'mov', 'm4v'].includes(ext)) {
-        // 视频产物：同源内联流 + 原生播放器；不自动全屏、不抢焦点，播完可重播。
-        $('artifact-title').textContent = filePath.split('/').pop();
-        const video = el('video', 'artifact-video');
-        video.controls = true; video.autoplay = true; video.loop = true; video.playsInline = true;
-        video.src = `/api/scheduling-sessions/${encodeURIComponent(id)}/download?path=${encodeURIComponent(filePath)}&inline=1`;
-        body.append(video);
-      } else if (ext === 'pdf') {
-        // PDF：交给浏览器原生阅读器（同源内联流），不额外引入查看器依赖。
-        $('artifact-title').textContent = filePath.split('/').pop();
-        const frame = el('iframe', 'artifact-frame');
-        frame.src = `/api/scheduling-sessions/${encodeURIComponent(id)}/download?path=${encodeURIComponent(filePath)}&inline=1`;
-        body.append(frame);
-      } else {
-        const file = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/file?path=${encodeURIComponent(filePath)}`);
-        $('artifact-title').textContent = file.name;
-        body.append(renderMarkdown(file.content));
-      }
-      dialog.showModal();
+      await openArtifactPreview({ mode: 'session', id, filePath: button.dataset.path || '', fetchJson: api });
       return;
     }
     if (action === 'artifact-download') {
-      const filePath = button.dataset.path || '';
-      const task = button.dataset.task || '';
-      const url = task
-        ? `/api/archive/download?taskId=${encodeURIComponent(task)}&path=${encodeURIComponent(filePath)}`
-        : `/api/scheduling-sessions/${encodeURIComponent(id)}/download?path=${encodeURIComponent(filePath)}`;
-      const check = await fetch(url, { method: 'HEAD' });
-      if (!check.ok) throw new Error('产物不存在、无法读取或超过下载上限');
-      const link = el('a');
-      link.href = url;
-      link.download = '';
-      document.body.append(link);
-      link.click();
-      link.remove();
+      await downloadArtifactFile({ id, taskId: button.dataset.task || '', filePath: button.dataset.path || '' });
       return;
     }
-    if (action === 'artifact-close') { $('artifact-dialog').close(); return; }
+    if (action === 'artifact-close') { closeArtifactPreview(); return; }
     if (action === 'queue-clear') {
       if (!confirm('清空队列中的全部消息？')) return;
       await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/queue/clear`, { method: 'POST', body: JSON.stringify({}) });
@@ -1804,12 +1544,23 @@ function autoGrow(node) {
   node.style.height = 'auto';
   node.style.height = `${Math.min(node.scrollHeight, cap)}px`;
 }
+// 手机端软键盘保护：用户点按或按键会话输入框后的 2.5s 内不重建卡片，避免刚点开或删空时软键盘被收起；
+// 停止操作后自动解除钉住，不影响 busy 状态与打断按钮刷新。
+for (const evt of ['pointerdown', 'compositionstart']) {
+  document.addEventListener(evt, event => {
+    if (event.target?.matches?.('form[data-action="session-message"] textarea, form[data-action="decision-other"] textarea')) {
+      composerGraceUntil = Date.now() + 2500;
+    }
+  }, true);
+}
 document.addEventListener('input', event => {
   if (event.target?.dataset?.autogrow !== undefined) autoGrow(event.target);
   // 排队消息编辑草稿进 state：失焦后卡片照常重建，编辑框按草稿恢复，不丢已改内容
   if (event.target?.classList?.contains('queue-editor') && state.queueEditing) state.queueEditing.draft = event.target.value;
   const messageForm = event.target.closest?.('form[data-action="session-message"]');
-  if (messageForm) state.sessionDrafts[messageForm.dataset.id] = event.target.value; // 切换会话后草稿仍保留
+  if (messageForm) {
+    state.sessionDrafts[messageForm.dataset.id] = event.target.value; // 切换会话后草稿仍保留
+  }
 });
 document.addEventListener('submit', async event => {
   const decisionForm = event.target.closest('form[data-action="decision-other"]');
@@ -1842,6 +1593,7 @@ document.addEventListener('submit', async event => {
 // 等待回包期间输入框原文仍在，用户以为没发出而再点一次（2026-12-02 两起网页重复发送事故）。
 // 失败回滚为「发送失败」气泡并保留原文与附件，点「重试」复用同一条（同一 localId，不重复入账）。
 const sendOutbox = new Map(); // localId → { sessionId, text, attachments, interrupt }
+let composerGraceUntil = 0; // 用户最近点按/按键会话输入框的时间宽限：空草稿也短暂钉住，防手机端 2s 轮询收起软键盘
 let sendSeq = 0;
 function sendSessionMessage(sessionId, text, { interrupt = false } = {}) {
   // 打断带内容 = 停止当前轮并立即发送：服务端按 interrupt 只取文本（附件留在输入区，不随打断丢失）
@@ -1850,11 +1602,11 @@ function sendSessionMessage(sessionId, text, { interrupt = false } = {}) {
   sendOutbox.set(localId, { sessionId, text, attachments, interrupt });
   (state.pendingMessages[sessionId] ||= []).push({ localId, text, sendState: 'sending' });
   const input = liveFormInput('session-message', sessionId, 'message');
-  if (input) input.value = ''; // 先清空再渲染：输入框有内容会钉住卡片，乐观气泡就进不来（2026-11-15 钉住语义）
+  if (input) { composerGraceUntil = 0; input.value = ''; } // 先清空再渲染：清除宽限标记，避免发送后卡片冻结（2026-11-15 钉住语义）
   delete state.sessionDrafts[sessionId];
   if (!interrupt) state.attachments[sessionId] = [];
   state.skipPinOnce = sessionId;
-  render(); // 立即呈现「发送中」气泡，不等回包也不等轮询
+  if (state.snapshot) render(); else renderSessionsChrome(state.sessions || []); // 立即呈现「发送中」气泡；快照未就绪时只刷会话区不等轮询
   const liveInput = liveFormInput('session-message', sessionId, 'message');
   if (liveInput) { autoGrow(liveInput); liveInput.focus({ preventScroll: true }); }
   void deliverSessionMessage(localId);
@@ -1870,6 +1622,15 @@ async function deliverSessionMessage(localId) {
     sendOutbox.delete(localId);
     state.pendingMessages[sessionId] = (state.pendingMessages[sessionId] || []).filter(pending => pending.localId !== localId);
     if (!state.pendingMessages[sessionId].length) delete state.pendingMessages[sessionId];
+    if (result?.id && result.id !== sessionId) {
+      dismissedQuotaKeys.clear();
+      state.selectedSession = result.id;
+      state.sessionTab = result.kind || state.sessionTab || 'normal';
+      state.skipPinOnce = result.id;
+      showNotice(`已切换到 ${result.platformLabel || result.platform || '新平台'} 继续，原会话已自动归档。`);
+      await refresh();
+      return;
+    }
     state.skipPinOnce = sessionId;
     const queued = result.queuedCount || 0;
     await refresh();
@@ -2077,7 +1838,7 @@ async function createFromDialog() {
   showToast(`${KIND_NAMES[session.kind] || '会话'}已创建并进入${KIND_NAMES[session.kind] || '会话'}列表。`);
   state.projectFilter = session.project || '';
   state.sessionTab = session.kind || 'scheduling'; state.selectedSession = session.id; clearArchivedView(); state.sessionQuery = '';
-  setHarmonyOuterPane('detail');
+  harmonySession.setOuterPane('detail');
   $('session-search').value = '';
   closeNewSession();
   await refresh();
@@ -2195,7 +1956,7 @@ sourceAuditSubmit.addEventListener('click', async () => {
   try {
     await api('/api/source-audits', { method: 'POST', body: JSON.stringify({ project, directions, note }) });
     sourceAuditDialog.close();
-    showToast('已启动后台源码优化体检，进度将直接显示在「项目任务进度」。');
+    showToast(sourceAuditStartedToast());
     await refresh();
   } catch (error) {
     sourceAuditError.textContent = error.message || '启动后台体检失败';
@@ -2214,13 +1975,20 @@ const projectCreateDialog = $('project-create-dialog');
 const projectCreateName = $('project-create-name');
 const projectCreateSubmit = $('project-create-submit');
 const projectCreateRetry = $('project-create-retry');
+const projectCreateRepoName = $('project-create-repo-name');
+const projectCreateVisibility = [...document.querySelectorAll('input[name="project-create-visibility"]')];
+const validRemoteName = value => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value) && value.length <= 100 && !/\.git$/i.test(value);
+let projectCreateRemoteEdited = false;
 let projectCreateBusy = false;
 let projectCreateRetryMode = null;
 function createPathPreview() { // pathPreview：名称变化时实时刷新「将创建」的本地路径与远端地址
   const name = projectCreateName.value.trim();
+  const remoteName = projectCreateRepoName.value.trim();
+  const visibility = projectCreateVisibility.find(input => input.checked)?.value || 'private';
   projectCreateName.classList.toggle('invalid', name.length > 0 && !projectNameValid(name));
-  projectCreateSubmit.disabled = projectCreateBusy || !projectNameValid(name);
-  $('project-create-preview').replaceChildren(renderProjectCreatePreview(name, state.projectsRoot));
+  projectCreateRepoName.classList.toggle('invalid', remoteName.length > 0 && !validRemoteName(remoteName));
+  projectCreateSubmit.disabled = projectCreateBusy || !projectNameValid(name) || !validRemoteName(remoteName);
+  $('project-create-preview').replaceChildren(renderProjectCreatePreview(name, state.projectsRoot, remoteName, visibility));
 }
 const agentsCheck = $('project-create-agents');
 const deployCheck = $('project-create-deploy');
@@ -2237,16 +2005,18 @@ function resetProjectCreateFeedback() {
   $('project-create-ok').hidden = true; $('project-create-error').hidden = true; projectCreateRetry.hidden = true;
 }
 function setProjectCreateBusy(busy) {
-  projectCreateBusy = busy; $('project-create-busy').hidden = !busy; projectCreateRetry.disabled = busy; projectCreateName.disabled = busy; agentsCheck.disabled = busy; deployCheck.disabled = busy; createPathPreview();
+  projectCreateBusy = busy; $('project-create-busy').hidden = !busy; projectCreateRetry.disabled = busy; projectCreateName.disabled = busy; projectCreateRepoName.disabled = busy || projectCreateRetryMode === 'remote'; projectCreateVisibility.forEach(input => { input.disabled = busy || projectCreateRetryMode === 'remote'; }); agentsCheck.disabled = busy; deployCheck.disabled = busy; createPathPreview();
 }
 function openProjectCreate() {
   projectCreateRetryMode = null; projectCreateRetry.textContent = '重试关联远端';
-  projectCreateName.value = ''; agentsCheck.checked = false; deployCheck.checked = false; paintAgentsOptions(); resetProjectCreateFeedback(); setProjectCreateBusy(false);
+  projectCreateName.value = ''; projectCreateRepoName.value = ''; projectCreateRemoteEdited = false; projectCreateVisibility.forEach(input => { input.checked = input.value === 'private'; }); agentsCheck.checked = false; deployCheck.checked = false; paintAgentsOptions(); resetProjectCreateFeedback(); setProjectCreateBusy(false);
   projectCreateDialog.showModal(); projectCreateName.focus();
 }
 async function submitProjectCreate(retryMode) {
   const name = projectCreateName.value.trim();
-  if (projectCreateBusy || !projectNameValid(name)) return;
+  const remoteName = projectCreateRepoName.value.trim();
+  const visibility = projectCreateVisibility.find(input => input.checked)?.value || 'private';
+  if (projectCreateBusy || !projectNameValid(name) || !validRemoteName(remoteName)) return;
   const isWiringRetry = retryMode === 'wiring';
   const isRemoteRetry = retryMode === 'remote' || retryMode === true;
   $('project-create-busy').textContent = isWiringRetry
@@ -2257,8 +2027,8 @@ async function submitProjectCreate(retryMode) {
     const payload = isWiringRetry
       ? { name, retryWiring: true }
       : (isRemoteRetry
-        ? { name, retryRemote: true }
-        : { name, agentsMd: agentsCheck.checked, directDeploy: agentsCheck.checked && deployCheck.checked });
+        ? { name, remoteName, visibility, retryRemote: true }
+        : { name, remoteName, visibility, agentsMd: agentsCheck.checked, directDeploy: agentsCheck.checked && deployCheck.checked });
     const result = await api('/api/projects', { method: 'POST', body: JSON.stringify(payload) });
     projectCreateRetryMode = null;
     const created = result.project;
@@ -2268,7 +2038,7 @@ async function submitProjectCreate(retryMode) {
     const ok = $('project-create-ok');
     ok.textContent = isWiringRetry
       ? `✓ 规则接线已补齐：${created.name} 已保留在项目列表中并自动选中，可直接新建调度会话。`
-      : `✓ 创建成功：本地仓库 + GitHub 私有远端已就绪，${created.name} 已加入项目列表并自动选中，可直接新建调度会话。`;
+      : `✓ 创建成功：本地仓库 + GitHub ${visibility === 'public' ? '公开' : '私有'}远端已就绪，${created.name} 已加入项目列表并自动选中，可直接新建调度会话。`;
     if (result.remote?.url) { ok.append(document.createTextNode(' 远端：')); const link = el('a', '', result.remote.url); link.href = result.remote.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; ok.append(link); }
     ok.hidden = false;
     render(); refresh();
@@ -2596,8 +2366,10 @@ projectManageBody?.addEventListener('click', event => {
     void submitConfirmRemoveProject();
   }
 });
-projectCreateName.addEventListener('input', () => { projectCreateRetryMode = null; resetProjectCreateFeedback(); createPathPreview(); });
-projectCreateName.addEventListener('keydown', event => { if (event.key === 'Enter' && !projectCreateSubmit.disabled) { event.preventDefault(); submitProjectCreate(false); } });
+projectCreateName.addEventListener('input', () => { projectCreateRetryMode = null; if (!projectCreateRemoteEdited) projectCreateRepoName.value = validRemoteName(projectCreateName.value.trim()) ? projectCreateName.value.trim() : ''; resetProjectCreateFeedback(); setProjectCreateBusy(false); });
+projectCreateRepoName.addEventListener('input', () => { projectCreateRemoteEdited = true; createPathPreview(); });
+projectCreateVisibility.forEach(input => input.addEventListener('change', createPathPreview));
+projectCreateDialog.addEventListener('keydown', event => { if (event.key === 'Enter' && !event.isComposing && event.target?.tagName !== 'BUTTON' && event.target?.tagName !== 'A') event.preventDefault(); });
 projectCreateSubmit.addEventListener('click', () => submitProjectCreate(false));
 projectCreateRetry.addEventListener('click', () => submitProjectCreate(projectCreateRetryMode || 'remote'));
 $('project-filter').addEventListener('change', event => { state.projectFilter = event.target.value; render(); });

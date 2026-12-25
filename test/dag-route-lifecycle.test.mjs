@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { createConsoleServer } from '../src/server.mjs';
 import { listen, close } from './helpers.mjs';
 import { buildRules, ensureProjectDagRoutes } from '../src/platform-models.mjs';
-import { recordDetour, revertDetour } from '../src/detour.mjs';
+import { recordDetour, revertDetour, readDetours, setDetourPersisterForTest } from '../src/detour.mjs';
 import { loadPolicy, resolveFallback } from '../src/detour-policy.mjs';
 import { assertDagConsumers } from '../src/dag-wiring.mjs';
 import { prChainEventType, resolvePrRoute } from '../src/pr-review-chain.mjs';
@@ -62,9 +62,45 @@ test('new project onboarding validates, persists controlled routes and reenters 
   const bytes = readFileSync(config.rulesFile, 'utf8');
   await assert.rejects(ensureProjectDagRoutes(config, '/projects/another', { check: async () => { throw new Error('upstream rejected'); } }), /upstream rejected/);
   assert.equal(readFileSync(config.rulesFile, 'utf8'), bytes);
-  writeFileSync(path.join(root, 'detours.json'), JSON.stringify({ detours: [{ status: 'detoured', rules: [{ name: 'DAG·new·dev' }] }] }));
-  await assert.rejects(ensureProjectDagRoutes(config, '/projects/another', { check }), /频限绕行/);
-  assert.equal(readFileSync(config.rulesFile, 'utf8'), bytes);
+});
+test('onboarding preserves active DAG detours and restores new routes after recovery', async t => {
+  const root = mkdtempSync(path.resolve('.route-detour-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const config = { root, rulesFile: path.join(root, 'rules.json') };
+  const saved = settings(true);
+  writeFileSync(config.rulesFile, JSON.stringify(buildRules(raw(), saved, { dagProjects: ['/projects/old'] })));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify(saved));
+  const before = JSON.parse(readFileSync(config.rulesFile));
+  const old = before.rules.find(r => r.when.types.includes('dag.old.dev.standard'));
+  const fallback = old.to.replace('codex', 'claude');
+  recordDetour(config, { id: 'quota', blockedAgent: old.to, fallbackAgent: fallback, evidence: '429', ruleNames: [old.name] });
+  const check = async () => {};
+  const beforeRules = readFileSync(config.rulesFile, 'utf8');
+  const beforeDetours = readFileSync(path.join(root, 'detours.json'), 'utf8');
+  await assert.rejects(ensureProjectDagRoutes(config, '/projects/new', { check: async () => { throw new Error('invalid draft'); } }), /invalid draft/);
+  assert.equal(readFileSync(config.rulesFile, 'utf8'), beforeRules);
+  assert.equal(readFileSync(path.join(root, 'detours.json'), 'utf8'), beforeDetours);
+  setDetourPersisterForTest(() => { throw new Error('disk full'); });
+  try {
+    await assert.rejects(ensureProjectDagRoutes(config, '/projects/new', { check }), /disk full/);
+  } finally { setDetourPersisterForTest(null); }
+  assert.equal(readFileSync(config.rulesFile, 'utf8'), beforeRules);
+  assert.equal(readFileSync(path.join(root, 'detours.json'), 'utf8'), beforeDetours);
+  await ensureProjectDagRoutes(config, '/projects/new', { check });
+  const installed = JSON.parse(readFileSync(config.rulesFile));
+  const newRule = installed.rules.find(r => r.when.types.includes('dag.new.dev.standard'));
+  assert.equal(installed.rules.find(r => r.name === old.name).to, fallback);
+  assert.equal(newRule.to, fallback);
+  assert.ok(readDetours(config)[0].rules.some(r => r.name === newRule.name && r.originalTo === old.to));
+  assert.equal((await ensureProjectDagRoutes(config, '/projects/new', { check })).changed, false);
+  const wiredRules = readFileSync(config.rulesFile, 'utf8');
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify(settings(false)));
+  await assert.rejects(ensureProjectDagRoutes(config, '/projects/another', { check }), /无法保留规则/);
+  assert.equal(readFileSync(config.rulesFile, 'utf8'), wiredRules);
+  revertDetour(config, 'quota');
+  const restored = JSON.parse(readFileSync(config.rulesFile));
+  assert.equal(restored.rules.find(r => r.name === old.name).to, old.to);
+  assert.equal(restored.rules.find(r => r.name === newRule.name).to, old.to);
 });
 test('explicit read-only reviewers remain read-only while development stays controlled', () => {
   const input = raw(); input.agents.claude.access = 'read';

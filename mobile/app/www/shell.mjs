@@ -154,7 +154,9 @@ export function parseBindTarget(text) {
       const u = new URL(value);
       const keys = [...u.searchParams.keys()];
       const allowed = new Set(['route', 'peer', 'fp', 'token']);
-      if (!u.username && !u.password && !u.hash && keys.length === 4 && keys.every(k => allowed.has(k))) {
+      // Chromium 128 parses non-special autoloop://bind?... with empty hostname and '//bind' pathname; raw autoloop://bind${u.search} rejects ports/paths/fragments/whitespace.
+      const authorityOk = (u.hostname === 'bind' && !u.pathname) || (!u.hostname && u.pathname === '//bind');
+      if (u.protocol === 'autoloop:' && authorityOk && !u.port && !u.username && !u.password && !u.hash && value === `autoloop://bind${u.search}` && keys.length === 4 && new Set(keys).size === 4 && keys.every(k => allowed.has(k))) {
         const tok = u.searchParams.get('token') || '';
         const peerId = (u.searchParams.get('peer') || '').trim();
         const fp = (u.searchParams.get('fp') || '').trim();
@@ -189,6 +191,14 @@ export function parseBindTarget(text) {
 // 保持扫码、相册及其他消费者的 token-only 接口。
 export function parseBindPayload(text) { return parseBindTarget(text).token; }
 
+export function parseAndroidBindTarget(text) {
+  const target = parseBindTarget(text);
+  if (target.kind !== 'official-vpn') throw new MobileShellError('BIND_REQUIRES_REISSUE', '旧版绑定码已停用，请在控制台重新生成绑定码');
+  return target;
+}
+
+export function androidBindingNeedsMigration(entry) { return Boolean(entry && !entry.peerId); }
+
 // 设备凭证存储：优先用 App 注入的原生安全存储（Android Keystore / Capacitor Preferences）。
 // 没有原生桥时只放内存，绝不写入 localStorage / sessionStorage / DOM / 日志。
 export function createTokenStore({ secureStorage = null } = {}) {
@@ -203,9 +213,14 @@ export function createTokenStore({ secureStorage = null } = {}) {
 }
 
 // 系统生物识别门禁：只认 App 注入的原生桥或测试注入的验证器。
-// 没有任何可用生物识别时明确失败，绝不静默放行——「生物识别失败不进入主界面」。
+// 自动放行只信原生桥明确确认设备没有任何系统锁。
 export function createBiometricGate({ verifier = null, bridge = null } = {}) {
   return {
+    async canAutoUnlock() {
+      const source = bridge || (typeof globalThis !== 'undefined' ? globalThis.AutoloopBiometric : null);
+      if (!source || typeof source.isUnprotected !== 'function') return false;
+      try { return (await source.isUnprotected()) === true; } catch { return false; }
+    },
     async verify() {
       if (verifier) return Boolean(await verifier());
       const source = bridge || (typeof globalThis !== 'undefined' ? globalThis.AutoloopBiometric : null);
@@ -221,6 +236,9 @@ export function createBiometricGate({ verifier = null, bridge = null } = {}) {
 // 壳状态机：生物识别门禁与连接状态互相独立。主界面只在 phase === 'unlocked' 时可显示；
 // 只有 401（设备授权失效）才清除凭证、回锁定并要求重新绑定。
 // 403 可能是转发层误传 x-forwarded-proto 的传输问题，不是授权失效，不能逼已授权设备重绑。
+// PRD R1：连续约 15 秒没有任何成功响应才提示离线，三端同一口径
+export const OFFLINE_GRACE_MS = 15000;
+
 export class ShellState {
   constructor({ backoffMs = [1000, 2000, 4000, 8000, 15000] } = {}) {
     this.backoffMs = backoffMs;
@@ -234,6 +252,14 @@ export class ShellState {
     this.retryAttempt = 0;
     // 持续连不上（退避档位走完仍失败）才置位，由壳切到带「立即重试」的重连页；任何一次成功即清除。
     this.unreachable = false;
+    // 离线宽限计时起点与系统断网标记：只有成功才清零 failingSince。
+    this.failingSince = null;
+    this.networkDown = false;
+  }
+  noteFailure(now = Date.now()) { if (this.failingSince === null) this.failingSince = now; }
+  offlineAlert(now = Date.now(), graceMs = OFFLINE_GRACE_MS) {
+    if (this.failingSince === null || now - this.failingSince < graceMs) return null;
+    return this.networkDown ? 'network' : 'console';
   }
   canShowMain() { return this.phase === 'unlocked'; }
   setToken(token) { this.token = token ?? null; this.needsBind = !this.token; }
@@ -247,6 +273,7 @@ export class ShellState {
   connectStart() { this.connection = 'connecting'; this.error = null; }
   connectSuccess(device = null) {
     this.connection = 'online'; this.error = null; this.retryAttempt = 0; this.unreachable = false;
+    this.failingSince = null; this.networkDown = false;
     if (device) this.device = device;
   }
   connectFailure(message = '连接失败，请重试', status = null) {
@@ -257,9 +284,10 @@ export class ShellState {
     this.clearToken();
     this.phase = 'locked'; this.connection = 'offline';
     this.error = message; this.lockError = message; this.retryAttempt = 0; this.unreachable = false;
+    this.failingSince = null; this.networkDown = false;
   }
-  networkLost() { this.connection = 'offline'; this.error = '网络已断开，等待网络恢复后自动重连'; }
-  networkRestored() { this.error = null; this.retryAttempt = 0; return 0; }
+  networkLost() { this.connection = 'offline'; this.error = '网络已断开，等待网络恢复后自动重连'; this.networkDown = true; }
+  networkRestored() { this.error = null; this.retryAttempt = 0; this.networkDown = false; return 0; }
   retry() {
     this.connection = 'connecting'; this.error = null;
     const delay = this.nextRetryDelay(); // 先按当前档位取退避，再推进计数，首次重连才用得到第一档。
@@ -557,6 +585,7 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
     if (!response.ok) {
       const error = new MobileShellError(`HTTP_${response.status}`, payload?.error || `请求失败（${response.status}）`);
       error.status = response.status;
+      error.relayCode = payload?.code;
       throw error;
     }
     return payload;
@@ -603,13 +632,18 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
         return result;
       } catch (error) {
         if (signal?.aborted) throw signal.reason;
-        state.connectFailure(error.message, error.status ?? null);
-        if (error.status === 401) await tokenStore.clear();
+        const relayAuthFailure = error.status === 401 && ['INVALID_TICKET', 'INSTALL_ID_MISMATCH', 'TOKEN_TICKET_MISMATCH'].includes(error.relayCode);
+        state.connectFailure(error.message, relayAuthFailure ? null : (error.status ?? null));
+        if (error.status === 401 && !relayAuthFailure) await tokenStore.clear();
         throw error;
       }
     },
-    async api(key) {
-      const url = mobileApiUrl(origin, key); // 非法 key 在发请求前就抛错
+    async api(key, options = undefined) {
+      let url = mobileApiUrl(origin, key); // 非法 key 在发请求前就抛错
+      const timeZone = options?.timeZone;
+      if (timeZone && (key === 'state' || key === 'project-usage')) {
+        url += `?timeZone=${encodeURIComponent(timeZone)}`;
+      }
       const token = await tokenStore.get();
       if (!token) throw new MobileShellError('DEVICE_NOT_BOUND', '尚未绑定设备，请先扫码绑定');
       return request(url, { token });
@@ -737,9 +771,10 @@ export function createKeyedSecureStorage(plugin) {
 }
 
 const sameConsoleEntry = (a, b) => {
-  if (a?.consoleId && b?.consoleId) return a.consoleId === b.consoleId;
+  if (a?.consoleId || b?.consoleId) return Boolean(a?.consoleId && a.consoleId === b?.consoleId);
   return a?.origin === b?.origin;
 };
+const consoleEntryKey = entry => entry?.consoleId || entry?.origin || null;
 
 /** 控制台清单：add（绑定成功才写入）/ select / remove，带 peerId 按稳定 consoleId 共享凭证，无 peerId 自有域名按 host 分 key 存凭证。 */
 export function createConsoleRegistry({ storage }) {
@@ -748,9 +783,15 @@ export function createConsoleRegistry({ storage }) {
   let current = null;
   let loaded = false;
 
-  const findConsole = originOrId => consoles.find(entry => entry.origin === originOrId || (entry.consoleId && entry.consoleId === originOrId)) || null;
+  const findConsole = originOrId => {
+    const exact = consoles.find(entry => entry.consoleId && entry.consoleId === originOrId);
+    if (exact) return exact;
+    const matches = consoles.filter(entry => entry.origin === originOrId);
+    return matches.length === 1 ? matches[0] : null;
+  };
   const tokenKeyForEntry = (entry, fallbackOrigin) => {
     if (entry?.peerId) return `${entry.consoleId || consoleIdForPeer(entry.peerId)}:device-token`;
+    if (typeof fallbackOrigin === 'string' && /^con_[0-9a-f]{16}$/.test(fallbackOrigin)) return `${fallbackOrigin}:device-token`;
     return consoleTokenKey(entry?.origin || fallbackOrigin);
   };
 
@@ -796,25 +837,39 @@ export function createConsoleRegistry({ storage }) {
       }
       const stored = await storage.get(CURRENT_CONSOLE_KEY);
       const matched = stored ? findConsole(stored) : null;
-      current = matched ? matched.origin : (consoles[0]?.origin ?? null);
+      current = matched ? consoleEntryKey(matched) : consoleEntryKey(consoles[0]);
+      if (current && stored !== current) await storage.set(CURRENT_CONSOLE_KEY, current);
       loaded = true;
       return registry.list();
     },
     get loaded() { return loaded; },
-    list() { return consoles.map(entry => ({ ...entry, current: entry.origin === current })); },
+    list() { return consoles.map(entry => ({ ...entry, current: consoleEntryKey(entry) === current })); },
     current() { return current; },
-    currentEntry() { return consoles.find(entry => entry.origin === current) || null; },
+    currentEntry() { return findConsole(current); },
     has(origin) { return Boolean(findConsole(origin)); },
     /** 某台控制台专属的凭证存储（带 peerId 为 `con_<16hex>:device-token`，无 peerId 为 `<host>:device-token`）。 */
     tokenStoreFor(origin, peerIdOverride = null) {
+      if (peerIdOverride === false) {
+        const directKey = consoleTokenKey(origin);
+        return createTokenStore({ secureStorage: {
+          get: () => storage.get(directKey),
+          set: token => storage.set(directKey, token),
+          remove: () => storage.remove(directKey),
+        } });
+      }
       const matched = findConsole(origin);
+      const ambiguous = !peerIdOverride && !matched && consoles.filter(entry => entry.origin === origin).length > 1;
       const key = peerIdOverride
         ? `${consoleIdForPeer(peerIdOverride)}:device-token`
-        : tokenKeyForEntry(matched, origin);
-      return createTokenStore({ secureStorage: {
+        : (ambiguous ? null : tokenKeyForEntry(matched, origin));
+      return createTokenStore({ secureStorage: key ? {
         get: () => storage.get(key),
         set: token => storage.set(key, token),
         remove: () => storage.remove(key),
+      } : {
+        get: async () => null,
+        set: async () => {},
+        remove: async () => {},
       } });
     },
     /**
@@ -825,8 +880,8 @@ export function createConsoleRegistry({ storage }) {
       const cleanPeerId = typeof peerId === 'string' && peerId.trim() ? peerId.trim() : null;
       const consoleId = cleanPeerId ? consoleIdForPeer(cleanPeerId) : null;
       const origin = normalizeBaseUrl(base, { allowPrivateLanHttp: Boolean(cleanPeerId) }); // INVALID_BASE / INSECURE_BASE 就地报错
-      const tokenStore = registry.tokenStoreFor(origin, cleanPeerId);
-      const existingBefore = consoles.find(entry => (consoleId && entry.consoleId === consoleId) || entry.origin === origin);
+      const tokenStore = registry.tokenStoreFor(origin, cleanPeerId || false);
+      const existingBefore = consoles.find(entry => consoleId ? entry.consoleId === consoleId : !entry.consoleId && entry.origin === origin);
       // 重绑已有控制台：先记下原凭证，清单写失败时恢复它，而不是把已在用的控制台变成无凭证。
       const previousToken = existingBefore ? await tokenStore.get() : null;
       let binding;
@@ -842,6 +897,7 @@ export function createConsoleRegistry({ storage }) {
       const resolvedConsoleId = resolvedPeerId ? consoleIdForPeer(resolvedPeerId) : null;
       if (resolvedPeerId && !cleanPeerId && typeof binding?.deviceToken === 'string' && binding.deviceToken) {
         await registry.tokenStoreFor(origin, resolvedPeerId).set(binding.deviceToken);
+        if (!existingBefore) await tokenStore.clear().catch(() => {});
       }
       // 显式 name 优先；否则取 settings.mjs 暂存的自定义名称；都没有则按地址回落。
       // 两种来源都消费暂存，避免上一次的名称残留到下一次添加。
@@ -849,7 +905,7 @@ export function createConsoleRegistry({ storage }) {
       const hostName = normalizeHostName(binding?.consoleName);
       const label = hostName || parseConsoleName(name !== undefined ? name : staged, origin).name;
       const snapshot = { consoles: consoles.map(entry => ({ ...entry })), current };
-      const existing = consoles.find(entry => (resolvedConsoleId && entry.consoleId === resolvedConsoleId) || entry.origin === origin);
+      const existing = consoles.find(entry => resolvedConsoleId ? entry.consoleId === resolvedConsoleId : !entry.consoleId && entry.origin === origin);
       const peerMeta = resolvedPeerId
         ? {
             peerId: resolvedPeerId,
@@ -863,12 +919,13 @@ export function createConsoleRegistry({ storage }) {
       const next = { origin, name: label, ...(hostName ? { nameFromHost: true } : {}), ...peerMeta };
       if (existing) consoles[consoles.indexOf(existing)] = next;
       else consoles.push(next);
-      current = origin;
+      current = consoleEntryKey(next);
       try { await persist(); }
       catch (error) {
         // 清单写不进去时整体回滚（清单、名称、当前指针），新控制台不留孤儿凭证、重绑的控制台恢复原凭证，fail-closed。
         consoles = snapshot.consoles;
         current = snapshot.current;
+        if (resolvedPeerId && !cleanPeerId) await registry.tokenStoreFor(origin, resolvedPeerId).clear().catch(() => {});
         if (previousToken) await tokenStore.set(previousToken).catch(() => {});
         else await tokenStore.clear().catch(() => {});
         throw error instanceof MobileShellError ? error : new MobileShellError('STORAGE_FAILED', '安全存储读写失败，请重新添加控制台');
@@ -895,9 +952,10 @@ export function createConsoleRegistry({ storage }) {
     async selectConsole(origin) {
       const target = findConsole(origin);
       if (!target) throw new MobileShellError('CONSOLE_UNKNOWN', '该控制台不在列表中');
-      await storage.set(CURRENT_CONSOLE_KEY, target.origin);
-      current = target.origin;
-      return target.origin;
+      const next = consoleEntryKey(target);
+      await storage.set(CURRENT_CONSOLE_KEY, next);
+      current = next;
+      return next;
     },
     /**
      * 改名（console-custom-name）：只改本机清单里的显示名，不动设备凭证与当前指针。
@@ -925,7 +983,7 @@ export function createConsoleRegistry({ storage }) {
       const tokenKey = tokenKeyForEntry(target, target.origin);
       const snapshot = { consoles, current };
       consoles = consoles.filter(entry => entry !== target);
-      if (current === target.origin) current = consoles[0]?.origin ?? null;
+      if (current === consoleEntryKey(target)) current = consoleEntryKey(consoles[0]);
       // 先改清单、再删凭证：清单写失败时整体回滚，列表与凭证保持一致（不会出现「在列表里却没有凭证」）。
       try { await persist(); }
       catch (error) {
@@ -948,8 +1006,31 @@ export function createConsoleRegistry({ storage }) {
  * - 多控制台 App 模式：未解锁时有已存控制台显示解锁卡（解锁一次管全部），否则引导添加；解锁后默认先到
  *   控制台列表，点选（或刚绑定/刚切换）且该控制台凭证在位才进主界面；凭证读写失败 fail-closed 回添加页。
  */
-export function bootScreen({ hub = false, phase = 'locked', bound = false, consoles = 0, entered = false, adding = false, storageFailed = false } = {}) {
+export function normalizeAndroidStartupLock(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    ready: true,
+    enabled: Boolean(src.enabled),
+    promptedVersion: String(src.promptedVersion || ''),
+    version: String(src.version || '') || 'app',
+    hasCredential: Boolean(src.hasCredential),
+  };
+}
+
+export function decideStartupLockEnable({ hasCredential = false, verified = false } = {}) {
+  if (!hasCredential) return { ok: false, message: '请先为设备设置锁屏密码' };
+  if (!verified) return { ok: false, message: '未完成验证，启动锁未开启' };
+  return { ok: true, message: '' };
+}
+
+export function bootScreen({ hub = false, phase = 'locked', bound = false, consoles = 0, entered = false, adding = false, storageFailed = false, startup = null } = {}) {
   if (storageFailed) return 'bind';
+  if (startup) {
+    if (!startup.ready) return 'startup-loading';
+    if (startup.enabled && phase !== 'unlocked') return 'unlock';
+    if (!startup.enabled && startup.promptNeeded && phase !== 'unlocked') return 'startup-guide';
+    if (!startup.enabled) phase = 'unlocked';
+  }
   if (!hub) {
     if (phase === 'unlocked') return 'main';
     return bound ? 'unlock' : 'bind';
@@ -973,6 +1054,10 @@ export function createReconnectController({
   unreachableAfter = 5,
   heartbeatMs = 30000,
   isVisible = () => true,
+  graceMs = OFFLINE_GRACE_MS,
+  now = () => Date.now(),
+  setGraceTimer = setTimer,
+  clearGraceTimer = clearTimer,
 } = {}) {
   if (!state || typeof probe !== 'function') throw new TypeError('createReconnectController 需要 state 与 probe');
   let retryTimer = null;
@@ -986,6 +1071,16 @@ export function createReconnectController({
   // 探测内部又 connectSuccess() 改回 online，直接比 connection 永远看不到 error/offline→online
   // （2026-12-02 返工：旧写法让退避重连/心跳恢复/回前台/立即重试成功后各页都不重取数据）。
   let settled = null;
+
+  // 宽限到期时重绘一次，让壳在满约 15 秒时才亮出离线提示；成功即撤销。
+  let graceTimer = null;
+  let graceArmed = false;
+  const clearGrace = () => { if (graceArmed) { clearGraceTimer(graceTimer); graceTimer = null; graceArmed = false; } };
+  const armGrace = () => {
+    if (graceArmed || stopped || state.failingSince === null) return;
+    graceArmed = true;
+    graceTimer = setGraceTimer(() => { graceTimer = null; graceArmed = false; onChange(settled, settled); }, Math.max(0, graceMs - (now() - state.failingSince)));
+  };
 
   const clearRetry = () => { if (retryTimer !== null) { clearTimer(retryTimer); retryTimer = null; } nextDelayMs = null; };
   const clearHeartbeat = () => { if (heartbeatTimer !== null) { clearTimer(heartbeatTimer); heartbeatTimer = null; } };
@@ -1040,6 +1135,7 @@ export function createReconnectController({
           manualError = null;
           job.manualRetrying = false;
           settled = 'online';
+          clearGrace();
           onChange(settledBefore, settled);
           if (wasUnreachable) resumePage(); // 恢复后回到原来的页面，不停留在错误页
           scheduleHeartbeat();
@@ -1050,12 +1146,14 @@ export function createReconnectController({
           job.manualRetrying = false;
           if (forceProbe) manualError = { message: error?.message || '连接失败，请重试', at: new Date() };
           if (state.connection === 'connecting' || state.connection === 'online') state.connectFailure(error?.message || '连接失败，请重试', error?.status ?? null);
+          if (!state.needsBind) state.noteFailure(now());
           if (shouldAutoRetry(error, state) && !stopped) {
             if (state.retryAttempt >= unreachableAfter) state.unreachable = true;
             scheduleRetry(delay ?? state.nextRetryDelay());
           }
           settled = state.connection;
           onChange(settledBefore, settled);
+          armGrace();
           return false;
         } finally {
           if (manualTimer !== undefined) clearTimer(manualTimer);
@@ -1084,9 +1182,11 @@ export function createReconnectController({
       clearHeartbeat();
       const previous = settled;
       state.networkLost();
+      state.noteFailure(now());
       settled = 'offline';
       onChange(previous, settled);
       if (active()) scheduleRetry(state.nextRetryDelay());
+      armGrace();
     },
     onOnline() {
       if (!active()) return Promise.resolve(false);
@@ -1094,7 +1194,7 @@ export function createReconnectController({
       return controller.attempt();
     },
     start() { stopped = false; },
-    stop() { stopped = true; clearRetry(); clearHeartbeat(); inFlight?.abort(); inFlight = null; },
+    stop() { stopped = true; clearRetry(); clearHeartbeat(); clearGrace(); inFlight?.abort(); inFlight = null; },
     view() {
       return {
         connection: state.connection,
@@ -1104,6 +1204,7 @@ export function createReconnectController({
         retrying: retryTimer !== null || Boolean(inFlight),
         manualRetrying: Boolean(inFlight?.manualRetrying),
         manualError,
+        alert: state.offlineAlert(now(), graceMs),
       };
     },
   };

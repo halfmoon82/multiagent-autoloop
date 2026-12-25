@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // #1064 项目显式登记表三端浏览器回归（网页 1440×900 + Mac deviceMode + 手机 App 402×874）：
 // 覆盖顶栏「＋」保留与「管理项目」弹窗、Agent 临时仓库不混入下拉、添加已有项目勾选加入与无候选空态、
 // 在途 DAG/会话移出琥珀色确认且移出后不删磁盘文件/刷新不重现、手机 App 远程候选管理与 401 授权失效提示。
@@ -281,7 +282,7 @@ try {
 
   await page.goto(`${url}/mobile/`);
   const mobileBinding = deviceAuth.createBinding('admin');
-  await page.locator('#bind-payload').fill(mobileBinding.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, mobileBinding.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

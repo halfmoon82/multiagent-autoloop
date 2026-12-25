@@ -1,4 +1,4 @@
-/* artifacts 页面（DAG 节点 ui-artifacts）：手机全屏单栈，折叠/宽屏左列表右阅读只刷新右侧。 */
+/* artifacts 页面（DAG 节点 ui-artifacts / preview-fullscreen）：列表 + 打开即全屏预览，顶栏返回/文件名/下载/分享。 */
 
 .page[data-page="artifacts"] {
   display: flex;
@@ -53,34 +53,341 @@
   background: #eef5f1;
 }
 
-/* 阅读侧：手机全屏覆盖列表点按进入；只读，不做可跳转链接。 */
+/* 全屏预览容器：手机与折叠屏打开即全屏覆盖，顶栏 ‹ 返回 / 文件名 / 下载 / 分享。 */
 .artifacts-reader {
   display: flex;
   flex-direction: column;
-  gap: 0.6rem;
+  gap: 0;
   min-height: 12rem;
-  padding: 0.85rem;
-  border: 1px solid var(--line, #d9e2dc);
-  border-radius: 0.5rem;
-  background: #fff;
+  background: var(--bg, #f7f8f7);
 }
-.artifacts-reader-title { margin: 0; font-size: 1.1rem; }
-.artifacts-reader-meta { margin: 0; color: var(--muted, #6b7b74); font-size: 0.85rem; overflow-wrap: anywhere; }
-.artifacts-download { align-self: flex-start; }
+
+.artifacts-reader.artifacts-reader-fullscreen:not([hidden]) {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  width: 100vw;
+  height: 100dvh;
+  max-height: 100dvh;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  overflow: hidden;
+  background: var(--bg, #f7f8f7);
+}
+
+.artifacts-reader-topbar {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 52px;
+  padding: 0.45rem 0.75rem;
+  background: #fff;
+  border-bottom: 1px solid var(--line, #d9e2dc);
+  flex-shrink: 0;
+}
+
+.artifacts-topbar-back,
+.artifacts-topbar-share,
+.artifacts-download {
+  padding: 0.4rem 0.65rem;
+  border: 1px solid var(--line, #d9e2dc);
+  border-radius: 0.45rem;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+  font-size: 0.85rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.artifacts-download {
+  max-width: 9.5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.artifacts-download-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.artifacts-reader-title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 0.98rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.artifacts-reader-content {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.75rem;
+  overflow: auto;
+}
+
+.artifacts-reader-meta {
+  margin: 0;
+  color: var(--muted, #6b7b74);
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+  flex-shrink: 0;
+}
+
+.artifacts-action-notice {
+  margin: 0;
+  padding: 0.45rem 0.65rem;
+  border-radius: 0.45rem;
+  background: #eef5f1;
+  color: var(--accent, #0f3d2e);
+  font-size: 0.82rem;
+}
 
 .artifacts-back { display: flex; gap: 0.5rem; }
 
-/* 手机单栈：阅读出现时盖住列表，实现「列表 → 全屏阅读 → 逐级返回」。 */
+/* 预览体全屏展开 */
+.artifacts-preview {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+.artifacts-preview[hidden] { display: none; }
+
+.artifacts-preview-frame {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 72dvh;
+  border: 0;
+  border-radius: 0.4rem;
+  background: #fff;
+}
+
+/* 视频播放器 */
+.artifacts-reader[data-preview-kind="video"] .artifacts-reader-content {
+  background: #0b110f;
+  color: #f3f7f5;
+}
+.artifacts-reader[data-preview-kind="video"] .artifacts-reader-meta {
+  color: rgba(243, 247, 245, 0.7);
+}
+.artifacts-preview-video {
+  align-items: center;
+  justify-content: center;
+}
+.artifacts-preview-video-el {
+  width: 100%;
+  max-height: calc(100dvh - 150px);
+  background: #000;
+  object-fit: contain;
+}
+
+/* 倍速控制条 */
+.artifacts-media-controls {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+.artifacts-rate-btn {
+  padding: 0.25rem 0.65rem;
+  border: 1px solid var(--line, #d9e2dc);
+  border-radius: 999px;
+  background: #fff;
+  color: inherit;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.artifacts-reader[data-preview-kind="video"] .artifacts-rate-btn {
+  border-color: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.12);
+  color: #f3f7f5;
+}
+.artifacts-rate-btn.active {
+  background: var(--accent, #0f3d2e);
+  border-color: var(--accent, #0f3d2e);
+  color: #fff;
+}
+
+/* 音频卡片播放器 */
+.artifacts-preview-audio {
+  align-items: center;
+  justify-content: center;
+}
+.artifacts-audio-card {
+  width: min(520px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  padding: 1.25rem;
+  border: 1px solid var(--line, #d9e2dc);
+  border-radius: 0.85rem;
+  background: #fff;
+  box-shadow: 0 8px 24px rgba(15, 28, 23, 0.08);
+}
+.artifacts-audio-head {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+.artifacts-audio-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  height: 44px;
+  padding: 0 0.5rem;
+  border-radius: 0.65rem;
+  background: #e6f2ec;
+  color: var(--accent, #0f3d2e);
+  font-weight: 700;
+  font-size: 0.85rem;
+}
+.artifacts-audio-meta-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 0.15rem;
+}
+.artifacts-audio-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.artifacts-audio-size {
+  color: var(--muted, #6b7b74);
+  font-size: 0.8rem;
+}
+.artifacts-preview-audio-el {
+  width: 100%;
+}
+
+/* 图片缩放 */
+.artifacts-image-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: 0.5rem;
+  overflow: hidden;
+  background: #101714;
+}
+.artifacts-zoom-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  padding: 0.45rem;
+  background: rgba(16, 23, 20, 0.9);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+.artifacts-zoom-btn {
+  min-width: 36px;
+  padding: 0.25rem 0.6rem;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 0.4rem;
+  background: rgba(255, 255, 255, 0.1);
+  color: #f3f7f5;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.artifacts-image-canvas {
+  flex: 1;
+  min-height: 48vh;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.75rem;
+}
+.artifacts-preview-image {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  height: auto;
+  margin: auto;
+}
+
+/* 不可预览 / 可执行文件卡片 */
+.artifacts-other-card {
+  margin: auto;
+  width: min(440px, 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 0.65rem;
+  padding: 1.5rem 1.25rem;
+  border: 1px solid var(--line, #d9e2dc);
+  border-radius: 0.85rem;
+  background: #fff;
+}
+.artifacts-other-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 64px;
+  height: 64px;
+  padding: 0 0.75rem;
+  border-radius: 0.9rem;
+  background: #eef4f1;
+  color: var(--accent, #0f3d2e);
+  font-weight: 700;
+  font-size: 0.95rem;
+}
+.artifacts-other-name {
+  font-size: 1rem;
+  overflow-wrap: anywhere;
+}
+.artifacts-other-size {
+  color: var(--muted, #6b7b74);
+  font-size: 0.85rem;
+}
+.artifacts-unsupported-preview {
+  color: var(--muted, #6b7b74);
+  font-size: 0.85rem;
+}
+.artifacts-other-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-top: 0.4rem;
+}
+.artifacts-card-download,
+.artifacts-card-open,
+.artifacts-card-share {
+  padding: 0.45rem 0.9rem;
+  border: 1px solid var(--line, #d9e2dc);
+  border-radius: 0.5rem;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+.artifacts-card-download {
+  background: var(--accent, #0f3d2e);
+  border-color: var(--accent, #0f3d2e);
+  color: #fff;
+}
+
 @media (max-width: 899px) {
-  .page[data-page="artifacts"] .artifacts-list:not([hidden]) ~ .artifacts-reader:not([hidden]) {
-    margin-top: 0;
-  }
   .page[data-page="artifacts"] .artifacts-reader:not([hidden]) ~ .artifacts-back {
     order: 10;
   }
 }
 
-/* 折叠/宽屏：左列表右阅读并排；选文件只更新右侧，左侧列表与滚动位置不动。 */
 @media (min-width: 900px) {
   .page[data-page="artifacts"] {
     flex-direction: row;
@@ -91,17 +398,8 @@
   .artifacts-error,
   .artifacts-back { flex: 1 0 100%; }
   .artifacts-list {
-    flex: 0 0 42%;
-    max-height: 65vh;
-    overflow-y: auto;
-  }
-  .artifacts-reader {
-    flex: 1 1 55%;
-    min-height: 65vh;
+    flex: 1 1 100%;
+    max-height: 75vh;
     overflow-y: auto;
   }
 }
-
-/* A+ 预览：沙箱 iframe 占满阅读区宽度，禁脚本时内容仍是可读纯排版。 */
-.artifacts-preview { margin-top: 0.6rem; }
-.artifacts-preview-frame { width: 100%; height: 62vh; border: 1px solid var(--line); border-radius: 0.6rem; background: #fff; }

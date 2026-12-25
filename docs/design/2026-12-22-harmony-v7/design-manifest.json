@@ -1,0 +1,346 @@
+{
+  "schema": 1,
+  "designId": "harmony-v7-2026-12-22",
+  "artifacts": [
+    {
+      "path": "docs/2026-12-21-harmony-v7-before-after.pdf",
+      "sha256": "f89a71064cf754af6497d72c6232e334bd134896a40eed3570d2069f05e88983"
+    },
+    {
+      "path": "docs/2026-12-21-harmony-v7-prd.md",
+      "sha256": "4c84b00df0a90e7700ec5966139cb5f353ce6e6a170392a63c10edda388a2c6b"
+    },
+    {
+      "path": "docs/2026-12-21-harmony-v7-before-after.md",
+      "sha256": "99dcc42a044028ac70f2aad9a2126c68d7888a68dae5bde52ae3183137bd9cde"
+    },
+    {
+      "path": "docs/harmony-v7/01-inner-top-row.jpg",
+      "sha256": "19095fd2323be93270b194f6facf60e90ddb9b077c41e8f0424dad5f6681637e"
+    },
+    {
+      "path": "docs/harmony-v7/02-outer-top-row.jpg",
+      "sha256": "d37aef0efeb3a07ae69e599bd15cf9dbe9b38b1da3bdcfe2e754de5a38121362"
+    },
+    {
+      "path": "docs/harmony-v7/03-inner-overview.jpg",
+      "sha256": "f0d93eb1c817a8e442e807fb50ebf65916862dec5d7d3ad2e677068ccfa2d2af"
+    },
+    {
+      "path": "docs/harmony-v7/04-outer-overview.jpg",
+      "sha256": "a73ba2f362b1fa6ec9b357e843e9d7d215a8c3b6563295f7f3eb353d994e9d61"
+    },
+    {
+      "path": "docs/harmony-v7/05-inner-dag.jpg",
+      "sha256": "ea96846c4f41e9da92a4e3b11d19217af8f3509532f3b5b170983382fc746c4c"
+    },
+    {
+      "path": "docs/harmony-v7/06-outer-dag.jpg",
+      "sha256": "8f63c961b3db805b24e17c6cc127dbc1b9a09ebb222c41d491bc8e3b6ecf934e"
+    },
+    {
+      "path": "docs/harmony-v7/07-run-detail.jpg",
+      "sha256": "077209067691a5c3534d8f237babeaf370f3c24cd8344b4fb63b85686e4ea355"
+    },
+    {
+      "path": "docs/harmony-v7/08-inner-sidepane.jpg",
+      "sha256": "38dd3d44231a2b0c7de12941816335fe82733cd2fa4e9f872e7e31e60ddba6ec"
+    },
+    {
+      "path": "docs/harmony-v7/09-inner-artifacts-below.jpg",
+      "sha256": "6c26c93e6e9588a461e77204cf9e39a62fbe62c4b29177a8b9e97dcdd1423811"
+    },
+    {
+      "path": "docs/harmony-v7/10-outer-L1-sessions.jpg",
+      "sha256": "3ca8144b3dbb58f660af04319ac90a0dafa4f5bb6272f309598e9a12b38cadf2"
+    },
+    {
+      "path": "docs/harmony-v7/11-outer-L2.jpg",
+      "sha256": "62f583fb469c1e4cb37d58e2ff4f999eda4a6655c04e081090d31dbfdb93dc32"
+    },
+    {
+      "path": "docs/harmony-v7/12-outer-L3-L4.jpg",
+      "sha256": "1cd2ead9ebe64a3a35c8339e53dd8591f360cdf4f62a14ba4e70aa6d62afca3d"
+    },
+    {
+      "path": "docs/harmony-v7/13-offline.jpg",
+      "sha256": "f24f44cfe4736f6baef06709db927925979c907f51dd94c03673c1020597f21a"
+    },
+    {
+      "path": "docs/harmony-v7/14-biometric-share.jpg",
+      "sha256": "671523f0e025f348b1e5209c140916989444587696a9e13a3cbab6f4264fcbac"
+    },
+    {
+      "path": "docs/harmony-v7/15-all-types-preview.jpg",
+      "sha256": "900a1075647219ede9771ebcc163c9d75feef66f7d8e0623a63c3237e0bd7610"
+    },
+    {
+      "path": "docs/design/2026-12-22-harmony-v7/verifier.mjs",
+      "sha256": "0093a20821cfe4746ac7e7830d204d4912eee67973ee3cbf84940a81b4c1d280"
+    },
+    {
+      "path": "docs/design/2026-12-22-harmony-v7/fallback.mjs",
+      "sha256": "c8c4dfced4d956c0282fd48bf2b004c0e6497163786468bc838f0e211089cd83"
+    }
+  ],
+  "verifierPath": "docs/design/2026-12-22-harmony-v7/verifier.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-22-harmony-v7/fallback.mjs",
+  "surfaces": [
+    {
+      "id": "v7-harmony-top-row",
+      "route": "#core",
+      "viewports": [
+        "2584x1828",
+        "1264x1848"
+      ],
+      "states": [
+        "single-row-57px-two-layer-brand",
+        "console-dropdown-open",
+        "connection-color-and-route-text",
+        "outer-manual-swipe-overflow"
+      ],
+      "interactions": [
+        "console-switch-and-add-via-dropdown",
+        "manage-projects-create-project",
+        "manual-horizontal-swipe-no-autoscroll"
+      ],
+      "referencePaths": [
+        "docs/2026-12-21-harmony-v7-before-after.pdf",
+        "docs/harmony-v7/01-inner-top-row.jpg",
+        "docs/harmony-v7/02-outer-top-row.jpg"
+      ]
+    },
+    {
+      "id": "v7-harmony-overview",
+      "route": "#core",
+      "viewports": [
+        "2584x1828",
+        "1264x1848"
+      ],
+      "states": [
+        "no-project-progress-panel",
+        "cost-token-line-above-four-boxes"
+      ],
+      "interactions": [],
+      "referencePaths": [
+        "docs/2026-12-21-harmony-v7-before-after.pdf",
+        "docs/harmony-v7/03-inner-overview.jpg",
+        "docs/harmony-v7/04-outer-overview.jpg"
+      ]
+    },
+    {
+      "id": "v7-harmony-dag-page",
+      "route": "#dag",
+      "viewports": [
+        "2584x1828",
+        "1264x1848"
+      ],
+      "states": [
+        "ring-top-dots-n-of-N-no-capsules",
+        "toolbar-new-dag-and-source-audit",
+        "serial-chain-audit-history-archived-rings-moved-in",
+        "run-detail-with-back-to-dag"
+      ],
+      "interactions": [
+        "ring-swipe-switch-no-loop-bounce",
+        "open-run-detail-and-return-same-dag"
+      ],
+      "referencePaths": [
+        "docs/2026-12-21-harmony-v7-before-after.pdf",
+        "docs/harmony-v7/05-inner-dag.jpg",
+        "docs/harmony-v7/06-outer-dag.jpg",
+        "docs/harmony-v7/07-run-detail.jpg"
+      ]
+    },
+    {
+      "id": "v7-harmony-native-auth-share",
+      "route": "#dag",
+      "viewports": [
+        "2584x1828",
+        "1264x1848"
+      ],
+      "states": [
+        "biometric-prompt-approve-plan",
+        "biometric-prompt-cancel-dag",
+        "verify-failed-not-executed"
+      ],
+      "interactions": [
+        "approve-plan-biometric",
+        "cancel-dag-biometric-write-route",
+        "system-share-sheet",
+        "haptic-send-success-failure"
+      ],
+      "referencePaths": [
+        "docs/2026-12-21-harmony-v7-before-after.pdf",
+        "docs/harmony-v7/14-biometric-share.jpg"
+      ]
+    },
+    {
+      "id": "v7-harmony-inner-session",
+      "route": "#sessions",
+      "viewports": [
+        "2584x1828"
+      ],
+      "states": [
+        "sidepane-dag-ring-with-run-detail-link",
+        "artifacts-below-conversation-full-filename"
+      ],
+      "interactions": [
+        "sidepane-open-run-detail"
+      ],
+      "referencePaths": [
+        "docs/2026-12-21-harmony-v7-before-after.pdf",
+        "docs/harmony-v7/08-inner-sidepane.jpg",
+        "docs/harmony-v7/09-inner-artifacts-below.jpg"
+      ]
+    },
+    {
+      "id": "v7-harmony-outer-session-layers",
+      "route": "#sessions",
+      "viewports": [
+        "1264x1848"
+      ],
+      "states": [
+        "l1-session-list-android-layout",
+        "l2-session-detail-android-layout",
+        "l3-more-menu-android-layout",
+        "kept-plugins-collapse-fold-archive-check"
+      ],
+      "interactions": [
+        "session-card-swipe-archive",
+        "pull-to-refresh-sessions-and-artifacts",
+        "layer-back-navigation"
+      ],
+      "referencePaths": [
+        "docs/2026-12-21-harmony-v7-before-after.pdf",
+        "docs/harmony-v7/10-outer-L1-sessions.jpg",
+        "docs/harmony-v7/11-outer-L2.jpg",
+        "docs/harmony-v7/12-outer-L3-L4.jpg"
+      ]
+    },
+    {
+      "id": "v7-offline-hint-after-timeout",
+      "route": "#core",
+      "viewports": [
+        "2584x1828",
+        "1264x1848",
+        "1440x900"
+      ],
+      "states": [
+        "silent-before-15s-timeout",
+        "reconnecting-after-timeout",
+        "device-network-down",
+        "console-no-response"
+      ],
+      "interactions": [
+        "retry-now",
+        "switch-host"
+      ],
+      "referencePaths": [
+        "docs/2026-12-21-harmony-v7-before-after.pdf",
+        "docs/harmony-v7/13-offline.jpg"
+      ]
+    },
+    {
+      "id": "v7-close-archive-no-confirm",
+      "route": "#sessions",
+      "viewports": [
+        "1440x900",
+        "2584x1828",
+        "1264x1848"
+      ],
+      "states": [
+        "archived-toast-turn-stopped-or-continues"
+      ],
+      "interactions": [
+        "close-or-archive-session-without-dialog"
+      ],
+      "referencePaths": [
+        "docs/2026-12-21-harmony-v7-before-after.pdf",
+        "docs/harmony-v7/14-biometric-share.jpg"
+      ]
+    },
+    {
+      "id": "v7-artifacts-all-types",
+      "route": "#sessions",
+      "viewports": [
+        "1440x900",
+        "2584x1828",
+        "1264x1848"
+      ],
+      "states": [
+        "any-type-listed",
+        "over-download-limit-marked"
+      ],
+      "interactions": [
+        "download-any-type"
+      ],
+      "referencePaths": [
+        "docs/2026-12-21-harmony-v7-before-after.pdf",
+        "docs/harmony-v7/15-all-types-preview.jpg"
+      ]
+    },
+    {
+      "id": "v7-archived-session-artifacts",
+      "route": "#sessions",
+      "viewports": [
+        "1440x900"
+      ],
+      "states": [
+        "archived-session-artifacts-listed",
+        "original-file-missing-download-disabled"
+      ],
+      "interactions": [
+        "archived-artifact-preview-and-download"
+      ],
+      "referencePaths": [
+        "docs/2026-12-21-harmony-v7-before-after.pdf",
+        "docs/2026-12-21-harmony-v7-prd.md"
+      ]
+    },
+    {
+      "id": "v7-attachments-all-types",
+      "route": "#sessions",
+      "viewports": [
+        "1440x900",
+        "1264x1848"
+      ],
+      "states": [
+        "any-type-attached",
+        "over-limit-file-rejected-individually"
+      ],
+      "interactions": [
+        "attach-any-type-including-harmony-system-picker"
+      ],
+      "referencePaths": [
+        "docs/2026-12-21-harmony-v7-before-after.pdf",
+        "docs/harmony-v7/11-outer-L2.jpg"
+      ]
+    },
+    {
+      "id": "v7-preview-fullscreen",
+      "route": "#sessions",
+      "viewports": [
+        "1440x900",
+        "2584x1828",
+        "1264x1848"
+      ],
+      "states": [
+        "video-fullscreen-player",
+        "audio-card-player",
+        "image-zoom",
+        "html-sandbox-fullscreen",
+        "other-type-download-open-share"
+      ],
+      "interactions": [
+        "preview-back-download-share-topbar",
+        "video-seek-range"
+      ],
+      "referencePaths": [
+        "docs/2026-12-21-harmony-v7-before-after.pdf",
+        "docs/harmony-v7/12-outer-L3-L4.jpg",
+        "docs/harmony-v7/15-all-types-preview.jpg"
+      ]
+    }
+  ]
+}

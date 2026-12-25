@@ -29,44 +29,55 @@
     <section id="lock-screen" class="screen" aria-label="解锁与绑定">
       <div class="brand"><img class="brand-gem" src="./icon.svg" alt="" aria-hidden="true" width="40" height="40"><div><strong>NoMoTo</strong><small>手机控制台</small></div></div>
 
-      <div id="bind-card" class="card">
+      <div id="startup-loading-card" class="card" hidden>
+        <h2>正在载入本机设置…</h2>
+      </div>
+
+      <div id="startup-guide-card" class="card" hidden>
+        <h2>开启启动锁，保护控制台</h2>
+        <p class="hint">开启后，每次打开 App 都需使用系统指纹、人脸或锁屏密码验证才能进入控制台。</p>
+        <p class="hint">提示：未开启时，任何能打开本 App 的人都能直接进入您的控制台。</p>
+        <div class="startup-guide-actions">
+          <button id="startup-guide-enable" class="primary" type="button">开启启动锁（需验证一次）</button>
+          <button id="startup-guide-skip" type="button">暂不开启，直接进入主界面</button>
+        </div>
+        <p id="startup-guide-status" class="status error" role="status"></p>
+      </div>
+
+      <div id="bind-card" class="card" hidden>
         <h2>设备绑定</h2>
-        <p class="hint">在电脑控制台「设备授权管理」开启官方通道或生成绑定凭证：并列支持「同 Wi-Fi 自动发现输 6 位码」「粘贴完整备用绑定码连接」「相机扫码/选截图」三合一单次消费绑定（应用内专属加密通道，不占系统全局 VPN）。</p>
-        <div id="wifi-pair-box" class="card" data-wifi-6digit-client>
-          <strong>同 Wi-Fi 自动发现输 6 位码</strong>
-          <p id="wifi-discover-status" class="hint" role="status">同一局域网内输入电脑屏幕上的 6 位对位码，一次配齐内外网凭证</p>
-          <div class="row">
-            <button id="wifi-discover-btn" type="button">扫描同 Wi-Fi</button>
-            <button id="wifi-pair-submit" type="button">6 位码一键绑定</button>
-          </div>
+        <!-- 旧版绑定码与自有域名入口已停用：仅支持同一 Wi-Fi 6 位对位码与官方远程绑定码 -->
+        <div class="bind-tabs" role="tablist" aria-label="连接方式"><button id="bind-tab-wifi" type="button" role="tab" aria-selected="true">同一 Wi-Fi</button><button id="bind-tab-remote" type="button" role="tab" aria-selected="false">远程连接</button></div>
+        <div id="wifi-pair-box" data-wifi-6digit-client>
+          <label for="wifi-pair-code">6 位对位码</label>
           <input id="wifi-pair-code" type="text" inputmode="numeric" maxlength="7" placeholder="输入 6 位对位码" autocomplete="off">
+          <p id="wifi-discover-status" class="hint" role="status"></p>
+          <button id="wifi-discover-btn" type="button" hidden>扫描同 Wi-Fi</button>
+          <button id="wifi-pair-submit" class="primary" type="button">连接</button>
         </div>
-        <label for="base-url">控制台地址（旧版绑定码或自有域名备用）</label>
-        <input id="base-url" type="url" placeholder="https://console.example.com" autocomplete="off" autocapitalize="off" spellcheck="false">
-        <label for="bind-name">设备名称</label>
-        <input id="bind-name" type="text" value="Android 设备" maxlength="80" autocomplete="off">
-        <label for="bind-payload">备用完整绑定码 / 二维码内容</label>
-        <input id="bind-payload" type="text" placeholder="粘贴完整备用绑定码（autoloop://bind?... 或带网址绑定串）" autocomplete="off" autocapitalize="off" spellcheck="false">
-        <div class="row" data-backup-bind-paste>
-          <button id="paste-bind-submit" type="button">粘贴完整备用绑定码连接</button>
-          <button id="scan-bind" type="button">相机扫码/选截图</button>
-          <button id="album-bind" type="button">从相册选择</button>
+        <input id="base-url" type="hidden" hidden><input id="bind-name" type="hidden" value="Android 设备">
+        <div id="bind-remote" hidden>
+          <label for="bind-payload">远程绑定码</label>
+          <input id="bind-payload" type="text" placeholder="粘贴绑定码" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <div class="row" data-backup-bind-paste>
+            <button id="paste-bind-submit" type="button">粘贴</button>
+            <button id="scan-bind" type="button">扫码</button>
+            <button id="album-bind" type="button">选择图片</button>
+          </div>
+          <button id="scan-cancel" type="button" hidden>取消</button>
+          <video id="scan-video" playsinline muted autoplay hidden aria-label="扫码取景"></video>
+          <p id="scan-status" class="status" role="status"></p>
+          <button id="bind-submit" class="primary" type="button">连接</button>
         </div>
-        <button id="scan-cancel" type="button" hidden>取消</button>
-        <video id="scan-video" playsinline muted autoplay hidden aria-label="扫码取景"></video>
-        <p id="scan-status" class="status" role="status"></p>
-        <button id="bind-submit" class="primary" type="button">绑定设备</button>
         <p id="bind-status" class="status" role="status"></p>
       </div>
 
       <div id="unlock-card" class="card" hidden>
-        <h2>打开 App 需要验证</h2>
-        <p class="hint">使用系统指纹或人脸验证后进入控制台。验证失败不会进入主界面。</p>
-        <button id="unlock" class="primary" type="button">使用生物识别解锁</button>
+        <button id="unlock" class="primary" type="button">使用系统验证解锁</button>
         <p id="lock-error" class="status error" role="alert"></p>
       </div>
 
-      <p class="hint">远程连接只使用 HTTPS 与设备级授权；未绑定或已解除授权的设备不能进入。控制台密钥与设备凭证不会显示在这里。</p>
+      <p id="bind-security-hint" class="hint">远程连接只使用 HTTPS 与设备级授权；未绑定或已解除授权的设备不能进入。控制台密钥与设备凭证不会显示在这里。</p>
     </section>
 
     <!-- 主界面：仅生物识别通过后显示。各页面模块只改自己的容器，跨页互调走 ctx.hooks。 -->
@@ -127,6 +138,15 @@
         </div>
         <div id="page-settings" class="page" data-page="settings" hidden>
           <div class="page-heading"><p class="eyebrow">DEVICES &amp; PREFERENCES</p><h1 class="page-title">设备与偏好</h1><p class="page-subtitle">多设备同时使用。任何手机都不能撤销其他设备。</p></div>
+          <section class="settings-section" id="settings-startup-lock" aria-label="启动锁">
+            <h3>启动锁</h3>
+            <label class="startup-lock-row">
+              <span>每次打开 App 需系统验证</span>
+              <input id="chk-startup-lock" type="checkbox">
+            </label>
+            <p class="hint">开启后下次冷启动必须验证；关闭后本机立即记住。设备需先设置锁屏密码或录入生物识别。</p>
+            <p id="startup-lock-status" class="status" role="status"></p>
+          </section>
           <section class="settings-section" aria-label="设备绑定">
             <h3>设备绑定</h3>
             <p id="settings-route-status" class="hint" data-settings-route>当前链路状态：自有域名</p>

@@ -6,8 +6,9 @@ import { UIAbility } from '@kit.AbilityKit';
 import type { AbilityConstant, Want, common } from '@kit.AbilityKit';
 import { display } from '@kit.ArkUI';
 import type { window } from '@kit.ArkUI';
-import type { webview } from '@kit.ArkWeb';
+import { webview } from '@kit.ArkWeb';
 import {
+  applyHarmonyWebDebuggingAccess,
   createConsoleTabPool,
   isNativeArkWebController,
   storagePartitionForConsole,
@@ -21,6 +22,7 @@ import type {
   TabSnapshotPatch,
   TaggedWebController,
   WebControllerLike,
+  WebDebuggingStaticLike,
 } from './ConsoleTabPool';
 import { createHarmonyTunnelClient, decodeHarmonyUtf8 } from './HarmonyTunnelClient';
 import type {
@@ -37,9 +39,16 @@ import type {
   WifiDiscoveredConsole,
   WifiPairInput,
 } from './HarmonyTunnelClient';
-import { createNativeCapabilitiesBridge, HARMONY_APP_VERSION, TRUSTED_CONSOLE_ORIGIN } from './NativeCapabilities';
+import {
+  createNativeCapabilitiesBridge,
+  HARMONY_APP_VERSION,
+  TRUSTED_CONSOLE_ORIGIN,
+} from './NativeCapabilities';
 import type {
   AbilityContextInfoLike,
+  ArtifactActionInput,
+  ArtifactDownloadResult,
+  ArtifactPreviewResult,
   AssetApiLike,
   BiometricAuthResult,
   BridgeFrameContext,
@@ -50,11 +59,17 @@ import type {
   NativeBridgeInvokeParams,
   NativeCapabilitiesBridge,
   NativeCapabilitiesDeps,
+  NotificationManagerApiLike,
+  NotificationPermissionState,
   PersistedConsoleMeta,
   PickerApiLike,
+  PreferencesApiLike,
   PushApiLike,
+  PushRegistrationPayload,
+  PushRegistrationReport,
   QrDecodeResult,
   RevokeCredentialResult,
+  SaveArtifactFn,
   ScanBarcodeApiLike,
   UserAuthApiLike,
 } from './NativeCapabilities';
@@ -67,11 +82,14 @@ import type {
   ArkWebviewApiLike,
   ForwardApiInit,
   ForwardApiResponse,
+  HarmonyTopbarConsole,
+  HarmonyTopbarState,
   NomotoSchemeHandlerDeps,
   RegisterSchemeOptions,
 } from './NomotoSchemeHandler';
 
 export const FOLD_BREAKPOINT_VP = 600;
+export const PUSH_TOKEN_SYNC_THROTTLE_MS = 30000;
 export const MAIN_STAGE_PAGE_ROUTE = 'pages/Index';
 export type FoldMode = 'outer' | 'inner';
 
@@ -89,9 +107,13 @@ export const SHELL_PROXY_METHODS: string[] = [
   'retryTab',
   'revokeConsole',
   'listDownloads',
+  'downloadArtifact',
+  'readArtifactPreview',
   'checkHarmonyUpdate',
   'getDevicePreferences',
   'setDevicePreferences',
+  'getNotificationPermission',
+  'requestNotificationPermission',
 ];
 
 export interface OpenConsoleWantRoute {
@@ -132,7 +154,10 @@ export interface HarmonyStageRuntimeOptions {
   webviewApi?: ArkWebviewApiLike;
   assetApi?: AssetApiLike;
   userAuthApi?: UserAuthApiLike;
+  preferencesApi?: PreferencesApiLike;
+  hasSystemCredential?: () => boolean | Promise<boolean>;
   pushApi?: PushApiLike;
+  notificationApi?: NotificationManagerApiLike;
   scanBarcodeApi?: ScanBarcodeApiLike;
   detectBarcodeApi?: DetectBarcodeApiLike;
   pickerApi?: PickerApiLike;
@@ -143,6 +168,8 @@ export interface HarmonyStageRuntimeOptions {
   pickQrImpl?: () => Promise<string[]>;
   pairExchangeImpl?: (req: PairExchangeRequest) => Promise<PairExchangeResult>;
   maxHotInstances?: number;
+  webDebugging?: boolean;
+  pushTokenThrottleMs?: number;
 }
 
 export interface ShellOverlayResult {
@@ -162,14 +189,27 @@ export interface ShellTabSummary {
   routeState: PeerRouteState;
 }
 
+export interface PushSyncSummary {
+  consoleId: string;
+  ok: boolean;
+  harmonyPushConfigured: boolean | null;
+  reason: string;
+  updatedAt: number;
+}
+
 export interface ShellStateSnapshot {
   foldMode: FoldMode;
   unlocked: boolean;
+  startupReady: boolean;
+  startupLockEnabled: boolean;
+  startupGuideNeeded: boolean;
+  fontScale: number;
   activeConsoleId: string | null;
   pendingBindUri: string;
   shellOverlayExpanded: boolean;
   shellHeight: number | string;
   tabs: ShellTabSummary[];
+  pushSync?: PushSyncSummary[];
 }
 
 export interface ShellBindInput {
@@ -229,9 +269,13 @@ export interface HarmonyShellBridge {
   retryTab: (consoleId: string) => Promise<ShellRetryResult>;
   revokeConsole: (consoleId: string) => Promise<RevokeCredentialResult>;
   listDownloads: (consoleId: string, opts?: ListDownloadsOptions) => Promise<ConsoleDownloadsResult>;
+  downloadArtifact: (consoleId: string, input: ArtifactActionInput) => Promise<ArtifactDownloadResult>;
+  readArtifactPreview: (consoleId: string, input: ArtifactActionInput) => Promise<ArtifactPreviewResult>;
   checkHarmonyUpdate: (consoleId: string, currentVersion?: string) => Promise<HarmonyUpdateCheckResult>;
   getDevicePreferences: () => Promise<DevicePreferencesState>;
   setDevicePreferences: (prefs: NativeBridgeInvokeParams) => Promise<DevicePreferencesUpdateResult>;
+  getNotificationPermission: () => Promise<NotificationPermissionState>;
+  requestNotificationPermission: () => Promise<NotificationPermissionState>;
 }
 
 export interface HarmonyStageRuntime {
@@ -246,6 +290,7 @@ export interface HarmonyStageRuntime {
   attachShellWebController: (controller?: WebControllerLike) => void;
   syncFoldMode: (mode: FoldMode) => FoldMode;
   handleWantRoute: (route: ActiveWantRoute) => void;
+  isWebDebuggingEnabled: () => boolean;
 }
 
 export function computeFoldMode(widthVp: number): FoldMode {
@@ -330,6 +375,10 @@ function executeControllerJs(ctrl: WebControllerLike | null | undefined, script:
 export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions): HarmonyStageRuntime {
   const mainFrame: BridgeFrameContext = { isMainFrame: true, origin: TRUSTED_CONSOLE_ORIGIN };
   const injectedWebviewApi = options?.webviewApi;
+  const webDebuggingActive = applyHarmonyWebDebuggingAccess(
+    injectedWebviewApi ? (injectedWebviewApi as WebDebuggingStaticLike) : webview.WebviewController,
+    options?.webDebugging === true,
+  );
   ensureNomotoCustomSchemeRegistered(injectedWebviewApi);
 
   const createRawWebController = (): WebControllerLike => {
@@ -353,6 +402,32 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
 
   // 先声明引用槽以便 tunnelClient / tabPool / nativeBridge 双向联动
   let tabPoolRef: ConsoleTabPool | null = null;
+  // 离线计时统一（PRD R1）：路由连续约 15 秒离线才标记标签离线并弹横幅；任何一次成功立即清除。
+  const offlineGraceMs: number = 15000;
+  const offlineSince: Map<string, number> = new Map<string, number>();
+  const offlineTimers: Map<string, number> = new Map<string, number>();
+  const clearOfflineGrace = (consoleId: string): void => {
+    offlineSince.delete(consoleId);
+    const timer: number | undefined = offlineTimers.get(consoleId);
+    if (timer !== undefined) { clearTimeout(timer); offlineTimers.delete(consoleId); }
+  };
+  const markOfflineAfterGrace = (consoleId: string, reason: string): void => {
+    if (!offlineSince.has(consoleId)) offlineSince.set(consoleId, Date.now());
+    const since: number = offlineSince.get(consoleId) as number;
+    const remaining: number = offlineGraceMs - (Date.now() - since);
+    if (remaining <= 0) {
+      if (tabPoolRef) tabPoolRef.setTabOffline(consoleId, reason);
+      return;
+    }
+    if (offlineTimers.has(consoleId)) return;
+    const timer: number = setTimeout((): void => {
+      offlineTimers.delete(consoleId);
+      if (!offlineSince.has(consoleId)) return;
+      if (tabPoolRef) tabPoolRef.setTabOffline(consoleId, reason);
+      emitStateChange();
+    }, remaining);
+    offlineTimers.set(consoleId, timer);
+  };
 
   const tunnelOpts: HarmonyTunnelClientOptions = {
     getDeviceInstallId: (): Promise<string> => nativeBridge.getDeviceInstallId(),
@@ -360,8 +435,8 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     pairExchangeImpl: options?.pairExchangeImpl,
     onRouteChange: (ev: RouteChangeEvent): void => {
       if (tabPoolRef) {
-        if (ev.state === 'offline') tabPoolRef.setTabOffline(ev.consoleId, '目标电脑控制台当前离线');
-        else tabPoolRef.clearTabOffline(ev.consoleId);
+        if (ev.state === 'offline') markOfflineAfterGrace(ev.consoleId, '目标电脑控制台当前离线');
+        else { clearOfflineGrace(ev.consoleId); tabPoolRef.clearTabOffline(ev.consoleId); }
       }
       emitStateChange();
     },
@@ -379,8 +454,11 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
   nativeDeps.abilityContext = options?.abilityContext;
   nativeDeps.tunnelClient = tunnelClient;
   nativeDeps.userAuthApi = options?.userAuthApi;
+  nativeDeps.preferencesApi = options?.preferencesApi;
+  nativeDeps.hasSystemCredential = options?.hasSystemCredential;
   nativeDeps.assetApi = options?.assetApi;
   nativeDeps.pushApi = options?.pushApi;
+  nativeDeps.notificationApi = options?.notificationApi;
   nativeDeps.scanBarcodeApi = options?.scanBarcodeApi;
   nativeDeps.detectBarcodeApi = options?.detectBarcodeApi;
   nativeDeps.pickerApi = options?.pickerApi;
@@ -413,6 +491,38 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       getFoldMode: (): FoldMode => tabPool.getFoldMode(),
       canAccess: (): boolean => nativeBridge.canAccess(),
       getDeviceToken: (id: string): string | null => nativeBridge.getCachedDeviceToken(id),
+      getActiveConsoleId: (): string => tabPool.getActiveConsoleId() ?? '',
+      getTopbarState: async (): Promise<HarmonyTopbarState> => {
+        const notification = await nativeBridge.getNotificationPermission(mainFrame);
+        const prefs = await nativeBridge.getDevicePreferences(mainFrame);
+        const tabs: HarmonyTopbarConsole[] = tabPool.listTabs().map((tab: ConsoleTabState): HarmonyTopbarConsole => {
+          return { consoleId: tab.consoleId, title: tab.title };
+        });
+        const state: HarmonyTopbarState = {
+          activeConsoleId: tabPool.getActiveConsoleId() ?? '',
+          tabs: tabs,
+          routeState: tunnelClient.getPeer(consoleId)?.routeState ?? '',
+          offline: tabPool.getTabState(consoleId)?.offline ?? false,
+          notificationEnabled: notification.ok ? notification.enabled : null,
+          fontScale: prefs.fontScale,
+        };
+        return state;
+      },
+      performTopbarAction: async (action: string, target: string): Promise<boolean> => {
+        if (!nativeBridge.canAccess() || tabPool.getActiveConsoleId() !== consoleId) return false;
+        if (action === 'switch-console') {
+          if (!tabPool.getTabState(target) || !tunnelClient.getPeer(target)) return false;
+          shellBridge.switchTab(target);
+          return true;
+        }
+        if (action === 'notification') {
+          const permission = await nativeBridge.requestNotificationPermission(mainFrame);
+          return permission.ok;
+        }
+        if (!['add-console', 'downloads', 'settings'].includes(action)) return false;
+        notifyShellJs(`window.dispatchEvent(new CustomEvent('nomoto:topbar-action',{detail:${JSON.stringify(action)}}));`);
+        return true;
+      },
       readStaticAsset: readBundledConsoleAsset,
       forwardApi: async (targetPathWithQuery: string, init: ForwardApiInit): Promise<ForwardApiResponse> => {
         const fetchInit: HarmonyFetchInit = {
@@ -463,6 +573,45 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
   };
   const tabPool = createConsoleTabPool(poolOpts);
   tabPoolRef = tabPool;
+
+  // 解锁或切换/激活标签时为已绑定控制台补注册 PushKit 令牌：按控制台节流、并发去重、失败静默，绝不阻塞主流程。
+  const pushTokenThrottleMs = options?.pushTokenThrottleMs ?? PUSH_TOKEN_SYNC_THROTTLE_MS;
+  const lastPushSyncAt = new Map<string, number>();
+  const pushSyncResults = new Map<string, PushSyncSummary>();
+  const recordPushSync = (consoleId: string, ok: boolean, configured: boolean | null, reason: string): void => {
+    pushSyncResults.set(consoleId, { consoleId: consoleId, ok: ok, harmonyPushConfigured: configured, reason: reason, updatedAt: Date.now() });
+  };
+  const pushSyncInFlight = new Set<string>();
+  const ensurePushTokenRegistered = async (consoleId: string, force: boolean): Promise<void> => {
+    const cid = String(consoleId ?? '').trim();
+    if (!cid || !nativeBridge.canAccess() || !nativeBridge.getCachedDeviceToken(cid)) { recordPushSync(cid, false, null, 'missing-credential'); return; }
+    const peer = tunnelClient.getPeer(cid);
+    if (!peer || peer.revoked || !peer.deviceToken) { recordPushSync(cid, false, null, 'peer-unavailable'); return; }
+    const now = Date.now();
+    const lastAt = lastPushSyncAt.get(cid) ?? 0;
+    if (!force && pushTokenThrottleMs > 0 && now - lastAt < pushTokenThrottleMs) return;
+    if (pushSyncInFlight.has(cid)) return;
+    lastPushSyncAt.set(cid, now);
+    pushSyncInFlight.add(cid);
+    try {
+      const report = await nativeBridge.registerPushToken(mainFrame, cid);
+      recordPushSync(cid, report.ok, report.harmonyPushConfigured ?? null, report.ok ? 'ok' : 'upstream-rejected');
+    } catch {
+      recordPushSync(cid, false, null, 'transport-error');
+      // 未签发 PushKit 令牌或控制台暂不可达时静默，下个节流窗口再补注册
+    } finally {
+      pushSyncInFlight.delete(cid);
+    }
+  };
+  const syncPushTokenInBackground = (consoleId: string, force = false): void => {
+    void ensurePushTokenRegistered(consoleId, force).catch(() => {});
+  };
+  const syncAllBoundPushTokens = (): void => {
+    const allTabs = tabPool.listTabs();
+    for (let i = 0; i < allTabs.length; i += 1) {
+      syncPushTokenInBackground(allTabs[i].consoleId);
+    }
+  };
 
   const persistConsoleCatalog = async (): Promise<void> => {
     const items: PersistedConsoleMeta[] = tabPool.listTabs().map((t: ConsoleTabState): PersistedConsoleMeta => {
@@ -526,18 +675,23 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     if (!activeId) return '100%';
     const activeTab = tabPool.getTabState(activeId);
     if (!activeTab) return '100%';
-    return activeTab.offline ? 82 : 44;
+    return activeTab.offline ? 82 : 0;
   };
 
   const notifyShellJs = (code: string): void => {
     executeControllerJs(shellWebController, code);
   };
 
+  const isStartupGuideNeeded = (): boolean => {
+    const ls = nativeBridge.getStartupLockState();
+    return !ls.enabled && ls.promptedVersion !== HARMONY_APP_VERSION;
+  };
+
   const shellBridge: HarmonyShellBridge = {
     getActiveConsoleId: (): string => tabPool.getActiveConsoleId() ?? '',
 
     setShellOverlayExpanded: (expanded: boolean): ShellOverlayResult => {
-      const next = Boolean(expanded);
+      const next = nativeBridge.canAccess() && !isStartupGuideNeeded() ? Boolean(expanded) : false;
       if (shellOverlayExpanded !== next) {
         shellOverlayExpanded = next;
         emitStateChange();
@@ -563,14 +717,22 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
         };
         return row;
       });
+      const pushSyncList: PushSyncSummary[] = [];
+      pushSyncResults.forEach(item => pushSyncList.push(item));
+      const ls = nativeBridge.getStartupLockState();
       const snap: ShellStateSnapshot = {
         foldMode: tabPool.getFoldMode(),
         unlocked: nativeBridge.canAccess(),
+        startupReady: ls.ready,
+        startupLockEnabled: ls.enabled,
+        startupGuideNeeded: isStartupGuideNeeded(),
+        fontScale: ls.fontScale,
         activeConsoleId: tabPool.getActiveConsoleId(),
         pendingBindUri: pendingBindUri,
         shellOverlayExpanded: shellOverlayExpanded,
         shellHeight: getShellBarHeightVp(),
         tabs: summaries,
+        pushSync: pushSyncList,
       };
       return snap;
     },
@@ -579,6 +741,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       const res = await nativeBridge.authenticateBiometric(mainFrame);
       if (res.ok) {
         await restorePersistedConsoles();
+        syncAllBoundPushTokens();
       }
       emitStateChange();
       return res;
@@ -603,11 +766,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       shellOverlayExpanded = false;
       await persistConsoleCatalog();
       emitStateChange();
-      try {
-        await nativeBridge.registerPushToken(mainFrame, bound.consoleId);
-      } catch {
-        // 未签发系统 PushKit 令牌时不阻断绑定主流程
-      }
+      await ensurePushTokenRegistered(bound.consoleId, true);
       const out: ShellBindResult = {
         ok: true,
         consoleId: bound.consoleId,
@@ -639,11 +798,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       shellOverlayExpanded = false;
       await persistConsoleCatalog();
       emitStateChange();
-      try {
-        await nativeBridge.registerPushToken(mainFrame, paired.consoleId);
-      } catch {
-        // PushKit availability does not block a successful Wi-Fi pairing.
-      }
+      await ensurePushTokenRegistered(paired.consoleId, true);
       const out: ShellWifiPairResult = {
         ok: true,
         consoleId: paired.consoleId,
@@ -661,20 +816,29 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       shellOverlayExpanded = false;
       const openInput: OpenTabInput = { consoleId: consoleId };
       const tab = tabPool.openOrActivateTab(openInput);
+      syncPushTokenInBackground(consoleId);
       emitStateChange();
       return tab;
     },
 
     retryTab: async (consoleId: string): Promise<ShellRetryResult> => {
       const res = await tunnelClient.fetchForConsole(consoleId, '/api/mobile/api/state');
-      if (res.ok) tabPool.clearTabOffline(consoleId);
-      else tabPool.setTabOffline(consoleId, '目标电脑控制台当前离线');
+      if (res.ok) { clearOfflineGrace(consoleId); tabPool.clearTabOffline(consoleId); }
+      else markOfflineAfterGrace(consoleId, '目标电脑控制台当前离线');
       emitStateChange();
       const out: ShellRetryResult = { ok: res.ok, status: res.status };
       return out;
     },
 
     revokeConsole: async (consoleId: string): Promise<RevokeCredentialResult> => {
+      const startedAt = Date.now();
+      const auth = await nativeBridge.verifySystemAuth(mainFrame, '解绑控制台验证');
+      if (!auth.ok) {
+        const denied: RevokeCredentialResult = { ok: false, error: '未完成验证，未解绑', elapsedMs: Math.max(0, Date.now() - startedAt), abortedStreams: 0 };
+        notifyShellJs("var s=document.getElementById('bind-status');if(s)s.textContent='未完成验证，未解绑';");
+        emitStateChange();
+        return denied;
+      }
       const res = await nativeBridge.revokeConsoleCredential(mainFrame, consoleId);
       tabPool.revokeTab(consoleId);
       await persistConsoleCatalog();
@@ -689,19 +853,36 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       return JSON.parse(raw) as ConsoleDownloadsResult;
     },
 
+    downloadArtifact: async (consoleId: string, input: ArtifactActionInput): Promise<ArtifactDownloadResult> => {
+      return nativeBridge.downloadArtifact(mainFrame, consoleId, input);
+    },
+
+    readArtifactPreview: async (consoleId: string, input: ArtifactActionInput): Promise<ArtifactPreviewResult> => {
+      return nativeBridge.readArtifactPreview(mainFrame, consoleId, input);
+    },
+
     checkHarmonyUpdate: async (consoleId: string, currentVersion?: string): Promise<HarmonyUpdateCheckResult> => {
       return nativeBridge.checkHarmonyUpdate(mainFrame, consoleId, currentVersion ?? HARMONY_APP_VERSION);
     },
 
     getDevicePreferences: async (): Promise<DevicePreferencesState> => nativeBridge.getDevicePreferences(mainFrame),
 
+    getNotificationPermission: async (): Promise<NotificationPermissionState> => {
+      return nativeBridge.getNotificationPermission(mainFrame);
+    },
+
+    requestNotificationPermission: async (): Promise<NotificationPermissionState> => {
+      return nativeBridge.requestNotificationPermission(mainFrame);
+    },
+
     setDevicePreferences: async (prefs: NativeBridgeInvokeParams): Promise<DevicePreferencesUpdateResult> => {
       const updated = await nativeBridge.setDevicePreferences(mainFrame, prefs);
-      // 关闭生物识别门禁后无需再解锁即可访问：此时也要恢复已保存的控制台，否则重启后标签栏是空的（真机实测）。
+      // 关闭启动锁或完成引导后可直接访问：恢复已保存的控制台并通知页面刷新（含字号缩放）。
       if (nativeBridge.canAccess()) {
         await restorePersistedConsoles();
-        emitStateChange();
+        syncAllBoundPushTokens();
       }
+      emitStateChange();
       return updated;
     },
   };
@@ -747,6 +928,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       shellOverlayExpanded = false;
       const openInput: OpenTabInput = { consoleId: route.consoleId, origin: route.consoleOrigin };
       const tab = tabPool.openOrActivateTab(openInput);
+      syncPushTokenInBackground(route.consoleId);
       const hashRoute = typeof route.route === 'string' ? route.route : '#overview';
       const patch: TabSnapshotPatch = { route: hashRoute };
       tabPool.updateTabSnapshot(route.consoleId, patch);
@@ -760,6 +942,11 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     }
   };
 
+  void nativeBridge.ready.then(async (): Promise<void> => {
+    if (nativeBridge.canAccess()) await restorePersistedConsoles();
+    emitStateChange();
+  }).catch((): void => { emitStateChange(); });
+
   const runtime: HarmonyStageRuntime = {
     getShellWebController: (): WebControllerLike => shellWebController,
     getShellBridge: (): HarmonyShellBridge => shellBridge,
@@ -772,6 +959,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     attachShellWebController: attachShellWebController,
     syncFoldMode: syncFoldMode,
     handleWantRoute: handleWantRoute,
+    isWebDebuggingEnabled: (): boolean => webDebuggingActive,
   };
   return runtime;
 }
@@ -794,7 +982,10 @@ function mergeRuntimeOptions(
     webviewApi: overrides?.webviewApi,
     assetApi: overrides?.assetApi,
     userAuthApi: overrides?.userAuthApi,
+    preferencesApi: overrides?.preferencesApi,
+    hasSystemCredential: overrides?.hasSystemCredential,
     pushApi: overrides?.pushApi,
+    notificationApi: overrides?.notificationApi,
     scanBarcodeApi: overrides?.scanBarcodeApi,
     detectBarcodeApi: overrides?.detectBarcodeApi,
     pickerApi: overrides?.pickerApi,
@@ -805,6 +996,8 @@ function mergeRuntimeOptions(
     pickQrImpl: overrides?.pickQrImpl,
     pairExchangeImpl: overrides?.pairExchangeImpl,
     maxHotInstances: overrides?.maxHotInstances,
+    webDebugging: overrides?.webDebugging ?? false,
+    pushTokenThrottleMs: overrides?.pushTokenThrottleMs,
   };
   return merged;
 }
@@ -815,14 +1008,19 @@ class NativeDepsHolder implements NativeCapabilitiesDeps {
   abilityContext?: common.UIAbilityContext;
   tunnelClient?: HarmonyTunnelClient;
   userAuthApi?: UserAuthApiLike;
+  preferencesApi?: PreferencesApiLike;
+  hasSystemCredential?: () => boolean | Promise<boolean>;
   assetApi?: AssetApiLike;
   pushApi?: PushApiLike;
+  notificationApi?: NotificationManagerApiLike;
   scanBarcodeApi?: ScanBarcodeApiLike;
   detectBarcodeApi?: DetectBarcodeApiLike;
   pickerApi?: PickerApiLike;
+  sendPushRegistration?: (consoleId: string, payload: PushRegistrationPayload) => Promise<PushRegistrationReport>;
   biometricVerify?: () => Promise<BiometricAuthResult>;
   scanBarcodeImpl?: () => Promise<string[]>;
   pickQrImpl?: () => Promise<string[]>;
+  saveArtifactImpl?: SaveArtifactFn;
 }
 
 export class EntryAbility extends UIAbility {

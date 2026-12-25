@@ -25,17 +25,100 @@ import {
   createDesktopNotificationCenter,
   createTabManager,
   deriveNodeEventsFromDagRuns,
+  resolveDesktopRouteLabel,
   resolveOfficialIcons,
   shouldAutoStartElectronMain,
 } from '../src/main.mjs';
-import { createPreloadApi, isShellLocation } from '../src/preload.mjs';
+import { createPreloadApi, isShellLocation, wireShellVpnUi } from '../src/preload.mjs';
 import {
   createShellController,
   decodeQrFromTextList,
+  isValidBindCodeText,
 } from '../src/shell.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
+
+for (const prefix of ['first', 'multi']) {
+  test(`${prefix} 连接方式标签切换与连接本机保留设备名称和控制台别名`, async () => {
+    const makeTab = selected => {
+      const attrs = new Map([['aria-selected', selected ? 'true' : 'false']]);
+      const listeners = new Map();
+      const classes = new Set(selected ? ['primary'] : []);
+      return {
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        getAttribute: k => attrs.get(k) || null,
+        classList: {
+          toggle: (cls, force) => {
+            if (force) classes.add(cls);
+            else classes.delete(cls);
+          },
+          contains: cls => classes.has(cls),
+        },
+        addEventListener: (ev, fn) => listeners.set(ev, fn),
+        click: () => listeners.get('click')?.(),
+      };
+    };
+    const connectListeners = new Map();
+    const elements = new Map([
+      [`${prefix}-tab-wifi`, makeTab(false)],
+      [`${prefix}-tab-remote`, makeTab(false)],
+      [`${prefix}-tab-local`, makeTab(true)],
+      [`${prefix}-panel-wifi`, { hidden: true }],
+      [`${prefix}-bind-form`, { hidden: true, addEventListener() {} }],
+      [`${prefix}-panel-local`, { hidden: false }],
+      [`${prefix}-connect-local`, { addEventListener: (ev, fn) => connectListeners.set(ev, fn) }],
+      [`${prefix}-fallback-origin`, { value: ' http://127.0.0.1:50761 ' }],
+      [`${prefix}-device-name`, { value: ' Office Mac ' }],
+      [`${prefix}-console-name`, { value: ' Office Console ' }],
+      [`${prefix}-bind-status`, { textContent: '', classList: { toggle() {} } }],
+    ]);
+    const calls = [];
+    wireShellVpnUi({
+      doc: { getElementById: id => elements.get(id) || null },
+      api: {
+        onStateChange() {},
+        bindLocalConsole: async payload => { calls.push(payload); },
+      },
+    });
+
+    elements.get(`${prefix}-tab-wifi`).click();
+    assert.equal(elements.get(`${prefix}-panel-wifi`).hidden, false);
+    assert.equal(elements.get(`${prefix}-bind-form`).hidden, true);
+    assert.equal(elements.get(`${prefix}-panel-local`).hidden, true);
+    assert.equal(elements.get(`${prefix}-tab-wifi`).getAttribute('aria-selected'), 'true');
+
+    elements.get(`${prefix}-tab-remote`).click();
+    assert.equal(elements.get(`${prefix}-panel-wifi`).hidden, true);
+    assert.equal(elements.get(`${prefix}-bind-form`).hidden, false);
+    assert.equal(elements.get(`${prefix}-panel-local`).hidden, true);
+
+    elements.get(`${prefix}-tab-local`).click();
+    assert.equal(elements.get(`${prefix}-panel-local`).hidden, false);
+
+    await connectListeners.get('click')();
+    assert.deepEqual(calls, [{
+      origin: 'http://127.0.0.1:50761',
+      deviceName: 'Office Mac',
+      consoleName: 'Office Console',
+    }]);
+    assert.equal(elements.get(`${prefix}-bind-status`).textContent, '本机控制台已连接');
+  });
+}
+
+test('Mac mission PUT maps only the exact session mission route', () => {
+  assert.equal(desktopDevicePath('PUT', '/api/scheduling-sessions/session-1/mission'), '/api/mobile/sessions/session-1/mission');
+  for (const [method, pathname] of [
+    ['POST', '/api/scheduling-sessions/session-1/mission'],
+    ['PATCH', '/api/scheduling-sessions/session-1/mission'],
+    ['DELETE', '/api/scheduling-sessions/session-1/mission'],
+    ['PUT', '/api/scheduling-sessions//mission'],
+    ['PUT', '/api/scheduling-sessions/session-1/extra/mission'],
+    ['PUT', '/api/scheduling-sessions/session-1/mission/extra'],
+  ]) {
+    assert.equal(desktopDevicePath(method, pathname), null, `${method} ${pathname}`);
+  }
+});
 
 test('source audit proxy explains uncertain starts after non-JSON, invalid JSON, or a broken stream', async t => {
   const message = '控制台响应超时，体检可能已在后台开始，请在列表里查看';
@@ -73,7 +156,7 @@ test('Mac 控制台/Hub 检查更新映射到设备只读镜像路由，不撞 A
   assert.equal(desktopDevicePath('GET', '/api/update-check'), '/api/mobile/console-update-check');
   assert.equal(desktopDevicePath('GET', '/api/hub-update-check'), '/api/mobile/hub-update-check');
   assert.equal(desktopDevicePath('POST', '/api/admin/platform-models/probe'), '/api/mobile/admin/platform-models/probe');
-  assert.equal(desktopDevicePath('GET', '/api/admin/platform-models/probe'), null);
+  assert.equal(desktopDevicePath('GET', '/api/admin/platform-models/probe'), '/api/mobile/admin/platform-models/probe');
   assert.equal(desktopDevicePath('POST', '/api/update-check'), null);
   assert.equal(desktopDevicePath('POST', '/api/hub-update-check'), null);
   assert.equal(desktopDevicePath('POST', '/api/scheduling-sessions'), '/api/mobile/sessions');
@@ -139,7 +222,7 @@ function createFakeSafeStorage({ available = true } = {}) {
 }
 
 // 轻量假控制台 HTTP 服务：使用真实 createDeviceStore 验证绑定、会话、API 鉴权、撤销与离线模拟。
-async function startFakeConsoleServer({ name = '测试控制台' } = {}) {
+async function startFakeConsoleServer({ name = '测试控制台', withPeer = false, peerId = 'peer_fixture' } = {}) {
   const deviceAuth = createDeviceStore();
   let offline = false;
   let statePayload = { cards: [], nodeEvents: [], runs: [] };
@@ -169,9 +252,17 @@ async function startFakeConsoleServer({ name = '测试控制台' } = {}) {
       res.end(JSON.stringify(body));
     };
     try {
+      if (req.method === 'POST' && url.pathname === '/api/devices/bindings') {
+        const body = await readJson();
+        if (body.mode !== 'local') return send(400, { error: 'unsupported' });
+        return send(201, deviceAuth.createBinding());
+      }
       if (req.method === 'POST' && url.pathname === '/api/mobile/bind') {
         const body = await readJson();
-        return send(201, deviceAuth.bindDevice(body));
+        return send(201, {
+          ...deviceAuth.bindDevice(body),
+          ...(withPeer ? { peerId, vpnRoute: 'https://relay.example' } : {}),
+        });
       }
       if (url.pathname.startsWith('/api/mobile/')) {
         const token = req.headers['x-device-token'];
@@ -493,6 +584,52 @@ test('绑定码解析与地址校验：支持三类格式、拒绝非 HTTPS 远�
   );
 });
 
+test('Mac 扫码器识别官方中转绑定码并拒绝歧义或多余路径绑定码', () => {
+  const code = `autoloop://bind?route=https%3A%2F%2Frelay.westatement.cn&peer=peer_test&fp=fingerprint&token=${'a'.repeat(64)}`;
+  assert.equal(isValidBindCodeText(code), true);
+  assert.equal(isValidBindCodeText(`autoloop://bind/extra?route=https%3A%2F%2Frelay.westatement.cn&peer=peer_test&fp=fingerprint&token=${'a'.repeat(64)}`), false);
+  assert.deepEqual(decodeQrFromTextList([code]), { ok: true, bindCode: code });
+  assert.equal(decodeQrFromTextList([code, `autoloop://bind?token=${'b'.repeat(64)}`]).error, 'AMBIGUOUS');
+});
+
+test('Mac 本机连接只允许回环地址、忽略远端 peerId 并正确标记路由标签', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const server = await startFakeConsoleServer({ withPeer: true });
+  t.after(() => server.close());
+  const store = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
+  await store.load();
+  const result = await store.bindLocalConsole({
+    origin: server.origin,
+    deviceName: 'Office Mac',
+    consoleName: '本机控制台',
+  });
+  assert.ok(store.getDeviceToken(result.console.id));
+  assert.ok(!result.console.peerId);
+  assert.equal(result.console.routeLabel, '本机连接');
+  assert.equal(resolveDesktopRouteLabel({ consoleInfo: result.console }), '本机连接');
+  assert.equal(resolveDesktopRouteLabel({ consoleInfo: { origin: 'https://legacy.example.com', peerId: null } }), '需要重新绑定');
+  await assert.rejects(() => store.bindLocalConsole({ origin: 'https://example.com' }), /127\.0\.0\.1|本机/);
+  await assert.rejects(() => store.bindLocalConsole({ origin: 'http://localhost:50761' }), /127\.0\.0\.1|本机/);
+});
+
+test('设计基线主 verifier 对 mac-device-bind 实现核对全绿', async t => {
+  const evidenceDir = makeTempDir('nomoto-mac-bind-verify-');
+  t.after(() => rmSync(evidenceDir, { recursive: true, force: true }));
+  const { manifest } = loadDesignManifest({
+    projectRoot: repoRoot,
+    manifestPath: 'docs/design/2026-12-23-mainline-closeout/design-manifest.json',
+  });
+  const { verify } = await import(pathToFileURL(path.join(repoRoot, manifest.verifierPath)).href);
+  const result = await verify({
+    worktree: repoRoot,
+    evidenceDir,
+    contract: { surfaceIds: ['mac-device-bind'] },
+    designBaseline: { manifest },
+  });
+  assert.equal(result.ok, true, JSON.stringify(result.checks));
+});
+
 test('未绑定设备无法进入主界面；双控制台绑定与 safeStorage 隔离、绝不泄露主密钥与明文令牌', async t => {
   const dir = makeTempDir();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -564,6 +701,7 @@ test('覆盖安装沿用已存绑定，系统验证失败保持锁定，成功�
   await previous.load();
   const { console: original } = await previous.bindConsole({ bindCode: consoleServer.createBinding().qrPayload });
   const storedToken = previous.getDeviceToken(original.id);
+  previous.setSettings({ startupLockEnabled: true, startupLockPromptedVersion: 'test-version' });
 
   const bindingStore = createBindingStore({ dir, safeStorage });
   const fake = createFakeElectron();
@@ -1462,7 +1600,17 @@ test('Rework P1 回归：Chromium 加载失败后的 chrome-error did-finish-loa
   tab.view.webContents.emit('did-finish-load');
   assert.equal(tab.status, 'offline', 'chrome-error 页的 did-finish-load 绝不可把离线状态覆盖回 online');
   assert.equal(tab.loadFailed, true);
-  assert.equal(tab.view.bounds.y, 92, '离线横幅出现时视图必须下移 44px 不遮挡重连条');
+  assert.equal(tab.view.bounds.y, 48, '加载失败不足约 15 秒不出离线横幅，视图不下移');
+  assert.equal(desktopApp.tabManager.offlineAlert(con.id), null);
+  const realNow = Date.now;
+  Date.now = () => realNow() + 16000;
+  try {
+    assert.equal(desktopApp.tabManager.offlineAlert(con.id), 'console', '满约 15 秒控制台无响应');
+    desktopApp.tabManager.switchTab(con.id);
+    assert.equal(tab.view.bounds.y, 92, '离线横幅出现时视图必须下移 44px 不遮挡重连条');
+  } finally {
+    Date.now = realNow;
+  }
 
   // 2) 恢复正常页面后，通知权限变为 denied 时视图必须立即下移 44px 露出「前往系统设置开启」横幅
   simulatedUrl = `${server.origin}/`;
@@ -1667,6 +1815,7 @@ test('菜单栏未读等待定位回执，离线保留，待办结案、全部�
   const store = createBindingStore({ dir, safeStorage: createFakeSafeStorage() });
   await store.load();
   const { console: con } = await store.bindConsole({ bindCode: server.createBinding().qrPayload });
+  store.setSettings({ startupLockEnabled: true, startupLockPromptedVersion: 'test-version' });
   const fake = createFakeElectron();
   let sessionsOffline = false;
   const app = createDesktopApp({ bindingStore: store, electron: fake.electron,
@@ -2057,6 +2206,7 @@ test('#1068 真机断点回归：关窗常驻+遮罩唤醒、冷开单次派发�
   assert.ok(dialogMessages.some(m => /未绑定|已失效/.test(m.message || '')), '来源未绑定时应给出清晰用户提示');
 
   // 场景 8：锁定态下派发通知路由不得绕过解锁，并给出解锁提示
+  store.setSettings({ startupLockEnabled: true, startupLockPromptedVersion: 'test-version' });
   const lockedFake = createFakeElectron();
   const lockedDialogs = [];
   lockedFake.electron.dialog = { showMessageBox: async (_w, opts) => { lockedDialogs.push(opts); return { response: 0 }; } };
@@ -2076,4 +2226,74 @@ test('#1068 真机断点回归：关窗常驻+遮罩唤醒、冷开单次派发�
   assert.equal(lockedApp.tabManager.getTab(conA.id), null);
   assert.equal(lockedApp.getStateSnapshot().notificationRouteNotice?.code, 'APP_LOCKED');
   assert.ok(lockedDialogs.some(m => /解锁/.test(m.message || '')));
+});
+
+test('同中转双控制台按 peerId 隔离凭证与标签，撤销单台不影响另一台', async t => {
+  const dir = makeTempDir('nomoto-mac-same-relay-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const serverA = await startFakeConsoleServer({ name: '同中转主机甲', withPeer: true, peerId: 'peer_alpha' });
+  const serverB = await startFakeConsoleServer({ name: '同中转主机乙', withPeer: true, peerId: 'peer_beta' });
+  t.after(async () => { await serverA.close(); await serverB.close(); });
+
+  const relayOrigin = 'https://relay.example';
+  const serverByPeer = new Map([['peer_alpha', serverA], ['peer_beta', serverB]]);
+  const vpnClient = {
+    async bindWithOfficialCode({ bindCode, name, platform }) {
+      const parsed = parseBindCode(bindCode);
+      const targetServer = serverByPeer.get(parsed.peerId);
+      assert.ok(targetServer, `unknown peer ${parsed.peerId}`);
+      const res = await fetch(`${targetServer.origin}/api/mobile/bind`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-console-request': '1' },
+        body: JSON.stringify({ token: parsed.token, name, platform }),
+      });
+      assert.equal(res.status, 201);
+      return res.json();
+    },
+    async fetchForConsole(meta, targetPath, init = {}) {
+      const targetServer = serverByPeer.get(meta.peerId);
+      assert.ok(targetServer, `unknown peer ${meta.peerId}`);
+      return fetch(`${targetServer.origin}${targetPath}`, init);
+    },
+    getRouteState() { return { state: 'relay', label: '官方兜底中转' }; },
+    disconnectPeer() {},
+  };
+
+  const safeStorage = createFakeSafeStorage();
+  const bindingStore = createBindingStore({ dir, safeStorage, vpnClient });
+  await bindingStore.load();
+  const bindA = serverA.deviceAuth.createBinding('admin', { vpn: { route: relayOrigin, peerId: 'peer_alpha', fp: 'fp-alpha' } });
+  const bindB = serverB.deviceAuth.createBinding('admin', { vpn: { route: relayOrigin, peerId: 'peer_beta', fp: 'fp-beta' } });
+
+  const { console: conA } = await bindingStore.bindConsole({ bindCode: bindA.qrPayload, deviceName: 'MacBook Pro', consoleName: '同中转主机甲' });
+  const { console: conB } = await bindingStore.bindConsole({ bindCode: bindB.qrPayload, deviceName: 'MacBook Pro', consoleName: '同中转主机乙' });
+  assert.equal(bindingStore.listConsoles().length, 2);
+  assert.equal(conA.vpnRoute, relayOrigin);
+  assert.equal(conB.vpnRoute, relayOrigin);
+  assert.notEqual(conA.id, conB.id);
+  assert.notEqual(conA.partition, conB.partition);
+
+  const tokenA = bindingStore.getDeviceToken(conA.id);
+  const tokenB = bindingStore.getDeviceToken(conB.id);
+  assert.ok(tokenA && tokenB && tokenA !== tokenB);
+
+  const fake = createFakeElectron();
+  const tabManager = createTabManager({ bindingStore, electron: fake.electron });
+  const tabA = tabManager.openTab(conA.id);
+  const tabB = tabManager.openTab(conB.id);
+  assert.notEqual(tabA.partition, tabB.partition);
+
+  // 撤销同中转主机甲：甲凭证与服务端授权清除，主机乙在同中转下继续 200
+  const unbindRes = await bindingStore.unbindConsole(conA.id);
+  assert.equal(unbindRes.removed, true);
+  assert.equal(bindingStore.isBound(conA.id), false);
+  assert.equal(bindingStore.getDeviceToken(conA.id), null);
+  assert.equal(bindingStore.isBound(conB.id), true);
+  assert.equal(bindingStore.getDeviceToken(conB.id), tokenB);
+
+  const afterA = await fetch(`${serverA.origin}/api/mobile/session`, { headers: { 'x-device-token': tokenA } });
+  const afterB = await fetch(`${serverB.origin}/api/mobile/session`, { headers: { 'x-device-token': tokenB } });
+  assert.equal(afterA.status, 401);
+  assert.equal(afterB.status, 200);
+  assert.equal((await afterB.json()).consoleName, '同中转主机乙');
 });

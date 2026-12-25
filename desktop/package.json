@@ -1,6 +1,6 @@
 {
   "name": "nomoto-desktop",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "private": true,
   "type": "module",
   "description": "NoMoTo macOS 桌面客户端（Electron）：App 式绑定页、多控制台保活标签页与菜单栏常驻长文通知",
@@ -10,7 +10,7 @@
   },
   "scripts": {
     "start": "electron .",
-    "test": "node --test test/desktop-tabs-binding.test.mjs test/dmg-build.test.mjs test/desktop-update-check.test.mjs test/desktop-notifications.test.mjs test/desktop-unread-menubar.test.mjs"
+    "test": "node --test test/desktop-tabs-binding.test.mjs test/dmg-build.test.mjs test/desktop-update-check.test.mjs test/desktop-notifications.test.mjs test/desktop-unread-menubar.test.mjs test/desktop-downloads.test.mjs"
   },
   "devDependencies": {
     "electron": "^42.11.18"

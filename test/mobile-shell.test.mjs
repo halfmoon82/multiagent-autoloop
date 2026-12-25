@@ -307,6 +307,13 @@ test('createBiometricGate：无原生桥时拒绝放行，桥抛错按失败处�
   );
 });
 
+test('无系统锁的设备才能自动解锁，检测失败或原生桥缺失时保持锁定', async () => {
+  assert.equal(await createBiometricGate({ bridge: { isUnprotected: async () => true } }).canAutoUnlock(), true);
+  assert.equal(await createBiometricGate({ bridge: { isUnprotected: async () => false } }).canAutoUnlock(), false);
+  assert.equal(await createBiometricGate({ bridge: { isUnprotected: async () => { throw new Error('系统异常'); } } }).canAutoUnlock(), false);
+  assert.equal(await createBiometricGate({ bridge: {} }).canAutoUnlock(), false);
+});
+
 // ---------------------------------------------------------------------------
 // RED 4：移动端客户端把 bind/session/api 钉在固定路径与设备级授权头上
 // ---------------------------------------------------------------------------

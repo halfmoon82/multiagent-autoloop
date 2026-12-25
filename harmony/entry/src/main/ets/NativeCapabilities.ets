@@ -3,10 +3,14 @@
 import type { common } from '@kit.AbilityKit';
 import type { BusinessError } from '@kit.BasicServicesKit';
 import { pushService } from '@kit.PushKit';
+import { notificationManager } from '@kit.NotificationKit';
 import { userAuth } from '@kit.UserAuthenticationKit';
 import { asset } from '@kit.AssetStoreKit';
 import { scanBarcode, scanCore, detectBarcode } from '@kit.ScanKit';
-import { picker } from '@kit.CoreFileKit';
+import { picker, fileIo, fileUri } from '@kit.CoreFileKit';
+import { systemShare } from '@kit.ShareKit';
+import { preferences, uniformTypeDescriptor } from '@kit.ArkData';
+import { vibrator } from '@kit.SensorServiceKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { decodeHarmonyUtf8, encodeHarmonyUtf8 } from './HarmonyTunnelClient';
 import type {
@@ -25,6 +29,8 @@ export const HARMONY_PUSH_PLATFORM = 'harmony';
 export const REVOKE_DEADLINE_MS = 1000;
 
 export type BiometricMethod = 'FACE' | 'FINGERPRINT' | 'PIN';
+export type OperationAuthAction = 'approve-plan' | 'dag-cancel';
+export type HapticPattern = 'success' | 'error';
 export type HarmonySelfClassification = 'unconfigured' | 'pending' | 'approved';
 export type AssetValue = Uint8Array | number | boolean;
 export type AssetMapLike = Map<number, AssetValue>;
@@ -58,6 +64,34 @@ export interface BiometricAuthResult {
   error?: string;
 }
 
+export interface OperationAuthRequest {
+  action: OperationAuthAction;
+  targetId: string;
+  consoleId?: string;
+  label?: string;
+}
+
+export interface HapticResult {
+  ok: boolean;
+  pattern: HapticPattern;
+  pulses: number;
+  error?: string;
+}
+
+export interface VibrateTimeEffectLike {
+  type: 'time';
+  duration: number;
+}
+
+export interface VibrateAttributeLike {
+  id: number;
+  usage: 'touch';
+}
+
+export interface VibratorApiLike {
+  startVibration?: (effect: VibrateTimeEffectLike, attribute: VibrateAttributeLike) => Promise<void>;
+}
+
 export interface BridgeAckResult {
   ok: boolean;
 }
@@ -66,6 +100,7 @@ export interface RevokeCredentialResult {
   ok: boolean;
   elapsedMs: number;
   abortedStreams: number;
+  error?: string;
 }
 
 export interface PushRegistrationPayload {
@@ -79,6 +114,12 @@ export interface PushRegistrationReport {
   platform?: string;
   harmonyPushConfigured?: boolean;
   harmonySelfClassification?: HarmonySelfClassification;
+}
+
+export interface NotificationPermissionState {
+  ok: boolean;
+  enabled: boolean;
+  error?: string;
 }
 
 interface PushTokenUpstreamBody {
@@ -107,19 +148,46 @@ export interface HarmonyUpdateCheckResult {
 export interface DevicePreferencesState {
   platform: string;
   bundleName: string;
-  biometricEnabled: boolean;
+  startupLockEnabled: boolean;
   fontScale: number;
   harmonySelfClassification: HarmonySelfClassification;
 }
 
 export interface DevicePreferencesUpdateResult {
   ok: boolean;
-  biometricEnabled: boolean;
+  startupLockEnabled: boolean;
   fontScale: number;
+  code?: string;
+  error?: string;
+}
+
+export interface StartupLockSnapshot {
+  ready: boolean;
+  enabled: boolean;
+  promptedVersion: string;
+  fontScale: number;
+}
+
+export type PreferenceValue = string | number | boolean;
+
+export interface PreferencesStoreLike {
+  get: (key: string, defValue: PreferenceValue) => Promise<PreferenceValue>;
+  put: (key: string, value: PreferenceValue) => Promise<void>;
+  flush: () => Promise<void>;
+}
+
+export interface PreferencesApiLike {
+  open: () => Promise<PreferencesStoreLike>;
+}
+
+interface PreferencesOptionsLike {
+  name: string;
 }
 
 export interface NativeBridgeInvokeParams {
   consoleId?: string;
+  sessionId?: string;
+  path?: string;
   deviceToken?: string;
   consoles?: PersistedConsoleMeta[];
   pushToken?: string;
@@ -130,6 +198,12 @@ export interface NativeBridgeInvokeParams {
   currentVersion?: string;
   biometricEnabled?: boolean;
   fontScale?: number;
+  startupLockEnabled?: boolean;
+  startupLockSkip?: boolean;
+  action?: OperationAuthAction;
+  targetId?: string;
+  label?: string;
+  pattern?: HapticPattern;
 }
 
 export type NativeBridgeInvokeResult =
@@ -137,11 +211,16 @@ export type NativeBridgeInvokeResult =
   | BridgeAckResult
   | RevokeCredentialResult
   | PushRegistrationReport
+  | NotificationPermissionState
   | QrDecodeResult
   | HarmonyPeerRecord
   | HarmonyUpdateCheckResult
   | DevicePreferencesState
   | DevicePreferencesUpdateResult
+  | ArtifactPreviewResult
+  | ArtifactDownloadResult
+  | ArtifactShareResult
+  | HapticResult
   | PersistedConsoleMeta[]
   | string
   | null;
@@ -190,6 +269,7 @@ export interface UserAuthApiLike {
   AuthTrustLevel?: AuthTrustLevelTable;
   UserAuthResultCode?: UserAuthResultCodeTable;
   getUserAuthInstance?: (authParam: UserAuthParamLike, widgetParam: UserAuthWidgetParamLike) => UserAuthInstanceLike;
+  getAvailableStatus?: (authType: number, authTrustLevel: number) => number | void | Promise<number | void>;
 }
 
 export interface AssetTagTable {
@@ -227,6 +307,25 @@ export interface PushApiLike {
   getToken?: () => Promise<string>;
 }
 
+export interface NotificationManagerApiLike {
+  isNotificationEnabled?: () => Promise<boolean>;
+  requestEnableNotification?: (context?: common.UIAbilityContext) => Promise<void>;
+}
+
+class NotificationKitAdapter implements NotificationManagerApiLike {
+  async isNotificationEnabled(): Promise<boolean> {
+    return notificationManager.isNotificationEnabled();
+  }
+
+  async requestEnableNotification(context?: common.UIAbilityContext): Promise<void> {
+    if (context) {
+      await notificationManager.requestEnableNotification(context);
+    } else {
+      await notificationManager.requestEnableNotification();
+    }
+  }
+}
+
 export interface ScanOptionsLike {
   scanTypes: number[];
   enableMultiMode?: boolean;
@@ -254,6 +353,64 @@ export interface DetectScanOptionsLike {
 
 export interface DetectBarcodeApiLike {
   decode?: (inputImage: DetectInputImageLike, options: DetectScanOptionsLike) => Promise<ScanResultItemLike[]>;
+}
+
+
+export interface ArtifactActionInput {
+  sessionId: string;
+  path: string;
+}
+
+export interface ValidatedArtifactInput {
+  sessionId: string;
+  path: string;
+}
+
+export interface ArtifactPreviewResult {
+  ok: boolean;
+  kind?: string;
+  mimeType?: string;
+  content?: string;
+  name?: string;
+  error?: string;
+}
+
+export interface ArtifactDownloadResult {
+  ok: boolean;
+  saved?: boolean;
+  cancelled?: boolean;
+  fileName?: string;
+  error?: string;
+}
+
+export interface ArtifactSaveResult {
+  saved: boolean;
+  cancelled?: boolean;
+  fileName?: string;
+}
+
+export interface ArtifactShareResult {
+  ok: boolean;
+  shared: boolean;
+  cancelled?: boolean;
+  fileName?: string;
+  uri?: string;
+  utd?: string;
+  error?: string;
+}
+
+export type SaveArtifactFn = (fileName: string, bytes: Uint8Array) => Promise<ArtifactSaveResult>;
+export type ShareArtifactFn = (fileName: string, bytes: Uint8Array, mimeType: string) => Promise<ArtifactShareResult>;
+
+export interface ShareArtifactOptions {
+  abilityContext?: common.UIAbilityContext;
+  shareImpl?: ShareArtifactFn;
+}
+
+interface ArtifactBytesFetchOutcome {
+  ok: boolean;
+  bytes?: Uint8Array;
+  error?: string;
 }
 
 export interface PhotoSelectOptionsLike {
@@ -289,8 +446,11 @@ export interface NativeCapabilitiesDeps {
   abilityContext?: common.UIAbilityContext;
   tunnelClient?: HarmonyTunnelClient;
   userAuthApi?: UserAuthApiLike;
+  preferencesApi?: PreferencesApiLike;
+  hasSystemCredential?: () => boolean | Promise<boolean>;
   assetApi?: AssetApiLike;
   pushApi?: PushApiLike;
+  notificationApi?: NotificationManagerApiLike;
   scanBarcodeApi?: ScanBarcodeApiLike;
   detectBarcodeApi?: DetectBarcodeApiLike;
   pickerApi?: PickerApiLike;
@@ -298,6 +458,7 @@ export interface NativeCapabilitiesDeps {
   biometricVerify?: () => Promise<BiometricAuthResult>;
   scanBarcodeImpl?: () => Promise<string[]>;
   pickQrImpl?: () => Promise<string[]>;
+  saveArtifactImpl?: SaveArtifactFn;
 }
 
 export interface NativeCapabilitiesBridge {
@@ -305,19 +466,35 @@ export interface NativeCapabilitiesBridge {
   isTrustedMainFrame: (frame: BridgeFrameContext | null | undefined) => boolean;
   assertTrustedMainFrame: (frame: BridgeFrameContext | null | undefined) => void;
   canAccess: () => boolean;
+  ready: Promise<void>;
+  getStartupLockState: () => StartupLockSnapshot;
+  getFontScale: () => number;
   getCachedDeviceToken: (consoleId: string) => string | null;
   hydrateConsoleCredential: (consoleId: string) => Promise<string | null>;
   authenticateBiometric: (frame: BridgeFrameContext) => Promise<BiometricAuthResult>;
+  verifySystemAuth: (frame: BridgeFrameContext, title?: string) => Promise<BiometricAuthResult>;
+  authenticateOperationBiometric: (frame: BridgeFrameContext, req: OperationAuthRequest) => Promise<BiometricAuthResult>;
   storeConsoleCredential: (frame: BridgeFrameContext, consoleId: string, deviceToken: string) => Promise<BridgeAckResult>;
   readConsoleCredential: (frame: BridgeFrameContext, consoleId: string) => Promise<string | null>;
   storeConsoleCatalog: (frame: BridgeFrameContext, consoles: PersistedConsoleMeta[]) => Promise<BridgeAckResult>;
   readConsoleCatalog: (frame: BridgeFrameContext) => Promise<PersistedConsoleMeta[]>;
   revokeConsoleCredential: (frame: BridgeFrameContext, consoleId: string) => Promise<RevokeCredentialResult>;
   registerPushToken: (frame: BridgeFrameContext, consoleId: string, pushToken?: string) => Promise<PushRegistrationReport>;
+  getNotificationPermission: (frame: BridgeFrameContext) => Promise<NotificationPermissionState>;
+  requestNotificationPermission: (frame: BridgeFrameContext) => Promise<NotificationPermissionState>;
   scanQrCode: (frame: BridgeFrameContext) => Promise<QrDecodeResult>;
   pickQrFromGallery: (frame: BridgeFrameContext) => Promise<QrDecodeResult>;
   pairWifiSixDigit: (frame: BridgeFrameContext, input: WifiPairInput) => Promise<HarmonyPeerRecord>;
   checkHarmonyUpdate: (frame: BridgeFrameContext, consoleId: string, currentVersion?: string) => Promise<HarmonyUpdateCheckResult>;
+  readArtifactPreview: (frame: BridgeFrameContext, consoleId: string, input: ArtifactActionInput) => Promise<ArtifactPreviewResult>;
+  downloadArtifact: (frame: BridgeFrameContext, consoleId: string, input: ArtifactActionInput) => Promise<ArtifactDownloadResult>;
+  shareArtifact: (
+    frame: BridgeFrameContext,
+    consoleId: string,
+    input: ArtifactActionInput,
+    options?: ShareArtifactOptions,
+  ) => Promise<ArtifactShareResult>;
+  triggerHaptic: (frame: BridgeFrameContext, pattern: HapticPattern, api?: VibratorApiLike) => Promise<HapticResult>;
   getDevicePreferences: (frame: BridgeFrameContext) => Promise<DevicePreferencesState>;
   setDevicePreferences: (frame: BridgeFrameContext, prefs: NativeBridgeInvokeParams) => Promise<DevicePreferencesUpdateResult>;
   invoke: (frame: BridgeFrameContext, method: string, params?: NativeBridgeInvokeParams) => Promise<NativeBridgeInvokeResult>;
@@ -361,6 +538,274 @@ export function decodeHarmonyBindQr(candidates: string[]): QrDecodeResult {
   return okRes;
 }
 
+
+const ARTIFACT_SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const ARTIFACT_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.pdf': 'application/pdf',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.m4v': 'video/mp4',
+};
+const ARTIFACT_MAX_PREVIEW_BYTES = 20 * 1024 * 1024;
+const ARTIFACT_MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024;
+const ARTIFACT_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+
+function readResponseHeader(res: HarmonyHttpResponse, name: string): string {
+  let found = '';
+  const headers = res.headers;
+  if (headers && headers.forEach) {
+    headers.forEach((value: string, key: string) => {
+      if (key.toLowerCase() === name) found = value;
+    });
+  }
+  return found;
+}
+
+// "bytes 0-8388607/134217728" → 134217728；解析不出返回 0。
+function parseContentRangeTotal(value: string): number {
+  const slash = value.lastIndexOf('/');
+  if (slash < 0) return 0;
+  const total = Number(value.slice(slash + 1).trim());
+  return Number.isSafeInteger(total) && total > 0 ? total : 0;
+}
+
+function parsePositiveContentLength(res: HarmonyHttpResponse): number {
+  const raw = readResponseHeader(res, 'content-length').trim();
+  if (!raw) return 0;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+}
+
+let harmonyShareContextProvider: (() => common.UIAbilityContext | undefined) | null = null;
+
+export function setHarmonyShareContextProvider(provider: (() => common.UIAbilityContext | undefined) | null): void {
+  harmonyShareContextProvider = provider;
+}
+
+export function sanitizeShareFileName(rawName: string): string {
+  const base = String(rawName ?? '').split('/').pop()?.split('\\').pop() ?? '';
+  const cleaned = base.replace(/[\x00-\x1f\x7f<>:"|?*]/g, '_').trim();
+  if (!cleaned || cleaned === '.' || cleaned === '..') return 'artifact.bin';
+  return cleaned.length > 180 ? cleaned.slice(0, 180) : cleaned;
+}
+
+function resolveUniformDataType(fileName: string): string {
+  const lower = fileName.toLowerCase();
+  const dot = lower.lastIndexOf('.');
+  const ext = dot >= 0 ? lower.slice(dot) : '';
+  if (ext && typeof uniformTypeDescriptor.getUniformDataTypeByFilenameExtension === 'function') {
+    try {
+      const detected = String(uniformTypeDescriptor.getUniformDataTypeByFilenameExtension(ext) ?? '').trim();
+      if (detected) return detected;
+    } catch {
+      // 回落通用文件类型
+    }
+  }
+  return uniformTypeDescriptor.UniformDataType?.FILE ?? 'general.file';
+}
+
+export async function shareArtifactBytes(
+  fileName: string,
+  bytes: Uint8Array,
+  mimeType: string,
+  options?: ShareArtifactOptions,
+): Promise<ArtifactShareResult> {
+  const safeName = sanitizeShareFileName(fileName);
+  if (options?.shareImpl) {
+    return options.shareImpl(safeName, bytes, mimeType);
+  }
+  const abilityContext = options?.abilityContext ?? (harmonyShareContextProvider ? harmonyShareContextProvider() : undefined);
+  if (!abilityContext || typeof systemShare.ShareController !== 'function' || typeof systemShare.SharedData !== 'function') {
+    const unavailable: ArtifactShareResult = { ok: false, shared: false, fileName: safeName, error: 'SHARE_KIT_UNAVAILABLE' };
+    return unavailable;
+  }
+  const baseDir = String(abilityContext.tempDir || abilityContext.cacheDir || '').replace(/\/+$/, '');
+  if (!baseDir) {
+    const noDir: ArtifactShareResult = { ok: false, shared: false, fileName: safeName, error: 'SHARE_TEMP_DIR_UNAVAILABLE' };
+    return noDir;
+  }
+  const tempPath = `${baseDir}/nomoto-share-${Date.now()}-${safeName}`;
+  try {
+    const opened = fileIo.openSync(tempPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+    try {
+      fileIo.writeSync(opened.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+    } finally {
+      fileIo.closeSync(opened);
+    }
+    const utd = resolveUniformDataType(safeName);
+    const uri = fileUri.getUriFromPath(tempPath);
+    const record: systemShare.SharedRecord = {
+      utd: utd,
+      uri: uri,
+      title: safeName,
+      label: safeName,
+    };
+    const sharedData = new systemShare.SharedData(record);
+    const controller = new systemShare.ShareController(sharedData);
+    const showOpts: systemShare.ShareControllerOptions = {
+      previewMode: systemShare.SharePreviewMode.DEFAULT,
+      selectionMode: systemShare.SelectionMode.SINGLE,
+    };
+    await controller.show(abilityContext, showOpts);
+    const okRes: ArtifactShareResult = { ok: true, shared: true, fileName: safeName, uri: uri, utd: utd };
+    return okRes;
+  } catch (err) {
+    const code = Number((err as BusinessError)?.code ?? 0);
+    if (code === 13900042 || code === 201) {
+      const cancelledRes: ArtifactShareResult = { ok: true, shared: false, cancelled: true, fileName: safeName };
+      return cancelledRes;
+    }
+    const failedRes: ArtifactShareResult = {
+      ok: false,
+      shared: false,
+      fileName: safeName,
+      error: String((err as Error)?.message ?? 'SHARE_ARTIFACT_FAILED'),
+    };
+    return failedRes;
+  }
+}
+
+async function waitHapticGapMs(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setTimeout(() => { resolve(); }, ms);
+  });
+}
+
+async function triggerSingleVibration(duration: number, api?: VibratorApiLike): Promise<boolean> {
+  if (api && typeof api.startVibration === 'function') {
+    const effect: VibrateTimeEffectLike = { type: 'time', duration: duration };
+    const attr: VibrateAttributeLike = { id: 0, usage: 'touch' };
+    await api.startVibration(effect, attr);
+    return true;
+  }
+  if (typeof vibrator.startVibration !== 'function') return false;
+  const nativeEffect: vibrator.VibrateTime = { type: 'time', duration: duration };
+  const nativeAttr: vibrator.VibrateAttribute = { id: 0, usage: 'touch' };
+  await vibrator.startVibration(nativeEffect, nativeAttr);
+  return true;
+}
+
+export async function triggerHapticFeedback(pattern: HapticPattern, api?: VibratorApiLike): Promise<HapticResult> {
+  const normalized: HapticPattern = pattern === 'error' ? 'error' : 'success';
+  try {
+    if (normalized === 'success') {
+      const ran = await triggerSingleVibration(25, api);
+      const okOne: HapticResult = {
+        ok: ran,
+        pattern: 'success',
+        pulses: ran ? 1 : 0,
+        error: ran ? undefined : 'VIBRATOR_UNAVAILABLE',
+      };
+      return okOne;
+    }
+    const first = await triggerSingleVibration(35, api);
+    if (!first) {
+      const noVib: HapticResult = { ok: false, pattern: 'error', pulses: 0, error: 'VIBRATOR_UNAVAILABLE' };
+      return noVib;
+    }
+    await waitHapticGapMs(65);
+    await triggerSingleVibration(35, api);
+    const okTwo: HapticResult = { ok: true, pattern: 'error', pulses: 2 };
+    return okTwo;
+  } catch (err) {
+    const failed: HapticResult = {
+      ok: false,
+      pattern: normalized,
+      pulses: 0,
+      error: String((err as Error)?.message ?? 'VIBRATOR_FAILED'),
+    };
+    return failed;
+  }
+}
+
+export function formatOperationAuthTitle(req: OperationAuthRequest): string {
+  if (req.label && req.label.trim()) {
+    return `验证面容、指纹或锁屏密码以${req.label.trim()}`;
+  }
+  return req.action === 'dag-cancel'
+    ? '验证面容、指纹或锁屏密码以取消运行'
+    : '验证面容、指纹或锁屏密码以放行计划';
+}
+
+export function validateArtifactActionInput(input: ArtifactActionInput): ValidatedArtifactInput {
+  const sessionId = String(input?.sessionId ?? '').trim();
+  if (!ARTIFACT_SESSION_RE.test(sessionId)) {
+    throw new Error('INVALID_ARTIFACT_SESSION');
+  }
+  const relPath = String(input?.path ?? '').trim();
+  if (
+    !relPath || relPath.length > 512 || relPath.startsWith('/') || relPath.startsWith('\\')
+    || relPath.includes('\\') || /%2e|%2f|%5c|%25/i.test(relPath) || /[\x00-\x1f\x7f]/.test(relPath)
+  ) {
+    throw new Error('INVALID_ARTIFACT_PATH');
+  }
+  const segments = relPath.split('/');
+  for (let i = 0; i < segments.length; i += 1) {
+    if (!segments[i] || segments[i] === '.' || segments[i] === '..') {
+      throw new Error('INVALID_ARTIFACT_PATH');
+    }
+  }
+  const out: ValidatedArtifactInput = { sessionId: sessionId, path: relPath };
+  return out;
+}
+
+export function artifactMimeForPath(relPath: string): string {
+  const lower = relPath.toLowerCase();
+  const dot = lower.lastIndexOf('.');
+  const ext = dot >= 0 ? lower.slice(dot) : '';
+  return ARTIFACT_MIME_BY_EXT[ext] ?? '';
+}
+
+export function encodeHarmonyBase64(bytes: Uint8Array): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    out += alphabet.charAt(b0 >> 2);
+    out += alphabet.charAt((b0 & 3) << 4 | (b1 >> 4));
+    out += i + 1 < bytes.length ? alphabet.charAt((b1 & 15) << 2 | (b2 >> 6)) : '=';
+    out += i + 2 < bytes.length ? alphabet.charAt(b2 & 63) : '=';
+  }
+  return out;
+}
+
+async function defaultSaveArtifact(fileName: string, bytes: Uint8Array): Promise<ArtifactSaveResult> {
+  try {
+    const docPicker = new picker.DocumentViewPicker();
+    const saveOpts = new picker.DocumentSaveOptions();
+    saveOpts.newFileNames = [fileName];
+    const uris = await docPicker.save(saveOpts);
+    const uri = String(uris?.[0] ?? '').trim();
+    if (!uri) {
+      const cancelledRes: ArtifactSaveResult = { saved: false, cancelled: true, fileName: fileName };
+      return cancelledRes;
+    }
+    const file = fileIo.openSync(uri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+    try {
+      fileIo.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+    } finally {
+      fileIo.closeSync(file);
+    }
+    const okRes: ArtifactSaveResult = { saved: true, fileName: fileName };
+    return okRes;
+  } catch (err) {
+    const code = Number((err as BusinessError)?.code ?? 0);
+    if (code === 13900042 || code === 201) {
+      const cancelledRes: ArtifactSaveResult = { saved: false, cancelled: true, fileName: fileName };
+      return cancelledRes;
+    }
+    throw new Error('SAVE_ARTIFACT_FAILED');
+  }
+}
+
 function assetAliasForConsole(consoleId: string): Uint8Array {
   return encodeHarmonyUtf8(`nomoto.console.${consoleId}`);
 }
@@ -383,7 +828,7 @@ function normalizeClassification(raw: string | undefined): HarmonySelfClassifica
   return null;
 }
 
-async function verifyWithInjectedUserAuth(api: UserAuthApiLike): Promise<BiometricAuthResult> {
+async function verifyWithInjectedUserAuth(api: UserAuthApiLike, title?: string): Promise<BiometricAuthResult> {
   if (typeof api.getUserAuthInstance !== 'function') {
     const unavailable: BiometricAuthResult = { ok: false, method: 'FACE', error: 'USER_AUTH_UNAVAILABLE' };
     return unavailable;
@@ -396,6 +841,7 @@ async function verifyWithInjectedUserAuth(api: UserAuthApiLike): Promise<Biometr
   const successCode = api.UserAuthResultCode?.SUCCESS ?? 12500000;
   const challenge = buildAuthChallengeBytes();
   const getAuth = api.getUserAuthInstance;
+  const widgetTitle = title && title.trim() ? title.trim() : '验证面容、指纹或锁屏密码以解锁 NoMoTo';
 
   return new Promise<BiometricAuthResult>((resolve) => {
     let settled = false;
@@ -415,7 +861,7 @@ async function verifyWithInjectedUserAuth(api: UserAuthApiLike): Promise<Biometr
         authType: [faceType, fingerType, pinType],
         authTrustLevel: trustLevel,
       };
-      const widgetParam: UserAuthWidgetParamLike = { title: '验证面容、指纹或锁屏密码以解锁 NoMoTo' };
+      const widgetParam: UserAuthWidgetParamLike = { title: widgetTitle };
       const instance = getAuth(authParam, widgetParam);
       const cb: UserAuthCallbackLike = {
         onResult: (res: UserAuthResultLike): void => {
@@ -451,8 +897,9 @@ async function verifyWithInjectedUserAuth(api: UserAuthApiLike): Promise<Biometr
   });
 }
 
-async function verifyWithNativeUserAuthKit(): Promise<BiometricAuthResult> {
+async function verifyWithNativeUserAuthKit(title?: string): Promise<BiometricAuthResult> {
   const challenge = buildAuthChallengeBytes();
+  const widgetTitle = title && title.trim() ? title.trim() : '验证面容、指纹或锁屏密码以解锁 NoMoTo';
   let instance: userAuth.UserAuthInstance;
   try {
     const authParam: userAuth.AuthParam = {
@@ -460,7 +907,7 @@ async function verifyWithNativeUserAuthKit(): Promise<BiometricAuthResult> {
       authType: [userAuth.UserAuthType.FACE, userAuth.UserAuthType.FINGERPRINT, userAuth.UserAuthType.PIN],
       authTrustLevel: userAuth.AuthTrustLevel.ATL3,
     };
-    const widgetParam: userAuth.WidgetParam = { title: '验证面容、指纹或锁屏密码以解锁 NoMoTo' };
+    const widgetParam: userAuth.WidgetParam = { title: widgetTitle };
     instance = userAuth.getUserAuthInstance(authParam, widgetParam);
   } catch {
     // 缺少真实系统生物识别 Kit 时严格 fail-closed，绝不默认放行
@@ -510,6 +957,24 @@ async function verifyWithNativeUserAuthKit(): Promise<BiometricAuthResult> {
   });
 }
 
+// 操作级系统生物识别/系统锁屏密码复核：放行计划、取消运行必须走系统级即时核验，
+// 绝不以应用解锁态或应用自建 PIN 替代；未录生物识别时由系统 UserAuthType.PIN（系统锁屏密码）兜底。
+export async function verifyOperationWithSystemAuth(
+  req: OperationAuthRequest,
+  userAuthApi?: UserAuthApiLike,
+): Promise<BiometricAuthResult> {
+  const cleanTarget = String(req?.targetId ?? '').trim();
+  if (!cleanTarget || (req?.action !== 'approve-plan' && req?.action !== 'dag-cancel')) {
+    const invalid: BiometricAuthResult = { ok: false, method: 'FACE', error: 'INVALID_OPERATION_AUTH_REQUEST' };
+    return invalid;
+  }
+  const title = formatOperationAuthTitle(req);
+  if (userAuthApi) {
+    return verifyWithInjectedUserAuth(userAuthApi, title);
+  }
+  return verifyWithNativeUserAuthKit(title);
+}
+
 export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): NativeCapabilitiesBridge {
   let installIdPromise: Promise<string> | null = null;
 
@@ -539,9 +1004,23 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
   };
   // 仅用于已从硬件 AssetStore 读取/写入后的同步协议桥头部注入缓存；持久化权威源始终为硬件 AssetStoreKit
   const hydratedTokenCache = new Map<string, string>();
+  const STARTUP_PREFS_NAME = 'nomoto_startup_lock';
+  const KEY_LOCK_ENABLED = 'startupLockEnabled';
+  const KEY_PROMPTED_VERSION = 'startupLockPromptedVersion';
+  const KEY_FONT_SCALE = 'fontScale';
+  const SUPPORTED_FONT_SCALES: number[] = [0.95, 1, 1.15, 1.25, 1.35];
   let unlocked = false;
-  let biometricEnabled = true;
+  let startupLockEnabled = false;
+  let startupLockPromptedVersion = '';
+  let startupPrefsLoaded = false;
   let fontScale = 1;
+  const memPrefsMap = new Map<string, PreferenceValue>();
+  const memPrefsStore: PreferencesStoreLike = {
+    get: async (key: string, defValue: PreferenceValue): Promise<PreferenceValue> => memPrefsMap.has(key) ? (memPrefsMap.get(key) as PreferenceValue) : defValue,
+    put: async (key: string, value: PreferenceValue): Promise<void> => { memPrefsMap.set(key, value); },
+    flush: async (): Promise<void> => {},
+  };
+  let prefsStore: PreferencesStoreLike = memPrefsStore;
   let harmonySelfClassification: HarmonySelfClassification = 'unconfigured';
 
   const injectedAsset = deps?.assetApi;
@@ -668,11 +1147,11 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
   };
 
   const canAccess = (): boolean => {
-    return !biometricEnabled || unlocked;
+    return startupPrefsLoaded && (!startupLockEnabled || unlocked);
   };
 
   const getCachedDeviceToken = (consoleId: string): string | null => {
-    if (biometricEnabled && !unlocked) return null;
+    if (!startupPrefsLoaded || (startupLockEnabled && !unlocked)) return null;
     return hydratedTokenCache.get(String(consoleId ?? '').trim()) ?? null;
   };
 
@@ -682,22 +1161,160 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     return readHardwareCredential(cleanId);
   };
 
+  const performSystemAuth = async (title?: string): Promise<BiometricAuthResult> => {
+    if (deps?.biometricVerify) return deps.biometricVerify();
+    if (deps?.userAuthApi) return verifyWithInjectedUserAuth(deps.userAuthApi, title);
+    return verifyWithNativeUserAuthKit(title);
+  };
+
+  const isPermissionDeniedError = (err: Error): boolean => {
+    const code = Number((err as BusinessError)?.code || 0);
+    return code === 201;
+  };
+
+  const checkSystemCredential = async (): Promise<boolean> => {
+    if (deps?.hasSystemCredential) {
+      try { return Boolean(await deps.hasSystemCredential()); } catch { return true; }
+    }
+    const trustLevel = deps?.userAuthApi?.AuthTrustLevel?.ATL3 ?? 30000;
+    const pinType = deps?.userAuthApi?.UserAuthType?.PIN ?? 1;
+    const fingerType = deps?.userAuthApi?.UserAuthType?.FINGERPRINT ?? 4;
+    const faceType = deps?.userAuthApi?.UserAuthType?.FACE ?? 2;
+    const types: number[] = [pinType, fingerType, faceType];
+    if (deps?.userAuthApi && typeof deps.userAuthApi.getAvailableStatus === 'function') {
+      const fn = deps.userAuthApi.getAvailableStatus;
+      for (let i = 0; i < types.length; i += 1) {
+        try {
+          const out = await fn(types[i], trustLevel);
+          return typeof out === 'number' ? out === 0 : true;
+        } catch (err) {
+          if (isPermissionDeniedError(err as Error)) return true;
+        }
+      }
+      return false;
+    }
+    const nativeTypes: userAuth.UserAuthType[] = [userAuth.UserAuthType.PIN, userAuth.UserAuthType.FINGERPRINT, userAuth.UserAuthType.FACE];
+    for (let i = 0; i < nativeTypes.length; i += 1) {
+      try { userAuth.getAvailableStatus(nativeTypes[i], userAuth.AuthTrustLevel.ATL3); return true; }
+      catch (err) { if (isPermissionDeniedError(err as Error)) return true; }
+    }
+    return false;
+  };
+
+  const openPreferencesStore = async (): Promise<PreferencesStoreLike | null> => {
+    if (deps?.preferencesApi) {
+      try { return await deps.preferencesApi.open(); } catch (err) { console.error('[startup-prefs] open failed', String((err as Error)?.message || err)); return null; }
+    }
+    if (deps?.abilityContext || deps?.context) {
+      try {
+        const ctx = (deps.abilityContext || deps.context) as common.UIAbilityContext;
+        const opt: PreferencesOptionsLike = { name: STARTUP_PREFS_NAME };
+        const raw = await preferences.getPreferences(ctx, opt);
+        const adapter: PreferencesStoreLike = {
+          get: async (key: string, defValue: PreferenceValue): Promise<PreferenceValue> => {
+            const v = await raw.get(key, defValue);
+            return (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') ? v : defValue;
+          },
+          put: async (key: string, value: PreferenceValue): Promise<void> => { await raw.put(key, value); },
+          flush: async (): Promise<void> => { await raw.flush(); },
+        };
+        return adapter;
+      } catch (err) {
+        console.error('[startup-prefs] native open failed', String((err as Error)?.message || err));
+        return null;
+      }
+    }
+    return null;
+  };
+
+  const loadStartupPreferences = async (): Promise<void> => {
+    const opened = await openPreferencesStore();
+    if (opened) prefsStore = opened;
+    try {
+      const enabledVal = await prefsStore.get(KEY_LOCK_ENABLED, false);
+      const promptVal = await prefsStore.get(KEY_PROMPTED_VERSION, '');
+      const fontVal = await prefsStore.get(KEY_FONT_SCALE, 1);
+      startupLockEnabled = typeof enabledVal === 'boolean' ? enabledVal : false;
+      startupLockPromptedVersion = typeof promptVal === 'string' ? promptVal : '';
+      fontScale = typeof fontVal === 'number' && SUPPORTED_FONT_SCALES.indexOf(fontVal) >= 0 ? fontVal : 1;
+    } catch (err) {
+      // 读取持久化失败按关闭处理（宁可默认不锁也不把人锁死），记日志。
+      console.error('[startup-prefs] read failed, fallback to unlocked default', String((err as Error)?.message || err));
+      startupLockEnabled = false;
+      startupLockPromptedVersion = '';
+      fontScale = 1;
+    }
+    startupPrefsLoaded = true;
+  };
+
+  const persistStartupPreferences = async (enabled: boolean, prompted: string, scale: number): Promise<boolean> => {
+    try {
+      await prefsStore.put(KEY_LOCK_ENABLED, enabled);
+      await prefsStore.put(KEY_PROMPTED_VERSION, prompted);
+      await prefsStore.put(KEY_FONT_SCALE, scale);
+      await prefsStore.flush();
+      return true;
+    } catch (err) {
+      console.error('[startup-prefs] write failed', String((err as Error)?.message || err));
+      return false;
+    }
+  };
+
+  const startupPrefsReady = loadStartupPreferences();
+
+  const getStartupLockState = (): StartupLockSnapshot => {
+    const snap: StartupLockSnapshot = {
+      ready: startupPrefsLoaded,
+      enabled: startupLockEnabled,
+      promptedVersion: startupLockPromptedVersion,
+      fontScale: fontScale,
+    };
+    return snap;
+  };
+
+  const getFontScale = (): number => fontScale;
+
+  const verifySystemAuth = async (frame: BridgeFrameContext, title?: string): Promise<BiometricAuthResult> => {
+    assertTrustedMainFrame(frame);
+    return performSystemAuth(title);
+  };
+
   const authenticateBiometric = async (frame: BridgeFrameContext): Promise<BiometricAuthResult> => {
     assertTrustedMainFrame(frame);
-    let res: BiometricAuthResult;
-    if (deps?.biometricVerify) {
-      res = await deps.biometricVerify();
-    } else if (deps?.userAuthApi) {
-      res = await verifyWithInjectedUserAuth(deps.userAuthApi);
-    } else {
-      res = await verifyWithNativeUserAuthKit();
-    }
+    await startupPrefsReady;
+    const res = await performSystemAuth();
     unlocked = Boolean(res.ok);
     if (res.error) {
       const outWithErr: BiometricAuthResult = { ok: unlocked, method: res.method ?? 'FACE', error: res.error };
       return outWithErr;
     }
     const out: BiometricAuthResult = { ok: unlocked, method: res.method ?? 'FACE' };
+    return out;
+  };
+
+  const authenticateOperationBiometric = async (
+    frame: BridgeFrameContext,
+    req: OperationAuthRequest,
+  ): Promise<BiometricAuthResult> => {
+    assertTrustedMainFrame(frame);
+    const cleanTarget = String(req?.targetId ?? '').trim();
+    if (!cleanTarget || (req?.action !== 'approve-plan' && req?.action !== 'dag-cancel')) {
+      const invalid: BiometricAuthResult = { ok: false, method: 'FACE', error: 'INVALID_OPERATION_AUTH_REQUEST' };
+      return invalid;
+    }
+    let res: BiometricAuthResult;
+    if (deps?.userAuthApi) {
+      res = await verifyOperationWithSystemAuth(req, deps.userAuthApi);
+    } else if (deps?.biometricVerify) {
+      res = await deps.biometricVerify();
+    } else {
+      res = await verifyOperationWithSystemAuth(req);
+    }
+    if (res.error) {
+      const outWithErr: BiometricAuthResult = { ok: Boolean(res.ok), method: res.method ?? 'FACE', error: res.error };
+      return outWithErr;
+    }
+    const out: BiometricAuthResult = { ok: Boolean(res.ok), method: res.method ?? 'FACE' };
     return out;
   };
 
@@ -758,6 +1375,65 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     return out;
   };
 
+  const queryNotificationEnabled = async (): Promise<boolean> => {
+    if (deps?.notificationApi && typeof deps.notificationApi.isNotificationEnabled === 'function') {
+      return Boolean(await deps.notificationApi.isNotificationEnabled());
+    }
+    if (typeof notificationManager.isNotificationEnabled === 'function') {
+      return Boolean(await notificationManager.isNotificationEnabled());
+    }
+    return false;
+  };
+
+  const getNotificationPermission = async (frame: BridgeFrameContext): Promise<NotificationPermissionState> => {
+    assertTrustedMainFrame(frame);
+    try {
+      const enabled = await queryNotificationEnabled();
+      const out: NotificationPermissionState = { ok: true, enabled: enabled };
+      return out;
+    } catch (err) {
+      const failed: NotificationPermissionState = {
+        ok: false,
+        enabled: false,
+        error: String((err as Error)?.message ?? 'NOTIFICATION_QUERY_FAILED'),
+      };
+      return failed;
+    }
+  };
+
+  const requestNotificationPermission = async (frame: BridgeFrameContext): Promise<NotificationPermissionState> => {
+    assertTrustedMainFrame(frame);
+    // ArkTS 禁止把 Kit 命名空间当对象赋值（arkts-no-ns-as-obj），用类实例适配器包装默认 notificationManager 调用。
+    const api: NotificationManagerApiLike = deps?.notificationApi ?? new NotificationKitAdapter();
+    if (typeof api.requestEnableNotification !== 'function') {
+      const unavailable: NotificationPermissionState = { ok: false, enabled: false, error: 'NOTIFICATION_KIT_UNAVAILABLE' };
+      return unavailable;
+    }
+    try {
+      if (deps?.abilityContext) {
+        await api.requestEnableNotification(deps.abilityContext);
+      } else {
+        await api.requestEnableNotification();
+      }
+      const enabled = await queryNotificationEnabled();
+      const out: NotificationPermissionState = { ok: true, enabled: enabled };
+      return out;
+    } catch (err) {
+      let enabled = false;
+      try {
+        enabled = await queryNotificationEnabled();
+      } catch {
+        // 查询失败时按未开启返回，绝不向壳层抛未捕获异常
+      }
+      const denied: NotificationPermissionState = {
+        ok: false,
+        enabled: enabled,
+        error: String((err as Error)?.message ?? 'NOTIFICATION_REQUEST_FAILED'),
+      };
+      return denied;
+    }
+  };
+
   const registerPushToken = async (
     frame: BridgeFrameContext,
     consoleId: string,
@@ -778,6 +1454,17 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
         throw new Error('PUSH_TRANSPORT_UNAVAILABLE: 未绑定控制台通道，无法上报 PushKit 令牌');
       }
       throw new Error('INVALID_PUSH_TOKEN');
+    }
+    if (deps?.tunnelClient && !deps?.sendPushRegistration) {
+      const peer = deps.tunnelClient.getPeer(cleanId);
+      if (!peer || peer.revoked || !peer.deviceToken) {
+        const invalidCred: PushRegistrationReport = {
+          ok: false,
+          platform: HARMONY_PUSH_PLATFORM,
+          harmonySelfClassification: harmonySelfClassification,
+        };
+        return invalidCred;
+      }
     }
     const payload: PushRegistrationPayload = { token: pushToken, platform: 'harmony', consoleId: cleanId };
     if (deps?.sendPushRegistration) {
@@ -807,10 +1494,12 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       } catch {
         rawText = '{}';
       }
+      let harmonyConfigured: boolean | undefined = undefined;
       try {
         const body: PushTokenUpstreamBody = JSON.parse(rawText || '{}') as PushTokenUpstreamBody;
         const normalized = normalizeClassification(body.harmonySelfClassification);
         if (normalized) harmonySelfClassification = normalized;
+        if (typeof body.harmonyPushConfigured === 'boolean') harmonyConfigured = body.harmonyPushConfigured;
       } catch {
         // ignore malformed upstream body
       }
@@ -819,6 +1508,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
         platform: HARMONY_PUSH_PLATFORM,
         harmonySelfClassification: harmonySelfClassification,
       };
+      if (harmonyConfigured !== undefined) out.harmonyPushConfigured = harmonyConfigured;
       return out;
     }
     throw new Error('PUSH_TRANSPORT_UNAVAILABLE: 未绑定控制台通道，无法上报 PushKit 令牌');
@@ -938,10 +1628,11 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
 
   const getDevicePreferences = async (frame: BridgeFrameContext): Promise<DevicePreferencesState> => {
     assertTrustedMainFrame(frame);
+    await startupPrefsReady;
     const state: DevicePreferencesState = {
       platform: HARMONY_PUSH_PLATFORM,
       bundleName: 'cool.autoloop.console.hm',
-      biometricEnabled: biometricEnabled,
+      startupLockEnabled: startupLockEnabled,
       fontScale: fontScale,
       harmonySelfClassification: harmonySelfClassification,
     };
@@ -953,18 +1644,286 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     prefs: NativeBridgeInvokeParams,
   ): Promise<DevicePreferencesUpdateResult> => {
     assertTrustedMainFrame(frame);
-    if (typeof prefs.biometricEnabled === 'boolean') {
-      biometricEnabled = prefs.biometricEnabled;
+    await startupPrefsReady;
+    let nextEnabled = startupLockEnabled;
+    let nextPrompted = startupLockPromptedVersion;
+    const nextFont = typeof prefs.fontScale === 'number' && SUPPORTED_FONT_SCALES.indexOf(prefs.fontScale) >= 0 ? prefs.fontScale : fontScale;
+    let nextUnlocked = unlocked;
+
+    if (prefs.startupLockEnabled === true && !startupLockEnabled) {
+      const hasCredential = await checkSystemCredential();
+      if (!hasCredential) {
+        const noCred: DevicePreferencesUpdateResult = { ok: false, code: 'NO_SYSTEM_CREDENTIAL', error: '请先为设备设置锁屏密码', startupLockEnabled: false, fontScale: nextFont };
+        return noCred;
+      }
+      const auth = await performSystemAuth('开启启动锁验证');
+      if (!auth.ok) {
+        const authFail: DevicePreferencesUpdateResult = { ok: false, code: 'AUTH_FAILED', error: '未完成验证，启动锁未开启', startupLockEnabled: false, fontScale: nextFont };
+        return authFail;
+      }
+      nextEnabled = true;
+      nextPrompted = HARMONY_APP_VERSION;
+      nextUnlocked = true;
+    } else if (prefs.startupLockEnabled === false && startupLockEnabled) {
+      if (!canAccess()) {
+        const lockedErr: DevicePreferencesUpdateResult = { ok: false, code: 'LOCKED', error: '请先解锁后再关闭启动锁', startupLockEnabled: true, fontScale: nextFont };
+        return lockedErr;
+      }
+      nextEnabled = false;
+      nextPrompted = HARMONY_APP_VERSION;
+      nextUnlocked = true;
     }
-    if (typeof prefs.fontScale === 'number' && prefs.fontScale >= 0.85 && prefs.fontScale <= 1.35) {
-      fontScale = prefs.fontScale;
+    if (prefs.startupLockSkip === true && !nextEnabled) {
+      nextPrompted = HARMONY_APP_VERSION;
+      nextUnlocked = true;
     }
-    const updated: DevicePreferencesUpdateResult = {
-      ok: true,
-      biometricEnabled: biometricEnabled,
-      fontScale: fontScale,
-    };
+
+    const saved = await persistStartupPreferences(nextEnabled, nextPrompted, nextFont);
+    if (!saved) {
+      const saveErr: DevicePreferencesUpdateResult = { ok: false, code: 'SAVE_FAILED', error: '本机偏好保存失败，请重试', startupLockEnabled: startupLockEnabled, fontScale: fontScale };
+      return saveErr;
+    }
+    startupLockEnabled = nextEnabled;
+    startupLockPromptedVersion = nextPrompted;
+    fontScale = nextFont;
+    unlocked = nextUnlocked;
+    const updated: DevicePreferencesUpdateResult = { ok: true, startupLockEnabled: startupLockEnabled, fontScale: fontScale };
     return updated;
+  };
+
+  const readArtifactPreview = async (
+    frame: BridgeFrameContext,
+    consoleId: string,
+    input: ArtifactActionInput,
+  ): Promise<ArtifactPreviewResult> => {
+    assertTrustedMainFrame(frame);
+    const clean = validateArtifactActionInput(input);
+    const cleanId = String(consoleId ?? '').trim();
+    if (!cleanId || !deps?.tunnelClient) {
+      const unavailable: ArtifactPreviewResult = { ok: false, error: '控制台未连接' };
+      return unavailable;
+    }
+    const mime = artifactMimeForPath(clean.path);
+    const basePath = `/api/mobile/sessions/${encodeURIComponent(clean.sessionId)}`;
+    const queryPath = encodeURIComponent(clean.path);
+    try {
+      if (!mime) {
+        const textRes = await deps.tunnelClient.fetchForConsole(cleanId, `${basePath}/file?path=${queryPath}`);
+        if (!textRes.ok) {
+          const failText: ArtifactPreviewResult = { ok: false, error: `读取文本失败（${textRes.status}）` };
+          return failText;
+        }
+        const parsed = JSON.parse(await textRes.text()) as Record<string, string>;
+        const isHtml = /\.html?$/i.test(clean.path);
+        const textOut: ArtifactPreviewResult = {
+          ok: true,
+          kind: isHtml ? 'html' : 'text',
+          mimeType: isHtml ? 'text/html' : 'text/plain',
+          content: String(parsed?.content ?? ''),
+          name: String(parsed?.name ?? clean.path.split('/').pop() ?? ''),
+        };
+        return textOut;
+      }
+      const downloadUrl = `${basePath}/download?path=${queryPath}&inline=1`;
+      // 先查体积再决定是否拉正文：HEAD 零正文探测，不把 >20MB 文件整包读进内存；
+      // 旧版控制台若返回 404/405/501 或未带 content-length，再退 1 字节 Range 探测。
+      let knownLength = 0;
+      const headInit: HarmonyFetchInit = { method: 'HEAD' };
+      const headRes = await deps.tunnelClient.fetchForConsole(cleanId, downloadUrl, headInit);
+      if (headRes.ok) {
+        knownLength = parsePositiveContentLength(headRes);
+        if (knownLength > ARTIFACT_MAX_PREVIEW_BYTES) {
+          const tooLargeHead: ArtifactPreviewResult = { ok: false, error: '文件超过 20MB，请下载后查看' };
+          return tooLargeHead;
+        }
+      } else if (headRes.status !== 404 && headRes.status !== 405 && headRes.status !== 501) {
+        const failHead: ArtifactPreviewResult = { ok: false, error: `读取预览失败（${headRes.status}）` };
+        return failHead;
+      }
+      if (knownLength === 0) {
+        const probeHeaders: Record<string, string> = { 'range': 'bytes=0-0' };
+        const probeInit: HarmonyFetchInit = { method: 'GET', headers: probeHeaders };
+        const probeRes = await deps.tunnelClient.fetchForConsole(cleanId, downloadUrl, probeInit);
+        if (probeRes.status === 206) {
+          knownLength = parseContentRangeTotal(readResponseHeader(probeRes, 'content-range'));
+        } else if (probeRes.ok) {
+          knownLength = parsePositiveContentLength(probeRes);
+        } else if (probeRes.status !== 416) {
+          const failProbe: ArtifactPreviewResult = { ok: false, error: `读取预览失败（${probeRes.status}）` };
+          return failProbe;
+        }
+        if (knownLength > ARTIFACT_MAX_PREVIEW_BYTES) {
+          const tooLargeProbe: ArtifactPreviewResult = { ok: false, error: '文件超过 20MB，请下载后查看' };
+          return tooLargeProbe;
+        }
+      }
+      const binRes = await deps.tunnelClient.fetchForConsole(cleanId, downloadUrl);
+      if (!binRes.ok) {
+        const failBin: ArtifactPreviewResult = { ok: false, error: `读取预览失败（${binRes.status}）` };
+        return failBin;
+      }
+      const binLength = parsePositiveContentLength(binRes);
+      if (binLength > ARTIFACT_MAX_PREVIEW_BYTES) {
+        const tooLargeHeader: ArtifactPreviewResult = { ok: false, error: '文件超过 20MB，请下载后查看' };
+        return tooLargeHeader;
+      }
+      const bytes = new Uint8Array(await binRes.arrayBuffer());
+      if (bytes.byteLength > ARTIFACT_MAX_PREVIEW_BYTES) {
+        const tooLarge: ArtifactPreviewResult = { ok: false, error: '文件超过 20MB，请下载后查看' };
+        return tooLarge;
+      }
+      const kind = mime.startsWith('image/') ? 'image' : (mime.startsWith('video/') ? 'video' : 'pdf');
+      const binOut: ArtifactPreviewResult = {
+        ok: true,
+        kind: kind,
+        mimeType: mime,
+        content: encodeHarmonyBase64(bytes),
+        name: clean.path.split('/').pop() ?? '',
+      };
+      return binOut;
+    } catch (err) {
+      const failed: ArtifactPreviewResult = { ok: false, error: String((err as Error)?.message ?? '预览加载失败') };
+      return failed;
+    }
+  };
+
+  const fetchArtifactBytesForConsole = async (
+    cleanId: string,
+    clean: ValidatedArtifactInput,
+  ): Promise<ArtifactBytesFetchOutcome> => {
+    if (!deps?.tunnelClient) {
+      const noClient: ArtifactBytesFetchOutcome = { ok: false, error: '控制台未连接' };
+      return noClient;
+    }
+    const downloadPath = `/api/mobile/sessions/${encodeURIComponent(clean.sessionId)}/download?path=${encodeURIComponent(clean.path)}`;
+    // 大文件整包一次取回会撞上中转的单次响应上限/超时（128MB APK 报 502），
+    // 所以按 Range 分块取；对端不支持 Range 时第一块返回 200，等同整包下载。
+    const firstHeaders: Record<string, string> = { 'range': `bytes=0-${ARTIFACT_DOWNLOAD_CHUNK_BYTES - 1}` };
+    const firstInit: HarmonyFetchInit = { headers: firstHeaders };
+    const res = await deps.tunnelClient.fetchForConsole(cleanId, downloadPath, firstInit);
+    if (!res.ok) {
+      const failRes: ArtifactBytesFetchOutcome = { ok: false, error: `下载失败（${res.status}）` };
+      return failRes;
+    }
+    let bytes = new Uint8Array(await res.arrayBuffer());
+    if (res.status === 206) {
+      const total = parseContentRangeTotal(readResponseHeader(res, 'content-range'));
+      if (total <= 0) {
+        const badRange: ArtifactBytesFetchOutcome = { ok: false, error: '下载失败（无法确定文件大小）' };
+        return badRange;
+      }
+      if (total > ARTIFACT_MAX_DOWNLOAD_BYTES) {
+        const tooBig: ArtifactBytesFetchOutcome = { ok: false, error: '文件超过 300MB 上限' };
+        return tooBig;
+      }
+      const whole = new Uint8Array(total);
+      whole.set(bytes, 0);
+      let filled = bytes.byteLength;
+      while (filled < total) {
+        const last = Math.min(filled + ARTIFACT_DOWNLOAD_CHUNK_BYTES, total) - 1;
+        const chunkHeaders: Record<string, string> = { 'range': `bytes=${filled}-${last}` };
+        const chunkInit: HarmonyFetchInit = { headers: chunkHeaders };
+        const part = await deps.tunnelClient.fetchForConsole(cleanId, downloadPath, chunkInit);
+        if (part.status !== 206) {
+          const partFail: ArtifactBytesFetchOutcome = { ok: false, error: `下载失败（分块 ${part.status}）` };
+          return partFail;
+        }
+        const chunk = new Uint8Array(await part.arrayBuffer());
+        if (chunk.byteLength === 0 || filled + chunk.byteLength > total) {
+          const partBad: ArtifactBytesFetchOutcome = { ok: false, error: '下载失败（分块大小异常）' };
+          return partBad;
+        }
+        whole.set(chunk, filled);
+        filled += chunk.byteLength;
+      }
+      bytes = whole;
+    }
+    if (bytes.byteLength > ARTIFACT_MAX_DOWNLOAD_BYTES) {
+      const tooLarge: ArtifactBytesFetchOutcome = { ok: false, error: '文件超过 300MB 上限' };
+      return tooLarge;
+    }
+    const okBytes: ArtifactBytesFetchOutcome = { ok: true, bytes: bytes };
+    return okBytes;
+  };
+
+  const downloadArtifact = async (
+    frame: BridgeFrameContext,
+    consoleId: string,
+    input: ArtifactActionInput,
+  ): Promise<ArtifactDownloadResult> => {
+    assertTrustedMainFrame(frame);
+    const clean = validateArtifactActionInput(input);
+    const cleanId = String(consoleId ?? '').trim();
+    if (!cleanId || !deps?.tunnelClient) {
+      const unavailable: ArtifactDownloadResult = { ok: false, error: '控制台未连接' };
+      return unavailable;
+    }
+    const fileName = clean.path.split('/').pop() ?? 'download';
+    try {
+      const fetched = await fetchArtifactBytesForConsole(cleanId, clean);
+      if (!fetched.ok || !fetched.bytes) {
+        const failRes: ArtifactDownloadResult = { ok: false, error: fetched.error ?? '下载失败，请重试' };
+        return failRes;
+      }
+      const saver: SaveArtifactFn = deps.saveArtifactImpl ?? defaultSaveArtifact;
+      const saved = await saver(fileName, fetched.bytes);
+      const out: ArtifactDownloadResult = {
+        ok: true,
+        saved: saved.saved,
+        cancelled: Boolean(saved.cancelled),
+        fileName: saved.fileName ?? fileName,
+      };
+      return out;
+    } catch (err) {
+      const failed: ArtifactDownloadResult = { ok: false, error: String((err as Error)?.message ?? '下载失败，请重试') };
+      return failed;
+    }
+  };
+
+  const shareArtifact = async (
+    frame: BridgeFrameContext,
+    consoleId: string,
+    input: ArtifactActionInput,
+    options?: ShareArtifactOptions,
+  ): Promise<ArtifactShareResult> => {
+    assertTrustedMainFrame(frame);
+    const clean = validateArtifactActionInput(input);
+    const cleanId = String(consoleId ?? '').trim();
+    if (!cleanId || !deps?.tunnelClient) {
+      const unavailable: ArtifactShareResult = { ok: false, shared: false, error: '控制台未连接' };
+      return unavailable;
+    }
+    const fileName = sanitizeShareFileName(clean.path.split('/').pop() ?? 'artifact.bin');
+    const mime = artifactMimeForPath(clean.path) || 'application/octet-stream';
+    try {
+      const fetched = await fetchArtifactBytesForConsole(cleanId, clean);
+      if (!fetched.ok || !fetched.bytes) {
+        const failShare: ArtifactShareResult = { ok: false, shared: false, fileName: fileName, error: fetched.error ?? '分享失败，请重试' };
+        return failShare;
+      }
+      const shareOpts: ShareArtifactOptions = {
+        abilityContext: options?.abilityContext ?? deps.abilityContext,
+        shareImpl: options?.shareImpl,
+      };
+      return await shareArtifactBytes(fileName, fetched.bytes, mime, shareOpts);
+    } catch (err) {
+      const failed: ArtifactShareResult = {
+        ok: false,
+        shared: false,
+        fileName: fileName,
+        error: String((err as Error)?.message ?? '分享失败，请重试'),
+      };
+      return failed;
+    }
+  };
+
+  const triggerHaptic = async (
+    frame: BridgeFrameContext,
+    pattern: HapticPattern,
+    api?: VibratorApiLike,
+  ): Promise<HapticResult> => {
+    assertTrustedMainFrame(frame);
+    return triggerHapticFeedback(pattern, api);
   };
 
   const invoke = async (
@@ -979,6 +1938,15 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     switch (method) {
       case 'authenticateBiometric':
         return authenticateBiometric(frame);
+      case 'authenticateOperationBiometric': {
+        const opReq: OperationAuthRequest = {
+          action: args.action === 'dag-cancel' ? 'dag-cancel' : 'approve-plan',
+          targetId: String(args.targetId ?? ''),
+          consoleId: args.consoleId,
+          label: args.label,
+        };
+        return authenticateOperationBiometric(frame, opReq);
+      }
       case 'storeConsoleCredential':
         return storeConsoleCredential(frame, String(args.consoleId ?? ''), String(args.deviceToken ?? ''));
       case 'readConsoleCredential':
@@ -991,6 +1959,10 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
         return revokeConsoleCredential(frame, String(args.consoleId ?? ''));
       case 'registerPushToken':
         return registerPushToken(frame, String(args.consoleId ?? ''), args.pushToken);
+      case 'getNotificationPermission':
+        return getNotificationPermission(frame);
+      case 'requestNotificationPermission':
+        return requestNotificationPermission(frame);
       case 'scanQrCode':
         return scanQrCode(frame);
       case 'pickQrFromGallery':
@@ -1006,6 +1978,23 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       }
       case 'checkHarmonyUpdate':
         return checkHarmonyUpdate(frame, String(args.consoleId ?? ''), args.currentVersion);
+      case 'readArtifactPreview':
+        return readArtifactPreview(frame, String(args.consoleId ?? ''), {
+          sessionId: String(args.sessionId ?? ''),
+          path: String(args.path ?? ''),
+        });
+      case 'downloadArtifact':
+        return downloadArtifact(frame, String(args.consoleId ?? ''), {
+          sessionId: String(args.sessionId ?? ''),
+          path: String(args.path ?? ''),
+        });
+      case 'shareArtifact':
+        return shareArtifact(frame, String(args.consoleId ?? ''), {
+          sessionId: String(args.sessionId ?? ''),
+          path: String(args.path ?? ''),
+        });
+      case 'triggerHaptic':
+        return triggerHaptic(frame, args.pattern === 'error' ? 'error' : 'success');
       case 'getDevicePreferences':
         return getDevicePreferences(frame);
       case 'setDevicePreferences':
@@ -1019,9 +2008,14 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     isTrustedMainFrame: isTrustedMainFrame,
     assertTrustedMainFrame: assertTrustedMainFrame,
     canAccess: canAccess,
+    ready: startupPrefsReady,
+    getStartupLockState: getStartupLockState,
+    getFontScale: getFontScale,
     getCachedDeviceToken: getCachedDeviceToken,
     hydrateConsoleCredential: hydrateConsoleCredential,
     authenticateBiometric: authenticateBiometric,
+    verifySystemAuth: verifySystemAuth,
+    authenticateOperationBiometric: authenticateOperationBiometric,
     storeConsoleCredential: storeConsoleCredential,
     readConsoleCredential: readConsoleCredential,
     getDeviceInstallId: getDeviceInstallId,
@@ -1029,10 +2023,16 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     readConsoleCatalog: readConsoleCatalog,
     revokeConsoleCredential: revokeConsoleCredential,
     registerPushToken: registerPushToken,
+    getNotificationPermission: getNotificationPermission,
+    requestNotificationPermission: requestNotificationPermission,
     scanQrCode: scanQrCode,
     pickQrFromGallery: pickQrFromGallery,
     pairWifiSixDigit: pairWifiSixDigit,
     checkHarmonyUpdate: checkHarmonyUpdate,
+    readArtifactPreview: readArtifactPreview,
+    downloadArtifact: downloadArtifact,
+    shareArtifact: shareArtifact,
+    triggerHaptic: triggerHaptic,
     getDevicePreferences: getDevicePreferences,
     setDevicePreferences: setDevicePreferences,
     invoke: invoke,

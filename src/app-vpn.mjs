@@ -47,6 +47,61 @@ const MUX_FRAME = Object.freeze({
   SIGNAL_UPDATE: 8,
 });
 
+export const OFFICIAL_VPN_RELAY_ORIGIN = 'https://relay.westatement.cn';
+const LOOPBACK_RELAY_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+export function isLoopbackVpnRelayOrigin(origin) {
+  if (typeof origin !== 'string' || !origin) return false;
+  try {
+    return LOOPBACK_RELAY_HOSTS.has(new URL(origin).hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeVpnRelayOrigin(raw, { allowLoopback = false } = {}) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw !== 'string') throw new Error('官方通道中转地址格式无效');
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`官方通道中转地址必须是 HTTPS 站点根地址（${OFFICIAL_VPN_RELAY_ORIGIN}）`);
+  }
+  const isLocal = LOOPBACK_RELAY_HOSTS.has(parsed.hostname);
+  const okHttps = parsed.protocol === 'https:' || parsed.protocol === 'wss:';
+  const okLocal = allowLoopback && isLocal && (parsed.protocol === 'http:' || parsed.protocol === 'ws:');
+  if ((!okHttps && !okLocal) || parsed.username || parsed.password || parsed.hash || parsed.search || (parsed.pathname !== '/' && parsed.pathname !== '')) {
+    throw new Error(`官方通道中转地址必须是 HTTPS 站点根地址（${OFFICIAL_VPN_RELAY_ORIGIN}）`);
+  }
+  const scheme = okHttps ? 'https:' : 'http:';
+  return `${scheme}//${parsed.host}`;
+}
+
+export function resolveFixedVpnRelayOrigin(
+  raw,
+  { fixedOrigin = OFFICIAL_VPN_RELAY_ORIGIN, allowLoopbackOverride = false, fallbackOrigin = null } = {},
+) {
+  const allowLoopback = allowLoopbackOverride || isLoopbackVpnRelayOrigin(fixedOrigin);
+  if (raw === undefined) {
+    return fixedOrigin ?? fallbackOrigin ?? null;
+  }
+  const normalized = normalizeVpnRelayOrigin(raw, { allowLoopback });
+  if (normalized === null) {
+    return fixedOrigin ?? null;
+  }
+  if (fixedOrigin) {
+    if (normalized === fixedOrigin) return fixedOrigin;
+    throw new Error(`官方通道中转地址已固定为 ${fixedOrigin}，不允许更改`);
+  }
+  if (normalized === OFFICIAL_VPN_RELAY_ORIGIN || (allowLoopbackOverride && isLoopbackVpnRelayOrigin(normalized))) {
+    return normalized;
+  }
+  throw new Error(`官方通道中转地址已固定为 ${OFFICIAL_VPN_RELAY_ORIGIN}，不允许更改`);
+}
+
 function sha256Hex(value) {
   return createHash('sha256').update(value).digest('hex');
 }
@@ -390,6 +445,15 @@ export function createAppVpnHost({
   }
   if (consoleHost !== '127.0.0.1' && consoleHost !== 'localhost') {
     throw new Error('回环转发目标严格限定为本机 127.0.0.1');
+  }
+
+  if (relayOrigin !== null && relayOrigin !== undefined && relayOrigin !== '') {
+    relayOrigin = resolveFixedVpnRelayOrigin(relayOrigin, {
+      fixedOrigin: null,
+      allowLoopbackOverride: true,
+    });
+  } else {
+    relayOrigin = null;
   }
 
   const hostKey = ensureVpnHostKey({ root, keyFile });
@@ -739,13 +803,14 @@ export function createAppVpnHost({
       const errBody = await regRes.json().catch(() => ({}));
       throw new Error(errBody.error || `vpn-service 主机注册失败 (${regRes.status})`);
     }
+    if (!running) return;
 
     const tunnelTs = now();
     const nonce = randomBytes(16).toString('hex');
     const tunnelMsg = `nomoto-vpn-tunnel-v1\n${hostKey.peerId}\n${tunnelTs}\n${nonce}`;
     const tunnelSig = sign(null, Buffer.from(tunnelMsg, 'utf8'), hostKey.ed25519.privateKey).toString('base64url');
 
-    tunnel = await connectHostUpgradeChannel(
+    const nextTunnel = await connectHostUpgradeChannel(
       `${base}/v1/tunnel/host`,
       {
         'x-vpn-peer-id': hostKey.peerId,
@@ -763,6 +828,11 @@ export function createAppVpnHost({
         scheduleReconnect();
       },
     );
+    if (!running) {
+      nextTunnel.close();
+      return;
+    }
+    tunnel = nextTunnel;
     reconnectAttempt = 0;
   }
 

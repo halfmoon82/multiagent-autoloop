@@ -169,10 +169,33 @@ export function backArtifactReader(browser) {
 
 // 下载：只产出 download 副作用（url/name），由 mount 调 ctx.hooks.download 走原生桥。
 // 无 HTTPS 基址或产物缺失给可读错误，用户可重试。
-export function downloadArtifact(browser, artifactId, base) {
+export function downloadArtifact(browser, artifactId, base, vpn = null) {
   const source = isObj(browser) ? browser : {};
   const artifact = arr(source.artifacts).find(item => str(item.id) === str(artifactId));
   if (!artifact) return { browser: setError(source, ARTIFACT_ERRORS.missing), effects: [] };
+  // 官方 VPN（点对点直连 / 兜底中转）走原生加密通道桥：局域网 HTTP 或中转地址都不走裸 DownloadManager URL。
+  if (isObj(vpn) && str(vpn.peerId).trim()) {
+    const sessionId = str(artifact.sessionId).trim();
+    const path = str(artifact.path).trim();
+    if (!sessionId || !path) return { browser: setError(source, ARTIFACT_ERRORS.missing), effects: [] };
+    return {
+      browser: source,
+      effects: [{
+        type: 'download',
+        name: str(artifact.name),
+        sessionId,
+        path,
+        vpn: {
+          consoleId: str(vpn.consoleId),
+          peerId: str(vpn.peerId).trim(),
+          lanOrigin: str(vpn.lanOrigin),
+          vpnRoute: str(vpn.vpnRoute),
+          hostPubKeyFp: str(vpn.hostPubKeyFp),
+          vpnTicket: str(vpn.vpnTicket),
+        },
+      }],
+    };
+  }
   const url = artifactDownloadUrl(base, artifact.sessionId, artifact.path);
   if (!url) {
     return { browser: setError(source, '下载需要安全连接（HTTPS），请重新连接后重试'), effects: [] };

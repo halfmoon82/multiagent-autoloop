@@ -17,10 +17,12 @@ const SITE_HTML_EN = join(SITE_DIR, 'en.html');
 const MANIFEST_PATH = join(REPO, 'docs/design/2026-12-13-nomoto-ade-landing/design-manifest.json');
 const DL = 'https://dl.nomoto.socialmore.net/releases/';
 const GH_DOCS = 'https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/';
-// 落地页主下载入口必须与仓库当前版本一致：版本号取自 package.json，
-// 否则页面停在上一版本时，「上一版本」归档链接会让写死旧版本的断言继续通过。
+// 控制台与 App 主下载入口须匹配各自 package.json；Mac 使用官网已发布版本，
+// 不得高于开发包版本。主链接单独校验，避免归档链接掩盖错误。
 const CURRENT_VERSION = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')).version;
-const CURRENT_VERSION_RE = CURRENT_VERSION.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const APP_VERSION = JSON.parse(readFileSync(join(REPO, 'mobile/app/package.json'), 'utf8')).version;
+const DESKTOP_VERSION = JSON.parse(readFileSync(join(REPO, 'desktop/package.json'), 'utf8')).version;
+const APP_VERSION_RE = APP_VERSION.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const SYSTEM_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const hasBundledChromium = (() => {
@@ -148,21 +150,66 @@ for (const page of PAGES) {
     assert.ok(stats.includes('dl.nomoto.socialmore.net'));
     assert.ok(/预算耗尽态|Budget-exhausted state/.test(stats));
 
-    // 10) 下载区：v当前版本 控制台 / APK / DMG 三直链 + 校验文件 + SHA-256 值；全部 OSS 链接走 dl.；保留 v2.0.0 归档与 GitHub 备用
+    // 10) 下载区：各端当前版本的三直链、校验文件与 SHA-256 值。
     assert.doesNotMatch(html, /href="releases\//, 'OSS 下载链接必须走 dl. 绝对地址');
+    const cards = [...html.matchAll(/<div class="pkg-card">([\s\S]*?)<\/div>/g)].map(match => match[1]);
+    assert.equal(cards.length, 3);
+    const currentLinks = cards.map(card => card.split('<p class="sec-intro"')[0]);
+    for (const [index, block] of currentLinks.entries()) {
+      for (const link of block.matchAll(/<a\s+href="([^"]+)"[^>]*>([^<]+)<\/a>/g)) {
+        const hrefName = decodeURIComponent(new URL(link[1]).pathname.split('/').pop());
+        const labelName = link[2].match(/[\w.-]+\.(?:apk|dmg|tar\.gz|zip|md)\b/)?.[0];
+        if (labelName) {
+          assert.equal(labelName, hrefName, `下载卡 ${index} 链接文字文件名 ${labelName} 与地址文件名 ${hrefName} 不一致`);
+        }
+      }
+    }
+    assert.ok(currentLinks[0].includes(`nomoto-install-docs-${CURRENT_VERSION}.zip`), '安装文档 zip 文件名版本须与控制台当前版本一致');
+    assert.ok(currentLinks[0].includes(`href="${DL}v${CURRENT_VERSION}/multiagent-autoloop-${CURRENT_VERSION}.tar.gz"`));
+    assert.ok(currentLinks[1].includes(`href="${DL}app-v${APP_VERSION}/`));
+    // Mac 以官网卡片标题的已发布版本为准，允许落后于开发包版本。
+    const desktopPublished = cards[2].match(/<strong>[^<]*?\sv(\d+\.\d+\.\d+)\b/)?.[1];
+    assert.ok(desktopPublished, 'macOS 桌面客户端卡片标题必须带已发布版本号');
+    assert.ok(
+      currentLinks[2].includes(`href="${DL}desktop-v${desktopPublished}/NoMoTo-${desktopPublished}-macOS-arm64.dmg"`),
+      `Mac DMG 直链版本必须与官网已发布版本 ${desktopPublished} 一致`,
+    );
+    assert.ok(
+      currentLinks[2].includes(`href="${DL}desktop-v${desktopPublished}/NoMoTo-${desktopPublished}-macOS-arm64.dmg.sha256"`),
+      `Mac .sha256 直链版本必须与官网已发布版本 ${desktopPublished} 一致`,
+    );
+    assert.ok(
+      currentLinks[2].includes(`href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/desktop-v${desktopPublished}"`),
+      `Mac GitHub 备用 tag 必须与官网已发布版本 ${desktopPublished} 一致`,
+    );
+    assert.match(
+      currentLinks[2],
+      /SHA-256[：:]\s*<code[^>]*>[0-9a-f]{64}<\/code>/,
+      'Mac 卡片 SHA-256 必须是有效 64 位十六进制值',
+    );
+    const cmpSemver = (a, b) => {
+      const pa = a.split('.').map(Number);
+      const pb = b.split('.').map(Number);
+      for (let i = 0; i < 3; i += 1) if (pa[i] !== pb[i]) return pa[i] - pb[i];
+      return 0;
+    };
+    assert.ok(
+      cmpSemver(desktopPublished, DESKTOP_VERSION) <= 0,
+      `官网 Mac 版本 ${desktopPublished} 按 semver 比较不得高于 desktop/package.json ${DESKTOP_VERSION}`,
+    );
     for (const asset of [
       `v${CURRENT_VERSION}/multiagent-autoloop-${CURRENT_VERSION}.tar.gz`,
       `v${CURRENT_VERSION}/SHA256SUMS-${CURRENT_VERSION}`,
-      `desktop-v${CURRENT_VERSION}/NoMoTo-${CURRENT_VERSION}-macOS-arm64.dmg`,
-      `desktop-v${CURRENT_VERSION}/NoMoTo-${CURRENT_VERSION}-macOS-arm64.dmg.sha256`,
+      `desktop-v${desktopPublished}/NoMoTo-${desktopPublished}-macOS-arm64.dmg`,
+      `desktop-v${desktopPublished}/NoMoTo-${desktopPublished}-macOS-arm64.dmg.sha256`,
     ]) assert.ok(html.includes(`href="${DL}${asset}"`), `缺下载直链：${asset}`);
-    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${CURRENT_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${CURRENT_VERSION_RE}\\.apk"`));
-    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${CURRENT_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${CURRENT_VERSION_RE}\\.apk\\.sha256"`));
+    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${APP_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${APP_VERSION_RE}\\.apk"`));
+    assert.match(html, new RegExp(`href="${DL.replace(/[.]/g, '\\.')}app-v${APP_VERSION_RE}/nomoto-\\d{4}-\\d{2}-\\d{2}-v${APP_VERSION_RE}\\.apk\\.sha256"`));
     assert.equal((html.match(/class="pkg-card"/g) || []).length, 3);
     assert.equal((html.match(/SHA-256[：:]\s*<code[^>]*>[0-9a-f]{64}<\/code>/g) || []).length, 3, '三端都要列出 SHA-256 值');
     assert.match(html, page.prevArchive);
     assert.ok(html.includes(`href="${DL}v2.0.0/multiagent-autoloop-2.0.0.tar.gz"`));
-    for (const tag of [`v${CURRENT_VERSION}`, `app-v${CURRENT_VERSION}`, `desktop-v${CURRENT_VERSION}`]) {
+    for (const tag of [`v${CURRENT_VERSION}`, `app-v${APP_VERSION}`, `desktop-v${desktopPublished}`]) {
       assert.ok(
         [...html.matchAll(/href="([^"]+)"/g)].some((m) => m[1] === `https://github.com/halfmoon82/multiagent-autoloop/releases/tag/${tag}`),
         `GitHub 备用缺 ${tag}`,
@@ -178,6 +225,39 @@ for (const page of PAGES) {
     }
   });
 }
+
+test('上一版本 Android 下载链接文件名与已发布资产记录一致（防日期写错导致 404）', () => {
+  // 从仓库内已核验的发布记录中提取 Android 资产名（如 app-v2.4.2 -> nomoto-2026-12-21-v2.4.2.apk）
+  const releaseDoc = readFileSync(join(REPO, 'docs/2026-12-22-v242-release.md'), 'utf8');
+  const assetsByTag = new Map();
+  for (const m of releaseDoc.matchAll(/\|\s*Android[^|]*\|\s*`(app-v[\d.]+)`\s*\|\s*`([^`]+\.(?:apk|apk\.sha256))`\s*\|/g)) {
+    const [, tag, file] = m;
+    if (!assetsByTag.has(tag)) assetsByTag.set(tag, new Set());
+    assetsByTag.get(tag).add(file);
+  }
+  assert.ok(assetsByTag.get('app-v2.4.2')?.size >= 2, '发布记录应包含 app-v2.4.2 的 APK 与校验文件资产名');
+
+  for (const page of PAGES) {
+    const html = readFileSync(page.path, 'utf8');
+    const blocks = html.match(/(?:上一版本|Previous version)[\s\S]*?<\/p>/g) || [];
+    const androidBlocks = blocks.filter(b => b.includes('app-v'));
+    assert.ok(androidBlocks.length >= 1, `${page.lang} 应有 Android 上一版本区块`);
+    for (const block of androidBlocks) {
+      const links = [...block.matchAll(/href="([^"]+)"/g)]
+        .map(m => m[1])
+        .filter(href => href.startsWith(DL + 'app-v'))
+        .map(href => href.slice(DL.length).match(/^(app-v(\d+(?:\.\d+)*))\/([^/]+)$/))
+        .filter(Boolean);
+      assert.ok(links.length >= 2, `${page.lang} 上一版本区块应有 APK 与校验文件链接`);
+      for (const [, tag, ver, file] of links) {
+        const known = assetsByTag.get(tag);
+        assert.ok(known, `${page.lang} 上一版本引用了未核验发布记录的 tag：${tag}`);
+        assert.ok(known.has(file), `${page.lang} 上一版本链接文件名不在已发布资产记录中：${file}（期望之一：${[...known].join(', ')}）`);
+        assert.ok(file.includes(`-v${ver}.apk`), `${page.lang} 链接文件名版本号应与目录 tag 一致：${file}`);
+      }
+    }
+  }
+});
 
 test('两页事实一致：版本、下载直链、SHA-256 与统计属性完全相同', () => {
   const zh = readFileSync(SITE_HTML, 'utf8');
@@ -201,8 +281,8 @@ test('robots.txt / sitemap.xml / llms.txt：允许主流爬虫、收录两页、
 
   const sitemap = readFileSync(join(SITE_DIR, 'sitemap.xml'), 'utf8');
   const locs = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(m => m[1]);
-  assert.deepEqual(locs, ['https://nomoto.socialmore.net/', 'https://nomoto.socialmore.net/en.html', 'https://nomoto.socialmore.net/harness.html']);
-  assert.equal((sitemap.match(/<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>/g) || []).length, 3);
+  assert.deepEqual(locs, ['https://nomoto.socialmore.net/', 'https://nomoto.socialmore.net/en.html', 'https://nomoto.socialmore.net/harness.html', 'https://nomoto.socialmore.net/why-nomoto-vs-orca.html']);
+  assert.equal((sitemap.match(/<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>/g) || []).length, 4);
 
   const llms = readFileSync(join(SITE_DIR, 'llms.txt'), 'utf8');
   assert.ok(llms.includes('https://nomoto.socialmore.net/') && llms.includes('https://nomoto.socialmore.net/en.html'));

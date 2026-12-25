@@ -1,7 +1,7 @@
 import { fixtureProject as gitProject } from './session-project-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -1269,4 +1269,79 @@ test('排队中的 Hub 会话：活动行显示启动失败重试原因', async 
   assert.equal(started.status, 'running');
   const [listed] = manager.list();
   assert.equal(listed.activity, '启动失败，等待第 2 次重试：/bin/sh: x.sh: Operation not permitted');
+});
+
+// —— realtime-local：会话主路径只读本地 hub.db，单条事件对账仍走 /v1/events/<id> ——
+test('realtime-local：HubSchedulingSessionAdapter.readState 读本地 hub.db（轮次含事件 subject、开放卡片、规则行），不调 /v1/state', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const root = mkdtempSync(path.join(tmpdir(), 'sched-local-db-'));
+  const db = new DatabaseSync(path.join(root, 'hub.db'));
+  db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+  const put = (collection, key, data) => db.prepare('INSERT INTO projections(collection,key,data) VALUES(?,?,?)').run(collection, String(key), JSON.stringify(data));
+  const subject = 'scheduling:11111111-2222-3333-4444-555555555555';
+  put('runs', 7001, { id: 7001, rule: '调度会话执行', agent: 'claude', state: 'done', created_at: '2026-12-20T01:00:00Z', claimed_at: '2026-12-20T01:00:01Z', finished_at: '2026-12-20T01:01:00Z', lane: subject });
+  put('events', 9001, { id: 9001, type: 'scheduling.message', subject });
+  put('run_events', '7001:9001', { run_id: 7001, event_id: 9001 });
+  put('runs', 7002, { id: 7002, rule: '调度会话执行', agent: 'codex-full', state: 'claimed', created_at: '2026-12-20T01:02:00Z', claimed_at: '2026-12-20T01:02:01Z', lane: subject });
+  put('cards', 88, { id: 88, state: 'open', title: '待确认', rule: '调度会话执行', lane: subject });
+  db.close();
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ rules: [{ name: '调度会话执行', when: { types: ['scheduling.message'] }, agent: 'codex-full' }], agents: {} }));
+
+  const client = fakeHubClient();
+  client.readState = async () => { throw new Error('不应调用 HTTP /v1/state'); };
+  const adapter = new HubSchedulingSessionAdapter({ hubConfig: { ...HUB_CONFIG, root }, hubClient: client });
+  const state = await adapter.readState();
+  assert.deepEqual(state.runs.map(run => run.id), [7001, 7002]);
+  assert.deepEqual(state.runs[0].events, [{ id: 9001, subject }]);
+  assert.equal(state.cards.length, 1);
+  assert.equal(state.cards[0].id, 88);
+  assert.equal(state.lines[0].name, '调度会话执行');
+  assert.deepEqual(state.lines[0].types, ['scheduling.message']);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+});
+
+test('realtime-local：本地库损坏时 adapter.readState 显式抛 HubSchedulingError，不静默回退 /v1/state', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const root = mkdtempSync(path.join(tmpdir(), 'sched-broken-db-'));
+  const db = new DatabaseSync(path.join(root, 'hub.db'));
+  db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+  db.exec('DROP TABLE projections; CREATE TABLE projections(wrong_column TEXT);');
+  db.close();
+  const client = fakeHubClient();
+  client.readState = async () => ({ runs: [], cards: [], lines: [] });
+  const adapter = new HubSchedulingSessionAdapter({ hubConfig: { ...HUB_CONFIG, root }, hubClient: client });
+  await assert.rejects(() => adapter.readState(), error => error instanceof HubSchedulingError);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+});
+
+test('realtime-local：调度会话主路径（快照、后台唤醒轮次对账、单事件对账）只读本地 hub.db，/v1/events/<id> 保持可用', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const home = mkdtempSync(path.join(tmpdir(), 'sched-e2e-local-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const db = new DatabaseSync(path.join(home, 'hub.db'));
+  db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+  db.close();
+  writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ rules: [{ name: '调度会话执行', when: { types: ['scheduling.message'] }, agent: 'codex-full' }], agents: {} }));
+
+  const client = fakeHubClient({ runs: [{ run: 6586, rule: '调度会话执行', state: 'done', summary: '首轮回答' }] });
+  client.readState = async () => { throw new Error('会话主路径不应调用 HTTP /v1/state'); };
+  const adapter = new HubSchedulingSessionAdapter({ hubConfig: { ...HUB_CONFIG, root: home }, hubClient: client });
+  const manager = newManager(adapter, { archiveRoot: home, hubReconcileMs: 0 });
+  const started = await manager.start({ project: fixtureProject(), prompt: '首轮' });
+  assert.equal(started.status, 'idle');
+  assert.ok(client.calls.some(call => call[0] === 'readEvent' && call[1] === 7184), '单条事件对账仍走 /v1/events/<id>');
+
+  // 无模型巡检向同一 subject 写入后台唤醒轮次 6587（已结束）：list() 应从本地库对账进转录。
+  const writer = new DatabaseSync(path.join(home, 'hub.db'));
+  const put = (collection, key, data) => writer.prepare('INSERT INTO projections(collection,key,data) VALUES(?,?,?)').run(collection, String(key), JSON.stringify(data));
+  put('runs', 6587, { id: 6587, rule: '调度会话执行', agent: 'agy', state: 'done', summary: '后台巡检唤醒结论', created_at: '2026-12-20T01:00:00Z', finished_at: '2026-12-20T01:01:00Z', lane: started.hubSubject });
+  put('events', 9002, { id: 9002, type: 'dag.auto.notify', subject: started.hubSubject });
+  put('run_events', '6587:9002', { run_id: 6587, event_id: 9002 });
+  writer.close();
+
+  manager.list();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  const listed = manager.list().find(item => item.id === started.id);
+  assert.ok(listed.messages.some(msg => msg.role === 'agent' && msg.text === '后台巡检唤醒结论'), '后台唤醒轮次应从本地库对账入转录');
+  assert.equal(JSON.parse(readFileSync(path.join(home, 'console-sessions', `${started.id}.hub.json`), 'utf8')).lastAgent, 'agy');
 });

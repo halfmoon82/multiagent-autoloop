@@ -20,6 +20,28 @@ export class DeviceAuthError extends Error {
   }
 }
 
+function cleanAuditMetaText(value, max) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function auditMetaFields(meta) {
+  if (!meta || typeof meta !== 'object') return {};
+  const out = {};
+  const channel = cleanAuditMetaText(meta.channel, 40);
+  const remoteAddress = cleanAuditMetaText(meta.remoteAddress, 80);
+  const forwardedFor = cleanAuditMetaText(meta.forwardedFor, 120);
+  const userAgent = cleanAuditMetaText(meta.userAgent, 120);
+  const clientTagRaw = cleanAuditMetaText(meta.clientTag, 32);
+  const clientTag = /^[A-Za-z0-9_-]+$/.test(clientTagRaw) ? clientTagRaw : '';
+  if (channel) out.channel = channel;
+  if (remoteAddress) out.remoteAddress = remoteAddress;
+  if (forwardedFor) out.forwardedFor = forwardedFor;
+  if (userAgent) out.userAgent = userAgent;
+  if (clientTag) out.clientTag = clientTag;
+  return out;
+}
+
 function sha256(text) {
   return createHash('sha256').update(text).digest('hex');
 }
@@ -148,6 +170,7 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
   const pairSlots = new Map();
   const invalidationListeners = new Set();
   const revokeListeners = new Set();
+  const deniedAuditBuckets = new Map();
 
   function emitBindingInvalidated(bindingId, reason) {
     for (const fn of invalidationListeners) {
@@ -183,6 +206,27 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
   function record(action, fields, source, result = 'ok') {
     data.audit.push({ id: random(16).toString('hex'), at: stamp(), action, source, result, ...fields });
     if (data.audit.length > MAX_AUDIT) data.audit = data.audit.slice(-MAX_AUDIT);
+  }
+  // 未授权请求也要留痕，但同一来源每分钟最多一条，避免攻击流量挤掉正常审计。
+  function recordDeniedDeviceEvent(token, action, fields = {}, source = 'mobile') {
+    if (typeof action !== 'string' || !/^[a-z][a-z.]{1,40}$/.test(action)) return false;
+    const sourceText = String(source || 'unknown').replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200) || 'unknown';
+    const bucket = Math.floor(now().getTime() / 60000);
+    const key = `${sourceText}:${bucket}`;
+    if (deniedAuditBuckets.has(key)) return false;
+    deniedAuditBuckets.set(key, true);
+    for (const oldKey of deniedAuditBuckets.keys()) {
+      const oldBucket = Number(oldKey.slice(oldKey.lastIndexOf(':') + 1));
+      if (Number.isFinite(oldBucket) && oldBucket < bucket - 1) deniedAuditBuckets.delete(oldKey);
+    }
+    const safe = {};
+    for (const [field, value] of Object.entries(fields || {})) {
+      if (['string', 'number', 'boolean'].includes(typeof value)) safe[field] = typeof value === 'string' ? value.slice(0, 200) : value;
+    }
+    const tokenText = typeof token === 'string' ? token : '';
+    record(action, { ...safe, tokenHashPrefix: tokenText ? sha256(tokenText).slice(0, 12) : '缺失' }, sourceText, 'denied');
+    flush();
+    return true;
   }
   function checkActor(actor, device) {
     if (actor?.type === 'admin') return;
@@ -480,7 +524,7 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
       device.status = 'revoked';
       device.revokedAt = stamp();
       delete device.push; // 解除授权即失效：推送 token 一并清除，不再接收推送
-      record('revoke', { deviceId: device.id, deviceName: device.name, byDevice: actorDeviceId(actor) }, actor.type);
+      record('revoke', { deviceId: device.id, deviceName: device.name, platform: device.platform, byDevice: actorDeviceId(actor), ...auditMetaFields(actor?.meta) }, actor.type);
       flush();
       emitRevoke({ deviceId: device.id, tokenHash: device.tokenHash, revokedAt: device.revokedAt });
       return publicDevice(device);
@@ -500,6 +544,8 @@ export function createDeviceStore({ file = null, now = () => new Date(), ttlMs =
     isAuthorizedToken(token) {
       return Boolean(authorizedByToken(token));
     },
+
+    recordDeniedDeviceEvent,
 
     touch(token, { recordActivity = true } = {}) {
       const device = authorizedByToken(token);

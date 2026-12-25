@@ -1,9 +1,10 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // 会话详情「键盘 + 排队消息 + 立即引导」滚动卡死回归（2026-12-05 主人真机实证）：
 // 键盘上弹时上拉到顶部队列面板点「立即引导」后——①上半区拉不回去（会话标题/产物不可达）
 // ②关键盘后输入栏下方悬空。真实 Chromium + 视口缩放模拟 adjustResize 键盘。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from '@playwright/test';
@@ -18,9 +19,11 @@ const browserSkip = (() => {
 
 async function openDetail(t, sessionState) {
   const root = mkdtempSync(path.join(tmpdir(), 'mobile-steer-scroll-'));
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
   const hub = await fakeHub((req, res) => json(res, req.url === '/v1/state' ? { runs: [], cards: [], lines: [], spending: {} } : { ok: true }));
   const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
-  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'server-secret', host: '127.0.0.1', root, deviceAuth, projectRoots: [root] });
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'server-secret', host: '127.0.0.1', root, deviceAuth, projectRoots: [root], rulesFile });
   const url = await listen(server);
   const browser = await chromium.launch({ headless: true });
   t.after(async () => { await browser.close(); await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); });
@@ -40,7 +43,7 @@ async function openDetail(t, sessionState) {
   });
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

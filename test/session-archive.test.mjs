@@ -4,7 +4,7 @@ import { createHook } from 'node:async_hooks';
 import { mkdtempSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { SessionArchive, ArchiveError, CONTINUATION_TURNS, resumeArchivedSession } from '../src/session-archive.mjs';
+import { SessionArchive, ArchiveError, CONTINUATION_TURNS, resumeArchivedSession, toArchiveSummary } from '../src/session-archive.mjs';
 
 const root = () => mkdtempSync(path.join(tmpdir(), 'archive-home-'));
 
@@ -361,4 +361,97 @@ test('#935 SessionArchive.save 临时文件包含进程号与 randomUUID()，防
   assert.equal(seen.length, 2);
   assert.notEqual(seen[0], seen[1]);
   assert.match(seen[0], new RegExp(`^${id}\\.json\\.${process.pid}\\.[0-9a-f-]{36}\\.tmp$`));
+});
+
+test('R7: SessionArchive 持久化往返保留 artifacts 清单（路径、大小、时间、所属轮次）并兼容旧存档', async () => {
+  const home = root();
+  const archive = new SessionArchive(home);
+  const id = '12121212-3434-4565-8787-909090909090';
+  await archive.save({
+    id,
+    project: '/workspace/demo',
+    agent: 'Codex ACP',
+    messages: [],
+    artifacts: [
+      {
+        path: 'docs/report.md',
+        name: 'report.md',
+        size: 128,
+        mtimeMs: 1734864000000,
+        at: '2026-12-22T01:00:00.000Z',
+        turn: 2,
+        kind: 'doc',
+      },
+      {
+        path: 'data/big.bin',
+        size: 310 * 1024 * 1024,
+        at: '2026-12-22T01:05:00.000Z',
+        turn: 3,
+        kind: 'file',
+        overDownloadLimit: true,
+      },
+      { path: '', size: 10 },
+      null,
+    ],
+    createdAt: '2026-12-22T00:50:00.000Z',
+    updatedAt: '2026-12-22T01:05:00.000Z',
+    closedAt: '2026-12-22T01:06:00.000Z',
+    endStatus: 'closed',
+  });
+  const loaded = await archive.read(id);
+  assert.equal(Array.isArray(loaded.artifacts), true);
+  assert.equal(loaded.artifacts.length, 2, '非法空路径条目应被过滤');
+  assert.deepEqual(loaded.artifacts[0], {
+    path: 'docs/report.md',
+    name: 'report.md',
+    size: 128,
+    mtimeMs: 1734864000000,
+    at: '2026-12-22T01:00:00.000Z',
+    turn: 2,
+    kind: 'doc',
+  });
+  assert.equal(loaded.artifacts[1].path, 'data/big.bin');
+  assert.equal(loaded.artifacts[1].name, 'big.bin');
+  assert.equal(loaded.artifacts[1].turn, 3);
+  assert.equal(loaded.artifacts[1].overDownloadLimit, true);
+
+  const summary = toArchiveSummary(loaded);
+  assert.equal('messages' in summary, false);
+  assert.equal(summary.artifacts.length, 2, 'toArchiveSummary 须保留 artifacts 清单');
+
+  const legacyId = '12121212-3434-4565-8787-909090909091';
+  writeFileSync(path.join(home, 'console-sessions', `${legacyId}.json`), JSON.stringify({
+    version: 1,
+    id: legacyId,
+    project: '/workspace/legacy',
+    messages: [],
+    createdAt: '2026-12-20T00:00:00.000Z',
+    updatedAt: '2026-12-20T00:01:00.000Z',
+    closedAt: '2026-12-20T00:02:00.000Z',
+    endStatus: 'closed',
+  }));
+  const legacy = await archive.read(legacyId);
+  assert.deepEqual(legacy.artifacts, []);
+});
+
+test('R7: loadAllDetailed({ markActive: true }) 写回 interrupted 时保留原 artifacts 清单', async () => {
+  const home = root();
+  const archive = new SessionArchive(home);
+  const id = '13131313-3434-4565-8787-909090909090';
+  await archive.save({
+    id,
+    project: '/workspace/demo',
+    messages: [],
+    artifacts: [{ path: 'docs/turn-1.md', size: 64, at: '2026-12-22T02:00:00.000Z', turn: 1, kind: 'doc' }],
+    createdAt: '2026-12-22T02:00:00.000Z',
+    updatedAt: '2026-12-22T02:00:00.000Z',
+    closedAt: null,
+    endStatus: 'active',
+  });
+  await archive.loadAllDetailed({ markActive: true });
+  const reloaded = await archive.read(id);
+  assert.equal(reloaded.endStatus, 'interrupted');
+  assert.equal(reloaded.artifacts.length, 1);
+  assert.equal(reloaded.artifacts[0].path, 'docs/turn-1.md');
+  assert.equal(reloaded.artifacts[0].turn, 1);
 });

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { openDownloadStatsDb, renderLandingPageStats } from './lib/oss-download-stats.mjs';
 import { createOssClient, sha256Hex } from './lib/oss-logs.mjs';
+import { defaultRelayStatePath, readRelayStatsState } from './lib/relay-public-stats.mjs';
 
 export const SITE_DIR = fileURLToPath(new URL('./lib/nomoto-site/', import.meta.url));
 export const SITE_FILES = ['index.html', 'en.html', 'harness.html', 'robots.txt', 'sitemap.xml', 'llms.txt'];
@@ -16,6 +17,7 @@ const CONTENT_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
   '.xml': 'application/xml; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
 };
 
 export function contentTypeFor(name) {
@@ -34,11 +36,13 @@ export function loadWebSummary(env, { now } = {}) {
   const cfg = requireEnv(env, ['STATS_DB_PATH', 'STATS_SECRET_PATH', 'DL_MONTHLY_BUDGET_CNY', 'DL_EGRESS_UNIT_PRICE_CNY_PER_GB']);
   const store = openDownloadStatsDb({ dbPath: cfg.STATS_DB_PATH, secretPath: cfg.STATS_SECRET_PATH });
   try {
-    return store.getWebSummary({
+    const summary = store.getWebSummary({
       now,
       budgetCny: Number(cfg.DL_MONTHLY_BUDGET_CNY),
       unitPricePerGb: Number(cfg.DL_EGRESS_UNIT_PRICE_CNY_PER_GB),
     });
+    summary.relay = readRelayStatsState(defaultRelayStatePath(env));
+    return summary;
   } finally {
     store.close();
   }

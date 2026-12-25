@@ -19,6 +19,8 @@
 
 “待调度处理”默认由调度方推进，不能把所有开放卡片直接转嫁给用户。
 
+普通会话遇到较大任务时自行拆批并持续推进；具备派发能力且已获授权时可派 worker。不得仅凭预估单轮容量不足停止或让用户选择工程分档；确实无法完成时如实说明已完成内容、障碍和未验证项。DAG worker 按节点派发回执反馈实际障碍，由调度侧决定后续处理。
+
 ## 升级给用户的最小门禁（2026-11-14 收紧）
 
 用户是产品经理，只决策产品类问题（另加两类必经升级：用户独有凭据、穷举失败）；工程实现一律由调度方自行决定、执行并担责。
@@ -217,7 +219,8 @@ Agent 或改写成只读提示词。否定豁免只认紧邻动词的禁止（�
   `--patterns` 整体替换。编译失败、网络错误等**非额度失败不触发**，并打断同一 agent+model 的连续命中。
 - 同一 agent+model 连续 3 次额度命中（`--threshold` 可配）才自动登记：调 `recordDetour`，
   经 `withStateLock` 原子改派备选、失败回滚 `rules.json`，写穿 `detours.json` 留 `.bak`；
-  控制台 `/api/detours` 可见（展示经 `publicDetour` 剥掉探测命令）。已有同 agent+model 在途绕行则幂等跳过。
+  控制台 `/api/detours` 可见（展示经 `publicDetour` 剥掉探测命令）。同一执行者兼做多类工作时，
+  按 `coord/review/dev` 分别登记、分别核实和回归；已有某一类在途绕行只跳过它已覆盖的规则，其他类仍补登。
 - §12 必填字段全部由证据自动写入：`origin: auto-scan`、被拦 agent/model、`blockedAt` 时间、
   `evidence`（命中模式 + 各轮 `run <id>「证据原文」` + 最近命中时间）、被改派规则及原派发。
 - 探测命令按 Agent 而异：显式 `--probe` 优先；未传时按 `scripts/detour-probe.mjs` 的
@@ -228,7 +231,7 @@ Agent 或改写成只读提示词。否定豁免只认紧邻动词的禁止（�
 cron 规则模板 JSON（`to` 用 `command` 类无模型执行者，prompt 只汇报，不自行改规则）。
 **启用前必须先在 `agents` 里登记同名执行者**（如
 `"quota-scan":{"use":"command","command":["sh","-c","AGENT_AUTOLOOP_HOME=<root> node <repo>/scripts/quota-scan.mjs --json"],"access":"read"}`，
-`"detour-verify":{...verify-all...}`），否则 rules.json 保存校验会因 `to` 未注册而失败。
+`"detour-verify":{...detour.mjs verify...}`），否则 rules.json 保存校验会因 `to` 未注册而失败。
 
 ```json
 {
@@ -250,7 +253,9 @@ cron 规则模板 JSON（`to` 用 `command` 类无模型执行者，prompt 只�
 - 退出码约定（cron 据此判断是否告警）：`0`=核实完成或无到期项；`1`=至少一条探测未通过或处理出错；
   `2`=用法或配置错误（如 `--timeout` 非法）。`--json` 输出 `{due,ok,failed,errors,skipped,results,notes,exitCode}`。
   没有探测命令的登记计为跳过而非失败（提示用 `revert` 人工回归），不把跳过伪装成"已通过恢复"。
-- 旧 `verify` 保持兼容语义：只有处理出错才退出 1，探测未通过仍退出 0；cron 一律用 `verify-all`。
+- 旧 `verify` 保持兼容语义：只有处理出错才退出 1，探测未通过仍退出 0。中台的 `command`
+  执行者会把非零退出记为整轮失败，因此中台规则模板使用 `verify`，让“额度尚未恢复”保留为正常等待；
+  需要按未恢复状态告警的系统 cron 才使用 `verify-all`。
 
 cron 规则模板（每 30 分钟，提示词只调用 verify 并汇报，不手工改规则）：
 
@@ -260,7 +265,7 @@ cron 规则模板（每 30 分钟，提示词只调用 verify 并汇报，不手
   "when": { "cron": "*/30 * * * *" },
   "to": "detour-verify",
   "cwd": "<AGENT_AUTOLOOP_HOME>",
-  "prompt": "无模型核实：只运行 detour.mjs verify-all，按退出码汇报（0=全部核实完成，1=仍有未恢复，2=配置错误）；不要手工改 rules.json 或 detours.json，也不要跳过探测直接 revert。",
+  "prompt": "无模型核实：只运行 detour.mjs verify；探到恢复就自动回归，尚未恢复则保持绕行并正常结束；不要手工改 rules.json 或 detours.json，也不要跳过探测直接 revert。",
   "resume": false
 }
 ```
@@ -302,7 +307,7 @@ cron 规则模板（每 30 分钟，提示词只调用 verify 并汇报，不手
 - **发现（`src/dag-stall.mjs`，控制台进程内每 5 分钟）**：非终态 DAG 中同一错误持续 ≥10 分钟的节点即为卡住；
   经中台原生 `POST /v1/events`（来源密钥）投 `scheduling.message`，`subject=scheduling:dag-stall:<runId>`，
   `detail={project,text}`，由现有「调度会话执行」规则接住，同一条链复用同一事项会话。
-- **去重**：事件 ID `console:dag-stall:<runId>:<nodeId>:<errorSince>`，中台对重复 ID 不重复执行，同一次卡住最多唤醒一次；进程内另记已投递 ID 免重复请求。投递失败下轮重试。
+- **去重**：普通停靠事件 ID `console:dag-stall:<runId>:<nodeId>:<errorSince>`，中台对重复 ID 不重复执行，同一次卡住最多唤醒一次。`patchWait` 补丁等待超过短宽限后，无论是否已登记补丁，均沿用 30 分钟冷却持续提醒，ID 追加 `:reminder:<序号>`；正文注明提醒次数、停靠时长与当前补丁 PR 状态（控制器最近一次核实的 `statusReason`），连续提醒 3 次仍无进展标注需要换打法。已投递 ID 与唤醒历史持久化，重启保留冷却；投递失败下轮重试，不消耗提醒序号。
 - **处理**：唤醒文本要求调度方定位根因、工程问题自行修复或派 worker、修好后由控制器自动重试；只有用户掌握的凭据/授权才提问；文本以「核实后本轮结束」收尾，防止单轮空转。
 - **唤醒路由与前情摘要（2026-12-15，#995）**：
   - `progress` 与 `stall` 唤醒优先解析根 run 的 `publish.authorizationBasis.sessionId`（复用 `src/dag-runtime.mjs` 口径），仅当该调度会话存活（未关闭，或在控制台重启后仍存在未关闭的有效 `.hub.json` 旁车可续接）时，使用 `subject=scheduling:<sessionId>` 直投回创建该 DAG 的调度会话，`detail` 内带 `runId`、节点与原因，不另起一次性孤儿会话。
@@ -357,6 +362,7 @@ device-binding 链已 `done` 却留着一个 gen2att1 `queued` 孤儿。
 - 调度会话接手任何计划前，只认两个来源：`docs/dag-plans/<plan>.json`（节点、依赖、波次）与本仓库 GitHub Epic/issues（节点级验收与 PR 回写）。聊天记录、未落盘的口头条目一律不作为调度输入。
 - 设计会话在用户确认计划后必须立即完成落盘与登记（契约见 AGENTS.md §10）；两者不齐 = 设计会话未交付。调度会话退回设计会话补齐，不替它补设计、不凭空派发。
 - 发现计划文档状态与事实不符（如写着「待确认」但已在实现），由发现方（调度或设计会话均可，不互相等待）按最新事实直接修正，并在文档状态行加注日期与 commit 留痕。
+- 修改现有界面的设计清单统一采用 `schema: 2`：每个 surface 声明 `change`（`modify` / `new`），`modify` 必须提供基于生产真实截图的改动前/改动后单文件对照 HTML（`comparisonPath` 且纳入 `artifacts` hash）并同步导出 ≤5MiB PDF 供控制台确认卡使用，缺失在发布、计划预检与新建 DAG 三处按 `DESIGN_COMPARISON_MISSING` 统一拒绝（上线前已批准的 `schema: 1` 计划与已冻结快照继续兼容）。
 
 ## 16. 会话沉淀闭环（2026-11-28 主人定）
 
@@ -439,7 +445,7 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
 背景：#1058 实证两类漏回传根因：① 确认卡续跑（`card.answered`，`subject` 为空）的审阅 run（如 run 11061/11067，其中 11067 输出 `MERGED: #15`）无法通过 `prNumberFromSubject` 匹配 PR 被静默跳过；② run 11055（`subject=pr-15`、`APPROVE-PENDING-CONFIRM`）在 v1.9.8 巡检中路由本身正常，但审计扫描把调度轮 worker 会话误记成作者并生成无 repo 重复条目 `#<branch>` 覆盖了正确会话，导致唤醒返回 404（巡检 run 11063/11071 输出：`已登记 PR #15（会话 af36a02c）`、`回传失败：调度会话不存在`），`reported` 未落盘。另巡检规则仍指向旧发行版（如 v1.9.8）存在版本漂移隐患，因此增加启动版本自检。
 
 - **run → PR 追溯（`src/pr-review-sweep.mjs` `resolveRunPr`）**：回传与自愈统一按以下顺序解析 run 所属 PR（供后续返工/定时复查节点复用）：① `run.events[]` 的 `subject`、事件 ID（`console:pr-review:` / `console:pr-rework:`）、`detail` 与 `summary`；② `card.answered` 关联卡片（按 `answer_event` / `cardId` 查卡片的 `events`、`run_id`、`about`、`title`、`text`）；③ 父 run / 续跑 session 链；④ `worker/runs/<runId>-<attempt>/context.json`（含 `events`、`answers`、`decided`、`open`、`timers`、`waiting`）；⑤ `MERGED: #<n>` 首行兜底。对应不到 PR 的审阅/返工规则 run 跳过并写明原因。
-- **结论回传与回落唤醒**：`MERGED`、`needs-owner`（`APPROVE-PENDING-CONFIRM` / `NEED-DESIGN-CONFIRM`）、`CHANGES`、`BLOCKED` 均叫醒登记时的作者会话；唤醒失败留痕并下轮重试（不写 `reported`，不静默跳过），成功后按 `run-<id>` 去重不重复唤醒。作者会话缺失、不存在或已关闭时，回落该项目活跃调度会话——优先 PR 所属 DAG 的 `publish.authorizationBasis.sessionId`，其次同项目最近更新的活跃调度会话。
+- **结论回传与调度会话投递收窄（2026-12-24 修正版方案 1，替代原调度会话聊天回落口径）**：普通作者会话（非 `kind: 'scheduling'`）回传保持原样：`MERGED`、`needs-owner`、`CHANGES`、`BLOCKED` 等均叫醒登记时的作者会话（保留 2.5.0 门检依赖的审阅跟踪回传契约），瞬时/不可用失败按原重试语义处理。凡目标是调度会话（含 worker `parentSession` 归并结果）或作者会话缺失/已关闭/不可续接时，**一律不再向任何既有调度会话发送聊天消息，也不回落到其他活跃调度会话**：`merged`、普通 `changes`、`needs-owner`（仅靠审阅 worker 既有 Hub 确认卡片）、`unparsed`、`rework-empty` 只写 `reported` 与 `channel=skipped` 审计结案、不写唤醒评论标记；仅 `blocked`（含 3 轮耗尽）、`over-limit-changes`、`review-stuck`、`merge-stuck` 且没有可用普通作者会话时，投 `pr-review-wake-<PR号>` 独立 Hub `scheduling.message` 任务事件接力（同一 `eventId` 幂等去重，重试与空路由重投机制不变）。
 - **CHANGES findings 回传兜底（#778）**：审阅提示词模板（`src/pr-review-chain.mjs`、`src/pr-review-wiring.mjs`）均要求先写 PR 评论再释放占位并输出 `VERDICT: CHANGES`；回传作者会话文案与投出的返工事件 `detail` 同时附带审阅轮输出正文中的 `findingsSummary`（截断至 1200 字），防止旧提示词或未写评论路径导致 findings 丢失。
 - **作者归属与无 repo 去重**：从调度轮登记的 PR（`scripts/pr-review-register.mjs` 与审计扫描共用 `resolveAuthorSession`）将调度轮临时 worker 会话解析为控制台调度会话 ID，不再将 worker 会话记成作者；审计扫描、CLI 登记与外部表合并（`mergeExternalTables` / `dedupeTrackedPrs`）统一归并无 repo 的 `#<branch>` 重复条目。
 - **启动版本自检（`checkSweepVersion`）**：`scripts/pr-review-sweep.mjs` 启动时比对自身 `package.json` 版本与运行目录当前发行版（`releases/current`、`current`、`console`、`releases/*` 或控制面规则指向版本）；不一致时在 `--json` 输出（`versionCheck` / `warnings`）与错误日志里明确告警，不自动改写真实 `rules.json`。

@@ -130,9 +130,6 @@ test('显式产物登记：严格校验项目内相对路径、3 层深度上限
   // 符号链接指向项目内超深文件
   symlinkSync(path.join(project, 'd1', 'd2', 'd3', 'too-deep.md'), path.join(project, 'docs', 'deep-link.md'));
 
-  // 不支持类型
-  writeFileSync(path.join(project, 'docs', 'plain.txt'), 'text');
-
   // 合法登记与去重
   const reg1 = registerSessionArtifact({ root: runtimeRoot, sessionId, cwd: project, path: 'docs/report.md', source: 'dag-final-report', runId: 'r1' });
   const reg2 = registerSessionArtifact({ root: runtimeRoot, sessionId, cwd: project, path: 'docs/sub/ok.md', source: 'dag-final-report', runId: 'r1' });
@@ -143,7 +140,7 @@ test('显式产物登记：严格校验项目内相对路径、3 层深度上限
   const listed = listExplicitSessionArtifacts({ root: runtimeRoot, sessionId, cwd: project });
   assert.deepEqual(listed.map(item => item.path).sort(), ['docs/report.md', 'docs/sub/ok.md']);
 
-  // 拒绝越界/深度超限/符号链接逃逸/排除目录/不支持扩展名/非法 sessionId
+  // 拒绝越界/深度超限/符号链接逃逸/排除目录/非法 sessionId
   assert.throws(() => validateArtifactPath(project, '../outside/escape.md'), /越界/);
   assert.throws(() => validateArtifactPath(project, '/etc/passwd'), /越界/);
   assert.throws(() => validateArtifactPath(project, 'd1/d2/d3/too-deep.md'), /深度/);
@@ -152,7 +149,6 @@ test('显式产物登记：严格校验项目内相对路径、3 层深度上限
   assert.throws(() => validateArtifactPath(project, 'docs/evil-link.md'), /越界|符号链接/);
   assert.throws(() => validateArtifactPath(project, 'docs/escape-dir/escape.md'), /越界|符号链接/);
   assert.throws(() => validateArtifactPath(project, 'docs/deep-link.md'), /越界|符号链接|深度/);
-  assert.throws(() => validateArtifactPath(project, 'docs/plain.txt'), /不支持/);
   assert.throws(() => registerSessionArtifact({ root: runtimeRoot, sessionId: '../bad', cwd: project, path: 'docs/report.md' }), /会话/);
 });
 

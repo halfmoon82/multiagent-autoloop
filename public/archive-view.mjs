@@ -4,7 +4,7 @@
 // 预览/下载复用控制台通用的产物对话框（HTML 走沙箱 iframe，Markdown 走共享渲染器）。
 import { billingLabel } from '../mobile/src/core/billing.mjs';
 import { projectName, formatDateTime, formatNumber } from './format.mjs';
-import { renderMarkdown } from './markdown-view.mjs';
+import { openArtifactPreview, downloadArtifactFile } from './artifact-preview.mjs';
 
 const REFRESH_MS = 10000;
 const $ = id => document.getElementById(id);
@@ -178,58 +178,11 @@ async function toggleArtifacts(taskId) {
 }
 
 async function openArtifact(taskId, filePath) {
-  const dialog = $('artifact-dialog');
-  const body = $('artifact-body');
-  if (!dialog || !body) return;
-  const download = $('artifact-dialog-download');
-  download.dataset.task = taskId;
-  download.dataset.path = filePath;
-  delete download.dataset.id;
-  body.replaceChildren();
-  const ext = (/\.([a-z0-9]+)$/i.exec(filePath) || [])[1]?.toLowerCase() || '';
-  const base = `/api/archive/file?taskId=${encodeURIComponent(taskId)}&path=${encodeURIComponent(filePath)}`;
-  if (/\.html?$/i.test(filePath)) {
-    const file = await apiJson(base);
-    $('artifact-title').textContent = file.name;
-    const frame = el('iframe', 'artifact-frame');
-    frame.setAttribute('sandbox', 'allow-scripts');
-    frame.src = `/api/archive/preview?taskId=${encodeURIComponent(taskId)}&path=${encodeURIComponent(filePath)}`;
-    body.append(frame);
-  } else if (['png', 'jpg', 'jpeg', 'gif', 'webp'].includes(ext)) {
-    $('artifact-title').textContent = filePath.split('/').pop();
-    const img = el('img', 'artifact-image');
-    img.src = `/api/archive/download?taskId=${encodeURIComponent(taskId)}&path=${encodeURIComponent(filePath)}&inline=1`;
-    img.alt = '产物图片预览';
-    body.append(img);
-  } else if (['mp4', 'webm', 'mov', 'm4v'].includes(ext)) {
-    $('artifact-title').textContent = filePath.split('/').pop();
-    const video = el('video', 'artifact-video');
-    video.controls = true; video.autoplay = true; video.loop = true; video.playsInline = true;
-    video.src = `/api/archive/download?taskId=${encodeURIComponent(taskId)}&path=${encodeURIComponent(filePath)}&inline=1`;
-    body.append(video);
-  } else if (ext === 'pdf') {
-    $('artifact-title').textContent = filePath.split('/').pop();
-    const frame = el('iframe', 'artifact-frame');
-    frame.src = `/api/archive/download?taskId=${encodeURIComponent(taskId)}&path=${encodeURIComponent(filePath)}&inline=1`;
-    body.append(frame);
-  } else {
-    const file = await apiJson(base);
-    $('artifact-title').textContent = file.name;
-    body.append(renderMarkdown(file.content));
-  }
-  dialog.showModal();
+  return openArtifactPreview({ mode: 'archive', taskId, filePath, fetchJson: apiJson });
 }
 
 async function downloadArtifact(taskId, filePath) {
-  const url = `/api/archive/download?taskId=${encodeURIComponent(taskId)}&path=${encodeURIComponent(filePath)}`;
-  const check = await fetch(url, { method: 'HEAD' });
-  if (!check.ok) throw new Error('产物不存在、无法读取或超过下载上限');
-  const link = el('a');
-  link.href = url;
-  link.download = '';
-  document.body.append(link);
-  link.click();
-  link.remove();
+  return downloadArtifactFile({ taskId, filePath });
 }
 
 async function load() {

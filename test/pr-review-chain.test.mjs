@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   MAX_REVIEW_ROUNDS, buildReviewReport, buildReviewRequest, parsePrCreate, parseReviewVerdict, reviewRequestId,
-  reviewRoundsExhausted, splitStatements, generatedPrRules, prChainEventType, prNumberFromSubject, repoFromRemote, resolvePrRoute,
+  reviewRoundsExhausted, splitStatements, summaryTail, generatedPrRules, prChainEventType, prNumberFromSubject, repoFromRemote, resolvePrRoute,
 } from '../src/pr-review-chain.mjs';
 import { SWEEP_STATE_FILE, createPrReviewSweeper, findCreatedPrs, readRecentAudit, registerPrForReview, reviewablePr } from '../src/pr-review-sweep.mjs';
 
@@ -72,7 +72,9 @@ test('审阅结论解析：MERGED / CHANGES / CLEAN / 待主人确认 / 占位�
   assert.equal(parseReviewVerdict('先读 context.json，确认仓库一致。\n已占位。\nVERDICT: CHANGES\n\n## 拦截项').kind, 'changes');
   assert.equal(parseReviewVerdict('过程一句\nREWORK-DONE: 2').count, 2);
   assert.equal(parseReviewVerdict('我核对过，没有看到 VERDICT: CLEAN 这种写法。\n继续说明').kind, 'unknown');
-  assert.equal(parseReviewVerdict(`${Array.from({ length: 12 }, (_, i) => `第 ${i + 1} 行过程`).join('\n')}\nVERDICT: CHANGES`).kind, 'unknown', '只扫开头几行');
+  // 末尾优先：前置叙述再长，全文最后的结论也要认（run 67180 修复后口径）；但开头几行之外、后面还有正文的不认
+  assert.equal(parseReviewVerdict(`${Array.from({ length: 12 }, (_, i) => `第 ${i + 1} 行过程`).join('\n')}\nVERDICT: CHANGES`).kind, 'changes', '全文末尾的结论');
+  assert.equal(parseReviewVerdict(`${Array.from({ length: 12 }, (_, i) => `第 ${i + 1} 行过程`).join('\n')}\nVERDICT: CHANGES\n后面还有正文`).kind, 'unknown', '中段结论不认');
   // 结论接在第一行末尾：中台回执只留第一行，不认就整轮变 unknown（run 62500 实况）
   assert.equal(parseReviewVerdict('我会先阅读 AGENT_GUIDE.md，并检查本轮的情况。仓库匹配。现在占用审查占位。VERDICT: CHANGES').kind, 'changes');
   assert.equal(parseReviewVerdict('占位已释放；VERDICT: CHANGES').kind, 'changes');
@@ -82,6 +84,70 @@ test('审阅结论解析：MERGED / CHANGES / CLEAN / 待主人确认 / 占位�
   assert.equal(parseReviewVerdict("I'll start by reading the guide and context.REWORK-DONE: 2").count, 2);
   assert.equal(parseReviewVerdict('返工完成，改了 3 个文件；REWORK-DONE: 3').count, 3);
   assert.equal(parseReviewVerdict('审阅者写「MERGED: #10」但 PR 还开着').kind, 'unknown', 'MERGED 仍只认行首，避免提前结案');
+});
+
+test('审阅结论解析：前置对齐门卡片 + 英文进度播报 + 换行丢失粘成一行（run 67180 实况）', () => {
+  const run67180 = '[对齐门] 模式：standard｜持久开放区：未检索（开放区足够）｜当前开放区：足够｜隐藏区：无触发｜盲区：无触发Still reviewing PR #294: tests pass (all green), now checking the weekly-close retry and pool-decision paths for real failure modes.VERDICT: CHANGES';
+  assert.deepEqual(parseReviewVerdict(run67180), { kind: 'changes', line: 'VERDICT: CHANGES' });
+  // 英文句点、直接粘在汉字/英文单词后面
+  assert.equal(parseReviewVerdict('…failure modes.VERDICT: CHANGES').kind, 'changes');
+  assert.equal(parseReviewVerdict('盲区：无触发VERDICT: CHANGES').kind, 'changes');
+  assert.equal(parseReviewVerdict('checkingVERDICT: CHANGES').kind, 'changes');
+  assert.equal(parseReviewVerdict('…done.VERDICT: CHANGES.').kind, 'changes', '结论后跟句点');
+  assert.equal(parseReviewVerdict('…done.**VERDICT: CHANGES**').kind, 'changes', 'Markdown 加粗');
+  // 末尾的 CLEAN / APPROVE-PENDING-CONFIRM / NEED-DESIGN-CONFIRM / REWORK-DONE 也认
+  assert.deepEqual(parseReviewVerdict('[对齐门] 模式：standard｜盲区：无触发All checks green.VERDICT: CLEAN 7a5c901'), { kind: 'clean', line: 'VERDICT: CLEAN 7a5c901' });
+  assert.equal(parseReviewVerdict('[对齐门] …盲区：无触发Design not confirmed.VERDICT: APPROVE-PENDING-CONFIRM').kind, 'needs-owner');
+  assert.equal(parseReviewVerdict('[对齐门] …盲区：无触发界面未确认。NEED-DESIGN-CONFIRM').kind, 'needs-owner');
+  assert.equal(parseReviewVerdict('[对齐门] …盲区：无触发Fixed both findings.REWORK-DONE: 2').count, 2);
+  // 末尾的回执代码块不挡结论
+  assert.equal(parseReviewVerdict('[对齐门] …过程说明\n\n```agent-autoloop\n{"events":[]}\n```').kind, 'unknown');
+  assert.equal(parseReviewVerdict('[对齐门] …过程说明 VERDICT: CHANGES\n```agent-autoloop\n{"events":[]}\n```').kind, 'changes');
+  // 不误判：中段提到、末尾不是结论的照旧 unknown；MERGED 不走末尾放宽
+  assert.equal(parseReviewVerdict('[对齐门] …如果修好会给 VERDICT: CLEAN，目前还在跑测试').kind, 'unknown');
+  assert.equal(parseReviewVerdict('[对齐门] …盲区：无触发Merged it.MERGED: #294').kind, 'unknown');
+  assert.equal(parseReviewVerdict('[对齐门] …VERDICT: CLEANUP needed').kind, 'unknown');
+  // 首行协议结论优先于末尾：findings 末尾写的「修完应得到 CLEAN」不覆盖首行 CHANGES
+  assert.equal(parseReviewVerdict('VERDICT: CHANGES\n1. P1 修完后应得到 VERDICT: CLEAN').kind, 'changes');
+});
+
+// 2026-12-23 实证 run 21564：结论前是句末标点、结论后接「破折号 + 说明」，整句粘成第一行。
+// 回传行要从 VERDICT 开始、保留破折号后的说明，前面的过程叙述不进回传文案。
+test('审阅结论解析：句末标点 + CHANGES 后破折号说明（run 21564 实况）', () => {
+  const explanation = 'PR #1389（同一执行者…）暂不合并：代码没发现问题，但 PR 描述缺台账豁免说明，按规则必须拦。';
+  const run21564 = `…我跳过，只跑只读核对。VERDICT: CHANGES — ${explanation}`;
+  assert.deepEqual(parseReviewVerdict(run21564), { kind: 'changes', line: `VERDICT: CHANGES — ${explanation}` });
+  // VERDICT 前的句末标点集合：。 . ！ ! ； ;
+  for (const punct of ['。', '.', '！', '!', '；', ';']) {
+    const parsed = parseReviewVerdict(`核对完成${punct}VERDICT: CHANGES — ${explanation}`);
+    assert.equal(parsed.kind, 'changes', `VERDICT 前是「${punct}」也要认`);
+    assert.equal(parsed.line, `VERDICT: CHANGES — ${explanation}`, `「${punct}」前的叙述不进回传行`);
+  }
+  // CHANGES 后的破折号类分隔符：em dash / en dash / ASCII 连字符，前后空格可有可无
+  for (const dash of ['—', '–', '-']) {
+    for (const [before, after] of [['', ''], [' ', ''], ['', ' '], ['  ', '  ']]) {
+      const parsed = parseReviewVerdict(`核对完成。VERDICT: CHANGES${before}${dash}${after}${explanation}`);
+      assert.equal(parsed.kind, 'changes', `「${dash}」分隔符（前「${before}」后「${after}」）也要认`);
+      assert.equal(parsed.line, `VERDICT: CHANGES${before}${dash}${after}${explanation}`, '回传行从 VERDICT 开始并保留说明');
+    }
+  }
+  // 负例：VERDICT 前没有句末标点（假设/转述句）不放宽，照旧 unknown
+  assert.equal(parseReviewVerdict('如果 CI 红就输出 VERDICT: CHANGES — 说明').kind, 'unknown', '假设句不认');
+  assert.equal(parseReviewVerdict('规则要求输出 VERDICT: CHANGES–说明 这种格式').kind, 'unknown', '无句末标点不认');
+  // 负例：有句末标点但 CHANGES 后没有破折号分隔符，照旧 unknown
+  assert.equal(parseReviewVerdict('核对完成。VERDICT: CHANGES 但我还想补充').kind, 'unknown', '无破折号不认');
+  // 负例：破折号后没有说明文本（结尾只剩破折号）不认，避免把分隔符当结论尾巴
+  assert.equal(parseReviewVerdict('核对完成。VERDICT: CHANGES —').kind, 'unknown', '破折号后无说明不认');
+});
+
+test('未识别结论的回传文案：说明本轮没触发返工/合并/复审并附输出尾部', () => {
+  const text = buildReviewReport({ verdict: { kind: 'unparsed', stage: 'review', runId: 67180, tail: '…failure modes.' }, pr: 294, round: 1 });
+  assert.match(text, /未识别到结论/);
+  assert.match(text, /run 67180/);
+  assert.match(text, /没有触发返工、合并或复审/);
+  assert.match(text, /输出尾部：\n…failure modes\./);
+  assert.equal(summaryTail('x'.repeat(500), 10).length, 10);
+  assert.ok(summaryTail('x'.repeat(500), 10).startsWith('…'));
 });
 
 test('回传文案：已合并→收尾；CHANGES→已串返工、不要自己再派；待主人确认；无关结论不叫醒', () => {

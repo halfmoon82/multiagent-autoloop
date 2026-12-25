@@ -74,7 +74,31 @@ export function initAdmin({ api, toast }) {
   // 一键配置（设计稿 ①–④）：status idle|probing|ready|applied；applied 时 marks 记下被建议改动的格子与理由，before 用于撤回。
   let oneClick = { status: 'idle', result: null, error: '', marks: {}, before: null, run: 0, started: 0 };
 
-  const rerender = () => { if (data) root.replaceChildren(...render()); };
+  let renderedSignature = '';
+  const rerender = () => {
+    if (!data) return;
+    const nodes = render();
+    const signature = JSON.stringify(nodes.map(node => [node.outerHTML,
+      [...node.querySelectorAll('input,textarea,select')].map(field => [field.value, field.checked])]));
+    if (signature === renderedSignature) return;
+    const active = root.contains(document.activeElement) ? document.activeElement : null;
+    const label = active?.getAttribute('aria-label');
+    const scrolls = [];
+    for (let parent = root; parent; parent = parent.parentElement) scrolls.push([parent, parent.scrollTop, parent.scrollLeft]);
+    const pageX = window.scrollX; const pageY = window.scrollY;
+    root.replaceChildren(...nodes);
+    renderedSignature = signature;
+    const replacement = active?.id ? document.getElementById(active.id)
+      : label ? root.querySelector(`[aria-label="${CSS.escape(label)}"]`) : null;
+    if (replacement && !replacement.disabled) {
+      replacement.focus({ preventScroll: true });
+      if (typeof active.selectionStart === 'number' && typeof replacement.setSelectionRange === 'function') {
+        replacement.setSelectionRange(active.selectionStart, active.selectionEnd);
+      }
+    }
+    for (const [node, top, left] of scrolls) { node.scrollTop = top; node.scrollLeft = left; }
+    window.scrollTo(pageX, pageY);
+  };
   const change = mutate => { mutate(draft); error = ''; rerender(); };
 
   function switchPanel() {
@@ -332,9 +356,18 @@ export function initAdmin({ api, toast }) {
     const run = oneClick.run + 1;
     oneClick = { ...oneClick, status: 'probing', error: '', run, started: Date.now() }; rerender();
     try {
-      const result = await api('/api/admin/platform-models/probe', { method: 'POST', body: '{}' });
-      if (oneClick.run !== run) return; // 已取消：丢弃这轮结果
-      oneClick = { ...oneClick, status: 'ready', result }; rerender();
+      // POST 立即开工回 202，结果轮询取：整轮可能超 2 分钟，远程入口对长连接有总时长限制，挂起等待会被掐断。
+      await api('/api/admin/platform-models/probe', { method: 'POST', body: '{}' });
+      if (oneClick.run !== run) return; // 已取消：停止轮询，服务端那轮继续跑完
+      for (;;) {
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        if (oneClick.run !== run) return;
+        const poll = await api('/api/admin/platform-models/probe', { method: 'GET' });
+        if (poll.status === 'failed') throw new Error(poll.error || '探测未完成');
+        if (poll.status === 'done' && poll.result) {
+          oneClick = { ...oneClick, status: 'ready', result: poll.result }; rerender(); return;
+        }
+      }
     } catch (failure) {
       if (oneClick.run !== run) return;
       oneClick = { ...oneClick, status: oneClick.result ? 'ready' : 'idle', error: `探测失败：${failure.message}` }; rerender();
@@ -438,7 +471,7 @@ export function initAdmin({ api, toast }) {
       data = next; limit = limitData; limitDraft = limitData ? String(limitData.maxSessions) : '';
       draft = initialDraft(data); oneClick = { ...oneClick, status: oneClick.result ? 'ready' : 'idle', marks: {}, before: null }; error = ''; limitError = limitData ? '' : '上限读取失败，请刷新重试'; rerender();
     }
-    catch (failure) { root.replaceChildren(el('div', 'dialog-error', `读取失败：${failure.message}`)); }
+    catch (failure) { renderedSignature = ''; root.replaceChildren(el('div', 'dialog-error', `读取失败：${failure.message}`)); }
   }
 
   return { load, loaded: () => Boolean(data) };

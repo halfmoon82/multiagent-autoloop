@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, existsSync, readdirSync, readFileSync, utimesSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync, utimesSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
@@ -292,8 +292,32 @@ test('hub failures surface as errors without throwing', async () => {
     if (url === '/v1/state') return { pauses: [{ name: 'R', since: ago(240), until: null }], runs: [queued(9, 'R', 200)] };
     throw new Error('cancel 500');
   };
-  const failed = await sweepPausedQueuedRuns({ root, config: HUB_CONFIG, now: NOW, hub: flaky });
+  const root2 = rootWith({});
+  const failed = await sweepPausedQueuedRuns({ root: root2, config: HUB_CONFIG, now: NOW, hub: flaky });
   assert.deepEqual(failed.cancelled, []);
   assert.match(failed.errors[0], /9.*cancel 500/);
+  rmSync(root, { recursive: true, force: true });
+  rmSync(root2, { recursive: true, force: true });
+});
+
+test('sweepPausedQueuedRuns：新鲜磁盘快照存在时读快照，不直读 /v1/state', async () => {
+  const root = rootWith({});
+  mkdirSync(path.join(root, 'state'), { recursive: true });
+  writeFileSync(path.join(root, 'state', 'hub-snapshot.json'), JSON.stringify({
+    state: {
+      pauses: [{ name: 'R', since: ago(240), until: null }],
+      runs: [queued(9, 'R', 200)],
+    },
+    fetchedAt: Date.now(),
+    generation: 1,
+  }), { mode: 0o600 });
+  const writes = [];
+  const hub = async (_cfg, url, opts = {}) => {
+    if (opts.method === 'POST') { writes.push(url); return { ok: true }; }
+    throw new Error(`不应直读 ${url}`);
+  };
+  const result = await sweepPausedQueuedRuns({ root, config: { root, hubUrl: 'http://127.0.0.1:9', ownerKey: 'k' }, now: NOW, hub });
+  assert.deepEqual(result.cancelled, [{ run: 9, rule: 'R' }]);
+  assert.deepEqual(writes, ['/v1/runs/9/cancel']);
   rmSync(root, { recursive: true, force: true });
 });

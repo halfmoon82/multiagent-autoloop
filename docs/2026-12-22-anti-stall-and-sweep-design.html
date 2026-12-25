@@ -1,0 +1,932 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>设计稿对照原型（四端抽屉定稿 · 顶栏仅示意不作开发依据）</title>
+<style>
+:root {
+  --page-bg: #edf2ef;
+  --ink: #172521;
+  --muted: #5f7068;
+  --line: #d5e2dc;
+  --accent: #157a65;
+  --accent-dark: #0c5c4b;
+  --accent-soft: #e4f3ee;
+  --amber: #8a500c;
+  --amber-soft: #fff5e0;
+  --amber-line: #ebd08c;
+  --callout: #d9480f;
+  --callout-bg: rgba(217, 72, 15, 0.06);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0;
+  padding: 18px 14px 56px;
+  font: 14px/1.55 "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: var(--ink);
+  background: var(--page-bg);
+}
+.page { max-width: 1420px; margin: 0 auto; }
+.panel-box {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 16px 20px;
+  margin-bottom: 16px;
+  box-shadow: 0 6px 20px rgba(18, 38, 30, 0.04);
+}
+.eyebrow {
+  margin: 0 0 4px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+}
+h1 { margin: 0 0 6px; font-size: 20px; letter-spacing: -0.02em; }
+h2 { margin: 0 0 6px; font-size: 16px; }
+h3 { margin: 0 0 6px; font-size: 13.5px; }
+.subtle { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.6; }
+
+.sticky-controls {
+  position: sticky;
+  top: 8px;
+  z-index: 20;
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  box-shadow: 0 8px 24px rgba(16, 38, 30, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ctrl-row { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+.ctrl-label { font-size: 12px; font-weight: 700; color: var(--muted); min-width: 74px; }
+.btn {
+  border: 1px solid var(--line);
+  background: #fff;
+  color: var(--ink);
+  border-radius: 8px;
+  padding: 5px 11px;
+  min-height: 30px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn:hover { border-color: var(--accent); }
+.btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.badge-type {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
+  background: var(--amber-soft); color: var(--amber); border: 1px solid var(--amber-line);
+}
+.badge-ok {
+  display: inline-flex; align-items: center;
+  padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
+  background: var(--accent-soft); color: var(--accent-dark);
+}
+
+.compare-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+  margin-top: 12px;
+}
+.compare-grid.single-col { grid-template-columns: minmax(0, 1fr); max-width: 820px; margin-inline: auto; }
+@media (max-width: 1060px) { .compare-grid { grid-template-columns: minmax(0, 1fr); } }
+.frame-wrap {
+  min-width: 0;
+  background: #f8fbf9;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px;
+}
+.frame-head {
+  display: flex; justify-content: space-between; align-items: center;
+  margin-bottom: 10px; padding-bottom: 8px; border-bottom: 1px dashed var(--line);
+}
+.frame-tag { font-size: 12px; font-weight: 800; padding: 3px 9px; border-radius: 6px; }
+.frame-tag.before { background: #eef2f0; color: #495851; }
+.frame-tag.after { background: var(--accent-soft); color: var(--accent-dark); }
+
+.diff-box {
+  position: relative;
+  border: 2px dashed var(--callout);
+  border-radius: 10px;
+  padding: 4px;
+  background: var(--callout-bg);
+}
+.diff-num {
+  position: absolute; top: -10px; left: 10px;
+  background: var(--callout); color: #fff;
+  font-size: 10.5px; font-weight: 800;
+  padding: 1px 7px; border-radius: 999px; line-height: 1.4; z-index: 3;
+}
+
+/* 网页端真实生产样式还原 (public/styles.css) */
+.web-shell { background: #f4f6f8; border: 1px solid #cfd8d3; border-radius: 10px; overflow: hidden; }
+.web-topbar {
+  height: 50px; background: #fff; border-bottom: 1px solid #dde4e0;
+  display: flex; align-items: center; justify-content: space-between; padding: 0 16px; font-size: 13px;
+}
+.web-brand { display: flex; align-items: center; gap: 8px; font-weight: 650; font-size: 14px; }
+.web-mark {
+  width: 26px; height: 26px; border-radius: 8px; background: #157a65; color: #fff;
+  display: grid; place-items: center; font-weight: 800; font-size: 13px;
+}
+.web-nav { display: flex; gap: 4px; padding: 0 16px; background: #fff; border-bottom: 1px solid #dde4e0; font-size: 12.5px; }
+.web-nav span { padding: 9px 11px 8px; color: #68756f; border-bottom: 2px solid transparent; }
+.web-nav span.on { color: #157a65; border-color: #157a65; font-weight: 600; }
+.web-body { padding: 14px; }
+.web-card {
+  background: #fff; border: 1px solid #dde4e0; border-radius: 12px; padding: 16px;
+  display: flex; flex-direction: column; gap: 10px; box-shadow: 0 6px 18px rgba(22, 42, 34, 0.04);
+}
+.web-run-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+.web-run-name { font-size: 15px; font-weight: 650; color: #172521; }
+.web-row-meta { font-size: 11.5px; color: #68756f; margin-top: 2px; }
+.web-status {
+  display: inline-flex; align-items: center; border-radius: 20px; padding: 3px 9px;
+  font-size: 11px; background: #e4f3ee; color: #0c5c4b; white-space: nowrap; font-weight: 600;
+}
+.web-chips { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.web-chip { background: #f0f3f2; border-radius: 5px; padding: 3px 7px; font-size: 11px; color: #58665f; }
+.web-chat-log {
+  display: flex; flex-direction: column; gap: 8px;
+  border: 1px solid #dde4e0; border-radius: 10px; background: #fafcfb; padding: 11px; min-height: 150px;
+}
+.web-bubble { max-width: 86%; border-radius: 11px; padding: 8px 11px; font-size: 12.5px; line-height: 1.55; }
+.web-bubble.user { align-self: flex-end; background: #157a65; color: #fff; border-bottom-right-radius: 4px; }
+.web-bubble.agent { align-self: flex-start; background: #eef2f0; border: 1px solid #dde4e0; border-bottom-left-radius: 4px; color: #172521; }
+.web-btime { font-size: 10px; opacity: 0.72; margin-top: 3px; }
+.web-form {
+  display: flex; flex-direction: column; gap: 7px;
+  border: 1px solid #dde4e0; border-radius: 11px; padding: 8px; background: #fff;
+}
+.web-textarea { width: 100%; border: 1px solid #dde4e0; border-radius: 7px; padding: 7px 9px; font-size: 12.5px; color: #68756f; background: #fff; }
+.web-tools { display: flex; align-items: center; gap: 7px; }
+.web-btn { border: 1px solid #dde4e0; background: #fff; color: #172521; border-radius: 7px; padding: 5px 10px; font-size: 12px; font-weight: 600; }
+.web-btn.pri { background: #157a65; border-color: #157a65; color: #fff; }
+.web-btn.dan { color: #b44141; border-color: #e8caca; }
+.web-actions { display: flex; gap: 8px; border-top: 1px solid #dde4e0; padding-top: 10px; }
+
+/* 手机端真实生产样式还原 (mobile/app/www/styles.css) */
+.phone-stage { display: flex; justify-content: center; }
+.phone-shell {
+  width: 376px; max-width: 100%;
+  border: 9px solid #1d2622; border-radius: 34px;
+  background: #f4f8f6; color: #0f3d2e; overflow: hidden; display: flex; flex-direction: column;
+}
+.mob-apphead { display: flex; align-items: center; gap: 8px; padding: 10px 12px 6px; }
+.mob-gem {
+  width: 28px; height: 28px; border-radius: 8px;
+  background: conic-gradient(from 210deg, #137c64, #5fc7a4, #0f3d2e, #137c64);
+}
+.mob-dot { width: 9px; height: 9px; border-radius: 50%; background: #2fa37f; margin-left: auto; }
+.mob-body { padding: 4px 11px 8px; display: flex; flex-direction: column; gap: 7px; }
+.mob-hero { display: flex; align-items: center; gap: 6px; }
+.mob-smallbtn {
+  min-height: 32px; padding: 3px 9px; border-radius: 8px; border: 1px solid #d7e5de;
+  background: #fff; color: #0f3d2e; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.mob-smallbtn.drawer-on { background: #d9f2e6; border-color: #2f6b53; color: #0f3d2e; }
+.mob-title-block { flex: 1; min-width: 0; }
+.mob-title { font-size: 13.5px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mob-meta { font-size: 11px; color: #2f6b53; display: block; }
+.mob-ctx { font-size: 11.5px; color: #2f6b53; background: #fff; border: 1px solid #d7e5de; border-radius: 8px; padding: 4px 8px; }
+.mob-tools-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.mob-msgs { border-top: 1px solid #d7e5de; padding: 8px 0; display: flex; flex-direction: column; gap: 7px; min-height: 158px; }
+.mob-bub { max-width: 88%; padding: 7px 10px; border-radius: 11px; font-size: 12.5px; line-height: 1.5; }
+.mob-bub.user { align-self: flex-end; background: #fff; border: 1px solid #d7e5de; }
+.mob-bub.agent { align-self: flex-start; background: #d9f2e6; color: #0f3d2e; }
+.mob-composer { background: #fff; border: 1px solid #d7e5de; border-radius: 11px; padding: 7px; display: flex; flex-direction: column; gap: 6px; }
+.mob-input { border: 1px solid #d7e5de; border-radius: 7px; padding: 6px 8px; font-size: 12.5px; color: #66766f; }
+.mob-ctools { display: flex; align-items: center; gap: 6px; }
+.mob-tabbar {
+  height: 52px; display: grid; grid-template-columns: repeat(6, 1fr);
+  border-top: 1px solid #d7e5de; background: #fff; font-size: 10px; color: #66766f; text-align: center; align-items: center;
+}
+.mob-tabbar span.on { color: #0f3d2e; font-weight: 700; background: #d9f2e6; border-radius: 7px; margin: 4px 2px; padding: 3px 0; }
+
+/* 鸿蒙 Stage 壳 + public/ 生产会话界面还原（无语音按钮 · 38px 单行顶栏） */
+.diff-box.hm-tight { padding: 1px 2px; border-radius: 7px; }
+.diff-box.hm-tight .diff-num { top: -8px; left: 3px; font-size: 9px; padding: 0 5px; }
+.hm-shell-frame { background: #f4f8f6; border: 1px solid #cfd8d3; border-radius: 12px; overflow: hidden; font-size: 12px; }
+.hm-native-tabbar { min-height: 44px; background: #fff; border-bottom: 1px solid #d8e4de; display: flex; align-items: center; gap: 6px; padding: 6px 10px; flex-wrap: nowrap; overflow: hidden; }
+.hm-capsule { border: 1px solid #c8dcd2; background: #eef7f2; color: #0c5c4b; border-radius: 999px; padding: 3px 10px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+.hm-tab-pill { border: 1px solid #d5e2dc; background: #f6faf8; border-radius: 7px; padding: 3px 8px; font-size: 11px; white-space: nowrap; }
+.hm-tab-pill.on { background: #157a65; color: #fff; border-color: #157a65; font-weight: 700; }
+.hm-native-sp { flex: 1; }
+.hm-native-icon { color: #465750; font-size: 11px; white-space: nowrap; }
+.hm-inner-body { display: flex; align-items: stretch; min-height: 420px; background: #fff; }
+.hm-rail { width: 44px; flex: none; background: #102a21; color: #c4ddd3; display: flex; flex-direction: column; align-items: center; padding: 8px 2px; gap: 4px; font-size: 8.5px; }
+.hm-rail span { width: 38px; padding: 5px 0; border-radius: 8px; text-align: center; line-height: 1.25; }
+.hm-rail span.on { background: #1d614d; color: #fff; font-weight: 700; }
+.hm-sessions-side { width: 112px; flex: none; background: #f7faf9; border-right: 1px solid var(--line); padding: 8px 6px; display: flex; flex-direction: column; gap: 6px; }
+.hm-side-head { font-size: 10px; color: #5f7068; font-weight: 700; padding: 0 2px; }
+.hm-side-item { background: #fff; border: 1px solid #e1ece6; border-radius: 7px; padding: 6px 7px; font-size: 10.5px; line-height: 1.3; color: #41524b; }
+.hm-side-item.active { border-color: #157a65; background: #eaf6f1; color: #0c5c4b; font-weight: 700; }
+.hm-ws-col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.hm-topbar { display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: 5px; height: 38px; min-height: 38px; max-height: 38px; padding: 0 9px; border-bottom: 1px solid #d5e2dc; background: #fafdfb; overflow: hidden; box-sizing: border-box; }
+.hm-ws-title { display: flex; align-items: center; gap: 5px; flex: 1 1 0; min-width: 0; overflow: hidden; white-space: nowrap; }
+.hm-ws-title strong { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.hm-kind-badge { flex: none; background: #e4f3ee; color: #0c5c4b; border-radius: 999px; font-size: 10px; padding: 1px 6px; font-weight: 700; }
+.hm-ws-actions { display: flex; flex-wrap: nowrap; align-items: center; gap: 4px; flex: 0 0 auto; white-space: nowrap; }
+.hm-ws-btn { display: inline-flex; align-items: center; justify-content: center; height: 26px; min-height: 26px; padding: 0 6px; border-radius: 7px; border: 1px solid #d5e2dc; background: #fff; color: #172521; font-size: 11px; font-weight: 600; white-space: nowrap; flex: none; cursor: pointer; }
+.hm-ws-btn.active { background: #e4f3ee; border-color: #157a65; color: #0c5c4b; font-weight: 700; }
+.hm-chat-area { flex: 1; padding: 10px 11px; display: flex; flex-direction: column; gap: 8px; min-height: 205px; background: #f4f6f8; }
+.hm-bubble { max-width: 88%; padding: 7px 10px; border-radius: 10px; font-size: 11.8px; line-height: 1.45; }
+.hm-bubble.user { align-self: flex-end; background: #fff; border: 1px solid #dde4e0; }
+.hm-bubble.agent { align-self: flex-start; background: #e4f3ee; color: #0f3d2e; }
+.hm-composer { margin: 8px 10px; background: #fff; border: 1px solid #d5e2dc; border-radius: 9px; padding: 7px 9px; font-size: 11.5px; color: #68756f; }
+.hm-composer-row { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.hm-mini-btn { border: 1px solid #d5e2dc; background: #fff; color: #172521; border-radius: 7px; padding: 2px 7px; font-size: 10.5px; font-weight: 600; }
+.hm-mini-btn.pri { background: #157a65; border-color: #157a65; color: #fff; }
+.hm-subpane-wrap { width: 206px; flex: none; border-left: 1px solid #d5e2dc; background: #f5faf7; display: flex; flex-direction: column; }
+.hm-subpane-head { display: flex; align-items: center; justify-content: space-between; min-height: 38px; height: 38px; padding: 0 9px; border-bottom: 1px solid #d5e2dc; background: #fafdfb; font-size: 12px; font-weight: 700; }
+.hm-subpane-body { padding: 8px; font-size: 11px; display: flex; flex-direction: column; gap: 6px; }
+.hm-subpane-body .mission-drawer { margin-top: 0; padding: 8px; font-size: 11px; }
+.hm-subpane-note { font-size: 10px; color: #d9480f; font-weight: 700; }
+.hm-outer-shell { width: 372px; max-width: 100%; margin: 0 auto; border: 8px solid #1d2622; border-radius: 30px; background: #fff; overflow: hidden; display: flex; flex-direction: column; }
+.hm-outer-bottom-nav { height: 54px; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); border-top: 1px solid #d5e2dc; background: #fff; text-align: center; align-items: center; font-size: 9.5px; color: #68756f; }
+.hm-outer-bottom-nav span { display: flex; flex-direction: column; align-items: center; gap: 1px; line-height: 1.2; }
+.hm-outer-bottom-nav span.on { color: #0c5c4b; font-weight: 700; background: #e4f3ee; border-radius: 8px; margin: 4px 2px; padding: 3px 0; }
+
+/* ================= 抽屉式主线目标卡（无持续推进开关！） ================= */
+.drawer-trigger {
+  border: 1px solid #bfd7cd;
+  background: #eff8f4;
+  color: #0c5c4b;
+  border-radius: 8px;
+  padding: 3px 9px;
+  min-height: 28px;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.drawer-trigger.open {
+  background: #157a65;
+  border-color: #157a65;
+  color: #fff;
+}
+.drawer-trigger.warn {
+  background: var(--amber-soft);
+  border-color: var(--amber-line);
+  color: var(--amber);
+}
+.mission-drawer {
+  border: 1px solid #cde0d8;
+  border-radius: 10px;
+  background: #f4faf7;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  margin-top: 4px;
+}
+.mission-drawer.paused-hard {
+  border-color: var(--amber-line);
+  background: var(--amber-soft);
+}
+.mission-goal-line {
+  font-weight: 650;
+  color: #172521;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+.mission-edit-link {
+  border: 0; background: none; color: #157a65; font-size: 11.5px; font-weight: 600; cursor: pointer; padding: 0; white-space: nowrap;
+}
+.mission-checklist { display: flex; flex-direction: column; gap: 4px; margin: 2px 0; }
+.mission-item { display: flex; align-items: flex-start; gap: 6px; cursor: pointer; line-height: 1.45; }
+.mission-item input { margin-top: 2px; accent-color: #157a65; }
+.mission-item.done span { text-decoration: line-through; color: #6f8078; }
+.mission-bounds {
+  display: flex; flex-direction: column; gap: 3px;
+  background: rgba(255, 255, 255, 0.82);
+  border: 1px solid #dce8e2;
+  border-radius: 7px;
+  padding: 5px 8px;
+  font-size: 11.2px;
+  color: #465750;
+}
+.gate-intercept-note {
+  border-radius: 8px;
+  padding: 6px 9px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  background: #eef7f4;
+  border: 1px solid #c3dfd4;
+  color: #0f4c3c;
+}
+.gate-intercept-note.warn {
+  background: var(--amber-soft);
+  border-color: var(--amber-line);
+  color: var(--amber);
+}
+
+.list-grid { display: grid; grid-template-columns: 1.2fr 1fr; gap: 14px; margin-top: 14px; }
+@media (max-width: 860px) { .list-grid { grid-template-columns: 1fr; } }
+.checklist-card {
+  background: #f9fbfa; border: 1px solid var(--line); border-radius: 10px;
+  padding: 11px 14px; font-size: 12.5px;
+}
+.checklist-card ul, .checklist-card ol { margin: 6px 0 0; padding-left: 18px; }
+.checklist-card li { margin-bottom: 4px; }
+.toast {
+  position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%);
+  background: #172521; color: #fff; padding: 8px 15px; border-radius: 999px;
+  font-size: 12.5px; z-index: 99; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+}
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="panel-box">
+    <p class="eyebrow">NOMOTO · DESIGN GATE BEFORE / AFTER PROTOTYPE（抽屉面板定稿 · 顶栏仅示意不作开发依据）</p>
+    <h1>本会话「主线目标抽屉」与默认持续推进门检：网页 / 安卓 App / 鸿蒙外屏 / 鸿蒙内屏对照设计稿</h1>
+    <p class="subtle">
+      已按主人拍板更新：<strong>彻底去掉多余的「持续推进开关」</strong>（普通会话与调度会话只要主线清单有已授权未完项且无硬卡点，默认必然持续推进；设计会话只保留主线抽屉不自动续推），并将<strong>「本会话主线目标卡」做成平时默认收起的轻量抽屉</strong>。本版新增<strong>鸿蒙外屏（&lt;600vp）与鸿蒙内屏（≥600vp）独立对照</strong>：鸿蒙走原生壳 + 38px 单行会话顶栏（非安卓 App 布局），内屏复用右侧 276px 副栏、外屏在顶栏下方就地展开，两端均无语音按钮、无持续推进开关。四个界面由同一份数据源同步生成。<br>
+      <strong style="color:#b42318">【重要定稿边界】主人已确认：橙色虚线框①框出的「主线抽屉面板」改动定稿；但顶栏（含外层顶部行与工具行重排）仅为位置示意背景——项目另有在途 Harmony V7（Epic #1288）正在重排顶栏与会话分层，开发禁止按本稿改动或重排顶栏，只把入口追加到开发时最新主干现有的工具区/按钮组中。</strong>
+    </p>
+  </div>
+
+  <div class="sticky-controls" aria-label="原型交互切换栏">
+    <div class="ctrl-row">
+      <span class="ctrl-label">对照视图</span>
+      <button type="button" class="btn active" data-view="both">并排对照（改动前 vs 改动后）</button>
+      <button type="button" class="btn" data-view="before">只看改动前（现有界面）</button>
+      <button type="button" class="btn" data-view="after">只看改动后（本次设计）</button>
+      <span id="parity-badge" class="badge-ok" style="margin-left:auto">四端同源校验检查中…</span>
+    </div>
+    <div class="ctrl-row">
+      <span class="ctrl-label">业务状态</span>
+      <button type="button" class="btn active" data-state="collapsed">1. 默认收起态（只露抽屉入口 · 零遮挡聊天）</button>
+      <button type="button" class="btn" data-state="drawerOpen">2. 抽屉展开态（勾选进度 + 授权边界 + 可编辑）</button>
+      <button type="button" class="btn" data-state="autoContinue">3. 默认持续推进态（门检拦截反问自动续推 1/3）</button>
+      <button type="button" class="btn" data-state="hardStop">4. 硬卡点安全停靠态（抽屉角标提醒拍板）</button>
+    </div>
+  </div>
+
+  <!-- 设计面 1：网页端 -->
+  <section class="panel-box" id="surface-web">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+      <div>
+        <h2>设计面 1：网页端控制台 · 会话卡片（抽屉式主线目标卡，零额外开关）</h2>
+        <p class="subtle">位置：在「项目 · 更新时间」同一行并列一个轻量「主线目标 (2/4) ▾」抽屉按钮；平时收起零额外高度，点击就地滑出抽屉面板。</p>
+      </div>
+      <span class="badge-type">改现有界面 · surfaceId: web-session-mission-drawer</span>
+    </div>
+
+    <div class="compare-grid" id="web-grid">
+      <div class="frame-wrap" data-col="before">
+        <div class="frame-head">
+          <span class="frame-tag before">改动前（现有生产界面）</span>
+          <span class="subtle">无主线目标抽屉 · 半路客气反问即停摆</span>
+        </div>
+        <div id="web-before"></div>
+      </div>
+      <div class="frame-wrap" data-col="after">
+        <div class="frame-head">
+          <span class="frame-tag after">改动后（本次设计 · 虚线框为改动点）</span>
+          <span class="subtle">点「主线目标 (2/4)」可开关抽屉与勾选</span>
+        </div>
+        <div id="web-after"></div>
+      </div>
+    </div>
+
+    <div class="list-grid">
+      <div class="checklist-card">
+        <h3>改动点清单（网页端 · 无任何新增开关）</h3>
+        <ol>
+          <li><strong>① 抽屉面板本体为定稿范围（橙色虚线①框内）；入口按钮位置仅为示意</strong>：开发只在现有「项目 · 更新时间」工具行等现有容器追加一个入口按钮，不改工具行或顶栏布局；面板展示一句话主线、待完成勾选清单、已授权直推范围与需主人拍板边界，支持随时勾选或编辑，平时收起无持续推进开关。</li>
+          <li><strong>② 新增回合末本地门检轻提示条（按需出现）</strong>：普通与调度会话默认必然持续推进；当本地门检驳回「未挂回传事件却空口说等后台通知」、原地续推「有已授权未完项却客气反问要不要继续（上限 3 轮）」或遇硬卡点停靠时，在消息流末尾如实留一行记录。</li>
+        </ol>
+      </div>
+      <div class="checklist-card">
+        <h3>完整保留清单（原样不动）</h3>
+        <ul>
+          <li>顶部导航栏（品牌标志、总览 / 规则 / 会话 / 轮次 / 待办 / 管理后台）。</li>
+          <li>会话卡片头部（会话标题、平台与模型信息、状态徽标、项目与更新时间标签）。</li>
+          <li>会话内原有的权限确认卡、产品决策选项卡、设计方案把关栏（设计会话）。</li>
+          <li>消息气泡样式、排队消息列表、输入框、添加附件、语音输入、打断与发送/排队按钮。</li>
+          <li>卡片底部的「产物」「关闭会话」操作栏。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- 设计面 2：手机端 -->
+  <section class="panel-box" id="surface-mobile">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+      <div>
+        <h2>设计面 2：安卓 App 手机端 · 会话详情页</h2>
+        <p class="subtle">代码入口：mobile/app/www/pages/sessions.mjs（非鸿蒙界面）。位置：与现有的「会话详情」「排队消息 (0)」两个抽屉按钮并排放在同一工具行，无任何多余开关。</p>
+      </div>
+      <span class="badge-type">改现有界面 · surfaceId: mobile-session-mission-drawer</span>
+    </div>
+
+    <div class="compare-grid" id="mob-grid">
+      <div class="frame-wrap" data-col="before">
+        <div class="frame-head">
+          <span class="frame-tag before">改动前（现有生产界面）</span>
+          <span class="subtle">工具行仅有「会话详情」「排队消息」</span>
+        </div>
+        <div class="phone-stage"><div class="phone-shell" id="mob-before"></div></div>
+      </div>
+      <div class="frame-wrap" data-col="after">
+        <div class="frame-head">
+          <span class="frame-tag after">改动后（本次设计 · 虚线框为改动点）</span>
+          <span class="subtle">与「会话详情」同级抽屉，与网页端同源同步</span>
+        </div>
+        <div class="phone-stage"><div class="phone-shell" id="mob-after"></div></div>
+      </div>
+    </div>
+
+    <div class="list-grid">
+      <div class="checklist-card">
+        <h3>改动点清单（安卓 App · 无任何新增开关）</h3>
+        <ol>
+          <li><strong>① 抽屉面板本体为定稿范围（橙色虚线①框内）；入口按钮位置仅为示意</strong>：在现有「会话详情 / 排队消息」工具行等现有容器追加一个入口按钮（不改工具行既有结构与按钮顺序）；点按展开同一份主线目标与勾选清单，无持续推进开关。</li>
+          <li><strong>② 新增回合末本地门检轻提示条（按需出现）</strong>：与网页端逐字同源，在消息区底部如实记录门检驳回空口等待、自动续推（1/3）或硬卡点停靠原因。</li>
+        </ol>
+      </div>
+      <div class="checklist-card">
+        <h3>完整保留清单（原样不动）</h3>
+        <ul>
+          <li>应用顶栏（品牌图标、主机指示、连接状态绿点、设置齿轮）。</li>
+          <li>会话详情头（返回键、跑马灯会话标题、平台副标题、「产物」入口与插件入口）。</li>
+          <li>原有的「会话详情」「排队消息」抽屉按钮与待办问题卡。</li>
+          <li>独立滚动消息窗口、底部固定输入框、添加附件、语音按钮、发送/排队按钮。</li>
+          <li>底部六栏常驻导航（总览 / 规则 / 会话 / 轮次 / 待办 / 后台）。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- 设计面 3：鸿蒙外屏 -->
+  <section class="panel-box" id="surface-harmony-outer">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+      <div>
+        <h2>设计面 3：鸿蒙外屏（Pura X Max 合盖 5.4" / &lt;600vp 窄窗）· 会话详情</h2>
+        <p class="subtle">代码入口：鸿蒙 ArkWeb 加载 public/（html[data-shell="harmony"][data-fold-mode="outer"]，public/views.mjs 的 38px 会话顶栏）。位置：顶栏右侧「详情」旁并列紧凑「主线 (2/4) ▾」小按钮；点按在 38px 顶栏正下方就地展开抽屉，平时收起零加高。</p>
+      </div>
+      <span class="badge-type">改现有界面 · surfaceId: harmony-outer-session-mission-drawer</span>
+    </div>
+
+    <div class="compare-grid" id="hmo-grid">
+      <div class="frame-wrap" data-col="before">
+        <div class="frame-head">
+          <span class="frame-tag before">改动前（现有生产界面 · 外屏约 416×608vp）</span>
+          <span class="subtle">38px 顶栏无主线入口、无进度环、无语音</span>
+        </div>
+        <div style="font-size:11.5px;color:#8a500c;background:#fff8eb;border:1px solid #ebd08c;border-radius:8px;padding:5px 9px;margin-bottom:8px">⚠ 顶栏与外层顶部行仅作位置示意背景（重排归在途 Harmony V7 / Epic #1288），开发禁止按本稿改顶栏；橙色虚线①框出的抽屉面板为定稿范围。</div>
+        <div id="hmo-before"></div>
+      </div>
+      <div class="frame-wrap" data-col="after">
+        <div class="frame-head">
+          <span class="frame-tag after">改动后（本次设计 · 虚线框为改动点）</span>
+          <span class="subtle">点顶栏「主线」可开关抽屉与勾选</span>
+        </div>
+        <div style="font-size:11.5px;color:#8a500c;background:#fff8eb;border:1px solid #ebd08c;border-radius:8px;padding:5px 9px;margin-bottom:8px">⚠ 顶栏与外层顶部行仅作位置示意背景（重排归在途 Harmony V7 / Epic #1288），开发禁止按本稿改顶栏；橙色虚线①框出的抽屉面板为定稿范围。</div>
+        <div id="hmo-after"></div>
+      </div>
+    </div>
+
+    <div class="list-grid">
+      <div class="checklist-card">
+        <h3>改动点清单（鸿蒙外屏 · 无开关、无语音按钮）</h3>
+        <ol>
+          <li><strong>① 抽屉面板本体为定稿范围（橙色虚线①框内）；外屏顶栏与入口位置绝不按本稿开发</strong>：外屏顶栏与外层布局正由 Harmony V7 重排，开发只在落地时最新主干的现有会话操作区/工具行/更多菜单中追加一个轻量入口按钮（硬卡点可显示待拍板提醒），不改顶栏高度、排版或按钮顺序；点击展开橙色框内的四要素主线卡，平时收起。</li>
+          <li><strong>② 新增回合末本地门检轻提示条（按需出现）</strong>：与其他三端逐字同源，显示在对话消息流末尾；外屏普通与调度会话默认持续推进、设计会话不自动续推。</li>
+        </ol>
+      </div>
+      <div class="checklist-card">
+        <h3>完整保留清单（原样不动）</h3>
+        <ul>
+          <li>鸿蒙原生顶部控制台快切胶囊「Mac mini ▾」、「＋ 添加」与「↓」下载入口。</li>
+          <li>38px 会话顶栏原有的返回键「‹」、会话标题（省略号自适应）、会话类型标签、「详情」「📄 产物」「🔌」按钮；外屏本就不显示项目进度环，继续隐藏。</li>
+          <li>外屏「详情」展开项目信息的原有交互（与主线抽屉互不覆盖）。</li>
+          <li>消息气泡、底部输入框、附件、发送/排队按钮（鸿蒙端零自建语音按钮，维持原样）。</li>
+          <li>底部精简 5 栏导航（总览 / 会话管理 / DAG / 待我处理 / 管理后台）与键盘弹起自动隐藏底栏行为。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- 设计面 4：鸿蒙内屏 -->
+  <section class="panel-box" id="surface-harmony-inner">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+      <div>
+        <h2>设计面 4：鸿蒙内屏（Pura X Max 展开 7.7" 阔内屏 / ≥600vp）· 会话工作台</h2>
+        <p class="subtle">代码入口：鸿蒙 ArkWeb 加载 public/（html[data-shell="harmony"][data-fold-mode="inner"]，public/views.mjs + public/app.mjs）。位置：38px 顶栏「详情」旁加「主线 (2/4) ▾」按钮；点击打开右侧现有 276px 副栏（.harmony-session-subpane）展示主线卡，与「项目任务进度」「产物」副栏互斥切换。</p>
+      </div>
+      <span class="badge-type">改现有界面 · surfaceId: harmony-inner-session-mission-drawer</span>
+    </div>
+
+    <div class="compare-grid" id="hmi-grid">
+      <div class="frame-wrap" data-col="before">
+        <div class="frame-head">
+          <span class="frame-tag before">改动前（现有生产界面 · 内屏约 850×601vp 等比）</span>
+          <span class="subtle">顶栏右侧无主线入口，右侧副栏默认收起</span>
+        </div>
+        <div style="font-size:11.5px;color:#8a500c;background:#fff8eb;border:1px solid #ebd08c;border-radius:8px;padding:5px 9px;margin-bottom:8px">⚠ 顶栏与外层顶部行仅作位置示意背景（重排归在途 Harmony V7 / Epic #1288），开发禁止按本稿改顶栏；橙色虚线①框出的抽屉面板为定稿范围。</div>
+        <div id="hmi-before"></div>
+      </div>
+      <div class="frame-wrap" data-col="after">
+        <div class="frame-head">
+          <span class="frame-tag after">改动后（本次设计 · 虚线框为改动点）</span>
+          <span class="subtle">抽屉态打开右侧主线副栏；点「×」或顶栏按钮收起</span>
+        </div>
+        <div style="font-size:11.5px;color:#8a500c;background:#fff8eb;border:1px solid #ebd08c;border-radius:8px;padding:5px 9px;margin-bottom:8px">⚠ 顶栏与外层顶部行仅作位置示意背景（重排归在途 Harmony V7 / Epic #1288），开发禁止按本稿改顶栏；橙色虚线①框出的抽屉面板为定稿范围。</div>
+        <div id="hmi-after"></div>
+      </div>
+    </div>
+
+    <div class="list-grid">
+      <div class="checklist-card">
+        <h3>改动点清单（鸿蒙内屏 · 无开关、无语音按钮）</h3>
+        <ol>
+          <li><strong>① 抽屉面板本体为定稿范围（橙色虚线①框内）；内屏顶栏与副栏容器以最新主干为准</strong>：不在本任务改动顶栏高度、按钮顺序或 V7 会话分层；入口只在落地时最新主干现有会话按钮组追加；展开时优先复用当时主干现有的右侧副栏/抽屉容器（与进度/产物等既有面板互斥或按当时容器规则切换）展示主线卡，平时收起不占聊天宽度。</li>
+          <li><strong>② 新增回合末本地门检轻提示条（按需出现）</strong>：位于中央对话流末尾，内屏即使右侧副栏收起也能直接看到自动续推或硬卡点停靠原因。</li>
+        </ol>
+      </div>
+      <div class="checklist-card">
+        <h3>完整保留清单（原样不动）</h3>
+        <ul>
+          <li>顶部 48px 多控制台保活标签栏（标签页切换、添加控制台、下载、通知与设备偏好）。</li>
+          <li>左侧 54px 深色竖向 7 工作区图标导航轨与左 212px 会话列表栏（含收起窄轨 28px 能力）。</li>
+          <li>38px 顶栏原有「详情」「📄 产物」「🔌」与「项目任务进度」波次环按钮，以及设计会话顶栏的「100倍挑战 / 确认计划 · 放行落盘」按钮（本稿以普通会话演示）。</li>
+          <li>「详情」就地展开项目信息、产物副栏、插件面板与波次环进度面板的原有打开逻辑（与主线副栏互斥不冲突）。</li>
+          <li>中央对话流、输入框、附件与发送区；鸿蒙端零语音按钮保持不变。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<script>
+const SHARED_SPEC = {
+  sessionTitle: '补齐健康服务日报模块并送审合并',
+  agentMeta: 'Codex · GPT-5.4 · a9fba79a',
+  kindMeta: '普通会话 · 项目 health-service-core · 更新 23:39',
+  goal: '完成日报统计接口、补齐回归验证并提交合并单走完独立审阅',
+  authorizedScope: '已授权直接推进（默认持续推进，无需开关）：建分支、改代码跑测试、提交合并单、按审阅意见返工直到清零',
+  ownerBoundary: '需主人拍板边界（撞上即停靠）：调整日报展示口径、修改线上真实配置、发布正式版',
+  items: [
+    { id: 'm1', text: '补齐日报汇总计算与空数据保护', done: true },
+    { id: 'm2', text: '跑通本地自动化回归测试', done: true },
+    { id: 'm3', text: '提交合并单并登记后台独立审阅回传', done: false },
+    { id: 'm4', text: '收到审阅通过回传后完成合并与分支清理', done: false },
+  ],
+  states: {
+    collapsed: {
+      title: '默认收起态（只露抽屉入口 · 零遮挡聊天）',
+      drawerOpen: false,
+      hardStop: '',
+      gateNotice: '',
+      messages: [
+        { role: 'user', text: '把日报汇总逻辑、回归测试和送审合并一条龙做完。', time: '21:14' },
+        { role: 'agent', text: '已建好主线目标抽屉（共 4 项），前两项已完成勾掉，正在继续提交合并单并登记审阅跟踪。', time: '21:18' },
+      ],
+    },
+    drawerOpen: {
+      title: '抽屉展开态（勾选进度 + 授权边界 + 可编辑）',
+      drawerOpen: true,
+      hardStop: '',
+      gateNotice: '',
+      messages: [
+        { role: 'user', text: '我点开主线抽屉看一眼现在做到第几步了。', time: '21:20' },
+        { role: 'agent', text: '当前已完成 2/4 项，主线抽屉每轮固定置顶注入上下文，长聊也不会遗忘剩余待验收项。', time: '21:21' },
+      ],
+    },
+    autoContinue: {
+      title: '默认持续推进态（门检拦截反问自动续推 1/3）',
+      drawerOpen: false,
+      hardStop: '',
+      gateNotice: '【回合末本地门检 · 0 额度】检测到本轮欲客气反问「测试已绿，要不要继续提交合并单？」，因第 3 项属已授权未完主线且无硬卡点，已按默认持续推进纪律原地自动续推（连续续推 1/3）。',
+      messages: [
+        { role: 'user', text: '把日报模块开发、测试和送审合并闭环跑完，我去休息了。', time: '23:30' },
+        { role: 'agent', text: '已创建合并单 #158 并同步写入审阅跟踪表（单号 console:pr-review:158），已绑定后台审阅完成回传事件，收到结论后自动继续收尾。', time: '23:38' },
+      ],
+    },
+    hardStop: {
+      title: '硬卡点安全停靠态（抽屉角标提醒拍板）',
+      drawerOpen: true,
+      hardStop: '已停靠等待主人拍板：独立审阅提示新接口涉及对外公开页面文案变更，命中「需主人拍板边界」，已自动停止续推。',
+      gateNotice: '【回合末本地门检 · 安全停靠】识别到真实产品决策卡点（对外文案确认），已停止自动续推并保留现场等待您拍板。',
+      messages: [
+        { role: 'user', text: '把日报模块开发、测试和送审合并闭环跑完，我去休息了。', time: '23:30' },
+        { role: 'agent', text: '合并单审阅已完成代码核验，但其中一条对外提示语需您确认是否公开展示。已按主线边界停靠在决策卡，等您点选后立即完成最后一步合并清理。', time: '23:52' },
+      ],
+    },
+  },
+};
+
+const UI = {
+  view: 'both',
+  stateKey: 'collapsed',
+  drawerOverride: null,
+  editingGoal: false,
+};
+
+const $ = id => document.getElementById(id);
+let toastTimer = null;
+function showToast(msg) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 2200);
+}
+
+function escapeHtml(str) {
+  return String(str ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+function currentModel() {
+  const st = SHARED_SPEC.states[UI.stateKey];
+  const drawerOpen = UI.drawerOverride !== null ? UI.drawerOverride : st.drawerOpen;
+  const doneCount = SHARED_SPEC.items.filter(i => i.done).length;
+  const totalCount = SHARED_SPEC.items.length;
+  return { st, drawerOpen, doneCount, totalCount };
+}
+
+function renderDrawerPanel() {
+  const { st, drawerOpen } = currentModel();
+  if (!drawerOpen) return '';
+  const listHtml = SHARED_SPEC.items.map(item => (
+    '<label class="mission-item ' + (item.done ? 'done' : '') + '">'
+    + '<input type="checkbox" data-check="' + item.id + '" ' + (item.done ? 'checked' : '') + '>'
+    + '<span>' + escapeHtml(item.text) + '</span>'
+    + '</label>'
+  )).join('');
+
+  const goalEditor = UI.editingGoal
+    ? '<div style="display:flex;gap:6px;margin-bottom:4px"><input class="goal-input" type="text" value="' + escapeHtml(SHARED_SPEC.goal) + '" style="flex:1;padding:4px 7px;border:1px solid #157a65;border-radius:6px;font-size:12px"><button type="button" class="btn active" style="min-height:26px;padding:2px 8px" data-act="save-goal">保存</button></div>'
+    : '<div class="mission-goal-line"><span>主线目标：' + escapeHtml(SHARED_SPEC.goal) + '</span><button type="button" class="mission-edit-link" data-act="edit-goal">编辑主线</button></div>';
+
+  return '<div class="mission-drawer ' + (st.hardStop ? 'paused-hard' : '') + '">'
+    + goalEditor
+    + '<div class="mission-checklist">' + listHtml + '</div>'
+    + '<div class="mission-bounds">'
+    + '<div>✓ ' + escapeHtml(SHARED_SPEC.authorizedScope) + '</div>'
+    + '<div>⚑ ' + escapeHtml(SHARED_SPEC.ownerBoundary) + '</div>'
+    + '</div>'
+    + (st.hardStop ? '<div class="gate-intercept-note warn">' + escapeHtml(st.hardStop) + '</div>' : '')
+    + '</div>';
+}
+
+function renderGateIntercept() {
+  const { st } = currentModel();
+  if (!st.gateNotice) return '';
+  const warnCls = st.hardStop ? ' warn' : '';
+  return '<div class="diff-box" style="margin-top:4px"><span class="diff-num">② 回合末本地轻量门检记录</span>'
+    + '<div class="gate-intercept-note' + warnCls + '">' + escapeHtml(st.gateNotice) + '</div></div>';
+}
+
+function renderWebCard(isAfter) {
+  const { st, drawerOpen, doneCount, totalCount } = currentModel();
+  const bubbles = st.messages.map(m => (
+    '<div class="web-bubble ' + m.role + '">'
+    + '<div>' + escapeHtml(m.text) + '</div>'
+    + '<div class="web-btime">' + escapeHtml(m.time) + '</div>'
+    + '</div>'
+  )).join('');
+
+  const triggerText = '主线目标 (' + doneCount + '/' + totalCount + ')' + (st.hardStop ? ' · 待拍板' : '') + (drawerOpen ? ' ▴' : ' ▾');
+  const triggerCls = 'drawer-trigger' + (drawerOpen ? ' open' : '') + (!drawerOpen && st.hardStop ? ' warn' : '');
+
+  const metaSection = isAfter
+    ? '<div class="web-chips"><span class="web-chip">项目 · health-service-core</span><span class="web-chip">更新 · 23:39</span>'
+      + '<button type="button" class="' + triggerCls + '" title="入口位置示意，跟随现有工具行" data-act="toggle-drawer" aria-expanded="' + String(drawerOpen) + '">' + escapeHtml(triggerText) + '</button>'
+      + '<span style="font-size:11px;color:#5f7068">（入口位置示意，不改工具行布局）</span></div>'
+      + (drawerOpen ? '<div class="diff-box" style="margin-top:8px"><span class="diff-num">① 主线目标抽屉面板（定稿范围）</span>' + renderDrawerPanel() + '</div>' : '')
+    : '<div class="web-chips"><span class="web-chip">项目 · health-service-core</span><span class="web-chip">更新 · 23:39</span></div>';
+
+  return '<div class="web-shell">'
+    + '<div class="web-topbar"><div class="web-brand"><span class="web-mark">N</span><strong>NoMoTo 控制台</strong></div><span style="font-size:12px;color:#157a65">● 在线</span></div>'
+    + '<div class="web-nav"><span>总览</span><span>调度规则</span><span class="on">会话</span><span>执行轮次</span><span>待我处理</span><span>管理后台</span></div>'
+    + '<div class="web-body"><article class="web-card">'
+    + '<div class="web-run-top"><div><div class="web-run-name">' + escapeHtml(SHARED_SPEC.sessionTitle) + '</div>'
+    + '<div class="web-row-meta">' + escapeHtml(SHARED_SPEC.agentMeta) + '</div>'
+    + '<div class="web-row-meta">' + escapeHtml(SHARED_SPEC.kindMeta) + '</div></div>'
+    + '<span class="web-status">待命</span></div>'
+    + metaSection
+    + '<div class="web-chat-log">' + bubbles + (isAfter ? renderGateIntercept() : '') + '</div>'
+    + '<div class="web-form"><div class="web-textarea">继续指挥这次会话，例如：现在重点看哪一项？</div>'
+    + '<div class="web-tools"><span class="web-btn">＋ 添加附件</span><span class="web-btn">🎤</span><span style="flex:1"></span><span class="web-btn pri">发送</span></div></div>'
+    + '<div class="web-actions"><span class="web-btn">产物</span><span class="web-btn dan">关闭会话</span></div>'
+    + '</article></div></div>';
+}
+
+function renderMobilePhone(isAfter) {
+  const { st, drawerOpen, doneCount, totalCount } = currentModel();
+  const bubbles = st.messages.map(m => (
+    '<div class="mob-bub ' + m.role + '">'
+    + '<div>' + escapeHtml(m.text) + '</div>'
+    + '<div style="font-size:10px;opacity:.7;margin-top:2px">' + escapeHtml(m.time) + '</div>'
+    + '</div>'
+  )).join('');
+
+  const triggerText = '主线目标 (' + doneCount + '/' + totalCount + ')' + (st.hardStop ? ' · 待拍板' : '');
+  const mobToolsSection = isAfter
+    ? '<div class="mob-tools-row">'
+      + '<span class="mob-smallbtn">会话详情</span>'
+      + '<span class="mob-smallbtn">排队消息 (0)</span>'
+      + '<button type="button" class="mob-smallbtn ' + (drawerOpen ? 'drawer-on' : '') + '" data-act="toggle-drawer" aria-expanded="' + String(drawerOpen) + '">' + escapeHtml(triggerText) + (drawerOpen ? ' ▴' : ' ▾') + '</button>'
+      + '<span style="font-size:10.5px;color:#5f7068">（入口示意）</span>'
+      + '</div>'
+      + (drawerOpen ? '<div class="diff-box" style="margin-top:6px"><span class="diff-num">① 主线目标抽屉面板（定稿范围）</span>' + renderDrawerPanel() + '</div>' : '')
+    : '<div class="mob-tools-row"><span class="mob-smallbtn">会话详情</span><span class="mob-smallbtn">排队消息 (0)</span></div>';
+
+  return '<div class="mob-apphead"><span class="mob-gem"></span><div><strong style="font-size:13.5px">NoMoTo</strong><div style="font-size:10.5px;color:#2f6b53">Mac mini · 自有域名</div></div><span class="mob-dot"></span><span style="font-size:16px;color:#2f6b53">⚙</span></div>'
+    + '<div class="mob-body">'
+    + '<div class="mob-hero"><span class="mob-smallbtn">‹</span><div class="mob-title-block"><div class="mob-title">' + escapeHtml(SHARED_SPEC.sessionTitle) + '</div><span class="mob-meta">' + escapeHtml(SHARED_SPEC.agentMeta) + '</span></div><span class="mob-smallbtn">产物</span></div>'
+    + '<div class="mob-ctx">' + escapeHtml(SHARED_SPEC.kindMeta) + '</div>'
+    + mobToolsSection
+    + '<div class="mob-msgs">' + bubbles + (isAfter ? renderGateIntercept() : '') + '</div>'
+    + '<div class="mob-composer"><div class="mob-input">继续补充，或使用语音…</div>'
+    + '<div class="mob-ctools"><span class="mob-smallbtn">＋ 添加附件</span><span class="mob-smallbtn">🎤</span><span style="flex:1"></span><span class="mob-smallbtn" style="background:#0f3d2e;color:#fff;border-color:#0f3d2e">发送</span></div></div>'
+    + '</div>'
+    + '<div class="mob-tabbar"><span>总览</span><span>规则</span><span class="on">会话</span><span>轮次</span><span>待办</span><span>后台</span></div>';
+}
+
+function renderHarmonyTopbar(mode, isAfter) {
+  const { st, drawerOpen, doneCount, totalCount } = currentModel();
+  const isOuter = mode === 'outer';
+  let missionBtn = '';
+  if (isAfter) {
+    const label = st.hardStop && !drawerOpen
+      ? '主线 · 待拍板'
+      : '主线 (' + doneCount + '/' + totalCount + ')' + (drawerOpen ? ' ▴' : ' ▾');
+    const cls = 'hm-ws-btn' + (drawerOpen ? ' active' : '') + (!drawerOpen && st.hardStop ? ' warn' : '');
+    missionBtn = '<button type="button" class="' + cls + '" title="入口位置示意，跟随最新主干工具按钮组，顶栏不按本稿改动" data-act="toggle-drawer" aria-expanded="' + String(drawerOpen) + '">' + escapeHtml(label) + '</button>';
+  }
+  const progressBtn = isOuter ? '' : '<span class="hm-ws-btn" title="项目任务进度">◎ 进度</span>';
+  return '<div class="hm-topbar">'
+    + '<div class="hm-ws-title">'
+    + (isOuter ? '<span class="hm-ws-btn" style="padding:0 6px">‹</span>' : '')
+    + '<strong>' + escapeHtml(SHARED_SPEC.sessionTitle) + '</strong>'
+    + '<span class="hm-kind-badge">普通</span>'
+    + '</div>'
+    + '<div class="hm-ws-actions">'
+    + '<span class="hm-ws-btn">详情</span>'
+    + missionBtn
+    + '<span class="hm-ws-btn">📄 产物</span>'
+    + '<span class="hm-ws-btn" title="会话插件">🔌</span>'
+    + progressBtn
+    + '</div></div>';
+}
+
+function renderHarmonyBubbles() {
+  const st = SHARED_SPEC.states[UI.stateKey];
+  const bubbles = st.messages.map(m => (
+    '<div class="hm-bubble ' + m.role + '">'
+    + '<div>' + escapeHtml(m.text) + '</div>'
+    + '<div style="font-size:10px;opacity:.65;margin-top:2px">' + escapeHtml(m.time) + '</div>'
+    + '</div>'
+  )).join('');
+  return bubbles + renderGateIntercept();
+}
+
+function renderHarmonyOuter(isAfter) {
+  const { drawerOpen } = currentModel();
+  const drawerHtml = (isAfter && drawerOpen)
+    ? '<div style="margin:8px 10px 0" class="diff-box"><span class="diff-num">① 主线目标抽屉面板（定稿范围）</span>' + renderDrawerPanel() + '</div>'
+    : '';
+  return '<div class="hm-outer-shell" data-hm-mode="outer" data-hm-after="' + String(isAfter) + '">'
+    + '<div class="hm-native-tabbar"><span class="hm-capsule">Mac mini ▾</span><span class="hm-native-sp"></span><span class="hm-native-icon">＋ 添加</span><span class="hm-native-icon">↓</span></div>'
+    + renderHarmonyTopbar('outer', isAfter)
+    + drawerHtml
+    + '<div class="hm-chat-area">' + renderHarmonyBubbles() + '</div>'
+    + '<div class="hm-composer"><div>继续指挥这次会话…</div><div class="hm-composer-row"><span class="hm-mini-btn">＋ 附件</span><span style="flex:1"></span><span class="hm-mini-btn pri">发送</span></div></div>'
+    + '<div class="hm-outer-bottom-nav"><span>🏠<b>总览</b></span><span class="on">💬<b>会话管理</b></span><span>◎<b>DAG</b></span><span>📥<b>待我处理</b></span><span>🛠️<b>管理后台</b></span></div>'
+    + '</div>';
+}
+
+function renderHarmonyInner(isAfter) {
+  const { drawerOpen } = currentModel();
+  const subpane = (isAfter && drawerOpen)
+    ? '<aside class="hm-subpane-wrap" aria-label="主线目标副栏">'
+      + '<div class="hm-subpane-head"><span>主线目标</span><button type="button" class="hm-ws-btn" data-act="toggle-drawer" aria-label="收起主线副栏">×</button></div>'
+      + '<div class="hm-subpane-body"><div class="hm-subpane-note">副栏容器位置示意（与进度/产物互斥）</div><div class="diff-box" style="margin-top:12px"><span class="diff-num">① 抽屉面板定稿</span>' + renderDrawerPanel() + '</div></div>'
+      + '</aside>'
+    : '';
+  return '<div class="hm-shell-frame" data-hm-mode="inner" data-hm-after="' + String(isAfter) + '">'
+    + '<div class="hm-native-tabbar"><span class="hm-tab-pill on">Mac mini · 控制台</span><span class="hm-tab-pill">公司 Mac Studio</span><span class="hm-native-icon">＋ 添加 / 打开控制台</span><span class="hm-native-sp"></span><span class="hm-native-icon">↓</span><span class="hm-native-icon">⚙ 设备与偏好</span></div>'
+    + '<div class="hm-inner-body">'
+    + '<div class="hm-rail"><span>🏠<br>总览</span><span class="on">💬<br>会话</span><span>◎<br>DAG</span><span>⚡<br>轮次</span><span>📋<br>规则</span><span>📥<br>待办</span><span>🛠️<br>后台</span></div>'
+    + '<div class="hm-sessions-side"><div class="hm-side-head">会话列表</div><div class="hm-side-item active">补齐健康服务日报模块</div><div class="hm-side-item">财富项目巡检跟进</div><div class="hm-side-item">控制台 UI 走查</div></div>'
+    + '<div class="hm-ws-col">'
+    + renderHarmonyTopbar('inner', isAfter)
+    + '<div class="hm-chat-area">' + renderHarmonyBubbles() + '</div>'
+    + '<div class="hm-composer"><div>继续补充任务要求…</div><div class="hm-composer-row"><span class="hm-mini-btn">＋ 添加附件</span><span style="flex:1"></span><span class="hm-mini-btn pri">发送</span></div></div>'
+    + '</div>'
+    + subpane
+    + '</div></div>';
+}
+
+function checkParity() {
+  const keys = Object.keys(SHARED_SPEC.states);
+  const roots = ['web-after', 'mob-after', 'hmo-after', 'hmi-after'].map(id => $(id));
+  const expectedTriggers = roots.every(root => {
+    const btn = root && root.querySelector('[data-act="toggle-drawer"]');
+    if (!btn) return false;
+    return btn.textContent.includes('(' + SHARED_SPEC.items.filter(i => i.done).length + '/' + SHARED_SPEC.items.length + ')') || btn.textContent.includes('待拍板');
+  });
+  const hmRoots = [$('hmo-after'), $('hmo-before'), $('hmi-after'), $('hmi-before')];
+  const hmClean = hmRoots.every(root => root && !root.textContent.includes('🎤') && !root.querySelector('.voice-mic'));
+  const goalPresent = roots.every(root => root && (!currentModel().drawerOpen || root.textContent.includes(SHARED_SPEC.goal)));
+  const ok = keys.length === 4 && expectedTriggers && hmClean && goalPresent;
+  $('parity-badge').textContent = ok
+    ? '四端同源校验：4/4 界面共用 ' + keys.length + '/4 状态与清单数据一致（鸿蒙零语音 · 四端无开关）✓'
+    : '四端同源校验失败';
+}
+
+function renderAll() {
+  $('web-before').innerHTML = renderWebCard(false);
+  $('web-after').innerHTML = renderWebCard(true);
+  $('mob-before').innerHTML = renderMobilePhone(false);
+  $('mob-after').innerHTML = renderMobilePhone(true);
+  $('hmo-before').innerHTML = renderHarmonyOuter(false);
+  $('hmo-after').innerHTML = renderHarmonyOuter(true);
+  $('hmi-before').innerHTML = renderHarmonyInner(false);
+  $('hmi-after').innerHTML = renderHarmonyInner(true);
+
+  const single = UI.view !== 'both';
+  ['web-grid', 'mob-grid', 'hmo-grid', 'hmi-grid'].forEach(id => $(id).classList.toggle('single-col', single));
+  document.querySelectorAll('[data-col="before"]').forEach(el => { el.hidden = UI.view === 'after'; });
+  document.querySelectorAll('[data-col="after"]').forEach(el => { el.hidden = UI.view === 'before'; });
+  checkParity();
+}
+
+document.addEventListener('click', e => {
+  const viewBtn = e.target.closest('[data-view]');
+  if (viewBtn) {
+    UI.view = viewBtn.dataset.view;
+    document.querySelectorAll('[data-view]').forEach(b => b.classList.toggle('active', b === viewBtn));
+    renderAll();
+    return;
+  }
+  const stateBtn = e.target.closest('[data-state]');
+  if (stateBtn) {
+    UI.stateKey = stateBtn.dataset.state;
+    UI.drawerOverride = null;
+    UI.editingGoal = false;
+    document.querySelectorAll('[data-state]').forEach(b => b.classList.toggle('active', b === stateBtn));
+    renderAll();
+    return;
+  }
+  const actBtn = e.target.closest('[data-act]');
+  if (actBtn) {
+    const act = actBtn.dataset.act;
+    const model = currentModel();
+    if (act === 'toggle-drawer') {
+      UI.drawerOverride = !model.drawerOpen;
+      renderAll();
+    } else if (act === 'edit-goal') {
+      UI.editingGoal = true;
+      UI.drawerOverride = true;
+      renderAll();
+    } else if (act === 'save-goal') {
+      const inp = actBtn.closest('.mission-drawer')?.querySelector('.goal-input');
+      if (inp && inp.value.trim()) SHARED_SPEC.goal = inp.value.trim();
+      UI.editingGoal = false;
+      showToast('主线目标已更新，下一轮置顶生效');
+      renderAll();
+    }
+  }
+});
+
+document.addEventListener('change', e => {
+  const chk = e.target.closest('[data-check]');
+  if (!chk) return;
+  const target = SHARED_SPEC.items.find(i => i.id === chk.dataset.check);
+  if (target) {
+    target.done = chk.checked;
+    const doneCount = SHARED_SPEC.items.filter(i => i.done).length;
+    showToast('主线清单进度已更新：' + doneCount + '/' + SHARED_SPEC.items.length + '（四端同步）');
+    renderAll();
+  }
+});
+
+renderAll();
+</script>
+</body>
+</html>

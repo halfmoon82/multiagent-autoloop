@@ -25,11 +25,11 @@ export function readSessionCloseoutSetting(root) {
   return parsed.sessionCloseoutEnabled;
 }
 
-export async function saveSessionCloseoutSetting(config, value) {
+export async function saveSessionCloseoutSetting(config, value, deps = {}) {
   if (typeof value !== 'boolean') throw new ConfigWriteError('会话收口自检设置必须为布尔值');
   const file = path.join(config.root, 'config.json');
   const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  return withStateLockAsync(config, async () => {
+  const saved = await withStateLockAsync(config, async () => {
     let parsed;
     try { parsed = JSON.parse(readFileSync(file, 'utf8')); }
     catch (error) { throw new ConfigWriteError(`读不到 ${file}：${error.message}`, 500); }
@@ -41,6 +41,14 @@ export async function saveSessionCloseoutSetting(config, value) {
     finally { try { unlinkSync(temp); } catch { /* 临时文件已替换或不存在 */ } }
     return value;
   });
+  // 本地持久化先成功，再在状态锁外联动 Hub 规则；Hub 不可达只记日志待启动对账补偿。
+  try {
+    const { syncSessionCloseoutRule } = await import('./session-closeout.mjs');
+    await syncSessionCloseoutRule(config, value, deps);
+  } catch (error) {
+    console.error(`[config] 会话收口规则联动失败（本地设置已保存，待对账补偿）：${error.message}`);
+  }
+  return saved;
 }
 
 export function maxSessionsIssue(value) {

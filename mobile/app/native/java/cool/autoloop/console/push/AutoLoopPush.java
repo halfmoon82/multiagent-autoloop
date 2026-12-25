@@ -63,12 +63,15 @@ public class AutoLoopPush extends Plugin {
       else if (origin != null && !origin.isEmpty()) {
         payload = new JSONObject();
         payload.put("consoleOrigin", origin);
+        String consoleId = intent.getStringExtra("consoleId");
+        if (consoleId != null && !consoleId.isEmpty()) payload.put("consoleId", consoleId);
         String route = intent.getStringExtra("route");
         if (route != null && !route.isEmpty()) payload.put("route", new JSONObject(route));
       }
     } catch (Exception ignored) { return; }
     if (payload == null || payload.optString("consoleOrigin", "").isEmpty()) return;
     intent.removeExtra("consoleOrigin");
+    intent.removeExtra("consoleId");
     intent.removeExtra("data");
     intent.removeExtra("route");
     pendingLaunchRoute = payload.toString();

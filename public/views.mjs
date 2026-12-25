@@ -2,6 +2,7 @@ import { billingLabel } from '../mobile/src/core/billing.mjs';
 import { formatState, formatTime, formatDateTime, formatElapsed, statusLabel, scheduleLabel, projectName, ruleLineStatus , formatModel } from './format.mjs';
 import { billingText, splitRunSections, projectForRun, projectForCard, projectActivity, matchesProject, latestChainsByProject, ruleProject, chainUsage, chainNodeExecutors, projectUsageText, usageNotes } from './status-sections.mjs';
 import { buildSerialView, progressOverview } from './progress-view.mjs';
+import { missionTriggerButton, renderMissionDrawerMount, missionGateKind } from './mission-drawer.mjs';
 import { copyReplyText, splitCopyBlocks, splitPassphrases } from '../mobile/src/features/passphrase/index.mjs';
 export function el(tag, className, text) { const node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node; }
 let inlinePromptSeq = 0;
@@ -211,13 +212,42 @@ export function renderArtifactPanel(sessionId, artifactsPanel) {
     const row = el('div', 'artifact-row');
     const item = el('span', 'artifact-name', file.path);
     const sizeText = file.size >= 1048576 ? `${Math.round(file.size / 1048576)}MB` : `${Math.max(1, Math.round(file.size / 1024))}KB`;
-    item.title = `${file.name} · ${sizeText}${file.sha256 ? ` · .sha256 ${file.sha256.slice(0, 12)}` : ''}`;
+    item.title = `${file.name || file.path} · ${sizeText}${Number.isInteger(file.turn) && file.turn > 0 ? ` · 第 ${file.turn} 轮` : ''}${file.sha256 ? ` · .sha256 ${file.sha256.slice(0, 12)}` : ''}`;
     row.append(item);
     if (file.source === 'dag-final-report' || file.label) {
       row.append(el('span', 'chip artifact-tag', file.label || 'DAG 终态交付报告'));
     }
-    // 所有产物都可下载；文档、图片、PDF 额外给「预览」（浏览器能渲染的类型），与 App 端能力对齐。
-    // apk/zip/office 等二进制无法在网页内预览，只给下载并在悬停说明，不假装能看。
+    if (file.missing === true) {
+      row.classList.add('artifact-row-missing');
+      row.dataset.missing = '1';
+      row.append(el('span', 'chip artifact-missing-tag', '原文件已不在工作区'));
+      const control = button('下载', 'artifact-download', sessionId, 'secondary');
+      control.dataset.path = file.path;
+      control.disabled = true;
+      control.setAttribute('aria-disabled', 'true');
+      control.setAttribute('aria-label', `原文件已不在工作区，无法下载 ${file.path}`);
+      control.title = '原文件已不在工作区，无法下载';
+      row.append(control);
+      panel.append(row);
+      continue;
+    }
+    const overLimit = Boolean(file.overDownloadLimit) || Number(file.size) > 300 * 1024 * 1024;
+    if (overLimit) {
+      row.classList.add('artifact-row-over-limit');
+      row.dataset.overDownloadLimit = '1';
+      row.append(el('span', 'chip artifact-limit-tag', '超过上限'));
+      const control = button('下载', 'artifact-download', sessionId, 'secondary');
+      control.dataset.path = file.path;
+      control.disabled = true;
+      control.setAttribute('aria-disabled', 'true');
+      control.setAttribute('aria-label', `超过上限，无法下载 ${file.path}`);
+      control.title = '文件超过 300MB 下载上限，无法下载';
+      row.append(control);
+      panel.append(row);
+      continue;
+    }
+    // 所有未超限产物都可下载；文档、图片、PDF 额外给「预览」（浏览器能渲染的类型），与 App 端能力对齐。
+    // 其他二进制无法在网页内预览，只给下载并在悬停说明，不假装能看。
     const previewable = /\.(md|markdown|html?|png|jpe?g|gif|webp|pdf)$/i.test(file.path);
     for (const [label, action] of previewable ? [['预览', 'artifact-view'], ['下载', 'artifact-download']] : [['下载', 'artifact-download']]) {
       const control = button(label, action, sessionId, 'secondary');
@@ -231,7 +261,40 @@ export function renderArtifactPanel(sessionId, artifactsPanel) {
   return panel;
 }
 
+export const switchPlatformTargetLabel = id => ({ 'codex-full': 'Codex', codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity', workbuddy: 'WorkBuddy' }[id] || String(id || ''));
+
+// 会话内切换平台（design:session-switch-platform）：限额确认卡与切换分隔条；文案与 App 写路由同源口径。
+export function renderSwitchPlatformCard(session) {
+  if (!session?.quotaNotice || ['closing', 'closed'].includes(session.status)) return null;
+  if (!['normal', 'design'].includes(session.kind || 'normal')) return null;
+  const targetId = session.fallbackPlatform || null;
+  if (!targetId || targetId === session.platform) return null;
+  const targetLabel = session.fallbackPlatformLabel || switchPlatformTargetLabel(targetId);
+  const originLabel = session.platformLabel || session.platform || '当前平台';
+  const box = el('div', 'switch-card'); box.dataset.switchCard = 'quota';
+  const h = el('h3', '', `${originLabel} 额度已用完`);
+  const p = el('p', '', `切到备用平台 ${targetLabel} 接着当前进度继续吗？不用手动关闭会话，历史对话和已选决策都会带过去。`);
+  const row = el('div', 'actions');
+  const go = button(`切换到 ${targetLabel} 继续`, 'switch-session-platform', session.id, 'primary'); go.dataset.platform = targetId;
+  const skip = button('暂不切换', 'dismiss-quota-switch', session.id, 'secondary'); skip.dataset.key = `${session.id}:${session.quotaNoticeAt || session.messages?.at(-1)?.at || ''}`;
+  row.append(go, skip);
+  box.append(h, p, row);
+  return box;
+}
+
 function chatBubble(message, session = null) {
+  if (message.switchDivider) {
+    const divider = el('div', 'switch-divider', message.text ?? '');
+    divider.dataset.switchDivider = '1';
+    return divider;
+  }
+  const gateKind = missionGateKind(message.text);
+  if (gateKind) {
+    const gate = el('div', `mission-gate-notice ${gateKind}`);
+    gate.dataset.gateNotice = gateKind;
+    gate.append(el('div', 'mission-gate-text', message.text), el('div', 'bubble-time', formatTime(message.at)));
+    return gate;
+  }
   const bubble = el('div', `bubble ${message.role === 'user' ? 'user' : 'agent'}`);
   const text = el('div', 'bubble-text');
   if (message.role === 'user') text.textContent = message.text ?? '';
@@ -269,8 +332,8 @@ function pendingMessageBubble(sessionId, item) {
   }
   return bubble;
 }
-// 附件 accept 列表与 App composer（mobile/app/www/pages/sessions.mjs）逐字一致；数量/大小服务端为唯一权威，客户端仅预检。
-export const SESSION_ATTACHMENT_ACCEPT = 'image/*,text/*,.md,.json,.mjs,.js,.ts,.css,.html,.csv,.yaml,.yml,.xml,.log,.pdf';
+// 附件 accept 列表与 App composer（mobile/app/www/pages/sessions.mjs）逐字一致；放开全部文件类型，数量/大小服务端为唯一权威，客户端仅预检。
+export const SESSION_ATTACHMENT_ACCEPT = '*/*';
 // 待发附件芯片：渲染路径（renderSessionCard）与命令式刷新（app.mjs，卡片被钉住时）共用同一状态源。
 export function renderSessionAttachmentChips(sessionId, items = []) {
   return items.map((item, index) => {
@@ -765,13 +828,14 @@ export function buildHarmonySessionTopbar(session, { dispatchState = null, harmo
   return bar;
 }
 
-export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '', pending = [], attachments = [], dispatchState = null, harmonyUi = null } = {}) {
+export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '', pending = [], attachments = [], dispatchState = null, harmonyUi = null, hideQuotaCard = false, switchPlatforms = [] } = {}) {
   const card = el('article', 'run-card session-card');
   card.dataset.session = session.id; card.dataset.ws = `s:${session.id}`;
   const harmony = isHarmonyShell();
   const closed = ['closing', 'closed'].includes(session.status);
   if (harmony) {
     card.append(buildHarmonySessionTopbar(session, { dispatchState, harmonyUi, closed }));
+    if (['normal', 'design'].includes(session.kind)) card.append(renderMissionDrawerMount(session));
   }
   const top = el('div', `run-top${harmony && !harmonyUi?.metaOpen ? ' harmony-meta-hidden' : ''}`);
   const title = el('div');
@@ -785,7 +849,9 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   const meta = el('div', `rule-meta${harmony && !harmonyUi?.metaOpen ? ' harmony-meta-hidden' : ''}`);
   const projectChip = el('span', 'chip', `项目 · ${projectName(session.project || '')}`); if (session.project) projectChip.title = session.project;
   meta.append(projectChip, el('span', 'chip', `更新 · ${formatTime(session.updatedAt)}`));
+  if (!harmony && ['normal', 'design'].includes(session.kind)) meta.append(missionTriggerButton(session));
   card.append(top, meta);
+  if (!harmony && ['normal', 'design'].includes(session.kind)) card.append(renderMissionDrawerMount(session));
   if (session.error) card.append(el('p', 'run-summary run-error', session.error));
   // 会话内决策卡：需要主人确认的越权请求（推送受保护分支、越界写入等）。与调度会话的决策卡同一交互，不再弹原生窗口。
   for (const request of session.pendingPermissions || []) {
@@ -937,6 +1003,8 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   }
   if (!(session.messages || []).length && !session.liveText && !pending.length) log.append(el('div', 'empty', session.busy ? 'Agent 正在处理首轮分析…' : '还没有对话，发一条消息开始。'));
 
+  const switchCard = hideQuotaCard ? null : renderSwitchPlatformCard(session);
+  if (switchCard) card.append(switchCard);
   card.append(log);
   // 状态行（设计稿 ② B，与 App 同源同义）：只剩一行变化的小字（最近活动 + 已运行时长），无胶囊、无圆点、无「正在运行」字样；空闲整行不渲染。
   const statusText = closed ? '' : composerStatusText(session);
@@ -1031,6 +1099,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
     submit.type = 'submit';
     if (session.busy) submit.title = '本轮结束后自动发送';
     tools.append(submit);
+    if (harmony && ['normal', 'design'].includes(session.kind)) tools.append(missionTriggerButton(session));
     form.append(input, attachmentChips, tools);
     card.append(form);
   }
@@ -1040,6 +1109,21 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   }
   const actions = el('div', 'actions');
   actions.append(button('产物', 'artifact-list', session.id, 'secondary'));
+  if (!closed && !session.hub && ['normal', 'design'].includes(session.kind || 'normal')) {
+    const fbId = session.fallbackPlatform && session.fallbackPlatform !== session.platform ? session.fallbackPlatform : null;
+    if (fbId) {
+      const label = session.fallbackPlatformLabel || switchPlatformTargetLabel(fbId);
+      const sw = button(`切到 ${label} 继续`, 'switch-session-platform', session.id, 'secondary'); sw.dataset.platform = fbId;
+      actions.append(sw);
+    } else {
+      const targets = (switchPlatforms || []).filter(item => item.id && item.id !== session.platform);
+      if (targets.length) {
+        const select = el('select', 'switch-target-select'); select.dataset.switchTarget = session.id;
+        for (const item of targets) select.append(new Option(item.name || switchPlatformTargetLabel(item.id), item.id));
+        actions.append(select, button('切换平台', 'switch-session-platform', session.id, 'secondary'));
+      }
+    }
+  }
   if (!closed) {
     if ((session.kind || 'scheduling') === 'design') actions.append(button('确认执行范围 →', 'design-authorize', session.id, 'secondary'));
     actions.append(button('关闭会话', 'close-session', session.id, 'danger'));
@@ -1394,7 +1478,7 @@ function findProjectUsage(project, projectUsage = []) {
   return (projectUsage || []).find(item => projectName(item.key || item.project) === key);
 }
 
-function countsChips(activity, cardsHere, today) {
+function countsChips(activity, cardsHere, today, doneToday = activity.doneToday) {
   const chips = el('div', 'row-meta chips-line');
   // 今日费用只认 /api/project-usage 的 today（当天完成轮次的服务端聚合）；Hub lines 的 totals.usage
   // 是规则累计台账，拿它当今日费用会把项目累计冒充今日（2026-11-30 计费口径修复）。
@@ -1402,7 +1486,7 @@ function countsChips(activity, cardsHere, today) {
   const official = typeof today?.officialCost === 'number' ? ` · 官价估算 $${today.officialCost.toFixed(2)}` : '';
   chips.append(
     el('span', 'chip', `等待重试 ${activity.waiting}`),
-    el('span', 'chip', `今日完成 ${activity.doneToday}`),
+    el('span', 'chip', `今日完成 ${doneToday}`),
     el('span', 'chip', `待您处理 ${cardsHere} 张`),
     el('span', 'chip', `今日费用 ${billingLabel(today) || cost + official}`),
   );
@@ -1442,7 +1526,8 @@ function projectUsageChips(project, projectUsage = [], loadError = false) {
 export function projectStatusChips(project, { rules = [], snapshot = {}, projectUsage = [], usageLoadError = false } = {}) {
   const activity = projectActivity(project, rules, snapshot.lines || []);
   const cardsHere = (snapshot.cards || []).filter(card => card.state === 'open' && matchesProject(projectForCard(card, rules), project)).length;
-  return [countsChips(activity, cardsHere, findProjectUsage(project, projectUsage)?.today), projectUsageChips(project, projectUsage, usageLoadError)];
+  const found = findProjectUsage(project, projectUsage);
+  return [countsChips(activity, cardsHere, found?.today, Number.isInteger(found?.doneToday) ? found.doneToday : activity.doneToday), projectUsageChips(project, projectUsage, usageLoadError)];
 }
 
 // 项目任务进度：每行一个项目（串行链或有活动但无链文件）。节点段可点击，展开卡显示节点摘要。
@@ -1486,7 +1571,8 @@ function renderChainRow(chain, sessions, rules, openCards, lines, allChains = []
 
     const activity = projectActivity(chain.project, rules, lines);
     const cardsHere = openCards.filter(card => matchesProject(projectForCard(card, rules), chain.project)).length;
-    const chips = countsChips(activity, cardsHere, findProjectUsage(chain.project, projectUsage)?.today);
+    const found = findProjectUsage(chain.project, projectUsage);
+    const chips = countsChips(activity, cardsHere, found?.today, Number.isInteger(found?.doneToday) ? found.doneToday : activity.doneToday);
     chips.append(el('span', 'chip chain-usage', chainUsageText(chainUsage(chain, rules, lines, allChains))));
     if (chain.createdAt) chips.append(el('span', 'chip chain-created', `创建于 ${formatDateTime(chain.createdAt)}`));
     main.append(chips);
@@ -1569,7 +1655,7 @@ function delegatedCardItems(delegated = [], rules = []) {
       rule: '待代理决策',
       status: '已退回调度，等待代理结论',
       agent: '调度会话', model: '—',
-      text: `卡片 #${record.cardId}（第 ${record.revision ?? 1} 次退回）已于 ${String(record.at || '').slice(0, 19).replace('T', ' ')} 退回调度处理`,
+      text: `卡片 #${record.cardId}（第 ${record.revision ?? 1} 次退回）已于 ${formatDateTime(record.at)} 退回调度处理`,
     }));
 }
 
@@ -1589,16 +1675,16 @@ export function renderWorkSections(snapshot, rules = [], agentNames = {}, detour
 }
 
 // 新建项目：名称实时校验与路径/远端预览（纯函数，渲染只用 textContent，不拼 HTML）。
-export const PROJECT_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export const PROJECT_NAME_PATTERN = /^[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*$/u;
 export function projectNameValid(name) { return typeof name === 'string' && name.length <= 100 && PROJECT_NAME_PATTERN.test(name); }
-export function renderProjectCreatePreview(name, root) {
+export function renderProjectCreatePreview(name, root, remoteName = name, visibility = 'private') {
   const text = String(name || '').trim();
   const box = el('div');
   if (!text) { box.textContent = '输入名称后预览将创建的路径'; return box; }
-  if (!projectNameValid(text)) { box.append(el('span', 'invalid-hint', '名称需为 kebab-case：小写字母/数字/中划线，不能以中划线开头结尾')); return box; }
+  if (!projectNameValid(text)) { box.append(el('span', 'invalid-hint', '名称仅支持字母、数字与中划线，不能以中划线开头结尾')); return box; }
   const base = String(root || '').replace(/\/+$/, '');
   const line = (label, strong, tail) => { const row = el('div'); row.append(document.createTextNode(label), el('b', '', strong), document.createTextNode(tail)); return row; };
-  box.append(line('将创建：', `${base}/${text}`, '（git init + 初始提交）'), line('远端：', `GitHub 私有仓库 ${text}`, '（gh 当前登录账号下，关联 origin 并首次推送）'));
+  box.append(line('将创建：', `${base}/${text}`, '（git init + 初始提交）'), line('远端：', `GitHub ${visibility === 'public' ? '公开' : '私有'}仓库 ${remoteName || '请填写名称'}`, '（gh 当前登录账号下，关联 origin 并首次推送）'));
   return box;
 }
 

@@ -6,6 +6,7 @@ import { hubRequest } from '../src/hub.mjs';
 import { createOptChainSweeper, runOptChainStage } from '../src/opt-chain-sweep.mjs';
 import { localConsoleUrl } from '../src/console-acp-plugin.mjs';
 import { redactOptText } from '../src/opt-chain.mjs';
+import { readHubSnapshotState } from '../src/card-closeout.mjs';
 
 export function createRuntimeOptChain(config, { consoleUrl = config.port > 0 ? `http://127.0.0.1:${config.port}` : process.env.AUTOLOOP_CONSOLE_URL || `http://127.0.0.1:${process.env.AUTOLOOP_CONSOLE_PORT || 50761}`, ...dependencies } = {}) {
   const base = localConsoleUrl(consoleUrl);
@@ -14,7 +15,7 @@ export function createRuntimeOptChain(config, { consoleUrl = config.port > 0 ? `
     postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
     readEvent: event => hubRequest(config, `/v1/events/${event}`, { auth: 'source' }),
     ...(hasHub ? {
-      readHubState: () => hubRequest(config, '/v1/state'),
+      readHubState: () => readHubSnapshotState(config),
       resumeRule: (name, reason) => hubRequest(config, `/v1/rules/${encodeURIComponent(name)}/resume`, { method: 'POST', body: { reason } }),
     } : {}),
     wake: async (id, text, origin) => {

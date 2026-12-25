@@ -648,6 +648,7 @@ export interface HarmonyTunnelClientOptions {
   socketApi?: NetworkKitSocketApi;
   cryptoApi?: CryptoFrameworkLike;
   directTimeoutMs?: number;
+  remoteTimeoutMs?: number;
   discoverWifiImpl?: (opts?: WifiDiscoverOptions) => Promise<WifiDiscoveredConsole>;
   pairExchangeImpl?: (req: PairExchangeRequest) => Promise<PairExchangeResult>;
   onRouteChange?: (event: RouteChangeEvent) => void;
@@ -1039,9 +1040,12 @@ export function parseHarmonyBindUri(raw: string): ParsedHarmonyBind | null {
 }
 
 export function validateHarmonyForwardPath(pathWithQuery: string): string | null {
-  if (typeof pathWithQuery !== 'string') return null;
-  if (/%2f|%5c|%25|\.\./i.test(pathWithQuery)) return null;
-  if (pathWithQuery.startsWith('/api/mobile/')) return pathWithQuery;
+  if (typeof pathWithQuery !== 'string' || /[\0\r\n\\]/.test(pathWithQuery)) return null;
+  // 只对路径部分查编码穿越；子目录产物的 ?path=docs%2F... 必须放行（与安卓 validateMobileForwardPath 同口径）
+  const qIdx = pathWithQuery.indexOf('?');
+  const pathname = (qIdx >= 0 ? pathWithQuery.slice(0, qIdx) : pathWithQuery).split('#')[0];
+  if (/%2e|%2f|%5c|%00|%25|\.\./i.test(pathname)) return null;
+  if (pathname.startsWith('/api/mobile/')) return pathWithQuery;
   if (/^\/mobile\/preview\?ticket=[A-Za-z0-9._~%-]+$/.test(pathWithQuery)) return pathWithQuery;
   return null;
 }
@@ -1179,6 +1183,7 @@ function invokeWithAbortAndTimeout(
 
 export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions): HarmonyTunnelClient {
   const directTimeoutMs = Number(options?.directTimeoutMs ?? 1500);
+  const remoteTimeoutMs = Number(options?.remoteTimeoutMs ?? 12000);
   const fetchFn: HarmonyFetchFn = options?.fetchImpl
     ?? createNetworkKitFetchAdapter(options?.httpApi, directTimeoutMs);
 
@@ -1573,8 +1578,9 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
             headers: relayHeaders,
             body: init?.body,
             abortToken: streamAbort,
+            timeoutMs: remoteTimeoutMs,
           };
-          const res = await invokeWithAbortAndTimeout(fetchFn, relayUrl, relayInit, streamAbort, 0);
+          const res = await invokeWithAbortAndTimeout(fetchFn, relayUrl, relayInit, streamAbort, remoteTimeoutMs + 5000);
           setRouteState(consoleId, res.status === 502 ? 'offline' : 'relay');
           return res;
         } catch {
@@ -1590,13 +1596,14 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
             headers: headers,
             body: init?.body,
             abortToken: streamAbort,
+            timeoutMs: remoteTimeoutMs,
           };
           const res = await invokeWithAbortAndTimeout(
             fetchFn,
             joinOriginAndPath(peer.origin, safePath),
             customInit,
             streamAbort,
-            0,
+            remoteTimeoutMs + 5000,
           );
           setRouteState(consoleId, res.status === 502 ? 'offline' : 'custom-domain');
           return res;

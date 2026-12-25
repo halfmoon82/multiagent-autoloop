@@ -7,6 +7,7 @@
 - 中文: https://nomoto.socialmore.net/
 - English: https://nomoto.socialmore.net/en.html
 - 长文：为什么是 Harness 之上的 Harness / Long read: https://nomoto.socialmore.net/harness.html
+- 长文：ADE 产品还能做得比 Orca 更好吗？谈谈为什么我要做 NoMoTo / Long read: https://nomoto.socialmore.net/why-nomoto-vs-orca.html
 - Download / 下载: https://nomoto.socialmore.net/#download
 - ADE peers comparison / 同类产品对比: https://nomoto.socialmore.net/#why
 - Full comparison (NoMoTo / Orca / Mira, as of 2026-12-13): https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-13-competitor-comparison.md
@@ -21,6 +22,6 @@
 - Core capabilities: parallel DAG development in up to 5 isolated git worktrees; model-free stall sweeps and background self-healing; rate-limit detour with cool-down switch-back; code-level permission matrix across normal / design / scheduling sessions; non-author independent review with review-claim lease and merge by reviewed SHA; design baseline gate; three-tier model routing; fix-ledger decision ledger; only 6 kinds of decisions escalate to a human
 - Boundaries: no Slack/Linear connectors, no built-in remote VM, no iOS client, the computer must stay on, team collaboration weaker than Slack/Mira
 - License: MIT; software is free, model spend is your own
-- Current release: v2.4.0
+- Current releases: console v2.5.0, Android app-v2.5.0, macOS desktop-v2.5.0
 - Repository: https://github.com/halfmoon82/multiagent-autoloop
 - Based on: https://github.com/KKKKhazix/agent-autoloop

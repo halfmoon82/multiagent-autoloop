@@ -1,8 +1,10 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // card-answer-feedback 节点回归（#931 / #936）：
 // 覆盖三端（网页 / Mac / 手机）点卡即时「已提交，等会话接手」、decided 未 closed 显示「已回答：<选项>」并即时扣减待作答角标、
 // closed 收起、失败回滚保留原因、重复提交提示「这张卡已经回答过了」、成功刷新或手动关闭清除顶部旧报错、
 // 控制面规则下卡片项目字段解析真实业务项目（不误取安装目录），以及冻结设计基线 verifier 核验。
 import test, { after } from 'node:test';
+
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,6 +16,8 @@ import { createDeviceStore } from '../src/device-auth.mjs';
 import { loadDesignManifest } from '../src/design-baseline.mjs';
 import { validateDesignEvidence } from '../src/design-verify.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
+
+process.env.HUB_SNAPSHOT_ENABLED = '0'; // 本文件验证 30s 快照上线前的实时读取路径；快照路径见 test/hub-snapshot.test.mjs
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const makeTmp = prefix => realpathSync.native(mkdtempSync(path.join(tmpdir(), prefix)));
@@ -418,7 +422,7 @@ test('手机端浏览器：提交即显「已提交，等会话接手」、decid
   });
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

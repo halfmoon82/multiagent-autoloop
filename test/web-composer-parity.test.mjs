@@ -411,3 +411,40 @@ test('真实服务端：12 个文本附件不会把提示词撑过上限，单�
   assert.equal(tooBig.status, 400, '单个超过 5MB 仍由服务端拒绝');
   assert.match((await tooBig.json()).error, /photo\.jpg/);
 });
+
+test('网页浏览器：空会话输入框聚焦时，2s 后台轮询不得替换节点或打断输入焦点（防手机端软键盘被收起）', { skip: browserSkip }, async t => {
+  const { page, errors } = await openWebSession(t, webRecord());
+  const selector = 'form[data-action="session-message"][data-id="w1"] textarea';
+  await page.locator(selector).click();
+  await page.keyboard.type('a');
+  await page.keyboard.press('Backspace'); // 输入后又删空：仍是用户正在交互的空输入框
+  await page.evaluate(sel => {
+    window.__composerBefore = document.querySelector(sel);
+  }, selector);
+  await page.waitForTimeout(2600);
+  const sameNode = await page.evaluate(sel => {
+    const now = document.querySelector(sel);
+    return { same: now === window.__composerBefore, focused: document.activeElement === now };
+  }, selector);
+  assert.equal(sameNode.same, true, '空输入框聚焦时也被 2s 轮询替换重建，手机端会收起软键盘导致无法正常输入');
+  assert.equal(sameNode.focused, true, '轮询后输入框焦点丢失');
+  assert.deepEqual(errors, []);
+});
+
+test('网页浏览器：阅读会话历史（未在底部）时，后台刷新输出不得把聊天区滚回顶部', { skip: browserSkip }, async t => {
+  const longMessages = Array.from({ length: 20 }, (_, i) => ({ role: i % 2 ? 'agent' : 'user', text: `第 ${i + 1} 条历史消息\n`.repeat(4), at: '2026-12-03T00:00:01Z' }));
+  const record = webRecord({ messages: longMessages });
+  const { page, errors } = await openWebSession(t, record);
+  await page.locator('form[data-action="session-message"][data-id="w1"] textarea').click(); // 聚焦使卡片进入钉住局部更新分支
+  const pos = await page.evaluate(() => {
+    const log = document.querySelector('.session-card[data-session="w1"] .chat-log');
+    log.scrollTop = 60; // 停在历史中间，不在底部
+    return log.scrollTop;
+  });
+  assert.ok(pos > 0, '聊天区应可滚动');
+  record.messages = [...record.messages, { role: 'agent', text: '新输出的一段内容', at: '2026-12-03T00:01:00Z' }];
+  await page.waitForTimeout(2600);
+  const after = await page.evaluate(() => document.querySelector('.session-card[data-session="w1"] .chat-log').scrollTop);
+  assert.ok(after > 0, `阅读历史时后台刷新把聊天区滚回了顶部（scrollTop=${after}）`);
+  assert.deepEqual(errors, []);
+});

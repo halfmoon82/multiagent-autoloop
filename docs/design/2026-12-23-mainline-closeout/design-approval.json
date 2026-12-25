@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "designDigest": "a1af50bda81a70f257a854af1f6adf8e8f3ad4861ee524ea30f1bb56e7757cc7",
+  "confirmedAt": "2026-12-22T08:52:09.128Z",
+  "confirmedBy": "主人",
+  "decisionRef": "console-session:b16ae85f-3d64-4d29-bd7a-6c5c550f291b 第 11 条消息，主人：两份设计稿都确认没问题",
+  "note": "确认范围为项目创建与时区稿、设备连接稿两份原稿；Mac 连接界面以设备连接稿为准。时间统计 surface 仅承接原稿设备时区与跨午夜的文字需求，不代表新增视觉稿；Android 解锁不列为已绘制 surface。peer-isolation 仅要求既有布局不变，无新增界面。viewports 为原稿按页面最大宽度导出时的完整页面尺寸，不声明额外真机适配。改动前为 HTML 布局示意，非生产真实截图。主核对器仅核对静态实现标记，布局比较限交付提交与首父；备用仅采集样例与源文件完整性，均不代替运行时或真机验收。"
+}

@@ -2,7 +2,7 @@
 // 页面只改 #page-sessions 容器，跨页互调走 ctx.hooks；所有上游文本用 textContent 渲染，不拼接 HTML。
 // 视图模型经相对路径 ../src/... 加载（受限静态服务 /mobile/src/）；Node 下不装配 DOM。
 import { renderIcons } from '../icons.mjs';
-import { copyText, fetchWithTimeout, createInflightGate, attachForegroundResume } from '../shell.mjs';
+import { copyText, fetchWithTimeout, createInflightGate, attachForegroundResume, OFFLINE_GRACE_MS } from '../shell.mjs';
 import { looksLikeDispatchPrompt, DISPATCH_PRESELECT_HINT } from './dispatch-prompt.mjs';
 
 const loadViewModel = typeof window === 'undefined'
@@ -28,6 +28,47 @@ const loadNotifyModel = typeof window === 'undefined'
   : () => import('../src/features/notifications/index.mjs');
 const OPEN_SESSION_EVENT_NAME = 'autoloop:open-session';
 // 队列为空时「立即引导」不可用的提示（设计稿 ② E，与网页 public/views.mjs QUEUE_EMPTY_HINT 同文案）。
+export const MOBILE_MISSION_GATE_PREFIX = '【回合末本地门检】';
+export function mobileMissionGateKind(text) {
+  const value = String(text ?? '').trimStart();
+  if (!value.startsWith('【回合末本地门检')) return '';
+  return /(停止自动续推|安全停靠|已停靠|停靠在|等待主人拍板|连续自动推进\s*\d+\s*轮仍停)/.test(value) ? 'warn' : 'info';
+}
+
+// 走移动端设备鉴权写通道 PUT /api/mobile/sessions/:id/mission（服务端同一 updateMission 合并完整 items / goal）。
+export async function putSessionMission(client, sessionId, patch, { fetchImpl } = {}) {
+  const base = client?.origin || (typeof location !== 'undefined' ? location.origin : '');
+  const url = new URL(`/api/mobile/sessions/${encodeURIComponent(String(sessionId || ''))}/mission`, base);
+  const token = typeof client?.tokenStore?.get === 'function' ? await client.tokenStore.get() : null;
+  const doFetch = fetchImpl || ((u, init) => globalThis.fetch(u, init));
+  const response = await doFetch(url.toString(), {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', 'x-console-request': '1', ...(token ? { 'x-device-token': token } : {}) },
+    body: JSON.stringify(patch || {}),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(payload?.error || `主线保存失败（${response.status}）`);
+  return payload;
+}
+
+// 经移动端只读中继按 id 读取完整会话 mission（摘要投影不带 mission 字段），不另起定时器。
+export async function readSessionMission(client, sessionId, { fetchImpl } = {}) {
+  const base = client?.origin || (typeof location !== 'undefined' ? location.origin : '');
+  const url = new URL('/api/mobile/api/sessions', base);
+  url.searchParams.set('id', String(sessionId || ''));
+  const token = typeof client?.tokenStore?.get === 'function' ? await client.tokenStore.get() : null;
+  const doFetch = fetchImpl || ((u, init) => globalThis.fetch(u, init));
+  const response = await doFetch(url.toString(), {
+    method: 'GET',
+    headers: { 'accept': 'application/json', 'x-console-request': '1', ...(token ? { 'x-device-token': token } : {}) },
+  });
+  if (!response.ok) return null;
+  const payload = await response.json().catch(() => null);
+  const list = Array.isArray(payload) ? payload : (Array.isArray(payload?.sessions) ? payload.sessions : []);
+  const found = list.find(item => item?.id === sessionId);
+  return found ? { mission: found.mission || null, missionSummary: found.missionSummary || null } : null;
+}
+
 export const QUEUE_EMPTY_HINT = '队列里没有消息，无需引导';
 // 「立即引导」退回队列时的提示（与网页 public/views.mjs steerNotice 同文案）；成功注入不弹提示，转录即可见。
 export const STEER_QUEUED_HINT = '当前平台暂不支持运行中引导，这条已置顶，本轮结束后第一个发出。';
@@ -106,9 +147,11 @@ export function createLoadRetry({ setTimeoutFn = (fn, ms) => setTimeout(fn, ms),
 }
 
 // ---- 新建项目（app-project-create）：纯逻辑，便于脱离 DOM 测试 ----
-// 名称口径与服务端 src/project-create.mjs 的 isProjectName 一致（kebab-case，≤100）。
-export const PROJECT_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+// 名称口径与服务端 src/project-create.mjs 的 isProjectName 一致。
+export const PROJECT_NAME_PATTERN = /^[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*$/u;
+const PROJECT_REMOTE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 export const PROJECT_NAME_MAX = 100;
+const validRemoteRepoName = value => PROJECT_REMOTE_PATTERN.test(value) && value.length <= PROJECT_NAME_MAX && !/\.git$/i.test(value);
 export const PROJECT_REMOTE_OWNER = 'halfmoon82';
 // 设备鉴权写路由：App 经设备令牌访问，不直连需会话头的网页路由；服务端登记该路由前请求会以 404 失败并如实提示。
 export const PROJECT_CREATE_PATH = '/api/mobile/projects';
@@ -125,7 +168,7 @@ export function validateProjectName(name) {
   const text = String(name ?? '');
   if (!text) return { ok: false, reason: 'empty', message: '输入名称后预览将创建的路径' };
   if (text.length > PROJECT_NAME_MAX || !PROJECT_NAME_PATTERN.test(text)) {
-    return { ok: false, reason: 'invalid', message: '需为 kebab-case：小写字母/数字/中划线，不能以中划线开头结尾（最长 100 个字符）' };
+    return { ok: false, reason: 'invalid', message: '仅支持字母、数字与中划线，不能以中划线开头结尾（最长 100 个字符）' };
   }
   return { ok: true, reason: null, message: '' };
 }
@@ -146,7 +189,7 @@ export function previewProjectPaths(name) {
  * success / invalid（名称非法）/ local-error（本地失败，未产生变更）/ remote-error（远端失败，本地保留可重试）/ network-error。
  * 不抛异常：界面按结局就地展示。
  */
-export async function requestProjectCreate(client, { name, retryRemote = false, retryWiring = false, agentsMd = false, directDeploy = false } = {}, { fetchImpl } = {}) {
+export async function requestProjectCreate(client, { name, remoteName, visibility, retryRemote = false, retryWiring = false, agentsMd = false, directDeploy = false } = {}, { fetchImpl } = {}) {
   const clean = String(name ?? '').trim();
   const check = validateProjectName(clean);
   if (!check.ok) return { status: 'invalid', message: check.message };
@@ -163,9 +206,13 @@ export async function requestProjectCreate(client, { name, retryRemote = false, 
       body: JSON.stringify(
         retryWiring
           ? { name: clean, retryWiring: true }
-          : (retryRemote
-            ? { name: clean, retryRemote: true }
-            : (agentsMd === true ? { name: clean, agentsMd: true, directDeploy: directDeploy === true } : { name: clean })),
+          : {
+              name: clean,
+              ...(remoteName !== undefined ? { remoteName } : {}),
+              ...(visibility !== undefined ? { visibility } : {}),
+              ...(retryRemote ? { retryRemote: true } : {}),
+              ...(agentsMd === true && !retryRemote ? { agentsMd: true, directDeploy: directDeploy === true } : {}),
+            },
       ),
     });
   } catch { return { status: 'network-error', message: '无法连接控制台，操作未提交，请重试' }; }
@@ -513,8 +560,32 @@ export function mount(ctx) {
   let connBanner = false;
   const loadRetry = createLoadRetry();
   const cacheStorage = (() => { try { return window.localStorage; } catch { return null; } })();
-  const showConnBanner = text => { connBanner = true; showBanner(text); };
-  const clearConnBanner = () => { if (connBanner) { connBanner = false; showBanner(''); } };
+  // 离线计时统一（PRD R1）：列表读取连续失败满约 15 秒才挂连接横幅，期间保留旧列表静默重试；任何一次成功清零。
+  let connFailingSince = null;
+  let connPendingText = '';
+  let connGraceTimer = null;
+  const showConnBanner = text => {
+    if (connFailingSince === null) connFailingSince = Date.now();
+    const remaining = OFFLINE_GRACE_MS - (Date.now() - connFailingSince);
+    if (remaining > 0) {
+      connPendingText = text;
+      if (connGraceTimer === null) {
+        connGraceTimer = setTimeout(() => {
+          connGraceTimer = null;
+          if (connFailingSince !== null && connPendingText) { connBanner = true; showBanner(connPendingText); }
+        }, remaining);
+      }
+      return;
+    }
+    connBanner = true;
+    showBanner(text);
+  };
+  const clearConnBanner = () => {
+    connFailingSince = null;
+    connPendingText = '';
+    if (connGraceTimer !== null) { clearTimeout(connGraceTimer); connGraceTimer = null; }
+    if (connBanner) { connBanner = false; showBanner(''); }
+  };
   const scheduleLoadRetry = () => loadRetry.failure(() => {
     // 与自动刷新同一 guard：左滑/手势进行中不整表重建，顺延到下一拍。
     if (state.view === 'list' && typeof listInteractionBusy === 'function' && listInteractionBusy()) { scheduleLoadRetry(); return; }
@@ -690,9 +761,11 @@ export function mount(ctx) {
   const detailContext = node('div', { className: 'sessions-context-bar' }, [detailContextText]);
   const infoToggle = node('button', { type: 'button', className: 'sessions-info-toggle', text: '会话详情', attrs: { 'aria-expanded': 'false' } });
   const queueToggle = node('button', { type: 'button', className: 'sessions-queue-toggle', attrs: { 'aria-expanded': 'false' } });
-  const sessionTools = node('div', { className: 'sessions-tools' }, [infoToggle, queueToggle]);
+  const missionToggle = node('button', { type: 'button', className: 'sessions-mission-toggle mission-drawer-trigger', text: '主线 (0/0) ▾', attrs: { type: 'button', 'aria-expanded': 'false', 'data-mission-action': 'toggle-drawer' } });
+  const sessionTools = node('div', { className: 'sessions-tools' }, [infoToggle, queueToggle, missionToggle]);
   const infoPanel = node('div', { className: 'sessions-info-panel', attrs: { hidden: '' } }, [detailPrompt]);
   const queuePanel = node('div', { className: 'sessions-queue-panel', attrs: { hidden: '' } });
+  const missionPanel = node('div', { className: 'sessions-mission-panel', attrs: { hidden: '', 'data-mission-panel': '' } });
   const pendingStrip = node('button', { type: 'button', className: 'sessions-pending-strip', attrs: { hidden: '' } });
   pendingStrip.addEventListener('click', () => { questionBox.scrollIntoView({ block: 'start', behavior: 'smooth' }); });
   const questionBox = node('div', { className: 'sessions-question' });
@@ -729,7 +802,7 @@ export function mount(ctx) {
   composerSend.appendChild(sendQueueLabel);
   // 运行中的发送口径说明只留给读屏，不再占一行可见文字（设计稿 ② B 只有状态小字一行）。
   const sendMode = node('span', { className: 'sessions-send-mode sessions-sr-only', attrs: { hidden: '' } });
-  const attachmentInput = node('input', { className: 'sessions-attachment-input', attrs: { type: 'file', hidden: '', multiple: '', accept: 'image/*,text/*,.md,.json,.mjs,.js,.ts,.css,.html,.csv,.yaml,.yml,.xml,.log,.pdf' } });
+  const attachmentInput = node('input', { className: 'sessions-attachment-input', attrs: { type: 'file', hidden: '', multiple: '', accept: '*/*' } });
   const attachBtn = node('button', { type: 'button', className: 'sessions-attach-btn', attrs: { 'aria-label': '添加附件', title: '可一次多选，单个文件不超过 5MB' } }, [
     node('span', { attrs: { 'data-icon': 'plus', 'aria-hidden': 'true' } }),
     node('span', { className: 'sessions-attach-label', text: '添加附件' }),
@@ -753,7 +826,7 @@ export function mount(ctx) {
   const queuePreview = node('div', { className: 'sessions-queue-preview', attrs: { hidden: '' } });
   const detailActions = node('div', { className: 'sessions-detail-actions' });
   const detailTop = node('div', { className: 'sessions-detail-top' }, [
-    detailActions, detailContext, sessionTools, infoPanel, queuePanel, pendingStrip, cardNoticeEl,
+    detailActions, detailContext, sessionTools, infoPanel, queuePanel, missionPanel, pendingStrip, cardNoticeEl,
   ]);
   const pluginTabs = {
     chat: node('button', { text: '对话', attrs: { type: 'button', 'aria-pressed': 'true' } }),
@@ -806,7 +879,7 @@ export function mount(ctx) {
   const newRecommend = node('p', { className: 'hint sessions-recommend' });
   // design:newsession-attach 新建会话附件：按钮 + 芯片列表，复用 composer 同款样式与多选口径。
   // 独立 class（sessions-new-*）：与详情 composer 的同名控件区分，浏览器测试与样式互不干扰。
-  const newAttachmentInput = node('input', { className: 'sessions-new-attachment-input', attrs: { type: 'file', hidden: '', multiple: '', accept: 'image/*,text/*,.md,.json,.mjs,.js,.ts,.css,.html,.csv,.yaml,.yml,.xml,.log,.pdf' } });
+  const newAttachmentInput = node('input', { className: 'sessions-new-attachment-input', attrs: { type: 'file', hidden: '', multiple: '', accept: '*/*' } });
   const newAttachBtn = node('button', { type: 'button', className: 'sessions-new-attach-btn', attrs: { 'aria-label': '添加附件', title: '可一次多选，单个文件不超过 5MB' } }, [
     node('span', { 'aria-hidden': 'true', text: '＋' }),
     node('span', { className: 'sessions-attach-label', text: '添加附件' }),
@@ -826,6 +899,9 @@ export function mount(ctx) {
   // ---- 新建项目 bottom sheet（固定节点，仅更新内部文本，不整块重建） ----
   const pcMask = node('div', { className: 'project-create-mask', attrs: { hidden: '' } });
   const pcName = node('input', { className: 'project-create-input', attrs: { type: 'text', id: 'project-create-name', placeholder: '例如 my-new-tool', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', 'aria-describedby': 'project-create-preview' } });
+  const pcRepoName = node('input', { className: 'project-create-input', attrs: { type: 'text', id: 'project-create-repo-name', placeholder: '例如 my-project', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', maxlength: '100' } });
+  const pcPrivate = node('input', { attrs: { type: 'radio', name: 'project-create-visibility', value: 'private', checked: '' } });
+  const pcPublic = node('input', { attrs: { type: 'radio', name: 'project-create-visibility', value: 'public' } });
   const pcPreview = node('div', { className: 'project-create-preview', attrs: { id: 'project-create-preview', 'aria-live': 'polite' } });
   const pcLocal = node('p', { className: 'project-create-path' });
   const pcRemote = node('p', { className: 'project-create-path' });
@@ -851,9 +927,19 @@ export function mount(ctx) {
   const pcSubmit = node('button', { type: 'button', className: 'primary project-create-submit', text: '创建项目', attrs: { disabled: '' } });
   const pcSheet = node('div', { className: 'project-create-sheet', attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-label': '新建项目', hidden: '' } }, [
     node('h2', { className: 'project-create-title', text: '新建项目' }),
-    node('p', { className: 'hint', text: '在本机项目根目录创建文件夹并初始化为 Git 仓库，同时在 GitHub 创建同名私有远端并关联推送；创建后自动进入项目列表并选中。' }),
-    node('label', { className: 'project-create-label', text: '项目名称（kebab-case）', attrs: { for: 'project-create-name' } }),
-    pcName, pcAgentsBox, pcPreview, pcBusy, pcOk, pcErr, pcRemoteLink,
+    node('p', { className: 'hint', text: '创建本地项目并关联 GitHub 仓库。' }),
+    node('label', { className: 'project-create-label', text: '项目名称', attrs: { for: 'project-create-name' } }),
+    pcName,
+    node('label', { className: 'project-create-label', text: 'GitHub 仓库名称', attrs: { for: 'project-create-repo-name' } }),
+    pcRepoName,
+    node('p', { className: 'hint', text: '支持英文字母、数字、点、下划线和中划线，须以字母或数字开头且不能以 .git 结尾。' }),
+    node('div', { className: 'project-create-label', text: '远端仓库可见性' }),
+    node('div', { className: 'project-create-visibility-row' }, [
+      node('label', { className: 'project-create-check' }, [pcPrivate, node('span', { text: '私有' })]),
+      node('label', { className: 'project-create-check' }, [pcPublic, node('span', { text: '公开' })]),
+    ]),
+    node('p', { className: 'hint', text: '公开仓库及其内容可被任何人查看。' }),
+    pcAgentsBox, pcPreview, pcBusy, pcOk, pcErr, pcRemoteLink,
     node('div', { className: 'project-create-actions' }, [pcCancel, pcSubmit]),
   ]);
 
@@ -954,6 +1040,128 @@ export function mount(ctx) {
   queueToggle.addEventListener('click', () => {
     queuePanel.hidden = !queuePanel.hidden;
     queueToggle.setAttribute('aria-expanded', String(!queuePanel.hidden));
+  });
+
+  // ---- 主线目标抽屉（与网页 session.mission 同源，复用详情轮询节奏同步，无新增定时器） ----
+  const missionById = new Map();
+  const summaryById = new Map();
+  const requestedHistory = new Map();
+  const mobileMissionUi = { sessionId: '', open: false, saving: false };
+  let missionFetchInflight = false;
+  let lastMissionFetchAt = 0;
+  const currentMobileMission = session => missionById.get(session?.id) || session?.mission || null;
+  const mobileGateNotice = session => {
+    const messages = Array.isArray(session?.messages) ? session.messages : [];
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const kind = mobileMissionGateKind(messages[i]?.text);
+      if (kind) return { text: String(messages[i].text), kind };
+    }
+    return null;
+  };
+
+  function renderMissionSection(session) {
+    if (!session?.id || !['normal', 'design'].includes(session.kind)) { missionToggle.hidden = true; missionPanel.hidden = true; return; }
+    missionToggle.hidden = false;
+    if (mobileMissionUi.sessionId !== session.id) {
+      mobileMissionUi.sessionId = session.id;
+      mobileMissionUi.open = false;
+    }
+    const mission = currentMobileMission(session);
+    const items = Array.isArray(mission?.items) ? mission.items : [];
+    const done = items.filter(item => item?.done === true).length;
+    const gate = mobileGateNotice(session);
+    const hard = gate?.kind === 'warn';
+    const open = mobileMissionUi.open;
+    missionToggle.textContent = `主线 (${done}/${items.length})${hard && !open ? ' · 待拍板' : ''}${open ? ' ▴' : ' ▾'}`;
+    missionToggle.setAttribute('aria-expanded', String(open));
+    missionToggle.classList.toggle('active', open);
+    missionToggle.classList.toggle('warn', hard && !open);
+    missionPanel.hidden = !open;
+    if (!open) { missionPanel.replaceChildren(); return; }
+    const active = document.activeElement;
+    if (active && active.tagName === 'INPUT' && missionPanel.contains(active)) return;
+
+    missionPanel.classList.toggle('paused-hard', hard);
+    missionPanel.replaceChildren();
+    const summary = summaryById.get(session.id) || session.missionSummary;
+    const goalText = mission?.goal ? `主线目标：${mission.goal}${summary?.historyIncomplete ? '（历史不完整）' : ''}${summary?.outdated ? '（等待更新）' : ''}${summary?.status === 'error' ? '（更新失败）' : ''}`
+      : summary?.status === 'error' ? '自动归纳暂不可用' : '正在根据会话记录归纳';
+    missionPanel.appendChild(node('div', { className: 'sessions-mission-goal-line', text: goalText }));
+    const messages = (session.messages || []).filter(item => item?.role === 'user' || item?.role === 'agent');
+    const last = messages.at(-1);
+    const signature = `${messages.length}:${last?.at || ''}:${String(last?.text || '').length}:${summary?.status === 'stale' ? 'stale' : ''}:${summary?.outdated ? Math.floor(Date.now() / 30000) : ''}`;
+    if (summary?.status !== 'pending' && !mobileMissionUi.saving && requestedHistory.get(session.id) !== signature) {
+      requestedHistory.set(session.id, signature);
+      queueMicrotask(() => { if (mobileMissionUi.open && state.session?.id === session.id) void saveMobileMission({ autoSummary: true }); });
+    }
+
+    const listBox = node('div', { className: 'sessions-mission-checklist' });
+    for (const item of items) {
+      const box = node('input', { className: 'sessions-mission-checkbox', attrs: { type: 'checkbox', 'data-mission-check': String(item.id || '') } });
+      box.checked = item?.done === true;
+      listBox.appendChild(node('label', { className: `sessions-mission-item mission-check-item${item?.done === true ? ' done' : ''}` }, [
+        box, node('span', { text: item?.text || '' }),
+      ]));
+    }
+    missionPanel.appendChild(listBox);
+
+    const authCard = node('div', { className: 'sessions-mission-bound mission-bound-auth' }, [
+      node('strong', { text: '✓ 已获授权可直接推进的范围' }),
+      node('div', { className: 'sessions-mission-bound-text', text: mission?.authorizedScope || '未填写' }),
+    ]);
+    const ownerCard = node('div', { className: 'sessions-mission-bound mission-bound-owner' }, [
+      node('strong', { text: '⚑ 需主人拍板的边界' }),
+      node('div', { className: 'sessions-mission-bound-text', text: mission?.ownerBoundary || '未填写' }),
+    ]);
+    missionPanel.appendChild(node('div', { className: 'sessions-mission-bounds' }, [authCard, ownerCard]));
+    if (hard) missionPanel.appendChild(node('div', { className: 'sessions-mission-hard-stop', text: `已停靠等待主人查看：${gate.text}` }));
+  }
+
+  async function syncMobileMission(sessionId, force = false) {
+    if (!sessionId || missionFetchInflight) return;
+    if (!force && Date.now() - lastMissionFetchAt < 1500) return;
+    missionFetchInflight = true;
+    lastMissionFetchAt = Date.now();
+    try {
+      const result = await readSessionMission(ctx.client, sessionId);
+      if (result?.mission) missionById.set(sessionId, result.mission);
+      if (result?.missionSummary) summaryById.set(sessionId, result.missionSummary);
+      if (state.session?.id === sessionId) renderMissionSection(state.session);
+    } catch { /* 轮询同步失败保留下次 */ } finally { missionFetchInflight = false; }
+  }
+
+  async function saveMobileMission(patch) {
+    const session = state.session;
+    if (!session?.id || mobileMissionUi.saving) return false;
+    mobileMissionUi.saving = true;
+    try {
+      const result = await putSessionMission(ctx.client, session.id, patch);
+      if (result?.mission) missionById.set(session.id, result.mission);
+      if (result?.missionSummary) summaryById.set(session.id, result.missionSummary);
+      renderMissionSection(session);
+      return true;
+    } catch (error) {
+      if (patch.autoSummary) summaryById.set(session.id, { status: 'error' });
+      showBanner(`主线保存失败：${error?.message || '请重试'}`);
+      return false;
+    } finally { mobileMissionUi.saving = false; }
+  }
+
+  missionToggle.addEventListener('click', () => {
+    if (!state.session?.id) return;
+    mobileMissionUi.open = !mobileMissionUi.open;
+    if (!mobileMissionUi.open) requestedHistory.delete(state.session.id);
+    renderMissionSection(state.session);
+    if (mobileMissionUi.open) void syncMobileMission(state.session.id, true);
+  });
+  missionPanel.addEventListener('change', event => {
+    const box = event.target?.closest?.('input[data-mission-check]');
+    if (!box || !state.session?.id) return;
+    const mission = currentMobileMission(state.session);
+    const items = (Array.isArray(mission?.items) ? mission.items : []).map(item => ({
+      id: String(item.id || ''), text: String(item.text || ''), done: item.id === box.dataset.missionCheck ? box.checked : item.done === true,
+    }));
+    void saveMobileMission({ items });
   });
 
   const goList = () => {
@@ -1424,7 +1632,7 @@ export function mount(ctx) {
     }
   }
 
-  // 会话行：左滑露出「关闭」→ 再点一次「确认关闭」才真正关闭。滑动中不触发点击进入。
+  // 会话行：左滑露出「关闭」→ 点一次即归档，不再二次确认。滑动中不触发点击进入。
   let openSwipeRow = null;
   let activeRowGestures = 0; // 正在进行的行内手势数（pointerdown 起、pointerup/cancel 止）
   // 列表是否正被主人操作：有展开的左滑行、处于二次确认态、或手指还按在某行上。供自动刷新判断是否让路。
@@ -1499,13 +1707,8 @@ export function mount(ctx) {
     });
     closeBtn.addEventListener('click', event => {
       event.stopPropagation();
-      const step = closeConfirm.press();
-      if (step === 'arm') {
-        closeBtn.dataset.confirm = '1'; closeBtn.textContent = closeConfirm.label;
-        setTimeout(() => { if (closeBtn.isConnected && closeConfirm.state === 'confirm' && !closeBtn.disabled) resetConfirm(); }, 5000);
-        return;
-      }
-      if (step === 'submit') void closeSessionRow(item, closeBtn, errorLine, collapse);
+      if (closeBtn.disabled) return;
+      void closeSessionRow(item, closeBtn, errorLine, collapse);
     });
 
     const wrap = node('div', { className: 'sessions-card-wrap' }, [row, errorLine]);
@@ -1516,12 +1719,16 @@ export function mount(ctx) {
 
   async function closeSessionRow(item, button, errorLine, collapse) {
     if (!write || !smodel) return;
+    const target = (state.snapshot?.sessions || []).find(entry => entry.id === item.id) || item;
+    const running = Boolean(target && (target.busy === true || target.status === 'running'));
+    const isHub = Boolean(target && (target.hubSubject || target.hubRunId || target.hub));
     button.disabled = true; button.textContent = '关闭中…';
     try {
       await write.closeSession(item.id);
       state.snapshot.sessions = (state.snapshot.sessions || []).filter(entry => entry.id !== item.id);
       if (state.snapshot.currentId === item.id) state.snapshot.currentId = state.snapshot.sessions[0]?.id || null;
       ctx.hooks?.haptic?.success?.();
+      if (running) showBanner(isHub ? '已归档，进行中的一轮会继续' : '已归档，进行中的一轮已停止');
       applyFilters();
       void reload({ quiet: true });
     } catch (error) {
@@ -1711,6 +1918,8 @@ export function mount(ctx) {
       return chip;
     }));
     renderQueuePanel(session);
+    renderMissionSection(session);
+    void syncMobileMission(session?.id);
   }
 
   // 运行状态行：忙时「正在运行 / 最近活动（工具调用带标题）/ 已运行时长」，空闲整行隐藏。
@@ -2175,10 +2384,12 @@ export function mount(ctx) {
   }
 
   function messageNode(message) {
-    const box = node('div', { className: `sessions-message${message.role === '主人' ? ' user' : ''}` }, [
-      node('span', { className: 'sessions-role', text: message.role || '会话' }),
+    const gateKind = mobileMissionGateKind(message.text);
+    const box = node('div', { className: `sessions-message${message.role === '主人' ? ' user' : ''}${gateKind ? ` sessions-gate-notice ${gateKind}` : ''}` }, [
+      ...(gateKind ? [] : [node('span', { className: 'sessions-role', text: message.role || '会话' })]),
       bubbleContent(message),
     ]);
+    if (gateKind) box.dataset.gateNotice = gateKind;
     if (message.at) box.appendChild(node('span', { className: 'sessions-time', text: message.at }));
     if (message.sendState === 'sending') box.appendChild(node('span', { className: 'sessions-time sessions-send-state', text: '发送中…' }));
     if (message.sendState === 'failed') {
@@ -2469,7 +2680,7 @@ export function mount(ctx) {
   }
 
   // ---- 新建项目（app-project-create） ----
-  const pc = { busy: false, retryName: null, retryMode: null, closeTimer: null };
+  const pc = { busy: false, retryName: null, retryMode: null, closeTimer: null, remoteEdited: false };
   const pcShow = (el, text) => { el.textContent = text || ''; el.hidden = !text; };
   const pcClearMessages = () => {
     pcShow(pcOk, ''); pcShow(pcErr, ''); pcShow(pcBusy, '');
@@ -2477,19 +2688,24 @@ export function mount(ctx) {
   };
   const pcRefresh = () => {
     const name = pcName.value.trim();
+    const remoteName = pcRepoName.value.trim();
+    const remoteOk = validRemoteRepoName(remoteName);
     const check = validateProjectName(name);
     const preview = previewProjectPaths(name);
     pcName.classList.toggle('invalid', name.length > 0 && !check.ok);
     pcName.setAttribute('aria-invalid', String(name.length > 0 && !check.ok));
+    pcRepoName.classList.toggle('invalid', remoteName.length > 0 && !remoteOk);
+    pcRepoName.setAttribute('aria-invalid', String(remoteName.length > 0 && !remoteOk));
     pcLocal.textContent = preview ? preview.localText : '';
-    pcRemote.textContent = preview ? preview.remoteText : '';
+    pcRemote.textContent = preview ? `远端：github.com/${PROJECT_REMOTE_OWNER}/${remoteName || '请填写名称'}（${pcPublic.checked ? '公开' : '私有'}，origin + 首推）` : '';
     pcLocal.hidden = pcRemote.hidden = !preview;
     pcHint.textContent = preview ? '' : check.message;
     pcHint.hidden = Boolean(preview);
     pcHint.classList.toggle('project-create-invalid', name.length > 0 && !check.ok);
-    pcSubmit.disabled = pc.busy || !check.ok;
+    pcSubmit.disabled = pc.busy || !check.ok || !remoteOk;
     pcCancel.disabled = pc.busy;
     pcName.disabled = pc.busy;
+    pcRepoName.disabled = pcPrivate.disabled = pcPublic.disabled = pc.busy || pc.retryMode === 'remote';
     pcAgents.disabled = pc.busy || Boolean(pc.retryName);
     pcDeploy.disabled = pc.busy || Boolean(pc.retryName);
     // 子选项依赖父选项：只有勾选 AGENTS.md 才显示「直接部署」，取消父选项时子选项复位。
@@ -2500,7 +2716,7 @@ export function mount(ctx) {
   const openProjectCreate = () => {
     if (pc.closeTimer) { clearTimeout(pc.closeTimer); pc.closeTimer = null; }
     pc.busy = false; pc.retryName = null; pc.retryMode = null;
-    pcName.value = ''; pcAgents.checked = false; pcDeploy.checked = false;
+    pcName.value = ''; pcRepoName.value = ''; pc.remoteEdited = false; pcPrivate.checked = true; pcPublic.checked = false; pcAgents.checked = false; pcDeploy.checked = false;
     pcClearMessages();
     pcSubmit.textContent = '创建项目';
     pcMask.hidden = false; pcSheet.hidden = false;
@@ -2547,7 +2763,9 @@ export function mount(ctx) {
   const submitProjectCreate = async () => {
     if (pc.busy) return;
     const name = pcName.value.trim();
-    if (!validateProjectName(name).ok) { pcRefresh(); return; }
+    const remoteName = pcRepoName.value.trim();
+    const visibility = pcPublic.checked ? 'public' : 'private';
+    if (!validateProjectName(name).ok || !validRemoteRepoName(remoteName)) { pcRefresh(); return; }
     const isRetry = pc.retryName === name;
     const retryWiring = isRetry && pc.retryMode === 'wiring';
     const retryRemote = isRetry && pc.retryMode !== 'wiring';
@@ -2559,6 +2777,8 @@ export function mount(ctx) {
     pcRefresh();
     const outcome = await requestProjectCreate(ctx.client, {
       name,
+      remoteName,
+      visibility,
       retryRemote,
       retryWiring,
       agentsMd: pcAgents.checked,
@@ -2573,7 +2793,7 @@ export function mount(ctx) {
       ctx.hooks?.haptic?.success?.();
       pcShow(pcOk, retryWiring
         ? `✓ 规则接线已补齐：${outcome.project.name} 已保留在项目列表并选中。`
-        : `✓ 创建成功：本地 + GitHub 私有远端就绪，${outcome.project.name} 已加入项目列表并选中。`);
+        : `✓ 创建成功：本地 + GitHub ${visibility === 'public' ? '公开' : '私有'}远端就绪，${outcome.project.name} 已加入项目列表并选中。`);
       if (outcome.remoteUrl && /^https:\/\/github\.com\//.test(outcome.remoteUrl)) {
         pcRemoteLink.href = outcome.remoteUrl;
         pcRemoteLink.textContent = outcome.remoteUrl.replace(/^https:\/\//, '');
@@ -2617,10 +2837,14 @@ export function mount(ctx) {
   pcName.addEventListener('input', () => {
     // 名称改动即作废「重试关联 / 补齐规则接线」状态与旧提示，回到普通创建。
     if (pc.retryName && pcName.value.trim() !== pc.retryName) { pc.retryName = null; pc.retryMode = null; pcSubmit.textContent = '创建项目'; }
+    if (!pc.remoteEdited) pcRepoName.value = validRemoteRepoName(pcName.value.trim()) ? pcName.value.trim() : '';
     pcClearMessages();
     pcRefresh();
   });
-  pcName.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); void submitProjectCreate(); } });
+  pcRepoName.addEventListener('input', () => { pc.remoteEdited = true; pcRefresh(); });
+  pcPrivate.addEventListener('change', pcRefresh);
+  pcPublic.addEventListener('change', pcRefresh);
+  pcSheet.addEventListener('keydown', event => { if (event.key === 'Enter' && !event.isComposing && event.target?.tagName !== 'BUTTON' && event.target?.tagName !== 'A') event.preventDefault(); });
   pcAgents.addEventListener('change', pcRefresh);
   pcDeploy.addEventListener('change', pcRefresh);
   pcSubmit.addEventListener('click', () => { void submitProjectCreate(); });

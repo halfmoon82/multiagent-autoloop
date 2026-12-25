@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // console-hub 节点：多控制台存储/切换/移除（纯逻辑 + 原生契约 + 双控制台浏览器回归）。
 // 不调用真实模型、不碰真实规则；浏览器回归用两台临时控制台 + 假 Hub，按键安全存储用页面内假桥。
 import test from 'node:test';
@@ -5,6 +6,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { chromium } from '@playwright/test';
 import {
   MobileShellError, createConsoleRegistry, createKeyedSecureStorage, consoleTokenKey, bootScreen,
@@ -235,6 +237,7 @@ const browserSkip = (() => {
     return existsSync(chromium.executablePath()) ? false : 'npm test 阶段未安装 Playwright Chromium，跳过浏览器回归';
   } catch { return '无法探测 Playwright Chromium，跳过浏览器回归'; }
 })();
+const systemChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
 // 一个刚关闭的本机端口：连接被拒，模拟「地址不可达」。
 async function closedLocalOrigin() {
@@ -247,6 +250,9 @@ async function closedLocalOrigin() {
 
 async function makeConsole(label) {
   const root = mkdtempSync(path.join(tmpdir(), `console-hub-${label}-`));
+  const db = new DatabaseSync(path.join(root, 'hub.db'));
+  db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+  db.close();
   const hub = await fakeHub((req, res) => {
     if (req.url === '/v1/state') return json(res, { runs: [], cards: [], lines: [], spending: {} });
     return json(res, { ok: true });
@@ -257,10 +263,71 @@ async function makeConsole(label) {
   const server = createConsoleServer({ hubUrl: hub.url, ownerKey: `secret-${label}`, host: '127.0.0.1', root, rulesFile, deviceAuth, projectRoots: [root] });
   const url = await listen(server);
   return {
-    url, deviceAuth,
+    url, deviceAuth, hub,
     async dispose() { await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); },
   };
 }
+
+test('冷启动实时回退：错开的网页与移动端状态读取共用一次限时直读，不叠加 /v1/state', { timeout: 8000 }, async t => {
+  const run = { id: 12, state: 'claimed', rule: 'live' };
+  const card = { id: 8, lane: 'scheduling:local-s', state: 'open' };
+  const hub = await fakeHub((_req, res) => json(res, { seq: 12, runs: [run], cards: [card] }));
+  const finish = Promise.withResolvers();
+  const deviceAuth = createDeviceStore();
+  const { deviceToken } = deviceAuth.bindDevice({ token: deviceAuth.createBinding().token, name: 'staggered state', platform: 'macOS' });
+  const server = createConsoleServer({
+    hubUrl: hub.url, ownerKey: 'server-secret', host: '127.0.0.1', hubSnapshot: false, deviceAuth,
+    usageProjector: { project: async () => finish.promise },
+  }, { list: () => [{ id: 'local-s', project: '/workspace/acme-project' }] });
+  const url = await listen(server);
+  t.after(async () => { finish.resolve({ frontRuns: [run], todayRuns: [] }); await close(server); await close(hub.server); });
+  const first = fetch(`${url}/api/state`, { signal: AbortSignal.timeout(5000) });
+  // 错开 50ms：首个请求完成 1.8s 限时直读后，第二个请求才越过 2s 投影预算。
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const second = fetch(`${url}/api/mobile/api/state`, { headers: { 'x-device-token': deviceToken }, signal: AbortSignal.timeout(5000) });
+  for (const response of await Promise.all([first, second])) {
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).seq, 12);
+  }
+  assert.equal(hub.requests.length, 2, '全量读取与限时直读各一次，不因两个入口计时错开重复打中台');
+});
+
+test('浏览器：已绑定设备仅在原生确认无系统锁时自动解锁', { skip: browserSkip && !existsSync(systemChrome) }, async t => {
+  const server = await makeConsole('no-lock');
+  const binding = server.deviceAuth.createBinding();
+  const { deviceToken } = server.deviceAuth.bindDevice({ token: binding.token, name: 'test', platform: 'Android' });
+  const browser = await chromium.launch({ headless: true, ...(browserSkip ? { executablePath: systemChrome } : {}) });
+  t.after(async () => { await browser.close(); await server.dispose(); });
+  for (const mode of ['unprotected', 'protected', 'error']) {
+    const context = await browser.newContext({ bypassCSP: true });
+    await context.addInitScript(({ token, mode }) => {
+      window.AutoloopSecureStorage = { get: async () => token, set: async () => {}, remove: async () => {} };
+      window.AutoloopBiometric = {
+        isUnprotected: async () => { if (mode === 'error') throw new Error('probe failed'); return mode === 'unprotected'; },
+        verify: async () => true,
+      };
+    }, { token: deviceToken, mode });
+    const page = await context.newPage();
+    await page.goto(`${server.url}/mobile/`);
+    if (mode === 'unprotected') await page.waitForFunction(() => !document.getElementById('app-main').hidden);
+    else await page.waitForFunction(() => !document.getElementById('unlock-card').hidden);
+    assert.equal(await page.evaluate(() => document.getElementById('app-main').hidden), mode !== 'unprotected');
+    await context.close();
+  }
+  const context = await browser.newContext({ bypassCSP: true });
+  await context.addInitScript(() => {
+    let token = null;
+    window.AutoloopSecureStorage = { get: async () => token, set: async value => { token = value; }, remove: async () => { token = null; } };
+    window.AutoloopBiometric = { isUnprotected: async () => true, verify: async () => true };
+  });
+  const page = await context.newPage();
+  await page.goto(`${server.url}/mobile/`);
+  const qr = server.deviceAuth.createBinding('admin', { vpn: { route: server.url, peerId: 'no-lock-peer', fp: 'no-lock-fingerprint' } });
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
+  await page.locator('#bind-submit').click();
+  await page.waitForFunction(() => !document.getElementById('app-main').hidden);
+  await context.close();
+});
 
 test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离、设置页移除、不可达地址不入列表', { skip: browserSkip }, async t => {
   const a = await makeConsole('a');
@@ -303,10 +370,8 @@ test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离�
 
   // 首启未绑定：引导添加，不预置任何地址。
   await page.waitForFunction(() => !document.getElementById('bind-card').hidden && document.getElementById('base-url').value === '');
-  const qrA = a.deviceAuth.createBinding();
-  await page.locator('#base-url').fill(a.url);
-  await page.locator('#bind-name').fill('Hub 测试机');
-  await page.locator('#bind-payload').fill(qrA.qrPayload);
+  const qrA = a.deviceAuth.createBinding('admin', { vpn: { route: a.url, peerId: 'hub-a', fp: 'hub-fp-a' } });
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qrA.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();
@@ -318,10 +383,10 @@ test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离�
   await page.waitForFunction(() => document.querySelectorAll('#settings-console [data-console-origin]').length === 1);
   await page.locator('#settings-console [data-action="add-console"]').click();
   await page.locator('#bind-card').waitFor({ state: 'visible' });
-  await page.locator('#base-url').fill(await closedLocalOrigin());
-  await page.locator('#bind-payload').fill(b.deviceAuth.createBinding().qrPayload);
+  const unreachable = b.deviceAuth.createBinding('admin', { vpn: { route: await closedLocalOrigin(), peerId: 'hub-b-unreachable', fp: 'hub-fp-b-unreachable' } });
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, unreachable.qrPayload));
   await page.locator('#bind-submit').click();
-  await page.waitForFunction(() => /地址不可达/.test(document.getElementById('bind-status')?.textContent || ''));
+  await page.waitForFunction(() => /无法连接/.test(document.getElementById('bind-status')?.textContent || ''));
   assert.equal(await page.evaluate(() => sessionStorage.getItem('__hub_consoles')).then(v => JSON.parse(v).length), 1, '不可达地址不入列表');
 
   // 在 A 上留下页面上下文（打开中的会话与草稿），切到 B 后不得带过去。
@@ -332,9 +397,8 @@ test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离�
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
   assert.match(await page.evaluate(() => sessionStorage.getItem('nomoto-sessions-context') || ''), /A 的草稿/, '前置：草稿已进页面上下文');
-  const qrB = b.deviceAuth.createBinding();
-  await page.locator('#base-url').fill(b.url);
-  await page.locator('#bind-payload').fill(qrB.qrPayload);
+  const qrB = b.deviceAuth.createBinding('admin', { vpn: { route: b.url, peerId: 'hub-b', fp: 'hub-fp-b' } });
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qrB.qrPayload));
   await page.locator('#bind-submit').click();
   // 已解锁时添加：整页重建并直接进入 B，免重复生物识别。
   await page.waitForFunction(() => document.getElementById('connection-status')?.getAttribute('aria-label')?.includes('已安全连接') && !document.getElementById('app-main').hidden);
@@ -349,8 +413,7 @@ test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离�
 
   // 数据隔离：两台控制台凭证分 key，且各自只在对应控制台有效。
   const stored = await page.evaluate(() => Object.fromEntries(Object.keys(sessionStorage).filter(k => k.endsWith(':device-token')).map(k => [k, sessionStorage.getItem(k)])));
-  const hostA = new URL(a.url).host; const hostB = new URL(b.url).host;
-  const tokenA = stored[`__hub_${hostA}:device-token`]; const tokenB = stored[`__hub_${hostB}:device-token`];
+  const tokenA = stored[`__hub_${consoleTokenKey(a.url, 'hub-a')}`]; const tokenB = stored[`__hub_${consoleTokenKey(b.url, 'hub-b')}`];
   assert.ok(tokenA && tokenB && tokenA !== tokenB, '两台控制台各一份凭证');
   const sessionOn = async (base, token) => (await fetch(`${base}/api/mobile/session`, { headers: { 'x-device-token': token } })).status;
   assert.equal(await sessionOn(a.url, tokenA), 200);
@@ -376,7 +439,7 @@ test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离�
   assert.equal(await page.locator('#settings-console [data-console-origin]').count(), 2);
   await page.locator(removeB).click();
   await page.waitForFunction(() => document.querySelectorAll('#settings-console [data-console-origin]').length === 1);
-  assert.equal(await page.evaluate(k => sessionStorage.getItem(k), `__hub_${hostB}:device-token`), null);
+  assert.equal(await page.evaluate(k => sessionStorage.getItem(k), `__hub_${consoleTokenKey(b.url, 'hub-b')}`), null);
 
   // 重启 App（进程被杀 = 会话解锁标记失效）：先解锁，解锁后首屏是控制台列表，点选才进入。
   await page.evaluate(() => sessionStorage.setItem('__hub_session', '0'));
@@ -392,6 +455,10 @@ test('浏览器：两台控制台绑定、切换免重复解锁且数据隔离�
   const text = await page.locator('body').innerText();
   assert.ok(!text.includes(tokenA) && !text.includes(qrB.token), '页面不得出现设备凭证或一次性码');
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, '无横向溢出');
+  for (const [label, item] of [['A', a], ['B', b]]) {
+    const stateReads = item.hub.requests.filter(req => req.url.startsWith('/v1/state')).length;
+    assert.ok(stateReads <= 3 && !item.hub.requests.some(req => req.url.includes('?before=')), `${label} 切换/解锁只读本地 hub.db，/v1/state 不得随前端轮询叠加，实际 ${stateReads}`);
+  }
   assert.deepEqual(errors, []);
 });
 
@@ -537,8 +604,7 @@ test('浏览器：添加控制台填名称→列表显示名称与地址副标�
   await page.waitForFunction(() => !document.getElementById('bind-card').hidden);
   const host = new URL(a.url).host;
   await page.locator('#console-custom-name').fill('我的书房主机');
-  await page.locator('#base-url').fill(a.url);
-  await page.locator('#bind-payload').fill(a.deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, a.deviceAuth.createBinding('admin', { vpn: { route: a.url, peerId: 'name-peer', fp: 'name-fingerprint' } }).qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

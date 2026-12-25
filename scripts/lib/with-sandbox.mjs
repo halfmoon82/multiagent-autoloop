@@ -2,8 +2,13 @@
 // 放在系统 tmpdir 而不是仓库内，是为了避免两件事：
 //   1) 无扩展名脚本继承仓库 package.json 的 "type":"module" 被当 ESM 执行；
 //   2) git 向上发现到仓库自身，导致测试对真实远端 fetch。
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+
+// macOS /var→/private/var：模块加载时先把 TMPDIR 归一为真实路径，保证 dir.startsWith(tmpdir()) 及 realpath 夹具前缀一致
+if (process.platform !== 'win32') {
+  try { process.env.TMPDIR = realpathSync(tmpdir()); } catch { /* tmpdir 不可读时沿用原值 */ }
+}
 import { join } from 'node:path';
 
 export async function withSandbox(fn) {

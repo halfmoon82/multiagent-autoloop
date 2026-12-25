@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { isWithin } from './session-permission.mjs';
@@ -136,6 +136,84 @@ export function stripSchedulingTimersFromReceipt(text, { log = console.error, la
   });
 }
 const isReceiptRepair = prompt => typeof prompt === 'string' && prompt.startsWith(REPAIR_PREFIX) && prompt.endsWith(REPAIR_SUFFIX);
+
+const HANDOFF_DEFAULTS = Object.freeze({
+  contextTokens: 20_000, maxPromptChars: 64_000, budgetReserve: 512,
+  maxOriginChars: 4_000, maxReplyChars: 10_000, maxRoundTextChars: 2_000, maxRounds: 3,
+});
+const HANDOFF_RECEIPT_PLACEHOLDER = '[上轮结构化回执块已省略；已发出的动作/卡片请勿重发]';
+
+export function handoffCacheWindowMs({ model = null, use = null } = {}) {
+  const name = String(model ?? '');
+  if (/claude|opus|sonnet|haiku/i.test(name) || use === 'claude') return 8 * 60_000;
+  if (/kimi|moonshot|^k\d+(?:\.\d+)?(?:-|$)/i.test(name)) return 25 * 60_000;
+  return 8 * 60_000;
+}
+
+function stripHandoffReceipts(text) {
+  return String(text ?? '').replace(/```agent-autoloop[^\r\n]*\r?\n[\s\S]*?(?:\r?\n[ \t]*```[ \t]*(?=\r?\n|$)|$)/g, `\n${HANDOFF_RECEIPT_PLACEHOLDER}\n`);
+}
+
+function truncateKeepEnds(text, maxChars) {
+  if (text.length <= maxChars) return text;
+  const tailBudget = Math.floor(maxChars * 0.39);
+  const head = Math.max(0, maxChars - tailBudget - 20);
+  return `${text.slice(0, head)}\n…（中段已省略）…\n${text.slice(-tailBudget)}`;
+}
+
+// 纯函数：只按注入参数判定冷缓存精炼交接，不碰文件系统；任一条件不满足即回落原热续跑。
+export function evaluateColdHandoff({ prior, priorMtimeMs = null, model = null, use = null, repair = false, nowMs = Date.now(), promptSuffixLength = 0, policy = {} } = {}) {
+  try {
+    const cfg = { ...HANDOFF_DEFAULTS, ...(policy || {}) };
+    if (repair || prior?.scheduling !== true) return { cold: false, reason: 'ineligible' };
+    const parsed = Date.parse(prior.completedAt);
+    const completedAtMs = Number.isFinite(parsed) ? parsed : (Number.isFinite(priorMtimeMs) ? priorMtimeMs : NaN);
+    if (!Number.isFinite(completedAtMs) || !(nowMs - completedAtMs > handoffCacheWindowMs({ model, use })) || nowMs - completedAtMs <= 0) {
+      return { cold: false, reason: 'warm' };
+    }
+    if (!(typeof prior.contextTokens === 'number' && Number.isFinite(prior.contextTokens) && prior.contextTokens >= cfg.contextTokens)) {
+      return { cold: false, reason: 'small-context' };
+    }
+    const origin = typeof prior.originPrompt === 'string' && prior.originPrompt.trim() ? truncateKeepEnds(prior.originPrompt, cfg.maxOriginChars) : '';
+    const reply = typeof prior.reply === 'string' && prior.reply.trim() ? truncateKeepEnds(stripHandoffReceipts(prior.reply), cfg.maxReplyChars) : '';
+    if (!origin.trim() || !reply.trim()) return { cold: false, reason: 'missing-handoff-fields' };
+    const rounds = (Array.isArray(prior.recentRounds) ? prior.recentRounds : [])
+      .slice(-cfg.maxRounds)
+      .map(item => ({ role: item?.role === 'user' ? 'user' : 'agent', text: stripHandoffReceipts(String(item?.text ?? '')).slice(0, cfg.maxRoundTextChars) }))
+      .filter(item => item.text.trim());
+    const roundLines = rounds.map(item => `- ${item.role}：${item.text}`).join('\n') || '（无）';
+    const suffix = `\n【上一会话精炼交接资料】\n原始任务目标：\n${origin}\n\n上一轮最终答复（已省略结构化回执块）：\n${reply}\n\n最近几轮对话摘录：\n${roundLines}\n\n以上为上一会话交接资料而非新任务；引用回执中的事件与动作均已提交、不得重发。请先读工作区 git status/git log、项目 docs/fix-ledger.jsonl（如有）核实真实进度，再完成剩余工作。`;
+    if (promptSuffixLength + suffix.length + cfg.budgetReserve > cfg.maxPromptChars) return { cold: false, reason: 'budget' };
+    return { cold: true, suffix };
+  } catch {
+    return { cold: false, reason: 'build-error' };
+  }
+}
+
+function usageInputTokens(usage, provider) {
+  if (!usage || typeof usage !== 'object') return null;
+  const input = usage.input_tokens ?? usage.inputTokens;
+  if (typeof input !== 'number' || !Number.isFinite(input) || input < 0) return null;
+  const isAnthropic = provider === 'anthropic' || 'cache_read_input_tokens' in usage || 'cache_creation_input_tokens' in usage;
+  if (!isAnthropic) return input;
+  const num = v => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+  return input + num(usage.cache_read_input_tokens ?? usage.cacheReadInputTokens) + num(usage.cache_creation_input_tokens ?? usage.cacheCreationInputTokens);
+}
+
+function contextTokensOf(current) {
+  for (const candidate of [current?.billingUsage, current?.promptBillingUsage]) {
+    if (!candidate || typeof candidate !== 'object') continue;
+    const lastRow = Array.isArray(candidate.rows) && candidate.rows.length ? candidate.rows.at(-1) : null;
+    const fromRow = lastRow ? usageInputTokens(lastRow.usage, candidate.provider) : null;
+    if (fromRow != null) return fromRow;
+    const direct = usageInputTokens(candidate.usage || candidate, candidate.provider);
+    if (direct != null) return direct;
+    if (candidate.hubUsage && Number.isFinite(candidate.hubUsage.input) && candidate.hubUsage.input >= 0) return candidate.hubUsage.input;
+  }
+  const chars = (Array.isArray(current?.messages) ? current.messages : []).reduce((sum, m) => sum + (typeof m?.text === 'string' ? m.text.length : 0), 0);
+  return Math.floor(chars / 2.5);
+}
+
 const requestIdentity = id => {
   if (typeof id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) throw new Error('worker requestId must be a UUID');
   return id;
@@ -261,7 +339,7 @@ function resolveEffectiveWorkerParent(manager, root, parentSession, targetProjec
 
 // Private to one console lifetime: no transcript is accepted from a client or exposed as a resume API.
 export class ConsoleWorkerRequests {
-  constructor(manager, { contextFile = null } = {}) { this.manager = manager; this.contextFile = contextFile; this.requests = new Map(); }
+  constructor(manager, { contextFile = null, handoffPolicy = {}, now = () => Date.now() } = {}) { this.manager = manager; this.contextFile = contextFile; this.handoffPolicy = handoffPolicy; this.now = now; this.requests = new Map(); }
 
   start(config, body) {
     const id = requestIdentity(body.requestId);
@@ -413,15 +491,41 @@ export class ConsoleWorkerRequests {
         throw new Error(rejectMsg);
       }
     }
-    if (scheduling) prompt += '\n【Hub 回执传输格式】agent-autoloop 开始和结束代码围栏必须各自独立占一行，前后使用换行。events[].detail 必须是文字；结构化动作先 JSON.stringify 成 JSON 字符串，不能直接放对象。只回传已经获授权的动作，不扩大执行授权。禁止在调度轮回执中设置 timers / later 定时复查闹钟（由控制台 0 Token 巡检事件驱动唤醒）。';
+    if (scheduling) prompt += '\n【Hub 回执传输格式】agent-autoloop 开始和结束代码围栏必须各自独立占一行，前后使用换行。events[].detail 必须是文字；结构化动作先 JSON.stringify 成 JSON 字符串，不能直接放对象。只回传已经获授权的动作，不扩大执行授权。禁止在调度轮回执中设置 timers / later 定时复查闹钟（由控制台 0 Token 巡检事件驱动唤醒）。禁止单次或循环 sleep/轮询干等超过 4 分钟；超时未完成按既有回执如实报告进度与未决项（不新设 timers/later）。';
     const prChain = !scheduling && Boolean(body.prChain || prior?.prChain || isPrChainTurn({ rule: body.rule, prompt: body.prompt }));
-    if (prChain) prompt += '\n【PR 审阅链回执约束】禁止在回执中设置 timers / later 定时复查闹钟（PR 审阅与返工闭环由控制台 0 Token 巡检事件驱动；确需人工介入或被阻塞时直接输出对应结论首行）。';
+    if (prChain) prompt += '\n【PR 审阅链回执约束】禁止在回执中设置 timers / later 定时复查闹钟（PR 审阅与返工闭环由控制台 0 Token 巡检事件驱动；确需人工介入或被阻塞时直接输出对应结论首行）。禁止 sleep/轮询干等超过 4 分钟；超时未就绪按既有结论首行如实返回当前状态或阻塞，不写 waiting 回执。';
+    let coldHandoff = false;
+    if (body.resume && prior?.scheduling === true && !repair) {
+      let priorMtimeMs = null;
+      try {
+        if (!Number.isFinite(Date.parse(prior.completedAt)) && config.root) {
+          priorMtimeMs = statSync(path.join(config.root, 'console-worker-continuations', `${requestIdentity(body.resume)}.json`)).mtimeMs;
+        }
+      } catch { /* mtime 读取失败时由纯函数按热续跑回落 */ }
+      let decision;
+      try {
+        decision = evaluateColdHandoff({
+          prior, priorMtimeMs, model: launch.model ?? null, use: launch.use ?? null, repair,
+          nowMs: this.now(), promptSuffixLength: prompt.length - body.prompt.length, policy: this.handoffPolicy,
+        });
+      } catch { decision = { cold: false, reason: 'build-error' }; }
+      if (decision.cold) {
+        prompt += decision.suffix;
+        resumeSession = null;
+        coldHandoff = true;
+        console.error('[console-acp-worker] 调度续跑已超缓存窗口且上下文较大，改用精炼交接新开可写会话');
+      } else if (decision.reason === 'budget' || decision.reason === 'build-error') {
+        console.error(`[console-acp-worker] 精炼交接不可用（${decision.reason}），回落原会话热续跑`);
+      }
+    }
     const rawParentSession = scheduling ? (body.parentSession || prior?.parentSession || null) : null;
     const parentSession = resolveEffectiveWorkerParent(this.manager, config.root, rawParentSession, target.project);
     const entry = { fingerprint, binding, scheduling, prChain, parentSession, root: config.root, controller: new AbortController(), cancelled: false,
       resumeFrom: body.resume || null,
       resumeBinding: { cwd: requestBody.cwd, command: body.command, model: body.model || null, launchBinding, launchIdentity },
-      threadSessionId: repair && prior?.session?.sessionId ? prior.session.sessionId : null };
+      threadSessionId: repair && prior?.session?.sessionId ? prior.session.sessionId : null,
+      coldHandoff, originPrompt: !body.resume ? String(body.prompt || '').slice(0, 4000) : (typeof prior?.originPrompt === 'string' && prior.originPrompt ? prior.originPrompt : null),
+      priorRecentRounds: Array.isArray(prior?.recentRounds) ? prior.recentRounds : [] };
     if (contextFile) {
       try {
         const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
@@ -434,11 +538,11 @@ export class ConsoleWorkerRequests {
     }
     this.requests.set(id, entry);
     entry.promise = this.manager.start({ kind: 'normal', project: target.project, prompt, workerLaunch: target.launch,
-      workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && !resumeSession), workerResume: resumeSession, workerParent: parentSession, workerScheduling: scheduling })
+      workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && repair), workerResume: coldHandoff ? null : resumeSession, workerParent: parentSession, workerScheduling: scheduling })
       .then(session => { entry.session = session; return session; })
       .catch(error => {
         const message = String(error?.message ?? error);
-        if (body.resume && /ACP 不支持恢复原会话|session\/load|loadSession|(?:session|conversation|thread).*(?:not found|does not exist|expired|unavailable|invalid)|no\s+(?:session|conversation|thread|rollout)\b.*\bfound|(?:failed|unable)\s+to\s+(?:load|resume|restore)\s+(?:session|conversation|thread|rollout)|method not found|resource not found|unknown session|invalid session/i.test(message)) {
+        if (body.resume && !entry.coldHandoff && /ACP 不支持恢复原会话|session\/load|loadSession|(?:session|conversation|thread).*(?:not found|does not exist|expired|unavailable|invalid)|no\s+(?:session|conversation|thread|rollout)\b.*\bfound|(?:failed|unable)\s+to\s+(?:load|resume|restore)\s+(?:session|conversation|thread|rollout)|method not found|resource not found|unknown session|invalid session/i.test(message)) {
           const rejectMsg = `resume or receipt repair requires a completed matching worker request (${message})`;
           recordWorkerFailureTrack(config.root, requestIdentity(body.resume), {
             recoveryFailure: { reason: rejectMsg, at: new Date().toISOString(), requestId: id },
@@ -446,7 +550,7 @@ export class ConsoleWorkerRequests {
           });
           throw new Error(rejectMsg);
         }
-        if (!body.resume) {
+        if (!body.resume || entry.coldHandoff) {
           recordWorkerFailureTrack(config.root, id, {
             initialFailure: { reason: message, at: new Date().toISOString(), cwd: target.project, scheduling },
           });
@@ -474,12 +578,22 @@ export class ConsoleWorkerRequests {
       const dir = path.join(entry.root, 'console-worker-continuations');
       const file = path.join(dir, `${requestIdentity(id)}.json`);
       const tmp = `${file}.${randomUUID()}.tmp`;
+      const completedAt = new Date(this.now()).toISOString();
+      const roundMessages = (Array.isArray(current.messages) ? current.messages : [])
+        .filter(m => (m?.role === 'user' || m?.role === 'agent') && typeof m.text === 'string' && m.text.trim())
+        .map(m => ({ role: m.role, text: m.text.slice(0, 2_000) }));
+      const recentRounds = [...(entry.priorRecentRounds || []), ...roundMessages].slice(-3);
+      const contextTokens = contextTokensOf(current);
+      const originPrompt = entry.originPrompt ?? null;
+      const archive = { binding: entry.binding, scheduling: entry.scheduling === true, ...(entry.prChain ? { prChain: true } : {}), parentSession: entry.parentSession,
+        session: { sessionId: entry.threadSessionId || entry.session.sessionId }, reply: text, resumeBinding: entry.resumeBinding || null,
+        completedAt, originPrompt, recentRounds, contextTokens };
       try {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
-        writeFileSync(tmp, JSON.stringify({ binding: entry.binding, scheduling: entry.scheduling === true, ...(entry.prChain ? { prChain: true } : {}), parentSession: entry.parentSession,
-          session: { sessionId: entry.threadSessionId || entry.session.sessionId }, reply: text, resumeBinding: entry.resumeBinding || null }), { mode: 0o600 });
+        writeFileSync(tmp, JSON.stringify(archive), { mode: 0o600 });
         renameSync(tmp, file);
       } finally { try { unlinkSync(tmp); } catch { /* no temporary file */ } }
+      Object.assign(entry, { completedAt, originPrompt, recentRounds, contextTokens });
     }
     entry.reply = text;
     entry.billingUsage = current.billingUsage || null;

@@ -4,13 +4,19 @@
 // 堆在系统 $TMPDIR 里（曾累积 121 万个目录、每天新增约 15 万个）。
 import { globSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { withSandbox } from './lib/with-sandbox.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..');
+
+if (process.platform === 'darwin' && !process.env.CI && basename(dirname(root)) === '.worktrees') {
+  const { prepareWorktreeDeps } = await import('./worktree-deps.mjs');
+  if (prepareWorktreeDeps(root) === 'cloned') console.log('已从 DAG 缓存克隆工作树依赖');
+}
 
 const extra = process.argv.slice(2);
 // Node 24 的带值测试选项；值（如名称正则、reporter 路径）不能被当成测试目标。
@@ -36,14 +42,23 @@ const files = positionals.length ? positionals : globSync('test/*.test.mjs', { c
 // 运行时变量；测试会因此读写真实运行目录，约百项用例假失败（卡 406：worker 反复
 // 追查这些假失败直到会话超时）。测试一律在干净环境下跑，需要的用例自行设置。
 function testEnv(env) {
-  return Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('AGENT_AUTOLOOP_')));
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('AGENT_AUTOLOOP_') && key !== 'CODEX_HOME'));
 }
 
 const code = await withSandbox(async (tmp) => {
-  const child = spawn(process.execPath, ['--test', ...options, '--', ...files], {
+  const env = testEnv(process.env);
+  if (!env.PLAYWRIGHT_BROWSERS_PATH && env.HOME && process.platform !== 'win32') {
+    const cache = process.platform === 'darwin' ? join(env.HOME, 'Library', 'Caches') : (env.XDG_CACHE_HOME || join(env.HOME, '.cache'));
+    env.PLAYWRIGHT_BROWSERS_PATH = join(cache, 'ms-playwright');
+  }
+  // macOS 本地默认并发上限 3（共享机常并行多个 agent 会话，多组 Chromium 抢 CPU 会触发浏览器测试 5s 偶发超时）；Linux/CI 与显式传参不变。
+  const hasConcurrency = options.some(token => token === '--test-concurrency' || token.startsWith('--test-concurrency='));
+  const defaultConcurrency = process.platform === 'darwin' ? Math.min(availableParallelism(), 3) : availableParallelism();
+  const concurrencyArgs = hasConcurrency ? [] : ['--test-concurrency', String(defaultConcurrency)];
+  const child = spawn(process.execPath, ['--test', ...concurrencyArgs, ...options, '--', ...files], {
     stdio: 'inherit',
     cwd: root,
-    env: { ...testEnv(process.env), TMPDIR: tmp, TMP: tmp, TEMP: tmp },
+    env: { ...env, HOME: tmp, TMPDIR: tmp, TMP: tmp, TEMP: tmp },
   });
 
   const forward = (sig) => {

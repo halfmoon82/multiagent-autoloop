@@ -28,12 +28,28 @@ export const ALLOWED_PERMISSIONS = [
   'ohos.permission.INTERNET',
   'ohos.permission.GET_NETWORK_INFO',
   'ohos.permission.ACCESS_BIOMETRIC',
+  'ohos.permission.VIBRATE',
 ];
 export const FORBIDDEN_PERMISSION_TOKENS = [
   'ohos.permission.MICROPHONE',
   'ohos.permission.MANAGE_VPN',
 ];
 export const PENDING_UDID_STATUS = 'SIGNING_PROFILE_PENDING_DEVICE_UDID';
+export const EXPECTED_PUSH_CLIENT_ID = '6917624813723295469';
+
+// 显式调试构建才开启 ArkWeb CDP 调试（NOMOTO_HARMONY_WEB_DEBUG=1，兼容旧 HARMONY_WEB_DEBUG=1），默认 release 关闭
+export function isHarmonyWebDebugEnabled(env = process.env) {
+  return String(env?.NOMOTO_HARMONY_WEB_DEBUG ?? '') === '1' || String(env?.HARMONY_WEB_DEBUG ?? '') === '1';
+}
+
+function verifyPushClientIdMetadata(moduleJson) {
+  const metadata = moduleJson?.module?.metadata;
+  const entry = Array.isArray(metadata) ? metadata.find(item => item?.name === 'ohos.client_id') : null;
+  if (String(entry?.value ?? '') !== EXPECTED_PUSH_CLIENT_ID) {
+    throw new Error(`module.json5 缺少 Push Kit 必需的 ohos.client_id 元数据或值不符（期望 ${EXPECTED_PUSH_CLIENT_ID}）`);
+  }
+  return EXPECTED_PUSH_CLIENT_ID;
+}
 
 export const REQUIRED_HARMONY_FILES = [
   'harmony/AppScope/app.json5',
@@ -158,6 +174,8 @@ export function buildDeterministicAppIconPng() {
 
 // 品牌图标：取 Android/控制台同源的 mobile/app/www/icon.svg 里内嵌的 PNG，避免鸿蒙包用占位色块（用户实测发现 logo 被换掉）
 export function loadBrandIconPng(repoRoot = DEFAULT_REPO_ROOT) {
+  const harmonyIcon = path.join(repoRoot, 'harmony/AppScope/resources/base/media/app_icon.png');
+  if (existsSync(harmonyIcon)) return readFileSync(harmonyIcon);
   const svg = readFileSync(path.join(repoRoot, 'mobile/app/www/icon.svg'), 'utf8');
   const m = /href="data:image\/png;base64,([A-Za-z0-9+/=]+)"/.exec(svg);
   if (!m) throw new Error('mobile/app/www/icon.svg 中未找到内嵌 PNG，无法生成鸿蒙应用图标');
@@ -437,6 +455,139 @@ export function verifyArkTsStrictSubset(rawSource, filename = 'module.ets') {
       throw new Error(`ArkTS 严格模式禁止 [${rule.id}] (${filename}:${lineNo}): ${rule.reason} -> "${match[0].trim()}"`);
     }
   }
+  verifyArkTsNoNamespaceAsObject(rawSource, filename);
+  return true;
+}
+
+function extractKitNamespaceBindings(rawSource) {
+  const names = new Set();
+  const importRe = /^\s*import\s+(?!type\b)([\s\S]+?)\s+from\s+['"](?:@kit\.[^'"]+|@ohos\/[^'"]+)['"];?\s*$/gm;
+  for (const match of String(rawSource ?? '').matchAll(importRe)) {
+    const clause = match[1];
+    const openBrace = clause.indexOf('{');
+    const closeBrace = clause.lastIndexOf('}');
+    if (openBrace < 0 || closeBrace <= openBrace) continue;
+    for (const part of clause.slice(openBrace + 1, closeBrace).split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed || trimmed.startsWith('type ')) continue;
+      const bits = trimmed.split(/\s+as\s+/);
+      const localName = (bits[1] || bits[0]).trim();
+      if (/^[a-z_$][A-Za-z0-9_$]*$/.test(localName)) names.add(localName);
+    }
+  }
+  return [...names];
+}
+
+// hvigor 真实编译器报 arkts-no-ns-as-obj：@kit.* 导入的命名空间不能作为值赋给变量、参与 ?? 回退或当参数传递，
+// 只允许直接做静态成员/类型访问（如 notificationManager.requestEnableNotification(...)）。
+export function verifyArkTsNoNamespaceAsObject(rawSource, filename = 'module.ets') {
+  const namespaces = extractKitNamespaceBindings(rawSource);
+  if (namespaces.length === 0) return true;
+  const withoutImports = String(rawSource ?? '')
+    .replace(/^\s*import[\s\S]+?from\s+['"][^'"]+['"];?(?=[ \t]*(?:\r?\n|$))/gm, m => m.replace(/[^\n]/g, ' '));
+  const sanitized = neutralizeArkTsLiteralsAndComments(withoutImports);
+  for (const ns of namespaces) {
+    const pattern = new RegExp(`(?<![.\\w$])${ns}(?![\\w$])(?!\\s*[.:])`);
+    const match = pattern.exec(sanitized);
+    if (match) {
+      const lineNo = sanitized.slice(0, match.index).split('\n').length;
+      throw new Error(`ArkTS 严格模式禁止 [arkts-no-ns-as-obj] (${filename}:${lineNo}): 禁止把 Kit 命名空间 ${ns} 当对象使用，请直接调用 ${ns}.<method>(...) 或用类实例适配器包装直接调用`);
+    }
+  }
+  return true;
+}
+
+function findMatchingBrace(text, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < text.length; i += 1) {
+    if (text[i] === '{') depth += 1;
+    else if (text[i] === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function extractTopLevelMemberNames(body) {
+  const names = new Set();
+  let depth = 0;
+  let current = '';
+  const flush = () => {
+    const stmt = current.trim();
+    current = '';
+    if (!stmt) return;
+    const match = /^(?:(?:public|private|protected|readonly|static|async|abstract|declare|override)\s+)*(?:get\s+|set\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\??\s*(?=[:(=])/.exec(stmt);
+    if (match && match[1] !== 'constructor') names.add(match[1]);
+  };
+  for (const ch of body) {
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    if ((ch === ';' || ch === '\n') && depth === 0) flush();
+    else current += ch;
+  }
+  flush();
+  return names;
+}
+
+function collectLocalInterfaces(sanitized) {
+  const interfaces = new Map();
+  const re = /(?:export\s+)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s+extends\s+[^{]+)?\s*\{/g;
+  for (const match of sanitized.matchAll(re)) {
+    const openIdx = match.index + match[0].lastIndexOf('{');
+    const closeIdx = findMatchingBrace(sanitized, openIdx);
+    if (closeIdx > openIdx) interfaces.set(match[1], sanitized.slice(openIdx + 1, closeIdx));
+  }
+  return interfaces;
+}
+
+function collectRelativeImportedInterfaces(filename, repoRoot) {
+  const resolvedFile = path.isAbsolute(filename) ? filename : path.join(repoRoot, filename);
+  const baseDir = path.dirname(resolvedFile);
+  const imported = new Map();
+  const rawSource = readFileSync(resolvedFile, 'utf8');
+  const importRe = /^\s*import\s+(?!type\b)([\s\S]+?)\s+from\s+['"](\.\/[^'"]+)['"];?\s*$/gm;
+  for (const match of rawSource.matchAll(importRe)) {
+    const spec = match[2];
+    const depPath = spec.endsWith('.ets') ? path.resolve(baseDir, spec) : path.resolve(baseDir, `${spec}.ets`);
+    if (!existsSync(depPath)) continue;
+    const depSanitized = neutralizeArkTsLiteralsAndComments(readFileSync(depPath, 'utf8'));
+    for (const [name, body] of collectLocalInterfaces(depSanitized)) {
+      imported.set(name, body);
+    }
+  }
+  return imported;
+}
+
+// 轻量类型契约守门：stripTypeScriptTypes + vm.Script 不做类型检查，类 implements 接口漏声明可选字段
+// （如 NativeDepsHolder 漏 notificationApi）会在 hvigor 真机编译才暴露，这里提前拦截。
+export function verifyArkTsImplementsContract(rawSource, filename = 'module.ets', { repoRoot = DEFAULT_REPO_ROOT } = {}) {
+  const sanitized = neutralizeArkTsLiteralsAndComments(rawSource);
+  const localInterfaces = collectLocalInterfaces(sanitized);
+  const classRe = /\bclass\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s+extends\s+[^{]+?)?\s+implements\s+([^{]+)\{/g;
+  let importedInterfaces = null;
+  for (const match of sanitized.matchAll(classRe)) {
+    const className = match[1];
+    const openIdx = match.index + match[0].lastIndexOf('{');
+    const closeIdx = findMatchingBrace(sanitized, openIdx);
+    if (closeIdx <= openIdx) continue;
+    const classMembers = extractTopLevelMemberNames(sanitized.slice(openIdx + 1, closeIdx));
+    const ifaceNames = match[2].split(',').map(item => item.trim().split('<')[0].trim()).filter(Boolean);
+    for (const ifaceName of ifaceNames) {
+      let ifaceBody = localInterfaces.get(ifaceName);
+      if (!ifaceBody) {
+        if (!importedInterfaces) importedInterfaces = collectRelativeImportedInterfaces(filename, repoRoot);
+        ifaceBody = importedInterfaces.get(ifaceName);
+      }
+      if (!ifaceBody) continue;
+      for (const member of extractTopLevelMemberNames(ifaceBody)) {
+        if (!classMembers.has(member)) {
+          const lineNo = sanitized.slice(0, match.index).split('\n').length;
+          throw new Error(`ArkTS implements 契约缺字段 [arkts-implements-missing-member] (${filename}:${lineNo}): class ${className} implements ${ifaceName} 缺少成员 "${member}"`);
+        }
+      }
+    }
+  }
   return true;
 }
 
@@ -576,13 +727,19 @@ export function bundleConsoleDependencies({ repoRoot = DEFAULT_REPO_ROOT, consol
   return { copied, scanned: seen.size };
 }
 
-function buildIndexPageArkTs() {
+export function buildIndexPageArkTs({ webDebugging = isHarmonyWebDebugEnabled() } = {}) {
   return [
     `// HarmonyOS NEXT Stage 主页面（由 scripts/build-harmony.mjs 在打包工作区合成）：`,
     `// 顶层 Web 承载 rawfile/shell.html 并注册 window.nomotoHarmonyShell，下方 Stack 保活挂载多控制台独立分区 ArkWeb 实例。`,
+    `import { CustomContentDialog } from '@kit.ArkUI';`,
+    `import { common } from '@kit.AbilityKit';`,
     `import { webview } from '@kit.ArkWeb';`,
+    `import { picker } from '@kit.CoreFileKit';`,
     `import { getActiveHarmonyStageRuntime } from '../EntryAbility';`,
     `import { isNativeArkWebController } from '../ConsoleTabPool';`,
+    `import { getHarmonyQueryParam } from '../HarmonyTunnelClient';`,
+    `import { setHarmonyActiveConsoleProvider } from '../NomotoSchemeHandler';`,
+    `import { setHarmonyShareContextProvider } from '../NativeCapabilities';`,
     `import type { ConsoleTabState } from '../ConsoleTabPool';`,
     ``,
     `@Entry`,
@@ -590,9 +747,72 @@ function buildIndexPageArkTs() {
     `struct Index {`,
     `  @State hotTabs: ConsoleTabState[] = [];`,
     `  @State activeConsoleId: string = '';`,
+    `  @State failedConsoleId: string = '';`,
+    `  @State loadErrorText: string = '';`,
     `  @State shellHeight: number | string = '100%';`,
+    `  @State fontScalePercent: number = 100;`,
+    `  @State promptMessage: string = '';`,
+    `  @State promptValue: string = '';`,
     `  private fallbackWebController: webview.WebviewController = new webview.WebviewController();`,
     `  private unsubscribeState?: () => void;`,
+    `  private promptResult: JsResult | null = null;`,
+    `  private promptDialogController: CustomDialogController = new CustomDialogController({`,
+    `    builder: CustomContentDialog({`,
+    `      primaryTitle: '请输入',`,
+    `      contentBuilder: () => { this.buildPromptContent(); },`,
+    `      buttons: [`,
+    `        { value: '取消', action: () => { this.promptResult?.handleCancel(); this.promptResult = null; this.promptDialogController.close(); } },`,
+    `        { value: '确定', action: () => { this.promptResult?.handlePromptConfirm(this.promptValue); this.promptResult = null; this.promptDialogController.close(); } },`,
+    `      ],`,
+    `    }),`,
+    `    onWillDismiss: (action: DismissDialogAction) => {`,
+    `      this.promptResult?.handleCancel();`,
+    `      this.promptResult = null;`,
+    `      action.dismiss();`,
+    `    },`,
+    `  });`,
+    ``,
+    `  @Builder`,
+    `  private buildPromptContent(): void {`,
+    `    Column({ space: 12 }) {`,
+    `      Text(this.promptMessage).fontSize(16).width('100%')`,
+    `      TextInput({ text: this.promptValue })`,
+    `        .onChange((value: string) => { this.promptValue = value; })`,
+    `        .defaultFocus(true)`,
+    `        .width('100%')`,
+    `    }.width('100%')`,
+    `  }`,
+    ``,
+    `  private showConfirm(message: string, result: JsResult, leavePage: boolean = false): void {`,
+    `    let completed = false;`,
+    `    this.getUIContext().showAlertDialog({`,
+    `      message: message || (leavePage ? '离开此页面？' : ''),`,
+    `      autoCancel: false,`,
+    `      primaryButton: { value: leavePage ? '留下' : '取消', action: () => { if (!completed) { completed = true; result.handleCancel(); } } },`,
+    `      secondaryButton: { value: leavePage ? '离开' : '确定', action: () => { if (!completed) { completed = true; result.handleConfirm(); } } },`,
+    `      cancel: () => { if (!completed) { completed = true; result.handleCancel(); } },`,
+    `    });`,
+    `  }`,
+    ``,
+    `  private showAlert(message: string, result: JsResult): void {`,
+    `    let completed = false;`,
+    `    this.getUIContext().showAlertDialog({`,
+    `      message: message,`,
+    `      confirm: { value: '知道了', action: () => { if (!completed) { completed = true; result.handleConfirm(); } } },`,
+    `      cancel: () => { if (!completed) { completed = true; result.handleCancel(); } },`,
+    `    });`,
+    `  }`,
+    ``,
+    `  private showPrompt(message: string, value: string, result: JsResult): void {`,
+    `    if (this.promptResult) {`,
+    `      result.handleCancel();`,
+    `      return;`,
+    `    }`,
+    `    this.promptMessage = message;`,
+    `    this.promptValue = value;`,
+    `    this.promptResult = result;`,
+    `    this.promptDialogController.open();`,
+    `  }`,
     ``,
     `  private resolveShellController(): webview.WebviewController {`,
     `    const rt = getActiveHarmonyStageRuntime();`,
@@ -617,10 +837,22 @@ function buildIndexPageArkTs() {
     `    this.hotTabs = rt.getTabPool().listTabs().filter((item: ConsoleTabState) => item.hot);`,
     `    this.activeConsoleId = rt.getTabPool().getActiveConsoleId() ?? '';`,
     `    this.shellHeight = rt.getShellBarHeightVp();`,
+    `    this.fontScalePercent = Math.round((rt.getNativeBridge().getFontScale() || 1) * 100);`,
     `  }`,
     ``,
     `  aboutToAppear(): void {`,
-    ...(process.env.HARMONY_WEB_DEBUG === '1' ? [`    webview.WebviewController.setWebDebuggingAccess(true); // 仅排错构建（HARMONY_WEB_DEBUG=1），正式包不带`] : []),
+    ...(webDebugging === true ? [`    webview.WebviewController.setWebDebuggingAccess(true); // 仅显式调试构建（NOMOTO_HARMONY_WEB_DEBUG=1），默认 release 关闭`] : []),
+    `    setHarmonyActiveConsoleProvider(() => {`,
+    `      const current = getActiveHarmonyStageRuntime();`,
+    `      return current ? (current.getTabPool().getActiveConsoleId() ?? '') : '';`,
+    `    });`,
+    `    setHarmonyShareContextProvider(() => {`,
+    `      try {`,
+    `        return this.getUIContext().getHostContext() as common.UIAbilityContext;`,
+    `      } catch {`,
+    `        return undefined;`,
+    `      }`,
+    `    });`,
     `    this.syncFromRuntime();`,
     `    const rt = getActiveHarmonyStageRuntime();`,
     `    if (rt) {`,
@@ -631,6 +863,8 @@ function buildIndexPageArkTs() {
     `  }`,
     ``,
     `  aboutToDisappear(): void {`,
+    `    setHarmonyActiveConsoleProvider(null);`,
+    `    setHarmonyShareContextProvider(null);`,
     `    if (this.unsubscribeState) {`,
     `      this.unsubscribeState();`,
     `      this.unsubscribeState = undefined;`,
@@ -644,8 +878,35 @@ function buildIndexPageArkTs() {
     `        controller: this.resolveShellController(),`,
     `      })`,
     `        .javaScriptAccess(true)`,
+    `        .textZoomRatio(this.fontScalePercent)`,
     `        .domStorageAccess(true)`,
     `        .fileAccess(false)`,
+    `        .onConfirm((event) => {`,
+    `          this.showConfirm(String(event?.message ?? ''), event.result);`,
+    `          return true;`,
+    `        })`,
+    `        .onBeforeUnload((event) => {`,
+    `          this.showConfirm(String(event?.message ?? ''), event.result, true);`,
+    `          return true;`,
+    `        })`,
+    `        .onAlert((event) => {`,
+    `          this.showAlert(String(event?.message ?? ''), event.result);`,
+    `          return true;`,
+    `        })`,
+    `        .onPrompt((event) => {`,
+    `          this.showPrompt(String(event?.message ?? ''), String(event?.value ?? ''), event.result);`,
+    `          return true;`,
+    `        })`,
+    `        .onShowFileSelector((event) => {`,
+    `          const context = this.getUIContext().getHostContext() as common.UIAbilityContext;`,
+    `          const docPicker = new picker.DocumentViewPicker(context);`,
+    `          const options = new picker.DocumentSelectOptions();`,
+    `          options.maxSelectNumber = event.fileSelector.getMode() === FileSelectorMode.FileOpenMultipleMode ? 100 : 1;`,
+    `          docPicker.select(options)`,
+    `            .then((uris: Array<string>) => event.result.handleFileList(uris))`,
+    `            .catch(() => event.result.handleFileList([]));`,
+    `          return true;`,
+    `        })`,
     `        .onControllerAttached(() => {`,
     `          const rt = getActiveHarmonyStageRuntime();`,
     `          if (rt) rt.attachShellWebController();`,
@@ -662,8 +923,70 @@ function buildIndexPageArkTs() {
     `              controller: this.resolveTabController(tab),`,
     `            })`,
     `              .javaScriptAccess(true)`,
+    `              .textZoomRatio(this.fontScalePercent)`,
     `              .domStorageAccess(true)`,
     `              .fileAccess(false)`,
+    `              .onConfirm((event) => {`,
+    `                this.showConfirm(String(event?.message ?? ''), event.result);`,
+    `                return true;`,
+    `              })`,
+    `              .onBeforeUnload((event) => {`,
+    `                this.showConfirm(String(event?.message ?? ''), event.result, true);`,
+    `                return true;`,
+    `              })`,
+    `              .onAlert((event) => {`,
+    `                this.showAlert(String(event?.message ?? ''), event.result);`,
+    `                return true;`,
+    `              })`,
+    `              .onPrompt((event) => {`,
+    `                this.showPrompt(String(event?.message ?? ''), String(event?.value ?? ''), event.result);`,
+    `                return true;`,
+    `              })`,
+    `              .onShowFileSelector((event) => {`,
+    `                const context = this.getUIContext().getHostContext() as common.UIAbilityContext;`,
+    `                const docPicker = new picker.DocumentViewPicker(context);`,
+    `                const options = new picker.DocumentSelectOptions();`,
+    `                options.maxSelectNumber = event.fileSelector.getMode() === FileSelectorMode.FileOpenMultipleMode ? 100 : 1;`,
+    `                docPicker.select(options)`,
+    `                  .then((uris: Array<string>) => event.result.handleFileList(uris))`,
+    `                  .catch(() => event.result.handleFileList([]));`,
+    `                return true;`,
+    `              })`,
+    `              .onErrorReceive((event) => {`,
+    `                if (event && event.request && event.request.isMainFrame()) {`,
+    `                  this.failedConsoleId = tab.consoleId;`,
+    `                  this.loadErrorText = event.error ? event.error.getErrorInfo() : '页面加载失败';`,
+    `                }`,
+    `              })`,
+    `              .onLoadIntercept((event) => {`,
+    `                const raw = String(event?.data?.getRequestUrl?.() ?? '');`,
+    `                const prefix = 'nomoto://console/api/scheduling-sessions/';`,
+    `                if (!raw.startsWith(prefix) || !raw.includes('/download')) return false;`,
+    `                const rt = getActiveHarmonyStageRuntime();`,
+    `                if (!rt) return false;`,
+    `                const rest = raw.slice(prefix.length);`,
+    `                const dlIdx = rest.indexOf('/download');`,
+    `                if (dlIdx <= 0) return false;`,
+    `                const sessionId = decodeURIComponent(rest.slice(0, dlIdx));`,
+    `                const relPath = getHarmonyQueryParam(rest.slice(dlIdx + 9), 'path');`,
+    `                if (!relPath) return false;`,
+    `                rt.getShellBridge().downloadArtifact(tab.consoleId, { sessionId: sessionId, path: relPath });`,
+    `                return true;`,
+    `              })`,
+    `              .onDownloadStart((event) => {`,
+    `                const rt = getActiveHarmonyStageRuntime();`,
+    `                const raw = String(event?.url ?? '');`,
+    `                const prefix = 'nomoto://console/api/scheduling-sessions/';`,
+    `                if (rt && raw.startsWith(prefix)) {`,
+    `                  const rest = raw.slice(prefix.length);`,
+    `                  const dlIdx = rest.indexOf('/download');`,
+    `                  if (dlIdx > 0) {`,
+    `                    const sessionId = decodeURIComponent(rest.slice(0, dlIdx));`,
+    `                    const relPath = getHarmonyQueryParam(rest.slice(dlIdx + 9), 'path');`,
+    `                    if (relPath) rt.getShellBridge().downloadArtifact(tab.consoleId, { sessionId: sessionId, path: relPath });`,
+    `                  }`,
+    `                }`,
+    `              })`,
     `              .onControllerAttached(() => {`,
     `                const rt = getActiveHarmonyStageRuntime();`,
     `                if (rt) rt.attachConsoleWebController(tab.consoleId, tab.controller);`,
@@ -674,6 +997,23 @@ function buildIndexPageArkTs() {
     `          },`,
     `          (tab: ConsoleTabState) => tab.partition,`,
     `        )`,
+    `        if (this.failedConsoleId && this.failedConsoleId === this.activeConsoleId) {`,
+    `          Column({ space: 10 }) {`,
+    `            Text('控制台页面加载失败').fontSize(16).fontWeight(FontWeight.Medium)`,
+    `            Text(this.loadErrorText).fontSize(12).fontColor('#607068').maxLines(3)`,
+    `            Button('重新加载').onClick(() => {`,
+    `              this.failedConsoleId = '';`,
+    `              const rt = getActiveHarmonyStageRuntime();`,
+    `              if (rt) rt.getShellBridge().retryTab(this.activeConsoleId);`,
+    `              const tab = this.hotTabs.find(t => t.consoleId === this.activeConsoleId);`,
+    `              if (tab) this.resolveTabController(tab).loadUrl(tab.consoleUrl);`,
+    `            })`,
+    `          }`,
+    `          .width('100%')`,
+    `          .height('100%')`,
+    `          .justifyContent(FlexAlign.Center)`,
+    `          .backgroundColor('#f4f6f8')`,
+    `        }`,
     `      }`,
     `      .layoutWeight(1)`,
     `      .width('100%')`,
@@ -688,11 +1028,12 @@ function buildIndexPageArkTs() {
 
 const HVIGOR_MODEL_VERSION = '6.0.0';
 
-export function stageHarmonyWorkspace({ repoRoot = DEFAULT_REPO_ROOT, stageDir } = {}) {
+export function stageHarmonyWorkspace({ repoRoot = DEFAULT_REPO_ROOT, stageDir, webDebugging = isHarmonyWebDebugEnabled() } = {}) {
   if (!stageDir) throw new Error('stageHarmonyWorkspace 需要提供目标 stageDir');
   rmSync(stageDir, { recursive: true, force: true });
   mkdirSync(stageDir, { recursive: true });
   cpSync(path.join(repoRoot, 'harmony'), stageDir, { recursive: true });
+  verifyPushClientIdMetadata(parseJson5(readFileSync(path.join(stageDir, 'entry/src/main/module.json5'), 'utf8')));
 
   // 真机实测：页面来自 resource://rawfile，ArkWeb 的 CORS 规则拒绝加载 <script type="module">（只允许 arkweb/http(s)/nomoto 等协议），
   // 界面脚本因此从未执行。暂存时把 ESM 的 shell.mjs 转成普通脚本 shell.js（仅去掉顶层 export），并改 html 引用；
@@ -805,7 +1146,7 @@ export function stageHarmonyWorkspace({ repoRoot = DEFAULT_REPO_ROOT, stageDir }
 
   const pagesDir = path.join(stageDir, 'entry/src/main/ets/pages');
   mkdirSync(pagesDir, { recursive: true });
-  writeFileSync(path.join(pagesDir, 'Index.ets'), buildIndexPageArkTs(), 'utf8');
+  writeFileSync(path.join(pagesDir, 'Index.ets'), buildIndexPageArkTs({ webDebugging }), 'utf8');
 
   copyPublicConsoleAssets(
     path.join(repoRoot, 'public'),
@@ -922,6 +1263,7 @@ export async function verifyHarmonyContract({ repoRoot = DEFAULT_REPO_ROOT } = {
   }
 
   const moduleJson = parseJson5(readFileSync(path.join(repoRoot, 'harmony/entry/src/main/module.json5'), 'utf8'));
+  const pushClientId = verifyPushClientIdMetadata(moduleJson);
   const perms = (moduleJson?.module?.requestPermissions || []).map(item => item.name);
   if (JSON.stringify(perms) !== JSON.stringify(ALLOWED_PERMISSIONS)) {
     throw new Error(`module.json5 权限声明不符: ${JSON.stringify(perms)}`);
@@ -946,7 +1288,9 @@ export async function verifyHarmonyContract({ repoRoot = DEFAULT_REPO_ROOT } = {
   // 编译语法与契约行为自检
   compileArkTsSource(readFileSync(path.join(repoRoot, 'harmony/hvigorfile.ts'), 'utf8'), 'harmony/hvigorfile.ts', { repoRoot });
   for (const etsRel of REQUIRED_HARMONY_FILES.filter(f => f.endsWith('.ets'))) {
-    compileArkTsSource(readFileSync(path.join(repoRoot, etsRel), 'utf8'), etsRel, { repoRoot });
+    const etsSource = readFileSync(path.join(repoRoot, etsRel), 'utf8');
+    compileArkTsSource(etsSource, etsRel, { repoRoot });
+    verifyArkTsImplementsContract(etsSource, etsRel, { repoRoot });
   }
 
   // 合成临时 Stage 工作区（严格位于工作区内，禁写 /tmp）并核验所有 $profile/$string/$color/$media 与 pages/Index.ets 完整性
@@ -983,6 +1327,14 @@ export async function verifyHarmonyContract({ repoRoot = DEFAULT_REPO_ROOT } = {
   if (schemeMod.harmonyDevicePath('GET', '/api/devices') !== null) {
     throw new Error('NomotoSchemeHandler 未硬拦截 /api/devices');
   }
+  if (schemeMod.harmonyDevicePath('POST', '/api/dag-runs/dagrun-demo/cancel') !== '/api/mobile/dag-runs/dagrun-demo/cancel') {
+    throw new Error('NomotoSchemeHandler 缺少 POST /api/dag-runs/:id/cancel 白名单映射');
+  }
+  for (const blocked of ['/api/dag-runs/dagrun-demo/slot-release', '/api/dag-runs/dagrun-demo/revive']) {
+    if (schemeMod.harmonyDevicePath('POST', blocked) !== null) {
+      throw new Error(`NomotoSchemeHandler 未硬拦截 ${blocked}`);
+    }
+  }
 
   const nativeMod = await importCompiledArkTs(
     readFileSync(path.join(repoRoot, 'harmony/entry/src/main/ets/NativeCapabilities.ets'), 'utf8'),
@@ -999,15 +1351,60 @@ export async function verifyHarmonyContract({ repoRoot = DEFAULT_REPO_ROOT } = {
     throw new Error('NativeCapabilities 顶层 nomoto://console 守卫异常');
   }
   const bareBridge = nativeMod.createNativeCapabilitiesBridge();
+  await bareBridge.ready;
   const bareAuth = await bareBridge.invoke({ isMainFrame: true, origin: 'nomoto://console' }, 'authenticateBiometric');
-  if (bareAuth?.ok !== false || bareBridge.canAccess() !== false) {
-    throw new Error('NativeCapabilities 默认生物识别未做到 fail-closed');
+  if (bareAuth?.ok !== false || bareBridge.canAccess() !== true || bareBridge.getStartupLockState().enabled !== false) {
+    throw new Error('NativeCapabilities 默认启动锁应为关闭，且生物识别 Kit 不可用时认证本身必须 fail-closed');
+  }
+  const makeMemPrefs = map => ({
+    open: async () => ({
+      get: async (k, d) => (map.has(k) ? map.get(k) : d),
+      put: async (k, v) => { map.set(k, v); },
+      flush: async () => {},
+    }),
+  });
+  const sharedPrefs = new Map();
+  const lockBridge = nativeMod.createNativeCapabilitiesBridge({
+    preferencesApi: makeMemPrefs(sharedPrefs),
+    hasSystemCredential: async () => true,
+    biometricVerify: async () => ({ ok: true, method: 'PIN' }),
+  });
+  await lockBridge.ready;
+  const lockOn = await lockBridge.setDevicePreferences({ isMainFrame: true, origin: 'nomoto://console' }, { startupLockEnabled: true });
+  if (!lockOn?.ok || lockBridge.canAccess() !== true) throw new Error('NativeCapabilities 验证通过后应开启启动锁并直接进入');
+  const lockedCold = nativeMod.createNativeCapabilitiesBridge({ preferencesApi: makeMemPrefs(sharedPrefs) });
+  await lockedCold.ready;
+  if (lockedCold.getStartupLockState().enabled !== true || lockedCold.canAccess() !== false) {
+    throw new Error('NativeCapabilities 开启启动锁后冷启动必须 fail-closed');
+  }
+  await bareBridge.setDevicePreferences({ isMainFrame: true, origin: 'nomoto://console' }, { startupLockEnabled: false });
+  const bareOpAuth = await bareBridge.invoke(
+    { isMainFrame: true, origin: 'nomoto://console' },
+    'authenticateOperationBiometric',
+    { action: 'approve-plan', targetId: 'sess-demo' },
+  );
+  if (bareOpAuth?.ok !== false) {
+    throw new Error('NativeCapabilities 操作级生物识别未做到 fail-closed 或被 biometricEnabled=false 跳过');
+  }
+  const bareNotify = await bareBridge.invoke({ isMainFrame: true, origin: 'nomoto://console' }, 'getNotificationPermission');
+  if (bareNotify?.enabled !== false) {
+    throw new Error('NativeCapabilities 无 NotificationKit 时必须如实返回未开启系统通知');
+  }
+  for (const method of ['getNotificationPermission', 'requestNotificationPermission', 'authenticateOperationBiometric', 'shareArtifact', 'triggerHaptic']) {
+    let blocked = false;
+    try {
+      await bareBridge.invoke({ isMainFrame: false, origin: 'nomoto://console' }, method);
+    } catch {
+      blocked = true;
+    }
+    if (!blocked) throw new Error(`NativeCapabilities 未拦截非顶层 frame 调用 ${method}`);
   }
 
   return {
     ok: true,
     bundleName: EXPECTED_BUNDLE_NAME,
     permissions: perms,
+    pushClientId,
     checkedFiles: REQUIRED_HARMONY_FILES.length,
   };
 }

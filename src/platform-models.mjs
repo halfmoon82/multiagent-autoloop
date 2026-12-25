@@ -202,7 +202,7 @@ function loadSettings(config) {
 // 成本由低到高的偏好清单：只在平台可选模型里挑；挑不到用平台默认模型。只用于「恢复建议值」与首次预填。
 const PREFERENCE = [
   ['deepseek-v4.1-flash', 'hy3', 'haiku', 'glm-5.3-flash', 'qwen3.8-flash'],
-  ['hy4std', 'kimi-for-coding', 'claude-sonnet-5-5', 'sonnet', 'glm-5.3'],
+  ['hy4std', 'k3.2-flash', 'claude-sonnet-5-5', 'sonnet', 'glm-5.3'],
   ['deepseek-v4-pro', 'k3.1-pro', 'opus', 'kimi-k3.1-pro'],
 ];
 export function suggestedSettings(platforms, roles = {}) {
@@ -603,16 +603,51 @@ export async function ensureProjectDagRoutes(config, project, { check } = {}) {
     const policy = readPolicyDoc(config);
     const coordPairs = Object.values(policy.projects || {}).flatMap(section => section.coord ? [section.coord] : []);
     const projects = [...new Set([project, ...raw.rules.filter(rule => rule.when?.types?.some(type => type === dagEventType(rule.cwd, 'dev') || type === dagEventType(rule.cwd, 'review'))).map(rule => rule.cwd)])];
-    const routeNames = new Set(raw.rules.filter(rule => isDagPlatformRule(rule) || projects.some(cwd => rule.when?.types?.some(type => ['dev', 'review'].some(role => type === dagEventType(cwd, role) || TIERS.some(tier => type === dagEventType(cwd, `${role}.${tier}`)))))).map(rule => rule.name));
-    if (readDetours(config).some(item => item.status === 'detoured' && item.rules.some(rule => routeNames.has(rule.name)))) throw new PlatformModelsError('项目 DAG 路由有进行中的频限绕行，恢复后再接入', 409);
     const next = buildRules(raw, settings, { dagProjects: projects, coordPairs, roleOverrides: policy.projects });
+    const detours = readDetours(config);
+    let detoursChanged = false;
+    for (const detour of detours.filter(item => item.status === 'detoured')) {
+      for (const snapshot of [...detour.rules]) {
+        const previous = raw.rules.find(rule => rule.name === snapshot.name);
+        const rebuilt = next.rules.find(rule => rule.name === snapshot.name);
+        if (previous && !rebuilt) throw new PlatformModelsError(`无法保留规则「${snapshot.name}」的频限绕行`, 409);
+        if (!previous || previous.to === rebuilt.to) continue;
+        if (rebuilt.to !== snapshot.originalTo || previous.to !== detour.fallbackAgent || !next.agents[previous.to]) {
+          throw new PlatformModelsError(`无法保留规则「${snapshot.name}」的频限绕行`, 409);
+        }
+        rebuilt.to = previous.to;
+      }
+      for (const role of ['dev', 'review']) for (const tier of [null, ...TIERS]) {
+        const suffix = tier ? `${role}.${tier}` : role;
+        const added = next.rules.find(rule => rule.when?.types?.includes(dagEventType(project, suffix)));
+        if (!added || raw.rules.some(rule => rule.name === added.name) || added.to !== detour.blockedAgent) continue;
+        const matching = detour.rules.find(snapshot => {
+          const old = raw.rules.find(rule => rule.name === snapshot.name);
+          return old?.when?.types?.some(type => projects.some(cwd => type === dagEventType(cwd, suffix)));
+        });
+        if (!matching) continue;
+        const fallback = effectivePolicy({ defaults: settings.roles, projects: policy.projects }, project)[role]?.fallback;
+        const platform = id => { const source = sourceAgentId(id); return parseTierAgent(source)?.platform || source; };
+        if (platform(fallback) !== platform(detour.fallbackAgent) || !next.agents[detour.fallbackAgent]) continue;
+        detour.rules.push({ name: added.name, originalTo: added.to });
+        added.to = detour.fallbackAgent;
+        detoursChanged = true;
+      }
+    }
     if (JSON.stringify(raw) === JSON.stringify(next)) return { changed: false };
     const draft = `${config.rulesFile}.project-${process.pid}-${Date.now()}.json`;
     try {
       writeFileSync(draft, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
       await check(config, draft);
-      copyFileSync(config.rulesFile, `${config.rulesFile}.bak-${Date.now()}-project-wiring`);
+      const backup = `${config.rulesFile}.bak-${Date.now()}-project-wiring`;
+      copyFileSync(config.rulesFile, backup);
       renameSync(draft, config.rulesFile);
+      try {
+        if (detoursChanged) updateDetoursUnlocked(config, () => detours);
+      } catch (error) {
+        copyFileSync(backup, config.rulesFile);
+        throw error;
+      }
       return { changed: true };
     } finally { try { unlinkSync(draft); } catch {} }
   });

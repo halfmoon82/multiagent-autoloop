@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // session-actions 节点浏览器回归（假 Hub + 路由拦截）：
 // 左滑→二次确认→行消失；滑动不触发进入；关闭失败保留原状；设计会话双按钮显隐；授权流程走通
 // （未勾选不可提交、planDigest 原样回传、提交失败不清空勾选）。无 Chromium 时显式跳过。
@@ -63,7 +64,7 @@ async function open(t, { sessions, routes, cards = [], holdReloads = false }) {
   });
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();
@@ -85,9 +86,11 @@ const swipeRow = (page, id, dx) => page.evaluate(([sessionId, delta]) => {
   return row.classList.contains('open');
 }, [id, dx]);
 
-test('浏览器：左滑露出关闭→二次确认→行消失；滑动不进入；失败保留原状并提示；双按钮显隐', { skip: browserSkip }, async t => {
+test('浏览器：左滑露出关闭→直接关闭行消失；运行中分中台/本机轻提示；滑动不进入；失败保留原状并提示；双按钮显隐', { skip: browserSkip }, async t => {
   let live = [
-    { id: 'sess-a', kind: 'normal', project: '/work/p', status: 'idle', prompt: '普通会话 A', updatedAt: '2026-11-24T02:00:00Z' },
+    { id: 'sess-a', kind: 'normal', project: '/work/p', status: 'idle', busy: false, prompt: '普通会话 A', updatedAt: '2026-11-24T02:00:00Z' },
+    { id: 'sess-run-acp', kind: 'normal', project: '/work/p', status: 'running', busy: true, prompt: '本机运行中会话', updatedAt: '2026-11-24T01:40:00Z' },
+    { id: 'sess-run-hub', kind: 'scheduling', project: '/work/p', status: 'running', busy: true, hubSubject: 'scheduling:sess-run-hub', prompt: '中台运行中会话', updatedAt: '2026-11-24T01:20:00Z' },
     { id: 'sess-b', kind: 'design', project: '/work/p', status: 'idle', prompt: '设计会话 B', planApproved: false, updatedAt: '2026-11-24T01:00:00Z' },
     { id: 'sess-c', kind: 'design', project: '/work/p', status: 'idle', prompt: '设计会话 C 已放行', planApproved: true, updatedAt: '2026-11-24T00:30:00Z' },
     { id: 'sess-d', kind: 'normal', project: '/work/p', status: 'idle', prompt: '会失败的会话 D', updatedAt: '2026-11-23T23:00:00Z' },
@@ -97,6 +100,8 @@ test('浏览器：左滑露出关闭→二次确认→行消失；滑动不进�
     sessions: () => live,
     routes: (route, pathname) => {
       if (pathname === '/api/mobile/sessions/sess-a/close') { live = live.filter(item => item.id !== 'sess-a'); return route.fulfill({ json: { id: 'sess-a', status: 'closed' } }); }
+      if (pathname === '/api/mobile/sessions/sess-run-acp/close') { live = live.filter(item => item.id !== 'sess-run-acp'); return route.fulfill({ json: { id: 'sess-run-acp', status: 'closed' } }); }
+      if (pathname === '/api/mobile/sessions/sess-run-hub/close') { live = live.filter(item => item.id !== 'sess-run-hub'); return route.fulfill({ json: { id: 'sess-run-hub', status: 'closed' } }); }
       if (pathname === '/api/mobile/sessions/sess-d/close') return route.fulfill({ status: 409, json: { error: '会话已关闭，请开启新会话' } });
       if (pathname === '/api/mobile/sessions/sess-b/approve-plan') { live = live.map(item => (item.id === 'sess-b' ? { ...item, planApproved: true } : item)); return route.fulfill({ json: { id: 'sess-b', planApproved: true } }); }
       return undefined;
@@ -114,20 +119,30 @@ test('浏览器：左滑露出关闭→二次确认→行消失；滑动不进�
   assert.equal(await swipeRow(page, 'sess-a', -120), true, '左滑后行展开');
   assert.equal(await page.evaluate(() => document.querySelector('[data-view="detail"]').hidden), true, '滑动不进入会话');
 
-  // 第一次点「关闭」只进入确认态，不发请求；第二次才提交。
+  // 单击「关闭」直接提交归档，不再进入「确认关闭」二次确认态。
   await page.waitForTimeout(250);
-  await page.locator('[data-swipe-row="sess-a"] .sessions-close-action').click();
-  assert.equal(await page.locator('[data-swipe-row="sess-a"] .sessions-close-action').textContent(), '确认关闭');
-  assert.equal(posts.filter(item => item.pathname.endsWith('/close')).length, 0);
   await page.locator('[data-swipe-row="sess-a"] .sessions-close-action').click();
   await page.waitForFunction(() => !document.querySelector('[data-swipe-row="sess-a"]'));
   assert.equal(posts.filter(item => item.pathname === '/api/mobile/sessions/sess-a/close').length, 1);
 
-  // 失败：行保留，提示原因。（展开态已在 swipeRow 内同步断言；不再走 rAF 轮询，
+  // 关闭本机运行中 ACP 会话：直接关闭并提示「已归档，进行中的一轮已停止」。
+  assert.equal(await swipeRow(page, 'sess-run-acp', -120), true, '左滑运行中 ACP 行展开');
+  await page.waitForTimeout(250);
+  await page.locator('[data-swipe-row="sess-run-acp"] .sessions-close-action').click();
+  await page.waitForFunction(() => !document.querySelector('[data-swipe-row="sess-run-acp"]'));
+  assert.equal(await page.locator('.sessions-banner-text').textContent(), '已归档，进行中的一轮已停止');
+
+  // 关闭中台运行中会话：直接关闭并提示「已归档，进行中的一轮会继续」。
+  assert.equal(await swipeRow(page, 'sess-run-hub', -120), true, '左滑运行中中台行展开');
+  await page.waitForTimeout(250);
+  await page.locator('[data-swipe-row="sess-run-hub"] .sessions-close-action').click();
+  await page.waitForFunction(() => !document.querySelector('[data-swipe-row="sess-run-hub"]'));
+  assert.equal(await page.locator('.sessions-banner-text').textContent(), '已归档，进行中的一轮会继续');
+
+  // 失败：单击即触发关闭，失败保留行并提示原因。（展开态已在 swipeRow 内同步断言；不再走 rAF 轮询，
   // 避免 close 成功触发的整表重建换新行节点后，轮询永远读不到展开态。）
   assert.equal(await swipeRow(page, 'sess-d', -120), true, '左滑后行展开');
   await page.waitForTimeout(250); // 等 160ms 滑动动画落定，避免点击被 track 遮挡
-  await page.locator('[data-swipe-row="sess-d"] .sessions-close-action').click();
   await page.locator('[data-swipe-row="sess-d"] .sessions-close-action').click();
   await page.waitForFunction(() => /会话已关闭，请开启新会话/.test(document.querySelector('[data-session-id="sess-d"]').closest('.sessions-card-wrap').textContent));
   assert.equal(await page.evaluate(() => Boolean(document.querySelector('[data-swipe-row="sess-d"]'))), true, '失败保留列表原状');

@@ -15,6 +15,9 @@ import {
   isHubFailureNoticeCard,
   isExhaustedEscalation,
   isReescalatedCard,
+  isFallbackPresentedCard,
+  classifyCardSessionScope,
+  buildDecisionCardDedupKey,
 } from './card-router.mjs';
 import { createCardFilterStore, CardFilterError } from './card-filter-store.mjs';
 import {
@@ -194,7 +197,7 @@ function saveSnapshot(file, snapshot) {
 }
 
 export function createCardRouting({
-  persistFile = null, store, postEvent, resolveCard, delegateStore, model, evaluate = defaultEvaluate,
+  persistFile = null, store, postEvent, resolveCard, answerCard = null, delegateStore, model, evaluate = defaultEvaluate,
   now = () => Date.now(), retryAfterMs = DEFAULT_COOLDOWN_MS, coalesceWindowMs = retryAfterMs,
   defaultActive = false, eagerActivate = defaultActive,
   onError = () => {}, resolveProject = null,
@@ -210,6 +213,9 @@ export function createCardRouting({
   const fallbackCards = new Set(); // 已触发防吞卡兜底放行的卡片 id
   const suppressedCardIds = new Set(); // 非门禁劣质卡在退避期或达上限转异常台账后持续隐藏
   const qualityAnomalies = []; // 非门禁劣质卡达退回上限后的调度异常台账
+  const inSessionCards = new Map(); // cardIdStr -> { sessionId, sessionKind, decisionId }
+  const dedupedTodoCards = new Map(); // dupCardIdStr -> primaryCardIdStr
+  const settledDedupHistory = new Map(); // primaryCardIdStr -> Set<dupCardIdStr>
 
   const restoreQualityState = snap => {
     qualityRewritesByOrigin.clear();
@@ -561,9 +567,135 @@ export function createCardRouting({
 
   if (defaultActive && eagerActivate) ensureDefaultActive();
 
+  const isEngineeringHidden = (effectiveCard, current) => {
+    if (current.mode !== 'active') return false;
+    const cardIdStr = String(effectiveCard.id ?? '');
+    const originId = String(effectiveCard.originId ?? effectiveCard.id ?? '');
+    if (
+      isFallbackPresentedCard(effectiveCard)
+      || fallbackCards.has(cardIdStr)
+      || fallbackOrigins.has(originId)
+    ) {
+      return false;
+    }
+    if (suppressedCardIds.has(cardIdStr)) return true;
+    const rules = current.version ? current.rules : DEFAULT_RULES;
+    const evaluated = routeCard(effectiveCard, {
+      rules,
+      mode: 'active',
+      qualityRewriteCount: gateRewriteCountForOrigin(originId),
+    });
+    const lastFailure = failedAt.get(effectiveCard.id);
+    const inBackoff = lastFailure !== undefined && now() - lastFailure < retryAfterMs;
+    return evaluated.route === 'scheduler' && Boolean(evaluated.qualityRejected || isHubFailureNoticeCard(effectiveCard) || inBackoff);
+  };
+
   const routing = {
     store,
     delegateStore: resolvedDelegateStore,
+    // 对账当前开放卡片归属与去重：活跃普通/设计会话选项卡归入会话内并从待办隐藏，重复实施决策卡去重并保持答复关联。
+    reconcileOpenCards(cards = [], { sessions = [], sessionDecisions = null, rawSessions = null } = {}) {
+      ensureDefaultActive();
+      refresh();
+      const current = store.current();
+      inSessionCards.clear();
+      dedupedTodoCards.clear();
+      const primaryByDedupKey = new Map();
+      const visibleTodoCards = [];
+
+      for (const rawCard of Array.isArray(cards) ? cards : []) {
+        if (!rawCard || typeof rawCard !== 'object') continue;
+        if (rawCard.state && rawCard.state !== 'open') continue;
+        if (rawCard.sourceAuditId || String(rawCard.id ?? '').startsWith('audit-')) {
+          visibleTodoCards.push(rawCard);
+          continue;
+        }
+        const effectiveCard = root ? enrichCardFromHubDb(root, rawCard) : rawCard;
+        const cardIdStr = String(effectiveCard.id ?? '');
+        if (!cardIdStr) continue;
+        if (isEngineeringHidden(effectiveCard, current)) continue;
+
+        const scopeInfo = classifyCardSessionScope(effectiveCard, { sessions });
+        if (scopeInfo.scope === 'session' && scopeInfo.liveSession) {
+          if (sessionDecisions && typeof sessionDecisions.hostHubCard === 'function') {
+            const hosted = sessionDecisions.hostHubCard(rawSessions, scopeInfo.liveSession, effectiveCard);
+            if (hosted?.hosted) {
+              inSessionCards.set(cardIdStr, {
+                sessionId: scopeInfo.sessionId,
+                sessionKind: scopeInfo.sessionKind,
+                decisionId: hosted.decisionId,
+              });
+              continue;
+            }
+          } else {
+            inSessionCards.set(cardIdStr, {
+              sessionId: scopeInfo.sessionId,
+              sessionKind: scopeInfo.sessionKind,
+              decisionId: null,
+            });
+            continue;
+          }
+        }
+
+        const dedupKey = buildDecisionCardDedupKey(effectiveCard);
+        if (dedupKey) {
+          const primaryId = primaryByDedupKey.get(dedupKey);
+          if (primaryId && primaryId !== cardIdStr) {
+            dedupedTodoCards.set(cardIdStr, primaryId);
+            let group = settledDedupHistory.get(primaryId);
+            if (!group) {
+              group = new Set();
+              settledDedupHistory.set(primaryId, group);
+              while (settledDedupHistory.size > MAX_INCIDENTS) {
+                settledDedupHistory.delete(settledDedupHistory.keys().next().value);
+              }
+            }
+            group.add(cardIdStr);
+            continue;
+          }
+          primaryByDedupKey.set(dedupKey, cardIdStr);
+        }
+        visibleTodoCards.push(effectiveCard);
+      }
+
+      const implementationCards = sessionDecisions && typeof sessionDecisions.reconcileImplementationTodos === 'function'
+        ? sessionDecisions.reconcileImplementationTodos(sessions, visibleTodoCards)
+        : [];
+
+      return {
+        inSessionCardIds: [...inSessionCards.keys()],
+        dedupedCardIds: [...dedupedTodoCards.keys()],
+        implementationCards,
+      };
+    },
+    async settleLinkedCards(cardId, { action, payload = {} } = {}) {
+      const target = String(cardId ?? '');
+      if (!target) return [];
+      const linked = new Set(settledDedupHistory.get(target) || []);
+      if (dedupedTodoCards.has(target)) {
+        const primary = dedupedTodoCards.get(target);
+        if (primary && primary !== target) linked.add(primary);
+        for (const sib of settledDedupHistory.get(primary) || []) {
+          if (sib !== target) linked.add(sib);
+        }
+      }
+      for (const [dupId, primaryId] of dedupedTodoCards.entries()) {
+        if (primaryId === target && dupId !== target) linked.add(dupId);
+      }
+      for (const dupId of linked) {
+        dedupedTodoCards.delete(dupId);
+        if (action === 'answer' && typeof answerCard === 'function') {
+          try { await answerCard(dupId, payload); } catch { /* 409 或已收口忽略 */ }
+        } else if ((action === 'resolve' || action === 'delegate') && typeof resolveCard === 'function') {
+          const reason = action === 'delegate'
+            ? `已随同源决策卡 #${target} 一并退回调度处理`
+            : String(payload?.reason || `已随同源决策卡 #${target} 一并结案`);
+          try { await resolveCard(dupId, reason); } catch { /* 409 或已收口忽略 */ }
+        }
+      }
+      settledDedupHistory.delete(target);
+      return [...linked];
+    },
     // 对一批 open 卡路由；返回已自动退回的卡 id。单卡失败不影响其他卡；并发调用合并，防止重叠轮询重复派发。
     async routeOpenCards(cards = []) {
       if (running) return running;
@@ -598,6 +730,8 @@ export function createCardRouting({
         fallbackCardIds: [...fallbackCards],
         fallbackOriginIds: [...fallbackOrigins],
         suppressedCardIds: [...suppressedCardIds],
+        inSessionCardIds: [...inSessionCards.keys()],
+        dedupedCardIds: [...dedupedTodoCards.keys()],
         backoffIds: [...failedAt].filter(([, at]) => now() - at < retryAfterMs).map(([id]) => String(id)),
         qualityRewritesByOrigin: Object.fromEntries(qualityRewritesByOrigin),
         qualityAnomalies: qualityAnomalies.slice(-RECENT_DECISIONS),
@@ -606,8 +740,6 @@ export function createCardRouting({
     shouldHideCard(card) {
       ensureDefaultActive();
       refresh();
-      const current = store.current();
-      if (current.mode !== 'active') return false;
       if (!card || typeof card !== 'object') return false;
       if (card.state && card.state !== 'open') return false;
       if (card.sourceAuditId || String(card.id ?? '').startsWith('audit-')) return false;
@@ -615,24 +747,14 @@ export function createCardRouting({
       const cardIdStr = String(effectiveCard.id ?? '');
       const originId = String(effectiveCard.originId ?? effectiveCard.id ?? '');
       if (
-        effectiveCard.fallbackPresented === true
+        isFallbackPresentedCard(effectiveCard)
         || fallbackCards.has(cardIdStr)
         || fallbackOrigins.has(originId)
-        || String(effectiveCard.title ?? '').includes('系统兜底呈报')
-        || String(effectiveCard.text ?? '').includes('系统兜底呈报')
       ) {
         return false;
       }
-      if (suppressedCardIds.has(cardIdStr)) return true;
-      const rules = current.version ? current.rules : DEFAULT_RULES;
-      const evaluated = routeCard(effectiveCard, {
-        rules,
-        mode: 'active',
-        qualityRewriteCount: gateRewriteCountForOrigin(originId),
-      });
-      const lastFailure = failedAt.get(effectiveCard.id);
-      const inBackoff = lastFailure !== undefined && now() - lastFailure < retryAfterMs;
-      return evaluated.route === 'scheduler' && Boolean(evaluated.qualityRejected || isHubFailureNoticeCard(effectiveCard) || inBackoff);
+      if (inSessionCards.has(cardIdStr) || dedupedTodoCards.has(cardIdStr)) return true;
+      return isEngineeringHidden(effectiveCard, store.current());
     },
     decorateHumanCard(card) {
       if (!card || typeof card !== 'object') return card;
@@ -725,6 +847,7 @@ export function getCardRouting(config, overrides = {}) {
       persistFile: path.join(key, 'card-router', 'store.json'),
       postEvent: event => hubRequest(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
       resolveCard: (cardId, reason) => hubRequest(config, `/v1/cards/${cardId}/resolve`, { method: 'POST', body: { reason } }),
+      answerCard: (cardId, body) => hubRequest(config, `/v1/cards/${cardId}/answer`, { method: 'POST', body }),
       root: key,
       projectRoots: config.projectRoots,
       rulesFile: config.rulesFile || null,

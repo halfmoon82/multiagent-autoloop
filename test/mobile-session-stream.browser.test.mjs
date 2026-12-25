@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // 流式输出回归：运行中 liveText 气泡可见；轮次结束后最终消息必须留在转录里，不得被前端吞掉。
 // 真机反馈（2026-11-25）：流式有，但「输出完之后马上会被前端给吞掉」。
 import test from 'node:test';
@@ -61,7 +62,7 @@ test('浏览器：流式气泡运行中可见，轮次结束后最终消息留�
     window.AutoloopBiometric = { async verify() { return true; } };
   });
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

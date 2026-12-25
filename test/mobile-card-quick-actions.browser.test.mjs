@@ -1,10 +1,11 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // card-quick-actions 浏览器回归（假 Hub + 浏览器内写客户端）：
 // 浏览器加载移动端写客户端 → 点按等价调用 delegateCard → 真实设备鉴权服务端 → Hub 调度事件 →
 // 卡片进待代理决策列表；Hub 不可用时浏览器收到可读重试文案，原卡保留不结案。
 // 无 Chromium 时显式跳过。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from '@playwright/test';
@@ -27,6 +28,10 @@ test('浏览器：退回调度入待代理列表，Hub 不可用时可读重试�
   const events = [];
   const resolves = [];
   const root = mkdtempSync(path.join(tmpdir(), 'card-quick-actions-browser-'));
+  const project = mkdtempSync(path.join(tmpdir(), 'card-quick-project-'));
+  mkdirSync(path.join(project, '.git'));
+  for (const card of cards) card.project = project;
+  t.after(() => rmSync(project, { recursive: true, force: true }));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const hub = await fakeHub((req, res, body) => {
     let payload = {};
@@ -47,7 +52,7 @@ test('浏览器：退回调度入待代理列表，Hub 不可用时可读重试�
   const delegateStore = createCardDelegateStore({ file: path.join(root, 'card-delegates.json') });
   const server = createConsoleServer({
     hubUrl: hub.url, ownerKey: 'owner-key', sourceKey: 'source-key', host: '127.0.0.1',
-    root, deviceAuth, cardDelegateStore: delegateStore, projectRoots: [root],
+    root, deviceAuth, cardDelegateStore: delegateStore, projectRoots: [project],
   });
   const url = await listen(server);
   const browser = await chromium.launch({ headless: true });
@@ -82,14 +87,20 @@ test('浏览器：退回调度入待代理列表，Hub 不可用时可读重试�
 test('浏览器 DOM：待办卡三操作可见，点退回调度出提示并入待代理列表，失败就地保留', { skip: browserSkip }, async t => {
   const cards = [
     { id: 71, title: '退回我', state: 'open', options: ['同意', '拒绝'], project: '/work/p' },
-    { id: 72, title: '已处理我', state: 'open', options: ['同意'], project: '/work/p' },
-    { id: 73, title: '结案我', state: 'open', options: ['同意'], project: '/work/p' },
-    { id: 74, title: '失败卡', state: 'open', options: ['同意'], project: '/work/p' },
+    { id: 72, title: '已处理我', state: 'open', options: ['同意', '暂缓'], project: '/work/p' },
+    { id: 73, title: '结案我', state: 'open', options: ['同意', '暂缓'], project: '/work/p' },
+    { id: 74, title: '失败卡', state: 'open', options: ['同意', '暂缓'], project: '/work/p' },
   ];
   const events = [];
   const resolves = [];
   const root = mkdtempSync(path.join(tmpdir(), 'card-quick-actions-dom-'));
   const profile = mkdtempSync(path.join(tmpdir(), 'card-quick-actions-dom-profile-'));
+  const project = mkdtempSync(path.join(tmpdir(), 'card-quick-dom-project-'));
+  mkdirSync(path.join(project, '.git'));
+  for (const card of cards) card.project = project;
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
   t.after(() => {
     rmSync(root, { recursive: true, force: true });
     rmSync(profile, { recursive: true, force: true });
@@ -117,7 +128,7 @@ test('浏览器 DOM：待办卡三操作可见，点退回调度出提示并入�
   const delegateStore = createCardDelegateStore({ file: path.join(root, 'card-delegates.json') });
   const server = createConsoleServer({
     hubUrl: hub.url, ownerKey: 'owner-key', sourceKey: 'source-key', host: '127.0.0.1',
-    root, deviceAuth, cardDelegateStore: delegateStore, projectRoots: [root],
+    root, deviceAuth, cardDelegateStore: delegateStore, projectRoots: [project], rulesFile,
   });
   const url = await listen(server);
   let browser;
@@ -142,7 +153,7 @@ test('浏览器 DOM：待办卡三操作可见，点退回调度出提示并入�
   });
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();
@@ -169,6 +180,8 @@ test('浏览器 DOM：待办卡三操作可见，点退回调度出提示并入�
   await page.locator('[data-card-id="72"] [data-card-quick="mark-handled"]').click();
   await page.waitForFunction(() => !document.querySelector('[data-card-id="72"]'));
   await page.locator('[data-card-id="73"] [data-card-quick="resolve"]').click();
+  await page.locator('[data-card-id="73"] [data-inline-prompt="resolve"]').waitFor({ state: 'visible' });
+  await page.locator('[data-card-id="73"] [data-inline-prompt-confirm]').click();
   await page.waitForFunction(() => !document.querySelector('[data-card-id="73"]'));
   assert.deepEqual(resolves.filter(item => item.id === 72 || item.id === 73), [
     { id: 72, reason: '已处理' },

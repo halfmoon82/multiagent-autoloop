@@ -1,7 +1,7 @@
 // DAG 节点卡住发现（无模型）：读 dag-runs 根 run 的节点持续报错（控制器记的 errorSince/errorCount），
 // 同一错误持续超过阈值时，给调度会话通道投一条 scheduling.message，交由调度方诊断与自愈。
 // 只用中台原生 POST /v1/events；事件 ID 按「链 + 节点 + 首次报错时间」确定，中台对重复 ID 不重复执行，
-// 同一次卡住最多唤醒一次；错误变了或恢复后再卡，首次时间变化才会再唤醒。
+// 普通卡住只唤醒一次；patchWait 按冷却间隔持续提醒，事件 ID 另带提醒序号。
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -11,6 +11,7 @@ import { hubRequest } from './hub.mjs';
 import { createRunStore, isTerminal, ROOT_NODE, MAX_ATTEMPTS, belongsToRoot, effectiveAttempt, rootIdentity } from './dag-run.mjs';
 import { reviveNode } from './dag-controller.mjs';
 import { createBlockedEvidence, authorizationSessionId, isSchedulingSessionLive } from './dag-runtime.mjs';
+import { readHubSnapshotState } from './card-closeout.mjs';
 
 export const STALL_THRESHOLD_MS = 10 * 60 * 1000;
 export const CLAIMED_STALL_THRESHOLD_MS = 30 * 60 * 1000; // claimed 是 worker 在跑，正常长任务可能超 10 分钟，阈值放宽到 30 分钟
@@ -112,6 +113,7 @@ export function createSentStore({ file, load = true } = {}) {
   if (load) read();
   return {
     has(id) { return sent.has(id); },
+    values() { return sent.values(); },
     add(id) {
       if (sent.has(id)) return;
       read(); // 先并入别的持有者写进磁盘的 ID，减少同一文件两个写者的丢更新
@@ -621,9 +623,9 @@ export function findDagWaitingNeedsReview(runs, { now = Date.now(), thresholdMs 
   return stalled;
 }
 
-// 零登记补丁等待短宽限（#1139）：integration-review 进入 patchWait 且 patches 为空、主干未前推满 5 分钟即唤醒调度会话接手。
+// 补丁等待短宽限：默认保留零登记查询口径，巡检同时覆盖已登记但尚未解除的 patchWait。
 export const PATCH_WAIT_GRACE_MS = 5 * 60 * 1000;
-export function findDagPatchWaitUnregistered(runs, { now = Date.now(), thresholdMs } = {}) {
+export function findDagPatchWaitUnregistered(runs, { now = Date.now(), thresholdMs, includeRegistered = false } = {}) {
   const stalled = [];
   for (const run of runs || []) {
     if (!run || run.nodeId !== ROOT_NODE || isTerminal(run.status) || run.publish?.cancelRequested) continue;
@@ -632,7 +634,8 @@ export function findDagPatchWaitUnregistered(runs, { now = Date.now(), threshold
       const waitRunId = node.waiting.runId;
       const registered = (run.publish?.reworkPatches?.[nodeId] || []).filter(p => p && (!waitRunId || p.waitRunId === waitRunId));
       const waitingPatches = Array.isArray(node.waiting.patches) ? node.waiting.patches.filter(Boolean) : [];
-      if (registered.length > 0 || waitingPatches.length > 0) continue;
+      const patches = registered.length ? registered : waitingPatches;
+      if (patches.length && !includeRegistered) continue;
       const since = Number.isFinite(node.waiting.parkedAt)
         ? node.waiting.parkedAt
         : (Number.isFinite(node.waiting.at) ? node.waiting.at : null);
@@ -644,6 +647,12 @@ export function findDagPatchWaitUnregistered(runs, { now = Date.now(), threshold
       const anchor = String(node.waiting.anchorMainSha || node.waiting.reviewedBase || node.waiting.head || '').trim() || '未知';
       const rawReason = node.waiting.reason || node.waiting.statusReason || '';
       const mins = Math.max(1, Math.round((now - since) / 60000));
+      const patchStatus = redactError(patches.length
+        ? `${patches.map(p => `PR #${p.prNumber}（${p.state || '状态未知'}）`).join('、')}；${node.waiting.statusReason || '尚待控制器核实合并与审阅状态'}`
+        : (node.waiting.statusReason || '尚未登记修复 PR（patches 为空）'));
+      const signature = `patchWait:${since}:${createHash('sha256').update(JSON.stringify({
+        waitRunId, patches, status: node.waiting.statusReason || '',
+      })).digest('hex')}`;
       stalled.push({
         runId: run.runId,
         planId: run.planId,
@@ -652,9 +661,12 @@ export function findDagPatchWaitUnregistered(runs, { now = Date.now(), threshold
         state: 'waiting',
         since,
         count: 1,
-        patchWaitUnregistered: true,
+        patchWait: true,
+        patchWaitUnregistered: patches.length === 0,
+        patchStatus,
+        patchSignature: signature,
         anchorMainSha: anchor,
-        error: redactError(`整合审阅节点 ${nodeId} 处于零登记补丁等待（patchWait，patches:[]，锚点主干 ${anchor}）已满 ${mins} 分钟，既无补丁登记且主干未前推${rawReason ? `（${rawReason}）` : ''}`),
+        error: redactError(`整合审阅节点 ${nodeId} 处于补丁等待（patchWait，锚点主干 ${anchor}）已满 ${mins} 分钟；${patchStatus}${rawReason ? `（${rawReason}）` : ''}`),
       });
     }
   }
@@ -828,27 +840,35 @@ export function createProgressNotifier({
   };
 }
 
+function stallEventId(stall) {
+  return `console:dag-stall:${seg(stall.runId)}:${seg(stall.nodeId)}:${stall.since}`;
+}
+
 export function buildStallEvent(stall, now = Date.now(), options = {}) {
   const rootRun = options.rootRun || stall.rootRun || (stall.authorizationBasis ? { runId: stall.runId, publish: { authorizationBasis: stall.authorizationBasis } } : null);
   const target = resolveWakeTarget(rootRun, options);
   const safeError = redactError(stall.error);
-  const current = stall.controllerStalled
-    ? normalizeFailureSignature({ error: safeError })
-    : resolveNodeFailureSignature({
-      rootRun,
+  const current = stall.patchWait
+    ? { signature: stall.patchSignature, label: stall.patchStatus }
+    : stall.controllerStalled
+      ? normalizeFailureSignature({ error: safeError })
+      : resolveNodeFailureSignature({
+        rootRun,
+        nodeId: stall.nodeId,
+        fallbackError: safeError,
+        verifyResult: stall.verifyResult,
+        tests: stall.tests,
+        runs: options.runs,
+      });
+  const repeat = options.repeat || (stall.patchWait && !options.wakeHistory
+    ? { count: options.reminderCount || 1, signature: current.signature, label: current.label }
+    : computeNodeRepeat({
+      rootRun: rootRun || { runId: stall.runId },
       nodeId: stall.nodeId,
-      fallbackError: safeError,
-      verifyResult: stall.verifyResult,
-      tests: stall.tests,
+      current,
       runs: options.runs,
-    });
-  const repeat = options.repeat || computeNodeRepeat({
-    rootRun: rootRun || { runId: stall.runId },
-    nodeId: stall.nodeId,
-    current,
-    runs: options.runs,
-    wakeHistory: options.wakeHistory,
-  });
+      wakeHistory: options.wakeHistory,
+    }));
   const repeatLine = formatRepeatAnnotation(repeat);
   const recentWakes = target.live
     ? null
@@ -857,12 +877,16 @@ export function buildStallEvent(stall, now = Date.now(), options = {}) {
   const minutes = Math.max(1, Math.round((now - stall.since) / 60000));
   const text = [
     `DAG 节点卡住：链 ${stall.runId}（计划 ${stall.planId}）的节点 ${stall.nodeId}（状态 ${stall.state ?? '未知'}）`,
+    ...(stall.patchWait ? [
+      `补丁等待第 ${options.reminderCount || 1} 次提醒；已停靠约 ${minutes} 分钟。当前补丁 PR 状态：${stall.patchStatus}`,
+      ...(repeat.count >= 3 ? ['连续提醒 3 次或以上仍无进展，需要换打法：改派 Agent、换模型或拆小修复任务，勿原样重派。'] : []),
+    ] : []),
     stall.controllerStalled
       ? `自 ${new Date(stall.since).toISOString()} 起控制器超过 ${minutes} 分钟没有推进（心跳未刷新），本进程内所有 DAG 可能一起停摆。`
       : stall.claimedStall
         ? `自 ${new Date(stall.since).toISOString()} 起 worker 已接单（claimed）超过 ${minutes} 分钟未回执，控制器不会自动重试。`
-        : stall.patchWaitUnregistered
-          ? `自 ${new Date(stall.since).toISOString()} 起整合审阅节点停靠在零登记补丁等待（patchWait，patches:[]）已约 ${minutes} 分钟，主干尚未前推且无修复 PR 登记，已达短宽限阈值。`
+        : stall.patchWait
+          ? `自 ${new Date(stall.since).toISOString()} 起整合审阅节点停靠在补丁等待（patchWait）已约 ${minutes} 分钟，控制器仍未核实全部补丁合入，需调度会话接手。`
           : stall.waitingReview
             ? `节点停在 waiting 已约 ${minutes} 分钟，回执报告的到期时间已过去或距今超过 4 小时（远期停靠）——阻塞条件可能已解除或等待理由不成立，控制器不会自己判断。`
             : stall.waitingDormant
@@ -874,8 +898,8 @@ export function buildStallEvent(stall, now = Date.now(), options = {}) {
     '请按调度契约处理：先定位根因（读控制台 dag-runs 状态与相关源码/配置），工程问题自行修复或派 worker 修复并做最小验证；',
     stall.controllerStalled
       ? '先看控制台进程与控制台日志确认卡在哪一步（槽位恢复/外部调用/Hub 探测）；进程还在但一轮 tick 挂住时，重启控制台可恢复，但会中断正在跑的会话，须先记录影响并如实汇报。核实后本轮结束。'
-      : stall.patchWaitUnregistered
-        ? '请主调度会话立即接手：核对阻断项后在隔离 worktree 开修复 PR 并经 sched.command 的 dag.register_patch 登记到 patches[]，或合入主干修复后由控制器自动复审，或确认后调用 POST /api/dag-runs/<runId>/revive（reason=change-approach）。核实后本轮结束。'
+      : stall.patchWait
+        ? '请主调度会话立即接手：核对修复 PR 的审阅、CI 与合并状态；尚未登记则在隔离 worktree 开修复 PR 并经 sched.command 的 dag.register_patch 登记到 patches[]，修复合入后由控制器自动复审，或调用 POST /api/dag-runs/<runId>/revive（reason=change-approach）换打法。冷却后仍停靠将再次提醒。核实后本轮结束。'
         : stall.waitingReview
           ? '核实阻塞条件是否已满足：已满足则调用 POST /api/dag-runs/<runId>/revive（body 带 nodeId、reason=blocked-resolved）让控制器重派；未满足就说明下一步与预计时间，本轮不必 revive（同一次停靠只叫醒一次）。需要用户决策的升级发卡。核实后本轮结束。'
         : stall.state === 'gated'
@@ -899,7 +923,7 @@ export function buildStallEvent(stall, now = Date.now(), options = {}) {
     ...(recentWakes !== null ? { recentWakes } : {}),
   };
   const event = {
-    id: `console:dag-stall:${seg(stall.runId)}:${seg(stall.nodeId)}:${stall.since}`,
+    id: `${stallEventId(stall)}${stall.patchWait ? `:reminder:${options.reminderCount || 1}` : ''}`,
     subject: target.live ? `scheduling:${seg(target.sessionId)}` : `scheduling:dag-stall:${seg(stall.runId)}`,
     type: 'scheduling.message',
     summary: `DAG 节点卡住：${stall.nodeId}`.slice(0, 80),
@@ -945,6 +969,19 @@ export async function sweepDagStalls({
   // 代价是同一链的其他故障要等冷却过去才报；收益是正常抖动不会连环烧一轮调度会话。
   const cooled = runId => Number.isFinite(lastWoke.get(runId)) && now - lastWoke.get(runId) < cooldownMs;
   const deliver = async item => {
+    let reminderCount;
+    if (item.patchWait) {
+      const baseId = stallEventId(item);
+      reminderCount = sent.has(baseId) ? 2 : 1; // 兼容升级前已唤醒一次的固定 ID。
+      for (const id of sent.values?.() || []) {
+        if (!id.startsWith(`${baseId}:reminder:`)) continue;
+        const ordinal = Number(id.slice(`${baseId}:reminder:`.length));
+        if (Number.isSafeInteger(ordinal)) reminderCount = Math.max(reminderCount, ordinal + 1);
+      }
+      // 历史记录已持久化，重启后同样按最后一次成功唤醒维持冷却。
+      const recent = historyStore?.recent?.(item.runId, WAKE_HISTORY_PER_RUN) || [];
+      if (recent.some(wake => now - Date.parse(wake.at) < cooldownMs)) return;
+    }
     const event = buildStallEvent(item, now, {
       rootRun: rootsById.get(item.runId) || null,
       runs,
@@ -952,6 +989,7 @@ export async function sweepDagStalls({
       schedulingSessions,
       isSessionLive,
       wakeHistory: historyStore,
+      reminderCount,
     });
     if (sent.has(event.id) || cooled(item.runId)) return;
     try {
@@ -975,7 +1013,7 @@ export async function sweepDagStalls({
     }
   };
   for (const node of findDagControllerStalled(runs, { directory, now })) await deliver(node);
-  for (const node of findDagPatchWaitUnregistered(runs, { now, ...(patchWaitGraceMs !== undefined ? { thresholdMs: patchWaitGraceMs } : {}) })) await deliver(node);
+  for (const node of findDagPatchWaitUnregistered(runs, { now, includeRegistered: true, ...(patchWaitGraceMs !== undefined ? { thresholdMs: patchWaitGraceMs } : {}) })) await deliver(node);
   for (const node of findDagWaitingNeedsReview(runs, { now })) await deliver(node);
   for (const stall of findDagStalls(runs, { now, thresholdMs })) await deliver(stall);
   for (const node of await findDagClaimedStalls(runs, { now, thresholdMs: CLAIMED_STALL_THRESHOLD_MS, workerActivity })) await deliver(node);
@@ -987,7 +1025,7 @@ export async function sweepDagStalls({
 
 // 周期巡检器：同 chain-closeout 模式，显式 start 才轮询，句柄 unref，单轮不重叠。
 export function createDagStallSweeper({ config, directory = path.join(config.root, 'dag-runs'), intervalMs = 5 * 60 * 1000,
-  thresholdMs = STALL_THRESHOLD_MS, hub = hubRequest, log = console.log, setTimer = setInterval, clearTimer = clearInterval,
+  thresholdMs = STALL_THRESHOLD_MS, hub = hubRequest, fetchState, log = console.log, setTimer = setInterval, clearTimer = clearInterval,
   sent = null, workerActivity = undefined, selfHeal = true, inspectDelivery = inspectNodeDelivery, revive = null,
   blockedEvidence = null, schedulingSessions = null, isSessionLive = null, wakeHistory = null } = {}) {
   // worker 存活证据（本机中台才看得到）：默认读 <运行目录>/worker/runs/<轮次号>-*/ 的最新文件时间。
@@ -999,7 +1037,7 @@ export function createDagStallSweeper({ config, directory = path.join(config.roo
   const post = event => hub(config, '/v1/events', { method: 'POST', body: event, auth: 'source' });
   const hasHub = Boolean(config?.hubUrl);
   const readHubEvent = hasHub ? eventNo => hub(config, `/v1/events/${encodeURIComponent(eventNo)}`, { auth: 'source' }) : null;
-  const readHubState = hasHub ? () => hub(config, '/v1/state') : null;
+  const readHubState = hasHub ? (fetchState || (() => readHubSnapshotState(config, { hub, log: line => log(line) }))) : null;
   // 每条链最近一次唤醒时刻：跨轮次保留，30 分钟冷却才成立（进程重启重置，最坏是多叫一次）。
   const lastWoke = new Map();
   let timer = null; let running = false;
@@ -1501,7 +1539,7 @@ export async function sweepDagSelfHeal({
       ? createBlockedEvidence({
         config: {},
         request: async (_cfg, url) => {
-          if (url === '/v1/state') {
+          if (url === '/healthz' || url === '/v1/state') {
             if (typeof readHubState !== 'function') throw new Error('缺少 readHubState');
             return readHubState();
           }

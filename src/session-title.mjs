@@ -48,7 +48,7 @@ export function originalPromptText(value) {
   return text;
 }
 
-function redactTitle(value) {
+export function redactTitle(value) {
   const text = String(value ?? '')
     .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g, '[已隐藏]')
     .replace(/(["']?\b(?:[\w-]*(?:token|password|secret|api[_-]?key)|passphrase|private[_-]?key|credentials?|authorization)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/gi, '$1[已隐藏]')

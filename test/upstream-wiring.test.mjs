@@ -47,9 +47,9 @@ test('installed upstream worker runs four subjects, queues fifth and serializes 
       async result(run, token, body) { results.push(run); return hub.execute('finish', [run, token, body]); },
     } });
     for (let n = 0; n < 5; n++) await worker.tick();
-    assert.equal(worker.entries().length, 4);
+    assert.equal((await worker.entries()).length, 4);
     assert.equal(queries.at(-1).capacity, false);
-    const live = worker.entries();
+    const live = await worker.entries();
     assert.equal(new Set(live.map(entry => entry.job.context.events[0].subject)).size, 4);
     ingest('during-running', 'session-1');
     assert.equal(hub.execute('claimNext', ['local', 'fifth-while-four']), null);

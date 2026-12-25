@@ -34,7 +34,7 @@
 | `src/hub.mjs` | Autoloop Hub 请求、超时和错误转换 | 路由级参数校验、任意 URL 代理 |
 | `src/rules.mjs` | 规则表单转换、草稿校验和原子替换 | Agent 权限定义、目标项目执行 |
 | `src/scheduling-session.mjs` | 本地 Codex/已登记 ACP 会话启动、模式核验、状态与关闭 | 浏览器直接启动进程、绕过控制台权限矩阵 |
-| `src/ponytail-guide.mjs` | 开发/设计/审阅三段纯提示词契约（最小完备改动、复用阶梯、实证审阅与 P3 精简边界） | 运行时副作用、UI 开关、权限裁定、上游内核改写 |
+| `src/ponytail-guide.mjs` | 开发/设计/审阅与上下文/工具调用纪律纯提示词契约（最小完备改动、复用阶梯、实证审阅与 P3 精简边界、跨平台上下文效率） | 运行时副作用、UI 开关、权限裁定、上游内核改写 |
 | `src/session-permission.mjs` / `src/session-codex-home.mjs` | 按 kind 的权限裁定矩阵；会话专用 CODEX_HOME（强制 on-request） | 不继承用户全局 approval_policy，不信任提示词护栏 |
 | `src/session-archive.mjs` | 调度会话写穿存档（console-sessions/）与继续提示词拼装 | ACP 进程恢复、会话业务逻辑 |
 | `src/protected-push.mjs` | 文档级小修直推 main/master 的 git 证据核验（docs/** 与根 Markdown，fail closed） | 权限矩阵裁定、feature 分支推送放行 |
@@ -105,6 +105,7 @@ npm test
 npm run test:browser
 ```
 
+- 本仓 macOS 的 `.worktrees/<任务名>` 开发、PR 审阅和返工先直接运行 `npm test`，入口会从匹配的 DAG 缓存克隆独立依赖。单跑 `node --test` 或浏览器测试前可执行 `node scripts/worktree-deps.mjs`。不要例行先跑 `npm ci` 或 `npm install`，它们会重建大文件。缓存缺失或依赖变化时才在自己的工作树独立安装，已有共享软链不得原地重装。CI、发布和主 checkout 的安装流程不变。
 - 纯逻辑和 API 修改至少运行 `npm test`。
 - UI、交互或安全响应头修改同时运行浏览器回归。
 - CI 使用 Node.js 24 和 `npm ci`，不得依赖本机私有状态。
@@ -117,6 +118,7 @@ npm run test:browser
 - `main` 是稳定线；功能开发使用 `feat/<topic>`，修复使用 `fix/<topic>`。
 - 小步原子提交，提交信息说明架构意图和验证证据；不把无关格式化混入行为修改。
 - 并行 AI 修改使用独立 worktree；不得同时编辑同一目录。
+- 普通会话遇到大任务应自行拆批持续推进，获授权且具备能力时可派 worker；不得仅凭预估容量不足停止或让用户决定工程分档。确实无法完成时如实报告已完成、障碍和未验证项；DAG worker 依派发回执契约向调度侧反馈。
 - 派发必开 worktree（硬约束，2026-11-14 多起共享 checkout 碰撞事故后确立）：任何 worker 会话（AI 开发/改造任务）必须先 `git worktree add .worktrees/<任务名> -b feat/<topic>` 开局（任务名 kebab-case ASCII）、在 worktree 内开发与提交，禁止在共享 checkout（仓库主 checkout）直接开发；监工派发 prompt 必须显式写入该指令；主 checkout 常驻 main，只保留给控制台服务运行与文档级小修。会话收尾须回收 worktree（合并后 archive/remove）。违反此约束造成的碰撞（分支被切走、垃圾文件混入提交、服务部署被堵）由当事会话负责清理。
 - 会话内命令 cwd 纪律（2026-12-02 主人多次被确认卡打扰后确立）：worker/审阅等被派发会话的所有命令 cwd 必须落在项目工作区内——审阅用 detached worktree 也建在 `.worktrees/` 下，临时文件写 worktree 内或项目内临时路径，不写 `/tmp`；命令不串链（串链触发 mutating 剥离预授权）。cwd 越出项目工作区会命中控制台权限层 fail-safe（`src/session-permission.mjs`），每条命令都向主人弹确认卡；派发 prompt 必须显式写入本条。
 - 提交前运行适用测试、`git diff --check`、敏感信息扫描，并审阅 staged diff。
@@ -146,6 +148,7 @@ npm run test:browser
 
 1. **落盘（立即）**：PRD/spec/issues 文档与 `docs/dag-plans/<plan>.json` 写入，并按 §8 文档级小修口径提交推送（仅限本仓库文档与计划文件，不涉及代码与规则配置）；文档状态字段同步改为已确认，禁止留下与实际不符的「待确认」。
    - **多节点计划必须含整合审阅节点**（2026-12-09 主人定）：业务节点 ≥2 的 DAG 必须带一个只读整合审阅节点（`id=integration-review` 或节点上 `integration_review: true`，`files` 为空、依赖全部业务节点）；单节点计划豁免。缺了会在控制台创建时被 `INTEGRATION_REVIEW_MISSING` 拒绝。
+   - **改现有界面设计稿必须交付改动前/改动后对照**（2026-12-22 主人定）：新计划设计清单使用 `schema: 2`，每个 surface 必填 `change`（`modify` / `new`），`modify` 必带纳入 `artifacts` hash 的单文件对照 HTML（`comparisonPath`）并导出 ≤5MiB PDF 供控制台确认，缺对照按 `DESIGN_COMPARISON_MISSING` 拒绝。
 2. **登记 GitHub 事项（立即）**：本仓库建 1 个 Epic Issue（正文链接 PRD/spec/issues 三文档与 DAG JSON）+ 每个 DAG 节点 1 个子 Issue（标题 `<节点id>：一句话`，正文含验收标准、依赖节点与 DAG JSON 链接）；节点交付后把 PR 号回写并关闭对应 Issue。
 
 - 两项完成前，设计会话不得宣告交付完成，也不得让调度会话接手；**调度会话只读已落盘的 `docs/dag-plans/*.json` 与 GitHub Epic/issues，不读聊天记录**。

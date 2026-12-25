@@ -1,26 +1,92 @@
 // 鸿蒙原生 Stage 顶层壳前端（零 innerHTML，全程 createElement + textContent，零自建语音麦克风）：
-// 承载 >=600vp DMG 同款多控制台保活标签栏、<600vp 顶栏控制台快切胶囊、三合一新增绑定、下载内容弹窗与独立「设备与偏好」面板。
+// 承载多控制台下拉、三合一新增绑定、下载内容弹窗与独立「设备与偏好」面板。
 
 const SIX_DIGIT_RE = /^\d{6}$/;
 const BARE_TOKEN_RE = /^[0-9a-f]{64}$/i;
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
-export function isValidHarmonyBindInput(raw) {
-  if (typeof raw !== 'string') return false;
-  const value = raw.trim();
-  if (!value) return false;
-  if (BARE_TOKEN_RE.test(value)) return true;
-  if (value.startsWith('autoloop://bind')) {
+function isSafeBindOrigin(raw, { allowTrailingSlash = false } = {}) {
+  if (typeof raw !== 'string' || !raw || /[\s\\\x00-\x1f\x7f]/.test(raw)) return false;
+  const normalized = allowTrailingSlash && raw.endsWith('/') ? raw.slice(0, -1) : raw;
+  if (typeof URL === 'function') {
     try {
-      const parsed = new URL(value);
-      const token = (parsed.searchParams.get('token') || '').trim();
-      return parsed.protocol === 'autoloop:' && parsed.hostname === 'bind' && BARE_TOKEN_RE.test(token);
+      const url = new URL(normalized);
+      if (url.username || url.password || url.search || url.hash || url.pathname !== '/') return false;
+      if (url.port && (Number(url.port) < 1 || Number(url.port) > 65535)) return false;
+      if (normalized !== url.origin) return false;
+      const local = LOOPBACK_HOSTS.has(url.hostname.toLowerCase());
+      return url.protocol === 'https:' || (local && url.protocol === 'http:');
     } catch {
       return false;
     }
   }
+  // ArkWeb 可能缺少全局 URL；仅接受规范 origin（https 或本机回环 http，端口 1..65535）。
+  const match = /^(https?):\/\/([a-z0-9._-]+|\[[0-9a-f:]+\])(?::([0-9]{1,5}))?$/i.exec(normalized);
+  if (!match) return false;
+  if (match[3] !== undefined) {
+    const port = Number(match[3]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  }
+  const scheme = match[1].toLowerCase();
+  const host = match[2].toLowerCase();
+  if (host.startsWith('.') || host.endsWith('.') || host.includes('..')) return false;
+  return scheme === 'https' || (scheme === 'http' && LOOPBACK_HOSTS.has(host));
+}
+
+function sanitizeBindError(err, fallback) {
+  const raw = typeof err === 'string' ? err : String(err?.message || '');
+  const text = raw.trim();
+  if (!text) return fallback;
+  if (/autoloop:\/\/bind|#bind=|[0-9a-f]{64}/i.test(text)) {
+    const cleaned = text
+      .replace(/autoloop:\/\/bind\S*/gi, '[绑定码已隐藏]')
+      .replace(/https?:\/\/\S*#bind=[0-9a-f]{64}\S*/gi, '[绑定码已隐藏]')
+      .replace(/[0-9a-f]{64}/gi, '[令牌已隐藏]')
+      .trim();
+    return cleaned || fallback;
+  }
+  return text;
+}
+
+function formatQrUnavailableError(code, fallback) {
+  if (code === 'SCAN_KIT_UNAVAILABLE') return '当前设备相机或扫码能力不可用';
+  if (code === 'PHOTO_PICKER_UNAVAILABLE') return '当前设备相册或图片识码能力不可用';
+  if (code === 'PICK_CANCELLED') return '已取消选择图片';
+  return sanitizeBindError(code, fallback);
+}
+
+export function unbindConfirmStep(currentArmedId, clickedId) {
+  if (currentArmedId === clickedId) return { armedId: null, confirmed: true };
+  return { armedId: clickedId, confirmed: false };
+}
+
+export function isValidHarmonyBindInput(raw) {
+  if (typeof raw !== 'string') return false;
+  const value = raw.trim();
+  if (!value || /[\s\\\x00-\x1f\x7f]/.test(value)) return false;
+  if (!value.startsWith('autoloop://bind?')) {
+    const marker = '/mobile/#bind=';
+    const idx = value.indexOf(marker);
+    if (idx < 1) return false;
+    const originPart = value.slice(0, idx);
+    const tokenPart = value.slice(idx + marker.length);
+    return BARE_TOKEN_RE.test(tokenPart) && isSafeBindOrigin(originPart);
+  }
+  if (value.includes('#')) return false;
   try {
-    const webUrl = new URL(value);
-    return /^#bind=[0-9a-f]{64}$/i.test(webUrl.hash) && !webUrl.username && !webUrl.password;
+    const fields = new Map();
+    for (const item of value.slice('autoloop://bind?'.length).split('&')) {
+      const split = item.indexOf('=');
+      if (split < 1) return false;
+      const key = decodeURIComponent(item.slice(0, split));
+      if (!['route', 'peer', 'fp', 'token'].includes(key) || fields.has(key)) return false;
+      fields.set(key, decodeURIComponent(item.slice(split + 1)));
+    }
+    return fields.size === 4
+      && isSafeBindOrigin(fields.get('route'), { allowTrailingSlash: true })
+      && /^[A-Za-z0-9._:-]{1,128}$/.test(fields.get('peer') || '')
+      && /^[A-Za-z0-9._:-]{1,128}$/.test(fields.get('fp') || '')
+      && BARE_TOKEN_RE.test(fields.get('token') || '');
   } catch {
     return false;
   }
@@ -36,11 +102,53 @@ export function formatSelfClassificationText(status) {
   return '平台标识：harmony · 华为「工作事项提醒」自分类权益：未配置（未获批前每日通知受系统频控限制）';
 }
 
-export function formatRouteBadgeText(routeState) {
-  if (routeState === 'p2p') return '点对点直连';
-  if (routeState === 'relay') return '官方中转在线';
-  if (routeState === 'custom-domain') return '自有域名直连';
-  return '控制台离线';
+export function formatNotificationPermissionPill(enabled) {
+  if (enabled === true) return { text: '通知', permission: 'granted' };
+  if (enabled === false) return { text: '通知', permission: 'denied' };
+  return { text: '通知', permission: 'unknown' };
+}
+
+const IMAGE_MIME_BY_EXT = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
+
+export function artifactFileKind(fileOrPath) {
+  const name = String(typeof fileOrPath === 'object' ? (fileOrPath?.path || fileOrPath?.name || '') : (fileOrPath || '')).toLowerCase();
+  const dot = name.lastIndexOf('.');
+  const ext = dot >= 0 ? name.slice(dot) : '';
+  if (ext === '.html' || ext === '.htm') return 'html';
+  if (Object.prototype.hasOwnProperty.call(IMAGE_MIME_BY_EXT, ext)) return 'image';
+  if (ext === '.md' || ext === '.markdown') return 'text';
+  if (ext === '.pdf') return 'pdf';
+  if (['.mp4', '.webm', '.mov', '.m4v'].includes(ext)) return 'video';
+  return 'binary';
+}
+
+export function formatArtifactSize(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${Math.round(n)} B`;
+  const units = ['KB', 'MB', 'GB'];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
+  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1).replace(/\.0$/, '')} ${units[i]}`;
+}
+
+// 壳 WebView（resource://rawfile/shell.html）未注册 nomoto scheme handler，
+// HTML 产物统一经原生桥读取后用 srcdoc 渲染，并注入与 sendPreviewHtml 等价的 CSP 限制外连。
+export const ARTIFACT_PREVIEW_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'";
+export function buildArtifactPreviewSrcdoc(html) {
+  const source = String(html ?? '');
+  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${ARTIFACT_PREVIEW_CSP}">`;
+  if (/<head\b[^>]*>/i.test(source)) return source.replace(/<head\b[^>]*>/i, tag => `${tag}${cspMeta}`);
+  if (/<html\b[^>]*>/i.test(source)) return source.replace(/<html\b[^>]*>/i, tag => `${tag}<head>${cspMeta}</head>`);
+  return `${cspMeta}${source}`;
+}
+
+export function harmonyShellScreen(state) {
+  if (!state || state.startupReady === false) return 'loading';
+  if (state.startupGuideNeeded) return 'guide';
+  if (!state.unlocked) return 'locked';
+  return 'main';
 }
 
 export function createHarmonyShellController({ bridge }) {
@@ -73,9 +181,17 @@ export function createHarmonyShellController({ bridge }) {
     retryOfflineConsole: consoleId => bridge.retryTab(consoleId),
     unbindConsole: consoleId => bridge.revokeConsole(consoleId),
     listDownloads: consoleId => bridge.listDownloads(consoleId, { includeFiles: true }),
+    downloadArtifact: (consoleId, sessionId, relPath) => bridge.downloadArtifact(consoleId, { sessionId, path: relPath }),
+    readArtifactPreview: (consoleId, sessionId, relPath) => bridge.readArtifactPreview(consoleId, { sessionId, path: relPath }),
     checkHarmonyUpdate: consoleId => bridge.checkHarmonyUpdate(consoleId),
     getDevicePreferences: () => bridge.getDevicePreferences(),
     setDevicePreferences: prefs => bridge.setDevicePreferences(prefs),
+    getNotificationPermission: () => (typeof bridge.getNotificationPermission === 'function'
+      ? bridge.getNotificationPermission()
+      : Promise.resolve({ ok: false, enabled: null })),
+    requestNotificationPermission: () => (typeof bridge.requestNotificationPermission === 'function'
+      ? bridge.requestNotificationPermission()
+      : Promise.resolve({ ok: false, enabled: null })),
   };
 }
 
@@ -95,7 +211,7 @@ function mountWhenBridgeReady(waitedMs = 0) {
   setTimeout(() => mountWhenBridgeReady(waitedMs + BRIDGE_WAIT_STEP_MS), BRIDGE_WAIT_STEP_MS);
 }
 
-function mountHarmonyShellDom() {
+export function mountHarmonyShellDom() {
   if (typeof document === 'undefined' || typeof window === 'undefined') return;
   const bridge = window.nomotoHarmonyShell;
   if (!bridge) return;
@@ -103,7 +219,61 @@ function mountHarmonyShellDom() {
   const $ = id => document.getElementById(id);
 
   let showBindOverlay = false;
-  let discoveredWifiHost = { host: '', tcpPort: 0, consoleName: '' };
+  let lastPendingBindUri = '';
+  let notificationEnabled = null;
+  let notificationBusy = false;
+  let consoleOptionsSig = '';
+  let pendingUnbindId = null;
+  let unbindConfirmTimer = null;
+  const clearUnbindConfirm = () => {
+    if (unbindConfirmTimer) clearTimeout(unbindConfirmTimer);
+    unbindConfirmTimer = null;
+  };
+
+  function setBindMode(remote) {
+    const wifi = $('bind-wifi');
+    const form = $('bind-form');
+    const wifiTab = $('bind-mode-wifi');
+    const remoteTab = $('bind-mode-remote');
+    if (wifi) wifi.hidden = remote;
+    if (form) form.hidden = !remote;
+    wifiTab?.setAttribute('aria-selected', String(!remote));
+    remoteTab?.setAttribute('aria-selected', String(remote));
+    wifiTab?.classList.toggle('active', !remote);
+    remoteTab?.classList.toggle('active', remote);
+  }
+  $('bind-mode-wifi')?.addEventListener('click', () => setBindMode(false));
+  $('bind-mode-remote')?.addEventListener('click', () => setBindMode(true));
+
+  function rememberPendingBindUri() {
+    const pending = ctrl.getShellState()?.pendingBindUri;
+    if (pending) lastPendingBindUri = String(pending);
+  }
+
+  function renderNotificationPill() {
+    if (typeof document === 'undefined') return;
+    const pill = $('btn-notify-perm');
+    if (!pill) return;
+    const view = formatNotificationPermissionPill(notificationEnabled);
+    if (pill.textContent !== view.text) pill.textContent = view.text;
+    if (pill.dataset.permission !== view.permission) pill.dataset.permission = view.permission;
+    const title = view.permission === 'granted' ? '通知已开启' : view.permission === 'denied' ? '通知未开启' : '通知待核实';
+    pill.setAttribute('aria-label', title);
+    pill.disabled = notificationBusy;
+  }
+
+  async function refreshNotificationPermission() {
+    try {
+      const res = await ctrl.getNotificationPermission();
+      if (res && typeof res.enabled === 'boolean') {
+        notificationEnabled = res.enabled;
+      }
+    } catch { /* 桥不可用时保持待核实 */ }
+    renderNotificationPill();
+  }
+
+  renderNotificationPill();
+  refreshNotificationPermission();
 
   const applyFold = () => {
     const mode = ctrl.syncFoldMode(window.innerWidth || 800);
@@ -118,51 +288,60 @@ function mountHarmonyShellDom() {
     const tabs = Array.isArray(state.tabs) ? state.tabs : [];
     const activeTab = tabs.find(t => t.consoleId === state.activeConsoleId) || null;
 
+    const bindInput = $('input-bind-code');
+    if (state.pendingBindUri && state.pendingBindUri !== lastPendingBindUri && bindInput && document.activeElement !== bindInput) {
+      // 正在输入/编辑绑定码时不覆盖用户草稿
+      bindInput.value = state.pendingBindUri;
+      lastPendingBindUri = state.pendingBindUri;
+      showBindOverlay = true;
+      setBindMode(true);
+    }
+
+    const screen = harmonyShellScreen(state);
+    const viewLoading = $('view-startup-loading');
+    const viewGuide = $('view-startup-guide');
     const viewLocked = $('view-locked');
     const viewBind = $('view-bind-console');
     const hostSlot = $('arkweb-host-slot');
-    if (viewLocked) viewLocked.hidden = Boolean(state.unlocked);
-    const shouldShowBind = state.unlocked && (tabs.length === 0 || showBindOverlay);
+    if (viewLoading) viewLoading.hidden = screen !== 'loading';
+    if (viewGuide) viewGuide.hidden = screen !== 'guide';
+    if (viewLocked) viewLocked.hidden = screen !== 'locked';
+    const shouldShowBind = screen === 'main' && (tabs.length === 0 || showBindOverlay);
     if (viewBind) viewBind.hidden = !shouldShowBind;
-    if (hostSlot) hostSlot.hidden = !state.unlocked || shouldShowBind || !activeTab;
+    if (hostSlot) hostSlot.hidden = screen !== 'main' || shouldShowBind || !activeTab;
+    if (screen !== 'main') {
+      if (prefsPanel) prefsPanel.hidden = true;
+      if (downloadsPopup) downloadsPopup.hidden = true;
+      if (previewPanel) previewPanel.hidden = true;
+    }
+    if (screen !== 'locked') {
+      const lockStatus = $('unlock-status');
+      if (lockStatus && screen !== 'loading') lockStatus.textContent = '';
+    }
     syncOverlayExpansion();
 
-    const capsule = $('outer-console-capsule');
-    const capsuleLabel = $('outer-console-label');
-    if (capsule) capsule.hidden = tabs.length === 0;
-    if (capsuleLabel) capsuleLabel.textContent = activeTab ? activeTab.title : '未绑定控制台';
-
-    const routeBadge = $('active-route-badge');
-    if (routeBadge) {
-      routeBadge.hidden = !activeTab;
-      if (activeTab) routeBadge.textContent = formatRouteBadgeText(activeTab.routeState);
+    const consoleSelect = $('shell-console-select');
+    if (consoleSelect && document.activeElement !== consoleSelect) {
+      const optionsSig = JSON.stringify(tabs.map(tab => [tab.consoleId, tab.title]));
+      if (optionsSig !== consoleOptionsSig) {
+        const options = [newOption('', '控制台'), ...tabs.map(tab => newOption(tab.consoleId, tab.title)), newOption('+', '＋ 添加控制台')];
+        consoleSelect.replaceChildren(...options);
+        consoleOptionsSig = optionsSig;
+      }
+      consoleSelect.value = showBindOverlay ? '' : state.activeConsoleId || '';
     }
+    const tabbar = $('tabbar');
+    if (tabbar) tabbar.hidden = screen !== 'main' || Boolean(activeTab && !showBindOverlay && !state.shellOverlayExpanded);
 
     const offlineBanner = $('offline-banner');
     const offlineText = $('offline-banner-text');
     if (offlineBanner) {
-      offlineBanner.hidden = !activeTab || !activeTab.offline;
+      offlineBanner.hidden = screen !== 'main' || !activeTab || !activeTab.offline;
       if (activeTab?.offline && offlineText) {
-        offlineText.textContent = `${activeTab.offlineReason || '当前控制台离线'}（其他在线控制台标签不受影响）`;
-      }
-    }
-
-    const tabsList = $('tabs-list');
-    if (tabsList) {
-      tabsList.replaceChildren();
-      for (const tab of tabs) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = `ctab${tab.consoleId === state.activeConsoleId ? ' active' : ''}`;
-        btn.setAttribute('role', 'tab');
-        btn.setAttribute('aria-selected', String(tab.consoleId === state.activeConsoleId));
-        btn.textContent = tab.title;
-        btn.addEventListener('click', () => {
-          showBindOverlay = false;
-          ctrl.switchConsole(tab.consoleId);
-          renderShellState();
-        });
-        tabsList.appendChild(btn);
+        // 离线计时统一（PRD R1）：原生侧满约 15 秒才置 offline；按原因写手机网络不通或控制台没有回应。
+        offlineText.textContent = globalThis.navigator?.onLine === false
+          ? '手机网络不通：请检查 Wi-Fi 或移动数据，恢复后自动刷新'
+          : `控制台没有回应：${activeTab.title || '当前控制台'} 已 15 秒无响应，可能休眠、断电或断网（其他在线控制台标签不受影响）`;
       }
     }
 
@@ -186,19 +365,28 @@ function mountHarmonyShellDom() {
         const revokeBtn = document.createElement('button');
         revokeBtn.type = 'button';
         revokeBtn.className = 'btn-sm';
-        revokeBtn.textContent = '解绑';
+        const armed = pendingUnbindId === tab.consoleId;
+        revokeBtn.dataset.confirm = armed ? '1' : '';
+        revokeBtn.textContent = armed ? '确认解绑？' : '解绑';
         revokeBtn.addEventListener('click', async () => {
-          await ctrl.unbindConsole(tab.consoleId);
+          const step = unbindConfirmStep(pendingUnbindId, tab.consoleId);
+          clearUnbindConfirm();
+          pendingUnbindId = step.armedId;
+          if (!step.confirmed) {
+            unbindConfirmTimer = setTimeout(() => {
+              pendingUnbindId = null;
+              unbindConfirmTimer = null;
+              renderShellState();
+            }, 4000);
+            renderShellState();
+            return;
+          }
+          try { await ctrl.unbindConsole(tab.consoleId); } catch { /* 撤销失败保留列表供重试 */ }
           renderShellState();
         });
         row.append(openBtn, revokeBtn);
         consoleList.appendChild(row);
       }
-    }
-
-    if (state.pendingBindUri && $('input-bind-code')) {
-      $('input-bind-code').value = state.pendingBindUri;
-      showBindOverlay = true;
     }
   }
 
@@ -207,28 +395,54 @@ function mountHarmonyShellDom() {
     try {
       const res = await ctrl.authenticateBiometric();
       if (statusEl) statusEl.textContent = res?.ok ? '' : '生物识别未通过，请重试';
+      if (res?.ok) refreshNotificationPermission();
       renderShellState();
     } catch (err) {
       if (statusEl) statusEl.textContent = err?.message || '生物识别暂不可用';
     }
   });
 
-  $('btn-go-bind')?.addEventListener('click', () => {
-    showBindOverlay = !showBindOverlay;
+  function newOption(value, label) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    return option;
+  }
+
+  function showConsolePicker() {
+    showBindOverlay = true;
     renderShellState();
+  }
+
+  $('shell-console-select')?.addEventListener('change', event => {
+    const id = event.target.value;
+    if (id === '+') showConsolePicker();
+    else if (id && ctrl.getShellState()?.tabs?.some(tab => tab.consoleId === id)) {
+      showBindOverlay = false;
+      ctrl.switchConsole(id);
+      renderShellState();
+    }
   });
 
-  $('outer-console-capsule')?.addEventListener('click', () => {
-    const state = ctrl.getShellState();
-    const tabs = state?.tabs || [];
-    if (tabs.length <= 1) {
-      showBindOverlay = true;
-    } else {
-      const idx = tabs.findIndex(t => t.consoleId === state.activeConsoleId);
-      const next = tabs[(idx + 1) % tabs.length];
-      if (next) ctrl.switchConsole(next.consoleId);
+  window.addEventListener('nomoto:topbar-action', event => {
+    if (event.detail === 'add-console') showConsolePicker();
+    if (event.detail === 'downloads') $('btn-downloads')?.click();
+    if (event.detail === 'settings') $('btn-device-prefs')?.click();
+  });
+
+  $('btn-notify-perm')?.addEventListener('click', async () => {
+    if (notificationBusy) return;
+    notificationBusy = true;
+    renderNotificationPill();
+    try {
+      const res = await ctrl.requestNotificationPermission();
+      if (res && typeof res.enabled === 'boolean') notificationEnabled = res.enabled;
+    } catch {
+      notificationEnabled = false;
+    } finally {
+      notificationBusy = false;
+      renderNotificationPill();
     }
-    renderShellState();
   });
 
   $('btn-retry-tab')?.addEventListener('click', async () => {
@@ -238,61 +452,87 @@ function mountHarmonyShellDom() {
     renderShellState();
   });
 
-  $('btn-wifi-discover')?.addEventListener('click', async () => {
-    const bindStatus = $('bind-status');
-    try {
-      const found = await ctrl.discoverWifiConsoles();
-      discoveredWifiHost = { host: found?.host || '', tcpPort: Number(found?.tcpPort || 0), consoleName: String(found?.consoleName || '') };
-      if (bindStatus) bindStatus.textContent = `已发现同 Wi-Fi 控制台 ${found?.consoleName || discoveredWifiHost.host}，请输入 6 位对位码`;
-    } catch (err) {
-      if (bindStatus) bindStatus.textContent = err?.message || '未发现已开启配对窗口的同 Wi-Fi 控制台';
-    }
-  });
+  $('btn-switch-tab')?.addEventListener('click', showConsolePicker);
 
   $('btn-wifi-bind')?.addEventListener('click', async () => {
     const bindStatus = $('bind-status');
     try {
+      if (!isValidSixDigitPin($('input-wifi-pin')?.value || '')) {
+        throw new Error('请输入电脑屏幕上的 6 位数字对位码');
+      }
+      if (bindStatus) bindStatus.textContent = '正在查找同一 Wi-Fi 的控制台…';
+      const found = await ctrl.discoverWifiConsoles();
+      const host = found?.host || '';
+      const tcpPort = Number(found?.tcpPort || 0);
+      const consoleName = String(found?.consoleName || '');
+      if (!host || !tcpPort) {
+        throw new Error('未发现已开启配对的控制台');
+      }
       await ctrl.bindByWifiPin({
         pairCode: $('input-wifi-pin')?.value || '',
         deviceName: $('input-device-name')?.value || 'HUAWEI Pura X Max',
-        host: discoveredWifiHost.host,
-        tcpPort: discoveredWifiHost.tcpPort,
-        consoleName: ($('input-console-alias')?.value || '').trim() || discoveredWifiHost.consoleName,
+        host,
+        tcpPort,
+        consoleName: ($('input-console-alias')?.value || '').trim() || consoleName,
       });
+      if ($('input-wifi-pin')) $('input-wifi-pin').value = '';
       showBindOverlay = false;
       if (bindStatus) bindStatus.textContent = '同 Wi-Fi 6 位码绑定成功';
       renderShellState();
     } catch (err) {
-      if (bindStatus) bindStatus.textContent = err?.message || '6 位码绑定失败';
+      if (bindStatus) bindStatus.textContent = sanitizeBindError(err, '6 位码绑定失败');
     }
   });
 
   $('btn-paste-bind')?.addEventListener('click', async () => {
+    const bindStatus = $('bind-status');
     try {
       const clip = await navigator.clipboard?.readText?.();
-      if (clip && $('input-bind-code')) $('input-bind-code').value = clip.trim();
-    } catch { /* 剪贴板不可读时保持手动粘贴 */ }
+      const text = typeof clip === 'string' ? clip.trim() : '';
+      if (text && $('input-bind-code')) {
+        $('input-bind-code').value = text;
+        rememberPendingBindUri();
+        if (bindStatus) bindStatus.textContent = '已粘贴绑定码，点连接完成绑定';
+      } else if (bindStatus) {
+        bindStatus.textContent = '剪贴板为空，请先复制绑定码';
+      }
+    } catch {
+      if (bindStatus) bindStatus.textContent = '剪贴板暂不可读，请长按输入框手动粘贴';
+    }
   });
 
   $('btn-scan-qr')?.addEventListener('click', async () => {
     const bindStatus = $('bind-status');
-    const scanned = await ctrl.scanQrCode();
-    if (scanned?.ok && scanned.bindCode && $('input-bind-code')) {
-      $('input-bind-code').value = scanned.bindCode;
-      if (bindStatus) bindStatus.textContent = '已识别绑定二维码';
-    } else if (bindStatus) {
-      bindStatus.textContent = `扫码未成功：${scanned?.error || '未识别到有效绑定码'}`;
+    try {
+      const scanned = await ctrl.scanQrCode();
+      if (scanned?.ok && scanned.bindCode && $('input-bind-code')) {
+        $('input-bind-code').value = scanned.bindCode;
+        rememberPendingBindUri();
+        setBindMode(true);
+        if (bindStatus) bindStatus.textContent = '已识别绑定二维码';
+      } else if (bindStatus) {
+        bindStatus.textContent = `扫码未成功：${formatQrUnavailableError(scanned?.error, '未识别到有效绑定码')}`;
+      }
+    } catch (err) {
+      if (bindStatus) bindStatus.textContent = `扫码未成功：${sanitizeBindError(err, '扫码能力不可用')}`;
     }
   });
 
   $('btn-pick-qr')?.addEventListener('click', async () => {
     const bindStatus = $('bind-status');
-    const picked = await ctrl.pickQrFromGallery();
-    if (picked?.ok && picked.bindCode && $('input-bind-code')) {
-      $('input-bind-code').value = picked.bindCode;
-      if (bindStatus) bindStatus.textContent = '已从图片识别绑定二维码';
-    } else if (bindStatus) {
-      bindStatus.textContent = `识码未成功：${picked?.error || '未识别到有效绑定码'}`;
+    try {
+      const picked = await ctrl.pickQrFromGallery();
+      if (picked?.ok && picked.bindCode && $('input-bind-code')) {
+        $('input-bind-code').value = picked.bindCode;
+        rememberPendingBindUri();
+        setBindMode(true);
+        if (bindStatus) bindStatus.textContent = '已从图片识别绑定二维码';
+      } else if (bindStatus) {
+        const reason = formatQrUnavailableError(picked?.error, '未识别到有效绑定码');
+        bindStatus.textContent = picked?.error === 'PICK_CANCELLED' ? reason : `识码未成功：${reason}`;
+      }
+    } catch (err) {
+      if (bindStatus) bindStatus.textContent = `识码未成功：${sanitizeBindError(err, '选图识码能力不可用')}`;
     }
   });
 
@@ -305,63 +545,168 @@ function mountHarmonyShellDom() {
         deviceName: $('input-device-name')?.value || 'HUAWEI Pura X Max',
         consoleName: $('input-console-alias')?.value || '',
       });
+      if ($('input-bind-code')) $('input-bind-code').value = '';
       showBindOverlay = false;
       if (bindStatus) bindStatus.textContent = '绑定成功';
       renderShellState();
     } catch (err) {
-      if (bindStatus) bindStatus.textContent = err?.message || '绑定失败';
+      if (bindStatus) bindStatus.textContent = sanitizeBindError(err, '绑定失败');
     }
   });
 
   const downloadsPopup = $('downloads-popup');
   const prefsPanel = $('device-prefs-panel');
+  const previewPanel = $('artifact-preview-panel');
+  let previewTarget = null;
   function syncOverlayExpansion() {
-    const anyPopupOpen = Boolean((downloadsPopup && !downloadsPopup.hidden) || (prefsPanel && !prefsPanel.hidden));
+    const anyPopupOpen = Boolean(
+      (downloadsPopup && !downloadsPopup.hidden)
+      || (prefsPanel && !prefsPanel.hidden)
+      || (previewPanel && !previewPanel.hidden),
+    );
     ctrl.setShellOverlayExpanded(showBindOverlay || anyPopupOpen);
+  }
+  function showPreviewStatus(text, isError = false) {
+    const statusEl = $('artifact-preview-status');
+    if (!statusEl) return;
+    statusEl.hidden = !text;
+    statusEl.textContent = text || '';
+    statusEl.classList.toggle('err', Boolean(isError));
+  }
+  async function downloadArtifactItem(item, statusEl, button) {
+    const activeId = bridge.getActiveConsoleId?.() || '';
+    if (!activeId) return;
+    if (button) button.disabled = true;
+    if (statusEl) statusEl.textContent = '正在下载…';
+    try {
+      const res = await ctrl.downloadArtifact(activeId, String(item?.sessionId || ''), String(item?.path || ''));
+      if (statusEl) statusEl.textContent = res?.cancelled ? '已取消保存' : (res?.ok ? `已保存：${res.fileName || item?.name || ''}` : `下载失败：${res?.error || '请重试'}`);
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `下载失败：${err?.message || '请重试'}`;
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+  async function previewArtifactItem(item) {
+    const activeId = bridge.getActiveConsoleId?.() || '';
+    if (!previewPanel || !activeId) return;
+    previewTarget = item;
+    const titleEl = $('artifact-preview-title');
+    const frame = $('artifact-preview-frame');
+    const img = $('artifact-preview-image');
+    const pre = $('artifact-preview-text');
+    if (titleEl) titleEl.textContent = String(item?.name || item?.path || '产物预览');
+    if (frame) { frame.hidden = true; frame.removeAttribute('src'); frame.srcdoc = ''; }
+    if (img) { img.hidden = true; img.removeAttribute('src'); }
+    if (pre) { pre.hidden = true; pre.textContent = ''; }
+    previewPanel.hidden = false;
+    syncOverlayExpansion();
+    showPreviewStatus('正在加载预览…');
+    try {
+      const res = await ctrl.readArtifactPreview(activeId, String(item?.sessionId || ''), String(item?.path || ''));
+      if (!res?.ok) throw new Error(res?.error || '无法读取预览');
+      if (res.kind === 'image' && img) {
+        img.src = `data:${res.mimeType || 'image/png'};base64,${res.content}`;
+        img.hidden = false;
+      } else if (res.kind === 'video' && img) {
+        // 视频在 ArkWeb 中用原生 video 标签播放；复用 img 槽位不安全，改为提示下载或用 iframe
+        if (frame) {
+          frame.src = `data:${res.mimeType || 'video/mp4'};base64,${res.content}`;
+          frame.hidden = false;
+        }
+      } else if (res.kind === 'html' && frame) {
+        frame.srcdoc = buildArtifactPreviewSrcdoc(res.content);
+        frame.hidden = false;
+      } else if (res.kind === 'pdf') {
+        showPreviewStatus('PDF 请点右上角「下载此文件」保存后查看');
+      } else if (pre) {
+        pre.textContent = String(res.content ?? '');
+        pre.hidden = false;
+      }
+      showPreviewStatus('');
+    } catch (err) {
+      showPreviewStatus(`预览失败：${err?.message || '可重试或下载查看'}`, true);
+    }
+  }
+  async function renderDownloadsList() {
+    const listEl = $('downloads-list');
+    const activeId = bridge.getActiveConsoleId?.() || '';
+    if (!listEl) return;
+    const prevScrollTop = listEl.scrollTop;
+    listEl.replaceChildren();
+    if (!activeId) {
+      const empty = document.createElement('p');
+      empty.className = 'subtle';
+      empty.textContent = '请先绑定并打开控制台以查看产物与下载包';
+      listEl.appendChild(empty);
+      return;
+    }
+    try {
+      const data = await ctrl.listDownloads(activeId);
+      const files = Array.isArray(data?.files) ? data.files : (Array.isArray(data?.artifacts) ? data.artifacts : []);
+      if (files.length === 0) {
+        const empty = document.createElement('p');
+        empty.className = 'subtle';
+        empty.textContent = '暂无可下载产物';
+        listEl.appendChild(empty);
+        return;
+      }
+      for (const item of files) {
+        const row = document.createElement('div');
+        row.className = 'dl-item';
+        const nameEl = document.createElement('div');
+        nameEl.className = 'dl-item-name';
+        nameEl.textContent = String(item?.name || String(item?.path || '').split('/').pop() || '未命名产物');
+        const metaEl = document.createElement('div');
+        metaEl.className = 'subtle';
+        const parts = [String(item?.path || ''), item?.task ? String(item.task) : '', item?.size ? formatArtifactSize(item.size) : ''].filter(Boolean);
+        metaEl.textContent = parts.join(' · ');
+        const actions = document.createElement('div');
+        actions.className = 'dl-item-actions';
+        const statusEl = document.createElement('span');
+        statusEl.className = 'dl-item-status';
+        if (artifactFileKind(item) !== 'binary' && artifactFileKind(item) !== 'video') {
+          const previewBtn = document.createElement('button');
+          previewBtn.type = 'button';
+          previewBtn.className = 'btn-sm';
+          previewBtn.textContent = '预览';
+          previewBtn.addEventListener('click', () => previewArtifactItem(item));
+          actions.appendChild(previewBtn);
+        }
+        const dlBtn = document.createElement('button');
+        dlBtn.type = 'button';
+        dlBtn.className = 'btn-sm primary';
+        dlBtn.textContent = '下载';
+        dlBtn.addEventListener('click', () => downloadArtifactItem(item, statusEl, dlBtn));
+        actions.append(dlBtn, statusEl);
+        row.append(nameEl, metaEl, actions);
+        listEl.appendChild(row);
+      }
+    } catch {
+      const errEl = document.createElement('p');
+      errEl.className = 'subtle';
+      errEl.textContent = '读取下载列表失败';
+      listEl.appendChild(errEl);
+    }
+    listEl.scrollTop = prevScrollTop;
   }
   $('btn-downloads')?.addEventListener('click', async () => {
     if (!downloadsPopup) return;
     downloadsPopup.hidden = !downloadsPopup.hidden;
+    if (!downloadsPopup.hidden && previewPanel) previewPanel.hidden = true;
     syncOverlayExpansion();
-    if (!downloadsPopup.hidden) {
-      const listEl = $('downloads-list');
-      const activeId = bridge.getActiveConsoleId?.() || '';
-      if (!listEl) return;
-      listEl.replaceChildren();
-      if (!activeId) {
-        const empty = document.createElement('p');
-        empty.className = 'subtle';
-        empty.textContent = '请先绑定并打开控制台以查看产物与下载包';
-        listEl.appendChild(empty);
-        return;
-      }
-      try {
-        const data = await ctrl.listDownloads(activeId);
-        const files = Array.isArray(data?.files) ? data.files : (Array.isArray(data?.artifacts) ? data.artifacts : []);
-        if (files.length === 0) {
-          const empty = document.createElement('p');
-          empty.className = 'subtle';
-          empty.textContent = '暂无可下载产物';
-          listEl.appendChild(empty);
-        } else {
-          for (const item of files) {
-            const row = document.createElement('div');
-            row.className = 'subtle';
-            row.textContent = String(item?.path || item?.name || '');
-            listEl.appendChild(row);
-          }
-        }
-      } catch {
-        const errEl = document.createElement('p');
-        errEl.className = 'subtle';
-        errEl.textContent = '读取下载列表失败';
-        listEl.appendChild(errEl);
-      }
-    }
+    if (!downloadsPopup.hidden) await renderDownloadsList();
   });
   $('btn-downloads-close')?.addEventListener('click', () => {
     if (downloadsPopup) downloadsPopup.hidden = true;
     syncOverlayExpansion();
+  });
+  $('btn-artifact-preview-close')?.addEventListener('click', () => {
+    if (previewPanel) previewPanel.hidden = true;
+    syncOverlayExpansion();
+  });
+  $('btn-artifact-preview-download')?.addEventListener('click', () => {
+    if (previewTarget) downloadArtifactItem(previewTarget, $('artifact-preview-status'), $('btn-artifact-preview-download'));
   });
 
   $('btn-device-prefs')?.addEventListener('click', async () => {
@@ -371,8 +716,11 @@ function mountHarmonyShellDom() {
     if (!prefsPanel.hidden) {
       try {
         const prefs = await ctrl.getDevicePreferences();
-        if ($('chk-biometric') && typeof prefs?.biometricEnabled === 'boolean') {
-          $('chk-biometric').checked = prefs.biometricEnabled;
+        if ($('chk-startup-lock') && typeof prefs?.startupLockEnabled === 'boolean') {
+          $('chk-startup-lock').checked = prefs.startupLockEnabled;
+        }
+        if ($('sel-font-scale') && typeof prefs?.fontScale === 'number') {
+          $('sel-font-scale').value = String(prefs.fontScale);
         }
         if ($('harmony-push-classification')) {
           $('harmony-push-classification').textContent = formatSelfClassificationText(prefs?.harmonySelfClassification);
@@ -384,11 +732,51 @@ function mountHarmonyShellDom() {
     if (prefsPanel) prefsPanel.hidden = true;
     syncOverlayExpansion();
   });
-  $('chk-biometric')?.addEventListener('change', async ev => {
-    await ctrl.setDevicePreferences({ biometricEnabled: Boolean(ev.target?.checked) });
+  $('btn-startup-lock-enable')?.addEventListener('click', async () => {
+    const statusEl = $('startup-guide-status');
+    const btn = $('btn-startup-lock-enable');
+    if (btn) btn.disabled = true;
+    if (statusEl) statusEl.textContent = '正在调起系统验证…';
+    try {
+      const res = await ctrl.setDevicePreferences({ startupLockEnabled: true });
+      if (!res?.ok) {
+        if (statusEl) statusEl.textContent = res?.error || '未完成验证，启动锁未开启';
+      } else {
+        if (statusEl) statusEl.textContent = '';
+        showBindOverlay = false;
+      }
+      renderShellState();
+    } catch (err) {
+      if (statusEl) statusEl.textContent = err?.message || '未完成验证，启动锁未开启';
+    } finally { if (btn) btn.disabled = false; }
+  });
+
+  $('btn-startup-lock-skip')?.addEventListener('click', async () => {
+    const btn = $('btn-startup-lock-skip');
+    if (btn) btn.disabled = true;
+    try {
+      await ctrl.setDevicePreferences({ startupLockSkip: true });
+      showBindOverlay = false;
+      renderShellState();
+    } catch (err) {
+      const statusEl = $('startup-guide-status');
+      if (statusEl) statusEl.textContent = err?.message || '保存失败，请重试';
+    } finally { if (btn) btn.disabled = false; }
+  });
+
+  $('chk-startup-lock')?.addEventListener('change', async ev => {
+    const checked = Boolean(ev.target?.checked);
+    const res = await ctrl.setDevicePreferences({ startupLockEnabled: checked });
+    const statusEl = $('startup-lock-pref-status');
+    if (!res?.ok) {
+      if (ev.target) ev.target.checked = !checked;
+      if (statusEl) statusEl.textContent = res?.error || '未完成验证，启动锁未开启';
+    } else if (statusEl) statusEl.textContent = '';
+    renderShellState();
   });
   $('sel-font-scale')?.addEventListener('change', async ev => {
-    await ctrl.setDevicePreferences({ fontScale: Number(ev.target?.value || 1) });
+    const res = await ctrl.setDevicePreferences({ fontScale: Number(ev.target?.value || 1) });
+    if (res?.fontScale && $('sel-font-scale')) $('sel-font-scale').value = String(res.fontScale);
   });
   $('btn-harmony-check-update')?.addEventListener('click', async () => {
     const statusEl = $('harmony-update-status');
@@ -403,8 +791,11 @@ function mountHarmonyShellDom() {
 
   window.addEventListener('nomoto:bind-uri', ev => {
     if (ev?.detail && $('input-bind-code')) {
-      $('input-bind-code').value = String(ev.detail);
+      const uri = String(ev.detail);
+      $('input-bind-code').value = uri;
+      lastPendingBindUri = uri;
       showBindOverlay = true;
+      setBindMode(true);
       renderShellState();
     }
   });
@@ -414,10 +805,13 @@ function mountHarmonyShellDom() {
   // 原生侧状态（恢复控制台、偏好、标签离线等）变化不会主动通知壳页面，只在用户点页面按钮时才重绘，
   // 真机上表现为「状态已解锁却仍显示解锁页」。这里定期比对状态签名，变化才重绘。
   let lastStateSig = '';
+  let notifyPollTick = 0;
   const syncShellState = () => {
     try {
       const sig = JSON.stringify(ctrl.getShellState());
       if (sig !== lastStateSig) { lastStateSig = sig; renderShellState(); }
+      notifyPollTick += 1;
+      if (notifyPollTick % 4 === 0) refreshNotificationPermission();
     } catch { /* 桥暂不可用时下一轮再试 */ }
   };
   if (typeof window.setInterval === 'function') window.setInterval(syncShellState, 800);
