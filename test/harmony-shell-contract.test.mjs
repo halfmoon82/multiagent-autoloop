@@ -758,7 +758,7 @@ test('EntryAbility P1-1 端到端接线：loadContent(pages/Index)、注册 wind
   assert.equal((await topbarRequest(betaTab, 'switch-console', alphaTab.consoleId)).status, 200);
   assert.equal(runtime.getTabPool().getActiveConsoleId(), alphaTab.consoleId);
   assert.equal((await topbarRequest(betaTab, 'settings')).status, 403, '后台保活标签不能打开本机弹层');
-  for (const action of ['add-console', 'downloads', 'settings']) {
+  for (const action of ['downloads', 'settings']) {
     assert.equal((await topbarRequest(alphaTab, action)).status, 200);
     assert.ok(shellWebCtrl.scripts.at(-1).includes(`detail:${JSON.stringify(action)}`));
   }
@@ -770,6 +770,12 @@ test('EntryAbility P1-1 端到端接线：loadContent(pages/Index)、注册 wind
   assert.equal(runtime.getShellBarHeightVp(), '100%', '打开绑定/弹窗浮层时壳 Web 扩展为 100%');
   proxyEntry.obj.setShellOverlayExpanded(false);
   assert.equal(runtime.getShellBarHeightVp(), 0);
+  assert.equal((await topbarRequest(alphaTab, 'add-console')).status, 200);
+  assert.equal(runtime.getShellBarHeightVp(), '100%', '原生收到添加动作时应先展开壳，不能依赖尚未就绪的网页');
+  assert.equal(proxyEntry.obj.getShellState().pendingAddConsole, true, '动作必须留在原生状态供迟到的网页领取');
+  proxyEntry.obj.acknowledgeAddConsole();
+  assert.equal(proxyEntry.obj.getShellState().pendingAddConsole, false, '网页领取后不可重复触发');
+  proxyEntry.obj.setShellOverlayExpanded(false);
 
   const coldAbility = new abilityMod.EntryAbility();
   coldAbility.context = ability.context;
@@ -1221,9 +1227,12 @@ test('shell.mjs：原生桥晚于脚本注入（ArkWeb 真机时序）时仍会�
     assert.equal(listeners.length, 0, '桥未就绪时不应挂载事件');
     assert.ok(timers.length >= 1, '应当排队等待桥就绪');
     // 桥晚到：再次轮询时必须挂上按钮事件
-    fakeWin.nomotoHarmonyShell = new Proxy({}, { get: () => () => null });
+    const state = { startupReady: true, unlocked: true, startupGuideNeeded: false, activeConsoleId: 'peer_1', tabs: [{ consoleId: 'peer_1', title: 'Test' }], pendingAddConsole: true };
+    fakeWin.nomotoHarmonyShell = new Proxy({ getShellState: () => state, acknowledgeAddConsole: () => { state.pendingAddConsole = false; } }, { get: (target, key) => target[key] || (() => null) });
     timers.shift()();
     assert.ok(listeners.some(l => l.startsWith('btn-wifi-bind:click')), '桥就绪后「6 位码一键绑定」必须有 click 处理');
+    assert.equal(els.get('view-bind-console').hidden, false, '桥就绪后应展示之前请求的添加页');
+    assert.equal(state.pendingAddConsole, false, '处理完成后确认动作');
   } finally {
     globalThis.document = prev.document;
     globalThis.window = prev.window;
