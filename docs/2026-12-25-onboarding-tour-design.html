@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NoMoTo 2.5 新手引导遮罩 · 交互设计稿</title>
+<style>
+:root{--bg:#f4f6f8;--surface:#fff;--ink:#172521;--muted:#68756f;--line:#dde4e0;--accent:#157a65;--accent-dark:#0c5c4b;--accent-soft:#e4f3ee;--warning:#a55b12;--danger:#b44141;--shadow:0 8px 24px rgba(22,42,34,.05);font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;color:var(--ink);background:#e9edeb}
+*{box-sizing:border-box}button,select,input{font:inherit}button{cursor:pointer}
+.review-bar{background:#172521;color:#fff;padding:10px 16px;display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12px;position:sticky;top:0;z-index:50}
+.review-bar strong{font-size:13px;margin-right:8px}
+.review-bar button,.review-bar select{border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.1);color:#fff;border-radius:6px;padding:5px 10px;font-size:12px}
+.review-bar button.active{background:#157a65;border-color:#157a65}
+.review-bar .spacer{flex:1}
+.review-note{background:#fff8e8;color:#6c4b12;font-size:12px;padding:7px 16px;border-bottom:1px solid #f0dfb8}
+.stage-wrap{display:flex;justify-content:center;padding:16px;min-height:calc(100vh - 95px)}
+.stage-frame{background:var(--bg);width:100%;max-width:1440px;height:820px;border-radius:12px;overflow:hidden;position:relative;box-shadow:0 12px 40px rgba(15,28,23,.16);border:1px solid var(--line);}
+.stage-frame.mobile{max-width:390px;height:780px}
+/* ==== 以下还原 NoMoTo 控制台界面 ==== */
+.topbar{min-height:68px;background:var(--surface);border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:10px clamp(16px,2vw,28px);gap:14px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;font-size:17px}.brand-mark{width:34px;height:34px;border-radius:10px;background:var(--accent);color:#fff;display:grid;place-items:center;font-weight:800;font-size:14px}
+.brand-sub{font-size:11px;color:var(--muted);margin-left:4px}
+.header-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px}
+.header-actions select,.form-input{border:1px solid var(--line);border-radius:7px;padding:6px 8px;background:#fff;font-size:13px;color:var(--ink)}
+.button{border:1px solid transparent;border-radius:8px;padding:8px 13px;font-weight:600;font-size:13px;min-height:36px;background:#fff;color:var(--ink)}
+.button.primary{background:var(--accent);color:#fff}.button.secondary{border-color:var(--line)}
+.connection{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px}.dot{width:8px;height:8px;border-radius:50%;background:var(--accent)}
+.navigation{display:flex;gap:6px;padding:0 clamp(16px,2vw,28px);background:var(--surface);border-bottom:1px solid var(--line);overflow:auto}
+.nav-item{border:0;background:none;color:var(--muted);padding:14px 13px 12px;border-bottom:2px solid transparent;white-space:nowrap;font-weight:550;font-size:14px}
+.nav-item.active{color:var(--accent);border-color:var(--accent)}
+.count{background:var(--danger);color:#fff;border-radius:20px;padding:1px 6px;font-size:11px;margin-left:4px}
+.mock-main{padding:26px clamp(16px,2vw,28px) 40px;height:calc(100% - 114px);overflow:auto}
+.page-heading{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:20px;flex-wrap:wrap}
+.eyebrow{font-size:11px;letter-spacing:.12em;color:var(--accent);font-weight:750;margin:0 0 6px}
+h1{font-size:25px;margin:0 0 6px;letter-spacing:-.02em}h2{font-size:16px;margin:0}h3{font-size:14px;margin:0}
+.subtle{color:var(--muted);font-size:13px;line-height:1.6;margin:0}
+.summary-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}
+.metric,.panel{background:var(--surface);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow)}
+.metric{padding:16px 18px}.metric-label{font-size:12px;color:var(--muted)}.metric-value{font-size:28px;font-weight:700;margin-top:6px}
+.panel{margin-bottom:16px;overflow:hidden}.panel-heading{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.list-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:13px 18px;border-bottom:1px solid var(--line);font-size:13px}
+.status{display:inline-block;border-radius:20px;padding:3px 9px;background:var(--accent-soft);color:var(--accent-dark);font-size:11px}
+.status.warn{background:#fff3df;color:var(--warning)}
+.work-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.work-grid .panel{margin-bottom:0}
+.admin-layout{display:grid;grid-template-columns:180px 1fr;gap:18px}
+.admin-subnav{background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:4px;align-self:start}
+.admin-subnav .group{font-size:11px;color:var(--muted);padding:6px 10px 2px}
+.admin-subnav a{padding:8px 10px;border-radius:7px;text-decoration:none;color:var(--ink);font-size:13px}.admin-subnav a.active{background:var(--accent-soft);color:var(--accent-dark);font-weight:600}
+.admin-subnav .replay-link{margin-top:10px;border-top:1px dashed var(--line);padding-top:12px;color:var(--accent);font-weight:600;cursor:pointer}
+.admin-stack{display:flex;flex-direction:column;gap:14px}.admin-stack .panel{margin-bottom:0}
+.admin-table{width:100%;border-collapse:collapse;font-size:12px}.admin-table th,.admin-table td{text-align:left;padding:10px 14px;border-bottom:1px solid var(--line)}.admin-table th{color:var(--muted);font-weight:500}
+.session-layout{display:grid;grid-template-columns:260px 1fr;min-height:420px}
+.session-sidebar{border-right:1px solid var(--line);padding:14px}.session-kind-tabs{display:flex;gap:6px;margin:10px 0}.session-kind-tabs span{font-size:12px;padding:5px 10px;border-radius:6px;background:#f0f3f2;color:var(--muted)}.session-kind-tabs span.on{background:var(--accent-soft);color:var(--accent)}
+.session-item{padding:10px;border-radius:8px;font-size:13px;margin-top:4px}.session-item.on{background:var(--accent-soft)}
+.session-body{padding:20px;display:flex;flex-direction:column;gap:12px}.bubble{align-self:flex-start;background:#f4f6f8;border-radius:10px;padding:12px 14px;font-size:13px;max-width:80%;line-height:1.6}
+/* ==== 遮罩导览样式（提案本体） ==== */
+.ob-mask{position:absolute;background:rgba(15,28,23,.54);z-index:1000;pointer-events:auto;transition:all .22s ease}
+.ob-ring{position:absolute;border:2px solid var(--accent);border-radius:12px;box-shadow:0 0 0 4px rgba(21,122,101,.22);pointer-events:none;z-index:1001;transition:all .22s ease}
+.ob-card{position:absolute;width:min(360px,calc(100% - 32px));background:#fff;border-radius:14px;box-shadow:0 20px 50px rgba(0,0,0,.24);padding:20px;z-index:1002;border:1px solid var(--line)}
+.ob-card.center{left:50%;top:50%;transform:translate(-50%,-50%)}
+.ob-kicker{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--accent);font-weight:700;margin-bottom:8px}
+.ob-skip{border:0;background:none;color:var(--muted);font-size:12px;padding:2px 4px}
+.ob-title{font-size:17px;font-weight:700;margin:0 0 8px;color:var(--ink)}
+.ob-desc{font-size:13px;color:#42504a;line-height:1.7;margin:0 0 12px}
+.ob-tip{font-size:12px;background:#f6f8f7;border-left:3px solid var(--accent);padding:8px 10px;border-radius:6px;color:#42504a;margin-bottom:14px;line-height:1.55}
+.ob-dots{display:flex;gap:5px}.ob-dots i{width:6px;height:6px;border-radius:50%;background:var(--line)}.ob-dots i.on{background:var(--accent);width:16px;border-radius:4px}
+.ob-actions{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.ob-btns{display:flex;gap:8px}
+dialog.mock-dialog{border:1px solid var(--line);border-radius:14px;padding:24px;width:min(480px,90%);box-shadow:0 24px 80px rgba(0,0,0,.28)}
+dialog.mock-dialog::backdrop{background:rgba(15,28,23,.35)}
+.toast-ok{position:absolute;bottom:20px;left:50%;transform:translateX(-50%);background:#172521;color:#fff;padding:10px 18px;border-radius:8px;font-size:13px;z-index:2000}
+.mobile-note{display:none;background:var(--accent-soft);color:var(--accent-dark);padding:8px 14px;font-size:12px}
+@media(max-width:900px){.summary-grid,.work-grid{grid-template-columns:repeat(2,1fr)}.admin-layout{grid-template-columns:1fr}.admin-subnav{flex-direction:row;flex-wrap:wrap;align-items:center}.session-layout{grid-template-columns:1fr}.session-sidebar{border-right:0;border-bottom:1px solid var(--line)}}
+.stage-frame.mobile .summary-grid,.stage-frame.mobile .work-grid{grid-template-columns:repeat(2,1fr)}
+.stage-frame.mobile .admin-layout{grid-template-columns:1fr}
+.stage-frame.mobile .admin-subnav{flex-direction:row;flex-wrap:wrap}
+.stage-frame.mobile .session-layout{grid-template-columns:1fr}
+.stage-frame.mobile .session-sidebar{display:none}
+.stage-frame.mobile .brand-sub{display:none}
+</style>
+</head>
+<body>
+<div class="review-bar">
+  <strong>设计稿预览控制（非产品 UI）</strong>
+  <button data-jump="0">1 欢迎</button>
+  <button data-jump="1">2 项目</button>
+  <button data-jump="2">3 平台模型</button>
+  <button data-jump="3">4 会话上限</button>
+  <button data-jump="4">5 首次会话</button>
+  <button data-jump="5">6 待我处理</button>
+  <button data-jump="6">7 设备授权</button>
+  <span class="spacer"></span>
+  <button id="btn-size">切换手机宽度 (390px)</button>
+  <button id="btn-dialog">测试弹窗避让</button>
+  <button id="btn-restart">从头重播</button>
+</div>
+<div class="review-note">可直接点击卡片「下一步 / 上一步 / 跳过」或用键盘 ← → Esc 体验；引导期间背景点击已被拦截（可点卡片上按钮验证弹窗避让）。本设计稿对应 PRD：docs/2026-12-25-onboarding-tour-prd.md（PRD 尚未最终确认，实施前先请主人拍板）</div>
+<div class="stage-wrap">
+  <div class="stage-frame" id="frame">
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark">N</span><strong>NoMoTo</strong><span class="brand-sub">控制台 · v2.5</span></div>
+      <div class="header-actions" id="hdr-actions">
+        <label>项目 <select id="project-filter"><option>nomoto 主仓</option><option>+ 选择项目…</option></select></label>
+        <button class="button secondary" id="new-project-entry" title="新建项目">＋</button>
+        <button class="button secondary" id="manage-projects-entry">管理项目</button>
+        <span class="connection"><span class="dot"></span>已连接</span>
+        <button class="button secondary device-entry" id="device-entry">设备授权</button>
+        <button class="button secondary">刷新</button>
+      </div>
+    </header>
+    <nav class="navigation" id="nav-bar">
+      <button class="nav-item active" data-view="overview">总览</button>
+      <button class="nav-item" data-view="rules">调度规则</button>
+      <button class="nav-item" data-view="sessions">会话管理</button>
+      <button class="nav-item" data-view="runs">执行轮次</button>
+      <button class="nav-item" data-view="cards">待我处理 <span class="count">2</span></button>
+      <button class="nav-item" data-view="admin">管理后台</button>
+    </nav>
+    <main class="mock-main" id="mock-main">
+      <section id="view-overview">
+        <div class="page-heading"><div><p class="eyebrow">PILOT OVERVIEW</p><h1>今天的自动化</h1><p class="subtle">看见进展，只处理真正需要你的事。</p></div><button class="button primary" id="overview-new-session">＋ 新建会话</button></div>
+        <div class="summary-grid">
+          <div class="metric"><div class="metric-label">正在运行</div><div class="metric-value">3</div></div>
+          <div class="metric"><div class="metric-label">等待重试</div><div class="metric-value">0</div></div>
+          <div class="metric"><div class="metric-label">今日完成</div><div class="metric-value">12</div></div>
+          <div class="metric"><div class="metric-label">待调度处理</div><div class="metric-value">1</div></div>
+        </div>
+        <section class="panel"><div class="panel-heading"><h2>项目任务进度</h2><div><button class="button secondary" style="margin-right:8px">🔍 源码优化体检</button><button class="button secondary">新建 DAG（执行授权）</button></div></div>
+          <div class="list-row"><div><strong> nomoto 主仓 · 多平台模型分档</strong><div class="subtle">串行链 · 正在运行节点 2/4</div></div><span class="status">运行中</span></div>
+          <div class="list-row"><div><strong> nomoto 主仓 · 会话体验优化</strong><div class="subtle">并行 DAG · 5 个节点</div></div><span class="status">进行中</span></div>
+        </section>
+        <div class="work-grid">
+          <section class="panel"><div class="panel-heading"><h2>正在运行</h2><span class="subtle">最近 5 条</span></div><div class="list-row">调度 PR 审阅</div></section>
+          <section class="panel"><div class="panel-heading"><h2>等待重试</h2></div><div class="list-row">暂无</div></section>
+          <section class="panel"><div class="panel-heading"><h2>今日完成</h2></div><div class="list-row">已合并 PR #1415</div></section>
+          <section class="panel"><div class="panel-heading"><h2>待调度处理</h2></div><div class="list-row">重试网络超时</div></section>
+        </div>
+      </section>
+      <section id="view-admin" hidden>
+        <div class="page-heading"><div><p class="eyebrow">ADMIN</p><h1>管理后台</h1><p class="subtle">控制台的长期配置。这里的改动会写入真实调度配置，保存前自动备份。</p></div></div>
+        <div class="admin-layout">
+          <nav class="admin-subnav">
+            <div class="group">配置</div><a class="active">平台与模型</a>
+            <div class="group">状态</div><a>运行环境</a><a>软件更新</a>
+            <div class="replay-link" id="replay-entry">↻ 重看新手引导</div>
+          </nav>
+          <div class="admin-stack">
+            <section class="panel" id="admin-oneclick"><div class="panel-heading"><div><h2>一键配置</h2><p class="subtle">探测每个平台每类模型的最新版是否真的能用，再按任务需要生成全套建议</p></div></div>
+              <div style="padding:14px 18px"><button class="button primary">探测并生成建议</button> <span class="subtle"> 会消耗少量额度；结果填入草稿，点「保存」才生效</span></div>
+            </section>
+            <section class="panel" id="admin-platform-models"><div class="panel-heading"><h2>平台与模型</h2><span class="subtle">尚未保存过：表中为建议值</span></div>
+              <table class="admin-table"><tr><th>平台</th><th>轻量档</th><th>标准档</th><th>旗舰档</th></tr><tr><td>Codex</td><td>默认模型</td><td>默认模型</td><td>默认模型</td></tr><tr><td>Claude</td><td>默认模型</td><td>默认模型</td><td>默认模型</td></tr></table>
+              <div style="padding:12px 18px;text-align:right"><button class="button secondary" style="margin-right:8px">恢复建议值</button><button class="button primary" id="admin-save">保存</button></div>
+            </section>
+            <section class="panel" id="admin-max-sessions"><div class="panel-heading"><div><h2>最大会话数</h2><p class="subtle">同时可开启的调度会话上限，保存后立即对新建会话生效（默认 6，允许 1–12）</p></div><div><input class="form-input" style="width:64px" value="6"> <button class="button primary">保存上限</button></div></div></section>
+          </div>
+        </div>
+      </section>
+      <section id="view-sessions" hidden>
+        <div class="page-heading"><div><p class="eyebrow">SESSIONS</p><h1>会话管理</h1><p class="subtle">普通对话、调度协调与 PRD 设计，在同一个项目工作区里各就其位。</p></div><button class="button primary" id="session-new">＋ 新建会话</button></div>
+        <div class="panel session-layout">
+          <aside class="session-sidebar"><strong>会话管理</strong><div class="session-kind-tabs"><span class="on">普通 1</span><span>调度 0</span><span>设计 0</span></div><div class="session-item on">示例会话</div></aside>
+          <div class="session-body"><div class="bubble">您好！在下方输入需求即可开始。日常问题直接聊；跨模块新功能会自动建议改开设计会话，先出 PRD 和设计稿。</div><div class="subtle">选中上方「＋ 新建会话」可创建普通 / 设计 / 调度会话</div></div>
+        </div>
+      </section>
+      <div id="generic-view" hidden><div class="page-heading"><div><p class="eyebrow">NOMOTO</p><h1 id="generic-title">调度规则</h1><p class="subtle">引导中仅作演示，正式环境保留原页面数据。</p></div></div><div class="panel" style="padding:28px" class="subtle"><p class="subtle">请通过引导卡片继续下一步，或点击右上角「跳过」。</p></div></div>
+    </main>
+    <dialog class="mock-dialog" id="mock-dialog">
+      <h2 style="margin-bottom:10px">新建会话（原生 &lt;dialog&gt; 演示）</h2>
+      <p class="subtle" style="margin-bottom:16px">浏览器原生 dialog 在 top layer，任何普通 div 遮罩都盖不住它。因此 NoMoTo 引导检测到 dialog[open] 时会自动隐藏暂停，关闭后恢复原步骤。</p>
+      <button class="button primary" id="close-dialog">关闭弹窗，恢复引导</button>
+    </dialog>
+    <div id="ob-root"></div>
+  </div>
+</div>
+<script>
+const steps = [
+  { view: 'overview', selector: null, title: '欢迎使用 NoMoTo 👋', desc: '这里能看到所有自动化任务的进展，只有真正需要您拍板的事才会打扰您。接下来用约 1 分钟带您完成基本设置，并告诉您第一次怎么用。', tip: '引导随时可以跳过；以后想再看，点「管理后台 → 重看新手引导」即可。', nextLabel: '开始了解 →' },
+  { view: 'overview', selector: '#hdr-actions', title: '第一步：备好项目工作区', desc: 'NoMoTo 会在您登记的 Git 仓库里干活。点「＋」新建项目，点「管理项目」添加电脑里已有的仓库；左边的下拉框用来切换和筛选项目。', tip: '旁边绿点表示控制台和调度中台已连上；如果变灰或变红，先点「刷新」。' },
+  { view: 'admin', selector: '#admin-oneclick', title: '基本设置：平台与模型', desc: '这里管理 Codex、Claude 等 Agent 平台用哪些模型。推荐先点「探测并生成建议」，让系统实测哪些模型当前真的能用，自动填入全套推荐。', tip: '注意两点：①「探测」会发最小测试请求、消耗少量额度，所以由您亲自点；②探测结果只是草稿，必须点下方「保存」才会生效。' },
+  { view: 'admin', selector: '#admin-max-sessions', title: '会话上限：一般保持默认即可', desc: '限制同时运行的调度会话数量，默认最多 6 个（可设 1–12）。只影响之后新建的会话，不影响已打开的会话。', tip: '日常刚开始用时保持默认 6 即可，以后不够用了再来调大。' },
+  { view: 'sessions', selector: '#session-new', secondarySelector: '.session-kind-tabs', hideSecondaryOnMobile: true, title: '第一次使用：发起会话', desc: '点「＋ 新建会话」选项目、平台和模型，输入您的需求。会话分三种：普通会话（直接问答/开发）、设计会话（先出 PRD 和设计稿再动手，适合新功能）、调度会话（协调长期自动任务）。', tip: '不确定选哪种时保持默认「普通会话」即可；需求复杂时系统也会建议您改开设计会话。' },
+  { view: 'sessions', selector: '[data-view="cards"]', navFocus: true, title: '需要您决定的事，都在「待我处理」', desc: '当 Agent 遇到权限、预算或设计稿需要您确认时，卡片会集中出现在顶部「待我处理」。「调度规则」管理定时和事件任务，「执行轮次」查看每一轮运行记录。', tip: '平时的系统报错、自动重试由调度会话自己处理，不会都推给您。' },
+  { view: 'overview', selector: '.device-entry', title: '把控制台装进口袋', desc: '点右上角「设备授权」，可以生成二维码或 6 位临时码，把手机 App、Mac 客户端安全地绑到这台控制台，出门在外也能看进展、回卡片。', tip: '这就是全部基本流程！您可以点「完成并去新建会话」直接开始第一次对话。', isLast: true }
+];
+let cur = 0, active = true, pausedByDialog = false;
+const root = document.getElementById('ob-root');
+const frame = document.getElementById('frame');
+const mainEl = document.getElementById('mock-main');
+const dlg = document.getElementById('mock-dialog');
+
+function showView(name) {
+  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === name));
+  ['overview', 'admin', 'sessions'].forEach(v => { document.getElementById('view-' + v).hidden = v !== name; });
+  const gen = document.getElementById('generic-view');
+  if (!['overview', 'admin', 'sessions'].includes(name)) { gen.hidden = false; document.getElementById('generic-title').textContent = ({rules:'调度规则', runs:'执行轮次', cards:'待我处理'})[name] || name; } else gen.hidden = true;
+}
+document.querySelectorAll('.nav-item').forEach(b => b.addEventListener('click', () => { if (!active) showView(b.dataset.view); }));
+
+function unionRects(a, b, base) {
+  const r1 = a.getBoundingClientRect(), br = b ? b.getBoundingClientRect() : null;
+  if (!br || br.width === 0 || br.height === 0) return { left: r1.left - base.left, top: r1.top - base.top, width: r1.width, height: r1.height };
+  const r2 = br;
+  const left = Math.min(r1.left, r2.left) - base.left, top = Math.min(r1.top, r2.top) - base.top;
+  const right = Math.max(r1.right, r2.right) - base.left, bottom = Math.max(r1.bottom, r2.bottom) - base.top;
+  return { left, top, width: right - left, height: bottom - top };
+}
+
+function renderOverlay() {
+  if (!active || pausedByDialog) { root.innerHTML = ''; return; }
+  const s = steps[cur];
+  if (s.view) showView(s.view);
+  const frect = frame.getBoundingClientRect();
+  const mrect = mainEl.getBoundingClientRect();
+  mainEl.scrollTop = 0;
+  let target = null, rect = null;
+  if (s.selector) {
+    target = frame.querySelector(s.selector);
+    if (target) {
+      const sec = s.secondarySelector && !(s.hideSecondaryOnMobile && frame.classList.contains('mobile')) ? frame.querySelector(s.secondarySelector) : null;
+      rect = unionRects(target, sec, frect);
+      const pad = 8;
+      rect = { left: rect.left - pad, top: rect.top - pad, width: rect.width + pad * 2, height: rect.height + pad * 2 };
+    }
+  }
+  root.innerHTML = '<div class="ob-mask" data-m="t"></div><div class="ob-mask" data-m="b"></div><div class="ob-mask" data-m="l"></div><div class="ob-mask" data-m="r"></div><div class="ob-ring" id="ob-ring"></div><div class="ob-card" id="ob-card" role="dialog" aria-label="新手引导"></div>';
+  const W = frect.width, H = frect.height;
+  const masks = root.querySelectorAll('.ob-mask');
+  if (rect) {
+    masks[0].style.cssText = `left:0;top:0;width:${W}px;height:${Math.max(0, rect.top)}px`;
+    masks[1].style.cssText = `left:0;top:${rect.top + rect.height}px;width:${W}px;height:${Math.max(0, H - rect.top - rect.height)}px`;
+    masks[2].style.cssText = `left:0;top:${rect.top}px;width:${Math.max(0, rect.left)}px;height:${rect.height}px`;
+    masks[3].style.cssText = `left:${rect.left + rect.width}px;top:${rect.top}px;width:${Math.max(0, W - rect.left - rect.width)}px;height:${rect.height}px`;
+  } else {
+    masks[0].style.cssText = `left:0;top:0;width:${W}px;height:${H}px`;
+    masks[1].style.cssText = masks[2].style.cssText = masks[3].style.cssText = 'width:0;height:0;overflow:hidden';
+  }
+  const ring = document.getElementById('ob-ring');
+  if (rect) ring.style.cssText = `left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px;display:block`; else ring.style.display = 'none';
+
+  const card = document.getElementById('ob-card');
+  card.innerHTML = `
+    <div class="ob-kicker"><span>新手引导 · ${cur + 1} / ${steps.length}</span><button class="ob-skip" id="ob-skip">跳过</button></div>
+    <h3 class="ob-title">${s.title}</h3>
+    <p class="ob-desc">${s.desc}</p>
+    <div class="ob-tip">${s.tip}</div>
+    <div class="ob-actions">
+      <div class="ob-dots">${steps.map((_, i) => `<i class="${i === cur ? 'on' : ''}"></i>`).join('')}</div>
+      <div class="ob-btns">
+        ${cur > 0 ? '<button class="button secondary" id="ob-prev">上一步</button>' : ''}
+        ${s.isLast ? '<button class="button secondary" id="ob-stay">完成</button><button class="button primary" id="ob-go">完成并去新建会话</button>' : `<button class="button primary" id="ob-next">${s.nextLabel || '下一步'}</button>`}
+      </div>
+    </div>`;
+  card.querySelector('#ob-skip').onclick = finish;
+  const prev = card.querySelector('#ob-prev'); if (prev) prev.onclick = () => { cur--; renderOverlay(); };
+  const next = card.querySelector('#ob-next'); if (next) next.onclick = () => { cur++; renderOverlay(); };
+  const stay = card.querySelector('#ob-stay'); if (stay) stay.onclick = () => { finish(); toast('已退出引导，可在「管理后台 → 重看新手引导」随时重看'); };
+  const go = card.querySelector('#ob-go'); if (go) go.onclick = () => { finish(); openDialog(true); };
+
+  requestAnimationFrame(() => positionCard(card, rect, frect, mrect));
+}
+
+function positionCard(card, rect, frect, mrect) {
+  const cw = card.offsetWidth, ch = card.offsetHeight;
+  if (!rect) { card.classList.add('center'); card.style.left = ''; card.style.top = ''; card.style.transform = ''; card.style.left = `${(frect.width - cw) / 2}px`; card.style.top = `${(frect.height - ch) / 2}px`; card.style.transform = 'none'; return; }
+  const headerH = mrect.top - frect.top;
+  let left = rect.left + rect.width / 2 - cw / 2, top = rect.top + rect.height + 16;
+  if (top + ch > frect.height - 16) top = rect.top - ch - 16;
+  if (top < headerH + 8) top = Math.min(frect.height - ch - 16, headerH + 8);
+  left = Math.max(16, Math.min(left, frect.width - cw - 16));
+  card.style.left = `${left}px`; card.style.top = `${Math.max(12, top)}px`;
+}
+window.addEventListener('resize', () => { if (active) renderOverlay(); });
+document.addEventListener('keydown', e => {
+  if (!active || pausedByDialog) return;
+  if (e.key === 'Escape') { finish(); }
+  else if (e.key === 'ArrowRight' && cur < steps.length - 1) { cur++; renderOverlay(); }
+  else if (e.key === 'ArrowLeft' && cur > 0) { cur--; renderOverlay(); }
+});
+function finish() { active = false; root.innerHTML = ''; }
+function openDialog(fromFinish = false) { if (!dlg.open) { if (active) pausedByDialog = true; dlg.showModal(); renderOverlay(); } }
+dlg.addEventListener('close', () => { if (pausedByDialog) { pausedByDialog = false; renderOverlay(); } });
+document.getElementById('close-dialog').onclick = () => { dlg.close(); if (!active && !fromFinish) {} };
+document.getElementById('btn-dialog').onclick = () => openDialog();
+document.getElementById('btn-restart').onclick = () => { dlg.close(); pausedByDialog = false; cur = 0; active = true; renderOverlay(); };
+document.getElementById('btn-size').onclick = (e) => {
+  frame.classList.toggle('mobile');
+  const mob = frame.classList.contains('mobile');
+  e.target.textContent = mob ? '切换桌面宽度 (1440px)' : '切换手机宽度 (390px)';
+  e.target.classList.toggle('active', mob);
+  renderOverlay();
+  document.querySelector('.review-bar').dataset.mode = mob ? 'mobile' : 'desktop';
+};
+document.querySelectorAll('[data-jump]').forEach(b => b.onclick = () => { dlg.close(); pausedByDialog = false; cur = Number(b.dataset.jump); active = true; renderOverlay(); markActiveJump(); });
+function markActiveJump() { document.querySelectorAll('[data-jump]').forEach((b, i) => b.classList.toggle('active', active && i === cur)); }
+document.getElementById('replay-entry').onclick = () => { cur = 0; active = true; renderOverlay(); };
+let toastTimer;
+function toast(text) {
+  const old = document.querySelector('.toast-ok'); if (old) old.remove();
+  const el = document.createElement('div'); el.className = 'toast-ok'; el.textContent = text; frame.appendChild(el);
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.remove(), 3200);
+}
+renderOverlay();
+setInterval(() => { if (active && !pausedByDialog && document.getElementById('ob-card')) { renderOverlay(); } }, 600);
+window.__obDebug = () => {
+  const card = document.getElementById('ob-card'); const ring = document.getElementById('ob-ring');
+  const cr = card.getBoundingClientRect(), rr = ring.getBoundingClientRect(), fr = frame.getBoundingClientRect();
+  return { active, cur, view: [...document.querySelectorAll('.nav-item')].find(b => b.classList.contains('active'))?.dataset.view, cardInFrame: cr.left >= fr.left && cr.right <= fr.right + 1 && cr.bottom <= fr.bottom + 1, ring: { x: rr.x - fr.x, y: rr.y - fr.y, w: rr.width, h: rr.height }, card: { x: cr.x - fr.x, y: cr.y - fr.y, w: cr.width, h: cr.height } };
+};
+</script>
+</body>
+</html>
