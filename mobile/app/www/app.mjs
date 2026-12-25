@@ -319,6 +319,8 @@ function boot() {
   let activeRouteMode = 'custom-domain';
   let singleVpnPeerMeta = null;
   let discoveredWifiConsole = null;
+  let wifiDiscoverPending = false;
+  let wifiDiscoverGeneration = 0;
   const vpnTransportReady = import('./src/features/vpn-bind/index.mjs').then(mod => {
     vpnTransport = mod.createMobileVpnTransport({
       ...(rawWindowFetch ? { fetchImpl: rawWindowFetch } : {}),
@@ -1144,6 +1146,9 @@ function boot() {
 
   for (const mode of ['wifi', 'remote']) {
     $(`bind-tab-${mode}`)?.addEventListener('click', () => {
+      wifiDiscoverGeneration += 1;
+      discoveredWifiConsole = null;
+      if (els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = '';
       for (const choice of ['wifi', 'remote']) $(`bind-tab-${choice}`)?.setAttribute('aria-selected', String(choice === mode));
       const wifiBox = $('wifi-pair-box');
       const remoteBox = $('bind-remote');
@@ -1260,11 +1265,18 @@ function boot() {
   });
 
   els.wifiDiscoverBtn?.addEventListener('click', async () => {
-    const vt = await ensureVpnTransport();
-    if (!vt) return;
+    if (wifiDiscoverPending || bindPending || scanSession) return;
+    wifiDiscoverPending = true;
+    const generation = ++wifiDiscoverGeneration;
+    discoveredWifiConsole = null;
+    els.wifiDiscoverBtn.disabled = true;
+    if (els.wifiPairSubmit) els.wifiPairSubmit.disabled = true;
     if (els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = '正在扫描同 Wi-Fi 控制台…';
     try {
+      const vt = await ensureVpnTransport();
+      if (!vt) throw new Error('连接通道未就绪，请重试');
       const res = await vt.discoverWifi();
+      if (generation !== wifiDiscoverGeneration) return;
       if (res?.found) {
         discoveredWifiConsole = res;
         if (els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = `已发现同 Wi-Fi 控制台：「${res.consoleName || 'NoMoTo 控制台'}」，请输入 6 位对位码`;
@@ -1272,13 +1284,18 @@ function boot() {
         els.wifiDiscoverStatus.textContent = '未发现开启 10 分钟配对窗口的同 Wi-Fi 控制台（也可直接粘贴完整备用绑定码）';
       }
     } catch (error) {
-      if (els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = error?.message || '局域网扫描失败，请改用备用绑定码粘贴连接';
+      if (generation === wifiDiscoverGeneration && els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = error?.message || '局域网扫描失败，请改用备用绑定码粘贴连接';
+    } finally {
+      wifiDiscoverPending = false;
+      els.wifiDiscoverBtn.disabled = false;
+      if (els.wifiPairSubmit) els.wifiPairSubmit.disabled = false;
     }
   });
 
   els.wifiPairSubmit?.addEventListener('click', async () => {
+    if (wifiDiscoverPending || bindPending || scanSession) return;
     const vt = await ensureVpnTransport();
-    if (bindPending || scanSession) return;
+    if (wifiDiscoverPending || bindPending || scanSession) return;
     if (!vt) { bindMessage = '连接通道未就绪，请重试'; render(); return; }
     const pin = (els.wifiPairCode?.value || '').replace(/[\s-]+/g, '');
     bindPending = true;
@@ -1976,7 +1993,9 @@ function boot() {
   }
   function startAddConsole() {
     if (!hub.enabled) return;
+    wifiDiscoverGeneration += 1;
     discoveredWifiConsole = null;
+    if (els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = '';
     els.baseUrl.value = '';
     bindMessage = '';
     hub.adding = true;
