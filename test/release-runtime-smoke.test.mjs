@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { buildRelease, streamFileSha256Sync } from '../scripts/release.mjs';
 
-test('real tarball contains runtime dependencies, mobile assets and portable contracts', { timeout: 180000 }, t => {
+test('real tarball contains runtime dependencies, mobile assets and portable contracts', { timeout: 360000 }, t => {
   const root = resolve('.');
   const dir = mkdtempSync(join(root, '.release-smoke-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -26,8 +26,9 @@ test('real tarball contains runtime dependencies, mobile assets and portable con
   for (const file of ['mobile/src/features/notifications/index.mjs', 'mobile/app/www/index.html', 'docs/install/portable-agent-contract.md']) {
     assert.ok(existsSync(join(pkg, file)), `missing ${file}`);
   }
-  const install = spawnSync('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: pkg, encoding: 'utf8', timeout: 150000, env: { ...process.env, npm_config_cache: process.env.npm_config_cache || join(dir, 'npm-cache') } });
-  assert.equal(install.status, 0, install.stderr);
+  // Reuse npm's configured cache to avoid cold downloads during parallel test runs.
+  const install = spawnSync('npm', ['ci', '--prefer-offline', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: pkg, encoding: 'utf8', timeout: 300000 });
+  assert.equal(install.status, 0, `npm ci failed: status=${install.status}, signal=${install.signal}, error=${install.error?.code || 'none'}\n${install.stderr}`);
   const imports = spawnSync(process.execPath, ['--input-type=module', '-e', "await import('./src/server.mjs'); await import('./src/notifier.mjs')"], { cwd: pkg, encoding: 'utf8' });
   assert.equal(imports.status, 0, imports.stderr);
   const smoke = spawnSync(process.execPath, ['--input-type=module', '-e', `
