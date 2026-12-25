@@ -3581,9 +3581,9 @@ ${manifest}`;
         const previousGoal = record.mission?.goal || '';
         const prSnap = await this.#collectSessionPrSnapshot(record);
         const input = buildMissionDeltaPrompt(previousGoal, deltaText || '（无新增片段）', prSnap.text);
-        const digest = createHash('sha256').update(`${deltaText}\n${prSnap.text}`).digest('hex');
+        const cacheKey = `${deltaText}\n${prSnap.text}`;
         const cached = this.missionSummaryCache.get(id);
-        if (manual && cached?.digest === digest && this.now().getTime() - cached.at < MISSION_SUMMARY_CACHE_MS) {
+        if (manual && cached?.cacheKey === cacheKey && this.now().getTime() - cached.at < MISSION_SUMMARY_CACHE_MS) {
           record.mission = this.#mergeMissionInput(record.mission, { prs: prSnap.prs });
           this.#writeMissionSidecar(record);
           record.missionSummary = { status: 'ready', historyIncomplete: cached.result.historyIncomplete, outdated: true };
@@ -3606,7 +3606,7 @@ ${manifest}`;
             this.#persist(record);
           }
           const response = { mission: record.mission, historyIncomplete: Boolean(record.continuedFrom || record._historyIncomplete) };
-          this.missionSummaryCache.set(id, { digest, result: response, at: this.now().getTime() });
+          this.missionSummaryCache.set(id, { cacheKey, result: response, at: this.now().getTime() });
           record.missionSummary = { status: 'ready', historyIncomplete: response.historyIncomplete, ...(record._missionDirty ? { outdated: true } : {}) };
           return response;
         } catch (error) {
