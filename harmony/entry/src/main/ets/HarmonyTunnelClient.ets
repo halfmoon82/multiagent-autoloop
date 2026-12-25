@@ -728,6 +728,21 @@ function clonePeerRecord(item: HarmonyPeerRecord): HarmonyPeerRecord {
   return copy;
 }
 
+const RELAY_TICKET_ERROR_CODES: string[] = ['INVALID_TICKET', 'INSTALL_ID_MISMATCH', 'TOKEN_TICKET_MISMATCH'];
+
+function isRelayTicketErrorBody(bodyText: string): boolean {
+  try {
+    const parsed = JSON.parse(bodyText || '{}') as TunnelErrorBody;
+    return RELAY_TICKET_ERROR_CODES.indexOf(String(parsed?.code || '')) >= 0;
+  } catch {
+    return false;
+  }
+}
+
+function relayTicketFailedResponse(): HarmonyHttpResponse {
+  return jsonErrorResponse(502, '官方中转通道票据暂未通过校验，正在自动重连', 'RELAY_AUTH_FAILED');
+}
+
 function jsonErrorResponse(status: number, error: string, code: string): HarmonyHttpResponse {
   const body: TunnelErrorBody = { error: error, code: code };
   const headers: Record<string, string> = { 'content-type': 'application/json; charset=utf-8' };
@@ -1569,20 +1584,28 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
       // 2) vpn-service 多路复用 / HTTP 中转兜底
       if (peer.peerId && peer.vpnRoute) {
         try {
-          const relayHeaders = copyStringRecord(headers);
-          if (peer.vpnTicket) relayHeaders['x-vpn-ticket'] = peer.vpnTicket;
-          else if (peer.hostPubKeyFp) relayHeaders['x-vpn-peer-fp'] = peer.hostPubKeyFp;
           const relayUrl = `${peer.vpnRoute.replace(/\/$/, '')}/v1/relay/${encodeURIComponent(peer.peerId)}${safePath}`;
-          const relayInit: HarmonyFetchInit = {
-            method: init?.method,
-            headers: relayHeaders,
-            body: init?.body,
-            abortToken: streamAbort,
-            timeoutMs: remoteTimeoutMs,
-          };
-          const res = await invokeWithAbortAndTimeout(fetchFn, relayUrl, relayInit, streamAbort, remoteTimeoutMs + 5000);
-          setRouteState(consoleId, res.status === 502 ? 'offline' : 'relay');
-          return res;
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            const omitTicket = attempt === 1;
+            const relayHeaders = copyStringRecord(headers);
+            if (!omitTicket && peer.vpnTicket) relayHeaders['x-vpn-ticket'] = peer.vpnTicket;
+            else if (peer.hostPubKeyFp) relayHeaders['x-vpn-peer-fp'] = peer.hostPubKeyFp;
+            const relayInit: HarmonyFetchInit = {
+              method: init?.method,
+              headers: relayHeaders,
+              body: init?.body,
+              abortToken: streamAbort,
+              timeoutMs: remoteTimeoutMs,
+            };
+            const res = await invokeWithAbortAndTimeout(fetchFn, relayUrl, relayInit, streamAbort, remoteTimeoutMs + 5000);
+            if (res.status === 401 && isRelayTicketErrorBody(await readJsonTextSafe(res))) {
+              if (!omitTicket && peer.hostPubKeyFp && peer.deviceToken) continue;
+              setRouteState(consoleId, 'offline');
+              return relayTicketFailedResponse();
+            }
+            setRouteState(consoleId, res.status === 502 ? 'offline' : 'relay');
+            return res;
+          }
         } catch {
           setRouteState(consoleId, 'offline');
         }
