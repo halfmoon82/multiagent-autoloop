@@ -5,8 +5,6 @@ export const MISSION_GATE_PREFIX = '【回合末本地门检】';
 const openState = new Map();
 const busySessions = new Set();
 const lastSessions = new Map();
-const requestedHistory = new Map();
-let requestAutoSummary = null;
 
 const h = (tag, className, text) => {
   const node = document.createElement(tag);
@@ -56,7 +54,8 @@ function buildGoalSection(session, mission) {
   const state = session?.missionSummary;
   const text = mission?.goal ? `主线目标：${mission.goal}${state?.historyIncomplete ? '（历史不完整）' : ''}${state?.outdated ? '（等待更新）' : ''}${state?.status === 'error' ? '（更新失败）' : ''}`
     : state?.status === 'error' ? '自动归纳暂不可用' : '正在根据会话记录归纳';
-  return h('div', 'mission-goal-line', text);
+  const prText = Array.isArray(mission?.prs) && mission.prs.length ? `（PR：${mission.prs.map(p => `#${p.number} ${p.state || '?'}${p.ci ? ' ' + p.ci : ''}`).join('、')}）` : '';
+  return h('div', 'mission-goal-line', text + prText);
 }
 
 export function buildMissionDrawerPanel(session) {
@@ -108,13 +107,6 @@ export function renderMissionDrawerMount(session) {
   mount.dataset.missionMount = id;
   if (openState.get(id) === true) {
     mount.append(buildMissionDrawerPanel(session));
-    const messages = (session?.messages || []).filter(item => item?.role === 'user' || item?.role === 'agent');
-    const last = messages.at(-1);
-    const signature = `${messages.length}:${last?.at || ''}:${String(last?.text || '').length}:${session?.missionSummary?.status === 'stale' ? 'stale' : ''}:${session?.missionSummary?.outdated ? Math.floor(Date.now() / 30000) : ''}`;
-    if (session?.missionSummary?.status !== 'pending' && requestedHistory.get(id) !== signature && requestAutoSummary) {
-      requestedHistory.set(id, signature);
-      queueMicrotask(() => { if (openState.get(id)) void requestAutoSummary(id); });
-    }
   }
   return mount;
 }
@@ -144,8 +136,6 @@ export function initMissionDrawer({ api, getSession, onUpdated, onError } = {}) 
     }
   };
 
-  requestAutoSummary = sessionId => savePatch(sessionId, { autoSummary: true });
-
   document.addEventListener('change', async event => {
     const input = event.target?.closest?.('input[type="checkbox"][data-mission-check]');
     if (!input) return;
@@ -172,7 +162,6 @@ export function initMissionDrawer({ api, getSession, onUpdated, onError } = {}) 
     if (action === 'toggle-drawer') {
       const next = !(openState.get(sessionId) === true);
       openState.set(sessionId, next);
-      if (!next) requestedHistory.delete(sessionId);
       onUpdated?.(sessionId, (getSession?.(sessionId) || lastSessions.get(sessionId))?.mission);
       return;
     }

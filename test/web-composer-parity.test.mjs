@@ -294,7 +294,7 @@ test('网页浏览器：状态行一行小字无胶囊无圆点，空闲隐藏�
   await page.getByRole('button', { name: '打断', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('#session-workspace').innerText.includes('换个思路'));
   await page.waitForFunction(() => document.querySelector('form[data-action="session-message"][data-id="w1"] textarea').value === '');
-  assert.deepEqual(calls.at(-1), ['send', '换个思路', { interrupt: true, attachments: [] }]);
+  assert.deepEqual(calls.at(-1), ['send', '换个思路', { interrupt: true, attachments: [], ownerMessage: true }]);
   // 空闲：状态行整行隐藏
   Object.assign(record, { status: 'idle', busy: false, turnStartedAt: null, activity: '' });
   await page.waitForFunction(() => !document.querySelector('.composer-status-line'), null, { timeout: 5000 });
@@ -320,7 +320,7 @@ test('网页浏览器：按下-松开-点击同拍派发时，打断带内容仍
   });
   assert.equal(shown, true, 'click 同步渲染后乐观气泡必须已在页面上');
   await page.waitForFunction(() => document.querySelector('#session-workspace').innerText.includes('换个思路'), null, { timeout: 3000 });
-  assert.deepEqual(calls.at(-1), ['send', '换个思路', { interrupt: true, attachments: [] }]);
+  assert.deepEqual(calls.at(-1), ['send', '换个思路', { interrupt: true, attachments: [], ownerMessage: true }]);
   release?.();
   assert.deepEqual(errors, []);
 });

@@ -551,7 +551,7 @@ async function sessionMessageRoute(res, url, route, ctx, body, req) {
   const fields = { sessionId: id, sourceDeviceId: ctx.device.id };
   let result;
   try {
-    result = await sessions.send(id, text, { interrupt: body.interrupt === true, ...(Array.isArray(body.attachments) && body.attachments.length ? { attachments: body.attachments } : {}) });
+    result = await sessions.send(id, text, { interrupt: body.interrupt === true, ...(Array.isArray(body.attachments) && body.attachments.length ? { attachments: body.attachments } : {}), ...(text ? { ownerMessage: true } : {}) });
     if (typeof ctx.annotateDesignSession === 'function') result = await ctx.annotateDesignSession(result);
   } catch (error) { auditFailure(ctx, req, 'session.message', fields); throw error; }
   audit(ctx, req, 'session.message', fields);
@@ -651,7 +651,7 @@ async function sessionCreateRoute(res, body, ctx, req) {
   const fields = { project: known.path, kind, platform, attachments: attachments?.length || 0, sourceDeviceId: ctx.device.id };
   let result;
   try {
-    result = await sessions.start({ kind, prompt, project: known.path, platform, ...(attachments ? { attachments } : {}) });
+    result = await sessions.start({ kind, prompt, project: known.path, platform, ...(kind !== 'scheduling' ? { ownerMessage: true } : {}), ...(attachments ? { attachments } : {}) });
     if (typeof ctx.annotateDesignSession === 'function') result = await ctx.annotateDesignSession(result);
   } catch (error) { auditFailure(ctx, req, 'session.create', fields); throw error; }
   audit(ctx, req, 'session.create', fields);

@@ -224,7 +224,7 @@ test('App 浏览器：运行中状态行只剩一行小字，打断两用，队�
   await page.locator('.sessions-composer-input').fill('换个思路');
   await page.locator('.sessions-steer-btn').click();
   await page.waitForFunction(() => document.querySelector('.sessions-composer-input').value === '');
-  assert.deepEqual(calls.at(-1), ['send', '换个思路', { interrupt: true }]);
+  assert.deepEqual(calls.at(-1), ['send', '换个思路', { interrupt: true, ownerMessage: true }]);
   assert.match(await page.locator('.sessions-message-window').innerText(), /换个思路/);
   assert.deepEqual(errors, []);
 });

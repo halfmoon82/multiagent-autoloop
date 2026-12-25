@@ -68,6 +68,14 @@
 - 触发续推时：先检查 `consecutiveCount`：若已 ≥3，则向会话消息流追加一条带 `【回合末本地门检】` 前缀的安全停靠提示（说明已连续自动推进 3 轮仍停在未完成状态、等待主人查看或外部回传后重置），然后保持 idle 不再续推；否则 `consecutiveCount += 1`，向消息流写入一条带 `【回合末本地门检】` 前缀的提示消息（复用普通系统/提示消息写入方式，前端直接显示），并立即以该提示作为内部消息（标记 `gateAuto: true`）启动下一轮。
 - 测试必须覆盖：设计会话零自动轮、无回传假等待被拦、有真实审阅追踪不误拦、硬卡点/未决权限/未决决策卡停靠、连续 3 轮后第 4 次不触发、主人新发言与外部回传分别重置计数、计数不调用任何模型。
 
+### 4.4 主线 goal 自动归纳（主人消息驱动 + 低 Token 增量去抖）
+
+- **触发来源白名单**：仅网页 `POST /api/scheduling-sessions/:id/messages`、设备端 `POST /api/mobile/sessions/:id/messages` 及两者的建会话首轮显式传 `ownerMessage: true`；内部排队项透传该标记并决定该轮 `ownerTurn`。调度台投递、Hub/worker 唤醒、审阅结论、门检 `gateAuto` 续跑等其余入口默认 `ownerMessage: false`，永不触发自动归纳；以 `user` 角色入档的非主人消息也不进归纳增量。
+- **收尾去抖（更省档）**：在人类轮（`ownerTurn`）收尾时累积“上次 goal 增量片段”（脱敏、上限 6000 字）并进入去抖器；安静满 5 分钟且会话空闲时执行一次，或从首批增量标记起满 15 分钟（最长顺延兜底，空闲即跑）强制合并一次。归纳运行期间新增的人类轮再排下一次，已完成的归纳结果不因新消息到达而作废重跑。
+- **独立一次性轻量归纳器**：复用 `titleCommandArgs` 同款轻量 CLI 参数（`--print --model <light> --tools '' --strict-mcp-config --disable-slash-commands --no-session-persistence --disable hooks`），独立进程执行，绝不向主会话发送归纳隐藏轮、不占用主会话状态或 `liveText`；单次超时 90 秒强杀；输出经 `parseMissionGoalOutput` 容错提取 `goal` 并脱敏。`PUT /mission { autoSummary: true }` 保留为手动/兼容触发入口（忙时排队到空闲执行，同增量内容 30 秒内缓存去重）。
+- **关联 PR 与当前状态（代码核实、0 额外模型 Token）**：归纳任务从本地 `pr-review-chain-state.json` 取 `item.session === record.id` 的最近 ≤5 个 PR，经 `gh pr view`（只读、15s 超时，0 模型 Token）核实 `state/reviewDecision/CI`，失败退回本地跟踪状态；合并进 `mission.prs` 随 sidecar 持久化并注入每轮置顶主线卡与抽屉文案，同时作为事实段落喂给归纳器写准 `goal`；不触发归纳的会话不做 `gh` 调用。
+- **只合并 `goal`（及代码核实的 `prs`）与失败可恢复**：自动归纳只更新 `goal`（保留 `items`、`authorizedScope`、`ownerBoundary` 及并发手动 `goal` 修改），失败写 `missionSummary: { status: 'error', error }` 并记一行脱敏 `console.warn`，下一条人类消息轮可再次触发。抽屉展开不再由前端自动发送 `autoSummary` 请求（避免开抽屉即烧模型 Token），移动端开着抽屉轮询同步服务端最新 `mission/missionSummary`；移动端手动保存请求带 30 秒 `AbortSignal.timeout`，防挂死 `saving` 锁。
+
 ## 5. 前端界面规格（节点 3：mission-drawer-ui-four-surfaces）
 
 - 数据读取：直接用现有会话轮询拿到的 `session.mission` 与消息流中 `【回合末本地门检】` 提示消息，不另起高频轮询定时器。

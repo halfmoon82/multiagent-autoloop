@@ -69,6 +69,9 @@ const sessions = [
   },
 ];
 
+// 无 mission 卡片模拟“后端已按人类消息自动归纳出主线”后的状态（抽屉不再靠打开时额外请求模型生成）
+sessions[1].mission = mergeMission(sessions[1].mission || null, { goal: '<b>自动归纳的新主线</b>' });
+
 const puts = [];
 const hub = await fakeHub((req, res) => json(res, {
   runs: [], cards: [], lines: [], agents: [], channels: [], timers: [], spending: {}, pauses: {},
@@ -156,7 +159,7 @@ try {
     assert.equal(opened.exists, true, '点击入口应展开抽屉');
     assert.ok(opened.goalText.includes('完成日报接口、回归测试与合并单闭环'));
     assert.equal(opened.editLabel, '');
-    assert.ok(puts.some(item => item.id === 'sess-mission-main' && item.patch.autoSummary === true));
+    assert.equal(puts.filter(item => item.id === 'sess-mission-main' && item.patch.autoSummary === true).length, 0, '展开抽屉不再自动发起模型归纳请求');
     assert.equal(opened.checkCount, 4);
     assert.equal(opened.doneCount, 2);
     assert.ok(opened.boundAuth.includes('✓') && opened.boundAuth.includes('已获授权可直接推进的范围') && opened.boundAuth.includes('建分支'));
@@ -355,7 +358,7 @@ try {
     assert.equal(appFlow.serverM1Done, false, '安卓勾选第 1 项后服务端 mission done=false');
     assert.equal(appFlow.gateWarn, false, '安卓消息流门检消息应有高亮提示');
     assert.equal(appFlow.hasContinueSwitchBtn, false, '安卓不得出现持续推进开关按钮');
-    assert.ok(puts.filter(item => item.patch.autoSummary).length > beforeAppSummaryCount, '安卓展开主线自动发起归纳');
+    assert.equal(puts.filter(item => item.patch.autoSummary).length, beforeAppSummaryCount, '展开主线抽屉不额外触发模型归纳，只同步服务端主线');
     await page.waitForFunction(() => document.querySelector('.sessions-mission-panel .sessions-mission-goal-line')?.textContent.includes('完成日报接口'), null, { timeout: 10000 });
 
     assert.equal(await page.evaluate(() => Boolean(document.querySelector('.sessions-mission-panel input[type="text"]'))), false);

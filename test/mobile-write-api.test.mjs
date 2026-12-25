@@ -456,7 +456,7 @@ test('绑定设备可经移动端网关向会话发消息，复用同一 session
   const payload = await response.json();
   assert.equal(payload.sourceDeviceId, ctx.deviceId);
   const sendCall = ctx.sessions.calls.find(call => call[0] === 'send');
-  assert.deepEqual(sendCall, ['send', 'sess-live', '请继续完善 PRD 的边界章节', { interrupt: false }]);
+  assert.deepEqual(sendCall, ['send', 'sess-live', '请继续完善 PRD 的边界章节', { interrupt: false, ownerMessage: true }]);
 
   const missing = await mobileFetch(ctx.url, '/api/mobile/sessions/nope/messages', {
     method: 'POST', token: ctx.deviceToken, body: { text: 'x' },
@@ -598,7 +598,7 @@ test('会话消息附件经移动网关原样传给会话管理器', async t => 
   const attachment = { name: '说明.md', type: 'text/markdown', size: 4, dataBase64: Buffer.from('正文').toString('base64') };
   const response = await mobileFetch(ctx.url, '/api/mobile/sessions/sess-live/messages', { method: 'POST', token: ctx.deviceToken, body: { text: '看附件', attachments: [attachment] } });
   assert.equal(response.status, 200);
-  assert.deepEqual(ctx.sessions.calls.find(call => call[0] === 'send'), ['send', 'sess-live', '看附件', { interrupt: false, attachments: [attachment] }]);
+  assert.deepEqual(ctx.sessions.calls.find(call => call[0] === 'send'), ['send', 'sess-live', '看附件', { interrupt: false, attachments: [attachment], ownerMessage: true }]);
 });
 
 test('会话附件请求不再被旧 64KB 上限误拦截', async t => {
