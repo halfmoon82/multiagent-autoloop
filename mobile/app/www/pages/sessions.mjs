@@ -41,10 +41,12 @@ export async function putSessionMission(client, sessionId, patch, { fetchImpl } 
   const url = new URL(`/api/mobile/sessions/${encodeURIComponent(String(sessionId || ''))}/mission`, base);
   const token = typeof client?.tokenStore?.get === 'function' ? await client.tokenStore.get() : null;
   const doFetch = fetchImpl || ((u, init) => globalThis.fetch(u, init));
+  const timeoutSignal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(30000) : undefined;
   const response = await doFetch(url.toString(), {
     method: 'PUT',
     headers: { 'content-type': 'application/json', 'x-console-request': '1', ...(token ? { 'x-device-token': token } : {}) },
     body: JSON.stringify(patch || {}),
+    ...(timeoutSignal ? { signal: timeoutSignal } : {}),
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(payload?.error || `主线保存失败（${response.status}）`);
@@ -1045,7 +1047,6 @@ export function mount(ctx) {
   // ---- 主线目标抽屉（与网页 session.mission 同源，复用详情轮询节奏同步，无新增定时器） ----
   const missionById = new Map();
   const summaryById = new Map();
-  const requestedHistory = new Map();
   const mobileMissionUi = { sessionId: '', open: false, saving: false };
   let missionFetchInflight = false;
   let lastMissionFetchAt = 0;
@@ -1083,18 +1084,11 @@ export function mount(ctx) {
 
     missionPanel.classList.toggle('paused-hard', hard);
     missionPanel.replaceChildren();
-    const summary = summaryById.get(session.id) || session.missionSummary;
+    const summary = session.missionSummary || summaryById.get(session.id);
     const goalText = mission?.goal ? `主线目标：${mission.goal}${summary?.historyIncomplete ? '（历史不完整）' : ''}${summary?.outdated ? '（等待更新）' : ''}${summary?.status === 'error' ? '（更新失败）' : ''}`
       : summary?.status === 'error' ? '自动归纳暂不可用' : '正在根据会话记录归纳';
-    missionPanel.appendChild(node('div', { className: 'sessions-mission-goal-line', text: goalText }));
-    const messages = (session.messages || []).filter(item => item?.role === 'user' || item?.role === 'agent');
-    const last = messages.at(-1);
-    const signature = `${messages.length}:${last?.at || ''}:${String(last?.text || '').length}:${summary?.status === 'stale' ? 'stale' : ''}:${summary?.outdated ? Math.floor(Date.now() / 30000) : ''}`;
-    if (summary?.status !== 'pending' && !mobileMissionUi.saving && requestedHistory.get(session.id) !== signature) {
-      requestedHistory.set(session.id, signature);
-      queueMicrotask(() => { if (mobileMissionUi.open && state.session?.id === session.id) void saveMobileMission({ autoSummary: true }); });
-    }
-
+    const prText = Array.isArray(mission?.prs) && mission.prs.length ? `（PR：${mission.prs.map(p => `#${p.number} ${p.state || '?'}${p.ci ? ' ' + p.ci : ''}`).join('、')}）` : '';
+    missionPanel.appendChild(node('div', { className: 'sessions-mission-goal-line', text: goalText + prText }));
     const listBox = node('div', { className: 'sessions-mission-checklist' });
     for (const item of items) {
       const box = node('input', { className: 'sessions-mission-checkbox', attrs: { type: 'checkbox', 'data-mission-check': String(item.id || '') } });
@@ -1150,7 +1144,6 @@ export function mount(ctx) {
   missionToggle.addEventListener('click', () => {
     if (!state.session?.id) return;
     mobileMissionUi.open = !mobileMissionUi.open;
-    if (!mobileMissionUi.open) requestedHistory.delete(state.session.id);
     renderMissionSection(state.session);
     if (mobileMissionUi.open) void syncMobileMission(state.session.id, true);
   });
@@ -2134,6 +2127,7 @@ export function mount(ctx) {
       } else await load({ quiet: true });
       const session = (state.snapshot?.sessions || []).find(item => item.id === state.detailSessionId);
       if (!session) return;
+      if (mobileMissionUi.open) void syncMobileMission(session.id);
       // 会话内决策卡：待确认请求集合变化时才重绘（用 id 串比对，避免每次轮询重建按钮造成抖动）。
       const permissionKey = (session.pendingPermissions || []).map(item => item.id).join(',');
       const decisionKey = decisionKeyOf(decisionsFor(session.id));

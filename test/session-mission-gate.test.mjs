@@ -92,152 +92,122 @@ function sampleMission(over = {}) {
   });
 }
 
-test('主线归纳使用当前 ACP 会话，不另起模型且保留授权边界', async t => {
-  const root = mkdtempSync(path.join(tmpdir(), 'mission-current-session-'));
-  const { manager, perSpawnPrompts } = makeManager(root, text => text.includes('【主线归纳】')
-    ? '{"goal":"修复库存导出"}' : '已收到。');
+test('手动 autoSummary 走独立归纳器，不向主会话塞归纳轮，保留 items 与授权边界', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-isolated-manual-'));
+  const sentPrompts = []; const seen = [];
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    summarizeMission: async input => { seen.push(input); return '修复库存导出'; },
+    spawnFn: () => createScriptedProcess({ sentPrompts, getReply: () => '已收到。' }).process });
   t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
-  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('gate-ledger'), prompt: '先修复支付导出' });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-isolated-manual'), prompt: '先修支付导出' });
   await waitFor(() => manager.list({ id })[0]?.status === 'idle');
   await manager.send(id, '更正为库存导出');
   await waitFor(() => manager.list({ id })[0]?.status === 'idle');
-  await manager.updateMission(id, { authorizedScope: '仅检查', ownerBoundary: '不得发布' });
+  await manager.updateMission(id, { items: [{ text: '保留清单甲', done: true }], authorizedScope: '仅检查', ownerBoundary: '不得发布' });
   await manager.updateMission(id, { autoSummary: true });
   await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
-  assert.equal(perSpawnPrompts.length, 1);
-  assert.equal(manager.list({ id })[0].mission.goal, '修复库存导出');
-  assert.equal(manager.list({ id })[0].mission.authorizedScope, '仅检查');
-  assert.equal(manager.list({ id })[0].mission.ownerBoundary, '不得发布');
+  const s = manager.list({ id })[0];
+  assert.equal(s.mission.goal, '修复库存导出');
+  assert.equal(s.mission.items.length, 1);
+  assert.equal(s.mission.items[0].text, '保留清单甲');
+  assert.equal(s.mission.authorizedScope, '仅检查');
+  assert.equal(s.mission.ownerBoundary, '不得发布');
+  assert.match(seen.join('\n'), /更正为库存导出/);
+  assert.equal(sentPrompts.some(text => text.includes('【主线归纳】')), false, '主会话不得收到归纳隐藏轮');
+  assert.ok(sentPrompts.every(text => text.length > 0 && !text.includes('上次主线：')));
 });
 
-test('忙碌会话先完成原任务和排队消息，再用同一会话归纳', async t => {
-  const root = mkdtempSync(path.join(tmpdir(), 'mission-busy-'));
-  const sentPrompts = [];
+test('自动归纳只由人类来源消息轮收尾触发，默认/调度来源不触发', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-owner-only-'));
+  const inputs = []; const sentPrompts = [];
   const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
-    spawnFn: () => createScriptedProcess({ sentPrompts, replyDelay: 60, getReply: text => text.includes('【主线归纳】') ? '{"goal":"修复库存"}' : '已处理' }).process });
+    missionSummaryQuietMs: 60, missionSummaryMaxDeferMs: 250,
+    summarizeMission: async input => { inputs.push(input); return `主线-${inputs.length}`; },
+    spawnFn: () => createScriptedProcess({ sentPrompts, getReply: text => `答复:${text.slice(0, 12)}` }).process });
   t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
-  const started = await manager.start({ kind: 'normal', project: fixtureProject('mission-busy'), prompt: '原任务' });
-  await manager.send(started.id, '排队消息');
-  await manager.updateMission(started.id, { autoSummary: true });
-  await waitFor(() => manager.list({ id: started.id })[0]?.missionSummary?.status === 'ready');
-  assert.equal(sentPrompts.length, 3);
-  assert.match(sentPrompts[1], /排队消息/);
-  assert.match(sentPrompts[2], /【主线归纳】/);
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-owner-only'), prompt: '人类初始需求', ownerMessage: true });
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  await waitFor(() => inputs.length === 1);
+  assert.match(inputs[0], /人类初始需求/);
+
+  await manager.send(id, '【调度台】PR 审阅结论：CHANGES');
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  await new Promise(r => setTimeout(r, 180));
+  assert.equal(inputs.length, 1, '非 ownerMessage 的调度/worker 消息不得触发归纳');
+
+  await manager.send(id, '人类纠偏：改做库存导出', { ownerMessage: true });
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  await waitFor(() => inputs.length === 2);
+  assert.match(inputs[1], /上次主线：主线-1/);
+  assert.match(inputs[1], /人类纠偏：改做库存导出/);
 });
 
-test('归纳前重新核验 ACP 所选模型', async t => {
-  const root = mkdtempSync(path.join(tmpdir(), 'mission-model-'));
-  const configCalls = [];
+test('安静窗口内连续多个人类轮合并成一次归纳，只增量喂料', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-debounce-merge-'));
+  const inputs = [];
   const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
-    spawnFn: () => createScriptedProcess({ sentPrompts: [], configCalls, getReply: text => text.includes('【主线归纳】') ? '{"goal":"任务"}' : '已收到' }).process });
+    missionSummaryQuietMs: 200, missionSummaryMaxDeferMs: 1500,
+    summarizeMission: async input => { inputs.push(input); return `合并目标${inputs.length}`; },
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], replyDelay: 15, getReply: () => '收到' }).process });
   t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
-  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-model'), prompt: '任务' });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-debounce-merge'), prompt: '非人类轮' });
   await waitFor(() => manager.list({ id })[0]?.status === 'idle');
-  const record = manager.sessions.get(id);
-  record.use = 'acp'; record.model = 'selected-model'; record.modelOptionId = 'model';
-  const before = configCalls.length;
-  await manager.updateMission(id, { autoSummary: true });
-  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
-  assert.ok(configCalls.slice(before).some(call => call.configId === 'model' && call.value === 'selected-model'));
+  await manager.send(id, '主人第一句需求', { ownerMessage: true });
+  await new Promise(r => setTimeout(r, 50));
+  await manager.send(id, '主人第二句补充', { ownerMessage: true });
+  await new Promise(r => setTimeout(r, 50));
+  await manager.send(id, '主人第三句更正', { ownerMessage: true });
+  await waitFor(() => inputs.length === 1);
+  await new Promise(r => setTimeout(r, 300));
+  assert.equal(inputs.length, 1, '5 分钟安静窗口内多轮应合并为一次');
+  assert.match(inputs[0], /主人第一句需求/);
+  assert.match(inputs[0], /主人第三句更正/);
 });
 
-test('模型以 JSON 代码块返回主线时正常接收', async t => {
-  const root = mkdtempSync(path.join(tmpdir(), 'mission-fenced-json-'));
-  const { manager } = makeManager(root, text => text.includes('【主线归纳】') ? '```json\n{"goal":"当前任务"}\n```' : '已收到');
+test('人类轮密集收尾超过最长顺延上限时仍触发归纳', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-max-defer-'));
+  const inputs = [];
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    missionSummaryQuietMs: 180, missionSummaryMaxDeferMs: 260,
+    summarizeMission: async input => { inputs.push(input); return `封顶主线${inputs.length}`; },
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], replyDelay: 10, getReply: () => 'ok' }).process });
   t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
-  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-fenced-json'), prompt: '任务' });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-max-defer'), prompt: 'init' });
   await waitFor(() => manager.list({ id })[0]?.status === 'idle');
-  await manager.updateMission(id, { autoSummary: true });
-  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
-  assert.equal(manager.list({ id })[0].mission.goal, '当前任务');
-});
-
-test('归纳中立即引导将消息作为正常轮次处理，不吞掉用户答复', async t => {
-  const root = mkdtempSync(path.join(tmpdir(), 'mission-steer-'));
-  const sentPrompts = []; const steerCalls = [];
-  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false, settleMs: 10,
-    spawnFn: () => createScriptedProcess({ sentPrompts, steerCalls, replyDelay: 70,
-      getReply: text => text.includes('【主线归纳】') ? '{"goal":"原任务"}' : text.includes('请处理新消息') ? '新消息已处理' : '已收到' }).process });
-  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
-  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-steer'), prompt: '原任务' });
-  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
-  await manager.updateMission(id, { autoSummary: true });
-  await waitFor(() => manager.sessions.get(id).missionSummaryRunning);
-  await manager.send(id, '请处理新消息');
-  const queued = manager.sessions.get(id).queue[0];
-  await manager.steerQueued(id, queued.id);
-  await waitFor(() => manager.list({ id })[0]?.messages.some(item => item.role === 'agent' && item.text === '新消息已处理'));
-  assert.equal(steerCalls.length, 0);
-  assert.equal(manager.sessions.get(id).queue.length, 0);
-});
-
-test('同一会话多次归纳不重复注入已有的完整历史', async t => {
-  const root = mkdtempSync(path.join(tmpdir(), 'mission-repeat-'));
-  let nowMs = Date.now();
-  const sentPrompts = [];
-  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false, now: () => new Date(nowMs),
-    spawnFn: () => createScriptedProcess({ sentPrompts, getReply: text => text.includes('【主线归纳】') ? '{"goal":"当前任务"}' : '已收到' }).process });
-  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
-  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-repeat'), prompt: `原任务 ${'甲'.repeat(1000)}` });
-  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
-  for (let i = 0; i < 3; i += 1) {
-    await manager.send(id, `第 ${i} 次补充 ${'乙'.repeat(1000)}`);
-    await waitFor(() => manager.list({ id })[0]?.status === 'idle');
-    await manager.updateMission(id, { autoSummary: true });
-    await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
+  for (let i = 0; i < 4; i += 1) {
+    await manager.send(id, `人类第${i + 1}条消息`, { ownerMessage: true });
+    await new Promise(r => setTimeout(r, 90));
   }
-  assert.equal(manager.list({ id })[0].missionSummary.outdated, true);
-  nowMs += 31000;
-  await manager.updateMission(id, { autoSummary: true });
-  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready' && !manager.list({ id })[0]?.missionSummary?.outdated);
-  const summaries = sentPrompts.filter(text => text.includes('【主线归纳】'));
-  assert.equal(summaries.length, 2, '冷却期内合并请求，到期后可更新');
-  assert.ok(summaries.every(text => text.length < 1000 && !text.includes('甲'.repeat(100)) && !text.includes('乙'.repeat(100))));
+  await waitFor(() => inputs.length >= 1, 2000);
+  assert.match(inputs[0], /人类第1条消息/);
 });
 
-test('打断主线归纳后排队消息仍被执行', async t => {
-  const root = mkdtempSync(path.join(tmpdir(), 'mission-interrupt-'));
-  const { manager } = makeManager(root, text => text.includes('【主线归纳】')
-    ? '{"goal":"旧目标"}' : '已经处理新消息');
-  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
-  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('gate-ledger'), prompt: '初始任务' });
-  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
-  await manager.updateMission(id, { autoSummary: true });
-  await manager.send(id, '新的指示', { interrupt: true });
-  await waitFor(() => manager.list({ id })[0]?.messages.some(item => item.role === 'user' && item.text === '新的指示'));
-  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
-  assert.equal(manager.list({ id })[0].messages.filter(item => item.role === 'agent' && item.text === '已经处理新消息').length, 2);
-  assert.notEqual(manager.list({ id })[0].mission?.goal, '旧目标');
-});
-
-test('自动归纳使用会话历史，不修改已记录的授权边界', async t => {
-  const root = mkdtempSync(path.join(tmpdir(), 'mission-history-'));
-  const sentPrompts = [];
-  const seen = [];
+test('归纳运行期间来新人类消息不丢弃已完成结果，剩余增量随后续轮再归纳', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-no-waste-race-'));
+  const inputs = []; let resolveFirst = null;
   const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
-    summarizeMission: async text => { seen.push(text); return '修复库存导出'; },
-    spawnFn: () => createScriptedProcess({ sentPrompts, getReply: () => '正在检查库存导出。' }).process });
+    missionSummaryQuietMs: 50, missionSummaryMaxDeferMs: 200,
+    summarizeMission: input => new Promise(resolve => {
+      inputs.push(input);
+      if (inputs.length === 1) resolveFirst = resolve; else resolve(`后续主线-${inputs.length}`);
+    }),
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], getReply: () => '已处理新指示。' }).process });
   t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
-  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('gate-ledger'), prompt: '先修复支付导出' });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-no-waste-race'), prompt: '初始需求', ownerMessage: true });
   await waitFor(() => manager.list({ id })[0]?.status === 'idle');
-  await manager.send(id, '更正：改修库存导出');
-  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
-  await manager.updateMission(id, { authorizedScope: '允许检查', ownerBoundary: '不得发布' });
   await manager.updateMission(id, { autoSummary: true });
-  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
-  const mission = manager.list({ id })[0].mission;
-  assert.equal(mission.goal, '修复库存导出');
-  assert.equal(mission.authorizedScope, '允许检查');
-  assert.equal(mission.ownerBoundary, '不得发布');
-  assert.match(seen.join('\n'), /先修复支付导出/);
-  assert.match(seen.join('\n'), /更正：改修库存导出/);
-  await manager.updateMission(id, { autoSummary: true });
-  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
-  assert.equal(seen.length, 1, '同一份历史不重复调用模型');
+  await waitFor(() => Boolean(resolveFirst));
+  await manager.send(id, '归纳期间补充的新指示', { ownerMessage: true });
+  resolveFirst('第一批已完成主线');
+  await waitFor(() => manager.list({ id })[0]?.mission?.goal === '第一批已完成主线');
+  await waitFor(() => inputs.length >= 2);
+  assert.match(inputs[1], /第一批已完成主线/);
+  assert.match(inputs[1], /归纳期间补充的新指示/);
+  await waitFor(() => manager.list({ id })[0]?.mission?.goal?.includes('后续主线'));
 });
 
-test('归纳运行时出现新消息不能覆盖最新主线', async t => {
-  const root = mkdtempSync(path.join(tmpdir(), 'mission-history-race-'));
+test('归纳期间主人手动修改 goal 不被旧结果覆盖', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-manual-goal-race-'));
   let resolveSummary;
   const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
     summarizeMission: () => new Promise(resolve => { resolveSummary = resolve; }),
@@ -246,40 +216,123 @@ test('归纳运行时出现新消息不能覆盖最新主线', async t => {
   const { id } = await manager.start({ kind: 'normal', project: fixtureProject('gate-ledger'), prompt: '初始需求' });
   await waitFor(() => manager.list({ id })[0]?.status === 'idle');
   await manager.updateMission(id, { autoSummary: true });
-  await waitFor(() => resolveSummary);
-  await manager.send(id, '更正需求');
-  resolveSummary('旧主线');
-  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'stale');
-  assert.notEqual(manager.list({ id })[0]?.mission?.goal, '旧主线');
+  await waitFor(() => Boolean(resolveSummary));
+  await manager.updateMission(id, { goal: '手动修正' });
+  resolveSummary('旧结果');
+  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
+  assert.equal(manager.list({ id })[0].mission.goal, '手动修正');
 });
 
-test('无可用归纳模型时返回错误状态并保留原主线', async t => {
-  const root = mkdtempSync(path.join(tmpdir(), 'mission-history-unavailable-'));
-  const { manager } = makeManager(root, () => '已收到。');
+test('归纳失败写出真实原因并保留原主线，下一条人类消息可再次触发', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-error-retry-'));
+  let calls = 0;
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    missionSummaryQuietMs: 40, missionSummaryMaxDeferMs: 150,
+    summarizeMission: async () => { calls += 1; if (calls === 1) throw new Error('light runner timeout'); return '恢复后的主线'; },
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], getReply: () => 'ok' }).process });
   t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
-  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('gate-ledger'), prompt: '已有需求' });
-  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-error-retry'), prompt: '需求一' });
   await manager.updateMission(id, { goal: '已有主线' });
   await manager.updateMission(id, { autoSummary: true });
   await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'error');
+  assert.match(manager.list({ id })[0].missionSummary.error, /light runner timeout/);
   assert.equal(manager.list({ id })[0].mission.goal, '已有主线');
+  await manager.send(id, '主人补充新需求', { ownerMessage: true });
+  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
+  assert.equal(manager.list({ id })[0].mission.goal, '恢复后的主线');
 });
 
-test('归纳期间手动修改主线不被旧结果覆盖', async t => {
-  const root = mkdtempSync(path.join(tmpdir(), 'mission-history-edit-'));
-  let resolveSummary;
+test('会话忙碌时手动触发 autoSummary 排队到空闲再执行，不抛忙态 503', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-busy-manual-'));
+  const seen = [];
   const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
-    summarizeMission: () => new Promise(resolve => { resolveSummary = resolve; }),
-    spawnFn: () => createScriptedProcess({ sentPrompts: [], getReply: () => '已收到。' }).process });
+    summarizeMission: async input => { seen.push(input); return '忙后归纳完成'; },
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], replyDelay: 60, getReply: () => '原任务完成' }).process });
   t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
-  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('gate-ledger'), prompt: '初始需求' });
+  const started = await manager.start({ kind: 'normal', project: fixtureProject('mission-busy-manual'), prompt: '原任务' });
+  await manager.send(started.id, '排队消息');
+  await manager.updateMission(started.id, { autoSummary: true });
+  await waitFor(() => manager.list({ id: started.id })[0]?.missionSummary?.status === 'ready', 4000);
+  assert.equal(manager.list({ id: started.id })[0].mission.goal, '忙后归纳完成');
+  assert.equal(seen.length, 1);
+});
+
+test('同一段内容手动重复请求在缓存窗口内不重复调归纳模型', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-cache-'));
+  let nowMs = Date.now();
+  const seen = [];
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    now: () => new Date(nowMs),
+    summarizeMission: async input => { seen.push(input); return `目标${seen.length}`; },
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], getReply: () => 'ok' }).process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-cache'), prompt: '任务内容' });
   await waitFor(() => manager.list({ id })[0]?.status === 'idle');
   await manager.updateMission(id, { autoSummary: true });
-  await waitFor(() => resolveSummary);
-  await manager.updateMission(id, { goal: '手动修正' });
-  resolveSummary('旧结果');
-  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'stale');
-  assert.equal(manager.list({ id })[0].mission.goal, '手动修正');
+  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
+  await manager.updateMission(id, { autoSummary: true });
+  await waitFor(() => manager.list({ id })[0]?.missionSummary?.outdated === true);
+  assert.equal(seen.length, 1);
+  nowMs += 31000;
+  await manager.updateMission(id, { autoSummary: true });
+  await waitFor(() => seen.length === 2);
+});
+
+test('mergeMission 与主线置顶块支持可选 prs 字段（不带 prs 时形状不变）', () => {
+  const base = mergeMission(null, { goal: '交付功能', items: [{ text: '开发', done: false }] });
+  assert.equal(Object.hasOwn(base, 'prs'), false);
+  const withPr = mergeMission(base, { prs: [{ number: 1421, repo: 'owner/repo', state: 'OPEN', ci: 'CI通过', extra: 'drop' }] });
+  assert.equal(withPr.prs.length, 1);
+  assert.equal(withPr.prs[0].number, 1421);
+  assert.equal(withPr.prs[0].extra, undefined);
+  assert.equal(withPr.goal, '交付功能');
+  const block = buildMissionPromptBlock(withPr, 's1');
+  assert.match(block, /对应PR：#1421\(owner\/repo\) OPEN CI通过/);
+  assert.ok(block.endsWith('PUT /api/scheduling-sessions/s1/mission。'));
+});
+
+test('归纳时写入本会话关联 PR 与实时状态，排除其他会话 PR，gh 失败用本地状态兜底且不影响归纳', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-pr-snapshot-'));
+  writeFileSync(path.join(root, 'pr-review-chain-state.json'), JSON.stringify({
+    prs: {
+      a: { number: 11, repo: 'owner/repo', session: 'PENDING_ID', branch: 'feat/a', done: false, at: '2026-12-25T10:00:00Z' },
+      b: { number: 12, repo: 'owner/repo', session: 'PENDING_ID', branch: 'feat/b', done: true, at: '2026-12-25T09:00:00Z' },
+      other: { number: 99, repo: 'owner/repo', session: 'someone-else', branch: 'feat/other', done: false, at: '2026-12-25T11:00:00Z' },
+    },
+  }));
+  const seen = [];
+  const lookedUp = [];
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    summarizeMission: async input => { seen.push(input); return '推进 PR 收尾与合并'; },
+    lookupMissionPr: async ({ number }) => {
+      lookedUp.push(number);
+      if (number === 12) throw new Error('gh unavailable');
+      return { number, state: 'OPEN', reviewDecision: 'REVIEW_REQUIRED', url: 'https://github.com/owner/repo/pull/11', statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }] };
+    },
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], getReply: () => 'ok' }).process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-pr-snapshot'), prompt: '交付 PR' });
+  const statePath = path.join(root, 'pr-review-chain-state.json');
+  const stateJson = JSON.parse(readFileSync(statePath, 'utf8'));
+  stateJson.prs.a.session = id; stateJson.prs.b.session = id;
+  writeFileSync(statePath, JSON.stringify(stateJson));
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  await manager.updateMission(id, { autoSummary: true });
+  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
+  const m = manager.list({ id })[0].mission;
+  assert.equal(m.prs.length, 2);
+  const p11 = m.prs.find(p => p.number === 11);
+  const p12 = m.prs.find(p => p.number === 12);
+  assert.equal(p11.state, 'OPEN');
+  assert.equal(p11.ci, 'CI通过');
+  assert.equal(p12.state, 'DONE', 'gh 失败时保留本地跟踪状态兜底');
+  assert.equal(m.prs.some(p => p.number === 99), false, '不得串入其他会话的 PR');
+  assert.deepEqual(lookedUp.sort(), [11, 12]);
+  assert.match(seen[0], /PR #11/);
+  assert.match(seen[0], /OPEN/);
+  assert.match(seen[0], /CI通过/);
+  assert.match(seen[0], /PR #12/);
+  assert.match(seen[0], /DONE/);
 });
 
 function baseGateInput(over = {}) {

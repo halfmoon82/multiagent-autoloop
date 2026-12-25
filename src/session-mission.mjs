@@ -60,7 +60,22 @@ export function mergeMission(current, patch, { now = () => new Date() } = {}) {
       : [];
   }
 
-  return { goal, items, authorizedScope, ownerBoundary, updatedAt: now().toISOString() };
+  const hasPrs = Object.hasOwn(patch, 'prs') || Object.hasOwn(base, 'prs');
+  let prs;
+  if (hasPrs) {
+    const rawPrs = Object.hasOwn(patch, 'prs') ? patch.prs : (Array.isArray(base.prs) ? base.prs : []);
+    if (!Array.isArray(rawPrs)) fail('prs 必须是数组');
+    if (rawPrs.length > 10) fail('prs 不能超过 10 项');
+    prs = rawPrs.map(item => {
+      if (!isPlainObject(item)) fail('prs 项必须是对象');
+      const number = Number(item.number);
+      if (!Number.isSafeInteger(number) || number <= 0) fail('PR number 必须是正整数');
+      const str = (value, max) => String(value ?? '').slice(0, max);
+      return { number, repo: str(item.repo, 120), state: str(item.state, 20), reviewDecision: str(item.reviewDecision, 40), ci: str(item.ci, 20), url: str(item.url, 300) };
+    });
+  }
+
+  return { goal, items, ...(hasPrs ? { prs } : {}), authorizedScope, ownerBoundary, updatedAt: now().toISOString() };
 }
 
 export function buildMissionPromptBlock(mission, sessionId) {
@@ -68,7 +83,9 @@ export function buildMissionPromptBlock(mission, sessionId) {
   const items = Array.isArray(mission.items) ? mission.items : [];
   const done = items.filter(item => item?.done === true).length;
   const list = items.map(item => `[${item?.done ? 'x' : ' '}] ${item?.text ?? ''}`).join('；');
-  return `【本会话主线目标卡 · 每轮固定置顶】主线：${mission.goal || ''}；进度：${done}/${items.length}（${list || '暂无子项'}）；已授权直推：${mission.authorizedScope || ''}；需主人拍板边界：${mission.ownerBoundary || ''}（勿越界，遇边界即停靠）。进度更新接口：PUT /api/scheduling-sessions/${sessionId}/mission。`;
+  const prs = Array.isArray(mission.prs) ? mission.prs : [];
+  const prText = prs.length ? `对应PR：${prs.map(item => `#${item.number}${item.repo ? `(${item.repo})` : ''} ${item.state || '?'}${item.ci ? ` ${item.ci}` : ''}`).join('、')}；` : '';
+  return `【本会话主线目标卡 · 每轮固定置顶】主线：${mission.goal || ''}；进度：${done}/${items.length}（${list || '暂无子项'}）；已授权直推：${mission.authorizedScope || ''}；需主人拍板边界：${mission.ownerBoundary || ''}（勿越界，遇边界即停靠）。${prText}进度更新接口：PUT /api/scheduling-sessions/${sessionId}/mission。`;
 }
 
 const WAIT_REPLY_RE = /(等(后台|审阅|合并|远端)|跑完.{0,6}通知|等通知|后台.{0,6}通知我)/;
