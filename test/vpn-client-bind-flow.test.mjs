@@ -88,6 +88,12 @@ test('同网发现端口被占用时拒绝生成不可发现的配对码', async
   const body = await res.json();
   assert.match(body.error, /端口.*占用/);
   assert.equal(body.pairCode, undefined);
+  await new Promise(resolve => socket.close(resolve));
+  const retry = await fetch(`${url}/api/devices/bindings`, { method: 'POST', headers, body: JSON.stringify({ mode: 'wifi' }) });
+  assert.equal(retry.status, 201);
+  const retried = await retry.json();
+  assert.equal(retried.wifiPair.udpPort, port);
+  assert.match(retried.pairCode, /^\d{6}$/);
 });
 
 test('端到端：同 Wi-Fi 6 位码绑定（切中转无缝续连且 consoleId 不变）、无相机备用码粘贴绑定、扫码绑定、四态链路与解绑秒断', async t => {
