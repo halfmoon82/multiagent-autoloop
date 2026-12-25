@@ -113,6 +113,31 @@ test('三端同模式 · 鸿蒙：票据过期自动去票据换主机指纹重�
   assert.equal(tunnel.getPeer('c-hm-1')?.deviceToken, 'hm-device-secret-token');
   assert.equal(revokedCount, 0);
 
+  // 恢复非持久拒绝后：同一旧票据已被记为失效，后续请求应直接走主机指纹、不再每次先撞一次 401
+  persistent = false;
+  calls.length = 0;
+  const cachedSkipRes = await tunnel.fetchForConsole('c-hm-1', '/api/mobile/session');
+  assert.equal(cachedSkipRes.status, 200);
+  assert.deepEqual(calls, [{ ticket: '', fp: 'fp-hm' }], '被拒票据应只在内存里跳过旧票据，不得每次请求都先打 401');
+
+  // 调用方传入全新票据时，不被旧的失效记忆屏蔽（模拟 fetch 只对过期旧票据回 401，新票据回 200）
+  const newTicketTunnel = mod.createHarmonyTunnelClient({
+    getDeviceInstallId: async () => 'hm_ticket_parity_02',
+    fetchImpl: async (_url, init = {}) => {
+      const h = { ...(init.headers || {}) };
+      return h['x-vpn-ticket'] === 'expired-ticket'
+        ? new mod.HarmonyHttpResponseImpl(JSON.stringify({ code: 'INVALID_TICKET' }), 401, { 'content-type': 'application/json' })
+        : new mod.HarmonyHttpResponseImpl(JSON.stringify({ ok: true }), 200, { 'content-type': 'application/json' });
+    },
+  });
+  newTicketTunnel.registerPeer({
+    consoleId: 'c-hm-1', peerId: 'peer_hm_parity_1', hostPubKeyFp: 'fp-hm',
+    vpnRoute: 'https://relay.example', vpnTicket: 'expired-ticket', deviceToken: 'hm-device-secret-token',
+  });
+  assert.equal((await newTicketTunnel.fetchForConsole('c-hm-1', '/api/mobile/session')).status, 200);
+  newTicketTunnel.registerPeer({ consoleId: 'c-hm-1', vpnTicket: 'brand-new-ticket' });
+  assert.equal(newTicketTunnel.getPeer('c-hm-1')?.vpnTicket, 'brand-new-ticket');
+
   // 对照：真实 CONTROL_REVOKE 与 403 DEVICE_REVOKED 仍然触发撤权
   tunnel.handleMuxControlFrame('c-hm-1', 6, 'DEVICE_REVOKED');
   assert.equal(revokedCount, 1);

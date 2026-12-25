@@ -303,6 +303,10 @@ test('回归 P1：票据过期首个握手在途期间并发请求，全部及�
   bridge.disconnectConsolePeer(bound.consoleId, 'TEST_RECONNECT_AGAIN');
   const nextBatch = await Promise.all(Array.from({ length: 6 }, () => bridge.fetchForConsole(meta, '/api/mobile/session', callOpts)));
   assert.ok(nextBatch.every(r => r.status === 200), `后续并发批次必须全部 200（实际 ${nextBatch.map(r => r.status).join(',')}）`);
+  const seq1 = await bridge.fetchForConsole(meta, '/api/mobile/session', callOpts);
+  const seq2 = await bridge.fetchForConsole(meta, '/api/mobile/api/state', callOpts);
+  assert.equal(seq1.status, 200);
+  assert.equal(seq2.status, 200);
   assert.equal(revokedCallbackCount, 0);
 });
 

@@ -445,7 +445,7 @@ export function createMobileVpnTransport({
               if (relayRes.status === 401) {
                 const code = await relayRes.clone().json().then(j => j?.code || '').catch(() => '');
                 if (isRelayTicketError(relayRes.status, code)) {
-                  if (!withoutTicket && consoleMeta.hostPubKeyFp) continue;
+                  if (!withoutTicket && consoleMeta.hostPubKeyFp && consoleMeta.vpnTicket) continue;
                   recordRoute(consoleKey, 'offline');
                   return relayAuthFailedResponse();
                 }

@@ -603,8 +603,9 @@ export function createVpnClientBridge({
       },
     }).then(tun => {
       openedTunnel = tun;
-      if (entry[promiseKey] === p) entry[promiseKey] = null;
-      entry.tunnel = tun;
+      const isCurrent = entry[promiseKey] === p;
+      if (isCurrent) entry[promiseKey] = null;
+      if (isCurrent || !entry.tunnel || entry.tunnel.isClosed()) entry.tunnel = tun;
       return tun;
     }).catch(err => {
       if (entry[promiseKey] === p) entry[promiseKey] = null;
