@@ -58,7 +58,7 @@
 - 新增文件预估（实施阶段，独立 `feat/onboarding-tour` 分支/worktree）：`public/onboarding.mjs`、`public/onboarding.css`，`public/index.html` 引入并在管理后台侧栏加入口，`src/server.mjs` 静态白名单登记两个新文件（**注意：本仓静态资源走白名单，漏登记会 404**），`test/onboarding.test.mjs` + `test/browser-onboarding.spec.mjs`。
 
 ## 8. 交接与主人待确认事项（供接手机器阅读）
-本 PRD 与配套设计稿已先上传 GitHub，实施交给另一台机器完成（跟踪 Issue 由 PR 描述给出编号）。
+本 PRD 与配套设计稿已先上传 GitHub，实施交给另一台机器完成（跟踪 Issue：https://github.com/halfmoon82/multiagent-autoloop/issues/1419 ）。
 
 **当前确认状态：PRD 与设计稿已形成，但尚未获主人最终确认。接手机器在动代码前必须先请主人确认以下 3 项（主人在 Issue 或会话里明确回复确认即可）：**
 1. **PRD 五话题与 7 步流程/文案**：是否按上文确认（可指出要改的步骤或文案）？确认后如文案有改动需同步更新本文件与设计稿 HTML。
