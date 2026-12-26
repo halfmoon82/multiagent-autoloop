@@ -163,6 +163,38 @@ async function runCdpPart() {
       res.end(`<!doctype html><meta charset="utf-8"><button onclick="location.href='/notebook/${crypto.randomUUID()}'">新建笔记本</button>`);
       return;
     }
+    if (u.pathname === '/stream-existing') {
+      res.end(`<!doctype html><html><head><meta charset="utf-8"></head><body>
+        <input class="title-input" value="主人原有多轮笔记本" style="width:280px">
+        <textarea class="query-box-input"></textarea>
+        <div id="ready-flag">回复已就绪</div>
+        <div id="answers">
+          <div class="answer-block">
+            <div class="to-user-message-inner">第一轮旧回答：旧结论要点汇总 [1]</div>
+            <button type="button">保存到笔记</button>
+          </div>
+        </div>
+        <script>
+          document.querySelector('.query-box-input').addEventListener('keydown', e => {
+            if (e.key !== 'Enter') return;
+            e.preventDefault();
+            const wrap = document.createElement('div'); wrap.className = 'answer-block';
+            const inner = document.createElement('div'); inner.className = 'to-user-message-inner';
+            wrap.append(inner);
+            document.getElementById('answers').append(wrap);
+            // 新回答先流式写出前 28 字，但页面上旧「保存到笔记」按钮与旧「回复已就绪」字样都还在。
+            setTimeout(() => { inner.textContent = '第二轮回答：先流出的半截内容约二十字'; }, 120);
+            // 延迟 1.5 秒后才写全正文并出现本轮自己的「保存到笔记」按钮。
+            setTimeout(() => {
+              inner.textContent = '第二轮回答：先流出的半截内容约二十字，随后补齐完整结论与引用来源 [1][2]。';
+              const save = document.createElement('button'); save.type = 'button'; save.textContent = '保存到笔记';
+              wrap.append(save);
+            }, 1500);
+          });
+        </script>
+      </body></html>`);
+      return;
+    }
     if (u.pathname === '/login-wall') {
       res.end('<!doctype html><meta charset="utf-8"><form><input type="password" name="pw"></form>');
       return;
@@ -220,7 +252,6 @@ async function runCdpPart() {
       assert.match(ans.answer, /带引用回答/);
       const ans2 = await askQuestion(cdp, '第二个追问新观点');
       assert.ok(ans2.answer.includes('第二个追问新观点') && ans2.answer !== ans.answer);
-
       // Fast Research 模式与导入
       console.log('[cdp] fast research');
       const fast = await runFastResearch(cdp, 'Material Design 3 导航规范', { sourceTimeoutMs: 5000 });
@@ -267,6 +298,11 @@ async function runCdpPart() {
       assert.equal(await cdp.evaluate(`document.querySelector('input.title-input')?.value`), '显式新标题'); // atomic-ok: 自研 CDP 客户端 Runtime.evaluate，非 Playwright Locator
       const slowHomeOpened = await openNotebook(cdp, { baseUrl: `${baseUrl}/slow-home`, autoTitle: '慢加载自动标题', title: '慢加载首页命名' });
       assert.match(slowHomeOpened.notebookUrl, /\/notebook\/slow-/);
+      // F4 追问防半截：已有旧保存按钮与旧「回复已就绪」字样时，新回答流式输出中不得提前截断
+      await openNotebook(cdp, { notebookUrl: `${baseUrl}/stream-existing`, title: '', autoTitle: '' });
+      const streamed = await askQuestion(cdp, '继续追问第二轮流式问题', { answerTimeoutMs: 15000, stableMs: 700 });
+      assert.ok(streamed.answer.includes('随后补齐完整结论与引用来源'), `expected full final answer, got: ${streamed.answer}`);
+
       // F4 登录墙立即报错（不被 SPA 轮询吞掉成超时）
       await assert.rejects(openNotebook(cdp, { notebookUrl: `${baseUrl}/login-wall` }), e => e.code === 'LOGIN_REQUIRED');
     } finally {

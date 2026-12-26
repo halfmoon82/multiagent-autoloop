@@ -270,6 +270,65 @@ test('delivery message keeps long summary under session prompt limit and escapes
   assert.ok(msg.includes('1 分 33 秒'));
 });
 
+test('delivery bridge delivers waiting_login and failed terminal jobs exactly once with actionable messages', async t => {
+  const dataDir = tempDir(t);
+  const svc = createNotebooklmService({ dataDir, browserManager: { stop: async () => {} }, runner: async () => ({ summaryText: 'unused' }) });
+  t.after(() => svc.dispose());
+  const store = svc.store;
+  const mkJob = (title, status, extra = {}) => {
+    const j = store.enqueue({ capability: 'sourceQa', originSessionId: 'sess-owner', title, params: { question: 'q' } });
+    return store.update(j.jobId, {
+      status,
+      finishedAt: new Date().toISOString(),
+      ownerPid: null,
+      deliver: true,
+      ...extra,
+    });
+  };
+  const loginJob = mkJob('登录拦截任务', 'waiting_login', {
+    errorCode: 'LOGIN_REQUIRED',
+    errorMessage: '本机 Google 登录已失效或遇到人机验证，请在插件面板点「打开本机登录窗口」亲自完成登录后，再点「重新检测登录」。',
+    notebookUrl: 'https://notebook.google.com/notebook/login1',
+  });
+  const failedJob = mkJob('超时失败任务', 'failed', {
+    errorCode: 'PAGE_STEP_TIMEOUT',
+    errorMessage: '等待 Notebook 带引用回复超时（120 秒）',
+  });
+  const cancelledJob = mkJob('已取消任务', 'cancelled', { errorCode: 'cancelled_by_policy' });
+  const okJob = mkJob('正常完成', 'succeeded', { summaryText: '完整结论', deliveryState: 'pending' });
+
+  const sessionPlugins = {
+    list: () => [{ id: 'notebooklm', enabled: true }],
+    async callTool(_id, { name, arguments: args }) { return svc.callTool(name, args); },
+  };
+  const sent = [];
+  const schedulingSessions = {
+    list: () => [{ id: 'sess-owner', status: 'idle' }],
+    async send(sessionId, message) { sent.push({ sessionId, message }); return {}; },
+  };
+  const bridge = createNotebooklmJobDelivery({ sessionPlugins, schedulingSessions });
+  t.after(() => bridge.stop());
+
+  await bridge.tick();
+  assert.equal(sent.length, 3, 'waiting_login + failed + succeeded delivered, cancelled not delivered');
+  assert.equal(store.get(cancelledJob.jobId).deliveredAt, null);
+  const loginMsg = sent.map(x => x.message).find(m => m.includes('登录拦截任务'));
+  const failMsg = sent.map(x => x.message).find(m => m.includes('超时失败任务'));
+  const okMsg = sent.map(x => x.message).find(m => m.includes('正常完成'));
+  assert.ok(loginMsg.includes('打开本机登录窗口') && loginMsg.includes('重新检测登录'), `login message actionable: ${loginMsg}`);
+  assert.ok(!loginMsg.includes('【NotebookLM 研究完成】'), 'waiting_login must not pretend research completed');
+  assert.ok(failMsg.includes('失败') && failMsg.includes('等待 Notebook 带引用回复超时'), `failed message includes reason: ${failMsg}`);
+  assert.ok(!failMsg.includes('【NotebookLM 研究完成】'), 'failed message must not pretend research completed');
+  assert.ok(okMsg.includes('研究完成') && okMsg.includes('完整结论'));
+  assert.ok(store.get(loginJob.jobId).deliveredAt && store.get(failedJob.jobId).deliveredAt && store.get(okJob.jobId).deliveredAt);
+
+  await bridge.tick();
+  assert.equal(sent.length, 3, 'second tick never resends terminal notifications');
+
+  const directFail = formatNotebooklmDeliveryMessage({ title: '直调失败', status: 'failed', errorMessage: 'Chrome 未安装' });
+  assert.ok(directFail.includes('失败') && directFail.includes('Chrome 未安装') && !directFail.includes('【NotebookLM 研究完成】'));
+});
+
 test('DAG plan for notebooklm-plugin passes native load and design coverage precheck', () => {
   const root = process.cwd();
   const loaded = loadNativePlan({ projectRoot: root, planId: 'notebooklm-plugin' });

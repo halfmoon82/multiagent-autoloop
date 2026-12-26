@@ -519,33 +519,44 @@ const askQuestionPollFn = (prevArg) => {
     c.querySelectorAll('button').forEach(b => { if (/保存到笔记|复制摘要/.test(b.innerText || '')) b.remove(); });
     return (c.innerText || '').trim().replace(/^Thoughts\s*(?:expand_more\s*)?/i, '').replace(/^expand_more\s*/i, '').trim();
   };
+  const saveCount = [...document.querySelectorAll('button')].filter(b => (b.innerText || '').includes('保存到笔记')).length;
   const answerNodes = [...document.querySelectorAll('.to-user-message-card-content')].filter(visible);
   let answer = null;
-  let hasSaveBtn = false;
+  let ownSaveBtn = false;
   if (answerNodes.length) {
     const last = answerNodes[answerNodes.length - 1];
     answer = cleanText(last);
-    hasSaveBtn = [...last.querySelectorAll('button')].some(b => (b.innerText || '').includes('保存到笔记')) || (last.parentElement?.innerText || '').includes('保存到笔记');
+    ownSaveBtn = [...last.querySelectorAll('button')].some(b => (b.innerText || '').includes('保存到笔记'));
   } else {
     // 模拟页或无 mat-card 回退：最后一个非初始摘要的回答块
     const fallback = [...document.querySelectorAll('.to-user-message-inner, .model-response-text, [class*="answer-content"], .message-text-content')].filter(visible);
-    if (fallback.length) answer = cleanText(fallback[fallback.length - 1]);
-    hasSaveBtn = [...document.querySelectorAll('button')].some(b => visible(b) && (b.innerText || '').includes('保存到笔记'));
+    const last = fallback[fallback.length - 1];
+    if (last) {
+      answer = cleanText(last);
+      const scope = last.parentElement && last.parentElement.querySelectorAll('.to-user-message-inner').length <= 1 ? last.parentElement : last;
+      ownSaveBtn = [...scope.querySelectorAll('button')].some(b => (b.innerText || '').includes('保存到笔记'));
+    }
   }
   if (!answer || answer.length < 10) return null;
-  if (prevArg && answer === prevArg) return null;
-  if (!hasSaveBtn && !(document.body?.innerText || '').includes('回复已就绪')) return null;
-  return { answer, citationCount: document.querySelectorAll('button.citation-marker, [class*="citation"]').length };
+  const prevAnswer = prevArg?.prevAnswer || null;
+  if (prevAnswer && answer === prevAnswer) return null;
+  // 追问场景：旧回答的「保存到笔记」按钮或旧「回复已就绪」字样仍在，必须等本轮新保存按钮出现（或计数增加）。
+  const baseline = prevArg?.baseline || null;
+  const ready = baseline ? (saveCount > baseline.prevSaveCount || ownSaveBtn) : (ownSaveBtn || saveCount > 0);
+  if (!ready) return null;
+  return { answer, citationCount: document.querySelectorAll('button.citation-marker, [class*="citation"]').length, saveCount };
 };
 
-export async function readLatestAnswer(cdp, prevAnswer = null) {
-  return pageEval(cdp, askQuestionPollFn, prevAnswer, 10000);
+export async function readLatestAnswer(cdp, prevAnswer = null, { prevSaveCount = null } = {}) {
+  const baseline = Number.isInteger(prevSaveCount) ? { prevSaveCount } : null;
+  return pageEval(cdp, askQuestionPollFn, { prevAnswer, baseline }, 10000);
 }
 
 export async function askQuestion(cdp, question, { signal, answerTimeoutMs = 120000, stableMs = 2000 } = {}) {
   throwIfAborted(signal);
-  const prev = await pageEval(cdp, askQuestionPollFn, null).catch(() => null);
+  const prev = await pageEval(cdp, askQuestionPollFn, { prevAnswer: null, baseline: null }).catch(() => null);
   const prevAnswer = prev?.answer || null;
+  const prevSaveCount = await pageEval(cdp, () => [...document.querySelectorAll('button')].filter(b => (b.innerText || '').includes('保存到笔记')).length).catch(() => 0);
   const filled = await poll(cdp, q => {
     const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
     const el = document.querySelector('textarea.query-box-input') || document.querySelector('textarea[aria-label="查询框"]');
@@ -573,7 +584,7 @@ export async function askQuestion(cdp, question, { signal, answerTimeoutMs = 120
   while (Date.now() < deadline) {
     throwIfAborted(signal);
     try {
-      const got = await readLatestAnswer(cdp, prevAnswer);
+      const got = await readLatestAnswer(cdp, prevAnswer, { prevSaveCount });
       if (got) {
         if (got.answer !== lastCandidate) {
           lastCandidate = got.answer;

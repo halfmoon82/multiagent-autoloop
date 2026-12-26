@@ -341,6 +341,9 @@ test('jobs: restart recovery, delivery claim dedupe, deliveredAt exactly-once an
   const store2 = new JobStore(dir);
   assert.equal(store2.recoverInterrupted(), 1);
   assert.equal(store2.get(job.jobId).errorCode, 'INTERRUPTED_BY_RESTART');
+  const recoveredClaim = store2.claimDeliverables({ limit: 5 });
+  assert.equal(recoveredClaim.length, 1, 'restart-interrupted failed job is delivered once so session is not left waiting');
+  store2.confirmDelivery({ jobId: job.jobId, claimId: recoveredClaim[0].deliveryClaimId, outcome: 'delivered' });
 
   const finished = store2.enqueue({ capability: 'fastResearch', originSessionId: 'sess-origin', title: '快研', params: {} });
   store2.completeSuccess(finished.jobId, { markdown: 'full body', summaryText: 'short summary' });

@@ -213,25 +213,28 @@ export class JobStore {
 
   claimDeliverables({ limit = 5 } = {}) {
     const nowMs = this.now();
+    // 终态中除用户主动取消（cancelled）外都需回传：succeeded / failed / waiting_login。
+    const deliverable = status => TERMINAL.has(status) && status !== 'cancelled';
     const candidates = this.list({ limit: null })
-      .filter(job => job.status === 'succeeded' && job.deliver !== false && !job.deliveredAt
+      .filter(job => deliverable(job.status) && job.deliver !== false && !job.deliveredAt
         && job.deliveryState !== 'session_unavailable'
         && (job.deliveryState !== 'claimed' || nowMs - Date.parse(job.deliveryClaimedAt || 0) > CLAIM_STALE_MS))
       .sort((a, b) => String(a.finishedAt).localeCompare(String(b.finishedAt)))
       .slice(0, Math.max(1, Math.min(20, Number(limit) || 5)));
     const claimed = [];
     for (const job of candidates) {
+      const claimId = randomUUID();
       const updated = this.update(job.jobId, current => {
-        if (current.status !== 'succeeded' || current.deliveredAt || current.deliveryState === 'session_unavailable') return current;
+        if (!deliverable(current.status) || current.deliveredAt || current.deliveryState === 'session_unavailable') return current;
         if (current.deliveryState === 'claimed' && nowMs - Date.parse(current.deliveryClaimedAt || 0) <= CLAIM_STALE_MS) return current;
         return {
           deliveryState: 'claimed',
-          deliveryClaimId: randomUUID(),
+          deliveryClaimId: claimId,
           deliveryClaimedAt: new Date(nowMs).toISOString(),
           deliveryAttempts: Number(current.deliveryAttempts || 0) + 1,
         };
       });
-      if (updated?.deliveryState === 'claimed') claimed.push(updated);
+      if (updated?.deliveryState === 'claimed' && updated.deliveryClaimId === claimId) claimed.push(updated);
     }
     return claimed;
   }

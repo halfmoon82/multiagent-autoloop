@@ -13,6 +13,20 @@ export function formatNotebooklmDeliveryMessage(job) {
   const durationText = durationSec === null ? '' : ` · 耗时 ${durationSec < 60 ? `${durationSec} 秒` : `${Math.floor(durationSec / 60)} 分 ${durationSec % 60} 秒`}`;
   const safeUrl = typeof job.notebookUrl === 'string' && job.notebookUrl.startsWith('https://')
     ? job.notebookUrl.replace(/[\s)]+/g, '').slice(0, 500) : '';
+  const linkLine = safeUrl ? `原笔记本：[点击打开 Notebook](${safeUrl})` : '';
+  if (job.status === 'waiting_login') {
+    const header = `【NotebookLM 任务等待登录】${job.title || kindLabel}（${kindLabel}）`;
+    const body = '后台任务遇到本机 Google 登录失效或人机验证，尚未完成研究。请在插件面板点「打开本机登录窗口」亲自完成登录，再点「重新检测登录」；恢复后如需继续这项研究，请重新发起任务。';
+    const footer = [linkLine, '这是后台研究任务等待登录的通知，请如实转告用户并引导其完成上述登录操作，不要把它当作已完成的研究结果交付，也不要自动重新发起研究。'].filter(Boolean).join('\n');
+    return [header, body, footer].filter(Boolean).join('\n\n');
+  }
+  if (job.status === 'failed') {
+    const header = `【NotebookLM 研究失败】${job.title || kindLabel}（${kindLabel}${durationText}）`;
+    const reason = String(job.errorMessage || job.errorCode || '未报告具体原因').slice(0, 1200);
+    const footer = [linkLine, '这是后台研究任务失败的通知，请如实告知用户失败原因，不要把它当作已完成的研究结果交付，也不要自动重新发起研究。'].filter(Boolean).join('\n');
+    const budget = Math.max(200, 3700 - header.length - footer.length - 20);
+    return [header, `失败原因：${reason}`.slice(0, budget), footer].filter(Boolean).join('\n\n');
+  }
   const header = `【NotebookLM 研究完成】${job.title || kindLabel}（${kindLabel}${durationText}）`;
   const footerLines = [
     safeUrl ? `原笔记本：[点击打开 Notebook](${safeUrl})` : '',
