@@ -94,7 +94,8 @@ import {
 } from './mobile-write.mjs';
 import { MAX_ATTACHMENT_REQUEST_BYTES } from './session-attachments.mjs';
 import { createWhisperTranscriber, audioExtension, parseMultipartAudio, WhisperError, MAX_AUDIO_BYTES } from './whisper-transcribe.mjs';
-import { createSessionPluginService, SessionPluginError } from './session-plugins.mjs';
+import { BUILTIN_PLUGIN_IDS, buildBuiltinPluginInput, createSessionPluginService, SessionPluginError } from './session-plugins.mjs';
+import { createNotebooklmJobDelivery } from './notebooklm-job-delivery.mjs';
 import { loadDesignBaseline } from './design-baseline.mjs';
 import {
   buildSourceAuditDagPlan,
@@ -1943,7 +1944,7 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/session-closeout-setting') return jsonResponse(res, 200, { enabled: readSessionCloseoutSetting(config.root) });
   // 会话标准插件（MCP / MCP Apps）：读取清单、只读扫描本机三宿主配置、一次性票据兑换隔离沙箱面板 HTML。
   if (req.method === 'GET' && url.pathname === '/api/session-plugins') {
-    return jsonResponse(res, 200, { plugins: config.sessionPlugins ? config.sessionPlugins.list() : [] });
+    return jsonResponse(res, 200, { plugins: config.sessionPlugins ? config.sessionPlugins.list() : [], builtinAvailable: BUILTIN_PLUGIN_IDS });
   }
   if (req.method === 'GET' && url.pathname === '/api/session-plugins/scan-local') {
     if (!config.sessionPlugins) throw new RequestError(503, '会话插件通道不可用');
@@ -2615,6 +2616,14 @@ async function handleApi(config, req, res, url) {
   if (url.pathname === '/api/session-plugins' || url.pathname.startsWith('/api/session-plugins/')) {
     if (!config.sessionPlugins) throw new RequestError(503, '会话插件通道不可用');
     if (req.method === 'POST' && url.pathname === '/api/session-plugins') {
+      if (body && Object.prototype.hasOwnProperty.call(body, 'builtin')) {
+        // 内置白名单安装：忽略浏览器传入的任何 command/args/env，只由服务端生成启动配置。
+        if (body.builtin !== 'notebooklm') throw new RequestError(400, `不支持的内置插件：${String(body.builtin)}`);
+        const input = buildBuiltinPluginInput('notebooklm', {
+          notebooklmDataDir: config.notebooklmDataDir || config.pluginEnv?.NOTEBOOKLM_DATA_DIR || process.env.NOTEBOOKLM_DATA_DIR,
+        });
+        return jsonResponse(res, 201, { plugin: await config.sessionPlugins.addPlugin(input) });
+      }
       return jsonResponse(res, 201, { plugin: await config.sessionPlugins.addPlugin(body) });
     }
     if (req.method === 'POST' && url.pathname === '/api/session-plugins/import-local') {
@@ -2640,7 +2649,7 @@ async function handleApi(config, req, res, url) {
       return jsonResponse(res, 200, { plugin: loaded.plugin, uri: loaded.uri, mimeType: loaded.mimeType, frameUrl, tools: loaded.tools });
     }
     if (req.method === 'POST' && (pluginMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)\/call$/))) {
-      const result = await config.sessionPlugins.callTool(decodePluginId(pluginMatch[1]), { name: body.name, arguments: body.arguments ?? {} });
+      const result = await config.sessionPlugins.callTool(decodePluginId(pluginMatch[1]), { name: body.name, arguments: body.arguments ?? {} }, { panelOnly: true });
       return jsonResponse(res, 200, { result });
     }
     if (req.method === 'POST' && (pluginMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)\/reconnect$/))) {
@@ -3414,7 +3423,13 @@ export function createConsoleServer(config, schedulingSessions) {
   }
   const usageProjector = config.usageProjector || (config.root ? createUsageProjector(config.root) : null);
   const archiveUsageProjector = config.archiveUsageProjector || (config.root ? createUsageProjector(config.root) : null);
-  const baseConfig = { ...config, sessionPlugins, designConfirm, sessionDecisions, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache, usageProjector, archiveUsageProjector, hubSnapshot, hubCardReaders, hubSnapshotPrecomputed: () => hubSnapshotPrecomputed };
+  const notebooklmDelivery = config.notebooklmJobDelivery === false ? null : (config.notebooklmJobDelivery || createNotebooklmJobDelivery({
+    sessionPlugins,
+    schedulingSessions,
+    intervalMs: config.notebooklmDeliveryIntervalMs || 5000,
+  }));
+  notebooklmDelivery?.start();
+  const baseConfig = { ...config, sessionPlugins, notebooklmDelivery, designConfirm, sessionDecisions, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache, usageProjector, archiveUsageProjector, hubSnapshot, hubCardReaders, hubSnapshotPrecomputed: () => hubSnapshotPrecomputed };
   const cardRouting = config.cardRouting === false ? null : (config.cardRouting || getCardRouting(baseConfig));
   const vpnController = createConsoleVpnController(configRef);
   config = { ...baseConfig, cardRouting, _vpnController: vpnController, hubCardReadKey: Symbol() };
@@ -3545,6 +3560,7 @@ export function createConsoleServer(config, schedulingSessions) {
     return rawServerClose(callback);
   };
   server.on('close', () => {
+    notebooklmDelivery?.stop();
     hubSnapshot?.stop();
     vpnController.dispose();
     schedulingSessions.dispose?.();

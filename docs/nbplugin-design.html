@@ -1,0 +1,563 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NotebookLM 插件 · 可交互设计稿总览</title>
+<style>
+:root{--accent:#157a65;--soft:#eaf6f2;--ink:#17211e;--muted:#64736d;--line:#e3eae7;--warn:#b45309;--warnbg:#fff7ed}
+*{box-sizing:border-box}
+body{margin:0;background:#f5f8f7;color:var(--ink);font:14px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+.top{max-width:1200px;margin:0 auto;padding:20px 18px 8px}
+h1{font-size:22px;margin:0 0 6px}
+.links{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.links a{background:#fff;border:1px solid var(--line);border-radius:8px;padding:6px 10px;color:var(--accent);text-decoration:none;font-size:13px;font-weight:600}
+.tabs{position:sticky;top:0;background:#fff;border-bottom:1px solid var(--line);padding:10px 18px;display:flex;gap:8px;flex-wrap:wrap;z-index:10}
+.tab{border:1px solid var(--line);background:#fff;border-radius:8px;padding:8px 13px;font-weight:600;font-size:13px;cursor:pointer}
+.tab.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+.wrap{max-width:1200px;margin:16px auto;padding:0 18px}
+.view{display:none}.view.on{display:block}
+.card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:12px}
+.grid{display:grid;grid-template-columns:1.4fr 1fr;gap:14px}
+@media(max-width:860px){.grid{grid-template-columns:1fr}}
+.muted{color:var(--muted);font-size:13px}
+ul{margin:6px 0;padding-left:20px}
+.device{width:390px;max-width:100%;margin:0 auto;border:8px solid #1f2925;border-radius:28px;overflow:hidden;background:#f5f8f7}
+.iframe-host{width:100%;border:0;display:block;height:900px}
+button.go{border:1px solid var(--line);background:#fff;border-radius:8px;padding:6px 11px;font-size:12px;font-weight:600;cursor:pointer;margin:3px}
+button.go.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+.msg{display:flex;margin:10px 0}.msg.user{justify-content:flex-end}
+.bub{max-width:82%;padding:11px 13px;border-radius:12px;font-size:13px;line-height:1.6}
+.user .bub{background:#157a65;color:#fff}
+.agent .bub{background:#fff;border:1px solid var(--line)}
+.ref{display:block;background:#f6faf8;border-left:3px solid var(--accent);padding:6px 9px;margin-top:6px;border-radius:4px;font-size:12px}
+.badge{display:inline-block;font-size:11px;padding:2px 8px;border-radius:99px;background:var(--soft);color:var(--accent);font-weight:600;margin-left:4px}
+</style>
+</head>
+<body>
+<div class="top">
+  <h1>NoMoTo 插件「NotebookLM 研究助手」· 可交互设计稿总览</h1>
+  <div class="muted">基线 ID：notebooklm-plugin-2026-12-26 ｜ 选项 3 全量能力 ｜ 每项能力在插件面板独立开关 ｜ 本页仅为交互原型，不会触碰真实账号</div>
+  <div class="links">
+    <a href="nbplugin-prd.md">📄 PRD（五话题）</a>
+    <a href="nbplugin-spec.md">🛠 实施规格 Spec</a>
+    <a href="nbplugin-design-baseline.pdf">📑 设计对照确认 PDF（正式门禁版）</a>
+    <a href="nbplugin-comparison-modify.html">🔍 生产页面前后对照（单文件）</a>
+    <a href="nbplugin-design-manifest.json">🧾 design-manifest（schema 2）</a>
+  </div>
+</div>
+<div class="tabs">
+  <button class="tab on" data-v="v1">① 会话插件入口（modify）</button>
+  <button class="tab" data-v="v2">② 插件面板交互（重点）</button>
+  <button class="tab" data-v="v3">③ 手机 390 窄屏</button>
+  <button class="tab" data-v="v4">④ 会话内使用效果</button>
+</div>
+<div class="wrap">
+  <section id="v1" class="view on">
+    <div class="card">
+      <h2>会话插件列表新增内置卡（生产代码渲染截图）</h2>
+      <p class="muted">左侧为改动前，右侧为改动后（红虚线框内为唯一新增区域，其余像素保持与生产一致）。点击图片可放大。顶部“一键导入/手动添加”、原有插件行及启停按钮完整保留。</p>
+      <p><a href="nbplugin-comparison-modify.html">👉 打开完整对照页（可并排 / 只看前 / 只后切换）</a></p>
+      <div style="max-width:960px;border:1px solid #e3eae7;border-radius:8px;overflow:hidden"><img src="nbplugin-after-plugin-list-1440.jpg" style="width:100%;display:block" alt="改动后预览"></div>
+      <ul><li><b>改动点</b>：列表顶部新增「NotebookLM 研究助手」行（带「带面板」「内置推荐」标识），按钮「添加并配置」+ 禁用的「打开面板」。</li><li><b>点击后行为</b>：服务端创建本地 stdio MCP 条目并自动打开右侧插件面板；不在列表页直接开始跑任务，先由用户在面板完成风险知情同意与登录。</li></ul>
+    </div>
+  </section>
+  <section id="v2" class="view">
+    <div class="card">
+      <h2>插件面板（ui://notebooklm/panel）交互演示</h2>
+      <p class="muted">可以直接点击下面的按钮体验：勾选风险同意 → 能力开关亮起 → 单独关闭某个能力；下方“预览状态”切换可以看登录失效、单项关闭等状态。</p>
+      <div style="margin-bottom:10px">预览场景：
+        <button class="go on" data-s="consent">首次未同意</button>
+        <button class="go" data-s="ready">已登录就绪</button>
+        <button class="go" data-s="expired">登录失效</button>
+        <button class="go" data-s="partial">部分能力已关闭</button>
+      </div>
+      <div id="panel-frame-holder" style="border:1px solid #e3eae7;border-radius:10px;overflow:auto;max-height:1050px"></div>
+    </div>
+  </section>
+  <section id="v3" class="view">
+    <div class="card"><h2>手机 390×844 面板视图</h2><p class="muted">沿用响应式卡片折行；开关与主按钮在窄屏仍可单手点按。截图已在 PDF 中归档为基线。</p></div>
+    <div class="device"><iframe class="iframe-host" title="手机面板预览" srcdoc=""></iframe></div>
+  </section>
+  <section id="v4" class="view">
+    <div class="card">
+      <h2>会话内使用效果（用户在对话里直接说，不用开网页）</h2>
+      <p class="muted">底部按钮可模拟“后台任务完成自动回传”的消息到达过程。所有研究工具都秒回 jobId，后台慢慢跑，完成后自动发回发起会话，不反复烧模型 Token 空轮询。</p>
+      <div id="chat-demo">
+        <div class="msg user"><div class="bub">帮我做一次 AI 笔记产品的竞品深度研究，重点看引用来源和跨资料整理能力</div></div>
+        <div class="msg agent"><div class="bub"><span class="badge">已提交后台任务</span><br>我已经把任务交给 NotebookLM 深度研究（任务号 nb-dr-1024）。它正在本机后台自动检索来源和整理报告，大概需要十几分钟。你可以先去忙别的，报告出来后我会自动发到这个会话里。<span class="ref">原笔记本（随任务创建）：notebook.google.com/notebook/…</span></div></div>
+      </div>
+      <p><button class="go" id="simulate-done" style="font-size:13px;padding:9px 14px">▶ 模拟 15 分钟后后台报告自动回传</button></p>
+    </div>
+  </section>
+</div>
+<script>
+const panelMarkup = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NotebookLM 研究助手 · 插件面板</title>
+<style>
+:root{--accent:#157a65;--accent-soft:#eaf6f2;--ink:#17211e;--muted:#64736d;--line:#e3eae7;--warn:#b45309;--warn-bg:#fff7ed;--danger:#b91c1c;--card:#fff;--bg:#f5f8f7}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;padding:14px}
+.panel{max-width:680px;margin:0 auto}
+.head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
+.title-wrap{display:flex;align-items:center;gap:10px}
+.logo{width:36px;height:36px;border-radius:10px;background:linear-gradient(135deg,#157a65,#2fa88c);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:18px}
+h1{font-size:17px;margin:0}
+.sub{color:var(--muted);font-size:12px;margin-top:2px}
+.badge{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:600;padding:3px 9px;border-radius:999px;background:#eef2f1;color:#4b5b55;white-space:nowrap}
+.badge.good{background:var(--accent-soft);color:var(--accent)}
+.badge.warn{background:var(--warn-bg);color:var(--warn)}
+.badge.blue{background:#eff6ff;color:#1d4ed8}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px;box-shadow:0 1px 3px rgba(20,40,30,.04)}
+.card h2{font-size:14px;margin:0 0 8px;display:flex;align-items:center;justify-content:space-between}
+.risk-card{border-color:#f5c98b;background:linear-gradient(180deg,#fffcf7,#fff)}
+.risk-list{margin:8px 0 12px;padding-left:18px;color:#5b4630;font-size:13px}
+.risk-list li{margin:4px 0}
+.consent-check{display:flex;gap:8px;align-items:flex-start;font-size:13px;font-weight:600;margin:8px 0 10px}
+.consent-check input{margin-top:3px;width:16px;height:16px;accent-color:var(--accent)}
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.btn{border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:8px;padding:7px 12px;font-size:13px;font-weight:600;cursor:pointer}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn.sm{padding:4px 9px;font-size:12px}
+.hint{font-size:12px;color:var(--muted)}
+.privacy-line{font-size:12px;color:#3f5a50;background:var(--accent-soft);border-radius:8px;padding:8px 10px;margin-top:10px}
+.cap-row{padding:11px 0;border-bottom:1px solid var(--line);display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.cap-row:last-child{border-bottom:none;padding-bottom:2px}
+.cap-name{font-weight:600;font-size:13px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.cap-desc{font-size:12px;color:var(--muted);margin-top:3px}
+.cap-meta{font-size:11px;color:#7b8a84;margin-top:3px}
+.switch{position:relative;width:40px;height:22px;flex:none;margin-top:2px}
+.switch input{opacity:0;width:0;height:0}
+.slider{position:absolute;inset:0;background:#cbd5d1;border-radius:999px;transition:.2s}
+.slider:before{content:"";position:absolute;width:16px;height:16px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}
+.switch input:checked + .slider{background:var(--accent)}
+.switch input:checked + .slider:before{transform:translateX(18px)}
+.switch input:disabled + .slider{opacity:.5}
+.lock-note{color:var(--warn);font-weight:600}
+.job{border:1px solid var(--line);border-radius:10px;padding:10px 11px;margin-top:8px;background:#fbfdfc}
+.job-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.job-title{font-weight:600;font-size:13px}
+.job-summary{font-size:12px;color:#3c4d46;margin-top:5px}
+.job-actions{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+.progress{height:5px;background:#e6efec;border-radius:999px;overflow:hidden;margin-top:8px}
+.progress > i{display:block;height:100%;background:var(--accent);width:46%;border-radius:999px}
+.foot{font-size:11px;color:var(--muted);text-align:center;margin:10px 0 4px}
+.demo-bar{position:sticky;bottom:0;background:rgba(23,33,30,.92);color:#fff;padding:8px 12px;border-radius:10px;font-size:12px;display:flex;gap:10px;align-items:center;justify-content:space-between;margin-top:8px;flex-wrap:wrap}
+.demo-bar button{padding:4px 8px;font-size:12px;border-radius:6px;border:none;cursor:pointer;background:#fff;color:#17211e}
+@media(max-width:480px){body{padding:9px}.card{padding:12px}.head{align-items:flex-start}.job-head{flex-wrap:wrap}}
+</style>
+</head>
+<body>
+<div class="panel" id="app">
+  <div class="head">
+    <div class="title-wrap">
+      <div class="logo">N</div>
+      <div>
+        <h1>NotebookLM 研究助手</h1>
+        <div class="sub">在会话里直接用 NotebookLM 查资料、看视频、出带引用的总结</div>
+      </div>
+    </div>
+    <span class="badge good" id="mcp-badge">● 插件已启用</span>
+  </div>
+
+  <div class="card" id="account-card">
+    <div class="row">
+      <div>
+        <h2 style="margin-bottom:4px">本机 Google 会话</h2>
+        <div class="hint" id="login-text">状态读取中…</div>
+      </div>
+      <span class="badge" id="login-badge">检查中</span>
+    </div>
+    <div class="row" style="margin-top:10px;justify-content:flex-start;flex-wrap:wrap">
+      <button class="btn primary" id="login-btn" type="button">打开本机登录窗口</button>
+      <button class="btn sm" id="check-login" type="button">重新检测登录</button>
+      <button class="btn sm" id="reset-login" type="button">清除本机登录数据</button>
+    </div>
+    <div class="privacy-line">🔒 Cookie 只保存在本机插件专用浏览器目录（权限 0700），不写入插件配置、不上传 NoMoTo 服务器。需要人机验证时请你在弹出的真实窗口中完成，插件绝不绕过验证码。</div>
+  </div>
+
+  <div class="card risk-card" id="risk-card">
+    <h2><span>使用前请了解风险（个人 Pro 订阅自动化）</span><span class="badge warn" id="risk-badge">待知情同意</span></h2>
+    <ul class="risk-list">
+      <li>个人版 NotebookLM 没有官方自动接口；本插件通过<strong>本机网页自动化</strong>代你操作你自己登录的 Notebook。</li>
+      <li>属于非官方用法：Google 页面改版可能导致功能暂时失效；自动化访问存在触发 Google 风控或账号条款风险。</li>
+      <li>请勿自动上传病历、密码密钥、未获授权的客户机密或付费墙内容；插件不会绕过登录、2FA 或人机验证。</li>
+      <li>所有任务共享 1 台本机专用浏览器，同一时间串行执行，避免触发风控或会话冲突。</li>
+    </ul>
+    <label class="consent-check"><input type="checkbox" id="consent-box"><span>我已阅读并理解上述风险，同意在本机自动操作我的 Notebook 会话</span></label>
+    <button class="btn primary" id="save-consent" type="button" disabled>保存同意并解锁能力开关</button>
+  </div>
+
+  <div class="card">
+    <h2><span>能力分项开关</span><span class="hint" id="cap-gate-hint">逐项独立控制</span></h2>
+    <div class="cap-row">
+      <div><div class="cap-name">多来源导入与引用问答 <span class="badge">sourceQa</span></div><div class="cap-desc">把 YouTube 链接、网页、粘贴文字或本机文件加进笔记本，提问并返回带引用的答案。</div><div class="cap-meta">典型耗时：20–60 秒 · 异步完成后回传会话</div></div>
+      <label class="switch"><input type="checkbox" data-cap="sourceQa" checked><span class="slider"></span></label>
+    </div>
+    <div class="cap-row">
+      <div><div class="cap-name">Fast Research 自动找资料 <span class="badge">fastResearch</span></div><div class="cap-desc">只给一个题目，自动搜索公开网页资料、导入笔记本并总结重点。</div><div class="cap-meta">典型耗时：30–60 秒</div></div>
+      <label class="switch"><input type="checkbox" data-cap="fastResearch" checked><span class="slider"></span></label>
+    </div>
+    <div class="cap-row">
+      <div><div class="cap-name">Deep Research 后台深度研究 <span class="badge blue">deepResearch</span></div><div class="cap-desc">自动规划并检索数十个来源生成深度长报告；任务后台运行，完成后报告自动送回发起会话。</div><div class="cap-meta">典型耗时：10–25 分钟 · 支持关闭面板继续跑</div></div>
+      <label class="switch"><input type="checkbox" data-cap="deepResearch" checked><span class="slider"></span></label>
+    </div>
+    <div class="cap-row">
+      <div><div class="cap-name">Studio 思维导图 <span class="badge">studioMindmap</span></div><div class="cap-desc">基于笔记本来源生成结构化思维导图；后台生成完成后可在面板查看结果与跳转原笔记本。</div><div class="cap-meta">典型耗时：约 5 分钟</div></div>
+      <label class="switch"><input type="checkbox" data-cap="studioMindmap" checked><span class="slider"></span></label>
+    </div>
+    <div class="cap-row">
+      <div><div class="cap-name">Studio 研究报告 <span class="badge">studioReport</span></div><div class="cap-desc">把当前笔记本的多份来源整理成带引用的结构化研究报告并回填到会话。</div><div class="cap-meta">典型耗时：2–8 分钟</div></div>
+      <label class="switch"><input type="checkbox" data-cap="studioReport" checked><span class="slider"></span></label>
+    </div>
+    <div class="privacy-line">能力开关保存在本机私有配置（0600）。关闭某项后，模型调用对应工具与面板入口都会被服务端拒绝，不只是隐藏按钮。</div>
+  </div>
+
+  <div class="card" id="jobs-card">
+    <div class="row"><h2 style="margin:0">后台任务（本机队列）</h2><span class="badge blue">串行 1 并发</span></div>
+    <div id="job-list"></div>
+  </div>
+  <div class="foot">MCP Apps 隔离沙箱面板 · 无法读取控制台密钥 · 面板网络请求全部经由 NoMoTo 本机白名单桥转发</div>
+</div>
+
+<script>
+const qs=new URLSearchParams(location.search);
+const mode=window.__PANEL_DEMO_STATE__||qs.get('state')||'ready';
+const demoConsent=mode!=='consent';
+const demoLogin=(mode==='consent'||mode==='login')?'none':(mode==='expired'?'expired':'ok');
+const state={
+  consent:demoConsent,
+  login:demoLogin,
+  caps:{sourceQa:true,fastResearch:true,deepResearch:mode!=='partial',studioMindmap:true,studioReport:mode!=='partial'}
+};
+function renderJobs(){
+  const el=document.getElementById('job-list');
+  if(mode==='consent'||mode==='login'){
+    el.innerHTML='<p class="hint" style="margin:8px 0 2px">暂无后台任务。完成风险同意并登录 Google 后，在会话里直接给助手发研究题目即可。</p>'; return;
+  }
+  const jobs=[
+    {title:'Material Design 3 移动端导航规范调研',badge:'已完成',cls:'good',sum:'已自动检索并导入 9 篇官方文档，整理出 5 条设计重点与引用来源。耗时 46 秒。',done:true},
+    {title:'Notebook 研究与插件生态竞品深度分析（Deep Research）',badge:'进行中',cls:'blue',sum:'正在研究网站… 已发现 18 个候选来源。后台运行，完成后自动把完整报告发回你的会话。',bar:true}
+  ];
+  if(mode==='partial') jobs.push({title:'多来源导入与引用问答',badge:'已停用该能力',cls:'warn',sum:'“多来源导入与引用问答”开关当前已关闭，新的同类请求会被拒绝；已有历史记录不受影响。'});
+  el.innerHTML=jobs.map(j=>\`<div class="job"><div class="job-head"><div class="job-title">\${j.title}</div><span class="badge \${j.cls}">\${j.badge}</span></div><div class="job-summary">\${j.sum}</div>\${j.bar?'<div class="progress"><i></i></div>':''}<div class="job-actions">\${j.done?'<button class="btn sm" data-fill="1">填入当前会话输入框</button><button class="btn sm" data-copy="1">复制摘要</button>':''}<button class="btn sm" data-detail="1">查看详情</button></div></div>\`).join('');
+}
+function apply(){
+  const cb=document.getElementById('consent-box'), btn=document.getElementById('save-consent');
+  cb.checked=state.consent; btn.disabled=!cb.checked||state.consent;
+  btn.textContent=state.consent?'已保存知情同意':'保存同意并解锁能力开关';
+  document.getElementById('risk-badge').textContent=state.consent?'已知情同意':'待知情同意';
+  document.getElementById('risk-badge').className='badge '+(state.consent?'good':'warn');
+  document.getElementById('risk-card').style.opacity=state.consent?'0.86':'1';
+  const lt=document.getElementById('login-text'), lb=document.getElementById('login-badge');
+  if(state.login==='ok'){lt.textContent='已连接本机专用浏览器会话 · Google 账号 Pro 权益已生效';lb.textContent='已登录（Pro）';lb.className='badge good';}
+  else if(state.login==='expired'){lt.textContent='登录态已失效或需要重新人机验证，请打开本机窗口重新登录';lb.textContent='需重新登录';lb.className='badge warn';}
+  else{lt.textContent='尚未在本机专用浏览器登录 Google 账号';lb.textContent='未登录';lb.className='badge warn';}
+  document.querySelectorAll('[data-cap]').forEach(i=>{i.checked=state.consent && !!state.caps[i.dataset.cap];i.disabled=!state.consent;});
+  document.getElementById('cap-gate-hint').innerHTML=state.consent?'<span style="color:var(--accent)">可独立开启/关闭</span>':'<span class="lock-note">🔒 需先勾选风险同意</span>';
+  renderJobs();
+  if(qs.has('state')&&mode==='consent'){/* screenshot deterministic */}
+}
+cb_init();
+function cb_init(){
+  document.getElementById('consent-box').addEventListener('change',e=>{const btn=document.getElementById('save-consent');btn.disabled=!e.target.checked;});
+  document.getElementById('save-consent').addEventListener('click',()=>{state.consent=true;apply();});
+  document.querySelectorAll('[data-cap]').forEach(i=>i.addEventListener('change',e=>{state.caps[e.target.dataset.cap]=e.target.checked;apply();}));
+  document.addEventListener('click',e=>{if(e.target.dataset.detail||e.target.dataset.fill||e.target.dataset.copy){e.target.textContent=e.target.dataset.fill?'已填入输入框 ✓':e.target.dataset.copy?'已复制 ✓':'已打开详情';}});
+  apply();
+}
+// Notify height to NoMoTo host bridge when running inside MCP Apps iframe (safe no-op in preview).
+try{let last=0;const ro=new ResizeObserver(()=>{const h=Math.ceil(document.documentElement.scrollHeight);if(Math.abs(h-last)>20){last=h;window.parent.postMessage({jsonrpc:'2.0',method:'ui/notifications/size-changed',params:{height:Math.min(960,h)}},'*');}});ro.observe(document.body);window.parent.postMessage({jsonrpc:'2.0',id:1,method:'ui/initialize',params:{}},'*');}catch(e){}
+<\/script>
+</body>
+</html>
+`;
+function mountPanels(){
+  // Mount interactive clone by creating an iframe with srcdoc so sandbox CSP/preview matches real iframe structure
+  const holder=document.getElementById('panel-frame-holder');
+  holder.innerHTML='';
+  const f=document.createElement('iframe'); f.style.cssText='width:100%;border:0;height:1280px;background:#f5f8f7';
+  f.srcdoc=panelMarkup.replace('<head>', '<head><script>window.__PANEL_DEMO_STATE__=\'consent\';<\/script>'); holder.appendChild(f);
+  const mi=document.querySelector('.device iframe'); mi.srcdoc=panelMarkup;
+}
+document.querySelectorAll('[data-v]').forEach(b=>b.addEventListener('click',()=>{
+  document.querySelectorAll('[data-v]').forEach(x=>x.classList.remove('on')); b.classList.add('on');
+  document.querySelectorAll('.view').forEach(v=>v.classList.remove('on'));
+  document.getElementById(b.dataset.v).classList.add('on');
+}));
+document.querySelectorAll('[data-s]').forEach(b=>b.addEventListener('click',()=>{
+  document.querySelectorAll('[data-s]').forEach(x=>x.classList.remove('on')); b.classList.add('on');
+  const st=b.dataset.s;
+  const iframe=document.querySelector('#panel-frame-holder iframe');
+  iframe.srcdoc=panelMarkup.replace('<head>', '<head><script>window.__PANEL_DEMO_STATE__=\''+st+'\';<\/script>');
+}));
+document.getElementById('simulate-done').onclick=function(){
+  this.disabled=true;
+  const el=document.createElement('div'); el.className='msg agent';
+  el.innerHTML='<div class="bub"><span class="badge">✅ NotebookLM 研究完成 · 自动回传</span> <span class="badge" style="background:#eff6ff;color:#1d4ed8">耗时 14 分 32 秒</span><br><b>《AI 笔记产品竞品深度研究报告》已生成</b><br><br><b>核心结论（摘自报告）：</b><br>1. 头部产品正从“聊天式问答”转向“可溯源的多文档工作台”，引用编号与原文定位成为用户信任的关键；<br>2. 跨格式（PDF/视频文字稿/网页）混合组织是拉开体验差距的核心能力，但自动抓取公开来源仍需防错与配额控制；<br>3. 后台长任务适合“提交即返回、完成异步推送”的会话交互，不应让用户守着进度条。<span class="ref">📄 完整报告（12,800+ 字，已存为会话产物 nb-deep-research-1024.md，可在产物页查看/下载）</span><span class="ref">🔗 原笔记本与 25 个来源：notebook.google.com/notebook/…</span></div>';
+  document.getElementById('chat-demo').appendChild(el);
+};
+mountPanels();
+</script>
+</body>
+</html>'''
+# Embed panel preview source safely inside template literal (escape backticks and ${ and </script>)
+panel_src = (ROOT/'.tmp/nbplugin-panel-preview.html').read_text(encoding='utf-8')
+panel_escaped = panel_src.replace('\\','\\\\').replace('`','\\`').replace('${','\\${').replace('</script>','<\\/script>')
+design_html = design_html.replace('<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NotebookLM 研究助手 · 插件面板</title>
+<style>
+:root{--accent:#157a65;--accent-soft:#eaf6f2;--ink:#17211e;--muted:#64736d;--line:#e3eae7;--warn:#b45309;--warn-bg:#fff7ed;--danger:#b91c1c;--card:#fff;--bg:#f5f8f7}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;padding:14px}
+.panel{max-width:680px;margin:0 auto}
+.head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
+.title-wrap{display:flex;align-items:center;gap:10px}
+.logo{width:36px;height:36px;border-radius:10px;background:linear-gradient(135deg,#157a65,#2fa88c);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:18px}
+h1{font-size:17px;margin:0}
+.sub{color:var(--muted);font-size:12px;margin-top:2px}
+.badge{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:600;padding:3px 9px;border-radius:999px;background:#eef2f1;color:#4b5b55;white-space:nowrap}
+.badge.good{background:var(--accent-soft);color:var(--accent)}
+.badge.warn{background:var(--warn-bg);color:var(--warn)}
+.badge.blue{background:#eff6ff;color:#1d4ed8}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px;box-shadow:0 1px 3px rgba(20,40,30,.04)}
+.card h2{font-size:14px;margin:0 0 8px;display:flex;align-items:center;justify-content:space-between}
+.risk-card{border-color:#f5c98b;background:linear-gradient(180deg,#fffcf7,#fff)}
+.risk-list{margin:8px 0 12px;padding-left:18px;color:#5b4630;font-size:13px}
+.risk-list li{margin:4px 0}
+.consent-check{display:flex;gap:8px;align-items:flex-start;font-size:13px;font-weight:600;margin:8px 0 10px}
+.consent-check input{margin-top:3px;width:16px;height:16px;accent-color:var(--accent)}
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.btn{border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:8px;padding:7px 12px;font-size:13px;font-weight:600;cursor:pointer}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn.sm{padding:4px 9px;font-size:12px}
+.hint{font-size:12px;color:var(--muted)}
+.privacy-line{font-size:12px;color:#3f5a50;background:var(--accent-soft);border-radius:8px;padding:8px 10px;margin-top:10px}
+.cap-row{padding:11px 0;border-bottom:1px solid var(--line);display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.cap-row:last-child{border-bottom:none;padding-bottom:2px}
+.cap-name{font-weight:600;font-size:13px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.cap-desc{font-size:12px;color:var(--muted);margin-top:3px}
+.cap-meta{font-size:11px;color:#7b8a84;margin-top:3px}
+.switch{position:relative;width:40px;height:22px;flex:none;margin-top:2px}
+.switch input{opacity:0;width:0;height:0}
+.slider{position:absolute;inset:0;background:#cbd5d1;border-radius:999px;transition:.2s}
+.slider:before{content:"";position:absolute;width:16px;height:16px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}
+.switch input:checked + .slider{background:var(--accent)}
+.switch input:checked + .slider:before{transform:translateX(18px)}
+.switch input:disabled + .slider{opacity:.5}
+.lock-note{color:var(--warn);font-weight:600}
+.job{border:1px solid var(--line);border-radius:10px;padding:10px 11px;margin-top:8px;background:#fbfdfc}
+.job-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.job-title{font-weight:600;font-size:13px}
+.job-summary{font-size:12px;color:#3c4d46;margin-top:5px}
+.job-actions{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+.progress{height:5px;background:#e6efec;border-radius:999px;overflow:hidden;margin-top:8px}
+.progress > i{display:block;height:100%;background:var(--accent);width:46%;border-radius:999px}
+.foot{font-size:11px;color:var(--muted);text-align:center;margin:10px 0 4px}
+.demo-bar{position:sticky;bottom:0;background:rgba(23,33,30,.92);color:#fff;padding:8px 12px;border-radius:10px;font-size:12px;display:flex;gap:10px;align-items:center;justify-content:space-between;margin-top:8px;flex-wrap:wrap}
+.demo-bar button{padding:4px 8px;font-size:12px;border-radius:6px;border:none;cursor:pointer;background:#fff;color:#17211e}
+@media(max-width:480px){body{padding:9px}.card{padding:12px}.head{align-items:flex-start}.job-head{flex-wrap:wrap}}
+</style>
+</head>
+<body>
+<div class="panel" id="app">
+  <div class="head">
+    <div class="title-wrap">
+      <div class="logo">N</div>
+      <div>
+        <h1>NotebookLM 研究助手</h1>
+        <div class="sub">在会话里直接用 NotebookLM 查资料、看视频、出带引用的总结</div>
+      </div>
+    </div>
+    <span class="badge good" id="mcp-badge">● 插件已启用</span>
+  </div>
+
+  <div class="card" id="account-card">
+    <div class="row">
+      <div>
+        <h2 style="margin-bottom:4px">本机 Google 会话</h2>
+        <div class="hint" id="login-text">状态读取中…</div>
+      </div>
+      <span class="badge" id="login-badge">检查中</span>
+    </div>
+    <div class="row" style="margin-top:10px;justify-content:flex-start;flex-wrap:wrap">
+      <button class="btn primary" id="login-btn" type="button">打开本机登录窗口</button>
+      <button class="btn sm" id="check-login" type="button">重新检测登录</button>
+      <button class="btn sm" id="reset-login" type="button">清除本机登录数据</button>
+    </div>
+    <div class="privacy-line">🔒 Cookie 只保存在本机插件专用浏览器目录（权限 0700），不写入插件配置、不上传 NoMoTo 服务器。需要人机验证时请你在弹出的真实窗口中完成，插件绝不绕过验证码。</div>
+  </div>
+
+  <div class="card risk-card" id="risk-card">
+    <h2><span>使用前请了解风险（个人 Pro 订阅自动化）</span><span class="badge warn" id="risk-badge">待知情同意</span></h2>
+    <ul class="risk-list">
+      <li>个人版 NotebookLM 没有官方自动接口；本插件通过<strong>本机网页自动化</strong>代你操作你自己登录的 Notebook。</li>
+      <li>属于非官方用法：Google 页面改版可能导致功能暂时失效；自动化访问存在触发 Google 风控或账号条款风险。</li>
+      <li>请勿自动上传病历、密码密钥、未获授权的客户机密或付费墙内容；插件不会绕过登录、2FA 或人机验证。</li>
+      <li>所有任务共享 1 台本机专用浏览器，同一时间串行执行，避免触发风控或会话冲突。</li>
+    </ul>
+    <label class="consent-check"><input type="checkbox" id="consent-box"><span>我已阅读并理解上述风险，同意在本机自动操作我的 Notebook 会话</span></label>
+    <button class="btn primary" id="save-consent" type="button" disabled>保存同意并解锁能力开关</button>
+  </div>
+
+  <div class="card">
+    <h2><span>能力分项开关</span><span class="hint" id="cap-gate-hint">逐项独立控制</span></h2>
+    <div class="cap-row">
+      <div><div class="cap-name">多来源导入与引用问答 <span class="badge">sourceQa</span></div><div class="cap-desc">把 YouTube 链接、网页、粘贴文字或本机文件加进笔记本，提问并返回带引用的答案。</div><div class="cap-meta">典型耗时：20–60 秒 · 异步完成后回传会话</div></div>
+      <label class="switch"><input type="checkbox" data-cap="sourceQa" checked><span class="slider"></span></label>
+    </div>
+    <div class="cap-row">
+      <div><div class="cap-name">Fast Research 自动找资料 <span class="badge">fastResearch</span></div><div class="cap-desc">只给一个题目，自动搜索公开网页资料、导入笔记本并总结重点。</div><div class="cap-meta">典型耗时：30–60 秒</div></div>
+      <label class="switch"><input type="checkbox" data-cap="fastResearch" checked><span class="slider"></span></label>
+    </div>
+    <div class="cap-row">
+      <div><div class="cap-name">Deep Research 后台深度研究 <span class="badge blue">deepResearch</span></div><div class="cap-desc">自动规划并检索数十个来源生成深度长报告；任务后台运行，完成后报告自动送回发起会话。</div><div class="cap-meta">典型耗时：10–25 分钟 · 支持关闭面板继续跑</div></div>
+      <label class="switch"><input type="checkbox" data-cap="deepResearch" checked><span class="slider"></span></label>
+    </div>
+    <div class="cap-row">
+      <div><div class="cap-name">Studio 思维导图 <span class="badge">studioMindmap</span></div><div class="cap-desc">基于笔记本来源生成结构化思维导图；后台生成完成后可在面板查看结果与跳转原笔记本。</div><div class="cap-meta">典型耗时：约 5 分钟</div></div>
+      <label class="switch"><input type="checkbox" data-cap="studioMindmap" checked><span class="slider"></span></label>
+    </div>
+    <div class="cap-row">
+      <div><div class="cap-name">Studio 研究报告 <span class="badge">studioReport</span></div><div class="cap-desc">把当前笔记本的多份来源整理成带引用的结构化研究报告并回填到会话。</div><div class="cap-meta">典型耗时：2–8 分钟</div></div>
+      <label class="switch"><input type="checkbox" data-cap="studioReport" checked><span class="slider"></span></label>
+    </div>
+    <div class="privacy-line">能力开关保存在本机私有配置（0600）。关闭某项后，模型调用对应工具与面板入口都会被服务端拒绝，不只是隐藏按钮。</div>
+  </div>
+
+  <div class="card" id="jobs-card">
+    <div class="row"><h2 style="margin:0">后台任务（本机队列）</h2><span class="badge blue">串行 1 并发</span></div>
+    <div id="job-list"></div>
+  </div>
+  <div class="foot">MCP Apps 隔离沙箱面板 · 无法读取控制台密钥 · 面板网络请求全部经由 NoMoTo 本机白名单桥转发</div>
+</div>
+
+<script>
+const qs=new URLSearchParams(location.search);
+const mode=qs.get('state')||'ready';
+const demoConsent=mode!=='consent';
+const demoLogin=(mode==='consent'||mode==='login')?'none':(mode==='expired'?'expired':'ok');
+const state={
+  consent:demoConsent,
+  login:demoLogin,
+  caps:{sourceQa:true,fastResearch:true,deepResearch:mode!=='partial',studioMindmap:true,studioReport:mode!=='partial'}
+};
+function renderJobs(){
+  const el=document.getElementById('job-list');
+  if(mode==='consent'||mode==='login'){
+    el.innerHTML='<p class="hint" style="margin:8px 0 2px">暂无后台任务。完成风险同意并登录 Google 后，在会话里直接给助手发研究题目即可。</p>'; return;
+  }
+  const jobs=[
+    {title:'Material Design 3 移动端导航规范调研',badge:'已完成',cls:'good',sum:'已自动检索并导入 9 篇官方文档，整理出 5 条设计重点与引用来源。耗时 46 秒。',done:true},
+    {title:'Notebook 研究与插件生态竞品深度分析（Deep Research）',badge:'进行中',cls:'blue',sum:'正在研究网站… 已发现 18 个候选来源。后台运行，完成后自动把完整报告发回你的会话。',bar:true}
+  ];
+  if(mode==='partial') jobs.push({title:'多来源导入与引用问答',badge:'已停用该能力',cls:'warn',sum:'“多来源导入与引用问答”开关当前已关闭，新的同类请求会被拒绝；已有历史记录不受影响。'});
+  el.innerHTML=jobs.map(j=>\`<div class="job"><div class="job-head"><div class="job-title">\${j.title}</div><span class="badge \${j.cls}">\${j.badge}</span></div><div class="job-summary">\${j.sum}</div>\${j.bar?'<div class="progress"><i></i></div>':''}<div class="job-actions">\${j.done?'<button class="btn sm" data-fill="1">填入当前会话输入框</button><button class="btn sm" data-copy="1">复制摘要</button>':''}<button class="btn sm" data-detail="1">查看详情</button></div></div>\`).join('');
+}
+function apply(){
+  const cb=document.getElementById('consent-box'), btn=document.getElementById('save-consent');
+  cb.checked=state.consent; btn.disabled=!cb.checked||state.consent;
+  btn.textContent=state.consent?'已保存知情同意':'保存同意并解锁能力开关';
+  document.getElementById('risk-badge').textContent=state.consent?'已知情同意':'待知情同意';
+  document.getElementById('risk-badge').className='badge '+(state.consent?'good':'warn');
+  document.getElementById('risk-card').style.opacity=state.consent?'0.86':'1';
+  const lt=document.getElementById('login-text'), lb=document.getElementById('login-badge');
+  if(state.login==='ok'){lt.textContent='已连接本机专用浏览器会话 · Google 账号 Pro 权益已生效';lb.textContent='已登录（Pro）';lb.className='badge good';}
+  else if(state.login==='expired'){lt.textContent='登录态已失效或需要重新人机验证，请打开本机窗口重新登录';lb.textContent='需重新登录';lb.className='badge warn';}
+  else{lt.textContent='尚未在本机专用浏览器登录 Google 账号';lb.textContent='未登录';lb.className='badge warn';}
+  document.querySelectorAll('[data-cap]').forEach(i=>{i.checked=state.consent && !!state.caps[i.dataset.cap];i.disabled=!state.consent;});
+  document.getElementById('cap-gate-hint').innerHTML=state.consent?'<span style="color:var(--accent)">可独立开启/关闭</span>':'<span class="lock-note">🔒 需先勾选风险同意</span>';
+  renderJobs();
+  if(qs.has('state')&&mode==='consent'){/* screenshot deterministic */}
+}
+cb_init();
+function cb_init(){
+  document.getElementById('consent-box').addEventListener('change',e=>{const btn=document.getElementById('save-consent');btn.disabled=!e.target.checked;});
+  document.getElementById('save-consent').addEventListener('click',()=>{state.consent=true;apply();});
+  document.querySelectorAll('[data-cap]').forEach(i=>i.addEventListener('change',e=>{state.caps[e.target.dataset.cap]=e.target.checked;apply();}));
+  document.addEventListener('click',e=>{if(e.target.dataset.detail||e.target.dataset.fill||e.target.dataset.copy){e.target.textContent=e.target.dataset.fill?'已填入输入框 ✓':e.target.dataset.copy?'已复制 ✓':'已打开详情';}});
+  apply();
+}
+// Notify height to NoMoTo host bridge when running inside MCP Apps iframe (safe no-op in preview).
+try{let last=0;const ro=new ResizeObserver(()=>{const h=Math.ceil(document.documentElement.scrollHeight);if(Math.abs(h-last)>20){last=h;window.parent.postMessage({jsonrpc:'2.0',method:'ui/notifications/size-changed',params:{height:Math.min(960,h)}},'*');}});ro.observe(document.body);window.parent.postMessage({jsonrpc:'2.0',id:1,method:'ui/initialize',params:{}},'*');}catch(e){}
+<\/script>
+</body>
+</html>
+', panel_escaped)
+(DOCS/'nbplugin-design.html').write_text(design_html, encoding='utf-8')
+
+# ---------- Handoff prompt document ----------
+prd_sha = sha(DOCS/'nbplugin-prd.md')
+spec_sha = sha(DOCS/'nbplugin-spec.md')
+design_sha = sha(DOCS/'nbplugin-design.html')
+
+handoff_prompt = f'''【开发口令｜NoMoTo 插件「NotebookLM 研究助手」】
+（把本段从【开发口令】一直到末尾完整复制到一个新的 NoMoTo 会话里执行；建议项目选 NoMoTo 仓库 /Volumes/Storage/auto调度。）
+
+1. 任务与范围（已由主人在前一个会话拍板，不要推翻）
+- 为 NoMoTo 开发内置可选插件「NotebookLM 研究助手」（MCP stdio 插件 + MCP Apps 面板 ui://notebooklm/panel），让订阅了 Google AI Pro 个人版的用户在会话里直接用 NotebookLM 做研究。
+- 路线 A：支持个人订阅的本机网页自动代跑；用户首次使用必须在面板勾选知情同意风险说明，并在本机专用浏览器自己登录一次 Google。Cookie 只存各用户本机插件私有目录（0700），不进仓库、不进 plugins.json 明文、不上传服务器。
+- 范围选项 3 全量 + 面板逐项独立开关，共 5 个能力开关：sourceQa（多来源导入与引用问答）、fastResearch（Fast Research 自动找资料）、deepResearch（Deep Research 后台长报告）、studioMindmap（Studio 思维导图）、studioReport（Studio 研究报告）。关闭任何一项，对应 MCP 工具必须在服务端拒绝执行，不只是隐藏按钮。
+- 非目标：不做 Flow/Veo/AI 视频生成，不做 Notebook 音频概览/视频概览/幻灯片/信息图等媒体产物，不做企业版 Notebook，不绕过验证码/2FA，不修改 AGY 周池或 review 角色配置。
+
+2. 先读交接材料并复制设计基线（字节级复制，不要改文件名）
+交接源目录：/Volumes/Storage/Home/Desktop/arcwork/code/docs/
+- PRD：nbplugin-prd.md（SHA256 {prd_sha}）
+- Spec：nbplugin-spec.md（SHA256 {spec_sha}，内有精确 MCP 工具契约、面板桥协议、实测选择器与踩坑清单，必须通读）
+- 交互总览：nbplugin-design.html（SHA256 {design_sha}）
+- 设计清单：nbplugin-design-manifest.json（schema: 2，designId={PANEL_DESIGN_ID}，designDigest={design_digest}）
+先把以下 9 个设计基线文件原样复制到新 feature worktree 的 docs/prd/notebooklm-plugin/ 下（保持文件名完全不变）：
+nbplugin-before-plugin-list-1440.jpg、nbplugin-after-plugin-list-1440.jpg、nbplugin-before-plugin-list-390.jpg、nbplugin-after-plugin-list-390.jpg、nbplugin-new-panel-consent-desktop.jpg、nbplugin-new-panel-ready-mobile.jpg、nbplugin-new-panel-jobs-desktop.jpg、nbplugin-comparison-modify.html、nbplugin-design-baseline.pdf、nbplugin-design-manifest.json
+（上面共 10 个文件：9 个清单哈希产物 + 清单本身；PRD 和 Spec 复制到 worktree 的 docs/ 下随分支提交，命名为 docs/notebooklm-plugin-prd.md、docs/notebooklm-plugin-spec.md。）
+
+3. 分支与设计基线确认门禁（必须过，别硬闯）
+- 不直推 main；从最新 origin/main 拉独立 worktree（例如 git worktree add .worktrees/notebooklm-plugin -b feat/notebooklm-plugin origin/main），后续命令和编辑都在该 worktree 内，不改主 checkout 里已有的未提交改动。禁止 force push、禁止删远端分支。
+- 先向主人展示确认用 PDF（docs/prd/notebooklm-plugin/nbplugin-design-baseline.pdf）与交互总览 HTML，请主人做一次明确确认。若主人在新会话发本口令时附带一句“我已确认设计稿”，仍按控制台批准记录要求落 design-approval.json；没有明确确认前不要进入实现。
+- 主人确认后在 worktree 根目录运行 PRD/Spec 第 10 节给出的 3 行 Node 命令生成 docs/prd/notebooklm-plugin/design-approval.json（schema:1，designDigest 用 loadDesignManifest 实际算出，confirmedAt 当前 ISO 时间），并用 loadDesignBaseline 自检通过（不通过别落计划）。
+- 计划文件 docs/dag-plans/<plan>.json 必须写顶层 design 块：manifestPath="{MANIFEST_REL}"、approvalPath="{APPROVAL_REL}"；每个 UI 节点写 contract.design.surfaceIds，两个 surface（session-plugins-list-builtin 为 modify、notebooklm-mcp-app-panel 为 new）必须各归属且只归属一个 UI 节点（只有一个 UI 节点就把两个 ID 都放进去；纯后端不碰 HTML/public UI 的节点不写 contract.design）。落计划前先预检无 DESIGN_BASELINE_MISSING / DESIGN_CONTRACT_MISSING。若需走 vibe plan --from-prd 或控制台发布链，把 manifest 和 approval 放进设计产物并计算 hash 后发布。
+
+4. 实现硬要求（Spec 有完整细节）
+- 复用现有 src/session-plugins.mjs 标准 MCP 控制面与 public/session-plugins.mjs 列表，不另造插件框架。前端点击「添加并配置」调服务端内置安装入口（如 POST /api/session-plugins 传 {{builtin:'notebooklm'}}，服务端用 process.execPath 和 import.meta.url 定位脚本路径生成配置），前端绝不拼服务端路径。
+- 插件代码放 src/plugins/notebooklm/（保证进 release tarball 的 src 与 DMG 的 src 打包；禁止子目录名叫 app，避免 release.mjs 的 KERNEL_PATH 拦截；源码和注释里禁止出现 /Users/xxx、/home/xxx 绝对路径或密钥样式字符串，避免 release CONTENT_RULES 守门拦截）。
+- 零新增 npm 运行时依赖：生产安装是 npm ci --omit=dev，不能用 devDependencies 里的 @playwright/test。用 Node 24 原生 WebSocket + fetch 写极简 CDP 客户端驱动插件专用 Chrome（动态空闲调试端口、专用持久 profile 放本机私有目录，不碰用户日常 Chrome，不用系统临时目录导致被孤儿 Chrome reaper 回收）。浏览器同一时间 1 个、任务串行 1 并发，插件停用或退出时清理自己拉起的浏览器进程，10 分钟空闲自动关闭浏览器。
+- 关键超时坑：生产 MCP 客户端超时固定 10 秒（DEFAULT_TIMEOUT_MS=10000），超时还会 close 掉子进程！所有 MCP tools/call 必须在 3 秒内返回。研究任务一律本地异步队列执行、工具秒回 jobId；Deep Research（十几分钟）和 Studio 导图/报告（数分钟）在后台跑，完成后由宿主非阻塞投递器（每 5 秒内部调快速状态工具，零模型 Token 空轮询）用 schedulingSessions.send(originSessionId, text, {{interrupt:false}}) 恰好一次投递回发起会话（已关闭/异常会话不强发、保留在面板可查）。写假件单测验证不重复投递、不打断活跃会话。
+- 面板能力开关状态只写插件私有 settings.json（0600），绝不因面板开关改写 plugins.json（否则 plugins.json updatedAt 变化会让面板 panelOnly 校验断连）。风险同意写 settings.json 持久化，未同意时开关 UI 显示灰色关闭禁用且工具返回 CONSENT_REQUIRED。
+- 面板通信严格走白名单 postMessage JSON-RPC（ui/initialize、ui/notifications/initialized、ui/notifications/size-changed、tools/call、ui/message），遵守沙箱 CSP（connect-src 'none'、无 allow-popups，不在沙箱内 window.open）。工具 _meta.ui.visibility：面板可调用工具标 ['app']，只给模型会话用的工具标 ['model']（因为 session-plugins.mjs 在 visibility 缺省时默认允许面板调）。ui/message 按钮文案写「填入当前会话输入框」（它是填输入框不自动发送）。完成报告正文写本地文件，MCP 返回 ≤12,000 字符摘要避免超 2MB RPC 上限。
+
+5. 页面操作锚点与首次标定
+- Spec 第 7 节给出了本轮在 notebook.google.com 真实账号实测通过的全部选择器与完成标志（如 input.title-input、textarea[aria-label="输入网址"]、textarea[aria-label="粘贴的文字"]、textarea[aria-label="基于输入的查询发现来源"]、textarea.query-box-input、完成标志「回复已就绪」/「保存到笔记」、Fast Research 导入按钮、Deep Research 完成卡「Deep Research 深度研究已完成！」与 expand_content 按钮），直接复用，不要盲猜。
+- Studio 研究报告（报告）本轮未实测生成，实现会话第一次先用小样本真实页面标定它的配置确认按钮和完成卡片特征再写进 notebook-page.mjs，不得拿思维导图按钮名硬套。
+
+6. 测试、验收与交付
+- 按 Spec 第 9 节补齐单测、集成测试、真实沙箱面板浏览器测试与 tarball 打包测试（特别断言 panelOnly 拦截模型专用工具、开关不改 plugins.json updatedAt、所有 tools/call <3 秒返回、发布包 --omit=dev 下插件 stdio 握手成功）。跑仓库可用最小验证（含 npm test 与相关 browser 测试）确保全绿，新增非平凡逻辑必须有坏时会红的小测试。
+- 分支内提交并推送 git push -u origin feat/notebooklm-plugin，gh pr create 开 PR（标题可写 feat: 内置 NotebookLM 研究助手插件，说明关联 PRD）。本仓 PR 审阅合并走 Hub 审阅链：开 PR 后按本仓规则不在会话里自派 reviewer 空等，汇报 PR 地址即可；主人另行要求时从其指示。严禁 git push 直推 main。
+- 真实 Google 账号小样本验收必须单独征得主人同意、每类只做最小 1 次并新建专用测试笔记本，不碰主人已有笔记本；删除云端测试数据前先列清单获主人确认。'''
+
+# Write handoff doc (markdown) with a clean non-nested copy block using four backticks
+handoff_doc = f'''# NotebookLM 插件 · 移交开发说明与开发口令
+
+本文件供主人在当前产物页下载或查看，**不需要手动改任何字**。正确操作方式只有两步：
+
+1. 先在产物页打开 [设计确认 PDF](nbplugin-design-baseline.pdf)（或在下方在线预览）看一眼界面方案；如果界面想改，先告诉本会话改稿，**不用急着发口令**。
+2. 打开一个**新的 NoMoTo 会话**（建议项目选 NoMoTo 仓库），把下面方框里从 `【开发口令】` 开始到结尾的内容**整段复制粘贴发过去**即可。
+
+> 新会话收到口令后会：复制 PRD/Spec/设计清单到它自己的新分支 worktree → 请你做最后一次设计确认并自动生成合规的 `design-approval.json` → 过 `DESIGN_BASELINE_MISSING` 门禁预检 → 实现、测试、开 PR（本仓走 Hub 审阅链）。**本会话不写实现代码。**
+
+- 清单 `designDigest`：`{design_digest}`
+- PRD SHA256：`{prd_sha}`
+- Spec SHA256：`{spec_sha}`
+- 交互总览 HTML SHA256：`{design_sha}`
+
+````text
+{handoff_prompt}
+````
