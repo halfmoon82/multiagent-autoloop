@@ -97,6 +97,41 @@ test('settings persist atomically with 0600 mode in 0700 private dir', t => {
   assert.equal(loadSettings(dir).capabilities.deepResearch, false);
 });
 
+import http from 'node:http';
+import { NotebookBrowserManager } from '../src/plugins/notebooklm/browser-manager.mjs';
+
+test('attach mode: reuses existing debug endpoint, never pops login tab, kills nothing and forbids wiping profile', async t => {
+  const dir = tempDir(t);
+  const profileDir = path.join(dir, 'profile');
+  mkdirSync(profileDir, { recursive: true });
+  writeFileSync(path.join(profileDir, 'SENTINEL_KEEP'), 'keep');
+  const httpHits = [];
+  const srv = http.createServer((req, res) => {
+    httpHits.push(`${req.method} ${req.url}`);
+    if (req.url === '/json/version') {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ Browser: 'Chrome/fake', webSocketDebuggerUrl: `ws://127.0.0.1:${srv.address().port}/devtools/browser/fake` }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise(r => srv.close(r)));
+
+  const manager = new NotebookBrowserManager(dir, { attachUrl: `http://127.0.0.1:${srv.address().port}` });
+  const loginInfo = await manager.openLoginWindow();
+  assert.equal(loginInfo.attached, true);
+  assert.deepEqual(httpHits, ['GET /json/version'], 'must not open new tabs or /json/new endpoints');
+
+  manager.killSync();
+  await manager.stop();
+  assert.equal(existsSync(path.join(profileDir, 'SENTINEL_KEEP')), true);
+  await assert.rejects(manager.clearLocalLogin(), e => e.code === 'ATTACH_MODE_CLEAR_FORBIDDEN');
+  assert.equal(existsSync(path.join(profileDir, 'SENTINEL_KEEP')), true);
+  assert.ok(!httpHits.some(line => !line.startsWith('GET /json/version')), 'never calls CDP HTTP close/new endpoints');
+});
+
 test('service: all model tools reject before consent, ack required, switch interception is exact and private', async t => {
   const dir = tempDir(t);
   const svc = createNotebooklmService({ dataDir: path.join(dir, 'data'), browserManager: fakeBrowser(), runner: async () => ({ summaryText: 'ok', markdown: 'ok' }) });

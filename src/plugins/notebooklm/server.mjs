@@ -310,7 +310,8 @@ export function createNotebooklmService({
               new Promise(resolve => setTimeout(() => resolve({ backgroundStarting: true }), 800)),
             ]);
             if (info?.error) throw info.error;
-            return okResult({ ok: true, loginStatus: loadSettings(dataDir).loginStatus, pid: info?.pid || null, starting: Boolean(info?.backgroundStarting || info?.starting), message: info?.backgroundStarting ? '专用登录浏览器正在后台拉起，窗口出现后请你亲自完成 Google 登录。' : '已在本机打开专用浏览器登录窗口，请你亲自完成 Google 登录（含 2FA/人机验证）后，回到面板点「重新检测登录」。' });
+            const attachMsg = info?.attached ? `已连接本机正在运行的专用浏览器（调试端口 ${info.port}），无需重新打开登录窗口或重复登录。` : (info?.backgroundStarting ? '专用登录浏览器正在后台拉起，窗口出现后请你亲自完成 Google 登录。' : '已在本机打开专用浏览器登录窗口，请你亲自完成 Google 登录（含 2FA/人机验证）后，回到面板点「重新检测登录」。');
+            return okResult({ ok: true, loginStatus: loadSettings(dataDir).loginStatus, pid: info?.pid || null, attached: Boolean(info?.attached), starting: Boolean(info?.backgroundStarting || info?.starting), message: attachMsg });
           } catch (error) {
             return errorResult(error.code || 'OPEN_LOGIN_FAILED', error.message);
           }

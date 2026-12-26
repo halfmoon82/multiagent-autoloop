@@ -50,7 +50,7 @@ function getFreePort() {
 }
 
 export class NotebookBrowserManager {
-  constructor(dataDir, { idleMs = 10 * 60 * 1000, chromePath = null, headlessTasks = true, isBusy = null, extraArgs = [] } = {}) {
+  constructor(dataDir, { idleMs = 10 * 60 * 1000, chromePath = null, headlessTasks = true, isBusy = null, extraArgs = [], attachUrl = null } = {}) {
     this.dataDir = ensurePrivateDir(dataDir);
     this.profileDir = ensurePrivateDir(path.join(dataDir, 'profile'));
     this.portFile = path.join(dataDir, 'browser.port.json');
@@ -59,6 +59,8 @@ export class NotebookBrowserManager {
     this.headlessTasks = headlessTasks !== false;
     this.isBusy = isBusy;
     this.extraArgs = Array.isArray(extraArgs) ? [...extraArgs] : [];
+    // 附着模式：连接本机已运行并已登录的浏览器调试端点，绝不启动、关闭或清理外部浏览器及其 profile。
+    this.attachUrl = attachUrl ? String(attachUrl).replace(/\/+$/, '') : null;
     this.proc = null;
     this.port = null;
     this.visible = false;
@@ -120,7 +122,27 @@ export class NotebookBrowserManager {
     this.spawnLockDir = null;
   }
 
+  async #probeAttachVersion() {
+    try {
+      const res = await fetch(`${this.attachUrl}/json/version`, { signal: AbortSignal.timeout(1500) });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch { return null; }
+  }
+
   async ensureRunning({ visible = false } = {}) {
+    if (this.attachUrl) {
+      const ver = await this.#probeAttachVersion();
+      if (!ver?.webSocketDebuggerUrl) {
+        const err = new Error(`附着的本机浏览器调试端口不可达：${this.attachUrl}。请确认该 Chrome 仍在运行。`);
+        err.code = 'ATTACH_BROWSER_UNAVAILABLE';
+        throw err;
+      }
+      this.port = Number(new URL(ver.webSocketDebuggerUrl || this.attachUrl).port) || Number(new URL(this.attachUrl).port);
+      this.visible = true;
+      this.touchIdle();
+      return { port: this.port, attached: true, reused: true, pid: null };
+    }
     if (this.proc && this.proc.exitCode === null) {
       if (visible && this.visible) { this.touchIdle(); return { port: this.port, pid: this.proc.pid, reused: true }; }
       if (!visible) { this.touchIdle(); return { port: this.port, pid: this.proc.pid, reused: true }; }
@@ -249,6 +271,10 @@ export class NotebookBrowserManager {
   }
 
   async openLoginWindow() {
+    if (this.attachUrl) {
+      // 附着模式下不弹任何新窗口，只确认现成浏览器可达；用户无需重复登录。
+      return this.ensureRunning({ visible: true });
+    }
     this.ensureProfileDir();
     const info = await this.ensureRunning({ visible: true });
     if (info.port) {
@@ -261,6 +287,11 @@ export class NotebookBrowserManager {
   }
 
   async stop() {
+    if (this.attachUrl) {
+      if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
+      this.activeTasks = 0;
+      return;
+    }
     if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
     try { unlinkSync(this.portFile); } catch {}
     const child = this.proc;
@@ -280,6 +311,11 @@ export class NotebookBrowserManager {
 
   // 宿主关闭 stdio 子进程时只给约 500ms 优雅退出窗口，必须同步杀掉自己拉起的 Chrome 主进程再退出。
   killSync() {
+    if (this.attachUrl) {
+      if (this.idleTimer) clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+      return;
+    }
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = null;
     const pids = new Set();
@@ -296,6 +332,11 @@ export class NotebookBrowserManager {
   }
 
   async clearLocalLogin() {
+    if (this.attachUrl) {
+      const err = new Error('当前连接的是本机已运行的现成浏览器，插件不会删除它的浏览器数据或关闭它的进程；如需切换登录账号请在该浏览器自身页面处理。');
+      err.code = 'ATTACH_MODE_CLEAR_FORBIDDEN';
+      throw err;
+    }
     await this.stop();
     // 浏览器主进程退出后其 profile 锁与缓存目录释放；短暂重试避免残留文件竞争。
     for (let i = 0; i < 5; i++) {
