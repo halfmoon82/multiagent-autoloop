@@ -51,7 +51,7 @@ export function createNotebooklmJobDelivery({
   async function isPluginEnabled() {
     if (typeof sessionPlugins?.list !== 'function' || typeof sessionPlugins?.callTool !== 'function') return false;
     try {
-      return (sessionPlugins.list() || []).some(p => p.id === 'notebooklm' && p.enabled);
+      return ((await sessionPlugins.list()) || []).some(p => p.id === 'notebooklm' && p.enabled);
     } catch { return false; }
   }
 

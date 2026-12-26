@@ -7,11 +7,18 @@ export const DEFAULT_BASE_URL = 'https://notebook.google.com';
 
 // Studio 研究报告首版尚未在真实账号跑过生成闭环：未标定前拒绝硬套思维导图锚点，标定后只改这一处常量。
 export const STUDIO_REPORT_ANCHORS = {
-  calibrated: false,
-  confirmButtonTexts: [],
-  runningText: '',
-  completedCardMarkers: [],
-  expandButtonText: '',
+  // 2026-12-26 在真实 Google AI Pro 账号专用测试本上完成 1 次最小样本标定（仅一次生成，非硬猜）。
+  calibrated: true,
+  calibratedAt: '2026-12-26T04:30:00.000Z',
+  dialogTitle: '创建报告',
+  confirmButtonTexts: ['立即生成'],
+  cardSelector: 'artifact-library-item',
+  titleSelector: '.artifact-title',
+  cardReadySubstrings: ['个来源'],
+  openButtonSelector: 'button.artifact-stretched-button',
+  viewerSelector: '.artifact-viewer-container-dialog',
+  viewerBodySelector: 'main.document-stream',
+  viewerCloseSelector: '.artifact-viewer-container-dialog button[aria-label="关闭"]',
 };
 
 export class NotebookPageError extends Error {
@@ -69,7 +76,7 @@ export async function inspectLogin(cdp) {
       hasPassword: pw,
       hasCaptcha: captcha,
       hasNewNotebook: [...document.querySelectorAll('button, [role="button"]')].some(el => visible(el) && (el.innerText || '').includes('新建笔记本')),
-      bodyHead: (document.body?.innerText || '').slice(0, 1200),
+      bodyHead: (document.body?.innerText || '').slice(0, 12000),
     };
   });
 }
@@ -84,13 +91,15 @@ export async function assertLoggedIn(cdp) {
 
 function clickButtonFn({ text, exact = false, exclude = [] }) {
   const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+  const cleanOf = el => { const c = el.cloneNode(true); c.querySelectorAll('mat-icon, .material-icons, svg').forEach(x => x.remove()); return (c.innerText || '').trim().replace(/\s+/g, ' '); };
   const items = [...document.querySelectorAll('button, [role="button"]')].filter(el => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
   const matched = items.filter(el => {
     const t = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ');
+    const clean = cleanOf(el);
     if (!t || exclude.some(x => t.includes(x))) return false;
-    return exact ? t === text : t.includes(text);
+    return exact ? (t === text || clean === text) : (t.includes(text) || clean.includes(text));
   });
-  matched.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);
+  matched.sort((a, b) => cleanOf(a).length - cleanOf(b).length);
   const target = matched[0];
   if (!target) return { clicked: false };
   target.click();
@@ -108,7 +117,10 @@ const hasButtonFn = ({ text, exact }) => {
   return [...document.querySelectorAll('button, [role="button"]')].some(el => {
     if (!visible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
     const t = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ');
-    return exact ? t === text : t.includes(text);
+    const c = el.cloneNode(true);
+    c.querySelectorAll('mat-icon, .material-icons, svg').forEach(x => x.remove());
+    const clean = (c.innerText || '').trim().replace(/\s+/g, ' ');
+    return exact ? (t === text || clean === text) : (t.includes(text) || clean.includes(text));
   });
 };
 
@@ -137,12 +149,15 @@ async function fillSelector(cdp, selectors, value) {
 
 const setTextareaValue = fillSelector;
 
+const sourceCountExpr = `(() => { const s = document.querySelectorAll('.single-source-container'); if (s.length) return s.length; const l = document.querySelectorAll('.source-list-item'); if (l.length) return l.length; return document.querySelectorAll('[data-source-id]').length; })()`;
+
 async function currentSourceCount(cdp) {
   return pageEval(cdp, () => {
-    const items = document.querySelectorAll('.source-list-item');
-    if (items.length) return items.length;
-    const alt = document.querySelectorAll('[data-source-id]');
-    return alt.length;
+    const s = document.querySelectorAll('.single-source-container');
+    if (s.length) return s.length;
+    const l = document.querySelectorAll('.source-list-item');
+    if (l.length) return l.length;
+    return document.querySelectorAll('[data-source-id]').length;
   });
 }
 
@@ -157,11 +172,21 @@ async function waitNotebookUrl(cdp, timeoutMs = 30000, signal) {
 export async function openNotebook(cdp, { notebookUrl = null, title = '', baseUrl = DEFAULT_BASE_URL, signal } = {}) {
   const targetUrl = notebookUrl || `${baseUrl.replace(/\/$/, '')}/`;
   await cdp.navigate(targetUrl);
-  await sleep(900);
-  await assertLoggedIn(cdp);
   if (!notebookUrl) {
-    await clickButton(cdp, '新建笔记本', { label: '新建笔记本' });
+    // 真实 Google 首页 Angular 渲染常需 3–8 秒：轮询等「新建笔记本」可点击，期间检测登录墙。
+    const deadline = Date.now() + 30000;
+    let clicked = false;
+    while (Date.now() < deadline && !clicked) {
+      throwIfAborted(signal);
+      await assertLoggedIn(cdp);
+      clicked = await clickButton(cdp, '新建笔记本', { optional: true }).catch(() => false);
+      if (!clicked) await sleep(700);
+    }
+    if (!clicked) throw new NotebookPageError('BUTTON_NOT_FOUND', '等待 30 秒仍未出现可点击的「新建笔记本」按钮');
     await waitNotebookUrl(cdp, 30000, signal);
+  } else {
+    await poll(cdp, () => Boolean(document.querySelector('input.title-input') || document.querySelector('textarea.query-box-input')), null, { timeoutMs: 30000, intervalMs: 600, signal, label: '已有笔记本页面加载' });
+    await assertLoggedIn(cdp);
   }
   if (title) {
     const renamed = await renameNotebook(cdp, title);
@@ -171,43 +196,123 @@ export async function openNotebook(cdp, { notebookUrl = null, title = '', baseUr
 }
 
 export async function renameNotebook(cdp, title) {
-  const filled = await fillSelector(cdp, ['input.title-input'], title);
-  if (!filled) return false;
-  await pageEval(cdp, () => {
-    const input = document.querySelector('input.title-input');
-    if (input) {
-      input.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
-      input.blur();
-    }
-    return true;
-  });
-  await sleep(800);
-  return Boolean(await pageEval(cdp, expected => {
-    const input = document.querySelector('input.title-input');
-    return Boolean(input && input.value === expected);
-  }, title));
+  // 跳转 /notebook/<uuid> 早于 Angular 标题组件挂载，轮询等 input.title-input 出现。
+  const ready = await poll(cdp, () => {
+    const el = document.querySelector('input.title-input');
+    return Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+  }, null, { timeoutMs: 25000, intervalMs: 500, label: '笔记本标题输入框挂载' }).catch(() => false);
+  if (!ready) return false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const filled = await fillSelector(cdp, ['input.title-input'], title);
+    if (!filled) { await sleep(800); continue; }
+    await pageEval(cdp, () => {
+      const input = document.querySelector('input.title-input');
+      if (input) {
+        input.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+        input.blur();
+      }
+      return true;
+    });
+    await sleep(1500);
+    const ok = await pageEval(cdp, expected => {
+      const input = document.querySelector('input.title-input');
+      return Boolean(input && input.value === expected);
+    }, title);
+    if (ok) return true;
+    await sleep(1000);
+  }
+  return false;
 }
 
+const cleanLabel = el => {
+  const clone = el.cloneNode(true);
+  clone.querySelectorAll('mat-icon, .material-icons, svg').forEach(x => x.remove());
+  return (clone.innerText || '').trim().replace(/\s+/g, ' ');
+};
+
+const scopedSourceButtonFn = ({ text, exact = false }) => {
+  const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+  const labelOf = el => {
+    const clone = el.cloneNode(true);
+    clone.querySelectorAll('mat-icon, .material-icons, svg').forEach(x => x.remove());
+    return (clone.innerText || '').trim().replace(/\s+/g, ' ');
+  };
+  const allBtns = [...document.querySelectorAll('button, [role="button"]')].filter(el => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+  const dialogs = [...document.querySelectorAll('mat-mdc-dialog-container, [role="dialog"]')].filter(el => visible(el) && el.querySelector('textarea, .source-action-button, input[type="file"]'));
+  const dialog = dialogs[dialogs.length - 1] || null;
+  const tiles = allBtns.filter(el => el.classList.contains('source-action-button'));
+  let pool = allBtns;
+  if (text === '插入') pool = dialog ? [...dialog.querySelectorAll('button')] : allBtns;
+  else if (dialog) pool = [...dialog.querySelectorAll('button, [role="button"]')];
+  else if (tiles.length && (text === '网站' || text === '复制的文字')) pool = tiles;
+  const uniq = [...new Set(pool)];
+  const matched = uniq.filter(el => {
+    const clean = labelOf(el);
+    const raw = (el.innerText || '').trim();
+    return exact ? (clean === text || raw === text) : (clean.includes(text) || raw.includes(text));
+  }).sort((a, b) => labelOf(a).length - labelOf(b).length);
+  if (!matched[0]) return { clicked: false };
+  matched[0].click();
+  return { clicked: true };
+};
+
+async function clickSourceButton(cdp, text, { exact = false, optional = false } = {}) {
+  const res = await pageEval(cdp, scopedSourceButtonFn, { text, exact });
+  if (!res?.clicked && !optional) throw new NotebookPageError('BUTTON_NOT_FOUND', `来源面板内找不到按钮「${text}」`);
+  return Boolean(res?.clicked);
+}
+
+const sourceTilesVisibleFn = () => {
+  const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+  return [...document.querySelectorAll('button.source-action-button, button')].some(el => {
+    if (!visible(el)) return false;
+    if (el.classList.contains('source-action-button')) return true;
+    const c = el.cloneNode(true);
+    c.querySelectorAll('mat-icon, .material-icons, svg').forEach(x => x.remove());
+    return (c.innerText || '').trim() === '复制的文字';
+  });
+};
+
 export async function ensureSourcePanel(cdp) {
-  if (await hasButton(cdp, '复制的文字')) return;
-  await clickButton(cdp, '添加来源', { label: '添加来源' });
-  await poll(cdp, hasButtonFn, { text: '复制的文字', exact: false }, { timeoutMs: 10000, intervalMs: 300, label: '来源选项展开' });
+  if (await pageEval(cdp, sourceTilesVisibleFn)) return;
+  const clickedAdd = await pageEval(cdp, () => {
+    const el = document.querySelector('button[aria-label="添加来源"], .add-source-button');
+    if (el && !el.disabled) { el.click(); return true; }
+    return false;
+  });
+  if (!clickedAdd) await clickButton(cdp, '添加来源');
+  await poll(cdp, sourceTilesVisibleFn, null, { timeoutMs: 15000, intervalMs: 400, label: '来源选项展开' });
 }
 
 export async function addSource(cdp, source, { signal, sourceTimeoutMs = 40000 } = {}) {
   throwIfAborted(signal);
   await ensureSourcePanel(cdp);
   const before = await currentSourceCount(cdp);
+  return addSourceInner(cdp, source, { signal, before, sourceTimeoutMs });
+}
+
+async function addSourceInner(cdp, source, { signal, before, sourceTimeoutMs }) {
+  const waitMore = async label => {
+    const deadline = Date.now() + sourceTimeoutMs;
+    while (Date.now() < deadline) {
+      throwIfAborted(signal);
+      if (await currentSourceCount(cdp) > before) return;
+      await sleep(600);
+    }
+    throw new NotebookPageError('PAGE_STEP_TIMEOUT', `${label}：来源列表条数未增加（当前 ${await currentSourceCount(cdp)}，预期 > ${before}）`);
+  };
   if (source.type === 'text') {
-    await clickButton(cdp, '复制的文字');
-    await poll(cdp, sel => Boolean(document.querySelector(sel)), 'textarea[aria-label="粘贴的文字"]', { timeoutMs: 10000, label: '粘贴文字输入框' });
+    await clickSourceButton(cdp, '复制的文字');
+    await poll(cdp, sel => Boolean(document.querySelector(sel)), 'textarea[aria-label="粘贴的文字"]', { timeoutMs: 15000, label: '粘贴文字输入框' });
     await setTextareaValue(cdp, ['textarea[aria-label="粘贴的文字"]'], source.value);
-    await clickButton(cdp, '插入', { exact: true });
+    await clickSourceButton(cdp, '插入', { exact: true });
+    await waitMore('粘贴文字导入');
   } else if (source.type === 'url' || source.type === 'youtube') {
-    await clickButton(cdp, '网站');
-    await poll(cdp, () => Boolean(document.querySelector('textarea[aria-label="输入网址"]')), null, { timeoutMs: 10000, label: '网址输入框' });
+    await clickSourceButton(cdp, '网站');
+    await poll(cdp, () => Boolean(document.querySelector('textarea[aria-label="输入网址"]')), null, { timeoutMs: 15000, label: '网址输入框' });
     await setTextareaValue(cdp, ['textarea[aria-label="输入网址"]'], source.value);
-    await clickButton(cdp, '插入', { exact: true });
+    await clickSourceButton(cdp, '插入', { exact: true });
+    await waitMore('URL 导入');
   } else if (source.type === 'file') {
     let { result } = await cdp.send('DOM.getDocument', { depth: 1 });
     let q = await cdp.send('DOM.querySelector', { nodeId: result.root.nodeId, selector: 'input[type="file"]' });
@@ -220,90 +325,164 @@ export async function addSource(cdp, source, { signal, sourceTimeoutMs = 40000 }
     if (!q.nodeId) throw new NotebookPageError('FILE_INPUT_NOT_FOUND', '未找到文件上传 input[type=file]');
     await cdp.send('DOM.setFileInputFiles', { files: [source.value], nodeId: q.nodeId });
     await sleep(500);
-    await clickButton(cdp, '插入', { exact: true, optional: true });
+    await clickSourceButton(cdp, '插入', { exact: true, optional: true });
+    await waitMore('文件导入');
   } else {
     throw new NotebookPageError('INVALID_SOURCE', `未知来源类型：${source.type}`);
   }
-  await poll(cdp, asyncBefore => document.querySelectorAll('.source-list-item').length > asyncBefore || document.querySelectorAll('[data-source-id]').length > asyncBefore, before, { timeoutMs: sourceTimeoutMs, intervalMs: 600, signal, label: '来源导入' });
   return currentSourceCount(cdp);
 }
 
-async function selectResearchMode(cdp, modeLabel) {
-  // 模式按钮文本含 Fast Research 或 Deep Research（下拉菜单项用 role=menuitem/option 优先区分）。
-  const state = await pageEval(cdp, label => {
-    const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
-    const btns = [...document.querySelectorAll('button, [role="button"]')].filter(el => visible(el));
-    const toggles = btns.filter(el => /Fast Research|Deep Research/.test(el.innerText || ''));
-    if (toggles.some(el => (el.innerText || '').includes(label) && (label === 'Deep Research' || !(el.innerText || '').includes('Deep Research')))) return 'already';
-    const toggle = toggles.find(el => (el.innerText || '').includes('Research'));
-    if (!toggle) return 'missing';
-    toggle.click();
-    return 'opened';
-  }, modeLabel);
-  if (state === 'already') return;
-  if (state === 'missing') throw new NotebookPageError('MODE_SELECTOR_NOT_FOUND', '未找到来源面板的 Research 模式下拉按钮');
-  await sleep(400);
-  const picked = await pageEval(cdp, label => {
-    const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
-    const roles = [...document.querySelectorAll('[role="menuitem"], [role="option"]')].filter(el => visible(el) && (el.innerText || '').includes(label));
-    if (roles.length) { roles[0].click(); return true; }
-    const items = [...document.querySelectorAll('button, [role="button"]')].filter(el => visible(el) && (el.innerText || '').trim().includes(label) && (el.innerText || '').length < 80);
-    if (!items.length) return false;
-    items.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);
-    items[0].click();
+export async function closeSourceDialogIfOpen(cdp) {
+  await pageEval(cdp, () => {
+    const vis = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+    const dlg = [...document.querySelectorAll('mat-mdc-dialog-container, [role="dialog"]')].filter(vis).pop();
+    if (!dlg || !dlg.querySelector('button.source-action-button, .source-action-button')) return false;
+    const closeBtn = [...dlg.querySelectorAll('button')].find(b => (b.getAttribute('aria-label') || '') === '关闭' || (b.innerText || '').includes('close'));
+    if (closeBtn) closeBtn.click(); else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true }));
     return true;
-  }, modeLabel);
-  if (!picked) throw new NotebookPageError('MODE_OPTION_NOT_FOUND', `下拉菜单中未找到「${modeLabel}」`);
-  await sleep(400);
+  });
+  await sleep(600);
 }
+
+export async function closeSourceDialogForResearch(cdp) {
+  await pageEval(cdp, () => {
+    const vis = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+    for (const dlg of [...document.querySelectorAll('mat-mdc-dialog-container, [role="dialog"]')].filter(vis)) {
+      if (dlg.querySelector('.source-action-button') || (dlg.innerText || '').includes('拖放文件即可上传')) {
+        const closeBtn = [...dlg.querySelectorAll('button')].find(b => (b.getAttribute('aria-label') || '') === '关闭' || (b.innerText || '').includes('close'));
+        if (closeBtn) closeBtn.click();
+        else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true }));
+      }
+    }
+    return true;
+  });
+  await sleep(700);
+}
+
+const scopeTextareaSel = 'textarea[aria-label="基于输入的查询发现来源"]';
+
+async function selectResearchModeInPanel(cdp, modeLabel) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const state = await pageEval(cdp, ({ label }) => {
+      const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+      const clean = el => { const c = el.cloneNode(true); c.querySelectorAll('mat-icon, .material-icons, svg').forEach(x => x.remove()); return (c.innerText || '').trim().replace(/\s+/g, ' '); };
+      const scope = document.querySelector('.source-panel') || document;
+      const toggles = [...scope.querySelectorAll('button')].filter(el => visible(el) && el.getAttribute('role') !== 'menuitem' && /^(Fast Research|Deep Research)/.test(clean(el)));
+      if (toggles.some(el => clean(el) === label || clean(el).startsWith(label + ' '))) return 'already';
+      const toggle = toggles.find(el => clean(el).startsWith('Fast Research') || clean(el).startsWith('Deep Research')) || toggles[0];
+      if (!toggle) return 'missing';
+      toggle.click();
+      return 'opened';
+    }, { label: modeLabel });
+    if (state === 'already') return true;
+    if (state === 'missing') throw new NotebookPageError('MODE_SELECTOR_NOT_FOUND', '未找到来源面板的 Research 模式下拉按钮');
+    await sleep(600);
+    const picked = await pageEval(cdp, label => {
+      const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+      const opts = [...document.querySelectorAll('[role="menuitem"], [role="option"], button.mat-mdc-menu-item')].filter(el => visible(el) && (el.innerText || '').includes(label));
+      if (!opts.length) return false;
+      opts[0].click();
+      return true;
+    }, modeLabel);
+    await sleep(800);
+    if (picked) {
+      const nowOk = await pageEval(cdp, label => {
+        const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+        const clean = el => { const c = el.cloneNode(true); c.querySelectorAll('mat-icon, .material-icons, svg').forEach(x => x.remove()); return (c.innerText || '').trim().replace(/\s+/g, ' '); };
+        const scope = document.querySelector('.source-panel') || document;
+        return [...scope.querySelectorAll('button')].some(el => visible(el) && el.getAttribute('role') !== 'menuitem' && clean(el).startsWith(label));
+      }, modeLabel);
+      if (nowOk) return true;
+    }
+  }
+  throw new NotebookPageError('MODE_OPTION_NOT_FOUND', `切换 ${modeLabel} 模式失败`);
+}
+
+const setScopedResearchQuery = (cdp, topic) => pageEval(cdp, ({ sel, value }) => {
+  const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+  const scope = document.querySelector('.source-panel') || document;
+  const list = [...scope.querySelectorAll(sel)].filter(visible);
+  const el = list[0] || document.querySelector(sel);
+  if (!el) return false;
+  el.focus();
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+  if (setter) setter.call(el, value); else el.value = value;
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  return el.value === value;
+}, { sel: scopeTextareaSel, value: topic });
+
+const clickScopedSubmit = cdp => pageEval(cdp, () => {
+  const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+  const scope = document.querySelector('.source-panel') || document;
+  const btns = [...scope.querySelectorAll('button, [role="button"]')].filter(el => visible(el) && !el.disabled && (el.innerText || '').includes('arrow_forward'));
+  if (!btns.length) return false;
+  btns[0].click();
+  return true;
+}, null);
 
 export async function runFastResearch(cdp, topic, { signal, researchTimeoutMs = 90000, sourceTimeoutMs = 40000 } = {}) {
   throwIfAborted(signal);
-  await ensureSourcePanel(cdp);
-  await selectResearchMode(cdp, 'Fast Research');
-  const ok = await setTextareaValue(cdp, ['textarea[aria-label="基于输入的查询发现来源"]'], topic);
+  await closeSourceDialogForResearch(cdp);
+  await selectResearchModeInPanel(cdp, 'Fast Research');
+  const ok = await setScopedResearchQuery(cdp, topic);
   if (!ok) throw new NotebookPageError('RESEARCH_INPUT_MISSING', '未找到「基于输入的查询发现来源」输入框');
   const before = await currentSourceCount(cdp);
-  await clickButton(cdp, 'arrow_forward');
+  if (!(await clickScopedSubmit(cdp))) throw new NotebookPageError('BUTTON_NOT_FOUND', '来源面板内找不到 arrow_forward 提交按钮');
   await poll(cdp, hasButtonFn, { text: '导入', exact: true }, { timeoutMs: researchTimeoutMs, intervalMs: 1000, signal, label: 'Fast Research 搜索结果' });
   await clickButton(cdp, '导入', { exact: true });
-  await poll(cdp, countBefore => document.querySelectorAll('.source-list-item').length > countBefore, before, { timeoutMs: sourceTimeoutMs, intervalMs: 800, signal, label: 'Fast Research 导入来源' });
+  const deadline = Date.now() + sourceTimeoutMs;
+  while (Date.now() < deadline) {
+    throwIfAborted(signal);
+    if (await currentSourceCount(cdp) > before) break;
+    await sleep(800);
+  }
+  if (await currentSourceCount(cdp) <= before) throw new NotebookPageError('PAGE_STEP_TIMEOUT', 'Fast Research 导入后来源列表条数未增加');
   return { imported: true, sourceCount: await currentSourceCount(cdp) };
 }
 
 const extractAnswerFn = () => {
   const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+  const cleanText = el => {
+    if (!el) return '';
+    const c = el.cloneNode(true);
+    c.querySelectorAll('mat-icon, .material-icons, svg, [class*="action-bar"]').forEach(x => x.remove());
+    c.querySelectorAll('button').forEach(b => { if (/保存到笔记|复制摘要/.test(b.innerText || '')) b.remove(); });
+    return (c.innerText || '').trim();
+  };
+  const saveBtns = [...document.querySelectorAll('button')].filter(el => visible(el) && (el.innerText || '').includes('保存到笔记'));
   const bodyText = document.body?.innerText || '';
-  const ready = bodyText.includes('回复已就绪') || [...document.querySelectorAll('button, [role="button"]')].some(el => visible(el) && (el.innerText || '').trim() === '保存到笔记');
+  const ready = bodyText.includes('回复已就绪') || saveBtns.length > 0;
   if (!ready) return null;
+  if (saveBtns.length) {
+    let node = saveBtns[saveBtns.length - 1];
+    for (let i = 0; i < 8 && node; i++) {
+      const t = cleanText(node);
+      if (t.length >= 40 && t.length < 80000) {
+        return { answer: t, citationCount: document.querySelectorAll('button[aria-label*="引用"], [class*="citation"]').length };
+      }
+      node = node.parentElement;
+    }
+  }
   const selectors = ['.to-user-message-inner', '.model-response-text', '[class*="model-response"]', '[class*="answer-content"]', '.message-text-content'];
   const candidates = [];
   for (const sel of selectors) {
     for (const el of document.querySelectorAll(sel)) {
-      if (!visible(el)) continue;
-      const t = (el.innerText || '').trim();
-      if (t.length >= 20 && !t.includes('回复已就绪')) candidates.push({ len: t.length, t, order: candidates.length });
+      if (visible(el)) { const t = cleanText(el); if (t.length >= 40) candidates.push(t); }
     }
   }
-  candidates.sort((a, b) => a.order - b.order);
-  if (candidates.length) return { answer: candidates[candidates.length - 1].t, citationCount: document.querySelectorAll('button[aria-label*="引用"], [class*="citation"]').length };
-  const saveBtns = [...document.querySelectorAll('button, [role="button"]')].filter(el => visible(el) && (el.innerText || '').trim() === '保存到笔记');
-  const last = saveBtns[saveBtns.length - 1];
-  if (!last) return { answer: bodyText.slice(-4000), citationCount: 0 };
-  let node = last;
-  for (let i = 0; i < 5 && node.parentElement; i++) {
-    node = node.parentElement;
-    const t = (node.innerText || '').trim();
-    if (t.length >= 60 && t.length < 50000) return { answer: t.replace(/\n?保存到笔记$/, ''), citationCount: document.querySelectorAll('button[aria-label*="引用"], [class*="citation"]').length };
-  }
-  return { answer: bodyText.slice(-4000), citationCount: 0 };
+  if (candidates.length) return { answer: candidates[candidates.length - 1], citationCount: 0 };
+  return { answer: cleanText(document.body).slice(-4000), citationCount: 0 };
 };
 
 export async function askQuestion(cdp, question, { signal, answerTimeoutMs = 120000 } = {}) {
   throwIfAborted(signal);
   const prev = await pageEval(cdp, extractAnswerFn).catch(() => null);
+  const hasBox = await poll(cdp, () => Boolean(document.querySelector('textarea.query-box-input') || document.querySelector('textarea[aria-label="查询框"]')), null, { timeoutMs: 30000, intervalMs: 500, signal, label: '查询输入框出现' }).catch(() => false);
+  if (!hasBox) throw new NotebookPageError('QUERY_BOX_MISSING', '未找到 Notebook 查询输入框 textarea.query-box-input');
   const filled = await setTextareaValue(cdp, ['textarea.query-box-input', 'textarea[aria-label="查询框"]'], question);
-  if (!filled) throw new NotebookPageError('QUERY_BOX_MISSING', '未找到 Notebook 查询输入框 textarea.query-box-input');
+  if (!filled) throw new NotebookPageError('QUERY_BOX_MISSING', '查询输入框填入失败');
   // 与原生 setter 填值同一路径派发回车 keydown（Angular keydown.enter 监听可直接捕获，且不依赖系统 IME 状态）。
   await pageEval(cdp, () => {
     const el = document.querySelector('textarea.query-box-input') || document.querySelector('textarea[aria-label="查询框"]');
@@ -355,11 +534,11 @@ const extractDeepReportFn = () => {
 
 export async function runDeepResearch(cdp, topic, { signal, deepTimeoutMs = 45 * 60 * 1000, reloadMs = 60_000, pollMs = 15000, progressNote = null } = {}) {
   throwIfAborted(signal);
-  await ensureSourcePanel(cdp);
-  await selectResearchMode(cdp, 'Deep Research');
-  const ok = await setTextareaValue(cdp, ['textarea[aria-label="基于输入的查询发现来源"]'], topic);
+  await closeSourceDialogForResearch(cdp);
+  await selectResearchModeInPanel(cdp, 'Deep Research');
+  const ok = await setScopedResearchQuery(cdp, topic);
   if (!ok) throw new NotebookPageError('RESEARCH_INPUT_MISSING', '未找到 Deep Research 搜索输入框');
-  await clickButton(cdp, 'arrow_forward');
+  if (!(await clickScopedSubmit(cdp))) throw new NotebookPageError('BUTTON_NOT_FOUND', '来源面板内找不到 Deep Research 提交按钮');
   const startedAt = Date.now();
   const deadline = startedAt + deepTimeoutMs;
   let lastReload = Date.now();
@@ -387,9 +566,29 @@ export async function runDeepResearch(cdp, topic, { signal, deepTimeoutMs = 45 *
   throw new NotebookPageError('DEEP_RESEARCH_TIMEOUT', 'Deep Research 等待超过上限，后台任务可能仍在 Notebook 网页中运行，可打开原笔记本查看。');
 }
 
+export async function clickStudioTile(cdp, label) {
+  const viaTile = await pageEval(cdp, tileLabel => {
+    const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+    const clean = el => { const c = el.cloneNode(true); c.querySelectorAll('mat-icon, .material-icons, svg').forEach(x => x.remove()); return (c.innerText || '').trim().replace(/\s+/g, ' '); };
+    const tiles = [...document.querySelectorAll('.create-artifact-button-container')].filter(el => visible(el) && clean(el) === tileLabel);
+    if (!tiles.length) return false;
+    tiles[0].click();
+    return true;
+  }, label);
+  if (!viaTile) await clickButton(cdp, label);
+}
+
 export async function runStudioMindmap(cdp, { signal, mindmapTimeoutMs = 20 * 60 * 1000, pollMs = 15000 } = {}) {
   throwIfAborted(signal);
-  await clickButton(cdp, '思维导图');
+  await clickButton(cdp, '以后再说', { optional: true });
+  const mmDeadline = Date.now() + 25000;
+  let mmReady = false;
+  while (Date.now() < mmDeadline && !mmReady) {
+    throwIfAborted(signal);
+    await clickStudioTile(cdp, '思维导图').then(() => { mmReady = true; }).catch(() => {});
+    if (!mmReady) await sleep(800);
+  }
+  if (!mmReady) throw new NotebookPageError('BUTTON_NOT_FOUND', '找不到 Studio 区「思维导图」按钮');
   await poll(cdp, hasButtonFn, { text: '立即生成', exact: true }, { timeoutMs: 15000, intervalMs: 400, signal, label: '思维导图生成弹层' });
   await clickButton(cdp, '立即生成', { exact: true });
   await clickButton(cdp, '以后再说', { optional: true });
@@ -400,7 +599,7 @@ export async function runStudioMindmap(cdp, { signal, mindmapTimeoutMs = 20 * 60
     const nodes = [...document.querySelectorAll('svg text, [class*="mindmap"] [class*="node"], [class*="mind-map"] text')]
       .map(el => (el.textContent || '').trim()).filter(Boolean);
     const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
-    const candidates = [...document.querySelectorAll('[class*="card"], [class*="studio"] li, [class*="artifact"]')]
+    const candidates = [...document.querySelectorAll('artifact-library-item, [class*="card"], [class*="studio"] li, [class*="artifact"]')]
       .filter(el => visible(el) && (/未读|\d+\s*个来源\s*·/.test(el.innerText || '')) && (el.innerText || '').length < 600)
       .map(el => (el.innerText || '').trim());
     if (!candidates.length && nodes.length < 3) return null;
@@ -413,45 +612,98 @@ export async function runStudioMindmap(cdp, { signal, mindmapTimeoutMs = 20 * 60
   return { summaryText: summary, markdown: `# Studio 思维导图\n\n${summary}\n\n## 导图节点\n\n${card.nodes.map(n => `- ${n}`).join('\n')}`, durationMs: Date.now() - startedAt };
 }
 
-export async function studioReport(cdp, { signal, notebookUrl, baseUrl = DEFAULT_BASE_URL, anchors = STUDIO_REPORT_ANCHORS, reportTimeoutMs = 15 * 60 * 1000 } = {}) {
+export async function openAndExtractStudioReport(cdp, { anchors = STUDIO_REPORT_ANCHORS, targetTitle = '', signal } = {}) {
+  // 已打开查看器时直接读正文；否则按标题或最新卡片点击真实的覆盖按钮打开。
+  const hasBody = await pageEval(cdp, sel => { const el = document.querySelector(sel); return Boolean(el && el.innerText && el.innerText.trim().length > 200); }, anchors.viewerBodySelector).catch(() => false);
+  if (!hasBody) {
+    const clicked = await pageEval(cdp, cfg => {
+      const vis = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+      const cards = [...document.querySelectorAll(cfg.cardSelector)].filter(vis);
+      let card = null;
+      if (cfg.targetTitle) card = cards.find(c => (c.querySelector(cfg.titleSelector)?.textContent || '').trim() === cfg.targetTitle) || null;
+      card = card || cards[0] || null;
+      const btn = card?.querySelector(cfg.openButtonSelector) || card?.querySelector('button');
+      if (!btn) return false;
+      btn.click();
+      return true;
+    }, { ...anchors, targetTitle });
+    if (!clicked) throw new NotebookPageError('REPORT_CARD_OPEN_FAILED', '未找到可点击的 Studio 报告卡片打开按钮');
+  }
+  const body = await poll(cdp, sel => {
+    const vis = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+    const el = document.querySelector(sel);
+    if (!el || !vis(el)) return null;
+    const t = (el.innerText || '').trim();
+    return t.length > 200 ? t : null;
+  }, anchors.viewerBodySelector, { timeoutMs: 30000, intervalMs: 800, signal, label: 'Studio 报告正文视图加载' });
+  // 读完关闭查看器，避免遮挡下一次 Studio 操作
+  await pageEval(cdp, sel => { document.querySelector(sel)?.click(); return true; }, anchors.viewerCloseSelector).catch(() => {});
+  return body;
+}
+
+export async function studioReport(cdp, { signal, notebookUrl, baseUrl = DEFAULT_BASE_URL, anchors = STUDIO_REPORT_ANCHORS, reportTimeoutMs = 15 * 60 * 1000, pollMs = 10000 } = {}) {
   if (!anchors?.calibrated) {
-    throw new PolicyError('STUDIO_REPORT_CALIBRATION_REQUIRED', 'Studio 研究报告尚未完成首次真实页面小样本标定，插件不会盲猜生成按钮或完成标志；标定完成后该能力即可自动执行（也可先用 Fast Research 或思维导图）。');
+    throw new PolicyError('STUDIO_REPORT_CALIBRATION_REQUIRED', 'Studio 研究报告尚未完成首次真实页面小样本标定，不会盲猜生成按钮或完成标志。');
   }
   throwIfAborted(signal);
-  // 标记运行前已存在的弹层，避免读取报告正文时误抓页面上残留的旧对话/旧报告弹窗。
+  await clickButton(cdp, '以后再说', { optional: true });
   await pageEval(cdp, () => {
-    for (const el of document.querySelectorAll('[role="dialog"]')) el.setAttribute('data-nb-prior-dialog', '1');
+    for (const el of document.querySelectorAll('mat-mdc-dialog-container, [role="dialog"]')) el.setAttribute('data-nb-prior-dialog', '1');
     return true;
   });
-  await clickButton(cdp, '报告');
-  await sleep(800);
-  const confirmClicked = await pageEval(cdp, texts => {
+  const readCards = () => cdp.evaluate(`(() => {
+    const vis = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+    return [...document.querySelectorAll(${JSON.stringify(anchors.cardSelector)})].filter(vis).map(el => ({
+      title: (el.querySelector(${JSON.stringify(anchors.titleSelector)})?.textContent || '').trim(),
+      text: (el.innerText || '').trim(),
+    }));
+  })()`);
+  const beforeCards = await readCards().catch(() => []);
+  const beforeTitles = beforeCards.map(c => c.title).filter(Boolean);
+  const beforeCount = beforeCards.length;
+
+  const entryDeadline = Date.now() + 25000;
+  let entryOk = false;
+  while (Date.now() < entryDeadline && !entryOk) {
+    throwIfAborted(signal);
+    await clickStudioTile(cdp, '报告').then(() => { entryOk = true; }).catch(() => {});
+    if (!entryOk) await sleep(800);
+  }
+  if (!entryOk) throw new NotebookPageError('BUTTON_NOT_FOUND', '找不到 Studio 区「报告」入口');
+  await sleep(1000);
+  const confirmClicked = await pageEval(cdp, cfg => {
     const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
-    for (const text of texts) {
-      const btn = [...document.querySelectorAll('button, [role="button"]')].find(el => visible(el) && !el.disabled && (el.innerText || '').trim() === text);
+    const clean = el => { const c = el.cloneNode(true); c.querySelectorAll('mat-icon, .material-icons, svg').forEach(x => x.remove()); return (c.innerText || '').trim().replace(/\s+/g, ' '); };
+    const allDlgs = [...document.querySelectorAll('mat-mdc-dialog-container, [role="dialog"]')].filter(visible);
+    const titled = cfg.dialogTitle ? allDlgs.filter(d => (d.innerText || '').includes(cfg.dialogTitle)) : allDlgs;
+    const matchingDlgs = titled.filter(d => cfg.confirmButtonTexts.some(text => (d.innerText || '').includes(text)));
+    const scopeBtns = matchingDlgs.length ? matchingDlgs.flatMap(d => [...d.querySelectorAll('button, [role="button"]')]) : [...document.querySelectorAll('button, [role="button"]')];
+    for (const text of cfg.confirmButtonTexts) {
+      const btn = scopeBtns.filter(b => visible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true').find(b => clean(b) === text || (b.innerText || '').trim() === text);
       if (btn) { btn.click(); return text; }
     }
     return null;
-  }, anchors.confirmButtonTexts);
+  }, { confirmButtonTexts: anchors.confirmButtonTexts, dialogTitle: anchors.dialogTitle || '' });
   if (!confirmClicked) throw new NotebookPageError('REPORT_CONFIRM_MISSING', '未找到标定过的 Studio 报告生成确认按钮');
   await clickButton(cdp, '以后再说', { optional: true });
+
   const startedAt = Date.now();
-  const result = await poll(cdp, cfg => {
-    const bodyText = document.body?.innerText || '';
-    if (cfg.runningText && bodyText.includes(cfg.runningText)) return null;
-    if (!cfg.completedCardMarkers.every(marker => bodyText.includes(marker))) return null;
-    return true;
-  }, { runningText: anchors.runningText, completedCardMarkers: anchors.completedCardMarkers }, { timeoutMs: reportTimeoutMs, intervalMs: 15000, signal, label: 'Studio 研究报告完成卡片' });
-  void result;
-  if (anchors.expandButtonText) await clickButton(cdp, anchors.expandButtonText, { optional: true });
-  await sleep(1000);
-  const report = await pageEval(cdp, () => {
-    const nodes = [...document.querySelectorAll('[class*="report-content"], [role="dialog"]')].filter(el => !el.hasAttribute('data-nb-prior-dialog'));
-    const items = nodes.map(el => ({ t: (el.innerText || '').trim(), priority: (el.className || '').toString().includes('report-content') ? 0 : 1 }))
-      .filter(x => x.t.length > 200).sort((a, b) => (a.priority - b.priority) || (b.t.length - a.t.length));
-    return items[0]?.t || '';
-  });
-  if (!report) throw new NotebookPageError('REPORT_TEXT_MISSING', '已检测到报告完成标志，但未能读取报告正文');
+  const readySubstrings = anchors.cardReadySubstrings || [];
+  const deadline = startedAt + reportTimeoutMs;
+  let targetTitle = '';
+  while (Date.now() < deadline) {
+    throwIfAborted(signal);
+    await assertLoggedIn(cdp);
+    const cards = await readCards().catch(() => []);
+    // 优先新标题卡片，其次卡片总数增加时库顶第一张（Notebook Studio 新产物置顶）
+    const freshByTitle = cards.find(c => c.title && !beforeTitles.includes(c.title) && readySubstrings.every(m => c.text.includes(m)));
+    const grownFirst = !freshByTitle && cards.length > beforeCount && cards[0] && readySubstrings.every(m => cards[0].text.includes(m)) ? cards[0] : null;
+    const hit = freshByTitle || grownFirst;
+    if (hit) { targetTitle = hit.title; break; }
+    await sleep(pollMs);
+  }
+  if (!targetTitle) throw new NotebookPageError('PAGE_STEP_TIMEOUT', `Studio 研究报告等待超过上限（${Math.round(reportTimeoutMs / 1000)} 秒），可稍后打开原笔记本查看。`);
+  const report = await openAndExtractStudioReport(cdp, { anchors, targetTitle, signal });
   return { summaryText: makeSummary(report), markdown: report, notebookUrl, durationMs: Date.now() - startedAt, baseUrl };
 }
 

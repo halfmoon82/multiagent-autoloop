@@ -120,7 +120,10 @@ test('attach mode: reuses existing debug endpoint, never pops login tab, kills n
   await new Promise(r => srv.listen(0, '127.0.0.1', r));
   t.after(() => new Promise(r => srv.close(r)));
 
-  const manager = new NotebookBrowserManager(dir, { attachUrl: `http://127.0.0.1:${srv.address().port}` });
+  const prevEnv = process.env.NOTEBOOKLM_ATTACH_URL;
+  process.env.NOTEBOOKLM_ATTACH_URL = `http://127.0.0.1:${srv.address().port}`;
+  t.after(() => { if (prevEnv === undefined) delete process.env.NOTEBOOKLM_ATTACH_URL; else process.env.NOTEBOOKLM_ATTACH_URL = prevEnv; });
+  const manager = new NotebookBrowserManager(dir);
   const loginInfo = await manager.openLoginWindow();
   assert.equal(loginInfo.attached, true);
   assert.deepEqual(httpHits, ['GET /json/version'], 'must not open new tabs or /json/new endpoints');
@@ -160,8 +163,8 @@ test('service: all model tools reject before consent, ack required, switch inter
   assert.equal(blockedDeep.structuredContent.errorCode, 'CAPABILITY_DISABLED');
   const okMindmap = await svc.callTool('notebooklm_studio_artifact', { kind: 'studioMindmap', notebookUrl: 'https://notebook.google.com/notebook/abc123', originSessionId: 'sess-A' });
   assert.equal(okMindmap.isError, undefined, JSON.stringify(okMindmap.structuredContent));
-  const calReport = await svc.callTool('notebooklm_studio_artifact', { kind: 'studioReport', notebookUrl: 'https://notebook.google.com/notebook/abc123', originSessionId: 'sess-A' });
-  assert.equal(calReport.structuredContent.errorCode, 'STUDIO_REPORT_CALIBRATION_REQUIRED');
+  const okReport = await svc.callTool('notebooklm_studio_artifact', { kind: 'studioReport', notebookUrl: 'https://notebook.google.com/notebook/abc123', originSessionId: 'sess-A' });
+  assert.equal(okReport.structuredContent.ok, true, JSON.stringify(okReport.structuredContent));
   await svc.callTool('notebooklm_set_capability', { capability: 'studioReport', enabled: false });
   const offReport = await svc.callTool('notebooklm_studio_artifact', { kind: 'studioReport', notebookUrl: 'https://notebook.google.com/notebook/abc123', originSessionId: 'sess-A' });
   assert.equal(offReport.structuredContent.errorCode, 'CAPABILITY_DISABLED');

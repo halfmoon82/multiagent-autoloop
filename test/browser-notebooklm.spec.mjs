@@ -18,6 +18,7 @@ import {
   runFastResearch,
   runStudioMindmap,
   studioReport,
+  STUDIO_REPORT_ANCHORS,
 } from '../src/plugins/notebooklm/notebook-page.mjs';
 import { JobStore } from '../src/plugins/notebooklm/jobs.mjs';
 import { loadSettings, saveSettings } from '../src/plugins/notebooklm/policy.mjs';
@@ -120,19 +121,26 @@ function mockNotebookHtml() {
       };
     };
     $('#studio-report').onclick = () => {
-      const cfg = document.createElement('div'); cfg.id = 'report-config';
-      cfg.innerHTML = '<button id="report-start">开始生成研究报告</button>';
+      const cfg = document.createElement('div'); cfg.id = 'report-config'; cfg.setAttribute('role', 'dialog');
+      cfg.innerHTML = '<h4>创建报告</h4><button id="report-start">立即生成</button>';
       $('#studio-area').append(cfg);
       $('#report-start').onclick = () => {
         window.__reportConfirmClicked = true;
         cfg.remove();
-        const st = document.createElement('div'); st.id = 'report-progress'; st.textContent = '正在整理报告章节'; $('#studio-area').append(st);
+        const st = document.createElement('div'); st.id = 'report-progress'; st.textContent = '正在生成报告章节'; $('#studio-area').append(st);
         setTimeout(() => {
           st.remove();
-          const done = document.createElement('div'); done.textContent = 'Notebook 研究报告已生成';
-          const body = document.createElement('div'); body.className = 'report-content';
-          body.textContent = '完整结构化研究报告\\n' + ('第一节 核心发现与引用来源 [1]\\n'.repeat(30));
-          $('#studio-area').append(done, body);
+          const item = document.createElement('artifact-library-item'); item.className = 'has-unseen-dot';
+          item.innerHTML = '<button class="artifact-stretched-button" type="button"></button><span class="artifact-title">移动端合成测试报告</span><span>互动式学习概览 · 2 个来源 · 1 分钟前</span>';
+          item.querySelector('button.artifact-stretched-button').onclick = () => {
+            item.classList.remove('has-unseen-dot');
+            const box = document.createElement('div'); box.className = 'artifact-viewer-container-dialog'; box.setAttribute('role', 'dialog');
+            const close = document.createElement('button'); close.setAttribute('aria-label', '关闭'); close.textContent = 'close'; close.onclick = () => box.remove();
+            const body = document.createElement('main'); body.className = 'document-stream';
+            body.textContent = '导言：移动端合成测试报告正文\\n' + ('第一节 核心发现与引用来源 [1]\\n'.repeat(30));
+            box.append(close, body); document.body.append(box);
+          };
+          $('#studio-area').prepend(item);
         }, 600);
       };
     };
@@ -208,19 +216,9 @@ async function runCdpPart() {
 
       console.log('[cdp] studio report');
       // Studio 研究报告：未标定拒绝盲猜；注入标定配置后可走独立确认按钮与完成标志
-      await assert.rejects(studioReport(cdp, { notebookUrl: opened.notebookUrl, baseUrl }), e => e.code === 'STUDIO_REPORT_CALIBRATION_REQUIRED');
+      await assert.rejects(studioReport(cdp, { notebookUrl: opened.notebookUrl, baseUrl, anchors: { ...STUDIO_REPORT_ANCHORS, calibrated: false } }), e => e.code === 'STUDIO_REPORT_CALIBRATION_REQUIRED');
       assert.equal(await cdp.evaluate('window.__reportConfirmClicked'), false, 'uncalibrated report must not guess confirm'); // atomic-ok: 自研 CDP 客户端 Runtime.evaluate，非 Playwright Locator
-      const rep = await studioReport(cdp, {
-        notebookUrl: opened.notebookUrl,
-        baseUrl,
-        anchors: {
-          calibrated: true,
-          confirmButtonTexts: ['开始生成研究报告'],
-          runningText: '正在整理报告章节',
-          completedCardMarkers: ['Notebook 研究报告已生成'],
-          expandButtonText: '',
-        },
-      });
+      const rep = await studioReport(cdp, { notebookUrl: opened.notebookUrl, baseUrl, pollMs: 200 });
       assert.ok(rep.markdown.includes('核心发现与引用来源'));
 
       // 通过 createPageJobRunner 跑完整 sourceQa 任务（持久 profile 下复用浏览器实例）
