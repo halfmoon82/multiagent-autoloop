@@ -11,7 +11,8 @@ export const HUB_READ_TOOLS = ['list_rules', 'list_runs', 'list_cards', 'read_co
 export const HUB_WRITE_TOOLS = ['resume_rule', 'pause_rule', 'run_rule'];
 
 // 普通会话允许直推的分支前缀；其余（main/master/release/裸 HEAD/tag 等）一律拒绝。
-const FEATURE_BRANCH = /^(feat|fix|hotfix|chore|docs|refactor|test|perf|ci|build)\/[A-Za-z0-9._/-]+$/;
+// rework/ 是 PR 返工分支命名（2026-12-26 补：返工 worker 被要求 push 原分支，此前漏在预授权外）。
+const FEATURE_BRANCH = /^(feat|fix|hotfix|chore|docs|refactor|test|perf|ci|build|rework)\/[A-Za-z0-9._/-]+$/;
 const WRAPPERS = new Set(['env', 'sudo', 'command', 'time', 'nohup', 'exec', 'nice', 'builtin', 'xargs']);
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
 const GIT_GLOBAL_WITH_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--super-prefix']);
@@ -332,7 +333,7 @@ function analyzePush(args) {
     if (dst.includes('..') || !FEATURE_BRANCH.test(dst)) offLimits.push({ dst, src });
   }
   if (!offLimits.length) return permit('feature 分支推送');
-  const verdict = ask(`直推 ${offLimits[0].dst} 不在预授权范围（预授权只含 feat|fix|hotfix|chore|docs|refactor|test|perf|ci|build/<topic> 分支），需要主人确认`);
+  const verdict = ask(`直推 ${offLimits[0].dst} 不在预授权范围（预授权只含 feat|fix|hotfix|chore|docs|refactor|test|perf|ci|build|rework/<topic> 分支），需要主人确认`);
   // 直推目标全部是 main/master 时带 pushTargets 标记：调度会话据此做「文档级小修」git 核验
   // （protected-push.mjs），证据齐全即按 §10 落盘口径预授权，不再每次惊动主人。
   // 两个收紧（2026-11-30 独立审阅 P1/P2）：

@@ -25,6 +25,22 @@ test('feature 分支推送带重定向不再误判为直推（2>&1 / 2>file / >f
   }
 });
 
+test('rework 分支推送放行（PR 返工 worker 推送原分支，2026-12-26 补白名单）', () => {
+  for (const command of [
+    'git push origin rework/ir-my434bpj-model-consent-ui',
+    'git push origin rework/ir-my434bpj-sport-ingest-dedupe',
+    'cd /ws && git push origin rework/dag-mxof6pb3-cleanup 2>&1 | tail -2',
+  ]) {
+    const result = analyzeCommand(command);
+    assert.equal(result.allow, true, `${command} 应放行：${result.reason}`);
+    assert.equal(result.ask, undefined, command);
+  }
+  // 其他未授权分支仍出决策卡
+  for (const command of ['git push origin release/v1.0', 'git push origin random/x', 'git push origin rework']) {
+    assert.equal(analyzeCommand(command).ask, true, command);
+  }
+});
+
 test('重定向不影响既有裁定：强推仍拒绝、直推 main 仍需主人确认、引号内容原样保留', () => {
   assert.equal(analyzeCommand('git push -f origin fix/x 2>&1').allow, false);
   assert.equal(analyzeCommand('git push -f origin fix/x 2>&1').ask, undefined);
