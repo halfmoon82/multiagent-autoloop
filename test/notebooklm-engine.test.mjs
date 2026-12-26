@@ -159,8 +159,8 @@ test('service: all model tools reject before consent, ack required, switch inter
   assert.equal(blockedDeep.structuredContent.errorCode, 'CAPABILITY_DISABLED');
   const okMindmap = await svc.callTool('notebooklm_studio_artifact', { kind: 'studioMindmap', notebookUrl: 'https://notebook.google.com/notebook/abc123', originSessionId: 'sess-A' });
   assert.equal(okMindmap.isError, undefined, JSON.stringify(okMindmap.structuredContent));
-  const calReport = await svc.callTool('notebooklm_studio_artifact', { kind: 'studioReport', notebookUrl: 'https://notebook.google.com/notebook/abc123', originSessionId: 'sess-A' });
-  assert.equal(calReport.structuredContent.errorCode, 'STUDIO_REPORT_CALIBRATION_REQUIRED');
+  const okReport = await svc.callTool('notebooklm_studio_artifact', { kind: 'studioReport', notebookUrl: 'https://notebook.google.com/notebook/abc123', originSessionId: 'sess-A' });
+  assert.equal(okReport.structuredContent.ok, true, JSON.stringify(okReport.structuredContent));
   await svc.callTool('notebooklm_set_capability', { capability: 'studioReport', enabled: false });
   const offReport = await svc.callTool('notebooklm_studio_artifact', { kind: 'studioReport', notebookUrl: 'https://notebook.google.com/notebook/abc123', originSessionId: 'sess-A' });
   assert.equal(offReport.structuredContent.errorCode, 'CAPABILITY_DISABLED');

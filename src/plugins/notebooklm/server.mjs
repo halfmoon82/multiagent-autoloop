@@ -240,13 +240,18 @@ export function createNotebooklmService({
   const defaultCheckLogin = async () => {
     const page = await browser.openPage(`${baseUrl.replace(/\/$/, '')}/`, { background: true });
     try {
-      await new Promise(r => setTimeout(r, 700));
-      const state = await inspectLogin(page.cdp);
-      if (state.onAccountsHost || state.hasPassword || state.hasCaptcha) {
+      let state = null;
+      const deadline = Date.now() + 1800;
+      while (Date.now() < deadline) {
+        state = await inspectLogin(page.cdp);
+        if (state.onAccountsHost || state.hasPassword || state.hasCaptcha || state.hasNewNotebook) break;
+        await new Promise(r => setTimeout(r, 250));
+      }
+      if (state && (state.onAccountsHost || state.hasPassword || state.hasCaptcha)) {
         return { loginStatus: 'login_required', pro: false, message: '未登录或登录已过期，请点「打开本机登录窗口」亲自登录。' };
       }
-      if (state.hasNewNotebook) {
-        return { loginStatus: 'ok', pro: /\bPro\b/.test(state.bodyHead || ''), message: '已连接本机 Google 账号。' };
+      if (state?.hasNewNotebook) {
+        return { loginStatus: 'ok', pro: /\bPro\b/i.test(state.bodyHead || ''), message: '已连接本机 Google 账号。' };
       }
       return { loginStatus: 'unknown', pro: false, message: '页面已打开但暂未确认账号头像，请稍后再点「重新检测登录」。' };
     } finally {
