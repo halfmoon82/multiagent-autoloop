@@ -277,8 +277,14 @@ button.danger-text{color:var(--red)}
     return parts.join('\n').slice(0, 3900);
   }
 
+  const expandedJobIds = new Set();
+  let lastJobsSignature = '';
+
   function renderJobs(jobs) {
     const box = $('jobs-box');
+    const signature = JSON.stringify(jobs || []);
+    if (signature === lastJobsSignature && box.childElementCount > 0) return;
+    lastJobsSignature = signature;
     box.replaceChildren();
     if (!jobs || !jobs.length) {
       const empty = document.createElement('div');
@@ -341,7 +347,8 @@ button.danger-text{color:var(--red)}
       detailBtn.dataset.action = 'view-detail';
       const detail = document.createElement('div');
       detail.className = 'detail';
-      detail.style.display = 'none';
+      const expanded = expandedJobIds.has(String(job.id));
+      detail.style.display = expanded ? 'block' : 'none';
       detail.textContent = [
         job.summaryText || '',
         job.errorMessage ? `说明：${job.errorMessage}` : '',
@@ -349,7 +356,10 @@ button.danger-text{color:var(--red)}
         job.reportPath ? `本地完整报告：${job.reportPath}` : '',
       ].filter(Boolean).join('\n\n') || '暂无更多详情';
       detailBtn.addEventListener('click', () => {
-        detail.style.display = detail.style.display === 'none' ? 'block' : 'none';
+        const nextOpen = detail.style.display === 'none';
+        detail.style.display = nextOpen ? 'block' : 'none';
+        if (nextOpen) expandedJobIds.add(String(job.id));
+        else expandedJobIds.delete(String(job.id));
       });
       actions.append(fillBtn, detailBtn);
       card.append(actions, detail);

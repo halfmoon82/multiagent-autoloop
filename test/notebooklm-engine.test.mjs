@@ -3,6 +3,7 @@ import { realpathSync, chmodSync, existsSync, ftruncateSync, mkdirSync, openSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import {
   CAPABILITIES,
@@ -379,4 +380,118 @@ test('MCP RPC: handshake, tools visibility, resource read and bound text payload
   assert.equal(read.result.contents[0].mimeType, 'text/html;profile=mcp-app');
   assert.ok(read.result.contents[0].text.includes('填入当前会话输入框'));
   assert.ok(Buffer.byteLength(read.result.contents[0].text) < 100 * 1024);
+});
+
+
+function alive(pid) {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+function spawnFakeChrome(profileDir, t) {
+  const child = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => process.exit(0)); setInterval(() => {}, 1000);', `--user-data-dir=${profileDir}`], { stdio: 'ignore' });
+  t.after(() => { try { if (child.exitCode === null) child.kill('SIGKILL'); } catch {} });
+  return new Promise(resolve => child.once('spawn', () => resolve(child)));
+}
+
+test('browser ownership: non-owner killSync/stop never kill shared Chrome or delete port file; clearLocalLogin closes it first', async t => {
+  const dir = tempDir(t);
+  const profileDir = path.join(dir, 'profile');
+  mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  writeFileSync(path.join(profileDir, 'Cookies'), 'session-cookie-bytes');
+  const portFile = path.join(dir, 'browser.port.json');
+
+  const chrome = await spawnFakeChrome(profileDir, t);
+  let chromeExitInfo = null;
+  chrome.on('exit', (code, sig) => { chromeExitInfo = { code, sig }; });
+  writeFileSync(portFile, JSON.stringify({ port: 45678, pid: chrome.pid, visible: false }), { mode: 0o600 });
+
+  // 会话 B / 常驻面板进程：本进程未拉起 Chrome（this.proc === null），只是复用了端口。
+  const nonOwner = new NotebookBrowserManager(dir, { attachUrl: null });
+  nonOwner.port = 45678;
+  await nonOwner.stop();
+  assert.equal(alive(chrome.pid), true, 'non-owner stop must not kill shared Chrome');
+  assert.equal(existsSync(portFile), true, 'non-owner stop must not unlink shared port file');
+  nonOwner.killSync();
+  assert.equal(alive(chrome.pid), true, 'non-owner killSync must not kill other session Chrome');
+  assert.equal(existsSync(portFile), true, 'non-owner killSync must not unlink shared port file');
+
+  // 本进程持有自己 Chrome 时，killSync 只杀自己的子进程，绝不动 portFile 里别人 Chrome 的记录。
+  const otherOwnerPid = chrome.pid;
+  const ownChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);', `--user-data-dir=${profileDir}`], { stdio: 'ignore' });
+  t.after(() => { try { if (ownChild.exitCode === null) ownChild.kill('SIGKILL'); } catch {} });
+  await new Promise(r => ownChild.once('spawn', r));
+  nonOwner.proc = ownChild;
+  nonOwner.killSync();
+  if (ownChild.exitCode === null && ownChild.signalCode === null) await new Promise(r => { const t = setTimeout(r, 2000); ownChild.once('exit', () => { clearTimeout(t); r(); }); });
+  assert.equal(alive(otherOwnerPid), true, JSON.stringify({ otherOwnerPid, ownChildPid: ownChild.pid, chromeExitInfo, chromeExitCode: chrome.exitCode, chromeSig: chrome.signalCode }));
+  assert.equal(existsSync(portFile), true, 'port file owned by another pid is preserved');
+
+  // 显式确认清除本机登录：即便 Chrome 属于其他进程，也要先关掉它、确认退出后再删 profile。
+  const closer = new NotebookBrowserManager(dir, {
+    attachUrl: null,
+    closeExternalBrowser: async saved => {
+      assert.equal(saved.pid, chrome.pid);
+      try { process.kill(saved.pid, 'SIGTERM'); } catch {}
+    },
+  });
+  assert.equal(await closer.clearLocalLogin(), true);
+  await new Promise(r => chrome.exitCode !== null || chrome.signalCode !== null ? r() : chrome.once('exit', r));
+  assert.equal(alive(chrome.pid), false, 'clearLocalLogin must ensure external Chrome process exited');
+  assert.equal(existsSync(path.join(profileDir, 'Cookies')), false, 'login Cookie file must be wiped after exit');
+  assert.equal(existsSync(portFile), false, 'cleared Chrome port file removed');
+});
+
+test('jobs interrupted recovery: resident panel/status calls converge dead running jobs and release queue quota', async t => {
+  const dir = tempDir(t);
+  const seed = new JobStore(dir, { maxQueue: 20 });
+  const first = seed.enqueue({ capability: 'deepResearch', originSessionId: 'sess-a', title: '长任务1', params: { topic: 'a' } });
+  seed.update(first.jobId, { status: 'running', ownerPid: 99999991, startedAt: new Date().toISOString() });
+
+  const svc = createNotebooklmService({ dataDir: dir, maxQueue: 1, browserManager: fakeBrowser(), runner: async () => ({ summaryText: 'unexpected' }) });
+  t.after(() => svc.dispose());
+  assert.equal(svc.store.get(first.jobId).status, 'failed');
+
+  // 服务启动后再有子进程死掉：maxQueue=1 满配额下 enqueue 必须先收敛死任务，不应误报 QUEUE_FULL。
+  const stuck = svc.store.enqueue({ capability: 'deepResearch', originSessionId: 'sess-a', title: '长任务2', params: { topic: 'b' } });
+  svc.store.update(stuck.jobId, { status: 'running', ownerPid: 99999992, startedAt: new Date().toISOString() });
+  const third = svc.store.enqueue({ capability: 'fastResearch', originSessionId: 'sess-a', title: '新任务', params: { topic: 'c' } });
+  assert.ok(third.jobId);
+  assert.equal(svc.store.get(stuck.jobId).status, 'failed');
+
+  // 再写入一个死 running（直接底层写入模拟启动后崩溃），由 panel_state / job_status 收敛。
+  const deadStore = new JobStore(dir);
+  const deadAgain = deadStore.enqueue({ capability: 'deepResearch', originSessionId: 'sess-a', title: '长任务3', params: { topic: 'd' } });
+  deadStore.update(deadAgain.jobId, { status: 'running', ownerPid: 99999993, startedAt: new Date().toISOString() });
+  const panel = await svc.callTool('notebooklm_panel_state', {});
+  assert.equal(panel.structuredContent.queueStats.running, 0);
+  const panelStatuses = Object.fromEntries(panel.structuredContent.jobs.map(j => [j.jobId, j.status]));
+  assert.equal(panelStatuses[deadAgain.jobId], 'failed');
+  const st = await svc.callTool('notebooklm_job_status', { jobId: deadAgain.jobId });
+  assert.equal(st.structuredContent.errorCode, 'INTERRUPTED_BY_RESTART');
+});
+
+test('worker stopSync: synchronous shutdown converges current running job before process.exit', async t => {
+  const dir = tempDir(t);
+  const settings = loadSettings(dir);
+  settings.consentGiven = true;
+  saveSettings(dir, settings);
+  const svc = createNotebooklmService({
+    dataDir: dir,
+    browserManager: fakeBrowser(),
+    pageTimeouts: { workerPollMs: 50 },
+    runner: async (_job, { signal }) => new Promise(resolve => {
+      signal.addEventListener('abort', () => resolve({ summaryText: 'late aborted result' }), { once: true });
+    }),
+  });
+  t.after(() => svc.dispose());
+  const job = svc.store.enqueue({ capability: 'deepResearch', originSessionId: 'sess-a', title: '深研', params: { topic: 't' } });
+  svc.worker.wake();
+  await waitFor(() => svc.worker.currentJobId === job.jobId, { label: 'job claimed running' });
+  svc.worker.stopSync();
+  const rec = svc.store.get(job.jobId);
+  assert.equal(rec.status, 'failed');
+  assert.equal(rec.errorCode, 'INTERRUPTED_BY_RESTART');
+  svc.worker.currentAbort?.abort();
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(svc.store.get(job.jobId).status, 'failed', 'late runner resolution must not overwrite interruption status');
 });

@@ -193,7 +193,7 @@ export function createNotebooklmService({
   let worker = null;
   const browser = browserManager || new NotebookBrowserManager(dataDir, {
     headlessTasks: process.env.NOTEBOOKLM_HEADFUL !== '1',
-    isBusy: () => Boolean(worker?.running) || store.queueStats().queued > 0 || store.queueStats().running > 0,
+    isBusy: () => { store.recoverInterrupted(); return Boolean(worker?.running) || store.queueStats().queued > 0 || store.queueStats().running > 0; },
   });
   const pageRunner = runner || createPageJobRunner(browser, { baseUrl, timeouts: pageTimeouts });
 
@@ -259,6 +259,7 @@ export function createNotebooklmService({
     try {
       switch (name) {
         case 'notebooklm_panel_state': {
+          store.recoverInterrupted();
           const s = loadSettings(dataDir);
           const qs = store.queueStats();
           return okResult({
@@ -398,6 +399,7 @@ export function createNotebooklmService({
           return okResult(data);
         }
         case 'notebooklm_job_status': {
+          store.recoverInterrupted();
           const job = store.get(String(args.jobId || ''));
           if (!job) return errorResult('JOB_NOT_FOUND', '未找到该任务编号。');
           return okResult({ ok: true, ...toJobStatus(job) });
@@ -415,6 +417,7 @@ export function createNotebooklmService({
           const jobs = store.claimDeliverables({ limit }).map(j => ({
             jobId: j.jobId,
             deliveryClaimId: j.deliveryClaimId,
+            deliveryAttempts: Number(j.deliveryAttempts || 0),
             originSessionId: j.originSessionId,
             title: j.title,
             kind: j.kind,
@@ -494,7 +497,7 @@ export async function runStdioServer({ env = process.env } = {}) {
   const shutdown = code => {
     if (shuttingDown) return;
     shuttingDown = true;
-    try { service.worker.stop(); } catch {}
+    try { service.worker.stopSync(); } catch {}
     try { service.browser.killSync(); } catch {}
     process.exit(code);
   };

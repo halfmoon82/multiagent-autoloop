@@ -90,6 +90,7 @@ export class JobStore {
   }
 
   queueStats() {
+    this.recoverInterrupted();
     const all = this.list({ limit: null });
     const stats = { queued: 0, running: 0, waitingLogin: 0, total: all.length };
     for (const job of all) {
@@ -101,6 +102,7 @@ export class JobStore {
   }
 
   enqueue({ capability, originSessionId, title, params = {} }) {
+    this.recoverInterrupted();
     if (!CAPABILITIES.includes(capability)) throw new PolicyError('INVALID_CAPABILITY', '未知的研究能力。');
     const origin = String(originSessionId || '').trim();
     if (!origin || origin.length > 200) throw new PolicyError('ORIGIN_SESSION_REQUIRED', '缺少发起会话 originSessionId，无法保证结果只回传到原会话。');
@@ -165,7 +167,7 @@ export class JobStore {
     const all = this.list({ limit: null });
     let recovered = 0;
     for (const job of all) {
-      if (job.status === 'running' && !isPidAlive(job.ownerPid)) {
+      if (job.status === 'running' && Number.isInteger(job.ownerPid) && job.ownerPid > 0 && !isPidAlive(job.ownerPid)) {
         this.update(job.jobId, {
           status: 'failed',
           errorCode: 'INTERRUPTED_BY_RESTART',
@@ -265,6 +267,7 @@ export class JobWorker {
     this.retryTimer = null;
     this.stopping = false;
     this.currentAbort = null;
+    this.currentJobId = null;
     this.lockDir = path.join(store.dataDir, '.job-worker.lock');
   }
 
@@ -296,6 +299,28 @@ export class JobWorker {
     this.currentAbort?.abort();
     this.#releaseLock();
     try { await this.currentPromise; } catch { /* loop 内部已收敛 */ }
+  }
+
+  // 进程退出前同步收敛本实例正在执行的任务，避免 shutdown 窗口内异步 stop() 来不及落盘。
+  stopSync() {
+    this.stopping = true;
+    if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null; }
+    const jobId = this.currentJobId;
+    this.currentJobId = null;
+    if (jobId) {
+      try {
+        this.store.update(jobId, current => (current?.status === 'running' && current.ownerPid === process.pid)
+          ? {
+              status: 'failed',
+              errorCode: 'INTERRUPTED_BY_RESTART',
+              errorMessage: '插件进程退出导致任务中断，未自动重跑以避免重复写入笔记本；请确认后重新发起。',
+              finishedAt: new Date(this.now()).toISOString(),
+              ownerPid: null,
+            }
+          : current);
+      } catch { /* 退出前尽力落盘 */ }
+    }
+    this.#releaseLock();
   }
 
   #loginPaused() {
@@ -334,6 +359,7 @@ export class JobWorker {
 
   async #loop() {
     while (!this.stopping && !this.#loginPaused()) {
+      try { this.store.recoverInterrupted(); } catch { /* 下轮重试 */ }
       let next = null;
       try { next = this.store.nextQueued(); } catch { return; }
       if (!next) return;
@@ -343,6 +369,7 @@ export class JobWorker {
           ? { status: 'running', startedAt: new Date(this.now()).toISOString(), ownerPid: process.pid, heartbeatAt: Date.now() }
           : current);
         if (claimed?.status !== 'running') continue;
+        this.currentJobId = next.jobId;
 
         const policyCheck = this.checkAllowed ? this.checkAllowed(next) : null;
         if (policyCheck !== true) {
@@ -373,8 +400,9 @@ export class JobWorker {
 
         try {
           const result = await this.runJob(claimed, { signal: abort.signal });
-          this.store.completeSuccess(next.jobId, result || {});
+          if (this.currentJobId === next.jobId) this.store.completeSuccess(next.jobId, result || {});
         } catch (error) {
+          if (this.currentJobId !== next.jobId) return;
           const code = error?.code || 'JOB_FAILED';
           const fresh = this.store.get(next.jobId);
           if (code === 'LOGIN_REQUIRED') {
@@ -408,6 +436,7 @@ export class JobWorker {
           this.currentAbort = null;
         }
       } finally {
+        this.currentJobId = null;
         // 任何 continue/异常路径都必须释放本任务持有的跨进程执行锁，防止后续任务永久卡死。
         this.#releaseLock();
       }

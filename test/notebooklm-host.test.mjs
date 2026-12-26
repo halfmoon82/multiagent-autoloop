@@ -12,6 +12,7 @@ import {
 } from '../src/session-plugins.mjs';
 import { loadNativePlan, assertDesignCoverage } from '../src/dag-plan.mjs';
 import { JobStore } from '../src/plugins/notebooklm/jobs.mjs';
+import { createNotebooklmService } from '../src/plugins/notebooklm/server.mjs';
 import { loadSettings, saveSettings } from '../src/plugins/notebooklm/policy.mjs';
 import { createNotebooklmJobDelivery, formatNotebooklmDeliveryMessage } from '../src/notebooklm-job-delivery.mjs';
 
@@ -279,4 +280,40 @@ test('DAG plan for notebooklm-plugin passes native load and design coverage prec
   assert.equal(uiNodes.length, 1);
   assert.deepEqual([...uiNodes[0].contract.design.surfaceIds].sort(), ['notebooklm-mcp-app-panel', 'session-plugins-list-builtin']);
   assert.ok(existsSync('docs/prd/notebooklm-plugin/design-approval.json'));
+});
+
+test('delivery bridge retry circuit breaker: claim mapping from real service carries deliveryAttempts >15 to session_unavailable', async t => {
+  const dataDir = tempDir(t);
+  const svc = createNotebooklmService({ dataDir, browserManager: { stop: async () => {} }, runner: async () => ({ summaryText: 'unused' }) });
+  t.after(() => svc.dispose());
+  const store = svc.store;
+  const job = store.enqueue({ capability: 'deepResearch', originSessionId: 'sess-always-fails', title: '重试熔断', params: { topic: 't' } });
+  store.update(job.jobId, { status: 'running', startedAt: new Date().toISOString(), ownerPid: process.pid });
+  store.completeSuccess(job.jobId, { markdown: 'full report', summaryText: '摘要' });
+
+  const sessionPlugins = {
+    list: () => [{ id: 'notebooklm', enabled: true }],
+    async callTool(_id, { name, arguments: args }) {
+      return svc.callTool(name, args);
+    },
+  };
+  let sendCalls = 0;
+  const schedulingSessions = {
+    list: () => [{ id: 'sess-always-fails', status: 'idle' }],
+    async send() { sendCalls++; throw new Error('temporary upstream queue failure'); },
+  };
+  const bridge = createNotebooklmJobDelivery({ sessionPlugins, schedulingSessions });
+  t.after(() => bridge.stop());
+
+  for (let i = 1; i <= 16; i++) {
+    await bridge.tick();
+    if (i === 15) {
+      assert.equal(store.get(job.jobId).deliveryState, 'pending', 'first 15 attempts stay pending for retry');
+      assert.equal(sendCalls, 15);
+    }
+  }
+  assert.equal(sendCalls, 15, '16th claim exceeds retry cap and is not sent again');
+  assert.equal(store.get(job.jobId).deliveryState, 'session_unavailable', 'retry cap converges to session_unavailable via real service mapping');
+  await bridge.tick();
+  assert.equal(sendCalls, 15, 'session_unavailable is terminal for delivery retries');
 });

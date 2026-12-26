@@ -49,8 +49,18 @@ function getFreePort() {
   });
 }
 
+function pidPresent(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    const out = spawnSync('ps', ['-o', 'stat=,args=', '-p', String(pid)], { encoding: 'utf8', timeout: 300 }).stdout || '';
+    return out.trim().length > 0 && !out.trim().startsWith('Z');
+  } catch {
+    try { process.kill(pid, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
+  }
+}
+
 export class NotebookBrowserManager {
-  constructor(dataDir, { idleMs = 10 * 60 * 1000, chromePath = null, headlessTasks = true, isBusy = null, extraArgs = [], attachUrl = null } = {}) {
+  constructor(dataDir, { idleMs = 10 * 60 * 1000, chromePath = null, headlessTasks = true, isBusy = null, extraArgs = [], attachUrl = null, closeExternalBrowser = null } = {}) {
     this.dataDir = ensurePrivateDir(dataDir);
     this.profileDir = ensurePrivateDir(path.join(dataDir, 'profile'));
     this.portFile = path.join(dataDir, 'browser.port.json');
@@ -61,6 +71,7 @@ export class NotebookBrowserManager {
     this.extraArgs = Array.isArray(extraArgs) ? [...extraArgs] : [];
     // 附着模式：连接本机已运行并已登录的浏览器调试端点，绝不启动、关闭或清理外部浏览器及其 profile。
     this.attachUrl = attachUrl ? String(attachUrl).replace(/\/+$/, '') : null;
+    this.closeExternalBrowser = closeExternalBrowser;
     this.proc = null;
     this.port = null;
     this.visible = false;
@@ -212,7 +223,7 @@ export class NotebookBrowserManager {
         if (this.proc === child) {
           this.proc = null;
           this.port = null;
-          try { unlinkSync(this.portFile); } catch {}
+          this.#unlinkPortFileForPid(child.pid);
         }
       });
       writeFileSync(this.portFile, JSON.stringify({ port, pid: child.pid, visible }), { mode: 0o600 });
@@ -244,30 +255,39 @@ export class NotebookBrowserManager {
     await this.ensureRunning({ visible: false });
     this.activeTasks++;
     this.touchIdle();
-    const target = await createTarget(this.port, url, { background });
-    let info = target;
-    if (!info.webSocketDebuggerUrl) {
-      const targets = await listTargets(this.port);
-      info = targets.find(t => t.id === target.id) || target;
+    let targetId = null;
+    try {
+      const target = await createTarget(this.port, url, { background });
+      targetId = target?.id || null;
+      let info = target;
+      if (!info.webSocketDebuggerUrl) {
+        const targets = await listTargets(this.port);
+        info = targets.find(t => t.id === target.id) || target;
+      }
+      if (!info.webSocketDebuggerUrl) throw new Error('未能取得新标签页的调试连接地址');
+      const cdp = await CdpSession.connect(info.webSocketDebuggerUrl);
+      await cdp.send('Page.enable');
+      await cdp.send('Runtime.enable');
+      let closed = false;
+      return {
+        cdp,
+        targetId: info.id,
+        port: this.port,
+        close: async () => {
+          if (closed) return;
+          closed = true;
+          cdp.close();
+          await closeTarget(this.port, info.id);
+          this.activeTasks = Math.max(0, this.activeTasks - 1);
+          this.touchIdle();
+        },
+      };
+    } catch (error) {
+      this.activeTasks = Math.max(0, this.activeTasks - 1);
+      this.touchIdle();
+      if (targetId) await closeTarget(this.port, targetId).catch(() => {});
+      throw error;
     }
-    if (!info.webSocketDebuggerUrl) throw new Error('未能取得新标签页的调试连接地址');
-    const cdp = await CdpSession.connect(info.webSocketDebuggerUrl);
-    await cdp.send('Page.enable');
-    await cdp.send('Runtime.enable');
-    let closed = false;
-    return {
-      cdp,
-      targetId: info.id,
-      port: this.port,
-      close: async () => {
-        if (closed) return;
-        closed = true;
-        cdp.close();
-        await closeTarget(this.port, info.id);
-        this.activeTasks = Math.max(0, this.activeTasks - 1);
-        this.touchIdle();
-      },
-    };
   }
 
   async openLoginWindow() {
@@ -286,17 +306,55 @@ export class NotebookBrowserManager {
     return info;
   }
 
+  #readPortFile() {
+    try { return JSON.parse(readFileSync(this.portFile, 'utf8')); } catch { return null; }
+  }
+
+  #unlinkPortFileForPid(pid) {
+    try {
+      const saved = this.#readPortFile();
+      if (saved && Number(saved.pid) === Number(pid)) unlinkSync(this.portFile);
+    } catch { /* 端口文件已不存在 */ }
+  }
+
+  #processHasProfile(pid) {
+    try {
+      const out = spawnSync('ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8', timeout: 300 }).stdout || '';
+      return out.includes(this.profileDir);
+    } catch { return false; }
+  }
+
+  async #waitPidGone(pid, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!pidPresent(pid)) return true;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    return !pidPresent(pid);
+  }
+
+  async #closeBrowserByCdp(port) {
+    const ver = await this.probePort(port);
+    if (!ver?.webSocketDebuggerUrl) return;
+    const browser = await CdpSession.connect(ver.webSocketDebuggerUrl, { timeoutMs: 2000 });
+    try {
+      await browser.send('Browser.close', {}, { timeoutMs: 2000 }).catch(() => {});
+    } finally {
+      browser.close();
+    }
+  }
+
   async stop() {
+    if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
+    const child = this.proc;
+    this.proc = null;
     if (this.attachUrl) {
-      if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
       this.activeTasks = 0;
       return;
     }
-    if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
-    try { unlinkSync(this.portFile); } catch {}
-    const child = this.proc;
-    this.proc = null;
-    if (!child || child.exitCode !== null) return;
+    // 只终止本进程自己拉起的 Chrome；复用他进程 Chrome（this.proc === null）时绝不杀进程或删共享端口文件。
+    if (!child) return;
+    if (child.exitCode !== null || child.signalCode !== null) { this.#unlinkPortFileForPid(child.pid); return; }
     await new Promise(resolve => {
       let done = false;
       const finish = () => { if (!done) { done = true; clearTimeout(timer); resolve(); } };
@@ -307,28 +365,20 @@ export class NotebookBrowserManager {
       child.once('exit', finish);
       try { child.kill('SIGTERM'); } catch { finish(); }
     });
+    this.#unlinkPortFileForPid(child.pid);
   }
 
   // 宿主关闭 stdio 子进程时只给约 500ms 优雅退出窗口，必须同步杀掉自己拉起的 Chrome 主进程再退出。
   killSync() {
-    if (this.attachUrl) {
-      if (this.idleTimer) clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-      return;
-    }
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = null;
-    const pids = new Set();
-    if (this.proc?.pid) pids.add(this.proc.pid);
-    try { const saved = JSON.parse(readFileSync(this.portFile, 'utf8')); if (saved.pid) pids.add(saved.pid); } catch {}
-    for (const pid of pids) {
-      try {
-        const out = spawnSync('ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8', timeout: 150 }).stdout || '';
-        if (out.includes(this.profileDir)) process.kill(pid, 'SIGKILL');
-      } catch {}
-    }
+    const child = this.proc;
     this.proc = null;
-    try { unlinkSync(this.portFile); } catch {}
+    if (this.attachUrl || !child?.pid) return;
+    if (this.#processHasProfile(child.pid)) {
+      try { process.kill(child.pid, 'SIGKILL'); } catch {}
+    }
+    this.#unlinkPortFileForPid(child.pid);
   }
 
   async clearLocalLogin() {
@@ -337,7 +387,27 @@ export class NotebookBrowserManager {
       err.code = 'ATTACH_MODE_CLEAR_FORBIDDEN';
       throw err;
     }
+    const saved = this.#readPortFile();
     await this.stop();
+    // 用户显式确认清除登录数据：若 Chrome 由其他进程拉起（this.proc === null），也必须先让它退出再删 profile。
+    const otherPid = saved?.pid && pidPresent(saved.pid) ? Number(saved.pid) : null;
+    if (otherPid && this.#processHasProfile(otherPid)) {
+      try {
+        if (this.closeExternalBrowser) await this.closeExternalBrowser({ ...saved, pid: otherPid });
+        else await this.#closeBrowserByCdp(saved.port);
+      } catch { /* CDP 不可达时走下方超时兜底 */ }
+      const exited = await this.#waitPidGone(otherPid, 5000);
+      if (!exited && this.#processHasProfile(otherPid)) {
+        try { process.kill(otherPid, 'SIGKILL'); } catch {}
+        await this.#waitPidGone(otherPid, 3000);
+      }
+      if (pidPresent(otherPid) && this.#processHasProfile(otherPid)) {
+        const err = new Error('专用浏览器尚未退出，为免登录 Cookie 残留内存，本次未删除本机数据，请稍后重试。');
+        err.code = 'BROWSER_CLOSE_TIMEOUT';
+        throw err;
+      }
+    }
+    if (saved?.pid) this.#unlinkPortFileForPid(saved.pid);
     // 浏览器主进程退出后其 profile 锁与缓存目录释放；短暂重试避免残留文件竞争。
     for (let i = 0; i < 5; i++) {
       try { rmSync(this.profileDir, { recursive: true, force: true }); break; }
