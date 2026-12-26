@@ -1,0 +1,515 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NotebookLM 研究助手</title>
+<style>
+:root{color-scheme:light;--bg:#f6f8f7;--card:#fff;--ink:#18241f;--muted:#66756f;--line:#e3eae7;--green:#167a63;--green-soft:#e8f5f0;--amber:#b25f0a;--red:#b42318;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-size:13px;line-height:1.55;padding:10px}
+.wrap{display:flex;flex-direction:column;gap:10px;max-width:760px;margin:0 auto}
+.topbar{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:2px 2px 0}
+.brand{display:flex;gap:9px;align-items:center}
+.logo{width:28px;height:28px;border-radius:8px;background:var(--green);color:#fff;font-weight:700;display:flex;align-items:center;justify-content:center;font-size:16px;flex:none}
+h1{font-size:16px;margin:0;font-weight:700}
+.sub{color:var(--muted);font-size:12px;margin:1px 0 0}
+.status-pill{font-size:11px;font-weight:600;padding:3px 8px;border-radius:99px;background:var(--green-soft);color:var(--green);white-space:nowrap}
+.status-pill.warn{background:#fff3e6;color:var(--amber)}
+.status-pill.muted{background:#eef2f0;color:var(--muted)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:13px}
+.card.consent-card{border-color:#f0d9a8}
+.row-between{display:flex;align-items:center;justify-content:space-between;gap:8px}
+h2{font-size:13.5px;margin:0;font-weight:700}
+.muted{color:var(--muted);font-size:12px}
+.actions{display:flex;flex-wrap:wrap;gap:7px;margin-top:10px}
+button{font:inherit;cursor:pointer;border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600}
+button:hover:not(:disabled){border-color:#bcd2ca;background:#f7fbf9}
+button:disabled{opacity:.5;cursor:not-allowed}
+button.primary{background:var(--green);border-color:var(--green);color:#fff}
+button.primary:hover:not(:disabled){background:#116952}
+button.danger-text{color:var(--red)}
+.notice{margin-top:9px;padding:9px 10px;border-radius:9px;background:var(--green-soft);color:#3c5c50;font-size:11.5px;line-height:1.55}
+.risk-list{margin:8px 0 10px;padding-left:18px;font-size:12px;color:#36433e}
+.risk-list li{margin-bottom:4px}
+.check-line{display:flex;align-items:flex-start;gap:7px;font-size:12px;font-weight:600;cursor:pointer;margin:6px 0 10px}
+.check-line input{margin-top:2px;width:15px;height:15px;accent-color:var(--green);flex:none}
+.inline-confirm{display:none;margin-top:8px;padding:8px 10px;background:#fff6f5;border:1px solid #f3c2bd;border-radius:8px;font-size:12px}
+.inline-confirm.show{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.cap-list{margin-top:4px}
+.cap-item{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:11px 0;border-top:1px solid var(--line)}
+.cap-item:first-child{border-top:none}
+.cap-title{font-weight:700;font-size:12.5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.tag{font-size:10.5px;font-weight:600;background:#f0f3f2;color:#5b6963;border-radius:5px;padding:1px 6px}
+.switch{width:36px;height:21px;border-radius:99px;border:none;background:#d7dfdc;padding:2px;flex:none;transition:background .15s;position:relative;margin-top:1px}
+.switch::after{content:"";display:block;width:17px;height:17px;border-radius:50%;background:#fff;transition:transform .15s;box-shadow:0 1px 2px rgba(0,0,0,.2)}
+.switch[aria-checked="true"]{background:var(--green)}
+.switch[aria-checked="true"]::after{transform:translateX(15px)}
+.switch:disabled{background:#e7ecea}
+.cap-desc{font-size:11.5px;color:#5d6b65;margin:3px 0 2px}
+.cap-time{font-size:11px;color:#8a9691}
+.jobs-box{max-height:340px;overflow:auto;display:flex;flex-direction:column;gap:8px;margin-top:9px}
+.job-card{border:1px solid var(--line);border-radius:9px;padding:10px}
+.job-title{font-weight:700;font-size:12px;word-break:break-word}
+.job-summary{font-size:11.5px;color:#55645e;margin-top:4px;word-break:break-word;white-space:pre-wrap}
+.job-meta{font-size:10.5px;color:#8a9691;margin-top:4px;word-break:break-all}
+.badge{font-size:10.5px;padding:2px 7px;border-radius:99px;font-weight:600;white-space:nowrap;background:#eef2f0;color:#5b6963}
+.badge.succeeded{background:var(--green-soft);color:var(--green)}
+.badge.running,.badge.queued{background:#eaf2fd;color:#245db5}
+.badge.failed,.badge.waiting_login{background:#fff3e6;color:var(--amber)}
+.badge.cancelled{background:#f2f3f4;color:#6d7773}
+.progress{height:4px;background:#e8efed;border-radius:99px;margin-top:8px;overflow:hidden}
+.progress>div{height:100%;width:45%;background:var(--green);border-radius:99px;animation:slide 1.6s ease-in-out infinite}
+@keyframes slide{0%{transform:translateX(-100%)}100%{transform:translateX(230%)}}
+.detail{margin-top:8px;padding:8px;background:#f8faf9;border-radius:7px;font-size:11px;white-space:pre-wrap;word-break:break-word}
+.empty{font-size:12px;color:var(--muted);padding:8px 0}
+.footer{font-size:10.5px;color:#8a9691;text-align:center;padding:2px 4px 4px}
+.banner{display:none;padding:8px 10px;border-radius:8px;background:#fff3e6;color:#8a4b09;font-size:12px}
+.banner.show{display:block}
+</style>
+</head>
+<body>
+<div class="wrap" id="root" data-panel-state="loading">
+  <div class="topbar">
+    <div class="brand">
+      <div class="logo">N</div>
+      <div>
+        <h1>NotebookLM 研究助手</h1>
+        <p class="sub">在会话里直接用 NotebookLM 查资料、看视频、出带引用的总结</p>
+      </div>
+    </div>
+    <span class="status-pill" id="plugin-status">插件面板</span>
+  </div>
+
+  <div class="banner" id="error-banner" role="status"></div>
+
+  <section class="card">
+    <div class="row-between">
+      <h2>本机 Google 会话</h2>
+      <span class="status-pill muted" id="login-pill">检测中</span>
+    </div>
+    <div class="muted" id="login-desc" style="margin-top:4px">尚未在本机专用浏览器登录 Google 账号</div>
+    <div class="actions">
+      <button type="button" class="primary" id="btn-open-login">打开本机登录窗口</button>
+      <button type="button" id="btn-check-login">重新检测登录</button>
+      <button type="button" class="danger-text" id="btn-clear-login">清除本机登录数据</button>
+    </div>
+    <div class="notice">Cookie 只保存在本机插件专用浏览器目录（权限 0700），不写入插件配置、不上传 NoMoTo 服务器。需要人机验证时请你在弹出的真实窗口中完成，插件绝不绕过验证码。</div>
+  </section>
+
+  <section class="card consent-card">
+    <div class="row-between">
+      <h2>使用前请了解风险（个人 Pro 订阅自动化）</h2>
+      <span class="status-pill warn" id="consent-pill">待知情同意</span>
+    </div>
+    <ul class="risk-list">
+      <li>个人版 NotebookLM 没有官方自动接口；本插件通过本机网页自动化代你操作你自己登录的 Notebook。</li>
+      <li>属于非官方用法：Google 页面改版可能导致功能暂时失效；自动化访问存在触发 Google 风控或账号条款风险。</li>
+      <li>请勿自动上传病历、密码密钥、未获授权的客户机密或付费墙内容；插件不会绕过登录、2FA 或人机验证。</li>
+      <li>所有任务共享 1 台本机专用浏览器，同一时间串行执行，避免触发风控或会话冲突。</li>
+    </ul>
+    <label class="check-line"><input type="checkbox" id="consent-check"><span>我已阅读并理解上述风险，同意在本机自动操作我的 Notebook 会话</span></label>
+    <div class="actions">
+      <button type="button" class="primary" data-action="save-consent" id="btn-save-consent">保存同意并解锁能力开关</button>
+      <button type="button" class="danger-text" id="btn-revoke-consent" style="display:none">撤销知情同意</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="row-between">
+      <h2>能力分项开关</h2>
+      <span class="muted" id="cap-hint">🔒 需先勾选风险同意</span>
+    </div>
+    <div class="cap-list" id="cap-list"></div>
+    <div class="notice">能力开关保存在本机插件私有配置（0600）。关闭某项后，模型调用对应工具与面板入口都会被服务端拒绝，不只是隐藏按钮。</div>
+  </section>
+
+  <section class="card">
+    <div class="row-between">
+      <h2>后台任务（本机队列）</h2>
+      <span class="tag" id="queue-badge">串行 1 并发</span>
+    </div>
+    <div class="jobs-box" id="jobs-box"><div class="empty">加载中…</div></div>
+  </section>
+
+  <div class="footer">MCP Apps 隔离沙箱面板 · 无法读取控制台密钥 · 面板网络请求全部由 NoMoTo 本机白名单桥转发</div>
+</div>
+<div id="iso-check" style="display:none">checking</div>
+
+<script>
+(() => {
+  // 自检沙箱隔离（供自动化测试核对，不读取任何真实数据出沙箱）。
+  const iso = { parentBlocked: false, storageBlocked: false, cookieBlocked: false, opaqueOrigin: window.origin === 'null' };
+  try { void window.parent.document.title; } catch { iso.parentBlocked = true; }
+  try { void window.localStorage.getItem('x'); } catch { iso.storageBlocked = true; }
+  try { void document.cookie; } catch { iso.cookieBlocked = true; }
+  document.getElementById('iso-check').textContent = (iso.parentBlocked && iso.storageBlocked && iso.cookieBlocked && iso.opaqueOrigin) ? 'SANDBOX_ISOLATED_OK' : 'SANDBOX_LEAK';
+
+  const CAPS = [
+    { key: 'sourceQa', title: '多来源导入与引用问答', desc: '把 YouTube 链接、网页、粘贴文字或本机文件加进笔记本，提问并返回带引用的答案。', time: '典型耗时：20–60 秒 · 异步完成后回传会话' },
+    { key: 'fastResearch', title: 'Fast Research 自动找资料', desc: '只给一个题目，自动搜索公开网页资料、导入笔记本并总结重点。', time: '典型耗时：30–60 秒' },
+    { key: 'deepResearch', title: 'Deep Research 后台深度研究', desc: '自动规划并检索数十个来源生成深度长报告；任务后台运行，完成后报告自动送回发起会话。', time: '典型耗时：10–25 分钟 · 支持关闭面板继续跑' },
+    { key: 'studioMindmap', title: 'Studio 思维导图', desc: '基于笔记本来源生成结构化思维导图；后台生成完成后可在面板查看结果与原笔记本。', time: '典型耗时：约 5 分钟' },
+    { key: 'studioReport', title: 'Studio 研究报告', desc: '把当前笔记本的多份来源整理成带引用的结构化研究报告并回填到会话。', time: '典型耗时：2–8 分钟' },
+  ];
+  const STATUS_LABEL = { queued: '排队中', running: '进行中', succeeded: '已完成', failed: '失败', waiting_login: '待登录', cancelled: '已取消' };
+  const $ = id => document.getElementById(id);
+  let nextId = 10;
+  const pending = new Map();
+  let hostSessionId = null;
+  let latest = null;
+  let draftConsent = false;
+  let lastConsentFromServer = null;
+  let confirmMode = null; // 'revoke' | 'clear'
+  let pollTimer = null;
+  let lastHeight = 0;
+
+  function send(method, params, timeoutMs = 30000) {
+    return new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => { pending.delete(id); reject(new Error('面板请求超时，请稍后重试')); }, timeoutMs);
+      pending.set(id, { resolve, reject, timer });
+      window.parent.postMessage({ jsonrpc: '2.0', id, method, params }, '*');
+    });
+  }
+
+  window.addEventListener('message', event => {
+    if (event.source !== window.parent) return;
+    const msg = event.data;
+    if (!msg || msg.jsonrpc !== '2.0') return;
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      const item = pending.get(msg.id);
+      pending.delete(msg.id);
+      clearTimeout(item.timer);
+      if (msg.error) {
+        const err = new Error(msg.error.message || '调用失败');
+        err.code = msg.error.code;
+        err.data = msg.error.data;
+        item.reject(err);
+      } else item.resolve(msg.result);
+    }
+  });
+
+  function showBanner(text) {
+    const el = $('error-banner');
+    el.textContent = text || '';
+    el.classList.toggle('show', Boolean(text));
+  }
+
+  function parseToolResult(res) {
+    if (res && res.structuredContent && typeof res.structuredContent === 'object') return res.structuredContent;
+    const text = res?.content?.[0]?.text;
+    if (typeof text === 'string') {
+      try { return JSON.parse(text); } catch { return { message: text }; }
+    }
+    return {};
+  }
+
+  async function callPluginTool(name, args = {}) {
+    const res = await send('tools/call', { name, arguments: args }, 30000);
+    if (res?.isError) {
+      const data = parseToolResult(res);
+      throw new Error(data.message || data.errorCode || '操作未通过插件校验');
+    }
+    return parseToolResult(res);
+  }
+
+  function postSize() {
+    const h = Math.min(960, Math.ceil(document.documentElement.scrollHeight));
+    if (Math.abs(h - lastHeight) > 20 || h > lastHeight) {
+      lastHeight = h;
+      window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/size-changed', params: { height: h } }, '*');
+    }
+  }
+  if (typeof ResizeObserver === 'function') new ResizeObserver(postSize).observe(document.body);
+
+  function renderCaps(caps, consentGiven) {
+    const list = $('cap-list');
+    list.replaceChildren();
+    for (const item of CAPS) {
+      const row = document.createElement('div');
+      row.className = 'cap-item';
+      const info = document.createElement('div');
+      const title = document.createElement('div');
+      title.className = 'cap-title';
+      title.append(document.createTextNode(item.title), Object.assign(document.createElement('span'), { className: 'tag', textContent: item.key }));
+      const desc = document.createElement('div');
+      desc.className = 'cap-desc';
+      desc.textContent = item.desc;
+      const time = document.createElement('div');
+      time.className = 'cap-time';
+      time.textContent = item.time;
+      info.append(title, desc, time);
+      const sw = document.createElement('button');
+      sw.type = 'button';
+      sw.className = 'switch cap-switch';
+      sw.dataset.cap = item.key;
+      sw.setAttribute('role', 'switch');
+      const checked = Boolean(consentGiven && caps?.[item.key]);
+      sw.setAttribute('aria-checked', checked ? 'true' : 'false');
+      sw.disabled = !consentGiven;
+      sw.setAttribute('aria-label', `${item.title} 开关`);
+      sw.addEventListener('click', async () => {
+        if (sw.disabled) return;
+        sw.disabled = true;
+        try {
+          const next = await callPluginTool('notebooklm_set_capability', { capability: item.key, enabled: !checked });
+          showBanner('');
+          if (next?.capabilities) applyState({ ...latest, capabilities: next.capabilities, consentGiven: next.consentGiven });
+          else await refreshState();
+        } catch (error) {
+          showBanner(error.message || '开关更新失败');
+          await refreshState().catch(() => {});
+        }
+      });
+      row.append(info, sw);
+      list.append(row);
+    }
+  }
+
+  function buildFillText(job) {
+    const parts = [
+      `【NotebookLM 研究结果】${job.title || job.kind || ''}`,
+      job.summaryText || job.summaryPreview || job.errorMessage || `状态：${job.status}`,
+      job.notebookUrl ? `原笔记本：${job.notebookUrl}` : '',
+      job.reportPath ? `完整报告文件：${job.reportPath}` : '',
+    ].filter(Boolean);
+    return parts.join('\n').slice(0, 3900);
+  }
+
+  function renderJobs(jobs) {
+    const box = $('jobs-box');
+    box.replaceChildren();
+    if (!jobs || !jobs.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '暂无后台任务。完成风险同意并登录 Google 后，在会话里直接给助手发研究题目即可。';
+      box.append(empty);
+      return;
+    }
+    for (const job of jobs) {
+      const card = document.createElement('div');
+      card.className = 'job-card';
+      card.dataset.jobId = job.id;
+      card.dataset.status = job.status;
+      const head = document.createElement('div');
+      head.className = 'row-between';
+      const title = document.createElement('div');
+      title.className = 'job-title';
+      title.textContent = job.title || job.kind || '研究任务';
+      const badge = document.createElement('span');
+      badge.className = `badge ${job.status}`;
+      badge.textContent = job.errorCode === 'cancelled_by_policy' ? '因开关关闭已取消' : (STATUS_LABEL[job.status] || job.status);
+      head.append(title, badge);
+      card.append(head);
+      if (job.status === 'running') {
+        const bar = document.createElement('div');
+        bar.className = 'progress';
+        bar.append(document.createElement('div'));
+        card.append(bar);
+      }
+      const body = document.createElement('div');
+      body.className = 'job-summary';
+      body.textContent = job.summaryPreview || job.errorMessage || (job.status === 'running' ? '正在后台执行，完成后会自动回传发起会话。' : '已完成，可展开详情或填入输入框。');
+      card.append(body);
+      if (job.status === 'succeeded' && job.deliveredAt) {
+        const meta = document.createElement('div');
+        meta.className = 'job-meta';
+        meta.textContent = `已自动回传发起会话 · ${job.deliveredAt}`;
+        card.append(meta);
+      }
+      const actions = document.createElement('div');
+      actions.className = 'actions';
+      const fillBtn = document.createElement('button');
+      fillBtn.type = 'button';
+      fillBtn.textContent = '填入当前会话输入框';
+      fillBtn.dataset.action = 'fill-input';
+      fillBtn.addEventListener('click', async () => {
+        fillBtn.disabled = true;
+        try {
+          const res = await send('ui/message', { text: buildFillText(job) });
+          showBanner(res?.accepted ? '' : '请先选择一个活动会话，再把结果填入输入框。');
+          if (res?.accepted) { fillBtn.textContent = '已填入输入框'; setTimeout(() => { fillBtn.textContent = '填入当前会话输入框'; fillBtn.disabled = false; }, 1800); return; }
+        } catch (error) {
+          showBanner(error.message || '填入输入框失败');
+        }
+        fillBtn.disabled = false;
+      });
+      const detailBtn = document.createElement('button');
+      detailBtn.type = 'button';
+      detailBtn.textContent = '查看详情';
+      detailBtn.dataset.action = 'view-detail';
+      const detail = document.createElement('div');
+      detail.className = 'detail';
+      detail.style.display = 'none';
+      detail.textContent = [
+        job.summaryText || '',
+        job.errorMessage ? `说明：${job.errorMessage}` : '',
+        job.notebookUrl ? `原笔记本链接（可复制到浏览器打开）：\n${job.notebookUrl}` : '',
+        job.reportPath ? `本地完整报告：${job.reportPath}` : '',
+      ].filter(Boolean).join('\n\n') || '暂无更多详情';
+      detailBtn.addEventListener('click', () => {
+        detail.style.display = detail.style.display === 'none' ? 'block' : 'none';
+      });
+      actions.append(fillBtn, detailBtn);
+      card.append(actions, detail);
+      box.append(card);
+    }
+  }
+
+  function applyState(data) {
+    latest = data;
+    const consentGiven = Boolean(data?.consentGiven);
+    if (lastConsentFromServer !== consentGiven) {
+      draftConsent = consentGiven;
+      lastConsentFromServer = consentGiven;
+    }
+    const jobs = Array.isArray(data?.jobs) ? data.jobs : [];
+    const caps = data?.capabilities || {};
+    const loginStatus = data?.loginStatus || 'unknown';
+    const runningJobs = jobs.some(j => j.status === 'running');
+    const partial = consentGiven && CAPS.some(c => !caps[c.key]);
+    const stateName = !consentGiven ? 'consent-locked' : (loginStatus === 'login_required' || loginStatus === 'expired') ? 'login-required' : runningJobs ? 'jobs-running' : partial ? 'partial-disabled' : 'ready';
+    $('root').dataset.panelState = stateName;
+
+    const loginPill = $('login-pill');
+    if (loginStatus === 'ok') {
+      loginPill.textContent = data.loginPro ? '已登录（Pro）' : '已登录';
+      loginPill.className = 'status-pill';
+      $('login-desc').textContent = `已连接本机专用浏览器会话${data.loginPro ? ' · Google 账号 Pro 权益已生效' : ''}`;
+    } else if (loginStatus === 'login_required' || loginStatus === 'expired') {
+      loginPill.textContent = '登录已过期';
+      loginPill.className = 'status-pill warn';
+      $('login-desc').textContent = '需要你在专用浏览器里重新登录或完成人机验证';
+    } else {
+      loginPill.textContent = '未确认登录';
+      loginPill.className = 'status-pill muted';
+      $('login-desc').textContent = '尚未确认本机专用浏览器登录状态（如未登录请点左侧按钮打开窗口）';
+    }
+
+    $('consent-pill').textContent = consentGiven ? '已知情同意' : '待知情同意';
+    $('consent-pill').className = consentGiven ? 'status-pill' : 'status-pill warn';
+    $('consent-check').checked = consentGiven ? true : draftConsent;
+    $('btn-save-consent').textContent = consentGiven ? '已保存知情同意' : '保存同意并解锁能力开关';
+    $('btn-save-consent').disabled = consentGiven;
+    $('btn-revoke-consent').style.display = consentGiven ? '' : 'none';
+    $('cap-hint').textContent = consentGiven ? '可独立开启/关闭' : '🔒 需先勾选风险同意';
+    renderCaps(caps, consentGiven);
+    renderJobs(jobs);
+    postSize();
+  }
+
+  async function refreshState() {
+    const data = await callPluginTool('notebooklm_panel_state', {});
+    applyState(data);
+    return data;
+  }
+
+  function startPolling() {
+    if (pollTimer || document.visibilityState === 'hidden') return;
+    pollTimer = setInterval(() => refreshState().catch(() => {}), 4000);
+  }
+  function stopPolling() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') stopPolling();
+    else { refreshState().catch(() => {}); startPolling(); }
+  });
+
+  $('consent-check').addEventListener('change', e => { draftConsent = e.target.checked; });
+  $('btn-save-consent').addEventListener('click', async () => {
+    if (!$('consent-check').checked) { showBanner('请先勾选「我已阅读并理解上述风险」复选框。'); return; }
+    $('btn-save-consent').disabled = true;
+    try {
+      await callPluginTool('notebooklm_set_consent', { agree: true, acknowledged: true });
+      showBanner('');
+      await refreshState();
+    } catch (error) { showBanner(error.message); }
+  });
+  $('btn-revoke-consent').addEventListener('click', async () => {
+    confirmMode = 'revoke';
+    renderConfirmBar();
+  });
+  $('btn-clear-login').addEventListener('click', () => {
+    confirmMode = 'clear';
+    renderConfirmBar();
+  });
+
+  let confirmBar = null;
+  function renderConfirmBar() {
+    if (!confirmBar) {
+      confirmBar = document.createElement('div');
+      confirmBar.className = 'inline-confirm';
+      document.getElementById('root').insertBefore(confirmBar, $('error-banner').nextSibling);
+    }
+    confirmBar.replaceChildren();
+    if (!confirmMode) { confirmBar.classList.remove('show'); postSize(); return; }
+    const text = document.createElement('span');
+    text.textContent = confirmMode === 'clear'
+      ? '确认清除？将关闭插件专用浏览器并删除其本机 Cookie（profile 目录），任务历史保留。'
+      : '确认撤销风险同意？5 项能力将全部关闭，排队中的任务会被取消。';
+    const yes = document.createElement('button');
+    yes.type = 'button';
+    yes.className = 'primary';
+    yes.dataset.action = 'confirm-yes';
+    yes.textContent = '确认执行';
+    yes.addEventListener('click', async () => {
+      const mode = confirmMode;
+      confirmMode = null;
+      renderConfirmBar();
+      try {
+        if (mode === 'clear') await callPluginTool('notebooklm_clear_local_login', { confirm: true });
+        else await callPluginTool('notebooklm_set_consent', { agree: false });
+        showBanner('');
+        await refreshState();
+      } catch (error) { showBanner(error.message); }
+    });
+    const no = document.createElement('button');
+    no.type = 'button';
+    no.textContent = '取消';
+    no.addEventListener('click', () => { confirmMode = null; renderConfirmBar(); });
+    confirmBar.append(text, yes, no);
+    confirmBar.classList.add('show');
+    postSize();
+  }
+
+  $('btn-open-login').addEventListener('click', async () => {
+    $('btn-open-login').disabled = true;
+    try {
+      const res = await callPluginTool('notebooklm_open_login', {});
+      showBanner('');
+      $('login-desc').textContent = res.message || '已打开登录窗口';
+    } catch (error) { showBanner(error.message); }
+    finally { $('btn-open-login').disabled = false; }
+  });
+  $('btn-check-login').addEventListener('click', async () => {
+    $('btn-check-login').disabled = true;
+    $('btn-check-login').textContent = '检测中…';
+    try {
+      const res = await callPluginTool('notebooklm_check_login', {});
+      if (res.loginStatus) latest = { ...(latest || {}), loginStatus: res.loginStatus, loginPro: Boolean(res.pro) };
+      await refreshState().catch(() => {});
+      showBanner(res.message || '');
+    } catch (error) { showBanner(error.message); }
+    finally { $('btn-check-login').disabled = false; $('btn-check-login').textContent = '重新检测登录'; }
+  });
+
+  async function boot() {
+    renderCaps({}, false);
+    try {
+      const init = await send('ui/initialize', { protocolVersion: '2026-01-26', appCapabilities: { tools: { call: true } } }, 10000);
+      hostSessionId = init?.hostContext?.sessionId || null;
+      window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} }, '*');
+      $('plugin-status').textContent = hostSessionId ? '● 插件已启用' : '● 面板已连接';
+      await refreshState();
+      startPolling();
+    } catch (error) {
+      showBanner('面板握手或首次状态读取失败：' + (error.message || '请稍后刷新面板'));
+    }
+  }
+  boot();
+})();
+</script>
+</body>
+</html>

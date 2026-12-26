@@ -50,7 +50,7 @@ import { archivedTaskTitleText, diagnoseTaskTitleResult, initialTaskTitle, redac
 import { buildMissionDeltaPrompt, missionHistoryText } from './session-mainline-history.mjs';
 import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, validateDecision, DecisionCardError } from './decision-card.mjs';
 import { createDesignConfirmService } from './design-confirm.mjs';
-import { loadEnabledAcpMcpServers } from './session-plugins.mjs';
+import { bindNotebooklmSessionEnv, loadEnabledAcpMcpServers } from './session-plugins.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 // 单会话产物清单上限：长期会话只保留最近改动，避免清单无限增长。
@@ -660,12 +660,14 @@ export class SchedulingSessionManager {
     } : null);
   }
 
-  #resolvePluginMcpServers(capabilities) {
-    if (this.sessionPlugins === false) return [];
-    if (this.sessionPlugins && typeof this.sessionPlugins.enabledAcpMcpServers === 'function') {
-      return this.sessionPlugins.enabledAcpMcpServers({ capabilities });
-    }
-    return this.runtimeRoot ? loadEnabledAcpMcpServers(this.runtimeRoot, { capabilities }) : [];
+  #resolvePluginMcpServers(capabilities, sessionId = null) {
+    const list = this.sessionPlugins === false
+      ? []
+      : (this.sessionPlugins && typeof this.sessionPlugins.enabledAcpMcpServers === 'function')
+        ? this.sessionPlugins.enabledAcpMcpServers({ capabilities })
+        : (this.runtimeRoot ? loadEnabledAcpMcpServers(this.runtimeRoot, { capabilities }) : []);
+    // 按会话绑定插件任务归属，模型伪造 originSessionId 参数也无法跨会话投递。
+    return bindNotebooklmSessionEnv(list, sessionId);
   }
 
   list({ id } = {}) {
@@ -1423,7 +1425,7 @@ export class SchedulingSessionManager {
       this.#saveWorkspace(record);
       const hubServers = sessionKind === 'scheduling' || (workerLaunch && workerScheduling) ? [buildHubMcpServer(this.runtimeRoot || undefined)] : [];
       // 调度会话仅保留 autoloop-hub（与 session-permission 矩阵一致），普通/设计会话跨宿主注入已启用用户插件。
-      const pluginServers = !workerLaunch && sessionKind !== 'scheduling' ? this.#resolvePluginMcpServers(initialized.agentCapabilities) : [];
+      const pluginServers = !workerLaunch && sessionKind !== 'scheduling' ? this.#resolvePluginMcpServers(initialized.agentCapabilities, record.id) : [];
       const mcpServers = [...hubServers, ...pluginServers.filter(server => !hubServers.some(hub => hub.name === server.name))];
       const nativeMeta = use === 'claude' ? { _meta: { claudeCode: {
         emitRawSDKMessages: [{ type: 'assistant' }],

@@ -9,10 +9,12 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { withStateLockAsync } from './detour.mjs';
 import { redactSecrets } from '../mobile/src/features/notifications/contract.mjs';
 
 export const PLUGINS_FILE_NAME = 'plugins.json';
+export const BUILTIN_PLUGIN_IDS = ['notebooklm'];
 const PLUGINS_SCHEMA = 1;
 const MCP_PROTOCOL_VERSION = '2025-06-18';
 const DEFAULT_TIMEOUT_MS = 10000;
@@ -1327,6 +1329,37 @@ function detectPanelUri(tools, resources, fallback = null) {
     if (UI_URI_RE.test(uri) && (!mime || mime.includes('html') || mime.includes('mcp-app'))) return uri;
   }
   return fallback && UI_URI_RE.test(fallback) ? fallback : null;
+}
+
+export function bindNotebooklmSessionEnv(servers, sessionId) {
+  const list = Array.isArray(servers) ? servers : [];
+  if (!sessionId) return list;
+  return list.map(server => {
+    if (server?.name !== 'notebooklm' || !Array.isArray(server.env)) return server;
+    return { ...server, env: [...server.env.filter(e => e?.name !== 'NOTEBOOKLM_SESSION_ID'), { name: 'NOTEBOOKLM_SESSION_ID', value: String(sessionId) }] };
+  });
+}
+
+export function buildBuiltinPluginInput(builtinId, context = {}) {
+  if (builtinId !== 'notebooklm') {
+    throw new SessionPluginError(`不支持的内置插件：${builtinId}`, { status: 400, code: 'BUILTIN_PLUGIN_UNKNOWN' });
+  }
+  const dataDir = path.resolve(String(
+    context.notebooklmDataDir || context.env?.NOTEBOOKLM_DATA_DIR || process.env.NOTEBOOKLM_DATA_DIR
+      || path.join(homedir(), '.local', 'share', 'nomoto-notebooklm'),
+  ));
+  return {
+    id: 'notebooklm',
+    name: 'NotebookLM 研究助手',
+    description: '内置可选插件：用本机 NotebookLM（Google AI Pro 个人版）做来源问答、Fast/Deep Research 与 Studio 导图/报告，Cookie 仅存本机专用目录。',
+    transport: 'stdio',
+    command: process.execPath,
+    args: [fileURLToPath(new URL('./plugins/notebooklm/server.mjs', import.meta.url))],
+    enabled: true,
+    hasPanel: true,
+    panelUri: 'ui://notebooklm/panel',
+    plainEnv: { NOTEBOOKLM_DATA_DIR: dataDir },
+  };
 }
 
 export function createSessionPluginService({

@@ -477,6 +477,123 @@ export function initSessionPlugins({
   window.addEventListener('message', handleSandboxMessage);
 
   // ---------- 渲染右侧面板（列表 / 隔离沙箱面板 / 故障重试） ----------
+  async function addBuiltinNotebooklm() {
+    if (state.busyId) return;
+    const busyToken = beginBusy('notebooklm-builtin');
+    renderPane();
+    try {
+      await api('/api/session-plugins', {
+        method: 'POST',
+        body: JSON.stringify({ builtin: 'notebooklm' }),
+      });
+      await loadPlugins({ silent: true });
+      toast('已添加内置插件「NotebookLM 研究助手」，请先完成风险同意与本机登录');
+      endBusy(busyToken);
+      await openSandboxPanel('notebooklm');
+      return;
+    } catch (error) {
+      notify(`添加内置插件失败：${error.message}`);
+    } finally {
+      endBusy(busyToken);
+      renderPane();
+    }
+  }
+
+  function buildBuiltinNotebooklmRow() {
+    const row = el('div', 'plugin-row plugin-builtin-row');
+    row.dataset.pluginId = 'notebooklm';
+    row.dataset.builtinRow = 'notebooklm';
+    const info = el('div', 'plugin-row-info');
+    const nameLine = el('div', 'plugin-row-title');
+    nameLine.append(
+      el('strong', '', 'NotebookLM 研究助手'),
+      el('span', 'status good', '带面板'),
+      el('span', 'status builtin-badge', '内置推荐'),
+    );
+    const desc = '在会话里直接调用 NotebookLM 查资料、看视频与出带引用的总结（本机专用浏览器会话）';
+    const meta = 'STDIO · 内置插件 · 个人账号仅存本机';
+    info.append(nameLine, el('div', 'plugin-row-desc', desc), el('div', 'plugin-row-meta', meta));
+    const controls = el('div', 'plugin-row-controls');
+    const addBtn = el('button', 'button primary plugin-btn-sm', state.busyId === 'notebooklm-builtin' ? '添加中…' : '添加并配置');
+    addBtn.type = 'button';
+    addBtn.dataset.pluginBuiltinAdd = 'notebooklm';
+    addBtn.disabled = Boolean(state.busyId);
+    addBtn.addEventListener('click', () => addBuiltinNotebooklm());
+    const openBtn = el('button', 'button secondary plugin-btn-sm', '打开面板');
+    openBtn.type = 'button';
+    openBtn.disabled = true;
+    controls.append(addBtn, openBtn);
+    row.append(info, controls);
+    return row;
+  }
+
+  function renderPluginRow(plugin) {
+    const row = el('div', 'plugin-row');
+    row.dataset.pluginId = plugin.id;
+
+    const info = el('div', 'plugin-row-info');
+    const nameLine = el('div', 'plugin-row-title');
+    nameLine.append(
+      el('strong', '', plugin.name),
+      el('span', plugin.hasPanel ? 'status good' : 'status', plugin.hasPanel ? '带面板' : '无面板 · 仅对话调用'),
+    );
+    const sourceText = plugin.id === 'notebooklm'
+      ? '内置插件'
+      : plugin.source?.kind === 'imported' && plugin.source?.host
+        ? `导入自 ${HOST_LABELS[plugin.source.host] || plugin.source.host}`
+        : '手动配置';
+    const metaParts = deviceMode ? [] : [plugin.transport.toUpperCase(), sourceText];
+    if (plugin.toolsCount !== null && plugin.toolsCount !== undefined) metaParts.push(`${plugin.toolsCount} 个工具`);
+    const refNames = [
+      ...(plugin.envRefs || []),
+      ...Object.values(plugin.headerRefs || {}),
+    ];
+    if (refNames.length) metaParts.push(`凭据引用：${refNames.join(', ')}（不回显明文）`);
+    const desc = plugin.description || (plugin.hasPanel ? '可在会话右侧打开隔离沙箱交互面板' : '会话里的 AI 可直接调用工具，无可视化界面');
+    info.append(nameLine, el('div', 'plugin-row-desc', desc));
+    if (metaParts.length) info.append(el('div', 'plugin-row-meta', metaParts.join(' · ')));
+
+    const controls = el('div', 'plugin-row-controls');
+    if (!deviceMode) {
+      const toggleBtn = el('button', `button secondary plugin-btn-sm plugin-toggle${plugin.enabled ? ' on' : ''}`, plugin.enabled ? '已启用' : '已停用');
+      toggleBtn.type = 'button';
+      toggleBtn.setAttribute('role', 'switch');
+      toggleBtn.setAttribute('aria-checked', plugin.enabled ? 'true' : 'false');
+      toggleBtn.setAttribute('aria-label', `${plugin.name} 启用开关`);
+      toggleBtn.dataset.pluginToggle = plugin.id;
+      toggleBtn.disabled = state.busyId === plugin.id;
+      toggleBtn.addEventListener('click', () => togglePlugin(plugin.id, !plugin.enabled));
+      controls.append(toggleBtn);
+    }
+
+    if (plugin.hasPanel) {
+      const openBtn = el('button', 'button primary plugin-btn-sm', state.busyId === plugin.id ? '加载中…' : '打开面板');
+      openBtn.type = 'button';
+      openBtn.dataset.pluginOpen = plugin.id;
+      openBtn.disabled = !plugin.enabled || state.busyId === plugin.id;
+      openBtn.addEventListener('click', () => openSandboxPanel(plugin.id));
+      controls.append(openBtn);
+    }
+
+    if (!deviceMode) {
+      const discoverBtn = el('button', 'button secondary plugin-btn-sm', '检测');
+      discoverBtn.type = 'button';
+      discoverBtn.dataset.pluginDiscover = plugin.id;
+      discoverBtn.disabled = state.busyId === plugin.id;
+      discoverBtn.addEventListener('click', () => discoverPlugin(plugin.id));
+
+      const delBtn = el('button', 'button danger plugin-btn-sm', '删除');
+      delBtn.type = 'button';
+      delBtn.dataset.pluginRemove = plugin.id;
+      delBtn.disabled = state.busyId === plugin.id;
+      delBtn.addEventListener('click', () => removePlugin(plugin.id));
+      controls.append(discoverBtn, delBtn);
+    }
+
+    row.append(info, controls);
+    return row;
+  }
+
   function renderPane() {
     const host = ensurePaneHost();
     if (!host || !state.open) return;
@@ -643,83 +760,24 @@ export function initSessionPlugins({
         emptyBox.append(cta);
         body.append(emptyBox);
       }
-    } else if (!state.plugins.length) {
-      const emptyBox = el('div', 'plugin-empty');
-      emptyBox.append(
-        el('p', 'subtle', '还没有配置标准插件。支持一键只读导入本机 Codex / Claude Code / Antigravity 的标准 MCP 配置，跨宿主通用。'),
-      );
-      const cta = el('button', 'button primary plugin-btn-sm', '一键导入本机配置');
-      cta.type = 'button';
-      cta.addEventListener('click', () => openImportDialog());
-      emptyBox.append(cta);
-      body.append(emptyBox);
     } else {
+      const hasBuiltin = state.plugins.some(plugin => plugin.id === 'notebooklm');
       const list = el('div', 'plugin-list');
-      for (const plugin of state.plugins) {
-        const row = el('div', 'plugin-row');
-        row.dataset.pluginId = plugin.id;
-
-        const info = el('div', 'plugin-row-info');
-        const nameLine = el('div', 'plugin-row-title');
-        nameLine.append(
-          el('strong', '', plugin.name),
-          el('span', plugin.hasPanel ? 'status good' : 'status', plugin.hasPanel ? '带面板' : '无面板 · 仅对话调用'),
-        );
-        const sourceText = plugin.source?.kind === 'imported' && plugin.source?.host
-          ? `导入自 ${HOST_LABELS[plugin.source.host] || plugin.source.host}`
-          : '手动配置';
-        const metaParts = deviceMode ? [] : [plugin.transport.toUpperCase(), sourceText];
-        if (plugin.toolsCount !== null && plugin.toolsCount !== undefined) metaParts.push(`${plugin.toolsCount} 个工具`);
-        const refNames = [
-          ...(plugin.envRefs || []),
-          ...Object.values(plugin.headerRefs || {}),
-        ];
-        if (refNames.length) metaParts.push(`凭据引用：${refNames.join(', ')}（不回显明文）`);
-        const desc = plugin.description || (plugin.hasPanel ? '可在会话右侧打开隔离沙箱交互面板' : '会话里的 AI 可直接调用工具，无可视化界面');
-        info.append(nameLine, el('div', 'plugin-row-desc', desc));
-        if (metaParts.length) info.append(el('div', 'plugin-row-meta', metaParts.join(' · ')));
-
-        const controls = el('div', 'plugin-row-controls');
-        if (!deviceMode) {
-          const toggleBtn = el('button', `button secondary plugin-btn-sm plugin-toggle${plugin.enabled ? ' on' : ''}`, plugin.enabled ? '已启用' : '已停用');
-          toggleBtn.type = 'button';
-          toggleBtn.setAttribute('role', 'switch');
-          toggleBtn.setAttribute('aria-checked', plugin.enabled ? 'true' : 'false');
-          toggleBtn.setAttribute('aria-label', `${plugin.name} 启用开关`);
-          toggleBtn.dataset.pluginToggle = plugin.id;
-          toggleBtn.disabled = state.busyId === plugin.id;
-          toggleBtn.addEventListener('click', () => togglePlugin(plugin.id, !plugin.enabled));
-          controls.append(toggleBtn);
-        }
-
-        if (plugin.hasPanel) {
-          const openBtn = el('button', 'button primary plugin-btn-sm', state.busyId === plugin.id ? '加载中…' : '打开面板');
-          openBtn.type = 'button';
-          openBtn.dataset.pluginOpen = plugin.id;
-          openBtn.disabled = !plugin.enabled || state.busyId === plugin.id;
-          openBtn.addEventListener('click', () => openSandboxPanel(plugin.id));
-          controls.append(openBtn);
-        }
-
-        if (!deviceMode) {
-          const discoverBtn = el('button', 'button secondary plugin-btn-sm', '检测');
-          discoverBtn.type = 'button';
-          discoverBtn.dataset.pluginDiscover = plugin.id;
-          discoverBtn.disabled = state.busyId === plugin.id;
-          discoverBtn.addEventListener('click', () => discoverPlugin(plugin.id));
-
-          const delBtn = el('button', 'button danger plugin-btn-sm', '删除');
-          delBtn.type = 'button';
-          delBtn.dataset.pluginRemove = plugin.id;
-          delBtn.disabled = state.busyId === plugin.id;
-          delBtn.addEventListener('click', () => removePlugin(plugin.id));
-          controls.append(discoverBtn, delBtn);
-        }
-
-        row.append(info, controls);
-        list.append(row);
-      }
+      if (!hasBuiltin && !deviceMode) list.append(buildBuiltinNotebooklmRow());
+      for (const plugin of state.plugins) list.append(renderPluginRow(plugin));
       body.append(list);
+      if (!state.plugins.length) {
+        const emptyBox = el('div', 'plugin-empty');
+        emptyBox.append(
+          el('p', 'subtle', '下方为你的其他插件（暂未配置）。支持一键只读导入本机 Codex / Claude Code / Antigravity 的标准 MCP 配置，跨宿主通用。'),
+        );
+        const cta = el('button', 'button secondary plugin-btn-sm', '一键导入本机配置');
+        cta.type = 'button';
+        cta.dataset.pluginImportOpen = '1';
+        cta.addEventListener('click', () => openImportDialog());
+        emptyBox.append(cta);
+        body.append(emptyBox);
+      }
     }
 
     host.replaceChildren(head, body);

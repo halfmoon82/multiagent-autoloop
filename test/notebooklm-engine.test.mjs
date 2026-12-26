@@ -1,0 +1,347 @@
+import assert from 'node:assert/strict';
+import { realpathSync, chmodSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync, closeSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { performance } from 'node:perf_hooks';
+import {
+  CAPABILITIES,
+  PolicyError,
+  assertNotebookUrl,
+  assertSafeSourceInput,
+  loadSettings,
+  requireCapability,
+  requireConsent,
+  saveSettings,
+} from '../src/plugins/notebooklm/policy.mjs';
+import { JobStore } from '../src/plugins/notebooklm/jobs.mjs';
+import { createNotebooklmService } from '../src/plugins/notebooklm/server.mjs';
+
+function tempDir(t) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nb-engine-'));
+  t.after(() => { try { rmSync(dir, { recursive: true, force: true }); } catch {} });
+  return dir;
+}
+
+async function waitFor(fn, { timeoutMs = 3000, intervalMs = 30, label = 'condition' } = {}) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    const val = await fn();
+    if (val) return val;
+    await new Promise(r => setTimeout(r, intervalMs));
+  }
+  throw new Error(`等待超时：${label}`);
+}
+
+const fakeBrowser = () => ({
+  openLoginWindow: async () => ({ pid: 12345, port: 45678 }),
+  clearLocalLogin: async () => true,
+  openPage: async () => { throw new Error('unit test should not open real page'); },
+  stop: async () => {},
+  killSync() {},
+});
+
+test('policy: consent and five independent capabilities enforce server-side', () => {
+  const settings = loadSettings('/nonexistent-nb-settings-dir-xyz');
+  assert.equal(settings.consentGiven, false);
+  for (const cap of CAPABILITIES) assert.throws(() => requireCapability(settings, cap), e => e.code === 'CONSENT_REQUIRED');
+  settings.consentGiven = true;
+  requireConsent(settings);
+  for (const cap of CAPABILITIES) requireCapability(settings, cap);
+  for (const cap of CAPABILITIES) {
+    const modified = { ...settings, capabilities: { ...settings.capabilities, [cap]: false } };
+    assert.throws(() => requireCapability(modified, cap), e => e.code === 'CAPABILITY_DISABLED');
+    for (const other of CAPABILITIES.filter(k => k !== cap)) requireCapability(modified, other);
+  }
+});
+
+test('policy: safe source input rejects dangerous protocols, secrets and oversize files', t => {
+  assert.throws(() => assertSafeSourceInput({ type: 'url', value: 'file:///etc/passwd' }), e => e.code === 'UNSAFE_SOURCE');
+  assert.throws(() => assertSafeSourceInput({ type: 'url', value: 'javascript:alert(1)' }), e => e.code === 'UNSAFE_SOURCE');
+  assert.throws(() => assertSafeSourceInput({ type: 'youtube', value: 'https://evil.example.com/watch?v=1' }), e => e.code === 'INVALID_SOURCE_URL');
+  assert.equal(assertSafeSourceInput({ type: 'youtube', value: 'https://www.youtube.com/watch?v=abc' }).type, 'youtube');
+  assert.equal(assertSafeSourceInput({ type: 'text', value: '公开资料整理' }).type, 'text');
+  const pemText = `-----BEGIN ${'RSA'} PRIVATE KEY-----\nabc\n`;
+  assert.throws(() => assertSafeSourceInput({ type: 'text', value: pemText }), e => e.code === 'UNSAFE_SOURCE');
+
+  const dir = tempDir(t);
+  const keyFile = path.join(dir, 'server.pem');
+  writeFileSync(keyFile, 'not-a-real-key');
+  assert.throws(() => assertSafeSourceInput({ type: 'file', value: keyFile }), e => e.code === 'UNSAFE_SOURCE');
+  const envFile = path.join(dir, '.env');
+  writeFileSync(envFile, 'A=1');
+  assert.throws(() => assertSafeSourceInput({ type: 'file', value: envFile }), e => e.code === 'UNSAFE_SOURCE');
+  const okFile = path.join(dir, 'notes.txt');
+  writeFileSync(okFile, 'hello');
+  assert.equal(assertSafeSourceInput({ type: 'file', value: okFile }).value, realpathSync(okFile));
+
+  const bigFile = path.join(dir, 'big.pdf');
+  const fd = openSync(bigFile, 'w');
+  ftruncateSync(fd, 101 * 1024 * 1024);
+  closeSync(fd);
+  assert.throws(() => assertSafeSourceInput({ type: 'file', value: bigFile }), /100MB/);
+  assert.throws(() => assertNotebookUrl('https://evil.example.com/notebook/abc'), e => e.code === 'INVALID_NOTEBOOK_URL');
+  assert.ok(assertNotebookUrl('https://notebook.google.com/notebook/1234abcd'));
+});
+
+test('settings persist atomically with 0600 mode in 0700 private dir', t => {
+  const dir = path.join(tempDir(t), 'private-data');
+  const s = loadSettings(dir);
+  s.consentGiven = true;
+  s.consentAt = new Date().toISOString();
+  s.capabilities.deepResearch = false;
+  saveSettings(dir, s);
+  const mode = statSync(path.join(dir, 'settings.json')).mode & 0o777;
+  assert.equal(mode, 0o600);
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  assert.equal(loadSettings(dir).capabilities.deepResearch, false);
+});
+
+test('service: all model tools reject before consent, ack required, switch interception is exact and private', async t => {
+  const dir = tempDir(t);
+  const svc = createNotebooklmService({ dataDir: path.join(dir, 'data'), browserManager: fakeBrowser(), runner: async () => ({ summaryText: 'ok', markdown: 'ok' }) });
+  t.after(() => svc.dispose());
+
+  for (const [name, args] of [
+    ['notebooklm_source_qa', { question: '总结', originSessionId: 's1' }],
+    ['notebooklm_fast_research', { topic: '课题', originSessionId: 's1' }],
+    ['notebooklm_deep_research', { topic: '课题', originSessionId: 's1' }],
+    ['notebooklm_studio_artifact', { kind: 'studioMindmap', notebookUrl: 'https://notebook.google.com/notebook/abc123', originSessionId: 's1' }],
+    ['notebooklm_studio_artifact', { kind: 'studioReport', notebookUrl: 'https://notebook.google.com/notebook/abc123', originSessionId: 's1' }],
+  ]) {
+    const r = await svc.callTool(name, args);
+    assert.equal(r.isError, true, name);
+    assert.equal(r.structuredContent.errorCode, 'CONSENT_REQUIRED');
+  }
+
+  const noAck = await svc.callTool('notebooklm_set_consent', { agree: true });
+  assert.equal(noAck.structuredContent.errorCode, 'ACKNOWLEDGEMENT_REQUIRED');
+  const consent = await svc.callTool('notebooklm_set_consent', { agree: true, acknowledged: true });
+  assert.equal(consent.structuredContent.consentGiven, true);
+
+  await svc.callTool('notebooklm_set_capability', { capability: 'deepResearch', enabled: false });
+  const blockedDeep = await svc.callTool('notebooklm_deep_research', { topic: 'AI 眼镜', originSessionId: 'sess-A' });
+  assert.equal(blockedDeep.structuredContent.errorCode, 'CAPABILITY_DISABLED');
+  const okMindmap = await svc.callTool('notebooklm_studio_artifact', { kind: 'studioMindmap', notebookUrl: 'https://notebook.google.com/notebook/abc123', originSessionId: 'sess-A' });
+  assert.equal(okMindmap.isError, undefined, JSON.stringify(okMindmap.structuredContent));
+  const calReport = await svc.callTool('notebooklm_studio_artifact', { kind: 'studioReport', notebookUrl: 'https://notebook.google.com/notebook/abc123', originSessionId: 'sess-A' });
+  assert.equal(calReport.structuredContent.errorCode, 'STUDIO_REPORT_CALIBRATION_REQUIRED');
+  await svc.callTool('notebooklm_set_capability', { capability: 'studioReport', enabled: false });
+  const offReport = await svc.callTool('notebooklm_studio_artifact', { kind: 'studioReport', notebookUrl: 'https://notebook.google.com/notebook/abc123', originSessionId: 'sess-A' });
+  assert.equal(offReport.structuredContent.errorCode, 'CAPABILITY_DISABLED');
+  await svc.callTool('notebooklm_set_capability', { capability: 'studioReport', enabled: true });
+  await svc.callTool('notebooklm_set_capability', { capability: 'studioMindmap', enabled: false });
+  const blockedMindmap = await svc.callTool('notebooklm_studio_artifact', { kind: 'studioMindmap', notebookUrl: 'https://notebook.google.com/notebook/abc123', originSessionId: 'sess-A' });
+  assert.equal(blockedMindmap.structuredContent.errorCode, 'CAPABILITY_DISABLED');
+
+  await svc.callTool('notebooklm_set_capability', { capability: 'sourceQa', enabled: true });
+  const noOrigin = await svc.callTool('notebooklm_source_qa', { question: '缺会话归属' });
+  assert.equal(noOrigin.structuredContent.errorCode, 'ORIGIN_SESSION_REQUIRED');
+});
+
+test('jobs and service: serial 1-concurrency, queue full, long report truncation, and <3s tool return', async t => {
+  const dir = tempDir(t);
+  let active = 0;
+  let maxActive = 0;
+  const gates = [];
+  const svc = createNotebooklmService({
+    dataDir: dir,
+    maxQueue: 3,
+    browserManager: fakeBrowser(),
+    runner: async job => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise(resolve => {
+        gates.push(resolve);
+        setTimeout(resolve, 500);
+      });
+      active--;
+      return { summaryText: '总结', markdown: `正文 ${'长报告内容'.repeat(6000)}` };
+    },
+  });
+  t.after(() => svc.dispose());
+  await svc.callTool('notebooklm_set_consent', { agree: true, acknowledged: true });
+
+  const t0 = performance.now();
+  const ids = [];
+  for (let i = 0; i < 3; i++) {
+    const r = await svc.callTool('notebooklm_fast_research', { topic: `课题 ${i}`, originSessionId: 'sess-1' });
+    assert.equal(r.structuredContent.status, 'queued');
+    ids.push(r.structuredContent.jobId);
+  }
+  assert.ok(performance.now() - t0 < 3000, 'enqueue must be instant');
+  const full = await svc.callTool('notebooklm_fast_research', { topic: '第四条', originSessionId: 'sess-1' });
+  assert.equal(full.structuredContent.errorCode, 'QUEUE_FULL');
+
+  await waitFor(() => gates.length >= 1, { label: 'first job started' });
+  for (const resolve of gates.splice(0)) resolve();
+  const done = await waitFor(async () => {
+    const states = await Promise.all(ids.map(id => svc.store.get(id)));
+    return states.every(j => j.status === 'succeeded') ? states : null;
+  }, { timeoutMs: 5000, label: 'serial jobs complete' });
+  assert.equal(maxActive, 1, 'must execute strictly one job at a time');
+  for (const job of done) {
+    assert.ok(job.summaryText.length <= 3500);
+    const fullMd = readFileSync(job.reportPath, 'utf8');
+    assert.ok(fullMd.length > 15000);
+    assert.equal(statSync(job.reportPath).mode & 0o777, 0o600);
+    const status = await svc.callTool('notebooklm_job_status', { jobId: job.jobId });
+    assert.equal(status.structuredContent.status, 'succeeded');
+    assert.equal(status.structuredContent.delivered, false);
+  }
+
+  // 模拟极慢 5 分钟后台任务：所有工具仍须 <3 秒返回
+  await svc.callTool('notebooklm_set_capability', { capability: 'fastResearch', enabled: false });
+  const tools = (await svc.handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' })).result.tools;
+  const sampleArgs = {
+    notebooklm_set_consent: { agree: false },
+    notebooklm_set_capability: { capability: 'sourceQa', enabled: true },
+    notebooklm_source_qa: { question: 'q', originSessionId: 's' },
+    notebooklm_studio_artifact: { kind: 'studioMindmap', notebookUrl: 'https://notebook.google.com/notebook/abc', originSessionId: 's' },
+    notebooklm_job_status: { jobId: ids[0] },
+    notebooklm_clear_local_login: { confirm: true },
+  };
+  for (const tool of tools) {
+    const start = performance.now();
+    const res = await svc.handleRpc({ jsonrpc: '2.0', id: Math.floor(Math.random() * 1e9) + 2, method: 'tools/call', params: { name: tool.name, arguments: sampleArgs[tool.name] || {} } });
+    const ms = performance.now() - start;
+    assert.ok(ms < 3000, `${tool.name} took ${ms}ms`);
+    assert.ok(Buffer.byteLength(res.result.content[0].text) <= 12000, `${tool.name} text payload too large`);
+  }
+});
+
+test('jobs: policy cancel on switch-off cancels queued and aborts running without touching completed history', async t => {
+  const dir = tempDir(t);
+  const svc = createNotebooklmService({
+    dataDir: dir,
+    browserManager: fakeBrowser(),
+    runner: async (job, { signal }) => {
+      if (job.title === '历史完成') return { summaryText: '历史摘要', markdown: '# 历史' };
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 5000);
+        signal.addEventListener('abort', () => {
+          clearTimeout(timer);
+          const e = new Error('aborted'); e.code = 'CANCELLED'; reject(e);
+        }, { once: true });
+      });
+      return { summaryText: 'should not finish' };
+    },
+  });
+  t.after(() => svc.dispose());
+  await svc.callTool('notebooklm_set_consent', { agree: true, acknowledged: true });
+  const hist = await svc.callTool('notebooklm_source_qa', { question: '历史完成', originSessionId: 's' });
+  await waitFor(async () => (await svc.store.get(hist.structuredContent.jobId))?.status === 'succeeded');
+
+  const running = await svc.callTool('notebooklm_source_qa', { question: '正在跑', originSessionId: 's' });
+  await waitFor(async () => (await svc.store.get(running.structuredContent.jobId))?.status === 'running');
+  const queued = await svc.callTool('notebooklm_source_qa', { question: '在排队', originSessionId: 's' });
+  await svc.callTool('notebooklm_set_capability', { capability: 'sourceQa', enabled: false });
+
+  await waitFor(async () => {
+    const a = await svc.store.get(running.structuredContent.jobId);
+    const b = await svc.store.get(queued.structuredContent.jobId);
+    return a.status === 'cancelled' && b.status === 'cancelled';
+  }, { label: 'policy cancellation propagated cross-process via job file' });
+  assert.equal((await svc.store.get(running.structuredContent.jobId)).errorCode, 'cancelled_by_policy');
+  assert.equal((await svc.store.get(queued.structuredContent.jobId)).errorMessage, '因开关关闭已取消');
+  assert.equal((await svc.store.get(hist.structuredContent.jobId)).status, 'succeeded');
+});
+
+test('jobs: cross-process worker lock is released on policy-cancel and stale-claim branches (regression)', async t => {
+  const dir = tempDir(t);
+  const store = new JobStore(dir);
+  // 预置一条一取到就被并发标记取消的任务（走 claimed.status !== 'running' 分支）
+  const cancelledBeforeClaim = store.enqueue({ capability: 'sourceQa', originSessionId: 's', title: '预取消', params: {} });
+  store.update(cancelledBeforeClaim.jobId, { status: 'cancelled', cancelRequested: true });
+  const svc = createNotebooklmService({
+    dataDir: dir,
+    browserManager: fakeBrowser(),
+    runner: async job => ({ summaryText: 'ran ' + job.title, markdown: 'ok' }),
+  });
+  t.after(() => svc.dispose());
+  await svc.callTool('notebooklm_set_consent', { agree: true, acknowledged: true });
+  const nextJob = await svc.callTool('notebooklm_fast_research', { topic: '锁释放后必须继续跑', originSessionId: 's' });
+  await waitFor(async () => (await svc.store.get(nextJob.structuredContent.jobId))?.status === 'succeeded', { label: 'next job runs after lock continue branch' });
+  assert.equal(existsSync(path.join(dir, '.job-worker.lock')), false, 'worker lock dir must not remain behind');
+});
+
+test('jobs: LOGIN_REQUIRED sets waiting_login and pauses queue until check_login returns ok', async t => {
+  const dir = tempDir(t);
+  let calls = 0;
+  const svc = createNotebooklmService({
+    dataDir: dir,
+    browserManager: fakeBrowser(),
+    checkLoginRunner: async () => ({ loginStatus: 'ok', pro: true, message: '已连接' }),
+    runner: async job => {
+      calls++;
+      if (calls === 1) { const e = new Error('login wall'); e.code = 'LOGIN_REQUIRED'; throw e; }
+      return { summaryText: `done-${job.jobId}`, markdown: 'done' };
+    },
+  });
+  t.after(() => svc.dispose());
+  await svc.callTool('notebooklm_set_consent', { agree: true, acknowledged: true });
+  const first = await svc.callTool('notebooklm_source_qa', { question: 'q1', originSessionId: 's' });
+  await waitFor(async () => (await svc.store.get(first.structuredContent.jobId))?.status === 'waiting_login');
+  const second = await svc.callTool('notebooklm_source_qa', { question: 'q2', originSessionId: 's' });
+  await new Promise(r => setTimeout(r, 300));
+  assert.equal((await svc.store.get(second.structuredContent.jobId)).status, 'queued', 'queue must pause after login wall');
+  const panel1 = await svc.callTool('notebooklm_panel_state');
+  assert.equal(panel1.structuredContent.queueStats.paused, true);
+
+  const checked = await svc.callTool('notebooklm_check_login');
+  assert.equal(checked.structuredContent.loginStatus, 'ok');
+  assert.equal(checked.structuredContent.pro, true);
+  await waitFor(async () => (await svc.store.get(second.structuredContent.jobId))?.status === 'succeeded', { label: 'queue resumes after login ok' });
+});
+
+test('jobs: restart recovery, delivery claim dedupe, deliveredAt exactly-once and session_unavailable retention', t => {
+  const dir = tempDir(t);
+  const store = new JobStore(dir);
+  const job = store.enqueue({ capability: 'deepResearch', originSessionId: 'sess-origin', title: '深研', params: { topic: 't' } });
+  store.update(job.jobId, { status: 'running', ownerPid: 99999991, startedAt: new Date().toISOString() });
+  const store2 = new JobStore(dir);
+  assert.equal(store2.recoverInterrupted(), 1);
+  assert.equal(store2.get(job.jobId).errorCode, 'INTERRUPTED_BY_RESTART');
+
+  const finished = store2.enqueue({ capability: 'fastResearch', originSessionId: 'sess-origin', title: '快研', params: {} });
+  store2.completeSuccess(finished.jobId, { markdown: 'full body', summaryText: 'short summary' });
+  const claimed1 = store2.claimDeliverables({ limit: 5 });
+  assert.equal(claimed1.length, 1);
+  assert.equal(store2.claimDeliverables({ limit: 5 }).length, 0, 'already-claimed job cannot be claimed twice concurrently');
+  store2.confirmDelivery({ jobId: finished.jobId, claimId: claimed1[0].deliveryClaimId, outcome: 'delivered' });
+  assert.equal(store2.claimDeliverables({ limit: 5 }).length, 0, 'delivered job must never be delivered again even after restart');
+  assert.ok(store2.get(finished.jobId).deliveredAt);
+
+  const closedJob = store2.enqueue({ capability: 'fastResearch', originSessionId: 'sess-closed', title: '已关闭会话的任务', params: {} });
+  store2.completeSuccess(closedJob.jobId, { markdown: 'body', summaryText: 'summary' });
+  const c2 = store2.claimDeliverables({ limit: 5 });
+  store2.confirmDelivery({ jobId: closedJob.jobId, claimId: c2[0].deliveryClaimId, outcome: 'session_unavailable' });
+  assert.equal(store2.claimDeliverables({ limit: 5 }).length, 0, 'session_unavailable must not keep retrying closed session');
+  assert.ok(store2.get(closedJob.jobId).summaryText, 'result remains inspectable in panel store');
+
+  const retryJob = store2.enqueue({ capability: 'fastResearch', originSessionId: 'sess-origin', title: '重试', params: {} });
+  store2.completeSuccess(retryJob.jobId, { markdown: 'body', summaryText: 'summary' });
+  const r1 = store2.claimDeliverables({ limit: 5 });
+  store2.confirmDelivery({ jobId: retryJob.jobId, claimId: r1[0].deliveryClaimId, outcome: 'retry' });
+  assert.equal(store2.claimDeliverables({ limit: 5 }).length, 1, 'retry releases claim for a later attempt');
+});
+
+test('MCP RPC: handshake, tools visibility, resource read and bound text payload', async t => {
+  const dir = tempDir(t);
+  const svc = createNotebooklmService({ dataDir: dir, browserManager: fakeBrowser(), runner: async () => ({ summaryText: 'ok' }) });
+  t.after(() => svc.dispose());
+  const init = await svc.handleRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+  assert.equal(init.result.protocolVersion, '2025-06-18');
+  const list = await svc.handleRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  const byName = new Map(list.result.tools.map(tool => [tool.name, tool]));
+  for (const name of ['notebooklm_source_qa', 'notebooklm_fast_research', 'notebooklm_deep_research', 'notebooklm_studio_artifact', 'notebooklm_job_status']) {
+    assert.deepEqual(byName.get(name)._meta.ui.visibility, ['model'], name);
+  }
+  for (const name of ['notebooklm_panel_state', 'notebooklm_set_consent', 'notebooklm_set_capability', 'notebooklm_clear_local_login']) {
+    assert.deepEqual(byName.get(name)._meta.ui.visibility, ['app'], name);
+  }
+  const read = await svc.handleRpc({ jsonrpc: '2.0', id: 3, method: 'resources/read', params: { uri: 'ui://notebooklm/panel' } });
+  assert.equal(read.result.contents[0].mimeType, 'text/html;profile=mcp-app');
+  assert.ok(read.result.contents[0].text.includes('填入当前会话输入框'));
+  assert.ok(Buffer.byteLength(read.result.contents[0].text) < 100 * 1024);
+});
