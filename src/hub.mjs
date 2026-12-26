@@ -128,6 +128,15 @@ async function rawHubRequest(config, path, { method = 'GET', body, timeout = 500
   if (auth === 'source' && !key) {
     throw new HubError(503, '缺少事件来源密钥：state/config.json 的 source.key 未配置或无效，调度事件未发送');
   }
+  // 慢请求计时（只读观察，不给中台加任何请求）：卡顿排查靠它，而不是靠猜。
+  // 阈值 HUB_SLOW_LOG_MS，默认 1500ms；只记路径与耗时，不带凭据和查询串。
+  const startedAt = Date.now();
+  const noteSlow = () => {
+    const elapsed = Date.now() - startedAt;
+    const threshold = Number(process.env.HUB_SLOW_LOG_MS) || 1500;
+    if (elapsed < threshold) return;
+    try { console.warn(`[hub] 慢请求 ${method} ${String(path).split('?')[0]} ${elapsed}ms`); } catch { /* 日志失败不影响请求 */ }
+  };
   let response;
   try {
     response = await fetch(config.hubUrl + path, {
@@ -140,8 +149,10 @@ async function rawHubRequest(config, path, { method = 'GET', body, timeout = 500
       signal: AbortSignal.timeout(timeout),
     });
   } catch (error) {
+    noteSlow();
     throw new HubError(502, `连不上 Autoloop 中台：${error.message}`);
   }
+  noteSlow();
   const text = await response.text();
   let data;
   try { data = text ? JSON.parse(text) : null; }
