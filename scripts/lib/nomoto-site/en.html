@@ -35,7 +35,7 @@
         "keywords": "ADE, Agent Development Environment, multi-agent scheduling, parallel DAG development, independent code review",
         "publisher": { "@id": "https://nomoto.socialmore.net/#organization" },
         "operatingSystem": "macOS, Linux, Android",
-        "softwareVersion": "2.5.1",
+        "softwareVersion": "2.5.2",
         "url": "https://nomoto.socialmore.net/en.html",
         "downloadUrl": "https://nomoto.socialmore.net/en.html#download",
         "codeRepository": "https://github.com/halfmoon82/multiagent-autoloop",
@@ -106,7 +106,7 @@
             "name": "Which AI coding tools and client platforms does NoMoTo support?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "On the execution side it supports ACP/CLI coding tools installed and signed in (or configured with keys) on your machine, such as Codex, Claude Code, Antigravity and WorkBuddy. The server runs on macOS and Linux (Node.js 24+). Management and decision terminals include desktop/mobile browsers, a macOS Apple Silicon desktop client (DMG) and an Android native client (APK). There is no native iOS client yet; iPhone/iPad users can do everything through the protected HTTPS web console."
+              "text": "On the execution side it supports ACP/CLI coding tools installed and signed in (or configured with keys) on your machine, such as Codex, Claude Code, Antigravity and WorkBuddy. The server runs on macOS and Linux (Node.js 24+). Management and decision terminals include desktop/mobile browsers, a macOS Apple Silicon desktop client (DMG) and an Android native client (APK). There is no native iOS client yet; Remote access from iPhone/iPad is not supported yet."
             }
           },
           {
@@ -114,7 +114,7 @@
             "name": "Is my project source code or API key uploaded to third-party servers?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "No. The NoMoTo control plane and the Agent Autoloop Hub both run on your own machine and listen only on 127.0.0.1:50761 by default. Each scheduled project's source, database, tests and deliverables stay in that project's directory and are not copied into the control plane repo; server secrets are stored only in the local runtime directory with 0600 permissions and never reach the browser, logs or the public static page."
+              "text": "Not by default. The control plane and Hub run on your own machine and listen only on 127.0.0.1:50761; project source and databases stay in their own directories and are not copied into the control-plane repo; server secrets are kept locally with 0600 permissions. If you turn on the official no-domain remote channel, traffic between your phone or other computer and the console (including session content and files you open) is forwarded through the official relay: it is encrypted in transit with HTTPS, but not end-to-end encrypted from the relay. The AI coding tools themselves talk to their model services under their own terms."
             }
           },
           {
@@ -485,7 +485,7 @@
           <strong>Connection vs delegation:</strong> remote desktop solves connection — watching the computer terminal on a small phone screen anywhere. NoMoTo solves delegation — you can close the laptop and leave the room while multiple development and review lines keep moving in the background, and finish the job with one plain-language decision card only when a human must decide.
         </div>
         <div class="links">
-          <a class="primary" href="#download">Download the release (v2.5.1)</a>
+          <a class="primary" href="#download">Download the release (v2.5.2)</a>
           <a class="star-btn" href="https://github.com/halfmoon82/multiagent-autoloop" rel="noopener">★ Star on GitHub</a>
           <a class="ghost-btn" href="#quickstart">3-minute agent-assisted install</a>
           <a class="ghost-btn" href="harness.html">Long read: why a harness above harnesses</a>
@@ -710,7 +710,7 @@
     <section id="clients" aria-labelledby="clients-title">
       <div class="wrap">
         <h2 id="clients-title">Three clients on the go, and proof by self-hosting: NoMoTo was built by this very system</h2>
-        <p class="sec-intro">This is not multi-agent orchestration on paper. NoMoTo's hundreds of mainline changes from v1.0.0 to v2.0.0+, thousands of unit, browser and desktop regression tests and 340+ decision and fix ledger entries were delivered by NoMoTo itself, scheduling agents across platforms for parallel development and independent review.</p>
+        <p class="sec-intro">This is not multi-agent orchestration on paper. NoMoTo's hundreds of mainline changes from v1.0.0 to v2.5+, thousands of unit, browser and desktop regression tests and 340+ decision and fix ledger entries were delivered by NoMoTo itself, scheduling agents across platforms for parallel development and independent review.</p>
         <div class="grid3">
           <article class="card">
             <h3>Web management console</h3>
@@ -730,7 +730,7 @@
         <div class="demo-grid">
           <article class="demo-card"><div class="demo-poster"><video class="demo-video" autoplay muted loop playsinline preload="metadata" poster="demo/clip1-dag-poster.png"><source src="demo/clip1-dag.mp4" type="video/mp4"></video><div class="demo-caption"><span>DAG + isolated worktrees</span><small>12s · muted loop</small></div></div><h4>Parallel agents</h4><p>5 DAG nodes, 3 waves, 4 isolated worktrees, live progress; the main checkout stays clean.</p></article>
           <article class="demo-card"><div class="demo-poster"><video class="demo-video" autoplay muted loop playsinline preload="metadata" poster="demo/clip2-review-poster.png"><source src="demo/clip2-review.mp4" type="video/mp4"></video><div class="demo-caption"><span>Independent review + merge gate</span><small>10s · muted loop</small></div></div><h4>Merge after non-author review</h4><p>Merged badge, P0–P3 severity, merge by reviewed commit — not a verbal “looks good”.</p></article>
-          <article class="demo-card"><div class="demo-poster"><span>Mobile decision card</span><small>Coming soon</small></div><h4>Decide away from the desk</h4><p>The phone receives a product-language decision card, you pick an option, it goes back to the console and the task continues.</p></article>
+          <article class="demo-card"><div class="demo-poster"><span>Mobile decision card</span><small>Demo video to come · feature available</small></div><h4>Decide away from the desk</h4><p>The phone receives a product-language decision card, you pick an option, it goes back to the console and the task continues.</p></article>
         </div>
       </div>
     </section>
@@ -769,7 +769,7 @@
             <h3>Two-stage, step-by-step setup</h3>
             <ol>
               <li><strong>Stage 1 · local only, no domain (works out of the box):</strong> start on macOS or Linux (Node.js 24+), listening only on <code>127.0.0.1:50761</code> by default. Without a public domain or tunnel you get full DAG scheduling, three sessions, MCP plugin management and the independent review loop in a desktop browser or the macOS client.</li>
-              <li><strong>Stage 2 · remote and mobile (when needed):</strong> bring your own domain behind HTTPS authentication (such as Cloudflare Tunnel + Access email allowlist, or a private VPN), then pair the Android app or a remote Mac client with a one-time pairing code.</li>
+              <li><strong>Stage 2 · remote and mobile (when needed):</strong> turn on the official no-domain remote channel under “device authorisation” in the web console (no domain or external account), then pair the Android app or a remote Mac client with a same-Wi-Fi 6-digit code, a QR code or a pasted backup binding code.</li>
             </ol>
           </article>
           <article class="card">
@@ -777,7 +777,7 @@
             <ul>
               <li><strong>Single-machine, single-user control plane; never expose the port bare:</strong> do not expose the local listening port to the internet before adding authentication and HTTPS.</li>
               <li><strong>Secrets never go into chat:</strong> third-party API keys and push secrets are written by the user in a terminal into local config with <code>0600</code> permissions, never pasted into session messages.</li>
-              <li><strong>Client coverage:</strong> mobile currently ships a signed Android APK (<strong>no native iOS client yet</strong>; iPhone/iPad users use the protected HTTPS web console); macOS desktop currently ships an Apple Silicon (arm64) DMG.</li>
+              <li><strong>Client coverage:</strong> mobile currently ships a signed Android APK (<strong>no native iOS client yet</strong>; remote access from iPhone/iPad is not supported yet); macOS desktop currently ships an Apple Silicon (arm64) DMG.</li>
               <li><strong>Merge ≠ automatic release; no moving private chats across tools:</strong> a reviewed merge never triggers deployment, release or production rule changes; switching AI hosts hands off through landed docs and the ledger, never by copying private session history across platforms.</li>
             </ul>
           </article>
@@ -824,11 +824,11 @@ Please read docs/install/playbook.md, check my local environment and ports first
           </details>
           <details class="faq-item">
             <summary>6. Which AI tools and operating systems are supported? Can I use an iPhone?</summary>
-            <p>The execution side supports locally configured coding agents such as Codex, Claude Code, Antigravity and WorkBuddy; the console server runs on macOS and Linux (Node.js 24+); terminals include the web console, a macOS Apple Silicon desktop app (DMG) and an Android client (APK). There is no native iOS app yet; iPhone and iPad users get full viewing and decisions through the protected HTTPS web console.</p>
+            <p>The execution side supports locally configured coding agents such as Codex, Claude Code, Antigravity and WorkBuddy; the console server runs on macOS and Linux (Node.js 24+); terminals include the web console, a macOS Apple Silicon desktop app (DMG) and an Android client (APK). Remote access from iPhone/iPad is not supported yet.</p>
           </details>
           <details class="faq-item">
             <summary>7. Do my project source code and API keys go over the internet or get collected?</summary>
-            <p>No. NoMoTo runs on your own machine and binds only to the loopback address <code>127.0.0.1:50761</code> by default; project code and databases stay in their own directories and are not copied into the control plane; secrets are kept in a local runtime directory outside the repo (<code>0600</code> permissions), and neither the public page nor the first-release clients embed any background usage telemetry.</p>
+            <p>Not by default. The control plane and Hub run on your own machine and listen only on <code>127.0.0.1:50761</code>; project source and databases stay in their own directories and are not copied into the control-plane repo; server secrets are kept locally with 0600 permissions. If you turn on the official no-domain remote channel, traffic between your phone or other computer and the console (including session content and files you open) is forwarded through the official relay: it is encrypted in transit with HTTPS, but not end-to-end encrypted from the relay. The AI coding tools themselves talk to their model services under their own terms.</p>
           </details>
           <details class="faq-item">
             <summary>8. After a PR merges automatically, will it deploy to production or restart services for me?</summary>
@@ -863,21 +863,21 @@ Please read docs/install/playbook.md, check my local environment and ports first
         </p>
         <div class="pkg-list">
           <div class="pkg-card">
-            <strong>Console server v2.5.1 (macOS / Linux · requires Node.js 24+ and a local Agent Autoloop runtime directory)</strong>
+            <strong>Console server v2.5.2 (macOS / Linux · requires Node.js 24+ and a local Agent Autoloop runtime directory)</strong>
             <p>
-              <a href="https://dl.nomoto.socialmore.net/releases/v2.5.1/multiagent-autoloop-2.5.1.tar.gz">Download multiagent-autoloop-2.5.1.tar.gz</a> (4.4 MB) ·
-              <a href="https://dl.nomoto.socialmore.net/releases/v2.5.1/SHA256SUMS-2.5.1" aria-label="Console SHA-256 checksum file">SHA-256 checksum file</a> ·
-              <a href="https://dl.nomoto.socialmore.net/releases/v2.5.1/manifest.json">manifest.json</a> (59 KB) ·
-              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v2.5.1" aria-label="Console v2.5.1 GitHub backup and release notes" rel="noopener">GitHub backup and release notes</a>
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.5.2/multiagent-autoloop-2.5.2.tar.gz">Download multiagent-autoloop-2.5.2.tar.gz</a> (4.4 MB) ·
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.5.2/SHA256SUMS-2.5.2" aria-label="Console SHA-256 checksum file">SHA-256 checksum file</a> ·
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.5.2/manifest.json">manifest.json</a> (59 KB) ·
+              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v2.5.2" aria-label="Console v2.5.2 GitHub backup and release notes" rel="noopener">GitHub backup and release notes</a>
             </p>
-            <p><small>SHA-256: <code data-console-checksum style="word-break:break-all">8f7acfae9a00ed2f3942901875c1abcb9a02700a5e91b703874dd754d65f2b12</code></small></p>
+            <p><small>SHA-256: <code data-console-checksum style="word-break:break-all">0000000000000000000000000000000000000000000000000000000000000000</code></small></p>
             <p>
-              <a href="https://dl.nomoto.socialmore.net/releases/v2.5.1/playbook.md">Install playbook playbook.md</a> (86 KB) ·
-              <a href="https://dl.nomoto.socialmore.net/releases/v2.5.1/nomoto-install-docs-2.5.1.zip">Full install docs zip</a> (87 KB)
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.5.2/playbook.md">Install playbook playbook.md</a> (86 KB) ·
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.5.2/nomoto-install-docs-2.5.2.zip">Full install docs zip</a> (87 KB)
             </p>
             <p class="sec-intro" style="margin-top:.5rem">
-              Previous version v2.5.0: <a href="https://dl.nomoto.socialmore.net/releases/v2.5.0/multiagent-autoloop-2.5.0.tar.gz">tar.gz</a> ·
-              <a href="https://dl.nomoto.socialmore.net/releases/v2.5.0/SHA256SUMS-2.5.0">SHA-256 checksum</a>
+              Previous version v2.5.1: <a href="https://dl.nomoto.socialmore.net/releases/v2.5.1/multiagent-autoloop-2.5.1.tar.gz">tar.gz</a> ·
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.5.1/SHA256SUMS-2.5.1">SHA-256 checksum</a>
             </p>
             <p class="sec-intro" style="margin-top:.5rem">
               v2.0.0 archive: <a href="https://dl.nomoto.socialmore.net/releases/v2.0.0/multiagent-autoloop-2.0.0.tar.gz">tar.gz</a> ·
@@ -885,32 +885,32 @@ Please read docs/install/playbook.md, check my local environment and ports first
             </p>
           </div>
           <div class="pkg-card">
-            <strong>Android decision client v2.5.1 (signed APK · lock-screen long-form notifications, voice instructions, decision cards and verified artifact downloads)</strong>
+            <strong>Android decision client v2.5.2 (signed APK · lock-screen long-form notifications, voice instructions, decision cards and verified artifact downloads)</strong>
             <p>
-              <a href="https://dl.nomoto.socialmore.net/releases/app-v2.5.1/nomoto-2026-12-25-v2.5.1.apk">Download nomoto-2026-12-25-v2.5.1.apk</a> (5.3 MB) ·
-              <a href="https://dl.nomoto.socialmore.net/releases/app-v2.5.1/nomoto-2026-12-25-v2.5.1.apk.sha256" aria-label="Android APK SHA-256 checksum file">SHA-256 checksum file</a> ·
-              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/app-v2.5.1" aria-label="Android client GitHub backup and release notes" rel="noopener">GitHub backup and release notes</a>
+              <a href="https://dl.nomoto.socialmore.net/releases/app-v2.5.2/nomoto-2026-12-26-v2.5.2.apk">Download nomoto-2026-12-26-v2.5.2.apk</a> (5.3 MB) ·
+              <a href="https://dl.nomoto.socialmore.net/releases/app-v2.5.2/nomoto-2026-12-26-v2.5.2.apk.sha256" aria-label="Android APK SHA-256 checksum file">SHA-256 checksum file</a> ·
+              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/app-v2.5.2" aria-label="Android client GitHub backup and release notes" rel="noopener">GitHub backup and release notes</a>
             </p>
-            <p><small>SHA-256: <code style="word-break:break-all">4f234cbb03ba41c8d1a8a8948e08160cba8619365d7997f5b700d8d0550c73fe</code></small></p>
+            <p><small>SHA-256: <code style="word-break:break-all">0000000000000000000000000000000000000000000000000000000000000000</code></small></p>
             <p class="sec-intro" style="margin-top:.5rem">
-              Previous version v2.5.0: <a href="https://dl.nomoto.socialmore.net/releases/app-v2.5.0/nomoto-2026-12-24-v2.5.0.apk">signed APK</a> ·
-              <a href="https://dl.nomoto.socialmore.net/releases/app-v2.5.0/nomoto-2026-12-24-v2.5.0.apk.sha256">SHA-256 checksum</a>
+              Previous version v2.5.1: <a href="https://dl.nomoto.socialmore.net/releases/app-v2.5.1/nomoto-2026-12-25-v2.5.1.apk">signed APK</a> ·
+              <a href="https://dl.nomoto.socialmore.net/releases/app-v2.5.1/nomoto-2026-12-25-v2.5.1.apk.sha256">SHA-256 checksum</a>
             </p>
             <p class="sec-intro" style="margin-top:.5rem">
               Earlier version v2.1.0: <a href="https://dl.nomoto.socialmore.net/releases/app-v2.1.0/nomoto-2026-12-13-v2.1.0.apk">signed APK</a>
             </p>
           </div>
           <div class="pkg-card">
-            <strong>macOS desktop client v2.5.1 (Apple Silicon arm64 · macOS 13 or later · multiple console tabs kept alive, Keychain isolation and Electron 42 notifications & unread menu bar)</strong>
+            <strong>macOS desktop client v2.5.2 (Apple Silicon arm64 · macOS 13 or later · multiple console tabs kept alive, Keychain isolation and Electron 42 notifications & unread menu bar)</strong>
             <p>
-              <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.5.1/NoMoTo-2.5.1-macOS-arm64.dmg">Download NoMoTo-2.5.1-macOS-arm64.dmg</a> (129.1 MB) ·
-              <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.5.1/NoMoTo-2.5.1-macOS-arm64.dmg.sha256" aria-label="macOS DMG SHA-256 checksum file">SHA-256 checksum file</a> ·
-              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/desktop-v2.5.1" aria-label="Mac client GitHub backup and release notes" rel="noopener">GitHub backup and release notes</a>
+              <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.5.2/NoMoTo-2.5.2-macOS-arm64.dmg">Download NoMoTo-2.5.2-macOS-arm64.dmg</a> (129.1 MB) ·
+              <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.5.2/NoMoTo-2.5.2-macOS-arm64.dmg.sha256" aria-label="macOS DMG SHA-256 checksum file">SHA-256 checksum file</a> ·
+              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/desktop-v2.5.2" aria-label="Mac client GitHub backup and release notes" rel="noopener">GitHub backup and release notes</a>
             </p>
-            <p><small>SHA-256: <code style="word-break:break-all">148de7510f6462d7a0f451d83763ecac2b89fb194d5367d5f77d7994a11a712a</code></small></p>
+            <p><small>SHA-256: <code style="word-break:break-all">0000000000000000000000000000000000000000000000000000000000000000</code></small></p>
             <p class="sec-intro" style="margin-top:.5rem">
-              Previous version v2.5.0: <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.5.0/NoMoTo-2.5.0-macOS-arm64.dmg">DMG</a> ·
-              <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.5.0/NoMoTo-2.5.0-macOS-arm64.dmg.sha256">SHA-256 checksum</a>
+              Previous version v2.5.1: <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.5.1/NoMoTo-2.5.1-macOS-arm64.dmg">DMG</a> ·
+              <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.5.1/NoMoTo-2.5.1-macOS-arm64.dmg.sha256">SHA-256 checksum</a>
             </p>
             <p class="sec-intro" style="margin-top:.5rem">
               Earlier version v2.1.0: <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.1.0/NoMoTo-2.1.0-macOS-arm64.dmg">DMG</a>
@@ -920,7 +920,7 @@ Please read docs/install/playbook.md, check my local environment and ports first
         <div class="links">
           <a class="primary" href="https://github.com/halfmoon82/multiagent-autoloop/releases" rel="noopener">View all GitHub Releases</a>
           <a class="star-btn" href="https://github.com/halfmoon82/multiagent-autoloop" rel="noopener">★ Star the repo on GitHub</a>
-          <a class="ghost-btn" href="https://dl.nomoto.socialmore.net/releases/v2.5.0/playbook.md">Read the agent install playbook (playbook.md)</a>
+          <a class="ghost-btn" href="https://dl.nomoto.socialmore.net/releases/v2.5.2/playbook.md">Read the agent install playbook (playbook.md)</a>
         </div>
       </div>
     </section>

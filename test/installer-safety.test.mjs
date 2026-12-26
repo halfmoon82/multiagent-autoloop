@@ -78,11 +78,10 @@ test('所选 Gemini/OpenCode/Qwen 的正式 command 执行者可识别，认证�
   }
 });
 
-test('安装步骤先完成初始化再保存所选平台，公网路由先受 Access 保护', () => {
+test('安装步骤先完成初始化再保存所选平台', () => {
   const text = readFileSync(new URL('../docs/install/playbook.md', import.meta.url), 'utf8');
   const selection = text.slice(text.indexOf('### 1.1a'), text.indexOf('### 1.2'));
   assert.doesNotMatch(selection, /在 `config\.json` 以 `selectedPlatforms/);
-  assert.match(text, /先完成.*Access.*再.*(?:启动|启用).*隧道/s);
 });
 
 test('安装手册不将配置文件存在等同于初始化完成', () => {
@@ -240,47 +239,6 @@ test('半初始化、未知选择、未取得内核时拒绝，修复后从原�
   const restored = readFileSync(configFile, 'utf8');
   assert.notEqual(runStep('save-selection', [root, '[{"id":"unknown"}]']).status, 0);
   assert.equal(readFileSync(configFile, 'utf8'), restored);
-});
-
-test('loopback 假 Cloudflare：保护未确认、网络失败、假 200/302/401/404 都不能启用真实路由', async t => {
-  const code = snippet('access-gate');
-  const root = lab(t);
-  const active = path.join(root, 'cloudflared.yml');
-  const candidate = path.join(root, 'cloudflared.ready.yml');
-  const denied = 'ingress:\n  - service: http_status:403\n';
-  const real = 'ingress:\n  - service: http://127.0.0.1:50761\n';
-  writeFileSync(active, denied, { mode: 0o600 });
-  writeFileSync(candidate, real, { mode: 0o600 });
-  let mode = 200;
-  let originRequests = 0;
-  const server = http.createServer((req, res) => {
-    if (req.url === '/real-console') originRequests++;
-    res.writeHead(mode, { connection: 'close', ...(mode === 302 ? { location: 'https://wrong.example/login' } : mode === 307 ? { location: 'https://team.cloudflareaccess.com/cdn-cgi/access/login/app' } : {}) });
-    res.end();
-  });
-  const url = await listen(server);
-  const gate = () => new Promise(resolve => {
-    // Async child keeps this loopback server responsive.
-    import('node:child_process').then(({ execFile }) => {
-      const child = execFile(process.execPath, ['--input-type=module', '-', url, active, candidate], { env: { PATH: process.env.PATH } }, error => resolve(error ? error.code : 0));
-      child.stdin.end(code);
-    });
-  });
-  try {
-    for (mode of [200, 302, 401, 404]) {
-      assert.notEqual(await gate(), 0, String(mode));
-      assert.equal(readFileSync(active, 'utf8'), denied);
-    }
-    mode = 307;
-    assert.equal(await gate(), 0);
-    assert.equal(readFileSync(active, 'utf8'), real);
-    assert.equal(statSync(active).mode & 0o777, 0o600);
-    writeFileSync(active, denied);
-    writeFileSync(candidate, real);
-    assert.equal(originRequests, 0, 'gate must not visit a real console route');
-  } finally { await close(server); }
-  assert.notEqual(await gate(), 0, 'network failure must keep route disabled');
-  assert.equal(readFileSync(active, 'utf8'), denied);
 });
 
 test('APK 与控制台发布分开定位，不声称控制台包含 APK 校验和', () => {

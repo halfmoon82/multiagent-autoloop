@@ -23,7 +23,7 @@
 | 新增项目或修改平台设置 | 重新读取项目列表与平台设置，按 1.9 检查和补接线；未纳入的本地 Git 仓库在顶栏「管理项目 → 扫描本地项目」中多选后点「一键导入 NoMoTo」加入（自动配齐后台规则；若仅规则接线未完成则保留项目并点「补齐规则接线」单独重试），移出会记入 `removed`，不再自动带回 | 新项目与历史项目遵守同一工作区契约；DAG 开发/审阅含启用的分档路由，无重复消费者 |
 | 只有单轮 CLI 能力的平台 | 按七平台表登记 command，并明确 adapter:none 的能力范围 | 单轮任务可用不计为普通/设计/调度持续会话通过；不为凑全链路安装用户未选的平台 |
 
-阶段一交付前执行接线教程 §3–6：可丢弃项目内写入、跨区允许/拒绝与原操作续接、未批准设计零写、实际 Hub 派发、容量并行验证。最小真实推理和试写须处于用户授权范围；未授权则单列待验，不能拿 doctor 或假服务替代。阶段二独立记录 HTTPS、设备绑定、手机实际收到通知和答同卡，未连接手机就报告未验。
+阶段一交付前执行接线教程 §3–6：可丢弃项目内写入、跨区允许/拒绝与原操作续接、未批准设计零写、实际 Hub 派发、容量并行验证。最小真实推理和试写须处于用户授权范围；未授权则单列待验，不能拿 doctor 或假服务替代。阶段二独立记录远程通道、设备绑定、手机实际收到通知和答同卡，未连接手机就报告未验。
 
 向用户交付当前安装的版本、稳定目录、监听来源、所选平台及支持范围、项目绑定、容量、事件消费者、真实许可和派发结果，以及尚未通过的项和恢复位置。不要只回复“安装成功”。
 
@@ -31,7 +31,7 @@
 2. **全程可重入。** 任何时候中断后重新开始，从第一步起逐步跑「验证」：已通过的步骤直接跳过，不重复动作、不覆盖用户已有文件。每步动作都写成「已存在就不动」。
 3. **不留半成品。** 写文件一律「临时文件 + rename」；失败就删临时文件，原文件保持不变。
 4. **凭据纪律（硬约束）。**
-   - 凭据（宿主密钥 `owner`、Cloudflare API Token）**只能由用户本人在自己的终端窗口运行 `scripts/secret-write.mjs` 输入**。该脚本隐藏输入、二次确认、写入 0600 文件，值不出现在输出、日志、进程参数与 shell history。
+   - 凭据（宿主密钥 `owner` 等）**只能由用户本人在自己的终端窗口运行 `scripts/secret-write.mjs` 输入**。该脚本隐藏输入、二次确认、写入 0600 文件，值不出现在输出、日志、进程参数与 shell history。
    - **禁止**让用户把凭据贴进聊天；用户主动贴了也不要转写，告诉对方「这段已进聊天记录，请到原平台作废换新，再用 secret-write 写入新值」。
    - 你自己**不读取、不打印**凭据文件内容（不 `cat`、不 `echo`）。验证凭据存在只用本文给出的「只看有没有、不输出值」命令。
    - 你的命令工具通常没有交互终端，不能代用户跑 secret-write：把完整命令给用户，请对方在**自己的终端窗口**执行。
@@ -43,7 +43,7 @@
 | 阶段 | 次数上限 | 交互点 |
 | --- | --- | --- |
 | 阶段一（本机网页版） | **≤ 6 次** | ① 启动指令 ② 选择要安装/使用的平台 ③ 上游内核获取授权 ④ 用户在自己终端写入宿主密钥（已生成时跳过）⑤ 确认精确模型 ID ⑥ 确认 Git 项目根目录 |
-| 阶段二（公网 + 手机 App） | 按需，逐项标注 | 提供域名与登录邮箱、`cloudflared` 浏览器授权、写入 Cloudflare Token、手机安装 App 并扫码 |
+| 阶段二（远程 + 手机 App） | 按需，逐项标注 | 开启官方远程通道（外部授权）、手机安装 App 并扫码 |
 
 阶段一除这 6 次外不得再打扰用户；平台选择、模型确认和项目路径预览可以合并在一次交互中完成。
 
@@ -451,7 +451,7 @@ node scripts/install-pr-review-wiring.mjs --project "$PROJECT_DIR" --console-dir
 - 原生 Hub 规则的静态 `cwd` 不是用户项目绑定；受控桥必须验证事件项目/节点 worktree 后作为实际会话工作区。不能为通过检查擅自改变执行者权限，现有自定义规则不覆盖或删除。
 - doctor 中出现「需本人核实登录」或「ACP 握手未验证」时，保留为未验收状态，不把它改写成平台可用；ACP `initialize` 仅核验协议适配，不代表认证或模型调用成功。只对用户实际选择的平台逐项检查。
 - **失败修复**：按每个 `✗` 项下的「修复：」处理，回到对应步骤，修好后重跑本步。
-- **交付**：告诉用户「本机控制台已可用：http://127.0.0.1:50761（只有这台电脑能打开）。要连接手机 App 或另一台 Mac 客户端，可直接在网页『设备授权管理』开启官方免域名远程通道（无需域名、无需外部账号、支持同 Wi-Fi 6 位码 / 扫码 / 一键复制粘贴三合一绑定）；已有自有域名和 Cloudflare 账号时，也可以让我按阶段二路线 B 配置自有域名入口。」
+- **交付**：告诉用户「本机控制台已可用：http://127.0.0.1:50761（只有这台电脑能打开）。要连接手机 App 或另一台 Mac 客户端，可直接在网页『设备授权管理』开启官方免域名远程通道（无需域名、无需外部账号、支持同 Wi-Fi 6 位码 / 扫码 / 一键复制粘贴三合一绑定）」
 
 ### 1.9a 新用户装完后的第一次使用说明（交付时用人话讲清）
 
@@ -466,9 +466,11 @@ node scripts/install-pr-review-wiring.mjs --project "$PROJECT_DIR" --console-dir
 
 ---
 
-## 阶段二：远程连接 + 手机 App / Mac 客户端（路线 A 官方免域名通道 ｜ 路线 B 自有域名 + Cloudflare）
+## 阶段二：远程连接 + 手机 App / Mac 客户端（官方免域名通道）
 
-### 2.0 路线 A（推荐，零域名零外部账号）：官方免域名内嵌应用级 VPN + 三合一绑定
+> 本手册不再提供新的自有域名接入步骤；此前已按自有域名配置好的服务端与网页访问配置不要改动；但 Android App 自 v2.5.0 起已停用旧的自有域名连接，手机需按下文重新绑定。
+
+### 2.0 官方免域名内嵌应用级 VPN + 三合一绑定
 
 - **适用**：不想买域名、不想注册 Cloudflare/第三方 VPN 账号，只装 NoMoTo 应用本身即可连接本机控制台（**不装第二个软件、不占系统全局 VPN**）。
 - **安全边界**：本机控制台仍**严格只监听 `127.0.0.1`**；内置通道桥（`src/app-vpn.mjs`）仅回环转发经设备独立凭证鉴权的 `/api/mobile/*` 请求（强制带 `x-app-vpn-forward: 1` 隔离守卫，严禁访问 `/api/devices` 等管理后台路由）；局域网发现与配对端口（`src/wifi-pair.mjs`）**仅在点击生成绑定后的 10 分钟显式窗口内临时开启**，到期/兑换成功/6 位对位码连错满 3 次立即关闭归零，全程采用 X25519 + 6 位码 HKDF-SHA256 / AES-256-GCM 加密信封交换，**零明文设备令牌**；解绑设备 1 秒内主动掐断活跃通道流并吊销票据。
@@ -488,186 +490,30 @@ node scripts/install-pr-review-wiring.mjs --project "$PROJECT_DIR" --console-dir
      - **方式 ① 同 Wi-Fi 自动发现 + 6 位对位码（免扫码、免复制）**：手机 App 或另一台 Mac 客户端点「扫描同 Wi-Fi」，输入电脑屏幕上的 **6 位一次性对位码** 点「6 位码一键绑定」——**一次配对同时开通局域网直连与外网应用级 VPN 凭证**，出门切 5G 无缝续连且共享同一稳定控制台分区（`con_<sha256(peerId)前16位>`，草稿与令牌不丢失）。
      - **方式 ② 相机扫码 / 相册截图识别**：对准电脑屏幕二维码或选截图完成绑定。
      - **方式 ③ 跨网无相机设备「一键复制 → 粘贴连接」**：点电脑页面备用绑定码旁的「一键复制」（完整 `autoloop://bind?route=...&peer=...&fp=...&token=...` 寻址串），在无相机 Mac 台式机或平板点「粘贴完整备用绑定码连接」一步直连。
-  3. 绑定后客户端顶栏与设置页如实展示四态链路：**`点对点直连` / `官方兜底中转` / `目标电脑离线` / `自有域名`**；弱网或断连时保留主界面与未提交草稿，仅在顶部展示非阻塞重连横幅。
+  3. 绑定后客户端顶栏与设置页如实展示四态链路：**`点对点直连` / `官方兜底中转` / `目标电脑离线`**（存量自有域名环境另显示 `自有域名`）；弱网或断连时保留主界面与未提交草稿，仅在顶部展示非阻塞重连横幅。
 
 ---
 
-### 路线 B（兼容保留）：自有域名 HTTPS + Cloudflare Access
-
-前提：阶段一 1.9 通过；域名已托管在用户自己的 Cloudflare 账号。**不替用户注册或购买域名、Cloudflare 账号。**
-
-结构：`手机/浏览器 → https://<publicHost>（Cloudflare Access 登录）→ cloudflared 隧道 → http://127.0.0.1:50761`。控制台仍只监听 127.0.0.1，公网 HTTPS 终结与访问控制全部由 Cloudflare 承担。
-
-### 2.1 配置 publicHost【用户交互：提供域名与登录邮箱（部署目标 + 外部授权）】
-
-- **动作**：一次问齐两件事：①控制台要用的子域名（如 `console.example.com`）；②允许登录的邮箱（Cloudflare Access 只放行这些邮箱）。然后把 `publicHost` 写进 config.json（保留其他字段、不输出内容）：
-  ```bash
-  node -e '
-    const fs=require("fs"),p=require("path"),f=p.join(process.env.AGENT_AUTOLOOP_HOME,"config.json"),t=f+".tmp";
-    const c=JSON.parse(fs.readFileSync(f,"utf8"));c.publicHost=process.argv[1];
-    fs.writeFileSync(t,JSON.stringify(c,null,2)+"\n",{mode:0o600});fs.renameSync(t,f);' "console.example.com"
-  ```
-  `publicHost` 只能是**单个小写域名**：无 `https://`、无端口、无路径、无通配符。然后**重启控制台**（config.json 只在启动时读取）：用管理后台「重启控制台」或 `node scripts/service-restart.mjs restart --target console`（[runtime-lifecycle §4 安全重启](skills/configuring-runtime/runtime-lifecycle.md)）；不要在控制台会话里裸执行 bootout。
-- **验证**：`CHECK --public public-host`。
-- **失败修复**：`publicHost 不合法` → 改成纯小写域名重写。控制台日志出现 `[config] publicHost 非法…已忽略` → 同上，改好后再重启。
-
-### 2.2 写入 Cloudflare API Token【用户交互：用户在自己终端写入（凭据）】
-
-- **动作**：请用户在 Cloudflare 后台创建一个 API Token，权限仅需：`Account · Access: Apps and Policies · Edit`（以及用户希望你通过 API 管理 DNS 时加 `Zone · DNS · Edit`，限定到该域名）。然后把下面命令发给用户，在**自己的终端窗口**执行：
-  ```bash
-  cd "<本发布包绝对路径>" && AGENT_AUTOLOOP_HOME="<运行目录绝对路径>" node scripts/secret-write.mjs cloudflare-token
-  ```
-  成功输出 `已写入 secrets/cloudflare-token`（文件 0600，目录 0700）。
-- **验证（只看有没有，不输出值）**：
-  ```bash
-  test -s "$AGENT_AUTOLOOP_HOME/secrets/cloudflare-token" && echo ok
-  ```
-- **使用方式（不让值进入命令行参数与输出）**：只在请求头内使用文件中的 token，禁止 `set -x` 或输出原始响应。用下列有超时的验证区分网络问题与明确认证拒绝：
-  ```bash
-  node --input-type=module <<'JS'
-  import fs from 'node:fs';
-  import path from 'node:path';
-  try {
-    const token = fs.readFileSync(path.join(process.env.AGENT_AUTOLOOP_HOME, 'secrets/cloudflare-token'), 'utf8').trim();
-    const response = await fetch('https://api.cloudflare.com/client/v4/user/tokens/verify', { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(8000), redirect: 'error' });
-    const result = await response.json().catch(() => null);
-    const ok = response.status === 200 && result?.success === true && result.result?.status === 'active';
-    console.log(ok ? 'token 已核实有效' : response.status === 401 ? '远端明确拒绝认证，需本人核实账号凭据' : response.status === 403 ? '远端拒绝权限，核对授权范围，不推断 token 过期' : '远端未能确认，请保留凭据并检查服务响应');
-    process.exitCode = ok ? 0 : 1;
-  } catch { console.error('文件或网络不可用，认证状态未知；不注销或轮换凭据'); process.exitCode = 1; }
-  JS
-  ```
-  需 bash 或 zsh。其他 Cloudflare API 请求也从文件构造请求头，不把凭据拼到进程参数或回显中。
-- **失败修复**：secret-write 报错同 1.5；网络、超时、限流、服务器错误、非 JSON 都保留 unknown，先修复连通性。只有远端明确认证拒绝才请本人核实登录或 token；作废/重建须本人另行授权，不自动轮换。
-
-### 2.3 建 cloudflared 隧道【用户交互：浏览器授权 cloudflared（外部授权）】
-
-- **动作**：
-  1. 安装 cloudflared（macOS：`brew install cloudflared`；Linux：按 Cloudflare 官方文档用发行版包）。
-  2. `cloudflared tunnel login`：会打开浏览器，请用户选中该域名并授权（证书由 cloudflared 自己存到 `~/.cloudflared/`，不经过聊天）。已有 `~/.cloudflared/cert.pem` 就跳过。
-  3. 建隧道并绑域名（同名隧道已存在就复用，不重复建）：
-     ```bash
-     cloudflared tunnel list | grep -q ' autoloop-console ' || cloudflared tunnel create autoloop-console
-     cloudflared tunnel route dns autoloop-console "<publicHost>"
-     ```
-  4. 以 [examples/cloudflared.example.yml](../../examples/cloudflared.example.yml) 为模板准备两份配置：**首次启动的** `$AGENT_AUTOLOOP_HOME/cloudflared.yml` 把所有 ingress 的 `service` 都设为 `http_status:403`（含末尾兜底），绝不指向真实控制台；候选 `cloudflared.ready.yml` 才填真实控制台地址，暂不使用。已有隧道先核对服务来源和活动路由，不覆盖其他用途配置。doctor 按顺序查找 `$AGENT_AUTOLOOP_HOME/cloudflared.yml`、`~/.cloudflared/config.yml`、`/etc/cloudflared/config.yml`，用第一个存在的文件；不删除其他隧道配置。
-  5. 先完成 2.4 的 Access 应用和策略配置，再仅以前台拒绝配置启动隧道：`cloudflared tunnel --config "$AGENT_AUTOLOOP_HOME/cloudflared.yml" run`。在另一终端执行 2.4 的保护验证；策略未确认、网络失败或结果未知时保持拒绝配置，**不能启动真实控制台路由或常驻服务**。确认后才停止这个临时隧道，将已验证的候选配置切为活动配置，前台重启验证。整个中途失败过程最多暴露固定 403，不会暴露控制台。
-  6. 设为常驻（开机/登录后自动起、崩溃自动拉起）。**不要用 `cloudflared service install`**：它不带 `--config`，只读默认位置 `~/.cloudflared/config.yml`（Linux 还要求 `/etc/cloudflared/`），读不到第 4 步写的配置，隧道起不来，而 doctor 的 `tunnel-config` 照样会通过。改用下面的包装，显式指定配置文件（已装好就跳过，可重入；运行目录路径不要含空格，systemd 的 `ExecStart` 不加引号）：
-     - macOS（launchd，当前用户登录后运行）：
-       ```bash
-       L="$HOME/Library/LaunchAgents/com.agent-autoloop.cloudflared.plist"; CF="$(command -v cloudflared)"
-       launchctl print "gui/$(id -u)/com.agent-autoloop.cloudflared" >/dev/null 2>&1 || {
-         mkdir -p "$HOME/Library/LaunchAgents" "$AGENT_AUTOLOOP_HOME/logs" && cat > "$L.tmp" <<EOF && mv "$L.tmp" "$L" && launchctl bootstrap "gui/$(id -u)" "$L"
-       <?xml version="1.0" encoding="UTF-8"?>
-       <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-       <plist version="1.0"><dict>
-         <key>Label</key><string>com.agent-autoloop.cloudflared</string>
-         <key>ProgramArguments</key><array>
-           <string>$CF</string><string>tunnel</string><string>--config</string><string>$AGENT_AUTOLOOP_HOME/cloudflared.yml</string><string>run</string>
-         </array>
-         <key>RunAtLoad</key><true/>
-         <key>KeepAlive</key><true/>
-         <key>StandardErrorPath</key><string>$AGENT_AUTOLOOP_HOME/logs/cloudflared.log</string>
-       </dict></plist>
-       EOF
-       }
-       ```
-       改了配置文件后重启：`launchctl kickstart -k "gui/$(id -u)/com.agent-autoloop.cloudflared"`。
-     - Linux（systemd 用户服务）：
-       ```bash
-       U="$HOME/.config/systemd/user/agent-autoloop-cloudflared.service"; CF="$(command -v cloudflared)"
-       test -e "$U" || { mkdir -p "$(dirname "$U")" && cat > "$U.tmp" <<EOF && mv "$U.tmp" "$U"; }
-       [Unit]
-       Description=agent-autoloop console tunnel
-       After=network-online.target
-       [Service]
-       ExecStart=$CF tunnel --config $AGENT_AUTOLOOP_HOME/cloudflared.yml run
-       Restart=always
-       RestartSec=5
-       [Install]
-       WantedBy=default.target
-       EOF
-       systemctl --user daemon-reload && systemctl --user enable --now agent-autoloop-cloudflared
-       ```
-       要在用户未登录时也运行，需 `loginctl enable-linger "$USER"`（部分系统要 sudo；做不到时如实告诉用户「电脑登录后隧道才在线」）。改了配置文件后重启：`systemctl --user restart agent-autoloop-cloudflared`。
-- **验证**：常驻进程在跑且用的是本配置（macOS：`launchctl print "gui/$(id -u)/com.agent-autoloop.cloudflared" | grep -q 'state = running' && echo ok`；Linux：`systemctl --user is-active agent-autoloop-cloudflared`），再 `CHECK --public tunnel-config` 与 `CHECK --public public-reachable`。
-- **失败修复**：
-  - `未找到 cloudflared 隧道配置` → 第 4 步没写到 doctor 查找的路径。
-  - 常驻进程没在跑 / 反复重启 → 看日志（macOS：`$AGENT_AUTOLOOP_HOME/logs/cloudflared.log`；Linux：`journalctl --user -u agent-autoloop-cloudflared -n 50`）。`cannot determine default configuration path` 或找不到 ingress → 服务没带 `--config`，多半是之前用过 `cloudflared service install`：先 `sudo cloudflared service uninstall`（macOS 不用 sudo），再按第 6 步重装包装。`credentials-file` 读不到 → 第 4 步凭据路径要写绝对路径。
-  - `隧道配置 … 的 ingress 不含 <publicHost>` → `hostname:` 行要与 config.json 的 `publicHost` 完全一致（小写）。
-  - `不可达` → `cloudflared tunnel info autoloop-console` 看是否有活跃连接；DNS 刚生效可能需要几分钟，稍后重跑验证；`route dns` 报记录已存在 → 到 Cloudflare DNS 里确认该记录指向本隧道。
-  - 通过隧道访问返回 `控制台只接受本机地址` → 隧道转发的 Host 不是 publicHost：检查 config.json 的 `publicHost` 与隧道 `hostname` 一致，且控制台已在 2.1 后重启。
-
-### 2.4 配置 Cloudflare Access（访问控制）
-
-**先完成 Access 策略，再验证保护，最后启用真实控制台路由。** 策略验证期间源站只返回固定 403，不能为了验证先暴露控制台。
-
-- **动作**（用 2.2 的 token 调 Cloudflare API，或请用户在 Zero Trust 后台按同样内容点选）：
-  1. 应用 A（默认拒绝）：类型 self-hosted，覆盖域名 `<publicHost>` 的所有路径；唯一 Allow 的 Include → Emails 是 2.1 明确的邮箱，未匹配者默认拒绝。登录方式用邮箱验证码（One-time PIN）或 Google。通过 API GET 应用和策略列表（或后台回读）核对确切域名、邮箱、启用状态，无 Everyone Allow、根路径 Bypass 或其他宽泛放行；创建成功响应不等于已生效。
-  2. 应用 B（放行手机 App）：域名 `<publicHost>/api/mobile`，策略 `Bypass` → Include Everyone。手机 App 没有浏览器登录态；这条路径由控制台自己的**设备令牌**鉴权（未绑定设备一律 401），且只在 HTTPS 下可用。需要在手机上预览产物时，同样为 `<publicHost>/mobile/preview` 加一条 Bypass（该路径只认一次性预览票据）。
-  3. 可选：为 `<publicHost>/mobile/index.html` 加一条 Bypass。App 会定时请求这个页面，比较界面版本，有新版时提示「请更新安装包」。不加这一条时请求会被 Access 拦住，只是收不到这个提示，绑定和使用不受影响。这个页面是公开的静态界面，不含数据和密钥。
-  4. 不要 Bypass 其他路径。
-- **保护验证（启用真实路由前）**：先回读上述策略；再把下段作为 `node --input-type=module - "https://<publicHost>"` 的标准输入执行。拒绝源站运行期间，匿名 `/` 与 `/api/state` 都须明确跳转 Cloudflare Access 登录页。任意 200、普通 302、源站 401/403/404 或网络错误均不能证明 Access 生效；不读响应正文、不带任何登录凭据。本人用允许邮箱登录后应看到临时源站的固定 403；未允许邮箱不得通过登录保护。
-
-<!-- installer:access-gate -->
-```js
-import fs from 'node:fs';
-try {
-  const base = new URL(process.argv[2]);
-  const [active, candidate] = process.argv.slice(3);
-  if (Boolean(active) !== Boolean(candidate)) throw new Error();
-  for (const pathname of ['/', '/api/state']) {
-    const response = await fetch(new URL(pathname, base), { redirect: 'manual', signal: AbortSignal.timeout(8000) });
-    await response.body?.cancel();
-    const location = new URL(response.headers.get('location') || '/', base);
-    const access = location.protocol === 'https:' && location.hostname.endsWith('.cloudflareaccess.com') && /^\/(?:cdn-cgi\/access\/login|login)(?:\/|$)/.test(location.pathname);
-    if (![302, 303, 307, 308].includes(response.status) || !access) throw new Error();
-  }
-  if (active) {
-    const original = fs.readFileSync(active, 'utf8');
-    const services = [...original.matchAll(/^\s*(?:-\s*)?service:\s*(.*?)\s*$/gm)];
-    if (!services.length || services.some(match => match[1] !== 'http_status:403')) throw new Error();
-    const mode = fs.statSync(active).mode & 0o777;
-    const backup = `${active}.before-origin`;
-    if (!fs.existsSync(backup)) fs.writeFileSync(backup, original, { mode, flag: 'wx' });
-    fs.chmodSync(candidate, mode);
-    fs.renameSync(candidate, active);
-  }
-  console.log(active ? '保护重新核实，候选源站配置已原子启用，须前台重启验证' : '两条匿名路径均由 Access 拦截；策略回读与邮箱验证也完成后才可切换真实源站');
-} catch {
-  console.error('Access 保护未确认：保留 http_status:403，禁止启用真实控制台路由');
-  process.exitCode = 1;
-}
-```
-
-- **切换与验证**：以上三项（策略回读、匿名跳转、邮箱验证）全部确认后，以 `node --input-type=module - "https://<publicHost>" "$AGENT_AUTOLOOP_HOME/cloudflared.yml" "$AGENT_AUTOLOOP_HOME/cloudflared.ready.yml"` 再执行同一代码块。它重新验证保护后才备份拒绝配置并原子切换候选文件；中途失败保持活动配置不变。然后停止临时拒绝隧道，前台重启，重跑 `CHECK --public access-blocks-anonymous`，本人登录确认控制台后才执行 2.3 第 6 步常驻。失败恢复 `.before-origin` 的拒绝配置，不在未知保护下继续常驻。已有真实路由时不重做切换，以 doctor 和策略回读核实；doctor 不替代策略或真实登录验收。
-- **失败修复**：`匿名请求未被拦截` → 应用 A 没生效或域名写错，立刻修，修好前不进行下一步；用户登录后仍被拒 → 邮箱不在 Include 列表里。
-
-### 2.5 阶段二总自检（不含手机）
-
-- **验证**：`node scripts/doctor.mjs --phase public`：除 `mobile-api` 为 skip 外全部 pass，退出码 0。
-- **失败修复**：按 `✗` 项「修复：」回到对应步骤。
-
 ### 2.6 手机 App 下载与绑定【用户交互：手机安装 App 并扫码】
 
-本期 App 采用「手动填控制台地址（HTTPS）+ 扫码绑定」。二维码只含一次性绑定令牌，不含服务器地址。
+先按 2.0 开启官方免域名远程通道（仅同一局域网使用时可不开）。
 
 - **动作**：
   1. 从国内高速镜像 [https://nomoto.socialmore.net/](https://nomoto.socialmore.net/#download) 或官方 [GitHub Releases](https://github.com/halfmoon82/multiagent-autoloop/releases)（`halfmoon82/nomoto` 与历史名称 `halfmoon82/multiagent-autoloop` 双向等价兼容，更名后自动重定向）分开定位：控制台安装包在正式 `v*` release，Android APK 在正式 `app-v*` release，macOS 桌面端 DMG 在正式 `desktop-v*` release（排除 draft/prerelease），不假定同版号或同一页面有 APK，不用可能指向其他产品线的 `/releases/latest` 找 App。读取对应 App release 的实际附件名、下载链接和随附校验和；若该版未附 APK 或校验和，如实报告缺失，不编造路径或声称控制台 `manifest.json` 提供 APK 校验。请用户下载实际 APK 附件并在 Android 安装（需允许「安装未知来源应用」）。
-  2. 用户在电脑浏览器打开 `https://<publicHost>`（或本机 `http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT`）→「设备授权」→「生成一次性二维码」（10 分钟内单次消费有效，同时展示二维码、同 Wi-Fi 6 位对位码与带完整网址/寻址的一键复制备用绑定码）。
-  3. 用户在手机 App 或 Mac 客户端的「设备绑定」页任选其一完成三合一单次消费绑定：① 同 Wi-Fi 下扫描发现并输入 **6 位对位码**；② 点「相机扫码/选截图」扫电脑上的二维码；③ 无相机或跨设备时点电脑端「一键复制」完整备用绑定码（自有域名模式自动带 `https://<publicHost>/mobile/#bind=<64hex>`，官方免域名模式带 `autoloop://bind?route=...`），在客户端粘贴连接（无需再手拆填裸令牌）。
+  2. 用户在电脑浏览器打开 `http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT` →「设备授权」→「生成一次性二维码」（10 分钟内单次消费有效，同时展示二维码、同 Wi-Fi 6 位对位码与一键复制备用绑定码）。
+  3. 用户在手机 App 或 Mac 客户端的「设备绑定」页任选其一完成绑定：① 同 Wi-Fi 下扫描发现并输入 **6 位对位码**；② 点「相机扫码/选截图」扫电脑上的二维码；③ 无相机或跨设备时点电脑端「一键复制」完整绑定码后粘贴连接。
 - **验证**（你做，不需要用户提供任何令牌）：
   ```bash
   curl -s "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/devices" | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"));const n=r.devices.filter(d=>d.status==="authorized").length;console.log("已授权设备数",n);process.exit(n>0?0:1)'
   ```
-  退出码 0 即绑定成功，网页「设备授权管理 → 已绑定设备」里也能看到这台手机。App 首页能刷出任务列表，说明经 Cloudflare 到 `/api/mobile` 的整条链路是通的。
-  设备令牌保存在 App 内部，用户看不到，所以**不要向用户索要**。doctor 的 `mobile-api` 项需要设备令牌，正常安装时它保持 skip，阶段二收尾以上面的验证为准，不要求它 pass。
+  退出码 0 即绑定成功，网页「设备授权管理 → 已绑定设备」里也能看到这台手机。App 首页能刷出任务列表，说明手机到 `/api/mobile` 的整条链路是通的。
+  设备令牌保存在 App 内部，用户看不到，所以**不要向用户索要**。doctor 的 `mobile-api` 项需要设备令牌，正常安装时它保持 skip，远程接入收尾以上面的验证为准，不要求它 pass。
 - **失败修复**：
-  - App 提示地址不安全 → 地址必须以 `https://` 开头。
   - 绑定失败「二维码已过期」或一次性令牌已用 → 回到第 2 步重新生成二维码。
-  - App 提示网络错误 / 401 → 检查 2.4 应用 B（`/api/mobile` 的 Bypass）是否生效：`curl -s -o /dev/null -w '%{http_code}\n' https://<publicHost>/api/mobile/session` 应为 401（控制台自己的设备鉴权），若为 302/403 说明被 Access 拦了。
+  - 同 Wi-Fi 找不到控制台 → 确认两台设备在同一网络，且仍在生成绑定后的 10 分钟窗口内；否则改用扫码或粘贴绑定码。
+  - 外网连不上 → 确认网页「设备授权」里官方免域名通道已开启、电脑未休眠。
   - 设备被「解除授权」后 → 重新生成二维码再绑定。
-- **交付**：告诉用户「手机已绑定，可以在任何网络下用 App 远程管理；电脑浏览器访问 https://<publicHost> 需要用你的邮箱登录。解绑设备在网页『设备授权管理』里操作。」
+- **交付**：告诉用户「手机已绑定。开启官方远程通道后，可在外网用 App 管理；远程通信经官方中转服务器转发，传输用 HTTPS 加密，中转端不做端到端加密。解绑设备在网页『设备授权管理』里操作。」
 
 ### 2.7 原生鸿蒙客户端（HarmonyOS NEXT / Pura X Max）内部分发装机与原地转正上架
 
@@ -725,8 +571,4 @@ try {
 | `project-root-*` 不过 | 1.6 |
 | `console-reachable` 不过 | 1.7 |
 | 分档验证不过（≥ 2 个可写平台时） | 1.8 |
-| `public-host` 不过 | 2.1 |
-| Cloudflare token 验证不过 | 2.2 |
-| `tunnel-config` / `public-reachable` 不过 | 2.3 |
-| `access-blocks-anonymous` 不过 | 2.4（**最高优先级，立刻修**） |
 | `mobile-api` 不过 | 2.6 |

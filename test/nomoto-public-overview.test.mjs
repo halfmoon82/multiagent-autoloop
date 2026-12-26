@@ -231,6 +231,7 @@ test('上一版本 Android 下载链接文件名与已发布资产记录一致�
   const releaseDocs = [
     readFileSync(join(REPO, 'docs/2026-12-22-v242-release.md'), 'utf8'),
     readFileSync(join(REPO, 'docs/release-notes/2.5.0-assets.md'), 'utf8'),
+    readFileSync(join(REPO, 'docs/release-notes/2.5.1-assets.md'), 'utf8'),
   ].join('\n');
   const assetsByTag = new Map();
   for (const m of releaseDocs.matchAll(/\|\s*Android[^|]*\|\s*`(app-v[\d.]+)`\s*\|\s*`([^`]+\.(?:apk|apk\.sha256))`\s*\|/g)) {
@@ -240,6 +241,8 @@ test('上一版本 Android 下载链接文件名与已发布资产记录一致�
   }
   assert.ok(assetsByTag.get('app-v2.4.2')?.size >= 2, '发布记录应包含 app-v2.4.2 的 APK 与校验文件资产名');
   assert.ok(assetsByTag.get('app-v2.5.0')?.size >= 2, '发布记录应包含 app-v2.5.0 的 APK 与校验文件资产名');
+
+  assert.ok(assetsByTag.get('app-v2.5.1')?.size >= 2, '发布记录应包含 app-v2.5.1 的 APK 与校验文件资产名');
 
   for (const page of PAGES) {
     const html = readFileSync(page.path, 'utf8');
@@ -260,6 +263,14 @@ test('上一版本 Android 下载链接文件名与已发布资产记录一致�
         assert.ok(file.includes(`-v${ver}.apk`), `${page.lang} 链接文件名版本号应与目录 tag 一致：${file}`);
       }
     }
+  }
+});
+
+test('两页首屏下载按钮版本与 softwareVersion 一致', () => {
+  for (const file of [SITE_HTML, SITE_HTML_EN]) {
+    const html = readFileSync(file, 'utf8');
+    const version = html.match(/"softwareVersion": "([\d.]+)"/)[1];
+    assert.equal(html.match(/class="primary" href="#download">[^<]*[（(]v([\d.]+)[）)]/)?.[1], version);
   }
 });
 
