@@ -106,7 +106,7 @@
             "name": "Which AI coding tools and client platforms does NoMoTo support?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "On the execution side it supports ACP/CLI coding tools installed and signed in (or configured with keys) on your machine, such as Codex, Claude Code, Antigravity and WorkBuddy. The server runs on macOS and Linux (Node.js 24+). Management and decision terminals include desktop/mobile browsers, a macOS Apple Silicon desktop client (DMG) and an Android native client (APK). There is no native iOS client yet; iPhone/iPad users can do everything through the protected HTTPS web console."
+              "text": "On the execution side it supports ACP/CLI coding tools installed and signed in (or configured with keys) on your machine, such as Codex, Claude Code, Antigravity and WorkBuddy. The server runs on macOS and Linux (Node.js 24+). Management and decision terminals include desktop/mobile browsers, a macOS Apple Silicon desktop client (DMG) and an Android native client (APK). There is no native iOS client yet; Remote access from iPhone/iPad is not supported yet."
             }
           },
           {
@@ -485,7 +485,7 @@
           <strong>Connection vs delegation:</strong> remote desktop solves connection — watching the computer terminal on a small phone screen anywhere. NoMoTo solves delegation — you can close the laptop and leave the room while multiple development and review lines keep moving in the background, and finish the job with one plain-language decision card only when a human must decide.
         </div>
         <div class="links">
-          <a class="primary" href="#download">Download the release (v2.5.1)</a>
+          <a class="primary" href="#download">Download the release (v2.5.2)</a>
           <a class="star-btn" href="https://github.com/halfmoon82/multiagent-autoloop" rel="noopener">★ Star on GitHub</a>
           <a class="ghost-btn" href="#quickstart">3-minute agent-assisted install</a>
           <a class="ghost-btn" href="harness.html">Long read: why a harness above harnesses</a>
@@ -777,7 +777,7 @@
             <ul>
               <li><strong>Single-machine, single-user control plane; never expose the port bare:</strong> do not expose the local listening port to the internet before adding authentication and HTTPS.</li>
               <li><strong>Secrets never go into chat:</strong> third-party API keys and push secrets are written by the user in a terminal into local config with <code>0600</code> permissions, never pasted into session messages.</li>
-              <li><strong>Client coverage:</strong> mobile currently ships a signed Android APK (<strong>no native iOS client yet</strong>; iPhone/iPad users use the protected HTTPS web console); macOS desktop currently ships an Apple Silicon (arm64) DMG.</li>
+              <li><strong>Client coverage:</strong> mobile currently ships a signed Android APK (<strong>no native iOS client yet</strong>; remote access from iPhone/iPad is not supported yet); macOS desktop currently ships an Apple Silicon (arm64) DMG.</li>
               <li><strong>Merge ≠ automatic release; no moving private chats across tools:</strong> a reviewed merge never triggers deployment, release or production rule changes; switching AI hosts hands off through landed docs and the ledger, never by copying private session history across platforms.</li>
             </ul>
           </article>
@@ -824,7 +824,7 @@ Please read docs/install/playbook.md, check my local environment and ports first
           </details>
           <details class="faq-item">
             <summary>6. Which AI tools and operating systems are supported? Can I use an iPhone?</summary>
-            <p>The execution side supports locally configured coding agents such as Codex, Claude Code, Antigravity and WorkBuddy; the console server runs on macOS and Linux (Node.js 24+); terminals include the web console, a macOS Apple Silicon desktop app (DMG) and an Android client (APK). There is no native iOS app yet; iPhone and iPad users get full viewing and decisions through the protected HTTPS web console.</p>
+            <p>The execution side supports locally configured coding agents such as Codex, Claude Code, Antigravity and WorkBuddy; the console server runs on macOS and Linux (Node.js 24+); terminals include the web console, a macOS Apple Silicon desktop app (DMG) and an Android client (APK). Remote access from iPhone/iPad is not supported yet.</p>
           </details>
           <details class="faq-item">
             <summary>7. Do my project source code and API keys go over the internet or get collected?</summary>

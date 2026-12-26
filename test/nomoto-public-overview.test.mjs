@@ -266,6 +266,14 @@ test('上一版本 Android 下载链接文件名与已发布资产记录一致�
   }
 });
 
+test('两页首屏下载按钮版本与 softwareVersion 一致', () => {
+  for (const file of [SITE_HTML, SITE_HTML_EN]) {
+    const html = readFileSync(file, 'utf8');
+    const version = html.match(/"softwareVersion": "([\d.]+)"/)[1];
+    assert.match(html, new RegExp(`class="primary" href="#download">[^<]*[（(]v${version.replace(/\./g, '\\.')}[）)]`));
+  }
+});
+
 test('两页事实一致：版本、下载直链、SHA-256 与统计属性完全相同', () => {
   const zh = readFileSync(SITE_HTML, 'utf8');
   const en = readFileSync(SITE_HTML_EN, 'utf8');

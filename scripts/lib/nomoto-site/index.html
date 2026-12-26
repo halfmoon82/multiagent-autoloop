@@ -106,7 +106,7 @@
             "name": "NoMoTo 支持接入哪些 AI 编程工具和客户端平台？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "执行侧支持本机已安装并完成登录或密钥配置的 Codex、Claude Code、Antigravity、WorkBuddy 等主流 ACP/CLI 编程工具；服务端支持 macOS 与 Linux（Node.js 24+）；管理与拍板终端支持桌面/移动浏览器网页端、macOS Apple Silicon 桌面客户端（DMG）及 Android 原生客户端（APK）。暂未提供原生 iOS 客户端，iPhone/iPad 用户可通过受保护的 HTTPS 网页端完成全部查看与决策。"
+              "text": "执行侧支持本机已安装并完成登录或密钥配置的 Codex、Claude Code、Antigravity、WorkBuddy 等主流 ACP/CLI 编程工具；服务端支持 macOS 与 Linux（Node.js 24+）；管理与拍板终端支持桌面/移动浏览器网页端、macOS Apple Silicon 桌面客户端（DMG）及 Android 原生客户端（APK）。暂未提供原生 iOS 客户端，iPhone/iPad 暂不支持远程访问。"
             }
           },
           {
@@ -777,7 +777,7 @@
             <ul>
               <li><strong>单机单用户控制面，严禁裸奔端口：</strong>未加认证与 HTTPS 保护前，切勿将本机监听端口直接暴露到公网。</li>
               <li><strong>密钥绝不进聊天框：</strong>第三方 API Key 与推送密钥仅由用户本人在终端交互写入本机 <code>0600</code> 权限配置，不贴入会话消息。</li>
-              <li><strong>客户端覆盖范围：</strong>移动端当前提供 Android 签名 APK（<strong>暂未提供原生 iOS 客户端</strong>，iPhone/iPad 请通过受保护的 HTTPS 网页端使用）；macOS 桌面端当前提供 Apple Silicon（arm64）DMG。</li>
+              <li><strong>客户端覆盖范围：</strong>移动端当前提供 Android 签名 APK（<strong>暂未提供原生 iOS 客户端</strong>，iPhone/iPad 暂不支持远程访问）；macOS 桌面端当前提供 Apple Silicon（arm64）DMG。</li>
               <li><strong>合并 ≠ 自动上线，跨工具不搬私聊：</strong>PR 审阅合并绝不自动触发部署、发版或改写生产调度规则；切换不同 AI 宿主时通过落盘文档与台账交接，不跨平台偷搬私有会话历史。</li>
             </ul>
           </article>
@@ -824,7 +824,7 @@ cd nomoto
           </details>
           <details class="faq-item">
             <summary>6. 支持接入哪些 AI 工具与操作系统？iPhone 可以用吗？</summary>
-            <p>执行侧支持本机已配置的 Codex、Claude Code、Antigravity、WorkBuddy 等主流编程 Agent；控制台服务端支持 macOS 与 Linux（Node.js 24+）；终端侧提供网页控制台、macOS Apple Silicon 桌面端（DMG）和 Android 客户端（APK）。目前暂未提供原生 iOS App，iPhone 与 iPad 用户可通过受保护的 HTTPS 网页端使用完整查看与决策功能。</p>
+            <p>执行侧支持本机已配置的 Codex、Claude Code、Antigravity、WorkBuddy 等主流编程 Agent；控制台服务端支持 macOS 与 Linux（Node.js 24+）；终端侧提供网页控制台、macOS Apple Silicon 桌面端（DMG）和 Android 客户端（APK）。目前暂未提供原生 iOS App，iPhone 与 iPad 暂不支持远程访问。</p>
           </details>
           <details class="faq-item">
             <summary>7. 我的业务源码和 API Key 会经过公网或被收集吗？</summary>
