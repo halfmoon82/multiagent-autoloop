@@ -14,6 +14,7 @@ import {
 } from './policy.mjs';
 import { JobStore, JobWorker, toJobStatus, toPanelJob } from './jobs.mjs';
 import { NotebookBrowserManager } from './browser-manager.mjs';
+import { CdpSession, listTargets } from './cdp-client.mjs';
 import { STUDIO_REPORT_ANCHORS, createPageJobRunner, inspectLogin } from './notebook-page.mjs';
 
 export const PANEL_URI = 'ui://notebooklm/panel';
@@ -192,6 +193,7 @@ export function createNotebooklmService({
   store.recoverInterrupted();
   let worker = null;
   const browser = browserManager || new NotebookBrowserManager(dataDir, {
+    attachUrl: process.env.NOTEBOOKLM_ATTACH_URL || null,
     headlessTasks: process.env.NOTEBOOKLM_HEADFUL !== '1',
     isBusy: () => Boolean(worker?.running) || store.queueStats().queued > 0 || store.queueStats().running > 0,
   });
@@ -238,6 +240,25 @@ export function createNotebooklmService({
   }
 
   const defaultCheckLogin = async () => {
+    // 优先只读附着已打开的 Notebook 页面标签（百毫秒级返回，不新开标签、不关用户页面）。
+    if (browser.attachUrl) {
+      try {
+        const targets = await listTargets(Number(new URL(browser.attachUrl).port));
+
+        const existing = targets.find(t => t.type === 'page' && /^https:\/\/notebook\.google\.com\//.test(t.url || '') && t.webSocketDebuggerUrl);
+        if (existing) {
+          const cdp = await CdpSession.connect(existing.webSocketDebuggerUrl, { timeoutMs: 1500 });
+          try {
+            const st = await inspectLogin(cdp);
+            if (st.onAccountsHost || st.hasPassword || st.hasCaptcha) return { loginStatus: 'login_required', pro: false, message: '登录已失效，请在浏览器处理。' };
+            if (st.hasNewNotebook || /\/notebook\//.test(new URL(st.url).pathname)) {
+              const pro = await cdp.evaluate(`document.body.innerText.slice(0, 3000)`).then(t => /\bPRO\b/i.test(t)).catch(() => false);
+              return { loginStatus: 'ok', pro, message: '已连接本机已登录的 Google 账号（复用现有页面核验）。' };
+            }
+          } finally { cdp.close(); }
+        }
+      } catch { /* 落到常规打开页检查 */ }
+    }
     const page = await browser.openPage(`${baseUrl.replace(/\/$/, '')}/`, { background: true });
     try {
       let state = null;

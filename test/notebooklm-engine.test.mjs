@@ -119,7 +119,10 @@ test('attach mode: reuses existing debug endpoint, never pops login tab, kills n
   await new Promise(r => srv.listen(0, '127.0.0.1', r));
   t.after(() => new Promise(r => srv.close(r)));
 
-  const manager = new NotebookBrowserManager(dir, { attachUrl: `http://127.0.0.1:${srv.address().port}` });
+  const prevEnv = process.env.NOTEBOOKLM_ATTACH_URL;
+  process.env.NOTEBOOKLM_ATTACH_URL = `http://127.0.0.1:${srv.address().port}`;
+  t.after(() => { if (prevEnv === undefined) delete process.env.NOTEBOOKLM_ATTACH_URL; else process.env.NOTEBOOKLM_ATTACH_URL = prevEnv; });
+  const manager = new NotebookBrowserManager(dir);
   const loginInfo = await manager.openLoginWindow();
   assert.equal(loginInfo.attached, true);
   assert.deepEqual(httpHits, ['GET /json/version'], 'must not open new tabs or /json/new endpoints');

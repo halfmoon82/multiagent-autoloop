@@ -50,7 +50,7 @@ function getFreePort() {
 }
 
 export class NotebookBrowserManager {
-  constructor(dataDir, { idleMs = 10 * 60 * 1000, chromePath = null, headlessTasks = true, isBusy = null, extraArgs = [], attachUrl = null } = {}) {
+  constructor(dataDir, { idleMs = 10 * 60 * 1000, chromePath = null, headlessTasks = true, isBusy = null, extraArgs = [], attachUrl = process.env.NOTEBOOKLM_ATTACH_URL || null } = {}) {
     this.dataDir = ensurePrivateDir(dataDir);
     this.profileDir = ensurePrivateDir(path.join(dataDir, 'profile'));
     this.portFile = path.join(dataDir, 'browser.port.json');
