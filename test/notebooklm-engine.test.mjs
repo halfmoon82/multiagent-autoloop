@@ -391,7 +391,7 @@ function alive(pid) {
 }
 
 function spawnFakeChrome(profileDir, t) {
-  const child = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => process.exit(0)); setInterval(() => {}, 1000);', `--user-data-dir=${profileDir}`], { stdio: 'ignore' });
+  const child = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => process.exit(0)); setInterval(() => {}, 1000);', '--', `--user-data-dir=${profileDir}`], { stdio: 'ignore' });
   t.after(() => { try { if (child.exitCode === null) child.kill('SIGKILL'); } catch {} });
   return new Promise(resolve => child.once('spawn', () => resolve(child)));
 }
@@ -420,7 +420,7 @@ test('browser ownership: non-owner killSync/stop never kill shared Chrome or del
 
   // 本进程持有自己 Chrome 时，killSync 只杀自己的子进程，绝不动 portFile 里别人 Chrome 的记录。
   const otherOwnerPid = chrome.pid;
-  const ownChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);', `--user-data-dir=${profileDir}`], { stdio: 'ignore' });
+  const ownChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);', '--', `--user-data-dir=${profileDir}`], { stdio: 'ignore' });
   t.after(() => { try { if (ownChild.exitCode === null) ownChild.kill('SIGKILL'); } catch {} });
   await new Promise(r => ownChild.once('spawn', r));
   nonOwner.proc = ownChild;
