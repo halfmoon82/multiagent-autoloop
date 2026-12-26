@@ -461,6 +461,28 @@ const clickScopedSubmit = cdp => pageEval(cdp, () => {
   return true;
 }, null);
 
+export async function waitSourcesIndexed(cdp, { timeoutMs = 60000, signal } = {}) {
+  // 来源索引未完成前提问会得到“0 个来源”：轮询来源区可见加载转圈，连续两次（间隔 1.5s）无转圈才算稳定。
+  const deadline = Date.now() + timeoutMs;
+  let quietSince = 0;
+  while (Date.now() < deadline) {
+    throwIfAborted(signal);
+    const spinning = await pageEval(cdp, () => {
+      const vis = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+      const scope = document.querySelector('.source-panel') || document;
+      const spins = [...scope.querySelectorAll('mat-spinner, mat-progress-spinner, [class*="loading-spinner"]')].filter(vis);
+      const bodyHint = /正在索引来源|正在处理来源|正在导入来源/.test(document.body?.innerText || '');
+      return spins.length > 0 || bodyHint;
+    }).catch(() => false);
+    if (!spinning) {
+      if (!quietSince) quietSince = Date.now();
+      if (Date.now() - quietSince >= 1500) return true;
+    } else quietSince = 0;
+    await sleep(1500);
+  }
+  return false;
+}
+
 export async function runFastResearch(cdp, topic, { signal, researchTimeoutMs = 90000, sourceTimeoutMs = 40000 } = {}) {
   throwIfAborted(signal);
   await closeSourceDialogForResearch(cdp);
@@ -478,6 +500,7 @@ export async function runFastResearch(cdp, topic, { signal, researchTimeoutMs = 
     await sleep(800);
   }
   if (await currentSourceCount(cdp) <= before) throw new NotebookPageError('PAGE_STEP_TIMEOUT', 'Fast Research 导入后来源列表条数未增加');
+  await waitSourcesIndexed(cdp, { timeoutMs: 60000, signal });
   return { imported: true, sourceCount: await currentSourceCount(cdp) };
 }
 
@@ -488,10 +511,13 @@ const askQuestionPollFn = (prevArg) => {
     const c = el.cloneNode(true);
     c.querySelectorAll('mat-card-actions, [class*="action-bar"], mat-icon, .material-icons, svg').forEach(x => x.remove());
     c.querySelectorAll('button.citation-marker').forEach(bm => {
-      if (bm.parentNode) bm.parentNode.replaceChild(document.createTextNode('[' + (bm.textContent || '').trim() + ']'), bm);
+      const label = (bm.textContent || '').trim();
+      if (!bm.parentNode) return;
+      if (label) bm.parentNode.replaceChild(document.createTextNode('[' + label + ']'), bm);
+      else bm.remove();
     });
     c.querySelectorAll('button').forEach(b => { if (/保存到笔记|复制摘要/.test(b.innerText || '')) b.remove(); });
-    return (c.innerText || '').trim();
+    return (c.innerText || '').trim().replace(/^Thoughts\s*(?:expand_more\s*)?/i, '').replace(/^expand_more\s*/i, '').trim();
   };
   const answerNodes = [...document.querySelectorAll('.to-user-message-card-content')].filter(visible);
   let answer = null;
@@ -799,7 +825,7 @@ export async function probeStudioReportDialog(cdp, { notebookUrl, baseUrl = DEFA
 
 export function createPageJobRunner(browserManager, { baseUrl = DEFAULT_BASE_URL, timeouts = {}, studioReportAnchors = STUDIO_REPORT_ANCHORS, onNotebookUrl = null } = {}) {
   const t = {
-    sourceIndexMs: 3000,
+    sourceIndexMs: 6000,
     sourceTimeoutMs: 40000,
     answerTimeoutMs: 120000,
     researchTimeoutMs: 90000,
@@ -851,6 +877,7 @@ export function createPageJobRunner(browserManager, { baseUrl = DEFAULT_BASE_URL
       if (capability === 'fastResearch') {
         const topic = String(p.topic || '').trim();
         await runFastResearch(cdp, topic, { signal, researchTimeoutMs: t.researchTimeoutMs, sourceTimeoutMs: t.sourceTimeoutMs });
+        await waitSourcesIndexed(cdp, { timeoutMs: 45000, signal });
         if (t.sourceIndexMs > 0) await sleep(t.sourceIndexMs);
         const question = p.question || `请基于刚导入的资料，针对「${topic}」整理 5–8 条带引用的中文重点结论。`;
         const { answer } = await askQuestion(cdp, question, { signal, answerTimeoutMs: t.answerTimeoutMs });
