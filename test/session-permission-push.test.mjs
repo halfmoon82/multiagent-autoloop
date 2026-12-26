@@ -41,6 +41,19 @@ test('rework 分支推送放行（PR 返工 worker 推送原分支，2026-12-26 
   }
 });
 
+test('edit 相对路径按会话工作区解析后再判边界（2026-12-26 DAG worker 被误拒）', () => {
+  const workspace = mkdtempSync(path.join(tmpdir(), 'perm-ws-'));
+  mkdirSync(path.join(workspace, 'tools', 'blender'), { recursive: true });
+  const editReq = file => ({ toolCall: { toolCallId: 'e-rel', kind: 'edit', status: 'pending', locations: [{ path: file }] }, options: ALLOW_ONCE });
+  const inside = decideByKind({ kind: 'normal', params: editReq('tools/blender/geometry_plan.py'), known: null, workspace, writableDir: null });
+  assert.equal(inside.allow, true, `工作区内相对路径应放行：${inside.reason}`);
+  assert.equal(inside.ask, undefined);
+  const escape = decideByKind({ kind: 'normal', params: editReq('../escape.txt'), known: null, workspace, writableDir: null });
+  assert.equal(escape.ask, true, '相对路径逃逸出工作区仍需主人确认');
+  const abs = decideByKind({ kind: 'normal', params: editReq('/etc/passwd'), known: null, workspace, writableDir: null });
+  assert.equal(abs.ask, true, '绝对路径越界仍需主人确认');
+});
+
 test('重定向不影响既有裁定：强推仍拒绝、直推 main 仍需主人确认、引号内容原样保留', () => {
   assert.equal(analyzeCommand('git push -f origin fix/x 2>&1').allow, false);
   assert.equal(analyzeCommand('git push -f origin fix/x 2>&1').ask, undefined);
