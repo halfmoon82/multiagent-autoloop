@@ -270,7 +270,7 @@ test('两页首屏下载按钮版本与 softwareVersion 一致', () => {
   for (const file of [SITE_HTML, SITE_HTML_EN]) {
     const html = readFileSync(file, 'utf8');
     const version = html.match(/"softwareVersion": "([\d.]+)"/)[1];
-    assert.match(html, new RegExp(`class="primary" href="#download">[^<]*[（(]v${version.replace(/\./g, '\\.')}[）)]`));
+    assert.equal(html.match(/class="primary" href="#download">[^<]*[（(]v([\d.]+)[）)]/)?.[1], version);
   }
 });
 
