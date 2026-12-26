@@ -197,7 +197,7 @@ export function createNotebooklmService({
     headlessTasks: process.env.NOTEBOOKLM_HEADFUL !== '1',
     isBusy: () => { store.recoverInterrupted(); return Boolean(worker?.running) || store.queueStats().queued > 0 || store.queueStats().running > 0; },
   });
-  const pageRunner = runner || createPageJobRunner(browser, { baseUrl, timeouts: pageTimeouts });
+  const pageRunner = runner || createPageJobRunner(browser, { baseUrl, timeouts: pageTimeouts, onNotebookUrl: (jobId, url) => store.update(jobId, { notebookUrl: url }) });
 
   worker = new JobWorker(store, {
     runJob: pageRunner,

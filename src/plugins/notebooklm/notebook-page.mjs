@@ -93,7 +93,8 @@ export async function inspectLogin(cdp) {
       onAccountsHost: location.hostname === 'accounts.google.com' || location.hostname === 'accounts.youtube.com',
       hasPassword: pw,
       hasCaptcha: captcha,
-      hasNewNotebook: [...document.querySelectorAll('button, [role="button"]')].some(el => visible(el) && (el.innerText || '').includes('新建笔记本')),
+      hasNewNotebook: [...document.querySelectorAll('button, [role="button"]')].some(el => visible(el) && /新建笔记本|创建笔记本/.test(el.innerText || '')),
+      landingSignIn: [...document.querySelectorAll('a, button')].some(el => visible(el) && /登录 Gemini Notebook/.test(el.innerText || '')) || ((document.body?.innerText || '').includes('您的研究与思考好帮手') && [...document.querySelectorAll('a, button')].some(el => visible(el) && (el.innerText || '').trim() === '登录')),
       bodyHead: (document.body?.innerText || '').slice(0, 12000),
     };
   });
@@ -101,7 +102,7 @@ export async function inspectLogin(cdp) {
 
 export async function assertLoggedIn(cdp) {
   const state = await inspectLogin(cdp);
-  if (state.onAccountsHost || state.hasPassword || state.hasCaptcha) {
+  if (state.onAccountsHost || state.hasPassword || state.hasCaptcha || state.landingSignIn) {
     throw new NotebookPageError('LOGIN_REQUIRED', '本机 Google 登录已失效或遇到人机验证，请在插件面板完成登录。');
   }
   return state;
@@ -192,15 +193,28 @@ export async function openNotebook(cdp, { notebookUrl = null, title = '', autoTi
   await cdp.navigate(targetUrl);
   if (!notebookUrl) {
     // 真实 Google 首页 Angular 渲染常需 3–8 秒：轮询等「新建笔记本」可点击，期间检测登录墙。
-    const deadline = Date.now() + 30000;
+    const deadline = Date.now() + 40000;
     let clicked = false;
+    let lastReloadAt = 0;
     while (Date.now() < deadline && !clicked) {
       throwIfAborted(signal);
-      await assertLoggedIn(cdp);
-      clicked = await clickButton(cdp, '新建笔记本', { optional: true }).catch(() => false);
+      const st = await inspectLogin(cdp).catch(() => null);
+      if (st && (st.onAccountsHost || st.hasPassword || st.hasCaptcha)) {
+        throw new NotebookPageError('LOGIN_REQUIRED', '本机 Google 登录已失效，请在本机浏览器确认登录状态。');
+      }
+      if (st?.landingSignIn) {
+        if (Date.now() - lastReloadAt > 3500) {
+          lastReloadAt = Date.now();
+          await sleep(1800);
+          try { await cdp.navigate(targetUrl); } catch { /* 下轮重试 */ }
+        }
+        await sleep(900);
+        continue;
+      }
+      clicked = await clickButton(cdp, '新建笔记本', { optional: true }).catch(() => false) || await clickButton(cdp, '创建笔记本', { optional: true }).catch(() => false);
       if (!clicked) await sleep(700);
     }
-    if (!clicked) throw new NotebookPageError('BUTTON_NOT_FOUND', '等待 30 秒仍未出现可点击的「新建笔记本」按钮');
+    if (!clicked) throw new NotebookPageError('BUTTON_NOT_FOUND', '等待 40 秒仍未在已登录首页出现新建笔记本入口');
     await waitNotebookUrl(cdp, 30000, signal);
   } else {
     await poll(cdp, () => {
@@ -467,48 +481,53 @@ export async function runFastResearch(cdp, topic, { signal, researchTimeoutMs = 
   return { imported: true, sourceCount: await currentSourceCount(cdp) };
 }
 
-const extractAnswerFn = () => {
+const askQuestionPollFn = (prevArg) => {
   const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
   const cleanText = el => {
     if (!el) return '';
     const c = el.cloneNode(true);
-    c.querySelectorAll('mat-icon, .material-icons, svg, [class*="action-bar"]').forEach(x => x.remove());
+    c.querySelectorAll('mat-card-actions, [class*="action-bar"], mat-icon, .material-icons, svg').forEach(x => x.remove());
+    c.querySelectorAll('button.citation-marker').forEach(bm => {
+      if (bm.parentNode) bm.parentNode.replaceChild(document.createTextNode('[' + (bm.textContent || '').trim() + ']'), bm);
+    });
     c.querySelectorAll('button').forEach(b => { if (/保存到笔记|复制摘要/.test(b.innerText || '')) b.remove(); });
     return (c.innerText || '').trim();
   };
-  const saveBtns = [...document.querySelectorAll('button')].filter(el => visible(el) && (el.innerText || '').includes('保存到笔记'));
-  const bodyText = document.body?.innerText || '';
-  const ready = bodyText.includes('回复已就绪') || saveBtns.length > 0;
-  if (!ready) return null;
-  if (saveBtns.length) {
-    let node = saveBtns[saveBtns.length - 1];
-    for (let i = 0; i < 8 && node; i++) {
-      const t = cleanText(node);
-      if (t.length >= 40 && t.length < 80000) {
-        return { answer: t, citationCount: document.querySelectorAll('button[aria-label*="引用"], [class*="citation"]').length };
-      }
-      node = node.parentElement;
-    }
+  const answerNodes = [...document.querySelectorAll('.to-user-message-card-content')].filter(visible);
+  let answer = null;
+  let hasSaveBtn = false;
+  if (answerNodes.length) {
+    const last = answerNodes[answerNodes.length - 1];
+    answer = cleanText(last);
+    hasSaveBtn = [...last.querySelectorAll('button')].some(b => (b.innerText || '').includes('保存到笔记')) || (last.parentElement?.innerText || '').includes('保存到笔记');
+  } else {
+    // 模拟页或无 mat-card 回退：最后一个非初始摘要的回答块
+    const fallback = [...document.querySelectorAll('.to-user-message-inner, .model-response-text, [class*="answer-content"], .message-text-content')].filter(visible);
+    if (fallback.length) answer = cleanText(fallback[fallback.length - 1]);
+    hasSaveBtn = [...document.querySelectorAll('button')].some(b => visible(b) && (b.innerText || '').includes('保存到笔记'));
   }
-  const selectors = ['.to-user-message-inner', '.model-response-text', '[class*="model-response"]', '[class*="answer-content"]', '.message-text-content'];
-  const candidates = [];
-  for (const sel of selectors) {
-    for (const el of document.querySelectorAll(sel)) {
-      if (visible(el)) { const t = cleanText(el); if (t.length >= 40) candidates.push(t); }
-    }
-  }
-  if (candidates.length) return { answer: candidates[candidates.length - 1], citationCount: 0 };
-  return { answer: cleanText(document.body).slice(-4000), citationCount: 0 };
+  if (!answer || answer.length < 10) return null;
+  if (prevArg && answer === prevArg) return null;
+  if (!hasSaveBtn && !(document.body?.innerText || '').includes('回复已就绪')) return null;
+  return { answer, citationCount: document.querySelectorAll('button.citation-marker, [class*="citation"]').length };
 };
 
-export async function askQuestion(cdp, question, { signal, answerTimeoutMs = 120000 } = {}) {
+export async function askQuestion(cdp, question, { signal, answerTimeoutMs = 120000, stableMs = 2000 } = {}) {
   throwIfAborted(signal);
-  const prev = await pageEval(cdp, extractAnswerFn).catch(() => null);
-  const hasBox = await poll(cdp, () => Boolean(document.querySelector('textarea.query-box-input') || document.querySelector('textarea[aria-label="查询框"]')), null, { timeoutMs: 30000, intervalMs: 500, signal, label: '查询输入框出现' }).catch(() => false);
-  if (!hasBox) throw new NotebookPageError('QUERY_BOX_MISSING', '未找到 Notebook 查询输入框 textarea.query-box-input');
-  const filled = await setTextareaValue(cdp, ['textarea.query-box-input', 'textarea[aria-label="查询框"]'], question);
+  const prev = await pageEval(cdp, askQuestionPollFn, null).catch(() => null);
+  const prevAnswer = prev?.answer || null;
+  const filled = await poll(cdp, q => {
+    const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+    const el = document.querySelector('textarea.query-box-input') || document.querySelector('textarea[aria-label="查询框"]');
+    if (!el || !visible(el)) return false;
+    el.focus();
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    if (setter) setter.call(el, q); else el.value = q;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return el.value === q;
+  }, question, { timeoutMs: 30000, intervalMs: 500, signal, label: '查询输入框就绪并填入' });
   if (!filled) throw new NotebookPageError('QUERY_BOX_MISSING', '查询输入框填入失败');
-  // 与原生 setter 填值同一路径派发回车 keydown（Angular keydown.enter 监听可直接捕获，且不依赖系统 IME 状态）。
   await pageEval(cdp, () => {
     const el = document.querySelector('textarea.query-box-input') || document.querySelector('textarea[aria-label="查询框"]');
     if (!el) return false;
@@ -516,16 +535,23 @@ export async function askQuestion(cdp, question, { signal, answerTimeoutMs = 120
     el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
     return true;
   });
-  await sleep(400);
-  // 把取答案函数本体一并内联进页面表达式，避免跨进程序列化引用不到闭包函数。
-  const prevAnswer = prev?.answer || null;
+  await sleep(600);
   const deadline = Date.now() + answerTimeoutMs;
+  let lastCandidate = null;
+  let stableSince = 0;
   let lastErr = null;
   while (Date.now() < deadline) {
     throwIfAborted(signal);
     try {
-      const got = await callPageFnWithArgs(cdp, `function(prev) { const got = (${extractAnswerFn.toString()})(); return got && (!prev || got.answer !== prev) ? got : null; }`, [prevAnswer], 10000);
-      if (got) return got;
+      const got = await pageEval(cdp, askQuestionPollFn, prevAnswer, 10000);
+      if (got) {
+        if (got.answer !== lastCandidate) {
+          lastCandidate = got.answer;
+          stableSince = Date.now();
+        } else if (Date.now() - stableSince >= stableMs) {
+          return got;
+        }
+      }
     } catch (error) { lastErr = error; }
     await sleep(800);
   }
@@ -533,33 +559,29 @@ export async function askQuestion(cdp, question, { signal, answerTimeoutMs = 120
 }
 
 const deepCompletedFn = () => {
-  const text = document.body?.innerText || '';
-  if (!text.includes('Deep Research 深度研究已完成！')) return null;
   const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
-  const expand = [...document.querySelectorAll('button, [role="button"]')].find(el => visible(el) && (el.innerText || '').includes('expand_content') && !(el.innerText || '').includes('删除'));
+  const completedBox = [...document.querySelectorAll('.source-discovery-completed-container')].some(el => visible(el) && (el.innerText || '').includes('已完成'));
+  if (!completedBox && !(document.body?.innerText || '').includes('Deep Research 深度研究已完成！')) return null;
+  const expand = [...document.querySelectorAll('button')].find(el => visible(el) && (el.innerText || '').includes('expand_content'));
   if (!expand) return { ready: true, expanded: false };
-  for (const el of document.querySelectorAll('[role="dialog"]')) el.setAttribute('data-nb-prior-dialog', '1');
+  for (const d of document.querySelectorAll('mat-mdc-dialog-container, [role="dialog"]')) d.setAttribute('data-nb-prior-dialog', '1');
   expand.click();
   return { ready: true, expanded: true };
 };
 
 const extractDeepReportFn = () => {
   const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
-  const pickBest = nodes => nodes
-    .map(el => ({ t: (el.innerText || '').trim(), priority: (el.className || '').toString().includes('report-content') ? 0 : 1 }))
+  // 实测真实正文容器（LABS-TAILWIND-DOC-VIEWER.deep-research-report-text），无导航与按钮杂项
+  const direct = [...document.querySelectorAll('.deep-research-report-text')].filter(visible).map(el => (el.innerText || '').trim()).filter(t => t.length > 300).sort((a, b) => b.length - a.length);
+  if (direct[0]) return direct[0].slice(0, 120000);
+  // 回退：新增报告弹层/正文容器（排除展开前已存在弹层），剥离按钮与图标文本，不回落整页 body
+  const clean = el => { const c = el.cloneNode(true); c.querySelectorAll('button, mat-icon, .material-icons, svg, nav').forEach(x => x.remove()); return (c.innerText || '').trim(); };
+  const fallback = [...document.querySelectorAll('.deep-research-report-container, [role="dialog"], [class*="report-content"], [class*="report-viewer"]')]
+    .filter(el => visible(el) && !el.hasAttribute('data-nb-prior-dialog'))
+    .map(el => ({ t: clean(el), pri: el.getAttribute('role') === 'dialog' || (el.className || '').toString().includes('report-content') ? 0 : 1 }))
     .filter(x => x.t.length > 200)
-    .sort((a, b) => (a.priority - b.priority) || (b.t.length - a.t.length))[0]?.t || '';
-  // 展开后的报告弹层不含发现卡完成横幅文案；只从新增的弹层/报告正文容器取正文，不回落整页 body 混入导航按钮。
-  const freshDialogs = [...document.querySelectorAll('[role="dialog"], [class*="report-content"], [class*="report-viewer"], main.document-stream')]
-    .filter(el => visible(el) && !el.hasAttribute('data-nb-prior-dialog'));
-  let text = pickBest(freshDialogs);
-  if (!text) {
-    const cards = [...document.querySelectorAll('[class*="deep-card"], [class*="source-discovery"], [class*="card"]')]
-      .filter(el => visible(el) && (el.innerText || '').includes('Deep Research 深度研究已完成！'));
-    text = pickBest(cards);
-  }
-  if (!text) return null;
-  return text.length > 120000 ? text.slice(0, 120000) : text;
+    .sort((a, b) => (a.pri - b.pri) || (b.t.length - a.t.length));
+  return fallback[0] ? fallback[0].t.slice(0, 120000) : null;
 };
 
 export async function runDeepResearch(cdp, topic, { signal, deepTimeoutMs = 45 * 60 * 1000, reloadMs = 60_000, pollMs = 15000, progressNote = null } = {}) {
@@ -578,8 +600,10 @@ export async function runDeepResearch(cdp, topic, { signal, deepTimeoutMs = 45 *
     await assertLoggedIn(cdp);
     const state = await pageEval(cdp, deepCompletedFn);
     if (state?.ready) {
-      await sleep(1500);
-      const report = await poll(cdp, extractDeepReportFn, null, { timeoutMs: 60000, intervalMs: 1500, signal, label: 'Deep Research 报告展开读取' });
+      // 展开前先关掉可能挡路的来源上传弹窗
+      await closeSourceDialogForResearch(cdp).catch(() => {});
+      await sleep(1000);
+      const report = await poll(cdp, extractDeepReportFn, null, { timeoutMs: 60000, intervalMs: 1500, signal, label: 'Deep Research 报告正文读取' });
       return { report, durationMs: Date.now() - startedAt };
     }
     const bodySnippet = await pageEval(cdp, () => (document.body?.innerText || '').match(/正在规划[^\n]*|正在研究网站[^\n]*/g)?.slice(0, 3) || []);
@@ -611,35 +635,51 @@ export async function clickStudioTile(cdp, label) {
 export async function runStudioMindmap(cdp, { signal, mindmapTimeoutMs = 20 * 60 * 1000, pollMs = 15000 } = {}) {
   throwIfAborted(signal);
   await clickButton(cdp, '以后再说', { optional: true });
-  const mmDeadline = Date.now() + 25000;
-  let mmReady = false;
-  while (Date.now() < mmDeadline && !mmReady) {
-    throwIfAborted(signal);
-    await clickStudioTile(cdp, '思维导图').then(() => { mmReady = true; }).catch(() => {});
-    if (!mmReady) await sleep(800);
-  }
-  if (!mmReady) throw new NotebookPageError('BUTTON_NOT_FOUND', '找不到 Studio 区「思维导图」按钮');
-  await poll(cdp, hasButtonFn, { text: '立即生成', exact: true }, { timeoutMs: 15000, intervalMs: 400, signal, label: '思维导图生成弹层' });
-  await clickButton(cdp, '立即生成', { exact: true });
+  const readCards = () => pageEval(cdp, () => {
+    const vis = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+    return [...document.querySelectorAll('artifact-library-item')].filter(vis).map(el => {
+      const c = el.cloneNode(true);
+      c.querySelectorAll('mat-icon, .material-icons, svg, button').forEach(x => x.remove());
+      return { title: (el.querySelector('.artifact-title')?.textContent || '').trim(), text: (c.innerText || '').trim().replace(/\s+/g, ' ') };
+    });
+  }).catch(() => []);
+  const beforeTitles = (await readCards()).filter(c => c.text.includes('思维导图')).map(c => c.title);
+
+  await clickStudioTile(cdp, '思维导图');
+  await poll(cdp, hasButtonFn, { text: '立即生成', exact: true }, { timeoutMs: 20000, intervalMs: 500, signal, label: '思维导图生成弹层' });
+  await pageEval(cdp, () => {
+    const vis = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+    const dlgs = [...document.querySelectorAll('mat-mdc-dialog-container, [role="dialog"]')].filter(d => vis(d) && (d.innerText || '').includes('立即生成'));
+    const scope = dlgs[dlgs.length - 1] || document;
+    const btn = [...scope.querySelectorAll('button')].filter(b => vis(b) && !b.disabled).find(b => (b.innerText || '').trim() === '立即生成');
+    if (btn) btn.click();
+    return true;
+  });
   await clickButton(cdp, '以后再说', { optional: true });
+
   const startedAt = Date.now();
-  const card = await poll(cdp, () => {
-    const bodyText = document.body?.innerText || '';
-    if (bodyText.includes('正在生成思维导图')) return null;
-    const nodes = [...document.querySelectorAll('svg text, [class*="mindmap"] [class*="node"], [class*="mind-map"] text')]
-      .map(el => (el.textContent || '').trim()).filter(Boolean);
-    const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
-    const candidates = [...document.querySelectorAll('artifact-library-item, [class*="card"], [class*="studio"] li, [class*="artifact"]')]
-      .filter(el => visible(el) && (/未读|\d+\s*个来源\s*·/.test(el.innerText || '')) && (el.innerText || '').length < 600)
-      .map(el => (el.innerText || '').trim());
-    if (!candidates.length && nodes.length < 3) return null;
-    return { cardText: candidates[0] || '', nodes: [...new Set(nodes)].slice(0, 120) };
-  }, null, { timeoutMs: mindmapTimeoutMs, intervalMs: pollMs, signal, label: 'Studio 思维导图完成卡片' });
-  const summary = [
-    card.cardText ? `Studio 思维导图已生成：${card.cardText.replace(/\s+/g, ' ')}` : 'Studio 思维导图已生成。',
-    card.nodes.length ? `核心节点：${card.nodes.slice(0, 30).join(' / ')}` : '',
-  ].filter(Boolean).join('\n');
-  return { summaryText: summary, markdown: `# Studio 思维导图\n\n${summary}\n\n## 导图节点\n\n${card.nodes.map(n => `- ${n}`).join('\n')}`, durationMs: Date.now() - startedAt };
+  const deadline = startedAt + mindmapTimeoutMs;
+  let card = null;
+  while (Date.now() < deadline) {
+    throwIfAborted(signal);
+    await assertLoggedIn(cdp);
+    const running = await pageEval(cdp, () => (document.body?.innerText || '').includes('正在生成思维导图')).catch(() => false);
+    if (!running) {
+      const items = await readCards();
+      const realHit = items.find(c => c.text.includes('思维导图') && c.text.includes('个来源') && (!c.title || !beforeTitles.includes(c.title)));
+      const fallbackHit = !items.length ? await pageEval(cdp, () => {
+        const vis = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+        const el = [...document.querySelectorAll('[class*="card"]')].filter(e => vis(e) && /思维导图|导图/.test(e.innerText || '') && /未读/.test(e.innerText || ''))[0];
+        return el ? { title: (el.querySelector('strong')?.textContent || el.innerText || '').trim().slice(0, 60), text: (el.innerText || '').trim().replace(/\s+/g, ' ') } : null;
+      }, null).catch(() => null) : null;
+      if (realHit || fallbackHit) { card = realHit || fallbackHit; break; }
+    }
+    await sleep(pollMs);
+  }
+  if (!card) throw new NotebookPageError('PAGE_STEP_TIMEOUT', 'Studio 思维导图等待完成卡片超时，可在原笔记本 Studio 区稍后查看。');
+  const nodes = await pageEval(cdp, () => [...new Set([...document.querySelectorAll('svg text')].map(el => (el.textContent || '').trim()).filter(Boolean))].slice(0, 40)).catch(() => []);
+  const summary = `Studio 思维导图已生成：《${card.title || '思维导图'}》${card.text ? '（' + card.text.slice(0, 140) + '）' : ''}${nodes.length ? '\n核心节点：' + nodes.slice(0, 25).join(' / ') : ''}`;
+  return { summaryText: summary, markdown: `# Studio 思维导图：${card.title || '思维导图'}\n\n${summary}\n\n可在原笔记本右侧 Studio 面板中查看完整可交互导图。`, durationMs: Date.now() - startedAt };
 }
 
 export async function openAndExtractStudioReport(cdp, { anchors = STUDIO_REPORT_ANCHORS, targetTitle = '', signal } = {}) {
@@ -753,7 +793,7 @@ export async function probeStudioReportDialog(cdp, { notebookUrl, baseUrl = DEFA
   });
 }
 
-export function createPageJobRunner(browserManager, { baseUrl = DEFAULT_BASE_URL, timeouts = {}, studioReportAnchors = STUDIO_REPORT_ANCHORS } = {}) {
+export function createPageJobRunner(browserManager, { baseUrl = DEFAULT_BASE_URL, timeouts = {}, studioReportAnchors = STUDIO_REPORT_ANCHORS, onNotebookUrl = null } = {}) {
   const t = {
     sourceIndexMs: 3000,
     sourceTimeoutMs: 40000,
@@ -776,6 +816,7 @@ export function createPageJobRunner(browserManager, { baseUrl = DEFAULT_BASE_URL
         await openNotebook(cdp, { notebookUrl: p.notebookUrl, baseUrl, signal });
         await assertLoggedIn(cdp);
         const notebookUrl = await pageEval(cdp, () => location.href);
+        if (onNotebookUrl) { try { onNotebookUrl(job.jobId, notebookUrl); } catch { /* 忽略回填失败 */ } }
         if (capability === 'studioMindmap') {
           const r = await runStudioMindmap(cdp, { signal, mindmapTimeoutMs: t.mindmapTimeoutMs, pollMs: t.longPollMs });
           return { ...r, summaryText: `${r.summaryText}\n\n原笔记本：${notebookUrl}`, notebookUrl };
@@ -789,6 +830,7 @@ export function createPageJobRunner(browserManager, { baseUrl = DEFAULT_BASE_URL
       const headingTitle = explicitTitle || derivedTitle;
       const opened = await openNotebook(cdp, { notebookUrl: p.notebookUrl || null, title: explicitTitle, autoTitle: derivedTitle, baseUrl, signal });
       const notebookUrl = opened.notebookUrl;
+      if (onNotebookUrl) { try { onNotebookUrl(job.jobId, notebookUrl); } catch { /* 忽略回填失败 */ } }
 
       if (capability === 'sourceQa') {
         for (const source of p.sources || []) {
