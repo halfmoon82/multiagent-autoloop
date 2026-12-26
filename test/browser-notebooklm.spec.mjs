@@ -39,7 +39,8 @@ function mockNotebookHtml() {
     <button id="add-source-btn">添加来源</button>
     <button id="mode-btn">Fast Research</button>
   </div>
-  <div id="source-tiles" hidden><button id="tile-web">网站</button><button id="tile-text">复制的文字</button></div>
+  <div id="source-tiles" hidden><button id="tile-web">网站</button><button id="tile-text">复制的文字</button><input type="file" id="file-input" style="display:none"></div>
+  <div role="dialog" id="stale-dialog">${'历史残留弹窗内容不属于本次深度报告。'.repeat(30)}</div>
   <div id="mode-menu" hidden><div role="menuitem" id="mi-fast">Fast Research</div><div role="menuitem" id="mi-deep">Deep Research</div></div>
   <div id="url-form" hidden><textarea aria-label="输入网址"></textarea><button class="insert-btn" data-kind="url">插入</button></div>
   <div id="text-form" hidden><textarea aria-label="粘贴的文字" class="copied-text-input-textarea"></textarea><button class="insert-btn" data-kind="text">插入</button></div>
@@ -55,7 +56,14 @@ function mockNotebookHtml() {
   <script>
     window.__deleted = false;
     window.__reportConfirmClicked = false;
+    window.__uploadedFiles = [];
     const $ = s => document.querySelector(s);
+    $('#file-input').addEventListener('change', e => {
+      for (const f of e.target.files || []) window.__uploadedFiles.push(f.name);
+      const item = document.createElement('div'); item.className = 'source-list-item';
+      item.textContent = '本地文件 ' + (e.target.files?.[0]?.name || '');
+      $('#sources').append(item);
+    });
     $('#add-source-btn').onclick = () => { $('#source-tiles').hidden = false; };
     const openTextTile = () => { $('#source-tiles').hidden = false; };
     $('#tile-web').onclick = () => { $('#url-form').hidden = false; };
@@ -159,6 +167,14 @@ async function runCdpPart() {
       res.end('<!doctype html><meta charset="utf-8"><form><input type="password" name="pw"></form>');
       return;
     }
+    if (u.pathname === '/slow-existing') {
+      res.end(`<!doctype html><html><head><meta charset="utf-8"></head><body><script>setTimeout(() => { document.body.innerHTML = '<input class="title-input" value="主人原有标题" style="width:280px">'; }, 1500);</script></body></html>`);
+      return;
+    }
+    if (u.pathname.startsWith('/slow-home')) {
+      res.end(`<!doctype html><html><head><meta charset="utf-8"></head><body><script>setTimeout(() => { const b = document.createElement('button'); b.textContent = '新建笔记本'; b.onclick = () => { location.href = '/notebook/slow-' + crypto.randomUUID(); }; document.body.append(b); }, 1500);</script></body></html>`);
+      return;
+    }
     res.end(mockNotebookHtml());
   });
   await new Promise(r => httpServer.listen(0, '127.0.0.1', r));
@@ -193,9 +209,17 @@ async function runCdpPart() {
       console.log('[cdp] add sources');
       await addSource(cdp, { type: 'text', value: '公开会议记录文字段落' });
       await addSource(cdp, { type: 'url', value: 'https://www.youtube.com/watch?v=demo123' });
+      // F1: type=file 本机文件导入走真实 DOM.getDocument + DOM.setFileInputFiles
+      const sampleFile = path.join(workDir, 'local-import-notes.txt');
+      writeFileSync(sampleFile, '本地文件导入测试内容');
+      const countAfterFile = await addSource(cdp, { type: 'file', value: sampleFile });
+      assert.ok(countAfterFile >= 3, `file source should add a source tile, got ${countAfterFile}`);
+      assert.ok((await cdp.evaluate('window.__uploadedFiles')).includes('local-import-notes.txt')); // atomic-ok: 自研 CDP 客户端 Runtime.evaluate，非 Playwright Locator
       console.log('[cdp] ask question');
       const ans = await askQuestion(cdp, '请总结两个来源的异同');
       assert.match(ans.answer, /带引用回答/);
+      const ans2 = await askQuestion(cdp, '第二个追问新观点');
+      assert.ok(ans2.answer.includes('第二个追问新观点') && ans2.answer !== ans.answer);
 
       // Fast Research 模式与导入
       console.log('[cdp] fast research');
@@ -207,6 +231,9 @@ async function runCdpPart() {
       console.log('[cdp] deep research');
       const deep = await runDeepResearch(cdp, '个人版自动化深度研究', { deepTimeoutMs: 15000, reloadMs: 0, pollMs: 300 });
       assert.ok(deep.report.includes('第一章 行业格局'), `deep report len=${deep.report.length}`);
+      assert.ok(deep.report.includes('深度研究完整报告'));
+      assert.ok(!deep.report.includes('历史残留弹窗'), 'deep report must not read pre-existing dialog');
+      assert.ok(!deep.report.includes('添加来源') && !deep.report.includes('arrow_forward') && !deep.report.includes('Fast Research'), 'deep report must not mix page nav buttons');
       assert.equal(await cdp.evaluate('window.__deleted'), false, 'must never click 删除 button'); // atomic-ok: 自研 CDP 客户端 Runtime.evaluate，非 Playwright Locator
 
       // Studio 思维导图：显式点「立即生成」并等待完成卡片
@@ -230,6 +257,18 @@ async function runCdpPart() {
       const jobOut = await runner({ jobId: 'job_cdp_smoke', capability: 'sourceQa', params: { sources: [{ type: 'text', value: '来源内容 A' }], question: '总结 A' } }, { signal: new AbortController().signal });
       assert.ok(jobOut.markdown.includes('带引用回答'));
       assert.match(jobOut.notebookUrl, /\/notebook\//);
+
+      // F4: 慢加载 SPA（>1s 挂载）轮询等待，复用已有 notebookUrl 默认不改原标题、显式 title 才改
+      const slowExistingUrl = `${baseUrl}/slow-existing`;
+      const openedExisting = await openNotebook(cdp, { notebookUrl: slowExistingUrl, title: '', autoTitle: '自动推导不应覆盖原标题' });
+      assert.equal(openedExisting.notebookUrl, slowExistingUrl);
+      assert.equal(await cdp.evaluate(`document.querySelector('input.title-input')?.value`), '主人原有标题'); // atomic-ok: 自研 CDP 客户端 Runtime.evaluate，非 Playwright Locator
+      await openNotebook(cdp, { notebookUrl: slowExistingUrl, title: '显式新标题' });
+      assert.equal(await cdp.evaluate(`document.querySelector('input.title-input')?.value`), '显式新标题'); // atomic-ok: 自研 CDP 客户端 Runtime.evaluate，非 Playwright Locator
+      const slowHomeOpened = await openNotebook(cdp, { baseUrl: `${baseUrl}/slow-home`, autoTitle: '慢加载自动标题', title: '慢加载首页命名' });
+      assert.match(slowHomeOpened.notebookUrl, /\/notebook\/slow-/);
+      // F4 登录墙立即报错（不被 SPA 轮询吞掉成超时）
+      await assert.rejects(openNotebook(cdp, { notebookUrl: `${baseUrl}/login-wall` }), e => e.code === 'LOGIN_REQUIRED');
     } finally {
       await page.close();
     }
@@ -433,6 +472,15 @@ async function runSandboxPart() {
       return v.includes('【NotebookLM 研究结果】Material Design 3 调研') && v.includes('保留我的原草稿');
     });
     assert.equal(sentMessages.length, 0, 'ui/message must fill composer only, never auto-send');
+
+    // F6: 展开「查看详情」后跨 DOM 重建与 4s 自动轮询周期保持展开，不被收起或清空
+    await frame.locator(`.job-card[data-job-id="${seedJob.jobId}"] [data-action="view-detail"]`).click();
+    const detailBox = frame.locator(`.job-card[data-job-id="${seedJob.jobId}"] .detail`);
+    await detailBox.waitFor({ state: 'visible' });
+    seedStore.update(seedJob.jobId, { summaryText: '已整理 5 条重点结论（详情更新标记），含引用来源。' });
+    await page.waitForTimeout(4600);
+    assert.equal(await detailBox.isVisible(), true, 'expanded detail must remain visible across rebuild and 4s polling');
+    assert.ok((await detailBox.textContent()).includes('详情更新标记'));
 
     // Surface 1：返回列表后正常行显示「内置插件」、可打开面板与切换总开关
     await page.locator('#session-plugin-pane button', { hasText: '列表' }).click();

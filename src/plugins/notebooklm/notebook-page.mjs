@@ -46,6 +46,24 @@ async function pageEval(cdp, fn, arg = null, timeoutMs = 15000) {
   return cdp.evaluate(expr, { timeoutMs });
 }
 
+// 以 CDP 参数传递不可信页面文本，避免 JSON.stringify 拼接进 JS 代码字符串造成代码构造风险。
+async function callPageFnWithArgs(cdp, functionDeclaration, args = [], timeoutMs = 10000) {
+  const globalObj = await cdp.send('Runtime.evaluate', { expression: 'globalThis' }, { timeoutMs });
+  const objectId = globalObj?.result?.objectId;
+  if (!objectId) throw new Error('无法获取页面执行上下文');
+  const res = await cdp.send('Runtime.callFunctionOn', {
+    objectId,
+    functionDeclaration,
+    arguments: args.map(value => ({ value: value === undefined ? null : value })),
+    returnByValue: true,
+    awaitPromise: true,
+  }, { timeoutMs });
+  if (res?.exceptionDetails) {
+    throw new Error(String(res.exceptionDetails.exception?.description || res.exceptionDetails.text || '页面脚本异常').slice(0, 300));
+  }
+  return res?.result?.value;
+}
+
 const sleepPage = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function poll(cdp, fn, arg, { timeoutMs = 30000, intervalMs = 500, signal, label = '页面状态' } = {}) {
@@ -169,7 +187,7 @@ async function waitNotebookUrl(cdp, timeoutMs = 30000, signal) {
   return found;
 }
 
-export async function openNotebook(cdp, { notebookUrl = null, title = '', baseUrl = DEFAULT_BASE_URL, signal } = {}) {
+export async function openNotebook(cdp, { notebookUrl = null, title = '', autoTitle = '', baseUrl = DEFAULT_BASE_URL, signal } = {}) {
   const targetUrl = notebookUrl || `${baseUrl.replace(/\/$/, '')}/`;
   await cdp.navigate(targetUrl);
   if (!notebookUrl) {
@@ -185,11 +203,17 @@ export async function openNotebook(cdp, { notebookUrl = null, title = '', baseUr
     if (!clicked) throw new NotebookPageError('BUTTON_NOT_FOUND', '等待 30 秒仍未出现可点击的「新建笔记本」按钮');
     await waitNotebookUrl(cdp, 30000, signal);
   } else {
-    await poll(cdp, () => Boolean(document.querySelector('input.title-input') || document.querySelector('textarea.query-box-input')), null, { timeoutMs: 30000, intervalMs: 600, signal, label: '已有笔记本页面加载' });
+    await poll(cdp, () => {
+      const vis = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+      if (location.hostname === 'accounts.google.com' || [...document.querySelectorAll('input[type="password"]')].some(vis)) return true;
+      return Boolean(document.querySelector('input.title-input') || document.querySelector('textarea.query-box-input'));
+    }, null, { timeoutMs: 30000, intervalMs: 600, signal, label: '已有笔记本页面加载' });
     await assertLoggedIn(cdp);
   }
-  if (title) {
-    const renamed = await renameNotebook(cdp, title);
+  // 复用已有 notebookUrl 时默认不改原标题；只有新建笔记本（autoTitle）或显式 title 才重命名。
+  const renameTo = String(title || '').trim() || (!notebookUrl ? String(autoTitle || '').trim() : '');
+  if (renameTo) {
+    const renamed = await renameNotebook(cdp, renameTo);
     if (!renamed) throw new NotebookPageError('RENAME_FAILED', '笔记本重命名未生效（未找到 input.title-input）');
   }
   return { notebookUrl: await pageEval(cdp, () => location.href) };
@@ -314,13 +338,14 @@ async function addSourceInner(cdp, source, { signal, before, sourceTimeoutMs }) 
     await clickSourceButton(cdp, '插入', { exact: true });
     await waitMore('URL 导入');
   } else if (source.type === 'file') {
-    let { result } = await cdp.send('DOM.getDocument', { depth: 1 });
-    let q = await cdp.send('DOM.querySelector', { nodeId: result.root.nodeId, selector: 'input[type="file"]' });
+    await cdp.send('DOM.enable');
+    let { root } = await cdp.send('DOM.getDocument', { depth: 1, pierce: true });
+    let q = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector: 'input[type="file"]' });
     if (!q.nodeId) {
       await clickButton(cdp, '上传', { optional: true });
       await sleep(300);
-      ({ result } = await cdp.send('DOM.getDocument', { depth: 1 }));
-      q = await cdp.send('DOM.querySelector', { nodeId: result.root.nodeId, selector: 'input[type="file"]' });
+      ({ root } = await cdp.send('DOM.getDocument', { depth: 1, pierce: true }));
+      q = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector: 'input[type="file"]' });
     }
     if (!q.nodeId) throw new NotebookPageError('FILE_INPUT_NOT_FOUND', '未找到文件上传 input[type=file]');
     await cdp.send('DOM.setFileInputFiles', { files: [source.value], nodeId: q.nodeId });
@@ -499,7 +524,7 @@ export async function askQuestion(cdp, question, { signal, answerTimeoutMs = 120
   while (Date.now() < deadline) {
     throwIfAborted(signal);
     try {
-      const got = await cdp.evaluate(`(() => { const got = (${extractAnswerFn.toString()})(); const prev = ${JSON.stringify(prevAnswer)}; return got && (!prev || got.answer !== prev) ? got : null; })()`, { timeoutMs: 10000 });
+      const got = await callPageFnWithArgs(cdp, `function(prev) { const got = (${extractAnswerFn.toString()})(); return got && (!prev || got.answer !== prev) ? got : null; }`, [prevAnswer], 10000);
       if (got) return got;
     } catch (error) { lastErr = error; }
     await sleep(800);
@@ -513,23 +538,28 @@ const deepCompletedFn = () => {
   const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
   const expand = [...document.querySelectorAll('button, [role="button"]')].find(el => visible(el) && (el.innerText || '').includes('expand_content') && !(el.innerText || '').includes('删除'));
   if (!expand) return { ready: true, expanded: false };
+  for (const el of document.querySelectorAll('[role="dialog"]')) el.setAttribute('data-nb-prior-dialog', '1');
   expand.click();
   return { ready: true, expanded: true };
 };
 
 const extractDeepReportFn = () => {
   const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
-  const candidates = [];
-  for (const sel of ['[role="dialog"]', '[class*="report"]', '[class*="source-discovery"]', 'main', 'body']) {
-    for (const el of document.querySelectorAll(sel)) {
-      if (!visible(el)) continue;
-      const t = (el.innerText || '').trim();
-      if (t.includes('Deep Research 深度研究已完成！') && t.length > 500) candidates.push({ t, area: sel === 'body' ? 1 : 0 });
-    }
+  const pickBest = nodes => nodes
+    .map(el => ({ t: (el.innerText || '').trim(), priority: (el.className || '').toString().includes('report-content') ? 0 : 1 }))
+    .filter(x => x.t.length > 200)
+    .sort((a, b) => (a.priority - b.priority) || (b.t.length - a.t.length))[0]?.t || '';
+  // 展开后的报告弹层不含发现卡完成横幅文案；只从新增的弹层/报告正文容器取正文，不回落整页 body 混入导航按钮。
+  const freshDialogs = [...document.querySelectorAll('[role="dialog"], [class*="report-content"], [class*="report-viewer"], main.document-stream')]
+    .filter(el => visible(el) && !el.hasAttribute('data-nb-prior-dialog'));
+  let text = pickBest(freshDialogs);
+  if (!text) {
+    const cards = [...document.querySelectorAll('[class*="deep-card"], [class*="source-discovery"], [class*="card"]')]
+      .filter(el => visible(el) && (el.innerText || '').includes('Deep Research 深度研究已完成！'));
+    text = pickBest(cards);
   }
-  candidates.sort((a, b) => (a.area - b.area) || (b.t.length - a.t.length));
-  if (!candidates.length) return null;
-  return candidates[0].t.length > 120000 ? candidates[0].t.slice(0, 120000) : candidates[0].t;
+  if (!text) return null;
+  return text.length > 120000 ? text.slice(0, 120000) : text;
 };
 
 export async function runDeepResearch(cdp, topic, { signal, deepTimeoutMs = 45 * 60 * 1000, reloadMs = 60_000, pollMs = 15000, progressNote = null } = {}) {
@@ -754,8 +784,10 @@ export function createPageJobRunner(browserManager, { baseUrl = DEFAULT_BASE_URL
         return { ...r, notebookUrl };
       }
 
-      const title = p.title || (p.topic ? p.topic.slice(0, 40) : '') || (p.question ? p.question.slice(0, 30) : '');
-      const opened = await openNotebook(cdp, { notebookUrl: p.notebookUrl || null, title, baseUrl, signal });
+      const derivedTitle = (p.topic ? p.topic.slice(0, 40) : '') || (p.question ? p.question.slice(0, 30) : '');
+      const explicitTitle = p.title ? String(p.title) : '';
+      const headingTitle = explicitTitle || derivedTitle;
+      const opened = await openNotebook(cdp, { notebookUrl: p.notebookUrl || null, title: explicitTitle, autoTitle: derivedTitle, baseUrl, signal });
       const notebookUrl = opened.notebookUrl;
 
       if (capability === 'sourceQa') {
@@ -766,7 +798,7 @@ export function createPageJobRunner(browserManager, { baseUrl = DEFAULT_BASE_URL
         }
         const question = p.question || '请基于全部来源整理带引用的中文核心要点。';
         const { answer, citationCount } = await askQuestion(cdp, question, { signal, answerTimeoutMs: t.answerTimeoutMs });
-        const markdown = `# ${title || 'NotebookLM 来源问答'}\n\n${answer}\n\n---\n引用来源标记数：${citationCount}\n原笔记本：${notebookUrl}\n`;
+        const markdown = `# ${headingTitle || 'NotebookLM 来源问答'}\n\n${answer}\n\n---\n引用来源标记数：${citationCount}\n原笔记本：${notebookUrl}\n`;
         return { summaryText: `${makeSummary(answer, 3200)}\n\n原笔记本：${notebookUrl}`, markdown, notebookUrl };
       }
 
