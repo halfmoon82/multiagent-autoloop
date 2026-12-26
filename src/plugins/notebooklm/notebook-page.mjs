@@ -512,6 +512,10 @@ const askQuestionPollFn = (prevArg) => {
   return { answer, citationCount: document.querySelectorAll('button.citation-marker, [class*="citation"]').length };
 };
 
+export async function readLatestAnswer(cdp, prevAnswer = null) {
+  return pageEval(cdp, askQuestionPollFn, prevAnswer, 10000);
+}
+
 export async function askQuestion(cdp, question, { signal, answerTimeoutMs = 120000, stableMs = 2000 } = {}) {
   throwIfAborted(signal);
   const prev = await pageEval(cdp, askQuestionPollFn, null).catch(() => null);
@@ -543,7 +547,7 @@ export async function askQuestion(cdp, question, { signal, answerTimeoutMs = 120
   while (Date.now() < deadline) {
     throwIfAborted(signal);
     try {
-      const got = await pageEval(cdp, askQuestionPollFn, prevAnswer, 10000);
+      const got = await readLatestAnswer(cdp, prevAnswer);
       if (got) {
         if (got.answer !== lastCandidate) {
           lastCandidate = got.answer;
