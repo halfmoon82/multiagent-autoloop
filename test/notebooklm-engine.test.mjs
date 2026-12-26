@@ -17,6 +17,7 @@ import {
 } from '../src/plugins/notebooklm/policy.mjs';
 import { JobStore } from '../src/plugins/notebooklm/jobs.mjs';
 import { createNotebooklmService } from '../src/plugins/notebooklm/server.mjs';
+import { openNotebook } from '../src/plugins/notebooklm/notebook-page.mjs';
 
 function tempDir(t) {
   const dir = mkdtempSync(path.join(tmpdir(), 'nb-engine-'));
@@ -500,4 +501,52 @@ test('worker stopSync: synchronous shutdown converges current running job before
   svc.worker.currentAbort?.abort();
   await new Promise(r => setTimeout(r, 80));
   assert.equal(svc.store.get(job.jobId).status, 'failed', 'late runner resolution must not overwrite interruption status');
+});
+
+
+test('login: persistent landingSignIn fails openNotebook with LOGIN_REQUIRED (new and existing notebook)', async () => {
+  const landingState = {
+    url: 'https://notebook.google.com/',
+    onAccountsHost: false, hasPassword: false, hasCaptcha: false,
+    hasNewNotebook: false, landingSignIn: true, bodyHead: '您的研究与思考好帮手 登录',
+  };
+  let navigations = 0;
+  const cdp = {
+    navigate: async () => { navigations += 1; },
+    evaluate: async () => landingState,
+  };
+  await assert.rejects(
+    openNotebook(cdp, { baseUrl: 'https://notebook.google.com', signal: AbortSignal.timeout(6000) }),
+    e => e.code === 'LOGIN_REQUIRED',
+  );
+  assert.ok(navigations >= 2 && navigations <= 3, `landing page should retry a bounded reload, got ${navigations}`);
+
+  await assert.rejects(
+    openNotebook(cdp, { notebookUrl: 'https://notebook.google.com/notebook/abc12345', signal: AbortSignal.timeout(5000) }),
+    e => e.code === 'LOGIN_REQUIRED',
+  );
+});
+
+test('login: check_login maps landingSignIn to login_required and keeps queue paused', async t => {
+  const dir = tempDir(t);
+  const s = loadSettings(dir);
+  s.loginStatus = 'login_required';
+  saveSettings(dir, s);
+  const landingState = {
+    url: 'https://notebook.google.com/', onAccountsHost: false,
+    hasPassword: false, hasCaptcha: false, hasNewNotebook: false,
+    landingSignIn: true, bodyHead: '您的研究与思考好帮手 登录',
+  };
+  const browserManager = {
+    attachUrl: null,
+    openPage: async () => ({ cdp: { evaluate: async () => landingState }, close: async () => {} }),
+    stop: async () => {},
+  };
+  const svc = createNotebooklmService({ dataDir: dir, env: {}, browserManager, runner: async () => ({ summaryText: 'unused' }) });
+  t.after(() => svc.dispose());
+  const res = await svc.callTool('notebooklm_check_login');
+  assert.equal(res.structuredContent.loginStatus, 'login_required');
+  assert.equal(loadSettings(dir).loginStatus, 'login_required');
+  const panel = await svc.callTool('notebooklm_panel_state');
+  assert.equal(panel.structuredContent.queueStats.paused, true);
 });

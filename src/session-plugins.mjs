@@ -47,6 +47,7 @@ const SAFE_CHILD_ENV_KEYS = [
 const SECRET_KEY_RE = /(?:token|secret|passw(?:or)?d|credential|cookie|bearer|authorization|apikey|privatekey|accesskey|session[-_]?id)/i;
 const SECRET_KEY_WORDS = new Set(['key', 'pat', 'pass', 'pwd', 'auth', 'cred', 'creds', 'private']);
 const SECRET_VALUE_RE = /^(?:sk-|pk_|ghp_|gho_|ghu_|ghs_|github_pat_|glpat-|npm_|figd_|xox[baprs]-|AIza|(?:Bearer|Basic|Token)\s+\S+)/i;
+const NOTEBOOKLM_RUNTIME_ENV_KEYS = ['NOTEBOOKLM_ATTACH_URL', 'NOTEBOOKLM_CHROME_PATH', 'NOTEBOOKLM_HEADFUL'];
 const FORBIDDEN_HTTP_HEADERS = new Set(['host', 'content-length', 'transfer-encoding', 'connection', 'content-type', 'mcp-session-id']);
 
 function isForbiddenEnvRef(name) {
@@ -847,6 +848,11 @@ function resolveChildEnv(plugin, hostEnv) {
   for (const [key, value] of Object.entries(plugin.plainEnv || {})) {
     if (!isForbiddenEnvRef(key)) childEnv[key] = String(value);
   }
+  if (plugin.id === 'notebooklm') {
+    for (const key of NOTEBOOKLM_RUNTIME_ENV_KEYS) {
+      if (plugin.plainEnv?.[key] === undefined && hostEnv[key] !== undefined) childEnv[key] = String(hostEnv[key]);
+    }
+  }
   const mappedSources = new Set();
   for (const [targetKey, sourceRef] of Object.entries(plugin.envRefMap || {})) {
     if (!isForbiddenEnvRef(targetKey) && !isForbiddenEnvRef(sourceRef) && hostEnv[sourceRef] !== undefined) {
@@ -867,6 +873,11 @@ function resolveAcpEnvArray(plugin, hostEnv) {
   const map = new Map();
   for (const [key, value] of Object.entries(plugin.plainEnv || {})) {
     if (!isForbiddenEnvRef(key)) map.set(key, String(value));
+  }
+  if (plugin.id === 'notebooklm') {
+    for (const key of NOTEBOOKLM_RUNTIME_ENV_KEYS) {
+      if (!map.has(key) && hostEnv[key] !== undefined) map.set(key, String(hostEnv[key]));
+    }
   }
   const mappedSources = new Set();
   for (const [targetKey, sourceRef] of Object.entries(plugin.envRefMap || {})) {

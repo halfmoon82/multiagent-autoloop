@@ -195,31 +195,39 @@ export async function openNotebook(cdp, { notebookUrl = null, title = '', autoTi
     // 真实 Google 首页 Angular 渲染常需 3–8 秒：轮询等「新建笔记本」可点击，期间检测登录墙。
     const deadline = Date.now() + 40000;
     let clicked = false;
-    let lastReloadAt = 0;
+    let landingReloads = 0;
+    let lastLandingSignIn = false;
     while (Date.now() < deadline && !clicked) {
       throwIfAborted(signal);
       const st = await inspectLogin(cdp).catch(() => null);
+      lastLandingSignIn = Boolean(st?.landingSignIn);
       if (st && (st.onAccountsHost || st.hasPassword || st.hasCaptcha)) {
         throw new NotebookPageError('LOGIN_REQUIRED', '本机 Google 登录已失效，请在本机浏览器确认登录状态。');
       }
       if (st?.landingSignIn) {
-        if (Date.now() - lastReloadAt > 3500) {
-          lastReloadAt = Date.now();
+        // 兼容偶发 Cookie 水合延迟允许重载 1 次；重载后仍是落地登录页立即判登录失效，避免空耗 40 秒误报按钮缺失。
+        if (landingReloads < 1) {
+          landingReloads += 1;
           await sleep(1800);
           try { await cdp.navigate(targetUrl); } catch { /* 下轮重试 */ }
+          await sleep(900);
+          continue;
         }
-        await sleep(900);
-        continue;
+        throw new NotebookPageError('LOGIN_REQUIRED', '本机 Google 登录已失效或未登录，请在插件面板完成登录后重试。');
       }
       clicked = await clickButton(cdp, '新建笔记本', { optional: true }).catch(() => false) || await clickButton(cdp, '创建笔记本', { optional: true }).catch(() => false);
       if (!clicked) await sleep(700);
     }
+    if (!clicked && lastLandingSignIn) throw new NotebookPageError('LOGIN_REQUIRED', '本机 Google 登录已失效或未登录，请在插件面板完成登录后重试。');
     if (!clicked) throw new NotebookPageError('BUTTON_NOT_FOUND', '等待 40 秒仍未在已登录首页出现新建笔记本入口');
     await waitNotebookUrl(cdp, 30000, signal);
   } else {
     await poll(cdp, () => {
       const vis = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
       if (location.hostname === 'accounts.google.com' || [...document.querySelectorAll('input[type="password"]')].some(vis)) return true;
+      const landingSignIn = [...document.querySelectorAll('a, button')].some(el => vis(el) && /登录 Gemini Notebook/.test(el.innerText || ''))
+        || ((document.body?.innerText || '').includes('您的研究与思考好帮手') && [...document.querySelectorAll('a, button')].some(el => vis(el) && (el.innerText || '').trim() === '登录'));
+      if (landingSignIn) return true;
       return Boolean(document.querySelector('input.title-input') || document.querySelector('textarea.query-box-input'));
     }, null, { timeoutMs: 30000, intervalMs: 600, signal, label: '已有笔记本页面加载' });
     await assertLoggedIn(cdp);

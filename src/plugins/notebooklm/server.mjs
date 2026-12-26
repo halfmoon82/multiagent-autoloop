@@ -20,6 +20,7 @@ import { STUDIO_REPORT_ANCHORS, createPageJobRunner, inspectLogin } from './note
 export const PANEL_URI = 'ui://notebooklm/panel';
 export const MCP_PROTOCOL_VERSION = '2025-06-18';
 const MAX_TEXT_JSON = 12000;
+const INTERNAL_DELIVERY_TOOLS = new Set(['notebooklm_claim_deliverables', 'notebooklm_confirm_delivery']);
 
 const appUi = visibility => ({ ui: { resourceUri: PANEL_URI, visibility } });
 
@@ -146,6 +147,10 @@ const TOOLS = [
   },
 ];
 
+const SESSION_MODEL_TOOL_NAMES = new Set(
+  TOOLS.filter(t => !INTERNAL_DELIVERY_TOOLS.has(t.name) && t._meta?.ui?.visibility?.includes('model')).map(t => t.name),
+);
+
 function boundTextJson(data) {
   const full = JSON.stringify(data);
   if (full.length <= MAX_TEXT_JSON) return full;
@@ -186,6 +191,7 @@ export function createNotebooklmService({
   baseUrl = 'https://notebook.google.com',
   pageTimeouts = {},
   checkLoginRunner = null,
+  env = process.env,
   maxQueue = 20,
   now = () => Date.now(),
 } = {}) {
@@ -193,8 +199,8 @@ export function createNotebooklmService({
   store.recoverInterrupted();
   let worker = null;
   const browser = browserManager || new NotebookBrowserManager(dataDir, {
-    attachUrl: process.env.NOTEBOOKLM_ATTACH_URL || null,
-    headlessTasks: process.env.NOTEBOOKLM_HEADFUL !== '1',
+    attachUrl: env.NOTEBOOKLM_ATTACH_URL || null,
+    headlessTasks: env.NOTEBOOKLM_HEADFUL !== '1',
     isBusy: () => { store.recoverInterrupted(); return Boolean(worker?.running) || store.queueStats().queued > 0 || store.queueStats().running > 0; },
   });
   const pageRunner = runner || createPageJobRunner(browser, { baseUrl, timeouts: pageTimeouts, onNotebookUrl: (jobId, url) => store.update(jobId, { notebookUrl: url }) });
@@ -217,9 +223,11 @@ export function createNotebooklmService({
   // 进程启动后若已有未完成任务（且未因登录暂停），交由后台队列继续。
   worker.wake();
 
+  const isSessionChild = Boolean(String(env.NOTEBOOKLM_SESSION_ID || '').trim());
+
   function resolveOrigin(args) {
     // 宿主按会话注入的环境变量优先，防止模型伪造或串投其他会话。
-    const bound = String(process.env.NOTEBOOKLM_SESSION_ID || '').trim();
+    const bound = String(env.NOTEBOOKLM_SESSION_ID || '').trim();
     return bound || String(args?.originSessionId || '').trim();
   }
 
@@ -250,7 +258,7 @@ export function createNotebooklmService({
           const cdp = await CdpSession.connect(existing.webSocketDebuggerUrl, { timeoutMs: 1500 });
           try {
             const st = await inspectLogin(cdp);
-            if (st.onAccountsHost || st.hasPassword || st.hasCaptcha) return { loginStatus: 'login_required', pro: false, message: '登录已失效，请在浏览器处理。' };
+            if (st.onAccountsHost || st.hasPassword || st.hasCaptcha || st.landingSignIn) return { loginStatus: 'login_required', pro: false, message: '登录已失效，请在浏览器处理。' };
             if (st.hasNewNotebook || /\/notebook\//.test(new URL(st.url).pathname)) {
               const pro = await cdp.evaluate(`document.body.innerText.slice(0, 3000)`).then(t => /\bPRO\b/i.test(t)).catch(() => false);
               return { loginStatus: 'ok', pro, message: '已连接本机已登录的 Google 账号（复用现有页面核验）。' };
@@ -265,10 +273,10 @@ export function createNotebooklmService({
       const deadline = Date.now() + 1800;
       while (Date.now() < deadline) {
         state = await inspectLogin(page.cdp);
-        if (state.onAccountsHost || state.hasPassword || state.hasCaptcha || state.hasNewNotebook) break;
+        if (state.onAccountsHost || state.hasPassword || state.hasCaptcha || state.landingSignIn || state.hasNewNotebook) break;
         await new Promise(r => setTimeout(r, 250));
       }
-      if (state && (state.onAccountsHost || state.hasPassword || state.hasCaptcha)) {
+      if (state && (state.onAccountsHost || state.hasPassword || state.hasCaptcha || state.landingSignIn)) {
         return { loginStatus: 'login_required', pro: false, message: '未登录或登录已过期，请点「打开本机登录窗口」亲自登录。' };
       }
       if (state?.hasNewNotebook) {
@@ -282,6 +290,9 @@ export function createNotebooklmService({
 
   async function callTool(name, rawArgs = {}) {
     const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
+    if (isSessionChild && !SESSION_MODEL_TOOL_NAMES.has(name)) {
+      return errorResult('TOOL_NOT_ALLOWED_IN_SESSION', '该工具仅供控制台插件面板或内部投递桥使用，模型会话不可调用。');
+    }
     try {
       switch (name) {
         case 'notebooklm_panel_state': {
@@ -488,7 +499,7 @@ export function createNotebooklmService({
       case 'ping':
         return reply({});
       case 'tools/list':
-        return reply({ tools: TOOLS });
+        return reply({ tools: isSessionChild ? TOOLS.filter(t => SESSION_MODEL_TOOL_NAMES.has(t.name)) : TOOLS });
       case 'resources/list':
         return reply({ resources: [{ uri: PANEL_URI, name: 'NotebookLM 研究助手面板', mimeType: 'text/html;profile=mcp-app' }] });
       case 'resources/read': {
@@ -521,7 +532,7 @@ export function createNotebooklmService({
 
 export async function runStdioServer({ env = process.env } = {}) {
   const dataDir = resolveDataDir(env);
-  const service = createNotebooklmService({ dataDir });
+  const service = createNotebooklmService({ dataDir, env });
   let shuttingDown = false;
   const shutdown = code => {
     if (shuttingDown) return;

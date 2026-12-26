@@ -199,6 +199,10 @@ async function runCdpPart() {
       res.end('<!doctype html><meta charset="utf-8"><form><input type="password" name="pw"></form>');
       return;
     }
+    if (u.pathname.startsWith('/landing-signin')) {
+      res.end('<!doctype html><meta charset="utf-8"><body><h1>您的研究与思考好帮手</h1><a href="/accounts">登录 Gemini Notebook</a></body>');
+      return;
+    }
     if (u.pathname === '/slow-existing') {
       res.end(`<!doctype html><html><head><meta charset="utf-8"></head><body><script>setTimeout(() => { document.body.innerHTML = '<input class="title-input" value="主人原有标题" style="width:280px">'; }, 1500);</script></body></html>`);
       return;
@@ -305,6 +309,9 @@ async function runCdpPart() {
 
       // F4 登录墙立即报错（不被 SPA 轮询吞掉成超时）
       await assert.rejects(openNotebook(cdp, { notebookUrl: `${baseUrl}/login-wall` }), e => e.code === 'LOGIN_REQUIRED');
+      // 未跳 accounts.google.com 的真实落地登录页：新建路径有界重载后报 LOGIN_REQUIRED，已有 notebookUrl 路径立即命中 assertLoggedIn。
+      await assert.rejects(openNotebook(cdp, { baseUrl: `${baseUrl}/landing-signin` }), e => e.code === 'LOGIN_REQUIRED');
+      await assert.rejects(openNotebook(cdp, { notebookUrl: `${baseUrl}/landing-signin/notebook/abc12345` }), e => e.code === 'LOGIN_REQUIRED');
     } finally {
       await page.close();
     }

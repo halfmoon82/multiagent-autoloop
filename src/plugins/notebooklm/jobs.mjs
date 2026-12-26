@@ -212,6 +212,7 @@ export class JobStore {
   }
 
   claimDeliverables({ limit = 5 } = {}) {
+    this.recoverInterrupted();
     const nowMs = this.now();
     // 终态中除用户主动取消（cancelled）外都需回传：succeeded / failed / waiting_login。
     const deliverable = status => TERMINAL.has(status) && status !== 'cancelled';

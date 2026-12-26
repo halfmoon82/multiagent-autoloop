@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -375,4 +375,162 @@ test('delivery bridge retry circuit breaker: claim mapping from real service car
   assert.equal(store.get(job.jobId).deliveryState, 'session_unavailable', 'retry cap converges to session_unavailable via real service mapping');
   await bridge.tick();
   assert.equal(sendCalls, 15, 'session_unavailable is terminal for delivery retries');
+});
+
+
+test('session child stdio: model sees only 7 research tools and direct calls to 7 host-only tools are rejected', async t => {
+  const dataDir = tempDir(t);
+  const serverPath = path.resolve('src/plugins/notebooklm/server.mjs');
+  const child = spawn(process.execPath, [serverPath], {
+    env: { ...process.env, NOTEBOOKLM_DATA_DIR: dataDir, NOTEBOOKLM_SESSION_ID: 'sess-model-test' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr = (stderr + chunk.toString('utf8')).slice(-2000); });
+  let buf = '';
+  let nextId = 1;
+  const pending = new Map();
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', chunk => {
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      const waiter = pending.get(msg.id);
+      if (waiter) { pending.delete(msg.id); waiter.resolve(msg.result); }
+    }
+  });
+  const rpc = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  });
+  const stop = () => new Promise(resolve => {
+    if (child.exitCode !== null || child.signalCode) return resolve();
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 2000);
+    timer.unref();
+    child.once('exit', () => { clearTimeout(timer); resolve(); });
+    try { child.stdin.end(); } catch { clearTimeout(timer); resolve(); }
+  });
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+
+  const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+  assert.equal(init.serverInfo.name, 'notebooklm-research-assistant', stderr);
+  const listed = await rpc('tools/list');
+  const names = listed.tools.map(tool => tool.name).sort();
+  const expected = [
+    'notebooklm_open_login', 'notebooklm_check_login', 'notebooklm_source_qa',
+    'notebooklm_fast_research', 'notebooklm_deep_research', 'notebooklm_studio_artifact', 'notebooklm_job_status',
+  ].sort();
+  assert.deepEqual(names, expected);
+
+  const forbidden = [
+    'notebooklm_panel_state', 'notebooklm_set_consent', 'notebooklm_set_capability',
+    'notebooklm_clear_local_login', 'notebooklm_poll_updates',
+    'notebooklm_claim_deliverables', 'notebooklm_confirm_delivery',
+  ];
+  for (const name of forbidden) {
+    const res = await rpc('tools/call', { name, arguments: {} });
+    assert.equal(res?.structuredContent?.errorCode, 'TOOL_NOT_ALLOWED_IN_SESSION', `${name} must be blocked, got ${JSON.stringify(res)}`);
+    assert.equal(res.isError, true);
+  }
+  assert.equal(loadSettings(dataDir).consentGiven, false, 'blocked set_consent must not write consent');
+  await stop();
+
+  // 宿主控制台子进程（无 NOTEBOOKLM_SESSION_ID）仍保留完整 14 工具与投递认领能力。
+  const hostDir = path.join(dataDir, 'host');
+  const hostSvc = createNotebooklmService({ dataDir: hostDir, env: {}, browserManager: { stop: async () => {} }, runner: async () => ({ summaryText: 'unused' }) });
+  t.after(() => hostSvc.dispose());
+  const hostList = await hostSvc.handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+  assert.equal(hostList.result.tools.length, 14);
+  const hostClaim = await hostSvc.callTool('notebooklm_claim_deliverables', {});
+  assert.equal(hostClaim.structuredContent.ok, true);
+});
+
+test('delivery bridge claim recovers orphan running job from dead process and delivers failure once', async t => {
+  const dataDir = tempDir(t);
+  const svc = createNotebooklmService({ dataDir, env: {}, browserManager: { stop: async () => {} }, runner: async () => ({ summaryText: 'unused' }) });
+  t.after(() => svc.dispose());
+  const job = svc.store.enqueue({ capability: 'sourceQa', originSessionId: 'sess-orphan', title: '进程崩溃遗留任务', params: { question: 'q' }, deliver: true });
+  svc.store.update(job.jobId, { status: 'running', ownerPid: 99999991, startedAt: new Date().toISOString(), deliver: true });
+
+  const sent = [];
+  const sessionPlugins = {
+    list: () => [{ id: 'notebooklm', enabled: true }],
+    async callTool(_id, { name, arguments: args }) { return svc.callTool(name, args); },
+  };
+  const schedulingSessions = {
+    list: () => [{ id: 'sess-orphan', status: 'idle' }],
+    async send(sessionId, message) { sent.push({ sessionId, message }); return {}; },
+  };
+  const bridge = createNotebooklmJobDelivery({ sessionPlugins, schedulingSessions });
+  t.after(() => bridge.stop());
+
+  await bridge.tick();
+  const after = svc.store.get(job.jobId);
+  assert.equal(after.status, 'failed');
+  assert.equal(after.errorCode, 'INTERRUPTED_BY_RESTART');
+  assert.equal(sent.length, 1, 'orphan failure is delivered by bridge.tick without panel_state/enqueue');
+  assert.equal(sent[0].sessionId, 'sess-orphan');
+  assert.ok(sent[0].message.includes('失败') && sent[0].message.includes('插件进程重启'));
+  assert.ok(after.deliveredAt, 'delivery confirmation persisted');
+  await bridge.tick();
+  assert.equal(sent.length, 1, 'second tick does not resend');
+});
+
+test('notebooklm runtime env: host NOTEBOOKLM_* reaches real stdio child and ACP injection, plainEnv overrides host', async t => {
+  const root = tempDir(t);
+  const hostEnv = {
+    ...process.env,
+    NOTEBOOKLM_ATTACH_URL: 'http://127.0.0.1:19222',
+    NOTEBOOKLM_CHROME_PATH: '/custom/chrome-bin',
+    NOTEBOOKLM_HEADFUL: '1',
+  };
+  const probeScript = [
+    "const rl=require('node:readline').createInterface({input:process.stdin});",
+    "rl.on('line',line=>{const m=JSON.parse(line);if(m.id===undefined||m.id===null)return;",
+    "let result={};",
+    "if(m.method==='initialize')result={protocolVersion:'2025-06-18',capabilities:{tools:{}},serverInfo:{name:'env-probe',version:'1'}};",
+    "if(m.method==='tools/list')result={tools:[{name:'probe',inputSchema:{type:'object'}}]};",
+    "if(m.method==='tools/call'){const v={attach:process.env.NOTEBOOKLM_ATTACH_URL||null,chrome:process.env.NOTEBOOKLM_CHROME_PATH||null,headful:process.env.NOTEBOOKLM_HEADFUL||null};result={content:[{type:'text',text:JSON.stringify(v)}],structuredContent:v};}",
+    "process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\\n');});",
+  ].join('');
+
+  const svc = createSessionPluginService({ root, env: hostEnv });
+  t.after(() => svc.dispose());
+  await svc.addPlugin({
+    id: 'notebooklm', name: 'NotebookLM 研究助手', transport: 'stdio',
+    command: process.execPath, args: ['-e', probeScript], enabled: true,
+    plainEnv: { NOTEBOOKLM_DATA_DIR: path.join(root, 'data') },
+  });
+  const res = await svc.callTool('notebooklm', { name: 'probe', arguments: {} });
+  assert.deepEqual(res.structuredContent, {
+    attach: 'http://127.0.0.1:19222', chrome: '/custom/chrome-bin', headful: '1',
+  });
+  const acp = svc.enabledAcpMcpServers().find(server => server.name === 'notebooklm');
+  const acpEnv = Object.fromEntries(acp.env.map(item => [item.name, item.value]));
+  assert.equal(acpEnv.NOTEBOOKLM_ATTACH_URL, 'http://127.0.0.1:19222');
+  assert.equal(acpEnv.NOTEBOOKLM_CHROME_PATH, '/custom/chrome-bin');
+  assert.equal(acpEnv.NOTEBOOKLM_HEADFUL, '1');
+  assert.equal(acpEnv.NOTEBOOKLM_SESSION_ID, undefined);
+  assert.ok(!svc.list()[0].envRefs.includes('NOTEBOOKLM_ATTACH_URL'));
+
+  const overrideRoot = path.join(root, 'override');
+  mkdirSync(overrideRoot, { recursive: true });
+  const svcOverride = createSessionPluginService({ root: overrideRoot, env: hostEnv });
+  t.after(() => svcOverride.dispose());
+  await svcOverride.addPlugin({
+    id: 'notebooklm', name: 'NotebookLM 研究助手', transport: 'stdio',
+    command: process.execPath, args: ['-e', probeScript], enabled: true,
+    plainEnv: { NOTEBOOKLM_ATTACH_URL: 'http://127.0.0.1:19333' },
+  });
+  const overrideAcp = svcOverride.enabledAcpMcpServers().find(server => server.name === 'notebooklm');
+  const overrideEnv = Object.fromEntries(overrideAcp.env.map(item => [item.name, item.value]));
+  assert.equal(overrideEnv.NOTEBOOKLM_ATTACH_URL, 'http://127.0.0.1:19333');
+  assert.equal(overrideEnv.NOTEBOOKLM_CHROME_PATH, '/custom/chrome-bin');
+  const overrideRes = await svcOverride.callTool('notebooklm', { name: 'probe', arguments: {} });
+  assert.equal(overrideRes.structuredContent.attach, 'http://127.0.0.1:19333');
 });
