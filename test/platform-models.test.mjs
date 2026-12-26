@@ -110,6 +110,15 @@ test('native Codex and Claude expose guarded full access and retain an explicit 
     const rows = discoverPlatforms(baseRules(), { catalog, probe: verifiedProbe, includeAntigravity: false });
     for (const use of ['codex', 'claude']) {
       const row = rows.find(item => item.use === use);
+      if (process.platform === 'win32') {
+        const disabled = { supported: false, enabled: false, modeId: null, configId: null };
+        assert.deepEqual(row.fullAccess, disabled);
+        for (const enabled of [true, false]) {
+          writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ fullAccessByPlatform: { [row.id]: enabled } }));
+          assert.deepEqual((await sessionLaunch(config, 'normal', row.id, { probe: verifiedProbe })).fullAccess, disabled);
+        }
+        continue;
+      }
       assert.equal(row.fullAccess.supported, true);
       assert.equal(row.fullAccess.guardedNative, true);
       const launch = await sessionLaunch(config, 'normal', row.id, { probe: verifiedProbe });

@@ -8,8 +8,11 @@ import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { fakeAcp, waitFor } from './fake-acp.mjs';
 
 test('native full access uses guarded modes, never acceptEdits as full access', () => {
-  assert.equal(nativeFullAccessCapability({ use: 'codex' }, { sessionAdapter: 'native' }).modeId, 'agent-full-access');
-  assert.equal(nativeFullAccessCapability({ use: 'claude' }, { sessionAdapter: 'native' }).modeId, 'bypassPermissions');
+  for (const [use, modeId] of [['codex', 'agent-full-access'], ['claude', 'bypassPermissions']]) {
+    const capability = nativeFullAccessCapability({ use }, { sessionAdapter: 'native' });
+    if (process.platform === 'win32') assert.equal(capability, null);
+    else assert.deepEqual(capability, { configId: 'mode', modeId, guardedNative: true });
+  }
   assert.equal(nativeFullAccessCapability({ use: 'codex' }, { sessionAdapter: 'unknown' }), null);
 });
 
@@ -68,11 +71,13 @@ test('unapproved design under full access: research tools and writes allow witho
 });
 
 test('Claude suppressed hooks fail before enabling bypass or sending a prompt', async () => {
-  const dir = mkdtempSync(path.resolve('test-results/native-missing-hook-'));
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'native-missing-hook-'));
   mkdirSync(path.join(dir, '.git'));
   const fake = fakeAcp({});
+  // Exercise a missing bridge even on hosts that never advertise native full access.
+  const fullAccess = { supported: true, enabled: true, configId: 'mode', modeId: 'bypassPermissions', guardedNative: true };
   const manager = new SchedulingSessionManager({ cwd: dir, archiveRoot: path.join(dir, 'runtime'), hubScheduling: false, spawnFn: () => fake.child,
-    sessionLaunch: async () => ({ use: 'claude', platform: 'claude', label: 'Claude', fullAccess: { supported: true, enabled: true, ...nativeFullAccessCapability({ use: 'claude' }, { sessionAdapter: 'native' }) } }) });
+    sessionLaunch: async () => ({ use: 'claude', platform: 'claude', label: 'Claude', fullAccess }) });
   try {
     await assert.rejects(manager.start({ kind: 'normal', project: dir, prompt: 'write' }), /许可桥未加载/);
     assert.equal(fake.requests.some(r => r.method === 'session/prompt' || r.params?.modeId === 'bypassPermissions'), false);
