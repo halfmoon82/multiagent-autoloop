@@ -684,12 +684,14 @@ export function decideByKind({ kind, params, known, workspace, writableDir, trus
     const root = kind === 'scheduling' ? writableDir : workspace;
     if (!root) return result(deny('没有可写范围'));
     if (!paths.length) return result(deny('编辑请求缺少文件路径'));
-    if (paths.every(file => isWithin(root, file))) return result(permit(kind === 'scheduling' ? '调度脚本目录内编辑' : '项目工作区内编辑'));
+    // 部分 ACP 适配器上报相对路径（相对会话工作目录）；先按 workspace 解析成绝对路径再判边界，避免工作区内合法编辑被误拒。
+    const resolvedPaths = paths.map(file => (path.isAbsolute(file) ? file : path.resolve(workspace || root, file)));
+    if (resolvedPaths.every(file => isWithin(root, file))) return result(permit(kind === 'scheduling' ? '调度脚本目录内编辑' : '项目工作区内编辑'));
     // 受信目录只放行 edit，只对普通与设计会话生效；调度会话不变。路径逐个 realpath 判定，.. 与符号链接逃逸不命中。
     if (kind !== 'scheduling') {
       // 调用方显式传入优先；否则按 AGENT_AUTOLOOP_HOME/config.json 现读（scheduling-session 的真实裁定链走这里）。
       const trusted = expandTrustedRoots(trustedWritePaths ?? trustedWritePathsFromConfig());
-      if (trusted.length && paths.every(file => isWithin(root, file) || isWithinTrusted(trusted, file))) return result(permit('受信目录内编辑'));
+      if (trusted.length && resolvedPaths.every(file => isWithin(root, file) || isWithinTrusted(trusted, file))) return result(permit('受信目录内编辑'));
     }
     return result(kind === 'scheduling' ? deny('调度会话只能编辑 AGENT_AUTOLOOP_HOME/scripts') : ask('写入越出项目工作区，需要主人确认'));
   }
