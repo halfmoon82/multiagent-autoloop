@@ -1309,3 +1309,164 @@ test('后台 worker 按 applyToBackgroundTasks 接线 billion-context，代理�
   assert.equal(seen[0]?.sessionKind, 'backgroundTask');
   assert.notEqual(spawnEnvs[0]?.OPENAI_BASE_URL, 'http://127.0.0.1:19876/v1');
 });
+
+// ─── Job 1B / P1-2：独立后台 worker 进程的 billion-context 接线（懒启动/收养 + 零孤儿回收）───
+
+const bcPidAlive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; } };
+
+async function waitBcPidGone(pid, timeoutMs = 10000) {
+  const startedAt = Date.now();
+  while (bcPidAlive(pid)) {
+    if (Date.now() - startedAt > timeoutMs) throw new Error(`代理子进程 ${pid} 未在 ${timeoutMs}ms 内被回收（零孤儿泄漏）`);
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
+
+// 假 bili 代理：监听 createProxyManager 下发的 --port，/__bili/health 按状态文件返回（默认 200），
+// 启动时把自身 PID 追加进 $AGENT_AUTOLOOP_HOME/bili-pids.log，供测试断言收养不重复 spawn 与零孤儿回收。
+function writeFakeBiliProxy(pluginDir) {
+  const binDir = path.join(pluginDir, 'node_modules', '.bin');
+  mkdirSync(binDir, { recursive: true });
+  const binPath = path.join(binDir, 'bili');
+  writeFileSync(binPath, `#!/usr/bin/env node
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const port = Number(args[args.indexOf('--port') + 1]);
+const home = process.env.AGENT_AUTOLOOP_HOME;
+try { fs.appendFileSync(path.join(home, 'bili-pids.log'), process.pid + '\\n'); } catch {}
+function currentStatus() {
+  try { return Number(JSON.parse(fs.readFileSync(path.join(home, 'bili-status.json'), 'utf8')).status) || 200; } catch { return 200; }
+}
+http.createServer((req, res) => {
+  if (req.url === '/__bili/health') {
+    const status = currentStatus();
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: status === 200 }));
+    return;
+  }
+  res.writeHead(404, { 'content-type': 'application/json' });
+  res.end('{}');
+}).listen(port, '127.0.0.1');
+`, { mode: 0o755 });
+  fs.chmodSync(binPath, 0o755);
+  return binPath;
+}
+
+// 「控制台重启前已安装+启用+后台任务开关开启」的落盘配置：新 worker 进程尚未启动任何代理。
+function writeBillionContextConfig(pluginDir, overrides = {}) {
+  mkdirSync(pluginDir, { recursive: true });
+  writeFileSync(path.join(pluginDir, 'config.json'), JSON.stringify({
+    schema: 1,
+    installed: true,
+    version: '0.1.219',
+    consent: { accepted: true, acceptedAt: '2026-01-01T00:00:00.000Z', version: 'v1' },
+    enabled: true,
+    applyToUserSessions: true,
+    applyToBackgroundTasks: true,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  }));
+}
+
+function makeBackgroundWorkerFixture(t, { configOverrides = {}, proxyStatus = null } = {}) {
+  const root = mkdtempSync(path.join(tmpdir(), 'console-worker-bc-live-'));
+  execFileSync('git', ['init', root], { stdio: 'ignore' });
+  const pluginDir = path.join(root, 'plugins', 'billion-context');
+  writeBillionContextConfig(pluginDir, configOverrides);
+  writeFakeBiliProxy(pluginDir);
+  if (proxyStatus) writeFileSync(path.join(root, 'bili-status.json'), JSON.stringify({ status: proxyStatus }));
+  const command = ['/fixture/codex', '--acp'];
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ agents: { codex: { use: 'console-acp', access: 'edit', command } }, rules: [] }));
+  const spawnEnvs = [];
+  const manager = new SchedulingSessionManager({
+    cwd: root, archiveRoot: root, hubScheduling: false, backgroundWorker: true,
+    spawnFn: (_p, _a, options) => { spawnEnvs.push(options?.env || {}); return fakeAcp({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '后台完成' } }] }).child; },
+  });
+  // 独立后台 worker 进程：config 不带 sessionPlugins，ConsoleWorkerRequests 必须自建接线服务
+  const requests = new ConsoleWorkerRequests(manager, {});
+  const config = { root, rulesFile, projectRoots: [root] };
+  const pidFile = path.join(root, 'bili-pids.log');
+  const spawnedPids = () => (existsSync(pidFile) ? readFileSync(pidFile, 'utf8').split('\n').filter(Boolean).map(Number) : []);
+  const runTurn = async () => {
+    const requestId = randomUUID();
+    const session = await requests.start(config, { requestId, command, cwd: root, prompt: '后台任务' });
+    await waitFor(() => manager.list({ id: session.id })[0]?.status === 'idle');
+    const finished = requests.finish(requestId);
+    // 同一项目同时只允许一个普通会话：本轮收尾即关闭，下一轮才能再开
+    await manager.close(session.id).catch(() => {});
+    return { requestId, session, finished };
+  };
+  t.after(async () => {
+    try { await requests.close(); } catch { /* 忽略回收异常 */ }
+    try { manager.dispose(); } catch { /* 忽略回收异常 */ }
+    // 兜底强杀假代理，避免任何用例泄漏的子进程污染后续测试
+    for (const pid of spawnedPids()) { try { process.kill(pid, 'SIGKILL'); } catch { /* 已退出 */ } }
+    rmSync(root, { recursive: true, force: true });
+  });
+  return { root, pluginDir, manager, requests, config, spawnEnvs, spawnedPids, runTurn };
+}
+
+test('P1-2 回归：独立后台 worker 按盘上 installed+enabled 懒启动代理并接线，第二轮收养健康代理不重复 spawn，close 零孤儿回收', async t => {
+  const f = makeBackgroundWorkerFixture(t);
+
+  // Case B：代理原本未运行——第一轮接线懒启动代理（<=800ms 活体探测）并按 backgroundTask 注入代理 env
+  const first = await f.runTurn();
+  assert.equal(first.finished.text, '后台完成');
+  assert.match(f.spawnEnvs[0]?.OPENAI_BASE_URL || '', /^http:\/\/127\.0\.0\.1:\d+\/bili\/https:\/\/api\.openai\.com\/v1$/, '后台任务必须接线到真实代理地址 127.0.0.1:<port>/bili/...');
+  const pidsAfterFirst = f.spawnedPids();
+  assert.equal(pidsAfterFirst.length, 1, '第一轮必须恰好懒启动一个代理子进程');
+  assert.ok(bcPidAlive(pidsAfterFirst[0]), '接线完成后代理子进程必须存活');
+
+  // Case A：健康代理已在运行——第二轮接线活体探测后直接收养，绝不重复 spawn、绝不 EADDRINUSE
+  const second = await f.runTurn();
+  assert.equal(second.finished.text, '后台完成');
+  assert.match(f.spawnEnvs[1]?.OPENAI_BASE_URL || '', /^http:\/\/127\.0\.0\.1:\d+\/bili\//, '第二轮仍必须接线到同一代理');
+  assert.equal(f.spawnEnvs[1]?.OPENAI_BASE_URL, f.spawnEnvs[0]?.OPENAI_BASE_URL, '收养必须复用同一代理端口');
+  assert.deepEqual(f.spawnedPids(), pidsAfterFirst, '收养健康代理时绝不重复 spawn 第二个子进程');
+
+  // close：回收本实例自建的代理子进程，零孤儿；解绑 resolver，close 之后绝不复活再启
+  await f.requests.close();
+  await waitBcPidGone(pidsAfterFirst[0]);
+  assert.equal(f.manager.billionContextWiring, null, 'close 后必须解绑管理器接线 resolver');
+  const afterClose = await f.runTurn();
+  assert.equal(afterClose.finished.text, '后台完成', 'close 后后台任务仍必须正常直连完成');
+  assert.ok(!String(f.spawnEnvs[2]?.OPENAI_BASE_URL || '').includes('/bili/'), 'close 后接线必须干净降级直连，绝不注入代理地址');
+  assert.deepEqual(f.spawnedPids(), pidsAfterFirst, 'close 之后绝不再启动代理子进程（零孤儿复活）');
+});
+
+test('P1-2 回归：后台 worker 管理器 dispose（runBackgroundWorker 收尾路径）同步回收自建接线服务，代理子进程零孤儿', async t => {
+  const f = makeBackgroundWorkerFixture(t);
+  await f.runTurn();
+  const pids = f.spawnedPids();
+  assert.equal(pids.length, 1);
+  // runBackgroundWorker 的 finally 只调用 localManager.dispose()：必须连带回收自建接线的代理子进程
+  f.manager.dispose();
+  for (const pid of pids) await waitBcPidGone(pid);
+  assert.equal(f.manager.billionContextWiring, null, 'dispose 后必须解绑接线 resolver');
+});
+
+test('P1-2 回归：代理不健康（503）或 applyToBackgroundTasks 关闭时后台 worker 干净降级直连不阻塞，close 零孤儿', async t => {
+  // Case C-a：代理返回 503——活体探测捕获 unhealthy，降级原样直连，任务照常完成
+  {
+    const f = makeBackgroundWorkerFixture(t, { proxyStatus: 503 });
+    const done = await f.runTurn();
+    assert.equal(done.finished.text, '后台完成', '代理不健康绝不阻塞后台任务');
+    assert.ok(!String(f.spawnEnvs[0]?.OPENAI_BASE_URL || '').includes('/bili/'), '不健康代理绝不注入代理地址');
+    const pids = f.spawnedPids();
+    await f.requests.close();
+    for (const pid of pids) await waitBcPidGone(pid);
+  }
+  // Case C-b：applyToBackgroundTasks 关闭——后台任务不接线，原样直连
+  {
+    const f = makeBackgroundWorkerFixture(t, { configOverrides: { applyToBackgroundTasks: false } });
+    const done = await f.runTurn();
+    assert.equal(done.finished.text, '后台完成');
+    assert.ok(!String(f.spawnEnvs[0]?.OPENAI_BASE_URL || '').includes('/bili/'), 'applyToBackgroundTasks 关闭时绝不接线代理');
+    const pids = f.spawnedPids();
+    await f.requests.close();
+    for (const pid of pids) await waitBcPidGone(pid);
+  }
+});

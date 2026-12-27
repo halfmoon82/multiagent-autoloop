@@ -77,25 +77,54 @@ function makeFakeInstaller(installCalls) {
 }
 
 // 假代理管理器：记录每次调用，健康状态随 start/stop/restart 翻转。
+// liveStatus 非空时强制健康探测返回该状态（模拟活体探活发现代理 unhealthy/healthy），
+// 且 start() 不再把状态翻转成 running——用于验证「活体探测而非陈旧缓存」的降级/恢复。
 function makeFakeProxyManager() {
-  const state = { running: false, start: 0, restart: 0, stop: 0, healthReads: 0 };
-  const health = () => ({
-    status: state.running ? 'healthy' : 'stopped',
-    reason: null,
-    checkedAt: new Date().toISOString(),
-    pid: state.running ? 4242 : null,
-    port: 39217,
-  });
+  const state = { running: false, start: 0, restart: 0, stop: 0, healthReads: 0, healthChecks: 0, liveStatus: null, unhealthyReason: null };
+  const health = () => {
+    if (state.liveStatus) {
+      return {
+        status: state.liveStatus,
+        reason: state.liveStatus === 'healthy' ? null : (state.unhealthyReason || '健康检查失败'),
+        checkedAt: new Date().toISOString(),
+        port: 39217,
+      };
+    }
+    return {
+      status: state.running ? 'healthy' : 'stopped',
+      reason: null,
+      checkedAt: new Date().toISOString(),
+      pid: state.running ? 4242 : null,
+      port: 39217,
+    };
+  };
   return {
     state,
-    async start() { state.start += 1; state.running = true; return { ok: true, health: health() }; },
-    async restart() { state.restart += 1; state.running = true; return { ok: true, health: health() }; },
+    async start() { state.start += 1; if (!state.liveStatus) state.running = true; return { ok: !state.liveStatus || state.liveStatus === 'healthy', health: health() }; },
+    async restart() { state.restart += 1; if (!state.liveStatus) state.running = true; return { ok: true, health: health() }; },
     async stop() { state.stop += 1; state.running = false; return { ok: true }; },
+    async checkHealth() { state.healthChecks += 1; return health(); },
     getHealth() { state.healthReads += 1; return health(); },
     getPid() { return state.running ? 4242 : null; },
     getPort() { return 39217; },
+    getProxyUrl() { return 'http://127.0.0.1:39217'; },
     isRunning() { return state.running; },
   };
+}
+
+// 「控制台重启前已安装+启用」的落盘配置：代理进程未随新实例启动。
+function writePreInstalledConfig(pluginDir) {
+  mkdirSync(pluginDir, { recursive: true });
+  writeFileSync(path.join(pluginDir, 'config.json'), JSON.stringify({
+    schema: 1,
+    installed: true,
+    version: '0.1.219',
+    consent: { accepted: true, acceptedAt: '2026-01-01T00:00:00.000Z', version: 'v1' },
+    enabled: true,
+    applyToUserSessions: true,
+    applyToBackgroundTasks: true,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  }));
 }
 
 async function waitFor(predicate, timeout = 4000) {
@@ -403,4 +432,118 @@ test('未安装插件的会话在手机端走 native /compact 路径', async t =
   assert.equal(compact.status, 200);
   assert.equal(compact.body.mode, 'native');
   assert.equal(compact.body.prompt, '/compact');
+});
+// ─── P1-1 / P1-2 返工回归（Rework Job 1A）─────────────────────────────────────
+
+test('P1-1 回归：真实 resolver 对三宿主产出 http://127.0.0.1:<port>/bili/<上游>，绝不以宿主名当代理 host', async t => {
+  const h = makeHarness(t);
+  const base = await h.base;
+  const installed = await webCall(base, 'POST', `${MARKETPLACE_BASE}/install`, { consentAccepted: true });
+  assert.equal(installed.status, 200);
+
+  const expectations = {
+    codex: [['OPENAI_BASE_URL', 'OPENAI_API_BASE'], 'https://api.openai.com/v1'],
+    claude: [['ANTHROPIC_BASE_URL'], 'https://api.anthropic.com'],
+    antigravity: [['CLOUD_CODE_URL'], 'https://daily-cloudcode-pa.googleapis.com'],
+  };
+  for (const [host, [keys, upstream]] of Object.entries(expectations)) {
+    const expected = `http://127.0.0.1:39217/bili/${upstream}`;
+    // 同步快照（scheduling-session 遗留同步调用方契约）
+    const wiring = h.sessionPlugins.resolveBillionContextWiring({ host, sessionKind: 'userSession', sessionId: `s-${host}` });
+    assert.equal(wiring.wired, true, `${host} 应接线代理`);
+    for (const key of keys) {
+      assert.equal(wiring.env[key], expected, `${host} ${key} 必须使用真实代理地址而非 http://${host}:<port>`);
+    }
+    assert.equal(wiring.proxyConfig.host, '127.0.0.1');
+    assert.equal(wiring.proxyConfig.port, 39217);
+    // 活体接线核心（await 返回值）：同一正确契约，且健康探测受 800ms 硬上限约束
+    const live = await wiring;
+    assert.equal(live.wired, true, `${host} 活体探测后仍应接线`);
+    for (const key of keys) assert.equal(live.env[key], expected);
+    assert.ok(live.healthTimeoutMs <= 800, 'healthTimeoutMs 必须 <=800ms');
+  }
+});
+
+test('P1-2 回归：新实例发现盘上已 installed+enabled 自动启代理并可接线会话，close 回收零进程泄漏', async t => {
+  const tmpRoot = mkdtempSync(path.join(tmpdir(), 'marketplace-restart-'));
+  const pluginDir = path.join(tmpRoot, 'plugins', 'billion-context');
+  // 模拟「控制台重启前已安装+启用」：config.json 已落盘，但新实例的代理进程未启动
+  writePreInstalledConfig(pluginDir);
+  const proxy = makeFakeProxyManager();
+  const sessionPlugins = createSessionPluginService({
+    root: tmpRoot,
+    env: { AGENT_AUTOLOOP_HOME: tmpRoot },
+    billionContextProxyManager: proxy,
+    billionContextPluginDir: pluginDir,
+  });
+  t.after(async () => {
+    try { await sessionPlugins.close(); } catch { /* 忽略回收异常 */ }
+    rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  // 异步调用方（后台 worker / Job 1B）await 活体接线核心：懒启动（或收养健康子进程）后接线成功
+  const wired = await sessionPlugins.resolveBillionContextWiring({ host: 'claude', sessionKind: 'userSession', sessionId: 'fresh-1' });
+  assert.equal(wired.wired, true, '新实例必须在代理未启动时也能接线到代理，绝不静默回退直连');
+  assert.equal(wired.degraded, false);
+  assert.equal(wired.env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:39217/bili/https://api.anthropic.com');
+  assert.ok(proxy.state.start >= 1, '发现 installed+enabled 必须懒启动代理');
+
+  // 同步调用方（scheduling-session 遗留路径）：代理已启动，同步快照即可接线
+  const syncResult = sessionPlugins.resolveBillionContextWiring({ host: 'codex', sessionKind: 'userSession' });
+  assert.equal(syncResult.wired, true);
+  assert.equal(syncResult.env.OPENAI_BASE_URL, 'http://127.0.0.1:39217/bili/https://api.openai.com/v1');
+
+  // close()：停掉本实例启动的代理，零进程泄漏；关闭后绝不复活再启
+  await sessionPlugins.close();
+  assert.ok(proxy.state.stop >= 1, 'close 必须停掉本实例启动的代理');
+  const stopAfterClose = proxy.state.stop;
+  const afterClose = await sessionPlugins.resolveBillionContextWiring({ host: 'claude', sessionKind: 'userSession' });
+  assert.equal(afterClose.wired, false, '服务关闭后接线必须干净降级');
+  assert.equal(afterClose.degraded, true);
+  assert.equal(proxy.state.stop, stopAfterClose, '关闭后不得再次启动/停止代理');
+  assert.equal(proxy.state.running, false, '关闭后代理必须保持停止，零孤儿进程');
+});
+
+test('P1-2 回归：活体健康探测（<=800ms）发现 unhealthy 即降级直连，恢复 healthy 即重新接线', async t => {
+  const tmpRoot = mkdtempSync(path.join(tmpdir(), 'marketplace-health-'));
+  const pluginDir = path.join(tmpRoot, 'plugins', 'billion-context');
+  writePreInstalledConfig(pluginDir);
+  const proxy = makeFakeProxyManager();
+  await proxy.start();
+  const sessionPlugins = createSessionPluginService({
+    root: tmpRoot,
+    env: { AGENT_AUTOLOOP_HOME: tmpRoot },
+    billionContextProxyManager: proxy,
+    billionContextPluginDir: pluginDir,
+  });
+  t.after(async () => {
+    try { await sessionPlugins.close(); } catch { /* 忽略回收异常 */ }
+    rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  // 代理健康：接线成功，且接线必经活体探测（healthChecks 递增，而非只读陈旧缓存）
+  const healthy = await sessionPlugins.resolveBillionContextWiring({ host: 'claude', sessionKind: 'userSession' });
+  assert.equal(healthy.wired, true);
+  const checksBefore = proxy.state.healthChecks;
+  assert.ok(checksBefore >= 1, '接线必须经过活体健康探测');
+
+  // 代理变 unhealthy：活体探测捕获 → 干净降级直连，绝不把会话接到死代理
+  proxy.state.liveStatus = 'degraded';
+  proxy.state.unhealthyReason = '健康检查返回 503';
+  const degraded = await sessionPlugins.resolveBillionContextWiring({ host: 'claude', sessionKind: 'userSession' });
+  assert.equal(degraded.wired, false, 'unhealthy 代理绝不接线');
+  assert.equal(degraded.degraded, true);
+  assert.ok(String(degraded.degradedReason || '').includes('503'), `降级原因必须携带真实探测结果：${degraded.degradedReason}`);
+  assert.ok(!degraded.env || !degraded.env.ANTHROPIC_BASE_URL?.startsWith('http://127.0.0.1:39217'), '降级时绝不注入代理地址');
+  assert.ok(proxy.state.healthChecks > checksBefore, '必须重新活体探测而非信任缓存');
+  assert.ok(degraded.healthTimeoutMs <= 800, '健康探测必须受 <=800ms 硬上限约束');
+
+  // 代理恢复 healthy：下一次接线立即成功
+  proxy.state.liveStatus = 'healthy';
+  const recovered = await sessionPlugins.resolveBillionContextWiring({ host: 'claude', sessionKind: 'userSession' });
+  assert.equal(recovered.wired, true, '恢复健康后必须重新接线');
+  assert.equal(recovered.env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:39217/bili/https://api.anthropic.com');
+
+  await sessionPlugins.close();
+  assert.ok(proxy.state.stop >= 1, 'close 回收代理，零泄漏');
 });

@@ -77,6 +77,10 @@ export const HUB_TOOLS_PATH = path.join(REPOSITORY_ROOT, 'src', 'mcp', 'hub-tool
 // env 最小透传（ACP stdio MCP 无 cwd 字段，脚本用绝对路径，工作目录无影响）。
 // 注意：owner key 只经 AGENT_AUTOLOOP_HOME/config.json 在 MCP 子进程内读取，绝不进入这里的参数。
 export const SESSION_KIND_LABELS = { normal: '普通会话', scheduling: '调度会话', design: '设计会话' };
+
+// 内部压缩专用标记（P1-3）：Symbol 键无法经由 HTTP JSON options 伪造，只有 compactSession 能注入，
+// 用于让空闲设计会话的原生 /compact 折叠轮通过 send() 的设计会话斜杠命令拦截。
+const INTERNAL_COMPACT = Symbol('scheduling-session.internal-compact');
 const SESSION_KINDS = Object.keys(SESSION_KIND_LABELS);
 const antigravityModelConfig = model => {
   const match = /^(.*)-(xhigh|high|medium|low)$/.exec(String(model || ''));
@@ -761,7 +765,7 @@ export class SchedulingSessionManager {
    *
    * @returns {object|null} { wired, degraded, host, sessionKind, pluginId, installed, enabled, env, extraArgs, degradedReason? } | null（未注入接线服务）
    */
-  #resolveBillionContextWiring({ use, antigravity, platformLabel, sessionKind, sessionId, baseEnv, backgroundTask = false }) {
+  async #resolveBillionContextWiring({ use, antigravity, platformLabel, sessionKind, sessionId, baseEnv, backgroundTask = false }) {
     if (this.sessionPlugins === false) return null;
     const resolver = this.billionContextWiring
       || (this.sessionPlugins && typeof this.sessionPlugins.resolveBillionContextWiring === 'function'
@@ -771,7 +775,9 @@ export class SchedulingSessionManager {
     const kind = billionContextSessionKind({ kind: sessionKind, backgroundTask }, this.backgroundWorker);
     if (!resolver) return { wired: false, degraded: false, host, sessionKind: kind, reason: '未注入接线服务，原样直连' };
     try {
-      const wiring = resolver({
+      // 接线服务返回 thenable（懒代理 start/adopt + 实时健康探测）：必须 await 拿到最终接线结果，
+      // 否则会把未解析的 Promise 当同步缓存读，代理 env/wired 状态全部丢失。
+      const wiring = await resolver({
         host,
         sessionKind: kind,
         sessionId,
@@ -1450,7 +1456,7 @@ export class SchedulingSessionManager {
       ? prepareAntigravitySessionEnv(baseChildEnv, { home: this.userHome || process.env.HOME || homedir() })
       : baseChildEnv;
     // billion-context 接线：代理健康才注入代理环境变量；未就绪/异常一律降级原样直连，不阻塞启动（Spec §4.2）。
-    const billionContextWiringInfo = this.#resolveBillionContextWiring({
+    const billionContextWiringInfo = await this.#resolveBillionContextWiring({
       use, antigravity: isAntigravityLaunch(launch), platformLabel: launch?.platform,
       sessionKind, sessionId: sessionRecordId, baseEnv: env, backgroundTask: Boolean(workerLaunch),
     });
@@ -2245,7 +2251,13 @@ export class SchedulingSessionManager {
       usage: isPlainObjectValue(record.contextUsage) ? record.contextUsage : null,
     });
     // 复用发送链路：空闲会话直接开新轮发送折叠指令或 /compact；send 内会再校验关闭/异常态。
-    const session = await this.send(id, decision.prompt, options);
+    // options 只透传合法附件：外部 HTTP options 不得携带内部标记（Symbol 键无法从 JSON 构造），
+    // 附件仅保留纯对象条目，非法条目直接丢弃，绝不把未信任数据注入 send()。
+    const sanitizedOptions = {};
+    if (Array.isArray(options?.attachments)) {
+      sanitizedOptions.attachments = options.attachments.filter(item => isPlainObjectValue(item));
+    }
+    const session = await this.send(id, decision.prompt, { ...sanitizedOptions, [INTERNAL_COMPACT]: true });
     return {
       ok: true,
       mode: decision.mode,
@@ -2257,7 +2269,7 @@ export class SchedulingSessionManager {
     };
   }
 
-  async send(id, text, { interrupt = false, attachments = [], passphraseInput, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null, gateAuto = false, ownerMessage = false } = {}) {
+  async send(id, text, { interrupt = false, attachments = [], passphraseInput, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null, gateAuto = false, ownerMessage = false, [INTERNAL_COMPACT]: internalCompact = false } = {}) {
     const record = this.sessions.get(String(id || ''));
     if (!record) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
     if (record.hub && this.archive?.root && isHubSessionClosedOnDisk(this.archive.root, record.id)) {
@@ -2399,7 +2411,8 @@ ${manifest}`;
       }
     }
     // 设计会话拒绝斜杠命令（至少 /plan 必须拦截），防止借命令切换模式；排队与打断入口同样在此统一拦截。
-    if ((record.kind || 'scheduling') === 'design' && raw.startsWith('/')) {
+    // 唯一豁免：compactSession 注入的内部 Symbol 标记（原生 /compact 折叠轮），外部 options 无法伪造。
+    if ((record.kind || 'scheduling') === 'design' && raw.startsWith('/') && internalCompact !== true) {
       throw new SchedulingSessionError('设计会话不接受斜杠命令（防止切换模式），请用自然语言描述需求', { status: 400 });
     }
     // design:decision-pick-by-word 口头回答：主人在会话里直接说选哪个，等同点卡；记录后把说明附在这条消息后面回写。
@@ -4618,9 +4631,12 @@ ${manifest}`;
       if (recheckModel) await this.#verifyAcpModel(record);
       if (record.closed || record.status === 'closing') throw new Error('ACP session closed before prompt');
       this.#checkWorkspace(record);
+      // 原生 /compact 折叠轮（P1-4）：首个 prompt 文本段必须恰为 '/compact'，任务前缀会破坏宿主原生压缩识别；
+      // 其余带 mission 的普通轮次照常前置任务块。
+      const skipMissionPrefix = text === '/compact';
       let response = await record.connection.agent.request(methods.agent.session.prompt, {
         sessionId: record.sessionId,
-        prompt: [{ type: 'text', text: record.kind !== 'scheduling' && record.mission ? `${buildMissionPromptBlock(record.mission, record.id)}\n\n${text}` : text }, ...extraBlocks.map(block => ({ type: 'text', text: block }))],
+        prompt: [{ type: 'text', text: record.kind !== 'scheduling' && record.mission && !skipMissionPrefix ? `${buildMissionPromptBlock(record.mission, record.id)}\n\n${text}` : text }, ...extraBlocks.map(block => ({ type: 'text', text: block }))],
       });
       // Antigravity 引导：原 prompt 可能先于引导 prompt 返回（甚至以 cancelled 让位），等全部返回才算本轮结束，
       // 以最后一个成功返回的结果为准；全部失败则沿用原结果。

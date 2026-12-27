@@ -368,3 +368,71 @@ test('compactSession：非原生宿主且未接线 → 400 COMPACT_UNSUPPORTED',
   assert.equal(manager.list({ id })[0].contextUsage.compactMode, 'unsupported');
   await assert.rejects(() => manager.compactSession(id), error => error.code === COMPACT_ERROR_CODES.UNSUPPORTED && error.status === 400);
 });
+test('P1-3 设计会话压缩：空闲 compactSession 走 native /compact；用户 send("/compact") 与 ("/help") 仍 400', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'ctx-design-compact-'));
+  const fakes = [];
+  const manager = makeManager(root, { spawnFn: () => { const f = createFakeAcp(); fakes.push(f); return f.proc; } });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'design', project: fixtureProject('ctx-design-compact'), prompt: '收敛需求' });
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  // 用户手打斜杠命令依旧被拦截（防止借命令切换模式）
+  await assert.rejects(() => manager.send(id, '/compact'), error => error.status === 400);
+  await assert.rejects(() => manager.send(id, '/help'), error => error.status === 400);
+  // compactSession 内部路径豁免：空闲设计会话原生压缩成功，且首个 prompt 段恰为 /compact
+  const result = await manager.compactSession(id);
+  assert.equal(result.ok, true);
+  assert.equal(result.mode, 'native');
+  assert.equal(result.prompt, '/compact');
+  await waitFor(() => fakes[0].sentPrompts.includes('/compact'));
+});
+
+test('P1-4 带 mission 普通会话：compactSession 首段恰为 /compact（无任务前缀），普通 send 仍前置任务块', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'ctx-mission-compact-'));
+  const fakes = [];
+  const manager = makeManager(root, { spawnFn: () => { const f = createFakeAcp(); fakes.push(f); return f.proc; } });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('ctx-mission-compact'), prompt: '开工' });
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  await manager.updateMission(id, { goal: '交付上下文压缩能力' });
+  assert.equal(manager.list({ id })[0].mission.goal, '交付上下文压缩能力');
+  const result = await manager.compactSession(id);
+  assert.equal(result.mode, 'native');
+  await waitFor(() => fakes[0].sentPrompts.includes('/compact'));
+  // 原生压缩轮：任务块不得抢占 '/compact' 起始位置
+  assert.ok(!fakes[0].sentPrompts.some(text => text.includes('本会话主线目标卡') && text.includes('/compact')));
+  // 普通轮次：mission 块照常前置
+  await manager.send(id, '同步一下进展');
+  await waitFor(() => fakes[0].sentPrompts.some(text => text.startsWith('【本会话主线目标卡') && text.includes('交付上下文压缩能力')));
+});
+
+test('P1-2 会话启动 await 异步 billionContextWiring 解析器：解析后的 env/wired 状态生效', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'ctx-async-wiring-'));
+  const spawns = [];
+  const fakes = [];
+  let resolveCalls = 0;
+  const manager = makeManager(root, {
+    billionContextWiring: async input => {
+      resolveCalls += 1;
+      // 模拟懒代理 start/adopt + 实时健康探测的异步窗口：解析必须在启动链路被 await
+      await new Promise(resolve => setTimeout(resolve, 20));
+      return {
+        wired: true, degraded: false, host: input.host, sessionKind: input.sessionKind,
+        pluginId: 'billion-context', installed: true, enabled: true,
+        env: { BILLION_CONTEXT_PROXY_URL: 'http://127.0.0.1:39999' },
+        extraArgs: ['--async-wired-flag'],
+      };
+    },
+    spawnFn: (cmd, args, opts) => { const f = createFakeAcp(); fakes.push(f); spawns.push({ cmd, args, opts }); return f.proc; },
+  });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('ctx-async-wiring'), prompt: '开工' });
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  assert.equal(resolveCalls, 1);
+  // 解析完成后的代理 env 与 extraArgs 已注入子进程（未 await 时会读到未解析的 thenable，全部丢失）
+  assert.equal(spawns[0].opts.env.BILLION_CONTEXT_PROXY_URL, 'http://127.0.0.1:39999');
+  assert.ok(spawns[0].args.includes('--async-wired-flag'));
+  const view = manager.list({ id })[0];
+  assert.equal(view.billionContextWiring.wired, true);
+  assert.equal(view.billionContextWiring.degraded, false);
+  assert.equal(view.contextUsage.compactMode, 'plugin-fold');
+});

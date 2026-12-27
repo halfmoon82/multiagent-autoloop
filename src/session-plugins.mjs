@@ -15,7 +15,9 @@ import { redactSecrets } from '../mobile/src/features/notifications/contract.mjs
 import {
   createProxyManager,
   installBillionContext,
+  isSessionWired,
   loadConfig,
+  PROXY_HOST,
   readStatusSnapshot,
   registerProxyShutdownHooks,
   resolvePluginDir,
@@ -1570,6 +1572,120 @@ export function createSessionPluginService({
     return bcProxyManager;
   };
 
+  // P1-2：close() 之后绝不再启动/收养代理（防止服务关闭后复活泄漏进程）。
+  let bcClosed = false;
+
+  // P1-1：proxyInfo 必须携带真实代理监听地址（127.0.0.1:<port> + manager 实际 proxyUrl），
+  // 绝不把宿主名（claude/codex/antigravity）当代理 host，否则拼出 http://<宿主名>:<port>/bili/...
+  // 这类畸形上游地址，会话根本达不到模型。
+  const bcProxyInfo = manager => ({
+    host: PROXY_HOST,
+    port: typeof manager?.getPort === 'function' ? manager.getPort() : null,
+    proxyUrl: typeof manager?.getProxyUrl === 'function' ? manager.getProxyUrl() : null,
+  });
+
+  const bcDegradedResult = ({ baseEnv, host, sessionId }, reason) => ({
+    wired: false,
+    degraded: true,
+    degradedReason: reason,
+    env: { ...(baseEnv || {}) },
+    proxyConfig: null,
+    host: String(host || '').toLowerCase().trim(),
+    sessionId: sessionId || null,
+    headers: {},
+    pluginId: BILLION_CONTEXT_PLUGIN_ID,
+    installed: false,
+    enabled: false,
+  });
+
+  const bcBuildWiring = ({ host, sessionKind, sessionId, baseEnv, healthTimeoutMs, config, manager, proxyHealth }) => {
+    const wiring = buildSessionWiring({
+      host,
+      config,
+      sessionKind,
+      proxyHealth,
+      proxyInfo: { ...bcProxyInfo(manager), sessionId },
+      baseEnv,
+      healthTimeoutMs,
+    });
+    return {
+      ...wiring,
+      pluginId: BILLION_CONTEXT_PLUGIN_ID,
+      installed: config.installed === true,
+      enabled: config.enabled === true,
+    };
+  };
+
+  // 同步安全快照：以最近一次已知健康状态构造（兼容 scheduling-session 等不 await 的
+  // 遗留同步调用方）。活体探测由 bcLiveWiring 并行推进并持续刷新代理健康缓存。
+  const bcSyncWiring = input => {
+    if (bcClosed) return bcDegradedResult(input, '插件服务已关闭，原样直连');
+    try {
+      const config = loadConfig(bcPluginDir);
+      const manager = bcProxyManager || (config.installed && config.enabled ? bcManager() : null);
+      const proxyHealth = manager
+        ? manager.getHealth()
+        : { status: 'stopped', reason: config.installed && config.enabled ? '代理未启动' : null, checkedAt: null };
+      return bcBuildWiring({ ...input, config, manager, proxyHealth });
+    } catch (error) {
+      // 接线构造任何异常都降级直连，绝不阻塞会话启动
+      return bcDegradedResult(input, error?.message || '接线失败，已自动跳过直连');
+    }
+  };
+
+  // P1-2：活体接线核心——懒启动/收养代理 + 活体健康探测（manager.checkHealth 内置
+  // <=800ms 硬超时），绝不只信陈旧缓存；unhealthy/超时一律干净降级直连，绝不抛出。
+  const bcLiveWiring = async input => {
+    if (bcClosed) return bcDegradedResult(input, '插件服务已关闭，原样直连');
+    try {
+      const config = loadConfig(bcPluginDir);
+      const manager = bcProxyManager || (config.installed && config.enabled ? bcManager() : null);
+      let proxyHealth = manager
+        ? manager.getHealth()
+        : { status: 'stopped', reason: config.installed && config.enabled ? '代理未启动' : null, checkedAt: null };
+      if (manager && isSessionWired(config, input.sessionKind)) {
+        // 活体探测先行（进程未运行时 checkHealth 立即返回 stopped，零额外开销）
+        if (typeof manager.checkHealth === 'function') {
+          try {
+            const live = await manager.checkHealth();
+            if (live) proxyHealth = live;
+          } catch { /* 保留最近已知状态 */ }
+        }
+        // 控制台重启或独立后台 worker 首次接线：代理未启动（stopped）或刚拉起尚未监听（notReady）时
+        // 调用/汇入单飞 manager.start()；已监听但探测 503/超时则立刻按 <=800ms 上限降级直连，避免阻塞会话启动。
+        if (!bcClosed && (proxyHealth?.status === 'stopped' || proxyHealth?.notReady === true) && typeof manager.start === 'function') {
+          try {
+            const started = await manager.start();
+            if (started?.health) proxyHealth = started.health;
+          } catch { /* 启动失败：按最近健康状态降级 */ }
+        }
+        if (bcClosed) {
+          if (typeof manager.stop === 'function') { try { await manager.stop(); } catch { /* 忽略 */ } }
+          return bcDegradedResult(input, '插件服务已关闭，原样直连');
+        }
+      }
+      return bcBuildWiring({ ...input, config, manager, proxyHealth });
+    } catch (error) {
+      return bcDegradedResult(input, error?.message || '接线失败，已自动跳过直连');
+    }
+  };
+
+  // P1-2：服务实例创建即预热——盘上已 installed+enabled 且至少一个作用域开启时立刻懒启动/收养代理
+  // （fire-and-forget，绝不阻塞构造），保证新实例的首批会话即可接上健康代理。
+  void Promise.resolve().then(async () => {
+    if (bcClosed) return;
+    try {
+      const config = loadConfig(bcPluginDir);
+      if (config.installed === true && config.enabled === true && (config.applyToUserSessions || config.applyToBackgroundTasks)) {
+        const manager = bcManager();
+        await manager.start();
+        if (bcClosed && typeof manager.stop === 'function') {
+          try { await manager.stop(); } catch { /* 忽略 */ }
+        }
+      }
+    } catch { /* 预热失败不影响主流程：会话接线时仍会懒启动重试 */ }
+  });
+
   const bcState = () => {
     const config = loadConfig(bcPluginDir);
     let snapshot = null;
@@ -1777,7 +1893,14 @@ export function createSessionPluginService({
     /**
      * 为会话/后台任务构造 billion-context 接线环境。
      *
-     * 代理未就绪或不健康时自动降级原样直连并标注 degraded，绝不阻塞会话启动。
+     * 返回值是「thenable 接线结果」：
+     * - 同步字段：以最近一次已知健康状态构造的安全快照（兼容 scheduling-session 等
+     *   不 await 的遗留同步调用方，行为契约与旧版一致）；
+     * - `await` 返回值（或调用方自行 .then）：活体接线核心结果——懒启动/收养代理 +
+     *   <=800ms 活体健康探测（manager.checkHealth 内置硬超时），绝不只信陈旧缓存。
+     *   后台 worker / Job 1B（console-acp-worker）等异步调用方应直接 await 本返回值。
+     *
+     * 代理未就绪或不健康时自动降级原样直连并标注 degraded，绝不阻塞会话启动、绝不抛出。
      */
     resolveBillionContextWiring({
       host = '',
@@ -1786,45 +1909,18 @@ export function createSessionPluginService({
       env: baseEnv = env,
       healthTimeoutMs = 800,
     } = {}) {
-      let config;
-      let wiring;
-      try {
-        config = loadConfig(bcPluginDir);
-        const manager = bcProxyManager || (config.installed && config.enabled ? bcManager() : null);
-        const proxyHealth = manager
-          ? manager.getHealth()
-          : { status: 'stopped', reason: config.installed && config.enabled ? '代理未启动' : null, checkedAt: null };
-        wiring = buildSessionWiring({
-          host,
-          config,
-          sessionKind,
-          proxyHealth,
-          proxyInfo: { host, port: manager?.getPort() ?? null, sessionId },
-          baseEnv,
-          healthTimeoutMs,
-        });
-      } catch (error) {
-        // 接线构造任何异常都降级直连，绝不阻塞会话启动
-        return {
-          wired: false,
-          degraded: true,
-          degradedReason: error?.message || '接线失败，已自动跳过直连',
-          env: { ...(baseEnv || {}) },
-          proxyConfig: null,
-          host: String(host || '').toLowerCase().trim(),
-          sessionId: sessionId || null,
-          headers: {},
-          pluginId: BILLION_CONTEXT_PLUGIN_ID,
-          installed: false,
-          enabled: false,
-        };
-      }
-      return {
-        ...wiring,
-        pluginId: BILLION_CONTEXT_PLUGIN_ID,
-        installed: config.installed === true,
-        enabled: config.enabled === true,
-      };
+      const input = { host, sessionKind, sessionId, baseEnv, healthTimeoutMs };
+      // 同步安全快照：同步调用方立即拿到可用结果（不可枚举 then，展开/序列化不受影响）
+      const snapshot = bcSyncWiring(input);
+      // 活体接线核心按需在 await/.then 时推进：懒启动 + <=800ms 活体探测，同步调用方不触发悬空异步任务
+      let live = null;
+      Object.defineProperty(snapshot, 'then', {
+        value: (onFulfilled, onRejected) => (live ||= bcLiveWiring(input)).then(onFulfilled, onRejected),
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      });
+      return snapshot;
     },
 
     async addPlugin(input) {
@@ -2098,6 +2194,8 @@ export function createSessionPluginService({
       for (const id of [...clients.keys()]) closeClient(id);
       frameTickets.clear();
       discoveredCache.clear();
+      // 先置关闭位：预热/接线核心在 close 之后再也不会启动或收养代理（零孤儿进程）
+      bcClosed = true;
       if (bcShutdownHooks) {
         try { bcShutdownHooks.detach(); } catch { /* 忽略解绑异常 */ }
         bcShutdownHooks = null;
