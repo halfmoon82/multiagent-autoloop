@@ -1925,8 +1925,9 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     try {
       const isHtmlPath = /\.html?$/i.test(clean.path);
       if (isHtmlPath) {
-        // HTML 走 20MB 独立预览通道：POST preview-ticket 签发票据（服务端强制 20MB 上限，超限 413），
-        // 再用票据 GET /mobile/preview 兑换 HTML；严格校验状态与 content-type，绝不把错误 JSON 当 HTML 返回。
+        // HTML 预览：先 POST preview-ticket 签发票据（服务端强制 20MB 上限，超限 413），再走 downloadArtifact
+        // 同款 1MB Range 分块下载通道取正文。鸿蒙 http.request 单次响应默认上限 5MB，
+        // 旧版整包 GET /mobile/preview 取 8MB HTML 会直接抛错，所以这里一律分块取回再解码。
         const ticketHeaders: Record<string, string> = { 'content-type': 'application/json' };
         const ticketBody = JSON.stringify({ path: clean.path });
         const ticketInit: HarmonyFetchInit = { method: 'POST', headers: ticketHeaders, body: ticketBody };
@@ -1945,25 +1946,19 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
           const noTicket: ArtifactPreviewResult = { ok: false, error: '缺少预览凭证' };
           return noTicket;
         }
-        const htmlRes = await deps.tunnelClient.fetchForConsole(cleanId, `/mobile/preview?ticket=${encodeURIComponent(ticket)}`);
-        if (htmlRes.status === 413) {
-          const tooLargeHtml: ArtifactPreviewResult = { ok: false, error: '文件超过 20MB，请下载后查看' };
-          return tooLargeHtml;
+        // 正文改由分块下载通道取回：单次响应恒 <=1MB，绕开 http.request 的 5MB 上限。
+        const fetched = await fetchArtifactBytesForConsole(cleanId, clean);
+        if (!fetched.ok || !fetched.bytes) {
+          const failFetch: ArtifactPreviewResult = { ok: false, error: fetched.error ?? '读取预览失败' };
+          return failFetch;
         }
-        if (!htmlRes.ok) {
-          const failHtml: ArtifactPreviewResult = { ok: false, error: `读取预览失败（${htmlRes.status}）` };
-          return failHtml;
-        }
-        const contentType = readResponseHeader(htmlRes, 'content-type').toLowerCase();
-        if (contentType && !contentType.startsWith('text/html')) {
-          const wrongType: ArtifactPreviewResult = { ok: false, error: '控制台未返回 HTML 预览内容，请下载后查看' };
-          return wrongType;
-        }
-        const htmlContent = await htmlRes.text();
-        if (encodeHarmonyUtf8(htmlContent).length > ARTIFACT_MAX_PREVIEW_BYTES) {
+        const htmlBytes = fetched.bytes;
+        // 先按字节数卡 20MB 预览上限，再解码，避免超限文件先把整份正文摊成字符串。
+        if (htmlBytes.byteLength > ARTIFACT_MAX_PREVIEW_BYTES) {
           const tooLargeBody: ArtifactPreviewResult = { ok: false, error: '文件超过 20MB，请下载后查看' };
           return tooLargeBody;
         }
+        const htmlContent = decodeHarmonyUtf8(htmlBytes);
         const htmlOut: ArtifactPreviewResult = {
           ok: true,
           kind: 'html',

@@ -56,24 +56,53 @@ test('壳控制器：downloadArtifact 与 readArtifactPreview 透传到原生桥
 });
 
 
-test('原生桥 readArtifactPreview：HTML 产物走 20MB 预览通道（preview-ticket 签发票据 + /mobile/preview 兑换），标记 kind=html', async () => {
+// 假通道：preview-ticket 签发票据 + /download 按 Range 分块供字节（模拟单次响应 5MB 上限的中转）
+function makeHtmlPreviewChannel(html, { total = null, ticket = 'tk-1', onDownload } = {}) {
+  const CHUNK = 1024 * 1024;
+  let body = new Uint8Array(new TextEncoder().encode(html));
+  const realTotal = total ?? body.byteLength;
+  if (realTotal > body.byteLength) {
+    // 模拟更大的真实文件：按样本内容循环填满声明的 total，保证每个 Range 都能取到真实字节
+    const grown = new Uint8Array(realTotal);
+    for (let off = 0; off < realTotal; off += body.byteLength) {
+      grown.set(body.subarray(0, Math.min(body.byteLength, realTotal - off)), off);
+    }
+    body = grown;
+  }
+  const calls = [];
+  const maxBody = 5 * 1024 * 1024;
+  const client = {
+    fetchForConsole: async (consoleId, target, init) => {
+      assert.equal(consoleId, 'peer_a');
+      if (target.startsWith('/api/mobile/sessions/s1/preview-ticket')) {
+        assert.equal(init?.method, 'POST', 'preview-ticket 必须走 POST 签发');
+        calls.push([target, 'POST']);
+        if (ticket === null) return new Response(JSON.stringify({}), { status: 200 });
+        return new Response(JSON.stringify({ ticket }), { status: 200 });
+      }
+      assert.ok(target.startsWith('/api/mobile/sessions/s1/download?path='), `不得再请求 /mobile/preview，实际请求：${target}`);
+      const range = String(init?.headers?.range ?? '');
+      const m = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const start = m ? Number(m[1]) : 0;
+      const end = m ? Math.min(Number(m[2]), realTotal - 1) : realTotal - 1;
+      const slice = body.slice(start, end + 1);
+      if (slice.byteLength > maxBody) throw new Error(`单次响应 ${slice.byteLength} 字节超过鸿蒙 http.request 5MB 上限`);
+      calls.push([target, init?.method ?? 'GET', slice.byteLength]);
+      if (onDownload) {
+        const injected = onDownload(calls.length, start, realTotal);
+        if (injected) return injected;
+      }
+      return new Response(slice, { status: 206, headers: { 'content-range': `bytes ${start}-${end}/${realTotal}` } });
+    },
+  };
+  return { client, calls };
+}
+
+test('原生桥 readArtifactPreview：HTML 产物签发票据后走 1MB 分块下载取正文（不再整包 /mobile/preview），标记 kind=html', async () => {
   const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
   const html = '<!doctype html><html><body><h1>设计稿</h1></body></html>';
-  const calls = [];
-  const bridge = nativeMod.createNativeCapabilitiesBridge({
-    tunnelClient: {
-      fetchForConsole: async (consoleId, target, init) => {
-        assert.equal(consoleId, 'peer_a');
-        calls.push([target, init?.method ?? 'GET']);
-        if (target.startsWith('/api/mobile/sessions/s1/preview-ticket')) {
-          assert.equal(init?.method, 'POST', 'preview-ticket 必须走 POST 签发');
-          return new Response(JSON.stringify({ ticket: 'tk-1', url: '/mobile/preview?ticket=tk-1' }), { status: 200 });
-        }
-        assert.equal(target, '/mobile/preview?ticket=tk-1');
-        return new Response(html, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
-      },
-    },
-  });
+  const { client, calls } = makeHtmlPreviewChannel(html);
+  const bridge = nativeMod.createNativeCapabilitiesBridge({ tunnelClient: client });
   const res = await bridge.readArtifactPreview({ isMainFrame: true, origin: 'nomoto://console' }, 'peer_a', { sessionId: 's1', path: 'docs/report.html' });
   assert.equal(res.ok, true);
   assert.equal(res.kind, 'html');
@@ -81,11 +110,12 @@ test('原生桥 readArtifactPreview：HTML 产物走 20MB 预览通道（preview
   assert.equal(res.content, html);
   assert.deepEqual(calls, [
     ['/api/mobile/sessions/s1/preview-ticket?path=docs%2Freport.html', 'POST'],
-    ['/mobile/preview?ticket=tk-1', 'GET'],
+    ['/api/mobile/sessions/s1/download?path=docs%2Freport.html', 'GET', Buffer.byteLength(html)],
   ]);
+  assert.ok(!calls.some(([t]) => String(t).includes('/mobile/preview')), '必须不再请求 /mobile/preview');
 });
 
-test('原生桥 HTML 预览通道：413 超 20MB、非 text/html 响应、缺票据都拒绝渲染而不是把错误 JSON 当 HTML', async () => {
+test('原生桥 HTML 预览通道：413 超 20MB、下载分块失败、缺票据都拒绝渲染而不是把错误 JSON 当 HTML', async () => {
   const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
   const frame = { isMainFrame: true, origin: 'nomoto://console' };
   const overCap = nativeMod.createNativeCapabilitiesBridge({
@@ -97,19 +127,16 @@ test('原生桥 HTML 预览通道：413 超 20MB、非 text/html 响应、缺票
   assert.equal(res413.ok, false);
   assert.match(res413.error, /20MB/);
 
-  const wrongType = nativeMod.createNativeCapabilitiesBridge({
-    tunnelClient: {
-      fetchForConsole: async (_consoleId, target) => {
-        if (target.startsWith('/api/mobile/sessions/s1/preview-ticket')) {
-          return new Response(JSON.stringify({ ticket: 'tk-2' }), { status: 200 });
-        }
-        return new Response(JSON.stringify({ error: 'boom' }), { status: 200, headers: { 'content-type': 'application/json' } });
-      },
-    },
+  // 票据放行但后续分块取正文失败（第 2 块 500）→ ok:false，不返回半成品 HTML
+  const brokenChunk = nativeMod.createNativeCapabilitiesBridge({
+    tunnelClient: makeHtmlPreviewChannel('x'.repeat(1024 * 1024 + 10), {
+      onDownload: (n) => (n === 3 ? new Response(JSON.stringify({ error: 'boom' }), { status: 500 }) : undefined),
+    }).client,
   });
-  const resJson = await wrongType.readArtifactPreview(frame, 'peer_a', { sessionId: 's1', path: 'page.htm' });
-  assert.equal(resJson.ok, false);
-  assert.match(resJson.error, /未返回 HTML/);
+  const resChunkFail = await brokenChunk.readArtifactPreview(frame, 'peer_a', { sessionId: 's1', path: 'page.htm' });
+  assert.equal(resChunkFail.ok, false);
+  assert.ok(resChunkFail.error, '分块失败必须给出错误');
+  assert.ok(!resChunkFail.content, '分块失败不得返回 content');
 
   const noTicket = nativeMod.createNativeCapabilitiesBridge({
     tunnelClient: {
@@ -119,6 +146,45 @@ test('原生桥 HTML 预览通道：413 超 20MB、非 text/html 响应、缺票
   const resNoTicket = await noTicket.readArtifactPreview(frame, 'peer_a', { sessionId: 's1', path: 'page.html' });
   assert.equal(resNoTicket.ok, false);
   assert.match(resNoTicket.error, /预览凭证/);
+});
+
+test('原生桥 HTML 预览大文件：8MB HTML 经 1MB 分块取回（无单次响应超 5MB），正文逐字节相等；分块总量超 20MB 才拒绝', async () => {
+  const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  const frame = { isMainFrame: true, origin: 'nomoto://console' };
+  const CHUNK = 1024 * 1024;
+  // 约 8MB HTML，且让多字节中文字符恰好横跨 1MB 分块边界（该字符占 3 字节，跨 1048576 处切分）
+  const pad = '<div>填充内容</div>';
+  const head = '<!doctype html><html><body><h1>大文件设计稿</h1><p>';
+  const asciiPad = 'a'.repeat(CHUNK - 2 - Buffer.byteLength(head, 'utf8'));
+  const straddled = head + asciiPad;
+  assert.equal(Buffer.byteLength(straddled, 'utf8'), CHUNK - 2, '中文样本必须正好停在分块边界前 2 字节');
+  assert.equal(Buffer.byteLength(`${straddled}中`, 'utf8'), CHUNK + 1, '该多字节字符必须被 1MB 边界切断');
+  const padCount = Math.floor((7 * 1024 * 1024) / Buffer.byteLength(pad, 'utf8'));
+  const html = `${straddled}中文内容跨分块边界</p>${pad.repeat(padCount)}</body></html>`;
+  const htmlBytes = Buffer.byteLength(html, 'utf8');
+  assert.ok(htmlBytes > 7.5 * 1024 * 1024 && htmlBytes < 9 * 1024 * 1024, `样本应为约 8MB HTML，实际 ${htmlBytes}`);
+  const { client, calls } = makeHtmlPreviewChannel(html);
+  const bridge = nativeMod.createNativeCapabilitiesBridge({ tunnelClient: client });
+  const res = await bridge.readArtifactPreview(frame, 'peer_a', { sessionId: 's1', path: 'docs/huge.html' });
+  assert.equal(res.ok, true, `8MB HTML 应能预览，实际：${res.error}`);
+  assert.equal(res.kind, 'html');
+  assert.equal(res.content, html, '解码后正文必须与原文逐字节相等');
+  assert.equal(res.name, 'huge.html');
+  const downloadCalls = calls.filter(([t]) => !String(t).includes('/preview-ticket'));
+  assert.ok(downloadCalls.length >= 8, `8MB 至少分 8 块，实际 ${downloadCalls.length}`);
+  for (const [, , size] of downloadCalls) {
+    assert.ok(size <= CHUNK, `单次响应不得超过 1MB 分块，实际 ${size}`);
+  }
+  assert.ok(!calls.some(([t]) => String(t).includes('/mobile/preview')), '不得再请求 /mobile/preview');
+
+  // 票据放行但实际文件 20MB+1：分块取回总量超预览上限时拒绝
+  const previewCap = 20 * 1024 * 1024;
+  const tooBig = nativeMod.createNativeCapabilitiesBridge({
+    tunnelClient: makeHtmlPreviewChannel(html, { total: previewCap + 1, onDownload: () => undefined }).client,
+  });
+  const resTooBig = await tooBig.readArtifactPreview(frame, 'peer_a', { sessionId: 's1', path: 'docs/huge.html' });
+  assert.equal(resTooBig.ok, false);
+  assert.match(resTooBig.error, /20MB/);
 });
 
 test('壳页面 HTML 产物预览：经原生桥按 consoleId 拉取 HTML 并用 sandbox srcdoc 渲染，不依赖 nomoto:// scheme handler', async () => {
