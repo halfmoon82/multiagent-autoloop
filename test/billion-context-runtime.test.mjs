@@ -1724,17 +1724,178 @@ describe('billion-context 延迟就绪与异步安装回归（P1-1/P2-1/P2-2）'
     }
   });
 
-  it('P1-1c 会话侧探活遇无响应端口仍受 <=800ms 硬上限约束', async () => {
-    // 接受连接但永不响应的替身：健康探测必须靠超时上限收口，而非等满 10s
+  // 轮询等待服务端观察到连接被关闭（客户端销毁 socket 到服务端 close 事件有一拍延迟）
+  async function waitForSocketsClosed(openSockets, limitMs = 500) {
+    const deadline = Date.now() + limitMs;
+    while (openSockets.size > 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return openSockets.size === 0;
+  }
+
+  // A3：黑洞端口替身——onRequest 决定「永不响应」还是「响应头已到而正文卡住」。
+  // 必须排空请求数据：服务端留着未读请求会让客户端的销毁无法投递为连接关闭，
+  // 使「连接已关闭」的观测失真（真实服务端必然读请求后才决定回不回应）。
+  async function startBlackHoleSink(onRequest) {
     const port = await getFreePort();
     const openSockets = new Set();
+    let accepted = 0;
     const sink = net.createServer((socket) => {
-      // 吞掉请求、永不回应；记录 socket 以便 finally 强制回收
+      accepted += 1;
       openSockets.add(socket);
       socket.on('close', () => openSockets.delete(socket));
       socket.on('error', () => openSockets.delete(socket));
+      socket.on('data', () => { if (onRequest) onRequest(socket); });
     });
     await new Promise((resolve) => sink.listen(port, '127.0.0.1', resolve));
+    const teardown = async () => {
+      for (const s of openSockets) { try { s.destroy(); } catch { /* 已销毁 */ } }
+      openSockets.clear();
+      sink.closeAllConnections?.();
+      await new Promise((resolve) => sink.close(resolve));
+    };
+    return { port, openSockets, getAccepted: () => accepted, teardown };
+  }
+
+  // P1-1d：启动窗口内 stop+start / restart 必须重新 spawn 并最终 healthy。
+  // 已中止的旧启动不得污染状态（lastSpawnError / lastHealth），否则后续 checkHealth 永久 degraded。
+  for (const mode of ['restart', 'stop+start']) {
+    for (const stopAtMs of [0, 30, 150, 400]) {
+      it(`P1-1d 启动窗口内 ${mode}（停止时点 ${stopAtMs}ms）必须重新 spawn 并最终 healthy`, async () => {
+        const subDir = mkdtempSync(path.join(tempDir, 'case-'));
+        const binPath = path.join(subDir, 'node_modules', '.bin', 'bili');
+        const stateFile = path.join(subDir, 'spawn.jsonl');
+        const port = await getFreePort();
+        // 替身延迟 600ms 才监听，确保停止时点一定落在启动窗口内
+        writeDelayedReadyStandin(binPath, stateFile, 600);
+
+        let spawnCount = 0;
+        const manager = createProxyManager({
+          pluginDir: subDir,
+          port,
+          shutdownGraceMs: 300,
+          // 0ms 停止时旧替身可能还没落 spawn 记录，故用 spawn 调用计数作为权威口径
+          spawnFn: (...args) => { spawnCount += 1; return spawn(...args); },
+        });
+        try {
+          const first = manager.start();
+          const pidBefore = manager.getPid();
+          await new Promise((r) => setTimeout(r, stopAtMs));
+
+          const second = mode === 'restart'
+            ? manager.restart()
+            : (async () => { await manager.stop(); return manager.start(); })();
+          const result = await second;
+          assert.equal(
+            result.health.status,
+            'healthy',
+            `启动窗口内重启后必须重新 spawn 并 healthy，实际：${JSON.stringify(result.health)}`,
+          );
+
+          const newPid = manager.getPid();
+          assert.ok(newPid, '必须存在新子进程 pid');
+          assert.notEqual(newPid, pidBefore, '新 pid 必须与停止前不同');
+          try { process.kill(newPid, 0); } catch { assert.fail(`新 pid ${newPid} 必须存活`); }
+          const records = readSpawnRecords(stateFile);
+          assert.equal(records.at(-1)?.pid, newPid, `spawn 记录末条须为新 pid：${JSON.stringify(records)}`);
+          assert.equal(spawnCount, 2, `恰须 spawn 两次，实际 ${spawnCount} 次`);
+
+          // 旧启动落地后不得把新进程的健康状态拖回 degraded
+          await first.catch(() => {});
+          const after = await manager.checkHealth();
+          assert.equal(
+            after.status,
+            'healthy',
+            `旧启动收尾后 checkHealth 仍须 healthy，实际：${JSON.stringify(after)}`,
+          );
+        } finally {
+          await manager.stop().catch(() => {});
+          killSpawnRecords(stateFile);
+          rmSync(subDir, { recursive: true, force: true });
+        }
+      });
+    }
+  }
+
+  // P1-1e：stop 未完成时并发 start 必须复用同一个新启动（只 spawn 一次），
+  // 并发 restart 同样只允许一个存活子进程。
+  it('P1-1e stop 未完成时并发 start 只 spawn 一次，并发 restart 后仅一个存活子进程', async () => {
+    const subDir = mkdtempSync(path.join(tempDir, 'case-'));
+    const binPath = path.join(subDir, 'node_modules', '.bin', 'bili');
+    const stateFile = path.join(subDir, 'spawn.jsonl');
+    const port = await getFreePort();
+    writeDelayedReadyStandin(binPath, stateFile, 600);
+
+    let spawnCount = 0;
+    const manager = createProxyManager({
+      pluginDir: subDir,
+      port,
+      shutdownGraceMs: 300,
+      spawnFn: (...args) => { spawnCount += 1; return spawn(...args); },
+    });
+    try {
+      const first = manager.start();
+      await new Promise((r) => setTimeout(r, 30)); // 确认处于启动窗口内
+
+      const stopping = manager.stop();
+      const concurrent = await Promise.all([manager.start(), manager.start(), manager.start()]);
+      assert.equal(
+        concurrent.filter((r) => r.health.status !== 'healthy').length,
+        0,
+        `并发 start 必须全部 healthy：${JSON.stringify(concurrent.map((r) => r.health))}`,
+      );
+      await stopping;
+      await first.catch(() => {});
+      assert.equal(spawnCount, 2, `stop 期间并发 start 只应额外 spawn 一次，累计 ${spawnCount} 次`);
+
+      const restarted = await Promise.all([manager.restart(), manager.restart()]);
+      assert.equal(
+        restarted.filter((r) => r.health.status !== 'healthy').length,
+        0,
+        `并发 restart 必须全部 healthy：${JSON.stringify(restarted.map((r) => r.health))}`,
+      );
+      assert.equal(spawnCount, 3, `并发 restart 只应额外 spawn 一次，累计 ${spawnCount} 次`);
+
+      const finalPid = manager.getPid();
+      const alive = readSpawnRecords(stateFile).map((r) => r.pid)
+        .filter((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } });
+      assert.deepEqual(alive, [finalPid], `必须只有一个存活子进程，实际存活：${JSON.stringify(alive)}`);
+    } finally {
+      await manager.stop().catch(() => {});
+      killSpawnRecords(stateFile);
+      rmSync(subDir, { recursive: true, force: true });
+    }
+  });
+
+  it('P1-1f stop 未完成时再次 stop 须作废排队中的启动，随后 start 仍 healthy', async () => {
+    const binPath = path.join(tempDir, 'node_modules', '.bin', 'bili');
+    const stateFile = path.join(tempDir, 'spawn.jsonl');
+    writeDelayedReadyStandin(binPath, stateFile, 300);
+    let spawnCount = 0;
+    const manager = createProxyManager({
+      pluginDir: tempDir,
+      port: await getFreePort(),
+      shutdownGraceMs: 300,
+      spawnFn: (...args) => { spawnCount += 1; return spawn(...args); },
+    });
+    try {
+      const first = manager.start();
+      const stopping = manager.stop();
+      const queued = manager.start();
+      const stoppingAgain = manager.stop();
+      const last = await manager.start();
+      await Promise.all([first, stopping, queued, stoppingAgain]);
+      assert.equal(last.health.status, 'healthy', JSON.stringify(last.health));
+      assert.equal(spawnCount, 2, `被作废的排队启动不得 spawn，累计 ${spawnCount} 次`);
+    } finally {
+      await manager.stop().catch(() => {});
+      killSpawnRecords(stateFile);
+    }
+  });
+
+  it('P1-1c 会话侧探活遇无响应端口仍受 <=800ms 硬上限约束', async () => {
+    // 接受连接但永不响应的替身：健康探测必须靠超时上限收口，而非等满 10s
+    const { port, openSockets, getAccepted, teardown } = await startBlackHoleSink();
 
     const manager = createProxyManager({
       pluginDir: tempDir,
@@ -1761,12 +1922,52 @@ describe('billion-context 延迟就绪与异步安装回归（P1-1/P2-1/P2-2）'
         elapsed <= 800 + 400,
         `探活必须在 800ms 硬上限内返回，实际耗时 ${elapsed}ms`,
       );
+      assert.ok(getAccepted() >= 1, '服务端须至少接受过一条探测连接');
+      // 降级原因必须是超时本身，而非连接销毁引发的 aborted/ECONNRESET 噪声
+      assert.match(String(health.reason), /超时/, `降级原因须标明超时：${JSON.stringify(health)}`);
+      // 会话侧收尾必须真正关闭连接，服务端不得残留挂起 socket
+      assert.ok(
+        await waitForSocketsClosed(openSockets),
+        `探活收尾后连接必须已关闭，仍挂起 ${openSockets.size} 条`,
+      );
     } finally {
       // 强制断开黑洞端口上仍挂起的连接，避免 sink.close 等待未决 socket
-      for (const s of openSockets) { try { s.destroy(); } catch { /* 已销毁 */ } }
-      openSockets.clear();
-      sink.closeAllConnections?.();
-      await new Promise((resolve) => sink.close(resolve));
+      await teardown();
+    }
+  });
+
+  it('P1-1c2 响应头已到而正文卡住：仍按超时降级并关闭连接', async () => {
+    // 半响应替身：写完响应头与部分正文后不再发送，只有正文超时能收口
+    const { port, openSockets, getAccepted, teardown } = await startBlackHoleSink((socket) => {
+      if (socket.__wrote) return;
+      socket.__wrote = true;
+      socket.write('HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial');
+    });
+
+    const manager = createProxyManager({
+      pluginDir: tempDir,
+      port,
+      startupTimeoutMs: 0,
+      spawnFn: () => {
+        const c = new EventEmitter();
+        c.pid = 999999;
+        return c;
+      },
+      processKillFn: () => true,
+    });
+    try {
+      const result = await manager.start();
+      const health = await manager.checkHealth();
+      assert.equal(health.status, 'degraded');
+      assert.equal(result.health.status, 'degraded');
+      assert.ok(getAccepted() >= 1, '服务端须至少接受过一条探测连接');
+      assert.match(String(health.reason), /超时/, `降级原因须标明超时：${JSON.stringify(health)}`);
+      assert.ok(
+        await waitForSocketsClosed(openSockets),
+        `探活收尾后连接必须已关闭，仍挂起 ${openSockets.size} 条`,
+      );
+    } finally {
+      await teardown();
     }
   });
 

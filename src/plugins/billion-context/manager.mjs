@@ -252,9 +252,10 @@ export function createProxyManager({
   startupPollIntervalMs = DEFAULT_STARTUP_POLL_INTERVAL_MS,
 } = {}) {
   let child = null;
-  let shuttingDown = false;
   // P1-1：单飞防重入——启动进行中复用同一个 promise，绝不 stop 重启或多 spawn 进程
   let startPromise = null;
+  // 停止单飞：并发 stop 复用同一个 promise，避免重复回收与「stop 未完就重 spawn」竞态
+  let stopPromise = null;
   // P1-1：启动代数，stop() 递增以中止进行中的启动轮询并可靠回收子进程
   let startEpoch = 0;
   const resolvedStartupTimeoutMs = Math.max(Number(startupTimeoutMs) || 0, 0);
@@ -312,11 +313,12 @@ export function createProxyManager({
         reject(err);
       };
       const timer = setTimeout(() => {
-        // 超时即销毁连接：黑洞端口（接受连接但永不响应）不得拖挂会话
-        releaseSocket();
+        // 必须先落超时原因再销毁连接：destroy 触发的 aborted/error 会抢先把 reason 顶成 undefined
         const err = new Error(`健康探测超时（${limitMs}ms）`);
         err.code = 'ETIMEDOUT';
         fail(err);
+        // 超时即销毁连接：黑洞端口（接受连接但永不响应）不得拖挂会话
+        releaseSocket();
       }, limitMs);
 
       let req = null;
@@ -445,16 +447,30 @@ export function createProxyManager({
     return lastHealth;
   }
 
-  async function runStart() {
-    let epoch = startEpoch;
-    if (shuttingDown) throw new BillionContextError('PROXY_SHUTTING_DOWN', '代理正在关闭中', { status: 503 });
+  // P1-1：本次启动所属代数。stop() 一旦推进代数，本函数必须立即让位，
+  // 既不 spawn 也不改写状态，否则中止后的旧启动会把新进程的健康状态拖回 degraded。
+  function abortIfStale(epoch) {
+    if (startEpoch !== epoch) return { alreadyRunning: false, started: false, health: getHealth() };
+    return null;
+  }
+
+  async function runStart(epoch) {
+    const stale = abortIfStale(epoch);
+    if (stale) return stale;
     if (isChildAlive()) {
       const health = await checkHealth();
-      if (health.status === 'healthy') return { alreadyRunning: true, started: true, health };
-      // 不健康则先回收再重启（stop 自身会推进代数，此处重新对齐以免误判为外部中止）
-      await stop();
-      epoch = startEpoch;
+      if (health.status === 'healthy') {
+        const aliveStale = abortIfStale(epoch);
+        if (aliveStale) return aliveStale;
+        return { alreadyRunning: true, started: true, health };
+      }
+      // 不健康则只回收子进程：不推进代数，避免把本次启动误判为外部中止
+      await stopChild();
     }
+
+    // spawn 前最后一道闸：回收/等待期间若已被 stop 中止，绝不 spawn 新进程
+    const preSpawnStale = abortIfStale(epoch);
+    if (preSpawnStale) return preSpawnStale;
 
     // P2-1：每次发起新 spawn 前清空历史 spawn 失败（如 ENOENT），
     // 否则修复启动条件后仍被粘性错误永久污染为重连 degraded。
@@ -518,6 +534,11 @@ export function createProxyManager({
       thisChild.once('exit', () => { clearTimeout(settleTimer); resolve(); });
     });
 
+    // settle 后先判代数再看 child：stop 已把 child 置空，否则会被误判成「spawn 无 PID」
+    // 而写下 recordSpawnFailure，把 stop 之后新启动的健康状态永久污染成 degraded。
+    const settledStale = abortIfStale(epoch);
+    if (settledStale) return settledStale;
+
     // 如果有 spawn 错误，返回降级状态（原始错误码/信息原样保留）
     if (spawnError) {
       return { alreadyRunning: false, started: false, health: lastHealth };
@@ -528,7 +549,6 @@ export function createProxyManager({
       recordSpawnFailure(new Error('spawn failed：子进程未启动（无 PID）'));
       return { alreadyRunning: false, started: false, health: lastHealth };
     }
-    if (startEpoch !== epoch) return { alreadyRunning: false, started: false, health: getHealth() };
 
     // P1-1：延迟就绪——在启动窗口内按间隔轮询探活，一旦 healthy 立即返回；
     // 「尚未监听」（拒连）才继续轮询，超时/非 200 则按会话侧硬上限立即降级。
@@ -550,7 +570,13 @@ export function createProxyManager({
   // 绝不 stop 重启、绝不多 spawn 进程。
   async function start() {
     if (startPromise) return startPromise;
-    const pending = runStart().finally(() => {
+    // 代数在发起时定格：stop() 若在等待期间推进代数，runStart 会自行让位
+    const epoch = startEpoch;
+    const pending = (async () => {
+      // stop 尚未收尾时必须等它杀完子进程，否则会与被中止的旧启动抢同一个 child
+      if (stopPromise) await stopPromise;
+      return runStart(epoch);
+    })().finally(() => {
       if (startPromise === pending) startPromise = null;
     });
     startPromise = pending;
@@ -560,6 +586,29 @@ export function createProxyManager({
   async function stop() {
     // P1-1：代数递增，中止任何进行中的启动轮询（避免 stop 后轮询又拉活状态）
     startEpoch += 1;
+    // 停止单飞：并发 stop 复用同一次回收，绝不重复杀进程
+    const aborted = startPromise;
+    // 再次 stop 也须作废排队中的启动，否则后续 start 会复用已中止的结果
+    startPromise = null;
+    if (stopPromise) return stopPromise;
+    const pending = (async () => {
+      await stopChild();
+      if (aborted) {
+        await aborted.catch(() => {});
+        // 旧启动可能在中止前又 spawn 出进程，回收后再清一次状态收尾
+        if (child?.pid) await stopChild();
+        lastSpawnError = null;
+        lastHealth = { status: 'stopped', reason: null, checkedAt: new Date().toISOString() };
+      }
+    })().finally(() => {
+      if (stopPromise === pending) stopPromise = null;
+    });
+    stopPromise = pending;
+    return pending;
+  }
+
+  // 只负责回收子进程并重置状态，不推进代数：runStart 的不健康重启也要复用它
+  async function stopChild() {
     if (!child?.pid) {
       child = null;
       currentChildPid = null;
@@ -569,7 +618,6 @@ export function createProxyManager({
       return;
     }
     const pid = child.pid;
-    shuttingDown = true;
     try {
       child.kill('SIGTERM');
       // 等待宽限期后 SIGKILL
@@ -601,7 +649,6 @@ export function createProxyManager({
     } finally {
       child = null;
       currentChildPid = null;
-      shuttingDown = false;
       lastSpawnError = null;
       lastHealth = { status: 'stopped', reason: '已停用', checkedAt: new Date().toISOString() };
     }
