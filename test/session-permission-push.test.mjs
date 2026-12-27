@@ -25,6 +25,17 @@ test('feature 分支推送带重定向不再误判为直推（2>&1 / 2>file / >f
   }
 });
 
+test('feature/ 分支推送放行（主人全局分支规范前缀，2026-12-27 返工 worker 被拒两次）', () => {
+  for (const command of ['git push origin feature/deidentify-consent', 'git push -u origin HEAD:feature/official-site 2>&1 | tail -2']) {
+    const result = analyzeCommand(command);
+    assert.equal(result.allow, true, `${command} 应放行：${result.reason}`);
+    assert.equal(result.ask, undefined, command);
+  }
+  for (const command of ['git push origin feature', 'git push origin features/x', 'git push origin feature/../main']) {
+    assert.equal(analyzeCommand(command).ask, true, command);
+  }
+});
+
 test('rework 分支推送放行（PR 返工 worker 推送原分支，2026-12-26 补白名单）', () => {
   for (const command of [
     'git push origin rework/ir-my434bpj-model-consent-ui',
