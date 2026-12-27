@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('../scripts/probe-acp.mjs', import.meta.url));
@@ -9,11 +10,16 @@ const metadataCache = new Map();
 export const probeClaudeModels = (executable, options = {}) => probeAcpMetadata(
   [process.execPath, claudeScript, executable], { ...options, format: 'claude-sdk' });
 
-export function probeAcpMetadata(command, { cwd = process.cwd(), timeoutMs = 5000, claudeExecutable, format = 'acp', env = process.env } = {}) {
+function binaryFingerprint(executable) {
+  if (!executable || (!executable.includes('/') && !executable.includes('\\'))) return '';
+  try { const stat = statSync(executable); return `${stat.ino}:${stat.mtimeMs}:${stat.size}`; } catch { return ''; }
+}
+
+export function probeAcpMetadata(command, { cwd = process.cwd(), timeoutMs = 5000, claudeExecutable, format = 'acp', env = process.env, fresh = false } = {}) {
   if (!Array.isArray(command) || !command.length) return Promise.resolve({ sessionAdapter: 'unknown', session: null });
-  const key = JSON.stringify({ command, cwd, timeoutMs, claudeExecutable, format, home: env.HOME, path: env.PATH });
+  const key = JSON.stringify({ command, fingerprint: binaryFingerprint(command[0]), cwd, timeoutMs, claudeExecutable, format, home: env.HOME, path: env.PATH });
   const hit = metadataCache.get(key);
-  if (hit && Date.now() - hit.at < hit.ttl) return hit.result;
+  if (!fresh && hit && Date.now() - hit.at < hit.ttl) return hit.result;
   const entry = { at: Date.now(), ttl: 30_000 };
   const result = new Promise(resolve => {
     const child = execFile(process.execPath, [script], {

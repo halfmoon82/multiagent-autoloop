@@ -12,6 +12,8 @@
 
 ### 执行顺序与完成标准
 
+**沙盒 Agent 安装边界（WorkBuddy/CodeBuddy 等带沙盒工具必读）**：若负责执行本 Playbook 的 Agent 本身运行在沙盒/受限文件权限环境（如 WorkBuddy 桌面版或开启沙盒的 CodeBuddy 会话），Agent 可以完成依赖安装、初始化、配置文件读写与规则接线，但**交互登录、ACP 登录验证、系统自启单元安装（如写入 `~/Library/LaunchAgents/`）与启动控制台服务（1.7）绝不能在沙盒终端内执行**。CodeBuddy 的沙盒会把 `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/` 设为受保护目录，在沙盒内拉起的控制台或测试进程会继承沙盒限制，导致后续 `codebuddy --acp` 读取凭据时报错（`Brokered file token policy decision: ask` 或 `EPERM: operation not permitted`）并在建会话时报 `Authentication required`——即便此时 `/api/state` 仍返回 200。上述交互登录与启动动作必须交给用户在**不受沙盒限制的系统原生终端**执行；macOS 上也不要自建或使用第三方双击 `.app` 封装壳启动控制台（本仓库仅提供命令行/launchd 启动与 Apple Silicon `arm64` 桌面客户端）。
+
 **macOS 控制台自启和升级**先读[固定启动器与独立恢复](console-recovery.md)。已有安装先核对守护状态和上次可用版本。更新包放入新的独立目录，交由固定入口的 `upgrade` 命令处理。不要覆盖旧目录、临时编写卸载再加载的脚本或配置反复执行的升级任务。涉及接线、数据或配置迁移时单独安排维护，先暂停自动救援，完成后恢复并复核。
 
 不要把本机开发记录当成当前用户的配置或验收证据。所有路径、执行者 ID、服务名和模型均从当前安装发现；下文含占位符的命令先替换并核对，再运行。
@@ -122,6 +124,16 @@ CHECK() {
   ```
   若安装后终端仍找不到 `agy`，按[官方 troubleshooting](https://antigravity.google/docs/cli/overview)重新打开终端再执行；`agy install` 只配置 PATH/别名，不下载 CLI。控制台接入步骤见 1.8。ACP 启动不得使用 `--dangerously-skip-permissions`。
 - **登录**：由用户在所选 CLI 自带的终端或官方界面完成登录。凭据不进入本仓库配置、命令参数、日志或聊天。若需要浏览器登录，沿用本轮实际已连接的浏览器入口；没有入口时交回用户登录，不改用另一个浏览器。
+- **WorkBuddy / CodeBuddy 登录与非沙盒自检**：若用户选择 WorkBuddy / CodeBuddy（编码 CLI `@tencent-ai/codebuddy-code`，命令 `codebuddy`；注意与 WorkBuddy 桌面版、`@workbuddy/cli-vnext` 的 `workbuddy` 登录态互相独立），请用户在**不受沙盒限制的系统原生终端**（macOS「终端」或 iTerm，不要在 WorkBuddy 沙盒终端内）执行以下登录与无消耗探查（不发推理 prompt）：
+  ```bash
+  # 1) 如未安装先安装编码 CLI
+  npm install -g @tencent-ai/codebuddy-code
+  # 2) 启动交互会话并输入 /login 完成扫码登录，完成后退出
+  codebuddy
+  # 3) 在同一原生终端做非交互 ACP session/new 自检（不消耗额度）
+  printf '{"command":["%s","--acp"],"metadata":true,"timeoutMs":5000}\n' "$(command -v codebuddy)" | node scripts/probe-acp.mjs
+  ```
+  预期输出包含 `"sessionAdapter":"verified-acp"`、`"authStatus":"authenticated"` 与模型清单。注意：`codebuddy --acp`（2.192.0 等版本）在 `initialize` 响应中即使已登录也会始终返回 `authMethods`；ACP 客户端不能因为看到 `authMethods` 就在 `session/new` 前自动调用 `authenticate`（该操作会先登出当前登录态并重新拉起交互扫码）。若探查输出 `"authStatus":"unauthenticated"`，需确认是否在原生终端完成 `/login` 且当前壳未处于沙盒/隔离权限下。
 - **暂存选择**：先在会话中记录所选平台，不创建或修改运行目录配置。完成 1.4 初始化并核验 1.5 后，再合并保存到已有 `config.json` 的 `selectedPlatforms`；ID 只允许 `codex`、`claude`、`codebuddy`、`antigravity`、`gemini`、`opencode`、`qwen`。保留其他配置字段和文件权限，用临时文件 + rename。模型在 1.8 确认后回填精确 ID。
 - **验证**：本机 doctor 为每个所选平台单独报告可执行文件、认证状态、会话适配器和模型清单；Antigravity 检查项为 `selected-platform-antigravity`。未知登录状态写「需本人核实登录」，不能声称已就绪。未选择的平台不阻塞本机安装。
 - **失败修复**：命令不存在时只给出所选平台的官方安装文档；控制台以有超时、缓存和进程树清理的 ACP `initialize` / `session/new` 读取模型元数据，不发送模型提示词。模型名、ID 与 CLI 上报积分分别保留；Claude 精确 ID 仅采用登记 CLI 的 SDK `supportedModels()` 返回的 `resolvedModel`，不从别名、标签或二进制字符串推断。发现不完整时保留已配置 ID，并标记支持情况未核实；目录失败仍可手填，不据此推断不支持。握手失败时不把该平台放进持续会话选择，也不在 `rules.json` 写控制台私有状态；无法安全验证登录时保留 unknown。
@@ -335,6 +347,12 @@ CodeBuddy 的 `--permission-mode default` 是正常审批下的可写模式，`p
 在最终安装目录运行，`--root` 是运行目录；插件记录本安装目录的绝对启动路径，迁移/移除安装目录前须重新登记。控制台须在同机运行并已登记项目根目录（包含派发 worktree）；桥接只接受直接回环访问，不接受公网或移动代理入口。
 
 ```bash
+# 首次全新登记（尚未在 rules.json 登记 workbuddy 时，必须传 --worker 与 --executable）：
+WORKER_NAME="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).worker.name)' "$AGENT_AUTOLOOP_HOME/config.json")"
+CODEBUDDY_BIN="$(command -v codebuddy)"
+node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workbuddy --intent dev --worker "$WORKER_NAME" --executable "$CODEBUDDY_BIN" --dry-run
+node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workbuddy --intent dev --worker "$WORKER_NAME" --executable "$CODEBUDDY_BIN"
+
 # 已有执行者：只预览。intent=dev 是用户明确选择开发后的变更；audit 明确保留只读。
 node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workbuddy --intent dev --dry-run
 node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workbuddy --intent dev
@@ -375,18 +393,21 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
 ### 1.7 启动控制台
 
 - **先验证再动作**：控制台已在跑（`CHECK console-reachable` 通过）就跳过启动。
-- **动作**：后台启动并把日志写进运行目录：
+- **沙盒禁区（重要）**：若负责安装的 Agent 运行在 WorkBuddy 等沙盒终端内，**严禁**由 Agent 直接执行下面的后台启动命令或写 `~/Library/LaunchAgents/`（否则控制台进程会继承沙盒，后续拉起 `codebuddy --acp` 时因无法读取凭据文件而报 `Authentication required`）。请把启动命令交给用户在**系统原生终端**执行；也不要用自定义双击 `.app` 包装壳启动。
+- **动作**：在不受沙盒限制的原生终端后台启动并把日志写进运行目录：
   ```bash
   mkdir -p "$AGENT_AUTOLOOP_HOME/logs"
   nohup env AGENT_AUTOLOOP_HOME="$AGENT_AUTOLOOP_HOME" AUTOLOOP_CONSOLE_PORT="$AUTOLOOP_CONSOLE_PORT" npm start >> "$AGENT_AUTOLOOP_HOME/logs/console.log" 2>&1 &
   ```
-  需要登录自启时，macOS 按[固定启动器与独立恢复](console-recovery.md)建立并验证受监管服务，Linux 用 systemd 包装 `scripts/start.mjs`。不要让临时后台进程和自启服务争用端口。
+  需要开机自启时：新机器先在原生终端按[runtime-lifecycle §3 控制台登录自启](skills/configuring-runtime/runtime-lifecycle.md)（第 3 节）生成并加载用户级 LaunchAgent / systemd 服务（已建立服务的 macOS 机器再按[固定启动器与独立恢复](console-recovery.md)做一次性迁移）。注意：`codebuddy` 等全局 npm CLI 依赖 `#!/usr/bin/env node`，若 `node` 装在 `fnm`/`nvm` 目录下，需在自启单元或私有 env 文件中确保 `PATH` 包含 `node` 所在目录。不要让临时后台进程和自启服务争用端口。
 - **验证**：
   ```bash
   CHECK console-reachable
   curl -s -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/state"   # 期望 200
+  # 若选择了 WorkBuddy/CodeBuddy，额外确认非沙盒会话认证探测未报 unauthenticated：
+  CHECK selected-platform-codebuddy
   ```
-  `console-reachable` 同时核对 NoMoTo 页面标识、`/api/state` 的 200 JSON 及 Hub 状态结构；只有 HTTP 200 不够，302/401/404、登录页或其他产品页面均不算就绪。
+  `console-reachable` 同时核对 NoMoTo 页面标识、`/api/state` 的 200 JSON 及 Hub 状态结构；只有 HTTP 200 不够，302/401/404、登录页或其他产品页面均不算就绪，且 `/api/state` 返回 200 本身也不证明控制台未处于沙盒中。
 - **失败修复**（看 `$AGENT_AUTOLOOP_HOME/logs/console.log` 末尾）：
   - `请设置 AGENT_AUTOLOOP_HOME` / `读不到 …config.json` → 启动命令漏了环境变量，重启。
   - `缺少中台地址或本人密钥` → 回到 1.5。

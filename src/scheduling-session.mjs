@@ -396,6 +396,17 @@ export class SchedulingSessionError extends Error {
 }
 
 const safeMessage = error => String(error?.message || error || '未知错误').replace(/[\r\n]+/g, ' ');
+const isCodeBuddyLaunch = (use, launch) => use === 'acp'
+  && (/^codebuddy(?:\.exe)?$/i.test(path.basename(launch?.command?.[0] || '')) || /workbuddy|codebuddy/i.test(`${launch?.platform || ''} ${launch?.label || ''}`));
+
+function formatSessionOpenError(error, { use = 'codex', launch = null } = {}) {
+  const base = safeMessage(error);
+  const isAuth = error?.data?.category === 'auth' || authenticationFailure(base);
+  if (!isAuth) return base;
+  return isCodeBuddyLaunch(use, launch)
+    ? `${base}（WorkBuddy/CodeBuddy 尚未登录或凭据文件无法读取：请先在不受沙盒限制的系统原生终端运行 codebuddy 并执行 /login 完成扫码登录；若已登录仍报此错，请勿在 WorkBuddy 沙盒或受限权限壳内启动控制台）`
+    : `${base}（平台尚未登录或凭据不可达：请先在系统原生终端完成该 CLI 登录或检查凭据配置后重试）`;
+}
 // 对账写入的轮次级提示：下一次对账拿到新状态时清掉，不跨轮残留。
 const HUB_TRANSIENT_ERRORS = ['Hub 状态待复核', '本轮没有派发', '本轮已停止'];
 const HUB_RECONCILE_READ_FAILED = Symbol('hubReconcileReadFailed');
@@ -1541,7 +1552,7 @@ export class SchedulingSessionManager {
     } catch (error) {
       this.#recordRuntimeValidation(record, false, error);
       record.status = 'error';
-      record.error = safeMessage(error);
+      record.error = formatSessionOpenError(error, { use, launch });
       await this.#destroyRecord(record);
       const openLabel = workerLaunch ? '启动中台执行任务失败' : { normal: '开启普通会话失败', scheduling: '开启调度会话失败', design: '开启会话失败（设计会话，已按只读 + Plan Mode 要求关闭）' }[sessionKind] || '开启会话失败';
       throw new SchedulingSessionError(`${openLabel}：${record.error}`, { status: 502 });

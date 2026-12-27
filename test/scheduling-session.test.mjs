@@ -1869,6 +1869,65 @@ test('并发开启同项目同类型 ACP 会话（含异步许可桥窗口）：
   assert.equal(manager.list().length, 1);
 });
 
+test('WorkBuddy/CodeBuddy ACP session/new 返回 Authentication required 时直接失败并附带原生终端登录与沙盒排查指引', async t => {
+  const archiveRoot = mkdtempSync(path.join(tmpdir(), 'wb-auth-err-'));
+  const requests = [];
+  const makeUnauthFake = () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let buffer = '';
+    const child = { stdin, stdout, stderr, pid: 5252, kill() { stdout.end(); } };
+    stdin.on('data', chunk => {
+      buffer += chunk.toString();
+      let nl;
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        const req = JSON.parse(line);
+        requests.push(req);
+        if (req.method === 'initialize') {
+          stdout.write(jsonLine({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, authMethods: [{ id: 'internal', name: 'Login with WeChat' }] } }));
+        } else if (req.method === 'session/new') {
+          stdout.write(jsonLine({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: 'Authentication required', data: { category: 'auth' } } }));
+        }
+      }
+    });
+    return child;
+  };
+  const manager = new SchedulingSessionManager({
+    hubScheduling: false,
+    cwd: '/workspace/control-plane',
+    adapterPath: '/fixed/codex-acp.js',
+    archiveRoot,
+    sessionLaunch: async () => ({
+      use: 'acp',
+      platform: 'workbuddy',
+      label: 'WorkBuddy / CodeBuddy',
+      model: 'hy4flash-free',
+      command: ['/usr/local/bin/codebuddy', '--acp', '--permission-mode', 'default'],
+    }),
+    spawnFn: () => makeUnauthFake(),
+  });
+  t.after(() => {
+    manager.dispose();
+    rmSync(archiveRoot, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    () => manager.start({ kind: 'normal', project: fixtureProject('owner/wb-auth-err'), prompt: '测试' }),
+    error => {
+      assert.match(error.message, /^开启普通会话失败：Authentication required（/);
+      assert.match(error.message, /原生终端.*\/login/);
+      assert.match(error.message, /沙盒/);
+      return true;
+    },
+  );
+  assert.equal(requests.some(r => r.method === 'authenticate'), false, '不应在 initialize 后擅自调用 authenticate');
+  assert.equal(requests.some(r => r.method === 'session/prompt'), false);
+});
+
 test('单次显式 tier 持久化并贯穿新建、续接与切换平台；scheduling 传 tier、未知档位及目标平台缺 xhigh 明确 400', async t => {
   const archiveRoot = mkdtempSync(path.join(tmpdir(), 'session-tier-persist-'));
   const codexHomeDir = mkdtempSync(path.join(tmpdir(), 'session-tier-home-'));

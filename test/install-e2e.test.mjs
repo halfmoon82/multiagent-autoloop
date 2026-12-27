@@ -38,6 +38,16 @@ test('playbook：先选择七类受支持 CLI，并保存项目 roots 与精确�
   assert.ok(PLAYBOOK.indexOf('### 1.7 启动控制台') < PLAYBOOK.indexOf('**Antigravity 后台接入**'), 'ACP setup follows console startup');
 });
 
+test('playbook：包含 WorkBuddy/CodeBuddy 非沙盒终端登录、probe-acp 验证、完整登记参数与 macOS 自启直连', () => {
+  assert.match(PLAYBOOK, /沙盒/);
+  assert.match(PLAYBOOK, /Brokered file token|EPERM/);
+  assert.match(PLAYBOOK, /\/login/);
+  assert.match(PLAYBOOK, /scripts\/probe-acp\.mjs/);
+  assert.match(PLAYBOOK, /configure-workbuddy\.mjs[^\n]*--worker[^\n]*--executable/);
+  assert.match(PLAYBOOK, /skills\/configuring-runtime\/runtime-lifecycle\.md/);
+  assert.match(PLAYBOOK, /#!\/usr\/bin\/env node/);
+});
+
 function freshMachine() {
   const root = mkdtempSync(path.join(tmpdir(), 'install-e2e-'));
   cleanups.push(root);

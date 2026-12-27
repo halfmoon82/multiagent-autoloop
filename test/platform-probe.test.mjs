@@ -274,3 +274,36 @@ exit 2
     assert.equal(JSON.stringify(result).includes(secret), false, '凭据值不得进入探查结果');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('WorkBuddy/CodeBuddy ACP 返回 Authentication required 时判为 unauthenticated/broken 并提示排查登录与沙盒', async () => {
+  const { root, env } = lab();
+  const prev = { HOME: process.env.HOME, PATH: process.env.PATH };
+  try {
+    const acp = nodeScript(path.join(env.HOME, '.local', 'bin', 'codebuddy'), `
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  let request; try { request = JSON.parse(line); } catch { return; }
+  if (request.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1, authMethods: [{ id: 'internal', name: 'Login with WeChat' }] } }) + '\\n');
+  } else if (request.method === 'session/new') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32000, message: 'Authentication required', data: { category: 'auth' } } }) + '\\n');
+  }
+});
+setInterval(() => {}, 1000);
+`);
+    process.env.HOME = env.HOME;
+    process.env.PATH = env.PATH;
+    const result = await probePlatform({ use: 'acp', command: [acp, '--acp', '--permission-mode', 'default'], access: 'edit' }, { env });
+    assert.equal(result.sessionAdapter, 'verified-acp');
+    assert.equal(result.authStatus, 'unauthenticated');
+    assert.equal(result.verdict, 'broken');
+    const authEvidence = result.evidence.find(item => item.source === 'cli-status' && item.outcome === 'negative');
+    assert.ok(authEvidence, '必须记录 cli-status 负向证据');
+    assert.match(authEvidence.detail, /登录.*沙盒|Authentication required/);
+  } finally {
+    if (prev.HOME === undefined) delete process.env.HOME; else process.env.HOME = prev.HOME;
+    if (prev.PATH === undefined) delete process.env.PATH; else process.env.PATH = prev.PATH;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
