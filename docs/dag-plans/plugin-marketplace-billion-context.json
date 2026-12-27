@@ -1,0 +1,125 @@
+{
+  "plan_id": "plugin-marketplace-billion-context",
+  "title": "NoMoTo 插件市场、billion-context 自动压缩插件与会话上下文环形指示器",
+  "status": "confirmed",
+  "design": {
+    "manifestPath": "docs/plugin-marketplace-assets/design-manifest.json",
+    "approvalPath": "docs/plugin-marketplace-assets/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "billion-context-runtime",
+      "title": "billion-context 隔离运行时、跨宿主接线与回执净化",
+      "depends_on": [],
+      "status": "planned",
+      "contract": {
+        "input": "已确认 PRD/Spec 第 1、2、4 节：不改上游源码、隔离目录安装、隐私知情同意、三层开关、代理生命周期、三宿主接线与回执净化",
+        "output": "src/plugins/billion-context 下隔离安装与配置持久化、强制禁自动更新与代理进程生命周期管理、Codex/Claude/Antigravity 接线构造与故障直连降级、回执提示行净化工具及完整单元测试",
+        "error_behavior": "未同意安装返回 CONSENT_REQUIRED；代理异常或健康检查超时自动降级原样直连并标注 degraded；未支持宿主透传直连不报错；停用/卸载/退出可靠回收子进程不留孤儿",
+        "acceptance_example": "隔离安装不污染全局 PATH；三宿主构造出独立代理环境且兼容原有中转串联；sanitize 仅剥离压缩提示行不误伤正文；关闭后代理进程退出且单测全绿",
+        "files": [
+          "src/plugins/billion-context/manager.mjs",
+          "src/plugins/billion-context/wiring.mjs",
+          "src/plugins/billion-context/sanitize.mjs",
+          "test/billion-context-runtime.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "marketplace-and-context-api",
+      "title": "官方插件市场控制面、会话接线集成与上下文窗口/手动压缩 API",
+      "depends_on": [
+        "billion-context-runtime"
+      ],
+      "status": "planned",
+      "contract": {
+        "input": "billion-context-runtime 产出、现有 session-plugins 控制面与 SchedulingSessionManager，以及 Spec 第 2、3 节 API 与上下文窗口契约",
+        "output": "官方插件市场目录与 billion-context 安装/设置/重启/卸载 API（含设备端路由穿透）、会话/后台任务接线与回执净化接入、普通/设计会话 contextUsage 采集（调度会话 applicable:false）与双路径手动压缩 API 及集成测试",
+        "error_behavior": "未勾选同意拒装；调度会话调 compact 返回 COMPACT_NOT_APPLICABLE；忙碌会话返回 SESSION_BUSY；未装插件且平台不支持原生压缩返回 COMPACT_UNSUPPORTED；未知窗口长度诚实返回 unknown 不编造",
+        "acceptance_example": "GET /api/session-plugins/marketplace 返回 NotebookLM 与 billion-context；NotebookLM 既有能力零回归；三层开关按用户会话/后台任务分别生效；compact 按插件状态分流走原生 /compact 或插件折叠指令",
+        "files": [
+          "src/session-context.mjs",
+          "src/session-plugins.mjs",
+          "src/scheduling-session.mjs",
+          "src/server.mjs",
+          "test/plugin-marketplace-api.test.mjs",
+          "test/session-context-compact.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "web-desktop-marketplace-and-context-ui",
+      "title": "网页端与 Mac 桌面端插件市场、billion-context 面板与输入框上下文圆环",
+      "depends_on": [
+        "marketplace-and-context-api"
+      ],
+      "status": "planned",
+      "contract": {
+        "input": "已批准设计面 session-plugins-marketplace-web、billion-context-settings-panel、session-composer-context-ring-web 与 Spec 第 3、5 节",
+        "output": "网页与 Mac 桌面抽屉升级「已安装 / 插件市场」双页签、billion-context 隐私确认与设置面板、Mac 桌面 device-view 路由白名单同步、普通/设计会话输入框常驻上下文圆环（绿/橙/红/灰）与弹层手动压缩及浏览器回归测试",
+        "error_behavior": "未勾选隐私同意禁用安装按钮；代理异常展示降级提示与一键重启；忙碌时手动压缩置灰；未支持宿主诚实提示；调度会话不渲染上下文圆环",
+        "acceptance_example": "1440x900 与 390x844 浏览器回归验证双页签、三级开关、隐私门禁、上下文圆环三色阈值与双路径手动压缩，原有导入/手动添加/NotebookLM 与输入框按钮零回归",
+        "files": [
+          "public/session-plugins.mjs",
+          "public/views.mjs",
+          "public/app.mjs",
+          "public/styles.css",
+          "desktop/src/device-view.mjs",
+          "test/browser-plugin-marketplace-web.spec.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "session-plugins-marketplace-web",
+            "billion-context-settings-panel",
+            "session-composer-context-ring-web"
+          ]
+        }
+      }
+    },
+    {
+      "id": "mobile-harmony-marketplace-and-context-ui",
+      "title": "手机与鸿蒙端插件市场、billion-context 设置与输入框上下文圆环",
+      "depends_on": [
+        "marketplace-and-context-api"
+      ],
+      "status": "planned",
+      "contract": {
+        "input": "已批准设计面 session-plugins-marketplace-mobile、session-composer-context-ring-mobile 与 Spec 第 5 节",
+        "output": "手机与鸿蒙端插件管理弹窗升级「已安装 / 插件市场」双页签（NotebookLM 电脑登录引导 + billion-context 远程安装与三级开关）、普通/设计会话输入框工具行紧凑上下文圆环与上方弹层手动压缩及浏览器回归测试",
+        "error_behavior": "手机端点击安装 NotebookLM 明确提示首次登录需在电脑端完成；窄屏 390x844 工具行不折行不遮挡输入草稿；调度会话不渲染上下文圆环",
+        "acceptance_example": "390x844 移动端浏览器回归验证双页签、远程安装与开关、上下文圆环三色切换与双路径手动压缩、无上报灰态及输入框零回归",
+        "files": [
+          "mobile/app/www/pages/sessions.mjs",
+          "mobile/app/www/pages/sessions.css",
+          "public/harmony-session.css",
+          "test/browser-plugin-marketplace-mobile.spec.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "session-plugins-marketplace-mobile",
+            "session-composer-context-ring-mobile"
+          ]
+        }
+      }
+    },
+    {
+      "id": "integration-review",
+      "title": "只读整合审阅",
+      "depends_on": [
+        "billion-context-runtime",
+        "marketplace-and-context-api",
+        "web-desktop-marketplace-and-context-ui",
+        "mobile-harmony-marketplace-and-context-ui"
+      ],
+      "integration_review": true,
+      "status": "planned",
+      "contract": {
+        "input": "四个业务节点合并后的代码、测试与已确认 PRD/Spec/设计基线",
+        "output": "只读核对 PRD/Spec 全部验收标准、5 个设计 surface 覆盖、跨端一致性、无孤儿进程与故障直连兜底，输出整合审阅结论",
+        "error_behavior": "发现 P0–P2、设计覆盖缺口或测试不绿则拒绝放行并指明对应业务节点返工",
+        "acceptance_example": "npm test 与 npm run test:browser 全绿，5 个 surface 无重复无遗漏，上线前真机省额度自测清单就绪",
+        "files": []
+      }
+    }
+  ]
+}

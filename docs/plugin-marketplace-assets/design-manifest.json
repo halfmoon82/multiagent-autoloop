@@ -1,0 +1,202 @@
+{
+  "schema": 2,
+  "designId": "plugin-marketplace-billion-context-2026-12-27",
+  "title": "NoMoTo 插件市场、billion-context 自动压缩插件与会话上下文环形指示器",
+  "artifacts": [
+    {
+      "path": "docs/plugin-marketplace-assets/before-web-1440.jpg",
+      "sha256": "d132b6db292f700743cb282bb8cc57862f040d51c9086f9c87970e3af08f6091"
+    },
+    {
+      "path": "docs/plugin-marketplace-assets/after-web-1440.jpg",
+      "sha256": "beb7b48d06813a8a7c8ff02cda32250f06396d9869daf49e620214bbd82ab0d7"
+    },
+    {
+      "path": "docs/plugin-marketplace-assets/after-web-installed-1440.jpg",
+      "sha256": "01cd0c904696192f764d8c621f72b7b2f419276c2f0a55eb9c18d626dcd01be8"
+    },
+    {
+      "path": "docs/plugin-marketplace-assets/before-web-390.jpg",
+      "sha256": "4a47810fbb42f715b9725668de25b4fab8836f71ad16eff593bf06ba8dd5321d"
+    },
+    {
+      "path": "docs/plugin-marketplace-assets/after-web-390.jpg",
+      "sha256": "898a7bf31ac18f5277f30bcffaf1dafcec25c041d332e7862f775704d6814745"
+    },
+    {
+      "path": "docs/plugin-marketplace-assets/before-mobile-390.jpg",
+      "sha256": "3b56709ec54fff0995fb07912262bc63bf84f45229df6c381b2d6e96cc8ea154"
+    },
+    {
+      "path": "docs/plugin-marketplace-assets/after-mobile-390.jpg",
+      "sha256": "143720bdc328f55071c70fc15a6c430a37cad7ef7b04d78533f0566dd9fb5e14"
+    },
+    {
+      "path": "docs/plugin-marketplace-assets/new-bili-consent-1440.jpg",
+      "sha256": "b4ccbc3927a97306822b27744a2e380a775ca35a37e3a0b5e891fb6cb36abcb5"
+    },
+    {
+      "path": "docs/plugin-marketplace-assets/new-bili-settings-1440.jpg",
+      "sha256": "72bdd13b8b6f1582b85ff4527de33eaae46c95e0f74dd6416cfb944d907a10f6"
+    },
+    {
+      "path": "docs/plugin-marketplace-assets/new-bili-settings-390.jpg",
+      "sha256": "d3168c957694e5f5d9ec311081be39e969787028f9b2ddf8d23b116ed474f8af"
+    },
+    {
+      "path": "docs/plugin-marketplace-assets/before-composer-web-1440.jpg",
+      "sha256": "e771a2acc65d4afffd3690cfe16f3c70e9240ee4bc85f19cff697e56ac6963a9"
+    },
+    {
+      "path": "docs/plugin-marketplace-assets/after-composer-web-1440.jpg",
+      "sha256": "0680963485e7f7643ef56ece954db9fc8bacd3692cacf0d6624b199cc3c73eef"
+    },
+    {
+      "path": "docs/plugin-marketplace-assets/before-composer-mobile-390.jpg",
+      "sha256": "87571c502a8d34eeeac4773ea5ffac8417bd23ffb4a0dae42d8d4e9b4a291866"
+    },
+    {
+      "path": "docs/plugin-marketplace-assets/after-composer-mobile-390.jpg",
+      "sha256": "ab06dccd3ef0bbeb38863b498b44045031d2dadfe6e17075b92a45fccbb38e14"
+    },
+    {
+      "path": "docs/plugin-marketplace-assets/after-composer-states.jpg",
+      "sha256": "f70439460936794d3c4a09924e9e9d5c5b0ccedc5fafff28e2ec740215c569d5"
+    },
+    {
+      "path": "docs/plugin-marketplace-comparison.html",
+      "sha256": "303be8a6204ea5fc86adfa4e28e60a188fa64ca0998220c8b4b2d9ea386e46b7"
+    },
+    {
+      "path": "docs/plugin-marketplace-design-baseline.pdf",
+      "sha256": "badd8c25f032f1a1164d11589ad5b5876b0d3a1c51e101e36a50db09db5d37ae"
+    }
+  ],
+  "surfaces": [
+    {
+      "id": "session-plugins-marketplace-web",
+      "change": "modify",
+      "route": "/#view-sessions#session-plugin-pane",
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "installed-tab",
+        "marketplace-tab",
+        "billion-context-installed"
+      ],
+      "interactions": [
+        "switch-tab",
+        "install-marketplace-plugin",
+        "toggle-plugin",
+        "uninstall-plugin"
+      ],
+      "referencePaths": [
+        "docs/plugin-marketplace-assets/before-web-1440.jpg",
+        "docs/plugin-marketplace-assets/after-web-1440.jpg",
+        "docs/plugin-marketplace-assets/after-web-installed-1440.jpg",
+        "docs/plugin-marketplace-assets/before-web-390.jpg",
+        "docs/plugin-marketplace-assets/after-web-390.jpg"
+      ],
+      "comparisonPath": "docs/plugin-marketplace-comparison.html"
+    },
+    {
+      "id": "session-plugins-marketplace-mobile",
+      "change": "modify",
+      "route": "/mobile/#sessions#plugin-dialog",
+      "viewports": [
+        "390x844"
+      ],
+      "states": [
+        "installed-tab",
+        "marketplace-tab"
+      ],
+      "interactions": [
+        "switch-tab",
+        "remote-install-plugin",
+        "toggle-plugin"
+      ],
+      "referencePaths": [
+        "docs/plugin-marketplace-assets/before-mobile-390.jpg",
+        "docs/plugin-marketplace-assets/after-mobile-390.jpg"
+      ],
+      "comparisonPath": "docs/plugin-marketplace-comparison.html"
+    },
+    {
+      "id": "billion-context-settings-panel",
+      "change": "new",
+      "route": "/#view-sessions#billion-context-settings",
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "consent-gate",
+        "running-settings",
+        "mobile-settings"
+      ],
+      "interactions": [
+        "accept-consent-and-install",
+        "toggle-master",
+        "toggle-user-sessions",
+        "toggle-background-tasks",
+        "restart-proxy",
+        "uninstall"
+      ],
+      "referencePaths": [
+        "docs/plugin-marketplace-assets/new-bili-consent-1440.jpg",
+        "docs/plugin-marketplace-assets/new-bili-settings-1440.jpg",
+        "docs/plugin-marketplace-assets/new-bili-settings-390.jpg"
+      ]
+    },
+    {
+      "id": "session-composer-context-ring-web",
+      "change": "modify",
+      "route": "/#view-sessions#session-composer",
+      "viewports": [
+        "1440x900"
+      ],
+      "states": [
+        "green-under-60",
+        "orange-60-80",
+        "red-over-80",
+        "unknown-empty"
+      ],
+      "interactions": [
+        "hover-or-click-context-ring",
+        "trigger-manual-compact"
+      ],
+      "referencePaths": [
+        "docs/plugin-marketplace-assets/before-composer-web-1440.jpg",
+        "docs/plugin-marketplace-assets/after-composer-web-1440.jpg",
+        "docs/plugin-marketplace-assets/after-composer-states.jpg"
+      ],
+      "comparisonPath": "docs/plugin-marketplace-comparison.html"
+    },
+    {
+      "id": "session-composer-context-ring-mobile",
+      "change": "modify",
+      "route": "/mobile/#sessions#composer",
+      "viewports": [
+        "390x844"
+      ],
+      "states": [
+        "green-under-60",
+        "orange-60-80",
+        "red-over-80",
+        "unknown-empty"
+      ],
+      "interactions": [
+        "tap-context-ring",
+        "trigger-manual-compact"
+      ],
+      "referencePaths": [
+        "docs/plugin-marketplace-assets/before-composer-mobile-390.jpg",
+        "docs/plugin-marketplace-assets/after-composer-mobile-390.jpg",
+        "docs/plugin-marketplace-assets/after-composer-states.jpg"
+      ],
+      "comparisonPath": "docs/plugin-marketplace-comparison.html"
+    }
+  ]
+}
