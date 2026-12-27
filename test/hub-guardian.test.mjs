@@ -106,6 +106,9 @@ test('readMemoryPressure: 内核 normal + 空闲达标才判 normal；空闲过�
 
   const broken = await readMemoryPressure({ exec: async () => { throw new Error('boom'); } });
   assert.equal(broken.pressure, 'unknown');
+
+  const noFreePct = async (file, args) => (args[0] === '-n' ? '1\n' : 'garbage');
+  assert.equal((await readMemoryPressure({ exec: noFreePct })).pressure, 'unknown', '空闲率读不到时 fail closed');
 });
 
 test('probeHub: 仅回环地址且 healthz ok=true 才算在线', async () => {
@@ -215,6 +218,19 @@ test('restartHub: 拉起后健康检查超时判失败', async () => {
   assert.match(out.reason, /健康检查未通过/);
 });
 
+test('restartHub: 真正动作前 guard 返回 false 时放弃本轮拉起', async () => {
+  const calls = [];
+  const out = await restartHub({ label: 'agent-autoloop-test', plist: '/tmp/x.plist' }, {
+    uid: 501,
+    exec: async (file, args) => { calls.push([path.basename(file), ...args]); return 'pid = 1\n'; },
+    guard: () => false,
+    health: async () => ({ hub: 'healthy', reason: 'ok' }),
+  });
+  assert.equal(out.ok, false);
+  assert.match(out.reason, /维护锁/);
+  assert.equal(calls.some(call => call[1] === 'kickstart'), false);
+});
+
 function tempHome() {
   const home = mkdtempSync(path.join(tmpdir(), 'hub-guardian-home-'));
   writeFileSync(path.join(home, 'config.json'), JSON.stringify({ url: 'http://127.0.0.1:50494' }));
@@ -267,11 +283,16 @@ test('runOnce: 拉起失败记录原因并进入冷却，到期后重试', async
   const home = tempHome();
   try {
     let restarts = 0;
+    let stateDuringRestart = null;
     const deps = {
       probeHub: async () => ({ hub: 'down', reason: 'healthz 不可达' }),
       readMemoryPressure: async () => ({ pressure: 'normal', reason: 'ok' }),
       discoverHubUnit: async () => ({ ok: true, label: 'agent-autoloop-test', plist: '/tmp/hub.plist' }),
-      restartHub: async () => { restarts += 1; return { ok: false, reason: 'boom' }; },
+      restartHub: async () => {
+        restarts += 1;
+        stateDuringRestart = JSON.parse(readFileSync(path.join(home, 'hub-guardian-state.json'), 'utf8'));
+        return { ok: false, reason: 'boom' };
+      },
     };
     const first = await runOnce({ home, now: () => T0, deps });
     assert.equal(first.action, 'none');
@@ -282,6 +303,9 @@ test('runOnce: 拉起失败记录原因并进入冷却，到期后重试', async
     assert.equal(attempt.state.phase, 'cooldown');
     assert.equal(attempt.state.lastError, 'boom');
     assert.equal(restarts, 1);
+    assert.equal(stateDuringRestart.phase, 'restarting', '执行拉起前先落盘 attempts/nextAttemptAt，防止重叠实例重复拉起');
+    assert.equal(stateDuringRestart.attempts, 1);
+    assert.ok(stateDuringRestart.nextAttemptAt > T0 + MIN);
     const cooling = await runOnce({ home, now: () => T0 + MIN + 30 * 1000, deps });
     assert.equal(cooling.action, 'none');
     assert.equal(restarts, 1);
@@ -294,13 +318,46 @@ test('runOnce: 拉起失败记录原因并进入冷却，到期后重试', async
   }
 });
 
-test('runOnce: 配置缺失时 blocked 且不探测 Hub', async () => {
+test('runOnce: 配置缺失时 blocked 且不探测 Hub，重复巡检不刷日志', async () => {
   const home = mkdtempSync(path.join(tmpdir(), 'hub-guardian-empty-'));
   try {
     let probed = false;
-    const out = await runOnce({ home, deps: { probeHub: async () => { probed = true; return { hub: 'healthy' }; } } });
+    const deps = { probeHub: async () => { probed = true; return { hub: 'healthy' }; } };
+    const out = await runOnce({ home, now: () => T0, deps });
     assert.equal(out.action, 'blocked');
     assert.equal(probed, false);
+    assert.equal(out.state.phase, 'blocked');
+    const logFile = path.join(home, 'logs', 'hub-guardian.log');
+    assert.equal(readFileSync(logFile, 'utf8').trim().split('\n').length, 1);
+    const again = await runOnce({ home, now: () => T0 + MIN, deps });
+    assert.equal(again.messages.length, 0);
+    assert.equal(readFileSync(logFile, 'utf8').trim().split('\n').length, 1);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('runOnce: 扫描期间出现维护锁时放弃拉起且不执行 kickstart', async () => {
+  const home = tempHome();
+  try {
+    const calls = [];
+    const deps = {
+      probeHub: async () => ({ hub: 'down', reason: 'healthz 不可达' }),
+      readMemoryPressure: async () => ({ pressure: 'normal', reason: 'ok' }),
+      discoverHubUnit: async () => {
+        mkdirSync(path.join(home, 'service-restart', 'active'), { recursive: true });
+        return { ok: true, label: 'agent-autoloop-test', plist: '/tmp/hub.plist' };
+      },
+      exec: async (file, args) => { calls.push([path.basename(file), ...args]); return 'pid = 9\n'; },
+      uid: 501,
+      sleep: async () => {},
+    };
+    await runOnce({ home, now: () => T0, deps });
+    const attempt = await runOnce({ home, now: () => T0 + MIN, deps });
+    assert.equal(attempt.action, 'restart');
+    assert.equal(attempt.state.phase, 'cooldown');
+    assert.match(attempt.state.lastError, /维护锁/);
+    assert.equal(calls.some(call => call[1] === 'kickstart'), false);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

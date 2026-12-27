@@ -127,8 +127,9 @@ export async function readMemoryPressure({ exec = defaultExec, minFreePct = LIMI
     if (level !== 'normal') return { pressure: level, reason: `内存压力 ${level}` };
     const text = await exec('/usr/bin/memory_pressure', ['-Q']).catch(() => '');
     const freePct = parseFreePct(text);
-    if (freePct !== null && freePct < minFreePct) return { pressure: 'warn', reason: `内存空闲 ${freePct}% 低于 ${minFreePct}%` };
-    return { pressure: 'normal', reason: freePct === null ? '内存压力 normal' : `内存压力 normal，空闲 ${freePct}%` };
+    if (freePct === null) return { pressure: 'unknown', reason: '无法解析内存空闲率，按未恢复处理' };
+    if (freePct < minFreePct) return { pressure: 'warn', reason: `内存空闲 ${freePct}% 低于 ${minFreePct}%` };
+    return { pressure: 'normal', reason: `内存压力 normal，空闲 ${freePct}%` };
   } catch (error) {
     return { pressure: 'unknown', reason: `读取内存压力失败：${error.message}` };
   }
@@ -185,10 +186,11 @@ export async function discoverHubUnit({ home, launchAgentsDir = path.join(os.hom
 }
 
 // 拉起 Hub：已加载任务用 kickstart（有存活 pid 才加 -k 强制替换）；未加载先校验 plist 再 bootstrap。
-// 拉起后轮询 /healthz 直到通过或超时。
-export async function restartHub(unit, { uid = process.getuid?.(), exec = defaultExec, health, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), verifyTimeoutMs = LIMITS.verifyTimeoutMs } = {}) {
+// 拉起后轮询 /healthz 直到通过或超时。真正执行动作前再问一次 guard()，避免扫描期间维护锁被置上。
+export async function restartHub(unit, { uid = process.getuid?.(), exec = defaultExec, health, guard = () => true, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), verifyTimeoutMs = LIMITS.verifyTimeoutMs } = {}) {
   const domain = `gui/${uid}`;
   const printed = await exec('/bin/launchctl', ['print', `${domain}/${unit.label}`]).catch(() => null);
+  if (!guard()) return { ok: false, reason: '维护锁生效，放弃本轮拉起' };
   if (printed !== null) {
     const hasPid = /^\s*pid = (\d+)$/m.test(printed);
     await exec('/bin/launchctl', ['kickstart', ...(hasPid ? ['-k'] : []), `${domain}/${unit.label}`], { timeout: 30000 });
@@ -207,26 +209,38 @@ export async function restartHub(unit, { uid = process.getuid?.(), exec = defaul
   return { ok: false, reason: `拉起后健康检查未通过：${last.reason}` };
 }
 
+export function maintenanceActive(home) {
+  return existsSync(path.join(home, 'service-restart', 'active'))
+    || existsSync(path.join(home, '.session-wiring-maintenance'))
+    || existsSync(path.join(home, '.session-wiring-transaction.json'));
+}
+
 export async function runOnce({ home, now = Date.now, deps = {} } = {}) {
   if (!home || !path.isAbsolute(home)) throw new Error('缺少绝对路径的 AGENT_AUTOLOOP_HOME');
   const exec = deps.exec || defaultExec;
   const stateFile = deps.stateFile || path.join(home, 'hub-guardian-state.json');
   const logFile = deps.logFile || path.join(home, 'logs', 'hub-guardian.log');
   const prev = readJson(stateFile, { fails: 0, attempts: 0, nextAttemptAt: 0, phase: 'unknown' });
-  const emit = lines => { for (const line of lines) appendLog(logFile, line); };
+  // 日志写不进（如外置卷未挂载）不影响巡检与退出码；状态文件写失败也不让本轮崩溃。
+  const emit = lines => { for (const line of lines) { try { appendLog(logFile, line); } catch { /* 写不进只丢日志 */ } } };
+  const saveState = state => { try { writeJsonAtomic(stateFile, state); } catch { /* 状态落盘失败不阻断本轮 */ } };
 
   let cfg;
   try { cfg = deps.config || readGuardianConfig(home); }
-  catch (error) { emit([`配置无效，跳过巡检：${error.message}`]); return { action: 'blocked', reason: error.message, state: prev, messages: [`配置无效，跳过巡检：${error.message}`] }; }
+  catch (error) {
+    const message = `配置无效，跳过巡检：${error.message}`;
+    const next = { ...prev, phase: 'blocked', lastError: message };
+    if (prev.phase !== 'blocked' || prev.lastError !== message) emit([message]);
+    saveState(next);
+    return { action: 'blocked', reason: error.message, state: next, messages: prev.phase !== 'blocked' || prev.lastError !== message ? [message] : [] };
+  }
 
   const probe = await (deps.probeHub ? deps.probeHub(cfg) : probeHub(cfg.hubUrl, { fetchImpl: deps.fetchImpl }));
   const observation = {
     hub: probe.hub,
     reason: probe.reason,
     paused: existsSync(path.join(home, 'hub-guardian-paused')),
-    maintenance: existsSync(path.join(home, 'service-restart', 'active'))
-      || existsSync(path.join(home, '.session-wiring-maintenance'))
-      || existsSync(path.join(home, '.session-wiring-transaction.json')),
+    maintenance: maintenanceActive(home),
   };
   if (probe.hub !== 'healthy' && !observation.paused && !observation.maintenance) {
     const memory = await (deps.readMemoryPressure ? deps.readMemoryPressure() : readMemoryPressure({ exec }));
@@ -238,19 +252,25 @@ export async function runOnce({ home, now = Date.now, deps = {} } = {}) {
   const messages = actions.map(item => item.message);
   let result = null;
   if (action === 'restart') {
+    // 先落盘 attempts/nextAttemptAt：本轮验证最长 30s，若超过巡检间隔导致下一实例并发启动，它读到的是冷却状态而不会重复拉起。
+    saveState(state);
     const unit = await (deps.discoverHubUnit ? deps.discoverHubUnit() : discoverHubUnit({ home, exec, launchAgentsDir: deps.launchAgentsDir }));
     if (!unit.ok) result = { ok: false, reason: unit.reason };
     else {
       try {
         result = await (deps.restartHub
           ? deps.restartHub(unit)
-          : restartHub(unit, { uid: deps.uid, exec, sleep: deps.sleep, verifyTimeoutMs: LIMITS.verifyTimeoutMs, health: () => probeHub(cfg.hubUrl, { fetchImpl: deps.fetchImpl }) }));
+          : restartHub(unit, {
+            uid: deps.uid, exec, sleep: deps.sleep, verifyTimeoutMs: LIMITS.verifyTimeoutMs,
+            guard: () => !maintenanceActive(home),
+            health: () => probeHub(cfg.hubUrl, { fetchImpl: deps.fetchImpl }),
+          }));
       } catch (error) { result = { ok: false, reason: error.message }; }
     }
     Object.assign(state, settle(state, result, at));
     messages.push(result.ok ? `拉起成功：${unit.label}` : `拉起失败：${result.reason}`);
   }
-  if (JSON.stringify(state) !== JSON.stringify(prev)) writeJsonAtomic(stateFile, state);
+  if (JSON.stringify(state) !== JSON.stringify(prev)) saveState(state);
   if (messages.length) emit(messages);
   return { action, state, messages, result };
 }

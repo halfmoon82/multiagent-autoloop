@@ -44,9 +44,10 @@
 
 - 脚本：`scripts/hub-guardian.mjs`，`--once` 单次巡检，`--print-plist` 输出 LaunchAgent 配置。
 - 推荐 LaunchAgent：`ai.local.autoloop-hub-guardian`，`StartInterval` 60 秒、`RunAtLoad` true、`ProcessType` Background、`LowPriorityIO` true；launchd 自身 stdout/stderr 写 `/tmp/autoloop-hub-guardian.log`（外置卷路径会让 launchd spawn 失败）。
-- 安装示例：
+- 安装示例（请在稳定的主 checkout 执行，不要用会被回收的 `.worktrees/<任务>` 路径，否则 LaunchAgent 指向的脚本会失效）：
 
 ```bash
+cd /path/to/multiagent-autoloop   # 主 checkout
 node scripts/hub-guardian.mjs --print-plist --home "$AGENT_AUTOLOOP_HOME" \
   > ~/Library/LaunchAgents/ai.local.autoloop-hub-guardian.plist
 plutil -lint ~/Library/LaunchAgents/ai.local.autoloop-hub-guardian.plist
