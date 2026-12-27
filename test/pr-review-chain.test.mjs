@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  MAX_REVIEW_ROUNDS, buildReviewReport, buildReviewRequest, parsePrCreate, parseReviewVerdict, reviewRequestId,
+  MAX_REVIEW_ROUNDS, buildReviewReport, buildReviewRequest, parsePrCreate, parseReviewVerdict, prNumberFromEventId, reviewRequestId,
   reviewRoundsExhausted, splitStatements, summaryTail, generatedPrRules, prChainEventType, prNumberFromSubject, repoFromRemote, resolvePrRoute,
 } from '../src/pr-review-chain.mjs';
 import { SWEEP_STATE_FILE, createPrReviewSweeper, findCreatedPrs, readRecentAudit, registerPrForReview, reviewablePr } from '../src/pr-review-sweep.mjs';
@@ -42,16 +42,27 @@ test('只认普通会话放行的 execute 记录，且在回看窗口内；设�
   assert.deepEqual(findCreatedPrs(rows, { now: T0 }).map(item => item.head), ['fix/a', null]);
 });
 
-test('审阅请求：subject=pr-<号>、type=chain.pr.review，同一 PR 同一提交 ID 相同，换提交换 ID', () => {
+test('审阅请求：subject=pr-<号>、type=chain.pr.review，同一 PR 同一提交 ID 相同，换提交或升档轮次换 ID，detail 带 minTier 与 escalationRound', () => {
   const a = buildReviewRequest({ repo: 'o/r', pr: 7, branch: 'fix/x', headSha: 'abc', session: 's1', project: '/p' });
   assert.equal(a.type, 'chain.pr.review');
   assert.equal(a.subject, 'pr-7');
-  assert.deepEqual(JSON.parse(a.detail), { pr: 7, branch: 'fix/x', repo: 'o/r', headSha: 'abc', authorSession: 's1', project: '/p', round: 1 });
+  assert.deepEqual(JSON.parse(a.detail), { pr: 7, branch: 'fix/x', repo: 'o/r', headSha: 'abc', authorSession: 's1', project: '/p', round: 1, minTier: 'light', escalationRound: 0 });
   assert.equal(a.id, reviewRequestId({ repo: 'o/r', pr: 7, head: 'abc' }));
   assert.notEqual(a.id, reviewRequestId({ repo: 'o/r', pr: 7, head: 'def' }));
+  const esc1 = buildReviewRequest({ repo: 'o/r', pr: 7, branch: 'fix/x', headSha: 'abc', session: 's1', project: '/p', minTier: 'standard', escalationRound: 1 });
+  const esc2 = buildReviewRequest({ repo: 'o/r', pr: 7, branch: 'fix/x', headSha: 'abc', session: 's1', project: '/p', minTier: 'heavy', escalationRound: 2 });
+  assert.notEqual(esc1.id, a.id, '同提交升档轮次不同，幂等 ID 必须不同');
+  assert.notEqual(esc2.id, esc1.id, '不同升档轮次 ID 必须不同');
+  assert.equal(esc1.id, reviewRequestId({ repo: 'o/r', pr: 7, head: 'abc', escalationRound: 1 }));
+  assert.equal(prNumberFromEventId(esc1.id), 7, '升档事件 ID 仍可解析出 PR 号');
+  assert.equal(JSON.parse(esc1.detail).minTier, 'standard');
+  assert.equal(JSON.parse(esc1.detail).escalationRound, 1);
+  const capped = buildReviewRequest({ repo: 'o/r', pr: 7, branch: 'fix/x', headSha: 'abc', session: 's1', project: '/p', minTier: 'xhigh', escalationRound: 1 });
+  assert.equal(JSON.parse(capped.detail).minTier, 'heavy', 'minTier 最高封顶 heavy，绝不进入 xhigh');
   assert.throws(() => buildReviewRequest({ repo: 'o/r', pr: 0 }), /PR 号/);
   assert.throws(() => buildReviewRequest({ repo: 'bad repo', pr: 1 }), /仓库/);
   assert.ok(a.summary.length <= 80);
+  assert.ok(esc1.summary.length <= 80);
 });
 
 test('审阅结论解析：MERGED / CHANGES / CLEAN / 待主人确认 / 占位被占 / 返工完成与阻塞 / 无法识别', () => {
@@ -138,6 +149,23 @@ test('审阅结论解析：句末标点 + CHANGES 后破折号说明（run 21564
   assert.equal(parseReviewVerdict('核对完成。VERDICT: CHANGES 但我还想补充').kind, 'unknown', '无破折号不认');
   // 负例：破折号后没有说明文本（结尾只剩破折号）不认，避免把分隔符当结论尾巴
   assert.equal(parseReviewVerdict('核对完成。VERDICT: CHANGES —').kind, 'unknown', '破折号后无说明不认');
+});
+
+test('审阅结论解析：ESCALATE 升档结论识别与负例边界（不视为通过）', () => {
+  assert.deepEqual(parseReviewVerdict('VERDICT: ESCALATE'), { kind: 'escalate', targetTier: null, line: 'VERDICT: ESCALATE' });
+  assert.deepEqual(parseReviewVerdict('VERDICT: ESCALATE heavy — 涉及跨模块并发锁'), { kind: 'escalate', targetTier: 'heavy', line: 'VERDICT: ESCALATE heavy — 涉及跨模块并发锁' });
+  assert.deepEqual(parseReviewVerdict('VERDICT: ESCALATE standard'), { kind: 'escalate', targetTier: 'standard', line: 'VERDICT: ESCALATE standard' });
+  assert.equal(parseReviewVerdict('VERDICT: ESCALATE xhigh').targetTier, 'heavy', 'ESCALATE 目标档封顶 heavy');
+  assert.equal(parseReviewVerdict('ESCALATE: 无法可靠判断并发边界').kind, 'escalate');
+  assert.equal(parseReviewVerdict('先读 diff。\nVERDICT: ESCALATE — 需更高档复审').kind, 'escalate');
+  assert.equal(parseReviewVerdict('核对完成。VERDICT: ESCALATE — 需中档以上核查').kind, 'escalate');
+  assert.equal(parseReviewVerdict('[对齐门] …checking.VERDICT: ESCALATE').kind, 'escalate');
+  assert.deepEqual(parseReviewVerdict('[对齐门] …checking.VERDICT: ESCALATE heavy'), { kind: 'escalate', targetTier: 'heavy', line: 'VERDICT: ESCALATE heavy' });
+  assert.equal(parseReviewVerdict('如果判断不了就输出 VERDICT: ESCALATE — 原因').kind, 'unknown', '假设句不误认');
+  assert.equal(parseReviewVerdict('VERDICT: ESCALATED').kind, 'unknown', '词边界防止误认 ESCALATED');
+  assert.equal(parseReviewVerdict('VERDICT: CHANGES\n若仍不定再输出 VERDICT: ESCALATE').kind, 'changes', '首行结论优先于正文末尾');
+  assert.equal(buildReviewReport({ verdict: { kind: 'escalate', line: 'VERDICT: ESCALATE' }, pr: 5 }), null, '普通升档内部接力不打扰作者');
+  assert.match(buildReviewReport({ verdict: { kind: 'escalate-capped', line: 'VERDICT: ESCALATE' }, pr: 5 }), /heavy|最高档/);
 });
 
 test('未识别结论的回传文案：说明本轮没触发返工/合并/复审并附输出尾部', () => {
@@ -453,6 +481,7 @@ test('生成规则与路由契约：生成的事件类型 == 路由解析出的�
   assert.match(review.prompt, /--repo <detail\.repo>/, '合并命令按事件里的仓库，不写死');
   assert.doesNotMatch(review.prompt, /--head <审过的完整提交> --delete-branch/, '合并命令不删远端分支');
   assert.match(review.prompt, /禁止.*(?:timers|later)/i, '审阅提示词必须明令禁止自设定时复查');
+  assert.match(review.prompt, /VERDICT:\s*ESCALATE/, '审阅提示词包含升档复审结论与释放占位指引');
   assert.match(rework.prompt, /禁止.*(?:timers|later)/i, '返工提示词必须明令禁止自设定时复查');
   assert.match(rework.prompt, /不要写 \/tmp/, '返工提示词要求临时文件与重定向写在项目内：后台 worker 写 /tmp 会被权限门整轮拒掉');
   assert.match(rework.prompt, /git reset --hard 需主人确认/, '返工提示词说明 reset --hard 要主人确认、后台等于整轮作废');
