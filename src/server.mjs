@@ -96,6 +96,7 @@ import {
 import { MAX_ATTACHMENT_REQUEST_BYTES } from './session-attachments.mjs';
 import { createWhisperTranscriber, audioExtension, parseMultipartAudio, WhisperError, MAX_AUDIO_BYTES } from './whisper-transcribe.mjs';
 import { BUILTIN_PLUGIN_IDS, buildBuiltinPluginInput, createSessionPluginService, SessionPluginError } from './session-plugins.mjs';
+import { SessionContextError } from './session-context.mjs';
 import { createNotebooklmJobDelivery } from './notebooklm-job-delivery.mjs';
 import { loadDesignBaseline } from './design-baseline.mjs';
 import {
@@ -1982,6 +1983,11 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/session-plugins') {
     return jsonResponse(res, 200, { plugins: config.sessionPlugins ? config.sessionPlugins.list() : [], builtinAvailable: BUILTIN_PLUGIN_IDS });
   }
+  // 官方插件市场目录（Spec §2.2 / §3）：始终返回完整两项官方插件，单插件状态异常由服务端诚实标注。
+  if (req.method === 'GET' && url.pathname === '/api/session-plugins/marketplace') {
+    if (!config.sessionPlugins) throw new RequestError(503, '会话插件通道不可用');
+    return jsonResponse(res, 200, { plugins: config.sessionPlugins.listMarketplace() });
+  }
   if (req.method === 'GET' && url.pathname === '/api/session-plugins/scan-local') {
     if (!config.sessionPlugins) throw new RequestError(503, '会话插件通道不可用');
     return jsonResponse(res, 200, { candidates: config.sessionPlugins.scanLocal(), scannedAt: new Date().toISOString() });
@@ -2648,7 +2654,7 @@ async function handleApi(config, req, res, url) {
     }
     throw new RequestError(404, '没有这个控制台地址');
   }
-  if (!['POST', 'PUT', 'DELETE'].includes(req.method)) return false;
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return false;
   checkWrite(req, config.publicHost);
   // 网页会话消息可带 base64 附件（单个 5MB、合计 30MB，base64 膨胀约 4/3），与 App 端
   // session-message（mobile-write.mjs）共用 MAX_ATTACHMENT_REQUEST_BYTES；其余写路由仍为 64KB。
@@ -2672,6 +2678,20 @@ async function handleApi(config, req, res, url) {
         return jsonResponse(res, 201, { plugin: await config.sessionPlugins.addPlugin(input) });
       }
       return jsonResponse(res, 201, { plugin: await config.sessionPlugins.addPlugin(body) });
+    }
+    // 官方插件市场 billion-context 写边界（Spec §3）：install / settings / restart / uninstall。
+    // 卸载必须在通用 DELETE /api/session-plugins/:id 之前匹配，否则会落到 removePlugin。
+    if (req.method === 'POST' && url.pathname === '/api/session-plugins/billion-context/install') {
+      return jsonResponse(res, 200, await config.sessionPlugins.installMarketplacePlugin('billion-context', body));
+    }
+    if (req.method === 'PATCH' && url.pathname === '/api/session-plugins/billion-context/settings') {
+      return jsonResponse(res, 200, await config.sessionPlugins.updateMarketplacePluginSettings('billion-context', body));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/session-plugins/billion-context/restart') {
+      return jsonResponse(res, 200, await config.sessionPlugins.restartMarketplacePlugin('billion-context'));
+    }
+    if (req.method === 'DELETE' && url.pathname === '/api/session-plugins/billion-context') {
+      return jsonResponse(res, 200, await config.sessionPlugins.uninstallMarketplacePlugin('billion-context', body));
     }
     if (req.method === 'POST' && url.pathname === '/api/session-plugins/import-local') {
       return jsonResponse(res, 200, await config.sessionPlugins.importLocal({
@@ -2906,6 +2926,10 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, await config.schedulingSessions.switchPlatform(decodeURIComponent(match[1]), { platform: body.platform == null || body.platform === '' ? null : String(body.platform), ...(tier !== undefined ? { tier } : {}) }));
   }
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/close$/))) return jsonResponse(res, 200, await config.schedulingSessions.close(decodeURIComponent(match[1])));
+  // 手动上下文压缩（Spec §2.3 / §3）：按 contextUsage.compactMode 走原生 /compact 或 billion-context 插件折叠。
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/compact$/))) {
+    return jsonResponse(res, 200, await config.schedulingSessions.compactSession(decodeURIComponent(match[1]), body));
+  }
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/permissions\/([^/]+)$/))) return jsonResponse(res, 200, config.schedulingSessions.answerPermission(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.choice || '')));
   // design:confirm-by-click 网页点设计稿确认卡：确认 / 需要修改，来源记 web。
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-confirm$/))) return jsonResponse(res, 200, await designConfirmAction(config, decodeURIComponent(match[1]), body, { source: 'web' }));
@@ -3522,8 +3546,8 @@ export function createConsoleServer(config, schedulingSessions) {
     }
     try { if (url.pathname.startsWith('/api/') && await handleApi(config, req, res, url) !== false) return; }
     catch (error) {
-      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof DecisionCardError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError || error instanceof RestartError || error instanceof SessionPluginError || error instanceof ApprovedProjectsError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
-      return jsonResponse(res, status, { error: error.message, ...(error instanceof DagServiceError && error.code ? { code: error.code } : {}), ...(error instanceof DagServiceError && error.details?.designHandoff ? { designHandoff: error.details.designHandoff } : {}), ...(error instanceof SessionPluginError && error.code ? { code: error.code } : {}), ...(error instanceof ApprovedProjectsError && error.code ? { code: error.code } : {}), ...(error instanceof RestartError && error.operationId ? { operationId: error.operationId } : {}), ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}), ...(error.remote !== undefined ? { remote: error.remote } : {}) } : {}) });
+      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof DecisionCardError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError || error instanceof RestartError || error instanceof SessionPluginError || error instanceof SessionContextError || error instanceof ApprovedProjectsError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
+      return jsonResponse(res, status, { error: error.message, ...(error instanceof DagServiceError && error.code ? { code: error.code } : {}), ...(error instanceof DagServiceError && error.details?.designHandoff ? { designHandoff: error.details.designHandoff } : {}), ...(error instanceof SessionPluginError && error.code ? { code: error.code } : {}), ...(error instanceof SessionContextError && error.code ? { code: error.code } : {}), ...(error instanceof ApprovedProjectsError && error.code ? { code: error.code } : {}), ...(error instanceof RestartError && error.operationId ? { operationId: error.operationId } : {}), ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}), ...(error.remote !== undefined ? { remote: error.remote } : {}) } : {}) });
     } finally {
       if (isWrite) pollProjectionCache.invalidate();
     }
@@ -3611,7 +3635,11 @@ export function createConsoleServer(config, schedulingSessions) {
   const rawServerClose = server.close.bind(server);
   server.close = callback => {
     vpnController.dispose();
-    return rawServerClose(callback);
+    if (typeof callback !== 'function') return rawServerClose();
+    return rawServerClose((...args) => {
+      // 等 billion-context 代理子进程完成回收后再触发外部回调（如 scripts/start.mjs 的 process.exit(0)）
+      Promise.resolve(sessionPlugins?.close?.()).catch(() => {}).finally(() => callback(...args));
+    });
   };
   server.on('close', () => {
     notebooklmDelivery?.stop();

@@ -1774,3 +1774,16 @@ test('审阅 rework 模板带 failureCategory：三次能力不足 rework 使开
     assert.equal(sNonCap.ctl.snapshot().approachChanges[0].failureCategory, cat);
   }
 });
+
+// 回归：verificationTail 在回执/输出文本解析边界剥离 billion-context 压缩提示行，不破坏尾部摘要。
+test('verificationTail strips billion-context compressed hint lines without corrupting the tail', async () => {
+  const { verificationTail } = await import('../src/dag-controller.mjs');
+  const tail = [
+    '📦 [ACP] Compressed 4200->600 tokens',
+    'node-a 验证通过：测试 12/12 全绿。',
+    '📦 [ACP] Compressed 800->120 tokens',
+  ].join('\n');
+  const out = verificationTail(tail);
+  assert.ok(out.includes('node-a 验证通过：测试 12/12 全绿。'), '尾部摘要必须保留');
+  assert.ok(!out.includes('📦 [ACP] Compressed'), '压缩提示行必须被剥离');
+});

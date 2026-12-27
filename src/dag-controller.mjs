@@ -8,6 +8,7 @@ import { nodeTier, isIntegrationReview } from './dag-tier.mjs';
 import { FAILURE_CATEGORIES, classifyFailure, canBumpTierForFailure, strategyForFailureCategory } from './dag-approach.mjs';
 import { closeoutSupersededRuns } from './dag-stall.mjs';
 import { repoFromRemote } from './pr-review-chain.mjs';
+import { sanitizeCompressedOutput } from './plugins/billion-context/sanitize.mjs';
 import { mapKnownDeviations } from './dag-publish.mjs';
 import { buildLedgerInjection } from './scheduling-context.mjs';
 import { PONYTAIL_DEV_PROMPT, PONYTAIL_REVIEW_PROMPT, CONTEXT_ECONOMY_PROMPT } from './ponytail-guide.mjs';
@@ -69,7 +70,8 @@ export function verificationTail(tail) {
     // Bound pre-sanitization window at a clean newline far ahead of -2000 so boundary tokens stay whole and huge logs stay O(1).
     const cut = tail.length > 65536 ? tail.lastIndexOf('\n', tail.length - 32768) : -1;
     const window = tail.length > 65536 ? tail.slice(cut >= 0 ? cut + 1 : tail.length - 65536) : tail;
-    return window.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    // 先剥掉 billion-context 压缩状态提示行（窗口内、≤64KB，保持对超长日志 O(1)），再做脱敏。
+    return sanitizeCompressedOutput(window).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
       .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"']*/gi, '[URL redacted]')
       .replace(/\b(?:gh[pousr]_|github_pat_|glpat-|npm_|xox[baprs]-|sk-)[A-Za-z0-9_-]+|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{20,}|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+/g, '***')
       .replace(/\b(?:authorization|proxy-authorization)\s*[=:][^\r\n]*/gi, 'Authorization: ***')
