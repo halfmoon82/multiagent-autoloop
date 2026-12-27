@@ -219,7 +219,16 @@ async function checkSelectedPlatforms(home, options) {
     const basis = evidenceBasis(result);
     if (result.executable === false) { checks.push(fail(checkId, `${entry.name} 未安装或找不到命令${basis ? `（${basis}）` : ''}`, `安装 ${entry.name} 或修复包装脚本后重新运行本机检查`)); continue; }
     if (entry.adapter === 'acp' && result.adapter !== 'verified-acp') { checks.push(fail(checkId, `${entry.name} 的持续会话握手未验证${basis ? `（${basis}）` : ''}`, '完成 ACP 连接验证后再将其作为会话平台')); continue; }
-    if (result.authStatus === 'unauthenticated') { checks.push(fail(checkId, `${entry.name} 尚未登录${basis ? `（${basis}）` : ''}`, '在该 CLI 自带的登录流程中完成登录或配置 API key 后重试')); continue; }
+    if (result.authStatus === 'unauthenticated') {
+      checks.push(fail(
+        checkId,
+        `${entry.name} 尚未登录${basis ? `（${basis}）` : ''}`,
+        id === 'codebuddy'
+          ? '请在未进沙盒的系统原生终端运行 codebuddy 并执行 /login 扫码登录；若已登录仍失败，请检查控制台或探查是否运行在沙盒/受限权限环境导致无法读取凭据'
+          : '在该 CLI 自带的登录流程中完成登录或配置 API key 后重试',
+      ));
+      continue;
+    }
     if (!result.authStatus || result.authStatus === 'unknown') { checks.push(pending(checkId, `${entry.name} 证据不足，需本人在 CLI 中核实登录，暂不标为可用${basis ? `（${basis}）` : ''}`)); continue; }
     if (!Array.isArray(result.models) || !result.models.length) { checks.push(pending(checkId, `${entry.name} 的独立模型清单暂不可用，精确模型 ID 尚未核实`)); continue; }
     if (!model || (result.configuredModel && result.configuredModel !== model)) { checks.push(fail(checkId, `${entry.name} 的精确模型 ID 未配置或不匹配`, '保存与平台模型清单一致的精确模型 ID')); continue; }

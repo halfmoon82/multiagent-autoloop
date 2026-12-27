@@ -279,8 +279,11 @@ export async function probePlatform(agent, { env = process.env, acp = probeAcp, 
         evaluateLivenessOnly(await runCli(resolved.path, ['--version'], env, 1200), capability.evidence, resolved.path);
         // 与真实启动同一命令、同一 env：command 里带 --acp 等参数，探测不自行改写。
         const acpCommand = Array.isArray(agent.command) && agent.command.length ? agent.command : [resolved.path];
-        const antigravity = path.basename(resolved.path) === 'agy';
-        const metadata = antigravity ? await probeAcpMetadata(acpCommand, { env }) : null;
+        const basename = path.basename(resolved.path);
+        const antigravity = basename === 'agy' || basename === 'agy.exe';
+        const isCodeBuddy = /^codebuddy(?:\.exe)?$/i.test(basename);
+        // 仅对需要 session/new 判定的宿主（agy、codebuddy）在默认探测下读取会话元数据，避免通用假 ACP 在测试里等 session/new 超时。
+        const metadata = antigravity || (acp === probeAcp && isCodeBuddy) ? await probeAcpMetadata(acpCommand, { env, fresh: ttlMs === 0 }) : null;
         const adapter = metadata?.sessionAdapter || await acp(acpCommand, { env });
         if (adapter === 'verified-acp') {
           capability.sessionAdapter = 'verified-acp';
@@ -289,7 +292,11 @@ export async function probePlatform(agent, { env = process.env, acp = probeAcp, 
             .map(option => ({ configId: option.id, values: option.options.filter(item => typeof item.value === 'string').map(item => item.value) }));
           if (catalogModels?.length || metadata?.session?.models?.availableModels?.length) capability.evidence.push(evidence.positive('acp-models', `ACP 模型清单返回 ${catalogModels?.length || metadata.session.models.availableModels.length} 个模型`));
           capability.authStatus = metadata?.authStatus || (catalogModels?.length ? 'authenticated' : 'unknown');
-          if (capability.authStatus === 'unauthenticated') capability.evidence.push(evidence.negative('cli-status', 'ACP 明确要求先完成登录'));
+          if (capability.authStatus === 'unauthenticated') {
+            capability.evidence.push(evidence.negative('cli-status', isCodeBuddy
+              ? 'ACP 明确要求先完成登录（session/new 返回 Authentication required；若已扫码登录仍报错，请检查是否运行在沙盒或受限权限下）'
+              : 'ACP 明确要求先完成登录'));
+          }
         } else {
           capability.authStatus = metadata?.authStatus || 'unknown';
           if (capability.authStatus === 'unauthenticated') capability.evidence.push(evidence.negative('cli-status', 'ACP 明确要求先完成登录'));

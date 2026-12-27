@@ -40,7 +40,7 @@ description: Use when 用户要选择或安装宿主 CLI 平台（Codex、Claude
 | `@tencent-ai/codebuddy-code` | `codebuddy` | 编码 CLI | **是**：配置目录 id `codebuddy`（`selectedPlatforms`），rules 登记执行者稳定 id 常为 `workbuddy`；命令 `codebuddy --acp` |
 
 - 编码 CLI 安装：`npm install -g @tencent-ai/codebuddy-code`；官方文档入口：[产品主页与文档](https://cnb.cool/codebuddy/codebuddy-code)（随包 README 所列）与 [Playbook 1.1a](../../playbook.md) 的链接。
-- **`codebuddy` 的交互登录入口**（据已安装 2.188.1 的 `codebuddy --help` 与随包 CHANGELOG）：它没有 `auth`/`login` 子命令；不带 `-p` 直接运行 `codebuddy` 进入交互会话，在会话里用斜杠命令 `/login` 登录（CHANGELOG 记载 `/login` 在设置了 `CODEBUDDY_API_KEY` 或 `CODEBUDDY_AUTH_TOKEN` 时会提示冲突，须由本人按提示处理）。这一步必须由本人在自己的终端完成，Agent 不代登录、不读取或转写凭据。登录是否生效没有已核实的非交互核验命令，记「需本人核实登录」。桌面版 WorkBuddy 登录与 `workbuddy`（API/OAuth）登录都不能代替它。该入口来自已安装版本的帮助与随包文档，不是本技能的实机登录验收；版本变化后以当前 `--help` 与官方文档为准。
+- **`codebuddy` 的交互登录入口与沙盒边界**（据 2.188.1–2.192.0 的 `codebuddy --help`、随包源码与实测）：它没有 `auth`/`login` 子命令；不带 `-p` 直接运行 `codebuddy` 进入交互会话，在会话里用斜杠命令 `/login` 登录（CHANGELOG 记载 `/login` 在设置了 `CODEBUDDY_API_KEY` 或 `CODEBUDDY_AUTH_TOKEN` 时会提示冲突，须由本人按提示处理）。这一步必须由本人在**不受沙盒限制的系统原生终端**完成，Agent 不代登录、不读取或转写凭据。`codebuddy --acp` 在 `initialize` 中无论是否已登录都会返回 `authMethods`，客户端不得在 `session/new` 前自动调用 `authenticate`（会先登出已登录态）；登录完成后，可在原生终端经 `scripts/probe-acp.mjs` 发送无推理的 `initialize` + `session/new` 核实（返回 `authStatus: "authenticated"` 与模型清单即凭证可读；若在 WorkBuddy 沙盒内执行或启动控制台，`CodeBuddyExtension/Data/Public/auth/` 会触发 `Brokered file token policy decision: ask` 或 `EPERM` 导致 `unauthenticated`）。桌面版 WorkBuddy 登录与 `workbuddy`（API/OAuth）登录都不能代替它。版本变化后以当前 `--help` 与官方文档为准。
 - **一次安装或登录只对这一个 CLI 客户端生效**：桌面版、`workbuddy`、`codebuddy` 的登录态互相独立；一个过期不推断其他也过期，逐个用该 CLI 自己的方式核实。诊断登录问题时，过期 OAuth 状态的处理是走该 CLI 官方流程拿**新的登录入口**，不是让用户翻找旧凭据。
 - 不把 `workbuddy` 可执行文件登记为 `codebuddy`、不对它套用 `--acp`/`--permission-mode` 假设，除非当前官方文档加 ACP 握手实证支持。
 
@@ -66,7 +66,7 @@ description: Use when 用户要选择或安装宿主 CLI 平台（Codex、Claude
 | --- | --- | --- |
 | Codex | `codex login status` | 本机 `~/.codex/models.json` 清单（接口读取同源） |
 | Claude Code | `claude auth status`（默认 JSON） | `node docs/install/skills/configuring-runtime/probe-claude.mjs "$(command -v claude)"` 取 SDK `supportedModels()` 的 `resolvedModel`；它走 `probeClaudeModels`，超时后对进程组先 SIGTERM、再 SIGKILL，无需 `timeout`/`pgrep`；探不到时输出 `{"sdkModels":null}` 并退出 1（映射写「未知」）。不从 `sonnet`/`opus` 别名、标签或二进制字符串推映射 |
-| WorkBuddy/CodeBuddy（`codebuddy`） | 当前 `codebuddy --help` 没有 auth 子命令：无已核实的非交互核验，写「需本人核实登录」；ACP `initialize` 成功不证明已登录 | ACP `configOptions` / `session/new` 元数据，经 `scripts/probe-acp.mjs`（stdin 传 `{"command":["<codebuddy绝对路径>","--acp"],"metadata":true,"timeoutMs":5000}`，自带超时与进程组清理）或上面的接口 |
+| WorkBuddy/CodeBuddy（`codebuddy`） | `codebuddy --help` 无 auth 子命令；无消耗的 `scripts/probe-acp.mjs`（`initialize` + `session/new`）可显式区分 `unauthenticated`（`Authentication required`，含沙盒拦截）与 `authenticated`（返回模型清单）；无模型清单但未报认证错时仍记「需本人核实登录」 | ACP `configOptions` / `session/new` 元数据，经 `scripts/probe-acp.mjs`（stdin 传 `{"command":["<codebuddy绝对路径>","--acp"],"metadata":true,"timeoutMs":5000}`，自带超时与进程组清理）或上面的接口；注意 `codebuddy` 使用 `#!/usr/bin/env node`，自启环境需带 `node` 所在 `PATH` |
 | Gemini / OpenCode / Qwen | 本控制台尚无会话适配（目录 `adapter: none`）：只做第 1 层，认证与模型写「未知」，不编造命令 | 先读该 CLI 当前 `--help` 与官方文档 |
 
 - 每步检查点与重入断点：`node scripts/doctor.mjs --phase local --json`（只读，可反复跑）。
