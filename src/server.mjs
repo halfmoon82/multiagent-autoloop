@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HubError, hubRequest, readSchedulingEvent } from './hub.mjs';
 import { readRuleOptionsAsync, saveRule, RuleError, defaultCheck } from './rules.mjs';
-import { readPlatformModelsAsync, applyPlatformModels, discoverPlatforms, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE, refreshConsoleAcpPlugin } from './platform-models.mjs';
+import { readPlatformModelsAsync, applyPlatformModels, discoverPlatforms, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE, refreshConsoleAcpPlugin, normalizeExplicitTier } from './platform-models.mjs';
 import { ArchiveError, ARCHIVE_STAMP, ARCHIVE_SEARCH_SUMMARY, archiveSearchSummary, archiveTranscriptCount, isArchiveId, resumeArchivedSession, toArchiveSummary } from './session-archive.mjs';
 import { loadPolicy } from './detour-policy.mjs';
 import { modelLabels } from './models.mjs';
@@ -746,7 +746,7 @@ function parseMaxSessionsInput(value) {
 // 继续调度（网页与 App 共用）：存档必须存在、项目仍在已发现仓库列表中，再按平台决策新建会话。
 // design:resume-platform-dropdown / design:resume-no-fallback：选了平台以选的为准；没选用管理后台平台（设计/普通会话需已开启分档）；
 // 失败只报错，不换平台、不回退存档里的旧平台。
-async function continueArchivedSession(config, id, platform) {
+async function continueArchivedSession(config, id, platform, tier = undefined) {
   const sessions = config.schedulingSessions;
   const archived = typeof sessions.listArchivedSummaries === 'function' ? await sessions.listArchivedSummaries() : await sessions.listArchived();
   const record = (Array.isArray(archived) ? archived : archived?.sessions || []).find(item => item?.id === id);
@@ -754,10 +754,17 @@ async function continueArchivedSession(config, id, platform) {
   const known = findProject(await ensureKnownProjects(config, (await readRuleOptionsAsync(config)).rules || []), record.project);
   if (!known) throw new RequestError(400, '该项目已不在已发现的 Git 仓库列表中，无法继续');
   if (platform !== undefined && platform !== null && typeof platform !== 'string') throw new RequestError(400, '平台必须是字符串');
+  const explicitTier = normalizeExplicitTier(tier, record.kind || 'scheduling');
   let tieringEnabled = false;
   try { tieringEnabled = JSON.parse(readFileSync(path.join(config.root, SETTINGS_FILE), 'utf8'))?.enabled === true; } catch { /* 无设置 = 未开启 */ }
   // 管理器带存档时走平台决策；无存档的替身管理器（仅测试）保持原 continueSession。
-  return sessions.archive ? resumeArchivedSession(sessions, id, { platform, tieringEnabled }) : sessions.continueSession(id);
+  if (sessions.archive) {
+    const target = explicitTier
+      ? { archive: sessions.archive, start: opts => sessions.start({ ...opts, tier: explicitTier }) }
+      : sessions;
+    return resumeArchivedSession(target, id, { platform, tieringEnabled });
+  }
+  return explicitTier ? sessions.continueSession(id, { platform, tier: explicitTier }) : sessions.continueSession(id);
 }
 // App 继续调度：与 mobile-write 写路由同口径校验（同源/隧道例外、控制台请求标记、JSON），设备已在上游鉴权。
 // 在网关钩子之前接管，使 App 传入的平台与网页走同一 continueArchivedSession，不再经旧 continueSession 回退存档平台。
@@ -772,10 +779,10 @@ async function mobileContinue(config, req, res, url, device) {
   const body = await readJson(req);
   const id = decodeURIComponent(url.pathname.match(MOBILE_CONTINUE)[1]);
   let result;
-  try { result = await continueArchivedSession(config, id, body.platform); }
+  try { result = await continueArchivedSession(config, id, body.platform, body.tier); }
   catch (error) {
     // 与移动网关同口径：只透传给人看的会话/存档文案，Hub 等内部错误换成固定文案，不回显内部细节。
-    if (error instanceof RequestError || error instanceof ArchiveError || error instanceof SchedulingSessionError) throw error;
+    if (error instanceof RequestError || error instanceof ArchiveError || error instanceof SchedulingSessionError || error instanceof PlatformModelsError) throw error;
     throw new RequestError(502, '操作暂时不可用，请稍后重试');
   }
   return jsonResponse(res, 201, { ...result, sourceDeviceId: device?.id });
@@ -2667,7 +2674,7 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, sessionLimitPayload(config));
   }
   const continueMatch = req.method === 'POST' ? url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/continue$/) : null;
-  if (continueMatch) return jsonResponse(res, 201, await continueArchivedSession(config, decodeURIComponent(continueMatch[1]), body.platform));
+  if (continueMatch) return jsonResponse(res, 201, await continueArchivedSession(config, decodeURIComponent(continueMatch[1]), body.platform, body.tier));
   if (req.method === 'POST' && url.pathname === '/api/projects') {
     if (body?.retryWiring === true) {
       return jsonResponse(res, 200, await retryRegisteredProjectWiring(config, body));
@@ -2770,8 +2777,9 @@ async function handleApi(config, req, res, url) {
     if (explicit && !['normal', 'scheduling', 'design'].includes(explicit)) throw new RequestError(400, '会话类型必须是 normal、scheduling 或 design');
     const kind = explicit || 'normal';
     const platform = String(body.platform ?? '').trim() || null;
+    const tier = normalizeExplicitTier(body.tier, kind);
     const attachments = Array.isArray(body.attachments) && body.attachments.length ? body.attachments : undefined;
-    return jsonResponse(res, 201, await config.schedulingSessions.start({ kind, prompt, project: known.path, platform, ...(kind !== 'scheduling' ? { ownerMessage: true } : {}), ...(attachments ? { attachments } : {}) }));
+    return jsonResponse(res, 201, await config.schedulingSessions.start({ kind, prompt, project: known.path, platform, ...(tier ? { tier } : {}), ...(kind !== 'scheduling' ? { ownerMessage: true } : {}), ...(attachments ? { attachments } : {}) }));
   }
   if (req.method === 'POST' && url.pathname === '/api/dag-runs') {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
@@ -2853,7 +2861,10 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)\/move$/))) return jsonResponse(res, 200, await config.schedulingSessions.moveQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.direction || '')));
   if (req.method === 'DELETE' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.removeQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)\/steer$/))) return jsonResponse(res, 200, await config.schedulingSessions.steerQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2])));
-  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/switch-platform$/))) return jsonResponse(res, 200, await config.schedulingSessions.switchPlatform(decodeURIComponent(match[1]), { platform: body.platform == null || body.platform === '' ? null : String(body.platform) }));
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/switch-platform$/))) {
+    const tier = body.tier === undefined || body.tier === null || body.tier === '' ? undefined : body.tier;
+    return jsonResponse(res, 200, await config.schedulingSessions.switchPlatform(decodeURIComponent(match[1]), { platform: body.platform == null || body.platform === '' ? null : String(body.platform), ...(tier !== undefined ? { tier } : {}) }));
+  }
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/close$/))) return jsonResponse(res, 200, await config.schedulingSessions.close(decodeURIComponent(match[1])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/permissions\/([^/]+)$/))) return jsonResponse(res, 200, config.schedulingSessions.answerPermission(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.choice || '')));
   // design:confirm-by-click 网页点设计稿确认卡：确认 / 需要修改，来源记 web。
@@ -3377,7 +3388,7 @@ export function createConsoleServer(config, schedulingSessions) {
       try { mkdirSync(allowedDir, { recursive: true }); }
       catch (error) { console.error(`[console] 脚本目录 ${allowedDir} 创建失败，会话按只读处理：${error.message}`); allowedDir = null; }
     }
-    schedulingSessions = new SchedulingSessionManager({ maxSessions: config.maxSessions, workerCapacity: config.workerCapacity, writableDir: allowedDir, archiveRoot: config.root, hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: config }), sessionLaunch: (kind, platform) => sessionLaunch(config, kind, platform), sessionPlugins, reviewDispatch: config.reviewDispatch !== undefined ? config.reviewDispatch : (config.root && config.hubUrl ? createConsoleReviewDispatch(config) : false) });
+    schedulingSessions = new SchedulingSessionManager({ maxSessions: config.maxSessions, workerCapacity: config.workerCapacity, writableDir: allowedDir, archiveRoot: config.root, hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: config }), sessionLaunch: (kind, platform, options) => sessionLaunch(config, kind, platform, options), sessionPlugins, reviewDispatch: config.reviewDispatch !== undefined ? config.reviewDispatch : (config.root && config.hubUrl ? createConsoleReviewDispatch(config) : false) });
   }
   // 设计稿确认卡服务（设计稿 ⑥）：状态存在会话旁车；口头确认挂在会话 send 上，网页与 App 的会话消息同一入口。
   const designConfirm = config.designConfirm || createDesignConfirmService({ root: config.root || null });

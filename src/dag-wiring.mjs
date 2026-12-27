@@ -512,7 +512,8 @@ export function assertDagConsumers({ rulesFile, rules: injectedRules = null, sou
   if (verifyWorkspace) resolveProjectWorkspace(project);
 
   for (const role of ['dev', 'review']) {
-    const suffixes = ['', ...(tiers ? (role === 'review' ? ['.standard', '.heavy'] : ['.light', '.standard', '.heavy']) : [])];
+    // 2026-12-27 分档重定：开发/审阅都校验低/中/高三档（审阅含 light），每档接收者必须恰好 1 个。
+    const suffixes = ['', ...(tiers ? ['.light', '.standard', '.heavy'] : [])];
     for (const suffix of suffixes) {
       const type = dagEventType(project, role + suffix);
       const rules = (raw.rules || []).filter(rule => rule.when?.source === source && rule.when.types?.some(pattern => pattern === type || pattern === '*' || (pattern.endsWith('.*') && type.startsWith(pattern.slice(0, -1)))));
