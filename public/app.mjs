@@ -1770,6 +1770,52 @@ function paintClassification() {
     ? NEW_SESSION_MANUAL_HINT.replace('{kind}', meta.title)
     : dispatchPreselected && typeOverride === 'scheduling' ? DISPATCH_PRESELECT_HINT : NEW_SESSION_DEFAULT_HINT;
   $('classification-contract').textContent = meta.contract;
+  updateNewSessionTier();
+}
+// 单次「模型档位」选择器防呆（2026-12-27 分档重定）：
+// 调度会话置灰禁选；所选平台未配专家档（xhigh）时禁用 xhigh 项并提示原因；切换平台时同步回退。
+function updateNewSessionTier() {
+  const tierSelect = $('new-session-tier');
+  const tierHint = $('new-session-tier-hint');
+  if (!tierSelect || !tierHint) return;
+  const xhighOpt = tierSelect.querySelector('option[value="xhigh"]');
+  if (typeOverride === 'scheduling') {
+    tierSelect.value = '';
+    tierSelect.disabled = true;
+    if (xhighOpt) { xhighOpt.disabled = true; xhighOpt.textContent = '专家档（xhigh）'; }
+    tierHint.textContent = '调度会话由中台规则按策略自动定档，不支持单次指定档位。';
+    tierHint.classList.remove('is-info');
+    tierHint.hidden = false;
+    return;
+  }
+  tierSelect.disabled = false;
+  const platforms = Array.isArray(state.sessionPlatforms) ? state.sessionPlatforms : [];
+  const chosenId = $('new-session-platform')?.value || '';
+  const selected = chosenId
+    ? platforms.find(item => item.id === chosenId) || null
+    : platforms.find(item => item.isDefault) || null;
+  const hasXhigh = selected
+    ? Boolean(String(selected.tiers?.xhigh || '').trim())
+    : (!platforms.length || platforms.some(item => Boolean(String(item.tiers?.xhigh || '').trim())));
+  if (xhighOpt) {
+    xhighOpt.disabled = !hasXhigh;
+    xhighOpt.textContent = hasXhigh ? '专家档（xhigh）' : '专家档（xhigh · 未配置）';
+  }
+  if (!hasXhigh && tierSelect.value === 'xhigh') tierSelect.value = '';
+  if (!hasXhigh) {
+    const label = selected ? (selected.name || selected.id) : '当前默认平台';
+    tierHint.textContent = `${label} 未配置专家档（xhigh），已禁用专家档选项；可在「管理后台 → 平台与模型」中选填。`;
+    tierHint.classList.remove('is-info');
+    tierHint.hidden = false;
+  } else if (typeOverride === 'design') {
+    tierHint.textContent = '留空按管理后台默认（设计会话默认专家档，未配时回退高档）。';
+    tierHint.classList.add('is-info');
+    tierHint.hidden = false;
+  } else {
+    tierHint.textContent = '';
+    tierHint.classList.remove('is-info');
+    tierHint.hidden = true;
+  }
 }
 // 会话平台选择：来自 /api/session-platforms（可写的 Codex / Claude Code / WorkBuddy 等）；留空 = 管理后台设置的默认平台。
 async function loadSessionPlatforms() {
@@ -1781,8 +1827,9 @@ async function loadSessionPlatforms() {
     select.replaceChildren(new Option('默认（管理后台设置）', ''), ...platforms.map(item => new Option(platformOptionLabel(item), item.id)));
     if ([...select.options].some(option => option.value === previous)) select.value = previous;
   } catch { /* 平台清单暂不可用：保留「默认」，不阻断创建 */ }
+  updateNewSessionTier();
 }
-// prefill：{ project, kind, prompt }；用于「交给会话处理」等入口。只预填，不创建：必须由用户点「创建会话」。
+// prefill：{ project, kind, prompt, tier }；用于「交给会话处理」等入口。只预填，不创建：必须由用户点「创建会话」。
 function openNewSession(prefill = null) {
   if (prefill instanceof Event) prefill = null;
   loadSessionPlatforms();
@@ -1791,6 +1838,7 @@ function openNewSession(prefill = null) {
   selectType('normal', false);
   dispatchPreselected = false;
   $('new-session-request').value = '';
+  if ($('new-session-tier')) $('new-session-tier').value = prefill?.tier && ['light', 'standard', 'heavy', 'xhigh'].includes(prefill.tier) ? prefill.tier : '';
   if (prefill?.project) { const select = $('new-session-project'); if ([...select.options].some(option => option.value === prefill.project)) select.value = prefill.project; }
   if (prefill?.kind) selectType(prefill.kind, true);
   if (prefill?.prompt) $('new-session-request').value = prefill.prompt;
@@ -1832,8 +1880,9 @@ async function createFromDialog() {
   const prompt = $('new-session-request').value.trim();
   const kind = typeOverride;
   const platform = $('new-session-platform').value || undefined;
+  const tier = kind !== 'scheduling' && $('new-session-tier')?.value ? $('new-session-tier').value : undefined;
   const attachments = state.attachments[NEW_SESSION_KEY] || [];
-  const session = await api('/api/scheduling-sessions', { method: 'POST', body: JSON.stringify({ project, prompt, kind, platform, ...(attachments.length ? { attachments } : {}) }) });
+  const session = await api('/api/scheduling-sessions', { method: 'POST', body: JSON.stringify({ project, prompt, kind, platform, ...(tier ? { tier } : {}), ...(attachments.length ? { attachments } : {}) }) });
   state.attachments[NEW_SESSION_KEY] = [];
   showToast(`${KIND_NAMES[session.kind] || '会话'}已创建并进入${KIND_NAMES[session.kind] || '会话'}列表。`);
   state.projectFilter = session.project || '';
@@ -1845,6 +1894,7 @@ async function createFromDialog() {
 }
 $('overview-new-session').addEventListener('click', () => openNewSession());
 $('session-new').addEventListener('click', () => openNewSession());
+$('new-session-platform').addEventListener('change', updateNewSessionTier);
 newSessionDialog.querySelectorAll('.js-close-new-session').forEach(button => button.addEventListener('click', closeNewSession));
 overrideButtons.forEach(button => button.addEventListener('click', () => {
   selectType(button.dataset.typeOverride, true);

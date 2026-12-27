@@ -245,6 +245,80 @@ export async function requestProjectCreate(client, { name, remoteName, visibilit
   return { status: 'network-error', message };
 }
 
+// ---- 新建会话单次「模型档位」选择器（2026-12-27 分档重定，与网页 public/app.mjs 同口径） ----
+// 调度会话置灰禁选；所选平台未配专家档（xhigh）时禁用 xhigh 项并提示原因；切换平台时同步回退。
+export const NEW_SESSION_TIER_OPTIONS = Object.freeze([
+  { id: '', label: '默认（跟随管理后台）' },
+  { id: 'light', label: '便宜档（light）' },
+  { id: 'standard', label: '中档（standard）' },
+  { id: 'heavy', label: '高档（heavy）' },
+  { id: 'xhigh', label: '专家档（xhigh）' },
+]);
+
+export function resolveSessionTierControl({ kind = 'normal', platforms = [], selectedPlatform = '', selectedTier = '' } = {}) {
+  const validTier = ['light', 'standard', 'heavy', 'xhigh'].includes(selectedTier) ? selectedTier : '';
+  if (kind === 'scheduling') {
+    return {
+      disabled: true,
+      selectedTier: '',
+      xhighDisabled: true,
+      hint: '调度会话由中台规则按策略自动定档，不支持单次指定档位。',
+      options: NEW_SESSION_TIER_OPTIONS.map(item => ({ ...item, disabled: item.id === 'xhigh' })),
+    };
+  }
+  const list = Array.isArray(platforms) ? platforms : [];
+  const chosenId = String(selectedPlatform || '').trim();
+  const selected = chosenId
+    ? list.find(item => item && item.id === chosenId) || null
+    : list.find(item => item && item.isDefault) || null;
+  const hasXhigh = selected
+    ? Boolean(String(selected.tiers?.xhigh || '').trim())
+    : (!list.length || list.some(item => Boolean(String(item?.tiers?.xhigh || '').trim())));
+  const effectiveTier = !hasXhigh && validTier === 'xhigh' ? '' : validTier;
+  const options = NEW_SESSION_TIER_OPTIONS.map(item => {
+    if (item.id !== 'xhigh') return { ...item, disabled: false };
+    return { ...item, label: hasXhigh ? item.label : '专家档（xhigh · 未配置）', disabled: !hasXhigh };
+  });
+  let hint = '';
+  if (!hasXhigh) {
+    const label = selected ? (selected.name || selected.id) : '当前默认平台';
+    hint = `${label} 未配置专家档（xhigh），已禁用专家档选项；可在「管理后台 → 平台与模型」中选填。`;
+  } else if (kind === 'design') {
+    hint = '留空按管理后台默认（设计会话默认专家档，未配时回退高档）。';
+  }
+  return { disabled: false, selectedTier: effectiveTier, xhighDisabled: !hasXhigh, hint, options };
+}
+
+// 携带单次显式 tier 创建会话：直连设备鉴权写路由 POST /api/mobile/sessions（未选 tier 时继续走既有 write.createSession）。
+export async function requestCreateSessionWithTier(client, { project, prompt, kind, platform, tier, attachments } = {}, { fetchImpl } = {}) {
+  const value = String(project ?? '').trim();
+  const firstTurn = String(prompt ?? '').trim();
+  if (!value || !firstTurn) throw new Error('请选择项目并输入首轮提示词');
+  let token;
+  try { token = await client.tokenStore.get(); } catch { token = null; }
+  if (typeof token !== 'string' || !token) throw new Error('尚未绑定设备，请重新绑定后再操作');
+  const url = new URL('/api/mobile/sessions', client.origin);
+  if (url.origin !== new URL(client.origin).origin) throw new Error('写操作目标不是当前控制台');
+  const body = { project: value, prompt: firstTurn };
+  if (kind) body.kind = String(kind);
+  if (platform) body.platform = String(platform);
+  if (tier) body.tier = String(tier);
+  if (Array.isArray(attachments) && attachments.length) body.attachments = attachments;
+  const doFetch = fetchImpl || ((target, init) => globalThis.fetch(target, init));
+  let response;
+  try {
+    response = await doFetch(url.toString(), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token },
+      body: JSON.stringify(body),
+    });
+  } catch { throw new Error('无法连接控制台，操作未提交，请重试'); }
+  let payload = {};
+  try { payload = await response.json(); } catch { /* 非 JSON 响应用通用文案 */ }
+  if (!response.ok) throw new Error(String(payload?.error || `操作失败（${response.status}），请重试`));
+  return payload;
+}
+
 // ---- 继续调度的平台下拉（设计稿 ⑤，与网页 public/views.mjs 同一套） ----
 // design:resume-platform-dropdown：「继续调度」旁加平台下拉，留空 = 管理后台平台；选了以选的为准。
 // 平台分档只管设计/普通会话；调度会话由中台规则分派执行者，下拉置灰（服务端同样拒绝指定平台）。
@@ -626,7 +700,7 @@ export function mount(ctx) {
     view: 'list', session: null, group: null, messages: [],
     follow: true, listScroll: 0, promptExpanded: false,
     drafts: { composer: '', question: '' }, respondingSince: 0,
-    projects: [], cards: [], newPrompt: '', selectedKind: null, kindPicked: false, platforms: [], selectedPlatform: '', permissionKey: '',
+    projects: [], cards: [], newPrompt: '', selectedKind: null, kindPicked: false, platforms: [], selectedPlatform: '', selectedTier: '', permissionKey: '',
     list: null, rawArchives: [], menuText: '',
   };
 
@@ -878,6 +952,9 @@ export function mount(ctx) {
   const newPromptRow = node('div', { className: 'sessions-new-prompt-row' }, [newPrompt, newMic]);
   const newKinds = node('div', { className: 'sessions-new-kinds' });
   const newPlatform = node('select', { className: 'sessions-project-select sessions-platform-select', attrs: { 'aria-label': '会话平台' } });
+  const newTier = node('select', { className: 'sessions-project-select sessions-tier-select', attrs: { 'aria-label': '模型档位', 'data-new-session-tier': '' } });
+  const newTierHint = node('p', { className: 'hint sessions-tier-hint', attrs: { hidden: '', 'data-new-session-tier-hint': '' } });
+  const newTierBox = node('div', { className: 'sessions-tier-field' }, [newTier, newTierHint]);
   const newRecommend = node('p', { className: 'hint sessions-recommend' });
   // design:newsession-attach 新建会话附件：按钮 + 芯片列表，复用 composer 同款样式与多选口径。
   // 独立 class（sessions-new-*）：与详情 composer 的同名控件区分，浏览器测试与样式互不干扰。
@@ -895,7 +972,7 @@ export function mount(ctx) {
       node('h1', { className: 'page-title', text: '您想做什么？' }),
       node('p', { className: 'page-subtitle', text: '默认普通会话，您也可以手动选择类型。' }),
     ]),
-    newProjectsBox, newPlatform, newPromptRow, newAttachBtn, newAttachmentInput, newAttachmentList, newRecommend, newKinds, newSubmit,
+    newProjectsBox, newPlatform, newTierBox, newPromptRow, newAttachBtn, newAttachmentInput, newAttachmentList, newRecommend, newKinds, newSubmit,
   ]);
 
   // ---- 新建项目 bottom sheet（固定节点，仅更新内部文本，不整块重建） ----
@@ -2867,7 +2944,8 @@ export function mount(ctx) {
     if (problems.length) showBanner(problems.join('；'));
   });
   newProjects.addEventListener('change', () => { state.activeProject = newProjects.value; });
-  newPlatform.addEventListener('change', () => { state.selectedPlatform = newPlatform.value; });
+  newPlatform.addEventListener('change', () => { state.selectedPlatform = newPlatform.value; renderNewForm(); });
+  newTier.addEventListener('change', () => { state.selectedTier = newTier.value; renderNewForm(); });
   // design:newsession-default-normal 类型默认普通会话：输入不请求首句分类，类型不随输入变化。
   // design:newsession-dispatch-preselect 用户未手动选类型时，命中调度口令特征把类型预选成调度会话（不自动创建、不自动发送）。
   newPrompt.addEventListener('input', () => {
@@ -2889,6 +2967,22 @@ export function mount(ctx) {
     });
     newPlatform.replaceChildren(...form.platformOptions.map(item => node('option', { text: item.label, attrs: { value: item.id } })));
     newPlatform.value = form.selectedPlatform;
+    const tierUi = resolveSessionTierControl({
+      kind: form.selectedKind,
+      platforms: state.platforms,
+      selectedPlatform: form.selectedPlatform,
+      selectedTier: state.selectedTier,
+    });
+    state.selectedTier = tierUi.selectedTier;
+    newTier.replaceChildren(...tierUi.options.map(item => {
+      const opt = node('option', { text: item.label, attrs: { value: item.id } });
+      opt.disabled = item.disabled === true;
+      return opt;
+    }));
+    newTier.disabled = tierUi.disabled;
+    newTier.value = tierUi.selectedTier;
+    newTierHint.textContent = tierUi.hint;
+    newTierHint.hidden = !tierUi.hint;
     newProjects.replaceChildren(...(form.projectOptions.items.length
       ? form.projectOptions.items.map(item => {
         const option = node('option', { text: item.label, attrs: { value: item.id } });
@@ -2925,17 +3019,22 @@ export function mount(ctx) {
       if (!write) return;
       newSubmit.disabled = true;
       try {
-        await write.createSession({
+        const chosenKind = state.selectedKind || 'normal';
+        const chosenTier = chosenKind !== 'scheduling' && state.selectedTier ? state.selectedTier : undefined;
+        const payload = {
           project: newProjects.value || state.activeProject,
           prompt: state.newPrompt,
-          kind: state.selectedKind || 'normal',
+          kind: chosenKind,
           platform: state.selectedPlatform || undefined,
           attachments: pendingNewAttachments,
-        });
+        };
+        if (chosenTier) await requestCreateSessionWithTier(ctx.client, { ...payload, tier: chosenTier });
+        else await write.createSession(payload);
         ctx.hooks?.haptic?.success?.();
         state.newPrompt = '';
         state.selectedKind = null;
         state.kindPicked = false;
+        state.selectedTier = '';
         pendingNewAttachments = [];
         renderNewAttachments();
         showView('list');
