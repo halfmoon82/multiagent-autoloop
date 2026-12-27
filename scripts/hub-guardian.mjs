@@ -190,7 +190,7 @@ export async function discoverHubUnit({ home, launchAgentsDir = path.join(os.hom
 export async function restartHub(unit, { uid = process.getuid?.(), exec = defaultExec, health, guard = () => true, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), verifyTimeoutMs = LIMITS.verifyTimeoutMs } = {}) {
   const domain = `gui/${uid}`;
   const printed = await exec('/bin/launchctl', ['print', `${domain}/${unit.label}`]).catch(() => null);
-  if (!guard()) return { ok: false, reason: '维护锁生效，放弃本轮拉起' };
+  if (!guard()) return { ok: false, reason: '维护锁或暂停生效，放弃本轮拉起' };
   if (printed !== null) {
     const hasPid = /^\s*pid = (\d+)$/m.test(printed);
     await exec('/bin/launchctl', ['kickstart', ...(hasPid ? ['-k'] : []), `${domain}/${unit.label}`], { timeout: 30000 });
@@ -230,9 +230,9 @@ export async function runOnce({ home, now = Date.now, deps = {} } = {}) {
   catch (error) {
     const message = `配置无效，跳过巡检：${error.message}`;
     const next = { ...prev, phase: 'blocked', lastError: message };
-    if (prev.phase !== 'blocked' || prev.lastError !== message) emit([message]);
-    saveState(next);
-    return { action: 'blocked', reason: error.message, state: next, messages: prev.phase !== 'blocked' || prev.lastError !== message ? [message] : [] };
+    const changed = prev.phase !== 'blocked' || prev.lastError !== message;
+    if (changed) { emit([message]); saveState(next); }
+    return { action: 'blocked', reason: error.message, state: next, messages: changed ? [message] : [] };
   }
 
   const probe = await (deps.probeHub ? deps.probeHub(cfg) : probeHub(cfg.hubUrl, { fetchImpl: deps.fetchImpl }));
@@ -253,6 +253,7 @@ export async function runOnce({ home, now = Date.now, deps = {} } = {}) {
   let result = null;
   if (action === 'restart') {
     // 先落盘 attempts/nextAttemptAt：本轮验证最长 30s，若超过巡检间隔导致下一实例并发启动，它读到的是冷却状态而不会重复拉起。
+    state.lastError = null;
     saveState(state);
     const unit = await (deps.discoverHubUnit ? deps.discoverHubUnit() : discoverHubUnit({ home, exec, launchAgentsDir: deps.launchAgentsDir }));
     if (!unit.ok) result = { ok: false, reason: unit.reason };
@@ -262,7 +263,7 @@ export async function runOnce({ home, now = Date.now, deps = {} } = {}) {
           ? deps.restartHub(unit)
           : restartHub(unit, {
             uid: deps.uid, exec, sleep: deps.sleep, verifyTimeoutMs: LIMITS.verifyTimeoutMs,
-            guard: () => !maintenanceActive(home),
+            guard: () => !maintenanceActive(home) && !existsSync(path.join(home, 'hub-guardian-paused')),
             health: () => probeHub(cfg.hubUrl, { fetchImpl: deps.fetchImpl }),
           }));
       } catch (error) { result = { ok: false, reason: error.message }; }

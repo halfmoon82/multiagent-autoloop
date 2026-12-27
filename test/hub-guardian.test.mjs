@@ -363,6 +363,32 @@ test('runOnce: 扫描期间出现维护锁时放弃拉起且不执行 kickstart'
   }
 });
 
+test('runOnce: 扫描期间出现暂停文件时同样放弃拉起', async () => {
+  const home = tempHome();
+  try {
+    const calls = [];
+    const deps = {
+      probeHub: async () => ({ hub: 'down', reason: 'healthz 不可达' }),
+      readMemoryPressure: async () => ({ pressure: 'normal', reason: 'ok' }),
+      discoverHubUnit: async () => {
+        writeFileSync(path.join(home, 'hub-guardian-paused'), '');
+        return { ok: true, label: 'agent-autoloop-test', plist: '/tmp/hub.plist' };
+      },
+      exec: async (file, args) => { calls.push([path.basename(file), ...args]); return 'pid = 9\n'; },
+      uid: 501,
+      sleep: async () => {},
+    };
+    await runOnce({ home, now: () => T0, deps });
+    const attempt = await runOnce({ home, now: () => T0 + MIN, deps });
+    assert.equal(attempt.action, 'restart');
+    assert.equal(attempt.state.phase, 'cooldown');
+    assert.match(attempt.state.lastError, /暂停/);
+    assert.equal(calls.some(call => call[1] === 'kickstart'), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('buildLaunchdPlist: 定时单次运行、RunAtLoad、带 AGENT_AUTOLOOP_HOME 与 /tmp 日志', () => {
   const text = buildLaunchdPlist({ scriptPath: '/repo/scripts/hub-guardian.mjs', home: '/state/home' });
   assert.match(text, /<key>Label<\/key><string>ai\.local\.autoloop-hub-guardian<\/string>/);
