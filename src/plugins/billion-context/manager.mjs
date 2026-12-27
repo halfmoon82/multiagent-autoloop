@@ -43,8 +43,14 @@ export const DEFAULT_HEALTH_TIMEOUT_MS = 800;
 // Spec §4.2 硬上限：本机健康探测超时不得超过 800ms，超时即降级直连
 export const MAX_HEALTH_TIMEOUT_MS = 800;
 export const DEFAULT_SHUTDOWN_GRACE_MS = 3000;
-// P1-2：spawn 后等待异步 error 事件（如 ENOENT）落地的最短窗口
+// P1-1：spawn 后等待异步 error 事件（如 ENOENT）落地的最短窗口
 const SPAWN_SETTLE_MS = 15;
+// P1-1：延迟就绪窗口——真实 billion-context 冷启动可能延迟上百毫秒才监听端口，
+// 故启动后在期限内按间隔轮询探活，而非一次性探测即降级。
+export const DEFAULT_STARTUP_TIMEOUT_MS = 10_000;
+export const DEFAULT_STARTUP_POLL_INTERVAL_MS = 100;
+// P2-2：默认安装器（npm 子进程）总时限，超时即终止子进程，不留孤儿
+export const DEFAULT_INSTALL_TIMEOUT_MS = 120_000;
 
 // Spec §4.1 硬约束：禁止写入的全局/系统可执行目录（不得污染全局 PATH）
 export const FORBIDDEN_INSTALL_DIRS = Object.freeze([
@@ -230,6 +236,8 @@ export function isSessionWired(config, sessionKind) {
  * @param {number} [opts.healthTimeoutMs] - 健康检查超时
  * @param {number} [opts.shutdownGraceMs] - SIGTERM 后等待 SIGKILL 的宽限
  * @param {object} [opts.env] - 基础环境变量
+ * @param {number} [opts.startupTimeoutMs] - P1-1 延迟就绪启动窗口总时限
+ * @param {number} [opts.startupPollIntervalMs] - P1-1 启动窗口内探活轮询间隔
  */
 export function createProxyManager({
   pluginDir,
@@ -240,9 +248,20 @@ export function createProxyManager({
   env = process.env,
   processKillFn = null,
   port = null,
+  startupTimeoutMs = DEFAULT_STARTUP_TIMEOUT_MS,
+  startupPollIntervalMs = DEFAULT_STARTUP_POLL_INTERVAL_MS,
 } = {}) {
   let child = null;
   let shuttingDown = false;
+  // P1-1：单飞防重入——启动进行中复用同一个 promise，绝不 stop 重启或多 spawn 进程
+  let startPromise = null;
+  // P1-1：启动代数，stop() 递增以中止进行中的启动轮询并可靠回收子进程
+  let startEpoch = 0;
+  const resolvedStartupTimeoutMs = Math.max(Number(startupTimeoutMs) || 0, 0);
+  const resolvedPollIntervalMs = Math.min(
+    Math.max(Number(startupPollIntervalMs) || DEFAULT_STARTUP_POLL_INTERVAL_MS, 1),
+    MAX_HEALTH_TIMEOUT_MS,
+  );
   let lastHealth = { status: 'stopped', reason: null, checkedAt: null };
   let currentChildPid = null; // 用于 exit 回调身份校验
   // P1-2：spawn 失败（ENOENT 等）的权威原因，独立于 lastHealth 保存，
@@ -279,6 +298,63 @@ export function createProxyManager({
       spawnError: lastSpawnError?.code || null,
     };
     return lastHealth;
+  }
+
+  // P1-1：会话侧探活——单一总超时定时器覆盖「请求 + 响应体」整个阶段。
+  // 只在响应头到达时清定时器会让卡住的正文无限拖挂会话（黑洞端口），故超时即销毁 req/res。
+  function probeHealth(timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS) {
+    const limitMs = Math.min(Math.max(Number(timeoutMs) || DEFAULT_HEALTH_TIMEOUT_MS, 1), MAX_HEALTH_TIMEOUT_MS);
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+      const timer = setTimeout(() => {
+        // 超时即销毁连接：黑洞端口（接受连接但永不响应）不得拖挂会话
+        releaseSocket();
+        const err = new Error(`健康探测超时（${limitMs}ms）`);
+        err.code = 'ETIMEDOUT';
+        fail(err);
+      }, limitMs);
+
+      let req = null;
+      let res = null;
+      const releaseSocket = () => {
+        if (res) { try { res.destroy(); } catch { /* 已销毁 */ } }
+        if (req) { try { req.destroy(); } catch { /* 已销毁 */ } }
+      };
+
+      try {
+        req = http.get(`http://127.0.0.1:${resolvedPort}/__bili/health`, (response) => {
+          res = response;
+          let data = '';
+          response.on('data', (chunk) => { data += chunk; });
+          response.on('end', () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve({ statusCode: response.statusCode, body: data });
+          });
+          response.on('error', fail);
+          response.on('aborted', fail);
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        reject(err);
+        return;
+      }
+
+      req.on('error', (err) => { releaseSocket(); fail(err); });
+    });
+  }
+
+  // 尚未监听（拒连/不可达）属于「延迟就绪」，启动窗口内应继续轮询；
+  // 已监听但无响应/超时属于会话侧硬上限，必须立即降级，绝不拖满启动窗口。
+  const NOT_READY_CODES = new Set(['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH']);
+  function isNotReadyProbeError(err) {
+    return NOT_READY_CODES.has(err?.code);
   }
 
   async function checkHealth() {
@@ -322,6 +398,7 @@ export function createProxyManager({
           reason: e?.code === 'ETIMEDOUT' ? `健康探测超时，已降级直连（${reason}）` : reason,
           checkedAt: new Date().toISOString(),
           timedOut: e?.code === 'ETIMEDOUT',
+          notReady: isNotReadyProbeError(e),
         };
       } finally {
         if (timer) clearTimeout(timer);
@@ -333,28 +410,7 @@ export function createProxyManager({
         MAX_HEALTH_TIMEOUT_MS,
       );
       try {
-        const healthResult = await new Promise((resolve, reject) => {
-          const timer = setTimeout(() => {
-            reject(new Error(`健康探测超时（${timeoutMs}ms）`));
-          }, timeoutMs);
-
-          const req = http.get(`http://127.0.0.1:${resolvedPort}/__bili/health`, (res) => {
-            clearTimeout(timer);
-            let data = '';
-            res.on('data', chunk => { data += chunk; });
-            res.on('end', () => {
-              resolve({
-                statusCode: res.statusCode,
-                body: data,
-              });
-            });
-          });
-
-          req.on('error', (err) => {
-            clearTimeout(timer);
-            reject(err);
-          });
-        });
+        const healthResult = await probeHealth(timeoutMs);
 
         if (healthResult.statusCode === 200) {
           lastHealth = {
@@ -380,6 +436,7 @@ export function createProxyManager({
           reason: e?.code === 'ETIMEDOUT' ? `健康探测超时，已降级直连（${reason}）` : reason,
           checkedAt: new Date().toISOString(),
           timedOut: e?.code === 'ETIMEDOUT',
+          notReady: isNotReadyProbeError(e),
           port: resolvedPort,
           proxyUrl: `http://127.0.0.1:${resolvedPort}`,
         };
@@ -388,14 +445,20 @@ export function createProxyManager({
     return lastHealth;
   }
 
-  async function start() {
+  async function runStart() {
+    let epoch = startEpoch;
     if (shuttingDown) throw new BillionContextError('PROXY_SHUTTING_DOWN', '代理正在关闭中', { status: 503 });
     if (isChildAlive()) {
       const health = await checkHealth();
-      if (health.status === 'healthy') return { alreadyRunning: true, health };
-      // 不健康则先回收再重启
+      if (health.status === 'healthy') return { alreadyRunning: true, started: true, health };
+      // 不健康则先回收再重启（stop 自身会推进代数，此处重新对齐以免误判为外部中止）
       await stop();
+      epoch = startEpoch;
     }
+
+    // P2-1：每次发起新 spawn 前清空历史 spawn 失败（如 ENOENT），
+    // 否则修复启动条件后仍被粘性错误永久污染为重连 degraded。
+    lastSpawnError = null;
 
     // P1-1：使用真实 npm 布局路径 node_modules/.bin/bili（实证 billion-context@0.1.219）
     const binPath = path.join(pluginDir, 'node_modules', '.bin', 'bili');
@@ -443,25 +506,60 @@ export function createProxyManager({
     currentChildPid = child.pid;
 
     // 等待一小段时间看是否有异步 spawn 错误（ENOENT 等）。
-    // 无 pid 时异步 error 也可能在事件循环稍后才触发，故两种情况都要等一拍。
-    await new Promise(r => setTimeout(r, SPAWN_SETTLE_MS));
+    // 无 pid 时异步 error 也可能在事件循环稍后才触发，故两种情况都要等一拍；
+    // 但错误一旦落地立即 fail-fast，绝不等满启动窗口。
+    await new Promise((resolve) => {
+      const settleTimer = setTimeout(done, SPAWN_SETTLE_MS);
+      function done() {
+        clearTimeout(settleTimer);
+        resolve();
+      }
+      thisChild.once('error', () => { clearTimeout(settleTimer); resolve(); });
+      thisChild.once('exit', () => { clearTimeout(settleTimer); resolve(); });
+    });
 
     // 如果有 spawn 错误，返回降级状态（原始错误码/信息原样保留）
     if (spawnError) {
-      return { alreadyRunning: false, health: lastHealth };
+      return { alreadyRunning: false, started: false, health: lastHealth };
     }
 
     // 检查 child 是否成功创建
     if (!child || !child.pid) {
       recordSpawnFailure(new Error('spawn failed：子进程未启动（无 PID）'));
-      return { alreadyRunning: false, health: lastHealth };
+      return { alreadyRunning: false, started: false, health: lastHealth };
     }
+    if (startEpoch !== epoch) return { alreadyRunning: false, started: false, health: getHealth() };
 
-    const health = await checkHealth();
-    return { alreadyRunning: false, health };
+    // P1-1：延迟就绪——在启动窗口内按间隔轮询探活，一旦 healthy 立即返回；
+    // 「尚未监听」（拒连）才继续轮询，超时/非 200 则按会话侧硬上限立即降级。
+    const deadline = Date.now() + resolvedStartupTimeoutMs;
+    let lastProbe = await checkHealth();
+    while (lastProbe.status !== 'healthy') {
+      const notListeningYet = lastProbe.notReady === true;
+      const remaining = deadline - Date.now();
+      if (!notListeningYet || remaining <= 0 || startEpoch !== epoch) break;
+      await new Promise((r) => setTimeout(r, Math.min(resolvedPollIntervalMs, remaining)));
+      if (startEpoch !== epoch) break;
+      if (!child?.pid) break; // 子进程提前退出：不重启，直接呈现退出后的状态
+      lastProbe = await checkHealth();
+    }
+    return { alreadyRunning: false, started: lastProbe.status === 'healthy', health: lastProbe };
+  }
+
+  // P1-1：单飞防重入——启动进行中（含启动窗口内）的再次 start() 复用同一个 promise，
+  // 绝不 stop 重启、绝不多 spawn 进程。
+  async function start() {
+    if (startPromise) return startPromise;
+    const pending = runStart().finally(() => {
+      if (startPromise === pending) startPromise = null;
+    });
+    startPromise = pending;
+    return pending;
   }
 
   async function stop() {
+    // P1-1：代数递增，中止任何进行中的启动轮询（避免 stop 后轮询又拉活状态）
+    startEpoch += 1;
     if (!child?.pid) {
       child = null;
       currentChildPid = null;
@@ -648,6 +746,84 @@ async function cleanupFailedInstall({ pluginDir, binDir, nodeModules, existedNod
   } catch { /* 目录不可读则跳过 */ }
 }
 
+/**
+ * P2-2：异步执行安装子进程——绝不阻塞事件循环，并带总时限（超时即终止子进程，不留孤儿）。
+ *
+ * @param {string} file 可执行文件
+ * @param {string[]} args
+ * @param {object} options
+ * @param {number} options.timeoutMs 总时限
+ * @param {string} options.cwd
+ * @param {object} options.env
+ * @returns {Promise<{ stdout: string, stderr: string }>}
+ */
+function runInstallProcess(file, args, { timeoutMs, cwd, env }) {
+  return new Promise((resolve, reject) => {
+    let childProc;
+    try {
+      childProc = spawn(file, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], shell: false });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timedOut = false;
+    const collect = (chunk) => String(chunk);
+    childProc.stdout?.on('data', (chunk) => { stdout += collect(chunk); });
+    childProc.stderr?.on('data', (chunk) => { stderr += collect(chunk); });
+
+    let killer = null;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      // 超时终止：先 SIGTERM，宽限后 SIGKILL，绝不留下孤儿安装进程
+      try { childProc.kill('SIGTERM'); } catch { /* 已退出 */ }
+      killer = setTimeout(() => {
+        try { childProc.kill('SIGKILL'); } catch { /* 已退出 */ }
+      }, 2000);
+      if (typeof killer.unref === 'function') killer.unref();
+    }, timeoutMs);
+
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killer) clearTimeout(killer);
+      if (err) reject(err);
+      else resolve({ stdout, stderr });
+    };
+
+    childProc.once('error', (err) => {
+      clearTimeout(timer);
+      if (killer) clearTimeout(killer);
+      if (timedOut) { finish(new Error(`安装超时（${timeoutMs}ms）`)); return; }
+      finish(err);
+    });
+    childProc.once('exit', (code, signal) => {
+      clearTimeout(timer);
+      if (killer) clearTimeout(killer);
+      if (timedOut) {
+        const err = new Error(`安装超时（${timeoutMs}ms），已终止安装子进程`);
+        err.code = 'ETIMEDOUT';
+        err.timedOut = true;
+        err.stderr = stderr;
+        finish(err);
+        return;
+      }
+      if (code === 0) { finish(null); return; }
+      const err = new Error(
+        `安装失败：${file} 退出码 ${code ?? signal}${stderr.trim() ? `：${stderr.trim()}` : ''}`,
+      );
+      err.code = code ?? null;
+      err.stdout = stdout;
+      err.stderr = stderr;
+      finish(err);
+    });
+  });
+}
+
 export async function installBillionContext({
   pluginDir,
   consentAccepted,
@@ -655,6 +831,7 @@ export async function installBillionContext({
   installerFn = null,
   env = process.env,
   homeDir = null,
+  installTimeoutMs = DEFAULT_INSTALL_TIMEOUT_MS,
 } = {}) {
   if (consentAccepted !== true) {
     throw new BillionContextError('CONSENT_REQUIRED', '请先阅读并勾选隐私与风险知情同意，再安装 billion-context 插件。', { status: 400 });
@@ -696,13 +873,13 @@ export async function installBillionContext({
     if (installerFn) {
       await installerFn({ pluginDir, binDir, version, env: installerEnv });
     } else {
-      // 默认安装器：在隔离目录内 npm install，不触碰全局
-      const { execFileSync } = await import('node:child_process');
-      execFileSync('npm', ['install', '--prefix', pluginDir, `billion-context@${version}`, '--no-global', '--no-fund', '--no-audit', ...DISABLE_UPDATE_ARGS], {
+      // 默认安装器：在隔离目录内 npm install，不触碰全局。
+      // P2-2：走异步 runInstallProcess（spawn + 总时限 + 超时终止），绝不阻塞事件循环；
+      // 超时/非零退出保留错误码与 stderr，交由下方 catch 还原备份并清理半成品。
+      await runInstallProcess('npm', ['install', '--prefix', pluginDir, `billion-context@${version}`, '--no-global', '--no-fund', '--no-audit', ...DISABLE_UPDATE_ARGS], {
+        timeoutMs: Math.max(Number(installTimeoutMs) || DEFAULT_INSTALL_TIMEOUT_MS, 1),
         cwd: pluginDir,
         env: installerEnv,
-        stdio: 'pipe',
-        timeout: 120000,
       });
     }
     // 安装成功，清理备份

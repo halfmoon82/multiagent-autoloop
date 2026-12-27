@@ -7,8 +7,9 @@
 
 import { describe, it, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -1303,6 +1304,8 @@ describe('billion-context manager 返工（P1/P2 阻断项）', () => {
       `import { spawn } from 'node:child_process';`,
       `const manager = createProxyManager({`,
       `  pluginDir: ${JSON.stringify(tempDir)},`,
+      `  // 假子进程无 HTTP 服务；缩短启动窗口让 start() 快速就绪，避免耗满 10s 轮询`,
+      `  startupTimeoutMs: 100,`,
       `  spawnFn: () => spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' }),`,
       `});`,
       `await manager.start();`,
@@ -1588,6 +1591,362 @@ describe('billion-context manager 返工（P1/P2 阻断项）', () => {
       assert.equal(readFileSync(path.join(ctx.pluginDir, 'config.json'), 'utf8'), oldConfig, '旧配置不应被破坏');
     } finally {
       rmSync(ctx.home, { recursive: true, force: true });
+    }
+  });
+});
+
+// ─── 延迟就绪 / 粘性 spawn 错误 / 异步安装回归 ────────────────────────────────
+
+// 取一个空闲本地端口（仅供测试替身监听，绝不对外暴露）。
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+/**
+ * 生成「延迟就绪」真实子进程替身：启动后延迟 delayMs 才监听 --port 并响应
+ * /__bili/health，同时把每次启动的 PID 追加到状态文件（用于单飞防重入核验）。
+ */
+function writeDelayedReadyStandin(binPath, stateFile, delayMs) {
+  mkdirSync(path.dirname(binPath), { recursive: true });
+  writeFileSync(binPath, [
+    '#!/usr/bin/env node',
+    "const fs = require('node:fs');",
+    "const http = require('node:http');",
+    `const STATE = ${JSON.stringify(stateFile)};`,
+    `const DELAY = ${delayMs};`,
+    'const args = process.argv.slice(2);',
+    "const portIndex = args.indexOf('--port');",
+    "const port = portIndex >= 0 ? Number(args[portIndex + 1]) : 0;",
+    "fs.appendFileSync(STATE, JSON.stringify({ pid: process.pid, at: Date.now() }) + '\\n');",
+    'const timer = setTimeout(() => {',
+    "  const server = http.createServer((req, res) => {",
+    "    res.writeHead(200, { 'content-type': 'application/json' });",
+    "    res.end(JSON.stringify({ ok: true, pid: process.pid }));",
+    '  });',
+    "  server.on('error', () => process.exit(3));",
+    "  server.listen(port, '127.0.0.1');",
+    '}, DELAY);',
+    "process.on('SIGTERM', () => { clearTimeout(timer); process.exit(0); });",
+  ].join('\n'), { mode: 0o755 });
+  chmodSync(binPath, 0o755);
+}
+
+function readSpawnRecords(stateFile) {
+  if (!existsSync(stateFile)) return [];
+  return readFileSync(stateFile, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+function killSpawnRecords(stateFile) {
+  for (const rec of readSpawnRecords(stateFile)) {
+    try { process.kill(rec.pid, 'SIGKILL'); } catch { /* 已退出 */ }
+  }
+}
+
+describe('billion-context 延迟就绪与异步安装回归（P1-1/P2-1/P2-2）', () => {
+  let tempDir;
+
+  beforeEach(() => {
+    tempDir = makeTempDir();
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('P1-1a 延迟就绪子进程：单次 start 最终返回 healthy（不得过早探测降级）', async () => {
+    const binPath = path.join(tempDir, 'node_modules', '.bin', 'bili');
+    const stateFile = path.join(tempDir, 'spawn.jsonl');
+    const port = await getFreePort();
+    // 真实子进程：1000ms 后才监听，模拟 billion-context 冷启动加载延迟
+    writeDelayedReadyStandin(binPath, stateFile, 1000);
+
+    const manager = createProxyManager({
+      pluginDir: tempDir,
+      port,
+      shutdownGraceMs: 300,
+    });
+    try {
+      const result = await manager.start();
+      // 修复前：15ms 即探测 → ECONNREFUSED → degraded（RED）
+      assert.equal(
+        result.health.status,
+        'healthy',
+        `延迟就绪的子进程必须在启动窗口内重试至 healthy，实际：${JSON.stringify(result.health)}`,
+      );
+      const snapshot = readStatusSnapshot({ pluginDir: tempDir, proxyManager: manager });
+      assert.equal(snapshot.proxyHealth.status, 'healthy');
+      assert.equal(snapshot.pid, manager.getPid());
+    } finally {
+      await manager.stop().catch(() => {});
+      killSpawnRecords(stateFile);
+    }
+  });
+
+  it('P1-1b 启动窗口内并发/连续 start 必须单飞：仅 spawn 一次且全部 healthy', async () => {
+    const binPath = path.join(tempDir, 'node_modules', '.bin', 'bili');
+    const stateFile = path.join(tempDir, 'spawn.jsonl');
+    const port = await getFreePort();
+    writeDelayedReadyStandin(binPath, stateFile, 1000);
+
+    const manager = createProxyManager({
+      pluginDir: tempDir,
+      port,
+      shutdownGraceMs: 300,
+    });
+    try {
+      const concurrent = await Promise.all([manager.start(), manager.start(), manager.start()]);
+      const sequential = [];
+      for (let i = 0; i < 3; i += 1) sequential.push(await manager.start());
+
+      const all = [...concurrent, ...sequential];
+      const degraded = all.filter((r) => r.health.status !== 'healthy');
+      assert.equal(degraded.length, 0, `所有 start 均须 healthy，实际：${JSON.stringify(all.map((r) => r.health))}`);
+
+      // 单飞防重入：只允许 spawn 一次，PID 唯一，无多进程泄漏
+      const records = readSpawnRecords(stateFile);
+      const pids = [...new Set(records.map((r) => r.pid))];
+      assert.equal(records.length, 1, `start 只应 spawn 一次，实际 spawn ${records.length} 次：${JSON.stringify(records)}`);
+      assert.equal(pids.length, 1);
+      assert.equal(manager.getPid(), pids[0]);
+    } finally {
+      await manager.stop().catch(() => {});
+      killSpawnRecords(stateFile);
+    }
+  });
+
+  it('P1-1c 会话侧探活遇无响应端口仍受 <=800ms 硬上限约束', async () => {
+    // 接受连接但永不响应的替身：健康探测必须靠超时上限收口，而非等满 10s
+    const port = await getFreePort();
+    const openSockets = new Set();
+    const sink = net.createServer((socket) => {
+      // 吞掉请求、永不回应；记录 socket 以便 finally 强制回收
+      openSockets.add(socket);
+      socket.on('close', () => openSockets.delete(socket));
+      socket.on('error', () => openSockets.delete(socket));
+    });
+    await new Promise((resolve) => sink.listen(port, '127.0.0.1', resolve));
+
+    const manager = createProxyManager({
+      pluginDir: tempDir,
+      port,
+      // 跳过启动窗口的多轮轮询，让 start() 只做一次会话侧探活即降级，
+      // 从而验证的是会话侧 probeHealth() <= 800ms，而非在无响应端口上耗满 10s。
+      startupTimeoutMs: 0,
+      spawnFn: () => {
+        const c = new EventEmitter();
+        c.pid = 999999;
+        return c;
+      },
+      processKillFn: () => true,
+    });
+    const started = Date.now();
+    try {
+      // 会话侧走 manager 的默认 HTTP 探活路径（healthCheckFn 未注入）
+      const result = await manager.start();
+      const elapsed = Date.now() - started;
+      const health = await manager.checkHealth();
+      assert.equal(health.status, 'degraded');
+      assert.equal(result.health.status, 'degraded');
+      assert.ok(
+        elapsed <= 800 + 400,
+        `探活必须在 800ms 硬上限内返回，实际耗时 ${elapsed}ms`,
+      );
+    } finally {
+      // 强制断开黑洞端口上仍挂起的连接，避免 sink.close 等待未决 socket
+      for (const s of openSockets) { try { s.destroy(); } catch { /* 已销毁 */ } }
+      openSockets.clear();
+      sink.closeAllConnections?.();
+      await new Promise((resolve) => sink.close(resolve));
+    }
+  });
+
+  it('P2-1 spawn ENOENT 修复后重 start 应恢复 healthy 并清空错误', async () => {
+    const binPath = path.join(tempDir, 'node_modules', '.bin', 'bili');
+    const stateFile = path.join(tempDir, 'spawn.jsonl');
+    const port = await getFreePort();
+
+    const manager = createProxyManager({
+      pluginDir: tempDir,
+      port,
+      shutdownGraceMs: 300,
+    });
+    try {
+      // 首次启动：可执行文件缺失 → degraded + ENOENT
+      const first = await manager.start();
+      assert.equal(first.health.status, 'degraded');
+      assert.ok(/ENOENT/i.test(String(first.health.reason)), `须保留原始 ENOENT：${JSON.stringify(first.health)}`);
+
+      // 修复启动条件：落地合法可执行健康服务替身（立即就绪）
+      writeDelayedReadyStandin(binPath, stateFile, 0);
+
+      const second = await manager.start();
+      // 修复前：lastSpawnError 粘性未清空 → 仍 degraded（RED）
+      assert.equal(
+        second.health.status,
+        'healthy',
+        `修复启动条件后重 start 必须 healthy，实际：${JSON.stringify(second.health)}`,
+      );
+      const snapshot = readStatusSnapshot({ pluginDir: tempDir, proxyManager: manager });
+      assert.equal(snapshot.proxyHealth.status, 'healthy');
+      assert.equal(snapshot.proxyHealth.spawnError ?? null, null, '不得残留历史 spawnError');
+      assert.ok(!/ENOENT/i.test(String(snapshot.proxyHealth.reason ?? '')));
+    } finally {
+      await manager.stop().catch(() => {});
+      killSpawnRecords(stateFile);
+    }
+  });
+
+  it('P2-2a 默认安装器走异步安装，不得阻塞事件循环', async () => {
+    const ctx = makeIsolatedContext();
+    const fakeBin = path.join(tempDir, 'fakebin');
+    mkdirSync(fakeBin, { recursive: true });
+    const fakeNpm = path.join(fakeBin, 'npm');
+    writeFileSync(fakeNpm, [
+      '#!/usr/bin/env node',
+      "const fs = require('node:fs');",
+      "const path = require('node:path');",
+      'const args = process.argv.slice(2);',
+      "const idx = args.indexOf('--prefix');",
+      "const prefix = idx >= 0 ? args[idx + 1] : process.cwd();",
+      "const sleepMs = Number(process.env.FAKE_NPM_SLEEP_MS || 400);",
+      '// 慢速安装替身：耗时后写入隔离目录产物并退出 0',
+      'setTimeout(() => {',
+      "  fs.mkdirSync(path.join(prefix, 'node_modules', '.bin'), { recursive: true });",
+      "  fs.writeFileSync(path.join(prefix, 'node_modules', '.bin', 'bili'), '#!/bin/sh\\nexit 0\\n');",
+      "  fs.writeFileSync(path.join(prefix, 'installed-marker'), 'ok');",
+      '}, sleepMs);',
+    ].join('\n'), { mode: 0o755 });
+    chmodSync(fakeNpm, 0o755);
+
+    try {
+      let ticks = 0;
+      const heartbeat = setInterval(() => { ticks += 1; }, 20);
+      let config = null;
+      try {
+        config = await installBillionContext({
+          pluginDir: ctx.pluginDir,
+          env: { ...ctx.env, PATH: `${fakeBin}:${process.env.PATH}`, FAKE_NPM_SLEEP_MS: '400' },
+          consentAccepted: true,
+        });
+      } finally {
+        clearInterval(heartbeat);
+      }
+      assert.equal(config.installed, true);
+      // 修复前：默认安装器用 execFileSync 同步阻塞 → 心跳为 0（RED）
+      assert.ok(
+        ticks >= 5,
+        `安装期间事件循环须保持活跃（心跳 >= 5 次），实际 ${ticks} 次`,
+      );
+      assert.ok(existsSync(path.join(ctx.pluginDir, 'node_modules', '.bin', 'bili')), '安装产物应落地隔离目录');
+    } finally {
+      rmSync(ctx.home, { recursive: true, force: true });
+    }
+  });
+
+  it('P2-2b 默认安装器非 0 退出应报错且不写 config、清理半成品', async () => {
+    const ctx = makeIsolatedContext();
+    const fakeBin = path.join(tempDir, 'fakebin');
+    mkdirSync(fakeBin, { recursive: true });
+    const fakeNpm = path.join(fakeBin, 'npm');
+    writeFileSync(fakeNpm, [
+      '#!/usr/bin/env node',
+      "process.stderr.write('fake npm: install failed');",
+      'process.exit(1);',
+    ].join('\n'), { mode: 0o755 });
+    chmodSync(fakeNpm, 0o755);
+
+    try {
+      let ticks = 0;
+      const heartbeat = setInterval(() => { ticks += 1; }, 20);
+      try {
+        await assert.rejects(
+          () => installBillionContext({
+            pluginDir: ctx.pluginDir,
+            env: { ...ctx.env, PATH: `${fakeBin}:${process.env.PATH}`, FAKE_NPM_SLEEP_MS: '50' },
+            consentAccepted: true,
+          }),
+        );
+      } finally {
+        clearInterval(heartbeat);
+      }
+      assert.equal(existsSync(path.join(ctx.pluginDir, 'bin')), false, '失败安装必须清理半成品 bin 目录');
+      assert.equal(existsSync(path.join(ctx.pluginDir, 'node_modules')), false, '失败安装必须清理半成品 node_modules');
+      assert.equal(loadConfig(ctx.pluginDir).installed, false, '失败安装不得写入已安装状态');
+    } finally {
+      rmSync(ctx.home, { recursive: true, force: true });
+    }
+  });
+
+  it('P2-2c 默认安装器超时应终止子进程、不写 config、清理半成品且事件循环保持活跃', async () => {
+    const ctx = makeIsolatedContext();
+    const fakeBin = path.join(tempDir, 'fakebin');
+    const pidFile = path.join(tempDir, 'fake-npm.pid');
+    mkdirSync(fakeBin, { recursive: true });
+    const fakeNpm = path.join(fakeBin, 'npm');
+    writeFileSync(fakeNpm, [
+      '#!/usr/bin/env node',
+      '// 慢速假 npm：记录自身 PID 后睡 2s（远超 installTimeoutMs），供超时终止核验',
+      `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+      'setTimeout(() => {',
+      "  require('node:fs').writeFileSync(require('node:path').join(process.cwd(), 'installed-marker'), 'ok');",
+      '}, 2000);',
+    ].join('\n'), { mode: 0o755 });
+    chmodSync(fakeNpm, 0o755);
+
+    let fakePid = null;
+    try {
+      let ticks = 0;
+      const heartbeat = setInterval(() => { ticks += 1; }, 20);
+      let err = null;
+      try {
+        await installBillionContext({
+          pluginDir: ctx.pluginDir,
+          env: { ...ctx.env, PATH: `${fakeBin}:${process.env.PATH}` },
+          consentAccepted: true,
+          installTimeoutMs: 300,
+        });
+      } catch (e) {
+        err = e;
+      } finally {
+        clearInterval(heartbeat);
+      }
+
+      // 超时失败：错误码 ETIMEDOUT，标记 timedOut
+      assert.ok(err, '安装必须在超时后失败');
+      assert.equal(err.code, 'ETIMEDOUT', `须为超时错误码，实际 ${err.code}：${err.message}`);
+      assert.equal(err.timedOut, true);
+      // 安装期间事件循环须保持活跃（心跳 >= 3 次）
+      assert.ok(ticks >= 3, `超时安装期间事件循环须保持活跃（心跳 >= 3 次），实际 ${ticks} 次`);
+      // 不写 config
+      assert.equal(loadConfig(ctx.pluginDir).installed, false, '超时安装不得写入已安装状态');
+      // 无残留半成品
+      assert.equal(existsSync(path.join(ctx.pluginDir, 'bin')), false, '超时安装必须清理半成品 bin 目录');
+      assert.equal(existsSync(path.join(ctx.pluginDir, 'node_modules')), false, '超时安装必须清理半成品 node_modules');
+
+      // 无孤儿进程：假 npm 应已被终止
+      if (existsSync(pidFile)) {
+        fakePid = Number(readFileSync(pidFile, 'utf8'));
+        let alive = true;
+        for (let i = 0; i < 100 && alive; i += 1) {
+          try { process.kill(fakePid, 0); } catch (e) { if (e.code === 'ESRCH') { alive = false; break; } }
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        assert.equal(alive, false, `假 npm（PID ${fakePid}）须已被终止，不得残留孤儿进程`);
+      }
+    } finally {
+      if (fakePid) { try { process.kill(fakePid, 'SIGKILL'); } catch { /* 已退出 */ } }
+      rmSync(ctx.home, { recursive: true, force: true });
+      rmSync(fakeBin, { recursive: true, force: true });
     }
   });
 });
