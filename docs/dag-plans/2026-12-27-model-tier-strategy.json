@@ -1,0 +1,214 @@
+{
+  "plan_id": "2026-12-27-model-tier-strategy",
+  "title": "模型分档策略重定（含逐平台选填专家档）、四端 HTML 产物预览修复与鸿蒙版直接下载带进度",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-27",
+  "decisionRef": "console-session:bd9f6618-74dd-455b-8b12-56d4680fac1b 主人拍板全部 4 项产品决策并放行落盘",
+  "epic_issue": 1441,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1441",
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "nodes": [
+    {
+      "id": "tier-core-policy",
+      "title": "重定分档核心、敏感底线双修、整合审阅全链定档与新版计划校验",
+      "issue": 1442,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1442",
+      "depends_on": [],
+      "contract": {
+        "input": "PRD/Spec（docs/2026-12-27-model-tier-strategy-spec.md §2.1）与现有分档、计划、控制器及换打法模块。",
+        "output": "保持 TIERS=[light,standard,heavy]；精确豁免 docs/fix-ledger.jsonl 并补齐控制面安全文件敏感底线；移除按文件数推档（常规开发与普通首审默认 light）；新增合法高档理由枚举与新版计划强校验（存量历史计划只读兼容）；新增全链风险事实定档整合审阅；按角色隔离 tierBump；结构化失败分类（仅能力不足允许升档且封顶 heavy）；旧规则缺 light 审阅时确定性回落 standard。",
+        "error_behavior": "新版计划申报 heavy 缺合法理由或申报 xhigh 直接拒绝；旧计划继续只读兼容；任意失败永不自动进入 xhigh；缺低档规则时不静默落回平台默认模型。",
+        "acceptance_example": "7 个普通文件开发与首审均判 light；普通改动加台账不升高档；改安全边界文件审阅必为 heavy；开发升档不影响独立审阅；旧计划可加载、新计划缺理由被拒；npm test 全绿。",
+        "files": [
+          "src/dag-tier.mjs",
+          "src/dag-plan.mjs",
+          "src/dag-controller.mjs",
+          "src/dag-approach.mjs",
+          "src/dag-runtime.mjs",
+          "test/dag-tier.test.mjs",
+          "test/dag-plan.test.mjs",
+          "test/dag-approach.test.mjs",
+          "test/dag-controller.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "pr-review-escalation",
+      "title": "PR 默认低档首审与 ESCALATE 升档复审闭环",
+      "issue": 1446,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1446",
+      "depends_on": [
+        "tier-core-policy"
+      ],
+      "contract": {
+        "input": "tier-core-policy 产出的敏感底线与分档规则，以及现有 PR 审阅链、路由与巡检模块。",
+        "output": "普通 PR 首次独立审阅默认 light（敏感路径含安全文件走 heavy，豁免台账）；新增 ESCALATE 审阅结论解析与占位释放；detail 携带 minTier 与 escalationRound；事件幂等 ID 纳入轮次防去重；路由器取 max(fileRiskTier,minTier) 且封顶 heavy；巡检持久化 minTier 延续返工复审；旧规则缺 light 审阅规则时确定性回落 standard。",
+        "error_behavior": "ESCALATE 不视为审阅通过、不回落低档死循环、不因旧规则缺 light 抛错。",
+        "acceptance_example": "普通 PR 首审派 light；返回 ESCALATE 后同提交确实改派更高档且不循环；改安全文件直派 heavy；node --test test/pr-review-chain.test.mjs test/pr-config-dispatch.test.mjs test/pr-review-sweep.test.mjs 与 npm test 全绿。",
+        "files": [
+          "src/pr-review-chain.mjs",
+          "src/pr-dispatch-router.mjs",
+          "src/pr-review-sweep.mjs",
+          "test/pr-review-chain.test.mjs",
+          "test/pr-config-dispatch.test.mjs",
+          "test/pr-review-sweep.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "platform-models-and-session-tier",
+      "title": "补齐低档审阅规则生成、逐平台选填专家档隔离与四端单次选档 API",
+      "issue": 1444,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1444",
+      "depends_on": [
+        "tier-core-policy"
+      ],
+      "contract": {
+        "input": "tier-core-policy 产出的三档与隔离口径，以及管理后台模型配置、接线校验与四端会话启动接口。",
+        "output": "同时生成 DAG/PR/只读审阅者/跨平台换打法的 light 审阅执行者与规则并更新接线验证；逐平台在 TIERS 外独立存储选填 xhigh（留空可保存，绝不写入自动开发/审阅规则）；会话默认 design=xhigh(无则heavy)、normal=standard、coord=light；POST /api/scheduling-sessions、POST /api/mobile/sessions 与 sessionLaunch 支持并持久化单次显式 tier（贯穿新建/续接/切换平台），并同步更新 docs/scheduling-contract.md。",
+        "error_behavior": "scheduling 会话传 tier、未知档位或所选平台未配 xhigh 时明确返回 400 错误，严禁静默降档或落到平台默认模型。",
+        "acceptance_example": "保存后低/中/高三档审阅规则与接线检查全通过；未配 xhigh 平台可正常保存；单次选 xhigh 创建/续接/切平台行为准确；缺 xhigh 明确 400；npm test 全绿。",
+        "files": [
+          "src/platform-models.mjs",
+          "src/platform-recommend.mjs",
+          "src/dag-wiring.mjs",
+          "src/scheduling-session.mjs",
+          "src/server.mjs",
+          "src/mobile-write.mjs",
+          "docs/scheduling-contract.md",
+          "test/platform-models.test.mjs",
+          "test/mobile-write-api.test.mjs",
+          "test/scheduling-session.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "clients-tier-ui",
+      "title": "四端管理后台专家档与新建会话单次选档界面（Web/Mac/鸿蒙内外屏/安卓）",
+      "issue": 1445,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1445",
+      "depends_on": [
+        "platform-models-and-session-tier"
+      ],
+      "contract": {
+        "input": "platform-models-and-session-tier 提供的四端 API 与 7 组已批准设计对照表面。",
+        "output": "Web/Mac/鸿蒙(?shell=harmony 内屏 850x601 与外屏 416x608) 管理后台新增第 4 列选填「专家档（选填）」（min-width:601px 宽屏分栏+nowrap，外屏 data-label 堆叠）、更新工作分配/口径/预览，新建会话新增单次「模型档位」选择器与防呆；安卓 App 同步管理后台卡片与新建会话单次选档 UI。",
+        "error_behavior": "调度会话置灰档位选择器；所选平台未配专家档时禁用 xhigh 项并提示原因；不破坏既有管理后台配置项与移动端布局。",
+        "acceptance_example": "7 组对照表面静态与浏览器验证通过；npm test、npm run test:browser 及移动端管理后台测试全绿。",
+        "files": [
+          "public/admin-platform-models.mjs",
+          "public/index.html",
+          "public/app.mjs",
+          "public/styles.css",
+          "mobile/src/core/admin.mjs",
+          "mobile/app/www/pages/admin.mjs",
+          "mobile/app/www/pages/sessions.mjs",
+          "test/admin-platform-models.browser.test.mjs",
+          "test/mobile-admin.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "web-admin-platform-models",
+            "web-new-session-dialog",
+            "mobile-admin-platform-models",
+            "mobile-new-session-form",
+            "harmony-admin-inner",
+            "harmony-admin-outer",
+            "harmony-new-session-outer"
+          ]
+        }
+      }
+    },
+    {
+      "id": "html-preview-20mb-fix",
+      "title": "修复四端 HTML 产物 20MB 预览、内嵌图片与杜绝「美观输出」JSON",
+      "issue": 1443,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1443",
+      "depends_on": [
+        "platform-models-and-session-tier"
+      ],
+      "contract": {
+        "input": "Spec §2.5（MAX_HTML_PREVIEW_BYTES=20MB、sendPreviewHtml img-src data: 与四端预览错误隔离）。",
+        "output": "新增 MAX_HTML_PREVIEW_BYTES=20MB（保留纯文本 MAX_BYTES=500KB）；/preview、/api/archive/preview、/preview-ticket、/mobile/preview 统一采用 20MB 上限；sendPreviewHtml 补齐 img-src data:；public/artifact-preview.mjs 取消多余 /file 请求并在异常时展示可读错误卡+下载按钮；Mac device-view.mjs、鸿蒙 NomotoSchemeHandler.ets、安卓 artifacts.mjs 同步杜绝原始 JSON 进入 iframe。",
+        "error_behavior": "维持 sandbox=allow-scripts、禁止外网访问与 SVG 拦截；超 20MB 或失效路径展示友好提示与下载按钮，不向 iframe 输出触发「美观输出」的裸 JSON。",
+        "acceptance_example": "四端打开 2MB 含内嵌 base64 截图的 HTML 正常渲染；超 20MB 或失效路径无裸 JSON；npm test、npm run test:browser、npm --prefix desktop test 全绿。",
+        "files": [
+          "src/artifacts.mjs",
+          "src/server.mjs",
+          "src/mobile-write.mjs",
+          "public/artifact-preview.mjs",
+          "desktop/src/device-view.mjs",
+          "harmony/entry/src/main/ets/NomotoSchemeHandler.ets",
+          "mobile/app/www/pages/artifacts.mjs",
+          "test/artifact-download-api.test.mjs",
+          "test/mobile-artifacts.test.mjs",
+          "test/browser-artifact-preview.spec.mjs",
+          "desktop/test/device-view.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "artifact-html-preview"
+          ]
+        }
+      }
+    },
+    {
+      "id": "harmony-download-progress",
+      "title": "鸿蒙版产物免选目录直存系统「下载」与实时进度条（含 20MB HTML 预览通道）",
+      "issue": 1447,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1447",
+      "depends_on": [
+        "html-preview-20mb-fix"
+      ],
+      "contract": {
+        "input": "Spec §2.6 与已批准设计对照表面 harmony-download-progress。",
+        "output": "NativeCapabilities.ets 的 defaultSaveArtifact 改用 CoreFileKit 官方 DocumentSaveMode.DOWNLOAD 持久化复用下载目录 URI 并自动防同名覆盖；fetchArtifactBytesForConsole 分块拉取实时上报下载进度；onLoadIntercept/onDownloadStart 与顶部原生下载抽屉统一拉起底部下载进度浮层（含进度条、百分比、已下/总大小与完成分享）；readArtifactPreview 对 .html/.htm 改走 20MB 预览通道。",
+        "error_behavior": "保持 300MB 下载封顶、路径白名单与越界拒绝；下载失败或权限取消在进度条明确提示且支持重试，不卡死界面。",
+        "acceptance_example": "鸿蒙契约测试覆盖无目录选择器直存下载模式、进度事件连续上报与 20MB HTML 预览；node --test test/harmony-artifact-actions.test.mjs test/harmony-shell-contract.test.mjs 与 npm test 全绿。",
+        "files": [
+          "harmony/entry/src/main/ets/NativeCapabilities.ets",
+          "harmony/entry/src/main/ets/EntryAbility.ets",
+          "scripts/build-harmony.mjs",
+          "harmony/entry/src/main/resources/rawfile/shell.html",
+          "harmony/entry/src/main/resources/rawfile/shell.mjs",
+          "harmony/entry/src/main/resources/rawfile/shell.css",
+          "test/harmony-artifact-actions.test.mjs",
+          "test/harmony-shell-contract.test.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "harmony-download-progress"
+          ]
+        }
+      }
+    },
+    {
+      "id": "integration-review",
+      "title": "只读整合审阅与跨端交付证据汇总",
+      "issue": 1448,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1448",
+      "depends_on": [
+        "tier-core-policy",
+        "pr-review-escalation",
+        "platform-models-and-session-tier",
+        "clients-tier-ui",
+        "html-preview-20mb-fix",
+        "harmony-download-progress"
+      ],
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "全部 6 个业务节点的合并提交、独立审阅结论、测试证据、台账记录与批准设计基线。",
+        "output": "逐节点核对 PR、head、合并提交、回归测试结果、4 项产品决策与 10 项轨 A 修补落地状态，并如实列出真机未验证项。",
+        "error_behavior": "发现 P0–P2 退回对应节点返工；只读审阅不改代码、不改真实规则、不发版部署。",
+        "acceptance_example": "npm test、npm run test:browser、npm --prefix desktop test 与移动端/鸿蒙契约测试全绿，独立审阅 P0–P2 清零。",
+        "files": []
+      }
+    }
+  ],
+  "design": {
+    "manifestPath": "docs/design/2026-12-27-model-tier-strategy/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-27-model-tier-strategy/design-approval.json"
+  }
+}
