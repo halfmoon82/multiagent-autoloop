@@ -1507,3 +1507,189 @@ test('版本自检识别同级 releases 目录中的新版发行目录（独立�
   assert.equal(check.currentVersion, '2.4.3');
   assert.match(check.warning || '', /1\.9\.8.*2\.4\.3/);
 });
+
+test('ESCALATE 升档闭环：释放占位、同提交带 minTier/escalationRound 与新 ID 重派、封顶 heavy 防循环、持久延续返工复审', async () => {
+  const tierRules = [
+    ...RULES,
+    { name: 'PR独立审阅·pr-tier-light', cwd: '/p', when: { source: 'local', types: ['chain.pr.review.light'] } },
+    { name: 'PR独立审阅·pr-tier-standard', cwd: '/p', when: { source: 'local', types: ['chain.pr.review.standard'] } },
+    { name: 'PR独立审阅·pr-tier-heavy', cwd: '/p', when: { source: 'local', types: ['chain.pr.review.heavy'] } },
+    { name: 'PR返工·pr-tier-light', cwd: '/p', when: { source: 'local', types: ['chain.pr.rework.light'] } },
+  ];
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-escalate-'));
+  const clock = { t: T0 };
+  const claimRig = makePrClaimRig({ initialHolder: 'hub-pr-review-9100-1', clock });
+  const posted = [];
+  const woken = [];
+  const released = [];
+  const timeline = [];
+  const world = {
+    audit: [{
+      at: '2026-12-12T09:55:00Z', kind: 'normal', decision: 'allowed', toolKind: 'execute',
+      session: 'sess-author', project: '/p', command: 'gh pr create --head feat/esc --base main --title "esc"',
+    }],
+    prs: { 'feat/esc': { number: 42, title: 'esc', headSha: 'sha1', repo: 'o/r' } },
+    runs: [],
+  };
+  const makeSweeper = () => createPrReviewSweeper({
+    root, now: () => clock.t, log: () => {},
+    readAudit: async () => world.audit,
+    lookupPr: async ({ head }) => world.prs[head] ?? null,
+    readRules: async () => tierRules,
+    repoOf: async project => (project === '/p' ? 'o/r' : null),
+    postEvent: async event => { timeline.push(`post:${event.id}`); posted.push(event); return { event: 100 + posted.length }; },
+    readRuns: async () => world.runs,
+    wake: async (id, text) => { woken.push({ id, text }); },
+    inspectClaim: ({ repo, pr }) => claimRig.claims.inspect({ repo, pr }),
+    releaseClaim: async ({ repo, pr, holder }) => {
+      timeline.push(`release:${holder}`);
+      released.push({ repo, pr, holder });
+      return claimRig.claims.release({ repo, pr, holder });
+    },
+  });
+
+  const sweeper = makeSweeper();
+  await sweeper.sweep();
+  assert.equal(posted.length, 1);
+  assert.equal(JSON.parse(posted[0].detail).minTier, 'light');
+  assert.equal(JSON.parse(posted[0].detail).escalationRound, 0);
+
+  // 1. light 审阅返回 ESCALATE（仍持有占位）→ 先释放占位，再同提交重派 standard（escalationRound=1，新事件 ID），不视为通过也不打扰作者
+  world.runs = [{
+    id: 9100, rule: 'PR独立审阅·pr-tier-light', state: 'done', finishedAt: new Date(clock.t - 1000).toISOString(),
+    summary: 'VERDICT: ESCALATE — 跨模块状态同步需中档复审\n需要检查并发写入路径',
+    events: [{ type: 'chain.pr.review.light', subject: 'pr-42', detail: posted[0].detail }],
+  }];
+  const r1 = await sweeper.sweep();
+  assert.deepEqual(r1.escalated, [42]);
+  assert.equal(released.length, 1, 'ESCALATE 必须释放当前审阅占位');
+  assert.equal(released[0].holder, 'hub-pr-review-9100-1');
+  assert.equal(parseClaims(claimRig.comments, clock.t).active, null);
+  assert.equal(posted.length, 2);
+  assert.ok(timeline.indexOf('release:hub-pr-review-9100-1') < timeline.indexOf(`post:${posted[1].id}`), '必须先释放旧占位再派升档审阅，防止高档审阅撞他人占位');
+  assert.notEqual(posted[1].id, posted[0].id, '同提交升档事件 ID 必须区分以防 Hub 去重');
+  assert.match(posted[1].id, /:esc-1$/);
+  const d1 = JSON.parse(posted[1].detail);
+  assert.equal(d1.headSha, 'sha1');
+  assert.equal(d1.minTier, 'standard');
+  assert.equal(d1.escalationRound, 1);
+  assert.equal(d1.round, 1, '升档不消耗返工轮次');
+  assert.equal(d1.priorReview?.verdict, 'escalate');
+  assert.equal(woken.length, 0, '正常自动升档不打扰作者');
+
+  // 2. 晚到的重复 light ESCALATE 不会重复升档到 heavy
+  world.runs.push({
+    id: 9101, rule: 'PR独立审阅·pr-tier-light', state: 'done', finishedAt: new Date(clock.t - 500).toISOString(),
+    summary: 'VERDICT: ESCALATE — 重复低档轮次',
+    events: [{ type: 'chain.pr.review.light', subject: 'pr-42', detail: posted[0].detail }],
+  });
+  await sweeper.sweep();
+  assert.equal(posted.length, 2, '已升档后晚到的低档 ESCALATE 不再重复升档');
+
+  // 3. standard 审阅返回 CHANGES → 返工完成推新提交 sha2 → 重启巡检后复审仍持久化延续 minTier=standard
+  world.runs.push({
+    id: 9102, rule: 'PR独立审阅·pr-tier-standard', state: 'done', finishedAt: new Date(clock.t + 1000).toISOString(),
+    summary: 'VERDICT: CHANGES\n1. P1 补状态校验',
+    events: [{ type: 'chain.pr.review.standard', subject: 'pr-42', detail: posted[1].detail }],
+  });
+  await sweeper.sweep();
+  assert.equal(posted.at(-1).type, 'chain.pr.rework');
+  world.prs['feat/esc'].headSha = 'sha2';
+  world.runs.push({
+    id: 9103, rule: 'PR返工·pr-tier-light', state: 'done', finishedAt: new Date(clock.t + 2000).toISOString(),
+    summary: 'REWORK-DONE: 1',
+    events: [{ type: 'chain.pr.rework.light', subject: 'pr-42' }],
+  });
+  const restartedSweeper = makeSweeper(); // 模拟进程重启从磁盘恢复 minTier
+  await restartedSweeper.sweep();
+  const reReview = posted.at(-1);
+  assert.equal(reReview.type, 'chain.pr.review');
+  const dReReview = JSON.parse(reReview.detail);
+  assert.equal(dReReview.headSha, 'sha2');
+  assert.equal(dReReview.round, 2);
+  assert.equal(dReReview.minTier, 'standard', '巡检持久化 minTier 必须延续到返工复审');
+
+  // 4. standard 复审再返回 ESCALATE → 升至 heavy（escalationRound=2）
+  claimRig.comments.push({ id: 99, body: claimMarker({ action: 'claim', pr: 42, holder: 'hub-pr-review-9104-1', at: new Date(clock.t + 3000).toISOString() }), created_at: new Date(clock.t + 3000).toISOString() });
+  world.runs.push({
+    id: 9104, rule: 'PR独立审阅·pr-tier-standard', state: 'done', finishedAt: new Date(clock.t + 4000).toISOString(),
+    summary: 'VERDICT: ESCALATE — 需高档核查边界',
+    events: [{ type: 'chain.pr.review.standard', subject: 'pr-42', detail: reReview.detail }],
+  });
+  await restartedSweeper.sweep();
+  const heavyReq = posted.at(-1);
+  assert.equal(JSON.parse(heavyReq.detail).minTier, 'heavy');
+  assert.equal(JSON.parse(heavyReq.detail).escalationRound, 2);
+  assert.match(heavyReq.id, /:esc-2$/);
+  assert.equal(parseClaims(claimRig.comments, clock.t + 4000).active, null, '二次升档也释放占位');
+
+  // 5. heavy 审阅再返回 ESCALATE → 封顶不再循环重派，释放占位并唤醒作者
+  const countBeforeCap = posted.length;
+  claimRig.comments.push({ id: 100, body: claimMarker({ action: 'claim', pr: 42, holder: 'hub-pr-review-9105-1', at: new Date(clock.t + 5000).toISOString() }), created_at: new Date(clock.t + 5000).toISOString() });
+  world.runs.push({
+    id: 9105, rule: 'PR独立审阅·pr-tier-heavy', state: 'done', finishedAt: new Date(clock.t + 6000).toISOString(),
+    summary: 'VERDICT: ESCALATE — 仍无法裁定',
+    events: [{ type: 'chain.pr.review.heavy', subject: 'pr-42', detail: heavyReq.detail }],
+  });
+  await restartedSweeper.sweep();
+  assert.equal(posted.length, countBeforeCap, '已在 heavy 封顶时绝不再派发循环');
+  assert.equal(parseClaims(claimRig.comments, clock.t + 6000).active, null, '封顶停止前也释放占位');
+  assert.ok(woken.some(w => /heavy|最高档/.test(w.text)), '封顶停止后唤醒作者接手');
+  // 过宽限期再巡检也不会误当成 clean 触发合并重试或重复循环
+  clock.t += 30 * 60 * 1000;
+  await restartedSweeper.sweep();
+  assert.equal(posted.length, countBeforeCap);
+});
+
+test('旧规则回落 standard 后返回 ESCALATE 直接跳到 heavy（不原地重跑 standard），且投递失败不误增轮次', async () => {
+  const legacyRules = [
+    ...RULES,
+    { name: 'PR独立审阅·pr-tier-standard', cwd: '/p', when: { source: 'local', types: ['chain.pr.review.standard'] } },
+    { name: 'PR独立审阅·pr-tier-heavy', cwd: '/p', when: { source: 'local', types: ['chain.pr.review.heavy'] } },
+  ];
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-escalate-legacy-'));
+  const posted = [];
+  let failEscalate = true;
+  const world = {
+    audit: [{
+      at: '2026-12-12T09:55:00Z', kind: 'normal', decision: 'allowed', toolKind: 'execute',
+      session: 'sess-author', project: '/p', command: 'gh pr create --head feat/leg --base main --title "leg"',
+    }],
+    prs: { 'feat/leg': { number: 55, title: 'leg', headSha: 'sha1', repo: 'o/r' } },
+    runs: [],
+  };
+  const sweeper = createPrReviewSweeper({
+    root, now: () => T0, log: () => {},
+    readAudit: async () => world.audit,
+    lookupPr: async ({ head }) => world.prs[head] ?? null,
+    readRules: async () => legacyRules,
+    repoOf: async project => (project === '/p' ? 'o/r' : null),
+    postEvent: async event => {
+      if (failEscalate && event.id.includes(':esc-')) throw new Error('Hub 临时不可达');
+      posted.push(event);
+      return { event: 200 + posted.length };
+    },
+    readRuns: async () => world.runs,
+    wake: async () => {},
+  });
+  await sweeper.sweep();
+  assert.equal(posted.length, 1);
+  // 首审因旧规则缺 light 回落到 standard，返回 ESCALATE
+  world.runs = [{
+    id: 9200, rule: 'PR独立审阅·pr-tier-standard', state: 'done', finishedAt: new Date(T0 - 1000).toISOString(),
+    summary: 'VERDICT: ESCALATE — 需高档复审',
+    events: [{ type: 'chain.pr.review.standard', subject: 'pr-55', detail: posted[0].detail }],
+  }];
+  const rFail = await sweeper.sweep();
+  assert.ok(rFail.errors.length > 0, '投递失败记错但不推进状态');
+  assert.equal(posted.length, 1);
+
+  failEscalate = false;
+  const rOk = await sweeper.sweep();
+  assert.deepEqual(rOk.escalated, [55]);
+  assert.equal(posted.length, 2);
+  const d = JSON.parse(posted[1].detail);
+  assert.equal(d.minTier, 'heavy', '实际跑的是 standard，升档必须跳到 heavy 而非重跑 standard');
+  assert.equal(d.escalationRound, 1, '失败重试后轮次不重复累加');
+  assert.match(posted[1].id, /:esc-1$/);
+});
