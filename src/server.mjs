@@ -3635,7 +3635,11 @@ export function createConsoleServer(config, schedulingSessions) {
   const rawServerClose = server.close.bind(server);
   server.close = callback => {
     vpnController.dispose();
-    return rawServerClose(callback);
+    if (typeof callback !== 'function') return rawServerClose();
+    return rawServerClose((...args) => {
+      // 等 billion-context 代理子进程完成回收后再触发外部回调（如 scripts/start.mjs 的 process.exit(0)）
+      Promise.resolve(sessionPlugins?.close?.()).catch(() => {}).finally(() => callback(...args));
+    });
   };
   server.on('close', () => {
     notebooklmDelivery?.stop();

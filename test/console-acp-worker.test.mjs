@@ -1470,3 +1470,115 @@ test('P1-2 回归：代理不健康（503）或 applyToBackgroundTasks 关闭时
     for (const pid of pids) await waitBcPidGone(pid);
   }
 });
+
+test('P2-1 回归：真实后台 worker 启用 billion-context 时收到 SIGTERM 不抢杀，ACP 收到 cancel/close 且进程组与代理子进程全回收', { skip: process.platform === 'win32' }, async t => {
+  mkdirSync(path.resolve('test-results'), { recursive: true });
+  const root = mkdtempSync(path.resolve('test-results/hub-worker-bc-sigterm-'));
+  const project = path.join(root, 'project');
+  mkdirSync(project, { recursive: true });
+  execFileSync('git', ['init', project], { cwd: root, stdio: 'ignore' });
+  const pluginDir = path.join(root, 'plugins', 'billion-context');
+  writeBillionContextConfig(pluginDir);
+  writeFakeBiliProxy(pluginDir);
+
+  const journalFile = path.join(root, 'acp-journal.jsonl');
+  const markerFile = path.join(root, 'cmd-marker.log');
+  const fakeAcpScript = path.join(root, 'fake-acp-sigterm.mjs');
+  writeFileSync(fakeAcpScript, `import { spawn } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const [journal, marker] = process.argv.slice(2);
+const log = value => appendFileSync(journal, JSON.stringify(value) + '\\n');
+const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\\n');
+const respond = (req, result) => send({ id: req.id, result });
+let cmd = null;
+log({ event: 'started', acpPid: process.pid, openaiBaseUrl: process.env.OPENAI_BASE_URL || null });
+createInterface({ input: process.stdin }).on('line', line => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  log({ method: req.method, id: req.id ?? null });
+  switch (req.method) {
+    case 'initialize': respond(req, { protocolVersion: 1, agentCapabilities: {} }); break;
+    case 'session/new': respond(req, { sessionId: 'bc-sigterm-session' }); break;
+    case 'session/set_mode': respond(req, {}); break;
+    case 'session/set_config_option': respond(req, { configOptions: [{ id: req.params.configId, currentValue: req.params.value }] }); break;
+    case 'session/prompt':
+      cmd = spawn(process.execPath, ['-e', \`const fs = require('node:fs'); setInterval(() => fs.appendFileSync(\${JSON.stringify(marker)}, 'tick\\\\n'), 40);\`], { stdio: 'ignore' });
+      log({ event: 'prompt-active', cmdPid: cmd.pid });
+      break;
+    case 'session/cancel':
+      respond(req, {});
+      break;
+    case 'session/close':
+      try { cmd?.kill('SIGTERM'); } catch {}
+      respond(req, {});
+      break;
+  }
+});
+setInterval(() => {}, 1000);
+`);
+
+  const command = ['hub-session', 'codex'];
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ url: 'http://127.0.0.1:1', owner: 'fixture', projectRoots: [project], maxSessions: 6 }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({
+    agents: {
+      codex: { use: 'acp', access: 'edit', worker: 'w', model: 'gpt-5', command: [process.execPath, fakeAcpScript, journalFile, markerFile] },
+      controlled: { use: 'hub-acp', access: 'edit', worker: 'w', model: 'gpt-5', command },
+    },
+    rules: [],
+  }));
+
+  const pidFile = path.join(root, 'bili-pids.log');
+  const readBiliPids = () => (existsSync(pidFile) ? readFileSync(pidFile, 'utf8').split('\n').filter(Boolean).map(Number) : []);
+  const readJournal = () => (existsSync(journalFile) ? readFileSync(journalFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []);
+
+  const turn = { access: 'edit', command, model: 'gpt-5', cwd: project, prompt: 'keep running until SIGTERM' };
+  const worker = spawn(process.execPath, ['scripts/hub-acp-worker.mjs', root, JSON.stringify(turn)], {
+    cwd: path.resolve('.'),
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, AGENT_AUTOLOOP_HOME: '', AUTOLOOP_CONSOLE_PORT: '1', AUTOLOOP_PROJECT_ROOTS: '' },
+  });
+  let stdout = '';
+  let stderr = '';
+  worker.stdout.on('data', chunk => { stdout += String(chunk); });
+  worker.stderr.on('data', chunk => { stderr += String(chunk); });
+  const workerExit = new Promise(resolve => worker.once('exit', (code, signal) => resolve({ code, signal })));
+
+  t.after(() => {
+    try { worker.kill('SIGKILL'); } catch {}
+    for (const entry of readJournal()) {
+      if (entry.acpPid) {
+        try { process.kill(-entry.acpPid, 'SIGKILL'); } catch {}
+        try { process.kill(entry.acpPid, 'SIGKILL'); } catch {}
+      }
+      if (entry.cmdPid) { try { process.kill(entry.cmdPid, 'SIGKILL'); } catch {} }
+    }
+    for (const pid of readBiliPids()) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  await waitFor(() => readJournal().some(entry => entry.event === 'prompt-active') && existsSync(markerFile) && readFileSync(markerFile, 'utf8').length > 0 && readBiliPids().length === 1, 10000);
+  const started = readJournal().find(entry => entry.event === 'started');
+  const active = readJournal().find(entry => entry.event === 'prompt-active');
+  const biliPid = readBiliPids()[0];
+  assert.match(started?.openaiBaseUrl || '', /^http:\/\/127\.0\.0\.1:\d+\/bili\//, `真实后台 worker 必须已接线健康代理：${started?.openaiBaseUrl}`);
+  assert.ok(bcPidAlive(biliPid), '发送 SIGTERM 前代理子进程必须存活');
+
+  worker.kill('SIGTERM');
+  const exit = await Promise.race([
+    workerExit,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`worker 收到 SIGTERM 后超时未退出\nstdout=${stdout}\nstderr=${stderr}`)), 10000).unref()),
+  ]);
+
+  assert.equal(exit.signal, null, `worker 不得被代理钩子抢发 SIGTERM 杀死（stdout=${stdout} stderr=${stderr}）`);
+  assert.equal(exit.code, 1, `worker 优雅中止后应返回退出码 1（stdout=${stdout} stderr=${stderr}）`);
+  const entries = readJournal();
+  assert.ok(entries.some(entry => entry.method === 'session/cancel'), '收到 SIGTERM 后 ACP 必须收到 session/cancel');
+  assert.ok(entries.some(entry => entry.method === 'session/close'), '收到 SIGTERM 后 ACP 必须收到 session/close');
+  await waitFor(() => !processAlive(started.acpPid) && !processAlive(active.cmdPid), 5000);
+  await waitBcPidGone(biliPid, 5000);
+  const markerAtExit = readFileSync(markerFile, 'utf8');
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(readFileSync(markerFile, 'utf8'), markerAtExit, 'worker 退出后 detached 进程组内命令子进程不得继续写文件');
+});

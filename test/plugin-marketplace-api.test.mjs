@@ -5,7 +5,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createConsoleServer } from '../src/server.mjs';
@@ -546,4 +548,153 @@ test('P1-2 回归：活体健康探测（<=800ms）发现 unhealthy 即降级直
 
   await sessionPlugins.close();
   assert.ok(proxy.state.stop >= 1, 'close 回收代理，零泄漏');
+});
+
+test('P2-1 回归：scripts/start.mjs 主进程启用 billion-context 时收到 SIGTERM 不抢断 server.close，请求排空并零孤儿退出', { skip: process.platform === 'win32' }, async t => {
+  mkdirSync(path.resolve('test-results'), { recursive: true });
+  const root = mkdtempSync(path.resolve('test-results/console-start-bc-sigterm-'));
+  const project = path.join(root, 'project');
+  mkdirSync(project, { recursive: true });
+  execFileSync('git', ['init', project], { cwd: root, stdio: 'ignore' });
+  const pluginDir = path.join(root, 'plugins', 'billion-context');
+  writePreInstalledConfig(pluginDir);
+  const binDir = path.join(pluginDir, 'node_modules', '.bin');
+  mkdirSync(binDir, { recursive: true });
+  const biliPath = path.join(binDir, 'bili');
+  writeFileSync(biliPath, `#!/usr/bin/env node
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const port = Number(args[args.indexOf('--port') + 1]);
+const home = process.env.AGENT_AUTOLOOP_HOME;
+try { fs.appendFileSync(path.join(home, 'bili-pids.log'), process.pid + '\\n'); } catch {}
+http.createServer((req, res) => {
+  if (req.url === '/__bili/health') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"ok":true}');
+    return;
+  }
+  res.writeHead(404, { 'content-type': 'application/json' });
+  res.end('{}');
+}).listen(port, '127.0.0.1');
+`, { mode: 0o755 });
+  chmodSync(biliPath, 0o755);
+
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({
+    url: 'http://127.0.0.1:1',
+    owner: 'fixture',
+    host: '127.0.0.1',
+    port: 0,
+    projectRoots: [project],
+  }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ agents: {}, rules: [] }));
+
+  const pidFile = path.join(root, 'bili-pids.log');
+  const readBiliPids = () => (existsSync(pidFile) ? readFileSync(pidFile, 'utf8').split('\n').filter(Boolean).map(Number) : []);
+  const pidAlive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; } };
+
+  const proc = spawn(process.execPath, ['scripts/start.mjs'], {
+    cwd: path.resolve('.'),
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      AGENT_AUTOLOOP_HOME: root,
+      AUTOLOOP_CONSOLE_HOST: '127.0.0.1',
+      AUTOLOOP_CONSOLE_PORT: '0',
+      AUTOLOOP_NOTIFY: '0',
+      AUTOLOOP_CLOSEOUT: '0',
+      AUTOLOOP_DAG: '0',
+      AUTOLOOP_DAG_STALL: '0',
+      AUTOLOOP_CARD_CLOSEOUT: '0',
+      AUTOLOOP_PROJECT_ROOTS: '',
+    },
+  });
+  let stdout = '';
+  let stderr = '';
+  proc.stdout.on('data', chunk => { stdout += String(chunk); });
+  proc.stderr.on('data', chunk => { stderr += String(chunk); });
+  let exited = false;
+  const procExit = new Promise(resolve => proc.once('exit', (code, signal) => { exited = true; resolve({ code, signal }); }));
+  let socket = null;
+
+  t.after(() => {
+    try { socket?.destroy(); } catch {}
+    try { proc.kill('SIGKILL'); } catch {}
+    for (const pid of readBiliPids()) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // 等待 scripts/start.mjs 监听就绪并解析随机端口
+  const port = await new Promise((resolve, reject) => {
+    const deadline = setTimeout(() => reject(new Error(`scripts/start.mjs 未就绪\nstdout=${stdout}\nstderr=${stderr}`)), 10000);
+    const check = () => {
+      const match = stdout.match(/http:\/\/127\.0\.0\.1:(\d+)/);
+      if (match) { clearTimeout(deadline); resolve(Number(match[1])); }
+    };
+    proc.stdout.on('data', check);
+    proc.once('exit', (code, signal) => { clearTimeout(deadline); reject(new Error(`scripts/start.mjs 提前退出 code=${code} signal=${signal}\nstderr=${stderr}`)); });
+    check();
+  });
+
+  // 触发控制台主进程启动 billion-context 代理
+  const restartRes = await fetch(`http://127.0.0.1:${port}/api/session-plugins/billion-context/restart`, {
+    method: 'POST',
+    headers: webHeaders,
+    body: '{}',
+  });
+  assert.equal(restartRes.status, 200, 'restart 应成功启动代理');
+  const biliPids = readBiliPids();
+  assert.equal(biliPids.length, 1, '控制台主进程应启动 1 个代理子进程');
+  const biliPid = biliPids[0];
+  assert.ok(pidAlive(biliPid), '发送 SIGTERM 前代理子进程必须存活');
+
+  // 发起一个故意停在请求体半途的在途 HTTP 请求，验证 SIGTERM 期间 server.close 排空不被抢断
+  let rawResponse = '';
+  socket = net.connect(port, '127.0.0.1');
+  await new Promise((resolve, reject) => { socket.once('connect', resolve); socket.once('error', reject); });
+  const responseDone = new Promise(resolve => {
+    socket.on('data', chunk => { rawResponse += String(chunk); });
+    socket.once('end', resolve);
+    socket.once('close', resolve);
+    socket.once('error', resolve);
+  });
+  socket.write(
+    `POST /api/session-plugins/billion-context/restart HTTP/1.1\r\n` +
+    `Host: 127.0.0.1:${port}\r\n` +
+    `Content-Type: application/json\r\n` +
+    `X-Console-Request: 1\r\n` +
+    `Content-Length: 2\r\n` +
+    `Connection: close\r\n\r\n{`
+  );
+  await new Promise(resolve => setTimeout(resolve, 100));
+
+  // 向控制台主进程发送 SIGTERM：若代理钩子抢发 SIGTERM，~50ms 内进程会被强杀并掐断在途请求
+  proc.kill('SIGTERM');
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.equal(exited, false, `SIGTERM 后在途请求尚未排空，控制台主进程不得被代理钩子提前杀死（stderr=${stderr}）`);
+
+  // 放行在途请求的最后 1 字节（不提前半关闭 TCP），server.close 完成排空、回收代理并以退出码 0 退出
+  socket.write('}');
+  await Promise.race([
+    responseDone,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('在途 HTTP 请求未在排空期间返回完整响应')), 5000).unref()),
+  ]);
+  assert.match(rawResponse, /^HTTP\/1\.1 200 /, `在途请求必须在 server.close 排空期间完整返回 200，实际：${rawResponse.slice(0, 120)}`);
+
+  const exit = await Promise.race([
+    procExit,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`scripts/start.mjs 排空后未退出\nstdout=${stdout}\nstderr=${stderr}`)), 10000).unref()),
+  ]);
+  assert.equal(exit.signal, null, `控制台主进程应经 server.close 正常退出而非被信号抢杀（stderr=${stderr}）`);
+  assert.equal(exit.code, 0, `控制台主进程应以退出码 0 正常退出（stderr=${stderr}）`);
+
+  // 代理子进程必须全部回收（零孤儿）
+  const deadline = Date.now() + 5000;
+  for (const pid of readBiliPids()) {
+    while (pidAlive(pid)) {
+      if (Date.now() > deadline) assert.fail(`控制台退出后代理子进程 ${pid} 未被回收（孤儿泄漏）`);
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  }
 });

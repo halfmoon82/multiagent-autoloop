@@ -19,7 +19,6 @@ import {
   loadConfig,
   PROXY_HOST,
   readStatusSnapshot,
-  registerProxyShutdownHooks,
   resolvePluginDir,
   saveConfig,
   SUPPORTED_HOSTS as BILLION_CONTEXT_SUPPORTED_HOSTS,
@@ -1557,17 +1556,32 @@ export function createSessionPluginService({
   // ─── billion-context 运行时插件生命周期（Spec §2.2 / §3 / §4）─────────────
   const bcPluginDir = billionContextPluginDir || resolvePluginDir(env);
   let bcProxyManager = billionContextProxyManager || null;
-  let bcShutdownHooks = null;
+  let bcExitHandler = null;
+  let bcClosePromise = null;
+
+  const detachBcExitFallback = () => {
+    if (!bcExitHandler) return;
+    process.removeListener('exit', bcExitHandler);
+    bcExitHandler = null;
+  };
+
+  const attachBcExitFallback = manager => {
+    if (bcExitHandler || !manager) return;
+    // 只挂同步 exit 兜底（SIGKILL 防孤儿），绝不注册 SIGINT/SIGTERM 钩子抢杀宿主收尾：
+    // scripts/hub-acp-worker.mjs 与 scripts/start.mjs 各自持有信号生命周期（ACP cancel/close 与 server.close）。
+    bcExitHandler = () => {
+      try {
+        const pid = manager.getPid?.();
+        if (pid) process.kill(pid, 'SIGKILL');
+      } catch { /* 进程已退出 */ }
+    };
+    process.on('exit', bcExitHandler);
+  };
 
   const bcManager = () => {
     if (!bcProxyManager) {
       bcProxyManager = createProxyManager({ pluginDir: bcPluginDir, env });
-      // Spec §4.5：控制台退出/信号时可靠回收代理子进程，零孤儿
-      if (!bcShutdownHooks) {
-        try {
-          bcShutdownHooks = registerProxyShutdownHooks({ proxyManager: bcProxyManager });
-        } catch { /* 钩子注册失败不影响主流程，close() 仍会回收 */ }
-      }
+      attachBcExitFallback(bcProxyManager);
     }
     return bcProxyManager;
   };
@@ -1876,16 +1890,14 @@ export function createSessionPluginService({
     async uninstallMarketplacePlugin(rawId, opts = {}) {
       bcAssertMarketplaceId(rawId);
       const options = opts && typeof opts === 'object' ? opts : {};
+      const manager = bcProxyManager;
+      bcProxyManager = null;
       await uninstallBillionContext({
         pluginDir: bcPluginDir,
-        proxyManager: bcProxyManager,
+        proxyManager: manager,
         purgeCache: options.purgeCache === true,
       });
-      bcProxyManager = null;
-      if (bcShutdownHooks) {
-        try { bcShutdownHooks.detach(); } catch { /* 忽略解绑异常 */ }
-        bcShutdownHooks = null;
-      }
+      detachBcExitFallback();
       // 卸载后配置回到未安装默认值（幂等：config.json 已由 uninstall 删除）
       return { plugin: bcEntry(), installed: false };
     },
@@ -2188,29 +2200,32 @@ export function createSessionPluginService({
     },
 
     /**
-     * 优雅回收：关闭全部 MCP 客户端、解绑退出钩子并可靠停止 billion-context 代理子进程。
+     * 优雅回收：关闭全部 MCP 客户端、可靠停止 billion-context 代理子进程后再摘除 exit 兜底。
+     * 幂等且复用同一次回收 promise，保证 dispose() 与 close() 并发调用都等到子进程退出。
      */
     async close() {
-      for (const id of [...clients.keys()]) closeClient(id);
-      frameTickets.clear();
-      discoveredCache.clear();
-      // 先置关闭位：预热/接线核心在 close 之后再也不会启动或收养代理（零孤儿进程）
-      bcClosed = true;
-      if (bcShutdownHooks) {
-        try { bcShutdownHooks.detach(); } catch { /* 忽略解绑异常 */ }
-        bcShutdownHooks = null;
-      }
-      if (bcProxyManager) {
-        const manager = bcProxyManager;
-        bcProxyManager = null;
-        try { await manager.stop(); } catch { /* 回收失败不阻断关闭 */ }
-      }
+      if (bcClosePromise) return bcClosePromise;
+      bcClosePromise = (async () => {
+        for (const id of [...clients.keys()]) closeClient(id);
+        frameTickets.clear();
+        discoveredCache.clear();
+        // 先置关闭位：预热/接线核心在 close 之后再也不会启动或收养代理（零孤儿进程）
+        bcClosed = true;
+        if (bcProxyManager) {
+          const manager = bcProxyManager;
+          bcProxyManager = null;
+          try { await manager.stop(); } catch { /* 回收失败不阻断关闭 */ }
+        }
+        // 等 manager.stop() 彻底回收子进程后再摘除 exit 兜底：若宿主提前 process.exit(0)，exit 钩子仍能同步 SIGKILL
+        detachBcExitFallback();
+      })();
+      return bcClosePromise;
     },
 
     dispose() {
       for (const id of [...clients.keys()]) closeClient(id);
       frameTickets.clear();
-      // 代理子进程回收经 close() 异步兜底；进程退出钩子仍会 SIGKILL 保底，零孤儿
+      // 代理子进程回收经 close() 异步兜底；exit 同步兜底保留至 stop() 完成，零孤儿
       void Promise.resolve(this.close()).catch(() => {});
     },
   };

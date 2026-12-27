@@ -340,7 +340,7 @@ function resolveEffectiveWorkerParent(manager, root, parentSession, targetProjec
 
 // Private to one console lifetime: no transcript is accepted from a client or exposed as a resume API.
 export class ConsoleWorkerRequests {
-  constructor(manager, { contextFile = null, handoffPolicy = {}, now = () => Date.now() } = {}) { this.manager = manager; this.contextFile = contextFile; this.handoffPolicy = handoffPolicy; this.now = now; this.requests = new Map(); this.backgroundWiring = null; this.backgroundWiringOwned = false; this.backgroundWiringClosed = false; }
+  constructor(manager, { contextFile = null, handoffPolicy = {}, now = () => Date.now() } = {}) { this.manager = manager; this.contextFile = contextFile; this.handoffPolicy = handoffPolicy; this.now = now; this.requests = new Map(); this.backgroundWiring = null; this.backgroundWiringOwned = false; this.backgroundWiringClosed = false; this.backgroundWiringClosePromise = null; }
 
   // 后台 worker 进程的管理器默认没有接线服务：从 config.root 构造一次 sessionPlugins 接线，
   // 后台任务即按 applyToBackgroundTasks 分流（Spec §4.2）；代理不健康时 resolver 内部自动降级直连，绝不阻塞。
@@ -381,6 +381,7 @@ export class ConsoleWorkerRequests {
    */
   async close() {
     this.backgroundWiringClosed = true;
+    if (this.backgroundWiringClosePromise) return this.backgroundWiringClosePromise;
     const wiring = this.backgroundWiring;
     const owned = this.backgroundWiringOwned;
     this.backgroundWiring = null;
@@ -390,7 +391,8 @@ export class ConsoleWorkerRequests {
     }
     this.backgroundResolver = null;
     if (wiring && owned && typeof wiring.close === 'function') {
-      try { await wiring.close(); } catch { /* 回收失败不阻断关闭 */ }
+      this.backgroundWiringClosePromise = Promise.resolve(wiring.close()).catch(() => { /* 回收失败不阻断关闭 */ });
+      await this.backgroundWiringClosePromise;
     }
   }
 
