@@ -1814,7 +1814,7 @@ test('EntryAbility + Index.ets：下载进度实时上推壳层、不抢占全�
     documentPicker: {
       save: async (opts) => {
         pickerCalls += 1;
-        assert.ok(opts.pickerMode === 1 || opts.pickerMode === 2, '必须使用 DocumentSaveMode.DOWNLOAD 免选目录直存');
+        assert.equal(opts.pickerMode, 1, '必须使用 DocumentSaveMode.DOWNLOAD（1）免选目录直存');
         return ['file://docs/storage/Users/currentUser/Download/cool.autoloop.console.hm'];
       },
     },
@@ -1852,7 +1852,7 @@ test('EntryAbility + Index.ets：下载进度实时上推壳层、不抢占全�
   assert.equal(res1.fileName, 'demo.html');
   assert.equal(pickerCalls, 1);
   assert.equal(runtime.getShellBarHeightVp(), 0, '下载进度展示不得把顶层壳强行撑满 100% 阻塞控制台');
-  assert.deepEqual(progressEvents.map((e) => e.phase), ['downloading', 'downloading', 'saving', 'done']);
+  assert.deepEqual(progressEvents.map((e) => e.phase), ['downloading', 'downloading', 'downloading', 'saving', 'done']);
   assert.equal(runtime.getLatestDownloadProgress()?.phase, 'done');
   assert.equal(runtime.getShellBridge().getShellState().downloadProgress?.phase, 'done');
   assert.ok(scripts.some((s) => s.includes('nomoto:download-progress')), '进度事件必须推送到壳页');

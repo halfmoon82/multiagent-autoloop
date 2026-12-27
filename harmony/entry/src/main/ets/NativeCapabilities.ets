@@ -437,6 +437,7 @@ export interface ArtifactFileOpsLike {
 }
 
 export interface ArtifactSaveRuntimeLike {
+  abilityContext?: common.UIAbilityContext;
   documentPicker?: DocumentSavePickerLike;
   downloadDirStore?: DownloadDirStoreLike;
   fileOps?: ArtifactFileOpsLike;
@@ -845,11 +846,8 @@ export function encodeHarmonyBase64(bytes: Uint8Array): string {
 }
 
 // 应用下载目录经 HarmonyOS NEXT API 12+ 的 DOWNLOAD 模式拉取：DocumentSaveOptions.pickerMode =
-// picker.DocumentSaveMode.DOWNLOAD 直接命中应用专属下载目录，不再弹文件夹选择器；目录 URI 持久化复用。
-const ARTIFACT_DOWNLOAD_DIR_PROBE_FILE = 'nomoto-artifact-download-dir.probe';
-// 测试/旧系统桩环境下 picker.DocumentSaveMode 不可用时的兜底模式值。
-const ARTIFACT_PICKER_MODE_DOWNLOAD_FALLBACK = 2;
-let cachedArtifactDownloadDirUri = '';
+// picker.DocumentSaveMode.DOWNLOAD（枚举值 1）直接命中应用专属下载目录，不再弹文件夹选择器；目录 URI 持久化复用。
+const ARTIFACT_PICKER_MODE_DOWNLOAD_FALLBACK = 1;
 const EMPTY_ARTIFACT_SAVE_RUNTIME: ArtifactSaveRuntimeLike = {};
 
 function artifactDownloadPickerMode(): number {
@@ -863,6 +861,21 @@ function artifactDownloadPickerMode(): number {
 export function joinArtifactFileUri(dirUri: string, fileName: string): string {
   const base = String(dirUri ?? '').endsWith('/') ? String(dirUri ?? '') : `${String(dirUri ?? '')}/`;
   return `${base}${fileName}`;
+}
+
+// HarmonyOS NEXT DOWNLOAD 模式返回 file://docs/... 目录 URI；fileIo.accessSync / openSync(CREATE)
+// 在真机需要本地沙箱/挂载路径，经 fileUri.FileUri 转换后再传给 fileIo。
+export function resolveArtifactFsPath(dirUri: string, fileName: string): string {
+  const joined = joinArtifactFileUri(dirUri, fileName);
+  if (joined.startsWith('file://')) {
+    try {
+      const parsed = new fileUri.FileUri(joined);
+      if (parsed && parsed.path) return parsed.path;
+    } catch {
+      // 测试桩或非标准 URI 退回原始字符串
+    }
+  }
+  return joined;
 }
 
 // 同名自动编号防覆盖：foo.html -> foo (1).html -> foo (2).html；无扩展名 -> foo (1)。
@@ -883,13 +896,13 @@ export function resolveUniqueFileName(fileName: string, exists: ArtifactNameExis
 const defaultArtifactFileOps: ArtifactFileOpsLike = {
   exists: (dirUri: string, fileName: string): boolean => {
     try {
-      return fileIo.accessSync(joinArtifactFileUri(dirUri, fileName));
+      return fileIo.accessSync(resolveArtifactFsPath(dirUri, fileName));
     } catch {
       return false;
     }
   },
   write: (dirUri: string, fileName: string, bytes: Uint8Array): void => {
-    const target = joinArtifactFileUri(dirUri, fileName);
+    const target = resolveArtifactFsPath(dirUri, fileName);
     const file = fileIo.openSync(target, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
     try {
       fileIo.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
@@ -917,16 +930,16 @@ async function requestArtifactDownloadDirUri(runtime: ArtifactSaveRuntimeLike): 
   let firstUri = '';
   if (runtime.documentPicker) {
     const probeOptions: DocumentSavePickerOptionsLike = {
-      newFileNames: [ARTIFACT_DOWNLOAD_DIR_PROBE_FILE],
       pickerMode: artifactDownloadPickerMode(),
     };
     const injectedUris = await runtime.documentPicker.save(probeOptions);
     firstUri = String(injectedUris?.[0] ?? '').trim();
   } else {
-    // 真机路径：HarmonyOS NEXT API 12+ DOWNLOAD 模式直接命中应用下载目录，不弹文件夹选择器。
-    const docPicker = new picker.DocumentViewPicker();
+    // 真机路径：HarmonyOS NEXT API 12+ DOWNLOAD 模式仅设 pickerMode 直接授权并获取应用下载目录，不弹文件夹选择器。
+    const docPicker = runtime.abilityContext
+      ? new picker.DocumentViewPicker(runtime.abilityContext)
+      : new picker.DocumentViewPicker();
     const saveOpts = new picker.DocumentSaveOptions();
-    saveOpts.newFileNames = [ARTIFACT_DOWNLOAD_DIR_PROBE_FILE];
     saveOpts.pickerMode = artifactDownloadPickerMode();
     const uris = await docPicker.save(saveOpts);
     firstUri = String(uris?.[0] ?? '').trim();
@@ -937,37 +950,34 @@ async function requestArtifactDownloadDirUri(runtime: ArtifactSaveRuntimeLike): 
   return firstUri.endsWith('/') ? firstUri : `${firstUri}/`;
 }
 
-async function readCachedArtifactDownloadDir(runtime: ArtifactSaveRuntimeLike): Promise<string> {
-  if (runtime.downloadDirStore) {
-    const stored = String(await runtime.downloadDirStore.read() ?? '').trim();
-    if (stored) return stored;
-  }
-  return cachedArtifactDownloadDirUri;
-}
-
-// 生成默认产物保存器：DOWNLOAD 模式目录优先复用（options > 注入存储 > 模块缓存），
+// 生成产物保存器：DOWNLOAD 模式目录优先复用（options > 注入存储 > 实例内缓存），
 // 目录失效（写盘抛错）时丢弃缓存重新拉取一次；权限取消/目录不可得返回 cancelled。
 export function createArtifactSaveFn(runtime: ArtifactSaveRuntimeLike): SaveArtifactFn {
+  let instanceCachedDirUri = '';
   const saver: SaveArtifactFn = async (fileName: string, bytes: Uint8Array, options?: SaveArtifactOptions): Promise<ArtifactSaveResult> => {
     try {
       let dirUri = String(options?.downloadDirUri ?? '').trim();
+      if (!dirUri && runtime.downloadDirStore) {
+        dirUri = String(await runtime.downloadDirStore.read() ?? '').trim();
+      }
       if (!dirUri) {
-        dirUri = await readCachedArtifactDownloadDir(runtime);
+        dirUri = instanceCachedDirUri;
       }
       if (dirUri) {
         let writeFailed = false;
         try {
           const directRes = await saveBytesToDownloadDir(fileName, bytes, dirUri, runtime);
+          instanceCachedDirUri = dirUri.endsWith('/') ? dirUri : `${dirUri}/`;
           return directRes;
         } catch {
           writeFailed = true;
         }
-        if (writeFailed && dirUri === cachedArtifactDownloadDirUri) {
-          cachedArtifactDownloadDirUri = '';
+        if (writeFailed && dirUri === instanceCachedDirUri) {
+          instanceCachedDirUri = '';
         }
       }
       const freshDir = await requestArtifactDownloadDirUri(runtime);
-      cachedArtifactDownloadDirUri = freshDir;
+      instanceCachedDirUri = freshDir;
       if (runtime.downloadDirStore) {
         await runtime.downloadDirStore.write(freshDir);
       }
@@ -991,12 +1001,14 @@ export function createArtifactSaveFn(runtime: ArtifactSaveRuntimeLike): SaveArti
   return saver;
 }
 
+const defaultArtifactSaverInstance: SaveArtifactFn = createArtifactSaveFn(EMPTY_ARTIFACT_SAVE_RUNTIME);
+
 export async function defaultSaveArtifact(
   fileName: string,
   bytes: Uint8Array,
   options?: SaveArtifactOptions,
 ): Promise<ArtifactSaveResult> {
-  return createArtifactSaveFn(EMPTY_ARTIFACT_SAVE_RUNTIME)(fileName, bytes, options);
+  return defaultArtifactSaverInstance(fileName, bytes, options);
 }
 
 // 稳定下载标识：同一控制台 + 会话 + 产物路径多次下载得到同一 downloadId，供壳层进度通道对账。
@@ -1934,6 +1946,10 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
           return noTicket;
         }
         const htmlRes = await deps.tunnelClient.fetchForConsole(cleanId, `/mobile/preview?ticket=${encodeURIComponent(ticket)}`);
+        if (htmlRes.status === 413) {
+          const tooLargeHtml: ArtifactPreviewResult = { ok: false, error: '文件超过 20MB，请下载后查看' };
+          return tooLargeHtml;
+        }
         if (!htmlRes.ok) {
           const failHtml: ArtifactPreviewResult = { ok: false, error: `读取预览失败（${htmlRes.status}）` };
           return failHtml;
@@ -2100,6 +2116,32 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     return okBytes;
   };
 
+  const prefsDownloadDirStore: DownloadDirStoreLike = {
+    read: async (): Promise<string> => {
+      await startupPrefsReady;
+      try {
+        const val = await prefsStore.get(KEY_DOWNLOAD_DIR_URI, '');
+        return typeof val === 'string' ? val : '';
+      } catch {
+        return '';
+      }
+    },
+    write: async (uri: string): Promise<void> => {
+      await startupPrefsReady;
+      try {
+        await prefsStore.put(KEY_DOWNLOAD_DIR_URI, uri);
+        await prefsStore.flush();
+      } catch { /* 持久化失败不阻断本次保存 */ }
+    },
+  };
+  const bridgeSaveRuntime: ArtifactSaveRuntimeLike = {
+    abilityContext: deps?.abilityContext,
+    documentPicker: deps?.documentPicker,
+    downloadDirStore: deps?.downloadDirStore ?? prefsDownloadDirStore,
+    fileOps: deps?.artifactFileOps,
+  };
+  const bridgeArtifactSaver: SaveArtifactFn = deps?.saveArtifactImpl ?? createArtifactSaveFn(bridgeSaveRuntime);
+
   const downloadArtifact = async (
     frame: BridgeFrameContext,
     consoleId: string,
@@ -2143,6 +2185,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       const unavailable: ArtifactDownloadResult = { ok: false, downloadId: downloadId, fileName: fileName, error: '控制台未连接' };
       return unavailable;
     }
+    emitProgress('downloading', 0, 0);
     try {
       const fetched = await fetchArtifactBytesForConsole(cleanId, clean, (loadedBytes: number, totalBytes: number): void => {
         emitProgress('downloading', loadedBytes, totalBytes);
@@ -2155,31 +2198,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       }
       const totalBytes = fetched.bytes.byteLength;
       emitProgress('saving', totalBytes, totalBytes);
-      const prefsDownloadDirStore: DownloadDirStoreLike = {
-        read: async (): Promise<string> => {
-          await startupPrefsReady;
-          try {
-            const val = await prefsStore.get(KEY_DOWNLOAD_DIR_URI, '');
-            return typeof val === 'string' ? val : '';
-          } catch {
-            return '';
-          }
-        },
-        write: async (uri: string): Promise<void> => {
-          await startupPrefsReady;
-          try {
-            await prefsStore.put(KEY_DOWNLOAD_DIR_URI, uri);
-            await prefsStore.flush();
-          } catch { /* 持久化失败不阻断本次保存 */ }
-        },
-      };
-      const saveRuntime: ArtifactSaveRuntimeLike = {
-        documentPicker: deps.documentPicker,
-        downloadDirStore: deps.downloadDirStore ?? prefsDownloadDirStore,
-        fileOps: deps.artifactFileOps,
-      };
-      const saver: SaveArtifactFn = deps.saveArtifactImpl ?? createArtifactSaveFn(saveRuntime);
-      const saved = await saver(fileName, fetched.bytes);
+      const saved = await bridgeArtifactSaver(fileName, fetched.bytes);
       if (saved.cancelled) {
         const message = saved.error ?? 'SAVE_ARTIFACT_CANCELLED';
         emitProgress('error', totalBytes, totalBytes, undefined, message);

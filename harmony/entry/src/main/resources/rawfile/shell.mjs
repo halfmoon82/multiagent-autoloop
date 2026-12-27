@@ -276,6 +276,7 @@ export function mountHarmonyShellDom() {
   let notificationEnabled = null;
   let notificationBusy = false;
   let consoleOptionsSig = '';
+  let lastNativeProgressSig = null;
   let pendingUnbindId = null;
   let unbindConfirmTimer = null;
   const clearUnbindConfirm = () => {
@@ -394,7 +395,11 @@ export function mountHarmonyShellDom() {
     const tabbar = $('tabbar');
     if (tabbar) tabbar.hidden = screen !== 'main' || Boolean(activeTab && !showBindOverlay && !state.shellOverlayExpanded);
     if (Object.prototype.hasOwnProperty.call(state, 'downloadProgress')) {
-      renderDownloadProgress(state.downloadProgress);
+      const nextProgressSig = JSON.stringify(state.downloadProgress ?? null);
+      if (nextProgressSig !== lastNativeProgressSig) {
+        lastNativeProgressSig = nextProgressSig;
+        renderDownloadProgress(state.downloadProgress);
+      }
     }
 
     const offlineBanner = $('offline-banner');

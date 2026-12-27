@@ -223,12 +223,13 @@ test('原生桥白名单与实现：必须暴露 downloadArtifact / readArtifact
   await assert.rejects(() => bridge.downloadArtifact(frame, 'peer_a', { sessionId: 's1', path: '../x.zip' }), /INVALID_ARTIFACT_PATH/);
 });
 
-test('ArkWeb 容器：控制台 Web 组件必须接 onErrorReceive（白屏可见化）与 onDownloadStart（页面内下载转原生保存）', async () => {
+test('ArkWeb 容器：控制台 Web 组件必须接 onErrorReceive（白屏可见化）与 onDownloadStart（页面内下载转原生保存），且 onLoadIntercept 放行 inline=1 预览', async () => {
   const { buildIndexPageArkTs } = await import('../scripts/build-harmony.mjs');
   const src = buildIndexPageArkTs();
   assert.match(src, /\.onErrorReceive\(/, '缺少 onErrorReceive，页面加载失败只会白屏');
   assert.match(src, /\.onDownloadStart\(/, '缺少 onDownloadStart，控制台内 <a download> 点击无反应');
   assert.match(src, /\.onLoadIntercept\(/, '缺少 onLoadIntercept，鸿蒙壳内普通下载导航无法转原生保存');
+  assert.match(src, /onLoadIntercept[\s\S]{0,1000}getHarmonyQueryParam\([^)]*,\s*'inline'\)\s*===\s*'1'/, 'onLoadIntercept 必须放行 inline=1 内联预览（如 PDF iframe）');
   assert.match(src, /onLoadIntercept[\s\S]{0,1000}getShellBridge\(\)\.downloadArtifact\(tab\.consoleId/);
 });
 
@@ -285,8 +286,12 @@ test('resolveUniqueFileName：下载目录内同名产物自动编号防覆盖�
   assert.equal(nativeMod.resolveUniqueFileName('', () => false), 'download');
 });
 
-test('createArtifactSaveFn：DOWNLOAD 模式拉取应用下载目录、URI 持久复用、目录失效重拉、权限取消返回 cancelled', async () => {
+test('createArtifactSaveFn：DOWNLOAD 模式拉取应用下载目录（pickerMode=1、不设伪探针文件名）、URI 持久复用、跨实例隔离、目录失效重拉、权限取消返回 cancelled', async () => {
   const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  const nativeSrc = readRepoText('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  assert.match(nativeSrc, /new fileUri\.FileUri\(/, '真机 DOWNLOAD 目录写盘/判重必须经 fileUri.FileUri 转本地路径再交给 fileIo');
+  assert.match(nativeSrc, /new picker\.DocumentViewPicker\(runtime\.abilityContext\)/, 'Stage 模型真机拉取 DOWNLOAD 目录需透传 abilityContext');
+
   const pickerCalls = [];
   const dirStore = {
     value: '',
@@ -294,26 +299,26 @@ test('createArtifactSaveFn：DOWNLOAD 模式拉取应用下载目录、URI 持�
     write: async (uri) => { dirStore.value = uri; },
   };
   const files = new Map();
+  const keyOf = (dirUri, name) => nativeMod.joinArtifactFileUri(dirUri, name);
   const runtime = {
     documentPicker: {
       save: async (opts) => { pickerCalls.push(opts); return ['file://docs/storage/Download']; },
     },
     downloadDirStore: dirStore,
     fileOps: {
-      exists: (dirUri, name) => files.has(`${dirUri}/${name}`),
-      write: (dirUri, name, bytes) => { files.set(`${dirUri}/${name}`, bytes.length); },
+      exists: (dirUri, name) => files.has(keyOf(dirUri, name)),
+      write: (dirUri, name, bytes) => { files.set(keyOf(dirUri, name), bytes.length); },
     },
   };
   const saver = nativeMod.createArtifactSaveFn(runtime);
   const first = await saver('report.html', new Uint8Array([1, 2, 3]), undefined);
   assert.equal(first.saved, true);
   assert.equal(pickerCalls.length, 1);
-  assert.equal(pickerCalls[0].newFileNames[0], 'nomoto-artifact-download-dir.probe', '目录获取用固定探针文件名，不弹文件夹选择器');
-  assert.equal(typeof pickerCalls[0].pickerMode, 'number', '必须携带 DOWNLOAD 模式 pickerMode');
+  assert.equal(pickerCalls[0].pickerMode, 1, 'DocumentSaveMode.DOWNLOAD 枚举值必须为 1');
+  assert.equal(pickerCalls[0].newFileNames, undefined, 'DOWNLOAD 模式只设 pickerMode，不传伪探针 newFileNames');
   assert.equal(dirStore.value, 'file://docs/storage/Download/', '目录 URI 持久化写回存储');
 
   // 第二次保存复用已持久化目录（不再调 picker），同名文件自动编号
-  files.set('file://docs/storage/Download/report.html', 9);
   const second = await saver('report.html', new Uint8Array([4]), undefined);
   assert.equal(pickerCalls.length, 1, 'URI 复用期间不得重新拉取目录');
   assert.equal(second.fileName, 'report (1).html');
@@ -323,6 +328,23 @@ test('createArtifactSaveFn：DOWNLOAD 模式拉取应用下载目录、URI 持�
   const third = await saver('a.txt', new Uint8Array([5]), { downloadDirUri: 'file://docs/storage/Other' });
   assert.equal(third.saved, true);
   assert.equal(pickerCalls.length, 1);
+
+  // 独立 saver 实例之间不得串用模块级缓存 URI
+  let isolatedPickerCalls = 0;
+  const isolatedFiles = new Map();
+  const isolatedSaver = nativeMod.createArtifactSaveFn({
+    documentPicker: {
+      save: async () => { isolatedPickerCalls += 1; return ['file://docs/storage/Isolated']; },
+    },
+    fileOps: {
+      exists: (dirUri, name) => isolatedFiles.has(keyOf(dirUri, name)),
+      write: (dirUri, name, bytes) => { isolatedFiles.set(keyOf(dirUri, name), bytes.length); },
+    },
+  });
+  const isoRes = await isolatedSaver('solo.txt', new Uint8Array([9]), undefined);
+  assert.equal(isoRes.saved, true);
+  assert.equal(isolatedPickerCalls, 1, '独立实例不得复用其他实例缓存的目录 URI');
+  assert.equal(isoRes.uri, 'file://docs/storage/Isolated/solo.txt');
 
   // 目录失效（写盘抛错）→ 丢弃旧 URI，重新拉取 DOWNLOAD 模式目录并重试
   let storeUri = 'file://docs/storage/Stale';
@@ -348,7 +370,10 @@ test('createArtifactSaveFn：DOWNLOAD 模式拉取应用下载目录、URI 持�
   assert.equal(storeUri, 'file://docs/storage/Fresh/');
 
   // 权限取消/目录不可得：picker 返回空 → cancelled，不抛死
-  const runtime3 = { documentPicker: { save: async () => [] } };
+  const runtime3 = {
+    documentPicker: { save: async () => [] },
+    fileOps: { exists: () => false, write: () => {} },
+  };
   const res3 = await nativeMod.createArtifactSaveFn(runtime3)('y.bin', new Uint8Array([1]), undefined);
   assert.equal(res3.saved, false);
   assert.equal(res3.cancelled, true);
@@ -387,12 +412,13 @@ test('downloadArtifact 进度通道：1MB Range 分块连续上报 downloading -
   assert.equal(fetchCount, 3, '2.5MB 应按 1MB 分 3 块');
   assert.equal(res.downloadId, nativeMod.buildArtifactDownloadId('peer_a', 's1', 'big.bin'));
   assert.equal(res.downloadId, nativeMod.buildArtifactDownloadId('peer_a', 's1', 'big.bin'), 'downloadId 必须稳定可复现');
-  assert.deepEqual(events.map((e) => e.phase), ['downloading', 'downloading', 'downloading', 'saving', 'done']);
-  assert.deepEqual(events.map((e) => e.loadedBytes), [CHUNK, CHUNK * 2, total, total, total]);
-  assert.ok(events.every((e) => e.totalBytes === total));
+  assert.deepEqual(events.map((e) => e.phase), ['downloading', 'downloading', 'downloading', 'downloading', 'saving', 'done']);
+  assert.deepEqual(events.map((e) => e.loadedBytes), [0, CHUNK, CHUNK * 2, total, total, total]);
+  assert.equal(events[0].totalBytes, 0, '下载开始即刻推送初始 0% 进度，避免首块等待期间无反馈');
+  assert.ok(events.slice(1).every((e) => e.totalBytes === total));
   assert.ok(events.every((e) => e.downloadId === res.downloadId && e.consoleId === 'peer_a' && e.sessionId === 's1' && e.path === 'big.bin'));
-  assert.equal(events[4].percent, 100);
-  assert.equal(events[4].savedPath, res.savedPath);
+  assert.equal(events[5].percent, 100);
+  assert.equal(events[5].savedPath, res.savedPath);
   assert.equal(res.savedPath, 'file://docs/storage/Download/big.bin');
 });
 
@@ -447,7 +473,7 @@ test('downloadArtifact 边界：300MB 封顶即停、下载失败与保存取消
   const cancelRes = await cancelBridge.downloadArtifact(frame, 'peer_a', { sessionId: 's1', path: 'keep.zip' });
   assert.equal(cancelRes.ok, false);
   assert.equal(cancelRes.cancelled, true);
-  assert.deepEqual(cancelEvents.map((e) => e.phase), ['downloading', 'saving', 'error']);
+  assert.deepEqual(cancelEvents.map((e) => e.phase), ['downloading', 'downloading', 'saving', 'error']);
   assert.equal(cancelEvents.at(-1).error, 'SAVE_ARTIFACT_CANCELLED');
 });
 
