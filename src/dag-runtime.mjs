@@ -22,7 +22,7 @@ import { hubRequest } from './hub.mjs';
 import { verifyDesign as defaultVerifyDesign } from './design-verify.mjs';
 import { ensureMirror } from './dag-mirror.mjs';
 import { loadEnabledTiers } from './dag-tier.mjs';
-import { createCrossPlatformApproachChooser, NO_CROSS_PLATFORM_ROUTE } from './dag-approach.mjs';
+import { createCrossPlatformApproachChooser, NO_CROSS_PLATFORM_ROUTE, NO_CROSS_PLATFORM_SAME_TIER } from './dag-approach.mjs';
 import { dagAgentHost, dagEventType, dagPlatformRoute, dagRoute, dagRouteTarget, dagSource, isDagHostDetoured, readDagRules } from './dag-routing.mjs';
 import { readDetours } from './detour.mjs';
 import { collectHubRuns, withHubUsage } from './dag-service.mjs';
@@ -64,7 +64,7 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
   const outcome = eventNo => request(config, `/v1/events/${encodeURIComponent(eventNo)}`, { auth: 'source' });
   const newest = out => [...(out?.runs || [])].sort((a, b) => b.run - a.run)[0] || null;
   return {
-    async dispatch({ run, slot, worktree, branch, expectedAdvanceId, tier, platform, prompt, saveRoute }) {
+    async dispatch({ run, slot, worktree, branch, expectedAdvanceId, tier, platform, tierBumped, prompt, saveRoute }) {
       const cwd = project || run.project;
       const raw = readDagRules(config);
       const source = dagSource(config, raw);
@@ -73,23 +73,62 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
       const tiered = enabledTier && dagEventType(cwd, `${run.role}.${enabledTier}`);
       const ordinary = () => {
         const tierRule = tiered && dagRoute(raw, source, tiered);
-        const useTier = tierRule?.when.types.includes(tiered);
-        const type = useTier ? tiered : base;
-        const target = dagRouteTarget(raw, useTier ? tierRule : dagRoute(raw, source, type));
-        return { type, target };
+        const useTier = Boolean(tierRule?.when.types.includes(tiered));
+        if (useTier) return { type: tiered, target: dagRouteTarget(raw, tierRule), actualTier: enabledTier };
+        // 旧 rules.json 尚未重新保存、缺少 light 档审阅规则时，确定性回落 standard 并记录实际执行档位，
+        // 禁止静默落回平台默认模型（dag.<slug>.review）。
+        if (run.role === 'review' && enabledTier === 'light') {
+          for (const fallbackTier of ['standard', 'heavy']) {
+            const fallbackType = dagEventType(cwd, `review.${fallbackTier}`);
+            const fallbackRule = dagRoute(raw, source, fallbackType);
+            if (fallbackRule?.when.types.includes(fallbackType)) {
+              return {
+                type: fallbackType,
+                target: dagRouteTarget(raw, fallbackRule),
+                actualTier: fallbackTier,
+                tierFallback: { requested: 'light', actual: fallbackTier, reason: 'missing-light-review-rule' },
+              };
+            }
+          }
+        }
+        return { type: base, target: dagRouteTarget(raw, dagRoute(raw, source, base)), actualTier: null };
       };
       let selected = run.hub?.dispatchRoute;
       if (!selected && platform) {
         try {
-          const candidate = dagPlatformRoute(raw, source, { project: cwd, role: run.role, tier: enabledTier, platform });
-          if (candidate && !isDagHostDetoured(raw, readDetours(config), dagAgentHost(raw, platform))) selected = candidate;
+          let candidate = dagPlatformRoute(raw, source, { project: cwd, role: run.role, tier: enabledTier, platform });
+          let actualTier = enabledTier;
+          let tierFallback = null;
+          if (!candidate && run.role === 'review' && enabledTier === 'light') {
+            for (const fallbackTier of ['standard', 'heavy']) {
+              const alt = dagPlatformRoute(raw, source, { project: cwd, role: run.role, tier: fallbackTier, platform });
+              if (alt) {
+                candidate = alt;
+                actualTier = fallbackTier;
+                tierFallback = { requested: 'light', actual: fallbackTier, reason: 'missing-light-review-rule' };
+                break;
+              }
+            }
+          }
+          if (candidate && !isDagHostDetoured(raw, readDetours(config), dagAgentHost(raw, platform))) {
+            selected = { ...candidate, actualTier, ...(tierFallback ? { tierFallback } : {}) };
+          }
         } catch { /* Without current quota evidence, keep the ordinary Hub route. */ }
       }
       const escalation = run.attemptReason === 'change-approach';
-      const route = selected || { ...ordinary(), ...(platform || escalation ? { reason: NO_CROSS_PLATFORM_ROUTE } : {}) };
+      const fallbackReason = tierBumped === false ? NO_CROSS_PLATFORM_SAME_TIER : NO_CROSS_PLATFORM_ROUTE;
+      const route = selected || { ...ordinary(), ...(platform || escalation ? { reason: fallbackReason } : {}) };
 
-      const post = async ({ type, target, fallback }) => {
-        const build = text => JSON.stringify({ project: cwd, rootRunId: run.rootRunId || run.runId, runId: run.runId, nodeId: run.nodeId, role: run.role, generation: run.generation, attempt: run.attempt, slot, worktree, branch, expectedAdvanceId, model: target?.model ?? null, tier: tier ?? null, ...(target ? { platform: target.platform, agent: target.agent } : {}), prompt: text });
+      const post = async ({ type, target, fallback, actualTier, tierFallback }) => {
+        const effectiveTier = actualTier || tier || null;
+        const build = text => JSON.stringify({
+          project: cwd, rootRunId: run.rootRunId || run.runId, runId: run.runId, nodeId: run.nodeId,
+          role: run.role, generation: run.generation, attempt: run.attempt, slot, worktree, branch, expectedAdvanceId,
+          model: target?.model ?? null, tier: effectiveTier,
+          ...(tierFallback ? { requestedTier: tierFallback.requested, tierFallbackReason: tierFallback.reason } : {}),
+          ...(target ? { platform: target.platform, agent: target.agent } : {}),
+          prompt: text,
+        });
         let detail = build(prompt);
         if (detail.length > 4000) {
           // 超限不截断：完整提示落盘，事件正文只放读取指引。
@@ -112,11 +151,16 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
       let res = await post(route);
       if (selected && !route.reason && Array.isArray(res.routed) && !res.routed.length) {
         // Hub can pause a configured rule. Retry only after it confirms the first event started no run.
-        actual = { ...ordinary(), fallback: true, reason: NO_CROSS_PLATFORM_ROUTE };
+        actual = { ...ordinary(), fallback: true, reason: fallbackReason };
         saveRoute?.(actual);
         res = await post(actual);
       }
-      return { hubRunId: res.event, ...(actual.target || actual.reason ? { target: actual.target, reason: actual.reason } : {}) };
+      return {
+        hubRunId: res.event,
+        ...(actual.actualTier ? { actualTier: actual.actualTier } : {}),
+        ...(actual.tierFallback ? { tierFallback: actual.tierFallback } : {}),
+        ...(actual.target || actual.reason ? { target: actual.target, reason: actual.reason } : {}),
+      };
     },
     async getRun(eventNo) {
       let out;

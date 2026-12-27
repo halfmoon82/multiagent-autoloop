@@ -1610,3 +1610,54 @@ test('#1139 integration-review 零登记 patchWait 远端 main 前推后下轮 t
   assert.equal(s.runOf('integration-review', 'dev').attemptReason, 'upstream-main-advanced');
   assert.ok(baselineCalls.some(c => c?.refreshRemote === true), '同步与复活必须显式带 refreshRemote: true');
 });
+
+test('tierBumpByRole 按角色隔离并兼容旧单值 tierBump；非能力失败不升档且永不进入 xhigh', async () => {
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick();
+  // dev 3 次 capability_gap 失败 → dev 升档到 standard，但 review 仍保持 light
+  for (let i = 0; i < 3; i++) {
+    s.claimAll();
+    s.receipt('a', 'dev', 'failed', { detail: { failureCategory: 'capability_gap', tests: 'complex invariant failed' } });
+    await s.ctl.tick();
+  }
+  const snapDev = s.ctl.snapshot().nodes.a;
+  assert.deepEqual(snapDev.tierBumpByRole, { dev: 1, review: 0 });
+  assert.equal(s.hub.last('a', 'dev').tier, 'standard');
+
+  s.claimAll(); s.receipt('a', 'dev', 'done');
+  await s.ctl.tick(); await s.ctl.tick();
+  assert.equal(s.hub.last('a', 'review').tier, 'light', 'dev 升档不得抬高独立审阅档位');
+
+  // 兼容旧单值 tierBump：注入无 tierBumpByRole 的旧状态（tierBump=2, approachRole=dev），review 仍为 light
+  const root = s.store.getRun(s.root.runId);
+  delete root.publish.nodes.a.tierBumpByRole;
+  root.publish.nodes.a.tierBump = 2;
+  root.publish.nodes.a.approachRole = 'dev';
+  s.store.updateRun(s.root.runId, { publish: { nodes: root.publish.nodes } });
+  const rv = s.runOf('a', 'review');
+  s.hub.set(rv.hub.hubRunId, { status: 'done', receipts: [] });
+  await s.ctl.tick();
+  assert.equal(s.hub.last('a', 'review').tier, 'light', '旧单值 dev tierBump 不得泄漏到 review');
+
+  // 审阅满 3 次非能力失败（deps）→ 换打法不升档（仍 light）
+  const sDeps = setup([mkNode('d')]);
+  await sDeps.ctl.tick();
+  for (let i = 0; i < 3; i++) {
+    sDeps.claimAll();
+    sDeps.receipt('d', 'dev', 'failed', { detail: { failureCategory: 'deps', tests: 'ERR_MODULE_NOT_FOUND' } });
+    await sDeps.ctl.tick();
+  }
+  assert.equal(sDeps.hub.last('d', 'dev').tier, 'light');
+  assert.deepEqual(sDeps.ctl.snapshot().nodes.d.tierBumpByRole, { dev: 0, review: 0 });
+  assert.equal(sDeps.ctl.snapshot().approachChanges[0].failureCategory, 'deps');
+
+  // 整合审阅在控制器中按全链事实定档：普通链无敏感/换打法保守按 standard，不硬编码 heavy
+  const sIr = setup([
+    mkNode('n1'),
+    { id: 'integration-review', depends_on: ['n1'], integration_review: true, contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: [] } },
+  ]);
+  await sIr.ctl.tick(); sIr.claimAll(); sIr.receipt('n1', 'dev', 'done');
+  await sIr.ctl.tick(); sIr.claimAll(); sIr.receipt('n1', 'review', 'accepted');
+  await sIr.ctl.tick();
+  assert.equal(sIr.hub.last('integration-review', 'dev').tier, 'standard');
+});

@@ -503,7 +503,7 @@ for (const { label, available, target, noRoutes, detours, disabled, paused } of 
   await ctl.tick();
   for (let i = 0; i < 3; i++) {
     const run = store.listRuns().filter(run => run.nodeId === 'a' && run.role === 'dev').sort((a, b) => a.generation - b.generation || a.attempt - b.attempt).at(-1);
-    store.advance(run.runId, { advanceId: run.expectedAdvanceId, runId: run.runId, nodeId: 'a', role: 'dev', generation: run.generation, attempt: run.attempt, outcome: 'failed' });
+    store.advance(run.runId, { advanceId: run.expectedAdvanceId, runId: run.runId, nodeId: 'a', role: 'dev', generation: run.generation, attempt: run.attempt, outcome: 'failed', detail: { failureCategory: 'capability_gap', tests: 'repeated reasoning failure' } });
     await ctl.tick();
   }
   if (paused) {

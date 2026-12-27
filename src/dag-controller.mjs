@@ -5,6 +5,7 @@ import { assertNodeDesignSnapshot, designContractDigest } from './design-baselin
 import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt, belongsToRoot, buildReceiptDiag, redactDiagText } from './dag-run.mjs';
 import { seg } from './dag-slots.mjs';
 import { nodeTier, isIntegrationReview } from './dag-tier.mjs';
+import { classifyFailure, canBumpTierForFailure, strategyForFailureCategory } from './dag-approach.mjs';
 import { closeoutSupersededRuns } from './dag-stall.mjs';
 import { repoFromRemote } from './pr-review-chain.mjs';
 import { mapKnownDeviations } from './dag-publish.mjs';
@@ -89,8 +90,22 @@ function trackPersistentErrors(st, before, at) {
     else { n.errorSince = at; n.errorCount = 1; }
   }
 }
-// 成本优先：首派用节点最便宜可行档，换打法默认升一档（light→standard→heavy），不直接上最贵模型。
-const defaultApproach = ({ run }) => ({ reason: `第 ${run.attempt} 次失败，升一档模型重派`, tierBump: 1 });
+// 成本优先：首派用节点最便宜可行档；仅能力不足（capability_gap）允许升一档（封顶 heavy），非能力类失败换打法不升档。
+const defaultApproach = ({ run, failureCategory, failure }) => {
+  const category = classifyFailure({
+    failureCategory: failureCategory ?? run?.failureCategory ?? run?.appliedAdvance?.result?.detail?.failureCategory,
+    reason: failure?.reason ?? run?.failureReason,
+    detail: failure?.detail ?? run?.appliedAdvance?.result?.detail,
+    lastError: failure?.lastError ?? run?.lastError,
+    tests: failure?.tests ?? run?.tests,
+    receiptDiag: failure?.receiptDiag ?? run?.hub?.receiptDiag,
+  });
+  const strategy = strategyForFailureCategory(category);
+  if (canBumpTierForFailure(category)) {
+    return { reason: `第 ${run.attempt} 次失败（${category}），升一档模型重派`, tierBump: 1, failureCategory: category, strategy };
+  }
+  return { reason: `第 ${run.attempt} 次失败（${category}），换打法重派（不升档）`, tierBump: 0, failureCategory: category, strategy };
+};
 
 // blockedEvidence({ root, nodeId, run, node }) → { blocked:boolean, detail? }（或 Boolean）。
 // 注入式：默认保守（始终仍阻塞），由运行时接线提供真实证据源（Hub 卡片/授权卡/前置节点/PR 状态）。
@@ -601,37 +616,69 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     return lines.join('\n');
   };
 
-  const tierOf = (root, id, role, n) => nodeTier(root.nodes.find(x => x.id === id) || {}, role, { bump: n.tierBump || 0 });
+  const roleBumpOf = (n, role) => {
+    const key = role === 'review' ? 'review' : 'dev';
+    if (n?.tierBumpByRole && typeof n.tierBumpByRole === 'object') {
+      return Math.max(0, Number(n.tierBumpByRole[key]) || 0);
+    }
+    // 向后兼容旧单值 tierBump：只归属原 approachRole（未记录时归 dev），避免开发升档泄漏到独立审阅。
+    const legacyRole = n?.approachRole || 'dev';
+    return legacyRole === key ? Math.max(0, Number(n?.tierBump) || 0) : 0;
+  };
+  const tierOf = (root, id, role, n, st = null, { bumpOverride = null } = {}) => {
+    const node = root.nodes.find(x => x.id === id) || {};
+    const bump = bumpOverride != null ? bumpOverride : roleBumpOf(n, role);
+    if (isIntegrationReview(node)) {
+      const facts = {
+        approachChanges: st?.approachChanges || root.publish?.approachChanges || [],
+      };
+      return nodeTier(node, role, { bump, plan: root, chainFacts: facts });
+    }
+    return nodeTier(node, role, { bump });
+  };
   const roleTarget = (n, role) => n.roleTargets?.[role] || (!n.approachRole || n.approachRole === role ? n : {});
-  const approachRun = (root, id, run, n) => {
+  const approachRun = (root, id, run, n, st = null) => {
     const role = run.role || 'dev';
     const target = roleTarget(n, role);
     return {
       ...run,
-      tier: run.tier || tierOf(root, id, role, n),
+      tier: run.tier || tierOf(root, id, role, n, st),
       platform: run.hub?.dispatchTarget?.platform || run.platform || target.platform,
       agent: run.hub?.dispatchTarget?.agent || run.agent || target.agent,
     };
   };
-  // 换打法留痕：记录本次换打法后该角色将使用的档位与可选跨平台目标（按角色隔离，避免作者模型泄漏给独立审阅）。
-  const applyApproach = (root, st, id, approach, generation, role = 'dev') => {
+  // 换打法留痕：按角色隔离 tierBumpByRole 与跨平台目标，避免开发升档/模型泄漏给独立审阅。
+  const applyApproach = (root, st, id, approach, generation, role = 'dev', fallbackCategory = null) => {
     const n = st.nodes[id];
-    const prev = roleTarget(n, role);
+    const roleKey = role === 'review' ? 'review' : 'dev';
+    const prev = roleTarget(n, roleKey);
     const next = {
       model: approach.model ?? prev.model ?? null,
       ...(approach.platform || prev.platform ? { platform: approach.platform || prev.platform } : {}),
       ...(approach.agent || prev.agent ? { agent: approach.agent || prev.agent } : {}),
     };
-    n.roleTargets = { ...(n.roleTargets || {}), [role]: next };
-    n.approachRole ||= role;
-    if (role === 'dev') {
+    n.roleTargets = { ...(n.roleTargets || {}), [roleKey]: next };
+    n.approachRole ||= roleKey;
+    if (roleKey === 'dev') {
       n.model = next.model;
       if (next.platform) n.platform = next.platform;
       if (next.agent) n.agent = next.agent;
     }
-    n.tierBump = (n.tierBump || 0) + Math.max(0, Number(approach.tierBump) || 0);
+    const bumpDelta = Math.max(0, Number(approach.tierBump) || 0);
+    const prevDev = roleBumpOf(n, 'dev');
+    const prevReview = roleBumpOf(n, 'review');
+    n.tierBumpByRole = {
+      dev: prevDev + (roleKey === 'dev' ? bumpDelta : 0),
+      review: prevReview + (roleKey === 'review' ? bumpDelta : 0),
+    };
+    if (roleKey === 'dev') n.tierBump = n.tierBumpByRole.dev;
+    const failureCategory = approach.failureCategory || fallbackCategory || 'unknown';
     st.approachChanges.push({
-      nodeId: id, generation, role, reason: approach.reason, model: approach.model ?? null, tier: tierOf(root, id, role, n),
+      nodeId: id, generation, role: roleKey, reason: approach.reason, model: approach.model ?? null,
+      tier: tierOf(root, id, roleKey, n, st),
+      tierBump: bumpDelta,
+      failureCategory,
+      ...(approach.strategy ? { strategy: approach.strategy } : {}),
       ...(approach.platform ? { platform: approach.platform } : {}),
       ...(approach.agent ? { agent: approach.agent } : {}),
     });
@@ -639,29 +686,40 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
 
   async function send(root, st, id, run) {
     const n = st.nodes[id];
-    n.tier = tierOf(root, id, run.role, n);
+    n.tier = tierOf(root, id, run.role, n, st);
     const target = roleTarget(n, run.role);
+    const pendingChange = run.attemptReason === 'change-approach'
+      ? st.approachChanges.findLast(change => change.nodeId === id
+        && change.generation === run.generation && (!change.role || change.role === run.role))
+      : null;
     const res = await hub.dispatch({
       run, slot: n.slot, worktree: rt.slotPath(n.slot), branch: n.branch,
       expectedAdvanceId: run.expectedAdvanceId, model: target.model ?? null, tier: n.tier,
       ...(target.platform ? { platform: target.platform } : {}),
       ...(target.agent ? { agent: target.agent } : {}),
+      ...(pendingChange ? { tierBumped: Boolean(pendingChange.tierBump > 0) } : {}),
       prompt: prompt(root, id, run, n),
       saveRoute: dispatchRoute => store.updateRun(run.runId, { hub: { dispatchRoute } }),
     });
+    if (res.actualTier) n.tier = res.actualTier;
     if (run.attemptReason === 'change-approach' || target.platform) {
       const actual = res.target || (res.reason ? { platform: null, agent: null, model: null } : null);
       if (actual) {
-        const change = st.approachChanges.findLast(change => change.nodeId === id
+        const change = pendingChange || st.approachChanges.findLast(change => change.nodeId === id
           && change.generation === run.generation && (!change.role || change.role === run.role));
         const reason = res.reason || change?.reason;
         if (run.role === 'dev') Object.assign(n, actual, { approachReason: reason });
         n.roleTargets = { ...n.roleTargets, [run.role]: res.reason ? {} : actual };
-        if (change && run.attemptReason === 'change-approach') Object.assign(change, actual, { reason });
+        if (change && run.attemptReason === 'change-approach') Object.assign(change, actual, { reason, ...(res.actualTier ? { tier: res.actualTier } : {}) });
         persist(root, st);
       }
     }
-    store.updateRun(run.runId, { hub: { hubRunId: res.hubRunId, ...(res.target ? { dispatchTarget: res.target } : {}) } });
+    store.updateRun(run.runId, { hub: {
+      hubRunId: res.hubRunId,
+      ...(res.actualTier ? { actualTier: res.actualTier } : {}),
+      ...(res.tierFallback ? { tierFallback: res.tierFallback } : {}),
+      ...(res.target ? { dispatchTarget: res.target } : {}),
+    } });
   }
   async function start(root, st, id, run, slot, { prepare }) {
     assertNodeDesignSnapshot(root, root.nodes.find(node => node.id === id));
@@ -748,10 +806,25 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const attempt = effectiveAttempt(await readRuns(), run);
     if (attempt >= MAX_ATTEMPTS && run.generation > 1) return gate(root, st, id, reason, role);
     if (attempt >= MAX_ATTEMPTS) {
-      const approach = await chooseApproach({ nodeId: id, run: approachRun(root, id, run, n),
-        nextTier: tierOf(root, id, role, { tierBump: (n.tierBump || 0) + 1 }) });
+      const failureDetail = run?.appliedAdvance?.result?.detail || null;
+      const failureCategory = classifyFailure({
+        failureCategory: failureDetail?.failureCategory ?? failureDetail?.category,
+        reason,
+        detail: failureDetail,
+        lastError: n.lastError,
+        tests: n.tests,
+        receiptDiag: n.lastReceiptDiag ?? run?.hub?.receiptDiag,
+      });
+      const nextBump = roleBumpOf(n, role) + (canBumpTierForFailure(failureCategory) ? 1 : 0);
+      const approach = await chooseApproach({
+        nodeId: id,
+        run: { ...approachRun(root, id, run, n, st), failureCategory, failureReason: reason },
+        failureCategory,
+        failure: { reason, detail: failureDetail, lastError: n.lastError, tests: n.tests, receiptDiag: n.lastReceiptDiag ?? run?.hub?.receiptDiag },
+        nextTier: tierOf(root, id, role, n, st, { bumpOverride: nextBump }),
+      });
       if (n.slot != null) await wip.saveWip(rt, { slot: n.slot, nodeId: id, attempt: run.attempt });
-      applyApproach(root, st, id, approach, run.generation + 1, role);
+      applyApproach(root, st, id, approach, run.generation + 1, role, failureCategory);
       n.todo = { kind: 'retry', reason: 'change-approach', newSlot, role };
     } else n.todo = { kind: 'retry', reason, newSlot, role };
     n.state = role;
@@ -1580,9 +1653,24 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       }
       if (todo.reason === 'change-approach') {
         if (await freeSlot(root, st, id) == null) return;
-        const approach = await chooseApproach({ nodeId: id, run: approachRun(root, id, prev, n),
-          nextTier: tierOf(root, id, role, { tierBump: (n.tierBump || 0) + 1 }) });
-        applyApproach(root, st, id, approach, prev.generation + (effectiveAttempt(await readRuns(), prev) >= MAX_ATTEMPTS ? 1 : 0), role);
+        const failureDetail = prev?.appliedAdvance?.result?.detail || null;
+        const failureCategory = classifyFailure({
+          failureCategory: failureDetail?.failureCategory ?? failureDetail?.category,
+          reason: todo.evidence || prev?.attemptReason,
+          detail: failureDetail,
+          lastError: n.lastError,
+          tests: n.tests,
+          receiptDiag: n.lastReceiptDiag ?? prev?.hub?.receiptDiag,
+        });
+        const nextBump = roleBumpOf(n, role) + (canBumpTierForFailure(failureCategory) ? 1 : 0);
+        const approach = await chooseApproach({
+          nodeId: id,
+          run: { ...approachRun(root, id, prev, n, st), failureCategory, failureReason: todo.evidence || prev?.attemptReason },
+          failureCategory,
+          failure: { reason: todo.evidence || prev?.attemptReason, detail: failureDetail, lastError: n.lastError, tests: n.tests, receiptDiag: n.lastReceiptDiag ?? prev?.hub?.receiptDiag },
+          nextTier: tierOf(root, id, role, n, st, { bumpOverride: nextBump }),
+        });
+        applyApproach(root, st, id, approach, prev.generation + (effectiveAttempt(await readRuns(), prev) >= MAX_ATTEMPTS ? 1 : 0), role, failureCategory);
       }
       await reattempt(root, st, id, role, todo.reason, true, { ownerDecision, queuedRevival }); return;
     }

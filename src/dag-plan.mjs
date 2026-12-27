@@ -3,7 +3,7 @@
 import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { validateDag } from './dag.mjs';
-import { isIntegrationReview } from './dag-tier.mjs';
+import { isIntegrationReview, validatePlanTierPolicy } from './dag-tier.mjs';
 import { loadDesignBaseline, assertNodeDesignSnapshot } from './design-baseline.mjs';
 
 const PLAN_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -13,6 +13,15 @@ export class DesignCoverageError extends Error {
   constructor(code, message, details = {}) {
     super(message);
     this.name = 'DesignCoverageError';
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export class PlanTierPolicyError extends Error {
+  constructor(code, message, details = {}) {
+    super(message);
+    this.name = 'PlanTierPolicyError';
     this.code = code;
     this.details = details;
   }
@@ -140,5 +149,7 @@ export function loadNativePlan({ projectRoot, planId }) {
   if (businessNodes.length >= 2 && businessNodes.length === nodes.length) {
     coverageFail('INTEGRATION_REVIEW_MISSING', `多节点计划必须含整合审阅节点（id=integration-review 或 integration_review: true，只读、files 为空）：当前 ${businessNodes.length} 个业务节点（${businessNodes.map(node => node.id).join('、')}）都没有整合审阅`, { nodes: businessNodes.map(node => node.id) });
   }
+  const tierPolicy = validatePlanTierPolicy(data, nodes);
+  if (!tierPolicy.ok) throw new PlanTierPolicyError(tierPolicy.code, tierPolicy.message, tierPolicy.details);
   return { planId, plan, nodes, productSpec: {}, optionalHighRiskActions: declared, designBaseline };
 }
