@@ -38,6 +38,7 @@ import { saveSessionAttachments, attachmentPrompt } from './session-attachments.
 import { resolveProjectWorkspace } from './projects.mjs';
 import { prepareNativeLauncher } from './native-launcher.mjs';
 import { captureSessionBillingSnapshot } from './billing-snapshot.mjs';
+import { CONTEXT_SOURCES, NATIVE_COMPACT_HOSTS, buildContextUsage, decideManualCompact, normalizeContextUsage, SessionContextError } from './session-context.mjs';
 import { ClaudeUsageCollector, promptBillingUsage } from './provider-usage.mjs';
 import { NativePermissionBridge } from './session-full-access.mjs';
 import { SESSION_TIERS, normalizeExplicitTier, PlatformModelsError } from './platform-models.mjs';
@@ -275,6 +276,7 @@ export function mobileSessionSummaries(sessions = []) {
         busy: session.busy === true,
         mission: projectMobileMission(session.mission),
         ...(session.missionSummary && typeof session.missionSummary === 'object' ? { missionSummary: { ...session.missionSummary } } : {}),
+        ...(session.contextUsage && typeof session.contextUsage === 'object' ? { contextUsage: structuredClone(session.contextUsage) } : {}),
       };
     });
 }
@@ -462,6 +464,33 @@ function passphraseContextNote(outcome) {
   return `\n\n【控制台口令预检已自动建链】服务端已完成口令与项目绑定预检并${outcome.reused ? '幂等复用' : '创建'}唯一根 run ${outcome.runId}（planId=${outcome.planId}，planDigest=${outcome.planDigest}）。同范围零重复授权卡：严禁再次向用户索要执行授权卡（ask）或重复提交 dag.create；直接核对节点派发进展并汇报。`;
 }
 
+/** 纯对象判定（ACP 通知载荷可能缺字段或为数组，先挡住再取键）。 */
+function isPlainObjectValue(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * 会话宿主归一（Spec §2.3 compactMode 分流依据）：codex / claude / antigravity 支持原生
+ * /compact，其余宿主一律返回 ''（诚实「不支持」，绝不猜宿主能力）。
+ *
+ * @param {object} shape - { use, antigravity, platformLabel }
+ * @returns {string}
+ */
+function sessionCompactHost({ use = '', antigravity = false, platformLabel = '' } = {}) {
+  if (antigravity === true) return 'antigravity';
+  const normalized = String(use || '').toLowerCase().trim();
+  if (normalized === 'codex' || normalized === 'claude') return normalized;
+  if (normalized !== 'acp') return normalized;
+  const label = String(platformLabel || '').toLowerCase().trim();
+  return NATIVE_COMPACT_HOSTS.includes(label) ? label : '';
+}
+
+/** billion-context 接线归属：主人手动会话走 userSession，调度/后台走 backgroundTask（Spec §2.1 开关分流）。 */
+function billionContextSessionKind(record, backgroundWorker = false) {
+  if (backgroundWorker === true || record?.backgroundTask === true || record?.kind === 'backgroundTask') return 'backgroundTask';
+  return (record.kind || 'scheduling') === 'scheduling' ? 'backgroundTask' : 'userSession';
+}
+
 function toPublicSession(record) {
   const view = {
     id: record.id,
@@ -491,6 +520,18 @@ function toPublicSession(record) {
     mission: record.mission ? structuredClone(record.mission) : null,
     ...(record.missionSummary ? { missionSummary: { ...record.missionSummary } } : {}),
     ...(record.billingUsage ? { billingUsage: structuredClone(record.billingUsage) } : {}),
+    // 上下文环形指示器（Spec §2.3）：普通/设计会话只读采集，调度会话恒 { applicable: false }。
+    // 无采集记录（存档回放等）时按宿主能力与接线现状诚实回传，绝不编造窗口长度。
+    contextUsage: isPlainObjectValue(record.contextUsage)
+      ? structuredClone(record.contextUsage)
+      : normalizeContextUsage({
+        sessionId: record.id,
+        sessionKind: record.kind || 'scheduling',
+        model: record.reportedModel || record.model || null,
+        host: sessionCompactHost(record),
+        pluginWired: record.billionContextWiring?.wired === true,
+      }),
+    ...(record.billionContextWiring ? { billionContextWiring: { ...record.billionContextWiring } } : {}),
     error: record.error,
     messages: record.messages.map(message => ({ ...message })),
     liveText: record.liveText,
@@ -622,7 +663,7 @@ function defaultLookupMissionPr({ number, repo, cwd }) {
 }
 
 export class SchedulingSessionManager {
-  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, userHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false, summarizeTitle = null, summarizeMission = null, titleTimeoutMs = 8000, sessionPlugins = null, dagService = null, designConfirm = null, consoleDir = null, projectRoots = null, rulesFile = null, dagCreateWaitMs = undefined, missionSummaryQuietMs = MISSION_SUMMARY_QUIET_MS, missionSummaryMaxDeferMs = MISSION_SUMMARY_MAX_DEFER_MS, lookupMissionPr = null } = {}) {
+  constructor({ cwd = REPOSITORY_ROOT, adapterPath = DEFAULT_ADAPTER_PATH, spawnFn = spawn, maxSessions = 6, workerCapacity = null, writableDir = null, archiveRoot = null, now = () => new Date(), settleMs = 1500, codexHomeDir = null, userCodexHome = null, userHome = null, sessionLaunch = null, johariPrompt = buildJohariStartupPrompt, claudeAdapterPath = DEFAULT_CLAUDE_ADAPTER_PATH, claudeModelProbe = probeClaudeModels, hubScheduling, hubReconcileMs = HUB_RECONCILE_INTERVAL_MS, reviewDispatch, optChain, backgroundWorker = false, summarizeTitle = null, summarizeMission = null, titleTimeoutMs = 8000, sessionPlugins = null, dagService = null, designConfirm = null, consoleDir = null, projectRoots = null, rulesFile = null, dagCreateWaitMs = undefined, missionSummaryQuietMs = MISSION_SUMMARY_QUIET_MS, missionSummaryMaxDeferMs = MISSION_SUMMARY_MAX_DEFER_MS, lookupMissionPr = null, billionContextWiring = null, billionContextHealthTimeoutMs = 800 } = {}) {
     this.cwd = path.resolve(cwd);
     this.designConfirm = designConfirm;
     // 本机 worker 容量：只用来把排队原因说准（同会话/同规则/容量满），不参与调度裁定；缺失时界面不编造数字。
@@ -680,6 +721,10 @@ export class SchedulingSessionManager {
     // 管理后台「平台与模型」：kind → { model, tier, label } | null（null = 沿用用户默认模型）。
     this.sessionLaunch = typeof sessionLaunch === 'function' ? sessionLaunch : null;
     this.sessionPlugins = sessionPlugins;
+    // billion-context 会话接线（Spec §4.2）：显式回调优先（测试注入），否则复用插件服务的同名方法。
+    // 未注入 / 代理不健康 / 任何异常都静默降级原样直连，绝不阻塞会话启动。
+    this.billionContextWiring = typeof billionContextWiring === 'function' ? billionContextWiring : null;
+    this.billionContextHealthTimeoutMs = billionContextHealthTimeoutMs;
     this.dagService = dagService;
     this.consoleDir = consoleDir;
     this.projectRoots = projectRoots;
@@ -709,6 +754,118 @@ export class SchedulingSessionManager {
         : (this.runtimeRoot ? loadEnabledAcpMcpServers(this.runtimeRoot, { capabilities }) : []);
     // 按会话绑定插件任务归属，模型伪造 originSessionId 参数也无法跨会话投递。
     return bindNotebooklmSessionEnv(list, sessionId);
+  }
+
+  /**
+   * 为本次子进程解析 billion-context 接线（Spec §4.2：探测超时/代理未就绪一律降级直连）。
+   *
+   * @returns {object|null} { wired, degraded, host, sessionKind, pluginId, installed, enabled, env, extraArgs, degradedReason? } | null（未注入接线服务）
+   */
+  #resolveBillionContextWiring({ use, antigravity, platformLabel, sessionKind, sessionId, baseEnv, backgroundTask = false }) {
+    if (this.sessionPlugins === false) return null;
+    const resolver = this.billionContextWiring
+      || (this.sessionPlugins && typeof this.sessionPlugins.resolveBillionContextWiring === 'function'
+        ? input => this.sessionPlugins.resolveBillionContextWiring(input)
+        : null);
+    const host = sessionCompactHost({ use, antigravity, platformLabel });
+    const kind = billionContextSessionKind({ kind: sessionKind, backgroundTask }, this.backgroundWorker);
+    if (!resolver) return { wired: false, degraded: false, host, sessionKind: kind, reason: '未注入接线服务，原样直连' };
+    try {
+      const wiring = resolver({
+        host,
+        sessionKind: kind,
+        sessionId,
+        env: baseEnv,
+        healthTimeoutMs: this.billionContextHealthTimeoutMs,
+      });
+      if (!isPlainObjectValue(wiring)) return { wired: false, degraded: false, host, sessionKind: kind, reason: '接线返回为空，原样直连' };
+      return {
+        ...wiring,
+        host: String(wiring.host || host || '').toLowerCase().trim(),
+        sessionKind: kind,
+        degraded: wiring.degraded === true,
+      };
+    } catch (error) {
+      // 接线构造任何异常都不阻塞会话启动：降级直连并把原因诚实带回会话视图。
+      return {
+        wired: false, degraded: true, host, sessionKind: kind,
+        degradedReason: safeMessage(error) || '接线失败，已自动跳过直连',
+        env: null, extraArgs: null,
+      };
+    }
+  }
+
+  /** 会话视图 contextUsage 的唯一构造入口（调度会话由 session-context 直接裁定 applicable:false）。 */
+  #contextUsageFor(record, input = {}) {
+    return buildContextUsage({
+      sessionId: record.id,
+      sessionKind: record.kind || 'scheduling',
+      model: record.reportedModel || record.model || null,
+      host: sessionCompactHost(record),
+      pluginWired: record.billionContextWiring?.wired === true,
+      ...input,
+    });
+  }
+
+  #setContextUsage(record, usage) {
+    if (!record || !isPlainObjectValue(usage)) return;
+    record.contextUsage = usage;
+    record.updatedAt = this.now().toISOString();
+  }
+
+  /**
+   * 从 ACP session/update 通知只读采集上下文占用（Spec §2.3 数据源 1 与 2）。
+   * 只认明确字段：缺字段或数值非法就保留上一次诚实值，绝不推算。
+   */
+  #collectAcpContextUsage(record, update = {}) {
+    if (!record || record.hub) return;
+    const kind = String(update?.sessionUpdate || '').toLowerCase();
+    // 数据源 1：ACP 实时 usage_update 的 { used, size }
+    if (kind === 'usage_update' || kind === 'usageupdate') {
+      const payload = isPlainObjectValue(update.usage) ? update.usage : update;
+      const used = Number(payload.used ?? payload.usedTokens);
+      const size = Number(payload.size ?? payload.windowTokens);
+      if (!Number.isFinite(used) || used < 0 || !Number.isFinite(size) || size <= 0) return;
+      this.#setContextUsage(record, this.#contextUsageFor(record, {
+        usedTokens: used,
+        windowTokens: size,
+        model: typeof payload.model === 'string' ? payload.model : null,
+        source: CONTEXT_SOURCES.ACP_USAGE_UPDATE,
+      }));
+      return;
+    }
+    // 数据源 2：Codex token_count / last_token_usage + model_context_window
+    const tokenCount = isPlainObjectValue(update.token_count) ? update.token_count : null;
+    const lastUsage = isPlainObjectValue(update.last_token_usage) ? update.last_token_usage : null;
+    if (!tokenCount && !lastUsage) return;
+    const reported = Number(lastUsage?.total_tokens ?? lastUsage?.input_tokens ?? tokenCount?.total_tokens ?? tokenCount?.input_tokens);
+    if (!Number.isFinite(reported) || reported <= 0) return;
+    const window = Number(update.model_context_window ?? tokenCount?.model_context_window);
+    this.#setContextUsage(record, this.#contextUsageFor(record, {
+      usedTokens: reported,
+      windowTokens: Number.isFinite(window) && window > 0 ? window : null,
+      model: typeof update.model === 'string' ? update.model : null,
+      source: CONTEXT_SOURCES.CODEX_TOKEN_COUNT,
+    }));
+  }
+
+  /** 数据源 3：Claude/Gemini 单轮回报的 input+cache tokens；窗口未知时只置 null，不编造。 */
+  #observeProviderTurnUsage(record, message) {
+    if (!record || record.hub) return;
+    const usage = isPlainObjectValue(message?.usage) ? message.usage : null;
+    if (!usage) return;
+    const reported = Number(usage.input_tokens || 0) + Number(usage.cache_read_input_tokens || 0) + Number(usage.cache_creation_input_tokens || 0);
+    if (!Number.isFinite(reported) || reported <= 0) return;
+    this.#setContextUsage(record, this.#contextUsageFor(record, {
+      usedTokens: reported,
+      model: typeof message?.model === 'string' ? message.model : null,
+      source: CONTEXT_SOURCES.PROVIDER_TURN_REPORT,
+    }));
+  }
+
+  /** 会话当前是否忙碌（手动压缩前置校验；初始化中同样不可压缩，按忙碌诚实拒绝）。 */
+  #isSessionBusy(record) {
+    return record.status === 'running' || record.status === 'initializing';
   }
 
   list({ id } = {}) {
@@ -1292,6 +1449,17 @@ export class SchedulingSessionManager {
     const env = isAntigravityLaunch(launch)
       ? prepareAntigravitySessionEnv(baseChildEnv, { home: this.userHome || process.env.HOME || homedir() })
       : baseChildEnv;
+    // billion-context 接线：代理健康才注入代理环境变量；未就绪/异常一律降级原样直连，不阻塞启动（Spec §4.2）。
+    const billionContextWiringInfo = this.#resolveBillionContextWiring({
+      use, antigravity: isAntigravityLaunch(launch), platformLabel: launch?.platform,
+      sessionKind, sessionId: sessionRecordId, baseEnv: env, backgroundTask: Boolean(workerLaunch),
+    });
+    if (billionContextWiringInfo && billionContextWiringInfo.wired === true && isPlainObjectValue(billionContextWiringInfo.env)) {
+      for (const [key, value] of Object.entries(billionContextWiringInfo.env)) {
+        if (value === undefined || key.startsWith('AGENT_AUTOLOOP_OWNER_KEY') || key.startsWith('AGENT_AUTOLOOP_DEVICE_TOKEN')) continue;
+        env[key] = value;
+      }
+    }
     let record;
     let nativeGuard = null;
     let child;
@@ -1330,6 +1498,10 @@ export class SchedulingSessionManager {
         } else if (use === 'acp') {
           command = [...launch.command, ...(launch.model && !isAntigravityLaunch(launch) ? ['--model', launch.model] : [])];
         } else throw new SchedulingSessionError(`不支持的会话平台类型：${use}`, { status: 400 });
+        // 会话级专用接入参数（Spec §4.3 并发会话隔离）：只在已接线时追加，避免污染直连命令行。
+        if (billionContextWiringInfo?.wired === true && Array.isArray(billionContextWiringInfo.extraArgs)) {
+          command.push(...billionContextWiringInfo.extraArgs.map(String));
+        }
       } catch (error) { await nativeGuard?.close(); throw error; }
       const runtimeValidation = beginRuntimeValidation(launch?.runtimeValidation, this.now());
       const workerProcessGroup = Boolean(workerLaunch || nativeGuard) && process.platform !== 'win32';
@@ -1364,6 +1536,19 @@ export class SchedulingSessionManager {
         platform: launch?.platform || null,
         antigravity: isAntigravityLaunch(launch),
         platformLabel: launch?.label || 'Codex',
+        // billion-context 接线现状（wired/degraded/host）与上下文占用初始值（无上报时 level:'unknown'，不编造窗口）。
+        billionContextWiring: billionContextWiringInfo ? {
+          wired: billionContextWiringInfo.wired === true,
+          degraded: billionContextWiringInfo.degraded === true,
+          host: billionContextWiringInfo.host || null,
+          sessionKind: billionContextWiringInfo.sessionKind || null,
+          pluginId: billionContextWiringInfo.pluginId || 'billion-context',
+          installed: billionContextWiringInfo.installed === true,
+          enabled: billionContextWiringInfo.enabled === true,
+          ...(billionContextWiringInfo.degradedReason ? { degradedReason: billionContextWiringInfo.degradedReason } : {}),
+          ...(billionContextWiringInfo.reason ? { reason: billionContextWiringInfo.reason } : {}),
+        } : null,
+        contextUsage: null,
         model: launch?.model || null,
         runtimeValidation,
         reportedModel: null,
@@ -1407,6 +1592,8 @@ export class SchedulingSessionManager {
         ...((nonSchedulingPassphrase || acpSchedulingPassphrase) ? { passphraseDag: nonSchedulingPassphrase || acpSchedulingPassphrase } : {}),
       };
       this.sessions.set(record.id, record);
+      // 初始诚实值：无任何上报时 windowTokens:null / level:'unknown'，等 ACP 或 provider 回报再刷新。
+      this.#setContextUsage(record, this.#contextUsageFor(record));
       if (record.mission) { try { this.#writeMissionSidecar(record); } catch { /* #persist 稍后再写 */ } }
       if (record.tier || record.explicitTier) { try { this.#writeTierSidecar(record); } catch { /* 存档目录未就绪时忽略 */ } }
     } finally {
@@ -1435,17 +1622,10 @@ export class SchedulingSessionManager {
 
     const touch = note => { record.updatedAt = this.now().toISOString(); return note; };
     const acpClient = client({ name: 'autoloop-console' })
-      .onNotification('_claude/sdkMessage', params => params, notification => {
-        if (record.use === 'claude' && record.status === 'running' && notification?.params?.sessionId === record.sessionId) {
-          record.claudeUsage?.observe(notification.params.message);
-        }
-      })
-      .onRequest(methods.client.session.requestPermission, async request => {
-        touch('permission');
-        return { outcome: await this.#decidePermission(request?.params, record) };
-      })
       .onNotification(methods.client.session.update, notification => {
         const update = notification?.params?.update || {};
+        // 上下文占用只读采集（Spec §2.3 数据源 1/2）：ACP usage_update 与 Codex token_count 都从这里进。
+        this.#collectAcpContextUsage(record, update);
         if (update.sessionUpdate === 'session_info_update' && notification?.params?.sessionId === record.sessionId) {
           if (record.titleFromHost && !record.closed) {
             const title = semanticTaskTitle(update.title);
@@ -1476,6 +1656,22 @@ export class SchedulingSessionManager {
           // 只认新起的 tool_call：tool_call_update 可能在一段文字流式输出中途到达，不能据此断行。
           record.liveTextBreak = true;
         }
+      })
+      .onNotification('_claude/sdkMessage', params => params, notification => {
+        if (record.use === 'claude' && record.status === 'running' && notification?.params?.sessionId === record.sessionId) {
+          record.claudeUsage?.observe(notification.params.message);
+          this.#observeProviderTurnUsage(record, notification.params.message);
+        }
+      })
+      .onNotification('codex/event/token_count', params => params, notification => {
+        const params = notification?.params || {};
+        if (!params.sessionId || params.sessionId === record.sessionId) {
+          this.#collectAcpContextUsage(record, { sessionUpdate: 'token_count', ...params });
+        }
+      })
+      .onRequest(methods.client.session.requestPermission, async request => {
+        touch('permission');
+        return { outcome: await this.#decidePermission(request?.params, record) };
       });
 
     const stream = ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout));
@@ -2020,6 +2216,45 @@ export class SchedulingSessionManager {
     }
     await this.#reconcileHubSession(record, { onlyEventId: eventId, scanPassive: false });
     return toPublicSession(record);
+  }
+
+  /**
+   * 手动压缩会话上下文（Spec §3）：仅普通/设计会话且空闲时可用。
+   *
+   * 决策全部收敛在 session-context 单一权威：调度会话 -> 400 COMPACT_NOT_APPLICABLE；
+   * 已关闭 -> 409 SESSION_CLOSED；忙碌 -> 409 SESSION_BUSY；已接线 billion-context ->
+   * plugin-fold（折叠指令），宿主支持 -> native（/compact），其余 -> 400 COMPACT_UNSUPPORTED。
+   * 通过后复用普通发送链路开新轮执行压缩指令。
+   *
+   * @param {string} sessionId - 会话 id
+   * @param {object} [options] - 透传给 send 的选项（如 attachments）
+   * @returns {Promise<object>} { ok: true, mode, sessionId, host, prompt, contextUsage, session }
+   * @throws {SchedulingSessionError|SessionContextError}
+   */
+  async compactSession(sessionId, options = {}) {
+    const id = String(sessionId || '').trim();
+    const record = this.sessions.get(id);
+    if (!record) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
+    const decision = decideManualCompact({
+      sessionKind: record.kind || 'scheduling',
+      sessionId: id,
+      busy: this.#isSessionBusy(record),
+      status: record.status,
+      pluginWired: record.billionContextWiring?.wired === true,
+      host: sessionCompactHost(record),
+      usage: isPlainObjectValue(record.contextUsage) ? record.contextUsage : null,
+    });
+    // 复用发送链路：空闲会话直接开新轮发送折叠指令或 /compact；send 内会再校验关闭/异常态。
+    const session = await this.send(id, decision.prompt, options);
+    return {
+      ok: true,
+      mode: decision.mode,
+      sessionId: id,
+      host: decision.host,
+      prompt: decision.prompt,
+      contextUsage: session?.contextUsage ?? record.contextUsage ?? null,
+      session,
+    };
   }
 
   async send(id, text, { interrupt = false, attachments = [], passphraseInput, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null, gateAuto = false, ownerMessage = false } = {}) {
@@ -4491,6 +4726,8 @@ ${manifest}`;
       this.#scheduleMissionSummary(record);
     };
     record.promptTurn.then(response => {
+      // 数据源 3：轮次结束回传里若带 usage（部分适配器/代理会附），一并只读采集；没有就保持上次诚实值。
+      this.#observeProviderTurnUsage(record, response);
       record.billingUsage = record.multiplePromptResponses ? null : promptBillingUsage({ use: record.use, sessionId: record.sessionId, response, claude: record.claudeUsage });
       const interrupted = response?.stopReason && response.stopReason !== 'end_turn';
       return finish(interrupted ? '' : record.liveText.trim(), response?.stopReason, null);

@@ -12,6 +12,7 @@ import { nativeFullAccessCapability } from './session-full-access.mjs';
 import { canonicalPlatformId } from './platform-models.mjs';
 import { runtimeValidationContext } from './acp-runtime-validation.mjs';
 import { captureBillingSnapshot } from './billing-snapshot.mjs';
+import { createSessionPluginService } from './session-plugins.mjs';
 import { resolveRunContinuationId } from './pr-review-sweep.mjs';
 
 function dagWorkerRun(config, runId) {
@@ -339,9 +340,29 @@ function resolveEffectiveWorkerParent(manager, root, parentSession, targetProjec
 
 // Private to one console lifetime: no transcript is accepted from a client or exposed as a resume API.
 export class ConsoleWorkerRequests {
-  constructor(manager, { contextFile = null, handoffPolicy = {}, now = () => Date.now() } = {}) { this.manager = manager; this.contextFile = contextFile; this.handoffPolicy = handoffPolicy; this.now = now; this.requests = new Map(); }
+  constructor(manager, { contextFile = null, handoffPolicy = {}, now = () => Date.now() } = {}) { this.manager = manager; this.contextFile = contextFile; this.handoffPolicy = handoffPolicy; this.now = now; this.requests = new Map(); this.backgroundWiring = null; }
+
+  // 后台 worker 进程的管理器默认没有接线服务：从 config.root 构造一次 sessionPlugins 接线，
+  // 后台任务即按 applyToBackgroundTasks 分流（Spec §4.2）；代理不健康时 resolver 内部自动降级直连，绝不阻塞。
+  #ensureBackgroundWiring(config) {
+    const manager = this.manager;
+    if (manager?.backgroundWorker !== true || this.backgroundWiring || manager.sessionPlugins || manager.billionContextWiring) return;
+    try {
+      // config 已带接线服务时优先复用，避免另建实例多一份 proxyManager；
+      // AGENT_AUTOLOOP_HOME 指向 config.root，确保隔离运行目录能读到自己的 billion-context config.json。
+      const env = { ...process.env, ...(config?.root ? { AGENT_AUTOLOOP_HOME: config.root } : {}) };
+      const reused = config?.sessionPlugins;
+      this.backgroundWiring = typeof reused?.resolveBillionContextWiring === 'function'
+        ? reused
+        : createSessionPluginService({ root: config?.root || null, env });
+      manager.billionContextWiring = input => this.backgroundWiring.resolveBillionContextWiring(input);
+    } catch (error) {
+      console.error(`[console-acp-worker] billion-context 接线服务不可用，后台任务原样直连：${error?.message || error}`);
+    }
+  }
 
   start(config, body) {
+    this.#ensureBackgroundWiring(config);
     const id = requestIdentity(body.requestId);
     let prior = body.resume ? this.requests.get(body.resume) : null;
     if (body.resume && !prior && config.root) {

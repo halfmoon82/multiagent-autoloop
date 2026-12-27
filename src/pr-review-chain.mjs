@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { TIERS, isSensitiveFile, nodeTier } from './dag-tier.mjs';
+import { sanitizeCompressedOutput } from './plugins/billion-context/sanitize.mjs';
 import { fileURLToPath } from 'node:url';
 
 export const REVIEW_RULE = 'PR独立审阅';
@@ -281,7 +282,8 @@ function verdictAtTail(text) {
 }
 
 export function parseReviewVerdict(summary) {
-  const text = String(summary ?? '').trim();
+  // 先净化 billion-context 压缩提示行，避免夹带行干扰首行结论判定与末尾 TRAILING_RECEIPT 剥离。
+  const text = sanitizeCompressedOutput(String(summary ?? '')).trim();
   const lines = text.split('\n').map(part => part.trim());
   const first = lines[0] ?? '';
   // 顺序：协议规定的首行 → 开头几行里独立成行的结论 → 全文末尾（允许任意长的前置叙述）。
@@ -299,7 +301,7 @@ export function parseReviewVerdict(summary) {
 
 /** 输出尾部片段（认不出结论时随回传附上，便于判断模型到底说了什么）。 */
 export function summaryTail(summary, maxChars = 400) {
-  const chars = [...String(summary ?? '').trim()];
+  const chars = [...sanitizeCompressedOutput(String(summary ?? '')).trim()];
   return chars.length > maxChars ? `…${chars.slice(-(maxChars - 1)).join('')}` : chars.join('');
 }
 
@@ -307,7 +309,7 @@ export function summaryTail(summary, maxChars = 400) {
  * 从审阅/返工轮输出的正文（去掉第一行结论）提取 findings / 原因摘要，用于 #778 回传兜底与返工事件附带。
  */
 export function extractFindingsSummary(summary, maxChars = 1200) {
-  const lines = String(summary ?? '').trim().split(/\r?\n/);
+  const lines = sanitizeCompressedOutput(String(summary ?? '')).trim().split(/\r?\n/);
   if (lines.length <= 1) return '';
   const body = lines.slice(1).join('\n').trim();
   if (!body) return '';

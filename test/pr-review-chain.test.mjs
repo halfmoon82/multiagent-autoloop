@@ -635,3 +635,18 @@ test('自愈：连续僵死达上限后停止自动重试并唤醒作者会话�
   const state = JSON.parse(readFileSync(path.join(f.root, SWEEP_STATE_FILE), 'utf8'));
   assert.equal(state.prs['#fix/x'].stuck, true);
 });
+
+// 回归：审阅结论前后夹带 billion-context 压缩提示行时，结论解析与末尾回执剥离不受影响。
+test('parseReviewVerdict and summaryTail tolerate billion-context compressed hint lines around the verdict', () => {
+  const summary = [
+    '📦 [ACP] Compressed 4200->600 tokens',
+    'VERDICT: CLEAN (P0=0 P1=0 P2=0)',
+    '正文：实现符合设计，无阻塞问题。',
+    '```agent-autoloop',
+    '{"action": "pr_comment", "summary": "ok"}',
+    '```',
+  ].join('\n');
+  const verdict = parseReviewVerdict(summary);
+  assert.equal(verdict.kind, 'clean', '夹带压缩行时仍须解析出 CLEAN（P0=0 P1=0 P2=0）');
+  assert.ok(!summaryTail(summary).includes('📦 [ACP] Compressed'), 'summaryTail 不得含压缩提示行');
+});

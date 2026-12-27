@@ -30,6 +30,7 @@ import { reconcile, syncPrompt, createSyncState } from '../mobile/src/features/d
 import { classifySessionRequest } from './session-classify.mjs';
 import { SchedulingSessionError } from './scheduling-session.mjs';
 import { SessionPluginError } from './session-plugins.mjs';
+import { SessionContextError } from './session-context.mjs';
 import { DagServiceError, createDagBounded } from './dag-service.mjs';
 import { delegateOpenCard, resolveDelegateProject, resolveProjectFromRunCwd, CardDelegateError } from './card-delegate.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
@@ -88,6 +89,12 @@ function withArtifactMeta(artifact) {
 export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'session-plugins', method: 'GET', pattern: /^\/api\/mobile\/session-plugins$/ },
   { key: 'session-plugins-scan-local', method: 'GET', pattern: /^\/api\/mobile\/session-plugins\/scan-local$/ },
+  // 官方插件市场 billion-context（Spec §3）：设备端与网页端同一服务方法，仅白名单与门禁不同。
+  { key: 'session-plugins-marketplace', method: 'GET', pattern: /^\/api\/mobile\/session-plugins\/marketplace$/ },
+  { key: 'session-plugins-marketplace-install', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/billion-context\/install$/ },
+  { key: 'session-plugins-marketplace-settings', method: 'PATCH', pattern: /^\/api\/mobile\/session-plugins\/billion-context\/settings$/ },
+  { key: 'session-plugins-marketplace-restart', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/billion-context\/restart$/ },
+  { key: 'session-plugins-marketplace-uninstall', method: 'DELETE', pattern: /^\/api\/mobile\/session-plugins\/billion-context$/ },
   { key: 'session-plugins-import-local', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/import-local$/ },
   { key: 'session-plugins', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/(enabled|discover|panel|call|reconnect)$/ },
   { key: 'card-answer', method: 'POST', pattern: /^\/api\/mobile\/cards\/([^/]+)\/answer$/ },
@@ -120,6 +127,7 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'session-platforms', method: 'GET', pattern: /^\/api\/mobile\/session-platforms$/ },
   { key: 'session-create', method: 'POST', pattern: /^\/api\/mobile\/sessions$/ },
   { key: 'session-close', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/close$/ },
+  { key: 'session-compact', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/compact$/ },
   { key: 'session-switch-platform', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/switch-platform$/ },
   { key: 'session-approve-plan', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/approve-plan$/ },
   { key: 'session-upgrade', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/upgrade$/ },
@@ -172,6 +180,15 @@ function validate(req, needsJson) {
   }
   return null;
 }
+
+// 压缩失败（Spec §3）：SessionContextError 的 message 就是给用户看的中文文案，按 code 保留可读文案；
+// code 供 App 区分 COMPACT_NOT_APPLICABLE / SESSION_BUSY / COMPACT_UNSUPPORTED / SESSION_CLOSED。
+const COMPACT_ERROR_TEXT = Object.freeze({
+  COMPACT_NOT_APPLICABLE: '调度会话不支持手动压缩',
+  SESSION_BUSY: '会话正在执行，请等本轮结束后再压缩',
+  COMPACT_UNSUPPORTED: '当前平台不支持压缩，且未启用 billion-context 插件',
+  SESSION_CLOSED: '会话已关闭，无法压缩',
+});
 
 // 只向客户端返回固定的用户可读文案，绝不回显 Hub 错误体、堆栈或内部配置。
 const SAFE_ERRORS = Object.freeze({
@@ -246,7 +263,9 @@ function writeError(res, error) {
       ...(error.remote !== undefined ? { remote: error.remote } : {}),
     }
     : {};
-  jsonResponse(res, status, { error: error instanceof WriteError ? error.message : passthrough || (SAFE_ERRORS[status] || '操作暂时不可用，请稍后重试'), ...projectFields });
+  // 插件与上下文压缩错误保留稳定 code（与网页端 /api/session-plugins、/compact 同口径），供 App 分类展示。
+  const typedCode = (error instanceof SessionPluginError || error instanceof SessionContextError) && error.code ? { code: error.code } : {};
+  jsonResponse(res, status, { error: error instanceof WriteError ? error.message : passthrough || (SAFE_ERRORS[status] || '操作暂时不可用，请稍后重试'), ...projectFields, ...typedCode });
 }
 
 // 关键操作审计：来源设备、时间、结果由设备台账写入。成功路径写失败要报错（不吞为成功）；
@@ -1325,6 +1344,47 @@ async function sessionPluginsRoute(req, res, url, route, ctx, body) {
   }
 }
 
+// 官方插件市场 billion-context（Spec §3）：设备端与网页 /api/session-plugins/marketplace 系列同一服务方法，
+// 仅白名单与门禁不同；SessionPluginError 保留稳定 code 供 App 分类展示。
+async function sessionPluginsMarketplaceRoute(req, res, route, ctx, body) {
+  const service = ctx.config.sessionPlugins;
+  if (!service) fail(503, '会话插件通道不可用');
+  try {
+    if (route.key === 'session-plugins-marketplace') return jsonResponse(res, 200, { plugins: service.listMarketplace() });
+    if (route.key === 'session-plugins-marketplace-install') return jsonResponse(res, 200, await service.installMarketplacePlugin('billion-context', body));
+    if (route.key === 'session-plugins-marketplace-settings') return jsonResponse(res, 200, await service.updateMarketplacePluginSettings('billion-context', body));
+    if (route.key === 'session-plugins-marketplace-restart') return jsonResponse(res, 200, await service.restartMarketplacePlugin('billion-context'));
+    return jsonResponse(res, 200, await service.uninstallMarketplacePlugin('billion-context', body));
+  } catch (error) {
+    if (error instanceof SessionPluginError) {
+      return jsonResponse(res, error.status || 400, { error: SAFE_ERRORS[error.status] || '插件操作失败，请重新连接', ...(error.code ? { code: error.code } : {}) });
+    }
+    throw error;
+  }
+}
+
+// 手动上下文压缩（Spec §2.3）：与网页 /api/scheduling-sessions/:id/compact 同一 sessions.compactSession。
+// SessionContextError 的 status/code 原样回给 App，用于区分 COMPACT_NOT_APPLICABLE / SESSION_BUSY / COMPACT_UNSUPPORTED / SESSION_CLOSED。
+async function sessionCompactRoute(req, res, url, route, ctx, body) {
+  const sessions = ctx.config.schedulingSessions;
+  if (!sessions || typeof sessions.compactSession !== 'function') fail(503, '会话通道不可用');
+  const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
+  if (!id) fail(404);
+  const fields = { sessionId: id, sourceDeviceId: ctx.device.id };
+  try {
+    const result = await sessions.compactSession(id, body || {});
+    audit(ctx, req, 'session.compact', fields);
+    return jsonResponse(res, 200, { ok: true, ...result });
+  } catch (error) {
+    if (error instanceof SessionContextError) {
+      auditFailure(ctx, req, 'session.compact', { ...fields, reason: String(error.code || '') });
+      return jsonResponse(res, error.status || 400, { ok: false, error: COMPACT_ERROR_TEXT[error.code] || error.message, code: error.code });
+    }
+    auditFailure(ctx, req, 'session.compact', fields);
+    throw error;
+  }
+}
+
 // 实际业务处理；由同步 handleMobileWrite 以 fire-and-forget 方式调用，自行捕获全部错误。
 async function executeWrite(route, req, res, url, ctx) {
   try {
@@ -1332,7 +1392,9 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'session-plugins-scan-local' || route.key === 'session-plugins-import-local') {
       return await sessionPluginsLocalRoute(req, res, route, ctx, body);
     }
+    if (route.key.startsWith('session-plugins-marketplace')) return await sessionPluginsMarketplaceRoute(req, res, route, ctx, body);
     if (route.key === 'session-plugins') return await sessionPluginsRoute(req, res, url, route, ctx, body);
+    if (route.key === 'session-compact') return await sessionCompactRoute(req, res, url, route, ctx, body);
     if (route.key === 'sync') return await syncRoute(req, res, url, ctx, body);
     if (route.key === 'card-answer' || route.key === 'card-authorize') return await cardWrite(route, req, res, url, ctx, body);
     if (route.key === 'card-resolve') return await cardResolveRoute(req, res, url, route, ctx, body);

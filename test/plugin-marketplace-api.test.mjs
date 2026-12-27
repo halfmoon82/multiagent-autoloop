@@ -1,0 +1,406 @@
+// 官方插件市场 billion-context 端到端 HTTP 测试（Spec §2.2 / §2.3 / §3 / §4）：
+// 真实 createSessionPluginService（注入假 installer / 假 proxyManager）+ 真实 SchedulingSessionManager
+// （假 ACP 子进程）+ 真实 createConsoleServer HTTP，覆盖网页 6 条市场路由、compact 双路径分流
+// 与手机端 /api/mobile/* 6 条穿透路由的设备鉴权门禁。全离线：临时目录 + 假安装器，绝不触碰真实家目录。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { PassThrough } from 'node:stream';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { createConsoleServer } from '../src/server.mjs';
+import { createSessionPluginService } from '../src/session-plugins.mjs';
+import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
+import { createDeviceStore } from '../src/device-auth.mjs';
+import { close, listen } from './helpers.mjs';
+import { fixtureProject } from './session-project-fixture.mjs';
+
+const webHeaders = { 'content-type': 'application/json', 'x-console-request': '1' };
+const MARKETPLACE_BASE = '/api/session-plugins/billion-context';
+
+const jsonLine = value => `${JSON.stringify(value)}\n`;
+
+// 假 ACP 子进程：initialize / session/new / prompt 全链路可回包，replyDelay 控制忙碌窗口。
+function createFakeAcp({ replyDelay = 5, getReply = () => '收到。' } = {}) {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const sentPrompts = [];
+  const proc = { stdin, stdout, stderr, pid: 4242, kill() { stdout.end(); } };
+  let buffer = '';
+  const respond = (request, result) => stdout.write(jsonLine({ jsonrpc: '2.0', id: request.id, result }));
+  stdin.on('data', chunk => {
+    buffer += chunk.toString();
+    let newline;
+    while ((newline = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, newline);
+      buffer = buffer.slice(newline + 1);
+      if (!line.trim()) continue;
+      const request = JSON.parse(line);
+      if (request.method === 'initialize') {
+        respond(request, { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { prompt: true } }, agentInfo: { name: 'fake-codex', version: '0' } });
+      } else if (request.method === 'session/new') {
+        respond(request, { sessionId: 'fake-session' });
+      } else if (request.method === 'session/set_mode' || request.method === 'session/close' || request.method === 'session/cancel') {
+        respond(request, {});
+      } else if (request.method === 'session/set_config_option') {
+        respond(request, { configOptions: [{ id: request.params.configId, currentValue: request.params.value }] });
+      } else if (request.method === 'session/prompt') {
+        const text = request.params.prompt.map(block => block.text || '').join('');
+        sentPrompts.push(text);
+        const reply = String(getReply(text) ?? '');
+        setTimeout(() => {
+          if (stdout.writableEnded) return;
+          if (reply) {
+            stdout.write(jsonLine({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'fake-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } } } }));
+          }
+          respond(request, { stopReason: 'end_turn' });
+        }, replyDelay);
+      } else if (request.method === '_session/steering') {
+        respond(request, {});
+      }
+    }
+  });
+  return { proc, sentPrompts };
+}
+
+// 假安装器：在隔离目录写 fake package.json + 可执行 bin，绝不联网、绝不动 npm。
+function makeFakeInstaller(installCalls) {
+  return async ({ pluginDir, binDir, version }) => {
+    installCalls.push({ pluginDir, version });
+    writeFileSync(path.join(pluginDir, 'package.json'), JSON.stringify({ name: 'billion-context', version: String(version) }, null, 2));
+    mkdirSync(binDir, { recursive: true });
+    const bin = path.join(binDir, 'billion-context');
+    writeFileSync(bin, '#!/bin/sh\nexit 0\n');
+    chmodSync(bin, 0o755);
+  };
+}
+
+// 假代理管理器：记录每次调用，健康状态随 start/stop/restart 翻转。
+function makeFakeProxyManager() {
+  const state = { running: false, start: 0, restart: 0, stop: 0, healthReads: 0 };
+  const health = () => ({
+    status: state.running ? 'healthy' : 'stopped',
+    reason: null,
+    checkedAt: new Date().toISOString(),
+    pid: state.running ? 4242 : null,
+    port: 39217,
+  });
+  return {
+    state,
+    async start() { state.start += 1; state.running = true; return { ok: true, health: health() }; },
+    async restart() { state.restart += 1; state.running = true; return { ok: true, health: health() }; },
+    async stop() { state.stop += 1; state.running = false; return { ok: true }; },
+    getHealth() { state.healthReads += 1; return health(); },
+    getPid() { return state.running ? 4242 : null; },
+    getPort() { return 39217; },
+    isRunning() { return state.running; },
+  };
+}
+
+async function waitFor(predicate, timeout = 4000) {
+  const startedAt = Date.now();
+  while (!predicate()) {
+    if (Date.now() - startedAt > timeout) throw new Error('等待条件超时');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
+// 完整测试台：临时 AGENT_AUTOLOOP_HOME + 注入 DI 的插件服务 + 真实会话管理器 + 真实 HTTP 服务。
+function makeHarness(t, { managerOptions = {}, replyDelay = 5 } = {}) {
+  const tmpRoot = mkdtempSync(path.join(tmpdir(), 'marketplace-api-'));
+  const pluginDir = path.join(tmpRoot, 'plugins', 'billion-context');
+  const installCalls = [];
+  const proxy = makeFakeProxyManager();
+  const sessionPlugins = createSessionPluginService({
+    root: tmpRoot,
+    env: { AGENT_AUTOLOOP_HOME: tmpRoot },
+    billionContextInstaller: makeFakeInstaller(installCalls),
+    billionContextProxyManager: proxy,
+    billionContextPluginDir: pluginDir,
+  });
+  const fakes = [];
+  const manager = new SchedulingSessionManager({
+    archiveRoot: tmpRoot,
+    hubScheduling: false,
+    reviewDispatch: false,
+    sessionPlugins,
+    spawnFn: () => { const fake = createFakeAcp({ replyDelay }); fakes.push(fake); return fake.proc; },
+    ...managerOptions,
+  });
+  const deviceAuth = createDeviceStore({ file: path.join(tmpRoot, 'device-auth.json') });
+  const { deviceToken } = deviceAuth.bindDevice({
+    token: deviceAuth.createBinding('admin').token,
+    name: '测试手机',
+    platform: 'harmony',
+  });
+  const rulesFile = path.join(tmpRoot, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
+  const server = createConsoleServer({
+    host: '127.0.0.1',
+    ownerKey: 'server-secret',
+    root: tmpRoot,
+    rulesFile,
+    projectRoots: [tmpRoot],
+    sessionPlugins,
+    deviceAuth,
+  }, manager);
+  t.after(async () => {
+    try { await close(server); } catch { /* 忽略回收异常 */ }
+    try { manager.dispose(); } catch { /* 忽略回收异常 */ }
+    try { await sessionPlugins.close(); } catch { /* 忽略回收异常 */ }
+    rmSync(tmpRoot, { recursive: true, force: true });
+  });
+  return {
+    tmpRoot,
+    pluginDir,
+    installCalls,
+    proxy,
+    sessionPlugins,
+    manager,
+    fakes,
+    deviceToken,
+    server,
+    base: await0(listen(server)),
+    mobileHeaders(token = deviceToken) {
+      return { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token };
+    },
+    async startSession(kind = 'normal', prompt = '开工', { waitIdle = true } = {}) {
+      const project = fixtureProject(`mp-${kind}-${Math.random().toString(36).slice(2, 8)}`);
+      const { id } = await manager.start({ kind, project, prompt });
+      await waitFor(() => waitIdle
+        ? manager.list({ id })[0]?.status === 'idle'
+        : ['idle', 'running'].includes(manager.list({ id })[0]?.status));
+      return id;
+    },
+  };
+}
+
+// listen() 是异步的：用一个占位 promise 让 harness 构造保持同步（调用方 await base）。
+function await0(promise) { return promise; }
+
+const webCall = async (base, method, url, body) => {
+  const response = await fetch(`${base}${url}`, {
+    method,
+    headers: webHeaders,
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  return { status: response.status, body: await response.json().catch(() => null) };
+};
+
+const mobileCall = async (base, method, url, body, token) => {
+  const headers = { 'x-console-request': '1' };
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  if (token !== undefined) headers['x-device-token'] = token;
+  const response = await fetch(`${base}${url}`, {
+    method,
+    headers,
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  return { status: response.status, body: await response.json().catch(() => null) };
+};
+
+test('GET /api/session-plugins/marketplace 返回 notebooklm + billion-context，NotebookLM 既有端点零回归', async t => {
+  const h = makeHarness(t);
+  const base = await h.base;
+  const marketplace = await webCall(base, 'GET', '/api/session-plugins/marketplace');
+  assert.equal(marketplace.status, 200);
+  const ids = (marketplace.body.plugins || []).map(item => item.id);
+  assert.deepEqual(ids.slice().sort(), ['billion-context', 'notebooklm']);
+  const bc = marketplace.body.plugins.find(item => item.id === 'billion-context');
+  assert.equal(bc.installed, false);
+  assert.deepEqual(bc.supportedHosts, ['codex', 'claude', 'antigravity']);
+
+  // NotebookLM 既有端点：列表 + 本机扫描保持原契约，未装市场插件不影响。
+  const list = await webCall(base, 'GET', '/api/session-plugins');
+  assert.equal(list.status, 200);
+  assert.ok(Array.isArray(list.body.plugins));
+  const scan = await webCall(base, 'GET', '/api/session-plugins/scan-local');
+  assert.equal(scan.status, 200);
+  assert.ok(scan.body);
+});
+
+test('未勾选同意 400 CONSENT_REQUIRED；未安装改设置 409 NOT_INSTALLED', async t => {
+  const h = makeHarness(t);
+  const base = await h.base;
+  const refused = await webCall(base, 'POST', `${MARKETPLACE_BASE}/install`, {});
+  assert.equal(refused.status, 400);
+  assert.equal(refused.body.code, 'CONSENT_REQUIRED');
+  assert.equal(h.installCalls.length, 0, '未同意绝不落盘安装');
+
+  const settings = await webCall(base, 'PATCH', `${MARKETPLACE_BASE}/settings`, { enabled: true });
+  assert.equal(settings.status, 409);
+  assert.equal(settings.body.code, 'NOT_INSTALLED');
+
+  const restart = await webCall(base, 'POST', `${MARKETPLACE_BASE}/restart`);
+  assert.equal(restart.status, 409);
+  assert.equal(restart.body.code, 'NOT_INSTALLED');
+});
+
+test('勾选同意后安装：三层开关默认全开 + 代理启动；改设置停/启代理；restart 回健康；卸载幂等停代理', async t => {
+  const h = makeHarness(t);
+  const base = await h.base;
+
+  const installed = await webCall(base, 'POST', `${MARKETPLACE_BASE}/install`, { consentAccepted: true });
+  assert.equal(installed.status, 200);
+  assert.equal(installed.body.installed, true);
+  assert.equal(installed.body.plugin.installed, true);
+  assert.deepEqual(h.installCalls.map(call => call.pluginDir), [h.pluginDir]);
+  assert.equal(h.proxy.state.start, 1, '安装成功后立即启动代理');
+  assert.equal(installed.body.proxyHealth.status, 'healthy');
+  assert.ok(existsSync(path.join(h.pluginDir, 'config.json')), '安装配置必须落隔离目录');
+
+  const background = await webCall(base, 'PATCH', `${MARKETPLACE_BASE}/settings`, { applyToBackgroundTasks: false });
+  assert.equal(background.status, 200);
+
+  const stopped = await webCall(base, 'PATCH', `${MARKETPLACE_BASE}/settings`, { enabled: false });
+  assert.equal(stopped.status, 200);
+  assert.equal(h.proxy.state.stop, 1, '关总开关立即停代理');
+
+  const started = await webCall(base, 'PATCH', `${MARKETPLACE_BASE}/settings`, { enabled: true });
+  assert.equal(started.status, 200);
+  assert.ok(h.proxy.state.start >= 2, '开总开关重新启代理');
+
+  const restarted = await webCall(base, 'POST', `${MARKETPLACE_BASE}/restart`);
+  assert.equal(restarted.status, 200);
+  assert.equal(restarted.body.proxyHealth.status, 'healthy');
+  assert.equal(h.proxy.state.restart, 1);
+
+  const removed = await webCall(base, 'DELETE', MARKETPLACE_BASE, {});
+  assert.equal(removed.status, 200);
+  assert.equal(removed.body.installed, false);
+  assert.ok(h.proxy.state.stop >= 2, '卸载必须停代理');
+  assert.ok(!existsSync(path.join(h.pluginDir, 'config.json')), '卸载删除接线配置');
+
+  // 幂等：重复卸载仍 200 且 installed=false
+  const again = await webCall(base, 'DELETE', MARKETPLACE_BASE, {});
+  assert.equal(again.status, 200);
+  assert.equal(again.body.installed, false);
+});
+
+test('POST /api/scheduling-sessions/:id/compact：调度 400 / 忙碌 409 / 不支持 400 / 未装走 native', async t => {
+  const h = makeHarness(t);
+  const base = await h.base;
+
+  // 调度会话：手动压缩不适用
+  const schedulingId = await h.startSession('scheduling', '按规则推进调度');
+  const notApplicable = await webCall(base, 'POST', `/api/scheduling-sessions/${encodeURIComponent(schedulingId)}/compact`, {});
+  assert.equal(notApplicable.status, 400);
+  assert.equal(notApplicable.body.code, 'COMPACT_NOT_APPLICABLE');
+
+  // 忙碌会话：409 SESSION_BUSY
+  const busyHarness = makeHarness(t, { replyDelay: 400 });
+  const busyBase = await busyHarness.base;
+  const busyId = await busyHarness.startSession('normal', '开工', { waitIdle: false });
+  await waitFor(() => busyHarness.manager.list({ id: busyId })[0]?.status === 'running');
+  const busy = await webCall(busyBase, 'POST', `/api/scheduling-sessions/${encodeURIComponent(busyId)}/compact`, {});
+  assert.equal(busy.status, 409);
+  assert.equal(busy.body.code, 'SESSION_BUSY');
+
+  // 非原生宿主且未装插件：400 COMPACT_UNSUPPORTED
+  const unsupportedHarness = makeHarness(t, {
+    managerOptions: {
+      sessionLaunch: () => ({ use: 'acp', label: 'WorkBuddy', platform: 'workbuddy', command: [process.execPath, '-e', ''] }),
+    },
+  });
+  const unsupportedBase = await unsupportedHarness.base;
+  const unsupportedId = await unsupportedHarness.startSession('normal', '开工');
+  const unsupported = await webCall(unsupportedBase, 'POST', `/api/scheduling-sessions/${encodeURIComponent(unsupportedId)}/compact`, {});
+  assert.equal(unsupported.status, 400);
+  assert.equal(unsupported.body.code, 'COMPACT_UNSUPPORTED');
+
+  // 未装插件、宿主支持原生：走 native /compact
+  const native = await webCall(base, 'POST', `/api/scheduling-sessions/${encodeURIComponent(await h.startSession('normal', '开工'))}/compact`, {});
+  assert.equal(native.status, 200);
+  assert.equal(native.body.mode, 'native');
+  assert.equal(native.body.prompt, '/compact');
+});
+
+test('安装并启用插件后新开会话走 plugin-fold（发送含 compress 的折叠指令）', async t => {
+  const h = makeHarness(t);
+  const base = await h.base;
+  const installed = await webCall(base, 'POST', `${MARKETPLACE_BASE}/install`, { consentAccepted: true });
+  assert.equal(installed.status, 200);
+
+  const id = await h.startSession('normal', '开工');
+  const folded = await webCall(base, 'POST', `/api/scheduling-sessions/${encodeURIComponent(id)}/compact`, {});
+  assert.equal(folded.status, 200);
+  assert.equal(folded.body.mode, 'plugin-fold');
+  assert.match(folded.body.prompt, /compress/);
+  await waitFor(() => h.fakes.some(fake => fake.sentPrompts.some(text => text.includes('compress'))));
+});
+
+test('手机端 6 条市场/压缩路由：无设备令牌被拒，合法令牌全链路放行', async t => {
+  const h = makeHarness(t);
+  const base = await h.base;
+
+  // 无 x-device-token：全部 401/403，绝不放行
+  for (const [method, url] of [
+    ['GET', '/api/mobile/session-plugins/marketplace'],
+    ['POST', '/api/mobile/session-plugins/billion-context/install'],
+    ['PATCH', '/api/mobile/session-plugins/billion-context/settings'],
+    ['POST', '/api/mobile/session-plugins/billion-context/restart'],
+    ['DELETE', '/api/mobile/session-plugins/billion-context'],
+  ]) {
+    const refused = await mobileCall(base, method, url, method === 'GET' ? undefined : {}, undefined);
+    assert.ok([401, 403].includes(refused.status), `${method} ${url} 必须被设备门禁拒绝，实际 ${refused.status}`);
+  }
+
+  // 合法设备令牌：市场列表
+  const marketplace = await mobileCall(base, 'GET', '/api/mobile/session-plugins/marketplace', undefined, h.deviceToken);
+  assert.equal(marketplace.status, 200);
+  assert.deepEqual(marketplace.body.plugins.map(item => item.id).sort(), ['billion-context', 'notebooklm']);
+
+  // 安装：未同意 400，同意后 200
+  const refusedInstall = await mobileCall(base, 'POST', '/api/mobile/session-plugins/billion-context/install', {}, h.deviceToken);
+  assert.equal(refusedInstall.status, 400);
+  assert.equal(refusedInstall.body.code, 'CONSENT_REQUIRED');
+  const installed = await mobileCall(base, 'POST', '/api/mobile/session-plugins/billion-context/install', { consentAccepted: true }, h.deviceToken);
+  assert.equal(installed.status, 200);
+  assert.equal(installed.body.installed, true);
+  assert.equal(h.proxy.state.start >= 1, true);
+
+  // 设置：改后台开关 + 停/启代理
+  const background = await mobileCall(base, 'PATCH', '/api/mobile/session-plugins/billion-context/settings', { applyToBackgroundTasks: false }, h.deviceToken);
+  assert.equal(background.status, 200);
+  const off = await mobileCall(base, 'PATCH', '/api/mobile/session-plugins/billion-context/settings', { enabled: false }, h.deviceToken);
+  assert.equal(off.status, 200);
+  assert.ok(h.proxy.state.stop >= 1);
+  const on = await mobileCall(base, 'PATCH', '/api/mobile/session-plugins/billion-context/settings', { enabled: true }, h.deviceToken);
+  assert.equal(on.status, 200);
+
+  // 重启：回最新健康
+  const restart = await mobileCall(base, 'POST', '/api/mobile/session-plugins/billion-context/restart', {}, h.deviceToken);
+  assert.equal(restart.status, 200);
+  assert.equal(restart.body.proxyHealth.status, 'healthy');
+  assert.equal(h.proxy.state.restart, 1);
+
+  // 压缩：调度会话 400 COMPACT_NOT_APPLICABLE；普通会话 200 plugin-fold（安装后新会话）
+  const schedulingId = await h.startSession('scheduling', '按规则推进调度');
+  const notApplicable = await mobileCall(base, 'POST', `/api/mobile/sessions/${encodeURIComponent(schedulingId)}/compact`, {}, h.deviceToken);
+  assert.equal(notApplicable.status, 400);
+  assert.equal(notApplicable.body.code, 'COMPACT_NOT_APPLICABLE');
+  const normalId = await h.startSession('normal', '开工');
+  const compact = await mobileCall(base, 'POST', `/api/mobile/sessions/${encodeURIComponent(normalId)}/compact`, {}, h.deviceToken);
+  assert.equal(compact.status, 200);
+  assert.equal(compact.body.ok, true);
+  assert.equal(compact.body.mode, 'plugin-fold');
+
+  // 卸载：停代理、幂等
+  const removed = await mobileCall(base, 'DELETE', '/api/mobile/session-plugins/billion-context', {}, h.deviceToken);
+  assert.equal(removed.status, 200);
+  assert.equal(removed.body.installed, false);
+  const again = await mobileCall(base, 'DELETE', '/api/mobile/session-plugins/billion-context', {}, h.deviceToken);
+  assert.equal(again.status, 200);
+  assert.equal(again.body.installed, false);
+});
+
+test('未安装插件的会话在手机端走 native /compact 路径', async t => {
+  const h = makeHarness(t);
+  const base = await h.base;
+  const id = await h.startSession('normal', '开工');
+  const compact = await mobileCall(base, 'POST', `/api/mobile/sessions/${encodeURIComponent(id)}/compact`, {}, h.deviceToken);
+  assert.equal(compact.status, 200);
+  assert.equal(compact.body.mode, 'native');
+  assert.equal(compact.body.prompt, '/compact');
+});

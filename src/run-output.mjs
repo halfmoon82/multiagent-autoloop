@@ -4,6 +4,7 @@
 // 调用方退回中台 summary。不执行、不改写执行目录里的任何东西。
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { sanitizeCompressedOutput } from './plugins/billion-context/sanitize.mjs';
 
 export const MAX_FINAL_MESSAGE_CHARS = 8000;
 // 与上游 worker/contract.ts 的 BLOCK 同口径：只认行首的 ```agent-autoloop 代码块，正文里顺带提到的不误删。
@@ -41,7 +42,8 @@ export function finalMessageFromStdout(text) {
 
 /** 去掉回执代码块（结构化动作给中台用，不是给人看的），并收敛空行与长度。 */
 export function cleanFinalMessage(text, max = MAX_FINAL_MESSAGE_CHARS) {
-  const cleaned = String(text ?? '').replace(RECEIPT_BLOCK, '').replace(/\n{3,}/g, '\n\n').trim();
+  // 先剥掉 billion-context 压缩状态提示行（代码块之外），再剥回执块——避免提示行打断 ``` 围栏配对。
+  const cleaned = sanitizeCompressedOutput(String(text ?? '')).replace(RECEIPT_BLOCK, '').replace(/\n{3,}/g, '\n\n').trim();
   if (!cleaned) return null;
   const chars = [...cleaned];
   return chars.length > max ? `${chars.slice(0, max).join('')}\n…（已截断，完整输出见执行目录）` : cleaned;
@@ -98,7 +100,7 @@ export function partialMessageFromStdout(text) {
     || event.type === 'item.completed' || event.type === 'turn.completed');
   if (isCodex) {
     const messages = events.filter(event => event.type === 'item.completed' && event.item?.type === 'agent_message' && typeof event.item.text === 'string');
-    return messages.length ? messages.map(message => message.item.text).join('\n') : null;
+    return messages.length ? sanitizeCompressedOutput(messages.map(message => message.item.text).join('\n')) : null;
   }
   // Claude stream-json：同一 msg id 的后续事件内容更全，取最后一条带文本的 assistant 事件。
   for (let i = events.length - 1; i >= 0; i -= 1) {
@@ -107,9 +109,9 @@ export function partialMessageFromStdout(text) {
       const texts = (Array.isArray(event.message?.content) ? event.message.content : [])
         .filter(block => block?.type === 'text' && typeof block.text === 'string')
         .map(block => block.text);
-      if (texts.length) return texts.join('\n');
+      if (texts.length) return sanitizeCompressedOutput(texts.join('\n'));
     }
-    if (event?.type === 'result' && typeof event.result === 'string' && event.result) return event.result;
+    if (event?.type === 'result' && typeof event.result === 'string' && event.result) return sanitizeCompressedOutput(event.result);
   }
   return null;
 }

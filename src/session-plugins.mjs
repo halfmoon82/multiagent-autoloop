@@ -12,9 +12,24 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withStateLockAsync } from './detour.mjs';
 import { redactSecrets } from '../mobile/src/features/notifications/contract.mjs';
+import {
+  createProxyManager,
+  installBillionContext,
+  loadConfig,
+  readStatusSnapshot,
+  registerProxyShutdownHooks,
+  resolvePluginDir,
+  saveConfig,
+  SUPPORTED_HOSTS as BILLION_CONTEXT_SUPPORTED_HOSTS,
+  uninstallBillionContext,
+} from './plugins/billion-context/manager.mjs';
+import { buildSessionWiring } from './plugins/billion-context/wiring.mjs';
 
 export const PLUGINS_FILE_NAME = 'plugins.json';
 export const BUILTIN_PLUGIN_IDS = ['notebooklm'];
+export const BILLION_CONTEXT_PLUGIN_ID = 'billion-context';
+// 官方插件市场目录（Spec §2.2：首批 2 项，静态声明 + 运行时状态合并）
+export const MARKETPLACE_PLUGIN_IDS = Object.freeze([...BUILTIN_PLUGIN_IDS, BILLION_CONTEXT_PLUGIN_ID]);
 const PLUGINS_SCHEMA = 1;
 const MCP_PROTOCOL_VERSION = '2025-06-18';
 const DEFAULT_TIMEOUT_MS = 10000;
@@ -1373,6 +1388,88 @@ export function buildBuiltinPluginInput(builtinId, context = {}) {
   };
 }
 
+/**
+ * 官方插件市场静态目录声明（Spec §2.2）。
+ *
+ * 纯函数、无 IO：只声明元数据与能力标签，运行时安装/健康状态由调用方合并。
+ *
+ * @returns {object[]} 官方插件市场条目（notebooklm、billion-context）
+ */
+export function officialMarketplaceCatalog() {
+  return [
+    {
+      id: 'notebooklm',
+      name: 'NotebookLM 研究助手',
+      description: '内置官方插件：用本机 NotebookLM 做来源问答、Fast/Deep Research 与 Studio 导图/报告，Cookie 仅存本机专用目录。',
+      kind: 'mcp',
+      official: true,
+      builtin: true,
+      installKind: 'builtin',
+      transport: 'stdio',
+      capabilities: ['tools', 'resources', 'panel'],
+      panelUri: 'ui://notebooklm/panel',
+      supportedHosts: [...HOST_LABELS_KEYS],
+      desktopLoginRequired: true,
+      installed: false,
+      enabled: false,
+    },
+    {
+      id: BILLION_CONTEXT_PLUGIN_ID,
+      name: 'billion-context 上下文压缩',
+      description: '官方运行时压缩插件：在本机隔离目录安装上游包并托管 127.0.0.1 压缩代理，为会话/后台任务自动折叠早期上下文；异常时自动降级直连。',
+      kind: 'runtime-proxy',
+      official: true,
+      builtin: false,
+      installKind: 'runtime-proxy',
+      transport: 'runtime-proxy',
+      capabilities: ['context-compact', 'proxy'],
+      panelUri: null,
+      supportedHosts: [...BILLION_CONTEXT_SUPPORTED_HOSTS],
+      desktopLoginRequired: false,
+      // 运行时状态字段（未安装时的诚实默认值，绝不伪造版本号或健康状态）
+      installed: false,
+      enabled: false,
+      applyToUserSessions: false,
+      applyToBackgroundTasks: false,
+      proxyHealth: { status: 'stopped', reason: null, checkedAt: null },
+      version: null,
+      pid: null,
+      stats: null,
+    },
+  ];
+}
+
+const HOST_LABELS_KEYS = Object.freeze(Object.keys(HOST_LABELS));
+
+/**
+ * 把 billion-context 运行时状态快照合并进静态目录条目（Spec §2.2）。
+ *
+ * @param {object|null|undefined} snapshot - readStatusSnapshot 的返回值（null 表示读取失败）
+ * @returns {object} 合并后的市场条目；读取失败时诚实标注 statusError
+ */
+export function mergeBillionContextMarketplace(snapshot) {
+  const base = officialMarketplaceCatalog().find(item => item.id === BILLION_CONTEXT_PLUGIN_ID);
+  if (!snapshot || typeof snapshot !== 'object') {
+    return { ...base, statusError: '状态读取失败，已按未安装展示' };
+  }
+  return {
+    ...base,
+    installed: snapshot.installed === true,
+    enabled: snapshot.enabled === true,
+    applyToUserSessions: snapshot.applyToUserSessions === true,
+    applyToBackgroundTasks: snapshot.applyToBackgroundTasks === true,
+    proxyHealth: snapshot.proxyHealth && typeof snapshot.proxyHealth === 'object'
+      ? { ...snapshot.proxyHealth }
+      : { status: 'stopped', reason: null, checkedAt: null },
+    supportedHosts: Array.isArray(snapshot.supportedHosts) && snapshot.supportedHosts.length
+      ? [...snapshot.supportedHosts]
+      : [...base.supportedHosts],
+    version: typeof snapshot.version === 'string' ? snapshot.version : null,
+    pid: Number.isInteger(snapshot.pid) ? snapshot.pid : null,
+    stats: snapshot.stats && typeof snapshot.stats === 'object' ? { ...snapshot.stats } : null,
+  };
+}
+
 export function createSessionPluginService({
   root = null,
   home = homedir(),
@@ -1381,6 +1478,10 @@ export function createSessionPluginService({
   timeoutMs = DEFAULT_TIMEOUT_MS,
   secretValues = [],
   fetchImpl = globalThis.fetch,
+  // 测试 DI：注入假 installer / proxyManager / pluginDir，缺省走真实实现（Spec §2.2）
+  billionContextInstaller = null,
+  billionContextProxyManager = null,
+  billionContextPluginDir = null,
 } = {}) {
   const secrets = normalizeSecretValues(secretValues);
   const file = root ? path.join(root, PLUGINS_FILE_NAME) : null;
@@ -1451,6 +1552,68 @@ export function createSessionPluginService({
     }
   }
 
+  // ─── billion-context 运行时插件生命周期（Spec §2.2 / §3 / §4）─────────────
+  const bcPluginDir = billionContextPluginDir || resolvePluginDir(env);
+  let bcProxyManager = billionContextProxyManager || null;
+  let bcShutdownHooks = null;
+
+  const bcManager = () => {
+    if (!bcProxyManager) {
+      bcProxyManager = createProxyManager({ pluginDir: bcPluginDir, env });
+      // Spec §4.5：控制台退出/信号时可靠回收代理子进程，零孤儿
+      if (!bcShutdownHooks) {
+        try {
+          bcShutdownHooks = registerProxyShutdownHooks({ proxyManager: bcProxyManager });
+        } catch { /* 钩子注册失败不影响主流程，close() 仍会回收 */ }
+      }
+    }
+    return bcProxyManager;
+  };
+
+  const bcState = () => {
+    const config = loadConfig(bcPluginDir);
+    let snapshot = null;
+    try {
+      snapshot = readStatusSnapshot({
+        pluginDir: bcPluginDir,
+        proxyManager: bcProxyManager || (config.installed && config.enabled ? bcManager() : null),
+      });
+    } catch {
+      snapshot = null;
+    }
+    return { config, snapshot };
+  };
+
+  const bcEntry = () => mergeBillionContextMarketplace(bcState().snapshot);
+
+  const bcNotebooklmEntry = () => {
+    const base = officialMarketplaceCatalog().find(item => item.id === 'notebooklm');
+    const list = loadAll();
+    const plugin = list.find(item => item?.id === 'notebooklm') || null;
+    const installed = Boolean(plugin);
+    return { ...base, installed, enabled: installed ? plugin.enabled !== false : false };
+  };
+
+  const bcAssertInstalled = config => {
+    if (config?.installed !== true) {
+      throw new SessionPluginError('billion-context 插件尚未安装，请先在市场页安装并勾选隐私同意。', {
+        status: 409,
+        code: 'NOT_INSTALLED',
+      });
+    }
+  };
+
+  const bcAssertMarketplaceId = raw => {
+    const id = String(raw || '').trim();
+    if (id !== BILLION_CONTEXT_PLUGIN_ID) {
+      throw new SessionPluginError(`官方插件市场暂不支持该安装操作：${id}`, {
+        status: 400,
+        code: 'MARKETPLACE_PLUGIN_NOT_INSTALLABLE',
+      });
+    }
+    return id;
+  };
+
   return {
     list() {
       return loadAll().map(toPublicPlugin);
@@ -1462,6 +1625,206 @@ export function createSessionPluginService({
 
     enabledAcpMcpServers({ capabilities = null } = {}) {
       return toAcpMcpServers(loadAll(), { env, capabilities });
+    },
+
+    // ─── 官方插件市场（Spec §2.2 / §3）──────────────────────────────────────
+
+    /**
+     * 列出官方插件市场目录：始终返回完整两项官方插件，
+     * 单插件状态读取异常整接口不报错（该项诚实标注 statusError）。
+     */
+    listMarketplace() {
+      let notebooklm = null;
+      try {
+        notebooklm = bcNotebooklmEntry();
+      } catch (error) {
+        notebooklm = { id: 'notebooklm', statusError: error?.message || '状态读取失败' };
+      }
+      let billionContext = null;
+      try {
+        billionContext = bcEntry();
+      } catch (error) {
+        billionContext = { id: BILLION_CONTEXT_PLUGIN_ID, statusError: error?.message || '状态读取失败' };
+      }
+      return [notebooklm, billionContext];
+    },
+
+    getMarketplacePlugin(rawId) {
+      const id = String(rawId || '').trim();
+      const entry = this.listMarketplace().find(item => item?.id === id);
+      if (!entry) {
+        throw new SessionPluginError(`官方插件市场不存在该插件：${id}`, {
+          status: 404,
+          code: 'MARKETPLACE_PLUGIN_NOT_FOUND',
+        });
+      }
+      return entry;
+    },
+
+    /**
+     * 安装官方运行时插件（当前仅 billion-context）。
+     *
+     * 未勾选隐私同意必须以 400 CONSENT_REQUIRED 拒装；安装成功后默认三层全开并启动代理。
+     */
+    async installMarketplacePlugin(rawId, body = {}) {
+      bcAssertMarketplaceId(rawId);
+      const payload = body && typeof body === 'object' ? body : {};
+      if (payload.consentAccepted !== true) {
+        throw new SessionPluginError('请先阅读并勾选隐私与风险知情同意，再安装 billion-context 插件。', {
+          status: 400,
+          code: 'CONSENT_REQUIRED',
+        });
+      }
+      const config = await installBillionContext({
+        pluginDir: bcPluginDir,
+        consentAccepted: true,
+        version: typeof payload.version === 'string' && payload.version ? payload.version : 'latest',
+        installerFn: typeof payload.installerFn === 'function'
+          ? payload.installerFn
+          : (typeof billionContextInstaller === 'function' ? billionContextInstaller : null),
+        env,
+        installTimeoutMs: Number.isFinite(payload.installTimeoutMs) ? payload.installTimeoutMs : undefined,
+      });
+      // 安装成功后立即托管代理；代理启动/健康失败不抛出，按 degraded 诚实展示
+      let health = { status: 'stopped', reason: null, checkedAt: null };
+      if (config?.enabled === true) {
+        try {
+          const result = await bcManager().start();
+          health = result?.health || bcProxyManager.getHealth();
+        } catch (error) {
+          health = { status: 'degraded', reason: error?.message || '代理启动失败', checkedAt: new Date().toISOString() };
+        }
+      }
+      return {
+        plugin: bcEntry(),
+        installed: true,
+        version: config?.version || null,
+        proxyHealth: health,
+      };
+    },
+
+    /**
+     * 原子更新三层开关（enabled / applyToUserSessions / applyToBackgroundTasks）。
+     *
+     * 关总开关立即停代理；开总开关确保代理健康启动。未安装返回 409 NOT_INSTALLED。
+     */
+    async updateMarketplacePluginSettings(rawId, patch = {}) {
+      bcAssertMarketplaceId(rawId);
+      const { config } = bcState();
+      bcAssertInstalled(config);
+      const payload = patch && typeof patch === 'object' ? patch : {};
+      const next = { ...config };
+      if (typeof payload.enabled === 'boolean') next.enabled = payload.enabled;
+      if (typeof payload.applyToUserSessions === 'boolean') next.applyToUserSessions = payload.applyToUserSessions;
+      if (typeof payload.applyToBackgroundTasks === 'boolean') next.applyToBackgroundTasks = payload.applyToBackgroundTasks;
+      const saved = saveConfig(bcPluginDir, next);
+
+      let health = bcProxyManager ? bcProxyManager.getHealth() : { status: 'stopped', reason: null, checkedAt: null };
+      if (saved.enabled === true) {
+        try {
+          const result = await bcManager().start();
+          health = result?.health || bcProxyManager.getHealth();
+        } catch (error) {
+          health = { status: 'degraded', reason: error?.message || '代理启动失败', checkedAt: new Date().toISOString() };
+        }
+      } else if (bcProxyManager) {
+        // 关总开关：立即停代理并回收子进程（Spec §4.5）
+        try {
+          await bcProxyManager.stop();
+        } catch { /* 回收失败不阻断开关落盘 */ }
+        health = { status: 'stopped', reason: '插件总开关已关闭', checkedAt: new Date().toISOString() };
+      }
+      return mergeBillionContextMarketplace({ ...saved, proxyHealth: health, pid: bcProxyManager?.getPid() ?? null });
+    },
+
+    /** 重启本机隔离压缩代理并重新健康检查；失败不抛出（不崩溃主服务）。 */
+    async restartMarketplacePlugin(rawId) {
+      bcAssertMarketplaceId(rawId);
+      const { config } = bcState();
+      bcAssertInstalled(config);
+      let health;
+      if (config.enabled !== true) {
+        health = { status: 'stopped', reason: '插件总开关已关闭，未启动代理', checkedAt: new Date().toISOString() };
+      } else {
+        try {
+          const result = await bcManager().restart();
+          health = result?.health || bcProxyManager.getHealth();
+        } catch (error) {
+          health = { status: 'degraded', reason: error?.message || '代理重启失败', checkedAt: new Date().toISOString() };
+        }
+      }
+      return { plugin: bcEntry(), proxyHealth: health };
+    },
+
+    /** 卸载：停代理、清理接线配置与隔离目录；幂等成功，可选 purgeCache。 */
+    async uninstallMarketplacePlugin(rawId, opts = {}) {
+      bcAssertMarketplaceId(rawId);
+      const options = opts && typeof opts === 'object' ? opts : {};
+      await uninstallBillionContext({
+        pluginDir: bcPluginDir,
+        proxyManager: bcProxyManager,
+        purgeCache: options.purgeCache === true,
+      });
+      bcProxyManager = null;
+      if (bcShutdownHooks) {
+        try { bcShutdownHooks.detach(); } catch { /* 忽略解绑异常 */ }
+        bcShutdownHooks = null;
+      }
+      // 卸载后配置回到未安装默认值（幂等：config.json 已由 uninstall 删除）
+      return { plugin: bcEntry(), installed: false };
+    },
+
+    /**
+     * 为会话/后台任务构造 billion-context 接线环境。
+     *
+     * 代理未就绪或不健康时自动降级原样直连并标注 degraded，绝不阻塞会话启动。
+     */
+    resolveBillionContextWiring({
+      host = '',
+      sessionKind = 'userSession',
+      sessionId = null,
+      env: baseEnv = env,
+      healthTimeoutMs = 800,
+    } = {}) {
+      let config;
+      let wiring;
+      try {
+        config = loadConfig(bcPluginDir);
+        const manager = bcProxyManager || (config.installed && config.enabled ? bcManager() : null);
+        const proxyHealth = manager
+          ? manager.getHealth()
+          : { status: 'stopped', reason: config.installed && config.enabled ? '代理未启动' : null, checkedAt: null };
+        wiring = buildSessionWiring({
+          host,
+          config,
+          sessionKind,
+          proxyHealth,
+          proxyInfo: { host, port: manager?.getPort() ?? null, sessionId },
+          baseEnv,
+          healthTimeoutMs,
+        });
+      } catch (error) {
+        // 接线构造任何异常都降级直连，绝不阻塞会话启动
+        return {
+          wired: false,
+          degraded: true,
+          degradedReason: error?.message || '接线失败，已自动跳过直连',
+          env: { ...(baseEnv || {}) },
+          proxyConfig: null,
+          host: String(host || '').toLowerCase().trim(),
+          sessionId: sessionId || null,
+          headers: {},
+          pluginId: BILLION_CONTEXT_PLUGIN_ID,
+          installed: false,
+          enabled: false,
+        };
+      }
+      return {
+        ...wiring,
+        pluginId: BILLION_CONTEXT_PLUGIN_ID,
+        installed: config.installed === true,
+        enabled: config.enabled === true,
+      };
     },
 
     async addPlugin(input) {
@@ -1728,9 +2091,29 @@ export function createSessionPluginService({
       return this.discoverPlugin(id);
     },
 
+    /**
+     * 优雅回收：关闭全部 MCP 客户端、解绑退出钩子并可靠停止 billion-context 代理子进程。
+     */
+    async close() {
+      for (const id of [...clients.keys()]) closeClient(id);
+      frameTickets.clear();
+      discoveredCache.clear();
+      if (bcShutdownHooks) {
+        try { bcShutdownHooks.detach(); } catch { /* 忽略解绑异常 */ }
+        bcShutdownHooks = null;
+      }
+      if (bcProxyManager) {
+        const manager = bcProxyManager;
+        bcProxyManager = null;
+        try { await manager.stop(); } catch { /* 回收失败不阻断关闭 */ }
+      }
+    },
+
     dispose() {
       for (const id of [...clients.keys()]) closeClient(id);
       frameTickets.clear();
+      // 代理子进程回收经 close() 异步兜底；进程退出钩子仍会 SIGKILL 保底，零孤儿
+      void Promise.resolve(this.close()).catch(() => {});
     },
   };
 }

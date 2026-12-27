@@ -1266,3 +1266,46 @@ test('PR 返工与审阅规则（含项目/分档变体及 timer.due 续跑）�
     plain.manager.dispose();
   }
 });
+
+test('后台 worker 按 applyToBackgroundTasks 接线 billion-context，代理不健康或关闭时自动直连不阻塞', async () => {
+  const seen = [];
+  const spawnEnvs = [];
+  const runCase = async wiringReturn => {
+    seen.length = 0;
+    spawnEnvs.length = 0;
+    const root = mkdtempSync(path.join(tmpdir(), 'console-worker-bc-'));
+    execFileSync('git', ['init', root], { stdio: 'ignore' });
+    const command = ['/fixture/codex', '--acp'];
+    const rulesFile = path.join(root, 'rules.json');
+    writeFileSync(rulesFile, JSON.stringify({ agents: { codex: { use: 'console-acp', access: 'edit', command } }, rules: [] }));
+    const manager = new SchedulingSessionManager({
+      cwd: root, archiveRoot: root, hubScheduling: false, backgroundWorker: true,
+      spawnFn: (_p, _a, options) => { spawnEnvs.push(options?.env || {}); return fakeAcp({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '后台完成' } }] }).child; },
+    });
+    const sessionPlugins = {
+      resolveBillionContextWiring: input => { seen.push(input); return wiringReturn; },
+    };
+    const server = createConsoleServer({ root, rulesFile, projectRoots: [root], hubUrl: 'http://127.0.0.1:1', sessionPlugins }, manager);
+    const fetchFn = async (url, init) => {
+      const response = await request(server, init.body ? JSON.parse(init.body) : undefined, { url: new URL(url).pathname, method: init.method });
+      return { ok: response.status < 400, json: async () => response.body };
+    };
+    try {
+      return await runConsoleWorker({ access: 'edit', command, cwd: root, prompt: '后台任务' }, { consoleUrl: 'http://127.0.0.1:50761', fetchFn, pollMs: 1, emit: () => {} });
+    } finally {
+      manager.dispose();
+    }
+  };
+
+  // 1) applyToBackgroundTasks 开启且代理健康：以 backgroundTask 身份接线并注入代理 env
+  const wiredReply = await runCase({ wired: true, degraded: false, host: 'codex', sessionKind: 'backgroundTask', env: { OPENAI_BASE_URL: 'http://127.0.0.1:19876/v1' } });
+  assert.equal(wiredReply, '后台完成');
+  assert.equal(seen[0]?.sessionKind, 'backgroundTask');
+  assert.equal(spawnEnvs[0]?.OPENAI_BASE_URL, 'http://127.0.0.1:19876/v1');
+
+  // 2) 代理不健康或关闭：降级原样直连，不注入代理 env、不阻塞后台任务
+  const degradedReply = await runCase({ wired: false, degraded: true, degradedReason: '代理未就绪', host: 'codex', sessionKind: 'backgroundTask', env: null });
+  assert.equal(degradedReply, '后台完成');
+  assert.equal(seen[0]?.sessionKind, 'backgroundTask');
+  assert.notEqual(spawnEnvs[0]?.OPENAI_BASE_URL, 'http://127.0.0.1:19876/v1');
+});
