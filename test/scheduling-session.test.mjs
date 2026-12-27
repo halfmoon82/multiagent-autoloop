@@ -1868,3 +1868,96 @@ test('并发开启同项目同类型 ACP 会话（含异步许可桥窗口）：
   assert.equal(spawnCount, 1, '任何情况下都只能派生 1 个 ACP 子进程');
   assert.equal(manager.list().length, 1);
 });
+
+test('单次显式 tier 持久化并贯穿新建、续接与切换平台；scheduling 传 tier、未知档位及目标平台缺 xhigh 明确 400', async t => {
+  const archiveRoot = mkdtempSync(path.join(tmpdir(), 'session-tier-persist-'));
+  const codexHomeDir = mkdtempSync(path.join(tmpdir(), 'session-tier-home-'));
+  const launchCalls = [];
+  const xhighByPlatform = { codex: 'gpt-5.4-xhigh', claude: null, workbuddy: 'wb-xhigh' };
+  const fakeSessionLaunch = async (kind, platform, options = {}) => {
+    launchCalls.push({ kind, platform, tier: options?.tier || null });
+    const id = platform || 'codex';
+    const tier = options?.tier || (kind === 'design' ? (xhighByPlatform[id] ? 'xhigh' : 'heavy') : 'standard');
+    if (options?.tier === 'xhigh' && !xhighByPlatform[id]) {
+      const err = new Error(`平台「${id}」未配置 xhigh 档模型`);
+      err.status = 400;
+      throw err;
+    }
+    return {
+      use: id === 'claude' ? 'claude' : 'codex',
+      platform: id,
+      label: id,
+      model: tier === 'xhigh' ? xhighByPlatform[id] : `${id}-${tier}`,
+      tier,
+      command: null,
+    };
+  };
+  const makeManager = () => new SchedulingSessionManager({
+    hubScheduling: false,
+    cwd: '/workspace/control-plane',
+    adapterPath: '/fixed/codex-acp.js',
+    claudeAdapterPath: '/fixed/claude-acp.js',
+    codexHomeDir,
+    archiveRoot,
+    sessionLaunch: fakeSessionLaunch,
+    spawnFn: () => fakeAdapter().process,
+  });
+  const manager = makeManager();
+  t.after(() => {
+    manager.dispose();
+    rmSync(archiveRoot, { recursive: true, force: true });
+    rmSync(codexHomeDir, { recursive: true, force: true });
+  });
+
+  const project = fixtureProject('owner/session-tier-flow');
+  // 1. scheduling 传 tier 与未知档位均明确 400
+  await assert.rejects(
+    () => manager.start({ kind: 'scheduling', project, prompt: '调度', tier: 'standard' }),
+    err => err instanceof SchedulingSessionError && err.status === 400,
+  );
+  await assert.rejects(
+    () => manager.start({ kind: 'normal', project, prompt: '普通', tier: 'ultra' }),
+    err => err instanceof SchedulingSessionError && err.status === 400,
+  );
+
+  // 2. 单次显式 xhigh 创建普通会话，持久化并进入公开视图
+  const created = await manager.start({ kind: 'normal', project, prompt: '深度排查', platform: 'codex', tier: 'xhigh' });
+  assert.equal(created.tier, 'xhigh');
+  assert.equal(created.model, 'gpt-5.4-xhigh');
+  assert.deepEqual(launchCalls.at(-1), { kind: 'normal', platform: 'codex', tier: 'xhigh' });
+  const waitIdle = async id => {
+    for (let i = 0; i < 150; i += 1) {
+      if (manager.list({ id })[0]?.status === 'idle') return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    throw new Error(`session ${id} did not become idle (status=${manager.list({ id })[0]?.status})`);
+  };
+  await waitIdle(created.id);
+
+  // 3. 切换到未配 xhigh 的 claude 平台 → 必须继承显式 xhigh 并明确 400，原会话保持开启不降档
+  await assert.rejects(
+    () => manager.switchPlatform(created.id, { platform: 'claude' }),
+    err => err instanceof SchedulingSessionError && err.status === 400 && /xhigh/.test(err.message),
+  );
+  assert.equal(manager.list({ id: created.id })[0]?.status, 'idle', '切平台 400 后原会话不得关闭');
+
+  // 4. 切换到已配 xhigh 的 workbuddy 平台 → 继承显式 xhigh 并成功
+  const switched = await manager.switchPlatform(created.id, { platform: 'workbuddy' });
+  assert.equal(switched.platform, 'workbuddy');
+  assert.equal(switched.tier, 'xhigh');
+  assert.equal(switched.model, 'wb-xhigh');
+  assert.deepEqual(launchCalls.at(-1), { kind: 'normal', platform: 'workbuddy', tier: 'xhigh' });
+  await waitIdle(switched.id);
+
+  // 5. 关闭归档后跨实例 continueSession 续接 → 持久化显式 xhigh 不丢失
+  await manager.close(switched.id);
+  const archived = await manager.listArchived();
+  assert.equal(archived.find(item => item.id === switched.id)?.tier, 'xhigh');
+
+  const manager2 = makeManager();
+  t.after(() => manager2.dispose());
+  const continued = await manager2.continueSession(switched.id);
+  assert.equal(continued.tier, 'xhigh');
+  assert.equal(continued.model, 'wb-xhigh');
+  assert.deepEqual(launchCalls.at(-1), { kind: 'normal', platform: 'workbuddy', tier: 'xhigh' });
+});

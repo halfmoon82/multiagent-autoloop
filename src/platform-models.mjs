@@ -31,6 +31,24 @@ const SESSION_KINDS = ['design', 'normal'];
 const TIER_RE = /^(.+)-tier-(light|standard|heavy)$/;
 const MODEL_RE = /^[A-Za-z0-9][\w.:/@+-]{0,99}$/;
 const GENERATED_RULE = /·(light|standard|heavy)$/;
+// 选填第四档 xhigh（2026-12-27 分档重定）：在三档之外按平台独立存储于 platform-models.json 的 platforms.<id>.xhigh，
+// 留空/省略可正常保存，非空须过 MODEL_RE；绝不进入 TIERS，也绝不生成 xhigh 的自动开发/审阅执行者或 rules.json 规则。
+export const OPTIONAL_TIER = 'xhigh';
+export const SESSION_TIERS = Object.freeze([...TIERS, OPTIONAL_TIER]);
+export function normalizeExplicitTier(value, kind = null) {
+  if (value === undefined || value === null || value === '') return null;
+  if (kind === 'scheduling' || kind === 'coord') {
+    throw new PlatformModelsError('调度会话不支持指定档位；调度档位沿用管理后台设置', 400);
+  }
+  if (typeof value !== 'string') {
+    throw new PlatformModelsError(`未知的会话档位：${String(value)}（仅支持 ${SESSION_TIERS.join(' / ')}）`, 400);
+  }
+  const trimmed = value.trim();
+  if (!SESSION_TIERS.includes(trimmed)) {
+    throw new PlatformModelsError(`未知的会话档位：${value}（仅支持 ${SESSION_TIERS.join(' / ')}）`, 400);
+  }
+  return trimmed;
+}
 const isLegacyGeneratedTierRule = rule => {
   const tier = parseTierAgent(rule?.to)?.tier;
   const types = rule?.when?.types;
@@ -206,7 +224,8 @@ const PREFERENCE = [
   ['deepseek-v4-pro', 'k3.1-pro', 'opus', 'kimi-k3.1-pro'],
 ];
 export function suggestedSettings(platforms, roles = {}) {
-  const out = { enabled: true, platforms: {}, sessions: { coord: { tier: 'light' }, design: { platform: null, tier: 'light' }, normal: { platform: null, tier: 'light' } } };
+  // 新会话默认档位（2026-12-27 分档重定）：design 默认 xhigh（平台未配 xhigh 时读取/启动侧回退 heavy）、normal 默认 standard、coord 默认 light。
+  const out = { enabled: true, platforms: {}, sessions: { coord: { tier: 'light' }, design: { platform: null, tier: 'xhigh' }, normal: { platform: null, tier: 'standard' } } };
   for (const platform of platforms) {
     const pool = new Set([...(platform.models || []), ...(platform.defaultModel ? [platform.defaultModel] : [])]);
     const pick = index => PREFERENCE[index].find(name => pool.has(name)) || platform.defaultModel || '';
@@ -223,6 +242,20 @@ export function suggestedSettings(platforms, roles = {}) {
   const candidates = [...assigned.map(id => usable.find(p => p.id === id)).filter(Boolean), ...usable];
   const session = candidates[0] || platforms.find(p => p.sessionCapable);
   if (session) { out.sessions.design.platform = session.id; out.sessions.normal.platform = session.id; }
+  return out;
+}
+
+// 新会话默认档位（2026-12-27 分档重定）：design=xhigh（所选平台未配 xhigh 时回退 heavy）、normal=standard、coord(light)=light。
+// coord 是调度会话（scheduling）的档位来源，只认三档：受控调度执行者仅生成 light/standard/heavy 三档。
+const DEFAULT_SESSION_TIERS = Object.freeze({ design: OPTIONAL_TIER, normal: 'standard', coord: 'light' });
+const defaultSessionTier = kind => DEFAULT_SESSION_TIERS[kind] || 'light';
+// 展示用有效档位：design 档为 xhigh 但所选平台未配 xhigh 时，读侧回退 heavy（sessionLaunch 默认路径同口径回退；显式 xhigh 仍抛 400）。
+function resolveSessionTiers(sessions, saved) {
+  const out = { ...sessions };
+  for (const kind of SESSION_KINDS) {
+    const item = out[kind];
+    if (item?.tier === OPTIONAL_TIER && !String(saved?.platforms?.[item.platform]?.[OPTIONAL_TIER] ?? '').trim()) out[kind] = { ...item, tier: 'heavy' };
+  }
   return out;
 }
 
@@ -304,7 +337,7 @@ export function readPlatformModels(config, { catalog = defaultCatalog, policy, p
     })),
     roles,
     roleExecutors,
-    sessions: saved?.sessions || suggested.sessions,
+    sessions: resolveSessionTiers(saved?.sessions || suggested.sessions, saved),
     suggested,
     lastSaved: saved?.savedAt ? { at: saved.savedAt, backup: saved.backup || null } : null,
   };
@@ -312,14 +345,20 @@ export function readPlatformModels(config, { catalog = defaultCatalog, policy, p
 
 // ---- 校验 ----
 const isTier = value => TIERS.includes(value);
+const isSessionTier = value => TIERS.includes(value) || value === OPTIONAL_TIER;
 function validate(input, platforms, saved = null) {
   if (!input || typeof input !== 'object') throw new PlatformModelsError('请求体要是对象');
   const known = new Map(platforms.map(p => [p.id, p]));
   const tiersOf = {};
   for (const [id, tiers] of Object.entries(input.platforms || {})) {
     if (!known.has(id)) throw new PlatformModelsError(`不是已登记的平台：${id}`);
+    const xhigh = String(tiers?.[OPTIONAL_TIER] ?? '').trim();
+    if (xhigh && !MODEL_RE.test(xhigh)) throw new PlatformModelsError(`${known.get(id).name} 的模型名不合法：${xhigh}`);
     const filled = TIERS.filter(tier => String(tiers?.[tier] ?? '').trim());
-    if (!filled.length) continue; // 全空 = 未配置（新平台）
+    if (!filled.length) {
+      if (xhigh) throw new PlatformModelsError(`${known.get(id).name} 的选填 xhigh 档需先配齐三档模型`);
+      continue; // 全空 = 未配置（新平台）
+    }
     if (filled.length !== TIERS.length) throw new PlatformModelsError(`${known.get(id).name} 三档要么都填，要么都不填`);
     tiersOf[id] = {};
     for (const tier of TIERS) {
@@ -327,6 +366,7 @@ function validate(input, platforms, saved = null) {
       if (!MODEL_RE.test(model)) throw new PlatformModelsError(`${known.get(id).name} 的模型名不合法：${model}`);
       tiersOf[id][tier] = model;
     }
+    if (xhigh) tiersOf[id][OPTIONAL_TIER] = xhigh; // 选填第四档：三档之外独立保存，不参与执行者/规则生成
   }
   const enabled = input.enabled === true;
   const billingByPlatform = { ...(saved?.billingByPlatform || {}) };
@@ -365,7 +405,7 @@ function validate(input, platforms, saved = null) {
     const item = input.sessions?.[kind];
     const platform = known.get(String(item?.platform ?? ''));
     if (!platform || !platform.sessionCapable) throw new PlatformModelsError(`${label}会话的平台必须是可开会话的可写平台（Codex / Claude Code / WorkBuddy 等）`);
-    if (!isTier(item.tier)) throw new PlatformModelsError(`${label}会话档位不合法`);
+    if (!isSessionTier(item.tier)) throw new PlatformModelsError(`${label}会话档位不合法`); // 设计/普通会话可用选填 xhigh；coord 调度档只认三档（受控调度执行者仅建 light/standard/heavy）
     if (enabled && !tiersOf[platform.id]) throw new PlatformModelsError(`${platform.name} 还没配齐三档模型`);
     sessions[kind] = { platform: platform.id, tier: item.tier };
     // 备用平台（2026-12-06 主人定）：主平台有在途频限绕行时，新建会话自动落到备用平台。
@@ -493,7 +533,6 @@ export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], r
         const types = rule.when?.types || [];
         if (types.length !== 1 || types[0] !== baseType || GENERATED_RULE.test(rule.name)) continue;
         for (const tier of settings.enabled ? TIERS : []) {
-          if (role === 'review' && tier === 'light') continue; // 审阅底线 ≥ standard，便宜档审阅永不派发
           const name = `${rule.name}·${tier}`;
           if (generatedNames.has(name)) continue;
           generatedNames.add(name);
@@ -527,7 +566,7 @@ export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], r
     const role = types[0].endsWith('.review') ? 'review' : 'dev';
     const platform = sourceAgentId(projectRoles(rule.cwd)[role].primary);
     if (!next.agents[platform]) throw new PlatformModelsError(`PR ${role} 平台 ${platform} 未登记`);
-    const tiers = settings.enabled ? (role === 'review' ? ['standard', 'heavy'] : TIERS) : [];
+    const tiers = settings.enabled ? TIERS : []; // 2026-12-27 分档重定：PR 审阅同样补齐 light/standard/heavy 三档
     const tiered = settings.enabled && Boolean(settings.platforms?.[platform]);
     if (settings.enabled && !tiered && platform === sourceAgentId(settings.roles[role].primary)) throw new PlatformModelsError(`PR ${role} 平台 ${platform} 未配置模型档位`);
     rule.to = tiered ? tierAgentId(platform, 'heavy') : platform;
@@ -554,7 +593,7 @@ export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], r
   // Unconfigured project reviewers retain their registered model and read adapter at every review tier.
   if (settings.enabled) for (const pair of [settings.roles.review, ...Object.values(roleOverrides).map(section => section.review).filter(Boolean)]) {
     for (const id of [pair.primary, pair.fallback].map(sourceAgentId)) if (next.agents[id]?.access === 'read' && !settings.platforms[id]) {
-      for (const tier of ['standard', 'heavy']) next.agents[tierAgentId(id, tier)] = { ...next.agents[id] };
+      for (const tier of TIERS) next.agents[tierAgentId(id, tier)] = { ...next.agents[id] }; // 只读审阅者补齐三档（含 light 审阅，2026-12-27 分档重定）
     }
   }
   const writableRoles = [settings.roles.dev, settings.roles.review, ...overridePairs].flatMap(pair => [pair.primary, pair.fallback]).map(sourceAgentId).filter(id => next.agents[id]?.access !== 'read');
@@ -581,7 +620,7 @@ export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], r
     const baseType = base.when.types[0];
     const project = projectTypes.get(baseType);
     const role = baseType.endsWith('.review') ? 'review' : 'dev';
-    const tiers = settings.enabled ? TIERS.filter(tier => role !== 'review' || tier !== 'light') : [null];
+    const tiers = settings.enabled ? TIERS : [null]; // 跨平台换打法审阅同样覆盖 light/standard/heavy 三档（2026-12-27 分档重定）
     for (const platform of approachPlatforms) for (const tier of tiers) {
       const type = dagPlatformEventType(project, role, tier, platform);
       const name = dagPlatformRuleName(type);
@@ -796,12 +835,26 @@ export function activeDetourPlatforms(config) {
   return out;
 }
 
-export async function sessionLaunch(config, kind, platformId = null, { env = process.env, fullAccessCapability = fullAccessCapabilityFor, probe = defaultProbeAsync } = {}) {
-  if (!SESSION_KINDS.includes(kind)) return null;
+export async function sessionLaunch(config, kind, platformId = null, { env = process.env, fullAccessCapability = fullAccessCapabilityFor, probe = defaultProbeAsync, tier: explicitTier = null } = {}) {
+  // 单次显式档位（options.tier，贯穿新建/续接/切换平台；旧调用不传 = 按设置默认档位）。400 条件：
+  // (a) 调度会话（scheduling/coord）传入显式 tier；(b) 未知档位（非 light/standard/heavy/xhigh）；
+  // (c) 显式 xhigh 但所选平台未配 xhigh；(d) 显式其他合法档位但未开启分档或所选平台未配该档模型——均严禁静默降档或落到平台默认模型。
+  const normalizedExplicitTier = normalizeExplicitTier(explicitTier, kind);
+  const hasExplicitTier = normalizedExplicitTier !== null;
+  if (!SESSION_KINDS.includes(kind)) {
+    if (hasExplicitTier) throw new PlatformModelsError(`不支持为会话类型「${kind}」指定档位`, 400);
+    return null;
+  }
   const saved = loadSettings(config);
+  if (hasExplicitTier && saved?.enabled !== true) {
+    throw new PlatformModelsError('模型分档未开启，无法按显式档位创建会话', 400);
+  }
   const item = saved?.sessions?.[kind];
   let id = platformId || (saved?.enabled === true ? item?.platform : null);
-  if (!id) return null;
+  if (!id) {
+    if (hasExplicitTier) throw new PlatformModelsError('未选择会话平台，无法按显式档位创建会话', 400);
+    return null;
+  }
   // 频限故障转移（2026-12-06 主人定，A 方案）：仅默认选路时生效——显式传入平台是用户手选，不转移；
   // 备用平台也被拦或没配备用则维持主平台，不臆造第三次跳转；在途会话不迁移（ACP 上下文绑平台）。
   let quotaDetour = null;
@@ -810,11 +863,28 @@ export async function sessionLaunch(config, kind, platformId = null, { env = pro
     if (blocked.has(id) && !blocked.has(item.fallback)) { quotaDetour = { from: id, to: item.fallback }; id = item.fallback; }
   }
   let raw;
-  try { raw = JSON.parse(readFileSync(config.rulesFile, 'utf8')); } catch { return null; }
+  try { raw = JSON.parse(readFileSync(config.rulesFile, 'utf8')); } catch {
+    if (hasExplicitTier) throw new PlatformModelsError('中台规则文件不可读，无法按显式档位创建会话', 400);
+    return null;
+  }
   const agent = raw.agents?.[id];
-  if (!agent || parseTierAgent(id) || !SESSION_USES.has(agent.use) || (agent.access || 'edit') === 'read') return null;
-  const tier = item?.tier && TIERS.includes(item.tier) ? item.tier : 'light';
-  const model = (saved?.enabled === true ? saved.platforms?.[id]?.[tier] : null) || (agent.use === 'console-acp' || platformId ? platformDefaultModel(agent) : undefined);
+  if (!agent || parseTierAgent(id) || !SESSION_USES.has(agent.use) || (agent.access || 'edit') === 'read') {
+    if (hasExplicitTier) throw new PlatformModelsError(`所选平台「${id}」不可用于按显式档位创建会话`, 400);
+    return null;
+  }
+  const platformTiers = saved?.platforms?.[id] || null;
+  let tier; let model;
+  if (hasExplicitTier) {
+    // 显式档位：所选平台必须已配该档模型（含选填 xhigh），否则 400，绝不静默降档或落到平台默认模型。
+    tier = normalizedExplicitTier;
+    model = String(platformTiers?.[normalizedExplicitTier] ?? '').trim();
+    if (!model) throw new PlatformModelsError(`平台「${id}」未配置 ${normalizedExplicitTier} 档模型，无法按显式档位创建会话`, 400);
+  } else {
+    // 默认路径：design=xhigh（未配则回退 heavy）、normal=standard、coord=light；旧设置里存过的合法档位优先。
+    tier = item?.tier && isSessionTier(item.tier) ? item.tier : defaultSessionTier(kind);
+    if (tier === OPTIONAL_TIER && !String(platformTiers?.[OPTIONAL_TIER] ?? '').trim()) tier = 'heavy';
+    model = (saved?.enabled === true ? platformTiers?.[tier] : null) || (agent.use === 'console-acp' || platformId ? platformDefaultModel(agent) : undefined);
+  }
   if (model === undefined) return null;
   let fullAccess = { supported: false, enabled: false, modeId: null, configId: null };
   if (['codex', 'claude'].includes(agent.use) || (isAcp(agent) && path.basename(agent.command?.[0] || '') === 'agy')) {

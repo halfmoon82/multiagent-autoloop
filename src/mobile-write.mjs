@@ -24,7 +24,7 @@ import {
   unregisterApprovedProject,
 } from './projects.mjs';
 import { readRuleOptions, defaultCheck } from './rules.mjs';
-import { readPlatformModelsAsync, applyPlatformModels, ensureProjectDagRoutes, sessionPlatformsAsync, PlatformModelsError } from './platform-models.mjs';
+import { readPlatformModelsAsync, applyPlatformModels, ensureProjectDagRoutes, sessionPlatformsAsync, PlatformModelsError, normalizeExplicitTier } from './platform-models.mjs';
 import { loadPolicy } from './detour-policy.mjs';
 import { reconcile, syncPrompt, createSyncState } from '../mobile/src/features/device-sync/index.mjs';
 import { classifySessionRequest } from './session-classify.mjs';
@@ -386,7 +386,7 @@ async function cardDelegateRoute(req, res, url, route, ctx) {
   jsonResponse(res, 200, { ...result, sourceDeviceId: device.id });
 }
 
-async function sessionContinue(res, url, route, ctx) {
+async function sessionContinue(res, url, route, ctx, body = {}) {
   const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
   if (!id) fail(404);
   const sessions = ctx.config.schedulingSessions;
@@ -397,7 +397,9 @@ async function sessionContinue(res, url, route, ctx) {
   // 不放宽网页侧校验：项目必须仍在已发现仓库列表中。
   const known = findProject(await ensureKnownProjects(ctx.config, readRuleOptions(ctx.config).rules || []), record.project);
   if (!known) fail(400);
-  const result = await sessions.continueSession(id);
+  const tier = normalizeExplicitTier(body?.tier, record.kind || 'scheduling');
+  const platform = body?.platform == null || body?.platform === '' ? undefined : String(body.platform);
+  const result = (platform !== undefined || tier) ? await sessions.continueSession(id, { ...(platform !== undefined ? { platform } : {}), ...(tier ? { tier } : {}) }) : await sessions.continueSession(id);
   jsonResponse(res, 201, { ...result, sourceDeviceId: ctx.device.id });
 }
 
@@ -647,11 +649,12 @@ async function sessionCreateRoute(res, body, ctx, req) {
   // 与网页同口径：kind 缺省恒为普通会话，不再按首句分类；显式 kind 是用户手动选择，始终优先。
   const kind = explicit || 'normal';
   const platform = String(body.platform ?? '').trim() || null;
+  const tier = normalizeExplicitTier(body.tier, kind);
   const attachments = Array.isArray(body.attachments) && body.attachments.length ? body.attachments : undefined;
-  const fields = { project: known.path, kind, platform, attachments: attachments?.length || 0, sourceDeviceId: ctx.device.id };
+  const fields = { project: known.path, kind, platform, ...(tier ? { tier } : {}), attachments: attachments?.length || 0, sourceDeviceId: ctx.device.id };
   let result;
   try {
-    result = await sessions.start({ kind, prompt, project: known.path, platform, ...(kind !== 'scheduling' ? { ownerMessage: true } : {}), ...(attachments ? { attachments } : {}) });
+    result = await sessions.start({ kind, prompt, project: known.path, platform, ...(tier ? { tier } : {}), ...(kind !== 'scheduling' ? { ownerMessage: true } : {}), ...(attachments ? { attachments } : {}) });
     if (typeof ctx.annotateDesignSession === 'function') result = await ctx.annotateDesignSession(result);
   } catch (error) { auditFailure(ctx, req, 'session.create', fields); throw error; }
   audit(ctx, req, 'session.create', fields);
@@ -666,9 +669,10 @@ async function sessionSwitchPlatformRoute(res, url, route, ctx, body, req) {
   const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
   if (!id) fail(404);
   const platform = body.platform == null || body.platform === '' ? null : String(body.platform);
-  const fields = { sessionId: id, sourceDeviceId: ctx.device.id };
+  const tier = body.tier === undefined || body.tier === null || body.tier === '' ? undefined : body.tier;
+  const fields = { sessionId: id, ...(tier !== undefined ? { tier: String(tier) } : {}), sourceDeviceId: ctx.device.id };
   let result;
-  try { result = await sessions.switchPlatform(id, { platform }); }
+  try { result = await sessions.switchPlatform(id, { platform, ...(tier !== undefined ? { tier } : {}) }); }
   catch (error) { auditFailure(ctx, req, 'session.switchPlatform', fields); throw error; }
   audit(ctx, req, 'session.switchPlatform', fields);
   jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
@@ -1315,7 +1319,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'card-answer' || route.key === 'card-authorize') return await cardWrite(route, req, res, url, ctx, body);
     if (route.key === 'card-resolve') return await cardResolveRoute(req, res, url, route, ctx, body);
     if (route.key === 'card-delegate') return await cardDelegateRoute(req, res, url, route, ctx);
-    if (route.key === 'session-continue') return await sessionContinue(res, url, route, ctx);
+    if (route.key === 'session-continue') return await sessionContinue(res, url, route, ctx, body);
     if (route.key === 'session-download') return await sessionDownload(req, res, url, route, ctx);
     if (route.key === 'rule-action') return await ruleAction(req, res, url, route, ctx, body);
     if (route.key === 'session-classify') return sessionClassifyRoute(res, body);

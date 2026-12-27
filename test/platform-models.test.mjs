@@ -7,7 +7,9 @@ import { execFileSync } from 'node:child_process';
 import {
   defaultProbeAsync, discoverPlatforms, readPlatformModels, applyPlatformModels, suggestedSettings, sessionLaunch, sessionPlatforms, tierAgentId, parseTierAgent, PlatformModelsError,
 } from '../src/platform-models.mjs';
-import { loadEnabledTiers } from '../src/dag-tier.mjs';
+import { loadEnabledTiers, TIERS } from '../src/dag-tier.mjs';
+import { assertDagConsumers } from '../src/dag-wiring.mjs';
+import { dagPlatformEventType } from '../src/dag-routing.mjs';
 import { resolveFallback, loadPolicy } from '../src/detour-policy.mjs';
 import { recordDetour, markProbeResult, readDetours } from '../src/detour.mjs';
 import { loadConsoleConfig, saveMaxSessions } from '../src/config.mjs';
@@ -519,7 +521,11 @@ test('保存：生成平台×档位执行者、DAG 分档规则、调度会话�
   assert.equal(byType('dag.auto.dev.heavy').to, 'coord-acp-workbuddy-tier-heavy');
   assert.equal(byType('dag.auto.dev.heavy').parallel, 5);
   assert.equal(byType('dag.auto.review.heavy').to, 'coord-acp-claude-tier-heavy');
-  assert.equal(byType('dag.auto.review.light'), undefined, '审阅不会用便宜档，不生成');
+  // 2026-12-27 分档重定：审阅同样补齐 light/standard/heavy 三档，绝不生成 xhigh 档执行者/规则。
+  assert.equal(byType('dag.auto.review.light').to, 'coord-acp-claude-tier-light');
+  assert.equal(byType('dag.auto.review.standard').to, 'coord-acp-claude-tier-standard');
+  assert.ok(!Object.keys(raw.agents).some(id => /-tier-xhigh$/.test(id)), 'xhigh 不进执行者');
+  assert.ok(!raw.rules.some(rule => rule.when.types?.some(type => type.endsWith('.xhigh'))), 'xhigh 不进 rules.json');
   assert.equal(byType('dag.node.dev.light'), undefined, '非已知项目的旧链不生成');
   assert.equal(byType('dag.auto.dev').to, 'coord-acp-workbuddy', '基础规则保留并走受控执行');
   assert.equal(byType('scheduling.message').to, 'coord-acp-codex-full-tier-light');
@@ -777,7 +783,9 @@ test('建议值：按平台可选模型由便宜到贵挑三档，挑不到就�
   assert.deepEqual(s.platforms.workbuddy, { light: 'hy3', standard: 'hy4std', heavy: 'deepseek-v4-pro' });
   assert.deepEqual(s.platforms.claude, { light: 'haiku', standard: 'claude-sonnet-5-5', heavy: 'opus' });
   assert.deepEqual(suggestedSettings([{ id: 'partial', name: 'Partial', models: ['hy3', 'hy4std'] }]).platforms.partial, { light: '', standard: '', heavy: '' });
-  assert.equal(s.sessions.design.tier, 'light');
+  // 2026-12-27 分档重定：design 默认 xhigh、normal 默认 standard、coord 默认 light；三档建议值本身不含 xhigh。
+  assert.deepEqual(s.sessions, { coord: { tier: 'light' }, design: { platform: 'claude', tier: 'xhigh' }, normal: { platform: 'claude', tier: 'standard' } });
+  assert.ok(!Object.values(s.platforms).some(tiers => Object.hasOwn(tiers, 'xhigh')), '建议值不臆造 xhigh 档');
 });
 
 test('会话预填平台：优先选工作分配里在用的通用平台，不选排在前面的项目专用执行者', () => {
@@ -975,4 +983,144 @@ test('绕行替代是映射不出同档执行者的自愈别名：重放跳过�
   assert.equal(targetOf('DAG自动开发·light'), light, '别名不重放，规则回到被拦执行者');
   assert.equal(readDetours(config)[0].status, 'reverted');
   assert.match(result.detours.closed[0].reason, /不再经过|不存在/);
+});
+
+test('2026-12-27 分档重定：生成 DAG/PR/只读审阅者/跨平台换打法 light 审阅规则并通过接线校验', async () => {
+  const raw = baseRules();
+  raw.rules.find(r => r.name === '调度会话执行').cwd = '/control-plane';
+  raw.agents['ro-reviewer'] = { name: '只读审阅', worker: 'w', use: 'acp', command: ['/bin/ro-reviewer', '--acp'], access: 'read' };
+  const config = setup(raw);
+  const input = settings();
+  input.roles.review = { primary: 'ro-reviewer', fallback: 'codex-full' };
+  input.platforms['ro-reviewer'] = { light: 'ro-light', standard: 'ro-std', heavy: 'ro-heavy' };
+  // 场景 A：只读审阅者未配置分档（通过项目 roleOverrides 绑定），保留原模型并补齐 light/standard/heavy 三档只读执行者
+  const unconfiguredRo = setup(raw);
+  const builtRo = (await import('../src/platform-models.mjs')).buildRules(
+    rulesOf(unconfiguredRo),
+    settings(),
+    { dagProjects: ['/p/auto'], roleOverrides: { '/p/auto': { review: { primary: 'ro-reviewer', fallback: 'codex-full' } } } },
+  );
+  for (const tier of ['light', 'standard', 'heavy']) {
+    assert.equal(builtRo.agents[tierAgentId('ro-reviewer', tier)]?.access, 'read', `未配分档只读审阅者应生成 ${tier} 档执行者`);
+  }
+  assert.equal(builtRo.agents['ro-reviewer-tier-xhigh'], undefined);
+
+  // 场景 B：保存含只读审阅者配置，验证 DAG 审阅/跨平台换打法三档与 assertDagConsumers 接线校验
+  await applyPlatformModels(config, input, opts);
+  const saved = rulesOf(config);
+  const byType = type => saved.rules.find(r => r.when?.types?.includes(type));
+
+  assert.equal(byType('dag.auto.review.light')?.to, 'ro-reviewer-tier-light');
+  assert.equal(byType('dag.auto.review.standard')?.to, 'ro-reviewer-tier-standard');
+  assert.equal(byType('dag.auto.review.heavy')?.to, 'ro-reviewer-tier-heavy');
+  assert.doesNotThrow(() => assertDagConsumers({ rules: saved, source: 'local', project: '/p/auto', tiers: true, projectRoots: ['/p/auto'] }));
+  // 2026-12-27 P1 返工：旧版 rules.json 缺 review.light 且 standard 有效时平滑回退中档，接线校验放行不报错
+  const missingLight = structuredClone(saved);
+  missingLight.rules = missingLight.rules.filter(r => !r.when?.types?.includes('dag.auto.review.light'));
+  assert.doesNotThrow(() => assertDagConsumers({ rules: missingLight, source: 'local', project: '/p/auto', tiers: true, projectRoots: ['/p/auto'] }), '缺 review.light 且 standard 有效应放行（回退中档）');
+  // review.light 重复接收者（>1 个）仍拒绝
+  const dupLight = structuredClone(saved);
+  dupLight.rules.push(structuredClone(dupLight.rules.find(r => r.when?.types?.includes('dag.auto.review.light'))));
+  assert.throws(() => assertDagConsumers({ rules: dupLight, source: 'local', project: '/p/auto', tiers: true, projectRoots: ['/p/auto'] }), /review\.light/);
+  // review.light 指向未登记执行者仍拒绝
+  const badLight = structuredClone(saved);
+  badLight.rules.find(r => r.when?.types?.includes('dag.auto.review.light')).to = 'ghost-reviewer';
+  assert.throws(() => assertDagConsumers({ rules: badLight, source: 'local', project: '/p/auto', tiers: true, projectRoots: ['/p/auto'] }), /review\.light/);
+  // review.light 缺失且 review.standard 也缺失仍拒绝
+  const noStd = structuredClone(saved);
+  noStd.rules = noStd.rules.filter(r => !r.when?.types?.includes('dag.auto.review.light') && !r.when?.types?.includes('dag.auto.review.standard'));
+  assert.throws(() => assertDagConsumers({ rules: noStd, source: 'local', project: '/p/auto', tiers: true, projectRoots: ['/p/auto'] }), /review\.standard/);
+
+  // 跨平台换打法审阅覆盖 light/standard/heavy 三档
+  assert.ok(byType(dagPlatformEventType('/p/auto', 'review', 'light', 'workbuddy')), '跨平台换打法审阅必须包含 light 档');
+  assert.ok(byType(dagPlatformEventType('/p/auto', 'review', 'standard', 'workbuddy')));
+  assert.ok(byType(dagPlatformEventType('/p/auto', 'review', 'heavy', 'workbuddy')));
+
+  // PR 审阅补齐 light/standard/heavy 三档
+  const configPr = setup();
+  await applyPlatformModels(configPr, settings(), opts);
+  const savedPr = rulesOf(configPr);
+  for (const tier of ['light', 'standard', 'heavy']) {
+    assert.ok(savedPr.rules.some(r => r.when?.types?.some(t => t.endsWith(`.pr.review.${tier}`))), `PR 审阅必须生成 ${tier} 档规则`);
+  }
+  assert.ok(!savedPr.rules.some(r => r.when?.types?.some(t => t.endsWith('.xhigh'))), 'PR 审阅绝不生成 xhigh 规则');
+});
+
+test('2026-12-27 分档重定：逐平台在 TIERS 外独立选填 xhigh（留空可保存、不进自动规则）、默认档位与显式 tier 400 边界', async () => {
+  assert.deepEqual(TIERS, ['light', 'standard', 'heavy']);
+  const config = setup();
+  const input = settings();
+  // codex-full 配置选填 xhigh；claude 与 workbuddy 留空/省略
+  input.platforms['codex-full'] = { ...input.platforms['codex-full'], xhigh: 'gpt-5.4-xhigh' };
+  input.platforms.claude = { ...input.platforms.claude, xhigh: '' };
+  input.sessions = { coord: { tier: 'light' }, design: { platform: 'codex-full', tier: 'xhigh' }, normal: { platform: 'codex-full', tier: 'standard' } };
+
+  // 调度会话不允许配 xhigh
+  await assert.rejects(
+    () => applyPlatformModels(config, { ...input, sessions: { ...input.sessions, coord: { tier: 'xhigh' } } }, opts),
+    err => err instanceof PlatformModelsError && err.status === 400,
+  );
+  // 非法 xhigh 模型名拒绝
+  await assert.rejects(
+    () => applyPlatformModels(config, { ...input, platforms: { ...input.platforms, claude: { ...input.platforms.claude, xhigh: 'bad model!' } } }, opts),
+    err => err instanceof PlatformModelsError && err.status === 400,
+  );
+
+  // 未配 xhigh 的平台可正常保存；已配 xhigh 的平台绝不写入自动开发/审阅执行者或规则
+  await applyPlatformModels(config, input, opts);
+  const raw = rulesOf(config);
+  assert.ok(!Object.keys(raw.agents).some(id => id.includes('xhigh')), 'rules.json 执行者绝不含 xhigh');
+  assert.ok(!raw.rules.some(rule => rule.when?.types?.some(t => t.includes('xhigh'))), 'rules.json 规则绝不含 xhigh');
+  const data = readPlatformModels(config, { catalog, includeAntigravity: false });
+  assert.equal(data.platforms.find(p => p.id === 'codex-full')?.tiers?.xhigh, 'gpt-5.4-xhigh');
+  assert.equal(data.platforms.find(p => p.id === 'claude')?.tiers?.xhigh, undefined);
+  assert.equal(data.sessions.design.tier, 'xhigh', 'design 平台已配 xhigh 时保持 xhigh');
+
+  // 默认路径：design 选到已配 xhigh 平台走 xhigh；选到未配 xhigh 平台（claude）回退 heavy；normal 走 standard
+  const designDefault = await sessionLaunch(config, 'design');
+  assert.equal(designDefault.tier, 'xhigh');
+  assert.equal(designDefault.model, 'gpt-5.4-xhigh');
+  const designFallback = await sessionLaunch(config, 'design', 'claude');
+  assert.equal(designFallback.tier, 'heavy');
+  assert.equal(designFallback.model, 'opus');
+  const normalDefault = await sessionLaunch(config, 'normal');
+  assert.equal(normalDefault.tier, 'standard');
+  assert.equal(normalDefault.model, 'kimi-for-coding');
+
+  // 单次显式 tier：命中已配 xhigh 成功；未配 xhigh 明确 400（严禁静默降档为 heavy 或平台默认）
+  const explicitOk = await sessionLaunch(config, 'normal', 'codex-full', { tier: 'xhigh' });
+  assert.equal(explicitOk.tier, 'xhigh');
+  assert.equal(explicitOk.model, 'gpt-5.4-xhigh');
+  await assert.rejects(
+    () => sessionLaunch(config, 'normal', 'claude', { tier: 'xhigh' }),
+    err => err instanceof PlatformModelsError && err.status === 400 && /xhigh/.test(err.message),
+  );
+  await assert.rejects(
+    () => sessionLaunch(config, 'design', 'claude', { tier: 'xhigh' }),
+    err => err instanceof PlatformModelsError && err.status === 400 && /xhigh/.test(err.message),
+  );
+  // scheduling 传 tier、未知档位均明确 400
+  await assert.rejects(
+    () => sessionLaunch(config, 'scheduling', null, { tier: 'standard' }),
+    err => err instanceof PlatformModelsError && err.status === 400,
+  );
+  await assert.rejects(
+    () => sessionLaunch(config, 'normal', 'codex-full', { tier: 'ultra' }),
+    err => err instanceof PlatformModelsError && err.status === 400,
+  );
+  await assert.rejects(
+    () => sessionLaunch(config, 'normal', 'codex-full', { tier: '   ' }),
+    err => err instanceof PlatformModelsError && err.status === 400,
+  );
+
+  // 未开启分档时显式传 tier 也必须明确 400（绝不返回 null 回落平台默认模型）
+  const offConfig = setup();
+  await assert.rejects(
+    () => sessionLaunch(offConfig, 'normal', null, { tier: 'xhigh' }),
+    err => err instanceof PlatformModelsError && err.status === 400,
+  );
+  await assert.rejects(
+    () => sessionLaunch(offConfig, 'normal', 'codex-full', { tier: 'xhigh' }),
+    err => err instanceof PlatformModelsError && err.status === 400,
+  );
 });
