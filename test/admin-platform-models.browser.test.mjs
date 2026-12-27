@@ -350,3 +350,147 @@ test('Web 与鸿蒙外屏新建会话弹窗：单次选档、未配专家档禁�
   assert.equal(outerDialog.fitsViewport, true);
   assert.deepEqual(pageErrors, []);
 });
+
+// P2-1：新建会话「平台留默认」时必须按会话类型解析默认平台。
+// 服务端对 design / normal 各记 saved.sessions.<kind>.platform，而 /api/session-platforms 的 isDefault
+// 是两类默认平台的并集——用 find(isDefault) 会拿到「排在前面」的另一类默认平台，误判专家档可用性。
+function writeTierSettings(root, { design, normal }) {
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({
+    enabled: true,
+    platforms: {
+      'codex-full': { light: 'deepseek-v4.1-flash', standard: 'k3.2-flash', heavy: 'k3.1-pro' },
+      claude: { light: 'haiku', standard: 'sonnet', heavy: 'opus', xhigh: 'opus-xhigh' },
+    },
+    sessions: {
+      coord: { tier: 'light' },
+      design: { platform: design, tier: 'xhigh' },
+      normal: { platform: normal, tier: 'standard' },
+    },
+    fullAccessByPlatform: { 'codex-full': true, claude: true },
+  }, null, 2));
+}
+
+// 平台清单顺序取自 rules.json 的 agents 顺序：用来覆盖「另一类默认平台排在前面」的误判。
+function reorderRuleAgents(rulesFile, agentOrder) {
+  const doc = JSON.parse(readFileSync(rulesFile, 'utf8'));
+  const ordered = agentOrder.filter(id => doc.agents[id]).map(id => [id, doc.agents[id]]);
+  const rest = Object.entries(doc.agents).filter(([id]) => !ordered.some(([key]) => key === id));
+  writeFileSync(rulesFile, JSON.stringify({ ...doc, agents: Object.fromEntries([...ordered, ...rest]) }, null, 2));
+}
+
+async function openTierNewSession(t, { agentOrder, design, normal }) {
+  const { root, rulesFile, catalog, sessions } = createAdminFixture(t);
+  reorderRuleAgents(rulesFile, agentOrder);
+  writeTierSettings(root, { design, normal });
+  const snapshot = { seq: 1, totals: {}, spending: { today: {} }, cards: [], agents: [], channels: [], lines: [], runs: [], timers: [], hasMore: false };
+  const hub = await fakeHub((req, res) => json(res, req.url.startsWith('/v1/state') ? snapshot : {}));
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'k', rulesFile, cliPath: '/nonexistent', root, projectRoots: [root], platformCatalog: catalog, platformCheck: async () => {} }, sessions);
+  const url = await listen(server);
+  const browser = await launchBrowser();
+  t.after(async () => { await browser.close(); await close(server); await close(hub.server); });
+  const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
+  const pageErrors = [];
+  page.on('pageerror', err => pageErrors.push(err.message));
+  page.on('dialog', dialog => dialog.accept());
+  await page.goto(url, { waitUntil: 'load' });
+  await page.locator('#overview-new-session').click();
+  await page.locator('#new-session-dialog[open]').waitFor();
+  await page.waitForFunction(() => document.querySelectorAll('#new-session-platform option').length >= 3);
+  // 分类型默认平台映射来自管理后台设置接口；等到它就位（没有就等一小会儿，保证断言看到的是稳定态）。
+  await Promise.race([
+    page.waitForResponse(res => res.url().includes('/api/admin/platform-models')).catch(() => {}),
+    page.waitForTimeout(600),
+  ]);
+  return { page, pageErrors };
+}
+
+const tierState = page => page.evaluate(() => ({
+  platform: document.querySelector('#new-session-platform').value,
+  value: document.querySelector('#new-session-tier').value,
+  disabled: document.querySelector('#new-session-tier').disabled,
+  xhighDisabled: document.querySelector('#new-session-tier option[value="xhigh"]').disabled,
+  hintHidden: document.querySelector('#new-session-tier-hint').hidden,
+  hintText: document.querySelector('#new-session-tier-hint').textContent,
+  optionOrder: [...document.querySelectorAll('#new-session-platform option')].map(option => option.value).filter(Boolean),
+}));
+
+test('Web 新建会话留默认平台按会话类型判定专家档：设计有档/普通无档与普通有档/设计无档正反双向', { skip: browserSkip }, async t => {
+  // 场景 a：设计默认 claude（已配 xhigh），普通默认 codex-full（未配 xhigh）；claude 在平台清单里排在前面。
+  {
+    const { page, pageErrors } = await openTierNewSession(t, {
+      agentOrder: ['claude', 'codex-full', 'gemini'],
+      design: 'claude',
+      normal: 'codex-full',
+    });
+    assert.deepEqual((await tierState(page)).optionOrder[0], 'claude', '前置条件：claude 应排在平台清单最前');
+
+    // 普通会话留默认 → 默认平台 codex-full 无 xhigh：必须禁用专家档并点名该平台（不能沿用排在前面的 claude）。
+    const normalDefault = await tierState(page);
+    assert.equal(normalDefault.platform, '', '前置条件：平台应留默认');
+    assert.equal(normalDefault.xhighDisabled, true, '普通会话默认平台未配专家档，xhigh 必须禁用');
+    assert.equal(normalDefault.hintHidden, false);
+    assert.match(normalDefault.hintText, /未配置专家档/);
+    assert.match(normalDefault.hintText, /Codex/, `提示应点名普通会话的实际默认平台，实际：${normalDefault.hintText}`);
+    assert.doesNotMatch(normalDefault.hintText, /Claude/, `提示不得点名另一类型的默认平台，实际：${normalDefault.hintText}`);
+
+    // 切到设计会话（默认 claude 有 xhigh）：恢复可选、无禁用提示；选 xhigh 后切回普通会话必须回退档位。
+    await page.locator('[data-type-override="design"]').click();
+    const designDefault = await tierState(page);
+    assert.equal(designDefault.xhighDisabled, false, '设计会话默认平台已配专家档，xhigh 应可选');
+    assert.doesNotMatch(designDefault.hintText, /未配置专家档/, `设计会话不应出现未配置提示：${designDefault.hintText}`);
+    await page.locator('#new-session-tier').selectOption('xhigh');
+    await page.locator('[data-type-override="normal"]').click();
+    const backToNormal = await tierState(page);
+    assert.equal(backToNormal.xhighDisabled, true, '切回普通会话后 xhigh 必须重新禁用');
+    assert.equal(backToNormal.value, '', '已选 xhigh 在切到无专家档的会话类型后必须回退，不得停留在被禁用档位');
+    assert.match(backToNormal.hintText, /Codex/);
+
+    // 再切回设计会话：xhigh 恢复可选且提示不再是禁用文案。
+    await page.locator('[data-type-override="design"]').click();
+    const backToDesign = await tierState(page);
+    assert.equal(backToDesign.xhighDisabled, false);
+    assert.doesNotMatch(backToDesign.hintText, /未配置专家档/);
+
+    // 调度会话仍整体置灰。
+    await page.locator('[data-type-override="scheduling"]').click();
+    const scheduling = await tierState(page);
+    assert.equal(scheduling.disabled, true);
+    assert.equal(scheduling.value, '');
+    assert.match(scheduling.hintText, /中台规则/);
+    assert.deepEqual(pageErrors, []);
+  }
+
+  // 场景 b：对调默认平台（设计默认 codex-full 无 xhigh、普通默认 claude 有 xhigh），
+  // 并让 codex-full 排在平台清单最前——覆盖「排在前面的默认平台被误用而误禁 + 报错平台名」。
+  {
+    const { page, pageErrors } = await openTierNewSession(t, {
+      agentOrder: ['codex-full', 'claude', 'gemini'],
+      design: 'codex-full',
+      normal: 'claude',
+    });
+    assert.deepEqual((await tierState(page)).optionOrder[0], 'codex-full', '前置条件：codex-full 应排在平台清单最前');
+
+    // 普通会话留默认 → 默认平台 claude 有 xhigh：必须可选，且不得点名 codex-full。
+    const normalDefault = await tierState(page);
+    assert.equal(normalDefault.platform, '', '前置条件：平台应留默认');
+    assert.equal(normalDefault.xhighDisabled, false, '普通会话默认平台已配专家档，xhigh 必须可选');
+    assert.doesNotMatch(normalDefault.hintText, /未配置专家档/, `普通会话不应出现未配置提示：${normalDefault.hintText}`);
+
+    // 选 xhigh 后切到设计会话（默认 codex-full 无 xhigh）：禁用 + 点名 codex-full + 档位回退。
+    await page.locator('#new-session-tier').selectOption('xhigh');
+    await page.locator('[data-type-override="design"]').click();
+    const designDefault = await tierState(page);
+    assert.equal(designDefault.xhighDisabled, true, '设计会话默认平台未配专家档，xhigh 必须禁用');
+    assert.equal(designDefault.value, '', '已选 xhigh 必须回退，不得停留在被禁用档位');
+    assert.match(designDefault.hintText, /未配置专家档/);
+    assert.match(designDefault.hintText, /Codex/, `提示应点名设计会话的实际默认平台，实际：${designDefault.hintText}`);
+    assert.doesNotMatch(designDefault.hintText, /Claude/, `提示不得点名另一类型的默认平台，实际：${designDefault.hintText}`);
+
+    // 切回普通会话：xhigh 恢复可选。
+    await page.locator('[data-type-override="normal"]').click();
+    const backToNormal = await tierState(page);
+    assert.equal(backToNormal.xhighDisabled, false);
+    assert.doesNotMatch(backToNormal.hintText, /未配置专家档/);
+    assert.deepEqual(pageErrors, []);
+  }
+});

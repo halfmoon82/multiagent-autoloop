@@ -1772,6 +1772,22 @@ function paintClassification() {
   $('classification-contract').textContent = meta.contract;
   updateNewSessionTier();
 }
+// 分类型默认平台（P2-1）：服务端按会话类型各记一份 saved.sessions.<kind>.platform（见 platform-models 的会话启动口径，
+// 且只在分档 enabled 时生效）。网页端从 /api/admin/platform-models 读同一份 sessions 映射；取不到就退回旧口径。
+let sessionDefaultPlatforms = null; // { design: { platform }, normal: { platform } } | null
+async function loadSessionDefaultPlatforms() {
+  try {
+    const payload = await api('/api/admin/platform-models');
+    const sessions = payload?.enabled === true && payload.sessions && typeof payload.sessions === 'object' ? payload.sessions : null;
+    sessionDefaultPlatforms = sessions;
+  } catch { sessionDefaultPlatforms = null; } // 管理后台设置暂不可用：不阻断创建，按旧口径判定
+}
+function defaultPlatformForKind(kind) {
+  const id = String(sessionDefaultPlatforms?.[kind]?.platform || '').trim();
+  if (!id) return null;
+  const platforms = Array.isArray(state.sessionPlatforms) ? state.sessionPlatforms : [];
+  return platforms.find(item => item.id === id) || null;
+}
 // 单次「模型档位」选择器防呆（2026-12-27 分档重定）：
 // 调度会话置灰禁选；所选平台未配专家档（xhigh）时禁用 xhigh 项并提示原因；切换平台时同步回退。
 function updateNewSessionTier() {
@@ -1791,9 +1807,11 @@ function updateNewSessionTier() {
   tierSelect.disabled = false;
   const platforms = Array.isArray(state.sessionPlatforms) ? state.sessionPlatforms : [];
   const chosenId = $('new-session-platform')?.value || '';
+  // 留默认时按当前会话类型取默认平台：/api/session-platforms 的 isDefault 是设计/普通两类默认平台的并集，
+  // 用它 find 会拿到排在前面的另一类默认平台，导致专家档误判（P2-1）。
   const selected = chosenId
     ? platforms.find(item => item.id === chosenId) || null
-    : platforms.find(item => item.isDefault) || null;
+    : defaultPlatformForKind(typeOverride);
   const hasXhigh = selected
     ? Boolean(String(selected.tiers?.xhigh || '').trim())
     : (!platforms.length || platforms.some(item => Boolean(String(item.tiers?.xhigh || '').trim())));
@@ -1833,6 +1851,7 @@ async function loadSessionPlatforms() {
 function openNewSession(prefill = null) {
   if (prefill instanceof Event) prefill = null;
   loadSessionPlatforms();
+  loadSessionDefaultPlatforms().then(updateNewSessionTier); // 打开弹窗即取最新分类型默认平台，就位后重算专家档可用性
   showView('sessions');
   if (!$('new-session-project').options.length) { showNotice('未发现可用项目，请先配置 AUTOLOOP_PROJECT_ROOTS。'); return; }
   selectType('normal', false);

@@ -16,6 +16,7 @@ import {
   buildAdminSavePayload,
   buildAdminPlatformPage,
   initialAdminDraft,
+  sessionDefaultPlatformId,
 } from '../mobile/src/core/admin.mjs';
 import { resolveSessionTierControl, requestCreateSessionWithTier } from '../mobile/app/www/pages/sessions.mjs';
 import { createConsoleServer } from '../src/server.mjs';
@@ -160,6 +161,64 @@ test('mobile/app/www/pages/sessions：单次选档防呆逻辑与带 tier 提交
   );
 });
 
+// P2-1 分类型默认平台：/api/session-platforms 的 isDefault 是 design/normal 并集，平台留默认时必须
+// 按管理后台 enabled + sessions.<kind>.platform 判定，否则专家档可用性与提示里的平台名都会错。
+test('P2-1 mobile：平台留默认按会话类型解析默认平台（enabled 闸门 + 双向默认配置）', () => {
+  const withXhigh = { id: 'claude', name: 'Claude Code', tiers: { light: 'h', standard: 's', heavy: 'o', xhigh: 'ox' } };
+  const noXhigh = { id: 'codex-full', name: 'Codex', tiers: { light: 'm1', standard: 'm2', heavy: 'm3' } };
+
+  // 管理后台配置读取：只有 enabled === true 才认 sessions.<kind>.platform（同 src/platform-models.mjs:853）
+  assert.equal(sessionDefaultPlatformId({ enabled: true, sessions: { design: { platform: 'claude' } } }, 'design'), 'claude');
+  assert.equal(sessionDefaultPlatformId({ enabled: true, sessions: { normal: { platform: 'codex-full' } } }, 'normal'), 'codex-full');
+  assert.equal(sessionDefaultPlatformId({ enabled: false, sessions: { design: { platform: 'claude' } } }, 'design'), '');
+  assert.equal(sessionDefaultPlatformId({ sessions: { design: { platform: 'claude' } } }, 'design'), '');
+  assert.equal(sessionDefaultPlatformId(null, 'design'), '');
+  assert.equal(sessionDefaultPlatformId({ enabled: true }, 'scheduling'), '');
+  assert.equal(sessionDefaultPlatformId({ enabled: true, sessions: { design: { platform: '  ' } } }, 'design'), '');
+
+  // 方向 a：claude（有 xhigh）排在前，普通会话默认 codex-full（无 xhigh）
+  const orderA = [withXhigh, { ...noXhigh, isDefault: true }];
+  const aDesign = resolveSessionTierControl({ kind: 'design', platforms: orderA, selectedPlatform: '', selectedTier: 'xhigh', defaultPlatformId: 'claude' });
+  assert.equal(aDesign.xhighDisabled, false);
+  assert.equal(aDesign.selectedTier, 'xhigh');
+  assert.equal(aDesign.options.find(o => o.id === 'xhigh')?.disabled, false);
+  const aNormal = resolveSessionTierControl({ kind: 'normal', platforms: orderA, selectedPlatform: '', selectedTier: 'xhigh', defaultPlatformId: 'codex-full' });
+  assert.equal(aNormal.xhighDisabled, true);
+  assert.equal(aNormal.selectedTier, '', '从无 xhigh 切回普通会话必须回退，不停留在被禁用的 xhigh');
+  assert.match(aNormal.hint, /Codex 未配置专家档/);
+  assert.doesNotMatch(aNormal.hint, /Claude/);
+
+  // 方向 b：codex-full（无 xhigh）排在前，设计会话默认 claude（有 xhigh）——旧口径 isDefault 会误取 Codex
+  const orderB = [{ ...noXhigh, isDefault: true }, withXhigh];
+  const bDesign = resolveSessionTierControl({ kind: 'design', platforms: orderB, selectedPlatform: '', selectedTier: 'xhigh', defaultPlatformId: 'claude' });
+  assert.equal(bDesign.xhighDisabled, false, '设计会话默认 claude（已配 xhigh），不得被排在前面的 Codex 误判');
+  assert.equal(bDesign.selectedTier, 'xhigh');
+  assert.doesNotMatch(bDesign.hint, /未配置专家档/);
+  const bNormal = resolveSessionTierControl({ kind: 'normal', platforms: orderB, selectedPlatform: '', selectedTier: 'xhigh', defaultPlatformId: 'codex-full' });
+  assert.equal(bNormal.xhighDisabled, true);
+  assert.equal(bNormal.selectedTier, '');
+  assert.match(bNormal.hint, /Codex 未配置专家档/);
+
+  // 切换会话类型时档位回退：design（claude/xhigh）→ normal（codex-full）不得停留在 xhigh
+  const switching = resolveSessionTierControl({ kind: 'normal', platforms: orderB, selectedPlatform: '', selectedTier: 'xhigh', defaultPlatformId: 'codex-full' });
+  assert.equal(switching.selectedTier, '');
+  assert.equal(resolveSessionTierControl({ kind: 'design', platforms: orderB, selectedPlatform: '', selectedTier: switching.selectedTier, defaultPlatformId: 'claude' }).selectedTier, '');
+
+  // 显式选平台优先于按类型默认；scheduling 仍置灰且与默认平台无关
+  const explicit = resolveSessionTierControl({ kind: 'normal', platforms: orderA, selectedPlatform: 'claude', selectedTier: 'xhigh', defaultPlatformId: 'codex-full' });
+  assert.equal(explicit.xhighDisabled, false);
+  assert.equal(explicit.selectedTier, 'xhigh');
+  const sched = resolveSessionTierControl({ kind: 'scheduling', platforms: orderA, selectedPlatform: '', selectedTier: 'xhigh', defaultPlatformId: 'claude' });
+  assert.equal(sched.disabled, true);
+  assert.equal(sched.selectedTier, '');
+  assert.match(sched.hint, /中台规则/);
+
+  // 未拿到管理后台配置（defaultPlatformId 为空）时保持旧口径，不回归
+  const legacy = resolveSessionTierControl({ kind: 'normal', platforms: orderA, selectedPlatform: '', selectedTier: '' });
+  assert.equal(legacy.xhighDisabled, true);
+  assert.match(legacy.hint, /Codex 未配置专家档/);
+});
+
 test('浏览器 390x844：安卓管理后台专家档卡片 + 新建会话单次选档与防呆', { skip: browserSkip }, async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'mobile-tier-ui-'));
   const repo = path.join(root, 'demo');
@@ -180,20 +239,24 @@ test('浏览器 390x844：安卓管理后台专家档卡片 + 新建会话单次
 
   const adminPuts = [];
   const createdPayloads = [];
+  // 分类型默认平台可在测试中途改写：管理后台段落用 codex-full，新建会话段落改成 design=claude（有 xhigh）。
+  let adminSessions = { ...SAMPLE_PLATFORM_DATA().sessions };
   await page.route('**/api/mobile/admin/platform-models', async route => {
-    if (route.request().method() === 'GET') return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(SAMPLE_PLATFORM_DATA()) });
+    if (route.request().method() === 'GET') {
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ...SAMPLE_PLATFORM_DATA(), sessions: adminSessions }) });
+    }
     adminPuts.push(JSON.parse(route.request().postData()));
     return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ backup: 'rules.json.bak-xhigh' }) });
   });
+  // 平台清单也可中途改写：正反两个方向（P2-1）分别验证「默认平台在前」与「另一平台在前且 isDefault」。
+  let mobilePlatforms = [
+    { id: 'codex-full', name: 'Codex', defaultModel: 'gpt-5.2', isDefault: true, tiers: { light: 'gpt-5.1-mini', standard: 'gpt-5.2', heavy: 'gpt-5.4' } },
+    { id: 'claude', name: 'Claude Code', defaultModel: 'sonnet', isDefault: false, tiers: { light: 'haiku', standard: 'sonnet', heavy: 'opus', xhigh: 'opus-xhigh' } },
+  ];
   await page.route('**/api/mobile/session-platforms', route => route.fulfill({
     status: 200,
     contentType: 'application/json',
-    body: JSON.stringify({
-      platforms: [
-        { id: 'codex-full', name: 'Codex', defaultModel: 'gpt-5.2', isDefault: true, tiers: { light: 'gpt-5.1-mini', standard: 'gpt-5.2', heavy: 'gpt-5.4' } },
-        { id: 'claude', name: 'Claude Code', defaultModel: 'sonnet', isDefault: false, tiers: { light: 'haiku', standard: 'sonnet', heavy: 'opus', xhigh: 'opus-xhigh' } },
-      ],
-    }),
+    body: JSON.stringify({ platforms: mobilePlatforms }),
   }));
   await page.route('**/api/mobile/sessions', async route => {
     if (route.request().method() === 'POST') {
@@ -250,12 +313,37 @@ test('浏览器 390x844：安卓管理后台专家档卡片 + 新建会话单次
     disabled: document.querySelector('#page-sessions [data-new-session-tier]').disabled,
     xhighDisabled: document.querySelector('#page-sessions [data-new-session-tier] option[value="xhigh"]').disabled,
     hint: document.querySelector('#page-sessions [data-new-session-tier-hint]').textContent,
+    // P2-2 可见标题（设计稿 mobile-new-session-after.jpg）：普通会话默认 codex-full 未配 xhigh，提示点名 Codex
+    namedPlatform: /Codex 未配置专家档/.test(document.querySelector('#page-sessions [data-new-session-tier-hint]').textContent),
     overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
   }));
   assert.equal(mobileDefaultTier.disabled, false);
   assert.equal(mobileDefaultTier.xhighDisabled, true);
   assert.match(mobileDefaultTier.hint, /未配置专家档/);
+  assert.equal(mobileDefaultTier.namedPlatform, true, '普通会话默认平台是 Codex，提示须点名它');
   assert.equal(mobileDefaultTier.overflowX, false, '390x844 新建会话页不得横向溢出');
+
+  // P2-2 档位选择器必须有可见标题「模型档位」，不是只有 aria-label。
+  // 文本与尺寸都在单个 page.evaluate 内取：两步式 boundingBox()/elementHandle() 会被 browser-atomic-lint 拦下。
+  await page.waitForFunction(() => Boolean(document.querySelector('#page-sessions .sessions-tier-field [data-new-session-tier-label]')));
+  const tierLabel = await page.evaluate(() => {
+    const el = document.querySelector('#page-sessions .sessions-tier-field [data-new-session-tier-label]');
+    if (!el) return null;
+    const box = el.getBoundingClientRect();
+    return { text: (el.textContent || '').trim(), width: box.width, height: box.height, display: getComputedStyle(el).display };
+  });
+  assert.ok(tierLabel, '档位区须有「模型档位」标题节点');
+  assert.equal(tierLabel.text, '模型档位');
+  assert.ok(tierLabel.width > 0 && tierLabel.height > 0, '「模型档位」标题须真实占位可见');
+  assert.notEqual(tierLabel.display, 'none', '「模型档位」标题不得被隐藏');
+  // 标题与下拉关联（label for / 无障碍仍可读）
+  const tierLabelLink = await page.evaluate(() => ({
+    aria: document.querySelector('#page-sessions [data-new-session-tier]')?.getAttribute('aria-label'),
+    forId: document.querySelector('#page-sessions [data-new-session-tier-label]')?.getAttribute('for'),
+    selectId: document.querySelector('#page-sessions [data-new-session-tier]')?.id,
+  }));
+  assert.equal(tierLabelLink.aria, '模型档位');
+  assert.equal(tierLabelLink.forId, tierLabelLink.selectId, '标题须通过 label for 关联到档位下拉');
 
   // 切到调度会话 → 档位选择器置灰
   await page.locator('#page-sessions .sessions-new-kinds button', { hasText: '调度会话' }).click();
@@ -265,6 +353,36 @@ test('浏览器 390x844：安卓管理后台专家档卡片 + 新建会话单次
   }));
   assert.equal(mobileSchedTier.disabled, true);
   assert.match(mobileSchedTier.hint, /中台规则/);
+
+  // P2-1 分类型默认平台：把管理后台设计会话默认平台改成 claude（已配 xhigh），普通会话仍 codex-full。
+  // 平台留默认时，设计会话须放开 xhigh，切回普通会话须禁用并回退。
+  adminSessions = { ...adminSessions, design: { platform: 'claude', tier: 'xhigh' } };
+  await page.locator('#page-sessions [data-view="new"] .sessions-back').click();
+  await page.locator('#page-sessions [data-view="list"]').waitFor({ state: 'visible' });
+  await page.locator('#page-sessions .sessions-new-btn').click();
+  await page.waitForFunction(() => document.querySelectorAll('#page-sessions .sessions-platform-select option').length >= 3);
+  await page.locator('#page-sessions .sessions-new-kinds button', { hasText: '设计会话' }).click();
+  await page.locator('#page-sessions .sessions-platform-select').selectOption('');
+  // 先等分类型默认平台落地（管理后台配置是并行异步拉取的），再选 xhigh：
+  // 否则先选中随后被禁用的 xhigh 会抖一下，断言也会读到中间态。
+  await page.waitForFunction(() => document.querySelector('#page-sessions [data-new-session-tier] option[value="xhigh"]')?.disabled === false);
+  await page.locator('#page-sessions [data-new-session-tier]').selectOption('xhigh');
+  const designDefaultTier = await page.evaluate(() => ({
+    xhighDisabled: document.querySelector('#page-sessions [data-new-session-tier] option[value="xhigh"]').disabled,
+    hint: document.querySelector('#page-sessions [data-new-session-tier-hint]').textContent,
+  }));
+  assert.equal(designDefaultTier.xhighDisabled, false, '设计会话默认 claude 已配 xhigh，专家档须可选');
+  assert.doesNotMatch(designDefaultTier.hint, /未配置专家档/);
+
+  // 切回普通会话（默认 codex-full 无 xhigh）：禁用并回退，不停留在被禁用的 xhigh
+  await page.locator('#page-sessions .sessions-new-kinds button', { hasText: '普通会话' }).click();
+  await page.waitForFunction(() => document.querySelector('#page-sessions [data-new-session-tier] option[value="xhigh"]')?.disabled === true);
+  const backToNormal = await page.evaluate(() => ({
+    value: document.querySelector('#page-sessions [data-new-session-tier]').value,
+    hint: document.querySelector('#page-sessions [data-new-session-tier-hint]').textContent,
+  }));
+  assert.equal(backToNormal.value, '', '切回普通会话必须回退掉被禁用的 xhigh');
+  assert.match(backToNormal.hint, /Codex 未配置专家档/);
 
   // 切回设计会话 + claude 平台 → 选 xhigh 提交
   await page.locator('#page-sessions .sessions-new-kinds button', { hasText: '设计会话' }).click();

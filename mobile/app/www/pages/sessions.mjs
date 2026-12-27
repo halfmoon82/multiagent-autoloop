@@ -247,6 +247,8 @@ export async function requestProjectCreate(client, { name, remoteName, visibilit
 
 // ---- 新建会话单次「模型档位」选择器（2026-12-27 分档重定，与网页 public/app.mjs 同口径） ----
 // 调度会话置灰禁选；所选平台未配专家档（xhigh）时禁用 xhigh 项并提示原因；切换平台时同步回退。
+// 平台留默认时按 defaultPlatformId 取当前会话类型的默认平台（P2-1）：/api/session-platforms 的 isDefault
+// 是 design/normal 并集，用它 find 会拿到排在前面的另一类默认平台，导致专家档误判与提示平台名错误。
 export const NEW_SESSION_TIER_OPTIONS = Object.freeze([
   { id: '', label: '默认（跟随管理后台）' },
   { id: 'light', label: '便宜档（light）' },
@@ -255,7 +257,31 @@ export const NEW_SESSION_TIER_OPTIONS = Object.freeze([
   { id: 'xhigh', label: '专家档（xhigh）' },
 ]);
 
-export function resolveSessionTierControl({ kind = 'normal', platforms = [], selectedPlatform = '', selectedTier = '' } = {}) {
+// 分类型默认平台 id（P2-1）：与 mobile/src/core/admin.mjs 的 sessionDefaultPlatformId 同口径
+// —— 只有 enabled === true 的管理后台配置才认 sessions.<kind>.platform。这里不静态 import 该模块
+// （受限静态服务下 Node 侧路径不存在会炸单测），只复刻这三行判定。
+function defaultPlatformIdForKind(data, kind = 'normal') {
+  if (!data || typeof data !== 'object' || data.enabled !== true) return '';
+  return String(data.sessions?.[kind]?.platform ?? '').trim();
+}
+
+// 读管理后台配置 GET /api/mobile/admin/platform-models（与写路由同口径：同源 + 控制台请求头 + 设备凭证，
+// 见 mobile/src/core/write.mjs 的 admin()）。读取失败返回 null，让档位判定退回旧的 isDefault 口径。
+export async function loadAdminPlatformModels(client, { fetchImpl } = {}) {
+  if (!client || !client.origin) return null;
+  let token;
+  try { token = await client.tokenStore.get(); } catch { token = null; }
+  if (typeof token !== 'string' || !token) return null;
+  const url = new URL('/api/mobile/admin/platform-models', client.origin);
+  const doFetch = fetchImpl || ((target, init) => globalThis.fetch(target, init));
+  try {
+    const response = await doFetch(url.toString(), { headers: { 'x-console-request': '1', 'x-device-token': token } });
+    if (!response || response.ok !== true) return null;
+    return await response.json();
+  } catch { return null; }
+}
+
+export function resolveSessionTierControl({ kind = 'normal', platforms = [], selectedPlatform = '', selectedTier = '', defaultPlatformId = '' } = {}) {
   const validTier = ['light', 'standard', 'heavy', 'xhigh'].includes(selectedTier) ? selectedTier : '';
   if (kind === 'scheduling') {
     return {
@@ -268,9 +294,13 @@ export function resolveSessionTierControl({ kind = 'normal', platforms = [], sel
   }
   const list = Array.isArray(platforms) ? platforms : [];
   const chosenId = String(selectedPlatform || '').trim();
+  // 平台留默认时按会话类型取管理后台默认平台；没配（或取不到）才退回 isDefault 旧口径。
+  const fallbackDefaultId = String(defaultPlatformId || '').trim();
   const selected = chosenId
     ? list.find(item => item && item.id === chosenId) || null
-    : list.find(item => item && item.isDefault) || null;
+    : (fallbackDefaultId
+      ? list.find(item => item && item.id === fallbackDefaultId) || null
+      : list.find(item => item && item.isDefault) || null);
   const hasXhigh = selected
     ? Boolean(String(selected.tiers?.xhigh || '').trim())
     : (!list.length || list.some(item => Boolean(String(item?.tiers?.xhigh || '').trim())));
@@ -701,6 +731,7 @@ export function mount(ctx) {
     follow: true, listScroll: 0, promptExpanded: false,
     drafts: { composer: '', question: '' }, respondingSince: 0,
     projects: [], cards: [], newPrompt: '', selectedKind: null, kindPicked: false, platforms: [], selectedPlatform: '', selectedTier: '', permissionKey: '',
+    adminPlatformModels: null, // 管理后台配置快照（P2-1 分类型默认平台），null = 尚未取到，按旧 isDefault 口径
     list: null, rawArchives: [], menuText: '',
   };
 
@@ -952,9 +983,11 @@ export function mount(ctx) {
   const newPromptRow = node('div', { className: 'sessions-new-prompt-row' }, [newPrompt, newMic]);
   const newKinds = node('div', { className: 'sessions-new-kinds' });
   const newPlatform = node('select', { className: 'sessions-project-select sessions-platform-select', attrs: { 'aria-label': '会话平台' } });
-  const newTier = node('select', { className: 'sessions-project-select sessions-tier-select', attrs: { 'aria-label': '模型档位', 'data-new-session-tier': '' } });
+  const newTier = node('select', { className: 'sessions-project-select sessions-tier-select', attrs: { id: 'sessions-new-tier-select', 'aria-label': '模型档位', 'data-new-session-tier': '' } });
+  // P2-2 可见标题（设计稿 mobile-new-session-after.jpg）：档位选择器不能只有 aria-label，须有看得见的「模型档位」。
+  const newTierLabel = node('label', { className: 'sessions-tier-label', text: '模型档位', attrs: { for: 'sessions-new-tier-select', 'data-new-session-tier-label': '' } });
   const newTierHint = node('p', { className: 'hint sessions-tier-hint', attrs: { hidden: '', 'data-new-session-tier-hint': '' } });
-  const newTierBox = node('div', { className: 'sessions-tier-field' }, [newTier, newTierHint]);
+  const newTierBox = node('div', { className: 'sessions-tier-field' }, [newTierLabel, newTier, newTierHint]);
   const newRecommend = node('p', { className: 'hint sessions-recommend' });
   // design:newsession-attach 新建会话附件：按钮 + 芯片列表，复用 composer 同款样式与多选口径。
   // 独立 class（sessions-new-*）：与详情 composer 的同名控件区分，浏览器测试与样式互不干扰。
@@ -2972,6 +3005,8 @@ export function mount(ctx) {
       platforms: state.platforms,
       selectedPlatform: form.selectedPlatform,
       selectedTier: state.selectedTier,
+      // P2-1：平台留默认时按会话类型取管理后台默认平台（设计/普通各一份），不再一律认 isDefault。
+      defaultPlatformId: defaultPlatformIdForKind(state.adminPlatformModels, form.selectedKind),
     });
     state.selectedTier = tierUi.selectedTier;
     newTier.replaceChildren(...tierUi.options.map(item => {
@@ -3055,6 +3090,12 @@ export function mount(ctx) {
     renderNewForm();
     // 平台清单每次进入新建页刷新一次；读取失败保留「默认平台」，不阻断创建。
     if (write?.listPlatforms) void write.listPlatforms().then(list => { state.platforms = list; renderNewForm(); }).catch(() => {});
+    // P2-1 分类型默认平台：与平台清单并行读管理后台配置，读到就重算档位；失败静默（沿用上次快照/旧口径），不阻断创建。
+    void loadAdminPlatformModels(ctx.client).then(data => {
+      if (!data) return;
+      state.adminPlatformModels = data;
+      renderNewForm();
+    });
   });
   searchInput.addEventListener('input', event => {
     state.query = event.target.value;

@@ -74,6 +74,16 @@ export function initialAdminDraft(data) {
   return { enabled: data.enabled === true, platforms, roles: clone(object(data.roles)), sessions, billingByPlatform };
 }
 
+// 分类型默认平台（P2-1）：只在分档 enabled 时生效，取 saved.sessions.<kind>.platform，与服务端
+// src/platform-models.mjs 的会话启动口径一致（saved?.enabled === true ? item?.platform : null）。
+// /api/session-platforms 的 isDefault 是 design/normal 并集，不能用来按会话类型推断默认平台。
+// 取不到（未开启 / 无该类型 / 未选平台）返回空串，调用方回退旧口径，不阻断创建。
+export function sessionDefaultPlatformId(data, kind = 'normal') {
+  if (!data || typeof data !== 'object' || data.enabled !== true) return '';
+  const item = data.sessions && typeof data.sessions === 'object' ? data.sessions[kind] : null;
+  return String(item?.platform ?? '').trim();
+}
+
 // 会话默认档位有效值：设为 xhigh 但所选平台未配专家档时，读/启动侧回退 heavy（与服务端同口径）。
 export function effectiveAdminSessionTier(draft, kind = 'design') {
   const item = draft?.sessions?.[kind];
