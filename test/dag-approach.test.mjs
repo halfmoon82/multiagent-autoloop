@@ -231,3 +231,30 @@ test('structured failureCategory: only capability_gap bumps tier (capped at heav
   assert.equal(capped.tier, 'heavy');
   assert.notEqual(capped.tier, 'xhigh');
 });
+
+test('classifyFailure 识别容量不足表述与 npm ERR!，且能力不足不被 auth 领域词误覆盖、通过测试日志不污染分类', () => {
+  for (const text of [
+    '确实因容量无法完成本节点，建议升档或拆批',
+    '单轮容量不足，无法完成全部改造',
+    '本节点任务量超出容量，未收敛',
+    '上下文超限导致推理中断',
+    'capacity limit reached before finishing refactor',
+    'context window exceeded while resolving state machine',
+  ]) {
+    assert.equal(classifyFailure({ detail: { tests: text } }), 'capability_gap', text);
+  }
+  // 磁盘容量属于 env，不得误判为 capability_gap
+  assert.equal(classifyFailure({ detail: { tests: '磁盘容量不足，写入失败' } }), 'env');
+  assert.equal(classifyFailure({ lastError: 'ENOSPC disk capacity exceeded' }), 'env');
+  // 能力/容量不足文本提到 auth/oauth/credentials 领域词时仍判 capability_gap，纯 401 仍判 auth
+  assert.equal(classifyFailure({ detail: { tests: '因容量不足无法完成 oauth credentials 边界重构' } }), 'capability_gap');
+  assert.equal(classifyFailure({ detail: { tests: '401 Unauthorized: invalid token' } }), 'auth');
+  // npm ERR! 带空格后缀应命中 deps
+  assert.equal(classifyFailure({ detail: { tests: 'npm ERR! code E404 Not Found' } }), 'deps');
+  assert.equal(classifyFailure({ lastError: 'npm ERR! peer dep conflict' }), 'deps');
+  // 已通过的验证日志（exitCode === 0）不得污染分类
+  assert.equal(
+    classifyFailure({ reason: 'outcome:rework', detail: { tests: '实现缺边界处理' }, tests: { exitCode: 0, tail: 'ok - 401 Unauthorized test passed' } }),
+    'unknown',
+  );
+});

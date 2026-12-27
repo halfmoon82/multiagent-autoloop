@@ -22,11 +22,11 @@ export const NO_CROSS_PLATFORM_ROUTE = '同平台升档（无跨平台路由）'
 export const NO_CROSS_PLATFORM_SAME_TIER = '同平台换打法（非能力失败不升档）';
 
 const AUTH_PATTERN = /\b(401|403|unauthorized|forbidden|unauthenticated|invalid[_ -]?token|expired[_ -]?token|permission denied|access denied|auth(?:entication|orization)?\s+fail(?:ed|ure)?|credentials?|api[_ -]?key|oauth|login required)\b|凭据|鉴权|未授权|权限不足|登录失效/i;
-const DEPS_PATTERN = /\b(ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|Cannot find (?:module|package)|ENOENT[^\n]*node_modules|npm ERR!|ERESOLVE|peer dep|ImportError|ModuleNotFoundError|pip install|cargo[^\n]*dependency)\b|缺少依赖|依赖安装失败/i;
-const ENV_PATTERN = /\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENOSPC|ENOMEM|EACCES|EPERM|spawn [^\n]* ENOENT|command not found|port [^\n]* in use|EADDRINUSE|socket hang up|network error|disk full|rate[_ -]?limit|429)\b|环境故障|端口占用|网络超时|磁盘空间|频限/i;
+const DEPS_PATTERN = /\b(ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|Cannot find (?:module|package)|ENOENT[^\n]*node_modules|ERESOLVE|peer dep|ImportError|ModuleNotFoundError|pip install|cargo[^\n]*dependency)\b|\bnpm ERR!(?=\s|$)|缺少依赖|依赖安装失败/i;
+const ENV_PATTERN = /\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENOSPC|ENOMEM|EACCES|EPERM|spawn [^\n]* ENOENT|command not found|port [^\n]* in use|EADDRINUSE|socket hang up|network error|disk full|rate[_ -]?limit|429)\b|环境故障|端口占用|网络超时|磁盘(?:空间|容量)|频限/i;
 const TEST_BASELINE_PATTERN = /\b(pre-existing|unrelated test|flaky test|test baseline|test harness)\b|基线测试|存量测试|测试基线/i;
 const APPROACH_PATTERN = /\b(wrong approach|split task|scope mismatch|nothing-to-publish|waiting-unverifiable|design-deviation|sensitive-path)\b|换打法|拆小任务|无模型脚本|实现路径/i;
-const CAPABILITY_PATTERN = /\b(capability[_ -]?gap|reasoning[_ -]?fail(?:ed|ure)?|model[_ -]?capability|cannot solve|unable to resolve complex|logic invariant)\b|能力不足|推理不足|模型能力/i;
+const CAPABILITY_PATTERN = /\b(capability[_ -]?gap|reasoning[_ -]?fail(?:ed|ure)?|model[_ -]?capability|cannot solve|unable to resolve complex|logic invariant|(?<!disk\s)capacity[_ -]?(?:limit|exceeded|insufficient|gap|exhausted|bound(?:ary)?)|out of capacity|context[_ -]?(?:limit|window|length|overflow|exceeded)|token[_ -]?limit|max[_ -]?turns?(?: reached| exceeded)?|too complex)\b|能力不足|能力受限|推理不足|模型能力|(?<!磁盘)容量(?:不足|受限|上限|超限|无法完成)|(?:超出|超过)(?!磁盘)容量|因容量无法完成|上下文(?:不足|超限|受限|窗口不足)|(?:超出|超过)上下文/i;
 
 export function classifyFailure({ failureCategory, reason, detail, lastError, tests, receiptDiag } = {}) {
   const explicit = String(failureCategory ?? detail?.failureCategory ?? detail?.category ?? '').trim();
@@ -42,19 +42,19 @@ export function classifyFailure({ failureCategory, reason, detail, lastError, te
     detail?.tests,
     detail?.reason,
     lastError,
-    tests?.tail,
+    tests?.exitCode === 0 ? null : tests?.tail,
     receiptDiag?.category,
     receiptDiag?.reason,
     receiptDiag?.sample,
   ].filter(v => typeof v === 'string' && v.trim()).join('\n');
 
   if (!text) return 'unknown';
+  if (CAPABILITY_PATTERN.test(text)) return 'capability_gap';
   if (AUTH_PATTERN.test(text)) return 'auth';
   if (DEPS_PATTERN.test(text)) return 'deps';
   if (ENV_PATTERN.test(text)) return 'env';
   if (TEST_BASELINE_PATTERN.test(text)) return 'test_baseline';
   if (APPROACH_PATTERN.test(text)) return 'approach';
-  if (CAPABILITY_PATTERN.test(text)) return 'capability_gap';
   return 'unknown';
 }
 

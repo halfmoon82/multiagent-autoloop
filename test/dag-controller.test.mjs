@@ -1661,3 +1661,116 @@ test('tierBumpByRole 按角色隔离并兼容旧单值 tierBump；非能力失�
   await sIr.ctl.tick();
   assert.equal(sIr.hub.last('integration-review', 'dev').tier, 'standard');
 });
+
+test('开发失败模板带 failureCategory 与口径：按真实模板回执或容量不足文本满 3 次可升 standard 并回传 strategy', async () => {
+  const templatesOf = prompt => prompt.split('\n').filter(line => line.startsWith('{"events":')).map(line => {
+    const event = JSON.parse(line).events[0];
+    return { event, receipt: JSON.parse(event.detail) };
+  });
+
+  // 场景 1：严格按派发 prompt 中的 failed 模板填 failureCategory=capability_gap
+  const s = setup([mkNode('cap')]);
+  await s.ctl.tick();
+  const firstPrompt = s.hub.last('cap', 'dev').prompt;
+  const failTpl = templatesOf(firstPrompt).find(t => t.receipt.outcome === 'failed');
+  assert.ok(failTpl, 'dev 提示必须提供 failed 回执模板');
+  assert.match(String(failTpl.receipt.detail?.failureCategory || ''), /capability_gap.*env.*auth.*deps/, 'failed 模板必须包含 failureCategory 占位');
+  assert.match(firstPrompt, /failureCategory[^\n]*capability_gap/, 'dev 提示必须写明 failureCategory 可选值口径');
+  assert.equal(evaluateAdvance(s.store.getRun(s.runOf('cap', 'dev').runId), failTpl.receipt).verdict, 'apply', '含 failureCategory 占位的 failed 模板须逐字被状态机接受');
+
+  for (let i = 0; i < 3; i++) {
+    s.claimAll();
+    const dispatched = s.hub.last('cap', 'dev');
+    assert.equal(dispatched.tier, 'light', `第 ${i + 1} 次应为 light`);
+    const tpl = templatesOf(dispatched.prompt).find(t => t.receipt.outcome === 'failed');
+    const receipt = { ...tpl.receipt, detail: { ...tpl.receipt.detail, failureCategory: 'capability_gap', tests: '复杂状态机未收敛' } };
+    s.hub.set(dispatched.id, { status: 'done', receipts: [receipt] });
+    await s.ctl.tick();
+  }
+  assert.equal(s.hub.last('cap', 'dev').tier, 'standard', '按真实模板报 capability_gap 满 3 次应升档到 standard');
+  assert.deepEqual(s.ctl.snapshot().nodes.cap.tierBumpByRole, { dev: 1, review: 0 });
+  assert.match(s.hub.last('cap', 'dev').prompt, /strategy=tier-up/, '换打法重派提示应写入 strategy');
+
+  // 场景 2：未改占位符但 tests 写容量不足表述，同样识别为 capability_gap 并升档
+  const sCapText = setup([mkNode('cap-text')]);
+  await sCapText.ctl.tick();
+  for (let i = 0; i < 3; i++) {
+    sCapText.claimAll();
+    const dispatched = sCapText.hub.last('cap-text', 'dev');
+    const tpl = templatesOf(dispatched.prompt).find(t => t.receipt.outcome === 'failed');
+    const receipt = { ...tpl.receipt, detail: { ...tpl.receipt.detail, tests: '确实因容量无法完成本节点，请求升档或拆批' } };
+    sCapText.hub.set(dispatched.id, { status: 'done', receipts: [receipt] });
+    await sCapText.ctl.tick();
+  }
+  assert.equal(sCapText.hub.last('cap-text', 'dev').tier, 'standard', '容量不足类文本满 3 次应识别为 capability_gap 并升档到 standard');
+  assert.equal(sCapText.ctl.snapshot().approachChanges[0].failureCategory, 'capability_gap');
+});
+
+test('审阅 rework 模板带 failureCategory：三次能力不足 rework 使开发升档而审阅档位不变，env/deps/auth 不升档', async () => {
+  const templatesOf = prompt => prompt.split('\n').filter(line => line.startsWith('{"events":')).map(line => {
+    const event = JSON.parse(line).events[0];
+    return { event, receipt: JSON.parse(event.detail) };
+  });
+
+  // 场景 1：审阅三次 rework 均标明 failureCategory=capability_gap → dev 升 standard，独立 review 仍为 light
+  const s = setup([mkNode('rw')]);
+  await s.ctl.tick();
+  for (let i = 0; i < 3; i++) {
+    s.claimAll();
+    assert.equal(s.hub.last('rw', 'dev').tier, 'light', `g1a${i + 1} dev 应为 light`);
+    s.receipt('rw', 'dev', 'done', { detail: { prUrl: 'https://example.invalid/pr/1', commit: `c${i + 1}`, tests: 'npm test ok' } });
+    await s.ctl.tick();
+    const revDispatched = s.hub.last('rw', 'review');
+    assert.equal(revDispatched.tier, 'light', `g1a${i + 1} review 应为 light`);
+    if (i === 0) {
+      const rwTpl = templatesOf(revDispatched.prompt).find(t => t.receipt.outcome === 'rework');
+      assert.ok(rwTpl, 'review 提示必须提供 rework 回执模板');
+      assert.match(String(rwTpl.receipt.detail?.failureCategory || ''), /capability_gap.*env.*auth.*deps/, 'rework 模板必须包含 failureCategory 占位');
+      assert.match(revDispatched.prompt, /failureCategory[^\n]*capability_gap/, 'review 提示必须写明 failureCategory 可选值口径');
+      assert.equal(evaluateAdvance(s.store.getRun(s.runOf('rw', 'review').runId), rwTpl.receipt).verdict, 'apply', '含 failureCategory 占位的 rework 模板须逐字被状态机接受');
+    }
+    s.claimAll();
+    const rwTpl = templatesOf(revDispatched.prompt).find(t => t.receipt.outcome === 'rework');
+    const reworkReceipt = {
+      ...rwTpl.receipt,
+      detail: { ...rwTpl.receipt.detail, pr: 1, head: s.ctl.snapshot().nodes.rw.commit, p1: 1, failureCategory: 'capability_gap', tests: '核心并发逻辑错误，当前档位模型能力不足' },
+    };
+    s.hub.set(revDispatched.id, { status: 'done', receipts: [reworkReceipt] });
+    await s.ctl.tick();
+  }
+  assert.equal(s.hub.last('rw', 'dev').tier, 'standard', '审阅 rework 三次标明 capability_gap 后 dev 应升档到 standard');
+  assert.deepEqual(s.ctl.snapshot().nodes.rw.tierBumpByRole, { dev: 1, review: 0 });
+  assert.equal(s.ctl.snapshot().approachChanges[0].failureCategory, 'capability_gap');
+  assert.equal(s.ctl.snapshot().approachChanges[0].role, 'dev');
+
+  // g2a1 dev 通过后进入独立审阅：审阅档位仍保持 light
+  s.claimAll();
+  s.receipt('rw', 'dev', 'done');
+  await s.ctl.tick();
+  assert.equal(s.hub.last('rw', 'review').tier, 'light', 'dev 升档后独立审阅仍必须保持 light');
+
+  // 场景 2：审阅三次 rework 分别为 env / deps / auth 时，dev 换打法但不升档
+  for (const [idx, cat] of ['env', 'deps', 'auth'].entries()) {
+    const nodeId = `rw-plain-${idx}`;
+    const sNonCap = setup([mkNode(nodeId)]);
+    await sNonCap.ctl.tick();
+    assert.equal(sNonCap.hub.last(nodeId, 'dev').tier, 'light', `${cat} 初始应为 light`);
+    for (let i = 0; i < 3; i++) {
+      sNonCap.claimAll();
+      sNonCap.receipt(nodeId, 'dev', 'done');
+      await sNonCap.ctl.tick();
+      sNonCap.claimAll();
+      const revDispatched = sNonCap.hub.last(nodeId, 'review');
+      const rwTpl = templatesOf(revDispatched.prompt).find(t => t.receipt.outcome === 'rework');
+      const reworkReceipt = {
+        ...rwTpl.receipt,
+        detail: { ...rwTpl.receipt.detail, pr: 1, head: sNonCap.ctl.snapshot().nodes[nodeId].commit, p2: 1, failureCategory: cat, tests: `rework due to ${cat}` },
+      };
+      sNonCap.hub.set(revDispatched.id, { status: 'done', receipts: [reworkReceipt] });
+      await sNonCap.ctl.tick();
+    }
+    assert.equal(sNonCap.hub.last(nodeId, 'dev').tier, 'light', `${cat} rework 不得升档`);
+    assert.deepEqual(sNonCap.ctl.snapshot().nodes[nodeId].tierBumpByRole, { dev: 0, review: 0 }, `${cat} tierBumpByRole 必须保持 0`);
+    assert.equal(sNonCap.ctl.snapshot().approachChanges[0].failureCategory, cat);
+  }
+});

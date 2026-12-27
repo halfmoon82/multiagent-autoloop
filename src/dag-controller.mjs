@@ -5,7 +5,7 @@ import { assertNodeDesignSnapshot, designContractDigest } from './design-baselin
 import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt, belongsToRoot, buildReceiptDiag, redactDiagText } from './dag-run.mjs';
 import { seg } from './dag-slots.mjs';
 import { nodeTier, isIntegrationReview } from './dag-tier.mjs';
-import { classifyFailure, canBumpTierForFailure, strategyForFailureCategory } from './dag-approach.mjs';
+import { FAILURE_CATEGORIES, classifyFailure, canBumpTierForFailure, strategyForFailureCategory } from './dag-approach.mjs';
 import { closeoutSupersededRuns } from './dag-stall.mjs';
 import { repoFromRemote } from './pr-review-chain.mjs';
 import { mapKnownDeviations } from './dag-publish.mjs';
@@ -500,7 +500,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     return null;
   };
 
-  const prompt = (root, id, run, n) => {
+  const prompt = (root, id, run, n, pendingChange = null) => {
     const node = root.nodes.find(x => x.id === id) || {};
     const design = assertNodeDesignSnapshot(root, node).design;
     const lines = [
@@ -523,7 +523,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     }
     if (run.role === 'dev') {
       lines.push(PONYTAIL_DEV_PROMPT);
-      lines.push('DAG worker 容量边界：在已授权范围内完成节点；确实因容量无法完成时按回执报 failed，tests 写明实际障碍，由调度侧决定升档或拆批。');
+      lines.push('DAG worker 容量边界：在已授权范围内完成节点；确实因容量无法完成时按回执报 failed（failureCategory 填 capability_gap），tests 写明实际障碍，由调度侧决定升档或拆批。');
     }
     else if (run.role === 'review') lines.push(PONYTAIL_REVIEW_PROMPT);
     lines.push(CONTEXT_ECONOMY_PROMPT);
@@ -532,12 +532,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     // 模板必须逐字可被 evaluateAdvance 接受：runId 用节点 run（不是根 run），detail 只用字符串/数字/布尔/数组。
     // 通过与不通过两版模板都给（2026-11-22 PR #243/#245 事故：只给通过模板，审阅不通过的 worker
     // 自造 rejected/changes_requested 被判 malformed-outcome → 整轮作废）。两版都逐字可被 evaluateAdvance 接受。
+    const failureCategoryValues = FAILURE_CATEGORIES.join('|');
     const receiptOk = run.role === 'dev'
       ? '"outcome":"done","detail":{"prUrl":"<真实 PR 链接>","commit":"<真实提交 SHA>","tests":"<真实测试结论>"}'
       : '"outcome":"accepted","detail":{"pr":0,"head":"<审阅的真实提交 SHA>","p0":0,"p1":0,"p2":0,"p3":0,"tests":"<真实测试结论>"}';
     const receiptFail = run.role === 'dev'
-      ? '"outcome":"failed","detail":{"tests":"<失败原因与已跑测试结论>"}'
-      : '"outcome":"rework","detail":{"pr":0,"head":"<审阅的真实提交 SHA>","p0":0,"p1":0,"p2":0,"p3":0,"tests":"<真实测试结论>"}';
+      ? `"outcome":"failed","detail":{"failureCategory":"<${failureCategoryValues}>","tests":"<失败原因与已跑测试结论>"}`
+      : `"outcome":"rework","detail":{"pr":0,"head":"<审阅的真实提交 SHA>","p0":0,"p1":0,"p2":0,"p3":0,"failureCategory":"<${failureCategoryValues}>","tests":"<真实测试结论>"}`;
     // 长时等待回执（#455）：窗口未满/依赖未到期时如实报 waiting 并给到期时间与锚点——不计失败、到期自动复活；
     // 不要为此报 failed（会烧重试次数），也不要自造 DEV-BLOCKED 之外的词（历史写法会被归一到 waiting）。
     // 锚点闸（#711）：waiting 仅限可核验外部等待；疑似缺配置/缺权限/要推送提交开 PR 等自己该做的动作一律报 failed 附错误原文，
@@ -553,8 +554,9 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       receiptLine(receiptFail),
       ...(run.role === 'dev' ? [receiptLine(receiptWait)] : []),
       run.role === 'dev'
-        ? 'outcome 只能是：done（交付完成）、failed（做不到，tests 里写原因）或 waiting（长时等待：窗口未满/依赖未到期，detail 必须带 dueAt 与 reason；waiting 不计失败、不烧重试，到期由控制器自动复活）。'
-        : 'outcome 只能是：accepted（无 P0–P2，可合并）或 rework（有 P0–P2 需返工，分级计数写真实值，并在 detail.tests 中简明写清 P0–P2 阻断项定位、证据与复验条件）；不得写 rejected、changes_requested 等其他值。',
+        ? 'outcome 只能是：done（交付完成）、failed（做不到，按根因填 failureCategory 并在 tests 写原因）或 waiting（长时等待：窗口未满/依赖未到期，detail 必须带 dueAt 与 reason；waiting 不计失败、不烧重试，到期由控制器自动复活）。'
+        : 'outcome 只能是：accepted（无 P0–P2，可合并）或 rework（有 P0–P2 需返工，分级计数写真实值，按阻断根因填 failureCategory，并在 detail.tests 中简明写清 P0–P2 阻断项定位、证据与复验条件）；不得写 rejected、changes_requested 等其他值。',
+      `failureCategory 可选值：${failureCategoryValues}（capability_gap=模型能力/推理/容量不足，仅此项允许满次后升档且封顶 heavy；env=环境/网络/端口/磁盘/频限；auth=凭据/鉴权/权限；deps=依赖缺失/安装失败；test_baseline=存量/基线测试问题；approach=实现路径或拆分策略需调整；unknown=其他未知原因）。`,
     );
     if (run.role === 'dev') lines.push('已知本次等待的决策卡编号时，可在 waiting 回执的 detail 加数字 cardId。');
     if (design) lines.push(
@@ -571,6 +573,14 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       '整合审阅返工口径（#857）：你只核对与复审，不写代码。发现 P0–P2：逐条写明问题、复现证据与责任节点，回执用第三版 waiting——anchor 填 upstream，reason 写阻断项摘要与责任节点，detail 另带 head（本次审阅的主干提交 SHA）与 p0/p1/p2/p3 计数（至少一项 p0..p2 > 0），dueAt 不填；调度会话在原 run 内于隔离 .worktrees/rework-<runId>-<nodeId> 派修复 PR 并经 dag.register_patch 登记到 patches[]，全部活跃补丁按受审 reviewedHeadSha 合入主干后控制器自动在本节点复审。不要报 failed（会烧重试次数并对同一提交重复审阅）。若仅等待当前同一提交远端 CI 转绿（p0..p2 全为 0），填 anchor=upstream 与具体 dueAt，到期按普通等待自动恢复。仅有 P3：登记为已知后续，P3 不阻塞收口，按第一版 done 回执（detail 带 head 与计数，零改动时 prUrl/commit 可留空）。',
     );
     if (run.attemptReason) lines.push(`本次重派原因：${run.attemptReason}`);
+    if (pendingChange?.strategy || pendingChange?.failureCategory) {
+      const parts = [
+        pendingChange.failureCategory ? `failureCategory=${pendingChange.failureCategory}` : '',
+        pendingChange.strategy ? `strategy=${pendingChange.strategy}` : '',
+        pendingChange.reason ? `reason=${pendingChange.reason}` : '',
+      ].filter(Boolean);
+      if (parts.length) lines.push(`本次换打法策略：${parts.join('，')}`);
+    }
     try {
       if (n.lastReceiptDiag && ['no-valid-advance', 'change-approach'].includes(run.attemptReason)) {
         const diag = n.lastReceiptDiag;
@@ -698,7 +708,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       ...(target.platform ? { platform: target.platform } : {}),
       ...(target.agent ? { agent: target.agent } : {}),
       ...(pendingChange ? { tierBumped: Boolean(pendingChange.tierBump > 0) } : {}),
-      prompt: prompt(root, id, run, n),
+      prompt: prompt(root, id, run, n, pendingChange),
       saveRoute: dispatchRoute => store.updateRun(run.runId, { hub: { dispatchRoute } }),
     });
     if (res.actualTier) n.tier = res.actualTier;
@@ -800,19 +810,20 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
 
   // 失败计数：累计 3 次先换打法（保存 WIP、换模型），换打法后仍满 3 次才 gate。
   // 满次判定按有效失败次数（waiting 班不烧预算，#455）；attempt 编号仍单调递增。
-  async function failure(root, st, id, run, reason, { newSlot = false } = {}) {
+  async function failure(root, st, id, run, reason, { newSlot = false, failureDetail = null } = {}) {
     const n = st.nodes[id];
     const role = run?.role === 'review' ? 'review' : 'dev';
     const attempt = effectiveAttempt(await readRuns(), run);
     if (attempt >= MAX_ATTEMPTS && run.generation > 1) return gate(root, st, id, reason, role);
     if (attempt >= MAX_ATTEMPTS) {
-      const failureDetail = run?.appliedAdvance?.result?.detail || null;
+      const detail = failureDetail ?? run?.appliedAdvance?.result?.detail ?? null;
+      const failedTests = n.tests?.exitCode !== 0 ? n.tests : null;
       const failureCategory = classifyFailure({
-        failureCategory: failureDetail?.failureCategory ?? failureDetail?.category,
+        failureCategory: detail?.failureCategory ?? detail?.category,
         reason,
-        detail: failureDetail,
+        detail,
         lastError: n.lastError,
-        tests: n.tests,
+        tests: failedTests,
         receiptDiag: n.lastReceiptDiag ?? run?.hub?.receiptDiag,
       });
       const nextBump = roleBumpOf(n, role) + (canBumpTierForFailure(failureCategory) ? 1 : 0);
@@ -820,7 +831,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         nodeId: id,
         run: { ...approachRun(root, id, run, n, st), failureCategory, failureReason: reason },
         failureCategory,
-        failure: { reason, detail: failureDetail, lastError: n.lastError, tests: n.tests, receiptDiag: n.lastReceiptDiag ?? run?.hub?.receiptDiag },
+        failure: { reason, detail, lastError: n.lastError, tests: failedTests, receiptDiag: n.lastReceiptDiag ?? run?.hub?.receiptDiag },
         nextTier: tierOf(root, id, role, n, st, { bumpOverride: nextBump }),
       });
       if (n.slot != null) await wip.saveWip(rt, { slot: n.slot, nodeId: id, attempt: run.attempt });
@@ -1264,6 +1275,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           const rawSummary = typeof detail.tests === 'string' ? detail.tests
             : typeof detail.summary === 'string' ? detail.summary
               : typeof detail.reason === 'string' ? detail.reason : '';
+          const reworkCategory = typeof detail.failureCategory === 'string' && detail.failureCategory.trim()
+            ? detail.failureCategory.trim() : null;
           n.lastCodeRework = {
             runId: run.runId,
             generation: run.generation,
@@ -1274,6 +1287,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
             p1: count('p1'),
             p2: count('p2'),
             p3: count('p3'),
+            ...(reworkCategory ? { failureCategory: reworkCategory } : {}),
             summary: rawSummary ? verificationTail(rawSummary).slice(0, 1200) : '',
             at: now(),
           };
@@ -1296,7 +1310,12 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       if (anchorProblem) return failure(root, st, id, run, `waiting-unverifiable:${anchorProblem}`);
       return parkWaiting(root, st, id, run);
     }
-    if (!SUCCESS.has(run.outcome)) return failure(root, st, id, run.role === 'dev' ? run : await latest(root, id, 'dev'), `outcome:${run.outcome}`);
+    if (!SUCCESS.has(run.outcome)) {
+      const targetRun = run.role === 'dev' ? run : await latest(root, id, 'dev');
+      return failure(root, st, id, targetRun, `outcome:${run.outcome}`, {
+        failureDetail: run.appliedAdvance?.result?.detail || null,
+      });
+    }
     // producesPr:false（部署类节点）：交付物是线上状态而非提交，dev 完成回执不走 commitPr，直接进独立审阅核对部署证据。
     // 未声明的节点行为不变：无提交仍按 nothing-to-publish 失败重派。
     const noPr = root.nodes.find(x => x.id === id)?.producesPr === false;
@@ -1653,13 +1672,16 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       }
       if (todo.reason === 'change-approach') {
         if (await freeSlot(root, st, id) == null) return;
-        const failureDetail = prev?.appliedAdvance?.result?.detail || null;
+        const failureDetail = (role === 'dev' && prev?.outcome === 'done' && n.lastCodeRework && !n.codeReviewAccepted)
+          ? { ...(n.lastCodeRework.failureCategory ? { failureCategory: n.lastCodeRework.failureCategory } : {}), tests: n.lastCodeRework.summary }
+          : (prev?.appliedAdvance?.result?.detail || null);
+        const failedTests = n.tests?.exitCode !== 0 ? n.tests : null;
         const failureCategory = classifyFailure({
           failureCategory: failureDetail?.failureCategory ?? failureDetail?.category,
           reason: todo.evidence || prev?.attemptReason,
           detail: failureDetail,
           lastError: n.lastError,
-          tests: n.tests,
+          tests: failedTests,
           receiptDiag: n.lastReceiptDiag ?? prev?.hub?.receiptDiag,
         });
         const nextBump = roleBumpOf(n, role) + (canBumpTierForFailure(failureCategory) ? 1 : 0);
@@ -1667,7 +1689,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           nodeId: id,
           run: { ...approachRun(root, id, prev, n, st), failureCategory, failureReason: todo.evidence || prev?.attemptReason },
           failureCategory,
-          failure: { reason: todo.evidence || prev?.attemptReason, detail: failureDetail, lastError: n.lastError, tests: n.tests, receiptDiag: n.lastReceiptDiag ?? prev?.hub?.receiptDiag },
+          failure: { reason: todo.evidence || prev?.attemptReason, detail: failureDetail, lastError: n.lastError, tests: failedTests, receiptDiag: n.lastReceiptDiag ?? prev?.hub?.receiptDiag },
           nextTier: tierOf(root, id, role, n, st, { bumpOverride: nextBump }),
         });
         applyApproach(root, st, id, approach, prev.generation + (effectiveAttempt(await readRuns(), prev) >= MAX_ATTEMPTS ? 1 : 0), role, failureCategory);
