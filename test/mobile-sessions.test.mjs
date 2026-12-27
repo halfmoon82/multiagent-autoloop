@@ -551,3 +551,23 @@ test('mobileSessionSummaries 透传 hubSubject：会话内决策卡按 lane 归�
   const withoutHub = mobileSessionSummaries(ACTIVE);
   assert.equal(withoutHub[0].hubSubject, null, '无 hubSubject 的会话为 null，不编造');
 });
+
+test('mobileSessionSummaries 透传 mission 与 missionSummary 且两端投影同源', () => {
+  const mission = {
+    goal: '修复移动端主线状态展示',
+    items: [{ id: 'm1', text: '透传字段', done: true }, { id: 'm2', text: '回归验证', done: false }],
+    authorizedScope: '改投影测试',
+    ownerBoundary: '不改动样式结构',
+    updatedAt: '2026-12-27T01:00:00.000Z',
+  };
+  const missionSummary = { status: 'ready', historyIncomplete: false };
+  const sample = [{ ...ACTIVE[1], mission, missionSummary }];
+  const [backend] = mobileSessionSummaries(sample);
+  const [frontend] = browserSessionSummaries(sample);
+  assert.deepEqual(backend.mission, mission);
+  assert.deepEqual(backend.missionSummary, missionSummary);
+  assert.deepEqual(frontend.mission, mission);
+  assert.deepEqual(frontend.missionSummary, missionSummary);
+  assert.equal(mobileSessionSummaries(ACTIVE)[0].mission, null);
+  assert.equal(browserSessionSummaries(ACTIVE)[0].mission, null);
+});

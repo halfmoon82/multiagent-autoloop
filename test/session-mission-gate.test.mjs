@@ -4,7 +4,7 @@ import { PassThrough } from 'node:stream';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
+import { SchedulingSessionManager, mobileSessionSummaries } from '../src/scheduling-session.mjs';
 import {
   MISSION_GATE_PREFIX,
   MissionValidationError,
@@ -654,4 +654,87 @@ test('门检硬边界：设计会话 0 自动轮、未决权限/决策卡 0 自�
   await waitFor(() => perSpawnPrompts[1].length === 8 && manager.list({ id: normal.id })[0]?.status === 'idle');
   assert.equal(manager.sessions.get(normal.id).missionAutoContinue.consecutiveCount, 0);
   assert.equal(manager.sessions.get(normal.id).queue.length, 0);
+});
+
+test('自动归纳提取 items 并在增量轮保留进度，手工编辑后不再被覆盖（含侧车重载）', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-auto-items-'));
+  const seen = [];
+  let mode = 'first';
+  const summarizeMission = async input => {
+    seen.push(input);
+    if (mode === 'first') {
+      return {
+        goal: '修复主线展示与子项统计',
+        items: [
+          { text: '补齐子项归纳', done: true },
+          { text: '网页侧栏显示', done: false },
+        ],
+      };
+    }
+    if (mode === 'second') {
+      return {
+        goal: '修复主线展示并完成回归',
+        items: [
+          { text: '补齐子项归纳', done: true },
+          { text: '网页侧栏显示', done: true },
+        ],
+      };
+    }
+    return {
+      goal: '自动归纳更新后的总目标',
+      items: [{ text: '自动生成的覆盖项', done: false }],
+    };
+  };
+  let manager = new SchedulingSessionManager({
+    archiveRoot: root,
+    hubScheduling: false,
+    reviewDispatch: false,
+    missionSummaryQuietMs: 40,
+    missionSummaryMaxDeferMs: 120,
+    summarizeMission,
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], getReply: () => 'ok' }).process,
+  });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-auto-items'), prompt: '把主线展示和子项统计修好', ownerMessage: true });
+  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
+  let session = manager.list({ id })[0];
+  assert.equal(session.mission.goal, '修复主线展示与子项统计');
+  assert.deepEqual(session.mission.items.map(i => ({ text: i.text, done: i.done })), [
+    { text: '补齐子项归纳', done: true },
+    { text: '网页侧栏显示', done: false },
+  ]);
+
+  mode = 'second';
+  await manager.send(id, '网页侧栏显示也做完了', { ownerMessage: true });
+  await waitFor(() => manager.list({ id })[0]?.mission?.goal === '修复主线展示并完成回归');
+  assert.match(seen[1], /\[x\] 补齐子项归纳/);
+  assert.match(seen[1], /\[ \] 网页侧栏显示/);
+  assert.equal(manager.list({ id })[0].mission.items.every(i => i.done === true), true);
+
+  // 主人手工勾选/改写 items 后，关闭再重启 manager 读侧车继续，不得覆盖手工清单。
+  await manager.updateMission(id, { items: [{ id: 'keep-1', text: '手工确认项', done: false }] });
+  await manager.close(id);
+  manager.dispose();
+
+  mode = 'third';
+  manager = new SchedulingSessionManager({
+    archiveRoot: root,
+    hubScheduling: false,
+    reviewDispatch: false,
+    summarizeMission,
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], getReply: () => 'ok' }).process,
+  });
+  const resumed = await manager.continueSession(id);
+  await waitFor(() => manager.list({ id: resumed.id })[0]?.status === 'idle');
+  // 直接对原存档会话触发 autoSummary 也要兼容 { goal, items } 对象并保留手工 items。
+  const archivedRes = await manager.updateMission(id, { autoSummary: true });
+  assert.equal(archivedRes.mission.goal, '自动归纳更新后的总目标');
+  assert.deepEqual(archivedRes.mission.items.map(i => ({ text: i.text, done: i.done })), [
+    { text: '手工确认项', done: false },
+  ]);
+
+  // mobileSessionSummaries 透传 mission 与 missionSummary
+  const activeProjected = mobileSessionSummaries(manager.list({ id: resumed.id }));
+  assert.ok(Object.hasOwn(activeProjected[0], 'mission'));
 });

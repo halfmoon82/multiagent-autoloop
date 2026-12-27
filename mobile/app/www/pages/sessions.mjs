@@ -1160,7 +1160,19 @@ export function mount(ctx) {
   const mobileMissionUi = { sessionId: '', open: false, saving: false };
   let missionFetchInflight = false;
   let lastMissionFetchAt = 0;
-  const currentMobileMission = session => missionById.get(session?.id) || session?.mission || null;
+  const currentMobileMission = session => {
+    const cached = missionById.get(session?.id);
+    const remote = session?.mission || null;
+    if (!cached) return remote;
+    if (!remote) return cached;
+    const cachedAt = Date.parse(cached.updatedAt || '');
+    const remoteAt = Date.parse(remote.updatedAt || '');
+    if (!Number.isNaN(remoteAt) && (Number.isNaN(cachedAt) || remoteAt > cachedAt)) {
+      missionById.set(session.id, remote);
+      return remote;
+    }
+    return cached;
+  };
   const mobileGateNotice = session => {
     const messages = Array.isArray(session?.messages) ? session.messages : [];
     for (let i = messages.length - 1; i >= 0; i -= 1) {

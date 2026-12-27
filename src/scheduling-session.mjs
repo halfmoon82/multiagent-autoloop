@@ -47,8 +47,9 @@ const ATTACHMENT_TEXT_LIMIT = 12000;
 import { probeClaudeModels } from './acp-probe.mjs';
 import { beginRuntimeValidation, finishRuntimeValidation } from './acp-runtime-validation.mjs';
 import { isCloseoutNudge, isCloseoutReport, isCloseoutReportComplete, ensureCloseoutMission } from './session-closeout.mjs';
-import { archivedTaskTitleText, diagnoseTaskTitleResult, initialTaskTitle, redactTitle, semanticTaskTitle, summarizeLightMissionText, summarizeLightTaskTitle, taskTitleSource } from './session-title.mjs';
+import { archivedTaskTitleText, diagnoseTaskTitleResult, initialTaskTitle, redactTitle, sanitizeMissionItems, semanticTaskTitle, summarizeLightMissionSummary, summarizeLightMissionText, summarizeLightTaskTitle, taskTitleSource } from './session-title.mjs';
 import { buildMissionDeltaPrompt, missionHistoryText } from './session-mainline-history.mjs';
+import { projectMobileMission } from '../mobile/src/features/sessions/projections.mjs';
 import { createDecisionState, ingestReply, publicDecisions, pendingDecisions, pickOption, matchSpokenChoices, writebackText, spokenNote, rejectText, readDecisionState, writeDecisionState, validateDecision, DecisionCardError } from './decision-card.mjs';
 import { createDesignConfirmService } from './design-confirm.mjs';
 import { bindNotebooklmSessionEnv, loadEnabledAcpMcpServers } from './session-plugins.mjs';
@@ -212,6 +213,32 @@ const shortProjectLabel = value => {
 const archivedTaskTitle = record => archivedTaskTitleText(record.taskTitle || record.title)
   || initialTaskTitle(record.messages?.find(message => message.role === 'user' && message.text)?.text || record.prompt);
 
+function normalizeMissionSummaryInput(raw) {
+  if (typeof raw === 'string') {
+    const goal = redactTitle(raw).trim().slice(0, 500);
+    return goal ? { goal, items: null } : null;
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const goal = typeof raw.goal === 'string' ? redactTitle(raw.goal).trim().slice(0, 500) : '';
+    if (!goal) return null;
+    return { goal, items: sanitizeMissionItems(raw.items) };
+  }
+  return null;
+}
+
+function reuseMissionItemIds(existingItems, nextItems) {
+  const existing = Array.isArray(existingItems) ? existingItems : [];
+  const usedIds = new Set();
+  return (Array.isArray(nextItems) ? nextItems : []).map(item => {
+    const match = existing.find(prev => prev?.id && !usedIds.has(prev.id) && String(prev.text || '').trim() === item.text);
+    if (match) {
+      usedIds.add(match.id);
+      return { id: match.id, text: item.text, done: item.done === true };
+    }
+    return { text: item.text, done: item.done === true };
+  });
+}
+
 export function mobileSessionSummaries(sessions = []) {
   return (Array.isArray(sessions) ? sessions : [])
     .filter(session => session && typeof session === 'object' && !Array.isArray(session)
@@ -246,6 +273,8 @@ export function mobileSessionSummaries(sessions = []) {
           .map(item => ({ id: item.id, text: String(item.text ?? ''), at: String(item.at ?? '') })),
         queuedCount: Number.isInteger(session.queuedCount) ? session.queuedCount : 0,
         busy: session.busy === true,
+        mission: projectMobileMission(session.mission),
+        ...(session.missionSummary && typeof session.missionSummary === 'object' ? { missionSummary: { ...session.missionSummary } } : {}),
       };
     });
 }
@@ -634,7 +663,7 @@ export class SchedulingSessionManager {
     this.summarizeTitle = summarizeTitle || (realAcpDefaults && this.runtimeRoot && !backgroundWorker
       ? (text, options) => summarizeLightTaskTitle(this.runtimeRoot, text, options) : null);
     this.summarizeMission = summarizeMission || (realAcpDefaults && this.runtimeRoot && !backgroundWorker
-      ? (text, options) => summarizeLightMissionText(this.runtimeRoot, text, options) : null);
+      ? (text, options) => summarizeLightMissionSummary(this.runtimeRoot, text, options) : null);
     this.missionSummaryQuietMs = missionSummaryQuietMs;
     this.missionSummaryMaxDeferMs = missionSummaryMaxDeferMs;
     this.lookupMissionPr = lookupMissionPr || defaultLookupMissionPr;
@@ -855,6 +884,7 @@ export class SchedulingSessionManager {
         id: item.id,
         kind: 'scheduling',
         mission: savedMission?.mission || null,
+        missionItemsManual: Boolean(savedMission?.missionItemsManual),
         missionAutoContinue: { consecutiveCount: savedMission?.missionAutoContinue?.consecutiveCount || 0 },
         _missionLoaded: true,
         sessionId: item.id,
@@ -1320,11 +1350,13 @@ export class SchedulingSessionManager {
         if (!child?.stdin || !child?.stdout || !child?.stderr) throw new SchedulingSessionError(`无法启动 ${launch?.label || 'Codex'} ACP 适配器`, { status: 500 });
       } catch (error) { await nativeGuard?.close(); finishRuntimeValidation(runtimeValidation, { at: this.now() }); throw error; }
 
+      const inheritedMission = continuedFrom ? this.#readMissionSidecar(continuedFrom) : null;
       record = {
         id: sessionRecordId,
         kind: sessionKind,
         sessionId: null,
-        mission: continuedFrom ? (this.#readMissionSidecar(continuedFrom)?.mission || null) : null,
+        mission: inheritedMission?.mission || null,
+        missionItemsManual: Boolean(inheritedMission?.missionItemsManual),
         missionAutoContinue: { consecutiveCount: 0 },
         _missionLoaded: true,
         agent: launch ? `${launch.label} ACP` : 'Codex ACP',
@@ -1670,6 +1702,7 @@ export class SchedulingSessionManager {
       id,
       kind: 'scheduling',
       mission: continuedFrom ? (this.#readMissionSidecar(continuedFrom)?.mission || null) : null,
+      missionItemsManual: false,
       missionAutoContinue: { consecutiveCount: 0 },
       _missionLoaded: true,
       sessionId: id,
@@ -3513,13 +3546,15 @@ ${manifest}`;
       const saved = this.#readMissionSidecar(key);
       const mission = this.#mergeMissionInput(saved?.mission || null, patch);
       const count = saved?.missionAutoContinue?.consecutiveCount || 0;
-      try { this.#writeMissionSidecarData(key, mission, count); }
+      const manualItems = Object.hasOwn(patch, 'items') ? true : Boolean(saved?.missionItemsManual);
+      try { this.#writeMissionSidecarData(key, mission, count, manualItems); }
       catch { throw new SchedulingSessionError('主线目标保存失败，请重试', { status: 500 }); }
       return { mission };
     }
     this.#ensureMissionLoaded(record);
     const mission = this.#mergeMissionInput(record.mission, patch);
     record.mission = mission;
+    if (Object.hasOwn(patch, 'items')) record.missionItemsManual = true;
     try { this.#writeMissionSidecar(record); }
     catch { throw new SchedulingSessionError('主线目标保存失败，请重试', { status: 500 }); }
     this.#persist(record);
@@ -3580,14 +3615,20 @@ ${manifest}`;
     if (!this.archive) throw new SchedulingSessionError('调度会话不存在', { status: 404 });
     const archived = await this.archive.read(id).catch(() => null);
     if (!archived || archived.kind === 'scheduling') throw new SchedulingSessionError('调度会话不存在', { status: 404 });
-    const input = buildMissionDeltaPrompt('', missionHistoryText(archived.messages || []).slice(-MISSION_SUMMARY_DELTA_MAX));
+    const savedSidecar = this.#readMissionSidecar(id);
+    const saved = savedSidecar?.mission || null;
+    const savedItems = Array.isArray(saved?.items) ? saved.items : [];
+    const input = buildMissionDeltaPrompt(saved?.goal || '', missionHistoryText(archived.messages || []).slice(-MISSION_SUMMARY_DELTA_MAX), '', savedItems);
     const job = (async () => {
       if (!this.summarizeMission) throw new SchedulingSessionError('自动归纳暂不可用，请稍后重试', { status: 503 });
-      const goal = await this.summarizeMission(input, {});
-      if (typeof goal !== 'string' || !goal.trim()) throw new SchedulingSessionError('自动归纳暂不可用，请稍后重试', { status: 503 });
-      const saved = this.#readMissionSidecar(id)?.mission;
-      const mission = this.#mergeMissionInput(saved, { goal: redactTitle(goal).trim().slice(0, 500) });
-      this.#writeMissionSidecarData(id, mission, this.#readMissionSidecar(id)?.missionAutoContinue?.consecutiveCount || 0);
+      const parsed = normalizeMissionSummaryInput(await this.summarizeMission(input, {}));
+      if (!parsed?.goal) throw new SchedulingSessionError('自动归纳暂不可用，请稍后重试', { status: 503 });
+      const canAutoItems = !savedSidecar?.missionItemsManual && Array.isArray(parsed.items);
+      const mission = this.#mergeMissionInput(saved, {
+        goal: parsed.goal,
+        ...(canAutoItems ? { items: reuseMissionItemIds(savedItems, parsed.items) } : {}),
+      });
+      this.#writeMissionSidecarData(id, mission, savedSidecar?.missionAutoContinue?.consecutiveCount || 0, Boolean(savedSidecar?.missionItemsManual));
       return { mission, historyIncomplete: true };
     })();
     return job;
@@ -3638,8 +3679,9 @@ ${manifest}`;
         record._missionFirstDirtyAt = null;
         record._missionLastOwnerTurnAt = null;
         const previousGoal = record.mission?.goal || '';
+        const previousItems = Array.isArray(record.mission?.items) ? record.mission.items : [];
         const prSnap = await this.#collectSessionPrSnapshot(record);
-        const input = buildMissionDeltaPrompt(previousGoal, deltaText || '（无新增片段）', prSnap.text);
+        const input = buildMissionDeltaPrompt(previousGoal, deltaText || '（无新增片段）', prSnap.text, previousItems);
         const cacheKey = `${deltaText}\n${prSnap.text}`;
         const cached = this.missionSummaryCache.get(id);
         if (manual && cached?.cacheKey === cacheKey && this.now().getTime() - cached.at < MISSION_SUMMARY_CACHE_MS) {
@@ -3654,13 +3696,19 @@ ${manifest}`;
         timer.unref?.();
         try {
           if (!this.summarizeMission) throw new Error('轻量归纳模型不可用');
-          const goalRaw = await this.summarizeMission(input, { signal: controller.signal });
+          const rawSummary = await this.summarizeMission(input, { signal: controller.signal });
           controller.signal.throwIfAborted();
-          const cleanGoal = typeof goalRaw === 'string' ? redactTitle(goalRaw).trim().slice(0, 500) : '';
-          if (!cleanGoal) throw new Error('归纳返回为空');
-          // 归纳期间主人手动改过 goal 时保留手动修改；只更新 goal，不动 items/授权字段。
+          const parsed = normalizeMissionSummaryInput(rawSummary);
+          if (!parsed?.goal) throw new Error('归纳返回为空');
+          // 归纳期间主人手动改过 goal 时保留手动修改；主人手工维护过 items 时不覆盖清单。
           if ((record.mission?.goal || '') === previousGoal) {
-            record.mission = this.#mergeMissionInput(record.mission, { goal: cleanGoal, prs: prSnap.prs });
+            const canAutoItems = !record.missionItemsManual && Array.isArray(parsed.items);
+            const patch = {
+              goal: parsed.goal,
+              prs: prSnap.prs,
+              ...(canAutoItems ? { items: reuseMissionItemIds(previousItems, parsed.items) } : {}),
+            };
+            record.mission = this.#mergeMissionInput(record.mission, patch);
             this.#writeMissionSidecar(record);
             this.#persist(record);
           }
@@ -3751,7 +3799,10 @@ ${manifest}`;
         }
       }
       const rawCount = data.missionAutoContinue?.consecutiveCount ?? data.consecutiveCount;
-      return { mission, missionAutoContinue: { consecutiveCount: Number.isSafeInteger(rawCount) && rawCount > 0 ? rawCount : 0 } };
+      const missionItemsManual = Object.hasOwn(data, 'missionItemsManual')
+        ? Boolean(data.missionItemsManual)
+        : Boolean(mission?.items?.length);
+      return { mission, missionItemsManual, missionAutoContinue: { consecutiveCount: Number.isSafeInteger(rawCount) && rawCount > 0 ? rawCount : 0 } };
     } catch { return null; }
   }
 
@@ -3760,6 +3811,7 @@ ${manifest}`;
     record._missionLoaded = true;
     const saved = this.#readMissionSidecar(record.id);
     if (saved?.mission && !record.mission) record.mission = saved.mission;
+    if (record.missionItemsManual === undefined) record.missionItemsManual = Boolean(saved?.missionItemsManual);
     const savedCount = saved?.missionAutoContinue?.consecutiveCount || 0;
     if (!record.missionAutoContinue || (!record.missionAutoContinue.consecutiveCount && savedCount)) {
       record.missionAutoContinue = { consecutiveCount: savedCount };
@@ -3768,11 +3820,11 @@ ${manifest}`;
     record.missionAutoContinue ||= { consecutiveCount: 0 };
   }
 
-  #writeMissionSidecarData(id, mission, consecutiveCount) {
+  #writeMissionSidecarData(id, mission, consecutiveCount, missionItemsManual = false) {
     const file = this.#missionSidecarFile(id);
-    if (!file || (!mission && !consecutiveCount)) return;
+    if (!file || (!mission && !consecutiveCount && !missionItemsManual)) return;
     mkdirSync(this.archive.root, { recursive: true, mode: 0o700 });
-    const payload = { mission: mission || null, missionAutoContinue: { consecutiveCount: Math.max(0, Number(consecutiveCount) || 0) } };
+    const payload = { mission: mission || null, missionItemsManual: Boolean(missionItemsManual), missionAutoContinue: { consecutiveCount: Math.max(0, Number(consecutiveCount) || 0) } };
     const tmp = `${file}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
     writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
     try { renameSync(tmp, file); }
@@ -3780,7 +3832,7 @@ ${manifest}`;
   }
 
   #writeMissionSidecar(record) {
-    this.#writeMissionSidecarData(record.id, record.mission || null, record.missionAutoContinue?.consecutiveCount || 0);
+    this.#writeMissionSidecarData(record.id, record.mission || null, record.missionAutoContinue?.consecutiveCount || 0, Boolean(record.missionItemsManual));
   }
 
   // 回合末本地门检（0 额外模型调用）：只读本地账本与状态，单测可直接驱动。

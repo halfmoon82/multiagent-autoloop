@@ -406,8 +406,21 @@ export function renderSessionItems(sessions = [], { collapsed = {} } = {}) {
     const select = el('button', 'session-select');
     select.type = 'button'; select.dataset.action = 'select-session'; select.dataset.id = session.id;
     select.setAttribute('aria-label', `选择会话 ${session.id}`);
-    const previewNode = el('small', '', `${preview.length > 28 ? `${preview.slice(0, 28)}…` : preview}${session.queuedCount ? ` · 排队 ${session.queuedCount}` : ''}`);
+    const previewNode = el('small', '', '');
     previewNode.dataset.sessionPreview = '';
+    const missionGoal = !isHarmonyShell() && ['normal', 'design'].includes(kind)
+      ? String(session.mission?.goal || '').trim().replace(/\s+/g, ' ')
+      : '';
+    if (missionGoal) {
+      const items = Array.isArray(session.mission?.items) ? session.mission.items : [];
+      const done = items.filter(entry => entry?.done === true).length;
+      const prefix = items.length ? `主线 ${done}/${items.length} · ` : '主线 · ';
+      const shortGoal = missionGoal.length > 28 ? `${missionGoal.slice(0, 28)}…` : missionGoal;
+      previewNode.classList.add('mission-hit');
+      previewNode.textContent = `${prefix}${shortGoal}${session.queuedCount ? ` · 排队 ${session.queuedCount}` : ''}`;
+    } else {
+      previewNode.textContent = `${preview.length > 28 ? `${preview.slice(0, 28)}…` : preview}${session.queuedCount ? ` · 排队 ${session.queuedCount}` : ''}`;
+    }
     select.append(
       el('strong', '', title.length > 36 ? `${title.slice(0, 36)}…` : title),
       el('span', '', `${projectName(session.project || '')} · ${created}`),

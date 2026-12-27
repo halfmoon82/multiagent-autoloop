@@ -1,0 +1,465 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>设计稿：原版抽屉真实进度联动 + 网页/DMG 列表外显（收起无多余文字）</title>
+<style>
+:root {
+  --page-bg: #edf2ef;
+  --ink: #172521;
+  --muted: #5f7068;
+  --line: #d5e2dc;
+  --accent: #157a65;
+  --accent-dark: #0c5c4b;
+  --accent-soft: #e4f3ee;
+  --amber: #8a500c;
+  --amber-soft: #fff5e0;
+  --amber-line: #ebd08c;
+  --red-soft: #fff1ef;
+  --red: #a83226;
+  --red-line: #f0c2bc;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0;
+  padding: 18px 14px 56px;
+  font: 14px/1.55 "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: var(--ink);
+  background: var(--page-bg);
+}
+.page { max-width: 1320px; margin: 0 auto; }
+.panel-box {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 16px 20px;
+  margin-bottom: 16px;
+  box-shadow: 0 6px 20px rgba(18, 38, 30, 0.04);
+}
+.eyebrow {
+  margin: 0 0 4px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+}
+h1 { margin: 0 0 6px; font-size: 20px; letter-spacing: -0.02em; }
+h2 { margin: 0 0 8px; font-size: 15.5px; }
+h3 { margin: 0 0 6px; font-size: 13.5px; }
+.subtle { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.6; }
+
+.sticky-controls {
+  position: sticky;
+  top: 8px;
+  z-index: 20;
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  box-shadow: 0 8px 24px rgba(16, 38, 30, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ctrl-row { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+.ctrl-label { font-size: 12px; font-weight: 700; color: var(--muted); min-width: 74px; }
+.btn {
+  border: 1px solid var(--line);
+  background: #fff;
+  color: var(--ink);
+  border-radius: 8px;
+  padding: 5px 11px;
+  min-height: 30px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+@media (max-width: 980px) { .grid-2 { grid-template-columns: minmax(0, 1fr); } }
+
+.badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
+  background: var(--accent-soft); color: var(--accent-dark); border: 1px solid #bfd7cd;
+}
+.badge.before { background: var(--red-soft); color: var(--red); border-color: var(--red-line); }
+
+.device-frame {
+  border: 1px solid #c5d6ce;
+  border-radius: 14px;
+  background: #f7faf8;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.device-head {
+  padding: 9px 12px;
+  background: #fff;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+.device-body { padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+
+/* 网页/Mac DMG 左侧会话项 */
+.web-sidebar {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.session-item {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 8px 10px;
+  background: #fff;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.session-item.active { border-color: #93c5b2; background: #f7fcf9; }
+.session-select { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.session-select strong { font-size: 13px; color: var(--ink); line-height: 1.35; }
+.session-select span { font-size: 11.5px; color: var(--muted); }
+.session-preview {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.session-preview.mission-hit {
+  color: var(--accent-dark);
+  font-weight: 600;
+}
+.status-chip {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: #eef4f1;
+  color: var(--muted);
+}
+.status-chip.good { background: var(--accent-soft); color: var(--accent-dark); }
+.status-chip.run { background: #e8f1ff; color: #19539d; }
+
+/* 安卓/鸿蒙外屏 保持原卡片紧凑高度，不加主线文字段落 */
+.mobile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.mobile-card {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mobile-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.mobile-title { font-size: 13px; font-weight: 700; color: var(--ink); }
+.mobile-sub { font-size: 11px; color: var(--muted); }
+.mobile-desc { font-size: 11.5px; color: var(--muted); }
+
+/* 保留原版抽屉与按钮（收起态零多余文字） */
+.drawer-preview {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11.5px; }
+.chip { padding: 2px 8px; border-radius: 999px; background: #f2f5f3; color: var(--muted); border: 1px solid var(--line); }
+.mission-trigger {
+  border: 1px solid #bfd7cd; background: #eff8f4; color: var(--accent-dark);
+  border-radius: 8px; padding: 3px 9px; font-size: 11.5px; font-weight: 700; cursor: pointer;
+}
+.mission-trigger.open { background: var(--accent); border-color: var(--accent); color: #fff; }
+.mission-drawer {
+  border: 1px solid #cde0d8; border-radius: 10px; background: #f4faf7;
+  padding: 9px 11px; display: flex; flex-direction: column; gap: 6px; font-size: 12px;
+}
+.mission-goal-line { font-weight: 650; color: var(--ink); line-height: 1.45; }
+.mission-check-item { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; }
+.mission-check-item.done span { text-decoration: line-through; color: #6f8078; }
+.mission-bound {
+  background: rgba(255,255,255,.9); border: 1px solid #dce8e2; border-radius: 7px; padding: 5px 8px; font-size: 11.5px;
+}
+.mission-bound strong { display: block; margin-bottom: 2px; font-size: 11.5px; color: var(--accent-dark); }
+.mission-bound.owner strong { color: var(--amber); }
+.chat-stub {
+  border: 1px dashed #d5e2dc; border-radius: 8px; padding: 8px 10px;
+  font-size: 12px; color: var(--muted); background: #fbfdfc;
+}
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="panel-box">
+    <p class="eyebrow">DESIGN PREVIEW · 原版抽屉真实进度 + 网页/DMG 列表外显（收起无多余文字）</p>
+    <h1>沿用原版抽屉、收起零占高、只让进度与桌面列表真实可见</h1>
+    <p class="subtle">
+      已按最新确认定稿：① 后台同一趟轻量总结顺带归纳出子任务清单，使原版 <code>主线 (已完成/总数)</code> 按钮和抽屉清单真实亮起；② 抽屉<strong>收起后下方不保留任何额外说明文字</strong>；③ 仅<strong>网页端与 Mac DMG 端</strong>左侧进行中会话列表单行透出主线摘要（占原有预览槽，不增高卡片）；鸿蒙与安卓 App 端保持原紧凑卡片高度，不新增文字段落，进入详情直接显示真实 <code>主线 (已完成/总数)</code> 按钮。
+    </p>
+  </div>
+
+  <div class="sticky-controls">
+    <div class="ctrl-row">
+      <span class="ctrl-label">视图切换</span>
+      <button class="btn active" data-view-mode="compare">改前 vs 改后对照</button>
+      <button class="btn" data-view-mode="web">网页 / Mac DMG 端</button>
+      <button class="btn" data-view-mode="mobile">鸿蒙 / 安卓 App 端</button>
+    </div>
+    <div class="ctrl-row">
+      <span class="ctrl-label">抽屉演示</span>
+      <button class="btn" id="toggle-drawer-demo">切换抽屉状态（当前：收起，点击展开看逐条状态）</button>
+    </div>
+  </div>
+
+  <section id="sec-compare">
+    <div class="grid-2">
+      <div class="device-frame">
+        <div class="device-head">
+          <span>改前（现状）：无子项导致 0/0，桌面列表也看不出主线</span>
+          <span class="badge before">问题对照</span>
+        </div>
+        <div class="device-body">
+          <div class="web-sidebar">
+            <div class="session-item active">
+              <div class="session-select">
+                <strong>NoMoTo 跨平台自动压缩插件</strong>
+                <span>auto调度 · 12-27</span>
+                <div class="session-preview">[对齐门] 模式：standard｜持久开放区：命中…</div>
+              </div>
+              <span class="status-chip good">空闲</span>
+            </div>
+            <div class="session-item">
+              <div class="session-select">
+                <strong>gujianzhu V6.3 试玩包核查</strong>
+                <span>gujianzhu · 12-27</span>
+                <div class="session-preview">[对齐门] 模式：deep｜持久开放区：无相关知识…</div>
+              </div>
+              <span class="status-chip good">空闲</span>
+            </div>
+          </div>
+          <div class="drawer-preview">
+            <div class="meta-row">
+              <span class="chip">项目 · auto调度</span>
+              <span class="chip">更新 · 15:54</span>
+              <button class="mission-trigger before-trigger" type="button">主线 (0/0) ▾</button>
+            </div>
+            <div class="mission-drawer before-drawer" hidden>
+              <div class="mission-goal-line">主线目标：为 NoMoTo 跨平台自动压缩插件做产品需求收敛…</div>
+            </div>
+            <div class="chat-stub">会话消息区（收起时不占高度）</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="device-frame">
+        <div class="device-head">
+          <span>改后（定稿）：收起只留真进度按钮，网页/DMG 列表外显主线</span>
+          <span class="badge">目标态</span>
+        </div>
+        <div class="device-body">
+          <div class="web-sidebar">
+            <div class="session-item active">
+              <div class="session-select">
+                <strong>NoMoTo 跨平台自动压缩插件</strong>
+                <span>auto调度 · 12-27</span>
+                <div class="session-preview mission-hit">主线 2/3 · 收敛插件市场默认开关与生效范围，待定稿出图</div>
+              </div>
+              <span class="status-chip good">空闲</span>
+            </div>
+            <div class="session-item">
+              <div class="session-select">
+                <strong>gujianzhu V6.3 试玩包核查</strong>
+                <span>gujianzhu · 12-27</span>
+                <div class="session-preview mission-hit">主线 1/3 · 基于 V6.3 试玩包收敛视角拖拽与地基锁定问题</div>
+              </div>
+              <span class="status-chip good">空闲</span>
+            </div>
+          </div>
+          <div class="drawer-preview">
+            <div class="meta-row">
+              <span class="chip">项目 · auto调度</span>
+              <span class="chip">更新 · 15:54</span>
+              <button class="mission-trigger demo-trigger" type="button">主线 (2/3) ▾</button>
+            </div>
+            <div class="mission-drawer demo-drawer" hidden>
+              <div class="mission-goal-line">主线目标：为 NoMoTo 跨平台自动压缩插件做产品需求收敛，待主人定稿出设计图</div>
+              <label class="mission-check-item done"><input type="checkbox" checked disabled><span>明确上线定位：插件市场可选安装、安装后默认打开</span></label>
+              <label class="mission-check-item done"><input type="checkbox" checked disabled><span>确定覆盖范围：对话与后台任务均生效且可分别开关</span></label>
+              <label class="mission-check-item"><input type="checkbox" disabled><span>确认第三张界面入口卡并输出设计稿</span></label>
+              <div class="mission-bound"><strong>✓ 已获授权可直接推进的范围</strong>仅只读盘点与需求收敛</div>
+              <div class="mission-bound owner"><strong>⚑ 需主人拍板的边界</strong>设计稿确认后再开工改代码</div>
+            </div>
+            <div class="chat-stub">会话消息区（收起时下方零多余文字，高度完整留给对话）</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-web" hidden>
+    <div class="device-frame">
+      <div class="device-head">
+        <span>网页 / Mac DMG 端（1440px）：左侧进行中会话列表 + 会话详情原版主线抽屉</span>
+        <span class="badge">列表单行外显 + 收起紧凑</span>
+      </div>
+      <div class="device-body">
+        <div class="grid-2">
+          <div class="web-sidebar">
+            <h3>进行中会话列表（左侧栏）</h3>
+            <div class="session-item active">
+              <div class="session-select">
+                <strong>WorkBuddy 接入与主线显示修复</strong>
+                <span>auto调度 · 12-27</span>
+                <div class="session-preview mission-hit">主线 2/3 · 修桌面列表与子项归纳显示，移动端高度不增</div>
+              </div>
+              <span class="status-chip good">空闲</span>
+            </div>
+            <div class="session-item">
+              <div class="session-select">
+                <strong>OpenMontage 三权益合流升级</strong>
+                <span>OpenMontage · 12-27</span>
+                <div class="session-preview mission-hit">主线 1/3 · 合流 Vids/Flow/H3 调度契约，待定预算上限</div>
+              </div>
+              <span class="status-chip good">空闲</span>
+            </div>
+            <div class="session-item">
+              <div class="session-select">
+                <strong>PR 自动巡检与主线调度</strong>
+                <span>auto调度 · 12-24</span>
+                <div class="session-preview">（调度会话维持最新消息预览，不显示主线）</div>
+              </div>
+              <span class="status-chip run">运行中</span>
+            </div>
+          </div>
+
+          <div class="drawer-preview">
+            <h3>会话详情区（原版设计稿，收起不占多余高度）</h3>
+            <div class="meta-row">
+              <span class="chip">项目 · auto调度</span>
+              <span class="chip">更新 · 17:52</span>
+              <button class="mission-trigger demo-trigger" type="button">主线 (2/3) ▾</button>
+            </div>
+            <div class="mission-drawer demo-drawer" hidden>
+              <div class="mission-goal-line">主线目标：补齐后台子项归纳与网页/DMG 端左侧列表展示，保持移动端紧凑与原抽屉不变</div>
+              <label class="mission-check-item done"><input type="checkbox" checked disabled><span>明确只改子项归纳与网页/DMG 列表外显</span></label>
+              <label class="mission-check-item done"><input type="checkbox" checked disabled><span>确认设计稿收起态零多余文字与移动端不加段</span></label>
+              <label class="mission-check-item"><input type="checkbox" disabled><span>完成实现、回归验证与 PR 合并</span></label>
+            </div>
+            <div class="chat-stub">会话消息区</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-mobile" hidden>
+    <div class="grid-2">
+      <div class="device-frame">
+        <div class="device-head">
+          <span>鸿蒙 / 安卓 App 列表卡片：保持原结构，不新增主线文字段</span>
+          <span class="badge">高度零增加</span>
+        </div>
+        <div class="device-body">
+          <div class="mobile-list">
+            <div class="mobile-card">
+              <div class="mobile-top">
+                <strong class="mobile-title">WorkBuddy 接入与主线显示修复</strong>
+                <span class="status-chip good">待命</span>
+              </div>
+              <span class="mobile-sub">auto调度 · 普通会话</span>
+              <span class="mobile-desc">12-27 17:52</span>
+            </div>
+            <div class="mobile-card">
+              <div class="mobile-top">
+                <strong class="mobile-title">OpenMontage 三权益合流升级</strong>
+                <span class="status-chip good">待命</span>
+              </div>
+              <span class="mobile-sub">OpenMontage · 设计会话</span>
+              <span class="mobile-desc">12-27 15:49</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="device-frame">
+        <div class="device-head">
+          <span>鸿蒙 / 安卓详情：进页即亮出真实 主线 (2/3)，收起零多余文字</span>
+          <span class="badge">原版抽屉</span>
+        </div>
+        <div class="device-body">
+          <div class="drawer-preview">
+            <div class="meta-row">
+              <span class="chip">会话详情</span>
+              <span class="chip">队列 (0)</span>
+              <button class="mission-trigger demo-trigger" type="button">主线 (2/3) ▾</button>
+            </div>
+            <div class="mission-drawer demo-drawer" hidden>
+              <div class="mission-goal-line">主线目标：补齐后台子项归纳与网页/DMG 端左侧列表展示（PR：#1455 MERGED CI通过）</div>
+              <label class="mission-check-item done"><input type="checkbox" checked disabled><span>保留原版抽屉与 5 分钟触发规则</span></label>
+              <label class="mission-check-item done"><input type="checkbox" checked disabled><span>安卓透传 mission 进详情即显进度</span></label>
+              <label class="mission-check-item"><input type="checkbox" disabled><span>完成实现、回归验证与 PR 合并</span></label>
+            </div>
+            <div class="chat-stub">会话消息区（收起后下方不留任何多余说明文字）</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+const buttons = [...document.querySelectorAll('[data-view-mode]')];
+const sections = {
+  compare: document.getElementById('sec-compare'),
+  web: document.getElementById('sec-web'),
+  mobile: document.getElementById('sec-mobile'),
+};
+for (const btn of buttons) {
+  btn.addEventListener('click', () => {
+    const mode = btn.dataset.viewMode;
+    for (const b of buttons) b.classList.toggle('active', b === btn);
+    for (const [key, sec] of Object.entries(sections)) sec.hidden = key !== mode;
+  });
+}
+let drawerOpen = false;
+const demoBtn = document.getElementById('toggle-drawer-demo');
+demoBtn.addEventListener('click', () => {
+  drawerOpen = !drawerOpen;
+  for (const el of document.querySelectorAll('.demo-drawer, .before-drawer')) el.hidden = !drawerOpen;
+  for (const btn of document.querySelectorAll('.demo-trigger, .before-trigger')) {
+    btn.classList.toggle('open', drawerOpen);
+    btn.textContent = btn.textContent.replace(/[▴▾]/, drawerOpen ? '▴' : '▾');
+  }
+  demoBtn.textContent = drawerOpen
+    ? '切换抽屉状态（当前：展开，点击收起确认无多余文字）'
+    : '切换抽屉状态（当前：收起，点击展开看逐条状态）';
+});
+</script>
+</body>
+</html>
