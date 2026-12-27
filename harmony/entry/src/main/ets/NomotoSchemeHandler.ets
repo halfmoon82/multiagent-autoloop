@@ -122,7 +122,8 @@ STATIC_MIME.set('.svg', 'image/svg+xml; charset=utf-8');
 
 const CONSOLE_CSP = "default-src 'self' nomoto://console; connect-src 'self' nomoto://console; img-src 'self' nomoto://console data: blob:; style-src 'self' nomoto://console 'unsafe-inline'; frame-src 'self' nomoto://console; object-src 'none'; base-uri 'none'; form-action 'none'";
 const PLUGIN_SANDBOX_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'";
-const PREVIEW_SANDBOX_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
+const PREVIEW_SANDBOX_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'";
+const PREVIEW_ERROR_CSP = "sandbox; default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 const PARTITION_BOOTSTRAP_PATH = '/__harmony_partition__.mjs';
 
 function lowerCaseHeaders(raw?: Record<string, string>): Record<string, string> {
@@ -442,6 +443,72 @@ function jsonReply(status: number, errorText: string, errorCode?: string, extraH
   return res;
 }
 
+function escapeHarmonyHtml(text: string): string {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildHarmonyPreviewErrorHtml(message: string): string {
+  const safeMsg = escapeHarmonyHtml(message);
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>无法在线预览</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;background:#f5f6f8;color:#1d2129;font:15px/1.6 sans-serif}.card{max-width:440px;width:100%;background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:24px;text-align:center}h1{margin:0 0 10px;font-size:18px}p{margin:0;font-size:14px;color:#4b5563;word-break:break-word}.hint{margin-top:14px;font-size:12.5px;color:#6b7280}</style></head><body><main class="card" role="alert"><h1>无法在线预览</h1><p>${safeMsg}</p><p class="hint">可使用顶部「下载」按钮保存到本地查看</p></main></body></html>`;
+}
+
+function wantsHarmonyHtmlPreviewError(inHeaders: Record<string, string>): boolean {
+  const dest = String(inHeaders['sec-fetch-dest'] ?? '').toLowerCase();
+  if (dest === 'iframe' || dest === 'document') return true;
+  return String(inHeaders['accept'] ?? '').toLowerCase().includes('text/html');
+}
+
+function extractHarmonyJsonError(body: string, status: number, fallback: string): string {
+  const defaultMsg = status === 413 ? '该 HTML 文件超过 20MB 在线预览上限，请下载后查看' : fallback;
+  try {
+    const parsed: PreviewTicketResponsePayload = JSON.parse(body) as PreviewTicketResponsePayload;
+    if (typeof parsed.error === 'string' && parsed.error.trim().length > 0) {
+      return parsed.error.trim();
+    }
+  } catch { /* 非 JSON 响应体回退默认文案 */ }
+  return defaultMsg;
+}
+
+function previewErrorReply(status: number, message: string, wantsHtml: boolean, headOnly: boolean): SchemeResponse {
+  if (wantsHtml) {
+    const htmlHeaders: Record<string, string> = {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'content-security-policy': PREVIEW_ERROR_CSP,
+    };
+    const res: SchemeResponse = {
+      status: status,
+      headers: htmlHeaders,
+      body: headOnly ? '' : buildHarmonyPreviewErrorHtml(message),
+    };
+    return res;
+  }
+  if (headOnly) {
+    const headHeaders: Record<string, string> = {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+    };
+    const res: SchemeResponse = {
+      status: status,
+      headers: headHeaders,
+      body: '',
+    };
+    return res;
+  }
+  return jsonReply(status, message);
+}
+
+function isSvgPreviewPath(filePath: string): boolean {
+  return /\.svg$/i.test(String(filePath ?? '').trim());
+}
+
 export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): SchemeHandlerFn {
   return async (request: SchemeRequest): Promise<SchemeResponse> => {
     const parsed: ParsedHarmonyUrl | null = parseHarmonyUrl(request.url);
@@ -619,9 +686,16 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
     }
 
     if (pathname.startsWith('/api/')) {
-      const previewMatch = method === 'GET' ? /^\/api\/scheduling-sessions\/([\w-]+)\/preview$/.exec(pathname) : null;
+      const previewMatch = (method === 'GET' || method === 'HEAD')
+        ? /^\/api\/scheduling-sessions\/([\w-]+)\/preview$/.exec(pathname)
+        : null;
       if (previewMatch) {
+        const wantsHtml = wantsHarmonyHtmlPreviewError(inHeaders);
+        const headOnly = method === 'HEAD';
         const requestedPath = getHarmonyQueryParam(search, 'path');
+        if (isSvgPreviewPath(requestedPath)) {
+          return previewErrorReply(400, 'SVG 仅支持按图片预览，不能作为 HTML 执行', wantsHtml, headOnly);
+        }
         const ticketUrl = `${DEVICE_API}/sessions/${previewMatch[1]}/preview-ticket?path=${encodeURIComponent(requestedPath)}`;
         try {
           const ticketHeaders: Record<string, string> = {
@@ -637,11 +711,26 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
           };
           const issued = await deps.forwardApi(ticketUrl, ticketInit);
           if (issued.status < 200 || issued.status >= 300) {
-            return jsonReply(issued.status, '预览内容不可用');
+            const errMsg = extractHarmonyJsonError(issued.body, issued.status, '预览内容不可用');
+            return previewErrorReply(issued.status, errMsg, wantsHtml, headOnly);
           }
           const ticketData: PreviewTicketResponsePayload = JSON.parse(issued.body) as PreviewTicketResponsePayload;
           const ticket = typeof ticketData.ticket === 'string' ? ticketData.ticket : '';
-          if (!ticket) return jsonReply(502, '缺少预览凭证');
+          if (!ticket) return previewErrorReply(502, '缺少预览凭证', wantsHtml, headOnly);
+          if (headOnly) {
+            const headRespHeaders: Record<string, string> = {
+              'content-type': 'text/html; charset=utf-8',
+              'cache-control': 'no-store',
+              'x-content-type-options': 'nosniff',
+              'content-security-policy': PREVIEW_SANDBOX_CSP,
+            };
+            const headRes: SchemeResponse = {
+              status: 200,
+              headers: headRespHeaders,
+              body: '',
+            };
+            return headRes;
+          }
           const previewGetHeaders: Record<string, string> = { 'x-console-request': '1' };
           const previewGetInit: ForwardApiInit = {
             method: 'GET',
@@ -649,7 +738,13 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
           };
           const html = await deps.forwardApi(`/mobile/preview?ticket=${encodeURIComponent(ticket)}`, previewGetInit);
           if (html.status < 200 || html.status >= 300) {
-            return jsonReply(html.status, '预览内容不可用');
+            const errMsg = extractHarmonyJsonError(html.body, html.status, '预览内容不可用');
+            return previewErrorReply(html.status, errMsg, wantsHtml, false);
+          }
+          const htmlHeaders = lowerCaseHeaders(html.headers);
+          const upstreamType = htmlHeaders['content-type'] ?? '';
+          if (upstreamType && !/^text\/html(?:;|$)/i.test(upstreamType)) {
+            return previewErrorReply(502, '控制台未返回 HTML 预览内容，请下载后查看', wantsHtml, false);
           }
           const previewRespHeaders: Record<string, string> = {
             'content-type': 'text/html; charset=utf-8',
@@ -664,7 +759,7 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
           };
           return previewRes;
         } catch {
-          return jsonReply(502, '无法读取控制台预览');
+          return previewErrorReply(502, '无法读取控制台预览', wantsHtml, headOnly);
         }
       }
 

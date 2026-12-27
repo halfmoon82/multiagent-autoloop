@@ -3,7 +3,7 @@
 // 移动端 feature 是纯逻辑：不碰 DOM、不依赖 node: 内置模块；服务端产物服务单独在 Node 侧验收。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, utimesSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -1080,4 +1080,101 @@ test('mount 安卓产物页：列出全类型可下载；超 300MB 文件标「�
   assert.ok(dlBtns.length > 0 && dlBtns.every(b => b.disabled === true || b.getAttribute('disabled') !== null), '超限文件下载按钮禁用');
   for (const b of dlBtns) b.click();
   assert.equal(downloads.length, 1, '点击超限文件按钮不得触发下载');
+});
+
+test('sendPreviewHtml 补齐 img-src data: 且 /preview-ticket 支持 2MB HTML、拦截超 20MB HTML', async () => {
+  const { sendPreviewHtml } = await import('../src/mobile-write.mjs');
+  const { MAX_HTML_PREVIEW_BYTES, readArtifact } = await import('../src/artifacts.mjs');
+  assert.equal(MAX_HTML_PREVIEW_BYTES, 20 * 1024 * 1024);
+
+  const mockRes = {
+    status: null, headers: null, body: null,
+    writeHead(s, h) { this.status = s; this.headers = h; },
+    end(b) { this.body = b; },
+  };
+  sendPreviewHtml(mockRes, '<img src="data:image/png;base64,AAAA">');
+  assert.equal(mockRes.status, 200);
+  assert.match(mockRes.headers['content-security-policy'], /img-src data:/, 'sendPreviewHtml CSP 须放行 img-src data:');
+  assert.match(mockRes.headers['content-security-policy'], /sandbox allow-scripts/);
+  assert.match(mockRes.headers['content-security-policy'], /default-src 'none'/);
+  assert.match(mockRes.headers['content-security-policy'], /media-src data: blob:/);
+
+  const ws = mkdtempSync(path.join(tmpdir(), 'mobile-html-20mb-'));
+  try {
+    mkdirSync(path.join(ws, 'docs'), { recursive: true });
+    writeFileSync(path.join(ws, 'docs', '2mb.html'), `<!doctype html><html><body>${'x'.repeat(2 * 1024 * 1024)}</body></html>`);
+    writeFileSync(path.join(ws, 'docs', '21mb.html'), `<!doctype html><html><body>${'y'.repeat(21 * 1024 * 1024)}</body></html>`);
+    const sessions = {
+      async readSessionArtifact(_id, rel) { return readArtifact(ws, rel); },
+      async resolveSessionDownload(_id, rel) { return resolveDownload(ws, rel); },
+    };
+    const ctx = { config: { schedulingSessions: sessions }, device: { id: 'dev-html' } };
+    async function postTicket(rel) {
+      const req = {
+        method: 'POST',
+        headers: { origin: 'https://auto.example', host: 'auto.example', 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': 'dev' },
+        async *[Symbol.asyncIterator]() { yield Buffer.from('{}'); },
+      };
+      const res = {
+        status: null, body: null, writableEnded: false,
+        writeHead(s, h) { this.status = s; this.headers = h; },
+        end(b) { this.body = b; this.writableEnded = true; },
+      };
+      assert.equal(handleMobileWrite(req, res, new URL(`https://auto.example/api/mobile/sessions/s1/preview-ticket?path=${encodeURIComponent(rel)}`), ctx), true);
+      for (let i = 0; i < 60 && !res.writableEnded; i += 1) await new Promise(r => setTimeout(r, 5));
+      return { status: res.status, data: JSON.parse(String(res.body)) };
+    }
+    const ok = await postTicket('docs/2mb.html');
+    assert.equal(ok.status, 200, '2MB HTML 应成功签发票据');
+    assert.match(ok.data.url, /^\/mobile\/preview\?ticket=/);
+
+    const tooLarge = await postTicket('docs/21mb.html');
+    assert.equal(tooLarge.status, 413, '超 20MB HTML 须返回 413');
+    assert.match(tooLarge.data.error, /20MB/);
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('mount 安卓产物页：HTML 超 20MB 或预览异常展示友好错误卡与下载按钮，绝不向 iframe 写入失效地址', async () => {
+  const doc = fakeDoc();
+  const root = doc.add('page-artifacts');
+  const win = { innerWidth: 390, location: { origin: 'https://auto.example' }, addEventListener() {}, removeEventListener() {} };
+  const downloads = [];
+  const items = [
+    { id: 'h-big', path: 'docs/huge.html', name: 'huge.html', size: 22 * 1024 * 1024, sessionId: 's1', task: '大网页' },
+    { id: 'h-err', path: 'docs/broken.html', name: 'broken.html', size: 2 * 1024 * 1024, sessionId: 's1', task: '失效网页' },
+  ];
+  const ctx = {
+    client: {
+      sessionPreviewTicket: async () => { throw new Error('产物不存在或已移出会话目录'); },
+    },
+    state: {},
+    hooks: {
+      artifacts: () => items,
+      download(url, name) { downloads.push([url, name]); return Promise.resolve({ started: true }); },
+    },
+  };
+  mountArtifactsPage(ctx, { doc, win, feature: artifactsFeature });
+
+  // 1) 超过 20MB 的 HTML：直接提示超限并提供下载按钮，不创建 iframe
+  buttonsNamed(root, 'huge.html')[0].click();
+  assert.match(elText(root), /20MB/, '超 20MB HTML 须直接展示友好提示');
+  assert.equal(collect(root).some(n => n.tag === 'iframe'), false, '超 20MB HTML 不得创建 iframe');
+  const cardDl = collect(root).find(n => n.tag === 'button' && String(n.getAttribute('class') || '').includes('artifacts-preview-download'));
+  assert.ok(cardDl, '超 20MB 错误卡须提供下载按钮');
+  cardDl.click();
+  assert.equal(downloads.length, 1);
+
+  // 2) 票据接口报错：iframe 保持隐藏且无 src，展示可读错误态与下载按钮
+  buttonsNamed(root, '返回列表')[0].click();
+  buttonsNamed(root, 'broken.html')[0].click();
+  buttonsNamed(root, '预览')[0].click();
+  await new Promise(r => setTimeout(r, 20));
+  const frame = collect(root).find(n => n.tag === 'iframe');
+  assert.ok(!frame || !frame.getAttribute('src'), '预览报错时不得给 iframe 设置 src');
+  assert.match(elText(root), /不存在|预览/, '预览失败须展示友好提示');
+  const errBox = collect(root).find(n => String(n.getAttribute('class') || '').includes('artifacts-preview-error'));
+  assert.ok(errBox, 'HTML 预览失败须显示统一错误提示区');
+  assert.ok(collect(errBox).some(n => n.tag === 'button' && /下载/.test(elText(n))), 'HTML 预览失败错误区须提供下载按钮');
 });
