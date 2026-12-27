@@ -121,8 +121,32 @@ try {
     await page.evaluate(() => document.querySelector('.navigation [data-view="sessions"]').click());
     await page.waitForFunction(() => Boolean(document.querySelector('.session-card[data-session="sess-scheduling"]')));
     assert.equal(await page.evaluate(() => Boolean(document.querySelector('.session-card[data-session="sess-scheduling"] .mission-drawer-trigger'))), false);
+    const schedSidebar = await page.evaluate(() => {
+      const node = document.querySelector('#session-items .session-item[data-session="sess-scheduling"] [data-session-preview]');
+      return { text: node?.textContent || '', hasMissionHit: Boolean(node?.classList.contains('mission-hit')) };
+    });
+    assert.equal(schedSidebar.hasMissionHit, false, '调度会话左侧列表不展示普通主线高亮');
+    assert.ok(!schedSidebar.text.startsWith('主线 '), `调度会话列表预览应保持原样：${schedSidebar.text}`);
     await page.evaluate(() => document.querySelector('.session-kind-tabs [data-kind="normal"]').click());
     await page.waitForFunction(() => Boolean(document.querySelector('.session-card[data-session="sess-mission-main"]')));
+
+    // 态 0：网页左侧活动会话列表直显简短主线，XSS 安全，且收起态工具栏外无额外文字
+    const webSidebar = await page.evaluate(() => {
+      const mainPreview = document.querySelector('#session-items .session-item[data-session="sess-mission-main"] [data-session-preview]');
+      const emptyPreview = document.querySelector('#session-items .session-item[data-session="sess-mission-empty"] [data-session-preview]');
+      return {
+        mainText: mainPreview?.textContent || '',
+        mainHit: Boolean(mainPreview?.classList.contains('mission-hit')),
+        emptyText: emptyPreview?.textContent || '',
+        emptyHit: Boolean(emptyPreview?.classList.contains('mission-hit')),
+        emptyHasBoldTag: Boolean(emptyPreview?.querySelector('b')),
+      };
+    });
+    assert.equal(webSidebar.mainHit, true, '网页左侧有主线目标的正常会话应标出 mission-hit');
+    assert.ok(webSidebar.mainText.includes('主线 2/4 · 完成日报接口'), `网页左侧应展示主线摘要与进度：${webSidebar.mainText}`);
+    assert.equal(webSidebar.emptyHit, true);
+    assert.ok(webSidebar.emptyText.includes('主线 · <b>自动归纳的新主线</b>'), `无子项时也应展示目标并纯文本转义：${webSidebar.emptyText}`);
+    assert.equal(webSidebar.emptyHasBoldTag, false, '左侧主线摘要禁止 HTML 注入');
 
     // 态 1：collapsed（默认收起，入口可见）
     const collapsed = await page.evaluate(() => {
@@ -309,12 +333,23 @@ try {
       document.querySelector('[data-tab="sessions"]')?.click();
     });
     await page.waitForFunction(() => Boolean(document.querySelector('.sessions-item')));
+    const appListInfo = await page.evaluate(() => {
+      const row = [...document.querySelectorAll('.sessions-item')].find(el => el.textContent.includes('主线抽屉四要素会话'));
+      return { text: row?.textContent || '' };
+    });
+    assert.ok(!appListInfo.text.includes('完成日报接口'), '手机端会话列表卡片不得塞入主线文字');
+    assert.ok(!appListInfo.text.includes('主线 '), '手机端会话列表卡片不得新增主线行');
     await page.evaluate(() => {
       const item = [...document.querySelectorAll('.sessions-item')].find(el => el.textContent.includes('主线抽屉四要素会话'));
       (item?.querySelector('button') || item)?.click();
     });
     await page.waitForFunction(() => Boolean(document.querySelector('.sessions-mission-toggle')));
-    await page.waitForFunction(() => document.querySelector('.sessions-mission-toggle')?.textContent.includes('(3/4)'));
+    const immediateAppToggle = await page.evaluate(() => ({
+      text: document.querySelector('.sessions-mission-toggle')?.textContent || '',
+      panelHidden: document.querySelector('.sessions-mission-panel')?.hidden,
+    }));
+    assert.ok(immediateAppToggle.text.includes('(3/4)'), `手机端进入会话即从摘要投影拿到真实主线进度：${immediateAppToggle.text}`);
+    assert.equal(immediateAppToggle.panelHidden, true, '手机端默认收起时不额外展开文字');
 
     const beforeAppSummaryCount = puts.filter(item => item.patch.autoSummary).length;
     const appFlow = await page.evaluate(async () => {
@@ -387,6 +422,7 @@ try {
     });
 
     const harmony = await page.evaluate(async () => {
+      const sidebarPreview = document.querySelector('#session-items .session-item[data-session="sess-mission-main"] [data-session-preview]');
       const card = document.querySelector('.session-card[data-session="sess-mission-main"]');
       const topbar = card.querySelector('.harmony-session-topbar');
       const topHeightBefore = topbar.getBoundingClientRect().height;
@@ -421,6 +457,9 @@ try {
       const topActionsAfter = [...(liveTopbar?.querySelectorAll('.harmony-ws-actions button') || [])].map(b => b.textContent);
       return {
         fold: document.documentElement.dataset.foldMode,
+        sidebarPreviewText: sidebarPreview?.textContent || '',
+        sidebarPreviewMissionHit: Boolean(sidebarPreview?.classList.contains('mission-hit')),
+        collapsedHasDrawerText: Boolean(card.querySelector('.mission-drawer')?.getBoundingClientRect().height > 0),
         order,
         labelBefore,
         openVisible,
@@ -435,6 +474,9 @@ try {
       };
     });
     assert.equal(harmony.fold, viewport.label === 'harmony-outer' ? 'outer' : 'inner');
+    assert.equal(harmony.sidebarPreviewMissionHit, false, `${viewport.label}: 鸿蒙侧栏不得加主线文字高亮`);
+    assert.ok(!harmony.sidebarPreviewText.startsWith('主线 '), `${viewport.label}: 鸿蒙侧栏不新增主线摘要：${harmony.sidebarPreviewText}`);
+    assert.equal(harmony.collapsedHasDrawerText, false, `${viewport.label}: 鸿蒙收起态下不显示主线文字`);
     if (viewport.label === 'harmony-inner') assert.ok(harmony.order.indexOf('mission') < harmony.order.indexOf('interrupt') && harmony.order.indexOf('interrupt') < harmony.order.indexOf('send'), `${viewport.label}: 主线应在打断之前且不挨发送`);
     assert.ok(harmony.labelBefore.includes('主线 ('), `鸿蒙入口文案：${harmony.labelBefore}`);
     assert.equal(harmony.openVisible, true, `${viewport.label} 抽屉应可展开`);

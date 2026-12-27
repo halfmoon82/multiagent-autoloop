@@ -471,3 +471,4 @@ label.project-manage-row.muted{cursor:not-allowed}
 html[data-shell="harmony"] .mission-drawer-trigger{height:28px;min-height:28px;padding:0 8px;font-size:11px}
 html[data-shell="harmony"] .mission-drawer-mount{margin:0}
 html[data-shell="harmony"] .mission-drawer{margin:4px 8px 0;padding:7px 9px}
+html:not([data-shell="harmony"]) .session-select small.mission-hit{color:#157a65;font-weight:500}

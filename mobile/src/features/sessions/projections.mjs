@@ -48,6 +48,32 @@ const archiveEndStatusLabel = value => END_STATUS_LABELS[value] || '未知';
 const validArchive = record => record && typeof record === 'object' && !Array.isArray(record)
   && ID_PATTERN.test(String(record.id || ''));
 
+// 投影会话主线与摘要状态（只放行前端抽屉所需的纯展示字段，缺失留 null 不编造）。
+export function projectMobileMission(mission) {
+  if (!mission || typeof mission !== 'object' || Array.isArray(mission)) return null;
+  return {
+    goal: String(mission.goal ?? ''),
+    items: (Array.isArray(mission.items) ? mission.items : []).map((item, index) => ({
+      id: String(item?.id || `m${index + 1}`),
+      text: String(item?.text ?? ''),
+      done: item?.done === true,
+    })),
+    ...(Array.isArray(mission.prs) ? {
+      prs: mission.prs.map(pr => ({
+        number: Number(pr?.number) || 0,
+        repo: String(pr?.repo ?? ''),
+        state: String(pr?.state ?? ''),
+        reviewDecision: String(pr?.reviewDecision ?? ''),
+        ci: String(pr?.ci ?? ''),
+        url: String(pr?.url ?? ''),
+      })),
+    } : {}),
+    authorizedScope: String(mission.authorizedScope ?? ''),
+    ownerBoundary: String(mission.ownerBoundary ?? ''),
+    updatedAt: typeof mission.updatedAt === 'string' && mission.updatedAt ? mission.updatedAt : null,
+  };
+}
+
 // 活跃会话：真实字段，缺失留空；非法类型回退调度会话，无提示词回退通用标题。
 export function mobileSessionSummaries(sessions = []) {
   return (Array.isArray(sessions) ? sessions : [])
@@ -92,6 +118,8 @@ export function mobileSessionSummaries(sessions = []) {
           .map(item => ({ id: item.id, text: String(item.text ?? ''), at: String(item.at ?? '') })),
         queuedCount: Number.isInteger(session.queuedCount) ? session.queuedCount : 0,
         busy: session.busy === true,
+        mission: projectMobileMission(session.mission),
+        ...(session.missionSummary && typeof session.missionSummary === 'object' ? { missionSummary: { ...session.missionSummary } } : {}),
       };
     });
 }
