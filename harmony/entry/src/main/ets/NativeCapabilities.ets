@@ -380,6 +380,9 @@ export interface ArtifactDownloadResult {
   saved?: boolean;
   cancelled?: boolean;
   fileName?: string;
+  downloadId?: string;
+  savedPath?: string;
+  bytes?: number;
   error?: string;
 }
 
@@ -387,7 +390,60 @@ export interface ArtifactSaveResult {
   saved: boolean;
   cancelled?: boolean;
   fileName?: string;
+  uri?: string;
+  error?: string;
 }
+
+// 原生下载进度事件：downloadArtifact 串联下载与保存时持续回调，供壳层实时渲染。
+export type ArtifactDownloadPhase = 'downloading' | 'saving' | 'done' | 'error';
+
+export interface ArtifactDownloadProgressEvent {
+  downloadId: string;
+  fileName: string;
+  consoleId: string;
+  sessionId: string;
+  path: string;
+  loadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  phase: ArtifactDownloadPhase;
+  savedPath?: string;
+  error?: string;
+}
+
+export interface SaveArtifactOptions {
+  // 复用的应用下载目录 URI（HarmonyOS NEXT 持久授权），为空时按 DOWNLOAD 模式重新拉取。
+  downloadDirUri?: string;
+}
+
+// 产物保存运行时的可注入依赖：DOWNLOAD 模式目录选择器、目录 URI 持久存储与文件操作。
+export interface DocumentSavePickerOptionsLike {
+  newFileNames?: string[];
+  pickerMode?: number;
+}
+
+export interface DocumentSavePickerLike {
+  save: (options: DocumentSavePickerOptionsLike) => Promise<string[]>;
+}
+
+export interface DownloadDirStoreLike {
+  read: () => Promise<string>;
+  write: (uri: string) => Promise<void>;
+}
+
+export interface ArtifactFileOpsLike {
+  exists: (dirUri: string, fileName: string) => boolean;
+  write: (dirUri: string, fileName: string, bytes: Uint8Array) => void;
+}
+
+export interface ArtifactSaveRuntimeLike {
+  documentPicker?: DocumentSavePickerLike;
+  downloadDirStore?: DownloadDirStoreLike;
+  fileOps?: ArtifactFileOpsLike;
+}
+
+export type ArtifactNameExistsFn = (fileName: string) => boolean;
+export type ArtifactFetchProgressFn = (loadedBytes: number, totalBytes: number) => void;
 
 export interface ArtifactShareResult {
   ok: boolean;
@@ -399,7 +455,11 @@ export interface ArtifactShareResult {
   error?: string;
 }
 
-export type SaveArtifactFn = (fileName: string, bytes: Uint8Array) => Promise<ArtifactSaveResult>;
+export type SaveArtifactFn = (
+  fileName: string,
+  bytes: Uint8Array,
+  options?: SaveArtifactOptions,
+) => Promise<ArtifactSaveResult>;
 export type ShareArtifactFn = (fileName: string, bytes: Uint8Array, mimeType: string) => Promise<ArtifactShareResult>;
 
 export interface ShareArtifactOptions {
@@ -410,6 +470,7 @@ export interface ShareArtifactOptions {
 interface ArtifactBytesFetchOutcome {
   ok: boolean;
   bytes?: Uint8Array;
+  totalBytes?: number;
   error?: string;
 }
 
@@ -459,6 +520,12 @@ export interface NativeCapabilitiesDeps {
   scanBarcodeImpl?: () => Promise<string[]>;
   pickQrImpl?: () => Promise<string[]>;
   saveArtifactImpl?: SaveArtifactFn;
+  // 下载进度实时上报：downloading 分块 -> saving 写盘 -> done/error 终态。
+  onDownloadProgress?: (event: ArtifactDownloadProgressEvent) => void;
+  // DOWNLOAD 模式目录选择器与应用下载目录 URI 持久存储的注入点（缺省走系统 picker + 模块缓存）。
+  documentPicker?: DocumentSavePickerLike;
+  downloadDirStore?: DownloadDirStoreLike;
+  artifactFileOps?: ArtifactFileOpsLike;
 }
 
 export interface NativeCapabilitiesBridge {
@@ -554,7 +621,7 @@ const ARTIFACT_MIME_BY_EXT: Record<string, string> = {
 };
 const ARTIFACT_MAX_PREVIEW_BYTES = 20 * 1024 * 1024;
 const ARTIFACT_MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024;
-const ARTIFACT_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+const ARTIFACT_DOWNLOAD_CHUNK_BYTES = 1024 * 1024;
 
 function readResponseHeader(res: HarmonyHttpResponse, name: string): string {
   let found = '';
@@ -777,33 +844,169 @@ export function encodeHarmonyBase64(bytes: Uint8Array): string {
   return out;
 }
 
-async function defaultSaveArtifact(fileName: string, bytes: Uint8Array): Promise<ArtifactSaveResult> {
-  try {
-    const docPicker = new picker.DocumentViewPicker();
-    const saveOpts = new picker.DocumentSaveOptions();
-    saveOpts.newFileNames = [fileName];
-    const uris = await docPicker.save(saveOpts);
-    const uri = String(uris?.[0] ?? '').trim();
-    if (!uri) {
-      const cancelledRes: ArtifactSaveResult = { saved: false, cancelled: true, fileName: fileName };
-      return cancelledRes;
+// 应用下载目录经 HarmonyOS NEXT API 12+ 的 DOWNLOAD 模式拉取：DocumentSaveOptions.pickerMode =
+// picker.DocumentSaveMode.DOWNLOAD 直接命中应用专属下载目录，不再弹文件夹选择器；目录 URI 持久化复用。
+const ARTIFACT_DOWNLOAD_DIR_PROBE_FILE = 'nomoto-artifact-download-dir.probe';
+// 测试/旧系统桩环境下 picker.DocumentSaveMode 不可用时的兜底模式值。
+const ARTIFACT_PICKER_MODE_DOWNLOAD_FALLBACK = 2;
+let cachedArtifactDownloadDirUri = '';
+const EMPTY_ARTIFACT_SAVE_RUNTIME: ArtifactSaveRuntimeLike = {};
+
+function artifactDownloadPickerMode(): number {
+  const modeTable = picker.DocumentSaveMode;
+  if (modeTable && typeof modeTable.DOWNLOAD === 'number') {
+    return modeTable.DOWNLOAD;
+  }
+  return ARTIFACT_PICKER_MODE_DOWNLOAD_FALLBACK;
+}
+
+export function joinArtifactFileUri(dirUri: string, fileName: string): string {
+  const base = String(dirUri ?? '').endsWith('/') ? String(dirUri ?? '') : `${String(dirUri ?? '')}/`;
+  return `${base}${fileName}`;
+}
+
+// 同名自动编号防覆盖：foo.html -> foo (1).html -> foo (2).html；无扩展名 -> foo (1)。
+export function resolveUniqueFileName(fileName: string, exists: ArtifactNameExistsFn): string {
+  const raw = String(fileName ?? '').trim() || 'download';
+  if (!exists(raw)) return raw;
+  const dot = raw.lastIndexOf('.');
+  const hasExt = dot > 0;
+  const base = hasExt ? raw.slice(0, dot) : raw;
+  const ext = hasExt ? raw.slice(dot) : '';
+  for (let n = 1; n <= 999; n += 1) {
+    const candidate = `${base} (${n})${ext}`;
+    if (!exists(candidate)) return candidate;
+  }
+  return `${base} (${Date.now()})${ext}`;
+}
+
+const defaultArtifactFileOps: ArtifactFileOpsLike = {
+  exists: (dirUri: string, fileName: string): boolean => {
+    try {
+      return fileIo.accessSync(joinArtifactFileUri(dirUri, fileName));
+    } catch {
+      return false;
     }
-    const file = fileIo.openSync(uri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+  },
+  write: (dirUri: string, fileName: string, bytes: Uint8Array): void => {
+    const target = joinArtifactFileUri(dirUri, fileName);
+    const file = fileIo.openSync(target, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
     try {
       fileIo.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
     } finally {
       fileIo.closeSync(file);
     }
-    const okRes: ArtifactSaveResult = { saved: true, fileName: fileName };
-    return okRes;
-  } catch (err) {
-    const code = Number((err as BusinessError)?.code ?? 0);
-    if (code === 13900042 || code === 201) {
-      const cancelledRes: ArtifactSaveResult = { saved: false, cancelled: true, fileName: fileName };
-      return cancelledRes;
-    }
-    throw new Error('SAVE_ARTIFACT_FAILED');
+  },
+};
+
+// 把字节写进指定下载目录：先做同名自动编号，再落盘；返回 savedPath（目录 URI + 文件名）。
+export async function saveBytesToDownloadDir(
+  fileName: string,
+  bytes: Uint8Array,
+  dirUri: string,
+  runtime: ArtifactSaveRuntimeLike,
+): Promise<ArtifactSaveResult> {
+  const fileOps = runtime.fileOps ?? defaultArtifactFileOps;
+  const uniqueName = resolveUniqueFileName(fileName, (name: string): boolean => fileOps.exists(dirUri, name));
+  fileOps.write(dirUri, uniqueName, bytes);
+  const okRes: ArtifactSaveResult = { saved: true, fileName: uniqueName, uri: joinArtifactFileUri(dirUri, uniqueName) };
+  return okRes;
+}
+
+async function requestArtifactDownloadDirUri(runtime: ArtifactSaveRuntimeLike): Promise<string> {
+  let firstUri = '';
+  if (runtime.documentPicker) {
+    const probeOptions: DocumentSavePickerOptionsLike = {
+      newFileNames: [ARTIFACT_DOWNLOAD_DIR_PROBE_FILE],
+      pickerMode: artifactDownloadPickerMode(),
+    };
+    const injectedUris = await runtime.documentPicker.save(probeOptions);
+    firstUri = String(injectedUris?.[0] ?? '').trim();
+  } else {
+    // 真机路径：HarmonyOS NEXT API 12+ DOWNLOAD 模式直接命中应用下载目录，不弹文件夹选择器。
+    const docPicker = new picker.DocumentViewPicker();
+    const saveOpts = new picker.DocumentSaveOptions();
+    saveOpts.newFileNames = [ARTIFACT_DOWNLOAD_DIR_PROBE_FILE];
+    saveOpts.pickerMode = artifactDownloadPickerMode();
+    const uris = await docPicker.save(saveOpts);
+    firstUri = String(uris?.[0] ?? '').trim();
   }
+  if (!firstUri) {
+    throw new Error('SAVE_ARTIFACT_DIR_UNAVAILABLE');
+  }
+  return firstUri.endsWith('/') ? firstUri : `${firstUri}/`;
+}
+
+async function readCachedArtifactDownloadDir(runtime: ArtifactSaveRuntimeLike): Promise<string> {
+  if (runtime.downloadDirStore) {
+    const stored = String(await runtime.downloadDirStore.read() ?? '').trim();
+    if (stored) return stored;
+  }
+  return cachedArtifactDownloadDirUri;
+}
+
+// 生成默认产物保存器：DOWNLOAD 模式目录优先复用（options > 注入存储 > 模块缓存），
+// 目录失效（写盘抛错）时丢弃缓存重新拉取一次；权限取消/目录不可得返回 cancelled。
+export function createArtifactSaveFn(runtime: ArtifactSaveRuntimeLike): SaveArtifactFn {
+  const saver: SaveArtifactFn = async (fileName: string, bytes: Uint8Array, options?: SaveArtifactOptions): Promise<ArtifactSaveResult> => {
+    try {
+      let dirUri = String(options?.downloadDirUri ?? '').trim();
+      if (!dirUri) {
+        dirUri = await readCachedArtifactDownloadDir(runtime);
+      }
+      if (dirUri) {
+        let writeFailed = false;
+        try {
+          const directRes = await saveBytesToDownloadDir(fileName, bytes, dirUri, runtime);
+          return directRes;
+        } catch {
+          writeFailed = true;
+        }
+        if (writeFailed && dirUri === cachedArtifactDownloadDirUri) {
+          cachedArtifactDownloadDirUri = '';
+        }
+      }
+      const freshDir = await requestArtifactDownloadDirUri(runtime);
+      cachedArtifactDownloadDirUri = freshDir;
+      if (runtime.downloadDirStore) {
+        await runtime.downloadDirStore.write(freshDir);
+      }
+      const savedRes = await saveBytesToDownloadDir(fileName, bytes, freshDir, runtime);
+      return savedRes;
+    } catch (err) {
+      const code = Number((err as BusinessError)?.code ?? 0);
+      if (code === 13900042 || code === 201) {
+        const cancelledRes: ArtifactSaveResult = { saved: false, cancelled: true, fileName: fileName, error: 'SAVE_ARTIFACT_CANCELLED' };
+        return cancelledRes;
+      }
+      const message = String((err as Error)?.message ?? '');
+      if (message === 'SAVE_ARTIFACT_DIR_UNAVAILABLE') {
+        const cancelledRes: ArtifactSaveResult = { saved: false, cancelled: true, fileName: fileName, error: 'SAVE_ARTIFACT_CANCELLED' };
+        return cancelledRes;
+      }
+      const failedRes: ArtifactSaveResult = { saved: false, fileName: fileName, error: 'SAVE_ARTIFACT_FAILED' };
+      return failedRes;
+    }
+  };
+  return saver;
+}
+
+export async function defaultSaveArtifact(
+  fileName: string,
+  bytes: Uint8Array,
+  options?: SaveArtifactOptions,
+): Promise<ArtifactSaveResult> {
+  return createArtifactSaveFn(EMPTY_ARTIFACT_SAVE_RUNTIME)(fileName, bytes, options);
+}
+
+// 稳定下载标识：同一控制台 + 会话 + 产物路径多次下载得到同一 downloadId，供壳层进度通道对账。
+export function buildArtifactDownloadId(consoleId: string, sessionId: string, relPath: string): string {
+  const text = `${String(consoleId ?? '')}|${String(sessionId ?? '')}|${String(relPath ?? '')}`;
+  let hash = 5381;
+  for (let i = 0; i < text.length; i += 1) {
+    hash = (((hash << 5) + hash) ^ text.charCodeAt(i)) >>> 0;
+  }
+  return `dl-${hash.toString(16)}`;
 }
 
 function assetAliasForConsole(consoleId: string): Uint8Array {
@@ -1008,6 +1211,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
   const KEY_LOCK_ENABLED = 'startupLockEnabled';
   const KEY_PROMPTED_VERSION = 'startupLockPromptedVersion';
   const KEY_FONT_SCALE = 'fontScale';
+  const KEY_DOWNLOAD_DIR_URI = 'artifactDownloadDirUri';
   const SUPPORTED_FONT_SCALES: number[] = [0.95, 1, 1.15, 1.25, 1.35];
   let unlocked = false;
   let startupLockEnabled = false;
@@ -1707,6 +1911,52 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     const basePath = `/api/mobile/sessions/${encodeURIComponent(clean.sessionId)}`;
     const queryPath = encodeURIComponent(clean.path);
     try {
+      const isHtmlPath = /\.html?$/i.test(clean.path);
+      if (isHtmlPath) {
+        // HTML 走 20MB 独立预览通道：POST preview-ticket 签发票据（服务端强制 20MB 上限，超限 413），
+        // 再用票据 GET /mobile/preview 兑换 HTML；严格校验状态与 content-type，绝不把错误 JSON 当 HTML 返回。
+        const ticketHeaders: Record<string, string> = { 'content-type': 'application/json' };
+        const ticketBody = JSON.stringify({ path: clean.path });
+        const ticketInit: HarmonyFetchInit = { method: 'POST', headers: ticketHeaders, body: ticketBody };
+        const ticketRes = await deps.tunnelClient.fetchForConsole(cleanId, `${basePath}/preview-ticket?path=${queryPath}`, ticketInit);
+        if (ticketRes.status === 413) {
+          const tooLargeTicket: ArtifactPreviewResult = { ok: false, error: '文件超过 20MB，请下载后查看' };
+          return tooLargeTicket;
+        }
+        if (!ticketRes.ok) {
+          const failTicket: ArtifactPreviewResult = { ok: false, error: `读取预览失败（${ticketRes.status}）` };
+          return failTicket;
+        }
+        const ticketParsed = JSON.parse(await ticketRes.text()) as Record<string, string>;
+        const ticket = String(ticketParsed?.ticket ?? '').trim();
+        if (!ticket) {
+          const noTicket: ArtifactPreviewResult = { ok: false, error: '缺少预览凭证' };
+          return noTicket;
+        }
+        const htmlRes = await deps.tunnelClient.fetchForConsole(cleanId, `/mobile/preview?ticket=${encodeURIComponent(ticket)}`);
+        if (!htmlRes.ok) {
+          const failHtml: ArtifactPreviewResult = { ok: false, error: `读取预览失败（${htmlRes.status}）` };
+          return failHtml;
+        }
+        const contentType = readResponseHeader(htmlRes, 'content-type').toLowerCase();
+        if (contentType && !contentType.startsWith('text/html')) {
+          const wrongType: ArtifactPreviewResult = { ok: false, error: '控制台未返回 HTML 预览内容，请下载后查看' };
+          return wrongType;
+        }
+        const htmlContent = await htmlRes.text();
+        if (encodeHarmonyUtf8(htmlContent).length > ARTIFACT_MAX_PREVIEW_BYTES) {
+          const tooLargeBody: ArtifactPreviewResult = { ok: false, error: '文件超过 20MB，请下载后查看' };
+          return tooLargeBody;
+        }
+        const htmlOut: ArtifactPreviewResult = {
+          ok: true,
+          kind: 'html',
+          mimeType: 'text/html',
+          content: htmlContent,
+          name: clean.path.split('/').pop() ?? '',
+        };
+        return htmlOut;
+      }
       if (!mime) {
         const textRes = await deps.tunnelClient.fetchForConsole(cleanId, `${basePath}/file?path=${queryPath}`);
         if (!textRes.ok) {
@@ -1714,11 +1964,10 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
           return failText;
         }
         const parsed = JSON.parse(await textRes.text()) as Record<string, string>;
-        const isHtml = /\.html?$/i.test(clean.path);
         const textOut: ArtifactPreviewResult = {
           ok: true,
-          kind: isHtml ? 'html' : 'text',
-          mimeType: isHtml ? 'text/html' : 'text/plain',
+          kind: 'text',
+          mimeType: 'text/plain',
           content: String(parsed?.content ?? ''),
           name: String(parsed?.name ?? clean.path.split('/').pop() ?? ''),
         };
@@ -1790,6 +2039,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
   const fetchArtifactBytesForConsole = async (
     cleanId: string,
     clean: ValidatedArtifactInput,
+    onProgress?: ArtifactFetchProgressFn,
   ): Promise<ArtifactBytesFetchOutcome> => {
     if (!deps?.tunnelClient) {
       const noClient: ArtifactBytesFetchOutcome = { ok: false, error: '控制台未连接' };
@@ -1797,7 +2047,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     }
     const downloadPath = `/api/mobile/sessions/${encodeURIComponent(clean.sessionId)}/download?path=${encodeURIComponent(clean.path)}`;
     // 大文件整包一次取回会撞上中转的单次响应上限/超时（128MB APK 报 502），
-    // 所以按 Range 分块取；对端不支持 Range 时第一块返回 200，等同整包下载。
+    // 所以按 1MB Range 分块取，每块完成实时上报进度；对端不支持 Range 时第一块返回 200，等同整包下载。
     const firstHeaders: Record<string, string> = { 'range': `bytes=0-${ARTIFACT_DOWNLOAD_CHUNK_BYTES - 1}` };
     const firstInit: HarmonyFetchInit = { headers: firstHeaders };
     const res = await deps.tunnelClient.fetchForConsole(cleanId, downloadPath, firstInit);
@@ -1819,6 +2069,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       const whole = new Uint8Array(total);
       whole.set(bytes, 0);
       let filled = bytes.byteLength;
+      if (onProgress) onProgress(filled, total);
       while (filled < total) {
         const last = Math.min(filled + ARTIFACT_DOWNLOAD_CHUNK_BYTES, total) - 1;
         const chunkHeaders: Record<string, string> = { 'range': `bytes=${filled}-${last}` };
@@ -1835,6 +2086,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
         }
         whole.set(chunk, filled);
         filled += chunk.byteLength;
+        if (onProgress) onProgress(filled, total);
       }
       bytes = whole;
     }
@@ -1842,7 +2094,9 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       const tooLarge: ArtifactBytesFetchOutcome = { ok: false, error: '文件超过 300MB 上限' };
       return tooLarge;
     }
-    const okBytes: ArtifactBytesFetchOutcome = { ok: true, bytes: bytes };
+    // 200 全量或对端不带 Content-Length/Range 时优雅兼容：整包到手即视为 100%（206 分块路径已逐块上报，不重复）。
+    if (res.status !== 206 && onProgress) onProgress(bytes.byteLength, bytes.byteLength);
+    const okBytes: ArtifactBytesFetchOutcome = { ok: true, bytes: bytes, totalBytes: bytes.byteLength };
     return okBytes;
   };
 
@@ -1854,28 +2108,113 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     assertTrustedMainFrame(frame);
     const clean = validateArtifactActionInput(input);
     const cleanId = String(consoleId ?? '').trim();
+    const fileName = clean.path.split('/').pop() ?? 'download';
+    const downloadId = buildArtifactDownloadId(cleanId, clean.sessionId, clean.path);
+    const progressHook = deps?.onDownloadProgress;
+    const emitProgress = (
+      phase: ArtifactDownloadPhase,
+      loadedBytes: number,
+      totalBytes: number,
+      savedPath?: string,
+      error?: string,
+    ): void => {
+      if (!progressHook) return;
+      let percent = 0;
+      if (totalBytes > 0) {
+        percent = Math.max(0, Math.min(100, Math.floor((loadedBytes * 100) / totalBytes)));
+      }
+      const event: ArtifactDownloadProgressEvent = {
+        downloadId: downloadId,
+        fileName: fileName,
+        consoleId: cleanId,
+        sessionId: clean.sessionId,
+        path: clean.path,
+        loadedBytes: loadedBytes,
+        totalBytes: totalBytes,
+        percent: percent,
+        phase: phase,
+        savedPath: savedPath,
+        error: error,
+      };
+      progressHook(event);
+    };
     if (!cleanId || !deps?.tunnelClient) {
-      const unavailable: ArtifactDownloadResult = { ok: false, error: '控制台未连接' };
+      emitProgress('error', 0, 0, undefined, '控制台未连接');
+      const unavailable: ArtifactDownloadResult = { ok: false, downloadId: downloadId, fileName: fileName, error: '控制台未连接' };
       return unavailable;
     }
-    const fileName = clean.path.split('/').pop() ?? 'download';
     try {
-      const fetched = await fetchArtifactBytesForConsole(cleanId, clean);
+      const fetched = await fetchArtifactBytesForConsole(cleanId, clean, (loadedBytes: number, totalBytes: number): void => {
+        emitProgress('downloading', loadedBytes, totalBytes);
+      });
       if (!fetched.ok || !fetched.bytes) {
-        const failRes: ArtifactDownloadResult = { ok: false, error: fetched.error ?? '下载失败，请重试' };
+        const message = fetched.error ?? '下载失败，请重试';
+        emitProgress('error', 0, 0, undefined, message);
+        const failRes: ArtifactDownloadResult = { ok: false, downloadId: downloadId, fileName: fileName, error: message };
         return failRes;
       }
-      const saver: SaveArtifactFn = deps.saveArtifactImpl ?? defaultSaveArtifact;
+      const totalBytes = fetched.bytes.byteLength;
+      emitProgress('saving', totalBytes, totalBytes);
+      const prefsDownloadDirStore: DownloadDirStoreLike = {
+        read: async (): Promise<string> => {
+          await startupPrefsReady;
+          try {
+            const val = await prefsStore.get(KEY_DOWNLOAD_DIR_URI, '');
+            return typeof val === 'string' ? val : '';
+          } catch {
+            return '';
+          }
+        },
+        write: async (uri: string): Promise<void> => {
+          await startupPrefsReady;
+          try {
+            await prefsStore.put(KEY_DOWNLOAD_DIR_URI, uri);
+            await prefsStore.flush();
+          } catch { /* 持久化失败不阻断本次保存 */ }
+        },
+      };
+      const saveRuntime: ArtifactSaveRuntimeLike = {
+        documentPicker: deps.documentPicker,
+        downloadDirStore: deps.downloadDirStore ?? prefsDownloadDirStore,
+        fileOps: deps.artifactFileOps,
+      };
+      const saver: SaveArtifactFn = deps.saveArtifactImpl ?? createArtifactSaveFn(saveRuntime);
       const saved = await saver(fileName, fetched.bytes);
+      if (saved.cancelled) {
+        const message = saved.error ?? 'SAVE_ARTIFACT_CANCELLED';
+        emitProgress('error', totalBytes, totalBytes, undefined, message);
+        const cancelledRes: ArtifactDownloadResult = {
+          ok: false,
+          saved: false,
+          cancelled: true,
+          downloadId: downloadId,
+          fileName: fileName,
+          bytes: totalBytes,
+          error: message,
+        };
+        return cancelledRes;
+      }
+      if (!saved.saved) {
+        const message = saved.error ?? '保存失败，请重试';
+        emitProgress('error', totalBytes, totalBytes, undefined, message);
+        const failRes: ArtifactDownloadResult = { ok: false, downloadId: downloadId, fileName: fileName, bytes: totalBytes, error: message };
+        return failRes;
+      }
+      const savedPath = String(saved.uri ?? '').trim() || String(saved.fileName ?? fileName);
+      emitProgress('done', totalBytes, totalBytes, savedPath);
       const out: ArtifactDownloadResult = {
         ok: true,
-        saved: saved.saved,
-        cancelled: Boolean(saved.cancelled),
+        saved: true,
+        downloadId: downloadId,
         fileName: saved.fileName ?? fileName,
+        savedPath: savedPath,
+        bytes: totalBytes,
       };
       return out;
     } catch (err) {
-      const failed: ArtifactDownloadResult = { ok: false, error: String((err as Error)?.message ?? '下载失败，请重试') };
+      const message = String((err as Error)?.message ?? '下载失败，请重试');
+      emitProgress('error', 0, 0, undefined, message);
+      const failed: ArtifactDownloadResult = { ok: false, downloadId: downloadId, fileName: fileName, error: message };
       return failed;
     }
   };

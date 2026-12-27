@@ -1752,3 +1752,142 @@ test('同中转双控制台：相同中转地址按 peer 隔离存储分区与�
   assert.equal(runtime.getNativeBridge().getCachedDeviceToken('peer_beta02'), 'tok-hm-beta');
   assert.ok(runtime.getTabPool().getTabState('peer_beta02'), '同中转主机乙标签不得受主机甲撤销影响');
 });
+
+test('EntryAbility + Index.ets：下载进度实时上推壳层、不抢占全屏，支持分享与清理，且设计基线 harmony-download-progress 校验通过', async () => {
+  const abilityMod = await importArkTsModule('harmony/entry/src/main/ets/EntryAbility.ets');
+  const { buildIndexPageArkTs } = await import('../scripts/build-harmony.mjs');
+
+  for (const method of ['downloadArtifact', 'shareArtifact', 'getLatestDownloadProgress', 'clearDownloadProgress']) {
+    assert.ok(abilityMod.SHELL_PROXY_METHODS.includes(method), `SHELL_PROXY_METHODS 缺少 ${method}`);
+  }
+
+  const indexSrc = buildIndexPageArkTs();
+  assert.match(indexSrc, /downloadProgress:\s*ArtifactDownloadProgressEvent \| null = null/);
+  assert.match(indexSrc, /ProgressType\.Linear/, 'Index.ets 必须渲染非阻塞线性下载进度条');
+  assert.match(indexSrc, /onLoadIntercept[\s\S]{0,1000}downloadArtifact\(tab\.consoleId/);
+  assert.match(indexSrc, /onDownloadStart[\s\S]{0,1000}downloadArtifact\(tab\.consoleId/);
+
+  const scripts = [];
+  const fakeWebviewApi = {
+    customizeSchemes: () => {},
+    createWebController: () => ({
+      registerJavaScriptProxy() {},
+      setWebSchemeHandler() {},
+      runJavaScript(code) { scripts.push(String(code)); return Promise.resolve(''); },
+    }),
+    createSchemeHandler: () => ({ onRequestStart() {} }),
+    createSchemeResponse: () => ({ setStatus() {}, setStatusText() {}, setMimeType() {}, setEncoding() {}, setHeaderByName() {} }),
+  };
+
+  const progressEvents = [];
+  const dirStoreMap = new Map();
+  const writtenFiles = new Map();
+  const backingAssets = new Map();
+  const mockAssetApi = {
+    Tag: { SECRET: 1, ALIAS: 2, ACCESSIBILITY: 3, CONFLICT_RESOLUTION: 4, RETURN_TYPE: 5 },
+    Accessibility: { DEVICE_FIRST_UNLOCKED: 1 },
+    ConflictResolution: { OVERWRITE: 1 },
+    ReturnType: { ALL: 0 },
+    async add(attr) { backingAssets.set(Buffer.from(attr.get(2)).toString('utf8'), Uint8Array.from(attr.get(1))); },
+    async query(attr) {
+      const hit = backingAssets.get(Buffer.from(attr.get(2)).toString('utf8'));
+      if (!hit) return [];
+      const row = new Map();
+      row.set(1, hit);
+      return [row];
+    },
+    async remove(attr) { backingAssets.delete(Buffer.from(attr.get(2)).toString('utf8')); },
+  };
+  let pickerCalls = 0;
+  const payload = new Uint8Array(1024 * 1024 + 512 * 1024);
+  payload.fill(65);
+  const runtime = abilityMod.createHarmonyStageRuntime({
+    webviewApi: fakeWebviewApi,
+    assetApi: mockAssetApi,
+    preferencesApi: {
+      open: async () => ({
+        get: async (k, d) => (dirStoreMap.has(k) ? dirStoreMap.get(k) : d),
+        put: async (k, v) => { dirStoreMap.set(k, v); },
+        flush: async () => {},
+      }),
+    },
+    documentPicker: {
+      save: async (opts) => {
+        pickerCalls += 1;
+        assert.ok(opts.pickerMode === 1 || opts.pickerMode === 2, '必须使用 DocumentSaveMode.DOWNLOAD 免选目录直存');
+        return ['file://docs/storage/Users/currentUser/Download/cool.autoloop.console.hm'];
+      },
+    },
+    artifactFileOps: {
+      exists: (dir, name) => writtenFiles.has(`${dir}${name}`),
+      write: (dir, name, bytes) => { writtenFiles.set(`${dir}${name}`, bytes.byteLength); },
+    },
+    onDownloadProgress: (ev) => { progressEvents.push(ev); },
+    fetchImpl: async (url, init) => {
+      const range = String(init?.headers?.Range || init?.headers?.range || '');
+      const m = /^bytes=(\d+)-(\d+)$/.exec(range);
+      if (m) {
+        const start = Number(m[1]);
+        const end = Math.min(payload.byteLength - 1, Number(m[2]));
+        return new Response(payload.slice(start, end + 1), {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/${payload.byteLength}` },
+        });
+      }
+      return new Response(payload, { status: 200 });
+    },
+  });
+  await runtime.getNativeBridge().ready;
+  runtime.getTunnelClient().registerPeer({
+    consoleId: 'peer_dl',
+    peerId: 'dl',
+    origin: 'https://console.example',
+    deviceToken: 'tok-dl',
+  });
+  runtime.getTabPool().openOrActivateTab({ consoleId: 'peer_dl', title: '测试机', origin: 'https://console.example' });
+
+  // 第一次下载：DOWNLOAD 模式拉取目录并持久化到 preferences，连续上报 downloading -> saving -> done
+  const res1 = await runtime.getShellBridge().downloadArtifact('peer_dl', { sessionId: 's1', path: 'docs/demo.html' });
+  assert.equal(res1.ok, true, `res1=${JSON.stringify(res1)} progress=${JSON.stringify(progressEvents)}`);
+  assert.equal(res1.fileName, 'demo.html');
+  assert.equal(pickerCalls, 1);
+  assert.equal(runtime.getShellBarHeightVp(), 0, '下载进度展示不得把顶层壳强行撑满 100% 阻塞控制台');
+  assert.deepEqual(progressEvents.map((e) => e.phase), ['downloading', 'downloading', 'saving', 'done']);
+  assert.equal(runtime.getLatestDownloadProgress()?.phase, 'done');
+  assert.equal(runtime.getShellBridge().getShellState().downloadProgress?.phase, 'done');
+  assert.ok(scripts.some((s) => s.includes('nomoto:download-progress')), '进度事件必须推送到壳页');
+
+  // 第二次下载同名文件：复用已持久化下载目录 URI（不再调 picker）并自动编号 demo (1).html
+  const res2 = await runtime.getShellBridge().downloadArtifact('peer_dl', { sessionId: 's1', path: 'docs/demo.html' });
+  assert.equal(res2.ok, true);
+  assert.equal(res2.fileName, 'demo (1).html');
+  assert.equal(pickerCalls, 1, '持久化下载目录 URI 复用后不应重复拉起 DocumentViewPicker');
+
+  runtime.getShellBridge().clearDownloadProgress();
+  assert.equal(runtime.getLatestDownloadProgress(), null);
+
+  // 设计基线 harmony-download-progress 主备 verifier 校验通过
+  const baseline = loadDesignBaseline({
+    projectRoot: repoRoot,
+    manifestPath: 'docs/design/2026-12-27-model-tier-strategy/design-manifest.json',
+    approvalPath: 'docs/design/2026-12-27-model-tier-strategy/design-approval.json',
+  });
+  const verifier = await import('../docs/design/2026-12-27-model-tier-strategy/verifier.mjs');
+  const fallback = await import('../docs/design/2026-12-27-model-tier-strategy/fallback.mjs');
+  const evidenceRoot = makeWorkspaceTempDir('harmony-download-progress-ev-');
+  const contract = { surfaceIds: ['harmony-download-progress'] };
+  const approvedSamples = [{
+    surfaceId: 'harmony-download-progress',
+    path: path.join(repoRoot, 'docs/2026-12-27-model-tier-design/harmony-preview-dl-after.jpg'),
+  }];
+  try {
+    for (const [name, mod] of [['primary', verifier], ['fallback', fallback]]) {
+      const evidenceDir = path.join(evidenceRoot, name);
+      const evidence = await mod.verify({ worktree: repoRoot, evidenceDir, designBaseline: baseline, contract, approvedSamples });
+      assert.equal(evidence.ok, true, `${name}: ${JSON.stringify(evidence.checks)}`);
+      validateDesignEvidence({ evidence, designBaseline: baseline, contract, nodeId: 'harmony-download-progress', evidenceDir });
+    }
+  } finally {
+    cleanupWorkspaceTempDir(evidenceRoot);
+  }
+});

@@ -56,15 +56,21 @@ test('壳控制器：downloadArtifact 与 readArtifactPreview 透传到原生桥
 });
 
 
-test('原生桥 readArtifactPreview：HTML 产物经 /file 读取并标记为 kind=html，供壳层 srcdoc 渲染', async () => {
+test('原生桥 readArtifactPreview：HTML 产物走 20MB 预览通道（preview-ticket 签发票据 + /mobile/preview 兑换），标记 kind=html', async () => {
   const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
   const html = '<!doctype html><html><body><h1>设计稿</h1></body></html>';
+  const calls = [];
   const bridge = nativeMod.createNativeCapabilitiesBridge({
     tunnelClient: {
-      fetchForConsole: async (consoleId, target) => {
+      fetchForConsole: async (consoleId, target, init) => {
         assert.equal(consoleId, 'peer_a');
-        assert.equal(target, '/api/mobile/sessions/s1/file?path=docs%2Freport.html');
-        return new Response(JSON.stringify({ name: 'report.html', content: html }), { status: 200 });
+        calls.push([target, init?.method ?? 'GET']);
+        if (target.startsWith('/api/mobile/sessions/s1/preview-ticket')) {
+          assert.equal(init?.method, 'POST', 'preview-ticket 必须走 POST 签发');
+          return new Response(JSON.stringify({ ticket: 'tk-1', url: '/mobile/preview?ticket=tk-1' }), { status: 200 });
+        }
+        assert.equal(target, '/mobile/preview?ticket=tk-1');
+        return new Response(html, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
       },
     },
   });
@@ -73,6 +79,46 @@ test('原生桥 readArtifactPreview：HTML 产物经 /file 读取并标记为 ki
   assert.equal(res.kind, 'html');
   assert.equal(res.mimeType, 'text/html');
   assert.equal(res.content, html);
+  assert.deepEqual(calls, [
+    ['/api/mobile/sessions/s1/preview-ticket?path=docs%2Freport.html', 'POST'],
+    ['/mobile/preview?ticket=tk-1', 'GET'],
+  ]);
+});
+
+test('原生桥 HTML 预览通道：413 超 20MB、非 text/html 响应、缺票据都拒绝渲染而不是把错误 JSON 当 HTML', async () => {
+  const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  const frame = { isMainFrame: true, origin: 'nomoto://console' };
+  const overCap = nativeMod.createNativeCapabilitiesBridge({
+    tunnelClient: {
+      fetchForConsole: async () => new Response(JSON.stringify({ error: '该 HTML 文件超过 20MB 在线预览上限', overCap: true }), { status: 413 }),
+    },
+  });
+  const res413 = await overCap.readArtifactPreview(frame, 'peer_a', { sessionId: 's1', path: 'big.html' });
+  assert.equal(res413.ok, false);
+  assert.match(res413.error, /20MB/);
+
+  const wrongType = nativeMod.createNativeCapabilitiesBridge({
+    tunnelClient: {
+      fetchForConsole: async (_consoleId, target) => {
+        if (target.startsWith('/api/mobile/sessions/s1/preview-ticket')) {
+          return new Response(JSON.stringify({ ticket: 'tk-2' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: 'boom' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+    },
+  });
+  const resJson = await wrongType.readArtifactPreview(frame, 'peer_a', { sessionId: 's1', path: 'page.htm' });
+  assert.equal(resJson.ok, false);
+  assert.match(resJson.error, /未返回 HTML/);
+
+  const noTicket = nativeMod.createNativeCapabilitiesBridge({
+    tunnelClient: {
+      fetchForConsole: async () => new Response(JSON.stringify({}), { status: 200 }),
+    },
+  });
+  const resNoTicket = await noTicket.readArtifactPreview(frame, 'peer_a', { sessionId: 's1', path: 'page.html' });
+  assert.equal(resNoTicket.ok, false);
+  assert.match(resNoTicket.error, /预览凭证/);
 });
 
 test('壳页面 HTML 产物预览：经原生桥按 consoleId 拉取 HTML 并用 sandbox srcdoc 渲染，不依赖 nomoto:// scheme handler', async () => {
@@ -218,14 +264,191 @@ test('DOM 固化：鸿蒙壳控制台下拉只在选项变化时重建，编辑�
   assert.match(src, /listEl\.scrollTop\s*=\s*prevScrollTop/, '下载列表重绘后应恢复滚动位置');
 });
 
-test('大文件下载（#1275）：按 Range 分块取回，避免整包单次响应撞上中转上限', () => {
+test('大文件下载（#1275）：按 1MB Range 分块取回并逐块上报进度，避免整包单次响应撞上中转上限', () => {
   const src = readRepoText('harmony/entry/src/main/ets/NativeCapabilities.ets');
-  assert.match(src, /ARTIFACT_DOWNLOAD_CHUNK_BYTES\s*=\s*8 \* 1024 \* 1024/);
+  assert.match(src, /ARTIFACT_DOWNLOAD_CHUNK_BYTES\s*=\s*1024 \* 1024/);
   assert.match(src, /'range':\s*`bytes=0-\$\{ARTIFACT_DOWNLOAD_CHUNK_BYTES - 1\}`/, '首块带 Range');
   assert.match(src, /res\.status === 206/, '对端支持 Range 时走分块');
   assert.match(src, /parseContentRangeTotal\(readResponseHeader\(res, 'content-range'\)\)/, '从 content-range 读总大小');
   assert.match(src, /total > ARTIFACT_MAX_DOWNLOAD_BYTES/, '分配整块内存前先校验 300MB 上限');
   assert.match(src, /part\.status !== 206/, '后续块必须是 206，否则报错而非拼出残缺文件');
+  assert.match(src, /onProgress\(filled, total\)/, '每块完成实时上报进度');
+});
+
+test('resolveUniqueFileName：下载目录内同名产物自动编号防覆盖（foo.html -> foo (1).html），无扩展名同样编号', async () => {
+  const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  const takenHtml = new Set(['foo.html', 'foo (1).html']);
+  assert.equal(nativeMod.resolveUniqueFileName('foo.html', (name) => takenHtml.has(name)), 'foo (2).html');
+  const takenPlain = new Set(['notes']);
+  assert.equal(nativeMod.resolveUniqueFileName('notes', (name) => takenPlain.has(name)), 'notes (1)');
+  assert.equal(nativeMod.resolveUniqueFileName('fresh.md', () => false), 'fresh.md');
+  assert.equal(nativeMod.resolveUniqueFileName('', () => false), 'download');
+});
+
+test('createArtifactSaveFn：DOWNLOAD 模式拉取应用下载目录、URI 持久复用、目录失效重拉、权限取消返回 cancelled', async () => {
+  const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  const pickerCalls = [];
+  const dirStore = {
+    value: '',
+    read: async () => dirStore.value,
+    write: async (uri) => { dirStore.value = uri; },
+  };
+  const files = new Map();
+  const runtime = {
+    documentPicker: {
+      save: async (opts) => { pickerCalls.push(opts); return ['file://docs/storage/Download']; },
+    },
+    downloadDirStore: dirStore,
+    fileOps: {
+      exists: (dirUri, name) => files.has(`${dirUri}/${name}`),
+      write: (dirUri, name, bytes) => { files.set(`${dirUri}/${name}`, bytes.length); },
+    },
+  };
+  const saver = nativeMod.createArtifactSaveFn(runtime);
+  const first = await saver('report.html', new Uint8Array([1, 2, 3]), undefined);
+  assert.equal(first.saved, true);
+  assert.equal(pickerCalls.length, 1);
+  assert.equal(pickerCalls[0].newFileNames[0], 'nomoto-artifact-download-dir.probe', '目录获取用固定探针文件名，不弹文件夹选择器');
+  assert.equal(typeof pickerCalls[0].pickerMode, 'number', '必须携带 DOWNLOAD 模式 pickerMode');
+  assert.equal(dirStore.value, 'file://docs/storage/Download/', '目录 URI 持久化写回存储');
+
+  // 第二次保存复用已持久化目录（不再调 picker），同名文件自动编号
+  files.set('file://docs/storage/Download/report.html', 9);
+  const second = await saver('report.html', new Uint8Array([4]), undefined);
+  assert.equal(pickerCalls.length, 1, 'URI 复用期间不得重新拉取目录');
+  assert.equal(second.fileName, 'report (1).html');
+  assert.equal(second.uri, 'file://docs/storage/Download/report (1).html');
+
+  // options.downloadDirUri 优先于存储与缓存
+  const third = await saver('a.txt', new Uint8Array([5]), { downloadDirUri: 'file://docs/storage/Other' });
+  assert.equal(third.saved, true);
+  assert.equal(pickerCalls.length, 1);
+
+  // 目录失效（写盘抛错）→ 丢弃旧 URI，重新拉取 DOWNLOAD 模式目录并重试
+  let storeUri = 'file://docs/storage/Stale';
+  let fetchCount = 0;
+  const runtime2 = {
+    documentPicker: {
+      save: async () => { fetchCount += 1; return ['file://docs/storage/Fresh']; },
+    },
+    downloadDirStore: {
+      read: async () => storeUri,
+      write: async (uri) => { storeUri = uri; },
+    },
+    fileOps: {
+      exists: () => false,
+      write: (dirUri) => {
+        if (dirUri.startsWith('file://docs/storage/Stale')) throw new Error('EACCES: stale dir');
+      },
+    },
+  };
+  const res2 = await nativeMod.createArtifactSaveFn(runtime2)('x.bin', new Uint8Array([1]), undefined);
+  assert.equal(res2.saved, true);
+  assert.equal(fetchCount, 1, '目录失效后应重新拉取一次 DOWNLOAD 目录');
+  assert.equal(storeUri, 'file://docs/storage/Fresh/');
+
+  // 权限取消/目录不可得：picker 返回空 → cancelled，不抛死
+  const runtime3 = { documentPicker: { save: async () => [] } };
+  const res3 = await nativeMod.createArtifactSaveFn(runtime3)('y.bin', new Uint8Array([1]), undefined);
+  assert.equal(res3.saved, false);
+  assert.equal(res3.cancelled, true);
+});
+
+test('downloadArtifact 进度通道：1MB Range 分块连续上报 downloading -> saving -> done（带 savedPath/downloadId）', async () => {
+  const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  const frame = { isMainFrame: true, origin: 'nomoto://console' };
+  const CHUNK = 1024 * 1024;
+  const total = CHUNK * 2 + 512 * 1024;
+  const body = new Uint8Array(total);
+  const events = [];
+  let fetchCount = 0;
+  const bridge = nativeMod.createNativeCapabilitiesBridge({
+    tunnelClient: {
+      fetchForConsole: async (_consoleId, target, init) => {
+        assert.ok(target.startsWith('/api/mobile/sessions/s1/download?path='));
+        fetchCount += 1;
+        const range = String(init?.headers?.range ?? '');
+        const m = /^bytes=(\d+)-(\d+)$/.exec(range);
+        const start = m ? Number(m[1]) : 0;
+        const end = m ? Math.min(Number(m[2]), total - 1) : total - 1;
+        return new Response(body.slice(start, end + 1), {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/${total}` },
+        });
+      },
+    },
+    saveArtifactImpl: async (fileName) => ({ saved: true, fileName, uri: `file://docs/storage/Download/${fileName}` }),
+    onDownloadProgress: (event) => { events.push(event); },
+  });
+  const res = await bridge.downloadArtifact(frame, 'peer_a', { sessionId: 's1', path: 'big.bin' });
+  assert.equal(res.ok, true);
+  assert.equal(res.saved, true);
+  assert.equal(res.bytes, total);
+  assert.equal(fetchCount, 3, '2.5MB 应按 1MB 分 3 块');
+  assert.equal(res.downloadId, nativeMod.buildArtifactDownloadId('peer_a', 's1', 'big.bin'));
+  assert.equal(res.downloadId, nativeMod.buildArtifactDownloadId('peer_a', 's1', 'big.bin'), 'downloadId 必须稳定可复现');
+  assert.deepEqual(events.map((e) => e.phase), ['downloading', 'downloading', 'downloading', 'saving', 'done']);
+  assert.deepEqual(events.map((e) => e.loadedBytes), [CHUNK, CHUNK * 2, total, total, total]);
+  assert.ok(events.every((e) => e.totalBytes === total));
+  assert.ok(events.every((e) => e.downloadId === res.downloadId && e.consoleId === 'peer_a' && e.sessionId === 's1' && e.path === 'big.bin'));
+  assert.equal(events[4].percent, 100);
+  assert.equal(events[4].savedPath, res.savedPath);
+  assert.equal(res.savedPath, 'file://docs/storage/Download/big.bin');
+});
+
+test('downloadArtifact 边界：300MB 封顶即停、下载失败与保存取消都走 error 进度事件且不卡死', async () => {
+  const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  const frame = { isMainFrame: true, origin: 'nomoto://console' };
+
+  // 300MB 封顶：首块 content-range 超限时立即报错，不再继续拉块
+  let hugeFetchCount = 0;
+  const hugeEvents = [];
+  const hugeBridge = nativeMod.createNativeCapabilitiesBridge({
+    tunnelClient: {
+      fetchForConsole: async () => {
+        hugeFetchCount += 1;
+        const total = 300 * 1024 * 1024 + 1024;
+        return new Response(new Uint8Array(16), {
+          status: 206,
+          headers: { 'content-range': `bytes 0-15/${total}` },
+        });
+      },
+    },
+    onDownloadProgress: (event) => { hugeEvents.push(event); },
+  });
+  const hugeRes = await hugeBridge.downloadArtifact(frame, 'peer_a', { sessionId: 's1', path: 'huge.bin' });
+  assert.equal(hugeRes.ok, false);
+  assert.match(hugeRes.error, /300MB/);
+  assert.equal(hugeFetchCount, 1, '超限后不得继续分块下载');
+  assert.equal(hugeEvents.at(-1).phase, 'error');
+
+  // 下载失败（404）→ error 事件
+  const failEvents = [];
+  const failBridge = nativeMod.createNativeCapabilitiesBridge({
+    tunnelClient: {
+      fetchForConsole: async () => new Response('not found', { status: 404 }),
+    },
+    onDownloadProgress: (event) => { failEvents.push(event); },
+  });
+  const failRes = await failBridge.downloadArtifact(frame, 'peer_a', { sessionId: 's1', path: 'gone.zip' });
+  assert.equal(failRes.ok, false);
+  assert.equal(failEvents.at(-1).phase, 'error');
+  assert.ok(failEvents.at(-1).error);
+
+  // 保存被取消 → cancelled 结果 + error 进度事件，不卡死
+  const cancelEvents = [];
+  const cancelBridge = nativeMod.createNativeCapabilitiesBridge({
+    tunnelClient: {
+      fetchForConsole: async () => new Response(new Uint8Array([1, 2, 3]), { status: 200 }),
+    },
+    saveArtifactImpl: async () => ({ saved: false, cancelled: true, error: 'SAVE_ARTIFACT_CANCELLED' }),
+    onDownloadProgress: (event) => { cancelEvents.push(event); },
+  });
+  const cancelRes = await cancelBridge.downloadArtifact(frame, 'peer_a', { sessionId: 's1', path: 'keep.zip' });
+  assert.equal(cancelRes.ok, false);
+  assert.equal(cancelRes.cancelled, true);
+  assert.deepEqual(cancelEvents.map((e) => e.phase), ['downloading', 'saving', 'error']);
+  assert.equal(cancelEvents.at(-1).error, 'SAVE_ARTIFACT_CANCELLED');
 });
 
 test('键盘遮挡（#1272）：鸿蒙外屏文本框聚焦时收起 fixed 底部导航', () => {
@@ -234,4 +457,144 @@ test('键盘遮挡（#1272）：鸿蒙外屏文本框聚焦时收起 fixed 底�
   assert.match(topbar, /addEventListener\('focusin'[\s\S]*?setAttribute\('data-keyboard-open', '1'\)/);
   assert.match(topbar, /addEventListener\('focusout'[\s\S]*?removeAttribute\('data-keyboard-open'\)/);
   assert.match(css, /html\[data-shell="harmony"\]\[data-fold-mode="outer"\]\[data-keyboard-open\] \.navigation\{display:none\}/);
+});
+
+test('底部下载进度浮层：原生下载抽屉与事件推送统一渲染百分比/大小/分享/重试/关闭', async () => {
+  const els = new Map();
+  const winListeners = new Map();
+  const makeEl = (id) => {
+    const attrs = new Map();
+    const el = {
+      id,
+      hidden: id === 'download-progress-dock' || id === 'downloads-popup' || id === 'device-prefs-panel' || id === 'artifact-preview-panel',
+      disabled: false,
+      textContent: '',
+      value: '',
+      style: {},
+      dataset: {},
+      children: [],
+      listeners: {},
+      classList: { toggle() {} },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(type, fn) { this.listeners[type] = fn; },
+      replaceChildren(...nodes) { this.children = nodes; },
+      appendChild(node) { this.children.push(node); },
+      append(...nodes) { this.children.push(...nodes); },
+    };
+    return el;
+  };
+  const fakeDoc = {
+    documentElement: { dataset: {} },
+    activeElement: null,
+    getElementById(id) {
+      if (!els.has(id)) els.set(id, makeEl(id));
+      return els.get(id);
+    },
+    createElement(tag) { return makeEl(`el:${tag}:${Math.random()}`); },
+  };
+
+  let downloadCalls = 0;
+  const shareCalls = [];
+  let cleared = 0;
+  let nextDownloadOutcome = { ok: false, cancelled: true, error: 'SAVE_ARTIFACT_CANCELLED' };
+  const fakeWin = {
+    innerWidth: 416,
+    addEventListener(type, fn) { winListeners.set(type, fn); },
+    nomotoHarmonyShell: {
+      getActiveConsoleId: () => 'peer_a',
+      getShellState: () => ({
+        unlocked: true,
+        startupReady: true,
+        startupGuideNeeded: false,
+        activeConsoleId: 'peer_a',
+        tabs: [{ consoleId: 'peer_a', title: '主机 A', offline: false }],
+        downloadProgress: null,
+      }),
+      setShellOverlayExpanded: () => ({ ok: true, shellOverlayExpanded: false }),
+      getNotificationPermission: async () => ({ ok: true, enabled: true }),
+      getLatestDownloadProgress: () => null,
+      clearDownloadProgress: () => { cleared += 1; },
+      downloadArtifact: async (consoleId, input) => {
+        downloadCalls += 1;
+        return nextDownloadOutcome;
+      },
+      shareArtifact: async (consoleId, input) => {
+        shareCalls.push([consoleId, input]);
+        return { ok: true, shared: true, fileName: 'report.html' };
+      },
+    },
+  };
+
+  const prev = { document: globalThis.document, window: globalThis.window };
+  globalThis.document = fakeDoc;
+  globalThis.window = fakeWin;
+  try {
+    const mod = await import(`../harmony/entry/src/main/resources/rawfile/shell.mjs?dl-progress=${Date.now()}-${Math.random()}`);
+    assert.equal(typeof mod.formatDownloadProgressView, 'function');
+    const onProgress = winListeners.get('nomoto:download-progress');
+    assert.equal(typeof onProgress, 'function', '壳页必须订阅 nomoto:download-progress 事件');
+
+    // 1) 下载中进度展示：百分比、已下/总大小与进度条宽度
+    onProgress({
+      detail: {
+        downloadId: 'dl-1',
+        consoleId: 'peer_a',
+        sessionId: 's1',
+        path: 'docs/report.html',
+        fileName: 'report.html',
+        loadedBytes: 1400 * 1024,
+        totalBytes: 2048 * 1024,
+        percent: 68,
+        phase: 'downloading',
+      },
+    });
+    assert.equal(els.get('download-progress-dock').hidden, false);
+    assert.equal(els.get('download-progress-dock').dataset.phase, 'downloading');
+    assert.equal(els.get('download-progress-fill').style.width, '68%');
+    assert.equal(els.get('download-progress-bar').getAttribute('aria-valuenow'), '68');
+    assert.match(els.get('download-progress-meta').textContent, /68%/);
+    assert.equal(els.get('btn-download-progress-share').hidden, true);
+    assert.equal(els.get('btn-download-progress-retry').hidden, true);
+
+    // 2) 取消/失败：明确提示且可点击重试
+    onProgress({
+      detail: {
+        downloadId: 'dl-1',
+        consoleId: 'peer_a',
+        sessionId: 's1',
+        path: 'docs/report.html',
+        fileName: 'report.html',
+        loadedBytes: 1400 * 1024,
+        totalBytes: 2048 * 1024,
+        percent: 68,
+        phase: 'error',
+        error: 'SAVE_ARTIFACT_CANCELLED',
+      },
+    });
+    assert.equal(els.get('download-progress-dock').dataset.phase, 'error');
+    assert.match(els.get('download-progress-title').textContent, /取消/);
+    assert.equal(els.get('btn-download-progress-retry').hidden, false);
+    assert.equal(els.get('btn-download-progress-close').hidden, false);
+
+    // 点击重试后恢复成功态
+    nextDownloadOutcome = { ok: true, saved: true, fileName: 'report.html', savedPath: 'file://docs/Download/report.html', bytes: 2048 * 1024 };
+    await els.get('btn-download-progress-retry').listeners.click();
+    assert.equal(downloadCalls, 1);
+    assert.equal(els.get('download-progress-dock').dataset.phase, 'done');
+    assert.equal(els.get('download-progress-title').textContent, '已保存到下载');
+    assert.equal(els.get('download-progress-fill').style.width, '100%');
+    assert.equal(els.get('btn-download-progress-share').hidden, false);
+
+    // 3) 完成后支持直接分享与关闭
+    await els.get('btn-download-progress-share').listeners.click();
+    assert.deepEqual(shareCalls, [['peer_a', { sessionId: 's1', path: 'docs/report.html' }]]);
+    els.get('btn-download-progress-close').listeners.click();
+    assert.equal(cleared, 1);
+    assert.equal(els.get('download-progress-dock').hidden, true);
+  } finally {
+    globalThis.document = prev.document;
+    globalThis.window = prev.window;
+  }
 });
