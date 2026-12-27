@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isSvgPreviewBlocked, resolveInlineDownload } from '../../src/archive-artifacts.mjs';
+import { buildPreviewErrorHtml } from '../../src/artifacts.mjs';
 
 export const DEVICE_VIEW = 'nomoto://console/';
 const desktopRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -59,8 +60,56 @@ export function desktopDevicePath(method, pathname) {
 }
 
 const csp = "default-src 'self' nomoto://console; connect-src 'self' nomoto://console; img-src 'self' nomoto://console data: blob:; media-src 'self' nomoto://console data: blob:; style-src 'self' nomoto://console 'unsafe-inline'; frame-src 'self' nomoto://console; object-src 'none'; base-uri 'none'; form-action 'none'";
+const PREVIEW_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'";
+const PREVIEW_ERROR_CSP = "sandbox; default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 
 const MAX_JSON_BYTES = 32 * 1024 * 1024;
+
+function wantsHtmlPreviewError(request) {
+  const dest = String(request.headers.get('sec-fetch-dest') || '').toLowerCase();
+  if (dest === 'iframe' || dest === 'document') return true;
+  return String(request.headers.get('accept') || '').toLowerCase().includes('text/html');
+}
+
+function previewFail(request, status, message) {
+  const headOnly = request.method === 'HEAD';
+  if (wantsHtmlPreviewError(request)) {
+    return new Response(headOnly ? null : buildPreviewErrorHtml({ message }), {
+      status,
+      headers: {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': PREVIEW_ERROR_CSP,
+      },
+    });
+  }
+  if (headOnly) {
+    return new Response(null, {
+      status,
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      },
+    });
+  }
+  return Response.json({ error: message }, { status });
+}
+
+async function readPreviewErrorMessage(response, fallback, signal) {
+  const defaultMsg = response.status === 413 ? '该 HTML 文件超过 20MB 在线预览上限，请下载后查看' : fallback;
+  const type = response.headers?.get('content-type') || '';
+  if (!/^application\/json(?:;|$)/i.test(type)) {
+    await response.body?.cancel().catch(() => {});
+    return defaultMsg;
+  }
+  try {
+    const data = await readJsonWithSignal(response, signal);
+    if (typeof data?.error === 'string' && data.error.trim()) return data.error.trim();
+  } catch { /* 回退固定提示 */ }
+  return defaultMsg;
+}
 
 function readWithSignal(promise, signal, onAbort) {
   if (!signal) return promise;
@@ -134,29 +183,46 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
 
     const { pathname, search } = url;
     if (pathname.startsWith('/api/')) {
-      const preview = request.method === 'GET' && /^\/api\/scheduling-sessions\/([\w-]+)\/preview$/.exec(pathname);
+      const preview = (request.method === 'GET' || request.method === 'HEAD') && /^\/api\/scheduling-sessions\/([\w-]+)\/preview$/.exec(pathname);
       if (preview) {
         const signal = AbortSignal.any([request.signal, AbortSignal.timeout(jsonTimeoutMs)]);
         const headers = { 'x-device-token': token, 'x-console-request': '1', 'content-type': 'application/json' };
         try {
           const requested = url.searchParams.get('path');
-          if (isSvgPreviewBlocked(requested)) return fail(400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
+          if (isSvgPreviewBlocked(requested)) return previewFail(request, 400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
           const ticketPath = `${deviceApi}/sessions/${preview[1]}/preview-ticket?path=${encodeURIComponent(requested || '')}`;
           const issued = await sendToConsole(ticketPath, {
             method: 'POST', headers, redirect: 'error', signal, body: JSON.stringify({ path: requested }),
           });
-          if (!issued.ok) return fail(issued.status, '预览内容不可用');
+          if (!issued.ok) {
+            const msg = await readPreviewErrorMessage(issued, '预览内容不可用', signal);
+            return previewFail(request, issued.status, msg);
+          }
           const { ticket } = await readJsonWithSignal(issued, signal);
-          if (typeof ticket !== 'string' || !ticket) return fail(502, '缺少预览凭证');
+          if (typeof ticket !== 'string' || !ticket) return previewFail(request, 502, '缺少预览凭证');
+          if (request.method === 'HEAD') {
+            return new Response(null, { status: 200, headers: {
+              'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
+              'content-security-policy': PREVIEW_CSP,
+            } });
+          }
           const target = new URL('/mobile/preview', console.origin);
           target.searchParams.set('ticket', ticket);
           const html = await fetchImpl(target, { redirect: 'error', signal });
-          if (!html.ok) return fail(html.status, '预览内容不可用');
+          if (!html.ok) {
+            const msg = await readPreviewErrorMessage(html, '预览内容不可用', signal);
+            return previewFail(request, html.status, msg);
+          }
+          const htmlType = html.headers?.get('content-type') || '';
+          if (!/^text\/html(?:;|$)/i.test(htmlType)) {
+            await html.body?.cancel().catch(() => {});
+            return previewFail(request, 502, '控制台未返回 HTML 预览内容，请下载后查看');
+          }
           return new Response(html.body, { headers: {
             'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
-            'content-security-policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data: blob:",
+            'content-security-policy': PREVIEW_CSP,
           } });
-        } catch { return fail(502, '无法读取控制台预览'); }
+        } catch { return previewFail(request, 502, '无法读取控制台预览'); }
       }
       const remote = desktopDevicePath(request.method, pathname);
       if (!remote) return fail(403, '此操作需要在控制台浏览器中完成');

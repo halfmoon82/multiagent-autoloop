@@ -7,7 +7,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import path from 'node:path';
 import { chromium } from '@playwright/test';
 import { createConsoleServer } from '../src/server.mjs';
-import { resolveDownload } from '../src/artifacts.mjs';
+import { readArtifact, resolveDownload } from '../src/artifacts.mjs';
 import { createDeviceView } from '../desktop/src/device-view.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
@@ -24,6 +24,8 @@ const FAKE_MP4 = Buffer.concat([Buffer.from('00000018667479706d703432000000006d7
 const FAKE_M4A = Buffer.concat([Buffer.from('00000018667479704d344120000000004d34412069736f6d', 'hex'), Buffer.alloc(2048, 0x33)]);
 const FAKE_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#0f3d2e"/></svg>';
 const FAKE_HTML = '<!doctype html><html><body><h1>全屏沙箱稿</h1><script>document.body.dataset.ran="1";try{window.top.document.documentElement.dataset.pwned="1"}catch{}</script></body></html>';
+const FAKE_HTML_2MB = `<!doctype html><html><body><h1>2MB 图文稿</h1><img id="embedded-img" src="data:image/png;base64,${ONE_PX_PNG.toString('base64')}" alt="截图"><!-- ${'X'.repeat(2 * 1024 * 1024)} --></body></html>`;
+const FAKE_HTML_OVER_20MB = `<!doctype html><html><body>${'Z'.repeat(20 * 1024 * 1024 + 2048)}</body></html>`;
 const FAKE_EXE = Buffer.from('MZ\x90\x00not-executed-binary');
 const FAKE_HAP = Buffer.from('PK\x03\x04harmony-package-bytes');
 
@@ -92,6 +94,8 @@ async function verifyWebAndHarmony(browser) {
   writeFileSync(path.join(projDir, 'out', 'photo.png'), ONE_PX_PNG);
   writeFileSync(path.join(projDir, 'out', 'diagram.svg'), FAKE_SVG);
   writeFileSync(path.join(projDir, 'out', 'page.html'), FAKE_HTML);
+  writeFileSync(path.join(projDir, 'out', 'design-2mb.html'), FAKE_HTML_2MB);
+  writeFileSync(path.join(projDir, 'out', 'huge-21mb.html'), FAKE_HTML_OVER_20MB);
   writeFileSync(path.join(projDir, 'out', 'tool.exe'), FAKE_EXE);
   writeFileSync(path.join(projDir, 'out', 'app.hap'), FAKE_HAP);
 
@@ -107,6 +111,9 @@ async function verifyWebAndHarmony(browser) {
     { path: 'out/photo.png', name: 'photo.png', size: ONE_PX_PNG.length, at: '2026-12-22T01:02:00Z', kind: 'file' },
     { path: 'out/diagram.svg', name: 'diagram.svg', size: Buffer.byteLength(FAKE_SVG), at: '2026-12-22T01:03:00Z', kind: 'file' },
     { path: 'out/page.html', name: 'page.html', size: Buffer.byteLength(FAKE_HTML), at: '2026-12-22T01:04:00Z', kind: 'doc' },
+    { path: 'out/design-2mb.html', name: 'design-2mb.html', size: Buffer.byteLength(FAKE_HTML_2MB), at: '2026-12-22T01:04:10Z', kind: 'doc' },
+    { path: 'out/huge-21mb.html', name: 'huge-21mb.html', size: Buffer.byteLength(FAKE_HTML_OVER_20MB), at: '2026-12-22T01:04:20Z', kind: 'doc' },
+    { path: 'out/missing.html', name: 'missing.html', size: 128, at: '2026-12-22T01:04:30Z', kind: 'doc' },
     { path: 'out/tool.exe', name: 'tool.exe', size: FAKE_EXE.length, at: '2026-12-22T01:05:00Z', kind: 'file' },
     { path: 'out/app.hap', name: 'app.hap', size: FAKE_HAP.length, at: '2026-12-22T01:06:00Z', kind: 'file' },
   ];
@@ -132,8 +139,13 @@ async function verifyWebAndHarmony(browser) {
     },
     async readSessionArtifact(id, relPath) {
       assert.equal(id, 'sess-preview');
-      const resolved = resolveDownload(projDir, relPath);
-      return { path: relPath, name: path.basename(relPath), content: readFileSync(resolved.real, 'utf8') };
+      try {
+        return readArtifact(projDir, relPath);
+      } catch (error) {
+        const err = new Error(error.message);
+        err.status = /越界|不支持|过大/.test(error.message) ? 400 : 404;
+        throw err;
+      }
     },
     async resolveSessionDownload(id, relPath) {
       assert.equal(id, 'sess-preview');
@@ -343,6 +355,49 @@ async function verifyWebAndHarmony(browser) {
     await page.locator('#artifact-dialog-back').click();
     await page.locator('#artifact-dialog').waitFor({ state: 'hidden', timeout: 5000 });
 
+    // 5b. 2MB 含 base64 图片 HTML：不发多余 /file 请求，正常渲染图文且内嵌图片解码成功
+    const fileRequests = [];
+    const onReq = req => { if (req.url().includes('/file?')) fileRequests.push(req.url()); };
+    page.on('request', onReq);
+    await page.locator('button[data-action="artifact-view"][data-path="out/design-2mb.html"]').click();
+    await page.locator('#artifact-dialog[open]').waitFor({ timeout: 5000 });
+    let twoMbFrame = null;
+    for (let i = 0; i < 20 && !twoMbFrame; i += 1) {
+      twoMbFrame = page.frames().find(fr => (fr.url() || '').includes('design-2mb.html'));
+      if (!twoMbFrame) await page.waitForTimeout(150);
+    }
+    assert.ok(twoMbFrame, '2MB HTML iframe 须加载成功');
+    await twoMbFrame.waitForFunction(() => {
+      const img = document.getElementById('embedded-img');
+      return Boolean(img && img.complete && img.naturalWidth > 0);
+    }, null, { timeout: 5000 });
+    const twoMbText = await twoMbFrame.evaluate(() => document.body.innerText); // atomic-ok: frame 内单次读取文本
+    assert.match(twoMbText, /2MB 图文稿/);
+    assert.equal(fileRequests.length, 0, 'HTML 预览不得再发多余的 500KB 受限 /file 请求');
+    page.off('request', onReq);
+    await page.locator('#artifact-dialog-back').click();
+    await page.locator('#artifact-dialog').waitFor({ state: 'hidden', timeout: 5000 });
+
+    // 5c. 超 20MB 与缺失 HTML：展示友好错误卡 + 下载按钮，不挂载 iframe、不出现裸 JSON
+    for (const badPath of ['out/huge-21mb.html', 'out/missing.html']) {
+      await page.locator(`button[data-action="artifact-view"][data-path="${badPath}"]`).click();
+      await page.locator('#artifact-dialog[open]').waitFor({ timeout: 5000 });
+      const errView = await page.evaluate(() => {
+        const dialog = document.getElementById('artifact-dialog');
+        return {
+          iframeCount: dialog.querySelectorAll('iframe').length,
+          text: dialog.querySelector('#artifact-body')?.innerText || '',
+          hasDownloadBtn: Boolean(dialog.querySelector('#artifact-body button.artifact-other-download')),
+        };
+      });
+      assert.equal(errView.iframeCount, 0, `${badPath} 异常不得挂载 iframe`);
+      assert.equal(errView.hasDownloadBtn, true, `${badPath} 异常须提供下载按钮`);
+      assert.doesNotMatch(errView.text, /"error"\s*:/, `${badPath} 绝不显示裸 JSON`);
+      if (badPath.includes('huge')) assert.match(errView.text, /20MB/);
+      await page.locator('#artifact-dialog-back').click();
+      await page.locator('#artifact-dialog').waitFor({ state: 'hidden', timeout: 5000 });
+    }
+
     // 6. .exe / .hap 其他类型卡片：只给下载、用系统打开、分享，不运行
     for (const fileName of ['tool.exe', 'app.hap']) {
       await page.locator(`button[data-action="artifact-view"][data-path="out/${fileName}"]`).click();
@@ -421,6 +476,8 @@ async function verifyMobileApp(browser) {
         { id: 's1:out/photo.png', name: 'photo.png', path: 'out/photo.png', sessionId: 's1', task: '图片', size: 120 },
         { id: 's1:out/diagram.svg', name: 'diagram.svg', path: 'out/diagram.svg', sessionId: 's1', task: '矢量', size: 120 },
         { id: 's1:out/page.html', name: 'page.html', path: 'out/page.html', sessionId: 's1', task: '网页', size: 300 },
+        { id: 's1:out/huge-21mb.html', name: 'huge-21mb.html', path: 'out/huge-21mb.html', sessionId: 's1', task: '超大网页', size: 21 * 1024 * 1024 },
+        { id: 's1:out/broken.html', name: 'broken.html', path: 'out/broken.html', sessionId: 's1', task: '失效网页', size: 2 * 1024 * 1024 },
         { id: 's1:out/tool.exe', name: 'tool.exe', path: 'out/tool.exe', sessionId: 's1', task: '工具', size: 4096 },
         { id: 's1:out/app.hap', name: 'app.hap', path: 'out/app.hap', sessionId: 's1', task: '安装包', size: 8192 },
       ];
@@ -435,7 +492,10 @@ async function verifyMobileApp(browser) {
           openExternal: payload => { window.__openCalls.push(payload); return Promise.resolve({ ok: true }); },
         },
         client: {
-          sessionPreviewTicket: () => Promise.resolve({ ticket: 't-m1', url: '/mobile/preview?ticket=t-m1' }),
+          sessionPreviewTicket: (_sid, rel) => {
+            if (String(rel).includes('broken.html')) return Promise.reject(new Error('产物不存在或已移出会话目录'));
+            return Promise.resolve({ ticket: 't-m1', url: '/mobile/preview?ticket=t-m1' });
+          },
           sessionArtifactFile: async (_sid, rel) => {
             if (rel.endsWith('.png')) return { name: 'photo.png', mimeType: 'image/png', content: pngBase64 };
             return { name: rel, content: 'text' };
@@ -548,6 +608,37 @@ async function verifyMobileApp(browser) {
     });
     assert.equal(htmlMobile.sandbox, 'allow-scripts');
     assert.ok(htmlMobile.height >= htmlMobile.vh * 0.6, `安卓 HTML 预览须全屏高度（${htmlMobile.height}/${htmlMobile.vh}）`);
+    await page.locator('.artifacts-topbar-back').click();
+
+    // 4b. Mobile 超 20MB HTML 与失效 HTML：展示友好错误态 + 下载按钮，绝不向 iframe 写入裸 JSON
+    await page.locator('.artifacts-row', { hasText: 'huge-21mb.html' }).click();
+    const hugeMobile = await page.evaluate(() => ({
+      iframes: document.querySelectorAll('.artifacts-reader iframe').length,
+      text: document.querySelector('.artifacts-reader')?.innerText || '',
+      hasDownload: Boolean(document.querySelector('.artifacts-preview-download')),
+    }));
+    assert.equal(hugeMobile.iframes, 0, '安卓超 20MB HTML 不得创建 iframe');
+    assert.match(hugeMobile.text, /20MB/);
+    assert.equal(hugeMobile.hasDownload, true, '安卓超 20MB HTML 须提供下载按钮');
+    await page.locator('.artifacts-topbar-back').click();
+
+    await page.locator('.artifacts-row', { hasText: 'broken.html' }).click();
+    await page.locator('.artifacts-preview-toggle').click();
+    await page.waitForSelector('.artifacts-preview-error', { timeout: 3000 });
+    const brokenMobile = await page.evaluate(() => {
+      const f = document.querySelector('.artifacts-preview-frame');
+      return {
+        src: f?.getAttribute('src') || '',
+        hidden: Boolean(f?.closest('.artifacts-preview')?.hidden),
+        errText: document.querySelector('.artifacts-preview-error')?.innerText || '',
+        hasDownload: Boolean(document.querySelector('.artifacts-preview-error .artifacts-preview-download')),
+      };
+    });
+    assert.equal(brokenMobile.src, '', '安卓预览失败不得向 iframe 写入地址');
+    assert.equal(brokenMobile.hidden, true);
+    assert.match(brokenMobile.errText, /不存在|预览/);
+    assert.doesNotMatch(brokenMobile.errText, /"error"\s*:/);
+    assert.equal(brokenMobile.hasDownload, true);
     await page.locator('.artifacts-topbar-back').click();
 
     // 5. Mobile .exe / .hap 不可预览卡片
