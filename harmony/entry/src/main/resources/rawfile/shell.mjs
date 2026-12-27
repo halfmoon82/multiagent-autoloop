@@ -133,6 +133,50 @@ export function formatArtifactSize(bytes) {
   return `${v >= 100 ? v.toFixed(0) : v.toFixed(1).replace(/\.0$/, '')} ${units[i]}`;
 }
 
+export function formatDownloadProgressView(event) {
+  if (!event || typeof event !== 'object') return null;
+  const phase = ['downloading', 'saving', 'done', 'error'].includes(event.phase) ? event.phase : 'downloading';
+  const loadedBytes = Math.max(0, Number(event.loadedBytes) || 0);
+  const totalBytes = Math.max(0, Number(event.totalBytes) || 0);
+  const rawPercent = phase === 'done'
+    ? 100
+    : (Number.isFinite(Number(event.percent)) ? Number(event.percent) : (totalBytes > 0 ? Math.floor((loadedBytes * 100) / totalBytes) : 0));
+  const percent = Math.max(0, Math.min(100, Math.round(rawPercent)));
+  const fileName = String(event.fileName || String(event.path || '').split('/').pop() || '未命名产物');
+  const cancelled = event.error === 'SAVE_ARTIFACT_CANCELLED';
+  let title = '正在下载到「下载」目录';
+  let meta = totalBytes > 0
+    ? `${percent}% · ${formatArtifactSize(loadedBytes)} / ${formatArtifactSize(totalBytes)}`
+    : `${percent}% · ${formatArtifactSize(loadedBytes)}`;
+  let hint = '完成后自动存入系统「下载」';
+  if (phase === 'saving') {
+    title = '正在写入系统「下载」目录…';
+    hint = '正在保存到系统「下载」';
+  } else if (phase === 'done') {
+    title = '已保存到下载';
+    meta = totalBytes > 0 ? `100% · ${formatArtifactSize(totalBytes)}` : '100% · 已完成';
+    hint = '可在系统「下载」查看或直接分享';
+  } else if (phase === 'error') {
+    title = cancelled ? '已取消保存' : '下载失败';
+    meta = cancelled ? '保存权限已取消，点击重试继续保存' : String(event.error || '下载失败，请重试');
+    hint = '支持重试，不阻塞当前页面';
+  }
+  return {
+    phase,
+    percent,
+    fileName,
+    title,
+    meta,
+    hint,
+    canShare: phase === 'done',
+    canRetry: phase === 'error',
+    canClose: phase === 'done' || phase === 'error',
+    consoleId: String(event.consoleId || ''),
+    sessionId: String(event.sessionId || ''),
+    path: String(event.path || ''),
+  };
+}
+
 // 壳 WebView（resource://rawfile/shell.html）未注册 nomoto scheme handler，
 // HTML 产物统一经原生桥读取后用 srcdoc 渲染，并注入与 sendPreviewHtml 等价的 CSP 限制外连。
 export const ARTIFACT_PREVIEW_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'";
@@ -184,7 +228,14 @@ export function createHarmonyShellController({ bridge }) {
     unbindConsole: consoleId => bridge.revokeConsole(consoleId),
     listDownloads: consoleId => bridge.listDownloads(consoleId, { includeFiles: true }),
     downloadArtifact: (consoleId, sessionId, relPath) => bridge.downloadArtifact(consoleId, { sessionId, path: relPath }),
+    shareArtifact: (consoleId, sessionId, relPath) => (typeof bridge.shareArtifact === 'function'
+      ? bridge.shareArtifact(consoleId, { sessionId, path: relPath })
+      : Promise.resolve({ ok: false, shared: false, error: '当前版本不支持分享' })),
     readArtifactPreview: (consoleId, sessionId, relPath) => bridge.readArtifactPreview(consoleId, { sessionId, path: relPath }),
+    getLatestDownloadProgress: () => (typeof bridge.getLatestDownloadProgress === 'function'
+      ? bridge.getLatestDownloadProgress()
+      : null),
+    clearDownloadProgress: () => bridge.clearDownloadProgress?.(),
     checkHarmonyUpdate: consoleId => bridge.checkHarmonyUpdate(consoleId),
     getDevicePreferences: () => bridge.getDevicePreferences(),
     setDevicePreferences: prefs => bridge.setDevicePreferences(prefs),
@@ -225,6 +276,7 @@ export function mountHarmonyShellDom() {
   let notificationEnabled = null;
   let notificationBusy = false;
   let consoleOptionsSig = '';
+  let lastNativeProgressSig = null;
   let pendingUnbindId = null;
   let unbindConfirmTimer = null;
   const clearUnbindConfirm = () => {
@@ -342,6 +394,13 @@ export function mountHarmonyShellDom() {
     }
     const tabbar = $('tabbar');
     if (tabbar) tabbar.hidden = screen !== 'main' || Boolean(activeTab && !showBindOverlay && !state.shellOverlayExpanded);
+    if (Object.prototype.hasOwnProperty.call(state, 'downloadProgress')) {
+      const nextProgressSig = JSON.stringify(state.downloadProgress ?? null);
+      if (nextProgressSig !== lastNativeProgressSig) {
+        lastNativeProgressSig = nextProgressSig;
+        renderDownloadProgress(state.downloadProgress);
+      }
+    }
 
     const offlineBanner = $('offline-banner');
     const offlineText = $('offline-banner-text');
@@ -567,7 +626,39 @@ export function mountHarmonyShellDom() {
   const downloadsPopup = $('downloads-popup');
   const prefsPanel = $('device-prefs-panel');
   const previewPanel = $('artifact-preview-panel');
+  const progressDock = $('download-progress-dock');
   let previewTarget = null;
+  let activeDownloadEvent = null;
+  function renderDownloadProgress(event) {
+    activeDownloadEvent = event || null;
+    if (!progressDock) return;
+    const view = formatDownloadProgressView(event);
+    if (!view) {
+      progressDock.hidden = true;
+      progressDock.dataset.phase = 'idle';
+      return;
+    }
+    progressDock.hidden = false;
+    progressDock.dataset.phase = view.phase;
+    const titleEl = $('download-progress-title');
+    const nameEl = $('download-progress-name');
+    const metaEl = $('download-progress-meta');
+    const hintEl = $('download-progress-hint');
+    const barEl = $('download-progress-bar');
+    const fillEl = $('download-progress-fill');
+    const shareBtn = $('btn-download-progress-share');
+    const retryBtn = $('btn-download-progress-retry');
+    const closeBtn = $('btn-download-progress-close');
+    if (titleEl) titleEl.textContent = view.title;
+    if (nameEl) nameEl.textContent = view.fileName;
+    if (metaEl) metaEl.textContent = view.meta;
+    if (hintEl) hintEl.textContent = view.hint;
+    if (barEl) barEl.setAttribute('aria-valuenow', String(view.percent));
+    if (fillEl) fillEl.style.width = `${view.percent}%`;
+    if (shareBtn) shareBtn.hidden = !view.canShare;
+    if (retryBtn) retryBtn.hidden = !view.canRetry;
+    if (closeBtn) closeBtn.hidden = !view.canClose;
+  }
   function syncOverlayExpansion() {
     const anyPopupOpen = Boolean(
       (downloadsPopup && !downloadsPopup.hidden)
@@ -584,15 +675,63 @@ export function mountHarmonyShellDom() {
     statusEl.classList.toggle('err', Boolean(isError));
   }
   async function downloadArtifactItem(item, statusEl, button) {
-    const activeId = bridge.getActiveConsoleId?.() || '';
+    const activeId = String(item?.consoleId || bridge.getActiveConsoleId?.() || '');
+    const sessionId = String(item?.sessionId || '');
+    const relPath = String(item?.path || '');
+    const fileName = String(item?.name || relPath.split('/').pop() || '未命名产物');
     if (!activeId) return;
     if (button) button.disabled = true;
-    if (statusEl) statusEl.textContent = '正在下载…';
+    if (statusEl) statusEl.textContent = '正在下载到「下载」…';
+    renderDownloadProgress({
+      consoleId: activeId,
+      sessionId,
+      path: relPath,
+      fileName,
+      loadedBytes: 0,
+      totalBytes: Number(item?.size) || 0,
+      percent: 0,
+      phase: 'downloading',
+    });
     try {
-      const res = await ctrl.downloadArtifact(activeId, String(item?.sessionId || ''), String(item?.path || ''));
-      if (statusEl) statusEl.textContent = res?.cancelled ? '已取消保存' : (res?.ok ? `已保存：${res.fileName || item?.name || ''}` : `下载失败：${res?.error || '请重试'}`);
+      const res = await ctrl.downloadArtifact(activeId, sessionId, relPath);
+      if (statusEl) statusEl.textContent = res?.cancelled ? '已取消保存' : (res?.ok ? `已保存到下载：${res.fileName || fileName}` : `下载失败：${res?.error || '请重试'}`);
+      if (!activeDownloadEvent || activeDownloadEvent.phase === 'downloading' || activeDownloadEvent.phase === 'saving') {
+        renderDownloadProgress(res?.ok ? {
+          consoleId: activeId,
+          sessionId,
+          path: relPath,
+          fileName: res.fileName || fileName,
+          loadedBytes: Number(res.bytes) || Number(item?.size) || 0,
+          totalBytes: Number(res.bytes) || Number(item?.size) || 0,
+          percent: 100,
+          phase: 'done',
+          savedPath: res.savedPath || '',
+        } : {
+          consoleId: activeId,
+          sessionId,
+          path: relPath,
+          fileName,
+          loadedBytes: 0,
+          totalBytes: Number(item?.size) || 0,
+          percent: 0,
+          phase: 'error',
+          error: res?.cancelled ? 'SAVE_ARTIFACT_CANCELLED' : (res?.error || '下载失败，请重试'),
+        });
+      }
     } catch (err) {
-      if (statusEl) statusEl.textContent = `下载失败：${err?.message || '请重试'}`;
+      const msg = err?.message || '请重试';
+      if (statusEl) statusEl.textContent = `下载失败：${msg}`;
+      renderDownloadProgress({
+        consoleId: activeId,
+        sessionId,
+        path: relPath,
+        fileName,
+        loadedBytes: 0,
+        totalBytes: Number(item?.size) || 0,
+        percent: 0,
+        phase: 'error',
+        error: msg,
+      });
     } finally {
       if (button) button.disabled = false;
     }
@@ -718,6 +857,37 @@ export function mountHarmonyShellDom() {
   $('btn-artifact-preview-download')?.addEventListener('click', () => {
     if (previewTarget) downloadArtifactItem(previewTarget, $('artifact-preview-status'), $('btn-artifact-preview-download'));
   });
+  $('btn-download-progress-share')?.addEventListener('click', async () => {
+    const ev = activeDownloadEvent;
+    if (!ev?.consoleId || !ev?.sessionId || !ev?.path) return;
+    const shareBtn = $('btn-download-progress-share');
+    const hintEl = $('download-progress-hint');
+    if (shareBtn) shareBtn.disabled = true;
+    try {
+      const res = await ctrl.shareArtifact(ev.consoleId, ev.sessionId, ev.path);
+      if (hintEl) hintEl.textContent = res?.ok ? '已调起系统分享' : (res?.error || '分享失败，请重试');
+    } catch (err) {
+      if (hintEl) hintEl.textContent = err?.message || '分享失败，请重试';
+    } finally {
+      if (shareBtn) shareBtn.disabled = false;
+    }
+  });
+  $('btn-download-progress-retry')?.addEventListener('click', () => {
+    const ev = activeDownloadEvent;
+    if (!ev?.consoleId || !ev?.sessionId || !ev?.path) return;
+    downloadArtifactItem(
+      { consoleId: ev.consoleId, sessionId: ev.sessionId, path: ev.path, name: ev.fileName, size: ev.totalBytes },
+      null,
+      $('btn-download-progress-retry'),
+    );
+  });
+  $('btn-download-progress-close')?.addEventListener('click', () => {
+    ctrl.clearDownloadProgress();
+    renderDownloadProgress(null);
+  });
+  window.addEventListener('nomoto:download-progress', ev => {
+    renderDownloadProgress(ev?.detail ?? null);
+  });
 
   $('btn-device-prefs')?.addEventListener('click', async () => {
     if (!prefsPanel) return;
@@ -811,6 +981,8 @@ export function mountHarmonyShellDom() {
   });
 
   renderShellState();
+  const initialProgress = ctrl.getLatestDownloadProgress();
+  if (initialProgress) renderDownloadProgress(initialProgress);
 
   // 原生侧状态（恢复控制台、偏好、标签离线等）变化不会主动通知壳页面，只在用户点页面按钮时才重绘，
   // 真机上表现为「状态已解锁却仍显示解锁页」。这里定期比对状态签名，变化才重绘。

@@ -142,6 +142,25 @@
     </div>
   </aside>
 
+  <section id="download-progress-dock" class="dl-progress-dock" role="status" aria-live="polite" aria-label="产物下载进度" data-phase="idle" hidden>
+    <div class="dl-progress-head">
+      <strong id="download-progress-title" class="dl-progress-title">正在下载到「下载」目录</strong>
+      <div class="dl-progress-actions">
+        <button id="btn-download-progress-share" class="btn-sm primary" type="button" hidden>分享</button>
+        <button id="btn-download-progress-retry" class="btn-sm primary" type="button" hidden>重试</button>
+        <button id="btn-download-progress-close" class="btn-sm dl-progress-close" type="button" aria-label="关闭下载进度" hidden>关闭</button>
+      </div>
+    </div>
+    <div id="download-progress-name" class="dl-progress-name"></div>
+    <div class="dl-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="download-progress-bar">
+      <div id="download-progress-fill" class="dl-progress-fill"></div>
+    </div>
+    <div class="dl-progress-foot">
+      <span id="download-progress-meta" class="dl-progress-meta">0% · 0 B</span>
+      <span id="download-progress-hint" class="dl-progress-hint">完成后自动存入系统「下载」</span>
+    </div>
+  </section>
+
   <script type="module" src="./shell.mjs"></script>
 </body>
 </html>

@@ -47,14 +47,19 @@ import {
 import type {
   AbilityContextInfoLike,
   ArtifactActionInput,
+  ArtifactDownloadProgressEvent,
   ArtifactDownloadResult,
+  ArtifactFileOpsLike,
   ArtifactPreviewResult,
+  ArtifactShareResult,
   AssetApiLike,
   BiometricAuthResult,
   BridgeFrameContext,
   DetectBarcodeApiLike,
   DevicePreferencesState,
   DevicePreferencesUpdateResult,
+  DocumentSavePickerLike,
+  DownloadDirStoreLike,
   HarmonyUpdateCheckResult,
   NativeBridgeInvokeParams,
   NativeCapabilitiesBridge,
@@ -110,7 +115,10 @@ export const SHELL_PROXY_METHODS: string[] = [
   'revokeConsole',
   'listDownloads',
   'downloadArtifact',
+  'shareArtifact',
   'readArtifactPreview',
+  'getLatestDownloadProgress',
+  'clearDownloadProgress',
   'checkHarmonyUpdate',
   'getDevicePreferences',
   'setDevicePreferences',
@@ -168,6 +176,11 @@ export interface HarmonyStageRuntimeOptions {
   biometricVerify?: () => Promise<BiometricAuthResult>;
   scanBarcodeImpl?: () => Promise<string[]>;
   pickQrImpl?: () => Promise<string[]>;
+  saveArtifactImpl?: SaveArtifactFn;
+  documentPicker?: DocumentSavePickerLike;
+  downloadDirStore?: DownloadDirStoreLike;
+  artifactFileOps?: ArtifactFileOpsLike;
+  onDownloadProgress?: (event: ArtifactDownloadProgressEvent) => void;
   pairExchangeImpl?: (req: PairExchangeRequest) => Promise<PairExchangeResult>;
   maxHotInstances?: number;
   webDebugging?: boolean;
@@ -212,6 +225,7 @@ export interface ShellStateSnapshot {
   pendingSettings: boolean;
   shellOverlayExpanded: boolean;
   shellHeight: number | string;
+  downloadProgress: ArtifactDownloadProgressEvent | null;
   tabs: ShellTabSummary[];
   pushSync?: PushSyncSummary[];
 }
@@ -276,7 +290,10 @@ export interface HarmonyShellBridge {
   revokeConsole: (consoleId: string) => Promise<RevokeCredentialResult>;
   listDownloads: (consoleId: string, opts?: ListDownloadsOptions) => Promise<ConsoleDownloadsResult>;
   downloadArtifact: (consoleId: string, input: ArtifactActionInput) => Promise<ArtifactDownloadResult>;
+  shareArtifact: (consoleId: string, input: ArtifactActionInput) => Promise<ArtifactShareResult>;
   readArtifactPreview: (consoleId: string, input: ArtifactActionInput) => Promise<ArtifactPreviewResult>;
+  getLatestDownloadProgress: () => ArtifactDownloadProgressEvent | null;
+  clearDownloadProgress: () => void;
   checkHarmonyUpdate: (consoleId: string, currentVersion?: string) => Promise<HarmonyUpdateCheckResult>;
   getDevicePreferences: () => Promise<DevicePreferencesState>;
   setDevicePreferences: (prefs: NativeBridgeInvokeParams) => Promise<DevicePreferencesUpdateResult>;
@@ -291,6 +308,8 @@ export interface HarmonyStageRuntime {
   getTunnelClient: () => HarmonyTunnelClient;
   getNativeBridge: () => NativeCapabilitiesBridge;
   getShellBarHeightVp: () => number | string;
+  getLatestDownloadProgress: () => ArtifactDownloadProgressEvent | null;
+  clearDownloadProgress: () => void;
   attachConsoleWebController: (consoleId: string, controller: WebControllerLike | null) => void;
   subscribeState: (listener: () => void) => () => void;
   attachShellWebController: (controller?: WebControllerLike) => void;
@@ -398,6 +417,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
   let pendingAddConsole = false;
   let pendingSettings = false;
   let shellOverlayExpanded = false;
+  let latestDownloadProgress: ArtifactDownloadProgressEvent | null = null;
   let catalogHydrated = false;
   const stateListeners = new Set<() => void>();
   const shellWebController: WebControllerLike = createRawWebController();
@@ -473,6 +493,18 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
   nativeDeps.biometricVerify = options?.biometricVerify;
   nativeDeps.scanBarcodeImpl = options?.scanBarcodeImpl;
   nativeDeps.pickQrImpl = options?.pickQrImpl;
+  nativeDeps.saveArtifactImpl = options?.saveArtifactImpl;
+  nativeDeps.documentPicker = options?.documentPicker;
+  nativeDeps.downloadDirStore = options?.downloadDirStore;
+  nativeDeps.artifactFileOps = options?.artifactFileOps;
+  nativeDeps.onDownloadProgress = (event: ArtifactDownloadProgressEvent): void => {
+    latestDownloadProgress = event;
+    if (options?.onDownloadProgress) {
+      try { options.onDownloadProgress(event); } catch { /* ignore listener error */ }
+    }
+    notifyShellJs(`window.dispatchEvent(new CustomEvent('nomoto:download-progress',{detail:${JSON.stringify(event)}}));`);
+    emitStateChange();
+  };
   const nativeBridge = createNativeCapabilitiesBridge(nativeDeps);
 
   const readBundledConsoleAsset = (relativePath: string): string | null => {
@@ -755,6 +787,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
         pendingSettings: pendingSettings,
         shellOverlayExpanded: shellOverlayExpanded,
         shellHeight: getShellBarHeightVp(),
+        downloadProgress: latestDownloadProgress,
         tabs: summaries,
         pushSync: pushSyncList,
       };
@@ -881,8 +914,22 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       return nativeBridge.downloadArtifact(mainFrame, consoleId, input);
     },
 
+    shareArtifact: async (consoleId: string, input: ArtifactActionInput): Promise<ArtifactShareResult> => {
+      return nativeBridge.shareArtifact(mainFrame, consoleId, input);
+    },
+
     readArtifactPreview: async (consoleId: string, input: ArtifactActionInput): Promise<ArtifactPreviewResult> => {
       return nativeBridge.readArtifactPreview(mainFrame, consoleId, input);
+    },
+
+    getLatestDownloadProgress: (): ArtifactDownloadProgressEvent | null => latestDownloadProgress,
+
+    clearDownloadProgress: (): void => {
+      if (latestDownloadProgress !== null) {
+        latestDownloadProgress = null;
+        notifyShellJs(`window.dispatchEvent(new CustomEvent('nomoto:download-progress',{detail:null}));`);
+        emitStateChange();
+      }
     },
 
     checkHarmonyUpdate: async (consoleId: string, currentVersion?: string): Promise<HarmonyUpdateCheckResult> => {
@@ -978,6 +1025,8 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
     getTunnelClient: (): HarmonyTunnelClient => tunnelClient,
     getNativeBridge: (): NativeCapabilitiesBridge => nativeBridge,
     getShellBarHeightVp: getShellBarHeightVp,
+    getLatestDownloadProgress: (): ArtifactDownloadProgressEvent | null => latestDownloadProgress,
+    clearDownloadProgress: (): void => shellBridge.clearDownloadProgress(),
     attachConsoleWebController: attachConsoleWebController,
     subscribeState: subscribeState,
     attachShellWebController: attachShellWebController,
@@ -1018,6 +1067,11 @@ function mergeRuntimeOptions(
     biometricVerify: overrides?.biometricVerify,
     scanBarcodeImpl: overrides?.scanBarcodeImpl,
     pickQrImpl: overrides?.pickQrImpl,
+    saveArtifactImpl: overrides?.saveArtifactImpl,
+    documentPicker: overrides?.documentPicker,
+    downloadDirStore: overrides?.downloadDirStore,
+    artifactFileOps: overrides?.artifactFileOps,
+    onDownloadProgress: overrides?.onDownloadProgress,
     pairExchangeImpl: overrides?.pairExchangeImpl,
     maxHotInstances: overrides?.maxHotInstances,
     webDebugging: overrides?.webDebugging ?? false,
@@ -1045,6 +1099,10 @@ class NativeDepsHolder implements NativeCapabilitiesDeps {
   scanBarcodeImpl?: () => Promise<string[]>;
   pickQrImpl?: () => Promise<string[]>;
   saveArtifactImpl?: SaveArtifactFn;
+  onDownloadProgress?: (event: ArtifactDownloadProgressEvent) => void;
+  documentPicker?: DocumentSavePickerLike;
+  downloadDirStore?: DownloadDirStoreLike;
+  artifactFileOps?: ArtifactFileOpsLike;
 }
 
 export class EntryAbility extends UIAbility {
