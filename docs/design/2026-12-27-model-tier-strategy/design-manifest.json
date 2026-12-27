@@ -16,6 +16,10 @@
       "sha256": "81f58d1b44d1a08a719cbb8b60ff45bf4980852731f893988514a5e7dc18d99e"
     },
     {
+      "path": "docs/design/2026-12-27-model-tier-strategy/fallback.mjs",
+      "sha256": "f281986cd518c1b27e85958c7e2963b6942a14c15c14dcf737343a2858ff72a7"
+    },
+    {
       "path": "docs/2026-12-27-model-tier-design/web-admin-after.jpg",
       "sha256": "d636cd2f2efc15d2be28fc8b72c6ae2806efc4766e9e0ee65c94595c2abbe63c"
     },
@@ -217,5 +221,6 @@
       "change": "modify",
       "comparisonPath": "docs/2026-12-27-model-tier-design/model-tier-comparison.html"
     }
-  ]
+  ],
+  "fallbackVerifierPath": "docs/design/2026-12-27-model-tier-strategy/fallback.mjs"
 }
