@@ -136,6 +136,7 @@
     <div class="dialog-heading"><div><p class="eyebrow">NEW SESSION</p><h2 id="new-session-title">新建会话</h2><p class="subtle">默认普通会话，您也可以手动选择类型。</p></div><button class="icon-button js-close-new-session" type="button" aria-label="关闭">×</button></div>
     <label class="form-field">项目工作区<select id="new-session-project" aria-label="项目工作区"></select></label>
     <label class="form-field">会话平台<select id="new-session-platform" aria-label="会话平台"><option value="">默认（管理后台设置）</option></select></label>
+    <label class="form-field session-tier-field">模型档位<select id="new-session-tier" aria-label="模型档位"><option value="">默认（跟随管理后台）</option><option value="light">便宜档（light）</option><option value="standard">中档（standard）</option><option value="heavy">高档（heavy）</option><option value="xhigh">专家档（xhigh）</option></select><span id="new-session-tier-hint" class="session-tier-hint" hidden></span></label>
     <label class="form-field">您想做什么？<textarea id="new-session-request" aria-label="首轮提示词" placeholder="例如：分析一下账单 API 的依赖；排查失败的调度任务；设计一个多租户计费方案…"></textarea></label>
     <div class="voice-row"><button type="button" class="button secondary" data-action="session-attach" data-id="new-session" aria-label="添加附件" title="可一次多选，单个文件不超过 5MB">＋ 添加附件</button><input class="session-attachment-input" type="file" multiple hidden aria-hidden="true" data-id="new-session"><button type="button" class="button secondary voice-mic" data-voice-target="new-session-request" aria-label="语音输入" title="语音输入">🎤</button></div>
     <div id="new-session-attachments" class="session-attachments"></div>

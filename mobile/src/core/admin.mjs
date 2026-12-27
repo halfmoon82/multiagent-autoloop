@@ -3,9 +3,12 @@
 // 运行环境 = 只读在线状态与待复查。纯函数、不碰 DOM/网络；只取真实字段，缺失给网页版同款空态，不编造。
 
 export const ADMIN_TIERS = Object.freeze([['light', '便宜档'], ['standard', '中档'], ['heavy', '高档']]);
+export const ADMIN_OPTIONAL_TIER = Object.freeze(['xhigh', '专家档（选填）']);
+export const ADMIN_ALL_TIERS = Object.freeze([...ADMIN_TIERS, ADMIN_OPTIONAL_TIER]);
+export const ADMIN_SESSION_TIERS = Object.freeze([...ADMIN_TIERS, ['xhigh', '专家档（xhigh）']]);
 export const ADMIN_ROLE_ROWS = Object.freeze([
-  { key: 'dev', title: '开发', hint: 'DAG 节点开发', auto: '按节点自动' },
-  { key: 'review', title: '审阅', hint: 'DAG 节点独立审阅', auto: '按节点自动 · 最低中档' },
+  { key: 'dev', title: '开发', hint: 'DAG 节点开发', auto: '按节点自动 · 默认低档' },
+  { key: 'review', title: '审阅', hint: 'DAG 节点独立审阅', auto: '按节点自动 · 默认低档' },
   { key: 'coord', title: '调度会话', hint: '诊断、协调、派发' },
   { key: 'design', title: '设计会话', hint: 'PRD / Spec / DAG 规划', session: true },
   { key: 'normal', title: '普通会话', hint: '问答、分析、普通开发', session: true },
@@ -71,23 +74,45 @@ export function initialAdminDraft(data) {
   return { enabled: data.enabled === true, platforms, roles: clone(object(data.roles)), sessions, billingByPlatform };
 }
 
+// 分类型默认平台（P2-1）：只在分档 enabled 时生效，取 saved.sessions.<kind>.platform，与服务端
+// src/platform-models.mjs 的会话启动口径一致（saved?.enabled === true ? item?.platform : null）。
+// /api/session-platforms 的 isDefault 是 design/normal 并集，不能用来按会话类型推断默认平台。
+// 取不到（未开启 / 无该类型 / 未选平台）返回空串，调用方回退旧口径，不阻断创建。
+export function sessionDefaultPlatformId(data, kind = 'normal') {
+  if (!data || typeof data !== 'object' || data.enabled !== true) return '';
+  const item = data.sessions && typeof data.sessions === 'object' ? data.sessions[kind] : null;
+  return String(item?.platform ?? '').trim();
+}
+
+// 会话默认档位有效值：设为 xhigh 但所选平台未配专家档时，读/启动侧回退 heavy（与服务端同口径）。
+export function effectiveAdminSessionTier(draft, kind = 'design') {
+  const item = draft?.sessions?.[kind];
+  if (!item) return { tier: kind === 'design' ? 'heavy' : 'standard', fellBack: false };
+  const hasXhigh = Boolean(String(draft?.platforms?.[item.platform]?.xhigh || '').trim());
+  return item.tier === 'xhigh' && !hasXhigh ? { tier: 'heavy', fellBack: true } : { tier: item.tier, fellBack: false };
+}
+
 export function adminPreviewLines(data, draft) {
   const name = id => array(data.platforms).find(p => p.id === id)?.name || id || '未选择';
   const model = (id, tier) => draft.platforms[id]?.[tier] || '平台默认';
   const pick = (id, tier) => `${name(id)} · ${model(id, tier)}`;
   if (!draft.enabled) return ['分档已关闭：所有工作沿用各平台默认模型。'];
   const { dev, review, coord } = draft.roles;
+  const design = draft.sessions.design;
+  const normal = draft.sessions.normal;
+  const { tier: designTier, fellBack: designFellBack } = effectiveAdminSessionTier(draft, 'design');
+  const { tier: normalTier, fellBack: normalFellBack } = effectiveAdminSessionTier(draft, 'normal');
   return [
     `小节点开发 → ${pick(dev?.primary, 'light')}　|　${name(dev?.primary)} 被频限时 → ${pick(dev?.fallback, 'light')}`,
-    `普通审阅 → ${pick(review?.primary, 'standard')}　|　资金/数据/安全节点审阅 → ${pick(review?.primary, 'heavy')}`,
-    `调度会话 → ${pick(coord?.primary, draft.sessions.coord?.tier)}　|　新建设计会话 → ${pick(draft.sessions.design?.platform, draft.sessions.design?.tier)}　|　新建普通会话 → ${pick(draft.sessions.normal?.platform, draft.sessions.normal?.tier)}`,
+    `普通首轮审阅 → ${pick(review?.primary, 'light')}　|　资金/数据/安全节点审阅 → ${pick(review?.primary, 'heavy')}`,
+    `调度会话 → ${pick(coord?.primary, draft.sessions.coord?.tier)}　|　新建设计会话 → ${pick(design?.platform, designTier)}${designFellBack ? '（未配专家档，回退高档）' : ''}　|　新建普通会话 → ${pick(normal?.platform, normalTier)}${normalFellBack ? '（未配专家档，回退高档）' : ''}`,
   ];
 }
 
-// 保存请求体：只带至少配了一档的平台（同网页版 submit）。
+// 保存请求体：只带至少配了一档（含选填专家档 xhigh）的平台（同网页版 submit）。
 export function buildAdminSavePayload(draft) {
   const platforms = Object.fromEntries(Object.entries(draft.platforms)
-    .filter(([, tiers]) => ADMIN_TIERS.some(([tier]) => String(tiers?.[tier] || '').trim())));
+    .filter(([, tiers]) => ADMIN_ALL_TIERS.some(([tier]) => String(tiers?.[tier] || '').trim())));
   return { ...draft, platforms };
 }
 
@@ -116,7 +141,12 @@ export function buildAdminPlatformPage(data) {
     draft: initialAdminDraft(valid),
     lastSaved: valid.lastSaved ? { at: valid.lastSaved.at || null, backup: valid.lastSaved.backup || '无' } : null,
     confirm: '保存会改动真实调度配置：先自动备份，再更新执行者与分档规则；原有规则保留作兜底。正在运行的节点和已打开的会话不受影响。',
-    floors: ['审阅至少中档；资金、数据、安全类节点开发至少中档、审阅高档；整合审阅固定高档。', '同一节点失败 3 次自动升一档；计划里可为单个节点指定档位（底线仍生效）。'],
+    floors: [
+      '资金、数据、安全类敏感底线不变：此类节点开发至少中档、审阅高档。',
+      '取消按文件数推档：普通改动开发与审阅默认低档，按节点自动定档。',
+      '整合审阅按全链真实风险与跨端交互复杂度定档，不再固定高档；高档节点缺合法理由会被新版计划门禁拦截。',
+      '同一节点失败 3 次按失败证据升一档（仅能力缺口类）；计划里可为单个节点指定档位（底线仍生效），任何失败绝不自动进入专家档（xhigh）。',
+    ],
   };
 }
 

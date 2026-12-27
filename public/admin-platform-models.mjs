@@ -1,15 +1,21 @@
-// 管理后台 · 平台与模型：平台自动发现、每平台三档模型、工作分配、派发预览与保存。
+// 管理后台 · 平台与模型：平台自动发现、每平台三档模型 + 选填专家档（xhigh）、工作分配、派发预览与保存。
 // 只经 /api/admin/platform-models 读写；所有上游文本走 textContent（el()），不拼 HTML。
 import { el } from './views.mjs';
 import { formatModel } from './format.mjs';
 import { assignmentReason, modelChoiceOptions, runtimeValidationSummary } from '../mobile/src/core/admin.mjs';
 export { assignmentReason };
 
+// 执行三档（自动开发/审阅执行者与规则只用这三档）；xhigh 是三档之外按平台独立保存的选填第四档：
+// 留空合法，填了须先配齐三档（服务端校验）；绝不生成 xhigh 执行者/规则，仅供设计/普通会话手动选用。
 const TIERS = [['light', '便宜档'], ['standard', '中档'], ['heavy', '高档']];
-const TIER_LABEL = Object.fromEntries(TIERS);
+const OPTIONAL_TIER = ['xhigh', '专家档（选填）'];
+const ALL_TIERS = [...TIERS, OPTIONAL_TIER];
+const TIER_LABEL = Object.fromEntries(ALL_TIERS);
+// 会话默认档位下拉：设计/普通会话可选 xhigh；调度会话（coord）只认三档，默认 light。
+const SESSION_TIER_OPTIONS = [...TIERS, ['xhigh', '专家档（xhigh）']];
 const ROLE_ROWS = [
-  { key: 'dev', title: '开发', hint: 'DAG 节点开发', auto: '按节点自动' },
-  { key: 'review', title: '审阅', hint: 'DAG 节点独立审阅', auto: '按节点自动 · 最低中档' },
+  { key: 'dev', title: '开发', hint: 'DAG 节点开发', auto: '按节点自动 · 默认低档' },
+  { key: 'review', title: '审阅', hint: 'DAG 节点独立审阅', auto: '按节点自动 · 默认低档' },
   { key: 'coord', title: '调度会话', hint: '诊断、协调、派发' },
   { key: 'design', title: '设计会话', hint: 'PRD / Spec / DAG 规划', session: true },
   { key: 'normal', title: '普通会话', hint: '问答、分析、普通开发', session: true },
@@ -53,16 +59,30 @@ function heading(title, subtitle) {
   return head;
 }
 
+// 会话默认档位有效值：若设为 xhigh 但所选平台未配专家档，读/启动侧回退 heavy（与服务端 resolveSessionTiers 同口径）。
+export function effectiveDesignTier(draft, kind = 'design') {
+  const item = draft.sessions?.[kind];
+  if (!item) return { tier: kind === 'design' ? 'heavy' : 'standard', fellBack: false };
+  const hasXhigh = Boolean(String(draft.platforms?.[item.platform]?.xhigh || '').trim());
+  return item.tier === 'xhigh' && !hasXhigh ? { tier: 'heavy', fellBack: true } : { tier: item.tier, fellBack: false };
+}
+
 export function previewLines(data, draft) {
   const name = id => data.platforms.find(p => p.id === id)?.name || id || '未选择';
   const model = (id, tier) => formatModel(draft.platforms[id]?.[tier] || '平台默认');
   const pick = (id, tier) => `${name(id)} · ${model(id, tier)}`;
   if (!draft.enabled) return ['分档已关闭：所有工作沿用各平台默认模型。'];
   const { dev, review, coord } = draft.roles;
+  const design = draft.sessions.design;
+  const normal = draft.sessions.normal;
+  const { tier: designTier, fellBack: designFellBack } = effectiveDesignTier(draft, 'design');
+  const { tier: normalTier, fellBack: normalFellBack } = effectiveDesignTier(draft, 'normal');
+  const designNote = `${designFellBack ? '（未配专家档，回退高档）' : ''}${design.fallback ? `（限额时 → ${name(design.fallback)}）` : ''}`;
+  const normalNote = `${normalFellBack ? '（未配专家档，回退高档）' : ''}${normal.fallback ? `（限额时 → ${name(normal.fallback)}）` : ''}`;
   return [
     `小节点开发 → ${pick(dev.primary, 'light')}　|　${name(dev.primary)} 被频限时 → ${pick(dev.fallback, 'light')}`,
-    `普通审阅 → ${pick(review.primary, 'standard')}　|　资金/数据/安全节点审阅 → ${pick(review.primary, 'heavy')}`,
-    `调度会话 → ${pick(coord.primary, draft.sessions.coord.tier)}　|　新建设计会话 → ${pick(draft.sessions.design.platform, draft.sessions.design.tier)}${draft.sessions.design.fallback ? `（限额时 → ${name(draft.sessions.design.fallback)}）` : ''}　|　新建普通会话 → ${pick(draft.sessions.normal.platform, draft.sessions.normal.tier)}${draft.sessions.normal.fallback ? `（限额时 → ${name(draft.sessions.normal.fallback)}）` : ''}`,
+    `普通首轮审阅 → ${pick(review.primary, 'light')}　|　资金/数据/安全节点审阅 → ${pick(review.primary, 'heavy')}`,
+    `调度会话 → ${pick(coord.primary, draft.sessions.coord.tier)}　|　新建设计会话 → ${pick(design.platform, designTier)}${designNote}　|　新建普通会话 → ${pick(normal.platform, normalTier)}${normalNote}`,
   ];
 }
 
@@ -154,9 +174,10 @@ export function initAdmin({ api, toast }) {
 
   function platformPanel() {
     const panel = el('section', 'panel');
-    panel.append(heading('平台分档模型', '平台列表来自运行环境中已登记的 AI 执行者，新平台自动出现'));
-    const table = el('table', 'admin-grid'); const head = el('tr');
-    for (const text of ['平台', ...TIERS.map(([, label]) => label), '完全访问']) head.append(el('th', '', text));
+    panel.append(heading('平台分档模型', '平台列表来自运行环境中已登记的 AI 执行者，新平台自动出现；专家档为选填第四档'));
+    // tier-matrix：宽屏（min-width:601px）6 列定宽分栏 + 表头 nowrap；窄屏/鸿蒙外屏走 data-label 堆叠卡。
+    const table = el('table', 'admin-grid tier-matrix'); const head = el('tr');
+    for (const text of ['平台', ...ALL_TIERS.map(([, label]) => label), '完全访问']) head.append(el('th', '', text));
     table.append(el('thead')); table.tHead.append(head);
     const body = el('tbody');
     for (const platform of data.platforms) {
@@ -175,12 +196,13 @@ export function initAdmin({ api, toast }) {
       }
       if (platform.runtimeValidation) name.append(el('small', 'runtime-validation', `默认模型 · ${runtimeValidationSummary(platform.runtimeValidation.models[platform.defaultModel])}`));
       nameCell.append(name); tr.append(nameCell);
-      for (const [tier, label] of TIERS) {
-        const td = el('td'); const value = draft.platforms[platform.id]?.[tier] || '';
+      for (const [tier, label] of ALL_TIERS) {
+        const optional = tier === 'xhigh'; // 选填专家档：留空合法，不参与自动执行者/规则生成
+        const td = el('td', optional ? 'tier-optional' : ''); const value = draft.platforms[platform.id]?.[tier] || '';
         const setValue = next => change(d => { d.platforms[platform.id] = { ...(d.platforms[platform.id] || {}), [tier]: next }; });
-        if (platform.models && platform.modelStatus !== 'catalog-unavailable') td.append(select([['', '未配置'], ...modelChoiceOptions(platform)], value, { label: `${platform.name} ${label}`, onChange: setValue }));
+        if (platform.models && platform.modelStatus !== 'catalog-unavailable') td.append(select([['', optional ? '未配置（选填）' : '未配置'], ...modelChoiceOptions(platform)], value, { label: `${platform.name} ${label}`, onChange: setValue }));
         else {
-          const input = el('input'); input.value = value; input.placeholder = '未配置 = 平台默认'; input.setAttribute('aria-label', `${platform.name} ${label}`);
+          const input = el('input'); input.value = value; input.placeholder = optional ? '未配置 = 不启用专家档' : '未配置 = 平台默认'; input.setAttribute('aria-label', `${platform.name} ${label}`);
           input.addEventListener('change', () => setValue(input.value.trim())); td.append(input);
         }
         if (platform.runtimeValidation) td.append(el('small', 'runtime-validation', runtimeValidationSummary(platform.runtimeValidation.models[value] || { requestedModel: value })));
@@ -205,6 +227,7 @@ export function initAdmin({ api, toast }) {
       body.append(tr);
     }
     table.append(body); labelColumns(table); panel.append(table);
+    panel.append(el('p', 'subtle admin-foot', '专家档（选填）是独立于三档的可选第四档：留空不影响保存，也绝不生成专家档的自动开发/审阅执行者与规则；填了须先配齐三档（保存时校验）。配置后仅供设计/普通会话手动选用，未配专家档平台的设计会话自动回退高档。'));
     panel.append(el('p', 'subtle admin-foot', '完全访问默认开启，可按平台关闭；仅影响之后新建的普通会话和计划获批后的设计会话。工具权限仍由控制台权限矩阵检查并记录。'));
     return panel;
   }
@@ -277,13 +300,19 @@ export function initAdmin({ api, toast }) {
       if (row.auto) tierCell.append(el('span', 'pill auto', row.auto));
       else {
         const target = row.key === 'coord' ? draft.sessions.coord : draft.sessions[row.key];
-        tierCell.append(select(TIERS, target.tier, { label: `${row.title}档位`, onChange: v => change(d => { (row.key === 'coord' ? d.sessions.coord : d.sessions[row.key]).tier = v; }) }));
+        // 调度会话只认三档（受控调度执行者仅建 light/standard/heavy）；设计/普通会话可选专家档 xhigh。
+        const tierOptions = row.key === 'coord' ? TIERS : SESSION_TIER_OPTIONS;
+        tierCell.append(select(tierOptions, target.tier, { label: `${row.title}档位`, onChange: v => change(d => { (row.key === 'coord' ? d.sessions.coord : d.sessions[row.key]).tier = v; }) }));
+        // 设计/普通会话选 xhigh 但所选平台未配专家档：明示回退高档，不静默。
+        if ((row.key === 'design' || row.key === 'normal') && effectiveDesignTier(draft, row.key).fellBack) {
+          tierCell.append(el('small', 'tier-fallback-hint', `所选平台未配置专家档：新建${row.title}将回退高档（heavy）。`));
+        }
         markCell(tierCell, `sessions.${row.key}.tier`, tier => TIER_LABEL[tier] || tier);
       }
       tr.append(tierCell); body.append(tr);
     }
     table.append(body); labelColumns(table); panel.append(table);
-    panel.append(el('p', 'subtle admin-foot', '会话类改动只影响之后新建的会话，已打开的会话保持原平台和模型；主平台有在途频限绕行登记时，新建会话自动落到备用平台并在会话卡片标注（在途会话不迁移）。新建会话时也可以临时改选平台。Codex 带只读/工作区写沙箱；Claude Code、WorkBuddy 没有沙箱，靠控制台权限矩阵把越权操作转成会话内决策卡，由您决定。'));
+    panel.append(el('p', 'subtle admin-foot', '新建会话默认档位：设计会话为专家档 xhigh（所选平台未配专家档时回退高档）、普通会话为中档、调度会话为低档且只认三档。会话类改动只影响之后新建的会话，已打开的会话保持原平台和模型；主平台有在途频限绕行登记时，新建会话自动落到备用平台并在会话卡片标注（在途会话不迁移）。新建会话时也可以临时改选平台或单次改选模型档位。Codex 带只读/工作区写沙箱；Claude Code、WorkBuddy 没有沙箱，靠控制台权限矩阵把越权操作转成会话内决策卡，由您决定。'));
     return panel;
   }
 
@@ -291,7 +320,13 @@ export function initAdmin({ api, toast }) {
     const panel = el('section', 'panel');
     const head = heading('不会降档的情况'); head.append(el('span', 'lock', '主人 11-14 定')); panel.append(head);
     const list = el('ul', 'admin-floors');
-    for (const text of ['审阅至少中档；资金、数据、安全类节点开发至少中档、审阅高档；整合审阅固定高档。', '同一节点失败 3 次自动升一档；计划里可为单个节点指定档位（底线仍生效）。']) list.append(el('li', '', text));
+    // 2026-12-27 分档重定口径：敏感底线不变、取消按文件数推档、整合审阅按全链事实定档、高档理由门禁、失败升档绝不进 xhigh。
+    for (const text of [
+      '资金、数据、安全类敏感底线不变：此类节点开发至少中档、审阅高档。',
+      '取消按文件数推档：普通改动开发与审阅默认低档，按节点自动定档。',
+      '整合审阅按全链真实风险与跨端交互复杂度定档，不再固定高档；高档节点缺合法理由会被新版计划门禁拦截。',
+      '同一节点失败 3 次按失败证据升一档（仅能力缺口类）；计划里可为单个节点指定档位（底线仍生效），任何失败绝不自动进入专家档（xhigh）。',
+    ]) list.append(el('li', '', text));
     panel.append(list); return panel;
   }
 
@@ -326,7 +361,7 @@ export function initAdmin({ api, toast }) {
   }
 
   function previewPanel() {
-    const panel = el('section', 'panel'); panel.append(heading('派发预览', '保存前核对'));
+    const panel = el('section', 'panel'); panel.append(heading('派发预览', '保存前核对 · 含专家档回退口径'));
     const box = el('div', 'admin-preview'); box.id = 'admin-preview';
     for (const line of previewLines(data, draft)) box.append(el('div', '', line));
     panel.append(box); return panel;
@@ -452,7 +487,8 @@ export function initAdmin({ api, toast }) {
 
   async function submit() {
     saving = true; error = ''; rerender();
-    const platforms = Object.fromEntries(Object.entries(draft.platforms).filter(([, tiers]) => TIERS.some(([tier]) => String(tiers?.[tier] || '').trim())));
+    // 含选填 xhigh 在内的任一格有值即提交；「填了 xhigh 须先配齐三档」由服务端校验并给出明确错误。
+    const platforms = Object.fromEntries(Object.entries(draft.platforms).filter(([, tiers]) => ALL_TIERS.some(([tier]) => String(tiers?.[tier] || '').trim())));
     try {
       const result = await api('/api/admin/platform-models', { method: 'PUT', body: JSON.stringify({ ...draft, platforms, fullAccessByPlatform: draft.fullAccessByPlatform }) });
       saving = false;
@@ -483,7 +519,7 @@ export function suggestionChanges(draft, settings, reasons = {}) {
   const add = (key, was, next, why) => { if (next === undefined || next === null || next === '') return; marks[key] = { changed: (was || '') !== next, was: was || '', why: why || '' }; };
   for (const [id, tiers] of Object.entries(settings.platforms || {})) {
     if (!draft.platforms[id]) continue;
-    for (const [tier] of TIERS) add(`platforms.${id}.${tier}`, draft.platforms[id][tier], tiers[tier], reasons[`platforms.${id}.${tier}`] || reasons[`platforms.${id}`]);
+    for (const [tier] of ALL_TIERS) add(`platforms.${id}.${tier}`, draft.platforms[id][tier], tiers[tier], reasons[`platforms.${id}.${tier}`] || reasons[`platforms.${id}`]);
   }
   for (const [role, pair] of Object.entries(settings.roles || {})) for (const side of ['primary', 'fallback']) add(`roles.${role}.${side}`, draft.roles[role]?.[side], pair?.[side], reasons[`roles.${role}.${side}`]);
   for (const [kind, value] of Object.entries(settings.sessions || {})) for (const field of ['platform', 'tier']) add(`sessions.${kind}.${field}`, draft.sessions[kind]?.[field], value?.[field], reasons[`sessions.${kind}.${field}`]);

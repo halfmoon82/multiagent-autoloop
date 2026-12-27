@@ -116,7 +116,7 @@ try {
   await page.getByText('工具权限仍由控制台权限矩阵检查并记录', { exact: false }).waitFor();
   assert.equal(await page.locator('tr[data-platform="codex-full"]').count(), 1, 'Codex 平台以可写的 codex-full 为模板');
   assert.equal(await page.locator('tr[data-platform] .admin-name', { hasText: /留学辅导自愈|Codex 可写调度/ }).count(), 0, '执行者名不当平台显示');
-  assert.equal(await page.locator('tr[data-platform="gemini"] input').count(), 3, 'Gemini 读不到模型清单 → 三档手填');
+  assert.equal(await page.locator('tr[data-platform="gemini"] input').count(), 4, 'Gemini 读不到模型清单 → 三档必填 + 专家档选填手填');
   // 首次进入：开关显示真实状态（关闭），表中预填建议值
   await page.locator('.pill.off', { hasText: '已关闭' }).waitFor();
   assert.equal(await page.getByLabel('WorkBuddy AI 便宜档').inputValue(), 'hy3');
