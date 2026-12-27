@@ -7,10 +7,16 @@
  * - 纯函数/薄适配层，不直接启动进程。
  * - 代理未就绪、异常或健康检查超时时，自动降级为原样直连并标注 degraded。
  * - 未支持宿主（如 WorkBuddy）透传直连不报错。
- * - 兼容用户原有中转地址串联（保留已有 OPENAI_BASE_URL / ANTHROPIC_BASE_URL 等）。
+ * - 兼容用户原有中转地址串联：原值原样拼在 /bili/ 之后，绝不下发裸代理地址。
+ * - 会话标识经上游请求侧真实认可的 x-acp-session 请求头传递（上游 0.1.219 实证：
+ *   x-bili-session 只是响应头，请求侧默认头为 sessionHeader ?? "x-acp-session"），
+ *   不再伪造上游不读的自造变量。
  */
 
 import { isSessionWired } from './manager.mjs';
+
+// 上游 billion-context 请求侧默认会话请求头（env.ACP_SESSION_HEADER ?? fileConfig.sessionHeader ?? "x-acp-session"）
+export const ACP_SESSION_HEADER = 'x-acp-session';
 
 // ─── 宿主类型常量 ───────────────────────────────────────────────────────────
 
@@ -30,45 +36,54 @@ export const SUPPORTED_HOSTS = Object.freeze([HOST_CODEX, HOST_CLAUDE, HOST_ANTI
  * @property {object} env - 最终环境变量（已合并代理或直连）
  * @property {object|null} proxyConfig - 代理配置（仅 wired=true 时有值）
  * @property {string} host - 宿主类型
+ * @property {string|null} sessionId - 会话标识
+ * @property {object} headers - 会话请求头映射（已接线且有 sessionId 时为 { 'x-acp-session': '<id>' }，否则 {}），
+ *   供 Codex/Antigravity/调度侧程序化透传，不污染宿主环境变量
+ * @property {number} healthTimeoutMs - 健康检查超时（受 800ms 上限约束）
  */
 
 // ─── 代理环境变量构造 ───────────────────────────────────────────────────────
 
 /**
- * 为指定宿主构造代理环境变量。
+ * 各宿主的目标环境变量名、官方默认上游地址、会话标识自定义头变量名。
  *
- * 各宿主使用不同的变量名指向本机隔离代理：
- * - Codex: OPENAI_BASE_URL / OPENAI_API_BASE（兼容旧版）
- * - Claude: ANTHROPIC_BASE_URL
- * - Antigravity: AGY_LLM_GATEWAY_URL（复用现有中转变量名）
- *
- * @param {string} host - 宿主类型
- * @param {object} proxyInfo - 代理信息 { host, port, sessionId }
- * @param {object} baseEnv - 基础环境变量
- * @returns {object} 合并后的环境变量
+ * Spec §1.1：三宿主统一使用 <proxyOrigin>/bili/<上游地址> 格式包装上游地址，
+ * 严禁输出裸 <proxyOrigin>。
  */
-// 各宿主指向本机代理的环境变量名，以及可用于串联的上游中转变量名（Spec §1.1）
-const HOST_TARGET_ENV_KEYS = Object.freeze({
-  [HOST_CODex]: ['OPENAI_BASE_URL', 'OPENAI_API_BASE'],
-  [HOST_CLAUDE]: ['ANTHROPIC_BASE_URL'],
-  [HOST_ANTIGRAVITY]: ['AGY_LLM_GATEWAY_URL'],
+const HOST_CONFIG = Object.freeze({
+  [HOST_CODex]: {
+    targetEnvKeys: ['OPENAI_BASE_URL', 'OPENAI_API_BASE'],
+    defaultUpstream: 'https://api.openai.com/v1',
+    customHeaderEnv: null, // Codex 无官方自定义头变量
+  },
+  [HOST_CLAUDE]: {
+    targetEnvKeys: ['ANTHROPIC_BASE_URL'],
+    defaultUpstream: 'https://api.anthropic.com',
+    customHeaderEnv: 'ANTHROPIC_CUSTOM_HEADERS', // Claude Code 官方自定义头变量
+  },
+  [HOST_ANTIGRAVITY]: {
+    targetEnvKeys: ['CLOUD_CODE_URL'],
+    defaultUpstream: 'https://daily-cloudcode-pa.googleapis.com',
+    customHeaderEnv: null, // Antigravity 无官方自定义头变量
+  },
 });
 
 /**
  * 提取用户原有的上游中转地址（Spec §1.1 兼容串联）。
  *
- * 用户可能把中转地址配在 OPENAI_BASE_URL / OPENAI_API_BASE / ANTHROPIC_BASE_URL /
- * AGY_LLM_GATEWAY_URL 中任一变量。接线代理后必须把原值保留到
- * BILLION_CONTEXT_UPSTREAM_URL，否则原有中转地址会被静默丢弃。
+ * 用户可能把中转地址配在宿主对应的目标环境变量中。接线代理后
+ * 原值须原样拼在 /bili/ 之后，确保原有中转地址不被静默丢弃。
  *
+ * @param {string} host
  * @param {object} baseEnv
  * @returns {string|null}
  */
-function extractUpstreamUrl(host, baseEnv = {}, proxyUrl = null) {
-  const hostKeys = HOST_TARGET_ENV_KEYS[host] || [];
-  for (const key of hostKeys) {
+function extractUpstreamUrl(host, baseEnv = {}) {
+  const cfg = HOST_CONFIG[host];
+  if (!cfg) return null;
+  for (const key of cfg.targetEnvKeys) {
     const value = baseEnv[key];
-    if (typeof value === 'string' && value.trim() && value.trim() !== proxyUrl) {
+    if (typeof value === 'string' && value.trim()) {
       return value.trim();
     }
   }
@@ -76,35 +91,84 @@ function extractUpstreamUrl(host, baseEnv = {}, proxyUrl = null) {
 }
 
 /**
+ * 构造会话标识相关环境变量。
+ *
+ * 上游 billion-context 请求侧经 x-acp-session 请求头读取会话标识
+ * （x-bili-session 只是上游响应头，请求侧不读；也不存在 BILI_SESSION_HEADER_* 变量），
+ * 因此只走宿主官方自定义头通道（如 Claude Code 的 ANTHROPIC_CUSTOM_HEADERS，
+ * 多个头以换行符 \n 分隔），不注入任何上游不读的自造变量。
+ *
  * @param {string} host
- * @param {object} proxyInfo - { host, port, sessionId, upstreamUrl }
+ * @param {string|null} sessionId
+ * @param {object} env - 将被就地修改的环境变量对象
+ */
+function applySessionHeaders(host, sessionId, env) {
+  if (!sessionId) return;
+
+  // 宿主支持的自定义头通道：Claude Code 官方 ANTHROPIC_CUSTOM_HEADERS（\n 分隔多值）
+  const cfg = HOST_CONFIG[host];
+  if (cfg?.customHeaderEnv) {
+    const headerPair = `${ACP_SESSION_HEADER}: ${sessionId}`;
+    const existing = typeof env[cfg.customHeaderEnv] === 'string' ? env[cfg.customHeaderEnv].trim() : '';
+    const alreadySet = existing
+      .split('\n')
+      .some(line => line.trim().toLowerCase().startsWith(`${ACP_SESSION_HEADER}:`));
+    if (alreadySet) {
+      // 已含同名头，避免重复追加
+      return;
+    }
+    // 已有自定义头时以 \n 拼接追加，不覆盖
+    env[cfg.customHeaderEnv] = existing ? `${existing}\n${headerPair}` : headerPair;
+  }
+}
+
+/**
+ * 构造 WiringResult.headers：已接线且有 sessionId 时输出上游真实会话请求头映射。
+ *
+ * @param {string|null} sessionId
+ * @returns {object}
+ */
+function buildSessionHeaders(sessionId) {
+  return sessionId ? { [ACP_SESSION_HEADER]: String(sessionId) } : {};
+}
+
+/**
+ * @param {string} host
+ * @param {object} proxyInfo - { host, port, sessionId, proxyUrl, upstreamUrl }
  * @param {object} baseEnv
  * @returns {{ env: object, upstreamUrl: string|null }}
  */
 function buildProxyEnv(host, proxyInfo, baseEnv) {
   const { host: proxyHost = '127.0.0.1', port, sessionId } = proxyInfo;
-  const proxyUrl = `http://${proxyHost}:${port}`;
+  // 复用 manager 暴露的实际 proxyUrl，不再写死端口
+  const proxyOrigin = (typeof proxyInfo.proxyUrl === 'string' && proxyInfo.proxyUrl.trim())
+    ? proxyInfo.proxyUrl.trim().replace(/\/+$/, '')
+    : `http://${proxyHost}:${port}`;
   const env = { ...baseEnv };
 
-  // 会话级隔离标识（Spec §4.3 并发会话隔离）
-  if (sessionId) {
-    env.BILLION_CONTEXT_SESSION_ID = String(sessionId);
-  }
-
-  // 原有中转地址串联：原值优先取 proxyInfo.upstreamUrl，否则按当前宿主从 baseEnv 提取
+  // 原有中转地址串联：优先取 proxyInfo.upstreamUrl，否则按当前宿主从 baseEnv 提取
+  const cfg = HOST_CONFIG[host];
   const upstreamUrl = (typeof proxyInfo.upstreamUrl === 'string' && proxyInfo.upstreamUrl.trim())
     ? proxyInfo.upstreamUrl.trim()
-    : extractUpstreamUrl(host, baseEnv, proxyUrl);
-  if (upstreamUrl) {
-    env.BILLION_CONTEXT_UPSTREAM_URL = upstreamUrl;
-  }
+    : extractUpstreamUrl(host, baseEnv);
 
-  const targetKeys = HOST_TARGET_ENV_KEYS[host] || [];
+  // 统一格式：<proxyOrigin>/bili/<上游地址>，严禁输出裸 <proxyOrigin>；
+  // 防重复包装：上游地址已以 <proxyOrigin>/bili/ 开头时直接使用，不再二次嵌套
+  const effectiveUpstream = upstreamUrl || cfg?.defaultUpstream || '';
+  const wrappedUrl = upstreamUrl && upstreamUrl.startsWith(`${proxyOrigin}/bili/`)
+    ? upstreamUrl
+    : `${proxyOrigin}/bili/${effectiveUpstream}`;
+
+  const targetKeys = cfg?.targetEnvKeys || [];
   for (const key of targetKeys) {
-    env[key] = proxyUrl;
+    env[key] = wrappedUrl;
   }
 
-  return { env, upstreamUrl };
+  // 会话标识：经上游请求侧真实认可的 x-acp-session 头传递（Claude 宿主），
+  // 不注入上游不读的自造变量
+  applySessionHeaders(host, sessionId, env);
+
+  return { env, upstreamUrl: upstreamUrl || null };
 }
 
 /**
@@ -187,6 +251,11 @@ export function buildSessionWiring({
   const normalizedHost = String(host || '').toLowerCase().trim();
   const isSupported = SUPPORTED_HOSTS.includes(normalizedHost);
 
+  // healthTimeoutMs 约束：受 800ms 硬上限，非法值回退默认 800ms
+  const clampedTimeout = (Number.isFinite(healthTimeoutMs) && healthTimeoutMs > 0)
+    ? Math.min(healthTimeoutMs, 800)
+    : 800;
+
   // 未支持宿主：直接透传直连，不报错
   if (!isSupported) {
     return {
@@ -196,6 +265,9 @@ export function buildSessionWiring({
       env: buildDirectEnv(baseEnv),
       proxyConfig: null,
       host: normalizedHost,
+      sessionId: null,
+      headers: {},
+      healthTimeoutMs: clampedTimeout,
     };
   }
 
@@ -204,7 +276,7 @@ export function buildSessionWiring({
     config,
     sessionKind,
     proxyHealth,
-    healthTimeoutMs,
+    healthTimeoutMs: clampedTimeout,
   });
 
   if (!shouldWire) {
@@ -215,6 +287,9 @@ export function buildSessionWiring({
       env: buildDirectEnv(baseEnv),
       proxyConfig: null,
       host: normalizedHost,
+      sessionId: proxyInfo?.sessionId || null,
+      headers: {},
+      healthTimeoutMs: clampedTimeout,
     };
   }
 
@@ -228,16 +303,20 @@ export function buildSessionWiring({
       env: buildDirectEnv(baseEnv),
       proxyConfig: null,
       host: normalizedHost,
+      sessionId: proxyInfo?.sessionId || null,
+      headers: {},
+      healthTimeoutMs: clampedTimeout,
     };
   }
 
   // 接线：构造代理环境。buildProxyEnv 返回 { env, upstreamUrl }，
   // 必须解构，否则 result.env 会变成包装对象而非环境变量映射。
   const { env, upstreamUrl } = buildProxyEnv(normalizedHost, { ...(proxyInfo || {}), port: portNum }, baseEnv);
+  const sessionIdOut = proxyInfo?.sessionId || null;
   const proxyConfig = {
     host: proxyInfo?.host || '127.0.0.1',
     port: portNum,
-    sessionId: proxyInfo?.sessionId || null,
+    sessionId: sessionIdOut,
     upstreamUrl,
   };
 
@@ -248,6 +327,10 @@ export function buildSessionWiring({
     env,
     proxyConfig,
     host: normalizedHost,
+    sessionId: sessionIdOut,
+    // 供 Codex/Antigravity/调度侧程序化透传请求头，不污染环境变量
+    headers: buildSessionHeaders(sessionIdOut),
+    healthTimeoutMs: clampedTimeout,
   };
 }
 

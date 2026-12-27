@@ -24,6 +24,7 @@ import {
   saveConfig,
   isSessionWired,
   createProxyManager,
+  registerProxyShutdownHooks,
   installBillionContext,
   uninstallBillionContext,
   readStatusSnapshot,
@@ -629,7 +630,12 @@ describe('billion-context 跨宿主接线', () => {
     assert.equal(result.degraded, false);
     assert.ok(result.env.OPENAI_BASE_URL.includes('8080'));
     assert.ok(result.env.OPENAI_API_BASE.includes('8080'));
-    assert.equal(result.env.BILLION_CONTEXT_SESSION_ID, 'sess-1');
+    // P1-3：会话标识经上游请求侧真实认可的 x-acp-session 头传递（Codex 无官方自定义头变量，
+    // 通过 result.headers 程序化透传），不再伪造上游不读的自造变量
+    assert.deepEqual(result.headers, { 'x-acp-session': 'sess-1' });
+    assert.equal(result.env.BILI_SESSION_HEADER_NAME, undefined);
+    assert.equal(result.env.BILI_SESSION_HEADER_VALUE, undefined);
+    assert.equal(result.env.BILLION_CONTEXT_SESSION_ID, undefined);
   });
 
   it('Claude 接线应设置 ANTHROPIC_BASE_URL', () => {
@@ -646,7 +652,7 @@ describe('billion-context 跨宿主接线', () => {
     assert.ok(result.env.ANTHROPIC_BASE_URL.includes('9090'));
   });
 
-  it('Antigravity 接线应设置 AGY_LLM_GATEWAY_URL', () => {
+  it('Antigravity 接线应设置 CLOUD_CODE_URL', () => {
     const result = buildSessionWiring({
       host: 'antigravity',
       config: baseConfig,
@@ -657,7 +663,7 @@ describe('billion-context 跨宿主接线', () => {
     });
 
     assert.equal(result.wired, true);
-    assert.ok(result.env.AGY_LLM_GATEWAY_URL.includes('7070'));
+    assert.ok(result.env.CLOUD_CODE_URL.includes('7070'));
   });
 
   it('未支持宿主应透传直连', () => {
@@ -912,10 +918,15 @@ describe('billion-context 安全与健壮性回归', () => {
       await manager.start();
       assert.ok(capturedArgs.includes('--host'));
       assert.ok(capturedArgs.includes('127.0.0.1'));
-      assert.ok(capturedArgs.includes('--no-update'));
+      // 上游实证（billion-context@0.1.219）：仅 --no-auto-update 被识别（等价注入 ACP_AUTO_UPDATE=0），
+      // --no-update/--no-telemetry 不存在于上游 CLI，未知参数会被 exit(2) 拒绝
+      assert.ok(capturedArgs.includes('--no-auto-update'));
+      assert.ok(!capturedArgs.includes('--no-update'));
+      assert.ok(!capturedArgs.includes('--no-telemetry'));
       assert.equal(capturedEnv.AGENT_AUTOLOOP_OWNER_KEY, undefined);
       assert.equal(capturedEnv.AGENT_AUTOLOOP_DEVICE_TOKEN, undefined);
       assert.equal(capturedEnv.HTTPS_PROXY, 'http://127.0.0.1:7890');
+      assert.equal(capturedEnv.ACP_AUTO_UPDATE, '0');
       assert.equal(capturedEnv.BILLION_CONTEXT_NO_UPDATE, '1');
       await manager.stop();
     } finally {
@@ -977,10 +988,16 @@ describe('billion-context 安全与健壮性回归', () => {
       baseEnv: { ANTHROPIC_BASE_URL: 'https://claude-relay.example.com' },
     });
     assert.equal(w1.wired, true);
-    assert.equal(w1.env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:9091');
-    assert.equal(w1.env.BILLION_CONTEXT_UPSTREAM_URL, 'https://claude-relay.example.com');
+    // P1-3：原值原样拼在 /bili/ 之后，而非写入上游不读的 BILLION_CONTEXT_UPSTREAM_URL
+    assert.equal(
+      w1.env.ANTHROPIC_BASE_URL,
+      'http://127.0.0.1:9091/bili/https://claude-relay.example.com',
+    );
+    assert.equal(w1.env.BILLION_CONTEXT_UPSTREAM_URL, undefined);
     assert.equal(w1.proxyConfig.upstreamUrl, 'https://claude-relay.example.com');
-    assert.notEqual(w1.env.BILLION_CONTEXT_SESSION_ID, w2.env.BILLION_CONTEXT_SESSION_ID);
+    assert.deepEqual(w1.headers, { 'x-acp-session': 'sess-a' });
+    assert.deepEqual(w2.headers, { 'x-acp-session': 'sess-b' });
+    assert.notEqual(w1.headers['x-acp-session'], w2.headers['x-acp-session']);
 
     const badPort = buildSessionWiring({
       host: 'codex',
@@ -1031,6 +1048,546 @@ describe('billion-context 安全与健壮性回归', () => {
       assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ─── 返工第1批：P1/P2 阻断项（上游契约 billion-context@0.1.219 已实证核实）────
+//
+// 实证事实（npm pack billion-context@0.1.219 解包 + 运行验证）：
+// - bin 为 `bili` → dist/index.js，npm 安装后真实可执行路径 node_modules/.bin/bili；
+// - CLI 仅识别 --no-auto-update（等价注入 ACP_AUTO_UPDATE=0）；未知 -- 参数一律 exit(2)；
+//   --no-update/--no-telemetry 不存在于上游；
+// - 健康端点 /__bili/health（HEALTH_PATH 常量），默认端口 8787（env ACP_PORT/PORT）；
+// - 代理转发自定义上游 URL 精确格式：http://127.0.0.1:<bili端口>/bili/<上游URL>，
+//   如 ANTHROPIC_BASE_URL=http://localhost:8787/bili/http://127.0.0.1:3425、
+//   OPENAI_BASE_URL=http://localhost:8787/bili/http://127.0.0.1:3425/v1、
+//   Antigravity 走 CLOUD_CODE_URL 的 /bili/ 重写（真实默认上游 daily-cloudcode-pa.googleapis.com）；
+// - 会话标识经上游请求侧真实认可的 x-acp-session 请求头传递（x-bili-session 只是响应头）。
+
+describe('billion-context manager 返工（P1/P2 阻断项）', () => {
+  let tempDir;
+
+  beforeEach(() => {
+    tempDir = makeTempDir();
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('P1-1 启动应指向 node_modules/.bin/bili 且仅携带上游认可参数（未知参数替身 exit 2）', async () => {
+    const { execFileSync } = await import('node:child_process');
+    // 替身：模仿上游 parseArgs 行为——未知 --xxx 参数 exit(2)，认可参数则存活
+    const binDir = path.join(tempDir, 'node_modules', '.bin');
+    mkdirSync(binDir, { recursive: true });
+    const standin = path.join(binDir, 'bili');
+    writeFileSync(standin, [
+      '#!/usr/bin/env node',
+      "const KNOWN = new Set(['--host', '--port', '--no-auto-update', '--auto-restart-on-update', '--debug']);",
+      'const args = process.argv.slice(2);',
+      "for (const a of args) { if (a.startsWith('--') && a.includes('=') === false && !KNOWN.has(a)) { console.error('standin: unknown option ' + a); process.exit(2); } }",
+      "console.log('STANDIN-OK');",
+    ].join('\n'), { mode: 0o755 });
+
+    let captured = null;
+    const manager = createProxyManager({
+      pluginDir: tempDir,
+      port: 18971,
+      spawnFn: (bin, args, opts) => {
+        captured = { bin, args, opts };
+        return makeFakeChild();
+      },
+      processKillFn: () => true,
+      healthCheckFn: async () => makeHealthyProxy(),
+    });
+    await manager.start();
+
+    // bin 必须是 npm 真实布局的可执行路径
+    assert.equal(captured.bin, path.join(tempDir, 'node_modules', '.bin', 'bili'));
+    // 仅上游认可参数：--no-auto-update 存在，--no-update/--no-telemetry 不得出现
+    assert.ok(captured.args.includes('--no-auto-update'));
+    assert.ok(!captured.args.includes('--no-update'));
+    assert.ok(!captured.args.includes('--no-telemetry'));
+    // 替身按上游契约：manager 参数组合须 exit 0，未知参数须 exit 2
+    const out = execFileSync(process.execPath, [standin, ...captured.args], { encoding: 'utf8' });
+    assert.ok(out.includes('STANDIN-OK'));
+    assert.throws(
+      () => execFileSync(process.execPath, [standin, '--no-update'], { encoding: 'utf8' }),
+      (err) => err.status === 2,
+    );
+    await manager.stop();
+  });
+
+  it('P1-2 child error(ENOENT) 不得崩溃宿主进程，应降级 degraded 并携带原因', async () => {
+    const manager = createProxyManager({
+      pluginDir: tempDir,
+      spawnFn: () => {
+        // 模拟 npm 布局缺失时的异步 spawn error（ENOENT）
+        const c = new EventEmitter();
+        c.pid = undefined;
+        setTimeout(() => {
+          const err = new Error('spawn node_modules/.bin/bili ENOENT');
+          err.code = 'ENOENT';
+          c.emit('error', err);
+        }, 5);
+        return c;
+      },
+      processKillFn: () => true,
+    });
+    // 不得抛出/崩溃：start 必须正常返回 degraded
+    const result = await manager.start();
+    assert.equal(result.alreadyRunning, false);
+    assert.equal(result.health.status, 'degraded');
+    assert.ok(/ENOENT/i.test(String(result.health.reason)));
+    assert.equal(manager.getPid(), null);
+    // 后续健康检查须保持 degraded 且保留错误原因，而非误报 stopped
+    const later = await manager.checkHealth();
+    assert.equal(later.status, 'degraded');
+    assert.ok(/ENOENT/i.test(String(later.reason)));
+  });
+
+  it('P1-2 child spawnFn 同步抛错（ENOENT）同样不得崩溃宿主进程', async () => {
+    const manager = createProxyManager({
+      pluginDir: tempDir,
+      spawnFn: () => {
+        const err = new Error('spawn ENOENT');
+        err.code = 'ENOENT';
+        throw err;
+      },
+      processKillFn: () => true,
+    });
+    const result = await manager.start();
+    assert.equal(result.health.status, 'degraded');
+    assert.ok(/ENOENT/i.test(String(result.health.reason)));
+    assert.equal(manager.getPid(), null);
+  });
+
+  it('P1-4 子进程输出 >200KB 不得阻塞且应正常退出', async () => {
+    const { spawn: realSpawn } = await import('node:child_process');
+    // 向 stdout/stderr 各写 4×64KB（>200KB/流）后 exit 0：
+    // 若 manager 以 pipe 持有输出又不排空，子进程会卡死在管道满上永不退出
+    const flood = "const c='x'.repeat(64*1024);let n=0;const t=setInterval(()=>{process.stdout.write(c);process.stderr.write(c);if(++n>=4){clearInterval(t);process.exit(0);}},10);";
+    let childRef = null;
+    let capturedStdio = null;
+    const manager = createProxyManager({
+      pluginDir: tempDir,
+      healthCheckFn: async () => makeHealthyProxy(),
+      shutdownGraceMs: 100,
+      spawnFn: (bin, args, opts) => {
+        capturedStdio = opts.stdio;
+        childRef = realSpawn(process.execPath, ['-e', flood], opts);
+        return childRef;
+      },
+    });
+    await manager.start();
+    // 不得以"pipe 且不排空"的方式持有输出管道（ignore 或显式排空均可，此处断言 ignore 布局）
+    assert.ok(
+      capturedStdio === 'ignore' || (Array.isArray(capturedStdio) && capturedStdio[1] === 'ignore' && capturedStdio[2] === 'ignore'),
+      `子进程 stdio 应为 ignore 而非未排空的 pipe，实际：${JSON.stringify(capturedStdio)}`,
+    );
+    const exited = await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), 8000);
+      childRef.once('exit', () => { clearTimeout(timer); resolve(true); });
+    });
+    assert.equal(exited, true, '子进程输出 >200KB 后应正常退出而非卡死');
+    await manager.stop();
+  });
+
+  it('P2-1 exit 回调应校验子进程身份，旧 exit 不得清空新 child', async () => {
+    const child1 = makeFakeChild();
+    const child2 = makeFakeChild();
+    let n = 0;
+    const byPid = new Map([[child1.pid, child1], [child2.pid, child2]]);
+    const manager = createProxyManager({
+      pluginDir: tempDir,
+      spawnFn: () => (n++ === 0 ? child1 : child2),
+      healthCheckFn: async () => makeHealthyProxy(),
+      shutdownGraceMs: 0,
+      processKillFn: (pid, signal) => {
+        const c = byPid.get(pid);
+        if (!c) return true;
+        if (signal === 0) {
+          if (c._killed) { const e = new Error('ESRCH'); e.code = 'ESRCH'; throw e; }
+          return true;
+        }
+        if (signal === 'SIGTERM' || signal === 'SIGKILL') c._killed = true;
+        return true;
+      },
+    });
+    await manager.start();
+    assert.equal(manager.getPid(), child1.pid);
+    // SIGKILL 后假子进程 10ms 后异步发 exit；restart 立即完成，
+    // 因此旧 exit 到达时当前 child 已是 child2 —— 不得被清空
+    child1.kill('SIGKILL');
+    await manager.restart();
+    assert.equal(manager.getPid(), child2.pid);
+    await new Promise((r) => setTimeout(r, 80)); // 等旧 exit 事件落地
+    assert.equal(manager.getPid(), child2.pid, '旧子进程的 exit 不得清空新 child');
+    await manager.stop();
+  });
+
+  // 启动一个真正忽略 SIGTERM 的子进程，并等待其就绪握手（避免信号先于处理器注册到达的竞态）
+  function spawnSigtermIgnoreChild(realSpawn) {
+    const child = realSpawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); process.stdout.write('READY'); setInterval(() => {}, 1000);"], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const ready = new Promise((resolve, reject) => {
+      let buf = '';
+      const timer = setTimeout(() => reject(new Error('子进程未在 5s 内就绪')), 5000);
+      child.stdout.on('data', (d) => {
+        buf += String(d);
+        if (buf.includes('READY')) { clearTimeout(timer); resolve(); }
+      });
+      child.once('exit', () => { clearTimeout(timer); reject(new Error('子进程提前退出')); });
+    });
+    return { child, ready };
+  }
+
+  it('P2-1 stop 在 SIGTERM 被忽略后应 SIGKILL 并等待进程真实退出', async () => {
+    const { spawn: realSpawn } = await import('node:child_process');
+    const { child, ready } = spawnSigtermIgnoreChild(realSpawn);
+    const manager = createProxyManager({
+      pluginDir: tempDir,
+      shutdownGraceMs: 150,
+      healthCheckFn: async () => makeHealthyProxy(),
+      spawnFn: () => child,
+    });
+    await manager.start();
+    await ready;
+    const pid = manager.getPid();
+    assert.ok(Number.isInteger(pid) && pid > 0);
+    await manager.stop();
+    // stop 返回后进程必须已真实退出（SIGKILL 后等待退出确认）
+    let dead = false;
+    for (let i = 0; i < 50 && !dead; i++) {
+      try { process.kill(pid, 0); } catch (e) { if (e.code === 'ESRCH') { dead = true; break; } }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(dead, 'SIGKILL 后子进程应真实退出');
+  });
+
+  it('P2-1 process exit 钩子应同步 SIGKILL 回收子进程防孤儿', async () => {
+    const { spawn: realSpawn } = await import('node:child_process');
+    let childRef = null;
+    const manager = createProxyManager({
+      pluginDir: tempDir,
+      healthCheckFn: async () => makeHealthyProxy(),
+      // 忽略 SIGTERM：异步 stop 宽限路径无法在退出阶段完成，唯有同步 SIGKILL 可靠
+      spawnFn: () => {
+        childRef = realSpawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], { stdio: 'ignore' });
+        return childRef;
+      },
+    });
+    await manager.start();
+    const pid = manager.getPid();
+    const hooks = registerProxyShutdownHooks({ proxyManager: manager });
+    try {
+      const exitListeners = process.listeners('exit');
+      const exitHandler = exitListeners[exitListeners.length - 1];
+      exitHandler(); // 模拟进程退出（同步阶段，异步回收不会执行）
+      let dead = false;
+      for (let i = 0; i < 50 && !dead; i++) {
+        try { process.kill(pid, 0); } catch (e) { if (e.code === 'ESRCH') { dead = true; break; } }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.ok(dead, 'exit 钩子应同步 SIGKILL 子进程，不留孤儿');
+    } finally {
+      hooks.detach();
+    }
+  });
+
+  it('P2-2 注册 SIGTERM/SIGINT 钩子后收到 SIGTERM 应清理子进程且进程正常退出（不吞信号）', async () => {
+    const { spawn: realSpawn } = await import('node:child_process');
+    const managerUrl = new URL('../src/plugins/billion-context/manager.mjs', import.meta.url).href;
+    const script = [
+      `import { createProxyManager, registerProxyShutdownHooks } from ${JSON.stringify(managerUrl)};`,
+      `import { spawn } from 'node:child_process';`,
+      `const manager = createProxyManager({`,
+      `  pluginDir: ${JSON.stringify(tempDir)},`,
+      `  spawnFn: () => spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' }),`,
+      `});`,
+      `await manager.start();`,
+      `registerProxyShutdownHooks({ proxyManager: manager });`,
+      `console.log('HOOKS-READY', manager.getPid());`,
+    ].join('\n');
+    const proc = realSpawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+    try {
+      const innerPid = await new Promise((resolve, reject) => {
+        let buf = '';
+        const timer = setTimeout(() => reject(new Error('子脚本未在 10s 内就绪')), 10000);
+        proc.stdout.on('data', (d) => {
+          buf += String(d);
+          const m = buf.match(/HOOKS-READY (\d+)/);
+          if (m) { clearTimeout(timer); resolve(Number(m[1])); }
+        });
+        proc.once('exit', () => { clearTimeout(timer); reject(new Error('子脚本提前退出')); });
+      });
+      proc.kill('SIGTERM');
+      const result = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('SIGTERM 后子进程 8s 未退出（信号被吞）')), 8000);
+        proc.once('exit', (code, signal) => { clearTimeout(timer); resolve({ code, signal }); });
+      });
+      // 不吞信号：进程应以 SIGTERM 默认语义终止（信号退出而非 code 0）
+      assert.equal(result.signal, 'SIGTERM');
+      // 收到信号时代理子进程已被清理
+      let innerDead = false;
+      for (let i = 0; i < 50 && !innerDead; i++) {
+        try { process.kill(innerPid, 0); } catch (e) { if (e.code === 'ESRCH') { innerDead = true; break; } }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.ok(innerDead, 'SIGTERM 清理后代理子进程应已回收');
+    } finally {
+      try { proc.kill('SIGKILL'); } catch { /* 已退出 */ }
+    }
+  });
+
+  it('P2-3 默认健康检查应真实探测 /__bili/health：仅 HTTP 200 健康，非200/拒连降级，并暴露 port/proxyUrl', async () => {
+    const http = await import('node:http');
+    let mode = 'ok';
+    const server = http.createServer((req, res) => {
+      if (req.url === '/__bili/health') {
+        if (mode === 'ok') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end('{"ok":true,"bili":true}');
+        } else {
+          res.writeHead(503, { 'content-type': 'application/json' });
+          res.end('{"ok":false,"status":"startup-failed"}');
+        }
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    const fake = makeFakeChild();
+    const manager = createProxyManager({
+      pluginDir: tempDir,
+      port,
+      spawnFn: () => fake,
+      processKillFn: makeFakeProcessKill(fake),
+      // 不注入 healthCheckFn：走默认实现
+    });
+    try {
+      // 200 → healthy，且暴露实际端口与代理 URL
+      const r1 = await manager.start();
+      assert.equal(r1.health.status, 'healthy');
+      assert.equal(r1.health.port, port);
+      assert.ok(String(r1.health.proxyUrl).includes(`:${port}`));
+      // 非 200 → degraded
+      mode = 'fail';
+      const r2 = await manager.checkHealth();
+      assert.equal(r2.status, 'degraded');
+      assert.ok(/503/.test(String(r2.reason)));
+      // 端口拒连 → degraded
+      await new Promise((r) => server.close(r));
+      const r3 = await manager.checkHealth();
+      assert.equal(r3.status, 'degraded');
+      assert.ok(String(r3.reason).length > 0);
+      // 状态快照应携带实际端口/代理 URL
+      const snap = readStatusSnapshot({ pluginDir: tempDir, proxyManager: manager });
+      assert.equal(snap.proxyHealth.port, port);
+      assert.ok(String(snap.proxyHealth.proxyUrl).includes(`:${port}`));
+    } finally {
+      try { server.close(); } catch { /* 已关闭 */ }
+    }
+  });
+
+  it('P1-3 三宿主接线应串联 <proxyOrigin>/bili/<上游地址>，绝不下发裸代理地址', () => {
+    const cfg = { ...defaultConfig(), installed: true, enabled: true, applyToUserSessions: true, applyToBackgroundTasks: true };
+    const healthy = { status: 'healthy' };
+    const proxyInfo = { host: '127.0.0.1', port: 18787, sessionId: 'sess-x' };
+
+    // 无自定义地址 → 各宿主官方默认上游
+    const codex = buildSessionWiring({
+      host: 'codex', config: cfg, sessionKind: 'userSession',
+      proxyHealth: healthy, proxyInfo, baseEnv: {},
+    });
+    assert.equal(codex.wired, true);
+    assert.equal(
+      codex.env.OPENAI_BASE_URL,
+      'http://127.0.0.1:18787/bili/https://api.openai.com/v1',
+      'Codex 必须串联官方默认上游，严禁裸代理地址',
+    );
+    assert.equal(
+      codex.env.OPENAI_API_BASE,
+      'http://127.0.0.1:18787/bili/https://api.openai.com/v1',
+    );
+
+    const claude = buildSessionWiring({
+      host: 'claude', config: cfg, sessionKind: 'userSession',
+      proxyHealth: healthy, proxyInfo, baseEnv: {},
+    });
+    assert.equal(
+      claude.env.ANTHROPIC_BASE_URL,
+      'http://127.0.0.1:18787/bili/https://api.anthropic.com',
+    );
+
+    const agy = buildSessionWiring({
+      host: 'antigravity', config: cfg, sessionKind: 'backgroundTask',
+      proxyHealth: healthy, proxyInfo, baseEnv: {},
+    });
+    assert.equal(
+      agy.env.CLOUD_CODE_URL,
+      'http://127.0.0.1:18787/bili/https://daily-cloudcode-pa.googleapis.com',
+      'Antigravity 必须改写 CLOUD_CODE_URL 为 /bili/ 串联形式',
+    );
+
+    // 任何情况下都不得下发裸 <proxyOrigin>（否则请求与授权头会错发默认上游）
+    for (const r of [codex, claude, agy]) {
+      for (const [key, value] of Object.entries(r.env)) {
+        if (/^(OPENAI_|ANTHROPIC_BASE|CLOUD_CODE_URL|AGY_)/.test(key)) {
+          assert.notEqual(value, 'http://127.0.0.1:18787', `${key} 不得为裸代理地址`);
+        }
+      }
+    }
+  });
+
+  it('P1-3 已有自定义中转地址必须原样拼在 /bili/ 之后且不再伪造上游不读的变量', () => {
+    const cfg = { ...defaultConfig(), installed: true, enabled: true, applyToUserSessions: true };
+    const w = buildSessionWiring({
+      host: 'claude',
+      config: cfg,
+      sessionKind: 'userSession',
+      proxyHealth: { status: 'healthy' },
+      proxyInfo: { host: '127.0.0.1', port: 18787, sessionId: 's1' },
+      baseEnv: { ANTHROPIC_BASE_URL: 'https://relay.example.com/v1' },
+    });
+
+    assert.equal(w.wired, true);
+    assert.equal(
+      w.env.ANTHROPIC_BASE_URL,
+      'http://127.0.0.1:18787/bili/https://relay.example.com/v1',
+      '原有自定义中转地址必须保留原语义',
+    );
+    assert.equal(w.proxyConfig.upstreamUrl, 'https://relay.example.com/v1');
+    // 上游 billion-context 不读这两个自造变量，绝不能再伪造
+    assert.equal(w.env.BILLION_CONTEXT_UPSTREAM_URL, undefined);
+    assert.equal(w.env.BILLION_CONTEXT_SESSION_ID, undefined);
+  });
+
+  it('P1-3 会话标识应经 x-acp-session 头与 Claude 自定义头变量传递，不伪造自造变量', () => {
+    const cfg = { ...defaultConfig(), installed: true, enabled: true, applyToUserSessions: true };
+    const w = buildSessionWiring({
+      host: 'claude',
+      config: cfg,
+      sessionKind: 'userSession',
+      proxyHealth: { status: 'healthy' },
+      proxyInfo: { host: '127.0.0.1', port: 18787, sessionId: 'sess-42' },
+      baseEnv: { ANTHROPIC_CUSTOM_HEADERS: 'X-Custom: 1' },
+    });
+
+    assert.equal(w.sessionId, 'sess-42');
+    assert.equal(w.proxyConfig.sessionId, 'sess-42');
+    assert.deepEqual(w.headers, { 'x-acp-session': 'sess-42' });
+    assert.equal(w.env.ANTHROPIC_CUSTOM_HEADERS, 'X-Custom: 1\nx-acp-session: sess-42');
+    assert.equal(w.env.BILLION_CONTEXT_SESSION_ID, undefined);
+    assert.equal(w.env.BILI_SESSION_HEADER_NAME, undefined);
+    assert.equal(w.env.BILI_SESSION_HEADER_VALUE, undefined);
+  });
+
+  it('P1-3 接线应复用 manager 暴露的实际 port/proxyUrl，并在降级时原样保留用户环境变量', async () => {
+    const http = await import('node:http');
+    const server = http.createServer((req, res) => {
+      if (req.url === '/__bili/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"ok":true}');
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    const fake = makeFakeChild();
+    const manager = createProxyManager({
+      pluginDir: tempDir,
+      port,
+      spawnFn: () => fake,
+      processKillFn: makeFakeProcessKill(fake),
+    });
+    try {
+      await manager.start();
+      const health = manager.getHealth();
+      const baseEnv = { OPENAI_BASE_URL: 'https://my-relay.example/v1', KEEP_ME: 'yes' };
+      const w = buildSessionWiring({
+        host: 'codex',
+        config: { ...defaultConfig(), installed: true, enabled: true, applyToUserSessions: true },
+        sessionKind: 'userSession',
+        proxyHealth: health,
+        proxyInfo: { host: '127.0.0.1', port: health.port, proxyUrl: health.proxyUrl, sessionId: 's-live' },
+        baseEnv,
+      });
+
+      assert.equal(w.wired, true);
+      assert.equal(w.env.OPENAI_BASE_URL, `http://127.0.0.1:${port}/bili/https://my-relay.example/v1`);
+      assert.equal(w.env.KEEP_ME, 'yes', '用户环境变量必须原样保留');
+
+      // 降级：原样保留用户环境变量（含原有中转地址），并标注 degraded
+      const degraded = buildSessionWiring({
+        host: 'codex',
+        config: { ...defaultConfig(), installed: true, enabled: true, applyToUserSessions: true },
+        sessionKind: 'userSession',
+        proxyHealth: { status: 'degraded', reason: '健康检查超时' },
+        proxyInfo: { host: '127.0.0.1', port, sessionId: 's-live' },
+        baseEnv,
+      });
+      assert.equal(degraded.wired, false);
+      assert.equal(degraded.degraded, true);
+      assert.equal(degraded.env.OPENAI_BASE_URL, 'https://my-relay.example/v1');
+      assert.equal(degraded.env.KEEP_ME, 'yes');
+    } finally {
+      try { server.close(); } catch { /* 已关闭 */ }
+    }
+  });
+
+  it('P1-3 healthTimeoutMs 应被接线侧实际使用并受 800ms 硬上限约束', () => {
+    const cfg = { ...defaultConfig(), installed: true, enabled: true, applyToUserSessions: true };
+    const clamp = (v) => buildSessionWiring({
+      host: 'claude', config: cfg, sessionKind: 'userSession',
+      proxyHealth: { status: 'healthy' },
+      proxyInfo: { host: '127.0.0.1', port: 18787, sessionId: 's' },
+      baseEnv: {},
+      healthTimeoutMs: v,
+    }).healthTimeoutMs;
+
+    assert.equal(clamp(30), 30, '显式超时须原样生效');
+    assert.equal(clamp(99999), 800, '必须收敛到 800ms 硬上限');
+    assert.equal(clamp(0), 800, '非法值回退默认 800ms');
+    assert.equal(clamp(undefined), 800);
+  });
+
+  it('P3 重装失败应保留旧 bin 与配置状态', async () => {
+    const ctx = makeIsolatedContext();
+    try {
+      // 首次安装成功（含旧 bin 产物）
+      await installBillionContext({
+        pluginDir: ctx.pluginDir,
+        env: ctx.env,
+        consentAccepted: true,
+        installerFn: async ({ binDir }) => {
+          mkdirSync(binDir, { recursive: true });
+          writeFileSync(path.join(binDir, 'bili'), 'old-bin');
+        },
+      });
+      const oldNmBin = path.join(ctx.pluginDir, 'node_modules', '.bin', 'bili');
+      mkdirSync(path.dirname(oldNmBin), { recursive: true });
+      writeFileSync(oldNmBin, 'old-nm-bin');
+      const oldConfig = readFileSync(path.join(ctx.pluginDir, 'config.json'), 'utf8');
+
+      // 重装失败：旧 bin 与旧配置必须原样保留
+      await assert.rejects(
+        () => installBillionContext({
+          pluginDir: ctx.pluginDir,
+          env: ctx.env,
+          consentAccepted: true,
+          installerFn: async () => { throw new Error('simulated reinstall failure'); },
+        }),
+        /simulated reinstall failure/,
+      );
+      assert.equal(existsSync(path.join(ctx.pluginDir, 'bin', 'bili')), true, '旧 bin 应保留');
+      assert.equal(existsSync(oldNmBin), true, '旧 node_modules/.bin/bili 应保留');
+      assert.equal(readFileSync(path.join(ctx.pluginDir, 'config.json'), 'utf8'), oldConfig, '旧配置不应被破坏');
+    } finally {
+      rmSync(ctx.home, { recursive: true, force: true });
     }
   });
 });

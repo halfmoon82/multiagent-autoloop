@@ -18,6 +18,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import http from 'node:http';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
@@ -42,6 +43,8 @@ export const DEFAULT_HEALTH_TIMEOUT_MS = 800;
 // Spec §4.2 硬上限：本机健康探测超时不得超过 800ms，超时即降级直连
 export const MAX_HEALTH_TIMEOUT_MS = 800;
 export const DEFAULT_SHUTDOWN_GRACE_MS = 3000;
+// P1-2：spawn 后等待异步 error 事件（如 ENOENT）落地的最短窗口
+const SPAWN_SETTLE_MS = 15;
 
 // Spec §4.1 硬约束：禁止写入的全局/系统可执行目录（不得污染全局 PATH）
 export const FORBIDDEN_INSTALL_DIRS = Object.freeze([
@@ -66,13 +69,14 @@ const FORBIDDEN_CHILD_ENV_KEYS = Object.freeze([
 // 强制注入子进程以禁用自动更新与公告（Spec §4.1）。
 // 导出以便安装器（npm 子进程）与单测共用同一份权威常量。
 export const DISABLE_UPDATE_ENV = Object.freeze({
+  ACP_AUTO_UPDATE: '0',
   BILLION_CONTEXT_NO_UPDATE: '1',
   BILLION_CONTEXT_DISABLE_TELEMETRY: '1',
   BILLION_CONTEXT_NO_ANNOUNCE: '1',
 });
 
-// 强制禁用上游自动更新的 CLI 参数（安装与启动子进程均显式携带）
-export const DISABLE_UPDATE_ARGS = Object.freeze(['--no-update', '--no-telemetry']);
+// 强制禁用上游自动更新的 CLI 参数（仅 --no-auto-update 被上游认可）
+export const DISABLE_UPDATE_ARGS = Object.freeze(['--no-auto-update']);
 
 // ─── 目录与文件工具 ──────────────────────────────────────────────────────────
 
@@ -240,7 +244,12 @@ export function createProxyManager({
   let child = null;
   let shuttingDown = false;
   let lastHealth = { status: 'stopped', reason: null, checkedAt: null };
+  let currentChildPid = null; // 用于 exit 回调身份校验
+  // P1-2：spawn 失败（ENOENT 等）的权威原因，独立于 lastHealth 保存，
+  // 避免被后续 checkHealth 的「进程未运行」等笼统状态覆盖。
+  let lastSpawnError = null;
   const killFn = processKillFn || ((pid, signal) => process.kill(pid, signal));
+  const resolvedPort = port || Math.floor(Math.random() * (65535 - 1024)) + 1024;
 
   function buildChildEnv() {
     const safe = { ...env };
@@ -260,7 +269,25 @@ export function createProxyManager({
     try { killFn(child.pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
   }
 
+  // P1-2：spawn 失败原因（含错误码，如 ENOENT）必须原样保留，绝不丢弃或改写为笼统文案。
+  function recordSpawnFailure(err) {
+    lastSpawnError = err || new Error('spawn failed');
+    lastHealth = {
+      status: 'degraded',
+      reason: String(lastSpawnError?.message || lastSpawnError),
+      checkedAt: new Date().toISOString(),
+      spawnError: lastSpawnError?.code || null,
+    };
+    return lastHealth;
+  }
+
   async function checkHealth() {
+    // P1-2：spawn 失败后进程根本无法启动，必须持续 degraded 并保留原始错误码
+    if (lastSpawnError) {
+      return lastHealth.status === 'degraded'
+        ? lastHealth
+        : recordSpawnFailure(lastSpawnError);
+    }
     if (!isChildAlive()) {
       lastHealth = { status: 'stopped', reason: '进程未运行', checkedAt: new Date().toISOString() };
       return lastHealth;
@@ -300,8 +327,63 @@ export function createProxyManager({
         if (timer) clearTimeout(timer);
       }
     } else {
-      // 默认健康检查：进程存活即视为健康
-      lastHealth = { status: 'healthy', reason: null, checkedAt: new Date().toISOString() };
+      // P2-3：默认健康检查真实探测 HTTP GET http://127.0.0.1:<port>/__bili/health
+      const timeoutMs = Math.min(
+        Math.max(Number(healthTimeoutMs) || DEFAULT_HEALTH_TIMEOUT_MS, 1),
+        MAX_HEALTH_TIMEOUT_MS,
+      );
+      try {
+        const healthResult = await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            reject(new Error(`健康探测超时（${timeoutMs}ms）`));
+          }, timeoutMs);
+
+          const req = http.get(`http://127.0.0.1:${resolvedPort}/__bili/health`, (res) => {
+            clearTimeout(timer);
+            let data = '';
+            res.on('data', chunk => { data += chunk; });
+            res.on('end', () => {
+              resolve({
+                statusCode: res.statusCode,
+                body: data,
+              });
+            });
+          });
+
+          req.on('error', (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+        });
+
+        if (healthResult.statusCode === 200) {
+          lastHealth = {
+            status: 'healthy',
+            reason: null,
+            checkedAt: new Date().toISOString(),
+            port: resolvedPort,
+            proxyUrl: `http://127.0.0.1:${resolvedPort}`,
+          };
+        } else {
+          lastHealth = {
+            status: 'degraded',
+            reason: `健康检查返回 ${healthResult.statusCode}`,
+            checkedAt: new Date().toISOString(),
+            port: resolvedPort,
+            proxyUrl: `http://127.0.0.1:${resolvedPort}`,
+          };
+        }
+      } catch (e) {
+        const reason = String(e?.message || e);
+        lastHealth = {
+          status: 'degraded',
+          reason: e?.code === 'ETIMEDOUT' ? `健康探测超时，已降级直连（${reason}）` : reason,
+          checkedAt: new Date().toISOString(),
+          timedOut: e?.code === 'ETIMEDOUT',
+          port: resolvedPort,
+          proxyUrl: `http://127.0.0.1:${resolvedPort}`,
+        };
+      }
     }
     return lastHealth;
   }
@@ -315,23 +397,65 @@ export function createProxyManager({
       await stop();
     }
 
-    const binPath = path.join(pluginDir, 'bin', 'billion-context');
+    // P1-1：使用真实 npm 布局路径 node_modules/.bin/bili（实证 billion-context@0.1.219）
+    const binPath = path.join(pluginDir, 'node_modules', '.bin', 'bili');
     const childEnv = buildChildEnv();
     // Spec §4.1：仅监听 127.0.0.1 的专用/随机本地端口，绝不对外暴露监听
-    const args = ['--host', PROXY_HOST, ...DISABLE_UPDATE_ARGS];
-    if (port) args.push('--port', String(port));
-    child = spawnFn(binPath, args, {
-      env: childEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      shell: false,
-      detached: false,
+    const args = ['--host', PROXY_HOST, '--port', String(resolvedPort), ...DISABLE_UPDATE_ARGS];
+
+    // P1-2：捕获同步 spawn 错误（如 ENOENT），不崩溃宿主进程
+    try {
+      child = spawnFn(binPath, args, {
+        env: childEnv,
+        stdio: 'ignore', // P1-4：避免 pipe 未排空导致阻塞
+        shell: false,
+        detached: false,
+      });
+    } catch (err) {
+      // 同步 spawn 失败（ENOENT 等），记录降级状态并返回
+      recordSpawnFailure(err);
+      child = null;
+      currentChildPid = null;
+      return { alreadyRunning: false, health: lastHealth };
+    }
+
+    // P1-2：捕获异步 spawn error（如 ENOENT），不崩溃宿主进程
+    let spawnError = null;
+    child.on('error', (err) => {
+      spawnError = err;
+      recordSpawnFailure(err);
+      currentChildPid = null;
     });
 
-    // 进程退出时清理状态
+    // P2-1：exit 回调必须校验 child 身份，避免旧进程 exit 清空新 child
+    const thisChild = child;
+    const thisChildPid = child.pid;
     child.once('exit', () => {
-      child = null;
-      lastHealth = { status: 'stopped', reason: '进程已退出', checkedAt: new Date().toISOString() };
+      if (currentChildPid === thisChildPid) {
+        child = null;
+        currentChildPid = null;
+        // P1-2：spawn 失败导致的退出不得把 degraded+ENOENT 覆盖成笼统 stopped
+        if (lastSpawnError) return;
+        lastHealth = { status: 'stopped', reason: '进程已退出', checkedAt: new Date().toISOString() };
+      }
     });
+
+    currentChildPid = child.pid;
+
+    // 等待一小段时间看是否有异步 spawn 错误（ENOENT 等）。
+    // 无 pid 时异步 error 也可能在事件循环稍后才触发，故两种情况都要等一拍。
+    await new Promise(r => setTimeout(r, SPAWN_SETTLE_MS));
+
+    // 如果有 spawn 错误，返回降级状态（原始错误码/信息原样保留）
+    if (spawnError) {
+      return { alreadyRunning: false, health: lastHealth };
+    }
+
+    // 检查 child 是否成功创建
+    if (!child || !child.pid) {
+      recordSpawnFailure(new Error('spawn failed：子进程未启动（无 PID）'));
+      return { alreadyRunning: false, health: lastHealth };
+    }
 
     const health = await checkHealth();
     return { alreadyRunning: false, health };
@@ -340,6 +464,9 @@ export function createProxyManager({
   async function stop() {
     if (!child?.pid) {
       child = null;
+      currentChildPid = null;
+      // 显式停止是一次干净重置：清空 spawn 失败粘性状态
+      lastSpawnError = null;
       lastHealth = { status: 'stopped', reason: null, checkedAt: new Date().toISOString() };
       return;
     }
@@ -353,11 +480,31 @@ export function createProxyManager({
         try { killFn(pid, 0); } catch { break; } // 进程已退出
         await new Promise(r => setTimeout(r, 50));
       }
-      // 仍在运行则 SIGKILL
-      try { killFn(pid, 0); child.kill('SIGKILL'); } catch { /* 已退出 */ }
+      // 仍在运行则 SIGKILL 并等待实际退出（P2-1）
+      let killed = false;
+      try {
+        killFn(pid, 0);
+        child.kill('SIGKILL');
+        killed = true;
+      } catch { /* 已退出 */ }
+
+      // 若已发 SIGKILL，等待进程实际退出（安全超时 2s）
+      if (killed) {
+        const exitDeadline = Date.now() + 2000;
+        while (Date.now() < exitDeadline) {
+          try {
+            killFn(pid, 0); // 仍存活则继续等待
+            await new Promise(r => setTimeout(r, 20));
+          } catch {
+            break; // 已退出
+          }
+        }
+      }
     } finally {
       child = null;
+      currentChildPid = null;
       shuttingDown = false;
+      lastSpawnError = null;
       lastHealth = { status: 'stopped', reason: '已停用', checkedAt: new Date().toISOString() };
     }
   }
@@ -370,6 +517,14 @@ export function createProxyManager({
     return child?.pid ?? null;
   }
 
+  function getPort() {
+    return resolvedPort;
+  }
+
+  function getProxyUrl() {
+    return `http://127.0.0.1:${resolvedPort}`;
+  }
+
   // 单一权威入口：restart / 关闭钩子都经由 api.stop()，保证回收路径唯一且可观测
   const api = {
     start,
@@ -377,6 +532,8 @@ export function createProxyManager({
     checkHealth,
     getHealth,
     getPid,
+    getPort,
+    getProxyUrl,
     async restart() {
       await api.stop();
       return api.start();
@@ -403,8 +560,11 @@ export function registerProxyShutdownHooks({ proxyManager, onSignal = null } = {
 
   const signalHandlers = {};
   const exitHandler = () => {
-    // exit 阶段只能同步回收：直接发 SIGKILL 兜底，避免遗留孤儿
-    try { void proxyManager.stop(); } catch { /* 忽略 */ }
+    // P2-1：exit 阶段只能同步回收：直接发 SIGKILL 兜底，避免遗留孤儿
+    try {
+      const pid = proxyManager.getPid();
+      if (pid) process.kill(pid, 'SIGKILL');
+    } catch { /* 忽略 */ }
   };
 
   async function onSignalFn(signal) {
@@ -414,6 +574,11 @@ export function registerProxyShutdownHooks({ proxyManager, onSignal = null } = {
     try {
       await proxyManager.stop();
     } catch { /* 回收失败不阻断退出 */ }
+    // P2-2：清理完成后移除自身监听并向自身重新发送信号（标准退出语义）
+    try {
+      process.removeAllListeners(signal);
+      process.kill(process.pid, signal);
+    } catch { /* 进程已退出 */ }
   }
 
   for (const signal of ['SIGINT', 'SIGTERM']) {
@@ -421,6 +586,7 @@ export function registerProxyShutdownHooks({ proxyManager, onSignal = null } = {
     signalHandlers[signal] = handler;
     process.on(signal, handler);
   }
+  // P2-1：exit 阶段同步 SIGKILL 回收子进程，防止异步宽限无法完成
   process.on('exit', exitHandler);
 
   let detached = false;
@@ -501,6 +667,23 @@ export async function installBillionContext({
   const nodeModules = path.join(isolatedDir, 'node_modules');
   const existedNodes = existsSync(nodeModules);
   ensurePrivateDir(isolatedDir);
+
+  // P3：重装保护——先备份旧 bin 和 node_modules，失败时还原
+  const backupDir = path.join(isolatedDir, `.backup.${process.pid}.${randomBytes(4).toString('hex')}`);
+  const backupBin = path.join(backupDir, 'bin');
+  const backupNm = path.join(backupDir, 'node_modules');
+
+  try {
+    if (existsSync(path.join(isolatedDir, 'bin'))) {
+      mkdirSync(backupBin, { recursive: true });
+      await import('node:fs/promises').then(fs => fs.cp(path.join(isolatedDir, 'bin'), backupBin, { recursive: true }));
+    }
+    if (existsSync(nodeModules)) {
+      mkdirSync(backupNm, { recursive: true });
+      await import('node:fs/promises').then(fs => fs.cp(nodeModules, backupNm, { recursive: true }));
+    }
+  } catch { /* 备份失败不影响继续安装 */ }
+
   const binDir = path.join(isolatedDir, 'bin');
   ensurePrivateDir(binDir);
 
@@ -522,9 +705,26 @@ export async function installBillionContext({
         timeout: 120000,
       });
     }
+    // 安装成功，清理备份
+    try { rmSync(backupDir, { recursive: true, force: true }); } catch { /* 忽略 */ }
   } catch (err) {
+    // P3：安装失败时尝试还原备份，保留旧可用状态
+    try {
+      if (existsSync(backupBin)) {
+        rmSync(binDir, { recursive: true, force: true });
+        await import('node:fs/promises').then(fs => fs.cp(backupBin, binDir, { recursive: true }));
+      }
+      if (existsSync(backupNm)) {
+        rmSync(nodeModules, { recursive: true, force: true });
+        await import('node:fs/promises').then(fs => fs.cp(backupNm, nodeModules, { recursive: true }));
+      }
+    } catch { /* 还原失败不掩盖原始错误 */ }
+
     // Spec §3：安装失败必须清理半成品，且绝不写入 config.json（避免"已安装"假象）
-    await cleanupFailedInstall({ pluginDir, binDir, nodeModules, existedNodes });
+    // 注意：仅在备份不存在时才清理（P3 已还原旧状态时跳过）
+    if (!existsSync(backupBin) || !existsSync(backupNm)) {
+      await cleanupFailedInstall({ pluginDir, binDir, nodeModules, existedNodes });
+    }
     throw err;
   }
 
