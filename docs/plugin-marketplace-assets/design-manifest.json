@@ -70,6 +70,14 @@
     {
       "path": "docs/plugin-marketplace-design-baseline.pdf",
       "sha256": "badd8c25f032f1a1164d11589ad5b5876b0d3a1c51e101e36a50db09db5d37ae"
+    },
+    {
+      "path": "docs/plugin-marketplace-assets/verifier.mjs",
+      "sha256": "27724ea9f45451f90636a1b32c380d254276f3b164cf29a0555d1decd245a224"
+    },
+    {
+      "path": "docs/plugin-marketplace-assets/fallback.mjs",
+      "sha256": "6c653690fbb0659c869a5c4db8428f8aca194a6b87e514a2d57d53d4d410b16f"
     }
   ],
   "surfaces": [
@@ -198,5 +206,7 @@
       ],
       "comparisonPath": "docs/plugin-marketplace-comparison.html"
     }
-  ]
+  ],
+  "verifierPath": "docs/plugin-marketplace-assets/verifier.mjs",
+  "fallbackVerifierPath": "docs/plugin-marketplace-assets/fallback.mjs"
 }
