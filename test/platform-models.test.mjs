@@ -1014,10 +1014,22 @@ test('2026-12-27 分档重定：生成 DAG/PR/只读审阅者/跨平台换打法
   assert.equal(byType('dag.auto.review.standard')?.to, 'ro-reviewer-tier-standard');
   assert.equal(byType('dag.auto.review.heavy')?.to, 'ro-reviewer-tier-heavy');
   assert.doesNotThrow(() => assertDagConsumers({ rules: saved, source: 'local', project: '/p/auto', tiers: true, projectRoots: ['/p/auto'] }));
-  // 缺 review.light 时 assertDagConsumers 必须失败
+  // 2026-12-27 P1 返工：旧版 rules.json 缺 review.light 且 standard 有效时平滑回退中档，接线校验放行不报错
   const missingLight = structuredClone(saved);
   missingLight.rules = missingLight.rules.filter(r => !r.when?.types?.includes('dag.auto.review.light'));
-  assert.throws(() => assertDagConsumers({ rules: missingLight, source: 'local', project: '/p/auto', tiers: true, projectRoots: ['/p/auto'] }), /dag\.auto\.review\.light/);
+  assert.doesNotThrow(() => assertDagConsumers({ rules: missingLight, source: 'local', project: '/p/auto', tiers: true, projectRoots: ['/p/auto'] }), '缺 review.light 且 standard 有效应放行（回退中档）');
+  // review.light 重复接收者（>1 个）仍拒绝
+  const dupLight = structuredClone(saved);
+  dupLight.rules.push(structuredClone(dupLight.rules.find(r => r.when?.types?.includes('dag.auto.review.light'))));
+  assert.throws(() => assertDagConsumers({ rules: dupLight, source: 'local', project: '/p/auto', tiers: true, projectRoots: ['/p/auto'] }), /review\.light/);
+  // review.light 指向未登记执行者仍拒绝
+  const badLight = structuredClone(saved);
+  badLight.rules.find(r => r.when?.types?.includes('dag.auto.review.light')).to = 'ghost-reviewer';
+  assert.throws(() => assertDagConsumers({ rules: badLight, source: 'local', project: '/p/auto', tiers: true, projectRoots: ['/p/auto'] }), /review\.light/);
+  // review.light 缺失且 review.standard 也缺失仍拒绝
+  const noStd = structuredClone(saved);
+  noStd.rules = noStd.rules.filter(r => !r.when?.types?.includes('dag.auto.review.light') && !r.when?.types?.includes('dag.auto.review.standard'));
+  assert.throws(() => assertDagConsumers({ rules: noStd, source: 'local', project: '/p/auto', tiers: true, projectRoots: ['/p/auto'] }), /review\.standard/);
 
   // 跨平台换打法审阅覆盖 light/standard/heavy 三档
   assert.ok(byType(dagPlatformEventType('/p/auto', 'review', 'light', 'workbuddy')), '跨平台换打法审阅必须包含 light 档');

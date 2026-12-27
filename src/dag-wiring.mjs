@@ -513,10 +513,13 @@ export function assertDagConsumers({ rulesFile, rules: injectedRules = null, sou
 
   for (const role of ['dev', 'review']) {
     // 2026-12-27 分档重定：开发/审阅都校验低/中/高三档（审阅含 light），每档接收者必须恰好 1 个。
+    // 2026-12-27 P1 返工：旧版 rules.json 没有 review.light 规则时平滑回退中档——light 为 0 个且 standard 恰好 1 个有效即放行；
+    // light 重复接收者/无效执行者仍拒绝，light 与 standard 同缺或 standard 无效时由下方 standard 校验拒绝。
     const suffixes = ['', ...(tiers ? ['.light', '.standard', '.heavy'] : [])];
     for (const suffix of suffixes) {
       const type = dagEventType(project, role + suffix);
       const rules = (raw.rules || []).filter(rule => rule.when?.source === source && rule.when.types?.some(pattern => pattern === type || pattern === '*' || (pattern.endsWith('.*') && type.startsWith(pattern.slice(0, -1)))));
+      if (rules.length === 0 && role === 'review' && suffix === '.light') continue;
       if (rules.length !== 1) throw new Error(`${type} 接收者 ${rules.length} 个（必须为 1）；先执行 migrate-session-wiring.mjs 预览并修复接线，不要重复创建 DAG`);
       const rule = rules[0];
       const agent = raw.agents?.[rule.to];
