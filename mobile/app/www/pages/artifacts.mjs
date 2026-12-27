@@ -11,6 +11,18 @@ const loadViewModel = typeof window === 'undefined'
 
 // 三态字面量标记（设计 verifier 与样式钩子依赖）：开始 download-start / 成功 download-success / 失败 download-failed。
 const FEEDBACK_MARK = { downloading: 'download-start', success: 'download-success', failure: 'download-failed' };
+const ARTIFACT_HTML_MAX_BYTES = 20 * 1024 * 1024;
+
+function friendlyHtmlPreviewError(err) {
+  const msg = String(err?.message || '').trim();
+  if (err?.status === 413 || /20MB|过大|too large/i.test(msg)) {
+    return '该 HTML 文件超过 20MB 在线预览上限，请下载后查看';
+  }
+  if (/SVG/i.test(msg)) return 'SVG 仅支持按图片预览，不能作为 HTML 执行';
+  if (/不存在|移出|404/i.test(msg)) return '产物不存在或已移出会话目录，请稍后重试';
+  if (msg && /[\u4e00-\u9fa5]/.test(msg) && msg.length <= 80 && !msg.startsWith('{')) return msg;
+  return '预览加载失败，请重试或下载查看';
+}
 
 export { loadViewModel };
 
@@ -359,23 +371,31 @@ function setup(ctx, doc, win, root, F) {
 
   async function togglePreview(selected) {
     if (!previewBox) return;
-    if (!previewBox.hidden) { previewBox.hidden = true; return; }
+    if (!previewBox.hidden && previewFailure === null) { previewBox.hidden = true; return; }
     const frame = findDescendant(previewBox, 'iframe');
     if (!frame) return;
-    if (frame.dataset.loadedFor === selected.id) { previewBox.hidden = false; return; }
+    if (frame.dataset.loadedFor === selected.id && frame.getAttribute('src')) { previewBox.hidden = false; return; }
     if (previewLoading) return;
     previewLoading = true;
     try {
       const client = typeof ctx.client === 'object' && ctx.client ? ctx.client : null;
       if (!client || typeof client.sessionPreviewTicket !== 'function') throw new Error('no client');
       const issued = await client.sessionPreviewTicket(selected.sessionId, selected.path);
+      const ticketUrl = str(issued?.url).trim();
+      if (!ticketUrl || !ticketUrl.startsWith('/mobile/preview?')) {
+        throw new Error('缺少有效的预览地址');
+      }
       const origin = baseUrl() || String(win?.location?.origin || '');
-      frame.src = origin + String(issued?.url || '');
+      previewFailure = null;
+      frame.src = origin + ticketUrl;
       frame.dataset.loadedFor = selected.id;
       previewBox.hidden = false;
-    } catch {
+    } catch (err) {
       previewBox.hidden = true;
-      browser = setError(browser, '预览加载失败，可重试');
+      if (typeof frame.removeAttribute === 'function') frame.removeAttribute('src');
+      else frame.src = '';
+      delete frame.dataset.loadedFor;
+      previewFailure = { id: str(selected.id), selected, kind: 'html', message: friendlyHtmlPreviewError(err) };
       render();
     } finally {
       previewLoading = false;
@@ -485,13 +505,19 @@ function setup(ctx, doc, win, root, F) {
     if (previewFailure) {
       const box = el(doc, 'div', 'artifacts-preview-error');
       box.setAttribute('role', 'status');
-      box.appendChild(el(doc, 'span', 'artifacts-preview-error-text', '预览加载失败，可重试'));
+      box.appendChild(el(doc, 'span', 'artifacts-preview-error-text', previewFailure.message || '预览加载失败，可重试'));
       box.appendChild(button(doc, 'artifacts-preview-retry', '重试', () => {
         const target = previewFailure;
         previewFailure = null;
-        if (target.kind === 'text') void openTextPreview(target.selected);
+        if (target.kind === 'html') void togglePreview(target.selected);
+        else if (target.kind === 'text') void openTextPreview(target.selected);
         else void openImagePreview(target.selected);
       }));
+      if (previewFailure.selected && !isOverDownloadLimit(previewFailure.selected.id)) {
+        box.appendChild(button(doc, 'artifacts-preview-download', '下载', () => {
+          apply(downloadArtifact(browser, previewFailure.selected.id, baseUrl(), ctx.peerMeta));
+        }));
+      }
       banners.push(box);
     }
 
@@ -613,16 +639,27 @@ function setup(ctx, doc, win, root, F) {
         previewBox.appendChild(card);
         contentWrap.appendChild(previewBox);
       } else if (kindInfo.kind === 'html') {
-        contentWrap.appendChild(button(doc, 'artifacts-preview-toggle', '预览', () => {
-          void togglePreview(plan.selected);
-        }));
-        previewBox = el(doc, 'div', 'artifacts-preview artifacts-preview-html');
-        previewBox.hidden = true;
-        const frame = el(doc, 'iframe', 'artifacts-preview-frame');
-        // A+ 沙箱：脚本可运行、预览内跳转可用；不放开同源，产物脚本读不到控制台 cookie/存储/父页面。
-        frame.setAttribute('sandbox', 'allow-scripts');
-        previewBox.appendChild(frame);
-        contentWrap.appendChild(previewBox);
+        const htmlSize = Number(raw?.size);
+        if (Number.isFinite(htmlSize) && htmlSize > ARTIFACT_HTML_MAX_BYTES) {
+          const capBox = el(doc, 'div', 'artifacts-preview-error artifacts-html-cap');
+          capBox.setAttribute('role', 'status');
+          capBox.appendChild(el(doc, 'span', 'artifacts-preview-error-text', '该 HTML 文件超过 20MB 在线预览上限，请下载后查看'));
+          capBox.appendChild(button(doc, 'artifacts-preview-download', '下载', () => {
+            apply(downloadArtifact(browser, plan.selected.id, baseUrl(), ctx.peerMeta));
+          }));
+          contentWrap.appendChild(capBox);
+        } else {
+          contentWrap.appendChild(button(doc, 'artifacts-preview-toggle', '预览', () => {
+            void togglePreview(plan.selected);
+          }));
+          previewBox = el(doc, 'div', 'artifacts-preview artifacts-preview-html');
+          previewBox.hidden = true;
+          const frame = el(doc, 'iframe', 'artifacts-preview-frame');
+          // A+ 沙箱：脚本可运行、预览内跳转可用；不放开同源，产物脚本读不到控制台 cookie/存储/父页面。
+          frame.setAttribute('sandbox', 'allow-scripts');
+          previewBox.appendChild(frame);
+          contentWrap.appendChild(previewBox);
+        }
       } else if (kindInfo.kind === 'image') {
         if (plan.selected.imageOverCap) {
           contentWrap.appendChild(el(doc, 'div', 'artifacts-image-cap',

@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createConsoleServer } from '../src/server.mjs';
-import { readArtifact, resolveDownload } from '../src/artifacts.mjs';
+import { MAX_BYTES, MAX_HTML_PREVIEW_BYTES, readArtifact, resolveDownload } from '../src/artifacts.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { SchedulingSessionError } from '../src/scheduling-session.mjs';
 import { listen, close } from './helpers.mjs';
@@ -325,4 +325,215 @@ test('SVG 只按图片显示、不作为 HTML 执行；HTML 产物走下载回�
   assert.equal(htmlDownload.headers.get('content-type'), 'application/octet-stream');
   assert.match(htmlDownload.headers.get('content-disposition'), /^attachment;/);
   await htmlDownload.arrayBuffer();
+});
+
+test('HTML 预览采用 20MB 独立上限、保留纯文本 500KB、CSP 放行 img-src data: 且 iframe 异常不返回裸 JSON', async t => {
+  assert.equal(MAX_BYTES, 500 * 1024, '纯文本读取上限须保持 500KB');
+  assert.equal(MAX_HTML_PREVIEW_BYTES, 20 * 1024 * 1024, 'HTML 预览独立上限须为 20MB');
+
+  const root = mkdtempSync(path.join(tmpdir(), 'html-preview-20mb-'));
+  const cwd = path.join(root, 'session-cwd');
+  const project = path.join(root, 'demo');
+  mkdirSync(path.join(cwd, 'work'), { recursive: true });
+  mkdirSync(path.join(project, '.git'), { recursive: true });
+  mkdirSync(path.join(project, 'docs', 'dag-plans'), { recursive: true });
+  mkdirSync(path.join(root, 'dag-runs'), { recursive: true });
+
+  const onePxPngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+  const twoMbHtml = `<!doctype html><html><body><h1>2MB 对照稿</h1><img src="data:image/png;base64,${onePxPngB64}"><!-- ${'A'.repeat(2 * 1024 * 1024)} --></body></html>`;
+  const over20MbHtml = `<!doctype html><html><body>${'B'.repeat(20 * 1024 * 1024 + 2048)}</body></html>`;
+  const bigTxt = 'T'.repeat(600 * 1024);
+
+  writeFileSync(path.join(cwd, 'work', 'design-2mb.html'), twoMbHtml);
+  writeFileSync(path.join(cwd, 'work', 'huge-21mb.html'), over20MbHtml);
+  writeFileSync(path.join(cwd, 'work', 'big.txt'), bigTxt);
+  writeFileSync(path.join(project, 'docs', 'design-2mb.html'), twoMbHtml);
+  writeFileSync(path.join(project, 'docs', 'huge-21mb.html'), over20MbHtml);
+
+  writeFileSync(path.join(project, 'docs', 'dag-plans', 'plan-html.json'), JSON.stringify({
+    plan_id: 'plan-html', title: 'HTML 预览计划',
+    nodes: [{ id: 'n1', contract: { files: ['docs/design-2mb.html', 'docs/huge-21mb.html'] } }],
+  }));
+  writeFileSync(path.join(root, 'dag-runs', 'dagrun-html.json'), JSON.stringify({
+    runId: 'dagrun-html', planId: 'plan-html', nodeId: '__root__', project, status: 'done',
+    createdAt: '2026-12-27T01:00:00Z', updatedAt: '2026-12-27T02:00:00Z',
+    nodes: [{ id: 'n1', contract: { files: ['docs/design-2mb.html', 'docs/huge-21mb.html'] } }],
+    publish: { nodes: { n1: { state: 'accepted' } } },
+  }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ rules: [] }));
+
+  const deviceAuth = createDeviceStore();
+  const binding = deviceAuth.createBinding('admin', { origin: 'http://127.0.0.1' });
+  const { deviceToken } = deviceAuth.bindDevice({ token: binding.token, name: 'mac-html', platform: 'macos' });
+  const authHeaders = { 'x-device-token': deviceToken, 'x-console-request': '1' };
+
+  const server = createConsoleServer(
+    { hubUrl: 'http://127.0.0.1:1', ownerKey: 'k', deviceAuth, root, rulesFile: path.join(root, 'rules.json'), projectRoots: [root] },
+    stubManager(cwd),
+  );
+  t.after(async () => { await closeServer(server); rmSync(root, { recursive: true, force: true }); });
+  const url = await listen(server);
+  const taskId = `dag:${project}:plan-html`;
+
+  // 1. 纯文本 /file 仍受 500KB 限制
+  const bigTxtRes = await fetch(`${url}/api/scheduling-sessions/one/file?path=${encodeURIComponent('work/big.txt')}`);
+  assert.equal(bigTxtRes.status, 400, '纯文本 /file 超 500KB 须保持拦截');
+  await bigTxtRes.text();
+
+  // 2. 2MB 含 base64 图片 HTML 在四条预览链路均返回 200 且 CSP 含 img-src data:
+  const previewTargets = [
+    { name: '网页会话 /preview', target: `${url}/api/scheduling-sessions/one/preview?path=${encodeURIComponent('work/design-2mb.html')}`, headers: {} },
+    { name: '网页归档 /api/archive/preview', target: `${url}/api/archive/preview?taskId=${encodeURIComponent(taskId)}&path=${encodeURIComponent('docs/design-2mb.html')}`, headers: {} },
+    { name: '设备归档 /api/mobile/archive/preview', target: `${url}/api/mobile/archive/preview?taskId=${encodeURIComponent(taskId)}&path=${encodeURIComponent('docs/design-2mb.html')}`, headers: authHeaders },
+  ];
+  for (const item of previewTargets) {
+    const head = await fetch(item.target, { method: 'HEAD', headers: item.headers });
+    assert.equal(head.status, 200, `${item.name} HEAD 应返回 200`);
+    assert.match(head.headers.get('content-type') || '', /^text\/html/i);
+    assert.equal((await head.arrayBuffer()).byteLength, 0);
+
+    const res = await fetch(item.target, { headers: item.headers });
+    assert.equal(res.status, 200, `${item.name} 2MB HTML 应返回 200`);
+    const csp = res.headers.get('content-security-policy') || '';
+    assert.match(csp, /img-src data:/, `${item.name} CSP 须包含 img-src data:`);
+    assert.match(csp, /sandbox allow-scripts/, `${item.name} CSP 须保持沙箱`);
+    assert.match(csp, /default-src 'none'/, `${item.name} CSP 须禁外网`);
+    const body = await res.text();
+    assert.match(body, /2MB 对照稿/);
+  }
+
+  // 3. 移动票据签发 + /mobile/preview 兑换支持 2MB HTML
+  const ticketRes = await fetch(`${url}/api/mobile/sessions/one/preview-ticket?path=${encodeURIComponent('work/design-2mb.html')}`, {
+    method: 'POST', headers: { ...authHeaders, 'content-type': 'application/json' }, body: '{}',
+  });
+  assert.equal(ticketRes.status, 200, '2MB HTML 签发预览票据应返回 200');
+  const { url: mobilePreviewUrl } = await ticketRes.json();
+  const redeemed = await fetch(`${url}${mobilePreviewUrl}`);
+  assert.equal(redeemed.status, 200, '2MB HTML 兑换 /mobile/preview 应返回 200');
+  assert.match(redeemed.headers.get('content-security-policy') || '', /img-src data:/);
+  assert.match(await redeemed.text(), /2MB 对照稿/);
+
+  // 4. 超 20MB HTML 在全部四条预览链路均拒绝（413）
+  const overTicket = await fetch(`${url}/api/mobile/sessions/one/preview-ticket?path=${encodeURIComponent('work/huge-21mb.html')}`, {
+    method: 'POST', headers: { ...authHeaders, 'content-type': 'application/json' }, body: '{}',
+  });
+  assert.equal(overTicket.status, 413, '超 20MB HTML 签发预览票据须返回 413');
+  assert.match((await overTicket.json()).error, /20MB/);
+
+  const overSessionJson = await fetch(`${url}/api/scheduling-sessions/one/preview?path=${encodeURIComponent('work/huge-21mb.html')}`);
+  assert.equal(overSessionJson.status, 413, '超 20MB HTML 会话预览须返回 413');
+  assert.match((await overSessionJson.json()).error, /20MB/);
+
+  const overArchiveJson = await fetch(`${url}/api/archive/preview?taskId=${encodeURIComponent(taskId)}&path=${encodeURIComponent('docs/huge-21mb.html')}`);
+  assert.equal(overArchiveJson.status, 413, '超 20MB HTML 归档预览须返回 413');
+  assert.match((await overArchiveJson.json()).error, /20MB/);
+
+  // 5. iframe / HTML 导航请求遇到错误（超 20MB / 失效路径 / 无效票据）返回友好错误 HTML，绝不输出裸 JSON
+  const iframeHeaders = { accept: 'text/html,application/xhtml+xml,*/*;q=0.8', 'sec-fetch-dest': 'iframe' };
+  const htmlErrCases = [
+    { name: '会话超 20MB', target: `${url}/api/scheduling-sessions/one/preview?path=${encodeURIComponent('work/huge-21mb.html')}`, expectedStatus: 413 },
+    { name: '会话缺失文件', target: `${url}/api/scheduling-sessions/one/preview?path=${encodeURIComponent('work/missing.html')}`, expectedStatus: 404 },
+    { name: '归档超 20MB', target: `${url}/api/archive/preview?taskId=${encodeURIComponent(taskId)}&path=${encodeURIComponent('docs/huge-21mb.html')}`, expectedStatus: 413 },
+    { name: '移动失效票据', target: `${url}/mobile/preview?ticket=${'a'.repeat(48)}`, expectedStatus: 404 },
+  ];
+  for (const c of htmlErrCases) {
+    const res = await fetch(c.target, { headers: iframeHeaders });
+    assert.equal(res.status, c.expectedStatus, `${c.name} 状态码`);
+    assert.match(res.headers.get('content-type') || '', /^text\/html/i, `${c.name} iframe 导航异常须返回 text/html`);
+    assert.match(res.headers.get('content-security-policy') || '', /\bsandbox\b/);
+    const html = await res.text();
+    assert.match(html, /<!doctype html>/i, `${c.name} 须返回可读错误页`);
+    assert.doesNotMatch(html.trim(), /^\{/, `${c.name} 绝不向 iframe 输出裸 JSON`);
+  }
+});
+
+test('鸿蒙 NomotoSchemeHandler：HTML 预览支持 HEAD 预检、拦截超 20MB/上游误返 JSON 且 iframe 导航绝不输出裸 JSON', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { compileArkTsSource } = await import('../scripts/build-harmony.mjs');
+  const relPath = 'harmony/entry/src/main/ets/NomotoSchemeHandler.ets';
+  const jsCode = compileArkTsSource(readFileSync(relPath, 'utf8'), relPath);
+  const scheme = await import(`data:text/javascript;base64,${Buffer.from(jsCode, 'utf8').toString('base64')}`);
+
+  const forwarded = [];
+  const handler = scheme.createNomotoSchemeHandler({
+    consoleId: 'c-hm',
+    getFoldMode: () => 'inner',
+    canAccess: () => true,
+    getDeviceToken: () => 'tok-hm',
+    readStaticAsset: () => null,
+    forwardApi: async (targetPath, init) => {
+      forwarded.push({ targetPath, method: init.method });
+      if (targetPath.includes('huge.html')) {
+        return { status: 413, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ error: '该 HTML 文件超过 20MB 在线预览上限，请下载后查看' }) };
+      }
+      if (targetPath.includes('json-leak.html')) {
+        return { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ticket: 'tkt-json' }) };
+      }
+      if (targetPath.startsWith('/mobile/preview?ticket=tkt-json')) {
+        return { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ error: 'upstream raw json' }) };
+      }
+      if (targetPath.includes('/preview-ticket')) {
+        return { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ticket: 'tkt-2mb' }) };
+      }
+      if (targetPath.startsWith('/mobile/preview?ticket=tkt-2mb')) {
+        return { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: '<h1>2MB 鸿蒙预览</h1><img src="data:image/png;base64,AAAA">' };
+      }
+      return { status: 404, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ error: 'not found' }) };
+    },
+  });
+
+  // HEAD 预检只换票据不拉取正文
+  const headRes = await handler({
+    url: 'nomoto://console/api/scheduling-sessions/s1/preview?path=design-2mb.html',
+    method: 'HEAD',
+    isMainFrame: false,
+    headers: { accept: 'application/json, text/html' },
+  });
+  assert.equal(headRes.status, 200);
+  assert.match(headRes.headers['content-type'], /^text\/html/i);
+  assert.equal(headRes.body, '');
+  assert.equal(forwarded.some(f => f.targetPath.startsWith('/mobile/preview')), false);
+
+  // iframe 导航正常返回 200 + img-src data: CSP
+  const okRes = await handler({
+    url: 'nomoto://console/api/scheduling-sessions/s1/preview?path=design-2mb.html',
+    method: 'GET',
+    isMainFrame: false,
+    headers: { accept: 'text/html', 'sec-fetch-dest': 'iframe' },
+  });
+  assert.equal(okRes.status, 200);
+  assert.match(okRes.headers['content-security-policy'], /img-src data:/);
+  assert.match(okRes.headers['content-security-policy'], /sandbox allow-scripts/);
+
+  // iframe 导航遇 413 超 20MB / 上游 200 误返 JSON 均返回可读 HTML 错误页，杜绝裸 JSON
+  const overRes = await handler({
+    url: 'nomoto://console/api/scheduling-sessions/s1/preview?path=huge.html',
+    method: 'GET',
+    isMainFrame: false,
+    headers: { accept: 'text/html', 'sec-fetch-dest': 'iframe' },
+  });
+  assert.equal(overRes.status, 413);
+  assert.match(overRes.headers['content-type'], /^text\/html/i);
+  assert.match(overRes.body, /20MB/);
+  assert.doesNotMatch(overRes.body.trim(), /^\{/);
+
+  const leakRes = await handler({
+    url: 'nomoto://console/api/scheduling-sessions/s1/preview?path=json-leak.html',
+    method: 'GET',
+    isMainFrame: false,
+    headers: { accept: 'text/html', 'sec-fetch-dest': 'iframe' },
+  });
+  assert.equal(leakRes.status, 502);
+  assert.match(leakRes.headers['content-type'], /^text\/html/i);
+  assert.doesNotMatch(leakRes.body.trim(), /^\{/);
+
+  // SVG 仍被拦截
+  const svgRes = await handler({
+    url: 'nomoto://console/api/scheduling-sessions/s1/preview?path=icon.svg',
+    method: 'GET',
+    isMainFrame: false,
+    headers: { accept: 'application/json' },
+  });
+  assert.equal(svgRes.status, 400);
+  assert.match(svgRes.headers['content-type'], /^application\/json/i);
 });

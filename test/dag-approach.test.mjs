@@ -3,11 +3,16 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createCrossPlatformApproachChooser } from '../src/dag-approach.mjs';
+import {
+  createCrossPlatformApproachChooser,
+  FAILURE_CATEGORIES,
+  classifyFailure,
+  canBumpTierForFailure,
+} from '../src/dag-approach.mjs';
 import { dagPlatformEventType } from '../src/dag-routing.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
-const fallback = { reason: '同平台升档（无跨平台路由）', tierBump: 1 };
+const fallback = { reason: '同平台升档（无跨平台路由）', tierBump: 1, failureCategory: 'capability_gap', strategy: 'tier-up' };
 const project = path.join(repo, 'demo');
 const probe = agent => ({ verdict: agent.model === 'broken-model' ? 'broken' : 'unknown', executable: true });
 function setup(t, { enabled = true } = {}) {
@@ -29,7 +34,7 @@ function setup(t, { enabled = true } = {}) {
     for (const [tier, model] of Object.entries(tiers)) agents[`${id}-tier-${tier}`] = { ...agents[id], model };
   }
   const raw = { agents, rules: [] };
-  for (const platform of ['engineer', 'critic', 'spare']) for (const tier of ['standard', 'heavy']) {
+  for (const platform of ['engineer', 'critic', 'spare']) for (const tier of ['light', 'standard', 'heavy']) {
     const source = `${platform}-tier-${tier}`;
     const to = `coord-acp-${source}`;
     agents[to] = { use: 'hub-acp', command: ['hub-session', source], access: 'edit', worker: 'local', model: agents[source].model };
@@ -40,7 +45,7 @@ function setup(t, { enabled = true } = {}) {
   const save = () => { write('rules.json', raw); write('platform-models.json', settings); };
   save();
   const choose = createCrossPlatformApproachChooser({ config, probe });
-  const run = { role: 'dev', attempt: 3, platform: 'engineer', tier: 'standard' };
+  const run = { role: 'dev', attempt: 3, platform: 'engineer', tier: 'standard', failureCategory: 'capability_gap' };
   return { config, raw, settings, write, save, choose, run };
 }
 
@@ -62,7 +67,7 @@ test('uses policy defaults and discovers the current executor from the DAG route
   s.write('detour-policy.json', { defaults: { dev: { primary: 'engineer', fallback: 'spare' } } });
   s.raw.rules.push({ to: 'engineer-tier-standard', when: { source: 'console', types: ['dag.demo.dev.standard'] } });
   s.save();
-  const out = await s.choose({ nodeId: 'repair', run: { role: 'dev', project: path.join(repo, 'demo'), tier: 'standard', attempt: 3 } });
+  const out = await s.choose({ nodeId: 'repair', run: { role: 'dev', project: path.join(repo, 'demo'), tier: 'standard', attempt: 3, failureCategory: 'capability_gap' } });
   assert.equal(out.platform, 'spare');
 });
 
@@ -136,7 +141,7 @@ test('single-platform and unknown-current environments safely keep the default e
   assert.deepEqual(await s.choose({ run: s.run }), fallback);
   delete s.settings.roles;
   s.save();
-  assert.deepEqual(await s.choose({ run: { role: 'dev', attempt: 3 } }), fallback);
+  assert.deepEqual(await s.choose({ run: { role: 'dev', attempt: 3, failureCategory: 'capability_gap' } }), fallback);
 });
 
 test('missing or corrupt runtime files and probe failures do not throw', async t => {
@@ -159,7 +164,7 @@ test('derives the failing route and bumped tier from the node contract when run.
   const s = setup(t);
   s.raw.rules.push({ to: 'critic-tier-light', when: { source: 'console', types: ['dag.demo.dev.light'] } });
   s.save();
-  const run = { role: 'dev', project: path.join(repo, 'demo'), attempt: 3,
+  const run = { role: 'dev', project: path.join(repo, 'demo'), attempt: 3, failureCategory: 'capability_gap',
     nodes: [{ id: 'repair', complexity: 'light', contract: { files: ['src/view.mjs'] } }] };
   const out = await s.choose({ nodeId: 'repair', run });
   assert.notEqual(out.platform, 'critic');
@@ -190,5 +195,66 @@ test('ambiguous actual routes preserve the default escalation instead of guessin
     { to: 'critic-tier-standard', when: { source: 'console', types: ['dag.demo.dev.standard'] } },
   );
   s.save();
-  assert.deepEqual(await s.choose({ nodeId: 'repair', run: { role: 'dev', project: path.join(repo, 'demo'), tier: 'standard' } }), fallback);
+  assert.deepEqual(await s.choose({ nodeId: 'repair', run: { role: 'dev', project: path.join(repo, 'demo'), tier: 'standard', failureCategory: 'capability_gap' } }), fallback);
+});
+
+test('structured failureCategory: only capability_gap bumps tier (capped at heavy); env/auth/deps/test_baseline/approach/unknown never bump', async t => {
+  assert.deepEqual(FAILURE_CATEGORIES, ['capability_gap', 'env', 'auth', 'deps', 'test_baseline', 'approach', 'unknown']);
+  assert.equal(canBumpTierForFailure('capability_gap'), true);
+  assert.equal(classifyFailure({ lastError: '401 Unauthorized invalid token' }), 'auth');
+  assert.equal(classifyFailure({ detail: { tests: 'ERR_MODULE_NOT_FOUND Cannot find package foo' } }), 'deps');
+  assert.equal(classifyFailure({ lastError: 'ECONNREFUSED 127.0.0.1:5432' }), 'env');
+  assert.equal(classifyFailure({ reason: 'nothing-to-publish' }), 'approach');
+  assert.equal(classifyFailure({ detail: { tests: 'pre-existing baseline flaky test' } }), 'test_baseline');
+  assert.equal(classifyFailure({}), 'unknown');
+
+  const s = setup(t);
+  for (const cat of ['env', 'auth', 'deps', 'test_baseline', 'approach', 'unknown']) {
+    assert.equal(canBumpTierForFailure(cat), false, cat);
+    const out = await s.choose({
+      nodeId: 'repair',
+      run: { role: 'dev', attempt: 3, platform: 'engineer', tier: 'light', failureCategory: cat },
+      nextTier: 'standard',
+    });
+    assert.equal(out.tierBump, 0, `${cat} 不得升档`);
+    assert.equal(out.tier, 'light', `${cat} 必须保持当前档位`);
+    assert.equal(out.failureCategory, cat);
+    assert.equal(out.platform, 'critic', `${cat} 仍可执行异构平台切换`);
+  }
+
+  // capability_gap 在 heavy 封顶，永不进入 xhigh
+  const capped = await s.choose({
+    nodeId: 'repair',
+    run: { role: 'dev', attempt: 3, platform: 'engineer', tier: 'heavy', failureCategory: 'capability_gap' },
+    nextTier: 'xhigh',
+  });
+  assert.equal(capped.tier, 'heavy');
+  assert.notEqual(capped.tier, 'xhigh');
+});
+
+test('classifyFailure 识别容量不足表述与 npm ERR!，且能力不足不被 auth 领域词误覆盖、通过测试日志不污染分类', () => {
+  for (const text of [
+    '确实因容量无法完成本节点，建议升档或拆批',
+    '单轮容量不足，无法完成全部改造',
+    '本节点任务量超出容量，未收敛',
+    '上下文超限导致推理中断',
+    'capacity limit reached before finishing refactor',
+    'context window exceeded while resolving state machine',
+  ]) {
+    assert.equal(classifyFailure({ detail: { tests: text } }), 'capability_gap', text);
+  }
+  // 磁盘容量属于 env，不得误判为 capability_gap
+  assert.equal(classifyFailure({ detail: { tests: '磁盘容量不足，写入失败' } }), 'env');
+  assert.equal(classifyFailure({ lastError: 'ENOSPC disk capacity exceeded' }), 'env');
+  // 能力/容量不足文本提到 auth/oauth/credentials 领域词时仍判 capability_gap，纯 401 仍判 auth
+  assert.equal(classifyFailure({ detail: { tests: '因容量不足无法完成 oauth credentials 边界重构' } }), 'capability_gap');
+  assert.equal(classifyFailure({ detail: { tests: '401 Unauthorized: invalid token' } }), 'auth');
+  // npm ERR! 带空格后缀应命中 deps
+  assert.equal(classifyFailure({ detail: { tests: 'npm ERR! code E404 Not Found' } }), 'deps');
+  assert.equal(classifyFailure({ lastError: 'npm ERR! peer dep conflict' }), 'deps');
+  // 已通过的验证日志（exitCode === 0）不得污染分类
+  assert.equal(
+    classifyFailure({ reason: 'outcome:rework', detail: { tests: '实现缺边界处理' }, tests: { exitCode: 0, tail: 'ok - 401 Unauthorized test passed' } }),
+    'unknown',
+  );
 });

@@ -24,7 +24,7 @@ import {
   unregisterApprovedProject,
 } from './projects.mjs';
 import { readRuleOptions, defaultCheck } from './rules.mjs';
-import { readPlatformModelsAsync, applyPlatformModels, ensureProjectDagRoutes, sessionPlatformsAsync, PlatformModelsError } from './platform-models.mjs';
+import { readPlatformModelsAsync, applyPlatformModels, ensureProjectDagRoutes, sessionPlatformsAsync, PlatformModelsError, normalizeExplicitTier } from './platform-models.mjs';
 import { loadPolicy } from './detour-policy.mjs';
 import { reconcile, syncPrompt, createSyncState } from '../mobile/src/features/device-sync/index.mjs';
 import { classifySessionRequest } from './session-classify.mjs';
@@ -37,7 +37,7 @@ import { redactDiagText } from './dag-run.mjs';
 import { checkForUpdate } from './update-check.mjs';
 import { saveMaxSessions, sessionLimitPayload, parseMaxSessionsValue, readSessionCloseoutSetting, saveSessionCloseoutSetting } from './config.mjs';
 
-import { compareArtifacts, MAX_DOWNLOAD_BYTES, MAX_FILES } from './artifacts.mjs';
+import { buildPreviewErrorHtml, compareArtifacts, MAX_DOWNLOAD_BYTES, MAX_FILES, MAX_HTML_PREVIEW_BYTES, readSessionHtmlPreview } from './artifacts.mjs';
 import { isSvgPreviewBlocked, streamFileDownload } from './archive-artifacts.mjs';
 
 function securityHeaders() {
@@ -386,7 +386,7 @@ async function cardDelegateRoute(req, res, url, route, ctx) {
   jsonResponse(res, 200, { ...result, sourceDeviceId: device.id });
 }
 
-async function sessionContinue(res, url, route, ctx) {
+async function sessionContinue(res, url, route, ctx, body = {}) {
   const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
   if (!id) fail(404);
   const sessions = ctx.config.schedulingSessions;
@@ -397,7 +397,9 @@ async function sessionContinue(res, url, route, ctx) {
   // 不放宽网页侧校验：项目必须仍在已发现仓库列表中。
   const known = findProject(await ensureKnownProjects(ctx.config, readRuleOptions(ctx.config).rules || []), record.project);
   if (!known) fail(400);
-  const result = await sessions.continueSession(id);
+  const tier = normalizeExplicitTier(body?.tier, record.kind || 'scheduling');
+  const platform = body?.platform == null || body?.platform === '' ? undefined : String(body.platform);
+  const result = (platform !== undefined || tier) ? await sessions.continueSession(id, { ...(platform !== undefined ? { platform } : {}), ...(tier ? { tier } : {}) }) : await sessions.continueSession(id);
   jsonResponse(res, 201, { ...result, sourceDeviceId: ctx.device.id });
 }
 
@@ -431,15 +433,26 @@ export function redeemPreviewTicket(ticket) {
 // 源比对对不透明源必然失败，浏览器会直接拒绝渲染（artifact-preview-fix 事故根因）。
 // iframe 与响应 CSP 都保留不透明来源，链接被单独打开时同样隔离控制台，
 // 票据仍是 60 秒一次性兑换，去掉它不会放宽预览的隔离。
-export function sendPreviewHtml(res, html) {
+export function sendPreviewHtml(res, html, { headOnly = false } = {}) {
   res.writeHead(200, {
     'content-type': 'text/html; charset=utf-8',
-    // media-src data:/blob: ——试听类产物把音频内联成 data:URI，default-src 'none' 会把播放器一起挡掉，
-    // 主人只看到播放器不出声（2026-12-17 苏州话试听事故）。只放开本地内联媒体，外连仍全禁。
-    'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src data: blob:; base-uri 'none'; form-action 'none'; sandbox allow-scripts",
+    // img-src data: / media-src data: blob: ——单文件对照稿与试听产物把图片/音频内联成 data:URI，
+    // 只放开本地内联图片与媒体，外连仍由 default-src 'none' 全禁，并保持沙箱隔离。
+    'content-security-policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'",
+    'x-content-type-options': 'nosniff',
     'cache-control': 'no-store',
   });
-  res.end(String(html ?? ''));
+  res.end(headOnly ? undefined : String(html ?? ''));
+}
+
+export function sendPreviewErrorHtml(res, status, message, { headOnly = false } = {}) {
+  res.writeHead(status, {
+    'content-type': 'text/html; charset=utf-8',
+    'content-security-policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+    'x-content-type-options': 'nosniff',
+    'cache-control': 'no-store',
+  });
+  res.end(headOnly ? undefined : buildPreviewErrorHtml({ message }));
 }
 
 async function previewTicketRoute(res, url, route, ctx) {
@@ -447,8 +460,15 @@ async function previewTicketRoute(res, url, route, ctx) {
   const requested = String(url.searchParams.get('path') || '');
   if (!requested) return jsonResponse(res, 400, { error: '缺少产物路径' });
   if (isSvgPreviewBlocked(requested)) return jsonResponse(res, 400, { error: 'SVG 仅支持按图片预览，不能作为 HTML 执行' });
-  // 签发前验证会话归属、文件路径与预览上限。
-  await ctx.config.schedulingSessions.readSessionArtifact(id, requested);
+  // 签发前验证会话归属、文件路径与 HTML 20MB 独立预览上限。
+  try {
+    await readSessionHtmlPreview(ctx.config.schedulingSessions, id, requested, { maxBytes: MAX_HTML_PREVIEW_BYTES });
+  } catch (error) {
+    if (error?.status === 413 || error?.code === 'PREVIEW_TOO_LARGE') {
+      return jsonResponse(res, 413, { error: '该 HTML 文件超过 20MB 在线预览上限，请下载后查看', overCap: true, download: true });
+    }
+    throw error;
+  }
   const ticket = issuePreviewTicket(id, requested);
   jsonResponse(res, 200, { device: ctx.device, ticket, url: '/mobile/preview?ticket=' + ticket });
 }
@@ -647,11 +667,12 @@ async function sessionCreateRoute(res, body, ctx, req) {
   // 与网页同口径：kind 缺省恒为普通会话，不再按首句分类；显式 kind 是用户手动选择，始终优先。
   const kind = explicit || 'normal';
   const platform = String(body.platform ?? '').trim() || null;
+  const tier = normalizeExplicitTier(body.tier, kind);
   const attachments = Array.isArray(body.attachments) && body.attachments.length ? body.attachments : undefined;
-  const fields = { project: known.path, kind, platform, attachments: attachments?.length || 0, sourceDeviceId: ctx.device.id };
+  const fields = { project: known.path, kind, platform, ...(tier ? { tier } : {}), attachments: attachments?.length || 0, sourceDeviceId: ctx.device.id };
   let result;
   try {
-    result = await sessions.start({ kind, prompt, project: known.path, platform, ...(kind !== 'scheduling' ? { ownerMessage: true } : {}), ...(attachments ? { attachments } : {}) });
+    result = await sessions.start({ kind, prompt, project: known.path, platform, ...(tier ? { tier } : {}), ...(kind !== 'scheduling' ? { ownerMessage: true } : {}), ...(attachments ? { attachments } : {}) });
     if (typeof ctx.annotateDesignSession === 'function') result = await ctx.annotateDesignSession(result);
   } catch (error) { auditFailure(ctx, req, 'session.create', fields); throw error; }
   audit(ctx, req, 'session.create', fields);
@@ -666,9 +687,10 @@ async function sessionSwitchPlatformRoute(res, url, route, ctx, body, req) {
   const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
   if (!id) fail(404);
   const platform = body.platform == null || body.platform === '' ? null : String(body.platform);
-  const fields = { sessionId: id, sourceDeviceId: ctx.device.id };
+  const tier = body.tier === undefined || body.tier === null || body.tier === '' ? undefined : body.tier;
+  const fields = { sessionId: id, ...(tier !== undefined ? { tier: String(tier) } : {}), sourceDeviceId: ctx.device.id };
   let result;
-  try { result = await sessions.switchPlatform(id, { platform }); }
+  try { result = await sessions.switchPlatform(id, { platform, ...(tier !== undefined ? { tier } : {}) }); }
   catch (error) { auditFailure(ctx, req, 'session.switchPlatform', fields); throw error; }
   audit(ctx, req, 'session.switchPlatform', fields);
   jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
@@ -1315,7 +1337,7 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'card-answer' || route.key === 'card-authorize') return await cardWrite(route, req, res, url, ctx, body);
     if (route.key === 'card-resolve') return await cardResolveRoute(req, res, url, route, ctx, body);
     if (route.key === 'card-delegate') return await cardDelegateRoute(req, res, url, route, ctx);
-    if (route.key === 'session-continue') return await sessionContinue(res, url, route, ctx);
+    if (route.key === 'session-continue') return await sessionContinue(res, url, route, ctx, body);
     if (route.key === 'session-download') return await sessionDownload(req, res, url, route, ctx);
     if (route.key === 'rule-action') return await ruleAction(req, res, url, route, ctx, body);
     if (route.key === 'session-classify') return sessionClassifyRoute(res, body);

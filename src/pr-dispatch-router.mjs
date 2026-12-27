@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
 import { completePrFiles } from './pr-files.mjs';
-import { prDispatchTier, prDispatchType, prNumberFromSubject, sameDir, sameRepo } from './pr-review-chain.mjs';
+import { maxPrTier, normalizePrTier, prDispatchTier, prDispatchType, prNumberFromSubject, sameDir, sameRepo } from './pr-review-chain.mjs';
 import { gitRepoOf } from './pr-review-sweep.mjs';
 import { consumes } from './dag-routing.mjs';
 
@@ -35,8 +35,10 @@ export async function routePrEvents({ events, project, rules, readRules = async 
     if (detail.headSha && !String(detail.headSha).startsWith('rework-') && detail.headSha !== found.headRefOid) { superseded.push(pr); continue; }
     const files = await completePrFiles({ repo, number: pr, headSha: found.headRefOid, changedFiles: found.changedFiles, cwd: project, gh }, { execute });
     const currentRules = await readRules();
-    // 分支合入最新 main 后净 diff 可能归零：仍经分页与 head 校验确认空清单，再按审阅底线（standard）或开发轻档派发，避免卡死同组其他事件。
-    const tier = files.length ? prDispatchTier(files, role === 'review' ? 'review' : 'dev') : (role === 'review' ? 'standard' : 'light');
+    // 分支合入最新 main 后净 diff 可能归零：仍经分页与 head 校验确认空清单，再按默认轻档结合 minTier 派发，避免卡死同组其他事件。
+    const fileRiskTier = files.length ? prDispatchTier(files, role === 'review' ? 'review' : 'dev') : 'light';
+    const minTier = role === 'review' && detail.minTier ? normalizePrTier(detail.minTier, 'light') : 'light';
+    const tier = role === 'review' ? maxPrTier(fileRiskTier, minTier) : fileRiskTier;
     const type = prDispatchType(currentRules, event.type, tier);
     if (type === event.type) throw new Error('PR 分档规则不可用');
     const base = currentRules.find(rule => sameDir(rule.cwd, project) && rule.when?.types?.includes(event.type));

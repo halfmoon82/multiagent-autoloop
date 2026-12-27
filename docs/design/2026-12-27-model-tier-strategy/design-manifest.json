@@ -1,0 +1,226 @@
+{
+  "schema": 2,
+  "designId": "model-tier-strategy-2026-12-27",
+  "verifierPath": "docs/design/2026-12-27-model-tier-strategy/verifier.mjs",
+  "artifacts": [
+    {
+      "path": "docs/2026-12-27-model-tier-design/model-tier-comparison.html",
+      "sha256": "8857803e7f120c31837f49dd92b8431a65773c4d92942a14db2ec2db41feb840"
+    },
+    {
+      "path": "docs/2026-12-27-model-tier-design/model-tier-design-baseline.pdf",
+      "sha256": "67b285385e3a15d3bcfd6ceabeb2f34a434700cd2a48b323c4443e101e348af1"
+    },
+    {
+      "path": "docs/design/2026-12-27-model-tier-strategy/verifier.mjs",
+      "sha256": "81f58d1b44d1a08a719cbb8b60ff45bf4980852731f893988514a5e7dc18d99e"
+    },
+    {
+      "path": "docs/design/2026-12-27-model-tier-strategy/fallback.mjs",
+      "sha256": "f281986cd518c1b27e85958c7e2963b6942a14c15c14dcf737343a2858ff72a7"
+    },
+    {
+      "path": "docs/2026-12-27-model-tier-design/web-admin-after.jpg",
+      "sha256": "d636cd2f2efc15d2be28fc8b72c6ae2806efc4766e9e0ee65c94595c2abbe63c"
+    },
+    {
+      "path": "docs/2026-12-27-model-tier-design/web-new-session-after.jpg",
+      "sha256": "64a7e5820ab47624fd424f0bc46715205d9a39d0d4eeaa303a36eed614c26a4f"
+    },
+    {
+      "path": "docs/2026-12-27-model-tier-design/mobile-admin-after.jpg",
+      "sha256": "46c10c379d3b3130b37c0acee6fa413f0b085c230b271930e26487298548e0bc"
+    },
+    {
+      "path": "docs/2026-12-27-model-tier-design/mobile-new-session-after.jpg",
+      "sha256": "ae9ed2d6eaf73dc2a67b733ac44b08bc469735a2ee90ecf0c2e3a62a79bff594"
+    },
+    {
+      "path": "docs/2026-12-27-model-tier-design/harmony-admin-inner-after.jpg",
+      "sha256": "019074c0b0af336e86915646980a4785635e8090009e5ec0e249895700625ed1"
+    },
+    {
+      "path": "docs/2026-12-27-model-tier-design/harmony-admin-outer-after.jpg",
+      "sha256": "923f540c6b7b1d65f807515eaa4eae558b935e1a2a9a7ce8d55ff60c0d50ea79"
+    },
+    {
+      "path": "docs/2026-12-27-model-tier-design/harmony-new-session-after.jpg",
+      "sha256": "9184e01ab690193aa8398acef9c32f9dd1a83a7ec65146731d5baae9a062f8b2"
+    },
+    {
+      "path": "docs/2026-12-27-model-tier-design/harmony-preview-dl-after.jpg",
+      "sha256": "194e4b296746f0f19cf7b8eb58dbc9dbe50b76995eb379cd5030c93501b43c59"
+    }
+  ],
+  "surfaces": [
+    {
+      "id": "web-admin-platform-models",
+      "route": "#view-admin",
+      "viewports": [
+        "1440x900"
+      ],
+      "states": [
+        "platform-models-4tier"
+      ],
+      "interactions": [
+        "edit-platform-xhigh",
+        "edit-session-tier",
+        "save-platform-models"
+      ],
+      "referencePaths": [
+        "docs/2026-12-27-model-tier-design/web-admin-after.jpg"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-27-model-tier-design/model-tier-comparison.html"
+    },
+    {
+      "id": "web-new-session-dialog",
+      "route": "#new-session-dialog",
+      "viewports": [
+        "1440x900"
+      ],
+      "states": [
+        "tier-selector-ready"
+      ],
+      "interactions": [
+        "select-session-tier",
+        "guard-scheduling-tier"
+      ],
+      "referencePaths": [
+        "docs/2026-12-27-model-tier-design/web-new-session-after.jpg"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-27-model-tier-design/model-tier-comparison.html"
+    },
+    {
+      "id": "mobile-admin-platform-models",
+      "route": "#page-admin",
+      "viewports": [
+        "390x844"
+      ],
+      "states": [
+        "platform-models-4tier"
+      ],
+      "interactions": [
+        "edit-platform-xhigh",
+        "edit-session-tier"
+      ],
+      "referencePaths": [
+        "docs/2026-12-27-model-tier-design/mobile-admin-after.jpg"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-27-model-tier-design/model-tier-comparison.html"
+    },
+    {
+      "id": "mobile-new-session-form",
+      "route": "#page-sessions",
+      "viewports": [
+        "390x844"
+      ],
+      "states": [
+        "tier-selector-ready"
+      ],
+      "interactions": [
+        "select-session-tier",
+        "guard-scheduling-tier"
+      ],
+      "referencePaths": [
+        "docs/2026-12-27-model-tier-design/mobile-new-session-after.jpg"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-27-model-tier-design/model-tier-comparison.html"
+    },
+    {
+      "id": "harmony-admin-inner",
+      "route": "/?shell=harmony#view-admin",
+      "viewports": [
+        "850x601"
+      ],
+      "states": [
+        "inner-wide-6col"
+      ],
+      "interactions": [
+        "wide-table-6col"
+      ],
+      "referencePaths": [
+        "docs/2026-12-27-model-tier-design/harmony-admin-inner-after.jpg"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-27-model-tier-design/model-tier-comparison.html"
+    },
+    {
+      "id": "harmony-admin-outer",
+      "route": "/?shell=harmony#view-admin",
+      "viewports": [
+        "416x608"
+      ],
+      "states": [
+        "outer-stacked-cards"
+      ],
+      "interactions": [
+        "outer-stacked-cards"
+      ],
+      "referencePaths": [
+        "docs/2026-12-27-model-tier-design/harmony-admin-outer-after.jpg"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-27-model-tier-design/model-tier-comparison.html"
+    },
+    {
+      "id": "harmony-new-session-outer",
+      "route": "/?shell=harmony#new-session-dialog",
+      "viewports": [
+        "416x608"
+      ],
+      "states": [
+        "outer-dialog-tier-selector"
+      ],
+      "interactions": [
+        "select-session-tier"
+      ],
+      "referencePaths": [
+        "docs/2026-12-27-model-tier-design/harmony-new-session-after.jpg"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-27-model-tier-design/model-tier-comparison.html"
+    },
+    {
+      "id": "artifact-html-preview",
+      "route": "#artifact-dialog",
+      "viewports": [
+        "1440x900",
+        "416x608"
+      ],
+      "states": [
+        "html-20mb-preview"
+      ],
+      "interactions": [
+        "preview-html-preview-20mb"
+      ],
+      "referencePaths": [
+        "docs/2026-12-27-model-tier-design/harmony-preview-dl-after.jpg"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-27-model-tier-design/model-tier-comparison.html"
+    },
+    {
+      "id": "harmony-download-progress",
+      "route": "/?shell=harmony#artifact-dialog",
+      "viewports": [
+        "416x608"
+      ],
+      "states": [
+        "harmony-direct-download-progress"
+      ],
+      "interactions": [
+        "download-direct-progress"
+      ],
+      "referencePaths": [
+        "docs/2026-12-27-model-tier-design/harmony-preview-dl-after.jpg"
+      ],
+      "change": "modify",
+      "comparisonPath": "docs/2026-12-27-model-tier-design/model-tier-comparison.html"
+    }
+  ],
+  "fallbackVerifierPath": "docs/design/2026-12-27-model-tier-strategy/fallback.mjs"
+}

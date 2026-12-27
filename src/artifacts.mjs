@@ -12,6 +12,7 @@ export const EXCLUDED_DIRS = new Set(['.git', 'node_modules', '.worktrees', 'dis
 export const MAX_DEPTH = 3;
 export const MAX_FILES = 50;
 export const MAX_BYTES = 500 * 1024;
+export const MAX_HTML_PREVIEW_BYTES = 20 * 1024 * 1024;
 export const SESSION_ARTIFACTS_DIR = 'session-artifacts';
 const SAFE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const normalizeRelPath = value => String(value ?? '').replace(/\\/g, '/');
@@ -150,6 +151,72 @@ export function resolveDownload(cwd, relPath, { maxBytes = MAX_DOWNLOAD_BYTES, m
   if (session) assertSessionOwnership(session, info, root);
   if (info.overDownloadLimit) throw new Error(`产物文件过大（${Math.ceil(info.size / 1024 / 1024)}MB，上限 ${Math.round(maxBytes / 1024 / 1024)}MB）`);
   return { real: info.real, name: info.name, size: info.size };
+}
+
+function previewTooLargeError(maxBytes = MAX_HTML_PREVIEW_BYTES) {
+  const limitMb = Math.max(1, Math.round(maxBytes / 1024 / 1024));
+  const err = new Error(`该 HTML 文件超过 ${limitMb}MB 在线预览上限，请下载后查看`);
+  err.status = 413;
+  err.code = 'PREVIEW_TOO_LARGE';
+  return err;
+}
+
+// 从已通过统一安全校验的下载解析结果读取 HTML 预览正文（默认 20MB 独立上限，先按 stat.size 拦截再核验实读字节）。
+export function readResolvedHtmlPreview(resolved, { relPath = '', maxBytes = MAX_HTML_PREVIEW_BYTES } = {}) {
+  if (!resolved?.real) {
+    const err = new Error('产物不存在或已移出会话目录');
+    err.status = 404;
+    throw err;
+  }
+  if (Number(resolved.size) > maxBytes) throw previewTooLargeError(maxBytes);
+  const bytes = readFileSync(resolved.real);
+  if (bytes.length > maxBytes) throw previewTooLargeError(maxBytes);
+  if (bytes.includes(0)) {
+    const err = new Error(`不支持纯文本预览：二进制文件请下载查看（${relPath || resolved.name || ''}）`);
+    err.status = 400;
+    throw err;
+  }
+  let content;
+  try {
+    content = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    const err = new Error(`不支持纯文本预览：非 UTF-8 文件请下载查看（${relPath || resolved.name || ''}）`);
+    err.status = 400;
+    throw err;
+  }
+  const normalized = normalizeRelPath(relPath || resolved.name || '');
+  return { path: normalized, name: resolved.name || path.basename(normalized), content };
+}
+
+// 会话 HTML 预览读取：优先复用 readSessionArtifact（保持全部既有会话校验与单测桩兼容），
+// 命中纯文本 500KB 上限时走同一会话归属与路径校验的 resolveSessionDownload 按 20MB 独立上限读取。
+export async function readSessionHtmlPreview(schedulingSessions, id, relPath, { maxBytes = MAX_HTML_PREVIEW_BYTES } = {}) {
+  try {
+    return await schedulingSessions.readSessionArtifact(id, relPath, { maxBytes });
+  } catch (error) {
+    const msg = String(error?.message || error || '');
+    if (!/过大|too large/i.test(msg) || typeof schedulingSessions?.resolveSessionDownload !== 'function') {
+      throw error;
+    }
+    const resolved = await schedulingSessions.resolveSessionDownload(id, relPath);
+    return readResolvedHtmlPreview(resolved, { relPath, maxBytes });
+  }
+}
+
+function escapePreviewHtml(text) {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// 无脚本自包含可读错误提示页：防止任何预览路由异常输出裸 JSON 在 iframe 中触发 Chromium/ArkWeb「美观输出」。
+export function buildPreviewErrorHtml({ title = '无法在线预览', message = '预览内容不可用，请下载后查看' } = {}) {
+  const safeTitle = escapePreviewHtml(title);
+  const safeMsg = escapePreviewHtml(message);
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${safeTitle}</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;background:#f5f6f8;color:#1d2129;font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}.card{max-width:440px;width:100%;background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:24px;box-shadow:0 4px 16px rgba(15,23,42,.06);text-align:center}h1{margin:0 0 10px;font-size:18px;font-weight:600;color:#111827}p{margin:0;font-size:14px;color:#4b5563;word-break:break-word}.hint{margin-top:14px;font-size:12.5px;color:#6b7280}</style></head><body><main class="card" role="alert"><h1>${safeTitle}</h1><p>${safeMsg}</p><p class="hint">可使用顶部「下载」按钮保存到本地查看</p></main></body></html>`;
 }
 
 // ---- 全局产物页：跨会话只读汇总（DAG 节点 artifacts）----

@@ -40,6 +40,7 @@ import { prepareNativeLauncher } from './native-launcher.mjs';
 import { captureSessionBillingSnapshot } from './billing-snapshot.mjs';
 import { ClaudeUsageCollector, promptBillingUsage } from './provider-usage.mjs';
 import { NativePermissionBridge } from './session-full-access.mjs';
+import { SESSION_TIERS, normalizeExplicitTier, PlatformModelsError } from './platform-models.mjs';
 
 // 带附件时用户正文额度（附件清单另计，见 send）。
 const ATTACHMENT_TEXT_LIMIT = 12000;
@@ -788,12 +789,19 @@ export class SchedulingSessionManager {
   }
 
   // 已存档列表排除仍在内存活跃的会话：它们的真相在上面的活跃组，避免同一会话两处展示。
+  #enrichArchivedTier(item) {
+    if (!item || !item.id) return item;
+    const saved = this.#readTierSidecar(item.id);
+    if (!saved?.tier) return item;
+    return { ...item, tier: saved.tier };
+  }
+
   async listArchived() {
     if (!this.archive) return [];
     await this.#ensureBootMarked();
     try {
       const { sessions } = await this.archive.loadAllDetailed();
-      return sessions.filter(item => !this.sessions.has(item.id));
+      return sessions.filter(item => !this.sessions.has(item.id)).map(item => this.#enrichArchivedTier(item));
     } catch { return []; }
   }
 
@@ -804,7 +812,7 @@ export class SchedulingSessionManager {
       const { sessions } = typeof this.archive.loadSummaries === 'function'
         ? await this.archive.loadSummaries()
         : await this.archive.loadAllDetailed();
-      return sessions.filter(item => !this.sessions.has(item.id)).map(item => item[ARCHIVE_SUMMARY] ?? toArchiveSummary(item));
+      return sessions.filter(item => !this.sessions.has(item.id)).map(item => this.#enrichArchivedTier(item[ARCHIVE_SUMMARY] ?? toArchiveSummary(item)));
     } catch { return []; }
   }
 
@@ -813,7 +821,7 @@ export class SchedulingSessionManager {
     if (!isArchiveId(archiveId) || !this.archive) throw new ArchiveError('会话存档不存在', { status: 404 });
     await this.#ensureBootMarked();
     if (this.sessions.has(archiveId)) throw new ArchiveError('会话存档不存在', { status: 404 });
-    return this.archive.read(archiveId);
+    return this.#enrichArchivedTier(await this.archive.read(archiveId));
   }
 
   // #92 控制台重启：从 console-sessions 存档恢复调度会话视图，逐个用存档里的数字
@@ -920,11 +928,11 @@ export class SchedulingSessionManager {
   }
 
   // 会话内中途切换平台：先把目标平台新会话起好，再自动关闭并归档旧会话；任何启动失败都不动旧会话。
-  async switchPlatform(id, { platform = null } = {}) {
+  async switchPlatform(id, { platform = null, tier = undefined } = {}) {
     const record = this.sessions.get(String(id || ''));
     if (!record) throw new SchedulingSessionError('会话不存在或已关闭', { status: 404 });
     if (record.switchingPromise) return record.switchingPromise;
-    const task = this.#switchPlatformInner(record, platform).finally(() => { record.switchingPromise = null; });
+    const task = this.#switchPlatformInner(record, platform, tier).finally(() => { record.switchingPromise = null; });
     record.switchingPromise = task;
     return task;
   }
@@ -953,11 +961,15 @@ export class SchedulingSessionManager {
     return { ...view, fallbackPlatform: fallback?.id || null, fallbackPlatformLabel: fallback?.label || null };
   }
 
-  async #switchPlatformInner(record, platform) {
+  async #switchPlatformInner(record, platform, tier = undefined) {
     const kind = record.kind || 'scheduling';
     if (record.hub || record.workerSession || !['normal', 'design'].includes(kind)) {
       throw new SchedulingSessionError('只有普通会话或设计会话支持中途切换平台（调度会话由中台规则分派）', { status: 400 });
     }
+    let requestedTier = null;
+    try { requestedTier = normalizeExplicitTier(tier, kind); }
+    catch (error) { throw new SchedulingSessionError(error.message, { status: 400 }); }
+    const effectiveTier = requestedTier || record.explicitTier || this.#readTierSidecar(record.id)?.explicitTier || null;
     if (record.closed || ['closing', 'closed'].includes(record.status)) {
       throw new SchedulingSessionError('会话已关闭，请在已归档列表继续', { status: 409 });
     }
@@ -984,6 +996,7 @@ export class SchedulingSessionManager {
       nextView = await this.start({
         kind, prompt: switchPrompt, project: record.project, continuedFrom: record.id,
         planApproved: record.planApproved === true, platform: targetId, switchReplaceId: record.id,
+        ...(effectiveTier ? { tier: effectiveTier } : {}),
       });
     } catch (error) {
       throw new SchedulingSessionError(`未创建新会话、原会话未关闭：${safeMessage(error)}`, { status: error.status || 502, conflict: error.conflict || null });
@@ -1007,7 +1020,7 @@ export class SchedulingSessionManager {
 
   // 用存档转录新建会话续跑（ACP 无法跨进程重连，只能新建）。
   // kind 可选：缺省沿用原类型；换类型时按新类型注入提示词与权限矩阵（设计会话的放行状态不跨类型继承）。
-  async continueSession(id, { kind = null } = {}) {
+  async continueSession(id, { kind = null, platform = null, tier = undefined } = {}) {
     if (!this.archive) throw new SchedulingSessionError('会话存档不可用（未配置运行目录）', { status: 503 });
     if (kind !== null && kind !== undefined && !SESSION_KINDS.includes(kind)) throw new SchedulingSessionError('会话类型必须是 normal、scheduling 或 design', { status: 400 });
     let record;
@@ -1016,7 +1029,21 @@ export class SchedulingSessionManager {
     const prompt = await this.archive.buildContinuation(id);
     const originalKind = record.kind || 'scheduling';
     const nextKind = kind || originalKind;
-    return this.start({ kind: nextKind, prompt, project: record.project, continuedFrom: record.id, planApproved: nextKind === originalKind && record.planApproved === true, platform: nextKind === originalKind ? record.platform || null : null });
+    let requestedTier = null;
+    try { requestedTier = normalizeExplicitTier(tier, nextKind); }
+    catch (error) { throw new SchedulingSessionError(error.message, { status: 400 }); }
+    const inheritedTier = !requestedTier && nextKind === originalKind ? (this.#readTierSidecar(id)?.explicitTier || null) : null;
+    const effectiveTier = requestedTier || inheritedTier || null;
+    const chosenPlatform = String(platform ?? '').trim() || null;
+    return this.start({
+      kind: nextKind,
+      prompt,
+      project: record.project,
+      continuedFrom: record.id,
+      planApproved: nextKind === originalKind && record.planApproved === true,
+      platform: chosenPlatform || (nextKind === originalKind ? record.platform || null : null),
+      ...(effectiveTier ? { tier: effectiveTier } : {}),
+    });
   }
 
   // 「建议改开设计会话」卡的点选（网页与 App 共用）：choice = design | stay。
@@ -1068,10 +1095,13 @@ export class SchedulingSessionManager {
     if (isRestartActive(this.runtimeRoot)) throw new SchedulingSessionError('控制台或 Hub 正在安全重启，暂不接受新任务，请稍后再试', { status: 503 });
   }
 
-  async start({ kind = 'scheduling', prompt, project, attachments = [], continuedFrom = null, planApproved = false, platform = null, switchReplaceId = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null, ownerMessage = false } = {}) {
+  async start({ kind = 'scheduling', prompt, project, attachments = [], continuedFrom = null, planApproved = false, platform = null, tier = null, switchReplaceId = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null, ownerMessage = false } = {}) {
     workerSignal?.throwIfAborted();
     this.#assertNotRestarting();
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
+    let explicitTier = null;
+    try { explicitTier = normalizeExplicitTier(tier, sessionKind); }
+    catch (error) { throw new SchedulingSessionError(error.message, { status: 400 }); }
     if (workerLaunch?.readOnly && (sessionKind !== 'design' || planApproved)) throw new SchedulingSessionError('只读 worker 必须使用未批准的设计核验模式');
     const projectId = this.#validateProject(project);
     const sessionCwd = this.#projectCwd(projectId, {
@@ -1090,6 +1120,10 @@ export class SchedulingSessionManager {
       const origin = this.sessions.get(continuedFrom) || prior;
       inheritedTitleLocked = Boolean(origin.taskTitleLocked);
       taskTitle = archivedTaskTitle(origin);
+      // 续接/切平台沿用原会话持久化的单次显式 tier（同会话类型，且本次未另行显式覆盖）。
+      if (!explicitTier && (prior.kind || 'scheduling') === sessionKind && sessionKind !== 'scheduling') {
+        explicitTier = this.sessions.get(continuedFrom)?.explicitTier || this.#readTierSidecar(continuedFrom)?.explicitTier || null;
+      }
     }
     if (workerParent) {
       const parent = this.sessions.get(workerParent) || this.#startingHubParent(workerParent);
@@ -1199,8 +1233,18 @@ export class SchedulingSessionManager {
       finally { this.startingHubSessions.delete(sessionCwd); }
     }
     let launch = workerLaunch;
-    if (!launch) launch = this.sessionLaunch ? await this.sessionLaunch(sessionKind, platform || null) : null;
+    if (!launch) {
+      launch = this.sessionLaunch
+        ? await this.sessionLaunch(sessionKind, platform || null, explicitTier ? { tier: explicitTier } : undefined)
+        : null;
+    }
     checkSlot();
+    if (explicitTier && !launch) {
+      throw new SchedulingSessionError(`无法按指定档位「${explicitTier}」启动${SESSION_KIND_LABELS[sessionKind]}（平台模型未配置或不可用）`, { status: 400 });
+    }
+    if (explicitTier && launch?.tier && launch.tier !== explicitTier) {
+      throw new SchedulingSessionError(`会话档位不可降级（请求 ${explicitTier}，实际 ${launch.tier}）`, { status: 400 });
+    }
     if (platform && !launch) throw new SchedulingSessionError(`所选平台「${platform}」不可用于${SESSION_KIND_LABELS[sessionKind]}（未登记、只读或缺少启动命令）`, { status: 400 });
     const sessionRecordId = randomUUID();
     this.startingAcpSessions.set(sessionRecordId, {
@@ -1291,7 +1335,8 @@ export class SchedulingSessionManager {
         model: launch?.model || null,
         runtimeValidation,
         reportedModel: null,
-        tier: launch?.tier || null,
+        tier: launch?.tier || explicitTier || null,
+        explicitTier: explicitTier || null,
         fullAccess: launch?.fullAccess || null,
         nativeGuard,
         cwd: sessionCwd,
@@ -1331,6 +1376,7 @@ export class SchedulingSessionManager {
       };
       this.sessions.set(record.id, record);
       if (record.mission) { try { this.#writeMissionSidecar(record); } catch { /* #persist 稍后再写 */ } }
+      if (record.tier || record.explicitTier) { try { this.#writeTierSidecar(record); } catch { /* 存档目录未就绪时忽略 */ } }
     } finally {
       this.startingAcpSessions.delete(sessionRecordId);
     }
@@ -3659,6 +3705,36 @@ ${manifest}`;
 
   #missionSidecarFile(id) {
     return this.archive?.root && id ? path.join(this.archive.root, `${id}.mission.json`) : null;
+  }
+
+  #tierSidecarFile(id) {
+    return this.archive?.root && id && isArchiveId(String(id)) ? path.join(this.archive.root, `${id}.tier.json`) : null;
+  }
+
+  #readTierSidecar(id) {
+    const file = this.#tierSidecarFile(id);
+    if (!file) return null;
+    try {
+      const data = JSON.parse(readFileSync(file, 'utf8'));
+      if (!data || typeof data !== 'object') return null;
+      const tier = typeof data.tier === 'string' && SESSION_TIERS.includes(data.tier) ? data.tier : null;
+      const explicitTier = typeof data.explicitTier === 'string' && SESSION_TIERS.includes(data.explicitTier) ? data.explicitTier : null;
+      return (tier || explicitTier) ? { tier, explicitTier } : null;
+    } catch { return null; }
+  }
+
+  #writeTierSidecar(record) {
+    const file = this.#tierSidecarFile(record?.id);
+    if (!file || (!record.tier && !record.explicitTier)) return;
+    mkdirSync(this.archive.root, { recursive: true, mode: 0o700 });
+    const payload = {
+      tier: typeof record.tier === 'string' && SESSION_TIERS.includes(record.tier) ? record.tier : null,
+      explicitTier: typeof record.explicitTier === 'string' && SESSION_TIERS.includes(record.explicitTier) ? record.explicitTier : null,
+    };
+    const tmp = `${file}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
+    writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
+    try { renameSync(tmp, file); }
+    finally { try { unlinkSync(tmp); } catch { /* 已重命名 */ } }
   }
 
   #readMissionSidecar(id) {

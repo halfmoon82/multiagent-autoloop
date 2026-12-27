@@ -327,6 +327,69 @@ function buildOtherCard({ name, ext, executable, sizeText, downloadUrl }) {
   return card;
 }
 
+function defaultHtmlPreviewError(status) {
+  if (status === 413) return '该 HTML 文件超过 20MB 在线预览上限，请下载后查看';
+  if (status === 404) return '产物不存在或已移出会话目录，请稍后重试';
+  if (status === 400) return '该文件无法作为 HTML 在线预览，请下载后查看';
+  return '预览内容不可用，请下载后查看';
+}
+
+async function probeHtmlPreview(previewUrl) {
+  if (typeof fetch !== 'function') return { ok: true };
+  try {
+    let resp = await fetch(previewUrl, { method: 'HEAD', headers: { accept: 'application/json, text/html' } });
+    if (resp.status === 405 || resp.status === 501) {
+      resp = await fetch(previewUrl, { headers: { accept: 'application/json, text/html' } });
+    }
+    const contentType = resp.headers?.get('content-type') || '';
+    if (resp.ok && /^text\/html(?:;|$)/i.test(contentType)) {
+      return { ok: true };
+    }
+    let reason = defaultHtmlPreviewError(resp.status);
+    try {
+      const errResp = resp.status === 405 || resp.status === 501
+        ? resp
+        : await fetch(previewUrl, { headers: { accept: 'application/json' } });
+      const errType = errResp.headers?.get('content-type') || '';
+      if (/^application\/json(?:;|$)/i.test(errType)) {
+        const data = await errResp.json();
+        if (typeof data?.error === 'string' && data.error.trim()) reason = data.error.trim();
+      }
+    } catch { /* 回退状态码默认可读提示 */ }
+    return { ok: false, reason };
+  } catch {
+    return { ok: false, reason: '无法连接控制台读取预览，请稍后重试或下载查看' };
+  }
+}
+
+function buildPreviewErrorCard({ name, ext, sizeText, reason }) {
+  const card = el('div', 'artifact-other-card artifact-preview-error-card');
+  card.setAttribute('role', 'alert');
+  const icon = el('div', 'artifact-other-icon', ext ? `.${ext.toUpperCase()}` : 'HTML');
+  const title = el('h3', 'artifact-other-name', name);
+  const meta = el('p', 'artifact-other-meta', sizeText ? `${sizeText} · ${reason}` : reason);
+  const feedback = el('p', 'artifact-preview-feedback');
+  feedback.id = 'artifact-preview-feedback';
+  feedback.setAttribute('role', 'status');
+  feedback.hidden = true;
+
+  const actions = el('div', 'artifact-other-actions');
+  const dlBtn = el('button', 'button primary artifact-other-download', '下载');
+  dlBtn.type = 'button';
+  dlBtn.addEventListener('click', () => {
+    if (!activeTarget) return;
+    downloadArtifactFile({ id: activeTarget.id, taskId: activeTarget.taskId, filePath: activeTarget.filePath })
+      .catch(err => showPreviewToast(`下载失败：${err?.message || '请稍后重试'}`));
+  });
+  const shareBtn = el('button', 'button secondary artifact-other-share', '分享');
+  shareBtn.type = 'button';
+  shareBtn.addEventListener('click', () => { void shareCurrentArtifact(); });
+
+  actions.append(dlBtn, shareBtn);
+  card.append(icon, title, meta, actions, feedback);
+  return card;
+}
+
 function resolveSizeHintFromDom(filePath, explicitSize) {
   if (explicitSize !== null && explicitSize !== undefined) return formatBytes(explicitSize);
   if (typeof document === 'undefined') return '';
@@ -383,12 +446,18 @@ export async function openArtifactPreview({ mode = 'session', id = '', taskId = 
   const sizeText = resolveSizeHintFromDom(filePath, size);
 
   if (info.kind === 'html') {
-    const file = typeof fetchJson === 'function' ? await fetchJson(fileUrl).catch(() => ({ name })) : { name };
-    $('artifact-title').textContent = file?.name || name;
-    const frame = el('iframe', 'artifact-frame');
-    frame.setAttribute('sandbox', 'allow-scripts');
-    frame.src = previewUrl;
-    body.append(frame);
+    $('artifact-title').textContent = name;
+    const probe = await probeHtmlPreview(previewUrl);
+    if (!activeTarget || activeTarget.filePath !== filePath || activeTarget.id !== id || activeTarget.taskId !== taskId) return;
+    if (!probe.ok) {
+      dialog.dataset.previewKind = 'other';
+      body.append(buildPreviewErrorCard({ name, ext: info.ext, sizeText, reason: probe.reason }));
+    } else {
+      const frame = el('iframe', 'artifact-frame');
+      frame.setAttribute('sandbox', 'allow-scripts');
+      frame.src = previewUrl;
+      body.append(frame);
+    }
   } else if (info.kind === 'image') {
     $('artifact-title').textContent = name;
     body.append(buildImageStage(inlineUrl, name));

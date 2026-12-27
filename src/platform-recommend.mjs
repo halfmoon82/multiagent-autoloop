@@ -43,7 +43,14 @@ export function recommendSettings({ platforms = [], probes = [], scores = [], cu
     if (usable.length) {
       const { picks, why } = platformTiers(platform, usable);
       entry.picks = picks;
-      out.platforms[platform.id] = Object.fromEntries(TIERS.map(tier => [tier, picks[tier].model]));
+      const tiers = Object.fromEntries(TIERS.map(tier => [tier, picks[tier].model]));
+      // 选填 xhigh 不混入自动三档：当前配置里的 xhigh 模型仍可用就保留，否则不臆造第四档（留空即可正常保存）。
+      const xhigh = String(current.platforms?.[platform.id]?.xhigh ?? '').trim();
+      if (xhigh && usable.some(item => item.model === xhigh)) {
+        tiers.xhigh = xhigh;
+        reasons[`platforms.${platform.id}.xhigh`] = `保留选填 xhigh：${xhigh}（本次探测仍可用）`;
+      }
+      out.platforms[platform.id] = tiers;
       for (const tier of TIERS) reasons[`platforms.${platform.id}.${tier}`] = why[tier];
     } else {
       // 一个可用模型都没有：不派活给它，分档保持原值不清空。
@@ -103,12 +110,15 @@ export function recommendSettings({ platforms = [], probes = [], scores = [], cu
   const sessionPool = usableWritable.filter(entry => entry.platform.sessionCapable);
   const design = choose({ key: 'sessions.design.platform', candidates: sessionPool, rank: byScore('heavy'), tier: 'heavy', keepId: sessions.design?.platform, label: '可开会话的平台里评分最高' });
   const normal = choose({ key: 'sessions.normal.platform', candidates: sessionPool, rank: (a, b) => (b.success ?? 0) - (a.success ?? 0) || byScore('standard')(a, b), tier: 'standard', keepId: sessions.normal?.platform, label: '可开会话的平台里标准档成功率与评分最好' });
+  // 新会话默认档位（2026-12-27 分档重定）：design=xhigh（所选平台未保留/未配 xhigh 时回退 heavy）、normal=standard、coord=light。
+  const designTiers = design ? out.platforms[design.platform.id] : null;
   out.sessions = {
-    coord: { tier: 'standard' },
-    design: design ? { platform: design.platform.id, tier: 'heavy' } : { ...(sessions.design || {}) },
+    coord: { tier: 'light' },
+    design: design ? { platform: design.platform.id, tier: designTiers?.xhigh ? 'xhigh' : 'heavy' } : { ...(sessions.design || {}) },
     normal: normal ? { platform: normal.platform.id, tier: 'standard' } : { ...(sessions.normal || {}) },
   };
-  reasons['sessions.coord.tier'] = '调度会话看重稳定，用标准档';
+  reasons['sessions.coord.tier'] = '调度会话看重稳定，用轻档';
+  if (design && out.sessions.design.tier === 'xhigh') reasons['sessions.design.tier'] = '设计会话默认 xhigh（该平台已保留选填 xhigh 模型）';
   return { settings: out, reasons };
 }
 
