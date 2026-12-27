@@ -21,6 +21,19 @@ async function launchBrowser() {
   return chromium.launch({ headless: true, ...(process.env.TEST_BROWSER_CHANNEL === 'chrome' ? { channel: 'chrome' } : {}) });
 }
 
+// 打开新建会话弹窗前先等 /api/projects 填充项目下拉（否则 openNewSession 提前 return 导致弹窗不出现）；
+// 点击前挂接平台与管理后台分类型默认平台响应，确保 updateNewSessionTier 落定再断言。
+async function openNewSessionDialog(page) {
+  await page.waitForFunction(() => document.querySelectorAll('#new-session-project option').length >= 1);
+  const platformsReady = page.waitForResponse(res => res.url().includes('/api/session-platforms'));
+  const adminReady = page.waitForResponse(res => res.url().includes('/api/admin/platform-models'));
+  await page.locator('#overview-new-session').click();
+  await page.locator('#new-session-dialog[open]').waitFor();
+  await Promise.all([platformsReady.then(r => r.finished()), adminReady.then(r => r.finished())]);
+  await page.waitForFunction(() => document.querySelectorAll('#new-session-platform option').length >= 3);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0))));
+}
+
 test('设计基线 7 组表面主核对器与备用完整性采集全部通过', async t => {
   const manifestPath = path.join(REPO_ROOT, 'docs/design/2026-12-27-model-tier-strategy/design-manifest.json');
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
@@ -263,9 +276,7 @@ test('Web 与鸿蒙外屏新建会话弹窗：单次选档、未配专家档禁�
   page.on('dialog', dialog => dialog.accept());
 
   await page.goto(url, { waitUntil: 'load' });
-  await page.locator('#overview-new-session').click();
-  await page.locator('#new-session-dialog[open]').waitFor();
-  await page.waitForFunction(() => document.querySelectorAll('#new-session-platform option').length >= 3);
+  await openNewSessionDialog(page);
 
   // 1. 默认平台（codex-full，未配 xhigh）：禁用 xhigh 项并提示原因
   const defaultState = await page.evaluate(() => ({
@@ -331,9 +342,7 @@ test('Web 与鸿蒙外屏新建会话弹窗：单次选档、未配专家档禁�
   // 4. 鸿蒙外屏 416x608 新建会话弹窗（harmony-new-session-outer）：控件完整可见且不横向溢出
   await page.setViewportSize({ width: 416, height: 608 });
   await page.goto(`${url}/?shell=harmony`, { waitUntil: 'load' });
-  await page.locator('#overview-new-session').click();
-  await page.locator('#new-session-dialog[open]').waitFor();
-  await page.waitForFunction(() => document.querySelectorAll('#new-session-platform option').length >= 3);
+  await openNewSessionDialog(page);
   const outerDialog = await page.evaluate(() => {
     const dlg = document.querySelector('#new-session-dialog');
     const tier = document.querySelector('#new-session-tier');
@@ -393,14 +402,7 @@ async function openTierNewSession(t, { agentOrder, design, normal }) {
   page.on('pageerror', err => pageErrors.push(err.message));
   page.on('dialog', dialog => dialog.accept());
   await page.goto(url, { waitUntil: 'load' });
-  await page.locator('#overview-new-session').click();
-  await page.locator('#new-session-dialog[open]').waitFor();
-  await page.waitForFunction(() => document.querySelectorAll('#new-session-platform option').length >= 3);
-  // 分类型默认平台映射来自管理后台设置接口；等到它就位（没有就等一小会儿，保证断言看到的是稳定态）。
-  await Promise.race([
-    page.waitForResponse(res => res.url().includes('/api/admin/platform-models')).catch(() => {}),
-    page.waitForTimeout(600),
-  ]);
+  await openNewSessionDialog(page);
   return { page, pageErrors };
 }
 
