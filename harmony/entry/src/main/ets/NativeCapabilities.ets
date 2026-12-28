@@ -845,17 +845,12 @@ export function encodeHarmonyBase64(bytes: Uint8Array): string {
   return out;
 }
 
-// 应用下载目录经 HarmonyOS NEXT API 12+ 的 DOWNLOAD 模式拉取：DocumentSaveOptions.pickerMode =
-// picker.DocumentSaveMode.DOWNLOAD（枚举值 1）直接命中应用专属下载目录，不再弹文件夹选择器；目录 URI 持久化复用。
-const ARTIFACT_PICKER_MODE_DOWNLOAD_FALLBACK = 1;
+// DOWNLOAD 模式直接给出应用专属下载目录，不弹文件夹选择器；目录 URI 持久化复用。
 const EMPTY_ARTIFACT_SAVE_RUNTIME: ArtifactSaveRuntimeLike = {};
 
-function artifactDownloadPickerMode(): number {
-  const modeTable = picker.DocumentSaveMode;
-  if (modeTable && typeof modeTable.DOWNLOAD === 'number') {
-    return modeTable.DOWNLOAD;
-  }
-  return ARTIFACT_PICKER_MODE_DOWNLOAD_FALLBACK;
+function artifactDownloadPickerMode(): picker.DocumentPickerMode {
+  // ?? 只为单测：系统模块在测试里是空对象
+  return (picker.DocumentPickerMode?.DOWNLOAD ?? 1) as picker.DocumentPickerMode;
 }
 
 export function joinArtifactFileUri(dirUri: string, fileName: string): string {
