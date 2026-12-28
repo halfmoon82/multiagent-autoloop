@@ -355,6 +355,8 @@ test('resolveUniqueFileName：下载目录内同名产物自动编号防覆盖�
 test('createArtifactSaveFn：DOWNLOAD 模式拉取应用下载目录（pickerMode=1、不设伪探针文件名）、URI 持久复用、跨实例隔离、目录失效重拉、权限取消返回 cancelled', async () => {
   const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
   const nativeSrc = readRepoText('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  // SDK 里只有 DocumentPickerMode；写错名字要到真实编译才报错
+  assert.match(nativeSrc, /picker\.DocumentPickerMode\?\.DOWNLOAD/);
   assert.match(nativeSrc, /new fileUri\.FileUri\(/, '真机 DOWNLOAD 目录写盘/判重必须经 fileUri.FileUri 转本地路径再交给 fileIo');
   assert.match(nativeSrc, /new picker\.DocumentViewPicker\(runtime\.abilityContext\)/, 'Stage 模型真机拉取 DOWNLOAD 目录需透传 abilityContext');
 
@@ -380,7 +382,7 @@ test('createArtifactSaveFn：DOWNLOAD 模式拉取应用下载目录（pickerMod
   const first = await saver('report.html', new Uint8Array([1, 2, 3]), undefined);
   assert.equal(first.saved, true);
   assert.equal(pickerCalls.length, 1);
-  assert.equal(pickerCalls[0].pickerMode, 1, 'DocumentSaveMode.DOWNLOAD 枚举值必须为 1');
+  assert.equal(pickerCalls[0].pickerMode, 1, 'DocumentPickerMode.DOWNLOAD 枚举值必须为 1');
   assert.equal(pickerCalls[0].newFileNames, undefined, 'DOWNLOAD 模式只设 pickerMode，不传伪探针 newFileNames');
   assert.equal(dirStore.value, 'file://docs/storage/Download/', '目录 URI 持久化写回存储');
 

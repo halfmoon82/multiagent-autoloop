@@ -1843,7 +1843,7 @@ test('EntryAbility + Index.ets：下载进度实时上推壳层、不抢占全�
     documentPicker: {
       save: async (opts) => {
         pickerCalls += 1;
-        assert.equal(opts.pickerMode, 1, '必须使用 DocumentSaveMode.DOWNLOAD（1）免选目录直存');
+        assert.equal(opts.pickerMode, 1, '必须使用 DocumentPickerMode.DOWNLOAD（1）免选目录直存');
         return ['file://docs/storage/Users/currentUser/Download/cool.autoloop.console.hm'];
       },
     },
