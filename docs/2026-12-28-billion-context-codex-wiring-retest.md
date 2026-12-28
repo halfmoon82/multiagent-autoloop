@@ -100,3 +100,5 @@ git diff --check
 可重算脚本为持久目录的 `analyze-codex-retest.mjs`；原始执行位置仍保留在任务 worktree 的 `.tmp/`，其相对源码导入按原目录执行。短测/长测脚本分别为 `codex-retest.mjs`、`codex-long-retest.mjs`，不应为复核统计再次付费运行。`native-baseline-red.log`、`acp-red.log`、`history-red.log`、`contract-final-green.log`、`home-final-green.log`、`background-final-green.log`、`baseline-fixture-path-failure.log` 与中止的 `npm-test.log` 均在持久目录。
 
 两次付费运行结束后：代理 PID 不存活、manager PID 为空、健康状态 stopped，计量口关闭；用户全局 `config.toml` 与 `auth.json` 前后 SHA-256 均不变。零模型请求历史读取探针已退出。累计新增付费请求 **18**（短测 1 + 长测 17），累计 **1,978,207 Token**；实际金额未知。
+
+> 合并后补记（2026-12-28）：任务 worktree 已在收尾时回收，上文所述 worktree 内 `.tmp/` 原始执行位置不再存在；脚本与证据以持久目录 `~/.agent-autoloop/acceptance/billion-context-codex-wiring-20261228/` 为准。脚本的相对源码导入依赖原目录，复核时直接读取已存的 JSON 证据。
