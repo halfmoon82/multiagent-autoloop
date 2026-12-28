@@ -448,3 +448,12 @@ test('信任边界加固：GitHub 回读不向任意外链泄露令牌、冲突�
   const persisted = JSON.parse(readFileSync(stateFile, 'utf8'));
   assert.equal(persisted.tags['desktop-v2.1.0'].status, 'partial_failed');
 });
+
+test('当前版本的三端发布说明都能通过发布工具校验', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { validateReleaseNotes } = await import('../scripts/lib/oss-release-mirror.mjs');
+  const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  for (const kind of ['console', 'app', 'desktop']) {
+    validateReleaseNotes(readFileSync(new URL(`../docs/release-notes/${version}-${kind}.md`, import.meta.url), 'utf8'));
+  }
+});
