@@ -2,9 +2,9 @@
 
 ## 结论与证据边界
 
-**按量续测已完成：Claude 单次合成长会话中，计入外部摘要调用与缓存分项后，成功请求已上报 Token 从 949811 降至 686846，减少 262965（27.69%），压缩后三个事实均正确召回。实际金额节省仍未定论，不建议据本报告发正式版。** Antigravity 的现有按量 Gemini 路径绕过压缩代理；Claude 插件手动压缩尝试被拒绝/无操作，未完成成功折叠验收。两宿主门禁尚未齐备。
+**按量续测已完成：Claude 单次合成长会话中，计入外部摘要调用与缓存分项后，成功请求已上报 Token 从 949811 降至 686846，减少 262965（27.69%），压缩后三个事实均正确召回。实际金额节省仍未定论，不建议据本报告发正式版。** Antigravity 的初测按量 Gemini 路径曾绕过压缩代理，后续修复与验收边界见第 8–10 节；Claude 插件手动压缩尝试被拒绝/无操作，未完成成功折叠验收。两宿主门禁尚未齐备。
 
-初测报告 [PR #1476](https://github.com/halfmoon82/multiagent-autoloop/pull/1476) 已合入。之后主人明确纠正本机使用按量计费，并同意继续测 Token 节省；本次沿用现有中转凭据、隔离安装和工作区补测，没有要求恢复订阅登录。**第 1–8 节保留各轮历史观测；最新修复结论以第 9 节为准：Antigravity 因 SSE 注释不兼容如实降级直连，没有完成 Gemini 压缩省额度验收。**
+初测报告 [PR #1476](https://github.com/halfmoon82/multiagent-autoloop/pull/1476) 已合入。之后主人明确纠正本机使用按量计费，并同意继续测 Token 节省；本次沿用现有中转凭据、隔离安装和工作区补测，没有要求恢复订阅登录。**第 1–9 节保留各轮历史观测；最新候选修复与实测以第 10 节为准：本机过滤层已消除 SSE 注释事件解析错误，真实短轮次有正文；长测仍因上游空结果及超时中止，Gemini 压缩省额度未验收。候选尚未部署。**
 
 - 任务依据：[Spec §6.2](plugin-marketplace-spec.md#62-上线前真机省额度自测门禁开发合并后正式发版前由我们执行并经主人拍板)、[PRD §0、§6](plugin-marketplace-prd.md)。本轮事件转述卡片 636 已批准只测 Claude Code 与 Antigravity。
 - 基线提交：`e1b3317ef60a5171c5278a6b2032a73d42dc0be5`；分支：`feat/billion-context-selftest`。
@@ -372,3 +372,53 @@ Claude CLI 累计价目估算为 1.384488535 USD，实际总账单未知。首�
 本轮验证：`env TMPDIR="$PWD/.tmp" node --test test/billion-context-runtime.test.mjs test/plugin-marketplace-api.test.mjs test/session-context-compact.test.mjs test/session-plugins.test.mjs` 为 142/142、0 失败；台账关联的 `env TMPDIR="$PWD/.tmp" npm test -- test/session-plugins.test.mjs test/notebooklm-engine.test.mjs test/harmony-integration-rework.test.mjs test/desktop-device-routing.test.mjs` 为 46/46、0 失败。`git diff --check` 无异常，台账检查触碰的四条 active 条目均有有效豁免，待独立 reviewer 确认理由。未改 UI 或响应头，未跑浏览器回归。
 
 本地全量命令 `env TMPDIR="$PWD/.tmp" GIT_CEILING_DIRECTORIES="$PWD/.tmp" npm test` 仍出现项目发现与 DAG 镜像夹具失败，不能声称全量绿；`.tmp/package.json` 已声明 CommonJS。至少夹具绝对路径仍含 `.worktrees`，与项目过滤规则冲突；其余失败不统称同一原因。原始日志保留于本工作树 `.tmp/rework-npm-test.log`，推送后的精确 head CI 结果记录在 PR 验证段，旧 head 的 CI 成功不算本轮完成证据。
+
+## 10. NoMoTo 本机 SSE 过滤层（2026-12-28，候选修复）
+
+### 10.1 实现与回归
+
+基线 `04107de8`，分支 `feat/billion-context-agy-sse-filter`。新增 NoMoTo 自己的进程内 HTTP 转发，只监听 `127.0.0.1` 随机端口，固定转发到 manager 管理的本机压缩代理。请求体流式转发且不落日志；数据行按原始字节转发，不聚合整个响应，不改上游包或压缩阈值。非 SSE 响应、原请求路径和状态保留；过滤后的 SSE 去掉失效的 Content-Length。原 Claude/Codex 接线保持原路径。
+
+同步接线没有监听就绪证据，仍如实返回 `wired:false`；异步接线只有在过滤入口实际监听后返回 `wired:true`。Gemini 上游绑定校验保留，Cloud Code 仍按原中转包装并经过同一过滤入口。入口启动失败保留原环境与降级原因；流中异常标记接线降级并要求重开会话，不自动重放已发出的请求。会话关闭、ACP 自然退出、启动失败、manager dispose 和插件服务关闭均回收监听及在途连接，没有新增过滤子进程。
+
+首次新增 9 项测试全部 RED，再到 GREEN。随后真实长测发现：仅删 `: bili-keepalive` 行会留下空事件分隔符，agy 报 `invalid stream chunk: \ndata: ...`。收紧严格解析器为按 `\n\n` 分割事件后，3 项测试按预期 RED；再让过滤器消费纯注释事件自身的空分隔符，数据事件的边界保持原样，11 项过滤测试 GREEN。覆盖每个字节分块切点、UTF-8、CR/LF/CRLF、首字节前及流中静默、未结束数据行即时透传、并发会话隔离、上下游断开与异常降级。会话生命周期回归也先复现 ACP 自然退出漏回收，再补到 GREEN。
+
+### 10.2 真实 agy 连通与有界长测
+
+沿用 §7/§8 的 `Gemini 3.8 Flash (Low)`、原有环境凭据、独立 HOME/会话/代理目录与前六条合成提示。提示字节仍为 `[215,266251,266251,47,100,100]`，与历史脚本及两组提示 SHA-256 一致。未改全局宿主配置，不使用真实对话。首次长测上限 18 次上游请求、每次 1.5MB；最终仅重跑开启组，上限 8 次，沿用首次已完成的关闭组对照。每轮 CLI 超时 120 秒、外层 150 秒；未发生频限，未换凭据绕行，未扩大负载或改变默认压缩策略。
+
+- 初始短测收到 `SELFTEST_READY`，计量端 1 次成功调用，代理持久日志有 `[acp-usage] input=22722 cached=0`，CLI 和上游均上报正文及用量。
+- 首次长测关闭组完成 6 轮并召回 `Cedar-47 / Lian / 37`；开启组前 4 轮有正文，第 5 轮触发上述空事件分隔符错误，立即停止。该失败已用于新增回归，不纳入成功对照。
+- 最终过滤实现的开启组第 1、2 轮返回 `ACK`；第 3 轮代理日志明确出现 15 秒静默后的 SSE 保活，但未再出现注释或空分隔符解析错误。上游随后以 STOP 返回零正文、零工具调用；agy 又发出一次请求，并在本轮 120 秒上限到达时返回 ERROR/print_timeout，正文为空。保留失败证据并停止，未继续第 4–6 轮。因此**最终长测未完成，开启组事实召回、自动压缩及净节省仍未验收**。
+
+以下为最终实现开启组与复用关闭组的逐上游请求原始字段；第 3 轮的两次调用均列入，不以 CLI 的累计字段或其空结果替代计量。HTTP 成功与用量存在不代表用户收到了完整正文。
+
+| 分组/用户轮次 | promptTokenCount | candidatesTokenCount | cachedContentTokenCount | totalTokenCount |
+| --- | ---: | ---: | ---: | ---: |
+| 关闭/1 | 18141 | 1 | 0 | 18142 |
+| 关闭/2 | 57798 | 1 | 18212 | 57799 |
+| 关闭/3 | 133712 | 1 | 0 | 133713 |
+| 关闭/4 | 2267 | 1 | 131656 | 2268 |
+| 关闭/5 | 2273 | 1 | 131868 | 2274 |
+| 关闭/6 | 2277 | 38 | 132086 | 2315 |
+| 最终开启/1 | 22783 | 1 | 0 | 22784 |
+| 最终开启/2 | 57920 | 45 | 22867 | 57965 |
+| 最终开启/3，第 1 次（无可见正文） | 138624 | 81 | 0 | 138705 |
+| 最终开启/3，第 2 次（客户端超时） | 2118 | 1 | 136577 | 2119 |
+
+中转的部分 `cachedContentTokenCount` 大于 `promptTokenCount`，与标准包含关系不一致；本表只呈现原始字段，不额外累加缓存、不解释为完整账单。两组轮次不齐，不能计算有效净节省率。日志识别模型窗口为 1048576、待折叠内容约 48297，低于其默认 50000 阈值，未记录成功自动折叠。此限制不通过改阈值规避。Cloud Code 只覆盖假上游回归；本轮没有其真实账号验收。插件手动折叠、正式后台业务和 UI 仍未补测，仍不建议发正式版。
+
+### 10.3 命令、清理与证据
+
+- `env TMPDIR="$PWD/.tmp" GIT_CEILING_DIRECTORIES="$PWD/.tmp" node --test test/billion-context-runtime.test.mjs test/plugin-marketplace-api.test.mjs test/session-context-compact.test.mjs test/session-plugins.test.mjs`：最终 155/155、0 失败（`.tmp/targeted-test-final-v2.log`）。
+- 同一环境的 `node --test test/scheduling-session.test.mjs test/session-permission-matrix.test.mjs test/session-permission-push.test.mjs`：154/154、0 失败（`.tmp/session-lifecycle-regression.log`）。
+- `env TMPDIR="$PWD/.tmp" GIT_CEILING_DIRECTORIES="$PWD/.tmp" npm test`：运行约 577 秒后因反复出现夹具失败主动中止，退出 1；汇总 2282 项，1964 通过、59 失败、248 取消、11 跳过，取消项不能当作实际回归失败。已单跑复现项目发现用例：工作树内 `.tmp` 夹具路径含 `.worktrees`，被既有项目过滤规则排除；另有 DAG 镜像失败与浏览器起不来，不把所有失败归为同一原因。日志为 `.tmp/npm-test.log`，不声称全量通过，也未完成浏览器全套回归。
+- `git diff --check` 无异常；付费脚本执行为 `node .tmp/paid-selftest.mjs agy-filter-smoke`、`agy-filter-long`、`agy-filter-final-ononly`，分析为 `node .tmp/analyze-filter.mjs`。共 16 次到达上游的调用，含诊断失败与最终超时后的调用；没有更多付费重试。
+
+三次付费运行均记录 `filterListenersClosed:true`、`proxyPidAlive:false`、`managerPid:null`、`globalSampleUnchanged:true`（六份既定全局配置存在性/SHA 抽样，不是全用户目录审计）。代理、过滤入口和 CLI 均已回收。所有新增原始数据与脚本只保留在本工作树未跟踪 `.tmp/`，不提交凭据、原始日志或运行缓存；旧轮证据仍保留原处。本轮不修改台账，交由独立审阅/调度方在合并时登记；不合并、不部署、不发布、不重启控制台。
+
+| 本轮证据 | SHA-256 |
+| --- | --- |
+| `agy-filter-smoke-paid-evidence.json` | `64fde8e0cd66e4d660fd4759b3019b1a8bba74f2f04a5081813b244e5c099052` |
+| `agy-filter-long-paid-evidence.json`（初版过滤诊断） | `2077f3a20a5ce2e2b99ea5b8c0a2a91995a22ed8102a6b038a764ad0fc572e08` |
+| `agy-filter-final-ononly-paid-evidence.json`（最终过滤实现） | `59aed4645b443c863153ba76df234d18d9af0d3c60562c8e1d72f2e71ae696c1` |

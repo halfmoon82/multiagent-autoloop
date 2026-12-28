@@ -498,7 +498,7 @@ test('未安装插件的会话在手机端走 native /compact 路径', async t =
 });
 // ─── P1-1 / P1-2 返工回归（Rework Job 1A）─────────────────────────────────────
 
-test('P1-1 回归：resolver 为兼容宿主接线，为 Antigravity 如实降级', async t => {
+test('P1-1 回归：resolver 为兼容宿主接线，Antigravity 仅在异步过滤入口就绪后接线', async t => {
   const h = makeHarness(t);
   const base = await h.base;
   const installed = await webCall(base, 'POST', `${MARKETPLACE_BASE}/install`, { consentAccepted: true });
@@ -514,14 +514,15 @@ test('P1-1 回归：resolver 为兼容宿主接线，为 Antigravity 如实降�
     // 同步快照（scheduling-session 遗留同步调用方契约）
     const wiring = h.sessionPlugins.resolveBillionContextWiring({ host, sessionKind: 'userSession', sessionId: `s-${host}` });
     if (host === 'antigravity') {
-      for (const result of [wiring, await wiring]) {
-        assert.equal(result.wired, false);
-        assert.equal(result.degraded, true);
-        assert.match(result.degradedReason, /SSE/);
-        assert.equal(result.env.CLOUD_CODE_URL, undefined);
-        assert.equal(result.env.GOOGLE_GEMINI_BASE_URL, undefined);
-        assert.equal(result.proxyConfig, null);
-      }
+      assert.equal(wiring.wired, false);
+      assert.match(wiring.degradedReason, /SSE/);
+      const live = await wiring;
+      assert.equal(live.wired, true);
+      assert.match(live.env.GOOGLE_GEMINI_BASE_URL, /^http:\/\/127\.0\.0\.1:\d+$/);
+      assert.ok(live.env.CLOUD_CODE_URL.startsWith(`${live.env.GOOGLE_GEMINI_BASE_URL}/bili/`));
+      const relayUrl = live.env.GOOGLE_GEMINI_BASE_URL;
+      await live.close();
+      await assert.rejects(fetch(relayUrl, { signal: AbortSignal.timeout(500) }));
       const custom = await h.sessionPlugins.resolveBillionContextWiring({
         host, sessionKind: 'userSession',
         env: { GOOGLE_GEMINI_BASE_URL: 'https://other-relay.example' },
@@ -543,6 +544,16 @@ test('P1-1 回归：resolver 为兼容宿主接线，为 Antigravity 如实降�
     for (const key of keys) assert.equal(live.env[key], expected);
     assert.ok(live.healthTimeoutMs <= 800, 'healthTimeoutMs 必须 <=800ms');
   }
+});
+
+test('plugin service close reclaims live Antigravity SSE relays', async t => {
+  const h = makeHarness(t);
+  const base = await h.base;
+  await webCall(base, 'POST', `${MARKETPLACE_BASE}/install`, { consentAccepted: true });
+  const wiring = await h.sessionPlugins.resolveBillionContextWiring({ host: 'antigravity', sessionId: 'close-filter', env: {} });
+  assert.equal(wiring.wired, true);
+  await h.sessionPlugins.close();
+  await assert.rejects(fetch(wiring.env.GOOGLE_GEMINI_BASE_URL, { signal: AbortSignal.timeout(500) }));
 });
 
 test('P1-2 回归：新实例发现盘上已 installed+enabled 自动启代理并可接线会话，close 回收零进程泄漏', async t => {
