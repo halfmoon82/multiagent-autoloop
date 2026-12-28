@@ -1,7 +1,7 @@
 // WIP 精确保留（refs/dag-wip）与 slot-release 还原：含新文件可找回，不丢改动。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkdirSync, rmSync } from 'node:fs';
@@ -87,4 +87,105 @@ test('slot restore does not execute Git smudge filters', async () => {
     await releaseSlotWorktree(rt, { slot: 1, nodeId: 'a', attempt: 1 });
     assert.equal(existsSync(marker), false, 'restore 不得执行 smudge filter');
   } finally { rmSync(marker, { force: true }); rmSync(script, { force: true }); }
+});
+
+const ignoreProjects = rt => {
+  mkdirSync(path.join(rt.gitDir, 'info'), { recursive: true });
+  writeFileSync(path.join(rt.gitDir, 'info', 'exclude'), 'projects/\nnode_modules\n__pycache__/\n.venv/\n');
+};
+const writeArtifacts = dir => {
+  mkdirSync(path.join(dir, 'projects', 'demo'), { recursive: true });
+  writeFileSync(path.join(dir, 'projects', 'demo', 'film.mp4'), 'paid film');
+  writeFileSync(path.join(dir, 'projects', 'demo', 'cost.jsonl'), 'ledger');
+};
+const keptFiles = (rt, nodeId) => {
+  const base = path.join(rt.gitDir, 'dag-kept', 'run1', nodeId);
+  return existsSync(base) ? readdirSync(base).map(name => path.join(base, name)) : [];
+};
+
+test('清槽：不进 WIP 的忽略产物移到保留目录，可再生缓存照常删', async () => {
+  const { rt, dir } = await boot();
+  ignoreProjects(rt);
+  writeArtifacts(dir);
+  const shared = mkdtempSync(path.join(tmpdir(), 'wip-shared-deps-'));
+  symlinkSync(shared, path.join(dir, 'node_modules'), 'dir');
+  mkdirSync(path.join(dir, '__pycache__'));
+  writeFileSync(path.join(dir, '__pycache__', 'x.pyc'), 'x');
+  mkdirSync(path.join(dir, '.venv'));
+  writeFileSync(path.join(dir, '.venv', 'pyvenv.cfg'), 'x');
+  const out = await releaseSlotWorktree(rt, { slot: 1, nodeId: 'a', attempt: 3 });
+  const [kept] = keptFiles(rt, 'a');
+  assert.equal(out.keptDir, kept);
+  assert.match(path.basename(kept), /^3-/);
+  assert.equal(readFileSync(path.join(kept, 'projects', 'demo', 'film.mp4'), 'utf8'), 'paid film');
+  assert.equal(readFileSync(path.join(kept, 'projects', 'demo', 'cost.jsonl'), 'utf8'), 'ledger');
+  assert.deepEqual(readdirSync(kept), ['projects']);
+  assert.deepEqual(readdirSync(dir).filter(name => ['projects', 'node_modules', '__pycache__', '.venv'].includes(name)), []);
+  assert.ok(existsSync(shared));
+  rmSync(shared, { recursive: true, force: true });
+});
+
+test('只剩忽略文件（无 WIP）的槽位：release 与换节点 prepare 都不丢产物', async () => {
+  const { rt, dir } = await boot();
+  ignoreProjects(rt);
+  sh(dir, 'checkout', '-q', '--', '.'); sh(dir, 'clean', '-fdq');
+  writeArtifacts(dir);
+  const out = await releaseSlotWorktree(rt, { slot: 1, nodeId: 'a', attempt: 1 });
+  assert.equal(out.wipRef, null);
+  assert.equal(readFileSync(path.join(out.keptDir, 'projects', 'demo', 'film.mp4'), 'utf8'), 'paid film');
+  writeArtifacts(dir);
+  await rt.prepare({ slot: 1, nodeId: 'b', branch: 'feat/b', base: 'main' });
+  const [kept] = keptFiles(rt, 'prepare-b');
+  assert.equal(readFileSync(path.join(kept, 'projects', 'demo', 'film.mp4'), 'utf8'), 'paid film');
+});
+
+test('removeSlots 回收槽位前同样保留忽略产物', async () => {
+  const { rt, dir } = await boot();
+  ignoreProjects(rt);
+  sh(dir, 'checkout', '-q', '--', '.'); sh(dir, 'clean', '-fdq');
+  writeArtifacts(dir);
+  await rt.removeSlots();
+  assert.ok(!existsSync(dir));
+  const [kept] = keptFiles(rt, 'remove');
+  assert.equal(readFileSync(path.join(kept, 'projects', 'demo', 'cost.jsonl'), 'utf8'), 'ledger');
+});
+
+test('忽略产物移不走时 fail closed，工作区原样保留', async () => {
+  const { rt, dir } = await boot();
+  ignoreProjects(rt);
+  writeArtifacts(dir);
+  writeFileSync(path.join(rt.gitDir, 'dag-kept'), 'not a directory');
+  await assert.rejects(releaseSlotWorktree(rt, { slot: 1, nodeId: 'a', attempt: 1 }));
+  assert.equal(readFileSync(path.join(dir, 'projects', 'demo', 'film.mp4'), 'utf8'), 'paid film');
+  assert.equal(readFileSync(path.join(dir, 'new-file.txt'), 'utf8'), 'brand new\n');
+});
+
+test('只读目录不会导致清到一半', async () => {
+  const { rt, dir } = await boot();
+  ignoreProjects(rt);
+  writeArtifacts(dir);
+  const locked = [path.join(dir, 'assets'), path.join(dir, 'projects', 'demo'), path.join(dir, 'projects')];
+  mkdirSync(locked[0]);
+  writeFileSync(path.join(locked[0], 'copy.bin'), 'copy', { mode: 0o444 });
+  for (const item of locked) chmodSync(item, 0o555);
+  try {
+    const out = await releaseSlotWorktree(rt, { slot: 1, nodeId: 'a', attempt: 1 });
+    assert.equal(sh(dir, 'status', '--porcelain'), '');
+    assert.ok(!existsSync(locked[0]));
+    assert.equal(readFileSync(path.join(out.keptDir, 'projects', 'demo', 'film.mp4'), 'utf8'), 'paid film');
+  } finally { for (const item of locked) if (existsSync(item)) chmodSync(item, 0o755); }
+});
+
+test('清理失败后的重试不覆盖已有的完好 WIP 存档', async () => {
+  const { project, rt, dir } = await boot();
+  const first = await saveWip(rt, { slot: 1, nodeId: 'a', attempt: 1 });
+  const good = sh(project, 'rev-parse', first);
+  assert.equal(await saveWip(rt, { slot: 1, nodeId: 'a', attempt: 1 }), first); // 同状态复用
+  rmSync(path.join(dir, 'new-file.txt')); // 模拟清到一半
+  const out = await releaseSlotWorktree(rt, { slot: 1, nodeId: 'a', attempt: 1 });
+  assert.notEqual(out.wipRef, first);
+  assert.equal(sh(project, 'rev-parse', first), good);
+  assert.equal(sh(project, 'show', `${first}:new-file.txt`), 'brand new');
+  assert.equal(sh(project, 'show', `${out.wipRef}:README.md`), 'changed');
+  await rt.prepare({ slot: 1, nodeId: 'b', branch: 'feat/b', base: 'main' });
 });

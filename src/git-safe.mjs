@@ -1,7 +1,7 @@
 // 控制器侧安全 Git：禁 hooks/fsmonitor/untrackedCache/external diff/textconv，
 // 并提供无 clean filter 的工作区树构造。不要在不可信 worktree 上执行 git add。
 import { execFile } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -153,6 +153,39 @@ export async function buildWorktreeTree({ git, cwd, base = 'HEAD' } = {}) {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
+// 清槽时可直接丢弃的可再生依赖/缓存；其余被忽略文件（付费产物、账本等）不进 WIP 存档，删了就找不回。
+const REGENERABLE = new Set(['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.DS_Store']);
+
+// 只读目录会让删除/移动中途失败，留下删了一半的工作区：动手前先补属主权限。不跟随符号链接。
+function makeDirsWritable(dir) {
+  const { mode } = lstatSync(dir);
+  if ((mode & 0o700) !== 0o700) chmodSync(dir, (mode & 0o7777) | 0o700);
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) makeDirsWritable(path.join(dir, entry.name));
+  }
+}
+
+/** 清工作区前把需保留的被忽略文件移到 `${keepPrefix}<随机后缀>/`，返回该目录或 null；有文件却没给去处、或移不动时抛错。 */
+export async function preserveIgnored({ git = defaultGit, cwd, keepPrefix = null } = {}) {
+  const root = path.resolve(cwd);
+  makeDirsWritable(root);
+  const files = String(await git(root, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z']) ?? '')
+    .split('\0').filter(Boolean).map(file => file.replace(/\/$/, ''))
+    .filter(file => !REGENERABLE.has(path.basename(file)) && !file.endsWith('.pyc'));
+  if (!files.length) return null;
+  if (!keepPrefix) throw new Error(`工作区有未保留的被忽略文件，拒绝清理：${files.slice(0, 5).join(', ')}`);
+  mkdirSync(path.dirname(keepPrefix), { recursive: true });
+  const keptDir = mkdtempSync(keepPrefix);
+  try {
+    for (const file of files) {
+      const target = path.join(keptDir, file);
+      mkdirSync(path.dirname(target), { recursive: true });
+      renameSync(path.join(root, file), target);
+    }
+  } catch (error) { throw new Error(`保留被忽略文件中断，已移走的部分在 ${keptDir}：${error.message}`, { cause: error }); }
+  return keptDir;
+}
+
 /** 用 ls-tree + cat-file blob 恢复工作区；不执行 checkout/restore/archive 的 smudge filter。 */
 export async function restoreWorktree({ git = defaultGit, cwd, commit = 'HEAD' } = {}) {
   const root = path.resolve(cwd);
@@ -164,6 +197,7 @@ export async function restoreWorktree({ git = defaultGit, cwd, commit = 'HEAD' }
     const file = entry.slice(tab + 1);
     return { mode, type, sha, file };
   });
+  await preserveIgnored({ git, cwd: root }); // 兜底：须在 read-tree 改索引之前
   await git(root, ['read-tree', commit]);
   for (const entry of readdirSync(root)) {
     if (entry === '.git') continue;
