@@ -93,6 +93,7 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'session-plugins-marketplace', method: 'GET', pattern: /^\/api\/mobile\/session-plugins\/marketplace$/ },
   { key: 'session-plugins-marketplace-install', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/billion-context\/install$/ },
   { key: 'session-plugins-marketplace-settings', method: 'PATCH', pattern: /^\/api\/mobile\/session-plugins\/billion-context\/settings$/ },
+  { key: 'session-plugins-marketplace-settings', method: 'PUT', pattern: /^\/api\/mobile\/session-plugins\/billion-context\/settings$/ },
   { key: 'session-plugins-marketplace-restart', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/billion-context\/restart$/ },
   { key: 'session-plugins-marketplace-uninstall', method: 'DELETE', pattern: /^\/api\/mobile\/session-plugins\/billion-context$/ },
   { key: 'session-plugins-import-local', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/import-local$/ },

@@ -1202,6 +1202,7 @@ export function initSessionPlugins({
     if (state.tab === 'marketplace') {
       body.append(buildMarketplaceList());
       host.replaceChildren(head, body);
+      host.dispatchEvent(new CustomEvent('session-plugin-render', { bubbles: true }));
       return;
     }
     const bcInstalled = billionContextEntry();
@@ -1244,6 +1245,7 @@ export function initSessionPlugins({
     }
 
     host.replaceChildren(head, body);
+    host.dispatchEvent(new CustomEvent('session-plugin-render', { bubbles: true }));
   }
 
   // ---------- 一键只读导入本机配置弹窗（local-import） ----------

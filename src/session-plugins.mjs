@@ -1554,7 +1554,7 @@ export function createSessionPluginService({
   }
 
   // ─── billion-context 运行时插件生命周期（Spec §2.2 / §3 / §4）─────────────
-  const bcPluginDir = billionContextPluginDir || resolvePluginDir(env);
+  const bcPluginDir = billionContextPluginDir || resolvePluginDir(root ? { ...env, AGENT_AUTOLOOP_HOME: root } : env);
   let bcProxyManager = billionContextProxyManager || null;
   let bcExitHandler = null;
   let bcClosePromise = null;
@@ -1807,6 +1807,7 @@ export function createSessionPluginService({
       }
       const config = await installBillionContext({
         pluginDir: bcPluginDir,
+        homeDir: root,
         consentAccepted: true,
         version: typeof payload.version === 'string' && payload.version ? payload.version : 'latest',
         installerFn: typeof payload.installerFn === 'function'

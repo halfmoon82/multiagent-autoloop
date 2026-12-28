@@ -264,9 +264,9 @@ async function runMobileMarketplacePart() {
       /运行中/, '重开弹窗已安装页签 billion 卡显示运行中',
     );
 
-    // 直接在已安装页签操作三级开关：点「启用上下文代理」→ PATCH settings {enabled:false}
+    // 原生网络通道使用 PUT，保留未提交的其他开关。
     await clickEnabled(page, '.sessions-plugin-dialog [data-plugin-setting="enabled"]');
-    await waitNode(() => pluginRequests.some(item => item.method === 'PATCH' && item.path.endsWith('/settings') && item.body.enabled === false), '三级开关 PATCH 发出');
+    await waitNode(() => pluginRequests.some(item => item.method === 'PUT' && item.path.endsWith('/settings') && item.body.enabled === false), '三级开关 PUT 发出');
     // 重启代理 → POST restart
     await clickEnabled(page, '.sessions-plugin-dialog [data-plugin-restart="billion-context"]');
     await waitNode(() => pluginRequests.some(item => item.method === 'POST' && item.path.endsWith('/billion-context/restart')), '重启请求发出');
@@ -444,6 +444,8 @@ async function runMobileMarketplacePart() {
 async function runHarmonyMarketplacePart() {
   const { withHarmonyPuraEnv } = await import('./browser-harmony-pura.spec.mjs');
   await withHarmonyPuraEnv(async ({ page, url, designSession, schedulingSession, sessionsFake, assertNoOverflow, pageErrors }) => {
+    // 在首次快照前准备夹具，避免相同 updatedAt 的轮询继续复用旧视图。
+    designSession.contextUsage = usageOf('green', 0.35, 'plugin-fold');
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`${url}/?shell=harmony`);
     await page.getByRole('heading', { name: '今天的自动化' }).waitFor();
@@ -456,9 +458,6 @@ async function runHarmonyMarketplacePart() {
       if (harmonyCompactError) throw Object.assign(new Error(harmonyCompactError), { status: 409 });
       return { ok: true, mode: 'plugin-fold', sessionId: id };
     };
-    // 设计会话挂上 plugin-fold 上下文用量（夹具记录是同一对象引用，轮询即生效）
-    designSession.contextUsage = usageOf('green', 0.35, 'plugin-fold');
-
     // 插件市场桩：控制台 API 同源，浏览器侧驱动 billion-context 安装态
     const harmonyMarket = { installed: false, enabled: true, applyToUserSessions: true, applyToBackgroundTasks: false };
     const harmonyRequests = [];
@@ -475,7 +474,7 @@ async function runHarmonyMarketplacePart() {
     });
     await page.route('**/api/session-plugins/billion-context/settings', async route => {
       const body = route.request().postDataJSON() || {};
-      harmonyRequests.push({ method: 'PATCH', action: 'settings', body });
+      harmonyRequests.push({ method: route.request().method(), action: 'settings', body });
       Object.assign(harmonyMarket, body);
       return fulfill(route, { ok: true });
     });
@@ -484,7 +483,11 @@ async function runHarmonyMarketplacePart() {
       return fulfill(route, { ok: true });
     });
     await page.route('**/api/session-plugins/billion-context', async route => {
-      harmonyRequests.push({ method: 'DELETE', action: 'uninstall' });
+      const request = route.request();
+      assert.equal(request.method(), 'DELETE');
+      assert.match(request.headers()['content-type'] || '', /^application\/json/);
+      assert.deepEqual(request.postDataJSON(), {});
+      harmonyRequests.push({ method: request.method(), action: 'uninstall' });
       harmonyMarket.installed = false;
       return fulfill(route, { ok: true });
     });
@@ -559,7 +562,7 @@ async function runHarmonyMarketplacePart() {
     );
 
     await clickEnabled(page, 'input[data-harmony-market-setting="enabled"]');
-    await waitNode(() => harmonyRequests.some(item => item.action === 'settings' && item.body.enabled === false), '鸿蒙三级开关 PATCH 发出');
+    await waitNode(() => harmonyRequests.some(item => item.method === 'PUT' && item.action === 'settings' && item.body.enabled === false), '鸿蒙三级开关 PUT 发出');
     await clickEnabled(page, '[data-harmony-market-action="billion-restart"]');
     await waitNode(() => harmonyRequests.some(item => item.action === 'restart'), '鸿蒙重启请求发出');
     await clickEnabled(page, '[data-harmony-market-action="billion-uninstall"]');
@@ -701,6 +704,77 @@ async function runHarmonyMarketplacePart() {
   });
 }
 
+export async function runHarmonyMarketplaceReworkPart() {
+  const { withHarmonyPuraEnv } = await import('./browser-harmony-pura.spec.mjs');
+  const failures = [];
+  await withHarmonyPuraEnv(async ({ page, url }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    for (const scenario of ['late-list', 'notebook-installed', 'native-settings', 'json-uninstall']) {
+      let releaseList;
+      let sentRequest;
+      const listReady = new Promise(resolve => { releaseList = resolve; });
+      await page.route('**/api/session-plugins', async route => {
+        if (scenario === 'late-list') await listReady;
+        await route.fulfill({ json: { plugins: [{ id: 'rework-render', name: 'REWORK_RENDER_DONE', enabled: true, transport: 'stdio' }] } });
+      });
+      await page.route('**/api/session-plugins/marketplace', route => route.fulfill({ json: { plugins: [
+        { id: 'notebooklm', name: 'NotebookLM', installed: true, desktopLoginRequired: true },
+        { id: 'billion-context', installed: true, enabled: true, applyToUserSessions: true, applyToBackgroundTasks: true },
+      ] } }));
+      await page.route('**/api/session-plugins/billion-context/**', async route => {
+        sentRequest = { method: route.request().method(), headers: route.request().headers(), body: route.request().postData() };
+        await route.fulfill({ json: { ok: true } });
+      });
+      await page.route('**/api/session-plugins/billion-context', async route => {
+        const request = route.request();
+        sentRequest = { method: request.method(), headers: request.headers(), body: request.postData() };
+        const valid = /^application\/json/.test(request.headers()['content-type'] || '') && request.postData() === '{}';
+        await route.fulfill({ status: valid ? 200 : 415, json: valid ? { ok: true } : { error: 'JSON required' } });
+      });
+      try {
+        await page.goto(`${url}/?shell=harmony`);
+        await page.getByRole('heading', { name: '今天的自动化' }).waitFor();
+        await clickIn(page, '.navigation [data-view="sessions"]');
+        await clickIn(page, '#session-plugins-entry');
+        await clickEnabled(page, '[data-harmony-plugin-tab="marketplace"]');
+        await waitForIn(page, '[data-harmony-plugin-card="notebooklm"]', scenario);
+        if (scenario === 'late-list') {
+          await page.evaluate(() => {
+            window.__reworkTabs = null;
+            const observer = new MutationObserver(() => {
+              const pane = document.getElementById('session-plugin-pane');
+              if (!pane?.textContent.includes('REWORK_RENDER_DONE')) return;
+              window.__reworkTabs = Boolean(pane.querySelector('[data-harmony-plugin-tabs]') && pane.querySelector('[data-harmony-plugin-market]:not([hidden])'));
+              observer.disconnect();
+            });
+            observer.observe(document.getElementById('session-plugin-pane'), { childList: true, subtree: true });
+          });
+          releaseList();
+          await page.waitForFunction(() => window.__reworkTabs !== null);
+          assert.equal(await page.evaluate(() => window.__reworkTabs), true, 'late list render preserves Harmony tabs and selected marketplace');
+        } else if (scenario === 'notebook-installed') {
+          const label = await page.evaluate(() => document.querySelector('[data-harmony-plugin-card="notebooklm"]')?.textContent || '');
+          assert.match(label, /已安装/);
+          assert.equal(await page.evaluate(() => Boolean(document.querySelector('[data-harmony-plugin-card="notebooklm"] [data-harmony-market-action="notebooklm-hint"]'))), false);
+        } else {
+          await clickEnabled(page, scenario === 'native-settings' ? '[data-harmony-market-setting="enabled"]' : '[data-harmony-market-action="billion-uninstall"]');
+          await waitNode(() => sentRequest, scenario);
+          const request = sentRequest;
+          assert.equal(request.method, scenario === 'native-settings' ? 'PUT' : 'DELETE');
+          assert.match(request.headers['content-type'] || '', /^application\/json/);
+          assert.deepEqual(JSON.parse(request.body), scenario === 'native-settings' ? { enabled: false } : {});
+        }
+      } catch (error) {
+        failures.push(new Error(`${scenario}: ${error.message}`));
+      } finally {
+        releaseList();
+        await page.unrouteAll({ behavior: 'wait' });
+      }
+    }
+  });
+  if (failures.length) throw new AggregateError(failures, failures.map(error => error.message).join('\n'));
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const browserSkip = await chromeLaunchSkip();
   if (browserSkip) {
@@ -711,6 +785,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   console.log('OK: 手机端插件市场 + 上下文圆环 390x844 回归通过');
   await runHarmonyMarketplacePart();
   console.log('OK: 鸿蒙壳插件市场 + 上下文圆环 390x844 回归通过');
+  await runHarmonyMarketplaceReworkPart();
+  console.log('OK: 鸿蒙插件市场整合返工回归通过（4 场景）');
 }
 
 export { runMobileMarketplacePart, runHarmonyMarketplacePart };
