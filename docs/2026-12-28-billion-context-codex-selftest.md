@@ -4,7 +4,7 @@
 
 **已完成本机现有 Codex 环境（自定义中转供应商 + API Key 按量计费）的连接预检、代理串联与长会话开/关对照实测，无需恢复或新开 ChatGPT 订阅登录。**
 
-证据分层：第 1–4 节为返工提交 `fa3f16bf` 的实测记录；第 5 节为本人答复后的本轮启动链复核与独立短测。前轮原始临时目录本轮已不可读，未重新核对其证据文件 SHA-256 或独立重算长测用量；本轮直接复验的范围仅为第 5 节，不把它扩展为四项全部验收。
+证据分层：第 1–4 节引用返工提交 `fa3f16bf` 的会话记录；原返工工作区 `.worktrees/pr-1479-rework/` 已删除，脚本、完整证据及其 SHA-256 均不可在本轮核对。长测数值以返工会话记录 step 39（逐请求汇总）与 step 43（代理日志）为准；两段脱敏记录已复制到 `~/.agent-autoloop/acceptance/billion-context-codex-selftest-20261228/`。第 5 节为本人答复后的本轮启动链复核与独立短测，不把它扩展为四项全部验收。
 
 - **默认接线缺口（实证）**：仓库现有 `buildSessionWiring({ host: 'codex' })` 返回 `wired: true` 并注入 `OPENAI_BASE_URL`/`OPENAI_API_BASE`，但本机 Codex 全局配置使用自定义供应商 `[model_providers.lovbrowser]`（显式 `base_url`，`wire_api = "responses"`，`env_key = "OPENAI_API_KEY"`）；**默认环境变量被 Codex 忽略，请求绕过压缩代理直连中转**（`hasSessionHeader=false`、`hasBiliTrace=false`）。
 - **隔离配置串联（实证）**：仅在隔离 `CODEX_HOME/config.toml` 中将 `[model_providers.lovbrowser].base_url` 包装为 `<proxyOrigin>/bili/<meterOrigin>/v1` 并附带 `http_headers = { "x-acp-session" = "..." }` 后，Codex Responses API（`text/event-stream` SSE）经 `billion-context 0.1.219` 完整往返成功，`x-acp-session` 与 `[acp-usage]` 均被代理记录，**零断流、零错误、零 429**。
@@ -23,7 +23,7 @@
 
 ## 1. 连接预检（2 次生成请求）
 
-在 `.worktrees/pr-1479-rework/.tmp/` 内启动本地计量 HTTP 服务转发至现有 `lovbrowser` 上游，并经 `createProxyManager` 启动隔离代理（`HOME`、`XDG_*`、`BILI_SESSIONS_DIR` 全在 `.tmp/` 内），隔离 `CODEX_HOME` 通过软链复用既有 `auth.json`（不复制凭据内容），设置 `sandbox_mode = "read-only"`、`approval_policy = "on-request"`。
+返工会话记录称其在 `.worktrees/pr-1479-rework/.tmp/` 内启动本地计量服务和隔离代理（`HOME`、`XDG_*`、`BILI_SESSIONS_DIR` 全在 `.tmp/` 内），隔离 `CODEX_HOME` 通过软链复用既有 `auth.json`。该工作区现已删除，路径、脚本和完整运行证据不可核对；以下数值只保留会话记录中的转录。
 
 两次短请求均发送 `Reply with exactly: SELFTEST_READY`（上限：预检 ≤ 2 次，单请求 ≤ 1.5MB）：
 
@@ -40,7 +40,7 @@
 
 ## 2. 长会话开/关对照与回执样本
 
-沿用既有报告的合成事实（`project=Cedar-47`、`owner=Lian`、`approved_count=37`）与两份各 2,200 条可重复合成维护档案（提示字节 `[155, 293758, 293758, 75, 104, 152, 134]`），同一 `CODEX_HOME` 下使用 `codex exec` + `codex exec resume <threadId>` 连续对话（禁用工具提示，非 `--ephemeral` 会话文件全在 `.tmp/codex-home-long-{off,on}` 内）。
+返工会话记录称其沿用既有报告的合成事实（`project=Cedar-47`、`owner=Lian`、`approved_count=37`）与两份各 2,200 条可重复合成维护档案（提示字节 `[155, 293758, 293758, 75, 104, 152, 134]`），同一 `CODEX_HOME` 下使用 `codex exec` + `codex exec resume <threadId>` 连续对话（禁用工具提示）。原 `.tmp/codex-home-long-{off,on}` 随返工工作区删除，不能再次核对。
 
 预设请求上限：连接预检 ≤ 2 次；长会话两组累计 ≤ 16 轮（实际 OFF 6 轮 + ON 7 轮 = **13 轮**）；单次运行上游请求 ≤ 24 次；单请求 ≤ 1.5MB（最大 `721,334` 字节）；遇 429 立即停止（实际 **0 次 429**）。
 
@@ -93,22 +93,11 @@
 
 ## 4. 验证、清理与证据索引
 
-实际执行（cwd 均为 `.worktrees/pr-1479-rework`）：
+返工会话记录称其在 `.worktrees/pr-1479-rework` 执行过两个探针和 `git diff --check`；原工作区及其 `.tmp/` 已删除，本轮不能重跑或核对这些命令。
 
-```bash
-node .tmp/codex-paid-selftest.mjs smoke
-node .tmp/codex-paid-long.mjs
-git diff --check
-```
-
-- 两个探针脚本均退出 **0**；结束后代理已停止（`health.status === "stopped"`，`managerPid === null`），计量服务已关闭。
-- 全局配置校验：`~/.codex/config.toml` 与 `~/.codex/auth.json` 的 SHA-256 均未变化（`cfgUnchanged: true`, `authUnchanged: true`）。
-- 临时脚本、隔离运行目录及完整本地证据保留在未跟踪的 `.tmp/`，不随 PR 提交。关键 SHA-256：
-
-| 本地证据 | SHA-256 |
-| --- | --- |
-| `.tmp/codex-paid-smoke-evidence.json` | `a2bcfa3b4ae499323bcc0c78242c4fca91ce780b4b8848f51d27f83b8393379d` |
-| `.tmp/codex-paid-long-evidence.json` | `e2e54dcab986b2aa619a2a1d3660f65c76b16065ada608d84bafd76b5124b3a5` |
+- 返工会话记录称两个探针均退出 **0**，结束后代理已停止（`health.status === "stopped"`，`managerPid === null`），计量服务已关闭；这些状态未在本轮重新观测。
+- 返工会话记录称全局配置与认证文件未变化；本轮没有重新读取或复算其 SHA-256。
+- 返工会话记录列出的本地证据 JSON 已随旧工作区删除，原 SHA-256 不可核对，故不再列作本地证据。逐请求摘要和代理日志段已从 step 39/43 复制到 `~/.agent-autoloop/acceptance/billion-context-codex-selftest-20261228/step-39-request-summary.txt` 与 `~/.agent-autoloop/acceptance/billion-context-codex-selftest-20261228/step-43-proxy-log.txt`；复制前未发现凭据，URL/域名标识已遮蔽，数值仍属于会话记录转录。
 
 后续建议（需另立任务，不在本报告 PR 实施）：
 1. 修复 `src/plugins/billion-context/wiring.mjs` / Codex 启动接线，覆盖自定义 `[model_providers.*].base_url` 与 `x-acp-session` 请求头透传。
@@ -158,5 +147,6 @@ git diff --check
 - 两次结束后代理均已停止，`proxyPidAlive:false`、`managerPid:null`、`health:"stopped"`；计量服务已关闭，无本轮模型进程遗留。Codex 全局配置与认证文件 SHA-256 均未变，未操作正在运行的控制台或其他任务。
 - 首次 `.tmp/route-recheck/evidence.json` SHA-256：`cb2457f875817cc8d9cb372c6e0845b89a9f8f6672f12ba143565b78c5456f8b`。其 `proxyUsageRecords:0` 来自上述日志位置错误，不能解释为代理没有用量。
 - 最终 `.tmp/route-recheck-final/evidence.json` SHA-256：`4750dbc88de5f1c1b109b8c46217e0a754c374eed456fdf84917bc6e59f8e723`。原始 CLI 事件和实际代理日志均保留在本工作区忽略目录，不提交凭据、原始事件或临时安装文件。
+- 第 5 节两份短测 JSON 已复制到 `~/.agent-autoloop/acceptance/billion-context-codex-selftest-20261228/short-recheck-initial-evidence.json` 与 `~/.agent-autoloop/acceptance/billion-context-codex-selftest-20261228/short-recheck-final-evidence.json`；复制后 SHA-256 分别为 `cb2457f875817cc8d9cb372c6e0845b89a9f8f6672f12ba143565b78c5456f8b` 与 `4750dbc88de5f1c1b109b8c46217e0a754c374eed456fdf84917bc6e59f8e723`。
 - 收口核对 **15 个证据断言通过**（证据 hash、请求与流结束、会话头、回复、CLI/计量/代理用量一致及清理状态）；报告敏感模式扫描 **6 类、0 命中**，`git diff --check` 退出 **0**。未运行产品单元或浏览器回归。
 - 本轮仅新增文档证据，不修改产品实现或测试；原始短测不能证明净省 Token，既有长测的 -3.48% 仍是未压缩样本的记录。仍不据此发布正式版。
