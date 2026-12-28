@@ -1079,8 +1079,11 @@ export function createHarmonySession({
   async function setHarmonyPluginTab(tab) {
     const next = tab === 'marketplace' ? 'marketplace' : 'installed';
     harmonyPluginTab = next;
+    // 先同步一次页签 DOM（aria-pressed + 面板 hidden），点击即时生效，不等市场轮询
+    syncHarmonyPluginTabs();
     if (next === 'marketplace' && !marketData) await refreshMarketplace({ force: true });
     else renderHarmonyPluginMarket();
+    syncHarmonyPluginTabs();
   }
 
   function marketActionButton(label, key, value, extraClass) {
@@ -1137,7 +1140,13 @@ export function createHarmonySession({
       return card;
     }
     const stats = el('div', 'harmony-plugin-stats');
-    const running = entry?.running === true || String(entry?.status || '') === 'running';
+    // 服务端仅返回 proxyHealth（对象 {status:'healthy'} 或字符串 'healthy'）时同样算运行中
+    const proxyHealth = typeof entry?.proxyHealth === 'string'
+      ? entry.proxyHealth.trim()
+      : (entry?.proxyHealth && typeof entry.proxyHealth === 'object' ? String(entry.proxyHealth.status ?? entry.proxyHealth.state ?? '').trim() : '');
+    const running = entry?.running === true
+      || proxyHealth === 'healthy'
+      || ['running', 'healthy'].includes(String(entry?.status || '').trim());
     const line = el('div', 'harmony-plugin-stat-line');
     line.textContent = `运行状态：${marketLoading ? '查询中…' : running ? '运行中' : '未运行'}`;
     stats.append(line);
@@ -1366,14 +1375,20 @@ export function createHarmonySession({
   function renderContextPopover(session, usage) {
     const card = document.querySelector(`#session-workspace-body .session-card[data-session="${CSS.escape(String(session.id))}"]`);
     if (!card) return null;
+    // 弹层挂在输入框所在的 form.session-message 上（该容器 position:relative），
+    // bottom:100% 才会落在输入框正上方；挂会话卡会被推到卡片顶部。
+    const host = card.querySelector('form.session-message') || card;
     let popover = $('harmony-context-popover');
     if (!popover || popover.dataset.session !== String(session.id)) {
+      popover?.remove();
       popover = el('div', 'harmony-context-popover');
       popover.id = 'harmony-context-popover';
       popover.dataset.session = String(session.id);
       popover.dataset.harmonyContextPopover = '1';
       popover.hidden = true;
-      card.append(popover);
+      host.append(popover);
+    } else if (popover.parentElement !== host) {
+      host.append(popover);
     }
     const rows = [];
     const usageRow = el('div', 'harmony-context-row');

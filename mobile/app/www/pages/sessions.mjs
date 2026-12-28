@@ -946,8 +946,10 @@ export function mount(ctx) {
     className: 'sessions-context-popover',
     attrs: { 'data-context-popover': '1', role: 'group', 'aria-label': '上下文用量与手动压缩', hidden: '' },
   }, [contextUsageText, contextLevelText, contextModeText, contextCompactBtn, contextHintText, contextStatusText]);
-  // 输入框独占上一行，圆环/加号/语音/打断/发送固定在下方独立工具行：行高恒定，不随输入框增高漂移。
-  const composerTools = node('div', { className: 'sessions-composer-tools' }, [contextRingBtn, attachBtn, micBtn, steerBtn, composerSend]);
+  // 输入框独占上一行，加号/语音/打断/圆环/发送固定在下方独立工具行：行高恒定，不随输入框增高漂移。
+  // 圆环 DOM 顺序严格紧邻发送键左侧（发送键 margin-left:auto 把「圆环+发送」整体推到行尾），
+  // 圆环与发送键之间绝不夹其他可见按钮；圆环隐藏（调度会话）时发送键仍靠右。
+  const composerTools = node('div', { className: 'sessions-composer-tools' }, [attachBtn, micBtn, steerBtn, contextRingBtn, composerSend]);
   const composerRow = node('div', { className: 'sessions-composer' }, [
     sendMode, composerInput, attachmentList, composerTools, contextPopover,
   ]);

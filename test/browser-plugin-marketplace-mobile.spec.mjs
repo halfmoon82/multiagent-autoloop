@@ -122,7 +122,7 @@ async function runMobileMarketplacePart() {
       id: 'billion-context', name: 'billion-context 上下文压缩', kind: 'runtime-proxy',
       description: '本地运行时代理折叠早期历史', installed: market.installed,
       enabled: market.enabled, applyToUserSessions: market.applyToUserSessions, applyToBackgroundTasks: market.applyToBackgroundTasks,
-      proxyHealth: 'healthy', stats: null, supportedHosts: ['codex'],
+      proxyHealth: { status: 'healthy' }, stats: null, supportedHosts: ['codex'],
     },
   ]);
 
@@ -213,8 +213,27 @@ async function runMobileMarketplacePart() {
     await waitNode(() => pluginRequests.some(item => item.method === 'POST' && item.path.endsWith('/billion-context/install')), 'billion-context 安装请求发出');
     assert.deepEqual(pluginRequests.find(item => item.path.endsWith('/install')).body, { consentAccepted: true }, '安装请求带隐私同意标记');
     await waitForIn(page, '.sessions-plugin-dialog [data-plugin-card="billion-context"][data-installed="true"]', '安装后回读为已安装态');
+    assert.match(
+      await page.evaluate(() => document.querySelector('.sessions-plugin-dialog [data-plugin-card="billion-context"] [data-billion-running]')?.textContent || ''),
+      /运行中/, '仅返回 proxyHealth.status=healthy 时手机端显示运行中',
+    );
 
-    // 三级开关：点「启用上下文代理」→ PATCH settings {enabled:false}
+    // 关闭弹窗后重开：不切到插件市场，默认「已安装」页签即可见并操作已安装 billion 卡
+    await clickIn(page, '.sessions-plugin-dialog-close');
+    await page.waitForFunction(() => !document.querySelector('.sessions-plugin-dialog')?.open, null, { timeout: 10_000 });
+    await clickIn(page, '.sessions-plugin-entry');
+    await waitForIn(page, '.sessions-plugin-dialog[open]', '重开插件弹窗');
+    assert.equal(
+      await page.evaluate(() => document.querySelector('.sessions-plugin-dialog [data-tab="installed"]')?.getAttribute('aria-selected')),
+      'true', '重开弹窗默认停在已安装页签',
+    );
+    await waitForIn(page, '.sessions-plugin-dialog [data-plugin-card="billion-context"][data-installed="true"]', '重开弹窗默认已安装页签直接渲染已安装 billion 卡');
+    assert.match(
+      await page.evaluate(() => document.querySelector('.sessions-plugin-dialog [data-plugin-card="billion-context"] [data-billion-running]')?.textContent || ''),
+      /运行中/, '重开弹窗已安装页签 billion 卡显示运行中',
+    );
+
+    // 直接在已安装页签操作三级开关：点「启用上下文代理」→ PATCH settings {enabled:false}
     await clickIn(page, '.sessions-plugin-dialog [data-plugin-setting="enabled"]');
     await waitNode(() => pluginRequests.some(item => item.method === 'PATCH' && item.path.endsWith('/settings') && item.body.enabled === false), '三级开关 PATCH 发出');
     // 重启代理 → POST restart
@@ -225,7 +244,8 @@ async function runMobileMarketplacePart() {
     await page.waitForFunction(() => document.querySelector('.sessions-plugin-dialog [data-plugin-uninstall="billion-context"]')?.textContent?.includes('确认卸载'), null, { timeout: 10_000 });
     await clickIn(page, '.sessions-plugin-dialog [data-plugin-uninstall="billion-context"]');
     await waitNode(() => pluginRequests.some(item => item.method === 'DELETE' && item.path.endsWith('/billion-context')), '卸载 DELETE 发出');
-    await waitForIn(page, '.sessions-plugin-dialog [data-plugin-card="billion-context"][data-installed="false"]', '卸载后回读为未安装态');
+    await clickIn(page, '.sessions-plugin-dialog [data-tab="marketplace"]');
+    await waitForIn(page, '.sessions-plugin-dialog [data-plugin-card="billion-context"][data-installed="false"]', '卸载后市场回读为未安装态');
 
     // 切回已安装页签
     await clickIn(page, '.sessions-plugin-dialog [data-tab="installed"]');
@@ -254,17 +274,30 @@ async function runMobileMarketplacePart() {
         return Math.round(r.top + r.height / 2);
       });
       const tr = tools.getBoundingClientRect();
+      const ring = tools.querySelector('.sessions-context-ring-btn');
+      const send = tools.querySelector('.sessions-send');
+      const ringRect = ring?.getBoundingClientRect();
+      const sendRect = send?.getBoundingClientRect();
+      const ringIndex = kids.indexOf(ring);
+      const sendIndex = kids.indexOf(send);
       return {
         count: kids.length,
         sameRow: centers.every(c => Math.abs(c - centers[0]) <= 3),
         fitsWidth: tools.scrollWidth <= tools.clientWidth + 1 && tr.right <= window.innerWidth + 1,
         height: Math.round(tr.height),
+        ringBeforeSend: ringIndex >= 0 && sendIndex === ringIndex + 1,
+        ringGap: ringRect && sendRect ? Math.round(sendRect.left - ringRect.right) : -1,
+        ringInViewport: Boolean(ringRect && ringRect.left >= 0 && ringRect.right <= window.innerWidth + 1 && ringRect.width > 0),
+        sendInViewport: Boolean(sendRect && sendRect.left >= 0 && sendRect.right <= window.innerWidth + 1),
       };
     });
     assert.equal(toolsLayout.count >= 3, true, '工具行含圆环/附件/发送等常驻按钮');
     assert.equal(toolsLayout.sameRow, true, `390x844 工具行不折行（中心线一致），实际高度 ${toolsLayout.height}`);
     assert.equal(toolsLayout.fitsWidth, true, '390x844 工具行不横向溢出');
     assert.ok(toolsLayout.height <= 56, `工具行高度恒定单行，实际 ${toolsLayout.height}px`);
+    assert.equal(toolsLayout.ringBeforeSend, true, '手机端上下文圆环 DOM 顺序紧邻发送键左侧');
+    assert.equal(toolsLayout.ringInViewport && toolsLayout.sendInViewport, true, '手机端圆环与发送键均在 390 视口内');
+    assert.ok(toolsLayout.ringGap >= 0 && toolsLayout.ringGap <= 16, `手机端圆环紧邻发送键左侧（间距 <=16px），实际 ${toolsLayout.ringGap}px`);
 
     // 弹层悬在 composer 上方、不遮输入草稿；草稿在开合之间保留
     const popoverGeometry = await page.evaluate(() => {
@@ -399,7 +432,7 @@ async function runHarmonyMarketplacePart() {
     const fulfill = (route, value) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(value) });
     const entries = () => ([
       { id: 'notebooklm', name: 'NotebookLM', description: 'notebooks 问答', desktopLoginRequired: true, installed: false },
-      { id: 'billion-context', name: 'billion-context 上下文压缩', kind: 'runtime-proxy', installed: harmonyMarket.installed, enabled: harmonyMarket.enabled, applyToUserSessions: harmonyMarket.applyToUserSessions, applyToBackgroundTasks: harmonyMarket.applyToBackgroundTasks, proxyHealth: 'healthy', supportedHosts: ['codex'] },
+      { id: 'billion-context', name: 'billion-context 上下文压缩', kind: 'runtime-proxy', installed: harmonyMarket.installed, enabled: harmonyMarket.enabled, applyToUserSessions: harmonyMarket.applyToUserSessions, applyToBackgroundTasks: harmonyMarket.applyToBackgroundTasks, proxyHealth: { status: 'healthy' }, supportedHosts: ['codex'] },
     ]);
     await page.route('**/api/session-plugins/billion-context/install', async route => {
       const body = route.request().postDataJSON() || {};
@@ -430,23 +463,41 @@ async function runHarmonyMarketplacePart() {
     await clickIn(page, '#session-plugins-entry');
     await waitForIn(page, '#session-plugin-pane:not([hidden])', '鸿蒙插件面板打开');
     await waitForIn(page, '[data-harmony-plugin-tabs]', '鸿蒙双页签栏挂载');
-    await clickIn(page, 'button[data-harmony-plugin-tab="marketplace"]');
-    await waitForIn(page, '#session-plugin-pane [data-harmony-plugin-market]:not([hidden])', '市场区展开');
+    // 无需等待 1-2s 轮询：同步点击页签并立即校验 aria-pressed 与市场区 hidden 翻转
+    const syncSwitchToMarket = await page.evaluate(() => {
+      const marketBtn = document.querySelector('button[data-harmony-plugin-tab="marketplace"]');
+      const installedBtn = document.querySelector('button[data-harmony-plugin-tab="installed"]');
+      const marketPane = document.querySelector('#session-plugin-pane [data-harmony-plugin-market]');
+      marketBtn.click();
+      return {
+        marketPressed: marketBtn.getAttribute('aria-pressed'),
+        installedPressed: installedBtn.getAttribute('aria-pressed'),
+        marketHidden: marketPane?.hidden,
+      };
+    });
+    assert.equal(syncSwitchToMarket.marketPressed, 'true', '点击插件市场后 aria-pressed 即时为 true（不依赖轮询）');
+    assert.equal(syncSwitchToMarket.installedPressed, 'false', '点击插件市场后已安装按钮 aria-pressed 即时为 false');
+    assert.equal(syncSwitchToMarket.marketHidden, false, '点击插件市场后市场区 hidden 即时为 false');
     await waitForIn(page, '[data-harmony-plugin-card="notebooklm"]', '市场渲染 NotebookLM 卡');
     const tabBarVisibleInMarket = await page.evaluate(() => {
       const bar = document.querySelector('[data-harmony-plugin-tabs]');
       return Boolean(bar && !bar.hidden && bar.getBoundingClientRect().height > 0);
     });
     assert.equal(tabBarVisibleInMarket, true, '切到市场后页签栏仍可见');
-    await clickIn(page, 'button[data-harmony-plugin-tab="installed"]');
-    await page.waitForFunction(() => {
-      const market = document.querySelector('#session-plugin-pane [data-harmony-plugin-market]');
-      return !market || market.hidden;
-    }, null, { timeout: 10_000 });
-    assert.equal(
-      await page.evaluate(() => document.querySelector('button[data-harmony-plugin-tab="installed"]')?.getAttribute('aria-pressed')),
-      'true', '可切回已安装页签',
-    );
+    const syncSwitchToInstalled = await page.evaluate(() => {
+      const marketBtn = document.querySelector('button[data-harmony-plugin-tab="marketplace"]');
+      const installedBtn = document.querySelector('button[data-harmony-plugin-tab="installed"]');
+      const marketPane = document.querySelector('#session-plugin-pane [data-harmony-plugin-market]');
+      installedBtn.click();
+      return {
+        marketPressed: marketBtn.getAttribute('aria-pressed'),
+        installedPressed: installedBtn.getAttribute('aria-pressed'),
+        marketHidden: marketPane?.hidden,
+      };
+    });
+    assert.equal(syncSwitchToInstalled.installedPressed, 'true', '切回已安装后 aria-pressed 即时为 true（不依赖轮询）');
+    assert.equal(syncSwitchToInstalled.marketPressed, 'false', '切回已安装后市场按钮 aria-pressed 即时为 false');
+    assert.equal(syncSwitchToInstalled.marketHidden, true, '切回已安装后市场区 hidden 即时为 true');
     await assertNoOverflow('鸿蒙插件面板 390x844');
 
     // ---- 市场内容：NotebookLM 提示 + billion-context 同意/安装/开关/重启/卸载 ----
@@ -460,6 +511,10 @@ async function runHarmonyMarketplacePart() {
     await waitNode(() => harmonyRequests.some(item => item.action === 'install'), '鸿蒙 billion-context 安装请求发出');
     assert.deepEqual(harmonyRequests.find(item => item.action === 'install').body, { consentAccepted: true }, '鸿蒙安装请求带隐私同意标记');
     await waitForIn(page, 'input[data-harmony-market-setting="enabled"]', '安装后出现三级开关');
+    assert.match(
+      await page.evaluate(() => document.querySelector('[data-harmony-plugin-card="billion-context"] .harmony-plugin-stat-line')?.textContent || ''),
+      /运行中/, '仅返回 proxyHealth.status=healthy 时鸿蒙已安装 billion 卡显示运行中',
+    );
 
     await clickIn(page, 'input[data-harmony-market-setting="enabled"]');
     await waitNode(() => harmonyRequests.some(item => item.action === 'settings' && item.body.enabled === false), '鸿蒙三级开关 PATCH 发出');
@@ -478,6 +533,21 @@ async function runHarmonyMarketplacePart() {
       const ring = document.querySelector('[data-harmony-context-ring]') || document.querySelector('[data-context-ring]');
       return Boolean(ring && !ring.hidden && ring.getBoundingClientRect().height > 0);
     }, null, { timeout: 10_000 });
+    const harmonyRingGeom = await page.evaluate(() => {
+      const ring = document.querySelector('[data-harmony-context-ring]') || document.querySelector('[data-context-ring]');
+      const rect = ring.getBoundingClientRect();
+      return {
+        left: Math.round(rect.left),
+        right: Math.round(rect.right),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+        viewportWidth: window.innerWidth,
+      };
+    });
+    assert.ok(
+      harmonyRingGeom.left >= 0 && harmonyRingGeom.right <= harmonyRingGeom.viewportWidth && harmonyRingGeom.width > 0,
+      `鸿蒙 390 视口下上下文圆环须完整落于视口内，实际 left=${harmonyRingGeom.left}, right=${harmonyRingGeom.right}, vw=${harmonyRingGeom.viewportWidth}`,
+    );
     await page.evaluate(() => {
       (document.querySelector('[data-harmony-context-ring]') || document.querySelector('[data-context-ring]')).click();
     });
@@ -485,6 +555,31 @@ async function runHarmonyMarketplacePart() {
       const popover = document.querySelector('#harmony-context-popover') || document.querySelector('.sessions-context-popover');
       return Boolean(popover && !popover.hidden);
     }, null, { timeout: 10_000 });
+    const harmonyPopoverGeom = await page.evaluate(() => {
+      const popover = document.querySelector('#harmony-context-popover');
+      const form = document.querySelector('#session-workspace-body .session-card form.session-message');
+      const textarea = form?.querySelector('textarea') || document.querySelector('#session-workspace-body .session-card textarea');
+      const pRect = popover.getBoundingClientRect();
+      const fRect = form.getBoundingClientRect();
+      const tRect = textarea.getBoundingClientRect();
+      return {
+        pLeft: Math.round(pRect.left),
+        pRight: Math.round(pRect.right),
+        pTop: Math.round(pRect.top),
+        pBottom: Math.round(pRect.bottom),
+        fTop: Math.round(fRect.top),
+        tTop: Math.round(tRect.top),
+        vw: window.innerWidth,
+      };
+    });
+    assert.ok(
+      harmonyPopoverGeom.pLeft >= 0 && harmonyPopoverGeom.pRight <= harmonyPopoverGeom.vw,
+      `鸿蒙上下文弹层横向须在 390 视口内，实际 left=${harmonyPopoverGeom.pLeft}, right=${harmonyPopoverGeom.pRight}`,
+    );
+    assert.ok(
+      harmonyPopoverGeom.pBottom <= harmonyPopoverGeom.tTop + 2 && harmonyPopoverGeom.tTop - harmonyPopoverGeom.pBottom <= 48,
+      `鸿蒙上下文弹层须紧贴输入框正上方（而非卡片顶部），实际 popover.bottom=${harmonyPopoverGeom.pBottom}, form.top=${harmonyPopoverGeom.fTop}, textarea.top=${harmonyPopoverGeom.tTop}`,
+    );
     await page.evaluate(() => {
       const button = document.querySelector('[data-harmony-context-compact]') || document.querySelector('[data-context-compact]');
       if (!button || button.disabled) throw new Error('鸿蒙弹层压缩按钮不可用');

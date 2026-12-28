@@ -167,16 +167,22 @@ html[data-shell="harmony"] .harmony-plugin-stats{display:flex;flex-direction:col
 html[data-shell="harmony"] .harmony-plugin-stat-line{font-size:11.5px;color:var(--muted);overflow-wrap:anywhere}
 
 /* 紧凑上下文圆环（输入框工具行，390px 窄屏与折叠屏内外屏均不折行） */
-html[data-shell="harmony"] .session-composer-tools{flex-wrap:nowrap}
-html[data-shell="harmony"] .harmony-context-ring{order:6;flex:none;display:inline-flex;align-items:center;justify-content:center;width:38px;height:26px;min-height:26px;padding:0 4px;margin-left:6px;border:1px solid var(--line);border-radius:999px;background:#fff;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
+html[data-shell="harmony"] .session-composer-tools{flex-wrap:nowrap;min-width:0;gap:6px}
+/* 390px 窄屏：工具行按钮一律可收缩，圆环固定在行内不被挤出视口 */
+html[data-shell="harmony"] .session-composer-tools>:not(.harmony-context-ring){flex:0 1 auto;min-width:0;max-width:100%}
+html[data-shell="harmony"] .session-composer-tools>.button{padding:0 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+html[data-shell="harmony"] .session-composer-spacer{flex:1 1 0;min-width:2px}
+html[data-shell="harmony"] .harmony-context-ring{order:6;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:34px;min-width:34px;height:26px;min-height:26px;padding:0 4px;margin-left:4px;border:1px solid var(--line);border-radius:999px;background:#fff;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden}
 html[data-shell="harmony"] .harmony-context-ring[data-state="ok"]{border-color:#4fa87f;color:#1f6b48;background:#f1fbf5}
 html[data-shell="harmony"] .harmony-context-ring[data-state="warn"]{border-color:#e0a05a;color:#8a5312;background:#fff8ee}
 html[data-shell="harmony"] .harmony-context-ring[data-state="hot"]{border-color:#d0685a;color:#a52f20;background:#fdefec}
 html[data-shell="harmony"] .harmony-context-ring[data-state="unknown"]{border-color:var(--line);color:var(--muted);background:#f6f8f7}
 
-/* 上下文弹层：锚在会话卡内、贴在输入框上方，不遮草稿输入 */
+/* 上下文弹层：锚在输入框容器上、贴在输入框正上方，不遮草稿输入 */
 html[data-shell="harmony"] #session-workspace-body .session-card{position:relative}
-html[data-shell="harmony"] .harmony-context-popover{position:absolute;left:12px;right:12px;bottom:100%;z-index:32;display:flex;flex-direction:column;gap:6px;margin-bottom:6px;padding:10px;border:1px solid var(--line);border-radius:12px;background:#fff;box-shadow:0 10px 28px rgba(15,28,23,.16)}
+/* 弹层锚在输入框所在 form.session-message 上（bottom:100% 即落在输入框正上方），不挂会话卡顶部 */
+html[data-shell="harmony"] #session-workspace-body .session-card form.session-message{position:relative}
+html[data-shell="harmony"] .harmony-context-popover{position:absolute;left:0;right:0;bottom:100%;z-index:32;display:flex;flex-direction:column;gap:6px;margin-bottom:6px;padding:10px;border:1px solid var(--line);border-radius:12px;background:#fff;box-shadow:0 10px 28px rgba(15,28,23,.16);max-height:min(50vh,320px);overflow-y:auto;box-sizing:border-box}
 html[data-shell="harmony"] .harmony-context-popover[hidden]{display:none!important}
 html[data-shell="harmony"] .harmony-context-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;line-height:1.5;min-width:0}
 html[data-shell="harmony"] .harmony-context-row-label{flex:none;color:var(--muted)}

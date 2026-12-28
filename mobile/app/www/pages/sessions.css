@@ -393,7 +393,11 @@
 /* 输入区（composer-ux）：输入框独占一行，加号/语音/打断/发送固定在下方工具行，行高恒定不随输入增高漂移。 */
 .sessions-composer-input { flex: none; width: 100%; box-sizing: border-box; }
 .sessions-composer-tools { flex: none; display: flex; align-items: center; justify-content: flex-start; gap: 0.35rem; height: 2.75rem; min-height: 2.75rem; }
+/* 正常/设计会话：可见圆环通过 margin-left:auto 把「圆环+发送」整体推到行尾，紧邻发送键左侧；
+   调度会话隐藏圆环时，发送键回退 margin-left:auto 仍靠右。 */
 .sessions-composer-tools .sessions-send { margin-left: auto; }
+.sessions-composer-tools .sessions-context-ring-btn:not([hidden]) { margin-left: auto; }
+.sessions-composer-tools .sessions-context-ring-btn:not([hidden]) + .sessions-send { margin-left: 0; }
 .sessions-composer-tools > [hidden] { display: none; }
 .sessions-send-state { color: var(--tertiary); }
 .sessions-send-state.failed { color: var(--danger); }

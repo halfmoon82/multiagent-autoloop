@@ -237,7 +237,8 @@ export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entr
   // proxyHealth / stats 字段形状由服务端决定，这里只做安全兜底读取，缺失一律显示「未上报」。
   function healthText(health) {
     const raw = health && typeof health === 'object' && !Array.isArray(health) ? health : {};
-    const state = String(raw.status ?? raw.state ?? '').trim();
+    // proxyHealth 也可能是纯字符串（如 'healthy'）：同样映射到健康标签，不误报「未上报」。
+    const state = String(raw.status ?? raw.state ?? '').trim() || (typeof health === 'string' ? health.trim() : '');
     const label = HEALTH_LABELS[state] || (state || '未上报');
     const detail = typeof raw.message === 'string' ? raw.message.trim() : '';
     const checkedAt = typeof raw.checkedAt === 'string' ? raw.checkedAt.trim() : '';
@@ -550,6 +551,21 @@ export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entr
       return wrap;
     }
 
+    // 运行态口径与鸿蒙端一致：服务端可能只回 proxyHealth（字符串 'healthy' 或 {status:'healthy'}），
+    // 没有 entry.running / entry.status 时也须正确显示「运行中」。
+    const proxyHealthRaw = entry?.proxyHealth;
+    const healthState = proxyHealthRaw && typeof proxyHealthRaw === 'object' && !Array.isArray(proxyHealthRaw)
+      ? String(proxyHealthRaw.status ?? proxyHealthRaw.state ?? '').trim()
+      : '';
+    const running = entry?.running === true
+      || healthState === 'healthy'
+      || String(proxyHealthRaw || '').trim() === 'healthy'
+      || ['running', 'healthy'].includes(String(entry?.status || '').trim());
+    wrap.append(node('p', {
+      className: 'hint',
+      text: `运行状态：${running ? '运行中' : '未运行'}`,
+      attrs: { 'data-billion-running': String(running) },
+    }));
     const health = node('p', { className: 'hint', text: `运行健康：${healthText(entry.proxyHealth)}` });
     wrap.append(health);
     const stats = statsText(entry.stats);
@@ -677,8 +693,8 @@ export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entr
       }
       return row;
     }));
-    if (!plugins.length && !listError) list.append(node('p', { className: 'hint', text: '没有已配置的插件' }));
     const billion = findBillion();
+    if (!plugins.length && !listError && billion?.installed !== true) list.append(node('p', { className: 'hint', text: '没有已配置的插件' }));
     if (billion?.installed === true) list.append(renderBillionCard(billion));
     return list;
   }
@@ -845,7 +861,13 @@ export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entr
     pendingUninstall = false;
     renderDialog();
     dialog.showModal();
-    if (!busy) void refresh();
+    if (!busy) {
+      void refresh();
+      // 「已安装」页签默认也要渲染 billion-context 卡：service.list 不返回该插件，
+      // 打开/重开弹窗时并行拉取市场条目供 findBillion() 取用；拉取失败仅不显示卡片，
+      // 不阻塞已安装列表渲染（错误横幅只出现在市场页签）。
+      void loadMarketplace();
+    }
   });
   return {
     enter,
