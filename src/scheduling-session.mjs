@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 import { ArchiveError, ARCHIVE_SUMMARY, isArchiveId, SessionArchive, toArchiveSummary } from './session-archive.mjs';
 import { isQuotaNotice, parseSwitchPlatformCommand, platformLabelFor, resolveCommandTarget, buildSwitchPrompt } from './session-platform-switch.mjs';
+import { isEasyCodeCommand } from './platform-probe.mjs';
 import { compareArtifacts, listExplicitSessionArtifacts, readArtifact, resolveDownload, resolveSessionArtifacts, snapshotArtifacts, diffArtifactSnapshots, validateArtifactPath, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
@@ -87,6 +88,8 @@ const antigravityModelConfig = model => {
   return match ? { model: match[1], thoughtLevel: match[2] } : { model, thoughtLevel: null };
 };
 const isAntigravityLaunch = launch => launch?.use === 'acp' && (path.basename(launch.command?.[0] || '') === 'agy' || /^antigravity(?:-tier-(?:light|standard|heavy))?$/.test(launch.platform || ''));
+const isEasyCodePlatform = value => /^easycode(?:-|$)|easy\s*code/i.test(String(value || ''));
+const isEasyCodeLaunch = launch => launch?.use === 'acp' && (isEasyCodeCommand(launch.command) || isEasyCodePlatform(launch.platform) || isEasyCodePlatform(launch.label) || isEasyCodePlatform(launch.platformLabel));
 const ANTIGRAVITY_AUTH_ENV_KEYS = Object.freeze([
   'GEMINI_API_KEY',
   'GOOGLE_API_KEY',
@@ -438,9 +441,9 @@ function formatSessionOpenError(error, { use = 'codex', launch = null } = {}) {
   const base = safeMessage(error);
   const isAuth = error?.data?.category === 'auth' || authenticationFailure(base);
   if (!isAuth) return base;
-  return isCodeBuddyLaunch(use, launch)
-    ? `${base}（WorkBuddy/CodeBuddy 尚未登录或凭据文件无法读取：请先在不受沙盒限制的系统原生终端运行 codebuddy 并执行 /login 完成扫码登录；若已登录仍报此错，请勿在 WorkBuddy 沙盒或受限权限壳内启动控制台）`
-    : `${base}（平台尚未登录或凭据不可达：请先在系统原生终端完成该 CLI 登录或检查凭据配置后重试）`;
+  if (isCodeBuddyLaunch(use, launch)) return `${base}（WorkBuddy/CodeBuddy 尚未登录或凭据文件无法读取：请先在不受沙盒限制的系统原生终端运行 codebuddy 并执行 /login 完成扫码登录；若已登录仍报此错，请勿在 WorkBuddy 沙盒或受限权限壳内启动控制台）`;
+  if (isEasyCodeLaunch(launch)) return `${base}（Easy Code 尚未登录：请在系统原生终端运行 easycode --login-browser 完成浏览器登录，或运行 easycode --login <API Key>；不要把密钥发到会话里）`;
+  return `${base}（平台尚未登录或凭据不可达：请先在系统原生终端完成该 CLI 登录或检查凭据配置后重试）`;
 }
 // 对账写入的轮次级提示：下一次对账拿到新状态时清掉，不跨轮残留。
 const HUB_TRANSIENT_ERRORS = ['Hub 状态待复核', '本轮没有派发', '本轮已停止'];
@@ -3121,8 +3124,20 @@ ${manifest}`;
     for (const record of this.sessions.values()) this.#destroyRecord(record);
   }
 
+  // Easy Code ACP 不公布 mode configOption，规划模式由其 _dvcode/plan/set 控制；权限模式仍固定 default，避免默认 yolo。
+  async #applyEasyCodeMode(record, modeId) {
+    if (!['plan', 'default'].includes(modeId)) throw new Error(`Easy Code 不支持权限模式 ${modeId}`);
+    await record.connection.agent.request(methods.agent.session.setMode, { sessionId: record.sessionId, modeId: 'default' });
+    const planActive = modeId === 'plan';
+    const changed = await record.connection.agent.request('_dvcode/plan/set', { sessionId: record.sessionId, active: planActive });
+    if (changed?.planModeActive !== planActive) throw new Error(`Easy Code 无法${planActive ? '开启' : '关闭'}规划模式`);
+    const status = await record.connection.agent.request('_dvcode/session/status', { sessionId: record.sessionId });
+    if (status?.planModeActive !== planActive) throw new Error('Easy Code 规划模式核验失败');
+  }
+
   // 非 Codex 平台的权限模式：set_mode + 用 set_config_option(configId='mode') 复读核验（Claude Code 与 WorkBuddy 的 ACP 均支持），失败即拒绝创建。
   async #applyPlatformMode(record, modeId, configId = 'mode') {
+    if (isEasyCodeLaunch(record)) return this.#applyEasyCodeMode(record, modeId);
     const changed = await record.connection.agent.request(methods.agent.session.setMode, { sessionId: record.sessionId, modeId });
     this.#checkAcpModelReports(record, changed);
     const applied = await record.connection.agent.request(methods.agent.session.setConfigOption, { sessionId: record.sessionId, configId, value: modeId });

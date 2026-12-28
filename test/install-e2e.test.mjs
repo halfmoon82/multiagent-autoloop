@@ -23,19 +23,24 @@ const PLAYBOOK = readFileSync(path.join(REPO, 'docs', 'install', 'playbook.md'),
 const cleanups = [];
 test.after(() => { for (const dir of cleanups) rmSync(dir, { recursive: true, force: true }); });
 
-test('playbook：先选择七类受支持 CLI，并保存项目 roots 与精确模型核验状态', () => {
-  for (const name of ['Codex CLI', 'Claude Code', 'WorkBuddy/CodeBuddy', 'Antigravity CLI', 'Gemini CLI', 'OpenCode', 'Qwen Code']) assert.ok(PLAYBOOK.includes(name), name);
+test('playbook：先选择八类受支持 CLI，并保存项目 roots 与精确模型核验状态', () => {
+  for (const name of ['Codex CLI', 'Claude Code', 'WorkBuddy/CodeBuddy', 'Antigravity CLI', 'Easy Code', 'Gemini CLI', 'OpenCode', 'Qwen Code']) assert.ok(PLAYBOOK.includes(name), name);
   assert.match(PLAYBOOK, /selectedPlatforms/);
   assert.match(PLAYBOOK, /projectRoots/);
   assert.match(PLAYBOOK, /精确模型 ID/);
   assert.match(PLAYBOOK, /不调用模型|不运行模型请求/);
   assert.match(PLAYBOOK, /完成 1\.6「保存平台选择」后运行 `CHECK selected-platform-antigravity`/);
   assert.match(PLAYBOOK, /antigravity: \['--print'\]/);
-  assert.match(PLAYBOOK, /const ids = \['codex', 'claude', 'codebuddy', 'antigravity'/);
+  assert.match(PLAYBOOK, /easycode: \['--prompt'\]/);
+  assert.match(PLAYBOOK, /const ids = \['codex', 'claude', 'codebuddy', 'antigravity', 'easycode'/);
   const antigravity = PLAYBOOK.match(/- \*\*Antigravity 安装与接入\*\*([\s\S]*?)- \*\*登录\*\*/)?.[1];
   assert.ok(antigravity, 'Antigravity onboarding section exists');
   assert.match(antigravity, /curl -fsSL https:\/\/antigravity\.google\/cli\/install\.sh \| bash[\s\S]*command -v agy[\s\S]*agy --version[\s\S]*^\s+agy$/m);
   assert.ok(PLAYBOOK.indexOf('### 1.7 启动控制台') < PLAYBOOK.indexOf('**Antigravity 后台接入**'), 'ACP setup follows console startup');
+  const easycode = PLAYBOOK.match(/- \*\*Easy Code 安装与接入\*\*([\s\S]*?)- \*\*登录\*\*/)?.[1];
+  assert.ok(easycode, 'Easy Code onboarding section exists');
+  assert.match(easycode, /npm install -g easycode-ai[\s\S]*easycode --version[\s\S]*easycode --help[\s\S]*--acp[\s\S]*--login-browser[\s\S]*scripts\/probe-acp\.mjs/);
+  assert.match(PLAYBOOK, /_dvcode\/plan\/set/);
 });
 
 test('playbook：包含 WorkBuddy/CodeBuddy 非沙盒终端登录、probe-acp 验证、完整登记参数与 macOS 自启直连', () => {

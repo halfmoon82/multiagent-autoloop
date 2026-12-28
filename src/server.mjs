@@ -3598,7 +3598,7 @@ export function createConsoleServer(config, schedulingSessions) {
     if (address && typeof address === 'object') {
       config.port = address.port;
       try { refreshConsoleAcpPlugin(config); }
-      catch (error) { console.error(`[console] 刷新 Antigravity ACP 桥接地址失败：${error.message}`); }
+      catch (error) { console.error(`[console] 刷新 ACP 桥接地址失败：${error.message}`); }
       vpnController.onListening();
       if (baseConfig.root && baseConfig.hubUrl) {
         reconcileSessionCloseoutRule(baseConfig, { log: line => console.error(line) }).catch(error => console.error(`[console] 会话收口规则启动对账失败：${error.message}`));

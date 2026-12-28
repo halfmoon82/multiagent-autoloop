@@ -23,7 +23,7 @@
 | 全新安装 | 1.1–1.8 初始化、登记所选平台与项目，然后 1.9 完整迁移与真实验证 | 控制台与 Hub 在线；所选能力逐项核实；项目开发/审阅及调度消息/动作各有唯一消费者 |
 | 已有安装升级 | 先读维护 runbook，确认原服务和私有备份；在稳定目录解包、npm ci，保留原配置，按接线教程 §2 预览、停服务、迁移、恢复服务；计费方式尚未设置的平台在「平台与模型」选择并保存（见 [v2.0.0 升级说明](2026-12-09-v200-upgrade.md)）。升级到 v2.3 还要按 [v2.3.0 升级说明](2026-12-16-v230-upgrade.md) 核对项目登记表 | 新进程来自新包；容量与插件已生效；再次预览 changed=false；原角色、模型、provider、项目与凭据保留；项目登记表条数与升级前列表一致；核对已有计费设置与原生启动器 |
 | 新增项目或修改平台设置 | 重新读取项目列表与平台设置，按 1.9 检查和补接线；未纳入的本地 Git 仓库在顶栏「管理项目 → 扫描本地项目」中多选后点「一键导入 NoMoTo」加入（自动配齐后台规则；若仅规则接线未完成则保留项目并点「补齐规则接线」单独重试），移出会记入 `removed`，不再自动带回 | 新项目与历史项目遵守同一工作区契约；DAG 开发/审阅含启用的分档路由，无重复消费者 |
-| 只有单轮 CLI 能力的平台 | 按七平台表登记 command，并明确 adapter:none 的能力范围 | 单轮任务可用不计为普通/设计/调度持续会话通过；不为凑全链路安装用户未选的平台 |
+| 只有单轮 CLI 能力的平台 | 按八平台表登记 command，并明确 adapter:none 的能力范围 | 单轮任务可用不计为普通/设计/调度持续会话通过；不为凑全链路安装用户未选的平台 |
 
 阶段一交付前执行接线教程 §3–6：可丢弃项目内写入、跨区允许/拒绝与原操作续接、未批准设计零写、实际 Hub 派发、容量并行验证。最小真实推理和试写须处于用户授权范围；未授权则单列待验，不能拿 doctor 或假服务替代。阶段二独立记录远程通道、设备绑定、手机实际收到通知和答同卡，未连接手机就报告未验。
 
@@ -108,9 +108,9 @@ CHECK() {
 
 ### 1.1a 选择 CLI 平台
 
-- **只读盘点**：分别用 `command -v <命令>` 与 `<命令> --version` 检查 Codex CLI、Claude Code、WorkBuddy/CodeBuddy、Antigravity CLI、Gemini CLI、OpenCode、Qwen Code。版本命令限于 `--version`；不调用模型，不运行登录变更或提示词。登录状态若无法由已核实的非交互命令确认，记为「需本人核实登录」，不标成已登录。
+- **只读盘点**：分别用 `command -v <命令>` 与 `<命令> --version` 检查 Codex CLI、Claude Code、WorkBuddy/CodeBuddy、Antigravity CLI、Easy Code、Gemini CLI、OpenCode、Qwen Code。版本命令限于 `--version`；不调用模型，不运行登录变更或提示词。登录状态若无法由已核实的非交互命令确认，记为「需本人核实登录」，不标成已登录。
 - **WorkBuddy 身份判定（先于登记）**：WorkBuddy 桌面版、`@workbuddy/cli-vnext`（`workbuddy` 可执行，API/OAuth CLI）与 `@tencent-ai/codebuddy-code`（`codebuddy` 可执行，编码 CLI）是三个产品。本控制台登记的编码 CLI 是后者，命令为 `codebuddy --acp`；`npm install -g @tencent-ai/codebuddy-code` 安装。三者安装与登录互不通用：一个客户端的登录态过期不推断其他客户端也过期，逐个核实。不要把 `workbuddy` 登记为 `codebuddy`，不要对它套用 `--acp` 参数假设。
-- **选择与安装**：先把七类平台的已发现版本、会话适配能力、模型清单状态展示给用户，再一次询问要使用哪些平台。只安装其选择的平台。使用官方安装/登录文档：[Codex CLI](https://developers.openai.com/codex/cli/)、[Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview)、[WorkBuddy/CodeBuddy](https://www.codebuddy.ai/)、[Antigravity](https://antigravity.google/docs/getting-started/)、[Gemini CLI](https://github.com/google-gemini/gemini-cli)、[OpenCode](https://opencode.ai/docs/)、[Qwen Code](https://github.com/QwenLM/qwen-code)。不同版本的命令可能变化；先读所选平台当前官方说明，再执行，不得从旧记录复制未经核实的安装或认证命令。
+- **选择与安装**：先把八类平台的已发现版本、会话适配能力、模型清单状态展示给用户，再一次询问要使用哪些平台。只安装其选择的平台。使用官方安装/登录文档：[Codex CLI](https://developers.openai.com/codex/cli/)、[Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview)、[WorkBuddy/CodeBuddy](https://www.codebuddy.ai/)、[Antigravity](https://antigravity.google/docs/getting-started/)、[Easy Code](https://github.com/OrionStarAI/EasyCode)、[Gemini CLI](https://github.com/google-gemini/gemini-cli)、[OpenCode](https://opencode.ai/docs/)、[Qwen Code](https://github.com/QwenLM/qwen-code)。不同版本的命令可能变化；先读所选平台当前官方说明，再执行，不得从旧记录复制未经核实的安装或认证命令。
 - **Antigravity 安装与接入**：仅在用户选择 Antigravity 后，在 macOS/Linux 用户自己的终端复制执行下面整段。首次运行会进入 `agy` 交互入口并按提示打开浏览器登录。凭据和验证码由本人输入，不发给 Agent；登录完成后按 Ctrl+C 退出交互入口。此步骤不发送模型提示词。
   ```bash
   set -eu
@@ -123,6 +123,19 @@ CHECK() {
   agy
   ```
   若安装后终端仍找不到 `agy`，按[官方 troubleshooting](https://antigravity.google/docs/cli/overview)重新打开终端再执行；`agy install` 只配置 PATH/别名，不下载 CLI。控制台接入步骤见 1.8。ACP 启动不得使用 `--dangerously-skip-permissions`。
+- **Easy Code 安装与接入**：仅在用户选择 Easy Code 后，在 macOS/Linux 的系统原生终端执行。
+  ```bash
+  node --version   # 需 >= 22.20.0（easycode-ai 包要求）
+  npm install -g easycode-ai
+  command -v easycode
+  easycode --version
+  easycode --help  # 核对包含 --acp 与 --prompt
+  ```
+  登录由用户本人完成：`easycode --login-browser` 会打印 `AUTH_URL=...`，在浏览器完成登录后终端出现 `AUTH_OK`；或由本人运行 `easycode --login "$EASYCODE_API_KEY"`（不要把密钥发到聊天）。登录凭据位于 `~/.easycode-user/jwt-token.json`；控制台只检查存在性与有效期，不读取凭据值。无消耗 ACP 自检：
+  ```bash
+  printf '{"command":["%s","--acp"],"metadata":true,"timeoutMs":5000}\n' "$(command -v easycode)" | node scripts/probe-acp.mjs
+  ```
+  预期包含 `"sessionAdapter":"verified-acp"`、`"authStatus":"authenticated"` 与模型清单。Easy Code 的 ACP 默认权限模式是 yolo；控制台在发提示词前强制切到 `default`，设计会话再用 `_dvcode/plan/set` 开启规划模式并回读核验。不要在登记命令里加 `--yolo`、`--bypass` 或跳过权限参数。控制台接入步骤见 1.8。
 - **登录**：由用户在所选 CLI 自带的终端或官方界面完成登录。凭据不进入本仓库配置、命令参数、日志或聊天。若需要浏览器登录，沿用本轮实际已连接的浏览器入口；没有入口时交回用户登录，不改用另一个浏览器。
 - **WorkBuddy / CodeBuddy 登录与非沙盒自检**：若用户选择 WorkBuddy / CodeBuddy（编码 CLI `@tencent-ai/codebuddy-code`，命令 `codebuddy`；注意与 WorkBuddy 桌面版、`@workbuddy/cli-vnext` 的 `workbuddy` 登录态互相独立），请用户在**不受沙盒限制的系统原生终端**（macOS「终端」或 iTerm，不要在 WorkBuddy 沙盒终端内）执行以下登录与无消耗探查（不发推理 prompt）：
   ```bash
@@ -134,11 +147,11 @@ CHECK() {
   printf '{"command":["%s","--acp"],"metadata":true,"timeoutMs":5000}\n' "$(command -v codebuddy)" | node scripts/probe-acp.mjs
   ```
   预期输出包含 `"sessionAdapter":"verified-acp"`、`"authStatus":"authenticated"` 与模型清单。注意：`codebuddy --acp`（2.192.0 等版本）在 `initialize` 响应中即使已登录也会始终返回 `authMethods`；ACP 客户端不能因为看到 `authMethods` 就在 `session/new` 前自动调用 `authenticate`（该操作会先登出当前登录态并重新拉起交互扫码）。若探查输出 `"authStatus":"unauthenticated"`，需确认是否在原生终端完成 `/login` 且当前壳未处于沙盒/隔离权限下。
-- **暂存选择**：先在会话中记录所选平台，不创建或修改运行目录配置。完成 1.4 初始化并核验 1.5 后，再合并保存到已有 `config.json` 的 `selectedPlatforms`；ID 只允许 `codex`、`claude`、`codebuddy`、`antigravity`、`gemini`、`opencode`、`qwen`。保留其他配置字段和文件权限，用临时文件 + rename。模型在 1.8 确认后回填精确 ID。
+- **暂存选择**：先在会话中记录所选平台，不创建或修改运行目录配置。完成 1.4 初始化并核验 1.5 后，再合并保存到已有 `config.json` 的 `selectedPlatforms`；ID 只允许 `codex`、`claude`、`codebuddy`、`antigravity`、`easycode`、`gemini`、`opencode`、`qwen`。保留其他配置字段和文件权限，用临时文件 + rename。模型在 1.8 确认后回填精确 ID。
 - **验证**：本机 doctor 为每个所选平台单独报告可执行文件、认证状态、会话适配器和模型清单；Antigravity 检查项为 `selected-platform-antigravity`。未知登录状态写「需本人核实登录」，不能声称已就绪。未选择的平台不阻塞本机安装。
 - **失败修复**：命令不存在时只给出所选平台的官方安装文档；控制台以有超时、缓存和进程树清理的 ACP `initialize` / `session/new` 读取模型元数据，不发送模型提示词。模型名、ID 与 CLI 上报积分分别保留；Claude 精确 ID 仅采用登记 CLI 的 SDK `supportedModels()` 返回的 `resolvedModel`，不从别名、标签或二进制字符串推断。发现不完整时保留已配置 ID，并标记支持情况未核实；目录失败仍可手填，不据此推断不支持。握手失败时不把该平台放进持续会话选择，也不在 `rules.json` 写控制台私有状态；无法安全验证登录时保留 unknown。
 
-#### 七平台 bootstrap 与正式登记
+#### 八平台 bootstrap 与正式登记
 
 上游 `init --agent` 只按名称自动发现 Claude/Codex，不保留传入的包装脚本或自定义路径。因此首次初始化用 `--command` 传入已核实的绝对路径；**不要求为此安装未选的 Claude/Codex**。Antigravity bootstrap 仅用 `agy --print {prompt}` 满足上游单次命令入口；正式会话仍通过管理后台登记的 `agy acp`，不把 ACP 服务当成单次 prompt 命令。1.4 随后把本次生成的 Codex/Claude 执行者原子登记为原生 `use` + `program`，不会长期以通用命令替代原生适配器。先用当前所选 CLI 的 `--help` 核对下表，再把第一主选平台的 ID 和绝对可执行路径传给 1.4。多选时其余执行者在 1.6 增量登记；不从 bootstrap 推断主备、模型或登录状态。
 
@@ -148,6 +161,7 @@ CHECK() {
 | `claude` | `claude --help` 有 `--print`；`init --command '"<绝对路径>" --print {prompt}'` | 1.4 将生成的 `agent` 改为原生 `use: "claude"`、`program: "<绝对路径>"`；保留模型和用途 |
 | `codebuddy` | `codebuddy --help` 有 `--print`、`--permission-mode`、`--acp`；`init --command '"<绝对路径>" --print --permission-mode default {prompt}'` | bootstrap 的 `agent` 不承担正式开发；按下方工具以新 ID `workbuddy` 登记 `console-acp`/edit/default，审计用 acp/read/plan；不要把非 ACP 的 bootstrap ID 传给配置工具 |
 | `antigravity` | `agy --help` 有 `--print`；`init --command '"<绝对路径>" --print {prompt}'` | 管理后台以 `agy acp` 登记持续会话平台；bootstrap 的 `--print` 不代替 ACP |
+| `easycode` | `easycode --help` 有 `--acp`、`--prompt`；`init --command '"<绝对路径>" --prompt {prompt}'` | 控制台自动发现 `easycode --acp` 为可写 `console-acp` 平台；在「平台与模型」保存后生成 `hub-acp` 三档执行者；bootstrap 的 `--prompt` 不代替 ACP |
 | `gemini` | `gemini --help` 有 `--prompt`；`init --command '"<绝对路径>" --prompt {prompt}'` | `use: "command"`、`command: ["<绝对路径>", "--prompt", "{prompt}"]`；仅 Hub 单轮命令，不冒称有持续会话适配 |
 | `opencode` | `opencode --help` 有 `run`，再核对 `opencode run --help`；`init --command '"<绝对路径>" run {prompt}'` | `use: "command"`、`command: ["<绝对路径>", "run", "{prompt}"]`；仅 Hub 单轮命令 |
 | `qwen` | `qwen --help` 有 `--prompt`；`init --command '"<绝对路径>" --prompt {prompt}'` | `use: "command"`、`command: ["<绝对路径>", "--prompt", "{prompt}"]`；仅 Hub 单轮命令 |
@@ -198,7 +212,7 @@ try {
   const cli = path.join(root, 'app/bin/agent-autoloop.ts');
   const configFile = path.join(root, 'config.json');
   const rulesFile = path.join(root, 'rules.json');
-  const commands = { codex: ['exec'], claude: ['--print'], codebuddy: ['--print', '--permission-mode', 'default'], antigravity: ['--print'], gemini: ['--prompt'], opencode: ['run'], qwen: ['--prompt'] };
+  const commands = { codex: ['exec'], claude: ['--print'], codebuddy: ['--print', '--permission-mode', 'default'], antigravity: ['--print'], easycode: ['--prompt'], gemini: ['--prompt'], opencode: ['run'], qwen: ['--prompt'] };
   if (!Object.hasOwn(commands, id)) throw new Error();
   const command = [executable, ...commands[id], '{prompt}'];
   const env = { ...process.env, AGENT_AUTOLOOP_HOME: root };
@@ -208,7 +222,7 @@ try {
     if (!path.isAbsolute(executable) || /["\r\n]/.test(executable)) throw new Error();
     fs.accessSync(executable, fs.constants.X_OK);
     const help = run(executable, ['--help']).toString();
-    const required = { codex: 'exec', claude: '--print', codebuddy: '--print', antigravity: '--print', gemini: '--prompt', opencode: 'run', qwen: '--prompt' };
+    const required = { codex: 'exec', claude: '--print', codebuddy: '--print', antigravity: '--print', easycode: '--prompt', gemini: '--prompt', opencode: 'run', qwen: '--prompt' };
     if (!help.includes(required[id])) throw new Error();
     run(cli, ['init', '--command', [`"${executable}"`, ...commands[id], '{prompt}'].join(' ')]);
   }
@@ -252,7 +266,7 @@ try {
   - 用户拒绝 → 停在这里，告诉用户没有内核无法继续，随时可以回来接着装（重入后从本步开始）。
   - 已有配置但规则或服务检查失败 → 按半初始化处理，保留所有现有文件和凭据，不删除配置、不覆盖密钥，也不盲目重跑 `init`；先查上游的恢复说明并验证恢复结果。
   - clone 失败（网络/目录已存在且非空）→ 目录非空时不要删，先 `git -C "$AGENT_AUTOLOOP_HOME/app" status` 看是不是已有的 clone，是就 `git pull`；否则换网络重试。
-  - `init` 报「这台电脑上没找到 Claude Code 或 Codex」→ 按七平台表用所选平台的绝对路径和 `--command` 重试；不安装未选择的平台，不另造配置绕过 init。
+  - `init` 报「这台电脑上没找到 Claude Code 或 Codex」→ 按八平台表用所选平台的绝对路径和 `--command` 重试；不安装未选择的平台，不另造配置绕过 init。
   - 原生登记的规则 `check` 失败 → 原规则未替换、临时草稿已清理；修复校验原因后用同一平台和路径重入 1.4，不重跑 init、不删除凭据。`.before-native-registration` 保留转换前的规则；核对 `agents.agent.use` 为所选 `codex` / `claude`、`program` 为已验证的绝对路径，规则的 `to` 仍引用原 ID。
   - `init` 报端口被占（中台起不来）→ 先确认是不是本机已有另一份上游安装（回到「约定变量」的探测，改用那个目录）；确实不是时加 `--port <空闲端口>` 重跑 `init`。
   - 文件存在但不可执行 → 按上游 README 的安装方式处理（通常是 `chmod +x` 该文件并确保其解释器可用）。
@@ -297,7 +311,7 @@ try {
   const rules = JSON.parse(fs.readFileSync(path.join(root, 'rules.json'), 'utf8'));
   if (!config.owner || !config.worker?.key || !config.source?.key || !config.url || !rules.agents || !Array.isArray(rules.rules)) throw new Error();
   const selected = JSON.parse(input);
-  const ids = ['codex', 'claude', 'codebuddy', 'antigravity', 'gemini', 'opencode', 'qwen'];
+  const ids = ['codex', 'claude', 'codebuddy', 'antigravity', 'easycode', 'gemini', 'opencode', 'qwen'];
   if (!Array.isArray(selected) || !selected.length || selected.some(item => !ids.includes(item?.id) || (item.model !== undefined && typeof item.model !== 'string'))) throw new Error();
   const merged = new Map((config.selectedPlatforms || []).map(item => [typeof item === 'string' ? item : item.id, typeof item === 'string' ? { id: item, model: '' } : item]));
   for (const item of selected) {
@@ -416,6 +430,7 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
 
 ### 1.8 确认模型分档【用户交互 ④：确认模型分档】
 
+- **Easy Code 后台接入**（仅在已选择时）：安装并登录后，控制台自动发现 `easycode --acp`。打开「管理后台 → 平台与模型」核对 Easy Code 的会话握手、登录状态和精确模型清单，配齐三档并保存后，会生成可调度的 `hub-acp` 三档执行者与 `plugins/console-acp`、`plugins/hub-acp` 接线。Easy Code 目前不提供控制台「完全访问」开关；普通会话强制 `default`，设计会话批准前通过 `_dvcode/plan/set` 开启规划模式并回读 `_dvcode/session/status`，批准后关闭；所有工具请求仍走控制台权限矩阵。真实对话、工具调用和派发仍须另获模型额度授权后单独验收；仅 ACP 握手通过不能宣称已接通。
 - **Antigravity 后台接入**（仅在已选择时）：此时控制台已在 1.7 启动。打开「管理后台 → 平台与模型」，确认 `agy acp` 握手和精确模型清单通过；失败时先修复，不保存为可用。按下方分档条件选择普通/设计会话平台、模型档位和工作分配后保存。档位值是控制台使用的组合标识，不是 ACP 清单原样返回的完整模型名；例如 `gemini-4-neon-high` 表示 ACP 基础模型 `gemini-4-neon` 与 `thought_level=high`。启动 ACP 时不传 `--model`，会话通过 ACP `session/set_config_option` 分别设置并回读核验 `model` 与 `thought_level`。完全访问默认开启，可在 Antigravity 行关闭；该设置不能覆盖设计会话批准计划前的 `plan` 模式。完成 1.6「保存平台选择」后运行 `CHECK selected-platform-antigravity`；退出码 0 且状态为 `pass` 才表示平台登记与探测通过，不等于真实会话或任务派发已验收。登录状态无法确认时保留「需本人核实登录」，不得报为已就绪。
 - **普通会话真机验收**：保存后，在控制台新建一条平台为 Antigravity 的普通会话，发送最小可辨认请求；必须收到预期回复，并在会话详情/状态中核对实际模型（示例 `gemini-4-neon-high`）。若显示 `acp closed`、无回复或实际模型不符，回到 ACP 启动命令、登录态和模型设置修复后重试；不得仅凭后台可选、保存成功或 doctor 通过报告普通会话已接通。2026-12-04 本机已按此步骤创建普通会话，收到预期文本，回读模型为 `gemini-4-neon-high`。
 - **Hub 任务派发与验收**：受控执行者使用随安装包提供的 `hub-acp` 后台执行器，轮次由 Hub 进程启动，不在控制台创建普通会话。模型档位标识随已登记执行器传递，在启动 `agy` 前剥除；后台通过 ACP 分别设置基础 `model` 与 `thought_level` 并回读核验，完全访问开关对应 ACP `accept-edits` 模式，关闭时使用 `default`。权限策略未允许的后台请求会拒绝并报告调度方，不能在不可见会话里等待。旧安装按会话与 DAG 完整接线教程预览并在另行授权的维护窗口迁移；仅更新软件包不会改运行中规则。握手、普通会话成功或后台保存均不能代替任务验收：经单独授权后派发低风险任务，核对结果和实际模型档位；未真机验证时不得报告任务平台已接通。

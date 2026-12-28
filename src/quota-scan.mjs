@@ -27,6 +27,7 @@ const AGENT_HINTS = [
   [/codex-full/i, 'codex-full'],
   [/codex/i, 'codex'],
   [/codebuddy|workbuddy/i, 'workbuddy'],
+  [/easy[ -]?code|easycode/i, 'easycode'],
   [/claude/i, 'claude'],
 ];
 

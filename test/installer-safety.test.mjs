@@ -125,8 +125,8 @@ if (args[0] === 'init') {
   chmodSync(file, 0o755);
 }
 
-test('教程脚本在空目录按七类选择完成 init，再合并配置；重入保留主备、模型与凭据', t => {
-  for (const id of ['codex', 'claude', 'codebuddy', 'antigravity', 'gemini', 'opencode', 'qwen']) {
+test('教程脚本在空目录按八类选择完成 init，再合并配置；重入保留主备、模型与凭据', t => {
+  for (const id of ['codex', 'claude', 'codebuddy', 'antigravity', 'easycode', 'gemini', 'opencode', 'qwen']) {
     const root = lab(t);
     fakeUpstream(root);
     const cli = path.join(root, id);
@@ -145,6 +145,7 @@ test('教程脚本在空目录按七类选择完成 init，再合并配置；重
     } else {
       assert.equal(registered.command[0], cli);
       if (id === 'antigravity') assert.deepEqual(registered.command.slice(1), ['--print', '{prompt}']);
+      if (id === 'easycode') assert.deepEqual(registered.command.slice(1), ['--prompt', '{prompt}']);
     }
     assert.ok(!args.join(' ').includes('bypass'));
     const configFile = path.join(root, 'config.json');

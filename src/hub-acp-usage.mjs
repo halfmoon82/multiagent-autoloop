@@ -461,6 +461,7 @@ export function canonicalPlatformFromHint(id, agent, agents = {}, seen = new Set
   const executable = rawCmd.split(/[\\/]/).pop().toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '');
   if (executable === 'agy' || executable === 'antigravity') return 'antigravity';
   if (executable === 'codebuddy' || executable === 'workbuddy') return 'workbuddy';
+  if (executable === 'easycode' || executable === 'easycode-acp') return 'easycode';
   if (executable === 'codex') return 'codex';
   if (executable === 'claude') return 'claude';
   const stripped = String(id || '').trim().toLowerCase()
@@ -470,6 +471,7 @@ export function canonicalPlatformFromHint(id, agent, agents = {}, seen = new Set
   if (stripped === 'anthropic' || stripped.includes('claude')) return 'claude';
   if (stripped === 'google' || stripped.includes('antigravity') || stripped.includes('gemini') || stripped === 'agy') return 'antigravity';
   if (stripped.includes('workbuddy') || stripped.includes('codebuddy')) return 'workbuddy';
+  if (stripped.includes('easycode') || stripped.includes('easy-code') || stripped.includes('easy code')) return 'easycode';
   return stripped || 'unknown';
 }
 

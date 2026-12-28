@@ -14,7 +14,7 @@ const repo = path.join(root, 'auto'); mkdirSync(path.join(repo, '.git'), { recur
 const cliBin = path.join(root, 'bin'); mkdirSync(cliBin);
 const previousPath = process.env.PATH;
 const previousHome = process.env.HOME;
-for (const name of ['codex', 'claude']) { const file = path.join(cliBin, name); writeFileSync(file, '#!/bin/sh\nexit 0\n'); chmodSync(file, 0o755); }
+for (const name of ['codex', 'claude', 'easycode']) { const file = path.join(cliBin, name); writeFileSync(file, '#!/bin/sh\nexit 0\n'); chmodSync(file, 0o755); }
 const agy = path.join(cliBin, 'agy');
 writeFileSync(agy, `#!${process.execPath}
 if (process.argv.includes('--version')) process.exit(0);
@@ -108,7 +108,7 @@ try {
 
   // 平台 = 宿主程序：Codex 上三个执行者只算一个「Codex」平台；脚本不算平台；读不到清单的 Gemini 改手填
   const platformNames = await page.locator('tr[data-platform] .admin-name').evaluateAll(nodes => nodes.map(n => n.firstChild.textContent.trim()));
-  assert.deepEqual(platformNames.sort(), ['Antigravity', 'Claude Code', 'Codex', 'Gemini CLI', 'WorkBuddy AI']);
+  assert.deepEqual(platformNames.sort(), ['Antigravity', 'Claude Code', 'Codex', 'Easy Code', 'Gemini CLI', 'WorkBuddy AI']);
   const antigravitySwitch = page.getByRole('switch', { name: 'Antigravity完全访问' });
   assert.equal(await antigravitySwitch.getAttribute('aria-checked'), 'true', 'verified adapter defaults to full access');
   for (const name of ['Codex', 'Claude Code']) assert.equal(await page.getByRole('switch', { name: `${name}完全访问` }).getAttribute('aria-checked'), 'true');

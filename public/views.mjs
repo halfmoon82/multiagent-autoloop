@@ -261,7 +261,7 @@ export function renderArtifactPanel(sessionId, artifactsPanel) {
   return panel;
 }
 
-export const switchPlatformTargetLabel = id => ({ 'codex-full': 'Codex', codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity', workbuddy: 'WorkBuddy' }[id] || String(id || ''));
+export const switchPlatformTargetLabel = id => ({ 'codex-full': 'Codex', codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity', workbuddy: 'WorkBuddy', easycode: 'Easy Code' }[id] || String(id || ''));
 
 // 会话内切换平台（design:session-switch-platform）：限额确认卡与切换分隔条；文案与 App 写路由同源口径。
 export function renderSwitchPlatformCard(session) {
