@@ -42,7 +42,7 @@ export function createPushRegistration({
     uploaded.delete(key);
     const token = deviceToken || deviceTokens.get(key);
     if (!entry?.origin || !token || typeof fetchImpl !== 'function') return false;
-    try { return (await call('DELETE', entry.origin, token, null, entry)) < 300; } catch { return false; }
+    try { return (await call('DELETE', entry.origin, token, {}, entry)) < 300; } catch { return false; }
   }
 
   async function syncOnce() {

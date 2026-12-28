@@ -775,6 +775,121 @@ export async function runHarmonyMarketplaceReworkPart() {
   if (failures.length) throw new AggregateError(failures, failures.map(error => error.message).join('\n'));
 }
 
+async function runHarmonyMarketplaceSyncPart() {
+  const { withHarmonyPuraEnv } = await import('./browser-harmony-pura.spec.mjs');
+  const failures = [];
+  const scenarios = [
+    'installed-toggle', 'settings-switches', 'market-install', 'market-settings',
+    'market-restart', 'market-uninstall', 'installed-restart', 'installed-uninstall', 'reopen',
+  ];
+  await withHarmonyPuraEnv(async ({ page, url }) => {
+    page.setDefaultTimeout(5000);
+    await page.setViewportSize({ width: 390, height: 844 });
+    for (const scenario of scenarios) {
+      const market = {
+        id: 'billion-context', installed: scenario !== 'market-install', enabled: true,
+        applyToUserSessions: true, applyToBackgroundTasks: false, proxyHealth: { status: 'stopped' },
+      };
+      const requests = [];
+      await page.route('**/api/session-plugins', route => route.fulfill({ json: { plugins: [] } }));
+      await page.route('**/api/session-plugins/marketplace', route => route.fulfill({ json: { plugins: [market] } }));
+      const mutate = async route => {
+        const request = route.request();
+        const body = request.postDataJSON() || {};
+        const action = new URL(request.url()).pathname.split('/').at(-1);
+        requests.push({ method: request.method(), action, body });
+        // NetworkKit cannot send PATCH: its fallback GET must not change settings.
+        if (action === 'settings' && request.method() === 'PUT') Object.assign(market, body);
+        if (action === 'install') market.installed = true;
+        if (action === 'restart') market.proxyHealth = { status: 'healthy' };
+        if (request.method() === 'DELETE') market.installed = false;
+        await route.fulfill({ json: { ok: true, plugin: market } });
+      };
+      await page.route('**/api/session-plugins/billion-context/**', mutate);
+      await page.route('**/api/session-plugins/billion-context', mutate);
+      const switchTab = tab => clickEnabled(page, `[data-harmony-plugin-tab="${tab}"]`);
+      const installedCard = '[data-plugin-billion-context][data-installed="1"]';
+      try {
+        await page.goto(`${url}/?shell=harmony`);
+        await page.getByRole('heading', { name: '今天的自动化' }).waitFor();
+        await clickIn(page, '.navigation [data-view="sessions"]');
+        await clickIn(page, '#session-plugins-entry');
+        await switchTab('marketplace');
+        await waitForIn(page, '[data-harmony-plugin-card="billion-context"]', scenario);
+        await switchTab('installed');
+        if (market.installed) await waitForIn(page, installedCard, scenario);
+
+        if (scenario === 'installed-toggle' || scenario === 'settings-switches') {
+          if (scenario === 'installed-toggle') {
+            await clickEnabled(page, '[data-plugin-billion-context-toggle]');
+            await waitNode(() => requests.length, scenario);
+            assert.equal(requests.at(-1).method, 'PUT', 'installed toggle uses native-supported PUT');
+          } else {
+            await clickEnabled(page, '[data-plugin-billion-context-settings]');
+            for (const field of ['enabled', 'applyToUserSessions', 'applyToBackgroundTasks']) {
+              const before = requests.length;
+              await clickEnabled(page, `#billion-context-settings [data-plugin-setting="${field}"]`);
+              await waitNode(() => requests.length > before, field);
+              assert.equal(requests.at(-1).method, 'PUT', `${field} uses native-supported PUT`);
+              await page.waitForFunction(key => {
+                const box = document.querySelector(`#billion-context-settings [data-plugin-setting="${key}"]`);
+                return box && !box.disabled;
+              }, field);
+            }
+            await clickIn(page, '#billion-context-settings [aria-label="关闭"]');
+          }
+          await switchTab('marketplace');
+          await page.waitForFunction(() => document.querySelector('[data-harmony-market-setting="enabled"]')?.checked === false);
+          if (scenario === 'settings-switches') {
+            assert.equal(await page.evaluate(() => document.querySelector('[data-harmony-market-setting="applyToUserSessions"]')?.checked), false);
+            assert.equal(await page.evaluate(() => document.querySelector('[data-harmony-market-setting="applyToBackgroundTasks"]')?.checked), true);
+          }
+        } else if (scenario.startsWith('market-')) {
+          await switchTab('marketplace');
+          if (scenario === 'market-install') await clickEnabled(page, '[data-harmony-market-setting="consent"]');
+          const action = scenario.slice('market-'.length);
+          await clickEnabled(page, action === 'settings' ? '[data-harmony-market-setting="enabled"]' : `[data-harmony-market-action="billion-${action}"]`);
+          await waitNode(() => requests.length, scenario);
+          await switchTab('installed');
+          if (action === 'uninstall') {
+            await page.waitForFunction(() => !document.querySelector('[data-plugin-billion-context][data-installed="1"]'));
+          } else {
+            await waitForIn(page, installedCard, 'market installation is visible in installed tab');
+            if (action === 'settings') await page.waitForFunction(() => document.querySelector('[data-plugin-billion-context]')?.dataset.state === 'installed-disabled');
+            if (action === 'restart') {
+              await clickEnabled(page, '[data-plugin-billion-context-settings]');
+              await page.waitForFunction(() => document.querySelector('#billion-context-settings')?.textContent.includes('健康'));
+            }
+          }
+        } else if (scenario.startsWith('installed-')) {
+          await clickEnabled(page, '[data-plugin-billion-context-settings]');
+          const action = scenario.slice('installed-'.length);
+          await clickEnabled(page, action === 'restart' ? '[data-plugin-restart-proxy]' : '[data-plugin-uninstall]');
+          await waitNode(() => requests.length, scenario);
+          if (action === 'restart') await clickIn(page, '#billion-context-settings [aria-label="关闭"]');
+          await switchTab('marketplace');
+          if (action === 'uninstall') await waitForIn(page, '[data-harmony-market-setting="consent"]', 'installed uninstall clears marketplace');
+          else await page.waitForFunction(() => document.querySelector('[data-harmony-plugin-card="billion-context"]')?.textContent.includes('运行中'));
+        } else {
+          await switchTab('marketplace');
+          await clickIn(page, '#session-workspace [data-action="harmony-back-sessions"]');
+          market.enabled = false;
+          await clickIn(page, '#session-plugins-entry');
+          await waitForIn(page, '#session-plugin-pane:not([hidden])', 'reopened drawer');
+          await page.waitForFunction(() => document.querySelector('[data-harmony-market-setting="enabled"]')?.checked === false);
+          await switchTab('installed');
+          await page.waitForFunction(() => document.querySelector('[data-plugin-billion-context]')?.dataset.state === 'installed-disabled');
+        }
+      } catch (error) {
+        failures.push(new Error(`${scenario}: ${error.message}`));
+      } finally {
+        await page.unrouteAll({ behavior: 'wait' });
+      }
+    }
+  });
+  if (failures.length) throw new AggregateError(failures, failures.map(error => error.message).join('\n'));
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const browserSkip = await chromeLaunchSkip();
   if (browserSkip) {
@@ -787,6 +902,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   console.log('OK: 鸿蒙壳插件市场 + 上下文圆环 390x844 回归通过');
   await runHarmonyMarketplaceReworkPart();
   console.log('OK: 鸿蒙插件市场整合返工回归通过（4 场景）');
+  await runHarmonyMarketplaceSyncPart();
+  console.log('OK: 鸿蒙已安装开关与双页签同步回归通过（9 场景）');
 }
 
-export { runMobileMarketplacePart, runHarmonyMarketplacePart };
+export { runMobileMarketplacePart, runHarmonyMarketplacePart, runHarmonyMarketplaceSyncPart };
