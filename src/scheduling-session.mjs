@@ -26,6 +26,7 @@ import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { PONYTAIL_DEV_PROMPT, PONYTAIL_DESIGN_PROMPT, CONTEXT_ECONOMY_PROMPT } from './ponytail-guide.mjs';
 import { prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
+import { applyCodexHomeConfig } from './plugins/billion-context/codex.mjs';
 import { HubSchedulingSessionAdapter, HubSchedulingError, HUB_SCHEDULING_AGENT_LABEL, HUB_RECONCILE_INTERVAL_MS, schedulingSubject, schedulingEventId, mapHubStateToStatus, numericEventId, readHubRun, hubEventBlockedReason, queuedActivityText, isHubSessionClosedOnDisk } from './hub-scheduling-session.mjs';
 import { buildSchedulingContext, contextTrailer, composeTurnText, prevAgentFrom, hasOpenCardsFor, snapshotLinesFrom, isBareContinuation, exchangesFrom, HANDOVER_ROUNDS } from './scheduling-context.mjs';
 import { readFinalMessage, readPartialMessage, readRunActivity } from './run-output.mjs';
@@ -1451,15 +1452,38 @@ export class SchedulingSessionManager {
       workerParent: workerLaunch ? workerParent : null,
     });
     const use = launch?.use || 'codex';
+    const codexHost = sessionCompactHost({ use, antigravity: isAntigravityLaunch(launch), platformLabel: launch?.platform }) === 'codex';
     const baseChildEnv = { ...process.env, NO_BROWSER: process.env.NO_BROWSER || '1' };
     const env = isAntigravityLaunch(launch)
       ? prepareAntigravitySessionEnv(baseChildEnv, { home: this.userHome || process.env.HOME || homedir() })
       : baseChildEnv;
+    if (codexHost) {
+      try {
+        if (existsSync(this.codexHomeDir) && lstatSync(this.codexHomeDir).isSymbolicLink()) throw new Error('会话专用 CODEX_HOME 不能是符号链接');
+        const hasWiring = this.billionContextWiring || this.sessionPlugins?.resolveBillionContextWiring;
+        const targetDir = hasWiring ? path.join(this.codexHomeDir, `session-${sessionRecordId}`)
+          : launch?.model ? path.join(this.codexHomeDir, 'model-' + createHash('sha256').update(launch.model).digest('hex').slice(0, 24)) : this.codexHomeDir;
+        const resolvedUserCodexHome = this.userCodexHome || defaultUserCodexHome(process.env, { home: this.userHome, excludeDir: this.codexHomeDir });
+        env.CODEX_HOME = prepareSessionCodexHome({ targetDir, userCodexHome: resolvedUserCodexHome, model: launch?.model || null,
+          sessionStoreDir: hasWiring ? this.codexHomeDir : null });
+        env.CODEX_HOME_USER = resolvedUserCodexHome;
+      } catch (error) {
+        this.startingAcpSessions.delete(sessionRecordId);
+        throw new SchedulingSessionError(`无法准备会话专用 CODEX_HOME：${safeMessage(error)}`, { status: 500 });
+      }
+    }
     // billion-context 接线：代理健康才注入代理环境变量；未就绪/异常一律降级原样直连，不阻塞启动（Spec §4.2）。
-    const billionContextWiringInfo = await this.#resolveBillionContextWiring({
+    let billionContextWiringInfo = await this.#resolveBillionContextWiring({
       use, antigravity: isAntigravityLaunch(launch), platformLabel: launch?.platform,
       sessionKind, sessionId: sessionRecordId, baseEnv: env, backgroundTask: Boolean(workerLaunch),
     });
+    if (codexHost && billionContextWiringInfo?.wired && billionContextWiringInfo.codexConfig) {
+      try { applyCodexHomeConfig(billionContextWiringInfo.codexConfig); }
+      catch {
+        billionContextWiringInfo = { ...billionContextWiringInfo, wired: false, degraded: true,
+          degradedReason: 'Codex 专用配置写入失败，已降级直连', env: null, extraArgs: null, headers: {}, proxyConfig: null };
+      }
+    }
     if (billionContextWiringInfo && billionContextWiringInfo.wired === true && isPlainObjectValue(billionContextWiringInfo.env)) {
       for (const [key, value] of Object.entries(billionContextWiringInfo.env)) {
         if (value === undefined || key.startsWith('AGENT_AUTOLOOP_OWNER_KEY') || key.startsWith('AGENT_AUTOLOOP_DEVICE_TOKEN')) continue;
@@ -1486,15 +1510,6 @@ export class SchedulingSessionManager {
       try {
         if (use === 'codex') {
           if (this.spawnFn === spawn && !existsSync(this.adapterPath)) throw new SchedulingSessionError('找不到 Codex ACP 适配器，请先运行 npm ci', { status: 500 });
-          // fail closed：专用 CODEX_HOME 准备失败就不启动，绝不回退到继承全局 approval_policy 的环境。
-          try {
-            if (existsSync(this.codexHomeDir) && lstatSync(this.codexHomeDir).isSymbolicLink()) throw new Error('会话专用 CODEX_HOME 不能是符号链接');
-            const targetDir = launch?.model ? path.join(this.codexHomeDir, 'model-' + createHash('sha256').update(launch.model).digest('hex').slice(0, 24)) : this.codexHomeDir;
-            const resolvedUserCodexHome = this.userCodexHome || defaultUserCodexHome(process.env, { home: this.userHome, excludeDir: this.codexHomeDir });
-            env.CODEX_HOME = prepareSessionCodexHome({ targetDir, userCodexHome: resolvedUserCodexHome, model: launch?.model || null });
-            env.CODEX_HOME_USER = resolvedUserCodexHome;
-          }
-          catch (error) { throw new SchedulingSessionError(`无法准备会话专用 CODEX_HOME：${safeMessage(error)}`, { status: 500 }); }
           command = [process.execPath, this.adapterPath];
           if (launch?.program) env.CODEX_PATH = prepareNativeLauncher(this.codexHomeDir, launch);
         } else if (use === 'claude') {

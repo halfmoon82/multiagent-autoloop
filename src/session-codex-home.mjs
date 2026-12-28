@@ -88,7 +88,7 @@ export function defaultUserCodexHome(env = process.env, { home = null, excludeDi
 }
 
 // 返回专用 CODEX_HOME 绝对路径；任何一步失败都抛错，由调用方拒绝启动（不回退全局配置）。
-export function prepareSessionCodexHome({ targetDir, userCodexHome = defaultUserCodexHome(), model = null } = {}) {
+export function prepareSessionCodexHome({ targetDir, userCodexHome = defaultUserCodexHome(), model = null, sessionStoreDir = null } = {}) {
   if (!targetDir) throw new Error('未指定会话专用 CODEX_HOME 目录');
   const target = path.resolve(targetDir);
   // 预置软链可能指向 ~/.codex，随后的重写/删凭据会波及用户全局配置：软链一律拒绝启动。
@@ -96,6 +96,18 @@ export function prepareSessionCodexHome({ targetDir, userCodexHome = defaultUser
   try { existing = lstatSync(target); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   if (existing?.isSymbolicLink()) throw new Error(`会话专用 CODEX_HOME 不能是符号链接：${target}`);
   mkdirSync(target, { recursive: true, mode: 0o700 });
+  // Isolated configs still share console-owned rollouts so native resume survives a new launch.
+  if (sessionStoreDir && path.resolve(sessionStoreDir) !== target) {
+    for (const name of ['sessions', 'archived_sessions']) {
+      const source = path.join(path.resolve(sessionStoreDir), name);
+      try { if (lstatSync(source).isSymbolicLink()) throw new Error('会话历史目录不能是符号链接'); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      mkdirSync(source, { recursive: true, mode: 0o700 });
+      const link = path.join(target, name);
+      try { symlinkSync(source, link, process.platform === 'win32' ? 'junction' : 'dir'); }
+      catch (error) { if (error.code !== 'EEXIST' || realpathSync(link) !== realpathSync(source)) throw error; }
+    }
+  }
   let userToml = '';
   try { userToml = readFileSync(path.join(userCodexHome, 'config.toml'), 'utf8'); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }

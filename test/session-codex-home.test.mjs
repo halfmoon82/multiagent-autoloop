@@ -1,12 +1,49 @@
 import { fixtureProject } from './session-project-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, lstatSync, existsSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, lstatSync, existsSync, symlinkSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { prepareSessionCodexHome, defaultUserCodexHome } from '../src/session-codex-home.mjs';
 import { fakeAcp } from './fake-acp.mjs';
+import { buildSessionWiring } from '../src/plugins/billion-context/wiring.mjs';
+
+for (const [backgroundWorker, use] of [[false, 'codex'], [true, 'codex'], [true, 'acp']]) {
+  test(`Codex proxy uses the effective dedicated home and isolates session headers (background=${backgroundWorker}, use=${use})`, async t => {
+    const user = userHome({ config: USER_CONFIG.replace('wire_api = "responses"', 'wire_api = "responses"\nenv_key = "RELAY_KEY"\nhttp_headers = { "X-Tenant" = "keep" }') });
+    const target = tmp(); const spawns = [];
+    const manager = new SchedulingSessionManager({ hubScheduling: false, backgroundWorker,
+      codexHomeDir: target, userCodexHome: user,
+      billionContextWiring: input => buildSessionWiring({ host: input.host,
+        config: { installed: true, enabled: true, applyToUserSessions: true, applyToBackgroundTasks: true },
+        sessionKind: input.sessionKind, proxyHealth: { status: 'healthy' },
+        proxyInfo: { port: 18787, sessionId: input.sessionId }, baseEnv: input.env }),
+      spawnFn: (_cmd, _args, { env }) => {
+        spawns.push({ env, config: readFileSync(path.join(env.CODEX_HOME, 'config.toml'), 'utf8') });
+        return fakeAcp().child;
+      },
+    });
+    t.after(() => manager.dispose());
+    await Promise.all(['proxy-a', 'proxy-b'].map(project => manager.start({ kind: 'normal', project: fixtureProject(project), prompt: 'probe',
+      workerLaunch: use === 'acp' ? { platform: 'codex', use: 'acp', command: ['/fixture/acp'] } : null })));
+    assert.notEqual(spawns[0].env.CODEX_HOME, spawns[1].env.CODEX_HOME);
+    for (const name of ['sessions', 'archived_sessions']) {
+      const shared = path.join(target, name);
+      assert.equal(realpathSync(path.join(spawns[0].env.CODEX_HOME, name)), shared);
+      assert.equal(realpathSync(path.join(spawns[1].env.CODEX_HOME, name)), shared);
+    }
+    for (const { config } of spawns) {
+      assert.match(config, /base_url = "http:\/\/127\.0\.0\.1:18787\/bili\/http:\/\/127\.0\.0\.1:15723\/coding\/v1"/);
+      assert.match(config, /"x-acp-session"\s*=/);
+      assert.match(config, /"X-Tenant" = "keep"/);
+      assert.match(config, /env_key = "RELAY_KEY"/);
+      assert.match(config, /^approval_policy = "on-request"$/m);
+    }
+    assert.notEqual(spawns[0].config.match(/"x-acp-session"\s*=\s*"([^"]+)"/)[1], spawns[1].config.match(/"x-acp-session"\s*=\s*"([^"]+)"/)[1]);
+    assert.equal(readFileSync(path.join(user, 'config.toml'), 'utf8').includes('/bili/'), false);
+  });
+}
 
 test('parallel Codex model launches keep independent effective configs', async t => {
   const user = userHome(); const target = tmp(); const environments = [];

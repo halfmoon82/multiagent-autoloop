@@ -17,6 +17,12 @@ import { createDeviceStore } from '../src/device-auth.mjs';
 import { close, listen } from './helpers.mjs';
 import { fixtureProject } from './session-project-fixture.mjs';
 import { createPluginMarketplaceApi } from '../mobile/src/features/sessions/browser.mjs';
+import { prepareSessionCodexHome } from '../src/session-codex-home.mjs';
+
+function codexEnv() {
+  const root = mkdtempSync(path.join(tmpdir(), 'marketplace-codex-'));
+  return { CODEX_HOME: prepareSessionCodexHome({ targetDir: path.join(root, 'session'), userCodexHome: path.join(root, 'user') }) };
+}
 
 const webHeaders = { 'content-type': 'application/json', 'x-console-request': '1' };
 const MARKETPLACE_BASE = '/api/session-plugins/billion-context';
@@ -170,6 +176,7 @@ function makeHarness(t, { managerOptions = {}, replyDelay = 5 } = {}) {
   const fakes = [];
   const manager = new SchedulingSessionManager({
     archiveRoot: tmpRoot,
+    userCodexHome: path.join(tmpRoot, 'user-codex'),
     hubScheduling: false,
     reviewDispatch: false,
     sessionPlugins,
@@ -512,7 +519,8 @@ test('P1-1 回归：resolver 为兼容宿主接线，为 Antigravity 如实降�
   for (const [host, [keys, upstream]] of Object.entries(expectations)) {
     const expected = `http://127.0.0.1:39217/bili/${upstream}`;
     // 同步快照（scheduling-session 遗留同步调用方契约）
-    const wiring = h.sessionPlugins.resolveBillionContextWiring({ host, sessionKind: 'userSession', sessionId: `s-${host}` });
+    const wiring = h.sessionPlugins.resolveBillionContextWiring({ host, sessionKind: 'userSession', sessionId: `s-${host}`,
+      ...(host === 'codex' ? { env: codexEnv() } : {}) });
     if (host === 'antigravity') {
       for (const result of [wiring, await wiring]) {
         assert.equal(result.wired, false);
@@ -570,7 +578,7 @@ test('P1-2 回归：新实例发现盘上已 installed+enabled 自动启代理�
   assert.ok(proxy.state.start >= 1, '发现 installed+enabled 必须懒启动代理');
 
   // 同步调用方（scheduling-session 遗留路径）：代理已启动，同步快照即可接线
-  const syncResult = sessionPlugins.resolveBillionContextWiring({ host: 'codex', sessionKind: 'userSession' });
+  const syncResult = sessionPlugins.resolveBillionContextWiring({ host: 'codex', sessionKind: 'userSession', sessionId: 'sync-codex', env: codexEnv() });
   assert.equal(syncResult.wired, true);
   assert.equal(syncResult.env.OPENAI_BASE_URL, 'http://127.0.0.1:39217/bili/https://api.openai.com/v1');
 

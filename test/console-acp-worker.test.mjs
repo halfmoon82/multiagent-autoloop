@@ -1383,6 +1383,7 @@ function makeBackgroundWorkerFixture(t, { configOverrides = {}, proxyStatus = nu
   const spawnEnvs = [];
   const manager = new SchedulingSessionManager({
     cwd: root, archiveRoot: root, hubScheduling: false, backgroundWorker: true,
+    userCodexHome: path.join(root, 'user-codex'),
     spawnFn: (_p, _a, options) => { spawnEnvs.push(options?.env || {}); return fakeAcp({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '后台完成' } }] }).child; },
   });
   // 独立后台 worker 进程：config 不带 sessionPlugins，ConsoleWorkerRequests 必须自建接线服务

@@ -4,7 +4,7 @@
  * Spec §1.1 wiring.mjs、§4.2 故障降级直连。
  *
  * 设计原则：
- * - 纯函数/薄适配层，不直接启动进程。
+ * - 薄适配层，不直接启动进程；Codex 仅为控制台生成的专用配置构造改写计划。
  * - 代理未就绪、异常或健康检查超时时，自动降级为原样直连并标注 degraded。
  * - 未支持宿主（如 WorkBuddy）透传直连不报错。
  * - 保留原有中转：通常使用 /bili/ 包装；Go Gemini SDK 使用已绑定上游的默认入口。
@@ -14,6 +14,7 @@
  */
 
 import { isSessionWired, DEFAULT_GEMINI_UPSTREAM } from './manager.mjs';
+import { buildCodexHomeConfig } from './codex.mjs';
 
 // 上游 billion-context 请求侧默认会话请求头（env.ACP_SESSION_HEADER ?? fileConfig.sessionHeader ?? "x-acp-session"）
 export const ACP_SESSION_HEADER = 'x-acp-session';
@@ -351,11 +352,26 @@ export function buildSessionWiring({
   // 必须解构，否则 result.env 会变成包装对象而非环境变量映射。
   const { env, upstreamUrl } = buildProxyEnv(normalizedHost, { ...(proxyInfo || {}), port: portNum }, baseEnv);
   const sessionIdOut = proxyInfo?.sessionId || null;
+  let codexUpstream = null;
+  let codexConfig = null;
+  if (normalizedHost === HOST_CODEX) {
+    try {
+      const origin = proxyInfo?.proxyUrl?.replace(/\/+$/, '') || `http://${proxyInfo?.host || '127.0.0.1'}:${portNum}`;
+      const result = buildCodexHomeConfig({ env: baseEnv, proxyOrigin: origin, sessionId: sessionIdOut });
+      codexUpstream = result.upstream;
+      codexConfig = result.config;
+      env.OPENAI_BASE_URL = env.OPENAI_API_BASE = result.wrapped;
+    } catch {
+      return { wired: false, degraded: true, degradedReason: 'Codex 专用供应商配置或会话头无法确认接线，已降级直连',
+        env: buildDirectEnv(baseEnv), proxyConfig: null, host: normalizedHost, sessionId: sessionIdOut,
+        headers: {}, healthTimeoutMs: clampedTimeout };
+    }
+  }
   const proxyConfig = {
     host: proxyInfo?.host || '127.0.0.1',
     port: portNum,
     sessionId: sessionIdOut,
-    upstreamUrl,
+    upstreamUrl: codexUpstream || upstreamUrl,
   };
 
   return {
@@ -363,6 +379,7 @@ export function buildSessionWiring({
     degraded: false,
     degradedReason: null,
     env,
+    ...(codexConfig ? { codexConfig } : {}),
     proxyConfig,
     host: normalizedHost,
     sessionId: sessionIdOut,
