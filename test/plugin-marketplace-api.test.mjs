@@ -126,6 +126,7 @@ function makeFakeProxyManager() {
     getPid() { return state.running ? 4242 : null; },
     getPort() { return 39217; },
     getProxyUrl() { return 'http://127.0.0.1:39217'; },
+    getGeminiUpstreamUrl() { return state.running ? 'https://generativelanguage.googleapis.com' : null; },
     isRunning() { return state.running; },
   };
 }
@@ -497,7 +498,7 @@ test('未安装插件的会话在手机端走 native /compact 路径', async t =
 });
 // ─── P1-1 / P1-2 返工回归（Rework Job 1A）─────────────────────────────────────
 
-test('P1-1 回归：真实 resolver 对三宿主产出 http://127.0.0.1:<port>/bili/<上游>，绝不以宿主名当代理 host', async t => {
+test('P1-1 回归：resolver 为兼容宿主接线，为 Antigravity 如实降级', async t => {
   const h = makeHarness(t);
   const base = await h.base;
   const installed = await webCall(base, 'POST', `${MARKETPLACE_BASE}/install`, { consentAccepted: true });
@@ -512,6 +513,24 @@ test('P1-1 回归：真实 resolver 对三宿主产出 http://127.0.0.1:<port>/b
     const expected = `http://127.0.0.1:39217/bili/${upstream}`;
     // 同步快照（scheduling-session 遗留同步调用方契约）
     const wiring = h.sessionPlugins.resolveBillionContextWiring({ host, sessionKind: 'userSession', sessionId: `s-${host}` });
+    if (host === 'antigravity') {
+      for (const result of [wiring, await wiring]) {
+        assert.equal(result.wired, false);
+        assert.equal(result.degraded, true);
+        assert.match(result.degradedReason, /SSE/);
+        assert.equal(result.env.CLOUD_CODE_URL, undefined);
+        assert.equal(result.env.GOOGLE_GEMINI_BASE_URL, undefined);
+        assert.equal(result.proxyConfig, null);
+      }
+      const custom = await h.sessionPlugins.resolveBillionContextWiring({
+        host, sessionKind: 'userSession',
+        env: { GOOGLE_GEMINI_BASE_URL: 'https://other-relay.example' },
+      });
+      assert.equal(custom.wired, false);
+      assert.equal(custom.degraded, true);
+      assert.equal(custom.env.GOOGLE_GEMINI_BASE_URL, 'https://other-relay.example');
+      continue;
+    }
     assert.equal(wiring.wired, true, `${host} 应接线代理`);
     for (const key of keys) {
       assert.equal(wiring.env[key], expected, `${host} ${key} 必须使用真实代理地址而非 http://${host}:<port>`);

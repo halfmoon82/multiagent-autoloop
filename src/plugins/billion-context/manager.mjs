@@ -42,6 +42,7 @@ export const PROXY_HOST = '127.0.0.1';
 export const DEFAULT_HEALTH_TIMEOUT_MS = 800;
 // Spec §4.2 硬上限：本机健康探测超时不得超过 800ms，超时即降级直连
 export const MAX_HEALTH_TIMEOUT_MS = 800;
+export const DEFAULT_GEMINI_UPSTREAM = 'https://generativelanguage.googleapis.com';
 export const DEFAULT_SHUTDOWN_GRACE_MS = 3000;
 // P1-1：spawn 后等待异步 error 事件（如 ENOENT）落地的最短窗口
 const SPAWN_SETTLE_MS = 15;
@@ -265,6 +266,7 @@ export function createProxyManager({
   );
   let lastHealth = { status: 'stopped', reason: null, checkedAt: null };
   let currentChildPid = null; // 用于 exit 回调身份校验
+  let geminiUpstreamUrl = null;
   // P1-2：spawn 失败（ENOENT 等）的权威原因，独立于 lastHealth 保存，
   // 避免被后续 checkHealth 的「进程未运行」等笼统状态覆盖。
   let lastSpawnError = null;
@@ -277,6 +279,9 @@ export function createProxyManager({
     for (const key of FORBIDDEN_CHILD_ENV_KEYS) delete safe[key];
     // 强制禁用自动更新
     Object.assign(safe, DISABLE_UPDATE_ENV);
+    // Go Gemini SDK 会折叠路径中的双斜杠，改走上游已支持的默认转发入口。
+    geminiUpstreamUrl = env.GOOGLE_GEMINI_BASE_URL || DEFAULT_GEMINI_UPSTREAM;
+    safe.ACP_UPSTREAM = geminiUpstreamUrl;
     // 透传系统代理（Spec §4.1）
     for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy']) {
       if (env[key]) safe[key] = env[key];
@@ -426,6 +431,7 @@ export function createProxyManager({
           lastHealth = {
             status: 'degraded',
             reason: `健康检查返回 ${healthResult.statusCode}`,
+            statusCode: healthResult.statusCode,
             checkedAt: new Date().toISOString(),
             port: resolvedPort,
             proxyUrl: `http://127.0.0.1:${resolvedPort}`,
@@ -551,11 +557,11 @@ export function createProxyManager({
     }
 
     // P1-1：延迟就绪——在启动窗口内按间隔轮询探活，一旦 healthy 立即返回；
-    // 「尚未监听」（拒连）才继续轮询，超时/非 200 则按会话侧硬上限立即降级。
+    // 尚未监听或启动中 503 继续轮询，超时/其他非 200 则立即降级。
     const deadline = Date.now() + resolvedStartupTimeoutMs;
     let lastProbe = await checkHealth();
     while (lastProbe.status !== 'healthy') {
-      const notListeningYet = lastProbe.notReady === true;
+      const notListeningYet = lastProbe.notReady === true || lastProbe.statusCode === 503;
       const remaining = deadline - Date.now();
       if (!notListeningYet || remaining <= 0 || startEpoch !== epoch) break;
       await new Promise((r) => setTimeout(r, Math.min(resolvedPollIntervalMs, remaining)));
@@ -679,6 +685,7 @@ export function createProxyManager({
     getPid,
     getPort,
     getProxyUrl,
+    getGeminiUpstreamUrl: () => isChildAlive() ? geminiUpstreamUrl : null,
     async restart() {
       await api.stop();
       return api.start();

@@ -1596,6 +1596,7 @@ export function createSessionPluginService({
     host: PROXY_HOST,
     port: typeof manager?.getPort === 'function' ? manager.getPort() : null,
     proxyUrl: typeof manager?.getProxyUrl === 'function' ? manager.getProxyUrl() : null,
+    geminiUpstreamUrl: typeof manager?.getGeminiUpstreamUrl === 'function' ? manager.getGeminiUpstreamUrl() : null,
   });
 
   const bcDegradedResult = ({ baseEnv, host, sessionId }, reason) => ({

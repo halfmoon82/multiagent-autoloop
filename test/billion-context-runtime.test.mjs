@@ -653,18 +653,136 @@ describe('billion-context 跨宿主接线', () => {
     assert.ok(result.env.ANTHROPIC_BASE_URL.includes('9090'));
   });
 
-  it('Antigravity 接线应设置 CLOUD_CODE_URL', () => {
+  it('Antigravity 因 Gemini SSE 不兼容应保留直连', () => {
     const result = buildSessionWiring({
       host: 'antigravity',
       config: baseConfig,
       sessionKind: 'backgroundTask',
       proxyHealth: { status: 'healthy' },
-      proxyInfo: { host: '127.0.0.1', port: 7070 },
+      proxyInfo: { host: '127.0.0.1', port: 7070, geminiUpstreamUrl: 'https://generativelanguage.googleapis.com' },
       baseEnv: {},
     });
 
-    assert.equal(result.wired, true);
-    assert.ok(result.env.CLOUD_CODE_URL.includes('7070'));
+    assert.equal(result.wired, false);
+    assert.equal(result.degraded, true);
+    assert.match(result.degradedReason, /SSE/);
+    assert.deepEqual(result.env, {});
+  });
+
+  it('Antigravity 两种 provider 应保留自己的中转，重复降级不改环境', () => {
+    const baseEnv = {
+      CLOUD_CODE_URL: 'https://cloud-relay.example/custom',
+      GOOGLE_GEMINI_BASE_URL: 'https://gemini-relay.example/api',
+      GEMINI_API_KEY: 'test-only',
+    };
+    const opts = {
+      host: 'antigravity', config: baseConfig, sessionKind: 'userSession',
+      proxyHealth: { status: 'healthy' },
+      proxyInfo: { port: 7070, geminiUpstreamUrl: baseEnv.GOOGLE_GEMINI_BASE_URL },
+    };
+    const result = buildSessionWiring({ ...opts, baseEnv });
+    assert.equal(result.wired, false);
+    assert.match(result.degradedReason, /SSE/);
+    assert.deepEqual(result.env, baseEnv);
+    assert.equal(result.env.GEMINI_API_KEY, baseEnv.GEMINI_API_KEY);
+    assert.deepEqual(buildSessionWiring({ ...opts, baseEnv: result.env }).env, result.env);
+    assert.equal(baseEnv.GOOGLE_GEMINI_BASE_URL, 'https://gemini-relay.example/api');
+  });
+
+  it('Antigravity 降级时不注入默认地址，显式上游不能覆盖另一 provider 的中转', () => {
+    const opts = {
+      host: 'antigravity', config: baseConfig, sessionKind: 'backgroundTask',
+      proxyHealth: { status: 'healthy' },
+      proxyInfo: { port: 7070, geminiUpstreamUrl: 'https://generativelanguage.googleapis.com' }, baseEnv: {},
+    };
+    const defaults = buildSessionWiring(opts);
+    assert.equal(defaults.wired, false);
+    assert.deepEqual(defaults.env, {});
+    const explicit = buildSessionWiring({ ...opts,
+      proxyInfo: { port: 7070, upstreamUrl: 'https://cloud-override.example', geminiUpstreamUrl: 'https://gemini-relay.example' },
+      baseEnv: { GOOGLE_GEMINI_BASE_URL: 'https://gemini-relay.example' },
+    });
+    assert.equal(explicit.wired, false);
+    assert.equal(explicit.env.CLOUD_CODE_URL, undefined);
+    assert.equal(explicit.env.GOOGLE_GEMINI_BASE_URL, 'https://gemini-relay.example');
+  });
+
+  it('Antigravity 代理未绑定或绑定其他 Gemini 上游时必须原样降级', () => {
+    for (const geminiUpstreamUrl of [undefined, 'https://other-relay.example']) {
+      const baseEnv = { GOOGLE_GEMINI_BASE_URL: 'https://gemini-relay.example' };
+      const result = buildSessionWiring({
+        host: 'antigravity', config: baseConfig, sessionKind: 'userSession',
+        proxyHealth: { status: 'healthy' }, proxyInfo: { port: 7070, geminiUpstreamUrl }, baseEnv,
+      });
+      assert.equal(result.wired, false);
+      assert.equal(result.degraded, true);
+      assert.match(result.degradedReason, /Gemini/);
+      assert.deepEqual(result.env, baseEnv);
+    }
+  });
+
+  it('Antigravity 严格 SSE 在首字节和流中静默超过保活阈值时仍应收到完整正文', async () => {
+    const http = await import('node:http');
+    const keepaliveMs = 20;
+    let proxyHits = 0;
+    const parseStrictSse = text => text.split('\n').filter(Boolean).map(line => {
+      assert.ok(line.startsWith('data: '), `invalid stream chunk: ${line}`);
+      return JSON.parse(line.slice(6)).text;
+    }).join('');
+    const upstream = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      if (req.url === '/mid-stream') res.write('data: {"text":"first-"}\n\n');
+      setTimeout(() => res.end('data: {"text":"complete"}\n\n'), keepaliveMs * 4);
+    });
+    const proxy = http.createServer((req, res) => {
+      proxyHits += 1;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      setTimeout(() => res.end(`: ${req.url === '/mid-stream' ? 'bili-preflight' : 'bili-keepalive'}\n\ndata: {"text":"complete"}\n\n`), keepaliveMs);
+    });
+    await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+    await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
+    try {
+      const baseEnv = { GOOGLE_GEMINI_BASE_URL: `http://127.0.0.1:${upstream.address().port}` };
+      const result = buildSessionWiring({
+        host: 'antigravity', config: baseConfig, sessionKind: 'userSession',
+        proxyHealth: { status: 'healthy' },
+        proxyInfo: { port: proxy.address().port, geminiUpstreamUrl: baseEnv.GOOGLE_GEMINI_BASE_URL }, baseEnv,
+      });
+      for (const endpoint of ['/first-byte', '/mid-stream']) {
+        const response = await fetch(`${result.env.GOOGLE_GEMINI_BASE_URL}${endpoint}`, { signal: AbortSignal.timeout(2000) });
+        assert.equal(parseStrictSse(await response.text()), endpoint === '/mid-stream' ? 'first-complete' : 'complete');
+      }
+      assert.equal(proxyHits, 0, '不兼容 SSE 的代理不得收到 Gemini 请求');
+      assert.equal(result.wired, false);
+      assert.equal(result.degraded, true);
+      assert.match(result.degradedReason, /SSE/);
+      assert.deepEqual(result.env, baseEnv);
+      assert.equal(result.proxyConfig, null);
+      assert.deepEqual(result.headers, {});
+      for (const comment of [': bili-keepalive', ': bili-preflight']) {
+        assert.throws(() => parseStrictSse(`${comment}\n\n`), /invalid stream chunk/);
+      }
+    } finally {
+      await Promise.all([upstream, proxy].map(server => new Promise(resolve => server.close(resolve))));
+    }
+  });
+
+  it('Antigravity 无法确认有效地址时必须原样降级，不得虚报接线', () => {
+    for (const key of ['CLOUD_CODE_URL', 'GOOGLE_GEMINI_BASE_URL']) {
+      for (const value of ['not-a-url', 'file:///invalid', '   ']) {
+        const baseEnv = { [key]: value, KEEP: 'value' };
+        const result = buildSessionWiring({
+          host: 'antigravity', config: baseConfig, sessionKind: 'userSession',
+          proxyHealth: { status: 'healthy' }, proxyInfo: { port: 7070 }, baseEnv,
+        });
+        assert.equal(result.wired, false, `${key}=${value}`);
+        assert.equal(result.degraded, true);
+        assert.ok(result.degradedReason.includes(key));
+        assert.deepEqual(result.env, baseEnv);
+        assert.equal(result.proxyConfig, null);
+        assert.deepEqual(result.headers, {});
+      }
+    }
   });
 
   it('未支持宿主应透传直连', () => {
@@ -1395,6 +1513,96 @@ describe('billion-context manager 返工（P1/P2 阻断项）', () => {
     }
   });
 
+  it('冷启动首探 503 后应在启动窗口内等待就绪，运行中 503 仍立即降级', async () => {
+    const http = await import('node:http');
+    let probes = 0;
+    const server = http.createServer((req, res) => {
+      probes += 1;
+      res.writeHead(probes === 2 ? 200 : 503);
+      res.end('{}');
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const fake = makeFakeChild();
+    const manager = createProxyManager({
+      pluginDir: tempDir, port: server.address().port,
+      spawnFn: () => fake, processKillFn: makeFakeProcessKill(fake),
+      startupTimeoutMs: 200, startupPollIntervalMs: 10,
+    });
+    try {
+      const result = await manager.start();
+      assert.equal(result.started, true, JSON.stringify(result));
+      assert.equal(probes, 2);
+      const live = await manager.checkHealth();
+      assert.equal(live.status, 'degraded');
+      assert.notEqual(live.notReady, true, '运行中 503 不得触发会话服务重启代理');
+      assert.equal(probes, 3);
+    } finally {
+      await manager.stop();
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
+  it('manager 应将 Gemini 原中转冻结为子进程 ACP_UPSTREAM 并提供接线证据', async () => {
+    const env = { GOOGLE_GEMINI_BASE_URL: 'https://gemini-relay.example/api', ACP_UPSTREAM: 'https://unrelated.example' };
+    let captured;
+    const fake = makeFakeChild();
+    const manager = createProxyManager({
+      pluginDir: tempDir, env,
+      spawnFn: (bin, args, opts) => { captured = opts.env; return fake; },
+      processKillFn: makeFakeProcessKill(fake), healthCheckFn: async () => makeHealthyProxy(),
+    });
+    try {
+      assert.equal(manager.getGeminiUpstreamUrl(), null, '启动前没有已绑定上游');
+      await manager.start();
+      assert.equal(captured.ACP_UPSTREAM, env.GOOGLE_GEMINI_BASE_URL);
+      assert.equal(manager.getGeminiUpstreamUrl(), env.GOOGLE_GEMINI_BASE_URL);
+      env.GOOGLE_GEMINI_BASE_URL = 'https://changed.example';
+      assert.equal(manager.getGeminiUpstreamUrl(), 'https://gemini-relay.example/api');
+      const result = buildSessionWiring({
+        host: 'antigravity', config: { ...defaultConfig(), installed: true, enabled: true, applyToUserSessions: true },
+        sessionKind: 'userSession', proxyHealth: manager.getHealth(),
+        proxyInfo: { port: manager.getPort(), geminiUpstreamUrl: manager.getGeminiUpstreamUrl() },
+        baseEnv: { GOOGLE_GEMINI_BASE_URL: 'https://gemini-relay.example/api' },
+      });
+      assert.equal(result.wired, false);
+      assert.match(result.degradedReason, /SSE/);
+      assert.equal(result.env.GOOGLE_GEMINI_BASE_URL, 'https://gemini-relay.example/api');
+    } finally {
+      await manager.stop();
+    }
+    assert.equal(manager.getGeminiUpstreamUrl(), null, '停止后撤销绑定证据');
+  });
+
+  it('冷启动持续 503 仅在有界启动窗口内等待，其他 HTTP 错误不重试', async () => {
+    const http = await import('node:http');
+    for (const status of [503, 401]) {
+      let probes = 0;
+      const server = http.createServer((req, res) => {
+        probes += 1;
+        res.writeHead(status);
+        res.end('{}');
+      });
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+      const fake = makeFakeChild();
+      const manager = createProxyManager({
+        pluginDir: tempDir, port: server.address().port,
+        spawnFn: () => fake, processKillFn: makeFakeProcessKill(fake),
+        startupTimeoutMs: 80, startupPollIntervalMs: 10,
+      });
+      try {
+        const start = Date.now();
+        const result = await manager.start();
+        assert.equal(result.started, false);
+        assert.match(result.health.reason, new RegExp(String(status)));
+        assert.ok(Date.now() - start < 1500, '启动窗口必须有界');
+        assert.ok(status === 503 ? probes > 1 : probes === 1);
+      } finally {
+        await manager.stop();
+        await new Promise(resolve => server.close(resolve));
+      }
+    }
+  });
+
   it('P1-3 三宿主接线应串联 <proxyOrigin>/bili/<上游地址>，绝不下发裸代理地址', () => {
     const cfg = { ...defaultConfig(), installed: true, enabled: true, applyToUserSessions: true, applyToBackgroundTasks: true };
     const healthy = { status: 'healthy' };
@@ -1427,13 +1635,11 @@ describe('billion-context manager 返工（P1/P2 阻断项）', () => {
 
     const agy = buildSessionWiring({
       host: 'antigravity', config: cfg, sessionKind: 'backgroundTask',
-      proxyHealth: healthy, proxyInfo, baseEnv: {},
+      proxyHealth: healthy, proxyInfo: { ...proxyInfo, geminiUpstreamUrl: 'https://generativelanguage.googleapis.com' }, baseEnv: {},
     });
-    assert.equal(
-      agy.env.CLOUD_CODE_URL,
-      'http://127.0.0.1:18787/bili/https://daily-cloudcode-pa.googleapis.com',
-      'Antigravity 必须改写 CLOUD_CODE_URL 为 /bili/ 串联形式',
-    );
+    assert.equal(agy.wired, false);
+    assert.match(agy.degradedReason, /SSE/);
+    assert.deepEqual(agy.env, {});
 
     // 任何情况下都不得下发裸 <proxyOrigin>（否则请求与授权头会错发默认上游）
     for (const r of [codex, claude, agy]) {
