@@ -644,7 +644,11 @@ export function mergeCall(known, toolCall) {
 export function decideByKind({ kind, params, known, workspace, writableDir, trustedWritePaths }) {
   const call = mergeCall(known, params?.toolCall);
   const toolKind = text(call.kind) || null;
-  const paths = (Array.isArray(call.locations) ? call.locations : []).map(location => text(location?.path)).filter(Boolean);
+  const rawInput = call.rawInput ?? call.input;
+  const listedPaths = (Array.isArray(call.locations) ? call.locations : []).map(location => text(location?.path)).filter(Boolean);
+  // 部分 ACP 适配器（Easy Code write_file）上报 kind=edit、locations=[]，路径只在 rawInput.file_path。
+  const fallbackPath = rawInput && typeof rawInput === 'object' && typeof rawInput.file_path === 'string' ? rawInput.file_path.trim() : '';
+  const paths = listedPaths.length ? listedPaths : (fallbackPath ? [fallbackPath] : []);
   const command = toolKind === 'execute' ? commandOf(call) : '';
   // command 供权限卡展示（400 截断）；auditCommand 供审计落盘（4000 截断）——PR 审阅链巡检靠审计里的
   // 完整命令解析 gh pr create 的分支，400 截断曾让长命令开 PR 静默漏登记（2026-12-07 #714/#715/#719 事故）。
@@ -664,7 +668,6 @@ export function decideByKind({ kind, params, known, workspace, writableDir, trus
   if (!allowOnce && !rejectOnce) return result(deny('请求没有 allow_once/reject_once 选项（不选 allow_always）'));
 
   // 标题可被工具自报：带 command 的请求是 shell 执行，不论标题怎么写都必须落入 execute 分析，不能按 MCP 放行。
-  const rawInput = call.rawInput ?? call.input;
   const hasCommand = rawInput && typeof rawInput === 'object' && rawInput.command != null && rawInput.command !== '';
   const mcp = hasCommand ? null : /^mcp\.([^.\s]+)\.(\S+)$/.exec(text(call.title));
   if (mcp) {
@@ -681,20 +684,22 @@ export function decideByKind({ kind, params, known, workspace, writableDir, trus
   // design:auth-six-categories-only：只有 docs/scheduling-contract.md 的 6 类（产品功能/个人隐私/财务/对外影响/
   // 只有主人掌握的凭据或授权/穷举失败）与既有硬拒绝产生决策卡；拿不准分类按对外影响出卡（下方 ask 兜底），
   // 强推、删远端分支仍硬拒绝，reset --hard 等破坏性本地操作按对外影响出卡（analyzeSegment）。
-  if (toolKind === 'edit') {
+  if (toolKind === 'edit' || toolKind === 'delete') {
     const root = kind === 'scheduling' ? writableDir : workspace;
     if (!root) return result(deny('没有可写范围'));
-    if (!paths.length) return result(deny('编辑请求缺少文件路径'));
-    // 部分 ACP 适配器上报相对路径（相对会话工作目录）；先按 workspace 解析成绝对路径再判边界，避免工作区内合法编辑被误拒。
+    if (!paths.length) return result(deny(toolKind === 'delete' ? '删除请求缺少文件路径' : '编辑请求缺少文件路径'));
+    if (kind === 'scheduling' && toolKind === 'delete') return result(deny('调度会话不允许删除'));
+    // 部分 ACP 适配器上报相对路径（相对会话工作目录）；先按 workspace 解析成绝对路径再判边界，避免工作区内合法操作被误拒。
     const resolvedPaths = paths.map(file => (path.isAbsolute(file) ? file : path.resolve(workspace || root, file)));
-    if (resolvedPaths.every(file => isWithin(root, file))) return result(permit(kind === 'scheduling' ? '调度脚本目录内编辑' : '项目工作区内编辑'));
-    // 受信目录只放行 edit，只对普通与设计会话生效；调度会话不变。路径逐个 realpath 判定，.. 与符号链接逃逸不命中。
-    if (kind !== 'scheduling') {
+    if (toolKind === 'delete' && kind !== 'scheduling' && resolvedPaths.length !== 1) return result(ask('批量删除或删除范围无法确定，需要主人确认'));
+    if (resolvedPaths.every(file => isWithin(root, file))) return result(permit(toolKind === 'delete' ? '项目工作区内删除' : kind === 'scheduling' ? '调度脚本目录内编辑' : '项目工作区内编辑'));
+    // 受信目录只放行 edit，只对普通与设计会话生效；调度会话不变。单文件删除越出工作区仍询问，避免删除受信内容。
+    if (kind !== 'scheduling' && toolKind === 'edit') {
       // 调用方显式传入优先；否则按 AGENT_AUTOLOOP_HOME/config.json 现读（scheduling-session 的真实裁定链走这里）。
       const trusted = expandTrustedRoots(trustedWritePaths ?? trustedWritePathsFromConfig());
       if (trusted.length && resolvedPaths.every(file => isWithin(root, file) || isWithinTrusted(trusted, file))) return result(permit('受信目录内编辑'));
     }
-    return result(kind === 'scheduling' ? deny('调度会话只能编辑 AGENT_AUTOLOOP_HOME/scripts') : ask('写入越出项目工作区，需要主人确认'));
+    return result(kind === 'scheduling' ? deny(toolKind === 'delete' ? '调度会话不允许删除' : '调度会话只能编辑 AGENT_AUTOLOOP_HOME/scripts') : ask(toolKind === 'delete' ? '删除越出项目工作区，需要主人确认' : '写入越出项目工作区，需要主人确认'));
   }
   if (kind === 'scheduling') {
     if (toolKind === 'execute' && command) {

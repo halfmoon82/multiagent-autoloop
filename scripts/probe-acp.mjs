@@ -82,6 +82,16 @@ child.stdout.on('data', chunk => {
         continue;
       }
       if (response.jsonrpc !== '2.0') continue;
+      // 先处理对方主动请求（Easy Code 会发 _dvcode 请求，编号可能撞上 1/2）；再处理无 method 的响应。
+      if (typeof response.method === 'string') {
+        if (response.id != null) {
+          const reply = response.method === 'session/request_permission'
+            ? { jsonrpc: '2.0', id: response.id, result: { outcome: { outcome: 'cancelled' } } }
+            : { jsonrpc: '2.0', id: response.id, error: { code: -32601, message: 'Method not found' } };
+          try { child.stdin.write(JSON.stringify(reply) + '\n'); } catch { /* 子进程已退出 */ }
+        }
+        continue;
+      }
       if (response.id === 1) {
         if (/authentication required/i.test(String(response.error?.message || ''))) authStatus = 'unauthenticated';
         verified = !response.error && response.result?.protocolVersion === PROTOCOL_VERSION;

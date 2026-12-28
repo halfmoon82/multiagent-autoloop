@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -74,14 +74,20 @@ test('ACP metadata reports explicit authentication-required separately from unkn
 test('Easy Code ACP probe does not treat session/new alone as login and checks the local token file', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'easycode-probe-'));
   const home = path.join(root, 'home'); mkdirSync(home);
+  const log = path.join(root, 'replies.log');
   const bin = path.join(root, 'easycode');
   writeFileSync(bin, `#!${process.execPath}
+const fs = require('node:fs');
 const readline = require('node:readline');
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', line => {
   let request; try { request = JSON.parse(line); } catch { return; }
-  if (request.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1, authMethods: [{ id: 'proxy-auth' }] } }) + '\\n');
+  if (request.method === 'initialize') {
+    for (const id of [0, 1, 2, 3, 4]) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, method: '_dvcode/host/tokenRate', params: { tokens: 1 } }) + '\\n');
+    setTimeout(() => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1, authMethods: [{ id: 'proxy-auth' }] } }) + '\\n'), 30);
+  }
   else if (request.method === 'session/new') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { sessionId: 'easy', modes: { availableModes: [{ id: 'default' }], currentModeId: 'yolo' }, models: { availableModels: [{ modelId: 'auto' }], currentModelId: 'auto' } } }) + '\\n');
+  else if (!request.method && request.error) fs.appendFileSync(${JSON.stringify(log)}, String(request.error.code) + '\\n');
 });
 setInterval(() => {}, 1000);
 `);
@@ -97,6 +103,8 @@ setInterval(() => {}, 1000);
     assert.equal(missing.sessionAdapter, 'verified-acp');
     assert.equal(missing.authStatus, 'unauthenticated');
     assert.equal(missing.session.models.availableModels[0].modelId, 'auto');
+    const replies = readFileSync(log, 'utf8').trim().split('\n');
+    assert.ok(replies.includes('-32601'), '对方先发 0–4 号请求时必须回 -32601，不能当成 initialize 响应');
     const secret = 'fixture-easycode-token-do-not-return';
     mkdirSync(path.join(home, '.easycode-user'), { recursive: true });
     writeFileSync(path.join(home, '.easycode-user', 'jwt-token.json'), JSON.stringify({ accessToken: secret, expiresAt: Date.now() + 600_000 }));

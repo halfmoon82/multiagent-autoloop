@@ -86,7 +86,7 @@ export function isEasyCodeCommand(command) {
 export function easycodeAgent({ env = process.env, worker, resolve = resolveExecutable } = {}) {
   const resolved = resolve('easycode', env);
   if (!resolved || !worker) return null;
-  // console-acp marks a writable ACP development platform: generated Hub tiers become hub-acp.
+  // console-acp 标记可写 ACP 开发平台，生成的分档执行者会落到 hub-acp。
   return { name: 'Easy Code', worker, use: 'console-acp', command: [resolved.path, '--acp'], access: 'edit' };
 }
 

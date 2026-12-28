@@ -81,14 +81,22 @@ const rl = readline.createInterface({ input: process.stdin });
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\\n');
 rl.on('line', line => {
   let request; try { request = JSON.parse(line); } catch { return; }
-  fs.appendFileSync(${JSON.stringify(log)}, request.method + '\\n');
+  if (request.method) fs.appendFileSync(${JSON.stringify(log)}, request.method + '\\n');
+  else if (request.error) fs.appendFileSync(${JSON.stringify(log)}, 'client-error:' + request.error.code + '\\n');
+  else if (request.result?.outcome) fs.appendFileSync(${JSON.stringify(log)}, 'permission:' + request.result.outcome.outcome + '\\n');
   if (request.method === 'initialize') send({ id: request.id, result: { protocolVersion: 1 } });
   else if (request.method === 'session/new') send({ id: request.id, result: { sessionId: 'easy' } });
   else if (request.method === 'session/set_mode') send({ id: request.id, result: {} });
   else if (request.method === 'session/prompt') {
-    send({ method: 'session/update', params: { sessionId: 'easy', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } } } });
-    send({ id: request.id, result: { stopReason: 'end_turn' } });
-    setTimeout(() => process.exit(0), 20);
+    const promptId = request.id;
+    // 真实 Easy Code 在模型思考期间主动发 0–4 号请求；不能把它们当成本客户端的响应。
+    for (const id of [0, 1, 2, 3, 4]) send({ id, method: '_dvcode/host/tokenRate', params: { tokens: 1 } });
+    send({ id: 'perm-1', method: 'session/request_permission', params: { sessionId: 'easy', toolCall: { toolCallId: 'p1', title: 'read', kind: 'read', status: 'pending' }, options: [{ optionId: 'allow', name: 'allow', kind: 'allow_once' }] } });
+    setTimeout(() => {
+      send({ method: 'session/update', params: { sessionId: 'easy', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } } } });
+      send({ id: promptId, result: { stopReason: 'end_turn' } });
+      setTimeout(() => process.exit(0), 20);
+    }, 150);
   }
 });
 `);
@@ -96,7 +104,10 @@ rl.on('line', line => {
     const result = await probeModel({ use: 'acp', acpCommand: [exe, '--acp'], models: ['auto'] }, 'auto', { timeoutMs: 5000, env: process.env });
     assert.equal(result.status, 'ok');
     const calls = readFileSync(log, 'utf8').trim().split('\n');
+    assert.equal(calls.filter(call => call === 'session/new').length, 1, '对方请求编号不能被误当成初始化响应而多开 session/new');
     assert.deepEqual(calls.slice(0, 4), ['initialize', 'session/new', 'session/set_mode', 'session/prompt']);
+    assert.ok(calls.includes('client-error:-32601'), '未知的对方请求必须回 -32601 并继续');
+    assert.ok(calls.includes('permission:cancelled'), '权限请求必须回 cancelled');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

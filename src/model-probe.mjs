@@ -107,6 +107,19 @@ export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(r
     const lines = buffer.split(/\r?\n/); buffer = lines.pop() || '';
     for (const line of lines) {
       let message; try { message = JSON.parse(line); } catch { continue; }
+      // 对方主动发来的请求/通知先处理；Easy Code 会用 0、1、2… 的编号发 _dvcode 请求，
+      // 不能把它们的 id 当成我们 initialize/session/new/prompt 的响应。
+      if (typeof message.method === 'string') {
+        if (message.method === 'session/update') {
+          const text = message.params?.update?.content?.text;
+          if (typeof text === 'string') stdout = (stdout + text).slice(-4000);
+        }
+        if (message.id != null) {
+          if (message.method === 'session/request_permission') send({ id: message.id, result: { outcome: { outcome: 'cancelled' } } });
+          else send({ id: message.id, error: { code: -32601, message: 'Method not found' } });
+        }
+        continue;
+      }
       if (message.error && message.id != null) return void finish({ stderr: `${stderr}\n${message.error.message || JSON.stringify(message.error)}` });
       if (message.id === 1) send({ id: 2, method: 'session/new', params: { cwd, mcpServers: [] } });
       else if (message.id === 2) {
@@ -120,10 +133,6 @@ export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(r
         const stop = message.result?.stopReason;
         return void finish(stop && stop !== 'end_turn' && !stdout ? { stderr: `${stderr}\nstopReason=${stop}${stop === 'refusal' ? '（平台拒绝，常见于额度用尽）' : ''}` } : {});
       }
-      else if (message.method === 'session/update') {
-        const text = message.params?.update?.content?.text;
-        if (typeof text === 'string') stdout = (stdout + text).slice(-4000);
-      } else if (message.method && message.id != null) send({ id: message.id, result: { outcome: { outcome: 'cancelled' } } });
     }
   });
   send({ id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agent-autoloop-model-probe', version: '1.0.0' } } });
