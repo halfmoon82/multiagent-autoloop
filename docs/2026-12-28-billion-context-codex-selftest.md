@@ -4,6 +4,8 @@
 
 **已完成本机现有 Codex 环境（自定义中转供应商 + API Key 按量计费）的连接预检、代理串联与长会话开/关对照实测，无需恢复或新开 ChatGPT 订阅登录。**
 
+证据分层：第 1–4 节为返工提交 `fa3f16bf` 的实测记录；第 5 节为本人答复后的本轮启动链复核与独立短测。前轮原始临时目录本轮已不可读，未重新核对其证据文件 SHA-256 或独立重算长测用量；本轮直接复验的范围仅为第 5 节，不把它扩展为四项全部验收。
+
 - **默认接线缺口（实证）**：仓库现有 `buildSessionWiring({ host: 'codex' })` 返回 `wired: true` 并注入 `OPENAI_BASE_URL`/`OPENAI_API_BASE`，但本机 Codex 全局配置使用自定义供应商 `[model_providers.lovbrowser]`（显式 `base_url`，`wire_api = "responses"`，`env_key = "OPENAI_API_KEY"`）；**默认环境变量被 Codex 忽略，请求绕过压缩代理直连中转**（`hasSessionHeader=false`、`hasBiliTrace=false`）。
 - **隔离配置串联（实证）**：仅在隔离 `CODEX_HOME/config.toml` 中将 `[model_providers.lovbrowser].base_url` 包装为 `<proxyOrigin>/bili/<meterOrigin>/v1` 并附带 `http_headers = { "x-acp-session" = "..." }` 后，Codex Responses API（`text/event-stream` SSE）经 `billion-context 0.1.219` 完整往返成功，`x-acp-session` 与 `[acp-usage]` 均被代理记录，**零断流、零错误、零 429**。
 - **长会话开/关对照（6 轮匹配范围）**：开启组最高输入达到 `179,837` Token，处于代理将 `gpt-6.2-sol` 有效窗口调整为 `272,000` 后的 **65%–66%**；代理在第 4 轮成功注入 T1 临时压缩提示（`nudge INJECT T1`），但未触发硬性 preflight 折叠且本轮测试提示禁止工具调用，模型未执行压缩工具。因此 6 轮内开启组净增加 **+28,465 Token（+3.48%）**，仅反映了协议/工具注入开销，**不构成“压缩后净省 Token”的证据**。
@@ -111,3 +113,50 @@ git diff --check
 后续建议（需另立任务，不在本报告 PR 实施）：
 1. 修复 `src/plugins/billion-context/wiring.mjs` / Codex 启动接线，覆盖自定义 `[model_providers.*].base_url` 与 `x-acp-session` 请求头透传。
 2. 在允许工具调用且超过压缩触发条件的 Codex 会话中补测“真正触发折叠 + 压缩后事实召回 + 计入摘要的净省 Token”，以及手动压缩双路径。
+
+## 5. 本人答复后的启动链复核与独立短测
+
+### 原判断的更正依据
+
+本人在卡片 639 答复指出 NoMoTo 已能调度 Codex。本轮回查已生效台账 `decision-billion-context-selftest-metered-20261228`，确认应沿用本机现有按量环境；`decision-billion-context-selftest-codex-now-20261228` 的原文只要求立即使用本机 ChatGPT 模型，没有要求切换到原生订阅认证。首次派发资料附加的订阅登录假设与该决定不符，初版隔离探针移除实际供应商后再强制 ChatGPT 登录，造成了错误的登录阻塞。**无需本人恢复连接或登录。**
+
+本轮从实际运行资料逐层核对：独立开发规则 → `pr-review-executor` → 计费快照启动器 → 本机同一绝对路径 Codex CLI。启动器仅先采集计费快照，再透传参数启动 CLI，没有切换登录或设置另一个 `CODEX_HOME`。当前全局配置指定自定义 `lovbrowser` 供应商、显式 `base_url` 和 Responses 协议；只检查默认 CLI 的认证标签不能替代对这条实际调用链的核验。
+
+### 有上限的独立短测
+
+只续测现有入口，不重复第 2 节长会话。复用本工作区已有 `billion-context 0.1.219` 安装，在独立 `CODEX_HOME` 保留现有供应商配置并软链复用认证；仅把隔离配置的供应商 `base_url` 串入本轮代理和计量口，添加会话请求头。未新登录、未改密钥或全局配置；代理仅监听回环地址，结束后停止。
+
+本轮新增生成请求上限为 **2 次**，每请求 ≤ **200,000 字节**、超时 **60 秒**，遇频限或额度告警即停；自定义供应商的请求及流重试均设为 0。实际两次均完整返回 `SELFTEST_READY`：
+
+| 项目 | 第一次 | 第二次（最终复核） |
+| --- | ---: | ---: |
+| 上游请求数 | 1 | 1 |
+| 请求字节 | 110,527 | 110,551 |
+| 状态与流式 | 200 / SSE 完整结束 | 200 / SSE 完整结束 |
+| 实际响应模型 | `gpt-6.2-sol` | `gpt-6.2-sol` |
+| 输入 Token | 28,675 | 28,679 |
+| 其中缓存读取 / 写入 | 0 / 0 | 0 / 0 |
+| 输出 Token | 7 | 7 |
+| 总 Token | 28,682 | 28,686 |
+| 代理日志 `[acp-usage]` | 输入 28,675 | 输入 28,679 |
+| CLI 退出码 | 0 | 0 |
+
+新增两次合计 **57,368 Token**，属于入口复核成本，不计入第 2 节的匹配长会话比较；金额未知。两次计量口均收到会话头和授权头，报告不记录其内容。最终 CLI `turn.completed` 用量与计量口完全一致，代理用量日志输入数也一致，故真实经过代理的证据不依赖 `wired:true`。
+
+第一次短请求已成功，但探针只检查代理进程标准输出，未读实际 XDG 状态目录的 `bili.log`，因此探针错误退出 1。核实该日志确有用量记录后，修正日志读取与结构化事件解析，第二次探针退出 **0**。保留首次失败证据，不把探针修正说成产品修复。
+
+最终 CLI 发出两条相同的配置告警事件：继承的旧配置项 `preferred_auth_method` 被忽略；请求本身没有失败，不据退出码 0 宣称 CLI 零告警。两次均未触发频限。最终计量口观测到 SSE 保活注释行 **0** 条、websocket upgrade **0** 次，故这两个兼容性边界仍未覆盖。真实自动折叠、压缩后召回、手动压缩及真实后台回执验收状态保持第 3 节所列。
+
+### 本轮验证与清理
+
+```bash
+node .tmp/codex-route-recheck.mjs
+node .tmp/codex-route-recheck.mjs route-recheck-final
+git diff --check
+```
+
+- 两次结束后代理均已停止，`proxyPidAlive:false`、`managerPid:null`、`health:"stopped"`；计量服务已关闭，无本轮模型进程遗留。Codex 全局配置与认证文件 SHA-256 均未变，未操作正在运行的控制台或其他任务。
+- 首次 `.tmp/route-recheck/evidence.json` SHA-256：`cb2457f875817cc8d9cb372c6e0845b89a9f8f6672f12ba143565b78c5456f8b`。其 `proxyUsageRecords:0` 来自上述日志位置错误，不能解释为代理没有用量。
+- 最终 `.tmp/route-recheck-final/evidence.json` SHA-256：`4750dbc88de5f1c1b109b8c46217e0a754c374eed456fdf84917bc6e59f8e723`。原始 CLI 事件和实际代理日志均保留在本工作区忽略目录，不提交凭据、原始事件或临时安装文件。
+- 收口核对 **15 个证据断言通过**（证据 hash、请求与流结束、会话头、回复、CLI/计量/代理用量一致及清理状态）；报告敏感模式扫描 **6 类、0 命中**，`git diff --check` 退出 **0**。未运行产品单元或浏览器回归。
+- 本轮仅新增文档证据，不修改产品实现或测试；原始短测不能证明净省 Token，既有长测的 -3.48% 仍是未压缩样本的记录。仍不据此发布正式版。
