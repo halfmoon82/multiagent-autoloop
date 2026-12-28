@@ -1,5 +1,5 @@
 import { openRuleForm } from './rule-form.mjs';
-import { renderProjectCreatePreview, renderProjectManageBody, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, formatCardAnswer, safeProjectForCard, designConfirmSessions, renderSourceAuditProgress, renderWorkSections, renderSessionItems, sessionItemStatus, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine } from './views.mjs';
+import { renderProjectCreatePreview, renderProjectManageBody, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, formatCardAnswer, safeProjectForCard, designConfirmSessions, renderSourceAuditProgress, renderWorkSections, renderSessionItems, sessionItemStatus, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine, toggleContextPopover, isContextPopoverOpen, setContextCompactPending, isContextCompactPending } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
 import { el, openInlinePrompt, renderDecisionCards, SESSION_ATTACHMENT_ACCEPT } from './views.mjs';
@@ -1000,6 +1000,10 @@ const sessionPlugins = initSessionPlugins({
     }
     return true;
   },
+  onMarketplaceChange: () => {
+    // 插件安装/卸载/开关会改变会话 compactMode 与 contextUsage：强制刷新会话视图（renderSessionsChrome 保留草稿与聚焦，非破坏性）。
+    void refreshSessions({ force: true });
+  },
 });
 // 管理后台分区切换：平台与模型 / 运行环境（运行环境由 render 随快照刷新，这里只切显隐）
 document.querySelectorAll('.admin-subnav a[data-admin-pane]').forEach(link => link.addEventListener('click', event => {
@@ -1157,9 +1161,64 @@ async function submitCardAnswer(cardId, payload, answerLabel) {
   }
 }
 
+// —— 会话上下文圆环弹层与手动压缩（Spec §2.3 / §3 / §5，设计基线 session-composer-context-ring-web）——
+// 弹层开合只切 live DOM class + 模块级状态，不触发整卡重渲染：2 秒轮询重渲染期间不闪断、不打断输入框草稿与按钮。
+function closeOpenContextPopovers() {
+  document.querySelectorAll('[data-context-ring].is-open').forEach(wrap => {
+    const ringId = wrap.dataset.contextRing || '';
+    if (isContextPopoverOpen(ringId)) toggleContextPopover(ringId, false);
+    wrap.classList.remove('is-open');
+    wrap.querySelector('.session-context-ring-btn')?.setAttribute('aria-expanded', 'false');
+  });
+}
+document.addEventListener('click', event => {
+  if (!event.target.closest?.('[data-context-ring]')) closeOpenContextPopovers();
+}, true);
+async function compactSessionContext(sessionId, button) {
+  if (!sessionId || isContextCompactPending(sessionId)) return;
+  setContextCompactPending(sessionId, true);
+  const syncCompactButtons = () => {
+    document.querySelectorAll(`button[data-action="session-compact"][data-id="${CSS.escape(String(sessionId))}"]`).forEach(node => {
+      node.disabled = isContextCompactPending(sessionId);
+      node.textContent = isContextCompactPending(sessionId) ? '压缩中…' : '手动压缩';
+    });
+  };
+  syncCompactButtons();
+  try {
+    const result = await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/compact`, { method: 'POST', body: JSON.stringify({}) });
+    const modeLabel = result?.mode === 'plugin-fold' ? 'billion-context 插件折叠' : '原生 /compact';
+    showNotice(`已触发手动压缩（${modeLabel}），会话将在本轮折叠上下文，占用稍后自动刷新。`);
+    await refreshSessions({ force: true });
+  } catch (error) {
+    const text = error?.code === 'COMPACT_UNSUPPORTED'
+      ? '手动压缩失败：当前宿主不支持压缩。可在插件市场安装 billion-context，或切换到支持原生 /compact 的宿主后重试。'
+      : error?.code === 'SESSION_BUSY'
+        ? '会话忙碌：请等待当前轮结束后再触发手动压缩。'
+        : error?.code === 'SESSION_CLOSED'
+          ? '会话已关闭，无法压缩上下文。'
+          : error?.code === 'COMPACT_NOT_APPLICABLE'
+            ? '调度会话不支持手动压缩上下文。'
+            : `手动压缩失败：${error?.message || '请稍后重试'}`;
+    showActionError(text);
+  } finally {
+    setContextCompactPending(sessionId, false);
+    syncCompactButtons();
+  }
+}
+
 document.addEventListener('click', async event => {
   const button = event.target.closest('button[data-action]'); if (!button) return;
   const { action, id } = button.dataset;
+  if (action === 'context-ring-toggle') {
+    const open = toggleContextPopover(id);
+    const wrap = button.closest('[data-context-ring]');
+    if (wrap) {
+      wrap.classList.toggle('is-open', open);
+      wrap.querySelector('.session-context-ring-btn')?.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+    return;
+  }
+  if (action === 'session-compact') { await compactSessionContext(id, button); return; }
   if (action === 'dismiss-notice') { clearNotifyFallbackNotice(); showNotice(''); return; }
   if (action === 'answer-choice') {
     const split = id.lastIndexOf(':');
@@ -1511,6 +1570,7 @@ document.addEventListener('click', async event => {
 // 输入体验与 Codex 对齐：Alt 或 Shift+回车在输入框内换行，其余 Enter 直接发送（输入法组词中的回车除外）。
 // 只处理 textarea 自身的回车：焦点在表单内按钮上时保持原生语义（Enter=click，打断还是打断）。
 document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') { closeOpenContextPopovers(); return; }
   if (event.key !== 'Enter' || event.target.tagName !== 'TEXTAREA' || event.isComposing) return;
   if (event.target.classList?.contains('queue-editor')) {
     // 行内编辑队列消息（对齐 Codex queue_edit）：Enter 保存，Alt/Shift+Enter 手动插换行

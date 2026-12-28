@@ -16,15 +16,14 @@ const operation = [
   ['GET', /^\/session-plugins$/, '/desktop-plugins'],
   ['GET', /^\/session-plugins\/scan-local$/, '/session-plugins/scan-local'],
   ['POST', /^\/session-plugins\/import-local$/, '/session-plugins/import-local'],
-  ['GET', /^\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/panel-frame$/, '/desktop-plugins/$1/panel-frame'],
-  ['POST', /^\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/(panel|call)$/, '/desktop-plugins/$1/$2'],
-  // 官方插件市场 billion-context 与手动上下文压缩（与 src/mobile-write.mjs 设备路由同口径）
+  // 官方插件市场 billion-context（Spec §3）：桌面代理映射到设备端同名白名单路由（mobile-write.mjs MOBILE_WRITE_ROUTES）。
   ['GET', /^\/session-plugins\/marketplace$/, '/session-plugins/marketplace'],
   ['POST', /^\/session-plugins\/billion-context\/install$/, '/session-plugins/billion-context/install'],
   ['PATCH', /^\/session-plugins\/billion-context\/settings$/, '/session-plugins/billion-context/settings'],
   ['POST', /^\/session-plugins\/billion-context\/restart$/, '/session-plugins/billion-context/restart'],
   ['DELETE', /^\/session-plugins\/billion-context$/, '/session-plugins/billion-context'],
-  ['POST', /^\/scheduling-sessions\/([^/]+)\/compact$/, '/sessions/$1/compact'],
+  ['GET', /^\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/panel-frame$/, '/desktop-plugins/$1/panel-frame'],
+  ['POST', /^\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/(panel|call)$/, '/desktop-plugins/$1/$2'],
   ['GET', /^\/(session-platforms|session-limit|session-closeout-setting|dag-plan|dag-preflight)$/, '/$1'],
   // /api/mobile/update-check 是 App（APK）检查；Mac 的控制台/Hub 检查走设备只读镜像路由。
   ['GET', /^\/update-check$/, '/console-update-check'],
@@ -47,7 +46,7 @@ const operation = [
   ['HEAD', /^\/archive\/download$/, '/archive/download'],
   ['GET', /^\/scheduling-sessions\/([^/]+)\/(artifacts|download|file)$/, '/sessions/$1/$2'],
   ['HEAD', /^\/scheduling-sessions\/([^/]+)\/download$/, '/sessions/$1/download'],
-  ['POST', /^\/scheduling-sessions\/([^/]+)\/(continue|close|approve-plan|dispatch-plan|messages|upgrade|design-confirm|design-challenge)$/, '/sessions/$1/$2'],
+  ['POST', /^\/scheduling-sessions\/([^/]+)\/(continue|close|approve-plan|dispatch-plan|messages|upgrade|design-confirm|design-challenge|compact)$/, '/sessions/$1/$2'],
   ['POST', /^\/scheduling-sessions\/([^/]+)\/(permissions|decisions)\/([^/]+)$/, '/sessions/$1/$2/$3'],
   ['POST', /^\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)\/(move|steer)$/, '/sessions/$1/queue/$2/$3'],
   ['POST', /^\/scheduling-sessions\/([^/]+)\/queue\/clear$/, '/sessions/$1/queue/clear'],
