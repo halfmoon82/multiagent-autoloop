@@ -75,6 +75,17 @@ export function initSessionPlugins({
   let marketplaceOpSeq = 0;
   let settingsDialog = null;
 
+  document.addEventListener('session-plugin-marketplace', event => {
+    if (event.detail?.source !== 'harmony' || !Array.isArray(event.detail.plugins)) return;
+    marketplaceOpSeq++;
+    state.marketplaceLoading = false;
+    state.marketplace = event.detail.plugins;
+    state.marketplaceLoaded = true;
+    state.marketplaceError = '';
+    if (state.open && state.mode === 'list') renderPane();
+    syncOpenSettingsDialog();
+  });
+
   function beginBusy(id) {
     const token = ++busyOpSeq;
     state.busyId = id;
@@ -213,7 +224,7 @@ export function initSessionPlugins({
     renderPane();
     syncTriggerButtons();
     await loadPlugins({ silent: false });
-    if (!state.marketplaceLoaded && !state.marketplaceLoading) void loadMarketplace({ silent: true });
+    void loadMarketplace({ silent: true });
     if (state.open && state.mode === 'list') renderPane();
   }
 
@@ -566,6 +577,9 @@ export function initSessionPlugins({
         : (Array.isArray(data?.marketplace) ? data.marketplace : []);
       state.marketplaceLoaded = true;
       state.marketplaceError = '';
+      document.dispatchEvent(new CustomEvent('session-plugin-marketplace', {
+        detail: { source: 'installed', plugins: state.marketplace },
+      }));
     } catch (error) {
       if (seq !== marketplaceOpSeq) return state.marketplace;
       state.marketplaceError = error?.message || '读取插件市场失败';
@@ -614,7 +628,7 @@ export function initSessionPlugins({
     renderPane();
     try {
       const res = await api('/api/session-plugins/billion-context/settings', {
-        method: 'PATCH',
+        method: 'PUT',
         body: JSON.stringify(patch),
       });
       const updated = res?.plugin || (res?.id === BILLION_CONTEXT_ID ? res : null);
@@ -653,6 +667,7 @@ export function initSessionPlugins({
           : item));
       }
       notifyMarketplaceChange();
+      await loadMarketplace({ silent: true });
       await loadPlugins({ silent: true });
     } catch (error) {
       state.settingsError = error?.message || '重启代理失败';

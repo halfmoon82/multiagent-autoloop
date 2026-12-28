@@ -36,6 +36,7 @@ export function createHarmonySession({
   let harmonyPluginTab = 'installed';
   let marketData = null;
   let marketLoading = false;
+  let marketOpSeq = 0;
   let marketBusy = false;
   let marketError = '';
   let billionConsent = false;
@@ -154,6 +155,14 @@ export function createHarmonySession({
     if (listenersBound || typeof document === 'undefined') return;
     listenersBound = true;
     document.addEventListener('session-plugin-render', () => syncHarmonyPluginTabs());
+    document.addEventListener('session-plugin-marketplace', event => {
+      if (!isHarmonyShell() || event.detail?.source !== 'installed' || !Array.isArray(event.detail.plugins)) return;
+      marketOpSeq++;
+      marketLoading = false;
+      marketData = { plugins: event.detail.plugins };
+      marketError = '';
+      renderHarmonyPluginMarket();
+    });
 
     const backBottom = el('button', 'harmony-back-bottom', '↓');
     backBottom.type = 'button';
@@ -1064,16 +1073,23 @@ export function createHarmonySession({
   }
 
   async function refreshMarketplace({ force = false } = {}) {
-    if (marketLoading) return;
+    if (marketLoading && !force) return;
     if (!force && marketData) return;
     marketLoading = true;
+    const seq = ++marketOpSeq;
     marketError = '';
     try {
-      marketData = await api('/api/session-plugins/marketplace', { headers: { 'x-console-request': '1' } });
+      const data = await api('/api/session-plugins/marketplace', { headers: { 'x-console-request': '1' } });
+      if (seq !== marketOpSeq) return;
+      marketData = data;
+      document.dispatchEvent(new CustomEvent('session-plugin-marketplace', {
+        detail: { source: 'harmony', plugins: marketList() },
+      }));
     } catch (error) {
+      if (seq !== marketOpSeq) return;
       marketError = `插件市场加载失败：${error?.message || error}`;
     } finally {
-      marketLoading = false;
+      if (seq === marketOpSeq) marketLoading = false;
     }
     renderHarmonyPluginMarket();
   }
