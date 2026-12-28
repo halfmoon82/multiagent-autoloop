@@ -418,32 +418,41 @@ async function runSandboxPart() {
     await page.locator('.session-plugin-trigger').first().click();
     await page.locator('#session-plugin-pane[data-plugin-state="plugin-list"]').waitFor();
 
-    // Surface 1：1440x900 与 390x844 顶部内置卡、未添加时不挤出原空态提示、无横向溢出
+    // Surface 1：未安装时「已安装」页签不展示 NotebookLM 内置卡，迁入「插件市场」页签后在 1440x900 与 390x844 均无横向溢出
+    const installedEmptyCheck = await page.evaluate(() => ({
+      hasBuiltinRow: Boolean(document.querySelector('[data-builtin-row="notebooklm"]')),
+      hasInstalledNotebooklm: Boolean(document.querySelector('#session-plugin-pane [data-plugin-id="notebooklm"]')),
+      emptyVisible: Boolean(document.querySelector('.plugin-empty')),
+    }));
+    assert.equal(installedEmptyCheck.hasBuiltinRow, false, '未安装时已安装页签不得出现旧内置卡');
+    assert.equal(installedEmptyCheck.hasInstalledNotebooklm, false);
+    assert.equal(installedEmptyCheck.emptyVisible, true);
+
+    await page.locator('[data-plugin-tab="marketplace"]').click();
     for (const [w, h] of [[1440, 900], [390, 844]]) {
       await page.setViewportSize({ width: w, height: h });
-      await page.locator('.plugin-builtin-row[data-plugin-id="notebooklm"]').waitFor();
+      await page.locator('[data-plugin-marketplace-id="notebooklm"]').waitFor();
       const check = await page.evaluate(() => {
-        const row = document.querySelector('.plugin-builtin-row[data-plugin-id="notebooklm"]');
+        const row = document.querySelector('[data-plugin-marketplace-id="notebooklm"]');
         return {
           text: row?.textContent || '',
           addText: row?.querySelector('[data-plugin-builtin-add="notebooklm"]')?.textContent,
-          openDisabled: Boolean(row?.querySelector('.plugin-row-controls button:last-child')?.disabled),
+          addDisabled: Boolean(row?.querySelector('[data-plugin-builtin-add="notebooklm"]')?.disabled),
           overflow: document.documentElement.scrollWidth > window.innerWidth + 2,
-          emptyBelow: Boolean(document.querySelector('.plugin-empty')),
         };
       });
-      assert.match(check.text, /内置推荐/);
+      assert.match(check.text, /官方内置/);
       assert.equal(check.addText, '添加并配置');
-      assert.equal(check.openDisabled, true);
-      assert.equal(check.overflow, false, `${w} builtin card overflow`);
+      assert.equal(check.addDisabled, false);
+      assert.equal(check.overflow, false, `${w} marketplace notebooklm card overflow`);
     }
     await page.setViewportSize({ width: 1440, height: 900 });
 
     console.log('[panel] click add builtin');
     // 点击「添加并配置」→ 服务端 builtin 安装 → 自动打开沙箱面板
-    await page.locator('[data-plugin-builtin-add="notebooklm"]').click();
+    await page.locator('[data-plugin-marketplace-id="notebooklm"] [data-plugin-builtin-add="notebooklm"]').click();
     await page.locator('#session-plugin-pane[data-plugin-state="panel-open"]').waitFor({ timeout: 15000 });
-    const builtinRowCount = await page.locator('.plugin-builtin-row[data-plugin-id="notebooklm"]').count();
+    const builtinRowCount = await page.locator('[data-builtin-row="notebooklm"]').count();
     assert.equal(builtinRowCount, 0, 'installed plugin must not also show builtin uninstalled card');
 
     const frame = page.frameLocator('#session-plugin-pane iframe.plugin-sandbox-frame');

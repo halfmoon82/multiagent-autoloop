@@ -247,7 +247,21 @@ export function initSessionPlugins({
     renderPane();
   }
 
+  const BILLION_CONTEXT_DISCLOSURES = [
+    '本机明文缓存：完整对话仅在主机本机明文缓存，不上传至 NoMoTo 云端或第三方；配置以 0600 权限原子写入。',
+    '隔离安装与更新控制：原样装入 NoMoTo 专用隔离目录，不修改全局 PATH、不覆盖本机已有 bili 等命令，并强制关闭上游自动更新。',
+    '缓存复用说明：触发压缩会打断一次上游缓存复用，短会话未必省额度（主要面向长会话自动减压）。',
+    '故障兜底：本机压缩代理异常或不可达时自动回退直连，不阻塞会话与后台任务。',
+  ];
+
   function consentCheckbox() {
+    const wrap = el('div', 'plugin-consent-box');
+    const list = el('ul', 'plugin-consent-list');
+    for (const itemText of BILLION_CONTEXT_DISCLOSURES) {
+      const li = el('li', '', itemText);
+      li.dataset.pluginConsentItem = '1';
+      list.append(li);
+    }
     const label = el('label', 'plugin-consent');
     const box = document.createElement('input');
     box.type = 'checkbox';
@@ -259,9 +273,10 @@ export function initSessionPlugins({
     });
     label.append(
       box,
-      el('span', '', '我已阅读并同意 billion-context 隐私说明：仅在本机隔离目录安装上游包，配置以 0600 权限原子写入，不修改全局 PATH，不上传会话内容到第三方。'),
+      el('span', '', '我已阅读并知晓以上四项隐私与风险告知，同意在专用隔离目录安装并启用 billion-context。'),
     );
-    return label;
+    wrap.append(list, label);
+    return wrap;
   }
 
   function toggleSwitchRow(settingKey, labelText, hintText, checked, onToggle) {
@@ -309,7 +324,9 @@ export function initSessionPlugins({
     const row = el('div', 'plugin-row');
     if (entry?.id) row.dataset.pluginMarketplaceId = entry.id;
     const isNotebooklm = entry?.id === 'notebooklm';
-    const installed = Boolean(entry?.installed || (isNotebooklm && state.plugins.some(p => p.id === 'notebooklm')));
+    const installed = isNotebooklm && state.loaded
+      ? state.plugins.some(p => p.id === 'notebooklm')
+      : Boolean(entry?.installed);
     const info = el('div', 'plugin-row-info');
     const title = el('div', 'plugin-row-title');
     title.append(el('strong', '', entry?.name || entry?.id || '未命名插件'));
@@ -330,6 +347,7 @@ export function initSessionPlugins({
       } else {
         const addBtn = el('button', 'button primary plugin-btn-sm', state.busyId === 'notebooklm-builtin' ? '添加中…' : '添加并配置');
         addBtn.type = 'button';
+        addBtn.dataset.pluginBuiltinAdd = 'notebooklm';
         addBtn.disabled = Boolean(state.busyId) || deviceMode;
         if (deviceMode) addBtn.title = '首次登录需在电脑端完成';
         addBtn.addEventListener('click', () => addBuiltinNotebooklm());
@@ -949,7 +967,9 @@ export function initSessionPlugins({
         method: 'POST',
         body: JSON.stringify({ builtin: 'notebooklm' }),
       });
+      state.tab = 'installed';
       await loadPlugins({ silent: true });
+      void loadMarketplace({ silent: true });
       toast('已添加内置插件「NotebookLM 研究助手」，请先完成风险同意与本机登录');
       endBusy(busyToken);
       await openSandboxPanel('notebooklm');
@@ -960,34 +980,6 @@ export function initSessionPlugins({
       endBusy(busyToken);
       renderPane();
     }
-  }
-
-  function buildBuiltinNotebooklmRow() {
-    const row = el('div', 'plugin-row plugin-builtin-row');
-    row.dataset.pluginId = 'notebooklm';
-    row.dataset.builtinRow = 'notebooklm';
-    const info = el('div', 'plugin-row-info');
-    const nameLine = el('div', 'plugin-row-title');
-    nameLine.append(
-      el('strong', '', 'NotebookLM 研究助手'),
-      el('span', 'status good', '带面板'),
-      el('span', 'status builtin-badge', '内置推荐'),
-    );
-    const desc = '在会话里直接调用 NotebookLM 查资料、看视频与出带引用的总结（本机专用浏览器会话）';
-    const meta = 'STDIO · 内置插件 · 个人账号仅存本机';
-    info.append(nameLine, el('div', 'plugin-row-desc', desc), el('div', 'plugin-row-meta', meta));
-    const controls = el('div', 'plugin-row-controls');
-    const addBtn = el('button', 'button primary plugin-btn-sm', state.busyId === 'notebooklm-builtin' ? '添加中…' : '添加并配置');
-    addBtn.type = 'button';
-    addBtn.dataset.pluginBuiltinAdd = 'notebooklm';
-    addBtn.disabled = Boolean(state.busyId);
-    addBtn.addEventListener('click', () => addBuiltinNotebooklm());
-    const openBtn = el('button', 'button secondary plugin-btn-sm', '打开面板');
-    openBtn.type = 'button';
-    openBtn.disabled = true;
-    controls.append(addBtn, openBtn);
-    row.append(info, controls);
-    return row;
   }
 
   function renderPluginRow(plugin) {
@@ -1212,16 +1204,17 @@ export function initSessionPlugins({
       host.replaceChildren(head, body);
       return;
     }
+    const bcInstalled = billionContextEntry();
     if (deviceMode && state.listError) {
       const error = el('p', 'plugin-empty', `无法读取插件列表，${state.listError}`);
       error.setAttribute('role', 'alert');
       body.append(error);
-    } else if (deviceMode && !state.plugins.length) {
+    } else if (deviceMode && !state.plugins.length && !bcInstalled?.installed) {
       if (!state.loaded) {
         body.append(el('p', 'plugin-empty', '正在读取插件列表…'));
       } else {
         const emptyBox = el('div', 'plugin-empty');
-        emptyBox.append(el('p', 'subtle', '当前控制台没有已启用的插件。支持一键只读导入控制台主机已有的标准 MCP 配置。'));
+        emptyBox.append(el('p', 'subtle', '当前控制台没有已启用的插件。可前往「插件市场」安装官方插件，或一键只读导入控制台主机已有的标准 MCP 配置。'));
         const cta = el('button', 'button primary plugin-btn-sm', '一键导入本机配置');
         cta.type = 'button';
         cta.dataset.pluginImportOpen = '1';
@@ -1230,17 +1223,16 @@ export function initSessionPlugins({
         body.append(emptyBox);
       }
     } else {
-      const hasBuiltin = state.plugins.some(plugin => plugin.id === 'notebooklm');
-      const bcInstalled = billionContextEntry();
       const list = el('div', 'plugin-list');
       if (bcInstalled?.installed) list.append(buildBillionContextMarketCard(bcInstalled));
-      if (!hasBuiltin && !deviceMode) list.append(buildBuiltinNotebooklmRow());
       for (const plugin of state.plugins) list.append(renderPluginRow(plugin));
-      body.append(list);
+      if (list.childNodes.length) body.append(list);
       if (!state.plugins.length) {
         const emptyBox = el('div', 'plugin-empty');
         emptyBox.append(
-          el('p', 'subtle', '下方为你的其他插件（暂未配置）。支持一键只读导入本机 Codex / Claude Code / Antigravity 的标准 MCP 配置，跨宿主通用。'),
+          el('p', 'subtle', bcInstalled?.installed
+            ? '其他标准插件（暂未配置）。支持一键只读导入本机 Codex / Claude Code / Antigravity 的标准 MCP 配置，跨宿主通用。'
+            : '暂未安装插件。可切到「插件市场」安装官方插件，或一键只读导入本机 Codex / Claude Code / Antigravity 的标准 MCP 配置，跨宿主通用。'),
         );
         const cta = el('button', 'button secondary plugin-btn-sm', '一键导入本机配置');
         cta.type = 'button';

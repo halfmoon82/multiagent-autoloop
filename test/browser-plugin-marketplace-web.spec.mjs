@@ -411,27 +411,44 @@ try {
     marketplaceTabExists: Boolean(document.querySelector('[data-plugin-tab="marketplace"]')),
     hasImportBtn: Boolean(document.querySelector('[data-plugin-import-open="1"]')),
     hasAddBtn: Boolean(document.querySelector('[data-plugin-add-open="1"]')),
-    hasNotebooklmRow: Boolean(document.querySelector('[data-builtin-row="notebooklm"]')),
+    hasNotebooklmBuiltinRow: Boolean(document.querySelector('[data-builtin-row="notebooklm"]')),
+    hasNotebooklmInstalledRow: Boolean(document.querySelector('#session-plugin-pane [data-plugin-id="notebooklm"]')),
   }));
   assert.equal(installedTabCheck.installedTabActive, 'true');
   assert.equal(installedTabCheck.marketplaceTabExists, true);
   assert.equal(installedTabCheck.hasImportBtn, true, '原有「一键导入」入口零回归');
   assert.equal(installedTabCheck.hasAddBtn, true, '原有「手动添加」入口零回归');
-  assert.equal(installedTabCheck.hasNotebooklmRow, true, '原有 NotebookLM 内置卡零回归');
+  assert.equal(installedTabCheck.hasNotebooklmBuiltinRow, false, '未安装时「已安装」页签不得再渲染 NotebookLM 内置推荐卡');
+  assert.equal(installedTabCheck.hasNotebooklmInstalledRow, false, '未安装时「已安装」页签不应出现 NotebookLM 条目');
 
   // 切到「插件市场」页签
   await page.locator('[data-plugin-tab="marketplace"]').click();
   await page.locator('[data-plugin-billion-context="1"]').waitFor();
 
-  // 5. 隐私确认门禁：未勾选时安装按钮必须禁用，勾选后才可安装
-  const consentGateBefore = await page.evaluate(() => ({
-    hasNotebooklmMarket: Boolean(document.querySelector('[data-plugin-marketplace-id="notebooklm"]')),
-    installedAttr: document.querySelector('[data-plugin-billion-context="1"]')?.dataset.installed,
-    consentChecked: Boolean(document.querySelector('[data-plugin-consent="1"]')?.checked),
-    installDisabled: Boolean(document.querySelector('[data-plugin-marketplace-install="1"]')?.disabled),
-  }));
+  // 5. 隐私确认门禁：勾选前完整展示四项风险告知且安装按钮禁用，勾选后才可安装
+  const consentGateBefore = await page.evaluate(() => {
+    const bcCard = document.querySelector('[data-plugin-billion-context="1"]');
+    const consentItems = Array.from(bcCard?.querySelectorAll('[data-plugin-consent-item]') || []).map(el => el.textContent || '');
+    return {
+      hasNotebooklmMarket: Boolean(document.querySelector('[data-plugin-marketplace-id="notebooklm"]')),
+      hasNotebooklmMarketAddBtn: Boolean(document.querySelector('[data-plugin-marketplace-id="notebooklm"] [data-plugin-builtin-add="notebooklm"]')),
+      installedAttr: bcCard?.dataset.installed,
+      consentItemsCount: consentItems.length,
+      consentText: bcCard?.textContent || '',
+      consentChecked: Boolean(document.querySelector('[data-plugin-consent="1"]')?.checked),
+      installDisabled: Boolean(document.querySelector('[data-plugin-marketplace-install="1"]')?.disabled),
+    };
+  });
   assert.equal(consentGateBefore.hasNotebooklmMarket, true, '插件市场应包含 NotebookLM 官方条目');
+  assert.equal(consentGateBefore.hasNotebooklmMarketAddBtn, true, '插件市场 NotebookLM 条目应提供添加并配置入口');
   assert.equal(consentGateBefore.installedAttr, '0');
+  assert.equal(consentGateBefore.consentItemsCount, 4, '勾选前应完整展示四项风险告知');
+  assert.match(consentGateBefore.consentText, /明文缓存/, '同意文案必须告知本机明文缓存');
+  assert.match(consentGateBefore.consentText, /强制关闭上游自动更新/, '同意文案必须告知强制关闭上游自动更新');
+  assert.match(consentGateBefore.consentText, /不覆盖本机已有/, '同意文案必须告知专用隔离目录不覆盖本机已有命令');
+  assert.match(consentGateBefore.consentText, /缓存复用/, '同意文案必须告知压缩会打断缓存复用');
+  assert.match(consentGateBefore.consentText, /短会话未必省额度/, '同意文案必须告知短会话未必省额度');
+  assert.match(consentGateBefore.consentText, /回退.*直连|自动回退直连/, '同意文案必须告知代理异常自动回退直连');
   assert.equal(consentGateBefore.consentChecked, false);
   assert.equal(consentGateBefore.installDisabled, true, '未勾选隐私同意必须禁用安装按钮');
 
