@@ -4,7 +4,7 @@
 
 **按量续测已完成：Claude 单次合成长会话中，计入外部摘要调用与缓存分项后，成功请求已上报 Token 从 949811 降至 686846，减少 262965（27.69%），压缩后三个事实均正确召回。实际金额节省仍未定论，不建议据本报告发正式版。** Antigravity 的现有按量 Gemini 路径绕过压缩代理；Claude 插件手动压缩尝试被拒绝/无操作，未完成成功折叠验收。两宿主门禁尚未齐备。
 
-初测报告 [PR #1476](https://github.com/halfmoon82/multiagent-autoloop/pull/1476) 已合入。之后主人明确纠正本机使用按量计费，并同意继续测 Token 节省；本次沿用现有中转凭据、隔离安装和工作区补测，没有要求恢复订阅登录。**第 1–6 节保留初测当时的历史观测，其中的“未测”和续接限制不代表当前状态；最新结果以第 7 节为准。**
+初测报告 [PR #1476](https://github.com/halfmoon82/multiagent-autoloop/pull/1476) 已合入。之后主人明确纠正本机使用按量计费，并同意继续测 Token 节省；本次沿用现有中转凭据、隔离安装和工作区补测，没有要求恢复订阅登录。**第 1–8 节保留各轮历史观测；最新修复结论以第 9 节为准：Antigravity 因 SSE 注释不兼容如实降级直连，没有完成 Gemini 压缩省额度验收。**
 
 - 任务依据：[Spec §6.2](plugin-marketplace-spec.md#62-上线前真机省额度自测门禁开发合并后正式发版前由我们执行并经主人拍板)、[PRD §0、§6](plugin-marketplace-prd.md)。本轮事件转述卡片 636 已批准只测 Claude Code 与 Antigravity。
 - 基线提交：`e1b3317ef60a5171c5278a6b2032a73d42dc0be5`；分支：`feat/billion-context-selftest`。
@@ -356,3 +356,19 @@ Claude CLI 累计价目估算为 1.384488535 USD，实际总账单未知。首�
 | `npm-test.log`（全量中断） | `d918e9ba470ea1e3ceb17a02b5aa13e7756e2acf5f40009f13538807fadbfdab` |
 
 复核命令：`node .tmp/agy-url-probe.mjs`（纯本地）、`node .tmp/paid-selftest.mjs agy-wiring-fixed-smoke`、`node .tmp/paid-selftest.mjs agy-wiring-long`、`node .tmp/analyze-agy-wiring.mjs`。这些辅助脚本由授权的上轮材料复制后在本工作树调整，不作为通用产品模块提交；长测出现空成功后应立即停止，不继续追求付费成功样本。本地辅助算力网关两次断开且无残留修改后，由主 Agent 接手实现与终验。
+
+## 9. PR #1478 返工：SSE 不兼容与如实降级
+
+独立审阅在提交 `0dbd6f47` 的评论中定位了 §8.3 空正文的原因：代理输出 `: bili-keepalive` 后约 8ms，agy 日志即报 `iterateResponseStream: invalid stream chunk: : bili-keepalive` 并断开。CLI 仍报成功，不能作为正文完整的证据。§8 的短请求成功仅证明当时短链路连通，不代表长会话兼容。
+
+本轮检查隔离安装的 billion-context `0.1.219`：`beginStreamKeepalive` 受 `BILI_STREAM_KEEPALIVE_MS` 控制，但 `beginPreflightHold` 独立写 `: bili-preflight`，随后每 15 秒再写注释；其计时器始终按 `preflightHoldGraceMs()` 启动，`BILI_PREFLIGHT_HOLD_MS=0` 会立即触发，并不能禁用。仅为 Gemini 单独开实例并关闭普通保活无法消除所有注释路径，因此按返工契约采用降级方案，不修改上游包或全局保活策略。
+
+现行为：启用插件且代理健康时，Antigravity 仍返回 `wired:false`、`degraded:true` 与 SSE 不兼容原因，原样保留 Gemini 和 Cloud Code 的环境，既不改道也不注入会话头。当前接线入口不知道 CLI 最终选择的 provider，因此整次 Antigravity 接线均降级，包括 Cloud Code；不声称 Cloud Code 仍获得压缩。Claude/Codex 沿用原有代理与保活。代理未启动、地址无效、绑定不一致等已有失败原因继续保留；关闭插件时仍按关闭状态返回。
+
+回归先 RED：本地假代理在 20ms 后发保活注释，严格 SSE 解析报出 `invalid stream chunk: : bili-keepalive`。最小降级实现后 GREEN：本地上游分别在首字节前和流中静默 80ms（超过替身保活阈值），返回完整正文；不兼容代理命中为 0，并断言两种注释均被严格解析器拒绝。此测试为可重复的本地协议替身，不是 Go 客户端或真实压缩验收。
+
+本轮不再做付费调用。Gemini 连续压缩响应、自动折叠、关键记忆和净节省仍未验收；未重启控制台、部署、发布或修改全局配置。辅助算力两次网关断开且回滚核查无残留后，由主 Agent 完成实现和验证。
+
+本轮验证：`env TMPDIR="$PWD/.tmp" node --test test/billion-context-runtime.test.mjs test/plugin-marketplace-api.test.mjs test/session-context-compact.test.mjs test/session-plugins.test.mjs` 为 142/142、0 失败；台账关联的 `env TMPDIR="$PWD/.tmp" npm test -- test/session-plugins.test.mjs test/notebooklm-engine.test.mjs test/harmony-integration-rework.test.mjs test/desktop-device-routing.test.mjs` 为 46/46、0 失败。`git diff --check` 无异常，台账检查触碰的四条 active 条目均有有效豁免，待独立 reviewer 确认理由。未改 UI 或响应头，未跑浏览器回归。
+
+本地全量命令 `env TMPDIR="$PWD/.tmp" GIT_CEILING_DIRECTORIES="$PWD/.tmp" npm test` 仍出现项目发现与 DAG 镜像夹具失败，不能声称全量绿；`.tmp/package.json` 已声明 CommonJS。至少夹具绝对路径仍含 `.worktrees`，与项目过滤规则冲突；其余失败不统称同一原因。原始日志保留于本工作树 `.tmp/rework-npm-test.log`，推送后的精确 head CI 结果记录在 PR 验证段，旧 head 的 CI 成功不算本轮完成证据。

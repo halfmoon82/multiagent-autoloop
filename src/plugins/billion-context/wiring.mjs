@@ -321,6 +321,9 @@ export function buildSessionWiring({
     if (!reason && (!proxyInfo?.geminiUpstreamUrl || geminiUpstream !== proxyInfo.geminiUpstreamUrl)) {
       reason = 'Antigravity Gemini 上游未确认绑定到代理，已降级直连';
     }
+    // 0.1.219 的流保活与 preflight hold 均会输出 Go 客户端不接受的 SSE 注释；
+    // BILI_STREAM_KEEPALIVE_MS=0 只能关闭前者，provider 未知时整次接线保持直连。
+    reason ||= 'Antigravity Gemini 不兼容代理 SSE 保活注释（含 preflight），已降级直连';
     if (reason) return {
       wired: false, degraded: true, degradedReason: reason,
       env: buildDirectEnv(baseEnv), proxyConfig: null, host: normalizedHost,
