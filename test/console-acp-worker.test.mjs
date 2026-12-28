@@ -1372,6 +1372,9 @@ function writeBillionContextConfig(pluginDir, overrides = {}) {
 
 function makeBackgroundWorkerFixture(t, { configOverrides = {}, proxyStatus = null } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'console-worker-bc-live-'));
+  const userCodexHome = path.join(root, 'user-codex');
+  mkdirSync(userCodexHome, { recursive: true });
+  writeFileSync(path.join(userCodexHome, 'config.toml'), 'model_provider = "relay"\n[model_providers.relay]\nname = "Relay"\nbase_url = "https://api.openai.com/v1"\nwire_api = "responses"\n');
   execFileSync('git', ['init', root], { stdio: 'ignore' });
   const pluginDir = path.join(root, 'plugins', 'billion-context');
   writeBillionContextConfig(pluginDir, configOverrides);
@@ -1383,6 +1386,8 @@ function makeBackgroundWorkerFixture(t, { configOverrides = {}, proxyStatus = nu
   const spawnEnvs = [];
   const manager = new SchedulingSessionManager({
     cwd: root, archiveRoot: root, hubScheduling: false, backgroundWorker: true,
+    userCodexHome,
+    env: { ...process.env, HOME: root, CODEX_HOME: userCodexHome },
     spawnFn: (_p, _a, options) => { spawnEnvs.push(options?.env || {}); return fakeAcp({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '后台完成' } }] }).child; },
   });
   // 独立后台 worker 进程：config 不带 sessionPlugins，ConsoleWorkerRequests 必须自建接线服务
@@ -1476,6 +1481,9 @@ test('P2-1 回归：真实后台 worker 启用 billion-context 时收到 SIGTERM
   const root = mkdtempSync(path.resolve('test-results/hub-worker-bc-sigterm-'));
   const project = path.join(root, 'project');
   mkdirSync(project, { recursive: true });
+  const userCodexHome = path.join(root, 'user-codex');
+  mkdirSync(userCodexHome, { recursive: true });
+  writeFileSync(path.join(userCodexHome, 'config.toml'), 'model_provider = "relay"\n[model_providers.relay]\nname = "Relay"\nbase_url = "https://api.openai.com/v1"\nwire_api = "responses"\n');
   execFileSync('git', ['init', project], { cwd: root, stdio: 'ignore' });
   const pluginDir = path.join(root, 'plugins', 'billion-context');
   writeBillionContextConfig(pluginDir);
@@ -1537,7 +1545,7 @@ setInterval(() => {}, 1000);
   const worker = spawn(process.execPath, ['scripts/hub-acp-worker.mjs', root, JSON.stringify(turn)], {
     cwd: path.resolve('.'),
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, AGENT_AUTOLOOP_HOME: '', AUTOLOOP_CONSOLE_PORT: '1', AUTOLOOP_PROJECT_ROOTS: '' },
+    env: { ...process.env, HOME: root, CODEX_HOME: userCodexHome, AGENT_AUTOLOOP_HOME: '', AUTOLOOP_CONSOLE_PORT: '1', AUTOLOOP_PROJECT_ROOTS: '' },
   });
   let stdout = '';
   let stderr = '';

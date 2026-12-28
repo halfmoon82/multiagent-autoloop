@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { prepareSessionCodexHome } from '../src/session-codex-home.mjs';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import { Readable } from 'node:stream';
@@ -241,6 +242,13 @@ describe('Antigravity loopback SSE filter', () => {
 // Spec §6.1：全部测试只在临时目录操作，绝不使用真实用户家目录。
 function makeTempDir() {
   return mkdtempSync(path.join(tmpdir(), 'billion-context-test-'));
+}
+
+function codexEnv(env = {}) {
+  const user = makeTempDir(); const target = makeTempDir();
+  const upstream = env.OPENAI_BASE_URL || 'https://api.openai.com/v1';
+  writeFileSync(path.join(user, 'config.toml'), `model_provider = "relay"\n[model_providers.relay]\nname = "Relay"\nbase_url = "${upstream}"\nwire_api = "responses"\n`);
+  return { ...env, CODEX_HOME: prepareSessionCodexHome({ targetDir: target, userCodexHome: user }) };
 }
 
 /**
@@ -814,7 +822,7 @@ describe('billion-context 跨宿主接线', () => {
       sessionKind: 'userSession',
       proxyHealth: { status: 'healthy' },
       proxyInfo: { host: '127.0.0.1', port: 8080, sessionId: 'sess-1' },
-      baseEnv: {},
+      baseEnv: codexEnv(),
     });
 
     assert.equal(result.wired, true);
@@ -1066,7 +1074,7 @@ describe('billion-context 跨宿主接线', () => {
       config: baseConfig,
       proxyHealth: { status: 'healthy' },
       proxyInfo: { host: '127.0.0.1', port: 8080 },
-      baseEnv: {},
+      baseEnv: codexEnv(),
     });
 
     assert.equal(results.length, 3);
@@ -1081,11 +1089,11 @@ describe('billion-context 跨宿主接线', () => {
       config: baseConfig,
       sessionKind: 'userSession',
       proxyHealth: { status: 'healthy' },
-      proxyInfo: { host: '127.0.0.1', port: 8080 },
-      baseEnv: {
+      proxyInfo: { host: '127.0.0.1', port: 8080, sessionId: 'relay-test' },
+      baseEnv: codexEnv({
         OPENAI_BASE_URL: 'https://original-relay.example.com',
         ANTHROPIC_API_KEY: 'sk-test',
-      },
+      }),
     });
 
     assert.equal(result.wired, true);
@@ -1136,7 +1144,7 @@ describe('billion-context 集成流程', () => {
         sessionKind: 'userSession',
         proxyHealth: { status: 'healthy' },
         proxyInfo: { host: '127.0.0.1', port: 8080, sessionId: 'test-session' },
-        baseEnv: {},
+        baseEnv: codexEnv(),
       });
 
       assert.equal(wiring.wired, true);
@@ -1801,7 +1809,7 @@ describe('billion-context manager 返工（P1/P2 阻断项）', () => {
     // 无自定义地址 → 各宿主官方默认上游
     const codex = buildSessionWiring({
       host: 'codex', config: cfg, sessionKind: 'userSession',
-      proxyHealth: healthy, proxyInfo, baseEnv: {},
+      proxyHealth: healthy, proxyInfo, baseEnv: codexEnv(),
     });
     assert.equal(codex.wired, true);
     assert.equal(
@@ -1906,7 +1914,7 @@ describe('billion-context manager 返工（P1/P2 阻断项）', () => {
     try {
       await manager.start();
       const health = manager.getHealth();
-      const baseEnv = { OPENAI_BASE_URL: 'https://my-relay.example/v1', KEEP_ME: 'yes' };
+      const baseEnv = codexEnv({ OPENAI_BASE_URL: 'https://my-relay.example/v1', KEEP_ME: 'yes' });
       const w = buildSessionWiring({
         host: 'codex',
         config: { ...defaultConfig(), installed: true, enabled: true, applyToUserSessions: true },

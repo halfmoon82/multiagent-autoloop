@@ -1,12 +1,49 @@
 import { fixtureProject } from './session-project-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, lstatSync, existsSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, lstatSync, existsSync, symlinkSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { prepareSessionCodexHome, defaultUserCodexHome } from '../src/session-codex-home.mjs';
 import { fakeAcp } from './fake-acp.mjs';
+import { buildSessionWiring } from '../src/plugins/billion-context/wiring.mjs';
+
+for (const [backgroundWorker, use] of [[false, 'codex'], [true, 'codex'], [true, 'acp']]) {
+  test(`Codex proxy uses the effective dedicated home and isolates session headers (background=${backgroundWorker}, use=${use})`, async t => {
+    const user = userHome({ config: USER_CONFIG.replace('wire_api = "responses"', 'wire_api = "responses"\nenv_key = "RELAY_KEY"\nhttp_headers = { "X-Tenant" = "keep" }') });
+    const target = tmp(); const spawns = [];
+    const manager = new SchedulingSessionManager({ hubScheduling: false, backgroundWorker,
+      codexHomeDir: target, userCodexHome: user,
+      billionContextWiring: input => buildSessionWiring({ host: input.host,
+        config: { installed: true, enabled: true, applyToUserSessions: true, applyToBackgroundTasks: true },
+        sessionKind: input.sessionKind, proxyHealth: { status: 'healthy' },
+        proxyInfo: { port: 18787, sessionId: input.sessionId }, baseEnv: input.env }),
+      spawnFn: (_cmd, _args, { env }) => {
+        spawns.push({ env, config: readFileSync(path.join(env.CODEX_HOME, 'config.toml'), 'utf8') });
+        return fakeAcp().child;
+      },
+    });
+    t.after(() => manager.dispose());
+    await Promise.all(['proxy-a', 'proxy-b'].map(project => manager.start({ kind: 'normal', project: fixtureProject(project), prompt: 'probe',
+      workerLaunch: use === 'acp' ? { platform: 'codex', use: 'acp', command: ['/fixture/acp'] } : null })));
+    assert.notEqual(spawns[0].env.CODEX_HOME, spawns[1].env.CODEX_HOME);
+    for (const name of ['sessions', 'archived_sessions']) {
+      const shared = path.join(target, name);
+      assert.equal(realpathSync(path.join(spawns[0].env.CODEX_HOME, name)), realpathSync(shared));
+      assert.equal(realpathSync(path.join(spawns[1].env.CODEX_HOME, name)), realpathSync(shared));
+    }
+    for (const { config } of spawns) {
+      assert.match(config, /base_url = "http:\/\/127\.0\.0\.1:18787\/bili\/http:\/\/127\.0\.0\.1:15723\/coding\/v1"/);
+      assert.match(config, /"x-acp-session"\s*=/);
+      assert.match(config, /"X-Tenant" = "keep"/);
+      assert.match(config, /env_key = "RELAY_KEY"/);
+      assert.match(config, /^approval_policy = "on-request"$/m);
+    }
+    assert.notEqual(spawns[0].config.match(/"x-acp-session"\s*=\s*"([^"]+)"/)[1], spawns[1].config.match(/"x-acp-session"\s*=\s*"([^"]+)"/)[1]);
+    assert.equal(readFileSync(path.join(user, 'config.toml'), 'utf8').includes('/bili/'), false);
+  });
+}
 
 test('parallel Codex model launches keep independent effective configs', async t => {
   const user = userHome(); const target = tmp(); const environments = [];
@@ -19,6 +56,29 @@ test('parallel Codex model launches keep independent effective configs', async t
   for (const [i, model] of ['model-a', 'model-b'].entries()) {
     assert.match(readFileSync(path.join(environments[i].CODEX_HOME, 'config.toml'), 'utf8'), new RegExp(`^model = "${model}"$`, 'm'));
   }
+});
+
+test('worker resume reuses an old model-specific Codex home when its session record is present', async t => {
+  const user = userHome();
+  const target = path.join(mkdtempSync(path.join(tmpdir(), 'legacy-codex-home-')), 'codex-home');
+  const oldHome = path.join(target, 'model-legacyhash');
+  const oldSessions = path.join(oldHome, 'sessions', '2026', '12', '28');
+  mkdirSync(oldSessions, { recursive: true });
+  writeFileSync(path.join(oldSessions, 'rollout-legacy-session.jsonl'), '{"session_id":"legacy-session"}\n');
+  const fake = fakeAcp({ loadSession: true });
+  let seenEnv = null;
+  const manager = new SchedulingSessionManager({
+    cwd: fixtureProject('resume'), codexHomeDir: target, userCodexHome: user,
+    billionContextWiring: input => buildSessionWiring({ host: input.host,
+      config: { installed: false, enabled: false }, sessionKind: input.sessionKind, baseEnv: input.env }),
+    spawnFn: (_command, _args, options) => { seenEnv = options.env; return fake.child; },
+  });
+  t.after(() => manager.dispose());
+  await manager.start({ kind: 'normal', project: fixtureProject('resume'), prompt: 'resume',
+    workerLaunch: { platform: 'codex', use: 'codex', model: 'new-model', command: ['/fixture/acp'] },
+    workerResume: 'legacy-session' });
+  assert.equal(seenEnv.CODEX_HOME, oldHome);
+  assert.equal(realpathSync(path.join(seenEnv.CODEX_HOME, 'sessions')), realpathSync(path.join(oldHome, 'sessions')));
 });
 
 const USER_CONFIG = `model = "kimi-for-coding"
