@@ -7,7 +7,7 @@
 //    NotebookLM 提示、billion-context 安装与开关、普通会话圆环与弹层压缩、调度会话隐藏圆环。
 // 守门：test/browser-atomic-lint.test.mjs —— 不用 locator 两步式 API，DOM/几何测量全部单个 page.evaluate。
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +37,36 @@ async function clickIn(page, selector) {
     if (!el) throw new Error(`missing element: ${sel}`);
     el.click();
   }, selector);
+}
+// 市场操作期间按钮会整卡重建并禁用：等到控件可用（及文案匹配）的同一瞬间在页面内点击，避免点击落在 disabled 上丢失。
+async function clickEnabled(page, selector, text = '') {
+  await page.waitForFunction(([sel, expected]) => {
+    const el = document.querySelector(sel);
+    if (!el || el.disabled || !el.textContent.includes(expected)) return false;
+    el.click();
+    return true;
+  }, [selector, text], { timeout: 10_000 });
+}
+// 隐私告知四条须与网页端 BILLION_CONTEXT_DISCLOSURES 逐字一致、可见且不横向溢出。
+async function assertDisclosures(page, cardSelector, itemSelector, label) {
+  const source = readFileSync(new URL('../public/session-plugins.mjs', import.meta.url), 'utf8');
+  const block = source.match(/BILLION_CONTEXT_DISCLOSURES = \[([\s\S]*?)\];/)?.[1] || '';
+  const expected = [...block.matchAll(/'([^']+)'/g)].map(match => match[1]);
+  assert.equal(expected.length, 4, '网页端告知口径应为四条');
+  const actual = await page.evaluate(([cardSel, itemSel]) => {
+    const card = document.querySelector(cardSel);
+    const items = [...card.querySelectorAll(itemSel)];
+    return {
+      texts: items.map(item => item.textContent),
+      visible: items.every(item => item.getClientRects().length > 0),
+      fits: items.every(item => item.scrollWidth <= item.clientWidth && item.getBoundingClientRect().right <= innerWidth),
+      cardText: card.textContent,
+    };
+  }, [cardSelector, itemSelector]);
+  assert.deepEqual(actual.texts, expected, `${label}四条隐私告知与网页端一致`);
+  assert.equal(actual.visible, true, `${label}隐私告知可见`);
+  assert.equal(actual.fits, true, `${label}隐私告知 390 宽不溢出`);
+  assert.doesNotMatch(actual.cardText, /远程代理/, `${label}不得误称内容发往远程代理`);
 }
 async function waitForIn(page, selector, label) {
   await page.waitForFunction(sel => Boolean(document.querySelector(sel)), selector, { timeout: 10_000 });
@@ -183,7 +213,7 @@ async function runMobileMarketplacePart() {
     );
 
     // 切到插件市场
-    await clickIn(page, '.sessions-plugin-dialog [data-tab="marketplace"]');
+    await clickEnabled(page, '.sessions-plugin-dialog [data-tab="marketplace"]');
     await waitForIn(page, '.sessions-plugin-dialog [data-plugin-card="notebooklm"]', '市场页签渲染 NotebookLM 卡');
     assert.equal(
       await page.evaluate(() => document.querySelector('.sessions-plugin-dialog [data-tab="marketplace"]')?.getAttribute('aria-selected')),
@@ -191,7 +221,7 @@ async function runMobileMarketplacePart() {
     );
 
     // NotebookLM：点击安装只出电脑端登录引导，绝不发安装请求
-    await clickIn(page, '.sessions-plugin-dialog [data-plugin-install="notebooklm"]');
+    await clickEnabled(page, '.sessions-plugin-dialog [data-plugin-install="notebooklm"]');
     await waitForIn(page, '.sessions-plugin-dialog [data-desktop-login-hint]', 'NotebookLM 电脑登录引导可见');
     assert.match(
       await page.evaluate(() => document.querySelector('.sessions-plugin-dialog [data-desktop-login-hint]')?.textContent || ''),
@@ -204,12 +234,13 @@ async function runMobileMarketplacePart() {
       await page.evaluate(() => document.querySelector('.sessions-plugin-dialog [data-plugin-install="billion-context"]')?.disabled),
       true, '未勾选隐私同意时安装按钮禁用',
     );
-    await clickIn(page, '.sessions-plugin-dialog [data-plugin-consent]');
+    await assertDisclosures(page, '.sessions-plugin-dialog [data-plugin-card="billion-context"]', '[data-plugin-disclosure]', '手机端');
+    await clickEnabled(page, '.sessions-plugin-dialog [data-plugin-consent]');
     assert.equal(
       await page.evaluate(() => document.querySelector('.sessions-plugin-dialog [data-plugin-install="billion-context"]')?.disabled),
       false, '勾选同意后安装按钮可用',
     );
-    await clickIn(page, '.sessions-plugin-dialog [data-plugin-install="billion-context"]');
+    await clickEnabled(page, '.sessions-plugin-dialog [data-plugin-install="billion-context"]');
     await waitNode(() => pluginRequests.some(item => item.method === 'POST' && item.path.endsWith('/billion-context/install')), 'billion-context 安装请求发出');
     assert.deepEqual(pluginRequests.find(item => item.path.endsWith('/install')).body, { consentAccepted: true }, '安装请求带隐私同意标记');
     await waitForIn(page, '.sessions-plugin-dialog [data-plugin-card="billion-context"][data-installed="true"]', '安装后回读为已安装态');
@@ -234,21 +265,21 @@ async function runMobileMarketplacePart() {
     );
 
     // 直接在已安装页签操作三级开关：点「启用上下文代理」→ PATCH settings {enabled:false}
-    await clickIn(page, '.sessions-plugin-dialog [data-plugin-setting="enabled"]');
+    await clickEnabled(page, '.sessions-plugin-dialog [data-plugin-setting="enabled"]');
     await waitNode(() => pluginRequests.some(item => item.method === 'PATCH' && item.path.endsWith('/settings') && item.body.enabled === false), '三级开关 PATCH 发出');
     // 重启代理 → POST restart
-    await clickIn(page, '.sessions-plugin-dialog [data-plugin-restart="billion-context"]');
+    await clickEnabled(page, '.sessions-plugin-dialog [data-plugin-restart="billion-context"]');
     await waitNode(() => pluginRequests.some(item => item.method === 'POST' && item.path.endsWith('/billion-context/restart')), '重启请求发出');
     // 卸载两步内联确认：卸载 → 确认卸载 → DELETE
-    await clickIn(page, '.sessions-plugin-dialog [data-plugin-uninstall="billion-context"]');
+    await clickEnabled(page, '.sessions-plugin-dialog [data-plugin-uninstall="billion-context"]');
     await page.waitForFunction(() => document.querySelector('.sessions-plugin-dialog [data-plugin-uninstall="billion-context"]')?.textContent?.includes('确认卸载'), null, { timeout: 10_000 });
-    await clickIn(page, '.sessions-plugin-dialog [data-plugin-uninstall="billion-context"]');
+    await clickEnabled(page, '.sessions-plugin-dialog [data-plugin-uninstall="billion-context"]', '确认卸载');
     await waitNode(() => pluginRequests.some(item => item.method === 'DELETE' && item.path.endsWith('/billion-context')), '卸载 DELETE 发出');
-    await clickIn(page, '.sessions-plugin-dialog [data-tab="marketplace"]');
+    await clickEnabled(page, '.sessions-plugin-dialog [data-tab="marketplace"]');
     await waitForIn(page, '.sessions-plugin-dialog [data-plugin-card="billion-context"][data-installed="false"]', '卸载后市场回读为未安装态');
 
     // 切回已安装页签
-    await clickIn(page, '.sessions-plugin-dialog [data-tab="installed"]');
+    await clickEnabled(page, '.sessions-plugin-dialog [data-tab="installed"]');
     assert.equal(
       await page.evaluate(() => document.querySelector('.sessions-plugin-dialog [data-tab="installed"]')?.getAttribute('aria-selected')),
       'true', '可切回已安装页签',
@@ -465,6 +496,7 @@ async function runHarmonyMarketplacePart() {
     await clickIn(page, '#session-plugins-entry');
     await waitForIn(page, '#session-plugin-pane:not([hidden])', '鸿蒙插件面板打开');
     await waitForIn(page, '[data-harmony-plugin-tabs]', '鸿蒙双页签栏挂载');
+    await page.waitForFunction(() => document.querySelector('[data-harmony-plugin-tabs]')?.getBoundingClientRect().height > 0, null, { timeout: 10_000 });
     // 鸿蒙插件面板只显示 1 套可见页签栏：Web 层 [role=tablist] 页签栏在鸿蒙壳下被隐藏，不出现两排页签栏
     const harmonySingleTabBar = await page.evaluate(() => {
       const visibleBars = [...document.querySelectorAll('#session-plugin-pane [data-harmony-plugin-tabs], #session-plugin-pane .session-plugin-tabs')]
@@ -510,13 +542,14 @@ async function runHarmonyMarketplacePart() {
     await assertNoOverflow('鸿蒙插件面板 390x844');
 
     // ---- 市场内容：NotebookLM 提示 + billion-context 同意/安装/开关/重启/卸载 ----
-    await clickIn(page, 'button[data-harmony-plugin-tab="marketplace"]');
+    await clickEnabled(page, 'button[data-harmony-plugin-tab="marketplace"]');
     await waitForIn(page, '[data-harmony-plugin-card="notebooklm"]', '回到市场页签');
-    await clickIn(page, '[data-harmony-market-action="notebooklm-hint"]');
+    await clickEnabled(page, '[data-harmony-market-action="notebooklm-hint"]');
     await waitForIn(page, '[data-harmony-notebooklm-hint]', 'NotebookLM 电脑登录提示可见');
 
-    await clickIn(page, 'input[data-harmony-market-setting="consent"]');
-    await clickIn(page, '[data-harmony-market-action="billion-install"]');
+    await assertDisclosures(page, '[data-harmony-plugin-card="billion-context"]', '[data-harmony-billion-disclosure]', '鸿蒙端');
+    await clickEnabled(page, 'input[data-harmony-market-setting="consent"]');
+    await clickEnabled(page, '[data-harmony-market-action="billion-install"]');
     await waitNode(() => harmonyRequests.some(item => item.action === 'install'), '鸿蒙 billion-context 安装请求发出');
     assert.deepEqual(harmonyRequests.find(item => item.action === 'install').body, { consentAccepted: true }, '鸿蒙安装请求带隐私同意标记');
     await waitForIn(page, 'input[data-harmony-market-setting="enabled"]', '安装后出现三级开关');
@@ -525,11 +558,11 @@ async function runHarmonyMarketplacePart() {
       /运行中/, '仅返回 proxyHealth.status=healthy 时鸿蒙已安装 billion 卡显示运行中',
     );
 
-    await clickIn(page, 'input[data-harmony-market-setting="enabled"]');
+    await clickEnabled(page, 'input[data-harmony-market-setting="enabled"]');
     await waitNode(() => harmonyRequests.some(item => item.action === 'settings' && item.body.enabled === false), '鸿蒙三级开关 PATCH 发出');
-    await clickIn(page, '[data-harmony-market-action="billion-restart"]');
+    await clickEnabled(page, '[data-harmony-market-action="billion-restart"]');
     await waitNode(() => harmonyRequests.some(item => item.action === 'restart'), '鸿蒙重启请求发出');
-    await clickIn(page, '[data-harmony-market-action="billion-uninstall"]');
+    await clickEnabled(page, '[data-harmony-market-action="billion-uninstall"]');
     await waitNode(() => harmonyRequests.some(item => item.action === 'uninstall'), '鸿蒙卸载 DELETE 发出');
     await waitForIn(page, 'input[data-harmony-market-setting="consent"]', '卸载后回到未安装同意态');
 

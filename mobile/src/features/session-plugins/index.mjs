@@ -18,6 +18,13 @@ const BILLION_SETTING_LABELS = Object.freeze({
   applyToUserSessions: '普通 / 设计会话',
   applyToBackgroundTasks: '后台 / 调度任务',
 });
+// 隐私告知四条：逐字对齐 public/session-plugins.mjs 的 BILLION_CONTEXT_DISCLOSURES（分包不可 import）。
+const BILLION_CONTEXT_DISCLOSURES = Object.freeze([
+  '本机明文缓存：完整对话仅在主机本机明文缓存，不上传至 NoMoTo 云端或第三方；配置以 0600 权限原子写入。',
+  '隔离安装与更新控制：原样装入 NoMoTo 专用隔离目录，不修改全局 PATH、不覆盖本机已有 bili 等命令，并强制关闭上游自动更新。',
+  '缓存复用说明：触发压缩会打断一次上游缓存复用，短会话未必省额度（主要面向长会话自动减压）。',
+  '故障兜底：本机压缩代理异常或不可达时自动回退直连，不阻塞会话与后台任务。',
+]);
 const HEALTH_LABELS = Object.freeze({
   healthy: '运行正常', degraded: '部分可用', unhealthy: '不可用', starting: '启动中', unknown: '未知',
 });
@@ -533,8 +540,14 @@ export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entr
       box.addEventListener('change', () => { consentAccepted = box.checked; sync(); });
       wrap.append(node('label', { className: 'sessions-plugin-consent' }, [
         box,
-        node('span', { text: '我已阅读并同意 billion-context 的隐私说明：它会以本地运行时代理方式参与会话上下文的读取与折叠。' }),
+        node('span', { text: '我已阅读并同意 billion-context 的隐私说明：' }),
       ]));
+      wrap.append(node('ul', {
+        className: 'hint sessions-plugin-disclosure-list',
+      }, BILLION_CONTEXT_DISCLOSURES.map(item => node('li', {
+        text: item,
+        attrs: { 'data-plugin-disclosure': '1' },
+      }))));
       const tip = node('p', { className: 'hint', attrs: { role: 'status', 'data-consent-tip': '1' } });
       const install = node('button', {
         text: '安装', attrs: { type: 'button', 'data-plugin-install': BILLION_CONTEXT_ID },

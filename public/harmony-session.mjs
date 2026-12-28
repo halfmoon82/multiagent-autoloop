@@ -1115,6 +1115,24 @@ export function createHarmonySession({
     return card;
   }
 
+  // 隐私告知四条：逐字对齐 public/session-plugins.mjs 的 BILLION_CONTEXT_DISCLOSURES（分包不可 import）。
+  const BILLION_CONTEXT_DISCLOSURES = [
+    '本机明文缓存：完整对话仅在主机本机明文缓存，不上传至 NoMoTo 云端或第三方；配置以 0600 权限原子写入。',
+    '隔离安装与更新控制：原样装入 NoMoTo 专用隔离目录，不修改全局 PATH、不覆盖本机已有 bili 等命令，并强制关闭上游自动更新。',
+    '缓存复用说明：触发压缩会打断一次上游缓存复用，短会话未必省额度（主要面向长会话自动减压）。',
+    '故障兜底：本机压缩代理异常或不可达时自动回退直连，不阻塞会话与后台任务。',
+  ];
+
+  function billionDisclosureList() {
+    const list = el('ul', 'harmony-plugin-disclosure-list');
+    for (const itemText of BILLION_CONTEXT_DISCLOSURES) {
+      const li = el('li', '', itemText);
+      li.dataset.harmonyBillionDisclosure = '1';
+      list.append(li);
+    }
+    return list;
+  }
+
   function renderBillionCard(entry) {
     const card = el('div', 'harmony-plugin-card');
     card.dataset.harmonyPluginCard = 'billion-context';
@@ -1130,9 +1148,9 @@ export function createHarmonySession({
       box.dataset.harmonyMarketSetting = 'consent';
       box.disabled = marketBusy;
       const text = el('span', 'harmony-plugin-consent-text');
-      text.textContent = '我已知悉隐私说明：会话内容将发送至远程代理处理，同意安装 billion-context';
+      text.textContent = '我已知悉以下隐私说明，同意安装 billion-context';
       consent.append(box, text);
-      card.append(consent);
+      card.append(consent, billionDisclosureList());
       const install = marketActionButton('远程安装', 'billion-install', '', 'harmony-plugin-btn-install');
       install.disabled = marketBusy || !billionConsent;
       const actions = el('div', 'harmony-plugin-card-actions');
@@ -1249,6 +1267,7 @@ export function createHarmonySession({
     if (showMarket) renderHarmonyPluginMarket();
   }
 
+  // 置忙后须立即重绘禁用控件，否则按钮看似可点、点击却被忙碌守卫静默吞掉。
   async function runMarketAction(key, value) {
     if (marketBusy) return;
     if (key === 'refresh') {
@@ -1264,6 +1283,7 @@ export function createHarmonySession({
       if (!billionConsent) return;
       marketBusy = true;
       marketError = '';
+      renderHarmonyPluginMarket();
       try {
         await api('/api/session-plugins/billion-context/install', {
           method: 'POST',
@@ -1284,6 +1304,7 @@ export function createHarmonySession({
     if (key === 'billion-restart' || key === 'billion-uninstall') {
       marketBusy = true;
       marketError = '';
+      renderHarmonyPluginMarket();
       try {
         if (key === 'billion-restart') {
           await api('/api/session-plugins/billion-context/restart', {
@@ -1315,6 +1336,7 @@ export function createHarmonySession({
     if (marketBusy) return;
     marketBusy = true;
     marketError = '';
+    renderHarmonyPluginMarket();
     try {
       await api('/api/session-plugins/billion-context/settings', {
         method: 'PATCH',

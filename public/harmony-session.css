@@ -167,6 +167,7 @@ html[data-shell="harmony"] .harmony-plugin-hint{padding:6px 8px;border-radius:8p
 html[data-shell="harmony"] .harmony-plugin-consent,html[data-shell="harmony"] .harmony-plugin-switch{display:flex;align-items:flex-start;gap:6px;font-size:12px;line-height:1.5;color:var(--ink)}
 html[data-shell="harmony"] .harmony-plugin-consent input,html[data-shell="harmony"] .harmony-plugin-switch input{flex:none;margin-top:2px;width:16px;height:16px}
 html[data-shell="harmony"] .harmony-plugin-consent-text{min-width:0;overflow-wrap:anywhere}
+html[data-shell="harmony"] .harmony-plugin-disclosure-list{display:grid;gap:3px;margin:0;padding-left:16px;font-size:11.5px;line-height:1.45;color:var(--muted);overflow-wrap:anywhere}
 html[data-shell="harmony"] .harmony-plugin-switches{display:flex;flex-direction:column;gap:6px}
 html[data-shell="harmony"] .harmony-plugin-stats{display:flex;flex-direction:column;gap:2px}
 html[data-shell="harmony"] .harmony-plugin-stat-line{font-size:11.5px;color:var(--muted);overflow-wrap:anywhere}

@@ -588,6 +588,7 @@
 .sessions-plugin-consent { display: flex; align-items: flex-start; gap: 0.45rem; font-size: 0.74rem; line-height: 1.5; color: var(--ink); overflow-wrap: anywhere; }
 .sessions-plugin-consent input { flex: none; margin-top: 0.2rem; accent-color: var(--brand); }
 .sessions-plugin-consent + .hint, [data-consent-tip] { margin: 0; font-size: 0.68rem; line-height: 1.45; color: var(--secondary); }
+.sessions-plugin-disclosure-list { display: grid; gap: 0.2rem; margin: 0; padding-left: 1.1rem; overflow-wrap: anywhere; }
 /* 三级开关行（enabled / applyToUserSessions / applyToBackgroundTasks）：紧凑行、开关右靠。 */
 .sessions-plugin-settings { display: flex; flex-direction: column; width: 100%; margin-top: 0.2rem; border-top: 1px solid var(--line); }
 .sessions-plugin-setting { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; min-height: 2.5rem; font-size: 0.78rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
