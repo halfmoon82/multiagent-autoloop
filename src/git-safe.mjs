@@ -154,7 +154,7 @@ export async function buildWorktreeTree({ git, cwd, base = 'HEAD' } = {}) {
 }
 
 // 清槽时可直接丢弃的可再生依赖/缓存；其余被忽略文件（付费产物、账本等）不进 WIP 存档，删了就找不回。
-const REGENERABLE = new Set(['node_modules', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.DS_Store']);
+const REGENERABLE = new Set(['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.DS_Store']);
 
 // 只读目录会让删除/移动中途失败，留下删了一半的工作区：动手前先补属主权限。不跟随符号链接。
 function makeDirsWritable(dir) {
@@ -176,11 +176,13 @@ export async function preserveIgnored({ git = defaultGit, cwd, keepPrefix = null
   if (!keepPrefix) throw new Error(`工作区有未保留的被忽略文件，拒绝清理：${files.slice(0, 5).join(', ')}`);
   mkdirSync(path.dirname(keepPrefix), { recursive: true });
   const keptDir = mkdtempSync(keepPrefix);
-  for (const file of files) {
-    const target = path.join(keptDir, file);
-    mkdirSync(path.dirname(target), { recursive: true });
-    renameSync(path.join(root, file), target);
-  }
+  try {
+    for (const file of files) {
+      const target = path.join(keptDir, file);
+      mkdirSync(path.dirname(target), { recursive: true });
+      renameSync(path.join(root, file), target);
+    }
+  } catch (error) { throw new Error(`保留被忽略文件中断，已移走的部分在 ${keptDir}：${error.message}`, { cause: error }); }
   return keptDir;
 }
 

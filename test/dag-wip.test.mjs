@@ -91,7 +91,7 @@ test('slot restore does not execute Git smudge filters', async () => {
 
 const ignoreProjects = rt => {
   mkdirSync(path.join(rt.gitDir, 'info'), { recursive: true });
-  writeFileSync(path.join(rt.gitDir, 'info', 'exclude'), 'projects/\nnode_modules\n__pycache__/\n');
+  writeFileSync(path.join(rt.gitDir, 'info', 'exclude'), 'projects/\nnode_modules\n__pycache__/\n.venv/\n');
 };
 const writeArtifacts = dir => {
   mkdirSync(path.join(dir, 'projects', 'demo'), { recursive: true });
@@ -111,6 +111,8 @@ test('清槽：不进 WIP 的忽略产物移到保留目录，可再生缓存照
   symlinkSync(shared, path.join(dir, 'node_modules'), 'dir');
   mkdirSync(path.join(dir, '__pycache__'));
   writeFileSync(path.join(dir, '__pycache__', 'x.pyc'), 'x');
+  mkdirSync(path.join(dir, '.venv'));
+  writeFileSync(path.join(dir, '.venv', 'pyvenv.cfg'), 'x');
   const out = await releaseSlotWorktree(rt, { slot: 1, nodeId: 'a', attempt: 3 });
   const [kept] = keptFiles(rt, 'a');
   assert.equal(out.keptDir, kept);
@@ -118,7 +120,7 @@ test('清槽：不进 WIP 的忽略产物移到保留目录，可再生缓存照
   assert.equal(readFileSync(path.join(kept, 'projects', 'demo', 'film.mp4'), 'utf8'), 'paid film');
   assert.equal(readFileSync(path.join(kept, 'projects', 'demo', 'cost.jsonl'), 'utf8'), 'ledger');
   assert.deepEqual(readdirSync(kept), ['projects']);
-  assert.deepEqual(readdirSync(dir).filter(name => ['projects', 'node_modules', '__pycache__'].includes(name)), []);
+  assert.deepEqual(readdirSync(dir).filter(name => ['projects', 'node_modules', '__pycache__', '.venv'].includes(name)), []);
   assert.ok(existsSync(shared));
   rmSync(shared, { recursive: true, force: true });
 });
