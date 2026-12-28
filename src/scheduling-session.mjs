@@ -25,7 +25,7 @@ import { compareArtifacts, listExplicitSessionArtifacts, readArtifact, resolveDo
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { PONYTAIL_DEV_PROMPT, PONYTAIL_DESIGN_PROMPT, CONTEXT_ECONOMY_PROMPT } from './ponytail-guide.mjs';
-import { prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
+import { findLegacyCodexHome, prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
 import { applyCodexHomeConfig } from './plugins/billion-context/codex.mjs';
 import { HubSchedulingSessionAdapter, HubSchedulingError, HUB_SCHEDULING_AGENT_LABEL, HUB_RECONCILE_INTERVAL_MS, schedulingSubject, schedulingEventId, mapHubStateToStatus, numericEventId, readHubRun, hubEventBlockedReason, queuedActivityText, isHubSessionClosedOnDisk } from './hub-scheduling-session.mjs';
 import { buildSchedulingContext, contextTrailer, composeTurnText, prevAgentFrom, hasOpenCardsFor, snapshotLinesFrom, isBareContinuation, exchangesFrom, HANDOVER_ROUNDS } from './scheduling-context.mjs';
@@ -784,6 +784,12 @@ export class SchedulingSessionManager {
         sessionId,
         env: baseEnv,
         healthTimeoutMs: this.billionContextHealthTimeoutMs,
+        onDegraded: reason => {
+          const record = this.sessions.get(sessionId);
+          if (record?.billionContextWiring) Object.assign(record.billionContextWiring, {
+            wired: false, degraded: true, degradedReason: reason,
+          });
+        },
       });
       if (!isPlainObjectValue(wiring)) return { wired: false, degraded: false, host, sessionKind: kind, reason: '接线返回为空，原样直连' };
       return {
@@ -1461,11 +1467,12 @@ export class SchedulingSessionManager {
       try {
         if (existsSync(this.codexHomeDir) && lstatSync(this.codexHomeDir).isSymbolicLink()) throw new Error('会话专用 CODEX_HOME 不能是符号链接');
         const hasWiring = this.billionContextWiring || this.sessionPlugins?.resolveBillionContextWiring;
-        const targetDir = hasWiring ? path.join(this.codexHomeDir, `session-${sessionRecordId}`)
-          : launch?.model ? path.join(this.codexHomeDir, 'model-' + createHash('sha256').update(launch.model).digest('hex').slice(0, 24)) : this.codexHomeDir;
+        const legacyHome = workerResume ? findLegacyCodexHome({ codexHomeDir: this.codexHomeDir, sessionId: workerResume }) : null;
+        const targetDir = legacyHome || (hasWiring ? path.join(this.codexHomeDir, `session-${sessionRecordId}`)
+          : launch?.model ? path.join(this.codexHomeDir, 'model-' + createHash('sha256').update(launch.model).digest('hex').slice(0, 24)) : this.codexHomeDir);
         const resolvedUserCodexHome = this.userCodexHome || defaultUserCodexHome(process.env, { home: this.userHome, excludeDir: this.codexHomeDir });
         env.CODEX_HOME = prepareSessionCodexHome({ targetDir, userCodexHome: resolvedUserCodexHome, model: launch?.model || null,
-          sessionStoreDir: hasWiring ? this.codexHomeDir : null });
+          sessionStoreDir: hasWiring && !legacyHome ? this.codexHomeDir : null });
         env.CODEX_HOME_USER = resolvedUserCodexHome;
       } catch (error) {
         this.startingAcpSessions.delete(sessionRecordId);
@@ -1569,6 +1576,7 @@ export class SchedulingSessionManager {
           ...(billionContextWiringInfo.degradedReason ? { degradedReason: billionContextWiringInfo.degradedReason } : {}),
           ...(billionContextWiringInfo.reason ? { reason: billionContextWiringInfo.reason } : {}),
         } : null,
+        closeBillionContextWiring: billionContextWiringInfo?.close,
         contextUsage: null,
         model: launch?.model || null,
         runtimeValidation,
@@ -1619,6 +1627,7 @@ export class SchedulingSessionManager {
       if (record.tier || record.explicitTier) { try { this.#writeTierSidecar(record); } catch { /* 存档目录未就绪时忽略 */ } }
     } finally {
       this.startingAcpSessions.delete(sessionRecordId);
+      if (!record) await billionContextWiringInfo?.close?.();
     }
     // 续跑接上的决策卡立刻写到新会话名下：下一次续跑读的是本会话的旁车，不能等到出新卡或选定才落盘。
     if (record.decisions && continuedFrom) this.#saveDecisions(record);
@@ -1699,6 +1708,7 @@ export class SchedulingSessionManager {
     const connection = acpClient.connect(stream);
     record.connection = connection;
     connection.closed.then(() => {
+      void this.#closeBillionContextWiring(record);
       if (record.status === 'running' || record.status === 'initializing' || authenticationFailure(stderrTail)) this.#recordRuntimeValidation(record, false, { message: stderrTail });
       record.closed = true;
       this.#cancelPendingPermissions(record); // 进程退出后授权卡已无人接收，清掉以免界面残留失效按钮
@@ -4787,7 +4797,15 @@ ${manifest}`;
     } catch { console.error('[acp-runtime-validation] could not persist runtime result'); }
   }
 
+  #closeBillionContextWiring(record) {
+    if (record.billionContextClosePromise) return record.billionContextClosePromise;
+    const closeWiring = record.closeBillionContextWiring;
+    record.closeBillionContextWiring = null;
+    return record.billionContextClosePromise = Promise.resolve().then(() => closeWiring?.()).catch(() => {});
+  }
+
   #destroyRecord(record) {
+    const wiringClosed = this.#closeBillionContextWiring(record);
     if (record.missionSummaryTimer) { clearTimeout(record.missionSummaryTimer); record.missionSummaryTimer = null; }
     if (record.status === 'running' || record.status === 'initializing') this.#recordRuntimeValidation(record, false);
     record.closed = true;
@@ -4795,10 +4813,11 @@ ${manifest}`;
     this.#cancelPendingPermissions(record);
     record.nativeGuard?.close().catch(() => {});
     try { record.connection?.close(); } catch {}
-    if (record.workerSession || record.nativeGuard) return record.termination ||= terminateWorkerChild(record.child, record.workerProcessGroup)
+    if (record.workerSession || record.nativeGuard) return record.termination ||= Promise.all([wiringClosed, terminateWorkerChild(record.child, record.workerProcessGroup)])
       .finally(() => this.sessions.delete(record.id));
     this.sessions.delete(record.id);
     try { record.child?.kill('SIGTERM'); } catch {}
+    return wiringClosed;
   }
 }
 

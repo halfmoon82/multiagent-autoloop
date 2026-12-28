@@ -2,7 +2,7 @@
 // 背景：会话曾继承用户全局 ~/.codex/config.toml 的 approval_policy="never"，旁路控制台权限门。
 // 做法：每次启动会话前重写 <home>/config.toml（不信任残留内容）：强制 approval_policy="on-request"，
 // 只从用户配置白名单继承模型/供应商段；hooks（notify）、MCP、项目信任、沙箱/审批相关项一律不继承。
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -85,6 +85,36 @@ export function defaultUserCodexHome(env = process.env, { home = null, excludeDi
   if (env.CODEX_HOME_USER) return env.CODEX_HOME_USER;
   if (env.CODEX_HOME && !isConsoleManagedOrExcludedHome(env.CODEX_HOME, excludeDir)) return env.CODEX_HOME;
   return path.join(home || env.HOME || os.homedir(), '.codex');
+}
+
+function hasSessionRecord(directory, sessionId, depth = 0) {
+  if (depth > 4) return false;
+  let entries;
+  try { entries = readdirSync(directory, { withFileTypes: true }); } catch { return false; }
+  for (const entry of entries) {
+    const full = path.join(directory, entry.name);
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isDirectory()) {
+      if (hasSessionRecord(full, sessionId, depth + 1)) return true;
+    } else if (entry.isFile() && entry.name.includes(sessionId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Legacy model-specific homes are still needed for worker resume after the per-session layout was introduced.
+export function findLegacyCodexHome({ codexHomeDir, sessionId } = {}) {
+  if (!codexHomeDir || !sessionId) return null;
+  const root = path.resolve(codexHomeDir);
+  let entries;
+  try { entries = readdirSync(root, { withFileTypes: true }); } catch { return null; }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink() || !entry.name.startsWith('model-')) continue;
+    const candidate = path.join(root, entry.name);
+    if (hasSessionRecord(path.join(candidate, 'sessions'), String(sessionId))) return candidate;
+  }
+  return null;
 }
 
 // 返回专用 CODEX_HOME 绝对路径；任何一步失败都抛错，由调用方拒绝启动（不回退全局配置）。

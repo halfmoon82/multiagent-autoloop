@@ -14,6 +14,8 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { prepareSessionCodexHome } from '../src/session-codex-home.mjs';
 import { EventEmitter } from 'node:events';
+import http from 'node:http';
+import { Readable } from 'node:stream';
 
 import {
   BillionContextError,
@@ -49,6 +51,194 @@ import {
 
 // ─── 测试辅助 ───────────────────────────────────────────────────────────────
 
+describe('Antigravity loopback SSE filter', () => {
+  const listen = server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const stop = server => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); };
+  const options = port => ({
+    host: 'antigravity', config: { ...defaultConfig(), installed: true, enabled: true, applyToUserSessions: true },
+    sessionKind: 'userSession', proxyHealth: { status: 'healthy' },
+    proxyInfo: { port, sessionId: 'filter-session', geminiUpstreamUrl: 'https://generativelanguage.googleapis.com' },
+    baseEnv: { KEEP: 'unchanged' },
+  });
+
+  it('strips only comment bytes across every chunk boundary, including CRLF, CR and EOF', async () => {
+    const { createSseCommentFilter } = await import('../src/plugins/billion-context/sse-relay.mjs');
+    const input = Buffer.from(': bili-keepalive\r\ndata: {"text":"雪:ok"}\r\n\r\n: preflight\rdata: second\n\n: unfinished');
+    const expected = Buffer.from('data: {"text":"雪:ok"}\r\n\r\ndata: second\n\n');
+    for (let boundary = 0; boundary <= input.length; boundary++) {
+      const chunks = [];
+      for await (const chunk of Readable.from([input.subarray(0, boundary), input.subarray(boundary)]).pipe(createSseCommentFilter())) chunks.push(chunk);
+      assert.deepEqual(Buffer.concat(chunks), expected, `boundary ${boundary}`);
+    }
+  });
+
+  it('forwards incomplete data immediately without buffering a whole SSE line', async () => {
+    const { createSseCommentFilter } = await import('../src/plugins/billion-context/sse-relay.mjs');
+    const filter = createSseCommentFilter();
+    const chunks = [];
+    filter.on('data', chunk => chunks.push(chunk));
+    filter.write(Buffer.from('data: {"text":"partial'));
+    assert.equal(Buffer.concat(chunks).toString(), 'data: {"text":"partial');
+    filter.end('"}\n\n');
+  });
+
+  it('strict SSE parser receives proxy data after first-byte and midstream silence', async t => {
+    const { prepareSessionWiring } = await import('../src/plugins/billion-context/wiring.mjs');
+    let hits = 0;
+    const proxy = http.createServer((req, res) => {
+      hits++;
+      assert.equal(req.headers['x-acp-session'], 'filter-session');
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const pulse = setInterval(() => res.write(': bili-keepalive\n\n'), 5);
+      const first = setTimeout(() => res.write('data: {"text":"first-"}\n\n'), 30);
+      const last = setTimeout(() => { clearInterval(pulse); res.end(': preflight hold\n\ndata: {"text":"complete"}\n\n'); }, 65);
+      res.on('close', () => { clearInterval(pulse); clearTimeout(first); clearTimeout(last); });
+    });
+    await listen(proxy); t.after(() => stop(proxy));
+    const wired = await prepareSessionWiring(options(proxy.address().port));
+    t.after(() => wired.close?.());
+    assert.equal(wired.wired, true);
+    assert.match(wired.env.GOOGLE_GEMINI_BASE_URL, /^http:\/\/127\.0\.0\.1:\d+$/);
+    const response = await fetch(`${wired.env.GOOGLE_GEMINI_BASE_URL}/v1/stream`, { signal: AbortSignal.timeout(2000) });
+    let text = '';
+    for await (const chunk of response.body) text += Buffer.from(chunk).toString();
+    const body = text.split('\n\n').filter(Boolean).map(line => {
+      assert.ok(line.startsWith('data: '), `invalid stream chunk: ${line}`);
+      return JSON.parse(line.slice(6)).text;
+    }).join('');
+    assert.equal(body, 'first-complete');
+    assert.equal(hits, 1, 'must traverse the compression proxy');
+    assert.equal(wired.env.KEEP, 'unchanged');
+    await wired.close();
+    await assert.rejects(fetch(wired.env.GOOGLE_GEMINI_BASE_URL, { signal: AbortSignal.timeout(500) }));
+    await wired.close();
+  });
+
+  it('preserves request bytes, paths, status and non-SSE response bytes', async t => {
+    const { startSseRelay } = await import('../src/plugins/billion-context/sse-relay.mjs');
+    const raw = Buffer.from([0, 255, 58, 10, 13, 1]);
+    const proxy = http.createServer(async (req, res) => {
+      assert.equal(req.url, '/bili/https://cloud.example/v1?q=1');
+      const chunks = []; for await (const chunk of req) chunks.push(chunk);
+      assert.deepEqual(Buffer.concat(chunks), raw);
+      res.writeHead(418, { 'content-type': 'application/octet-stream', 'content-length': raw.length }); res.end(raw);
+    });
+    await listen(proxy); t.after(() => stop(proxy));
+    const relay = await startSseRelay({ proxyUrl: `http://127.0.0.1:${proxy.address().port}`, sessionId: 's' });
+    t.after(() => relay.close());
+    const response = await fetch(`${relay.url}/bili/https://cloud.example/v1?q=1`, { method: 'POST', body: raw });
+    assert.equal(response.status, 418);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), raw);
+  });
+
+  it('startup failure degrades with unchanged env, and skips unsupported or disabled hosts', async () => {
+    const { prepareSessionWiring } = await import('../src/plugins/billion-context/wiring.mjs');
+    let calls = 0;
+    const startRelay = async () => { calls++; throw new Error('fixture listener failure'); };
+    const opts = { ...options(7070), startRelay };
+    const failed = await prepareSessionWiring(opts);
+    assert.equal(failed.wired, false); assert.equal(failed.degraded, true);
+    assert.match(failed.degradedReason, /SSE/); assert.deepEqual(failed.env, opts.baseEnv);
+    assert.equal(failed.proxyConfig, null);
+    for (const host of ['codex', 'claude', 'workbuddy']) await prepareSessionWiring({ ...opts, host });
+    await prepareSessionWiring({ ...opts, config: { ...opts.config, enabled: false } });
+    await prepareSessionWiring({ ...opts, baseEnv: { GOOGLE_GEMINI_BASE_URL: 'https://other.example' } });
+    assert.equal(calls, 1);
+  });
+
+  it('upstream disconnect marks wiring degraded without retrying or leaking the credential', async t => {
+    const { prepareSessionWiring } = await import('../src/plugins/billion-context/wiring.mjs');
+    let hits = 0;
+    const proxy = http.createServer((req) => { hits++; req.socket.destroy(); });
+    await listen(proxy); t.after(() => stop(proxy));
+    const reasons = [];
+    const wired = await prepareSessionWiring({ ...options(proxy.address().port), onDegraded: reason => reasons.push(reason) });
+    t.after(() => wired.close());
+    const response = await fetch(wired.env.GOOGLE_GEMINI_BASE_URL, { headers: { authorization: 'Bearer fixture-secret' } });
+    assert.equal(response.status, 502); await response.text();
+    assert.equal(wired.wired, false); assert.equal(wired.degraded, true);
+    assert.match(wired.degradedReason, /SSE/);
+    assert.equal(reasons.length, 1); assert.ok(!reasons[0].includes('fixture-secret'));
+    assert.equal(hits, 1);
+  });
+
+  it('reports a truncated SSE stream and cancels its upstream without replay', async t => {
+    const { prepareSessionWiring } = await import('../src/plugins/billion-context/wiring.mjs');
+    let hits = 0;
+    const proxy = http.createServer((req, res) => {
+      hits++; res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"text":"partial"}\n\n');
+      setTimeout(() => res.destroy(), 20);
+    });
+    await listen(proxy); t.after(() => stop(proxy));
+    const wired = await prepareSessionWiring(options(proxy.address().port));
+    t.after(() => wired.close());
+    const response = await fetch(wired.env.GOOGLE_GEMINI_BASE_URL);
+    await assert.rejects(response.text());
+    assert.equal(wired.wired, false); assert.match(wired.degradedReason, /SSE/);
+    assert.equal(hits, 1);
+  });
+
+  it('keeps concurrent sessions separate and removes stale filtered content-length', async t => {
+    const { prepareSessionWiring } = await import('../src/plugins/billion-context/wiring.mjs');
+    const proxy = http.createServer((req, res) => {
+      const body = `: preflight\n\ndata: ${req.headers['x-acp-session']}\n\n`;
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'content-length': Buffer.byteLength(body) }); res.end(body);
+    });
+    await listen(proxy); t.after(() => stop(proxy));
+    const a = await prepareSessionWiring(options(proxy.address().port));
+    const b = await prepareSessionWiring({ ...options(proxy.address().port), proxyInfo: { ...options(proxy.address().port).proxyInfo, sessionId: 'second-session' } });
+    t.after(() => Promise.all([a.close(), b.close()]));
+    assert.notEqual(a.env.GOOGLE_GEMINI_BASE_URL, b.env.GOOGLE_GEMINI_BASE_URL);
+    const bodies = await Promise.all([a, b].map(async wired => {
+      const response = await fetch(wired.env.GOOGLE_GEMINI_BASE_URL, { signal: AbortSignal.timeout(1000) });
+      assert.equal(response.headers.get('content-length'), null);
+      return response.text();
+    }));
+    assert.deepEqual(bodies, ['data: filter-session\n\n', 'data: second-session\n\n']);
+  });
+
+  it('removes comment-only event delimiters but preserves data-event bytes with embedded comments', async () => {
+    const { createSseCommentFilter } = await import('../src/plugins/billion-context/sse-relay.mjs');
+    const input = Buffer.from(': bili-keepalive\r\n\r\n: preflight\n\ndata: one\r\n: embedded\r\n\r\ndata: two\n\n');
+    const expected = Buffer.from('data: one\r\n\r\ndata: two\n\n');
+    for (let boundary = 0; boundary <= input.length; boundary++) {
+      const chunks = [];
+      for await (const chunk of Readable.from([input.subarray(0, boundary), input.subarray(boundary)]).pipe(createSseCommentFilter())) chunks.push(chunk);
+      assert.deepEqual(Buffer.concat(chunks), expected, `boundary ${boundary}`);
+    }
+  });
+
+  it('close and downstream abort cancel active upstream sockets', async t => {
+    const { startSseRelay } = await import('../src/plugins/billion-context/sse-relay.mjs');
+    let active = 0;
+    const proxy = http.createServer((req, res) => {
+      active++; res.on('close', () => active--);
+      res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write('data: partial');
+    });
+    await listen(proxy); t.after(() => stop(proxy));
+    const relay = await startSseRelay({ proxyUrl: `http://127.0.0.1:${proxy.address().port}` });
+    t.after(() => relay.close());
+    const controller = new AbortController();
+    const response = await fetch(relay.url, { signal: controller.signal });
+    const reader = response.body.getReader(); await reader.read();
+    controller.abort();
+    for (let i = 0; active && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(active, 0);
+    const second = await fetch(relay.url); const secondReader = second.body.getReader(); await secondReader.read();
+    await relay.close(); await secondReader.cancel().catch(() => {});
+    for (let i = 0; active && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(active, 0);
+  });
+
+  it('rejects non-loopback proxy targets and never listens on wildcard interfaces', async () => {
+    const { startSseRelay } = await import('../src/plugins/billion-context/sse-relay.mjs');
+    for (const proxyUrl of ['http://example.com:7070', 'http://0.0.0.0:7070', 'https://127.0.0.1:7070', 'http://user:pass@127.0.0.1:7070']) {
+      await assert.rejects(startSseRelay({ proxyUrl }));
+    }
+  });
+});
+
 // Spec §6.1：全部测试只在临时目录操作，绝不使用真实用户家目录。
 function makeTempDir() {
   return mkdtempSync(path.join(tmpdir(), 'billion-context-test-'));
@@ -56,6 +246,8 @@ function makeTempDir() {
 
 function codexEnv(env = {}) {
   const user = makeTempDir(); const target = makeTempDir();
+  const upstream = env.OPENAI_BASE_URL || 'https://api.openai.com/v1';
+  writeFileSync(path.join(user, 'config.toml'), `model_provider = "relay"\n[model_providers.relay]\nname = "Relay"\nbase_url = "${upstream}"\nwire_api = "responses"\n`);
   return { ...env, CODEX_HOME: prepareSessionCodexHome({ targetDir: target, userCodexHome: user }) };
 }
 

@@ -30,8 +30,8 @@ for (const [backgroundWorker, use] of [[false, 'codex'], [true, 'codex'], [true,
     assert.notEqual(spawns[0].env.CODEX_HOME, spawns[1].env.CODEX_HOME);
     for (const name of ['sessions', 'archived_sessions']) {
       const shared = path.join(target, name);
-      assert.equal(realpathSync(path.join(spawns[0].env.CODEX_HOME, name)), shared);
-      assert.equal(realpathSync(path.join(spawns[1].env.CODEX_HOME, name)), shared);
+      assert.equal(realpathSync(path.join(spawns[0].env.CODEX_HOME, name)), realpathSync(shared));
+      assert.equal(realpathSync(path.join(spawns[1].env.CODEX_HOME, name)), realpathSync(shared));
     }
     for (const { config } of spawns) {
       assert.match(config, /base_url = "http:\/\/127\.0\.0\.1:18787\/bili\/http:\/\/127\.0\.0\.1:15723\/coding\/v1"/);
@@ -56,6 +56,29 @@ test('parallel Codex model launches keep independent effective configs', async t
   for (const [i, model] of ['model-a', 'model-b'].entries()) {
     assert.match(readFileSync(path.join(environments[i].CODEX_HOME, 'config.toml'), 'utf8'), new RegExp(`^model = "${model}"$`, 'm'));
   }
+});
+
+test('worker resume reuses an old model-specific Codex home when its session record is present', async t => {
+  const user = userHome();
+  const target = path.join(mkdtempSync(path.join(tmpdir(), 'legacy-codex-home-')), 'codex-home');
+  const oldHome = path.join(target, 'model-legacyhash');
+  const oldSessions = path.join(oldHome, 'sessions', '2026', '12', '28');
+  mkdirSync(oldSessions, { recursive: true });
+  writeFileSync(path.join(oldSessions, 'rollout-legacy-session.jsonl'), '{"session_id":"legacy-session"}\n');
+  const fake = fakeAcp({ loadSession: true });
+  let seenEnv = null;
+  const manager = new SchedulingSessionManager({
+    cwd: fixtureProject('resume'), codexHomeDir: target, userCodexHome: user,
+    billionContextWiring: input => buildSessionWiring({ host: input.host,
+      config: { installed: false, enabled: false }, sessionKind: input.sessionKind, baseEnv: input.env }),
+    spawnFn: (_command, _args, options) => { seenEnv = options.env; return fake.child; },
+  });
+  t.after(() => manager.dispose());
+  await manager.start({ kind: 'normal', project: fixtureProject('resume'), prompt: 'resume',
+    workerLaunch: { platform: 'codex', use: 'codex', model: 'new-model', command: ['/fixture/acp'] },
+    workerResume: 'legacy-session' });
+  assert.equal(seenEnv.CODEX_HOME, oldHome);
+  assert.equal(realpathSync(path.join(seenEnv.CODEX_HOME, 'sessions')), realpathSync(path.join(oldHome, 'sessions')));
 });
 
 const USER_CONFIG = `model = "kimi-for-coding"

@@ -32,21 +32,19 @@ test('repeated sync/live Codex wiring preserves the same session and provider he
   assert.equal((before.match(/x-acp-session/g) || []).length, 1);
 });
 
-test('default OpenAI provider applies the proxy and header without changing auth policy', t => {
+test('default OpenAI provider degrades to direct instead of overriding the built-in provider', t => {
   const { env, home } = fixture(t);
+  const before = readFileSync(path.join(home, 'config.toml'), 'utf8');
   const result = wire(env);
-  assert.equal(result.wired, true);
-  applyCodexHomeConfig(result.codexConfig);
-  const text = readFileSync(path.join(home, 'config.toml'), 'utf8');
-  assert.match(text, /\[model_providers.openai\]/);
-  assert.match(text, /base_url = "http:\/\/127\.0\.0\.1:18787\/bili\/https:\/\/api.openai.com\/v1"/);
-  assert.match(text, /"x-acp-session" = "repeat-session"/);
-  assert.match(text, /requires_openai_auth = true/);
-  assert.match(text, /^approval_policy = "on-request"$/m);
+  assert.equal(result.wired, false);
+  assert.equal(result.degraded, true);
+  assert.match(result.degradedReason, /Codex.*降级直连/);
+  assert.equal(result.codexConfig, undefined);
+  assert.equal(readFileSync(path.join(home, 'config.toml'), 'utf8'), before);
 });
 
 test('config changed after health resolution is preserved instead of applying a stale plan', t => {
-  const { env, home } = fixture(t);
+  const { env, home } = fixture(t, 'model_provider="relay"\n[model_providers.relay]\nbase_url="https://relay.example/v1"\n');
   const result = wire(env);
   const file = path.join(home, 'config.toml');
   const changed = readFileSync(file, 'utf8') + '\n# concurrent change\n';

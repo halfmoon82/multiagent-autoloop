@@ -33,10 +33,12 @@ export function buildCodexHomeConfig({ env, proxyOrigin, sessionId }) {
     if (!section && /^\s*(profile|model_providers)(\.|\s*=)/.test(s)) throw new Error('Codex 供应商配置格式无法确认');
   }
   if (!/^[A-Za-z0-9_-]+$/.test(provider)) throw new Error('Codex 供应商标识格式无法确认');
+  if (provider === 'openai') throw new Error('Codex 内置 OpenAI 供应商没有可靠的专用配置通道');
   const table = `model_providers.${provider}`;
   const tableIndex = statements.findIndex((s, i) => sections[i] === table && /^\s*\[/.test(s));
   if (tableIndex < 0 && provider !== 'openai') throw new Error('Codex 自定义供应商配置缺失');
-  let upstream = provider === 'openai' ? topUrl || env.OPENAI_BASE_URL || env.OPENAI_API_BASE || 'https://api.openai.com/v1' : null;
+  let upstream = provider === 'openai' ? topUrl || env.OPENAI_BASE_URL || env.OPENAI_API_BASE || 'https://api.openai.com/v1'
+    : env.OPENAI_BASE_URL || env.OPENAI_API_BASE || null;
   let baseIndex = -1; let headerIndex = -1; let nestedHeaderIndex = -1; let sameSession = false;
   for (const [i, s] of statements.entries()) {
     if (sections[i] === table && /^\s*base_url\s*=/.test(s)) { upstream = stringValue(s); baseIndex = i; }
