@@ -24,7 +24,7 @@ import {
   SUPPORTED_HOSTS as BILLION_CONTEXT_SUPPORTED_HOSTS,
   uninstallBillionContext,
 } from './plugins/billion-context/manager.mjs';
-import { buildSessionWiring } from './plugins/billion-context/wiring.mjs';
+import { buildSessionWiring, prepareSessionWiring } from './plugins/billion-context/wiring.mjs';
 
 export const PLUGINS_FILE_NAME = 'plugins.json';
 export const BUILTIN_PLUGIN_IDS = ['notebooklm'];
@@ -1558,6 +1558,7 @@ export function createSessionPluginService({
   let bcProxyManager = billionContextProxyManager || null;
   let bcExitHandler = null;
   let bcClosePromise = null;
+  const bcRelays = new Set();
 
   const detachBcExitFallback = () => {
     if (!bcExitHandler) return;
@@ -1679,7 +1680,21 @@ export function createSessionPluginService({
           return bcDegradedResult(input, '插件服务已关闭，原样直连');
         }
       }
-      return bcBuildWiring({ ...input, config, manager, proxyHealth });
+      const wiring = await prepareSessionWiring({
+        ...input, config, proxyHealth,
+        proxyInfo: { ...bcProxyInfo(manager), sessionId: input.sessionId },
+      });
+      if (wiring.close) {
+        const closeRelay = wiring.close;
+        let closed;
+        wiring.close = () => closed ||= Promise.resolve(closeRelay()).finally(() => bcRelays.delete(wiring));
+        bcRelays.add(wiring);
+        if (bcClosed) {
+          await wiring.close();
+          return bcDegradedResult(input, '插件服务已关闭，原样直连');
+        }
+      }
+      return Object.assign(wiring, { pluginId: BILLION_CONTEXT_PLUGIN_ID, installed: config.installed === true, enabled: config.enabled === true });
     } catch (error) {
       return bcDegradedResult(input, error?.message || '接线失败，已自动跳过直连');
     }
@@ -1922,8 +1937,9 @@ export function createSessionPluginService({
       sessionId = null,
       env: baseEnv = env,
       healthTimeoutMs = 800,
+      onDegraded,
     } = {}) {
-      const input = { host, sessionKind, sessionId, baseEnv, healthTimeoutMs };
+      const input = { host, sessionKind, sessionId, baseEnv, healthTimeoutMs, onDegraded };
       // 同步安全快照：同步调用方立即拿到可用结果（不可枚举 then，展开/序列化不受影响）
       const snapshot = bcSyncWiring(input);
       // 活体接线核心按需在 await/.then 时推进：懒启动 + <=800ms 活体探测，同步调用方不触发悬空异步任务
@@ -2213,6 +2229,7 @@ export function createSessionPluginService({
         discoveredCache.clear();
         // 先置关闭位：预热/接线核心在 close 之后再也不会启动或收养代理（零孤儿进程）
         bcClosed = true;
+        await Promise.all([...bcRelays].map(wiring => wiring.close()));
         if (bcProxyManager) {
           const manager = bcProxyManager;
           bcProxyManager = null;

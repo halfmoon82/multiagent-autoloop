@@ -4,7 +4,7 @@
  * Spec §1.1 wiring.mjs、§4.2 故障降级直连。
  *
  * 设计原则：
- * - 纯函数/薄适配层，不直接启动进程。
+ * - 同步构造无副作用；异步接线仅托管本机过滤监听，不启动额外进程。
  * - 代理未就绪、异常或健康检查超时时，自动降级为原样直连并标注 degraded。
  * - 未支持宿主（如 WorkBuddy）透传直连不报错。
  * - 保留原有中转：通常使用 /bili/ 包装；Go Gemini SDK 使用已绑定上游的默认入口。
@@ -14,6 +14,9 @@
  */
 
 import { isSessionWired, DEFAULT_GEMINI_UPSTREAM } from './manager.mjs';
+import { startSseRelay } from './sse-relay.mjs';
+
+const SSE_RELAY_REQUIRED = 'Antigravity SSE 过滤入口未就绪，已降级直连';
 
 // 上游 billion-context 请求侧默认会话请求头（env.ACP_SESSION_HEADER ?? fileConfig.sessionHeader ?? "x-acp-session"）
 export const ACP_SESSION_HEADER = 'x-acp-session';
@@ -140,9 +143,9 @@ function buildSessionHeaders(sessionId) {
 function buildProxyEnv(host, proxyInfo, baseEnv) {
   const { host: proxyHost = '127.0.0.1', port, sessionId } = proxyInfo;
   // 复用 manager 暴露的实际 proxyUrl，不再写死端口
-  const proxyOrigin = (typeof proxyInfo.proxyUrl === 'string' && proxyInfo.proxyUrl.trim())
+  const proxyOrigin = (host === HOST_ANTIGRAVITY && proxyInfo.sseRelayUrl) || ((typeof proxyInfo.proxyUrl === 'string' && proxyInfo.proxyUrl.trim())
     ? proxyInfo.proxyUrl.trim().replace(/\/+$/, '')
-    : `http://${proxyHost}:${port}`;
+    : `http://${proxyHost}:${port}`);
   const env = { ...baseEnv };
 
   // 原有中转地址串联：优先取 proxyInfo.upstreamUrl，否则按当前宿主从 baseEnv 提取
@@ -321,9 +324,14 @@ export function buildSessionWiring({
     if (!reason && (!proxyInfo?.geminiUpstreamUrl || geminiUpstream !== proxyInfo.geminiUpstreamUrl)) {
       reason = 'Antigravity Gemini 上游未确认绑定到代理，已降级直连';
     }
-    // 0.1.219 的流保活与 preflight hold 均会输出 Go 客户端不接受的 SSE 注释；
-    // BILI_STREAM_KEEPALIVE_MS=0 只能关闭前者，provider 未知时整次接线保持直连。
-    reason ||= 'Antigravity Gemini 不兼容代理 SSE 保活注释（含 preflight），已降级直连';
+    if (!reason && !proxyInfo?.sseRelayUrl) reason = SSE_RELAY_REQUIRED;
+    if (!reason) {
+      try {
+        const relay = new URL(proxyInfo.sseRelayUrl);
+        if (relay.protocol !== 'http:' || relay.hostname !== '127.0.0.1' || !relay.port || relay.username || relay.password
+          || relay.pathname !== '/' || relay.search || relay.hash) throw new Error('invalid relay');
+      } catch { reason = SSE_RELAY_REQUIRED; }
+    }
     if (reason) return {
       wired: false, degraded: true, degradedReason: reason,
       env: buildDirectEnv(baseEnv), proxyConfig: null, host: normalizedHost,
@@ -370,6 +378,35 @@ export function buildSessionWiring({
     headers: buildSessionHeaders(sessionIdOut),
     healthTimeoutMs: clampedTimeout,
   };
+}
+
+/** Async ownership boundary: only a listening filter may enable Antigravity. */
+export async function prepareSessionWiring({ startRelay = startSseRelay, onDegraded = () => {}, ...opts } = {}) {
+  const direct = buildSessionWiring(opts);
+  if (direct.degradedReason !== SSE_RELAY_REQUIRED) return direct;
+  let relay;
+  let result;
+  let failed = false;
+  const degrade = () => {
+    const reason = 'Antigravity SSE 过滤转发异常，已标记降级；本次请求未重放，请重新开启会话';
+    if (failed) return;
+    failed = true;
+    if (result) Object.assign(result, { wired: false, degraded: true, degradedReason: reason });
+    onDegraded(reason);
+  };
+  try {
+    const info = opts.proxyInfo;
+    relay = await startRelay({ proxyUrl: info.proxyUrl || `http://${info.host || '127.0.0.1'}:${info.port}`,
+      sessionId: info.sessionId, onFailure: degrade });
+    if (failed) throw new Error('SSE listener failed during startup');
+    result = buildSessionWiring({ ...opts, proxyInfo: { ...info, sseRelayUrl: relay.url } });
+    if (!result.wired) { await relay.close(); return result; }
+    result.close = relay.close;
+    return result;
+  } catch {
+    await relay?.close();
+    return { ...direct, degradedReason: 'Antigravity SSE 过滤入口启动失败，已降级直连' };
+  }
 }
 
 /**

@@ -339,6 +339,44 @@ test('billion-context 接线函数抛异常：会话照常启动，诚实标注�
   assert.match(wiring.degradedReason, /接线服务炸了/);
 });
 
+test('billion-context session resources close on session close, disposal and failed spawn', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'context-relay-lifecycle-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = fixtureProject('ctx-relay-lifecycle');
+  for (const outcome of ['close', 'dispose', 'acp-exit', 'spawn-error']) {
+    let closed = 0;
+    let degrade;
+    let fake;
+    const manager = makeManager(root, {
+      billionContextWiring: input => {
+        degrade = input.onDegraded;
+        return { wired: true, degraded: false, env: input.env, close: async () => { closed++; } };
+      },
+      spawnFn: () => {
+        if (outcome === 'spawn-error') throw new Error('fixture spawn failure');
+        fake = createFakeAcp();
+        return fake.proc;
+      },
+    });
+    t.after(() => manager.dispose());
+    if (outcome === 'spawn-error') {
+      await assert.rejects(manager.start({ kind: 'normal', project, prompt: 'hello' }), /spawn failure/);
+    } else {
+      const session = await manager.start({ kind: 'normal', project, prompt: 'hello' });
+      await waitFor(() => manager.list({ id: session.id })[0]?.status === 'idle');
+      assert.equal(typeof degrade, 'function');
+      degrade('SSE relay failed');
+      assert.equal(manager.list({ id: session.id })[0].billionContextWiring.wired, false);
+      assert.match(manager.list({ id: session.id })[0].billionContextWiring.degradedReason, /SSE/);
+      if (outcome === 'close') await manager.close(session.id);
+      else if (outcome === 'acp-exit') fake.proc.stdout.end();
+      else manager.dispose();
+    }
+    await waitFor(() => closed === 1);
+    assert.equal(closed, 1, outcome);
+  }
+});
+
 test('compactSession：忙碌 409 SESSION_BUSY，等待空闲后成功；未知会话 404', async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'ctx-busy-'));
   const fakes = [];
