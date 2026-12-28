@@ -1170,6 +1170,12 @@ export function createHarmonySession({
     const line = el('div', 'harmony-plugin-stat-line');
     line.textContent = `运行状态：${marketLoading ? '查询中…' : running ? '运行中' : '未运行'}`;
     stats.append(line);
+    if (proxyHealth === 'degraded' || entry?.proxyHealth?.ok === false) {
+      const reason = entry?.proxyHealth?.reason || entry?.proxyHealth?.message || '';
+      const warning = el('div', 'harmony-plugin-stat-line');
+      warning.textContent = `代理异常·已自动跳过直连${reason ? `（${reason}）` : ''}`;
+      stats.append(warning);
+    }
     const extra = entry?.stats && typeof entry.stats === 'object' ? entry.stats : null;
     if (extra) {
       for (const [key, value] of Object.entries(extra)) {

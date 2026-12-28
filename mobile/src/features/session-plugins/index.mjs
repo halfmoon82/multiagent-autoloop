@@ -579,7 +579,12 @@ export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entr
       text: `运行状态：${running ? '运行中' : '未运行'}`,
       attrs: { 'data-billion-running': String(running) },
     }));
-    const health = node('p', { className: 'hint', text: `运行健康：${healthText(entry.proxyHealth)}` });
+    const degraded = healthState === 'degraded' || proxyHealthRaw === 'degraded' || proxyHealthRaw?.ok === false;
+    const reason = proxyHealthRaw?.reason || proxyHealthRaw?.message || '';
+    const healthLabel = degraded
+      ? `代理异常·已自动跳过直连${reason ? `（${reason}）` : ''}`
+      : healthText(entry.proxyHealth);
+    const health = node('p', { className: 'hint', text: `运行健康：${healthLabel}` });
     wrap.append(health);
     const stats = statsText(entry.stats);
     if (stats) wrap.append(node('p', { className: 'hint', text: `统计：${stats}` }));
