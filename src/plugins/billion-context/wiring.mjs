@@ -7,13 +7,13 @@
  * - 纯函数/薄适配层，不直接启动进程。
  * - 代理未就绪、异常或健康检查超时时，自动降级为原样直连并标注 degraded。
  * - 未支持宿主（如 WorkBuddy）透传直连不报错。
- * - 兼容用户原有中转地址串联：原值原样拼在 /bili/ 之后，绝不下发裸代理地址。
+ * - 保留原有中转：通常使用 /bili/ 包装；Go Gemini SDK 使用已绑定上游的默认入口。
  * - 会话标识经上游请求侧真实认可的 x-acp-session 请求头传递（上游 0.1.219 实证：
  *   x-bili-session 只是响应头，请求侧默认头为 sessionHeader ?? "x-acp-session"），
  *   不再伪造上游不读的自造变量。
  */
 
-import { isSessionWired } from './manager.mjs';
+import { isSessionWired, DEFAULT_GEMINI_UPSTREAM } from './manager.mjs';
 
 // 上游 billion-context 请求侧默认会话请求头（env.ACP_SESSION_HEADER ?? fileConfig.sessionHeader ?? "x-acp-session"）
 export const ACP_SESSION_HEADER = 'x-acp-session';
@@ -47,8 +47,7 @@ export const SUPPORTED_HOSTS = Object.freeze([HOST_CODEX, HOST_CLAUDE, HOST_ANTI
 /**
  * 各宿主的目标环境变量名、官方默认上游地址、会话标识自定义头变量名。
  *
- * Spec §1.1：三宿主统一使用 <proxyOrigin>/bili/<上游地址> 格式包装上游地址，
- * 严禁输出裸 <proxyOrigin>。
+ * 通常使用 <proxyOrigin>/bili/<上游地址>；Gemini Go SDK 使用代理已绑定的默认上游。
  */
 const HOST_CONFIG = Object.freeze({
   [HOST_CODex]: {
@@ -164,6 +163,11 @@ function buildProxyEnv(host, proxyInfo, baseEnv) {
     env[key] = wrappedUrl;
   }
 
+  // Go SDK path.Join 会破坏 /bili/http://，只能使用已确认 ACP_UPSTREAM 的默认入口。
+  if (host === HOST_ANTIGRAVITY) {
+    env.GOOGLE_GEMINI_BASE_URL = proxyOrigin;
+  }
+
   // 会话标识：经上游请求侧真实认可的 x-acp-session 头传递（Claude 宿主），
   // 不注入上游不读的自造变量
   applySessionHeaders(host, sessionId, env);
@@ -234,7 +238,7 @@ function evaluateWiring({ config, sessionKind, proxyHealth = null, healthTimeout
  * @param {object} opts.config - billion-context 配置（已加载）
  * @param {'userSession'|'backgroundTask'} opts.sessionKind - 会话类型
  * @param {object} [opts.proxyHealth] - 代理健康状态
- * @param {object} [opts.proxyInfo] - 代理信息 { host, port, sessionId }
+ * @param {object} [opts.proxyInfo] - 代理信息 { host, port, sessionId, geminiUpstreamUrl }
  * @param {object} [opts.baseEnv] - 基础环境变量（默认 process.env）
  * @param {number} [opts.healthTimeoutMs] - 健康检查超时
  * @returns {WiringResult} 接线结果
@@ -290,6 +294,37 @@ export function buildSessionWiring({
       sessionId: proxyInfo?.sessionId || null,
       headers: {},
       healthTimeoutMs: clampedTimeout,
+    };
+  }
+
+  // 两种 provider 都可被 CLI 配置选中；任一显式地址无法确认时整次接线原样降级。
+  if (normalizedHost === HOST_ANTIGRAVITY) {
+    let reason = null;
+    for (const [key, value] of Object.entries({
+      CLOUD_CODE_URL: proxyInfo?.upstreamUrl ?? baseEnv.CLOUD_CODE_URL,
+      GOOGLE_GEMINI_BASE_URL: baseEnv.GOOGLE_GEMINI_BASE_URL,
+      proxyUrl: proxyInfo?.proxyUrl,
+    })) {
+      if (value === undefined) continue;
+      try {
+        if (!['http:', 'https:'].includes(new URL(value).protocol)) throw new Error('protocol');
+      } catch {
+        reason = `Antigravity ${key} 地址无效，已降级直连`;
+        break;
+      }
+    }
+    const proxyOrigin = proxyInfo?.proxyUrl?.replace(/\/+$/, '')
+      || `http://${proxyInfo?.host || '127.0.0.1'}:${proxyInfo?.port}`;
+    const geminiUpstream = baseEnv.GOOGLE_GEMINI_BASE_URL === proxyOrigin
+      ? proxyInfo?.geminiUpstreamUrl
+      : baseEnv.GOOGLE_GEMINI_BASE_URL || DEFAULT_GEMINI_UPSTREAM;
+    if (!reason && (!proxyInfo?.geminiUpstreamUrl || geminiUpstream !== proxyInfo.geminiUpstreamUrl)) {
+      reason = 'Antigravity Gemini 上游未确认绑定到代理，已降级直连';
+    }
+    if (reason) return {
+      wired: false, degraded: true, degradedReason: reason,
+      env: buildDirectEnv(baseEnv), proxyConfig: null, host: normalizedHost,
+      sessionId: proxyInfo?.sessionId || null, headers: {}, healthTimeoutMs: clampedTimeout,
     };
   }
 

@@ -288,3 +288,71 @@ Claude CLI 累计价目估算为 1.384488535 USD，实际总账单未知。首�
 实际补测命令为 `node .tmp/paid-selftest.mjs <运行名>`（上表七组）、`node .tmp/analyze-paid.mjs`（相同提示 hash、成功用量完整性及求和断言）、`node .tmp/replay-paid-receipt.mjs`（3 个本地边界断言）；均在本工作区执行，脚本不作为产品交付。报告续测没有产品实现变更，不把实验中的失败/成功包装成产品修复的 RED → GREEN。
 
 续测后再次运行第 6 节同一组回归命令：退出 0，112 项中 111 通过、0 失败、1 跳过，耗时 48855.264583ms；跳过项仍为未启用条件的可选上游回执集成。另执行 `git diff --check`、报告敏感值扫描及四份关键原始证据 SHA-256 对照，均无异常。仅报告进入提交；未运行完整 `npm test` 或浏览器回归。本地辅助算力连接失败后由主 Agent 完成报告与终验，没有扩展产品修改范围。
+
+## 8. Antigravity 接线修复续测（2026-12-28，独立工作树）
+
+本节追加 §7.4 缺陷的修复与验证，不覆盖上轮历史结果。仍用既有按量环境、`Gemini 3.8 Flash (Low)` 和 billion-context `0.1.219`；未改全局配置、凭据、控制台服务或发布状态。
+
+### 8.1 修复与 RED → GREEN
+
+最初只把 `GOOGLE_GEMINI_BASE_URL` 也包装成 `/bili/<上游>`，真实短测仍返回 404，计量入口请求数为 0。随后用假 Key、纯本地 HTTP 探针确认：agy 的 Go 客户端将 `/bili/http://...` 整理成 `/bili/http:/...`，代理无法解析。这次失败没有到达付费上游。
+
+最终使用代理已有的 `ACP_UPSTREAM`：manager 在启动子进程时绑定当前 Gemini 中转（未配置时使用官方 Gemini 地址），Gemini 的 base URL 使用代理入口；Cloud Code 继续使用原来的 `/bili/<Cloud Code 上游>`。两条路径不会互相覆盖中转。接线必须核对会话 Gemini 上游与存活代理的启动绑定一致；绑定缺失、不一致或地址无效时原样直连，返回 `wired:false`、降级状态和原因。没有改动上游包源码或默认压缩策略。
+
+初始 5 项新测试均按预期 RED；发现 Go 路径行为后，新的入口与绑定测试再次 RED，再实现至 GREEN。覆盖两种 provider 的地址、重复接线、不同中转不串线、无绑定/无效地址降级、子进程上游冻结，以及插件服务把绑定证据传入接线构造器。
+
+§7.6 的冷启动 503 也通过本地 HTTP 替身复现：原实现首探即返回降级。现在只在既有启动窗口内重探 503，持续 503 有界退出；其他错误和超时不放宽，运行中 503 不标记为 `notReady`，避免会话服务误触发重启。
+
+### 8.2 真机短请求
+
+最终开启组返回 `SELFTEST_READY`，CLI 退出 0。计量端收到 1 次成功请求，代理持久日志有 1 条 `[acp-usage]`，转发请求含 `compress` 等插件工具声明。由此确认 **Gemini 按量请求已经串入代理并保留原中转**，不只依赖 `wired:true`。
+
+上游上报 `promptTokenCount=22721`、`candidatesTokenCount=4`、`cachedContentTokenCount=0`、`totalTokenCount=22725`。这是连通性证据，不是节省证据。Cloud Code 仅做回归测试，本轮没有该 provider 的真实登录/付费调用。
+
+### 8.3 开/关长会话：未形成有效节省对照
+
+沿用 §7.1 的前六条提示；逐条 SHA-256 与上轮脚本证据一致，字节数仍为 `[215,266251,266251,47,100,100]`。每个分组使用独立会话，逐轮继续原会话。每次运行限制最多 18 次上游请求、每请求 1.5MB，并设置 CLI 与外层超时；本轮未触发频限，没有更换凭据重试。
+
+关闭组完成六轮，最后正确召回 `Cedar-47 / Lian / 37`。开启组第 1 轮正常；第 2 轮 CLI 虽报告 `SUCCESS`，正文却为空，且沿用旧累计用量。代理日志记录等待首字节、客户端中途断流和缺少完成事件；计量端稍后仍收到成功响应与用量。第 3 轮已发起，随后主动中断该 CLI，停止后续付费轮次。不能把 CLI 的空成功、旧累计用量或 HTTP 200 当作用户轮次验收成功。
+
+以下逐请求记录直接摘自中转成功响应的最终 Gemini usage，含中断前已发生的调用；不使用 CLI 的累计字段计算，也不把 cache 列再次叠加到上报 total。
+
+| 分组/用户轮次 | promptTokenCount | candidatesTokenCount | cachedContentTokenCount | totalTokenCount |
+| --- | ---: | ---: | ---: | ---: |
+| 关闭/1 | 18111 | 1 | 0 | 18112 |
+| 关闭/2 | 57798 | 1 | 18182 | 57799 |
+| 关闭/3 | 133682 | 1 | 0 | 133683 |
+| 关闭/4 | 2267 | 1 | 131626 | 2268 |
+| 关闭/5 | 2273 | 1 | 131838 | 2274 |
+| 关闭/6 | 2277 | 38 | 132056 | 2315 |
+| 开启/1 | 22728 | 1 | 0 | 22729 |
+| 开启/2（客户端空正文） | 57920 | 86 | 22812 | 58006 |
+| 开启/3，第 1 次上游调用 | 138522 | 100 | 0 | 138622 |
+| 开启/3，第 2 次上游调用 | 138593 | 1 | 0 | 138594 |
+
+本轮实际到达上游共 **11 次**：修复短测 1 次、长测关闭 6 次、开启 4 次；另有前述 404 诊断 0 次。中转均返回用量；没有中转实际账单，因此不估算实付。代理识别本模型窗口为 1048576，日志未证明发生成功自动折叠。
+
+**结论：接线缺陷已修，真实短请求可串联；长会话连续响应、自动压缩、开启后的关键记忆与净节省均未验收。** 不计算不等长组的“节省比例”，不据此建议发布。流截断的根因本轮未定位，保留为后续独立问题；插件手动折叠和自动更新警告仍在本任务范围外。
+
+### 8.4 测试、清理与证据
+
+所有命令 cwd 和临时文件均留在指定工作树，测试使用 `TMPDIR="$PWD/.tmp"`；`.tmp/package.json` 声明 CommonJS，使既有无扩展名 npm 替身不继承仓库 ESM 设置。它不是产品改动。
+
+- `node --test test/billion-context-runtime.test.mjs test/session-context-compact.test.mjs test/plugin-marketplace-api.test.mjs`：130/130，0 失败，45970ms。
+- `npm test -- test/billion-context-runtime.test.mjs test/session-context-compact.test.mjs test/plugin-marketplace-api.test.mjs`：130/130，0 失败，46422ms，使用仓库的隔离 HOME/环境入口。
+- 台账关联的 `npm test -- test/session-plugins.test.mjs test/notebooklm-engine.test.mjs test/harmony-integration-rework.test.mjs test/desktop-device-routing.test.mjs`：46/46，0 失败，8904ms。
+- 无参数 `npm test`：**未完成且非绿**。持续出现项目发现和 DAG 夹具失败，在 569571ms 时主动中断；当时记录 2246 项，1926 通过、59 失败、250 取消、11 跳过。至少项目发现用例在相同临时目录设置下独立复现 9 过/1 失败，相关模块会过滤路径中的 `.worktrees`；DAG 用例还反复报镜像命令失败并等满 20/60 秒。其余失败未逐条定位，不能概括为全部已知问题；完整全量验证仍须独立审阅/CI 补足。
+- 未改 UI 或响应头，未跑浏览器回归；执行 `git diff --check`。
+
+三个诊断/付费运行的清理证据均为 `managerPid:null`、原代理 PID 不存活、六份抽样全局配置 SHA 未变；所有本轮 CLI 和探针进程均已退出。原始证据仅在本工作树未跟踪 `.tmp/`，不提交包含本机路径或上游细节的原始文件。
+
+| 本地证据 | SHA-256 |
+| --- | --- |
+| `agy-wiring-smoke-paid-evidence.json`（路径诊断失败） | `c7adc62a1c045cf0fd4b62d37c01121cd4de0d59c6b8415ed5172da630f7ff51` |
+| `agy-wiring-fixed-smoke-paid-evidence.json` | `9a95967956dd3873b3b09b2222e2bd36d2a6d8d5fde99c6694795e2c5dedcd4b` |
+| `agy-wiring-long-paid-evidence.json` | `8fcda99d20b1d3a9e433d8434857c7e7edbd2b053ef9f18ee89c248943511636` |
+| `targeted-test-final.log` | `337404583ebefec16cc9b11df3d4bb44d3f7a6456c783718fde3114de125ba90` |
+| `npm-targeted-test.log` | `ec6ec7e12d929a163c00213bf14025c85a1adbb70ba86534d2d677804c79ead1` |
+| `npm-test.log`（全量中断） | `d918e9ba470ea1e3ceb17a02b5aa13e7756e2acf5f40009f13538807fadbfdab` |
+
+复核命令：`node .tmp/agy-url-probe.mjs`（纯本地）、`node .tmp/paid-selftest.mjs agy-wiring-fixed-smoke`、`node .tmp/paid-selftest.mjs agy-wiring-long`、`node .tmp/analyze-agy-wiring.mjs`。这些辅助脚本由授权的上轮材料复制后在本工作树调整，不作为通用产品模块提交；长测出现空成功后应立即停止，不继续追求付费成功样本。本地辅助算力网关两次断开且无残留修改后，由主 Agent 接手实现与终验。

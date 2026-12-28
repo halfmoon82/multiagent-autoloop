@@ -126,6 +126,7 @@ function makeFakeProxyManager() {
     getPid() { return state.running ? 4242 : null; },
     getPort() { return 39217; },
     getProxyUrl() { return 'http://127.0.0.1:39217'; },
+    getGeminiUpstreamUrl() { return state.running ? 'https://generativelanguage.googleapis.com' : null; },
     isRunning() { return state.running; },
   };
 }
@@ -522,6 +523,16 @@ test('P1-1 回归：真实 resolver 对三宿主产出 http://127.0.0.1:<port>/b
     const live = await wiring;
     assert.equal(live.wired, true, `${host} 活体探测后仍应接线`);
     for (const key of keys) assert.equal(live.env[key], expected);
+    if (host === 'antigravity') {
+      assert.equal(live.env.GOOGLE_GEMINI_BASE_URL, 'http://127.0.0.1:39217');
+      const mismatched = await h.sessionPlugins.resolveBillionContextWiring({
+        host, sessionKind: 'userSession',
+        env: { GOOGLE_GEMINI_BASE_URL: 'https://other-relay.example' },
+      });
+      assert.equal(mismatched.wired, false);
+      assert.equal(mismatched.degraded, true);
+      assert.equal(mismatched.env.GOOGLE_GEMINI_BASE_URL, 'https://other-relay.example');
+    }
     assert.ok(live.healthTimeoutMs <= 800, 'healthTimeoutMs 必须 <=800ms');
   }
 });
