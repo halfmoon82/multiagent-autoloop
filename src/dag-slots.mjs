@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathS
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { MAX_SLOTS } from './dag-run.mjs';
-import { defaultGit, restoreWorktree, worktreeChanges } from './git-safe.mjs';
+import { defaultGit, preserveIgnored, restoreWorktree, worktreeChanges } from './git-safe.mjs';
 
 export class SlotError extends Error {
   constructor(message, code = 'SLOT_ERROR') { super(message); this.name = 'SlotError'; this.code = code; }
@@ -20,7 +20,7 @@ const realOf = file => {
 const inside = (root, file) => file === root || file.startsWith(root + path.sep);
 export const seg = value => String(value).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'x';
 
-export function createSlotRuntime({ project, runId, gitDir = null, remoteUrl = null, git = defaultGit, depsSource = null } = {}) {
+export function createSlotRuntime({ project, runId, gitDir = null, remoteUrl = null, git = defaultGit, depsSource = null, log = console.error } = {}) {
   if (!project || !runId) throw new SlotError('槽位运行时需要 project 与 runId', 'BAD_INPUT');
   const stateFile = path.join(gitDir || path.join(project, '.git'), `dag-${seg(runId)}-slots.json`);
   const loadState = () => { try { return JSON.parse(readFileSync(stateFile, 'utf8')); } catch { return {}; } };
@@ -31,6 +31,14 @@ export function createSlotRuntime({ project, runId, gitDir = null, remoteUrl = n
   };
   const slotPath = slot => path.join(project, '.worktrees', `dag-${runId}-slot-${checkSlot(slot)}`);
   const dirty = async slot => (await worktreeChanges({ git, cwd: slotPath(slot) })).length > 0;
+
+  // 清槽前保留被忽略的产物：<gitDir>/dag-kept/<run>/<node>/<attempt>-*，与槽位同盘，移动是原子改名。
+  const keepIgnored = async (slot, nodeId, attempt) => {
+    const keepPrefix = path.join(gitDir || path.join(project, '.git'), 'dag-kept', seg(runId), seg(nodeId), `${attempt}-`);
+    const keptDir = await preserveIgnored({ git, cwd: slotPath(slot), keepPrefix });
+    if (keptDir) log(`[dag] 槽位 ${slot} 清理前保留被忽略文件（节点 ${nodeId}）：${keptDir}`);
+    return keptDir;
+  };
 
   // 共享依赖（2026-11-20：worker 各自 npm ci，每槽位约 395MB，挤占交换区所在磁盘）：
   // 槽位有锁文件且没有 node_modules 时，软链到控制器指定的共享依赖目录；worker 自装的真实目录不覆盖。
@@ -64,7 +72,7 @@ export function createSlotRuntime({ project, runId, gitDir = null, remoteUrl = n
   };
 
   return {
-    project, runId, gitDir: gitDir || path.join(project, '.git'), remoteUrl, slotPath, git, dirty, loadState, saveState,
+    project, runId, gitDir: gitDir || path.join(project, '.git'), remoteUrl, slotPath, git, dirty, loadState, saveState, keepIgnored,
     sharedDepsLinked(slot) { try { return lstatSync(path.join(slotPath(slot), 'node_modules')).isSymbolicLink(); } catch { return false; } },
     // DAG 收尾回收：逐个移除本 run 的槽位 worktree；有未保存改动的保留并报告（不丢 WIP），不碰共享依赖源。
     async removeSlots() {
@@ -74,6 +82,7 @@ export function createSlotRuntime({ project, runId, gitDir = null, remoteUrl = n
         if (!existsSync(dir)) continue;
         if (await dirty(slot)) { kept.push(slot); continue; }
         try { if (lstatSync(path.join(dir, 'node_modules')).isSymbolicLink()) unlinkSync(path.join(dir, 'node_modules')); } catch { /* 无软链 */ }
+        await keepIgnored(slot, 'remove', `slot${slot}`);
         await git(project, ['worktree', 'remove', '--force', dir]);
         removed.push(slot);
       }
@@ -116,6 +125,7 @@ export function createSlotRuntime({ project, runId, gitDir = null, remoteUrl = n
       }
       if (await dirty(slot)) throw new SlotError(`槽位 ${slot} 有未保存改动（脏），换节点前必须先保存 WIP 再释放`, 'SLOT_DIRTY');
       const baseCommit = requestedBaseCommit;
+      await keepIgnored(slot, `prepare-${nodeId}`, `slot${slot}`);
       // 不用 checkout/restore：symbolic-ref + read-tree + archive 恢复，避免 smudge filter。
       await git(dir, ['update-ref', `refs/heads/${branch}`, baseCommit]);
       await git(dir, ['symbolic-ref', 'HEAD', `refs/heads/${branch}`]);

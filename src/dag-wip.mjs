@@ -21,14 +21,23 @@ async function buildWip(rt, slot, message) {
   const inTree = new Set(String(await rt.git(dir, ['ls-tree', '-r', '--name-only', tree])).split('\n').filter(Boolean));
   const missing = untracked.filter(file => !inTree.has(file));
   if (missing.length) throw new SlotError(`WIP 未包含未跟踪文件：${missing.join(',')}`, 'WIP_INCOMPLETE');
-  return { tree, commit };
+  return { tree, commit, head };
 }
 
+// 存档只增不改：清理中途失败后重试时工作区可能已残缺，不得覆盖已有存档。
+// 同状态复用原 ref；状态不同写到 <attempt>-r1、-r2…
 export async function saveWip(rt, { slot, nodeId, attempt }) {
-  const ref = wipRef(rt.runId, nodeId, attempt);
+  const base = wipRef(rt.runId, nodeId, attempt);
   const built = await buildWip(rt, slot, `${rt.runId}:${nodeId}:${attempt}`);
   if (!built) return null;
-  await rt.git(rt.project, ['update-ref', ref, built.commit]);
+  const saved = String(await rt.git(rt.project, ['for-each-ref', '--format=%(refname) %(tree) %(parent)', base, `${base}-r*`]))
+    .split('\n').filter(Boolean).map(line => line.split(' '));
+  const same = saved.find(([, tree, parent]) => tree === built.tree && parent === built.head);
+  if (same) return same[0];
+  const taken = new Set(saved.map(([name]) => name));
+  let ref = base;
+  for (let i = 1; taken.has(ref); i++) ref = `${base}-r${i}`;
+  await rt.git(rt.project, ['update-ref', ref, built.commit, '']); // 旧值为空：只新建，不覆盖
   return ref;
 }
 
@@ -40,8 +49,9 @@ export async function releaseSlotWorktree(rt, { slot, nodeId, attempt }) {
     const { tree } = await buildWorktreeTree({ git: rt.git, cwd: dir, base: 'HEAD' });
     const same = tree === String(await rt.git(rt.project, ['rev-parse', `${ref}^{tree}`])).trim();
     if (!same) throw new SlotError('WIP 与工作区不一致，拒绝清理', 'WIP_MISMATCH');
-    await restoreWorktree({ git: rt.git, cwd: dir, commit: 'HEAD' });
   }
+  const keptDir = await rt.keepIgnored(slot, nodeId, attempt); // 移不走即抛出，不清理
+  if (ref) await restoreWorktree({ git: rt.git, cwd: dir, commit: 'HEAD' });
   const state = rt.loadState(); delete state[slot]; rt.saveState(state);
-  return { wipRef: ref };
+  return { wipRef: ref, keptDir };
 }
