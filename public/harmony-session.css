@@ -121,9 +121,9 @@ html[data-shell="harmony"][data-fold-mode="inner"] #session-sidebar[hidden]{disp
 html[data-shell="harmony"][data-fold-mode="inner"] #session-sidebar-rail{width:28px;padding:10px 0;font-size:11px}
 html[data-shell="harmony"][data-fold-mode="inner"] #session-sidebar-rail[hidden]{display:none!important}
 html[data-shell="harmony"][data-fold-mode="inner"] .session-items{max-height:none}
-html[data-shell="harmony"][data-fold-mode="inner"] .session-composer-tools .mission-drawer-trigger{order:1}
-html[data-shell="harmony"][data-fold-mode="inner"] .session-composer-tools [data-action="interrupt-session"]{order:2}
-html[data-shell="harmony"][data-fold-mode="inner"] .session-composer-tools button[type="submit"]{order:3;margin-left:8px}
+html[data-shell="harmony"][data-fold-mode="inner"] .session-composer-tools .mission-drawer-trigger{order:2}
+html[data-shell="harmony"][data-fold-mode="inner"] .session-composer-tools [data-action="interrupt-session"]{order:3}
+html[data-shell="harmony"][data-fold-mode="inner"] .session-composer-tools button[type="submit"]{order:5;margin-left:8px}
 html[data-shell="harmony"][data-fold-mode="inner"] #session-workspace{display:grid;grid-template-columns:minmax(0,1fr);align-items:stretch}
 html[data-shell="harmony"][data-fold-mode="inner"] #session-workspace.has-harmony-subpane,html[data-shell="harmony"][data-fold-mode="inner"] #session-workspace.has-plugin-pane{grid-template-columns:minmax(0,1fr) 276px!important;gap:0!important;align-items:stretch}
 html[data-shell="harmony"][data-fold-mode="inner"] #session-workspace>.session-plugin-pane{width:276px;border:0;border-left:1px solid var(--line);border-radius:0}
@@ -144,6 +144,11 @@ html[data-shell="harmony"] .harmony-plugin-tabs{display:flex;flex-wrap:nowrap;ga
 html[data-shell="harmony"] .harmony-plugin-tab-btn{flex:1 1 0;min-width:0;border:0;border-radius:8px;background:#e6f0eb;padding:6px 8px;font-size:12.5px;font-weight:700;color:var(--accent-dark);white-space:nowrap}
 html[data-shell="harmony"] .harmony-plugin-tab-btn.active{background:#fff;color:var(--ink);box-shadow:0 1px 2px rgba(0,0,0,.08)}
 html[data-shell="harmony"] #session-plugin-pane[data-harmony-plugin-tab="marketplace"]>:not(.harmony-plugin-tabs):not(.harmony-plugin-market){display:none!important}
+/* Web 层 session-plugins.mjs 在鸿蒙壳内也渲染了一套 [role=tablist] 页签栏与市场列表：
+   鸿蒙壳由 harmony-session 独家接管页签，隐藏 Web 那套页签栏与 Web 市场容器（.plugin-marketplace-list），
+   但保留已安装列表内容（browser-harmony-session 回归依赖），避免双页签栏重复渲染。 */
+html[data-shell="harmony"] #session-plugin-pane .session-plugin-tabs{display:none!important}
+html[data-shell="harmony"] #session-plugin-pane .plugin-marketplace-list{display:none!important}
 html[data-shell="harmony"] .harmony-plugin-market[hidden]{display:none!important}
 html[data-shell="harmony"] .harmony-plugin-market{display:flex;flex-direction:column;gap:8px;padding:8px;min-width:0}
 html[data-shell="harmony"] .harmony-plugin-market-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;font-weight:700;color:var(--ink)}
@@ -167,12 +172,15 @@ html[data-shell="harmony"] .harmony-plugin-stats{display:flex;flex-direction:col
 html[data-shell="harmony"] .harmony-plugin-stat-line{font-size:11.5px;color:var(--muted);overflow-wrap:anywhere}
 
 /* 紧凑上下文圆环（输入框工具行，390px 窄屏与折叠屏内外屏均不折行） */
-html[data-shell="harmony"] .session-composer-tools{flex-wrap:nowrap;min-width:0;gap:6px}
+html[data-shell="harmony"] .session-composer-tools{flex-wrap:nowrap;align-items:center;min-width:0;gap:6px}
 /* 390px 窄屏：工具行按钮一律可收缩，圆环固定在行内不被挤出视口 */
-html[data-shell="harmony"] .session-composer-tools>:not(.harmony-context-ring){flex:0 1 auto;min-width:0;max-width:100%}
+html[data-shell="harmony"] .session-composer-tools>:not(.harmony-context-ring):not(.session-composer-spacer){flex:0 1 auto;min-width:0;max-width:100%}
 html[data-shell="harmony"] .session-composer-tools>.button{padding:0 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-html[data-shell="harmony"] .session-composer-spacer{flex:1 1 0;min-width:2px}
-html[data-shell="harmony"] .harmony-context-ring{order:6;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:34px;min-width:34px;height:26px;min-height:26px;padding:0 4px;margin-left:4px;border:1px solid var(--line);border-radius:999px;background:#fff;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden}
+html[data-shell="harmony"] .session-composer-tools>.session-composer-spacer{flex:1 1 0;min-width:2px;order:1}
+html[data-shell="harmony"] .session-composer-tools>.mission-drawer-trigger{order:2}
+html[data-shell="harmony"] .session-composer-tools>[data-action="interrupt-session"]{order:3}
+html[data-shell="harmony"] .harmony-context-ring{order:4;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:34px;min-width:34px;height:26px;min-height:26px;padding:0 4px;margin-left:0;border:1px solid var(--line);border-radius:999px;background:#fff;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden}
+html[data-shell="harmony"] .session-composer-tools>button[type="submit"]{order:5}
 html[data-shell="harmony"] .harmony-context-ring[data-state="ok"]{border-color:#4fa87f;color:#1f6b48;background:#f1fbf5}
 html[data-shell="harmony"] .harmony-context-ring[data-state="warn"]{border-color:#e0a05a;color:#8a5312;background:#fff8ee}
 html[data-shell="harmony"] .harmony-context-ring[data-state="hot"]{border-color:#d0685a;color:#a52f20;background:#fdefec}

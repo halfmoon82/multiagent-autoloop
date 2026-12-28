@@ -463,6 +463,13 @@ async function runHarmonyMarketplacePart() {
     await clickIn(page, '#session-plugins-entry');
     await waitForIn(page, '#session-plugin-pane:not([hidden])', '鸿蒙插件面板打开');
     await waitForIn(page, '[data-harmony-plugin-tabs]', '鸿蒙双页签栏挂载');
+    // 鸿蒙插件面板只显示 1 套可见页签栏：Web 层 [role=tablist] 页签栏在鸿蒙壳下被隐藏，不出现两排页签栏
+    const harmonySingleTabBar = await page.evaluate(() => {
+      const visibleBars = [...document.querySelectorAll('#session-plugin-pane [data-harmony-plugin-tabs], #session-plugin-pane .session-plugin-tabs')]
+        .filter(node => !node.hidden && node.getBoundingClientRect().height > 0);
+      return visibleBars.length;
+    });
+    assert.equal(harmonySingleTabBar, 1, `鸿蒙插件面板只显示 1 套可见页签栏，实际 ${harmonySingleTabBar} 套（Web 重复页签栏须隐藏）`);
     // 无需等待 1-2s 轮询：同步点击页签并立即校验 aria-pressed 与市场区 hidden 翻转
     const syncSwitchToMarket = await page.evaluate(() => {
       const marketBtn = document.querySelector('button[data-harmony-plugin-tab="marketplace"]');
@@ -547,6 +554,50 @@ async function runHarmonyMarketplacePart() {
     assert.ok(
       harmonyRingGeom.left >= 0 && harmonyRingGeom.right <= harmonyRingGeom.viewportWidth && harmonyRingGeom.width > 0,
       `鸿蒙 390 视口下上下文圆环须完整落于视口内，实际 left=${harmonyRingGeom.left}, right=${harmonyRingGeom.right}, vw=${harmonyRingGeom.viewportWidth}`,
+    );
+    // 仅存在 1 个可见上下文圆环，且无残留 .context-ring-wrap（Web 层 [data-context-ring] 已被撤下）
+    const harmonyRingUniqueness = await page.evaluate(() => {
+      const rings = [...document.querySelectorAll('.session-card [data-harmony-context-ring], .session-card [data-context-ring]')]
+        .filter(node => !node.hidden && node.getBoundingClientRect().height > 0);
+      return {
+        visibleCount: rings.length,
+        wrapLeft: document.querySelectorAll('.session-card .context-ring-wrap').length,
+      };
+    });
+    assert.equal(harmonyRingUniqueness.visibleCount, 1, `鸿蒙工具行只保留 1 个可见上下文圆环，实际 ${harmonyRingUniqueness.visibleCount} 个`);
+    assert.equal(harmonyRingUniqueness.wrapLeft, 0, `鸿蒙工具行不得残留 .context-ring-wrap 空壳，实际 ${harmonyRingUniqueness.wrapLeft} 个`);
+    // spacer 保持 flex-grow:1 推动右侧按钮靠右 + 圆环紧邻发送键左侧（同一行、间隔小、都在 0..390 视口内）
+    const harmonySpacerAdjacency = await page.evaluate(() => {
+      const tools = document.querySelector('.session-card form.session-message .session-composer-tools');
+      const spacer = tools?.querySelector('.session-composer-spacer');
+      const ring = tools?.querySelector('[data-harmony-context-ring]');
+      const send = tools?.querySelector('button[type="submit"]');
+      const sRect = spacer?.getBoundingClientRect();
+      const rRect = ring?.getBoundingClientRect();
+      const dRect = send?.getBoundingClientRect();
+      const tRect = tools?.getBoundingClientRect();
+      const spacerStyle = spacer ? getComputedStyle(spacer) : null;
+      return {
+        spacerWidth: sRect ? Math.round(sRect.width) : -1,
+        spacerFlexGrow: spacerStyle ? spacerStyle.flexGrow : '',
+        toolsRight: tRect ? Math.round(tRect.right) : -1,
+        ringLeft: rRect ? Math.round(rRect.left) : -1,
+        ringRight: rRect ? Math.round(rRect.right) : -1,
+        sendLeft: dRect ? Math.round(dRect.left) : -1,
+        sendRight: dRect ? Math.round(dRect.right) : -1,
+        sameRow: Boolean(rRect && dRect && Math.abs(((rRect.top + rRect.bottom) / 2) - ((dRect.top + dRect.bottom) / 2)) <= 4),
+        gap: (rRect && dRect) ? Math.round(dRect.left - rRect.right) : -999,
+        vw: window.innerWidth,
+        inViewport: Boolean(rRect && dRect && rRect.left >= 0 && dRect.right <= window.innerWidth),
+      };
+    });
+    assert.ok(
+      harmonySpacerAdjacency.spacerFlexGrow === '1' && harmonySpacerAdjacency.spacerWidth > 0 && harmonySpacerAdjacency.sendRight >= harmonySpacerAdjacency.toolsRight - 4,
+      `鸿蒙 390 视口下 .session-composer-spacer 须保持 flex-grow=1 且发送键靠右对齐，实际 flexGrow=${harmonySpacerAdjacency.spacerFlexGrow}, spacer=${harmonySpacerAdjacency.spacerWidth}, sendRight=${harmonySpacerAdjacency.sendRight}/${harmonySpacerAdjacency.toolsRight}`,
+    );
+    assert.ok(
+      harmonySpacerAdjacency.sameRow && harmonySpacerAdjacency.gap >= 0 && harmonySpacerAdjacency.gap <= 24 && harmonySpacerAdjacency.inViewport,
+      `鸿蒙上下文圆环须紧邻发送键左侧（同一行、ring.right<=send.left、间隔<=24、都在 390 视口内），实际 gap=${harmonySpacerAdjacency.gap}, sameRow=${harmonySpacerAdjacency.sameRow}, inViewport=${harmonySpacerAdjacency.inViewport}, ring=${harmonySpacerAdjacency.ringLeft}..${harmonySpacerAdjacency.ringRight}, send=${harmonySpacerAdjacency.sendLeft}..${harmonySpacerAdjacency.sendRight}`,
     );
     await page.evaluate(() => {
       (document.querySelector('[data-harmony-context-ring]') || document.querySelector('[data-context-ring]')).click();

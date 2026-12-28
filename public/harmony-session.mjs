@@ -1216,11 +1216,9 @@ export function createHarmonySession({
     const pane = marketPane();
     if (!pane) return;
     if (!isHarmonyShell() || pane.hidden) return;
-    // Web 端 session-plugins.mjs 已渲染双页签时不重复挂载，只保证已安装列表零回归
-    if (pane.querySelector('[role="tablist"], [data-session-plugin-tabs], [data-plugin-tabs]')) {
-      pane.dataset.harmonyPluginTab = harmonyPluginTab;
-      return;
-    }
+    // Web 端 session-plugins.mjs 合入 main 后也渲染了一套 [role="tablist"] 页签：
+    // 鸿蒙壳由 harmony-session 独家接管页签栏，Web 那套页签栏由 harmony-session.css 隐藏，
+    // 但其已安装列表内容保留（browser-harmony-session 回归依赖），避免双页签栏重复渲染。
     let bar = pane.querySelector('[data-harmony-plugin-tabs]');
     if (!bar) {
       bar = el('div', 'harmony-plugin-tabs');
@@ -1456,22 +1454,25 @@ export function createHarmonySession({
     }
     const stalePopover = $('harmony-context-popover');
     if (stalePopover && stalePopover.dataset.session !== String(session.id)) stalePopover.remove();
-    // 调度会话严格不渲染圆环与弹层
+    // 调度会话严格不渲染圆环与弹层（Web 层渲染的 [data-context-ring] 一并撤下）
     if ((session.kind || 'normal') === 'scheduling') {
-      tools.querySelector('[data-harmony-context-ring]')?.remove();
+      tools.querySelectorAll('[data-harmony-context-ring],[data-context-ring]').forEach(node => (node.closest('.context-ring-wrap') || node).remove());
       $('harmony-context-popover')?.remove();
       closeContextPopover();
       return;
     }
-    // Web 层已渲染上下文圆环时复用，不重复建
-    if (tools.querySelector('[data-context-ring]')) return;
+    // 鸿蒙壳由 harmony-session 独家接管圆环与弹层：撤下 Web 层重复渲染的 [data-context-ring]，
+    // 保证工具行只有一个圆环，且弹层是锚在输入框正上方的 #harmony-context-popover（P1 ②）。
+    tools.querySelectorAll('[data-context-ring]').forEach(node => (node.closest('.context-ring-wrap') || node).remove());
     let ring = tools.querySelector('[data-harmony-context-ring]');
     if (!ring) {
       ring = el('button', 'harmony-context-ring');
       ring.type = 'button';
       ring.dataset.harmonyContextRing = '1';
       ring.setAttribute('aria-haspopup', 'dialog');
-      tools.append(ring);
+      // 圆环必须紧邻「发送」左侧：插到提交按钮之前，而非 append 到行尾（P2 ⑤）
+      const submit = tools.querySelector('button[type="submit"]');
+      if (submit) submit.before(ring); else tools.append(ring);
     }
     const usage = readContextUsage(session);
     ring.dataset.state = usage.applicable ? usage.level : 'unknown';
