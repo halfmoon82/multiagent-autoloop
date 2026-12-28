@@ -77,6 +77,38 @@ export function antigravityAgent({ env = process.env, worker, resolve = resolveE
   return { name: 'Antigravity', worker, use: 'acp', command: [resolved.path, 'acp'], access: 'edit' };
 }
 
+const EASYCODE_BIN_RE = /^easycode(?:-acp)?(?:\.(?:js|cjs|mjs|cmd|exe))?$/i;
+export function isEasyCodeCommand(command) {
+  if (!Array.isArray(command)) return false;
+  return command.slice(0, 2).some(part => typeof part === 'string' && EASYCODE_BIN_RE.test(path.basename(part)));
+}
+
+export function easycodeAgent({ env = process.env, worker, resolve = resolveExecutable } = {}) {
+  const resolved = resolve('easycode', env);
+  if (!resolved || !worker) return null;
+  // console-acp marks a writable ACP development platform: generated Hub tiers become hub-acp.
+  return { name: 'Easy Code', worker, use: 'console-acp', command: [resolved.path, '--acp'], access: 'edit' };
+}
+
+function easyCodeCredentialEvidence(env) {
+  if (!env.HOME) return { status: 'unknown', evidence: [] };
+  const file = path.join(env.HOME, '.easycode-user', 'jwt-token.json');
+  if (!existsSync(file)) {
+    return { status: 'unauthenticated', evidence: [evidence.negative('config-credentials', '未找到 ~/.easycode-user/jwt-token.json（只查存在性）；请先运行 easycode --login-browser 或 easycode --login 完成登录')] };
+  }
+  let token;
+  try { token = JSON.parse(readFileSync(file, 'utf8')); }
+  catch { return { status: 'unknown', evidence: [evidence.neutral('config-credentials', '~/.easycode-user/jwt-token.json 无法解析，登录状态未核实')] }; }
+  const hasAccess = typeof token?.accessToken === 'string' && token.accessToken.length > 0;
+  const refreshable = typeof token?.refreshToken === 'string' && token.refreshToken.length > 0;
+  const expiresAt = Number(token?.expiresAt);
+  const fresh = !Number.isFinite(expiresAt) || expiresAt > Date.now();
+  if (refreshable || (hasAccess && fresh)) {
+    return { status: 'authenticated', evidence: [evidence.positive('config-credentials', '存在 Easy Code 登录凭据 ~/.easycode-user/jwt-token.json（只查有效期，不读取凭据值）')] };
+  }
+  return { status: 'unauthenticated', evidence: [evidence.negative('config-credentials', '未找到有效 Easy Code 登录凭据或已过期；请重新运行 easycode --login-browser 或 easycode --login 登录')] };
+}
+
 const codexHome = env => env.CODEX_HOME || path.join(env.HOME || '', '.codex');
 const readText = file => { try { return readFileSync(file, 'utf8'); } catch { return null; } };
 
@@ -282,17 +314,30 @@ export async function probePlatform(agent, { env = process.env, acp = probeAcp, 
         const basename = path.basename(resolved.path);
         const antigravity = basename === 'agy' || basename === 'agy.exe';
         const isCodeBuddy = /^codebuddy(?:\.exe)?$/i.test(basename);
-        // 仅对需要 session/new 判定的宿主（agy、codebuddy）在默认探测下读取会话元数据，避免通用假 ACP 在测试里等 session/new 超时。
-        const metadata = antigravity || (acp === probeAcp && isCodeBuddy) ? await probeAcpMetadata(acpCommand, { env, fresh: ttlMs === 0 }) : null;
+        const easycode = isEasyCodeCommand(agent.command || acpCommand);
+        // 仅对需要 session/new 判定的宿主（agy、codebuddy、easycode）在默认探测下读取会话元数据，避免通用假 ACP 在测试里等 session/new 超时。
+        const metadata = antigravity || easycode || (acp === probeAcp && isCodeBuddy) ? await probeAcpMetadata(acpCommand, { env, fresh: ttlMs === 0 || easycode }) : null;
         const adapter = metadata?.sessionAdapter || await acp(acpCommand, { env });
         if (adapter === 'verified-acp') {
           capability.sessionAdapter = 'verified-acp';
           capability.evidence.push(evidence.positive('acp-handshake', 'ACP initialize 握手成功'));
           capability.acpModes = (metadata?.session?.configOptions || []).filter(option => typeof option.id === 'string' && Array.isArray(option.options))
             .map(option => ({ configId: option.id, values: option.options.filter(item => typeof item.value === 'string').map(item => item.value) }));
+          if (easycode && Array.isArray(metadata?.session?.modes?.availableModes)) {
+            capability.acpModes = [...(capability.acpModes || []), { configId: 'mode', values: metadata.session.modes.availableModes.map(item => item.id).filter(Boolean) }];
+          }
           if (catalogModels?.length || metadata?.session?.models?.availableModels?.length) capability.evidence.push(evidence.positive('acp-models', `ACP 模型清单返回 ${catalogModels?.length || metadata.session.models.availableModels.length} 个模型`));
-          capability.authStatus = metadata?.authStatus || (catalogModels?.length ? 'authenticated' : 'unknown');
-          if (capability.authStatus === 'unauthenticated') {
+          if (easycode) {
+            const credential = easyCodeCredentialEvidence(env);
+            capability.authStatus = credential.status;
+            capability.evidence.push(...credential.evidence);
+            const reported = metadata?.session?.models?.availableModels || [];
+            if (capability.authStatus !== 'authenticated' && reported.some(item => typeof item?.modelId === 'string' && item.modelId !== 'auto')) {
+              capability.authStatus = 'authenticated';
+              capability.evidence.push(evidence.positive('acp-models', 'Easy Code ACP 已返回非 auto 模型（据此判定登录可用）'));
+            }
+          } else capability.authStatus = metadata?.authStatus || (catalogModels?.length ? 'authenticated' : 'unknown');
+          if (capability.authStatus === 'unauthenticated' && !capability.evidence.some(item => item.outcome === 'negative' && /登录/.test(item.detail))) {
             capability.evidence.push(evidence.negative('cli-status', isCodeBuddy
               ? 'ACP 明确要求先完成登录（session/new 返回 Authentication required；若已扫码登录仍报错，请检查是否运行在沙盒或受限权限下）'
               : 'ACP 明确要求先完成登录'));

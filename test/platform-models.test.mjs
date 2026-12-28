@@ -167,6 +167,60 @@ test('Antigravity task tiers send model markers through the Hub worker, never to
   } finally { rmSync(root, { recursive: true, force: true }); rmSync(config.root, { recursive: true, force: true }); }
 });
 
+test('Easy Code virtual host persists console-acp agent and generates hub-acp tiers', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pm-easycode-'));
+  const bin = path.join(root, 'bin'); const easycode = path.join(bin, 'easycode');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(easycode, '#!/bin/sh\nexit 0\n'); chmodSync(easycode, 0o755);
+  const config = setup(baseRules());
+  config.port = 50761;
+  try {
+    const input = settings({
+      platforms: { ...settings().platforms, easycode: { light: 'easy-a', standard: 'easy-b', heavy: 'easy-c' } },
+      roles: { dev: { primary: 'easycode', fallback: 'claude' }, review: { primary: 'claude', fallback: 'codex-full' }, coord: { primary: 'easycode', fallback: 'claude' } },
+      sessions: { coord: { tier: 'light' }, design: { platform: 'easycode', tier: 'light' }, normal: { platform: 'easycode', tier: 'standard' } },
+    });
+    await applyPlatformModels(config, input, {
+      ...opts,
+      env: { ...process.env, HOME: root, PATH: `${bin}:${process.env.PATH}` },
+      probePlatform: async agent => ({ ...verifiedProbe(agent), sessionAdapter: ['acp', 'console-acp'].includes(agent.use) ? 'verified-acp' : verifiedProbe(agent).sessionAdapter }),
+    });
+    const saved = rulesOf(config);
+    assert.equal(saved.agents.easycode.use, 'console-acp');
+    assert.deepEqual(saved.agents.easycode.command, [easycode, '--acp']);
+    for (const [tier, model] of [['light', 'easy-a'], ['standard', 'easy-b'], ['heavy', 'easy-c']]) {
+      const agent = saved.agents[`easycode-tier-${tier}`];
+      assert.equal(agent.use, 'hub-acp', 'Easy Code tiers must run through the Hub ACP worker');
+      assert.equal(agent.access, 'edit');
+      assert.deepEqual(agent.command, [easycode, '--acp', '--model', model]);
+    }
+    assert.ok(existsSync(path.join(config.root, 'plugins/console-acp/agent.ts')));
+  } finally { rmSync(root, { recursive: true, force: true }); rmSync(config.root, { recursive: true, force: true }); }
+});
+
+test('Easy Code default model reads Easy Code settings, never WorkBuddy settings', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pm-easycode-model-'));
+  const home = path.join(root, 'home');
+  try {
+    mkdirSync(path.join(home, '.codebuddy'), { recursive: true });
+    writeFileSync(path.join(home, '.codebuddy', 'settings.json'), JSON.stringify({ model: 'workbuddy-model' }));
+    const raw = { agents: { easycode: { name: 'Easy Code', worker: 'w', use: 'console-acp', command: ['/bin/easycode', '--acp'], access: 'edit' } }, rules: [] };
+    const previousHome = process.env.HOME;
+    try {
+      process.env.HOME = home;
+      const env = { ...process.env, HOME: home };
+      const withoutEasySettings = discoverPlatforms(raw, { env, catalog: {}, probe: () => ({}), includeAntigravity: false }).find(platform => platform.id === 'easycode');
+      assert.equal(withoutEasySettings.defaultModel, null, '不得回退读取 WorkBuddy 的 ~/.codebuddy/settings.json');
+      mkdirSync(path.join(home, '.easycode-user'), { recursive: true });
+      writeFileSync(path.join(home, '.easycode-user', 'settings.json'), JSON.stringify({ preferredModel: 'easy-preferred' }));
+      const withEasySettings = discoverPlatforms(raw, { env, catalog: {}, probe: () => ({}), includeAntigravity: false }).find(platform => platform.id === 'easycode');
+      assert.equal(withEasySettings.defaultModel, 'easy-preferred');
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('Antigravity worker plugin targets the console actual ephemeral listen port', async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'pm-antigravity-port-'));
   const agy = path.join(root, 'agy');

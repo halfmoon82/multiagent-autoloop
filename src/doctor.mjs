@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PLATFORM_CATALOG, defaultCatalog, defaultModelOf, defaultProbeAsync, parseTierAgent, readPlatformModels } from './platform-models.mjs';
 import { discoverModelCatalog } from './model-catalog.mjs';
+import { isEasyCodeCommand } from './platform-probe.mjs';
 import { discoverGitProjects } from './projects.mjs';
 import { dagEventType } from './dag-runtime.mjs';
 import { resolveProjectsRoot } from './config.mjs';
@@ -212,6 +213,12 @@ async function checkSelectedPlatforms(home, options) {
         && Array.isArray(agent.command) && path.basename(agent.command[0] || '') === 'agy');
       if (candidates.length === 1) template = { id: candidates[0][0] };
     }
+    if (!template && id === 'easycode') {
+      const candidates = Object.entries(agents).filter(([agentId, agent]) => !parseTierAgent(agentId)
+        && ['acp', 'console-acp'].includes(agent?.use)
+        && isEasyCodeCommand(agent.command));
+      if (candidates.length === 1) template = { id: candidates[0][0] };
+    }
     if (!template) { checks.push(fail(checkId, `${entry.name} 尚未登记为执行端`, '先在运行规则中登记所选平台')); continue; }
     const executorId = template.id;
     const agent = agents[executorId];
@@ -225,7 +232,9 @@ async function checkSelectedPlatforms(home, options) {
         `${entry.name} 尚未登录${basis ? `（${basis}）` : ''}`,
         id === 'codebuddy'
           ? '请在未进沙盒的系统原生终端运行 codebuddy 并执行 /login 扫码登录；若已登录仍失败，请检查控制台或探查是否运行在沙盒/受限权限环境导致无法读取凭据'
-          : '在该 CLI 自带的登录流程中完成登录或配置 API key 后重试',
+          : id === 'easycode'
+            ? '请在系统原生终端运行 easycode --login-browser 完成浏览器登录，或运行 easycode --login <API Key> 后重试；不要把密钥发到会话里'
+            : '在该 CLI 自带的登录流程中完成登录或配置 API key 后重试',
       ));
       continue;
     }

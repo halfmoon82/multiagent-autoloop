@@ -3,6 +3,7 @@
 // 走与真实派活相同的接入方式：Codex / Claude Code 用 CLI 非交互模式；ACP 平台（WorkBuddy、Antigravity…）走 ACP 会话
 // ——实测 Antigravity 的 CLI 打印模式会报「地区不可用」，而控制台实际使用的 ACP 通道正常，不能拿 CLI 结论代替。
 import { execFile, spawn } from 'node:child_process';
+import { isEasyCodeCommand } from './platform-probe.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -84,6 +85,7 @@ const runCli = (command, args, { cwd, timeoutMs, env }) => new Promise(resolve =
 // 不给任何工具权限：代理发来的权限请求一律回 cancelled。整个进程组在结束或超时时清理。
 export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(resolve => {
   const antigravity = isAntigravity(command);
+  const easycode = isEasyCodeCommand(command);
   const argv = antigravity ? command : [...command, '--model', model];
   const child = spawn(argv[0], argv.slice(1), { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' });
   let buffer = ''; let stdout = ''; let stderr = ''; let settled = false; let sessionId = null;
@@ -110,6 +112,7 @@ export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(r
       else if (message.id === 2) {
         sessionId = message.result?.sessionId;
         if (antigravity) send({ id: 3, method: 'session/set_config_option', params: { sessionId, configId: 'model', value: model } });
+        else if (easycode) send({ id: 3, method: 'session/set_mode', params: { sessionId, modeId: 'default' } });
         else prompt();
       } else if (message.id === 3) prompt();
       else if (message.id === 4) {

@@ -312,7 +312,7 @@ export function initAdmin({ api, toast }) {
       tr.append(tierCell); body.append(tr);
     }
     table.append(body); labelColumns(table); panel.append(table);
-    panel.append(el('p', 'subtle admin-foot', '新建会话默认档位：设计会话为专家档 xhigh（所选平台未配专家档时回退高档）、普通会话为中档、调度会话为低档且只认三档。会话类改动只影响之后新建的会话，已打开的会话保持原平台和模型；主平台有在途频限绕行登记时，新建会话自动落到备用平台并在会话卡片标注（在途会话不迁移）。新建会话时也可以临时改选平台或单次改选模型档位。Codex 带只读/工作区写沙箱；Claude Code、WorkBuddy 没有沙箱，靠控制台权限矩阵把越权操作转成会话内决策卡，由您决定。'));
+    panel.append(el('p', 'subtle admin-foot', '新建会话默认档位：设计会话为专家档 xhigh（所选平台未配专家档时回退高档）、普通会话为中档、调度会话为低档且只认三档。会话类改动只影响之后新建的会话，已打开的会话保持原平台和模型；主平台有在途频限绕行登记时，新建会话自动落到备用平台并在会话卡片标注（在途会话不迁移）。新建会话时也可以临时改选平台或单次改选模型档位。Codex 带只读/工作区写沙箱；Claude Code、WorkBuddy、Easy Code 没有沙箱，靠控制台权限矩阵把越权操作转成会话内决策卡，由您决定。'));
     return panel;
   }
 

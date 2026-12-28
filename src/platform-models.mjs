@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { probeAcp } from './acp-probe.mjs';
 import { installNativeBillingLauncher, planNativeBillingLaunchers } from './native-billing-launcher.mjs';
 import { cachedModelCatalog, discoverModelCatalog } from './model-catalog.mjs';
-import { antigravityAgent, probePlatform, probePlatformSync, verdictOf, codexHasCustomProvider } from './platform-probe.mjs';
+import { antigravityAgent, easycodeAgent, isEasyCodeCommand, probePlatform, probePlatformSync, verdictOf, codexHasCustomProvider } from './platform-probe.mjs';
 import { readDetours, updateDetoursUnlocked, withStateLockAsync, DetourError } from './detour.mjs';
 import { TIERS } from './dag-tier.mjs';
 import { consumes, dagEventType, dagPlatformEventType, dagPlatformRuleName, isDagPlatformRule } from './dag-routing.mjs';
@@ -102,6 +102,7 @@ export const PLATFORM_CATALOG = Object.freeze([
   { id: 'claude', name: 'Claude Code', executable: 'claude', adapter: 'native', authCheck: 'cli-status+credentials', modelCatalog: 'acp-metadata' },
   { id: 'codebuddy', name: 'WorkBuddy / CodeBuddy', executable: 'codebuddy', adapter: 'acp', authCheck: 'acp-handshake+models', modelCatalog: 'acp-metadata' },
   { id: 'antigravity', name: 'Antigravity', executable: 'agy', adapter: 'acp', authCheck: 'acp-session', modelCatalog: 'acp-metadata' },
+  { id: 'easycode', name: 'Easy Code', executable: 'easycode', adapter: 'acp', authCheck: 'acp-handshake+credentials', modelCatalog: 'acp-metadata' },
   { id: 'gemini', name: 'Gemini CLI', executable: 'gemini', adapter: 'none', authCheck: 'unknown', modelCatalog: 'unknown' },
   { id: 'opencode', name: 'OpenCode', executable: 'opencode', adapter: 'none', authCheck: 'unknown', modelCatalog: 'unknown' },
   { id: 'qwen', name: 'Qwen Code', executable: 'qwen', adapter: 'none', authCheck: 'unknown', modelCatalog: 'unknown' },
@@ -112,12 +113,22 @@ export { codexHasCustomProvider };
 export const defaultProbe = agent => probePlatformSync(agent);
 export const defaultProbeAsync = (agent, options = {}) => probePlatform(agent, options);
 
+const virtualHostMatches = {
+  antigravity: agent => isAcp(agent) && path.basename(agent.command?.[0] || '') === 'agy' && agent.command?.[1] === 'acp',
+  easycode: agent => isAcp(agent) && isEasyCodeCommand(agent.command),
+};
+const virtualPlatforms = ({ include = true, worker, env } = {}) => (include ? [
+  ['antigravity', antigravityAgent({ worker, env })],
+  ['easycode', easycodeAgent({ worker, env })],
+] : []).filter(([, agent]) => Boolean(agent));
+
 async function asyncPlatformProbe(raw, { includeAntigravity = true, env = process.env, probePlatform = defaultProbeAsync } = {}) {
   const keyOf = agent => JSON.stringify([agent.use, agent.program, agent.command]);
   const agents = new Map(Object.entries(raw.agents || {}).filter(([id, agent]) => !parseTierAgent(id) && !isCoordAgent(id) && !NON_AI_USES.has(agent.use)).map(([, agent]) => [keyOf(agent), agent]));
   const worker = Object.entries(raw.agents || {}).find(([id, agent]) => agent.worker && !parseTierAgent(id) && !isCoordAgent(id) && !NON_AI_USES.has(agent.use) && (agent.access || 'edit') !== 'read')?.[1]?.worker;
-  const virtual = includeAntigravity ? antigravityAgent({ worker, env }) : null;
-  if (virtual && ![...agents.values()].some(agent => isAcp(agent) && JSON.stringify(agent.command) === JSON.stringify(virtual.command))) agents.set(keyOf(virtual), virtual);
+  for (const [id, virtual] of virtualPlatforms({ include: includeAntigravity, worker, env })) {
+    if (![...agents.values()].some(virtualHostMatches[id])) agents.set(keyOf(virtual), virtual);
+  }
   const results = new Map(await Promise.all([...agents].map(async ([key, agent]) => [key, await probePlatform(agent, { env })])));
   return agent => results.get(keyOf(agent)) || {};
 }
@@ -125,8 +136,8 @@ export async function readPlatformModelsAsync(config, options = {}) {
   const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
   if (!options.catalog) await Promise.all(Object.entries(raw.agents || {}).filter(([id]) => !parseTierAgent(id)).map(([, agent]) => discoverModelCatalog(agent)));
   const worker = Object.entries(raw.agents || {}).find(([id, agent]) => agent.worker && !parseTierAgent(id) && !NON_AI_USES.has(agent.use) && (agent.access || 'edit') !== 'read')?.[1]?.worker;
-  const virtual = options.includeAntigravity === false ? null : antigravityAgent({ worker, env: options.env });
-  if (virtual && !options.catalog) await discoverModelCatalog(virtual);
+  const virtualAgents = virtualPlatforms({ include: options.includeAntigravity !== false, worker, env: options.env });
+  if (!options.catalog) await Promise.all(virtualAgents.map(([, virtual]) => discoverModelCatalog(virtual)));
   return readPlatformModels(config, { ...options, probe: options.probe || await asyncPlatformProbe(raw, options) });
 }
 export async function sessionPlatformsAsync(config, options = {}) {
@@ -142,9 +153,10 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
   const writable = Object.entries(sourceAgents).filter(([id, agent]) => agent && agent.worker && agent.use && !NON_AI_USES.has(agent.use) && !parseTierAgent(id) && (agent.access || 'edit') !== 'read');
   const uses = id => (raw?.rules || []).filter(rule => rule.to === id).length;
   const template = writable.sort((a, b) => accessRank(a[1]) - accessRank(b[1]) || uses(b[0]) - uses(a[0]))[0]?.[1];
-  const virtual = includeAntigravity ? antigravityAgent({ worker: template?.worker, env }) : null;
   const agents = { ...sourceAgents };
-  if (virtual && !Object.values(sourceAgents).some(agent => isAcp(agent) && agent.command?.[0] === virtual.command[0] && agent.command?.[1] === 'acp')) agents.antigravity = virtual;
+  for (const [id, virtual] of virtualPlatforms({ include: includeAntigravity, worker: template?.worker, env })) {
+    if (!Object.values(agents).some(virtualHostMatches[id])) agents[id] = virtual;
+  }
   const groups = new Map();
   for (const [id, agent] of Object.entries(agents)) {
     if (!agent || !agent.use || NON_AI_USES.has(agent.use) || parseTierAgent(id) || isCoordAgent(id)) continue;
@@ -183,7 +195,9 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
     if (authStatus === 'unknown') reasons.push('登录状态未能自动核实');
     if (authStatus === 'unauthenticated') reasons.push(negatives.find(detail => /未登录/.test(detail)) || '尚未登录：请在该平台 CLI 完成登录或配置 API key 后重试');
     if (access === 'read' && SESSION_USES.has(agent.use)) reasons.push('只读执行者不能启动会话');
-    const adapter = PLATFORM_CATALOG.find(entry => entry.id === agent.use || (entry.id === 'codebuddy' && isAcp(agent)));
+    const adapter = PLATFORM_CATALOG.find(entry => entry.id === agent.use)
+      || (isAcp(agent) && isEasyCodeCommand(agent.command) ? PLATFORM_CATALOG.find(entry => entry.id === 'easycode') : null)
+      || PLATFORM_CATALOG.find(entry => entry.id === 'codebuddy' && isAcp(agent));
     return {
       id, name: HOST_NAMES[agent.use] || agent.name || adapter?.name || id, use: agent.use, access,
       sessionCapable, availability, authStatus, verdict,
@@ -404,7 +418,7 @@ function validate(input, platforms, saved = null) {
     const label = kind === 'design' ? '设计' : '普通';
     const item = input.sessions?.[kind];
     const platform = known.get(String(item?.platform ?? ''));
-    if (!platform || !platform.sessionCapable) throw new PlatformModelsError(`${label}会话的平台必须是可开会话的可写平台（Codex / Claude Code / WorkBuddy 等）`);
+    if (!platform || !platform.sessionCapable) throw new PlatformModelsError(`${label}会话的平台必须是可开会话的可写平台（Codex / Claude Code / WorkBuddy / Easy Code 等）`);
     if (!isSessionTier(item.tier)) throw new PlatformModelsError(`${label}会话档位不合法`); // 设计/普通会话可用选填 xhigh；coord 调度档只认三档（受控调度执行者仅建 light/standard/heavy）
     if (enabled && !tiersOf[platform.id]) throw new PlatformModelsError(`${platform.name} 还没配齐三档模型`);
     sessions[kind] = { platform: platform.id, tier: item.tier };
@@ -434,10 +448,12 @@ function tierAgent(base, tier, model) {
   return agent;
 }
 
+const usesConsoleAcpPlugin = settings => Boolean(settings?.platforms?.antigravity || settings?.platforms?.easycode);
+
 function ensureConsoleAcpPlugin(config, env) {
   const file = consoleAcpPluginPath(config.root);
   const port = Number(config.port) || Number(env.AUTOLOOP_CONSOLE_PORT);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new PlatformModelsError('无法确定本机控制台监听端口，未启用 Antigravity 任务桥接', 500);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new PlatformModelsError('无法确定本机控制台监听端口，未启用 ACP 任务桥接', 500);
   const source = workerPluginSource({ node: process.execPath, script: consoleWorkerScript, consoleUrl: `http://127.0.0.1:${port}` });
   if (existsSync(file) && readFileSync(file, 'utf8') === source) return false;
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -467,7 +483,7 @@ function ensureHubAcpPlugin(config) {
 export function refreshConsoleAcpPlugin(config, { env = process.env } = {}) {
   if (typeof config?.root !== 'string' || !config.root) return false;
   const settings = loadSettings(config);
-  if (settings?.enabled !== true || !settings.platforms?.antigravity) return false;
+  if (settings?.enabled !== true || !usesConsoleAcpPlugin(settings)) return false;
   return ensureConsoleAcpPlugin(config, env);
 }
 
@@ -760,10 +776,17 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
       const coordNames = new Set(raw.rules.filter(rule => rule.when?.types?.includes('scheduling.message')).map(rule => rule.name));
 
       const nextRaw = { ...raw, agents: { ...(raw.agents || {}) } };
-      if (!nextRaw.agents.antigravity && (settings.sessions.design.platform === 'antigravity' || settings.sessions.normal.platform === 'antigravity' || Object.hasOwn(settings.fullAccessByPlatform, 'antigravity') || Object.hasOwn(settings.platforms, 'antigravity') || Object.values(settings.roles).some(pair => pair.primary === 'antigravity' || pair.fallback === 'antigravity'))) {
+      const referenced = new Set([
+        ...Object.keys(settings.platforms || {}),
+        ...Object.keys(settings.fullAccessByPlatform || {}),
+        ...Object.values(settings.roles || {}).flatMap(pair => [pair?.primary, pair?.fallback]),
+        ...['design', 'normal'].flatMap(kind => [settings.sessions?.[kind]?.platform, settings.sessions?.[kind]?.fallback]),
+      ].filter(Boolean));
+      for (const [id, create] of [['antigravity', antigravityAgent], ['easycode', easycodeAgent]]) {
+        if (nextRaw.agents[id] || !referenced.has(id)) continue;
         const worker = Object.values(nextRaw.agents).find(agent => agent.worker && !NON_AI_USES.has(agent.use) && (agent.access || 'edit') !== 'read')?.worker;
-        const virtual = antigravityAgent({ worker, env });
-        if (virtual) nextRaw.agents.antigravity = virtual;
+        const virtual = create({ worker, env });
+        if (virtual) nextRaw.agents[id] = virtual;
       }
       const policyDoc = readPolicyDoc(config);
       const coordPairs = Object.values(policyDoc.projects || {}).flatMap(section => section.coord ? [section.coord] : []);
@@ -795,7 +818,7 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
         writeFileSync(draft, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
         await check(config, draft);
         ensureHubAcpPlugin(config);
-        if (settings.enabled && settings.platforms.antigravity) ensureConsoleAcpPlugin(config, env);
+        if (settings.enabled && usesConsoleAcpPlugin(settings)) ensureConsoleAcpPlugin(config, env);
         copyFileSync(config.rulesFile, path.join(directory, backup));
         renameSync(draft, config.rulesFile);
       } finally { try { unlinkSync(draft); } catch {} }

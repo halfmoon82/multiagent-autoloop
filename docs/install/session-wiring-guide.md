@@ -74,7 +74,7 @@ node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-
 
 每个实际事件必须只有一个接收者。`dag.*` 与精确项目路由重叠会重复派发；不要为“补齐”直接叠加规则，也不要自动删除用户自定义规则。发现零/多接收者先修接线，不创建一个永远排队的 DAG。不同项目同 basename 的事件冲突同样要先解决。新增项目、后台保存平台/模型或切换分档后，重新验证本节。
 
-Codex/Claude 保留原生 program 与固定参数，由 ACP 适配器把会话项目、模型和许可请求传入；WorkBuddy/CodeBuddy 开发模板保留 edit/default，审计保留 acp/read/plan。新生成的受控轮次由 `hub-acp` 加载原平台，而不是复用控制台普通会话。Antigravity 沿用已验证的 `agy acp`。Gemini/OpenCode/Qwen 若本版目录仍标 `adapter: none`，只算 Hub 单轮命令能力，不能宣称持续会话已接好；bootstrap 路径按 playbook 七平台表执行。
+Codex/Claude 保留原生 program 与固定参数，由 ACP 适配器把会话项目、模型和许可请求传入；WorkBuddy/CodeBuddy 开发模板保留 edit/default，审计保留 acp/read/plan。新生成的受控轮次由 `hub-acp` 加载原平台，而不是复用控制台普通会话。Antigravity 沿用已验证的 `agy acp`；Easy Code 自动发现 `easycode --acp`，普通会话强制 `default`，设计会话写 `_dvcode/plan/set` 并回读规划模式，尚未验证的会话不能当作可用。Gemini/OpenCode/Qwen 若本版目录仍标 `adapter: none`，只算 Hub 单轮命令能力，不能宣称持续会话已接好；bootstrap 路径按 playbook 八平台表执行。
 
 ## 3. 工作区与跨区许可怎么验
 

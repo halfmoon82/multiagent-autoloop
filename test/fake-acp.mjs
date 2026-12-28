@@ -7,7 +7,7 @@ export const DEFAULT_ACP_WAIT_TIMEOUT_MS = 10_000;
 
 // 最小假 ACP 适配器：首个 prompt 返回后依次下发 permissions 中的 session/request_permission，
 // 并按 id 收集控制台的裁决（outcomes[id]）；提供确定性事件握手供测试摆脱短轮询窗口。
-export function fakeAcp({ permissions = [], updates = [], sdkMessages = [], promptResponse = {}, initializeDelayMs = 0, failSetMode = false, modeMismatch = false, collaborationMismatch = false, modelMismatch = false, modelValue = null, newModel = null, promptError = null, stopReason = 'end_turn', promptDelayMs = 0, loadSession = false, waitForPermissions = false, manualPrompt = false, sessionStartHook = false, sessionId = 'fake-session' } = {}) {
+export function fakeAcp({ permissions = [], updates = [], sdkMessages = [], promptResponse = {}, initializeDelayMs = 0, failSetMode = false, modeMismatch = false, collaborationMismatch = false, modelMismatch = false, modelValue = null, newModel = null, promptError = null, stopReason = 'end_turn', promptDelayMs = 0, loadSession = false, waitForPermissions = false, manualPrompt = false, sessionStartHook = false, easycode = false, planModeMismatch = false, newError = null, sessionId = 'fake-session' } = {}) {
   const events = new EventEmitter();
   const requests = [];
   const outcomes = {};
@@ -17,6 +17,7 @@ export function fakeAcp({ permissions = [], updates = [], sdkMessages = [], prom
   const child = { stdin, stdout, stderr, pid: 4243, kill() { stdout.end(); } };
   let buffer = '';
   let pendingPrompt = null;
+  let planMode = false;
   const respond = (request, result) => {
     if (!stdout.writableEnded) stdout.write(line({ jsonrpc: '2.0', id: request.id, result }));
   };
@@ -68,7 +69,13 @@ export function fakeAcp({ permissions = [], updates = [], sdkMessages = [], prom
       }
       else if (message.method === 'session/new') {
         const complete = () => {
-          respond(message, { sessionId, ...(newModel ? { configOptions: [{ id: 'model', currentValue: newModel }] } : {}) });
+          if (newError) return void stdout.write(line({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: newError, data: { category: 'auth' } } }));
+          const easycodeMeta = easycode ? {
+            modes: { availableModes: [{ id: 'default' }, { id: 'autoEdit' }, { id: 'yolo' }, { id: 'bypass' }], currentModeId: 'yolo' },
+            models: { availableModels: [{ modelId: 'auto', name: 'Auto' }], currentModelId: 'auto' },
+            configOptions: [{ id: 'model', category: 'model', currentValue: 'auto', options: [{ value: 'auto', name: 'Auto' }] }],
+          } : {};
+          respond(message, { sessionId, ...easycodeMeta, ...(newModel ? { configOptions: [{ id: 'model', currentValue: newModel }] } : {}) });
           ready = true;
           events.emit('ready', { sessionId });
         };
@@ -103,6 +110,13 @@ export function fakeAcp({ permissions = [], updates = [], sdkMessages = [], prom
             : (message.params.configId === 'mode' && modeMismatch ? 'workspace-write' : message.params.value);
         respond(message, { configOptions: [{ id: message.params.configId, currentValue }] });
         events.emit('config', { configId: message.params.configId, value: message.params.value, currentValue });
+      } else if (message.method === '_dvcode/plan/set') {
+        planMode = message.params?.active === true;
+        const reported = planModeMismatch ? !planMode : planMode;
+        respond(message, { planModeActive: reported });
+        events.emit('plan', { active: message.params?.active, reported });
+      } else if (message.method === '_dvcode/session/status') {
+        respond(message, { planModeActive: planModeMismatch ? !planMode : planMode, goal: null });
       } else if (message.method === 'session/prompt') {
         if (promptDelayMs) setTimeout(() => deliverPrompt(message), promptDelayMs);
         else setTimeout(() => deliverPrompt(message), 0);

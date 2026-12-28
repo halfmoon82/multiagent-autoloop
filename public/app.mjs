@@ -1895,7 +1895,7 @@ function updateNewSessionTier() {
     tierHint.hidden = true;
   }
 }
-// 会话平台选择：来自 /api/session-platforms（可写的 Codex / Claude Code / WorkBuddy 等）；留空 = 管理后台设置的默认平台。
+// 会话平台选择：来自 /api/session-platforms（可写的 Codex / Claude Code / WorkBuddy / Easy Code 等）；留空 = 管理后台设置的默认平台。
 async function loadSessionPlatforms() {
   const select = $('new-session-platform');
   const previous = select.value;

@@ -1,7 +1,7 @@
 // 一键配置：真实探测（分类、判定、接入方式）、第三方评分（zip 解析、缓存回退、名字匹配）、建议引擎、接口。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { deflateRawSync } from 'node:zlib';
@@ -68,6 +68,36 @@ test('接入方式与派活一致：Codex 用 exec、Claude 用 -p（提示放�
   let cwd;
   await probeModel(platforms[1], 'haiku', { run: async (_c, _a, options) => { cwd = options.cwd; assert.ok(existsSync(cwd)); return { stdout: 'OK' }; } });
   assert.equal(existsSync(cwd), false);
+});
+
+test('Easy Code ACP model probe sets default mode before sending the prompt', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'easycode-model-probe-'));
+  const log = path.join(dir, 'calls.log'); const exe = path.join(dir, 'easycode');
+  try {
+    writeFileSync(exe, `#!${process.execPath}
+const fs = require('node:fs');
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\\n');
+rl.on('line', line => {
+  let request; try { request = JSON.parse(line); } catch { return; }
+  fs.appendFileSync(${JSON.stringify(log)}, request.method + '\\n');
+  if (request.method === 'initialize') send({ id: request.id, result: { protocolVersion: 1 } });
+  else if (request.method === 'session/new') send({ id: request.id, result: { sessionId: 'easy' } });
+  else if (request.method === 'session/set_mode') send({ id: request.id, result: {} });
+  else if (request.method === 'session/prompt') {
+    send({ method: 'session/update', params: { sessionId: 'easy', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } } } });
+    send({ id: request.id, result: { stopReason: 'end_turn' } });
+    setTimeout(() => process.exit(0), 20);
+  }
+});
+`);
+    chmodSync(exe, 0o755);
+    const result = await probeModel({ use: 'acp', acpCommand: [exe, '--acp'], models: ['auto'] }, 'auto', { timeoutMs: 5000, env: process.env });
+    assert.equal(result.status, 'ok');
+    const calls = readFileSync(log, 'utf8').trim().split('\n');
+    assert.deepEqual(calls.slice(0, 4), ['initialize', 'session/new', 'session/set_mode', 'session/prompt']);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('评分：解 zip 读 eci 表；名字匹配忽略大小写/标点/思考档位，日期后缀可匹配，不把 K3.1 误配成 K3.1 Pro', () => {
