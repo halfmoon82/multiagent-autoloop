@@ -419,8 +419,10 @@ async function runHarmonyMarketplacePart() {
 
     // 压缩通道打桩到夹具：记录会话 id，验证弹层压缩真正发请求
     const harmonyCompact = [];
+    let harmonyCompactError = '压缩通道暂不可用';
     sessionsFake.compactSession = async id => {
       harmonyCompact.push(id);
+      if (harmonyCompactError) throw Object.assign(new Error(harmonyCompactError), { status: 409 });
       return { ok: true, mode: 'plugin-fold', sessionId: id };
     };
     // 设计会话挂上 plugin-fold 上下文用量（夹具记录是同一对象引用，轮询即生效）
@@ -637,6 +639,15 @@ async function runHarmonyMarketplacePart() {
       button.click();
     });
     await waitNode(() => harmonyCompact.includes('sess-pura-design'), '鸿蒙普通会话发出 compact 请求');
+    // 压缩失败：原因须留在弹层里，不被收尾重绘清掉；重试成功后消失
+    const harmonyFailNote = () => document.querySelector('#harmony-context-popover .harmony-context-note')?.textContent || '';
+    await page.waitForFunction(() => document.querySelector('[data-harmony-context-compact]')?.disabled === false, null, { timeout: 10_000 });
+    assert.match(await page.evaluate(harmonyFailNote), /压缩失败/, '鸿蒙压缩失败须在弹层显示原因');
+    harmonyCompactError = '';
+    await page.evaluate(() => document.querySelector('[data-harmony-context-compact]').click());
+    await waitNode(() => harmonyCompact.length === 2, '鸿蒙压缩失败后可重试');
+    await page.waitForFunction(() => document.querySelector('[data-harmony-context-compact]')?.disabled === false, null, { timeout: 10_000 });
+    assert.doesNotMatch(await page.evaluate(harmonyFailNote), /压缩失败/, '重试成功后清除失败提示');
     await assertNoOverflow('鸿蒙会话详情 390x844');
 
     // ---- 调度会话：严格不渲染圆环 ----

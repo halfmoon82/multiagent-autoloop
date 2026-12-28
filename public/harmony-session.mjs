@@ -44,6 +44,7 @@ export function createHarmonySession({
   let contextPopoverOpen = false;
   let contextRingSessionId = '';
   let compactBusy = false;
+  let compactError = null;
   let contextDismissBound = false;
 
   const foldMode = () => document.documentElement.dataset.foldMode || '';
@@ -1420,10 +1421,11 @@ export function createHarmonySession({
           : usage.ratio === null
             ? '暂无用量上报，可先手动压缩'
             : '';
-    if (reason) {
+    const failure = !compactBusy && compactError?.sessionId === String(session.id) ? compactError.message : '';
+    if (failure || reason) {
       const noteRow = el('div', 'harmony-context-row');
       const note = el('span', 'harmony-context-note');
-      note.textContent = reason;
+      note.textContent = [failure, reason].filter(Boolean).join('。');
       noteRow.append(note);
       rows.push(noteRow);
     }
@@ -1532,6 +1534,7 @@ export function createHarmonySession({
         const sessionId = compactBtn.dataset.harmonyContextCompact;
         if (!sessionId || compactBusy) return;
         compactBusy = true;
+        compactError = null;
         syncContextRing();
         void api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/compact`, {
           method: 'POST',
@@ -1539,9 +1542,7 @@ export function createHarmonySession({
           body: JSON.stringify({ source: 'harmony-composer-ring' }),
         })
           .catch(error => {
-            const popover = $('harmony-context-popover');
-            const note = popover?.querySelector('.harmony-context-note');
-            if (note) note.textContent = `压缩失败：${error?.message || error}`;
+            compactError = { sessionId, message: `压缩失败：${error?.message || error}` };
           })
           .finally(() => {
             compactBusy = false;
