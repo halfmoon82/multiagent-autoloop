@@ -150,3 +150,7 @@ git diff --check
 - 第 5 节两份短测 JSON 已复制到 `~/.agent-autoloop/acceptance/billion-context-codex-selftest-20261228/short-recheck-initial-evidence.json` 与 `~/.agent-autoloop/acceptance/billion-context-codex-selftest-20261228/short-recheck-final-evidence.json`；复制后 SHA-256 分别为 `cb2457f875817cc8d9cb372c6e0845b89a9f8f6672f12ba143565b78c5456f8b` 与 `4750dbc88de5f1c1b109b8c46217e0a754c374eed456fdf84917bc6e59f8e723`。
 - 收口核对 **15 个证据断言通过**（证据 hash、请求与流结束、会话头、回复、CLI/计量/代理用量一致及清理状态）；报告敏感模式扫描 **6 类、0 命中**，`git diff --check` 退出 **0**。未运行产品单元或浏览器回归。
 - 本轮仅新增文档证据，不修改产品实现或测试；原始短测不能证明净省 Token，既有长测的 -3.48% 仍是未压缩样本的记录。仍不据此发布正式版。
+
+## 证据搬迁（合并后收尾）
+
+PR #1479 合并后其工作区已回收，本报告中 `.worktrees/billion-context-codex-selftest/.tmp/` 下的文件不再位于原路径，副本按原相对路径保存在本机 `~/.agent-autoloop/acceptance/billion-context-codex-selftest-20261228/worktree-tmp/`（仅脚本、证据 JSON 与代理日志）。

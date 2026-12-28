@@ -422,3 +422,7 @@ Claude CLI 累计价目估算为 1.384488535 USD，实际总账单未知。首�
 | `agy-filter-smoke-paid-evidence.json` | `64fde8e0cd66e4d660fd4759b3019b1a8bba74f2f04a5081813b244e5c099052` |
 | `agy-filter-long-paid-evidence.json`（初版过滤诊断） | `2077f3a20a5ce2e2b99ea5b8c0a2a91995a22ed8102a6b038a764ad0fc572e08` |
 | `agy-filter-final-ononly-paid-evidence.json`（最终过滤实现） | `59aed4645b443c863153ba76df234d18d9af0d3c60562c8e1d72f2e71ae696c1` |
+
+### 10.4 证据搬迁（合并后收尾）
+
+PR #1481 合并后其工作区已回收。第 10 节提到的 `.tmp/` 脚本、日志与证据 JSON（顶层文件，不含隔离主目录与安装缓存）已复制到本机 `~/.agent-autoloop/acceptance/billion-context-agy-sse-filter-20261228/`，三份付费证据的 SHA-256 与上表一致；原 `.tmp/` 路径不再存在。第 8、9 节的证据同样见 `~/.agent-autoloop/acceptance/billion-context-agy-wiring-20261228/`。
