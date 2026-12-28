@@ -131,6 +131,12 @@ test('NomotoSchemeHandler：路由白名单与 desktopDevicePath 完全一致、
     ['GET', '/api/session-plugins/mcp-demo.1/panel-frame'],
     ['POST', '/api/session-plugins/mcp-demo.1/panel'],
     ['POST', '/api/session-plugins/mcp-demo.1/call'],
+    ['GET', '/api/session-plugins/marketplace'],
+    ['POST', '/api/session-plugins/billion-context/install'],
+    ['PATCH', '/api/session-plugins/billion-context/settings'],
+    ['POST', '/api/session-plugins/billion-context/restart'],
+    ['DELETE', '/api/session-plugins/billion-context'],
+    ['POST', '/api/scheduling-sessions/s1/compact'],
     ['GET', '/api/session-platforms'],
     ['GET', '/api/session-limit'],
     ['PUT', '/api/session-limit'],
@@ -189,6 +195,15 @@ test('NomotoSchemeHandler：路由白名单与 desktopDevicePath 完全一致、
     ['GET', '/api/state%2f..%2fdevices'],
     ['GET', '/api/state%5cdevices'],
     ['GET', '/api/state%252fdevices'],
+    ['GET', '/api/session-plugins/billion-context/install'],
+    ['POST', '/api/session-plugins/billion-context/settings'],
+    ['PATCH', '/api/session-plugins/marketplace'],
+    ['DELETE', '/api/session-plugins/marketplace'],
+    ['GET', '/api/scheduling-sessions/s1/compact'],
+    ['PUT', '/api/scheduling-sessions/s1/compact'],
+    ['POST', '/api/scheduling-sessions/s1/compact/extra'],
+    ['POST', '/api/scheduling-sessions/s1%2f..%2fcompact'],
+    ['DELETE', '/api/session-plugins/billion-context/extra'],
     ['GET', '/index.html'],
   ];
 
@@ -200,6 +215,20 @@ test('NomotoSchemeHandler：路由白名单与 desktopDevicePath 完全一致、
     );
   }
   assert.equal(scheme.harmonyDevicePath('GET', '/api/devices'), null);
+
+  // 插件市场 billion-context 与手动 compact：精确映射到 /api/mobile 设备路由（与 src/mobile-write.mjs 同口径）
+  const marketplaceExpectations = [
+    ['GET', '/api/session-plugins/marketplace', '/api/mobile/session-plugins/marketplace'],
+    ['POST', '/api/session-plugins/billion-context/install', '/api/mobile/session-plugins/billion-context/install'],
+    ['PATCH', '/api/session-plugins/billion-context/settings', '/api/mobile/session-plugins/billion-context/settings'],
+    ['POST', '/api/session-plugins/billion-context/restart', '/api/mobile/session-plugins/billion-context/restart'],
+    ['DELETE', '/api/session-plugins/billion-context', '/api/mobile/session-plugins/billion-context'],
+    ['POST', '/api/scheduling-sessions/sess-1/compact', '/api/mobile/sessions/sess-1/compact'],
+  ];
+  for (const [method, pathname, expected] of marketplaceExpectations) {
+    assert.equal(scheme.harmonyDevicePath(method, pathname), expected, `插件市场/compact 映射异常: ${method} ${pathname}`);
+    assert.equal(desktopDevicePath(method, pathname), expected, `desktop 插件市场/compact 映射异常: ${method} ${pathname}`);
+  }
 
   const forwarded = [];
   const handler = scheme.createNomotoSchemeHandler({

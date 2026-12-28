@@ -138,3 +138,49 @@ html[data-shell="harmony"] .harmony-ring-dot.active{width:16px;background:var(--
 html[data-shell="harmony"] .harmony-ring-counter{margin-left:4px;font-size:11px;font-weight:700;color:var(--muted)}
 html[data-shell="harmony"] .harmony-session-subpane [data-harmony-ring-swipe]{touch-action:pan-y;user-select:none}
 html[data-shell="harmony"] .harmony-run-detail-btn{width:100%;margin-bottom:8px;font-size:12px;min-height:32px;justify-content:center}
+
+/* 鸿蒙插件面板双页签（已安装 / 插件市场）：市场页签时仅隐藏 Web 已安装内容，不搬动 DOM 保证零回归 */
+html[data-shell="harmony"] .harmony-plugin-tabs{display:flex;flex-wrap:nowrap;gap:4px;padding:6px 8px;border-bottom:1px solid var(--line);background:#f3f9f6}
+html[data-shell="harmony"] .harmony-plugin-tab-btn{flex:1 1 0;min-width:0;border:0;border-radius:8px;background:#e6f0eb;padding:6px 8px;font-size:12.5px;font-weight:700;color:var(--accent-dark);white-space:nowrap}
+html[data-shell="harmony"] .harmony-plugin-tab-btn.active{background:#fff;color:var(--ink);box-shadow:0 1px 2px rgba(0,0,0,.08)}
+html[data-shell="harmony"] #session-plugin-pane[data-harmony-plugin-tab="marketplace"]>:not(.harmony-plugin-tabs):not(.harmony-plugin-market){display:none!important}
+html[data-shell="harmony"] .harmony-plugin-market[hidden]{display:none!important}
+html[data-shell="harmony"] .harmony-plugin-market{display:flex;flex-direction:column;gap:8px;padding:8px;min-width:0}
+html[data-shell="harmony"] .harmony-plugin-market-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;font-weight:700;color:var(--ink)}
+html[data-shell="harmony"] .harmony-plugin-market-refresh{flex:none;height:26px;min-height:26px;padding:0 8px;font-size:11.5px}
+html[data-shell="harmony"] .harmony-plugin-market-tip,html[data-shell="harmony"] .harmony-plugin-market-error{padding:6px 8px;border-radius:8px;font-size:12px;line-height:1.5}
+html[data-shell="harmony"] .harmony-plugin-market-tip{background:#f3f9f6;color:var(--muted)}
+html[data-shell="harmony"] .harmony-plugin-market-error{background:#fdeceb;color:#c93b2b}
+html[data-shell="harmony"] .harmony-plugin-card{display:flex;flex-direction:column;gap:6px;padding:10px;border:1px solid var(--line);border-radius:10px;background:#fff;min-width:0}
+html[data-shell="harmony"] .harmony-plugin-card-title{font-size:13px;font-weight:700;color:var(--ink);overflow-wrap:anywhere}
+html[data-shell="harmony"] .harmony-plugin-card-desc{font-size:12px;line-height:1.5;color:var(--muted);overflow-wrap:anywhere}
+html[data-shell="harmony"] .harmony-plugin-card-actions{display:flex;flex-wrap:nowrap;align-items:center;gap:6px}
+html[data-shell="harmony"] .harmony-plugin-btn{flex:none;min-height:30px;padding:0 10px;border-radius:8px;font-size:12px;font-weight:600}
+html[data-shell="harmony"] .harmony-plugin-btn.danger{border-color:#e2a79f;color:#c93b2b}
+html[data-shell="harmony"] .harmony-plugin-btn:disabled{opacity:.5;cursor:not-allowed}
+html[data-shell="harmony"] .harmony-plugin-hint{padding:6px 8px;border-radius:8px;background:#fff7e6;border:1px solid #f0d9a8;color:#8a5a12;font-size:12px;line-height:1.5}
+html[data-shell="harmony"] .harmony-plugin-consent,html[data-shell="harmony"] .harmony-plugin-switch{display:flex;align-items:flex-start;gap:6px;font-size:12px;line-height:1.5;color:var(--ink)}
+html[data-shell="harmony"] .harmony-plugin-consent input,html[data-shell="harmony"] .harmony-plugin-switch input{flex:none;margin-top:2px;width:16px;height:16px}
+html[data-shell="harmony"] .harmony-plugin-consent-text{min-width:0;overflow-wrap:anywhere}
+html[data-shell="harmony"] .harmony-plugin-switches{display:flex;flex-direction:column;gap:6px}
+html[data-shell="harmony"] .harmony-plugin-stats{display:flex;flex-direction:column;gap:2px}
+html[data-shell="harmony"] .harmony-plugin-stat-line{font-size:11.5px;color:var(--muted);overflow-wrap:anywhere}
+
+/* 紧凑上下文圆环（输入框工具行，390px 窄屏与折叠屏内外屏均不折行） */
+html[data-shell="harmony"] .session-composer-tools{flex-wrap:nowrap}
+html[data-shell="harmony"] .harmony-context-ring{order:6;flex:none;display:inline-flex;align-items:center;justify-content:center;width:38px;height:26px;min-height:26px;padding:0 4px;margin-left:6px;border:1px solid var(--line);border-radius:999px;background:#fff;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
+html[data-shell="harmony"] .harmony-context-ring[data-state="ok"]{border-color:#4fa87f;color:#1f6b48;background:#f1fbf5}
+html[data-shell="harmony"] .harmony-context-ring[data-state="warn"]{border-color:#e0a05a;color:#8a5312;background:#fff8ee}
+html[data-shell="harmony"] .harmony-context-ring[data-state="hot"]{border-color:#d0685a;color:#a52f20;background:#fdefec}
+html[data-shell="harmony"] .harmony-context-ring[data-state="unknown"]{border-color:var(--line);color:var(--muted);background:#f6f8f7}
+
+/* 上下文弹层：锚在会话卡内、贴在输入框上方，不遮草稿输入 */
+html[data-shell="harmony"] #session-workspace-body .session-card{position:relative}
+html[data-shell="harmony"] .harmony-context-popover{position:absolute;left:12px;right:12px;bottom:100%;z-index:32;display:flex;flex-direction:column;gap:6px;margin-bottom:6px;padding:10px;border:1px solid var(--line);border-radius:12px;background:#fff;box-shadow:0 10px 28px rgba(15,28,23,.16)}
+html[data-shell="harmony"] .harmony-context-popover[hidden]{display:none!important}
+html[data-shell="harmony"] .harmony-context-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;line-height:1.5;min-width:0}
+html[data-shell="harmony"] .harmony-context-row-label{flex:none;color:var(--muted)}
+html[data-shell="harmony"] .harmony-context-row-value{min-width:0;text-align:right;color:var(--ink);overflow-wrap:anywhere}
+html[data-shell="harmony"] .harmony-context-note{font-size:11.5px;color:#8a5a12;overflow-wrap:anywhere}
+html[data-shell="harmony"] .harmony-context-compact-btn{width:100%;min-height:32px;justify-content:center;font-size:12.5px;font-weight:700}
+html[data-shell="harmony"] .harmony-context-compact-btn:disabled{opacity:.55;cursor:not-allowed}

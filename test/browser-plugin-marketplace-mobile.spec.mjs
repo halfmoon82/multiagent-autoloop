@@ -1,0 +1,526 @@
+// 插件市场 + 上下文圆环 390x844 浏览器回归（批次 4c/4）：
+// ① 手机端（mobile/app/www 真 DOM）：插件双页签切换、NotebookLM 电脑登录引导（不发安装请求）、
+//    billion-context 隐私同意门控/远程安装/三级开关/重启/两步卸载；
+// ② 手机端：普通/设计会话工具行不折行、圆环四态（green/orange/red/unknown）、上方弹层不遮输入草稿、
+//    plugin-fold 与 native 双路径手动压缩均发 compact 请求、unsupported/busy 禁用、调度会话隐藏圆环、输入框发送零回归；
+// ③ 鸿蒙壳（html[data-shell="harmony"] + public/harmony-session.mjs）：双页签切到市场后页签栏仍可见可切回、
+//    NotebookLM 提示、billion-context 安装与开关、普通会话圆环与弹层压缩、调度会话隐藏圆环。
+// 守门：test/browser-atomic-lint.test.mjs —— 不用 locator 两步式 API，DOM/几何测量全部单个 page.evaluate。
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from '@playwright/test';
+
+import { createConsoleServer } from '../src/server.mjs';
+import { createDeviceStore } from '../src/device-auth.mjs';
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
+import { fakeHub, json, listen, close } from './helpers.mjs';
+
+// 与 browser-session-plugins / browser-harmony-pura 同口径：用系统 Chrome（channel: 'chrome'）跑浏览器回归。
+// executablePath 会忽略 channel 参数，探测改为直接试启动一次；起不来就显式跳过。
+async function chromeLaunchSkip() {
+  try {
+    const probe = await chromium.launch({ channel: 'chrome', headless: true });
+    await probe.close();
+    return false;
+  } catch {
+    return '无法启动系统 Chrome（channel: chrome），跳过浏览器回归';
+  }
+}
+
+// ---- 通用小工具：全部走 page.evaluate / page.waitForFunction，避开 2 秒整块重建的两步式读写 ----
+async function clickIn(page, selector) {
+  await page.evaluate(sel => {
+    const el = document.querySelector(sel);
+    if (!el) throw new Error(`missing element: ${sel}`);
+    el.click();
+  }, selector);
+}
+async function waitForIn(page, selector, label) {
+  await page.waitForFunction(sel => Boolean(document.querySelector(sel)), selector, { timeout: 10_000 });
+  assert.ok(true, label);
+}
+async function waitNode(predicate, label, timeoutMs = 10_000) {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error(`等待超时：${label}`);
+    await new Promise(resolve => setTimeout(resolve, 40));
+  }
+}
+
+const NOW = '2026-12-28T04:00:00Z';
+const usageOf = (level, ratio, compactMode, compactSupported = true) => ({
+  applicable: true, level, ratio,
+  usedTokens: Math.round(ratio * 100_000), windowTokens: 100_000,
+  compactMode, compactSupported, source: 'browser-spec', updatedAt: NOW,
+});
+
+// ============================================================================
+// ①② 手机端：真 App DOM（绑定 → 解锁 → 会话页）+ 插件市场/压缩端点浏览器侧桩
+// ============================================================================
+async function runMobileMarketplacePart() {
+  const root = mkdtempSync(path.join(tmpdir(), 'plugin-market-mobile-'));
+  const profile = mkdtempSync(path.join(tmpdir(), 'plugin-market-mobile-profile-'));
+  const repo = mkdtempSync(path.join(tmpdir(), 'plugin-market-mobile-repo-'));
+  mkdirSync(path.join(repo, '.git'), { recursive: true });
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
+
+  const records = [
+    { id: 'sess-m-normal', kind: 'normal', contextUsage: usageOf('green', 0.2, 'plugin-fold') },
+    { id: 'sess-m-design', kind: 'design', contextUsage: usageOf('orange', 0.7, 'native') },
+    { id: 'sess-m-red', kind: 'normal', contextUsage: usageOf('red', 0.9, 'unsupported') },
+    { id: 'sess-m-busy', kind: 'normal', contextUsage: usageOf('green', 0.3, 'plugin-fold'), busy: true },
+    { id: 'sess-m-unknown', kind: 'normal', contextUsage: { applicable: true, source: 'browser-spec', updatedAt: NOW } },
+    { id: 'sess-m-sched', kind: 'scheduling' },
+  ].map(session => ({
+    sessionId: `acp-${session.id}`, agent: 'Codex ACP', model: 'gpt-5.4',
+    project: repo, cwd: repo, title: `测试会话 ${session.id}`, status: 'idle', statusText: '待命',
+    prompt: '插件市场回归', messages: [{ role: 'agent', text: '你好，这是测试会话。', at: NOW }],
+    liveText: '', busy: false, queued: [], queuedCount: 0, pendingPermissions: [],
+    decisions: [], decisionRejects: [], createdAt: NOW, updatedAt: NOW,
+    ...session,
+  }));
+  const compactCalls = [];
+  const sessionsFake = {
+    records, archived: [],
+    async list() { return this.records; },
+    async listArchived() { return this.archived; },
+    async send(id, text) {
+      const session = this.records.find(item => item.id === id);
+      session.messages.push({ role: 'user', text, at: NOW }, { role: 'agent', text: `收到：${text}`, at: NOW });
+      return session;
+    },
+    async compactSession(id) {
+      compactCalls.push(id);
+      const session = this.records.find(item => item.id === id);
+      return { ok: true, mode: session?.contextUsage?.compactMode ?? null, sessionId: id };
+    },
+    async listSessionArtifacts() { return []; },
+    dispose() {},
+  };
+
+  const hub = await fakeHub((req, res) => {
+    if (req.url === '/v1/state') return json(res, { cards: [], runs: [], lines: [], spending: {} });
+    return json(res, { ok: true });
+  });
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const server = createConsoleServer({
+    hubUrl: hub.url, ownerKey: 'owner-key', sourceKey: 'source-key', host: '127.0.0.1',
+    root, deviceAuth, projectRoots: [repo], rulesFile,
+  }, sessionsFake);
+  const url = await listen(server);
+
+  // 插件市场桩：完全由浏览器侧状态驱动，验证 UI 契约（同意门控/请求体/回读刷新），不启动真实运行时。
+  const market = { installed: false, enabled: true, applyToUserSessions: true, applyToBackgroundTasks: false };
+  const pluginRequests = [];
+  const marketplaceEntries = () => ([
+    { id: 'notebooklm', name: 'NotebookLM', description: ' notebooks 问答', desktopLoginRequired: true, installed: false },
+    {
+      id: 'billion-context', name: 'billion-context 上下文压缩', kind: 'runtime-proxy',
+      description: '本地运行时代理折叠早期历史', installed: market.installed,
+      enabled: market.enabled, applyToUserSessions: market.applyToUserSessions, applyToBackgroundTasks: market.applyToBackgroundTasks,
+      proxyHealth: 'healthy', stats: null, supportedHosts: ['codex'],
+    },
+  ]);
+
+  let browser;
+  try {
+    browser = await chromium.launch({ channel: 'chrome', headless: true });
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const page = await context.newPage();
+    const pageErrors = [];
+    page.on('pageerror', error => pageErrors.push(error.message));
+    await page.route(/\/api\/mobile\/session-plugins(\/(marketplace|billion-context(\/(install|settings|restart))?)?)?\/?$/, async route => {
+      const request = route.request();
+      const target = new URL(request.url());
+      const method = request.method();
+      let body = {};
+      try { body = request.postDataJSON() || {}; } catch { /* 交给被测代码 */ }
+      pluginRequests.push({ method, path: target.pathname, body });
+      const fulfill = value => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(value) });
+      if (target.pathname.endsWith('/marketplace')) return fulfill({ plugins: marketplaceEntries() });
+      if (target.pathname.endsWith('/install')) { market.installed = true; return fulfill({ ok: true }); }
+      if (target.pathname.endsWith('/settings')) { Object.assign(market, body); return fulfill({ ok: true, plugin: marketplaceEntries()[1] }); }
+      if (target.pathname.endsWith('/restart')) return fulfill({ ok: true });
+      if (method === 'DELETE') { market.installed = false; return fulfill({ ok: true }); }
+      return fulfill({ plugins: [] });
+    });
+    await page.addInitScript(() => {
+      let stored = null;
+      window.AutoloopSecureStorage = {
+        async get() { return stored; },
+        async set(value) { stored = value; },
+        async remove() { stored = null; },
+      };
+      window.AutoloopBiometric = { async verify() { return true; } };
+    });
+
+    // ---- 绑定 + 解锁进入 App ----
+    const qr = deviceAuth.createBinding();
+    await page.goto(`${url}/mobile/`);
+    await page.waitForFunction(() => Boolean(window.AutoloopHooks));
+    await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
+    await page.locator('#bind-submit').click();
+    await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
+    await page.locator('#unlock').click();
+    await page.locator('#app-main').waitFor({ state: 'visible' });
+
+    await clickIn(page, '[data-tab="sessions"]');
+    await waitForIn(page, '.sessions-item[data-session-id="sess-m-normal"]', '会话列表出现测试会话');
+
+    // ---- 打开普通会话详情 → 插件弹窗双页签 ----
+    await clickIn(page, '.sessions-item[data-session-id="sess-m-normal"]');
+    await waitForIn(page, '.sessions-composer-input', '进入会话详情');
+    await clickIn(page, '.sessions-plugin-entry');
+    await waitForIn(page, '.sessions-plugin-dialog', '插件弹窗打开');
+    await waitForIn(page, '.sessions-plugin-dialog [data-plugin-tabs]', '双页签栏渲染');
+    assert.equal(
+      await page.evaluate(() => document.querySelector('.sessions-plugin-dialog [data-tab="installed"]')?.getAttribute('aria-selected')),
+      'true', '默认停在已安装页签',
+    );
+
+    // 切到插件市场
+    await clickIn(page, '.sessions-plugin-dialog [data-tab="marketplace"]');
+    await waitForIn(page, '.sessions-plugin-dialog [data-plugin-card="notebooklm"]', '市场页签渲染 NotebookLM 卡');
+    assert.equal(
+      await page.evaluate(() => document.querySelector('.sessions-plugin-dialog [data-tab="marketplace"]')?.getAttribute('aria-selected')),
+      'true', '市场页签选中',
+    );
+
+    // NotebookLM：点击安装只出电脑端登录引导，绝不发安装请求
+    await clickIn(page, '.sessions-plugin-dialog [data-plugin-install="notebooklm"]');
+    await waitForIn(page, '.sessions-plugin-dialog [data-desktop-login-hint]', 'NotebookLM 电脑登录引导可见');
+    assert.match(
+      await page.evaluate(() => document.querySelector('.sessions-plugin-dialog [data-desktop-login-hint]')?.textContent || ''),
+      /首次登录需在电脑端完成/, '引导文案口径正确',
+    );
+    assert.equal(pluginRequests.filter(item => item.path.includes('notebooklm')).length, 0, 'NotebookLM 不发任何安装请求');
+
+    // billion-context 未安装态：同意勾选前安装按钮禁用；勾选后发 POST install {consentAccepted:true}
+    assert.equal(
+      await page.evaluate(() => document.querySelector('.sessions-plugin-dialog [data-plugin-install="billion-context"]')?.disabled),
+      true, '未勾选隐私同意时安装按钮禁用',
+    );
+    await clickIn(page, '.sessions-plugin-dialog [data-plugin-consent]');
+    assert.equal(
+      await page.evaluate(() => document.querySelector('.sessions-plugin-dialog [data-plugin-install="billion-context"]')?.disabled),
+      false, '勾选同意后安装按钮可用',
+    );
+    await clickIn(page, '.sessions-plugin-dialog [data-plugin-install="billion-context"]');
+    await waitNode(() => pluginRequests.some(item => item.method === 'POST' && item.path.endsWith('/billion-context/install')), 'billion-context 安装请求发出');
+    assert.deepEqual(pluginRequests.find(item => item.path.endsWith('/install')).body, { consentAccepted: true }, '安装请求带隐私同意标记');
+    await waitForIn(page, '.sessions-plugin-dialog [data-plugin-card="billion-context"][data-installed="true"]', '安装后回读为已安装态');
+
+    // 三级开关：点「启用上下文代理」→ PATCH settings {enabled:false}
+    await clickIn(page, '.sessions-plugin-dialog [data-plugin-setting="enabled"]');
+    await waitNode(() => pluginRequests.some(item => item.method === 'PATCH' && item.path.endsWith('/settings') && item.body.enabled === false), '三级开关 PATCH 发出');
+    // 重启代理 → POST restart
+    await clickIn(page, '.sessions-plugin-dialog [data-plugin-restart="billion-context"]');
+    await waitNode(() => pluginRequests.some(item => item.method === 'POST' && item.path.endsWith('/billion-context/restart')), '重启请求发出');
+    // 卸载两步内联确认：卸载 → 确认卸载 → DELETE
+    await clickIn(page, '.sessions-plugin-dialog [data-plugin-uninstall="billion-context"]');
+    await page.waitForFunction(() => document.querySelector('.sessions-plugin-dialog [data-plugin-uninstall="billion-context"]')?.textContent?.includes('确认卸载'), null, { timeout: 10_000 });
+    await clickIn(page, '.sessions-plugin-dialog [data-plugin-uninstall="billion-context"]');
+    await waitNode(() => pluginRequests.some(item => item.method === 'DELETE' && item.path.endsWith('/billion-context')), '卸载 DELETE 发出');
+    await waitForIn(page, '.sessions-plugin-dialog [data-plugin-card="billion-context"][data-installed="false"]', '卸载后回读为未安装态');
+
+    // 切回已安装页签
+    await clickIn(page, '.sessions-plugin-dialog [data-tab="installed"]');
+    assert.equal(
+      await page.evaluate(() => document.querySelector('.sessions-plugin-dialog [data-tab="installed"]')?.getAttribute('aria-selected')),
+      'true', '可切回已安装页签',
+    );
+    await clickIn(page, '.sessions-plugin-dialog-close');
+    await page.waitForFunction(() => !document.querySelector('.sessions-plugin-dialog')?.open, null, { timeout: 10_000 });
+
+    // ---- 上下文圆环：工具行不折行 + 四态 + 弹层不遮草稿 ----
+    const openSession = async id => {
+      await clickIn(page, `[data-tab="sessions"]`).catch(() => {});
+      await clickIn(page, `.sessions-item[data-session-id="${id}"]`);
+    };
+    await openSession('sess-m-normal');
+    await page.waitForFunction(() => {
+      const ring = document.querySelector('.sessions-context-ring-btn');
+      return ring && !ring.hidden && ring.getAttribute('data-level') === 'green';
+    }, null, { timeout: 10_000 });
+    const toolsLayout = await page.evaluate(() => {
+      const tools = document.querySelector('.sessions-composer-tools');
+      const kids = [...tools.children].filter(el => !el.hidden && getComputedStyle(el).display !== 'none');
+      const centers = kids.map(el => {
+        const r = el.getBoundingClientRect();
+        return Math.round(r.top + r.height / 2);
+      });
+      const tr = tools.getBoundingClientRect();
+      return {
+        count: kids.length,
+        sameRow: centers.every(c => Math.abs(c - centers[0]) <= 3),
+        fitsWidth: tools.scrollWidth <= tools.clientWidth + 1 && tr.right <= window.innerWidth + 1,
+        height: Math.round(tr.height),
+      };
+    });
+    assert.equal(toolsLayout.count >= 3, true, '工具行含圆环/附件/发送等常驻按钮');
+    assert.equal(toolsLayout.sameRow, true, `390x844 工具行不折行（中心线一致），实际高度 ${toolsLayout.height}`);
+    assert.equal(toolsLayout.fitsWidth, true, '390x844 工具行不横向溢出');
+    assert.ok(toolsLayout.height <= 56, `工具行高度恒定单行，实际 ${toolsLayout.height}px`);
+
+    // 弹层悬在 composer 上方、不遮输入草稿；草稿在开合之间保留
+    const popoverGeometry = await page.evaluate(() => {
+      const input = document.querySelector('.sessions-composer-input');
+      input.value = '草稿不应被弹层遮挡';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('.sessions-context-ring-btn').click();
+      const popover = document.querySelector('.sessions-context-popover');
+      const popoverRect = popover.getBoundingClientRect();
+      const inputRect = input.getBoundingClientRect();
+      return {
+        visible: !popover.hidden,
+        aboveInput: popoverRect.bottom <= inputRect.top + 1,
+        draftKept: input.value === '草稿不应被弹层遮挡',
+        usageText: popover.querySelector('[data-context-usage]')?.textContent || '',
+      };
+    });
+    assert.equal(popoverGeometry.visible, true, '点圆环展开上方弹层');
+    assert.equal(popoverGeometry.aboveInput, true, '弹层悬在输入框上方，不遮草稿');
+    assert.equal(popoverGeometry.draftKept, true, '开合弹层不清空草稿');
+    assert.match(popoverGeometry.usageText, /已用.*tokens/, '弹层展示用量文案');
+
+    // plugin-fold 路径：弹层内手动压缩 → POST /api/mobile/sessions/:id/compact
+    await clickIn(page, '.sessions-context-popover [data-context-compact]');
+    await waitNode(() => compactCalls.includes('sess-m-normal'), 'plugin-fold 会话发出 compact 请求');
+
+    // native 路径：设计会话 orange 圆环 + compact
+    await openSession('sess-m-design');
+    await page.waitForFunction(() => {
+      const ring = document.querySelector('.sessions-context-ring-btn');
+      return ring && !ring.hidden && ring.getAttribute('data-level') === 'orange';
+    }, null, { timeout: 10_000 });
+    await clickIn(page, '.sessions-context-ring-btn');
+    await waitForIn(page, '.sessions-context-popover:not([hidden])', '设计会话弹层展开');
+    await clickIn(page, '.sessions-context-popover [data-context-compact]');
+    await waitNode(() => compactCalls.includes('sess-m-design'), 'native 会话发出 compact 请求');
+
+    // unsupported（red）与 busy：compact 按钮禁用并给出原因
+    await openSession('sess-m-red');
+    await page.waitForFunction(() => document.querySelector('.sessions-context-ring-btn')?.getAttribute('data-level') === 'red', null, { timeout: 10_000 });
+    await clickIn(page, '.sessions-context-ring-btn');
+    const unsupportedState = await page.evaluate(() => {
+      const button = document.querySelector('.sessions-context-popover [data-context-compact]');
+      return { disabled: button?.disabled === true, hint: document.querySelector('.sessions-context-popover [data-context-hint]')?.textContent || '' };
+    });
+    assert.equal(unsupportedState.disabled, true, 'unsupported 模式 compact 禁用');
+    assert.match(unsupportedState.hint, /不支持|无法|暂不/, 'unsupported 给出禁用原因');
+
+    await openSession('sess-m-busy');
+    await page.waitForFunction(() => {
+      const ring = document.querySelector('.sessions-context-ring-btn');
+      return ring && !ring.hidden && ring.getAttribute('data-level') === 'green';
+    }, null, { timeout: 10_000 });
+    await clickIn(page, '.sessions-context-ring-btn');
+    const busyState = await page.evaluate(() => {
+      const button = document.querySelector('.sessions-context-popover [data-context-compact]');
+      return { disabled: button?.disabled === true, hint: document.querySelector('.sessions-context-popover [data-context-hint]')?.textContent || '' };
+    });
+    assert.equal(busyState.disabled, true, 'busy 会话 compact 禁用');
+    assert.match(busyState.hint, /忙碌|空闲/, 'busy 给出禁用原因');
+
+    // unknown：无用量上报 → 灰态圆环，绝不编造数字
+    await openSession('sess-m-unknown');
+    await page.waitForFunction(() => {
+      const ring = document.querySelector('.sessions-context-ring-btn');
+      return ring && !ring.hidden && ring.getAttribute('data-level') === 'unknown';
+    }, null, { timeout: 10_000 });
+    await clickIn(page, '.sessions-context-ring-btn');
+    await waitForIn(page, '.sessions-context-popover:not([hidden])', '无上报态弹层展开');
+    const unknownText = await page.evaluate(() => document.querySelector('.sessions-context-popover [data-context-usage]')?.textContent || '');
+    assert.match(unknownText, /暂无上下文用量上报|暂未上报/, 'unknown 态如实标注无上报');
+
+    // 调度会话：严格不渲染圆环
+    await openSession('sess-m-sched');
+    await page.waitForFunction(() => Boolean(document.querySelector('.sessions-composer-input')), null, { timeout: 10_000 });
+    const schedulingRing = await page.evaluate(() => {
+      const ring = document.querySelector('.sessions-context-ring-btn');
+      return !ring || ring.hidden || getComputedStyle(ring).display === 'none';
+    });
+    assert.equal(schedulingRing, true, '调度会话（kind=scheduling）不渲染上下文圆环');
+
+    // 输入框发送零回归：普通会话发一条消息，转录可见
+    await openSession('sess-m-normal');
+    await page.waitForFunction(() => {
+      const ring = document.querySelector('.sessions-context-ring-btn');
+      return ring && !ring.hidden && ring.getAttribute('data-level') === 'green';
+    }, null, { timeout: 10_000 });
+    const compactBefore = compactCalls.length;
+    await page.evaluate(() => {
+      const input = document.querySelector('.sessions-composer-input');
+      input.value = '压缩零回归消息';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await clickIn(page, '.sessions-send');
+    await page.waitForFunction(() => [...document.querySelectorAll('.sessions-message')].some(el => el.textContent.includes('压缩零回归消息')), null, { timeout: 10_000 });
+    assert.equal(compactCalls.length, compactBefore, '发送消息不触发 compact');
+
+    assert.deepEqual(pageErrors, [], `手机端运行期不得抛出未捕获异常：${pageErrors.join('; ')}`);
+    await context.close();
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    await close(server).catch(() => {});
+    await close(hub.server).catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+    rmSync(profile, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  }
+}
+
+// ============================================================================
+// ③ 鸿蒙壳 390x844：复用 Pura X Max 夹具（withHarmonyPuraEnv），插件面板 + 圆环
+// ============================================================================
+async function runHarmonyMarketplacePart() {
+  const { withHarmonyPuraEnv } = await import('./browser-harmony-pura.spec.mjs');
+  await withHarmonyPuraEnv(async ({ page, url, designSession, schedulingSession, sessionsFake, assertNoOverflow, pageErrors }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${url}/?shell=harmony`);
+    await page.getByRole('heading', { name: '今天的自动化' }).waitFor();
+
+    // 压缩通道打桩到夹具：记录会话 id，验证弹层压缩真正发请求
+    const harmonyCompact = [];
+    sessionsFake.compactSession = async id => {
+      harmonyCompact.push(id);
+      return { ok: true, mode: 'plugin-fold', sessionId: id };
+    };
+    // 设计会话挂上 plugin-fold 上下文用量（夹具记录是同一对象引用，轮询即生效）
+    designSession.contextUsage = usageOf('green', 0.35, 'plugin-fold');
+
+    // 插件市场桩：控制台 API 同源，浏览器侧驱动 billion-context 安装态
+    const harmonyMarket = { installed: false, enabled: true, applyToUserSessions: true, applyToBackgroundTasks: false };
+    const harmonyRequests = [];
+    const fulfill = (route, value) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(value) });
+    const entries = () => ([
+      { id: 'notebooklm', name: 'NotebookLM', description: 'notebooks 问答', desktopLoginRequired: true, installed: false },
+      { id: 'billion-context', name: 'billion-context 上下文压缩', kind: 'runtime-proxy', installed: harmonyMarket.installed, enabled: harmonyMarket.enabled, applyToUserSessions: harmonyMarket.applyToUserSessions, applyToBackgroundTasks: harmonyMarket.applyToBackgroundTasks, proxyHealth: 'healthy', supportedHosts: ['codex'] },
+    ]);
+    await page.route('**/api/session-plugins/billion-context/install', async route => {
+      const body = route.request().postDataJSON() || {};
+      harmonyRequests.push({ method: 'POST', action: 'install', body });
+      harmonyMarket.installed = true;
+      return fulfill(route, { ok: true });
+    });
+    await page.route('**/api/session-plugins/billion-context/settings', async route => {
+      const body = route.request().postDataJSON() || {};
+      harmonyRequests.push({ method: 'PATCH', action: 'settings', body });
+      Object.assign(harmonyMarket, body);
+      return fulfill(route, { ok: true });
+    });
+    await page.route('**/api/session-plugins/billion-context/restart', async route => {
+      harmonyRequests.push({ method: 'POST', action: 'restart' });
+      return fulfill(route, { ok: true });
+    });
+    await page.route('**/api/session-plugins/billion-context', async route => {
+      harmonyRequests.push({ method: 'DELETE', action: 'uninstall' });
+      harmonyMarket.installed = false;
+      return fulfill(route, { ok: true });
+    });
+    await page.route('**/api/session-plugins/marketplace', route => fulfill(route, { plugins: entries() }));
+
+    // ---- 插件面板：外屏 L1 🔌 进入，双页签切到市场后页签栏仍可见并可切回 ----
+    await clickIn(page, '.navigation [data-view="sessions"]');
+    await page.waitForFunction(() => !document.getElementById('view-sessions')?.hidden);
+    await clickIn(page, '#session-plugins-entry');
+    await waitForIn(page, '#session-plugin-pane:not([hidden])', '鸿蒙插件面板打开');
+    await waitForIn(page, '[data-harmony-plugin-tabs]', '鸿蒙双页签栏挂载');
+    await clickIn(page, 'button[data-harmony-plugin-tab="marketplace"]');
+    await waitForIn(page, '#session-plugin-pane [data-harmony-plugin-market]:not([hidden])', '市场区展开');
+    await waitForIn(page, '[data-harmony-plugin-card="notebooklm"]', '市场渲染 NotebookLM 卡');
+    const tabBarVisibleInMarket = await page.evaluate(() => {
+      const bar = document.querySelector('[data-harmony-plugin-tabs]');
+      return Boolean(bar && !bar.hidden && bar.getBoundingClientRect().height > 0);
+    });
+    assert.equal(tabBarVisibleInMarket, true, '切到市场后页签栏仍可见');
+    await clickIn(page, 'button[data-harmony-plugin-tab="installed"]');
+    await page.waitForFunction(() => {
+      const market = document.querySelector('#session-plugin-pane [data-harmony-plugin-market]');
+      return !market || market.hidden;
+    }, null, { timeout: 10_000 });
+    assert.equal(
+      await page.evaluate(() => document.querySelector('button[data-harmony-plugin-tab="installed"]')?.getAttribute('aria-pressed')),
+      'true', '可切回已安装页签',
+    );
+    await assertNoOverflow('鸿蒙插件面板 390x844');
+
+    // ---- 市场内容：NotebookLM 提示 + billion-context 同意/安装/开关/重启/卸载 ----
+    await clickIn(page, 'button[data-harmony-plugin-tab="marketplace"]');
+    await waitForIn(page, '[data-harmony-plugin-card="notebooklm"]', '回到市场页签');
+    await clickIn(page, '[data-harmony-market-action="notebooklm-hint"]');
+    await waitForIn(page, '[data-harmony-notebooklm-hint]', 'NotebookLM 电脑登录提示可见');
+
+    await clickIn(page, 'input[data-harmony-market-setting="consent"]');
+    await clickIn(page, '[data-harmony-market-action="billion-install"]');
+    await waitNode(() => harmonyRequests.some(item => item.action === 'install'), '鸿蒙 billion-context 安装请求发出');
+    assert.deepEqual(harmonyRequests.find(item => item.action === 'install').body, { consentAccepted: true }, '鸿蒙安装请求带隐私同意标记');
+    await waitForIn(page, 'input[data-harmony-market-setting="enabled"]', '安装后出现三级开关');
+
+    await clickIn(page, 'input[data-harmony-market-setting="enabled"]');
+    await waitNode(() => harmonyRequests.some(item => item.action === 'settings' && item.body.enabled === false), '鸿蒙三级开关 PATCH 发出');
+    await clickIn(page, '[data-harmony-market-action="billion-restart"]');
+    await waitNode(() => harmonyRequests.some(item => item.action === 'restart'), '鸿蒙重启请求发出');
+    await clickIn(page, '[data-harmony-market-action="billion-uninstall"]');
+    await waitNode(() => harmonyRequests.some(item => item.action === 'uninstall'), '鸿蒙卸载 DELETE 发出');
+    await waitForIn(page, 'input[data-harmony-market-setting="consent"]', '卸载后回到未安装同意态');
+
+    // ---- 普通（设计）会话：圆环 + 弹层手动压缩 ----
+    await clickIn(page, '#session-workspace [data-action="harmony-back-sessions"]');
+    await page.waitForFunction(() => document.getElementById('session-plugin-pane')?.hidden === true, null, { timeout: 10_000 });
+    await clickIn(page, '#session-items .session-item[data-session="sess-pura-design"] .session-select');
+    await page.waitForFunction(() => document.getElementById('view-sessions')?.dataset.outerSessionPane === 'detail');
+    await page.waitForFunction(() => {
+      const ring = document.querySelector('[data-harmony-context-ring]') || document.querySelector('[data-context-ring]');
+      return Boolean(ring && !ring.hidden && ring.getBoundingClientRect().height > 0);
+    }, null, { timeout: 10_000 });
+    await page.evaluate(() => {
+      (document.querySelector('[data-harmony-context-ring]') || document.querySelector('[data-context-ring]')).click();
+    });
+    await page.waitForFunction(() => {
+      const popover = document.querySelector('#harmony-context-popover') || document.querySelector('.sessions-context-popover');
+      return Boolean(popover && !popover.hidden);
+    }, null, { timeout: 10_000 });
+    await page.evaluate(() => {
+      const button = document.querySelector('[data-harmony-context-compact]') || document.querySelector('[data-context-compact]');
+      if (!button || button.disabled) throw new Error('鸿蒙弹层压缩按钮不可用');
+      button.click();
+    });
+    await waitNode(() => harmonyCompact.includes('sess-pura-design'), '鸿蒙普通会话发出 compact 请求');
+    await assertNoOverflow('鸿蒙会话详情 390x844');
+
+    // ---- 调度会话：严格不渲染圆环 ----
+    await clickIn(page, '#session-workspace [data-action="harmony-back-sessions"]');
+    await page.waitForFunction(() => document.getElementById('view-sessions')?.dataset.outerSessionPane === 'list');
+    await clickIn(page, '#session-items .session-item[data-session="sess-pura-sched"] .session-select');
+    await page.waitForFunction(() => document.getElementById('view-sessions')?.dataset.outerSessionPane === 'detail');
+    await page.waitForFunction(() => Boolean(document.querySelector('.chat-log')), null, { timeout: 10_000 });
+    const schedulingRing = await page.evaluate(() => {
+      const ring = document.querySelector('[data-harmony-context-ring]') || document.querySelector('[data-context-ring]');
+      if (!ring) return true;
+      const popover = document.querySelector('#harmony-context-popover');
+      return (ring.hidden || ring.getBoundingClientRect().height === 0) && (!popover || popover.hidden);
+    });
+    assert.equal(schedulingRing, true, `鸿蒙调度会话（${schedulingSession.id}）不渲染上下文圆环`);
+
+    assert.deepEqual(pageErrors, [], `鸿蒙壳运行期不得抛出未捕获异常：${pageErrors.join('; ')}`);
+  });
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const browserSkip = await chromeLaunchSkip();
+  if (browserSkip) {
+    console.log(`SKIP: ${browserSkip}`);
+    process.exit(0);
+  }
+  await runMobileMarketplacePart();
+  console.log('OK: 手机端插件市场 + 上下文圆环 390x844 回归通过');
+  await runHarmonyMarketplacePart();
+  console.log('OK: 鸿蒙壳插件市场 + 上下文圆环 390x844 回归通过');
+}
+
+export { runMobileMarketplacePart, runHarmonyMarketplacePart };

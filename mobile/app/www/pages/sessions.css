@@ -529,3 +529,68 @@
 .sessions-message.sessions-gate-notice{background:#eef7f4;border:1px solid #c3dfd4;border-left:3px solid #157a65;border-radius:8px;color:#0f4c3c;padding:6px 9px;font-size:11.5px;line-height:1.45}
 .sessions-message.sessions-gate-notice.warn{background:#fff3df;border-color:#ecd09a;border-left-color:#c77818;color:#7c430b}
 .sessions-message.sessions-gate-notice .sessions-bubble,.sessions-message.sessions-gate-notice .bubble{box-shadow:none;background:transparent;padding:0;border:0}
+
+/* 上下文圆环与手动压缩弹层（Spec §1.2 / §2.3，session-composer-context-ring-mobile）。
+   composer 兼作弹层定位容器：弹层绝对定位悬在输入栏上方，盖消息区、绝不遮草稿输入框。 */
+.sessions-composer { position: relative; }
+/* 390x844 窄屏：工具行（圆环/加号/语音/打断/发送）单行不折行，圆环 24-28px 紧凑尺寸不撑高行。 */
+.sessions-composer-tools { flex-wrap: nowrap; }
+.sessions-composer-tools > * { flex-shrink: 0; }
+.sessions-context-ring-btn { flex: none; display: grid; place-items: center; width: 28px; min-width: 28px; height: 28px; min-height: 28px; margin: 0; padding: 2px; border: 0; border-radius: 50%; background: transparent; }
+.sessions-context-ring-btn svg { display: block; width: 24px; height: 24px; transform: rotate(-90deg); }
+.sessions-context-ring-track { fill: none; stroke: #dfe6e2; stroke-width: 2.5; }
+.sessions-context-ring-arc { fill: none; stroke-width: 2.5; stroke-linecap: round; transition: stroke-dasharray 200ms ease, stroke 200ms ease; }
+/* 四态着色：<60% 绿、[60%,80%) 橙、>=80% 红、无上报 unknown 浅灰空环（颜色阈值口径见 contract.mjs）。 */
+.sessions-context-ring-btn[data-level="green"] .sessions-context-ring-arc { stroke: #12805c; }
+.sessions-context-ring-btn[data-level="orange"] .sessions-context-ring-arc { stroke: #c77818; }
+.sessions-context-ring-btn[data-level="red"] .sessions-context-ring-arc { stroke: #b3261e; }
+.sessions-context-ring-btn[data-level="unknown"] .sessions-context-ring-arc { stroke: #c3ccc6; }
+.sessions-context-popover {
+  position: absolute; left: 0; right: 0; bottom: calc(100% + 0.4rem); z-index: 6;
+  display: flex; flex-direction: column; gap: 0.3rem; max-height: 45dvh; overflow: auto;
+  padding: 0.65rem 0.75rem; border: 1px solid var(--line); border-radius: 0.85rem; background: #fff;
+  box-shadow: 0 6px 18px rgb(15 61 46 / 14%);
+}
+.sessions-context-popover[hidden], .sessions-context-hint[hidden], .sessions-context-status[hidden] { display: none; }
+.sessions-context-usage { margin: 0; font-size: 0.8rem; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; }
+.sessions-context-level { margin: 0; font-size: 0.7rem; color: var(--secondary); }
+.sessions-context-level[data-level="green"] { color: #0e6a4c; }
+.sessions-context-level[data-level="orange"] { color: #8a4b0d; }
+.sessions-context-level[data-level="red"] { color: #9c2b23; }
+.sessions-context-mode { margin: 0; font-size: 0.7rem; line-height: 1.5; color: var(--secondary); overflow-wrap: anywhere; }
+.sessions-context-compact { min-height: 2.4rem; margin: 0.15rem 0 0; padding: 0.35rem 0.9rem; border: 1px solid var(--brand); border-radius: 999px; background: var(--brand); color: #fff; font: inherit; font-size: 0.78rem; font-weight: 600; }
+.sessions-context-compact:disabled { border-color: var(--line); background: #eef2ef; color: #89958f; cursor: not-allowed; }
+.sessions-context-hint { margin: 0; font-size: 0.68rem; line-height: 1.45; color: var(--secondary); overflow-wrap: anywhere; }
+.sessions-context-status { margin: 0; font-size: 0.68rem; line-height: 1.45; color: #0e5848; overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) { .sessions-context-ring-arc { transition: none; } }
+@media (max-width: 400px) {
+  .sessions-composer-tools { gap: 0.25rem; }
+}
+
+/* 插件市场（marketplace）双页签：紧凑页签条、市场卡片、NotebookLM 电脑登录提示条、
+   billion-context 隐私同意框与三级开关行、健康/统计提示与重启/卸载按钮（390px 窄屏可用）。 */
+.sessions-plugin-tabs { display: flex; gap: 0.4rem; margin: 0.1rem 0 0.7rem; border-bottom: 1px solid var(--line); }
+.sessions-plugin-dialog .sessions-plugin-tab { min-height: 2.5rem; margin: 0; padding: 0.3rem 0.75rem; border: 0; border-radius: 0.5rem 0.5rem 0 0; background: transparent; color: var(--secondary); font: inherit; font-size: 0.8rem; }
+.sessions-plugin-dialog .sessions-plugin-tab.on { color: var(--brand-ink); font-weight: 650; box-shadow: inset 0 -2px 0 var(--brand); }
+.sessions-plugin-market { display: flex; flex-direction: column; gap: 0.6rem; }
+.sessions-plugin-card { display: flex; flex-direction: column; align-items: flex-start; gap: 0.4rem; padding: 0.65rem 0.7rem; border: 1px solid var(--line); border-radius: 0.65rem; background: #fff; }
+.sessions-plugin-card > strong { font-size: 0.88rem; }
+.sessions-plugin-card .hint { margin: 0; font-size: 0.72rem; line-height: 1.5; color: var(--secondary); overflow-wrap: anywhere; }
+.sessions-plugin-card > button { min-height: 2.4rem; margin: 0; padding: 0.3rem 0.8rem; border: 1px solid var(--brand); border-radius: 0.5rem; background: var(--brand); color: #fff; font: inherit; font-size: 0.78rem; }
+.sessions-plugin-card > button:disabled { border-color: var(--line); background: #eef2ef; color: #89958f; cursor: not-allowed; }
+/* NotebookLM 电脑登录提示条 / 市场错误与确认横幅（warn 态补全 ok/err 之外的第三色）。 */
+.sessions-plugin-banner.warn { border: 1px solid #ecd09a; background: #fff8eb; color: #7c430b; }
+/* billion-context 隐私知情同意框：勾选前安装按钮保持禁用（index.mjs 同口径），文字不截断。 */
+.sessions-plugin-consent { display: flex; align-items: flex-start; gap: 0.45rem; font-size: 0.74rem; line-height: 1.5; color: var(--ink); overflow-wrap: anywhere; }
+.sessions-plugin-consent input { flex: none; margin-top: 0.2rem; accent-color: var(--brand); }
+.sessions-plugin-consent + .hint, [data-consent-tip] { margin: 0; font-size: 0.68rem; line-height: 1.45; color: var(--secondary); }
+/* 三级开关行（enabled / applyToUserSessions / applyToBackgroundTasks）：紧凑行、开关右靠。 */
+.sessions-plugin-settings { display: flex; flex-direction: column; width: 100%; margin-top: 0.2rem; border-top: 1px solid var(--line); }
+.sessions-plugin-setting { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; min-height: 2.5rem; font-size: 0.78rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.sessions-plugin-setting input { flex: none; width: 1.1rem; height: 1.1rem; accent-color: var(--brand); }
+/* 重启代理 / 卸载（二次确认变红）按钮行。 */
+.sessions-plugin-card-actions { display: flex; flex-wrap: wrap; gap: 0.45rem; width: 100%; margin-top: 0.3rem; }
+.sessions-plugin-card-actions button { flex: 1 1 7rem; min-height: 2.4rem; margin: 0; padding: 0.3rem 0.6rem; border: 1px solid var(--line); border-radius: 0.5rem; background: #fff; color: var(--ink); font: inherit; font-size: 0.76rem; }
+.sessions-plugin-card-actions button:disabled { opacity: 0.55; cursor: not-allowed; }
+.sessions-plugin-card-actions button.sessions-plugin-uninstall { border-color: #f0c2bc; color: #9c2b23; }
+.sessions-plugin-market > button { align-self: flex-start; min-height: 2.4rem; margin: 0; padding: 0.3rem 0.8rem; border: 1px solid var(--line); border-radius: 0.5rem; background: #fff; color: var(--ink); font: inherit; font-size: 0.76rem; }

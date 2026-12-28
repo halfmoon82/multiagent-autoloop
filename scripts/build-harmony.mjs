@@ -1442,6 +1442,12 @@ export async function verifyHarmonyContract({ repoRoot = DEFAULT_REPO_ROOT } = {
     ['POST', '/api/scheduling-sessions'],
     ['GET', '/api/session-plugins'],
     ['GET', '/api/session-plugins/demo/panel-frame'],
+    ['GET', '/api/session-plugins/marketplace'],
+    ['POST', '/api/session-plugins/billion-context/install'],
+    ['PATCH', '/api/session-plugins/billion-context/settings'],
+    ['POST', '/api/session-plugins/billion-context/restart'],
+    ['DELETE', '/api/session-plugins/billion-context'],
+    ['POST', '/api/scheduling-sessions/sess-1/compact'],
     ['GET', '/api/update-check'],
     ['POST', '/api/admin/platform-models/probe'],
     ['GET', '/api/devices'],
@@ -1462,6 +1468,35 @@ export async function verifyHarmonyContract({ repoRoot = DEFAULT_REPO_ROOT } = {
   for (const blocked of ['/api/dag-runs/dagrun-demo/slot-release', '/api/dag-runs/dagrun-demo/revive']) {
     if (schemeMod.harmonyDevicePath('POST', blocked) !== null) {
       throw new Error(`NomotoSchemeHandler 未硬拦截 ${blocked}`);
+    }
+  }
+  // 插件市场 billion-context 与手动 compact 路由：精确映射断言（与 src/mobile-write.mjs 设备路由同口径）
+  const marketplaceRouteChecks = [
+    ['GET', '/api/session-plugins/marketplace', '/api/mobile/session-plugins/marketplace'],
+    ['POST', '/api/session-plugins/billion-context/install', '/api/mobile/session-plugins/billion-context/install'],
+    ['PATCH', '/api/session-plugins/billion-context/settings', '/api/mobile/session-plugins/billion-context/settings'],
+    ['POST', '/api/session-plugins/billion-context/restart', '/api/mobile/session-plugins/billion-context/restart'],
+    ['DELETE', '/api/session-plugins/billion-context', '/api/mobile/session-plugins/billion-context'],
+    ['POST', '/api/scheduling-sessions/sess-1/compact', '/api/mobile/sessions/sess-1/compact'],
+  ];
+  for (const [verb, route, expected] of marketplaceRouteChecks) {
+    if (schemeMod.harmonyDevicePath(verb, route) !== expected) {
+      throw new Error(`NomotoSchemeHandler 插件市场/compact 路由映射异常: ${verb} ${route}`);
+    }
+  }
+  for (const [verb, route] of [
+    ['GET', '/api/session-plugins/billion-context/install'],
+    ['POST', '/api/session-plugins/billion-context/settings'],
+    ['PATCH', '/api/session-plugins/marketplace'],
+    ['DELETE', '/api/session-plugins/marketplace'],
+    ['GET', '/api/scheduling-sessions/sess-1/compact'],
+    ['PUT', '/api/scheduling-sessions/sess-1/compact'],
+    ['POST', '/api/scheduling-sessions/sess-1/compact/extra'],
+    ['POST', '/api/scheduling-sessions/sess-1%2f..%2fcompact'],
+    ['DELETE', '/api/session-plugins/billion-context/extra'],
+  ]) {
+    if (schemeMod.harmonyDevicePath(verb, route) !== null) {
+      throw new Error(`NomotoSchemeHandler 未硬拦截 ${verb} ${route}`);
     }
   }
 

@@ -18,6 +18,13 @@ const operation = [
   ['POST', /^\/session-plugins\/import-local$/, '/session-plugins/import-local'],
   ['GET', /^\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/panel-frame$/, '/desktop-plugins/$1/panel-frame'],
   ['POST', /^\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/(panel|call)$/, '/desktop-plugins/$1/$2'],
+  // 官方插件市场 billion-context 与手动上下文压缩（与 src/mobile-write.mjs 设备路由同口径）
+  ['GET', /^\/session-plugins\/marketplace$/, '/session-plugins/marketplace'],
+  ['POST', /^\/session-plugins\/billion-context\/install$/, '/session-plugins/billion-context/install'],
+  ['PATCH', /^\/session-plugins\/billion-context\/settings$/, '/session-plugins/billion-context/settings'],
+  ['POST', /^\/session-plugins\/billion-context\/restart$/, '/session-plugins/billion-context/restart'],
+  ['DELETE', /^\/session-plugins\/billion-context$/, '/session-plugins/billion-context'],
+  ['POST', /^\/scheduling-sessions\/([^/]+)\/compact$/, '/sessions/$1/compact'],
   ['GET', /^\/(session-platforms|session-limit|session-closeout-setting|dag-plan|dag-preflight)$/, '/$1'],
   // /api/mobile/update-check 是 App（APK）检查；Mac 的控制台/Hub 检查走设备只读镜像路由。
   ['GET', /^\/update-check$/, '/console-update-check'],

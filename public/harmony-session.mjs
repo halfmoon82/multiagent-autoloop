@@ -32,6 +32,19 @@ export function createHarmonySession({
   let lastFold = '';
   let sessionPtrBound = false;
   let listenersBound = false;
+  // 插件面板双页签与插件市场（3b）
+  let harmonyPluginTab = 'installed';
+  let marketData = null;
+  let marketLoading = false;
+  let marketBusy = false;
+  let marketError = '';
+  let billionConsent = false;
+  let notebookHintShown = false;
+  // 紧凑上下文圆环与上方弹层（3b）
+  let contextPopoverOpen = false;
+  let contextRingSessionId = '';
+  let compactBusy = false;
+  let contextDismissBound = false;
 
   const foldMode = () => document.documentElement.dataset.foldMode || '';
   const isOuterMode = () => isHarmonyShell() && foldMode() === 'outer';
@@ -288,6 +301,8 @@ export function createHarmonySession({
     document.addEventListener('keydown', event => {
       if (event.key === 'Escape' && moreMenuOpen) closeMoreMenu();
     });
+
+    bindHarmonyPluginAndContextListeners();
   }
 
   function attachPullToRefresh(scroller, indicator, { idleText, onRefresh, checkPageTop = false }) {
@@ -813,6 +828,8 @@ export function createHarmonySession({
     if (progBtn) { progBtn.classList.toggle('active', subMode === 'progress'); progBtn.setAttribute('aria-expanded', subMode === 'progress' ? 'true' : 'false'); }
     const moreBtn = card.querySelector('[data-action="harmony-outer-more"]');
     if (moreBtn) { moreBtn.classList.toggle('active', moreMenuOpen); moreBtn.setAttribute('aria-expanded', moreMenuOpen ? 'true' : 'false'); }
+    syncHarmonyPluginTabs();
+    syncContextRing();
   }
 
   function attachRingSwipe(target, activeViews, currentIdx) {
@@ -954,6 +971,8 @@ export function createHarmonySession({
     syncOuterCardDecorations();
 
     const pluginOpen = Boolean($('session-plugin-pane') && !$('session-plugin-pane').hidden);
+    if (pluginOpen && harmonyPluginTab === 'marketplace' && !marketData && !marketLoading) void refreshMarketplace({ force: true });
+    syncHarmonyPluginTabs();
     if (pluginOpen && state.harmonySubpaneMode !== 'none') state.harmonySubpaneMode = 'none';
     if (state.harmonySubpaneMode === 'artifacts') state.harmonySubpaneMode = 'none';
 
@@ -1010,6 +1029,526 @@ export function createHarmonySession({
       }
     }
     syncSubpane();
+  }
+
+  // ── 插件面板双页签：已安装 / 插件市场（Web 端已自带页签时不重复挂载）──
+  function marketPane() {
+    return $('session-plugin-pane');
+  }
+
+  function marketList() {
+    if (Array.isArray(marketData)) return marketData;
+    const list = marketData?.plugins;
+    return Array.isArray(list) ? list : [];
+  }
+
+  function marketPlugin(pluginId) {
+    return marketList().find(item => String(item?.id || item?.pluginId || '') === pluginId) || null;
+  }
+
+  function marketInstalled(pluginId) {
+    const entry = marketPlugin(pluginId);
+    return Boolean(entry && (entry.installed === true || entry.installedAt));
+  }
+
+  function billionSettings(entry) {
+    const src = entry && entry.settings && typeof entry.settings === 'object' ? entry.settings : (entry || {});
+    const bool = value => (value === true ? true : value === false ? false : null);
+    return {
+      enabled: bool(src.enabled),
+      applyToUserSessions: bool(src.applyToUserSessions),
+      applyToBackgroundTasks: bool(src.applyToBackgroundTasks),
+    };
+  }
+
+  async function refreshMarketplace({ force = false } = {}) {
+    if (marketLoading) return;
+    if (!force && marketData) return;
+    marketLoading = true;
+    marketError = '';
+    try {
+      marketData = await api('/api/session-plugins/marketplace', { headers: { 'x-console-request': '1' } });
+    } catch (error) {
+      marketError = `插件市场加载失败：${error?.message || error}`;
+    } finally {
+      marketLoading = false;
+    }
+    renderHarmonyPluginMarket();
+  }
+
+  async function setHarmonyPluginTab(tab) {
+    const next = tab === 'marketplace' ? 'marketplace' : 'installed';
+    harmonyPluginTab = next;
+    if (next === 'marketplace' && !marketData) await refreshMarketplace({ force: true });
+    else renderHarmonyPluginMarket();
+  }
+
+  function marketActionButton(label, key, value, extraClass) {
+    const btn = el('button', `button secondary ${extraClass || 'harmony-plugin-btn'}`.trim(), label);
+    btn.type = 'button';
+    btn.dataset.harmonyMarketAction = key;
+    if (value !== undefined && value !== null) btn.dataset.harmonyMarketValue = String(value);
+    btn.disabled = marketBusy;
+    return btn;
+  }
+
+  function renderNotebookLmCard(entry) {
+    const card = el('div', 'harmony-plugin-card');
+    card.dataset.harmonyPluginCard = 'notebooklm';
+    const title = el('div', 'harmony-plugin-card-title', String(entry?.name || entry?.title || 'NotebookLM'));
+    card.append(title);
+    const desc = el('div', 'harmony-plugin-card-desc');
+    desc.textContent = String(entry?.description || '把资料放进笔记本，做问答式检索与摘要。');
+    card.append(desc);
+    // 鸿蒙端无笔记本登录链路：点击安装只提示，绝不标记为已安装
+    const actions = el('div', 'harmony-plugin-card-actions');
+    actions.append(marketActionButton('安装', 'notebooklm-hint', 'notebooklm', 'harmony-plugin-btn-notebooklm'));
+    const hint = el('div', 'harmony-plugin-hint');
+    hint.dataset.harmonyNotebooklmHint = '1';
+    hint.hidden = !notebookHintShown;
+    hint.textContent = '首次登录需在电脑端完成';
+    card.append(actions, hint);
+    return card;
+  }
+
+  function renderBillionCard(entry) {
+    const card = el('div', 'harmony-plugin-card');
+    card.dataset.harmonyPluginCard = 'billion-context';
+    card.append(el('div', 'harmony-plugin-card-title', String(entry?.name || entry?.title || 'billion-context')));
+    const desc = el('div', 'harmony-plugin-card-desc');
+    desc.textContent = String(entry?.description || '为会话提供超长上下文与自动压缩代理。');
+    card.append(desc);
+    if (!marketInstalled('billion-context')) {
+      const consent = el('label', 'harmony-plugin-consent');
+      const box = el('input');
+      box.type = 'checkbox';
+      box.checked = billionConsent;
+      box.dataset.harmonyMarketSetting = 'consent';
+      box.disabled = marketBusy;
+      const text = el('span', 'harmony-plugin-consent-text');
+      text.textContent = '我已知悉隐私说明：会话内容将发送至远程代理处理，同意安装 billion-context';
+      consent.append(box, text);
+      card.append(consent);
+      const install = marketActionButton('远程安装', 'billion-install', '', 'harmony-plugin-btn-install');
+      install.disabled = marketBusy || !billionConsent;
+      const actions = el('div', 'harmony-plugin-card-actions');
+      actions.append(install);
+      card.append(actions);
+      return card;
+    }
+    const stats = el('div', 'harmony-plugin-stats');
+    const running = entry?.running === true || String(entry?.status || '') === 'running';
+    const line = el('div', 'harmony-plugin-stat-line');
+    line.textContent = `运行状态：${marketLoading ? '查询中…' : running ? '运行中' : '未运行'}`;
+    stats.append(line);
+    const extra = entry?.stats && typeof entry.stats === 'object' ? entry.stats : null;
+    if (extra) {
+      for (const [key, value] of Object.entries(extra)) {
+        if (value === null || value === undefined || typeof value === 'object') continue;
+        const row = el('div', 'harmony-plugin-stat-line');
+        row.textContent = `${key}：${String(value)}`;
+        stats.append(row);
+      }
+    }
+    card.append(stats);
+
+    const settings = billionSettings(entry);
+    const switches = el('div', 'harmony-plugin-switches');
+    for (const [field, label] of [
+      ['enabled', '启用上下文代理'],
+      ['applyToUserSessions', '应用于用户会话'],
+      ['applyToBackgroundTasks', '应用于后台任务'],
+    ]) {
+      const row = el('label', 'harmony-plugin-switch');
+      const box = el('input');
+      box.type = 'checkbox';
+      box.checked = settings[field] === true;
+      box.disabled = marketBusy;
+      box.dataset.harmonyMarketSetting = field;
+      const text = el('span');
+      text.textContent = label;
+      row.append(box, text);
+      switches.append(row);
+    }
+    card.append(switches);
+
+    const actions = el('div', 'harmony-plugin-card-actions');
+    actions.append(marketActionButton('重启代理', 'billion-restart', ''));
+    actions.append(marketActionButton('卸载', 'billion-uninstall', '', 'danger'));
+    card.append(actions);
+    return card;
+  }
+
+  function renderHarmonyPluginMarket() {
+    const pane = marketPane();
+    if (!pane) return;
+    const market = pane.querySelector('[data-harmony-plugin-market]');
+    if (!market) return;
+    const nodes = [];
+    const head = el('div', 'harmony-plugin-market-head');
+    head.append(el('span', 'harmony-plugin-market-title', '插件市场'));
+    head.append(marketActionButton(marketLoading ? '加载中…' : '刷新', 'refresh', '', 'harmony-plugin-market-refresh'));
+    nodes.push(head);
+    if (marketError) {
+      const err = el('div', 'harmony-plugin-market-error');
+      err.textContent = marketError;
+      nodes.push(err);
+    }
+    if (marketLoading && marketList().length === 0) {
+      const tip = el('div', 'harmony-plugin-market-tip', '正在加载插件市场…');
+      nodes.push(tip);
+    }
+    nodes.push(renderNotebookLmCard(marketPlugin('notebooklm')));
+    nodes.push(renderBillionCard(marketPlugin('billion-context')));
+    market.replaceChildren(...nodes);
+  }
+
+  function syncHarmonyPluginTabs() {
+    const pane = marketPane();
+    if (!pane) return;
+    if (!isHarmonyShell() || pane.hidden) return;
+    // Web 端 session-plugins.mjs 已渲染双页签时不重复挂载，只保证已安装列表零回归
+    if (pane.querySelector('[role="tablist"], [data-session-plugin-tabs], [data-plugin-tabs]')) {
+      pane.dataset.harmonyPluginTab = harmonyPluginTab;
+      return;
+    }
+    let bar = pane.querySelector('[data-harmony-plugin-tabs]');
+    if (!bar) {
+      bar = el('div', 'harmony-plugin-tabs');
+      bar.dataset.harmonyPluginTabs = '1';
+      for (const [tab, label] of [['installed', '已安装'], ['marketplace', '插件市场']]) {
+        const btn = el('button', 'harmony-plugin-tab-btn', label);
+        btn.type = 'button';
+        btn.dataset.harmonyPluginTab = tab;
+        bar.append(btn);
+      }
+      pane.prepend(bar);
+    }
+    let market = pane.querySelector('[data-harmony-plugin-market]');
+    if (!market) {
+      market = el('div', 'harmony-plugin-market');
+      market.dataset.harmonyPluginMarket = '1';
+      pane.append(market);
+    }
+    pane.dataset.harmonyPluginTab = harmonyPluginTab;
+    bar.querySelectorAll('[data-harmony-plugin-tab]').forEach(btn => {
+      const active = btn.dataset.harmonyPluginTab === harmonyPluginTab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    const showMarket = harmonyPluginTab === 'marketplace';
+    market.hidden = !showMarket;
+    if (showMarket) renderHarmonyPluginMarket();
+  }
+
+  async function runMarketAction(key, value) {
+    if (marketBusy) return;
+    if (key === 'refresh') {
+      await refreshMarketplace({ force: true });
+      return;
+    }
+    if (key === 'notebooklm-hint') {
+      notebookHintShown = true;
+      renderHarmonyPluginMarket();
+      return;
+    }
+    if (key === 'billion-install') {
+      if (!billionConsent) return;
+      marketBusy = true;
+      marketError = '';
+      try {
+        await api('/api/session-plugins/billion-context/install', {
+          method: 'POST',
+          headers: { 'x-console-request': '1' },
+          body: JSON.stringify({ consentAccepted: true }),
+        });
+        billionConsent = false;
+        await refreshMarketplace({ force: true });
+      } catch (error) {
+        marketError = `安装失败：${error?.message || error}`;
+        renderHarmonyPluginMarket();
+      } finally {
+        marketBusy = false;
+        renderHarmonyPluginMarket();
+      }
+      return;
+    }
+    if (key === 'billion-restart' || key === 'billion-uninstall') {
+      marketBusy = true;
+      marketError = '';
+      try {
+        if (key === 'billion-restart') {
+          await api('/api/session-plugins/billion-context/restart', {
+            method: 'POST',
+            headers: { 'x-console-request': '1' },
+            body: JSON.stringify({}),
+          });
+        } else {
+          await api('/api/session-plugins/billion-context', {
+            method: 'DELETE',
+            headers: { 'x-console-request': '1' },
+          });
+          billionConsent = false;
+        }
+        await refreshMarketplace({ force: true });
+      } catch (error) {
+        marketError = `${key === 'billion-restart' ? '重启' : '卸载'}失败：${error?.message || error}`;
+        renderHarmonyPluginMarket();
+      } finally {
+        marketBusy = false;
+        renderHarmonyPluginMarket();
+      }
+      return;
+    }
+    void value;
+  }
+
+  async function patchBillionSetting(field, value) {
+    if (marketBusy) return;
+    marketBusy = true;
+    marketError = '';
+    try {
+      await api('/api/session-plugins/billion-context/settings', {
+        method: 'PATCH',
+        headers: { 'x-console-request': '1' },
+        body: JSON.stringify({ [field]: Boolean(value) }),
+      });
+      await refreshMarketplace({ force: true });
+    } catch (error) {
+      marketError = `保存设置失败：${error?.message || error}`;
+      renderHarmonyPluginMarket();
+    } finally {
+      marketBusy = false;
+      renderHarmonyPluginMarket();
+    }
+  }
+
+  // ── 紧凑上下文圆环 + 输入框上方弹层手动压缩（调度会话不渲染）──
+  function contextLevelForRatio(ratio) {
+    if (typeof ratio !== 'number' || !Number.isFinite(ratio)) return 'unknown';
+    if (ratio >= 0.8) return 'hot';
+    if (ratio >= 0.6) return 'warn';
+    return 'ok';
+  }
+
+  function readContextUsage(session) {
+    const usage = session?.contextUsage;
+    if (!usage || typeof usage !== 'object' || usage.applicable === false) return { applicable: false };
+    const ratio = typeof usage.ratio === 'number' && Number.isFinite(usage.ratio) && usage.ratio >= 0 && usage.ratio <= 1
+      ? usage.ratio
+      : null;
+    const compactMode = ['plugin-fold', 'native', 'unsupported'].includes(usage.compactMode) ? usage.compactMode : 'unsupported';
+    return {
+      applicable: true,
+      ratio,
+      level: ratio === null ? 'unknown' : contextLevelForRatio(ratio),
+      percent: ratio === null ? null : Math.round(ratio * 100),
+      usedTokens: Number.isFinite(usage.usedTokens) && usage.usedTokens >= 0 ? usage.usedTokens : null,
+      windowTokens: Number.isFinite(usage.windowTokens) && usage.windowTokens > 0 ? usage.windowTokens : null,
+      compactMode,
+      compactSupported: usage.compactSupported === true && compactMode !== 'unsupported',
+    };
+  }
+
+  function formatTokenCount(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+    if (value >= 1000) return `${(value / 1000).toFixed(value >= 10000 ? 0 : 1)}k`;
+    return String(value);
+  }
+
+  function closeContextPopover() {
+    if (!contextPopoverOpen) return;
+    contextPopoverOpen = false;
+    const popover = $('harmony-context-popover');
+    if (popover) popover.hidden = true;
+  }
+
+  function renderContextPopover(session, usage) {
+    const card = document.querySelector(`#session-workspace-body .session-card[data-session="${CSS.escape(String(session.id))}"]`);
+    if (!card) return null;
+    let popover = $('harmony-context-popover');
+    if (!popover || popover.dataset.session !== String(session.id)) {
+      popover = el('div', 'harmony-context-popover');
+      popover.id = 'harmony-context-popover';
+      popover.dataset.session = String(session.id);
+      popover.dataset.harmonyContextPopover = '1';
+      popover.hidden = true;
+      card.append(popover);
+    }
+    const rows = [];
+    const usageRow = el('div', 'harmony-context-row');
+    const usageLabel = el('span', 'harmony-context-row-label');
+    usageLabel.textContent = '用量';
+    const usageValue = el('span', 'harmony-context-row-value');
+    usageValue.textContent = usage.ratio === null
+      ? '暂未上报上下文用量'
+      : `Token ${formatTokenCount(usage.usedTokens)} / ${formatTokenCount(usage.windowTokens)}（${usage.percent}%）`;
+    usageRow.append(usageLabel, usageValue);
+    rows.push(usageRow);
+
+    const modeRow = el('div', 'harmony-context-row');
+    const modeLabel = el('span', 'harmony-context-row-label');
+    modeLabel.textContent = '压缩模式';
+    const modeValue = el('span', 'harmony-context-row-value');
+    modeValue.textContent = usage.compactMode === 'plugin-fold'
+      ? 'plugin-fold（插件折叠）'
+      : usage.compactMode === 'native'
+        ? 'native（原生存档）'
+        : 'unsupported（暂不支持压缩）';
+    modeRow.append(modeLabel, modeValue);
+    rows.push(modeRow);
+
+    const reason = compactBusy
+      ? '正在压缩，请稍候…'
+      : session.busy
+        ? '会话忙：本轮结束后再压缩'
+        : usage.compactMode === 'unsupported'
+          ? '当前会话不支持压缩'
+          : usage.ratio === null
+            ? '暂无用量上报，可先手动压缩'
+            : '';
+    if (reason) {
+      const noteRow = el('div', 'harmony-context-row');
+      const note = el('span', 'harmony-context-note');
+      note.textContent = reason;
+      noteRow.append(note);
+      rows.push(noteRow);
+    }
+    const compactBtn = el('button', 'button primary harmony-context-compact-btn', compactBusy ? '压缩中…' : '手动压缩');
+    compactBtn.type = 'button';
+    compactBtn.dataset.harmonyContextCompact = String(session.id);
+    compactBtn.disabled = compactBusy || Boolean(session.busy) || !usage.compactSupported;
+    rows.push(compactBtn);
+    popover.replaceChildren(...rows);
+    return popover;
+  }
+
+  function syncContextRing() {
+    if (!isHarmonyShell()) return;
+    const session = activeWorkspaceSession();
+    const card = session
+      ? document.querySelector(`#session-workspace-body .session-card[data-session="${CSS.escape(String(session.id))}"]`)
+      : null;
+    const tools = card?.querySelector('.session-composer-tools');
+    if (!card || !tools) {
+      closeContextPopover();
+      contextRingSessionId = '';
+      return;
+    }
+    if (contextRingSessionId !== String(session.id)) {
+      contextRingSessionId = String(session.id);
+      contextPopoverOpen = false;
+    }
+    const stalePopover = $('harmony-context-popover');
+    if (stalePopover && stalePopover.dataset.session !== String(session.id)) stalePopover.remove();
+    // 调度会话严格不渲染圆环与弹层
+    if ((session.kind || 'normal') === 'scheduling') {
+      tools.querySelector('[data-harmony-context-ring]')?.remove();
+      $('harmony-context-popover')?.remove();
+      closeContextPopover();
+      return;
+    }
+    // Web 层已渲染上下文圆环时复用，不重复建
+    if (tools.querySelector('[data-context-ring]')) return;
+    let ring = tools.querySelector('[data-harmony-context-ring]');
+    if (!ring) {
+      ring = el('button', 'harmony-context-ring');
+      ring.type = 'button';
+      ring.dataset.harmonyContextRing = '1';
+      ring.setAttribute('aria-haspopup', 'dialog');
+      tools.append(ring);
+    }
+    const usage = readContextUsage(session);
+    ring.dataset.state = usage.applicable ? usage.level : 'unknown';
+    ring.textContent = usage.applicable && usage.percent !== null ? `${usage.percent}%` : '—';
+    ring.setAttribute('aria-label', usage.applicable && usage.percent !== null ? `上下文用量 ${usage.percent}%` : '上下文用量暂未上报');
+    ring.setAttribute('aria-expanded', contextPopoverOpen ? 'true' : 'false');
+    const popover = renderContextPopover(session, usage);
+    if (popover) popover.hidden = !contextPopoverOpen;
+  }
+
+  function bindContextDismiss() {
+    if (contextDismissBound) return;
+    contextDismissBound = true;
+    document.addEventListener('pointerdown', event => {
+      if (!contextPopoverOpen) return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (target.closest('#harmony-context-popover') || target.closest('[data-harmony-context-ring]')) return;
+      closeContextPopover();
+      syncContextRing();
+    }, true);
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && contextPopoverOpen) {
+        closeContextPopover();
+        syncContextRing();
+      }
+    });
+  }
+
+  function bindHarmonyPluginAndContextListeners() {
+    document.addEventListener('click', event => {
+      if (!isHarmonyShell()) return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+
+      const tabBtn = target.closest('button[data-harmony-plugin-tab]');
+      if (tabBtn) {
+        void setHarmonyPluginTab(tabBtn.dataset.harmonyPluginTab);
+        return;
+      }
+
+      const marketBtn = target.closest('[data-harmony-market-action]');
+      if (marketBtn) {
+        void runMarketAction(marketBtn.dataset.harmonyMarketAction, marketBtn.dataset.harmonyMarketValue);
+        return;
+      }
+
+      if (target.closest('[data-harmony-context-ring]')) {
+        contextPopoverOpen = !contextPopoverOpen;
+        if (!contextPopoverOpen) closeContextPopover();
+        syncContextRing();
+        return;
+      }
+
+      const compactBtn = target.closest('[data-harmony-context-compact]');
+      if (compactBtn && !compactBtn.disabled) {
+        const sessionId = compactBtn.dataset.harmonyContextCompact;
+        if (!sessionId || compactBusy) return;
+        compactBusy = true;
+        syncContextRing();
+        void api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/compact`, {
+          method: 'POST',
+          headers: { 'x-console-request': '1' },
+          body: JSON.stringify({ source: 'harmony-composer-ring' }),
+        })
+          .catch(error => {
+            const popover = $('harmony-context-popover');
+            const note = popover?.querySelector('.harmony-context-note');
+            if (note) note.textContent = `压缩失败：${error?.message || error}`;
+          })
+          .finally(() => {
+            compactBusy = false;
+            syncContextRing();
+          });
+      }
+    });
+
+    document.addEventListener('change', event => {
+      if (!isHarmonyShell()) return;
+      const target = event.target;
+      if (!(target instanceof Element) || target.tagName !== 'INPUT') return;
+      const field = target.dataset?.harmonyMarketSetting;
+      if (!field) return;
+      if (field === 'consent') {
+        billionConsent = target.checked === true;
+        renderHarmonyPluginMarket();
+        return;
+      }
+      void patchBillionSetting(field, target.checked);
+    });
+
+    bindContextDismiss();
   }
 
   async function handleAction(action, id) {
