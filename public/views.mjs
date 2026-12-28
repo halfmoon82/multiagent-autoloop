@@ -373,6 +373,102 @@ export function renderComposerStatusLine(text) {
   line.append(el('span', 'sr-only', 'Agent 正在响应 · '), el('span', 'composer-status-text', text));
   return line;
 }
+// —— 会话上下文圆环（Spec §2.3 / §3 / §5，设计基线 session-composer-context-ring-web）——
+// 普通/设计会话输入框工具行「发送」紧邻左侧常驻；调度（scheduling）/hub 会话与已关闭会话绝不渲染圆环与弹层。
+// 弹层开合与「手动压缩进行中」状态存模块级 Map：2 秒轮询重渲染只重建 DOM，不丢开合/进行状态，也不打断输入框草稿。
+const contextPopoverOpen = new Map(); // sessionId -> true
+const contextCompactPending = new Map(); // sessionId -> true
+const CONTEXT_RING_LEVELS = ['green', 'orange', 'red', 'unknown'];
+const CONTEXT_COMPACT_MODES = ['plugin-fold', 'native', 'unsupported'];
+export const CONTEXT_COMPACT_MODE_LABELS = Object.freeze({
+  'plugin-fold': '已接线 billion-context：手动压缩会让模型立即调用插件，把较早的历史折叠成摘要。',
+  native: '原生 /compact 路径：本会话未接线 billion-context，手动压缩将向宿主发送原生 /compact 命令折叠上下文。',
+  unsupported: '当前宿主不支持上下文压缩：未接线 billion-context，且宿主不支持原生 /compact。可在插件市场安装 billion-context 后重试。',
+});
+export function isContextPopoverOpen(sessionId) { return contextPopoverOpen.get(sessionId) === true; }
+export function toggleContextPopover(sessionId, next = null) {
+  const open = next === null ? !isContextPopoverOpen(sessionId) : Boolean(next);
+  if (open) contextPopoverOpen.set(sessionId, true); else contextPopoverOpen.delete(sessionId);
+  return open;
+}
+export function isContextCompactPending(sessionId) { return contextCompactPending.get(sessionId) === true; }
+export function setContextCompactPending(sessionId, pending = false) {
+  if (pending) contextCompactPending.set(sessionId, true); else contextCompactPending.delete(sessionId);
+}
+// 只有普通/设计会话且 contextUsage 未被显式裁定 applicable:false 才渲染；调度会话固定 applicable:false，直接不渲染。
+export function contextUsageForSession(session) {
+  if (!session || session.hub) return null;
+  if (!['normal', 'design'].includes(session.kind || 'normal')) return null;
+  const usage = session.contextUsage && typeof session.contextUsage === 'object' ? session.contextUsage : null;
+  if (usage && usage.applicable === false) return null;
+  return usage || {};
+}
+export function renderContextRing(session) {
+  const usage = contextUsageForSession(session);
+  if (!usage || !session?.id) return null;
+  const level = CONTEXT_RING_LEVELS.includes(usage.level) ? usage.level : 'unknown';
+  const percent = Number(usage.percent);
+  const known = level !== 'unknown' && Number.isFinite(percent) && Number(usage.ratio) >= 0;
+  const ratio = known ? Math.min(1, Math.max(0, Number(usage.ratio))) : 0;
+  const sessionId = String(session.id);
+  const open = isContextPopoverOpen(sessionId);
+  const pending = isContextCompactPending(sessionId);
+  const wrap = el('div', `session-context-ring is-${level}${open ? ' is-open' : ''}`);
+  wrap.dataset.contextRing = sessionId;
+  const ring = el('button', 'session-context-ring-btn');
+  ring.type = 'button';
+  ring.dataset.action = 'context-ring-toggle';
+  ring.dataset.id = sessionId;
+  ring.setAttribute('aria-haspopup', 'dialog');
+  ring.setAttribute('aria-expanded', open ? 'true' : 'false');
+  ring.setAttribute('aria-label', known ? `上下文占用 ${Math.round(percent)}%，点击查看明细与手动压缩` : '上下文占用未知，点击查看说明');
+  ring.title = known ? `上下文占用 ${Math.round(percent)}% · 点击查看明细与手动压缩` : '上下文占用未知（灰环）· 点击查看说明';
+  const NS = 'http://www.w3.org/2000/svg';
+  const circumference = 2 * Math.PI * 9;
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', 'context-ring-svg');
+  svg.setAttribute('aria-hidden', 'true');
+  const track = document.createElementNS(NS, 'circle');
+  for (const [key, value] of [['cx', '12'], ['cy', '12'], ['r', '9']]) track.setAttribute(key, value);
+  track.setAttribute('class', 'context-ring-track');
+  const arc = document.createElementNS(NS, 'circle');
+  for (const [key, value] of [['cx', '12'], ['cy', '12'], ['r', '9']]) arc.setAttribute(key, value);
+  arc.setAttribute('class', 'context-ring-arc');
+  arc.setAttribute('stroke-dasharray', circumference.toFixed(2));
+  arc.setAttribute('stroke-dashoffset', (circumference * (1 - ratio)).toFixed(2));
+  arc.setAttribute('transform', 'rotate(-90 12 12)');
+  svg.append(track, arc);
+  ring.append(svg);
+  if (known) ring.append(el('span', 'context-ring-pct', `${Math.round(percent)}%`));
+  const popover = el('div', 'context-usage-popover');
+  popover.dataset.contextPopover = sessionId;
+  popover.setAttribute('role', 'dialog');
+  popover.setAttribute('aria-label', `会话 ${sessionId} 上下文占用详情`);
+  popover.append(el('strong', 'context-usage-title', '上下文占用'));
+  if (known) {
+    const used = Number.isFinite(Number(usage.usedTokens)) ? Number(usage.usedTokens).toLocaleString('en-US') : '未知';
+    const window_ = Number.isFinite(Number(usage.windowTokens)) ? Number(usage.windowTokens).toLocaleString('en-US') : '未知';
+    popover.append(el('p', 'context-usage-line', `已用 ${used} / ${window_} tokens（约 ${Math.round(percent)}%）`));
+  } else {
+    popover.append(el('p', 'context-usage-line', '当前模型的上下文窗口尚未映射，无法测量占用；灰环是诚实展示，不代表零占用。'));
+  }
+  const mode = CONTEXT_COMPACT_MODES.includes(usage.compactMode) ? usage.compactMode : 'unsupported';
+  popover.append(el('p', 'context-usage-line context-usage-muted', CONTEXT_COMPACT_MODE_LABELS[mode]));
+  const busy = session.busy === true;
+  const unsupported = usage.compactSupported === false || mode === 'unsupported';
+  const compactBtn = el('button', 'button secondary context-compact-btn', pending ? '压缩中…' : '手动压缩');
+  compactBtn.type = 'button';
+  compactBtn.dataset.action = 'session-compact';
+  compactBtn.dataset.id = sessionId;
+  compactBtn.disabled = pending || busy || unsupported;
+  compactBtn.title = pending ? '手动压缩进行中，等待本轮结束…'
+    : busy ? '会话忙碌：当前轮结束后可手动压缩'
+      : unsupported ? '当前宿主不支持上下文压缩' : '';
+  popover.append(compactBtn);
+  wrap.append(ring, popover);
+  return wrap;
+}
 function queueOp(text, action, id, ariaLabel) {
   const node = el('button', 'queue-op', text);
   node.type = 'button';
@@ -1108,6 +1204,9 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
       stop.title = '输入为空：只停止当前轮；有内容：停止并立即发送';
       tools.append(stop);
     }
+    // 上下文圆环常驻在「发送」紧邻左侧（Spec §5）；renderContextRing 内部对调度/hub/不适用会话返回 null，绝不渲染。
+    const contextRing = renderContextRing(session);
+    if (contextRing) tools.append(contextRing);
     const submit = button(session.busy ? '排队' : '发送', '', '', 'primary');
     submit.type = 'submit';
     if (session.busy) submit.title = '本轮结束后自动发送';

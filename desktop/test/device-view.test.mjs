@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createDeviceView } from '../src/device-view.mjs';
+import { createDeviceView, desktopDevicePath } from '../src/device-view.mjs';
 
 function makeBindingStore() {
   return {
@@ -102,4 +102,93 @@ test('Mac device-view：预览报错（超 20MB / 失效路径 / 上游误返 JS
   assert.equal(apiOver.status, 413);
   assert.match(apiOver.headers.get('content-type') || '', /^application\/json/i);
   assert.match((await apiOver.json()).error, /20MB/);
+});
+
+test('Mac device-view：插件市场与手动压缩路由白名单（Spec §3）——允许路径/方法/编码边界透传，其余一律拦截', async () => {
+  // 放行映射：与设备端 MOBILE_WRITE_ROUTES 同一目标路径
+  assert.equal(desktopDevicePath('GET', '/api/session-plugins/marketplace'), '/api/mobile/session-plugins/marketplace');
+  assert.equal(desktopDevicePath('POST', '/api/session-plugins/billion-context/install'), '/api/mobile/session-plugins/billion-context/install');
+  assert.equal(desktopDevicePath('PATCH', '/api/session-plugins/billion-context/settings'), '/api/mobile/session-plugins/billion-context/settings');
+  assert.equal(desktopDevicePath('POST', '/api/session-plugins/billion-context/restart'), '/api/mobile/session-plugins/billion-context/restart');
+  assert.equal(desktopDevicePath('DELETE', '/api/session-plugins/billion-context'), '/api/mobile/session-plugins/billion-context');
+  assert.equal(desktopDevicePath('POST', '/api/scheduling-sessions/s1/compact'), '/api/mobile/sessions/s1/compact');
+  // URL 编码的会话 id 原样透传（不二次编码，由控制台侧 decodeURIComponent）
+  assert.equal(desktopDevicePath('POST', '/api/scheduling-sessions/s%201/compact'), '/api/mobile/sessions/s%201/compact');
+
+  // 方法错配、路径加段、编码穿越、通用插件卸载：绝不放开
+  assert.equal(desktopDevicePath('GET', '/api/session-plugins/billion-context/settings'), null);
+  assert.equal(desktopDevicePath('POST', '/api/session-plugins/billion-context/settings'), null);
+  assert.equal(desktopDevicePath('PATCH', '/api/session-plugins/billion-context/install'), null);
+  assert.equal(desktopDevicePath('DELETE', '/api/session-plugins/billion-context/install'), null);
+  assert.equal(desktopDevicePath('DELETE', '/api/session-plugins/notebooklm'), null, '通用插件卸载不在桌面白名单，卸载只走 billion-context 市场路由');
+  assert.equal(desktopDevicePath('POST', '/api/scheduling-sessions//compact'), null);
+  assert.equal(desktopDevicePath('POST', '/api/scheduling-sessions/s1/compact/extra'), null);
+  assert.equal(desktopDevicePath('POST', '/api/scheduling-sessions/s1%2F..%2Fadmin/compact'), null);
+  assert.equal(desktopDevicePath('GET', '/api/session-plugins/marketplace/../../admin/platform-models'), null);
+  // 既有映射零回归
+  assert.equal(desktopDevicePath('GET', '/api/session-plugins'), '/api/mobile/desktop-plugins');
+  assert.equal(desktopDevicePath('GET', '/api/session-plugins/scan-local'), '/api/mobile/session-plugins/scan-local');
+
+  const calls = [];
+  const view = createDeviceView({
+    bindingStore: makeBindingStore(),
+    consoleId: 'c1',
+    canAccess: () => true,
+    fetchImpl: async (url, init = {}) => {
+      calls.push({ url: String(url), method: init.method || 'GET', headers: init.headers || {}, body: init.body });
+      return Response.json({ ok: true });
+    },
+  });
+  const json = { 'content-type': 'application/json' };
+
+  const market = await view(new Request('nomoto://console/api/session-plugins/marketplace', { headers: { accept: 'application/json' } }));
+  assert.equal(market.status, 200);
+  assert.deepEqual(await market.json(), { ok: true });
+  assert.equal(calls.at(-1).url, 'https://console.example.com/api/mobile/session-plugins/marketplace');
+  assert.equal(calls.at(-1).method, 'GET');
+  assert.equal(calls.at(-1).headers['x-device-token'], 'dev-token-1');
+  assert.equal(calls.at(-1).headers['x-console-request'], '1');
+
+  const install = await view(new Request('nomoto://console/api/session-plugins/billion-context/install', {
+    method: 'POST', headers: json, body: JSON.stringify({ consentAccepted: true }),
+  }));
+  assert.equal(install.status, 200);
+  assert.equal(calls.at(-1).url, 'https://console.example.com/api/mobile/session-plugins/billion-context/install');
+  assert.equal(calls.at(-1).method, 'POST');
+  assert.equal(calls.at(-1).headers['content-type'], 'application/json');
+  assert.equal(await new Response(calls.at(-1).body).text(), '{"consentAccepted":true}');
+
+  await view(new Request('nomoto://console/api/session-plugins/billion-context/settings', {
+    method: 'PATCH', headers: json, body: JSON.stringify({ enabled: false, applyToUserSessions: true }),
+  }));
+  assert.equal(calls.at(-1).url, 'https://console.example.com/api/mobile/session-plugins/billion-context/settings');
+  assert.equal(calls.at(-1).method, 'PATCH');
+
+  await view(new Request('nomoto://console/api/session-plugins/billion-context/restart', { method: 'POST', headers: json, body: '{}' }));
+  assert.equal(calls.at(-1).url, 'https://console.example.com/api/mobile/session-plugins/billion-context/restart');
+  assert.equal(calls.at(-1).method, 'POST');
+
+  await view(new Request('nomoto://console/api/session-plugins/billion-context', {
+    method: 'DELETE', headers: json, body: JSON.stringify({ purgeCache: true }),
+  }));
+  assert.equal(calls.at(-1).url, 'https://console.example.com/api/mobile/session-plugins/billion-context');
+  assert.equal(calls.at(-1).method, 'DELETE');
+  assert.equal(await new Response(calls.at(-1).body).text(), '{"purgeCache":true}');
+
+  await view(new Request('nomoto://console/api/scheduling-sessions/s1/compact', { method: 'POST', headers: json, body: '{}' }));
+  assert.equal(calls.at(-1).url, 'https://console.example.com/api/mobile/sessions/s1/compact');
+  assert.equal(calls.at(-1).method, 'POST');
+
+  // 白名单之外：403 拦截且绝不触达控制台
+  const before = calls.length;
+  const deniedDelete = await view(new Request('nomoto://console/api/session-plugins/notebooklm', { method: 'DELETE' }));
+  assert.equal(deniedDelete.status, 403);
+  assert.match((await deniedDelete.json()).error, /控制台浏览器/);
+  const deniedEncoded = await view(new Request('nomoto://console/api/scheduling-sessions/s1%2Fx/compact', {
+    method: 'POST', headers: json, body: '{}',
+  }));
+  assert.equal(deniedEncoded.status, 403);
+  const deniedMethod = await view(new Request('nomoto://console/api/session-plugins/billion-context/settings', { method: 'GET' }));
+  assert.equal(deniedMethod.status, 403);
+  assert.equal(calls.length, before, '被拦截路由不得转发到控制台');
 });
