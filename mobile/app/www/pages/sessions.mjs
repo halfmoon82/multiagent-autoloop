@@ -916,10 +916,42 @@ export function mount(ctx) {
   ]);
   // 待发附件芯片在输入框内、工具行之上自动换行：多少个都完整显示，不被截断（设计稿 ② D）。
   const attachmentList = node('div', { className: 'sessions-attachments' });
-  // 输入框独占上一行，加号/语音/打断/发送固定在下方独立工具行：行高恒定，不随输入框增高漂移。
-  const composerTools = node('div', { className: 'sessions-composer-tools' }, [attachBtn, micBtn, steerBtn, composerSend]);
+  // 上下文圆环（Spec §1.2）：普通/设计会话工具行常驻 24px 紧凑 SVG 圆环，绿/橙/红/灰四态着色；
+  // 调度会话（kind=scheduling）严格不渲染——可见性判定在视图模型 buildContextRing，这里只画纯对象。
+  const contextRingBtn = node('button', {
+    type: 'button', className: 'sessions-context-ring-btn',
+    attrs: { 'data-context-ring': '1', 'aria-label': '上下文用量', 'aria-expanded': 'false', 'aria-haspopup': 'dialog', hidden: '' },
+  });
+  const ringSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  ringSvg.setAttribute('viewBox', '0 0 24 24');
+  ringSvg.setAttribute('aria-hidden', 'true');
+  ringSvg.setAttribute('focusable', 'false');
+  const ringTrackEl = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+  const ringArcEl = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+  for (const [element, className] of [[ringTrackEl, 'sessions-context-ring-track'], [ringArcEl, 'sessions-context-ring-arc']]) {
+    element.setAttribute('class', className);
+    element.setAttribute('cx', '12'); element.setAttribute('cy', '12'); element.setAttribute('r', '10');
+    ringSvg.appendChild(element);
+  }
+  contextRingBtn.appendChild(ringSvg);
+  // 紧凑弹层：绝对定位悬在 composer 上方（.sessions-composer 为定位容器），不遮挡草稿输入框；
+  // 点外部/再点圆环/Escape/切换会话收起。所有动态文本一律 textContent。
+  const contextUsageText = node('p', { className: 'sessions-context-usage', attrs: { 'data-context-usage': '1' } });
+  const contextLevelText = node('p', { className: 'sessions-context-level', attrs: { 'data-context-level': '1' } });
+  const contextModeText = node('p', { className: 'sessions-context-mode', attrs: { 'data-context-mode': '1' } });
+  const contextHintText = node('p', { className: 'sessions-context-hint', attrs: { role: 'status', 'data-context-hint': '1', hidden: '' } });
+  const contextStatusText = node('p', { className: 'sessions-context-status', attrs: { role: 'status', 'data-context-status': '1', hidden: '' } });
+  const contextCompactBtn = node('button', { type: 'button', className: 'sessions-context-compact', text: '手动压缩', attrs: { 'data-context-compact': '1' } });
+  const contextPopover = node('div', {
+    className: 'sessions-context-popover',
+    attrs: { 'data-context-popover': '1', role: 'group', 'aria-label': '上下文用量与手动压缩', hidden: '' },
+  }, [contextUsageText, contextLevelText, contextModeText, contextCompactBtn, contextHintText, contextStatusText]);
+  // 输入框独占上一行，加号/语音/打断/圆环/发送固定在下方独立工具行：行高恒定，不随输入框增高漂移。
+  // 圆环 DOM 顺序严格紧邻发送键左侧（发送键 margin-left:auto 把「圆环+发送」整体推到行尾），
+  // 圆环与发送键之间绝不夹其他可见按钮；圆环隐藏（调度会话）时发送键仍靠右。
+  const composerTools = node('div', { className: 'sessions-composer-tools' }, [attachBtn, micBtn, steerBtn, contextRingBtn, composerSend]);
   const composerRow = node('div', { className: 'sessions-composer' }, [
-    sendMode, composerInput, attachmentList, composerTools,
+    sendMode, composerInput, attachmentList, composerTools, contextPopover,
   ]);
   // 打断成功的一行小字（设计稿 ② G「已停止当前轮」），几秒后自动隐去；失败走红色横幅。
   const composerNote = node('p', { className: 'sessions-composer-note', attrs: { role: 'status', hidden: '' } });
@@ -1977,6 +2009,7 @@ export function mount(ctx) {
 
   // ---- 会话详情与待回答组 ----
   async function openSession(session) {
+    hideContextPopover(); // 切换会话即收起上下文弹层（Spec §1.2 收起时机）
     state.session = session;
     detailTitle.setAttribute('aria-expanded', 'false');
     detailActions.replaceChildren();
@@ -2016,6 +2049,7 @@ export function mount(ctx) {
     detailMeta.textContent = [session?.kindLabel, session?.platformLabel || session?.agent, session?.model, session?.statusLabel].filter(Boolean).join(' · ');
     detailContextText.textContent = `项目 ${session?.projectLabel || '未识别'} · 会话上下文`;
     renderRunStatus(session);
+    renderContextRing(session);
     const queue = Array.isArray(session?.queue) ? session.queue : [];
     queueToggle.textContent = `排队消息 ${queue.length}`;
     queueToggle.setAttribute('aria-expanded', String(!queuePanel.hidden));
@@ -2036,6 +2070,100 @@ export function mount(ctx) {
     renderMissionSection(session);
     void syncMobileMission(session?.id);
   }
+
+  // ---- 上下文圆环与手动压缩（Spec §1.2 / §2.3，session-composer-context-ring-mobile）----
+  // 可见性、着色分级与可压性全部由视图模型 buildContextRing 判定（调度会话恒不渲染），页面只渲染纯对象；
+  // 无上报一律灰态 unknown + 「暂未上报」口径，绝不编造数字。
+  const RING_CIRCUMFERENCE = 2 * Math.PI * 10; // r=10 圆周长，stroke-dasharray 按比例画弧
+  const COMPACT_MODE_LABELS = Object.freeze({
+    'plugin-fold': '插件折叠（billion-context）', native: '原生 /compact', unsupported: '不支持压缩',
+  });
+  let contextCompactBusy = false;
+  let contextResultNote = '';
+
+  function hideContextPopover() {
+    contextPopover.hidden = true;
+    contextRingBtn.setAttribute('aria-expanded', 'false');
+    contextResultNote = '';
+    contextStatusText.hidden = true;
+    contextStatusText.textContent = '';
+  }
+
+  function renderContextPopover(session) {
+    const ring = smodel?.buildContextRing ? smodel.buildContextRing(session) : null;
+    if (!ring || ring.visible !== true) { hideContextPopover(); contextRingBtn.hidden = true; return false; }
+    const compact = ring.compact || {};
+    contextUsageText.textContent = ring.usageText;
+    contextLevelText.textContent = ring.levelLabel;
+    contextLevelText.setAttribute('data-level', ring.level);
+    contextModeText.textContent = `压缩模式：${COMPACT_MODE_LABELS[compact.mode] || '未确定'}${compact.hint ? `。${compact.hint}` : ''}`;
+    contextCompactBtn.disabled = contextCompactBusy || compact.available !== true;
+    contextCompactBtn.textContent = contextCompactBusy ? '压缩中…' : '手动压缩';
+    const reason = contextCompactBusy ? '' : String(compact.disabledReason || '');
+    contextHintText.textContent = reason;
+    contextHintText.hidden = !reason;
+    contextStatusText.textContent = contextResultNote;
+    contextStatusText.hidden = !contextResultNote;
+    return true;
+  }
+
+  function renderContextRing(session) {
+    const ring = smodel?.buildContextRing ? smodel.buildContextRing(session) : null;
+    if (!ring || ring.visible !== true) {
+      // 调度会话 / 无会话：圆环与弹层都不出现（Spec §1.2 硬规则）。
+      contextRingBtn.hidden = true;
+      hideContextPopover();
+      return;
+    }
+    contextRingBtn.hidden = false;
+    contextRingBtn.setAttribute('data-level', ring.level);
+    contextRingBtn.setAttribute('aria-label', `上下文用量：${ring.usageText}。按开展开详情与手动压缩`);
+    const pct = typeof ring.percent === 'number' && ring.percent >= 0 && ring.percent <= 100 ? ring.percent : null;
+    const arc = pct === null ? 0 : RING_CIRCUMFERENCE * pct / 100;
+    ringArcEl.setAttribute('stroke-dasharray', `${arc.toFixed(2)} ${RING_CIRCUMFERENCE.toFixed(2)}`);
+    if (!contextPopover.hidden) renderContextPopover(session); // 弹层已展开：随每轮轮询同步刷新
+  }
+
+  contextRingBtn.addEventListener('click', () => {
+    if (!contextPopover.hidden) { hideContextPopover(); return; }
+    contextResultNote = '';
+    if (!renderContextPopover(state.session)) return;
+    contextPopover.hidden = false;
+    contextRingBtn.setAttribute('aria-expanded', 'true');
+  });
+  // 点击外部收起（捕获阶段先于圆环按钮自身 click；按钮与弹层内部的点击由 closest 放行）。
+  document.addEventListener('click', event => {
+    if (contextPopover.hidden) return;
+    if (event.target?.closest?.('[data-context-ring], [data-context-popover]')) return;
+    hideContextPopover();
+  }, true);
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !contextPopover.hidden) hideContextPopover();
+  });
+  // 手动压缩：POST /api/mobile/sessions/:id/compact（write.compactSession），服务端按 compactMode
+  // 分流原生 /compact 与插件折叠；忙态/关闭态/unsupported 时按钮禁用并给出原因（buildContextRing）。
+  contextCompactBtn.addEventListener('click', () => {
+    const session = state.session;
+    const ring = smodel?.buildContextRing ? smodel.buildContextRing(session) : null;
+    if (contextCompactBusy || ring?.compact?.available !== true) return;
+    if (!write) { flashComposerNote('写通道尚未就绪，请稍后再试'); return; }
+    contextCompactBusy = true;
+    contextResultNote = '';
+    renderContextPopover(session);
+    void write.compactSession(session.id).then(() => {
+      contextCompactBusy = false;
+      contextResultNote = '已触发压缩，用量将在下一轮刷新后更新';
+      flashComposerNote('已提交手动压缩');
+      void refreshDetail({ force: true });
+      if (!contextPopover.hidden) renderContextPopover(state.session);
+    }).catch(error => {
+      contextCompactBusy = false;
+      const message = String(error?.message || '手动压缩失败，请重试');
+      contextResultNote = message;
+      flashComposerNote(message);
+      if (!contextPopover.hidden) renderContextPopover(state.session);
+    });
+  });
 
   // 运行状态行：忙时「正在运行 / 最近活动（工具调用带标题）/ 已运行时长」，空闲整行隐藏。
   // 只改文本与 hidden，不清空节点——整块重渲染消息不会把这一行摘掉（见 renderMessages）。

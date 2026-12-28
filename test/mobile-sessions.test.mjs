@@ -303,9 +303,9 @@ test('浏览器侧会话/存档/转录投影与后端同源，缺失不编造', 
   // 共有字段必须与后端投影逐字段同源；prompt/liveText/messages 是浏览器侧详情展示扩展，
   // 后端摘要刻意不带（避免中继响应膨胀），从同源比对中剔除。
   const sharedFields = item => {
-    // title 也是客户端展示扩展：后端保留前 120 字原文，浏览器端用 compactSessionTitle 启发式
-    // 剥系统拼装（“项目：”前缀、上下文注入段），两端刻意不同源。
-    const { prompt, liveText, messages, title, updatedLabel, ...rest } = item;
+    // title 与 contextUsage 也是客户端展示扩展：后端保留前 120 字原文、摘要不额外重复封装 contextUsage，
+    // 浏览器端用 compactSessionTitle 启发式剥系统拼装并透传 contextUsage 给上下文圆环。
+    const { prompt, liveText, messages, title, updatedLabel, contextUsage, ...rest } = item;
     return rest;
   };
   assert.deepEqual(browserSessionSummaries(ACTIVE).map(sharedFields), mobileSessionSummaries(ACTIVE).map(sharedFields));

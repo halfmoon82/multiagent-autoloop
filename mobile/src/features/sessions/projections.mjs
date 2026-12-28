@@ -4,7 +4,10 @@
 // 纯函数、不触碰浏览器全局、不依赖 node: 内置模块；上游文本原样保留，由调用方安全渲染。
 
 import { collection } from '../../core/contract.mjs';
-import { SESSION_KINDS, END_STATUS_LABELS, RESTORE_INJECTED_TURNS } from './contract.mjs';
+import {
+  SESSION_KINDS, END_STATUS_LABELS, RESTORE_INJECTED_TURNS,
+  CONTEXT_LEVELS, COMPACT_MODES, contextLevelForRatio,
+} from './contract.mjs';
 
 const ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SESSION_STATUS_LABELS = Object.freeze({
@@ -74,6 +77,33 @@ export function projectMobileMission(mission) {
   };
 }
 
+// 会话上下文用量投影（Spec §2.3 contextUsage）：只放行只读展示字段，缺失留 null 绝不编造。
+// ratio 缺失 → level 'unknown'（灰态空环）；后端 level 合法则透传，非法时按三色阈值兜底推导。
+// 调度会话后端固定 applicable:false，这里原样透传，由视图层决定不渲染圆环。
+export function projectMobileContextUsage(usage) {
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return null;
+  if (usage.applicable !== true) return { applicable: false };
+  const ratio = typeof usage.ratio === 'number' && Number.isFinite(usage.ratio) && usage.ratio >= 0 && usage.ratio <= 1
+    ? usage.ratio : null;
+  const usedTokens = Number.isFinite(usage.usedTokens) && usage.usedTokens >= 0 ? usage.usedTokens : null;
+  const windowTokens = Number.isFinite(usage.windowTokens) && usage.windowTokens > 0 ? usage.windowTokens : null;
+  const level = ratio === null
+    ? 'unknown'
+    : (CONTEXT_LEVELS.includes(usage.level) && usage.level !== 'unknown' ? usage.level : contextLevelForRatio(ratio));
+  return {
+    applicable: true,
+    usedTokens,
+    windowTokens,
+    ratio,
+    percent: ratio === null ? null : Math.round(ratio * 100),
+    level,
+    source: typeof usage.source === 'string' && usage.source.trim() ? usage.source.trim() : null,
+    compactMode: COMPACT_MODES.includes(usage.compactMode) ? usage.compactMode : null,
+    compactSupported: usage.compactSupported === true,
+    updatedAt: typeof usage.updatedAt === 'string' && usage.updatedAt.trim() ? usage.updatedAt.trim() : null,
+  };
+}
+
 // 活跃会话：真实字段，缺失留空；非法类型回退调度会话，无提示词回退通用标题。
 export function mobileSessionSummaries(sessions = []) {
   return (Array.isArray(sessions) ? sessions : [])
@@ -118,6 +148,8 @@ export function mobileSessionSummaries(sessions = []) {
           .map(item => ({ id: item.id, text: String(item.text ?? ''), at: String(item.at ?? '') })),
         queuedCount: Number.isInteger(session.queuedCount) ? session.queuedCount : 0,
         busy: session.busy === true,
+        // 上下文用量圆环数据源（Spec §2.3）：后端未上报或调度会话时为 null / applicable:false。
+        contextUsage: projectMobileContextUsage(session.contextUsage),
         mission: projectMobileMission(session.mission),
         ...(session.missionSummary && typeof session.missionSummary === 'object' ? { missionSummary: { ...session.missionSummary } } : {}),
       };
