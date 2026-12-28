@@ -20,6 +20,7 @@ const operation = [
   ['GET', /^\/session-plugins\/marketplace$/, '/session-plugins/marketplace'],
   ['POST', /^\/session-plugins\/billion-context\/install$/, '/session-plugins/billion-context/install'],
   ['PATCH', /^\/session-plugins\/billion-context\/settings$/, '/session-plugins/billion-context/settings'],
+  ['PUT', /^\/session-plugins\/billion-context\/settings$/, '/session-plugins/billion-context/settings'],
   ['POST', /^\/session-plugins\/billion-context\/restart$/, '/session-plugins/billion-context/restart'],
   ['DELETE', /^\/session-plugins\/billion-context$/, '/session-plugins/billion-context'],
   ['GET', /^\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/panel-frame$/, '/desktop-plugins/$1/panel-frame'],

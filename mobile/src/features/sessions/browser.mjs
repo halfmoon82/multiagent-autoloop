@@ -413,14 +413,14 @@ export function createPluginMarketplaceApi({ origin = '', fetchImpl, getToken } 
       return request(PLUGIN_PATHS.billionInstall, { consentAccepted: true }, 'POST');
     },
     // 三级开关只放行 enabled / applyToUserSessions / applyToBackgroundTasks 三个键，
-    // 未给出的键不出现在 PATCH body 里，服务端保持原值。
+    // 未给出的键不出现在请求体里，服务端保持原值。PUT 兼容原生网络通道。
     updateBillionContextSettings({ enabled, applyToUserSessions, applyToBackgroundTasks } = {}) {
       const patch = {};
       if (enabled !== undefined) patch.enabled = enabled === true;
       if (applyToUserSessions !== undefined) patch.applyToUserSessions = applyToUserSessions === true;
       if (applyToBackgroundTasks !== undefined) patch.applyToBackgroundTasks = applyToBackgroundTasks === true;
       if (!Object.keys(patch).length) throw new Error('没有要修改的开关');
-      return request(PLUGIN_PATHS.billionSettings, patch, 'PATCH');
+      return request(PLUGIN_PATHS.billionSettings, patch, 'PUT');
     },
     restartBillionContext() {
       return request(PLUGIN_PATHS.billionRestart, {}, 'POST');

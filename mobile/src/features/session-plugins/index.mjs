@@ -594,7 +594,7 @@ export function mountSessionPlugins({ node, view, chat, pager, tabs, panel, entr
       toggle.disabled = marketplaceBusy;
       toggle.addEventListener('change', () => {
         void runMarketplaceAction(
-          bound => request(bound, 'settings', BILLION_CONTEXT_ID, { [key]: toggle.checked }, 'PATCH'),
+          bound => request(bound, 'settings', BILLION_CONTEXT_ID, { [key]: toggle.checked }, 'PUT'),
           `${BILLION_SETTING_LABELS[key]}已${toggle.checked ? '开启' : '关闭'}`,
         );
       });

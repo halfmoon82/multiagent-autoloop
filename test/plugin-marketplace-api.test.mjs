@@ -16,9 +16,25 @@ import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { close, listen } from './helpers.mjs';
 import { fixtureProject } from './session-project-fixture.mjs';
+import { createPluginMarketplaceApi } from '../mobile/src/features/sessions/browser.mjs';
 
 const webHeaders = { 'content-type': 'application/json', 'x-console-request': '1' };
 const MARKETPLACE_BASE = '/api/session-plugins/billion-context';
+
+test('mobile marketplace API settings use a native-supported PUT with JSON', async () => {
+  let sent;
+  const client = createPluginMarketplaceApi({
+    origin: 'https://fixture.invalid', getToken: () => 'fixture-token',
+    fetchImpl: async (_url, init) => {
+      sent = init;
+      return new Response('{}');
+    },
+  });
+  await client.updateBillionContextSettings({ applyToBackgroundTasks: false });
+  assert.equal(sent.method, 'PUT');
+  assert.equal(sent.headers['content-type'], 'application/json');
+  assert.deepEqual(JSON.parse(sent.body), { applyToBackgroundTasks: false });
+});
 
 const jsonLine = value => `${JSON.stringify(value)}\n`;
 
@@ -230,6 +246,50 @@ const mobileCall = async (base, method, url, body, token) => {
   });
   return { status: response.status, body: await response.json().catch(() => null) };
 };
+
+for (const device of [false, true]) {
+  test(`${device ? 'device' : 'web'} settings PUT and PATCH share validation and partial-update behavior`, async t => {
+    const h = makeHarness(t);
+    const base = await h.base;
+    const route = `${device ? '/api/mobile' : '/api'}/session-plugins/billion-context/settings`;
+    const headers = device ? h.mobileHeaders() : webHeaders;
+    for (const method of ['PUT', 'PATCH']) {
+      const before = await fetch(`${base}${route}`, { method, headers, body: '{}' });
+      assert.equal(before.status, 409, method);
+      assert.equal((await before.json()).code, 'NOT_INSTALLED');
+      const missing = await fetch(`${base}${route}`, { method, headers: device ? webHeaders : { 'content-type': 'application/json' }, body: '{}' });
+      assert.ok([401, 403].includes(missing.status), `${method} requires request authorization`);
+      const nonJson = await fetch(`${base}${route}`, { method, headers: { ...headers, 'content-type': 'text/plain' }, body: '{}' });
+      assert.equal(nonJson.status, 415, method);
+    }
+    await webCall(base, 'POST', `${MARKETPLACE_BASE}/install`, { consentAccepted: true });
+    for (const method of ['PUT', 'PATCH']) {
+      const response = await fetch(`${base}${route}`, { method, headers, body: JSON.stringify({ applyToUserSessions: false }) });
+      assert.equal(response.status, 200, method);
+      const entry = await response.json();
+      assert.equal(entry.applyToUserSessions, false);
+      assert.equal(entry.enabled, true);
+      assert.equal(entry.applyToBackgroundTasks, true);
+    }
+  });
+}
+
+test('explicit root isolates billion-context state from the environment directory', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'marketplace-root-'));
+  const other = path.join(root, 'environment');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writePreInstalledConfig(path.join(root, 'plugins', 'billion-context'));
+  const installs = [];
+  const service = createSessionPluginService({ root, env: { AGENT_AUTOLOOP_HOME: other }, billionContextProxyManager: makeFakeProxyManager(), billionContextInstaller: makeFakeInstaller(installs) });
+  t.after(() => service.close());
+  assert.equal(service.listMarketplace().find(item => item.id === 'billion-context').installed, true);
+  await service.updateMarketplacePluginSettings('billion-context', { applyToBackgroundTasks: false });
+  assert.equal(JSON.parse(readFileSync(path.join(root, 'plugins', 'billion-context', 'config.json'))).applyToBackgroundTasks, false);
+  assert.equal(existsSync(other), false);
+  await service.installMarketplacePlugin('billion-context', { consentAccepted: true });
+  assert.equal(installs[0].pluginDir, path.join(root, 'plugins', 'billion-context'));
+  assert.equal(existsSync(other), false);
+});
 
 test('GET /api/session-plugins/marketplace 返回 notebooklm + billion-context，NotebookLM 既有端点零回归', async t => {
   const h = makeHarness(t);

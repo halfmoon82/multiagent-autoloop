@@ -109,6 +109,7 @@ test('Mac device-view：插件市场与手动压缩路由白名单（Spec §3）
   assert.equal(desktopDevicePath('GET', '/api/session-plugins/marketplace'), '/api/mobile/session-plugins/marketplace');
   assert.equal(desktopDevicePath('POST', '/api/session-plugins/billion-context/install'), '/api/mobile/session-plugins/billion-context/install');
   assert.equal(desktopDevicePath('PATCH', '/api/session-plugins/billion-context/settings'), '/api/mobile/session-plugins/billion-context/settings');
+  assert.equal(desktopDevicePath('PUT', '/api/session-plugins/billion-context/settings'), '/api/mobile/session-plugins/billion-context/settings');
   assert.equal(desktopDevicePath('POST', '/api/session-plugins/billion-context/restart'), '/api/mobile/session-plugins/billion-context/restart');
   assert.equal(desktopDevicePath('DELETE', '/api/session-plugins/billion-context'), '/api/mobile/session-plugins/billion-context');
   assert.equal(desktopDevicePath('POST', '/api/scheduling-sessions/s1/compact'), '/api/mobile/sessions/s1/compact');

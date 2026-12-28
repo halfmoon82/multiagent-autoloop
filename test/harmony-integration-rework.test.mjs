@@ -229,6 +229,31 @@ test('NetworkKit adapter preserves ArrayBuffer responses and requests binary res
   assert.deepEqual(new Uint8Array(await res.arrayBuffer()), bytes);
 });
 
+test('marketplace settings PUT maps through Harmony scheme and native NetworkKit unchanged', async t => {
+  const { harmonyDevicePath } = await import(arkUrl('NomotoSchemeHandler'));
+  const route = harmonyDevicePath('PUT', '/api/session-plugins/billion-context/settings');
+  assert.equal(route, '/api/mobile/session-plugins/billion-context/settings');
+  const { createHarmonyTunnelClient } = await import(arkUrl('HarmonyTunnelClient'));
+  let sent;
+  const nativeKit = globalThis.__harmonyReworkKits.http;
+  const oldCreateHttp = nativeKit.createHttp;
+  const oldMethods = nativeKit.RequestMethod;
+  const oldDataType = nativeKit.HttpDataType;
+  t.after(() => Object.assign(nativeKit, { createHttp: oldCreateHttp, RequestMethod: oldMethods, HttpDataType: oldDataType }));
+  Object.assign(nativeKit, { RequestMethod: { PUT: 'PUT', GET: 'GET' }, HttpDataType: { ARRAY_BUFFER: 2 }, createHttp: () => ({
+    async request(url, opts) { sent = { url, ...opts }; return { responseCode: 200, result: '{}' }; },
+    destroy() {},
+  }) });
+  const client = createHarmonyTunnelClient({ getDeviceInstallId: async () => 'hm_marketplace_fixture' });
+  client.registerPeer({ consoleId: 'marketplace', origin: 'https://console.example', deviceToken: 'a'.repeat(64) });
+  const response = await client.fetchForConsole('marketplace', route, {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: '{"enabled":false}',
+  });
+  assert.equal(response.status, 200);
+  assert.equal(sent.method, 'PUT');
+  assert.equal(sent.extraData, '{"enabled":false}');
+});
+
 test('custom-domain HTTPS forwarding uses remote connect timeout instead of 1.5s LAN probe timeout', async () => {
   const { createHarmonyTunnelClient } = await import(arkUrl('HarmonyTunnelClient'));
   const seenTimeouts = [];

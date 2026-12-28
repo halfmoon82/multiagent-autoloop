@@ -86,6 +86,7 @@ const OPERATIONS: RouteOperationRule[] = [
   op('GET', /^\/session-plugins\/marketplace$/, '/session-plugins/marketplace'),
   op('POST', /^\/session-plugins\/billion-context\/install$/, '/session-plugins/billion-context/install'),
   op('PATCH', /^\/session-plugins\/billion-context\/settings$/, '/session-plugins/billion-context/settings'),
+  op('PUT', /^\/session-plugins\/billion-context\/settings$/, '/session-plugins/billion-context/settings'),
   op('POST', /^\/session-plugins\/billion-context\/restart$/, '/session-plugins/billion-context/restart'),
   op('DELETE', /^\/session-plugins\/billion-context$/, '/session-plugins/billion-context'),
   op('POST', /^\/scheduling-sessions\/([^/]+)\/compact$/, '/sessions/$1/compact'),

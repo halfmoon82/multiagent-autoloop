@@ -2684,7 +2684,7 @@ async function handleApi(config, req, res, url) {
     if (req.method === 'POST' && url.pathname === '/api/session-plugins/billion-context/install') {
       return jsonResponse(res, 200, await config.sessionPlugins.installMarketplacePlugin('billion-context', body));
     }
-    if (req.method === 'PATCH' && url.pathname === '/api/session-plugins/billion-context/settings') {
+    if (['PATCH', 'PUT'].includes(req.method) && url.pathname === '/api/session-plugins/billion-context/settings') {
       return jsonResponse(res, 200, await config.sessionPlugins.updateMarketplacePluginSettings('billion-context', body));
     }
     if (req.method === 'POST' && url.pathname === '/api/session-plugins/billion-context/restart') {

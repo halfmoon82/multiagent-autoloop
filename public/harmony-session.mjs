@@ -153,6 +153,7 @@ export function createHarmonySession({
   function bindGlobalListeners() {
     if (listenersBound || typeof document === 'undefined') return;
     listenersBound = true;
+    document.addEventListener('session-plugin-render', () => syncHarmonyPluginTabs());
 
     const backBottom = el('button', 'harmony-back-bottom', '↓');
     backBottom.type = 'button';
@@ -1104,12 +1105,12 @@ export function createHarmonySession({
     const desc = el('div', 'harmony-plugin-card-desc');
     desc.textContent = String(entry?.description || '把资料放进笔记本，做问答式检索与摘要。');
     card.append(desc);
-    // 鸿蒙端无笔记本登录链路：点击安装只提示，绝不标记为已安装
     const actions = el('div', 'harmony-plugin-card-actions');
-    actions.append(marketActionButton('安装', 'notebooklm-hint', 'notebooklm', 'harmony-plugin-btn-notebooklm'));
+    if (entry?.installed) actions.append(el('span', 'harmony-plugin-hint', '已安装'));
+    else actions.append(marketActionButton('安装', 'notebooklm-hint', 'notebooklm', 'harmony-plugin-btn-notebooklm'));
     const hint = el('div', 'harmony-plugin-hint');
     hint.dataset.harmonyNotebooklmHint = '1';
-    hint.hidden = !notebookHintShown;
+    hint.hidden = !entry?.installed && !notebookHintShown;
     hint.textContent = '首次登录需在电脑端完成';
     card.append(actions, hint);
     return card;
@@ -1316,6 +1317,7 @@ export function createHarmonySession({
           await api('/api/session-plugins/billion-context', {
             method: 'DELETE',
             headers: { 'x-console-request': '1' },
+            body: JSON.stringify({}),
           });
           billionConsent = false;
         }
@@ -1339,7 +1341,7 @@ export function createHarmonySession({
     renderHarmonyPluginMarket();
     try {
       await api('/api/session-plugins/billion-context/settings', {
-        method: 'PATCH',
+        method: 'PUT',
         headers: { 'x-console-request': '1' },
         body: JSON.stringify({ [field]: Boolean(value) }),
       });
