@@ -1147,7 +1147,7 @@ test('mount 安卓产物页：HTML 超 20MB 或预览异常展示友好错误卡
   ];
   const ctx = {
     client: {
-      sessionPreviewTicket: async () => { throw new Error('产物不存在或已移出会话目录'); },
+      sessionArtifactHtml: async () => { throw new Error('产物不存在或已移出会话目录'); },
     },
     state: {},
     hooks: {
@@ -1172,9 +1172,59 @@ test('mount 安卓产物页：HTML 超 20MB 或预览异常展示友好错误卡
   buttonsNamed(root, '预览')[0].click();
   await new Promise(r => setTimeout(r, 20));
   const frame = collect(root).find(n => n.tag === 'iframe');
-  assert.ok(!frame || !frame.getAttribute('src'), '预览报错时不得给 iframe 设置 src');
+  assert.ok(!frame || (!frame.getAttribute('src') && !frame.getAttribute('srcdoc')), '预览报错时不得给 iframe 设置 src 或 srcdoc');
   assert.match(elText(root), /不存在|预览/, '预览失败须展示友好提示');
   const errBox = collect(root).find(n => String(n.getAttribute('class') || '').includes('artifacts-preview-error'));
   assert.ok(errBox, 'HTML 预览失败须显示统一错误提示区');
   assert.ok(collect(errBox).some(n => n.tag === 'button' && /下载/.test(elText(n))), 'HTML 预览失败错误区须提供下载按钮');
+});
+
+test('createMobileClient.sessionArtifactHtml：经 preview-ticket + /api/mobile/sessions/:id/download 拉取 HTML，拦截裸 JSON 与超 20MB', async () => {
+  const { createMobileClient } = await import('../mobile/app/www/shell.mjs');
+  const calls = [];
+  const client = createMobileClient({
+    base: 'https://console.example.com',
+    tokenStore: { get: async () => 'dev-tok-1' },
+    fetchImpl: async (url, init = {}) => {
+      const target = String(url);
+      calls.push({ url: target, method: init.method || 'GET', headers: init.headers || {} });
+      if (target.includes('/mobile/preview')) {
+        return new Response(JSON.stringify({ error: '应用级 VPN 中转严禁访问非 /api/mobile/* 管理路由', code: 'FORBIDDEN_PATH' }), { status: 403, headers: { 'content-type': 'application/json' } });
+      }
+      if (target.includes('json.html') && target.includes('/preview-ticket')) {
+        return new Response(JSON.stringify({ ticket: 'tkt-j' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (target.includes('/download?path=json.html')) {
+        return new Response(JSON.stringify({ error: 'leak' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (target.includes('big.html') && target.includes('/preview-ticket')) {
+        return new Response(JSON.stringify({ ticket: 'tkt-b' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (target.includes('/download?path=big.html')) {
+        return new Response('x', { status: 200, headers: { 'content-type': 'application/octet-stream', 'content-length': String(21 * 1024 * 1024) } });
+      }
+      if (target.includes('/preview-ticket')) {
+        return new Response(JSON.stringify({ ticket: 'tkt-ok' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (target.includes('/download?path=docs%2Fok.html')) {
+        return new Response('<!doctype html><html><body><h1>Android OK</h1></body></html>', {
+          status: 200,
+          headers: { 'content-type': 'application/octet-stream' },
+        });
+      }
+      return new Response(JSON.stringify({ error: 'not found' }), { status: 404, headers: { 'content-type': 'application/json' } });
+    },
+  });
+
+  const html = await client.sessionArtifactHtml('s1', 'docs/ok.html');
+  assert.match(html, /Android OK/);
+  assert.equal(calls.length, 2);
+  assert.match(calls[0].url, /\/api\/mobile\/sessions\/s1\/preview-ticket\?path=docs%2Fok\.html$/);
+  assert.match(calls[1].url, /\/api\/mobile\/sessions\/s1\/download\?path=docs%2Fok\.html$/);
+  assert.equal(calls[1].headers['x-device-token'], 'dev-tok-1');
+  assert.equal(calls[1].headers['x-console-request'], '1');
+  assert.equal(calls.some(c => c.url.includes('/mobile/preview')), false);
+
+  await assert.rejects(() => client.sessionArtifactHtml('s1', 'json.html'), /未返回 HTML/);
+  await assert.rejects(() => client.sessionArtifactHtml('s1', 'big.html'), /20MB/);
 });

@@ -37,7 +37,7 @@ async function boot(t, { artifacts, artifactFile, downloadImpl = 'ok' }) {
     const ctx = {
       hooks,
       client: {
-        sessionPreviewTicket: () => Promise.resolve({ ticket: 't1', url: '/mobile/preview?ticket=t1' }),
+        sessionArtifactHtml: () => Promise.resolve(JSON.parse(fileJson).content || '<h1>预览</h1>'),
         sessionArtifactFile: () => Promise.resolve(JSON.parse(fileJson)),
       },
       state: {},
@@ -66,7 +66,8 @@ test('异步 hooks.artifacts 解析后渲染列表；html 产物预览用 allow-
   const frame = page.locator('.artifacts-preview-frame');
   await page.waitForFunction(() => {
     const f = document.querySelector('.artifacts-preview-frame');
-    return f && !f.closest('.artifacts-preview').hidden && (f.getAttribute('src') || '').includes('/mobile/preview?ticket=');
+    const docHtml = f?.getAttribute('srcdoc') || '';
+    return f && !f.closest('.artifacts-preview').hidden && !f.getAttribute('src') && docHtml.includes('<h1>看板</h1>') && docHtml.includes('Content-Security-Policy');
   }, null, { timeout: 3000 });
   assert.equal(await frame.getAttribute('sandbox'), 'allow-scripts', 'A+ 预览：脚本可运行、不同源');
 });

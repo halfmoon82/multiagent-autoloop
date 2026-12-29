@@ -22,8 +22,8 @@ test('Mac device-view：2MB 内嵌图片 HTML 正常返回且 CSP 含 img-src da
       if (target.includes('/preview-ticket')) {
         return Response.json({ ticket: 'tkt-2mb', url: '/mobile/preview?ticket=tkt-2mb' });
       }
-      if (target.includes('/mobile/preview?ticket=tkt-2mb')) {
-        return new Response(twoMbHtml, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+      if (target.includes('/api/mobile/sessions/s1/download?path=design-2mb.html')) {
+        return new Response(twoMbHtml, { status: 200, headers: { 'content-type': 'application/octet-stream' } });
       }
       return Response.json({ ok: true });
     },
@@ -33,7 +33,7 @@ test('Mac device-view：2MB 内嵌图片 HTML 正常返回且 CSP 含 img-src da
   assert.equal(head.status, 200);
   assert.match(head.headers.get('content-type') || '', /^text\/html/i);
   assert.equal((await head.arrayBuffer()).byteLength, 0);
-  assert.equal(calls.some(u => u.includes('/mobile/preview')), false, 'HEAD 预检只验票据，不重复下载 2MB 正文');
+  assert.equal(calls.some(u => u.includes('/download')), false, 'HEAD 预检只验票据，不重复下载 2MB 正文');
 
   const res = await view(new Request('nomoto://console/api/scheduling-sessions/s1/preview?path=design-2mb.html', {
     headers: { accept: 'text/html', 'sec-fetch-dest': 'iframe' },
@@ -47,6 +47,47 @@ test('Mac device-view：2MB 内嵌图片 HTML 正常返回且 CSP 含 img-src da
   assert.match(csp, /base-uri 'none'/);
   assert.match(csp, /form-action 'none'/);
   assert.equal((await res.text()).length, twoMbHtml.length);
+  assert.equal(calls.some(u => u.includes('/mobile/preview')), false, 'HTML 预览不得再走非 /api/mobile/* 的 /mobile/preview');
+});
+
+test('Mac device-view：VPN 中转模式下 HTML 预览经 sendToConsole 走 /api/mobile/.../download，绝不直连 console.origin/mobile/preview', async () => {
+  const relayCalls = [];
+  const directCalls = [];
+  const view = createDeviceView({
+    bindingStore: {
+      getConsole: id => (id === 'c1' ? { id: 'c1', origin: 'http://127.0.0.1:50761', peerId: 'peer_mac_1' } : null),
+      getDeviceToken: id => (id === 'c1' ? 'dev-token-vpn' : null),
+    },
+    consoleId: 'c1',
+    canAccess: () => true,
+    fetchImpl: async url => {
+      directCalls.push(String(url));
+      throw new Error('VPN 模式下不应直连 console.origin');
+    },
+    vpnClient: {
+      fetchForConsole: async (_console, pathnameWithSearch) => {
+        relayCalls.push(pathnameWithSearch);
+        if (!pathnameWithSearch.startsWith('/api/mobile/')) {
+          return Response.json({ error: '应用级 VPN 中转严禁访问非 /api/mobile/* 管理路由', code: 'FORBIDDEN_PATH' }, { status: 403 });
+        }
+        if (pathnameWithSearch.includes('/preview-ticket')) {
+          return Response.json({ ticket: 'tkt-vpn-1', url: '/mobile/preview?ticket=tkt-vpn-1' });
+        }
+        if (pathnameWithSearch.startsWith('/api/mobile/sessions/s1/download?path=report.html')) {
+          return new Response('<h1>VPN OK</h1>', { status: 200, headers: { 'content-type': 'application/octet-stream' } });
+        }
+        return Response.json({ error: 'not found' }, { status: 404 });
+      },
+    },
+  });
+  const res = await view(new Request('nomoto://console/api/scheduling-sessions/s1/preview?path=report.html', {
+    headers: { accept: 'text/html', 'sec-fetch-dest': 'iframe' },
+  }));
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), '<h1>VPN OK</h1>');
+  assert.equal(directCalls.length, 0);
+  assert.equal(relayCalls.length, 2);
+  assert.ok(relayCalls.every(p => p.startsWith('/api/mobile/')));
 });
 
 test('Mac device-view：预览报错（超 20MB / 失效路径 / 上游误返 JSON）在 iframe 导航下返回可读 HTML 错误页，杜绝裸 JSON', async () => {
@@ -62,10 +103,10 @@ test('Mac device-view：预览报错（超 20MB / 失效路径 / 上游误返 JS
       if (target.includes('missing.html')) {
         return Response.json({ error: '产物不存在或已移出会话目录' }, { status: 404 });
       }
-      if (target.includes('json-leak.html')) {
+      if (target.includes('json-leak.html') && target.includes('/preview-ticket')) {
         return Response.json({ ticket: 'tkt-json' });
       }
-      if (target.includes('/mobile/preview?ticket=tkt-json')) {
+      if (target.includes('/api/mobile/sessions/s1/download?path=json-leak.html')) {
         return Response.json({ error: '上游异常裸 JSON' }, { status: 200 });
       }
       return Response.json({ error: 'not found' }, { status: 404 });

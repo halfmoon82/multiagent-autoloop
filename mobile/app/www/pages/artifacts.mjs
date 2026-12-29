@@ -369,31 +369,43 @@ function setup(ctx, doc, win, root, F) {
     return stage;
   }
 
+  const HTML_PREVIEW_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'";
+  const HTML_CSP_META = `<meta http-equiv="Content-Security-Policy" content="${HTML_PREVIEW_CSP}">`;
+  function withPreviewCspMeta(rawHtml) {
+    const raw = String(rawHtml ?? '');
+    if (/<head[^>]*>/i.test(raw)) return raw.replace(/<head[^>]*>/i, match => `${match}${HTML_CSP_META}`);
+    if (/^\s*<!doctype[^>]*>/i.test(raw)) return raw.replace(/^\s*<!doctype[^>]*>/i, match => `${match}<head>${HTML_CSP_META}</head>`);
+    return `<head>${HTML_CSP_META}</head>${raw}`;
+  }
+
   async function togglePreview(selected) {
     if (!previewBox) return;
     if (!previewBox.hidden && previewFailure === null) { previewBox.hidden = true; return; }
     const frame = findDescendant(previewBox, 'iframe');
     if (!frame) return;
-    if (frame.dataset.loadedFor === selected.id && frame.getAttribute('src')) { previewBox.hidden = false; return; }
+    if (frame.dataset.loadedFor === selected.id && (frame.getAttribute('src') || frame.getAttribute('srcdoc'))) { previewBox.hidden = false; return; }
     if (previewLoading) return;
     previewLoading = true;
     try {
       const client = typeof ctx.client === 'object' && ctx.client ? ctx.client : null;
-      if (!client || typeof client.sessionPreviewTicket !== 'function') throw new Error('no client');
-      const issued = await client.sessionPreviewTicket(selected.sessionId, selected.path);
-      const ticketUrl = str(issued?.url).trim();
-      if (!ticketUrl || !ticketUrl.startsWith('/mobile/preview?')) {
-        throw new Error('缺少有效的预览地址');
-      }
-      const origin = baseUrl() || String(win?.location?.origin || '');
+      if (!client || typeof client.sessionArtifactHtml !== 'function') throw new Error('no client');
+      const html = await client.sessionArtifactHtml(selected.sessionId, selected.path);
+      if (typeof frame.removeAttribute === 'function') frame.removeAttribute('src');
+      else frame.src = '';
+      const wrapped = withPreviewCspMeta(html);
       previewFailure = null;
-      frame.src = origin + ticketUrl;
+      frame.setAttribute('srcdoc', wrapped);
       frame.dataset.loadedFor = selected.id;
       previewBox.hidden = false;
     } catch (err) {
       previewBox.hidden = true;
-      if (typeof frame.removeAttribute === 'function') frame.removeAttribute('src');
-      else frame.src = '';
+      if (typeof frame.removeAttribute === 'function') {
+        frame.removeAttribute('src');
+        frame.removeAttribute('srcdoc');
+      } else {
+        frame.src = '';
+        frame.srcdoc = '';
+      }
       delete frame.dataset.loadedFor;
       previewFailure = { id: str(selected.id), selected, kind: 'html', message: friendlyHtmlPreviewError(err) };
       render();
