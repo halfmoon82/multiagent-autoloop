@@ -82,3 +82,49 @@ test('shouldAutoCompactWorker 仅在无人值守原生压缩宿主超阈值且�
   assert.equal(shouldAutoCompactWorker({ ...base, lastAutoCompactUsedTokens: 150_000, contextUsage: { compactMode: 'native', usedTokens: 165_000 } }), false);
   assert.equal(shouldAutoCompactWorker({ ...base, lastAutoCompactUsedTokens: 150_000, contextUsage: { compactMode: 'native', usedTokens: 175_000 } }), true);
 });
+
+test('shouldAutoCompactWorker 二次触发不漂移：压缩后基线随用量回落，涨回 150k 软阈值会再次触发', () => {
+  const record = {
+    workerSession: true,
+    workerReceiptRepair: false,
+    hub: null,
+    contextUsage: { compactMode: 'native', usedTokens: 300_000 },
+  };
+  assert.equal(shouldAutoCompactWorker(record), true);
+  record.lastAutoCompactUsedTokens = record.contextUsage.usedTokens; // send() 触发时写入压缩前峰值
+  // /compact 生效：用量落回 90k，基线同步为压缩后的真实用量
+  record.contextUsage = { compactMode: 'native', usedTokens: 90_000 };
+  assert.equal(shouldAutoCompactWorker(record), false);
+  assert.equal(record.lastAutoCompactUsedTokens, 90_000);
+  // 再涨回 150k 软阈值必须再次触发（旧实现要到 320001 才触发）
+  record.contextUsage = { compactMode: 'native', usedTokens: 150_000 };
+  assert.equal(shouldAutoCompactWorker(record), true);
+  // 压缩没降（用量不变）：+20k 防死循环仍生效
+  record.lastAutoCompactUsedTokens = 300_000;
+  record.contextUsage = { compactMode: 'native', usedTokens: 300_000 };
+  assert.equal(shouldAutoCompactWorker(record), false);
+  record.contextUsage = { compactMode: 'native', usedTokens: 320_001 };
+  assert.equal(shouldAutoCompactWorker(record), true);
+});
+
+test('progress 唤醒不占用 stall 冷却：刚发过 progress 的链仍会立即唤醒卡住告警', async () => {
+  const now = Date.parse('2026-12-29T05:00:00.000Z');
+  const wakeHistory = createWakeHistoryStore({});
+  wakeHistory.record({
+    runId: 'dagrun-demo', nodeId: 'node-a', kind: 'progress',
+    reason: '节点推进', at: new Date(now - 60_000).toISOString(),
+  });
+  const root = {
+    runId: 'dagrun-demo', planId: 'plan-1', project: '/tmp/demo', nodeId: '__root__', status: 'running',
+    publish: { nodes: { 'node-a': { state: 'dev', lastError: 'transient err', errorSince: now - 20 * 60 * 1000, errorCount: 3 } } },
+  };
+  const r = await sweepDagStalls({
+    runs: [root],
+    post: async () => {},
+    sent: new Set(),
+    lastWoke: new Map(),
+    wakeHistory,
+    now,
+  });
+  assert.equal(r.posted.length, 1);
+});

@@ -337,10 +337,15 @@ export function shouldAutoCompactWorker(record, { thresholdTokens = WORKER_AUTO_
   const usage = record.contextUsage;
   if (!usage || usage.compactMode !== 'native') return false;
   const used = Number(usage.usedTokens);
-  if (!Number.isFinite(used) || used < thresholdTokens) return false;
-  const lastAt = Number(record.lastAutoCompactUsedTokens);
-  // 已压缩过且用量未继续显著增长（+20k）时不重复触发，防死循环。
-  if (Number.isFinite(lastAt) && lastAt > 0 && used <= lastAt + 20_000) return false;
+  if (!Number.isFinite(used)) return false;
+  // 基线只认「压缩后的真实用量」：用量回落（/compact 生效）时把上次峰值基线换成当前用量，
+  // 否则第二次涨回 150k 软阈值仍会被旧峰值 +20k 挡住（阈值漂移）。
+  const previous = Number(record.lastAutoCompactUsedTokens);
+  if (Number.isFinite(previous) && previous > 0 && used < previous) record.lastAutoCompactUsedTokens = used;
+  if (used < thresholdTokens) return false;
+  const baseline = Number(record.lastAutoCompactUsedTokens);
+  // 已压过且用量未涨超基线 +20k 时不重触发，防「压了没降」死循环。
+  if (Number.isFinite(baseline) && baseline > 0 && used <= baseline + 20_000) return false;
   return true;
 }
 

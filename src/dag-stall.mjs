@@ -980,9 +980,10 @@ export async function sweepDagStalls({
         if (Number.isSafeInteger(ordinal)) reminderCount = Math.max(reminderCount, ordinal + 1);
       }
     }
-    // 历史记录已持久化：无论 patchWait 还是普通 stall（含 errorSince 刷新/控制器重启），同链冷却期内不重复唤醒。
+    // 历史记录已持久化：无论 patchWait 还是普通 stall（含 errorSince 刷新/控制器重启），同链 stall 冷却期内不重复唤醒。
+    // 只认 kind==='stall'：同文件还记着 dag-runtime 的 progress 唤醒，不能让刚发过 progress 吞掉卡住告警。
     const recentForCooldown = historyStore?.recent?.(item.runId, WAKE_HISTORY_PER_RUN) || [];
-    if (recentForCooldown.some(wake => now - Date.parse(wake.at) < cooldownMs)) return;
+    if (recentForCooldown.some(wake => wake.kind === 'stall' && now - Date.parse(wake.at) < cooldownMs)) return;
     const event = buildStallEvent(item, now, {
       rootRun: rootsById.get(item.runId) || null,
       runs,
