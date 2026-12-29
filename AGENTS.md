@@ -1,5 +1,7 @@
 # AGENTS.md — Multiagent Autoloop
 
+> 通用工程纪律（分支、PR、审阅、合并、门禁、乔哈里对齐门、PRD/设计稿/DAG 通用流程、产物页、上下文纪律、安全红线）统一以 **NoMoTo 运行时注入** 与 **`~/AGENTS.md`（细则 `~/.agents/refs/*.md`）** 为准；本文件仅保留本项目独有信息与业务红线。
+
 ## 1. 项目目标与边界
 
 本仓库是 Agent Autoloop v1.8.1 本地化运行环境的**控制面**，用于维护浏览器控制台、调度规则管理、事件链接入和调度事务契约。
@@ -113,28 +115,10 @@ npm run test:browser
 - 浏览器回归读写会被定时重建的元素时，用单个 `page.evaluate` 在页面内定位当前节点并完成操作；不用 locator 的 `boundingBox`/`evaluate`/`evaluateHandle`/`screenshot`/`scrollIntoViewIfNeeded`/`selectText`/`elementHandle(s)`（先定位、后执行，撞上 2 秒整块重建会读到已摘除节点）。确属有意时在同一行或紧邻上一行写 `// atomic-ok: <理由>`（跨行链式调用写在链首行、接收者行或 `.方法(` 行旁均可）。`test/browser-atomic-lint.test.mjs` 在 `npm test` 中守门。
 - 完成汇报列出实际运行的命令、通过数量和仍未覆盖的边界。
 
-## 8. Git、审阅与合并
+## 8. Git、审阅与合并（本仓库特例）
 
-- `main` 是稳定线；功能开发使用 `feat/<topic>`，修复使用 `fix/<topic>`。
-- 小步原子提交，提交信息说明架构意图和验证证据；不把无关格式化混入行为修改。
-- 并行 AI 修改使用独立 worktree；不得同时编辑同一目录。
-- 普通会话遇到大任务应自行拆批持续推进，获授权且具备能力时可派 worker；不得仅凭预估容量不足停止或让用户决定工程分档。确实无法完成时如实报告已完成、障碍和未验证项；DAG worker 依派发回执契约向调度侧反馈。
-- 派发必开 worktree（硬约束，2026-11-14 多起共享 checkout 碰撞事故后确立）：任何 worker 会话（AI 开发/改造任务）必须先 `git worktree add .worktrees/<任务名> -b feat/<topic>` 开局（任务名 kebab-case ASCII）、在 worktree 内开发与提交，禁止在共享 checkout（仓库主 checkout）直接开发；监工派发 prompt 必须显式写入该指令；主 checkout 常驻 main，只保留给控制台服务运行与文档级小修。会话收尾须回收 worktree（合并后 archive/remove）。违反此约束造成的碰撞（分支被切走、垃圾文件混入提交、服务部署被堵）由当事会话负责清理。
-- 会话内命令 cwd 纪律（2026-12-02 主人多次被确认卡打扰后确立）：worker/审阅等被派发会话的所有命令 cwd 必须落在项目工作区内——审阅用 detached worktree 也建在 `.worktrees/` 下，临时文件写 worktree 内或项目内临时路径，不写 `/tmp`；命令不串链（串链触发 mutating 剥离预授权）。cwd 越出项目工作区会命中控制台权限层 fail-safe（`src/session-permission.mjs`），每条命令都向主人弹确认卡；派发 prompt 必须显式写入本条。
-- 提交前运行适用测试、`git diff --check`、敏感信息扫描，并审阅 staged diff。
-- PR 创建后自动派发独立、非作者视角 reviewer，按 [docs/review-severity.md](docs/review-severity.md) 分级：P0（真实丢钱/丢数据/泄露）、P1（主流程坏或结果错）、P2（常见场景回归）、P3（其余）。只有“会真实发生 + 本 PR 造成 + 后果够级”三条同时满足才算 P0–P2；对抗场景只在本 PR 改到外部输入、多租户、资金、隐私/凭据四类代码路径时按拦截审，且只防外部一方，worker 与作者 Agent 一律按合作方。
-- 后台/调度会话（worker，非控制台普通会话）开的 PR 不在审阅链自动登记范围（自动登记只读控制台权限审计里的普通会话 `gh pr create`）：开完先跑 `node scripts/pr-review-register.mjs --repo <owner/name> --pr <号> --session <作者会话 ID>` 补登记（缺作者会话的审阅事件会被 BLOCKED，脚本拒绝投递），脚本校验仓库名单与 PR 状态、按 PR+head 幂等投递；登记后审阅与合并仍由 Hub 链承接，不自己派 reviewer、不轮询（2026-12-04 实证：#652 挂了 78 分钟无人审、#664 靠人工补登记）。
-- 审阅前先用 `scripts/review-claim.mjs claim` 占位，被他人占位（退出码 3）即停止；合并只能用 `review-claim.mjs merge`（校验持有者与审过的提交），不得直接 `gh pr merge`。详见 [docs/review-severity.md](docs/review-severity.md)「审阅占位」。
-- P0–P2 逐条核实并修复，重跑测试、推同一分支、复审；清零且验证绿后 squash 合并。P3 不拦合并，登记在 PR 描述“已知后续”。返工最多三轮，超限停止并报告分歧。
-- 合并授权（2026-11-30 主人定）：独立审阅 P0–P2 清零且验证绿即视为已获合并授权，直接用 `scripts/review-claim.mjs merge` 合并，不再逐次请示主人；禁止用 `git push` 直推 main 的方式合并。文档级小修（§10 落盘口径）直推 main 由控制面按 git 证据预授权（`src/protected-push.mjs`），含代码改动仍出决策卡。
-- 不直推受保护主干，不强推共享分支。仓库首次 `main` 基线引导是唯一例外，不得借此推送功能代码。
-- 命令形态纪律（2026-12-01 主人定，权限层预授权命中口径）：`git push` 必须显式写远端与分支（禁裸 push）；`add`/`commit` 与 `push` 不得串在同一条命令——先单独 commit（自动放行），再单独 push（docs-only 直推 main 由 protected-push 核验自动放行）；`fetch`/`merge` 与 `push` 分开执行。串链会触发 mutating 剥离预授权，把工程确认卡弹给主人（权限审计 2026-12-01 实证）。`gh pr create` 必须显式写 `--head <分支>`——审阅链自动登记按审计里的 head 分支查 PR，长命令被截断时缺 head 即静默漏登记（2026-12-07 #714/#715/#719 实证）。
-- PR 合并不授权部署、发布、生产数据变更或真实调度规则修改；这些动作需要独立授权。
-
-- **发布 tag 必须随附变更说明（2026-12-04 主人定）**：打正式版 tag（控制台 `v<semver>`、App `app-v<semver>`，同一仓库按前缀区分）时，release 正文必须写清「相对同前缀上一个正式版本」的两部分——**新增**（用户能感知到的新能力）与**修复**（用户遇到过的问题），逐条用人话写；不得只写版本号、不得留空、不得用提交列表代替。内容以台账与已合并 PR 为准，只写实际进入该版本的东西，不把未合入的写进去。
-- 这段正文就是用户在「检查更新」里看到的内容：控制台网页与 App 读取 GitHub release 正文（`src/update-check.mjs` 的 notes、`public/update-check.mjs` 的更新说明区、App 端同样的展示）。正文缺失时检查更新只剩版本号，视为发布未完成，不得宣称已发布。
-- 变更说明不写凭据、内部路径、个人数据；打 tag、发 release、部署本身仍须主人单独授权（见上一条）。
-- **正式版必须双端同发（2026-12-14 主人定）**：每个正式版（控制台 `v*`、App `app-v*`、Mac `desktop-v*`）在 GitHub Release 发出后，必须同一轮同步到自家 OSS 下载站（`https://nomoto.socialmore.net` 与 `https://dl.nomoto.socialmore.net`，桶 `nomoto-dl-hk`）：上传该 tag 的全部资产与 `release-notes.md`，把 `catalog.json`、`releases/latest/<kind>.json` 切到新版本，并把中英两页（`index.html`、`en.html`）与 `robots.txt`、`sitemap.xml`、`llms.txt` 一并换成与新版本一致的内容（首页与英文页必须显式设 public-read，否则覆盖后 403）；随后逐个回读核验链接 200、字节数与 SHA-256 与 GitHub 资产一致。只发 GitHub、OSS 还是旧版本，视为发布未完成，不得宣称已发布；主人明确要求本次不动下载站时，必须在汇报里写明「OSS 未更新，线上仍为 x.y.z」并等指示。
+- 通用分支/PR/审阅/合并纪律见 NoMoTo 运行时与 `~/AGENTS.md`（细则 `~/.agents/refs/pr-loop.md`）。
+- 本仓库合并命令：`scripts/review-claim.mjs merge`（独立审阅 P0–P2 清零且验证绿后执行，禁止直推 `main`）。
 
 ## 9. 本机服务维护
 
