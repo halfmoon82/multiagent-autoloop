@@ -466,17 +466,27 @@ test('鸿蒙 NomotoSchemeHandler：HTML 预览支持 HEAD 预检、拦截超 20M
       if (targetPath.includes('huge.html')) {
         return { status: 413, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ error: '该 HTML 文件超过 20MB 在线预览上限，请下载后查看' }) };
       }
-      if (targetPath.includes('json-leak.html')) {
+      if (targetPath.includes('json-leak.html') && targetPath.includes('/preview-ticket')) {
         return { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ticket: 'tkt-json' }) };
       }
-      if (targetPath.startsWith('/mobile/preview?ticket=tkt-json')) {
+      if (targetPath.startsWith('/api/mobile/sessions/s1/download?path=json-leak.html')) {
         return { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ error: 'upstream raw json' }) };
       }
       if (targetPath.includes('/preview-ticket')) {
         return { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ticket: 'tkt-2mb' }) };
       }
-      if (targetPath.startsWith('/mobile/preview?ticket=tkt-2mb')) {
-        return { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: '<h1>2MB 鸿蒙预览</h1><img src="data:image/png;base64,AAAA">' };
+      if (targetPath.startsWith('/api/mobile/sessions/s1/download?path=design-2mb.html')) {
+        const html = '<h1>2MB 鸿蒙预览</h1><img src="data:image/png;base64,AAAA">';
+        const buf = Buffer.from(html, 'utf8');
+        if (init.headers?.range) {
+          return {
+            status: 206,
+            headers: { 'content-type': 'application/octet-stream', 'content-range': `bytes 0-${buf.byteLength - 1}/${buf.byteLength}` },
+            body: '',
+            bodyBytes: new Uint8Array(buf),
+          };
+        }
+        return { status: 200, headers: { 'content-type': 'application/octet-stream' }, body: '', bodyBytes: new Uint8Array(buf) };
       }
       return { status: 404, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ error: 'not found' }) };
     },

@@ -404,6 +404,12 @@ interface ForwardArtifactBytesResult {
   error?: string;
 }
 
+function isUnexpectedHtmlDownloadType(headers?: Record<string, string>): boolean {
+  const ct = lowerCaseHeaders(headers)['content-type'] ?? '';
+  if (!ct) return false;
+  return !/^(?:text\/html|application\/octet-stream)(?:;|$)/i.test(ct.trim());
+}
+
 async function fetchArtifactBytesViaForwardApi(
   forwardApi: (targetPathWithQuery: string, init: ForwardApiInit) => Promise<ForwardApiResponse>,
   downloadPath: string,
@@ -412,6 +418,7 @@ async function fetchArtifactBytesViaForwardApi(
   maxBytes: number,
   tooLargeMessage: string,
   failLabel: string,
+  rejectUnexpectedPreviewType: boolean = false,
 ): Promise<ForwardArtifactBytesResult> {
   const firstHeaders: Record<string, string> = {
     'x-device-token': token,
@@ -428,6 +435,15 @@ async function fetchArtifactBytesViaForwardApi(
       error: `读取产物失败，无法${failLabel}`,
     };
     return errRes;
+  }
+  if (rejectUnexpectedPreviewType && isUnexpectedHtmlDownloadType(firstRes.headers)) {
+    const badType: ForwardArtifactBytesResult = {
+      ok: false,
+      status: 502,
+      body: '',
+      error: '控制台未返回 HTML 预览内容，请下载后查看',
+    };
+    return badType;
   }
   let bytes = responseBodyToBytes(firstRes);
   if (firstRes.status === 206) {
@@ -471,6 +487,15 @@ async function fetchArtifactBytesViaForwardApi(
           error: `读取产物分块失败，无法${failLabel}`,
         };
         return partErr;
+      }
+      if (rejectUnexpectedPreviewType && isUnexpectedHtmlDownloadType(partRes.headers)) {
+        const badPartType: ForwardArtifactBytesResult = {
+          ok: false,
+          status: 502,
+          body: '',
+          error: '控制台未返回 HTML 预览内容，请下载后查看',
+        };
+        return badPartType;
       }
       const chunk = responseBodyToBytes(partRes);
       if (chunk.byteLength === 0 || filled + chunk.byteLength > total) {
@@ -831,6 +856,7 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
             HARMONY_PREVIEW_MAX_BYTES,
             '该 HTML 文件超过 20MB 在线预览上限，请下载后查看',
             '预览',
+            true,
           );
           if (!fetched.ok || !fetched.bytes) {
             const errMsg = extractHarmonyJsonError(fetched.body, fetched.status, fetched.error ?? '预览内容不可用');
