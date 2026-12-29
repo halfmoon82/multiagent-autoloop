@@ -1787,3 +1787,31 @@ test('verificationTail strips billion-context compressed hint lines without corr
   assert.ok(out.includes('node-a 验证通过：测试 12/12 全绿。'), '尾部摘要必须保留');
   assert.ok(!out.includes('📦 [ACP] Compressed'), '压缩提示行必须被剥离');
 });
+
+test('旧 review run 因 hub-terminal-slot-release 取消后，新 dev 完成仍能派生下一轮独立审阅', async () => {
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('a', 'dev', 'done');
+  await s.ctl.tick();
+
+  // 模拟旧 review run 在 Hub 侧已取消且未交回执，控制器释放槽位将其标记为 hub-terminal-slot-release。
+  const oldReview = s.runOf('a', 'review');
+  s.claimAll();
+  s.hub.set(oldReview.hub.hubRunId, { status: 'cancelled', receipts: [] });
+  s.store.cancel(oldReview.runId, { reason: 'hub-terminal-slot-release' });
+
+  // 节点后续回到 dev 并交付新提交，控制器进入 review 时必须能基于旧 review 派生 attempt 2。
+  const root = s.store.getRun(s.root.runId);
+  root.publish.nodes.a.state = 'review';
+  root.publish.nodes.a.todo = { kind: 'review' };
+  s.store.updateRun(s.root.runId, { publish: { nodes: root.publish.nodes } });
+  await s.ctl.tick();
+
+  const snap = s.ctl.snapshot();
+  assert.equal(snap.nodes.a.lastError, null, 'hub-terminal-slot-release 收口后不得阻塞下一轮审阅派生');
+  assert.equal(snap.nodes.a.todo, null);
+  const newReview = s.runOf('a', 'review');
+  assert.equal(newReview.attempt, 2);
+  assert.equal(newReview.supersedes, oldReview.runId);
+  assert.equal(newReview.status, 'claimed');
+});
