@@ -488,6 +488,30 @@ test('sessionLaunch defaults verified Antigravity access on and preserves a save
   } finally { rmSync(config.root, { recursive: true, force: true }); }
 });
 
+test('sessionLaunch enables Easy Code fullAccess for console-acp when ACP default mode is present and respects saved off', async () => {
+  const config = setup({ agents: {}, rules: [] });
+  const easycode = path.join(config.root, 'easycode');
+  try {
+    writeFileSync(easycode, `#!${process.execPath}\nprocess.stdin.once('data', chunk => { const request = JSON.parse(chunk); process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1 } }) + '\\n'); setInterval(() => {}, 1000); });\n`);
+    chmodSync(easycode, 0o755);
+    writeFileSync(config.rulesFile, JSON.stringify({ agents: { easycode: { name: 'Easy Code', use: 'console-acp', worker: 'w', access: 'edit', command: [easycode, '--acp'], model: 'auto' } }, rules: [] }));
+    writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ platforms: { easycode: { standard: 'auto' } }, sessions: { normal: { platform: 'easycode', tier: 'standard' } } }));
+    const probeWithDefault = async () => ({ sessionAdapter: 'verified-acp', acpModes: [{ configId: 'mode', values: ['default', 'yolo'] }] });
+    const probeWithoutDefault = async () => ({ sessionAdapter: 'verified-acp', acpModes: [{ configId: 'mode', values: ['yolo'] }] });
+
+    assert.deepEqual(
+      (await sessionLaunch(config, 'normal', 'easycode', { probe: probeWithDefault })).fullAccess,
+      { supported: true, enabled: true, configId: 'mode', modeId: 'default' },
+    );
+    assert.deepEqual(
+      (await sessionLaunch(config, 'normal', 'easycode', { probe: probeWithoutDefault })).fullAccess,
+      { supported: false, enabled: false, modeId: null, configId: null },
+    );
+    writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ fullAccessByPlatform: { easycode: false }, platforms: { easycode: { standard: 'auto' } }, sessions: { normal: { platform: 'easycode', tier: 'standard' } } }));
+    assert.equal((await sessionLaunch(config, 'normal', 'easycode', { probe: probeWithDefault })).fullAccess.enabled, false);
+  } finally { rmSync(config.root, { recursive: true, force: true }); }
+});
+
 for (const args of [['--model', 'registered-exact'], ['--model=registered-exact'], ['-m', 'registered-exact'], ['-m=registered-exact']]) {
   for (const tierModel of [null, 'tier-exact']) {
     test(`ACP session launch ${tierModel ? 'replaces the registered model with a tier override' : 'preserves the registered model without a tier override'} (${args.join(' ')})`, async () => {

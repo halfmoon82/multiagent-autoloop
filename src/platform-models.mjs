@@ -916,7 +916,7 @@ export async function sessionLaunch(config, kind, platformId = null, { env = pro
   }
   if (model === undefined) return null;
   let fullAccess = { supported: false, enabled: false, modeId: null, configId: null };
-  if (['codex', 'claude'].includes(agent.use) || (isAcp(agent) && path.basename(agent.command?.[0] || '') === 'agy')) {
+  if (['codex', 'claude'].includes(agent.use) || (isAcp(agent) && (path.basename(agent.command?.[0] || '') === 'agy' || isEasyCodeCommand(agent.command)))) {
     const capability = await probe(agent, { env });
     const mode = fullAccessCapability(agent, capability);
     if (mode) fullAccess = { supported: true, enabled: saved?.fullAccessByPlatform?.[id] !== false, ...mode };
