@@ -1,74 +1,131 @@
-# Multiagent Autoloop
+<div align="right">
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
+</div>
 
-Agent Autoloop 本地化运行环境（上游内核跟随最新版本，不锁定具体版本号）的跨平台控制台与调度控制面。提供总览、调度规则、执行轮次和人工卡片，并把具体项目任务留在各自隔离工作区。
+# NoMoTo · Multiagent Autoloop
 
-本仓库不包含 Autoloop 上游完整内核，也不保存真实规则、模型凭据、运行数据库或目标项目代码。
+**A local control plane that helps AI agents carry work across projects, sessions, and review—through to a verifiable delivery.**
 
-> 长文：[为什么有了 Claude Code、Antigravity WorkBuddy 和 Codex 之后，还要自己做一套 NoMoTo](docs/2026-12-15-nomoto-harness-article.md)——论 Harness 之上的 Harness。
+NoMoTo coordinates the tools you already use, such as Codex, Claude Code, WorkBuddy, and Antigravity. It is **not** another model client, and it does not replace the upstream Agent Autoloop runtime.
 
-## 功能
+![NoMoTo web console overview](docs/homepage-assets/overview.jpg)
 
-- 总览：运行、排队、重试、失联、待调度处理、Token、费用和最近五条概要。
-- 规则：表单新建/编辑、模型与权限展示、立即运行、暂停和恢复。
-- 调度会话：通过 ACP 在本项目中启动 Codex 调度会话，展示状态并支持关闭。
-- 轮次：结果、失败原因、会话链接和停止。
-- 卡片：选项或文字回答；只有真正需要用户决策的门禁才升级给用户。
-- 今日完成：按实际上报显示费用、Token 或“费用未上报”。
+<p align="center"><em>NoMoTo web console · overview · production UI captured with test data</em></p>
 
-当前版本 **v1.8.0**（tag `v1.8.0`；`v1.0.0` 是首个成型基线与回滚基线）。本仓库只含上游内核的
-控制台/调度控制面增量，宿主平台的运行目录、密钥与真实规则留在本机；
-外部用户配置引导见 [docs/setup.md](docs/setup.md) 与 [examples/](examples/)。
+[简体中文](README.zh-CN.md) · [Install guide](docs/install/playbook.md) · [Architecture](docs/architecture.md) · [Scheduling contract](docs/scheduling-contract.md)
 
-架构和调度边界见 [架构说明](docs/architecture.md) 与 [调度契约](docs/scheduling-contract.md)。
+## From a request to a finished handoff
 
-## 快速安装：交给你的 Agent
+NoMoTo is for work that spans more than one agent window: it coordinates the workflow while each agent works in the target project's own workspace.
 
-**Windows 本机版**：把完整目录放在固定位置，双击 `NoMoTo.cmd`。首次安装和启动分别确认，不需要 WSL。支持范围、停止方式及自检见 [Windows 本机版说明](docs/install/windows.md)。以下命令按 macOS / Linux 书写。
+```mermaid
+flowchart LR
+    A[Define the goal] --> B[Decompose into dependent tasks]
+    B --> C[Dispatch to agents in project workspaces]
+    C --> D[Review independently]
+    D -->|Findings| C
+    D --> E[Deliver with status and artifacts]
+```
 
-不想手工配置？用本机的 Agent 工具（Claude Code、Codex 等）打开本目录，对它说：
+| Coordinate | Inspect | Deliver |
+| --- | --- | --- |
+| Rules, runs, retries, scheduling sessions, and dependency-aware DAG work | Progress, blockers, decisions, review status, token usage, and reported cost | Review outcomes, completion reports, and session artifacts—without taking ownership of the target project |
 
-> 读 `docs/install/playbook.md`，按步骤帮我装好。
+### See the real interface
 
-Agent 会完成环境检查、依赖安装、运行目录与配置生成、启动和自检；只在需要你授权或输入密钥时找你（本机版最多 4 次）。密钥由你在自己的终端窗口里输入（屏幕不显示），**不要把任何密钥发到聊天里**。
+These screenshots are from NoMoTo's production interface and use test data. They are not mockups or real users' production records. The repository's [design-baseline notes](docs/2026-12-21-harmony-v7-before-after.md) describe their source.
 
-- 阶段一（无需域名）：本机网页控制台 `http://127.0.0.1:50761`。
-- 阶段二（无需域名与外部账号）：官方免域名远程通道 + 手机 App 绑定。
+<table>
+  <tr>
+    <td width="50%"><img src="docs/homepage-assets/dag.jpg" alt="NoMoTo DAG view showing dependent work on the real interface"><br><sub>DAG workflow · production UI with test data</sub></td>
+    <td width="50%"><img src="docs/homepage-assets/run-detail.jpg" alt="NoMoTo run details on the real interface"><br><sub>Run details · production UI with test data</sub></td>
+  </tr>
+</table>
 
-上游内核不随本项目分发，Agent 会给出上游 GitHub 地址并在你同意后获取。完整步骤见 [安装 Playbook](docs/install/playbook.md)。
+## What NoMoTo does
 
-## 环境与安装
+- **Coordinates multiple agents and platforms.** View rules, active and queued runs, retries, and scheduling sessions from one local console.
+- **Organizes work as dependent tasks.** Break larger jobs into DAG nodes, track execution, and coordinate parallel work and integration.
+- **Keeps work visible across runs.** Inspect results, failure reasons, session links, blockers, and progress instead of relying on a single agent window.
+- **Makes review and handoff part of the workflow.** Track review, rework, decision cards, completion reports, and artifacts.
+- **Leaves project execution where it belongs.** NoMoTo is the control plane. Target-project code, tests, Git history, and release decisions remain in their own workspaces and repositories.
 
-需要 Node.js 24 或更高版本，以及一个已经配置好的 Agent Autoloop 运行目录。
+## Where NoMoTo fits
+
+| | Agent tools (Codex, Claude Code, WorkBuddy, etc.) | NoMoTo |
+| --- | --- | --- |
+| Primary responsibility | Execute a task in an agent session | Coordinate work across agents, projects, and runs |
+| Focus | The current session and its tools | Scheduling, dependencies, progress, review, and handoff |
+| Relationship | Provides the execution platform | Uses configured platforms; does not replace their models or runtimes |
+
+## Architecture and boundaries
+
+```mermaid
+flowchart LR
+    U[You · browser or client] --> N[NoMoTo local control plane]
+    N --> H[Agent Autoloop Hub]
+    H --> A[Configured agent platforms]
+    A --> W[Target project workspaces]
+    W --> R[Tests · review · delivery]
+```
+
+- This repository contains the console and control-plane additions, **not the complete upstream Agent Autoloop runtime**.
+- Runtime configuration, credentials, rules, and project code belong to your local environment; they are not published as repository data.
+- The control plane coordinates execution. It does not authorize a target project's deployment, publication, or production-data changes.
+
+## Quick start
+
+### Recommended: let your local agent guide setup
+
+On Windows, the native launcher is also available: place the repository in a stable directory and run `NoMoTo.cmd`. First-time setup and startup are confirmed separately; WSL is not required. See the [Windows guide](docs/install/windows.md) for supported environments and checks.
+
+On macOS or Linux, open the cloned repository in a local agent such as Claude Code or Codex and ask it to follow the setup playbook:
+
+> Read `docs/install/playbook.md` and help me install NoMoTo step by step. Ask me to enter secrets only in my local terminal.
+
+The playbook checks prerequisites, installs dependencies, guides local runtime configuration, starts the console, and verifies it. The upstream runtime is fetched only with your approval. **Do not paste API keys or other secrets into a chat.**
+
+- Local console: `http://127.0.0.1:50761` (the port can be configured).
+- An optional remote channel and mobile-app binding are documented in the setup guide.
+
+### Manual: macOS / Linux
+
+Requires Node.js 24+ and an already configured local Agent Autoloop runtime directory.
 
 ```bash
 npm ci
 AGENT_AUTOLOOP_HOME="$HOME/.agent-autoloop" AUTOLOOP_CONSOLE_PORT=50761 npm start
 ```
 
-`AGENT_AUTOLOOP_HOME` 用上游内核的数据目录（默认 `~/.agent-autoloop`），不要另建一份。打开 `http://127.0.0.1:50761`。不设置端口时使用随机空闲端口。按 Ctrl+C 停止。
+Open `http://127.0.0.1:50761`; press Ctrl+C to stop. If no port is set, the console selects an available port. `AGENT_AUTOLOOP_HOME` should point to the existing runtime data directory (normally `~/.agent-autoloop`), not a second copy. It should contain `config.json`, `rules.json`, and the installed `app/bin/agent-autoloop.ts`.
 
-`AGENT_AUTOLOOP_HOME` 应至少包含 `config.json`、`rules.json` 和当前安装版 `app/bin/agent-autoloop.ts`。这些文件属于本机运行状态，不从公开仓库获取。
-所选 Git 仓库根目录保存在 `config.json.projectRoots`，重启后仍用于项目发现；`AUTOLOOP_PROJECT_ROOTS` 仅作兼容补充。平台选择、精确模型 ID 与登录/会话能力状态见安装手册和本机 doctor。
+For configuration details, project discovery, and platform checks, see [Setup](docs/setup.md).
 
-## 安全边界
+## Security boundaries
 
-只监听 `127.0.0.1`。Autoloop 密钥仅在 Node 服务端使用，不进入浏览器。写操作要求本机 Host、同源、自定义请求头和 JSON，不启用 CORS；上游地址与操作路径采用固定配置和允许列表。
+- The console listens on `127.0.0.1` by default. **There is no remote authentication in the default setup; do not expose it directly through port forwarding or to the public internet.** Remote access requires additional HTTPS, device-level authentication, and private-network/VPN or equivalent protection.
+- The upstream owner key is used server-side and is not sent to the browser. Write requests are constrained by local-origin checks and fixed upstream routes; CORS is not enabled.
+- Rule changes are checked by the installed `agent-autoloop check` before replacing the existing rules file. A failed check leaves the original file unchanged.
+- Rule permissions follow the selected agent platform; NoMoTo does not define `access` per rule.
 
-当前没有远程认证，不应通过端口转发直接暴露。远程启用前必须另加 HTTPS、设备级凭证和私网/VPN 或等价保护。
+Read the full [architecture](docs/architecture.md) and [scheduling contract](docs/scheduling-contract.md) before extending integrations.
 
-规则权限沿用所选 Agent；Autoloop 不把 access 定义在单条规则上。规则保存先以当前安装版 `agent-autoloop check` 校验草稿，失败不会替换正式文件。
-
-## 验证
+## Verify
 
 ```bash
 npm test
 npm run test:browser
 ```
 
-浏览器测试使用临时 profile 和假 Hub，不调用真实模型。CI 使用 Node.js 24 和 `npm ci` 重复这些检查。
+Browser tests use a temporary profile and a fake Hub; they do not call real models. CI runs the checks with Node.js 24.
 
-## 开发与交付
+## Project links
 
-修改前阅读 [AGENTS.md](AGENTS.md)。功能在分支上开发，行为修改先写失败测试；PR 经独立 reviewer 按 [审阅分级口径](docs/review-severity.md) 审阅，P0–P2 清零且验证通过后 squash 合并。
+- [Install playbook](docs/install/playbook.md) · [Windows install](docs/install/windows.md) · [Setup reference](docs/setup.md)
+- [Architecture](docs/architecture.md) · [Scheduling contract](docs/scheduling-contract.md) · [Review severity](docs/review-severity.md)
+- [Why build a harness above agent harnesses?](docs/2026-12-15-nomoto-harness-article.md)
+- [Contributing](AGENTS.md) · [License](LICENSE)
 
-合并不自动部署、不重启本机服务、不修改真实调度规则，也不授权目标项目发布。
+---
+
+<p align="center"><sub>Local-first orchestration for agent work that needs to keep moving.</sub></p>
