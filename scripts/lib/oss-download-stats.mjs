@@ -631,7 +631,32 @@ function renderWebStatsBarHtml(summary, lang) {
     `          <small>${t.asOf} <span data-stat="updated">${t.updated(summary.updatedAt)}</span> · ${relayStampLabel} <span data-stat="relay-updated">${t.updated(relay?.onlineUpdatedAt || null)}</span> · ${t.footnote}<a href="#download">${t.refresh}</a></small>`,
   ];
   if (summary.budget?.exhausted) lines.push(`          <small data-stat="budget">${t.exhausted}</small>`);
-  lines.push('        </div>', RELAY_STATS_POLL_SCRIPT);
+  lines.push('        </div>');
+  const gh = summary.github && typeof summary.github === 'object' ? summary.github : null;
+  if (gh && Number.isInteger(gh.installerDownloads) && gh.installerDownloads >= 0) {
+    const c = relayCountHtml(gh.byKind?.console);
+    const a = relayCountHtml(gh.byKind?.app);
+    const d = relayCountHtml(gh.byKind?.desktop);
+    const v = relayCountHtml(gh.views14d);
+    const u = relayCountHtml(gh.uniqueVisitors14d);
+    const ghTitle = isEn
+      ? 'GitHub Releases stats (shown separately from OSS deduplicated stats above):'
+      : 'GitHub Releases 统计（独立展示，不并入上方 OSS 去重统计）：';
+    const ghCounts = isEn
+      ? `<span><b data-stat="gh-downloads">${formatCount(gh.installerDownloads)}</b> installer asset downloads (Console ${c} · Android ${a} · Mac ${d})</span><span><b data-stat="gh-views">${v}</b> repo 14-day views</span><span><b data-stat="gh-uniques">${u}</b> unique visitors</span>`
+      : `<span>安装主包累计下载 <b data-stat="gh-downloads">${formatCount(gh.installerDownloads)}</b> 次（控制台 ${c} · Android ${a} · Mac ${d}）</span><span>近 14 天全仓浏览 <b data-stat="gh-views">${v}</b> 次</span><span>独立访客 <b data-stat="gh-uniques">${u}</b> 人</span>`;
+    const ghFootnote = isEn
+      ? `GitHub counts include automated verification/mirror fetches and are not deduplicated by IP; GitHub only exposes 14-day repository-level views, not per-release views. Updated ${t.updated(gh.updatedAt || null)}.`
+      : `GitHub 计数含自动校验/镜像拉取，不区分独立 IP；全仓浏览仅近 14 天（GitHub 不提供单条 Release 浏览量）。更新于 ${t.updated(gh.updatedAt || null)}。`;
+    lines.push(
+      '        <div class="stats-bar" role="status" data-stat="github-stats" style="margin-top:.65rem">',
+      `          <strong>${ghTitle}</strong>`,
+      `          <span class="stats-numbers">${ghCounts}</span>`,
+      `          <small>${ghFootnote}</small>`,
+      '        </div>',
+    );
+  }
+  lines.push(RELAY_STATS_POLL_SCRIPT);
   return lines.join('\n');
 }
 
