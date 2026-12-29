@@ -320,6 +320,43 @@ test('verified full-access platforms default on, saved false remains off, unsupp
   rmSync(config.root, { recursive: true, force: true });
 });
 
+test('easycode fullAccess capability requires ACP default mode and respects saved toggle', () => {
+  const easyRules = {
+    version: 1,
+    agents: {
+      easycode: { use: 'acp', access: 'edit', name: 'Easy Code', command: ['/fixed/easycode', '--acp'] },
+    },
+    rules: [],
+  };
+  const config = setup(easyRules);
+  try {
+    const withDefault = () => ({
+      verdict: 'verified', sessionAdapter: 'verified-acp', authStatus: 'authenticated',
+      evidence: [], executablePath: '/fixed/easycode',
+      acpModes: [{ configId: 'mode', values: ['default', 'yolo'] }],
+    });
+    const withoutDefault = () => ({
+      verdict: 'verified', sessionAdapter: 'verified-acp', authStatus: 'authenticated',
+      evidence: [], executablePath: '/fixed/easycode',
+      acpModes: [{ configId: 'mode', values: ['yolo'] }],
+    });
+    const supported = discoverPlatforms(easyRules, { catalog, probe: withDefault, includeAntigravity: false })
+      .find(platform => platform.id === 'easycode');
+    assert.deepEqual(supported.fullAccess, { supported: true, enabled: true, configId: 'mode', modeId: 'default' });
+
+    const unsupported = discoverPlatforms(easyRules, { catalog, probe: withoutDefault, includeAntigravity: false })
+      .find(platform => platform.id === 'easycode');
+    assert.deepEqual(unsupported.fullAccess, { supported: false, enabled: false, modeId: null, configId: null });
+
+    writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ fullAccessByPlatform: { easycode: false } }));
+    const disabled = readPlatformModels(config, { catalog, probe: withDefault, includeAntigravity: false })
+      .platforms.find(platform => platform.id === 'easycode');
+    assert.deepEqual(disabled.fullAccess, { supported: true, enabled: false, configId: 'mode', modeId: 'default' });
+  } finally {
+    rmSync(config.root, { recursive: true, force: true });
+  }
+});
+
 test('explicit platform save persists full-access false independently from tier selection', async () => {
   const config = setup();
   const fullAccessCapability = agent => agent.use === 'codex' ? { configId: 'mode', modeId: 'verified-full-access-mode' } : null;
@@ -448,6 +485,30 @@ test('sessionLaunch defaults verified Antigravity access on and preserves a save
     assert.deepEqual((await sessionLaunch(config, 'normal', 'antigravity', { probe })).fullAccess, { supported: true, enabled: true, configId: 'mode', modeId: 'accept-edits' });
     writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ fullAccessByPlatform: { antigravity: false }, platforms: { antigravity: { light: 'gemini-exact' } }, sessions: { normal: { platform: 'antigravity', tier: 'light' } } }));
     assert.equal((await sessionLaunch(config, 'normal', 'antigravity', { probe })).fullAccess.enabled, false);
+  } finally { rmSync(config.root, { recursive: true, force: true }); }
+});
+
+test('sessionLaunch enables Easy Code fullAccess for console-acp when ACP default mode is present and respects saved off', async () => {
+  const config = setup({ agents: {}, rules: [] });
+  const easycode = path.join(config.root, 'easycode');
+  try {
+    writeFileSync(easycode, `#!${process.execPath}\nprocess.stdin.once('data', chunk => { const request = JSON.parse(chunk); process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1 } }) + '\\n'); setInterval(() => {}, 1000); });\n`);
+    chmodSync(easycode, 0o755);
+    writeFileSync(config.rulesFile, JSON.stringify({ agents: { easycode: { name: 'Easy Code', use: 'console-acp', worker: 'w', access: 'edit', command: [easycode, '--acp'], model: 'auto' } }, rules: [] }));
+    writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ platforms: { easycode: { standard: 'auto' } }, sessions: { normal: { platform: 'easycode', tier: 'standard' } } }));
+    const probeWithDefault = async () => ({ sessionAdapter: 'verified-acp', acpModes: [{ configId: 'mode', values: ['default', 'yolo'] }] });
+    const probeWithoutDefault = async () => ({ sessionAdapter: 'verified-acp', acpModes: [{ configId: 'mode', values: ['yolo'] }] });
+
+    assert.deepEqual(
+      (await sessionLaunch(config, 'normal', 'easycode', { probe: probeWithDefault })).fullAccess,
+      { supported: true, enabled: true, configId: 'mode', modeId: 'default' },
+    );
+    assert.deepEqual(
+      (await sessionLaunch(config, 'normal', 'easycode', { probe: probeWithoutDefault })).fullAccess,
+      { supported: false, enabled: false, modeId: null, configId: null },
+    );
+    writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ fullAccessByPlatform: { easycode: false }, platforms: { easycode: { standard: 'auto' } }, sessions: { normal: { platform: 'easycode', tier: 'standard' } } }));
+    assert.equal((await sessionLaunch(config, 'normal', 'easycode', { probe: probeWithDefault })).fullAccess.enabled, false);
   } finally { rmSync(config.root, { recursive: true, force: true }); }
 });
 

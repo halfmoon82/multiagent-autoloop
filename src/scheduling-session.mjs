@@ -3314,7 +3314,7 @@ ${manifest}`;
     // 才放行；证据不足、目标混杂或核验异常一律维持主人决策卡（fail closed）。
     if (decision.ask && Array.isArray(decision.pushTargets) && decision.allowOptionId && kind === 'normal') {
       let docsOnly = false;
-      try { docsOnly = await verifyDocsOnlyPush({ cwd: decision.cwd || record?.cwd, targets: decision.pushTargets }); }
+      try { docsOnly = await verifyDocsOnlyPush({ cwd: decision.cwd || record?.cwd, targets: decision.pushTargets, sources: decision.pushSources }); }
       catch { docsOnly = false; }
       if (docsOnly) decision = { ...decision, allow: true, ask: false, optionId: decision.allowOptionId, reason: '文档级小修直推 main（§10 落盘口径：改动仅限 docs/ 与根 Markdown，预授权）' };
     }
