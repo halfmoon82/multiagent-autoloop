@@ -1432,6 +1432,7 @@ export function officialMarketplaceCatalog() {
       enabled: false,
       applyToUserSessions: false,
       applyToBackgroundTasks: false,
+      applyToAntigravity: false,
       proxyHealth: { status: 'stopped', reason: null, checkedAt: null },
       version: null,
       pid: null,
@@ -1459,6 +1460,7 @@ export function mergeBillionContextMarketplace(snapshot) {
     enabled: snapshot.enabled === true,
     applyToUserSessions: snapshot.applyToUserSessions === true,
     applyToBackgroundTasks: snapshot.applyToBackgroundTasks === true,
+    applyToAntigravity: snapshot.applyToAntigravity === true,
     proxyHealth: snapshot.proxyHealth && typeof snapshot.proxyHealth === 'object'
       ? { ...snapshot.proxyHealth }
       : { status: 'stopped', reason: null, checkedAt: null },
@@ -1659,7 +1661,7 @@ export function createSessionPluginService({
       let proxyHealth = manager
         ? manager.getHealth()
         : { status: 'stopped', reason: config.installed && config.enabled ? '代理未启动' : null, checkedAt: null };
-      if (manager && isSessionWired(config, input.sessionKind)) {
+      if (manager && isSessionWired(config, input.sessionKind, input.host)) {
         // 活体探测先行（进程未运行时 checkHealth 立即返回 stopped，零额外开销）
         if (typeof manager.checkHealth === 'function') {
           try {
@@ -1864,6 +1866,7 @@ export function createSessionPluginService({
       if (typeof payload.enabled === 'boolean') next.enabled = payload.enabled;
       if (typeof payload.applyToUserSessions === 'boolean') next.applyToUserSessions = payload.applyToUserSessions;
       if (typeof payload.applyToBackgroundTasks === 'boolean') next.applyToBackgroundTasks = payload.applyToBackgroundTasks;
+      if (typeof payload.applyToAntigravity === 'boolean') next.applyToAntigravity = payload.applyToAntigravity;
       const saved = saveConfig(bcPluginDir, next);
 
       let health = bcProxyManager ? bcProxyManager.getHealth() : { status: 'stopped', reason: null, checkedAt: null };

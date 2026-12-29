@@ -330,6 +330,25 @@ export const BRANCH_DISCIPLINE_PROMPT = [
   '- 建议升级时在回复里单独输出一行：S1：<总分>→建议设计会话（理由），控制台据此出「建议改开设计会话」卡，由主人选择，你不要自己切换。日常请求不输出评分行。',
 ].join('\n');
 
+// 无人值守多轮 worker 会话续跑前的原生 /compact 软阈值：避免单会话上下文滚到 300k–575k（只在续跑前触发，不在末轮收尾浪费）。
+export const WORKER_AUTO_COMPACT_TOKENS = 150_000;
+export function shouldAutoCompactWorker(record, { thresholdTokens = WORKER_AUTO_COMPACT_TOKENS } = {}) {
+  if (!record || record.workerSession !== true || record.workerReceiptRepair || record.hub) return false;
+  const usage = record.contextUsage;
+  if (!usage || usage.compactMode !== 'native') return false;
+  const used = Number(usage.usedTokens);
+  if (!Number.isFinite(used)) return false;
+  // 基线只认「压缩后的真实用量」：用量回落（/compact 生效）时把上次峰值基线换成当前用量，
+  // 否则第二次涨回 150k 软阈值仍会被旧峰值 +20k 挡住（阈值漂移）。
+  const previous = Number(record.lastAutoCompactUsedTokens);
+  if (Number.isFinite(previous) && previous > 0 && used < previous) record.lastAutoCompactUsedTokens = used;
+  if (used < thresholdTokens) return false;
+  const baseline = Number(record.lastAutoCompactUsedTokens);
+  // 已压过且用量未涨超基线 +20k 时不重触发，防「压了没降」死循环。
+  if (Number.isFinite(baseline) && baseline > 0 && used <= baseline + 20_000) return false;
+  return true;
+}
+
 // 普通会话回复里的 S1 建议行：「S1：17→建议设计会话（理由）」。只认建议升级的固定格式，其余评分行不出卡。
 const UPGRADE_LINE = /S1\s*[:：]\s*(\d{1,2})\s*(?:→|->)\s*建议(?:改开)?设计会话\s*(?:[（(]([^）)\n]*)[）)])?/;
 export function parseUpgradeSuggestion(text) {
@@ -411,6 +430,7 @@ export function buildSchedulingPrompt({ project, writableDir, hub = false } = {}
     `6. 实现边界：琐碎自愈（本地调度脚本、配置、状态、规则的小修，见任务 2）由本会话直接做，不必派发；项目代码的实现一律通过独立 worker 会话执行（每个 worker 独立 worktree/分支/交付边界，模型选择见 docs/scheduling-contract.md 的模型派发规则）。禁止本会话亲自写项目代码，也禁止在本会话内派生子智能体/子会话代劳——那等同于本会话直接实施，同样违反本护栏。判别标准：worker 指按第 4 条开独立 worktree、有独立交付边界的正式派发；除此之外的一切子会话均属代劳。收到实现类需求时的标准动作：拆解任务 → 选择模型 → 按第 4 条开 worktree → 派发 worker → 审阅交付并合并结果。`,
     `7. 沉淀纪律：主人拍板的事项（决策、否决、范围确认）当轮在项目台账 docs/fix-ledger.jsonl 追加 type=decision 条目（写明决策出处 decisionRef，必要时更新既有条目），沉淀完成才算该轮闭环；跨项目可复用的协作教训走统一知识库 admission（knowledge-admission 流程）；worker 只消费沉淀结果、不写台账，其修复交付由审阅/调度方在合并时登记 fix 条目。这是提示词纪律，不改变乔哈里对齐门语义、不新增硬门禁；口径见 docs/scheduling-contract.md §16。`,
     `8. 零轮询闹钟：推进/卡住/202建链失败/审阅/退回卡均由控制台 0 Token 巡检事件驱动唤醒，严禁在回执自设 timers/later。`,
+    CONTEXT_ECONOMY_PROMPT,
     ARTIFACT_OUTPUT_PROMPT,
     `【控制台入口】${CONSOLE_DAG_ENTRY_TEXT}`,
     `【工具】autoloop-hub MCP 工具：list_rules（规则与暂停状态）、list_runs（最近轮次与失败原因）、list_cards（待处理卡片）、resume_rule / pause_rule / run_rule（受控写：自愈恢复与重触发；run_rule 同规则 10 分钟冷却）；read_console_doc（按白名单路径读取控制台文档全文）。`,
@@ -2515,6 +2535,13 @@ ${manifest}`;
       const turnMessage = passphraseDag ? `${message}${passphraseContextNote(passphraseDag)}` : message;
       const ownerTurn = Boolean(ownerMessage && !isCloseoutNudge(raw));
       if (!isCloseoutNudge(raw)) this.#startTaskTitle(record, raw);
+      if (!internalCompact && shouldAutoCompactWorker(record)) {
+        record.lastAutoCompactUsedTokens = Number(record.contextUsage.usedTokens);
+        // 把真实跟进消息排在队首，先跑一次原生 /compact，结束后由 #drainQueue 立即续跑（避免重复写入用户消息）。
+        record.queue.unshift({ id: randomUUID(), text: message, ...(passphraseDag ? { promptNote: passphraseContextNote(passphraseDag) } : {}), ownerMessage: ownerTurn, at: this.now().toISOString() });
+        this.#runTurn(record, '/compact', [], { ownerTurn: false });
+        return toPublicSession(record);
+      }
       this.#pushMessage(record, 'user', message, ownerTurn ? { ownerMessage: true } : {});
       this.#runTurn(record, turnMessage, [], { ownerTurn });
       return toPublicSession(record);

@@ -896,6 +896,7 @@ export function buildStallEvent(stall, now = Date.now(), options = {}) {
     ...(repeatLine ? [repeatLine] : []),
     ...(priorBlock ? [priorBlock] : []),
     '请按调度契约处理：先定位根因（读控制台 dag-runs 状态与相关源码/配置），工程问题自行修复或派 worker 修复并做最小验证；',
+    '【工具与输出纪律】禁止循环调用 manage_task status 轮询（等待完成通知或一轮并行查完）；长命令输出重定向至 .tmp/ 只取失败关键行；读大文件先搜索定位再分段读。',
     stall.controllerStalled
       ? '先看控制台进程与控制台日志确认卡在哪一步（槽位恢复/外部调用/Hub 探测）；进程还在但一轮 tick 挂住时，重启控制台可恢复，但会中断正在跑的会话，须先记录影响并如实汇报。核实后本轮结束。'
       : stall.patchWait
@@ -978,10 +979,11 @@ export async function sweepDagStalls({
         const ordinal = Number(id.slice(`${baseId}:reminder:`.length));
         if (Number.isSafeInteger(ordinal)) reminderCount = Math.max(reminderCount, ordinal + 1);
       }
-      // 历史记录已持久化，重启后同样按最后一次成功唤醒维持冷却。
-      const recent = historyStore?.recent?.(item.runId, WAKE_HISTORY_PER_RUN) || [];
-      if (recent.some(wake => now - Date.parse(wake.at) < cooldownMs)) return;
     }
+    // 历史记录已持久化：无论 patchWait 还是普通 stall（含 errorSince 刷新/控制器重启），同链 stall 冷却期内不重复唤醒。
+    // 只认 kind==='stall'：同文件还记着 dag-runtime 的 progress 唤醒，不能让刚发过 progress 吞掉卡住告警。
+    const recentForCooldown = historyStore?.recent?.(item.runId, WAKE_HISTORY_PER_RUN) || [];
+    if (recentForCooldown.some(wake => wake.kind === 'stall' && now - Date.parse(wake.at) < cooldownMs)) return;
     const event = buildStallEvent(item, now, {
       rootRun: rootsById.get(item.runId) || null,
       runs,
