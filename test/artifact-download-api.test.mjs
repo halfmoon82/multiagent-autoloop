@@ -535,6 +535,7 @@ test('鸿蒙 NomotoSchemeHandler：HTML 预览支持 HEAD 预检、拦截超 20M
   });
   assert.equal(leakRes.status, 502);
   assert.match(leakRes.headers['content-type'], /^text\/html/i);
+  assert.match(leakRes.body, /未返回 HTML 预览内容/);
   assert.doesNotMatch(leakRes.body.trim(), /^\{/);
 
   // SVG 仍被拦截
