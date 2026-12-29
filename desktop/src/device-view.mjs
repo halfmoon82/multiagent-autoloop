@@ -71,6 +71,7 @@ const PREVIEW_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsa
 const PREVIEW_ERROR_CSP = "sandbox; default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 
 const MAX_JSON_BYTES = 32 * 1024 * 1024;
+const MAX_HTML_PREVIEW_BYTES = 20 * 1024 * 1024;
 
 function wantsHtmlPreviewError(request) {
   const dest = String(request.headers.get('sec-fetch-dest') || '').toLowerCase();
@@ -213,17 +214,28 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
               'content-security-policy': PREVIEW_CSP,
             } });
           }
-          const target = new URL('/mobile/preview', console.origin);
-          target.searchParams.set('ticket', ticket);
-          const html = await fetchImpl(target, { redirect: 'error', signal });
+          // 票据校验通过后，改经 sendToConsole 走 /api/mobile/sessions/:id/download：
+          // 既避开 VPN 中转对非 /api/mobile/* 的 403 拦截，也不丢弃中转路径前缀或直连不可达的 console.origin。
+          const downloadPath = `${deviceApi}/sessions/${preview[1]}/download?path=${encodeURIComponent(requested || '')}`;
+          const html = await sendToConsole(downloadPath, {
+            method: 'GET',
+            headers: { 'x-device-token': token, 'x-console-request': '1' },
+            redirect: 'error',
+            signal,
+          });
           if (!html.ok) {
             const msg = await readPreviewErrorMessage(html, '预览内容不可用', signal);
             return previewFail(request, html.status, msg);
           }
-          const htmlType = html.headers?.get('content-type') || '';
-          if (!/^text\/html(?:;|$)/i.test(htmlType)) {
+          const htmlType = String(html.headers?.get('content-type') || '').trim();
+          if (htmlType && !/^(?:text\/html|application\/octet-stream)(?:;|$)/i.test(htmlType)) {
             await html.body?.cancel().catch(() => {});
             return previewFail(request, 502, '控制台未返回 HTML 预览内容，请下载后查看');
+          }
+          const contentLength = Number(html.headers?.get('content-length') || 0);
+          if (contentLength > MAX_HTML_PREVIEW_BYTES) {
+            await html.body?.cancel().catch(() => {});
+            return previewFail(request, 413, '该 HTML 文件超过 20MB 在线预览上限，请下载后查看');
           }
           return new Response(html.body, { headers: {
             'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',

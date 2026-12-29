@@ -132,6 +132,14 @@ export function mobileSessionArtifactFileUrl(base, id, path) {
   url.searchParams.set('path', String(path ?? ''));
   return url.toString();
 }
+export function mobileSessionDownloadUrl(base, id, path) {
+  const raw = String(id ?? '').trim();
+  if (!raw) throw new MobileShellError('SESSION_NOT_FOUND', '会话不存在或已归档');
+  const root = String(base ?? '').replace(/\/+$/, '');
+  const url = new URL(`${root}/api/mobile/sessions/${encodeURIComponent(raw)}/download`);
+  url.searchParams.set('path', String(path ?? ''));
+  return url.toString();
+}
 export function mobileApiUrl(base, key) {
   if (typeof key !== 'string' || !MOBILE_API_KEYS.includes(key)) {
     throw new MobileShellError('API_NOT_ALLOWED', `该 API 不在移动端允许列表中：${String(key)}`);
@@ -664,6 +672,52 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
       const token = await tokenStore.get();
       if (!token) throw new MobileShellError('DEVICE_NOT_BOUND', '尚未绑定设备，请先扫码绑定');
       return request(mobileSessionArtifactFileUrl(origin, id, path), { token, file: true });
+    },
+    // HTML 预览：先 POST preview-ticket 校验鉴权/SVG/20MB 上限，再走 /api/mobile/sessions/:id/download
+    // 取正文供 srcdoc 沙箱渲染，避免 VPN 中转拦截非 /api/mobile/* 的 /mobile/preview。
+    async sessionArtifactHtml(id, path) {
+      const token = await tokenStore.get();
+      if (!token) throw new MobileShellError('DEVICE_NOT_BOUND', '尚未绑定设备，请先扫码绑定');
+      const ticketUrl = new URL(mobilePreviewTicketUrl(origin, id));
+      ticketUrl.searchParams.set('path', String(path ?? ''));
+      const issued = await request(ticketUrl.toString(), { method: 'POST', body: {}, token });
+      if (!issued?.ticket) throw new MobileShellError('PREVIEW_UNAVAILABLE', '缺少预览凭证');
+      const downloadUrl = mobileSessionDownloadUrl(origin, id, path);
+      let response;
+      try {
+        response = await doFileFetch(downloadUrl, {
+          method: 'GET',
+          headers: { 'x-device-token': token, 'x-console-request': '1' },
+        });
+      } catch {
+        throw new MobileShellError('NETWORK', '无法连接控制台，请检查网络或地址');
+      }
+      if (!response.ok) {
+        let msg = `预览失败（${response.status}）`;
+        try {
+          const payload = await response.json();
+          if (payload?.error) msg = String(payload.error);
+        } catch { /* 非 JSON */ }
+        const error = new MobileShellError(`HTTP_${response.status}`, msg);
+        error.status = response.status;
+        throw error;
+      }
+      const ct = String(response.headers?.get?.('content-type') || '').trim();
+      if (ct && !/^(?:text\/html|application\/octet-stream)(?:;|$)/i.test(ct)) {
+        await response.body?.cancel?.().catch(() => {});
+        throw new MobileShellError('PREVIEW_UNAVAILABLE', '控制台未返回 HTML 预览内容，请下载后查看');
+      }
+      const cl = Number(response.headers?.get?.('content-length') || 0);
+      const maxBytes = 20 * 1024 * 1024;
+      if (cl > maxBytes) {
+        await response.body?.cancel?.().catch(() => {});
+        throw new MobileShellError('HTTP_413', '该 HTML 文件超过 20MB 在线预览上限，请下载后查看');
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.byteLength > maxBytes) {
+        throw new MobileShellError('HTTP_413', '该 HTML 文件超过 20MB 在线预览上限，请下载后查看');
+      }
+      return new TextDecoder('utf-8').decode(bytes);
     },
     // A+ 预览：换一次性票据（服务端已校验文件存在），返回 { ticket, url }；iframe src=url。
     async sessionPreviewTicket(id, path) {

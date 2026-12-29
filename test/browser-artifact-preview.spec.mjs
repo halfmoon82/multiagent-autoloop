@@ -43,8 +43,8 @@ async function verifyDesktopDeviceView() {
       if (target.includes('/preview-ticket')) {
         return Response.json({ ticket: 't-html-1', url: '/mobile/preview?ticket=t-html-1' });
       }
-      if (target.includes('/mobile/preview?ticket=t-html-1')) {
-        return new Response(FAKE_HTML, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+      if (target.includes('/api/mobile/sessions/s1/download?path=page.html')) {
+        return new Response(FAKE_HTML, { status: 200, headers: { 'content-type': 'application/octet-stream' } });
       }
       if (target.includes('/download') && String(init?.headers?.range || '').startsWith('bytes=')) {
         return new Response(FAKE_MP4.subarray(0, 16), {
@@ -459,7 +459,12 @@ async function verifyMobileApp(browser) {
       return route.fulfill({ status: 200, contentType: 'application/octet-stream', body: FAKE_EXE });
     });
 
-    await page.setContent(`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${cssSource}</style></head><body><main><div id="page-artifacts" class="page" data-page="artifacts"></div></main></body></html>`);
+    await page.route('https://test.local/app.html', route => route.fulfill({
+      status: 200,
+      contentType: 'text/html; charset=utf-8',
+      body: `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${cssSource}</style></head><body><main><div id="page-artifacts" class="page" data-page="artifacts"></div></main></body></html>`,
+    }));
+    await page.goto('https://test.local/app.html');
     await page.evaluate(async pngBase64 => {
       window.__mobilePauses = 0;
       const origPause = HTMLMediaElement.prototype.pause;
@@ -492,9 +497,9 @@ async function verifyMobileApp(browser) {
           openExternal: payload => { window.__openCalls.push(payload); return Promise.resolve({ ok: true }); },
         },
         client: {
-          sessionPreviewTicket: (_sid, rel) => {
+          sessionArtifactHtml: (_sid, rel) => {
             if (String(rel).includes('broken.html')) return Promise.reject(new Error('产物不存在或已移出会话目录'));
-            return Promise.resolve({ ticket: 't-m1', url: '/mobile/preview?ticket=t-m1' });
+            return Promise.resolve('<!doctype html><html><body><h1>Mobile HTML</h1></body></html>');
           },
           sessionArtifactFile: async (_sid, rel) => {
             if (rel.endsWith('.png')) return { name: 'photo.png', mimeType: 'image/png', content: pngBase64 };
@@ -599,7 +604,7 @@ async function verifyMobileApp(browser) {
     await page.locator('.artifacts-preview-toggle').click();
     await page.waitForFunction(() => {
       const f = document.querySelector('.artifacts-preview-frame');
-      return f && !f.closest('.artifacts-preview').hidden && (f.getAttribute('src') || '').includes('/mobile/preview?ticket=');
+      return f && !f.closest('.artifacts-preview').hidden && (f.getAttribute('srcdoc') || '').includes('Mobile HTML') && !f.getAttribute('src');
     }, null, { timeout: 3000 });
     const htmlMobile = await page.evaluate(() => {
       const f = document.querySelector('.artifacts-preview-frame');
