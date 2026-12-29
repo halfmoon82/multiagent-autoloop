@@ -876,6 +876,11 @@ export async function sessionLaunch(config, kind, platformId = null, { env = pro
   let id = platformId || (saved?.enabled === true ? item?.platform : null);
   if (!id) {
     if (hasExplicitTier) throw new PlatformModelsError('未选择会话平台，无法按显式档位创建会话', 400);
+    if (!platformId && saved?.enabled === false && item?.platform) {
+      let agent;
+      try { agent = JSON.parse(readFileSync(config.rulesFile, 'utf8')).agents?.[item.platform]; } catch { /* Report the inactive selection when its type is unknown. */ }
+      if (agent?.use !== 'codex') throw new PlatformModelsError(`模型分档未开启，已保存的会话平台「${item.platform}」未生效；已阻止回退 Codex。请开启分档或显式选择会话平台`, 400);
+    }
     return null;
   }
   // 频限故障转移（2026-12-06 主人定，A 方案）：仅默认选路时生效——显式传入平台是用户手选，不转移；

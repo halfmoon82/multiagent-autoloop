@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createConsoleServer } from '../src/server.mjs';
 import { SchedulingSessionManager, SchedulingSessionError } from '../src/scheduling-session.mjs';
 import { HubSchedulingSessionAdapter } from '../src/hub-scheduling-session.mjs';
+import { sessionLaunch } from '../src/platform-models.mjs';
 import { listen, close } from './helpers.mjs';
 
 const config = { hubUrl: 'http://127.0.0.1:1', ownerKey: 'server-secret', host: '127.0.0.1' };
@@ -29,6 +30,24 @@ test('createConsoleServer falls back to read-only when the scripts dir cannot be
   } finally { await close(server); }
 });
 const writeHeaders = { 'content-type': 'application/json', 'x-console-request': '1' };
+
+test('disabled tier settings report the inactive session platform without starting Codex', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'inactive-session-api-'));
+  const repo = path.join(root, 'project');
+  mkdirSync(path.join(repo, '.git'), { recursive: true });
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ agents: { workbuddy: { use: 'acp', command: ['workbuddy'], access: 'edit' } }, rules: [] }));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({ enabled: false, sessions: { normal: { platform: 'workbuddy' } } }));
+  let spawned = false;
+  const manager = new SchedulingSessionManager({ cwd: root, hubScheduling: false, spawnFn: () => { spawned = true; throw new Error('unexpected spawn'); }, sessionLaunch: (kind, platform, options) => sessionLaunch({ root, rulesFile }, kind, platform, options) });
+  const server = createConsoleServer({ ...config, root, rulesFile, projectRoots: [root] }, manager);
+  const url = await listen(server);
+  t.after(async () => { await close(server); manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const response = await fetch(`${url}/api/scheduling-sessions`, { method: 'POST', headers: writeHeaders, body: JSON.stringify({ kind: 'normal', project: repo, prompt: '检查项目' }) });
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /分档.*未开启.*workbuddy.*阻止回退 Codex/);
+  assert.equal(spawned, false);
+});
 
 test('scheduling session API lists, starts and closes local ACP sessions', async () => {
   const calls = [];

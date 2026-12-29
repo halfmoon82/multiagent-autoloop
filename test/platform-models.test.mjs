@@ -810,6 +810,17 @@ test('会话启动：按会话类型给出平台、模型与启动方式；未�
   assert.equal(await sessionLaunch(config, 'scheduling'), null, '调度会话走中台规则，不在这里启动');
 });
 
+test('关闭分档时不静默忽略已保存的非 Codex 会话平台', async t => {
+  const config = setup();
+  t.after(() => rmSync(config.root, { recursive: true, force: true }));
+  assert.equal(await sessionLaunch(config, 'normal'), null);
+  writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify(settings({ enabled: false, sessions: { normal: { platform: 'workbuddy' } } })));
+  await assert.rejects(sessionLaunch(config, 'normal'), /分档.*未开启.*workbuddy.*Codex/);
+  assert.equal((await sessionLaunch(config, 'normal', 'claude', { probe: verifiedProbe })).use, 'claude');
+  writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify(settings({ enabled: false, sessions: { normal: { platform: 'codex-full' } } })));
+  assert.equal(await sessionLaunch(config, 'normal'), null);
+});
+
 test('读取接口：同一程序只出一行；工作分配映射到平台；保存后平台 id 稳定、三档不丢', async () => {
   const raw = baseRules();
   raw.agents = { codex: { name: 'Codex', worker: 'w', use: 'codex', access: 'read' }, 'liuxue-heal': { name: '留学辅导自愈', worker: 'w', use: 'codex', access: 'full' }, ...raw.agents };
