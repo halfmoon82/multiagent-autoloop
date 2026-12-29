@@ -6,13 +6,17 @@ import path from 'node:path';
 import {
   appendGithubStatsHistory,
   classifyReleaseKind,
+  createGithubStatsOssClient,
   fetchGithubReleaseStats,
   publishGithubStatsJson,
   readGithubStatsState,
   summarizeGithubReleases,
   writeGithubStatsState,
 } from '../scripts/lib/github-public-stats.mjs';
-import { renderLandingPageStats } from '../scripts/lib/oss-download-stats.mjs';
+import { openDownloadStatsDb, renderLandingPageStats } from '../scripts/lib/oss-download-stats.mjs';
+import { loadWebSummary } from '../scripts/site-publish.mjs';
+import { chmodSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 
 const PAGE = (lang = 'zh') => `<!doctype html><html lang="${lang}"><body><section id="download"><!-- STATS:BEGIN --><!-- STATS:END --></section></body></html>`;
 
@@ -153,4 +157,61 @@ test('renderLandingPageStats renders GitHub stats in a separate block for zh and
   // summary.github 缺失时不渲染空 GitHub 块
   const withoutGh = renderLandingPageStats(PAGE('zh'), { ...summary, github: null });
   assert.doesNotMatch(withoutGh, /data-stat="github-stats"/);
+});
+
+test('publishGithubStatsJson sends x-oss-object-acl: public-read signed in OSS V1 signature', async () => {
+  const stats = summarizeGithubReleases([
+    { tag_name: 'v2.6.0', draft: false, assets: [{ name: 'a.tar.gz', download_count: 4 }] },
+  ], { views14d: 10, uniqueVisitors14d: 5, updatedAt: '2026-12-29T10:00:00Z' });
+  const requests = [];
+  let stored = Buffer.alloc(0);
+  const client = createGithubStatsOssClient({
+    OSS_ACCESS_KEY_ID: 'ak-test',
+    OSS_ACCESS_KEY_SECRET: 'sk-test',
+    OSS_ENDPOINT: 'oss-cn-hongkong.aliyuncs.com',
+    OSS_SITE_BUCKET: 'nomoto-dl-hk',
+  }, {
+    fetchImpl: async (url, init = {}) => {
+      requests.push({ url: String(url), method: init.method || 'GET', headers: init.headers || {} });
+      if ((init.method || 'GET') === 'PUT') {
+        stored = Buffer.from(init.body);
+        return new Response('', { status: 200 });
+      }
+      return new Response(stored, { status: 200 });
+    },
+  });
+  await publishGithubStatsJson({ stats, client });
+  const putReq = requests.find(r => r.method === 'PUT');
+  assert.ok(putReq);
+  assert.equal(putReq.headers['x-oss-object-acl'], 'public-read');
+  // V1 signature includes canonicalized x-oss-object-acl header.
+  const { createHmac } = await import('node:crypto');
+  const expectedSig = createHmac('sha1', 'sk-test')
+    .update(`PUT\n${putReq.headers['content-md5']}\n${putReq.headers['content-type']}\n${putReq.headers.date}\nx-oss-object-acl:public-read\n/nomoto-dl-hk/github-stats.json`)
+    .digest('base64');
+  assert.equal(putReq.headers.authorization, `OSS ak-test:${expectedSig}`);
+});
+
+test('site-publish loadWebSummary preserves summary.github cache so release publish keeps the GitHub card', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'site-pub-gh-'));
+  try {
+    const dbPath = path.join(dir, 'stats.db');
+    const secretPath = path.join(dir, 'secret.bin');
+    writeFileSync(secretPath, randomBytes(32));
+    chmodSync(secretPath, 0o600);
+    openDownloadStatsDb({ dbPath, secretPath }).close();
+    const stats = summarizeGithubReleases([
+      { tag_name: 'v2.6.0', draft: false, assets: [{ name: 'a.tar.gz', download_count: 9 }] },
+    ], { views14d: 55, uniqueVisitors14d: 12, updatedAt: '2026-12-29T10:00:00Z' });
+    writeGithubStatsState(path.join(dir, 'github-stats-cache.json'), stats);
+    const summary = loadWebSummary({
+      STATS_DB_PATH: dbPath,
+      STATS_SECRET_PATH: secretPath,
+      DL_MONTHLY_BUDGET_CNY: '100',
+      DL_EGRESS_UNIT_PRICE_CNY_PER_GB: '1',
+    });
+    assert.deepEqual(summary.github, stats);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
