@@ -4,7 +4,7 @@
 // 全部走本机假 Hub 与注入会话管理器，不调用真实模型或真实规则。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -101,6 +101,14 @@ function makeSessions(artifact) {
     },
     async resolveSessionDownload(id, requested) {
       this.calls.push(['download', id, requested]);
+      if (id === 'sess-live' && requested === 'docs/看板.html') {
+        const htmlPath = path.join(this.workspace, 'docs', '看板.html');
+        if (!existsSync(htmlPath)) {
+          mkdirSync(path.dirname(htmlPath), { recursive: true });
+          writeFileSync(htmlPath, '<h1>数据看板</h1><script>document.body.dataset.ran=1</script>');
+        }
+        return { name: '看板.html', size: readFileSync(htmlPath).byteLength, real: htmlPath };
+      }
       if (id !== 'sess-1') { const error = new Error('会话不存在'); error.status = 404; throw error; }
       return { name: artifact.name, size: artifact.size, real: artifact.real };
     },
@@ -832,7 +840,7 @@ test('移动端服务重启：平台不支持时 GET supported:false、POST 501'
 
 // ---------- #1090 / #1103：手机新建项目与三端导入统一自动接线 + 503 kind:'wiring' 保留项目 + 零远端 Git 独立补接线 ----------
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { assertDagConsumers } from '../src/dag-wiring.mjs';
 import { prChainEventType, resolvePrRoute } from '../src/pr-review-chain.mjs';
 

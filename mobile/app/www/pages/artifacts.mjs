@@ -373,7 +373,7 @@ function setup(ctx, doc, win, root, F) {
   const HTML_CSP_META = `<meta http-equiv="Content-Security-Policy" content="${HTML_PREVIEW_CSP}">`;
   function withPreviewCspMeta(rawHtml) {
     const raw = String(rawHtml ?? '');
-    if (/<head[^>]*>/i.test(raw)) return raw.replace(/<head[^>]*>/i, match => `${match}${HTML_CSP_META}`);
+    if (/<head(?=[\s>])[^>]*>/i.test(raw)) return raw.replace(/<head(?=[\s>])[^>]*>/i, match => `${match}${HTML_CSP_META}`);
     if (/^\s*<!doctype[^>]*>/i.test(raw)) return raw.replace(/^\s*<!doctype[^>]*>/i, match => `${match}<head>${HTML_CSP_META}</head>`);
     return `<head>${HTML_CSP_META}</head>${raw}`;
   }

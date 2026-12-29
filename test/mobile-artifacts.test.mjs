@@ -1228,3 +1228,49 @@ test('createMobileClient.sessionArtifactHtml：经 preview-ticket + /api/mobile/
   await assert.rejects(() => client.sessionArtifactHtml('s1', 'json.html'), /未返回 HTML/);
   await assert.rejects(() => client.sessionArtifactHtml('s1', 'big.html'), /20MB/);
 });
+
+test('createMobileVpnTransport + sessionArtifactHtml：原生透传 headers 后正常预览，误返 JSON 仍拦截，且 Java 两分支均回传 headers', async () => {
+  const { createMobileClient } = await import('../mobile/app/www/shell.mjs');
+  const { createMobileVpnTransport } = await import('../mobile/src/features/vpn-bind/index.mjs');
+  const bridge = {
+    async proxyMobileRequest({ path: rel }) {
+      if (rel.includes('/preview-ticket')) {
+        return {
+          status: 200,
+          routeState: 'relay',
+          body: JSON.stringify({ ticket: 'tkt-vpn' }),
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+        };
+      }
+      if (rel.includes('json-leak.html')) {
+        return {
+          status: 200,
+          routeState: 'relay',
+          body: JSON.stringify({ error: 'leak' }),
+          headers: { 'content-type': 'application/json' },
+        };
+      }
+      return {
+        status: 200,
+        routeState: 'relay',
+        body: '<!doctype html><html><body><h1>VPN Relay HTML</h1></body></html>',
+        headers: { 'content-type': 'application/octet-stream', 'content-length': '64' },
+      };
+    },
+  };
+  const transport = createMobileVpnTransport({ bridge });
+  const fetchImpl = transport.createFetchForConsole({ id: 'c1', peerId: 'peer_1', origin: 'https://console.example.com', deviceToken: 'dev-tok-vpn' });
+  const client = createMobileClient({
+    base: 'https://console.example.com',
+    tokenStore: { get: async () => 'dev-tok-vpn' },
+    fetchImpl,
+  });
+  assert.match(await client.sessionArtifactHtml('s1', 'docs/report.html'), /VPN Relay HTML/);
+  await assert.rejects(() => client.sessionArtifactHtml('s1', 'json-leak.html'), /未返回 HTML/);
+
+  const javaSrc = readFileSync(new URL('../mobile/app/native/java/cool/autoloop/console/vpn/AutoLoopVpnBridge.java', import.meta.url), 'utf8');
+  assert.match(javaSrc, /putResponseHeaders\(ok, conn\)/, 'P2P 分支须回传响应头');
+  assert.match(javaSrc, /putResponseHeaders\(out, relayConn\)/, 'relay 分支须回传响应头');
+  assert.match(javaSrc, /headers\.put\("content-type", contentType\)/);
+  assert.match(javaSrc, /headers\.put\("content-length", contentLength\)/);
+});
