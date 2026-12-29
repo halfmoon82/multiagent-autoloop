@@ -50,6 +50,7 @@ import type {
   ArtifactDownloadProgressEvent,
   ArtifactDownloadResult,
   ArtifactFileOpsLike,
+  ArtifactOpenResult,
   ArtifactPreviewResult,
   ArtifactShareResult,
   AssetApiLike,
@@ -66,6 +67,8 @@ import type {
   NativeCapabilitiesDeps,
   NotificationManagerApiLike,
   NotificationPermissionState,
+  OpenArtifactFn,
+  OpenArtifactInput,
   PersistedConsoleMeta,
   PickerApiLike,
   PreferencesApiLike,
@@ -115,6 +118,7 @@ export const SHELL_PROXY_METHODS: string[] = [
   'revokeConsole',
   'listDownloads',
   'downloadArtifact',
+  'openArtifact',
   'shareArtifact',
   'readArtifactPreview',
   'getLatestDownloadProgress',
@@ -177,6 +181,7 @@ export interface HarmonyStageRuntimeOptions {
   scanBarcodeImpl?: () => Promise<string[]>;
   pickQrImpl?: () => Promise<string[]>;
   saveArtifactImpl?: SaveArtifactFn;
+  openArtifactImpl?: OpenArtifactFn;
   documentPicker?: DocumentSavePickerLike;
   downloadDirStore?: DownloadDirStoreLike;
   artifactFileOps?: ArtifactFileOpsLike;
@@ -290,6 +295,7 @@ export interface HarmonyShellBridge {
   revokeConsole: (consoleId: string) => Promise<RevokeCredentialResult>;
   listDownloads: (consoleId: string, opts?: ListDownloadsOptions) => Promise<ConsoleDownloadsResult>;
   downloadArtifact: (consoleId: string, input: ArtifactActionInput) => Promise<ArtifactDownloadResult>;
+  openArtifact: (input: OpenArtifactInput) => Promise<ArtifactOpenResult>;
   shareArtifact: (consoleId: string, input: ArtifactActionInput) => Promise<ArtifactShareResult>;
   readArtifactPreview: (consoleId: string, input: ArtifactActionInput) => Promise<ArtifactPreviewResult>;
   getLatestDownloadProgress: () => ArtifactDownloadProgressEvent | null;
@@ -494,6 +500,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
   nativeDeps.scanBarcodeImpl = options?.scanBarcodeImpl;
   nativeDeps.pickQrImpl = options?.pickQrImpl;
   nativeDeps.saveArtifactImpl = options?.saveArtifactImpl;
+  nativeDeps.openArtifactImpl = options?.openArtifactImpl;
   nativeDeps.documentPicker = options?.documentPicker;
   nativeDeps.downloadDirStore = options?.downloadDirStore;
   nativeDeps.artifactFileOps = options?.artifactFileOps;
@@ -914,6 +921,10 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
       return nativeBridge.downloadArtifact(mainFrame, consoleId, input);
     },
 
+    openArtifact: async (input: OpenArtifactInput): Promise<ArtifactOpenResult> => {
+      return nativeBridge.openArtifact(mainFrame, input);
+    },
+
     shareArtifact: async (consoleId: string, input: ArtifactActionInput): Promise<ArtifactShareResult> => {
       return nativeBridge.shareArtifact(mainFrame, consoleId, input);
     },
@@ -1068,6 +1079,7 @@ function mergeRuntimeOptions(
     scanBarcodeImpl: overrides?.scanBarcodeImpl,
     pickQrImpl: overrides?.pickQrImpl,
     saveArtifactImpl: overrides?.saveArtifactImpl,
+    openArtifactImpl: overrides?.openArtifactImpl,
     documentPicker: overrides?.documentPicker,
     downloadDirStore: overrides?.downloadDirStore,
     artifactFileOps: overrides?.artifactFileOps,
@@ -1099,6 +1111,7 @@ class NativeDepsHolder implements NativeCapabilitiesDeps {
   scanBarcodeImpl?: () => Promise<string[]>;
   pickQrImpl?: () => Promise<string[]>;
   saveArtifactImpl?: SaveArtifactFn;
+  openArtifactImpl?: OpenArtifactFn;
   onDownloadProgress?: (event: ArtifactDownloadProgressEvent) => void;
   documentPicker?: DocumentSavePickerLike;
   downloadDirStore?: DownloadDirStoreLike;
