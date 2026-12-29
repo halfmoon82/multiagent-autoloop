@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as platforms from '../src/platform-models.mjs';
+import { probeAcp, probeAcpMetadata } from '../src/acp-probe.mjs';
 import { createConsoleServer } from '../src/server.mjs';
 import { listen, close } from './helpers.mjs';
 
@@ -45,6 +46,15 @@ test('ACP keeps input open until an asynchronous SDK initialize response arrives
     }).connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));
     connection.closed.then(() => process.exit(0));`;
   assert.equal(await probe([process.execPath, '--input-type=module', '-e', code]), 'verified-acp');
+});
+
+test('ACP probes accept initialization slower than five seconds', { timeout: 25000 }, async () => {
+  const code = `process.stdin.on('data', chunk => { const r = JSON.parse(chunk); setTimeout(() => process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:r.id,result:r.id === 1 ? {protocolVersion:1} : {sessionId:'test'}})+'\\n'), r.id === 1 ? 5200 : 0); }); setInterval(() => {}, 1000);`;
+  const command = [process.execPath, '-e', code];
+  const [simple, metadata] = await Promise.all([probeAcp(command), probeAcpMetadata(command, { fresh: true })]);
+  assert.equal(simple, 'verified-acp');
+  assert.equal(metadata.sessionAdapter, 'verified-acp');
+  assert.equal(metadata.session.sessionId, 'test');
 });
 
 test('ACP metadata reports explicit authentication-required separately from unknown and preserves exact IDs', async () => {
@@ -131,7 +141,7 @@ for (const mode of ['success', 'timeout', 'metadata-success', 'metadata-timeout'
         });
         setInterval(() => {}, 1000);`;
       const command = [process.execPath, '-e', code];
-      assert.equal(await probe(mode.startsWith('metadata-') ? { command, metadata: true } : command), mode === 'timeout' ? 'unknown' : 'verified-acp');
+      assert.equal(await probe({ command, metadata: mode.startsWith('metadata-'), timeoutMs: 500 }), mode === 'timeout' ? 'unknown' : 'verified-acp');
       pids = JSON.parse(readFileSync(pidFile, 'utf8'));
       for (let i = 0; i < 40 && pids.some(alive); i++) await delay(25);
       assert.deepEqual(pids.map(alive), [false, false]);

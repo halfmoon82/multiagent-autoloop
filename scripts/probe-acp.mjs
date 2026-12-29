@@ -8,7 +8,7 @@ let input;
 try { input = JSON.parse(readFileSync(0, 'utf8')); } catch { process.exit(0); }
 const command = Array.isArray(input) ? input : input?.command;
 const metadata = !Array.isArray(input) && input?.metadata === true;
-const TIMEOUT_MS = Math.min(5000, Math.max(100, Number(input?.timeoutMs) || 5000));
+const TIMEOUT_MS = Math.min(15000, Math.max(100, Number(input?.timeoutMs) || 15000));
 if (!Array.isArray(command) || !command.length) process.exit(0);
 
 const EASYCODE_BIN_RE = /^easycode(?:-acp)?(?:\.(?:js|cjs|mjs|cmd|exe))?$/i;
