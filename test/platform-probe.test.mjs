@@ -64,7 +64,7 @@ test('可执行文件解析：PATH 命中、fnm/官方安装目录回退、登�
     const absolute = nodeScript(path.join(root, 'abs-cli'), 'process.exit(0)');
     assert.deepEqual(resolveExecutable(absolute, env), { path: absolute, source: 'command' });
     assert.equal(resolveExecutable('/definitely/missing-cli-501', env), null);
-    assert.ok(executableSearchDirs(env).includes('/opt/homebrew/bin'));
+    assert.equal(executableSearchDirs(env).includes('/opt/homebrew/bin'), process.platform !== 'win32');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

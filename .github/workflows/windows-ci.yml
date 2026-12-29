@@ -1,0 +1,83 @@
+name: Windows CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, 'feat/windows-*']
+  workflow_dispatch:
+    inputs:
+      extended:
+        description: 'Also run doctor, installer and platform suites (known Windows failures)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows native launcher (Node 24)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install locked dependencies
+        run: npm.cmd ci --ignore-scripts --no-audit --no-fund
+      - name: Check Windows entry points
+        run: |
+          foreach ($file in 'scripts/windows.mjs', 'scripts/windows-child.mjs', 'test/windows-smoke.mjs', 'test/fixtures/windows-hub.ts') {
+            node --check $file
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Windows, configuration, migration, rules and wiring
+        id: core
+        run: >-
+          npm.cmd test -- --test-concurrency=3
+          --test-reporter=spec --test-reporter-destination=stdout
+          --test-reporter=junit --test-reporter-destination="$env:RUNNER_TEMP/windows-core.xml"
+          test/windows-native.test.mjs test/config.test.mjs test/session-wiring-migration.test.mjs
+          test/rules.test.mjs test/doctor-wiring.test.mjs
+      - name: Check platform search paths
+        id: paths
+        run: npm.cmd test -- --test-name-pattern=可执行文件解析 test/platform-probe.test.mjs
+      - name: Install Playwright Chromium
+        run: node node_modules/playwright/cli.js install --only-shell chromium
+      - name: Release, install, browser and shutdown with a fixture Hub
+        id: smoke
+        run: node --test test/windows-smoke.mjs
+      - name: Extended Windows regression (manual opt-in)
+        if: github.event_name == 'workflow_dispatch' && inputs.extended
+        id: extended
+        run: >-
+          npm.cmd test -- --test-concurrency=3
+          test/doctor.test.mjs test/installer-safety.test.mjs test/platform-probe.test.mjs
+      - name: Summarize coverage and skips
+        if: always()
+        run: |
+          @(
+            '## Windows native launcher'
+            '- Core suite — ${{ steps.core.outcome }}'
+            '- Executable lookup — ${{ steps.paths.outcome }}'
+            '- Browser and lifecycle with fixture Hub — ${{ steps.smoke.outcome }}'
+            '- Extended suite (optional, known Windows failures) — ${{ steps.extended.outcome }}'
+            'No live models, multi-agent handoff, DAG or PR review.'
+          ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          if ('${{ steps.core.outcome }}' -in 'success', 'failure') {
+            [xml]$report = Get-Content -Raw -LiteralPath "$env:RUNNER_TEMP/windows-core.xml"
+            $total = $report.SelectNodes('//testcase').Count
+            $skipped = $report.SelectNodes('//testcase[skipped]').Count
+            $failed = $report.SelectNodes('//testcase[failure or error]').Count
+            "Core suite — $total total, $failed failed, $skipped skipped. See step log for names." |
+              Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+            if ($total -eq 0 -or $total -eq $skipped -or $failed -gt 0) { throw 'Core suite incomplete or failed' }
+          }

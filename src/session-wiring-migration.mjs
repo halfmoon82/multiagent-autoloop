@@ -14,6 +14,7 @@ import { dagEventType } from './dag-runtime.mjs';
 import { localConsoleUrl, workerPluginSource } from './console-acp-worker.mjs';
 import { hubWorkerPluginSource } from './console-acp-plugin.mjs';
 import { DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
+import { environmentProjectRoots } from './config.mjs';
 
 const JOURNAL = '.session-wiring-transaction.json';
 const MARKER = '.session-wiring-maintenance';
@@ -47,7 +48,7 @@ export function planSessionWiring({ root, consoleDir, consoleUrl = 'http://127.0
   const nextConfig = structuredClone(config);
   if (nextConfig.worker.capacity === undefined) nextConfig.worker.capacity = 4;
   if (!Number.isSafeInteger(nextConfig.worker.capacity) || nextConfig.worker.capacity < 1) throw new Error('worker.capacity must be a positive integer; refusing to replace explicit invalid value');
-  const environmentRoots = (env.AUTOLOOP_PROJECT_ROOTS || '').split(/[,:]/).map(value => value.trim()).filter(Boolean);
+  const environmentRoots = environmentProjectRoots(env);
   const known = [...new Set((projects || discoverGitProjects({ roots: [...(config.projectRoots || []), config.projectsRoot || DEFAULT_PROJECTS_ROOT, ...environmentRoots], rules: raw.rules, exclude: [root] }).map(p => p.path)).map(resolveProjectWorkspace))];
   const next = structuredClone(raw);
   next.rules ||= [];
