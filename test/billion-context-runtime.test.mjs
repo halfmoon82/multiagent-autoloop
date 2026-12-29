@@ -55,7 +55,7 @@ describe('Antigravity loopback SSE filter', () => {
   const listen = server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const stop = server => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); };
   const options = port => ({
-    host: 'antigravity', config: { ...defaultConfig(), installed: true, enabled: true, applyToUserSessions: true },
+    host: 'antigravity', config: { ...defaultConfig(), installed: true, enabled: true, applyToUserSessions: true, applyToAntigravity: true },
     sessionKind: 'userSession', proxyHealth: { status: 'healthy' },
     proxyInfo: { port, sessionId: 'filter-session', geminiUpstreamUrl: 'https://generativelanguage.googleapis.com' },
     baseEnv: { KEEP: 'unchanged' },
@@ -851,10 +851,30 @@ describe('billion-context 跨宿主接线', () => {
     assert.ok(result.env.ANTHROPIC_BASE_URL.includes('9090'));
   });
 
+  it('Antigravity 默认不对 agy 生效（即使全局和作用域开关均开启）', () => {
+    const cfg = { ...defaultConfig(), installed: true, enabled: true, applyToUserSessions: true, applyToBackgroundTasks: true };
+    assert.equal(cfg.applyToAntigravity, false);
+    assert.equal(isSessionWired(cfg, 'userSession', 'antigravity'), false);
+    assert.equal(isSessionWired(cfg, 'backgroundTask', 'antigravity'), false);
+    assert.equal(isSessionWired(cfg, 'userSession', 'claude'), true);
+    const result = buildSessionWiring({
+      host: 'antigravity',
+      config: cfg,
+      sessionKind: 'userSession',
+      proxyHealth: { status: 'healthy' },
+      proxyInfo: { host: '127.0.0.1', port: 7070, geminiUpstreamUrl: 'https://generativelanguage.googleapis.com' },
+      baseEnv: { KEEP: '1' },
+    });
+    assert.equal(result.wired, false);
+    assert.equal(result.degraded, false);
+    assert.equal(result.degradedReason, null);
+    assert.deepEqual(result.env, { KEEP: '1' });
+  });
+
   it('Antigravity 因 Gemini SSE 不兼容应保留直连', () => {
     const result = buildSessionWiring({
       host: 'antigravity',
-      config: baseConfig,
+      config: { ...baseConfig, applyToAntigravity: true },
       sessionKind: 'backgroundTask',
       proxyHealth: { status: 'healthy' },
       proxyInfo: { host: '127.0.0.1', port: 7070, geminiUpstreamUrl: 'https://generativelanguage.googleapis.com' },
@@ -874,7 +894,7 @@ describe('billion-context 跨宿主接线', () => {
       GEMINI_API_KEY: 'test-only',
     };
     const opts = {
-      host: 'antigravity', config: baseConfig, sessionKind: 'userSession',
+      host: 'antigravity', config: { ...baseConfig, applyToAntigravity: true }, sessionKind: 'userSession',
       proxyHealth: { status: 'healthy' },
       proxyInfo: { port: 7070, geminiUpstreamUrl: baseEnv.GOOGLE_GEMINI_BASE_URL },
     };
@@ -889,7 +909,7 @@ describe('billion-context 跨宿主接线', () => {
 
   it('Antigravity 降级时不注入默认地址，显式上游不能覆盖另一 provider 的中转', () => {
     const opts = {
-      host: 'antigravity', config: baseConfig, sessionKind: 'backgroundTask',
+      host: 'antigravity', config: { ...baseConfig, applyToAntigravity: true }, sessionKind: 'backgroundTask',
       proxyHealth: { status: 'healthy' },
       proxyInfo: { port: 7070, geminiUpstreamUrl: 'https://generativelanguage.googleapis.com' }, baseEnv: {},
     };
@@ -909,7 +929,7 @@ describe('billion-context 跨宿主接线', () => {
     for (const geminiUpstreamUrl of [undefined, 'https://other-relay.example']) {
       const baseEnv = { GOOGLE_GEMINI_BASE_URL: 'https://gemini-relay.example' };
       const result = buildSessionWiring({
-        host: 'antigravity', config: baseConfig, sessionKind: 'userSession',
+        host: 'antigravity', config: { ...baseConfig, applyToAntigravity: true }, sessionKind: 'userSession',
         proxyHealth: { status: 'healthy' }, proxyInfo: { port: 7070, geminiUpstreamUrl }, baseEnv,
       });
       assert.equal(result.wired, false);
@@ -942,7 +962,7 @@ describe('billion-context 跨宿主接线', () => {
     try {
       const baseEnv = { GOOGLE_GEMINI_BASE_URL: `http://127.0.0.1:${upstream.address().port}` };
       const result = buildSessionWiring({
-        host: 'antigravity', config: baseConfig, sessionKind: 'userSession',
+        host: 'antigravity', config: { ...baseConfig, applyToAntigravity: true }, sessionKind: 'userSession',
         proxyHealth: { status: 'healthy' },
         proxyInfo: { port: proxy.address().port, geminiUpstreamUrl: baseEnv.GOOGLE_GEMINI_BASE_URL }, baseEnv,
       });
@@ -970,7 +990,7 @@ describe('billion-context 跨宿主接线', () => {
       for (const value of ['not-a-url', 'file:///invalid', '   ']) {
         const baseEnv = { [key]: value, KEEP: 'value' };
         const result = buildSessionWiring({
-          host: 'antigravity', config: baseConfig, sessionKind: 'userSession',
+          host: 'antigravity', config: { ...baseConfig, applyToAntigravity: true }, sessionKind: 'userSession',
           proxyHealth: { status: 'healthy' }, proxyInfo: { port: 7070 }, baseEnv,
         });
         assert.equal(result.wired, false, `${key}=${value}`);
@@ -1757,7 +1777,7 @@ describe('billion-context manager 返工（P1/P2 阻断项）', () => {
       env.GOOGLE_GEMINI_BASE_URL = 'https://changed.example';
       assert.equal(manager.getGeminiUpstreamUrl(), 'https://gemini-relay.example/api');
       const result = buildSessionWiring({
-        host: 'antigravity', config: { ...defaultConfig(), installed: true, enabled: true, applyToUserSessions: true },
+        host: 'antigravity', config: { ...defaultConfig(), installed: true, enabled: true, applyToUserSessions: true, applyToAntigravity: true },
         sessionKind: 'userSession', proxyHealth: manager.getHealth(),
         proxyInfo: { port: manager.getPort(), geminiUpstreamUrl: manager.getGeminiUpstreamUrl() },
         baseEnv: { GOOGLE_GEMINI_BASE_URL: 'https://gemini-relay.example/api' },
@@ -1832,7 +1852,7 @@ describe('billion-context manager 返工（P1/P2 阻断项）', () => {
     );
 
     const agy = buildSessionWiring({
-      host: 'antigravity', config: cfg, sessionKind: 'backgroundTask',
+      host: 'antigravity', config: { ...cfg, applyToAntigravity: true }, sessionKind: 'backgroundTask',
       proxyHealth: healthy, proxyInfo: { ...proxyInfo, geminiUpstreamUrl: 'https://generativelanguage.googleapis.com' }, baseEnv: {},
     });
     assert.equal(agy.wired, false);

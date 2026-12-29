@@ -517,6 +517,9 @@ test('P1-1 回归：resolver 为兼容宿主接线，Antigravity 仅在异步过
   const installed = await webCall(base, 'POST', `${MARKETPLACE_BASE}/install`, { consentAccepted: true });
   assert.equal(installed.status, 200);
 
+  // 默认不对 antigravity 生效；本测试显式开启以覆盖 SSE 过滤接线契约
+  assert.equal((await h.sessionPlugins.resolveBillionContextWiring({ host: 'antigravity', sessionKind: 'userSession', sessionId: 'default-off' })).wired, false);
+  await webCall(base, 'PATCH', `${MARKETPLACE_BASE}/settings`, { applyToAntigravity: true });
   const expectations = {
     codex: [['OPENAI_BASE_URL', 'OPENAI_API_BASE'], 'https://api.openai.com/v1'],
     claude: [['ANTHROPIC_BASE_URL'], 'https://api.anthropic.com'],
@@ -564,6 +567,7 @@ test('plugin service close reclaims live Antigravity SSE relays', async t => {
   const h = makeHarness(t);
   const base = await h.base;
   await webCall(base, 'POST', `${MARKETPLACE_BASE}/install`, { consentAccepted: true });
+  await webCall(base, 'PATCH', `${MARKETPLACE_BASE}/settings`, { applyToAntigravity: true });
   const wiring = await h.sessionPlugins.resolveBillionContextWiring({ host: 'antigravity', sessionId: 'close-filter', env: {} });
   assert.equal(wiring.wired, true);
   await h.sessionPlugins.close();

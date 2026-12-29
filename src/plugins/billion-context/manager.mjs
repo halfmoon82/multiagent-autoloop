@@ -116,6 +116,8 @@ export function defaultConfig() {
     enabled: false,
     applyToUserSessions: false,
     applyToBackgroundTasks: false,
+    // AGY/Antigravity 默认不接线：实测会丢失 Gemini functionCall.thought_signature 并破坏隐式缓存前缀/绕过保活代理。
+    applyToAntigravity: false,
     updatedAt: null,
   };
 }
@@ -179,6 +181,7 @@ export function loadConfig(pluginDir) {
       enabled: raw?.enabled === true,
       applyToUserSessions: raw?.applyToUserSessions === true,
       applyToBackgroundTasks: raw?.applyToBackgroundTasks === true,
+      applyToAntigravity: raw?.applyToAntigravity === true,
       updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : null,
     };
   } catch {
@@ -200,6 +203,7 @@ export function saveConfig(pluginDir, config) {
     enabled: config.enabled === true,
     applyToUserSessions: config.applyToUserSessions === true,
     applyToBackgroundTasks: config.applyToBackgroundTasks === true,
+    applyToAntigravity: config.applyToAntigravity === true,
     updatedAt: new Date().toISOString(),
   };
   atomicWriteFile(path.join(pluginDir, 'config.json'), JSON.stringify(clean, null, 2) + '\n', 0o600);
@@ -218,8 +222,10 @@ export function saveConfig(pluginDir, config) {
  * @param {'userSession'|'backgroundTask'} sessionKind
  * @returns {boolean}
  */
-export function isSessionWired(config, sessionKind) {
+export function isSessionWired(config, sessionKind, host = null) {
   if (!config?.installed || config.enabled !== true) return false;
+  const normalizedHost = String(host || '').toLowerCase().trim();
+  if (normalizedHost === 'antigravity' && config.applyToAntigravity !== true) return false;
   if (sessionKind === 'userSession') return config.applyToUserSessions === true;
   if (sessionKind === 'backgroundTask') return config.applyToBackgroundTasks === true;
   return false;
@@ -967,6 +973,7 @@ export async function installBillionContext({
     enabled: true,
     applyToUserSessions: true,
     applyToBackgroundTasks: true,
+    applyToAntigravity: false,
   });
 
   return config;
@@ -1039,6 +1046,7 @@ export function readStatusSnapshot({ pluginDir, proxyManager = null } = {}) {
     enabled: config.enabled,
     applyToUserSessions: config.applyToUserSessions,
     applyToBackgroundTasks: config.applyToBackgroundTasks,
+    applyToAntigravity: config.applyToAntigravity === true,
     consentAccepted: config.consent.accepted,
     proxyHealth: health,
     supportedHosts: [...SUPPORTED_HOSTS],

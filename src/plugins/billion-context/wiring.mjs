@@ -201,9 +201,9 @@ function buildDirectEnv(baseEnv) {
  * @param {number} [opts.healthTimeoutMs] - 健康检查超时
  * @returns {{ shouldWire: boolean, degraded: boolean, degradedReason: string|null }}
  */
-function evaluateWiring({ config, sessionKind, proxyHealth = null, healthTimeoutMs = 800 }) {
-  // 1. 检查三层开关
-  if (!isSessionWired(config, sessionKind)) {
+function evaluateWiring({ config, sessionKind, host = null, proxyHealth = null, healthTimeoutMs = 800 }) {
+  // 1. 检查三层开关（含宿主默认隔离：antigravity 默认不接线）
+  if (!isSessionWired(config, sessionKind, host)) {
     return { shouldWire: false, degraded: false, degradedReason: null };
   }
 
@@ -283,6 +283,7 @@ export function buildSessionWiring({
   const { shouldWire, degraded, degradedReason } = evaluateWiring({
     config,
     sessionKind,
+    host: normalizedHost,
     proxyHealth,
     healthTimeoutMs: clampedTimeout,
   });
