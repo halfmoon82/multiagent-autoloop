@@ -772,8 +772,10 @@ export function createRunStore({ directory } = {}) {
         if (current && current.runId !== prev.runId) {
           throw new DagRunError('STALE_RUN', `节点 ${prev.nodeId}:${prev.role} 已有更新的 run ${current.runId}，旧 run 不得再派生 attempt`);
         }
-        // 已被用户/控制器取消的 run 不得再派生活跃 attempt；仅 attempts-exhausted 取消（换打法路径）可继续。
-        if (prev.status === 'cancelled' && prev.cancelReason !== 'attempts-exhausted') {
+        // 已被用户/控制器取消的 run 不得再派生活跃 attempt；仅 attempts-exhausted（换打法路径）
+        // 与 hub-terminal-slot-release（Hub 已终态时补释放槽位收敛旧 run）仍可派生后续 attempt。
+        const RECOVERABLE_CANCEL_REASONS = new Set(['attempts-exhausted', 'hub-terminal-slot-release']);
+        if (prev.status === 'cancelled' && !RECOVERABLE_CANCEL_REASONS.has(prev.cancelReason)) {
           throw new DagRunError('RUN_CANCELLED', `run ${prev.runId} 已取消（${prev.cancelReason ?? '无原因'}），不得再派生 attempt`);
         }
         const owner = currentRootOf(prev, all);
