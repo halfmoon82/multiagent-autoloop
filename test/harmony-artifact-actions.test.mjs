@@ -592,6 +592,8 @@ test('底部下载进度浮层：原生下载抽屉与事件推送统一渲染�
   let downloadCalls = 0;
   const shareCalls = [];
   let cleared = 0;
+  const openCalls = [];
+  let nextOpenOutcome = { ok: true, opened: true, fileName: 'report.html' };
   let nextDownloadOutcome = { ok: false, cancelled: true, error: 'SAVE_ARTIFACT_CANCELLED' };
   const fakeWin = {
     innerWidth: 416,
@@ -613,6 +615,10 @@ test('底部下载进度浮层：原生下载抽屉与事件推送统一渲染�
       downloadArtifact: async (consoleId, input) => {
         downloadCalls += 1;
         return nextDownloadOutcome;
+      },
+      openArtifact: async (input) => {
+        openCalls.push(input);
+        return nextOpenOutcome;
       },
       shareArtifact: async (consoleId, input) => {
         shareCalls.push([consoleId, input]);
@@ -649,6 +655,7 @@ test('底部下载进度浮层：原生下载抽屉与事件推送统一渲染�
     assert.equal(els.get('download-progress-fill').style.width, '68%');
     assert.equal(els.get('download-progress-bar').getAttribute('aria-valuenow'), '68');
     assert.match(els.get('download-progress-meta').textContent, /68%/);
+    assert.equal(els.get('btn-download-progress-open').hidden, true);
     assert.equal(els.get('btn-download-progress-share').hidden, true);
     assert.equal(els.get('btn-download-progress-retry').hidden, true);
 
@@ -679,9 +686,16 @@ test('底部下载进度浮层：原生下载抽屉与事件推送统一渲染�
     assert.equal(els.get('download-progress-dock').dataset.phase, 'done');
     assert.equal(els.get('download-progress-title').textContent, '已保存到下载');
     assert.equal(els.get('download-progress-fill').style.width, '100%');
+    assert.equal(els.get('btn-download-progress-open').hidden, false);
     assert.equal(els.get('btn-download-progress-share').hidden, false);
 
-    // 3) 完成后支持直接分享与关闭
+    // 3) 完成后支持直接打开、分享与关闭
+    await els.get('btn-download-progress-open').listeners.click();
+    assert.deepEqual(openCalls, [{ uri: 'file://docs/Download/report.html', fileName: 'report.html' }]);
+    assert.match(els.get('download-progress-hint').textContent, /已打开|系统应用/);
+    nextOpenOutcome = { ok: false, opened: false, error: 'OPEN_ARTIFACT_NO_APP' };
+    await els.get('btn-download-progress-open').listeners.click();
+    assert.match(els.get('download-progress-hint').textContent, /分享/);
     await els.get('btn-download-progress-share').listeners.click();
     assert.deepEqual(shareCalls, [['peer_a', { sessionId: 's1', path: 'docs/report.html' }]]);
     els.get('btn-download-progress-close').listeners.click();
@@ -691,4 +705,60 @@ test('底部下载进度浮层：原生下载抽屉与事件推送统一渲染�
     globalThis.document = prev.document;
     globalThis.window = prev.window;
   }
+});
+
+test('openArtifactUri：校验 file:// URI、按扩展名解析 MIME 并调用 startAbility(viewData + 只读 URI 授权)', async () => {
+  const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  assert.equal(typeof nativeMod.openArtifactUri, 'function');
+
+  const started = [];
+  const fakeContext = {
+    startAbility: async (want) => { started.push(want); },
+  };
+
+  // HTML 文件 -> text/html + FLAG_AUTH_READ_URI_PERMISSION
+  const htmlRes = await nativeMod.openArtifactUri(
+    'file://docs/storage/Users/currentUser/Download/demo.html',
+    'demo.html',
+    '',
+    { abilityContext: fakeContext },
+  );
+  assert.equal(htmlRes.ok, true);
+  assert.equal(htmlRes.opened, true);
+  assert.equal(htmlRes.mimeType, 'text/html');
+  assert.equal(started.length, 1);
+  assert.equal(started[0].action, 'ohos.want.action.viewData');
+  assert.equal(started[0].uri, 'file://docs/storage/Users/currentUser/Download/demo.html');
+  assert.equal(started[0].type, 'text/html');
+  assert.equal(started[0].flags, 0x00000001);
+
+  // PDF / PNG / MD / 未知扩展名 MIME 映射
+  await nativeMod.openArtifactUri('file://docs/a.pdf', 'a.pdf', '', { abilityContext: fakeContext });
+  await nativeMod.openArtifactUri('file://docs/a.png', 'a.png', '', { abilityContext: fakeContext });
+  await nativeMod.openArtifactUri('file://docs/a.md', 'a.md', '', { abilityContext: fakeContext });
+  await nativeMod.openArtifactUri('file://docs/a.unknownext', 'a.unknownext', '', { abilityContext: fakeContext });
+  assert.deepEqual(started.slice(1).map((w) => w.type), ['application/pdf', 'image/png', 'text/plain', 'application/octet-stream']);
+
+  // 非 file:// URI 硬拦截，不得传给 startAbility
+  for (const badUri of ['', 'https://evil.example/a.html', 'javascript:alert(1)', 'autoloop://bind?token=x']) {
+    const blocked = await nativeMod.openArtifactUri(badUri, 'demo.html', '', { abilityContext: fakeContext });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.opened, false);
+    assert.equal(blocked.error, 'INVALID_OPEN_URI');
+  }
+  assert.equal(started.length, 5);
+
+  // 无能力匹配/拉起失败返回可读错误码
+  const noApp = await nativeMod.openArtifactUri('file://docs/demo.html', 'demo.html', '', {
+    abilityContext: {
+      startAbility: async () => {
+        const err = new Error('no matching ability');
+        err.code = 16000001;
+        throw err;
+      },
+    },
+  });
+  assert.equal(noApp.ok, false);
+  assert.equal(noApp.opened, false);
+  assert.equal(noApp.error, 'OPEN_ARTIFACT_NO_APP');
 });
