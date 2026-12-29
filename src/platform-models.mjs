@@ -219,7 +219,13 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
 const fullAccessCapabilityFor = (agent, probeResult) => {
   const native = nativeFullAccessCapability(agent, probeResult);
   if (native) return native;
-  if (!isAcp(agent) || path.basename(agent.command?.[0] || '') !== 'agy') return null;
+  if (!isAcp(agent)) return null;
+  if (isEasyCodeCommand(agent.command)) {
+    // Easy Code 固定 default 模式（不切 yolo），完全访问仅通过控制台权限层自动放行矩阵 ask 项。
+    const easyMode = (probeResult?.acpModes || []).find(item => item.configId === 'mode' && item.values?.includes('default'));
+    return easyMode ? { configId: easyMode.configId, modeId: 'default' } : null;
+  }
+  if (path.basename(agent.command?.[0] || '') !== 'agy') return null;
   const mode = (probeResult?.acpModes || []).find(item => item.configId === 'mode' && item.values?.includes('accept-edits'));
   return mode ? { configId: mode.configId, modeId: 'accept-edits' } : null;
 };

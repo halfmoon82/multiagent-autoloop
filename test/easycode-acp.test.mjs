@@ -83,3 +83,33 @@ test('Easy Code authentication failure includes the CLI login path without askin
     assert.equal(fake.requests.some(request => request.method === 'session/prompt'), false);
   } finally { manager.dispose(); rmSync(e.root, { recursive: true, force: true }); }
 });
+
+test('Easy Code fullAccess stays in default mode, auto-approves ask verdicts, and still rejects hard denies', async () => {
+  const e = env();
+  const fake = fakeAcp({
+    easycode: true,
+    waitForPermissions: true,
+    permissions: [
+      {
+        toolCall: { toolCallId: 'ask-1', kind: 'execute', title: 'bash', rawInput: { command: 'echo ok > /tmp/out.txt', cwd: e.project } },
+        options: [{ optionId: 'allow', kind: 'allow_once', name: '允许' }, { optionId: 'deny', kind: 'reject_once', name: '拒绝' }],
+      },
+      {
+        toolCall: { toolCallId: 'deny-1', kind: 'execute', title: 'bash', rawInput: { command: 'git push --force origin main', cwd: e.project } },
+        options: [{ optionId: 'allow', kind: 'allow_once', name: '允许' }, { optionId: 'deny', kind: 'reject_once', name: '拒绝' }],
+      },
+    ],
+  });
+  const manager = new SchedulingSessionManager({
+    cwd: e.project, adapterPath: '/fixed/acp.js', spawnFn: () => fake.child,
+    writableDir: e.scripts, archiveRoot: e.home, userCodexHome: e.userCodex,
+    sessionLaunch: async () => ({ ...easyLaunch, fullAccess: { supported: true, enabled: true, configId: 'mode', modeId: 'default' } }),
+  });
+  try {
+    await manager.start({ kind: 'normal', project: e.project, prompt: '检查完全访问' });
+    await waitFor(() => Object.keys(fake.outcomes).length === 2);
+    assert.deepEqual(modeCalls(fake), ['default'], '完全访问不得把 Easy Code 切到 yolo');
+    assert.deepEqual(fake.outcomes['perm-0'], { outcome: 'selected', optionId: 'allow' }, '开启完全访问后矩阵 ask 应自动放行');
+    assert.deepEqual(fake.outcomes['perm-1'], { outcome: 'selected', optionId: 'deny' }, '强推等硬拒绝不得因完全访问被放行');
+  } finally { manager.dispose(); rmSync(e.root, { recursive: true, force: true }); }
+});

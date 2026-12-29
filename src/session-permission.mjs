@@ -337,11 +337,15 @@ function analyzePush(args) {
   const verdict = ask(`直推 ${offLimits[0].dst} 不在预授权范围（预授权只含 feature|feat|fix|hotfix|chore|docs|refactor|test|perf|ci|build|rework/<topic> 分支），需要主人确认`);
   // 直推目标全部是 main/master 时带 pushTargets 标记：调度会话据此做「文档级小修」git 核验
   // （protected-push.mjs），证据齐全即按 §10 落盘口径预授权，不再每次惊动主人。
-  // 两个收紧（2026-11-30 独立审阅 P1/P2）：
-  // - src 必须与 dst 同名：`HEAD:main`、`feat/x:main` 推的不是本地 main，核验会张冠李戴，整单维持决策卡；
+  // 两个收紧（2026-11-30 独立审阅 P1/P2，2026-12-29 支持 detached HEAD 推 HEAD:main）：
+  // - src 只允许与 dst 同名或 HEAD：HEAD:main 通过 pushSources 把真实源 ref 传给 verifyDocsOnlyPush；
+  //   feat/x:main、main~1:main、HEAD~1:main 等一律维持决策卡；
   // - 混有任何其他目标（tag、其他分支）则整单维持决策卡，不做部分放行。
-  if (offLimits.every(item => /^(main|master)$/.test(item.dst) && item.src === item.dst)) {
-    return { ...verdict, pushTargets: offLimits.map(item => item.dst) };
+  if (offLimits.every(item => /^(main|master)$/.test(item.dst) && (item.src === item.dst || item.src === 'HEAD'))) {
+    const pushTargets = offLimits.map(item => item.dst);
+    return offLimits.every(item => item.src === item.dst)
+      ? { ...verdict, pushTargets }
+      : { ...verdict, pushTargets, pushSources: offLimits.map(item => item.src) };
   }
   return verdict;
 }
@@ -499,7 +503,7 @@ function analyzeSegment(tokens, depth) {
     if (PUSH_LIKE_SUBS.has(list[i]?.text)) {
       const verdict = analyzePush(list.slice(i + 1).map(token => token.text));
       // -C/--git-dir/--work-tree 让 push 落在另一个仓库：证据仓库会与推送仓库错绑（审阅 P2-1），剥标记维持决策卡。
-      if (repoOverride && verdict.pushTargets) { const { pushTargets, ...rest } = verdict; return rest; }
+      if (repoOverride && verdict.pushTargets) { const { pushTargets, pushSources, ...rest } = verdict; return rest; }
       return verdict;
     }
   }
@@ -614,9 +618,25 @@ export function analyzeCommand(command, depth = 0) {
   const dirs = [...new Set([...pushDirs.filter(dir => dir !== null), ...innerDirs])];
   const dirBroken = dirs.includes('?') || dirs.length > 1;
   if (!mutating && !grouping && !dirBroken && asks.every(item => Array.isArray(item.pushTargets))) {
-    return { ...pending, pushTargets: [...new Set(asks.flatMap(item => item.pushTargets))], pushCwd: dirs[0] ?? null };
+    const seen = new Set();
+    const pushTargets = [];
+    const pushSources = [];
+    for (const item of asks) {
+      for (let i = 0; i < item.pushTargets.length; i += 1) {
+        const dst = item.pushTargets[i];
+        const src = Array.isArray(item.pushSources) ? item.pushSources[i] : dst;
+        const key = `${dst}\0${src}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        pushTargets.push(dst);
+        pushSources.push(src);
+      }
+    }
+    const merged = { ...pending, pushTargets, pushCwd: dirs[0] ?? null };
+    if (pushSources.some((src, i) => src !== pushTargets[i])) merged.pushSources = pushSources;
+    return merged;
   }
-  const { pushTargets, pushCwd, ...rest } = pending;
+  const { pushTargets, pushSources, pushCwd, ...rest } = pending;
   return rest;
 }
 
@@ -722,7 +742,7 @@ export function decideByKind({ kind, params, known, workspace, writableDir, trus
     if (boundary) return result({ ...boundary, cwd: cwd || workspace || '' });
     // push 实际目录（命令内 cd 链）必须落在项目工作区内，且核验就用这个目录——证据仓库=推送仓库（审阅 P2-1）。
     if (analysis.pushTargets && analysis.pushCwd && !isWithin(workspace, analysis.pushCwd)) {
-      const { pushTargets, pushCwd, ...rest } = analysis;
+      const { pushTargets, pushSources, pushCwd, ...rest } = analysis;
       return result({ ...rest, cwd: cwd || workspace || '' });
     }
     return result({ ...analysis, cwd: analysis.pushCwd || cwd || workspace || '' });

@@ -9,6 +9,7 @@ import { discoverGitProjects, findProject } from './projects.mjs';
 import { belongsToRoot, createRunStore, isTerminal, rootIdentity, currentRootOf } from './dag-run.mjs';
 import { assertNoDispatchMaintenance } from './runtime-maintenance.mjs';
 import { nativeFullAccessCapability } from './session-full-access.mjs';
+import { isEasyCodeCommand } from './platform-probe.mjs';
 import { canonicalPlatformId } from './platform-models.mjs';
 import { runtimeValidationContext } from './acp-runtime-validation.mjs';
 import { captureBillingSnapshot } from './billing-snapshot.mjs';
@@ -55,15 +56,17 @@ export { localConsoleUrl, workerPluginSource };
 
 function workerFullAccess(config, raw, id, agent) {
   const native = nativeFullAccessCapability(agent, { sessionAdapter: 'native' });
-  if (!native && path.basename(agent.command?.[0] || '') !== 'agy') return null;
+  const isAgy = path.basename(agent.command?.[0] || '') === 'agy';
+  const isEasy = isEasyCodeCommand(agent.command);
+  if (!native && !isAgy && !isEasy) return null;
   const platform = (config.root && canonicalPlatformId(config, raw, agent)) || id.replace(/-tier-(?:light|standard|heavy)$/, '');
-  if (!native && (platform !== 'antigravity' || path.basename(agent.command?.[0] || '') !== 'agy')) return null;
+  if (!native && ((isAgy && platform !== 'antigravity') || (isEasy && platform !== 'easycode'))) return null;
   let enabled = true;
   try {
     const saved = JSON.parse(readFileSync(path.join(config.root, 'platform-models.json'), 'utf8'));
     enabled = saved.fullAccessByPlatform?.[platform] !== false;
-  } catch { /* Antigravity full access defaults on; ACP readback remains the runtime gate. */ }
-  return { supported: true, enabled, ...(native || { modeId: 'accept-edits', configId: 'mode' }) };
+  } catch { /* Antigravity / Easy Code full access defaults on; ACP readback remains the runtime gate. */ }
+  return { supported: true, enabled, ...(native || { modeId: isEasy ? 'default' : 'accept-edits', configId: 'mode' }) };
 }
 
 // Only registered edit workers can enter this path. Commands/models come from rules, never from an arbitrary launch request.
