@@ -31,6 +31,8 @@ const TOPBAR_NATIVE_PATH = '/__harmony_native__/topbar';
 const HARMONY_WRITE_AUTH_STYLE_ID = 'harmony-native-write-auth-style';
 const HARMONY_SHARE_CHUNK_BYTES = 8 * 1024 * 1024;
 const HARMONY_SHARE_MAX_BYTES = 300 * 1024 * 1024;
+const HARMONY_PREVIEW_CHUNK_BYTES = 1024 * 1024;
+const HARMONY_PREVIEW_MAX_BYTES = 20 * 1024 * 1024;
 
 let harmonyActiveConsoleProvider: (() => string) | null = null;
 
@@ -394,6 +396,140 @@ function decodeRequestBodyText(body?: string | Uint8Array | null): string {
   return '';
 }
 
+interface ForwardArtifactBytesResult {
+  ok: boolean;
+  status: number;
+  bytes?: Uint8Array;
+  body: string;
+  error?: string;
+}
+
+function isUnexpectedHtmlDownloadType(headers?: Record<string, string>): boolean {
+  const ct = lowerCaseHeaders(headers)['content-type'] ?? '';
+  if (!ct) return false;
+  return !/^(?:text\/html|application\/octet-stream)(?:;|$)/i.test(ct.trim());
+}
+
+async function fetchArtifactBytesViaForwardApi(
+  forwardApi: (targetPathWithQuery: string, init: ForwardApiInit) => Promise<ForwardApiResponse>,
+  downloadPath: string,
+  token: string,
+  chunkBytes: number,
+  maxBytes: number,
+  tooLargeMessage: string,
+  failLabel: string,
+  rejectUnexpectedPreviewType: boolean = false,
+): Promise<ForwardArtifactBytesResult> {
+  const firstHeaders: Record<string, string> = {
+    'x-device-token': token,
+    'x-console-request': '1',
+    'range': `bytes=0-${chunkBytes - 1}`,
+  };
+  const firstInit: ForwardApiInit = { method: 'GET', headers: firstHeaders };
+  const firstRes = await forwardApi(downloadPath, firstInit);
+  if (firstRes.status < 200 || firstRes.status >= 300) {
+    const errRes: ForwardArtifactBytesResult = {
+      ok: false,
+      status: firstRes.status >= 400 ? firstRes.status : 502,
+      body: firstRes.body ?? '',
+      error: `读取产物失败，无法${failLabel}`,
+    };
+    return errRes;
+  }
+  if (rejectUnexpectedPreviewType && isUnexpectedHtmlDownloadType(firstRes.headers)) {
+    const badType: ForwardArtifactBytesResult = {
+      ok: false,
+      status: 502,
+      body: '',
+      error: '控制台未返回 HTML 预览内容，请下载后查看',
+    };
+    return badType;
+  }
+  let bytes = responseBodyToBytes(firstRes);
+  if (firstRes.status === 206) {
+    const upHeaders = lowerCaseHeaders(firstRes.headers);
+    const total = parseRangeTotal(upHeaders['content-range']);
+    if (total <= 0) {
+      const badSize: ForwardArtifactBytesResult = {
+        ok: false,
+        status: 502,
+        body: '',
+        error: `${failLabel}失败（无法确定文件大小）`,
+      };
+      return badSize;
+    }
+    if (total > maxBytes) {
+      const overMax: ForwardArtifactBytesResult = {
+        ok: false,
+        status: 413,
+        body: '',
+        error: tooLargeMessage,
+      };
+      return overMax;
+    }
+    const whole = new Uint8Array(total);
+    whole.set(bytes, 0);
+    let filled = bytes.byteLength;
+    while (filled < total) {
+      const last = Math.min(filled + chunkBytes, total) - 1;
+      const partHeaders: Record<string, string> = {
+        'x-device-token': token,
+        'x-console-request': '1',
+        'range': `bytes=${filled}-${last}`,
+      };
+      const partInit: ForwardApiInit = { method: 'GET', headers: partHeaders };
+      const partRes = await forwardApi(downloadPath, partInit);
+      if (partRes.status !== 206) {
+        const partErr: ForwardArtifactBytesResult = {
+          ok: false,
+          status: 502,
+          body: partRes.body ?? '',
+          error: `读取产物分块失败，无法${failLabel}`,
+        };
+        return partErr;
+      }
+      if (rejectUnexpectedPreviewType && isUnexpectedHtmlDownloadType(partRes.headers)) {
+        const badPartType: ForwardArtifactBytesResult = {
+          ok: false,
+          status: 502,
+          body: '',
+          error: '控制台未返回 HTML 预览内容，请下载后查看',
+        };
+        return badPartType;
+      }
+      const chunk = responseBodyToBytes(partRes);
+      if (chunk.byteLength === 0 || filled + chunk.byteLength > total) {
+        const chunkBad: ForwardArtifactBytesResult = {
+          ok: false,
+          status: 502,
+          body: '',
+          error: `产物分块大小异常，无法${failLabel}`,
+        };
+        return chunkBad;
+      }
+      whole.set(chunk, filled);
+      filled += chunk.byteLength;
+    }
+    bytes = whole;
+  }
+  if (bytes.byteLength > maxBytes) {
+    const tooBig: ForwardArtifactBytesResult = {
+      ok: false,
+      status: 413,
+      body: '',
+      error: tooLargeMessage,
+    };
+    return tooBig;
+  }
+  const okOut: ForwardArtifactBytesResult = {
+    ok: true,
+    status: 200,
+    bytes: bytes,
+    body: '',
+  };
+  return okOut;
+}
+
 function responseBodyToBytes(res: ForwardApiResponse): Uint8Array {
   if (res.bodyBytes instanceof Uint8Array) return res.bodyBytes;
   return encodeHarmonyUtf8(res.body ?? '');
@@ -642,50 +778,21 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
       const mime = artifactMimeForPath(cleanRelPath) || 'application/octet-stream';
       const downloadPath = `${DEVICE_API}/sessions/${encodeURIComponent(cleanSessionId)}/download?path=${encodeURIComponent(cleanRelPath)}`;
       try {
-        const firstHeaders: Record<string, string> = {
-          'x-device-token': token,
-          'x-console-request': '1',
-          'range': `bytes=0-${HARMONY_SHARE_CHUNK_BYTES - 1}`,
-        };
-        const firstInit: ForwardApiInit = { method: 'GET', headers: firstHeaders };
-        const firstRes = await deps.forwardApi(downloadPath, firstInit);
-        if (firstRes.status < 200 || firstRes.status >= 300) {
-          return jsonReply(firstRes.status >= 400 ? firstRes.status : 502, '读取产物失败，无法分享');
-        }
-        let bytes = responseBodyToBytes(firstRes);
-        if (firstRes.status === 206) {
-          const upHeaders = lowerCaseHeaders(firstRes.headers);
-          const total = parseRangeTotal(upHeaders['content-range']);
-          if (total <= 0) return jsonReply(502, '分享失败（无法确定文件大小）');
-          if (total > HARMONY_SHARE_MAX_BYTES) return jsonReply(413, '文件超过 300MB 上限，无法分享');
-          const whole = new Uint8Array(total);
-          whole.set(bytes, 0);
-          let filled = bytes.byteLength;
-          while (filled < total) {
-            const last = Math.min(filled + HARMONY_SHARE_CHUNK_BYTES, total) - 1;
-            const partHeaders: Record<string, string> = {
-              'x-device-token': token,
-              'x-console-request': '1',
-              'range': `bytes=${filled}-${last}`,
-            };
-            const partInit: ForwardApiInit = { method: 'GET', headers: partHeaders };
-            const partRes = await deps.forwardApi(downloadPath, partInit);
-            if (partRes.status !== 206) return jsonReply(502, '读取产物分块失败，无法分享');
-            const chunk = responseBodyToBytes(partRes);
-            if (chunk.byteLength === 0 || filled + chunk.byteLength > total) {
-              return jsonReply(502, '产物分块大小异常，无法分享');
-            }
-            whole.set(chunk, filled);
-            filled += chunk.byteLength;
-          }
-          bytes = whole;
-        }
-        if (bytes.byteLength > HARMONY_SHARE_MAX_BYTES) {
-          return jsonReply(413, '文件超过 300MB 上限，无法分享');
+        const fetched = await fetchArtifactBytesViaForwardApi(
+          deps.forwardApi,
+          downloadPath,
+          token,
+          HARMONY_SHARE_CHUNK_BYTES,
+          HARMONY_SHARE_MAX_BYTES,
+          '文件超过 300MB 上限，无法分享',
+          '分享',
+        );
+        if (!fetched.ok || !fetched.bytes) {
+          return jsonReply(fetched.status, fetched.error ?? '读取产物失败，无法分享');
         }
         const shared: ArtifactShareResult = deps.shareArtifact
-          ? await deps.shareArtifact(fileName, bytes, mime)
-          : await shareArtifactBytes(fileName, bytes, mime);
+          ? await deps.shareArtifact(fileName, fetched.bytes, mime)
+          : await shareArtifactBytes(fileName, fetched.bytes, mime);
         return jsonOkReply(shared, shared.ok ? 200 : 502);
       } catch {
         return jsonReply(502, '分享产物失败');
@@ -738,20 +845,22 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
             };
             return headRes;
           }
-          const previewGetHeaders: Record<string, string> = { 'x-console-request': '1' };
-          const previewGetInit: ForwardApiInit = {
-            method: 'GET',
-            headers: previewGetHeaders,
-          };
-          const html = await deps.forwardApi(`/mobile/preview?ticket=${encodeURIComponent(ticket)}`, previewGetInit);
-          if (html.status < 200 || html.status >= 300) {
-            const errMsg = extractHarmonyJsonError(html.body, html.status, '预览内容不可用');
-            return previewErrorReply(html.status, errMsg, wantsHtml, false);
-          }
-          const htmlHeaders = lowerCaseHeaders(html.headers);
-          const upstreamType = htmlHeaders['content-type'] ?? '';
-          if (upstreamType && !/^text\/html(?:;|$)/i.test(upstreamType)) {
-            return previewErrorReply(502, '控制台未返回 HTML 预览内容，请下载后查看', wantsHtml, false);
+          // 票据校验通过后，改走 /api/mobile/sessions/:id/download 按 1MB Range 分块取正文：
+          // 既避开 VPN 中转对非 /api/mobile/* 路径的 403 拦截，又绕开鸿蒙 http.request 单包 5MB 上限。
+          const downloadPath = `${DEVICE_API}/sessions/${encodeURIComponent(previewMatch[1])}/download?path=${encodeURIComponent(requestedPath)}`;
+          const fetched = await fetchArtifactBytesViaForwardApi(
+            deps.forwardApi,
+            downloadPath,
+            token,
+            HARMONY_PREVIEW_CHUNK_BYTES,
+            HARMONY_PREVIEW_MAX_BYTES,
+            '该 HTML 文件超过 20MB 在线预览上限，请下载后查看',
+            '预览',
+            true,
+          );
+          if (!fetched.ok || !fetched.bytes) {
+            const errMsg = extractHarmonyJsonError(fetched.body, fetched.status, fetched.error ?? '预览内容不可用');
+            return previewErrorReply(fetched.status, errMsg, wantsHtml, false);
           }
           const previewRespHeaders: Record<string, string> = {
             'content-type': 'text/html; charset=utf-8',
@@ -762,7 +871,7 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
           const previewRes: SchemeResponse = {
             status: 200,
             headers: previewRespHeaders,
-            body: html.body,
+            body: decodeHarmonyUtf8(fetched.bytes),
           };
           return previewRes;
         } catch {

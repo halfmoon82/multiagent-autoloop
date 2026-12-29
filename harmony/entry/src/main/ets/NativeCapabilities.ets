@@ -1,6 +1,7 @@
 // 鸿蒙原生能力桥（PushKit platform:'harmony'、userAuth 面容/指纹门禁、asset 硬件安全存储、ScanKit/图库识码）：
 // 严格执行 isMainFrame === true && origin === 'nomoto://console' 顶层来源守卫，对插件无源沙箱 iframe 零暴露。
-import type { common } from '@kit.AbilityKit';
+import { wantConstant } from '@kit.AbilityKit';
+import type { common, Want } from '@kit.AbilityKit';
 import type { BusinessError } from '@kit.BasicServicesKit';
 import { pushService } from '@kit.PushKit';
 import { notificationManager } from '@kit.NotificationKit';
@@ -188,6 +189,9 @@ export interface NativeBridgeInvokeParams {
   consoleId?: string;
   sessionId?: string;
   path?: string;
+  uri?: string;
+  fileName?: string;
+  mimeType?: string;
   deviceToken?: string;
   consoles?: PersistedConsoleMeta[];
   pushToken?: string;
@@ -219,6 +223,7 @@ export type NativeBridgeInvokeResult =
   | DevicePreferencesUpdateResult
   | ArtifactPreviewResult
   | ArtifactDownloadResult
+  | ArtifactOpenResult
   | ArtifactShareResult
   | HapticResult
   | PersistedConsoleMeta[]
@@ -446,6 +451,28 @@ export interface ArtifactSaveRuntimeLike {
 export type ArtifactNameExistsFn = (fileName: string) => boolean;
 export type ArtifactFetchProgressFn = (loadedBytes: number, totalBytes: number) => void;
 
+export interface ArtifactOpenResult {
+  ok: boolean;
+  opened: boolean;
+  fileName?: string;
+  uri?: string;
+  mimeType?: string;
+  error?: string;
+}
+
+export interface OpenArtifactInput {
+  uri?: string;
+  fileName?: string;
+  mimeType?: string;
+}
+
+export type OpenArtifactFn = (uri: string, fileName: string, mimeType: string) => Promise<ArtifactOpenResult>;
+
+export interface OpenArtifactOptions {
+  abilityContext?: common.UIAbilityContext;
+  openImpl?: OpenArtifactFn;
+}
+
 export interface ArtifactShareResult {
   ok: boolean;
   shared: boolean;
@@ -521,6 +548,7 @@ export interface NativeCapabilitiesDeps {
   scanBarcodeImpl?: () => Promise<string[]>;
   pickQrImpl?: () => Promise<string[]>;
   saveArtifactImpl?: SaveArtifactFn;
+  openArtifactImpl?: OpenArtifactFn;
   // 下载进度实时上报：downloading 分块 -> saving 写盘 -> done/error 终态。
   onDownloadProgress?: (event: ArtifactDownloadProgressEvent) => void;
   // DOWNLOAD 模式目录选择器与应用下载目录 URI 持久存储的注入点（缺省走系统 picker + 模块缓存）。
@@ -556,6 +584,7 @@ export interface NativeCapabilitiesBridge {
   checkHarmonyUpdate: (frame: BridgeFrameContext, consoleId: string, currentVersion?: string) => Promise<HarmonyUpdateCheckResult>;
   readArtifactPreview: (frame: BridgeFrameContext, consoleId: string, input: ArtifactActionInput) => Promise<ArtifactPreviewResult>;
   downloadArtifact: (frame: BridgeFrameContext, consoleId: string, input: ArtifactActionInput) => Promise<ArtifactDownloadResult>;
+  openArtifact: (frame: BridgeFrameContext, input: OpenArtifactInput, options?: OpenArtifactOptions) => Promise<ArtifactOpenResult>;
   shareArtifact: (
     frame: BridgeFrameContext,
     consoleId: string,
@@ -736,6 +765,101 @@ export async function shareArtifactBytes(
       error: String((err as Error)?.message ?? 'SHARE_ARTIFACT_FAILED'),
     };
     return failedRes;
+  }
+}
+
+const OPEN_ARTIFACT_EXTRA_MIME: Record<string, string> = {
+  '.html': 'text/html',
+  '.htm': 'text/html',
+  '.md': 'text/plain',
+  '.markdown': 'text/plain',
+  '.txt': 'text/plain',
+  '.log': 'text/plain',
+  '.csv': 'text/plain',
+  '.json': 'application/json',
+  '.svg': 'image/svg+xml',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.wav': 'audio/wav',
+  '.zip': 'application/zip',
+};
+
+function resolveOpenArtifactMime(fileName: string, explicitMime?: string): string {
+  const given = String(explicitMime ?? '').trim();
+  if (given) return given;
+  const base = artifactMimeForPath(fileName);
+  if (base) return base;
+  const lower = fileName.toLowerCase();
+  const dot = lower.lastIndexOf('.');
+  const ext = dot >= 0 ? lower.slice(dot) : '';
+  return OPEN_ARTIFACT_EXTRA_MIME[ext] ?? 'application/octet-stream';
+}
+
+export async function openArtifactUri(
+  uri: string,
+  fileName: string,
+  mimeType: string,
+  options?: OpenArtifactOptions,
+): Promise<ArtifactOpenResult> {
+  const cleanUri = String(uri ?? '').trim();
+  const safeName = sanitizeShareFileName(fileName || cleanUri.split('/').pop() || 'artifact.bin');
+  if (!cleanUri || !cleanUri.startsWith('file://')) {
+    const invalid: ArtifactOpenResult = {
+      ok: false,
+      opened: false,
+      fileName: safeName,
+      error: 'INVALID_OPEN_URI',
+    };
+    return invalid;
+  }
+  const resolvedMime = resolveOpenArtifactMime(safeName, mimeType);
+  if (options?.openImpl) {
+    return options.openImpl(cleanUri, safeName, resolvedMime);
+  }
+  const abilityContext = options?.abilityContext ?? (harmonyShareContextProvider ? harmonyShareContextProvider() : undefined);
+  if (!abilityContext || typeof abilityContext.startAbility !== 'function') {
+    const unavailable: ArtifactOpenResult = {
+      ok: false,
+      opened: false,
+      fileName: safeName,
+      uri: cleanUri,
+      mimeType: resolvedMime,
+      error: 'OPEN_ARTIFACT_UNAVAILABLE',
+    };
+    return unavailable;
+  }
+  try {
+    // 只授只读 URI 权限，不限制 entities 以便浏览器与本地文档/PDF/图片查看器都能响应 viewData。
+    const readFlag = (wantConstant.Flags?.FLAG_AUTH_READ_URI_PERMISSION ?? 0x00000001) as number;
+    const want: Want = {
+      action: 'ohos.want.action.viewData',
+      uri: cleanUri,
+      type: resolvedMime,
+      flags: readFlag,
+    };
+    await abilityContext.startAbility(want);
+    const okRes: ArtifactOpenResult = {
+      ok: true,
+      opened: true,
+      fileName: safeName,
+      uri: cleanUri,
+      mimeType: resolvedMime,
+    };
+    return okRes;
+  } catch (err) {
+    const code = Number((err as BusinessError)?.code ?? 0);
+    const errorCode = (code === 16000001 || code === 16000004 || code === 16000019)
+      ? 'OPEN_ARTIFACT_NO_APP'
+      : 'OPEN_ARTIFACT_FAILED';
+    const failRes: ArtifactOpenResult = {
+      ok: false,
+      opened: false,
+      fileName: safeName,
+      uri: cleanUri,
+      mimeType: resolvedMime,
+      error: errorCode,
+    };
+    return failRes;
   }
 }
 
@@ -2228,6 +2352,24 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     }
   };
 
+  const openArtifact = async (
+    frame: BridgeFrameContext,
+    input: OpenArtifactInput,
+    options?: OpenArtifactOptions,
+  ): Promise<ArtifactOpenResult> => {
+    assertTrustedMainFrame(frame);
+    const openOpts: OpenArtifactOptions = {
+      abilityContext: options?.abilityContext ?? deps?.abilityContext,
+      openImpl: options?.openImpl ?? deps?.openArtifactImpl,
+    };
+    return await openArtifactUri(
+      String(input?.uri ?? ''),
+      String(input?.fileName ?? ''),
+      String(input?.mimeType ?? ''),
+      openOpts,
+    );
+  };
+
   const shareArtifact = async (
     frame: BridgeFrameContext,
     consoleId: string,
@@ -2336,6 +2478,12 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
           sessionId: String(args.sessionId ?? ''),
           path: String(args.path ?? ''),
         });
+      case 'openArtifact':
+        return openArtifact(frame, {
+          uri: String(args.uri ?? ''),
+          fileName: String(args.fileName ?? ''),
+          mimeType: String(args.mimeType ?? ''),
+        });
       case 'shareArtifact':
         return shareArtifact(frame, String(args.consoleId ?? ''), {
           sessionId: String(args.sessionId ?? ''),
@@ -2379,6 +2527,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     checkHarmonyUpdate: checkHarmonyUpdate,
     readArtifactPreview: readArtifactPreview,
     downloadArtifact: downloadArtifact,
+    openArtifact: openArtifact,
     shareArtifact: shareArtifact,
     triggerHaptic: triggerHaptic,
     getDevicePreferences: getDevicePreferences,

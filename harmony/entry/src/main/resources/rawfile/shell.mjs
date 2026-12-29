@@ -155,11 +155,16 @@ export function formatDownloadProgressView(event) {
   } else if (phase === 'done') {
     title = '已保存到下载';
     meta = totalBytes > 0 ? `100% · ${formatArtifactSize(totalBytes)}` : '100% · 已完成';
-    hint = '可在系统「下载」查看或直接分享';
+    hint = event.savedPath ? '可直接打开、分享或在系统「下载」查看' : '可在系统「下载」查看或直接分享';
   } else if (phase === 'error') {
     title = cancelled ? '已取消保存' : '下载失败';
     meta = cancelled ? '保存权限已取消，点击重试继续保存' : String(event.error || '下载失败，请重试');
     hint = '支持重试，不阻塞当前页面';
+  }
+  const savedPath = String(event.savedPath || '');
+  const canOpen = phase === 'done' && savedPath.startsWith('file://');
+  if (phase === 'done') {
+    hint = canOpen ? '可直接打开、分享或在系统「下载」查看' : '可在系统「下载」查看或直接分享';
   }
   return {
     phase,
@@ -168,6 +173,8 @@ export function formatDownloadProgressView(event) {
     title,
     meta,
     hint,
+    savedPath,
+    canOpen,
     canShare: phase === 'done',
     canRetry: phase === 'error',
     canClose: phase === 'done' || phase === 'error',
@@ -228,6 +235,9 @@ export function createHarmonyShellController({ bridge }) {
     unbindConsole: consoleId => bridge.revokeConsole(consoleId),
     listDownloads: consoleId => bridge.listDownloads(consoleId, { includeFiles: true }),
     downloadArtifact: (consoleId, sessionId, relPath) => bridge.downloadArtifact(consoleId, { sessionId, path: relPath }),
+    openArtifact: (uri, fileName, mimeType = '') => (typeof bridge.openArtifact === 'function'
+      ? bridge.openArtifact(mimeType ? { uri, fileName, mimeType } : { uri, fileName })
+      : Promise.resolve({ ok: false, opened: false, error: 'OPEN_ARTIFACT_UNAVAILABLE' })),
     shareArtifact: (consoleId, sessionId, relPath) => (typeof bridge.shareArtifact === 'function'
       ? bridge.shareArtifact(consoleId, { sessionId, path: relPath })
       : Promise.resolve({ ok: false, shared: false, error: '当前版本不支持分享' })),
@@ -646,6 +656,7 @@ export function mountHarmonyShellDom() {
     const hintEl = $('download-progress-hint');
     const barEl = $('download-progress-bar');
     const fillEl = $('download-progress-fill');
+    const openBtn = $('btn-download-progress-open');
     const shareBtn = $('btn-download-progress-share');
     const retryBtn = $('btn-download-progress-retry');
     const closeBtn = $('btn-download-progress-close');
@@ -655,6 +666,7 @@ export function mountHarmonyShellDom() {
     if (hintEl) hintEl.textContent = view.hint;
     if (barEl) barEl.setAttribute('aria-valuenow', String(view.percent));
     if (fillEl) fillEl.style.width = `${view.percent}%`;
+    if (openBtn) openBtn.hidden = !view.canOpen;
     if (shareBtn) shareBtn.hidden = !view.canShare;
     if (retryBtn) retryBtn.hidden = !view.canRetry;
     if (closeBtn) closeBtn.hidden = !view.canClose;
@@ -856,6 +868,27 @@ export function mountHarmonyShellDom() {
   });
   $('btn-artifact-preview-download')?.addEventListener('click', () => {
     if (previewTarget) downloadArtifactItem(previewTarget, $('artifact-preview-status'), $('btn-artifact-preview-download'));
+  });
+  $('btn-download-progress-open')?.addEventListener('click', async () => {
+    const ev = activeDownloadEvent;
+    if (!ev?.savedPath) return;
+    const openBtn = $('btn-download-progress-open');
+    const hintEl = $('download-progress-hint');
+    if (openBtn) openBtn.disabled = true;
+    try {
+      const res = await ctrl.openArtifact(ev.savedPath, ev.fileName || '');
+      if (hintEl) {
+        hintEl.textContent = res?.ok
+          ? '已调用系统应用打开'
+          : (res?.error === 'OPEN_ARTIFACT_NO_APP'
+            ? '没有找到可直接打开的应用，可点「分享」用其他应用查看'
+            : '无法直接打开，可点「分享」用其他应用查看');
+      }
+    } catch {
+      if (hintEl) hintEl.textContent = '无法直接打开，可点「分享」用其他应用查看';
+    } finally {
+      if (openBtn) openBtn.disabled = false;
+    }
   });
   $('btn-download-progress-share')?.addEventListener('click', async () => {
     const ev = activeDownloadEvent;

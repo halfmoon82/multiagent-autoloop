@@ -239,11 +239,25 @@ test('NomotoSchemeHandler：路由白名单与 desktopDevicePath 完全一致、
     readStaticAsset: rel => (rel === 'index.html' ? '<!doctype html><html lang="zh-CN"><head></head><body></body></html>' : null),
     forwardApi: async (targetPath, init) => {
       forwarded.push({ targetPath, headers: init.headers, method: init.method });
+      if (!targetPath.startsWith('/api/mobile/')) {
+        return {
+          status: 403,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ error: '应用级 VPN 中转严禁访问非 /api/mobile/* 管理路由', code: 'FORBIDDEN_PATH' }),
+        };
+      }
       if (targetPath.includes('/preview-ticket')) {
         return { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ticket: 'tkt-hm-1' }) };
       }
-      if (targetPath.startsWith('/mobile/preview?ticket=')) {
-        return { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: '<article>artifact preview</article>' };
+      if (targetPath.startsWith('/api/mobile/sessions/s1/download?path=')) {
+        const html = '<article>artifact preview</article>';
+        const buf = Buffer.from(html, 'utf8');
+        return {
+          status: 206,
+          headers: { 'content-type': 'application/octet-stream', 'content-range': `bytes 0-${buf.byteLength - 1}/${buf.byteLength}` },
+          body: html,
+          bodyBytes: new Uint8Array(buf),
+        };
       }
       if (targetPath.endsWith('/panel-frame')) {
         return { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: '<div>plugin</div>' };
@@ -300,6 +314,83 @@ test('NomotoSchemeHandler：路由白名单与 desktopDevicePath 完全一致、
   assert.equal(previewRes.status, 200);
   assert.match(previewRes.body, /artifact preview/);
   assert.match(previewRes.headers['content-security-policy'], /sandbox allow-scripts/);
+  assert.ok(!forwarded.some((f) => f.targetPath.includes('/mobile/preview')), 'HTML 预览不得再走非 /api/mobile/* 的 /mobile/preview 路径');
+});
+
+test('NomotoSchemeHandler：HTML 预览经 preview-ticket 校验后按 1MB 分块走 /api/mobile/.../download，兼容 VPN 严格路由与 20MB 上限', async () => {
+  const scheme = await importArkTsModule('harmony/entry/src/main/ets/NomotoSchemeHandler.ets');
+  const htmlHead = '<!doctype html><html><body>';
+  const htmlTail = '</body></html>';
+  const filler = 'x'.repeat(1200 * 1024);
+  const fullHtml = Buffer.from(`${htmlHead}${filler}${htmlTail}`, 'utf8');
+  const calls = [];
+  const handler = scheme.createNomotoSchemeHandler({
+    consoleId: 'c-vpn',
+    getFoldMode: () => 'inner',
+    canAccess: () => true,
+    getDeviceToken: () => 'tok-vpn-1',
+    readStaticAsset: () => null,
+    forwardApi: async (targetPath, init) => {
+      calls.push({ targetPath, method: init.method, range: init.headers?.range || '' });
+      if (!targetPath.startsWith('/api/mobile/')) {
+        return {
+          status: 403,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ error: '应用级 VPN 中转严禁访问非 /api/mobile/* 管理路由', code: 'FORBIDDEN_PATH' }),
+        };
+      }
+      if (targetPath.includes('/preview-ticket')) {
+        return { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ticket: 'tkt-big-1' }) };
+      }
+      if (targetPath.startsWith('/api/mobile/sessions/s-big/download?path=')) {
+        const m = /^bytes=(\d+)-(\d+)$/.exec(String(init.headers?.range || ''));
+        if (!m) {
+          return { status: 200, headers: { 'content-type': 'application/octet-stream' }, body: '', bodyBytes: new Uint8Array(fullHtml) };
+        }
+        const start = Number(m[1]);
+        const end = Math.min(Number(m[2]), fullHtml.byteLength - 1);
+        const slice = fullHtml.subarray(start, end + 1);
+        return {
+          status: 206,
+          headers: {
+            'content-type': 'application/octet-stream',
+            'content-range': `bytes ${start}-${end}/${fullHtml.byteLength}`,
+          },
+          body: '',
+          bodyBytes: new Uint8Array(slice),
+        };
+      }
+      return { status: 404, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ error: 'not found' }) };
+    },
+  });
+
+  // HEAD 只做票据校验，不拉取正文
+  const headRes = await handler({
+    url: 'nomoto://console/api/scheduling-sessions/s-big/preview?path=docs%2Fbig.html',
+    method: 'HEAD',
+    isMainFrame: false,
+    headers: { accept: 'text/html' },
+  });
+  assert.equal(headRes.status, 200);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].targetPath, /^\/api\/mobile\/sessions\/s-big\/preview-ticket/);
+
+  // GET 按 1MB Range 分两块取回完整 >1MB HTML
+  calls.length = 0;
+  const getRes = await handler({
+    url: 'nomoto://console/api/scheduling-sessions/s-big/preview?path=docs%2Fbig.html',
+    method: 'GET',
+    isMainFrame: false,
+    headers: { accept: 'text/html' },
+  });
+  assert.equal(getRes.status, 200);
+  assert.equal(getRes.headers['content-type'], 'text/html; charset=utf-8');
+  assert.equal(Buffer.byteLength(getRes.body, 'utf8'), fullHtml.byteLength);
+  assert.ok(getRes.body.startsWith(htmlHead) && getRes.body.endsWith(htmlTail));
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1].range, 'bytes=0-1048575');
+  assert.equal(calls[2].range, `bytes=1048576-${fullHtml.byteLength - 1}`);
+  assert.ok(calls.every((c) => c.targetPath.startsWith('/api/mobile/')), '所有转发请求都必须留在 /api/mobile/* 下');
 });
 
 test('NativeCapabilities：强制校验 isMainFrame && origin === nomoto://console，PushKit 上报 harmony 且解绑 1 秒内断流清凭据', async () => {
@@ -679,8 +770,12 @@ test('EntryAbility P1-1 端到端接线：loadContent(pages/Index)、注册 wind
       if (u.includes('/preview-ticket')) {
         return new Response(JSON.stringify({ ticket: 'tkt-e2e-1' }), { status: 200, headers: { 'content-type': 'application/json' } });
       }
-      if (u.includes('/mobile/preview?ticket=tkt-e2e-1')) {
-        return new Response('<main>preview-ok</main>', { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+      if (u.includes('/api/mobile/sessions/') && u.includes('/download?path=')) {
+        const buf = Buffer.from('<main>preview-ok</main>', 'utf8');
+        return new Response(buf, {
+          status: 206,
+          headers: { 'content-type': 'application/octet-stream', 'content-range': `bytes 0-${buf.byteLength - 1}/${buf.byteLength}` },
+        });
       }
       return new Response(JSON.stringify({ ok: true, url: u }), { status: 200, headers: { 'content-type': 'application/json' } });
     },
@@ -1786,13 +1881,14 @@ test('EntryAbility + Index.ets：下载进度实时上推壳层、不抢占全�
   const abilityMod = await importArkTsModule('harmony/entry/src/main/ets/EntryAbility.ets');
   const { buildIndexPageArkTs } = await import('../scripts/build-harmony.mjs');
 
-  for (const method of ['downloadArtifact', 'shareArtifact', 'getLatestDownloadProgress', 'clearDownloadProgress']) {
+  for (const method of ['downloadArtifact', 'openArtifact', 'shareArtifact', 'getLatestDownloadProgress', 'clearDownloadProgress']) {
     assert.ok(abilityMod.SHELL_PROXY_METHODS.includes(method), `SHELL_PROXY_METHODS 缺少 ${method}`);
   }
 
   const indexSrc = buildIndexPageArkTs();
   assert.match(indexSrc, /downloadProgress:\s*ArtifactDownloadProgressEvent \| null = null/);
   assert.match(indexSrc, /ProgressType\.Linear/, 'Index.ets 必须渲染非阻塞线性下载进度条');
+  assert.match(indexSrc, /Button\('打开'\)[\s\S]{0,600}openArtifact\(/, 'Index.ets 下载完成后必须渲染「打开」按钮并调用 openArtifact');
   assert.match(indexSrc, /onLoadIntercept[\s\S]{0,1000}downloadArtifact\(tab\.consoleId/);
   assert.match(indexSrc, /onDownloadStart[\s\S]{0,1000}downloadArtifact\(tab\.consoleId/);
 
@@ -1828,6 +1924,7 @@ test('EntryAbility + Index.ets：下载进度实时上推壳层、不抢占全�
     async remove(attr) { backingAssets.delete(Buffer.from(attr.get(2)).toString('utf8')); },
   };
   let pickerCalls = 0;
+  const openedArtifacts = [];
   const payload = new Uint8Array(1024 * 1024 + 512 * 1024);
   payload.fill(65);
   const runtime = abilityMod.createHarmonyStageRuntime({
@@ -1850,6 +1947,10 @@ test('EntryAbility + Index.ets：下载进度实时上推壳层、不抢占全�
     artifactFileOps: {
       exists: (dir, name) => writtenFiles.has(`${dir}${name}`),
       write: (dir, name, bytes) => { writtenFiles.set(`${dir}${name}`, bytes.byteLength); },
+    },
+    openArtifactImpl: async (uri, fileName, mimeType) => {
+      openedArtifacts.push({ uri, fileName, mimeType });
+      return { ok: true, opened: true, uri, fileName, mimeType };
     },
     onDownloadProgress: (ev) => { progressEvents.push(ev); },
     fetchImpl: async (url, init) => {
@@ -1891,6 +1992,16 @@ test('EntryAbility + Index.ets：下载进度实时上推壳层、不抢占全�
   assert.equal(res2.ok, true);
   assert.equal(res2.fileName, 'demo (1).html');
   assert.equal(pickerCalls, 1, '持久化下载目录 URI 复用后不应重复拉起 DocumentViewPicker');
+
+  // 下载完成后经桥直接打开已保存的 file:// URI
+  const openRes = await runtime.getShellBridge().openArtifact({ uri: res2.savedPath, fileName: res2.fileName });
+  assert.equal(openRes.ok, true);
+  assert.equal(openRes.opened, true);
+  assert.deepEqual(openedArtifacts, [{
+    uri: res2.savedPath,
+    fileName: 'demo (1).html',
+    mimeType: 'text/html',
+  }]);
 
   runtime.getShellBridge().clearDownloadProgress();
   assert.equal(runtime.getLatestDownloadProgress(), null);
