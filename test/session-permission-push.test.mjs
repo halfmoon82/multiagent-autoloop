@@ -135,14 +135,29 @@ test('P1-1 mutating 链条剥标记：add/commit/merge/stash 等段出现在 pus
   }
 });
 
-test('P1-2 refspec src 必须与 dst 同名：HEAD:main / feat:main 维持决策卡', () => {
-  for (const command of ['git push origin HEAD:main', 'git push origin feat/code:main', 'git push origin main~1:main']) {
+test('P1-2 refspec src 只允许同名或 HEAD：feat:main / main~1:main 维持决策卡，HEAD:main 携带 pushSources', () => {
+  for (const command of ['git push origin feat/code:main', 'git push origin main~1:main', 'git push origin HEAD~1:main']) {
     const result = analyzeCommand(command);
     assert.equal(result.ask, true, command);
     assert.equal(result.pushTargets, undefined, `${command} 不得带落盘标记`);
+    assert.equal(result.pushSources, undefined, `${command} 不得带源 ref 标记`);
   }
+  const headToMain = analyzeCommand('git push origin HEAD:main');
+  assert.equal(headToMain.ask, true);
+  assert.deepEqual(headToMain.pushTargets, ['main'], 'HEAD:main 保留落盘标记');
+  assert.deepEqual(headToMain.pushSources, ['HEAD'], 'HEAD:main 带上真实源 ref HEAD');
+
+  const chainedHead = analyzeCommand('git fetch origin main && git push origin HEAD:main');
+  assert.deepEqual(chainedHead.pushTargets, ['main']);
+  assert.deepEqual(chainedHead.pushSources, ['HEAD']);
+
+  const overrideHead = analyzeCommand('git -C /other/repo push origin HEAD:main');
+  assert.equal(overrideHead.pushTargets, undefined);
+  assert.equal(overrideHead.pushSources, undefined);
+
   const same = analyzeCommand('git push origin main:main');
   assert.deepEqual(same.pushTargets, ['main'], 'main:main 同名 refspec 保留标记');
+  assert.equal(same.pushSources, undefined, '同名 refspec 无需额外 pushSources');
 });
 
 test('P2-1 cd 链推出 push 目录并随裁定带出；越出工作区或 -C 覆盖即剥标记', () => {

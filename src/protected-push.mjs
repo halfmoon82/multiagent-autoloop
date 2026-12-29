@@ -30,15 +30,19 @@ const porcelainPaths = line => {
   return (arrow === -1 ? [body] : [body.slice(0, arrow), body.slice(arrow + 4)]).map(file => file.replace(/^"|"$/g, ''));
 };
 
-export async function verifyDocsOnlyPush({ cwd, targets, execGit = defaultExec } = {}) {
+export async function verifyDocsOnlyPush({ cwd, targets, sources, execGit = defaultExec } = {}) {
   if (!cwd || !Array.isArray(targets) || !targets.length) return false;
   if (!targets.every(target => PROTECTED.has(target))) return false;
+  if (sources !== undefined && (!Array.isArray(sources) || sources.length !== targets.length)) return false;
   const changed = new Set();
-  for (const branch of targets) {
+  for (let i = 0; i < targets.length; i += 1) {
+    const branch = targets[i];
+    const src = sources ? sources[i] : branch;
+    if (src !== branch && src !== 'HEAD') return false;
     try {
       // 本地分支不存在 / 没有 origin 跟踪引用 / 非 git 仓库：execGit 抛错 → fail closed。
       // --no-renames：重命名按 删除旧路径 + 新增新路径 列出，旧路径（可能是代码）同样参与判定。
-      for (const file of lines(await execGit(cwd, ['diff', '--name-only', '--no-renames', `origin/${branch}...${branch}`]))) changed.add(file);
+      for (const file of lines(await execGit(cwd, ['diff', '--name-only', '--no-renames', `origin/${branch}...${src}`]))) changed.add(file);
       // 未提交改动（不含未跟踪文件：untracked 不会被 commit 链条带进推送，除非显式 add——
       // 显式 add 后进入 index，仍会出现在 porcelain 里）。
       for (const line of porcelainLines(await execGit(cwd, ['status', '--porcelain', '--untracked-files=no']))) {
