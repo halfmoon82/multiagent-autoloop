@@ -9,6 +9,7 @@ import { parseArgs } from 'node:util';
 import { openDownloadStatsDb, renderLandingPageStats } from './lib/oss-download-stats.mjs';
 import { createOssClient, sha256Hex } from './lib/oss-logs.mjs';
 import { defaultRelayStatePath, readRelayStatsState } from './lib/relay-public-stats.mjs';
+import { defaultGithubStatsStatePath, readGithubStatsState } from './lib/github-public-stats.mjs';
 
 export const SITE_DIR = fileURLToPath(new URL('./lib/nomoto-site/', import.meta.url));
 export const SITE_FILES = ['index.html', 'en.html', 'harness.html', 'robots.txt', 'sitemap.xml', 'llms.txt'];
@@ -42,6 +43,7 @@ export function loadWebSummary(env, { now } = {}) {
       unitPricePerGb: Number(cfg.DL_EGRESS_UNIT_PRICE_CNY_PER_GB),
     });
     summary.relay = readRelayStatsState(defaultRelayStatePath(env));
+    summary.github = readGithubStatsState(defaultGithubStatsStatePath(env));
     return summary;
   } finally {
     store.close();
