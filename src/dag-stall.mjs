@@ -125,6 +125,125 @@ export function createSentStore({ file, load = true } = {}) {
   };
 }
 
+// sent only proves Hub accepted an event. Keep delivery evidence separately and outside dag-runs.
+export const DELIVERY_RECORD_LIMIT = 500;
+
+export function deliveryRecordFile(directory) {
+  return path.join(path.dirname(directory), `${path.basename(directory)}-deliveries.json`);
+}
+
+export function createDeliveryRecordStore({ file = null, load = true, now = Date.now, maxEntries = DELIVERY_RECORD_LIMIT } = {}) {
+  const records = new Map();
+  const read = () => {
+    if (!file || !existsSync(file)) return;
+    try {
+      const raw = JSON.parse(readFileSync(file, 'utf8'));
+      const source = raw?.deliveries && typeof raw.deliveries === 'object' && !Array.isArray(raw.deliveries) ? raw.deliveries : {};
+      for (const [eventId, record] of Object.entries(source)) {
+        if (eventId && record && typeof record === 'object') records.set(eventId, { ...record, eventId });
+      }
+    } catch { /* A corrupt audit file must not stop delivery; Hub IDs still deduplicate events. */ }
+  };
+  const write = () => {
+    if (!file) return;
+    mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const serializable = [...records.values()].slice(-maxEntries);
+    const tmp = `${file}.tmp-${process.pid}-${randomUUID()}`;
+    try {
+      writeFileSync(tmp, JSON.stringify({ version: 1, deliveries: Object.fromEntries(serializable.map(record => [record.eventId, record])) }, null, 2), { mode: 0o600 });
+      renameSync(tmp, file);
+    } finally { try { if (existsSync(tmp)) unlinkSync(tmp); } catch { /* ignore */ } }
+  };
+  if (load) read();
+  return {
+    get(eventId) { return records.get(eventId) || null; },
+    all() { return [...records.values()]; },
+    size() { return records.size; },
+    record(patch) {
+      const eventId = patch?.eventId;
+      if (typeof eventId !== 'string' || !eventId) return null;
+      read();
+      const prior = records.get(eventId) || {};
+      const clean = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
+      const next = { ...prior, ...clean, eventId, updatedAt: clean.updatedAt || new Date(now()).toISOString() };
+      records.set(eventId, next);
+      while (records.size > maxEntries) records.delete(records.keys().next().value);
+      write();
+      return next;
+    },
+  };
+}
+
+function numericHubEventId(result) {
+  const value = result?.event;
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function isHubRunId(value) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0;
+  return typeof value === 'string' && /^(?:[1-9]\d*)$/.test(value) && Number.isSafeInteger(Number(value));
+}
+
+function recordDeliveryEnqueued({ deliveryStore, event, result, now, log = null } = {}) {
+  if (!deliveryStore?.record || !event?.id) return null;
+  const targetSessionId = /^scheduling:([0-9a-f-]{36})$/i.exec(String(event.subject || ''))?.[1] || null;
+  try {
+    return deliveryStore.record({
+      eventId: event.id,
+      hubEventId: numericHubEventId(result),
+      subject: event.subject || null,
+      summary: String(event.summary || '').slice(0, 160),
+      project: event._wakeMeta?.project || null,
+      targetSessionId,
+      enqueued: true,
+      consumed: false,
+      sessionWritten: false,
+      updatedAt: new Date(now()).toISOString(),
+    });
+  } catch (error) {
+    log?.(`[dag-delivery] 投递记录持久化失败 ${event.id}：${error.message}`);
+    return null;
+  }
+}
+
+// Hub 接收事件不等于 worker 已接单。只有读回事件中的 run 才记 consumed；
+// 会话回执只经同项目的续接链写入，不能核实归属就保留待对账状态。
+export async function reconcileDeliveryRecords({ deliveryStore, readStatus, schedulingSessions = null, now = Date.now, log = null } = {}) {
+  if (!deliveryStore?.all) return { consumed: [], sessionWritten: [], errors: [] };
+  const result = { consumed: [], sessionWritten: [], errors: [] };
+  for (const record of deliveryStore.all()) {
+    if (!record?.enqueued || (record.consumed && record.sessionWritten)) continue;
+    let current = record;
+    if (!current.consumed && Number.isSafeInteger(current.hubEventId) && typeof readStatus === 'function') {
+      try {
+        const status = await readStatus(current.hubEventId);
+        const routed = Array.isArray(status?.runs) && status.runs.some(run => run && isHubRunId(run.run));
+        if (routed) {
+          current = deliveryStore.record({ eventId: current.eventId, consumed: true, consumedAt: new Date(now()).toISOString() });
+          result.consumed.push(current.eventId);
+        }
+      } catch (error) {
+        result.errors.push(String(current.eventId) + '：' + error.message);
+        continue;
+      }
+    }
+    if (!current?.consumed || current.sessionWritten || !current.targetSessionId || !current.project
+      || typeof schedulingSessions?.deliverDagMessage !== 'function') continue;
+    try {
+      const delivered = await schedulingSessions.deliverDagMessage(current.targetSessionId, {
+        text: 'DAG 唤醒已由中台接单（事件 ' + current.eventId + '）。' + (current.summary || '请查看本轮 DAG 状态。'),
+        deliveryKey: 'dag-delivery:' + current.eventId,
+        at: new Date(now()).toISOString(),
+      }, { project: current.project });
+      if (delivered?.delivered) {
+        current = deliveryStore.record({ eventId: current.eventId, sessionWritten: true, sessionWrittenAt: new Date(now()).toISOString(), targetSessionId: delivered.targetSessionId || current.targetSessionId });
+        result.sessionWritten.push(current.eventId);
+      }
+    } catch (error) { result.errors.push(String(current.eventId) + '：' + error.message); }
+  }
+  return result;
+}
+
 // 错误原文可能带 URL 凭据、GitHub token 或 API key；进中台前抹掉。
 export function redactError(text) {
   return String(text ?? '')
@@ -783,6 +902,7 @@ export function buildProgressEvent(rootRun, snapshot, options = {}) {
   Object.defineProperty(event, '_wakeMeta', {
     value: {
       runId: rootRun.runId,
+      project: rootRun.project || null,
       kind: 'progress',
       reason,
       signals: recordedSignals.length ? recordedSignals : [{ nodeId: nodes[0] || ROOT_NODE, reason, signature: null }],
@@ -802,6 +922,7 @@ export function createProgressNotifier({
   wakeHistory = null,
   getRuns = null,
   now = Date.now,
+  deliveryStore = null,
 } = {}) {
   return async (rootRun, snapshot) => {
     if (!snapshot?.progress?.length) return;
@@ -818,8 +939,9 @@ export function createProgressNotifier({
     });
     if (sent.has(event.id)) return;
     try {
-      await post(event);
+      const response = await post(event);
       sent.add(event.id);
+      recordDeliveryEnqueued({ deliveryStore, event, result: response, now, log });
       if (wakeHistory?.record && event._wakeMeta) {
         const at = new Date(now()).toISOString();
         for (const sig of event._wakeMeta.signals) {
@@ -933,6 +1055,7 @@ export function buildStallEvent(stall, now = Date.now(), options = {}) {
   Object.defineProperty(event, '_wakeMeta', {
     value: {
       runId: stall.runId,
+      project: stall.project || null,
       nodeId: stall.nodeId,
       kind: 'stall',
       reason: current.label || safeError,
@@ -959,6 +1082,8 @@ export async function sweepDagStalls({
   isSessionLive = null,
   wakeHistory = null,
   patchWaitGraceMs = undefined,
+  deliveryStore = null,
+  log = null,
 } = {}) {
   const result = { posted: [], errors: [] };
   const rootsById = new Map();
@@ -995,10 +1120,11 @@ export async function sweepDagStalls({
     });
     if (sent.has(event.id) || cooled(item.runId)) return;
     try {
-      await post(event);
+      const response = await post(event);
       sent.add(event.id);
       result.posted.push(event.id);
       lastWoke.set(item.runId, now);
+      recordDeliveryEnqueued({ deliveryStore, event, result: response, now: () => now, log });
       if (historyStore?.record && event._wakeMeta) {
         historyStore.record({
           eventId: event.id,
@@ -1036,6 +1162,7 @@ export function createDagStallSweeper({ config, directory = path.join(config.roo
   // sent 与唤醒历史持久化到 dag-runs 旁的文件；服务重启不重投、退回路径保留近期唤醒前情。
   const sentStore = sent || createSentStore({ file: wakeSentFile(directory) });
   const historyStore = wakeHistory || createWakeHistoryStore({ file: wakeHistoryFile(directory) });
+  const deliveryStore = createDeliveryRecordStore({ file: deliveryRecordFile(directory) });
   const post = event => hub(config, '/v1/events', { method: 'POST', body: event, auth: 'source' });
   const hasHub = Boolean(config?.hubUrl);
   const readHubEvent = hasHub ? eventNo => hub(config, `/v1/events/${encodeURIComponent(eventNo)}`, { auth: 'source' }) : null;
@@ -1047,6 +1174,8 @@ export function createDagStallSweeper({ config, directory = path.join(config.roo
     if (running) return;
     running = true;
     try {
+      const deliveries = await reconcileDeliveryRecords({ deliveryStore, readStatus: readHubEvent, schedulingSessions, log });
+      if (deliveries.errors.length) log(`[dag-delivery] 对账失败：${deliveries.errors.join('；')}`);
       if (selfHeal) {
         try {
           await sweepDagSelfHeal({
@@ -1067,7 +1196,7 @@ export function createDagStallSweeper({ config, directory = path.join(config.roo
       const result = await sweepDagStalls({
         runs: await store.readRuns(), post, sent: sentStore, thresholdMs, directory, lastWoke,
         workerActivity: workerProbe, runtimeRoot: config?.root || null,
-        schedulingSessions, isSessionLive, wakeHistory: historyStore,
+        schedulingSessions, isSessionLive, wakeHistory: historyStore, deliveryStore, log,
       });
       for (const id of result.posted) log(`[dag-stall] 已唤醒调度会话：${id}`);
       if (result.errors.length) log(`[dag-stall] 投递失败（下轮重试）：${result.errors.join('；')}`);

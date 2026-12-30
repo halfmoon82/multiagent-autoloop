@@ -2860,6 +2860,38 @@ ${manifest}`;
     return { delivered: true, live: true, idempotent: false };
   }
 
+  // DAG 唤醒回执只写入仍存活、且与授权会话同项目的续接链。不能确认归属时宁可不写，
+  // 避免把后台链路消息送进另一个项目或已经关闭的会话。
+  async deliverDagMessage(id, message, { project = null } = {}) {
+    const originId = String(id || '').trim();
+    const expectedProject = String(project || '').trim();
+    if (!originId || !expectedProject) return { delivered: false, live: false, idempotent: false };
+    const isLive = record => Boolean(record
+      && (record.kind || 'scheduling') === 'scheduling'
+      && record.project === expectedProject
+      && !record.closed
+      && !['closing', 'closed', 'error'].includes(record.status));
+    const descendsFrom = record => {
+      const seen = new Set();
+      let current = record;
+      while (current?.id && !seen.has(current.id)) {
+        if (current.id === originId) return true;
+        seen.add(current.id);
+        const prior = String(current.continuedFrom || '').trim();
+        if (!prior) return false;
+        if (prior === originId) return true;
+        current = this.sessions.get(prior) || null;
+      }
+      return false;
+    };
+    const target = [...this.sessions.values()]
+      .filter(record => isLive(record) && descendsFrom(record))
+      .sort((a, b) => Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || ''))[0];
+    if (!target) return { delivered: false, live: false, idempotent: false };
+    const result = await this.deliverCloseoutMessage(target.id, message);
+    return { ...result, targetSessionId: target.id };
+  }
+
   // 重叠轮次的快照只能证明文件变动，已完成的编辑回报才能证明归属。
   #beginArtifactTurn(record, turnNumber = null) {
     if (!record?.cwd) return;
