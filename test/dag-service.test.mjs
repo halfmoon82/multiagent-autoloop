@@ -839,15 +839,18 @@ test('#1381 & #1491 后台 202 建链失败唤醒：孤儿会话先补建活动�
   const contEvents = [];
   let releaseCont;
   const contGate = new Promise(resolve => { releaseCont = resolve; });
+  const contReadRuns = () => [];
   const contStore = {
     ...store, directory: path.join(base, 'dag-runs-cont'),
-    listRuns: () => [], readRuns: async () => { await contGate; return []; },
+    listRuns: () => [], readRuns: contReadRuns,
     createRun: () => { throw new Error('mirror sync error'); },
   };
   const contService = createDagService({
     root: base, store: contStore, schedulingSessions: manager,
     postSchedulingEvent: async ev => { contEvents.push(ev); }, log() {},
   });
+  // Keep construction synchronous, then gate the background 202 path.
+  contStore.readRuns = async () => { await contGate; return []; };
   await createDagBounded({
     root: base, dagService: contService, dagCreateWaitMs: 10,
     schedulingSessions: manager, postSchedulingEvent: async ev => { contEvents.push(ev); },
