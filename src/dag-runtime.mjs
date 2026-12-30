@@ -36,6 +36,10 @@ import { collectUnpricedReasons } from '../mobile/src/core/billing.mjs';
 export { dagEventType } from './dag-routing.mjs';
 
 export const MIN_POLL_MS = 5000;
+// 单根 DAG 的控制器可能因大型 Git 操作或外部验证停滞。到期只隔离本根：
+// 不取消未完成操作、不释放槽位，也不启动第二个 tick。
+export const ROOT_TICK_TIMEOUT_MS = 60_000;
+export const ROOT_TICK_START_GRACE_MS = 100;
 const HUB_STATES = new Set(['queued', 'claimed', 'unknown', 'done', 'nothing', 'cancelled']);
 const msg = error => String(error?.message || error).replace(/[\r\n]+/g, ' ');
 
@@ -1393,12 +1397,14 @@ function loadOrInitFinalReportCutoff({ mode = 'auto', baseDir, roots, store, con
   return { activatedAtMs, skippedRunIds };
 }
 
-// 启动接线：发现全部未终结 DAG，逐个恢复控制器并以有界频率轮询。单 DAG 单写入者（进程锁 + 本进程 in-flight 守卫）。
+// 启动接线：发现全部未终结 DAG，独立恢复控制器并以有界频率轮询。单 DAG 单写入者（进程锁 + 本进程 in-flight 守卫）。
 export function startDagControllers({ config, store, directory = path.join(config.root, 'dag-runs'), intervalMs = 15000, log = console.error, build = createDagRuntime, request = hubRequest, setIntervalFn = setInterval, clearIntervalFn = clearInterval, deliverFinalReport = deliverDagFinalReport, deliverMessage = null, schedulingSessions = null, finalReportCutoff = 'auto', ...rest } = {}) {
   const runStore = store || createRunStore({ directory });
   const controllers = new Map(); // rootRunId → { ctl, lock } | { pending:true }
   let inflight = null; let stopped = false; let pendingRerun = false;
   const every = Math.max(MIN_POLL_MS, Number(intervalMs) || MIN_POLL_MS);
+  const rootTickTimeoutMs = Number.isFinite(Number(rest.rootTickTimeoutMs)) && Number(rest.rootTickTimeoutMs) > 0
+    ? Number(rest.rootTickTimeoutMs) : ROOT_TICK_TIMEOUT_MS;
   // sent 持久化：重启后同批状态变化不重复投递。与卡住巡检共用同一去重表与唤醒历史文件。
   const runsDir = runStore.directory || directory;
   const progressSent = rest.progressSent || createSentStore({ file: wakeSentFile(runsDir) });
@@ -1423,12 +1429,18 @@ export function startDagControllers({ config, store, directory = path.join(confi
   });
 
   async function adopt(rootRun) {
-    if (controllers.has(rootRun.runId)) return;
-    controllers.set(rootRun.runId, { pending: true });
+    const existing = controllers.get(rootRun.runId);
+    if (existing) return existing;
+    const held = { pending: true, pendingTick: false };
+    controllers.set(rootRun.runId, held);
     const lock = acquireControllerLock({ directory: runStore.directory || directory, runId: rootRun.runId });
     if (!lock.acquired) { controllers.delete(rootRun.runId); return; }
-    try { controllers.set(rootRun.runId, { lock, ctl: await build({ rootRun, config, store: runStore, request, onVerifySettled: () => { void tickOnce(); }, ...rest }) }); }
-    catch (error) { lock.release(); controllers.delete(rootRun.runId); log(`[dag] 恢复控制器失败 ${rootRun.runId}：${msg(error)}`); }
+    try {
+      held.lock = lock;
+      held.ctl = await build({ rootRun, config, store: runStore, request, onVerifySettled: () => { void tickOnce(); }, ...rest });
+      delete held.pending;
+      return held;
+    } catch (error) { lock.release(); controllers.delete(rootRun.runId); log(`[dag] 恢复控制器失败 ${rootRun.runId}：${msg(error)}`); }
   }
 
   // DAG 终结（done/cancelled）后回收它的槽位 worktree：每个进程每条 run 只回收一次；
@@ -1463,17 +1475,20 @@ export function startDagControllers({ config, store, directory = path.join(confi
     }
   }
 
-  // Coalesce overlapping wakeups, but do not lose one received during an in-flight tick.
+  // Coalesce overlapping scans, but a slow root is tracked by its own promise and does
+  // not keep this scan in flight. A wake during a root tick is retained on that root.
   const tickOnce = () => {
     if (stopped) return Promise.resolve();
     if (inflight) { pendingRerun = true; return inflight; }
     pendingRerun = false;
-    // Install the guard before runOnce invokes synchronous hooks that may wake us again.
     inflight = Promise.resolve().then(async () => {
       try {
-        while (!stopped) { await runOnce(); if (!pendingRerun) break; pendingRerun = false; }
-      }
-      finally { inflight = null; }
+        while (!stopped) {
+          await runOnce();
+          if (!pendingRerun) break;
+          pendingRerun = false;
+        }
+      } finally { inflight = null; }
     });
     return inflight;
   };
@@ -1498,35 +1513,68 @@ export function startDagControllers({ config, store, directory = path.join(confi
           now: rest.now || Date.now,
         });
       }
-      for (const rootRun of roots) {
+      const advanceRoot = async rootRun => {
         if (stopped) return;
         if (isTerminal(rootRun.status)) {
-          const held = controllers.get(rootRun.runId); held?.lock?.release(); controllers.delete(rootRun.runId);
+          const held = controllers.get(rootRun.runId);
+          // 正在执行的控制器不能安全地提前释放锁或删除引用。终态收口留给它完成后的下一轮。
+          if (held?.tickPromise) return;
+          held?.lock?.release(); controllers.delete(rootRun.runId);
           await pruneSlots(rootRun);
           await ensureFinalReport(rootRun);
-          continue;
+          return;
         }
-        await adopt(rootRun);
-        const held = controllers.get(rootRun.runId);
-        if (!held?.ctl) continue;
-        try {
-          const snap = await held.ctl.tick();
+        const held = await adopt(rootRun);
+        if (!held?.ctl) {
+          if (held) held.pendingTick = true;
+          return;
+        }
+        if (held.tickPromise) {
+          held.pendingTick = true;
+          return Promise.race([held.tickPromise, new Promise(resolve => setTimeout(resolve, ROOT_TICK_START_GRACE_MS))]);
+        }
+        held.tickPromise = Promise.resolve().then(async () => {
+          try {
+            do {
+              held.pendingTick = false;
+              const snap = await held.ctl.tick();
           // 心跳：每轮推进成功后刷新本 run 控制器锁文件的 mtime。dag-stall 靠它判断控制器是否停摆——
           // tick 是单飞的，某一步挂住就再也不会写 publish，界面上只看到节点不动（2026-12-04 事故）。
-          try { if (held.lock?.file) { const stamp = new Date(); utimesSync(held.lock.file, stamp, stamp); } }
-          catch { /* 心跳刷新失败不影响推进，由巡检按旧心跳报警 */ }
-          let latestRoot = null;
-          try { latestRoot = runStore.getRun(rootRun.runId); } catch { latestRoot = null; }
+            try { if (held.lock?.file) { const stamp = new Date(); utimesSync(held.lock.file, stamp, stamp); } }
+            catch { /* 心跳刷新失败不影响推进，由巡检按旧心跳报警 */ }
+            let latestRoot = null;
+            try { latestRoot = runStore.getRun(rootRun.runId); } catch { latestRoot = null; }
           // tick 已持久化后再叫醒：优先投递存活 authorizationBasis 调度会话，重复事件 ID 去重。
-          if (snap?.progress?.length) {
-            try { await notifyProgress(latestRoot || rootRun, snap); }
-            catch (error) { log(`[dag-progress] 唤醒投递失败 ${rootRun.runId}：${msg(error)}`); }
+            if (snap?.progress?.length) {
+              try { await notifyProgress(latestRoot || rootRun, snap); }
+              catch (error) { log(`[dag-progress] 唤醒投递失败 ${rootRun.runId}：${msg(error)}`); }
+            }
+              if (latestRoot && isTerminal(latestRoot.status)) {
+                await ensureFinalReport(latestRoot, { liveTransition: true });
+              }
+            } while (held.pendingTick && !stopped && controllers.get(rootRun.runId) === held);
+          } catch (error) { log(`[dag] tick 失败 ${rootRun.runId}：${msg(error)}`); }
+          finally {
+            if (controllers.get(rootRun.runId) !== held) return;
+            delete held.tickPromise;
+            delete held.pendingTick;
           }
-          if (latestRoot && isTerminal(latestRoot.status)) {
-            await ensureFinalReport(latestRoot, { liveTransition: true });
+        });
+        // A timeout is an observation, not a scheduling barrier. Waiting for it here would
+        // keep the global scan in flight and starve healthy roots for the entire timeout.
+        held.tickTimeoutTimer = setTimeout(() => {
+          if (controllers.get(rootRun.runId) === held && held.tickPromise) {
+            log(`[dag] 根链 tick 超时隔离 ${rootRun.runId}：${rootTickTimeoutMs}ms；保留锁和槽位，等待原操作完成`);
           }
-        } catch (error) { log(`[dag] tick 失败 ${rootRun.runId}：${msg(error)}`); }
-      }
+        }, rootTickTimeoutMs);
+        held.tickTimeoutTimer?.unref?.();
+        held.tickPromise.finally(() => {
+          if (held.tickTimeoutTimer) clearTimeout(held.tickTimeoutTimer);
+          delete held.tickTimeoutTimer;
+        }).catch(() => {});
+        return Promise.race([held.tickPromise, new Promise(resolve => setTimeout(resolve, ROOT_TICK_START_GRACE_MS))]);
+      };
+      await Promise.all(roots.map(advanceRoot));
     } catch (error) { log(`[dag] 轮询异常：${msg(error)}`); }
   }
 

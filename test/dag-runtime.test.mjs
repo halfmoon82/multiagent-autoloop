@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { createController } from '../src/dag-controller.mjs';
-import { createBlockedEvidence, createDagCardChannel, createHubAdapter, createDagRuntime, dagEventType, defaultRunTests, deliverDagFinalReport, mergeHubCards, startDagControllers, MIN_POLL_MS, authorizationSessionId, isSchedulingSessionLive } from '../src/dag-runtime.mjs';
+import { createBlockedEvidence, createDagCardChannel, createHubAdapter, createDagRuntime, dagEventType, defaultRunTests, deliverDagFinalReport, mergeHubCards, startDagControllers, MIN_POLL_MS, ROOT_TICK_TIMEOUT_MS, authorizationSessionId, isSchedulingSessionLive } from '../src/dag-runtime.mjs';
 import { designContractDigest } from '../src/design-baseline.mjs';
 import { ensureMirror } from '../src/dag-mirror.mjs';
 import { buildRules } from '../src/platform-models.mjs';
@@ -275,6 +275,47 @@ test('overlapping tickOnce calls coalesce into a trailing run, including calls d
   await mgr.tickOnce();
   assert.equal(ticks, 3);
   assert.equal(maxActive, 1);
+});
+
+test('startDagControllers：慢根链超时隔离后其它根链仍推进，且不重入慢根链', { timeout: 1000 }, async t => {
+  assert.equal(ROOT_TICK_TIMEOUT_MS, 60_000);
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-root-isolation-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') });
+  const slow = mkRoot(store, '/slow-project');
+  const fast = mkRoot(store, '/fast-project');
+  const slowStarted = Promise.withResolvers();
+  const fastTicked = Promise.withResolvers();
+  const isolated = Promise.withResolvers();
+  let releaseSlow; let slowTicks = 0; let fastTicks = 0;
+  const logs = [];
+  const mgr = startDagControllers({
+    config: { root: dir }, store, request: async () => ({}), rootTickTimeoutMs: 20, log: line => { logs.push(line); if (line.includes('超时隔离')) isolated.resolve(); },
+    setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
+    build: async ({ rootRun }) => ({ async tick() {
+      if (rootRun.runId === slow.runId) {
+        slowTicks++; slowStarted.resolve();
+        await new Promise(resolve => { releaseSlow = resolve; });
+        return;
+      }
+      fastTicks++; fastTicked.resolve();
+    } }),
+  });
+  try {
+    await slowStarted.promise;
+    await fastTicked.promise;
+    // A later controller pass must proceed while the slow root remains in flight.
+    await mgr.tickOnce();
+    await mgr.tickOnce();
+    await isolated.promise;
+    assert.equal(slowTicks, 1, '超时根链仍在运行时不得重入');
+    assert.equal(fastTicks, 3, '慢根链未完成时，其它根链仍须按每轮继续推进');
+    assert.doesNotThrow(() => statSync(path.join(store.directory, `${slow.runId}.controller.lock`)), '隔离不释放慢根链控制器锁');
+    assert.ok(logs.some(line => line.includes(slow.runId) && line.includes('超时隔离')));
+  } finally {
+    releaseSlow?.();
+    mgr.stop();
+  }
 });
 
 test('startDagControllers：启动恢复未终结 DAG、有界频率、重复 tick 幂等、终结后释放', async () => {
