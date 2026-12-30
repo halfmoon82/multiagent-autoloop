@@ -6,8 +6,11 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { promisify } from 'node:util';
 import { createController, HUB_TERMINAL, verificationTail } from './dag-controller.mjs';
+import { extractApprovedShaFromComments } from './dag-controller.mjs';
 import { createGhAdapter } from './dag-gh.mjs';
+import { repoFromRemote } from './pr-review-chain.mjs';
 import { acquireControllerLock } from './dag-lock.mjs';
 import { createPublisher } from './dag-publish.mjs';
 import { ROOT_NODE, belongsToRoot, createRunStore, isTerminal, RECEIPT_DIAG_CATEGORIES, redactDiagText } from './dag-run.mjs';
@@ -20,6 +23,8 @@ import { createSharedDeps } from './dag-deps.mjs';
 import * as wip from './dag-wip.mjs';
 import { hubRequest } from './hub.mjs';
 import { verifyDesign as defaultVerifyDesign } from './design-verify.mjs';
+import { designContractDigest } from './design-baseline.mjs';
+import { normalizeProjectPath } from './dag.mjs';
 import { ensureMirror } from './dag-mirror.mjs';
 import { loadEnabledTiers } from './dag-tier.mjs';
 import { createCrossPlatformApproachChooser, NO_CROSS_PLATFORM_ROUTE, NO_CROSS_PLATFORM_SAME_TIER } from './dag-approach.mjs';
@@ -36,6 +41,10 @@ import { collectUnpricedReasons } from '../mobile/src/core/billing.mjs';
 export { dagEventType } from './dag-routing.mjs';
 
 export const MIN_POLL_MS = 5000;
+const execFileAsync = promisify(execFile);
+const COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+const GITHUB_PR_URL = new RegExp('^https://github\\.com/([^/]+/[^/]+)/pull/(\\d+)$');
+const GITHUB_ISSUE_URL = new RegExp('^https://github\\.com/([^/]+/[^/]+)/issues/(\\d+)$');
 // 单根 DAG 的控制器可能因大型 Git 操作或外部验证停滞。到期只隔离本根：
 // 不取消未完成操作、不释放槽位，也不启动第二个 tick。
 export const ROOT_TICK_TIMEOUT_MS = 60_000;
@@ -329,6 +338,76 @@ export function sharedDepsFor(root, options = {}) {
   return sharedDepsByRoot.get(root);
 }
 
+function githubPrIdentity(prUrl, root) {
+  const match = GITHUB_PR_URL.exec(String(prUrl || ''));
+  const repo = repoFromRemote(root?.remoteUrl);
+  if (!match || !repo || match[1] !== repo) throw new Error('PR URL 不属于 DAG 冻结的 GitHub remote');
+  return { repo, number: match[2] };
+}
+
+function githubIssueIdentity(issueUrl, root) {
+  const match = GITHUB_ISSUE_URL.exec(String(issueUrl || ''));
+  const repo = repoFromRemote(root?.remoteUrl);
+  if (!match || !repo || match[1] !== repo) throw new Error('Issue URL 不属于 DAG 冻结的 GitHub remote');
+  return { repo, number: match[2] };
+}
+
+async function ghJson(cwd, args) {
+  const { stdout } = await execFileAsync('gh', args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  try { return JSON.parse(stdout); } catch { throw new Error('GitHub CLI 返回不是合法 JSON'); }
+}
+
+async function ghPaginatedJson(cwd, endpoint) {
+  const { stdout } = await execFileAsync('gh', ['api', '--paginate', '--slurp', endpoint], { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  let pages;
+  try { pages = JSON.parse(stdout); } catch { throw new Error('GitHub CLI 分页返回不是合法 JSON'); }
+  if (!Array.isArray(pages) || pages.some(page => !Array.isArray(page))) throw new Error('GitHub CLI 分页返回不是文件列表');
+  return pages.flat();
+}
+
+function createExternalDeliveryInspectors({ rootRun, rt, publisher, verifyDesign, store, baseRef }) {
+  const inspectExternalDelivery = async ({ root, prUrl }) => {
+    const { repo, number } = githubPrIdentity(prUrl, root);
+    const value = await ghJson(root.mirrorPath, ['pr', 'view', number, '-R', repo, '--json', 'url,state,headRefOid,baseRefName,mergeCommit,mergedAt,comments']);
+    const headSha = String(value?.headRefOid || '').trim();
+    const mergeCommit = String(value?.mergeCommit?.oid || '').trim();
+    if (value?.url !== prUrl || value?.state !== 'MERGED' || value?.baseRefName !== root.baseBranch || !COMMIT_SHA.test(headSha) || !COMMIT_SHA.test(mergeCommit)) {
+      throw new Error('PR 未满足冻结 remote、目标分支或已合入提交要求');
+    }
+    const reviewedHeadSha = extractApprovedShaFromComments(value.comments, headSha, { merged: true, mergedAt: value.mergedAt });
+    if (reviewedHeadSha !== headSha) throw new Error('PR 缺少同一 head 的独立审阅证据');
+    await publisher.baseline();
+    await rt.git(rt.project, ['merge-base', '--is-ancestor', mergeCommit, baseRef]);
+    const files = (await ghPaginatedJson(root.mirrorPath, `repos/${repo}/pulls/${number}/files?per_page=100`)).map(file => normalizeProjectPath(file?.filename));
+    if (!files?.length) throw new Error('PR 缺少可信改动文件清单');
+    return { merged: true, prNumber: Number(number), headSha, mergeCommit, reviewedHeadSha, mergedAt: value.mergedAt || null, files };
+  };
+  const verifyExternalDesign = async ({ root, node, nodeId, commit }) => {
+    if (typeof verifyDesign !== 'function') throw new Error('设计 verifier 不可用');
+    const contract = node.contract?.design;
+    if (!contract || !root.designBaseline) throw new Error('设计节点缺少冻结设计基线');
+    const evidenceDir = path.join(store.directory, 'design-evidence', root.runId, nodeId, 'external', commit);
+    const result = await verifyDesign({ nodeId, project: root.mirrorPath, commit, designBaseline: root.designBaseline, contract, evidenceDir });
+    const evidence = result?.evidence;
+    const contractDigest = designContractDigest({ designDigest: root.designBaseline.designDigest, contract });
+    if (result?.ok !== true || result?.status !== 'pass' || !evidence
+      || evidence.commit !== commit || evidence.designDigest !== root.designBaseline.designDigest
+      || evidence.contractDigest !== contractDigest || evidence.verifierOk !== true
+      || !Array.isArray(evidence.checks) || evidence.checks.some(check => check?.ok !== true)
+      || (Array.isArray(evidence.knownDeviations) && evidence.knownDeviations.length)) {
+      throw new Error('冻结设计验证未产生当前提交的完整通过证据');
+    }
+    return { ok: true, evidence, identity: { source: 'external-delivery-reconciliation', commit, designDigest: evidence.designDigest, contractDigest, status: 'pass' } };
+  };
+  const inspectIntegrationReview = async ({ root, issueUrl }) => {
+    const { repo, number } = githubIssueIdentity(issueUrl, root);
+    const value = await ghJson(root.mirrorPath, ['issue', 'view', number, '-R', repo, '--json', 'url,state,closedAt']);
+    if (value?.url !== issueUrl || value?.state !== 'CLOSED' || !value?.closedAt) throw new Error('整合审阅 Issue 尚未由可信 GitHub 状态确认关闭');
+    return { closed: true, closedAt: value.closedAt };
+  };
+  return { inspectExternalDelivery, verifyExternalDesign, inspectIntegrationReview };
+}
+
 // /v1/state 的 cards 只含未结案（open）卡片，主人已经答复的卡片落在 recentCards（state=done）
 // ——2026-12-17 苏州话链 t4-smoke-verify 事故：控制器只读 cards，owner-decision 停靠等不到答复，
 // 节点只能干等到远期 dueAt 或人工 revive（主人答复后整条链静默停住）。两段并集去重，同 id 以 cards 段为准。
@@ -351,7 +430,8 @@ export async function createDagRuntime({ rootRun, config, store, request = hubRe
   const hub = createHubAdapter({ config, request, project: rootRun.project });
   const baseRef = rootRun.baseBranch ? `refs/heads/${rootRun.baseBranch}` : 'origin/main';
   const cards = createDagCardChannel({ config, request });
-  return createController({ store, rootRunId: rootRun.runId, hub, rt, wip, publisher, baseRef, now, chooseApproach, blockedEvidence: createBlockedEvidence({ request, config }), cards, onVerifySettled });
+  const externalInspectors = createExternalDeliveryInspectors({ rootRun, rt, publisher, verifyDesign, store, baseRef });
+  return createController({ store, rootRunId: rootRun.runId, hub, rt, wip, publisher, baseRef, now, chooseApproach, blockedEvidence: createBlockedEvidence({ request, config }), cards, onVerifySettled, ...externalInspectors });
 }
 
 // hub.db 投影里 options 是 JSON 字符串，/v1/state 的 cardView 则是数组；对齐供 ownerAnswer 按 choice 取选项文案。
@@ -1781,7 +1861,7 @@ export function startDagControllers({ config, store, directory = path.join(confi
         if (isTerminal(rootRun.status)) {
           const held = controllers.get(rootRun.runId);
           // 正在恢复或执行的控制器不能安全地提前释放锁或删除引用。终态收口留给它完成后的下一轮。
-          if (held?.tickPromise || held?.adoptPromise) return;
+          if (held?.tickPromise || held?.adoptPromise || held?.reconcilePromise) return;
           held?.lock?.release(); controllers.delete(rootRun.runId);
           let cleanup = terminalTasks.get(rootRun.runId);
           if (!cleanup) {
@@ -1808,6 +1888,10 @@ export function startDagControllers({ config, store, directory = path.join(confi
           }
         }
         if (!held.ctl) return;
+        if (held.reconcilePromise) {
+          held.pendingTick = true;
+          return waitGrace(held.reconcilePromise);
+        }
         if (held.tickPromise) {
           held.pendingTick = true;
           return waitGrace(held.tickPromise);
@@ -1831,7 +1915,7 @@ export function startDagControllers({ config, store, directory = path.join(confi
               if (latestRoot && isTerminal(latestRoot.status)) {
                 await ensureFinalReport(latestRoot, { liveTransition: true });
               }
-            } while (held.pendingTick && !stopped && controllers.get(rootRun.runId) === held);
+            } while (held.pendingTick && !held.reconcilePromise && !stopped && controllers.get(rootRun.runId) === held);
           } catch (error) { log(`[dag] tick 失败 ${rootRun.runId}：${msg(error)}`); }
           finally {
             if (controllers.get(rootRun.runId) !== held) return;
@@ -1860,8 +1944,39 @@ export function startDagControllers({ config, store, directory = path.join(confi
   const timer = setIntervalFn(() => { tickOnce(); }, every);
   timer?.unref?.();
   tickOnce();
+  async function reconcileDelivery(rootRunId, input) {
+    if (stopped) throw new Error('DAG 控制器已停止');
+    const root = runStore.getRun(rootRunId);
+    if (!root || root.nodeId !== ROOT_NODE) throw new Error('DAG 根运行不存在');
+    if (isTerminal(root.status)) throw new Error('DAG 已终结，不能再对账');
+    const held = startAdopt(root);
+    if (!held) throw new Error('DAG 控制器不可用');
+    if (held.reconcilePromise) throw new Error('DAG 外部交付对账正在进行');
+    // Reserve before waiting for an existing tick. A normal polling pass can then only
+    // retain pendingTick; it cannot start a second writer in this interval.
+    held.reconcilePromise = Promise.resolve().then(async () => {
+      if (held.adoptPromise) await held.adoptPromise;
+      if (stopped || controllers.get(rootRunId) !== held || !held.ctl) throw new Error('DAG 控制器不可用');
+      if (held.tickPromise) await held.tickPromise;
+      const current = runStore.getRun(rootRunId);
+      if (isTerminal(current.status)) throw new Error('DAG 已终结，不能再对账');
+      held.tickPromise = Promise.resolve().then(() => held.ctl.reconcileDelivery(input));
+      try { return await held.tickPromise; } finally {
+        if (controllers.get(rootRunId) === held) delete held.tickPromise;
+      }
+    });
+    try { return await held.reconcilePromise; } finally {
+      if (controllers.get(rootRunId) === held) {
+        delete held.reconcilePromise;
+        const pending = held.pendingTick;
+        delete held.pendingTick;
+        if (pending && !stopped) void tickOnce();
+      }
+    }
+  }
   return {
     tickOnce,
+    reconcileDelivery,
     stop() {
       stopped = true;
       clearIntervalFn(timer);

@@ -78,6 +78,23 @@ test('POST cancel 写取消请求，控制器据此推进；取消不存在的 r
   } finally { await close(t.server); }
 });
 
+test('POST reconcile-delivery 只转交受限证据标识，未接线或越权字段拒绝', async () => {
+  const t = setup(); const url = await listen(t.server);
+  try {
+    const root = await (await post(url, '/api/dag-runs', t.payload())).json();
+    const endpoint = `/api/dag-runs/${root.runId}/reconcile-delivery`;
+    const body = { deliveries: [{ nodeId: 'a', prUrl: 'https://github.com/org/repo/pull/1' }] };
+    assert.equal((await post(url, endpoint, JSON.stringify(body))).status, 503);
+    assert.equal((await post(url, endpoint, JSON.stringify({ ...body, state: 'accepted' }))).status, 400);
+    let received = null;
+    t.server.setDagControllers({ reconcileDelivery: async (runId, input) => { received = { runId, input }; return { ok: true }; } });
+    const response = await post(url, endpoint, JSON.stringify(body));
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { ok: true });
+    assert.deepEqual(received, { runId: root.runId, input: body });
+  } finally { await close(t.server); }
+});
+
 // 在根 run 下造一个占用槽位的节点 run。
 const seed = async (t, url, patch) => {
   const root = await (await post(url, '/api/dag-runs', t.payload())).json();

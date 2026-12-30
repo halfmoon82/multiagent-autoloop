@@ -1,6 +1,6 @@
 // DAG 控制器：无模型，每次 tick 读 run.json → 推进节点 → 派发。只做授权快照内动作。
 // 依赖全部注入（store/hub/rt/wip/publisher），便于离线测试。
-import { dependencyClosure, readyNodes, validateDag } from './dag.mjs';
+import { dependencyClosure, normalizeProjectPath, readyNodes, validateDag } from './dag.mjs';
 import { assertNodeDesignSnapshot, designContractDigest } from './design-baseline.mjs';
 import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt, belongsToRoot, buildReceiptDiag, redactDiagText } from './dag-run.mjs';
 import { seg } from './dag-slots.mjs';
@@ -20,6 +20,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+const COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
 // ── 产物落盘保证（2026-11-29 主人拍板：APK 落在已回收 worktree、主 checkout 缺失却宣称交付）──
 // 产物契约：节点 contract.artifacts（显式）、contract.files 中的产物类文件、开发回执 detail.artifacts（数组）
@@ -363,7 +364,7 @@ export function extractApprovedShaFromComments(comments, headSha, { merged = fal
 // throttle：内存严重级并发降级（src/mem-throttle.mjs）。缺省取运行目录（dag-runs 的上级）共享实例；
 // 其配置缺省关闭，关闭时 limit 恒为 MAX_SLOTS 且不做任何额外检查，行为与接入前一致。
 const defaultThrottle = store => (store?.directory ? memThrottleFor(path.dirname(store.directory)) : null);
-export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store), effectiveLimit = null, cards = null, onVerifySettled = null, inspectPatch = null, unregisteredGraceMs = PATCH_WAIT_UNREGISTERED_GRACE_MS } = {}) {
+export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store), effectiveLimit = null, cards = null, onVerifySettled = null, inspectPatch = null, inspectExternalDelivery = null, verifyExternalDesign = null, inspectIntegrationReview = null, unregisteredGraceMs = PATCH_WAIT_UNREGISTERED_GRACE_MS } = {}) {
   const loadRoot = () => store.getRun(rootRunId);
   const verifications = new Map();
   const observedHubStates = new Map(); // runId → { status, queueReason }
@@ -2100,6 +2101,129 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   // 只在需要调度会话动手时叫醒：blocked、gated，以及整条链完成（根 run 变 done）。
   // dev/review/accepted 是控制器自己的推进，叫醒只会让调度会话空转一轮（2026-11-19 实测 17 次里大半空转）。
   // 瞬时错误仍归卡住巡检；claimed 过久、持续报错、gated 过久也由卡住巡检兜底。
+  const externalDeliveryError = message => new DagRunError('EXTERNAL_DELIVERY_REJECTED', message);
+
+  async function inspectExternalBatch(root, st, input) {
+    const deliveries = Array.isArray(input?.deliveries) ? input.deliveries : null;
+    if (!deliveries?.length) throw externalDeliveryError('外部交付对账必须提供 deliveries 完整批次');
+    const pending = Object.entries(st.nodes).filter(([, n]) => n.state !== 'accepted').map(([id]) => id).sort();
+    const seen = new Set();
+    const byNode = new Map();
+    for (const item of deliveries) {
+      if (!item || typeof item !== 'object') throw externalDeliveryError('deliveries 项必须是对象');
+      const keys = Object.keys(item).sort();
+      const nodeId = typeof item.nodeId === 'string' ? item.nodeId.trim() : '';
+      if (!nodeId || !st.nodes[nodeId]) throw externalDeliveryError('deliveries 包含未知节点');
+      if (seen.has(nodeId)) throw externalDeliveryError(`deliveries 重复节点 ${nodeId}`);
+      seen.add(nodeId);
+      const node = nodeList(root).find(value => value.id === nodeId);
+      const integration = isIntegrationReview(node);
+      const allowed = integration ? ['issueUrl', 'nodeId'] : ['nodeId', 'prUrl'];
+      if (keys.length !== allowed.length || keys.some((key, index) => key !== allowed[index])) {
+        throw externalDeliveryError(`节点 ${nodeId} 的对账输入只允许 ${allowed.join(', ')}`);
+      }
+      if (integration) {
+        if (!/^https:\/\/github\.com\/[^/]+\/[^/]+\/issues\/\d+$/.test(String(item.issueUrl || ''))) throw externalDeliveryError('整合审阅必须提供精确 GitHub Issue URL');
+        if (item.issueUrl !== node.issue_url) throw externalDeliveryError('整合审阅必须绑定计划快照指定的 Issue');
+        if (typeof inspectIntegrationReview !== 'function') throw externalDeliveryError('整合审阅缺少可信核验器');
+        const verified = await inspectIntegrationReview({ root, node, issueUrl: item.issueUrl });
+        if (!verified?.closed) throw externalDeliveryError(`整合审阅 ${nodeId} 尚未被可信来源确认关闭`);
+        byNode.set(nodeId, { kind: 'integration', node, issueUrl: item.issueUrl, verified });
+        continue;
+      }
+      if (!/^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+$/.test(String(item.prUrl || ''))) throw externalDeliveryError(`节点 ${nodeId} 必须提供精确 GitHub PR URL`);
+      if (typeof inspectExternalDelivery !== 'function') throw externalDeliveryError('外部交付缺少可信 PR 核验器');
+      const verified = await inspectExternalDelivery({ root, node, nodeId, prUrl: item.prUrl });
+      const headSha = String(verified?.headSha || '').trim();
+      const mergeCommit = String(verified?.mergeCommit || '').trim();
+      const reviewedHeadSha = String(verified?.reviewedHeadSha || '').trim();
+      if (verified?.merged !== true || !COMMIT_SHA.test(headSha) || !COMMIT_SHA.test(mergeCommit) || reviewedHeadSha !== headSha) {
+        throw externalDeliveryError(`节点 ${nodeId} 的 PR 未同时满足已合入、精确独立审阅与提交证据`);
+      }
+      const scopes = [...(node.contract?.files || []), ...(node.files || [])].map(normalizeProjectPath);
+      const files = Array.isArray(verified?.files) ? verified.files.map(normalizeProjectPath) : null;
+      if (!scopes.length || !files?.length || files.some(file => !scopes.some(scope => file === scope || file.startsWith(scope + '/')))) {
+        throw externalDeliveryError('节点 ' + nodeId + ' 的 PR 改动超出冻结文件范围或缺少文件清单');
+      }
+      let design = null;
+      if (node.contract?.design) {
+        if (typeof verifyExternalDesign !== 'function') throw externalDeliveryError(`设计节点 ${nodeId} 缺少冻结设计核验器`);
+        design = await verifyExternalDesign({ root, node, nodeId, commit: headSha, prUrl: item.prUrl, delivery: verified });
+        if (!design?.ok) throw externalDeliveryError(`设计节点 ${nodeId} 的冻结设计核验未通过`);
+      }
+      byNode.set(nodeId, { kind: 'code', node, prUrl: item.prUrl, verified: { ...verified, headSha, mergeCommit, reviewedHeadSha }, design });
+    }
+    if (JSON.stringify([...seen].sort()) !== JSON.stringify(pending)) throw externalDeliveryError('外部交付对账必须完整覆盖所有未验收节点');
+    for (const nodeId of pending) {
+      const node = nodeList(root).find(value => value.id === nodeId);
+      for (const dependency of node?.depends_on || []) if (st.nodes[dependency]?.state !== 'accepted' && !byNode.has(dependency)) {
+        throw externalDeliveryError(`节点 ${nodeId} 的依赖 ${dependency} 未在同一批次中验收`);
+      }
+    }
+    return byNode;
+  }
+
+  async function stopExternalDeliveryWorkers(root, st, nodeIds) {
+    const runs = [];
+    const wanted = new Set(nodeIds);
+    for (const run of await instanceRuns(root)) {
+      if (!wanted.has(run.nodeId) || !['dev', 'review'].includes(run.role) || isTerminal(run.status)) continue;
+      if (!run.hub?.hubRunId) throw externalDeliveryError(`节点 ${run.nodeId} 的在途 worker 缺少 Hub 身份，拒绝对账`);
+      const status = await hub.getRun(run.hub.hubRunId);
+      if (status?.status === 'unknown') throw externalDeliveryError(`节点 ${run.nodeId} 的 Hub worker 状态未知，拒绝对账`);
+      runs.push({ nodeId: run.nodeId, run });
+    }
+    for (const { nodeId, run } of runs) {
+      let status = await hub.getRun(run.hub.hubRunId);
+      if (!HUB_TERMINAL.has(status?.status)) {
+        await hub.cancel(run.hub.hubRunId);
+        status = await hub.getRun(run.hub.hubRunId);
+      }
+      if (!HUB_TERMINAL.has(status?.status)) throw externalDeliveryError(`节点 ${nodeId} 的 Hub worker 尚未终结，拒绝写入验收状态`);
+    }
+    for (const { run } of runs) if (!isTerminal(store.getRun(run.runId).status)) store.cancel(run.runId, { reason: 'external-delivery-reconciled' });
+    for (const nodeId of nodeIds) {
+      const n = st.nodes[nodeId];
+      if (n.slot != null && !(await releaseNodeSlot(root, st, nodeId))) throw externalDeliveryError(`节点 ${nodeId} 的槽位未能安全释放`);
+    }
+  }
+
+  async function reconcileDelivery(input) {
+    return withControllerAsyncLock(store?.directory, rootRunId, async () => {
+      const root = loadRoot();
+      if (isTerminal(root.status)) throw externalDeliveryError('DAG 已终结，不能再对账');
+      tickBaseline = captureBaseline(root);
+      tickAuditedMerges = new Set();
+      parkedThisTick = new Set();
+      const st = load(root);
+      const evidence = await inspectExternalBatch(root, st, input);
+      await stopExternalDeliveryWorkers(root, st, [...evidence.keys()]);
+      for (const node of nodeList(root)) {
+        const delivery = evidence.get(node.id);
+        if (!delivery) continue;
+        const n = st.nodes[node.id];
+        if (delivery.kind === 'integration') {
+          n.externalDelivery = { source: 'external-delivery-reconciliation', issueUrl: delivery.issueUrl, closedAt: delivery.verified.closedAt || null, verifiedAt: new Date(now()).toISOString() };
+          n.state = 'accepted'; n.slot = null; n.todo = null; n.lastError = null;
+          continue;
+        }
+        const v = delivery.verified;
+        store.registerPr(root.runId, node.id, delivery.prUrl);
+        store.markPrMerged(root.runId, delivery.prUrl, { mergeCommit: v.mergeCommit });
+        n.prUrl = delivery.prUrl; n.commit = v.headSha; n.mergeCommit = v.mergeCommit;
+        n.codeReviewAccepted = true; n.codeReviewStatus = 'accepted';
+        n.codeReviewEvidence = { source: 'independent-review', deliverySource: 'external-delivery-reconciliation', runId: `external:${node.id}:${v.mergeCommit}`, commit: v.headSha, reviewedHeadSha: v.reviewedHeadSha, verifiedAt: new Date(now()).toISOString() };
+        n.externalDelivery = { source: 'external-delivery-reconciliation', prUrl: delivery.prUrl, prNumber: v.prNumber ?? null, headSha: v.headSha, mergeCommit: v.mergeCommit, reviewedHeadSha: v.reviewedHeadSha, mergedAt: v.mergedAt || null, verifiedAt: new Date(now()).toISOString() };
+        if (delivery.design) { n.designConformance = true; n.designStatus = 'accepted'; n.designEvidenceState = 'pass'; n.designEvidence = delivery.design.evidence || null; n.designEvidenceIdentity = delivery.design.identity || null; }
+        else { n.designConformance = null; n.designStatus = 'not-required'; n.designEvidenceState = 'not-required'; }
+        n.state = 'accepted'; n.slot = null; n.todo = null; n.lastError = null; delete n.verifying;
+      }
+      persist(root, st);
+      if (Object.values(st.nodes).every(n => n.state === 'accepted' && n.slot == null)) store.finishRoot(root.runId, 'done');
+      return snapshot(loadRoot());
+    });
+  }
+
   const PROGRESS_WAKE = new Set(['blocked', 'gated']);
   const snapshot = (root = loadRoot(), progress = []) => {
     const st = load(root); const slots = {};
@@ -2132,6 +2256,9 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     },
     registerPatch(input) {
       return withRunDirMutationLock(store?.directory, rootRunId, () => store.registerReworkPatch(rootRunId, input));
+    },
+    reconcileDelivery(input) {
+      return reconcileDelivery(input);
     },
     releaseNode(nodeId) {
       return withControllerAsyncLock(store?.directory, rootRunId, async () => {
