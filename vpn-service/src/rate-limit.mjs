@@ -160,7 +160,8 @@ export function createStreamPacer({
         }
 
         throttledBytes += newlyThrottled;
-        const pacedSlice = newlyThrottled < slice.length ? slice.subarray(slice.length - newlyThrottled) : slice;
+        const freeBytes = slice.length - newlyThrottled;
+        const pacedSlice = newlyThrottled > 0 ? slice.subarray(freeBytes) : Buffer.alloc(0);
         const task = meter.tail.then(async () => {
           const nowMs = now();
           const startAt = Math.max(nowMs, meter.nextAvailableAt || nowMs);
@@ -171,7 +172,12 @@ export function createStreamPacer({
             totalWaitMs += waitMs;
             await abortableSleep(waitMs, signal);
           }
-          if (!signal?.aborted) await writeChunk(pacedSlice);
+          if (signal?.aborted) {
+            meter.nextAvailableAt = startAt;
+            return;
+          }
+          if (freeBytes > 0) await writeChunk(slice.subarray(0, freeBytes));
+          if (newlyThrottled > 0) await writeChunk(pacedSlice);
         });
         meter.tail = task.catch(() => {});
         await task;

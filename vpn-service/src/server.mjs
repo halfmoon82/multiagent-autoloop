@@ -427,7 +427,7 @@ export function createVpnServiceServer({
     if (!meter) {
       meter = { nextAvailableAt: 0, tail: Promise.resolve() };
       installPacing.set(deviceInstallId, meter);
-      // shortcut: 单进程最多保留 10000 个最近活动安装身份；超出或多实例时先拆多租户共享存储。
+      // shortcut: Keep at most 10,000 recent install IDs in memory; multi-instance deployments need shared coordination.
       if (installPacing.size > 10_000) installPacing.delete(installPacing.keys().next().value);
     } else {
       installPacing.delete(deviceInstallId);

@@ -504,7 +504,7 @@ test('中转隧道半开无心跳响应时自动断线重连', async t => {
   assert.ok(connections >= 2, '无响应的半开隧道必须重新连接');
 });
 
-test('中转心跳允许一次公网抖动：pong 延迟超过心跳周期但在宽限期内时不重连', async t => {
+test('tunnel heartbeat tolerates one delayed pong within its grace timeout', async t => {
   const root = makeTempDir(t, 'app-vpn-delayed-pong-');
   const consoleServer = http.createServer((_req, res) => res.end('{}'));
   const consolePort = await listen(consoleServer);
@@ -534,7 +534,7 @@ test('中转心跳允许一次公网抖动：pong 延迟超过心跳周期但在
       const mask = chunk.subarray(2, 6);
       const payload = Buffer.from(chunk.subarray(6, 6 + length));
       for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i & 3];
-      // 模拟公网短暂抖动：pong 晚于一个心跳周期，但应在失联宽限期内抵达。
+      // Model transient network jitter: pong arrives after an interval, within the deadline.
       setTimeout(() => {
         if (!socket.destroyed) socket.write(Buffer.concat([Buffer.from([0x8a, payload.length]), payload]));
       }, 120);
@@ -549,7 +549,7 @@ test('中转心跳允许一次公网抖动：pong 延迟超过心跳周期但在
   await host.start();
   t.after(() => host.stop());
   await new Promise(resolve => setTimeout(resolve, 260));
-  assert.equal(connections, 1, '一次延迟 pong 不应导致连接反复销毁与重建');
+  assert.equal(connections, 1, 'one delayed pong should not destroy and reconnect the tunnel');
   assert.equal(host.getStatus().relayConnected, true);
 });
 

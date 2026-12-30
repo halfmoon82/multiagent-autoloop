@@ -344,7 +344,12 @@ function connectHostUpgradeChannel(targetUrl, headers, onMux, onDisconnect, hear
 
       const sendRaw = (opcode, payload = Buffer.alloc(0)) => {
         if (closed || socket.destroyed) return false;
-        return socket.write(encodeClientWsFrame(opcode, payload));
+        try {
+          socket.write(encodeClientWsFrame(opcode, payload));
+          return !socket.destroyed;
+        } catch {
+          return false;
+        }
       };
 
       const drain = () => {

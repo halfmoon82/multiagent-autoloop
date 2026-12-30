@@ -301,12 +301,30 @@ test('控制台主机 Ed25519/X25519 身份注册、防伪造签名与设备鉴�
   }
 });
 
-test('concurrent streams for one install share the pacing budget while retaining per-stream free windows', async () => {
+test('streams for one install share a pacing budget while retaining per-stream free windows', async () => {
   const state = { nextAvailableAt: 0, tail: Promise.resolve() };
   const makePacer = () => createStreamPacer({ pathname: '/api/mobile/a/download', maxBytesPerSec: 1024, chunkBytes: 1024, state });
   const startedAt = Date.now();
   await Promise.all([0, 1].map(fill => makePacer().deliver(Buffer.alloc(2048, fill), async () => {})));
   assert.ok(Date.now() - startedAt >= 1800, 'each stream keeps its 1KB free first chunk and queues the remaining 2KB at the shared 1KB/s pace');
+});
+
+test('pacer preserves bytes across a non-aligned free-window boundary and releases cancelled reservations', async () => {
+  const state = { nextAvailableAt: 0, tail: Promise.resolve() };
+  const payload = Buffer.from('abcdefgh');
+  const output = [];
+  const pacer = createStreamPacer({ pathname: '/api/mobile/large', thresholdBytes: 3, maxBytesPerSec: 1024, chunkBytes: 4, state });
+  await pacer.deliver(payload, async chunk => output.push(Buffer.from(chunk)));
+  assert.deepEqual(Buffer.concat(output), payload);
+
+  const cancelledState = { nextAvailableAt: 0, tail: Promise.resolve() };
+  const slow = createStreamPacer({ pathname: '/api/mobile/a/download', maxBytesPerSec: 1024, chunkBytes: 1024, state: cancelledState });
+  const controller = new AbortController();
+  const pending = slow.deliver(Buffer.alloc(2048), async () => {}, controller.signal);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  controller.abort();
+  await pending;
+  assert.ok(cancelledState.nextAvailableAt <= Date.now() + 5, 'cancelled stream must release its unused pacing reservation');
 });
 
 test('按安装身份限流返回 429，且 >5MB 响应流与 /download 路径自动按配置速率限速（默认 512KB/s 可配）', async t => {
