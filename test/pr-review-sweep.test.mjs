@@ -2183,15 +2183,24 @@ test('#1501：已 CLOSED（未合并）的 PR——对账明确收到 CLOSED，�
 
 test('#1501 生产巡检默认接线：未显式注入回调时把实核终态提交到控制台主线对账接口', async t => {
   const requests = [];
+  const previousHome = process.env.AGENT_AUTOLOOP_HOME;
+  const previousPort = process.env.AUTOLOOP_CONSOLE_PORT;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.AGENT_AUTOLOOP_HOME;
+    else process.env.AGENT_AUTOLOOP_HOME = previousHome;
+    if (previousPort === undefined) delete process.env.AUTOLOOP_CONSOLE_PORT;
+    else process.env.AUTOLOOP_CONSOLE_PORT = previousPort;
+  });
   const rig = makeWakeRig(t, {
     lookupPr: async () => null,
     lookupPrState: async () => ({ number: 42, state: 'MERGED', headSha: 'sha1' }),
-    consoleBase: 'http://127.0.0.1:59999',
     fetchImpl: async (url, options) => {
       requests.push({ url: String(url), options });
       return { ok: true, status: 200, json: async () => ({ applied: 1 }) };
     },
   });
+  process.env.AGENT_AUTOLOOP_HOME = rig.root;
+  process.env.AUTOLOOP_CONSOLE_PORT = '59999';
 
   await rig.sweep();
   assert.equal(requests.length, 1);
