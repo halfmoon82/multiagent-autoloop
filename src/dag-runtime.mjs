@@ -68,7 +68,7 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
   const outcome = eventNo => request(config, `/v1/events/${encodeURIComponent(eventNo)}`, { auth: 'source' });
   const newest = out => [...(out?.runs || [])].sort((a, b) => b.run - a.run)[0] || null;
   return {
-    async dispatch({ run, slot, worktree, branch, expectedAdvanceId, tier, platform, tierBumped, prompt, saveRoute }) {
+    async dispatch({ run, slot, worktree, branch, expectedAdvanceId, tier, platform, tierBumped, prompt, saveRoute, onDispatchMeta }) {
       const cwd = project || run.project;
       const raw = readDagRules(config);
       const source = dagSource(config, raw);
@@ -158,6 +158,25 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
         actual = { ...ordinary(), fallback: true, reason: fallbackReason };
         saveRoute?.(actual);
         res = await post(actual);
+      }
+      if (typeof onDispatchMeta === 'function') {
+        try {
+          const matchedRule = raw ? dagRoute(raw, source, actual.type) : null;
+          const matchedAgent = matchedRule?.to ? raw?.agents?.[matchedRule.to] : null;
+          const posInt = value => (Number.isSafeInteger(value) && value > 0 ? value : null);
+          const host = matchedRule?.to ? dagAgentHost(raw, matchedRule.to) : null;
+          const hostDetoured = Boolean(host && raw && isDagHostDetoured(raw, readDetours(config), host));
+          onDispatchMeta({
+            eventType: actual.type,
+            routed: Array.isArray(res.routed) ? [...res.routed] : null,
+            unrouted: Array.isArray(res.routed) && res.routed.length === 0,
+            ruleName: matchedRule?.name ?? null,
+            rulePaused: matchedRule ? Boolean(matchedRule.paused === true || matchedRule.enabled === false) : null,
+            ruleLimit: posInt(matchedRule?.parallel) ?? posInt(matchedRule?.maxActive),
+            agentLimit: posInt(matchedAgent?.maxActive),
+            hostDetoured,
+          });
+        } catch { /* 观测元数据采集失败不影响派发 */ }
       }
       return {
         hubRunId: res.event,
@@ -1610,11 +1629,21 @@ function loadOrInitFinalReportCutoff({ mode = 'auto', baseDir, roots, store, con
 // 启动接线：发现全部未终结 DAG，独立恢复控制器并以有界频率轮询。单 DAG 单写入者（进程锁 + 本进程 in-flight 守卫）。
 export function startDagControllers({ config, store, directory = path.join(config.root, 'dag-runs'), intervalMs = 15000, log = console.error, build = createDagRuntime, request = hubRequest, setIntervalFn = setInterval, clearIntervalFn = clearInterval, deliverFinalReport = deliverDagFinalReport, deliverMessage = null, schedulingSessions = null, finalReportCutoff = 'auto', ...rest } = {}) {
   const runStore = store || createRunStore({ directory });
-  const controllers = new Map(); // rootRunId → { ctl, lock } | { pending:true }
+  const controllers = new Map(); // rootRunId → { ctl, lock, adoptPromise?, tickPromise?, ... }
+  const terminalTasks = new Map(); // rootRunId → Promise（慢终态回收/报告单飞隔离）
   let inflight = null; let stopped = false; let pendingRerun = false;
   const every = Math.max(MIN_POLL_MS, Number(intervalMs) || MIN_POLL_MS);
   const rootTickTimeoutMs = Number.isFinite(Number(rest.rootTickTimeoutMs)) && Number(rest.rootTickTimeoutMs) > 0
     ? Number(rest.rootTickTimeoutMs) : ROOT_TICK_TIMEOUT_MS;
+  const startGraceMs = Number.isFinite(Number(rest.rootTickStartGraceMs)) && Number(rest.rootTickStartGraceMs) > 0
+    ? Number(rest.rootTickStartGraceMs) : ROOT_TICK_START_GRACE_MS;
+  const waitGrace = promise => Promise.race([
+    promise,
+    new Promise(resolve => {
+      const timer = setTimeout(resolve, startGraceMs);
+      timer?.unref?.();
+    }),
+  ]);
   // sent 持久化：重启后同批状态变化不重复投递。与卡住巡检共用同一去重表与唤醒历史文件。
   const runsDir = runStore.directory || directory;
   const progressSent = rest.progressSent || createSentStore({ file: wakeSentFile(runsDir) });
@@ -1638,19 +1667,43 @@ export function startDagControllers({ config, store, directory = path.join(confi
     getRuns: () => runStore.listRuns(),
   });
 
-  async function adopt(rootRun) {
+  function startAdopt(rootRun) {
     const existing = controllers.get(rootRun.runId);
     if (existing) return existing;
-    const held = { pending: true, pendingTick: false };
-    controllers.set(rootRun.runId, held);
     const lock = acquireControllerLock({ directory: runStore.directory || directory, runId: rootRun.runId });
-    if (!lock.acquired) { controllers.delete(rootRun.runId); return; }
-    try {
-      held.lock = lock;
-      held.ctl = await build({ rootRun, config, store: runStore, request, onVerifySettled: () => { void tickOnce(); }, ...rest });
-      delete held.pending;
-      return held;
-    } catch (error) { lock.release(); controllers.delete(rootRun.runId); log(`[dag] 恢复控制器失败 ${rootRun.runId}：${msg(error)}`); }
+    if (!lock.acquired) return null;
+    const held = { lock, pending: true, pendingTick: false };
+    controllers.set(rootRun.runId, held);
+    held.adoptPromise = Promise.resolve().then(async () => {
+      try {
+        const ctl = await build({ rootRun, config, store: runStore, request, onVerifySettled: () => { void tickOnce(); }, ...rest });
+        if (stopped || controllers.get(rootRun.runId) !== held) {
+          lock.release();
+          return;
+        }
+        held.ctl = ctl;
+        delete held.pending;
+      } catch (error) {
+        lock.release();
+        if (controllers.get(rootRun.runId) === held) controllers.delete(rootRun.runId);
+        log(`[dag] 恢复控制器失败 ${rootRun.runId}：${msg(error)}`);
+      } finally {
+        if (held.adoptTimeoutTimer) clearTimeout(held.adoptTimeoutTimer);
+        delete held.adoptTimeoutTimer;
+        delete held.adoptPromise;
+        if (!stopped && controllers.get(rootRun.runId) === held && held.ctl && held.pendingTick) {
+          held.pendingTick = false;
+          void tickOnce();
+        }
+      }
+    });
+    held.adoptTimeoutTimer = setTimeout(() => {
+      if (controllers.get(rootRun.runId) === held && held.adoptPromise) {
+        log(`[dag] 根链恢复超时隔离 ${rootRun.runId}：${rootTickTimeoutMs}ms；保留锁，等待原操作完成`);
+      }
+    }, rootTickTimeoutMs);
+    held.adoptTimeoutTimer?.unref?.();
+    return held;
   }
 
   // DAG 终结（done/cancelled）后回收它的槽位 worktree：每个进程每条 run 只回收一次；
@@ -1727,21 +1780,37 @@ export function startDagControllers({ config, store, directory = path.join(confi
         if (stopped) return;
         if (isTerminal(rootRun.status)) {
           const held = controllers.get(rootRun.runId);
-          // 正在执行的控制器不能安全地提前释放锁或删除引用。终态收口留给它完成后的下一轮。
-          if (held?.tickPromise) return;
+          // 正在恢复或执行的控制器不能安全地提前释放锁或删除引用。终态收口留给它完成后的下一轮。
+          if (held?.tickPromise || held?.adoptPromise) return;
           held?.lock?.release(); controllers.delete(rootRun.runId);
-          await pruneSlots(rootRun);
-          await ensureFinalReport(rootRun);
-          return;
+          let cleanup = terminalTasks.get(rootRun.runId);
+          if (!cleanup) {
+            cleanup = Promise.resolve().then(async () => {
+              try {
+                await pruneSlots(rootRun);
+                await ensureFinalReport(rootRun);
+              } finally {
+                if (terminalTasks.get(rootRun.runId) === cleanup) terminalTasks.delete(rootRun.runId);
+              }
+            });
+            terminalTasks.set(rootRun.runId, cleanup);
+          }
+          return waitGrace(cleanup);
         }
-        const held = await adopt(rootRun);
-        if (!held?.ctl) {
-          if (held) held.pendingTick = true;
-          return;
+        const held = startAdopt(rootRun);
+        if (!held) return;
+        if (held.adoptPromise) {
+          await waitGrace(held.adoptPromise);
+          if (stopped || controllers.get(rootRun.runId) !== held) return;
+          if (!held.ctl) {
+            if (held.adoptPromise) held.pendingTick = true;
+            return;
+          }
         }
+        if (!held.ctl) return;
         if (held.tickPromise) {
           held.pendingTick = true;
-          return Promise.race([held.tickPromise, new Promise(resolve => setTimeout(resolve, ROOT_TICK_START_GRACE_MS))]);
+          return waitGrace(held.tickPromise);
         }
         held.tickPromise = Promise.resolve().then(async () => {
           try {
@@ -1782,7 +1851,7 @@ export function startDagControllers({ config, store, directory = path.join(confi
           if (held.tickTimeoutTimer) clearTimeout(held.tickTimeoutTimer);
           delete held.tickTimeoutTimer;
         }).catch(() => {});
-        return Promise.race([held.tickPromise, new Promise(resolve => setTimeout(resolve, ROOT_TICK_START_GRACE_MS))]);
+        return waitGrace(held.tickPromise);
       };
       await Promise.all(roots.map(advanceRoot));
     } catch (error) { log(`[dag] 轮询异常：${msg(error)}`); }
@@ -1793,6 +1862,15 @@ export function startDagControllers({ config, store, directory = path.join(confi
   tickOnce();
   return {
     tickOnce,
-    stop() { stopped = true; clearIntervalFn(timer); for (const { lock } of controllers.values()) lock?.release(); controllers.clear(); },
+    stop() {
+      stopped = true;
+      clearIntervalFn(timer);
+      for (const held of controllers.values()) {
+        if (held.tickTimeoutTimer) clearTimeout(held.tickTimeoutTimer);
+        if (held.adoptTimeoutTimer) clearTimeout(held.adoptTimeoutTimer);
+        held.lock?.release();
+      }
+      controllers.clear();
+    },
   };
 }

@@ -14,7 +14,8 @@ import { createCrossPlatformApproachChooser } from '../src/dag-approach.mjs';
 import { resolveWorkerLaunch } from '../src/console-acp-worker.mjs';
 import { dagPlatformEventType } from '../src/dag-routing.mjs';
 import { makeRepo, sh } from './helpers-git.mjs';
-import { mkNode, setup } from './dag-fakes.mjs';
+import { createMemThrottle } from '../src/mem-throttle.mjs';
+import { FakeHub, fakePublisher, fakeRt, fakeWip, mkNode, setup } from './dag-fakes.mjs';
 
 const recorder = (responses = {}) => {
   const calls = [];
@@ -960,4 +961,249 @@ test('startDagControllers 接线持久化 deliveryStore：progress 唤醒入 Hub
   assert.equal(rec.consumed, false);
   assert.equal(rec.sessionWritten, false);
   assert.equal(rec.targetSessionId, sid);
+});
+
+test('startDagControllers：慢根链 adopt/build 超时隔离时不拖停其它根链，恢复后不重复派发', { timeout: 3000 }, async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-slow-adopt-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') });
+  const slow = mkRoot(store, '/slow-adopt-proj');
+  const fast = mkRoot(store, '/fast-adopt-proj');
+  const slowBuildStarted = Promise.withResolvers();
+  const slowBuildRelease = Promise.withResolvers();
+  const slowIsolated = Promise.withResolvers();
+  const slowTicked = Promise.withResolvers();
+  let slowBuilds = 0; let slowTicks = 0; let fastTicks = 0;
+  const logs = [];
+  const mgr = startDagControllers({
+    config: { root: dir }, store, request: async () => ({}),
+    rootTickTimeoutMs: 30, rootTickStartGraceMs: 20,
+    log: line => { logs.push(line); if (line.includes('超时隔离') && line.includes(slow.runId)) slowIsolated.resolve(); },
+    setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
+    build: async ({ rootRun }) => {
+      if (rootRun.runId === slow.runId) {
+        slowBuilds++;
+        slowBuildStarted.resolve();
+        await slowBuildRelease.promise;
+        return { async tick() { slowTicks++; slowTicked.resolve(); } };
+      }
+      return { async tick() { fastTicks++; } };
+    },
+  });
+  try {
+    await slowBuildStarted.promise;
+    await mgr.tickOnce();
+    await mgr.tickOnce();
+    await slowIsolated.promise;
+    assert.equal(slowBuilds, 1, '慢根链仍在 adopt 时不得重复 build');
+    assert.ok(fastTicks >= 2, `慢根链 adopt 期间，独立根链必须能在两轮内继续推进（实际 ${fastTicks}）`);
+    assert.doesNotThrow(() => statSync(path.join(store.directory, `${slow.runId}.controller.lock`)), '隔离期间保留慢根链锁');
+    // 新增第三条独立根链，也必须在慢根 adopt 期间立即推进
+    const third = mkRoot(store, '/third-adopt-proj');
+    await mgr.tickOnce();
+    assert.ok(fastTicks >= 3, '第三条根链加入后健康根继续推进');
+    assert.ok(statSync(path.join(store.directory, `${third.runId}.controller.lock`)), '新健康根正常接管');
+    // 慢根链恢复后只执行一次推进，不重复 build/派发
+    slowBuildRelease.resolve();
+    await slowTicked.promise;
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(slowBuilds, 1);
+    assert.equal(slowTicks, 1, '慢根链恢复后只推进一次，不重复派发');
+  } finally {
+    slowBuildRelease.resolve();
+    mgr.stop();
+  }
+});
+
+test('startDagControllers：终态根链慢回收（pruneSlots）不阻塞活跃根链推进且不重入', { timeout: 3000 }, async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-slow-prune-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') });
+  const doneRoot = store.createRun({
+    project: '/done-proj', planId: 'p1', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS],
+    confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('a')], mirrorPath: '/fake-mirror',
+  });
+  store.finishRoot(doneRoot.runId, 'done');
+  const liveRoot = mkRoot(store, '/live-proj');
+  const pruneStarted = Promise.withResolvers();
+  const pruneRelease = Promise.withResolvers();
+  let pruneCalls = 0; let liveTicks = 0;
+  const mgr = startDagControllers({
+    config: { root: dir }, store, request: async () => ({}),
+    rootTickStartGraceMs: 20, finalReportCutoff: false,
+    removeSlots: async () => {
+      pruneCalls++;
+      pruneStarted.resolve();
+      await pruneRelease.promise;
+      return { removed: [1], kept: [] };
+    },
+    build: async ({ rootRun }) => ({
+      async tick() { if (rootRun.runId === liveRoot.runId) liveTicks++; },
+    }),
+    setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
+  });
+  try {
+    await pruneStarted.promise;
+    await mgr.tickOnce();
+    await mgr.tickOnce();
+    assert.equal(pruneCalls, 1, '慢终态回收不得重入');
+    assert.ok(liveTicks >= 2, `终态慢回收期间活跃根链必须持续推进（实际 ${liveTicks}）`);
+  } finally {
+    pruneRelease.resolve();
+    mgr.stop();
+  }
+});
+
+test('createHubAdapter：通过 onDispatchMeta 回报路由限额、暂停/未命中与绕行事实，不破坏原返回值形状', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-meta-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { console: {} },
+    agents: { devAgent: { use: 'codex', worker: 'local', maxActive: 2 } },
+    rules: [{
+      name: 'DAG·demo·dev',
+      when: { source: 'console', types: [dagEventType('/proj/demo', 'dev')] },
+      to: 'devAgent',
+      parallel: 3,
+      paused: true,
+    }],
+  }));
+  const { request } = recorder({ 'POST /v1/events': { event: 77, routed: [] } });
+  const metas = [];
+  const hub = createHubAdapter({ config: { root, rulesFile, sourceName: 'console' }, request, project: '/proj/demo' });
+  const res = await hub.dispatch({
+    run: { ...run, project: '/proj/demo' }, slot: 1, worktree: '/w', branch: 'b',
+    expectedAdvanceId: 'e1', prompt: 'p',
+    onDispatchMeta: meta => metas.push(meta),
+  });
+  assert.equal(res.hubRunId, 77);
+  assert.equal(res.target?.agent, 'devAgent');
+  assert.equal('unrouted' in res, false, '不破坏原 dispatch 返回值形状');
+  assert.equal(metas.length, 1);
+  assert.equal(metas[0].unrouted, true);
+  assert.deepEqual(metas[0].routed, []);
+  assert.equal(metas[0].ruleName, 'DAG·demo·dev');
+  assert.equal(metas[0].rulePaused, true);
+  assert.equal(metas[0].ruleLimit, 3);
+  assert.equal(metas[0].agentLimit, 2);
+});
+
+test('端到端验收：多根 + 慢根 60 秒隔离阈值 + N<C/N=C/N>C + 真实内存降级与分步恢复', { timeout: 5000 }, async t => {
+  assert.equal(ROOT_TICK_TIMEOUT_MS, 60_000, '默认单根超时隔离阈值必须为 60 秒');
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-capacity-e2e-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runsDir = path.join(dir, 'dag-runs');
+  const store = createRunStore({ directory: runsDir });
+
+  // 真实内存监控文件与 createMemThrottle：先进入 critical（5→3），再连续 normal 分步恢复（3→4→5）
+  const monDir = path.join(dir, 'mon');
+  mkdirSync(monDir, { recursive: true });
+  const stateFile = path.join(monDir, 'state.json');
+  writeFileSync(path.join(dir, 'mem-throttle.json'), JSON.stringify({ enabled: true, stateFile, stepSamples: 1 }));
+  let clock = 1_000_000_000;
+  const writeMem = level => writeFileSync(stateFile, JSON.stringify({
+    level, pressure: level, swapUsedGB: level === 'critical' ? 6.5 : 4.8, updatedAt: clock, reason: `${level} 样本`,
+  }));
+  writeMem('critical');
+  const throttle = createMemThrottle({ root: dir, log: () => {} });
+
+  const slowRoot = store.createRun({
+    project: '/proj-slow', planId: 'p-slow', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS],
+    confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('s1')],
+  });
+  // 根 B：N=5 遇内存降级 C=3（N>C），后分步恢复至 4、5（N=C）
+  const memRoot = store.createRun({
+    project: '/proj-mem', planId: 'p-mem', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS],
+    confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: ['m1', 'm2', 'm3', 'm4', 'm5'].map(id => mkNode(id)),
+  });
+  // 根 C：N=2、有效上限 C=4（N<C），应全部 2 路立即派发
+  const smallRoot = store.createRun({
+    project: '/proj-small', planId: 'p-small', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS],
+    confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: ['c1', 'c2'].map(id => mkNode(id)),
+  });
+
+  const hubs = new Map([[memRoot.runId, new FakeHub()], [smallRoot.runId, new FakeHub()]]);
+  const slowStarted = Promise.withResolvers();
+  const slowRelease = Promise.withResolvers();
+  const slowIsolated = Promise.withResolvers();
+  let slowTicks = 0;
+
+  const mgr = startDagControllers({
+    config: { root: dir },
+    store,
+    directory: runsDir,
+    request: async () => ({}),
+    rootTickTimeoutMs: 200,
+    rootTickStartGraceMs: 150,
+    log: line => { if (line.includes('超时隔离') && line.includes(slowRoot.runId)) slowIsolated.resolve(); },
+    setIntervalFn: () => ({ unref() {} }),
+    clearIntervalFn() {},
+    build: async ({ rootRun }) => {
+      if (rootRun.runId === slowRoot.runId) {
+        return {
+          async tick() {
+            slowTicks++;
+            slowStarted.resolve();
+            await slowRelease.promise;
+          },
+        };
+      }
+      if (rootRun.runId === memRoot.runId) {
+        return createController({
+          store, rootRunId: rootRun.runId, hub: hubs.get(rootRun.runId),
+          rt: fakeRt('/proj-mem'), wip: fakeWip(), publisher: fakePublisher(),
+          now: () => clock, throttle,
+        });
+      }
+      return createController({
+        store, rootRunId: rootRun.runId, hub: hubs.get(rootRun.runId),
+        rt: fakeRt('/proj-small'), wip: fakeWip(), publisher: fakePublisher(),
+        now: () => clock,
+        throttle: { refresh: () => ({ enabled: false, limit: 5 }) },
+        effectiveLimit: () => ({ limit: 4, source: 'rule_limit', reason: '规则并发上限 4' }),
+      });
+    },
+  });
+
+  try {
+    await slowStarted.promise;
+    await slowIsolated.promise;
+    await mgr.tickOnce();
+
+    // 慢根隔离期间：根 C（N=2 < C=4）全部 2 路派出；根 B（N=5 > C=3）严格派 3 路且给 resource_throttle 原因
+    assert.equal(slowTicks, 1, '慢根不重入');
+    assert.equal(hubs.get(smallRoot.runId).dispatched.length, 2, 'N<C 独立根在慢根隔离期间立即派满 N=2');
+    assert.equal(hubs.get(memRoot.runId).dispatched.length, 3, '内存严重降级下 N>C 严格派 3 路不超额');
+    const memSnap1 = store.getRun(memRoot.runId).publish.dispatchStatus;
+    assert.equal(memSnap1.limits.effective, 3);
+    assert.equal(memSnap1.waitingReason, 'resource_throttle');
+    assert.equal(memSnap1.nodes.m4.reason, 'resource_throttle');
+    assert.equal(memSnap1.nodes.m5.reason, 'resource_throttle');
+
+    // 分步恢复第 1 步（3 → 4）：立即补派第 4 路
+    clock += 10 * 60 * 1000;
+    writeMem('normal');
+    await mgr.tickOnce();
+    assert.equal(hubs.get(memRoot.runId).dispatched.length, 4, '分步恢复到 4 路后立即补派第 4 路');
+    assert.equal(store.getRun(memRoot.runId).publish.dispatchStatus.limits.effective, 4);
+    assert.equal(store.getRun(memRoot.runId).publish.dispatchStatus.nodes.m5.reason, 'resource_throttle');
+
+    // 分步恢复第 2 步（4 → 5，N=C）：立即补派第 5 路
+    clock += 10 * 60 * 1000;
+    writeMem('normal');
+    await mgr.tickOnce();
+    assert.equal(hubs.get(memRoot.runId).dispatched.length, 5, '恢复到 5 路（N=C）后全部 5 路派出');
+    assert.equal(store.getRun(memRoot.runId).publish.dispatchStatus.limits.effective, 5);
+    assert.equal(store.getRun(memRoot.runId).publish.dispatchStatus.counts.runnableUndispatched, 0);
+
+    // 慢根解除阻塞后自然结束，不重复派发
+    slowRelease.resolve();
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(hubs.get(memRoot.runId).dispatched.length, 5);
+    assert.equal(hubs.get(smallRoot.runId).dispatched.length, 2);
+  } finally {
+    slowRelease.resolve();
+    mgr.stop();
+  }
 });
