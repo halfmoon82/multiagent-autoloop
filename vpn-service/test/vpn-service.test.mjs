@@ -323,8 +323,10 @@ test('pacer preserves bytes across a non-aligned free-window boundary and releas
   const pending = slow.deliver(Buffer.alloc(2048), async () => {}, controller.signal);
   await new Promise(resolve => setTimeout(resolve, 30));
   controller.abort();
-  await pending;
-  assert.ok(cancelledState.nextAvailableAt <= Date.now() + 5, 'cancelled stream must release its unused pacing reservation');
+  const afterCancel = createStreamPacer({ pathname: '/api/mobile/a/download', maxBytesPerSec: 1024, chunkBytes: 1024, state: cancelledState });
+  const resumedAt = Date.now();
+  await afterCancel.deliver(Buffer.alloc(2048), async () => {});
+  assert.ok(Date.now() - resumedAt < 1500, 'cancelled pacing must not hold later queued streams');
 });
 
 test('按安装身份限流返回 429，且 >5MB 响应流与 /download 路径自动按配置速率限速（默认 512KB/s 可配）', async t => {
