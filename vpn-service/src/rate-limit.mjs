@@ -161,8 +161,8 @@ export function createStreamPacer({
           const freeBytes = slice.length - newlyThrottled;
           const startAt = Math.max(nowMs, meter.nextAvailableAt || nowMs);
           const dueAt = startAt + (newlyThrottled / rate) * 1000;
-          if (newlyThrottled > 0) meter.nextAvailableAt = dueAt;
           if (newlyThrottled > 0) {
+            meter.nextAvailableAt = dueAt;
             const waitMs = Math.ceil(dueAt - now());
             if (waitMs > 0) {
               totalWaitMs += waitMs;
