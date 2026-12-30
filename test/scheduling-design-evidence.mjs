@@ -25,59 +25,189 @@ function fail(message) {
   process.exitCode = 1;
 }
 
+// 总览四组既有口径（browser-overview 同源）：容量面板上线不得改动这四格标签。
+const OVERVIEW_SUMMARY_LABELS = ['正在运行', '等待重试', '今日完成', '待调度处理'];
+// 清单 surface capacity-and-mission（route overview）的三个批准状态。
+// 每个状态注入服务端真实 /api/state 快照的 capacityStatus 字段（其余字段保持生产形态），
+// 与 src/capacity-status.mjs 的可核验口径一致：expect 断言面板四格数值、归因态与提示文案。
+const CAPACITY_STATES = [
+  {
+    id: 'active',
+    scenario: { running: 2, queued: 0, configuredCapacity: 8, dispatchable: null, waitingReason: 'none' },
+    expect: {
+      reason: 'none', state: 'active',
+      metrics: { running: '2', dispatchable: '待核验', capacity: '8', waiting: '暂无排队任务' },
+      hint: 'active',
+      phrases: ['正在正常推进', '暂无排队积压'],
+      forbidden: ['已达配置上限', '容量已满'],
+    },
+  },
+  {
+    id: 'serial-wait',
+    scenario: { running: 1, queued: 2, configuredCapacity: 8, dispatchable: null, waitingReason: 'serial-wait' },
+    expect: {
+      reason: 'serial-wait', state: 'serial-wait',
+      metrics: { running: '1', dispatchable: '待核验', capacity: '8', waiting: '串行/依赖等待' },
+      hint: 'serial-wait',
+      phrases: ['串行等待', '不代表容量不足'],
+      forbidden: ['已达配置上限', '容量已满'],
+    },
+  },
+  {
+    id: 'unknown',
+    scenario: { running: null, queued: null, configuredCapacity: null, dispatchable: null, waitingReason: 'unknown' },
+    expect: {
+      reason: 'unknown', state: 'unknown',
+      metrics: { running: '待核验', dispatchable: '待核验', capacity: '待核验', waiting: '调度状态待核验' },
+      hint: 'unknown',
+      phrases: ['待核验', '不误判为容量已满'],
+      forbidden: ['已达配置上限'],
+    },
+  },
+];
+
 async function runCapacityUiEvidence(targetDir) {
   const tempRoot = mkdtempSync(path.join(process.cwd(), '.tmp-capacity-design-'));
   const captures = [];
   const checks = [];
-  const states = [
-    { id: 'active', expected: ['正在执行', '1', '可立即派发', '待核验', '已配置容量', '8', '有 1 个排队任务，原因待核验'], state: { seq: 1, runs: [{ id: 1, state: 'claimed' }, { id: 2, state: 'queued' }], cards: [], lines: [], spending: {} }, snapshot: false },
-    { id: 'serial-wait', expected: ['正在执行', '1', '暂无排队任务'], state: { seq: 2, runs: [{ id: 3, state: 'claimed' }], cards: [], lines: [], spending: {} }, snapshot: false },
-    { id: 'unknown', expected: ['正在执行', '待核验', '可立即派发', '调度状态待核验'], state: { seq: 3, runs: null, cards: [], lines: [], spending: {} }, snapshot: true },
-  ];
   let browser;
   try {
     mkdirSync(targetDir, { recursive: true });
+    writeFileSync(path.join(tempRoot, 'rules.json'), JSON.stringify({ rules: [], agents: {} }));
+    const hub = await fakeHub((_req, res) => json(res, {
+      seq: 9,
+      runs: [{ id: 1, state: 'claimed' }, { id: 2, state: 'queued' }, { id: 3, state: 'retrying' }],
+      cards: [],
+      lines: [],
+      spending: {},
+    }));
+    const server = createConsoleServer({
+      hubUrl: hub.url,
+      ownerKey: 'design-evidence',
+      host: '127.0.0.1',
+      root: tempRoot,
+      rulesFile: path.join(tempRoot, 'rules.json'),
+      workerCapacity: 8,
+      sessionPlugins: false,
+      hubSnapshot: false,
+    }, false);
+    const url = await listen(server);
     browser = await chromium.launch({ channel: 'chrome', headless: true });
-    for (const definition of states) {
-      const stateRoot = path.join(tempRoot, definition.id);
-      mkdirSync(stateRoot, { recursive: true });
-      writeFileSync(path.join(stateRoot, 'rules.json'), JSON.stringify({ rules: [], agents: {} }));
-      const hub = await fakeHub((_req, res) => json(res, definition.state));
-      const server = createConsoleServer({
-        hubUrl: hub.url,
-        ownerKey: 'design-evidence',
-        host: '127.0.0.1',
-        root: stateRoot,
-        rulesFile: path.join(stateRoot, 'rules.json'),
-        workerCapacity: 8,
-        sessionPlugins: false,
-        ...(definition.snapshot ? {} : { hubSnapshot: false }),
-      }, false);
-      const url = await listen(server);
-      try {
+    try {
+      for (const definition of CAPACITY_STATES) {
         for (const viewport of viewports) {
           const context = await browser.newContext({ viewport: { width: viewport.width, height: viewport.height } });
           const page = await context.newPage();
-          await page.goto(url, { waitUntil: 'networkidle' });
-          // atomic-ok: the panel is rebuilt by background refresh; query all required facts in one page evaluation.
-          const panel = await page.evaluate(() => {
-            const node = document.querySelector('#capacity-status [data-capacity-status]');
-            return node ? { state: node.getAttribute('data-capacity-status'), text: node.textContent || '' } : null;
+          page.setDefaultTimeout(10000);
+          const errors = [];
+          page.on('pageerror', error => errors.push('pageerror: ' + error.message));
+          page.on('console', message => { if (message.type() === 'error') errors.push('console: ' + message.text()); });
+          // 场景注入点：只替换 capacityStatus，其余快照字段保持服务端真实形态。
+          await page.route(stateUrl => stateUrl.pathname.endsWith('/api/state'), async route => {
+            const upstream = await route.fetch();
+            const body = await upstream.json();
+            body.capacityStatus = definition.scenario;
+            await route.fulfill({ status: upstream.status(), contentType: 'application/json', body: JSON.stringify(body) });
           });
-          if (!panel || !definition.expected.every(text => panel.text.includes(text))) {
-            throw new Error(definition.id + '/' + viewport.name + ' capacity panel did not show expected factual state');
+          await page.goto(url, { waitUntil: 'networkidle' });
+          await page.waitForFunction(() => Boolean(document.querySelector('#capacity-status [data-capacity-state]')));
+          // atomic-ok: the overview panel is rebuilt by background refresh; read every asserted fact inside one page evaluation.
+          const facts = await page.evaluate(() => {
+            const box = document.getElementById('capacity-status');
+            const panel = box?.querySelector('[data-capacity-status]');
+            const hint = box?.querySelector('[data-capacity-hint]');
+            const metric = name => box?.querySelector(`.capacity-status-item[data-metric="${name}"] .capacity-status-value`)?.textContent?.trim() || '';
+            return {
+              reason: panel?.dataset.capacityStatus || '',
+              state: panel?.dataset.capacityState || '',
+              hint: hint?.dataset.capacityHint || '',
+              hintText: hint?.textContent || '',
+              panelText: panel?.textContent || '',
+              metrics: {
+                running: metric('running'),
+                dispatchable: metric('dispatchable'),
+                capacity: metric('capacity'),
+                waiting: metric('waiting'),
+              },
+              panelVisible: Boolean(box && box.getClientRects().length > 0 && box.getBoundingClientRect().height > 0),
+              summary: [...document.querySelectorAll('#summary .metric')].map(card => ({
+                label: card.querySelector('.metric-label')?.textContent?.trim() || '',
+                value: card.querySelector('.metric-value')?.textContent?.trim() || '',
+                visible: Boolean(card.getClientRects().length > 0),
+              })),
+              overflow: document.documentElement.scrollWidth > window.innerWidth,
+            };
+          });
+          const where = definition.id + '/' + viewport.name;
+          const expect = definition.expect;
+          if (!facts.panelVisible) throw new Error(`${where}: #capacity-status panel is not visible in the real overview page`);
+          if (facts.reason !== expect.reason || facts.state !== expect.state) {
+            throw new Error(`${where}: capacity attribution mismatch (reason=${facts.reason || 'none'} state=${facts.state || 'none'}, expected ${expect.reason}/${expect.state})`);
           }
-          const file = path.join(targetDir, 'capacity-and-mission-' + viewport.name + '-' + definition.id + '.png');
-          // atomic-ok: capture the current rendered document after the single atomic panel check above.
+          if (facts.hint !== expect.hint) {
+            throw new Error(`${where}: capacity hint state=${facts.hint || 'none'}, expected ${expect.hint}`);
+          }
+          for (const [name, value] of Object.entries(expect.metrics)) {
+            if (facts.metrics[name] !== value) {
+              throw new Error(`${where}: capacity metric ${name}="${facts.metrics[name]}" but expected "${value}"`);
+            }
+          }
+          for (const phrase of expect.phrases) {
+            if (!facts.hintText.includes(phrase)) {
+              throw new Error(`${where}: capacity hint must state "${phrase}", got "${facts.hintText}"`);
+            }
+          }
+          // 串行等待与未知状态绝不允许被误读成容量不足/已满。
+          for (const phrase of expect.forbidden) {
+            if (facts.panelText.includes(phrase) || facts.hintText.includes(phrase)) {
+              throw new Error(`${where}: capacity panel must not report "${phrase}" (${facts.panelText} | ${facts.hintText})`);
+            }
+          }
+          if (facts.state === 'capacity-reached') {
+            throw new Error(`${where}: ${definition.id} must never be attributed to capacity shortage`);
+          }
+          // 截图只允许来自真实实现页面，先落盘再断言四组总览，保证截图与断言同源。
+          const file = path.join(targetDir, `capacity-and-mission-${viewport.name}-${definition.id}.png`);
+          // atomic-ok: capture the current rendered document right after the single atomic panel read above.
           await page.screenshot({ path: file, fullPage: true });
           captures.push({ path: file, surfaceId: 'capacity-and-mission', viewport: viewport.name, state: definition.id });
-          checks.push({ ok: true, surfaceId: 'capacity-and-mission', state: definition.id, viewport: viewport.name, detail: 'Rendered ' + panel.state + ' capacity facts from the local console service.' });
+          checks.push({
+            ok: true,
+            surfaceId: 'capacity-and-mission',
+            state: definition.id,
+            viewport: viewport.name,
+            detail: `Real overview page rendered ${expect.state} capacity facts: running=${facts.metrics.running}, dispatchable=${facts.metrics.dispatchable}, capacity=${facts.metrics.capacity}, waiting=${facts.metrics.waiting}; hint="${facts.hintText.trim()}".`,
+          });
+          const labels = facts.summary.map(card => card.label);
+          if (JSON.stringify(labels) !== JSON.stringify(OVERVIEW_SUMMARY_LABELS) || facts.summary.some(card => !card.value || !card.visible)) {
+            throw new Error(`${where}: existing four overview groups were altered (${JSON.stringify(labels)})`);
+          }
+          checks.push({
+            ok: true,
+            surfaceId: 'capacity-and-mission',
+            state: definition.id,
+            viewport: viewport.name,
+            detail: `Four existing overview groups intact and visible: ${labels.map((label, index) => `${label}=${facts.summary[index].value}`).join(', ')}.`,
+          });
+          if (facts.overflow) {
+            throw new Error(`${where}: page body overflows horizontally at ${viewport.name}`);
+          }
+          if (errors.length) {
+            throw new Error(`${where}: page errors reported: ${errors.join('; ')}`);
+          }
+          checks.push({
+            ok: true,
+            surfaceId: 'capacity-and-mission',
+            state: definition.id,
+            viewport: viewport.name,
+            detail: `Capacity panel visible with no horizontal overflow and no pageerror at ${viewport.name}.`,
+          });
           await context.close();
         }
-      } finally {
-        await close(server);
-        await close(hub.server);
       }
+    } finally {
+      await close(server);
+      await close(hub.server);
     }
     return { ok: true, checks, captures };
   } finally {

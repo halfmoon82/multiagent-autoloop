@@ -94,34 +94,71 @@ export function renderSummary(snapshot) {
   ];
   return items.map(([label, value, note, kind]) => { const card = el('article', `metric ${kind}`); card.append(el('div', 'metric-label', label), el('div', 'metric-value', String(value)), el('div', 'metric-note', note)); return card; });
 }
+// capacity-ui（surface capacity-and-mission）：总览调度事实面板。
+// 只展示服务端可核验字段（capacityStatus.running/queued/configuredCapacity/dispatchable/waitingReason，
+// 见 src/capacity-status.mjs）；派生展示态 idle/active/serial-wait/capacity-reached/failure-blocked/unverified/unknown
+// 仅用于文案归因，绝不把串行等待、无可执行任务或未知状态误报为「容量不足」。
+// 契约不变量：#capacity-status 容器上的 [data-capacity-status]（=waitingReason 原值）与
+// 「正在执行/可立即派发/已配置容量/等待条件」四格文案被 browser.spec 与 scheduling-design-evidence 断言，不得改动。
+const CAPACITY_WAITING_LABELS = {
+  none: '暂无排队任务',
+  'configured-capacity-reached': '已达配置上限',
+  'serial-wait': '串行/依赖等待',
+  'dependency-wait': '串行/依赖等待',
+  'failure-blocked': '失败任务阻塞',
+  'blocked-by-failures': '失败任务阻塞',
+  unknown: '调度状态待核验',
+  // 'unverified' 不在表中：按 queued 是否可核验动态生成文案
+};
+const CAPACITY_STATE_HINTS = {
+  idle: '空闲：当前无运行任务也无排队任务，属正常状态，不代表容量不足。',
+  active: '有任务正在正常推进，暂无排队积压。',
+  'serial-wait': '其余节点等待前置任务完成，属正常串行等待，不代表容量不足。',
+  'capacity-reached': '存在可运行任务，但当前并发已达配置上限；任务完成后释放容量，其他规则的工作可继续。',
+  'failure-blocked': '存在因失败而阻塞的任务，等待调度方处理，并非容量不足。',
+  unverified: '调度状态暂不可核验：已显示可核验部分，等待原因待核验，不误判为容量已满。',
+  unknown: '无法核验当前执行数与容量，相关数值按「待核验」显示，不误判为容量已满。',
+};
+export function deriveCapacityState(reason, running, queued) {
+  if (reason === 'unknown' || !Number.isSafeInteger(running)) return 'unknown';
+  if (reason === 'configured-capacity-reached') return 'capacity-reached';
+  if (reason === 'serial-wait' || reason === 'dependency-wait') return 'serial-wait';
+  if (reason === 'failure-blocked' || reason === 'blocked-by-failures') return 'failure-blocked';
+  if (reason === 'none') return running === 0 && queued === 0 ? 'idle' : 'active';
+  return 'unverified';
+}
 export function renderCapacityStatus(status = null) {
   const waitingReason = String(status?.waitingReason || 'unknown');
-  const running = Number.isSafeInteger(status?.running) ? String(status.running) : '待核验';
+  const runningRaw = Number.isSafeInteger(status?.running) ? status.running : null;
   const queued = Number.isSafeInteger(status?.queued) ? status.queued : null;
+  const running = runningRaw === null ? '待核验' : String(runningRaw);
   const capacity = Number.isSafeInteger(status?.configuredCapacity) ? String(status.configuredCapacity) : '待核验';
   const dispatchable = Number.isSafeInteger(status?.dispatchable) ? String(status.dispatchable) : '待核验';
-  const waiting = {
-    none: '暂无排队任务',
-    'configured-capacity-reached': '已达配置上限',
-    unverified: queued === null ? '调度状态待核验' : '有 ' + queued + ' 个排队任务，原因待核验',
-    unknown: '调度状态待核验',
-  }[waitingReason] || '调度状态待核验';
+  const state = deriveCapacityState(waitingReason, runningRaw, queued);
+  const waiting = waitingReason === 'unverified'
+    ? (queued === null ? '调度状态待核验' : `有 ${queued} 个排队任务，原因待核验`)
+    : CAPACITY_WAITING_LABELS[waitingReason] || '调度状态待核验';
   const panel = el('section', 'panel capacity-status-panel');
   panel.dataset.capacityStatus = waitingReason;
+  panel.dataset.capacityState = state;
   const heading = el('div', 'panel-heading');
   heading.append(el('div', '', '调度状态'), el('span', 'subtle', '仅显示已核验事实'));
   const grid = el('div', 'capacity-status-grid');
-  for (const [label, value, note] of [
-    ['正在执行', running, '已观测为 claimed 的执行轮次'],
-    ['可立即派发', dispatchable, '缺少跨规则可执行性与有效限制证明'],
-    ['已配置容量', capacity, '配置值，不代表可用空位'],
-    ['等待条件', waiting, '排队原因仅在证据充分时归因'],
+  for (const [metric, label, value, note] of [
+    ['running', '正在执行', running, '已观测为 claimed 的执行轮次'],
+    ['dispatchable', '可立即派发', dispatchable, '缺少跨规则可执行性与有效限制证明'],
+    ['capacity', '已配置容量', capacity, '配置值，不代表可用空位'],
+    ['waiting', '等待条件', waiting, '排队原因仅在证据充分时归因'],
   ]) {
     const item = el('div', 'capacity-status-item');
+    item.dataset.metric = metric;
     item.append(el('div', 'metric-label', label), el('div', 'capacity-status-value', value), el('div', 'metric-note', note));
     grid.append(item);
   }
-  panel.append(heading, grid);
+  const hint = el('div', 'subtle capacity-status-hint', CAPACITY_STATE_HINTS[state] || CAPACITY_STATE_HINTS.unknown);
+  hint.dataset.capacityHint = state;
+  hint.style.padding = '12px 20px 14px';
+  panel.append(heading, grid, hint);
   return [panel];
 }
 export function renderEnvironment(snapshot) {
@@ -538,8 +575,11 @@ export function renderSessionItems(sessions = [], { collapsed = {} } = {}) {
       ? String(session.mission?.goal || '').trim().replace(/\s+/g, ' ')
       : '';
     if (missionGoal) {
+      // 主线进度只对普通/设计会话展示（调度会话不启用主线归纳/门检，missionItemsManual 由后端保管、前端不覆盖）。
+      // data-mission-progress 供浏览器回归与设计证据采集精准断言可核验进度。
       const items = Array.isArray(session.mission?.items) ? session.mission.items : [];
       const done = items.filter(entry => entry?.done === true).length;
+      if (items.length) previewNode.dataset.missionProgress = `${done}/${items.length}`;
       const prefix = items.length ? `主线 ${done}/${items.length} · ` : '主线 · ';
       const shortGoal = missionGoal.length > 28 ? `${missionGoal.slice(0, 28)}…` : missionGoal;
       previewNode.classList.add('mission-hit');
