@@ -59,6 +59,30 @@ export function parseHubReviewHolder(holder) {
   return { holder: text, runId, attempt: Number(match[2]) };
 }
 
+// run 型占位的严格解析（#1504）：只认 hub-pr-review-<runId>-<attempt> 与 run-<runId>-<attempt>，
+// runId 与 attempt 都必须是正整数（无前导零、不为 0），其余形态一律 null，避免把旧式单段 PR 号或手工持有者误当 run。
+const REVIEW_RUN_HUB_RE = /^hub-pr-review-([1-9][0-9]*)-([1-9][0-9]{0,5})$/;
+const REVIEW_RUN_RAW_RE = /^run-([1-9][0-9]*)-([1-9][0-9]{0,5})$/;
+export function parseReviewRunHolder(holder) {
+  const text = String(holder ?? '').trim();
+  if (!HOLDER.test(text)) return null;
+  for (const [re, kind] of [[REVIEW_RUN_HUB_RE, 'hub-run'], [REVIEW_RUN_RAW_RE, 'raw-run']]) {
+    const parts = re.exec(text);
+    if (parts) return { kind, runId: Number(parts[1]), attempt: Number(parts[2]) };
+  }
+  return null;
+}
+
+// 旧式单段占位（#1222）：只认 hub-pr-review-<prNumber>（PR 号为正整数）；两段式是 run 型占位，不走这里。
+const LEGACY_PR_REVIEW_RE = /^hub-pr-review-([1-9][0-9]{0,6})$/;
+export function parseLegacyPrReviewHolder(holder) {
+  const text = String(holder ?? '').trim();
+  if (!HOLDER.test(text)) return null;
+  const match = LEGACY_PR_REVIEW_RE.exec(text);
+  if (!match) return null;
+  return { kind: 'legacy-pr', prNumber: Number(match[1]) };
+}
+
 export function claimMarker({ holder, head, state }) {
   return `<!-- review-claim:v1 ${JSON.stringify({ holder, head, state })} -->\n审阅占位：${state === 'active' ? `${holder} 正在审阅（head ${head}）` : `${holder} 已释放`}`;
 }
