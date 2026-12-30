@@ -65,12 +65,15 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
   const newest = out => [...(out?.runs || [])].sort((a, b) => b.run - a.run)[0] || null;
   return {
     async dispatch({ run, slot, worktree, branch, expectedAdvanceId, tier, platform, tierBumped, prompt, saveRoute }) {
-      const cwd = project || run.project;
+      // 路由规则按登记项目根解析，但 Hub worker 的 project/cwd 会直接决定进程启动目录。
+      // 两者不能混用：DAG slot worktree 位于 controller mirror 下，必须作为事件 project 传出。
+      const routingProject = project || run.project;
+      const workerProject = worktree || routingProject;
       const raw = readDagRules(config);
       const source = dagSource(config, raw);
       const enabledTier = tier && loadEnabledTiers(config?.root).has(tier) ? tier : null;
-      const base = dagEventType(cwd, run.role);
-      const tiered = enabledTier && dagEventType(cwd, `${run.role}.${enabledTier}`);
+      const base = dagEventType(routingProject, run.role);
+      const tiered = enabledTier && dagEventType(routingProject, `${run.role}.${enabledTier}`);
       const ordinary = () => {
         const tierRule = tiered && dagRoute(raw, source, tiered);
         const useTier = Boolean(tierRule?.when.types.includes(tiered));
@@ -79,7 +82,7 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
         // 禁止静默落回平台默认模型（dag.<slug>.review）。
         if (run.role === 'review' && enabledTier === 'light') {
           for (const fallbackTier of ['standard', 'heavy']) {
-            const fallbackType = dagEventType(cwd, `review.${fallbackTier}`);
+            const fallbackType = dagEventType(routingProject, `review.${fallbackTier}`);
             const fallbackRule = dagRoute(raw, source, fallbackType);
             if (fallbackRule?.when.types.includes(fallbackType)) {
               return {
@@ -96,12 +99,12 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
       let selected = run.hub?.dispatchRoute;
       if (!selected && platform) {
         try {
-          let candidate = dagPlatformRoute(raw, source, { project: cwd, role: run.role, tier: enabledTier, platform });
+          let candidate = dagPlatformRoute(raw, source, { project: routingProject, role: run.role, tier: enabledTier, platform });
           let actualTier = enabledTier;
           let tierFallback = null;
           if (!candidate && run.role === 'review' && enabledTier === 'light') {
             for (const fallbackTier of ['standard', 'heavy']) {
-              const alt = dagPlatformRoute(raw, source, { project: cwd, role: run.role, tier: fallbackTier, platform });
+              const alt = dagPlatformRoute(raw, source, { project: routingProject, role: run.role, tier: fallbackTier, platform });
               if (alt) {
                 candidate = alt;
                 actualTier = fallbackTier;
@@ -122,7 +125,7 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
       const post = async ({ type, target, fallback, actualTier, tierFallback }) => {
         const effectiveTier = actualTier || tier || null;
         const build = text => JSON.stringify({
-          project: cwd, rootRunId: run.rootRunId || run.runId, runId: run.runId, nodeId: run.nodeId,
+          project: workerProject, rootRunId: run.rootRunId || run.runId, runId: run.runId, nodeId: run.nodeId,
           role: run.role, generation: run.generation, attempt: run.attempt, slot, worktree, branch, expectedAdvanceId,
           model: target?.model ?? null, tier: effectiveTier,
           ...(tierFallback ? { requestedTier: tierFallback.requested, tierFallbackReason: tierFallback.reason } : {}),
