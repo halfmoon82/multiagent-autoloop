@@ -340,6 +340,66 @@ test('pacer preserves bytes across a non-aligned free-window boundary and releas
   assert.ok(Date.now() - resumedAt < 1500, 'cancelled pacing must not hold later queued streams');
 });
 
+test('client disconnect while an HTTP paced stream is backpressured releases the device queue', async t => {
+  const host = makeHostKeys();
+  const svc = createVpnServiceServer({ maxRelayBytesPerSec: 64 * 1024 * 1024 });
+  const baseUrl = await listen(svc.server);
+  t.after(() => closeServer(svc.server));
+  await registerHost(baseUrl, host, []);
+  let bulkStartedResolve;
+  const bulkStarted = new Promise(resolve => { bulkStartedResolve = resolve; });
+  const tunnel = await connectFakeHostTunnel(baseUrl, host, async stream => {
+    if (stream.meta.path.endsWith('/download')) {
+      stream.sendHeaders(200, { 'content-type': 'application/octet-stream' });
+      const chunk = Buffer.alloc(64 * 1024, 0x61);
+      for (let i = 0; i < 256; i += 1) {
+        if (stream.isAborted()) return;
+        stream.sendData(chunk);
+      }
+      stream.sendEnd();
+      bulkStartedResolve();
+      return;
+    }
+    stream.sendHeaders(200, { 'content-type': 'application/json' });
+    stream.sendData('{"ok":true}');
+    stream.sendEnd();
+  });
+  t.after(() => tunnel.close());
+  const installId = 'inst_backpressure';
+  const token = 'b'.repeat(64);
+  const ticket = signDeviceTicket(host, {
+    deviceId: 'dev_backpressure',
+    tokenHash: createHash('sha256').update(token).digest('hex'),
+    deviceInstallId: installId,
+    exp: Date.now() + 60_000,
+  });
+  const headers = { 'x-device-install-id': installId, 'x-vpn-ticket': ticket, 'x-device-token': token };
+  let closeClient;
+  const firstClosed = new Promise(resolve => { closeClient = resolve; });
+  const req = http.get(`${baseUrl}/v1/relay/${host.peerId}/api/mobile/sessions/s1/download`, { headers }, res => {
+    res.pause();
+    res.once('close', closeClient);
+  });
+  req.once('error', () => {});
+  await bulkStarted;
+  await new Promise(resolve => setTimeout(resolve, 250));
+  req.destroy();
+  await Promise.race([firstClosed, new Promise((_, reject) => setTimeout(() => reject(new Error('backpressured client did not close')), 2000))]);
+
+  const fastTunnel = await connectFakeHostTunnel(baseUrl, host, async stream => {
+    stream.sendHeaders(200, { 'content-type': 'application/json' });
+    stream.sendData('{"ok":true}');
+    stream.sendEnd();
+  });
+  t.after(() => fastTunnel.close());
+  const second = await fetch(`${baseUrl}/v1/relay/${host.peerId}/api/mobile/session`, {
+    headers,
+    signal: AbortSignal.timeout(2500),
+  });
+  assert.equal(second.status, 200, 'a closed HTTP response must not leave the shared per-device pacing queue pending');
+  assert.deepEqual(await second.json(), { ok: true });
+});
+
 test('按安装身份限流返回 429，且 >5MB 响应流与 /download 路径自动按配置速率限速（默认 512KB/s 可配）', async t => {
   const host = makeHostKeys();
   // 默认 512KB/s：5.25MB 响应流超出 5MB 阈值的 256KB 按 512KB/s 限速应耗时 ~500ms（至少 >= 380ms），而小 JSON < 80ms

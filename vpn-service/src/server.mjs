@@ -817,8 +817,21 @@ export function createVpnServiceServer({
               chunk,
               slice => new Promise(done => {
                 if (ac.signal.aborted || res.destroyed) { done(); return; }
-                if (res.write(slice)) done();
-                else res.once('drain', done);
+                let settled = false;
+                const finishWrite = () => {
+                  if (settled) return;
+                  settled = true;
+                  res.off('drain', onDrain);
+                  res.off('close', onClose);
+                  res.off('error', onClose);
+                  done();
+                };
+                const onDrain = () => finishWrite();
+                const onClose = () => finishWrite();
+                if (res.write(slice)) { finishWrite(); return; }
+                res.once('drain', onDrain);
+                res.once('close', onClose);
+                res.once('error', onClose);
               }),
               ac.signal,
             ),
