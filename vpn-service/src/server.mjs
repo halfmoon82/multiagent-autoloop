@@ -420,6 +420,21 @@ export function createVpnServiceServer({
   const activeDeviceTunnels = new Set();
   const seenNonces = new Map();
   const limiter = createDualRateLimiter({ ...rateLimit, now });
+  const installPacing = new Map();
+
+  const pacerForInstall = (deviceInstallId, options) => {
+    let meter = installPacing.get(deviceInstallId);
+    if (!meter) {
+      meter = { nextAvailableAt: 0, tail: Promise.resolve() };
+      installPacing.set(deviceInstallId, meter);
+      // shortcut: Keep at most 10,000 recent install IDs in memory; multi-instance deployments need shared coordination.
+      if (installPacing.size > 10_000) installPacing.delete(installPacing.keys().next().value);
+    } else {
+      installPacing.delete(deviceInstallId);
+      installPacing.set(deviceInstallId, meter);
+    }
+    return createStreamPacer({ ...options, state: meter });
+  };
 
   if (hostsFile && existsSync(hostsFile)) {
     try {
@@ -741,7 +756,7 @@ export function createVpnServiceServer({
   async function relayRequestOverSession(session, req, res, { targetPath, auth }) {
     const streamId = session.allocateStreamId();
     const ac = new AbortController();
-    const pacer = createStreamPacer({
+    const pacer = pacerForInstall(auth.deviceInstallId, {
       pathname: targetPath,
       thresholdBytes: largeStreamThresholdBytes,
       maxBytesPerSec: maxRelayBytesPerSec,
@@ -802,8 +817,24 @@ export function createVpnServiceServer({
               chunk,
               slice => new Promise(done => {
                 if (ac.signal.aborted || res.destroyed) { done(); return; }
-                if (res.write(slice)) done();
-                else res.once('drain', done);
+                let settled = false;
+                const finishWrite = () => {
+                  if (settled) return;
+                  settled = true;
+                  res.off('drain', onDrain);
+                  res.off('close', onClose);
+                  res.off('error', onClose);
+                  ac.signal.removeEventListener('abort', onAbort);
+                  done();
+                };
+                const onDrain = () => finishWrite();
+                const onClose = () => finishWrite();
+                const onAbort = () => finishWrite();
+                if (res.write(slice)) { finishWrite(); return; }
+                res.once('drain', onDrain);
+                res.once('close', onClose);
+                res.once('error', onClose);
+                ac.signal.addEventListener('abort', onAbort, { once: true });
               }),
               ac.signal,
             ),
@@ -984,7 +1015,7 @@ export function createVpnServiceServer({
         const clientStreamId = frame.streamId;
         const hostStreamId = session.allocateStreamId();
         const ac = new AbortController();
-        const pacer = createStreamPacer({
+        const pacer = pacerForInstall(auth.deviceInstallId, {
           pathname: safeTarget,
           thresholdBytes: largeStreamThresholdBytes,
           maxBytesPerSec: maxRelayBytesPerSec,
