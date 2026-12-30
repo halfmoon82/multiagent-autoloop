@@ -299,6 +299,40 @@ function workerFixture(options = {}) {
     client: { consoleUrl: 'http://127.0.0.1:50761', fetchFn, pollMs: 1, emit: () => {} } };
 }
 
+test('DAG worker keeps the registered project identity but starts in its claimed slot worktree', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'console-worker-dag-cwd-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'project');
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const mirror = path.join(root, 'mirror');
+  const store = createRunStore({ directory: path.join(root, 'dag-runs') });
+  const parent = store.createRun({ project, mirrorPath: mirror, planId: 'fixture', planDigest: 'fixture', nodeId: ROOT_NODE, role: 'dev',
+    nodes: [], confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true });
+  const node = store.claim(store.createNodeRun(parent.runId, { nodeId: 'a', role: 'dev' }).runId, { slot: 1 });
+  const worktree = path.join(mirror, '.worktrees', 'dag-' + parent.runId + '-slot-1');
+  mkdirSync(path.join(worktree, '.git'), { recursive: true });
+  const contextFile = path.join(root, 'worker', 'runs', 'fixture-1', 'context.json');
+  mkdirSync(path.dirname(contextFile), { recursive: true });
+  const dagContext = { project, rootRunId: parent.runId, runId: node.runId, nodeId: 'a', role: 'dev', generation: node.generation,
+    attempt: node.attempt, slot: 1, worktree, expectedAdvanceId: node.expectedAdvanceId };
+  writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'dag.fixture.dev', detail: JSON.stringify(dagContext) }] }));
+
+  let start;
+  const result = await runConsoleWorker({ access: 'edit', command: ['/fixture/codebuddy', '--acp'], cwd: project, prompt: 'fixture', contextFile }, {
+    requestFn: async (endpoint, body) => {
+      assert.equal(endpoint, '/api/worker-sessions');
+      start = body;
+      return { completedText: 'completed' };
+    },
+    emit: () => {},
+  });
+
+  assert.equal(result, 'completed');
+  assert.equal(start.cwd, worktree);
+  assert.equal(start.dagContext.project, project);
+  assert.equal(start.dagContext.worktree, worktree);
+});
+
 for (const cleanup of ['ok', 'http-error', 'lost-response', 'rejection', 'body-timeout']) {
   test(`confirmed reply and asks survive cleanup ${cleanup} through the plugin`, async () => {
     const f = workerFixture({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: fixedReply } }] });

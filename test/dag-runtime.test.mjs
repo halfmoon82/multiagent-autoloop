@@ -55,8 +55,8 @@ test('hub.dispatch：Hub 路由按项目根匹配，worker 启动目录必须是
 
   assert.equal(calls[0].body.type, 'dag.reliability.dev', '规则类型仍按登记项目根路由');
   const detail = JSON.parse(calls[0].body.detail);
-  assert.equal(detail.project, worktree, 'Hub worker 从事件 project/cwd 启动，不能回退到共享项目根');
-  assert.equal(detail.worktree, worktree);
+  assert.equal(detail.project, project, '登记项目身份供 Hub 路由和 DAG 授权校验使用');
+  assert.equal(detail.worktree, worktree, 'worker 启动目录由受信任的槽位 worktree 单独传递');
 });
 
 test('hub.dispatch：提示超 4000 字符不截断，全文落盘、事件正文只放读取路径', async () => {
