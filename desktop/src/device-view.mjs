@@ -57,6 +57,29 @@ const operation = [
   ['DELETE', /^\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)$/, '/sessions/$1/queue/$2'],
 ];
 
+export function describeUnavailableOperation(method, pathname) {
+  const verb = String(method || 'GET').toUpperCase();
+  if (verb === 'POST' && /^\/api\/dag-runs\/[^/]+(?:\/slots\/[^/]+)?\/slot-release$/.test(pathname)) {
+    return '释放槽位属于高风险操作，仅限本机控制台浏览器完成';
+  }
+  if (verb === 'POST' && /^\/api\/dag-runs\/[^/]+\/revive$/.test(pathname)) {
+    return '复活失败节点属于高风险操作，仅限本机控制台浏览器完成';
+  }
+  if (verb === 'POST' && /^\/api\/dag-runs\/[^/]+\/reconcile-delivery$/.test(pathname)) {
+    return '外部交付对账仅限本机控制台浏览器完成';
+  }
+  if (pathname === '/api/devices' || pathname.startsWith('/api/devices/')) {
+    return '设备绑定与授权管理仅限本机控制台浏览器完成';
+  }
+  if (verb === 'POST' && /^\/api\/scheduling-sessions\/[^/]+\/mission\/reconcile$/.test(pathname)) {
+    return '会话主线外部对账仅限本机控制台浏览器完成';
+  }
+  if (verb === 'POST' && /^\/api\/runs\/[^/]+\/cancel$/.test(pathname)) {
+    return '取消单次执行记录仅限本机控制台浏览器完成';
+  }
+  return '此操作需要在控制台浏览器中完成';
+}
+
 export function desktopDevicePath(method, pathname) {
   if (!pathname.startsWith('/api/') || /%2f|%5c|%25/i.test(pathname)) return null;
   const route = pathname.slice(4);
@@ -245,7 +268,12 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
         } catch { return previewFail(request, 502, '无法读取控制台预览'); }
       }
       const remote = desktopDevicePath(request.method, pathname);
-      if (!remote) return fail(403, '此操作需要在控制台浏览器中完成');
+      if (!remote) {
+        return Response.json({
+          error: describeUnavailableOperation(request.method, pathname),
+          code: 'REMOTE_OPERATION_UNAVAILABLE',
+        }, { status: 403 });
+      }
       const startingAudit = request.method === 'POST' && pathname === '/api/source-audits';
       const uncertainAudit = () => Response.json({
         error: '控制台响应超时，体检可能已在后台开始，请在列表里查看', code: 'SOURCE_AUDIT_START_UNCERTAIN',
@@ -254,6 +282,16 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
       const uncertainSessionCreate = () => Response.json({
         error: '控制台响应超时或连接中断，会话可能已在后台创建，请先刷新会话列表确认，避免重复创建',
         code: 'SESSION_CREATE_UNCERTAIN',
+      }, { status: 502 });
+      const creatingDag = request.method === 'POST' && pathname === '/api/dag-runs';
+      const uncertainDagCreate = () => Response.json({
+        error: '控制台响应超时或连接中断，DAG 创建可能已在后台进行，请先刷新运行列表核实，避免重复提交',
+        code: 'DAG_CREATE_UNCERTAIN',
+      }, { status: 502 });
+      const cancellingDag = request.method === 'POST' && /^\/api\/dag-runs\/[a-zA-Z0-9_-]+\/cancel$/.test(pathname);
+      const uncertainDagCancel = () => Response.json({
+        error: '控制台响应超时或连接中断，取消请求可能已送达，请刷新运行详情核实（可安全重试）',
+        code: 'DAG_CANCEL_UNCERTAIN',
       }, { status: 502 });
       const headers = { 'x-device-token': token, 'x-console-request': '1' };
       const contentType = request.headers.get('content-type');
@@ -271,7 +309,12 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
       const signal = download ? request.signal : AbortSignal.any([request.signal, AbortSignal.timeout(timeoutMs)]);
       let response, payload, jsonRead = false;
       try {
-        const body = request.body ? { body: request.body, duplex: 'half' } : {};
+        // 缓冲请求体为定长字节再发上游：避免 HTTP/1.1 服务端在读体前提前返回 401/403（如设备被吊销）时，
+        // 流式 chunked 写体触发 EPIPE/ECONNRESET 把真实 401 误报成 502 网络失败。
+        const rawBody = request.body && request.method !== 'GET' && request.method !== 'HEAD'
+          ? new Uint8Array(await request.arrayBuffer())
+          : null;
+        const body = rawBody ? { body: rawBody } : {};
         const options = {
           method: request.method === 'HEAD' ? 'GET' : request.method, headers, redirect: 'error', signal, ...body,
         };
@@ -319,6 +362,8 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
           await response.body?.cancel();
           if (startingAudit) return uncertainAudit();
           if (creatingSession && response.status >= 500) return uncertainSessionCreate();
+          if (creatingDag && response.status >= 500) return uncertainDagCreate();
+          if (cancellingDag && response.status >= 500) return uncertainDagCancel();
           return fail(502, '控制台没有返回设备接口响应');
         }
         if (remote === `${deviceApi}/desktop-plugins` && response.status === 404) {
@@ -359,9 +404,10 @@ export function createDeviceView({ bindingStore, consoleId, canAccess = () => fa
         } });
       } catch (error) {
         if (startingAudit) return uncertainAudit();
-        if (creatingSession && (!request.signal?.aborted && (signal?.aborted || error?.code === 'RESPONSE_STREAM_ERROR'))) {
-          return uncertainSessionCreate();
-        }
+        const interrupted = !request.signal?.aborted && (signal?.aborted || error?.code === 'RESPONSE_STREAM_ERROR');
+        if (creatingSession && interrupted) return uncertainSessionCreate();
+        if (creatingDag && interrupted) return uncertainDagCreate();
+        if (cancellingDag && interrupted) return uncertainDagCancel();
         return fail(502, '无法连接控制台设备接口');
       }
     }
