@@ -11,6 +11,8 @@ import { createDagService } from '../src/dag-service.mjs';
 import { createRunStore } from '../src/dag-run.mjs';
 import { createPlanDigest } from '../src/vibe-plan.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
+// capacity-ui P2-1/P2-2 总览面回归套件：本文件是 npm run test:browser 的主链入口，复用总览用例保证 CI 必跑（不改 package.json）。
+import { runBrowserOverviewTests } from './browser-overview.spec.mjs';
 
 // 预检需要的能力记录：vibe 5.2.7 `vibe attest` 真实写出的形态（测试夹具，非控制台代写）。
 function attestRecord() {
@@ -592,4 +594,133 @@ test('DAG 暂停文案人话化且节点复活/合并后不残留旧 gateReason�
     if (gctx) await gctx.close(); await close(gserver); await close(ghub.server);
     rmSync(groot, { recursive: true, force: true }); rmSync(gprofile, { recursive: true, force: true });
   }
+});
+
+// capacity-ui（DAG 页）：DAG 视图必须按服务端可核验事实归因等待原因，
+// 串行/依赖等待与失败阻塞不得被说成「容量不足」，无法核验时一律显示「待核验」。
+test('browser: DAG 页调度状态区分空闲/活跃/串行等待/达上限/失败阻塞/未知', async () => {
+  const croot = mkdtempSync(path.join(tmpdir(), 'dag-capacity-ui-'));
+  const cprofile = mkdtempSync(path.join(tmpdir(), 'dag-capacity-profile-'));
+  writeFileSync(path.join(croot, 'rules.json'), JSON.stringify({ rules: [] }));
+  const cstore = createRunStore({ directory: path.join(croot, 'dag-runs') });
+  const cdagService = createDagService({ root: croot, store: cstore });
+  const chub = await fakeHub((req, res) => json(res, req.url === '/v1/state' ? { seq: 1, totals: {}, spending: { today: {} }, cards: [], agents: [], channels: [], lines: [], runs: [], timers: [] } : { ok: true }));
+  const csessions = { async list() { return []; }, async listArchived() { return []; }, dispose() {} };
+  const cserver = createConsoleServer({ hubUrl: chub.url, ownerKey: 'k', rulesFile: path.join(croot, 'rules.json'), root: croot, projectRoots: [croot], dagService: cdagService }, csessions);
+  const curl = await listen(cserver);
+
+  // 当前场景注入点：只改 capacityStatus，其余快照字段保持服务端真实形态。
+  let scenario = null;
+  let cctx;
+  try {
+    cctx = await chromium.launchPersistentContext(cprofile, { channel: 'chrome', headless: true, viewport: { width: 1440, height: 900 } });
+    const page = await cctx.newPage();
+    const pageErrors = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+    await page.route(url => url.pathname.endsWith('/api/state'), async route => {
+      try {
+        const upstream = await route.fetch();
+        const body = await upstream.json();
+        body.capacityStatus = scenario;
+        await route.fulfill({ status: upstream.status(), contentType: 'application/json', body: JSON.stringify(body) });
+      } catch {
+        try { await route.abort(); } catch { /* context closing */ }
+      }
+    });
+
+    await page.goto(curl);
+    await page.locator('#dag-overview-list').waitFor();
+    // DAG 视图默认隐藏：只等挂载，可见性由后续切到 DAG 视图的既有回归覆盖。
+    await page.waitForFunction(() => Boolean(document.querySelector('#dag-capacity-status [data-capacity-status]')), null, { timeout: 10000 });
+
+    const readCapacity = () => page.evaluate(() => {
+      const box = document.getElementById('dag-capacity-status');
+      const panel = box?.querySelector('[data-capacity-status]');
+      const hint = box?.querySelector('[data-capacity-hint]');
+      const metric = name => box?.querySelector(`.capacity-status-item[data-metric="${name}"] .capacity-status-value`)?.textContent || '';
+      return {
+        inDagView: Boolean(box?.closest('#view-dag')),
+        reason: panel?.dataset.capacityStatus || '',
+        state: panel?.dataset.capacityState || '',
+        hint: hint?.textContent || '',
+        text: box?.textContent || '',
+        running: metric('running'),
+        dispatchable: metric('dispatchable'),
+        capacity: metric('capacity'),
+        waiting: metric('waiting'),
+      };
+    });
+    const applyScenario = async (next, expectedReason, expectedState) => {
+      scenario = next;
+      await page.locator('#refresh').click();
+      await page.waitForFunction(
+        ({ reason, state }) => {
+          const panel = document.querySelector('#dag-capacity-status [data-capacity-status]');
+          return panel?.dataset.capacityStatus === reason && panel?.dataset.capacityState === state;
+        },
+        { reason: expectedReason, state: expectedState },
+        { timeout: 10000 },
+      );
+      return readCapacity();
+    };
+
+    // 四格文案与总览同源，不得因 DAG 页复用而丢格。
+    const idle = await applyScenario({ running: 0, queued: 0, configuredCapacity: 8, dispatchable: null, waitingReason: 'none' }, 'none', 'idle');
+    assert.equal(idle.inDagView, true, 'DAG 调度状态必须落在 DAG 视图内');
+    assert.equal(idle.reason, 'none');
+    for (const label of ['调度状态', '正在执行', '可立即派发', '已配置容量', '等待条件']) {
+      assert.ok(idle.text.includes(label), `缺少指标格：${label}`);
+    }
+    assert.equal(idle.running, '0');
+    assert.equal(idle.capacity, '8');
+    assert.equal(idle.dispatchable, '待核验', '缺少可执行性证明时必须显示待核验');
+    assert.equal(idle.waiting, '暂无排队任务');
+    assert.match(idle.hint, /不代表容量不足/, '空闲不得被读成容量不足');
+
+    const active = await applyScenario({ running: 2, queued: 0, configuredCapacity: 8, dispatchable: null, waitingReason: 'none' }, 'none', 'active');
+    assert.equal(active.running, '2');
+    assert.equal(active.waiting, '暂无排队任务');
+
+    const serial = await applyScenario({ running: 1, queued: 3, configuredCapacity: 8, dispatchable: null, waitingReason: 'serial-wait' }, 'serial-wait', 'serial-wait');
+    assert.equal(serial.reason, 'serial-wait');
+    assert.equal(serial.waiting, '串行/依赖等待');
+    assert.match(serial.hint, /串行等待/);
+    assert.match(serial.hint, /不代表容量不足/, '串行等待必须显式声明不是容量不足');
+    assert.doesNotMatch(serial.waiting, /容量/);
+
+    const dependency = await applyScenario({ running: 1, queued: 1, configuredCapacity: 8, dispatchable: null, waitingReason: 'dependency-wait' }, 'dependency-wait', 'serial-wait');
+    assert.equal(dependency.waiting, '串行/依赖等待');
+
+    const reached = await applyScenario({ running: 8, queued: 2, configuredCapacity: 8, dispatchable: null, waitingReason: 'configured-capacity-reached' }, 'configured-capacity-reached', 'capacity-reached');
+    assert.equal(reached.waiting, '已达配置上限');
+    assert.match(reached.hint, /配置上限/);
+
+    const blocked = await applyScenario({ running: 1, queued: 1, configuredCapacity: 8, dispatchable: null, waitingReason: 'failure-blocked' }, 'failure-blocked', 'failure-blocked');
+    assert.equal(blocked.waiting, '失败任务阻塞');
+    assert.match(blocked.hint, /并非容量不足/, '失败阻塞必须显式声明不是容量不足');
+
+    const unverified = await applyScenario({ running: 1, queued: 2, configuredCapacity: 8, dispatchable: null, waitingReason: 'unverified' }, 'unverified', 'unverified');
+    assert.equal(unverified.waiting, '有 2 个排队任务，原因待核验');
+    assert.match(unverified.hint, /不误判为容量已满/);
+
+    // 无法核验（服务端未给出 capacityStatus）：数值一律「待核验」，绝不显示 0 或凭空推断容量。
+    const unknown = await applyScenario(null, 'unknown', 'unknown');
+    assert.equal(unknown.reason, 'unknown');
+    assert.equal(unknown.running, '待核验');
+    assert.equal(unknown.capacity, '待核验');
+    assert.equal(unknown.dispatchable, '待核验');
+    assert.doesNotMatch(unknown.text, /正在执行\s*0/);
+    assert.match(unknown.hint, /待核验/);
+
+    assert.deepEqual(pageErrors, [], `不得产生页面错误：${pageErrors.join('; ')}`);
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  } finally {
+    if (cctx) await cctx.close(); await close(cserver); await close(chub.server);
+    rmSync(croot, { recursive: true, force: true }); rmSync(cprofile, { recursive: true, force: true });
+  }
+});
+
+// ---- capacity-ui P2-1/P2-2：总览面容量状态与主线 PR 核验回归（复用 browser-overview 全套用例，纳入 test:browser 主链）----
+test('总览容量状态与会话主线抽屉 PR 核验回归：待核验不裸露 UNKNOWN、不误报为容量不足', async () => {
+  await runBrowserOverviewTests();
 });

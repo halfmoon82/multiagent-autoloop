@@ -1,6 +1,6 @@
 // DAG 视图：总览分组、运行详情、历史运行。所有上游文本只经 textContent 写入。
 // #75：节点/波次/环形/详情统一走 progress-view.mjs 的同一套组件语言，与串行链同构。
-import { el, projectStatusChips } from './views.mjs';
+import { el, projectStatusChips, renderCapacityStatus } from './views.mjs';
 import { projectName } from './format.mjs';
 import { buildDagNodes, donutModel, formatUsage, segmentColor, sumUsage } from './dag-model.mjs';
 import { buildDagView, progressDonut, progressNodeCard, progressOverview, renderProgressDetail } from './progress-view.mjs';
@@ -112,6 +112,20 @@ function dagView(detail) {
     ],
     detailContracts: node => [{ title: '当前任务摘要', lines: [node.summary] }],
   };
+}
+
+// capacity-ui（DAG 页）：DAG 视图的调度事实面板，与总览 #capacity-status 同源复用 views.mjs。
+// 只呈现服务端可核验字段（capacityStatus.running/queued/configuredCapacity/dispatchable/waitingReason）；
+// 串行/依赖等待、失败阻塞与无法核验分别按 views.mjs 文案归因，绝不显示为「容量不足/容量已满」。
+export function renderDagCapacityStatus(status = null) {
+  const panels = renderCapacityStatus(status);
+  for (const panel of panels) {
+    panel.classList.add('dag-capacity-status-panel');
+    panel.dataset.dagCapacity = '1';
+    panel.append(el('p', 'subtle dag-capacity-note',
+      'DAG 页与总览读同一份调度快照：槽位占用只反映已核验的执行轮次，缺少可执行性证明时按「待核验」显示，不按配置上限推断空位。'));
+  }
+  return panels;
 }
 
 // 总览：每个活跃 DAG 一张卡；环形 + 分组四栏节点卡片，与串行链同构。
