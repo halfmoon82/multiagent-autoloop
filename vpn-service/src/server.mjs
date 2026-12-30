@@ -425,7 +425,7 @@ export function createVpnServiceServer({
   const pacerForInstall = (deviceInstallId, options) => {
     let meter = installPacing.get(deviceInstallId);
     if (!meter) {
-      meter = { nextAvailableAt: 0, tail: Promise.resolve() };
+      meter = { nextAvailableAt: 0, tail: Promise.resolve(), writeTail: Promise.resolve() };
       installPacing.set(deviceInstallId, meter);
       // shortcut: Keep at most 10,000 recent install IDs in memory; multi-instance deployments need shared coordination.
       if (installPacing.size > 10_000) installPacing.delete(installPacing.keys().next().value);

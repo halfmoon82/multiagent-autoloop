@@ -151,37 +151,42 @@ export function createStreamPacer({
       for (let offset = 0; offset < src.length; offset += step) {
         if (signal?.aborted) return;
         const slice = src.subarray(offset, Math.min(src.length, offset + step));
-        const task = meter.tail.then(async () => {
-          if (signal?.aborted) return;
+        const reservation = meter.tail.then(() => {
+          if (signal?.aborted) return null;
           const nowMs = now();
           const prevTotal = totalBytes;
           totalBytes += slice.length;
           const newlyThrottled = Math.max(0, totalBytes - Math.max(prevTotal, freeWindow));
-          if (newlyThrottled <= 0) {
-            await writeChunk(slice);
-            return;
-          }
-
           throttledBytes += newlyThrottled;
-          const pacedSlice = slice.subarray(slice.length - newlyThrottled);
+          const freeBytes = slice.length - newlyThrottled;
           const startAt = Math.max(nowMs, meter.nextAvailableAt || nowMs);
-          const endAt = startAt + (newlyThrottled / rate) * 1000;
-          meter.nextAvailableAt = endAt;
-          const waitMs = Math.ceil(endAt - nowMs);
+          const dueAt = startAt + (newlyThrottled / rate) * 1000;
+          if (newlyThrottled > 0) meter.nextAvailableAt = dueAt;
+          return { freeBytes, newlyThrottled, dueAt };
+        });
+        meter.tail = reservation.then(() => {}, () => {});
+        const plan = await reservation;
+        if (!plan) return;
+        let waitMs = Math.ceil(plan.dueAt - now());
+        if (waitMs > 0) {
+          totalWaitMs += waitMs;
+          await abortableSleep(waitMs, signal);
+        }
+        if (signal?.aborted) return;
+
+        const writeTask = (meter.writeTail || Promise.resolve()).then(async () => {
+          if (signal?.aborted) return;
+          waitMs = Math.ceil(plan.dueAt - now());
           if (waitMs > 0) {
             totalWaitMs += waitMs;
             await abortableSleep(waitMs, signal);
           }
-          if (signal?.aborted) {
-            meter.nextAvailableAt = now();
-            return;
-          }
-          const freeBytes = slice.length - newlyThrottled;
-          if (freeBytes > 0) await writeChunk(slice.subarray(0, freeBytes));
-          await writeChunk(pacedSlice);
+          if (signal?.aborted) return;
+          if (plan.freeBytes > 0) await writeChunk(slice.subarray(0, plan.freeBytes));
+          if (plan.newlyThrottled > 0) await writeChunk(slice.subarray(plan.freeBytes));
         });
-        meter.tail = task.catch(() => {});
-        await task;
+        meter.writeTail = writeTask.then(() => {}, () => {});
+        await writeTask;
       }
     },
     stats() {
