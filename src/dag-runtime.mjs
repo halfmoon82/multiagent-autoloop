@@ -13,8 +13,8 @@ import { createPublisher } from './dag-publish.mjs';
 import { ROOT_NODE, belongsToRoot, createRunStore, isTerminal, RECEIPT_DIAG_CATEGORIES, redactDiagText } from './dag-run.mjs';
 import { TERMINAL_STATUS_LABELS } from './node-events.mjs';
 import { registerSessionArtifact, validateArtifactPath } from './artifacts.mjs';
-import { SessionArchive } from './session-archive.mjs';
-import { createProgressNotifier, createSentStore, createWakeHistoryStore, wakeHistoryFile, wakeSentFile } from './dag-stall.mjs';
+import { SessionArchive, resolveContinuationChain } from './session-archive.mjs';
+import { createDeliveryRecordStore, createProgressNotifier, createSentStore, createWakeHistoryStore, deliveryRecordFile, wakeHistoryFile, wakeSentFile } from './dag-stall.mjs';
 import { createSlotRuntime, seg } from './dag-slots.mjs';
 import { createSharedDeps } from './dag-deps.mjs';
 import * as wip from './dag-wip.mjs';
@@ -863,6 +863,14 @@ export function buildCloseoutMessage(data, { reportPath, reportSha256, at = new 
   for (const item of (data.deliverables || []).filter(entry => entry.verified)) {
     lines.push(`- ${item.purpose}：${item.path}（${item.status}，.sha256: ${item.sha256}）`);
   }
+  // #864 / R5：未验证或校验失败的约定产物必须显式列出，绝不静默漏报成「全部交付」
+  const unverified = (data.deliverables || []).filter(entry => !entry.verified);
+  if (unverified.length) {
+    lines.push(`未交付/未验证约定产物（${unverified.length} 项，交付未完成）：`);
+    for (const item of unverified) {
+      lines.push(`- 未交付：${item.path}（${item.purpose || '约定交付物'}${item.status ? `，${item.status}` : ''}）`);
+    }
+  }
   if (data.failureReason) lines.push(`终止原因：${data.failureReason}`);
   if (data.incompleteNodes.length) lines.push(`未完成项：${data.incompleteNodes.map(n => `${n.nodeId}(${n.state})`).join('、')}`);
   lines.push('在「产物」页打开完整报告');
@@ -893,6 +901,13 @@ export function buildCloseoutMessage(data, { reportPath, reportSha256, at = new 
         status: entry.status,
         sha256: entry.sha256,
       })),
+      undeliveredDeliverables: unverified.map(entry => ({
+        path: entry.path,
+        purpose: entry.purpose,
+        status: entry.status || '未验证',
+        nodeId: entry.nodeId || null,
+      })),
+      deliveryIncomplete: unverified.length > 0,
     },
   };
 }
@@ -963,8 +978,62 @@ export function isSchedulingSessionLive(sessionId, { runtimeRoot = null, schedul
   }
 }
 
-function resolveBoundSessionId({ rootRun, runtimeRoot, explicitSessionId = null, schedulingSessions = null } = {}) {
-  const direct = String(explicitSessionId || authorizationSessionId(rootRun) || rootRun?.sessionId || '').trim();
+// 读取会话记录快照（内存优先，其次磁盘存档）；读不到返回 null（调用方按「无本地记录」处理）。
+function readSessionSnapshot(sessionId, { runtimeRoot = null, schedulingSessions = null } = {}) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return null;
+  const live = schedulingSessions?.sessions;
+  if (live && typeof live.get === 'function') {
+    const rec = live.get(sid);
+    if (rec && typeof rec === 'object') return rec;
+  }
+  if (!runtimeRoot || !SESSION_UUID_RE.test(sid)) return null;
+  try {
+    const rec = JSON.parse(readFileSync(path.join(runtimeRoot, 'console-sessions', `${sid}.json`), 'utf8'));
+    return rec && typeof rec === 'object' ? rec : null;
+  } catch {
+    return null;
+  }
+}
+
+// 沿续跑链追同项目存活后继：优先经实时 SchedulingSessionManager（内存 + 存档 + 链尾），
+// 其次直接读存档链；任何解析异常都退化为「未解析」，绝不猜测目标会话。
+function followContinuationSuccessor(sessionId, { runtimeRoot = null, project = null, schedulingSessions = null } = {}) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return { sessionId: null, resolved: false, reason: 'not_found' };
+  if (typeof schedulingSessions?.resolveDeliverySession === 'function') {
+    try {
+      const res = schedulingSessions.resolveDeliverySession(sid, { project, kind: 'scheduling' });
+      if (res && typeof res === 'object') return res;
+    } catch { /* 实时管理器解析失败时退回存档链解析 */ }
+  }
+  try {
+    return resolveContinuationChain(runtimeRoot, sid, {
+      project,
+      kind: 'scheduling',
+      isLive: id => isSchedulingSessionLive(id, { runtimeRoot, schedulingSessions }),
+      getSession: id => {
+        const rec = readSessionSnapshot(id, { runtimeRoot, schedulingSessions });
+        if (!rec) return null;
+        return {
+          id: rec.id || id,
+          project: rec.project ?? null,
+          kind: rec.kind || 'scheduling',
+          status: rec.status ?? null,
+          continuedTo: rec.continuedTo || null,
+          continuedFrom: rec.continuedFrom || null,
+        };
+      },
+    });
+  } catch {
+    return { sessionId: null, resolved: false, reason: 'unresolved' };
+  }
+}
+
+// 证据式归属：仅在无冻结 sessionId 时使用，按同项目会话转录证据（runId/planId 文本、
+// 唯一活跃会话、生命周期重叠）挑出唯一归属会话；证据不足返回 null，绝不盲投。
+function inferBoundSessionId({ rootRun, runtimeRoot, explicitSessionId = null, schedulingSessions = null } = {}) {
+  const direct = String(explicitSessionId || '').trim();
   if (direct) return direct;
   if (!rootRun?.project) return null;
   const target = normalizeProjectKey(rootRun.project);
@@ -1045,6 +1114,86 @@ function resolveBoundSessionId({ rootRun, runtimeRoot, explicitSessionId = null,
   }
   const beforeEnd = candidates.filter(createdBeforeEnd);
   return beforeEnd.length === 1 ? beforeEnd[0].id : null;
+}
+
+// 解析终态交付目标（供 dag-stall / 终态报告共用）：冻结的 authorizationBasis.sessionId 不再免检直返。
+// 先做同项目校验（跨项目一律拒绝，绝不跨项目投递），再沿续跑链追同项目存活后继；
+// 已关闭且无存活后继时不返回可投递会话（reason=session_closed / closed），
+// 仅在确无归属目标时返回 sessionId=null（此时产物登记与消息投递都不得假报成功）。
+export function resolveDeliveryTarget(rootRun, { runtimeRoot = null, explicitSessionId = null, schedulingSessions = null } = {}) {
+  const project = rootRun?.project || null;
+  const target = normalizeProjectKey(project);
+  const frozen = String(explicitSessionId || authorizationSessionId(rootRun) || rootRun?.sessionId || '').trim();
+  const crossProject = reason => ({
+    sessionId: null, artifactSessionId: null, reason: 'cross_project', crossProject: true, frozenSessionId: frozen || null,
+  });
+  if (!rootRun || (!frozen && !project)) {
+    return { sessionId: null, artifactSessionId: null, reason: 'no_target', crossProject: false, frozenSessionId: frozen || null };
+  }
+
+  if (frozen) {
+    const snap = readSessionSnapshot(frozen, { runtimeRoot, schedulingSessions });
+    // 跨项目冻结会话：直接拒绝投递与登记，绝不把本 run 的结论写进他项目会话。
+    if (snap && target && snap.project && normalizeProjectKey(snap.project) !== target) return crossProject();
+    // 无论冻结会话当前存活、已关闭还是档案缺失（#1491 旧档 404），先沿续跑链追同项目存活后继。
+    const chain = followContinuationSuccessor(frozen, { runtimeRoot, project, schedulingSessions });
+    if (chain?.crossProject === true || chain?.reason === 'cross_project') return crossProject();
+    if (chain?.sessionId && chain.reason === 'ok') {
+      if (chain.sessionId !== frozen) {
+        return {
+          sessionId: chain.sessionId,
+          artifactSessionId: chain.sessionId,
+          reason: 'continued',
+          continuedFrom: frozen,
+          crossProject: false,
+          frozenSessionId: frozen,
+        };
+      }
+      return { sessionId: frozen, artifactSessionId: frozen, reason: 'ok', crossProject: false, frozenSessionId: frozen };
+    }
+    // 本地既无该会话也无任何后继（未落盘/自定义运行目录）：沿用冻结授权会话本身，保持既有交付语义。
+    if (!snap) {
+      return { sessionId: frozen, artifactSessionId: frozen, reason: 'frozen', crossProject: false, frozenSessionId: frozen };
+    }
+    if (isSchedulingSessionLive(frozen, { runtimeRoot, schedulingSessions })) {
+      return { sessionId: frozen, artifactSessionId: frozen, reason: 'ok', crossProject: false, frozenSessionId: frozen };
+    }
+    // 已关闭且无存活后继：保留该会话作为产物页归属（其产物清单仍可查看），但不得当作可投递会话。
+    return {
+      sessionId: null,
+      artifactSessionId: frozen,
+      reason: chain?.reason === 'session_closed' ? 'session_closed' : (chain?.reason || 'session_closed'),
+      closed: true,
+      crossProject: false,
+      frozenSessionId: frozen,
+    };
+  }
+
+  const inferred = inferBoundSessionId({ rootRun, runtimeRoot, schedulingSessions });
+  if (!inferred) {
+    return { sessionId: null, artifactSessionId: null, reason: 'no_target', crossProject: false, frozenSessionId: null };
+  }
+  const chain = followContinuationSuccessor(inferred, { runtimeRoot, project, schedulingSessions });
+  if (chain?.crossProject === true || chain?.reason === 'cross_project') return crossProject();
+  if (chain?.sessionId && chain.reason === 'ok' && chain.sessionId !== inferred) {
+    return {
+      sessionId: chain.sessionId,
+      artifactSessionId: chain.sessionId,
+      reason: 'continued',
+      continuedFrom: inferred,
+      crossProject: false,
+      frozenSessionId: null,
+    };
+  }
+  if (!isSchedulingSessionLive(inferred, { runtimeRoot, schedulingSessions })) {
+    return { sessionId: null, artifactSessionId: inferred, reason: 'session_closed', closed: true, crossProject: false, frozenSessionId: null };
+  }
+  return { sessionId: inferred, artifactSessionId: inferred, reason: 'inferred', crossProject: false, frozenSessionId: null };
+}
+
+// 兼容旧调用点：严格口径的绑定会话 ID（跨项目/无归属时为 null）。
+export function resolveBoundSessionId(opts = {}) {
+  return resolveDeliveryTarget(opts?.rootRun, opts).sessionId;
 }
 
 function finalReportStateFile({ store, config, runId }) {
@@ -1233,11 +1382,36 @@ export async function deliverDagFinalReport({
     saveFinalReportState(stateFile, store, rootRun.runId, state);
   }
 
+  // 交付目标：冻结会话经同项目校验与续跑链解析；跨项目或无归属目标时一律为 null，
+  // 产物登记与消息投递都据此判定，绝不向已关闭/他项目会话假报成功。
+  const delivery = resolveDeliveryTarget(rootRun, {
+    runtimeRoot: config?.root,
+    explicitSessionId: sessionId,
+    schedulingSessions,
+  });
+  const boundSessionId = delivery.artifactSessionId || delivery.sessionId || null;
+  const previousBoundSessionId = state.sessionId || null;
+  if (boundSessionId && boundSessionId !== previousBoundSessionId) {
+    // 续跑后绑定目标改指最新存活会话：同步刷新并补挂新会话「产物」页，避免崩溃恢复或延迟续跑后新会话缺产物
+    state.sessionId = boundSessionId;
+    state.continuedFrom = delivery.continuedFrom || previousBoundSessionId;
+    if (previousBoundSessionId) state.artifactsRegistered = false;
+  } else if (!state.sessionId) {
+    state.sessionId = boundSessionId;
+  }
+
   // 阶段 2：经显式会话产物登记通道挂入绑定调度会话「产物」页（不依赖交互轮次快照差，会话闲置或已关闭照常落盘）
-  const boundSessionId = state.sessionId || resolveBoundSessionId({ rootRun, runtimeRoot: config?.root, explicitSessionId: sessionId, schedulingSessions });
   if (!state.artifactsRegistered) {
+    if (!boundSessionId) {
+      // 无可用绑定会话（跨项目拒绝 / 无归属目标）：绝不假报登记成功，保留下轮重试路径
+      state.lastDeliveryError = `产物登记未完成：无可用绑定调度会话（${delivery.reason || 'no_target'}）`;
+      state.deliveryTargetReason = delivery.reason || 'no_target';
+      saveFinalReportState(stateFile, store, rootRun.runId, state);
+      log(`[dag-final-report] ${rootRun.runId} 无可用绑定调度会话，产物登记待补：${state.lastDeliveryError}`);
+      return { ok: true, pending: true, ...state };
+    }
     const registeredPaths = [];
-    if (boundSessionId && config?.root) {
+    if (config?.root) {
       registerSessionArtifact({
         root: config.root,
         sessionId: boundSessionId,
@@ -1273,7 +1447,8 @@ export async function deliverDagFinalReport({
     }
     Object.assign(state, {
       artifactsRegistered: true,
-      sessionId: boundSessionId || null,
+      sessionId: boundSessionId,
+      deliveryTargetReason: delivery.reason || null,
       registeredPaths,
     });
     saveFinalReportState(stateFile, store, rootRun.runId, state);
@@ -1287,46 +1462,81 @@ export async function deliverDagFinalReport({
       at: new Date(now()).toISOString(),
     });
     state.deliveryAttempts = (Number(state.deliveryAttempts) || 0) + 1;
+    // 实时管理器在场时只认它解析出的存活目标（已关闭无后继 / 跨项目一律拒投）；
+    // 无管理器时才回落写会话存档本身（该会话产物页与存档记录仍属本 run 的绑定目标）。
+    const managerDelivers = typeof schedulingSessions?.deliverCloseoutMessage === 'function';
+    const messageTargetId = managerDelivers
+      ? (delivery.sessionId || null)
+      : (delivery.artifactSessionId || delivery.sessionId || null);
     try {
       if (typeof deliverMessage === 'function') {
+        const customTargetId = delivery.sessionId || state.sessionId || null;
         await deliverMessage({
-          sessionId: state.sessionId,
+          sessionId: customTargetId,
           rootRun,
           message,
           reportPath: state.reportPath,
           reportSha256: state.reportSha256,
           data,
         });
-      } else if (state.sessionId) {
-        // 优先经实时 SchedulingSessionManager 投递（同步更新内存消息并持久化存档，避免下次 #persist 覆盖收口消息）；
-        // 会话已关闭不在内存时回落直接追加到会话存档。
-        let deliveredLive = false;
-        if (typeof schedulingSessions?.deliverCloseoutMessage === 'function') {
-          const liveRes = await schedulingSessions.deliverCloseoutMessage(state.sessionId, message, {
-            runId: rootRun.runId,
-            reportPath: state.reportPath,
-          });
-          deliveredLive = Boolean(liveRes?.delivered);
-        }
-        if (!deliveredLive) {
-          if (config?.root) {
-            await appendCloseoutToArchive({
-              runtimeRoot: config.root,
-              sessionId: state.sessionId,
-              message,
+        state.deliveredSessionId = customTargetId;
+        if (delivery.continuedFrom) state.continuedFrom = delivery.continuedFrom;
+      } else {
+        let delivered = false;
+        let deliveryReason = null;
+        let deliveredSessionId = null;
+        if (messageTargetId) {
+          // 优先经实时 SchedulingSessionManager 投递（同步更新内存消息并持久化存档，避免下次 #persist 覆盖收口消息）
+          if (managerDelivers) {
+            const liveRes = await schedulingSessions.deliverCloseoutMessage(messageTargetId, message, {
               runId: rootRun.runId,
               reportPath: state.reportPath,
+              project: rootRun.project,
             });
-          }
-          const live = schedulingSessions?.sessions?.get?.(state.sessionId);
-          if (live && Array.isArray(live.messages)) {
-            const exists = live.messages.some(item => typeof item?.text === 'string' && item.text.includes(rootRun.runId) && item.text.includes(state.reportPath));
-            if (!exists) {
-              live.messages.push(message);
-              live.updatedAt = message.at;
+            delivered = Boolean(liveRes?.delivered);
+            deliveryReason = delivered ? null : (liveRes?.reason || 'delivery_rejected');
+            if (delivered) {
+              deliveredSessionId = liveRes?.sessionId || messageTargetId;
+              if (liveRes?.continuedFrom) state.continuedFrom = liveRes.continuedFrom;
             }
+          } else {
+            // 无实时管理器：直接追加到绑定会话存档 / 内存消息，写穿才算投递成功
+            let appended = false;
+            if (config?.root) {
+              appended = await appendCloseoutToArchive({
+                runtimeRoot: config.root,
+                sessionId: messageTargetId,
+                message,
+                runId: rootRun.runId,
+                reportPath: state.reportPath,
+              });
+            }
+            const live = schedulingSessions?.sessions?.get?.(messageTargetId);
+            if (live && Array.isArray(live.messages)) {
+              const exists = live.messages.some(item => typeof item?.text === 'string' && item.text.includes(rootRun.runId) && item.text.includes(state.reportPath));
+              if (!exists) {
+                live.messages.push(message);
+                live.updatedAt = message.at;
+              }
+              appended = true;
+            }
+            delivered = appended;
+            deliveryReason = appended ? null : 'archive_unavailable';
+            if (delivered) deliveredSessionId = messageTargetId;
           }
+        } else {
+          deliveryReason = delivery.reason || 'no_target';
         }
+        if (!delivered) {
+          // 目标已关闭无后继 / 跨项目被拒 / 写入未落：绝不假报 messageDelivered，累加计数待下轮补投
+          state.lastDeliveryError = `收口消息未投递（${deliveryReason}）`;
+          state.deliveryTargetReason = delivery.reason || deliveryReason;
+          saveFinalReportState(stateFile, store, rootRun.runId, state);
+          log(`[dag-final-report] 收口消息未投递 ${rootRun.runId}（待下轮补投）：${state.lastDeliveryError}`);
+          return { ok: true, pending: true, ...state };
+        }
+        state.deliveredSessionId = deliveredSessionId || messageTargetId;
+        if (delivery.continuedFrom && !state.continuedFrom) state.continuedFrom = delivery.continuedFrom;
       }
       state.messageDelivered = true;
       state.deliveredAt = new Date(now()).toISOString();
@@ -1403,6 +1613,7 @@ export function startDagControllers({ config, store, directory = path.join(confi
   const runsDir = runStore.directory || directory;
   const progressSent = rest.progressSent || createSentStore({ file: wakeSentFile(runsDir) });
   const wakeHistory = rest.wakeHistory || createWakeHistoryStore({ file: wakeHistoryFile(runsDir) });
+  const deliveryStore = rest.deliveryStore || createDeliveryRecordStore({ file: deliveryRecordFile(runsDir) });
   const notifyProgress = createProgressNotifier({
     post: event => request(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
     sent: progressSent,
@@ -1410,6 +1621,7 @@ export function startDagControllers({ config, store, directory = path.join(confi
     schedulingSessions,
     isSessionLive: rest.isSessionLive,
     wakeHistory,
+    deliveryStore,
     getRuns: () => runStore.listRuns(),
   });
 

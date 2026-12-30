@@ -19,7 +19,7 @@ import { Readable, Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
-import { ArchiveError, ARCHIVE_SUMMARY, isArchiveId, SessionArchive, toArchiveSummary } from './session-archive.mjs';
+import { ArchiveError, ARCHIVE_SUMMARY, isArchiveId, resolveContinuationChain, SessionArchive, toArchiveSummary, updateArchiveContinuedTo } from './session-archive.mjs';
 import { isQuotaNotice, parseSwitchPlatformCommand, platformLabelFor, resolveCommandTarget, buildSwitchPrompt } from './session-platform-switch.mjs';
 import { isEasyCodeCommand } from './platform-probe.mjs';
 import { compareArtifacts, listExplicitSessionArtifacts, readArtifact, resolveDownload, resolveSessionArtifacts, snapshotArtifacts, diffArtifactSnapshots, validateArtifactPath, ARTIFACT_EXTENSIONS, DOWNLOAD_EXTENSIONS, EXCLUDED_DIRS, MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_DOWNLOAD_BYTES } from './artifacts.mjs';
@@ -729,6 +729,8 @@ export class SchedulingSessionManager {
     // 运行目录（AGENT_AUTOLOOP_HOME）：资料文件、dag-runs、rules.json、worker/runs 都在这里；
     // 不同于存档目录 archive.root（= <运行目录>/console-sessions，只放会话存档与旁车）。
     this.runtimeRoot = archiveRoot ? path.resolve(archiveRoot) : null;
+    // 续跑链 helper（session-archive.mjs）以运行目录为根，内部自拼 console-sessions/。
+    this.home = this.runtimeRoot;
     this.summarizeTitle = summarizeTitle || (realAcpDefaults && this.runtimeRoot && !backgroundWorker
       ? (text, options) => summarizeLightTaskTitle(this.runtimeRoot, text, options) : null);
     this.summarizeMission = summarizeMission || (realAcpDefaults && this.runtimeRoot && !backgroundWorker
@@ -1051,15 +1053,24 @@ export class SchedulingSessionManager {
   // Hub 失败要可见（抛错给启动脚本记录），无存档/无凭据不算错误但状态如实标待复核。
   async restoreFromHub() {
     if (!this.hubScheduling?.readStatus || !this.archive) return;
+    // #1381：boot mark 会在恢复读取前把 active 翻成 interrupted，孤儿判定必须用
+    // 翻转前的 endStatus 快照，否则丢旁车的孤儿永远被误判成历史档。
+    const preBootActive = this.#preBootActiveArchiveIds();
     await this.#ensureBootMarked();
     const { sessions: archived } = await this.archive.loadAllDetailed();
     const failures = [];
     for (const item of archived) {
       if (item.kind !== 'scheduling' || this.sessions.has(item.id)) continue;
-      const hub = this.#readHubState(item.id);
+      let hub = this.#readHubState(item.id);
       // #96：无合法 Hub 旁车的是 ACP 时代旧存档。它只属于历史区——不恢复成活跃/
       // 待复核视图、不参与 (project,kind) 查重、更不补写旁车。直接跳过即不进入 sessions。
-      if (!hasHubShape(hub)) continue;
+      // #1381 例外：仍标 active 的调度会话若转录为空或旁车丢失（或带 scheduling:<sid> 唤醒来源），
+      // 属于孤儿而非历史档——重建进活动列表并以 lastEventId=0 起轮，让 worker 结论有处可落。
+      // 已关闭档（endStatus 非 active）绝不因此复活，#96 规则原样保留。
+      const orphan = !hasHubShape(hub) && (this.#isOrphanSchedulingArchive(item)
+        || (preBootActive.has(item.id) && this.#isOrphanSchedulingArchive({ ...item, endStatus: 'active' })));
+      if (!hasHubShape(hub) && !orphan) continue;
+      if (orphan) hub = { sessionId: item.id, subject: schedulingSubject(item.id), turn: 1, lastEventId: 0, runId: null };
       let sessionCwd;
       try { if (hub.closed !== true) sessionCwd = this.#archivedWorkspace(item); }
       catch (error) { failures.push(`${item.id}：${safeMessage(error)}`); continue; }
@@ -1087,6 +1098,7 @@ export class SchedulingSessionManager {
         project: item.project || '未识别',
         writableDir: null,
         continuedFrom: item.continuedFrom || null,
+        continuedTo: item.continuedTo || null,
         prompt: item.prompt || '',
         taskTitle: archivedTaskTitle(item),
         taskTitleLocked: item.taskTitleLocked !== false,
@@ -1136,6 +1148,8 @@ export class SchedulingSessionManager {
       catch (error) { failures.push(`${item.id}：${safeMessage(error)}`); continue; }
       // 先把视图放进列表，再对账；这样 Hub 失败时会话仍在列表、状态为待复核。
       this.sessions.set(record.id, record);
+      // #1381：孤儿先补 lastEventId=0 的旁车基准，worker 结论才有处可落、重启才不再掉档。
+      if (orphan) this.#writeOrphanHubBaseline(record);
       if (record.hub.lastEventId) {
         try {
           await this.#reconcileHubSession(record, { throwOnError: true, forceLastEvent: true, scanPassive: false });
@@ -1143,6 +1157,13 @@ export class SchedulingSessionManager {
           record.error = `Hub 状态待复核：${safeMessage(error)}`;
           record.status = 'unknown';
           failures.push(`${item.id}：${safeMessage(error)}`);
+        }
+      } else if (orphan) {
+        const canReadState = this.hubScheduling?.hubClient
+          ? typeof this.hubScheduling.hubClient.readState === 'function'
+          : typeof this.hubScheduling?.readState === 'function';
+        if (canReadState) {
+          await this.#reconcilePassiveHubRuns(record).catch(() => {});
         }
       }
       this.#persist(record);
@@ -1249,7 +1270,9 @@ export class SchedulingSessionManager {
     let record;
     try { record = await this.archive.read(id); }
     catch (error) { throw new SchedulingSessionError(`无法继续该会话：${error.message}`, { status: error.status || 400 }); }
-    const prompt = await this.archive.buildContinuation(id);
+    // 缺 .hub.json 旁车（或旁车非法）时显式标注，续跑首轮不得把臆测当历史上下文。
+    const missingSidecar = !hasHubShape(this.#readHubState(id));
+    const prompt = await this.archive.buildContinuation(id, { missingSidecar });
     const originalKind = record.kind || 'scheduling';
     const nextKind = kind || originalKind;
     let requestedTier = null;
@@ -1258,7 +1281,7 @@ export class SchedulingSessionManager {
     const inheritedTier = !requestedTier && nextKind === originalKind ? (this.#readTierSidecar(id)?.explicitTier || null) : null;
     const effectiveTier = requestedTier || inheritedTier || null;
     const chosenPlatform = String(platform ?? '').trim() || null;
-    return this.start({
+    const next = await this.start({
       kind: nextKind,
       prompt,
       project: record.project,
@@ -1267,6 +1290,23 @@ export class SchedulingSessionManager {
       platform: chosenPlatform || (nextKind === originalKind ? record.platform || null : null),
       ...(effectiveTier ? { tier: effectiveTier } : {}),
     });
+    this.#markContinuedTo(record.id, next.id);
+    return next;
+  }
+
+  // 续跑落地后在旧会话写正向指针 continuedTo：内存优先，存档原子写穿。
+  // 写盘失败只降级告警——新会话已建立，绝不因指针缺失回滚或误报失败。
+  #markContinuedTo(oldId, newId) {
+    const from = String(oldId || '').trim();
+    const to = String(newId || '').trim();
+    if (!from || !to || !isArchiveId(from) || !isArchiveId(to)) return;
+    const live = this.sessions.get(from);
+    if (live) { live.continuedTo = to; live.updatedAt = this.now().toISOString(); }
+    if (!this.archive) return;
+    try { updateArchiveContinuedTo(this.home, from, to); }
+    catch (error) {
+      if (!this.archiveWarned) { this.archiveWarned = true; console.error(`[scheduling-session] 续接指针写入失败：${safeMessage(error)}`); }
+    }
   }
 
   // 「建议改开设计会话」卡的点选（网页与 App 共用）：choice = design | stay。
@@ -1376,6 +1416,8 @@ export class SchedulingSessionManager {
       const activeItems = [...this.sessions.values(), ...this.startingAcpSessions.values()];
       const duplicate = activeItems.find(session => {
         if (session.id === switchReplaceId) return false;
+        // 续跑源会话不算同项目冲突：继续自己的会话不应被自己 409 挡住。
+        if (continuedFrom && session.id === continuedFrom) return false;
         if (session.hub && this.archive?.root && isHubSessionClosedOnDisk(this.archive.root, session.id)) {
           session.status = 'closed';
           session.closed = true;
@@ -2798,19 +2840,302 @@ ${manifest}`;
     return record;
   }
 
+  // 投递目标解析：沿续跑链找到「当前仍存活」的同项目调度会话。
+  // 内存活动状态优先于磁盘 endStatus；无运行目录时退化为纯内存链遍历（不臆造磁盘事实）。
+  resolveDeliverySession(sessionId, { project = null, kind = 'scheduling' } = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return { sessionId: null, resolved: false, reason: 'not_found' };
+    const sameProj = (a, b) => {
+      if (a === null || a === undefined || b === null || b === undefined) return true;
+      const na = String(a).trim() ? path.resolve(String(a).trim().replace(/[/\\]+$/, '')) : '';
+      const nb = String(b).trim() ? path.resolve(String(b).trim().replace(/[/\\]+$/, '')) : '';
+      return !na || !nb || na === nb;
+    };
+    const base = (!this.home || !isArchiveId(sid))
+      ? this.#resolveDeliveryInMemory(sid, { project, kind })
+      : resolveContinuationChain(this.home, sid, {
+        project,
+        kind,
+        isLive: id => {
+          const live = this.sessions.get(String(id || '').trim());
+          return Boolean(live) && !live.closed && live.status !== 'closed';
+        },
+        getSession: id => {
+          const live = this.sessions.get(String(id || '').trim());
+          if (!live) return null;
+          return {
+            id: live.id,
+            project: live.project,
+            kind: live.kind || 'scheduling',
+            status: live.status,
+            continuedTo: live.continuedTo || null,
+            continuedFrom: live.continuedFrom || null,
+          };
+        },
+      });
+    if (base?.crossProject === true || base?.reason === 'cross_project') return base;
+    if (!base || base.reason !== 'ok' || !base.sessionId) {
+      // 内存兜底：旧档缺失或尚未写盘，但内存中已有 live 后继携带 continuedFrom === sid
+      const memFallback = this.#resolveDeliveryInMemory(sid, { project, kind });
+      if (memFallback?.crossProject === true || memFallback?.reason === 'cross_project') return memFallback;
+      if (memFallback?.reason === 'ok' && memFallback.sessionId) {
+        return this.#followDeliveryChainTail(memFallback, { project, sameProj });
+      }
+      return base;
+    }
+    return this.#followDeliveryChainTail(base, { project, sameProj });
+  }
+
+  // #1381 后台唤醒前确保目标调度会话在活动表且带 .hub.json 旁车（不向不可见/已关闭/跨项目会话投递）。
+  ensureHubSessionForWake(sessionId, { project = null } = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return { ok: false, reason: 'not_found', sessionId: null };
+    const sameProj = (a, b) => {
+      if (a === null || a === undefined || b === null || b === undefined) return true;
+      const na = String(a).trim() ? path.resolve(String(a).trim().replace(/[/\\]+$/, '')) : '';
+      const nb = String(b).trim() ? path.resolve(String(b).trim().replace(/[/\\]+$/, '')) : '';
+      return !na || !nb || na === nb;
+    };
+    const chain = (this.home && isArchiveId(sid))
+      ? resolveContinuationChain(this.home, sid, {
+        project,
+        kind: 'scheduling',
+        isLive: id => {
+          const live = this.sessions.get(String(id || '').trim());
+          if (!live) return undefined;
+          return !live.closed && live.status !== 'closed';
+        },
+        getSession: id => {
+          const live = this.sessions.get(String(id || '').trim());
+          if (!live) return null;
+          return {
+            id: live.id,
+            project: live.project,
+            kind: live.kind || 'scheduling',
+            status: live.status,
+            continuedTo: live.continuedTo || null,
+            continuedFrom: live.continuedFrom || null,
+          };
+        },
+      })
+      : this.#resolveDeliveryInMemory(sid, { project, kind: 'scheduling' });
+    if (chain?.crossProject === true || chain?.reason === 'cross_project') {
+      return { ok: false, reason: 'cross_project', sessionId: null };
+    }
+    if (!chain || chain.reason !== 'ok' || !chain.sessionId) {
+      return { ok: false, reason: chain?.reason || 'not_found', sessionId: null };
+    }
+    const targetId = chain.sessionId;
+    const continuedFrom = targetId !== sid ? sid : null;
+    const existing = this.sessions.get(targetId);
+    if (existing) {
+      if (existing.closed || existing.status === 'closed') return { ok: false, reason: 'session_closed', sessionId: null };
+      if (project && existing.project && !sameProj(existing.project, project)) return { ok: false, reason: 'cross_project', sessionId: null };
+      if (existing.hub && this.archive?.root && !hasHubShape(this.#readHubState(targetId))) {
+        if (existing.hub.lastEventId === 0) this.#writeOrphanHubBaseline(existing);
+        else this.#persistHubState(existing);
+      }
+      return { ok: true, sessionId: existing.id, continuedFrom, adopted: false };
+    }
+    if (!this.archive?.root || !isArchiveId(targetId)) {
+      return { ok: false, reason: 'not_found', sessionId: null };
+    }
+    let item;
+    try { item = JSON.parse(readFileSync(path.join(this.archive.root, `${targetId}.json`), 'utf8')); }
+    catch { return { ok: false, reason: 'not_found', sessionId: null }; }
+    if (!item || (item.kind || 'scheduling') !== 'scheduling') return { ok: false, reason: 'not_found', sessionId: null };
+    if (item.endStatus !== 'active') return { ok: false, reason: 'session_closed', sessionId: null };
+    if (project && item.project && !sameProj(item.project, project)) return { ok: false, reason: 'cross_project', sessionId: null };
+    let hub = this.#readHubState(targetId);
+    if (hub?.closed === true) return { ok: false, reason: 'session_closed', sessionId: null };
+    const missingSidecar = !hasHubShape(hub);
+    if (missingSidecar) hub = { sessionId: targetId, subject: schedulingSubject(targetId), turn: 1, lastEventId: 0, runId: null };
+    let sessionCwd;
+    try { sessionCwd = this.#archivedWorkspace(item); }
+    catch { sessionCwd = item.project || this.cwd; }
+    const nowIso = this.now().toISOString();
+    const savedMission = this.#readMissionSidecar(targetId);
+    const record = {
+      id: targetId,
+      kind: 'scheduling',
+      mission: savedMission?.mission || null,
+      missionItemsManual: Boolean(savedMission?.missionItemsManual),
+      missionAutoContinue: { consecutiveCount: savedMission?.missionAutoContinue?.consecutiveCount || 0 },
+      _missionLoaded: true,
+      sessionId: targetId,
+      agent: HUB_SCHEDULING_AGENT_LABEL,
+      cwd: sessionCwd,
+      status: 'idle',
+      project: item.project || project || '未识别',
+      writableDir: null,
+      continuedFrom: item.continuedFrom || null,
+      continuedTo: item.continuedTo || null,
+      prompt: item.prompt || '',
+      taskTitle: archivedTaskTitle(item),
+      taskTitleLocked: item.taskTitleLocked !== false,
+      queue: [],
+      interruptRequested: false,
+      stopReason: null,
+      error: null,
+      messages: Array.isArray(item.messages) ? item.messages.map(message => ({ ...message })) : [],
+      _historyIncomplete: true,
+      ...(Array.isArray(item.artifacts) && item.artifacts.length ? { artifacts: item.artifacts.map(entry => ({ ...entry })) } : {}),
+      liveText: '',
+      createdAt: item.createdAt || nowIso,
+      updatedAt: nowIso,
+      child: null,
+      connection: null,
+      closed: false,
+      hub: {
+        sessionId: targetId,
+        subject: hub.subject || schedulingSubject(targetId),
+        turn: Number.isInteger(hub.turn) && hub.turn > 0 ? hub.turn : 1,
+        lastEventId: Number.isSafeInteger(hub.lastEventId) ? hub.lastEventId : 0,
+        pendingMessages: Array.isArray(hub.pendingMessages) ? hub.pendingMessages.filter(e => e && typeof e.text === 'string' && e.text.trim()) : [],
+        pendingEventIds: Array.isArray(hub.pendingEventIds) ? hub.pendingEventIds.filter(n => Number.isSafeInteger(n) && n > 0) : [],
+        reconciledRunIds: Array.isArray(hub.reconciledRunIds) ? hub.reconciledRunIds.filter(n => Number.isSafeInteger(n) && n > 0) : [],
+        reconciledFloorRunId: Number.isSafeInteger(hub.reconciledFloorRunId) && hub.reconciledFloorRunId > 0 ? hub.reconciledFloorRunId : 0,
+        reconciledEventIds: Array.isArray(hub.reconciledEventIds) ? hub.reconciledEventIds.filter(n => Number.isSafeInteger(n) && n > 0) : [],
+        eventStates: {},
+        runId: hub.runId ?? null,
+        summaryEventId: Number.isInteger(hub.summaryEventId) ? hub.summaryEventId : null,
+        lastAgent: typeof hub.lastAgent === 'string' && hub.lastAgent ? hub.lastAgent : null,
+        lastState: null,
+      },
+    };
+    try { this.#saveWorkspace(record); } catch { /* 保留默认 cwd，不阻断孤儿接管 */ }
+    this.sessions.set(record.id, record);
+    if (missingSidecar) this.#writeOrphanHubBaseline(record);
+    this.#persist(record);
+    return { ok: true, sessionId: record.id, continuedFrom, adopted: true };
+  }
+
+  // 投递落在续跑链「最新」存活节点：已解析节点若还有存活的同项目后继，沿 continuedTo
+  // 继续追到链尾，避免 worker 结论落进已被续跑的旧会话。
+  #followDeliveryChainTail(base, { project = null, sameProj = null } = {}) {
+    const checkSameProj = sameProj || ((a, b) => {
+      if (a === null || a === undefined || b === null || b === undefined) return true;
+      const na = String(a).trim() ? path.resolve(String(a).trim().replace(/[/\\]+$/, '')) : '';
+      const nb = String(b).trim() ? path.resolve(String(b).trim().replace(/[/\\]+$/, '')) : '';
+      return !na || !nb || na === nb;
+    });
+    let currentId = base.sessionId;
+    let hops = Number.isInteger(base.hops) ? base.hops : 0;
+    const visited = new Set([currentId]);
+    while (hops < 16) {
+      const nextId = this.#deliverySuccessorId(currentId);
+      if (!nextId || visited.has(nextId)) break;
+      const next = this.sessions.get(nextId);
+      if (!next || next.closed || next.status === 'closed') break;
+      if (project !== null && project !== undefined && next.project && !checkSameProj(next.project, project)) {
+        return { sessionId: null, resolved: false, crossProject: true, reason: 'cross_project' };
+      }
+      visited.add(nextId);
+      currentId = nextId;
+      hops += 1;
+    }
+    if (currentId === base.sessionId) return base;
+    return { ...base, sessionId: currentId, followed: true, hops };
+  }
+
+  // 链尾后继查找：内存 continuedTo 优先，其次内存 continuedFrom 反查与存档写穿指针；缺失/损坏按无后继处理。
+  #deliverySuccessorId(id) {
+    const key = String(id || '').trim();
+    if (!isArchiveId(key)) return null;
+    const fromMemory = String(this.sessions.get(key)?.continuedTo || '').trim();
+    if (fromMemory && isArchiveId(fromMemory)) return fromMemory;
+    let memMatch = null;
+    for (const candidate of this.sessions.values()) {
+      if (candidate?.continuedFrom === key && candidate.id !== key) {
+        if (!memMatch || String(candidate.updatedAt || '') > String(memMatch.updatedAt || '')) memMatch = candidate;
+      }
+    }
+    if (memMatch?.id && isArchiveId(memMatch.id)) return memMatch.id;
+    if (this.archive?.root) {
+      try {
+        const record = JSON.parse(readFileSync(path.join(this.archive.root, `${key}.json`), 'utf8'));
+        const onDisk = String(record?.continuedTo || '').trim();
+        if (onDisk && isArchiveId(onDisk)) return onDisk;
+      } catch { /* 存档缺失或损坏：按无后继处理 */ }
+    }
+    return null;
+  }
+
+  // 无存档目录时的内存链遍历：continuedTo 正向指针优先，其次反查 continuedFrom；成环与跳数上限同磁盘口径。
+  #resolveDeliveryInMemory(sid, { project = null, kind = 'scheduling' } = {}) {
+    const sameProj = (a, b) => {
+      if (a === null || a === undefined || b === null || b === undefined) return true;
+      const na = String(a).trim() ? path.resolve(String(a).trim().replace(/[/\\]+$/, '')) : '';
+      const nb = String(b).trim() ? path.resolve(String(b).trim().replace(/[/\\]+$/, '')) : '';
+      return !na || !nb || na === nb;
+    };
+    const findMemChild = id => {
+      let best = null;
+      for (const candidate of this.sessions.values()) {
+        if (!candidate || candidate.continuedFrom !== id || candidate.id === id) continue;
+        if (kind && (candidate.kind || 'scheduling') !== kind) continue;
+        if (project !== null && project !== undefined && candidate.project && !sameProj(candidate.project, project)) {
+          return { crossProject: true };
+        }
+        if (!best || String(candidate.updatedAt || '') > String(best.updatedAt || '')) best = candidate;
+      }
+      return best ? { id: best.id } : null;
+    };
+    const visited = new Set();
+    let currentId = sid;
+    let hops = 0;
+    let lastLive = null;
+    let sawAny = false;
+    for (;;) {
+      if (visited.has(currentId)) break;
+      visited.add(currentId);
+      const record = this.sessions.get(currentId);
+      if (record) {
+        sawAny = true;
+        if (project !== null && project !== undefined && record.project && !sameProj(record.project, project)) {
+          return { sessionId: null, resolved: false, crossProject: true, reason: 'cross_project' };
+        }
+        if (!record.closed && record.status !== 'closed') lastLive = { id: record.id, hops };
+      }
+      let nextId = String(record?.continuedTo || '').trim() || null;
+      if (!nextId) {
+        const child = findMemChild(currentId);
+        if (child?.crossProject) return { sessionId: null, resolved: false, crossProject: true, reason: 'cross_project' };
+        nextId = child?.id || null;
+      }
+      if (!nextId || visited.has(nextId) || hops >= 16) break;
+      currentId = nextId;
+      hops += 1;
+    }
+    if (lastLive) return { sessionId: lastLive.id, resolved: true, followed: lastLive.hops > 0, hops: lastLive.hops, live: true, reason: 'ok' };
+    if (!sawAny) return { sessionId: null, resolved: false, reason: 'not_found' };
+    return { sessionId: null, lastSessionId: currentId, resolved: false, closed: true, followed: hops > 0, hops, reason: 'session_closed' };
+  }
+
   // 实时调度会话接收后台终态收口消息：原子同步更新内存消息并持久化存档，避免下次 #persist 覆盖丢失。
-  async deliverCloseoutMessage(id, message, { runId = null, reportPath = null } = {}) {
+  // 始终经 resolveDeliverySession 校验同项目、关闭状态与续跑链尾，绝不向已关闭/他项目/已被续跑替代的旧会话误投。
+  async deliverCloseoutMessage(id, message, { runId = null, reportPath = null, project = null } = {}) {
     const sid = String(id || '').trim();
-    const record = this.sessions.get(sid);
-    if (!record) return { delivered: false, live: false, idempotent: false };
+    const direct = this.sessions.get(sid);
+    const resolved = this.resolveDeliverySession(sid, { project, kind: direct?.kind || 'scheduling' });
+    if (resolved?.crossProject === true || resolved?.reason === 'cross_project') {
+      return { delivered: false, live: false, reason: 'cross_project', sessionId: null };
+    }
+    if (resolved?.reason === 'session_closed') {
+      return { delivered: false, live: false, reason: 'session_closed', sessionId: null };
+    }
+    const record = resolved?.sessionId ? this.sessions.get(resolved.sessionId) : null;
+    if (!record || record.closed || record.status === 'closed') {
+      return { delivered: false, live: false, reason: resolved?.reason === 'ok' ? 'not_found' : (resolved?.reason || 'not_found'), sessionId: null };
+    }
     const text = String(message?.text || '');
-    if (!text) return { delivered: false, live: true, idempotent: false };
+    if (!text) return { delivered: false, live: true, idempotent: false, sessionId: record.id, continuedFrom: record.id !== sid ? sid : null };
     const deliveryKey = message?.deliveryKey ? String(message.deliveryKey) : null;
     const already = (record.messages || []).some(item => (
       (deliveryKey && item?.deliveryKey === deliveryKey)
       || (runId && reportPath && typeof item?.text === 'string' && item.text.includes(runId) && item.text.includes(reportPath))
     ));
-    if (already) return { delivered: true, live: true, idempotent: true };
+    if (already) return { delivered: true, live: true, idempotent: true, sessionId: record.id, continuedFrom: record.id !== sid ? sid : null };
     const at = typeof message?.at === 'string' && !Number.isNaN(Date.parse(message.at)) ? message.at : this.now().toISOString();
     const entry = {
       role: 'agent',
@@ -2835,6 +3160,7 @@ ${manifest}`;
           taskTitle: record.taskTitle,
           taskTitleLocked: record.taskTitleLocked,
           continuedFrom: record.continuedFrom,
+          continuedTo: record.continuedTo || null,
           messages: record.messages,
           artifacts: Array.isArray(record.artifacts) ? record.artifacts : [],
           createdAt: record.createdAt,
@@ -2843,12 +3169,13 @@ ${manifest}`;
           endStatus: ['closing', 'closed'].includes(record.status) ? 'closed' : record.status === 'error' ? 'error' : 'active',
         });
       } catch (error) {
+        // 写穿失败必须回滚内存消息并如实报失败：绝不假报投递成功。
         record.messages.pop();
         record.updatedAt = prevUpdatedAt;
-        throw error;
+        return { delivered: false, live: true, idempotent: false, reason: 'persist_failed', error: safeMessage(error), sessionId: record.id };
       }
     }
-    return { delivered: true, live: true, idempotent: false };
+    return { delivered: true, live: true, idempotent: false, sessionId: record.id, continuedFrom: record.id !== sid ? sid : null };
   }
 
   // 重叠轮次的快照只能证明文件变动，已完成的编辑回报才能证明归属。
@@ -4332,6 +4659,7 @@ ${manifest}`;
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
       closedAt: ['closing', 'closed'].includes(record.status) ? record.updatedAt : null,
+      continuedTo: record.continuedTo || null,
       endStatus: ['closing', 'closed'].includes(record.status) ? 'closed' : record.status === 'error' ? 'error' : 'active',
     }).catch(() => {
       if (!this.archiveWarned) { this.archiveWarned = true; console.error('[scheduling-session] 会话存档写入失败，已降级为内存会话'); }
@@ -4376,6 +4704,65 @@ ${manifest}`;
     } catch (error) {
       if (throwOnError) throw new SchedulingSessionError(`关闭调度会话失败：终态写入失败（${safeMessage(error)}）`, { status: 500 });
       if (!this.archiveWarned) { this.archiveWarned = true; console.error(`[scheduling-session] Hub 恢复凭据写入失败：${safeMessage(error)}`); }
+    } finally {
+      try { unlinkSync(tmp); } catch { /* 已重命名或未写出 */ }
+    }
+  }
+
+  // #1381：直读原始存档，记录 boot mark 翻转前仍为 active 的 id 集合。
+  // boot mark（loadAllDetailed markActive）会把 active 翻成 interrupted，恢复读取时必须
+  // 看到翻转前状态；损坏或缺失文件不参与孤儿判定，由 loadAllDetailed 照常报错。
+  #preBootActiveArchiveIds() {
+    const ids = new Set();
+    if (!this.archive?.root) return ids;
+    let names = [];
+    try { names = readdirSync(this.archive.root); } catch { return ids; }
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const record = JSON.parse(readFileSync(path.join(this.archive.root, name), 'utf8'));
+        if (record?.endStatus === 'active') ids.add(String(record.id || name.replace(/\.json$/, '')));
+      } catch { /* 损坏档不进孤儿集合 */ }
+    }
+    return ids;
+  }
+
+  // #1381 孤儿判定：仍是 active 的调度会话，因旁车丢失/转录为空而掉出活动列表。
+  // 已关闭、已中断、已被后继续跑的存档一律不算孤儿（#96 规则不变）；
+  // 非 Hub 时代的普通历史档也排除，除非它带着 scheduling:<sid> 唤醒来源。
+  #isOrphanSchedulingArchive(item) {
+    if (!item || (item.kind || 'scheduling') !== 'scheduling') return false;
+    if (item.endStatus !== 'active') return false;
+    if (String(item.continuedTo || '').trim()) return false;
+    if (item.agent !== HUB_SCHEDULING_AGENT_LABEL && !this.#hasSchedulingWakeSource(item)) return false;
+    return true;
+  }
+
+  #hasSchedulingWakeSource(item) {
+    const subject = schedulingSubject(String(item?.id || ''));
+    return Array.isArray(item?.messages) && item.messages.some(message => (
+      String(message?.lane || '') === subject || String(message?.subject || '') === subject
+    ));
+  }
+
+  // 孤儿调度会话补建旁车基准：lastEventId=0 表示「从零开始对账」，不伪造历史事件号。
+  #writeOrphanHubBaseline(record) {
+    if (!this.archive?.root || record.hub?.lastEventId !== 0) return false;
+    const file = path.join(this.archive.root, `${record.id}.hub.json`);
+    const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(tmp, JSON.stringify({
+        sessionId: record.id,
+        subject: record.hub.subject || schedulingSubject(record.id),
+        turn: 1,
+        lastEventId: 0,
+        runId: null,
+      }), { mode: 0o600 });
+      renameSync(tmp, file);
+      return true;
+    } catch (error) {
+      if (!this.archiveWarned) { this.archiveWarned = true; console.error(`[scheduling-session] 孤儿调度会话旁车补建失败：${safeMessage(error)}`); }
+      return false;
     } finally {
       try { unlinkSync(tmp); } catch { /* 已重命名或未写出 */ }
     }

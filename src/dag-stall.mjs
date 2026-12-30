@@ -10,7 +10,7 @@ import { readdir, stat } from 'node:fs/promises';
 import { hubRequest } from './hub.mjs';
 import { createRunStore, isTerminal, ROOT_NODE, MAX_ATTEMPTS, belongsToRoot, effectiveAttempt, rootIdentity } from './dag-run.mjs';
 import { reviveNode } from './dag-controller.mjs';
-import { createBlockedEvidence, authorizationSessionId, isSchedulingSessionLive } from './dag-runtime.mjs';
+import { createBlockedEvidence, resolveDeliveryTarget } from './dag-runtime.mjs';
 import { readHubSnapshotState } from './card-closeout.mjs';
 
 export const STALL_THRESHOLD_MS = 10 * 60 * 1000;
@@ -123,6 +123,111 @@ export function createSentStore({ file, load = true } = {}) {
     },
     size() { return sent.size; },
   };
+}
+
+// ── 三态投递持久化（批次 2b）──
+// sent 只记「中台收下了」（enqueued）；投递是否被消费（consumed）、是否已写入调度会话转录
+// （sessionWritten）是另外两态，绝不在入 Hub 成功时假报为 true。deliveries 映射按 eventId 记，
+// 持久化在 stall 状态文件（dag-runs 旁的 <目录名>-deliveries.json），重启不丢。
+export const DELIVERY_RECORD_LIMIT = 500;
+
+export function deliveryRecordFile(directory) {
+  return path.join(path.dirname(directory), `${path.basename(directory)}-deliveries.json`);
+}
+
+export function createDeliveryRecordStore({ file = null, load = true, now = Date.now, maxEntries = DELIVERY_RECORD_LIMIT } = {}) {
+  const records = new Map(); // eventId -> record
+  const read = () => {
+    if (!file || !existsSync(file)) return;
+    try {
+      const raw = JSON.parse(readFileSync(file, 'utf8'));
+      const src = raw?.deliveries && typeof raw.deliveries === 'object' && !Array.isArray(raw.deliveries) ? raw.deliveries : {};
+      for (const [id, rec] of Object.entries(src)) {
+        if (typeof id === 'string' && id && rec && typeof rec === 'object') records.set(id, { ...rec, eventId: id });
+      }
+    } catch { /* 文件损坏按空表处理，投递成功与否以中台事件 ID 去重兜底 */ }
+  };
+  const write = () => {
+    if (!file) return;
+    mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const trimmed = [...records.values()].slice(-maxEntries);
+    const tmp = `${file}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify({ version: 1, deliveries: Object.fromEntries(trimmed.map(rec => [rec.eventId, rec])) }, null, 2), { mode: 0o600 });
+    renameSync(tmp, file);
+  };
+  if (load) read();
+  return {
+    get(eventId) { return records.get(eventId) || null; },
+    all() { return [...records.values()]; },
+    size() { return records.size; },
+    // 增量合并：只覆盖传入字段（undefined 跳过），没传的态保留旧值，便于回调实测后单独刷新。
+    record(patch) {
+      const eventId = patch?.eventId;
+      if (typeof eventId !== 'string' || !eventId) return null;
+      const prev = records.get(eventId) || {};
+      const clean = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
+      const next = { ...prev, ...clean, eventId, updatedAt: clean.updatedAt || prev.updatedAt || new Date(now()).toISOString() };
+      records.set(eventId, next);
+      if (records.size > maxEntries) records.delete(records.keys().next().value);
+      write();
+      return next;
+    },
+  };
+}
+
+function deliveryEntryFromEvent(event, now) {
+  const meta = event?._wakeMeta || {};
+  return {
+    eventId: event?.id || null,
+    subject: event?.subject || null,
+    targetSessionId: meta.live && meta.sessionId ? meta.sessionId : null,
+    continuedFrom: meta.continuedFrom || null,
+    fallbackToRunSubject: meta.fallbackToRunSubject === true,
+    // 入 Hub 成功只置 enqueued；consumed/sessionWritten 保持 false，除非回调实测更新。
+    enqueued: true,
+    consumed: false,
+    sessionWritten: false,
+  };
+}
+
+// 投递成功后落三态记录；传入 isEventConsumed / isSessionWritten / confirmDelivery 回调时按实测刷新，
+// 探测失败保持未知（false），不假报。记录失败只记日志，不影响投递结果。
+function recordDeliveryState({ deliveryStore, event, now, isEventConsumed = null, isSessionWritten = null, confirmDelivery = null, log = null } = {}) {
+  if (!deliveryStore?.record || !event?.id) return null;
+  let entry = null;
+  try {
+    entry = deliveryStore.record(deliveryEntryFromEvent(event, now));
+  } catch (error) {
+    if (log) log(`[dag-delivery] 投递记录持久化失败 ${event.id}：${error.message}`);
+    return null;
+  }
+  const patch = {};
+  if (typeof isEventConsumed === 'function') {
+    try {
+      const consumed = isEventConsumed(event.id, event);
+      if (typeof consumed === 'boolean') patch.consumed = consumed;
+    } catch { /* 探测失败保持未知 */ }
+  }
+  if (typeof isSessionWritten === 'function') {
+    try {
+      const sessionWritten = isSessionWritten(event.id, event);
+      if (typeof sessionWritten === 'boolean') patch.sessionWritten = sessionWritten;
+    } catch { /* 探测失败保持未知 */ }
+  }
+  if (typeof confirmDelivery === 'function') {
+    try {
+      const confirmed = confirmDelivery({ ...entry, ...patch });
+      if (confirmed && typeof confirmed === 'object') {
+        for (const key of ['consumed', 'sessionWritten', 'enqueued']) {
+          if (typeof confirmed[key] === 'boolean') patch[key] = confirmed[key];
+        }
+      }
+    } catch { /* 确认钩子失败不影响记录 */ }
+  }
+  if (Object.keys(patch).length) {
+    try { entry = deliveryStore.record({ eventId: event.id, ...patch, updatedAt: new Date(now).toISOString() }); } catch { /* 忽略 */ }
+  }
+  return entry;
 }
 
 // 错误原文可能带 URL 凭据、GitHub token 或 API key；进中台前抹掉。
@@ -422,18 +527,45 @@ function formatRepeatAnnotation(repeat) {
   return `重复原因（第 ${repeat.count} 次）：${repeat.label}，先定位根因，勿原样重派`;
 }
 
+// 唤醒投递目标解析（批次 2b）：统一委托 dag-runtime 的 resolveDeliveryTarget，
+// 它负责「原会话已续跑 → 存活后继」「跨项目冻结 → 拒投」「已关闭无后继」的判定。
+// 返回 { sessionId, live, reason, continuedFrom, crossProject, closed, fallbackToRunSubject }：
+// - live && sessionId：投 scheduling:<sessionId>（含续跑后继，continuedFrom 透传到事件元数据）；
+// - crossProject：调用方必须拒绝投递（不得投往跨项目 scheduling:<sid>），记错留待下轮重试；
+// - !live 且非 crossProject：保留兼容的 run 级 subject 兜底，但显式标记 fallbackToRunSubject。
 function resolveWakeTarget(rootRun, { runtimeRoot = null, schedulingSessions = null, isSessionLive = null } = {}) {
-  const sessionId = authorizationSessionId(rootRun);
-  if (!sessionId || /\s|[\\/]/.test(sessionId)) return { sessionId: null, live: false };
+  let delivery = null;
   try {
-    const live = typeof isSessionLive === 'function'
-      ? Boolean(isSessionLive(sessionId, { rootRun, runtimeRoot, schedulingSessions }))
-      : isSchedulingSessionLive(sessionId, { runtimeRoot, schedulingSessions });
-    return { sessionId, live };
+    delivery = resolveDeliveryTarget(rootRun, { runtimeRoot, schedulingSessions }) || {};
   } catch {
-    // 会话存活判定失败按不存活退回原路径，不丢唤醒。
-    return { sessionId, live: false };
+    delivery = {};
   }
+  const crossProject = delivery.crossProject === true;
+  const closed = delivery.closed === true;
+  const rawSessionId = typeof delivery.sessionId === 'string' ? delivery.sessionId : null;
+  // 非法 sessionId（含空白/路径分隔符）一律按无目标处理，不拼进 subject。
+  const sessionId = rawSessionId && !/\s|[\\/]/.test(rawSessionId) ? rawSessionId : null;
+  const continuedFrom = typeof delivery.continuedFrom === 'string' ? delivery.continuedFrom : null;
+  // 只有明确判定可投（ok/continued）且 sessionId 有效才算存活；frozen（查无存档）等按不存活退回兜底。
+  let live = Boolean(sessionId) && !crossProject && !closed
+    && (delivery.reason === 'ok' || delivery.reason === 'continued');
+  if (typeof isSessionLive === 'function' && live) {
+    try {
+      live = Boolean(isSessionLive(sessionId, { rootRun, runtimeRoot, schedulingSessions }));
+    } catch {
+      // 会话存活判定失败按不存活退回原路径，不丢唤醒。
+      live = false;
+    }
+  }
+  return {
+    sessionId: crossProject ? null : sessionId,
+    live,
+    reason: delivery.reason || null,
+    continuedFrom,
+    crossProject,
+    closed,
+    fallbackToRunSubject: !live && !crossProject,
+  };
 }
 
 function normalizeRecentWakes(list) {
@@ -772,6 +904,8 @@ export function buildProgressEvent(rootRun, snapshot, options = {}) {
     progress,
     ...(repeatedFailures.length ? { repeatedFailures } : {}),
     ...(recentWakes !== null ? { recentWakes } : {}),
+    // 续跑唤醒：透传后继会话是从哪个旧会话续来的，调度方可对上历史上下文。
+    ...(target.continuedFrom ? { continuedFrom: target.continuedFrom } : {}),
   };
   const event = {
     id: `console:dag-progress:${seg(rootRun.runId)}:${digest}`,
@@ -786,6 +920,13 @@ export function buildProgressEvent(rootRun, snapshot, options = {}) {
       kind: 'progress',
       reason,
       signals: recordedSignals.length ? recordedSignals : [{ nodeId: nodes[0] || ROOT_NODE, reason, signature: null }],
+      // 投递目标元数据：crossProject 时调用方必须拒投；fallbackToRunSubject 标记 run 级兜底。
+      sessionId: target.live ? target.sessionId : null,
+      live: target.live === true,
+      continuedFrom: target.continuedFrom || null,
+      crossProject: target.crossProject === true,
+      closed: target.closed === true,
+      fallbackToRunSubject: target.fallbackToRunSubject === true,
     },
     enumerable: false,
   });
@@ -802,6 +943,10 @@ export function createProgressNotifier({
   wakeHistory = null,
   getRuns = null,
   now = Date.now,
+  deliveryStore = null,
+  confirmDelivery = null,
+  isEventConsumed = null,
+  isSessionWritten = null,
 } = {}) {
   return async (rootRun, snapshot) => {
     if (!snapshot?.progress?.length) return;
@@ -817,9 +962,15 @@ export function createProgressNotifier({
       runs,
     });
     if (sent.has(event.id)) return;
+    // 跨项目冻结会话：严禁把事件投往该跨项目 scheduling:<sid>；拒绝投递、记错、不入 sent，下轮重试。
+    if (event._wakeMeta?.crossProject) {
+      log(`[dag-progress] 拒绝投递：链 ${rootRun?.runId ?? event.id} 的授权会话属其他项目（cross_project），不跨项目唤醒，待下轮重试`);
+      return;
+    }
     try {
       await post(event);
       sent.add(event.id);
+      recordDeliveryState({ deliveryStore, event, now: now(), isEventConsumed, isSessionWritten, confirmDelivery, log });
       if (wakeHistory?.record && event._wakeMeta) {
         const at = new Date(now()).toISOString();
         for (const sig of event._wakeMeta.signals) {
@@ -922,6 +1073,8 @@ export function buildStallEvent(stall, now = Date.now(), options = {}) {
     text,
     ...(repeat.count >= 2 ? { repeat: { count: repeat.count, signature: repeat.signature, reason: repeat.label } } : {}),
     ...(recentWakes !== null ? { recentWakes } : {}),
+    // 续跑唤醒：透传后继会话是从哪个旧会话续来的，调度方可对上历史上下文。
+    ...(target.continuedFrom ? { continuedFrom: target.continuedFrom } : {}),
   };
   const event = {
     id: `${stallEventId(stall)}${stall.patchWait ? `:reminder:${options.reminderCount || 1}` : ''}`,
@@ -937,6 +1090,13 @@ export function buildStallEvent(stall, now = Date.now(), options = {}) {
       kind: 'stall',
       reason: current.label || safeError,
       signature: current.signature,
+      // 投递目标元数据：crossProject 时调用方必须拒投；fallbackToRunSubject 标记 run 级兜底。
+      sessionId: target.live ? target.sessionId : null,
+      live: target.live === true,
+      continuedFrom: target.continuedFrom || null,
+      crossProject: target.crossProject === true,
+      closed: target.closed === true,
+      fallbackToRunSubject: target.fallbackToRunSubject === true,
     },
     enumerable: false,
   });
@@ -959,6 +1119,11 @@ export async function sweepDagStalls({
   isSessionLive = null,
   wakeHistory = null,
   patchWaitGraceMs = undefined,
+  deliveryStore = null,
+  confirmDelivery = null,
+  isEventConsumed = null,
+  isSessionWritten = null,
+  log = () => {},
 } = {}) {
   const result = { posted: [], errors: [] };
   const rootsById = new Map();
@@ -994,11 +1159,17 @@ export async function sweepDagStalls({
       reminderCount,
     });
     if (sent.has(event.id) || cooled(item.runId)) return;
+    // 跨项目冻结会话：严禁把 stall 唤醒投往他项目 scheduling:<sid>；拒绝投递、记错留痕、不入 sent，下轮重试。
+    if (event._wakeMeta?.crossProject) {
+      result.errors.push(`${item.runId}/${item.nodeId}：授权会话属其他项目（cross_project），拒绝跨项目唤醒，待下轮重试`);
+      return;
+    }
     try {
       await post(event);
       sent.add(event.id);
       result.posted.push(event.id);
       lastWoke.set(item.runId, now);
+      recordDeliveryState({ deliveryStore, event, now, isEventConsumed, isSessionWritten, confirmDelivery, log });
       if (historyStore?.record && event._wakeMeta) {
         historyStore.record({
           eventId: event.id,
@@ -1029,13 +1200,14 @@ export async function sweepDagStalls({
 export function createDagStallSweeper({ config, directory = path.join(config.root, 'dag-runs'), intervalMs = 5 * 60 * 1000,
   thresholdMs = STALL_THRESHOLD_MS, hub = hubRequest, fetchState, log = console.log, setTimer = setInterval, clearTimer = clearInterval,
   sent = null, workerActivity = undefined, selfHeal = true, inspectDelivery = inspectNodeDelivery, revive = null,
-  blockedEvidence = null, schedulingSessions = null, isSessionLive = null, wakeHistory = null } = {}) {
+  blockedEvidence = null, schedulingSessions = null, isSessionLive = null, wakeHistory = null, deliveryStore = null } = {}) {
   // worker 存活证据（本机中台才看得到）：默认读 <运行目录>/worker/runs/<轮次号>-*/ 的最新文件时间。
   const workerProbe = workerActivity === undefined ? createWorkerActivityProbe({ home: config.root }) : workerActivity;
   const store = createRunStore({ directory });
   // sent 与唤醒历史持久化到 dag-runs 旁的文件；服务重启不重投、退回路径保留近期唤醒前情。
   const sentStore = sent || createSentStore({ file: wakeSentFile(directory) });
   const historyStore = wakeHistory || createWakeHistoryStore({ file: wakeHistoryFile(directory) });
+  const deliveryRecords = deliveryStore || createDeliveryRecordStore({ file: deliveryRecordFile(directory) });
   const post = event => hub(config, '/v1/events', { method: 'POST', body: event, auth: 'source' });
   const hasHub = Boolean(config?.hubUrl);
   const readHubEvent = hasHub ? eventNo => hub(config, `/v1/events/${encodeURIComponent(eventNo)}`, { auth: 'source' }) : null;
@@ -1067,7 +1239,7 @@ export function createDagStallSweeper({ config, directory = path.join(config.roo
       const result = await sweepDagStalls({
         runs: await store.readRuns(), post, sent: sentStore, thresholdMs, directory, lastWoke,
         workerActivity: workerProbe, runtimeRoot: config?.root || null,
-        schedulingSessions, isSessionLive, wakeHistory: historyStore,
+        schedulingSessions, isSessionLive, wakeHistory: historyStore, deliveryStore: deliveryRecords, log,
       });
       for (const id of result.posted) log(`[dag-stall] 已唤醒调度会话：${id}`);
       if (result.errors.length) log(`[dag-stall] 投递失败（下轮重试）：${result.errors.join('；')}`);

@@ -2022,3 +2022,426 @@ test('单次显式 tier 持久化并贯穿新建、续接与切换平台；sched
   assert.equal(continued.model, 'wb-xhigh');
   assert.deepEqual(launchCalls.at(-1), { kind: 'normal', platform: 'workbuddy', tier: 'xhigh' });
 });
+
+// —— 续跑链解析（continuedTo 正向指针 / continuedFrom 反查）与空转录警示 ——
+const CHAIN_UUID_A = '11111111-1111-4111-8111-111111111111';
+const CHAIN_UUID_B = '22222222-2222-4222-8222-222222222222';
+const CHAIN_UUID_C = '33333333-3333-4333-8333-333333333333';
+const CHAIN_UUID_Z = '99999999-9999-4999-8999-999999999999';
+
+test('updateArchiveContinuedTo persists the pointer and reports missing archives', async () => {
+  const { mkdtempSync: mk } = await import('node:fs');
+  const { tmpdir: td } = await import('node:os');
+  const { join: jp } = await import('node:path');
+  const { SessionArchive, updateArchiveContinuedTo } = await import('../src/session-archive.mjs');
+  const home = mk(jp(td(), 'sess-chain-update-'));
+  const archive = new SessionArchive(home);
+  await archive.save({ id: CHAIN_UUID_A, kind: 'scheduling', project: '/repo/one', prompt: '首轮', messages: [], updatedAt: '2020-01-01T00:00:00.000Z' });
+
+  const missing = updateArchiveContinuedTo(home, CHAIN_UUID_Z, CHAIN_UUID_B);
+  assert.deepEqual(missing, { updated: false, reason: 'not_found' }, '缺档返回 not_found，不凭空建档');
+
+  const written = updateArchiveContinuedTo(home, CHAIN_UUID_A, CHAIN_UUID_B);
+  assert.deepEqual(written, { updated: true });
+  const record = await archive.read(CHAIN_UUID_A);
+  assert.equal(record.continuedTo, CHAIN_UUID_B, 'continuedTo 落盘可回读');
+  assert.notEqual(record.updatedAt, '2020-01-01T00:00:00.000Z', 'updatedAt 同步刷新');
+});
+
+test('resolveContinuationChain follows multi-hop continuedTo to the live tail', async () => {
+  const { mkdtempSync: mk } = await import('node:fs');
+  const { tmpdir: td } = await import('node:os');
+  const { join: jp } = await import('node:path');
+  const { SessionArchive, resolveContinuationChain } = await import('../src/session-archive.mjs');
+  const home = mk(jp(td(), 'sess-chain-hops-'));
+  const archive = new SessionArchive(home);
+  await archive.save({ id: CHAIN_UUID_A, kind: 'scheduling', project: '/repo/one', endStatus: 'closed', continuedTo: CHAIN_UUID_B });
+  await archive.save({ id: CHAIN_UUID_B, kind: 'scheduling', project: '/repo/one', endStatus: 'closed', continuedTo: CHAIN_UUID_C });
+  await archive.save({ id: CHAIN_UUID_C, kind: 'scheduling', project: '/repo/one', endStatus: 'active' });
+
+  const res = resolveContinuationChain(home, CHAIN_UUID_A, { project: '/repo/one/' });
+  assert.equal(res.sessionId, CHAIN_UUID_C, '沿 continuedTo 走到存活末端');
+  assert.equal(res.resolved, true);
+  assert.equal(res.followed, true);
+  assert.equal(res.hops, 2);
+  assert.equal(res.live, true);
+  assert.equal(res.reason, 'ok');
+});
+
+test('resolveContinuationChain falls back to continuedFrom reverse lookup for legacy archives', async () => {
+  const { mkdtempSync: mk } = await import('node:fs');
+  const { tmpdir: td } = await import('node:os');
+  const { join: jp } = await import('node:path');
+  const { SessionArchive, resolveContinuationChain } = await import('../src/session-archive.mjs');
+  const home = mk(jp(td(), 'sess-chain-legacy-'));
+  const archive = new SessionArchive(home);
+  await archive.save({ id: CHAIN_UUID_A, kind: 'scheduling', project: '/repo/one', endStatus: 'closed' });
+  await archive.save({ id: CHAIN_UUID_B, kind: 'scheduling', project: '/repo/one', endStatus: 'active', continuedFrom: CHAIN_UUID_A });
+
+  const res = resolveContinuationChain(home, CHAIN_UUID_A, { project: '/repo/one' });
+  assert.equal(res.sessionId, CHAIN_UUID_B, '无 continuedTo 时按 continuedFrom 反查后继');
+  assert.equal(res.resolved, true);
+  assert.equal(res.followed, true);
+  assert.equal(res.hops, 1);
+});
+
+test('resolveContinuationChain terminates on cycles instead of looping forever', async () => {
+  const { mkdtempSync: mk } = await import('node:fs');
+  const { tmpdir: td } = await import('node:os');
+  const { join: jp } = await import('node:path');
+  const { SessionArchive, resolveContinuationChain } = await import('../src/session-archive.mjs');
+  const home = mk(jp(td(), 'sess-chain-cycle-'));
+  const archive = new SessionArchive(home);
+  await archive.save({ id: CHAIN_UUID_A, kind: 'scheduling', project: '/repo/one', endStatus: 'closed', continuedTo: CHAIN_UUID_B });
+  await archive.save({ id: CHAIN_UUID_B, kind: 'scheduling', project: '/repo/one', endStatus: 'closed', continuedTo: CHAIN_UUID_A });
+
+  const res = resolveContinuationChain(home, CHAIN_UUID_A, { project: '/repo/one' });
+  assert.equal(res.resolved, false);
+  assert.equal(res.reason, 'session_closed');
+  assert.ok(res.hops <= 16, '成环在 maxHops/visited 内终止');
+});
+
+test('resolveContinuationChain rejects cross-project chains at start and at successors', async () => {
+  const { mkdtempSync: mk } = await import('node:fs');
+  const { tmpdir: td } = await import('node:os');
+  const { join: jp } = await import('node:path');
+  const { SessionArchive, resolveContinuationChain } = await import('../src/session-archive.mjs');
+  const home = mk(jp(td(), 'sess-chain-cross-'));
+  const archive = new SessionArchive(home);
+  await archive.save({ id: CHAIN_UUID_A, kind: 'scheduling', project: '/repo/one', endStatus: 'closed', continuedTo: CHAIN_UUID_B });
+  await archive.save({ id: CHAIN_UUID_B, kind: 'scheduling', project: '/repo/two', endStatus: 'active' });
+
+  const successor = resolveContinuationChain(home, CHAIN_UUID_A, { project: '/repo/one' });
+  assert.deepEqual(successor, { sessionId: null, resolved: false, crossProject: true, reason: 'cross_project' }, '后继归属他项目即拒绝');
+
+  const start = resolveContinuationChain(home, CHAIN_UUID_A, { project: '/repo/two' });
+  assert.equal(start.reason, 'cross_project', '起点归属他项目同样拒绝');
+  assert.equal(start.crossProject, true);
+});
+
+test('resolveContinuationChain reports session_closed and not_found shapes', async () => {
+  const { mkdtempSync: mk } = await import('node:fs');
+  const { tmpdir: td } = await import('node:os');
+  const { join: jp } = await import('node:path');
+  const { SessionArchive, resolveContinuationChain } = await import('../src/session-archive.mjs');
+  const home = mk(jp(td(), 'sess-chain-closed-'));
+  const archive = new SessionArchive(home);
+  await archive.save({ id: CHAIN_UUID_A, kind: 'scheduling', project: '/repo/one', endStatus: 'closed' });
+
+  const closed = resolveContinuationChain(home, CHAIN_UUID_A, { project: '/repo/one', getSession: () => null });
+  assert.deepEqual(closed, {
+    sessionId: null, lastSessionId: CHAIN_UUID_A, resolved: false, closed: true, followed: false, hops: 0, reason: 'session_closed',
+  });
+
+  const missing = resolveContinuationChain(home, CHAIN_UUID_Z, { project: '/repo/one', getSession: () => null });
+  assert.deepEqual(missing, { sessionId: null, resolved: false, reason: 'not_found' }, '内存与磁盘均无起点返回 not_found');
+
+  const memLive = resolveContinuationChain(home, CHAIN_UUID_Z, { isLive: id => id === CHAIN_UUID_Z });
+  assert.equal(memLive.reason, 'ok', '内存 isLive 优先于磁盘缺失');
+  assert.equal(memLive.sessionId, CHAIN_UUID_Z);
+  assert.equal(memLive.followed, false);
+});
+
+test('buildContinuation warns explicitly on empty transcript or missing sidecar', async () => {
+  const { mkdtempSync: mk } = await import('node:fs');
+  const { tmpdir: td } = await import('node:os');
+  const { join: jp } = await import('node:path');
+  const { SessionArchive } = await import('../src/session-archive.mjs');
+  const home = mk(jp(td(), 'sess-cont-empty-'));
+  const archive = new SessionArchive(home);
+  await archive.save({ id: CHAIN_UUID_A, kind: 'scheduling', project: '/repo/one', prompt: '首轮', messages: [] });
+  await archive.save({ id: CHAIN_UUID_B, kind: 'scheduling', project: '/repo/one', prompt: '首轮', messages: [{ role: 'user', text: '有转录' }] });
+
+  const empty = await archive.buildContinuation(CHAIN_UUID_A);
+  assert.match(empty, /无最近对话记录（或旁车缺失，勿臆测历史上下文）/, '空转录显式警示');
+  assert.match(empty, /勿臆测历史上下文/);
+
+  const sidecar = await archive.buildContinuation(CHAIN_UUID_B, { missingSidecar: true });
+  assert.match(sidecar, /无最近对话记录（或旁车缺失，勿臆测历史上下文）/, '旁车缺失显式警示');
+  assert.match(sidecar, /【最近转录】/, '有转录时正文仍保留');
+
+  const normal = await archive.buildContinuation(CHAIN_UUID_B);
+  assert.ok(!normal.includes('勿臆测历史上下文'), '完整转录时不误加警示');
+});
+
+// ---- 批次1b：续跑指针、投递目标解析、孤儿调度会话恢复、可信收口投递 ----
+const CHAIN_A = 'ab100000-0000-0000-0000-000000000001';
+const CHAIN_ORPHAN = 'ab200000-0000-0000-0000-000000000002';
+
+function writeSchedulingArchive(home, id, project, { endStatus = 'active', messages = [], agent = HUB_SCHEDULING_AGENT_LABEL, continuedTo = null } = {}) {
+  const dir = path.join(home, 'console-sessions');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, `${id}.json`), JSON.stringify({
+    id, kind: 'scheduling', project, agent, continuedTo,
+    prompt: '首轮调度说明',
+    messages,
+    createdAt: '2026-12-01T01:00:00Z', updatedAt: '2026-12-01T02:00:00Z', closedAt: null, endStatus,
+  }));
+}
+
+test('continueSession 落盘 continuedTo 正向指针，内存与存档一致', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'chain-pointer-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/chain');
+  writeSchedulingArchive(home, CHAIN_A, project);
+  const manager = legacyHubManager(home, legacyHubClient());
+  t.after(() => manager.dispose());
+  // 旧会话先经孤儿规则（#1381）恢复进内存：「内存与存档一致」才有内存实体可断言。
+  await manager.restoreFromHub();
+
+  const next = await manager.continueSession(CHAIN_A);
+  assert.equal(manager.sessions.get(CHAIN_A).continuedTo, next.id, '内存旧会话必须带正向指针');
+  const archived = await manager.archive.read(CHAIN_A);
+  assert.equal(archived.continuedTo, next.id, 'continuedTo 必须写穿到存档');
+  assert.equal(next.continuedFrom, CHAIN_A, '新会话仍如实记 continuedFrom');
+
+  const resolved = manager.resolveDeliverySession(CHAIN_A, { project });
+  assert.equal(resolved.sessionId, next.id, '沿指针解析到存活后继');
+  assert.equal(resolved.live, true);
+  assert.equal(resolved.followed, true);
+});
+
+test('continueSession 缺 Hub 旁车时首轮显式标注缺失，且不凭空补写旁车', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'chain-sidecar-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/sidecar');
+  writeSchedulingArchive(home, CHAIN_A, project, { messages: [{ role: 'user', text: '历史转录', at: '2026-12-01T01:30:00Z' }] });
+  const prompts = [];
+  const fake = fakeAdapter({ onPrompt: text => prompts.push(text) });
+  const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/x', adapterPath: '/a.js', spawnFn: () => fake.process, archiveRoot: home });
+  t.after(() => manager.dispose());
+
+  await manager.continueSession(CHAIN_A);
+  await waitFor(() => prompts.length >= 1);
+  assert.match(prompts[0], /勿臆测历史上下文/, '缺旁车必须显式警示，不得把臆测当历史上下文');
+  assert.ok(!existsSync(path.join(home, 'console-sessions', `${CHAIN_A}.hub.json`)), '续跑不得伪造 Hub 旁车');
+});
+
+test('#1381 孤儿调度会话（active + 旁车丢失）重建进活动列表并补 lastEventId=0 基准', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'orphan-revive-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/orphan');
+  writeSchedulingArchive(home, CHAIN_ORPHAN, project);
+  const client = legacyHubClient();
+  const manager = legacyHubManager(home, client);
+  t.after(() => manager.dispose());
+
+  await manager.restoreFromHub();
+  assert.equal(manager.list().length, 1, '孤儿必须回到活动列表');
+  assert.equal(manager.list()[0].id, CHAIN_ORPHAN);
+  const sidecar = JSON.parse(readFileSync(path.join(home, 'console-sessions', `${CHAIN_ORPHAN}.hub.json`), 'utf8'));
+  assert.equal(sidecar.lastEventId, 0, '缺旁车时轮询基准从零起，不伪造历史事件号');
+  assert.equal(sidecar.subject, `scheduling:${CHAIN_ORPHAN}`);
+  assert.equal(client.calls.length, 0, 'lastEventId=0 不触发投机 Hub 读');
+
+  const delivered = await manager.deliverCloseoutMessage(CHAIN_ORPHAN, { text: 'worker 结论已出', deliveryKey: 'orphan-1' });
+  assert.equal(delivered.delivered, true);
+  const listed = manager.list({ id: CHAIN_ORPHAN })[0];
+  assert.equal(listed.messages.at(-1).text, 'worker 结论已出', 'worker 结论必须回写可见 messages');
+  const revived = legacyHubManager(home, legacyHubClient());
+  t.after(() => revived.dispose());
+  await revived.restoreFromHub();
+  assert.equal(revived.list().length, 1, '补建旁车后重启不再掉档');
+});
+
+test('#96 已关闭/已中断的普通历史档绝不因孤儿规则复活', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'orphan-guard-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/orphan-guard');
+  writeSchedulingArchive(home, CHAIN_A, project, { endStatus: 'interrupted' });
+  writeSchedulingArchive(home, CHAIN_ORPHAN, project, { endStatus: 'closed' });
+  const manager = legacyHubManager(home, legacyHubClient());
+  t.after(() => manager.dispose());
+
+  await manager.restoreFromHub();
+  assert.equal(manager.list().length, 0, '非 active 存档一律不复活');
+  assert.equal(manager.listArchived && (await manager.listArchived()).length, 2, '仍留在历史区');
+  const dir = path.join(home, 'console-sessions');
+  assert.equal(readdirSync(dir).filter(name => name.endsWith('.hub.json')).length, 0, '不得为历史档补写旁车');
+});
+
+test('deliverCloseoutMessage 经 opts.project 解析存活后继，关闭档不丢投递', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'deliver-chain-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/deliver');
+  writeSchedulingArchive(home, CHAIN_A, project);
+  const manager = legacyHubManager(home, legacyHubClient());
+  t.after(() => manager.dispose());
+  // 原会话先恢复进内存，才有关闭动作与「关闭档不丢投递」场景。
+  await manager.restoreFromHub();
+
+  const next = await manager.continueSession(CHAIN_A);
+  await manager.close(CHAIN_A);
+  assert.ok(!manager.sessions.has(CHAIN_A), '原会话已关闭、退出内存');
+
+  const res = await manager.deliverCloseoutMessage(CHAIN_A, { text: '收口结论', deliveryKey: 'deliver-1' }, { project });
+  assert.equal(res.delivered, true, '已关闭原会话的投递必须落到存活后继');
+  assert.equal(res.live, true);
+  assert.equal(res.sessionId, next.id);
+  assert.equal(res.continuedFrom, CHAIN_A, '如实标注投递自哪个原会话');
+  assert.equal(manager.sessions.get(next.id).messages.at(-1).text, '收口结论');
+
+  const again = await manager.deliverCloseoutMessage(CHAIN_A, { text: '收口结论', deliveryKey: 'deliver-1' }, { project });
+  assert.equal(again.idempotent, true, '同一 deliveryKey 重复投递幂等');
+  assert.equal(manager.sessions.get(next.id).messages.filter(item => item.deliveryKey === 'deliver-1').length, 1);
+});
+
+test('deliverCloseoutMessage 如实回报跨项目、已关闭与不存在，绝不假报成功', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'deliver-fail-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/deliver-fail');
+  const other = fixtureProject('owner/deliver-fail-other');
+  writeSchedulingArchive(home, CHAIN_A, project);
+  const manager = legacyHubManager(home, legacyHubClient());
+  t.after(() => manager.dispose());
+
+  const cross = await manager.deliverCloseoutMessage(CHAIN_A, { text: 'x' }, { project: other });
+  assert.deepEqual(cross, { delivered: false, live: false, reason: 'cross_project', sessionId: null });
+
+  const missing = await manager.deliverCloseoutMessage('ffffffff-0000-0000-0000-000000000009', { text: 'x' }, { project });
+  assert.deepEqual(missing, { delivered: false, live: false, reason: 'not_found', sessionId: null });
+
+  writeSchedulingArchive(home, CHAIN_ORPHAN, project, { endStatus: 'closed' });
+  const closed = await manager.deliverCloseoutMessage(CHAIN_ORPHAN, { text: 'x' }, { project });
+  assert.deepEqual(closed, { delivered: false, live: false, reason: 'session_closed', sessionId: null });
+});
+
+test('deliverCloseoutMessage 持久化失败时回滚内存消息并回报 persist_failed', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'deliver-persist-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/deliver-persist');
+  writeSchedulingArchive(home, CHAIN_ORPHAN, project);
+  const manager = legacyHubManager(home, legacyHubClient());
+  t.after(() => manager.dispose());
+  await manager.restoreFromHub();
+  const before = manager.sessions.get(CHAIN_ORPHAN).messages.length;
+  manager.archive.save = async () => { throw new Error('disk full'); };
+
+  const res = await manager.deliverCloseoutMessage(CHAIN_ORPHAN, { text: '收口结论', deliveryKey: 'persist-1' });
+  assert.equal(res.delivered, false, '写盘失败绝不得假报成功');
+  assert.equal(res.live, true);
+  assert.equal(res.reason, 'persist_failed');
+  assert.match(res.error, /disk full/);
+  assert.equal(res.sessionId, CHAIN_ORPHAN);
+  assert.equal(manager.sessions.get(CHAIN_ORPHAN).messages.length, before, '内存消息必须回滚');
+  assert.ok(!manager.sessions.get(CHAIN_ORPHAN).messages.some(item => item.deliveryKey === 'persist-1'));
+});
+
+test('#1491 续跑链边界：存活起点有存活后继时路由到链尾、跨项目存活起点拒投、缺档起点仍按 continuedFrom 找到后继', async t => {
+  const { SessionArchive, resolveContinuationChain } = await import('../src/session-archive.mjs');
+  const home = mkdtempSync(path.join(tmpdir(), 'chain-edge-1491-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const archive = new SessionArchive(home);
+  const project = fixtureProject('owner/edge-1491');
+  const other = fixtureProject('owner/edge-1491-other');
+
+  // 1) A 仍存活但已续跑到存活的 B：必须追到链尾 B，不能停在旧会话 A
+  await archive.save({ id: CHAIN_UUID_A, kind: 'scheduling', project, endStatus: 'active', continuedTo: CHAIN_UUID_B });
+  await archive.save({ id: CHAIN_UUID_B, kind: 'scheduling', project, endStatus: 'active', continuedFrom: CHAIN_UUID_A });
+  const liveTail = resolveContinuationChain(home, CHAIN_UUID_A, {
+    project,
+    isLive: id => id === CHAIN_UUID_A || id === CHAIN_UUID_B,
+  });
+  assert.equal(liveTail.reason, 'ok');
+  assert.equal(liveTail.sessionId, CHAIN_UUID_B, 'A 仍存活但已续跑 B，必须落到链尾 B');
+  assert.equal(liveTail.followed, true);
+
+  // 2) 存活会话归属他项目时即便 isLive=true 也必须拒绝（cross_project）
+  const liveCross = resolveContinuationChain(home, CHAIN_UUID_A, {
+    project: other,
+    isLive: id => id === CHAIN_UUID_A,
+  });
+  assert.equal(liveCross.reason, 'cross_project');
+  assert.equal(liveCross.crossProject, true);
+  assert.equal(liveCross.sessionId, null);
+
+  // 3) #1491 真实事故：旧会话档案缺失/404，但新会话带 continuedFrom 指向旧会话 → 仍能反查到存活后继
+  const missingOld = '44444444-4444-4444-8444-444444444444';
+  const liveNew = '55555555-5555-4555-8555-555555555555';
+  await archive.save({ id: liveNew, kind: 'scheduling', project, endStatus: 'active', continuedFrom: missingOld });
+  const rescued = resolveContinuationChain(home, missingOld, { project });
+  assert.equal(rescued.reason, 'ok', '旧会话缺档时仍须反查 continuedFrom 后继');
+  assert.equal(rescued.sessionId, liveNew);
+  assert.equal(rescued.followed, true);
+});
+
+test('#1491 deliverCloseoutMessage：旧会话仍在内存且已续跑时必须投给后继，且对在内存跨项目/已关闭会话同样拒投', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'deliver-inmem-1491-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/deliver-inmem');
+  const other = fixtureProject('owner/deliver-inmem-other');
+  writeSchedulingArchive(home, CHAIN_A, project);
+  const manager = legacyHubManager(home, legacyHubClient());
+  t.after(() => manager.dispose());
+  await manager.restoreFromHub();
+
+  // 1) A 仍在内存且未关闭，但已续跑出 B → 投递必须落到 B 而非 A
+  const next = await manager.continueSession(CHAIN_A);
+  assert.ok(manager.sessions.has(CHAIN_A), '前提：A 仍在内存');
+  const res = await manager.deliverCloseoutMessage(CHAIN_A, { text: '收口落链尾', deliveryKey: 'tail-1' }, { project });
+  assert.equal(res.delivered, true);
+  assert.equal(res.sessionId, next.id, 'A 仍在内存但已续跑 B，收口消息必须落到 B');
+  assert.equal(res.continuedFrom, CHAIN_A);
+  assert.ok(manager.sessions.get(next.id).messages.some(m => m.text === '收口落链尾'));
+  assert.ok(!manager.sessions.get(CHAIN_A).messages.some(m => m.text === '收口落链尾'), '旧会话 A 不得重复或截胡消息');
+
+  // 2) 在内存会话跨项目拒投
+  const cross = await manager.deliverCloseoutMessage(next.id, { text: '越界' }, { project: other });
+  assert.deepEqual(cross, { delivered: false, live: false, reason: 'cross_project', sessionId: null });
+
+  // 3) 在内存但已标记 closed 的会话拒投
+  manager.sessions.get(next.id).status = 'closed';
+  manager.sessions.get(next.id).closed = true;
+  const closed = await manager.deliverCloseoutMessage(next.id, { text: '已关' }, { project });
+  assert.equal(closed.delivered, false);
+  assert.equal(closed.reason, 'session_closed');
+});
+
+test('#1381 孤儿恢复后被动对账写入 Hub 唤醒结论；ensureHubSessionForWake 唤醒前补建活动态与旁车', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'orphan-passive-1381-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/orphan-passive');
+  const other = fixtureProject('owner/orphan-passive-other');
+  writeSchedulingArchive(home, CHAIN_ORPHAN, project);
+
+  // 1) 重启恢复：Hub 已有完成的唤醒 run（如 #1381 的 run 82834），restoreFromHub 被动对账写回 messages 与 reconciledRunIds
+  const client = {
+    ...legacyHubClient(),
+    async readState() {
+      return {
+        runs: [{ id: 82834, state: 'done', subject: `scheduling:${CHAIN_ORPHAN}`, agent: 'claude', summary: '已修好本地同步配置并成功建链' }],
+      };
+    },
+  };
+  const manager = legacyHubManager(home, client);
+  t.after(() => manager.dispose());
+  await manager.restoreFromHub();
+  const recovered = manager.sessions.get(CHAIN_ORPHAN);
+  assert.ok(recovered, '孤儿必须进入活动表');
+  assert.ok(recovered.messages.some(m => m.text.includes('已修好本地同步配置并成功建链')), '被动对账必须把 worker 结论写进 messages');
+  assert.ok(recovered.hub.reconciledRunIds.includes(82834), 'reconciledRunIds 必须记录已对账 run');
+
+  // 2) 运行态不重启：另一个孤儿缺 .hub.json 且不在内存，ensureHubSessionForWake 补建活动态与 .hub.json；跨项目/已关闭拒接
+  const orphan2 = 'ab300000-0000-0000-0000-000000000003';
+  const closedSid = 'ab400000-0000-0000-0000-000000000004';
+  writeSchedulingArchive(home, orphan2, project);
+  writeSchedulingArchive(home, closedSid, project, { endStatus: 'closed' });
+
+  const deniedCross = manager.ensureHubSessionForWake(orphan2, { project: other });
+  assert.equal(deniedCross.ok, false);
+  assert.equal(deniedCross.reason, 'cross_project');
+  assert.ok(!manager.sessions.has(orphan2), '跨项目拒绝不得把孤儿拉进内存');
+
+  const deniedClosed = manager.ensureHubSessionForWake(closedSid, { project });
+  assert.equal(deniedClosed.ok, false);
+  assert.equal(deniedClosed.reason, 'session_closed');
+
+  const adopted = manager.ensureHubSessionForWake(orphan2, { project });
+  assert.equal(adopted.ok, true);
+  assert.equal(adopted.sessionId, orphan2);
+  assert.equal(adopted.adopted, true);
+  assert.ok(manager.sessions.has(orphan2), '补建后孤儿必须立即可见于活动列表');
+  const sidecar = JSON.parse(readFileSync(path.join(home, 'console-sessions', `${orphan2}.hub.json`), 'utf8'));
+  assert.equal(sidecar.lastEventId, 0);
+  assert.equal(sidecar.subject, `scheduling:${orphan2}`);
+});
