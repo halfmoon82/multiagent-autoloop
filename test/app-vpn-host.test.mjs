@@ -504,6 +504,55 @@ test('中转隧道半开无心跳响应时自动断线重连', async t => {
   assert.ok(connections >= 2, '无响应的半开隧道必须重新连接');
 });
 
+test('中转心跳允许一次公网抖动：pong 延迟超过心跳周期但在宽限期内时不重连', async t => {
+  const root = makeTempDir(t, 'app-vpn-delayed-pong-');
+  const consoleServer = http.createServer((_req, res) => res.end('{}'));
+  const consolePort = await listen(consoleServer);
+  t.after(() => closeServer(consoleServer));
+  let connections = 0;
+  const sockets = new Set();
+  const relay = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/v1/hosts/register') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+  relay.on('upgrade', (req, socket) => {
+    connections++;
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.on('error', () => {});
+    const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    socket.on('data', chunk => {
+      if (chunk.length < 6 || (chunk[0] & 0x0f) !== 0x09) return;
+      const length = chunk[1] & 0x7f;
+      if ((chunk[1] & 0x80) === 0 || chunk.length < 6 + length) return;
+      const mask = chunk.subarray(2, 6);
+      const payload = Buffer.from(chunk.subarray(6, 6 + length));
+      for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i & 3];
+      // 模拟公网短暂抖动：pong 晚于一个心跳周期，但应在失联宽限期内抵达。
+      setTimeout(() => {
+        if (!socket.destroyed) socket.write(Buffer.concat([Buffer.from([0x8a, payload.length]), payload]));
+      }, 120);
+    });
+  });
+  const relayPort = await listen(relay);
+  t.after(async () => { for (const socket of sockets) socket.destroy(); await closeServer(relay); });
+  const host = createAppVpnHost({
+    root, consolePort, deviceAuth: createDeviceStore(), relayOrigin: `http://127.0.0.1:${relayPort}`,
+    heartbeatIntervalMs: 80, reconnectDelayMs: 20,
+  });
+  await host.start();
+  t.after(() => host.stop());
+  await new Promise(resolve => setTimeout(resolve, 260));
+  assert.equal(connections, 1, '一次延迟 pong 不应导致连接反复销毁与重建');
+  assert.equal(host.getStatus().relayConnected, true);
+});
+
 test('中转正常回应心跳时保持隧道在线', async t => {
   const root = makeTempDir(t, 'app-vpn-heartbeat-');
   const consoleServer = http.createServer((_req, res) => res.end('{}'));

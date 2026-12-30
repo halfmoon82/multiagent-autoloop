@@ -15,8 +15,9 @@ import {
   encodeMuxPacket,
 } from '../src/server.mjs';
 import {
-  createTokenBucketLimiter,
   createDualRateLimiter,
+  createStreamPacer,
+  createTokenBucketLimiter,
 } from '../src/rate-limit.mjs';
 
 function makeTempDir(t, prefix = 'vpn-svc-') {
@@ -298,6 +299,14 @@ test('控制台主机 Ed25519/X25519 身份注册、防伪造签名与设备鉴�
     assert.equal(concurrent[idx].json.echoPath, `/api/mobile/cards/${idx + 1}/answer`);
     assert.deepEqual(JSON.parse(concurrent[idx].json.echoBody), { seq: idx });
   }
+});
+
+test('concurrent streams for one install share the pacing budget while retaining per-stream free windows', async () => {
+  const state = { nextAvailableAt: 0, tail: Promise.resolve() };
+  const makePacer = () => createStreamPacer({ pathname: '/api/mobile/a/download', maxBytesPerSec: 1024, chunkBytes: 1024, state });
+  const startedAt = Date.now();
+  await Promise.all([0, 1].map(fill => makePacer().deliver(Buffer.alloc(2048, fill), async () => {})));
+  assert.ok(Date.now() - startedAt >= 1800, 'each stream keeps its 1KB free first chunk and queues the remaining 2KB at the shared 1KB/s pace');
 });
 
 test('按安装身份限流返回 429，且 >5MB 响应流与 /download 路径自动按配置速率限速（默认 512KB/s 可配）', async t => {

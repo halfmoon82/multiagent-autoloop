@@ -133,16 +133,16 @@ export function createStreamPacer({
   maxBytesPerSec = DEFAULT_RELAY_RATE_BYTES_PER_SEC,
   chunkBytes = DEFAULT_CHUNK_BYTES,
   now = () => Date.now(),
+  state = null,
 } = {}) {
   const rate = Math.max(1024, Number(maxBytesPerSec) || DEFAULT_RELAY_RATE_BYTES_PER_SEC);
   const step = Math.max(1024, Number(chunkBytes) || DEFAULT_CHUNK_BYTES);
   const downloadRoute = isThrottledPath(pathname);
-  // /download 保留首包 32KB 零等待量子以保证首字节与秒断响应，后续按配置速率限速；其余路径前 5MB 零延迟直通。
+  const meter = state || { nextAvailableAt: 0, tail: Promise.resolve() };
   const freeWindow = downloadRoute ? step : Math.max(0, Number(thresholdBytes) ?? DEFAULT_LARGE_STREAM_THRESHOLD_BYTES);
 
   let totalBytes = 0;
   let throttledBytes = 0;
-  let throttleStartedAt = null;
   let totalWaitMs = 0;
 
   return {
@@ -153,30 +153,32 @@ export function createStreamPacer({
         const slice = src.subarray(offset, Math.min(src.length, offset + step));
         const prevTotal = totalBytes;
         totalBytes += slice.length;
+        const newlyThrottled = Math.max(0, totalBytes - Math.max(prevTotal, freeWindow));
+        if (newlyThrottled <= 0) {
+          await writeChunk(slice);
+          continue;
+        }
 
-        if (totalBytes > freeWindow) {
-          if (throttleStartedAt === null) throttleStartedAt = now();
-          const newlyThrottled = totalBytes - Math.max(prevTotal, freeWindow);
-          throttledBytes += newlyThrottled;
-          const targetElapsedMs = (throttledBytes / rate) * 1000;
-          const actualElapsedMs = now() - throttleStartedAt;
-          const waitMs = Math.floor(targetElapsedMs - actualElapsedMs);
+        throttledBytes += newlyThrottled;
+        const pacedSlice = newlyThrottled < slice.length ? slice.subarray(slice.length - newlyThrottled) : slice;
+        const task = meter.tail.then(async () => {
+          const nowMs = now();
+          const startAt = Math.max(nowMs, meter.nextAvailableAt || nowMs);
+          const endAt = startAt + (newlyThrottled / rate) * 1000;
+          meter.nextAvailableAt = endAt;
+          const waitMs = Math.ceil(endAt - nowMs);
           if (waitMs > 2) {
             totalWaitMs += waitMs;
             await abortableSleep(waitMs, signal);
           }
-        }
-        if (signal?.aborted) return;
-        await writeChunk(slice);
+          if (!signal?.aborted) await writeChunk(pacedSlice);
+        });
+        meter.tail = task.catch(() => {});
+        await task;
       }
     },
     stats() {
-      return {
-        totalBytes,
-        throttledBytes,
-        throttled: throttledBytes > 0,
-        totalWaitMs,
-      };
+      return { totalBytes, throttledBytes, throttled: throttledBytes > 0, totalWaitMs };
     },
   };
 }

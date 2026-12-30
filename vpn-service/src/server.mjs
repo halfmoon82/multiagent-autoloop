@@ -420,6 +420,21 @@ export function createVpnServiceServer({
   const activeDeviceTunnels = new Set();
   const seenNonces = new Map();
   const limiter = createDualRateLimiter({ ...rateLimit, now });
+  const installPacing = new Map();
+
+  const pacerForInstall = (deviceInstallId, options) => {
+    let meter = installPacing.get(deviceInstallId);
+    if (!meter) {
+      meter = { nextAvailableAt: 0, tail: Promise.resolve() };
+      installPacing.set(deviceInstallId, meter);
+      // shortcut: 单进程最多保留 10000 个最近活动安装身份；超出或多实例时先拆多租户共享存储。
+      if (installPacing.size > 10_000) installPacing.delete(installPacing.keys().next().value);
+    } else {
+      installPacing.delete(deviceInstallId);
+      installPacing.set(deviceInstallId, meter);
+    }
+    return createStreamPacer({ ...options, state: meter });
+  };
 
   if (hostsFile && existsSync(hostsFile)) {
     try {
@@ -741,7 +756,7 @@ export function createVpnServiceServer({
   async function relayRequestOverSession(session, req, res, { targetPath, auth }) {
     const streamId = session.allocateStreamId();
     const ac = new AbortController();
-    const pacer = createStreamPacer({
+    const pacer = pacerForInstall(auth.deviceInstallId, {
       pathname: targetPath,
       thresholdBytes: largeStreamThresholdBytes,
       maxBytesPerSec: maxRelayBytesPerSec,
@@ -984,7 +999,7 @@ export function createVpnServiceServer({
         const clientStreamId = frame.streamId;
         const hostStreamId = session.allocateStreamId();
         const ac = new AbortController();
-        const pacer = createStreamPacer({
+        const pacer = pacerForInstall(auth.deviceInstallId, {
           pathname: safeTarget,
           thresholdBytes: largeStreamThresholdBytes,
           maxBytesPerSec: maxRelayBytesPerSec,
