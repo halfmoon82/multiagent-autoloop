@@ -104,6 +104,10 @@ test('纯提示词模块：各段中文契约覆盖核心条款且保持精炼',
     assert.ok(CONTEXT_ECONOMY_PROMPT.includes(clause), `CONTEXT_ECONOMY_PROMPT 缺少条款：${clause}`);
   }
   assert.ok(CONTEXT_ECONOMY_PROMPT.includes('如 `/compact`'), '命令只作示例，须带如字避免对不支持平台硬指定');
+  assert.match(CONTEXT_ECONOMY_PROMPT, /缓存重建/);
+  assert.match(CONTEXT_ECONOMY_PROMPT, /上下文压力/);
+  assert.match(CONTEXT_ECONOMY_PROMPT, /目标.*授权.*未完成/);
+  assert.doesNotMatch(CONTEXT_ECONOMY_PROMPT, /阶段完成且后续仍有多轮时，/);
 });
 
 test('会话注入矩阵：normal->dev、design->design、scheduling/worker/repair 零注入', () => {
