@@ -309,6 +309,17 @@ test('streams for one install share a pacing budget while retaining per-stream f
   assert.ok(Date.now() - startedAt >= 1800, 'each stream keeps its 1KB free first chunk and queues the remaining 2KB at the shared 1KB/s pace');
 });
 
+test('small stream chunks accumulate pacing debt instead of bypassing the configured rate', async () => {
+  const state = { nextAvailableAt: 0, tail: Promise.resolve() };
+  const pacer = createStreamPacer({ pathname: '/api/mobile/a/download', maxBytesPerSec: 512 * 1024, chunkBytes: 1024, state });
+  const payload = Buffer.alloc(128 * 1024);
+  let delivered = 0;
+  const startedAt = Date.now();
+  await pacer.deliver(payload, async chunk => { delivered += chunk.length; });
+  assert.equal(delivered, payload.length);
+  assert.ok(Date.now() - startedAt >= 220, '128KB split into 1KB chunks at 512KB/s must not stream essentially instantly');
+});
+
 test('pacer preserves bytes across a non-aligned free-window boundary and releases cancelled reservations', async () => {
   const state = { nextAvailableAt: 0, tail: Promise.resolve() };
   const payload = Buffer.from('abcdefgh');

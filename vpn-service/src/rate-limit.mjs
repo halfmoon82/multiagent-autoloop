@@ -138,7 +138,7 @@ export function createStreamPacer({
   const rate = Math.max(1024, Number(maxBytesPerSec) || DEFAULT_RELAY_RATE_BYTES_PER_SEC);
   const step = Math.max(1024, Number(chunkBytes) || DEFAULT_CHUNK_BYTES);
   const downloadRoute = isThrottledPath(pathname);
-  const meter = state || { tail: Promise.resolve() };
+  const meter = state || { nextAvailableAt: 0, tail: Promise.resolve() };
   const freeWindow = downloadRoute ? step : Math.max(0, Number(thresholdBytes) ?? DEFAULT_LARGE_STREAM_THRESHOLD_BYTES);
 
   let totalBytes = 0;
@@ -153,6 +153,7 @@ export function createStreamPacer({
         const slice = src.subarray(offset, Math.min(src.length, offset + step));
         const task = meter.tail.then(async () => {
           if (signal?.aborted) return;
+          const nowMs = now();
           const prevTotal = totalBytes;
           totalBytes += slice.length;
           const newlyThrottled = Math.max(0, totalBytes - Math.max(prevTotal, freeWindow));
@@ -163,12 +164,18 @@ export function createStreamPacer({
 
           throttledBytes += newlyThrottled;
           const pacedSlice = slice.subarray(slice.length - newlyThrottled);
-          const waitMs = Math.ceil((newlyThrottled / rate) * 1000);
-          if (waitMs > 2) {
+          const startAt = Math.max(nowMs, meter.nextAvailableAt || nowMs);
+          const endAt = startAt + (newlyThrottled / rate) * 1000;
+          meter.nextAvailableAt = endAt;
+          const waitMs = Math.ceil(endAt - nowMs);
+          if (waitMs > 0) {
             totalWaitMs += waitMs;
             await abortableSleep(waitMs, signal);
           }
-          if (signal?.aborted) return;
+          if (signal?.aborted) {
+            meter.nextAvailableAt = now();
+            return;
+          }
           const freeBytes = slice.length - newlyThrottled;
           if (freeBytes > 0) await writeChunk(slice.subarray(0, freeBytes));
           await writeChunk(pacedSlice);
