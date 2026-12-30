@@ -249,6 +249,12 @@ function verdictOfLine(line) {
   if ((m = /[。.！!；;]\s*VERDICT[:：]\s*ESCALATE(?:\s+(light|standard|heavy|xhigh))?[ \t]*[—–-][ \t]*(\S.*)$/i.exec(line))) {
     return { kind: 'escalate', targetTier: parseEscalateTargetTier(m[1]), line: m[0].replace(/^[。.！!；;]\s*/, '') };
   }
+  // ACP 聚合可能吞掉换行，让过程叙述与明确的合并回执粘在同一行（2026-12-30 实证 run 26302）。
+  // 合并会结案，误判代价高；所以只接受句末标点之后、带 PR 号、破折号和实际说明直到行尾的回执。
+  // 「审阅者写『MERGED: #10』」等转述不会满足此前置句末标点与后置说明的组合。
+  if ((m = /[。.！!；;]\s*(MERGED:\s*#?(\d+)[ \t]*[—–-][ \t]*\S.*)$/.exec(line))) {
+    return { kind: 'merged', pr: Number(m[2]), line: m[1] };
+  }
   // 返工轮的 REWORK-DONE 同样常被接在句末（run 62711：`…context.REWORK-DONE: 2`）。
   // 放宽它的代价很小：误判最多多派一轮复审（复审会按当时 head 重新判定）；漏判时 head 变动的兜底还在，
   // 但作者少一次「返工完成」的回传。MERGED 不放宽——误判成已合并会把条目结案、把作者叫去回收 worktree，
