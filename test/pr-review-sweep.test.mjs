@@ -2181,6 +2181,29 @@ test('#1501：已 CLOSED（未合并）的 PR——对账明确收到 CLOSED，�
   assert.equal(facts.some(item => item?.state === 'MERGED'), false, 'CLOSED 绝不按 MERGED 上报');
 });
 
+test('#1501 生产巡检默认接线：未显式注入回调时把实核终态提交到控制台主线对账接口', async t => {
+  const requests = [];
+  const rig = makeWakeRig(t, {
+    lookupPr: async () => null,
+    lookupPrState: async () => ({ number: 42, state: 'MERGED', headSha: 'sha1' }),
+    consoleBase: 'http://127.0.0.1:59999',
+    fetchImpl: async (url, options) => {
+      requests.push({ url: String(url), options });
+      return { ok: true, status: 200, json: async () => ({ applied: 1 }) };
+    },
+  });
+
+  await rig.sweep();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, 'http://127.0.0.1:59999/api/scheduling-sessions/sess-author/mission/reconcile');
+  assert.equal(requests[0].options.method, 'POST');
+  assert.equal(requests[0].options.headers['x-console-request'], '1');
+  assert.deepEqual(JSON.parse(requests[0].options.body), {
+    facts: [{ number: 42, repo: 'O/R', state: 'MERGED', verified: true, project: '/p', session: 'sess-author' }],
+    project: '/p',
+  });
+});
+
 test('#1501：GitHub 状态核实失败——对账收到 unknown（state:null、verified:false），绝不虚报终态', async t => {
   const facts = [];
   const rig = makeWakeRig(t, {

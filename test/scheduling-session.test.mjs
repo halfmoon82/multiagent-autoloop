@@ -2592,6 +2592,29 @@ test('#1501 主线对账：手工维护子项与手工勾选/取消状态不被�
   assert.equal(manager.sessions.get(id).missionReconciliation.prs['halfmoon82/app#93'].state, 'MERGED');
 });
 
+test('#1501 主线对账：勾选一个子项只冻结实际变化项，其余 PR 子项仍可自动推进', async t => {
+  const { manager, id } = await startMissionSession(t, 'mission/manual-delta');
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ id: 'manual', text: '手工发布' }, { id: 'pr-merge', text: '合并 #95' }],
+    prs: [{ number: 95, repo: 'halfmoon82/app', state: 'OPEN' }],
+  });
+
+  // 浏览器会提交完整 items 快照。只有第一项的 done 从 false 变为 true。
+  await manager.updateMission(id, {
+    items: [
+      { id: 'manual', text: '手工发布', done: true },
+      { id: 'pr-merge', text: '合并 #95', done: false },
+    ],
+  });
+  const manualChecks = manager.sessions.get(id).missionReconciliation.manualChecks;
+  assert.deepEqual(manualChecks, { manual: true }, '未变化的 PR 子项不得被误记为手工决定');
+
+  manager.reconcileMissionPrFacts(id, [{ number: 95, repo: 'halfmoon82/app', state: 'MERGED' }]);
+  assert.deepEqual(manager.sessions.get(id).mission.items.map(item => item.done), [true, true],
+    '手工项保持勾选，未被手工改动的 PR 子项由 MERGED 自动推进');
+});
+
 test('#1501 主线对账：跨仓/跨 PR/非法事实与跨项目调用一律拒绝，不写无关主线', async t => {
   const { manager, id } = await startMissionSession(t, 'mission/isolation');
   await manager.updateMission(id, {
@@ -2660,6 +2683,8 @@ test('#1501 手工勾选随旁车持久化，重启（重载旁车）后 MERGED 
     items: [{ text: '合并 #12' }, { text: '手工子项' }],
     prs: [{ number: 12, repo: 'halfmoon82/app', state: 'OPEN' }],
   });
+  manager.reconcileMissionPrFacts(id, [{ number: 12, repo: 'halfmoon82/app', state: 'MERGED' }]);
+  assert.equal(manager.sessions.get(id).mission.items[0].done, true, '先由已核验事实自动勾选');
   // 主人手工取消勾选 PR 子项。
   await manager.updateMission(id, { items: [{ text: '合并 #12', done: false }, { text: '手工子项' }] });
   const itemId = manager.sessions.get(id).mission.items[0].id;

@@ -1192,6 +1192,37 @@ export function createPrFactNotifier(reconcilePrFacts) {
   };
 }
 
+function defaultConsoleBase(root, explicitBase = null) {
+  if (explicitBase) return explicitBase;
+  const runtimeRoot = process.env.AGENT_AUTOLOOP_HOME;
+  if (!runtimeRoot || path.resolve(root) !== path.resolve(runtimeRoot)) return null;
+  const argIndex = process.argv.indexOf('--console');
+  return argIndex >= 0 && process.argv[argIndex + 1]
+    ? process.argv[argIndex + 1]
+    : process.env.AUTOLOOP_CONSOLE_URL || `http://127.0.0.1:${process.env.AUTOLOOP_CONSOLE_PORT || 50761}`;
+}
+
+function createConsolePrFactReconciler(root, { consoleBase = null, fetchImpl = globalThis.fetch } = {}) {
+  const base = defaultConsoleBase(root, consoleBase);
+  if (!base || typeof fetchImpl !== 'function') return null;
+  let origin;
+  try {
+    const url = new URL(base);
+    if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1') return null;
+    origin = url.origin;
+  } catch { return null; }
+  return async fact => {
+    if (!fact?.session) return;
+    const response = await fetchImpl(`${origin}/api/scheduling-sessions/${encodeURIComponent(fact.session)}/mission/reconcile`, {
+      method: 'POST',
+      headers: { 'x-console-request': '1', 'content-type': 'application/json' },
+      body: JSON.stringify({ facts: [fact], project: fact.project ?? null }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response?.ok) throw new Error(`控制台主线对账返回 ${response?.status || 'unknown'}`);
+  };
+}
+
 export function createConsoleReviewDispatch(config, { lookupPr = null, readRules = null, reconcilePrFacts = null, log = line => console.error(line) } = {}) {
   const notifyPrFact = createPrFactNotifier(reconcilePrFacts);
   const doLookupPr = lookupPr || (async ({ target, repo, cwd }) => {
@@ -1346,6 +1377,7 @@ export function createPrReviewSweeper({
   // 仅在按 GitHub/Hub 实核 PR 真值后调用：MERGED/CLOSED 传核实终态（verified:true），核实失败传 state:null、verified:false。
   // 严格 repo+PR+project 边界（project 取被跟踪项自己的归属项目）；回调异常/缺失不阻断审阅主链路。
   reconcilePrFacts = null,
+  consoleBase = null, fetchImpl = globalThis.fetch,
 } = {}) {
   if (!root) throw new Error('PR 审阅巡检需要运行目录');
   const stateFile = path.join(root, SWEEP_STATE_FILE);
@@ -1359,7 +1391,7 @@ export function createPrReviewSweeper({
     state.prs ||= {}; state.reported ||= {}; state.resolved ||= {}; state.unrouted ||= {}; state.runProbes ||= {};
     const at = now();
     const isoAt = new Date(at).toISOString();
-    const notifyPrFact = createPrFactNotifier(reconcilePrFacts);
+    const notifyPrFact = createPrFactNotifier(reconcilePrFacts || createConsolePrFactReconciler(root, { consoleBase, fetchImpl }));
     const saveState = () => {
       mergeExternalTables(state, readJson(stateFile, null));
       writeJsonAtomic(stateFile, state);

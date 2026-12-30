@@ -4268,6 +4268,7 @@ ${manifest}`;
       return { mission };
     }
     this.#ensureMissionLoaded(record);
+    const previousItems = Array.isArray(record.mission?.items) ? record.mission.items : [];
     const mission = this.#mergeMissionInput(record.mission, patch);
     record.mission = mission;
     if (Object.hasOwn(patch, 'items')) {
@@ -4280,7 +4281,9 @@ ${manifest}`;
         for (const id of Object.keys(record.missionManualChecks)) if (!keep.has(id)) delete record.missionManualChecks[id];
         patch.items.forEach((item, index) => {
           const merged = mission.items[index];
-          if (merged && item && typeof item === 'object' && typeof item.done === 'boolean') record.missionManualChecks[merged.id] = item.done === true;
+          if (!merged || !item || typeof item !== 'object' || typeof item.done !== 'boolean') return;
+          const previous = previousItems.find(candidate => candidate.id === merged.id);
+          if (!previous || previous.done !== item.done) record.missionManualChecks[merged.id] = item.done === true;
         });
       }
       // #1501：手工勾选状态随旁车对账记录持久化，重启/续跑后不被自动对账覆盖。
