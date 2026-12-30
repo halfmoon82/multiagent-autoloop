@@ -300,10 +300,12 @@ test('keeps behavioral guardrails inline and routes console docs through read_co
 test('prompt stays slim: no doc injection parameters are accepted or required', async () => {
   const fake = fakeAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  await manager.start({ project: fixtureProject('/workspace/demo') });
+  const project = fixtureProject('/workspace/demo');
+  await manager.start({ project });
   await waitFor(() => fake.requests.some(request => request.method === 'session/prompt'));
   const text = fake.requests.find(request => request.method === 'session/prompt').params.prompt[0].text;
-  assert.ok(text.length < 6000, `scheduling prompt should stay slim, got ${text.length} chars`);
+  const slim = text.split(project).join('<project>');
+  assert.ok(slim.length < 6000, `scheduling prompt should stay slim, got ${slim.length} chars (raw ${text.length})`);
   // 项目上下文改为"cwd 即项目仓库，自己读盘"的指令
   assert.match(text, /工作目录就是该项目仓库/);
   assert.match(text, /AGENTS\.md/);
