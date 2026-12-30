@@ -1974,3 +1974,123 @@ test('真实有效上限与可信原因数据：覆盖 N<C、N=C、N>C、串行�
   await restarted.tick();
   assert.equal(sMon.hub.dispatched.length, 1, '重启后不重复派发');
 });
+
+const externalDelivery = ({ prUrl, nodeId }) => ({
+  prUrl,
+  prNumber: Number(String(prUrl).match(/\d+$/)?.[0]),
+  merged: true,
+  headSha: (nodeId === 'a' ? 'a' : 'b').repeat(40),
+  mergeCommit: (nodeId === 'a' ? 'c' : 'd').repeat(40),
+  reviewedHeadSha: (nodeId === 'a' ? 'a' : 'b').repeat(40),
+  mergedAt: '2026-12-30T00:00:00.000Z',
+  files: [`src/${nodeId}.mjs`],
+});
+
+test('外部交付对账只接受完整批次，拒绝部分节点且不停止现有 worker', async () => {
+  const s = setup([mkNode('a'), mkNode('b', ['a'])], {
+    inspectExternalDelivery: async input => externalDelivery(input),
+    inspectIntegrationReview: async () => ({ closed: true, closedAt: '2026-12-30T00:00:00.000Z' }),
+  });
+  await s.ctl.tick();
+  const before = s.ctl.snapshot();
+  await assert.rejects(
+    () => s.ctl.reconcileDelivery({ deliveries: [{ nodeId: 'a', prUrl: 'https://github.com/x/y/pull/1' }] }),
+    /完整覆盖所有未验收节点/,
+  );
+  assert.equal(s.hub.cancelled.length, 0, '拒绝必须发生在取消 worker 前');
+  assert.equal(s.ctl.snapshot().nodes.a.state, before.nodes.a.state);
+});
+
+test('外部交付对账先终结现有 worker，再原子登记已核验 PR 和整合审阅', async () => {
+  const integration = { nodeId: 'integration-review', issueUrl: 'https://github.com/x/y/issues/9' };
+  const s = setup([
+    mkNode('a'),
+    { ...mkNode('integration-review', ['a']), issue_url: integration.issueUrl, integration_review: true, read_only: true, contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: [] } },
+  ], {
+    inspectExternalDelivery: async input => externalDelivery(input),
+    inspectIntegrationReview: async input => ({ ...input, closed: true, closedAt: '2026-12-30T00:00:00.000Z' }),
+  });
+  await s.ctl.tick();
+  const live = s.runOf('a');
+  assert.equal(live.status, 'claimed');
+  const out = await s.ctl.reconcileDelivery({
+    deliveries: [
+      { nodeId: 'a', prUrl: 'https://github.com/x/y/pull/1' },
+      integration,
+    ],
+  });
+  assert.equal(s.hub.cancelled.includes(live.hub.hubRunId), true);
+  assert.equal(s.store.getRun(live.runId).status, 'cancelled');
+  assert.equal(s.store.getRun(live.runId).cancelReason, 'external-delivery-reconciled');
+  assert.equal(out.nodes.a.state, 'accepted');
+  assert.equal(out.nodes.a.externalDelivery.prUrl, 'https://github.com/x/y/pull/1');
+  assert.equal(out.nodes.a.codeReviewEvidence.deliverySource, 'external-delivery-reconciliation');
+  assert.equal(out.nodes['integration-review'].state, 'accepted');
+  assert.equal(out.nodes['integration-review'].externalDelivery.issueUrl, integration.issueUrl);
+  assert.equal(s.store.getRun(s.root.runId).status, 'done');
+  assert.equal(s.wip.calls.some(call => call[0] === 'release'), true);
+});
+
+test('外部交付对账拒绝未终结的 Hub worker，且不写任何节点验收', async () => {
+  const s = setup([mkNode('a')], { inspectExternalDelivery: async input => externalDelivery(input) });
+  await s.ctl.tick();
+  const live = s.runOf('a');
+  s.hub.cancel = async id => { s.hub.cancelled.push(id); };
+  await assert.rejects(
+    () => s.ctl.reconcileDelivery({ deliveries: [{ nodeId: 'a', prUrl: 'https://github.com/x/y/pull/1' }] }),
+    /尚未终结/,
+  );
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
+  assert.equal(s.store.getRun(live.runId).status, 'claimed');
+});
+
+test('外部交付对账拒绝超出节点冻结范围的 PR 改动，且不停止 worker', async () => {
+  const s = setup([mkNode('a')], { inspectExternalDelivery: async input => ({ ...externalDelivery(input), files: ['src/unrelated.mjs'] }) });
+  await s.ctl.tick();
+  await assert.rejects(
+    () => s.ctl.reconcileDelivery({ deliveries: [{ nodeId: 'a', prUrl: 'https://github.com/x/y/pull/1' }] }),
+    /超出冻结文件范围/,
+  );
+  assert.equal(s.hub.cancelled.length, 0);
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
+});
+
+test('外部交付对账拒绝计划快照之外的整合审阅 Issue，且不停止 worker', async () => {
+  const planned = 'https://github.com/x/y/issues/9';
+  const s = setup([
+    mkNode('a'),
+    { ...mkNode('integration-review', ['a']), issue_url: planned, integration_review: true, read_only: true, contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: [] } },
+  ], {
+    inspectExternalDelivery: async input => externalDelivery(input),
+    inspectIntegrationReview: async () => ({ closed: true, closedAt: '2026-12-30T00:00:00.000Z' }),
+  });
+  await s.ctl.tick();
+  await assert.rejects(
+    () => s.ctl.reconcileDelivery({ deliveries: [
+      { nodeId: 'a', prUrl: 'https://github.com/x/y/pull/1' },
+      { nodeId: 'integration-review', issueUrl: 'https://github.com/x/y/issues/10' },
+    ] }),
+    /计划快照指定的 Issue/,
+  );
+  assert.equal(s.hub.cancelled.length, 0);
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
+});
+
+test('外部交付对账在最终节点写入失败后可用同一批证据恢复', async () => {
+  const s = setup([mkNode('a')], { inspectExternalDelivery: async input => externalDelivery(input) });
+  await s.ctl.tick();
+  const live = s.runOf('a');
+  const write = s.store.updateRun.bind(s.store);
+  let failOnce = true;
+  s.store.updateRun = (...args) => {
+    if (failOnce) { failOnce = false; throw new Error('injected root write failure'); }
+    return write(...args);
+  };
+  const input = { deliveries: [{ nodeId: 'a', prUrl: 'https://github.com/x/y/pull/1' }] };
+  await assert.rejects(() => s.ctl.reconcileDelivery(input), /injected root write failure/);
+  assert.equal(s.store.getRun(live.runId).status, 'cancelled');
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
+  const recovered = await s.ctl.reconcileDelivery(input);
+  assert.equal(recovered.nodes.a.state, 'accepted');
+  assert.equal(s.store.getRun(s.root.runId).status, 'done');
+});
