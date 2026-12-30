@@ -304,9 +304,12 @@ test('startDagControllers：慢根链超时隔离后其它根链仍推进，且�
   try {
     await slowStarted.promise;
     await fastTicked.promise;
+    // A later controller pass must proceed while the slow root remains in flight.
+    await mgr.tickOnce();
+    await mgr.tickOnce();
     await isolated.promise;
     assert.equal(slowTicks, 1, '超时根链仍在运行时不得重入');
-    assert.equal(fastTicks, 1, '其它根链不应等待慢根链完成');
+    assert.equal(fastTicks, 3, '慢根链未完成时，其它根链仍须按每轮继续推进');
     assert.doesNotThrow(() => statSync(path.join(store.directory, `${slow.runId}.controller.lock`)), '隔离不释放慢根链控制器锁');
     assert.ok(logs.some(line => line.includes(slow.runId) && line.includes('超时隔离')));
   } finally {
