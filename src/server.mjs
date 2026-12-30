@@ -2937,6 +2937,15 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/clear$/))) return jsonResponse(res, 200, await config.schedulingSessions.clearQueued(decodeURIComponent(match[1])));
   if (req.method === 'PUT' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.updateQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.text ?? '')));
   if (req.method === 'PUT' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/mission$/))) return jsonResponse(res, 200, await config.schedulingSessions.updateMission(decodeURIComponent(match[1]), body));
+  // #1501：按已核验 PR/任务事实对账会话主线（服务端自动对账入口）。严格复用上面的写鉴权（checkWrite/Origin/JSON）。
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/mission\/reconcile$/))) {
+    if (!Array.isArray(body?.facts)) throw new RequestError(400, 'PR 对账事实必须是数组');
+    const reconciled = config.schedulingSessions.reconcileMissionPrFacts(decodeURIComponent(match[1]), body.facts, { project: body.project ?? null, at: body.at ?? null });
+    if (reconciled?.crossProject) throw new RequestError(403, '拒绝跨项目对账：事实归属项目与会话不一致');
+    if (!reconciled?.targetSessionId) throw new RequestError(404, '没有可承接对账的会话');
+    const view = config.schedulingSessions.list({ id: reconciled.targetSessionId })[0] || {};
+    return jsonResponse(res, 200, { ...reconciled, mission: view.mission ?? null, missionReconciliation: view.missionReconciliation ?? null });
+  }
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)\/move$/))) return jsonResponse(res, 200, await config.schedulingSessions.moveQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.direction || '')));
   if (req.method === 'DELETE' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.removeQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)\/steer$/))) return jsonResponse(res, 200, await config.schedulingSessions.steerQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2])));
@@ -3129,6 +3138,35 @@ function recordCardFeedback(config, cardId, kind) {
 }
 // 空会话管理器：不暴露 notifyCardAnswered，唤醒分支自动跳过。
 // 用于纯转发 API 测试：不装配真实管理器，也不触发 /v1/state 预读。
+// #1501：审阅巡检按 GitHub/Hub 实核 PR 终态后，把已核验事实回灌对应会话主线对账。
+// 严格边界：fact.session 存在则只落到那一条会话；无 session 仅有 project 时只遍历同项目会话（绝不跨项目）。
+// 会话管理器在 createConsoleServer 里稍后才构造完成，故经 resolveSessions() 延迟取用；异常一律吞掉，审阅主链路不受影响。
+// 导出以便接线回归测试直接驱动这段分派逻辑（与生产同一条代码路径）。
+export function createPrFactsReconciler(resolveSessions) {
+  // 路径规范化必须容忍虚拟路径/已删目录：realpathSync 会抛 ENOENT，若直接冒泡会被下面的
+  // catch 吞掉整轮对账（漏对账）。取不到真实路径时退回 path.resolve 做字面比对。
+  const norm = p => { try { return realpathSync.native(p); } catch { return path.resolve(p); } };
+  return fact => {
+    try {
+      const sessions = typeof resolveSessions === 'function' ? resolveSessions() : null;
+      if (!fact || typeof fact !== 'object') return;
+      if (!sessions || typeof sessions.reconcileMissionPrFacts !== 'function') return;
+      if (fact.session) {
+        sessions.reconcileMissionPrFacts(fact.session, [fact], { project: fact.project ?? null });
+        return;
+      }
+      if (fact.project) {
+        const targetPath = norm(fact.project);
+        for (const view of (typeof sessions.list === 'function' ? sessions.list() : [])) {
+          if (view?.project && norm(view.project) === targetPath) {
+            sessions.reconcileMissionPrFacts(view.id, [fact], { project: fact.project });
+          }
+        }
+      }
+    } catch { /* 对账失败只弃本轮事实，审阅链照常 */ }
+  };
+}
+
 const NULL_SESSIONS = {
   async list() { return []; },
   async listArchived() { return { sessions: [] }; },
@@ -3471,7 +3509,9 @@ export function createConsoleServer(config, schedulingSessions) {
       try { mkdirSync(allowedDir, { recursive: true }); }
       catch (error) { console.error(`[console] 脚本目录 ${allowedDir} 创建失败，会话按只读处理：${error.message}`); allowedDir = null; }
     }
-    schedulingSessions = new SchedulingSessionManager({ maxSessions: config.maxSessions, workerCapacity: config.workerCapacity, writableDir: allowedDir, archiveRoot: config.root, hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: config }), sessionLaunch: (kind, platform, options) => sessionLaunch(config, kind, platform, options), sessionPlugins, reviewDispatch: config.reviewDispatch !== undefined ? config.reviewDispatch : (config.root && config.hubUrl ? createConsoleReviewDispatch(config) : false) });
+    // #1501：已核验 PR 事实回灌会话主线（分派逻辑见 createPrFactsReconciler；管理器此刻尚未构造完成，故延迟取用）。
+    const reconcilePrFacts = createPrFactsReconciler(() => schedulingSessions);
+    schedulingSessions = new SchedulingSessionManager({ maxSessions: config.maxSessions, workerCapacity: config.workerCapacity, writableDir: allowedDir, archiveRoot: config.root, hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: config }), sessionLaunch: (kind, platform, options) => sessionLaunch(config, kind, platform, options), sessionPlugins, reviewDispatch: config.reviewDispatch !== undefined ? config.reviewDispatch : (config.root && config.hubUrl ? createConsoleReviewDispatch(config, { reconcilePrFacts }) : false) });
   }
   // 设计稿确认卡服务（设计稿 ⑥）：状态存在会话旁车；口头确认挂在会话 send 上，网页与 App 的会话消息同一入口。
   const designConfirm = config.designConfirm || createDesignConfirmService({ root: config.root || null });

@@ -2130,3 +2130,187 @@ test('#1504 真实接线：CI 失败时不自动重审，清暂缓并唤醒作�
   assert.equal(rig.stateItem().pendingRereview, undefined, 'CI 失败清掉暂缓标记');
   assert.match(rig.woken.map(m => m.text).join('\n'), /CI 检查未通过/, 'CI 失败时唤醒作者交人工处理');
 });
+
+// ---- PRD R5/#1501：PR 真值核验接入主线对账（reconcilePrFacts）----
+
+const gateOnlyRun = id => ({ id, rule: 'PR独立审阅', state: 'done', finishedAt: new Date(T0 - 60_000).toISOString(), summary: '[对齐门] 全部门禁通过', events: [{ subject: 'pr-42' }] });
+
+test('#1501：已 MERGED 的 PR 迟到无结论——抑制矛盾唤醒，向对账传 verified MERGED 事实（带真实项目与作者会话）', async t => {
+  const facts = [];
+  const woken = [];
+  const rig = makeWakeRig(t, {
+    lookupPr: async () => ({ number: 42, headSha: 'sha1', state: 'MERGED' }),
+    lookupPrState: async () => ({ number: 42, state: 'MERGED', headSha: 'sha1' }),
+    wake: async (_id, text) => { woken.push(text); },
+    reconcilePrFacts: async fact => { facts.push(fact); },
+  });
+  rig.runs.push(gateOnlyRun(26001));
+  const res = await rig.sweep();
+  assert.equal(rig.item().done, true, '按 GitHub 实际 MERGED 结案');
+  assert.equal(res.unparsed.includes(42), false, '与已确认终态矛盾的无结论唤醒必须被抑制');
+  assert.equal(woken.filter(text => /已合并/.test(text)).length, 1);
+  assert.equal(woken.filter(text => /未识别到结论|认不出结论/.test(text)).length, 0, '严禁发 unparsed/返工类矛盾唤醒');
+  const fact = facts.find(item => item?.state === 'MERGED');
+  assert.ok(fact, 'MERGED 必须触发主线对账');
+  assert.equal(fact.number, 42);
+  assert.equal(fact.verified, true, 'GitHub 实核的 MERGED 必须标 verified');
+  assert.equal(fact.project, '/p', '对账必须携带 PR 归属的真实项目（repo+PR+project 严格边界）');
+  assert.equal(fact.session, 'sess-author', '事实须带归属作者会话，续跑链由对账端同项目解析');
+  assert.match(String(fact.repo), /r/i, '事实须带 PR 仓库');
+});
+
+test('#1501：已 CLOSED（未合并）的 PR——对账明确收到 CLOSED，绝不当 MERGED', async t => {
+  const facts = [];
+  const woken = [];
+  const rig = makeWakeRig(t, {
+    lookupPr: async () => ({ number: 42, headSha: 'sha1', state: 'CLOSED' }),
+    lookupPrState: async () => ({ number: 42, state: 'CLOSED', headSha: 'sha1' }),
+    wake: async (_id, text) => { woken.push(text); },
+    reconcilePrFacts: async fact => { facts.push(fact); },
+  });
+  rig.runs.push(gateOnlyRun(26002));
+  const res = await rig.sweep();
+  assert.equal(rig.item().done, true);
+  assert.equal(woken.filter(text => /已合并/.test(text)).length, 0, 'CLOSED 绝不触发合并唤醒');
+  assert.equal(woken.length, 0, 'CLOSED 静默收口，不发无结论/返工提示');
+  const fact = facts.find(item => item?.state === 'CLOSED');
+  assert.ok(fact, 'CLOSED 必须作为明确终态传给对账');
+  assert.equal(fact.verified, true);
+  assert.equal(fact.project, '/p');
+  assert.equal(res.reconciled.includes(42), true);
+  assert.equal(facts.some(item => item?.state === 'MERGED'), false, 'CLOSED 绝不按 MERGED 上报');
+});
+
+test('#1501 生产巡检默认接线：未显式注入回调时把实核终态提交到控制台主线对账接口', async t => {
+  const requests = [];
+  const previousHome = process.env.AGENT_AUTOLOOP_HOME;
+  const previousPort = process.env.AUTOLOOP_CONSOLE_PORT;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.AGENT_AUTOLOOP_HOME;
+    else process.env.AGENT_AUTOLOOP_HOME = previousHome;
+    if (previousPort === undefined) delete process.env.AUTOLOOP_CONSOLE_PORT;
+    else process.env.AUTOLOOP_CONSOLE_PORT = previousPort;
+  });
+  const rig = makeWakeRig(t, {
+    lookupPr: async () => null,
+    lookupPrState: async () => ({ number: 42, state: 'MERGED', headSha: 'sha1' }),
+    fetchImpl: async (url, options) => {
+      requests.push({ url: String(url), options });
+      return { ok: true, status: 200, json: async () => ({ applied: 1 }) };
+    },
+  });
+  process.env.AGENT_AUTOLOOP_HOME = rig.root;
+  process.env.AUTOLOOP_CONSOLE_PORT = '59999';
+
+  await rig.sweep();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, 'http://127.0.0.1:59999/api/scheduling-sessions/sess-author/mission/reconcile');
+  assert.equal(requests[0].options.method, 'POST');
+  assert.equal(requests[0].options.headers['x-console-request'], '1');
+  assert.deepEqual(JSON.parse(requests[0].options.body), {
+    facts: [{ number: 42, repo: 'O/R', state: 'MERGED', verified: true, project: '/p', session: 'sess-author' }],
+    project: '/p',
+  });
+});
+
+test('#1501：GitHub 状态核实失败——对账收到 unknown（state:null、verified:false），绝不虚报终态', async t => {
+  const facts = [];
+  const rig = makeWakeRig(t, {
+    lookupPr: async () => null,
+    lookupPrState: async () => { throw new Error('gh: API rate limit'); },
+    reconcilePrFacts: async fact => { facts.push(fact); },
+  });
+  const res = await rig.sweep();
+  assert.ok(res.errors.some(line => /未核实到实际 PR 状态/.test(line)));
+  assert.equal(rig.item().done, undefined, '核实失败不标已处理');
+  assert.ok(facts.length >= 1, '核实失败也必须把 unknown 事实传给对账');
+  for (const fact of facts) {
+    assert.equal(fact.state, null, 'GitHub 不可用时绝不虚报 MERGED/CLOSED');
+    assert.equal(fact.verified, false, '未核验事实必须标 verified:false（对账端只记 unknown，不覆盖可信态）');
+    assert.equal(fact.number, 42);
+  }
+});
+
+test('#1501：跨项目隔离——对账事实严格携带被跟踪 PR 自己的项目，别的项目/仓库的事实不得混入', async t => {
+  const facts = [];
+  const rig = makeWakeRig(t, {
+    lookupPr: async () => ({ number: 42, headSha: 'sha1', state: 'MERGED' }),
+    lookupPrState: async () => ({ number: 42, state: 'MERGED', headSha: 'sha1' }),
+    reconcilePrFacts: async fact => { facts.push(fact); },
+  });
+  rig.runs.push(gateOnlyRun(26004));
+  await rig.sweep();
+  assert.ok(facts.length >= 1);
+  for (const fact of facts) {
+    assert.equal(fact.project, '/p', '事实只能落在 PR 归属项目 /p，不得跨项目外溢');
+    assert.match(String(fact.repo), /r/i, '事实仓库必须是 PR 自己的仓库');
+    assert.equal(fact.number, 42);
+  }
+});
+
+test('#1501：对账事实带归属作者会话与项目锚点——续跑链可由 reconcileMissionPrFacts 同项目解析落位', async t => {
+  const facts = [];
+  const rig = makeWakeRig(t, {
+    lookupPr: async () => null,
+    lookupPrState: async () => ({ number: 42, state: 'MERGED', headSha: 'sha1' }),
+    reconcilePrFacts: async fact => { facts.push(fact); },
+  });
+  await rig.sweep();
+  const fact = facts.find(item => item?.state === 'MERGED');
+  assert.ok(fact);
+  assert.equal(fact.session, 'sess-author', '原作者会话是对账端解析 continuedFrom/continuedTo 续跑链的锚点');
+  assert.equal(fact.project, '/p', '续跑只在同项目内解析，事实必须带项目');
+});
+
+test('#1501：对账回调抛错不阻断、不弄崩审阅主链路（收口与唤醒照常）', async t => {
+  const calls = [];
+  const woken = [];
+  const rig = makeWakeRig(t, {
+    lookupPr: async () => null,
+    lookupPrState: async () => ({ number: 42, state: 'MERGED', headSha: 'sha1' }),
+    wake: async (_id, text) => { woken.push(text); },
+    reconcilePrFacts: async fact => { calls.push(fact); throw new Error('reconcile boom'); },
+  });
+  const res = await rig.sweep(); // 不得抛出
+  assert.ok(calls.length >= 1, '回调仍被调用');
+  assert.equal(rig.item().done, true, '对账失败不影响审阅链按 GitHub 真值结案');
+  assert.equal(woken.filter(text => /已合并/.test(text)).length, 1, 'merged 回传照常送达');
+  assert.equal(res.errors.some(line => /reconcile|对账/.test(line)), false, '对账异常不得混入审阅链错误');
+});
+
+test('#1501：createConsoleReviewDispatch 暴露安全对账回调——lookupPr 查到终态顺带传事实，回调缺失/抛错均不阻断', async () => {
+  const facts = [];
+  const dispatch = createConsoleReviewDispatch({ root: '/nonexistent-root' }, {
+    lookupPr: async () => ({ number: 7, repo: 'o/r', state: 'MERGED', headSha: 'sha', headRefName: 'feat/x', title: 't', url: 'https://github.com/o/r/pull/7' }),
+    reconcilePrFacts: async fact => { facts.push(fact); },
+  });
+  const pr = await dispatch.lookupPr({ repo: 'o/r', project: '/p', session: 'sess-a' });
+  assert.equal(pr.number, 7, 'lookupPr 原结果不受对账影响');
+  assert.equal(facts.length, 1);
+  assert.equal(facts[0].number, 7);
+  assert.equal(facts[0].repo, 'o/r');
+  assert.equal(facts[0].state, 'MERGED');
+  assert.equal(facts[0].verified, true);
+  assert.equal(facts[0].project, '/p', '项目取调用方传入的 project（回退 cwd）');
+  assert.equal(facts[0].session, 'sess-a');
+
+  // CLOSED 同样明确传递，不当 MERGED
+  const closedFacts = [];
+  const closedDispatch = createConsoleReviewDispatch({ root: '/nonexistent-root' }, {
+    lookupPr: async () => ({ number: 8, repo: 'o/r', state: 'CLOSED' }),
+    reconcilePrFacts: async fact => { closedFacts.push(fact); },
+  });
+  await closedDispatch.lookupPr({ repo: 'o/r', cwd: '/proj-b' });
+  assert.equal(closedFacts[0].state, 'CLOSED');
+  assert.equal(closedFacts[0].verified, true);
+  assert.equal(closedFacts[0].project, '/proj-b', '未传 project 时回退 cwd');
+
+  // 回调抛错不得击穿 dispatch
+  const broken = createConsoleReviewDispatch({ root: '/nonexistent-root' }, { reconcilePrFacts: () => { throw new Error('boom'); } });
+  await broken.reconcilePrFacts({ number: 1, repo: 'o/r', state: 'MERGED', verified: true, project: '/p' }); // 不抛
+  // 回调缺失时暴露 null，且 lookupPr 照常
+  const noop = createConsoleReviewDispatch({ root: '/nonexistent-root' }, { lookupPr: async () => ({ number: 9, state: 'MERGED' }) });
+  assert.equal(noop.reconcilePrFacts, null);
+  const openPr = await noop.lookupPr({ repo: 'o/r' });
+  assert.equal(openPr.number, 9);
+});

@@ -1166,7 +1166,65 @@ export function recordRegisteredPr(root, { repo, pr, branch, session = null, pro
  * 普通会话开 PR 后直接送审的装配（与 defaultReviewDispatch 同接口）：投递审阅事件的同一轮内同步写入追踪表，
  * 消除「1–2 分钟快合并在下次 5 分钟巡检补登前完结而永久丢回传」的盲区。
  */
-export function createConsoleReviewDispatch(config, { lookupPr = null, readRules = null, log = line => console.error(line) } = {}) {
+/**
+ * PRD R5/#1501：主线对账回调的安全包装。fact = { number, repo, state, verified, project, session }：
+ * state 认 MERGED/CLOSED（大小写不敏感），其余（含 GitHub 不可用/查询报错）归一为 state:null、verified:false
+ * （对账端只记 unknown，绝不虚报终态、不覆盖已有可信状态）。回调缺失返回 null；回调抛错/超时一律吞掉——
+ * 对账失败绝不阻断或弄崩审阅主链路。支持单条 fact 或数组批量。
+ */
+export function createPrFactNotifier(reconcilePrFacts) {
+  if (typeof reconcilePrFacts !== 'function') return null;
+  return async payload => {
+    const facts = Array.isArray(payload) ? payload : [payload];
+    for (const raw of facts) {
+      if (!raw || typeof raw !== 'object') continue;
+      const state = String(raw.state ?? '').toUpperCase();
+      const fact = {
+        number: raw.number,
+        repo: raw.repo ?? null,
+        state: ['MERGED', 'CLOSED'].includes(state) ? state : null,
+        verified: raw.verified === true && ['MERGED', 'CLOSED'].includes(state),
+        project: raw.project ?? null,
+        session: raw.session ?? null,
+      };
+      try { await reconcilePrFacts(fact); } catch { /* 对账异常只弃本轮事实，审阅链照常 */ }
+    }
+  };
+}
+
+function defaultConsoleBase(root, explicitBase = null) {
+  if (explicitBase) return explicitBase;
+  const runtimeRoot = process.env.AGENT_AUTOLOOP_HOME;
+  if (!runtimeRoot || path.resolve(root) !== path.resolve(runtimeRoot)) return null;
+  const argIndex = process.argv.indexOf('--console');
+  return argIndex >= 0 && process.argv[argIndex + 1]
+    ? process.argv[argIndex + 1]
+    : process.env.AUTOLOOP_CONSOLE_URL || `http://127.0.0.1:${process.env.AUTOLOOP_CONSOLE_PORT || 50761}`;
+}
+
+function createConsolePrFactReconciler(root, { consoleBase = null, fetchImpl = globalThis.fetch } = {}) {
+  const base = defaultConsoleBase(root, consoleBase);
+  if (!base || typeof fetchImpl !== 'function') return null;
+  let origin;
+  try {
+    const url = new URL(base);
+    if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1') return null;
+    origin = url.origin;
+  } catch { return null; }
+  return async fact => {
+    if (!fact?.session) return;
+    const response = await fetchImpl(`${origin}/api/scheduling-sessions/${encodeURIComponent(fact.session)}/mission/reconcile`, {
+      method: 'POST',
+      headers: { 'x-console-request': '1', 'content-type': 'application/json' },
+      body: JSON.stringify({ facts: [fact], project: fact.project ?? null }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response?.ok) throw new Error(`控制台主线对账返回 ${response?.status || 'unknown'}`);
+  };
+}
+
+export function createConsoleReviewDispatch(config, { lookupPr = null, readRules = null, reconcilePrFacts = null, log = line => console.error(line) } = {}) {
+  const notifyPrFact = createPrFactNotifier(reconcilePrFacts);
   const doLookupPr = lookupPr || (async ({ target, repo, cwd }) => {
     const ghArgs = ['pr', 'view', ...(target ? [String(target)] : []), '--json', 'number,headRefOid,headRefName,title,url', ...(repo ? ['--repo', repo] : [])];
     const safeCwd = cwd && existsSync(cwd) ? cwd : (config?.root && existsSync(config.root) ? config.root : process.cwd());
@@ -1180,8 +1238,22 @@ export function createConsoleReviewDispatch(config, { lookupPr = null, readRules
     catch { return []; }
   });
   return {
-    lookupPr: doLookupPr,
+    // PRD R5/#1501：查 PR 时若已带出核实终态（MERGED/CLOSED），顺带把已核验事实交给主线对账；
+    // CLOSED 明确按 CLOSED 传，绝不当 MERGED；查询报错按原契约抛出，不虚报任何事实。
+    lookupPr: async query => {
+      const pr = await doLookupPr(query);
+      const state = String(pr?.state ?? '').toUpperCase();
+      if (pr?.number && notifyPrFact && ['MERGED', 'CLOSED'].includes(state)) {
+        await notifyPrFact({
+          number: pr.number, repo: pr.repo || query?.repo || null, state, verified: true,
+          project: query?.project ?? query?.cwd ?? null, session: query?.session ?? null,
+        });
+      }
+      return pr;
+    },
     readRules: doReadRules,
+    // 安全包装后的对账回调（缺失为 null）：server/巡检入口可直接把它作为 createPrReviewSweeper 的 reconcilePrFacts 复用。
+    reconcilePrFacts: notifyPrFact,
     post: async event => {
       const res = await postReviewRequestEvent(config, event);
       try {
@@ -1301,6 +1373,11 @@ export function createPrReviewSweeper({
   // 僵死审阅轮次自愈（#790 / #823）与终态真实持有者即时释放（#938）：取消卡住的 run、查询并按真实 holder 释放占位。
   cancelRun = null, releaseClaim = null, inspectClaim = null, findRun = null, lookupPrState = null, ensureWakeMarker = null, readEvent = null, readRuleRuns = null,
   stuckReviewMs = null, reviewSilenceMs = null, isProcessAlive = defaultIsProcessAlive,
+  // PRD R5/#1501：可选主线对账回调 reconcilePrFacts(fact)，fact = { number, repo, state, verified, project, session }。
+  // 仅在按 GitHub/Hub 实核 PR 真值后调用：MERGED/CLOSED 传核实终态（verified:true），核实失败传 state:null、verified:false。
+  // 严格 repo+PR+project 边界（project 取被跟踪项自己的归属项目）；回调异常/缺失不阻断审阅主链路。
+  reconcilePrFacts = null,
+  consoleBase = null, fetchImpl = globalThis.fetch,
 } = {}) {
   if (!root) throw new Error('PR 审阅巡检需要运行目录');
   const stateFile = path.join(root, SWEEP_STATE_FILE);
@@ -1314,6 +1391,7 @@ export function createPrReviewSweeper({
     state.prs ||= {}; state.reported ||= {}; state.resolved ||= {}; state.unrouted ||= {}; state.runProbes ||= {};
     const at = now();
     const isoAt = new Date(at).toISOString();
+    const notifyPrFact = createPrFactNotifier(reconcilePrFacts || createConsolePrFactReconciler(root, { consoleBase, fetchImpl }));
     const saveState = () => {
       mergeExternalTables(state, readJson(stateFile, null));
       writeJsonAtomic(stateFile, state);
@@ -1549,6 +1627,9 @@ export function createPrReviewSweeper({
       const checkedMissingPrs = new Set();
       const closeTrackedPr = async (item, knownState = null) => {
         let remoteState = knownState;
+        // knownState 来自调用方已完成的 GitHub/Hub 实核（迟到无结论核验、占位终态），视为已核验；
+        // 本函数自查或旧注入方回落得到的状态未经核验，不得向主线对账虚报 verified。
+        let remoteVerified = Boolean(knownState);
         if (!remoteState) {
           if (checkedMissingPrs.has(item)) return false;
           checkedMissingPrs.add(item);
@@ -1557,17 +1638,24 @@ export function createPrReviewSweeper({
           else {
             try {
               const pr = await lookupWithRepoAliases(lookupPrState, { repo: item.repo, pr: item.number, project: item.project });
-              if (Number(pr?.number) === item.number) remoteState = pr.state;
+              if (Number(pr?.number) === item.number) { remoteState = pr.state; remoteVerified = true; }
             } catch { /* 查不到明确状态时保留在册，下轮核实。 */ }
           }
         }
         const status = String(remoteState || '').toUpperCase();
         if (!['MERGED', 'CLOSED'].includes(status)) {
-          if (status !== 'OPEN') result.errors.push(`${canonicalizeRepo(item.repo)} PR #${item.number}：未核实到实际 PR 状态`);
+          if (status !== 'OPEN') {
+            result.errors.push(`${canonicalizeRepo(item.repo)} PR #${item.number}：未核实到实际 PR 状态`);
+            // PRD R5/#1501：GitHub 不可用/查询报错 → 向主线对账传 unknown（state:null、verified:false），绝不虚报终态。
+            if (notifyPrFact) await notifyPrFact({ number: item.number, repo: item.repo, state: null, verified: false, project: item.project, session: item.session });
+          }
           return false;
         }
         item.done = true;
         delete item.reviewHeadPending;
+        // PRD R5/#1501：实核终态 → 向归属会话顺带推进主线对账（CLOSED 明确按 CLOSED 传，绝不当 MERGED）；
+        // 矛盾唤醒抑制由下方既有收口逻辑保证（MERGED 补发幂等 merged、CLOSED 静默结案、不发 unparsed/返工）。
+        if (notifyPrFact) await notifyPrFact({ number: item.number, repo: item.repo, state: status, verified: remoteVerified, project: item.project, session: item.session });
         if (status === 'MERGED') {
           await queueWake(item, 'merged', `【PR 审阅结论】${canonicalizeRepo(item.repo) || ''} PR #${item.number} 已合并（由 GitHub 状态核实）。请收尾：回收本 PR 的 worktree 与本地分支，核对台账是否需要补条目。`);
         }
@@ -2089,6 +2177,8 @@ export function createPrReviewSweeper({
           // 2c：GitHub 查不到明确状态时绝不虚报终态、不标已处理，留待下轮 sweep 重试。
           if (stateProbeFailed) {
             result.errors.push(`${item.repo || ''} PR #${number}：审阅 run ${run.id} 无结论且 PR 状态核实失败，保留待下轮重试`);
+            // PRD R5/#1501：核实失败也向主线对账传 unknown（state:null、verified:false），不覆盖已有可信状态。
+            if (notifyPrFact) await notifyPrFact({ number, repo: item.repo, state: null, verified: false, project: item.project, session: item.session });
             continue;
           }
           // 2a：PR 已合并 → 严禁发 unparsed 唤醒；未发过 merged 唤醒时补发 1 次幂等 merged 并结案。
