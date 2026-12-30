@@ -9,6 +9,13 @@ export const HUB_SERVER = 'autoloop-hub';
 export const HUB_READ_TOOLS = ['list_rules', 'list_runs', 'list_cards', 'read_console_doc'];
 // 受控写：自愈恢复/暂停/重触发。
 export const HUB_WRITE_TOOLS = ['resume_rule', 'pause_rule', 'run_rule'];
+// 受控取消（#1512）：调度会话取消所属项目 DAG run 的唯一受控 MCP 入口。
+// 权限层只做 runId 形状核验（CANCEL_RUN_ID_RE 单一口径，杜绝任意 URL）；
+// 归属校验（活动调度会话、同项目、root run、authorizationBasis 一致）在
+// hub-tools/sched-action 执行层完成，本放行不扩权、不豁免审计。
+export const HUB_CANCEL_TOOL = 'dag_cancel';
+// 与 sched-action.CANCEL_RUN_ID_RE 同口径；不 import 以免 config→session-permission→sched-action→dag-run 循环加载。
+const CANCEL_RUN_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 // 普通会话允许直推的分支前缀；其余（main/master/release/裸 HEAD/tag 等）一律拒绝。
 // rework/ 是 PR 返工分支命名（2026-12-26 补：返工 worker 被要求 push 原分支，此前漏在预授权外）。
@@ -692,6 +699,13 @@ export function decideByKind({ kind, params, known, workspace, writableDir, trus
   const mcp = hasCommand ? null : /^mcp\.([^.\s]+)\.(\S+)$/.exec(text(call.title));
   if (mcp) {
     if (kind === 'scheduling' && mcp[1] === HUB_SERVER && [...HUB_READ_TOOLS, ...HUB_WRITE_TOOLS].includes(mcp[2])) return result(permit(`Hub 工具 ${mcp[2]}`));
+    // #1512 受控取消：仅 autoloop-hub 的 dag_cancel 且 runId 落在受控 ID 白名单才放行（单次取消不需重新询问主人）。
+    // 缺失/畸形 runId 一律 deny（fail closed，不询问）；归属与幂等由执行层（hub-tools→sched-action）复核，此处不扩权。
+    if (kind === 'scheduling' && mcp[1] === HUB_SERVER && mcp[2] === HUB_CANCEL_TOOL) {
+      const runId = rawInput && typeof rawInput === 'object' ? rawInput.runId : undefined;
+      if (typeof runId !== 'string' || !CANCEL_RUN_ID_RE.test(runId.trim())) return result(deny(`受控取消 ${HUB_CANCEL_TOOL} 缺少合法 runId（${CANCEL_RUN_ID_RE.source}）`));
+      return result(permit(`Hub 受控取消 ${HUB_CANCEL_TOOL}（runId=${runId.trim()}）`));
+    }
     // 2026-12-04 主人定：MCP 服务由主人自己在平台侧配置，普通/设计会话调用直接放行
     // （与已自动放行的本地命令同一信任级——shell 本就能做到 MCP 能做的任何事），不再逐次出确认卡。
     return result(kind === 'scheduling' ? deny(`${kind} 会话不允许 MCP 工具 ${mcp[1]}.${mcp[2]}`) : permit(`MCP 工具 ${mcp[1]}.${mcp[2]}`));

@@ -29,6 +29,30 @@ const AUDIT_DIR = 'sched-actions';
 const PROCESSED_DIR = 'sched-actions-processed';
 const CONSOLE_BASE = `http://127.0.0.1:${process.env.AUTOLOOP_CONSOLE_PORT || 50761}`;
 
+// dag.cancel 契约常量（#1512）：run 标识白名单 + 会话主体解析 + 取消端点构造。
+// 归属校验（root run 匹配活动调度会话）在 scripts 层做（需读会话存档与 run store），
+// 但纯静态的输入规范化/端点构造在此集中，保证 src 与 scripts 单一口径、杜绝任意 URL。
+export const CANCEL_RUN_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+export const SCHEDULING_SUBJECT_RE = /^scheduling:([A-Za-z0-9_-]{1,128})$/;
+
+/** 从命令主体（event.subject）解析调度会话 id；非 scheduling:<id> 或占位 none 返回 null。 */
+export function parseSchedulingSubject(subject) {
+  const m = SCHEDULING_SUBJECT_RE.exec(String(subject ?? '').trim());
+  return m && m[1] !== 'none' ? m[1] : null;
+}
+
+/** 规范化 dag.cancel 的 runId：去空白后必须落在受控 ID 白名单，否则永久拒绝（不拼接任意字符串）。 */
+export function validateCancelRunId(value) {
+  const runId = String(value ?? '').trim();
+  if (!CANCEL_RUN_ID_RE.test(runId)) throw new SchedActionError('dag.cancel has an invalid runId');
+  return runId;
+}
+
+/** 由已校验 runId 构造控制台取消端点：固定路径 + encodeURIComponent，永不外扩为任意 URL。 */
+export function cancelEndpoint(runId) {
+  return `/api/dag-runs/${encodeURIComponent(validateCancelRunId(runId))}/cancel`;
+}
+
 const sha = text => createHash('sha256').update(text).digest('hex').slice(0, 16);
 const safeName = text => String(text || '').replace(/[^\w.-]+/g, '_').slice(0, 120);
 

@@ -13,8 +13,11 @@ import {
   MAX_ACTIONS_PER_ROUND,
   SchedActionError,
   actionKey,
+  cancelEndpoint,
   consoleFetch,
+  parseSchedulingSubject,
   runSchedActions,
+  validateCancelRunId,
 } from '../src/sched-action.mjs';
 import { createRunStore, ROOT_NODE } from '../src/dag-run.mjs';
 import { repoFromRemote } from '../src/pr-review-chain.mjs';
@@ -75,8 +78,7 @@ function parseActionsWithSubject(context) {
 }
 
 function sessionFromSubject(subject) {
-  const m = /^scheduling:([A-Za-z0-9_-]{1,128})$/.exec(text(subject));
-  return m && m[1] !== 'none' ? m[1] : null;
+  return parseSchedulingSubject(subject);
 }
 
 function repoFromPrUrl(url) {
@@ -137,8 +139,8 @@ async function requireSubjectSchedulingSession(root, project, subject) {
 }
 
 export async function dagCancel({ params, eventSubject = '', root, store, consoleCall = consoleFetch } = {}) {
-  const runId = text(params?.runId);
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(runId)) throw new SchedActionError('dag.cancel has an invalid runId');
+  // 输入规范化 + 端点构造复用 src 单一口径，杜绝任意 URL / 越界 runId。
+  const runId = validateCancelRunId(params?.runId);
   const runStore = store || createRunStore({ directory: path.join(root, 'dag-runs') });
   let dagRoot;
   try { dagRoot = runStore.getRun(runId); }
@@ -152,7 +154,7 @@ export async function dagCancel({ params, eventSubject = '', root, store, consol
   if (!ownerSessionId || ownerSessionId !== sessionId) {
     throw new SchedActionError('DAG run is not proven to belong to the scheduling session in the command subject');
   }
-  const result = await consoleCall('/api/dag-runs/' + encodeURIComponent(runId) + '/cancel', { body: {} });
+  const result = await consoleCall(cancelEndpoint(runId), { body: {} });
   return { ok: true, runId, sessionId, result };
 }
 

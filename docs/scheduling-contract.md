@@ -470,3 +470,11 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
 - **审阅僵死活性判定（#823）**：
   - 审阅僵死默认阈值放宽至 `DEFAULT_STUCK_REVIEW_MS = 45` 分钟（覆盖全量单测、浏览器回归套件与 CI 核验耗时），支持 `PR_REVIEW_STUCK_MS` 环境变量覆盖；静默窗口 `DEFAULT_REVIEW_SILENCE_MS = 15` 分钟（与 `dag-stall` `WORKER_ACTIVITY_WINDOW_MS` 一致），支持 `PR_REVIEW_SILENCE_MS` 覆盖。
   - 接单超过阈值后，不再仅凭时长取消，须同时满足「Hub run 无心跳且 `worker/runs/<runId>-<attempt>/` 无输出增长超过静默窗」或「worker 进程 PID 已不存在」才执行取消、释放占位与重投；连续僵死重试上限（2 次）与升级唤醒文案维持不变。
+
+## 21. 调度会话受控取消 DAG run（2026-12-30，主人授权）
+
+主人授权调度会话自行取消**其负责项目**的 DAG run，单次取消不再向主人询问；授权只免逐次确认，不移除主体归属核验、审计与控制台既有取消状态机。现场拒绝点：调度会话权限矩阵本就禁止任意 shell / curl / URL 网络请求，自写 HTTP 调用取消必然被拒；用户截图中的具体操作仍未从审计中确证，不据此虚构其它根因。
+
+- **入口 1（现已可用）：回执 `sched.command` 事件 `action: "dag.cancel"`**，`subject` 必须是 `scheduling:<session-id>`，`params` 仅 `runId`。由 `scripts/sched-action.mjs` 的 `dagCancel` 处理：会话须为同项目、活动中的调度会话，目标须为 root run 且 `publish.authorizationBasis.sessionId` 等于该会话，随后只调用固定端点 `POST /api/dag-runs/<runId>/cancel`（`src/sched-action.mjs` 的 `cancelEndpoint` 构造，runId 经 `[A-Za-z0-9_-]{1,128}` 白名单）。`dag.cancel` 不进入 `src/sched-action.mjs` 的 `ACTION_TYPES`。
+- **入口 2：`autoloop-hub` MCP 工具 `dag_cancel`**（参数仅 `runId` 与可选 `reason`，其它字段一律拒绝）。会话身份只认宿主注入的可信绑定（进程内 `deps.session` 或子进程环境变量 `AGENT_AUTOLOOP_SCHEDULING_SESSION=scheduling:<id>`）；无绑定时 `tools/list` 不广告、直接调用 fail closed。权限矩阵仅对调度会话放行 `autoloop-hub.dag_cancel` 且 runId 合法，否则 deny。**工程缺口**：`src/scheduling-session.mjs` 的 `buildHubMcpServer` 尚未注入该环境变量，在补齐前入口 2 对真实调度会话不可见，调度会话使用入口 1。
+- **失败口径**：跨项目、非 root run、会话不存在或非活动、归属无法证明、runId 非法一律拒绝且不触达控制台。重复取消幂等：MCP 入口以 `<home>/mcp-dag-cancel/<runId>.json` 台账跨进程去重（进程重启后仍命中，不重复 POST），同进程并发共用一次请求；超时、连接失败（可重试）与非 2xx（永久）都不报成功，台账记 `failed`，下次调用重新走归属校验。取消中/已取消状态以控制台状态机为准。
