@@ -1179,6 +1179,13 @@ test('端到端验收：多根 + 慢根 60 秒隔离阈值 + N<C/N=C/N>C + 真�
   const slowRelease = Promise.withResolvers();
   const slowIsolated = Promise.withResolvers();
   let slowTicks = 0;
+  const waitFor = async (predicate, message) => {
+    const deadline = Date.now() + 2000;
+    while (!predicate()) {
+      if (Date.now() >= deadline) throw new Error(message);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  };
 
   const mgr = startDagControllers({
     config: { root: dir },
@@ -1236,6 +1243,7 @@ test('端到端验收：多根 + 慢根 60 秒隔离阈值 + N<C/N=C/N>C + 真�
     clock += 10 * 60 * 1000;
     writeMem('normal');
     await mgr.tickOnce();
+    await waitFor(() => hubs.get(memRoot.runId).dispatched.length === 4, '分步恢复到 4 路后未补派第 4 路');
     assert.equal(hubs.get(memRoot.runId).dispatched.length, 4, '分步恢复到 4 路后立即补派第 4 路');
     assert.equal(store.getRun(memRoot.runId).publish.dispatchStatus.limits.effective, 4);
     assert.equal(store.getRun(memRoot.runId).publish.dispatchStatus.nodes.m5.reason, 'resource_throttle');
@@ -1244,6 +1252,7 @@ test('端到端验收：多根 + 慢根 60 秒隔离阈值 + N<C/N=C/N>C + 真�
     clock += 10 * 60 * 1000;
     writeMem('normal');
     await mgr.tickOnce();
+    await waitFor(() => hubs.get(memRoot.runId).dispatched.length === 5, '恢复到 5 路后未补派第 5 路');
     assert.equal(hubs.get(memRoot.runId).dispatched.length, 5, '恢复到 5 路（N=C）后全部 5 路派出');
     assert.equal(store.getRun(memRoot.runId).publish.dispatchStatus.limits.effective, 5);
     assert.equal(store.getRun(memRoot.runId).publish.dispatchStatus.counts.runnableUndispatched, 0);
