@@ -824,14 +824,17 @@ export function createVpnServiceServer({
                   res.off('drain', onDrain);
                   res.off('close', onClose);
                   res.off('error', onClose);
+                  ac.signal.removeEventListener('abort', onAbort);
                   done();
                 };
                 const onDrain = () => finishWrite();
                 const onClose = () => finishWrite();
+                const onAbort = () => finishWrite();
                 if (res.write(slice)) { finishWrite(); return; }
                 res.once('drain', onDrain);
                 res.once('close', onClose);
                 res.once('error', onClose);
+                ac.signal.addEventListener('abort', onAbort, { once: true });
               }),
               ac.signal,
             ),

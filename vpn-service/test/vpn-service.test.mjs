@@ -392,12 +392,17 @@ test('client disconnect while an HTTP paced stream is backpressured releases the
     stream.sendEnd();
   });
   t.after(() => fastTunnel.close());
-  const second = await fetch(`${baseUrl}/v1/relay/${host.peerId}/api/mobile/session`, {
-    headers,
-    signal: AbortSignal.timeout(2500),
-  });
-  assert.equal(second.status, 200, 'a closed HTTP response must not leave the shared per-device pacing queue pending');
-  assert.deepEqual(await second.json(), { ok: true });
+  let timeout;
+  try {
+    const second = await Promise.race([
+      fetch(`${baseUrl}/v1/relay/${host.peerId}/api/mobile/session`, { headers }),
+      new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('shared device pacing queue stayed blocked')), 2500); }),
+    ]);
+    assert.equal(second.status, 200, 'a closed HTTP response must not leave the shared per-device pacing queue pending');
+    assert.deepEqual(await second.json(), { ok: true });
+  } finally {
+    clearTimeout(timeout);
+  }
 });
 
 test('按安装身份限流返回 429，且 >5MB 响应流与 /download 路径自动按配置速率限速（默认 512KB/s 可配）', async t => {
