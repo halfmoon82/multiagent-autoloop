@@ -1,6 +1,6 @@
 // 控制器侧安全 Git：禁 hooks/fsmonitor/untrackedCache/external diff/textconv，
 // 并提供无 clean filter 的工作区树构造。不要在不可信 worktree 上执行 git add。
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -186,16 +186,136 @@ export async function preserveIgnored({ git = defaultGit, cwd, keepPrefix = null
   return keptDir;
 }
 
-/** 用 ls-tree + cat-file blob 恢复工作区；不执行 checkout/restore/archive 的 smudge filter。 */
+const CAT_FILE_BATCH_IDLE_MS = 60000;
+
+/** 单进程流式 `git cat-file --batch` 写回全部目标 blob，避免数千文件逐个起进程拖死单飞控制器。 */
+function restoreBatchBlobs({ cwd, targets }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', hardenedGitArgs(['cat-file', '--batch']), {
+      cwd, env: sanitizedGitEnv(), stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const createdDirs = new Set();
+    const stderrChunks = [];
+    let index = 0;
+    let expectedSize = -1;
+    let buf = Buffer.alloc(0);
+    let offset = 0;
+    let settled = false;
+    let timer = null;
+
+    const resetTimer = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => fail(new Error('git cat-file --batch 超时无输出')), CAT_FILE_BATCH_IDLE_MS);
+      timer.unref?.();
+    };
+    const fail = error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { child.kill('SIGKILL'); } catch { /* 子进程已退出 */ }
+      reject(error);
+    };
+    const ensureDir = dir => {
+      if (createdDirs.has(dir)) return;
+      mkdirSync(dir, { recursive: true });
+      createdDirs.add(dir);
+    };
+
+    resetTimer();
+    child.on('error', fail);
+    child.stdin.on('error', error => { if (error?.code !== 'EPIPE') fail(error); });
+    child.stderr.on('data', chunk => { if (stderrChunks.length < 32) stderrChunks.push(chunk); });
+
+    child.stdout.on('data', chunk => {
+      if (settled) return;
+      resetTimer();
+      try {
+        buf = offset < buf.length ? Buffer.concat([buf.subarray(offset), chunk]) : chunk;
+        offset = 0;
+        while (index < targets.length) {
+          if (expectedSize < 0) {
+            const nl = buf.indexOf(0x0a, offset);
+            if (nl < 0) break;
+            const line = buf.subarray(offset, nl).toString('utf8');
+            offset = nl + 1;
+            const entry = targets[index];
+            const match = /^([0-9a-f]+) blob (\d+)$/.exec(line);
+            if (!match || match[1] !== entry.sha) {
+              throw new Error(`cat-file --batch 对象异常（${entry.file}）：${line.slice(0, 120)}`);
+            }
+            expectedSize = Number(match[2]);
+          }
+          if (buf.length - offset < expectedSize + 1) break;
+          const entry = targets[index];
+          const payload = buf.subarray(offset, offset + expectedSize);
+          if (buf[offset + expectedSize] !== 0x0a) {
+            throw new Error(`cat-file --batch 帧尾缺少换行（${entry.file}）`);
+          }
+          offset += expectedSize + 1;
+          ensureDir(path.dirname(entry.target));
+          if (entry.mode === '120000') symlinkSync(payload.toString('utf8'), entry.target);
+          else writeFileSync(entry.target, payload);
+          if (entry.mode === '100755') chmodSync(entry.target, 0o755);
+          expectedSize = -1;
+          index += 1;
+        }
+        if (offset >= buf.length) {
+          buf = Buffer.alloc(0);
+          offset = 0;
+        } else if (offset > 65536) {
+          buf = Buffer.from(buf.subarray(offset));
+          offset = 0;
+        }
+      } catch (error) {
+        fail(error);
+      }
+    });
+
+    child.on('close', (code, signal) => {
+      if (settled) return;
+      clearTimeout(timer);
+      if (code !== 0) {
+        const stderrText = Buffer.concat(stderrChunks).toString('utf8').trim().slice(0, 300);
+        fail(new Error(`git cat-file --batch 失败（exit=${code}${signal ? `, signal=${signal}` : ''}）：${stderrText}`));
+        return;
+      }
+      if (index !== targets.length || offset !== buf.length) {
+        fail(new Error(`git cat-file --batch 输出不完整：期望 ${targets.length} 个对象，实际解析 ${index} 个`));
+        return;
+      }
+      settled = true;
+      resolve();
+    });
+
+    (async () => {
+      for (let i = 0; i < targets.length && !settled; i += 512) {
+        const chunk = targets.slice(i, i + 512).map(e => `${e.sha}\n`).join('');
+        if (!child.stdin.write(chunk)) {
+          await new Promise(res => {
+            const onReady = () => { child.stdin.off('drain', onReady); child.stdin.off('close', onReady); res(); };
+            child.stdin.once('drain', onReady);
+            child.stdin.once('close', onReady);
+          });
+        }
+      }
+      if (!settled) child.stdin.end();
+    })().catch(fail);
+  });
+}
+
+/** 用 ls-tree + cat-file --batch 恢复工作区；不执行 checkout/restore/archive 的 smudge filter。 */
 export async function restoreWorktree({ git = defaultGit, cwd, commit = 'HEAD' } = {}) {
   const root = path.resolve(cwd);
   const rawTree = String(await git(root, ['ls-tree', '-r', '-z', commit]));
-  const entries = rawTree.split('\0').filter(Boolean).map(entry => {
+  const targets = rawTree.split('\0').filter(Boolean).map(entry => {
     const tab = entry.indexOf('\t');
     if (tab < 0) throw new Error(`无效 ls-tree 条目：${entry.slice(0, 80)}`);
     const [mode, type, sha] = entry.slice(0, tab).split(' ');
     const file = entry.slice(tab + 1);
-    return { mode, type, sha, file };
+    const target = path.resolve(root, file);
+    if (!inside(root, target)) throw new Error(`恢复路径逃逸：${file}`);
+    if (type !== 'blob') throw new Error(`暂不支持恢复非 blob 对象：${file}`);
+    return { mode, type, sha, file, target };
   });
   await preserveIgnored({ git, cwd: root }); // 兜底：须在 read-tree 改索引之前
   await git(root, ['read-tree', commit]);
@@ -203,18 +323,8 @@ export async function restoreWorktree({ git = defaultGit, cwd, commit = 'HEAD' }
     if (entry === '.git') continue;
     rmSync(path.join(root, entry), { recursive: true, force: true });
   }
-  for (const entry of entries) {
-    const file = path.resolve(root, entry.file);
-    if (!inside(root, file)) throw new Error(`恢复路径逃逸：${entry.file}`);
-    if (entry.type !== 'blob') throw new Error(`暂不支持恢复非 blob 对象：${entry.file}`);
-    const { stdout } = await execFileAsync('git', hardenedGitArgs(['cat-file', 'blob', entry.sha]), {
-      cwd: root, env: sanitizedGitEnv(), timeout: 60000, maxBuffer: 64 * 1024 * 1024, encoding: 'buffer',
-    });
-    mkdirSync(path.dirname(file), { recursive: true });
-    if (entry.mode === '120000') symlinkSync(stdout.toString('utf8'), file);
-    else writeFileSync(file, stdout);
-    if (entry.mode === '100755') chmodSync(file, 0o755);
-  }
+  if (!targets.length) return;
+  await restoreBatchBlobs({ cwd: root, targets });
 }
 
 /** 删除 worktree 与其元数据；不用 git worktree remove/prune，避免触发 worker 配置的 filter。 */
