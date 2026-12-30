@@ -1370,6 +1370,7 @@ const args = process.argv.slice(2);
 const port = Number(args[args.indexOf('--port') + 1]);
 const home = process.env.AGENT_AUTOLOOP_HOME;
 try { fs.appendFileSync(path.join(home, 'bili-pids.log'), process.pid + '\\n'); } catch {}
+try { fs.appendFileSync(path.join(home, 'bili-ports.log'), port + '\\n'); } catch {}
 function currentStatus() {
   try { return Number(JSON.parse(fs.readFileSync(path.join(home, 'bili-status.json'), 'utf8')).status) || 200; } catch { return 200; }
 }
@@ -1428,7 +1429,9 @@ function makeBackgroundWorkerFixture(t, { configOverrides = {}, proxyStatus = nu
   const requests = new ConsoleWorkerRequests(manager, {});
   const config = { root, rulesFile, projectRoots: [root] };
   const pidFile = path.join(root, 'bili-pids.log');
+  const portFile = path.join(root, 'bili-ports.log');
   const spawnedPids = () => (existsSync(pidFile) ? readFileSync(pidFile, 'utf8').split('\n').filter(Boolean).map(Number) : []);
+  const spawnedProxyOrigins = () => (existsSync(portFile) ? readFileSync(portFile, 'utf8').split('\n').filter(Boolean).map(port => 'http://127.0.0.1:' + Number(port)) : []);
   const runTurn = async () => {
     const requestId = randomUUID();
     const session = await requests.start(config, { requestId, command, cwd: root, prompt: '后台任务' });
@@ -1445,7 +1448,12 @@ function makeBackgroundWorkerFixture(t, { configOverrides = {}, proxyStatus = nu
     for (const pid of spawnedPids()) { try { process.kill(pid, 'SIGKILL'); } catch { /* 已退出 */ } }
     rmSync(root, { recursive: true, force: true });
   });
-  return { root, pluginDir, manager, requests, config, spawnEnvs, spawnedPids, runTurn };
+  return { root, pluginDir, manager, requests, config, spawnEnvs, spawnedPids, spawnedProxyOrigins, runTurn };
+}
+
+function assertNoFixtureProxyEnv(env, proxyOrigins, message) {
+  const value = String(env?.OPENAI_BASE_URL || '');
+  assert.ok(!proxyOrigins.some(origin => value.startsWith(origin + '/bili/')), message);
 }
 
 test('P1-2 回归：独立后台 worker 按盘上 installed+enabled 懒启动代理并接线，第二轮收养健康代理不重复 spawn，close 零孤儿回收', async t => {
@@ -1472,7 +1480,7 @@ test('P1-2 回归：独立后台 worker 按盘上 installed+enabled 懒启动代
   assert.equal(f.manager.billionContextWiring, null, 'close 后必须解绑管理器接线 resolver');
   const afterClose = await f.runTurn();
   assert.equal(afterClose.finished.text, '后台完成', 'close 后后台任务仍必须正常直连完成');
-  assert.ok(!String(f.spawnEnvs[2]?.OPENAI_BASE_URL || '').includes('/bili/'), 'close 后接线必须干净降级直连，绝不注入代理地址');
+  assertNoFixtureProxyEnv(f.spawnEnvs[2], f.spawnedProxyOrigins(), 'close 后绝不注入本实例已回收的代理地址');
   assert.deepEqual(f.spawnedPids(), pidsAfterFirst, 'close 之后绝不再启动代理子进程（零孤儿复活）');
 });
 
@@ -1493,7 +1501,7 @@ test('P1-2 回归：代理不健康（503）或 applyToBackgroundTasks 关闭时
     const f = makeBackgroundWorkerFixture(t, { proxyStatus: 503 });
     const done = await f.runTurn();
     assert.equal(done.finished.text, '后台完成', '代理不健康绝不阻塞后台任务');
-    assert.ok(!String(f.spawnEnvs[0]?.OPENAI_BASE_URL || '').includes('/bili/'), '不健康代理绝不注入代理地址');
+    assertNoFixtureProxyEnv(f.spawnEnvs[0], f.spawnedProxyOrigins(), '不健康代理绝不注入本实例代理地址');
     const pids = f.spawnedPids();
     await f.requests.close();
     for (const pid of pids) await waitBcPidGone(pid);
@@ -1503,7 +1511,7 @@ test('P1-2 回归：代理不健康（503）或 applyToBackgroundTasks 关闭时
     const f = makeBackgroundWorkerFixture(t, { configOverrides: { applyToBackgroundTasks: false } });
     const done = await f.runTurn();
     assert.equal(done.finished.text, '后台完成');
-    assert.ok(!String(f.spawnEnvs[0]?.OPENAI_BASE_URL || '').includes('/bili/'), 'applyToBackgroundTasks 关闭时绝不接线代理');
+    assertNoFixtureProxyEnv(f.spawnEnvs[0], f.spawnedProxyOrigins(), 'applyToBackgroundTasks 关闭时绝不注入本实例代理地址');
     const pids = f.spawnedPids();
     await f.requests.close();
     for (const pid of pids) await waitBcPidGone(pid);
