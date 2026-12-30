@@ -285,6 +285,8 @@ export function mobileSessionSummaries(sessions = []) {
         busy: session.busy === true,
         mission: projectMobileMission(session.mission),
         ...(session.missionSummary && typeof session.missionSummary === 'object' ? { missionSummary: { ...session.missionSummary } } : {}),
+        // #1501：主线卡可核验对账状态（最后核验时间 + 每 PR 核验结果），未对账过则不出现该字段。
+        ...(session.missionReconciliation && typeof session.missionReconciliation === 'object' ? { missionReconciliation: structuredClone(session.missionReconciliation) } : {}),
         ...(session.contextUsage && typeof session.contextUsage === 'object' ? { contextUsage: structuredClone(session.contextUsage) } : {}),
       };
     });
@@ -548,6 +550,7 @@ function toPublicSession(record) {
     stopReason: record.stopReason,
     mission: record.mission ? structuredClone(record.mission) : null,
     ...(record.missionSummary ? { missionSummary: { ...record.missionSummary } } : {}),
+    ...(record.missionReconciliation ? { missionReconciliation: structuredClone(record.missionReconciliation) } : {}),
     ...(record.billingUsage ? { billingUsage: structuredClone(record.billingUsage) } : {}),
     // 上下文环形指示器（Spec §2.3）：普通/设计会话只读采集，调度会话恒 { applicable: false }。
     // 无采集记录（存档回放等）时按宿主能力与接线现状诚实回传，绝不编造窗口长度。
@@ -689,6 +692,18 @@ function defaultLookupMissionPr({ number, repo, cwd }) {
       try { resolve(JSON.parse(String(stdout || '{}'))); } catch (err) { reject(err); }
     });
   });
+}
+
+// #1501：主线卡注入文案里的裸相对路径 PUT /api/scheduling-sessions/<id>/mission 缺端口且无鉴权（实测 403），
+// 会误导模型自行打接口。注入点统一净化为中性口径：进度由调度服务按已核验 PR/任务事实自动对账。
+const MISSION_PROMPT_PATH_RE = /进度更新接口：(PUT \/api\/scheduling-sessions\/[^。；\s]*。?)/g;
+export function sanitizeMissionPromptBlock(block) {
+  const text = typeof block === 'string' ? block : '';
+  if (!text) return text;
+  // 保留真实路径（便于人读与门禁核对），但把「进度更新接口」的调用指引改为禁止口径：
+  // 进度由服务端按已核验 PR/任务事实自动对账，模型不得自行打这个缺端口、无鉴权的相对路径。
+  return text.replace(MISSION_PROMPT_PATH_RE,
+    '进度同步：由服务端按已核验 PR/任务事实自动对账；禁止无鉴权直接调用裸相对路径 $1');
 }
 
 export class SchedulingSessionManager {
@@ -4248,18 +4263,100 @@ ${manifest}`;
       const mission = this.#mergeMissionInput(saved?.mission || null, patch);
       const count = saved?.missionAutoContinue?.consecutiveCount || 0;
       const manualItems = Object.hasOwn(patch, 'items') ? true : Boolean(saved?.missionItemsManual);
-      try { this.#writeMissionSidecarData(key, mission, count, manualItems); }
+      try { this.#writeMissionSidecarData(key, mission, count, manualItems, saved?.missionReconciliation || null); }
       catch { throw new SchedulingSessionError('主线目标保存失败，请重试', { status: 500 }); }
       return { mission };
     }
     this.#ensureMissionLoaded(record);
     const mission = this.#mergeMissionInput(record.mission, patch);
     record.mission = mission;
-    if (Object.hasOwn(patch, 'items')) record.missionItemsManual = true;
+    if (Object.hasOwn(patch, 'items')) {
+      record.missionItemsManual = true;
+      // #1501：主人显式给出 done 的子项记为「手工拍板勾选」，自动对账/自动归纳不得覆盖其勾选状态；
+      // 未显式给 done 的子项仍可被已核验 PR 事实推进完成。
+      record.missionManualChecks ||= {};
+      if (Array.isArray(patch.items)) {
+        const keep = new Set(mission.items.map(item => item.id));
+        for (const id of Object.keys(record.missionManualChecks)) if (!keep.has(id)) delete record.missionManualChecks[id];
+        patch.items.forEach((item, index) => {
+          const merged = mission.items[index];
+          if (merged && item && typeof item === 'object' && typeof item.done === 'boolean') record.missionManualChecks[merged.id] = item.done === true;
+        });
+      }
+    }
     try { this.#writeMissionSidecar(record); }
     catch { throw new SchedulingSessionError('主线目标保存失败，请重试', { status: 500 }); }
     this.#persist(record);
     return { mission };
+  }
+
+  // PRD R5/#1501：主线卡与可核验 PR 事实自动对账（纯本地：不调模型、不访问网络；调用方——pr-review-sweep/server——
+  // 传入已核验事实）。facts 项 { number, repo, state?, verified? }：state 认 MERGED/CLOSED/OPEN（大小写不敏感）；
+  // state 缺失或 verified===false 视为无法核验（GitHub 不可用/查询失败），只记 unknown——不覆盖已有可信状态、不虚报完成度。
+  // MERGED 可推进匹配的自动 PR 子项完成；CLOSED（关闭未合并）绝不标记完成，且会纠正此前的误标完成。
+  // 边界：只动目标会话主线中 repo+number 完全一致的 prs 条目，不一致/非法事实一律 skip，绝不跨仓跨项目写入；
+  // 续跑：目标已关闭时沿 continuedFrom/continuedTo 链落到同项目当前存活接手会话；
+  // 手工保护：主人显式拍板过勾选状态（missionManualChecks）的子项不被自动对账覆盖；子项清单本身从不被替换或删除。
+  // 返回 { targetSessionId, applied, skipped, unknown, crossProject }。
+  reconcileMissionPrFacts(id, facts, { project = null, at = null } = {}) {
+    const sid = String(id || '').trim();
+    if (!sid) throw new SchedulingSessionError('会话 id 不能为空', { status: 400 });
+    if (!Array.isArray(facts)) throw new SchedulingSessionError('PR 对账事实必须是数组', { status: 400 });
+    const chain = this.#resolveDeliveryInMemory(sid, { project, kind: null });
+    if (chain?.crossProject === true || chain?.reason === 'cross_project') {
+      return { targetSessionId: null, applied: 0, skipped: facts.length, unknown: 0, crossProject: true };
+    }
+    const targetId = chain?.reason === 'ok' ? chain.sessionId : (this.sessions.has(sid) ? sid : null);
+    const record = targetId ? this.sessions.get(targetId) : null;
+    if (!record || record.kind === 'scheduling' || record.closed || record.status === 'closed') {
+      return { targetSessionId: null, applied: 0, skipped: facts.length, unknown: 0, crossProject: false };
+    }
+    this.#ensureMissionLoaded(record);
+    const mission = record.mission;
+    const trackedPrs = Array.isArray(mission?.prs) ? mission.prs : [];
+    const checkedAt = typeof at === 'string' && at ? at : this.now().toISOString();
+    const reconciliation = { lastCheckedAt: checkedAt, prs: { ...(record.missionReconciliation?.prs || {}) } };
+    let applied = 0;
+    let skipped = 0;
+    let unknown = 0;
+    let itemsTouched = false;
+    const items = Array.isArray(mission?.items) ? mission.items.map(item => ({ ...item })) : [];
+    for (const raw of facts) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { skipped += 1; continue; }
+      const number = Number(raw.number);
+      const repo = String(raw.repo ?? '').trim();
+      if (!Number.isSafeInteger(number) || number <= 0 || !repo || repo.length > 120) { skipped += 1; continue; }
+      const index = trackedPrs.findIndex(pr => Number(pr?.number) === number && String(pr?.repo ?? '').trim() === repo);
+      if (index < 0) { skipped += 1; continue; } // 跨仓/跨 PR 边界：主线没在跟踪该 PR 就不写。
+      const verified = raw.verified !== false;
+      const upper = String(raw.state ?? '').trim().toUpperCase();
+      const state = verified && ['MERGED', 'CLOSED', 'OPEN'].includes(upper) ? upper : 'UNKNOWN';
+      const prev = trackedPrs[index] || {};
+      const prevTrusted = ['MERGED', 'CLOSED', 'OPEN'].includes(String(prev.state ?? '').toUpperCase());
+      // 无法核验时不覆盖已有可信状态；可信状态只接受可信核验更新。
+      const nextState = state === 'UNKNOWN' ? (prevTrusted ? String(prev.state).toUpperCase() : 'UNKNOWN') : state;
+      trackedPrs[index] = { ...prev, number, repo, state: nextState };
+      reconciliation.prs[`${repo}#${number}`] = { number, repo, state, verified, checkedAt };
+      if (state === 'UNKNOWN') { unknown += 1; continue; }
+      applied += 1;
+      const manualChecks = record.missionManualChecks && typeof record.missionManualChecks === 'object' ? record.missionManualChecks : {};
+      const marker = `#${number}`;
+      for (const item of items) {
+        if (!item || typeof item.text !== 'string' || !item.text.includes(marker)) continue;
+        if (Object.hasOwn(manualChecks, item.id)) continue; // 主人手工拍板/勾选的子项不被自动对账覆盖。
+        const done = state === 'MERGED'; // CLOSED 未合并绝不标记完成，并纠正误标。
+        if (Boolean(item.done) !== done) { item.done = done; itemsTouched = true; }
+      }
+    }
+    if (applied > 0 || unknown > 0) {
+      const patch = { prs: trackedPrs.map(pr => ({ ...pr })) };
+      if (itemsTouched) patch.items = items;
+      record.mission = this.#mergeMissionInput(mission, patch);
+      record.missionReconciliation = reconciliation;
+      try { this.#writeMissionSidecar(record); } catch { /* 内存已对账，落盘失败不阻塞 */ }
+      this.#persist(record);
+    }
+    return { targetSessionId: record.id, applied, skipped, unknown, crossProject: false };
   }
 
   #recordOwnerTurnDelta(record, userText, replyText) {
@@ -4329,7 +4426,7 @@ ${manifest}`;
         goal: parsed.goal,
         ...(canAutoItems ? { items: reuseMissionItemIds(savedItems, parsed.items) } : {}),
       });
-      this.#writeMissionSidecarData(id, mission, savedSidecar?.missionAutoContinue?.consecutiveCount || 0, Boolean(savedSidecar?.missionItemsManual));
+      this.#writeMissionSidecarData(id, mission, savedSidecar?.missionAutoContinue?.consecutiveCount || 0, Boolean(savedSidecar?.missionItemsManual), savedSidecar?.missionReconciliation || null);
       return { mission, historyIncomplete: true };
     })();
     return job;
@@ -4503,7 +4600,11 @@ ${manifest}`;
       const missionItemsManual = Object.hasOwn(data, 'missionItemsManual')
         ? Boolean(data.missionItemsManual)
         : Boolean(mission?.items?.length);
-      return { mission, missionItemsManual, missionAutoContinue: { consecutiveCount: Number.isSafeInteger(rawCount) && rawCount > 0 ? rawCount : 0 } };
+      const rawRecon = data.missionReconciliation;
+      const missionReconciliation = rawRecon && typeof rawRecon === 'object' && !Array.isArray(rawRecon)
+        ? { lastCheckedAt: typeof rawRecon.lastCheckedAt === 'string' ? rawRecon.lastCheckedAt : '', prs: rawRecon.prs && typeof rawRecon.prs === 'object' && !Array.isArray(rawRecon.prs) ? rawRecon.prs : {} }
+        : null;
+      return { mission, missionItemsManual, missionAutoContinue: { consecutiveCount: Number.isSafeInteger(rawCount) && rawCount > 0 ? rawCount : 0 }, missionReconciliation };
     } catch { return null; }
   }
 
@@ -4519,13 +4620,20 @@ ${manifest}`;
     }
     record.mission ??= null;
     record.missionAutoContinue ||= { consecutiveCount: 0 };
+    // #1501：旁车已带对账状态时载入，重启/续跑后对账记录不丢。
+    if (!record.missionReconciliation && saved?.missionReconciliation) record.missionReconciliation = saved.missionReconciliation;
   }
 
-  #writeMissionSidecarData(id, mission, consecutiveCount, missionItemsManual = false) {
+  #writeMissionSidecarData(id, mission, consecutiveCount, missionItemsManual = false, reconciliation = null) {
     const file = this.#missionSidecarFile(id);
     if (!file || (!mission && !consecutiveCount && !missionItemsManual)) return;
     mkdirSync(this.archive.root, { recursive: true, mode: 0o700 });
-    const payload = { mission: mission || null, missionItemsManual: Boolean(missionItemsManual), missionAutoContinue: { consecutiveCount: Math.max(0, Number(consecutiveCount) || 0) } };
+    const payload = { mission: mission || null, missionItemsManual: Boolean(missionItemsManual), missionAutoContinue: { consecutiveCount: Math.max(0, Number(consecutiveCount) || 0) },
+      // #1501：可核验对账状态与最后核验时间随旁车持久化，重启/续跑不丢。
+      ...(reconciliation && typeof reconciliation === 'object' ? { missionReconciliation: {
+        lastCheckedAt: typeof reconciliation.lastCheckedAt === 'string' ? reconciliation.lastCheckedAt : '',
+        prs: reconciliation.prs && typeof reconciliation.prs === 'object' && !Array.isArray(reconciliation.prs) ? reconciliation.prs : {},
+      } } : {}) };
     const tmp = `${file}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
     writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
     try { renameSync(tmp, file); }
@@ -4533,7 +4641,7 @@ ${manifest}`;
   }
 
   #writeMissionSidecar(record) {
-    this.#writeMissionSidecarData(record.id, record.mission || null, record.missionAutoContinue?.consecutiveCount || 0, Boolean(record.missionItemsManual));
+    this.#writeMissionSidecarData(record.id, record.mission || null, record.missionAutoContinue?.consecutiveCount || 0, Boolean(record.missionItemsManual), record.missionReconciliation || null);
   }
 
   // 回合末本地门检（0 额外模型调用）：只读本地账本与状态，单测可直接驱动。
@@ -5166,7 +5274,7 @@ ${manifest}`;
       const skipMissionPrefix = text === '/compact';
       let response = await record.connection.agent.request(methods.agent.session.prompt, {
         sessionId: record.sessionId,
-        prompt: [{ type: 'text', text: record.kind !== 'scheduling' && record.mission && !skipMissionPrefix ? `${buildMissionPromptBlock(record.mission, record.id)}\n\n${text}` : text }, ...extraBlocks.map(block => ({ type: 'text', text: block }))],
+        prompt: [{ type: 'text', text: record.kind !== 'scheduling' && record.mission && !skipMissionPrefix ? `${sanitizeMissionPromptBlock(buildMissionPromptBlock(record.mission, record.id))}\n\n${text}` : text }, ...extraBlocks.map(block => ({ type: 'text', text: block }))],
       });
       // Antigravity 引导：原 prompt 可能先于引导 prompt 返回（甚至以 cancelled 让位），等全部返回才算本轮结束，
       // 以最后一个成功返回的结果为准；全部失败则沿用原结果。

@@ -7,6 +7,7 @@ import { createConsoleServer } from '../src/server.mjs';
 import { SchedulingSessionManager, SchedulingSessionError } from '../src/scheduling-session.mjs';
 import { HubSchedulingSessionAdapter } from '../src/hub-scheduling-session.mjs';
 import { listen, close } from './helpers.mjs';
+import { fixtureProject } from './session-project-fixture.mjs';
 
 const config = { hubUrl: 'http://127.0.0.1:1', ownerKey: 'server-secret', host: '127.0.0.1' };
 
@@ -952,4 +953,208 @@ test('PUT /api/scheduling-sessions/:id/mission：checkWrite 校验、部分更�
     manager.dispose();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+// ---- #1501：POST /api/scheduling-sessions/:id/mission/reconcile 服务端自动对账入口 ----
+
+async function startReconcileSession(manager, name, prompt = '建立主线') {
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject(name), prompt });
+  for (let i = 0; i < 100; i += 1) {
+    if (manager.list({ id })[0]?.status === 'idle') break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  return id;
+}
+
+test('POST /api/scheduling-sessions/:id/mission/reconcile：MERGED 推进进度并回传 missionReconciliation', async () => {
+  const { fakeAcp } = await import('./fake-acp.mjs');
+  const { mkdtempSync: mkdtemp, rmSync } = await import('node:fs');
+  const root = mkdtemp(path.join(tmpdir(), 'api-mission-reconcile-'));
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false, spawnFn: () => fakeAcp().child });
+  const server = createConsoleServer({ ...config, root, rulesFile: path.join(root, 'rules.json') }, manager);
+  const url = await listen(server);
+  try {
+    const id = await startReconcileSession(manager, 'api-mission-reconcile');
+    await manager.updateMission(id, {
+      goal: '发布主线',
+      items: [{ id: 'a', text: '合并 #801' }, { id: 'b', text: '合并 #802' }, { id: 'c', text: '合并 #803' }, { id: 'd', text: '合并 #804', done: false }],
+      prs: [
+        { number: 801, repo: 'halfmoon82/app', state: 'OPEN' },
+        { number: 802, repo: 'halfmoon82/app', state: 'MERGED' },
+        { number: 803, repo: 'halfmoon82/app', state: 'OPEN' },
+        { number: 804, repo: 'halfmoon82/app', state: 'OPEN' },
+      ],
+    });
+    const res = await fetch(`${url}/api/scheduling-sessions/${id}/mission/reconcile`, {
+      method: 'POST', headers: writeHeaders,
+      body: JSON.stringify({ at: '2026-12-30T09:00:00.000Z', facts: [
+        { number: 801, repo: 'halfmoon82/app', state: 'MERGED' },
+        { number: 802, repo: 'halfmoon82/app', state: null, verified: false },
+        { number: 803, repo: 'halfmoon82/app', state: 'CLOSED' },
+        { number: 804, repo: 'halfmoon82/app', state: 'MERGED' },
+      ] }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.targetSessionId, id);
+    assert.equal(body.applied, 3, 'MERGED×2 + CLOSED 均为可核验事实');
+    assert.equal(body.unknown, 1, 'state:null + verified:false 记 unknown');
+    assert.equal(body.skipped, 0);
+    assert.equal(body.crossProject, false);
+
+    // MERGED 推进匹配的自动子项；CLOSED 绝不当完成；unknown 不覆盖可信态；手工勾选保留。
+    assert.deepEqual(body.mission.items.map(item => item.done), [true, false, false, false],
+      '801 MERGED→完成；802 unknown 不动；803 CLOSED 不完成；804 手工勾选不被覆盖');
+    assert.deepEqual(body.mission.prs.map(pr => pr.state), ['MERGED', 'MERGED', 'CLOSED', 'MERGED'],
+      'unknown 必须保留 802 已有可信状态 MERGED');
+    assert.equal(body.missionReconciliation.lastCheckedAt, '2026-12-30T09:00:00.000Z');
+    assert.deepEqual(body.missionReconciliation.prs['halfmoon82/app#801'], { number: 801, repo: 'halfmoon82/app', state: 'MERGED', verified: true, checkedAt: '2026-12-30T09:00:00.000Z' });
+    assert.equal(body.missionReconciliation.prs['halfmoon82/app#802'].state, 'UNKNOWN');
+    assert.equal(body.missionReconciliation.prs['halfmoon82/app#802'].verified, false);
+    assert.equal(body.missionReconciliation.prs['halfmoon82/app#803'].state, 'CLOSED');
+    assert.equal(body.mission.items[3].done, false, '主人手工勾选的子项不得被自动对账改回完成');
+  } finally {
+    await close(server);
+    manager.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/scheduling-sessions/:id/mission/reconcile：CLOSED 不得当作 MERGED 完成主线', async () => {
+  const { fakeAcp } = await import('./fake-acp.mjs');
+  const { mkdtempSync: mkdtemp, rmSync } = await import('node:fs');
+  const root = mkdtemp(path.join(tmpdir(), 'api-mission-closed-'));
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false, spawnFn: () => fakeAcp().child });
+  const server = createConsoleServer({ ...config, root, rulesFile: path.join(root, 'rules.json') }, manager);
+  const url = await listen(server);
+  try {
+    const id = await startReconcileSession(manager, 'api-mission-closed');
+    await manager.updateMission(id, { goal: '发布主线', items: [{ id: 'a', text: '合并 #810' }], prs: [{ number: 810, repo: 'halfmoon82/app', state: 'OPEN' }] });
+    const res = await fetch(`${url}/api/scheduling-sessions/${id}/mission/reconcile`, {
+      method: 'POST', headers: writeHeaders,
+      body: JSON.stringify({ facts: [{ number: 810, repo: 'halfmoon82/app', state: 'CLOSED' }] }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.mission.items[0].done, false, 'CLOSED 未合并绝不能标记完成');
+    assert.equal(body.mission.prs[0].state, 'CLOSED');
+    assert.equal(body.missionReconciliation.prs['halfmoon82/app#810'].state, 'CLOSED');
+  } finally {
+    await close(server);
+    manager.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/scheduling-sessions/:id/mission/reconcile：跨项目 403、非法 facts 400、未知会话 404、缺头/坏 Origin 403', async () => {
+  const { fakeAcp } = await import('./fake-acp.mjs');
+  const { mkdtempSync: mkdtemp, rmSync } = await import('node:fs');
+  const root = mkdtemp(path.join(tmpdir(), 'api-mission-recon-guard-'));
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false, spawnFn: () => fakeAcp().child });
+  const server = createConsoleServer({ ...config, root, rulesFile: path.join(root, 'rules.json') }, manager);
+  const url = await listen(server);
+  try {
+    const id = await startReconcileSession(manager, 'api-mission-recon-guard');
+    await manager.updateMission(id, { goal: '发布主线', items: [{ id: 'a', text: '合并 #820' }], prs: [{ number: 820, repo: 'halfmoon82/app', state: 'OPEN' }] });
+    const endpoint = `${url}/api/scheduling-sessions/${id}/mission/reconcile`;
+    const facts = [{ number: 820, repo: 'halfmoon82/app', state: 'MERGED' }];
+    const before = JSON.parse(JSON.stringify(manager.list({ id })[0].mission));
+
+    const cross = await fetch(endpoint, { method: 'POST', headers: writeHeaders, body: JSON.stringify({ facts, project: fixtureProject('api-mission-other-project') }) });
+    assert.equal(cross.status, 403, '事实归属项目与会话不一致必须拒绝');
+    assert.match((await cross.json()).error || '', /跨项目/);
+
+    for (const bad of [{}, { facts: 'nope' }, { facts: {} }]) {
+      const badRes = await fetch(endpoint, { method: 'POST', headers: writeHeaders, body: JSON.stringify(bad) });
+      assert.equal(badRes.status, 400, `非法 facts 返回 400：${JSON.stringify(bad)}`);
+    }
+
+    const missing = await fetch(`${url}/api/scheduling-sessions/00000000-0000-4000-8000-000000000009/mission/reconcile`, {
+      method: 'POST', headers: writeHeaders, body: JSON.stringify({ facts }),
+    });
+    assert.equal(missing.status, 404, '没有可承接对账的会话返回 404');
+
+    const noMarker = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ facts }) });
+    assert.equal(noMarker.status, 403, '缺 x-console-request 头按 checkWrite 拒绝');
+    const badOrigin = await fetch(endpoint, { method: 'POST', headers: { ...writeHeaders, origin: 'http://evil.example' }, body: JSON.stringify({ facts }) });
+    assert.equal(badOrigin.status, 403, '坏 Origin 按 checkWrite 拒绝');
+
+    assert.deepEqual(manager.list({ id })[0].mission, before, '被拒绝的对账不得写入主线');
+  } finally {
+    await close(server);
+    manager.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/scheduling-sessions/:id/mission/reconcile：续跑后对账落到接手会话，旧会话旁车不被改写', async () => {
+  const { fakeAcp } = await import('./fake-acp.mjs');
+  const { mkdtempSync: mkdtemp, rmSync, readFileSync: read } = await import('node:fs');
+  const root = mkdtemp(path.join(tmpdir(), 'api-mission-continue-'));
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false, spawnFn: () => fakeAcp().child });
+  const server = createConsoleServer({ ...config, root, rulesFile: path.join(root, 'rules.json') }, manager);
+  const url = await listen(server);
+  try {
+    const id = await startReconcileSession(manager, 'api-mission-continue');
+    await manager.updateMission(id, { goal: '发布主线', items: [{ id: 'a', text: '合并 #830' }], prs: [{ number: 830, repo: 'halfmoon82/app', state: 'OPEN' }] });
+    await manager.close(id);
+    const oldSidecarPath = path.join(root, 'console-sessions', `${id}.mission.json`);
+    const sidecarBefore = JSON.parse(read(oldSidecarPath, 'utf8'));
+    const continued = await manager.continueSession(id);
+    const res = await fetch(`${url}/api/scheduling-sessions/${id}/mission/reconcile`, {
+      method: 'POST', headers: writeHeaders,
+      body: JSON.stringify({ facts: [{ number: 830, repo: 'halfmoon82/app', state: 'MERGED' }] }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.targetSessionId, continued.id, '对账必须落到当前接手会话');
+    assert.equal(body.mission.items[0].done, true);
+    assert.equal(body.missionReconciliation.prs['halfmoon82/app#830'].state, 'MERGED');
+    const sidecarAfter = JSON.parse(read(oldSidecarPath, 'utf8'));
+    assert.equal(sidecarBefore.mission.items[0].done, false);
+    assert.equal(sidecarAfter.mission.items[0].done, false, '旧会话旁车不得被续跑对账改写');
+  } finally {
+    await close(server);
+    manager.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('#1501 接线：reconcilePrFacts 按 session / 仅同项目自动对账，绝不跨项目覆盖', async () => {
+  const { createPrFactsReconciler } = await import('../src/server.mjs');
+  const projectA = path.join(tmpdir(), 'recon-wiring-a-never-exists');
+  const projectB = path.join(tmpdir(), 'recon-wiring-b-never-exists');
+  const calls = [];
+  const sessions = {
+    reconcileMissionPrFacts(id, facts, options) { calls.push({ id, facts, options }); return { targetSessionId: id }; },
+    list() { return [{ id: 's1', project: projectA }, { id: 's2', project: projectB }]; },
+  };
+  let resolved = null;
+  const reconcile = createPrFactsReconciler(() => resolved);
+
+  // 管理器稍后才装配：闭包必须延迟取用，构造前调用不得抛错。
+  reconcile({ number: 1, repo: 'o/r', state: 'MERGED', project: projectA });
+  assert.deepEqual(calls, [], '管理器未就绪时对账静默跳过');
+  resolved = sessions;
+
+  reconcile({ session: 's9', project: projectA, number: 7, repo: 'o/r', state: 'MERGED' });
+  assert.deepEqual(calls.at(-1), { id: 's9', facts: [{ session: 's9', project: projectA, number: 7, repo: 'o/r', state: 'MERGED' }], options: { project: projectA } },
+    '带 session 的事实只落那一条会话');
+
+  // 虚拟/已删目录：realpathSync 抛 ENOENT 时退回字面比对，仍须完成对账（否则整轮被 catch 吞掉即漏对账）。
+  calls.length = 0;
+  reconcile({ number: 8, repo: 'o/r', state: 'MERGED', project: projectA });
+  assert.deepEqual(calls.map(call => call.id), ['s1'], '仅同项目会话被对账，且不存在的目录不得导致漏对账');
+  assert.equal(calls[0].options.project, projectA);
+
+  calls.length = 0;
+  reconcile({ number: 9, repo: 'o/r', state: 'MERGED', project: projectB });
+  assert.deepEqual(calls.map(call => call.id), ['s2'], '跨项目事实只落另一项目会话，绝不越界覆盖');
+
+  calls.length = 0;
+  reconcile({ number: 10, repo: 'o/r', state: 'MERGED' });
+  reconcile(null);
+  reconcile('not-an-object');
+  reconcile({ number: 11, repo: 'o/r', state: 'MERGED', project: path.join(tmpdir(), 'recon-wiring-c-never-exists') });
+  assert.deepEqual(calls, [], '无 session/project 或归属项目无会话时不写任何主线');
 });

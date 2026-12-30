@@ -4,7 +4,7 @@ import { PassThrough } from 'node:stream';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, unlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { SchedulingSessionManager, SchedulingSessionError } from '../src/scheduling-session.mjs';
+import { SchedulingSessionManager, SchedulingSessionError, sanitizeMissionPromptBlock } from '../src/scheduling-session.mjs';
 import { HubSchedulingSessionAdapter, HUB_SCHEDULING_AGENT_LABEL } from '../src/hub-scheduling-session.mjs';
 
 import { fixtureProject } from './session-project-fixture.mjs';
@@ -2493,4 +2493,169 @@ test('P1-2 回归：孤儿调度会话（lastEventId=0 基线）多轮重启对�
   const sidecar = JSON.parse(readFileSync(path.join(home, 'console-sessions', `${CHAIN_ORPHAN}.hub.json`), 'utf8'));
   assert.equal(sidecar.lastEventId, 0);
   assert.deepEqual(sidecar.reconciledRunIds, [82834], '旁车必须持久化 reconciledRunIds 去重集合');
+});
+
+// ---- #1501 / PRD R5：主线卡与可核验 PR 事实自动对账 ----
+
+async function startMissionSession(t, name) {
+  const root = mkdtempSync(path.join(tmpdir(), 'session-mission-recon-'));
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, spawnFn: () => fakeAdapter().process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject(name), prompt: '推进主线并交付' });
+  await waitFor(() => manager.list()[0]?.status === 'idle');
+  return { manager, id, root };
+}
+
+const readMissionSidecarFile = (manager, id) => JSON.parse(readFileSync(path.join(manager.archive.root, `${id}.mission.json`), 'utf8'));
+
+test('#1501 主线对账：MERGED 推进匹配的自动 PR 子项并记录可核验状态与核验时间', async t => {
+  const { manager, id } = await startMissionSession(t, 'mission/merged');
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ text: '合并 #88 后发布' }, { text: '其他子项' }],
+    prs: [{ number: 88, repo: 'halfmoon82/app', state: 'OPEN' }],
+  });
+  const out = manager.reconcileMissionPrFacts(id, [{ number: 88, repo: 'halfmoon82/app', state: 'MERGED' }], { at: '2026-12-30T08:00:00.000Z' });
+  assert.equal(out.targetSessionId, id);
+  assert.equal(out.applied, 1);
+  assert.equal(out.unknown, 0);
+  assert.equal(out.skipped, 0);
+  const mission = manager.sessions.get(id).mission;
+  assert.equal(mission.items[0].done, true, 'MERGED 必须推进匹配的自动 PR 子项');
+  assert.equal(mission.items[1].done, false, '与 PR 无关的子项不受影响');
+  assert.equal(mission.prs[0].state, 'MERGED');
+  const recon = manager.sessions.get(id).missionReconciliation;
+  assert.equal(recon.lastCheckedAt, '2026-12-30T08:00:00.000Z');
+  assert.deepEqual(recon.prs['halfmoon82/app#88'], { number: 88, repo: 'halfmoon82/app', state: 'MERGED', verified: true, checkedAt: '2026-12-30T08:00:00.000Z' });
+  const sidecar = readMissionSidecarFile(manager, id);
+  assert.equal(sidecar.missionReconciliation.prs['halfmoon82/app#88'].state, 'MERGED', '对账状态必须随旁车持久化');
+});
+
+test('#1501 主线对账：CLOSED 未合并绝不当作 MERGED/已完成，且可纠正误标完成', async t => {
+  const { manager, id } = await startMissionSession(t, 'mission/closed');
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ text: '合并 #90' }],
+    prs: [{ number: 90, repo: 'halfmoon82/app', state: 'OPEN' }],
+  });
+  await manager.reconcileMissionPrFacts(id, [{ number: 90, repo: 'halfmoon82/app', state: 'CLOSED' }]);
+  let mission = manager.sessions.get(id).mission;
+  assert.equal(mission.items[0].done, false, 'CLOSED 未合并绝不能标记完成');
+  assert.equal(mission.prs[0].state, 'CLOSED');
+  // 先误 MERGED 再纠正为 CLOSED：不得残留已完成状态。
+  await manager.reconcileMissionPrFacts(id, [{ number: 90, repo: 'halfmoon82/app', state: 'MERGED' }]);
+  assert.equal(manager.sessions.get(id).mission.items[0].done, true);
+  await manager.reconcileMissionPrFacts(id, [{ number: 90, repo: 'halfmoon82/app', state: 'CLOSED' }]);
+  mission = manager.sessions.get(id).mission;
+  assert.equal(mission.items[0].done, false, 'CLOSED 必须纠正此前的误标完成');
+  assert.equal(mission.prs[0].state, 'CLOSED');
+});
+
+test('#1501 主线对账：GitHub 不可用/查询失败标 unknown，不覆盖已有可信状态、不虚报完成', async t => {
+  const { manager, id } = await startMissionSession(t, 'mission/unknown');
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ text: '合并 #91', done: true }, { text: '合并 #92' }],
+    prs: [{ number: 91, repo: 'halfmoon82/app', state: 'MERGED' }, { number: 92, repo: 'halfmoon82/app', state: 'OPEN' }],
+  });
+  const out = manager.reconcileMissionPrFacts(id, [
+    { number: 91, repo: 'halfmoon82/app', state: null },
+    { number: 92, repo: 'halfmoon82/app', state: '' },
+    { number: 91, repo: 'halfmoon82/app', state: 'MERGED', verified: false },
+  ]);
+  assert.equal(out.unknown, 3);
+  assert.equal(out.applied, 0);
+  const mission = manager.sessions.get(id).mission;
+  assert.equal(mission.prs[0].state, 'MERGED', '查询失败不得覆盖已有可信状态');
+  assert.equal(mission.prs[1].state, 'OPEN', '无法核实时不得编造状态');
+  assert.deepEqual(mission.items.map(item => item.done), [true, false], '无法核实时子项完成度保持原样，不虚报');
+  const recon = manager.sessions.get(id).missionReconciliation;
+  assert.equal(recon.prs['halfmoon82/app#91'].state, 'UNKNOWN');
+  assert.equal(recon.prs['halfmoon82/app#91'].verified, false);
+  assert.equal(recon.prs['halfmoon82/app#92'].state, 'UNKNOWN');
+});
+
+test('#1501 主线对账：手工维护子项与手工勾选/取消状态不被自动对账覆盖', async t => {
+  const { manager, id } = await startMissionSession(t, 'mission/manual');
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ text: '合并 #93', done: true }, { text: '手工子项' }],
+    prs: [{ number: 93, repo: 'halfmoon82/app', state: 'OPEN' }],
+  });
+  // 手工把 PR 子项取消勾选：MERGED 对账也不得替主人改回。
+  await manager.updateMission(id, { items: [{ text: '合并 #93', done: false }, { text: '手工子项' }] });
+  const out = manager.reconcileMissionPrFacts(id, [{ number: 93, repo: 'halfmoon82/app', state: 'MERGED' }]);
+  assert.equal(out.applied, 1, 'PR 状态本身仍可核验记录');
+  const mission = manager.sessions.get(id).mission;
+  assert.deepEqual(mission.items.map(item => item.done), [false, false], '手工子项与手工勾选不得被自动对账覆盖');
+  assert.equal(mission.prs[0].state, 'MERGED');
+  assert.equal(manager.sessions.get(id).missionReconciliation.prs['halfmoon82/app#93'].state, 'MERGED');
+});
+
+test('#1501 主线对账：跨仓/跨 PR/非法事实与跨项目调用一律拒绝，不写无关主线', async t => {
+  const { manager, id } = await startMissionSession(t, 'mission/isolation');
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ text: '合并 #94' }],
+    prs: [{ number: 94, repo: 'halfmoon82/app', state: 'OPEN' }],
+  });
+  const before = JSON.parse(JSON.stringify(manager.sessions.get(id).mission));
+  const out = manager.reconcileMissionPrFacts(id, [
+    { number: 94, repo: 'other/repo', state: 'MERGED' },
+    { number: 95, repo: 'halfmoon82/app', state: 'MERGED' },
+    { number: 0, repo: 'halfmoon82/app', state: 'MERGED' },
+    'not-an-object',
+  ]);
+  assert.equal(out.skipped, 4);
+  assert.equal(out.applied, 0);
+  assert.equal(out.unknown, 0);
+  assert.deepEqual(manager.sessions.get(id).mission, before, '越界事实不得改动主线');
+  const cross = manager.reconcileMissionPrFacts(id, [{ number: 94, repo: 'halfmoon82/app', state: 'MERGED' }], { project: fixtureProject('mission/other-project') });
+  assert.equal(cross.crossProject, true);
+  assert.equal(cross.targetSessionId, null);
+  assert.deepEqual(manager.sessions.get(id).mission, before, '跨项目对账不得写入');
+});
+
+test('#1501 主线对账：续跑链把对账落到同项目当前接手会话，不误改旧会话', async t => {
+  const { manager, id } = await startMissionSession(t, 'mission/continue');
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ text: '合并 #96' }],
+    prs: [{ number: 96, repo: 'halfmoon82/app', state: 'OPEN' }],
+  });
+  const sidecarBefore = readMissionSidecarFile(manager, id);
+  await manager.close(id);
+  const continued = await manager.continueSession(id);
+  const out = manager.reconcileMissionPrFacts(id, [{ number: 96, repo: 'halfmoon82/app', state: 'MERGED' }]);
+  assert.equal(out.targetSessionId, continued.id, '续跑后对账必须落到当前接手会话');
+  const successor = manager.sessions.get(continued.id);
+  assert.equal(successor.mission.items[0].done, true);
+  assert.equal(successor.mission.prs[0].state, 'MERGED');
+  assert.equal(successor.missionReconciliation.prs['halfmoon82/app#96'].state, 'MERGED');
+  assert.equal(sidecarBefore.mission.items[0].done, false, '旧会话旁车不得被续跑对账改写');
+});
+
+test('#1501 提示词注入：不再注入缺端口无鉴权（403）的裸相对路径，改为中性对账口径', async t => {
+  const fake = fakeAdapter();
+  const root = mkdtempSync(path.join(tmpdir(), 'session-mission-prompt-'));
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, spawnFn: () => fake.process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission/prompt'), prompt: '推进主线' });
+  await waitFor(() => fake.requests.some(request => request.method === 'session/prompt'));
+  await manager.updateMission(id, { goal: '发布主线', items: [{ text: '合并 #97' }], prs: [{ number: 97, repo: 'halfmoon82/app', state: 'OPEN' }] });
+  await manager.send(id, '继续推进');
+  await waitFor(() => fake.requests.filter(request => request.method === 'session/prompt').length >= 2);
+  const prompts = fake.requests.filter(request => request.method === 'session/prompt').map(request => request.params.prompt[0].text);
+  const withMission = prompts.find(text => text.includes('【本会话主线目标卡'));
+  assert.ok(withMission, '带主线的普通轮次必须前置主线目标卡');
+  assert.doesNotMatch(withMission, /进度更新接口：PUT/, '#1501：不得再以「进度更新接口」名义诱导模型打无鉴权接口');
+  assert.match(withMission, /自动对账/, '进度更新指引改为服务端自动对账的中性口径');
+  assert.match(withMission, /禁止无鉴权直接调用/, '裸相对路径必须显式标为禁止调用');
+  // 纯函数回归：即便上游再次拼出裸路径，注入点也必须净化。
+  const dirty = '进度更新接口：PUT /api/scheduling-sessions/abc/mission。尾巴保留';
+  const clean = sanitizeMissionPromptBlock(dirty);
+  assert.doesNotMatch(clean, /进度更新接口：PUT/);
+  assert.ok(clean.includes('禁止无鉴权直接调用'), '净化后必须保留禁止口径');
+  assert.ok(clean.includes('自动对账'), '净化后必须保留服务端自动对账口径');
+  assert.ok(clean.includes('尾巴保留'), '净化只替换路径指引段，不吞掉其余内容');
 });
