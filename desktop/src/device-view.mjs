@@ -36,6 +36,7 @@ const operation = [
   ['POST', /^\/admin\/platform-models\/probe$/, '/admin/platform-models/probe'],
   ['GET', /^\/admin\/platform-models\/probe$/, '/admin/platform-models/probe'],
   ['POST', /^\/admin\/(service-restart)$/, '/$1'],
+  ['POST', /^\/dag-runs\/([a-zA-Z0-9_-]+)\/cancel$/, '/dag-runs/$1/cancel'],
   ['POST', /^\/(dag-runs|projects|source-audits|session-classify)$/, '/$1'],
   ['GET', /^\/projects\/candidates$/, '/projects/candidates'],
   ['POST', /^\/projects\/(import-candidates|remove)$/, '/projects/$1'],

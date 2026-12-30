@@ -156,6 +156,7 @@ test('Mac device-view：插件市场与手动压缩路由白名单（Spec §3）
   assert.equal(desktopDevicePath('POST', '/api/scheduling-sessions/s1/compact'), '/api/mobile/sessions/s1/compact');
   // URL 编码的会话 id 原样透传（不二次编码，由控制台侧 decodeURIComponent）
   assert.equal(desktopDevicePath('POST', '/api/scheduling-sessions/s%201/compact'), '/api/mobile/sessions/s%201/compact');
+  assert.equal(desktopDevicePath('POST', '/api/dag-runs/dag_123/cancel'), '/api/mobile/dag-runs/dag_123/cancel');
 
   // 方法错配、路径加段、编码穿越、通用插件卸载：绝不放开
   assert.equal(desktopDevicePath('GET', '/api/session-plugins/billion-context/settings'), null);
@@ -167,6 +168,9 @@ test('Mac device-view：插件市场与手动压缩路由白名单（Spec §3）
   assert.equal(desktopDevicePath('POST', '/api/scheduling-sessions/s1/compact/extra'), null);
   assert.equal(desktopDevicePath('POST', '/api/scheduling-sessions/s1%2F..%2Fadmin/compact'), null);
   assert.equal(desktopDevicePath('GET', '/api/session-plugins/marketplace/../../admin/platform-models'), null);
+  assert.equal(desktopDevicePath('GET', '/api/dag-runs/dag_123/cancel'), null);
+  assert.equal(desktopDevicePath('POST', '/api/dag-runs/dag_123/cancel/extra'), null);
+  assert.equal(desktopDevicePath('POST', '/api/dag-runs/dag_123%2Fother/cancel'), null);
   // 既有映射零回归
   assert.equal(desktopDevicePath('GET', '/api/session-plugins'), '/api/mobile/desktop-plugins');
   assert.equal(desktopDevicePath('GET', '/api/session-plugins/scan-local'), '/api/mobile/session-plugins/scan-local');
@@ -220,6 +224,11 @@ test('Mac device-view：插件市场与手动压缩路由白名单（Spec §3）
   await view(new Request('nomoto://console/api/scheduling-sessions/s1/compact', { method: 'POST', headers: json, body: '{}' }));
   assert.equal(calls.at(-1).url, 'https://console.example.com/api/mobile/sessions/s1/compact');
   assert.equal(calls.at(-1).method, 'POST');
+
+  await view(new Request('nomoto://console/api/dag-runs/dag_123/cancel', { method: 'POST', headers: json, body: '{}' }));
+  assert.equal(calls.at(-1).url, 'https://console.example.com/api/mobile/dag-runs/dag_123/cancel');
+  assert.equal(calls.at(-1).method, 'POST');
+  assert.equal(calls.at(-1).headers['x-device-token'], 'dev-token-1');
 
   // 白名单之外：403 拦截且绝不触达控制台
   const before = calls.length;
