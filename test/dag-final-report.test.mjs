@@ -1236,3 +1236,92 @@ test('R6 · #862：终态报告部分轮次缺证据时分别写已上报、官�
   assert.equal(longCtxReport.usage.missingCostRounds, 1);
   assert.doesNotMatch(longCtxReport.usageText, /模型别名 gpt-6\.2-sol 无官价/);
 });
+
+test('#1491 / #864 终态报告续跑路由、已关闭延迟补投、跨项目拒投与未交付约定产物显式列出', async t => {
+  const { runtimeRoot, project } = makeWorkspace(t);
+  const store = createRunStore({ directory: path.join(runtimeRoot, 'dag-runs') });
+  const archive = new SessionArchive(runtimeRoot);
+  const manager = new SchedulingSessionManager({
+    cwd: project,
+    archiveRoot: runtimeRoot,
+    hubScheduling: false,
+    reviewDispatch: false,
+    optChain: false,
+  });
+  t.after(() => manager.dispose());
+
+  const makeLiveRecord = (id, proj, extra = {}) => ({
+    id, kind: 'scheduling', sessionId: id, agent: 'Hub 调度会话', cwd: proj, status: 'idle', project: proj,
+    writableDir: null, continuedFrom: null, continuedTo: null, prompt: '调度', taskTitle: '调度',
+    taskTitleLocked: true, queue: [], interruptRequested: false, stopReason: null, error: null,
+    messages: [], liveText: '', createdAt: '2026-12-30T01:00:00.000Z', updatedAt: '2026-12-30T01:00:00.000Z',
+    artifacts: [], closed: false, ...extra,
+  });
+
+  // 1) 原会话已关闭且无后继 → 不得假报 messageDelivered=true；随后续跑产生 B → 补投落到 B 且 B 产物页有报告
+  const oldSid = '11111111-aaaa-4aaa-8aaa-111111111111';
+  const newSid = '22222222-bbbb-4bbb-8bbb-222222222222';
+  await archive.save({
+    id: oldSid, kind: 'scheduling', project, prompt: '旧调度', messages: [],
+    createdAt: '2026-12-30T01:00:00.000Z', updatedAt: '2026-12-30T01:10:00.000Z',
+    closedAt: '2026-12-30T01:10:00.000Z', endStatus: 'closed',
+  });
+  // 含一个缺失约定交付物（apk/missing.apk 不落盘），验证 #864 未交付项显式列出
+  const root1 = seedRootRun(store, project, {
+    planId: 'plan-1491-retry',
+    sessionId: oldSid,
+    status: 'done',
+    nodes: [
+      { id: 'n1', title: '交付节点', contract: { files: ['src/a.mjs'], artifacts: [{ path: 'apk/missing.apk', purpose: '缺失包' }] } },
+    ],
+    prs: [],
+  });
+  const first = await deliverDagFinalReport({ rootRun: root1, store, config: { root: runtimeRoot }, schedulingSessions: manager });
+  assert.equal(first.messageDelivered, false, '目标会话已关闭且无后继时绝不得假报 messageDelivered=true');
+  assert.match(first.lastDeliveryError || '', /session_closed/);
+
+  // 续跑产生 B（continuedFrom=oldSid, oldSid.continuedTo=newSid）
+  await archive.save({
+    id: oldSid, kind: 'scheduling', project, prompt: '旧调度', messages: [],
+    createdAt: '2026-12-30T01:00:00.000Z', updatedAt: '2026-12-30T01:20:00.000Z',
+    closedAt: '2026-12-30T01:10:00.000Z', endStatus: 'closed', continuedTo: newSid,
+  });
+  const liveB = makeLiveRecord(newSid, project, { continuedFrom: oldSid });
+  manager.sessions.set(newSid, liveB);
+  await archive.save({ ...liveB, endStatus: 'active' });
+
+  const retried = await deliverDagFinalReport({ rootRun: store.getRun(root1.runId), store, config: { root: runtimeRoot }, schedulingSessions: manager });
+  assert.equal(retried.messageDelivered, true, '续跑产生存活后继后补投必须成功');
+  assert.equal(retried.deliveredSessionId, newSid);
+  assert.equal(retried.continuedFrom, oldSid);
+  const deliveredMsg = manager.sessions.get(newSid).messages.at(-1);
+  assert.ok(deliveredMsg.text.includes(root1.runId));
+  assert.match(deliveredMsg.text, /未交付：apk\/missing\.apk/, '#864 缺失约定交付物必须显式列出');
+  assert.equal(deliveredMsg.finalReport.deliveryIncomplete, true);
+  const bArtifacts = await manager.listSessionArtifacts(newSid);
+  assert.ok(bArtifacts.some(f => f.path === retried.reportPath), '续跑后继 B 的产物页也必须挂入终态报告');
+
+  // 2) #1491 真实缺档场景：旧会话档案完全不存在，但新会话带 continuedFrom → 仍投递给新会话
+  const ghostOld = '33333333-cccc-4ccc-8ccc-333333333333';
+  const liveRescue = '44444444-dddd-4ddd-8ddd-444444444444';
+  const rescueRec = makeLiveRecord(liveRescue, project, { continuedFrom: ghostOld });
+  manager.sessions.set(liveRescue, rescueRec);
+  await archive.save({ ...rescueRec, endStatus: 'active' });
+  const root2 = seedRootRun(store, project, { planId: 'plan-1491-missing-old', sessionId: ghostOld, status: 'done', nodes: [{ id: 'a', title: 'A' }], prs: [] });
+  const rescued = await deliverDagFinalReport({ rootRun: root2, store, config: { root: runtimeRoot }, schedulingSessions: manager });
+  assert.equal(rescued.messageDelivered, true);
+  assert.equal(rescued.deliveredSessionId, liveRescue, '旧会话 404 缺档时仍须路由到 continuedFrom 后继');
+  assert.equal(rescued.continuedFrom, ghostOld);
+
+  // 3) 跨项目冻结会话：严禁投递与登记产物，保留错误待重试
+  const foreignSid = '55555555-eeee-4eee-8eee-555555555555';
+  const foreignRec = makeLiveRecord(foreignSid, '/other/unrelated-project');
+  manager.sessions.set(foreignSid, foreignRec);
+  await archive.save({ ...foreignRec, endStatus: 'active' });
+  const root3 = seedRootRun(store, project, { planId: 'plan-1491-cross', sessionId: foreignSid, status: 'done', nodes: [{ id: 'a', title: 'A' }], prs: [] });
+  const cross = await deliverDagFinalReport({ rootRun: root3, store, config: { root: runtimeRoot }, schedulingSessions: manager });
+  assert.equal(cross.artifactsRegistered, false, '跨项目绝不登记产物');
+  assert.equal(cross.messageDelivered, false, '跨项目绝不投递消息');
+  assert.match(cross.lastDeliveryError || '', /cross_project/);
+  assert.equal(manager.sessions.get(foreignSid).messages.length, 0);
+});
