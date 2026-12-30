@@ -9,6 +9,11 @@ export const HUB_SERVER = 'autoloop-hub';
 export const HUB_READ_TOOLS = ['list_rules', 'list_runs', 'list_cards', 'read_console_doc'];
 // 受控写：自愈恢复/暂停/重触发。
 export const HUB_WRITE_TOOLS = ['resume_rule', 'pause_rule', 'run_rule'];
+// 受控取消：取消本调度会话名下归属可证明的根 DAG run（scheduling-cancel 批次 2B）。
+// 独立常量而非并入 HUB_WRITE_TOOLS：保持既有 HUB_WRITE_TOOLS 数组契约不变（外部守卫/清单断言不受影响），
+// 权限裁定时与 HUB_READ_TOOLS/HUB_WRITE_TOOLS 合并放行。仅 scheduling 会话可命中；归属核验由 hub-tools 侧
+// dagCancel 严格状态机把关，此处只放行工具名，不放开任意 shell/HTTP 取消。
+export const HUB_CANCEL_TOOLS = ['cancel_dag_run'];
 
 // 普通会话允许直推的分支前缀；其余（main/master/release/裸 HEAD/tag 等）一律拒绝。
 // rework/ 是 PR 返工分支命名（2026-12-26 补：返工 worker 被要求 push 原分支，此前漏在预授权外）。
@@ -691,7 +696,7 @@ export function decideByKind({ kind, params, known, workspace, writableDir, trus
   const hasCommand = rawInput && typeof rawInput === 'object' && rawInput.command != null && rawInput.command !== '';
   const mcp = hasCommand ? null : /^mcp\.([^.\s]+)\.(\S+)$/.exec(text(call.title));
   if (mcp) {
-    if (kind === 'scheduling' && mcp[1] === HUB_SERVER && [...HUB_READ_TOOLS, ...HUB_WRITE_TOOLS].includes(mcp[2])) return result(permit(`Hub 工具 ${mcp[2]}`));
+    if (kind === 'scheduling' && mcp[1] === HUB_SERVER && [...HUB_READ_TOOLS, ...HUB_WRITE_TOOLS, ...HUB_CANCEL_TOOLS].includes(mcp[2])) return result(permit(`Hub 工具 ${mcp[2]}`));
     // 2026-12-04 主人定：MCP 服务由主人自己在平台侧配置，普通/设计会话调用直接放行
     // （与已自动放行的本地命令同一信任级——shell 本就能做到 MCP 能做的任何事），不再逐次出确认卡。
     return result(kind === 'scheduling' ? deny(`${kind} 会话不允许 MCP 工具 ${mcp[1]}.${mcp[2]}`) : permit(`MCP 工具 ${mcp[1]}.${mcp[2]}`));

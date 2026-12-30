@@ -209,6 +209,22 @@ test('dag.create 成功后写幂等标记，重复同事件不重复创建', asy
   assert.equal(again.skipped[0].reason, '已处理（幂等）');
 });
 
+// #1512 scheduling-cancel：dag.cancel 只允许走 scripts/sched-action.mjs 的 subject 绑定扩展入口（PR #1534）。
+// src 级白名单若直接放开 dag.cancel，会绕过「事件 subject 必须精确绑定活动同项目调度会话」的归属校验。
+test('dag.cancel 不在 src 动作白名单：src 级执行器拒绝，取消只能经 subject 绑定的扩展入口', async () => {
+  assert.ok(!ACTION_TYPES.includes('dag.cancel'), 'src 白名单不得直接开放 dag.cancel');
+  const { CANCEL_DAG_ACTION, EXTENDED_ACTION_TYPES } = await import('../scripts/sched-action.mjs');
+  assert.equal(CANCEL_DAG_ACTION, 'dag.cancel');
+  assert.ok(EXTENDED_ACTION_TYPES.includes('dag.cancel'), '扩展白名单必须含 dag.cancel');
+  const { root, context } = fixture([{ action: 'dag.cancel', runId: 'r1' }]);
+  const out = await runSchedActions({
+    context, root, rules: RULES, hub: async () => ({}),
+    fetch: async () => { throw new Error('src 级不得调用控制台取消端点'); },
+  });
+  assert.equal(out.processed, 0, 'dag.cancel 不得在 src 级被执行');
+  assert.equal(out.skipped[0].reason, '不在动作白名单');
+});
+
 // 202 = 控制台已在后台创建（设计预检耗时长）：算成功受理，不触发 Hub 重派。
 test('consoleFetch 把 202 当作已受理返回，不抛错', async () => {
   const { createServer } = await import('node:http');

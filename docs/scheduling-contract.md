@@ -470,3 +470,12 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
 - **审阅僵死活性判定（#823）**：
   - 审阅僵死默认阈值放宽至 `DEFAULT_STUCK_REVIEW_MS = 45` 分钟（覆盖全量单测、浏览器回归套件与 CI 核验耗时），支持 `PR_REVIEW_STUCK_MS` 环境变量覆盖；静默窗口 `DEFAULT_REVIEW_SILENCE_MS = 15` 分钟（与 `dag-stall` `WORKER_ACTIVITY_WINDOW_MS` 一致），支持 `PR_REVIEW_SILENCE_MS` 覆盖。
   - 接单超过阈值后，不再仅凭时长取消，须同时满足「Hub run 无心跳且 `worker/runs/<runId>-<attempt>/` 无输出增长超过静默窗」或「worker 进程 PID 已不存在」才执行取消、释放占位与重投；连续僵死重试上限（2 次）与升级唤醒文案维持不变。
+
+## 21. 调度会话受控取消 DAG run（2026-12-30，主人授权）
+
+背景与现场根因：调度会话曾尝试直接 `curl` 控制台 `POST /api/dag-runs/<runId>/cancel` 取消自己名下卡死的根 DAG run，被权限矩阵拦截。根因是调度会话权限矩阵禁止任意 shell / curl / URL 网络请求（见「通道-写意图契约校验」与「当前实现与运行时能力的边界」），任何指向控制台 API 的任意 URL 出口都不对白名单外的调度会话开放，因此「直接 curl 控制台」这条路被设计性封死，而非配置遗漏。
+
+- **授权口径（2026-12-30 主人定）**：主人明确授权调度会话自行取消**其负责项目**的 DAG run，单次取消不再向主人重新弹窗/询问。该授权只免除逐次人工确认，**不移除**设备认证（owner key 仍只走受控 Hub 通道）、主体归属核验（会话绑定与 run 归属证明）与审计留痕；取消动作本身仍须走下述受控入口，禁止以任意 URL / curl 绕过。
+- **受控入口 1：回执事件 `sched.command`（`action: "dag.cancel"`）**：调度会话在回执中投递 `sched.command` 事件，由 `scripts/sched-action.mjs` 的 `dagCancel` 处理——绑定 `scheduling:<session-id>` 会话、核验 run 为根 run 且项目一致、要求 `publish.authorizationBasis.sessionId` 等于该会话（归属证明），随后固定调用 `POST /api/dag-runs/<runId>/cancel`（默认受控 consoleFetch 通道，绝不开放任意 URL），并写幂等标记与审计日志。`dag.cancel` 只存在于 `scripts/sched-action.mjs`，不进入 `src/sched-action.mjs` 的 `ACTION_TYPES`（守卫测试锁定）。
+- **受控入口 2：`autoloop-hub` MCP 工具 `cancel_dag_run`**：会话绑定 `autoloop-hub` MCP 时可直接调用 `cancel_dag_run`（入参仅 `runId` 与可选 `reason`），复用与入口 1 完全相同的 `dagCancel` 归属核验、固定通道与审计。权限门控：`src/session-permission.mjs` 的 `HUB_CANCEL_TOOLS`（`['cancel_dag_run']`）仅对 `kind === 'scheduling'` 且 MCP server 为 `autoloop-hub` 的会话放行；`tools/list` 另做最小权限门控——仅在存在可信调度会话绑定（服务端注入的 `deps.sessionId` 或受控父进程注入的 `AGENT_AUTOLOOP_SESSION_ID`）时才暴露 `cancel_dag_run`，无绑定的默认 stdio 进程只列出原有 7 个工具，且直接调用仍 fail-closed 拒绝。调用方在工具参数里塞 `sessionId` / `root` / `url` 等覆盖可信上下文的字段一律拒绝。
+- **失败与状态机边界（fail-closed）**：无法证明归属（`authorizationBasis.sessionId` 不匹配或会话记录缺失）、目标非根 run、跨项目、会话非活跃（`endStatus !== 'active'` 或不存在）、`runId` 非法（不匹配 `[A-Za-z0-9_-]{1,128}`，含路径穿越与任意 URL）一律拒绝，绝不落控制台。保留既有 `cancelling` / `cancelled` 状态机口径：已受理（`publish.cancelRequested`）未终结报 `cancelling`，终态报 `cancelled`；重复取消幂等返回成功与真实状态；控制台超时 / 5xx / 网络故障绝不报成功（抛错并留审计行）；进程重启后由 run store 幂等标记与控制台状态机恢复/回收，不产生重复取消副作用。
