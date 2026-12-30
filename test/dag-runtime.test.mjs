@@ -45,6 +45,20 @@ test('hub.dispatch 走 POST /v1/events，事件 id 由 runId 决定（幂等）'
   await assert.rejects(() => createHubAdapter({ config: {}, request: recorder({ 'POST /v1/events': {} }).request }).dispatch({ run, slot: 1, worktree: '/w', branch: 'b', prompt: 'p' }), /未确认/);
 });
 
+test('hub.dispatch：Hub 路由按项目根匹配，worker 启动目录必须是控制器分配的槽位 worktree', async () => {
+  const { calls, request } = recorder({ 'POST /v1/events': { event: 43, routed: ['dag worker'] } });
+  const project = '/projects/reliability';
+  const worktree = '/mirrors/reliability/.worktrees/dag-r1-slot-2';
+  const hub = createHubAdapter({ config: {}, request, project });
+
+  await hub.dispatch({ run: { ...run, project }, slot: 2, worktree, branch: 'fix/node', expectedAdvanceId: 'e2', prompt: 'p' });
+
+  assert.equal(calls[0].body.type, 'dag.reliability.dev', '规则类型仍按登记项目根路由');
+  const detail = JSON.parse(calls[0].body.detail);
+  assert.equal(detail.project, project, '登记项目身份供 Hub 路由和 DAG 授权校验使用');
+  assert.equal(detail.worktree, worktree, 'worker 启动目录由受信任的槽位 worktree 单独传递');
+});
+
 test('hub.dispatch：提示超 4000 字符不截断，全文落盘、事件正文只放读取路径', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'dag-spill-'));
   const { calls, request } = recorder({ 'POST /v1/events': { event: 7 } });
