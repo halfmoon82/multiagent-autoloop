@@ -20,6 +20,8 @@ import { fileURLToPath } from 'node:url';
 export const REVIEW_RULE = 'PR独立审阅';
 export const REWORK_RULE = 'PR返工';
 export const MAX_REVIEW_ROUNDS = 3;
+// 同一 head 上显式请求重审的次数上限（#1499）：超过就必须人工介入，不允许无限自动重审。
+export const MAX_SAME_HEAD_REREVIEWS = 3;
 export const CANONICAL_NOMOTO_REPO = 'halfmoon82/nomoto';
 export const LEGACY_NOMOTO_REPO = 'halfmoon82/multiagent-autoloop';
 export const NOMOTO_REPO_ALIASES = Object.freeze([CANONICAL_NOMOTO_REPO, LEGACY_NOMOTO_REPO]);
@@ -43,6 +45,13 @@ export function nextPrTier(tier) {
 function normalizeEscalationRound(value) {
   const num = Number(value);
   return Number.isSafeInteger(num) && num > 0 ? num : 0;
+}
+// 同 head 重审轮次归一：非法/<=0 归 0，正数向下取整（不静默吞错——上限校验由 buildReviewRequest 显式抛出）。
+export function normalizeRereviewRound(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  const floored = Math.floor(num);
+  return floored > 0 ? floored : 0;
 }
 
 const sha = text => createHash('sha256').update(String(text)).digest('hex').slice(0, 12);
@@ -147,27 +156,40 @@ export function parsePrCreate(command) {
   return null;
 }
 
-/** 审阅请求事件 ID：同一 PR 同一提交同升档轮次只投一次（Hub 对重复 id 幂等去重；升档轮次 >0 时纳入轮次防去重）。 */
-export function reviewRequestId({ repo, pr, head, escalationRound = 0 }) {
+/**
+ * 审阅请求事件 ID：同一 PR 同一提交同升档轮次只投一次（Hub 对重复 id 幂等去重；升档轮次 >0 时纳入轮次防去重）。
+ * rereviewRound >0 时追加 `:r<轮次>`（#1499 同 head 显式重审生成新幂等 ID）；普通重复投递（两者均 0）保持原格式继续去重。
+ */
+export function reviewRequestId({ repo, pr, head, escalationRound = 0, rereviewRound = 0 }) {
   const normalized = canonicalizeRepo(repo) || String(repo ?? '');
   const base = `console:pr-review:${normalized.replace(/[^A-Za-z0-9._-]/g, '_')}:${pr}:${sha(head || '')}`;
   const esc = normalizeEscalationRound(escalationRound);
-  return esc > 0 ? `${base}:esc-${esc}` : base;
+  const rr = normalizeRereviewRound(rereviewRound);
+  let id = base;
+  if (esc > 0) id += `:esc-${esc}`;
+  if (rr > 0) id += `:r${rr}`;
+  return id;
 }
 
 /**
  * 审阅请求的 Hub 事件：subject=pr-<号>（规则提示词按它找 PR），detail 带 pr/branch/author 会话、minTier 与 escalationRound，
  * 供审阅分档路由与结论回传。type 沿用规则已有的触发类型 chain.pr.review。
  */
-export function buildReviewRequest({ repo, pr, branch, headSha = '', session = null, project = null, round = 1, minTier = 'light', escalationRound = 0, type = 'chain.pr.review', subject = null, priorReview = null, overLimit = false } = {}) {
+export function buildReviewRequest({ repo, pr, branch, headSha = '', session = null, project = null, round = 1, minTier = 'light', escalationRound = 0, rereviewRound = 0, rereviewReason = null, type = 'chain.pr.review', subject = null, priorReview = null, overLimit = false } = {}) {
   if (!Number.isSafeInteger(Number(pr)) || Number(pr) <= 0) throw new Error('缺少有效的 PR 号');
   const literalRepo = String(repo ?? '').trim();
   const canonical = canonicalizeRepo(literalRepo);
   if (!canonical) throw new Error('缺少有效的仓库 owner/name');
   const effectiveMinTier = normalizePrTier(minTier, 'light');
   const effectiveEscalationRound = normalizeEscalationRound(escalationRound);
+  const effectiveRereviewRound = normalizeRereviewRound(rereviewRound);
+  if (effectiveRereviewRound > MAX_SAME_HEAD_REREVIEWS) {
+    const error = new Error(`同 head 重审轮次超过上限 ${MAX_SAME_HEAD_REREVIEWS}（收到 ${effectiveRereviewRound}），请人工介入而非继续自动重审`);
+    error.code = 'REREVIEW_LIMIT_EXCEEDED';
+    throw error;
+  }
   return {
-    id: reviewRequestId({ repo: canonical, pr: Number(pr), head: headSha, escalationRound: effectiveEscalationRound }),
+    id: reviewRequestId({ repo: canonical, pr: Number(pr), head: headSha, escalationRound: effectiveEscalationRound, rereviewRound: effectiveRereviewRound }),
     type,
     subject: subject || `pr-${Number(pr)}`,
     summary: clip(overLimit
@@ -185,6 +207,8 @@ export function buildReviewRequest({ repo, pr, branch, headSha = '', session = n
       round,
       minTier: effectiveMinTier,
       escalationRound: effectiveEscalationRound,
+      ...(effectiveRereviewRound > 0 ? { rereviewRound: effectiveRereviewRound } : {}),
+      ...(rereviewReason ? { rereviewReason: String(rereviewReason) } : {}),
       ...(overLimit ? { overLimit: true } : {}),
       ...(priorReview && typeof priorReview === 'object' ? { priorReview } : {}),
     }),
@@ -297,6 +321,27 @@ export function parseReviewVerdict(summary) {
   const tail = verdictAtTail(text.replace(TRAILING_RECEIPT, '').trim());
   if (tail) return tail;
   return { kind: 'unknown', line: first };
+}
+
+/**
+ * 输出是否只有对齐门卡片、没有任何实质结论（#1499）：去除空白后每个非空行都以 `[对齐门]` 开头，
+ * 且行内没有粘着结论记号（run 67180 那类「卡片+结论粘成一行」不算 only）。这类输出不是审阅结论。
+ */
+export function isAlignmentGateOnlySummary(text) {
+  const lines = String(text ?? '').split(/\r?\n/).map(part => part.trim()).filter(Boolean);
+  if (!lines.length) return false;
+  return lines.every(line => /^\[对齐门\]/.test(line) && !/VERDICT|MERGED:|REWORK[-—]/i.test(line));
+}
+
+// 等待 CI 的表述（#1504）：末尾行明确在等 CI 且全文没有可识别的终态结论时才算「等待中」。
+const WAITING_CI_RE = /(waiting\s+(?:for|on)\s+ci\b|等待\s*CI|CI\s*(?:尚未|还没|仍未)(?:完成|跑完)|CI\s*尚未完成)/i;
+export function isWaitingForCiSummary(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return false;
+  // 已有任何终态结论（含 MERGED/VERDICT/REWORK/BLOCKED 等）就不再是纯等待。
+  if (parseReviewVerdict(raw).kind !== 'unknown') return false;
+  // 尾部或正文明确表示在等 CI（前提是无终态结论，避免把「等 CI 之前的过程播报」当成结论盖过真判定）。
+  return WAITING_CI_RE.test(raw);
 }
 
 /** 输出尾部片段（认不出结论时随回传附上，便于判断模型到底说了什么）。 */
