@@ -768,21 +768,25 @@ test('#1381 & #1491 后台 202 建链失败唤醒：孤儿会话先补建活动�
   t.after(() => manager.dispose());
   assert.equal(manager.sessions.has(orphanId), false, '前提：孤儿会话不在活动列表');
 
-  // 让后台 202 建链在 mirror/create 阶段抛出带 git 子命令、退出码与凭据的错误
-  let releaseFail;
-  const failGate = new Promise(resolve => { releaseFail = resolve; });
-  // 用 async readRuns 延迟触发 202 后台路径
-  const origReadRuns = store.readRuns.bind(store);
+  // 让后台 202 建链在 create 阶段挂起，202 返回后再抛出带 git 子命令、退出码与凭据的错误。
+  // 注意：注入的 store.readRuns 不算「后改的 customReadRuns」（readAllRuns 走目录缓存），
+  // 靠 readRuns 拖时间会变成和 dagCreateWaitMs 的竞速（CI 上创建先失败就丢了 202）；
+  // 这里让 createRun 成功返回、updateRun 挂起，创建必然停在 202 之后。
+  let rejectCreate = null;
   const slowStore = {
     ...store,
     directory: store.directory,
     listRuns: () => store.listRuns(),
-    readRuns: async () => { await failGate; return origReadRuns(); },
-    createRun: () => {
-      const err = new Error('Command failed: git -c http.extraheader=AUTHORIZATION:secret123 fetch https://u:ghp_SecretToken9999999@github.com/org/repo.git');
-      err.code = 128;
-      throw err;
-    },
+    createRun: () => ({ runId: 'dagrun-bgfail-1381' }),
+    // 到 create 阶段才建挂起的 promise 并接好拒绝处理，避免 202 之前先 reject 成未处理拒绝
+    updateRun: () => new Promise((_, reject) => { rejectCreate = reject; }),
+  };
+  const waitUntil = async (check, label) => {
+    const end = Date.now() + 3000;
+    while (!check()) {
+      if (Date.now() > end) throw new Error(`等待超时：${label}`);
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
   };
   const bgService = createDagService({
     root: base,
@@ -798,7 +802,10 @@ test('#1381 & #1491 后台 202 建链失败唤醒：孤儿会话先补建活动�
     postSchedulingEvent: async ev => { postedEvents.push(ev); },
   }, body, project);
   assert.equal(r202.status, 202);
-  releaseFail();
+  await waitUntil(() => rejectCreate, '后台创建进入 create 阶段');
+  const createError = new Error('Command failed: git -c http.extraheader=AUTHORIZATION:secret123 fetch https://u:ghp_SecretToken9999999@github.com/org/repo.git');
+  createError.code = 128;
+  rejectCreate(createError);
   const deadline = Date.now() + 3000;
   while (postedEvents.length === 0 && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 20));
@@ -835,22 +842,24 @@ test('#1381 & #1491 后台 202 建链失败唤醒：孤儿会话先补建活动�
   }));
 
   const contEvents = [];
-  let releaseCont;
-  const contGate = new Promise(resolve => { releaseCont = resolve; });
+  let rejectContCreate = null;
   const contStore = {
     ...store, directory: path.join(base, 'dag-runs-cont'),
-    listRuns: () => [], readRuns: async () => { await contGate; return []; },
-    createRun: () => { throw new Error('mirror sync error'); },
+    listRuns: () => [],
+    createRun: () => ({ runId: 'dagrun-cont-1491' }),
+    updateRun: () => new Promise((_, reject) => { rejectContCreate = reject; }),
   };
   const contService = createDagService({
     root: base, store: contStore, schedulingSessions: manager,
     postSchedulingEvent: async ev => { contEvents.push(ev); }, log() {},
   });
-  await createDagBounded({
+  const contBounded = await createDagBounded({
     root: base, dagService: contService, dagCreateWaitMs: 10,
     schedulingSessions: manager, postSchedulingEvent: async ev => { contEvents.push(ev); },
   }, { ...payload(), authorizationBasis: { sessionId: contOld } }, project);
-  releaseCont();
+  assert.equal(contBounded.status, 202);
+  await waitUntil(() => rejectContCreate, '续跑用例进入 create 阶段');
+  rejectContCreate(new Error('mirror sync error'));
   const contDeadline = Date.now() + 3000;
   while (contEvents.length === 0 && Date.now() < contDeadline) {
     await new Promise(resolve => setTimeout(resolve, 20));
@@ -861,22 +870,24 @@ test('#1381 & #1491 后台 202 建链失败唤醒：孤儿会话先补建活动�
 
   // 跨项目 preferredSessionId → 绝不向他项目投递
   const crossEvents = [];
-  let releaseCross;
-  const crossGate = new Promise(resolve => { releaseCross = resolve; });
+  let rejectCrossCreate = null;
   const crossStore = {
     ...store, directory: path.join(base, 'dag-runs-cross'),
-    listRuns: () => [], readRuns: async () => { await crossGate; return []; },
-    createRun: () => { throw new Error('mirror sync error'); },
+    listRuns: () => [],
+    createRun: () => ({ runId: 'dagrun-cross-1491' }),
+    updateRun: () => new Promise((_, reject) => { rejectCrossCreate = reject; }),
   };
   const crossService = createDagService({
     root: base, store: crossStore, schedulingSessions: manager,
     postSchedulingEvent: async ev => { crossEvents.push(ev); }, log() {},
   });
-  await createDagBounded({
+  const crossBounded = await createDagBounded({
     root: base, dagService: crossService, dagCreateWaitMs: 10,
     schedulingSessions: manager, postSchedulingEvent: async ev => { crossEvents.push(ev); },
   }, { ...payload(), authorizationBasis: { sessionId: foreignSid } }, project);
-  releaseCross();
+  assert.equal(crossBounded.status, 202);
+  await waitUntil(() => rejectCrossCreate, '跨项目用例进入 create 阶段');
+  rejectCrossCreate(new Error('mirror sync error'));
   await new Promise(resolve => setTimeout(resolve, 120));
   assert.equal(crossEvents.length, 0, '跨项目 preferredSessionId 必须拒绝唤醒，不得跨项目投递');
 });
