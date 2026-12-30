@@ -4,7 +4,8 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } fro
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  ACTION_TYPES, DISABLED_ACTIONS, MAX_ACTIONS_PER_ROUND, actionKey, assertRuleAllowed, main, parseActions, runSchedActions,
+  ACTION_TYPES, DISABLED_ACTIONS, MAX_ACTIONS_PER_ROUND, actionKey, assertRuleAllowed, cancelEndpoint, main,
+  parseActions, parseSchedulingSubject, runSchedActions, validateCancelRunId,
 } from '../src/sched-action.mjs';
 
 const NOW = new Date('2026-11-19T10:00:00+08:00');
@@ -220,4 +221,26 @@ test('consoleFetch 把 202 当作已受理返回，不抛错', async () => {
     assert.equal(result.accepted, true);
     assert.equal(result.creating, true);
   } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+// dag.cancel（#1512）src 层纯静态守卫：runId 白名单、会话主体解析、固定取消端点。
+test('validateCancelRunId trims and enforces the runId whitelist, rejecting arbitrary paths', () => {
+  assert.equal(validateCancelRunId('  run-123_A  '), 'run-123_A');
+  for (const bad of ['', '   ', '../rules', 'a/b', 'a?b', 'run id', 'x'.repeat(129), 'run%00']) {
+    assert.throws(() => validateCancelRunId(bad), /invalid runId/, `must reject ${JSON.stringify(bad)}`);
+  }
+});
+
+test('parseSchedulingSubject extracts scheduling session id only for a valid subject', () => {
+  assert.equal(parseSchedulingSubject('scheduling:abc-123'), 'abc-123');
+  assert.equal(parseSchedulingSubject('  scheduling:abc-123  '), 'abc-123');
+  for (const bad of [undefined, '', 'none', 'scheduling:none', 'scheduling:', 'dag:unbound', 'scheduling:a b', 'scheduling:' + 'x'.repeat(129)]) {
+    assert.equal(parseSchedulingSubject(bad), null, `must reject ${JSON.stringify(bad)}`);
+  }
+});
+
+test('cancelEndpoint builds the fixed console path from a validated runId and rejects injection', () => {
+  assert.equal(cancelEndpoint('run-9'), '/api/dag-runs/run-9/cancel');
+  assert.throws(() => cancelEndpoint('../escape'), /invalid runId/);
+  assert.throws(() => cancelEndpoint(''), /invalid runId/);
 });
