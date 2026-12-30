@@ -264,8 +264,8 @@ function writeError(res, error) {
       ...(error.remote !== undefined ? { remote: error.remote } : {}),
     }
     : {};
-  // 插件与上下文压缩错误保留稳定 code（与网页端 /api/session-plugins、/compact 同口径），供 App 分类展示。
-  const typedCode = (error instanceof SessionPluginError || error instanceof SessionContextError) && error.code ? { code: error.code } : {};
+  // 插件、上下文压缩与 DAG 服务错误保留稳定 code（与网页端同口径），供远端客户端分类展示。
+  const typedCode = (error instanceof SessionPluginError || error instanceof SessionContextError || error instanceof DagServiceError) && error.code ? { code: error.code } : {};
   jsonResponse(res, status, { error: error instanceof WriteError ? error.message : passthrough || (SAFE_ERRORS[status] || '操作暂时不可用，请稍后重试'), ...projectFields, ...typedCode });
 }
 
@@ -843,7 +843,7 @@ async function dagRunCreateRoute(res, ctx, body, req) {
   let outcome;
   try { outcome = await createDagBounded(ctx.config, payload, known.path); } catch (error) { auditFailure(ctx, req, 'dag.create', fields); throw error; }
   audit(ctx, req, 'dag.create', fields);
-  jsonResponse(res, outcome.status, outcome.body);
+  jsonResponse(res, outcome.status, { ...outcome.body, sourceDeviceId: ctx.device.id });
 }
 
 // 取消 DAG 运行：复用网页 /api/dag-runs/:id/cancel 同一 dagService.cancel；

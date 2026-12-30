@@ -149,6 +149,35 @@ function lowerCaseHeaders(raw?: Record<string, string>): Record<string, string> 
   return out;
 }
 
+// 与 desktop/src/device-view.mjs describeUnavailableOperation 同口径的不可用操作分类。
+export function describeUnavailableOperation(method: string, pathname: string): string {
+  const verb = String(method ?? 'GET').toUpperCase();
+  if (verb === 'POST' && /^\/api\/dag-runs\/[^/]+(?:\/slots\/[^/]+)?\/slot-release$/.test(pathname)) {
+    return '释放槽位属于高风险操作，仅限本机控制台浏览器完成';
+  }
+  if (verb === 'POST' && /^\/api\/dag-runs\/[^/]+\/revive$/.test(pathname)) {
+    return '复活失败节点属于高风险操作，仅限本机控制台浏览器完成';
+  }
+  if (verb === 'POST' && /^\/api\/dag-runs\/[^/]+\/reconcile-delivery$/.test(pathname)) {
+    return '外部交付对账仅限本机控制台浏览器完成';
+  }
+  if (pathname === '/api/devices' || pathname.startsWith('/api/devices/')) {
+    return '设备绑定与授权管理仅限本机控制台浏览器完成';
+  }
+  if (verb === 'POST' && /^\/api\/scheduling-sessions\/[^/]+\/mission\/reconcile$/.test(pathname)) {
+    return '会话主线外部对账仅限本机控制台浏览器完成';
+  }
+  if (verb === 'POST' && /^\/api\/runs\/[^/]+\/cancel$/.test(pathname)) {
+    return '取消单次执行记录仅限本机控制台浏览器完成';
+  }
+  return '此操作需要在控制台浏览器中完成';
+}
+
+function isTimeoutForwardError(err: Object): boolean {
+  const text = String(err ?? '');
+  return /AbortError|TimeoutError|timed?\s*out|ETIMEDOUT|RESPONSE_STREAM_ERROR/i.test(text);
+}
+
 // 与 desktop/src/device-view.mjs desktopDevicePath 完全同构的设备白名单映射，硬拦截 /api/devices 等管理路由。
 export function harmonyDevicePath(method: string, pathname: string): string | null {
   if (!pathname.startsWith('/api/') || /%2f|%5c|%25/i.test(pathname)) return null;
@@ -881,7 +910,7 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
 
       const remote = harmonyDevicePath(method, pathname);
       if (!remote) {
-        return jsonReply(403, '此操作需要在控制台浏览器中完成');
+        return jsonReply(403, describeUnavailableOperation(method, pathname), 'REMOTE_OPERATION_UNAVAILABLE');
       }
       const opAuth = matchOperationAuthRule(method, pathname);
       if (opAuth !== null) {
@@ -942,6 +971,8 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
       }
 
       const startingAudit = method === 'POST' && pathname === '/api/source-audits';
+      const creatingDag = method === 'POST' && pathname === '/api/dag-runs';
+      const cancellingDag = method === 'POST' && /^\/api\/dag-runs\/[a-zA-Z0-9_-]+\/cancel$/.test(pathname);
       const isMessageSend = method === 'POST' && /^\/api\/scheduling-sessions\/[^/]+\/messages$/.test(pathname);
       const outHeaders: Record<string, string> = {
         'x-device-token': token,
@@ -1003,7 +1034,7 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
           bodyBytes: method === 'HEAD' ? null : upstream.bodyBytes,
         };
         return apiRes;
-      } catch {
+      } catch (err) {
         if (isMessageSend || opAuth !== null) {
           await fireHaptic('error');
         }
@@ -1012,6 +1043,20 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
             502,
             '控制台响应超时，体检可能已在后台开始，请在列表里查看',
             'SOURCE_AUDIT_START_UNCERTAIN',
+          );
+        }
+        if (creatingDag && isTimeoutForwardError(err as Object)) {
+          return jsonReply(
+            502,
+            '控制台响应超时或连接中断，DAG 创建可能已在后台进行，请先刷新运行列表核实，避免重复提交',
+            'DAG_CREATE_UNCERTAIN',
+          );
+        }
+        if (cancellingDag && isTimeoutForwardError(err as Object)) {
+          return jsonReply(
+            502,
+            '控制台响应超时或连接中断，取消请求可能已送达，请刷新运行详情核实（可安全重试）',
+            'DAG_CANCEL_UNCERTAIN',
           );
         }
         return jsonReply(502, '无法连接控制台设备接口');
