@@ -1,0 +1,16 @@
+{
+  "schema": 2,
+  "designId": "2026-12-30-scheduling-reliability",
+  "verifierPath": "docs/design/2026-12-30-scheduling-reliability/verifier.mjs",
+  "fallbackVerifierPath": "docs/design/2026-12-30-scheduling-reliability/fallback.mjs",
+  "artifacts": [
+    {"path":"docs/2026-12-30-scheduling-reliability-design.html","sha256":"9d772d5f6745acbc43c1ec361db6566eb048cf486f89e7f858884da8cafec08a"},
+    {"path":"docs/2026-12-30-scheduling-reliability-design.pdf","sha256":"e4c0feab4d315df64f36a0ce8054c6df75ebac0de2cf86dd57f41f199a005899"},
+    {"path":"docs/design/2026-12-30-scheduling-reliability/verifier.mjs","sha256":"64d76f00a88497fc2a0cc009a5dc6da7791c2498f65fe93bb73d09db7b5d0030"},
+    {"path":"docs/design/2026-12-30-scheduling-reliability/fallback.mjs","sha256":"aad1b2660cb04f053aff75e270102975b52c98fc10937b25f6afc907d52a9387"}
+  ],
+  "surfaces": [
+    {"id":"remote-operations","route":"remote-client","change":"modify","comparisonPath":"docs/2026-12-30-scheduling-reliability-design.html","referencePaths":["docs/2026-12-30-scheduling-reliability-design.html"],"viewports":["1440x900","390x844"],"states":["ready","failure"],"interactions":["cancel-run"]},
+    {"id":"capacity-and-mission","route":"overview","change":"modify","comparisonPath":"docs/2026-12-30-scheduling-reliability-design.html","referencePaths":["docs/2026-12-30-scheduling-reliability-design.html"],"viewports":["1440x900","390x844"],"states":["active","serial-wait","unknown"],"interactions":[]}
+  ]
+}

@@ -1,6 +1,6 @@
 # 调度可靠性与容量利用事项
 
-产品范围见 [PRD](2026-12-30-scheduling-reliability-capacity-prd.md)，技术边界见 [Spec](2026-12-30-scheduling-reliability-spec.md)，节点与依赖见 [DAG](dag-plans/2026-12-30-scheduling-reliability.json)。GitHub Epic [#1507](https://github.com/halfmoon82/multiagent-autoloop/issues/1507)。用户已确认 PRD；界面设计另需确认。每节点的详细输入、输出、失败行为、验收与文件范围以 DAG 机器合同为准。
+产品范围见 [PRD](2026-12-30-scheduling-reliability-capacity-prd.md)，技术边界见 [Spec](2026-12-30-scheduling-reliability-spec.md)，节点与依赖见 [DAG](dag-plans/2026-12-30-scheduling-reliability.json)。GitHub Epic [#1507](https://github.com/halfmoon82/multiagent-autoloop/issues/1507)。用户已确认 PRD 和界面设计。每节点的详细输入、输出、失败行为、验收与文件范围以 DAG 机器合同为准。
 
 | 节点 | 内容 | 依赖 |
 | --- | --- | --- |

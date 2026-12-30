@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "designDigest": "679a5c23a1646cb2c99890f408542af1aff47abd0a801c904f1bb65618af77f1",
+  "confirmedAt": "2026-12-30T01:15:33.000Z",
+  "confirmedBy": "主人",
+  "decisionRef": "console-session:abd6ebae-3dbd-48d5-97a0-eba6a13c1504 2026-12-30 确认设计稿并要求创建 DAG",
+  "note": "批准设计稿展示的改动范围；实际界面与交互需按节点合同验证。"
+}

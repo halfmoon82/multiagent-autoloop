@@ -1,6 +1,6 @@
 # 调度可靠性与容量利用技术规格
 
-状态：产品 PRD 已确认，远端接线和调度取消已追加；UI 设计未确认，当前计划不得创建运行。需求与验收以 `docs/2026-12-30-scheduling-reliability-capacity-prd.md` 为准。节点合同与拓扑以 `docs/dag-plans/2026-12-30-scheduling-reliability.json` 为准。
+状态：产品 PRD 与 UI 设计均已确认，远端接线和调度取消已追加。需求与验收以 `docs/2026-12-30-scheduling-reliability-capacity-prd.md` 为准。节点合同与拓扑以 `docs/dag-plans/2026-12-30-scheduling-reliability.json` 为准。
 
 ## 证据与边界
 
@@ -22,3 +22,9 @@
 ## 测试与交付
 
 各节点先添加失败回归，再最小实现；只使用假 Hub、临时目录和独立 worktree。纯后端至少 `npm test`；有 UI 或安全响应头同时 `npm run test:browser`；Mac 路由还需 `npm --prefix desktop test` 和端到端假设备鉴权测试。记录实际测试数量、未覆盖条件与运行版本。先分支 PR 和独立审阅，不直推 main；不得修改真实规则、服务、部署或发布。节点交付后回写并关闭对应 Issue，整合审阅只读且依赖所有业务节点。
+
+## 已批准设计的实施证据（2026-12-30）
+
+设计清单及批准记录位于 `docs/design/2026-12-30-scheduling-reliability/`。`remote-connectivity` 创建 `test/scheduling-design-evidence.mjs`，`capacity-ui` 在其基础上扩展。调用方式为 `node test/scheduling-design-evidence.mjs <nodeId> <evidenceDir>`；标准输出只返回 JSON：`{ok, checks, captures}`。从实际实现启动测试环境并采集清单中对应 surface 的每个 viewport/state 截图，截图文件写入 evidenceDir；每项 capture 包含 `path`、`surfaceId`、`viewport`、`state`，每项交互检查包含 `kind: "interaction"`、`id`、`surfaceId` 和布尔 `ok`。检查必须覆盖批准的页面内容和交互，禁止以参考稿复制品代替实现截图；无法采集或核验时返回失败。备用采集仅保存批准参考并明确标记实现未验证，不能作为发布通过证据。
+
+创建前 smoke 中交互检查的 `ok: true` 仅表示批准参考可供检查，并不表示实现交互已通过；实现交互必须由节点的真实证据采集器单独验证。
