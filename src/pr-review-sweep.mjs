@@ -1818,8 +1818,8 @@ export function createPrReviewSweeper({
                   holder,
                   runId: null,
                   attempt: null,
-                  runState: trigger === 'stuck-cancel' ? 'stuck-cancelled' : (trigger === 'escalate' ? 'escalated' : 'unparsed-idle'),
-                  trigger: trigger === 'stuck-cancel' ? 'stuck-cancel' : (trigger === 'escalate' ? 'escalate' : 'unparsed-verdict'),
+                  runState: trigger === 'stuck-cancel' ? 'stuck-cancelled' : (trigger === 'escalate' ? 'escalated' : (trigger === 'terminal-run' ? 'terminal-idle' : 'unparsed-idle')),
+                  trigger: trigger === 'stuck-cancel' ? 'stuck-cancel' : (trigger === 'escalate' ? 'escalate' : (trigger === 'terminal-run' ? 'terminal-run' : 'unparsed-verdict')),
                 };
                 appendClaimReleaseAudit(root, record);
                 result.releasedClaims.push(record);
@@ -1929,7 +1929,7 @@ export function createPrReviewSweeper({
         if (review && verdict.kind === 'unknown' && !item.done) {
           item.unparsedReviewRun = String(run.id);
           // 这轮可能没走到「释放占位」那一步；新式 holder 按 run 终态自动释放，旧式单段 holder 在无在途审阅时释放。
-          item.releaseLegacyClaim = true;
+          item.releaseLegacyClaim = 'unparsed-verdict';
           result.unparsed.push(number);
           log(`[pr-review-chain] ${item.repo || ''} PR #${number} 审阅 run ${run.id} 已结束但认不出结论，回传作者会话`);
           const text = buildReviewReport({ verdict: { kind: 'unparsed', stage: 'review', runId: run.id, tail: summaryTail(verdictText) }, pr: number, round });
@@ -2089,6 +2089,9 @@ export function createPrReviewSweeper({
           if (route.selfLoop && review && verdict.kind !== 'escalate') item.round = round + 1;
           if (review && ['merged', 'clean'].includes(verdict.kind)) item.overLimitReviewActive = false;
           if (review && verdict.kind === 'merged') item.done = true;
+          // 兼容旧审阅执行器的单段 holder（hub-pr-review-<PR号>）：这轮审阅已经终态且
+          // 结论被成功处理，下一阶段在确认没有仍在途的审阅后释放，避免正常结束也遗留占位。
+          if (review && verdict.kind !== 'unknown') item.releaseLegacyClaim = 'terminal-run';
           if (text) {
             const formatted = item.repo ? text.replace(`PR #${number}`, `${item.repo} PR #${number}`) : text;
             await queueWake(item, reportVerdict.kind, formatted, {
@@ -2107,7 +2110,7 @@ export function createPrReviewSweeper({
       //    合并/关闭的 PR 标 done 停止跟踪；真实 holder 已进入终态的残留占位不受自愈宽限期限制、立即释放。
       const activeProbeIds = new Set();
       for (const item of Object.values(state.prs)) {
-        if (!item?.number || item.done || isDagOwnedItem(item)) continue;
+        if (!item?.number || isDagOwnedItem(item)) continue;
         const route = await routeForItem(item);
         const withinHealGrace = Boolean(item.lastHealAt && at - item.lastHealAt < HEAL_GRACE_MS);
         const inflight = route
@@ -2175,9 +2178,10 @@ export function createPrReviewSweeper({
           log(`[pr-review-chain] 审阅僵死自愈：${item.repo} PR #${item.number} 取消 run ${stuck.id}，按同 head 重投（第 ${retries + 1} 次）`);
           continue;
         }
-        const releaseLegacy = Boolean(item.releaseLegacyClaim && route
+        const releaseLegacyTrigger = item.releaseLegacyClaim === 'unparsed-verdict' ? 'unparsed-verdict' : 'terminal-run';
+        const releaseLegacy = Boolean(item.releaseLegacyClaim
           && !inflight.some(run => matchesPrRule(run.rule, route.reviewRule)));
-        await reconcileTerminalClaims(item, { releaseLegacy });
+        await reconcileTerminalClaims(item, { trigger: releaseLegacyTrigger, releaseLegacy });
         if (releaseLegacy) delete item.releaseLegacyClaim;
         if (item.done || item.stuck || !route || withinHealGrace) continue;
         const busy = inflight.length > 0;
