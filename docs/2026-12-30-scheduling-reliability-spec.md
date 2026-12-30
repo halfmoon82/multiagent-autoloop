@@ -26,3 +26,5 @@
 ## 已批准设计的实施证据（2026-12-30）
 
 设计清单及批准记录位于 `docs/design/2026-12-30-scheduling-reliability/`。`remote-connectivity` 创建 `test/scheduling-design-evidence.mjs`，`capacity-ui` 在其基础上扩展。调用方式为 `node test/scheduling-design-evidence.mjs <nodeId> <evidenceDir>`；标准输出只返回 JSON：`{ok, checks, captures}`。从实际实现启动测试环境并采集清单中对应 surface 的每个 viewport/state 截图，截图文件写入 evidenceDir；每项 capture 包含 `path`、`surfaceId`、`viewport`、`state`，每项交互检查包含 `kind: "interaction"`、`id`、`surfaceId` 和布尔 `ok`。检查必须覆盖批准的页面内容和交互，禁止以参考稿复制品代替实现截图；无法采集或核验时返回失败。备用采集仅保存批准参考并明确标记实现未验证，不能作为发布通过证据。
+
+创建前 smoke 中交互检查的 `ok: true` 仅表示批准参考可供检查，并不表示实现交互已通过；实现交互必须由节点的真实证据采集器单独验证。
