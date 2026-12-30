@@ -916,3 +916,48 @@ test('本地库已答复卡的字符串 options 解析为数组：choice=0 时 o
   assert.equal(saved.lastOwnerDecision?.answerText, '先出 1 镜 720p pilot', 'hub.db 字符串 options 必须解析为数组，否则 ownerAnswer 取到字符 [');
   assert.equal(s.runOf('n1').attempt, 2);
 });
+
+test('startDagControllers 接线持久化 deliveryStore：progress 唤醒入 Hub 只置 enqueued，重启可读', async t => {
+  const { deliveryRecordFile, createDeliveryRecordStore } = await import('../src/dag-stall.mjs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-ctrl-dlv-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runsDir = path.join(dir, 'dag-runs');
+  const sid = '66666666-6666-4666-8666-666666666666';
+  const store = createRunStore({ directory: runsDir });
+  const root = mkRoot(store, '/proj-dlv');
+  store.updateRun(root.runId, {
+    publish: {
+      authorizationBasis: { mode: 'passphrase', sessionKind: 'scheduling', sessionId: sid },
+      nodes: { a: { state: 'blocked', blockedReason: 'stuck' } },
+    },
+  });
+  const sessionsMap = new Map([[sid, { id: sid, kind: 'scheduling', project: '/proj-dlv', status: 'idle', closed: false }]]);
+  const posted = [];
+  let doneResolve;
+  const done = new Promise(resolve => { doneResolve = resolve; });
+  const mgr = startDagControllers({
+    config: { root: dir },
+    store,
+    directory: runsDir,
+    schedulingSessions: { sessions: sessionsMap },
+    request: async (_cfg, url, opts) => {
+      if (url === '/v1/events') { posted.push(opts.body); doneResolve(); }
+      return { event: 1 };
+    },
+    build: async () => ({
+      tick: async () => ({ progress: [{ nodeId: 'a', from: 'dev', to: 'blocked', at: 1000 }] }),
+    }),
+    setIntervalFn: () => ({ unref() {} }),
+    clearIntervalFn() {},
+  });
+  t.after(() => mgr.stop());
+  await done;
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const persisted = createDeliveryRecordStore({ file: deliveryRecordFile(runsDir) });
+  const rec = persisted.get(posted[0].id);
+  assert.ok(rec, 'startDagControllers 必须落盘投递三态记录');
+  assert.equal(rec.enqueued, true);
+  assert.equal(rec.consumed, false);
+  assert.equal(rec.sessionWritten, false);
+  assert.equal(rec.targetSessionId, sid);
+});

@@ -87,6 +87,7 @@ function normalizeRecord(input) {
     taskTitle: text(archivedTaskTitleText(input.taskTitle), 160),
     taskTitleLocked: typeof input.taskTitleLocked === 'boolean' ? input.taskTitleLocked : Boolean(input.taskTitle),
     continuedFrom: ID_PATTERN.test(input.continuedFrom || '') ? input.continuedFrom : null,
+    continuedTo: ID_PATTERN.test(input.continuedTo || '') ? input.continuedTo : null,
     messages,
     artifacts: normalizeArtifacts(input.artifacts),
     createdAt: iso(input.createdAt) || new Date().toISOString(),
@@ -228,12 +229,16 @@ export class SessionArchive {
 
 
   // 组装"继续调度"的首轮提示词：最近 N 轮转录 + 续跑指令。
-  async buildContinuation(id) {
+  // missingSidecar：调用方标注旁车（搜索摘要等 sidecar 文件）缺失时传入；转录为空同样触发显式警示，
+  // 避免续跑会话把臆测当历史上下文。
+  async buildContinuation(id, { missingSidecar = false } = {}) {
     const record = await this.read(id);
     const turns = record.messages.slice(-CONTINUATION_TURNS);
     const transcript = turns.map(message => `【${message.role === 'user' ? '主人' : '调度会话'}】${message.text}`).join('\n');
+    const noTranscript = turns.length === 0 || missingSidecar === true;
     return [
       `【会话续跑】这是此前调度会话（${record.id.slice(0, 8)}，项目 ${record.project}）的最近 ${turns.length} 条记录。`,
+      noTranscript ? '【注意】无最近对话记录（或旁车缺失，勿臆测历史上下文）：请以仓库现状与首轮调度说明为准自行核实进度，不要编造此前对话内容。' : '',
       '请阅读本仓库 AGENTS.md 等资料后接着推进：先简要汇报上次中断时的状态与下一步计划，再继续执行。',
       record.prompt ? `【首轮调度说明】\n${record.prompt}` : '',
       transcript ? `【最近转录】\n${transcript}` : '',
@@ -382,4 +387,128 @@ export async function resumeArchivedSession(manager, id, { platform = null, tier
     if (error?.conflict || !tiered) throw error;
     throw new ArchiveError(`${String(error?.message || '开启会话失败').replace(/[。.]$/, '')}。${NO_FALLBACK_SUFFIX}`, { status: error?.status || 502 });
   }
+}
+
+// —— 续跑链（continuedTo 正向指针 + continuedFrom 历史反查）——
+// 调度会话续跑后，旧存档写入 continuedTo 指向新会话；解析时沿链找到当前应续的会话。
+// 只读盘 + 原子写指针，不创建会话、不改内存态；跨项目一律拒绝，绝不把 A 项目的链续到 B 项目。
+const consoleSessionsDir = home => (home ? path.join(home, 'console-sessions') : null);
+const normalizeChainPath = value => {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  return path.resolve(raw.replace(/[/\\]+$/, ''));
+};
+
+function readArchiveRecordSync(home, id) {
+  const dir = consoleSessionsDir(home);
+  if (!dir || !ID_PATTERN.test(String(id || ''))) return null;
+  try { return normalizeRecord(JSON.parse(readFileSync(path.join(dir, `${id}.json`), 'utf8'))); }
+  catch { return null; }
+}
+
+// 旧档兼容：没有 continuedTo 指针时，反查 continuedFrom === currentId 的最新同 kind 同项目后继。
+// 发现归属他项目的候选后继视为跨链污染，抛 ArchiveError 由调用方转成 cross_project 拒绝。
+function findContinuationSuccessor(home, currentId, kind, wantProjectPath) {
+  const dir = consoleSessionsDir(home);
+  if (!dir) return null;
+  let names;
+  try { names = readdirSync(dir); } catch { return null; }
+  let best = null;
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const candidateId = name.replace(/\.json$/, '');
+    if (!ID_PATTERN.test(candidateId) || candidateId === currentId) continue;
+    let record;
+    try { record = normalizeRecord(JSON.parse(readFileSync(path.join(dir, name), 'utf8'))); } catch { continue; }
+    if (record.continuedFrom !== currentId) continue;
+    if (kind && record.kind !== kind) continue;
+    if (wantProjectPath && normalizeChainPath(record.project) !== wantProjectPath) {
+      throw new ArchiveError('续跑链跨项目', { status: 409 });
+    }
+    if (!best || String(record.updatedAt) > String(best.updatedAt)) best = record;
+  }
+  return best?.id || null;
+}
+
+// 在旧会话存档中原子写入 continuedTo 指针（tmp + rename，同 SessionArchive.#write 口径），同时刷新 updatedAt。
+export function updateArchiveContinuedTo(home, sessionId, continuedTo) {
+  const dir = consoleSessionsDir(home);
+  if (!dir) throw new ArchiveError('未配置运行目录，无法写入续接指针', { status: 503 });
+  if (!ID_PATTERN.test(String(sessionId || '')) || !ID_PATTERN.test(String(continuedTo || ''))) {
+    throw new ArchiveError('续接会话 id 非法', { status: 400 });
+  }
+  const file = path.join(dir, `${sessionId}.json`);
+  let record;
+  try { record = normalizeRecord(JSON.parse(readFileSync(file, 'utf8'))); }
+  catch { return { updated: false, reason: 'not_found' }; }
+  record.continuedTo = continuedTo;
+  record.updatedAt = new Date().toISOString();
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(record, null, 2), { mode: 0o600 });
+    renameSync(tmp, file);
+  } finally {
+    try { unlinkSync(tmp); } catch { /* 已重命名或未写出 */ }
+  }
+  return { updated: true };
+}
+
+// 解析会话续跑链：优先沿 continuedTo 跳转，缺失时反查 continuedFrom 后继（兼容历史旧档）。
+// opts: { project, kind = 'scheduling', isLive, getSession, maxHops = 16 }
+//   - project：给出时做路径归一化比对，起点或任一候选后继归属他项目立即拒绝（cross_project）。
+//   - isLive(id) / getSession(id)：内存活动状态优先于磁盘 endStatus。
+//   - maxHops：防环上限，配合 visited 集合终止成环链。
+// 返回：末端存活 { sessionId, resolved: true, followed, hops, live: true, reason: 'ok' }；
+//       末端已关闭无存活后继 { sessionId: null, lastSessionId, resolved: false, closed: true, followed, hops, reason: 'session_closed' }；
+//       起点内存与磁盘均不存在 { sessionId: null, resolved: false, reason: 'not_found' }；
+//       跨项目 { sessionId: null, resolved: false, crossProject: true, reason: 'cross_project' }。
+export function resolveContinuationChain(home, sessionId, opts = {}) {
+  const { project = null, kind = 'scheduling', isLive = null, getSession = null, maxHops = 16 } = opts;
+  const wantProjectPath = project === null || project === undefined ? null : normalizeChainPath(project);
+  const crossProjectResult = () => ({ sessionId: null, resolved: false, crossProject: true, reason: 'cross_project' });
+  const visited = new Set();
+  let currentId = String(sessionId || '');
+  let hops = 0;
+  let lastLive = null;
+  let sawAnyNode = false;
+  const okResult = ({ id, hops: h }) => ({ sessionId: id, resolved: true, followed: h > 0, hops: h, live: true, reason: 'ok' });
+  for (;;) {
+    if (visited.has(currentId)) break; // 成环：以当前已观测到的末端收口
+    visited.add(currentId);
+    const record = readArchiveRecordSync(home, currentId);
+    const mem = typeof getSession === 'function' ? getSession(currentId) : null;
+    const nodeProject = mem?.project || record?.project || null;
+    if (wantProjectPath && nodeProject && normalizeChainPath(nodeProject) !== wantProjectPath) {
+      return crossProjectResult();
+    }
+    const memLive = typeof isLive === 'function' ? isLive(currentId) : undefined;
+    let liveNow = false;
+    if (memLive === true) {
+      sawAnyNode = true;
+      liveNow = true;
+    } else if (mem) {
+      sawAnyNode = true;
+      if (memLive !== false && !['closed', 'error', 'interrupted'].includes(String(mem.status ?? ''))) liveNow = true;
+    } else if (record) {
+      sawAnyNode = true;
+      if (memLive !== false && record.endStatus === 'active') liveNow = true;
+    }
+    if (liveNow) lastLive = { id: currentId, hops };
+
+    // 无论当前节点是否仍存活、甚至缺档（#1491 旧档 404），都继续沿 continuedTo / continuedFrom 追最新同项目后继。
+    let nextId = ID_PATTERN.test(String(mem?.continuedTo || ''))
+      ? mem.continuedTo
+      : (ID_PATTERN.test(String(record?.continuedTo || '')) ? record.continuedTo : null);
+    if (!nextId) {
+      try { nextId = findContinuationSuccessor(home, currentId, kind, wantProjectPath); }
+      catch { return crossProjectResult(); }
+    }
+    if (!nextId || visited.has(nextId) || hops >= maxHops) break;
+    currentId = nextId;
+    hops += 1;
+  }
+  if (lastLive) return okResult(lastLive);
+  if (!sawAnyNode) return { sessionId: null, resolved: false, reason: 'not_found' };
+  return { sessionId: null, lastSessionId: currentId, resolved: false, closed: true, followed: hops > 0, hops, reason: 'session_closed' };
 }
