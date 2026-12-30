@@ -94,34 +94,71 @@ export function renderSummary(snapshot) {
   ];
   return items.map(([label, value, note, kind]) => { const card = el('article', `metric ${kind}`); card.append(el('div', 'metric-label', label), el('div', 'metric-value', String(value)), el('div', 'metric-note', note)); return card; });
 }
+// capacity-ui（surface capacity-and-mission）：总览调度事实面板。
+// 只展示服务端可核验字段（capacityStatus.running/queued/configuredCapacity/dispatchable/waitingReason，
+// 见 src/capacity-status.mjs）；派生展示态 idle/active/serial-wait/capacity-reached/failure-blocked/unverified/unknown
+// 仅用于文案归因，绝不把串行等待、无可执行任务或未知状态误报为「容量不足」。
+// 契约不变量：#capacity-status 容器上的 [data-capacity-status]（=waitingReason 原值）与
+// 「正在执行/可立即派发/已配置容量/等待条件」四格文案被 browser.spec 与 scheduling-design-evidence 断言，不得改动。
+const CAPACITY_WAITING_LABELS = {
+  none: '暂无排队任务',
+  'configured-capacity-reached': '已达配置上限',
+  'serial-wait': '串行/依赖等待',
+  'dependency-wait': '串行/依赖等待',
+  'failure-blocked': '失败任务阻塞',
+  'blocked-by-failures': '失败任务阻塞',
+  unknown: '调度状态待核验',
+  // 'unverified' 不在表中：按 queued 是否可核验动态生成文案
+};
+const CAPACITY_STATE_HINTS = {
+  idle: '空闲：当前无运行任务也无排队任务，属正常状态，不代表容量不足。',
+  active: '有任务正在正常推进，暂无排队积压。',
+  'serial-wait': '其余节点等待前置任务完成，属正常串行等待，不代表容量不足。',
+  'capacity-reached': '存在可运行任务，但当前并发已达配置上限；任务完成后释放容量，其他规则的工作可继续。',
+  'failure-blocked': '存在因失败而阻塞的任务，等待调度方处理，并非容量不足。',
+  unverified: '调度状态暂不可核验：已显示可核验部分，等待原因待核验，不误判为容量已满。',
+  unknown: '无法核验当前执行数与容量，相关数值按「待核验」显示，不误判为容量已满。',
+};
+export function deriveCapacityState(reason, running, queued) {
+  if (reason === 'unknown' || !Number.isSafeInteger(running)) return 'unknown';
+  if (reason === 'configured-capacity-reached') return 'capacity-reached';
+  if (reason === 'serial-wait' || reason === 'dependency-wait') return 'serial-wait';
+  if (reason === 'failure-blocked' || reason === 'blocked-by-failures') return 'failure-blocked';
+  if (reason === 'none') return running === 0 && queued === 0 ? 'idle' : 'active';
+  return 'unverified';
+}
 export function renderCapacityStatus(status = null) {
   const waitingReason = String(status?.waitingReason || 'unknown');
-  const running = Number.isSafeInteger(status?.running) ? String(status.running) : '待核验';
+  const runningRaw = Number.isSafeInteger(status?.running) ? status.running : null;
   const queued = Number.isSafeInteger(status?.queued) ? status.queued : null;
+  const running = runningRaw === null ? '待核验' : String(runningRaw);
   const capacity = Number.isSafeInteger(status?.configuredCapacity) ? String(status.configuredCapacity) : '待核验';
   const dispatchable = Number.isSafeInteger(status?.dispatchable) ? String(status.dispatchable) : '待核验';
-  const waiting = {
-    none: '暂无排队任务',
-    'configured-capacity-reached': '已达配置上限',
-    unverified: queued === null ? '调度状态待核验' : '有 ' + queued + ' 个排队任务，原因待核验',
-    unknown: '调度状态待核验',
-  }[waitingReason] || '调度状态待核验';
+  const state = deriveCapacityState(waitingReason, runningRaw, queued);
+  const waiting = waitingReason === 'unverified'
+    ? (queued === null ? '调度状态待核验' : `有 ${queued} 个排队任务，原因待核验`)
+    : CAPACITY_WAITING_LABELS[waitingReason] || '调度状态待核验';
   const panel = el('section', 'panel capacity-status-panel');
   panel.dataset.capacityStatus = waitingReason;
+  panel.dataset.capacityState = state;
   const heading = el('div', 'panel-heading');
   heading.append(el('div', '', '调度状态'), el('span', 'subtle', '仅显示已核验事实'));
   const grid = el('div', 'capacity-status-grid');
-  for (const [label, value, note] of [
-    ['正在执行', running, '已观测为 claimed 的执行轮次'],
-    ['可立即派发', dispatchable, '缺少跨规则可执行性与有效限制证明'],
-    ['已配置容量', capacity, '配置值，不代表可用空位'],
-    ['等待条件', waiting, '排队原因仅在证据充分时归因'],
+  for (const [metric, label, value, note] of [
+    ['running', '正在执行', running, '已观测为 claimed 的执行轮次'],
+    ['dispatchable', '可立即派发', dispatchable, '缺少跨规则可执行性与有效限制证明'],
+    ['capacity', '已配置容量', capacity, '配置值，不代表可用空位'],
+    ['waiting', '等待条件', waiting, '排队原因仅在证据充分时归因'],
   ]) {
     const item = el('div', 'capacity-status-item');
+    item.dataset.metric = metric;
     item.append(el('div', 'metric-label', label), el('div', 'capacity-status-value', value), el('div', 'metric-note', note));
     grid.append(item);
   }
-  panel.append(heading, grid);
+  const hint = el('div', 'subtle capacity-status-hint', CAPACITY_STATE_HINTS[state] || CAPACITY_STATE_HINTS.unknown);
+  hint.dataset.capacityHint = state;
+  hint.style.padding = '12px 20px 14px';
+  panel.append(heading, grid, hint);
   return [panel];
 }
 export function renderEnvironment(snapshot) {
@@ -538,8 +575,11 @@ export function renderSessionItems(sessions = [], { collapsed = {} } = {}) {
       ? String(session.mission?.goal || '').trim().replace(/\s+/g, ' ')
       : '';
     if (missionGoal) {
+      // 主线进度只对普通/设计会话展示（调度会话不启用主线归纳/门检，missionItemsManual 由后端保管、前端不覆盖）。
+      // data-mission-progress 供浏览器回归与设计证据采集精准断言可核验进度。
       const items = Array.isArray(session.mission?.items) ? session.mission.items : [];
       const done = items.filter(entry => entry?.done === true).length;
+      if (items.length) previewNode.dataset.missionProgress = `${done}/${items.length}`;
       const prefix = items.length ? `主线 ${done}/${items.length} · ` : '主线 · ';
       const shortGoal = missionGoal.length > 28 ? `${missionGoal.slice(0, 28)}…` : missionGoal;
       previewNode.classList.add('mission-hit');
@@ -967,6 +1007,92 @@ export function buildHarmonySessionTopbar(session, { dispatchState = null, harmo
   return bar;
 }
 
+// capacity-ui P2-1（PRD R5/#1501）：主线核验状态——抽屉内展示最后核验时间、核验来源与每个 PR 的友好状态，
+// 不裸露 UNKNOWN。后端契约（src/scheduling-session.mjs reconcileMissionPrFacts，经 toPublicSession 下发）：
+// session.missionReconciliation = { lastCheckedAt: ISO 字符串, prs: { "<repo>#<number>": { number, repo, state, verified, checkedAt, source? } } }。
+// state 仅认 MERGED/CLOSED/OPEN/UNKNOWN；无法核验时 state='UNKNOWN' 且 verified=false，后端保留上次可信结果不覆盖。
+// 全部文本经 el()/textContent 渲染，不拼接 HTML；字段缺失一律兜底不崩溃。
+const MISSION_PR_STATE_LABELS = { MERGED: '已合并', CLOSED: '已关闭（未合并）', OPEN: '进行中', UNKNOWN: '状态待核验' };
+function missionPrFriendlyState(rawState, verified) {
+  const state = String(rawState ?? '').trim().toUpperCase();
+  if (verified === false || !['MERGED', 'CLOSED', 'OPEN'].includes(state)) return 'UNKNOWN';
+  return state;
+}
+export function renderMissionReconStatus(session) {
+  const recon = session?.missionReconciliation && typeof session.missionReconciliation === 'object' && !Array.isArray(session.missionReconciliation) ? session.missionReconciliation : null;
+  const reconEntries = recon?.prs && typeof recon.prs === 'object' && !Array.isArray(recon.prs) ? Object.values(recon.prs).filter(entry => entry && typeof entry === 'object') : [];
+  const tracked = (Array.isArray(session?.mission?.prs) ? session.mission.prs : []).filter(pr => pr && typeof pr === 'object');
+  if (!reconEntries.length && !tracked.length) return null; // 没跟踪 PR 且无核验记录：不加噪。
+  const byKey = new Map();
+  for (const pr of tracked) {
+    const key = `${String(pr.repo ?? '').trim()}#${pr.number ?? ''}`;
+    const rawState = String(pr.state ?? '').trim().toUpperCase();
+    const prevTrusted = ['MERGED', 'CLOSED', 'OPEN'].includes(rawState) ? rawState : '';
+    byKey.set(key, { number: pr.number ?? '?', repo: String(pr.repo ?? '').trim(), state: pr.state ?? '', verified: null, prevTrusted, checkedAt: '', source: '' });
+  }
+  for (const entry of reconEntries) {
+    const key = `${String(entry.repo ?? '').trim()}#${entry.number ?? ''}`;
+    const existing = byKey.get(key);
+    const verified = entry.verified === false ? false : entry.verified === true ? true : null;
+    byKey.set(key, {
+      number: entry.number ?? '?',
+      repo: String(entry.repo ?? '').trim(),
+      state: entry.state ?? '',
+      verified,
+      prevTrusted: existing?.prevTrusted || '',
+      checkedAt: typeof entry.checkedAt === 'string' ? entry.checkedAt : '',
+      source: typeof entry.source === 'string' ? entry.source : '',
+    });
+  }
+  const rows = [...byKey.values()];
+  const unknownCount = rows.filter(row => missionPrFriendlyState(row.state, row.verified) === 'UNKNOWN').length;
+  const lastCheckedAt = String(recon?.lastCheckedAt || '') || rows.map(row => row.checkedAt).filter(Boolean).sort().at(-1) || '';
+  const formattedTime = lastCheckedAt ? formatDateTime(lastCheckedAt) : '';
+  const block = el('div', 'mission-recon');
+  block.dataset.missionRecon = String(session?.id || '');
+  block.style.cssText = 'border:1px solid #cde0d8;border-radius:10px;background:#f4faf7;padding:8px 11px;margin:4px 0 8px;display:flex;flex-direction:column;gap:5px;font-size:12px;min-width:0';
+  const head = el('div', 'mission-recon-head', 'PR 状态核验');
+  head.style.cssText = 'display:flex;gap:10px;flex-wrap:wrap;font-weight:700;color:#0c5c4b';
+  head.append(el('span', 'mission-recon-time', formattedTime ? `最后核验 ${formattedTime}` : '暂无核验记录'));
+  const explicitSources = [...new Set([typeof recon?.source === 'string' ? recon.source.trim() : '', ...rows.map(row => row.source.trim())].filter(Boolean))];
+  const sources = explicitSources.length ? explicitSources : (reconEntries.length || formattedTime ? ['关联任务与 PR 状态'] : []);
+  if (sources.length) head.append(el('span', 'mission-recon-source', `核验来源 ${sources.join('、')}`));
+  block.append(head);
+  if (unknownCount) {
+    const warn = el('div', 'mission-recon-warn', `状态待核验：暂时无法读取 PR 状态·保留上次结果（${unknownCount} 个 PR 待核验）`);
+    warn.dataset.missionReconWarn = 'unknown';
+    warn.style.cssText = 'color:#8a4b0d;background:#fff3df;border:1px solid #ecd09a;border-radius:8px;padding:4px 8px';
+    block.append(warn);
+  }
+  for (const row of rows) {
+    const state = missionPrFriendlyState(row.state, row.verified);
+    const label = state === 'UNKNOWN' && row.prevTrusted
+      ? `状态待核验（上次：${MISSION_PR_STATE_LABELS[row.prevTrusted]}）`
+      : (MISSION_PR_STATE_LABELS[state] || '状态待核验');
+    const subject = [`#${row.number}`, row.repo].filter(Boolean).join(' ');
+    const rowNode = el('div', `mission-recon-pr${state === 'UNKNOWN' ? ' unknown' : ''}`, `${subject} · ${label}`);
+    rowNode.dataset.missionReconPr = `${row.repo}#${row.number}`;
+    rowNode.dataset.prState = state;
+    if (state === 'UNKNOWN') rowNode.style.color = '#8a4b0d';
+    block.append(rowNode);
+  }
+  return block;
+}
+// 抽屉展开（mount 内已有 .mission-drawer 面板）时挂载核验状态：收起态不新增任何文字块（守住手机/鸿蒙口径）；
+// mount 每次轮询重绘与 toggle 回调后重建（mission-drawer.mjs 不缓存 DOM），展开后必现且不重复。
+function withMissionReconStatus(mount, session) {
+  const drawer = mount.querySelector('.mission-drawer');
+  if (drawer) {
+    const goalLine = drawer.querySelector('.mission-goal-line');
+    if (goalLine?.textContent && /#\d+\s+UNKNOWN\b/i.test(goalLine.textContent)) {
+      goalLine.textContent = goalLine.textContent.replace(/(#\d+)\s+UNKNOWN\b/gi, '$1 状态待核验');
+    }
+    const status = renderMissionReconStatus(session);
+    if (status) (goalLine ? goalLine.after(status) : drawer.append(status));
+  }
+  return mount;
+}
+
 export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '', pending = [], attachments = [], dispatchState = null, harmonyUi = null, hideQuotaCard = false, switchPlatforms = [] } = {}) {
   const card = el('article', 'run-card session-card');
   card.dataset.session = session.id; card.dataset.ws = `s:${session.id}`;
@@ -974,7 +1100,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   const closed = ['closing', 'closed'].includes(session.status);
   if (harmony) {
     card.append(buildHarmonySessionTopbar(session, { dispatchState, harmonyUi, closed }));
-    if (['normal', 'design'].includes(session.kind)) card.append(renderMissionDrawerMount(session));
+    if (['normal', 'design'].includes(session.kind)) card.append(withMissionReconStatus(renderMissionDrawerMount(session), session));
   }
   const top = el('div', `run-top${harmony && !harmonyUi?.metaOpen ? ' harmony-meta-hidden' : ''}`);
   const title = el('div');
@@ -990,7 +1116,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   meta.append(projectChip, el('span', 'chip', `更新 · ${formatTime(session.updatedAt)}`));
   if (!harmony && ['normal', 'design'].includes(session.kind)) meta.append(missionTriggerButton(session));
   card.append(top, meta);
-  if (!harmony && ['normal', 'design'].includes(session.kind)) card.append(renderMissionDrawerMount(session));
+  if (!harmony && ['normal', 'design'].includes(session.kind)) card.append(withMissionReconStatus(renderMissionDrawerMount(session), session));
   if (session.error) card.append(el('p', 'run-summary run-error', session.error));
   // 会话内决策卡：需要主人确认的越权请求（推送受保护分支、越界写入等）。与调度会话的决策卡同一交互，不再弹原生窗口。
   for (const request of session.pendingPermissions || []) {

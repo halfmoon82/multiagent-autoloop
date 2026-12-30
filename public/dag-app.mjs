@@ -1,5 +1,5 @@
 // DAG 页面控制器：拉取 /api/dag-runs、渲染总览分组/详情/历史，授权确认与取消/释放槽位。
-import { renderDagOverview, renderDagDetail, renderDagHistory, isDagActive, renderOptionalGrants } from './dag-views.mjs';
+import { renderDagOverview, renderDagDetail, renderDagHistory, isDagActive, renderOptionalGrants, renderDagCapacityStatus } from './dag-views.mjs';
 import { renderSerialDetail } from './progress-view.mjs';
 import { renderAuthorize, renderPreflight } from './dag-authorize.mjs';
 import { stableReplace } from './dom-stable.mjs';
@@ -28,8 +28,23 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
     const tone = creating.some(item => item.stage === 'failed') || (!creatingText && s.failed) ? 'error' : creatingText ? 'loading' : s.loaded ? 'empty' : 'loading';
     box.textContent = text; box.hidden = !text; box.className = `state-banner ${tone}`;
   }
+  // capacity-ui（DAG 页）：index.html 不预置容器，这里按需插入一次；后续每轮只走 stableReplace。
+  function capacitySlot() {
+    let slot = $('dag-capacity-status');
+    if (!slot) {
+      slot = document.createElement('div');
+      slot.id = 'dag-capacity-status';
+      slot.className = 'dag-capacity-status';
+      slot.setAttribute('aria-live', 'polite');
+      const anchor = $('dag-state') || $('view-dag');
+      if (anchor?.parentNode) anchor.parentNode.insertBefore(slot, anchor); else anchor?.append(slot);
+    }
+    return slot;
+  }
   function renderAll() {
     const active = s.details.filter(d => isDagActive(d.run));
+    // 调度事实与总览同源：快照缺失时按「待核验」呈现，不臆造容量。
+    stableReplace(capacitySlot().id, renderDagCapacityStatus(getOverviewContext()?.snapshot?.capacityStatus || null));
     // 全部走稳定替换：详情里有大量可复制的契约/摘要文本，轮询重建同样会打散选区
     stableReplace('dag-overview-list', [...renderDagOverview(s.details, getOverviewContext())]);
     if (s.serialDetail) {
