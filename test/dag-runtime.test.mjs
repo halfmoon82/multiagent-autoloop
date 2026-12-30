@@ -200,6 +200,57 @@ test('blocked 证据（2026-11-22 回执韧性）：已派发以 Hub run 活性�
 
 const mkRoot = (store, project = '/proj') => store.createRun({ project, planId: 'p1', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('a')] });
 
+test('startDagControllers 对账经同一根控制器串行，终态根拒绝', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-reconcile-manager-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') });
+  const root = mkRoot(store);
+  const calls = [];
+  const controller = {
+    async tick() { return {}; },
+    async reconcileDelivery(input) { calls.push(input); return { runId: root.runId, reconciled: true }; },
+  };
+  const mgr = startDagControllers({
+    config: { root: dir }, store, request: async () => ({}), build: async () => controller,
+    setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
+  });
+  try {
+    const result = await mgr.reconcileDelivery(root.runId, { deliveries: [] });
+    assert.deepEqual(result, { runId: root.runId, reconciled: true });
+    assert.deepEqual(calls, [{ deliveries: [] }]);
+    store.finishRoot(root.runId, 'done');
+    await assert.rejects(() => mgr.reconcileDelivery(root.runId, { deliveries: [] }), /已终结/);
+  } finally { mgr.stop(); }
+});
+
+test('startDagControllers 对账占用根链直到旧 tick 收口，轮询不插入第二个 tick', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-reconcile-serial-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') });
+  const root = mkRoot(store);
+  let releaseTick;
+  const tickGate = new Promise(resolve => { releaseTick = resolve; });
+  let ticks = 0; let reconciles = 0;
+  const controller = {
+    async tick() { ticks++; if (ticks === 1) await tickGate; return {}; },
+    async reconcileDelivery() { reconciles++; return { reconciled: true }; },
+  };
+  const mgr = startDagControllers({
+    config: { root: dir }, store, request: async () => ({}), build: async () => controller,
+    setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
+  });
+  try {
+    for (let i = 0; i < 20 && ticks !== 1; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(ticks, 1);
+    const reconciliation = mgr.reconcileDelivery(root.runId, { deliveries: [] });
+    await mgr.tickOnce();
+    assert.equal(ticks, 1, '对账等待旧 tick 时，后续轮询不得插入新的 tick');
+    releaseTick();
+    assert.deepEqual(await reconciliation, { reconciled: true });
+    assert.equal(reconciles, 1);
+  } finally { mgr.stop(); }
+});
+
 test('runtime heartbeat refreshes while publisher verification is still in flight', { timeout: 5000 }, async () => {
   const s = setup([mkNode('a')]);
   await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');

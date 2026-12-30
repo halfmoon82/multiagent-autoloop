@@ -30,7 +30,10 @@ server.listen(config.port, config.host, () => {
   notifier?.start();
   closeout?.start();
   server.restoreSchedulingSessions();
-  if (process.env.AUTOLOOP_DAG !== '0') dagControllers = startDagControllers({ config, schedulingSessions: server.schedulingSessions });
+  if (process.env.AUTOLOOP_DAG !== '0') {
+    dagControllers = startDagControllers({ config, schedulingSessions: server.schedulingSessions });
+    server.setDagControllers(dagControllers);
+  }
   dagStall?.start();
   cardCloseout?.start();
   console.log(`Autoloop 控制台：http://${config.host}:${server.address().port}`);

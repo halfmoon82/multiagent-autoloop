@@ -2871,6 +2871,20 @@ async function handleApi(config, req, res, url) {
     const { status, body: result } = await createDagBounded(config, createBody, known.path);
     return jsonResponse(res, status, result);
   }
+  if (req.method === 'POST' && (dagMatch = url.pathname.match(new RegExp('^/api/dag-runs/([^/]+)/reconcile-delivery$')))) {
+    if (!body || typeof body !== 'object' || Object.keys(body).length !== 1 || !Array.isArray(body.deliveries) || !body.deliveries.length) throw new RequestError(400, '对账请求只允许非空 deliveries 数组');
+    for (const delivery of body.deliveries) {
+      if (!delivery || typeof delivery !== 'object') throw new RequestError(400, 'deliveries 项必须是对象');
+      const keys = Object.keys(delivery).sort();
+      const code = keys.length === 2 && keys[0] === 'nodeId' && keys[1] === 'prUrl' && new RegExp('^https://github\\.com/[^/]+/[^/]+/pull/\\d+$').test(String(delivery.prUrl || ''));
+      const integration = keys.length === 2 && keys[0] === 'issueUrl' && keys[1] === 'nodeId' && new RegExp('^https://github\\.com/[^/]+/[^/]+/issues/\\d+$').test(String(delivery.issueUrl || ''));
+      if (typeof delivery.nodeId !== 'string' || !delivery.nodeId.trim() || (!code && !integration)) throw new RequestError(400, 'deliveries 项只允许 nodeId 与精确 GitHub PR 或 Issue URL');
+    }
+    const manager = config._dagControllers;
+    if (!manager || typeof manager.reconcileDelivery !== 'function') throw new RequestError(503, 'DAG 控制器尚未接线，不能执行外部交付对账');
+    try { return jsonResponse(res, 200, await manager.reconcileDelivery(decodeURIComponent(dagMatch[1]), body)); }
+    catch (error) { throw new RequestError(409, error?.message || '外部交付对账被拒绝'); }
+  }
   if (req.method === 'POST' && (dagMatch = url.pathname.match(/^\/api\/dag-runs\/([^/]+)\/cancel$/))) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
     return jsonResponse(res, 200, config.dagService.cancel(decodeURIComponent(dagMatch[1])));
@@ -3623,6 +3637,7 @@ export function createConsoleServer(config, schedulingSessions) {
   server.listSessions = () => schedulingSessions.list();
   server.listSourceAudits = () => listSourceAuditsPayload(config);
   server.attachNotifier = notifier => { config._notifier = notifier; };
+  server.setDagControllers = manager => { config._dagControllers = manager || null; };
   server.sweepOptChains = () => getOptChainSweeper(config)?.sweep();
   // 推送分发器：华为凭据未配置则 enabled=false（整体停用，轮询通知不受影响）；设备×偏好取自同一设备台账。
   // 推送投递结果与通知轮询共享同一份 logs/notifications.jsonl（#520），控制台日志仍同步输出一行。
