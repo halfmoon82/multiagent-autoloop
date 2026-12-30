@@ -26,6 +26,31 @@ test('GET /api/state returns the hub snapshot without sending the key back', asy
   } finally { await close(server); await close(hub.server); }
 });
 
+test('GET /api/state returns observed capacity facts without inferring dispatchable slots', async () => {
+  const hub = await fakeHub((_req, res) => json(res, {
+    seq: 9,
+    runs: [
+      { id: 1, state: 'claimed' },
+      { id: 2, state: 'claimed' },
+      { id: 3, state: 'queued' },
+    ],
+    cards: [],
+  }));
+  const server = createConsoleServer({ ...configFor(hub.url), workerCapacity: 2 }, false);
+  const url = await listen(server);
+  try {
+    const response = await fetch(url + '/api/state');
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).capacityStatus, {
+      running: 2,
+      queued: 1,
+      configuredCapacity: 2,
+      dispatchable: null,
+      waitingReason: 'configured-capacity-reached',
+    });
+  } finally { await close(server); await close(hub.server); }
+});
+
 test('hub network failures and malformed responses become readable 502 errors', async () => {
   const hub = await fakeHub((req, res) => { res.end('not-json'); });
   const server = createConsoleServer(configFor(hub.url));

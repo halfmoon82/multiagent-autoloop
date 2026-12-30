@@ -180,13 +180,38 @@ function buildProxyEnv(host, proxyInfo, baseEnv) {
 }
 
 /**
- * 为未支持宿主构造直连环境（原样透传，不注入代理变量）。
+ * 识别 billion-context 留下的本地包装地址。只有回环地址且路径含 /bili/
+ * 才会命中，普通用户中转地址必须在降级时继续保留。
+ *
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function isStaleBiliProxyUrl(value) {
+  if (typeof value !== 'string') return false;
+  try {
+    const url = new URL(value);
+    const loopback = url.hostname === '127.0.0.1' || url.hostname === '::1' || url.hostname === 'localhost';
+    return loopback && (url.pathname === '/bili' || url.pathname.startsWith('/bili/'));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 构造直连环境。降级后不能复用失活 billion-context 的本地 /bili/ 包装，
+ * 否则后台任务仍会路由到已关闭或不健康的代理；普通用户中转地址原样保留。
  *
  * @param {object} baseEnv
+ * @param {string} [host]
  * @returns {object}
  */
-function buildDirectEnv(baseEnv) {
-  return { ...baseEnv };
+export function buildDirectEnv(baseEnv, host = null) {
+  const env = { ...baseEnv };
+  const targetKeys = HOST_CONFIG[host]?.targetEnvKeys || [];
+  for (const key of targetKeys) {
+    if (isStaleBiliProxyUrl(env[key])) delete env[key];
+  }
+  return env;
 }
 
 // ─── 健康检查与降级判定 ─────────────────────────────────────────────────────
@@ -270,7 +295,7 @@ export function buildSessionWiring({
       wired: false,
       degraded: false,
       degradedReason: null,
-      env: buildDirectEnv(baseEnv),
+      env: buildDirectEnv(baseEnv, normalizedHost),
       proxyConfig: null,
       host: normalizedHost,
       sessionId: null,
@@ -293,7 +318,7 @@ export function buildSessionWiring({
       wired: false,
       degraded,
       degradedReason,
-      env: buildDirectEnv(baseEnv),
+      env: buildDirectEnv(baseEnv, normalizedHost),
       proxyConfig: null,
       host: normalizedHost,
       sessionId: proxyInfo?.sessionId || null,
@@ -336,7 +361,7 @@ export function buildSessionWiring({
     }
     if (reason) return {
       wired: false, degraded: true, degradedReason: reason,
-      env: buildDirectEnv(baseEnv), proxyConfig: null, host: normalizedHost,
+      env: buildDirectEnv(baseEnv, normalizedHost), proxyConfig: null, host: normalizedHost,
       sessionId: proxyInfo?.sessionId || null, headers: {}, healthTimeoutMs: clampedTimeout,
     };
   }
@@ -348,7 +373,7 @@ export function buildSessionWiring({
       wired: false,
       degraded: true,
       degradedReason: '代理端口无效',
-      env: buildDirectEnv(baseEnv),
+      env: buildDirectEnv(baseEnv, normalizedHost),
       proxyConfig: null,
       host: normalizedHost,
       sessionId: proxyInfo?.sessionId || null,
@@ -372,7 +397,7 @@ export function buildSessionWiring({
       env.OPENAI_BASE_URL = env.OPENAI_API_BASE = result.wrapped;
     } catch {
       return { wired: false, degraded: true, degradedReason: 'Codex 专用供应商配置或会话头无法确认接线，已降级直连',
-        env: buildDirectEnv(baseEnv), proxyConfig: null, host: normalizedHost, sessionId: sessionIdOut,
+        env: buildDirectEnv(baseEnv, normalizedHost), proxyConfig: null, host: normalizedHost, sessionId: sessionIdOut,
         headers: {}, healthTimeoutMs: clampedTimeout };
     }
   }

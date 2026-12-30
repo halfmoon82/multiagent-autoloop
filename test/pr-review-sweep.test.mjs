@@ -18,6 +18,7 @@ import {
   createPrReviewSweeper,
   dedupeTrackedPrs,
   gitMainCheckout,
+  isDagOwnedPr,
   mergeExternalTables,
   normalizePrProject,
   readClaimReleaseAudit,
@@ -318,7 +319,7 @@ function makePrClaimRig({ head = 'sha1', initialHolder = null, clock = { t: T0 }
   return { comments, claims };
 }
 
-function makeSweeperRig({ initialHolder = null, cancelRun = null, ttlMs } = {}) {
+function makeSweeperRig({ initialHolder = null, cancelRun = null, ttlMs, lookupPrState = null } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'pr-review-sweep-938-'));
   const clock = { t: T0 };
   const claimRig = makePrClaimRig({ initialHolder, clock, ttlMs });
@@ -351,6 +352,7 @@ function makeSweeperRig({ initialHolder = null, cancelRun = null, ttlMs } = {}) 
     readRuns: async () => world.runs,
     wake: async (id, text) => { woken.push({ id, text }); },
     cancelRun,
+    ...(lookupPrState ? { lookupPrState } : {}),
     inspectClaim: ({ repo, pr }) => claimRig.claims.inspect({ repo, pr }),
     releaseClaim: async ({ repo, pr, holder }) => {
       releasedCalls.push({ repo, pr, holder });
@@ -1692,4 +1694,439 @@ test('旧规则回落 standard 后返回 ESCALATE 直接跳到 heavy（不原地
   assert.equal(d.minTier, 'heavy', '实际跑的是 standard，升档必须跳到 heavy 而非重跑 standard');
   assert.equal(d.escalationRound, 1, '失败重试后轮次不重复累加');
   assert.match(posted[1].id, /:esc-1$/);
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 批次3（#1500 / #1222 / #1504）：跨仓同名分支漏登、DAG 归属隔离、终态占位释放
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('#1500：同会话双仓同名分支（审计缺 --repo）各自独立登记，不互相短路', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1500-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const audit = [
+    { at: '2026-12-12T09:55:00Z', kind: 'normal', decision: 'allowed', toolKind: 'execute', session: 'sess-x', project: '/p-a', command: 'gh pr create --head feat/shared --base main --title "a"' },
+    { at: '2026-12-12T09:55:10Z', kind: 'normal', decision: 'allowed', toolKind: 'execute', session: 'sess-x', project: '/p-b', command: 'gh pr create --head feat/shared --base main --title "b"' },
+  ];
+  const rules = [
+    { name: 'PR独立审阅', cwd: '/p-a', when: { source: 'local', types: ['chain.pr.review'] } },
+    { name: 'PR独立审阅', cwd: '/p-b', when: { source: 'local', types: ['chain.pr.review'] } },
+  ];
+  const posted = [];
+  const sweeper = createPrReviewSweeper({
+    root, now: () => T0, log: () => {},
+    readAudit: async () => audit,
+    lookupPr: async ({ repo, head }) => {
+      if (repo === 'o/aaa' && head === 'feat/shared') return { number: 101, title: 'a', headSha: 'sha-a', repo: 'o/aaa' };
+      if (repo === 'o/bbb' && head === 'feat/shared') return { number: 202, title: 'b', headSha: 'sha-b', repo: 'o/bbb' };
+      return null;
+    },
+    readRules: async () => rules,
+    repoOf: async project => (project === '/p-a' ? 'o/aaa' : project === '/p-b' ? 'o/bbb' : null),
+    postEvent: async event => { posted.push(event); return { event: posted.length }; },
+    readRuns: async () => [],
+    wake: async () => {},
+  });
+  await sweeper.sweep();
+  assert.equal(posted.length, 2, '两个仓库的同名分支 PR 都必须投出审阅请求，不得跨仓短路');
+  assert.deepEqual(posted.map(e => JSON.parse(e.detail).repo).sort(), ['o/aaa', 'o/bbb']);
+  const state = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
+  assert.equal(state.prs['o/aaa#feat/shared']?.number, 101);
+  assert.equal(state.prs['o/bbb#feat/shared']?.number, 202);
+  assert.equal(state.prs['#feat/shared'], undefined, '已知仓库时不得写裸 #branch 键');
+  // 幂等：再扫一轮不重复投递
+  await sweeper.sweep();
+  assert.equal(posted.length, 2, '已登记的双仓条目下一轮不重投');
+});
+
+test('#1500：历史裸 #branch 键必须核对条目 repo/project 才命中，A 仓裸键不得挡住 B 仓登记', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1500-bare-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, SWEEP_STATE_FILE), JSON.stringify({
+    prs: {
+      '#feat/shared': { number: 101, repo: 'o/aaa', session: 'sess-a', project: '/p-a', branch: 'feat/shared', round: 1, at: T0 - 60_000, reviewHead: 'sha-a' },
+    },
+    reported: {},
+  }));
+  const audit = [{ at: '2026-12-12T09:55:10Z', kind: 'normal', decision: 'allowed', toolKind: 'execute', session: 'sess-b', project: '/p-b', command: 'gh pr create --head feat/shared --base main --title "b"' }];
+  const posted = [];
+  const rules = [
+    { name: 'PR独立审阅', cwd: '/p-a', when: { source: 'local', types: ['chain.pr.review'] } },
+    { name: 'PR独立审阅', cwd: '/p-b', when: { source: 'local', types: ['chain.pr.review'] } },
+  ];
+  const sweeper = createPrReviewSweeper({
+    root, now: () => T0, log: () => {},
+    readAudit: async () => audit,
+    lookupPr: async ({ repo, head }) => {
+      if (repo === 'o/bbb' && head === 'feat/shared') return { number: 202, title: 'b', headSha: 'sha-b', repo: 'o/bbb' };
+      if (repo === 'o/aaa' && head === 'feat/shared') return { number: 101, title: 'a', headSha: 'sha-a', repo: 'o/aaa' };
+      return null;
+    },
+    readRules: async () => rules,
+    repoOf: async project => (project === '/p-a' ? 'o/aaa' : project === '/p-b' ? 'o/bbb' : null),
+    postEvent: async event => { posted.push(event); return { event: posted.length }; },
+    readRuns: async () => [],
+    wake: async () => {},
+  });
+  await sweeper.sweep();
+  assert.equal(posted.length, 1, 'B 仓同名分支 PR 必须登记，不被 A 仓裸键短路');
+  assert.equal(JSON.parse(posted[0].detail).repo, 'o/bbb');
+  const state = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
+  assert.equal(state.prs['o/bbb#feat/shared']?.number, 202);
+  // A 仓自己的同名分支仍按裸键归属命中（同 repo 核对通过），不重复登记
+  assert.equal(state.prs['o/aaa#feat/shared'], undefined);
+  assert.equal(state.prs['#feat/shared']?.number, 101);
+});
+
+test('#1222：DAG 节点分支 PR 被通用审阅链跳过，即使 dag-runs 磁盘记录缺失', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-1222-dag-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const audit = [{ at: '2026-12-12T09:55:00Z', kind: 'normal', decision: 'allowed', toolKind: 'execute', session: 'sess-author', project: '/p', command: 'gh pr create --head feat/dag-dagrun-xyz1-node-2 --base main --title "dag node"' }];
+  const posted = [];
+  const sweeper = createPrReviewSweeper({
+    root, now: () => T0, log: () => {},
+    readAudit: async () => audit,
+    lookupPr: async () => ({ number: 777, title: 'dag node', headSha: 'sha-dag', repo: 'o/r' }),
+    readRules: async () => RULES,
+    repoOf: async () => 'o/r',
+    postEvent: async event => { posted.push(event); return { event: posted.length }; },
+    readRuns: async () => [],
+    wake: async () => {},
+  });
+  const res = await sweeper.sweep();
+  assert.deepEqual(res.skippedDag, [777], 'DAG 节点分支 PR 记入 skippedDag，由 DAG·<project>·review 负责');
+  assert.equal(posted.length, 0, '不得投通用 PR 审阅请求造成重复占位');
+  const state = JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8'));
+  assert.equal(state.prs['o/r#feat/dag-dagrun-xyz1-node-2'], undefined, '不得登记追踪条目');
+  // 分支形态判定本身：只认 feat/dag-<id>-<node>，普通与形近分支不受影响
+  assert.equal(isDagOwnedPr([], { number: 1, branch: 'feat/dag-run1-node-9' }), true);
+  assert.equal(isDagOwnedPr([], { number: 2, branch: 'feat/dagx-node-9' }), false);
+  assert.equal(isDagOwnedPr([], { number: 3, branch: 'feat/normal-branch' }), false);
+  assert.equal(isDagOwnedPr([], { number: 4 }), false);
+});
+
+test('#1222：旧式单段占位在 terminal-run 下——无活跃 run 且 head 未变才释放，否则照旧保护', async t => {
+  // ① 释放：Hub 中该 PR 无活跃审阅 run、远端 head 与跟踪 head 一致 → 释放并留审计
+  const okRig = makeSweeperRig({ initialHolder: 'hub-pr-review-42', lookupPrState: async () => ({ number: 42, state: 'OPEN', headSha: 'sha1' }) });
+  await okRig.sweeper.sweep();
+  assert.deepEqual(okRig.releasedCalls, [{ repo: 'o/r', pr: 42, holder: 'hub-pr-review-42' }], 'terminal-run 且无活跃 run/head 未变时必须释放旧式占位');
+  assert.equal(parseClaims(okRig.claimRig.comments, okRig.clock.t).active, null);
+  const okAudits = readClaimReleaseAudit(okRig.root);
+  assert.equal(okAudits.length, 1);
+  assert.equal(okAudits[0].holder, 'hub-pr-review-42');
+  assert.equal(okAudits[0].runId, null);
+  assert.equal(okAudits[0].runState, 'legacy-idle-verified');
+  assert.equal(okAudits[0].trigger, 'terminal-run');
+
+  // ② 保护：该 PR 还有活跃（claimed）审阅 run → 绝不释放
+  const activeRig = makeSweeperRig({ initialHolder: 'hub-pr-review-42', lookupPrState: async () => ({ number: 42, state: 'OPEN', headSha: 'sha1' }) });
+  activeRig.world.runs = [{
+    id: 9301, rule: 'PR独立审阅', state: 'claimed',
+    createdAt: new Date(T0 - 5 * 60_000).toISOString(),
+    events: [{ type: 'chain.pr.review', subject: 'pr-42' }],
+  }];
+  await activeRig.sweeper.sweep();
+  assert.equal(activeRig.releasedCalls.length, 0, '存在活跃审阅 run 时旧式占位必须受保护');
+  assert.equal(parseClaims(activeRig.claimRig.comments, activeRig.clock.t).active?.holder, 'hub-pr-review-42');
+
+  // ③ 保护：head 已前进且 PR 未合并/关闭 → 无法证实稳定，照旧保护
+  const movedRig = makeSweeperRig({ initialHolder: 'hub-pr-review-42', lookupPrState: async () => ({ number: 42, state: 'OPEN', headSha: 'sha2' }) });
+  await movedRig.sweeper.sweep();
+  assert.equal(movedRig.releasedCalls.length, 0, 'head 已变且 PR 未终态时不得释放旧式占位');
+  assert.equal(parseClaims(movedRig.claimRig.comments, movedRig.clock.t).active?.holder, 'hub-pr-review-42');
+});
+
+test('#1504：run-<runId>-<attempt> 占位按 Hub run 终态释放，活跃或查无此 run 时保护', async () => {
+  // ① 释放：run 9400 已 done → 按精确 holder 释放并留审计
+  const doneRig = makeSweeperRig({ initialHolder: 'run-9400-1' });
+  await doneRig.sweeper.sweep(); // 首次登记跟踪 PR #42
+  doneRig.world.runs = [{
+    id: 9400, rule: 'PR独立审阅', state: 'done', finishedAt: new Date(T0 - 1000).toISOString(),
+    summary: 'VERDICT: CHANGES\n1. P1 src/x.mjs:1',
+    events: [{ type: 'chain.pr.review', subject: 'pr-42' }],
+  }];
+  const res = await doneRig.sweeper.sweep();
+  assert.deepEqual(doneRig.releasedCalls, [{ repo: 'o/r', pr: 42, holder: 'run-9400-1' }], 'run 终态后必须按 run-<id>-<attempt> 精确 holder 释放');
+  assert.equal(parseClaims(doneRig.claimRig.comments, doneRig.clock.t).active, null);
+  assert.equal(res.releasedClaims?.length, 1);
+  const audits = readClaimReleaseAudit(doneRig.root);
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0].holder, 'run-9400-1');
+  assert.equal(audits[0].runId, '9400');
+
+  // ② 保护：run 9401 仍 claimed（未超僵死阈值）→ 绝不释放
+  const activeRig = makeSweeperRig({ initialHolder: 'run-9401-1' });
+  await activeRig.sweeper.sweep();
+  activeRig.world.runs = [{
+    id: 9401, rule: 'PR独立审阅', state: 'claimed',
+    createdAt: new Date(T0 - 5 * 60_000).toISOString(),
+    events: [{ type: 'chain.pr.review', subject: 'pr-42' }],
+  }];
+  await activeRig.sweeper.sweep();
+  assert.equal(activeRig.releasedCalls.length, 0, '运行中 run 的 run- 型占位必须受保护');
+  assert.equal(parseClaims(activeRig.claimRig.comments, activeRig.clock.t).active?.holder, 'run-9401-1');
+
+  // ③ 保护：Hub 查无该 run（快照与 findRun 都未注入）→ 不能证实终态，照旧保护
+  const unknownRig = makeSweeperRig({ initialHolder: 'run-9402-1' });
+  await unknownRig.sweeper.sweep();
+  assert.equal(unknownRig.releasedCalls.length, 0, 'run 终态无法证实时不得释放 run- 型占位');
+  assert.equal(parseClaims(unknownRig.claimRig.comments, unknownRig.clock.t).active?.holder, 'run-9402-1');
+});
+
+// ---- #1497 / #1499 / #1504：迟到无结论的真值核验与同 head 有界自动重审（假 GitHub / 假 Hub 端到端） ----
+
+const GATE_ONLY_SUMMARY = '[对齐门] 全部门禁通过';
+const waitingCiRun = id => ({
+  id, rule: 'PR独立审阅', state: 'done', finishedAt: new Date(T0 - 60_000).toISOString(),
+  summary: 'Waiting for CI to finish.', events: [{ subject: 'pr-42' }],
+});
+
+/** 假 GitHub + 假 Hub：PR 状态、CI 汇总与 head 都可按轮次改写，sweep 每次都是全新实例（模拟 Hub 重启）。 */
+function makeLiveRig(t, { state = 'OPEN', head = 'sha1', rollup = null } = {}) {
+  const world = { state, head, rollup };
+  const posted = [];
+  const woken = [];
+  const rig = makeWakeRig(t, {
+    lookupPrState: async () => ({ number: 42, state: world.state, headSha: world.head, statusCheckRollup: world.rollup }),
+    lookupPr: async () => ({ number: 42, headSha: world.head, state: world.state, statusCheckRollup: world.rollup }),
+    postEvent: async event => { posted.push(event); return { event: 900 + posted.length }; },
+    wake: async (id, text) => { woken.push({ id, text }); },
+  });
+  return { rig, world, posted, woken, sweeps: () => woken.filter(w => /未识别到结论|认不出结论|停止自动重审|CI 检查未通过/.test(w.text)), merged: () => woken.filter(w => /已合并/.test(w.text)) };
+}
+
+test('#1497/#1499：PR 已 MERGED 后收到仅「[对齐门]」的迟到无结论——只发 1 次 merged、0 次 unparsed 且重跑去重', async t => {
+  const env = makeLiveRig(t, { state: 'MERGED' });
+  env.rig.runs.push({ id: 25801, rule: 'PR独立审阅', state: 'done', finishedAt: new Date(T0 - 60_000).toISOString(), summary: GATE_ONLY_SUMMARY, events: [{ subject: 'pr-42' }] });
+
+  const r1 = await env.rig.sweep();
+  assert.equal(env.merged().length, 1, '已合并的 PR 必须补发 1 次幂等 merged 唤醒');
+  assert.equal(env.sweeps().length, 0, '严禁对已合并 PR 发 unparsed 重审提示');
+  assert.equal(r1.unparsed.includes(42), false, '迟到的无结论不得记为 unparsed 回传');
+  assert.equal(env.rig.item().done, true, '按 GitHub 实际状态标记结案');
+  assert.equal(env.posted.length, 0, '已合并的 PR 不得再派审阅');
+
+  const r2 = await env.rig.sweep();
+  const r3 = await env.rig.sweep();
+  assert.equal(env.merged().length, 1, '重复 sweep 不得重复合并唤醒');
+  assert.equal(env.sweeps().length, 0);
+  assert.deepEqual([r2.reported.includes(42), r3.reported.includes(42)], [false, false], '已结案条目不再重复回传');
+});
+
+test('#1499：PR 已 CLOSED（非合并）不当 MERGED 处理，抑制无结论重审提示并结案', async t => {
+  const env = makeLiveRig(t, { state: 'CLOSED' });
+  env.rig.runs.push({ id: 25802, rule: 'PR独立审阅', state: 'done', finishedAt: new Date(T0 - 60_000).toISOString(), summary: GATE_ONLY_SUMMARY, events: [{ subject: 'pr-42' }] });
+
+  await env.rig.sweep();
+  assert.equal(env.merged().length, 0, 'CLOSED 绝不能按 MERGED 处理');
+  assert.equal(env.sweeps().length, 0, '已关闭的 PR 不发任何重审/无结论提示');
+  assert.equal(env.rig.item().done, true);
+  assert.equal(env.posted.length, 0);
+  await env.rig.sweep();
+  assert.equal(env.merged().length + env.sweeps().length, 0, '重跑保持静默');
+});
+
+test('#1497：GitHub 状态核实失败时不虚报终态、不标已处理，保留下轮重试', async t => {
+  const env = makeLiveRig(t, { state: 'OPEN' });
+  env.rig.runs.push({ id: 25803, rule: 'PR独立审阅', state: 'done', finishedAt: new Date(T0 - 60_000).toISOString(), summary: GATE_ONLY_SUMMARY, events: [{ subject: 'pr-42' }] });
+  let boom = true;
+  const options = {
+    lookupPrState: async () => { if (boom) throw new Error('gh: API rate limit'); return { number: 42, state: 'OPEN', headSha: 'sha1' }; },
+  };
+  const rig = makeWakeRig(t, {
+    ...options,
+    lookupPr: async () => ({ number: 42, headSha: 'sha1', state: 'OPEN' }),
+    postEvent: async event => { env.posted.push(event); return { event: 1 }; },
+    wake: async (id, text) => { env.woken.push({ id, text }); },
+  });
+  rig.runs.push({ id: 25803, rule: 'PR独立审阅', state: 'done', finishedAt: new Date(T0 - 60_000).toISOString(), summary: GATE_ONLY_SUMMARY, events: [{ subject: 'pr-42' }] });
+
+  const r1 = await rig.sweep();
+  assert.equal(rig.item().done, undefined, '核实失败绝不能标为已处理');
+  assert.equal(env.merged().length, 0, '核实失败绝不虚报已合并');
+  assert.ok(r1.errors.some(line => /状态核实失败/.test(line)), '记下核实失败供下轮重试');
+  boom = false;
+  await rig.sweep();
+  assert.equal(rig.item().done, undefined, 'OPEN PR 恢复后不得误标结案');
+  assert.equal(env.posted.length, 1, '恢复后按 OPEN 补做一次同 head 重审');
+  assert.equal(rig.item().rereviewCount, 1);
+});
+
+test('#1504：等 CI 无结论 → CI pending 暂缓 → CI 转绿释放占位并自动派发 :r1 重审，Hub 重启不并发', async t => {
+  const env = makeLiveRig(t, { rollup: [{ status: 'IN_PROGRESS' }] });
+  env.rig.runs.push(waitingCiRun(25817));
+
+  // ① CI 未跑完：本轮既不误报也不重审，落盘 pendingRereview 待下轮复查。
+  const r1 = await env.rig.sweep();
+  assert.equal(env.posted.length, 0, 'CI 未跑完时不得派发重审');
+  assert.equal(env.sweeps().length, 0, 'CI 未跑完时不发误报唤醒');
+  assert.equal(env.rig.item().pendingRereview?.head, 'sha1');
+  assert.equal(env.rig.item().pendingRereview?.runId, '25817');
+  assert.equal(env.rig.item().rereviewCount, undefined, '暂缓不得预扣重审次数');
+  assert.deepEqual(r1.healed, []);
+
+  // ② 模拟 Hub 重启（全新 sweeper 实例读回磁盘状态），CI 仍未跑完 → 继续暂缓，不并发。
+  env.world.rollup = [{ status: 'IN_PROGRESS' }];
+  await env.rig.sweep();
+  assert.equal(env.posted.length, 0, '重启后 CI 仍未跑完不得派发');
+
+  // ③ CI 转绿：释放占位并按同 head 派发第 1 轮重审（幂等 ID 带 :r1）。
+  env.world.rollup = [{ status: 'COMPLETED', conclusion: 'SUCCESS' }];
+  const r2 = await env.rig.sweep();
+  assert.equal(env.posted.length, 1, 'CI 转绿后必须自动派发重审');
+  assert.match(env.posted[0].id, /:r1$/, '同 head 重审事件 ID 必须带 :r1 幂等后缀');
+  const rereviewDetail = JSON.parse(env.posted[0].detail);
+  assert.equal(rereviewDetail.rereviewRound, 1);
+  assert.equal(rereviewDetail.rereviewReason, 'waiting-for-ci');
+  assert.equal(env.rig.item().rereviewCount, 1, '只有派发成功才递增计数');
+  assert.equal(env.rig.item().pendingRereview, undefined, '派发成功后清除暂缓标记');
+  assert.equal(env.rig.item().rereviewHead, 'sha1');
+  assert.deepEqual(r2.healed, [42]);
+  assert.equal(env.sweeps().length, 0, '自动重审期间不发误报');
+
+  // ④ 重审 run 被 Hub 接单（claimed）后重启：绝不并发重复派发。
+  env.rig.runs.push({ id: 25818, rule: 'PR独立审阅', state: 'claimed', createdAt: new Date(T0 - 60_000).toISOString(), events: [{ subject: 'pr-42' }] });
+  await env.rig.sweep();
+  assert.equal(env.posted.length, 1, '已有活跃审阅 run 时绝不并发重复派发');
+
+  // ⑤ 重审 run 回传终态结论：正常收口，不再重审。
+  env.rig.runs.length = 0;
+  env.rig.runs.push({ id: 25818, rule: 'PR独立审阅', state: 'done', finishedAt: new Date(T0 - 1000).toISOString(), summary: 'VERDICT: CHANGES\n1. P1 src/x.mjs:1', events: [{ subject: 'pr-42' }] });
+  const r3 = await env.rig.sweep();
+  assert.deepEqual(r3.reworked, [42], '重审结论按正常返工闭环回传');
+  assert.equal(env.posted.length, 2, '返工事件投递一次');
+  assert.equal(env.rig.item().rereviewCount, 1, '有结论的轮次不再消耗重审配额');
+});
+
+test('#1504：同 head 重审达上限 3 次后停止自动重审并唤醒；新 head 重置计数；CI 失败不死循环', async t => {
+  const env = makeLiveRig(t, { rollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }] });
+  let nextRunId = 25900;
+  const pushWaiting = () => env.rig.runs.push(waitingCiRun(nextRunId++));
+
+  // 连续三轮无结论 → 恰好派发 r1/r2/r3 三次有界重审。
+  for (let i = 0; i < 3; i++) {
+    pushWaiting();
+    await env.rig.sweep();
+  }
+  assert.equal(env.posted.length, 3, '同 head 最多自动重审 3 次');
+  assert.deepEqual(env.posted.map(event => event.id.slice(-3)), [':r1', ':r2', ':r3'], '重审轮次依次幂等递增');
+  assert.equal(env.rig.item().rereviewCount, 3);
+
+  // 第四轮无结论：停止自动重审，只唤醒一次说明已达上限。
+  pushWaiting();
+  await env.rig.sweep();
+  assert.equal(env.posted.length, 3, '达上限后不得再自动派发（防无限循环）');
+  const limitWakes = env.woken.filter(w => /停止自动重审/.test(w.text));
+  assert.equal(limitWakes.length, 1, '达上限时发出 1 次明确唤醒');
+  await env.rig.sweep();
+  assert.equal(env.woken.filter(w => /停止自动重审/.test(w.text)).length, 1, '上限唤醒只发一次');
+
+  // 新 head 到达：计数清零，重新获得配额。
+  env.world.head = 'sha2';
+  pushWaiting();
+  await env.rig.sweep();
+  assert.equal(env.rig.item().rereviewCount, 1, 'head 前进后重审计数清零');
+  assert.equal(env.rig.item().rereviewHead, 'sha2');
+  assert.equal(env.posted.length, 4);
+  assert.match(env.posted[3].id, /:r1$/, '新 head 重新从 :r1 开始');
+
+  // CI 失败：不误合并、不死循环，清暂缓标记并唤醒作者。
+  env.world.rollup = [{ status: 'COMPLETED', conclusion: 'FAILURE' }];
+  pushWaiting();
+  await env.rig.sweep();
+  assert.equal(env.posted.length, 4, 'CI 失败时不再自动重审');
+  assert.equal(env.rig.item().rereviewCount, 1, 'CI 失败不消耗重审配额');
+  assert.equal(env.rig.item().done, undefined, 'CI 失败绝不按已合并/已结案处理');
+  assert.equal(env.merged().length, 0, 'CI 失败不得误判为已合并');
+  assert.equal(env.woken.filter(w => /CI 检查未通过/.test(w.text)).length, 1);
+  await env.rig.sweep();
+  assert.equal(env.posted.length, 4, 'CI 失败后反复 sweep 不死循环');
+});
+
+
+async function makeCliCiRig(t, { rollup = [{ status: 'IN_PROGRESS' }], runId = 25817, pr = 42, branch = 'feat/ci', headSha = 'sha1' } = {}) {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-cli-ci-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ rules: RULES }));
+  recordRegisteredPr(root, { repo: 'o/r', pr, branch, session: 'sess-author', project: '/p', headSha, at: T0 });
+  const callsFile = path.join(root, 'gh-calls.jsonl');
+  const rollupFile = path.join(root, 'rollup.json');
+  writeFileSync(rollupFile, JSON.stringify(rollup));
+  const posted = [];
+  const woken = [];
+  const hub = http.createServer(async (req, res) => {
+    let payload = [];
+    if (req.url === '/v1/state') {
+      payload = { runs: [{ id: runId, rule: 'PR独立审阅', state: 'done', finishedAt: new Date(T0 - 60_000).toISOString(), summary: 'Waiting for CI to finish.', events: [{ subject: `pr-${pr}` }] }], cards: [] };
+    } else if (req.method === 'POST' && req.url === '/v1/events') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      posted.push(JSON.parse(body));
+      payload = { event: 900 + posted.length };
+    } else if (req.method === 'POST' && req.url.endsWith('/messages')) {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      woken.push(JSON.parse(body));
+      payload = { ok: true };
+    } else if (req.url.startsWith('/api/scheduling-sessions')) {
+      payload = [{ id: 'sess-author', status: 'idle', messages: [], queued: [] }];
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(payload));
+  });
+  await new Promise(resolve => hub.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => hub.close(resolve)));
+  const url = `http://127.0.0.1:${hub.address().port}`;
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ url, owner: 'test', source: { name: 'local', key: 'test' } }));
+  const fakeBin = path.join(root, 'bin');
+  mkdirSync(fakeBin, { recursive: true });
+  const gh = path.join(fakeBin, 'gh');
+  writeFileSync(gh, `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify(args) + '\\n');
+const rollup = JSON.parse(fs.readFileSync(${JSON.stringify(rollupFile)}, 'utf8'));
+const jsonArg = args.includes('--json') ? String(args[args.indexOf('--json') + 1] || '') : '';
+if (args[0] === 'pr' && args[1] === 'view') {
+  if (jsonArg.includes('comments')) console.log(JSON.stringify({ headRefOid: '${headSha}', state: 'OPEN', comments: [] }));
+  else console.log(JSON.stringify({ number: ${pr}, state: 'OPEN', headRefOid: '${headSha}', statusCheckRollup: rollup }));
+} else if (args[0] === 'pr' && args[1] === 'list') {
+  console.log(JSON.stringify([{ number: ${pr}, title: 'ci', headRefOid: '${headSha}', url: 'https://github.com/o/r/pull/${pr}', statusCheckRollup: rollup }]));
+} else if (args[0] === 'api') {
+  console.log(JSON.stringify([[]]));
+} else {
+  console.log(JSON.stringify({}));
+}
+`, { mode: 0o700 });
+  const sweep = () => execFileAsync(process.execPath, ['scripts/pr-review-sweep.mjs', '--console', url, '--json'], {
+    env: { ...process.env, AGENT_AUTOLOOP_HOME: root, AUTOLOOP_GH: gh, HUB_SNAPSHOT_ENABLED: '0' }, timeout: 15000,
+  });
+  const stateItem = () => JSON.parse(readFileSync(path.join(root, SWEEP_STATE_FILE), 'utf8')).prs[`o/r#${branch}`];
+  return { root, callsFile, rollupFile, posted, woken, sweep, stateItem };
+}
+
+test('#1504 真实接线：CLI lookupPr 取回 statusCheckRollup，CI 未跑完暂缓、转绿后派发 :r1', async t => {
+  const rig = await makeCliCiRig(t);
+  await rig.sweep();
+  const calls = readFileSync(rig.callsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.ok(calls.some(args => args.some(arg => String(arg).includes('statusCheckRollup'))), '真实接线 lookupPr 必须向 gh 请求 statusCheckRollup');
+  assert.equal(rig.posted.length, 0, 'CI 未跑完时生产接线不得立即派发重审');
+  assert.equal(rig.stateItem().pendingRereview?.head, 'sha1', 'CI 未跑完应落盘暂缓待下轮复查');
+  assert.equal(rig.stateItem().rereviewCount, undefined, '暂缓不得预扣重审次数');
+
+  writeFileSync(rig.rollupFile, JSON.stringify([{ status: 'COMPLETED', conclusion: 'SUCCESS' }]));
+  await rig.sweep();
+  assert.equal(rig.posted.length, 1, 'CI 转绿后生产接线应派发同 head 重审');
+  assert.match(rig.posted[0].id, /:r1$/, '派发的重审事件 ID 带 :r1');
+  assert.equal(JSON.parse(rig.posted[0].detail).rereviewReason, 'waiting-for-ci');
+  assert.equal(rig.stateItem().rereviewCount, 1);
+  assert.equal(rig.stateItem().pendingRereview, undefined);
+});
+
+test('#1504 真实接线：CI 失败时不自动重审，清暂缓并唤醒作者（statusCheckRollup 生效）', async t => {
+  const rig = await makeCliCiRig(t, { rollup: [{ status: 'COMPLETED', conclusion: 'FAILURE' }] });
+  await rig.sweep();
+  assert.equal(rig.posted.length, 0, 'CI 失败时不得自动派发重审');
+  assert.equal(rig.stateItem().rereviewCount, undefined, 'CI 失败不消耗重审配额');
+  assert.equal(rig.stateItem().pendingRereview, undefined, 'CI 失败清掉暂缓标记');
+  assert.match(rig.woken.map(m => m.text).join('\n'), /CI 检查未通过/, 'CI 失败时唤醒作者交人工处理');
 });

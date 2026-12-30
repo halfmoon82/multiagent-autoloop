@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_TTL_MS, createReviewClaims, parseClaims, claimMarker, hubReviewHolder, parseHubReviewHolder } from '../src/review-claim.mjs';
+import { DEFAULT_TTL_MS, createReviewClaims, parseClaims, claimMarker, hubReviewHolder, parseHubReviewHolder, parseReviewRunHolder, parseLegacyPrReviewHolder } from '../src/review-claim.mjs';
 
 // 占位有效期是操作手感的一部分：3 小时曾让一次挂死的审阅把作者卡了三个半小时，
 // 2026-12-15 定为 30 分钟。锁住它，免得顺手改回去没人发现。
@@ -423,4 +423,39 @@ test('Hub 审阅持有者标识：生成与解析真实 runId/attempt，拒绝�
   const retry = await claims.claim({ pr: '116', repo: 'owner/repo', holder: 'hub-pr-review-7012-3' });
   assert.equal(retry.ok, true, '同 runId 更高 attempt 重试必须自动接替已结束的低 attempt 占位');
   assert.equal((await claims.inspect({ pr: '116', repo: 'owner/repo' })).active?.holder, 'hub-pr-review-7012-3');
+});
+
+// #1504/#1222：严格识别 run 型占位（hub-run / raw-run）与旧式单段 PR 号占位（legacy-pr），互不越界。
+test('审阅占位解析：parseReviewRunHolder 严格识别 hub-run/raw-run，parseLegacyPrReviewHolder 只认旧式单段 PR 号', () => {
+  // hub-run：hub-pr-review-<runId>-<attempt>，runId 与 attempt 都必须是正整数（无前导零）。
+  assert.deepEqual(parseReviewRunHolder('hub-pr-review-7012-2'), { kind: 'hub-run', runId: 7012, attempt: 2 });
+  assert.deepEqual(parseReviewRunHolder('hub-pr-review-1-1'), { kind: 'hub-run', runId: 1, attempt: 1 });
+  // raw-run：run-<runId>-<attempt>（#1504 直接以 run 标识占位的形态）。
+  assert.deepEqual(parseReviewRunHolder('run-8899-1'), { kind: 'raw-run', runId: 8899, attempt: 1 });
+  // 非法形态一律 null，绝不误判。
+  assert.equal(parseReviewRunHolder('hub-pr-review-42'), null, '旧式单段 PR 号不是 run 型占位');
+  assert.equal(parseReviewRunHolder('hub-pr-review-rv1-1'), null, 'runId 非正整数不认');
+  assert.equal(parseReviewRunHolder('run-abc-1'), null);
+  assert.equal(parseReviewRunHolder('run-007-1'), null, 'runId 带前导零不认');
+  assert.equal(parseReviewRunHolder('run-1-0'), null, 'attempt 为 0 不认');
+  assert.equal(parseReviewRunHolder('run-1'), null);
+  assert.equal(parseReviewRunHolder('hub-dag-node'), null);
+  assert.equal(parseReviewRunHolder('codex-9f94e800'), null);
+  assert.equal(parseReviewRunHolder(''), null);
+  assert.equal(parseReviewRunHolder(null), null);
+  assert.equal(parseReviewRunHolder(undefined), null);
+
+  // legacy-pr：只认旧式单段 hub-pr-review-<prNumber>（#1222）。
+  assert.deepEqual(parseLegacyPrReviewHolder('hub-pr-review-42'), { kind: 'legacy-pr', prNumber: 42 });
+  assert.equal(parseLegacyPrReviewHolder('hub-pr-review-7012-2'), null, '两段式是 run 型占位，不是 legacy');
+  assert.equal(parseLegacyPrReviewHolder('hub-pr-review-0'), null, 'PR 号必须为正整数');
+  assert.equal(parseLegacyPrReviewHolder('hub-pr-review-042'), null);
+  assert.equal(parseLegacyPrReviewHolder('run-42-1'), null);
+  assert.equal(parseLegacyPrReviewHolder('hub-dag-node'), null);
+  assert.equal(parseLegacyPrReviewHolder(''), null);
+  assert.equal(parseLegacyPrReviewHolder(null), null);
+
+  // 向后兼容：parseHubReviewHolder 旧行为完全不变（旧式单段仍返回 null）。
+  assert.equal(parseHubReviewHolder('hub-pr-review-42'), null);
+  assert.deepEqual(parseHubReviewHolder('hub-pr-review-7012-2'), { holder: 'hub-pr-review-7012-2', runId: '7012', attempt: 2 });
 });

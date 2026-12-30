@@ -5,7 +5,8 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  MAX_REVIEW_ROUNDS, buildReviewReport, buildReviewRequest, parsePrCreate, parseReviewVerdict, prNumberFromEventId, reviewRequestId,
+  MAX_REVIEW_ROUNDS, MAX_SAME_HEAD_REREVIEWS, buildReviewReport, buildReviewRequest, isAlignmentGateOnlySummary, isWaitingForCiSummary,
+  normalizeRereviewRound, parsePrCreate, parseReviewVerdict, prNumberFromEventId, reviewRequestId,
   reviewRoundsExhausted, splitStatements, summaryTail, generatedPrRules, prChainEventType, prNumberFromSubject, repoFromRemote, resolvePrRoute,
 } from '../src/pr-review-chain.mjs';
 import { SWEEP_STATE_FILE, createPrReviewSweeper, findCreatedPrs, readRecentAudit, registerPrForReview, reviewablePr } from '../src/pr-review-sweep.mjs';
@@ -151,6 +152,19 @@ test('审阅结论解析：句末标点 + CHANGES 后破折号说明（run 21564
   assert.equal(parseReviewVerdict('核对完成。VERDICT: CHANGES —').kind, 'unknown', '破折号后无说明不认');
 });
 
+// 2026-12-30 实证 run 26302：ACP 聚合把执行过程与终态回执粘到同一行；
+// 终态明确携带 PR 号和破折号说明，不能再误报为 unknown 并触发无效唤醒。
+test('审阅结论解析：句末标点 + MERGED 后破折号说明（run 26302 实况）', () => {
+  const output = 'Head matches. Claim and diff.MERGED: #1524 — PR 审阅链修复已按 401875b 合并（合并提交 703c1c5，CI 全绿）。';
+  assert.deepEqual(parseReviewVerdict(output), {
+    kind: 'merged',
+    pr: 1524,
+    line: 'MERGED: #1524 — PR 审阅链修复已按 401875b 合并（合并提交 703c1c5，CI 全绿）。',
+  });
+  assert.equal(parseReviewVerdict('审阅者写「MERGED: #10 — 假设说明」但 PR 还开着').kind, 'unknown', '转述不是终态回执');
+  assert.equal(parseReviewVerdict('Head matches. MERGED: #1524 但我还在等 CI').kind, 'unknown', '无破折号终态说明不认');
+});
+
 test('审阅结论解析：ESCALATE 升档结论识别与负例边界（不视为通过）', () => {
   assert.deepEqual(parseReviewVerdict('VERDICT: ESCALATE'), { kind: 'escalate', targetTier: null, line: 'VERDICT: ESCALATE' });
   assert.deepEqual(parseReviewVerdict('VERDICT: ESCALATE heavy — 涉及跨模块并发锁'), { kind: 'escalate', targetTier: 'heavy', line: 'VERDICT: ESCALATE heavy — 涉及跨模块并发锁' });
@@ -286,7 +300,7 @@ test('登记：作者会话开 PR → 向 Hub 投一条审阅请求；重复巡�
   const again = createPrReviewSweeper({ root: f.root, now: () => f.clock.t, log: () => {}, readAudit: async () => f.world.audit, lookupPr: async () => f.world.prs['fix/x'], postEvent: async e => f.posted.push(e), readRuns: async () => [], wake: async () => {}, ...ROUTING });
   await again.sweep();
   assert.equal(f.posted.length, 1, '重启后（状态落盘）也不重复投');
-  assert.equal(JSON.parse(readFileSync(path.join(f.root, SWEEP_STATE_FILE), 'utf8')).prs['#fix/x'].number, 42);
+  assert.equal(JSON.parse(readFileSync(path.join(f.root, SWEEP_STATE_FILE), 'utf8')).prs['o/r#fix/x'].number, 42);
 });
 
 test('登记：查不到 PR、标题带 [skip-review]、投事件失败——都不记已登记（失败的下轮重试，其余不投）', async () => {
@@ -633,7 +647,7 @@ test('自愈：连续僵死达上限后停止自动重试并唤醒作者会话�
   }
   assert.ok(f.woken.some(item => /僵死/.test(item.text) && /PR #42/.test(item.text)), '超过重试上限必须升级唤醒作者会话');
   const state = JSON.parse(readFileSync(path.join(f.root, SWEEP_STATE_FILE), 'utf8'));
-  assert.equal(state.prs['#fix/x'].stuck, true);
+  assert.equal(state.prs['o/r#fix/x'].stuck, true);
 });
 
 // 回归：审阅结论前后夹带 billion-context 压缩提示行时，结论解析与末尾回执剥离不受影响。
@@ -649,4 +663,69 @@ test('parseReviewVerdict and summaryTail tolerate billion-context compressed hin
   const verdict = parseReviewVerdict(summary);
   assert.equal(verdict.kind, 'clean', '夹带压缩行时仍须解析出 CLEAN（P0=0 P1=0 P2=0）');
   assert.ok(!summaryTail(summary).includes('📦 [ACP] Compressed'), 'summaryTail 不得含压缩提示行');
+});
+
+// #1499/#1504：同 head 显式重审轮次原语 + 对齐门/等待 CI 占位输出识别。
+test('normalizeRereviewRound：非法或 <=0 归 0，正小数向下取整', () => {
+  assert.equal(MAX_SAME_HEAD_REREVIEWS, 3);
+  assert.equal(normalizeRereviewRound(0), 0);
+  assert.equal(normalizeRereviewRound(-2), 0);
+  assert.equal(normalizeRereviewRound('abc'), 0);
+  assert.equal(normalizeRereviewRound(null), 0);
+  assert.equal(normalizeRereviewRound(undefined), 0);
+  assert.equal(normalizeRereviewRound(NaN), 0);
+  assert.equal(normalizeRereviewRound(2.7), 2, '正整数向下取整');
+  assert.equal(normalizeRereviewRound('2'), 2);
+  assert.equal(normalizeRereviewRound(3), 3);
+});
+
+test('同 head 重审：rereviewRound 生成新幂等 ID 并进 detail，超上限抛 REREVIEW_LIMIT_EXCEEDED', () => {
+  const base = buildReviewRequest({ repo: 'o/r', pr: 9, headSha: 'abc' });
+  // 默认不传重审轮次：ID 与原格式一致，detail 不含 rereview 字段（向后兼容）。
+  assert.equal(base.id, reviewRequestId({ repo: 'o/r', pr: 9, head: 'abc' }));
+  assert.equal('rereviewRound' in JSON.parse(base.detail), false);
+  // 同 head 显式重审：新幂等 ID，普通重复投递仍去重。
+  const r1 = buildReviewRequest({ repo: 'o/r', pr: 9, headSha: 'abc', rereviewRound: 1, rereviewReason: '作者要求修复后复查' });
+  assert.notEqual(r1.id, base.id, '同 head 显式重审必须生成新幂等 ID');
+  assert.equal(r1.id, reviewRequestId({ repo: 'o/r', pr: 9, head: 'abc', rereviewRound: 1 }));
+  const d = JSON.parse(r1.detail);
+  assert.equal(d.rereviewRound, 1);
+  assert.equal(d.rereviewReason, '作者要求修复后复查');
+  // 升档 + 重审同时存在：两个轮次都进 ID。
+  const both = buildReviewRequest({ repo: 'o/r', pr: 9, headSha: 'abc', escalationRound: 2, rereviewRound: 3 });
+  assert.ok(both.id.endsWith(':esc-2:r3'), `期望后缀 :esc-2:r3，实际 ${both.id}`);
+  assert.equal(JSON.parse(both.detail).rereviewRound, 3);
+  assert.equal(JSON.parse(both.detail).escalationRound, 2);
+  // 超出同 head 重审上限：抛带 code 的 Error，不静默截断。
+  assert.throws(
+    () => buildReviewRequest({ repo: 'o/r', pr: 9, headSha: 'abc', rereviewRound: MAX_SAME_HEAD_REREVIEWS + 1 }),
+    err => err.code === 'REREVIEW_LIMIT_EXCEEDED',
+  );
+  assert.equal(buildReviewRequest({ repo: 'o/r', pr: 9, headSha: 'abc', rereviewRound: MAX_SAME_HEAD_REREVIEWS }).id
+    .endsWith(`:r${MAX_SAME_HEAD_REREVIEWS}`), true, '上限值本身仍可用');
+});
+
+test('对齐门 only 与等待 CI 输出：识别占位形态，绝不被 parseReviewVerdict 判成终态结论（#1499/#1504）', () => {
+  // 对齐门 only。
+  const gate = '[对齐门] 模式：light｜持久开放区：无相关知识｜当前开放区：足够｜隐藏区：无触发｜盲区：无触发';
+  assert.equal(isAlignmentGateOnlySummary(gate), true);
+  assert.equal(isAlignmentGateOnlySummary(`  ${gate}\n\n`), true, '去空白后仍只含对齐门行');
+  assert.equal(isAlignmentGateOnlySummary(''), false);
+  assert.equal(isAlignmentGateOnlySummary('正文结论'), false);
+  assert.equal(isAlignmentGateOnlySummary(`${gate}\nVERDICT: CHANGES`), false, '带实质结论行就不是 only');
+  // run 67180 实况：对齐门卡片与结论粘成一行——有结论，不是 only。
+  assert.equal(isAlignmentGateOnlySummary('[对齐门] …盲区：无触发Still reviewing.VERDICT: CHANGES'), false);
+  // 等待 CI。
+  assert.equal(isWaitingForCiSummary('tests all green, Waiting for CI checks to finish.'), true);
+  assert.equal(isWaitingForCiSummary('进度播报\n等待 CI 结果'), true);
+  assert.equal(isWaitingForCiSummary('CI 尚未完成，暂无结论'), true);
+  assert.equal(isWaitingForCiSummary(''), false);
+  assert.equal(isWaitingForCiSummary('全部检查通过，可以合并了'), false);
+  assert.equal(isWaitingForCiSummary('Waiting for CI, all good\nVERDICT: CLEAN abc1234'), false, '已有终态结论就不是纯等待');
+  // 这两类文本经 parseReviewVerdict 稳定落在非终态 kind（unknown），绝不误判为 merged/clean/approve/changes。
+  for (const text of [gate, 'still running tests, Waiting for CI to finish']) {
+    const kind = parseReviewVerdict(text).kind;
+    assert.equal(kind, 'unknown', `占位形态被误判为 ${kind}`);
+    assert.ok(!['merged', 'clean', 'approve', 'changes'].includes(kind));
+  }
 });

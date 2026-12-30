@@ -299,6 +299,40 @@ function workerFixture(options = {}) {
     client: { consoleUrl: 'http://127.0.0.1:50761', fetchFn, pollMs: 1, emit: () => {} } };
 }
 
+test('DAG worker keeps the registered project identity but starts in its claimed slot worktree', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'console-worker-dag-cwd-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'project');
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const mirror = path.join(root, 'mirror');
+  const store = createRunStore({ directory: path.join(root, 'dag-runs') });
+  const parent = store.createRun({ project, mirrorPath: mirror, planId: 'fixture', planDigest: 'fixture', nodeId: ROOT_NODE, role: 'dev',
+    nodes: [], confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true });
+  const node = store.claim(store.createNodeRun(parent.runId, { nodeId: 'a', role: 'dev' }).runId, { slot: 1 });
+  const worktree = path.join(mirror, '.worktrees', 'dag-' + parent.runId + '-slot-1');
+  mkdirSync(path.join(worktree, '.git'), { recursive: true });
+  const contextFile = path.join(root, 'worker', 'runs', 'fixture-1', 'context.json');
+  mkdirSync(path.dirname(contextFile), { recursive: true });
+  const dagContext = { project, rootRunId: parent.runId, runId: node.runId, nodeId: 'a', role: 'dev', generation: node.generation,
+    attempt: node.attempt, slot: 1, worktree, expectedAdvanceId: node.expectedAdvanceId };
+  writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'dag.fixture.dev', detail: JSON.stringify(dagContext) }] }));
+
+  let start;
+  const result = await runConsoleWorker({ access: 'edit', command: ['/fixture/codebuddy', '--acp'], cwd: project, prompt: 'fixture', contextFile }, {
+    requestFn: async (endpoint, body) => {
+      assert.equal(endpoint, '/api/worker-sessions');
+      start = body;
+      return { completedText: 'completed' };
+    },
+    emit: () => {},
+  });
+
+  assert.equal(result, 'completed');
+  assert.equal(start.cwd, worktree);
+  assert.equal(start.dagContext.project, project);
+  assert.equal(start.dagContext.worktree, worktree);
+});
+
 for (const cleanup of ['ok', 'http-error', 'lost-response', 'rejection', 'body-timeout']) {
   test(`confirmed reply and asks survive cleanup ${cleanup} through the plugin`, async () => {
     const f = workerFixture({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: fixedReply } }] });
@@ -1336,6 +1370,7 @@ const args = process.argv.slice(2);
 const port = Number(args[args.indexOf('--port') + 1]);
 const home = process.env.AGENT_AUTOLOOP_HOME;
 try { fs.appendFileSync(path.join(home, 'bili-pids.log'), process.pid + '\\n'); } catch {}
+try { fs.appendFileSync(path.join(home, 'bili-ports.log'), port + '\\n'); } catch {}
 function currentStatus() {
   try { return Number(JSON.parse(fs.readFileSync(path.join(home, 'bili-status.json'), 'utf8')).status) || 200; } catch { return 200; }
 }
@@ -1394,7 +1429,9 @@ function makeBackgroundWorkerFixture(t, { configOverrides = {}, proxyStatus = nu
   const requests = new ConsoleWorkerRequests(manager, {});
   const config = { root, rulesFile, projectRoots: [root] };
   const pidFile = path.join(root, 'bili-pids.log');
+  const portFile = path.join(root, 'bili-ports.log');
   const spawnedPids = () => (existsSync(pidFile) ? readFileSync(pidFile, 'utf8').split('\n').filter(Boolean).map(Number) : []);
+  const spawnedProxyOrigins = () => (existsSync(portFile) ? readFileSync(portFile, 'utf8').split('\n').filter(Boolean).map(port => 'http://127.0.0.1:' + Number(port)) : []);
   const runTurn = async () => {
     const requestId = randomUUID();
     const session = await requests.start(config, { requestId, command, cwd: root, prompt: '后台任务' });
@@ -1411,7 +1448,12 @@ function makeBackgroundWorkerFixture(t, { configOverrides = {}, proxyStatus = nu
     for (const pid of spawnedPids()) { try { process.kill(pid, 'SIGKILL'); } catch { /* 已退出 */ } }
     rmSync(root, { recursive: true, force: true });
   });
-  return { root, pluginDir, manager, requests, config, spawnEnvs, spawnedPids, runTurn };
+  return { root, pluginDir, manager, requests, config, spawnEnvs, spawnedPids, spawnedProxyOrigins, runTurn };
+}
+
+function assertNoFixtureProxyEnv(env, proxyOrigins, message) {
+  const value = String(env?.OPENAI_BASE_URL || '');
+  assert.ok(!proxyOrigins.some(origin => value.startsWith(origin + '/bili/')), message);
 }
 
 test('P1-2 回归：独立后台 worker 按盘上 installed+enabled 懒启动代理并接线，第二轮收养健康代理不重复 spawn，close 零孤儿回收', async t => {
@@ -1438,7 +1480,7 @@ test('P1-2 回归：独立后台 worker 按盘上 installed+enabled 懒启动代
   assert.equal(f.manager.billionContextWiring, null, 'close 后必须解绑管理器接线 resolver');
   const afterClose = await f.runTurn();
   assert.equal(afterClose.finished.text, '后台完成', 'close 后后台任务仍必须正常直连完成');
-  assert.ok(!String(f.spawnEnvs[2]?.OPENAI_BASE_URL || '').includes('/bili/'), 'close 后接线必须干净降级直连，绝不注入代理地址');
+  assertNoFixtureProxyEnv(f.spawnEnvs[2], f.spawnedProxyOrigins(), 'close 后绝不注入本实例已回收的代理地址');
   assert.deepEqual(f.spawnedPids(), pidsAfterFirst, 'close 之后绝不再启动代理子进程（零孤儿复活）');
 });
 
@@ -1459,7 +1501,7 @@ test('P1-2 回归：代理不健康（503）或 applyToBackgroundTasks 关闭时
     const f = makeBackgroundWorkerFixture(t, { proxyStatus: 503 });
     const done = await f.runTurn();
     assert.equal(done.finished.text, '后台完成', '代理不健康绝不阻塞后台任务');
-    assert.ok(!String(f.spawnEnvs[0]?.OPENAI_BASE_URL || '').includes('/bili/'), '不健康代理绝不注入代理地址');
+    assertNoFixtureProxyEnv(f.spawnEnvs[0], f.spawnedProxyOrigins(), '不健康代理绝不注入本实例代理地址');
     const pids = f.spawnedPids();
     await f.requests.close();
     for (const pid of pids) await waitBcPidGone(pid);
@@ -1469,7 +1511,7 @@ test('P1-2 回归：代理不健康（503）或 applyToBackgroundTasks 关闭时
     const f = makeBackgroundWorkerFixture(t, { configOverrides: { applyToBackgroundTasks: false } });
     const done = await f.runTurn();
     assert.equal(done.finished.text, '后台完成');
-    assert.ok(!String(f.spawnEnvs[0]?.OPENAI_BASE_URL || '').includes('/bili/'), 'applyToBackgroundTasks 关闭时绝不接线代理');
+    assertNoFixtureProxyEnv(f.spawnEnvs[0], f.spawnedProxyOrigins(), 'applyToBackgroundTasks 关闭时绝不注入本实例代理地址');
     const pids = f.spawnedPids();
     await f.requests.close();
     for (const pid of pids) await waitBcPidGone(pid);

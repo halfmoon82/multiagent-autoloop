@@ -6,20 +6,25 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { promisify } from 'node:util';
 import { createController, HUB_TERMINAL, verificationTail } from './dag-controller.mjs';
+import { extractApprovedShaFromComments } from './dag-controller.mjs';
 import { createGhAdapter } from './dag-gh.mjs';
+import { repoFromRemote } from './pr-review-chain.mjs';
 import { acquireControllerLock } from './dag-lock.mjs';
 import { createPublisher } from './dag-publish.mjs';
 import { ROOT_NODE, belongsToRoot, createRunStore, isTerminal, RECEIPT_DIAG_CATEGORIES, redactDiagText } from './dag-run.mjs';
 import { TERMINAL_STATUS_LABELS } from './node-events.mjs';
 import { registerSessionArtifact, validateArtifactPath } from './artifacts.mjs';
-import { SessionArchive } from './session-archive.mjs';
-import { createProgressNotifier, createSentStore, createWakeHistoryStore, wakeHistoryFile, wakeSentFile } from './dag-stall.mjs';
+import { SessionArchive, resolveContinuationChain } from './session-archive.mjs';
+import { createDeliveryRecordStore, createProgressNotifier, createSentStore, createWakeHistoryStore, deliveryRecordFile, reconcileDeliveryRecords, wakeHistoryFile, wakeSentFile } from './dag-stall.mjs';
 import { createSlotRuntime, seg } from './dag-slots.mjs';
 import { createSharedDeps } from './dag-deps.mjs';
 import * as wip from './dag-wip.mjs';
 import { hubRequest } from './hub.mjs';
 import { verifyDesign as defaultVerifyDesign } from './design-verify.mjs';
+import { designContractDigest } from './design-baseline.mjs';
+import { normalizeProjectPath } from './dag.mjs';
 import { ensureMirror } from './dag-mirror.mjs';
 import { loadEnabledTiers } from './dag-tier.mjs';
 import { createCrossPlatformApproachChooser, NO_CROSS_PLATFORM_ROUTE, NO_CROSS_PLATFORM_SAME_TIER } from './dag-approach.mjs';
@@ -36,6 +41,14 @@ import { collectUnpricedReasons } from '../mobile/src/core/billing.mjs';
 export { dagEventType } from './dag-routing.mjs';
 
 export const MIN_POLL_MS = 5000;
+const execFileAsync = promisify(execFile);
+const COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+const GITHUB_PR_URL = new RegExp('^https://github\\.com/([^/]+/[^/]+)/pull/(\\d+)$');
+const GITHUB_ISSUE_URL = new RegExp('^https://github\\.com/([^/]+/[^/]+)/issues/(\\d+)$');
+// 单根 DAG 的控制器可能因大型 Git 操作或外部验证停滞。到期只隔离本根：
+// 不取消未完成操作、不释放槽位，也不启动第二个 tick。
+export const ROOT_TICK_TIMEOUT_MS = 60_000;
+export const ROOT_TICK_START_GRACE_MS = 100;
 const HUB_STATES = new Set(['queued', 'claimed', 'unknown', 'done', 'nothing', 'cancelled']);
 const msg = error => String(error?.message || error).replace(/[\r\n]+/g, ' ');
 
@@ -64,7 +77,7 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
   const outcome = eventNo => request(config, `/v1/events/${encodeURIComponent(eventNo)}`, { auth: 'source' });
   const newest = out => [...(out?.runs || [])].sort((a, b) => b.run - a.run)[0] || null;
   return {
-    async dispatch({ run, slot, worktree, branch, expectedAdvanceId, tier, platform, tierBumped, prompt, saveRoute }) {
+    async dispatch({ run, slot, worktree, branch, expectedAdvanceId, tier, platform, tierBumped, prompt, saveRoute, onDispatchMeta }) {
       const cwd = project || run.project;
       const raw = readDagRules(config);
       const source = dagSource(config, raw);
@@ -154,6 +167,25 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
         actual = { ...ordinary(), fallback: true, reason: fallbackReason };
         saveRoute?.(actual);
         res = await post(actual);
+      }
+      if (typeof onDispatchMeta === 'function') {
+        try {
+          const matchedRule = raw ? dagRoute(raw, source, actual.type) : null;
+          const matchedAgent = matchedRule?.to ? raw?.agents?.[matchedRule.to] : null;
+          const posInt = value => (Number.isSafeInteger(value) && value > 0 ? value : null);
+          const host = matchedRule?.to ? dagAgentHost(raw, matchedRule.to) : null;
+          const hostDetoured = Boolean(host && raw && isDagHostDetoured(raw, readDetours(config), host));
+          onDispatchMeta({
+            eventType: actual.type,
+            routed: Array.isArray(res.routed) ? [...res.routed] : null,
+            unrouted: Array.isArray(res.routed) && res.routed.length === 0,
+            ruleName: matchedRule?.name ?? null,
+            rulePaused: matchedRule ? Boolean(matchedRule.paused === true || matchedRule.enabled === false) : null,
+            ruleLimit: posInt(matchedRule?.parallel) ?? posInt(matchedRule?.maxActive),
+            agentLimit: posInt(matchedAgent?.maxActive),
+            hostDetoured,
+          });
+        } catch { /* 观测元数据采集失败不影响派发 */ }
       }
       return {
         hubRunId: res.event,
@@ -306,6 +338,76 @@ export function sharedDepsFor(root, options = {}) {
   return sharedDepsByRoot.get(root);
 }
 
+function githubPrIdentity(prUrl, root) {
+  const match = GITHUB_PR_URL.exec(String(prUrl || ''));
+  const repo = repoFromRemote(root?.remoteUrl);
+  if (!match || !repo || match[1] !== repo) throw new Error('PR URL 不属于 DAG 冻结的 GitHub remote');
+  return { repo, number: match[2] };
+}
+
+function githubIssueIdentity(issueUrl, root) {
+  const match = GITHUB_ISSUE_URL.exec(String(issueUrl || ''));
+  const repo = repoFromRemote(root?.remoteUrl);
+  if (!match || !repo || match[1] !== repo) throw new Error('Issue URL 不属于 DAG 冻结的 GitHub remote');
+  return { repo, number: match[2] };
+}
+
+async function ghJson(cwd, args) {
+  const { stdout } = await execFileAsync('gh', args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  try { return JSON.parse(stdout); } catch { throw new Error('GitHub CLI 返回不是合法 JSON'); }
+}
+
+async function ghPaginatedJson(cwd, endpoint) {
+  const { stdout } = await execFileAsync('gh', ['api', '--paginate', '--slurp', endpoint], { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  let pages;
+  try { pages = JSON.parse(stdout); } catch { throw new Error('GitHub CLI 分页返回不是合法 JSON'); }
+  if (!Array.isArray(pages) || pages.some(page => !Array.isArray(page))) throw new Error('GitHub CLI 分页返回不是文件列表');
+  return pages.flat();
+}
+
+function createExternalDeliveryInspectors({ rootRun, rt, publisher, verifyDesign, store, baseRef }) {
+  const inspectExternalDelivery = async ({ root, prUrl }) => {
+    const { repo, number } = githubPrIdentity(prUrl, root);
+    const value = await ghJson(root.mirrorPath, ['pr', 'view', number, '-R', repo, '--json', 'url,state,headRefOid,baseRefName,mergeCommit,mergedAt,comments']);
+    const headSha = String(value?.headRefOid || '').trim();
+    const mergeCommit = String(value?.mergeCommit?.oid || '').trim();
+    if (value?.url !== prUrl || value?.state !== 'MERGED' || value?.baseRefName !== root.baseBranch || !COMMIT_SHA.test(headSha) || !COMMIT_SHA.test(mergeCommit)) {
+      throw new Error('PR 未满足冻结 remote、目标分支或已合入提交要求');
+    }
+    const reviewedHeadSha = extractApprovedShaFromComments(value.comments, headSha, { merged: true, mergedAt: value.mergedAt });
+    if (reviewedHeadSha !== headSha) throw new Error('PR 缺少同一 head 的独立审阅证据');
+    await publisher.baseline();
+    await rt.git(rt.project, ['merge-base', '--is-ancestor', mergeCommit, baseRef]);
+    const files = (await ghPaginatedJson(root.mirrorPath, `repos/${repo}/pulls/${number}/files?per_page=100`)).map(file => normalizeProjectPath(file?.filename));
+    if (!files?.length) throw new Error('PR 缺少可信改动文件清单');
+    return { merged: true, prNumber: Number(number), headSha, mergeCommit, reviewedHeadSha, mergedAt: value.mergedAt || null, files };
+  };
+  const verifyExternalDesign = async ({ root, node, nodeId, commit }) => {
+    if (typeof verifyDesign !== 'function') throw new Error('设计 verifier 不可用');
+    const contract = node.contract?.design;
+    if (!contract || !root.designBaseline) throw new Error('设计节点缺少冻结设计基线');
+    const evidenceDir = path.join(store.directory, 'design-evidence', root.runId, nodeId, 'external', commit);
+    const result = await verifyDesign({ nodeId, project: root.mirrorPath, commit, designBaseline: root.designBaseline, contract, evidenceDir });
+    const evidence = result?.evidence;
+    const contractDigest = designContractDigest({ designDigest: root.designBaseline.designDigest, contract });
+    if (result?.ok !== true || result?.status !== 'pass' || !evidence
+      || evidence.commit !== commit || evidence.designDigest !== root.designBaseline.designDigest
+      || evidence.contractDigest !== contractDigest || evidence.verifierOk !== true
+      || !Array.isArray(evidence.checks) || evidence.checks.some(check => check?.ok !== true)
+      || (Array.isArray(evidence.knownDeviations) && evidence.knownDeviations.length)) {
+      throw new Error('冻结设计验证未产生当前提交的完整通过证据');
+    }
+    return { ok: true, evidence, identity: { source: 'external-delivery-reconciliation', commit, designDigest: evidence.designDigest, contractDigest, status: 'pass' } };
+  };
+  const inspectIntegrationReview = async ({ root, issueUrl }) => {
+    const { repo, number } = githubIssueIdentity(issueUrl, root);
+    const value = await ghJson(root.mirrorPath, ['issue', 'view', number, '-R', repo, '--json', 'url,state,closedAt']);
+    if (value?.url !== issueUrl || value?.state !== 'CLOSED' || !value?.closedAt) throw new Error('整合审阅 Issue 尚未由可信 GitHub 状态确认关闭');
+    return { closed: true, closedAt: value.closedAt };
+  };
+  return { inspectExternalDelivery, verifyExternalDesign, inspectIntegrationReview };
+}
+
 // /v1/state 的 cards 只含未结案（open）卡片，主人已经答复的卡片落在 recentCards（state=done）
 // ——2026-12-17 苏州话链 t4-smoke-verify 事故：控制器只读 cards，owner-decision 停靠等不到答复，
 // 节点只能干等到远期 dueAt 或人工 revive（主人答复后整条链静默停住）。两段并集去重，同 id 以 cards 段为准。
@@ -328,7 +430,8 @@ export async function createDagRuntime({ rootRun, config, store, request = hubRe
   const hub = createHubAdapter({ config, request, project: rootRun.project });
   const baseRef = rootRun.baseBranch ? `refs/heads/${rootRun.baseBranch}` : 'origin/main';
   const cards = createDagCardChannel({ config, request });
-  return createController({ store, rootRunId: rootRun.runId, hub, rt, wip, publisher, baseRef, now, chooseApproach, blockedEvidence: createBlockedEvidence({ request, config }), cards, onVerifySettled });
+  const externalInspectors = createExternalDeliveryInspectors({ rootRun, rt, publisher, verifyDesign, store, baseRef });
+  return createController({ store, rootRunId: rootRun.runId, hub, rt, wip, publisher, baseRef, now, chooseApproach, blockedEvidence: createBlockedEvidence({ request, config }), cards, onVerifySettled, ...externalInspectors });
 }
 
 // hub.db 投影里 options 是 JSON 字符串，/v1/state 的 cardView 则是数组；对齐供 ownerAnswer 按 choice 取选项文案。
@@ -863,6 +966,14 @@ export function buildCloseoutMessage(data, { reportPath, reportSha256, at = new 
   for (const item of (data.deliverables || []).filter(entry => entry.verified)) {
     lines.push(`- ${item.purpose}：${item.path}（${item.status}，.sha256: ${item.sha256}）`);
   }
+  // #864 / R5：未验证或校验失败的约定产物必须显式列出，绝不静默漏报成「全部交付」
+  const unverified = (data.deliverables || []).filter(entry => !entry.verified);
+  if (unverified.length) {
+    lines.push(`未交付/未验证约定产物（${unverified.length} 项，交付未完成）：`);
+    for (const item of unverified) {
+      lines.push(`- 未交付：${item.path}（${item.purpose || '约定交付物'}${item.status ? `，${item.status}` : ''}）`);
+    }
+  }
   if (data.failureReason) lines.push(`终止原因：${data.failureReason}`);
   if (data.incompleteNodes.length) lines.push(`未完成项：${data.incompleteNodes.map(n => `${n.nodeId}(${n.state})`).join('、')}`);
   lines.push('在「产物」页打开完整报告');
@@ -893,6 +1004,13 @@ export function buildCloseoutMessage(data, { reportPath, reportSha256, at = new 
         status: entry.status,
         sha256: entry.sha256,
       })),
+      undeliveredDeliverables: unverified.map(entry => ({
+        path: entry.path,
+        purpose: entry.purpose,
+        status: entry.status || '未验证',
+        nodeId: entry.nodeId || null,
+      })),
+      deliveryIncomplete: unverified.length > 0,
     },
   };
 }
@@ -963,8 +1081,62 @@ export function isSchedulingSessionLive(sessionId, { runtimeRoot = null, schedul
   }
 }
 
-function resolveBoundSessionId({ rootRun, runtimeRoot, explicitSessionId = null, schedulingSessions = null } = {}) {
-  const direct = String(explicitSessionId || authorizationSessionId(rootRun) || rootRun?.sessionId || '').trim();
+// 读取会话记录快照（内存优先，其次磁盘存档）；读不到返回 null（调用方按「无本地记录」处理）。
+function readSessionSnapshot(sessionId, { runtimeRoot = null, schedulingSessions = null } = {}) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return null;
+  const live = schedulingSessions?.sessions;
+  if (live && typeof live.get === 'function') {
+    const rec = live.get(sid);
+    if (rec && typeof rec === 'object') return rec;
+  }
+  if (!runtimeRoot || !SESSION_UUID_RE.test(sid)) return null;
+  try {
+    const rec = JSON.parse(readFileSync(path.join(runtimeRoot, 'console-sessions', `${sid}.json`), 'utf8'));
+    return rec && typeof rec === 'object' ? rec : null;
+  } catch {
+    return null;
+  }
+}
+
+// 沿续跑链追同项目存活后继：优先经实时 SchedulingSessionManager（内存 + 存档 + 链尾），
+// 其次直接读存档链；任何解析异常都退化为「未解析」，绝不猜测目标会话。
+function followContinuationSuccessor(sessionId, { runtimeRoot = null, project = null, schedulingSessions = null } = {}) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return { sessionId: null, resolved: false, reason: 'not_found' };
+  if (typeof schedulingSessions?.resolveDeliverySession === 'function') {
+    try {
+      const res = schedulingSessions.resolveDeliverySession(sid, { project, kind: 'scheduling' });
+      if (res && typeof res === 'object') return res;
+    } catch { /* 实时管理器解析失败时退回存档链解析 */ }
+  }
+  try {
+    return resolveContinuationChain(runtimeRoot, sid, {
+      project,
+      kind: 'scheduling',
+      isLive: id => isSchedulingSessionLive(id, { runtimeRoot, schedulingSessions }),
+      getSession: id => {
+        const rec = readSessionSnapshot(id, { runtimeRoot, schedulingSessions });
+        if (!rec) return null;
+        return {
+          id: rec.id || id,
+          project: rec.project ?? null,
+          kind: rec.kind || 'scheduling',
+          status: rec.status ?? null,
+          continuedTo: rec.continuedTo || null,
+          continuedFrom: rec.continuedFrom || null,
+        };
+      },
+    });
+  } catch {
+    return { sessionId: null, resolved: false, reason: 'unresolved' };
+  }
+}
+
+// 证据式归属：仅在无冻结 sessionId 时使用，按同项目会话转录证据（runId/planId 文本、
+// 唯一活跃会话、生命周期重叠）挑出唯一归属会话；证据不足返回 null，绝不盲投。
+function inferBoundSessionId({ rootRun, runtimeRoot, explicitSessionId = null, schedulingSessions = null } = {}) {
+  const direct = String(explicitSessionId || '').trim();
   if (direct) return direct;
   if (!rootRun?.project) return null;
   const target = normalizeProjectKey(rootRun.project);
@@ -1045,6 +1217,86 @@ function resolveBoundSessionId({ rootRun, runtimeRoot, explicitSessionId = null,
   }
   const beforeEnd = candidates.filter(createdBeforeEnd);
   return beforeEnd.length === 1 ? beforeEnd[0].id : null;
+}
+
+// 解析终态交付目标（供 dag-stall / 终态报告共用）：冻结的 authorizationBasis.sessionId 不再免检直返。
+// 先做同项目校验（跨项目一律拒绝，绝不跨项目投递），再沿续跑链追同项目存活后继；
+// 已关闭且无存活后继时不返回可投递会话（reason=session_closed / closed），
+// 仅在确无归属目标时返回 sessionId=null（此时产物登记与消息投递都不得假报成功）。
+export function resolveDeliveryTarget(rootRun, { runtimeRoot = null, explicitSessionId = null, schedulingSessions = null } = {}) {
+  const project = rootRun?.project || null;
+  const target = normalizeProjectKey(project);
+  const frozen = String(explicitSessionId || authorizationSessionId(rootRun) || rootRun?.sessionId || '').trim();
+  const crossProject = reason => ({
+    sessionId: null, artifactSessionId: null, reason: 'cross_project', crossProject: true, frozenSessionId: frozen || null,
+  });
+  if (!rootRun || (!frozen && !project)) {
+    return { sessionId: null, artifactSessionId: null, reason: 'no_target', crossProject: false, frozenSessionId: frozen || null };
+  }
+
+  if (frozen) {
+    const snap = readSessionSnapshot(frozen, { runtimeRoot, schedulingSessions });
+    // 跨项目冻结会话：直接拒绝投递与登记，绝不把本 run 的结论写进他项目会话。
+    if (snap && target && snap.project && normalizeProjectKey(snap.project) !== target) return crossProject();
+    // 无论冻结会话当前存活、已关闭还是档案缺失（#1491 旧档 404），先沿续跑链追同项目存活后继。
+    const chain = followContinuationSuccessor(frozen, { runtimeRoot, project, schedulingSessions });
+    if (chain?.crossProject === true || chain?.reason === 'cross_project') return crossProject();
+    if (chain?.sessionId && chain.reason === 'ok') {
+      if (chain.sessionId !== frozen) {
+        return {
+          sessionId: chain.sessionId,
+          artifactSessionId: chain.sessionId,
+          reason: 'continued',
+          continuedFrom: frozen,
+          crossProject: false,
+          frozenSessionId: frozen,
+        };
+      }
+      return { sessionId: frozen, artifactSessionId: frozen, reason: 'ok', crossProject: false, frozenSessionId: frozen };
+    }
+    // 本地既无该会话也无任何后继（未落盘/自定义运行目录）：沿用冻结授权会话本身，保持既有交付语义。
+    if (!snap) {
+      return { sessionId: frozen, artifactSessionId: frozen, reason: 'frozen', crossProject: false, frozenSessionId: frozen };
+    }
+    if (isSchedulingSessionLive(frozen, { runtimeRoot, schedulingSessions })) {
+      return { sessionId: frozen, artifactSessionId: frozen, reason: 'ok', crossProject: false, frozenSessionId: frozen };
+    }
+    // 已关闭且无存活后继：保留该会话作为产物页归属（其产物清单仍可查看），但不得当作可投递会话。
+    return {
+      sessionId: null,
+      artifactSessionId: frozen,
+      reason: chain?.reason === 'session_closed' ? 'session_closed' : (chain?.reason || 'session_closed'),
+      closed: true,
+      crossProject: false,
+      frozenSessionId: frozen,
+    };
+  }
+
+  const inferred = inferBoundSessionId({ rootRun, runtimeRoot, schedulingSessions });
+  if (!inferred) {
+    return { sessionId: null, artifactSessionId: null, reason: 'no_target', crossProject: false, frozenSessionId: null };
+  }
+  const chain = followContinuationSuccessor(inferred, { runtimeRoot, project, schedulingSessions });
+  if (chain?.crossProject === true || chain?.reason === 'cross_project') return crossProject();
+  if (chain?.sessionId && chain.reason === 'ok' && chain.sessionId !== inferred) {
+    return {
+      sessionId: chain.sessionId,
+      artifactSessionId: chain.sessionId,
+      reason: 'continued',
+      continuedFrom: inferred,
+      crossProject: false,
+      frozenSessionId: null,
+    };
+  }
+  if (!isSchedulingSessionLive(inferred, { runtimeRoot, schedulingSessions })) {
+    return { sessionId: null, artifactSessionId: inferred, reason: 'session_closed', closed: true, crossProject: false, frozenSessionId: null };
+  }
+  return { sessionId: inferred, artifactSessionId: inferred, reason: 'inferred', crossProject: false, frozenSessionId: null };
+}
+
+// 兼容旧调用点：严格口径的绑定会话 ID（跨项目/无归属时为 null）。
+export function resolveBoundSessionId(opts = {}) {
+  return resolveDeliveryTarget(opts?.rootRun, opts).sessionId;
 }
 
 function finalReportStateFile({ store, config, runId }) {
@@ -1233,11 +1485,36 @@ export async function deliverDagFinalReport({
     saveFinalReportState(stateFile, store, rootRun.runId, state);
   }
 
+  // 交付目标：冻结会话经同项目校验与续跑链解析；跨项目或无归属目标时一律为 null，
+  // 产物登记与消息投递都据此判定，绝不向已关闭/他项目会话假报成功。
+  const delivery = resolveDeliveryTarget(rootRun, {
+    runtimeRoot: config?.root,
+    explicitSessionId: sessionId,
+    schedulingSessions,
+  });
+  const boundSessionId = delivery.artifactSessionId || delivery.sessionId || null;
+  const previousBoundSessionId = state.sessionId || null;
+  if (boundSessionId && boundSessionId !== previousBoundSessionId) {
+    // 续跑后绑定目标改指最新存活会话：同步刷新并补挂新会话「产物」页，避免崩溃恢复或延迟续跑后新会话缺产物
+    state.sessionId = boundSessionId;
+    state.continuedFrom = delivery.continuedFrom || previousBoundSessionId;
+    if (previousBoundSessionId) state.artifactsRegistered = false;
+  } else if (!state.sessionId) {
+    state.sessionId = boundSessionId;
+  }
+
   // 阶段 2：经显式会话产物登记通道挂入绑定调度会话「产物」页（不依赖交互轮次快照差，会话闲置或已关闭照常落盘）
-  const boundSessionId = state.sessionId || resolveBoundSessionId({ rootRun, runtimeRoot: config?.root, explicitSessionId: sessionId, schedulingSessions });
   if (!state.artifactsRegistered) {
+    if (!boundSessionId) {
+      // 无可用绑定会话（跨项目拒绝 / 无归属目标）：绝不假报登记成功，保留下轮重试路径
+      state.lastDeliveryError = `产物登记未完成：无可用绑定调度会话（${delivery.reason || 'no_target'}）`;
+      state.deliveryTargetReason = delivery.reason || 'no_target';
+      saveFinalReportState(stateFile, store, rootRun.runId, state);
+      log(`[dag-final-report] ${rootRun.runId} 无可用绑定调度会话，产物登记待补：${state.lastDeliveryError}`);
+      return { ok: true, pending: true, ...state };
+    }
     const registeredPaths = [];
-    if (boundSessionId && config?.root) {
+    if (config?.root) {
       registerSessionArtifact({
         root: config.root,
         sessionId: boundSessionId,
@@ -1273,7 +1550,8 @@ export async function deliverDagFinalReport({
     }
     Object.assign(state, {
       artifactsRegistered: true,
-      sessionId: boundSessionId || null,
+      sessionId: boundSessionId,
+      deliveryTargetReason: delivery.reason || null,
       registeredPaths,
     });
     saveFinalReportState(stateFile, store, rootRun.runId, state);
@@ -1287,46 +1565,81 @@ export async function deliverDagFinalReport({
       at: new Date(now()).toISOString(),
     });
     state.deliveryAttempts = (Number(state.deliveryAttempts) || 0) + 1;
+    // 实时管理器在场时只认它解析出的存活目标（已关闭无后继 / 跨项目一律拒投）；
+    // 无管理器时才回落写会话存档本身（该会话产物页与存档记录仍属本 run 的绑定目标）。
+    const managerDelivers = typeof schedulingSessions?.deliverCloseoutMessage === 'function';
+    const messageTargetId = managerDelivers
+      ? (delivery.sessionId || null)
+      : (delivery.artifactSessionId || delivery.sessionId || null);
     try {
       if (typeof deliverMessage === 'function') {
+        const customTargetId = delivery.sessionId || state.sessionId || null;
         await deliverMessage({
-          sessionId: state.sessionId,
+          sessionId: customTargetId,
           rootRun,
           message,
           reportPath: state.reportPath,
           reportSha256: state.reportSha256,
           data,
         });
-      } else if (state.sessionId) {
-        // 优先经实时 SchedulingSessionManager 投递（同步更新内存消息并持久化存档，避免下次 #persist 覆盖收口消息）；
-        // 会话已关闭不在内存时回落直接追加到会话存档。
-        let deliveredLive = false;
-        if (typeof schedulingSessions?.deliverCloseoutMessage === 'function') {
-          const liveRes = await schedulingSessions.deliverCloseoutMessage(state.sessionId, message, {
-            runId: rootRun.runId,
-            reportPath: state.reportPath,
-          });
-          deliveredLive = Boolean(liveRes?.delivered);
-        }
-        if (!deliveredLive) {
-          if (config?.root) {
-            await appendCloseoutToArchive({
-              runtimeRoot: config.root,
-              sessionId: state.sessionId,
-              message,
+        state.deliveredSessionId = customTargetId;
+        if (delivery.continuedFrom) state.continuedFrom = delivery.continuedFrom;
+      } else {
+        let delivered = false;
+        let deliveryReason = null;
+        let deliveredSessionId = null;
+        if (messageTargetId) {
+          // 优先经实时 SchedulingSessionManager 投递（同步更新内存消息并持久化存档，避免下次 #persist 覆盖收口消息）
+          if (managerDelivers) {
+            const liveRes = await schedulingSessions.deliverCloseoutMessage(messageTargetId, message, {
               runId: rootRun.runId,
               reportPath: state.reportPath,
+              project: rootRun.project,
             });
-          }
-          const live = schedulingSessions?.sessions?.get?.(state.sessionId);
-          if (live && Array.isArray(live.messages)) {
-            const exists = live.messages.some(item => typeof item?.text === 'string' && item.text.includes(rootRun.runId) && item.text.includes(state.reportPath));
-            if (!exists) {
-              live.messages.push(message);
-              live.updatedAt = message.at;
+            delivered = Boolean(liveRes?.delivered);
+            deliveryReason = delivered ? null : (liveRes?.reason || 'delivery_rejected');
+            if (delivered) {
+              deliveredSessionId = liveRes?.sessionId || messageTargetId;
+              if (liveRes?.continuedFrom) state.continuedFrom = liveRes.continuedFrom;
             }
+          } else {
+            // 无实时管理器：直接追加到绑定会话存档 / 内存消息，写穿才算投递成功
+            let appended = false;
+            if (config?.root) {
+              appended = await appendCloseoutToArchive({
+                runtimeRoot: config.root,
+                sessionId: messageTargetId,
+                message,
+                runId: rootRun.runId,
+                reportPath: state.reportPath,
+              });
+            }
+            const live = schedulingSessions?.sessions?.get?.(messageTargetId);
+            if (live && Array.isArray(live.messages)) {
+              const exists = live.messages.some(item => typeof item?.text === 'string' && item.text.includes(rootRun.runId) && item.text.includes(state.reportPath));
+              if (!exists) {
+                live.messages.push(message);
+                live.updatedAt = message.at;
+              }
+              appended = true;
+            }
+            delivered = appended;
+            deliveryReason = appended ? null : 'archive_unavailable';
+            if (delivered) deliveredSessionId = messageTargetId;
           }
+        } else {
+          deliveryReason = delivery.reason || 'no_target';
         }
+        if (!delivered) {
+          // 目标已关闭无后继 / 跨项目被拒 / 写入未落：绝不假报 messageDelivered，累加计数待下轮补投
+          state.lastDeliveryError = `收口消息未投递（${deliveryReason}）`;
+          state.deliveryTargetReason = delivery.reason || deliveryReason;
+          saveFinalReportState(stateFile, store, rootRun.runId, state);
+          log(`[dag-final-report] 收口消息未投递 ${rootRun.runId}（待下轮补投）：${state.lastDeliveryError}`);
+          return { ok: true, pending: true, ...state };
+        }
+        state.deliveredSessionId = deliveredSessionId || messageTargetId;
+        if (delivery.continuedFrom && !state.continuedFrom) state.continuedFrom = delivery.continuedFrom;
       }
       state.messageDelivered = true;
       state.deliveredAt = new Date(now()).toISOString();
@@ -1393,16 +1706,36 @@ function loadOrInitFinalReportCutoff({ mode = 'auto', baseDir, roots, store, con
   return { activatedAtMs, skippedRunIds };
 }
 
-// 启动接线：发现全部未终结 DAG，逐个恢复控制器并以有界频率轮询。单 DAG 单写入者（进程锁 + 本进程 in-flight 守卫）。
+// 启动接线：发现全部未终结 DAG，独立恢复控制器并以有界频率轮询。单 DAG 单写入者（进程锁 + 本进程 in-flight 守卫）。
 export function startDagControllers({ config, store, directory = path.join(config.root, 'dag-runs'), intervalMs = 15000, log = console.error, build = createDagRuntime, request = hubRequest, setIntervalFn = setInterval, clearIntervalFn = clearInterval, deliverFinalReport = deliverDagFinalReport, deliverMessage = null, schedulingSessions = null, finalReportCutoff = 'auto', ...rest } = {}) {
   const runStore = store || createRunStore({ directory });
-  const controllers = new Map(); // rootRunId → { ctl, lock } | { pending:true }
+  const controllers = new Map(); // rootRunId → { ctl, lock, adoptPromise?, tickPromise?, ... }
+  const terminalTasks = new Map(); // rootRunId → Promise（慢终态回收/报告单飞隔离）
   let inflight = null; let stopped = false; let pendingRerun = false;
   const every = Math.max(MIN_POLL_MS, Number(intervalMs) || MIN_POLL_MS);
+  const rootTickTimeoutMs = Number.isFinite(Number(rest.rootTickTimeoutMs)) && Number(rest.rootTickTimeoutMs) > 0
+    ? Number(rest.rootTickTimeoutMs) : ROOT_TICK_TIMEOUT_MS;
+  const startGraceMs = Number.isFinite(Number(rest.rootTickStartGraceMs)) && Number(rest.rootTickStartGraceMs) > 0
+    ? Number(rest.rootTickStartGraceMs) : ROOT_TICK_START_GRACE_MS;
+  const waitGrace = promise => Promise.race([
+    promise,
+    new Promise(resolve => {
+      const timer = setTimeout(resolve, startGraceMs);
+      timer?.unref?.();
+    }),
+  ]);
   // sent 持久化：重启后同批状态变化不重复投递。与卡住巡检共用同一去重表与唤醒历史文件。
   const runsDir = runStore.directory || directory;
   const progressSent = rest.progressSent || createSentStore({ file: wakeSentFile(runsDir) });
   const wakeHistory = rest.wakeHistory || createWakeHistoryStore({ file: wakeHistoryFile(runsDir) });
+  const deliveryStore = rest.deliveryStore || createDeliveryRecordStore({ file: deliveryRecordFile(runsDir) });
+  const reconcileDeliveries = () => reconcileDeliveryRecords({
+    deliveryStore,
+    readStatus: eventId => request(config, '/v1/events/' + encodeURIComponent(eventId), { auth: 'source' }),
+    schedulingSessions,
+    now: rest.now || Date.now,
+    log,
+  });
   const notifyProgress = createProgressNotifier({
     post: event => request(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
     sent: progressSent,
@@ -1410,16 +1743,47 @@ export function startDagControllers({ config, store, directory = path.join(confi
     schedulingSessions,
     isSessionLive: rest.isSessionLive,
     wakeHistory,
+    deliveryStore,
     getRuns: () => runStore.listRuns(),
   });
 
-  async function adopt(rootRun) {
-    if (controllers.has(rootRun.runId)) return;
-    controllers.set(rootRun.runId, { pending: true });
+  function startAdopt(rootRun) {
+    const existing = controllers.get(rootRun.runId);
+    if (existing) return existing;
     const lock = acquireControllerLock({ directory: runStore.directory || directory, runId: rootRun.runId });
-    if (!lock.acquired) { controllers.delete(rootRun.runId); return; }
-    try { controllers.set(rootRun.runId, { lock, ctl: await build({ rootRun, config, store: runStore, request, onVerifySettled: () => { void tickOnce(); }, ...rest }) }); }
-    catch (error) { lock.release(); controllers.delete(rootRun.runId); log(`[dag] 恢复控制器失败 ${rootRun.runId}：${msg(error)}`); }
+    if (!lock.acquired) return null;
+    const held = { lock, pending: true, pendingTick: false };
+    controllers.set(rootRun.runId, held);
+    held.adoptPromise = Promise.resolve().then(async () => {
+      try {
+        const ctl = await build({ rootRun, config, store: runStore, request, onVerifySettled: () => { void tickOnce(); }, ...rest });
+        if (stopped || controllers.get(rootRun.runId) !== held) {
+          lock.release();
+          return;
+        }
+        held.ctl = ctl;
+        delete held.pending;
+      } catch (error) {
+        lock.release();
+        if (controllers.get(rootRun.runId) === held) controllers.delete(rootRun.runId);
+        log(`[dag] 恢复控制器失败 ${rootRun.runId}：${msg(error)}`);
+      } finally {
+        if (held.adoptTimeoutTimer) clearTimeout(held.adoptTimeoutTimer);
+        delete held.adoptTimeoutTimer;
+        delete held.adoptPromise;
+        if (!stopped && controllers.get(rootRun.runId) === held && held.ctl && held.pendingTick) {
+          held.pendingTick = false;
+          void tickOnce();
+        }
+      }
+    });
+    held.adoptTimeoutTimer = setTimeout(() => {
+      if (controllers.get(rootRun.runId) === held && held.adoptPromise) {
+        log(`[dag] 根链恢复超时隔离 ${rootRun.runId}：${rootTickTimeoutMs}ms；保留锁，等待原操作完成`);
+      }
+    }, rootTickTimeoutMs);
+    held.adoptTimeoutTimer?.unref?.();
+    return held;
   }
 
   // DAG 终结（done/cancelled）后回收它的槽位 worktree：每个进程每条 run 只回收一次；
@@ -1454,17 +1818,20 @@ export function startDagControllers({ config, store, directory = path.join(confi
     }
   }
 
-  // Coalesce overlapping wakeups, but do not lose one received during an in-flight tick.
+  // Coalesce overlapping scans, but a slow root is tracked by its own promise and does
+  // not keep this scan in flight. A wake during a root tick is retained on that root.
   const tickOnce = () => {
     if (stopped) return Promise.resolve();
     if (inflight) { pendingRerun = true; return inflight; }
     pendingRerun = false;
-    // Install the guard before runOnce invokes synchronous hooks that may wake us again.
     inflight = Promise.resolve().then(async () => {
       try {
-        while (!stopped) { await runOnce(); if (!pendingRerun) break; pendingRerun = false; }
-      }
-      finally { inflight = null; }
+        while (!stopped) {
+          await runOnce();
+          if (!pendingRerun) break;
+          pendingRerun = false;
+        }
+      } finally { inflight = null; }
     });
     return inflight;
   };
@@ -1473,6 +1840,10 @@ export function startDagControllers({ config, store, directory = path.join(confi
       let runs;
       try { runs = typeof runStore.readRuns === 'function' ? await runStore.readRuns() : runStore.listRuns(); }
       catch (error) { log(`[dag] 读取 dag-runs 失败（fail closed，本轮不推进）：${msg(error)}`); return; }
+      try {
+        const deliveries = await reconcileDeliveries();
+        if (deliveries.errors.length) log(`[dag-delivery] 对账失败：${deliveries.errors.join('；')}`);
+      } catch (error) { log(`[dag-delivery] 对账异常：${msg(error)}`); }
       if (stopped) return;
       const roots = runs.filter(run => run.nodeId === ROOT_NODE);
       if (!cutoff) {
@@ -1485,43 +1856,136 @@ export function startDagControllers({ config, store, directory = path.join(confi
           now: rest.now || Date.now,
         });
       }
-      for (const rootRun of roots) {
+      const advanceRoot = async rootRun => {
         if (stopped) return;
         if (isTerminal(rootRun.status)) {
-          const held = controllers.get(rootRun.runId); held?.lock?.release(); controllers.delete(rootRun.runId);
-          await pruneSlots(rootRun);
-          await ensureFinalReport(rootRun);
-          continue;
+          const held = controllers.get(rootRun.runId);
+          // 正在恢复或执行的控制器不能安全地提前释放锁或删除引用。终态收口留给它完成后的下一轮。
+          if (held?.tickPromise || held?.adoptPromise || held?.reconcilePromise) return;
+          held?.lock?.release(); controllers.delete(rootRun.runId);
+          let cleanup = terminalTasks.get(rootRun.runId);
+          if (!cleanup) {
+            cleanup = Promise.resolve().then(async () => {
+              try {
+                await pruneSlots(rootRun);
+                await ensureFinalReport(rootRun);
+              } finally {
+                if (terminalTasks.get(rootRun.runId) === cleanup) terminalTasks.delete(rootRun.runId);
+              }
+            });
+            terminalTasks.set(rootRun.runId, cleanup);
+          }
+          return waitGrace(cleanup);
         }
-        await adopt(rootRun);
-        const held = controllers.get(rootRun.runId);
-        if (!held?.ctl) continue;
-        try {
-          const snap = await held.ctl.tick();
+        const held = startAdopt(rootRun);
+        if (!held) return;
+        if (held.adoptPromise) {
+          await waitGrace(held.adoptPromise);
+          if (stopped || controllers.get(rootRun.runId) !== held) return;
+          if (!held.ctl) {
+            if (held.adoptPromise) held.pendingTick = true;
+            return;
+          }
+        }
+        if (!held.ctl) return;
+        if (held.reconcilePromise) {
+          held.pendingTick = true;
+          return waitGrace(held.reconcilePromise);
+        }
+        if (held.tickPromise) {
+          held.pendingTick = true;
+          return waitGrace(held.tickPromise);
+        }
+        held.tickPromise = Promise.resolve().then(async () => {
+          try {
+            do {
+              held.pendingTick = false;
+              const snap = await held.ctl.tick();
           // 心跳：每轮推进成功后刷新本 run 控制器锁文件的 mtime。dag-stall 靠它判断控制器是否停摆——
           // tick 是单飞的，某一步挂住就再也不会写 publish，界面上只看到节点不动（2026-12-04 事故）。
-          try { if (held.lock?.file) { const stamp = new Date(); utimesSync(held.lock.file, stamp, stamp); } }
-          catch { /* 心跳刷新失败不影响推进，由巡检按旧心跳报警 */ }
-          let latestRoot = null;
-          try { latestRoot = runStore.getRun(rootRun.runId); } catch { latestRoot = null; }
+            try { if (held.lock?.file) { const stamp = new Date(); utimesSync(held.lock.file, stamp, stamp); } }
+            catch { /* 心跳刷新失败不影响推进，由巡检按旧心跳报警 */ }
+            let latestRoot = null;
+            try { latestRoot = runStore.getRun(rootRun.runId); } catch { latestRoot = null; }
           // tick 已持久化后再叫醒：优先投递存活 authorizationBasis 调度会话，重复事件 ID 去重。
-          if (snap?.progress?.length) {
-            try { await notifyProgress(latestRoot || rootRun, snap); }
-            catch (error) { log(`[dag-progress] 唤醒投递失败 ${rootRun.runId}：${msg(error)}`); }
+            if (snap?.progress?.length) {
+              try { await notifyProgress(latestRoot || rootRun, snap); }
+              catch (error) { log(`[dag-progress] 唤醒投递失败 ${rootRun.runId}：${msg(error)}`); }
+            }
+              if (latestRoot && isTerminal(latestRoot.status)) {
+                await ensureFinalReport(latestRoot, { liveTransition: true });
+              }
+            } while (held.pendingTick && !held.reconcilePromise && !stopped && controllers.get(rootRun.runId) === held);
+          } catch (error) { log(`[dag] tick 失败 ${rootRun.runId}：${msg(error)}`); }
+          finally {
+            if (controllers.get(rootRun.runId) !== held) return;
+            delete held.tickPromise;
+            delete held.pendingTick;
           }
-          if (latestRoot && isTerminal(latestRoot.status)) {
-            await ensureFinalReport(latestRoot, { liveTransition: true });
+        });
+        // A timeout is an observation, not a scheduling barrier. Waiting for it here would
+        // keep the global scan in flight and starve healthy roots for the entire timeout.
+        held.tickTimeoutTimer = setTimeout(() => {
+          if (controllers.get(rootRun.runId) === held && held.tickPromise) {
+            log(`[dag] 根链 tick 超时隔离 ${rootRun.runId}：${rootTickTimeoutMs}ms；保留锁和槽位，等待原操作完成`);
           }
-        } catch (error) { log(`[dag] tick 失败 ${rootRun.runId}：${msg(error)}`); }
-      }
+        }, rootTickTimeoutMs);
+        held.tickTimeoutTimer?.unref?.();
+        held.tickPromise.finally(() => {
+          if (held.tickTimeoutTimer) clearTimeout(held.tickTimeoutTimer);
+          delete held.tickTimeoutTimer;
+        }).catch(() => {});
+        return waitGrace(held.tickPromise);
+      };
+      await Promise.all(roots.map(advanceRoot));
     } catch (error) { log(`[dag] 轮询异常：${msg(error)}`); }
   }
 
   const timer = setIntervalFn(() => { tickOnce(); }, every);
   timer?.unref?.();
   tickOnce();
+  async function reconcileDelivery(rootRunId, input) {
+    if (stopped) throw new Error('DAG 控制器已停止');
+    const root = runStore.getRun(rootRunId);
+    if (!root || root.nodeId !== ROOT_NODE) throw new Error('DAG 根运行不存在');
+    if (isTerminal(root.status)) throw new Error('DAG 已终结，不能再对账');
+    const held = startAdopt(root);
+    if (!held) throw new Error('DAG 控制器不可用');
+    if (held.reconcilePromise) throw new Error('DAG 外部交付对账正在进行');
+    // Reserve before waiting for an existing tick. A normal polling pass can then only
+    // retain pendingTick; it cannot start a second writer in this interval.
+    held.reconcilePromise = Promise.resolve().then(async () => {
+      if (held.adoptPromise) await held.adoptPromise;
+      if (stopped || controllers.get(rootRunId) !== held || !held.ctl) throw new Error('DAG 控制器不可用');
+      if (held.tickPromise) await held.tickPromise;
+      const current = runStore.getRun(rootRunId);
+      if (isTerminal(current.status)) throw new Error('DAG 已终结，不能再对账');
+      held.tickPromise = Promise.resolve().then(() => held.ctl.reconcileDelivery(input));
+      try { return await held.tickPromise; } finally {
+        if (controllers.get(rootRunId) === held) delete held.tickPromise;
+      }
+    });
+    try { return await held.reconcilePromise; } finally {
+      if (controllers.get(rootRunId) === held) {
+        delete held.reconcilePromise;
+        const pending = held.pendingTick;
+        delete held.pendingTick;
+        if (pending && !stopped) void tickOnce();
+      }
+    }
+  }
   return {
     tickOnce,
-    stop() { stopped = true; clearIntervalFn(timer); for (const { lock } of controllers.values()) lock?.release(); controllers.clear(); },
+    reconcileDelivery,
+    stop() {
+      stopped = true;
+      clearIntervalFn(timer);
+      for (const held of controllers.values()) {
+        if (held.tickTimeoutTimer) clearTimeout(held.tickTimeoutTimer);
+        if (held.adoptTimeoutTimer) clearTimeout(held.adoptTimeoutTimer);
+        held.lock?.release();
+      }
+      controllers.clear();
+    },
   };
 }

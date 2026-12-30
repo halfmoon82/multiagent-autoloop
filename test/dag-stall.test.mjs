@@ -6,7 +6,7 @@ import { ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createSentStore, wakeSentFile, wakeHistoryFile, createWakeHistoryStore, normalizeFailureSignature, buildProgressEvent, createProgressNotifier, createWorkerActivityProbe, WORKER_ACTIVITY_WINDOW_MS, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, findDagWaitingNeedsReview, findDagPatchWaitUnregistered, findDagControllerStalled, WAITING_DORMANT_THRESHOLD_MS, WAITING_REVIEW_THRESHOLD_MS, PATCH_WAIT_GRACE_MS, CONTROLLER_HEARTBEAT_STALL_MS, WAKE_COOLDOWN_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
+import { createSentStore, wakeSentFile, wakeHistoryFile, createWakeHistoryStore, createDeliveryRecordStore, deliveryRecordFile, reconcileDeliveryRecords, normalizeFailureSignature, buildProgressEvent, createProgressNotifier, createWorkerActivityProbe, WORKER_ACTIVITY_WINDOW_MS, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, findDagWaitingNeedsReview, findDagPatchWaitUnregistered, findDagControllerStalled, WAITING_DORMANT_THRESHOLD_MS, WAITING_REVIEW_THRESHOLD_MS, PATCH_WAIT_GRACE_MS, CONTROLLER_HEARTBEAT_STALL_MS, WAKE_COOLDOWN_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
 
 const pushFails = s => { s.publisher.commitPr = async () => { throw new Error("git push failed: could not read Username for 'https://github.com': terminal prompts disabled"); }; };
 const toReview = async s => { await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); };
@@ -843,6 +843,33 @@ test('唤醒路由不破坏事件 ID 去重、冷却与 dag-runs 目录洁净', 
   assert.deepEqual(createRunStore({ directory: runsDir }).listRuns(), []);
 });
 
+test('delivery 对账只在 Hub 显示 routed run 后写入同项目会话，并可重启续接', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'delivery-reconcile-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'dag-runs-deliveries.json');
+  const store = createDeliveryRecordStore({ file });
+  store.record({ eventId: 'wake-1', hubEventId: 42, targetSessionId: SEED_SID, project: '/proj', summary: 'DAG 推进', enqueued: true, consumed: false, sessionWritten: false });
+  const calls = [];
+  const sessions = { async deliverDagMessage(id, message, options) { calls.push({ id, message, options }); return { delivered: true, targetSessionId: 'next-session' }; } };
+  const pending = await reconcileDeliveryRecords({ deliveryStore: store, readStatus: async () => ({ runs: [] }), schedulingSessions: sessions });
+  assert.deepEqual(pending, { consumed: [], sessionWritten: [], errors: [] });
+  assert.equal(calls.length, 0, 'Hub 未路由时不能伪造会话回执');
+  const malformed = await reconcileDeliveryRecords({ deliveryStore: store, readStatus: async () => ({ runs: [{ run: null }, { id: 88 }] }), schedulingSessions: sessions });
+  assert.deepEqual(malformed, { consumed: [], sessionWritten: [], errors: [] }, '缺少 Hub runs[].run 的响应不能被当作已路由');
+  assert.equal(calls.length, 0);
+  const routed = await reconcileDeliveryRecords({ deliveryStore: store, readStatus: async () => ({ runs: [{ run: 88, state: 'queued' }] }), schedulingSessions: sessions });
+  assert.deepEqual(routed.consumed, ['wake-1']);
+  assert.deepEqual(routed.sessionWritten, ['wake-1']);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].id, SEED_SID);
+  assert.deepEqual(calls[0].options, { project: '/proj' });
+  assert.equal(calls[0].message.deliveryKey, 'dag-delivery:wake-1');
+  const reloaded = createDeliveryRecordStore({ file });
+  assert.deepEqual(reloaded.get('wake-1'), { ...reloaded.get('wake-1'), eventId: 'wake-1', consumed: true, sessionWritten: true, targetSessionId: 'next-session' });
+  await reconcileDeliveryRecords({ deliveryStore: reloaded, readStatus: async () => { throw new Error('must not read complete receipt'); }, schedulingSessions: sessions });
+  assert.equal(calls.length, 1, '已完成回执重启后不重复写入');
+});
+
 test('createDagStallSweeper：按 config.root 校验 authorizationBasis 会话存活并路由至 scheduling:<sessionId>', async () => {
   const runtimeRoot = mkdtempSync(path.join(tmpdir(), 'sweeper-wake-route-'));
   const runsDir = path.join(runtimeRoot, 'dag-runs');
@@ -871,6 +898,13 @@ test('createDagStallSweeper：按 config.root 校验 authorizationBasis 会话�
   await sweeper.tick();
   assert.equal(posted.length, 1);
   assert.equal(posted[0].subject, `scheduling:${SEED_SID}`);
+  const stallDeliveries = JSON.parse(readFileSync(path.join(runtimeRoot, 'dag-runs-deliveries.json'), 'utf8'));
+  const stallRecord = stallDeliveries.deliveries[posted[0].id];
+  assert.deepEqual(
+    { enqueued: stallRecord.enqueued, consumed: stallRecord.consumed, sessionWritten: stallRecord.sessionWritten, targetSessionId: stallRecord.targetSessionId },
+    { enqueued: true, consumed: false, sessionWritten: false, targetSessionId: SEED_SID },
+    '巡检器自己的真实投递也必须落三态审计，且只确认 Hub 已接收',
+  );
   assert.deepEqual(store.listRuns().map(r => r.runId), [root.runId], 'wake-sent 与 wake-history 均在 dag-runs 外');
 });
 
@@ -1031,4 +1065,440 @@ test('createDagStallSweeper：新鲜磁盘快照存在时读快照，不直读 /
   });
   await sweeper.tick();
   assert.equal(stateHits, 0, '有新鲜磁盘快照时巡检不直读 /v1/state');
+});
+
+// —— 批次 2c：续跑路由 / 跨项目拒投 / 投递三态记录 / 未来 dueAt 防重唤 ——
+const CONT_OLD_SID = 'aaaaaaaa-1111-4111-8111-111111111111';
+const CONT_NEW_SID = 'bbbbbbbb-2222-4222-8222-222222222222';
+const FOREIGN_SID = 'cccccccc-3333-4333-8333-333333333333';
+const readArchiveMsgs = (runtimeRoot, sid) => JSON.parse(
+  readFileSync(path.join(runtimeRoot, 'console-sessions', `${sid}.json`), 'utf8'),
+).messages || [];
+
+test('批次2c·唤醒路由：原会话已续跑 → progress/stall 唤醒改投同项目存活后继，旧会话不收', async () => {
+  const runtimeRoot = mkdtempSync(path.join(tmpdir(), 'wake-continued-'));
+  writeSessionArchive(runtimeRoot, CONT_OLD_SID, {
+    endStatus: 'closed', closedAt: '2026-12-13T02:00:00.000Z', continuedTo: CONT_NEW_SID,
+  });
+  writeSessionArchive(runtimeRoot, CONT_NEW_SID, { endStatus: 'active', continuedFrom: CONT_OLD_SID }, { lastEventId: 7, closed: false });
+
+  const now = 1_700_000_000_000;
+  const root = {
+    runId: 'dagrun-cont-0001',
+    nodeId: ROOT_NODE,
+    status: 'running',
+    project: '/proj',
+    planId: 'p-cont',
+    publish: {
+      authorizationBasis: { mode: 'passphrase', sessionKind: 'scheduling', sessionId: CONT_OLD_SID },
+      nodes: { a: { state: 'dev', lastError: 'push failed before续跑', errorSince: now - STALL_THRESHOLD_MS - 1, errorCount: 2 } },
+    },
+  };
+
+  const posted = [];
+  const stallRes = await sweepDagStalls({
+    runs: [root],
+    post: async ev => { posted.push(ev); return { event: 1 }; },
+    sent: new Set(),
+    now,
+    runtimeRoot,
+    wakeHistory: createWakeHistoryStore(),
+  });
+  assert.equal(stallRes.posted.length, 1);
+  assert.equal(posted[0].subject, `scheduling:${CONT_NEW_SID}`, '续跑后 stall 唤醒改投存活后继会话');
+  assert.equal(posted[0]._wakeMeta.continuedFrom, CONT_OLD_SID);
+  assert.equal(posted[0]._wakeMeta.crossProject, false);
+  const stallDetail = JSON.parse(posted[0].detail);
+  assert.equal(stallDetail.continuedFrom, CONT_OLD_SID, '事件正文透传续跑来源，便于对齐历史上下文');
+  assert.equal(stallDetail.runId, 'dagrun-cont-0001');
+
+  const progressPosted = [];
+  const notify = createProgressNotifier({
+    post: async ev => { progressPosted.push(ev); return { event: 2 }; },
+    sent: new Set(),
+    runtimeRoot,
+    wakeHistory: createWakeHistoryStore(),
+  });
+  await notify(root, { progress: [{ nodeId: 'a', from: 'dev', to: 'blocked', at: now }] });
+  assert.equal(progressPosted.length, 1);
+  assert.equal(progressPosted[0].subject, `scheduling:${CONT_NEW_SID}`, 'progress 唤醒同样改投存活后继');
+  assert.equal(JSON.parse(progressPosted[0].detail).continuedFrom, CONT_OLD_SID);
+
+  assert.equal(readArchiveMsgs(runtimeRoot, CONT_OLD_SID).length, 0, '旧会话不收任何唤醒消息');
+  assert.equal(readArchiveMsgs(runtimeRoot, CONT_NEW_SID).length, 0, '唤醒只走 Hub 投递，不写死存档');
+});
+
+test('批次2c·跨项目冻结会话：stall/progress 一律拒投并保留错误，不入去重表，下轮仍可重试', async () => {
+  const runtimeRoot = mkdtempSync(path.join(tmpdir(), 'wake-crossproj-'));
+  writeSessionArchive(runtimeRoot, FOREIGN_SID, { project: '/other-project', endStatus: 'active' }, { lastEventId: 3, closed: false });
+
+  const now = 1_700_000_000_000;
+  const baseRoot = project => ({
+    runId: 'dagrun-xp-0001',
+    nodeId: ROOT_NODE,
+    status: 'running',
+    project,
+    planId: 'p-xp',
+    publish: {
+      authorizationBasis: { mode: 'passphrase', sessionKind: 'scheduling', sessionId: FOREIGN_SID },
+      nodes: { a: { state: 'dev', lastError: 'cross project dispatch', errorSince: now - STALL_THRESHOLD_MS - 1, errorCount: 1 } },
+    },
+  });
+
+  const posted = [];
+  const sent = new Set();
+  const lastWoke = new Map();
+  const wakeHistory = createWakeHistoryStore();
+  const res = await sweepDagStalls({
+    runs: [baseRoot('/proj')],
+    post: async ev => { posted.push(ev); return { event: 1 }; },
+    sent,
+    lastWoke,
+    now,
+    runtimeRoot,
+    wakeHistory,
+  });
+  assert.equal(posted.length, 0, '绝不把本链唤醒投往他项目会话');
+  assert.equal(res.posted.length, 0);
+  assert.equal(res.errors.length, 1, '拒投必须留错');
+  assert.match(res.errors[0], /cross_project|其他项目/);
+  assert.equal(sent.size, 0, '拒投不入去重表，否则下轮永久失声');
+  assert.equal(lastWoke.size, 0, '拒投不记冷却，下轮可重试');
+  assert.equal((wakeHistory.recent?.('dagrun-xp-0001', 5) || []).length, 0, '拒投不写唤醒历史');
+
+  const logs = [];
+  const notify = createProgressNotifier({
+    post: async ev => { posted.push(ev); return { event: 2 }; },
+    sent: new Set(),
+    runtimeRoot,
+    log: msg => logs.push(String(msg)),
+  });
+  await notify(baseRoot('/proj'), { progress: [{ nodeId: 'a', from: 'dev', to: 'blocked', at: now }] });
+  assert.equal(posted.length, 0, 'progress 路径同样拒投');
+  assert.ok(logs.some(line => /cross_project|其他项目/.test(line)), 'progress 拒投留日志');
+
+  // 同项目会话合法后重试成功（证明拒投是临时状态，不是永久静默）
+  const retry = await sweepDagStalls({
+    runs: [baseRoot('/other-project')],
+    post: async ev => { posted.push(ev); return { event: 3 }; },
+    sent: new Set(),
+    lastWoke: new Map(),
+    now,
+    runtimeRoot,
+    wakeHistory,
+  });
+  assert.equal(retry.posted.length, 1);
+  assert.equal(posted.at(-1).subject, `scheduling:${FOREIGN_SID}`);
+});
+
+test('批次2c·投递记录：显式区分 enqueued 与 sessionWritten，不假报写入会话；失败后补投成功且同事件幂等', async () => {
+  const runtimeRoot = mkdtempSync(path.join(tmpdir(), 'wake-delivery-'));
+  const directory = path.join(runtimeRoot, 'dag-runs');
+  writeSessionArchive(runtimeRoot, SEED_SID, { endStatus: 'active' }, { lastEventId: 9, closed: false });
+  const now = 1_700_000_000_000;
+  const deliveryStore = createDeliveryRecordStore({ file: deliveryRecordFile(directory), now: () => now });
+  const baseRoot = since => ({
+    runId: 'dagrun-dlv-0001',
+    nodeId: ROOT_NODE,
+    status: 'running',
+    project: '/proj',
+    planId: 'p-dlv',
+    publish: {
+      authorizationBasis: { mode: 'passphrase', sessionKind: 'scheduling', sessionId: SEED_SID },
+      nodes: { a: { state: 'dev', lastError: 'dispatch failed', errorSince: since, errorCount: 1 } },
+    },
+  });
+
+  let fail = true;
+  const posted = [];
+  const post = async ev => { if (fail) throw new Error('hub 502 bad gateway'); posted.push(ev); return { event: 1 }; };
+  const probe = { isEventConsumed: () => false, isSessionWritten: () => false };
+
+  // 第 1 次：投递中断 → 不落任何成功记录
+  const r1 = await sweepDagStalls({ runs: [baseRoot(now - STALL_THRESHOLD_MS - 1)], post, sent: new Set(), lastWoke: new Map(), now, runtimeRoot, deliveryStore, ...probe });
+  assert.equal(r1.posted.length, 0);
+  assert.equal(r1.errors.length, 1);
+  assert.equal(deliveryStore.size(), 0, '投递失败绝不落成功记录');
+
+  // 第 2 次：恢复补投 → 落记录，且未实测的 consumed/sessionWritten 保持 false
+  fail = false;
+  const sent = new Set();
+  const lastWoke = new Map();
+  const r2 = await sweepDagStalls({ runs: [baseRoot(now - STALL_THRESHOLD_MS - 1)], post, sent, lastWoke, now, runtimeRoot, deliveryStore, ...probe });
+  assert.equal(r2.posted.length, 1);
+  const entry = deliveryStore.get(posted[0].id);
+  assert.equal(entry.enqueued, true, '入 Hub 成功只置 enqueued');
+  assert.equal(entry.consumed, false);
+  assert.equal(entry.sessionWritten, false, '未实测写入会话时绝不假报 true');
+  assert.equal(entry.targetSessionId, SEED_SID);
+  assert.equal(entry.continuedFrom, null);
+
+  // 落盘持久化：控制器重启后仍读得到同一条记录
+  const reloaded = createDeliveryRecordStore({ file: deliveryRecordFile(directory) });
+  assert.equal(reloaded.get(posted[0].id)?.enqueued, true);
+  assert.equal(reloaded.get(posted[0].id)?.sessionWritten, false);
+
+  // 实测确认钩子：确认写入会话后才把 sessionWritten 翻真（换一个 since 产生新事件）
+  const confirmed = await sweepDagStalls({
+    runs: [baseRoot(now - STALL_THRESHOLD_MS - 5000)],
+    post, sent: new Set(), lastWoke: new Map(), now, runtimeRoot, deliveryStore,
+    isEventConsumed: () => true,
+    isSessionWritten: () => false,
+    confirmDelivery: item => ({ ...item, sessionWritten: true }),
+  });
+  assert.equal(confirmed.posted.length, 1);
+  const confirmedEntry = deliveryStore.get(posted.at(-1).id);
+  assert.equal(confirmedEntry.consumed, true);
+  assert.equal(confirmedEntry.sessionWritten, true, '确认钩子实测后才刷新 sessionWritten');
+
+  // 同事件幂等：重复扫描不重投、不重复记录（冷却表清空以专测 sent 去重）
+  const before = deliveryStore.size();
+  const r4 = await sweepDagStalls({ runs: [baseRoot(now - STALL_THRESHOLD_MS - 1)], post, sent, lastWoke: new Map(), now, runtimeRoot, deliveryStore, ...probe });
+  assert.equal(r4.posted.length, 0, '已投递事件不得重复投递');
+  assert.equal(posted.length, 2);
+  assert.equal(deliveryStore.size(), before, '同事件重复扫描不新增记录');
+});
+
+test('批次2c·正常 waiting：未来 dueAt 的停靠不触发唤醒，到期转人工核实后也只叫一次', async () => {
+  const now = 1_700_000_000_000;
+  const parkedAt = now - 60 * 60 * 1000;
+  const dueAtMs = now + 3 * 60 * 60 * 1000;
+  const waitingRoot = ({ needsReview = false, at = parkedAt } = {}) => ({
+    runId: 'dagrun-wait-0001',
+    nodeId: ROOT_NODE,
+    status: 'running',
+    project: '/proj',
+    planId: 'p-wait',
+    publish: {
+      nodes: {
+        a: {
+          state: 'waiting',
+          waiting: {
+            at,
+            reason: '等外部发布窗口',
+            dueAt: new Date(dueAtMs).toISOString(),
+            dueAtMs,
+            ...(needsReview ? { needsReview: true } : {}),
+          },
+        },
+      },
+    },
+  });
+
+  const posted = [];
+  const sent = new Set();
+  const lastWoke = new Map();
+  const wakeHistory = createWakeHistoryStore();
+  const post = async ev => { posted.push(ev); return { event: 1 }; };
+  const sweep = at => sweepDagStalls({ runs: [waitingRoot()], post, sent, lastWoke, now: at, wakeHistory });
+
+  assert.equal((await sweep(now)).posted.length, 0, '已约自动复活的未来 dueAt 停靠不属静默停靠');
+  assert.equal((await sweep(now + 30 * 60 * 1000)).posted.length, 0, '多轮巡检不重复唤醒');
+  assert.equal((await sweep(dueAtMs + 1000)).posted.length, 0, '到期时间刚过仍未核实前不唤醒');
+  assert.equal(posted.length, 0);
+
+  // 控制器把到期等待标记 needsReview 后，超阈值才叫醒一次。
+  // waiting.at 是「停靠时刻」，标记 needsReview 不改写它；阈值从停靠时刻起算，故仍用 parkedAt。
+  const reviewAt = parkedAt + WAITING_REVIEW_THRESHOLD_MS;
+  const parked = waitingRoot({ needsReview: true }).publish.nodes.a.waiting;
+  const runs = [{ ...waitingRoot({ needsReview: true }), publish: { nodes: { a: { state: 'waiting', waiting: { ...parked, at: parkedAt } } } } }];
+  const first = await sweepDagStalls({ runs, post, sent, lastWoke, now: reviewAt, wakeHistory });
+  assert.equal(first.posted.length, 1);
+  assert.match(JSON.parse(posted[0].detail).text, /远期停靠|到期时间/);
+  const again = await sweepDagStalls({ runs, post, sent: new Set(), lastWoke: new Map(), now: reviewAt + 60_000, wakeHistory });
+  assert.equal(again.posted.length, 0, '冷却与唤醒历史期内不重复轰炸');
+  assert.equal(posted.length, 1);
+});
+
+test('createDagStallSweeper 落盘投递三态记录，且旧会话缺档时仍沿 continuedFrom 唤醒存活后继', async t => {
+  const runtimeRoot = mkdtempSync(path.join(tmpdir(), 'sweeper-dlv-1491-'));
+  t.after(() => rmSync(runtimeRoot, { recursive: true, force: true }));
+  const directory = path.join(runtimeRoot, 'dag-runs');
+  const store = createRunStore({ directory });
+  const missingOld = '77777777-7777-4777-8777-777777777777';
+  const liveNew = '88888888-8888-4888-8888-888888888888';
+  // 只写新会话存档（continuedFrom 指向缺档旧会话），复现 #1491 旧会话 404 场景
+  writeSessionArchive(runtimeRoot, liveNew, { project: '/proj', endStatus: 'active', continuedFrom: missingOld }, { lastEventId: 12, closed: false });
+  const { ALLOWED_ACTIONS } = await import('../src/dag-run.mjs');
+  const root = store.createRun({
+    project: '/proj', planId: 'p-sweeper', planDigest: 'd',
+    confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true, nodeId: ROOT_NODE, role: 'dev',
+    nodes: [{ id: 'a', title: 'A' }],
+  });
+  store.updateRun(root.runId, {
+    publish: {
+      authorizationBasis: { mode: 'passphrase', sessionKind: 'scheduling', sessionId: missingOld },
+      nodes: { a: { state: 'dev', lastError: 'stuck on mirror', errorSince: Date.now() - STALL_THRESHOLD_MS - 60_000, errorCount: 2 } },
+    },
+  });
+  const posted = [];
+  const sweeper = createDagStallSweeper({
+    config: { root: runtimeRoot },
+    directory,
+    selfHeal: false,
+    workerActivity: () => null,
+    log() {},
+    hub: async (_cfg, url, opts) => {
+      if (url === '/v1/events') posted.push(opts.body);
+      return { event: 1 };
+    },
+  });
+  await sweeper.tick();
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].subject, `scheduling:${liveNew}`, '旧会话缺档时仍须路由到 continuedFrom 后继');
+  const reloaded = createDeliveryRecordStore({ file: deliveryRecordFile(directory) });
+  const rec = reloaded.get(posted[0].id);
+  assert.ok(rec, 'createDagStallSweeper 必须持久化投递记录');
+  assert.equal(rec.enqueued, true);
+  assert.equal(rec.consumed, false);
+  assert.equal(rec.sessionWritten, false);
+  assert.equal(rec.targetSessionId, liveNew);
+  assert.equal(rec.continuedFrom, missingOld);
+});
+
+test('P1-1 双实例交替写盘：两实例指向同一 file 分别写不同 eventId 与同 eventId 状态更新，磁盘与重读均保留两方写入', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dual-instance-write-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'dag-runs-deliveries.json');
+  const storeA = createDeliveryRecordStore({ file });
+  const storeB = createDeliveryRecordStore({ file });
+
+  // 实例 A 写入第一条记录
+  storeA.record({ eventId: 'wake-a', hubEventId: 100, targetSessionId: SEED_SID, project: '/proj', summary: 'A 事件', enqueued: true, consumed: false, sessionWritten: false });
+
+  // 实例 B 写入第二条不同 eventId（B 的 record() 先 read() 合并磁盘，不会抹掉 A 的记录）
+  storeB.record({ eventId: 'wake-b', hubEventId: 200, targetSessionId: SEED_SID, project: '/proj', summary: 'B 事件', enqueued: true, consumed: false, sessionWritten: false });
+
+  // 实例 A 更新 wake-a 状态（A 的 record() 先 read() 合并磁盘，保留 B 刚写的 wake-b）
+  storeA.record({ eventId: 'wake-a', consumed: true, sessionWritten: true });
+
+  // 实例 B 更新 wake-b 状态（B 的 record() 先 read() 合并磁盘，保留 A 刚更新的 wake-a）
+  storeB.record({ eventId: 'wake-b', consumed: true });
+
+  // 从磁盘重新加载两个独立实例，验证两方写入均持久化
+  const reloaded1 = createDeliveryRecordStore({ file });
+  const reloaded2 = createDeliveryRecordStore({ file });
+
+  const recA = reloaded1.get('wake-a');
+  const recB = reloaded1.get('wake-b');
+  assert.ok(recA, '实例 A 写入的 wake-a 必须持久化到磁盘');
+  assert.ok(recB, '实例 B 写入的 wake-b 必须持久化到磁盘');
+  assert.equal(recA.consumed, true, 'wake-a 的 consumed 更新必须保留');
+  assert.equal(recA.sessionWritten, true, 'wake-a 的 sessionWritten 更新必须保留');
+  assert.equal(recA.enqueued, true);
+  assert.equal(recB.consumed, true, 'wake-b 的 consumed 更新必须保留');
+  assert.equal(recB.sessionWritten, false, 'wake-b 未更新的 sessionWritten 保持 false');
+  assert.equal(recB.enqueued, true);
+
+  // 第二个重读实例结果一致
+  const recA2 = reloaded2.get('wake-a');
+  const recB2 = reloaded2.get('wake-b');
+  assert.equal(recA2.consumed, true);
+  assert.equal(recA2.sessionWritten, true);
+  assert.equal(recB2.consumed, true);
+  assert.equal(recB2.sessionWritten, false);
+  assert.equal(reloaded1.size(), 2, '两条记录均不得丢失');
+  assert.equal(reloaded2.size(), 2);
+
+  // 验证磁盘文件同时包含两条记录
+  const disk = JSON.parse(readFileSync(file, 'utf8'));
+  assert.ok(disk.deliveries['wake-a'], '磁盘文件必须含 wake-a');
+  assert.ok(disk.deliveries['wake-b'], '磁盘文件必须含 wake-b');
+  assert.equal(disk.deliveries['wake-a'].consumed, true);
+  assert.equal(disk.deliveries['wake-b'].consumed, true);
+});
+
+test('P2-1 生产接线集成：createDagStallSweeper 真实 tick 经假 Hub 与真实 SchedulingSessionManager 推进三态至 consumed+sessionWritten', async t => {
+  const { SchedulingSessionManager } = await import('../src/scheduling-session.mjs');
+  const runtimeRoot = mkdtempSync(path.join(tmpdir(), 'sweeper-integration-p2-'));
+  t.after(() => rmSync(runtimeRoot, { recursive: true, force: true }));
+  const directory = path.join(runtimeRoot, 'dag-runs');
+  mkdirSync(directory, { recursive: true });
+  const liveNew = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  writeSessionArchive(runtimeRoot, liveNew, { project: '/proj', endStatus: 'active' }, { lastEventId: 1, closed: false });
+
+  const store = createRunStore({ directory });
+  const { ALLOWED_ACTIONS } = await import('../src/dag-run.mjs');
+  const root = store.createRun({
+    project: '/proj', planId: 'p-integ', planDigest: 'd',
+    confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true, nodeId: ROOT_NODE, role: 'dev',
+    nodes: [{ id: 'a', title: 'A' }],
+  });
+  store.updateRun(root.runId, {
+    publish: {
+      authorizationBasis: { mode: 'passphrase', sessionKind: 'scheduling', sessionId: liveNew },
+      nodes: { a: { state: 'dev', lastError: 'stuck on integration', errorSince: Date.now() - STALL_THRESHOLD_MS - 60_000, errorCount: 2 } },
+    },
+  });
+
+  // 真实 SchedulingSessionManager（不启用 hubScheduling），内存中注册存活会话
+  const mgr = new SchedulingSessionManager({ hubScheduling: false });
+  t.after(() => mgr.dispose());
+  mgr.sessions.set(liveNew, {
+    id: liveNew, kind: 'scheduling', project: '/proj', status: 'idle',
+    closed: false, messages: [], updatedAt: new Date().toISOString(),
+  });
+
+  const posted = [];
+  let hubEventGets = 0;
+  const sweeper = createDagStallSweeper({
+    config: { root: runtimeRoot, hubUrl: 'http://fake-hub.invalid' },
+    directory,
+    selfHeal: false,
+    workerActivity: () => null,
+    schedulingSessions: mgr,
+    log() {},
+    hub: async (_cfg, url, opts) => {
+      if (url === '/v1/events') {
+        posted.push(opts.body);
+        return { event: 101 };
+      }
+      if (/^\/v1\/events\//.test(url)) {
+        hubEventGets++;
+        // 首次返回空 runs（未路由），次轮返回含 run 501 的已路由状态
+        return hubEventGets === 1
+          ? { runs: [] }
+          : { runs: [{ run: 501, state: 'queued' }] };
+      }
+      return { event: 1 };
+    },
+  });
+
+  // 第 1 次 tick：投递 stall 事件，落 enqueued=true, consumed=false, sessionWritten=false
+  await sweeper.tick();
+  assert.equal(posted.length, 1, '第 1 次 tick 必须投递 stall 事件');
+  const file = deliveryRecordFile(directory);
+  const store1 = createDeliveryRecordStore({ file });
+  const rec1 = store1.get(posted[0].id);
+  assert.ok(rec1, '第 1 次 tick 后必须持久化投递记录');
+  assert.equal(rec1.enqueued, true, '入 Hub 成功只置 enqueued');
+  assert.equal(rec1.consumed, false, 'Hub 未路由时 consumed 保持 false');
+  assert.equal(rec1.sessionWritten, false, '未写入会话时 sessionWritten 保持 false');
+  assert.equal(rec1.hubEventId, 101);
+  assert.equal(rec1.targetSessionId, liveNew);
+
+  // 第 2 次 tick：reconcileDeliveryRecords 查 Hub 发现未路由（runs=[]）→ consumed 保持 false，不假报；
+  await sweeper.tick();
+  const store2Pending = createDeliveryRecordStore({ file });
+  const rec2Pending = store2Pending.get(posted[0].id);
+  assert.equal(rec2Pending.consumed, false, 'Hub 仍未路由时 consumed 必须保持 false');
+  assert.equal(rec2Pending.sessionWritten, false, 'Hub 仍未路由时 sessionWritten 必须保持 false');
+  assert.equal(mgr.sessions.get(liveNew).messages.length, 0, '未路由时不能写入会话');
+
+  // 第 3 次 tick：reconcileDeliveryRecords 查 Hub 发现 run 501 已路由 → consumed=true；
+  // 再经 mgr.deliverDagMessage 写入存活会话 → sessionWritten=true
+  await sweeper.tick();
+  const store2 = createDeliveryRecordStore({ file });
+  const rec2 = store2.get(posted[0].id);
+  assert.ok(rec2, '第 3 次 tick 后记录仍存在');
+  assert.equal(rec2.consumed, true, 'Hub 路由到 run 501 后 consumed 必须推进为 true');
+  assert.equal(rec2.sessionWritten, true, 'deliverDagMessage 写入存活会话后 sessionWritten 必须推进为 true');
+  assert.equal(rec2.targetSessionId, liveNew);
+
+  // 验证消息确实写入了同项目存活会话（而非跨项目或假报）
+  const sessionRecord = mgr.sessions.get(liveNew);
+  assert.ok(sessionRecord.messages.length >= 1, '消息必须写入同项目存活会话');
+  const msg = sessionRecord.messages.find(m => m.deliveryKey === `dag-delivery:${posted[0].id}`);
+  assert.ok(msg, '会话消息必须含正确的 deliveryKey');
+  assert.match(msg.text, /中台接单|事件/);
 });

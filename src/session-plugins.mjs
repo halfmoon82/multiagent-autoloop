@@ -24,7 +24,7 @@ import {
   SUPPORTED_HOSTS as BILLION_CONTEXT_SUPPORTED_HOSTS,
   uninstallBillionContext,
 } from './plugins/billion-context/manager.mjs';
-import { buildSessionWiring, prepareSessionWiring } from './plugins/billion-context/wiring.mjs';
+import { buildDirectEnv, buildSessionWiring, prepareSessionWiring } from './plugins/billion-context/wiring.mjs';
 
 export const PLUGINS_FILE_NAME = 'plugins.json';
 export const BUILTIN_PLUGIN_IDS = ['notebooklm'];
@@ -1606,7 +1606,7 @@ export function createSessionPluginService({
     wired: false,
     degraded: true,
     degradedReason: reason,
-    env: { ...(baseEnv || {}) },
+    env: buildDirectEnv(baseEnv || {}, String(host || '').toLowerCase().trim()),
     proxyConfig: null,
     host: String(host || '').toLowerCase().trim(),
     sessionId: sessionId || null,
