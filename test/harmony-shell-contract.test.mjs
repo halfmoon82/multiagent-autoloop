@@ -155,6 +155,13 @@ test('NomotoSchemeHandler：路由白名单与 desktopDevicePath 完全一致、
     ['GET', '/api/admin/service-restart'],
     ['POST', '/api/admin/service-restart'],
     ['POST', '/api/dag-runs'],
+    ['POST', '/api/dag-runs/dagrun-demo_01/cancel'],
+    ['POST', '/api/dag-runs/dagrun-demo_01/slots/1/slot-release'],
+    ['POST', '/api/dag-runs/dagrun-demo_01/slot-release'],
+    ['POST', '/api/dag-runs/dagrun-demo_01/revive'],
+    ['POST', '/api/dag-runs/dagrun-demo_01/reconcile-delivery'],
+    ['POST', '/api/scheduling-sessions/s1/mission/reconcile'],
+    ['POST', '/api/runs/r1/cancel'],
     ['POST', '/api/projects'],
     ['GET', '/api/projects/candidates'],
     ['POST', '/api/projects/import-candidates'],
@@ -2030,4 +2037,63 @@ test('EntryAbility + Index.ets：下载进度实时上推壳层、不抢占全�
   } finally {
     cleanupWorkspaceTempDir(evidenceRoot);
   }
+});
+
+test('NomotoSchemeHandler：不可用与高风险操作返回明确 403 REMOTE_OPERATION_UNAVAILABLE，取消超时返回 DAG_CANCEL_UNCERTAIN', async () => {
+  const scheme = await importArkTsModule('harmony/entry/src/main/ets/NomotoSchemeHandler.ets');
+  const forwarded = [];
+  const haptics = [];
+  const handler = scheme.createNomotoSchemeHandler({
+    consoleId: 'c-remote',
+    getFoldMode: () => 'inner',
+    canAccess: () => true,
+    getDeviceToken: () => 'tok-harmony-remote',
+    readStaticAsset: () => null,
+    verifyOperationAuth: async () => ({ ok: true, method: 'FINGERPRINT' }),
+    triggerHaptic: async pattern => { haptics.push(pattern); return { ok: true, pattern, pulses: pattern === 'error' ? 2 : 1 }; },
+    forwardApi: async (targetPath, init) => {
+      forwarded.push({ targetPath, method: init.method });
+      const err = new Error('request timed out');
+      err.name = 'AbortError';
+      throw err;
+    },
+  });
+
+  const blockedCases = [
+    ['POST', '/api/dag-runs/dag_1/slots/1/slot-release', /释放槽位.*控制台浏览器/],
+    ['POST', '/api/dag-runs/dag_1/slot-release', /释放槽位.*控制台浏览器/],
+    ['POST', '/api/dag-runs/dag_1/revive', /复活.*控制台浏览器/],
+    ['POST', '/api/dag-runs/dag_1/reconcile-delivery', /交付对账.*控制台浏览器/],
+    ['GET', '/api/devices', /设备.*控制台浏览器/],
+    ['POST', '/api/scheduling-sessions/s1/mission/reconcile', /主线.*控制台浏览器/],
+    ['POST', '/api/runs/r1/cancel', /控制台浏览器/],
+  ];
+  for (const [method, pathname, pattern] of blockedCases) {
+    assert.equal(scheme.harmonyDevicePath(method, pathname), null, `应拒绝映射: ${method} ${pathname}`);
+    const res = await handler({
+      url: `nomoto://console${pathname}`,
+      method,
+      headers: method === 'POST' ? { 'content-type': 'application/json' } : {},
+      body: method === 'POST' ? '{}' : null,
+    });
+    assert.equal(res.status, 403, `${method} ${pathname}`);
+    const body = JSON.parse(res.body);
+    assert.equal(body.code, 'REMOTE_OPERATION_UNAVAILABLE', `${method} ${pathname}`);
+    assert.match(body.error, pattern, `${method} ${pathname}: ${body.error}`);
+  }
+  assert.equal(forwarded.length, 0, '不可用操作绝不触达远端控制台');
+
+  const cancelTimeout = await handler({
+    url: 'nomoto://console/api/dag-runs/dag_1/cancel',
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(cancelTimeout.status, 502);
+  const timeoutBody = JSON.parse(cancelTimeout.body);
+  assert.equal(timeoutBody.code, 'DAG_CANCEL_UNCERTAIN');
+  assert.match(timeoutBody.error, /取消/);
+  assert.deepEqual(haptics, ['error']);
+  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded[0].targetPath, '/api/mobile/dag-runs/dag_1/cancel');
 });
