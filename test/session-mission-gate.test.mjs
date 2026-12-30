@@ -92,6 +92,42 @@ function sampleMission(over = {}) {
   });
 }
 
+test('主线 PR 对账只采用已核验的 GitHub 状态，查询失败显示未知并保留手工子项', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-pr-reconcile-'));
+  const inputs = [];
+  const manager = new SchedulingSessionManager({
+    archiveRoot: root,
+    hubScheduling: false,
+    reviewDispatch: false,
+    summarizeMission: async input => { inputs.push(input); return { goal: '核对发布主线', items: [{ text: '手工验收项', done: false }] }; },
+    lookupMissionPr: async ({ number }) => {
+      if (number === 11) return { number, state: 'MERGED', url: 'https://github.com/o/r/pull/11', reviewDecision: 'APPROVED', statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }] };
+      if (number === 12) return { number, state: 'CLOSED', url: 'https://github.com/o/r/pull/12', reviewDecision: '', statusCheckRollup: [] };
+      throw new Error('GitHub unavailable');
+    },
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], getReply: () => 'ok' }).process,
+  });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-pr-reconcile'), prompt: '核对关联 PR' });
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  await manager.updateMission(id, { items: [{ id: 'manual', text: '手工验收项', done: false }] });
+  writeFileSync(path.join(root, 'pr-review-chain-state.json'), JSON.stringify({ prs: {
+    merged: { number: 11, repo: 'o/r', session: id, at: '2026-12-30T00:03:00.000Z', done: true },
+    closed: { number: 12, repo: 'o/r', session: id, at: '2026-12-30T00:02:00.000Z', done: true },
+    unavailable: { number: 13, repo: 'o/r', session: id, at: '2026-12-30T00:01:00.000Z', done: true },
+  } }));
+
+  await manager.updateMission(id, { autoSummary: true });
+  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
+  const mission = manager.list({ id })[0].mission;
+  assert.deepEqual(mission.prs.map(pr => pr.state), ['MERGED', 'CLOSED', 'UNKNOWN']);
+  assert.deepEqual(mission.items, [{ id: 'manual', text: '手工验收项', done: false }]);
+  assert.ok(inputs.at(-1).includes('PR #11（o/r）：MERGED'));
+  assert.ok(inputs.at(-1).includes('PR #12（o/r）：CLOSED'));
+  assert.ok(inputs.at(-1).includes('PR #13（o/r）：UNKNOWN'));
+});
+
 test('手动 autoSummary 走独立归纳器，不向主会话塞归纳轮，保留 items 与授权边界', async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'mission-isolated-manual-'));
   const sentPrompts = []; const seen = [];
@@ -291,7 +327,7 @@ test('mergeMission 与主线置顶块支持可选 prs 字段（不带 prs 时形
   assert.ok(block.endsWith('PUT /api/scheduling-sessions/s1/mission。'));
 });
 
-test('归纳时写入本会话关联 PR 与实时状态，排除其他会话 PR，gh 失败用本地状态兜底且不影响归纳', async t => {
+test('归纳时写入本会话关联 PR 与实时状态，查询失败显示未知且不影响归纳', async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'mission-pr-snapshot-'));
   writeFileSync(path.join(root, 'pr-review-chain-state.json'), JSON.stringify({
     prs: {
@@ -325,14 +361,14 @@ test('归纳时写入本会话关联 PR 与实时状态，排除其他会话 PR�
   const p12 = m.prs.find(p => p.number === 12);
   assert.equal(p11.state, 'OPEN');
   assert.equal(p11.ci, 'CI通过');
-  assert.equal(p12.state, 'DONE', 'gh 失败时保留本地跟踪状态兜底');
+  assert.equal(p12.state, 'UNKNOWN', 'gh 失败时不得把本地跟踪状态冒充为已核验事实');
   assert.equal(m.prs.some(p => p.number === 99), false, '不得串入其他会话的 PR');
   assert.deepEqual(lookedUp.sort(), [11, 12]);
   assert.match(seen[0], /PR #11/);
   assert.match(seen[0], /OPEN/);
   assert.match(seen[0], /CI通过/);
   assert.match(seen[0], /PR #12/);
-  assert.match(seen[0], /DONE/);
+  assert.match(seen[0], /UNKNOWN/);
 });
 
 function baseGateInput(over = {}) {

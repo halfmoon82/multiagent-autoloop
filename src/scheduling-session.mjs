@@ -4005,7 +4005,7 @@ ${manifest}`;
     const candidates = [...byKey.values()].sort((a, b) => (a.done === b.done ? String(b.at || '').localeCompare(String(a.at || '')) : (a.done ? 1 : -1))).slice(0, 5);
     const prs = await Promise.all(candidates.map(async item => {
       const number = Number(item.number);
-      const out = { number, repo: String(item.repo || ''), state: item.done ? 'DONE' : 'OPEN', reviewDecision: '', ci: '', url: String(item.prUrl || '') };
+      const out = { number, repo: String(item.repo || ''), state: 'UNKNOWN', reviewDecision: '', ci: '', url: String(item.prUrl || '') };
       try {
         const live = await this.lookupMissionPr({ number, repo: out.repo, cwd: item.project || record.cwd });
         if (live?.number) {
