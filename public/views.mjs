@@ -94,6 +94,36 @@ export function renderSummary(snapshot) {
   ];
   return items.map(([label, value, note, kind]) => { const card = el('article', `metric ${kind}`); card.append(el('div', 'metric-label', label), el('div', 'metric-value', String(value)), el('div', 'metric-note', note)); return card; });
 }
+export function renderCapacityStatus(status = null) {
+  const waitingReason = String(status?.waitingReason || 'unknown');
+  const running = Number.isSafeInteger(status?.running) ? String(status.running) : '待核验';
+  const queued = Number.isSafeInteger(status?.queued) ? status.queued : null;
+  const capacity = Number.isSafeInteger(status?.configuredCapacity) ? String(status.configuredCapacity) : '待核验';
+  const dispatchable = Number.isSafeInteger(status?.dispatchable) ? String(status.dispatchable) : '待核验';
+  const waiting = {
+    none: '暂无排队任务',
+    'configured-capacity-reached': '已达配置上限',
+    unverified: queued === null ? '调度状态待核验' : '有 ' + queued + ' 个排队任务，原因待核验',
+    unknown: '调度状态待核验',
+  }[waitingReason] || '调度状态待核验';
+  const panel = el('section', 'panel capacity-status-panel');
+  panel.dataset.capacityStatus = waitingReason;
+  const heading = el('div', 'panel-heading');
+  heading.append(el('div', '', '调度状态'), el('span', 'subtle', '仅显示已核验事实'));
+  const grid = el('div', 'capacity-status-grid');
+  for (const [label, value, note] of [
+    ['正在执行', running, '已观测为 claimed 的执行轮次'],
+    ['可立即派发', dispatchable, '缺少跨规则可执行性与有效限制证明'],
+    ['已配置容量', capacity, '配置值，不代表可用空位'],
+    ['等待条件', waiting, '排队原因仅在证据充分时归因'],
+  ]) {
+    const item = el('div', 'capacity-status-item');
+    item.append(el('div', 'metric-label', label), el('div', 'capacity-status-value', value), el('div', 'metric-note', note));
+    grid.append(item);
+  }
+  panel.append(heading, grid);
+  return [panel];
+}
 export function renderEnvironment(snapshot) {
   const items = [...(snapshot.agents || []), ...(snapshot.channels || [])];
   if (!items.length) return [el('div', 'empty', '还没有在线运行环境。')];

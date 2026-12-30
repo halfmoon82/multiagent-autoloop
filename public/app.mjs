@@ -1,5 +1,5 @@
 import { openRuleForm } from './rule-form.mjs';
-import { renderProjectCreatePreview, renderProjectManageBody, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, formatCardAnswer, safeProjectForCard, designConfirmSessions, renderSourceAuditProgress, renderWorkSections, renderSessionItems, sessionItemStatus, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine, toggleContextPopover, isContextPopoverOpen, setContextCompactPending, isContextCompactPending } from './views.mjs';
+import { renderProjectCreatePreview, renderProjectManageBody, projectNameValid, renderSummary, renderCapacityStatus, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, formatCardAnswer, safeProjectForCard, designConfirmSessions, renderSourceAuditProgress, renderWorkSections, renderSessionItems, sessionItemStatus, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine, toggleContextPopover, isContextPopoverOpen, setContextCompactPending, isContextCompactPending } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
 import { el, openInlinePrompt, renderDecisionCards, SESSION_ATTACHMENT_ACCEPT } from './views.mjs';
@@ -658,6 +658,7 @@ function render() {
   const spending = projectToday?.billing ? projectToday : scopedSpending(view.snapshot, view.rules, filter);
   const summarySnapshot = scoped ? { ...view.snapshot, totals: scoped, spending: { today: spending } } : state.snapshot;
   replace('summary', renderSummary(summarySnapshot));
+  replace('capacity-status', renderCapacityStatus(state.snapshot.capacityStatus));
   // 总览项目进度：#progress-list 只放串行链；同一活跃 DAG run 的唯一渲染入口是下方 #dag-overview-list
   // （renderDagOverview，信息更全：真实执行 Agent/模型 + 右上角「查看运行详情 →」），不再重复渲染 DAG 行（2026-11-30 主人定）。
   // 聚合 DAG 进度用于判断空态，也在旧设备网关缺少详情接口时交给 DAG 卡片使用。

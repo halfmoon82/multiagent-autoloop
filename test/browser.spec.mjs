@@ -192,7 +192,7 @@ const hub = await fakeHub((req, res) => {
 // 台账改读本地中台库：用同一份夹具轮次注入读取器（含历史页与首页在跑轮次）。
 const usageRuns = async (after, limit) => [...(snapshot.runs || []), ...historyRuns].filter(run => Number(run.id) > after).sort((a, b) => Number(a.id) - Number(b.id)).slice(0, limit);
 const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
-const consoleServer = createConsoleServer({ hubUrl: hub.url, ownerKey: 'not-returned', sourceKey: 'source-key', rulesFile, cliPath, root, projectRoots: [root, demoRepo], usageRuns, deviceAuth, wifiPair: { allowLoopback: true, bindHost: '127.0.0.1', udpPort: 0 }, appVpn: { lanBindHost: '127.0.0.1' } }, schedulingSessions);
+const consoleServer = createConsoleServer({ hubUrl: hub.url, ownerKey: 'not-returned', sourceKey: 'source-key', rulesFile, cliPath, root, projectRoots: [root, demoRepo], workerCapacity: 8, usageRuns, deviceAuth, wifiPair: { allowLoopback: true, bindHost: '127.0.0.1', udpPort: 0 }, appVpn: { lanBindHost: '127.0.0.1' } }, schedulingSessions);
 const url = await listen(consoleServer);
 let context;
 try {
@@ -270,6 +270,12 @@ try {
   // 计数 = runs 中 unknown/cancelled（与「待调度处理」面板 needsAttention 同源）；「需要您处理」收敛到待我处理页。
   assert.match(await page.locator('#summary').innerText(), /待调度处理/);
   assert.ok(!(await page.locator('#summary').innerText()).includes('需要您处理'), '总览四格不再出现「需要您处理」（口径收敛到待我处理页/卡片区）');
+  const capacityText = await page.locator('#capacity-status').innerText();
+  assert.match(capacityText, /调度状态/);
+  assert.match(capacityText, /正在执行[\s\S]*1/);
+  assert.match(capacityText, /可立即派发[\s\S]*待核验/);
+  assert.match(capacityText, /已配置容量[\s\S]*8/);
+  assert.match(capacityText, /有 1 个排队任务，原因待核验/);
   const summaryMetric = async index => page.locator('#summary .metric').nth(index).innerText();
   assert.match(await summaryMetric(3), /待调度处理[\s\S]*2/, '第 4 格计数与待调度处理面板同源（fixture 里 unknown+cancelled 共 2）');
   assert.ok((await page.locator('#running-list').innerText()).includes(`项目 · ${path.basename(root)}`), 'overview task summary must show its short project name');
