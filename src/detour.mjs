@@ -31,11 +31,29 @@ function releaseIfOurs(config, token) {
   } catch { /* 锁已被回收方处理 */ }
 }
 
-function staleOrGone(config, staleMs) {
+// 锁 token 形如 `<pid>-<ts>-<rand>`：解析出持锁进程号并判断它是否还活着。
+// 认不出的格式、本进程自己、或 EPERM（进程在但不属于本用户）一律按“仍占用”处理，宁可等也不抢别人的锁。
+export function lockHolderAlive(token) {
+  const pid = Number(/^(\d+)-/.exec(String(token ?? '').trim())?.[1]);
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return true;
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return error?.code !== 'ESRCH'; }
+}
+
+// 持锁进程已不在时立刻回收（进程被强杀 / 机器重启后残留的锁，否则要白等满 staleMs 才放行）。
+export function staleOrGone(config, staleMs) {
+  const file = lockFile(config);
   try {
-    if (Date.now() - statSync(lockFile(config)).mtimeMs > staleMs) { unlinkSync(lockFile(config)); return true; }
+    if (Date.now() - statSync(file).mtimeMs > staleMs) { unlinkSync(file); return true; }
   } catch { /* 锁文件恰好消失，下一轮 openSync(wx) 直接成功 */ }
-  return false;
+  let token;
+  try { token = readFileSync(file, 'utf8'); } catch { return false; }
+  if (lockHolderAlive(token)) return false;
+  // 只回收刚才读到的那一把：读完之后别人可能已经换上自己的新锁，内容变了就不动。
+  try {
+    if (readFileSync(file, 'utf8') === token) { unlinkSync(file); return true; }
+  } catch { /* 已被其他等待者回收 */ }
+  return true;
 }
 
 /** 同步状态锁：给 detour 的同步操作用（CLI 进程内自旋等待可接受）。 */

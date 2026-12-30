@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   DetourError, readDetours, recordDetour, dueForProbe, markProbeResult, revertDetour,
-  setDetourPersisterForTest, findActiveDetour, parseQuotaReset,
+  setDetourPersisterForTest, findActiveDetour, parseQuotaReset, withStateLock,
 } from '../src/detour.mjs';
 import { saveRule } from '../src/rules.mjs';
 import { spawn } from 'node:child_process';
@@ -343,6 +343,34 @@ test('saveRule holds the lock across a slow draft check; a concurrent detour in 
   const added = saved.rules.find((rule) => rule.name === '新规则');
   assert.equal(detoured.to, 'claude'); // 两种变更都存活
   assert.ok(added);
+});
+
+test('withStateLock reclaims a lock left by a dead holder without waiting out staleMs', () => {
+  const { config } = fixture();
+  let deadPid = 0;
+  for (let pid = 999999; pid > 1000; pid -= 1) {
+    try { process.kill(pid, 0); } catch (error) { if (error.code === 'ESRCH') { deadPid = pid; break; } }
+  }
+  assert.ok(deadPid > 0, '找不到可用的已退出进程号');
+  const lock = path.join(config.root, '.console-state.lock');
+  writeFileSync(lock, `${deadPid}-${Date.now()}-deadbeef`);
+  const started = Date.now();
+  const value = withStateLock(config, () => 'ran', { timeoutMs: 300, staleMs: 30 * 60_000 });
+  assert.equal(value, 'ran');
+  assert.ok(Date.now() - started < 250, '应立刻回收，不能空等到 staleMs 或超时');
+  assert.equal(existsSync(lock), false, '用完要释放锁');
+});
+
+test('withStateLock still waits while the holder pid is alive or the token is unrecognized', () => {
+  const { config } = fixture();
+  const lock = path.join(config.root, '.console-state.lock');
+  for (const token of [`${process.pid}-${Date.now()}-self`, 'not-a-lock-token']) {
+    writeFileSync(lock, token);
+    let ran = false;
+    assert.throws(() => withStateLock(config, () => { ran = true; }, { timeoutMs: 80, staleMs: 60 * 60_000 }), /状态被其他操作占用/);
+    assert.equal(ran, false, '占用期间不得进入临界区');
+    assert.equal(readFileSync(lock, 'utf8'), token, '不能误删别人持有的锁');
+  }
 });
 
 // ---- 控制台展示：公开序列化 ----
