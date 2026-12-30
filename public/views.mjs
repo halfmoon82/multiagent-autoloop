@@ -1007,6 +1007,73 @@ export function buildHarmonySessionTopbar(session, { dispatchState = null, harmo
   return bar;
 }
 
+// capacity-ui P2-1（PRD R5/#1501）：主线核验状态——抽屉内展示最后核验时间、核验来源与每个 PR 的友好状态，
+// 不裸露 UNKNOWN。后端契约（src/scheduling-session.mjs reconcileMissionPrFacts，经 toPublicSession 下发）：
+// session.missionReconciliation = { lastCheckedAt: ISO 字符串, prs: { "<repo>#<number>": { number, repo, state, verified, checkedAt, source? } } }。
+// state 仅认 MERGED/CLOSED/OPEN/UNKNOWN；无法核验时 state='UNKNOWN' 且 verified=false，后端保留上次可信结果不覆盖。
+// 全部文本经 el()/textContent 渲染，不拼接 HTML；字段缺失一律兜底不崩溃。
+const MISSION_PR_STATE_LABELS = { MERGED: '已合并', CLOSED: '已关闭（未合并）', OPEN: '进行中', UNKNOWN: '状态待核验' };
+function missionPrFriendlyState(rawState, verified) {
+  const state = String(rawState ?? '').trim().toUpperCase();
+  if (verified === false || !['MERGED', 'CLOSED', 'OPEN'].includes(state)) return 'UNKNOWN';
+  return state;
+}
+export function renderMissionReconStatus(session) {
+  const recon = session?.missionReconciliation && typeof session.missionReconciliation === 'object' && !Array.isArray(session.missionReconciliation) ? session.missionReconciliation : null;
+  const reconEntries = recon?.prs && typeof recon.prs === 'object' && !Array.isArray(recon.prs) ? Object.values(recon.prs).filter(entry => entry && typeof entry === 'object') : [];
+  const tracked = (Array.isArray(session?.mission?.prs) ? session.mission.prs : []).filter(pr => pr && typeof pr === 'object');
+  if (!reconEntries.length && !tracked.length) return null; // 没跟踪 PR 且无核验记录：不加噪。
+  const byKey = new Map();
+  for (const pr of tracked) {
+    byKey.set(`${String(pr.repo ?? '').trim()}#${pr.number ?? ''}`, { number: pr.number ?? '?', repo: String(pr.repo ?? '').trim(), state: pr.state ?? '', verified: null, checkedAt: '', source: '' });
+  }
+  for (const entry of reconEntries) {
+    byKey.set(`${String(entry.repo ?? '').trim()}#${entry.number ?? ''}`, { number: entry.number ?? '?', repo: String(entry.repo ?? '').trim(), state: entry.state ?? '', verified: entry.verified === true, checkedAt: typeof entry.checkedAt === 'string' ? entry.checkedAt : '', source: typeof entry.source === 'string' ? entry.source : '' });
+  }
+  const rows = [...byKey.values()];
+  const unknownCount = rows.filter(row => missionPrFriendlyState(row.state, row.verified) === 'UNKNOWN').length;
+  const lastCheckedAt = String(recon?.lastCheckedAt || '') || rows.map(row => row.checkedAt).filter(Boolean).sort().at(-1) || '';
+  const formattedTime = lastCheckedAt ? formatDateTime(lastCheckedAt) : '';
+  const block = el('div', 'mission-recon');
+  block.dataset.missionRecon = String(session?.id || '');
+  block.style.cssText = 'border:1px solid #cde0d8;border-radius:10px;background:#f4faf7;padding:8px 11px;margin:4px 0 8px;display:flex;flex-direction:column;gap:5px;font-size:12px;min-width:0';
+  const head = el('div', 'mission-recon-head', 'PR 状态核验');
+  head.style.cssText = 'display:flex;gap:10px;flex-wrap:wrap;font-weight:700;color:#0c5c4b';
+  head.append(el('span', 'mission-recon-time', formattedTime ? `最后核验 ${formattedTime}` : '暂无核验记录'));
+  const sources = [...new Set([typeof recon?.source === 'string' ? recon.source.trim() : '', ...rows.map(row => row.source.trim())].filter(Boolean))];
+  if (sources.length) head.append(el('span', 'mission-recon-source', `核验来源 ${sources.join('、')}`));
+  block.append(head);
+  if (unknownCount) {
+    const warn = el('div', 'mission-recon-warn', `状态待核验：暂时无法读取 PR 状态·保留上次结果（${unknownCount} 个 PR 待核验）`);
+    warn.dataset.missionReconWarn = 'unknown';
+    warn.style.cssText = 'color:#8a4b0d;background:#fff3df;border:1px solid #ecd09a;border-radius:8px;padding:4px 8px';
+    block.append(warn);
+  }
+  for (const row of rows) {
+    const state = missionPrFriendlyState(row.state, row.verified);
+    const rowNode = el('div', `mission-recon-pr${state === 'UNKNOWN' ? ' unknown' : ''}`, `#${row.number} ${row.repo} · ${MISSION_PR_STATE_LABELS[state] || '状态待核验'}`);
+    rowNode.dataset.missionReconPr = `${row.repo}#${row.number}`;
+    rowNode.dataset.prState = state;
+    if (state === 'UNKNOWN') rowNode.style.color = '#8a4b0d';
+    block.append(rowNode);
+  }
+  return block;
+}
+// 抽屉展开（mount 内已有 .mission-drawer 面板）时把核验状态挂到 mount 尾部：mount 在每次轮询重绘与
+// toggle 回调全量 render() 后都会重建（mission-drawer.mjs 不缓存 DOM），展开后必现且不会出现重复节点。
+function withMissionReconStatus(mount, session) {
+  const drawer = mount.querySelector('.mission-drawer');
+  if (drawer) {
+    const goalLine = drawer.querySelector('.mission-goal-line');
+    if (goalLine?.textContent && /#\d+\s+UNKNOWN\b/.test(goalLine.textContent)) {
+      goalLine.textContent = goalLine.textContent.replace(/(#\d+)\s+UNKNOWN\b/g, '$1 状态待核验');
+    }
+    const status = renderMissionReconStatus(session);
+    if (status) (goalLine ? goalLine.after(status) : drawer.append(status));
+  }
+  return mount;
+}
+
 export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '', pending = [], attachments = [], dispatchState = null, harmonyUi = null, hideQuotaCard = false, switchPlatforms = [] } = {}) {
   const card = el('article', 'run-card session-card');
   card.dataset.session = session.id; card.dataset.ws = `s:${session.id}`;
@@ -1014,7 +1081,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   const closed = ['closing', 'closed'].includes(session.status);
   if (harmony) {
     card.append(buildHarmonySessionTopbar(session, { dispatchState, harmonyUi, closed }));
-    if (['normal', 'design'].includes(session.kind)) card.append(renderMissionDrawerMount(session));
+    if (['normal', 'design'].includes(session.kind)) card.append(withMissionReconStatus(renderMissionDrawerMount(session), session));
   }
   const top = el('div', `run-top${harmony && !harmonyUi?.metaOpen ? ' harmony-meta-hidden' : ''}`);
   const title = el('div');
@@ -1030,7 +1097,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   meta.append(projectChip, el('span', 'chip', `更新 · ${formatTime(session.updatedAt)}`));
   if (!harmony && ['normal', 'design'].includes(session.kind)) meta.append(missionTriggerButton(session));
   card.append(top, meta);
-  if (!harmony && ['normal', 'design'].includes(session.kind)) card.append(renderMissionDrawerMount(session));
+  if (!harmony && ['normal', 'design'].includes(session.kind)) card.append(withMissionReconStatus(renderMissionDrawerMount(session), session));
   if (session.error) card.append(el('p', 'run-summary run-error', session.error));
   // 会话内决策卡：需要主人确认的越权请求（推送受保护分支、越界写入等）。与调度会话的决策卡同一交互，不再弹原生窗口。
   for (const request of session.pendingPermissions || []) {

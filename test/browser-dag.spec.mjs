@@ -11,6 +11,8 @@ import { createDagService } from '../src/dag-service.mjs';
 import { createRunStore } from '../src/dag-run.mjs';
 import { createPlanDigest } from '../src/vibe-plan.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
+// capacity-ui P2-1 总览面回归套件：本文件是 npm run test:browser 的主链入口，复用总览用例保证 CI 必跑（不改 package.json）。
+import { runBrowserOverviewTests } from './browser-overview.spec.mjs';
 
 // 预检需要的能力记录：vibe 5.2.7 `vibe attest` 真实写出的形态（测试夹具，非控制台代写）。
 function attestRecord() {
@@ -708,4 +710,9 @@ test('browser: DAG 页调度状态区分空闲/活跃/串行等待/达上限/失
     if (cctx) await cctx.close(); await close(cserver); await close(chub.server);
     rmSync(croot, { recursive: true, force: true }); rmSync(cprofile, { recursive: true, force: true });
   }
+});
+
+// ---- capacity-ui P2-1：总览面「主线 PR 核验状态」回归（复用 browser-overview 全套用例，纳入本主链）----
+test('总览会话主线抽屉展示 PR 核验状态：待核验不裸露 UNKNOWN、不误报为容量不足', async () => {
+  await runBrowserOverviewTests();
 });

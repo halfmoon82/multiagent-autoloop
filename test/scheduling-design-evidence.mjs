@@ -66,6 +66,61 @@ const CAPACITY_STATES = [
   },
 ];
 
+// capacity-ui P2-1：主线核验状态证据夹具。字段口径同服务端下发的 session.missionReconciliation
+// （src/scheduling-session.mjs reconcileMissionPrFacts）：无法核验时 state='UNKNOWN' 且 verified=false，
+// 已核验 PR 保留上次可信结果，source 为可选来源标记。会话对象由真实控制台服务端渲染成总览会话页。
+const MISSION_RECON_SESSION_ID = 'design-evidence-mission';
+const MISSION_RECON_CHECKED_AT = '2026-12-30T06:45:00.000Z';
+function createMissionReconSessions(projectPath) {
+  const now = new Date().toISOString();
+  const session = {
+    id: MISSION_RECON_SESSION_ID,
+    title: '主线核验状态会话',
+    kind: 'normal',
+    project: projectPath,
+    agent: 'Codex ACP',
+    status: 'idle',
+    busy: false,
+    prompt: '核对主线 PR 状态',
+    messages: [{ role: 'user', text: '把主线 PR 状态核一遍。', at: now }],
+    mission: {
+      goal: '完成调度可靠性设计验收',
+      items: [
+        { id: 'm1', text: '补齐容量状态面板', done: true },
+        { id: 'm2', text: '跑通浏览器回归', done: true },
+        { id: 'm3', text: '提交合并单', done: false },
+      ],
+      prs: [
+        { number: 1573, repo: 'no-moto/console', state: 'MERGED' },
+        { number: 1574, repo: 'no-moto/console', state: 'UNKNOWN' },
+      ],
+      authorizedScope: '改代码跑测试、提交合并单',
+      ownerBoundary: '发布正式版、调整线上配置',
+      updatedAt: now,
+    },
+    missionReconciliation: {
+      lastCheckedAt: MISSION_RECON_CHECKED_AT,
+      prs: {
+        'no-moto/console#1573': { number: 1573, repo: 'no-moto/console', state: 'MERGED', verified: true, checkedAt: MISSION_RECON_CHECKED_AT, source: 'gh pr view' },
+        'no-moto/console#1574': { number: 1574, repo: 'no-moto/console', state: 'UNKNOWN', verified: false, checkedAt: MISSION_RECON_CHECKED_AT, source: 'gh pr view' },
+      },
+      manualChecks: [],
+    },
+    queue: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+  return {
+    async list() { return [session]; },
+    async listArchived() { return []; },
+    async updateMission(id, patch) {
+      session.mission = { ...session.mission, ...patch };
+      return { mission: session.mission, missionSummary: session.missionSummary };
+    },
+    dispose() {},
+  };
+}
+
 async function runCapacityUiEvidence(targetDir) {
   const tempRoot = mkdtempSync(path.join(process.cwd(), '.tmp-capacity-design-'));
   const captures = [];
@@ -203,6 +258,110 @@ async function runCapacityUiEvidence(targetDir) {
             detail: `Capacity panel visible with no horizontal overflow and no pageerror at ${viewport.name}.`,
           });
           await context.close();
+        }
+      }
+      // capacity-ui P2-1：主线抽屉展开后的「PR 状态核验」——真实服务端会话快照驱动，
+      // 待核验 PR 一律「状态待核验·保留上次结果」，已核验 PR 保留上次可信状态，不裸露 UNKNOWN、不误报为容量问题。
+      for (const viewport of viewports) {
+        const context = await browser.newContext({ viewport: { width: viewport.width, height: viewport.height } });
+        const page = await context.newPage();
+        page.setDefaultTimeout(10000);
+        const errors = [];
+        page.on('pageerror', error => errors.push('pageerror: ' + error.message));
+        page.on('console', message => { if (message.type() === 'error') errors.push('console: ' + message.text()); });
+        const reconServer = createConsoleServer({
+          hubUrl: hub.url,
+          ownerKey: 'design-evidence',
+          host: '127.0.0.1',
+          root: tempRoot,
+          rulesFile: path.join(tempRoot, 'rules.json'),
+          projectRoots: [tempRoot],
+          workerCapacity: 8,
+        }, createMissionReconSessions(tempRoot));
+        const reconUrl = await listen(reconServer);
+        try {
+          await page.goto(reconUrl, { waitUntil: 'networkidle' });
+          await page.waitForFunction(() => Boolean(document.querySelector('.navigation [data-view="sessions"]')));
+          // 抽屉展开与 DOM 读取都落在单个 page.evaluate / page.waitForFunction 内：会话页 2s 整块重建。
+          await page.evaluate(() => document.querySelector('.navigation [data-view="sessions"]').click());
+          await page.waitForFunction(() => Boolean(document.querySelector('.session-kind-tabs [data-kind="normal"]')));
+          // 会话页默认停在调度分类：先切到普通分类，普通会话才带着主线抽屉入口出现。
+          await page.evaluate(() => document.querySelector('.session-kind-tabs [data-kind="normal"]').click());
+          await page.waitForFunction(id => Boolean(document.querySelector(`.session-card[data-session="${id}"] .mission-drawer-trigger`)), MISSION_RECON_SESSION_ID);
+          await page.evaluate(id => document.querySelector(`.session-card[data-session="${id}"] .mission-drawer-trigger`).click(), MISSION_RECON_SESSION_ID);
+          await page.waitForFunction(id => Boolean(document.querySelector(`.session-card[data-session="${id}"] .mission-recon [data-mission-recon-warn="unknown"]`)), MISSION_RECON_SESSION_ID);
+          // atomic-ok: the mission drawer is rebuilt by the 2s refresh; every asserted fact is read inside one page evaluation.
+          const facts = await page.evaluate(id => {
+            const card = document.querySelector(`.session-card[data-session="${id}"]`);
+            const block = card?.querySelector('.mission-recon');
+            return {
+              mounted: Boolean(block),
+              inMountWithDrawer: Boolean(block?.closest('.mission-drawer-mount')?.querySelector('.mission-drawer')),
+              visible: Boolean(block && block.getClientRects().length > 0 && block.getBoundingClientRect().height > 0),
+              sessionId: block?.dataset.missionRecon || '',
+              headText: block?.querySelector('.mission-recon-head')?.textContent || '',
+              timeText: block?.querySelector('.mission-recon-time')?.textContent || '',
+              sourceText: block?.querySelector('.mission-recon-source')?.textContent || '',
+              warnText: block?.querySelector('[data-mission-recon-warn="unknown"]')?.textContent || '',
+              text: block?.textContent || '',
+              rows: [...(block?.querySelectorAll('[data-mission-recon-pr]') || [])].map(row => ({
+                key: row.dataset.missionReconPr || '',
+                state: row.dataset.prState || '',
+                text: row.textContent || '',
+              })),
+              checkItems: card?.querySelectorAll('.mission-check-item').length || 0,
+              overflow: document.documentElement.scrollWidth > window.innerWidth,
+            };
+          }, MISSION_RECON_SESSION_ID);
+          const where = 'mission-recon/' + viewport.name;
+          if (!facts.mounted || !facts.inMountWithDrawer || !facts.visible) {
+            throw new Error(`${where}: mission recon block is not mounted and visible inside the expanded mission drawer`);
+          }
+          if (facts.sessionId !== MISSION_RECON_SESSION_ID) {
+            throw new Error(`${where}: recon block is not tagged with its session (${facts.sessionId})`);
+          }
+          if (!facts.warnText.includes('状态待核验') || !facts.warnText.includes('暂时无法读取 PR 状态·保留上次结果')) {
+            throw new Error(where + ': unverifiable PR must be reported as 状态待核验/暂时无法读取 PR 状态·保留上次结果, got "' + facts.warnText + '"');
+          }
+          if (!facts.timeText.startsWith('最后核验 ') || !/\d{4}/.test(facts.timeText)) {
+            throw new Error(`${where}: lastCheckedAt must be rendered as a formatted check time, got "${facts.timeText}"`);
+          }
+          if (!facts.sourceText.includes('gh pr view')) {
+            throw new Error(`${where}: verification source must be shown when present, got "${facts.sourceText}"`);
+          }
+          if (facts.rows.map(row => `${row.key}:${row.state}`).join(',') !== 'no-moto/console#1573:MERGED,no-moto/console#1574:UNKNOWN') {
+            throw new Error(`${where}: tracked PR states mismatch (${facts.rows.map(row => `${row.key}:${row.state}`).join(',')})`);
+          }
+          if (facts.text.includes('UNKNOWN')) {
+            throw new Error(`${where}: raw UNKNOWN must never be exposed in the recon block (${facts.text})`);
+          }
+          if (/容量不足|容量已满|配置上限/.test(facts.text)) {
+            throw new Error(`${where}: pending PR verification must not be reported as a capacity shortage (${facts.text})`);
+          }
+          if (facts.checkItems !== 3) {
+            throw new Error(`${where}: mission checklist must stay intact, got ${facts.checkItems} rows`);
+          }
+          if (facts.overflow) {
+            throw new Error(`${where}: page body overflows horizontally at ${viewport.name}`);
+          }
+          if (errors.length) {
+            throw new Error(`${where}: page errors reported: ${errors.join('; ')}`);
+          }
+          // 截图只允许来自真实实现页面，与上面的断言同源。
+          const file = path.join(targetDir, `capacity-and-mission-${viewport.name}-mission-recon.png`);
+          // atomic-ok: capture the rendered mission drawer right after the single atomic recon read above.
+          await page.screenshot({ path: file, fullPage: true });
+          captures.push({ path: file, surfaceId: 'capacity-and-mission', viewport: viewport.name, state: 'mission-recon' });
+          checks.push({
+            ok: true,
+            surfaceId: 'capacity-and-mission',
+            state: 'mission-recon',
+            viewport: viewport.name,
+            detail: `Real mission drawer rendered PR verification status at ${viewport.name}: warn="${facts.warnText.trim()}", time="${facts.timeText.trim()}", source="${facts.sourceText.trim()}", rows=${facts.rows.map(row => `${row.key}=${row.state}`).join(' ')}; raw UNKNOWN not exposed and not reported as capacity shortage.`,
+          });
+        } finally {
+          await context.close();
+          await close(reconServer);
         }
       }
     } finally {
