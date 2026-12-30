@@ -689,11 +689,21 @@ test('startDagControllers：progress 唤醒优先投递存活 authorizationBasis
       clearIntervalFn() {},
     });
     await firstDone;
+    // firstDone resolves inside post(); wait for the same controller tick to persist its post-delivery audit record.
+    await mgr.tickOnce();
     assert.equal(posted.length, 1);
     assert.equal(posted[0].subject, `scheduling:${sid}`, '活跃会话收到 progress 唤醒');
     const d1 = JSON.parse(posted[0].detail);
     assert.equal(d1.runId, root.runId);
     assert.deepEqual(d1.nodes, ['a']);
+    const deliveryFile = path.join(dir, 'dag-runs-deliveries.json');
+    const progressDeliveries = JSON.parse(readFileSync(deliveryFile, 'utf8'));
+    const progressRecord = progressDeliveries.deliveries[posted[0].id];
+    assert.deepEqual(
+      { enqueued: progressRecord.enqueued, consumed: progressRecord.consumed, sessionWritten: progressRecord.sessionWritten, targetSessionId: progressRecord.targetSessionId },
+      { enqueued: true, consumed: false, sessionWritten: false, targetSessionId: sid },
+      '控制器的真实 progress 投递必须持久化为仅 Hub 已接收，不能假报下游消费或写入会话',
+    );
 
     // 关闭会话后再次触发 progress → 退回 scheduling:dag:<runId> 并附第 1 次唤醒的前情摘要
     sessionsMap.set(sid, { id: sid, kind: 'scheduling', status: 'closed', closed: true });

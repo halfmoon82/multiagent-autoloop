@@ -69,6 +69,23 @@ function fakeAdapter({ askPermission = false, failInitialize = false, stderrByte
   return { process, requests };
 }
 
+test('DAG delivery receipt follows a live same-project continuation and rejects another project', async t => {
+  const manager = new SchedulingSessionManager({ hubScheduling: false });
+  t.after(() => manager.dispose());
+  const origin = '11111111-1111-4111-8111-111111111111';
+  const continued = '22222222-2222-4222-8222-222222222222';
+  manager.sessions.set(origin, { id: origin, kind: 'scheduling', project: '/project/a', status: 'closed', closed: true, messages: [], updatedAt: '2026-12-30T00:00:00.000Z' });
+  manager.sessions.set(continued, { id: continued, kind: 'scheduling', project: '/project/a', status: 'idle', closed: false, continuedFrom: origin, messages: [], updatedAt: '2026-12-30T00:01:00.000Z' });
+  const first = await manager.deliverDagMessage(origin, { text: 'Hub 已接单', deliveryKey: 'dag-delivery:wake-1' }, { project: '/project/a' });
+  assert.deepEqual(first, { delivered: true, live: true, idempotent: false, targetSessionId: continued });
+  const again = await manager.deliverDagMessage(origin, { text: 'Hub 已接单', deliveryKey: 'dag-delivery:wake-1' }, { project: '/project/a' });
+  assert.deepEqual(again, { delivered: true, live: true, idempotent: true, targetSessionId: continued });
+  assert.equal(manager.sessions.get(continued).messages.length, 1, '续接会话只保留一条确定性回执');
+  const rejected = await manager.deliverDagMessage(origin, { text: '不得跨项目', deliveryKey: 'dag-delivery:wake-2' }, { project: '/project/b' });
+  assert.deepEqual(rejected, { delivered: false, live: false, idempotent: false });
+  assert.equal(manager.sessions.get(continued).messages.length, 1);
+});
+
 async function waitFor(predicate, timeout = 500) {
   const startedAt = Date.now();
   while (!predicate()) {

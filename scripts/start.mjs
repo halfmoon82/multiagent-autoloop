@@ -20,7 +20,7 @@ const closeout = process.env.AUTOLOOP_CLOSEOUT === '0' ? null : createChainClose
 // DAG 控制器（无模型）：启动即从 dag-runs/*.json 恢复在途节点并对账 Hub；AUTOLOOP_DAG=0 可关闭。
 let dagControllers = null;
 // DAG 卡住巡检（无模型）：节点同一错误持续 10 分钟即唤醒调度会话；AUTOLOOP_DAG_STALL=0 可关闭。
-const dagStall = process.env.AUTOLOOP_DAG === '0' || process.env.AUTOLOOP_DAG_STALL === '0' ? null : createDagStallSweeper({ config });
+const dagStall = process.env.AUTOLOOP_DAG === '0' || process.env.AUTOLOOP_DAG_STALL === '0' ? null : createDagStallSweeper({ config, schedulingSessions: server.schedulingSessions });
 // 孤儿 decided 卡收口巡检（无模型）：投递终结/场外交接后卡片不无限期滞留；AUTOLOOP_CARD_CLOSEOUT=0 可关闭。
 const cardCloseout = process.env.AUTOLOOP_CARD_CLOSEOUT === '0' ? null : createCardCloseoutSweeper({ config });
 const stopNotifier = () => { notifier?.stop(); closeout?.stop(); dagControllers?.stop(); dagStall?.stop(); cardCloseout?.stop(); };

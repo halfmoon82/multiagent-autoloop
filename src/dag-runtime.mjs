@@ -14,7 +14,7 @@ import { ROOT_NODE, belongsToRoot, createRunStore, isTerminal, RECEIPT_DIAG_CATE
 import { TERMINAL_STATUS_LABELS } from './node-events.mjs';
 import { registerSessionArtifact, validateArtifactPath } from './artifacts.mjs';
 import { SessionArchive } from './session-archive.mjs';
-import { createProgressNotifier, createSentStore, createWakeHistoryStore, wakeHistoryFile, wakeSentFile } from './dag-stall.mjs';
+import { createDeliveryRecordStore, createProgressNotifier, createSentStore, createWakeHistoryStore, deliveryRecordFile, reconcileDeliveryRecords, wakeHistoryFile, wakeSentFile } from './dag-stall.mjs';
 import { createSlotRuntime, seg } from './dag-slots.mjs';
 import { createSharedDeps } from './dag-deps.mjs';
 import * as wip from './dag-wip.mjs';
@@ -1403,6 +1403,14 @@ export function startDagControllers({ config, store, directory = path.join(confi
   const runsDir = runStore.directory || directory;
   const progressSent = rest.progressSent || createSentStore({ file: wakeSentFile(runsDir) });
   const wakeHistory = rest.wakeHistory || createWakeHistoryStore({ file: wakeHistoryFile(runsDir) });
+  const deliveryStore = rest.deliveryStore || createDeliveryRecordStore({ file: deliveryRecordFile(runsDir) });
+  const reconcileDeliveries = () => reconcileDeliveryRecords({
+    deliveryStore,
+    readStatus: eventId => request(config, '/v1/events/' + encodeURIComponent(eventId), { auth: 'source' }),
+    schedulingSessions,
+    now: rest.now || Date.now,
+    log,
+  });
   const notifyProgress = createProgressNotifier({
     post: event => request(config, '/v1/events', { method: 'POST', body: event, auth: 'source' }),
     sent: progressSent,
@@ -1410,6 +1418,7 @@ export function startDagControllers({ config, store, directory = path.join(confi
     schedulingSessions,
     isSessionLive: rest.isSessionLive,
     wakeHistory,
+    deliveryStore,
     getRuns: () => runStore.listRuns(),
   });
 
@@ -1473,6 +1482,10 @@ export function startDagControllers({ config, store, directory = path.join(confi
       let runs;
       try { runs = typeof runStore.readRuns === 'function' ? await runStore.readRuns() : runStore.listRuns(); }
       catch (error) { log(`[dag] 读取 dag-runs 失败（fail closed，本轮不推进）：${msg(error)}`); return; }
+      try {
+        const deliveries = await reconcileDeliveries();
+        if (deliveries.errors.length) log(`[dag-delivery] 对账失败：${deliveries.errors.join('；')}`);
+      } catch (error) { log(`[dag-delivery] 对账异常：${msg(error)}`); }
       if (stopped) return;
       const roots = runs.filter(run => run.nodeId === ROOT_NODE);
       if (!cutoff) {

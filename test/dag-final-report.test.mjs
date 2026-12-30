@@ -695,12 +695,13 @@ test('P1 回归：SchedulingSessionManager 读取显式产物清单（含闲置�
   const closedDl = await manager.resolveSessionDownload(closedSessionId, closedDelivered.reportPath);
   assert.equal(closedDl.name, path.basename(closedDelivered.reportPath));
 
-  // 4) createConsoleServer 暴露 schedulingSessions 且 scripts/start.mjs 将其接入 startDagControllers
+  // 4) createConsoleServer 暴露 schedulingSessions；控制器与卡住巡检都必须拿到同一个管理器。
   const server = createConsoleServer({ root: runtimeRoot, host: '127.0.0.1', port: 0, hubUrl: 'http://127.0.0.1:1', ownerKey: 'k' }, manager);
   t.after(() => server.close());
   assert.equal(server.schedulingSessions, manager, 'server 必须暴露 schedulingSessions 供启动脚本传给 startDagControllers');
   const startSrc = readFileSync(new URL('../scripts/start.mjs', import.meta.url), 'utf8');
   assert.match(startSrc, /startDagControllers\(\{[^}]*schedulingSessions:\s*server\.schedulingSessions/, 'scripts/start.mjs 必须将 server.schedulingSessions 传入 startDagControllers');
+  assert.match(startSrc, /createDagStallSweeper\(\{[^}]*schedulingSessions:\s*server\.schedulingSessions/, 'scripts/start.mjs 必须将 server.schedulingSessions 传入 DAG 卡住巡检');
 });
 
 test('P2a 回归：首次启动截断不回填历史已终结根 run，但实时转终态与中断补投正常交付', async t => {

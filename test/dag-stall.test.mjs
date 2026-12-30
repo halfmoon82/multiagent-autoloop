@@ -6,7 +6,7 @@ import { ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createSentStore, wakeSentFile, wakeHistoryFile, createWakeHistoryStore, normalizeFailureSignature, buildProgressEvent, createProgressNotifier, createWorkerActivityProbe, WORKER_ACTIVITY_WINDOW_MS, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, findDagWaitingNeedsReview, findDagPatchWaitUnregistered, findDagControllerStalled, WAITING_DORMANT_THRESHOLD_MS, WAITING_REVIEW_THRESHOLD_MS, PATCH_WAIT_GRACE_MS, CONTROLLER_HEARTBEAT_STALL_MS, WAKE_COOLDOWN_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
+import { createSentStore, wakeSentFile, wakeHistoryFile, createWakeHistoryStore, createDeliveryRecordStore, normalizeFailureSignature, buildProgressEvent, createProgressNotifier, createWorkerActivityProbe, WORKER_ACTIVITY_WINDOW_MS, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, findDagWaitingNeedsReview, findDagPatchWaitUnregistered, findDagControllerStalled, WAITING_DORMANT_THRESHOLD_MS, WAITING_REVIEW_THRESHOLD_MS, PATCH_WAIT_GRACE_MS, CONTROLLER_HEARTBEAT_STALL_MS, WAKE_COOLDOWN_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, reconcileDeliveryRecords, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
 
 const pushFails = s => { s.publisher.commitPr = async () => { throw new Error("git push failed: could not read Username for 'https://github.com': terminal prompts disabled"); }; };
 const toReview = async s => { await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); };
@@ -843,6 +843,33 @@ test('唤醒路由不破坏事件 ID 去重、冷却与 dag-runs 目录洁净', 
   assert.deepEqual(createRunStore({ directory: runsDir }).listRuns(), []);
 });
 
+test('delivery 对账只在 Hub 显示 routed run 后写入同项目会话，并可重启续接', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'delivery-reconcile-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'dag-runs-deliveries.json');
+  const store = createDeliveryRecordStore({ file });
+  store.record({ eventId: 'wake-1', hubEventId: 42, targetSessionId: SEED_SID, project: '/proj', summary: 'DAG 推进', enqueued: true, consumed: false, sessionWritten: false });
+  const calls = [];
+  const sessions = { async deliverDagMessage(id, message, options) { calls.push({ id, message, options }); return { delivered: true, targetSessionId: 'next-session' }; } };
+  const pending = await reconcileDeliveryRecords({ deliveryStore: store, readStatus: async () => ({ runs: [] }), schedulingSessions: sessions });
+  assert.deepEqual(pending, { consumed: [], sessionWritten: [], errors: [] });
+  assert.equal(calls.length, 0, 'Hub 未路由时不能伪造会话回执');
+  const malformed = await reconcileDeliveryRecords({ deliveryStore: store, readStatus: async () => ({ runs: [{ run: null }, { id: 88 }] }), schedulingSessions: sessions });
+  assert.deepEqual(malformed, { consumed: [], sessionWritten: [], errors: [] }, '缺少 Hub runs[].run 的响应不能被当作已路由');
+  assert.equal(calls.length, 0);
+  const routed = await reconcileDeliveryRecords({ deliveryStore: store, readStatus: async () => ({ runs: [{ run: 88, state: 'queued' }] }), schedulingSessions: sessions });
+  assert.deepEqual(routed.consumed, ['wake-1']);
+  assert.deepEqual(routed.sessionWritten, ['wake-1']);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].id, SEED_SID);
+  assert.deepEqual(calls[0].options, { project: '/proj' });
+  assert.equal(calls[0].message.deliveryKey, 'dag-delivery:wake-1');
+  const reloaded = createDeliveryRecordStore({ file });
+  assert.deepEqual(reloaded.get('wake-1'), { ...reloaded.get('wake-1'), eventId: 'wake-1', consumed: true, sessionWritten: true, targetSessionId: 'next-session' });
+  await reconcileDeliveryRecords({ deliveryStore: reloaded, readStatus: async () => { throw new Error('must not read complete receipt'); }, schedulingSessions: sessions });
+  assert.equal(calls.length, 1, '已完成回执重启后不重复写入');
+});
+
 test('createDagStallSweeper：按 config.root 校验 authorizationBasis 会话存活并路由至 scheduling:<sessionId>', async () => {
   const runtimeRoot = mkdtempSync(path.join(tmpdir(), 'sweeper-wake-route-'));
   const runsDir = path.join(runtimeRoot, 'dag-runs');
@@ -871,6 +898,13 @@ test('createDagStallSweeper：按 config.root 校验 authorizationBasis 会话�
   await sweeper.tick();
   assert.equal(posted.length, 1);
   assert.equal(posted[0].subject, `scheduling:${SEED_SID}`);
+  const stallDeliveries = JSON.parse(readFileSync(path.join(runtimeRoot, 'dag-runs-deliveries.json'), 'utf8'));
+  const stallRecord = stallDeliveries.deliveries[posted[0].id];
+  assert.deepEqual(
+    { enqueued: stallRecord.enqueued, consumed: stallRecord.consumed, sessionWritten: stallRecord.sessionWritten, targetSessionId: stallRecord.targetSessionId },
+    { enqueued: true, consumed: false, sessionWritten: false, targetSessionId: SEED_SID },
+    '巡检器自己的真实投递也必须落三态审计，且只确认 Hub 已接收',
+  );
   assert.deepEqual(store.listRuns().map(r => r.runId), [root.runId], 'wake-sent 与 wake-history 均在 dag-runs 外');
 });
 
