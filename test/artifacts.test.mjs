@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync, utimesSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync, utimesSync, truncateSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { listArtifacts, readArtifact, snapshotArtifacts, diffArtifactSnapshots } from '../src/artifacts.mjs';
@@ -141,7 +141,7 @@ test('resolveDownload 返回真实路径与大小，拒绝越界、符号链接�
   symlinkSync('/bin/ls', path.join(root, 'work', 'evil.apk'));
   assert.throws(() => resolveDownload(root, 'work/evil.apk'), /越界/);
   assert.throws(() => resolveDownload(root, 'work/apk/app.apk', { maxBytes: 3 }), /过大/);
-  assert.ok(DOWNLOAD_EXTENSIONS.has('.apk') && MAX_DOWNLOAD_BYTES === 300 * 1024 * 1024);
+  assert.ok(DOWNLOAD_EXTENSIONS.has('.apk') && MAX_DOWNLOAD_BYTES === Number.POSITIVE_INFINITY, '下载不设大小上限');
 });
 
 test('snapshotArtifacts 与 diffArtifactSnapshots 只报告快照后新增或改动的产物', () => {
@@ -345,6 +345,17 @@ test('先归属过滤、再显式交付优先排序、最后截断 50 项；共�
   assert.equal(cross[0].path, explicitRel, '跨会话汇总同样显式交付优先');
 });
 
+test('默认配置下 >300MB 稀疏大文件可列出、不标超限、resolveDownload 放行', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'artifacts-big-'));
+  const big = path.join(root, 'movie.mp4');
+  writeFileSync(big, '');
+  truncateSync(big, 301 * 1024 * 1024);
+  const item = listArtifacts(root).find(f => f.path === 'movie.mp4');
+  assert.ok(item, '大文件被列出');
+  assert.equal(item.overDownloadLimit, false);
+  assert.equal(resolveDownload(root, 'movie.mp4').size, 301 * 1024 * 1024);
+});
+
 test('超下载上限文件照常列出并标 overDownloadLimit，resolveDownload 拒绝下载', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'artifacts-limit-'));
   writeFileSync(path.join(root, 'small.parquet'), '1234');
@@ -451,7 +462,7 @@ test('共享工作目录的重叠轮次只认该会话已确认的文件修改',
   await assert.rejects(manager.resolveSessionDownload(b.id, 'report.parquet'), { status: 404 });
 });
 
-test('网页 renderArtifactPanel 列出全类型产物并可下载，超下载上限标「超过上限」且禁用下载', async () => {
+test('网页 renderArtifactPanel 列出全类型产物并可下载，大文件同样可下载（无大小上限）', async () => {
   const { renderArtifactPanel } = await import('../public/views.mjs');
   const makeNode = (tag) => {
     const node = {
@@ -502,11 +513,11 @@ test('网页 renderArtifactPanel 列出全类型产物并可下载，超下载�
       assert.ok(dl, `第 ${i + 1} 项提供下载按钮`);
       assert.equal(dl.disabled, false);
     }
-    const overRow = rows[4];
-    const overTexts = collectNodes(overRow).map(n => n.textContent || '').join(' ');
-    assert.match(overTexts, /超过上限/, '超下载上限文件必须标注「超过上限」');
-    const overBtns = collectNodes(overRow).filter(n => n.tagName === 'BUTTON');
-    assert.ok(overBtns.every(b => b.disabled === true), '超限文件禁止下载（按钮禁用）');
+    // 下载不限大小：即便旧记录残留 overDownloadLimit:true，301MB 文件也必须可下载、不标「超过上限」。
+    const bigRow = rows[4];
+    assert.doesNotMatch(collectNodes(bigRow).map(n => n.textContent || '').join(' '), /超过上限/);
+    const bigDl = collectNodes(bigRow).filter(n => n.tagName === 'BUTTON').find(b => b.dataset.action === 'artifact-download');
+    assert.ok(bigDl && bigDl.disabled === false, '大文件下载按钮可用');
   } finally {
     globalThis.document = prevDoc;
   }

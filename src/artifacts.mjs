@@ -1,5 +1,5 @@
 // 调度会话产物：会话工作目录（目标项目仓库）下由会话生成的全类型文件只读发现、读取与下载。
-// 硬边界：只读、禁止越界（realpath 前缀校验 + 逐段符号链接逃逸拒绝）、3 层深度、50 项与 300MB 下载封顶。
+// 硬边界：只读、禁止越界（realpath 前缀校验 + 逐段符号链接逃逸拒绝）、3 层深度与 50 项封顶（下载不限大小）。
 import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -7,7 +7,8 @@ import path from 'node:path';
 export const ARTIFACT_EXTENSIONS = new Set(['.md', '.markdown', '.html', '.htm']);
 // 历史导出的常见交付物扩展名集合（保留导出以兼容旧调用方，不再作为产物资格白名单）。
 export const DOWNLOAD_EXTENSIONS = new Set(['.apk', '.hap', '.app', '.sha256', '.ipa', '.zip', '.tgz', '.dmg', '.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.mp4', '.webm', '.mov', '.m4v', '.xlsx', '.docx', '.pptx']);
-export const MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024;
+// 主人 2026-12-31 定：产物下载不再设大小上限（流式 + Range，不入内存）；保留常量与 overDownloadLimit 字段以兼容旧调用方，恒为 false。
+export const MAX_DOWNLOAD_BYTES = Number.POSITIVE_INFINITY;
 export const EXCLUDED_DIRS = new Set(['.git', 'node_modules', '.worktrees', 'dist', 'build', 'coverage', '.next', '.cache']);
 export const MAX_DEPTH = 3;
 export const MAX_FILES = 50;
@@ -145,7 +146,7 @@ export function readArtifact(cwd, relPath, { maxBytes = MAX_BYTES, maxDepth = MA
   return { path: info.path, name: info.name, content };
 }
 
-// 下载：共用统一资格校验；放开全部文件类型，上限 300MB，超限拒绝下载。
+// 下载：共用统一资格校验；放开全部文件类型，不限大小。
 export function resolveDownload(cwd, relPath, { maxBytes = MAX_DOWNLOAD_BYTES, maxDepth = MAX_DEPTH, session, root } = {}) {
   const info = validateArtifactPath(cwd, relPath, { maxDepth, maxDownloadBytes: maxBytes });
   if (session) assertSessionOwnership(session, info, root);
@@ -421,7 +422,7 @@ export function listExplicitSessionArtifacts({
     } else {
       valid.push({
         ...entry,
-        overDownloadLimit: Boolean(entry.overDownloadLimit) || Number(entry.size) > maxDownloadBytes,
+        overDownloadLimit: Number(entry.size) > maxDownloadBytes,
         explicit: true,
       });
     }
@@ -436,7 +437,7 @@ export function mergeSessionArtifacts(tracked = [], explicit = [], { maxFiles = 
     const key = normalizeRelPath(item.path);
     const prev = byPath.get(key);
     if (!prev) {
-      const overDownloadLimit = Boolean(item.overDownloadLimit) || Number(item.size) > maxDownloadBytes;
+      const overDownloadLimit = Number(item.size) > maxDownloadBytes;
       byPath.set(key, { ...item, path: key, name: item.name || path.basename(key), overDownloadLimit });
       return;
     }
@@ -445,7 +446,7 @@ export function mergeSessionArtifacts(tracked = [], explicit = [], { maxFiles = 
       ? { ...prev, ...item, path: key, name: item.name || prev.name || path.basename(key), at: newestAt }
       : { ...item, ...prev, path: key, name: prev.name || item.name || path.basename(key), at: newestAt };
     if (prev.explicit || item.explicit) combined.explicit = true;
-    combined.overDownloadLimit = Boolean(combined.overDownloadLimit) || Number(combined.size) > maxDownloadBytes;
+    combined.overDownloadLimit = Number(combined.size) > maxDownloadBytes;
     byPath.set(key, combined);
   };
   for (const item of Array.isArray(tracked) ? tracked : []) put(item, false);

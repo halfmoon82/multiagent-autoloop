@@ -261,7 +261,7 @@ export function renderArtifactPanel(sessionId, artifactsPanel) {
       panel.append(row);
       continue;
     }
-    const overLimit = Boolean(file.overDownloadLimit) || Number(file.size) > 300 * 1024 * 1024;
+    const overLimit = false;
     if (overLimit) {
       row.classList.add('artifact-row-over-limit');
       row.dataset.overDownloadLimit = '1';

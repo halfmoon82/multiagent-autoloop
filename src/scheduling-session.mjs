@@ -316,7 +316,7 @@ export const ARTIFACT_OUTPUT_PROMPT = [
   '【产物输出纪律】',
   '- 主人在本控制台的会话「产物」页看你的交付。凡是需要主人确认的内容，以及需要主人审阅、打开看、下载安装的东西（设计稿、方案、PRD/Spec、预览页、报告、APK、安装包），都必须出现在产物页；没出现在产物页，等于没有交付。',
   `- 产物页的发现规则：只认本会话开始后新建或修改的文件（按轮次归属过滤，先显式交付优先排序、最后截断 ${MAX_FILES} 个）；只扫工作目录下 ${MAX_DEPTH} 层（根目录、docs/、docs/子目录/ 依次是第 1、2、3 层，再往下的文件看不到）；跳过以 . 开头的目录和文件，以及 ${[...EXCLUDED_DIRS].filter((n) => !n.startsWith('.')).join('、')}、.worktrees。`,
-  `- 产物页支持全部文件类型列出并下载（单个下载上限 ${MAX_DOWNLOAD_BYTES / 1024 / 1024}MB，超限照常列出并标「超过上限」不可下载）：含 ${listExt(ARTIFACT_EXTENSIONS)}（富文本/HTML 预览上限 ${MAX_BYTES / 1024}KB）、${listExt(DOWNLOAD_EXTENSIONS)} 及 .txt 等其他或无扩展名可下载文件；其中 png/jpg/jpeg/gif/webp 图片在手机端可以直接查看，其余二进制类型只能下载、不预览。`,
+  `- 产物页支持全部文件类型列出并下载（下载不限文件大小）：含 ${listExt(ARTIFACT_EXTENSIONS)}（富文本/HTML 预览上限 ${MAX_BYTES / 1024}KB）、${listExt(DOWNLOAD_EXTENSIONS)} 及 .txt 等其他或无扩展名可下载文件；其中 png/jpg/jpeg/gif/webp 图片在手机端可以直接查看，其余二进制类型只能下载、不预览。`,
   '- 必须落在本会话工作目录（主 checkout）内。在 .worktrees/ 里或工作目录之外产出的文件，主人看不到；要拷回主 checkout（设计稿、方案放 docs/，安装包放 apk/，不要埋在三层以下），并在回复里给出相对路径。',
   '- 交付前自查：你在回复里给出的每个路径，是否在主 checkout 内、深度是否不超过限制、不在被跳过的目录里、是本会话写的或改过的。有任何一项不满足，先改好再请主人确认；确认类材料只在文件已落到产物页后才请主人确认。',
   '- 可下载的安装包附同名 .sha256，并在回复里写明校验值。',
@@ -2854,7 +2854,7 @@ ${manifest}`;
         size: Number.isFinite(Number(entry.size)) && Number(entry.size) >= 0 ? Math.trunc(Number(entry.size)) : 0,
         at: typeof entry.at === 'string' && !Number.isNaN(Date.parse(entry.at)) ? entry.at : (record.createdAt || new Date(0).toISOString()),
         ...(Number.isInteger(entry.turn) && entry.turn > 0 ? { turn: entry.turn } : {}),
-        overDownloadLimit: Boolean(entry.overDownloadLimit) || Number(entry.size) > MAX_DOWNLOAD_BYTES,
+        overDownloadLimit: Number(entry.size) > MAX_DOWNLOAD_BYTES,
         missing: true,
       }));
       return [...existing, ...missing].sort(compareArtifacts).slice(0, MAX_FILES);
