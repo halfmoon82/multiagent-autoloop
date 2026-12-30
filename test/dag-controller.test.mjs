@@ -1815,3 +1815,162 @@ test('旧 review run 因 hub-terminal-slot-release 取消后，新 dev 完成仍
   assert.equal(newReview.supersedes, oldReview.runId);
   assert.equal(newReview.status, 'claimed');
 });
+
+test('已验收节点延迟释放槽位在同轮 tick 优先释放，待复活节点不再白等一轮', async () => {
+  const s = setup(['n1', 'n2', 'n3', 'n4', 'n5', 'n6'].map(id => mkNode(id)));
+  await s.ctl.tick(); s.claimAll();
+  // n1 完成 dev + review 合并验收，但验收当下 Hub review 尚未终态，导致 n1 暂时还占着槽位 1。
+  s.receipt('n1', 'dev', 'done');
+  await s.ctl.tick(); s.claimAll();
+  const rev = s.runOf('n1', 'review');
+  // 直接通过 store.advance 让 review 变 done，但保持 Hub run 仍为 claimed，阻止验收当下释放槽位。
+  s.store.advance(rev.runId, {
+    advanceId: rev.expectedAdvanceId, runId: rev.runId, nodeId: 'n1', role: 'review',
+    generation: rev.generation, attempt: rev.attempt, outcome: 'accepted',
+    detail: { pr: 1, head: 'sha-n1', p0: 0, p1: 0, p2: 0, p3: 0, tests: 'ok' },
+  });
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.n1.state, 'accepted');
+  assert.notEqual(s.ctl.snapshot().nodes.n1.slot, null, 'Hub 未终态时槽位先保留');
+
+  // 让 n2 进入 blocked 并安排 revive 待办（无槽位），此时槽位 1..5 仍被占满（n1 占 1，n3..n6 占 2..5）。
+  await s.blockNow('n2', 'dev');
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.n2.state, 'blocked');
+  assert.equal(s.ctl.snapshot().nodes.n2.slot, null);
+  s.ctl.revive('n2', 'blocked-resolved', { evidence: 'ready' });
+
+  // 现在 n1 的 Hub review 到达终态：本轮 tick 必须先释放 n1 的槽位，并在同一轮派发 n2 的 revive！
+  s.hub.set(rev.hub.hubRunId, { status: 'done' });
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.n1.slot, null, 'n1 槽位已释放');
+  assert.equal(s.ctl.snapshot().nodes.n2.state, 'dev', 'n2 必须在同轮 tick 获得刚释放的槽位并派发');
+  assert.equal(s.ctl.snapshot().nodes.n2.todo, null);
+  assert.equal(s.runOf('n2', 'dev').attempt, 2);
+});
+
+test('dispatchReady 收养未占槽 queued run 时遵守资源降级上限，不超额派发，恢复后立即推进', async () => {
+  const { createController } = await import('../src/dag-controller.mjs');
+  let limit = 3;
+  const throttle = { refresh: () => ({ enabled: true, limit, phase: limit < 5 ? 'degraded' : 'normal', reason: `limit=${limit}`, monitor: { ok: true, level: limit < 5 ? 'critical' : 'normal' } }) };
+  const s = setup(['n1', 'n2', 'n3', 'n4', 'n5'].map(id => mkNode(id)));
+  s.ctl = createController({ store: s.store, rootRunId: s.root.runId, hub: s.hub, rt: s.rt, wip: s.wip, publisher: s.publisher, now: () => s.clock.t, throttle });
+  await s.ctl.tick();
+  assert.equal(s.hub.dispatched.length, 3, '降级上限 3 只派 3 路');
+
+  // 模拟崩溃残留：n4 已创建 queued run（slot:null），但节点视图仍 pending。
+  s.store.createNodeRun(s.root.runId, { nodeId: 'n4', role: 'dev' });
+  await s.ctl.tick();
+  assert.equal(s.hub.dispatched.length, 3, '收养未占槽 queued run 时绝不能超过降级上限 3');
+  assert.equal(s.ctl.snapshot().nodes.n4.state, 'pending');
+  assert.equal(s.ctl.snapshot().dispatchStatus.nodes.n4.reason, 'resource_throttle');
+
+  // 内存恢复 3→4→5：分步补派 n4 和 n5
+  limit = 4;
+  await s.ctl.tick();
+  assert.equal(s.hub.dispatched.length, 4, '恢复到 4 路时立即派发 n4');
+  assert.equal(s.ctl.snapshot().nodes.n4.state, 'dev');
+  assert.equal(s.ctl.snapshot().dispatchStatus.nodes.n5.reason, 'resource_throttle');
+  limit = 5;
+  await s.ctl.tick();
+  assert.equal(s.hub.dispatched.length, 5, '恢复到 5 路时立即派发 n5');
+});
+
+test('unknown 状态 fail-closed：cancelStep 不取消 unknown run，releaseNodeSlot 对 unknown 返回 false 不抛错', async () => {
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick(); s.claimAll();
+  const run1 = s.runOf('a', 'dev');
+  // 场景 1：cancelStep 遇 Hub 返回 unknown，标记 unknown 且绝不调 hub.cancel、不释放槽位。
+  s.hub.set(run1.hub.hubRunId, { status: 'unknown' });
+  s.ctl.cancel();
+  await s.ctl.tick();
+  assert.equal(s.runOf('a', 'dev').status, 'unknown');
+  assert.deepEqual(s.hub.cancelled, [], 'unknown run 不得调用 hub.cancel');
+  assert.notEqual(s.ctl.snapshot().nodes.a.slot, null, 'unknown run 不得释放槽位');
+  assert.equal(s.ctl.snapshot().dispatchStatus.nodes.a.reason, 'unknown_status');
+
+  // 场景 2：即使 Hub 之后返回 done，releaseNodeSlot 对本地 status=unknown 仍必须 fail-closed 返回 false（不抛非法状态迁移）
+  s.hub.set(run1.hub.hubRunId, { status: 'done' });
+  assert.equal(await s.ctl.releaseNode('a'), false);
+  assert.notEqual(s.ctl.snapshot().nodes.a.slot, null, 'unknown 槽位只能走经核验的 slot-release');
+});
+
+test('真实有效上限与可信原因数据：覆盖 N<C、N=C、N>C、串行依赖、上游阻塞、暂停/未路由、监控未知与重启恢复', async () => {
+  const { createController } = await import('../src/dag-controller.mjs');
+
+  // 1) N<C (N=2, C=4), N=C (N=3, C=3), N>C (N=5, C=2) 经 verified effectiveLimit 控制且给出可信原因
+  for (const [nCount, cap] of [[2, 4], [3, 3], [5, 2]]) {
+    const nodes = Array.from({ length: nCount }, (_, i) => mkNode(`n${i + 1}`));
+    const s = setup(nodes);
+    s.ctl = createController({
+      store: s.store, rootRunId: s.root.runId, hub: s.hub, rt: s.rt, wip: s.wip, publisher: s.publisher,
+      now: () => s.clock.t,
+      effectiveLimit: () => ({ limit: cap, source: 'rule_limit', reason: `规则并行上限 ${cap}` }),
+    });
+    await s.ctl.tick();
+    assert.equal(s.hub.dispatched.length, Math.min(nCount, cap), `N=${nCount},C=${cap} 应派 min(N,C)`);
+    const ds = s.ctl.snapshot().dispatchStatus;
+    assert.equal(ds.limits.effective, cap);
+    assert.equal(ds.counts.runnableUndispatched, Math.max(0, nCount - cap));
+    if (nCount > cap) {
+      assert.equal(ds.waitingReason, 'rule_limit');
+      assert.equal(ds.nodes[`n${cap + 1}`].reason, 'rule_limit');
+      assert.equal(ds.nodes[`n${cap + 1}`].dispatchable, true);
+    }
+  }
+
+  // 2) 串行依赖 (a -> b -> c) 与独立节点 d：只有 a 和 d 同时执行，b/c 给出 dependency_waiting；a blocked 时 b/c 变 upstream_blocked
+  const sDep = setup([mkNode('a'), mkNode('b', ['a']), mkNode('c', ['b']), mkNode('d')]);
+  await sDep.ctl.tick();
+  assert.deepEqual(sDep.hub.dispatched.map(d => d.run.nodeId).sort(), ['a', 'd']);
+  sDep.claimAll();
+  await sDep.ctl.tick();
+  const dsDep = sDep.ctl.snapshot().dispatchStatus;
+  assert.equal(dsDep.counts.running, 2);
+  assert.equal(dsDep.counts.dependencyWaiting, 2);
+  assert.equal(dsDep.nodes.a.reason, 'running');
+  assert.equal(dsDep.nodes.d.reason, 'running');
+  assert.equal(dsDep.nodes.b.reason, 'dependency_waiting');
+  assert.deepEqual(dsDep.nodes.b.waitingOn, ['a']);
+  assert.equal(dsDep.nodes.c.reason, 'dependency_waiting');
+  assert.deepEqual(dsDep.nodes.c.waitingOn, ['b']);
+  assert.equal(dsDep.waitingReason, 'dependency_waiting');
+
+  await sDep.blockNow('a', 'dev');
+  await sDep.ctl.tick();
+  const dsBlocked = sDep.ctl.snapshot().dispatchStatus;
+  assert.equal(dsBlocked.nodes.a.reason, 'blocked');
+  assert.equal(dsBlocked.nodes.b.reason, 'upstream_blocked');
+  assert.equal(dsBlocked.nodes.c.reason, 'upstream_blocked');
+  assert.equal(dsBlocked.nodes.d.reason, 'running', '独立任务不被阻塞链波及');
+
+  // 3) Hub queued 但无有效限额证据 → hub_queued_unverified（不猜容量满）；规则暂停 unrouted → rule_paused
+  const sQueue = setup([mkNode('q1'), mkNode('p1')]);
+  const origDispatch = sQueue.hub.dispatch.bind(sQueue.hub);
+  sQueue.hub.dispatch = async req => {
+    const res = await origDispatch(req);
+    if (req.run.nodeId === 'p1') req.onDispatchMeta?.({ eventType: 'dag.p.dev', routed: [], unrouted: true, ruleName: 'DAG·p·dev', rulePaused: true, ruleLimit: null, agentLimit: null, hostDetoured: false });
+    return res;
+  };
+  await sQueue.ctl.tick();
+  const dsQ = sQueue.ctl.snapshot().dispatchStatus;
+  assert.equal(dsQ.nodes.q1.reason, 'hub_queued_unverified', '无证据的 Hub 排队不猜容量满');
+  assert.equal(dsQ.nodes.p1.reason, 'rule_paused', '规则暂停且 routed=[] 明确标 rule_paused');
+
+  // 4) 监控不可用时显式标 monitorOk:false；控制器重启后保留 dispatchStatus 且不重复派发
+  const sMon = setup([mkNode('m1')]);
+  sMon.ctl = createController({
+    store: sMon.store, rootRunId: sMon.root.runId, hub: sMon.hub, rt: sMon.rt, wip: sMon.wip, publisher: sMon.publisher,
+    now: () => sMon.clock.t,
+    throttle: { refresh: () => ({ enabled: true, limit: 5, phase: 'normal', reason: '内存监控不可用', monitor: { ok: false, problem: '状态文件过期' } }) },
+  });
+  await sMon.ctl.tick();
+  assert.equal(sMon.ctl.snapshot().dispatchStatus.limits.memThrottle.monitorOk, false);
+  const restarted = createController({
+    store: sMon.store, rootRunId: sMon.root.runId, hub: sMon.hub, rt: sMon.rt, wip: sMon.wip, publisher: sMon.publisher,
+    now: () => sMon.clock.t,
+  });
+  assert.equal(restarted.snapshot().dispatchStatus.counts.queuedAtHub, 1, '重启后立即可读落盘 dispatchStatus');
+  await restarted.tick();
+  assert.equal(sMon.hub.dispatched.length, 1, '重启后不重复派发');
+});

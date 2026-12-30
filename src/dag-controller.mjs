@@ -1,6 +1,6 @@
 // DAG 控制器：无模型，每次 tick 读 run.json → 推进节点 → 派发。只做授权快照内动作。
 // 依赖全部注入（store/hub/rt/wip/publisher），便于离线测试。
-import { readyNodes, validateDag } from './dag.mjs';
+import { dependencyClosure, readyNodes, validateDag } from './dag.mjs';
 import { assertNodeDesignSnapshot, designContractDigest } from './design-baseline.mjs';
 import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt, belongsToRoot, buildReceiptDiag, redactDiagText } from './dag-run.mjs';
 import { seg } from './dag-slots.mjs';
@@ -363,9 +363,10 @@ export function extractApprovedShaFromComments(comments, headSha, { merged = fal
 // throttle：内存严重级并发降级（src/mem-throttle.mjs）。缺省取运行目录（dag-runs 的上级）共享实例；
 // 其配置缺省关闭，关闭时 limit 恒为 MAX_SLOTS 且不做任何额外检查，行为与接入前一致。
 const defaultThrottle = store => (store?.directory ? memThrottleFor(path.dirname(store.directory)) : null);
-export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store), cards = null, onVerifySettled = null, inspectPatch = null, unregisteredGraceMs = PATCH_WAIT_UNREGISTERED_GRACE_MS } = {}) {
+export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store), effectiveLimit = null, cards = null, onVerifySettled = null, inspectPatch = null, unregisteredGraceMs = PATCH_WAIT_UNREGISTERED_GRACE_MS } = {}) {
   const loadRoot = () => store.getRun(rootRunId);
   const verifications = new Map();
+  const observedHubStates = new Map(); // runId → { status, queueReason }
   const patchWaitGraceMs = Number.isFinite(Number(unregisteredGraceMs)) && Number(unregisteredGraceMs) >= 0
     ? Number(unregisteredGraceMs) : PATCH_WAIT_UNREGISTERED_GRACE_MS;
   let tickBaseline = {};
@@ -384,9 +385,51 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   };
   // 本轮并发上限：tick 开头刷新一次；只限制「新开一路 worker」，已在跑的不打断，排队的单保留待办/pending。
   let mem = null;
+  let memError = null;
+  let externalCap = null;
+  const resolveExternalCap = () => {
+    try {
+      const raw = typeof effectiveLimit === 'function' ? effectiveLimit() : effectiveLimit;
+      if (raw == null) return null;
+      if (typeof raw === 'number') {
+        return Number.isSafeInteger(raw) && raw > 0
+          ? { limit: Math.min(MAX_SLOTS, raw), configured: raw, source: 'effective_limit', reason: null }
+          : null;
+      }
+      if (typeof raw === 'object' && !Array.isArray(raw)) {
+        const lim = Number(raw.limit);
+        if (!Number.isSafeInteger(lim) || lim <= 0) return null;
+        return {
+          limit: Math.min(MAX_SLOTS, lim),
+          configured: lim,
+          source: String(raw.source || 'effective_limit').trim() || 'effective_limit',
+          reason: raw.reason ? String(raw.reason) : null,
+        };
+      }
+      return null;
+    } catch (error) {
+      log(`[dag] 读取有效并发上限失败，忽略外部上限：${msg(error)}`);
+      return null;
+    }
+  };
+  const currentLimits = () => {
+    const memLimit = mem ? Math.max(1, Math.min(MAX_SLOTS, Number(mem.limit) || MAX_SLOTS)) : null;
+    const extLimit = externalCap ? externalCap.limit : null;
+    const effective = Math.min(
+      MAX_SLOTS,
+      ...(memLimit != null ? [memLimit] : []),
+      ...(extLimit != null ? [extLimit] : []),
+    );
+    let limitingFactor = 'dag_slots';
+    if (memLimit != null && memLimit < MAX_SLOTS && memLimit === effective) limitingFactor = 'resource_throttle';
+    else if (extLimit != null && extLimit < MAX_SLOTS && extLimit === effective) limitingFactor = externalCap.source;
+    return { slots: MAX_SLOTS, memLimit, extLimit, effective, limitingFactor };
+  };
   const refreshThrottle = () => {
+    memError = null;
     try { const s = throttle?.refresh?.(now()); mem = s?.enabled ? { ...s, limit: Math.max(1, Math.min(MAX_SLOTS, Number(s.limit) || MAX_SLOTS)) } : null; }
-    catch (error) { mem = null; log(`[dag] 读取内存降级状态失败，按正常处理：${msg(error)}`); }
+    catch (error) { mem = null; memError = msg(error); log(`[dag] 读取内存降级状态失败，按正常处理：${memError}`); }
+    externalCap = resolveExternalCap();
   };
   const readRuns = () => store.readRuns?.() ?? store.listRuns();
   const instanceRuns = async root => {
@@ -394,7 +437,10 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     return all.filter(r => belongsToRoot(r, root, all));
   };
   const inflight = async root => (await instanceRuns(root)).filter(r => r.nodeId !== ROOT_NODE && r.slot != null && !isTerminal(r.status)).length;
-  const atLimit = async root => Boolean(mem && await inflight(root) >= mem.limit);
+  const atLimit = async root => {
+    const { effective } = currentLimits();
+    return Boolean((mem || externalCap || effective < MAX_SLOTS) && await inflight(root) >= effective);
+  };
   const persistThrottle = root => {
     const saved = root.publish?.memThrottle;
     const next = mem || (saved ? { enabled: false, limit: MAX_SLOTS, max: MAX_SLOTS, phase: 'normal', reason: '内存降级未启用' } : null);
@@ -407,7 +453,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   // 空 tick 不重写 root：控制器每 15s 跑一轮，若无节点状态变化仍落盘会让 updatedAt 空转，
   // 使 /api/dag-runs 的「updatedAt 变化即失效」缓存永远命中不了。只在 publish 内容变化时写。
   // #1128：写盘前持同根互斥锁重读磁盘当前快照，防御性合并并发写入的 reviveSeq/todo 与 waiting.patches 并记审计。
-  const persist = (root, st) => withRunDirMutationLock(store?.directory, root.runId, () => {
+  const persist = (root, st, dispatchStatus = undefined) => withRunDirMutationLock(store?.directory, root.runId, () => {
     const diskRoot = loadRoot();
     const diskNodes = diskRoot.publish?.nodes || {};
     const mergedNodes = {};
@@ -470,11 +516,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const nextPublish = {
       nodes: mergedNodes,
       approachChanges: st.approachChanges,
+      ...(dispatchStatus !== undefined ? { dispatchStatus } : {}),
       ...(mergeAudits.length ? { persistMergeAudits: [...existingAudits, ...mergeAudits].slice(-PERSIST_MERGE_AUDIT_LIMIT) } : {}),
     };
     const current = {
       nodes: diskRoot.publish?.nodes || {},
       approachChanges: diskRoot.publish?.approachChanges || [],
+      ...(dispatchStatus !== undefined ? { dispatchStatus: diskRoot.publish?.dispatchStatus ?? null } : {}),
       ...(mergeAudits.length ? { persistMergeAudits: existingAudits } : {}),
     };
     if (JSON.stringify(current) === JSON.stringify(nextPublish)) return diskRoot;
@@ -704,6 +752,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       ? st.approachChanges.findLast(change => change.nodeId === id
         && change.generation === run.generation && (!change.role || change.role === run.role))
       : null;
+    let dispatchMeta = null;
     const res = await hub.dispatch({
       run, slot: n.slot, worktree: rt.slotPath(n.slot), branch: n.branch,
       expectedAdvanceId: run.expectedAdvanceId, model: target.model ?? null, tier: n.tier,
@@ -712,7 +761,9 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       ...(pendingChange ? { tierBumped: Boolean(pendingChange.tierBump > 0) } : {}),
       prompt: prompt(root, id, run, n, pendingChange),
       saveRoute: dispatchRoute => store.updateRun(run.runId, { hub: { dispatchRoute } }),
+      onDispatchMeta: meta => { dispatchMeta = meta; },
     });
+    observedHubStates.set(run.runId, { status: 'queued', queueReason: null });
     if (res.actualTier) n.tier = res.actualTier;
     if (run.attemptReason === 'change-approach' || target.platform) {
       const actual = res.target || (res.reason ? { platform: null, agent: null, model: null } : null);
@@ -731,6 +782,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       ...(res.actualTier ? { actualTier: res.actualTier } : {}),
       ...(res.tierFallback ? { tierFallback: res.tierFallback } : {}),
       ...(res.target ? { dispatchTarget: res.target } : {}),
+      ...(dispatchMeta ? { dispatchMeta } : {}),
     } });
   }
   async function start(root, st, id, run, slot, { prepare }) {
@@ -772,6 +824,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     for (const role of ['dev', 'review']) {
       const run = await latest(root, id, role);
       if (!run || run.slot !== n.slot) continue;
+      // fail closed：unknown 槽位只能走经核验的 slot-release，不得经普通释放放行或取消。
+      if (run.status === 'unknown') return false;
       // fail closed：存活 run 若从未拿到 hubRunId（send 未成功），无法证明 Hub 侧终态，不得放槽位。
       if (!isTerminal(run.status) && !run.hub?.hubRunId) return false;
       if (!run.hub?.hubRunId) continue;
@@ -1471,6 +1525,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         return send(root, st, id, run);
       }
       const h = await hub.getRun(run.hub.hubRunId);
+      observedHubStates.set(run.runId, { status: h.status, queueReason: h.queueReason ?? null });
       // 记下 Hub 轮次号：/v1/events 不带执行者与用量，界面要按轮次号到 /v1/state 查执行 Agent 与 Token/费用。
       if (Number.isInteger(h.hubRun) && run.hub.hubRun !== h.hubRun) store.updateRun(run.runId, { hub: { hubRun: h.hubRun } });
       // 中台排队 ≠ worker 卡住：hub 侧仍 queued（worker 未接单）时刷新 updatedAt 心跳，
@@ -1749,12 +1804,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         // 崩溃恢复：run 已存在而节点仍 pending 时收养，避免 NODE_EXISTS 死锁。
         const existing = await latest(root, node.id, 'dev');
         if (existing) {
-          const adopted = existing.slot ?? await freeSlot(root, st, node.id); if (adopted == null) break;
+          if (existing.slot == null && await atLimit(root)) continue;
+          const adopted = existing.slot ?? await freeSlot(root, st, node.id); if (adopted == null) continue;
           n.state = 'dev'; n.slot = adopted; n.prepareBase = null;
           await advanceNode(root, st, node.id); continue;
         }
-        if (await atLimit(root)) break; // 内存降级：新单保持 pending，有空位即派
-        const slot = await freeSlot(root, st, node.id); if (slot == null) break;
+        if (await atLimit(root)) continue; // 内存降级/有效上限：新单保持 pending，有空位即派
+        const slot = await freeSlot(root, st, node.id); if (slot == null) continue;
         const run = store.createNodeRun(root.runId, { nodeId: node.id, role: 'dev' });
         n.state = 'dev'; await start(root, st, node.id, run, slot, { prepare: true });
       } catch (error) { n.lastError = msg(error); }
@@ -1767,7 +1823,16 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       for (const role of ['dev', 'review']) {
         const run = await latest(root, id, role); if (!run || isTerminal(run.status) || run.status === 'unknown') continue;
         if (run.hub?.hubRunId) {
-          if (!HUB_TERMINAL.has((await hub.getRun(run.hub.hubRunId)).status)) { await hub.cancel(run.hub.hubRunId); if (!HUB_TERMINAL.has((await hub.getRun(run.hub.hubRunId)).status)) continue; }
+          const h = await hub.getRun(run.hub.hubRunId);
+          observedHubStates.set(run.runId, { status: h.status, queueReason: h.queueReason ?? null });
+          if (h.status === 'unknown') { store.markUnknown(run.runId, { at: now() }); continue; }
+          if (!HUB_TERMINAL.has(h.status)) {
+            await hub.cancel(run.hub.hubRunId);
+            const after = await hub.getRun(run.hub.hubRunId);
+            observedHubStates.set(run.runId, { status: after.status, queueReason: after.queueReason ?? null });
+            if (after.status === 'unknown') { store.markUnknown(run.runId, { at: now() }); continue; }
+            if (!HUB_TERMINAL.has(after.status)) continue;
+          }
         }
         store.cancel(run.runId, { reason: 'dag-cancel' });
       }
@@ -1781,6 +1846,257 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     if (!left && Object.values(st.nodes).every(n => n.slot == null)) store.finishRoot(root.runId, 'cancelled');
   }
 
+  // 可信调度与等待原因汇总（无易变时间戳，保证空 tick 不重写 root）。
+  const computeDispatchStatus = (root, st, allRuns = []) => {
+    const limits = currentLimits();
+    const rootRuns = allRuns.filter(r => belongsToRoot(r, root, allRuns));
+    const latestOf = (nodeId, role) => rootRuns
+      .filter(r => r.nodeId === nodeId && r.role === role)
+      .reduce((best, r) => !best || r.generation > best.generation || (r.generation === best.generation && r.attempt > best.attempt) ? r : best, null);
+    const activeRuns = rootRuns.filter(r => r.nodeId !== ROOT_NODE && r.slot != null && !isTerminal(r.status));
+    const inflightCount = activeRuns.length;
+    const projectSlots = new Set(allRuns.filter(r => r.project === root.project && r.slot != null && !isTerminal(r.status)).map(r => r.slot));
+    for (const n of Object.values(st.nodes)) if (n.slot != null) projectSlots.add(n.slot);
+    const slotsUsed = projectSlots.size;
+    const slotsQuarantined = new Set(activeRuns.filter(r => r.status === 'unknown' && r.quarantine).map(r => r.slot)).size;
+    const slotsAvailable = Math.max(0, Math.min(MAX_SLOTS - slotsUsed, limits.effective - inflightCount));
+
+    const nodesList = nodeList(root);
+    const blockedIds = Object.entries(st.nodes).filter(([, n]) => ['blocked', 'gated'].includes(n.state)).map(([id]) => id);
+    const blockedClosure = dependencyClosure(nodesList, blockedIds);
+    const blockedSet = new Set(blockedIds);
+    const classifyUndispatched = (n) => {
+      if (n.lastError) return { reason: 'dispatch_error', detail: n.lastError, limitSource: null };
+      if (mem && limits.memLimit != null && inflightCount >= limits.memLimit && limits.memLimit < MAX_SLOTS) {
+        return { reason: 'resource_throttle', detail: mem.reason || `内存并发上限 ${limits.memLimit}`, limitSource: 'resource_throttle' };
+      }
+      if (externalCap && inflightCount >= externalCap.limit && externalCap.limit < MAX_SLOTS) {
+        return { reason: externalCap.source, detail: externalCap.reason || `有效并发上限 ${externalCap.limit}`, limitSource: externalCap.source };
+      }
+      if (slotsUsed >= MAX_SLOTS || inflightCount >= MAX_SLOTS) {
+        const detail = slotsQuarantined > 0
+          ? `全部 ${MAX_SLOTS} 个槽位已占用（含 ${slotsQuarantined} 个隔离槽位）`
+          : `全部 ${MAX_SLOTS} 个槽位已占用`;
+        return { reason: 'slot_limit', detail, limitSource: 'dag_slots' };
+      }
+      return { reason: 'unverified', detail: '原因待核验', limitSource: null };
+    };
+
+    const counts = {
+      total: nodesList.length,
+      running: 0,
+      queuedAtHub: 0,
+      verifying: 0,
+      unknown: 0,
+      runnable: 0,
+      runnableUndispatched: 0,
+      dependencyWaiting: 0,
+      upstreamBlocked: 0,
+      waiting: 0,
+      blocked: 0,
+      gated: 0,
+      accepted: 0,
+      cancelled: 0,
+      slotsUsed,
+      slotsQuarantined,
+      slotsAvailable,
+    };
+    const nodeReasons = {};
+    const undispatchedReasons = [];
+    const queuedReasons = [];
+    const cancelling = Boolean(root.publish?.cancelRequested);
+
+    for (const node of nodesList) {
+      const id = node.id;
+      const n = st.nodes[id];
+      if (!n) continue;
+      if (n.state === 'accepted') {
+        counts.accepted += 1;
+        nodeReasons[id] = { state: 'accepted', dispatchable: false, reason: 'accepted', detail: null };
+        continue;
+      }
+      if (n.state === 'cancelled') {
+        counts.cancelled += 1;
+        nodeReasons[id] = { state: 'cancelled', dispatchable: false, reason: 'cancelled', detail: null };
+        continue;
+      }
+      if (cancelling && n.state === 'pending') {
+        nodeReasons[id] = { state: 'pending', dispatchable: false, reason: 'dag_cancelling', detail: 'DAG 正在取消' };
+        continue;
+      }
+      if (n.state === 'blocked') {
+        counts.blocked += 1;
+        if (n.todo) {
+          counts.runnable += 1;
+          counts.runnableUndispatched += 1;
+          const held = classifyUndispatched(n);
+          undispatchedReasons.push(held.reason);
+          nodeReasons[id] = { state: 'blocked', dispatchable: true, reason: held.reason, detail: held.detail, ...(held.limitSource ? { limitSource: held.limitSource } : {}) };
+        } else {
+          nodeReasons[id] = { state: 'blocked', dispatchable: false, reason: 'blocked', detail: n.blockedReason || n.lastError || null };
+        }
+        continue;
+      }
+      if (n.state === 'gated') {
+        counts.gated += 1;
+        if (n.todo) {
+          counts.runnable += 1;
+          counts.runnableUndispatched += 1;
+          const held = classifyUndispatched(n);
+          undispatchedReasons.push(held.reason);
+          nodeReasons[id] = { state: 'gated', dispatchable: true, reason: held.reason, detail: held.detail, ...(held.limitSource ? { limitSource: held.limitSource } : {}) };
+        } else {
+          nodeReasons[id] = { state: 'gated', dispatchable: false, reason: 'gated', detail: n.gateReason || null };
+        }
+        continue;
+      }
+      if (n.state === 'waiting') {
+        counts.waiting += 1;
+        if (n.todo) {
+          counts.runnable += 1;
+          counts.runnableUndispatched += 1;
+          const held = classifyUndispatched(n);
+          undispatchedReasons.push(held.reason);
+          nodeReasons[id] = { state: 'waiting', dispatchable: true, reason: held.reason, detail: held.detail, ...(held.limitSource ? { limitSource: held.limitSource } : {}) };
+        } else {
+          nodeReasons[id] = {
+            state: 'waiting', dispatchable: false,
+            reason: n.waiting?.patchWait ? 'patch_waiting' : 'external_waiting',
+            detail: n.waiting?.statusReason || n.waiting?.reason || null,
+          };
+        }
+        continue;
+      }
+      if (n.state === 'pending') {
+        const deps = Array.isArray(node.depends_on) ? node.depends_on : [];
+        if (blockedClosure.has(id)) {
+          counts.upstreamBlocked += 1;
+          const waitingOn = deps.filter(dep => blockedSet.has(dep) || blockedClosure.has(dep));
+          nodeReasons[id] = { state: 'pending', dispatchable: false, reason: 'upstream_blocked', detail: `上游节点受阻：${waitingOn.join('、') || blockedIds.join('、')}`, waitingOn: waitingOn.length ? waitingOn : blockedIds };
+          continue;
+        }
+        const unfinished = deps.filter(dep => st.nodes[dep]?.state !== 'accepted');
+        if (unfinished.length) {
+          counts.dependencyWaiting += 1;
+          nodeReasons[id] = { state: 'pending', dispatchable: false, reason: 'dependency_waiting', detail: `等待依赖节点完成：${unfinished.join('、')}`, waitingOn: unfinished };
+          continue;
+        }
+        counts.runnable += 1;
+        counts.runnableUndispatched += 1;
+        const held = classifyUndispatched(n);
+        undispatchedReasons.push(held.reason);
+        nodeReasons[id] = { state: 'pending', dispatchable: true, reason: held.reason, detail: held.detail, ...(held.limitSource ? { limitSource: held.limitSource } : {}) };
+        continue;
+      }
+      // dev / review
+      if (n.verifying) {
+        counts.verifying += 1;
+        nodeReasons[id] = { state: n.state, dispatchable: false, reason: 'verifying', detail: '正在执行控制器验证' };
+        continue;
+      }
+      if (n.todo) {
+        counts.runnable += 1;
+        counts.runnableUndispatched += 1;
+        const held = classifyUndispatched(n);
+        undispatchedReasons.push(held.reason);
+        nodeReasons[id] = { state: n.state, dispatchable: true, reason: held.reason, detail: held.detail, ...(held.limitSource ? { limitSource: held.limitSource } : {}) };
+        continue;
+      }
+      const run = latestOf(id, n.state);
+      const obs = run ? observedHubStates.get(run.runId) : null;
+      const hubState = run?.status === 'unknown' ? 'unknown' : (obs?.status ?? (run?.hub?.hubRunId ? 'queued' : null));
+      if (run?.status === 'unknown' || hubState === 'unknown') {
+        counts.unknown += 1;
+        nodeReasons[id] = {
+          state: n.state, dispatchable: false, reason: 'unknown_status',
+          detail: run?.quarantine ? 'Hub 状态未知，槽位已隔离' : 'Hub 状态未知，观察期内不重复派发也不释放槽位',
+          hubState: 'unknown',
+        };
+        continue;
+      }
+      if (!run?.hub?.hubRunId) {
+        counts.runnable += 1;
+        counts.runnableUndispatched += 1;
+        const reason = n.lastError ? 'dispatch_error' : 'dispatch_pending';
+        undispatchedReasons.push(reason);
+        nodeReasons[id] = { state: n.state, dispatchable: true, reason, detail: n.lastError || '待派发到中台' };
+        continue;
+      }
+      if (hubState === 'claimed') {
+        counts.running += 1;
+        nodeReasons[id] = { state: n.state, dispatchable: false, reason: 'running', detail: null, hubState: 'claimed' };
+        continue;
+      }
+      if (hubState === 'queued') {
+        counts.queuedAtHub += 1;
+        const meta = run.hub?.dispatchMeta || null;
+        let reason = 'hub_queued_unverified';
+        let detail = '已投递中台排队，等待原因待核验';
+        if (meta?.unrouted) {
+          reason = meta.rulePaused ? 'rule_paused' : 'hub_unrouted';
+          detail = meta.rulePaused ? `规则 ${meta.ruleName || ''} 已暂停，未产生执行轮次`.trim() : '中台未路由到任何规则，未产生执行轮次';
+        } else if (meta?.hostDetoured) {
+          reason = 'platform_detoured';
+          detail = '目标宿主处于频限绕行中';
+        } else if (obs?.queueReason) {
+          reason = String(obs.queueReason);
+          detail = null;
+        }
+        queuedReasons.push(reason);
+        nodeReasons[id] = { state: n.state, dispatchable: false, reason, detail, hubState: 'queued' };
+        continue;
+      }
+      counts.running += 1;
+      nodeReasons[id] = { state: n.state, dispatchable: false, reason: 'running', detail: null, ...(hubState ? { hubState } : {}) };
+    }
+
+    let waitingReason = 'no_runnable_work';
+    if (isTerminal(root.status)) waitingReason = 'terminal';
+    else if (cancelling) waitingReason = 'dag_cancelling';
+    else if (counts.runnableUndispatched > 0) {
+      waitingReason = undispatchedReasons.find(r => r !== 'unverified') || 'unverified';
+    } else if (counts.unknown > 0) waitingReason = 'unknown_status';
+    else if (counts.queuedAtHub > 0) {
+      waitingReason = queuedReasons.find(r => r !== 'hub_queued_unverified') || 'hub_queued_unverified';
+    } else if (counts.running > 0 || counts.verifying > 0) {
+      waitingReason = counts.dependencyWaiting > 0 ? 'dependency_waiting' : 'active';
+    } else if (counts.blocked > 0 || counts.gated > 0) waitingReason = 'paused_or_gated';
+    else if (counts.waiting > 0) waitingReason = 'external_waiting';
+    else if (counts.dependencyWaiting > 0 || counts.upstreamBlocked > 0) waitingReason = 'dependency_waiting';
+
+    return {
+      limits: {
+        slots: MAX_SLOTS,
+        memThrottle: mem ? {
+          enabled: true,
+          limit: limits.memLimit,
+          max: MAX_SLOTS,
+          phase: mem.phase || 'normal',
+          monitorOk: mem.monitor ? Boolean(mem.monitor.ok) : null,
+          reason: mem.reason || null,
+        } : {
+          enabled: false,
+          limit: MAX_SLOTS,
+          max: MAX_SLOTS,
+          phase: 'normal',
+          monitorOk: memError ? false : null,
+          reason: memError || null,
+        },
+        external: externalCap ? {
+          limit: externalCap.limit,
+          configured: externalCap.configured,
+          source: externalCap.source,
+          reason: externalCap.reason,
+        } : null,
+        effective: limits.effective,
+        limitingFactor: limits.limitingFactor,
+      },
+      counts,
+      waitingReason,
+      nodes: nodeReasons,
+    };
+  };
+
   // 只在需要调度会话动手时叫醒：blocked、gated，以及整条链完成（根 run 变 done）。
   // dev/review/accepted 是控制器自己的推进，叫醒只会让调度会话空转一轮（2026-11-19 实测 17 次里大半空转）。
   // 瞬时错误仍归卡住巡检；claimed 过久、持续报错、gated 过久也由卡住巡检兜底。
@@ -1792,7 +2108,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       // 刚登记的修复 PR 立即可见，不必等下一 tick 镜像；已排复审待办的保留核验后的合入态。
       if (n.state === 'waiting' && n.waiting?.patchWait && !n.todo) n.waiting.patches = registeredPatches(root, id, n.waiting);
     }
-    return { runId: root.runId, status: root.status, nodes: st.nodes, slots, approachChanges: st.approachChanges, capacity: mem ? mem.limit : MAX_SLOTS, ...(mem ? { memThrottle: mem } : {}), progress };
+    const dispatchStatus = root.publish?.dispatchStatus
+      ? structuredClone(root.publish.dispatchStatus)
+      : computeDispatchStatus(root, st, []);
+    return {
+      runId: root.runId, status: root.status, nodes: st.nodes, slots, approachChanges: st.approachChanges,
+      capacity: currentLimits().effective, ...(mem ? { memThrottle: mem } : {}), dispatchStatus, progress,
+    };
   };
 
   return {
@@ -1836,11 +2158,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         else {
           // 先清再推进：advanceNode 自己写入的 lastError（未抛出的拒绝补发等）要保留，才能累计成卡住。
           for (const id of Object.keys(st.nodes)) { st.nodes[id].lastError = null; try { await advanceNode(root, st, id); } catch (error) { st.nodes[id].lastError = msg(error); } }
-          try { await reviewBlocked(root, st); } catch (error) { st.lastError = msg(error); }
-          try { await reviewWaiting(root, st); } catch (error) { st.lastError = msg(error); }
-          for (const id of Object.keys(st.nodes)) if (st.nodes[id].todo) { try { await runTodo(root, st, id); } catch (error) { st.nodes[id].lastError = msg(error); } }
           // 已验收节点在合并那一刻若 Hub run 还没落终态，onDone 里的 releaseNodeSlot 会被 fail-closed 拒绝；
-          // accepted 节点之后不再走 advanceNode，没有这一步就会永久占着槽位（2026-11-19 device-binding）。
+          // 先于 runTodo 与 dispatchReady 补释放，避免本轮刚空出的槽位让待复活/待重派节点白等一轮。
           for (const [id, n] of Object.entries(st.nodes)) {
             if (n.state !== 'accepted' || n.slot == null) continue;
             try {
@@ -1849,6 +2168,9 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
               if (!(await releaseNodeSlot(root, st, id)) && n.slot != null) n.lastError = `已验收节点 ${id} 槽位 ${n.slot} 待释放：Hub run 尚未终态，下一轮重试`;
             } catch (error) { n.lastError = msg(error); }
           }
+          try { await reviewBlocked(root, st); } catch (error) { st.lastError = msg(error); }
+          try { await reviewWaiting(root, st); } catch (error) { st.lastError = msg(error); }
+          for (const id of Object.keys(st.nodes)) if (st.nodes[id].todo) { try { await runTodo(root, st, id); } catch (error) { st.nodes[id].lastError = msg(error); } }
           try { await dispatchReady(root, st); } catch (error) { st.lastError = msg(error); }
           // 收尾要等槽位都还干净：最后一个节点验收时若补释放被拒，root 一终结就再没有 tick 来补。
           if (Object.values(st.nodes).length && Object.values(st.nodes).every(n => n.state === 'accepted' && n.slot == null)) store.finishRoot(root.runId, 'done');
@@ -1864,7 +2186,11 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         // attempt 取代却永远停在 queued 的旧 run。只动被取代的，不碰活着的；否则占"每项目一条活跃 DAG"名额。
         if (isTerminal(loadRoot().status)) closeoutSupersededRuns(store, root.runId, { log });
       } finally {
-        trackPersistentErrors(st, before, now()); persist(root, st);
+        trackPersistentErrors(st, before, now());
+        let dispatchStatus;
+        try { dispatchStatus = computeDispatchStatus(loadRoot(), st, await readRuns()); }
+        catch { dispatchStatus = undefined; }
+        persist(root, st, dispatchStatus);
         if (!isTerminal(loadRoot().status)) { try { persistThrottle(loadRoot()); } catch (error) { log(`[dag] 写入内存降级状态失败：${msg(error)}`); } }
       }
       const progress = [];
