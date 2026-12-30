@@ -243,3 +243,105 @@ test('Mac device-view：插件市场与手动压缩路由白名单（Spec §3）
   assert.equal(deniedMethod.status, 403);
   assert.equal(calls.length, before, '被拦截路由不得转发到控制台');
 });
+
+test('Mac device-view：不可用与高风险操作返回明确 403 原因与 REMOTE_OPERATION_UNAVAILABLE，且零转发', async () => {
+  const calls = [];
+  const view = createDeviceView({
+    bindingStore: makeBindingStore(),
+    consoleId: 'c1',
+    canAccess: () => true,
+    fetchImpl: async url => { calls.push(String(url)); return Response.json({ ok: true }); },
+  });
+  const blockedCases = [
+    ['POST', '/api/dag-runs/dag_1/slots/1/slot-release', /释放槽位.*控制台浏览器/],
+    ['POST', '/api/dag-runs/dag_1/slot-release', /释放槽位.*控制台浏览器/],
+    ['POST', '/api/dag-runs/dag_1/revive', /复活.*控制台浏览器/],
+    ['POST', '/api/dag-runs/dag_1/reconcile-delivery', /交付对账.*控制台浏览器/],
+    ['GET', '/api/devices', /设备.*控制台浏览器/],
+    ['POST', '/api/devices/bindings', /设备.*控制台浏览器/],
+    ['POST', '/api/scheduling-sessions/s1/mission/reconcile', /主线.*控制台浏览器/],
+    ['POST', '/api/runs/run_1/cancel', /控制台浏览器/],
+  ];
+  for (const [method, pathname, pattern] of blockedCases) {
+    assert.equal(desktopDevicePath(method, pathname), null, `应拒绝映射: ${method} ${pathname}`);
+    const res = await view(new Request(`nomoto://console${pathname}`, {
+      method,
+      ...(method === 'POST' ? { headers: { 'content-type': 'application/json' }, body: '{}' } : {}),
+    }));
+    assert.equal(res.status, 403, `${method} ${pathname}`);
+    const data = await res.json();
+    assert.equal(data.code, 'REMOTE_OPERATION_UNAVAILABLE', `${method} ${pathname}`);
+    assert.match(data.error, pattern, `${method} ${pathname}: ${data.error}`);
+  }
+  assert.equal(calls.length, 0, '不可用操作绝不触达控制台');
+});
+
+test('Mac device-view：DAG 创建与取消的超时、断流、鉴权拒绝与网络失败如实报错，不伪造成功', async () => {
+  // 1. 锁定/缺失凭证拦截
+  const locked = createDeviceView({ bindingStore: makeBindingStore(), consoleId: 'c1', canAccess: () => false });
+  assert.equal((await locked(new Request('nomoto://console/api/dag-runs/dag_1/cancel', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }))).status, 403);
+  const unbound = createDeviceView({ bindingStore: { getConsole: () => null, getDeviceToken: () => null }, consoleId: 'c1', canAccess: () => true });
+  assert.equal((await unbound(new Request('nomoto://console/api/dag-runs/dag_1/cancel', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }))).status, 401);
+
+  // 2. 上游 401 吊销原样透传
+  const revokedView = createDeviceView({
+    bindingStore: makeBindingStore(),
+    consoleId: 'c1',
+    canAccess: () => true,
+    fetchImpl: async () => Response.json({ error: '设备未授权或授权已失效，请重新绑定' }, { status: 401 }),
+  });
+  const revokedRes = await revokedView(new Request('nomoto://console/api/dag-runs/dag_1/cancel', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  }));
+  assert.equal(revokedRes.status, 401);
+  assert.match((await revokedRes.json()).error, /设备未授权/);
+
+  // 3. 取消超时 / 5xx 非 JSON / 断流返回 502 + DAG_CANCEL_UNCERTAIN
+  for (const fetchImpl of [
+    async (_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason || new DOMException('Aborted', 'AbortError')));
+    }),
+    async () => new Response('<html>bad gateway</html>', { status: 502, headers: { 'content-type': 'text/html' } }),
+    async () => new Response(new ReadableStream({ start(c) { c.error(new Error('stream dropped')); } }), { headers: { 'content-type': 'application/json' } }),
+  ]) {
+    const view = createDeviceView({ bindingStore: makeBindingStore(), consoleId: 'c1', canAccess: () => true, fetchImpl, jsonTimeoutMs: 30 });
+    const res = await view(new Request('nomoto://console/api/dag-runs/dag_1/cancel', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    }));
+    assert.equal(res.status, 502);
+    const body = await res.json();
+    assert.equal(body.code, 'DAG_CANCEL_UNCERTAIN');
+    assert.match(body.error, /取消/);
+  }
+
+  // 4. 创建超时 / 5xx 非 JSON 返回 502 + DAG_CREATE_UNCERTAIN
+  const slowCreate = createDeviceView({
+    bindingStore: makeBindingStore(),
+    consoleId: 'c1',
+    canAccess: () => true,
+    jsonTimeoutMs: 30,
+    fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason || new DOMException('Aborted', 'AbortError')));
+    }),
+  });
+  const createRes = await slowCreate(new Request('nomoto://console/api/dag-runs', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  }));
+  assert.equal(createRes.status, 502);
+  const createBody = await createRes.json();
+  assert.equal(createBody.code, 'DAG_CREATE_UNCERTAIN');
+  assert.match(createBody.error, /创建/);
+
+  // 5. 网络直连失败返回 502
+  const offlineView = createDeviceView({
+    bindingStore: makeBindingStore(),
+    consoleId: 'c1',
+    canAccess: () => true,
+    fetchImpl: async () => { throw new TypeError('fetch failed'); },
+  });
+  const offlineRes = await offlineView(new Request('nomoto://console/api/dag-runs/dag_1/cancel', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  }));
+  assert.equal(offlineRes.status, 502);
+  assert.match((await offlineRes.json()).error, /无法连接控制台/);
+});
