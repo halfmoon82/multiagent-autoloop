@@ -333,11 +333,12 @@ test('pacer preserves bytes across a non-aligned free-window boundary and releas
   const controller = new AbortController();
   const pending = slow.deliver(Buffer.alloc(2048), async () => {}, controller.signal);
   await new Promise(resolve => setTimeout(resolve, 30));
+  controller.abort();
   await pending;
-  const afterCancel = createStreamPacer({ pathname: '/api/mobile/a/download', maxBytesPerSec: 1024, chunkBytes: 1024, state: cancelledState });
+  const afterCancel = createStreamPacer({ pathname: '/api/mobile/session', maxBytesPerSec: 1024, chunkBytes: 1024, state: cancelledState });
   const resumedAt = Date.now();
-  await afterCancel.deliver(Buffer.alloc(2048), async () => {});
-  assert.ok(Date.now() - resumedAt < 1500, 'cancelled pacing must not hold later queued streams');
+  await afterCancel.deliver(Buffer.alloc(1024), async () => {});
+  assert.ok(Date.now() - resumedAt < 100, 'a cancelled stream must release its unused per-device pacing reservation');
 });
 
 test('a slow HTTP client does not block later streams for the same device install', async t => {

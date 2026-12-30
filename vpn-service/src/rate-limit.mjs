@@ -151,7 +151,7 @@ export function createStreamPacer({
       for (let offset = 0; offset < src.length; offset += step) {
         if (signal?.aborted) return;
         const slice = src.subarray(offset, Math.min(src.length, offset + step));
-        const reservation = meter.tail.then(() => {
+        const reservation = meter.tail.then(async () => {
           if (signal?.aborted) return null;
           const nowMs = now();
           const prevTotal = totalBytes;
@@ -162,17 +162,22 @@ export function createStreamPacer({
           const startAt = Math.max(nowMs, meter.nextAvailableAt || nowMs);
           const dueAt = startAt + (newlyThrottled / rate) * 1000;
           if (newlyThrottled > 0) meter.nextAvailableAt = dueAt;
-          return { freeBytes, newlyThrottled, dueAt };
+          if (newlyThrottled > 0) {
+            const waitMs = Math.ceil(dueAt - now());
+            if (waitMs > 0) {
+              totalWaitMs += waitMs;
+              await abortableSleep(waitMs, signal);
+            }
+            if (signal?.aborted) {
+              meter.nextAvailableAt = now();
+              return null;
+            }
+          }
+          return { freeBytes, newlyThrottled };
         });
         meter.tail = reservation.then(() => {}, () => {});
         const plan = await reservation;
-        if (!plan) return;
-        const waitMs = Math.ceil(plan.dueAt - now());
-        if (waitMs > 0) {
-          totalWaitMs += waitMs;
-          await abortableSleep(waitMs, signal);
-        }
-        if (signal?.aborted) return;
+        if (!plan || signal?.aborted) return;
         if (plan.freeBytes > 0) await writeChunk(slice.subarray(0, plan.freeBytes));
         if (plan.newlyThrottled > 0) await writeChunk(slice.subarray(plan.freeBytes));
       }
