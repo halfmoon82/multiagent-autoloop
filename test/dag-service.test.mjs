@@ -868,15 +868,18 @@ test('#1381 & #1491 后台 202 建链失败唤醒：孤儿会话先补建活动�
   const crossEvents = [];
   let releaseCross;
   const crossGate = new Promise(resolve => { releaseCross = resolve; });
+  const crossReadRuns = () => [];
   const crossStore = {
     ...store, directory: path.join(base, 'dag-runs-cross'),
-    listRuns: () => [], readRuns: async () => { await crossGate; return []; },
+    listRuns: () => [], readRuns: crossReadRuns,
     createRun: () => { throw new Error('mirror sync error'); },
   };
   const crossService = createDagService({
     root: base, store: crossStore, schedulingSessions: manager,
     postSchedulingEvent: async ev => { crossEvents.push(ev); }, log() {},
   });
+  // Keep construction synchronous, then gate the background 202 path.
+  crossStore.readRuns = async () => { await crossGate; return []; };
   await createDagBounded({
     root: base, dagService: crossService, dagCreateWaitMs: 10,
     schedulingSessions: manager, postSchedulingEvent: async ev => { crossEvents.push(ev); },
