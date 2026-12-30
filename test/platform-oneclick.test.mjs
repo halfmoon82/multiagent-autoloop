@@ -1,6 +1,7 @@
 // 一键配置：真实探测（分类、判定、接入方式）、第三方评分（zip 解析、缓存回退、名字匹配）、建议引擎、接口。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -108,6 +109,32 @@ rl.on('line', line => {
     assert.deepEqual(calls.slice(0, 4), ['initialize', 'session/new', 'session/set_mode', 'session/prompt']);
     assert.ok(calls.includes('client-error:-32601'), '未知的对方请求必须回 -32601 并继续');
     assert.ok(calls.includes('permission:cancelled'), '权限请求必须回 cancelled');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('ACP 探测：子进程关闭 stdin 时按失败返回，不击落调用进程', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'epipe-model-probe-'));
+  try {
+    // 子进程关闭标准输入读端后回复 initialize（模拟 ACP CLI 提前退出/不接收输入）。
+    // 修复前 child.stdin 没有 error 监听，写 stdin 触发的 EPIPE 是异步 error 事件，
+    // try/catch 接不住，会作为未捕获异常击落整个控制台进程（2026-12-30 一键探测崩溃）。
+    writeFileSync(path.join(dir, 'inner.mjs'), `setTimeout(() => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } }) + '\\n'), 50); setInterval(() => {}, 1000);`);
+    const exe = path.join(dir, 'fake-acp');
+    writeFileSync(exe, `#!/bin/sh\nexec 0</dev/null\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(dir, 'inner.mjs'))}\n`);
+    chmodSync(exe, 0o755);
+    const moduleUrl = new URL('../src/model-probe.mjs', import.meta.url).href;
+    const code = `import { probeModel } from ${JSON.stringify(moduleUrl)};
+const result = await probeModel({ use: 'acp', acpCommand: [${JSON.stringify(exe)}] }, 'auto', { timeoutMs: 3000, env: process.env });
+process.stdout.write(JSON.stringify(result));`;
+    const stdout = await new Promise((resolve, reject) => {
+      execFile(process.execPath, ['--input-type=module', '-e', code], { timeout: 15000 }, (error, stdout, stderr) => {
+        if (error) reject(new Error(`探测调用进程被击落（exit=${error.code}）：${stderr || error.message}`));
+        else resolve(stdout);
+      });
+    });
+    const result = JSON.parse(stdout);
+    assert.equal(result.status, 'fail');
+    assert.ok(!result.timedOut, 'stdin 不可写应立即按失败收尾，不空等超时');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

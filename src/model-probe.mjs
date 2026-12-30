@@ -96,7 +96,13 @@ export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(r
     resolve({ stdout, stderr, ...extra });
   };
   const timer = setTimeout(() => finish({ timedOut: true }), timeoutMs);
-  const send = message => { try { child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`); } catch { /* 进程已退出 */ } };
+  // 子进程提前关闭 stdin 或退出时，write 的 EPIPE 是异步 error 事件，try/catch 接不住；
+  // 不监听会作为未捕获异常击落整个控制台进程（2026-12-30 一键探测崩溃事故）。对端已不可写，按探测失败收尾。
+  child.stdin.on('error', () => finish({}));
+  const send = message => {
+    if (child.stdin.destroyed || !child.stdin.writable) return;
+    try { child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`); } catch { /* 进程已退出 */ }
+  };
   const prompt = () => send({ id: 4, method: 'session/prompt', params: { sessionId, prompt: [{ type: 'text', text: PROBE_PROMPT }] } });
   child.once('error', error => finish({ error }));
   child.once('exit', () => finish({}));
