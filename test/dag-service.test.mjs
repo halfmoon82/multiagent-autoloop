@@ -771,13 +771,14 @@ test('#1381 & #1491 后台 202 建链失败唤醒：孤儿会话先补建活动�
   // 让后台 202 建链在 mirror/create 阶段抛出带 git 子命令、退出码与凭据的错误
   let releaseFail;
   const failGate = new Promise(resolve => { releaseFail = resolve; });
-  // 用 async readRuns 延迟触发 202 后台路径
+  // 先完成服务构造，再替换 readRuns。createDagService 会缓存构造时的读取函数；
+  // 只有替换后才会走这个延迟读取桩，而不是在快机器上从目录缓存直接越过它。
   const origReadRuns = store.readRuns.bind(store);
   const slowStore = {
     ...store,
     directory: store.directory,
     listRuns: () => store.listRuns(),
-    readRuns: async () => { await failGate; return origReadRuns(); },
+    readRuns: () => origReadRuns(),
     createRun: () => {
       const err = new Error('Command failed: git -c http.extraheader=AUTHORIZATION:secret123 fetch https://u:ghp_SecretToken9999999@github.com/org/repo.git');
       err.code = 128;
@@ -791,6 +792,7 @@ test('#1381 & #1491 后台 202 建链失败唤醒：孤儿会话先补建活动�
     postSchedulingEvent: async ev => { postedEvents.push(ev); },
     log() {},
   });
+  slowStore.readRuns = async () => { await failGate; return origReadRuns(); };
   const body = { ...payload(), authorizationBasis: { sessionId: orphanId } };
   const r202 = await createDagBounded({
     root: base, dagService: bgService, dagCreateWaitMs: 10,
