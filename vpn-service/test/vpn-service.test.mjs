@@ -342,7 +342,7 @@ test('pacer preserves bytes across a non-aligned free-window boundary and releas
 
 test('a slow HTTP client does not block later streams for the same device install', async t => {
   const host = makeHostKeys();
-  const svc = createVpnServiceServer({ maxRelayBytesPerSec: 64 * 1024 * 1024 });
+  const svc = createVpnServiceServer({ maxRelayBytesPerSec: 512 * 1024 });
   const baseUrl = await listen(svc.server);
   t.after(() => closeServer(svc.server));
   await registerHost(baseUrl, host, []);

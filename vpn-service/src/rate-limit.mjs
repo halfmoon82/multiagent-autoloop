@@ -167,26 +167,14 @@ export function createStreamPacer({
         meter.tail = reservation.then(() => {}, () => {});
         const plan = await reservation;
         if (!plan) return;
-        let waitMs = Math.ceil(plan.dueAt - now());
+        const waitMs = Math.ceil(plan.dueAt - now());
         if (waitMs > 0) {
           totalWaitMs += waitMs;
           await abortableSleep(waitMs, signal);
         }
         if (signal?.aborted) return;
-
-        const writeTask = (meter.writeTail || Promise.resolve()).then(async () => {
-          if (signal?.aborted) return;
-          waitMs = Math.ceil(plan.dueAt - now());
-          if (waitMs > 0) {
-            totalWaitMs += waitMs;
-            await abortableSleep(waitMs, signal);
-          }
-          if (signal?.aborted) return;
-          if (plan.freeBytes > 0) await writeChunk(slice.subarray(0, plan.freeBytes));
-          if (plan.newlyThrottled > 0) await writeChunk(slice.subarray(plan.freeBytes));
-        });
-        meter.writeTail = writeTask.then(() => {}, () => {});
-        await writeTask;
+        if (plan.freeBytes > 0) await writeChunk(slice.subarray(0, plan.freeBytes));
+        if (plan.newlyThrottled > 0) await writeChunk(slice.subarray(plan.freeBytes));
       }
     },
     stats() {
