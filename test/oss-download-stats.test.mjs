@@ -144,7 +144,7 @@ test('SQLite global_sources 全站持久去重：跨版本/跨平台/跨分段�
   for (const name of readdirSync(dir)) {
     if (!name.includes('sqlite')) continue;
     const raw = readFileSync(join(dir, name));
-    for (const plain of [ipA, ipB, '203.0.113', '198.51.100', '2001:0db8', '2001:db8', '7788']) {
+    for (const plain of [ipA, ipB, '203.0.113', '198.51.100', ipC, ipCShort, '2001:0db8', '2001:db8']) {
       assert.equal(raw.includes(Buffer.from(plain, 'utf8')), false, `${name} 严禁落盘明文 IP 片段: ${plain}`);
     }
   }

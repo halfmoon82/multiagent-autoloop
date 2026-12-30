@@ -114,6 +114,130 @@ describe('Antigravity loopback SSE filter', () => {
     await wired.close();
   });
 
+  it('restores a Gemini thought signature when compression removes the signed head of a parallel tool-call turn', async t => {
+    const { startSseRelay } = await import('../src/plugins/billion-context/sse-relay.mjs');
+    const captured = [];
+    const proxy = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = Buffer.concat(chunks);
+      captured.push({ path: req.url, session: req.headers['x-acp-session'], body: JSON.parse(body.toString('utf8')) });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const frame = captured.length === 1
+        ? { candidates: [{ content: { role: 'model', parts: [
+          { functionCall: { id: 'call-head', name: 'read_file', args: { path: 'a' } }, thoughtSignature: 'sig-gemini-turn-1' },
+          { functionCall: { id: 'call-tail', name: 'run_command', args: { command: 'safe' } } },
+        ] }, finishReason: 'STOP' }] }
+        : { candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] };
+      res.end(`data: ${JSON.stringify(frame)}\n\n`);
+    });
+    await listen(proxy); t.after(() => stop(proxy));
+    const relay = await startSseRelay({ proxyUrl: `http://127.0.0.1:${proxy.address().port}`, sessionId: 'sig-session' });
+    t.after(() => relay.close());
+    const url = `${relay.url}/bili/https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse`;
+    const send = async body => {
+      const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      assert.equal(response.status, 200);
+      await response.text();
+    };
+
+    await send({ contents: [{ role: 'user', parts: [{ text: 'run two tools' }] }] });
+    // Simulate bili folding the signed first call but retaining its unsigned sibling and tool result.
+    await send({ contents: [
+      { role: 'model', parts: [{ functionCall: { id: 'call-tail', name: 'run_command', args: { command: 'safe' } } }] },
+      { role: 'user', parts: [{ functionResponse: { id: 'call-tail', name: 'run_command', response: { ok: true } } }] },
+    ] });
+
+    assert.equal(captured.length, 2);
+    assert.equal(captured[0].session, 'sig-session');
+    assert.equal(captured[1].session, 'sig-session');
+    assert.equal(captured[1].body.contents[0].parts[0].thoughtSignature, 'sig-gemini-turn-1');
+  });
+
+  it('does not restore a signature unless every surviving call ID maps unambiguously to it', async t => {
+    const { startSseRelay } = await import('../src/plugins/billion-context/sse-relay.mjs');
+    const captured = [];
+    let generation = 0;
+    const proxy = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      captured.push(body);
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      let frame;
+      if (generation++ === 0) {
+        frame = { candidates: [{ content: { role: 'model', parts: [
+          { functionCall: { id: 'shared-call', name: 'first' }, thoughtSignature: 'sig-one' },
+        ] }, finishReason: 'STOP' }] };
+      } else if (generation === 2) {
+        frame = { candidates: [{ content: { role: 'model', parts: [
+          { functionCall: { id: 'shared-call', name: 'second' }, thoughtSignature: 'sig-two' },
+        ] }, finishReason: 'STOP' }] };
+      } else frame = { candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] };
+      res.end(`data: ${JSON.stringify(frame)}\n\n`);
+    });
+    await listen(proxy); t.after(() => stop(proxy));
+    const relay = await startSseRelay({ proxyUrl: `http://127.0.0.1:${proxy.address().port}`, sessionId: 'sig-session' });
+    t.after(() => relay.close());
+    const url = `${relay.url}/bili/https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse`;
+    const send = async body => {
+      const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      assert.equal(response.status, 200);
+      await response.text();
+    };
+    await send({ contents: [{ role: 'user', parts: [{ text: 'first' }] }] });
+    await send({ contents: [{ role: 'user', parts: [{ text: 'conflicting reuse' }] }] });
+    await send({ contents: [{ role: 'model', parts: [{ functionCall: { id: 'shared-call', name: 'second' } }] }] });
+    assert.equal(captured.length, 3);
+    assert.equal(captured[2].contents[0].parts[0].thoughtSignature, undefined);
+  });
+
+  it('does not restore a signature when sibling call mappings disagree or any call is unknown', async t => {
+    const { startSseRelay } = await import('../src/plugins/billion-context/sse-relay.mjs');
+    const captured = [];
+    let generation = 0;
+    const proxy = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      captured.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const responseIndex = generation++;
+      const parts = responseIndex === 0
+        ? [
+          { functionCall: { id: 'conflict-a', name: 'tool-a' }, thoughtSignature: 'sig-a' },
+          { functionCall: { id: 'conflict-b', name: 'tool-b' }, thoughtSignature: 'sig-b' },
+        ]
+        : responseIndex === 2
+          ? [{ functionCall: { id: 'known-call', name: 'tool-known' }, thoughtSignature: 'sig-c' }]
+          : [{ text: 'ok' }];
+      res.end(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }] })}\n\n`);
+    });
+    await listen(proxy); t.after(() => stop(proxy));
+    const relay = await startSseRelay({ proxyUrl: `http://127.0.0.1:${proxy.address().port}`, sessionId: 'sig-session' });
+    t.after(() => relay.close());
+    const url = `${relay.url}/bili/https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse`;
+    const send = async body => {
+      const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      assert.equal(response.status, 200);
+      await response.text();
+    };
+
+    await send({ contents: [{ role: 'user', parts: [{ text: 'conflicting parallel calls' }] }] });
+    await send({ contents: [{ role: 'model', parts: [
+      { functionCall: { id: 'conflict-a', name: 'tool-a' } },
+      { functionCall: { id: 'conflict-b', name: 'tool-b' } },
+    ] }] });
+    await send({ contents: [{ role: 'user', parts: [{ text: 'partially mapped calls' }] }] });
+    await send({ contents: [{ role: 'model', parts: [
+      { functionCall: { id: 'known-call', name: 'tool-known' } },
+      { functionCall: { id: 'unknown-call', name: 'tool-unknown' } },
+    ] }] });
+
+    assert.equal(captured.length, 4);
+    assert.ok(captured[1].contents[0].parts.every(part => part.thoughtSignature === undefined));
+    assert.ok(captured[3].contents[0].parts.every(part => part.thoughtSignature === undefined));
+  });
+
   it('preserves request bytes, paths, status and non-SSE response bytes', async t => {
     const { startSseRelay } = await import('../src/plugins/billion-context/sse-relay.mjs');
     const raw = Buffer.from([0, 255, 58, 10, 13, 1]);

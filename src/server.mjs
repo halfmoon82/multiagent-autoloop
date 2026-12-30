@@ -53,6 +53,7 @@ import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
 import { computeTodayOverview, dedupeDagNodeRuns, settlementDayKey, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
 import { createHubSnapshot } from './hub-snapshot.mjs';
+import { buildCapacityStatus } from './capacity-status.mjs';
 import { createHubCardReaders, createUsageRunsReader } from './hub-usage-db.mjs';
 import { createUsageProjector } from './usage-projection-worker.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
@@ -1788,6 +1789,10 @@ function withTodayTotals(state, settled) {
   return { ...state, totals: { ...state.totals, doneToday: settled.doneToday } };
 }
 
+function withCapacityStatus(state, config) {
+  return { ...state, capacityStatus: buildCapacityStatus(state, { workerCapacity: config.workerCapacity }) };
+}
+
 // 已归档任务的只读产物查询：浏览器 /api/archive/* 与设备 /api/mobile/archive/* 共用同一套越界与类型校验。
 async function serveArchiveRead(config, req, res, url, basePath) {
   const taskId = String(url.searchParams.get('taskId') || '').trim();
@@ -1851,13 +1856,13 @@ async function handleApi(config, req, res, url) {
       const precomputed = config.hubSnapshotPrecomputed?.();
       let value = precomputed && precomputed.seq === snap.state.seq && precomputed.fetchedAt === snap.fetchedAt
         ? { ...precomputed.value }
-        : { ...snap.state, spending: summarizeTodaySpending(snap.state, [], { incomplete: true }) };
+        : { ...withCapacityStatus(snap.state, config), spending: summarizeTodaySpending(snap.state, [], { incomplete: true }) };
       if (timeZone) {
         const now = typeof config.usageNow === 'function' ? config.usageNow() : new Date();
         const signature = `${snap.state.seq}:${snap.fetchedAt}:${settlementDayKey(now, timeZone)}`;
         const refresh = config.pollProjectionCache.getOrCompute(`${stateKey}:projection`, { signature }, async () => {
           const overview = await computeTodayOverview({ config, state: snap.state, now, timeZone, noModelAgents: await cachedNoModelAgents(config) });
-          return { value: { ...withTodayTotals(snap.state, overview), spending: overview.spending, runs: overview.frontRuns }, signature };
+          return { value: { ...withCapacityStatus(withTodayTotals(snap.state, overview), config), spending: overview.spending, runs: overview.frontRuns }, signature };
         });
         let projected;
         try {
@@ -1867,7 +1872,7 @@ async function handleApi(config, req, res, url) {
           ]);
         } finally { clearTimeout(snapshotTimer); }
         // 主机预计算结果属于主机时区；设备投影未完成时只返回未结算费用，不混用不同时区缓存。
-        value = projected?.value ?? { ...snap.state, spending: summarizeTodaySpending(snap.state, [], { incomplete: true }) };
+        value = projected?.value ?? { ...withCapacityStatus(snap.state, config), spending: summarizeTodaySpending(snap.state, [], { incomplete: true }) };
       }
       let localCardsFailed = false;
       if (config.hubCardReaders) {
@@ -1907,7 +1912,7 @@ async function handleApi(config, req, res, url) {
       const cards = await enrichStateCards(config, settled.state?.cards);
       return {
         value: {
-          ...(timeZone ? withTodayTotals(settled.state, settled) : settled.state),
+          ...withCapacityStatus(timeZone ? withTodayTotals(settled.state, settled) : settled.state, config),
           ...(Array.isArray(cards) ? { cards } : {}),
           ...(spending ? { spending } : {}),
           runs: settled.frontRuns,
@@ -1931,7 +1936,7 @@ async function handleApi(config, req, res, url) {
       const state = await hubRequest(config, '/v1/state', { timeout: LIVE_HUB_STATE_TIMEOUT_MS });
       if (!Array.isArray(state?.runs) || !Array.isArray(state?.cards)) return { value: null, signature: null };
       const cards = await enrichStateCards(config, state.cards);
-      return { ...state, cards, spending: summarizeTodaySpending(state, [], { incomplete: true }) };
+      return { ...withCapacityStatus(state, config), cards, spending: summarizeTodaySpending(state, [], { incomplete: true }) };
     }).then(result => result.value ? result : refresh, () => refresh);
     return sendCachedJson(req, res, await Promise.race([refresh, live]), securityHeaders());
   }
@@ -3476,7 +3481,7 @@ export function createConsoleServer(config, schedulingSessions) {
       seq: view.state.seq,
       fetchedAt: view.fetchedAt,
       value: {
-        ...view.state,
+        ...withCapacityStatus(view.state, config),
         ...(overview.spending ? { spending: overview.spending } : {}),
         runs: overview.frontRuns,
       },
