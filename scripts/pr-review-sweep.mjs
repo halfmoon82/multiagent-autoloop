@@ -73,9 +73,10 @@ async function lookupPr({ repo, head, pr, project }) {
   const requestedCwd = project && path.isAbsolute(project) ? project : process.cwd();
   // 已回收的 worktree 目录不存在时 execFile 会报 spawn gh ENOENT，回退到当前目录。
   const cwd = existsSync(requestedCwd) ? requestedCwd : process.cwd();
+  // 同 head 有界重审（#1504）要据此判断 CI 是否跑完/失败，必须随查询取回 statusCheckRollup。
   const ghArgs = pr
-    ? ['pr', 'view', String(pr), '--json', 'number,state']
-    : ['pr', 'list', '--state', 'open', '--head', head, '--limit', '5', '--json', 'number,title,headRefOid,url'];
+    ? ['pr', 'view', String(pr), '--json', 'number,state,headRefOid,statusCheckRollup']
+    : ['pr', 'list', '--state', 'open', '--head', head, '--limit', '5', '--json', 'number,title,headRefOid,url,statusCheckRollup'];
   if (repo) ghArgs.push('--repo', repo);
   const { stdout } = await execFileAsync(GH, ghArgs, { cwd, timeout: 30000, maxBuffer: 2 * 1024 * 1024 });
   const list = JSON.parse(stdout);
@@ -83,7 +84,7 @@ async function lookupPr({ repo, head, pr, project }) {
   const hit = Array.isArray(list) ? list[0] : null;
   if (!hit?.number) return null;
   const match = /github\.com\/([^/]+\/[^/]+)\/pull\//.exec(String(hit.url ?? ''));
-  return { number: hit.number, title: hit.title, headSha: hit.headRefOid, repo: repo || (match ? match[1] : null) };
+  return { number: hit.number, title: hit.title, headSha: hit.headRefOid, statusCheckRollup: hit.statusCheckRollup, repo: repo || (match ? match[1] : null) };
 }
 
 async function ensureWakeMarker({ repo, pr, verdict, body }) {
