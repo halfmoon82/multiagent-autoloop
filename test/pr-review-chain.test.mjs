@@ -151,6 +151,19 @@ test('审阅结论解析：句末标点 + CHANGES 后破折号说明（run 21564
   assert.equal(parseReviewVerdict('核对完成。VERDICT: CHANGES —').kind, 'unknown', '破折号后无说明不认');
 });
 
+// 2026-12-30 实证 run 26302：ACP 聚合把执行过程与终态回执粘到同一行；
+// 终态明确携带 PR 号和破折号说明，不能再误报为 unknown 并触发无效唤醒。
+test('审阅结论解析：句末标点 + MERGED 后破折号说明（run 26302 实况）', () => {
+  const output = 'Head matches. Claim and diff.MERGED: #1524 — PR 审阅链修复已按 401875b 合并（合并提交 703c1c5，CI 全绿）。';
+  assert.deepEqual(parseReviewVerdict(output), {
+    kind: 'merged',
+    pr: 1524,
+    line: 'MERGED: #1524 — PR 审阅链修复已按 401875b 合并（合并提交 703c1c5，CI 全绿）。',
+  });
+  assert.equal(parseReviewVerdict('审阅者写「MERGED: #10 — 假设说明」但 PR 还开着').kind, 'unknown', '转述不是终态回执');
+  assert.equal(parseReviewVerdict('Head matches. MERGED: #1524 但我还在等 CI').kind, 'unknown', '无破折号终态说明不认');
+});
+
 test('审阅结论解析：ESCALATE 升档结论识别与负例边界（不视为通过）', () => {
   assert.deepEqual(parseReviewVerdict('VERDICT: ESCALATE'), { kind: 'escalate', targetTier: null, line: 'VERDICT: ESCALATE' });
   assert.deepEqual(parseReviewVerdict('VERDICT: ESCALATE heavy — 涉及跨模块并发锁'), { kind: 'escalate', targetTier: 'heavy', line: 'VERDICT: ESCALATE heavy — 涉及跨模块并发锁' });
