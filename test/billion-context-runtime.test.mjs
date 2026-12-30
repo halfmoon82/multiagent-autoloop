@@ -1047,6 +1047,39 @@ describe('billion-context 跨宿主接线', () => {
     assert.ok(result.degradedReason.includes('未启动'));
   });
 
+  it('降级时清除陈旧的本地 bili 包装并保留用户中转地址', () => {
+    const stale = 'http://127.0.0.1:18787/bili/https://api.openai.com/v1';
+    const result = buildSessionWiring({
+      host: 'codex',
+      config: baseConfig,
+      sessionKind: 'backgroundTask',
+      proxyHealth: { status: 'degraded', reason: '健康检查超时' },
+      baseEnv: {
+        OPENAI_BASE_URL: stale,
+        OPENAI_API_BASE: stale,
+        USER_RELAY: 'https://my-relay.example/v1',
+      },
+    });
+
+    assert.equal(result.wired, false);
+    assert.equal(result.degraded, true);
+    assert.equal(result.env.OPENAI_BASE_URL, undefined);
+    assert.equal(result.env.OPENAI_API_BASE, undefined);
+    assert.equal(result.env.USER_RELAY, 'https://my-relay.example/v1');
+  });
+
+  it('降级时保留宿主使用的普通自定义中转地址', () => {
+    const result = buildSessionWiring({
+      host: 'codex',
+      config: baseConfig,
+      sessionKind: 'backgroundTask',
+      proxyHealth: { status: 'degraded', reason: '健康检查超时' },
+      baseEnv: { OPENAI_BASE_URL: 'https://my-relay.example/v1' },
+    });
+
+    assert.equal(result.env.OPENAI_BASE_URL, 'https://my-relay.example/v1');
+  });
+
   it('三层开关关闭时不应接线', () => {
     const disabledConfig = {
       ...baseConfig,

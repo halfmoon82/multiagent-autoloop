@@ -28,6 +28,7 @@ import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { PONYTAIL_DEV_PROMPT, PONYTAIL_DESIGN_PROMPT, CONTEXT_ECONOMY_PROMPT } from './ponytail-guide.mjs';
 import { findLegacyCodexHome, prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
 import { applyCodexHomeConfig } from './plugins/billion-context/codex.mjs';
+import { buildDirectEnv } from './plugins/billion-context/wiring.mjs';
 import { HubSchedulingSessionAdapter, HubSchedulingError, HUB_SCHEDULING_AGENT_LABEL, HUB_RECONCILE_INTERVAL_MS, schedulingSubject, schedulingEventId, mapHubStateToStatus, numericEventId, readHubRun, hubEventBlockedReason, queuedActivityText, isHubSessionClosedOnDisk } from './hub-scheduling-session.mjs';
 import { buildSchedulingContext, contextTrailer, composeTurnText, prevAgentFrom, hasOpenCardsFor, snapshotLinesFrom, isBareContinuation, exchangesFrom, HANDOVER_ROUNDS } from './scheduling-context.mjs';
 import { readFinalMessage, readPartialMessage, readRunActivity } from './run-output.mjs';
@@ -1483,7 +1484,7 @@ export class SchedulingSessionManager {
     const use = launch?.use || 'codex';
     const codexHost = sessionCompactHost({ use, antigravity: isAntigravityLaunch(launch), platformLabel: launch?.platform }) === 'codex';
     const baseChildEnv = { ...process.env, NO_BROWSER: process.env.NO_BROWSER || '1' };
-    const env = isAntigravityLaunch(launch)
+    let env = isAntigravityLaunch(launch)
       ? prepareAntigravitySessionEnv(baseChildEnv, { home: this.userHome || process.env.HOME || homedir() })
       : baseChildEnv;
     if (codexHost) {
@@ -1514,11 +1515,19 @@ export class SchedulingSessionManager {
           degradedReason: 'Codex 专用配置写入失败，已降级直连', env: null, extraArgs: null, headers: {}, proxyConfig: null };
       }
     }
-    if (billionContextWiringInfo && billionContextWiringInfo.wired === true && isPlainObjectValue(billionContextWiringInfo.env)) {
+    if (billionContextWiringInfo?.pluginId === 'billion-context' && billionContextWiringInfo.wired !== true && isPlainObjectValue(billionContextWiringInfo.env)) {
+      // 降级接线返回的是以本轮基础环境构造的直连环境。必须整体采用它，才能删除
+      // 已关闭/不健康本地代理遗留的 /bili/ 地址；仅 merge 会把被删除的旧值带回子进程。
+      env = { ...billionContextWiringInfo.env };
+    } else if (billionContextWiringInfo && billionContextWiringInfo.wired === true && isPlainObjectValue(billionContextWiringInfo.env)) {
       for (const [key, value] of Object.entries(billionContextWiringInfo.env)) {
         if (value === undefined || key.startsWith('AGENT_AUTOLOOP_OWNER_KEY') || key.startsWith('AGENT_AUTOLOOP_DEVICE_TOKEN')) continue;
         env[key] = value;
       }
+    } else if (billionContextWiringInfo?.wired !== true) {
+      // 接线服务关闭或未注入时同样走直连。不要让父进程残留的本地 /bili/ 包装
+      // 偷渡到新子进程；普通用户中转由 buildDirectEnv 原样保留。
+      env = buildDirectEnv(env, sessionCompactHost({ use, antigravity: isAntigravityLaunch(launch), platformLabel: launch?.platform }));
     }
     let record;
     let nativeGuard = null;
