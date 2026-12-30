@@ -272,13 +272,15 @@ test('/api/state 返回预计算结果 + 本地卡片覆盖，库故障退回快
     { id: 10, state: 'done', title: '本地已办', rule: 'V6开发', answer: 'ok' },
   ]);
   const run = { id: 1, rule: 'V6开发', agent: 'codex', state: 'done', createdAt: nowIso, claimedAt: nowIso, finishedAt: nowIso, usage: { input: 100, output: 20, cost: 0.5 } };
+  const claimedRun = { id: 2, rule: 'V6开发', agent: 'codex', state: 'claimed', createdAt: nowIso, claimedAt: nowIso };
+  const queuedRun = { id: 3, rule: 'V6开发', agent: 'codex', state: 'queued', createdAt: nowIso };
   const lines = [{ name: 'V6开发', paused: null, totals: { running: 0, queued: 0, retrying: 0 } }];
   const hub = await fakeHub((req, res) => {
     if (req.url.endsWith('/pause')) { lines[0].paused = { reason: '写后立即可见' }; return json(res, { changed: true }); }
-    return json(res, { seq: 5, runs: [run], cards: [{ id: 11, state: 'open', title: '快照旧待办', rule: 'V6开发' }], recentCards: [], lines, spending: {} });
+    return json(res, { seq: 5, runs: [run, claimedRun, queuedRun], cards: [{ id: 11, state: 'open', title: '快照旧待办', rule: 'V6开发' }], recentCards: [], lines, spending: {} });
   });
   t.after(() => close(hub.server));
-  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'owner-k', host: '127.0.0.1', root, rulesFile: path.join(root, 'rules.json'), sessionPlugins: false }, false);
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'owner-k', host: '127.0.0.1', root, rulesFile: path.join(root, 'rules.json'), workerCapacity: 2, sessionPlugins: false }, false);
   t.after(() => close(server));
   const url = await listen(server);
 
@@ -291,6 +293,13 @@ test('/api/state 返回预计算结果 + 本地卡片覆盖，库故障退回快
   assert.equal(body.recentCards.length, 1);
   assert.equal(body.recentCards[0].id, 10);
   assert.equal(body.spending.today.rounds, 1, '今日结算在快照每轮计算中预计算');
+  assert.deepEqual(body.capacityStatus, {
+    running: 1,
+    queued: 1,
+    configuredCapacity: 2,
+    dispatchable: null,
+    waitingReason: 'unverified',
+  }, '预计算快照也必须携带容量事实，不能在快照路径遗漏');
   assert.equal(res.headers.get('x-nomoto-state-stale'), null);
 
   const cached = await fetch(`${url}/api/state`, { headers: { 'if-none-match': res.headers.get('etag') } });

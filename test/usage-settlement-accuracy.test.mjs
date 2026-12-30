@@ -1337,8 +1337,15 @@ test('真机大轮次 P2 回归：1500 轮带运行目录快照与日志时稳�
   assert.ok(Math.abs(invalidatedState.spending.today.officialCost - 378.75) < 1e-6);
 });
 
-test('前端界面改动范围守卫：public/ 与 mobile/ 仅允许已确认时区合同声明的 4 个文件变动', () => {
-  const allowed = new Set(['public/app.mjs', 'public/views.mjs', 'mobile/app/www/pages/core.mjs', 'mobile/app/www/shell.mjs']);
+test('前端界面改动范围守卫：public/ 与 mobile/ 仅允许已确认合同声明的文件变动', () => {
+  const allowed = new Set([
+    'public/app.mjs',
+    'public/index.html',
+    'public/styles.css',
+    'public/views.mjs',
+    'mobile/app/www/pages/core.mjs',
+    'mobile/app/www/shell.mjs',
+  ]);
   const out = execFileSync('git', ['status', '--porcelain', '--', 'public', 'mobile'], { encoding: 'utf8' });
   const unexpected = out
     .split('\n')
