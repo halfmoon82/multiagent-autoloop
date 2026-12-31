@@ -28,7 +28,8 @@ export const HOST_CODex = 'codex';
 export const HOST_CODEX = HOST_CODex;
 export const HOST_CLAUDE = 'claude';
 export const HOST_ANTIGRAVITY = 'antigravity';
-export const SUPPORTED_HOSTS = Object.freeze([HOST_CODEX, HOST_CLAUDE, HOST_ANTIGRAVITY]);
+export const HOST_WORKBUDDY = 'workbuddy';
+export const SUPPORTED_HOSTS = Object.freeze([HOST_CODEX, HOST_CLAUDE, HOST_ANTIGRAVITY, HOST_WORKBUDDY]);
 
 // ─── 接线结果类型 ───────────────────────────────────────────────────────────
 
@@ -68,6 +69,12 @@ const HOST_CONFIG = Object.freeze({
     targetEnvKeys: ['CLOUD_CODE_URL'],
     defaultUpstream: 'https://daily-cloudcode-pa.googleapis.com',
     customHeaderEnv: null, // Antigravity 无官方自定义头变量
+  },
+  // WorkBuddy = CodeBuddy CLI（OpenAI chat completions 线），上游 bili 0.1.219 的 codebuddy 车道读这个变量做 /bili/ 重写。
+  [HOST_WORKBUDDY]: {
+    targetEnvKeys: ['CODEBUDDY_BASE_URL'],
+    defaultUpstream: 'https://tencent.sso.codebuddy.cn/v2',
+    customHeaderEnv: null,
   },
 });
 

@@ -896,10 +896,11 @@ describe('billion-context 状态快照', () => {
       assert.equal(snapshot.enabled, true);
       assert.equal(snapshot.consentAccepted, true);
       assert.ok(Array.isArray(snapshot.supportedHosts));
-      assert.equal(snapshot.supportedHosts.length, 3);
+      assert.equal(snapshot.supportedHosts.length, 4);
       assert.ok(snapshot.supportedHosts.includes('codex'));
       assert.ok(snapshot.supportedHosts.includes('claude'));
       assert.ok(snapshot.supportedHosts.includes('antigravity'));
+      assert.ok(snapshot.supportedHosts.includes('workbuddy'));
     } finally {
       rmSync(ctx.home, { recursive: true, force: true });
     }
@@ -927,7 +928,7 @@ describe('billion-context 跨宿主接线', () => {
     assert.ok(isHostSupported('codex'));
     assert.ok(isHostSupported('claude'));
     assert.ok(isHostSupported('antigravity'));
-    assert.ok(!isHostSupported('workbuddy'));
+    assert.ok(isHostSupported('workbuddy'));
     assert.ok(!isHostSupported(''));
     assert.ok(!isHostSupported(null));
   });
@@ -1129,7 +1130,7 @@ describe('billion-context 跨宿主接线', () => {
 
   it('未支持宿主应透传直连', () => {
     const result = buildSessionWiring({
-      host: 'workbuddy',
+      host: 'easycode',
       config: baseConfig,
       sessionKind: 'userSession',
       proxyHealth: { status: 'healthy' },
@@ -1140,6 +1141,19 @@ describe('billion-context 跨宿主接线', () => {
     assert.equal(result.degraded, false);
     assert.equal(result.env.EXISTING, 'value');
     assert.ok(!result.env.OPENAI_BASE_URL);
+  });
+
+  it('workbuddy 宿主接线：CODEBUDDY_BASE_URL 指向代理 /bili/（默认上游 codebuddy）', () => {
+    const result = buildSessionWiring({
+      host: 'workbuddy',
+      config: baseConfig,
+      sessionKind: 'userSession',
+      proxyHealth: { status: 'healthy' },
+      proxyInfo: { host: '127.0.0.1', port: 44462, proxyUrl: 'http://127.0.0.1:44462' },
+      baseEnv: {},
+    });
+    assert.equal(result.wired, true);
+    assert.equal(result.env.CODEBUDDY_BASE_URL, 'http://127.0.0.1:44462/bili/https://tencent.sso.codebuddy.cn/v2');
   });
 
   it('代理不健康时应降级直连并标注 degraded', () => {
@@ -1244,7 +1258,7 @@ describe('billion-context 跨宿主接线', () => {
     const sessions = [
       { host: 'codex', sessionKind: 'userSession', sessionId: 's1' },
       { host: 'claude', sessionKind: 'backgroundTask', sessionId: 's2' },
-      { host: 'workbuddy', sessionKind: 'userSession' },
+      { host: 'easycode', sessionKind: 'userSession' },
     ];
 
     const results = buildBatchWiring(sessions, {
@@ -1257,7 +1271,7 @@ describe('billion-context 跨宿主接线', () => {
     assert.equal(results.length, 3);
     assert.equal(results[0].wired, true);
     assert.equal(results[1].wired, true);
-    assert.equal(results[2].wired, false); // workbuddy 不支持
+    assert.equal(results[2].wired, false); // easycode 不支持
   });
 
   it('应兼容原有中转地址串联', () => {

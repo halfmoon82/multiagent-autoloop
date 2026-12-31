@@ -515,6 +515,7 @@ function sessionCompactHost({ use = '', antigravity = false, platformLabel = '' 
   if (normalized === 'codex' || normalized === 'claude') return normalized;
   if (normalized !== 'acp') return normalized;
   const label = String(platformLabel || '').toLowerCase().trim();
+  if (label === 'workbuddy' || label === 'workbuddy ai' || label === 'codebuddy') return 'workbuddy';
   return NATIVE_COMPACT_HOSTS.includes(label) ? label : '';
 }
 
