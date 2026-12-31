@@ -8,6 +8,8 @@ import {
   FAILURE_CATEGORIES,
   classifyFailure,
   canBumpTierForFailure,
+  isTransientFailure,
+  isTransientVerifyExitCode,
 } from '../src/dag-approach.mjs';
 import { dagPlatformEventType } from '../src/dag-routing.mjs';
 
@@ -257,4 +259,153 @@ test('classifyFailure 识别容量不足表述与 npm ERR!，且能力不足不�
     classifyFailure({ reason: 'outcome:rework', detail: { tests: '实现缺边界处理' }, tests: { exitCode: 0, tail: 'ok - 401 Unauthorized test passed' } }),
     'unknown',
   );
+});
+
+test('§2.4 结构化字段优先：timedOut/signal/exitCode/receiptDiag 优先于文本，瞬态超时/信号归 env', () => {
+  // 结构化瞬态信号优先于文本命中（即使文本看似 auth/capability）
+  assert.equal(classifyFailure({ tests: { exitCode: 124, timedOut: true, tail: '401 Unauthorized' } }), 'env');
+  assert.equal(classifyFailure({ tests: { exitCode: 1, signal: 'SIGTERM', tail: 'context window exceeded' } }), 'env');
+  assert.equal(classifyFailure({ timedOut: true, lastError: 'reasoning invariant failed' }), 'env');
+  assert.equal(classifyFailure({ verifyResult: { exitCode: 137, tail: '401 Unauthorized' } }), 'env');
+  assert.equal(classifyFailure({ detail: { timedOut: true } }), 'env');
+  assert.equal(classifyFailure({ exitCode: 143 }), 'env');
+  assert.equal(classifyFailure({ receiptDiag: { timedOut: true, category: 'no-receipt' } }), 'env');
+  // 非瞬态结构化字段不劫持分类，仍走文本回落
+  assert.equal(classifyFailure({ tests: { exitCode: 1, tail: '401 Unauthorized: invalid token' } }), 'auth');
+  assert.equal(classifyFailure({ verifyResult: { exitCode: 1, tail: 'ERR_MODULE_NOT_FOUND Cannot find package foo' } }), 'deps');
+  // exitCode 0 / 空信号不是瞬态
+  assert.equal(classifyFailure({ tests: { exitCode: 0, tail: '401 Unauthorized' } }), 'unknown');
+  assert.equal(classifyFailure({ signal: 0, exitCode: 1 }), 'unknown');
+  // 显式 failureCategory 仍是最高优先级结构化字段
+  assert.equal(classifyFailure({ failureCategory: 'test_baseline', timedOut: true }), 'test_baseline');
+});
+
+test('isTransientFailure / isTransientVerifyExitCode：超时、信号与 124/128+N 退出码为瞬态，普通失败不是', () => {
+  assert.equal(isTransientFailure(), false);
+  assert.equal(isTransientFailure({}), false);
+  assert.equal(isTransientFailure({ timedOut: false }), false);
+  assert.equal(isTransientFailure({ timedOut: true }), true);
+  assert.equal(isTransientFailure({ signal: 'SIGKILL' }), true);
+  assert.equal(isTransientFailure({ signal: '' }), false);
+  assert.equal(isTransientFailure({ signal: 0 }), false);
+  assert.equal(isTransientFailure({ signal: 15 }), true);
+  assert.equal(isTransientVerifyExitCode(124), true);
+  assert.equal(isTransientVerifyExitCode(137), true);
+  assert.equal(isTransientVerifyExitCode(143), true);
+  assert.equal(isTransientVerifyExitCode(127), false);
+  assert.equal(isTransientVerifyExitCode(1), false);
+  assert.equal(isTransientVerifyExitCode('abc'), false);
+  assert.equal(isTransientVerifyExitCode(undefined), false);
+  assert.equal(isTransientFailure({ exitCode: 124 }), true);
+  assert.equal(isTransientFailure({ exitCode: 1 }), false);
+});
+
+test('§2.4 文本回落抗误报：200 !== 401 断言与 context window 测试名不误判 auth / capability_gap', () => {
+  // HTTP 状态码断言失败行不是真实 auth 故障
+  assert.notEqual(classifyFailure({ detail: { tests: 'AssertionError [ERR_ASSERTION]: Expected 200 !== 401' } }), 'auth');
+  assert.equal(classifyFailure({ detail: { tests: 'AssertionError: Expected 200 !== 401' } }), 'unknown');
+  assert.notEqual(classifyFailure({ lastError: 'expected 200 to equal 401' }), 'auth');
+  // 测试名/用例标题噪声不得误触发 capability_gap 升档
+  assert.notEqual(classifyFailure({ detail: { tests: 'not ok 1 - handles context window limit gracefully' } }), 'capability_gap');
+  assert.notEqual(classifyFailure({ lastError: 'FAIL test/worker.test.mjs > context window overflow' }), 'capability_gap');
+  assert.notEqual(classifyFailure({ detail: { tests: '✗ context window limit exceeded handling' } }), 'capability_gap');
+  // 真实 auth / capability / env / deps / test_baseline / approach 仍正确命中
+  assert.equal(classifyFailure({ lastError: '401 Unauthorized: invalid token' }), 'auth');
+  assert.equal(classifyFailure({ detail: { tests: '403 Forbidden: access denied' } }), 'auth');
+  assert.equal(classifyFailure({ detail: { tests: 'Error: expected valid auth token, got 401 Unauthorized' } }), 'auth');
+  assert.equal(classifyFailure({ detail: { tests: 'context window exceeded while resolving state machine' } }), 'capability_gap');
+  assert.equal(classifyFailure({ detail: { tests: 'ECONNREFUSED 127.0.0.1:5432' } }), 'env');
+  assert.equal(classifyFailure({ detail: { tests: 'ERR_MODULE_NOT_FOUND Cannot find package foo' } }), 'deps');
+  assert.equal(classifyFailure({ detail: { tests: 'pre-existing flaky test baseline' } }), 'test_baseline');
+  assert.equal(classifyFailure({ reason: 'wrong approach: sensitive-path' }), 'approach');
+});
+
+test('§2.4 真实 TAP 与 spec 回归：# Subtest: context window 与 expected: 401 断言不误判 capability_gap 或 auth', () => {
+  const realTap = [
+    'TAP version 13',
+    '# Subtest: context window limit handling',
+    'not ok 1 - context window limit handling',
+    '  ---',
+    '  duration_ms: 0.5555',
+    '  type: \'test\'',
+    '  location: \'/repo/test/context-window.test.mjs:4:1\'',
+    '  failureType: \'testCodeFailure\'',
+    '  error: |-',
+    '    Expected values to be strictly equal:',
+    '    ',
+    '    200 !== 401',
+    '    ',
+    '  code: \'ERR_ASSERTION\'',
+    '  name: \'AssertionError\'',
+    '  expected: 401',
+    '  actual: 200',
+    '  operator: \'strictEqual\'',
+    '  stack: |-',
+    '    TestContext.<anonymous> (file:///repo/test/context-window.test.mjs:5:10)',
+    '    Test.runInAsyncScope (node:async_hooks:228:14)',
+    '  ...',
+    '1..1',
+  ].join('\n');
+  assert.equal(classifyFailure({ tests: { exitCode: 1, tail: realTap } }), 'unknown');
+
+  const nestedTap = [
+    'TAP version 13',
+    '# Subtest: returns 401 when token missing',
+    '    # Subtest: context window overflow assertion',
+    '    not ok 1 - context window overflow assertion',
+    '      ---',
+    '      code: \'ERR_ASSERTION\'',
+    '      expected: 401',
+    '      actual: 200',
+    '      ...',
+  ].join('\n');
+  assert.equal(classifyFailure({ verifyResult: { exitCode: 1, tail: nestedTap } }), 'unknown');
+
+  const realSpec = [
+    '▶ context window suite',
+    '  ✖ context window limit handling (0.45ms)',
+    '  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:',
+    '  200 !== 401',
+    '      at TestContext.<anonymous> (file:///repo/test/context-window.test.mjs:5:10) {',
+    '    generatedMessage: true,',
+    '    code: \'ERR_ASSERTION\',',
+    '    actual: 200,',
+    '    expected: 401,',
+    '    operator: \'strictEqual\'',
+    '  }',
+  ].join('\n');
+  assert.equal(classifyFailure({ tests: { exitCode: 1, tail: realSpec } }), 'unknown');
+
+  // 真实 auth 错误嵌在 TAP error 字段中时仍准确归类为 auth
+  const realAuthInTap = [
+    'TAP version 13',
+    '# Subtest: calls upstream API',
+    'not ok 1 - calls upstream API',
+    '  ---',
+    '  error: \'HTTP 401 Unauthorized: invalid token\'',
+    '  code: \'ERR_HTTP\'',
+    '  ...',
+  ].join('\n');
+  assert.equal(classifyFailure({ tests: { exitCode: 1, tail: realAuthInTap } }), 'auth');
+});
+
+test('chooseApproach 透传结构化字段：failure.verifyResult / failure.timedOut 参与分流且不升档', async t => {
+  const s = setup(t);
+  const out = await s.choose({
+    nodeId: 'repair',
+    run: { role: 'dev', attempt: 3, platform: 'engineer', tier: 'standard' },
+    failure: { verifyResult: { exitCode: 124, timedOut: true, tail: '401 Unauthorized' } },
+    nextTier: 'heavy',
+  });
+  assert.equal(out.failureCategory, 'env');
+  assert.equal(out.tierBump, 0);
+  const out2 = await s.choose({
+    nodeId: 'repair',
+    run: { role: 'dev', attempt: 3, platform: 'engineer', tier: 'standard' },
+    failure: { timedOut: true, lastError: '401 Unauthorized' },
+    nextTier: 'xhigh',
+  });
+  assert.equal(out2.failureCategory, 'env');
+  assert.equal(out2.tierBump, 0);
+  assert.notEqual(out2.tier, 'xhigh');
 });
