@@ -7,12 +7,12 @@ import { MAX_SLOTS } from '../src/dag-run.mjs';
 import { buildRules } from '../src/platform-models.mjs';
 import { createHubAdapter, dagEventType } from '../src/dag-runtime.mjs';
 
-function boundedHub(capacity) {
+function boundedHub(capacity, source = 'console') {
   const claimed = [], queued = [], rejected = [], events = new Map();
   let replay;
   return { claimed, queued, rejected, replayFirst: () => replay(), attach(s) {
     const pair = { primary: 'local', fallback: 'local' };
-    const raw = buildRules({ agents: { local: { use: 'codex', worker: 'local', access: 'edit' } }, sources: { console: {} }, rules: [] },
+    const raw = buildRules({ agents: { local: { use: 'codex', worker: 'local', access: 'edit' } }, sources: { [source]: {} }, rules: [] },
       { enabled: false, roles: { dev: pair, review: pair, coord: pair }, platforms: {} }, { dagProjects: ['/proj'] });
     const root = path.join(s.directory, 'hub');
     mkdirSync(root);
@@ -22,13 +22,14 @@ function boundedHub(capacity) {
       assert.equal(url, '/v1/events');
       const body = opts.body;
       if (events.has(body.id)) return { event: events.get(body.id), duplicate: true };
-      const rule = raw.rules.find(r => r.when.source === 'console' && r.when.types.includes(body.type));
+      const rule = raw.rules.find(r => r.when.source === source && r.when.types.includes(body.type));
       assert.ok(rule);
       let prompt = JSON.parse(body.detail).prompt;
       if (prompt.includes(root)) prompt = readFileSync(prompt.slice(prompt.indexOf(root)), 'utf8');
       const templates = prompt.split('\n').filter(line => line.startsWith('{"events":'));
       assert.ok(templates.length >= 2);
       for (const line of templates) {
+        assert.equal(rule.emits.source, source);
         for (const event of JSON.parse(line).events) if (!rule.emits.types.includes(event.type)) rejected.push(event.type);
       }
       const id = events.size + 1;
@@ -39,7 +40,7 @@ function boundedHub(capacity) {
       replay ||= () => request(null, url, opts);
       return { event: id, routed: [rule.name] };
     };
-    const adapter = createHubAdapter({ config: { root, rulesFile, sourceName: 'console' }, request });
+    const adapter = createHubAdapter({ config: { root, rulesFile, sourceName: source }, request });
     s.hub.dispatch = async req => {
       const result = await adapter.dispatch(req);
       s.hub.dispatched.push({ id: result.hubRunId, ...req });
@@ -64,6 +65,24 @@ test('真实控制器提示中的回执类型被生成规则允许', async () =>
     assert.ok(rule.emits.types.includes(template.events[0].type));
     assert.equal(template.events[0].id, dispatch.expectedAdvanceId);
   }
+});
+
+for (const source of ['console', 'external-intake']) test(`dev and review receipts use generated allowlists for source ${source}`, async () => {
+  const s = setup([mkNode('a')]);
+  const fixture = boundedHub(8, source);
+  fixture.attach(s);
+  await s.ctl.tick();
+  s.receipt('a', 'dev', 'done');
+  await s.ctl.tick();
+  const review = s.hub.last('a', 'review');
+  assert.ok(review, s.ctl.snapshot().nodes.a.lastError);
+  const templates = review.prompt.split('\n').filter(line => line.startsWith('{"events":')).map(JSON.parse);
+  assert.ok(templates.length >= 2);
+  for (const template of templates) {
+    assert.equal(template.events[0].id, review.expectedAdvanceId);
+    assert.equal(JSON.parse(template.events[0].detail).role, 'review');
+  }
+  assert.deepEqual(fixture.rejected, []);
 });
 
 test('单 DAG 槽位有界，未满足依赖的节点不派发', async () => {

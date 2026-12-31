@@ -536,6 +536,10 @@ export function renderProgressDetail(view, opts = {}) {
     if (!quarantined.length) quarantine.append(el('p', 'side-copy', '没有隔离槽位。'));
     for (const item of quarantined) {
       quarantine.append(el('p', 'side-copy', `槽位 ${item.slot} · 节点 ${item.nodeId} · 失联，旧回执已作废，仍占 1 路名额。`));
+      if (globalThis.location?.protocol === 'nomoto:') {
+        quarantine.append(el('p', 'side-copy', '请在本机控制台核验进程退出后释放槽位。'));
+        continue;
+      }
       const label = el('label', 'confirm-check'); const box = el('input'); box.type = 'checkbox'; box.dataset.slotVerify = String(item.slot); label.append(box, el('span', '', '我已确认该槽位的进程组已退出'));
       const release = el('button', 'button secondary full', `释放槽位 ${item.slot}`); release.type = 'button'; release.dataset.slotRelease = String(item.slot); release.dataset.dagRun = view.id;
       quarantine.append(label, release);

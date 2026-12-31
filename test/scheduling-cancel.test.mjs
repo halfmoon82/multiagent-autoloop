@@ -127,3 +127,16 @@ test('dag.cancel fails closed when the root lacks a scheduling-session ownership
   assert.match(out.results[0].result.error, /not proven to belong/);
   assert.deepEqual(calls, []);
 });
+
+test('dag.cancel follows the frozen owner continuation rather than any active same-project session', async () => {
+  const f = await fixture();
+  await f.archive.save({ id: SESSION, kind: 'scheduling', project: PROJECT, endStatus: 'closed', messages: [] });
+  await f.archive.save({ id: OTHER_SESSION, kind: 'scheduling', project: PROJECT, endStatus: 'active', continuedFrom: SESSION, messages: [] });
+  const calls = [];
+  const out = await runExtendedSchedActions({
+    context: command({ action: 'dag.cancel', runId: f.rootRun.runId }, `scheduling:${OTHER_SESSION}`, 'continued-owner'),
+    root: f.root, store: f.store, fetch: async pathname => { calls.push(pathname); return {}; },
+  });
+  assert.equal(out.results[0].ok, true);
+  assert.equal(calls.length, 1);
+});

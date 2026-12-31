@@ -30,3 +30,11 @@ test('容量状态缺失时呈现待核验而不呈现空闲容量', () => {
   assert.match(textOf(panel), /调度状态待核验/);
   assert.doesNotMatch(textOf(panel), /空闲|可派发 0/);
 });
+
+test('控制器核验的规则与资源限制呈现实际原因', () => {
+  for (const [waitingReason, label] of [['rule_limit', '规则限额'], ['resource_throttle', '资源保护'], ['platform_detoured', '平台绕行']]) {
+    const [panel] = renderCapacityStatus({ running: 1, queued: 0, configuredCapacity: 8, dispatchable: null, waitingReason });
+    assert.match(textOf(panel), new RegExp(label));
+    assert.doesNotMatch(textOf(panel), /已达配置上限/);
+  }
+});

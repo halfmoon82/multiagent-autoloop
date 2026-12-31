@@ -22,7 +22,7 @@ import {
 import { createRunStore, ROOT_NODE } from '../src/dag-run.mjs';
 import { repoFromRemote } from '../src/pr-review-chain.mjs';
 import { gitRepoOf, recordRegisteredPr, registerPrForReview } from '../src/pr-review-sweep.mjs';
-import { SessionArchive } from '../src/session-archive.mjs';
+import { SessionArchive, resolveContinuationChain } from '../src/session-archive.mjs';
 
 const execFileAsync = promisify(execFile);
 export const REGISTER_PATCH_ACTION = 'dag.register_patch';
@@ -151,7 +151,8 @@ export async function dagCancel({ params, eventSubject = '', root, store, consol
   if (dagRoot.nodeId !== ROOT_NODE) throw new SchedActionError('run ' + runId + ' is not a DAG root run');
   const sessionId = await requireSubjectSchedulingSession(root, dagRoot.project, eventSubject);
   const ownerSessionId = text(dagRoot.publish?.authorizationBasis?.sessionId);
-  if (!ownerSessionId || ownerSessionId !== sessionId) {
+  const owner = ownerSessionId ? resolveContinuationChain(root, ownerSessionId, { project: dagRoot.project, kind: 'scheduling' }) : null;
+  if (!owner?.resolved || owner.sessionId !== sessionId) {
     throw new SchedActionError('DAG run is not proven to belong to the scheduling session in the command subject');
   }
   const result = await consoleCall(cancelEndpoint(runId), { body: {} });

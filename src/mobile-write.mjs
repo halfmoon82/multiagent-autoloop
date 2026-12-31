@@ -4,7 +4,7 @@
 // 并额外要求 x-device-token（由 server 的 requireMobileDevice 验证后传入 ctx.device）。
 // 自包含响应助手与同步 handleMobileWrite 签名，避免改动 server.mjs 或与它形成循环依赖。
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { MAX_ATTACHMENT_REQUEST_BYTES } from './session-attachments.mjs';
 import { consoleRestartManager, publicRestartRecord } from './service-restart.mjs';
@@ -838,7 +838,16 @@ async function dagRunCreateRoute(res, ctx, body, req) {
     remoteUrl: body.remoteUrl, confirm: true,
     confirmedActionIds: body.confirmedActionIds.map(String),
     selectedOptionalActions: Array.isArray(body.selectedOptionalActions) ? body.selectedOptionalActions.map(String) : [],
+    authorizationBasis: { mode: 'mobile-api', project: known.path, sourceDeviceId: ctx.device.id },
   };
+  const realOf = value => { try { return realpathSync(value); } catch { return path.resolve(String(value)); } };
+  const sessions = typeof ctx.config.schedulingSessions?.list === 'function' ? await ctx.config.schedulingSessions.list() : [];
+  const active = (sessions || []).filter(session => session?.kind === 'scheduling'
+    && !['closing', 'closed', 'error', 'interrupted'].includes(session.status)
+    && session.project && realOf(session.project) === realOf(known.path));
+  if (active.length === 1 && active[0].id) {
+    Object.assign(payload.authorizationBasis, { sessionKind: 'scheduling', sessionId: String(active[0].id) });
+  }
   const fields = { project: known.path, planId: payload.planId, sourceDeviceId: ctx.device.id };
   let outcome;
   try { outcome = await createDagBounded(ctx.config, payload, known.path); } catch (error) { auditFailure(ctx, req, 'dag.create', fields); throw error; }

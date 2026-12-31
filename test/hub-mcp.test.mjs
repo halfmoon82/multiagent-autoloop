@@ -106,6 +106,32 @@ test('dag_cancel keeps the console URL fixed: a real console only ever sees POST
   assert.deepEqual(JSON.parse(seen[0].body), {});
 });
 
+test('dag_cancel accepts only the live same-project continuation of the frozen owner', async t => {
+  const f = await fixture(t);
+  const archive = new SessionArchive(f.root);
+  await archive.save({ id: SESSION, kind: 'scheduling', project: PROJECT, endStatus: 'closed', messages: [] });
+  await archive.save({ id: OTHER_SESSION, kind: 'scheduling', project: PROJECT, endStatus: 'active', continuedFrom: SESSION, messages: [] });
+  const calls = [];
+  const out = await handleToolCall(HUB_CANCEL_TOOL, { runId: f.run.runId }, boundDeps(f, {
+    session: `scheduling:${OTHER_SESSION}`, consoleCall: recordingConsole(calls),
+  }));
+  assert.equal(out.ok, true);
+  assert.equal(out.sessionId, OTHER_SESSION);
+  assert.equal(calls.length, 1);
+});
+
+test('dag_cancel rejects a continuation crossing another project even if its endpoint returns to the owner project', async t => {
+  const f = await fixture(t);
+  const archive = new SessionArchive(f.root);
+  const middle = '33333333-3333-4333-8333-333333333333';
+  await archive.save({ id: SESSION, kind: 'scheduling', project: PROJECT, endStatus: 'closed', continuedTo: middle, messages: [] });
+  await archive.save({ id: middle, kind: 'scheduling', project: OTHER_PROJECT, endStatus: 'closed', continuedTo: OTHER_SESSION, messages: [] });
+  await archive.save({ id: OTHER_SESSION, kind: 'scheduling', project: PROJECT, endStatus: 'active', messages: [] });
+  await assert.rejects(handleToolCall(HUB_CANCEL_TOOL, { runId: f.run.runId }, boundDeps(f, {
+    session: `scheduling:${OTHER_SESSION}`, consoleCall: async () => assert.fail('must not cancel'),
+  })), /not proven to belong/);
+});
+
 test('dag_cancel refuses another project, another session, a node run and unprovable ownership without touching the console', async t => {
   const crossProject = await fixture(t, { sessionProject: OTHER_PROJECT });
   const wrongOwner = await fixture(t);

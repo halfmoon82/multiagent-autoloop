@@ -403,12 +403,13 @@ export function shouldInjectPonytail({ kind, workerLaunch = null, workerReceiptR
   return null;
 }
 
-export function buildHubMcpServer(root = process.env.AGENT_AUTOLOOP_HOME || '') {
+export function buildHubMcpServer(root = process.env.AGENT_AUTOLOOP_HOME || '', sessionId = null) {
   return {
     name: 'autoloop-hub',
     command: process.execPath,
     args: [HUB_TOOLS_PATH],
-    env: [{ name: 'AGENT_AUTOLOOP_HOME', value: root }],
+    env: [{ name: 'AGENT_AUTOLOOP_HOME', value: root },
+      ...(isArchiveId(sessionId) ? [{ name: 'AGENT_AUTOLOOP_SCHEDULING_SESSION', value: `scheduling:${sessionId}` }] : [])],
   };
 }
 
@@ -437,6 +438,7 @@ export function buildSchedulingPrompt({ project, writableDir, hub = false } = {}
     ARTIFACT_OUTPUT_PROMPT,
     `【控制台入口】${CONSOLE_DAG_ENTRY_TEXT}`,
     `【工具】autoloop-hub MCP 工具：list_rules（规则与暂停状态）、list_runs（最近轮次与失败原因）、list_cards（待处理卡片）、resume_rule / pause_rule / run_rule（受控写：自愈恢复与重触发；run_rule 同规则 10 分钟冷却）；read_console_doc（按白名单路径读取控制台文档全文）。`,
+    `【取消 DAG】使用 autoloop-hub.dag_cancel({runId, reason?}) 取消本会话负责的 root DAG run，无需逐次询问主人。身份由宿主绑定并沿同项目续跑链核验；不得自行传 sessionId/project/url，也不得绕过归属校验。工具不可见或取消结果未确认时如实报告，不假称成功。`,
     `【调度动作】回执事件可写 sched.command：dag.revive（复活阻塞节点）、dag.create（创建 DAG 执行授权）、run_rule / pause_rule。绑定项目输入已确认计划（status=confirmed）有效口令时，服务端入队前已自动预检并幂等建链（或回 202 后台创建），同范围严禁再发 ask 授权卡或重复 dag.create（零重复授权卡）。非口令、未确认计划或范围变更时用 dag.create（手工入口兜底），须先读计划 → 用人话出示范围（节点、授权动作、收益/代价） → 用户明确同意 → 提交 {action:'dag.create', project, planId, planDigest, remoteUrl, confirmedActionIds}（planDigest 与 confirmedActionIds 取自 GET /api/dag-plan；高风险动作不得代选，未出示范围不提交）。`,
     `【长等待先报状态】任何预计超过 1 分钟的等待（dag.create 设计预检常要几十分钟、CI、部署、轮询某状态）：先用一句话告诉主人在等什么、预计多久、如何查看进度，然后结束本轮，不要在本轮里 sleep 轮询干等——主人看不到命令，只看得到你写的话，长时间无文字会被当成卡死而关会话重开。dag.create 返回 202（creating:true）表示控制台已在后台创建，进度在 GET /api/dag-runs 的 creations[]；不要重复提交。`,
     `【控制台文档索引】需要调度契约/架构细节时用 read_console_doc 按需读取（提示词不内联全文，以工具读到的磁盘内容为准）：`,
@@ -1841,7 +1843,8 @@ export class SchedulingSessionManager {
       let session;
       this.#checkWorkspace(record);
       this.#saveWorkspace(record);
-      const hubServers = sessionKind === 'scheduling' || (workerLaunch && workerScheduling) ? [buildHubMcpServer(this.runtimeRoot || undefined)] : [];
+      const hubServers = sessionKind === 'scheduling' || (workerLaunch && workerScheduling)
+        ? [buildHubMcpServer(this.runtimeRoot || undefined, workerLaunch ? workerParent : record.id)] : [];
       // 调度会话仅保留 autoloop-hub（与 session-permission 矩阵一致），普通/设计会话跨宿主注入已启用用户插件。
       const pluginServers = !workerLaunch && sessionKind !== 'scheduling' ? this.#resolvePluginMcpServers(initialized.agentCapabilities, record.id) : [];
       const mcpServers = [...hubServers, ...pluginServers.filter(server => !hubServers.some(hub => hub.name === server.name))];

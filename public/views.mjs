@@ -108,6 +108,19 @@ const CAPACITY_WAITING_LABELS = {
   'failure-blocked': '失败任务阻塞',
   'blocked-by-failures': '失败任务阻塞',
   unknown: '调度状态待核验',
+  rule_limit: '规则限额',
+  slot_limit: 'DAG 槽位占用',
+  resource_throttle: '资源保护',
+  platform_detoured: '平台绕行',
+  rule_paused: '规则已暂停',
+  hub_unrouted: '派发未路由',
+  hub_queued_unverified: '中台排队原因待核验',
+  dispatch_pending: '等待派发',
+  dispatch_error: '派发失败',
+  paused_or_gated: '暂停或等待决策',
+  external_waiting: '等待外部条件',
+  dag_cancelling: '正在取消',
+  unknown_status: '执行状态未知',
   // 'unverified' 不在表中：按 queued 是否可核验动态生成文案
 };
 const CAPACITY_STATE_HINTS = {
@@ -159,6 +172,14 @@ export function renderCapacityStatus(status = null) {
   hint.dataset.capacityHint = state;
   hint.style.padding = '12px 20px 14px';
   panel.append(heading, grid, hint);
+  for (const dag of status?.dags || []) {
+    const facts = dag.dispatchStatus;
+    if (!facts) continue;
+    const counts = facts.counts || {};
+    const note = el('p', 'subtle', `${dag.planId || dag.runId} · 可运行待派发 ${counts.runnableUndispatched ?? '待核验'} · 等待依赖 ${counts.dependencyWaiting ?? '待核验'} · 有效并行上限 ${facts.limits?.effective ?? '待核验'}`);
+    note.style.padding = '0 20px 12px';
+    panel.append(note);
+  }
   return [panel];
 }
 export function renderEnvironment(snapshot) {
@@ -211,7 +232,7 @@ export function renderRuns(snapshot, rules = []) {
     card.append(top, projectChip(project), summary);
     if (run.usage?.billing || run.usageNoModel) card.append(el('div', 'row-meta', billingText(run)));
     if (run.link && /^(https?:|codex:|claude:)/.test(run.link)) { const link = el('a', 'text-button', '打开原会话'); link.href = run.link; link.rel = 'noreferrer'; card.append(link); }
-    if (['claimed', 'queued'].includes(run.state)) { const actions = el('div', 'actions'); actions.append(button('停止这一轮', 'cancel', String(run.id), 'danger')); card.append(actions); }
+    if (globalThis.location?.protocol !== 'nomoto:' && ['claimed', 'queued'].includes(run.state)) { const actions = el('div', 'actions'); actions.append(button('停止这一轮', 'cancel', String(run.id), 'danger')); card.append(actions); }
     return card;
   });
 }

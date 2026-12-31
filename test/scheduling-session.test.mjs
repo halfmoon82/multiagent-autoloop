@@ -554,6 +554,7 @@ test('session/new carries the autoloop-hub MCP server pointing at the bundled re
   assert.ok(Array.isArray(server.env), 'env 透传必须是 EnvVariable 数组');
   const homeVar = server.env.find(item => item.name === 'AGENT_AUTOLOOP_HOME');
   assert.ok(homeVar, '必须透传 AGENT_AUTOLOOP_HOME 给 MCP 子进程');
+  assert.equal(server.env.find(item => item.name === 'AGENT_AUTOLOOP_SCHEDULING_SESSION')?.value, `scheduling:${manager.list()[0].id}`);
   await manager.close(manager.list()[0].id);
 });
 
@@ -568,11 +569,33 @@ test('scheduling prompt instructs native MCP tools first and keeps the console A
   assert.match(text, /list_runs/);
   assert.match(text, /list_cards/);
   assert.match(text, /read_console_doc/);
+  assert.match(text, /dag_cancel/);
   assert.match(text, /resume_rule/);
   assert.match(text, /自愈闭环/);
   assert.match(text, /满 3 次仍失败/);
   assert.doesNotMatch(text, /curl/);
   await manager.close(manager.list()[0].id);
+});
+
+test('Hub scheduling worker MCP binds its console parent on both session/new and session/load', async t => {
+  for (const resume of [false, true]) {
+    const parentAcp = fakeAdapter();
+    const workerAcp = fakeAcp({ loadSession: true });
+    let startedParent = false;
+    const project = fixtureProject(`cancel-worker-binding-${resume}`);
+    const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: project,
+      adapterPath: '/fixed/acp.js', spawnFn: () => { if (startedParent) return workerAcp.child; startedParent = true; return parentAcp.process; } });
+    t.after(() => manager.dispose());
+    const parent = await manager.start({ project, prompt: 'schedule' });
+    await waitFor(() => manager.list()[0]?.status === 'idle');
+    const worker = await manager.start({ kind: 'normal', project, prompt: 'cancel owned root',
+      workerLaunch: { use: 'codex', command: ['/fixed/acp.js'], label: 'fixture' },
+      workerScheduling: true, workerParent: parent.id, workerResume: resume ? 'previous-thread' : null });
+    const request = workerAcp.requests.find(item => item.method === (resume ? 'session/load' : 'session/new'));
+    const env = request.params.mcpServers.find(server => server.name === 'autoloop-hub').env;
+    assert.equal(env.find(item => item.name === 'AGENT_AUTOLOOP_SCHEDULING_SESSION')?.value, `scheduling:${parent.id}`);
+    assert.notEqual(parent.id, worker.id);
+  }
 });
 
 // 受控适配器：session/prompt 的响应由测试手动释放，用来覆盖运行中排队/打断语义。

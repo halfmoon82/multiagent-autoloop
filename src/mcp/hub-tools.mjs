@@ -19,7 +19,7 @@ import {
   validateCancelRunId,
 } from '../sched-action.mjs';
 import { createRunStore, ROOT_NODE } from '../dag-run.mjs';
-import { SessionArchive } from '../session-archive.mjs';
+import { SessionArchive, resolveContinuationChain } from '../session-archive.mjs';
 import { HUB_CANCEL_TOOL } from '../session-permission.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -339,7 +339,8 @@ async function requireOwnership(root, binding, dagRoot) {
     throw denyCancel(`宿主注入的项目绑定与会话存档 ${binding.sessionId} 不一致；拒绝取消`);
   }
   const ownerSessionId = text(dagRoot.publish?.authorizationBasis?.sessionId);
-  if (!ownerSessionId || ownerSessionId !== session.id) {
+  const owner = ownerSessionId ? resolveContinuationChain(root, ownerSessionId, { project: dagRoot.project, kind: 'scheduling' }) : null;
+  if (!owner?.resolved || owner.sessionId !== session.id) {
     throw denyCancel('DAG run is not proven to belong to the scheduling session');
   }
   return session;
