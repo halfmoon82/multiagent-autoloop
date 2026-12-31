@@ -1,6 +1,6 @@
 # 中台 Worker 容量利用率 技术规格
 
-状态：草案，待主人确认。需求与验收以 [PRD](2026-12-31-worker-capacity-utilization-prd.md) 为准；数据口径见 [基线](2026-12-31-worker-capacity-baseline.md)。
+状态：已确认。日期：2026-12-31。确认出处：会话 `f1eb1ee6-1a38-4f84-b816-5d72cd88849d`，主人 2026-12-31「PRD 同意定稿，capacity status 这件事情也一并做」。需求与验收以 [PRD](2026-12-31-worker-capacity-utilization-prd.md) 为准；数据口径见 [基线](2026-12-31-worker-capacity-baseline.md)。
 
 ## 现状（已核实）
 
@@ -27,8 +27,18 @@
 3. 存量迁移：一次性脚本（state 锁内原子改 `$STATE/rules.json`）或由「平台与模型」重存触发重建（需确认重建会带上 base 的 parallel）。
 4. 验证：`npm test`；对现场只读复测同口径基线——看 lane_busy 空槽分钟是否下降、同 subject 是否仍串行、claimable_but_idle 是否不升。
 
+## capacityStatus 空槽归因（主人确认一并做）
+
+现状：`src/capacity-status.mjs` 的 `buildCapacityStatus` 只给 `running / queued / configuredCapacity / dispatchable(null) / waitingReason`，`waitingReason` 只有 `none / configured-capacity-reached / unverified` + DAG 原因；看不出「空槽时到底卡在哪」。
+
+契约（按基线 §2 的分类口径，只读 Hub 已知状态，不调上游）：
+- 空槽且 `queued == 0` → `no-queue`；
+- 空槽且有 queue → 逐条复算 `claimNext` 的闸门并给出最高频原因：`not-before`（退避）、`lane-busy`（同 (grp,lane) 已 claimed）、`group-parallel`（组 parallel 满）、`rule-max-active` / `agent-max-active`、`paused`、`no-agent`；
+- 有可派任务却空槽 → 单独标 `dispatchable-pending`（对应基线 claimable_but_idle）；
+- 仍算不出时如实给 `unverified`（不猜）。
+- 不改 UI 版式（纯字段+测试）；UI 要改另走设计稿门。
+
 ## 不在本规格内
 
 - 上游 kernel 的 worker/claimNext 语义。
 - `worker.capacity` 数值调整。
-- 容量面板 UI 改版（已有 capacityStatus，可另开）。

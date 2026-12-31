@@ -1,6 +1,6 @@
 # 中台 Worker 容量利用率 PRD
 
-状态：草案，待主人确认。日期：2026-12-31。
+状态：已确认。日期：2026-12-31。确认出处：会话 `f1eb1ee6-1a38-4f84-b816-5d72cd88849d`，主人 2026-12-31「PRD 同意定稿，capacity status 这件事情也一并做」。
 依据：[容量基线](2026-12-31-worker-capacity-baseline.md)、[调度契约](scheduling-contract.md)。
 已确认方向（会话 `f1eb1ee6-1a38-4f84-b816-5d72cd88849d`）：主人目标是「不管调度会话、普通会话、设计会话，还是规则触发，只要是派到中台（Hub）的任务，都要尽量把中台的 worker capacity 用满；空槽要能说明原因」；并同意「只动控制台、不动上游」「事件规则按 subject 逐条放开 parallel，cron 保持串行」。
 
