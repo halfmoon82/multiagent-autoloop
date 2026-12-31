@@ -99,7 +99,7 @@ button.danger-text{color:var(--red)}
 
   <section class="card consent-card">
     <div class="row-between">
-      <h2>使用前请了解风险（个人 Pro 订阅自动化）</h2>
+      <h2>使用前请了解风险（个人 Google AI 订阅自动化）</h2>
       <span class="status-pill warn" id="consent-pill">待知情同意</span>
     </div>
     <ul class="risk-list">
@@ -384,9 +384,9 @@ button.danger-text{color:var(--red)}
 
     const loginPill = $('login-pill');
     if (loginStatus === 'ok') {
-      loginPill.textContent = data.loginPro ? '已登录（Pro）' : '已登录';
+      loginPill.textContent = data.loginPro ? '已登录（Google AI）' : '已登录';
       loginPill.className = 'status-pill';
-      $('login-desc').textContent = `已连接本机专用浏览器会话${data.loginPro ? ' · Google 账号 Pro 权益已生效' : ''}`;
+      $('login-desc').textContent = `已连接本机专用浏览器会话${data.loginPro ? ' · Google AI 权益已生效' : ''}`;
     } else if (loginStatus === 'login_required' || loginStatus === 'expired') {
       loginPill.textContent = '登录已过期';
       loginPill.className = 'status-pill warn';

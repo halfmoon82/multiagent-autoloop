@@ -16,7 +16,7 @@ import {
   saveSettings,
 } from '../src/plugins/notebooklm/policy.mjs';
 import { JobStore } from '../src/plugins/notebooklm/jobs.mjs';
-import { createNotebooklmService } from '../src/plugins/notebooklm/server.mjs';
+import { createNotebooklmService, hasPaidPlanBadge } from '../src/plugins/notebooklm/server.mjs';
 import { openNotebook } from '../src/plugins/notebooklm/notebook-page.mjs';
 
 function tempDir(t) {
@@ -303,6 +303,16 @@ test('jobs: cross-process worker lock is released on policy-cancel and stale-cla
   const nextJob = await svc.callTool('notebooklm_fast_research', { topic: '锁释放后必须继续跑', originSessionId: 's' });
   await waitFor(async () => (await svc.store.get(nextJob.structuredContent.jobId))?.status === 'succeeded', { label: 'next job runs after lock continue branch' });
   assert.equal(existsSync(path.join(dir, '.job-worker.lock')), false, 'worker lock dir must not remain behind');
+});
+
+test('login: hasPaidPlanBadge recognizes PRO and ULTRA tier badges', () => {
+  // 2026-12-31 升级 Google AI Ultra 5x 后，Notebook 页面只显示 ULTRA，不再出现 PRO。
+  assert.equal(hasPaidPlanBadge('Google AI\nULTRA\n设置'), true);
+  assert.equal(hasPaidPlanBadge('Google AI\nPRO\n设置'), true);
+  assert.equal(hasPaidPlanBadge('google ai ultra'), true);
+  assert.equal(hasPaidPlanBadge('Google AI\n免费版\n设置'), false);
+  assert.equal(hasPaidPlanBadge(''), false);
+  assert.equal(hasPaidPlanBadge(null), false);
 });
 
 test('jobs: LOGIN_REQUIRED sets waiting_login and pauses queue until check_login returns ok', async t => {
