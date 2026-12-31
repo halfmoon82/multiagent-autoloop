@@ -1831,6 +1831,26 @@ test('受管目录缺失时静默跳过台账，不影响本轮结果', async t 
   assert.equal(existsSync(path.join(root, 'usage-requests.jsonl')), false);
 });
 
+test('非受管 context 与显式空环境不得写入沙箱外或宿主台账', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'console-worker-ledger-isolation-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const host = path.join(root, 'host');
+  const nested = path.join(root, 'nested', 'one', 'two', 'three');
+  mkdirSync(host, { recursive: true });
+  mkdirSync(nested, { recursive: true });
+  const home = process.env.AGENT_AUTOLOOP_HOME;
+  process.env.AGENT_AUTOLOOP_HOME = host;
+  t.after(() => { if (home === undefined) delete process.env.AGENT_AUTOLOOP_HOME; else process.env.AGENT_AUTOLOOP_HOME = home; });
+  const contextFile = path.join(nested, 'context.json');
+  writeFileSync(contextFile, JSON.stringify({ events: [] }));
+  const client = { requestFn: async () => ({ completedText: 'ok' }), emit: () => {} };
+  const turn = { access: 'edit', command: ['/fixture/claude'], cwd: nested, prompt: 'test', env: {} };
+  assert.equal(await runConsoleWorker({ ...turn, contextFile }, client), 'ok');
+  assert.equal(existsSync(path.join(root, 'nested', 'usage-requests.jsonl')), false);
+  assert.equal(await runConsoleWorker(turn, client), 'ok');
+  assert.equal(existsSync(path.join(host, 'usage-requests.jsonl')), false);
+});
+
 test('台账写入失败绝不反噬业务轮次', async t => {
   const f = ledgerFixture(t);
   // 把台账路径变成一个文件：appendUsageRequestLedger 内部会抛，worker 必须照常返回。

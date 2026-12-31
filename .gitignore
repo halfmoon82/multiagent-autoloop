@@ -21,6 +21,7 @@ master.key
 # Autoloop runtime state: never publish real rules, databases, or logs
 state/
 /rules.json
+/usage-requests.jsonl
 *.db
 *.db-shm
 *.db-wal

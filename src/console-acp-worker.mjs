@@ -75,7 +75,7 @@ function usageLedgerRoot({ stateRoot = null, dagContext = null, env = process.en
 // observation only, so an unpriced or unreconciled round keeps costUsd null plus an
 // unpricedReason instead of implying a price it never had.
 function appendWorkerUsageLedger({ root = null, outcome = 'ok', usage = null, billingUsage = null, observedUsage = null, meta = null } = {}) {
-  const target = usageLedgerRoot({ stateRoot: root, ...(meta?.dagContext ? { dagContext: meta.dagContext } : {}) });
+  const target = root;
   if (!target) return { ok: false, error: 'ledger_path_unresolved' };
   const observedList = Array.isArray(observedUsage)
     ? observedUsage
@@ -861,8 +861,14 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   try { events = JSON.parse(readFileSync(turn.contextFile, 'utf8')).events || []; } catch { /* no scheduling event */ }
   const schedulingEvents = events.filter(event => event.type === 'scheduling.message');
   const dagEvents = events.filter(event => typeof event.type === 'string' && event.type.startsWith('dag.'));
-  // 运行目录：worker/runs/<run>-<attempt>/context.json 往上三层。调度会话自己的存档（console-sessions/）在这里。
-  const stateRoot = turn.contextFile ? path.resolve(path.dirname(turn.contextFile), '..', '..', '..') : null;
+  // Only infer a runtime root from the managed worker/runs/<run>/context.json layout.
+  const contextPath = typeof turn.contextFile === 'string' ? path.resolve(turn.contextFile) : null;
+  const runDir = contextPath && path.dirname(contextPath);
+  const runsDir = runDir && path.dirname(runDir);
+  const workerDir = runsDir && path.dirname(runsDir);
+  const stateRoot = contextPath && path.basename(contextPath) === 'context.json'
+    && path.basename(runsDir) === 'runs' && path.basename(workerDir) === 'worker'
+    ? path.dirname(workerDir) : null;
   let dagContext = null;
   if (dagEvents.length) {
     if (schedulingEvents.length || dagEvents.length !== 1) throw new Error('DAG 任务事件批次不唯一');
