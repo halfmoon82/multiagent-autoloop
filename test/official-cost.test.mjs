@@ -416,3 +416,72 @@ test('R6 · #862：在表模型因长上下文缺会话明细或缓存细分缺�
   assert.deepEqual(r743.billing, { unavailable: 1 });
   assert.equal(r743.unpricedReason, undefined);
 });
+
+test('Claude 缺 5m/1h 缓存写细分或对账异常轮次：保留原始脱敏计数且 officialCost 为空不编造费用', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'official-cost-claude-unpriced-'));
+  const emptyHome = mkdtempSync(path.join(tmpdir(), 'official-cost-claude-home-'));
+  t.after(() => { rmSync(root, { recursive: true, force: true }); rmSync(emptyHome, { recursive: true, force: true }); });
+
+  // 751: cache_creation_input_tokens > 0 但缺少 5m/1h 细分 -> 不得估算费用，保留原始脱敏计数
+  const dir751 = path.join(root, 'worker', 'runs', '751-1');
+  mkdirSync(dir751, { recursive: true });
+  writeFileSync(path.join(dir751, 'billing-snapshot.json'), JSON.stringify({ platform: 'claude', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir751, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-751',
+    usage: { input_tokens: 10_000, cache_read_input_tokens: 2_000, cache_creation_input_tokens: 5_000, output_tokens: 800 },
+    billingUsage: {
+      version: 1,
+      provider: 'anthropic',
+      rows: [{ model: 'claude-opus-4-6', usage: { input_tokens: 10_000, cache_read_input_tokens: 2_000, cache_creation_input_tokens: 5_000, output_tokens: 800 } }],
+    },
+  }));
+
+  // 752: 5m + 1h 与 cache_creation_input_tokens 矛盾（mismatch）-> 不得估算费用，保留原始脱敏计数
+  const dir752 = path.join(root, 'worker', 'runs', '752-1');
+  mkdirSync(dir752, { recursive: true });
+  writeFileSync(path.join(dir752, 'billing-snapshot.json'), JSON.stringify({ platform: 'claude', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir752, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-752',
+    usage: { input_tokens: 4_000, cache_read_input_tokens: 500, cache_creation_input_tokens: 1_000, output_tokens: 300 },
+    billingUsage: {
+      version: 1,
+      provider: 'anthropic',
+      rows: [{ model: 'claude-opus-4-6', usage: {
+        input_tokens: 4_000, cache_read_input_tokens: 500, cache_creation_input_tokens: 1_000, output_tokens: 300,
+        cache_creation: { ephemeral_5m_input_tokens: 700, ephemeral_1h_input_tokens: 700 },
+      } }],
+    },
+  }));
+
+  const r751 = runBilling({ root, homeDir: emptyHome, runId: 751, attempts: 1 });
+  assert.equal(r751.officialCost, undefined, '缺 5m/1h 缓存写细分绝不编造费用');
+  assert.equal(r751.billing.unavailable, 1);
+
+  const r752 = runBilling({ root, homeDir: emptyHome, runId: 752, attempts: 1 });
+  assert.equal(r752.officialCost, undefined, '对账异常绝不编造费用');
+  assert.equal(r752.billing.unavailable, 1);
+
+  const projected = attachOfficialCostToRuns({
+    root,
+    homeDir: emptyHome,
+    runs: [
+      { id: 751, state: 'done', agent: 'claude-dev', attempts: 1, usage: null },
+      { id: 752, state: 'done', agent: 'claude-dev', attempts: 1, usage: null },
+    ],
+  });
+  assert.equal(projected[0].usage.input, 17_000);
+  assert.equal(projected[0].usage.cached, 2_000);
+  assert.equal(projected[0].usage.cacheWrite, 5_000);
+  assert.equal(projected[0].usage.output, 800);
+  assert.equal(projected[0].usage.cost, undefined);
+  assert.equal(projected[0].usage.officialCost, undefined);
+
+  assert.equal(projected[1].usage.input, 5_500);
+  assert.equal(projected[1].usage.cached, 500);
+  assert.equal(projected[1].usage.cacheWrite, 1_000);
+  assert.equal(projected[1].usage.output, 300);
+  assert.equal(projected[1].usage.cost, undefined);
+  assert.equal(projected[1].usage.officialCost, undefined);
+});

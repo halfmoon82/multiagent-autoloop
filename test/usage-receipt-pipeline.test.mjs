@@ -22,6 +22,7 @@ import {
 import { execFileSync } from 'node:child_process';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { ConsoleWorkerRequests, runConsoleWorker } from '../src/console-acp-worker.mjs';
+import { hubWorkerPluginSource, workerPluginSource } from '../src/console-acp-plugin.mjs';
 import { fakeAcp } from './fake-acp.mjs';
 import {
   attachOfficialCostToNodeRuns,
@@ -763,4 +764,119 @@ test('回归：诊断不把 Claude/Codex 真实漏采或中途崩溃误标为协
   assert.equal(histClaude.usage.output, 200);
   assert.equal(histClaude.usage.cached, 300);
   assert.equal(histClaude.usage.officialCost, undefined);
+});
+
+const assertScalarOnly = value => {
+  for (const [key, item] of Object.entries(value || {})) {
+    if (typeof item === 'number') { assert.ok(Number.isFinite(item) && item >= 0, `${key} 必须是有限非负数`); continue; }
+    if (typeof item === 'boolean') continue;
+    assert.match(String(item), /^[A-Za-z0-9][A-Za-z0-9._:\/+-]{0,199}$/, `${key} 只能是状态标识符，不得携带正文/路径/密钥`);
+  }
+};
+
+test('回归：失败/取消/缺 5m·1h 细分轮次仅透传纯标量观测，绝不编造费用或泄漏正文', async () => {
+  // a) 失败分支（ok:false / error）：只有脱敏标量观测跨边界，无正文、无 billingUsage、无编造费用
+  const failed = buildHubAcpResultEvent(
+    { ok: false, error: 'worker exited 1', session: 'req-fail' },
+    {
+      platform: 'claude', use: 'claude', sessionId: 'req-fail',
+      response: { stopReason: 'end_turn', text: 'SECRET-REPLY-BODY', prompt: 'SECRET-PROMPT-BODY' },
+      updates: [{ sessionUpdate: 'usage_update', usage: { input_tokens: 1_000, cache_read_input_tokens: 200, output_tokens: 300 } }],
+    },
+  );
+  assert.equal(failed.ok, false);
+  assert.equal(failed.usage, undefined, '失败分支不得写出可能被误读为已计价的 usage');
+  assert.equal(failed.billingUsage, undefined, '失败分支不得附带计费证据对象');
+  assert.equal(failed.observedUsage.length, 1);
+  assert.equal(failed.observedUsage[0].input, 1_000);
+  assert.equal(failed.observedUsage[0].output, 300);
+  assert.equal(failed.observedUsage[0].cached, 200);
+  assert.equal(failed.observedUsage[0].costUsd, null, '绝不编造费用');
+  assert.equal(typeof failed.reconcileStatus, 'string');
+  assertScalarOnly(failed.observedUsage[0]);
+  const failedJson = JSON.stringify(failed);
+  assert.doesNotMatch(failedJson, /SECRET-REPLY-BODY|SECRET-PROMPT-BODY/);
+  assert.doesNotMatch(failedJson, /"text"|"prompt"/);
+
+  // 显式 failureMode / includeScalarUsageOnly：对账异常轮次同样只留纯标量观测
+  const scalarOnly = buildHubAcpResultEvent(
+    { type: 'result', session: 'req-steer', text: 'SECRET-REPLY-BODY', finished: true },
+    {
+      platform: 'claude', use: 'claude', includeScalarUsageOnly: true,
+      response: { stopReason: 'end_turn', text: 'SECRET-REPLY-BODY' },
+      updates: [{ sessionUpdate: 'usage_update', usage: { input_tokens: 400, cached_input_tokens: 0, output_tokens: 60 } }],
+    },
+  );
+  assert.equal(scalarOnly.usage, undefined);
+  assert.equal(scalarOnly.observedUsage[0].input, 400);
+  assert.equal(scalarOnly.observedUsage[0].costUsd, null);
+  assert.doesNotMatch(JSON.stringify(scalarOnly.observedUsage), /SECRET-REPLY-BODY/);
+
+  // 无观测的失败轮次保持原样，绝不补零
+  const emptyFailed = buildHubAcpResultEvent({ ok: false, error: 'launch failed' }, { platform: 'claude', use: 'claude' });
+  assert.equal(emptyFailed.observedUsage, undefined);
+  assert.equal(emptyFailed.usage, undefined);
+
+  // b) 成功但对不齐（缺 5m/1h 细分、缺费率）：保留脱敏计数 + costUsd null + unpricedReason
+  const unpriced = buildHubAcpResultEvent(
+    { type: 'result', subtype: 'success', session: 'req-unpriced', text: 'done', finished: true },
+    {
+      platform: 'claude', use: 'claude',
+      response: {
+        stopReason: 'end_turn',
+        _meta: { quota: { model_usage: [{ model: 'claude-opus-5-5', token_count: { inputTokens: 900, outputTokens: 120, cachedInputTokens: 300, cachedWriteTokens: 0, totalTokens: 1_020 } }] } },
+      },
+    },
+  );
+  assert.deepEqual(unpriced.usage, { input: 900, output: 120, cached: 300 }, 'Claude 独立缓存语义：缓存不重复计入 input');
+  assert.equal(unpriced.usage.cost, undefined, '缺费率绝不编造费用');
+  assert.equal(unpriced.observedUsage[0].costUsd, null);
+  assert.equal(unpriced.unpricedReason, 'reconcile_not_verified');
+  assertScalarOnly(unpriced.observedUsage[0]);
+
+  // c) readHubAcpReceipt：中途崩溃（无 result 帧）仍保留纯标量观测与对账状态
+  const crashed = readHubAcpReceipt([
+    '{"session":"req-crash","started":true}',
+    '{"sessionUpdate":"usage_update","usage":{"input_tokens":900,"cache_read_input_tokens":100,"output_tokens":50}}',
+  ].join('\n'), { platform: 'claude' });
+  assert.equal(crashed.reported, false);
+  assert.equal(crashed.usage, null, '未完成轮次不得凭空累出计费 usage');
+  assert.equal(crashed.observedUsage[0].input, 900);
+  assert.equal(crashed.observedUsage[0].costUsd, null);
+  assert.equal(crashed.reconcileStatus, 'verified');
+  assertScalarOnly(crashed.observedUsage[0]);
+
+  // d) parseHubAcpPluginOutput 失败分支：保留标量 usage 观测，绝不透传正文
+  const failedOut = parseHubAcpPluginOutput([
+    JSON.stringify({ session: 'req-f', started: true }),
+    JSON.stringify({ session: 'req-f', finished: true, text: 'SECRET-REPLY-BODY', usage: { input_tokens: 1_200, cache_read_input_tokens: 300, output_tokens: 400 } }),
+  ].join('\n'), 1, 'boom');
+  assert.match(failedOut.error, /boom/);
+  assert.equal(failedOut.text, undefined);
+  assert.deepEqual(failedOut.usage, { input: 1_500, output: 400, cached: 300 });
+  assert.equal(failedOut.usage.cost, undefined);
+  assert.equal(failedOut.observedUsage[0].costUsd, null);
+  assert.doesNotMatch(JSON.stringify(failedOut), /SECRET-REPLY-BODY/);
+
+  // e) 插件 read() 失败分支（非零退出 / stderr）不再丢失用量观测，且不带正文或敏感元数据
+  const hubPlugin = (await import(`data:text/javascript,${encodeURIComponent(hubWorkerPluginSource({ node: '/n', script: '/s', root: '/r' }))}`)).default;
+  const hubFailed = hubPlugin.read(
+    `${JSON.stringify({ session: 'req-p', started: true })}\n${JSON.stringify({ session: 'req-p', usage: { input_tokens: 700, cache_read_input_tokens: 50, output_tokens: 80 }, text: 'SECRET-REPLY-BODY' })}\n`,
+    1, 'worker died',
+  );
+  assert.match(hubFailed.error, /worker died/);
+  assert.deepEqual(hubFailed.usage, { input: 700, output: 80, cached: 50 });
+  assert.equal(hubFailed.text, undefined);
+  assert.equal(hubPlugin.read('{"finished":true,"text":"ok"}\n', 0, '').text, 'ok', '成功分支保持既有契约');
+  assert.equal(hubPlugin.read('{"finished":false}\n', 1, 'failed').error, 'failed');
+
+  const consolePlugin = (await import(`data:text/javascript,${encodeURIComponent(workerPluginSource({ node: '/n', script: '/s', consoleUrl: 'http://127.0.0.1:50761' }))}`)).default;
+  const consoleFailed = consolePlugin.read(
+    `${JSON.stringify({ session: 'req-c', started: true })}\n${JSON.stringify({ finished: false, error: 'console rejected', prompt: 'SECRET-PROMPT-BODY', usage: { input_tokens: 10, output_tokens: 2 } })}\n`,
+    0, '',
+  );
+  assert.ok(consoleFailed.error);
+  assert.deepEqual(consoleFailed.usage, { input: 10, output: 2 });
+  assert.equal(consoleFailed.text, undefined);
+  assert.doesNotMatch(JSON.stringify(consoleFailed), /SECRET-PROMPT-BODY/);
 });

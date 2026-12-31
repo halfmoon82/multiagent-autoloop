@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs, { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -1653,4 +1653,193 @@ setInterval(() => {}, 1000);
   const markerAtExit = readFileSync(markerFile, 'utf8');
   await new Promise(resolve => setTimeout(resolve, 150));
   assert.equal(readFileSync(markerFile, 'utf8'), markerAtExit, 'worker 退出后 detached 进程组内命令子进程不得继续写文件');
+});
+
+// ---------------------------------------------------------------------------
+// §2.2 usage-requests side-channel ledger: counts and accounting state only.
+// ---------------------------------------------------------------------------
+
+const LEDGER_KEYS = new Set(['ts', 'outcome', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens',
+  'cacheWrite5mTokens', 'cacheWrite1hTokens', 'totalTokens', 'reconcileStatus', 'cacheWriteBreakdownPresent',
+  'costUsd', 'unpricedReason', 'costSource', 'compacted', 'continued', 'resumed', 'attempt', 'retryCount',
+  'durationMs', 'waitMs', 'runId', 'rootRunId', 'nodeId', 'requestId', 'sessionId', 'reworkId', 'acceptanceId']);
+
+function ledgerFixture(t, { stateRoot = null } = {}) {
+  const root = stateRoot || mkdtempSync(path.join(tmpdir(), 'console-worker-usage-ledger-'));
+  if (!stateRoot) t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'project');
+  mkdirSync(project, { recursive: true });
+  const runDir = path.join(root, 'worker', 'runs', '7-1');
+  mkdirSync(runDir, { recursive: true });
+  const contextFile = path.join(runDir, 'context.json');
+  writeFileSync(contextFile, JSON.stringify({ events: [] }));
+  const ledgerPath = path.join(root, 'usage-requests.jsonl');
+  const readLedger = () => (existsSync(ledgerPath)
+    ? readFileSync(ledgerPath, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    : []);
+  return { root, project, contextFile, ledgerPath, readLedger,
+    turn: { access: 'edit', command: ['/fixture/claude', '--acp'], cwd: project, prompt: 'SECRET-PROMPT-BODY', contextFile } };
+}
+
+test('成功轮写入 usage-requests.jsonl：0600 权限、脱敏计数、零正文泄漏', async t => {
+  const f = ledgerFixture(t);
+  const client = {
+    requestFn: async () => ({
+      completedText: 'SECRET-REPLY-BODY',
+      billingUsage: { rows: [{ model: 'claude-opus-5-5', usage: { inputTokens: 900, outputTokens: 120, cacheReadTokens: 300, cacheWriteTokens: 0 } }], hubUsage: { input: 900, output: 120, cached: 300, cacheWrite: 0, costUsd: null, unpricedReason: 'reconcile_not_verified' } },
+    }),
+    emit: () => {},
+  };
+
+  assert.equal(await runConsoleWorker(f.turn, client), 'SECRET-REPLY-BODY');
+
+  const rows = f.readLedger();
+  assert.equal(rows.length, 1, '成功轮必须留下一条台账记录');
+  assert.equal(statSync(f.ledgerPath).mode & 0o777, 0o600, '台账文件权限必须为 0600');
+  const row = rows[0];
+  assert.equal(row.outcome, 'ok');
+  assert.equal(row.inputTokens, 900);
+  assert.equal(row.outputTokens, 120);
+  assert.equal(row.cacheReadTokens, 300);
+  for (const key of Object.keys(row)) assert.ok(LEDGER_KEYS.has(key), `台账不得出现白名单外的键：${key}`);
+  const dump = JSON.stringify(row);
+  assert.doesNotMatch(dump, /SECRET-PROMPT-BODY|SECRET-REPLY-BODY/);
+  assert.doesNotMatch(dump, /"text"|"prompt"|api[_-]?key|secret|password/i);
+  assert.doesNotMatch(dump, /\/Users\/|\/home\/|\/private\/|\/var\/|\/tmp\//, '台账不得泄漏个人绝对路径');
+});
+
+test('失败轮只透传纯标量脱敏观测，绝不编造费用', async t => {
+  const f = ledgerFixture(t);
+  const client = {
+    requestFn: async () => { throw new Error('SECRET-REPLY-BODY launch failed'); },
+    emit: () => {},
+  };
+
+  await assert.rejects(runConsoleWorker({ ...f.turn, usage: { input_tokens: 1_000, cache_read_input_tokens: 200, output_tokens: 300 } }, client), /launch failed/);
+
+  const rows = f.readLedger();
+  assert.equal(rows.length, 1, '失败轮同样必须留下台账记录');
+  const row = rows[0];
+  assert.equal(row.outcome, 'failed');
+  assert.equal(row.inputTokens, 1_000);
+  assert.equal(row.outputTokens, 300);
+  assert.equal(row.cacheReadTokens, 200);
+  assert.equal(row.costUsd, null, '失败分支绝不编造费用');
+  assert.equal(typeof row.unpricedReason, 'string');
+  for (const key of Object.keys(row)) assert.ok(LEDGER_KEYS.has(key), `台账不得出现白名单外的键：${key}`);
+  const dump = JSON.stringify(row);
+  assert.doesNotMatch(dump, /SECRET-REPLY-BODY|SECRET-PROMPT-BODY/);
+  assert.doesNotMatch(dump, /"text"|"prompt"|billingUsage|rows/);
+});
+
+test('取消轮记录 outcome=cancelled 且仅带纯标量计数', async t => {
+  const f = ledgerFixture(t);
+  const controller = new AbortController();
+  const client = {
+    signal: controller.signal,
+    requestFn: async endpoint => {
+      if (endpoint === '/api/worker-sessions') return { id: 'worker-cancel' };
+      controller.abort(new Error('AbortError'));
+      throw controller.signal.reason;
+    },
+    emit: () => {},
+  };
+
+  await assert.rejects(runConsoleWorker({ ...f.turn, usage: { input_tokens: 500, output_tokens: 40 } }, client));
+
+  const rows = f.readLedger();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].outcome, 'cancelled');
+  assert.equal(rows[0].costUsd, null);
+  assert.equal(statSync(f.ledgerPath).mode & 0o777, 0o600);
+});
+
+test('steer 轮记录 outcome=steer，且不带正文', async t => {
+  const f = ledgerFixture(t);
+  const client = {
+    requestFn: async () => { throw Object.assign(new Error('steered mid-turn'), { steer: true }); },
+    emit: () => {},
+  };
+
+  await assert.rejects(runConsoleWorker({ ...f.turn, usage: { input_tokens: 700, output_tokens: 90 } }, client), /steered/);
+
+  const rows = f.readLedger();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].outcome, 'steer');
+  assert.equal(rows[0].inputTokens, 700);
+  assert.equal(rows[0].costUsd, null);
+  assert.doesNotMatch(JSON.stringify(rows[0]), /mid-turn|SECRET/);
+});
+
+test('对账异常轮记录 reconcile_anomaly 并保留 mismatch 状态', async t => {
+  const f = ledgerFixture(t);
+  // 5m + 1h 与上报的 cache write 总数不一致：数值上不可能，必须记为对账异常。
+  const client = {
+    requestFn: async () => ({ completedText: 'done', billingUsage: {
+      hubUsage: { input: 800, output: 100, cached: 0, cacheWrite: 10, cacheWrite5mTokens: 4, cacheWrite1hTokens: 4, reconcileStatus: 'mismatch' } } }),
+    emit: () => {},
+  };
+
+  assert.equal(await runConsoleWorker(f.turn, client), 'done');
+
+  const rows = f.readLedger();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].outcome, 'reconcile_anomaly');
+  assert.equal(rows[0].reconcileStatus, 'mismatch');
+  assert.equal(rows[0].cacheWrite5mTokens, 4);
+  assert.equal(rows[0].cacheWrite1hTokens, 4);
+  assert.equal(rows[0].costUsd, null);
+});
+
+test('缺 5m/1h 细分的轮次保留脱敏计数与 unpricedReason，不伪造细分', async t => {
+  const f = ledgerFixture(t);
+  const client = {
+    requestFn: async () => ({ completedText: 'done', billingUsage: {
+      hubUsage: { input: 640, output: 80, cached: 0, cacheWrite: 25, costUsd: null, unpricedReason: 'cache_write_breakdown_missing' } } }),
+    emit: () => {},
+  };
+
+  assert.equal(await runConsoleWorker(f.turn, client), 'done');
+
+  const rows = f.readLedger();
+  assert.equal(rows.length, 1);
+  const row = rows[0];
+  assert.equal(row.inputTokens, 640);
+  assert.equal(row.cacheWriteTokens, 25);
+  assert.equal(row.cacheWrite5mTokens, undefined, '缺细分绝不补零伪造');
+  assert.equal(row.cacheWrite1hTokens, undefined);
+  assert.equal(row.cacheWriteBreakdownPresent, false);
+  assert.equal(row.costUsd, null);
+  assert.equal(row.unpricedReason, 'cache_write_breakdown_missing');
+});
+
+test('受管目录缺失时静默跳过台账，不影响本轮结果', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'console-worker-no-root-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'project');
+  mkdirSync(project, { recursive: true });
+  const home = process.env.AGENT_AUTOLOOP_HOME;
+  process.env.AGENT_AUTOLOOP_HOME = '';
+  t.after(() => { if (home === undefined) delete process.env.AGENT_AUTOLOOP_HOME; else process.env.AGENT_AUTOLOOP_HOME = home; });
+
+  const text = await runConsoleWorker({ access: 'edit', command: ['/fixture/claude'], cwd: project, prompt: 'no root' }, {
+    requestFn: async () => ({ completedText: 'ok-without-ledger' }),
+    emit: () => {},
+  });
+
+  assert.equal(text, 'ok-without-ledger', '台账缺失绝不得反噬业务轮次');
+  assert.equal(existsSync(path.join(root, 'usage-requests.jsonl')), false);
+});
+
+test('台账写入失败绝不反噬业务轮次', async t => {
+  const f = ledgerFixture(t);
+  // 把台账路径变成一个文件：appendUsageRequestLedger 内部会抛，worker 必须照常返回。
+  mkdirSync(path.join(f.root, 'blocker'), { recursive: true });
+  writeFileSync(path.join(f.root, 'usage-requests.jsonl'), '');
+  const chmodSync = (await import('node:fs')).chmodSync;
+  chmodSync(path.join(f.root, 'usage-requests.jsonl'), 0o400);
+  t.after(() => { try { chmodSync(path.join(f.root, 'usage-requests.jsonl'), 0o600); } catch {} });
+
+  const text = await runConsoleWorker(f.turn, { requestFn: async () => ({ completedText: 'survives-ledger-failure' }), emit: () => {} });
+  assert.equal(text, 'survives-ledger-failure');
 });

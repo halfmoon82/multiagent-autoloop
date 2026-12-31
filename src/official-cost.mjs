@@ -1,7 +1,8 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { readBillingSnapshot } from './billing-snapshot.mjs';
-import { calculateProviderCost, PRICE_DATE, OPENAI_PRICE_SOURCE, SHORT_CONTEXT_MAX_INPUT, tokenCount } from './provider-cost.mjs';
+import { calculateProviderCost, extractClaudeTokenObservation, PRICE_DATE, OPENAI_PRICE_SOURCE, SHORT_CONTEXT_MAX_INPUT, tokenCount } from './provider-cost.mjs';
+import { observeTokenUsage, sanitizeScalarUsage } from './provider-usage.mjs';
 import { ClaudeUsageCollector, extractProviderUsage, nativeClaudeBillingUsage, nativeGoogleBillingUsage } from './provider-usage.mjs';
 import { canonicalPlatformFromHint, extractRunUsageFromLogs } from './hub-acp-usage.mjs';
 import { codexSessionBases, resolveRunModel } from './run-model.mjs';
@@ -10,6 +11,35 @@ import { attachUnpricedReasons, DEFAULT_UNPRICED_REASON, formatUnpricedReason } 
 export const OFFICIAL_COST_PRICE_DATE = PRICE_DATE;
 export const OFFICIAL_COST_SOURCE = OPENAI_PRICE_SOURCE;
 export const calculateCodexOfficialCost = options => calculateProviderCost({ ...options, provider: 'openai' });
+
+// Accounting state of a row that strict pricing refused. Never a price: an attempt whose
+// cache-write TTL split is missing or contradicts its own total was not verified, and an
+// estimate would be a fabrication. The raw sanitized counts ride along so the round is
+// still observable instead of silently vanishing from the ledger.
+function unpricedObservation({ provider = null, model = null, usage = null, unpricedReason = 'reconcile_not_verified' } = {}) {
+  const observation = provider === 'anthropic' ? extractClaudeTokenObservation(usage) : null;
+  const lenient = observation
+    ? {
+      input: observation.inputTokens ?? null,
+      output: observation.outputTokens ?? null,
+      cached: observation.cacheReadTokens ?? null,
+      cacheWrite: observation.cacheWriteTokens ?? null,
+      cacheWrite5mTokens: observation.cacheWrite5mTokens ?? null,
+      cacheWrite1hTokens: observation.cacheWrite1hTokens ?? null,
+      reconcileStatus: observation.reconcileStatus,
+      cacheWriteBreakdownPresent: Boolean(observation.cacheWriteBreakdownPresent),
+    }
+    : sanitizeScalarUsage(usage) || observeTokenUsage(usage, { provider });
+  if (!lenient) return null;
+  return {
+    provider: provider ?? null,
+    model: typeof model === 'string' && model ? model : null,
+    ...lenient,
+    costUsd: null,
+    amount: null,
+    unpricedReason,
+  };
+}
 
 const rulesAgentCache = new Map();
 function readRulesAgents(root) {
@@ -81,12 +111,18 @@ function providerFromPlatform(platform) {
   return null;
 }
 
+// Aggregated Hub usage carries no cache-write TTL split, so a reported cacheWrite can never
+// be priced here. Return the explicit refusal alongside the sanitized counts rather than a
+// bare null, so the caller can tell "unpriced by evidence shape" apart from "no evidence".
 function priceHubUsageWithModel(provider, model, hubUsage) {
   if (!provider || typeof model !== 'string' || !model || !hubUsage || typeof hubUsage !== 'object') return null;
   const { input, output, cached = 0, cacheWrite = 0 } = hubUsage;
   if (![input, output, cached, cacheWrite].every(tokenCount) || cached + cacheWrite > input) return null;
+  const unpriced = cacheWrite > 0
+    ? { unpricedReason: 'cache_write_breakdown_missing', observedUsage: unpricedObservation({ provider, model, usage: hubUsage }) }
+    : null;
   if (provider === 'google') {
-    if (cacheWrite > 0) return null;
+    if (unpriced) return unpriced;
     return calculateProviderCost({
       provider: 'google',
       model,
@@ -100,7 +136,7 @@ function priceHubUsageWithModel(provider, model, hubUsage) {
     });
   }
   if (provider === 'openai') {
-    if (cacheWrite > 0) return null;
+    if (unpriced) return unpriced;
     return calculateProviderCost({
       provider: 'openai',
       model,
@@ -113,7 +149,7 @@ function priceHubUsageWithModel(provider, model, hubUsage) {
     });
   }
   if (provider === 'anthropic') {
-    if (cacheWrite > 0) return null;
+    if (unpriced) return unpriced;
     return calculateProviderCost({
       provider: 'anthropic',
       model,
@@ -318,6 +354,10 @@ function priceSingleAttempt(attempt, { root, homeDir, resolveActualModel, config
         if (!candidateModel) return { priced: null, unpricedReason: 'model-missing' };
         const provider = providerFromPlatform(evidence.provider) || resolvedProvider;
         const priced = priceHubUsageWithModel(provider, candidateModel, evidence.hubUsage);
+        if (priced?.unpricedReason) {
+          // Counts were reported but the cache-write TTL split is missing: keep them, price nothing.
+          return { priced: null, unpricedReason: priced.unpricedReason, observedUsage: priced.observedUsage || null };
+        }
         if (!priced) {
           return {
             priced: null,
@@ -338,12 +378,23 @@ function priceSingleAttempt(attempt, { root, homeDir, resolveActualModel, config
         const priced = calculateProviderCost({ provider: evidence.provider, model: row?.model, usage: row?.usage })
           || (evidence.provider === 'openai' && row?.usage?.input_tokens > SHORT_CONTEXT_MAX_INPUT
             ? priceAccumulatedTurn(homeDir, evidence.sessionId, row.usage, root) : null);
-        if (!priced) {
+        if (!priced || priced.costUsd === null || typeof priced.amount !== 'number' || !Number.isFinite(priced.amount)) {
+          // Strict pricing refuses unverified / missing-breakdown / unpriced rows (costUsd: null).
+          // Keep raw sanitized observations, never add null into amount or fabricate $0.
+          const reason = priced?.unpricedReason
+            || (rowModel && !isModelInPriceTable(evidence.provider, rowModel) ? 'alias-unpriced' : null);
+          const observedUsage = unpricedObservation({
+            provider: evidence.provider,
+            model: row?.model,
+            usage: row?.usage,
+            ...(reason ? { unpricedReason: reason } : {}),
+          });
           return {
             priced: null,
-            ...(rowModel && !isModelInPriceTable(evidence.provider, rowModel)
+            ...(reason === 'alias-unpriced'
               ? { unpricedReason: 'alias-unpriced', unpricedModel: rowModel }
-              : {}),
+              : (reason ? { unpricedReason: reason } : {})),
+            ...(observedUsage ? { observedUsage } : {}),
           };
         }
         if (evidence.provider === 'openai' && priced.model !== row.model) return { priced: null };
@@ -388,6 +439,7 @@ function priceAttempts(attempts, { root, homeDir, actualModel = null, resolveAct
   let unpricedModel = null;
   const unpricedReasons = new Set();
   let unpricedWithoutReason = false;
+  const observedUsage = [];
   const sources = new Map();
   const seen = new Map();
   let lazyActual = actualModel;
@@ -405,6 +457,8 @@ function priceAttempts(attempts, { root, homeDir, actualModel = null, resolveAct
     const outcome = priceSingleAttempt(attempt, { root, homeDir, resolveActualModel: getActual, configuredModel, platformHint, seen });
     if (!outcome.priced) {
       unpricedPaygAttempts += 1;
+      // Counts that were actually observed stay observable even though nothing is priced.
+      if (outcome.observedUsage) observedUsage.push(outcome.observedUsage);
       if (outcome.unpricedReason) {
         if (!unpricedReason) {
           unpricedReason = outcome.unpricedReason;
@@ -449,6 +503,7 @@ function priceAttempts(attempts, { root, homeDir, actualModel = null, resolveAct
     unpricedReason,
     unpricedModel,
     unpricedReasons: [...unpricedReasons],
+    observedUsage,
   };
 }
 
@@ -574,6 +629,7 @@ function hydrateObservedUsage(raw, observed) {
     next.input = observed.usage.input;
     next.output = observed.usage.output;
     if (finiteNonNeg(observed.usage.cached)) next.cached = observed.usage.cached;
+    if (finiteNonNeg(observed.usage.cacheWrite)) next.cacheWrite = observed.usage.cacheWrite;
   } else if (hubHasTokens && raw.cached == null && finiteNonNeg(observed.usage.cached)
     && observed.usage.input === raw.input && observed.usage.output === raw.output) {
     next.cached = observed.usage.cached;

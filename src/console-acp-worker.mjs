@@ -15,6 +15,99 @@ import { runtimeValidationContext } from './acp-runtime-validation.mjs';
 import { captureBillingSnapshot } from './billing-snapshot.mjs';
 import { createSessionPluginService } from './session-plugins.mjs';
 import { resolveRunContinuationId } from './pr-review-sweep.mjs';
+import { appendUsageRequestLedger, sanitizeScalarUsage } from './provider-usage.mjs';
+import { buildHubAcpResultEvent } from './hub-acp-usage.mjs';
+
+// --- Usage-requests side-channel ledger (spec §2.2) -------------------------
+// Counts and accounting state only: never prompt text, reply text, credentials,
+// environment, or personal absolute paths. The ledger is best-effort by contract:
+// an observability sink must never be able to fail or delay the turn it observes.
+const LEDGER_ALIASES = { input: 'inputTokens', output: 'outputTokens', cached: 'cacheReadTokens', cacheWrite: 'cacheWriteTokens' };
+const num = value => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+
+// Ledger counts are named the way the ledger whitelist expects them (inputTokens/...).
+// Provider observations use short keys (input/output/cached/cacheWrite), so map them.
+function ledgerCounts(scalar) {
+  const counts = {};
+  if (!scalar || typeof scalar !== 'object') return counts;
+  for (const [from, to] of Object.entries(LEDGER_ALIASES)) {
+    const value = num(scalar[from]);
+    if (value != null) counts[to] = value;
+  }
+  for (const key of ['cacheWrite5mTokens', 'cacheWrite1hTokens', 'retryCount', 'durationMs', 'waitMs']) {
+    const value = num(scalar[key]);
+    if (value != null) counts[key] = value;
+  }
+  return counts;
+}
+
+function ledgerTextValue(value) {
+  return typeof value === 'string' && value.trim() ? value.trim().slice(0, 200) : null;
+}
+
+function ledgerBoolValue(value) {
+  return typeof value === 'boolean' ? value : null;
+}
+
+// A round that completed but whose usage never reconciled (or explicitly mismatched)
+// is recorded as a reconcile anomaly rather than a plain success — the counts stay,
+// but the ledger must not present an unreconciled round as a settled one.
+function reconcileOutcome(result, fallback = 'ok') {
+  const observations = Array.isArray(result?.observedUsage) ? result.observedUsage : [];
+  if (observations.some(item => item?.reconcileStatus === 'mismatch')) return 'reconcile_anomaly';
+  if (observations.length && observations.every(item => item?.reconcileStatus == null || item.reconcileStatus === 'verified')) return fallback;
+  if (observations.some(item => item?.reconcileStatus != null)) return 'reconcile_anomaly';
+  return fallback;
+}
+
+// Resolve the managed directory for usage-requests.jsonl. Returns null when no
+// managed root is known — the caller then skips the ledger instead of failing.
+function usageLedgerRoot({ stateRoot = null, dagContext = null, env = process.env } = {}) {
+  const candidates = [stateRoot, env?.AGENT_AUTOLOOP_HOME, dagContext?.stateRoot, dagContext?.root];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  return null;
+}
+
+// One ledger record per terminal state of a worker request. `outcome` is one of
+// ok / failed / cancelled / steer / reconcile_anomaly; usage is a sanitized scalar
+// observation only, so an unpriced or unreconciled round keeps costUsd null plus an
+// unpricedReason instead of implying a price it never had.
+function appendWorkerUsageLedger({ root = null, outcome = 'ok', usage = null, billingUsage = null, meta = null } = {}) {
+  const target = usageLedgerRoot({ stateRoot: root, ...(meta?.dagContext ? { dagContext: meta.dagContext } : {}) });
+  if (!target) return { ok: false, error: 'ledger_path_unresolved' };
+  const scalar = sanitizeScalarUsage(usage) || sanitizeScalarUsage(billingUsage?.hubUsage)
+    || (Array.isArray(billingUsage?.rows) ? billingUsage.rows.map(row => sanitizeScalarUsage(row)).find(Boolean) : null);
+  const record = {
+    ...(ledgerTextValue(meta?.ts) ? { ts: ledgerTextValue(meta.ts) } : {}),
+    outcome: ledgerTextValue(outcome) || 'ok',
+    ...ledgerCounts(scalar),
+    ...(typeof scalar?.reconcileStatus === 'string' ? { reconcileStatus: scalar.reconcileStatus } : {}),
+    ...(typeof scalar?.cacheWriteBreakdownPresent === 'boolean' ? { cacheWriteBreakdownPresent: scalar.cacheWriteBreakdownPresent } : {}),
+    costUsd: typeof scalar?.costUsd === 'number' && Number.isFinite(scalar.costUsd) && scalar.costUsd >= 0 ? scalar.costUsd : null,
+    ...(typeof scalar?.unpricedReason === 'string'
+      ? { unpricedReason: scalar.unpricedReason }
+      : (outcome !== 'ok' ? { unpricedReason: outcome === 'reconcile_anomaly' ? 'reconcile_not_verified' : `turn_${outcome}` } : {})),
+    ...(ledgerTextValue(meta?.costSource) ? { costSource: ledgerTextValue(meta.costSource) } : {}),
+    ...(scalar?.costSource != null ? { costSource: ledgerTextValue(scalar.costSource) } : {}),
+    ...(ledgerBoolValue(meta?.compacted) != null ? { compacted: meta.compacted } : {}),
+    ...(ledgerBoolValue(meta?.continued) != null ? { continued: meta.continued } : {}),
+    ...(ledgerBoolValue(meta?.resumed) != null ? { resumed: meta.resumed } : {}),
+    ...(num(meta?.attempt) != null ? { attempt: meta.attempt } : {}),
+    ...(num(meta?.retryCount) != null ? { retryCount: meta.retryCount } : {}),
+    ...(num(meta?.durationMs) != null ? { durationMs: meta.durationMs } : {}),
+    ...(num(meta?.waitMs) != null ? { waitMs: meta.waitMs } : {}),
+    ...(ledgerTextValue(meta?.runId) ? { runId: ledgerTextValue(meta.runId) } : {}),
+    ...(ledgerTextValue(meta?.rootRunId) ? { rootRunId: ledgerTextValue(meta.rootRunId) } : {}),
+    ...(ledgerTextValue(meta?.nodeId) ? { nodeId: ledgerTextValue(meta.nodeId) } : {}),
+    ...(ledgerTextValue(meta?.requestId) ? { requestId: ledgerTextValue(meta.requestId) } : {}),
+    ...(ledgerTextValue(meta?.sessionId) ? { sessionId: ledgerTextValue(meta.sessionId) } : {}),
+    ...(ledgerTextValue(meta?.reworkId) ? { reworkId: ledgerTextValue(meta.reworkId) } : {}),
+    ...(ledgerTextValue(meta?.acceptanceId) ? { acceptanceId: ledgerTextValue(meta.acceptanceId) } : {}),
+  };
+  return appendUsageRequestLedger({ root: target, record });
+}
 
 function dagWorkerRun(config, runId) {
   if (!config.root || typeof runId !== 'string') throw new Error('DAG 工作区资料缺失');
@@ -763,6 +856,37 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   }
   if (turn.access !== 'edit') throw new Error('console-acp requires explicit edit access');
   let requestId = randomUUID();
+  // 用量台账（§2.2）：本轮的受管目录与计时基线。台账只记计数与对账状态，绝不记正文。
+  const usageStartedAt = Date.now();
+  const usageRoot = usageLedgerRoot({ stateRoot, env: turn.env });
+  const usageMeta = {
+    ...(dagContext ? { dagContext } : {}),
+    ...(ledgerTextValue(dagContext?.runId) ? { runId: dagContext.runId } : {}),
+    ...(ledgerTextValue(dagContext?.rootRunId) ? { rootRunId: dagContext.rootRunId } : {}),
+    ...(ledgerTextValue(dagContext?.nodeId) ? { nodeId: dagContext.nodeId } : {}),
+    ...(ledgerTextValue(dagContext?.reworkId) ? { reworkId: dagContext.reworkId } : {}),
+    ...(ledgerTextValue(dagContext?.acceptanceId) ? { acceptanceId: dagContext.acceptanceId } : {}),
+    ...(num(dagContext?.attempt) != null ? { attempt: dagContext.attempt } : {}),
+    ...(num(turn.retryCount) != null ? { retryCount: turn.retryCount } : {}),
+    ...(ledgerBoolValue(turn.continued) != null ? { continued: turn.continued } : {}),
+    ...(ledgerBoolValue(turn.resumed ?? turn.resume) != null ? { resumed: Boolean(turn.resume) } : {}),
+    ...(ledgerBoolValue(turn.compacted) != null ? { compacted: turn.compacted } : {}),
+    get requestId() { return requestId; },
+  };
+  let usageOutcome = 'failed';
+  let usageBilling = null;
+  // 台账写入必须在任何返回/抛出路径上都发生，且绝不能改写本轮真实结果或真实错误。
+  const recordUsage = () => {
+    try {
+      appendWorkerUsageLedger({
+        root: usageRoot,
+        outcome: usageOutcome,
+        usage: usageBilling?.usage ?? usageBilling?.hubUsage ?? usageBilling ?? null,
+        billingUsage: usageBilling,
+        meta: { ...usageMeta, sessionId: usageBilling?.sessionId ?? null, durationMs: Math.max(0, Date.now() - usageStartedAt) },
+      });
+    } catch { /* 观测通道绝不能反噬业务轮次 */ }
+  };
   // 建立会话（ACP 初始化 + SDK 启动）在高负载下可显著超过普通请求的 15s：#1544 实测 claude 档
   // sdk-initialize 8.5-10.7s，叠加 claude auth 探活后整体越过 15s 就被 abort 成失败并烧 attempts。
   // 建会话单独用更宽的 createTimeoutMs，其它轮询/列表/收尾仍按 requestTimeoutMs。
@@ -835,7 +959,17 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     }
     if (typeof session?.completedText === 'string') {
       const text = session.completedText;
-      emit({ type: 'result', subtype: 'success', result: text, session: turn.resume || requestId, text, finished: true });
+      // 结果事件统一走 buildHubAcpResultEvent：成功轮附归一化 usage，异常轮只透传纯标量脱敏观测。
+      const completed = buildHubAcpResultEvent(
+        { type: 'result', subtype: 'success', result: text, session: turn.resume || requestId, text, finished: true },
+        { platform: turn.model ?? null, use: turn.use ?? turn.model ?? null, sessionId: turn.resume || requestId,
+          ...(session.usage ? { response: session.usage } : {}), billingUsage: session.billingUsage ?? null,
+          ...(session.reconcileAnomaly === true ? { includeScalarUsageOnly: true } : {}),
+          ...(session.failureMode === true ? { failureMode: true } : {}) },
+      );
+      usageOutcome = reconcileOutcome(completed, 'ok');
+      usageBilling = completed.billingUsage ?? (completed.usage ? { hubUsage: completed.usage } : null);
+      emit(completed);
       return text;
     }
     emit({ session: requestId, started: true });
@@ -857,13 +991,34 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         const finalText = stripLabel && typeof completed.text === 'string'
           ? stripSchedulingTimersFromReceipt(completed.text, { label: stripLabel })
           : completed.text;
-        emit({ type: 'result', subtype: 'success', result: finalText, session: requestId, text: finalText, finished: true,
-          ...(completed.billingUsage ? { billingUsage: completed.billingUsage } : {}) });
+        const settled = buildHubAcpResultEvent(
+          { type: 'result', subtype: 'success', result: finalText, session: requestId, text: finalText, finished: true,
+            ...(completed.billingUsage ? { billingUsage: completed.billingUsage } : {}) },
+          { platform: turn.model ?? null, use: turn.use ?? turn.model ?? null, sessionId: requestId,
+            billingUsage: completed.billingUsage ?? null });
+        usageOutcome = reconcileOutcome(settled, 'ok');
+        usageBilling = settled.billingUsage ?? (settled.usage ? { hubUsage: settled.usage } : null);
+        emit(settled);
         return finalText;
       }
       await new Promise(resolve => setTimeout(resolve, pollMs));
     }
+  } catch (error) {
+    // 失败/取消/steer 分支：只透传纯标量脱敏观测，绝不附带正文或计费证据。
+    const aborted = signal?.aborted === true || error?.name === 'AbortError';
+    const steered = turn.steer === true || error?.steer === true;
+    usageOutcome = steered ? 'steer' : (aborted ? 'cancelled' : 'failed');
+    try {
+      const scalar = buildHubAcpResultEvent(
+        { ok: false, error: error?.message ?? String(error), session: requestId, ...(turn.usage ? { usage: turn.usage } : {}) },
+        { includeScalarUsageOnly: true, use: turn.use ?? turn.model ?? null, sessionId: requestId,
+          ...(turn.usage ? { response: { usage: turn.usage } } : {}), ...(usageBilling ? { billingUsage: usageBilling } : {}) },
+      );
+      if (Array.isArray(scalar?.observedUsage)) usageBilling = scalar.observedUsage[0] ?? null;
+    } catch { /* 观测失败绝不改写真实错误 */ }
+    throw error;
   } finally {
+    recordUsage();
     // Cleanup must not replace a confirmed reply (including asks) or the original business failure.
     if (typeof session?.completedText !== 'string') {
       try {

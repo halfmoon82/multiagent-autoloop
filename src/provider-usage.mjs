@@ -1,4 +1,6 @@
-import { claudeTokenUsage, tokenCount } from './provider-cost.mjs';
+import { appendFileSync, chmodSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { claudeTokenUsage, extractClaudeTokenObservation, tokenCount } from './provider-cost.mjs';
 
 const isObj = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const finiteNonNeg = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
@@ -243,10 +245,239 @@ export function normalizeTokenUsage(raw, { provider = null, cacheIncludedInInput
   } catch { return null; }
 }
 
+// ---------------------------------------------------------------------------
+// Lenient observability leg. Strict pricing (claudeTokenUsage / normalizeTokenUsage /
+// calculateProviderCost) fails closed on missing cache-write breakdowns, contradictory
+// totals, or unverified reconciliation. Observability must NOT fail closed: a failed,
+// cancelled, steered, or partially reconciled request still burned tokens, so every raw
+// non-negative count is preserved here alongside an explicit accounting state, with
+// costUsd left null and unpricedReason explaining why nothing was priced.
+// ---------------------------------------------------------------------------
+
+const INPUT_KEYS = ['input_tokens', 'inputTokens', 'promptTokenCount', 'prompt'];
+const OUTPUT_KEYS = ['output_tokens', 'outputTokens', 'candidatesTokenCount', 'candidates'];
+const CACHED_KEYS = ['cache_read_input_tokens', 'cached_input_tokens', 'cachedReadTokens', 'cachedInputTokens',
+  'cacheReadTokens', 'cacheReadInputTokens', 'cachedContentTokenCount', 'cached'];
+const WRITE_KEYS = ['cache_creation_input_tokens', 'cache_write_input_tokens', 'cachedWriteTokens',
+  'cacheWriteInputTokens', 'cacheCreationInputTokens', 'cacheWriteTokens'];
+
+const firstCount = (source, keys) => {
+  for (const key of keys) if (tokenCount(source?.[key])) return source[key];
+  return null;
+};
+
+// A 5m/1h cache-write split counts as present only when there is nothing to break down
+// (cacheWrite explicitly 0) or when the split was actually observed. An absent cacheWrite
+// total carries no claim about the split either way, so it stays "present" (nothing missing).
+const cacheWrite0OrAbsent = cacheWrite => (cacheWrite == null ? true : cacheWrite === 0);
+
+// Why the lenient observation carries no price, using the same vocabulary as calculateProviderCost.
+function unpricedReasonOf({ reconcileStatus, cacheWrite, cacheWriteBreakdownPresent }) {
+  if (reconcileStatus !== 'verified') return 'reconcile_not_verified';
+  if (tokenCount(cacheWrite) && cacheWrite > 0 && !cacheWriteBreakdownPresent) return 'cache_write_breakdown_missing';
+  return null;
+}
+
+function anthropicObservation(raw, provider) {
+  const anthropicShaped = raw.cache_read_input_tokens != null || raw.cache_creation_input_tokens != null
+    || raw.cache_creation != null || raw.cacheWrite5mTokens != null || raw.cacheWrite1hTokens != null
+    || normalizeProvider(provider) === 'anthropic';
+  if (!anthropicShaped) return null;
+  const observation = extractClaudeTokenObservation(raw);
+  if (!observation) return null;
+  return {
+    input: observation.inputTokens ?? null,
+    output: observation.outputTokens ?? null,
+    cached: observation.cacheReadTokens ?? null,
+    cacheWrite: observation.cacheWriteTokens ?? null,
+    cacheWrite5mTokens: observation.cacheWrite5mTokens ?? null,
+    cacheWrite1hTokens: observation.cacheWrite1hTokens ?? null,
+    reconcileStatus: observation.reconcileStatus,
+    cacheWriteBreakdownPresent: Boolean(observation.cacheWriteBreakdownPresent),
+  };
+}
+
+// Lenient token observation: keeps whatever the upstream reported (even when strict
+// normalization rejects the shape as contradictory) and flags the accounting state.
+// Returns null only when no recognizable token key exists at all (e.g. context-only
+// { used, size } frames), so it never invents counts that were never reported.
+export function observeTokenUsage(raw, { provider = null, cacheIncludedInInput = null } = {}) {
+  try {
+    if (!isObj(raw)) return null;
+    const anthropic = anthropicObservation(raw, provider);
+    if (anthropic) return { ...anthropic, costUsd: null, unpricedReason: unpricedReasonOf(anthropic) };
+    const strict = normalizeTokenUsage(raw, { provider, cacheIncludedInInput });
+    if (strict) {
+      // This leg never sees a 5m/1h split, so a non-zero cacheWrite total is by definition
+      // unbreakdownable here: reporting the split as present would let an unpriced round
+      // masquerade as one that carried the TTL evidence strict pricing requires.
+      const observation = {
+        input: strict.input, output: strict.output,
+        cached: strict.cached ?? null, cacheWrite: strict.cacheWrite ?? null,
+        cacheWrite5mTokens: null, cacheWrite1hTokens: null,
+        reconcileStatus: 'verified', cacheWriteBreakdownPresent: cacheWrite0OrAbsent(strict.cacheWrite),
+      };
+      return { ...observation, costUsd: null, unpricedReason: unpricedReasonOf(observation) };
+    }
+    // Strict leg rejected the shape: harvest every raw scalar it does contain.
+    const input = firstCount(raw, INPUT_KEYS);
+    const output = firstCount(raw, OUTPUT_KEYS);
+    const cached = firstCount(raw, CACHED_KEYS);
+    const cacheWrite = firstCount(raw, WRITE_KEYS);
+    if ([input, output, cached, cacheWrite].every(value => value == null)) return null;
+    let reconcileStatus = 'verified';
+    if (cached != null && cacheWrite != null && tokenCount(input) && cached + cacheWrite > input) reconcileStatus = 'mismatch';
+    else if (cached == null || cacheWrite == null || !tokenCount(input) || !tokenCount(output)) reconcileStatus = 'partial';
+    const observation = {
+      input, output, cached, cacheWrite, cacheWrite5mTokens: null, cacheWrite1hTokens: null,
+      reconcileStatus, cacheWriteBreakdownPresent: cacheWrite == null ? true : cacheWrite === 0,
+    };
+    return { ...observation, costUsd: null, unpricedReason: unpricedReasonOf(observation) };
+  } catch { return null; }
+}
+
+// Pure scalar projection of a usage/observation object for failure-branch passthrough:
+// numbers, booleans and short identifier-ish strings only. Prompt/reply bodies, paths,
+// headers and other free text are never carried, whatever shape the input arrived in.
+const SCALAR_USAGE_FIELDS = ['input', 'output', 'cached', 'cacheWrite', 'cacheWrite5mTokens', 'cacheWrite1hTokens',
+  'inputTokens', 'outputTokens', 'cachedInputTokens', 'cachedWriteTokens', 'totalTokens',
+  'cost', 'costUsd', 'retryCount', 'durationMs', 'waitMs'];
+const SAFE_SCALAR_STRING = /^[A-Za-z0-9][A-Za-z0-9._:\/+-]{0,199}$/;
+
+export function sanitizeScalarUsage(usage) {
+  try {
+    if (!isObj(usage)) return null;
+    const observation = observeTokenUsage(usage);
+    const source = observation || usage;
+    const scalars = {};
+    for (const key of SCALAR_USAGE_FIELDS) {
+      const value = source[key];
+      if (value == null) continue;
+      if (typeof value === 'number' && Number.isFinite(value)) scalars[key] = value;
+      else if (typeof value === 'boolean') scalars[key] = value;
+    }
+    for (const key of ['reconcileStatus', 'unpricedReason']) {
+      const value = source[key];
+      if (typeof value === 'string' && SAFE_SCALAR_STRING.test(value)) scalars[key] = value;
+    }
+    if (typeof source.cacheWriteBreakdownPresent === 'boolean') scalars.cacheWriteBreakdownPresent = source.cacheWriteBreakdownPresent;
+    return Object.keys(scalars).length ? scalars : null;
+  } catch { return null; }
+}
+
+// Lenient sibling of promptBillingUsage for failed / cancelled / steered / partially
+// reconciled turns: returns sanitized scalar observations instead of billing evidence,
+// and never fabricates a price.
+export function observePromptUsage({ use = null, sessionId = null, response = null, claude = null, updates = null } = {}) {
+  try {
+    const provider = normalizeProvider(use);
+    const observations = [];
+    const push = observation => { if (observation) observations.push(observation); };
+    const collected = typeof claude?.observedRows === 'function' ? claude.observedRows() : [];
+    for (const row of collected) push({ ...(row.usage || {}), model: row.model ?? null });
+    const sources = [];
+    if (isObj(response)) {
+      sources.push(response.usage, response._meta?.usage, response.message?.usage, response.usageMetadata);
+      const rows = rowsOf(response);
+      if (Array.isArray(rows)) for (const row of rows) sources.push(row.token_count || row.usage || row.usageMetadata);
+    }
+    if (Array.isArray(updates)) for (const update of updates) sources.push(update?.usage, update?.usageMetadata, update?._meta?.usage);
+    for (const source of sources) push(observeTokenUsage(source, { provider }));
+    return { sessionId: sessionId ?? null, provider: provider ?? null, observations };
+  } catch { return { sessionId: sessionId ?? null, provider: null, observations: [] }; }
+}
+
+// ---------------------------------------------------------------------------
+// Sanitized side-channel ledger. Counts and accounting state only: no prompt text,
+// no reply text, no credentials, no environment, no personal absolute paths.
+// ---------------------------------------------------------------------------
+
+export const USAGE_LEDGER_FILENAME = 'usage-requests.jsonl';
+
+const LEDGER_TEXT_FIELDS = new Set(['runId', 'rootRunId', 'nodeId', 'requestId', 'sessionId', 'reworkId',
+  'acceptanceId', 'platform', 'provider', 'model', 'channel', 'role', 'outcome', 'reconcileStatus',
+  'unpricedReason', 'costSource']);
+const LEDGER_COUNT_FIELDS = new Set(['attempt', 'inputTokens', 'cacheReadTokens', 'cacheWriteTokens',
+  'cacheWrite5mTokens', 'cacheWrite1hTokens', 'outputTokens', 'totalTokens', 'retryCount', 'durationMs', 'waitMs']);
+const LEDGER_BOOL_FIELDS = new Set(['cacheWriteBreakdownPresent', 'compacted', 'continued', 'resumed']);
+const LEDGER_SAFE_TEXT = /^[A-Za-z0-9][A-Za-z0-9._:@|+/_ -]{0,199}$/;
+const LEDGER_SECRET_PATTERNS = [
+  /(?:^|[/\\])(?:Users|home|root|var|tmp|private|etc)(?:[/\\]|$)/, // absolute filesystem paths
+  /^[A-Za-z]:[/\\]/, // Windows drive paths
+  /bearer\s+\S+/i,
+  /\b(?:sk|ghp|gho|ghu|ghs|github_pat|sess|ya29|xox[abpsr]|AIza)[-_][A-Za-z0-9_-]{6,}/i,
+  /(?:api[_-]?key|secret|password|passwd|token)\s*[=:]/i,
+  /(?:^|[^A-Za-z0-9])[A-Za-z0-9+/]{40,}={0,2}(?:[^A-Za-z0-9+/]|$)/, // long opaque blobs / base64
+];
+
+const ledgerText = value => {
+  if (typeof value !== 'string') return null;
+  const text = value.trim().slice(0, 200);
+  if (!text || LEDGER_SECRET_PATTERNS.some(pattern => pattern.test(text))) return null;
+  return LEDGER_SAFE_TEXT.test(text) ? text : null;
+};
+
+// Strict whitelist: unknown keys are dropped, secret-bearing or free-text values are dropped.
+export function sanitizeUsageLedgerRecord(record) {
+  try {
+    if (!isObj(record)) return null;
+    const clean = {};
+    const ts = typeof record.ts === 'number' && Number.isFinite(record.ts) ? record.ts : ledgerText(record.ts);
+    if (ts != null) clean.ts = ts;
+    for (const key of LEDGER_TEXT_FIELDS) {
+      const value = ledgerText(record[key]);
+      if (value != null) clean[key] = value;
+    }
+    for (const key of LEDGER_COUNT_FIELDS) {
+      if (tokenCount(record[key])) clean[key] = record[key];
+    }
+    for (const key of LEDGER_BOOL_FIELDS) {
+      if (typeof record[key] === 'boolean') clean[key] = record[key];
+    }
+    if (record.costUsd === null) clean.costUsd = null;
+    else if (Number.isFinite(record.costUsd) && record.costUsd >= 0) clean.costUsd = record.costUsd;
+    return Object.keys(clean).length ? clean : null;
+  } catch { return null; }
+}
+
+// Append one sanitized JSON line to <root>/usage-requests.jsonl (or an explicit filePath),
+// forcing 0600 permissions. Filesystem problems are reported, never thrown: an observability
+// side channel must not be able to fail the request it is observing.
+export function appendUsageRequestLedger({ root = null, filePath = null, record = null, maxBytes = 4 * 1024 * 1024, onError = null } = {}) {
+  let result;
+  try {
+    const target = typeof filePath === 'string' && filePath.trim()
+      ? path.resolve(filePath.trim())
+      : root ? path.join(path.resolve(root), USAGE_LEDGER_FILENAME) : null;
+    if (!target) { result = { ok: false, error: 'ledger_path_unresolved' }; return result; }
+    const sanitized = sanitizeUsageLedgerRecord(record);
+    if (!sanitized) { result = { ok: false, error: 'ledger_record_unusable' }; return result; }
+    const line = `${JSON.stringify(sanitized)}\n`;
+    const bytes = Buffer.byteLength(line);
+    const limit = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 4 * 1024 * 1024;
+    let existing = 0;
+    try { existing = statSync(target).size; } catch { existing = 0; }
+    const rotated = existing + bytes > limit;
+    mkdirSync(path.dirname(target), { recursive: true });
+    // shortcut: 单文件上限 maxBytes（默认 4 MiB）；超限时丢弃全部旧行只留最新一条，避免无界增长。
+    if (rotated) writeFileSync(target, line, { mode: 0o600 });
+    else appendFileSync(target, line, { mode: 0o600 });
+    try { chmodSync(target, 0o600); } catch { /* best-effort: mode already requested at write time */ }
+    result = { ok: true, path: target, bytes, rotated };
+  } catch (error) {
+    result = { ok: false, error: error?.code || error?.message || 'ledger_write_failed' };
+  }
+  if (typeof onError === 'function') {
+    try { onError(result); } catch { /* a broken sink must never break the caller */ }
+  }
+  return result;
+}
+
 // SDK assistant messages can be updated in-place while streaming. Retain only
 // their final numeric usage, keyed by provider message ID; never retain content.
 export class ClaudeUsageCollector {
   messages = new Map();
+  observations = new Map();
   invalid = false;
   observe(event) {
     if (event?.type !== 'assistant') return;
@@ -254,6 +485,13 @@ export class ClaudeUsageCollector {
     if (typeof message?.id !== 'string' || !message.id || message.id.length > 256 || !validModel(message.model) || this.messages.size >= 4096) { this.invalid = true; return; }
     const usage = claudeTokenUsage(message.usage);
     this.messages.set(message.id, { model: message.model, usage });
+    // Strict rows can still be null below; the sanitized counts stay observable either way.
+    this.observations.set(message.id, { model: message.model, usage: observeTokenUsage(message.usage, { provider: 'anthropic' }) });
+  }
+  // Lenient view for failed / cancelled / steered turns: sanitized counts per message
+  // even when strict pricing rejected the message (missing breakdown, partial, mismatch).
+  observedRows() {
+    return [...this.observations.values()].filter(row => row.usage);
   }
   finish(expected) {
     if (this.invalid || !this.messages.size || !validRows(expected)) return null;
@@ -274,7 +512,10 @@ export class ClaudeUsageCollector {
   }
 }
 
-export function billingUsageToHubUsage(billingUsage) {
+// `observation: true` additionally carries the sanitized scalar counts of every row
+// (including rows strict pricing would reject), for callers that need observability
+// rather than billing evidence. Default output shape is unchanged.
+export function billingUsageToHubUsage(billingUsage, { observation = false } = {}) {
   try {
     if (!isObj(billingUsage) || billingUsage.version !== 1) return null;
     const reportedCost = extractReportedCostUsd(billingUsage);
@@ -282,18 +523,24 @@ export function billingUsageToHubUsage(billingUsage) {
       const tokens = normalizeTokenUsage(billingUsage.hubUsage);
       const hubCost = finiteNonNeg(billingUsage.hubUsage.cost) ? billingUsage.hubUsage.cost : reportedCost;
       if (!tokens && hubCost == null) return null;
-      return { ...(tokens || {}), ...(hubCost != null ? { cost: hubCost } : {}) };
+      const observedUsage = observation ? sanitizeScalarUsage(billingUsage.hubUsage) : null;
+      return { ...(tokens || {}), ...(hubCost != null ? { cost: hubCost } : {}),
+        ...(observedUsage ? { observedUsage } : {}) };
     }
     if (!Array.isArray(billingUsage.rows) || !billingUsage.rows.length || billingUsage.rows.length > 4096) return null;
     const acc = { hasTokens: false, input: 0, output: 0, hasCached: false, cached: 0, hasCacheWrite: false, cacheWrite: 0 };
+    const observations = [];
     for (const row of billingUsage.rows) {
       const part = normalizeTokenUsage(row?.usage, { provider: billingUsage.provider });
       if (!part) return null;
       addNormalized(acc, part);
+      const observedUsage = observation ? sanitizeScalarUsage(row?.usage) : null;
+      if (observedUsage) observations.push(observedUsage);
     }
     const tokens = finalizeTokens(acc);
     if (!tokens && reportedCost == null) return null;
-    return { ...(tokens || {}), ...(reportedCost != null ? { cost: reportedCost } : {}) };
+    return { ...(tokens || {}), ...(reportedCost != null ? { cost: reportedCost } : {}),
+      ...(observations.length ? { observedUsage: observations } : {}) };
   } catch { return null; }
 }
 
@@ -338,7 +585,12 @@ export function promptBillingUsage({ use, sessionId = null, response, claude } =
       if (expected == null) return hubUsageFallback(use, sessionId, response);
       if (!validRows(expected)) return null;
       const rows = claude?.finish(expected);
-      return rows ? { version: 1, provider: 'anthropic', sessionId, rows, ...(reportedCost != null ? { total_cost_usd: reportedCost } : {}) } : null;
+      // Billing evidence stays fail-closed, but the sanitized counts of every observed
+      // assistant message ride along so a partially reconciled turn is still observable.
+      const observedUsage = typeof claude?.observedRows === 'function' ? claude.observedRows() : [];
+      return rows ? { version: 1, provider: 'anthropic', sessionId, rows,
+        ...(observedUsage.length ? { observedUsage } : {}),
+        ...(reportedCost != null ? { total_cost_usd: reportedCost } : {}) } : null;
     }
     if (use === 'codex') {
       const expected = rowsOf(response);
@@ -396,7 +648,8 @@ export function nativeClaudeBillingUsage(result, collector) {
       rows = single.finish(expected);
     }
   }
-  return rows ? { version: 1, provider: 'anthropic', rows } : null;
+  const observedUsage = typeof collector?.observedRows === 'function' ? collector.observedRows() : [];
+  return rows ? { version: 1, provider: 'anthropic', rows, ...(observedUsage.length ? { observedUsage } : {}) } : null;
 }
 
 export function nativeGoogleBillingUsage(result) {
@@ -476,7 +729,10 @@ function extractTokensFromUpdates(updates, provider) {
   return latest ? { ...latest, models: [...models] } : null;
 }
 
-export function extractProviderUsage({ platform = null, use = null, event = null, response = null, billingUsage = null, updates = null } = {}) {
+// `observation: true` keeps the lenient leg alive: raw sanitized counts survive even when
+// strict normalization rejects the shape, and the last-resort branch below reports them
+// unpriced (costUsd null + unpricedReason) instead of dropping the observation entirely.
+export function extractProviderUsage({ platform = null, use = null, event = null, response = null, billingUsage = null, updates = null, observation = false } = {}) {
   try {
     const provider = normalizeProvider(platform || use || billingUsage?.provider);
     let updateUsdCost = null;
@@ -487,7 +743,7 @@ export function extractProviderUsage({ platform = null, use = null, event = null
       }
     }
 
-    const fromBilling = billingUsageToHubUsage(billingUsage || event?.billingUsage);
+    const fromBilling = billingUsageToHubUsage(billingUsage || event?.billingUsage, { observation });
     if (fromBilling) {
       const eventCost = extractReportedCostUsd(event) ?? extractReportedCostUsd(response) ?? updateUsdCost;
       const cost = fromBilling.cost ?? eventCost;
@@ -561,6 +817,14 @@ export function extractProviderUsage({ platform = null, use = null, event = null
     }
 
     if (reportedCost != null) return { cost: reportedCost, provider, models };
+
+    // 7) Last resort for the lenient leg: the upstream reported real counts but strict
+    //    normalization rejected the shape (partial / mismatch / missing breakdown). Keep
+    //    them, explicitly unpriced, rather than losing the observation.
+    if (observation) {
+      const lenient = observeTokenUsage(rawUsage, { provider });
+      if (lenient) return { ...lenient, provider, models };
+    }
     return null;
   } catch { return null; }
 }
