@@ -26,6 +26,7 @@ import { verifyDesign as defaultVerifyDesign } from './design-verify.mjs';
 import { designContractDigest } from './design-baseline.mjs';
 import { normalizeProjectPath } from './dag.mjs';
 import { ensureMirror } from './dag-mirror.mjs';
+import { recordVerifyTelemetry, sanitizeVerifyChildEnv } from './verify-budget.mjs';
 import { loadEnabledTiers } from './dag-tier.mjs';
 import { createCrossPlatformApproachChooser, NO_CROSS_PLATFORM_ROUTE, NO_CROSS_PLATFORM_SAME_TIER } from './dag-approach.mjs';
 import { dagAgentHost, dagEventType, dagPlatformRoute, dagRoute, dagRouteTarget, dagSource, isDagHostDetoured, readDagRules } from './dag-routing.mjs';
@@ -230,61 +231,115 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
 
 // 验证命令按项目类型探测（#448）：此前固定 npm test，非 Node 项目（tjfund 等 Python DAG）无法配置自己的验证。
 // 判据是项目根的确切构建文件，不做启发式猜测；都找不到时回退 npm test，保持既有行为。
-export function detectVerifyCommand(cwd) {
-  const has = name => existsSync(path.join(cwd, name));
-  if (has('package.json')) return { command: 'npm', args: ['test'], label: 'npm test' };
-  if (has('pyproject.toml') || has('pytest.ini') || has('tox.ini') || has('setup.cfg')) return { command: 'python3', args: ['-m', 'pytest', '-q'], label: 'python3 -m pytest -q' };
-  if (has('go.mod')) return { command: 'go', args: ['test', './...'], label: 'go test ./...' };
-  if (has('Cargo.toml')) return { command: 'cargo', args: ['test', '-q'], label: 'cargo test -q' };
-  return { command: 'npm', args: ['test'], label: 'npm test' };
+// 传入 budget 时执行 verify-budget 定档的分档命令（Spec §2.3）：V0 文档守卫 / V1 test:base / V2 敏感·UI / V3 全量，
+// 复合命令按 "&&" 拆成有序串行段；老分支 package.json 缺 test:base 脚本时回落 npm test（向后兼容不变量）。
+function packageJsonHasTestBase(cwd) {
+  try {
+    const pkg = JSON.parse(readFileSync(path.join(cwd, 'package.json'), 'utf8'));
+    const script = pkg?.scripts?.['test:base'];
+    return typeof script === 'string' && script.trim() !== '';
+  } catch {
+    return false;
+  }
 }
 
-export const defaultRunTests = (cwd, { timeoutMs = 20 * 60 * 1000 } = {}) => new Promise(resolve => {
+// 分档命令均为 npm/node 形态（无引号参数），按 "&&" 安全拆段。
+function parseVerifyCommandSegments(command) {
+  return String(command).split('&&').map(segment => segment.trim()).filter(Boolean).map(segment => {
+    const [cmd, ...args] = segment.split(/\s+/);
+    return { command: cmd, args, label: segment };
+  });
+}
+
+export function detectVerifyCommand(cwd, budget = null) {
+  const budgetCommand = String(budget?.command ?? '').trim();
+  if (budgetCommand) {
+    const command = budgetCommand.split('&&').map(segment => segment.trim())
+      .map(segment => (segment === 'npm run test:base' && !packageJsonHasTestBase(cwd)) ? 'npm test' : segment)
+      .join(' && ');
+    const segments = parseVerifyCommandSegments(command);
+    if (segments.length > 0) return { command: segments[0].command, args: segments[0].args, label: command, segments };
+  }
+  const has = name => existsSync(path.join(cwd, name));
+  const detected = has('package.json')
+    ? { command: 'npm', args: ['test'], label: 'npm test' }
+    : (has('pyproject.toml') || has('pytest.ini') || has('tox.ini') || has('setup.cfg'))
+      ? { command: 'python3', args: ['-m', 'pytest', '-q'], label: 'python3 -m pytest -q' }
+      : has('go.mod')
+        ? { command: 'go', args: ['test', './...'], label: 'go test ./...' }
+        : has('Cargo.toml')
+          ? { command: 'cargo', args: ['test', '-q'], label: 'cargo test -q' }
+          : { command: 'npm', args: ['test'], label: 'npm test' };
+  return { ...detected, segments: [detected] };
+}
+
+function formatVerifyOutcome({ label, exitCode, timedOut, signal, stdout, stderr }) {
+  const meta = timedOut && signal
+    ? `, timeout/signal=${signal}`
+    : timedOut
+      ? ', timeout'
+      : signal
+        ? `, signal=${signal}`
+        : '';
+  const header = `[verify] ${label} (exit=${exitCode}${meta})`;
+  const errClean = String(stderr ?? '').trim() ? verificationTail(String(stderr)).trimEnd() : '';
+  const outClean = String(stdout ?? '').trim() ? verificationTail(String(stdout)).trimEnd() : '';
+  const budget = Math.max(0, 2000 - header.length - 1);
+  let body = '';
+  if (errClean && outClean) {
+    const errHeader = '[stderr]\n';
+    const outHeader = '\n[stdout]\n';
+    const avail = Math.max(0, budget - errHeader.length - outHeader.length);
+    const minOut = Math.min(outClean.length, Math.floor(avail * 0.35));
+    const errAlloc = Math.min(errClean.length, Math.max(0, avail - minOut));
+    const outAlloc = Math.min(outClean.length, Math.max(0, avail - errAlloc));
+    body = `${errHeader}${errClean.slice(-errAlloc)}${outHeader}${outClean.slice(-outAlloc)}`;
+  } else if (errClean) {
+    const errHeader = '[stderr]\n';
+    body = `${errHeader}${errClean.slice(-Math.max(0, budget - errHeader.length))}`;
+  } else if (outClean) {
+    body = outClean.slice(-budget);
+  }
+  const tail = (body ? `${header}\n${body}` : header).slice(0, 2000);
+  return {
+    exitCode,
+    command: label,
+    ...(timedOut ? { timedOut: true } : {}),
+    ...(signal ? { signal } : {}),
+    tail,
+  };
+}
+
+// 验证执行（Spec §2.3）：支持 budget 分档命令（&& 段串行执行、首段失败即停），兼容无 budget 旧调用。
+// 子进程环境经 sanitizeVerifyChildEnv 净化——AGENT_AUTOLOOP_* 隔离键绝不暴露给测试子进程；保留临时 HOME 清理与工作区干净不变量。
+export const defaultRunTests = (cwd, { timeoutMs = 20 * 60 * 1000, budget = null, command: commandOpt = null } = {}) => new Promise(resolve => {
+  const detected = detectVerifyCommand(cwd, budget ?? (String(commandOpt ?? '').trim() ? { command: commandOpt } : null));
+  const segments = (Array.isArray(detected.segments) && detected.segments.length > 0) ? detected.segments : [detected];
   const home = mkdtempSync(path.join(tmpdir(), 'dag-test-home-'));
-  const { command, args, label } = detectVerifyCommand(cwd);
-  execFile(command, args, {
-    cwd, timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024,
-    env: { PATH: process.env.PATH || '/usr/bin:/bin', HOME: home, TMPDIR: tmpdir(), NODE_OPTIONS: '' },
-  }, (error, stdout, stderr) => {
+  const childEnv = { ...sanitizeVerifyChildEnv(process.env), HOME: home, TMPDIR: tmpdir(), NODE_OPTIONS: '' };
+  const deadline = Date.now() + timeoutMs;
+  let lastOutput = null;
+  let index = 0;
+  const finish = error => {
     rmSync(home, { recursive: true, force: true });
-    const exitCode = error ? (typeof error.code === 'number' ? error.code : 1) : 0;
     const timedOut = Boolean(error && (error.killed === true || error.code === 'ETIMEDOUT'));
     const signal = typeof error?.signal === 'string' && error.signal ? error.signal : null;
-    const meta = timedOut && signal
-      ? `, timeout/signal=${signal}`
-      : timedOut
-        ? ', timeout'
-        : signal
-          ? `, signal=${signal}`
-          : '';
-    const header = `[verify] ${label} (exit=${exitCode}${meta})`;
-    const errClean = String(stderr ?? '').trim() ? verificationTail(String(stderr)).trimEnd() : '';
-    const outClean = String(stdout ?? '').trim() ? verificationTail(String(stdout)).trimEnd() : '';
-    const budget = Math.max(0, 2000 - header.length - 1);
-    let body = '';
-    if (errClean && outClean) {
-      const errHeader = '[stderr]\n';
-      const outHeader = '\n[stdout]\n';
-      const avail = Math.max(0, budget - errHeader.length - outHeader.length);
-      const minOut = Math.min(outClean.length, Math.floor(avail * 0.35));
-      const errAlloc = Math.min(errClean.length, Math.max(0, avail - minOut));
-      const outAlloc = Math.min(outClean.length, Math.max(0, avail - errAlloc));
-      body = `${errHeader}${errClean.slice(-errAlloc)}${outHeader}${outClean.slice(-outAlloc)}`;
-    } else if (errClean) {
-      const errHeader = '[stderr]\n';
-      body = `${errHeader}${errClean.slice(-Math.max(0, budget - errHeader.length))}`;
-    } else if (outClean) {
-      body = outClean.slice(-budget);
-    }
-    const tail = (body ? `${header}\n${body}` : header).slice(0, 2000);
-    resolve({
-      exitCode,
-      command: label,
-      ...(timedOut ? { timedOut: true } : {}),
-      ...(signal ? { signal } : {}),
-      tail,
+    const exitCode = error ? (typeof error.code === 'number' ? error.code : 1) : 0;
+    resolve(formatVerifyOutcome({ label: detected.label, exitCode, timedOut, signal, stdout: lastOutput?.stdout, stderr: lastOutput?.stderr }));
+  };
+  const runNextSegment = () => {
+    const segment = segments[index];
+    execFile(segment.command, segment.args, {
+      cwd, timeout: Math.max(1000, deadline - Date.now()), maxBuffer: 32 * 1024 * 1024, env: childEnv,
+    }, (error, stdout, stderr) => {
+      lastOutput = { stdout, stderr };
+      if (error) return finish(error);
+      index += 1;
+      if (index < segments.length) return runNextSegment();
+      finish(null);
     });
-  });
+  };
+  runNextSegment();
 });
 
 // blocked 证据复查：从未派发（阻塞源是本地）且 Hub 可达 → 证据消失；已派发 → 以 Hub run 活性为证据，
@@ -421,12 +476,50 @@ export function mergeHubCards(state) {
   return [...byId.values()];
 }
 
-export async function createDagRuntime({ rootRun, config, store, request = hubRequest, gh, runTests = defaultRunTests, verifyDesign = defaultVerifyDesign, readToken, git, now = Date.now, chooseApproach = createCrossPlatformApproachChooser({ config }), sharedDeps = sharedDepsFor(config?.root), onVerifySettled = null } = {}) {
+// 控制器侧可选非阻塞验证耗时遥测（Spec §2.3）：0600 追加写、路径只位于控制面运行目录（绝不传给测试子进程），
+// 任何写盘失败静默吞掉，绝不阻塞验证/调度主链路；未配置路径时为 no-op。
+export function createVerifyTelemetryRecorder({ telemetryPath = null, rootRunId = null, now = Date.now } = {}) {
+  const target = String(telemetryPath ?? '').trim();
+  if (!target) return () => {};
+  return (opts = {}, result = {}) => {
+    try {
+      recordVerifyTelemetry({
+        telemetryPath: target,
+        entry: {
+          at: new Date(now()).toISOString(),
+          ...(rootRunId ? { rootRunId: String(rootRunId) } : {}),
+          verifyTier: String(opts?.verifyTier ?? ''),
+          command: String(opts?.command ?? opts?.budget?.command ?? ''),
+          exitCode: typeof result?.exitCode === 'number' ? result.exitCode : null,
+          durationMs: Number.isFinite(result?.durationMs) ? result.durationMs : null,
+        },
+      });
+    } catch { /* 遥测失败静默，绝不阻塞主链路 */ }
+  };
+}
+
+export async function createDagRuntime({ rootRun, config, store, request = hubRequest, gh, runTests = defaultRunTests, verifyDesign = defaultVerifyDesign, readToken, git, now = Date.now, chooseApproach = createCrossPlatformApproachChooser({ config }), sharedDeps = sharedDepsFor(config?.root), onVerifySettled = null, verifyTelemetryPath = null } = {}) {
   if (!rootRun.mirrorPath || !rootRun.baseCommit) throw new Error('DAG run 缺少控制器 mirror/base 快照，拒绝在 worker 可写仓库执行');
   const rt = createSlotRuntime({ project: rootRun.mirrorPath, gitDir: rootRun.mirrorPath, runId: rootRun.runId, ...(git ? { git } : {}), ...(sharedDeps ? { depsSource: sharedDeps.resolve } : {}) });
   await rt.ensureSlots();
   const adapter = gh || createGhAdapter({ cwd: rootRun.project });
-  const publisher = createPublisher({ store, rootRunId: rootRun.runId, rt, gh: adapter, runTests, verifyDesign, baseRef: `refs/heads/${rootRun.baseBranch}`, readToken });
+  // 验证耗时遥测（可选接入）：包裹 runTests 记录分档命令与耗时，不改变 onVerifySettled 等既有回调语义。
+  const recordVerifyTelemetryEntry = createVerifyTelemetryRecorder({
+    telemetryPath: String(verifyTelemetryPath || config?.verifyTelemetryPath || '').trim() || null,
+    rootRunId: rootRun?.runId, now,
+  });
+  const observedRunTests = async (worktree, opts = {}) => {
+    const started = Date.now();
+    try {
+      const result = await runTests(worktree, opts);
+      recordVerifyTelemetryEntry(opts, { exitCode: result?.exitCode ?? null, durationMs: Date.now() - started });
+      return result;
+    } catch (error) {
+      recordVerifyTelemetryEntry(opts, { exitCode: null, durationMs: Date.now() - started });
+      throw error;
+    }
+  };
+  const publisher = createPublisher({ store, rootRunId: rootRun.runId, rt, gh: adapter, runTests: observedRunTests, verifyDesign, baseRef: `refs/heads/${rootRun.baseBranch}`, readToken });
   const hub = createHubAdapter({ config, request, project: rootRun.project });
   const baseRef = rootRun.baseBranch ? `refs/heads/${rootRun.baseBranch}` : 'origin/main';
   const cards = createDagCardChannel({ config, request });

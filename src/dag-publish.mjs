@@ -11,6 +11,10 @@ import { assertNodeDesignSnapshot, designContractDigest } from './design-baselin
 import { buildWorktreeTree, worktreeChanges } from './git-safe.mjs';
 import { dagReviewHolder } from './review-claim.mjs';
 import { validateDesignEvidence } from './design-verify.mjs';
+import {
+  resolveVerifyBudget, computeEnvContractDigest, computeVerifyCacheKey, verifyCacheFileName,
+  verifyCacheEntryMatches, clearVerifyCache, formatVerifiedSummary, recordVerifyTelemetry,
+} from './verify-budget.mjs';
 
 export class PublishError extends Error {
   constructor(message, code = 'PUBLISH_ERROR') { super(message); this.name = 'PublishError'; this.code = code; }
@@ -85,7 +89,7 @@ const parseStatus = out => {
   return files;
 };
 
-export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesign, baseRef = 'origin/main', readToken = defaultGhToken } = {}) {
+export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesign, baseRef = 'origin/main', readToken = defaultGhToken, verifyTelemetryPath = null } = {}) {
   const need = (actions, why) => {
     const root = store.getRun(rootRunId); // 读取时已校验快照 digest，被篡改直接抛错
     const allowed = root.authorizationSnapshot.allowedActions;
@@ -126,8 +130,51 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
     } catch { /* 缓存不可用时下次实跑，不影响本次测试结果。 */ }
     finally { if (temporary) rmSync(temporary, { recursive: true, force: true }); }
   };
+  // 精确 (commit, verifyTier, envContractDigest) 三元组验证缓存（Spec §2.3）：与旧 <commit>.json 测试缓存并存，
+  // 按 key 精确定位文件，绝无跨档包含；命中与否以 verifyCacheEntryMatches 全等为准。
+  const verifyCacheDirectory = (root, nodeId) => path.join(store.directory, 'test-results', root.runId, nodeId);
+  const readVerifyCache = (root, nodeId, key, expect) => {
+    if (!readTestCache(root, nodeId, expect.commit)) return null;
+    try {
+      const file = path.join(verifyCacheDirectory(root, nodeId), verifyCacheFileName(key));
+      const entry = JSON.parse(readFileSync(file, 'utf8'));
+      return verifyCacheEntryMatches(entry, expect) ? entry : null;
+    } catch { return null; }
+  };
+  const writeVerifyCache = (root, nodeId, key, entry) => {
+    const directory = verifyCacheDirectory(root, nodeId);
+    const file = path.join(directory, verifyCacheFileName(key));
+    let temporary;
+    try {
+      mkdirSync(directory, { recursive: true });
+      temporary = mkdtempSync(path.join(directory, '.pending-'));
+      const record = path.join(temporary, 'result.json');
+      writeFileSync(record, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+      renameSync(record, file);
+    } catch { /* 缓存不可用时下次实跑，不影响本次测试结果。 */ }
+    finally { if (temporary) rmSync(temporary, { recursive: true, force: true }); }
+  };
   // worker 可能先 git commit：scope 必须同时覆盖未提交状态和 base..HEAD 已提交差异。
   const committed = async (cwd, base) => String(await rt.git(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--name-only', '-z', base, 'HEAD']) ?? '').split('\0').filter(Boolean);
+  // 验证档定档依据：显式传入优先，其次 union(声明文件, 实际改动文件) 取最高风险档——绝不允许仅按声明降档。
+  // changedFiles/declaredFiles 均未传时从 git 现取 base..HEAD+工作区差异，兼容旧调用方。
+  const budgetFor = async ({ nodeId, worktree, commit, declaredFiles, changedFiles, verifyBudget, base }) => {
+    if (verifyBudget && typeof verifyBudget === 'object') return verifyBudget;
+    let actual = Array.isArray(changedFiles) ? [...changedFiles] : null;
+    if (!actual) {
+      const sha = COMMIT_SHA.test(String(commit ?? '')) ? String(commit) : '';
+      const baseCommit = COMMIT_SHA.test(String(base ?? ''))
+        ? String(await rt.git(worktree, ['rev-parse', '--verify', `${String(base)}^{commit}`]).catch(() => '')).trim()
+        : '';
+      if (sha && baseCommit) actual = [...new Set([...await committed(worktree, baseCommit), ...(await changed(worktree)).map(normalizeProjectPath)])];
+      else if (sha) actual = String(await rt.git(worktree, ['diff', '--no-ext-diff', '--no-textconv', '--name-only', '-z', `${sha}^`, sha]).catch(() => '') ?? '').split('\0').filter(Boolean);
+      else actual = await changed(worktree);
+    }
+    const declared = Array.isArray(declaredFiles) ? declaredFiles : (store.getRun(rootRunId).nodes || []).find(item => item.id === nodeId)?.contract?.files ?? [];
+    let packageJson = null;
+    try { packageJson = JSON.parse(readFileSync(path.join(worktree, 'package.json'), 'utf8')); } catch { packageJson = null; }
+    return resolveVerifyBudget({ declaredFiles: declared, actualChangedFiles: actual, packageJson, repoRoot: worktree });
+  };
   const nodeOf = (root, nodeId) => {
     const node = (root.nodes || []).find(item => item.id === nodeId);
     if (!node) throw new PublishError(`节点 ${nodeId} 不在快照中`, 'UNKNOWN_NODE');
@@ -294,7 +341,14 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
       if (!prUrl) prUrl = await gh.createPr({ branch, title: `${nodeId} (${root.runId})`, base: root.baseBranch });
       store.registerPr(root.runId, nodeId, prUrl);
       await closeSuperseded(root.runId, nodeId, prUrl);
-      return { prUrl, commit, outOfScope: outside, ...(warnings.length ? { warnings } : {}) };
+      // changedFiles：baseCommit..HEAD 已提交差异 + 本次提交内容（新建提交路径工作区仍脏），排序去重后回传，
+      // 供 verify 定档与审阅摘要复用；新建/复用/复用 PR 三条路径语义一致且幂等。
+      // 不并入 scopeGuard 硬拦文件：它们本就无法成为 PR，回传只会让审阅摘要多出不可发布路径。
+      const changedFiles = [...new Set([
+        ...await committed(worktree, baseCommit),
+        ...uncommittedFiles.filter(file => !sensitive.includes(file)).map(normalizeProjectPath),
+      ])].sort();
+      return { prUrl, commit, changedFiles, outOfScope: outside, ...(warnings.length ? { warnings } : {}) };
     },
 
     // 变基/强推后的 PR head 往往只存在于远端（worker 在自己仓库提交后强推），
@@ -323,11 +377,20 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
       return head;
     },
 
-    async verify({ nodeId, worktree, commit }) {
+    async verify({ nodeId, worktree, commit, changedFiles: changedFilesArg, declaredFiles, verifyBudget, allowCache = true, base }) {
       const root = need(['run-tests'], 'verify');
+      const startedAt = Date.now();
       const before = (await changed(worktree)).sort().join('\n');
       const cacheable = await cleanTestCommit(worktree, commit, before);
-      const cachedTests = cacheable ? readTestCache(root, nodeId, commit) : null;
+      // 精确三元组 (commit, verifyTier, envContractDigest) 验证缓存：union(声明, 实际) 定档，
+      // 全等才命中；命中仅限干净工作区，绝无跨档包含。allowCache=false 时强制实跑。
+      const budget = await budgetFor({ nodeId, worktree, commit, declaredFiles, changedFiles: changedFilesArg, verifyBudget, base });
+      const envContractDigest = computeEnvContractDigest({ repoRoot: worktree });
+      const verifyKey = COMMIT_SHA.test(String(commit ?? ''))
+        ? computeVerifyCacheKey({ commit: String(commit), verifyTier: budget.verifyTier, envContractDigest }) : null;
+      const verifyExpect = { commit: String(commit ?? ''), verifyTier: budget.verifyTier, envContractDigest };
+      let cachedEntry = cacheable && allowCache && verifyKey ? readVerifyCache(root, nodeId, verifyKey, verifyExpect) : null;
+      const cachedTests = cachedEntry?.tests ?? null;
       // 强制实跑前淘汰旧通过记录，失败或中断后不能回到过时的成功结果。
       if (!cachedTests && COMMIT_SHA.test(commit || '')) {
         try { rmSync(testCacheFile(root, nodeId, commit), { force: true }); }
@@ -335,17 +398,34 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
           // 路径结构损坏本就无法命中缓存；保留损坏路径，仍执行测试。
           if (!['ERR_FS_EISDIR', 'EISDIR', 'ENOTDIR'].includes(error.code)) throw error;
         }
+        // rmSync-before-run：非命中实跑前先精确清掉目标三元组旧成功缓存，失败后不得残留可复用记录。
+        if (verifyKey) {
+          try { clearVerifyCache(verifyCacheDirectory(root, nodeId), verifyKey); }
+          catch (error) {
+            if (!['ERR_FS_EISDIR', 'EISDIR', 'ENOTDIR'].includes(error.code)) throw error;
+          }
+        }
       }
-      const tests = cachedTests ?? await runTests(worktree);
+      const tests = cachedTests ?? await runTests(worktree, { verifyTier: budget.verifyTier, command: budget.command, budget, envContractDigest, changedFiles: budget.changedFiles });
       if (!cachedTests && cacheable && tests.exitCode === 0
         && await cleanTestCommit(worktree, commit, (await changed(worktree)).join('\n'))) {
         writeTestCache(root, nodeId, commit, tests);
+        // 实跑通过且工作区仍干净，才原子写精确三元组缓存。
+        if (allowCache && verifyKey) writeVerifyCache(root, nodeId, verifyKey, { ...verifyExpect, tests, changedFiles: budget.changedFiles, verifiedAt: new Date().toISOString() });
       }
       const node = nodeOf(root, nodeId);
       const design = assertNodeDesignSnapshot(root, node).design;
+      // 验证摘要六项固定字段：定档命令、三元组与实跑文件清单，供审阅提示词只读注入。
+      const verifiedAt = cachedEntry?.verifiedAt || new Date().toISOString();
+      const verifyMeta = {
+        verifyTier: budget.verifyTier, command: budget.command, envContractDigest,
+        changedFiles: [...new Set((budget.changedFiles || []).map(normalizeProjectPath))].sort(),
+        cached: cachedTests !== null, durationMs: Date.now() - startedAt, verifiedAt,
+        verifiedSummary: formatVerifiedSummary({ commit: String(commit ?? ''), verifyTier: budget.verifyTier, command: budget.command, changedFiles: budget.changedFiles, envContractDigest, verifiedAt }),
+      };
       if (!design || tests.exitCode !== 0) {
         const after = (await changed(worktree)).sort().join('\n');
-        return { tests, slotStateChanged: before !== after, nodeId, ok: tests.exitCode === 0,
+        return { tests, slotStateChanged: before !== after, nodeId, ok: tests.exitCode === 0, ...verifyMeta,
           ...(design ? { designStatus: 'not-run' } : {}),
           designConformance: design ? false : null, designEvidenceIdentity: null };
       }
@@ -381,7 +461,7 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
       // 无证据、身份错位或部分 captures 属于设施故障；checks/deviations 才是实现返工。
       if (issue?.kind === 'incomplete') throw facilityError({ message: issue.message, status: 'incomplete' });
       return {
-        tests, slotStateChanged: before !== after, nodeId, ok: tests.exitCode === 0,
+        tests, slotStateChanged: before !== after, nodeId, ok: tests.exitCode === 0, ...verifyMeta,
         designStatus, designEvidence: evidence, designEvidenceCache: cacheState,
         designConformance: !issue && designStatus === 'pass',
         designEvidenceIdentity: evidenceIdentity(evidence, designStatus),

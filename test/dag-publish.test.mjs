@@ -13,6 +13,7 @@ import { ensureMirror } from '../src/dag-mirror.mjs';
 import { makeRepo, sh } from './helpers-git.mjs';
 import { dagReviewHolder } from '../src/review-claim.mjs';
 import { verifyDesign as verifyDesignModule } from '../src/design-verify.mjs';
+import { computeEnvContractDigest, computeVerifyCacheKey, verifyCacheFileName, resolveVerifyBudget } from '../src/verify-budget.mjs';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const node = (id, files) => ({ id, depends_on: [], contract: { files } });
@@ -808,4 +809,119 @@ test('conformance merge：缺失/跨 SHA 代码审阅、缺设计结论都拒绝
   const merged = await t.pub.merge({ ...input, codeReviewAccepted: true, codeReviewEvidence: review, designConformance: true });
   assert.ok(merged.mergeCommit);
   assert.deepEqual(t.gh.merged, [pr.prUrl]);
+});
+
+// ---- verify-budget 发布器层：commitPr().changedFiles 与精确三元组缓存契约（Spec §2.3）----
+
+test('commitPr：回传排序去重的 changedFiles；新建提交与复用已有提交/PR 均准确', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'export const a = 1;\n');
+  const first = await t.pub.commitPr(t.ctx);
+  assert.deepEqual(first.changedFiles, ['src/a.mjs'], '新建提交须回传 base..HEAD 真实改动文件');
+  // 复用路径：同分支重推、复用已有 PR，changedFiles 必须一致且不破坏幂等。
+  const again = await t.pub.commitPr(t.ctx);
+  assert.deepEqual(again.changedFiles, ['src/a.mjs']);
+  assert.equal(again.commit, first.commit);
+  assert.equal(t.gh.prs.size, 1, 'PR 复用');
+  // 追加第二个改动文件后 changedFiles 累积且排序去重。
+  t.write('src/a.mjs', 'export const a = 2;\n');
+  t.write('src/b.mjs', 'export const b = 1;\n');
+  const next = await t.pub.commitPr({ ...t.ctx, branch: 'feat/a-att2' });
+  assert.deepEqual(next.changedFiles, ['src/a.mjs', 'src/b.mjs'], 'changedFiles 排序去重');
+});
+
+test('verify：成功结果附带 verifyTier/command/envContractDigest/changedFiles/cached/durationMs/verifiedAt/verifiedSummary', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'x\n'); const pr = await t.pub.commitPr(t.ctx);
+  const ver = await t.pub.verify({ ...t.ctx, commit: pr.commit });
+  assert.equal(ver.verifyTier, 'V1', 'src/a.mjs 普通文件归 V1 档');
+  assert.equal(typeof ver.command, 'string');
+  assert.equal(ver.envContractDigest, computeEnvContractDigest({ repoRoot: t.ctx.worktree }));
+  assert.deepEqual(ver.changedFiles, ['src/a.mjs']);
+  assert.equal(ver.cached, false, '首次实跑不得标记命中缓存');
+  assert.equal(typeof ver.durationMs, 'number');
+  assert.equal(typeof ver.verifiedAt, 'string');
+  const summary = JSON.parse(ver.verifiedSummary);
+  assert.deepEqual(Object.keys(summary).sort(), ['changedFiles', 'command', 'commit', 'envContractDigest', 'verifiedAt', 'verifyTier']);
+  assert.equal(summary.commit, pr.commit);
+  assert.equal(summary.verifyTier, 'V1');
+  assert.deepEqual(summary.changedFiles, ['src/a.mjs']);
+});
+
+test('verify：精确 (commit, verifyTier, envContractDigest) 三元组缓存命中，新 publisher 复用', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'first\n'); const pr = await t.pub.commitPr(t.ctx);
+  const first = await t.pub.verify({ ...t.ctx, commit: pr.commit });
+  assert.equal(first.cached, false);
+  const cached = await createPublisher(t.publisherOptions).verify({ ...t.ctx, commit: pr.commit });
+  assert.equal(cached.cached, true, '同三元组须命中缓存');
+  assert.equal(t.tests.length, 1, '命中缓存不得再调用 runTests');
+  assert.deepEqual(cached.tests, first.tests);
+});
+
+test('verify：envContractDigest 变化（改 package.json）使同 commit 缓存失效', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'clean\n'); const pr = await t.pub.commitPr(t.ctx);
+  await t.pub.verify({ ...t.ctx, commit: pr.commit });
+  assert.equal(t.tests.length, 1);
+  // 改动 env 契约输入（package.json）后，即使 commit/verifyTier 不变，envContractDigest 变化必须重跑。
+  t.write('package.json', JSON.stringify({ name: 'mutated', scripts: {} }, null, 2));
+  await t.pub.commitPr({ ...t.ctx, branch: 'feat/a-att2' }); // 产生新 commit 提交 package.json，但用显式 verifyBudget 固定档位
+  const mutatedDigest = computeEnvContractDigest({ repoRoot: t.ctx.worktree });
+  const result = await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: { verifyTier: 'V1', command: 'npm test', changedFiles: ['src/a.mjs'], reasons: [], failClosed: false } });
+  assert.equal(result.envContractDigest, mutatedDigest, 'env 摘要须反映变更后环境');
+  assert.equal(t.tests.length, 2, 'env 变更须强制重跑，不得复用旧缓存');
+  assert.equal(result.cached, false);
+});
+
+test('verify：严禁跨档复用——同 commit 在 V1/V2 档位下各自独立缓存，互不命中', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'clean\n'); const pr = await t.pub.commitPr(t.ctx);
+  const v1Budget = { verifyTier: 'V1', command: 'npm test', changedFiles: ['src/a.mjs'], reasons: [], failClosed: false };
+  const v2Budget = { verifyTier: 'V2', command: 'npm test && node test/browser.spec.mjs', changedFiles: ['public/app.mjs'], reasons: ['v2-ui-file:public/app.mjs'], failClosed: false };
+  const first = await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: v1Budget });
+  assert.equal(first.verifyTier, 'V1');
+  assert.equal(first.cached, false);
+  assert.equal(t.tests.length, 1);
+  // 同 commit 换 V2 档：必须实跑，不得拿 V1 缓存当 V2 用。
+  const second = await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: v2Budget });
+  assert.equal(second.verifyTier, 'V2');
+  assert.equal(second.cached, false, 'V2 不得复用 V1 缓存');
+  assert.equal(t.tests.length, 2, '跨档必须实跑');
+  // 回到 V1：仍可命中它自己的缓存（键不同但三元组全等）。
+  const back = await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: v1Budget });
+  assert.equal(back.verifyTier, 'V1');
+  assert.equal(back.cached, true, 'V1 自己的缓存可复用');
+  assert.equal(t.tests.length, 2, 'V1 复用不增 runTests');
+});
+
+test('verify：rmSync-before-run——非命中实跑前清除旧成功缓存，失败不残留可复用记录', async () => {
+  let exitCode = 0;
+  const t = await boot({ testRunner: async () => ({ exitCode }) });
+  t.write('src/a.mjs', 'clean\n'); const pr = await t.pub.commitPr(t.ctx);
+  const budget = { verifyTier: 'V1', command: 'npm test', changedFiles: ['src/a.mjs'], reasons: [], failClosed: false };
+  await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: budget });
+  assert.equal(t.tests.length, 1);
+  // 制造脏工作区并让测试失败：强制实跑前必须 rmSync 清掉旧成功缓存，失败后不得留下可复用记录。
+  t.write('untracked.txt', 'dirty\n'); exitCode = 1;
+  const failed = await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: budget });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.cached, false, '失败不得标记缓存命中');
+  rmSync(path.join(t.ctx.worktree, 'untracked.txt'));
+  exitCode = 0;
+  await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: budget });
+  assert.equal(t.tests.length, 3, '失败后恢复干净不得复用失败前的旧成功缓存，必须实跑');
+});
+
+test('verify：脏工作区（未提交改动）不命中缓存，须实跑', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'clean\n'); const pr = await t.pub.commitPr(t.ctx);
+  const budget = { verifyTier: 'V1', command: 'npm test', changedFiles: ['src/a.mjs'], reasons: [], failClosed: false };
+  await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: budget });
+  assert.equal(t.tests.length, 1);
+  // 工作区变脏：不满足干净工作区前提，必须实跑且不落成功缓存。
+  t.write('src/a.mjs', 'dirty\n');
+  const dirty = await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: budget });
+  assert.equal(dirty.cached, false, '脏工作区不得命中缓存');
+  assert.equal(t.tests.length, 2, '脏工作区必须实跑');
 });
