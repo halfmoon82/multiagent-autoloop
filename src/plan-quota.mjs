@@ -2,7 +2,7 @@
 // 注意：本模块涉及的上游返回结构为合成模拟约定，未用官方套餐账号实测。
 // 测试一律注入假的 query/discover/now，不访问真实服务商地址或真实 CLI。
 
-import { discoverAccounts } from './plan-quota-accounts.mjs';
+import { createAccountIdentity, discoverAccounts } from './plan-quota-accounts.mjs';
 import { queryQuota } from './plan-quota-query.mjs';
 import { QuotaError } from './plan-quota-providers.mjs';
 
@@ -43,6 +43,7 @@ export function createPlanQuotaService(config, {
 } = {}) {
   // account.id → entry
   const state = new Map();
+  const identity = createAccountIdentity();
 
   // 取（并按需创建）某账号的条目。
   const entryFor = (account) => {
@@ -57,7 +58,7 @@ export function createPlanQuotaService(config, {
   // 重新发现账号，并丢掉已经不在发现结果里的条目
   // （这样改成按量后再改回来，不会残留旧值）。只读本地文件，很便宜。
   const reconcile = () => {
-    const found = discover(config, { env });
+    const found = discover(config, { env, identity });
     const accounts = Array.isArray(found) ? found : [];
     const alive = new Set();
     for (const account of accounts) {

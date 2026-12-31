@@ -3,7 +3,7 @@
 // 真实字段若有出入，以实测为准再调整。
 // 测试一律使用临时目录与显式 env 对象，不访问真实服务商地址或真实 CLI。
 import { existsSync, readFileSync } from 'node:fs';
-import { createHmac, randomBytes } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { PROVIDERS, recognizeService, normalizeHost } from './plan-quota-providers.mjs';
@@ -23,9 +23,16 @@ const readJson = (file) => {
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-// 标识仅用于进程内缓存；随机密钥避免公开的无盐凭据摘要。
-const identityKey = randomBytes(32);
-const accountIdentity = (value) => createHmac('sha256', identityKey).update(String(value)).digest('hex');
+// 只为当前发现的账号保留进程内随机标识，不保存凭据摘要。
+export function createAccountIdentity() {
+  const ids = new Map();
+  const identity = value => {
+    if (!ids.has(value)) ids.set(value, randomUUID());
+    return ids.get(value);
+  };
+  identity.retain = used => { for (const value of ids.keys()) if (!used.has(value)) ids.delete(value); };
+  return identity;
+}
 
 // 程序名：取 basename、去 .exe、转小写；拿不到返回空串。
 const baseName = (value) => {
@@ -134,7 +141,7 @@ function providerSection(sections, name) {
 // ---------- 主入口 ----------
 
 // 从本机配置发现套餐账号。任何文件缺失或损坏都当空处理，不抛错。
-export function discoverAccounts({ root, rulesFile } = {}, { env = process.env } = {}) {
+export function discoverAccounts({ root, rulesFile } = {}, { env = process.env, identity = createAccountIdentity() } = {}) {
   const home = trimmedString(env.HOME) || os.homedir();
   const billing = billingOf(root);
 
@@ -153,6 +160,8 @@ export function discoverAccounts({ root, rulesFile } = {}, { env = process.env }
   const byId = new Map();
   const blocked = new Set(); // 按量且能识别出 http 服务商的账号 id：不再从环境变量补一行
   const unknownKeys = new Set();
+  const seenIdentities = new Set();
+  const accountIdentity = value => { seenIdentities.add(value); return identity(value); };
 
   const push = (spec) => {
     const account = {
@@ -175,7 +184,7 @@ export function discoverAccounts({ root, rulesFile } = {}, { env = process.env }
     rows.push(account);
   };
 
-  // 账号 id：providerId 为空用 unknown:host/tool；有 key 用 key 摘要；cli 用 'cli'；其余 'none'。
+  // 账号 id：有 key 使用随机标识；cli 用 'cli'；其余按服务与状态区分。
   function idFor(spec) {
     if (!spec.providerId) return `unknown:${spec.serviceHost || spec.toolId}`;
     if (spec.key) return `${spec.providerId}:${accountIdentity(spec.key)}`;
@@ -334,7 +343,9 @@ export function discoverAccounts({ root, rulesFile } = {}, { env = process.env }
     }));
   }
 
-  return rows.filter(row => !row.key || !unknownKeys.has(accountIdentity(row.key)));
+  const result = rows.filter(row => !row.key || !unknownKeys.has(accountIdentity(row.key)));
+  identity.retain?.(seenIdentities);
+  return result;
 }
 
 export default discoverAccounts;

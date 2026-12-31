@@ -4,14 +4,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { discoverAccounts } from '../src/plan-quota-accounts.mjs';
+import { createAccountIdentity, discoverAccounts } from '../src/plan-quota-accounts.mjs';
 
 const KIMI = 'https://api.kimi.com/coding/v1';
 let seq = 0;
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pqa-test-'));
 
 // 造一个临时 HOME/root：目录、config.toml、auth.json、settings.json、.credentials.json、rules、billing。
-function run({ toml, auth, claude, cred, agents = {}, billing = {}, env = {} } = {}) {
+function run({ toml, auth, claude, cred, agents = {}, billing = {}, env = {}, identity } = {}) {
   const home = path.join(base, `h${seq++}`);
   fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
   fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
@@ -22,7 +22,7 @@ function run({ toml, auth, claude, cred, agents = {}, billing = {}, env = {} } =
   if (cred !== undefined) write('/.claude/.credentials.json', cred);
   write('/rules.json', { agents });
   write('/platform-models.json', { billingByPlatform: billing });
-  return discoverAccounts({ root: home, rulesFile: path.join(home, 'rules.json') }, { env: { HOME: home, ...env } });
+  return discoverAccounts({ root: home, rulesFile: path.join(home, 'rules.json') }, { env: { HOME: home, ...env }, identity });
 }
 
 // 只留便于断言的四列。
@@ -63,7 +63,7 @@ test('Codex 只有 API key 且档位未知：不算套餐，跳过', () => {
 test('Codex 有 tokens：即使只有 API key 也按套餐登录，id 带 account_id 摘要', () => {
   const rows = run({ toml: '', auth: { OPENAI_API_KEY: 'sk', tokens: { account_id: 'acct-1' } } });
   assert.deepEqual(view(rows), [['openai', 'codex', 'query', null]]);
-  assert.match(rows[0].id, /^openai:cli[0-9a-f]{64}$/);
+  assert.match(rows[0].id, /^openai:cli[0-9a-f-]{36}$/);
 });
 
 test('Codex 接 Kimi：自定义地址认出套餐，有 key 即可查询', () => {
@@ -78,15 +78,18 @@ test('Codex 接中转地址但无 key：no-credential', () => {
 });
 
 test('Codex+Claude 同 key：合并成一行，tools 按出现顺序', () => {
+  const identity = createAccountIdentity();
   const rows = run({
     toml: customToml(KIMI),
     claude: { ANTHROPIC_BASE_URL: 'https://api.kimi.com/coding/', ANTHROPIC_AUTH_TOKEN: 'kk' },
-    env: { K1: 'kk', KIMI_API_KEY: 'kk' },
+    env: { K1: 'kk', KIMI_API_KEY: 'kk' }, identity,
   });
   assert.deepEqual(view(rows), [['kimi', 'codex+claude', 'query', 'api.kimi.com']]);
   assert.ok(!rows[0].id.includes('kk'), 'id 不得包含明文 key');
-  assert.match(rows[0].id, /^kimi:[0-9a-f]{64}$/);
-  assert.equal(run({ toml: customToml(KIMI), env: { K1: 'kk' } })[0].id, rows[0].id);
+  assert.match(rows[0].id, /^kimi:[0-9a-f-]{36}$/);
+  assert.equal(run({ toml: customToml(KIMI), env: { K1: 'kk' }, identity })[0].id, rows[0].id);
+  run({ identity });
+  assert.notEqual(run({ toml: customToml(KIMI), env: { K1: 'kk' }, identity })[0].id, rows[0].id);
 });
 
 test('Codex+Claude 不同 key：两行不合并', () => {
