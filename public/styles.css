@@ -539,3 +539,15 @@ html:not([data-shell="harmony"]) .session-select small.mission-hit{color:#157a65
   .context-ring-pct{font-size:6px}
   .context-usage-popover{right:-6px;width:min(300px,calc(100vw - 20px))}
 }
+
+/* 套餐余量（设计稿 docs/2026-12-25-platform-balance-design.html） */
+.plan-quota-head,.plan-quota-row{display:flex;justify-content:space-between;align-items:flex-start;gap:12px 16px;padding:15px 20px;border-bottom:1px solid var(--line)}
+.plan-quota-head{align-items:center}.plan-quota-row:last-child{border-bottom:0}
+.plan-quota-info{flex:1 1 130px;min-width:0;overflow-wrap:anywhere}.plan-quota-name{font-size:14px;font-weight:600}
+.plan-quota-meta{display:block;margin-top:4px;color:var(--muted);font-size:12px;line-height:1.5}
+.plan-quota-periods{display:grid;gap:10px;font-size:12px;width:210px;flex-shrink:0}
+.plan-quota-line{display:flex;justify-content:space-between;gap:8px}.plan-quota-line b{font-variant-numeric:tabular-nums}
+.plan-quota-bar{height:6px;margin-top:5px;border-radius:3px;background:#e9eeeb;overflow:hidden}.plan-quota-bar i{display:block;height:100%;background:var(--accent)}
+.plan-quota-side{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px}.plan-quota-side a{text-decoration:none}
+.plan-quota-status{border-radius:20px;padding:4px 9px;background:#fff3df;color:#a55b12;font-size:12px;white-space:nowrap}
+@media(max-width:480px){.plan-quota-row{flex-wrap:wrap}.plan-quota-periods{width:150px}}

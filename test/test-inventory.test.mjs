@@ -165,7 +165,7 @@ test('真实仓库只读盘点覆盖全部单测、2 个发布烟测与 19+ 浏�
   assert.ok(report.summary.unitTotal >= 400, `应盘点到 400+ 单测，实际 ${report.summary.unitTotal}`);
   assert.equal(report.summary.releaseUnitTotal, 2);
   assert.equal(report.summary.baseUnitTotal + report.summary.releaseUnitTotal, report.summary.unitTotal);
-  assert.equal(report.summary.browserOwnership.wiredDirect, 19);
+  assert.equal(report.summary.browserOwnership.wiredDirect, 20);
 
   const specByPath = new Map(report.browserSpecs.map(s => [s.path, s]));
   assert.equal(specByPath.get('test/browser-overview.spec.mjs')?.ownership, 'wired-via-import');
@@ -211,7 +211,7 @@ test('真实仓库只读盘点覆盖全部单测、2 个发布烟测与 19+ 浏�
   assert.equal(cli.status, 0, cli.stderr || cli.error?.message);
   const parsed = JSON.parse(cli.stdout);
   assert.equal(parsed.summary.unitTotal, report.summary.unitTotal);
-  assert.equal(parsed.summary.browserOwnership.wiredDirect, 19);
+  assert.equal(parsed.summary.browserOwnership.wiredDirect, 20);
   const nbSmoke = parsed.unitTests.find(t => t.path === 'test/notebooklm-release.test.mjs');
   assert.equal(nbSmoke?.dimensions.flakinessFailureRate.riskSignals.includes('browser-chromium'), false);
 
