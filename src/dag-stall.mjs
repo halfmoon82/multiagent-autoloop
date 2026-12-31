@@ -463,6 +463,28 @@ export function normalizeFailureReason(raw) {
     .slice(0, 240);
 }
 
+// Spec §2.4（#1590）：结构化瞬态字段优先——验证回执明确 timedOut===true 或带 signal 时，
+// 归一为与 tail/summary 文本（耗时、pid、槽位路径噪声）无关的稳定瞬态签名，防止瞬态超时
+// 在 stall 汇总、唤醒与连续同错判断中被普通文本误导或误归为无关错误；
+// 严格口径与 dag-approach 的 isTransientFailure 对齐（timedOut===true || 非空 signal，不扩大到普通 exitCode）。
+function transientFailureOf(verifyObj) {
+  if (!verifyObj || typeof verifyObj !== 'object') return null;
+  const timedOut = verifyObj.timedOut === true;
+  const rawSignal = typeof verifyObj.signal === 'string' ? verifyObj.signal.trim() : '';
+  const signal = rawSignal ? rawSignal.toLowerCase().replace(/[^a-z0-9+-]/g, '') : '';
+  if (!timedOut && !signal) return null;
+  const parts = [];
+  if (timedOut) parts.push('timeout');
+  if (signal) parts.push(`signal:${signal}`);
+  const desc = [timedOut ? 'timedOut' : null, rawSignal ? `signal=${rawSignal}` : null].filter(Boolean).join('+');
+  return {
+    kind: 'verify',
+    signature: `verify:transient:${parts.join('+')}`.slice(0, 240),
+    label: `verify 瞬态失败（${desc}）`,
+    cases: [],
+  };
+}
+
 // 失败签名归一：优先提取 verify 失败用例集合（排序去重，忽略顺序与耗时），其次归一 worker 回执或报错原因。
 export function normalizeFailureSignature({ verifyResult = null, tests = null, reason = null, error = null } = {}) {
   const verifyObj = verifyResult || tests || null;
@@ -471,6 +493,11 @@ export function normalizeFailureSignature({ verifyResult = null, tests = null, r
     && (verifyObj.ok === false || (Number.isInteger(verifyObj.exitCode) && verifyObj.exitCode !== 0)
       || (Array.isArray(verifyObj.failedTests) && verifyObj.failedTests.length > 0)),
   );
+  // 结构化瞬态优先：timedOut/signal 明确时走稳定瞬态签名，不再被失败用例或文本签名分流。
+  if (verifyFailed) {
+    const transient = transientFailureOf(verifyObj);
+    if (transient) return transient;
+  }
   const cases = verifyFailed
     ? extractVerifyFailedCases(verifyObj)
     : extractVerifyFailedCases(String(reason || error || ''));
@@ -689,8 +716,11 @@ export function findDagStalls(runs, { now = Date.now(), thresholdMs = STALL_THRE
     for (const [nodeId, node] of Object.entries(run.publish?.nodes || {})) {
       if (!node?.lastError || !Number.isFinite(node.errorSince)) continue;
       if (now - node.errorSince < thresholdMs) continue;
+      // Spec §2.4（#1590）：结构化验证字段随 stall 透传（不漏传 timedOut/signal/exitCode），
+      // 避免 lastError 为具体文本时签名回落文本路径、丢失结构化瞬态信息。
       stalls.push({ runId: run.runId, planId: run.planId, project: run.project, nodeId, state: node.state ?? null,
-        since: node.errorSince, count: node.errorCount ?? 1, error: redactError(node.lastError) });
+        since: node.errorSince, count: node.errorCount ?? 1, error: redactError(node.lastError),
+        ...(node.verifyResult || node.tests ? { verifyResult: node.verifyResult || node.tests } : {}) });
     }
   }
   return stalls;

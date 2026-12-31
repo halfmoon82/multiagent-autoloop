@@ -478,3 +478,11 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
 - **入口 1：回执 `sched.command` 事件 `action: "dag.cancel"`**，`subject` 必须是 `scheduling:<session-id>`，`params` 仅 `runId`。由 `scripts/sched-action.mjs` 的 `dagCancel` 处理：会话须为同项目、活动中的调度会话，目标须为 root run，且为 `publish.authorizationBasis.sessionId` 沿可信同项目续跑链解析出的当前会话，随后只调用固定端点 `POST /api/dag-runs/<runId>/cancel`（`src/sched-action.mjs` 的 `cancelEndpoint` 构造，runId 经 `[A-Za-z0-9_-]{1,128}` 白名单）。`dag.cancel` 不进入 `src/sched-action.mjs` 的 `ACTION_TYPES`。
 - **入口 2：`autoloop-hub` MCP 工具 `dag_cancel`**（参数仅 `runId` 与可选 `reason`，其它字段一律拒绝）。会话身份只认宿主注入的可信绑定（进程内 `deps.session` 或子进程环境变量 `AGENT_AUTOLOOP_SCHEDULING_SESSION=scheduling:<id>`）；无绑定时 `tools/list` 不广告、直接调用 fail closed。`buildHubMcpServer` 在调度会话启动时绑定控制台会话 ID，Hub 调度 worker 的新建和热续跑均绑定已核验的父调度会话 ID，不使用底层 ACP 线程 ID 或普通 worker ID；无可信父会话时不广告取消工具。归属校验与入口 1 复用同项目续跑链口径。权限矩阵仍仅对调度会话放行 `autoloop-hub.dag_cancel` 且 runId 合法，否则 deny。
 - **失败口径**：跨项目、非 root run、会话不存在或非活动、归属无法证明、runId 非法一律拒绝且不触达控制台。重复取消幂等：MCP 入口以 `<home>/mcp-dag-cancel/<runId>.json` 台账跨进程去重（进程重启后仍命中，不重复 POST），同进程并发共用一次请求；超时、连接失败（可重试）与非 2xx（永久）都不报成功，台账记 `failed`，下次调用重新走归属校验。取消中/已取消状态以控制台状态机为准。
+
+## 22. 结构化验证失败分流、瞬态超时完整复跑与上下文/缓存纪律（2027-01-01，#1590）
+
+- **结构化优先失败分流（`src/dag-approach.mjs` `classifyFailure`）**：验证失败归类优先依据结构化字段（`timedOut`、`signal`、`exitCode`、`receiptDiag`），仅在结构化信号不足时才回落文本扫描；文本回落规则必须排除单测断言失败行（如 `Expected 200 !== 401`）与测试名称/堆栈噪声（如 `context window limit`），防止误判 `auth` 或误触发 `capability_gap` 升档。结构化瞬态字段（`verifyResult`/`timedOut`/`signal`/`exitCode`）在控制器分流与 `src/dag-stall.mjs` 失败签名归一（stall 汇总/唤醒/连续同错判断）之间端到端透传，不得中途丢失；瞬态超时/信号终止在 stall 侧归一为与 tail 文本噪声无关的稳定 `verify:transient:*` 签名，不被普通文本误导、不误归为无关错误。
+- **分档底线不变**：完整保留 `src/dag-tier.mjs` 的敏感/审阅 `heavy` 底线，以及「仅 `capability_gap` 允许升档且封顶 `heavy`、永不自动进 `xhigh`」契约；任何失败分流改动不得放松。
+- **瞬态超时单次无模型完整复跑（`src/dag-controller.mjs`）**：`verify-failed` 在消耗模型重试/换打法前，若验证回执明确为瞬态超时或信号终止（`timedOut === true || Boolean(signal)`，严格口径、不扩大到普通 `exitCode`），必须在**同一提交**上自动执行**至多 1 次目标验证档的完整复跑**（同验证档、同 commit、同参数）并写入 `verifyRerun` 复跑轨迹（commit、reason、rerunCount、首跑/复跑退出码与时间）；**严禁用单文件测试通过替代整档通过**。复跑通过直接放行且不消耗模型重试；仍失败则如实收口轨迹（`ok:false`）并交回正常模型重试/换打法流程，同 commit 永不循环复跑。
+- **严禁空 ping 保活提示词缓存**：不得为保活提示词缓存发送空请求、心跳或空对话内容的保活提示词；缓存保温只能靠真实工作轮次在 5 分钟 TTL 内自然衔接，禁止制造无信息量流量。
+- **冷交接元数据边界**：跨轮/冷交接只记录轻量字节数与元数据观测（文件大小、行数、路径、校验和等），不得把大块实现正文塞入交接材料，也不得靠无实证前缀重排虚构缓存收益。

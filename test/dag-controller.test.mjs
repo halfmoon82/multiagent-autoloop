@@ -465,6 +465,104 @@ test('verify-failed retry masks non-HTTP credential URLs and command-line secret
   for (const secret of secrets) assert.ok(!prompt.includes(secret), secret);
 });
 
+// ---- Spec §2.4 structured-triage-and-timeout-rerun：瞬态超时/信号终止 → 同提交至多 1 次无模型完整复跑 ----
+
+test('Spec §2.4：timedOut 验证瞬态失败 → 同 commit 无模型完整复跑 1 次目标验证档，通过即放行且不消耗模型重试', async () => {
+  const s = setup([mkNode('a')]);
+  const verifyInputs = [];
+  let first = true;
+  s.publisher.verify = async input => {
+    verifyInputs.push(input);
+    if (first) { first = false; return { ok: false, verifyTier: 'base', command: 'npm run test:base', tests: { exitCode: 124, timedOut: true } }; }
+    return { ok: true, verifyTier: 'base', command: 'npm run test:base', tests: { exitCode: 0 } };
+  };
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  await s.ctl.tick(); await turn(); await s.ctl.tick(); await turn();
+  assert.equal(verifyInputs.length, 2, '瞬态超时必须触发且仅触发 1 次完整复跑');
+  // 复跑必须是同一提交、同一目标验证档参数（严禁用单测通过替代整档通过）。
+  assert.equal(verifyInputs[1].commit, verifyInputs[0].commit, '复跑必须锁定同一 commit');
+  assert.equal(verifyInputs[1].nodeId, verifyInputs[0].nodeId);
+  assert.equal(verifyInputs[1].base, verifyInputs[0].base);
+  assert.equal(verifyInputs[1].branch, verifyInputs[0].branch);
+  assert.deepEqual(verifyInputs[1].verifyBudget ?? null, verifyInputs[0].verifyBudget ?? null, '复跑必须复用同一验证档预算');
+  // 复跑通过 → 直接进审阅，模型重试零消耗。
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'review');
+  assert.ok(s.hub.last('a', 'review'), '复跑通过后必须照常派发审阅');
+  assert.equal(s.runOf('a').attempt, 1, '复跑通过不得消耗模型重试');
+  // 复跑轨迹落盘（供 dag-stall / scheduling-contract 对接的字段契约）。
+  const rerun = s.ctl.snapshot().nodes.a.verifyRerun;
+  assert.ok(rerun, '必须落盘复跑轨迹');
+  assert.equal(rerun.commit, verifyInputs[0].commit);
+  assert.equal(rerun.rerunCount, 1);
+  assert.equal(rerun.reason, 'timeout');
+  assert.equal(rerun.verifyTier, 'base');
+  assert.equal(rerun.firstExitCode, 124);
+  assert.equal(rerun.ok, true);
+  assert.equal(typeof rerun.triggeredAt, 'number');
+  assert.equal(typeof rerun.completedAt, 'number');
+});
+
+test('Spec §2.4：signal 终止 → 同 commit 无模型完整复跑 1 次，通过即放行且不消耗模型重试', async () => {
+  const s = setup([mkNode('a')]);
+  const verifyInputs = [];
+  let first = true;
+  s.publisher.verify = async input => {
+    verifyInputs.push(input);
+    if (first) { first = false; return { ok: false, verifyTier: 'base', tests: { exitCode: 143, signal: 'SIGTERM' } }; }
+    return { ok: true, verifyTier: 'base', tests: { exitCode: 0 } };
+  };
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  await s.ctl.tick(); await turn(); await s.ctl.tick(); await turn();
+  assert.equal(verifyInputs.length, 2, '信号终止必须触发且仅触发 1 次完整复跑');
+  assert.equal(verifyInputs[1].commit, verifyInputs[0].commit, '复跑必须锁定同一 commit');
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'review');
+  assert.ok(s.hub.last('a', 'review'));
+  assert.equal(s.runOf('a').attempt, 1, '复跑通过不得消耗模型重试');
+  const rerun = s.ctl.snapshot().nodes.a.verifyRerun;
+  assert.equal(rerun?.reason, 'signal');
+  assert.equal(rerun?.signal, 'SIGTERM');
+  assert.equal(rerun?.ok, true);
+});
+
+test('Spec §2.4：timedOut 复跑 1 次仍失败 → 不再二次复跑（无循环），交回正常重试且归类 env（不升档、不进 xhigh）', async () => {
+  const s = setup([mkNode('a')]);
+  const verifyInputs = [];
+  s.publisher.verify = async input => {
+    verifyInputs.push(input);
+    return { ok: false, verifyTier: 'base', tests: { exitCode: 124, timedOut: true } };
+  };
+  await s.ctl.tick();
+  // 三个失败周期打满 MAX_ATTEMPTS，逼出换打法路径以断言结构化分流归类。
+  for (let i = 0; i < 3; i++) {
+    s.claimAll(); s.receipt('a', 'dev', 'done');
+    await s.ctl.tick(); await turn(); await s.ctl.tick(); await turn();
+  }
+  // 第 1 个周期：初跑 + 1 次复跑；后两个周期同一 commit 已复跑过 → 绝不再复跑（无无限循环）。
+  assert.equal(verifyInputs.length, 4, '同一 commit 至多复跑 1 次，不得循环复跑');
+  const rerun = s.ctl.snapshot().nodes.a.verifyRerun;
+  assert.equal(rerun?.rerunCount, 1);
+  assert.equal(rerun?.ok, false, '复跑仍失败必须如实落盘');
+  assert.equal(typeof rerun?.completedAt, 'number');
+  // 换打法归类：结构化瞬态字段端到端透传 → env，不升档、不进 xhigh。
+  const changes = s.store.getRun(s.root.runId).publish.approachChanges;
+  assert.equal(changes.length, 1, '满 3 次失败才换打法');
+  assert.equal(changes[0].failureCategory, 'env');
+  assert.equal(changes[0].tierBump, 0, 'env 类失败绝不升档');
+  assert.notEqual(changes[0].tier, 'xhigh');
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
+});
+
+test('Spec §2.4：普通失败（exitCode=1、无超时无信号）不触发无模型复跑', async () => {
+  const s = setup([mkNode('a')]);
+  let calls = 0;
+  s.publisher.verify = async () => { calls++; return { ok: false, tests: { exitCode: 1, timedOut: false, signal: null, tail: 'AssertionError: boom' } }; };
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  await s.ctl.tick(); await turn(); await s.ctl.tick(); await turn();
+  assert.equal(calls, 1, '普通断言失败绝不允许触发无模型复跑');
+  assert.equal(s.ctl.snapshot().nodes.a.verifyRerun, undefined, '普通失败不得落复跑轨迹');
+  assert.equal(s.runOf('a').attempt, 2, '普通失败照常走模型重试');
+});
+
 test('verification rejected without an Error recovers on the same attempt', async () => {
   const s = setup([mkNode('a')]);
   s.publisher.verify = async () => { throw undefined; };

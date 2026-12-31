@@ -5,7 +5,7 @@ import { assertNodeDesignSnapshot, designContractDigest } from './design-baselin
 import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt, belongsToRoot, buildReceiptDiag, redactDiagText } from './dag-run.mjs';
 import { seg } from './dag-slots.mjs';
 import { nodeTier, isIntegrationReview } from './dag-tier.mjs';
-import { FAILURE_CATEGORIES, classifyFailure, canBumpTierForFailure, strategyForFailureCategory } from './dag-approach.mjs';
+import { FAILURE_CATEGORIES, classifyFailure, canBumpTierForFailure, strategyForFailureCategory, isTransientFailure } from './dag-approach.mjs';
 import { closeoutSupersededRuns } from './dag-stall.mjs';
 import { repoFromRemote } from './pr-review-chain.mjs';
 import { sanitizeCompressedOutput } from './plugins/billion-context/sanitize.mjs';
@@ -96,6 +96,7 @@ function trackPersistentErrors(st, before, at) {
 }
 // 成本优先：首派用节点最便宜可行档；仅能力不足（capability_gap）允许升一档（封顶 heavy），非能力类失败换打法不升档。
 const defaultApproach = ({ run, failureCategory, failure }) => {
+  // Spec §2.4：结构化瞬态字段端到端透传（verifyResult/timedOut/signal/exitCode），结构化优先分流。
   const category = classifyFailure({
     failureCategory: failureCategory ?? run?.failureCategory ?? run?.appliedAdvance?.result?.detail?.failureCategory,
     reason: failure?.reason ?? run?.failureReason,
@@ -103,6 +104,10 @@ const defaultApproach = ({ run, failureCategory, failure }) => {
     lastError: failure?.lastError ?? run?.lastError,
     tests: failure?.tests ?? run?.tests,
     receiptDiag: failure?.receiptDiag ?? run?.hub?.receiptDiag,
+    verifyResult: failure?.verifyResult ?? failure?.tests ?? run?.tests,
+    timedOut: failure?.timedOut ?? failure?.tests?.timedOut ?? run?.tests?.timedOut,
+    signal: failure?.signal ?? failure?.tests?.signal ?? run?.tests?.signal,
+    exitCode: failure?.exitCode ?? failure?.tests?.exitCode ?? run?.tests?.exitCode,
   });
   const strategy = strategyForFailureCategory(category);
   if (canBumpTierForFailure(category)) {
@@ -904,6 +909,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     if (attempt >= MAX_ATTEMPTS) {
       const detail = failureDetail ?? run?.appliedAdvance?.result?.detail ?? null;
       const failedTests = n.tests?.exitCode !== 0 ? n.tests : null;
+      // Spec §2.4：结构化瞬态字段（verifyResult/timedOut/signal/exitCode）端到端透传给分流。
+      const structuredFailure = { verifyResult: failedTests, timedOut: failedTests?.timedOut, signal: failedTests?.signal, exitCode: failedTests?.exitCode };
       const failureCategory = classifyFailure({
         failureCategory: detail?.failureCategory ?? detail?.category,
         reason,
@@ -911,13 +918,14 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         lastError: n.lastError,
         tests: failedTests,
         receiptDiag: n.lastReceiptDiag ?? run?.hub?.receiptDiag,
+        ...structuredFailure,
       });
       const nextBump = roleBumpOf(n, role) + (canBumpTierForFailure(failureCategory) ? 1 : 0);
       const approach = await chooseApproach({
         nodeId: id,
         run: { ...approachRun(root, id, run, n, st), failureCategory, failureReason: reason },
         failureCategory,
-        failure: { reason, detail, lastError: n.lastError, tests: failedTests, receiptDiag: n.lastReceiptDiag ?? run?.hub?.receiptDiag },
+        failure: { reason, detail, lastError: n.lastError, tests: failedTests, receiptDiag: n.lastReceiptDiag ?? run?.hub?.receiptDiag, ...structuredFailure },
         nextTier: tierOf(root, id, role, n, st, { bumpOverride: nextBump }),
       });
       if (n.slot != null) await wip.saveWip(rt, { slot: n.slot, nodeId: id, attempt: run.attempt });
@@ -974,11 +982,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     if (!verifying) return;
     // Keep prior verification infrastructure error visible across async re-launch/queue ticks so trackPersistentErrors & dag-stall still converge.
     if (verifying.lastError) n.lastError = verifying.lastError;
-    let task = verifications.get(id);
-    if (!task) {
-      const limit = mem?.monitor?.level === 'critical' || mem?.phase === 'degraded' ? 1 : 2;
-      if ([...verifications.values()].filter(item => !item.done).length >= limit) return;
-      task = { done: false, notify: false }; verifications.set(id, task);
+    // Spec §2.4：瞬态超时的同 commit 完整复跑走同一验证邮箱与同一参数（同验证档、同 commit），绝不以单测通过替代整档通过。
+    const launchVerify = task => {
       // Background work only fills this mailbox; persisted node state has one writer (tick).
       void (async () => {
         try {
@@ -1003,6 +1008,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           if (task.notify) { try { onVerifySettled?.({ rootRunId: root.runId, nodeId: id }); } catch { /* 唤醒回调失败由轮询兜底 */ } }
         }
       })();
+    };
+    let task = verifications.get(id);
+    if (!task) {
+      const limit = mem?.monitor?.level === 'critical' || mem?.phase === 'degraded' ? 1 : 2;
+      if ([...verifications.values()].filter(item => !item.done).length >= limit) return;
+      task = { done: false, notify: false }; verifications.set(id, task);
+      launchVerify(task);
     }
     await Promise.resolve();
     if (!task.done) { task.notify = true; return; }
@@ -1022,9 +1034,48 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       await releaseNodeSlot(root, st, id);
     } else if (!ver.ok) {
       delete n.verifyEvidence; // 验证未通过：不得以旧摘要作为审阅依据。
+      // Spec §2.4：验证回执明确为瞬态超时或信号终止（timedOut===true || Boolean(signal)，严格口径、不扩大到普通 exitCode）时，
+      // 在消耗模型重试/换打法前，对同一 commit 无模型完整复跑目标验证档至多 1 次；复跑通过直接放行，仍失败交回正常重试/换打法。
+      const tests = ver.tests || null;
+      const transient = Boolean(tests) && isTransientFailure({ timedOut: tests.timedOut, signal: tests.signal });
+      const rerunRecord = n.verifyRerun && n.verifyRerun.commit === String(verifying.commit ?? '') ? n.verifyRerun : null;
+      if (transient && !(rerunRecord && rerunRecord.rerunCount >= 1)) {
+        n.verifyRerun = {
+          commit: String(verifying.commit ?? ''),
+          reason: tests.timedOut === true ? (tests.signal ? 'timeout+signal' : 'timeout') : 'signal',
+          signal: typeof tests.signal === 'string' && tests.signal.trim() ? tests.signal : null,
+          verifyTier: ver.verifyTier != null ? String(ver.verifyTier) : null,
+          command: ver.command != null ? String(ver.command) : null,
+          rerunCount: (rerunRecord?.rerunCount || 0) + 1,
+          firstExitCode: tests.exitCode ?? null,
+          triggeredAt: now(),
+          completedAt: null,
+          ok: null,
+        };
+        log(`[dag] 节点 ${id} 验证瞬态失败（${n.verifyRerun.reason}，commit=${n.verifyRerun.commit || 'unknown'}）：同 commit 发起 1 次无模型目标验证档完整复跑`);
+        persist(root, st);
+        verifications.delete(id);
+        // 递归深度 ≤1：verifyRerun 已随节点落盘，同 commit 第二次进入必然命中 rerunCount>=1 守卫，永不循环复跑。
+        return advanceVerification(root, st, id);
+      }
+      if (rerunRecord && rerunRecord.ok == null) {
+        n.verifyRerun = {
+          ...rerunRecord, completedAt: now(), ok: false,
+          rerunExitCode: tests?.exitCode ?? null,
+          rerunTimedOut: tests?.timedOut === true,
+          rerunSignal: typeof tests?.signal === 'string' && tests.signal.trim() ? tests.signal : null,
+        };
+        log(`[dag] 节点 ${id} 瞬态复跑仍失败（commit=${rerunRecord.commit || 'unknown'}）：交回正常重试/换打法流程`);
+      }
       await failure(root, st, id, (verifying.runId && store.getRun(verifying.runId)) || await latest(root, id, 'dev'), 'verify-failed');
       delete n.rebasedTo;
     } else {
+      // Spec §2.4：若本次通过来自瞬态复跑，如实收口复跑轨迹（ok:true），模型重试零消耗。
+      const pendingRerun = n.verifyRerun && n.verifyRerun.commit === String(verifying.commit ?? '') && n.verifyRerun.ok == null ? n.verifyRerun : null;
+      if (pendingRerun) {
+        n.verifyRerun = { ...pendingRerun, completedAt: now(), ok: true, rerunExitCode: ver.tests?.exitCode ?? null };
+        log(`[dag] 节点 ${id} 瞬态复跑通过（commit=${pendingRerun.commit || 'unknown'}，${pendingRerun.verifyTier || '默认档'}）：验证通过，不消耗模型重试`);
+      }
       // Spec §2.3：验证通过后把六项摘要绑定到被验证 commit 持久化在节点状态；commit 变化必须重新绑定，绝不复用旧摘要。
       const commit = String(verifying.commit ?? '');
       n.verifyEvidence = {
@@ -1802,6 +1853,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           ? { ...(n.lastCodeRework.failureCategory ? { failureCategory: n.lastCodeRework.failureCategory } : {}), tests: n.lastCodeRework.summary }
           : (prev?.appliedAdvance?.result?.detail || null);
         const failedTests = n.tests?.exitCode !== 0 ? n.tests : null;
+        // Spec §2.4：结构化瞬态字段（verifyResult/timedOut/signal/exitCode）端到端透传给分流。
+        const structuredFailure = { verifyResult: failedTests, timedOut: failedTests?.timedOut, signal: failedTests?.signal, exitCode: failedTests?.exitCode };
         const failureCategory = classifyFailure({
           failureCategory: failureDetail?.failureCategory ?? failureDetail?.category,
           reason: todo.evidence || prev?.attemptReason,
@@ -1809,13 +1862,14 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           lastError: n.lastError,
           tests: failedTests,
           receiptDiag: n.lastReceiptDiag ?? prev?.hub?.receiptDiag,
+          ...structuredFailure,
         });
         const nextBump = roleBumpOf(n, role) + (canBumpTierForFailure(failureCategory) ? 1 : 0);
         const approach = await chooseApproach({
           nodeId: id,
           run: { ...approachRun(root, id, prev, n, st), failureCategory, failureReason: todo.evidence || prev?.attemptReason },
           failureCategory,
-          failure: { reason: todo.evidence || prev?.attemptReason, detail: failureDetail, lastError: n.lastError, tests: failedTests, receiptDiag: n.lastReceiptDiag ?? prev?.hub?.receiptDiag },
+          failure: { reason: todo.evidence || prev?.attemptReason, detail: failureDetail, lastError: n.lastError, tests: failedTests, receiptDiag: n.lastReceiptDiag ?? prev?.hub?.receiptDiag, ...structuredFailure },
           nextTier: tierOf(root, id, role, n, st, { bumpOverride: nextBump }),
         });
         applyApproach(root, st, id, approach, prev.generation + (effectiveAttempt(await readRuns(), prev) >= MAX_ATTEMPTS ? 1 : 0), role, failureCategory);
