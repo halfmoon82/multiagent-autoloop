@@ -18,6 +18,8 @@ import { sanitizeCompressedOutput } from './plugins/billion-context/sanitize.mjs
 import { fileURLToPath } from 'node:url';
 
 export const REVIEW_RULE = 'PR独立审阅';
+/** 生成规则的并发上限：事件 subject（pr-N）作 lane，同 PR 仍串行，不同 PR 最多并发这么多轮。 */
+export const PR_RULE_PARALLEL = 2;
 export const REWORK_RULE = 'PR返工';
 export const MAX_REVIEW_ROUNDS = 3;
 // 同一 head 上显式请求重审的次数上限（#1499）：超过就必须人工介入，不允许无限自动重审。
@@ -501,7 +503,7 @@ export function generatedPrRules({ project, source, reviewTo, reworkTo }) {
   const name = path.basename(String(project));
   const claim = verb => `node ${JSON.stringify(CLAIM_SCRIPT)} ${verb} --pr <PR号> --repo <detail.repo> --holder hub-pr-review-<runId>-<attempt>`;
   const review = {
-    name: `PR独立审阅·${name}`, when: { source, types: [prChainEventType(project, 'review')] }, to: reviewTo, cwd: project, resume: false,
+    name: `PR独立审阅·${name}`, when: { source, types: [prChainEventType(project, 'review')] }, to: reviewTo, cwd: project, resume: false, parallel: PR_RULE_PARALLEL,
     prompt: [
       `你是独立 reviewer（非作者视角）。事件 subject=pr-<编号>，detail 含 pr/branch/repo（owner/name）；本轮 <runId>-<attempt> 取自资料文件路径 worker/runs/<runId>-<attempt>/context.json（严禁用 PR 号冒充）。先确认 detail.repo 与本目录 git remote origin 是同一仓库（halfmoon82/multiagent-autoloop 与 halfmoon82/nomoto 大小写不敏感视为同一仓库），不一致输出第一行「BLOCKED: 仓库不符」后结束。`,
       `1. 占位：${claim('claim')}。退出码 3 表示他人在审，输出第一行「SKIPPED: 他人占位」后结束；退出码 1 按工具故障处理，不得绕过占位合并。`,
@@ -515,7 +517,7 @@ export function generatedPrRules({ project, source, reviewTo, reworkTo }) {
     ].join('\n'),
   };
   const rework = {
-    name: `PR返工·${name}`, when: { source, types: [prChainEventType(project, 'rework')] }, to: reworkTo, cwd: project, resume: false,
+    name: `PR返工·${name}`, when: { source, types: [prChainEventType(project, 'rework')] }, to: reworkTo, cwd: project, resume: false, parallel: PR_RULE_PARALLEL,
     prompt: [
       '你是开发 worker。事件 subject=pr-<编号>，detail 含 pr/branch/repo/reviewRun；审阅 findings 见 PR 评论与该审阅轮输出（核实后再修，不盲从）。',
       'git fetch origin；在该分支既有 worktree 工作，不存在则 git worktree add .worktrees/<kebab> origin/<分支>。逐条修复并补回归测试；按本项目 AGENTS.md 的测试命令全量跑绿；小步提交 push 到原分支（不新开 PR、不合并、不 force push、不删远端分支、不直推 main）。',
