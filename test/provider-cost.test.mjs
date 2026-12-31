@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { calculateProviderCost } from '../src/provider-cost.mjs';
+import { calculateProviderCost, claudeTokenUsage, extractClaudeTokenObservation } from '../src/provider-cost.mjs';
 import { ClaudeUsageCollector, promptBillingUsage } from '../src/provider-usage.mjs';
 import { probeCodexRun } from '../src/official-cost.mjs';
 
@@ -30,9 +30,22 @@ test('Claude 的输入不包含缓存，按两种写入时长分别计费', () =
     assert.equal(result.priceDate, '2026-12-09');
     assert.equal(new URL(result.sourceUrl).hostname, 'platform.claude.com');
   }
-  assert.equal(calculateProviderCost({ provider: 'anthropic', model: 'claude-opus-5-5', usage: { ...claudeUsage, cache_creation: undefined } }), null);
-  assert.equal(calculateProviderCost({ provider: 'anthropic', model: 'claude-opus-5-5', usage: { ...claudeUsage, cache_creation_input_tokens: undefined } }), null);
-  assert.equal(calculateProviderCost({ provider: 'anthropic', model: 'claude-opus-5-5', usage: { ...claudeUsage, cache_creation_input_tokens: 1 } }), null);
+  // 缺 cache_creation 细分但 cacheWriteTokens 仍在：严格定价拒绝，但保留原始观测计数、标注 partial
+  const missingBreakdownResult = calculateProviderCost({ provider: 'anthropic', model: 'claude-opus-5-5', usage: { ...claudeUsage, cache_creation: undefined } });
+  assert.equal(missingBreakdownResult.amount, null);
+  assert.equal(missingBreakdownResult.costUsd, null);
+  assert.equal(missingBreakdownResult.unpricedReason, 'reconcile_not_verified');
+  assert.equal(extractClaudeTokenObservation({ ...claudeUsage, cache_creation: undefined }).observed.cacheWriteTokens, 20_000);
+  // 缺 cache_creation_input_tokens 总量但细分仍在：同样不定价，观测计数保留
+  const missingWriteTotalResult = calculateProviderCost({ provider: 'anthropic', model: 'claude-opus-5-5', usage: { ...claudeUsage, cache_creation_input_tokens: undefined } });
+  assert.equal(missingWriteTotalResult.amount, null);
+  assert.equal(missingWriteTotalResult.costUsd, null);
+  assert.equal(missingWriteTotalResult.unpricedReason, 'reconcile_not_verified');
+  // cache_creation_input_tokens 与 5m/1h 细分矛盾：升级为 mismatch
+  const mismatchedTotalResult = calculateProviderCost({ provider: 'anthropic', model: 'claude-opus-5-5', usage: { ...claudeUsage, cache_creation_input_tokens: 1 } });
+  assert.equal(mismatchedTotalResult.amount, null);
+  assert.equal(mismatchedTotalResult.costUsd, null);
+  assert.equal(mismatchedTotalResult.unpricedReason, 'reconcile_not_verified');
 });
 
 test('Gemini 标准价格包含 thinking 输出，未知别名与缺分类不猜测', () => {
@@ -171,4 +184,98 @@ test('终态探针缓存到期后重新核对新增 attempt，不把第一次的
   assert.equal(probeCodexRun({ root, runId: 109, now: () => 0 }).amount, 0.2525);
   writeAttempt(2);
   assert.equal(probeCodexRun({ root, runId: 109, now: () => 16_000 }).amount, 0.505);
+});
+
+test('extractClaudeTokenObservation 宽松保留任意原始计数，绝不因缺失或矛盾清零', () => {
+  // 完整一致：verified + breakdown 匹配
+  const full = extractClaudeTokenObservation(claudeUsage);
+  assert.equal(full.reconcileStatus, 'verified');
+  assert.equal(full.cacheWriteBreakdownPresent, true);
+  assert.deepEqual(full.observed, { inputTokens: 100_000, cacheReadTokens: 25_000, cacheWriteTokens: 20_000, outputTokens: 10_000, cacheWrite5mTokens: 15_000, cacheWrite1hTokens: 5_000 });
+
+  // 缺 outputTokens：不清零已有计数，标 partial
+  const missingOutput = extractClaudeTokenObservation({ ...claudeUsage, output_tokens: undefined });
+  assert.equal(missingOutput.observed.outputTokens, undefined);
+  assert.equal(missingOutput.observed.inputTokens, 100_000);
+  assert.equal(missingOutput.reconcileStatus, 'partial');
+
+  // cacheWriteTokens > 0 但缺 5m/1h 细分：标 partial，不清零其它计数
+  const missingBreakdown = extractClaudeTokenObservation({ ...claudeUsage, cache_creation: undefined });
+  assert.equal(missingBreakdown.cacheWriteBreakdownPresent, false);
+  assert.equal(missingBreakdown.reconcileStatus, 'partial');
+  assert.equal(missingBreakdown.observed.cacheWriteTokens, 20_000);
+
+  // 5m+1h 与 cacheWriteTokens 矛盾：升级 mismatch，但不清零任何原始计数
+  const mismatch = extractClaudeTokenObservation({ ...claudeUsage, cache_creation: { ephemeral_5m_input_tokens: 15_000, ephemeral_1h_input_tokens: 15_000 } });
+  assert.equal(mismatch.reconcileStatus, 'mismatch');
+  assert.equal(mismatch.cacheWriteBreakdownPresent, false);
+  assert.deepEqual(mismatch.observed, { inputTokens: 100_000, cacheReadTokens: 25_000, cacheWriteTokens: 20_000, outputTokens: 10_000, cacheWrite5mTokens: 15_000, cacheWrite1hTokens: 15_000 });
+
+  // cacheWriteTokens === 0 且无缓存写：breakdownPresent 为 true，verified
+  const noWrite = extractClaudeTokenObservation({ input_tokens: 100, cache_read_input_tokens: 10, cache_creation_input_tokens: 0, output_tokens: 20 });
+  assert.equal(noWrite.reconcileStatus, 'verified');
+  assert.equal(noWrite.cacheWriteBreakdownPresent, true);
+
+  // 上游显式声明 verified 但数值矛盾：升级为 mismatch
+  const declaredButWrong = extractClaudeTokenObservation({ ...claudeUsage, reconcileStatus: 'verified', cache_creation: { ephemeral_5m_input_tokens: 1, ephemeral_1h_input_tokens: 1 } });
+  assert.equal(declaredButWrong.reconcileStatus, 'mismatch');
+
+  // 上游显式声明 partial：即使数值一致也遵循 partial
+  const declaredPartial = extractClaudeTokenObservation({ ...claudeUsage, reconcileStatus: 'partial' });
+  assert.equal(declaredPartial.reconcileStatus, 'partial');
+
+  // 非 Claude 形状（inputTokens 驼峰别名 + 扁平 cacheWrite5mTokens/cacheWrite1hTokens）
+  const flatAliases = extractClaudeTokenObservation({ inputTokens: 500, cacheReadTokens: 100, cacheWriteTokens: 50, cacheWrite5mTokens: 30, cacheWrite1hTokens: 20, outputTokens: 60 });
+  assert.equal(flatAliases.reconcileStatus, 'verified');
+  assert.equal(flatAliases.cacheWriteBreakdownPresent, true);
+
+  // 完全无法识别的形状返回 null
+  assert.equal(extractClaudeTokenObservation({ foo: 'bar' }), null);
+  assert.equal(extractClaudeTokenObservation(null), null);
+});
+
+test('claudeTokenUsage 严格门控：只有完整一致的观测才可用于严格定价', () => {
+  assert.deepEqual(claudeTokenUsage(claudeUsage), {
+    input_tokens: 100_000, cache_read_input_tokens: 25_000, cache_creation_input_tokens: 20_000, output_tokens: 10_000,
+    cache_creation: { ephemeral_5m_input_tokens: 15_000, ephemeral_1h_input_tokens: 5_000 },
+  });
+  assert.equal(claudeTokenUsage({ ...claudeUsage, output_tokens: undefined }), null);
+  assert.equal(claudeTokenUsage({ ...claudeUsage, cache_creation: undefined }), null);
+  assert.equal(claudeTokenUsage({ ...claudeUsage, cache_creation: { ephemeral_5m_input_tokens: 1, ephemeral_1h_input_tokens: 1 } }), null);
+  assert.equal(claudeTokenUsage(null), null);
+});
+
+test('calculateProviderCost Anthropic 严格定价：verified 才计算，否则 costUsd:null 且保留观测', () => {
+  const verified = calculateProviderCost({ provider: 'anthropic', model: 'claude-opus-5-5', usage: claudeUsage });
+  assert.ok(Math.abs(verified.amount - 0.72) < 1e-12);
+  assert.equal(verified.costUsd, verified.amount);
+  assert.equal(verified.totalCostUsd, verified.amount);
+  assert.equal(verified.unpricedReason, undefined);
+
+  // 缺费率表 -> rate_unavailable，但不清零观测计数
+  const noRate = calculateProviderCost({ provider: 'anthropic', model: 'claude-unknown-model', usage: claudeUsage });
+  assert.equal(noRate.costUsd, null);
+  assert.equal(noRate.amount, null);
+  assert.equal(noRate.unpricedReason, 'rate_unavailable');
+
+  // 缺 outputTokens -> reconcile 不是 verified -> reconcile_not_verified，观测计数仍保留
+  const missingOutput = calculateProviderCost({ provider: 'anthropic', model: 'claude-opus-5-5', usage: { ...claudeUsage, output_tokens: undefined } });
+  assert.equal(missingOutput.costUsd, null);
+  assert.equal(missingOutput.unpricedReason, 'reconcile_not_verified');
+
+  // 有 cacheWriteTokens 但缺 5m/1h 细分（其余字段完整，reconcile 判为 partial 而非 breakdown 缺失）-> reconcile_not_verified
+  const missingBreakdown = calculateProviderCost({ provider: 'anthropic', model: 'claude-opus-5-5', usage: { ...claudeUsage, cache_creation: undefined } });
+  assert.equal(missingBreakdown.costUsd, null);
+  assert.equal(missingBreakdown.unpricedReason, 'reconcile_not_verified');
+
+  // 上游显式 verified 但 5m/1h 与总量矛盾 -> 升级为 mismatch -> reconcile_not_verified
+  const mismatch = calculateProviderCost({ provider: 'anthropic', model: 'claude-opus-5-5', usage: { ...claudeUsage, reconcileStatus: 'verified', cache_creation: { ephemeral_5m_input_tokens: 1, ephemeral_1h_input_tokens: 1 } } });
+  assert.equal(mismatch.costUsd, null);
+  assert.equal(mismatch.unpricedReason, 'reconcile_not_verified');
+
+  // cacheWriteTokens === 0（无需细分）+ verified -> 可定价，且 breakdownPresent 为 true
+  const zeroWrite = calculateProviderCost({ provider: 'anthropic', model: 'claude-opus-5-5', usage: { input_tokens: 100_000, cache_read_input_tokens: 25_000, cache_creation_input_tokens: 0, output_tokens: 10_000 } });
+  // 100k*4 + 25k*0.2 + 10k*20 (opus) = 0.605；零缓存写不引入任何写入费。
+  assert.ok(Math.abs(zeroWrite.amount - 0.605) < 1e-12);
+  assert.equal(zeroWrite.costUsd, zeroWrite.amount);
 });
