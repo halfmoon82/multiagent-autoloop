@@ -136,3 +136,26 @@ test('native full-access: read-only inspection commands (gh list, quoted-regex r
   } finally { manager.dispose(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+
+test('codex 许可桥核验：并发会话互相顶掉 hooks.state 信任哈希时退避重试，持续失败才拒绝发送提示词', async () => {
+  for (const [codexTrustFailures, expectOk] of [[2, true], [99, false]]) {
+    const dir = mkdtempSync(path.resolve('test-results/native-codex-trust-'));
+    mkdirSync(path.join(dir, '.git'));
+    const fake = fakeAcp({ codexTrustFailures });
+    const manager = new SchedulingSessionManager({ cwd: dir, archiveRoot: path.join(dir, 'runtime'), hubScheduling: false,
+      spawnFn: (cmd, args, options) => { fake.setCodexConfig(options.env.CODEX_CONFIG); return fake.child; },
+      sessionLaunch: async () => ({ use: 'codex', platform: 'codex', label: 'Codex',
+        fullAccess: { supported: true, enabled: true, ...nativeFullAccessCapability({ use: 'codex' }, { sessionAdapter: 'native' }) } }) });
+    try {
+      if (expectOk) {
+        const session = await manager.start({ kind: 'normal', project: dir, prompt: 'fixture' });
+        assert.ok(session?.id, '重试通过后应正常建会话');
+        assert.equal(fake.codexTrustCalls(), 3, '前两次核验被并发会话顶掉，第三次通过');
+      } else {
+        await assert.rejects(manager.start({ kind: 'normal', project: dir, prompt: 'fixture' }), /Codex 许可桥未能核验/);
+        assert.equal(fake.codexTrustCalls(), 8, '持续核验失败重试 8 次后拒绝');
+        assert.equal(fake.requests.some(r => r.method === 'session/prompt'), false, '核验不过不发送提示词');
+      }
+    } finally { manager.dispose(); rmSync(dir, { recursive: true, force: true }); }
+  }
+});

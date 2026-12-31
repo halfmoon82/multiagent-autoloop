@@ -1865,10 +1865,19 @@ export class SchedulingSessionManager {
       record.sessionId = session.sessionId;
       if (nativeGuard && use === 'claude' && !nativeGuard.ready) throw new Error('Claude 许可桥未加载，未启用完全访问或发送提示词');
       if (nativeGuard && use === 'codex') {
-        const listed = await connection.agent.request('_codex/hooks/list', { cwd: record.cwd });
-        const hooks = listed?.hooks?.filter(hook => hook.command === nativeGuard.command || JSON.stringify(hook).includes(nativeGuard.command)) || [];
-        if (!hooks.some(hook => /pre.?tool.?use/i.test(JSON.stringify(hook))) || hooks.some(hook => hook.enabled === false)) throw new Error('Codex 未加载控制台许可桥，未发送提示词');
-        const trusted = await connection.agent.request('_codex/hooks/trust', { cwd: record.cwd, hooks: hooks.map(hook => ({ key: hook.key, currentHash: hook.currentHash })) });
+        // 并发会话共用同一份用户 config（~/.codex/config.toml）里的 hooks.state 键：sessionFlags 钩子的键只按
+        // 「来源+事件+序号」命名，而 trusted_hash 是本会话桥命令（含每会话 uuid 的桥文件路径）的哈希——后写入的
+        // 会话会把先写入的会话顶成「未信任」。同一秒并发开局时（2026-12-31 run 103011/103012）核验会读到假阴性，
+        // 退避重写并复核即可收敛；只有持续核验不过才判定失败、不发送提示词。
+        let trusted = null;
+        for (let attempt = 1; attempt <= 8; attempt++) {
+          const listed = await connection.agent.request('_codex/hooks/list', { cwd: record.cwd });
+          const hooks = listed?.hooks?.filter(hook => hook.command === nativeGuard.command || JSON.stringify(hook).includes(nativeGuard.command)) || [];
+          if (!hooks.some(hook => /pre.?tool.?use/i.test(JSON.stringify(hook))) || hooks.some(hook => hook.enabled === false)) throw new Error('Codex 未加载控制台许可桥，未发送提示词');
+          trusted = await connection.agent.request('_codex/hooks/trust', { cwd: record.cwd, hooks: hooks.map(hook => ({ key: hook.key, currentHash: hook.currentHash })) });
+          if (trusted?.trusted === true) break;
+          await new Promise(resolve => setTimeout(resolve, 100 * attempt + Math.floor(Math.random() * 100)));
+        }
         if (trusted?.trusted !== true) throw new Error('Codex 许可桥未能核验，未发送提示词');
       }
       if (use === 'acp' && launch?.model) {
