@@ -1127,7 +1127,7 @@ export async function saveStreamToDownloadDir(
         // 清理失败不覆盖原始错误
       }
     }
-    throw err;
+    throw err as Error;
   }
   const okRes: ArtifactSaveResult = { saved: true, fileName: uniqueName, uri: joinArtifactFileUri(dirUri, uniqueName) };
   return okRes;
@@ -1186,7 +1186,7 @@ async function saveViaDownloadDir(
         return directRes;
       } catch (err) {
         if (String((err as Error)?.message ?? '').startsWith('下载失败')) {
-          throw err;
+          throw err as Error;
         }
         writeFailed = true;
       }
