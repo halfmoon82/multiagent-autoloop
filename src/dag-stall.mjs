@@ -485,14 +485,18 @@ function transientFailureOf(verifyObj) {
   };
 }
 
-// 失败签名归一：优先提取 verify 失败用例集合（排序去重，忽略顺序与耗时），其次归一 worker 回执或报错原因。
-export function normalizeFailureSignature({ verifyResult = null, tests = null, reason = null, error = null } = {}) {
-  const verifyObj = verifyResult || tests || null;
-  const verifyFailed = Boolean(
+function isVerifyFailedObj(verifyObj) {
+  return Boolean(
     verifyObj && typeof verifyObj === 'object'
     && (verifyObj.ok === false || (Number.isInteger(verifyObj.exitCode) && verifyObj.exitCode !== 0)
       || (Array.isArray(verifyObj.failedTests) && verifyObj.failedTests.length > 0)),
   );
+}
+
+// 失败签名归一：优先提取 verify 失败用例集合（排序去重，忽略顺序与耗时），其次归一 worker 回执或报错原因。
+export function normalizeFailureSignature({ verifyResult = null, tests = null, reason = null, error = null } = {}) {
+  const verifyObj = verifyResult || tests || null;
+  const verifyFailed = isVerifyFailedObj(verifyObj);
   // 结构化瞬态优先：timedOut/signal 明确时走稳定瞬态签名，不再被失败用例或文本签名分流。
   if (verifyFailed) {
     const transient = transientFailureOf(verifyObj);
@@ -588,10 +592,8 @@ function resolveNodeFailureSignature({ rootRun, nodeId, fallbackError = '', veri
     if (sig.signature) return sig;
   }
   const nodeVerify = node?.verifyResult || node?.tests || null;
-  const nodeVerifyFailed = Boolean(
-    nodeVerify && (nodeVerify.ok === false || (Number.isInteger(nodeVerify.exitCode) && nodeVerify.exitCode !== 0) || nodeVerify.failedTests?.length),
-  );
-  if (nodeVerifyFailed && (!errStr || GENERIC_REASON_RE.test(errStr) || node?.gateReason === 'verify-failed')) {
+  const nodeVerifyFailed = isVerifyFailedObj(nodeVerify);
+  if (nodeVerifyFailed && (!errStr || GENERIC_REASON_RE.test(errStr))) {
     const sig = normalizeFailureSignature({ verifyResult: nodeVerify });
     if (sig.signature) return sig;
   }
@@ -716,11 +718,13 @@ export function findDagStalls(runs, { now = Date.now(), thresholdMs = STALL_THRE
     for (const [nodeId, node] of Object.entries(run.publish?.nodes || {})) {
       if (!node?.lastError || !Number.isFinite(node.errorSince)) continue;
       if (now - node.errorSince < thresholdMs) continue;
-      // Spec §2.4（#1590）：结构化验证字段随 stall 透传（不漏传 timedOut/signal/exitCode），
-      // 避免 lastError 为具体文本时签名回落文本路径、丢失结构化瞬态信息。
+      // 仅当当前 lastError 本身是泛化失败标记（如 verify-failed）且节点存有失败验证回执时才透传 verifyResult；
+      // 具体独立报错（如磁盘 ENOSPC）不得带入先前验证残留的 node.tests，防止签名与连续故障误判。
+      const nodeVerify = node.verifyResult || node.tests || null;
+      const attachVerify = GENERIC_REASON_RE.test(String(node.lastError).trim()) && isVerifyFailedObj(nodeVerify);
       stalls.push({ runId: run.runId, planId: run.planId, project: run.project, nodeId, state: node.state ?? null,
         since: node.errorSince, count: node.errorCount ?? 1, error: redactError(node.lastError),
-        ...(node.verifyResult || node.tests ? { verifyResult: node.verifyResult || node.tests } : {}) });
+        ...(attachVerify ? { verifyResult: nodeVerify } : {}) });
     }
   }
   return stalls;

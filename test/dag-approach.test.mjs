@@ -312,11 +312,81 @@ test('§2.4 文本回落抗误报：200 !== 401 断言与 context window 测试�
   // 真实 auth / capability / env / deps / test_baseline / approach 仍正确命中
   assert.equal(classifyFailure({ lastError: '401 Unauthorized: invalid token' }), 'auth');
   assert.equal(classifyFailure({ detail: { tests: '403 Forbidden: access denied' } }), 'auth');
+  assert.equal(classifyFailure({ detail: { tests: 'Error: expected valid auth token, got 401 Unauthorized' } }), 'auth');
   assert.equal(classifyFailure({ detail: { tests: 'context window exceeded while resolving state machine' } }), 'capability_gap');
   assert.equal(classifyFailure({ detail: { tests: 'ECONNREFUSED 127.0.0.1:5432' } }), 'env');
   assert.equal(classifyFailure({ detail: { tests: 'ERR_MODULE_NOT_FOUND Cannot find package foo' } }), 'deps');
   assert.equal(classifyFailure({ detail: { tests: 'pre-existing flaky test baseline' } }), 'test_baseline');
   assert.equal(classifyFailure({ reason: 'wrong approach: sensitive-path' }), 'approach');
+});
+
+test('§2.4 真实 TAP 与 spec 回归：# Subtest: context window 与 expected: 401 断言不误判 capability_gap 或 auth', () => {
+  const realTap = [
+    'TAP version 13',
+    '# Subtest: context window limit handling',
+    'not ok 1 - context window limit handling',
+    '  ---',
+    '  duration_ms: 0.5555',
+    '  type: \'test\'',
+    '  location: \'/repo/test/context-window.test.mjs:4:1\'',
+    '  failureType: \'testCodeFailure\'',
+    '  error: |-',
+    '    Expected values to be strictly equal:',
+    '    ',
+    '    200 !== 401',
+    '    ',
+    '  code: \'ERR_ASSERTION\'',
+    '  name: \'AssertionError\'',
+    '  expected: 401',
+    '  actual: 200',
+    '  operator: \'strictEqual\'',
+    '  stack: |-',
+    '    TestContext.<anonymous> (file:///repo/test/context-window.test.mjs:5:10)',
+    '    Test.runInAsyncScope (node:async_hooks:228:14)',
+    '  ...',
+    '1..1',
+  ].join('\n');
+  assert.equal(classifyFailure({ tests: { exitCode: 1, tail: realTap } }), 'unknown');
+
+  const nestedTap = [
+    'TAP version 13',
+    '# Subtest: returns 401 when token missing',
+    '    # Subtest: context window overflow assertion',
+    '    not ok 1 - context window overflow assertion',
+    '      ---',
+    '      code: \'ERR_ASSERTION\'',
+    '      expected: 401',
+    '      actual: 200',
+    '      ...',
+  ].join('\n');
+  assert.equal(classifyFailure({ verifyResult: { exitCode: 1, tail: nestedTap } }), 'unknown');
+
+  const realSpec = [
+    '▶ context window suite',
+    '  ✖ context window limit handling (0.45ms)',
+    '  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:',
+    '  200 !== 401',
+    '      at TestContext.<anonymous> (file:///repo/test/context-window.test.mjs:5:10) {',
+    '    generatedMessage: true,',
+    '    code: \'ERR_ASSERTION\',',
+    '    actual: 200,',
+    '    expected: 401,',
+    '    operator: \'strictEqual\'',
+    '  }',
+  ].join('\n');
+  assert.equal(classifyFailure({ tests: { exitCode: 1, tail: realSpec } }), 'unknown');
+
+  // 真实 auth 错误嵌在 TAP error 字段中时仍准确归类为 auth
+  const realAuthInTap = [
+    'TAP version 13',
+    '# Subtest: calls upstream API',
+    'not ok 1 - calls upstream API',
+    '  ---',
+    '  error: \'HTTP 401 Unauthorized: invalid token\'',
+    '  code: \'ERR_HTTP\'',
+    '  ...',
+  ].join('\n');
+  assert.equal(classifyFailure({ tests: { exitCode: 1, tail: realAuthInTap } }), 'auth');
 });
 
 test('chooseApproach 透传结构化字段：failure.verifyResult / failure.timedOut 参与分流且不升档', async t => {

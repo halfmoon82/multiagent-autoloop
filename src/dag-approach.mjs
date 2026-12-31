@@ -46,11 +46,16 @@ export function isTransientFailure({ timedOut, signal, exitCode } = {}) {
   return isTransientVerifyExitCode(exitCode);
 }
 
-// 文本回落抗误报：HTTP 状态码断言失败行（如 Expected 200 !== 401）是单测断言噪声，不是真实 auth 故障。
-const HTTP_ASSERTION_LINE = /\b\d{3}\s*(?:!==|===|==|!=|<=|>=|<>)\s*\d{3}\b|\b(?:expected|actual|assert(?:ed|ion)?|got|received)\b[^\n]*?\b\d{3}\b[^\n]*?\b\d{3}\b/i;
-// 测试名/用例标题行（TAP not ok、✗ 等标记、FAIL xxx.test.mjs、列表用例条目）：其措辞不构成真实错误证据，
-// 防止测试标题里的 context window 等字样误触发 capability_gap 升档。
-const TEST_TITLE_LINE = /^\s*(?:not ok\b|ok \d+\s*[-#]|#\s*(?:sub)?test\b|[✗✔✓✘✖×√❌⚠]\s*|\d+[.)]\s|[-*•]\s*(?:test|it|spec|case|scenario|用例|场景)\b|(?:FAIL|PASS)(?:ED)?\s+[^\n]*\.(?:test|spec)\.\w+)/;
+// 文本回落抗误报：HTTP 状态码断言失败行（含 200 !== 401、expected 200 to equal 401、
+// TAP/AssertionError 独立字段 expected: 401 / actual: 401, 以及断言 diff +401/-401）是单测断言噪声，不是真实 auth 故障。
+const HTTP_ASSERTION_LINE = /\b\d{3}\s*(?:!==|===|==|!=|<=|>=|<>)\s*\d{3}\b|\b(?:expected|actual|assert(?:ed|ion)?|got|received)\b[^\n]*?\b\d{3}\b[^\n]*?\b\d{3}\b|^\s*(?:expected|actual|received|got)\s*:\s*['"]?\d{3}['"]?\s*,?\s*$|^\s*[+-]\s*['"]?\d{3}['"]?\s*,?\s*$/i;
+// 测试名/用例标题行与堆栈定位噪声（TAP # Subtest: / not ok / ok N、spec ✖ / ▶ 等标记、FAIL xxx.test.mjs、location/stack）：
+// 其措辞不构成真实错误证据，防止测试标题或文件路径里的 context window / 401 等字样误触发 capability_gap 升档或 auth 误判。
+const TEST_RUNNER_TITLE_LINE = /^\s*(?:not ok\b|ok \d+\s*[-#]|#\s*(?:sub)?test\b|[✗✔✓✘✖×√❌⚠▶]\s*|(?:FAIL|PASS)(?:ED)?\s+[^\n]*\.(?:test|spec)\.\w+|location:\s*|test at\s+[^\n]+:\d+:\d+\s*$|at\s+[^\n]+:\d+:\d+\)?(?:\s*\{)?\s*$|[\w.<>$]+\s+\((?:file:\/\/|node:|\/)[^\n]+:\d+:\d+\)\s*$)/i;
+const TEST_TITLE_LINE = new RegExp(
+  `${TEST_RUNNER_TITLE_LINE.source}|^\\s*(?:\\d+[.)]\\s|[-*•]\\s*(?:test|it|spec|case|scenario|用例|场景)\\b)`,
+  'i',
+);
 
 export function classifyFailure({ failureCategory, reason, detail, lastError, tests, receiptDiag, verifyResult, timedOut, signal, exitCode } = {}) {
   const explicit = String(failureCategory ?? detail?.failureCategory ?? detail?.category ?? '').trim();
@@ -93,9 +98,9 @@ export function classifyFailure({ failureCategory, reason, detail, lastError, te
   if (!text) return 'unknown';
 
   const lines = text.split('\n');
-  // capability 扫描排除测试标题行；auth 扫描排除 HTTP 状态码断言行；其余类别仍扫全文。
+  // capability 扫描排除测试标题与堆栈定位行；auth 扫描排除 HTTP 状态码断言行与测试运行器标题/堆栈行；其余类别仍扫全文。
   const capabilityText = lines.filter(line => !TEST_TITLE_LINE.test(line)).join('\n');
-  const authText = lines.filter(line => !HTTP_ASSERTION_LINE.test(line)).join('\n');
+  const authText = lines.filter(line => !HTTP_ASSERTION_LINE.test(line) && !TEST_RUNNER_TITLE_LINE.test(line)).join('\n');
 
   if (capabilityText && CAPABILITY_PATTERN.test(capabilityText)) return 'capability_gap';
   if (authText && AUTH_PATTERN.test(authText)) return 'auth';
