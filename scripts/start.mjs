@@ -7,8 +7,14 @@ import { startDagControllers } from '../src/dag-runtime.mjs';
 import { createDagStallSweeper } from '../src/dag-stall.mjs';
 import { createCardCloseoutSweeper } from '../src/card-closeout.mjs';
 import { assertNoRuntimeMaintenance } from '../src/runtime-maintenance.mjs';
+import { alignRulesReleasePaths } from '../src/rules-release-paths.mjs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 const config = loadConsoleConfig();
 assertNoRuntimeMaintenance(config.root);
+// #1604：升级后 rules.json 里内置代理的命令仍指向旧 release 目录；启动时对齐到当前版本（先备份、记审计）。
+const rulesAlign = alignRulesReleasePaths({ rulesFile: config.rulesFile, currentDir: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..') });
+if (rulesAlign.changed) console.log(`rules.json 内置代理路径已对齐当前版本：${rulesAlign.rewrites.length} 处（备份 ${path.basename(rulesAlign.backup)}）`);
 const server = createConsoleServer(config);
 // 内存快照挂回共享 config：下方 notifier / 收口 / DAG 控制器与巡检统一走内存快照，不再落进磁盘兜底。
 config.hubSnapshot = server.hubSnapshot || null;
