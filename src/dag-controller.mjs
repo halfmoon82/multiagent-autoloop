@@ -10,6 +10,7 @@ import { closeoutSupersededRuns } from './dag-stall.mjs';
 import { repoFromRemote } from './pr-review-chain.mjs';
 import { sanitizeCompressedOutput } from './plugins/billion-context/sanitize.mjs';
 import { mapKnownDeviations } from './dag-publish.mjs';
+import { resolveVerifyBudget, formatVerifiedSummary, recordVerifyTelemetry } from './verify-budget.mjs';
 import { buildLedgerInjection } from './scheduling-context.mjs';
 import { PONYTAIL_DEV_PROMPT, PONYTAIL_REVIEW_PROMPT, CONTEXT_ECONOMY_PROMPT } from './ponytail-guide.mjs';
 import { memThrottleFor } from './mem-throttle.mjs';
@@ -364,9 +365,29 @@ export function extractApprovedShaFromComments(comments, headSha, { merged = fal
 // throttle：内存严重级并发降级（src/mem-throttle.mjs）。缺省取运行目录（dag-runs 的上级）共享实例；
 // 其配置缺省关闭，关闭时 limit 恒为 MAX_SLOTS 且不做任何额外检查，行为与接入前一致。
 const defaultThrottle = store => (store?.directory ? memThrottleFor(path.dirname(store.directory)) : null);
-export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store), effectiveLimit = null, cards = null, onVerifySettled = null, inspectPatch = null, inspectExternalDelivery = null, verifyExternalDesign = null, inspectIntegrationReview = null, unregisteredGraceMs = PATCH_WAIT_UNREGISTERED_GRACE_MS } = {}) {
+export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store), effectiveLimit = null, cards = null, onVerifySettled = null, inspectPatch = null, inspectExternalDelivery = null, verifyExternalDesign = null, inspectIntegrationReview = null, unregisteredGraceMs = PATCH_WAIT_UNREGISTERED_GRACE_MS, verifyTelemetryPath = null } = {}) {
   const loadRoot = () => store.getRun(rootRunId);
   const verifications = new Map();
+  // Spec §2.3 控制器侧可选验证耗时遥测：0600 追加写、失败静默，绝不阻塞或抛错；路径只位于控制面运行目录，绝不传给测试子进程。
+  const verifyTelemetryTarget = String(verifyTelemetryPath ?? '').trim();
+  const recordVerifyTelemetryEntry = (root, id, ver) => {
+    if (!verifyTelemetryTarget) return;
+    try {
+      recordVerifyTelemetry({
+        telemetryPath: verifyTelemetryTarget,
+        entry: {
+          at: new Date(now()).toISOString(),
+          rootRunId: String(root?.runId ?? rootRunId ?? ''),
+          nodeId: String(id),
+          verifyTier: ver?.verifyTier != null ? String(ver.verifyTier) : null,
+          command: ver?.command != null ? String(ver.command) : null,
+          cached: ver?.cached === true,
+          exitCode: typeof ver?.tests?.exitCode === 'number' ? ver.tests.exitCode : null,
+          durationMs: Number.isFinite(ver?.durationMs) ? ver.durationMs : null,
+        },
+      });
+    } catch { /* 遥测失败静默，绝不中断验证/调度主链路 */ }
+  };
   const observedHubStates = new Map(); // runId → { status, queueReason }
   const patchWaitGraceMs = Number.isFinite(Number(unregisteredGraceMs)) && Number(unregisteredGraceMs) >= 0
     ? Number(unregisteredGraceMs) : PATCH_WAIT_UNREGISTERED_GRACE_MS;
@@ -576,7 +597,15 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       lines.push(PONYTAIL_DEV_PROMPT);
       lines.push('DAG worker 容量边界：在已授权范围内完成节点；确实因容量无法完成时按回执报 failed（failureCategory 填 capability_gap），tests 写明实际障碍，由调度侧决定升档或拆批。');
     }
-    else if (run.role === 'review') lines.push(PONYTAIL_REVIEW_PROMPT);
+    else if (run.role === 'review') {
+      lines.push(PONYTAIL_REVIEW_PROMPT);
+      // Spec §2.3：仅当已验证摘要的 commit 与当前待审 commit 全等时注入只读摘要；
+      // 禁止跨 commit 注入或伪造——旧 commit 摘要已由控制器在 commit 变化/验证失败时清除。
+      const verified = n.verifyEvidence;
+      if (verified?.verifiedSummary && n.commit && String(verified.commit) === String(n.commit)) {
+        lines.push(`已验证摘要（只读；controller 已对当前待审 commit ${verified.commit} 通过 ${verified.verifyTier || '验证'} 验证${verified.cached ? '，缓存命中' : ''}，以下六项结论直接采信，勿对同一 commit 重复盲跑同档命令）：${verified.verifiedSummary}`);
+      }
+    }
     lines.push(CONTEXT_ECONOMY_PROMPT);
     // 回执模板写进派发提示：worker 只看到契约与 expectedAdvanceId 时容易漏掉 detail，
     // 中台解析出空 detail 会被判 malformed，Hub run 终态却没有合法 advance，节点白跑一轮（2026-11-19 device-binding review）。
@@ -952,7 +981,22 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       task = { done: false, notify: false }; verifications.set(id, task);
       // Background work only fills this mailbox; persisted node state has one writer (tick).
       void (async () => {
-        try { task.result = await publisher.verify({ nodeId: id, slot: n.slot, branch: n.branch, worktree: rt.slotPath(n.slot), runId: root.runId, base: n.prepareBase, commit: verifying.commit }); }
+        try {
+          // Spec §2.3：按 union(声明文件, 实际改动文件) 最高风险定档后整体传入；实际清单来自 commitPr 回传。
+          // 旧调用方/夹具未回传 changedFiles 时不预判档，由 publisher verify 从 git 现取，绝不允许仅按声明降档。
+          const spec = root.nodes.find(item => item.id === id);
+          const declaredFiles = Array.isArray(spec?.contract?.files) ? spec.contract.files : [];
+          const actualChangedFiles = Array.isArray(n.actualChangedFiles) ? n.actualChangedFiles : null;
+          let verifyBudget = null;
+          if (actualChangedFiles) {
+            const budgetWorktree = rt.slotPath(n.slot);
+            let packageJson = null;
+            try { packageJson = JSON.parse(readFileSync(path.join(budgetWorktree, 'package.json'), 'utf8')); } catch { packageJson = null; }
+            verifyBudget = resolveVerifyBudget({ declaredFiles, actualChangedFiles, packageJson, repoRoot: budgetWorktree });
+          }
+          task.result = await publisher.verify({ nodeId: id, slot: n.slot, branch: n.branch, worktree: rt.slotPath(n.slot), runId: root.runId, base: n.prepareBase, commit: verifying.commit, declaredFiles,
+            ...(actualChangedFiles ? { changedFiles: actualChangedFiles, verifyBudget } : {}) });
+        }
         catch (error) { task.failed = true; task.error = error; }
         finally {
           task.done = true;
@@ -971,13 +1015,30 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     n.lastError = null;
     const ver = task.result;
     applyVerification(root, id, n, ver);
+    recordVerifyTelemetryEntry(root, id, ver);
     if (ver.slotStateChanged) {
+      delete n.verifyEvidence; // 槽位变动即作废：旧 commit 摘要不得再进后续审阅。
       n.state = 'blocked'; n.blockedRole = 'dev'; n.blockedReason = 'verify-changed-slot';
       await releaseNodeSlot(root, st, id);
     } else if (!ver.ok) {
+      delete n.verifyEvidence; // 验证未通过：不得以旧摘要作为审阅依据。
       await failure(root, st, id, (verifying.runId && store.getRun(verifying.runId)) || await latest(root, id, 'dev'), 'verify-failed');
       delete n.rebasedTo;
     } else {
+      // Spec §2.3：验证通过后把六项摘要绑定到被验证 commit 持久化在节点状态；commit 变化必须重新绑定，绝不复用旧摘要。
+      const commit = String(verifying.commit ?? '');
+      n.verifyEvidence = {
+        commit,
+        verifyTier: ver.verifyTier != null ? String(ver.verifyTier) : null,
+        command: ver.command != null ? String(ver.command) : null,
+        envContractDigest: ver.envContractDigest != null ? String(ver.envContractDigest) : null,
+        changedFiles: Array.isArray(ver.changedFiles) ? [...new Set(ver.changedFiles.map(normalizeProjectPath))].sort() : [],
+        verifiedAt: ver.verifiedAt != null ? String(ver.verifiedAt) : null,
+        ...(Array.isArray(ver.excludedBrowserSuites) && ver.excludedBrowserSuites.length ? { excludedBrowserSuites: ver.excludedBrowserSuites } : {}),
+        verifiedSummary: ver.verifiedSummary
+          || (ver.verifyTier ? formatVerifiedSummary({ commit, verifyTier: ver.verifyTier, command: ver.command, changedFiles: ver.changedFiles, envContractDigest: ver.envContractDigest, verifiedAt: ver.verifiedAt, excludedBrowserSuites: ver.excludedBrowserSuites }) : null),
+        cached: ver.cached === true,
+      };
       if (verifying.after === 'review') delete n.lastOwnerDecision;
       n.state = 'review'; n.todo = verifying.after === 'merge' ? null : { kind: 'review' };
       if (verifying.after === 'merge') delete n.rebasedTo;
@@ -1420,8 +1481,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         n.codeReviewAccepted = false; n.codeReviewStatus = n.codeReviewEvidence ? 'stale' : 'missing';
         if (n.designConformance !== null) n.designConformance = false;
         if (n.designEvidence) n.designEvidenceState = 'stale';
+        delete n.verifyEvidence; // Spec §2.3：新 commit 不得复用旧 commit 的已验证摘要。
       }
       n.commit = pr.commit;
+      // Spec §2.3：commitPr 基于 nodeDiffBase 回传完整改动文件清单（排序去重），记录实际改动文件供 union 定档。
+      // 旧调用方/夹具未回传 changedFiles 时保持 null，由 publisher verify 从 git 现取。
+      n.actualChangedFiles = Array.isArray(pr.changedFiles)
+        ? [...new Set(pr.changedFiles.map(normalizeProjectPath))].sort() : null;
       if (pr.outOfScope?.length) n.warnings = { ...(n.warnings || {}), outOfScope: pr.outOfScope };
       return verifyNode(root, st, id, run);
     }
@@ -1487,6 +1553,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         n.codeReviewAccepted = false; n.codeReviewStatus = n.codeReviewEvidence ? 'stale' : 'missing';
         if (n.designConformance !== null) n.designConformance = false;
         if (n.designEvidence) n.designEvidenceState = 'stale';
+        delete n.verifyEvidence; delete n.actualChangedFiles; // 变基后新 head 的改动清单未知，旧 commit 摘要与定档依据一并作废。
         n.commit = head; n.rebasedTo = head; n.state = 'review'; n.todo = { kind: 'review', rebase: true };
         n.warnings = { ...(n.warnings || {}), rebasedHead: head };
         return;
@@ -1651,6 +1718,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           if (released) {
             // 强推后的 head 往往只在远端：先取回控制器 mirror，再以取回的实际 head 作审阅基准。
             const head = await publisher.fetchHead({ nodeId: id, branch: n.branch });
+            delete n.verifyEvidence; delete n.actualChangedFiles; // 重审新 head：旧 commit 摘要与定档依据作废，不得跨 commit 复用。
             n.commit = head; n.rebasedTo = head;
             prepared = await reattempt(root, st, id, 'review', 'rebase-review', true);
           }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { mkNode, setup, fakeRt, fakeWip, fakePublisher, FakeHub } from './dag-fakes.mjs';
@@ -2093,4 +2093,221 @@ test('外部交付对账在最终节点写入失败后可用同一批证据恢�
   const recovered = await s.ctl.reconcileDelivery(input);
   assert.equal(recovered.nodes.a.state, 'accepted');
   assert.equal(s.store.getRun(s.root.runId).status, 'done');
+});
+
+// ── Spec §2.3 verify-budget-and-cache-contract：控制器接线层（union 定档 / 同 commit 摘要绑定 / 只读注入 / 遥测）──
+
+const shaOf = ch => ch.repeat(40);
+
+test('commitPr 实际改动文件与声明文件 union 最高风险定档：门禁文件必升 V3', async () => {
+  const s = setup([mkNode('a')]);
+  const verifies = [];
+  s.publisher.commitPr = async a => ({ prUrl: `https://x/pr/${a.nodeId}`, commit: shaOf('a'), changedFiles: ['src/dag-controller.mjs'] });
+  s.publisher.verify = async input => { verifies.push(input); return { ok: true, tests: { exitCode: 0 } }; };
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(verifies.length, 1);
+  const input = verifies[0];
+  assert.deepEqual(input.declaredFiles, ['src/a.mjs'], '声明文件取自节点契约');
+  assert.deepEqual(input.changedFiles, ['src/dag-controller.mjs'], 'commitPr 回传的实际改动文件原样传入');
+  assert.equal(input.verifyBudget.verifyTier, 'V3', 'union 触及门禁/执行器文件必须升 V3');
+  assert.ok(input.verifyBudget.reasons.some(reason => reason.startsWith('v3-gate-file:')));
+});
+
+test('敏感控制面文件 union 定档升 V2', async () => {
+  const s = setup([mkNode('a')]);
+  let input = null;
+  s.publisher.commitPr = async a => ({ prUrl: `https://x/pr/${a.nodeId}`, commit: shaOf('b'), changedFiles: ['src/config.mjs'] });
+  s.publisher.verify = async ctx => { input = ctx; return { ok: true, tests: { exitCode: 0 } }; };
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(input.verifyBudget.verifyTier, 'V2');
+  assert.ok(input.verifyBudget.reasons.some(reason => reason.startsWith('v2-sensitive-file:')));
+});
+
+test('文档盲区 fail-closed 回落 V1：未注册文档改动绝不进 V0 档', async () => {
+  const node = mkNode('a');
+  node.contract.files = ['docs/2026-12-31-unregistered-doc.md'];
+  const s = setup([node]);
+  let input = null;
+  s.publisher.commitPr = async a => ({ prUrl: `https://x/pr/${a.nodeId}`, commit: shaOf('c'), changedFiles: ['docs/2026-12-31-unregistered-doc.md'] });
+  s.publisher.verify = async ctx => { input = ctx; return { ok: true, tests: { exitCode: 0 } }; };
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(input.verifyBudget.verifyTier, 'V1');
+  assert.equal(input.verifyBudget.failClosed, true, '未映射文档必须 fail-closed');
+});
+
+test('旧 commitPr 未回传 changedFiles：不预判 verifyBudget，兼容 publisher 现取 git', async () => {
+  const s = setup([mkNode('a')]);
+  let input = null;
+  s.publisher.verify = async ctx => { input = ctx; return { ok: true, tests: { exitCode: 0 } }; };
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(input.verifyBudget, undefined, '无实际改动清单时不得凭声明单方面降档');
+  assert.equal(input.changedFiles, undefined);
+  assert.deepEqual(input.declaredFiles, ['src/a.mjs']);
+});
+
+test('verify 通过后同 commit 已验证摘要绑定节点状态并只读注入审阅提示词', async () => {
+  const s = setup([mkNode('a')]);
+  const commit = shaOf('d');
+  const verifiedAt = '2026-12-31T00:00:00.000Z';
+  const summary = JSON.stringify({ commit, verifyTier: 'V1', command: 'npm run test:base', changedFiles: ['src/a.mjs'], envContractDigest: 'envdig', verifiedAt });
+  s.publisher.commitPr = async a => ({ prUrl: `https://x/pr/${a.nodeId}`, commit, changedFiles: ['src/a.mjs'] });
+  s.publisher.verify = async () => ({ ok: true, tests: { exitCode: 0 }, verifyTier: 'V1', command: 'npm run test:base', envContractDigest: 'envdig', changedFiles: ['src/a.mjs'], verifiedAt, verifiedSummary: summary, cached: true });
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  const n = s.ctl.snapshot().nodes.a;
+  assert.equal(n.verifyEvidence?.commit, commit, '已验证摘要绑定被验证 commit');
+  assert.equal(n.verifyEvidence?.verifyTier, 'V1');
+  assert.equal(n.verifyEvidence?.command, 'npm run test:base');
+  assert.equal(n.verifyEvidence?.envContractDigest, 'envdig');
+  assert.deepEqual(n.verifyEvidence?.changedFiles, ['src/a.mjs']);
+  assert.equal(n.verifyEvidence?.verifiedAt, verifiedAt);
+  assert.equal(n.verifyEvidence?.verifiedSummary, summary);
+  assert.equal(n.verifyEvidence?.cached, true, '缓存命中同样绑定');
+  const prompt = s.hub.last('a', 'review').prompt;
+  assert.ok(prompt.includes(summary), '审阅提示词注入同 commit 只读已验证摘要');
+  assert.match(prompt, /已验证摘要/);
+});
+
+test('rework 新 commit：旧 commit 已验证摘要作废，新审阅提示词不复用', async () => {
+  const s = setup([mkNode('a')]);
+  const c1 = shaOf('1'); const c2 = shaOf('2');
+  let commit = c1;
+  const summaryFor = c => JSON.stringify({ commit: c, verifyTier: 'V1', command: 'npm run test:base', changedFiles: ['src/a.mjs'], envContractDigest: 'envdig', verifiedAt: '2026-12-31T00:00:00.000Z' });
+  s.publisher.commitPr = async a => ({ prUrl: `https://x/pr/${a.nodeId}`, commit, changedFiles: ['src/a.mjs'] });
+  s.publisher.verify = async input => ({ ok: true, tests: { exitCode: 0 }, verifyTier: 'V1', command: 'npm run test:base', envContractDigest: 'envdig', changedFiles: ['src/a.mjs'], verifiedAt: '2026-12-31T00:00:00.000Z', verifiedSummary: summaryFor(input.commit) });
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.a.verifyEvidence?.commit, c1);
+  // 审阅打回 rework → 开发重试产出新 commit
+  s.claimAll(); s.receipt('a', 'review', 'rework'); await s.ctl.tick();
+  commit = c2;
+  s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  const n = s.ctl.snapshot().nodes.a;
+  assert.equal(n.commit, c2);
+  assert.equal(n.verifyEvidence?.commit, c2, '新 commit 必须重新绑定自己的已验证摘要');
+  const prompt = s.hub.last('a', 'review').prompt;
+  const summaryLines = prompt.split('\n').filter(line => line.startsWith('已验证摘要'));
+  assert.equal(summaryLines.length, 1, '审阅提示词仅注入当前 commit 的一条已验证摘要');
+  assert.ok(!prompt.includes(summaryFor(c1)) && !summaryLines[0].includes(c1), '新审阅提示词不得注入旧 commit 摘要');
+  assert.ok(summaryLines[0].includes(summaryFor(c2)), '新审阅提示词注入新 commit 摘要');
+});
+
+test('控制器侧可选验证遥测：验证落定（含缓存命中）追加 0600，绝不阻塞主链路', async () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'dag-ctl-tele-'));
+  try {
+    const store = createRunStore({ directory });
+    const root = store.createRun({ project: '/proj', planId: 'p1', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('a')], designBaseline: null });
+    const hub = new FakeHub(); const rt = fakeRt(); const wip = fakeWip(); const publisher = fakePublisher();
+    const telemetryPath = path.join(directory, 'nested', 'verify-telemetry.jsonl');
+    const ctl = createController({ store, rootRunId: root.runId, hub, rt, wip, publisher, now: () => 1_000_000_000_000, verifyTelemetryPath: telemetryPath });
+    publisher.verify = async () => ({ ok: true, tests: { exitCode: 0 }, verifyTier: 'V1', command: 'npm run test:base', cached: true, durationMs: 12 });
+    await ctl.tick();
+    const run = store.listRuns().filter(r => r.nodeId === 'a' && r.role === 'dev').at(-1);
+    hub.set(run.hub.hubRunId, { status: 'done' });
+    store.advance(run.runId, { advanceId: run.expectedAdvanceId, runId: run.runId, nodeId: 'a', role: 'dev', generation: run.generation, attempt: run.attempt, outcome: 'done' });
+    await ctl.tick();
+    assert.ok(existsSync(telemetryPath), '验证落定后追加遥测文件');
+    assert.equal(statSync(telemetryPath).mode & 0o777, 0o600, '遥测文件必须 0600');
+    const entries = readFileSync(telemetryPath, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.ok(entries.some(entry => entry.nodeId === 'a' && entry.cached === true
+      && entry.verifyTier === 'V1' && entry.durationMs === 12 && entry.exitCode === 0), '缓存命中验证结果同样入遥测');
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+// ── 变基降级缺陷：审阅通过→合并被拒→变基重审时，控制器删除 n.actualChangedFiles 并把 prepareBase
+// 记成节点 commit，于是复验以 base==commit、不带 changedFiles 调 publisher.verify。
+// 这里用真实 git 仓 + 真实 publisher 作等价夹具，断言复验仍按可信主线 merge-base 定档 V3。
+test('变基重审复验不得降档：控制器以 base==commit 无 changedFiles 复验，真实 publisher 仍定 V3 且摘要含越界门禁文件', async t => {
+  const { ensureMirror } = await import('../src/dag-mirror.mjs');
+  const { createSlotRuntime } = await import('../src/dag-slots.mjs');
+  const { makeRepo, sh } = await import('./helpers-git.mjs');
+
+  const s = setup([mkNode('a')]);
+  const devSha = 'a'.repeat(40), rebased = 'b'.repeat(40);
+  s.publisher.commitPr = async a => { s.publisher.calls.push(['commitPr', a.nodeId]); return { prUrl: 'https://x/pr/a', commit: devSha, changedFiles: ['src/a.mjs', 'src/server.mjs'] }; };
+  s.publisher.fetchHead = async a => { s.publisher.calls.push(['fetchHead', a.nodeId]); return rebased; };
+  let firstMerge = true;
+  s.publisher.merge = async a => {
+    s.publisher.calls.push(['merge', a.nodeId, a.commit]);
+    if (firstMerge) { firstMerge = false; const error = new Error('远端 PR head 与已审 SHA 不一致'); error.code = 'HEAD_MISMATCH'; error.head = rebased; throw error; }
+    return { mergeCommit: 'm-a' };
+  };
+
+  // 真实仓夹具：分支提交 src/a.mjs + 越界 src/server.mjs，主线前进后把分支变基。
+  const realDirectory = mkdtempSync(path.join(tmpdir(), 'dag-ctl-rebase-'));
+  t.after(() => rmSync(realDirectory, { recursive: true, force: true }));
+  const { project, remote } = makeRepo();
+  const realStore = createRunStore({ directory: realDirectory });
+  const realMirror = await ensureMirror({ root: realDirectory, remoteUrl: remote, baseBranch: 'main' });
+  const aNode = mkNode('a');
+  const realRoot = realStore.createRun({
+    project, remoteUrl: remote, mirrorPath: realMirror.mirrorPath, baseBranch: 'main', baseCommit: realMirror.baseCommit,
+    planId: 'p', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true, nodeId: ROOT_NODE, role: 'dev',
+    nodes: [{ ...aNode, contract: { ...aNode.contract, files: ['src/a.mjs'] } }],
+  });
+  const realRt = createSlotRuntime({ project: realMirror.mirrorPath, gitDir: realMirror.mirrorPath, runId: realRoot.runId });
+  await realRt.ensureSlots();
+  const prepared = await realRt.prepare({ slot: 1, nodeId: 'a', branch: 'feat/a', base: 'refs/heads/main' });
+  realStore.updateRun(realRoot.runId, { publish: { nodes: { a: { prepareBase: prepared.baseCommit } } } });
+  const realPublisher = createPublisher({
+    store: realStore, rootRunId: realRoot.runId, rt: realRt, gh: {},
+    runTests: async () => ({ exitCode: 0, summary: '1 passed' }), baseRef: 'refs/heads/main',
+  });
+  const worktree = realRt.slotPath(1);
+  mkdirSync(path.join(worktree, 'src'), { recursive: true });
+  writeFileSync(path.join(worktree, 'src/a.mjs'), 'export const a = 1;\n');
+  writeFileSync(path.join(worktree, 'src/server.mjs'), 'export const server = 1;\n'); // 越界 V3 门禁路径
+  writeFileSync(path.join(project, 'main-note.md'), 'main moved\n');
+  sh(project, 'add', '-A'); sh(project, 'commit', '-qm', 'main moved'); sh(project, 'push', '-q', 'origin', 'main');
+  sh(worktree, 'add', '-A'); sh(worktree, 'commit', '-qm', 'node a');
+  sh(worktree, 'fetch', '-q', remote, 'main'); sh(worktree, 'rebase', '-q', 'FETCH_HEAD');
+  const rebasedSha = sh(worktree, 'rev-parse', 'HEAD');
+  assert.notEqual(rebasedSha, prepared.baseCommit, '前置：变基后 head 已离开主线');
+
+  // 控制器给出的 base/commit 是假 SHA，映射到真实仓变基后的 head；其余入参原样透传。
+  const verifyCalls = [];
+  s.publisher.verify = async args => {
+    verifyCalls.push(args);
+    const real = sha => (sha === rebased ? rebasedSha : sha);
+    // 与生产一致：控制器状态即 publisher 读到的冻结 prepareBase。
+    realStore.updateRun(realRoot.runId, { publish: { nodes: { a: { prepareBase: real(args.base) } } } });
+    return await realPublisher.verify({
+      nodeId: args.nodeId, worktree, commit: real(args.commit),
+      ...(args.base == null ? {} : { base: real(args.base) }),
+      ...(Array.isArray(args.changedFiles) ? { changedFiles: args.changedFiles } : {}),
+      ...(args.verifyBudget ? { verifyBudget: args.verifyBudget } : {}),
+      ...(Array.isArray(args.declaredFiles) ? { declaredFiles: args.declaredFiles } : {}),
+    });
+  };
+
+  // 真实 publisher 走 git 子进程，验证跨 tick 才落定。
+  const tickUntil = async (ready, what) => {
+    for (let i = 0; i < 300; i += 1) {
+      await s.ctl.tick();
+      if (ready()) return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail(`等待超时：${what}（${JSON.stringify(s.ctl.snapshot().nodes.a)}）`);
+  };
+  const reviewCount = () => s.hub.dispatched.filter(d => d.run.nodeId === 'a' && d.run.role === 'review').length;
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  await tickUntil(() => reviewCount() === 1, '首审派发');
+  s.claimAll(); s.receipt('a', 'review', 'accepted'); // 合并被拒 → 变基重审
+  await tickUntil(() => reviewCount() === 2, '变基重审派发');
+  s.claimAll(); s.receipt('a', 'review', 'accepted'); // 新 head 复验 → 合并
+  await tickUntil(() => s.ctl.snapshot().nodes.a.state === 'accepted', '复验后合并');
+  assert.equal(verifyCalls.length, 2, '开发后 + 变基后各复验一次');
+  const second = verifyCalls.at(-1);
+  assert.equal(second.base, rebased, '前置：重审基准被记成节点 commit');
+  assert.equal(second.commit, rebased);
+  assert.equal(second.changedFiles, undefined, '变基后 actualChangedFiles 已删除，不得再传定档清单');
+  assert.equal(second.verifyBudget, undefined, '没有实际清单时不得自带定档绕过重算');
+  const evidence = s.ctl.snapshot().nodes.a.verifyEvidence;
+  assert.equal(evidence.verifyTier, 'V3', '越界门禁改动不得因 base==commit 降档');
+  assert.ok(evidence.changedFiles.includes('src/server.mjs'), '复验摘要必须含越界门禁文件');
+  assert.ok(evidence.changedFiles.includes('src/a.mjs'));
 });
