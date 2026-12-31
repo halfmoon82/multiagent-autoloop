@@ -74,11 +74,27 @@ function usageLedgerRoot({ stateRoot = null, dagContext = null, env = process.en
 // ok / failed / cancelled / steer / reconcile_anomaly; usage is a sanitized scalar
 // observation only, so an unpriced or unreconciled round keeps costUsd null plus an
 // unpricedReason instead of implying a price it never had.
-function appendWorkerUsageLedger({ root = null, outcome = 'ok', usage = null, billingUsage = null, meta = null } = {}) {
+function appendWorkerUsageLedger({ root = null, outcome = 'ok', usage = null, billingUsage = null, observedUsage = null, meta = null } = {}) {
   const target = usageLedgerRoot({ stateRoot: root, ...(meta?.dagContext ? { dagContext: meta.dagContext } : {}) });
   if (!target) return { ok: false, error: 'ledger_path_unresolved' };
-  const scalar = sanitizeScalarUsage(usage) || sanitizeScalarUsage(billingUsage?.hubUsage)
-    || (Array.isArray(billingUsage?.rows) ? billingUsage.rows.map(row => sanitizeScalarUsage(row)).find(Boolean) : null);
+  const observedList = Array.isArray(observedUsage)
+    ? observedUsage
+    : Array.isArray(observedUsage?.observations) ? observedUsage.observations : [];
+  const rowScalar = row => sanitizeScalarUsage(
+    row && typeof row === 'object' && row.usage && typeof row.usage === 'object'
+      ? {
+          ...row.usage,
+          ...(typeof row.reconcileStatus === 'string' ? { reconcileStatus: row.reconcileStatus } : {}),
+          ...(typeof row.unpricedReason === 'string' ? { unpricedReason: row.unpricedReason } : {}),
+          ...(typeof row.cacheWriteBreakdownPresent === 'boolean' ? { cacheWriteBreakdownPresent: row.cacheWriteBreakdownPresent } : {}),
+        }
+      : row,
+  );
+  const scalar = sanitizeScalarUsage(usage)
+    || observedList.map(rowScalar).find(Boolean)
+    || sanitizeScalarUsage(billingUsage?.hubUsage)
+    || (Array.isArray(billingUsage?.rows) ? billingUsage.rows.map(rowScalar).find(Boolean) : null)
+    || (Array.isArray(billingUsage?.observedUsage) ? billingUsage.observedUsage.map(rowScalar).find(Boolean) : null);
   const record = {
     ...(ledgerTextValue(meta?.ts) ? { ts: ledgerTextValue(meta.ts) } : {}),
     outcome: ledgerTextValue(outcome) || 'ok',
@@ -691,8 +707,17 @@ export class ConsoleWorkerRequests {
       }
     }
     this.requests.set(id, entry);
+    const workerMeta = {
+      requestId: id,
+      ...(ledgerTextValue(body.dagContext?.runId) ? { runId: ledgerTextValue(body.dagContext.runId) } : {}),
+      ...(ledgerTextValue(body.dagContext?.rootRunId) ? { rootRunId: ledgerTextValue(body.dagContext.rootRunId) } : {}),
+      ...(ledgerTextValue(body.dagContext?.nodeId) ? { nodeId: ledgerTextValue(body.dagContext.nodeId) } : {}),
+      ...(ledgerTextValue(body.dagContext?.reworkId) ? { reworkId: ledgerTextValue(body.dagContext.reworkId) } : {}),
+      ...(ledgerTextValue(body.dagContext?.acceptanceId) ? { acceptanceId: ledgerTextValue(body.dagContext.acceptanceId) } : {}),
+      ...(num(body.dagContext?.attempt) != null ? { attempt: body.dagContext.attempt } : {}),
+    };
     entry.promise = this.manager.start({ kind: 'normal', project: target.project, prompt, workerLaunch: target.launch,
-      workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && repair), workerResume: coldHandoff ? null : resumeSession, workerParent: parentSession, workerScheduling: scheduling })
+      workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && repair), workerResume: coldHandoff ? null : resumeSession, workerParent: parentSession, workerScheduling: scheduling, workerMeta })
       .then(session => { entry.session = session; return session; })
       .catch(error => {
         const message = String(error?.message ?? error);
@@ -717,7 +742,8 @@ export class ConsoleWorkerRequests {
   finish(id) {
     const entry = this.requests.get(requestIdentity(id));
     if (!entry || entry.cancelled) throw new Error('worker request is unavailable or cancelled');
-    if (entry.reply) return { text: entry.reply, ...(entry.billingUsage ? { billingUsage: entry.billingUsage } : {}) };
+    const hasObserved = value => Array.isArray(value?.observations) && value.observations.length > 0;
+    if (entry.reply) return { text: entry.reply, ...(entry.billingUsage ? { billingUsage: entry.billingUsage } : {}), ...(hasObserved(entry.observedUsage) ? { observedUsage: entry.observedUsage } : {}) };
     const current = this.manager.list().find(item => item.id === entry.session?.id);
     // ACP can concatenate commentary and final chunks without a message boundary.
     // Restore only the transport fence's line boundary; never rewrite its payload.
@@ -751,15 +777,19 @@ export class ConsoleWorkerRequests {
     }
     entry.reply = text;
     entry.billingUsage = current.billingUsage || null;
-    return { text, ...(entry.billingUsage ? { billingUsage: entry.billingUsage } : {}) };
+    entry.observedUsage = hasObserved(current.observedUsage) ? current.observedUsage : null;
+    return { text, ...(entry.billingUsage ? { billingUsage: entry.billingUsage } : {}), ...(entry.observedUsage ? { observedUsage: entry.observedUsage } : {}) };
   }
 
   async cancel(id) {
     requestIdentity(id);
     let entry = this.requests.get(id);
     if (!entry) { entry = { cancelled: true }; this.requests.set(id, entry); }
+    const hasObserved = value => Array.isArray(value?.observations) && value.observations.length > 0;
+    const currentBeforeCancel = entry.session ? this.manager.list().find(item => item.id === entry.session.id) : null;
+    let observedUsage = hasObserved(currentBeforeCancel?.observedUsage) ? currentBeforeCancel.observedUsage : null;
     if (!entry.reply && entry.root && !entry.resumeFrom && entry.session) {
-      const current = this.manager.list().find(item => item.id === entry.session.id);
+      const current = currentBeforeCancel;
       const reason = current?.error
         || (current?.status === 'running' || current?.status === 'initializing'
           ? 'worker console session aborted before completion'
@@ -772,8 +802,10 @@ export class ConsoleWorkerRequests {
     entry.controller?.abort(new Error('worker request cancelled'));
     // A create may still be inside initialize. Its signal prevents any later prompt; await its cleanup.
     await entry.promise?.catch(() => {});
+    const currentBeforeClose = entry.session ? this.manager.list().find(item => item.id === entry.session.id) : null;
+    if (hasObserved(currentBeforeClose?.observedUsage)) observedUsage = currentBeforeClose.observedUsage;
     const closed = entry.session && this.manager.list().some(item => item.id === entry.session.id) ? await this.manager.close(entry.session.id) : null;
-    return { cancelled: true, ...(closed?.cleanupWarning ? { cleanupWarning: closed.cleanupWarning } : {}) };
+    return { cancelled: true, ...(observedUsage ? { observedUsage } : {}), ...(closed?.cleanupWarning ? { cleanupWarning: closed.cleanupWarning } : {}) };
   }
 }
 
@@ -875,6 +907,9 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   };
   let usageOutcome = 'failed';
   let usageBilling = null;
+  let usageObserved = null;
+  let lastSessionObservedUsage = null;
+  let session;
   // 台账写入必须在任何返回/抛出路径上都发生，且绝不能改写本轮真实结果或真实错误。
   const recordUsage = () => {
     try {
@@ -883,7 +918,8 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         outcome: usageOutcome,
         usage: usageBilling?.usage ?? usageBilling?.hubUsage ?? usageBilling ?? null,
         billingUsage: usageBilling,
-        meta: { ...usageMeta, sessionId: usageBilling?.sessionId ?? null, durationMs: Math.max(0, Date.now() - usageStartedAt) },
+        observedUsage: usageObserved ?? lastSessionObservedUsage,
+        meta: { ...usageMeta, sessionId: session?.id ?? usageBilling?.sessionId ?? null, durationMs: Math.max(0, Date.now() - usageStartedAt) },
       });
     } catch { /* 观测通道绝不能反噬业务轮次 */ }
   };
@@ -910,7 +946,6 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     if (!response.ok) throw new Error(value.error || `console request failed: ${response.status}`);
     return value;
   };
-  let session;
   let lastLive = '';
   let lastActivity = '';
   try {
@@ -964,11 +999,13 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         { type: 'result', subtype: 'success', result: text, session: turn.resume || requestId, text, finished: true },
         { platform: turn.model ?? null, use: turn.use ?? turn.model ?? null, sessionId: turn.resume || requestId,
           ...(session.usage ? { response: session.usage } : {}), billingUsage: session.billingUsage ?? null,
+          observedUsage: session.observedUsage ?? null,
           ...(session.reconcileAnomaly === true ? { includeScalarUsageOnly: true } : {}),
           ...(session.failureMode === true ? { failureMode: true } : {}) },
       );
       usageOutcome = reconcileOutcome(completed, 'ok');
       usageBilling = completed.billingUsage ?? (completed.usage ? { hubUsage: completed.usage } : null);
+      usageObserved = session.observedUsage ?? completed.observedUsage ?? null;
       emit(completed);
       return text;
     }
@@ -977,6 +1014,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
       signal?.throwIfAborted();
       const current = (await request('/api/scheduling-sessions')).find(item => item.id === session.id);
       if (!current) throw new Error('worker console session disappeared');
+      if (current.observedUsage) lastSessionObservedUsage = current.observedUsage;
       if (current.status === 'error' || current.status === 'closed') throw new Error(current.error || 'worker console session closed before completion');
       if (current.liveText && current.liveText !== lastLive) {
         lastLive = current.liveText;
@@ -991,13 +1029,15 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         const finalText = stripLabel && typeof completed.text === 'string'
           ? stripSchedulingTimersFromReceipt(completed.text, { label: stripLabel })
           : completed.text;
+        const settledObserved = completed.observedUsage ?? lastSessionObservedUsage ?? null;
         const settled = buildHubAcpResultEvent(
           { type: 'result', subtype: 'success', result: finalText, session: requestId, text: finalText, finished: true,
             ...(completed.billingUsage ? { billingUsage: completed.billingUsage } : {}) },
           { platform: turn.model ?? null, use: turn.use ?? turn.model ?? null, sessionId: requestId,
-            billingUsage: completed.billingUsage ?? null });
+            billingUsage: completed.billingUsage ?? null, observedUsage: settledObserved });
         usageOutcome = reconcileOutcome(settled, 'ok');
         usageBilling = settled.billingUsage ?? (settled.usage ? { hubUsage: settled.usage } : null);
+        usageObserved = settledObserved ?? settled.observedUsage ?? null;
         emit(settled);
         return finalText;
       }
@@ -1009,24 +1049,37 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     const steered = turn.steer === true || error?.steer === true;
     usageOutcome = steered ? 'steer' : (aborted ? 'cancelled' : 'failed');
     try {
+      if (!lastSessionObservedUsage && session?.id) {
+        const latest = (await request('/api/scheduling-sessions', undefined, null).catch(() => []))
+          ?.find?.(item => item.id === session.id);
+        if (latest?.observedUsage) lastSessionObservedUsage = latest.observedUsage;
+      }
       const scalar = buildHubAcpResultEvent(
         { ok: false, error: error?.message ?? String(error), session: requestId, ...(turn.usage ? { usage: turn.usage } : {}) },
         { includeScalarUsageOnly: true, use: turn.use ?? turn.model ?? null, sessionId: requestId,
-          ...(turn.usage ? { response: { usage: turn.usage } } : {}), ...(usageBilling ? { billingUsage: usageBilling } : {}) },
+          ...(turn.usage ? { response: { usage: turn.usage } } : {}),
+          ...(usageBilling ? { billingUsage: usageBilling } : {}),
+          ...(lastSessionObservedUsage ? { observedUsage: lastSessionObservedUsage } : {}) },
       );
-      if (Array.isArray(scalar?.observedUsage)) usageBilling = scalar.observedUsage[0] ?? null;
+      if (Array.isArray(scalar?.observedUsage)) {
+        usageObserved = scalar.observedUsage;
+        usageBilling = scalar.observedUsage[0] ?? null;
+      }
     } catch { /* 观测失败绝不改写真实错误 */ }
     throw error;
   } finally {
-    recordUsage();
     // Cleanup must not replace a confirmed reply (including asks) or the original business failure.
     if (typeof session?.completedText !== 'string') {
       try {
         const cleanup = await request(`/api/worker-sessions/${requestId}/cancel`, {}, null);
+        if (!usageObserved && !lastSessionObservedUsage && cleanup?.observedUsage) {
+          usageObserved = cleanup.observedUsage;
+        }
         if (cleanup.cleanupWarning) emit({ session: requestId, cleanupWarning: cleanup.cleanupWarning });
       } catch (error) {
         emit({ session: requestId, cleanupWarning: `Worker cleanup not confirmed: ${error.message}` });
       }
     }
+    recordUsage();
   }
 }

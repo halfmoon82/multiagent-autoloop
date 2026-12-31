@@ -390,17 +390,20 @@ export function readHubAcpReceipt(stdout, { platform = null, channel = 'unknown'
 // Safely attach normalized Hub `usage` (and `billingUsage` when available) to a hub-acp/console-acp
 // result payload. Receipt parsing exceptions never block business turn completion.
 export function buildHubAcpResultEvent(baseResult, {
-  platform = null, use = null, sessionId = null, response = null, billingUsage = null, claude = null, updates = null,
+  platform = null, use = null, sessionId = null, response = null, billingUsage = null, observedUsage = null, claude = null, updates = null,
   failureMode = false, includeScalarUsageOnly = false,
 } = {}) {
   const base = isObj(baseResult) ? { ...baseResult } : {};
   const failed = failureMode === true || includeScalarUsageOnly === true || base.ok === false || base.error != null;
+  const observedRowsOf = value => (Array.isArray(value) ? value : Array.isArray(value?.observations) ? value.observations : []);
   try {
     if (failed) {
       // Failure / cancel / reconciliation-exception branch: only sanitized scalar observations may
       // cross this boundary. No prompt or reply body, no billing rows, no credentials or environment.
       const bag = newObservedBag();
+      for (const row of observedRowsOf(observedUsage)) collectScalarObservation(bag, row);
       for (const row of Array.isArray(billingUsage?.rows) ? billingUsage.rows : []) collectScalarObservation(bag, row);
+      for (const row of observedRowsOf(billingUsage?.observedUsage)) collectScalarObservation(bag, row);
       if (isObj(billingUsage?.hubUsage)) collectScalarObservation(bag, billingUsage.hubUsage);
       if (isObj(base.usage)) collectScalarObservation(bag, base.usage);
       let observed = bag.observations;
@@ -422,6 +425,8 @@ export function buildHubAcpResultEvent(baseResult, {
     const observations = [];
     const bag = newObservedBag();
     for (const row of Array.isArray(resolvedBilling?.rows) ? resolvedBilling.rows : []) collectScalarObservation(bag, row);
+    for (const row of observedRowsOf(resolvedBilling?.observedUsage)) collectScalarObservation(bag, row);
+    for (const row of observedRowsOf(observedUsage)) collectScalarObservation(bag, row);
     if (isObj(resolvedBilling?.hubUsage)) collectScalarObservation(bag, resolvedBilling.hubUsage);
     for (const item of observePromptUsage({ use, sessionId, response, claude, updates }).observations || []) {
       collectScalarObservation(bag, item);

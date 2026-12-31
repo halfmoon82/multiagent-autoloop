@@ -1391,7 +1391,7 @@ export class SchedulingSessionManager {
     if (isRestartActive(this.runtimeRoot)) throw new SchedulingSessionError('控制台或 Hub 正在安全重启，暂不接受新任务，请稍后再试', { status: 503 });
   }
 
-  async start({ kind = 'scheduling', prompt, project, attachments = [], continuedFrom = null, planApproved = false, platform = null, tier = null, switchReplaceId = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null, ownerMessage = false } = {}) {
+  async start({ kind = 'scheduling', prompt, project, attachments = [], continuedFrom = null, planApproved = false, platform = null, tier = null, switchReplaceId = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false, workerMeta = null, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null, ownerMessage = false } = {}) {
     workerSignal?.throwIfAborted();
     this.#assertNotRestarting();
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
@@ -1719,6 +1719,7 @@ export class SchedulingSessionManager {
         workerSession: Boolean(workerLaunch),
         workerParent: workerLaunch ? workerParent : null,
         workerScheduling: Boolean(workerLaunch && workerScheduling),
+        workerMeta: workerLaunch && workerMeta && typeof workerMeta === 'object' ? { ...workerMeta } : null,
         workerProcessGroup,
         // 决策卡状态只属于人类设计会话；续跑时接上原会话的决策卡（已选定的仍不可改）。
         decisions: sessionKind === 'design' && !workerLaunch ? (continuedFrom ? readDecisionState(this.archive?.root, continuedFrom) : createDecisionState()) : null,
@@ -1762,6 +1763,14 @@ export class SchedulingSessionManager {
         const update = notification?.params?.update || {};
         // 上下文占用只读采集（Spec §2.3 数据源 1/2）：ACP usage_update 与 Codex token_count 都从这里进。
         this.#collectAcpContextUsage(record, update);
+        if (Array.isArray(record.turnUsageUpdates) && record.turnUsageUpdates.length < 64
+          && (update?.usage || update?.usageMetadata || update?._meta?.usage)) {
+          record.turnUsageUpdates.push({
+            ...(update.usage ? { usage: update.usage } : {}),
+            ...(update.usageMetadata ? { usageMetadata: update.usageMetadata } : {}),
+            ...(update._meta?.usage ? { _meta: { usage: update._meta.usage } } : {}),
+          });
+        }
         if (update.sessionUpdate === 'session_info_update' && notification?.params?.sessionId === record.sessionId) {
           if (record.titleFromHost && !record.closed) {
             const title = semanticTaskTitle(update.title);
@@ -5310,6 +5319,7 @@ ${manifest}`;
     record.claudeUsage = new ClaudeUsageCollector();
     // #1586 用量可观测：本轮宽松观测（脱敏标量计数）与轮次起始毫秒，收口时无论成败都落一次。
     record.observedUsage = null;
+    record.turnUsageUpdates = [];
     const turnStartedMs = Number.isFinite(this.now()?.getTime?.()) ? this.now().getTime() : null;
     record.multiplePromptResponses = false;
     // Each attempt clears old green before a prompt can fail or the process can disappear.
@@ -5468,17 +5478,31 @@ ${manifest}`;
   #settleObservedUsage(record, response, outcome, startedMs = null) {
     if (!record || record.closed) return;
     try {
-      const observation = observePromptUsage({ use: record.use, sessionId: record.sessionId, response, claude: record.claudeUsage });
+      const observation = observePromptUsage({ use: record.use, sessionId: record.sessionId, response, claude: record.claudeUsage, updates: record.turnUsageUpdates });
       const reportedModel = record.reportedModel || record.model || null;
       const durationMs = Number.isFinite(startedMs) ? Math.max(0, this.now().getTime() - startedMs) : null;
-      // 同一轮里 SDK 行与 quota 行常是同一笔用量的两种呈现：去重后每条观测只记一行，避免旁车重复计数。
-      const seen = new Set();
-      const rows = (Array.isArray(observation.observations) ? observation.observations : []).filter(row => {
-        const key = [row.model ?? '', row.input ?? '', row.cached ?? '', row.cacheWrite ?? '', row.output ?? ''].join(':');
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      });
+      // 同一轮里 SDK 行与 quota 行常是同一笔用量的两种呈现：按核心身份（input+output，model 相容即
+      // 相等或一侧未知——quota 观测行本就不带 model）去重，优先保留信息更完整的一行（带缓存计数/
+      // 细分、非虚假对账状态）；残缺行绝不覆盖完整行，与出现顺序无关；同轮内 input/output 或
+      // model 真正不同的独立请求不会被误删。
+      const completeness = row => {
+        let score = 0;
+        if (Number.isFinite(row.cached)) score += 8;
+        if (Number.isFinite(row.cacheWrite)) score += 8;
+        if (row.cacheWrite5mTokens != null || row.cacheWrite1hTokens != null) score += 2;
+        if (row.cacheWriteBreakdownPresent === true) score += 2;
+        if (row.reconcileStatus != null && row.reconcileStatus !== 'verified') score += 1;
+        return score;
+      };
+      const rows = [];
+      for (const row of (Array.isArray(observation.observations) ? observation.observations : [])) {
+        const matchIndex = rows.findIndex(prev =>
+          (prev.input ?? null) === (row.input ?? null)
+          && (prev.output ?? null) === (row.output ?? null)
+          && (prev.model == null || row.model == null || prev.model === row.model));
+        if (matchIndex === -1) { rows.push(row); continue; }
+        if (completeness(row) > completeness(rows[matchIndex])) rows[matchIndex] = row;
+      }
       record.observedUsage = {
         sessionId: observation.sessionId ?? record.id,
         provider: observation.provider ?? null,
@@ -5503,8 +5527,16 @@ ${manifest}`;
       // 没有可辨识计数时也要留下这一轮的结局行（只有标识与 outcome，不编造任何 token）。
       const ledgerRoot = this.runtimeRoot || String(process.env.AGENT_AUTOLOOP_HOME || '').trim() || null;
       if (!ledgerRoot) return;
+      const workerMeta = record.workerMeta || null;
       const base = {
         sessionId: record.id,
+        ...(workerMeta?.requestId ? { requestId: workerMeta.requestId } : {}),
+        ...(workerMeta?.runId ? { runId: workerMeta.runId } : {}),
+        ...(workerMeta?.rootRunId ? { rootRunId: workerMeta.rootRunId } : {}),
+        ...(workerMeta?.nodeId ? { nodeId: workerMeta.nodeId } : {}),
+        ...(workerMeta?.reworkId ? { reworkId: workerMeta.reworkId } : {}),
+        ...(workerMeta?.acceptanceId ? { acceptanceId: workerMeta.acceptanceId } : {}),
+        ...(typeof workerMeta?.attempt === 'number' && Number.isFinite(workerMeta.attempt) ? { attempt: workerMeta.attempt } : {}),
         platform: record.platform || null,
         provider: observation.provider || null,
         model: reportedModel,
@@ -5531,6 +5563,7 @@ ${manifest}`;
             reconcileStatus: row?.reconcileStatus ?? null,
             unpricedReason: row?.unpricedReason ?? null,
             costSource: row ? 'unpriced' : 'none',
+            costUsd: null, // 观测旁车绝不编造费用：显式落 null，让下游读到的是"未定价"而非"字段缺失"。
             inputTokens: input,
             cacheReadTokens: cached,
             cacheWriteTokens: cacheWrite,

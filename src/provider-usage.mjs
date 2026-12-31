@@ -347,8 +347,11 @@ const SAFE_SCALAR_STRING = /^[A-Za-z0-9][A-Za-z0-9._:\/+-]{0,199}$/;
 export function sanitizeScalarUsage(usage) {
   try {
     if (!isObj(usage)) return null;
-    const observation = observeTokenUsage(usage);
-    const source = observation || usage;
+    // Unwrap wrapper rows shaped like { model, usage: { ... } } (e.g. billingUsage.rows / observedRows).
+    const wrapped = isObj(usage.usage) ? usage.usage : null;
+    const target = wrapped || usage;
+    const observation = observeTokenUsage(target);
+    const source = observation || target;
     const scalars = {};
     for (const key of SCALAR_USAGE_FIELDS) {
       const value = source[key];
@@ -361,6 +364,20 @@ export function sanitizeScalarUsage(usage) {
       if (typeof value === 'string' && SAFE_SCALAR_STRING.test(value)) scalars[key] = value;
     }
     if (typeof source.cacheWriteBreakdownPresent === 'boolean') scalars.cacheWriteBreakdownPresent = source.cacheWriteBreakdownPresent;
+    // Never let a lenient re-derivation silently upgrade an explicit conservative accounting
+    // state (partial / mismatch / cacheWriteBreakdownPresent: false / unpricedReason) from the input.
+    for (const carrier of wrapped ? [target, usage] : [usage]) {
+      if (typeof carrier.reconcileStatus === 'string' && SAFE_SCALAR_STRING.test(carrier.reconcileStatus)) {
+        scalars.reconcileStatus = carrier.reconcileStatus;
+      }
+      if (typeof carrier.unpricedReason === 'string' && SAFE_SCALAR_STRING.test(carrier.unpricedReason)) {
+        scalars.unpricedReason = carrier.unpricedReason;
+      }
+      if (typeof carrier.cacheWriteBreakdownPresent === 'boolean') {
+        scalars.cacheWriteBreakdownPresent = carrier.cacheWriteBreakdownPresent;
+      }
+      if (carrier.costUsd === null && scalars.cost == null) scalars.costUsd = null;
+    }
     return Object.keys(scalars).length ? scalars : null;
   } catch { return null; }
 }

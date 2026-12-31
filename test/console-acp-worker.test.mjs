@@ -1843,3 +1843,246 @@ test('台账写入失败绝不反噬业务轮次', async t => {
   const text = await runConsoleWorker(f.turn, { requestFn: async () => ({ completedText: 'survives-ledger-failure' }), emit: () => {} });
   assert.equal(text, 'survives-ledger-failure');
 });
+
+// P2-3: real manager + fakeAcp + runConsoleWorker ledger regressions (with real DAG runId correlation).
+function usageLedgerFixture(t, { fakeOptions = {} } = {}) {
+  const root = mkdtempSync(path.join(tmpdir(), 'console-worker-p2-3-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'project');
+  mkdirSync(project, { recursive: true });
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const mirror = path.join(root, 'mirror');
+  const store = createRunStore({ directory: path.join(root, 'dag-runs') });
+  const parent = store.createRun({
+    project, mirrorPath: mirror, planId: 'p2-3-plan', planDigest: 'p2-3-digest',
+    nodeId: ROOT_NODE, role: 'dev', nodes: [], confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true,
+  });
+  const node = store.claim(store.createNodeRun(parent.runId, { nodeId: 'usage-obs', role: 'dev' }).runId, { slot: 1 });
+  const worktree = path.join(mirror, '.worktrees', `dag-${parent.runId}-slot-1`);
+  mkdirSync(path.join(worktree, '.git'), { recursive: true });
+  const runDir = path.join(root, 'worker', 'runs', '88-1');
+  mkdirSync(runDir, { recursive: true });
+  const contextFile = path.join(runDir, 'context.json');
+  const dagContext = {
+    project, rootRunId: parent.runId, runId: node.runId, nodeId: 'usage-obs', role: 'dev',
+    generation: node.generation, attempt: node.attempt, slot: 1, worktree, expectedAdvanceId: node.expectedAdvanceId,
+  };
+  writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'dag.p2-3.dev.heavy', detail: JSON.stringify(dagContext) }] }));
+  const model = 'claude-opus-5-5';
+  const command = ['hub-session', 'claude'];
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    agents: {
+      claude: { worker: 'w', use: 'claude', access: 'edit', model },
+      bridge: { worker: 'w', use: 'hub-acp', access: 'edit', command, model },
+    },
+    rules: [],
+  }));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({
+    billingByPlatform: { claude: 'pay-as-you-go' }, fullAccessByPlatform: { claude: false },
+  }));
+  const fake = fakeAcp(fakeOptions);
+  const manager = new SchedulingSessionManager({
+    cwd: project, archiveRoot: root, hubScheduling: false,
+    userCodexHome: path.join(root, 'empty'), spawnFn: () => fake.child,
+  });
+  t.after(() => manager.dispose());
+  const requests = new ConsoleWorkerRequests(manager, { contextFile });
+  const ledgerPath = path.join(root, 'usage-requests.jsonl');
+  const readLedger = () => (existsSync(ledgerPath)
+    ? readFileSync(ledgerPath, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    : []);
+  const requestFn = async (endpoint, body) => {
+    if (endpoint === '/api/worker-sessions') return requests.start({ root, rulesFile, projectRoots: [root] }, body);
+    if (endpoint === '/api/scheduling-sessions') return manager.list();
+    const match = /^\/api\/worker-sessions\/([^/]+)\/(finish|cancel)$/.exec(endpoint);
+    return match?.[2] === 'finish' ? requests.finish(match[1]) : requests.cancel(match[1]);
+  };
+  return {
+    root, project, worktree, contextFile, dagContext, model, manager, fake, requestFn, ledgerPath, readLedger,
+    turn: { access: 'edit', command, model, cwd: worktree, prompt: 'SECRET-PROMPT-BODY', contextFile },
+  };
+}
+
+test('P2-3 成功轮：真实 manager 解包 Claude rows 并保留 5m/1h 细分与 runId 关联', async t => {
+  const model = 'claude-opus-5-5';
+  const f = usageLedgerFixture(t, {
+    fakeOptions: {
+      sdkMessages: [{
+        type: 'assistant',
+        message: {
+          id: 'msg-p2-3-ok',
+          model,
+          usage: {
+            input_tokens: 120,
+            output_tokens: 30,
+            cache_read_input_tokens: 80,
+            cache_creation_input_tokens: 10,
+            cache_creation: { ephemeral_5m_input_tokens: 6, ephemeral_1h_input_tokens: 4 },
+          },
+          content: [{ type: 'text', text: 'P2-3 OK reply' }],
+        },
+      }],
+      promptResponse: {
+        _meta: {
+          quota: {
+            model_usage: [{
+              model,
+              token_count: {
+                inputTokens: 120,
+                outputTokens: 30,
+                cachedInputTokens: 80,
+                cachedWriteTokens: 10,
+                totalTokens: 240,
+              },
+            }],
+          },
+        },
+      },
+      updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'P2-3 OK reply' } }],
+    },
+  });
+
+  assert.equal(await runConsoleWorker(f.turn, { requestFn: f.requestFn, pollMs: 1, emit: () => {} }), 'P2-3 OK reply');
+
+  await waitFor(() => f.readLedger().length >= 2, 1000);
+  const allRows = f.readLedger();
+  const workerRow = allRows.find(line => !line.role);
+  const sessionRow = allRows.find(line => line.role === 'worker');
+  assert.ok(workerRow, '成功轮必须有 worker 台账行');
+  assert.ok(sessionRow, '成功轮必须有会话台账行');
+
+  assert.equal(workerRow.outcome, 'ok');
+  assert.equal(workerRow.inputTokens, 120);
+  assert.equal(workerRow.outputTokens, 30);
+  assert.equal(workerRow.cacheReadTokens, 80);
+  assert.equal(workerRow.cacheWriteTokens, 10);
+  assert.equal(workerRow.cacheWrite5mTokens, 6);
+  assert.equal(workerRow.cacheWrite1hTokens, 4);
+  assert.equal(workerRow.reconcileStatus, 'verified');
+  assert.equal(workerRow.cacheWriteBreakdownPresent, true);
+  assert.equal(workerRow.costUsd, null, '观测台账绝不编造费用');
+
+  assert.equal(workerRow.runId, f.dagContext.runId, 'worker 行必须带真实 runId');
+  assert.equal(sessionRow.runId, f.dagContext.runId, '会话行必须带真实 runId');
+  assert.equal(workerRow.rootRunId, f.dagContext.rootRunId);
+  assert.equal(sessionRow.rootRunId, f.dagContext.rootRunId);
+  assert.equal(workerRow.requestId, sessionRow.requestId, '两行 requestId 必须对齐');
+  assert.equal(workerRow.sessionId, sessionRow.sessionId, '两行 sessionId 必须对齐');
+  assert.ok(workerRow.sessionId && workerRow.requestId);
+  for (const key of Object.keys(workerRow)) assert.ok(LEDGER_KEYS.has(key), `台账不得出现白名单外的键：${key}`);
+  assert.doesNotMatch(JSON.stringify(allRows), /SECRET-PROMPT-BODY|P2-3 OK reply/);
+});
+
+test('P2-3 缺 5m/1h 细分轮：保留 partial/unpricedReason 且不伪造细分', async t => {
+  const model = 'claude-opus-5-5';
+  const f = usageLedgerFixture(t, {
+    fakeOptions: {
+      sdkMessages: [{
+        type: 'assistant',
+        message: {
+          id: 'msg-p2-3-missing',
+          model,
+          usage: {
+            input_tokens: 200,
+            output_tokens: 40,
+            cache_read_input_tokens: 150,
+            cache_creation_input_tokens: 20,
+          },
+          content: [{ type: 'text', text: 'P2-3 missing reply' }],
+        },
+      }],
+      promptResponse: {
+        _meta: {
+          quota: {
+            model_usage: [{
+              model,
+              token_count: {
+                inputTokens: 200,
+                outputTokens: 40,
+                cachedInputTokens: 150,
+                cachedWriteTokens: 20,
+                totalTokens: 410,
+              },
+            }],
+          },
+        },
+      },
+      updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'P2-3 missing reply' } }],
+    },
+  });
+
+  assert.equal(await runConsoleWorker(f.turn, { requestFn: f.requestFn, pollMs: 1, emit: () => {} }), 'P2-3 missing reply');
+
+  await waitFor(() => f.readLedger().length >= 2, 1000);
+  const allRows = f.readLedger();
+  const workerRow = allRows.find(line => !line.role);
+  const sessionRow = allRows.find(line => line.role === 'worker');
+  assert.ok(workerRow && sessionRow);
+
+  assert.equal(workerRow.outcome, 'reconcile_anomaly', '缺细分轮 worker 行不得记为 outcome=ok');
+  assert.equal(workerRow.inputTokens, 200);
+  assert.equal(workerRow.outputTokens, 40);
+  assert.equal(workerRow.cacheReadTokens, 150);
+  assert.equal(workerRow.cacheWriteTokens, 20);
+  assert.equal(workerRow.cacheWrite5mTokens, undefined, '缺细分绝不补零伪造');
+  assert.equal(workerRow.cacheWrite1hTokens, undefined);
+  assert.equal(workerRow.cacheWriteBreakdownPresent, false);
+  assert.equal(workerRow.costUsd, null);
+  assert.equal(workerRow.unpricedReason, 'reconcile_not_verified');
+  assert.equal(workerRow.reconcileStatus, 'partial');
+
+  assert.equal(workerRow.runId, f.dagContext.runId);
+  assert.equal(sessionRow.runId, f.dagContext.runId);
+  assert.equal(workerRow.requestId, sessionRow.requestId);
+  assert.equal(workerRow.sessionId, sessionRow.sessionId);
+});
+
+test('P2-3 失败轮：不注入 turn.usage，仍从真实会话观测链路保留脱敏计数', async t => {
+  const model = 'claude-opus-5-5';
+  const f = usageLedgerFixture(t, {
+    fakeOptions: {
+      promptError: 'P2-3 failed prompt',
+      sdkMessages: [{
+        type: 'assistant',
+        message: {
+          id: 'msg-p2-3-failed',
+          model,
+          usage: {
+            input_tokens: 500,
+            output_tokens: 70,
+            cache_read_input_tokens: 120,
+            cache_creation_input_tokens: 30,
+          },
+          content: [{ type: 'text', text: 'SECRET-PARTIAL-REPLY' }],
+        },
+      }],
+    },
+  });
+
+  // 确认测试不靠人工注入 turn.usage
+  assert.equal(f.turn.usage, undefined);
+  await assert.rejects(
+    runConsoleWorker(f.turn, { requestFn: f.requestFn, pollMs: 1, emit: () => {} }),
+    /P2-3 failed prompt|worker ended|worker console session/,
+  );
+
+  await waitFor(() => f.readLedger().length >= 2, 1000);
+  const allRows = f.readLedger();
+  const workerRow = allRows.find(line => !line.role);
+  const sessionRow = allRows.find(line => line.role === 'worker');
+  assert.ok(workerRow && sessionRow);
+
+  assert.equal(workerRow.outcome, 'failed');
+  assert.equal(workerRow.inputTokens, 500, '失败轮应从真实会话链路保留 inputTokens');
+  assert.equal(workerRow.outputTokens, 70);
+  assert.equal(workerRow.cacheReadTokens, 120);
+  assert.equal(workerRow.cacheWriteTokens, 30);
+  assert.equal(workerRow.costUsd, null);
+  assert.equal(typeof workerRow.unpricedReason, 'string');
+  assert.equal(workerRow.runId, f.dagContext.runId);
+  assert.equal(sessionRow.runId, f.dagContext.runId);
+  assert.equal(workerRow.requestId, sessionRow.requestId);
+  assert.equal(workerRow.sessionId, sessionRow.sessionId);
+  assert.doesNotMatch(JSON.stringify(allRows), /SECRET-PROMPT-BODY|SECRET-PARTIAL-REPLY/);
+});

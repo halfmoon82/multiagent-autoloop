@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { attachOfficialCostToRuns, calculateCodexOfficialCost, probeCodexRun, runBilling } from '../src/official-cost.mjs';
+import { attachOfficialCostToRuns, calculateCodexOfficialCost, formatOfficialUnpricedReason, probeCodexRun, runBilling } from '../src/official-cost.mjs';
 const payg = dir => writeFileSync(path.join(dir, 'billing-snapshot.json'), JSON.stringify({ platform: 'codex', mode: 'pay-as-you-go' }));
 
 test('calculateCodexOfficialCost uses official Standard input, cached input and output rates', () => {
@@ -484,4 +484,103 @@ test('Claude 缺 5m/1h 缓存写细分或对账异常轮次：保留原始脱敏
   assert.equal(projected[1].usage.output, 300);
   assert.equal(projected[1].usage.cost, undefined);
   assert.equal(projected[1].usage.officialCost, undefined);
+});
+
+test('P2-1：Claude 表外模型在 rows 与 hubUsage 两条分支都恢复 alias-unpriced 并携带 unpricedModel', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'official-cost-claude-alias-'));
+  const emptyHome = mkdtempSync(path.join(tmpdir(), 'official-cost-claude-alias-home-'));
+  t.after(() => { rmSync(root, { recursive: true, force: true }); rmSync(emptyHome, { recursive: true, force: true }); });
+
+  // 801: rows 分支 Claude 表外别名 sonnet → 必须标 alias-unpriced + unpricedModel，而非 rate_unavailable
+  const dir801 = path.join(root, 'worker', 'runs', '801-1');
+  mkdirSync(dir801, { recursive: true });
+  writeFileSync(path.join(dir801, 'billing-snapshot.json'), JSON.stringify({ platform: 'claude', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir801, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-801',
+    billingUsage: {
+      version: 1,
+      provider: 'anthropic',
+      rows: [{ model: 'sonnet', usage: { input_tokens: 10_000, cache_read_input_tokens: 2_000, cache_creation_input_tokens: 0, output_tokens: 800 } }],
+    },
+  }));
+
+  // 802: hubUsage 分支 Claude 表外别名 sonnet（无缓存写）→ 同样必须恢复 alias-unpriced + unpricedModel
+  // 真实 claude result 事件自带 model 字段，模型证据由此解析（否则只会得到 model-missing）
+  const dir802 = path.join(root, 'worker', 'runs', '802-1');
+  mkdirSync(dir802, { recursive: true });
+  writeFileSync(path.join(dir802, 'billing-snapshot.json'), JSON.stringify({ platform: 'claude', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir802, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-802',
+    model: 'sonnet',
+    billingUsage: { version: 1, provider: 'anthropic', rows: [], hubUsage: { input: 10_000, cached: 2_000, output: 800 } },
+  }));
+
+  // 803: 对照组——在表模型 claude-opus-5-5 完整一致 → 正常定价，不带 unpricedReason
+  const dir803 = path.join(root, 'worker', 'runs', '803-1');
+  mkdirSync(dir803, { recursive: true });
+  writeFileSync(path.join(dir803, 'billing-snapshot.json'), JSON.stringify({ platform: 'claude', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir803, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-803',
+    billingUsage: {
+      version: 1,
+      provider: 'anthropic',
+      rows: [{ model: 'claude-opus-5-5', usage: {
+        input_tokens: 100_000, cache_read_input_tokens: 25_000, cache_creation_input_tokens: 20_000, output_tokens: 10_000,
+        cache_creation: { ephemeral_5m_input_tokens: 15_000, ephemeral_1h_input_tokens: 5_000 },
+      } }],
+    },
+  }));
+
+  const r801 = runBilling({ root, homeDir: emptyHome, runId: 801, attempts: 1 });
+  assert.equal(r801.officialCost, undefined);
+  assert.equal(r801.unpricedReason, 'alias-unpriced', 'Claude 表外别名必须恢复 alias-unpriced 而非 rate_unavailable');
+  assert.equal(r801.unpricedModel, 'sonnet');
+  assert.deepEqual(r801.billing.unpricedReasons, ['模型别名 sonnet 无官价']);
+
+  const r802 = runBilling({ root, homeDir: emptyHome, runId: 802, attempts: 1 });
+  assert.equal(r802.officialCost, undefined);
+  assert.equal(r802.unpricedReason, 'alias-unpriced', 'hubUsage 分支同样必须恢复 alias-unpriced');
+  assert.equal(r802.unpricedModel, 'sonnet');
+  assert.deepEqual(r802.billing.unpricedReasons, ['模型别名 sonnet 无官价']);
+
+  const r803 = runBilling({ root, homeDir: emptyHome, runId: 803, attempts: 1 });
+  assert.equal(r803.billing.priced, 1);
+  assert.ok(Math.abs(r803.officialCost.amount - 0.72) < 1e-12);
+  assert.equal(r803.unpricedReason, undefined);
+});
+
+test('P2-1：新原因码文案清晰不退化为「原因未知」', t => {
+  assert.equal(formatOfficialUnpricedReason('rate_unavailable'), '缺费率表');
+  assert.equal(formatOfficialUnpricedReason('cache_write_breakdown_missing'), '缺缓存写 5m/1h 细分');
+  assert.equal(formatOfficialUnpricedReason('reconcile_not_verified'), '对账未通过');
+  assert.equal(formatOfficialUnpricedReason('usage_unavailable'), '缺用量记录');
+  assert.equal(formatOfficialUnpricedReason('turn_failed'), '轮次执行失败');
+  assert.equal(formatOfficialUnpricedReason('turn_cancelled'), '轮次已取消');
+  assert.equal(formatOfficialUnpricedReason('turn_steered'), '轮次被转向中断');
+  // 其余原因码仍委托共享 formatter（mobile 侧合同不变）
+  assert.equal(formatOfficialUnpricedReason('alias-unpriced', 'sonnet'), '模型别名 sonnet 无官价');
+  assert.equal(formatOfficialUnpricedReason('model-missing'), '缺少模型证据');
+
+  // 端到端：表外别名 run 的台账只呈现具体原因，billing.unpricedReasons 不退化为「原因未知」
+  const root = mkdtempSync(path.join(tmpdir(), 'official-cost-reason-text-'));
+  const emptyHome = mkdtempSync(path.join(tmpdir(), 'official-cost-reason-text-home-'));
+  t.after(() => { rmSync(root, { recursive: true, force: true }); rmSync(emptyHome, { recursive: true, force: true }); });
+  const dir = path.join(root, 'worker', 'runs', '901-1');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, 'billing-snapshot.json'), JSON.stringify({ platform: 'claude', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-901',
+    billingUsage: {
+      version: 1,
+      provider: 'anthropic',
+      rows: [{ model: 'sonnet', usage: { input_tokens: 10_000, cache_read_input_tokens: 2_000, cache_creation_input_tokens: 0, output_tokens: 800 } }],
+    },
+  }));
+  const r = runBilling({ root, homeDir: emptyHome, runId: 901, attempts: 1 });
+  assert.deepEqual(r.billing.unpricedReasons, ['模型别名 sonnet 无官价']);
+  assert.ok(!r.billing.unpricedReasons.includes('原因未知'), 'billing.unpricedReasons 不得退化为「原因未知」');
 });
