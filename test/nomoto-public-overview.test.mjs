@@ -226,6 +226,14 @@ for (const page of PAGES) {
   });
 }
 
+test('官网中英模板保留唯一控制台校验值标记（release.mjs 生成发行页依赖该标记，缺失会直接失败）', () => {
+  for (const file of [SITE_HTML, SITE_HTML_EN]) {
+    const html = readFileSync(file, 'utf8');
+    const markers = [...html.matchAll(/<code data-console-checksum[^>]*>[0-9a-f]{64}<\/code>/g)];
+    assert.equal(markers.length, 1, `${file} 必须且只能有一个 data-console-checksum 标记`);
+  }
+});
+
 test('上一版本 Android 下载链接文件名与已发布资产记录一致（防日期写错导致 404）', () => {
   // 从仓库内已核验的发布记录中提取 Android 资产名（如 app-v2.4.2 -> nomoto-2026-12-21-v2.4.2.apk）
   const releaseDocs = [
