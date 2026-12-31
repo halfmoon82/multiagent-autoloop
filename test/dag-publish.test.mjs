@@ -46,13 +46,14 @@ async function boot({ actions = ALLOWED_ACTIONS, designBaseline = null, designIn
     async prHead(url) { return this.prs.get(url).sha; }, async mergePr(url) { this.merged.push(url); return {}; },
     closed: [], async closePr(url, a) { this.closed.push([url, a.comment]); },
     states: new Map(), async prState(url) { return this.states.get(url) ?? { state: 'OPEN', mergeCommit: null }; } };
-  const tests = []; const runTests = async (cwd) => { tests.push(cwd); return testRunner(cwd); };
+  // budgets：runTests 收到的定档上下文（含 budget 对象），供断言 failClosed / reasons 等只进定档不进摘要的字段。
+  const tests = []; const budgets = []; const runTests = async (cwd, options) => { tests.push(cwd); budgets.push(options); return testRunner(cwd); };
   const publisherOptions = { store, rootRunId: root.runId, rt, gh, runTests, verifyDesign, baseRef: 'refs/heads/main', readToken };
   const pub = createPublisher(publisherOptions);
   const ctx = { nodeId: 'a', slot: 1, branch: 'feat/a', worktree: rt.slotPath(1), runId: root.runId, base: prepared.baseCommit };
   const write = (rel, c) => { mkdirSync(path.dirname(path.join(ctx.worktree, rel)), { recursive: true }); writeFileSync(path.join(ctx.worktree, rel), c); };
   const evidenceDir = path.join(storeDirectory, 'design-evidence', root.runId, 'a');
-  return { project, remote, store, root, rt, gh, pub, ctx, write, tests, mirror, evidenceDir, publisherOptions };
+  return { project, remote, store, root, rt, gh, pub, ctx, write, tests, budgets, mirror, evidenceDir, publisherOptions };
 }
 
 test('commitPr：只提交文件范围内改动，推送分支，创建 PR 并回传 SHA；重复调用幂等', async () => {
@@ -984,4 +985,67 @@ test('verify：非 Node 项目已验证摘要保留真实探测 command，且排
   });
   assert.deepEqual(uiVer.excludedBrowserSuites, excluded);
   assert.deepEqual(JSON.parse(uiVer.verifiedSummary).excludedBrowserSuites, excluded);
+});
+
+// ── 变基降级缺陷：控制器审阅后变基会删除 n.actualChangedFiles、把 prepareBase 记成节点 commit，
+// 再以 base==commit 且不带 changedFiles 调 verify。若定档仍信任 base，base..HEAD 差成空集，
+// 只剩 declaredFiles 定档，越界改的门禁文件（src/server.mjs）被静默降档 V3→V1。
+test('verify：变基后 base==commit 且未传 changedFiles，按可信主线 merge-base 重算实际改动仍定 V3', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'export const a = 1;\n');
+  t.write('src/server.mjs', 'export const server = 1;\n'); // 越界：V3 门禁路径
+  const pr = await t.pub.commitPr(t.ctx);
+  assert.ok(pr.changedFiles.includes('src/server.mjs'), '前置：commitPr 已把越界门禁文件算进改动');
+
+  // 主线前进后把分支变基：新 head 仍是同一批改动，但 base==commit 会让 base..HEAD 差成空集。
+  writeFileSync(path.join(t.project, 'main-note.md'), 'main moved\n');
+  sh(t.project, 'add', 'main-note.md'); sh(t.project, 'commit', '-qm', 'main moved'); sh(t.project, 'push', '-q', 'origin', 'main');
+  sh(t.ctx.worktree, 'fetch', '-q', t.remote, 'main');
+  sh(t.ctx.worktree, 'rebase', '-q', 'FETCH_HEAD');
+  const rebased = sh(t.ctx.worktree, 'rev-parse', 'HEAD');
+  assert.notEqual(rebased, pr.commit, '前置：变基已重写 head');
+  // 与生产一致：控制器状态即 run 快照，变基重审后冻结 prepareBase 也是节点 commit。
+  const nodes = t.store.getRun(t.root.runId).publish.nodes;
+  t.store.updateRun(t.root.runId, { publish: { nodes: { ...nodes, a: { ...nodes.a, prepareBase: rebased } } } });
+
+  const ver = await t.pub.verify({ ...t.ctx, commit: rebased, base: rebased, allowCache: false });
+  assert.equal(ver.verifyTier, 'V3', '越界门禁改动不得因 base==commit 被降档');
+  assert.ok(ver.changedFiles.includes('src/server.mjs'), '复验摘要必须含越界门禁文件');
+  assert.ok(ver.changedFiles.includes('src/a.mjs'));
+  assert.equal(t.budgets.at(-1).budget.failClosed, false, '可信主线可用时不是 fail-closed');
+});
+
+test('verify：可信主线取不到（fetch 失败）时 fail-closed 定 V3，不按声明降档', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'export const a = 1;\n'); const pr = await t.pub.commitPr(t.ctx);
+  rmSync(t.remote, { recursive: true, force: true }); // 主线不可达
+  const ver = await t.pub.verify({ ...t.ctx, commit: pr.commit, base: pr.commit, allowCache: false });
+  assert.equal(ver.verifyTier, 'V3', '取不到可信主线不得按声明降档');
+  const budget = t.budgets.at(-1).budget;
+  assert.equal(budget.failClosed, true);
+  assert.match(budget.reasons.join(' '), /fetch-failed/, 'reason 须说明是主线取不到');
+});
+
+test('verify：merge-base 等于 HEAD（无独立提交）时 fail-closed 定 V3，不按声明降档', async () => {
+  const t = await boot();
+  const head = sh(t.ctx.worktree, 'rev-parse', 'HEAD'); // 工作区停在 main，无独立提交
+  const ver = await t.pub.verify({ ...t.ctx, commit: head, base: head, allowCache: false });
+  assert.equal(ver.verifyTier, 'V3');
+  const budget = t.budgets.at(-1).budget;
+  assert.equal(budget.failClosed, true);
+  assert.match(budget.reasons.join(' '), /empty-diff/);
+});
+
+test('verify：调用方传入的 verifyBudget 缺 changedFiles 时不得直接采信，按可信主线 merge-base 重算定档', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'export const a = 1;\n');
+  t.write('src/server.mjs', 'export const server = 1;\n'); // 越界：V3 门禁路径
+  const pr = await t.pub.commitPr(t.ctx);
+  const ver = await t.pub.verify({
+    ...t.ctx, commit: pr.commit, base: pr.commit, allowCache: false,
+    verifyBudget: { verifyTier: 'V1', command: 'npm test', reasons: [], failClosed: false },
+  });
+  assert.equal(ver.verifyTier, 'V3', '空定档依据不得直接采信，须按重算的实际改动定档');
+  assert.ok(ver.changedFiles.includes('src/server.mjs'), '重算的已提交差异必须含越界门禁文件');
+  assert.equal(t.budgets.at(-1).budget.failClosed, false, '主线可达时按重算定档，不是 fail-closed');
 });

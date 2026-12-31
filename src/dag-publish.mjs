@@ -158,24 +158,25 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
   // --no-renames：git 默认重命名检测在 --name-only 下只输出新路径，会把被改名的门禁/敏感旧路径
   //（如 src/server.mjs → src/web.mjs）从定档依据里隐藏而降级 V3→V1，必须双路径全列。
   const committed = async (cwd, base) => String(await rt.git(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', base, 'HEAD']) ?? '').split('\0').filter(Boolean);
-  // 验证档定档依据：显式传入优先，其次 union(声明文件, 实际改动文件) 取最高风险档——绝不允许仅按声明降档。
-  // changedFiles/declaredFiles 均未传时从 git 现取 base..HEAD+工作区差异，兼容旧调用方。
-  const budgetFor = async ({ nodeId, worktree, commit, declaredFiles, changedFiles, verifyBudget, base }) => {
-    if (verifyBudget && typeof verifyBudget === 'object') return verifyBudget;
-    let actual = Array.isArray(changedFiles) ? [...changedFiles] : null;
-    if (!actual) {
-      const sha = COMMIT_SHA.test(String(commit ?? '')) ? String(commit) : '';
-      const baseCommit = COMMIT_SHA.test(String(base ?? ''))
-        ? String(await rt.git(worktree, ['rev-parse', '--verify', `${String(base)}^{commit}`]).catch(() => '')).trim()
-        : '';
-      if (sha && baseCommit) actual = [...new Set([...await committed(worktree, baseCommit), ...(await changed(worktree)).map(normalizeProjectPath)])];
-      else if (sha) actual = String(await rt.git(worktree, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', `${sha}^`, sha]).catch(() => '') ?? '').split('\0').filter(Boolean);
-      else actual = await changed(worktree);
-    }
+  // 验证档定档依据：union(声明文件, 实际改动文件) 取最高风险档——绝不允许仅按声明降档。
+  // 没有非空实际清单时（变基重审会清掉它）从可信主线分叉点重算，绝不用调用方 base：此时它等于节点 commit，差集恒空。
+  // 主线取不到、diff 失败或已提交差异为空一律 fail-closed 到 V3。
+  const budgetFor = async ({ nodeId, worktree, declaredFiles, changedFiles, verifyBudget }) => {
+    const hasFiles = files => Array.isArray(files) && files.length > 0;
+    if (hasFiles(verifyBudget?.changedFiles) || (verifyBudget && hasFiles(changedFiles))) return verifyBudget;
     const declared = Array.isArray(declaredFiles) ? declaredFiles : (store.getRun(rootRunId).nodes || []).find(item => item.id === nodeId)?.contract?.files ?? [];
     let packageJson = null;
     try { packageJson = JSON.parse(readFileSync(path.join(worktree, 'package.json'), 'utf8')); } catch { packageJson = null; }
-    return resolveVerifyBudget({ declaredFiles: declared, actualChangedFiles: actual, packageJson, repoRoot: worktree });
+    const resolve = (actualChangedFiles, failClosedReason = null) => resolveVerifyBudget({ declaredFiles: declared, actualChangedFiles, packageJson, repoRoot: worktree, failClosedReason });
+    if (hasFiles(changedFiles)) return resolve(changedFiles);
+    const uncommitted = (await changed(worktree)).map(normalizeProjectPath);
+    // 不传冻结 base：变基后它就是节点 commit，祖先校验必败；分叉点偏早只会多列文件，档位只升不降。
+    const diffBase = await nodeDiffBase(worktree, null);
+    if (diffBase.fallback) return resolve(uncommitted, diffBase.fallback);
+    let committedFiles;
+    try { committedFiles = await committed(worktree, diffBase.base); }
+    catch { return resolve(uncommitted, 'diff-failed'); }
+    return resolve([...committedFiles, ...uncommitted], committedFiles.length ? null : 'empty-diff');
   };
   const nodeOf = (root, nodeId) => {
     const node = (root.nodes || []).find(item => item.id === nodeId);
@@ -265,7 +266,7 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
       const mergeBase = String(await rt.git(cwd, ['merge-base', ref, 'HEAD']) ?? '').trim();
       if (!/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(mergeBase)) return { base: frozenBase, fallback: 'merge-base-invalid' };
       // 分叉点不得早于冻结 base，否则退回冻结 base，保持原有拦截口径。
-      await rt.git(cwd, ['merge-base', '--is-ancestor', frozenBase, mergeBase]);
+      if (frozenBase !== null) await rt.git(cwd, ['merge-base', '--is-ancestor', frozenBase, mergeBase]);
       return { base: mergeBase, fallback: null };
     } catch { return { base: frozenBase, fallback: 'merge-base-failed' }; }
     finally { try { await rt.git(rt.project, ['update-ref', '-d', ref]); } catch { /* 清理失败不影响本轮 */ } }
@@ -379,14 +380,14 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
       return head;
     },
 
-    async verify({ nodeId, worktree, commit, changedFiles: changedFilesArg, declaredFiles, verifyBudget, allowCache = true, base }) {
+    async verify({ nodeId, worktree, commit, changedFiles: changedFilesArg, declaredFiles, verifyBudget, allowCache = true }) {
       const root = need(['run-tests'], 'verify');
       const startedAt = Date.now();
       const before = (await changed(worktree)).sort().join('\n');
       const cacheable = await cleanTestCommit(worktree, commit, before);
       // 精确三元组 (commit, verifyTier, envContractDigest) 验证缓存：union(声明, 实际) 定档，
       // 全等才命中；命中仅限干净工作区，绝无跨档包含。allowCache=false 时强制实跑。
-      const budget = await budgetFor({ nodeId, worktree, commit, declaredFiles, changedFiles: changedFilesArg, verifyBudget, base });
+      const budget = await budgetFor({ nodeId, worktree, declaredFiles, changedFiles: changedFilesArg, verifyBudget });
       const envContractDigest = computeEnvContractDigest({ repoRoot: worktree });
       const verifyKey = COMMIT_SHA.test(String(commit ?? ''))
         ? computeVerifyCacheKey({ commit: String(commit), verifyTier: budget.verifyTier, envContractDigest }) : null;

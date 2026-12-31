@@ -215,6 +215,7 @@ export function resolveVerifyBudget({
   actualChangedFiles = [],
   packageJson = null,
   repoRoot = null,
+  failClosedReason = null,
   docGuardRegistry = DOC_GUARD_REGISTRY,
 } = {}) {
   const changedFiles = [...new Set([...toFileList(declaredFiles), ...toFileList(actualChangedFiles)])].sort();
@@ -239,17 +240,18 @@ export function resolveVerifyBudget({
 
   // V3：门禁/测试执行器/打包发布/服务入口/依赖锁文件任一路径 → 全量 `npm test`（同提交含 UI 必要时加浏览器）。
   const v3Hit = changedFiles.find(isV3File);
-  if (v3Hit) {
-    const browserNeeded = changedFiles.some(isUiFile);
+  if (v3Hit || failClosedReason) {
+    // 清单未知（failClosedReason）时必须跑全量浏览器测试
+    const browserNeeded = Boolean(failClosedReason) || changedFiles.some(isUiFile);
     const fullPlan = browserNeeded ? resolveFullBrowserPlan(pkg, root) : { commands: [], browserSuites: [], excludedBrowserSuites: [], reasons: [] };
     return finalize({
       verifyTier: 'V3',
       command: fullPlan.commands.length ? ['npm test', ...fullPlan.commands].join(' && ') : 'npm test',
       changedFiles,
-      reasons: [`v3-gate-file:${v3Hit}`, ...fullPlan.reasons],
+      reasons: [failClosedReason || `v3-gate-file:${v3Hit}`, ...fullPlan.reasons],
       browserSuites: fullPlan.browserSuites,
       ...(fullPlan.excludedBrowserSuites.length ? { excludedBrowserSuites: fullPlan.excludedBrowserSuites } : {}),
-      failClosed: false,
+      failClosed: Boolean(failClosedReason),
     });
   }
 

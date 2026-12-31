@@ -609,3 +609,21 @@ test('V3+UI（src/server.mjs + public/app.mjs）展开非 notebooklm 浏览器�
   }));
   assert.deepEqual(summary.excludedBrowserSuites, budget.excludedBrowserSuites);
 });
+
+test('清单未知（failClosedReason）强制 V3 并跑全量浏览器，不伪造改动文件；非 Node 仍置空命令', () => {
+  const budget = resolveVerifyBudget({ declaredFiles: ['src/a.mjs'], repoRoot: process.cwd(), failClosedReason: 'fetch-failed' });
+  assert.equal(budget.verifyTier, 'V3');
+  assert.equal(budget.failClosed, true);
+  assert.equal(budget.reasons[0], 'fetch-failed');
+  assert.deepEqual(budget.changedFiles, ['src/a.mjs']);
+  assert.ok(budget.command.startsWith('npm test && '));
+  assert.ok(budget.browserSuites.includes('test/browser.spec.mjs'));
+
+  const root = mkdtempSync(join(process.cwd(), '.tmp-verify-budget-'));
+  try {
+    const nonNode = resolveVerifyBudget({ declaredFiles: ['app.py'], repoRoot: root, failClosedReason: 'fetch-failed' });
+    assert.equal(nonNode.verifyTier, 'V3');
+    assert.equal(nonNode.command, '');
+    assert.equal(nonNode.projectKind, 'nonNode');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
