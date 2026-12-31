@@ -40,20 +40,32 @@ test('collectTestInventory 在合成仓库中正确完成 6 维度盘点与浏�
       "// 回归 #101：权限边界",
       "import test from 'node:test';",
       "import { checkPermission } from '../src/session-permission.mjs';",
-      "test('perm case 1', () => { checkPermission(); });",
-      "test('perm case 2', () => { checkPermission(); });",
+      "import {",
+      "  pairWifi,",
+      "} from '../src/wifi-pair.mjs';",
+      "test('perm case 1', () => { checkPermission(); pairWifi(); });",
+      "test('perm case 2', () => { checkPermission(); pairWifi(); });",
     ].join('\n'));
 
     writeFileSync(join(repo, 'test/perm-extra.test.mjs'), [
       "import test from 'node:test';",
-      "import { checkPermission } from '../src/session-permission.mjs';",
-      "test('perm overlap', () => { checkPermission(); });",
+      "import {",
+      "  signDeviceRequest,",
+      "} from '../src/device-auth.mjs';",
+      "import {",
+      "  pairWifi,",
+      "} from '../src/wifi-pair.mjs';",
+      "test('perm overlap', () => { signDeviceRequest(); pairWifi(); });",
     ].join('\n'));
 
     writeFileSync(join(repo, 'test/doc-guard.test.mjs'), [
       "import test from 'node:test';",
       "import { readFileSync } from 'node:fs';",
-      "test('doc check', () => { readFileSync('docs/guide.md', 'utf8'); });",
+      "test('doc check', () => {",
+      "  readFileSync('docs/guide.md', 'utf8');",
+      "  readFileSync(new URL('../docs/guide.md', import.meta.url), 'utf8');",
+      "  readFileSync(new URL('../AGENTS.md', import.meta.url), 'utf8');",
+      "});",
     ].join('\n'));
 
     writeFileSync(join(repo, 'test/release-runtime-smoke.test.mjs'), [
@@ -102,8 +114,20 @@ test('collectTestInventory 在合成仓库中正确完成 6 维度盘点与浏�
     assert.ok(perm.dimensions.riskCoverage.domains.includes('security-permission'));
     assert.equal(perm.dimensions.riskCoverage.criticality, 'critical');
 
+    // P2-1 回归：跨行 import { ... } from '...' 必须被提取并参与 overlap/criticality 判定
+    assert.ok(perm.importedModules.includes('src/wifi-pair.mjs'), '跨行 import 必须被提取');
+    assert.ok(perm.dimensions.overlap.importedSourceModules.includes('src/wifi-pair.mjs'));
+    const permExtra = byPath.get('test/perm-extra.test.mjs');
+    assert.ok(permExtra.importedModules.includes('src/device-auth.mjs'), '跨行 import 必须被提取');
+    assert.ok(permExtra.importedModules.includes('src/wifi-pair.mjs'), '跨行 import 必须被提取');
+    assert.equal(permExtra.dimensions.riskCoverage.criticality, 'critical');
+    assert.ok(permExtra.dimensions.overlap.sharedWithFiles.includes('test/perm.test.mjs'));
+    assert.equal(permExtra.dimensions.overlap.overlapBucket, 'low');
+
     const docGuard = byPath.get('test/doc-guard.test.mjs');
     assert.equal(docGuard.dimensions.riskCoverage.readsDocs, true);
+    // P2-2 回归：'../docs/...' 字面量与 new URL('../docs/...', import.meta.url) 必须归一化为 repo-relative
+    assert.deepEqual(docGuard.dimensions.riskCoverage.docReferences, ['AGENTS.md', 'docs/guide.md']);
     assert.equal(docGuard.dimensions.singleRunDuration.measuredMs, null, '无实测数据时不得编造耗时');
     assert.equal(docGuard.dimensions.flakinessFailureRate.failureRate, null, '无实测数据时不得编造失败率');
 
@@ -148,6 +172,36 @@ test('真实仓库只读盘点覆盖全部单测、2 个发布烟测与 19+ 浏�
   assert.ok(specByPath.get('test/browser-overview.spec.mjs')?.importedBy.includes('test/browser-dag.spec.mjs'));
   assert.equal(specByPath.get('test/browser-scheduling-rework.spec.mjs')?.ownership, 'wired-via-import');
   assert.ok(specByPath.get('test/browser-scheduling-rework.spec.mjs')?.importedBy.includes('test/browser-dag.spec.mjs'));
+
+  // P2-1 回归（真实仓库）：跨行 import { ... } from '...' 必须被提取并驱动 criticality
+  const unitByPath = new Map(report.unitTests.map(t => [t.path, t]));
+
+  const wifi = unitByPath.get('test/wifi-6digit-pair.test.mjs');
+  assert.ok(wifi, 'wifi-6digit-pair 应被盘点');
+  assert.ok(wifi.importedModules.includes('src/device-auth.mjs'), '跨行 import src/device-auth.mjs 必须被提取');
+  assert.ok(wifi.importedModules.includes('src/wifi-pair.mjs'), '跨行 import src/wifi-pair.mjs 必须被提取');
+  assert.ok(wifi.dimensions.riskCoverage.domains.includes('security-permission'));
+  assert.equal(wifi.dimensions.riskCoverage.criticality, 'critical');
+
+  const heal = unitByPath.get('test/hub-self-heal-loop.test.mjs');
+  assert.ok(heal, 'hub-self-heal-loop 应被盘点');
+  assert.ok(heal.importedModules.includes('src/dag-stall.mjs'), '跨行 import src/dag-stall.mjs 必须被提取');
+  assert.ok(heal.dimensions.riskCoverage.domains.includes('service-ops'));
+  assert.equal(heal.dimensions.riskCoverage.criticality, 'critical');
+
+  // P2-2 回归（真实仓库）：'../docs/...' 字面量与 new URL('../docs/...', import.meta.url) 读文档必须被识别
+  for (const docGuardPath of [
+    'test/scheduling-contract.test.mjs',
+    'test/installer-safety.test.mjs',
+    'test/doctor.test.mjs',
+    'test/oss-release-mirror.test.mjs',
+    'test/card-quality.test.mjs',
+  ]) {
+    const entry = unitByPath.get(docGuardPath);
+    assert.ok(entry, `${docGuardPath} 应被盘点`);
+    assert.equal(entry.dimensions.riskCoverage.readsDocs, true, `${docGuardPath} 应识别文档读取`);
+    assert.ok(entry.dimensions.riskCoverage.docReferences.length > 0, `${docGuardPath} docReferences 不得为空`);
+  }
 
   const cli = spawnSync(process.execPath, [join(root, 'scripts/test-inventory.mjs'), '--format=json'], {
     cwd: root,

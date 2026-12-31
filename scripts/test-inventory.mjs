@@ -151,12 +151,18 @@ function parsePackageBrowserSpecs(root) {
 function extractRelativeImports(code, fileRelPath) {
   const imports = new Set();
   const baseDir = dirname(fileRelPath);
-  const re = /(?:import\s+(?:[^'"\n;]+\s+from\s+)?|export\s+[^'"\n;]+\s+from\s+|import\s*\(\s*)['"]([^'"]+)['"]/g;
-  for (const match of code.matchAll(re)) {
-    const spec = match[1];
-    if (spec.startsWith('./') || spec.startsWith('../')) {
-      const resolved = toPosix(normalize(join(baseDir, spec)));
-      imports.add(resolved);
+  // 静态 import/export ... from：说明符允许跨行（{ ... } 与 from 子句可含换行）；
+  // 中段字符类排除引号/分号/括号/等号/点，避免跨语句误匹配。
+  const staticRe = /\b(?:import|export)\s+(?:(?:[\w$*{},\s]+?)\s+from\s+)?['"]([^'"\n]+)['"]/g;
+  // 动态 import('...') 与 require('...')
+  const dynamicRe = /\b(?:import|require)\s*\(\s*['"]([^'"\n]+)['"]\s*\)/g;
+  for (const re of [staticRe, dynamicRe]) {
+    for (const match of code.matchAll(re)) {
+      const spec = match[1];
+      if (spec.startsWith('./') || spec.startsWith('../')) {
+        const resolved = toPosix(normalize(join(baseDir, spec)));
+        imports.add(resolved);
+      }
     }
   }
   return [...imports].sort();
@@ -164,8 +170,12 @@ function extractRelativeImports(code, fileRelPath) {
 
 function extractDocReferences(code) {
   const refs = new Set();
-  const docLiteralRe = /['"`]((?:docs\/[A-Za-z0-9_./-]+|(?:README|AGENTS|CHANGELOG|CLAUDE)\.md))['"`]/g;
-  for (const match of code.matchAll(docLiteralRe)) refs.add(match[1]);
+  // 字面量：'docs/...'、'../docs/...'、'./AGENTS.md'、new URL('../docs/...', import.meta.url)
+  // 及模板串（含 ${} 插值）等，统一去除前导 ./ 与 ../ 归一化为 repo-relative 路径。
+  const docLiteralRe = /['"`]((?:\.{1,2}\/)*(?:docs\/[A-Za-z0-9_./${}-]+|(?:README|AGENTS|CHANGELOG|CLAUDE)\.md))['"`]/g;
+  for (const match of code.matchAll(docLiteralRe)) {
+    refs.add(match[1].replace(/^(?:\.\.\/|\.\/)+/, ''));
+  }
   // 识别 join(root, 'docs', ...) 或 'docs/' 拼接模式
   if (/\b(?:join|resolve)\s*\([^)\n]*['"]docs['"]/.test(code) || /['"]docs\/['"]/.test(code)) {
     if (refs.size === 0) refs.add('docs/*');

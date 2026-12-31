@@ -55,10 +55,10 @@ node scripts/test-inventory.mjs --benchmark-cache --format=markdown
   - `test:release`：**2** 个（`test/release-runtime-smoke.test.mjs`、`test/notebooklm-release.test.mjs`）
 - **浏览器 Spec（`test/*.spec.mjs`）**：共 **28** 个
 - **子项目单测**：**9** 个（`desktop/test/*.test.mjs` 8 个 + `vpn-service/test/*.test.mjs` 1 个）
-- **读取文档契约的测试**：**99** 个（涵盖读取 `docs/` 或根 `.md` 的单测与浏览器 spec，对应 CI `paths-ignore` 盲区，供 Wave 2 V0 注册表参考）
+- **读取文档契约的测试**：**105** 个（涵盖读取 `docs/` 或根 `.md` 的单测与浏览器 spec，含 `'../docs/...'` 字面量与 `new URL('../docs/...', import.meta.url)` 写法，对应 CI `paths-ignore` 盲区，供 Wave 2 V0 注册表参考）
 - **修复台账引用测试**：**281** 个
 - **开销类别分布（单测 + 浏览器 Spec 合计 448 个）**：`fast-unit` 258、`browser-playwright` 95、`process-spawn` 93、`heavy-packaging` 2
-- **风险重要性分布**：`critical` 203、`elevated` 123、`standard` 122
+- **风险重要性分布**：`critical` 205、`elevated` 132、`standard` 111（含跨行 `import { ... } from '...'` 依赖修正后的实测值；`test/wifi-6digit-pair.test.mjs` 与 `test/hub-self-heal-loop.test.mjs` 因跨行导入 `src/device-auth.mjs`/`src/wifi-pair.mjs`/`src/dag-stall.mjs` 被正确归入 `critical`）
 
 ---
 
