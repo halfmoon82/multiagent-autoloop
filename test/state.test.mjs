@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
+import { setup, mkNode } from './dag-fakes.mjs';
+import { createDagService } from '../src/dag-service.mjs';
 
 process.env.HUB_SNAPSHOT_ENABLED = '0'; // 本文件验证 30s 快照上线前的实时读取路径；快照路径见 test/hub-snapshot.test.mjs
 
@@ -49,6 +51,32 @@ test('GET /api/state returns observed capacity facts without inferring dispatcha
       waitingReason: 'configured-capacity-reached',
     });
   } finally { await close(server); await close(hub.server); }
+});
+
+test('GET /api/state connects persisted controller dependency and failure reasons to capacity UI facts', async () => {
+  for (const blocked of [false, true]) {
+    const s = setup([mkNode('a'), mkNode('b', ['a'])]);
+    await s.ctl.tick();
+    if (blocked) await s.blockNow('a'); else s.claimAll();
+    await s.ctl.tick();
+    const hub = await fakeHub((_req, res) => json(res, { seq: 1, runs: blocked ? [] : [{ id: 1, state: 'claimed' }], cards: [] }));
+    const dagService = createDagService({ root: s.directory, store: s.store });
+    const server = createConsoleServer({ ...configFor(hub.url), workerCapacity: 8, dagService }, false);
+    const url = await listen(server);
+    try {
+      const status = (await (await fetch(url + '/api/state')).json()).capacityStatus;
+      assert.equal(status.waitingReason, blocked ? 'failure-blocked' : 'dependency-wait');
+      assert.equal(status.dispatchable, null, 'DAG facts cannot establish global dispatchable slots');
+      assert.equal(status.dags[0].runId, s.root.runId);
+      assert.equal(status.dags[0].dispatchStatus.nodes.b.reason, blocked ? 'upstream_blocked' : 'dependency_waiting');
+      if (!blocked) {
+        await s.blockNow('a');
+        await s.ctl.tick();
+        const changed = (await (await fetch(url + '/api/state')).json()).capacityStatus;
+        assert.equal(changed.waitingReason, 'failure-blocked', 'DAG changes must refresh even when the Hub projection is cached');
+      }
+    } finally { await close(server); await close(hub.server); }
+  }
 });
 
 test('hub network failures and malformed responses become readable 502 errors', async () => {

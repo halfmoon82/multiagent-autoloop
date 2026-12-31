@@ -13,6 +13,7 @@ import { createPlanDigest } from '../src/vibe-plan.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 // capacity-ui P2-1/P2-2 总览面回归套件：本文件是 npm run test:browser 的主链入口，复用总览用例保证 CI 必跑（不改 package.json）。
 import { runBrowserOverviewTests } from './browser-overview.spec.mjs';
+import './browser-scheduling-rework.spec.mjs';
 
 // 预检需要的能力记录：vibe 5.2.7 `vibe attest` 真实写出的形态（测试夹具，非控制台代写）。
 function attestRecord() {

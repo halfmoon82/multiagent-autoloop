@@ -1530,6 +1530,7 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
     ...(run.finishedAt !== undefined ? { finishedAt: run.finishedAt } : {}),
     remoteUrl: run.remoteUrl, planDigest: run.planDigest,
     authorizationSnapshot: run.authorizationSnapshot,
+    dispatchStatus: run.publish?.dispatchStatus || null,
     mobileSummary: mobileSummary || null,
   });
   const list = all => {

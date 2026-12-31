@@ -86,7 +86,7 @@ async function importHarmonyScheme(tempDir) {
   return import(`file://${path.join(outDir, 'NomotoSchemeHandler.mjs')}?t=${Date.now()}`);
 }
 
-async function setupFixture(t) {
+async function setupFixture(t, { sessionCount = 1 } = {}) {
   const base = makeWorktreeTemp(t, 'mobile-dag-actions');
   const root = path.join(base, 'runtime');
   const projectsRoot = path.join(base, 'projects');
@@ -123,8 +123,9 @@ async function setupFixture(t) {
     dagService,
     hubSnapshot: false,
     sessionPlugins: false,
+    schedulingSessions: { list: () => Array.from({ length: sessionCount }, (_, i) => ({ id: i ? `remote-scheduler-${i}` : 'remote-scheduler', kind: 'scheduling', project: repoDir, status: 'idle' })), dispose() {} },
   };
-  const server = createConsoleServer(config, false);
+  const server = createConsoleServer(config, config.schedulingSessions);
   const url = await listen(server);
   t.after(async () => {
     await close(server);
@@ -134,6 +135,28 @@ async function setupFixture(t) {
   const readAudit = () => JSON.parse(readFileSync(path.join(root, 'device-auth.json'), 'utf8')).audit || [];
   return { base, root, repoDir, planId, url, deviceAuth, dagStore, dagService, macDevice, harmonyDevice, androidDevice, readAudit };
 }
+
+for (const sessionCount of [0, 2]) test(`remote DAG creation with ${sessionCount} schedulers preserves device provenance without guessing an owner`, async t => {
+  const ctx = await setupFixture(t, { sessionCount });
+  const view = createDeviceView({
+    consoleId: 'mac-c1', canAccess: () => true,
+    bindingStore: { getConsole: () => ({ id: 'mac-c1', origin: ctx.url }), getDeviceToken: () => ctx.macDevice.token },
+    fetchImpl: fetch,
+  });
+  const query = `project=${encodeURIComponent(ctx.repoDir)}&planId=${encodeURIComponent(ctx.planId)}`;
+  const plan = await (await view(new Request(`nomoto://console/api/dag-plan?${query}`))).json();
+  const response = await view(new Request('nomoto://console/api/dag-runs', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ project: ctx.repoDir, planId: ctx.planId, planDigest: plan.planDigest,
+      confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS],
+      authorizationBasis: { sessionId: 'forged-owner', sessionKind: 'scheduling' } }),
+  }));
+  assert.equal(response.status, 201);
+  const created = await response.json();
+  assert.deepEqual(ctx.dagStore.getRun(created.runId).publish.authorizationBasis, {
+    mode: 'mobile-api', project: ctx.repoDir, sourceDeviceId: ctx.macDevice.deviceId,
+  });
+});
 
 test('Mac 真实客户端调用链（createDeviceView -> 控制台服务端）：创建、取消、幂等、高风险拒绝、认证失效与网络超时', async t => {
   const ctx = await setupFixture(t);
@@ -186,12 +209,17 @@ test('Mac 真实客户端调用链（createDeviceView -> 控制台服务端）�
       planDigest: plan.planDigest,
       confirm: true,
       confirmedActionIds: [...ALLOWED_ACTIONS],
+      authorizationBasis: { mode: 'forged', sessionKind: 'scheduling', sessionId: 'forged-owner', sourceDeviceId: 'forged-device' },
     }),
   }));
   assert.equal(createRes.status, 201);
   const created = await createRes.json();
   assert.ok(created.runId);
   assert.equal(created.sourceDeviceId, ctx.macDevice.deviceId);
+  assert.deepEqual(ctx.dagStore.getRun(created.runId).publish.authorizationBasis, {
+    mode: 'mobile-api', project: ctx.repoDir, sourceDeviceId: ctx.macDevice.deviceId,
+    sessionKind: 'scheduling', sessionId: 'remote-scheduler',
+  });
   assert.ok(ctx.readAudit().some(e => e.action === 'dag.create' && e.result === 'ok' && e.sourceDeviceId === ctx.macDevice.deviceId));
 
   // 4. 取消 DAG -> 200 + publish.cancelRequested + 幂等重复取消

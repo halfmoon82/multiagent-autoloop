@@ -770,6 +770,15 @@ test('重复失败签名标注：verify 失败用例集合归一，第 2 次起�
   assert.doesNotMatch(JSON.parse(posted[3].detail).text, /重复原因/, '不同失败签名不标注');
 });
 
+test('chain completion wake leaves notification delivery to the controller instead of rejected worker events', () => {
+  const event = buildProgressEvent({ runId: 'dag-complete', project: '/proj', planId: 'plan', status: 'done', publish: {} },
+    { progress: [{ nodeId: ROOT_NODE, from: 'running', to: 'done' }] });
+  const text = JSON.parse(event.detail).text;
+  assert.doesNotMatch(text, /dag\.chain\.complete/);
+  assert.match(text, /控制器.*独立通知/);
+  assert.match(text, /调度会话转录/);
+});
+
 test('重复失败签名标注：worker 回执失败原因归一（连续子 run 相同原因首次唤醒即标第 N 次；不同原因不标）', () => {
   const sigA1 = normalizeFailureSignature({ reason: '派发规则写死旧计划 2026-12-12-old dagrun-aaa-11111111 g1a1 at 2026-12-13T10:00:00Z (120ms)' });
   const sigA2 = normalizeFailureSignature({ reason: '派发规则写死旧计划 2026-12-12-old dagrun-bbb-22222222 g1a2 at 2026-12-13T11:30:00Z (450ms)' });
