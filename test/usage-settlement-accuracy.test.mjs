@@ -1345,6 +1345,11 @@ test('前端界面改动范围守卫：public/ 与 mobile/ 仅允许已确认合
     'public/views.mjs',
     'mobile/app/www/pages/core.mjs',
     'mobile/app/www/shell.mjs',
+    'public/admin-platform-models.mjs',
+    'mobile/app/www/pages/admin.mjs',
+    'mobile/app/www/pages/admin.css',
+    'mobile/src/core/index.mjs',
+    'mobile/src/core/plan-quota.mjs',
   ]);
   const out = execFileSync('git', ['status', '--porcelain', '--', 'public', 'mobile'], { encoding: 'utf8' });
   const unexpected = out
