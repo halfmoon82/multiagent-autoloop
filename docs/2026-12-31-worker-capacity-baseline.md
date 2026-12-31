@@ -47,7 +47,7 @@
   - `调度会话执行`（parallel=3，318 分钟）——同一调度会话 lane `scheduling:<id>` 串行；
   - `DAG·AI视频工作区·dev·heavy`（parallel=4，26 分钟）——同一 DAG 节点 lane 串行；
   - `PR独立审阅·pr-tier-standard` 的 19 分钟 group_parallel 发生在它带 parallel=2 的时段（见 §5）。
-- 其余 **687 分钟**落在当时没有 parallel（默认串行 = 1）的规则上。Top：
+- 其余 **687 分钟**落在当时没有 parallel（默认串行 = 1）的规则上。下表是**整窗口按规则合计**的等待分钟（其中 `PR独立审阅·pr-tier-standard` 一行含它带 parallel=2 时段的 19 分钟，不属于上面 687 分钟，已注明）：
 
 | 规则 | lane_busy | group_parallel | 事件 subject（样本内 distinct） |
 |---|---|---|---|

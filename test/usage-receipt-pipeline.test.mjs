@@ -11,6 +11,7 @@ import {
   nativeGoogleBillingUsage,
   normalizeTokenUsage,
   promptBillingUsage,
+  USAGE_LEDGER_FILENAME,
 } from '../src/provider-usage.mjs';
 import {
   buildHubAcpResultEvent,
@@ -22,6 +23,7 @@ import {
 import { execFileSync } from 'node:child_process';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { ConsoleWorkerRequests, runConsoleWorker } from '../src/console-acp-worker.mjs';
+import { hubWorkerPluginSource, workerPluginSource } from '../src/console-acp-plugin.mjs';
 import { fakeAcp } from './fake-acp.mjs';
 import {
   attachOfficialCostToNodeRuns,
@@ -763,4 +765,383 @@ test('回归：诊断不把 Claude/Codex 真实漏采或中途崩溃误标为协
   assert.equal(histClaude.usage.output, 200);
   assert.equal(histClaude.usage.cached, 300);
   assert.equal(histClaude.usage.officialCost, undefined);
+});
+
+const assertScalarOnly = value => {
+  for (const [key, item] of Object.entries(value || {})) {
+    if (typeof item === 'number') { assert.ok(Number.isFinite(item) && item >= 0, `${key} 必须是有限非负数`); continue; }
+    if (typeof item === 'boolean') continue;
+    assert.match(String(item), /^[A-Za-z0-9][A-Za-z0-9._:\/+-]{0,199}$/, `${key} 只能是状态标识符，不得携带正文/路径/密钥`);
+  }
+};
+
+test('回归：失败/取消/缺 5m·1h 细分轮次仅透传纯标量观测，绝不编造费用或泄漏正文', async () => {
+  // a) 失败分支（ok:false / error）：只有脱敏标量观测跨边界，无正文、无 billingUsage、无编造费用
+  const failed = buildHubAcpResultEvent(
+    { ok: false, error: 'worker exited 1', session: 'req-fail' },
+    {
+      platform: 'claude', use: 'claude', sessionId: 'req-fail',
+      response: { stopReason: 'end_turn', text: 'SECRET-REPLY-BODY', prompt: 'SECRET-PROMPT-BODY' },
+      updates: [{ sessionUpdate: 'usage_update', usage: { input_tokens: 1_000, cache_read_input_tokens: 200, output_tokens: 300 } }],
+    },
+  );
+  assert.equal(failed.ok, false);
+  assert.equal(failed.usage, undefined, '失败分支不得写出可能被误读为已计价的 usage');
+  assert.equal(failed.billingUsage, undefined, '失败分支不得附带计费证据对象');
+  assert.equal(failed.observedUsage.length, 1);
+  assert.equal(failed.observedUsage[0].input, 1_000);
+  assert.equal(failed.observedUsage[0].output, 300);
+  assert.equal(failed.observedUsage[0].cached, 200);
+  assert.equal(failed.observedUsage[0].costUsd, null, '绝不编造费用');
+  assert.equal(typeof failed.reconcileStatus, 'string');
+  assertScalarOnly(failed.observedUsage[0]);
+  const failedJson = JSON.stringify(failed);
+  assert.doesNotMatch(failedJson, /SECRET-REPLY-BODY|SECRET-PROMPT-BODY/);
+  assert.doesNotMatch(failedJson, /"text"|"prompt"/);
+
+  // 显式 failureMode / includeScalarUsageOnly：对账异常轮次同样只留纯标量观测
+  const scalarOnly = buildHubAcpResultEvent(
+    { type: 'result', session: 'req-steer', text: 'SECRET-REPLY-BODY', finished: true },
+    {
+      platform: 'claude', use: 'claude', includeScalarUsageOnly: true,
+      response: { stopReason: 'end_turn', text: 'SECRET-REPLY-BODY' },
+      updates: [{ sessionUpdate: 'usage_update', usage: { input_tokens: 400, cached_input_tokens: 0, output_tokens: 60 } }],
+    },
+  );
+  assert.equal(scalarOnly.usage, undefined);
+  assert.equal(scalarOnly.observedUsage[0].input, 400);
+  assert.equal(scalarOnly.observedUsage[0].costUsd, null);
+  assert.doesNotMatch(JSON.stringify(scalarOnly.observedUsage), /SECRET-REPLY-BODY/);
+
+  // 无观测的失败轮次保持原样，绝不补零
+  const emptyFailed = buildHubAcpResultEvent({ ok: false, error: 'launch failed' }, { platform: 'claude', use: 'claude' });
+  assert.equal(emptyFailed.observedUsage, undefined);
+  assert.equal(emptyFailed.usage, undefined);
+
+  // 失败分支传入 cached+cacheWrite>input 的 response（quota 与裸归一化 usage）：不得丢 input/output/cacheWrite
+  const failedClaudeQuota = buildHubAcpResultEvent(
+    { ok: false, error: 'worker failed', session: 'req-fail-claude-quota' },
+    {
+      platform: 'claude', use: 'claude', sessionId: 'req-fail-claude-quota',
+      response: {
+        stopReason: 'error',
+        _meta: { quota: { model_usage: [{ model: 'claude-opus-5-5',
+          token_count: { inputTokens: 100, outputTokens: 10, cachedInputTokens: 2000, cachedWriteTokens: 500, totalTokens: 2610 } }] } },
+      },
+    },
+  );
+  assert.equal(failedClaudeQuota.observedUsage.length, 1);
+  assert.equal(failedClaudeQuota.observedUsage[0].input, 100);
+  assert.equal(failedClaudeQuota.observedUsage[0].output, 10);
+  assert.equal(failedClaudeQuota.observedUsage[0].cached, 2000);
+  assert.equal(failedClaudeQuota.observedUsage[0].cacheWrite, 500);
+  assert.equal(failedClaudeQuota.observedUsage[0].costUsd, null);
+
+  const failedClaudeShort = buildHubAcpResultEvent(
+    { ok: false, error: 'worker failed', session: 'req-fail-claude-short' },
+    {
+      platform: 'claude', use: 'claude', sessionId: 'req-fail-claude-short',
+      response: { usage: { input: 100, output: 10, cached: 2000, cacheWrite: 500 } },
+    },
+  );
+  assert.equal(failedClaudeShort.observedUsage.length, 1);
+  assert.equal(failedClaudeShort.observedUsage[0].input, 100);
+  assert.equal(failedClaudeShort.observedUsage[0].output, 10);
+  assert.equal(failedClaudeShort.observedUsage[0].cached, 2000);
+  assert.equal(failedClaudeShort.observedUsage[0].cacheWrite, 500);
+  assert.equal(failedClaudeShort.observedUsage[0].costUsd, null);
+
+  // b) 成功但对不齐（缺 5m/1h 细分、缺费率）：保留脱敏计数 + costUsd null + unpricedReason
+  const unpriced = buildHubAcpResultEvent(
+    { type: 'result', subtype: 'success', session: 'req-unpriced', text: 'done', finished: true },
+    {
+      platform: 'claude', use: 'claude',
+      response: {
+        stopReason: 'end_turn',
+        _meta: { quota: { model_usage: [{ model: 'claude-opus-5-5', token_count: { inputTokens: 900, outputTokens: 120, cachedInputTokens: 300, cachedWriteTokens: 0, totalTokens: 1_020 } }] } },
+      },
+    },
+  );
+  assert.deepEqual(unpriced.usage, { input: 900, output: 120, cached: 300 }, 'Claude 独立缓存语义：缓存不重复计入 input');
+  assert.equal(unpriced.usage.cost, undefined, '缺费率绝不编造费用');
+  assert.equal(unpriced.observedUsage[0].costUsd, null);
+  assert.equal(unpriced.unpricedReason, 'reconcile_not_verified');
+  assertScalarOnly(unpriced.observedUsage[0]);
+
+  // c) readHubAcpReceipt：中途崩溃（无 result 帧）仍保留纯标量观测与对账状态
+  const crashed = readHubAcpReceipt([
+    '{"session":"req-crash","started":true}',
+    '{"sessionUpdate":"usage_update","usage":{"input_tokens":900,"cache_read_input_tokens":100,"output_tokens":50}}',
+  ].join('\n'), { platform: 'claude' });
+  assert.equal(crashed.reported, false);
+  assert.equal(crashed.usage, null, '未完成轮次不得凭空累出计费 usage');
+  assert.equal(crashed.observedUsage[0].input, 900);
+  assert.equal(crashed.observedUsage[0].costUsd, null);
+  assert.equal(crashed.reconcileStatus, 'verified');
+  assertScalarOnly(crashed.observedUsage[0]);
+
+  // d) parseHubAcpPluginOutput 失败分支：保留标量 usage 观测，绝不透传正文
+  const failedOut = parseHubAcpPluginOutput([
+    JSON.stringify({ session: 'req-f', started: true }),
+    JSON.stringify({ session: 'req-f', finished: true, text: 'SECRET-REPLY-BODY', usage: { input_tokens: 1_200, cache_read_input_tokens: 300, output_tokens: 400 } }),
+  ].join('\n'), 1, 'boom');
+  assert.match(failedOut.error, /boom/);
+  assert.equal(failedOut.text, undefined);
+  assert.deepEqual(failedOut.usage, { input: 1_500, output: 400, cached: 300 });
+  assert.equal(failedOut.usage.cost, undefined);
+  assert.equal(failedOut.observedUsage[0].costUsd, null);
+  assert.doesNotMatch(JSON.stringify(failedOut), /SECRET-REPLY-BODY/);
+
+  // e) 插件 read() 失败分支（非零退出 / stderr）不再丢失用量观测，且不带正文或敏感元数据
+  const hubPlugin = (await import(`data:text/javascript,${encodeURIComponent(hubWorkerPluginSource({ node: '/n', script: '/s', root: '/r' }))}`)).default;
+  const hubFailed = hubPlugin.read(
+    `${JSON.stringify({ session: 'req-p', started: true })}\n${JSON.stringify({ session: 'req-p', usage: { input_tokens: 700, cache_read_input_tokens: 50, output_tokens: 80 }, text: 'SECRET-REPLY-BODY' })}\n`,
+    1, 'worker died',
+  );
+  assert.match(hubFailed.error, /worker died/);
+  assert.deepEqual(hubFailed.usage, { input: 700, output: 80, cached: 50 });
+  assert.equal(hubFailed.text, undefined);
+  assert.equal(hubPlugin.read('{"finished":true,"text":"ok"}\n', 0, '').text, 'ok', '成功分支保持既有契约');
+  assert.equal(hubPlugin.read('{"finished":false}\n', 1, 'failed').error, 'failed');
+
+  const consolePlugin = (await import(`data:text/javascript,${encodeURIComponent(workerPluginSource({ node: '/n', script: '/s', consoleUrl: 'http://127.0.0.1:50761' }))}`)).default;
+  const consoleFailed = consolePlugin.read(
+    `${JSON.stringify({ session: 'req-c', started: true })}\n${JSON.stringify({ finished: false, error: 'console rejected', prompt: 'SECRET-PROMPT-BODY', usage: { input_tokens: 10, output_tokens: 2 } })}\n`,
+    0, '',
+  );
+  assert.ok(consoleFailed.error);
+  assert.deepEqual(consoleFailed.usage, { input: 10, output: 2 });
+  assert.equal(consoleFailed.text, undefined);
+  assert.doesNotMatch(JSON.stringify(consoleFailed), /SECRET-PROMPT-BODY/);
+});
+
+test('回归：同一笔 Claude 用量的 SDK 行与残缺 quota 行去重——旁车账本只记一行完整计数，绝不虚假 verified（#1586 P2-2）', async t => {
+  const root = makeRoot(t);
+  const project = path.join(root, 'project');
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const dir = path.join(root, 'worker', 'runs', '901-1');
+  mkdirSync(dir, { recursive: true });
+  const contextFile = path.join(dir, 'context.json');
+  writeFileSync(contextFile, '{}');
+  const model = 'claude-opus-5-5';
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    agents: {
+      claude: { worker: 'w', use: 'claude', access: 'edit', model },
+      bridge: { worker: 'w', use: 'hub-acp', access: 'edit', command: ['hub-session', 'claude'], model },
+    },
+    rules: [],
+  }));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({
+    billingByPlatform: { claude: 'pay-as-you-go' }, fullAccessByPlatform: { claude: false },
+  }));
+  const fake = fakeAcp({
+    // SDK 行：同一笔用量，带 cached=2000 / cacheWrite=500，但缺 5m/1h 细分。
+    sdkMessages: [{ type: 'assistant', message: { id: 'msg-dedup', model,
+      usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 2000, cache_creation_input_tokens: 500 },
+      content: [{ type: 'text', text: 'completed' }] } }],
+    // quota 行：同一笔用量，观测丢了 cachedInputTokens/cacheWriteTokens，只剩 input/output——
+    // 残缺呈现自身会被宽松观测标成 verified，去重时必须并入完整行，绝不能留下第二行或虚假对账状态。
+    promptResponse: { _meta: { quota: { model_usage: [{ model, token_count: { inputTokens: 100, outputTokens: 10, totalTokens: 110 } }] } } },
+    updates: [
+      { sessionUpdate: 'usage_update', used: 200_000, size: 1_000_000 },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'completed' } },
+    ],
+  });
+  const manager = new SchedulingSessionManager({ cwd: project, archiveRoot: root, hubScheduling: false, userCodexHome: path.join(root, 'empty'), spawnFn: () => fake.child });
+  t.after(() => manager.dispose());
+  const requests = new ConsoleWorkerRequests(manager, { contextFile });
+  const emitted = [];
+  const captured = new Map();
+  const requestFn = async (endpoint, body) => {
+    if (endpoint === '/api/worker-sessions') return requests.start({ root, rulesFile, projectRoots: [root] }, body);
+    if (endpoint === '/api/scheduling-sessions') {
+      const views = manager.list();
+      // finish 前抓一份带观测的会话视图（收口后会话可能已关闭/移出列表）。
+      for (const view of views) if (view.observedUsage?.observations?.length) captured.set(view.id, view);
+      return views;
+    }
+    const [, id, action] = /^\/api\/worker-sessions\/([^/]+)\/(finish|cancel)$/.exec(endpoint);
+    return action === 'finish' ? requests.finish(id) : requests.cancel(id);
+  };
+  assert.equal(await runConsoleWorker({ command: ['hub-session', 'claude'], model, cwd: project, prompt: 'fixture', access: 'edit', contextFile }, {
+    requestFn, pollMs: 1, emit: event => emitted.push(event),
+  }), 'completed');
+
+  const view = captured.get([...captured.keys()].at(-1));
+  assert.ok(view, '观测结果必须随会话视图导出');
+  const observations = view.observedUsage.observations;
+  assert.equal(observations.length, 1, '同一笔用量的 SDK 行与残缺 quota 行必须去重，绝不留两行');
+  const [row] = observations;
+  assert.equal(row.input, 100);
+  assert.equal(row.output, 10);
+  assert.equal(row.cached, 2000, '绝不丢 cachedInputTokens');
+  assert.equal(row.cacheWrite, 500, '绝不丢 cacheWriteTokens');
+  assert.equal(row.cacheWrite5mTokens, null);
+  assert.equal(row.cacheWrite1hTokens, null);
+  assert.equal(row.reconcileStatus, 'partial', '缺 5m/1h 细分的轮次绝不是 verified');
+  assert.equal(row.costUsd, null, '绝不编造费用');
+  assert.equal(row.unpricedReason, 'reconcile_not_verified', '缺细分轮次必须携带可解释的未定价原因');
+
+  // 旁车账本：settle 落盘的计数行只有一条，input/output 不重复计，且不携带虚假 verified。
+  const ledgerFile = path.join(root, USAGE_LEDGER_FILENAME);
+  let ledger = [];
+  for (let attempt = 0; attempt < 400 && !ledger.length; attempt++) {
+    try {
+      ledger = readFileSync(ledgerFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+    } catch { await new Promise(resolve => setTimeout(resolve, 5)); }
+  }
+  const settleRows = ledger.filter(line => line.role === 'worker');
+  assert.equal(settleRows.length, 1, '旁车账本对同一笔用量绝不多记一行');
+  const [entry] = settleRows;
+  assert.equal(entry.inputTokens, 100);
+  assert.equal(entry.outputTokens, 10);
+  assert.equal(entry.cacheReadTokens, 2000, '绝不丢缓存读计数');
+  assert.equal(entry.cacheWriteTokens, 500, '绝不丢缓存写计数');
+  assert.equal(entry.reconcileStatus, 'partial', '残缺 quota 行绝不产出虚假 verified');
+  assert.equal(entry.cacheWriteBreakdownPresent, false);
+  assert.equal(entry.costUsd, null);
+});
+
+async function runMultiMessageClaudeScenario(t, { sdkMessages, quotaTokenCount }) {
+  const root = makeRoot(t);
+  const project = path.join(root, 'project');
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const dir = path.join(root, 'worker', 'runs', '902-1');
+  mkdirSync(dir, { recursive: true });
+  const contextFile = path.join(dir, 'context.json');
+  writeFileSync(contextFile, '{}');
+  const model = 'claude-opus-5-5';
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    agents: {
+      claude: { worker: 'w', use: 'claude', access: 'edit', model },
+      bridge: { worker: 'w', use: 'hub-acp', access: 'edit', command: ['hub-session', 'claude'], model },
+    },
+    rules: [],
+  }));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({
+    billingByPlatform: { claude: 'pay-as-you-go' }, fullAccessByPlatform: { claude: false },
+  }));
+  const fake = fakeAcp({
+    sdkMessages,
+    promptResponse: { _meta: { quota: { model_usage: [{ model, token_count: quotaTokenCount }] } } },
+    updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'completed' } }],
+  });
+  const manager = new SchedulingSessionManager({ cwd: project, archiveRoot: root, hubScheduling: false, userCodexHome: path.join(root, 'empty'), spawnFn: () => fake.child });
+  t.after(() => manager.dispose());
+  const requests = new ConsoleWorkerRequests(manager, { contextFile });
+  const captured = new Map();
+  const requestFn = async (endpoint, body) => {
+    if (endpoint === '/api/worker-sessions') return requests.start({ root, rulesFile, projectRoots: [root] }, body);
+    if (endpoint === '/api/scheduling-sessions') {
+      const views = manager.list();
+      for (const view of views) if (view.observedUsage?.observations?.length) captured.set(view.id, view);
+      return views;
+    }
+    const [, id, action] = /^\/api\/worker-sessions\/([^/]+)\/(finish|cancel)$/.exec(endpoint);
+    return action === 'finish' ? requests.finish(id) : requests.cancel(id);
+  };
+  assert.equal(await runConsoleWorker({ command: ['hub-session', 'claude'], model, cwd: project, prompt: 'fixture', access: 'edit', contextFile }, {
+    requestFn, pollMs: 1, emit: () => {},
+  }), 'completed');
+  const ledgerFile = path.join(root, USAGE_LEDGER_FILENAME);
+  let ledger = [];
+  for (let attempt = 0; attempt < 400 && ledger.length < 3; attempt++) {
+    try {
+      ledger = readFileSync(ledgerFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+    } catch { /* wait */ }
+    if (ledger.length < 3) await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  return {
+    view: captured.get([...captured.keys()].at(-1)),
+    sessionRows: ledger.filter(line => line.role === 'worker'),
+    runRows: ledger.filter(line => !line.role),
+  };
+}
+
+test('回归：多消息 Claude 成功轮不把 quota 累计行另记一笔，会话与 run 行合计等于 quota（#1586 P2-2 / P2-3）', async t => {
+  const model = 'claude-opus-5-5';
+  const { view, sessionRows, runRows } = await runMultiMessageClaudeScenario(t, {
+    sdkMessages: [
+      { type: 'assistant', message: { id: 'msg-a', model, usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 2000, cache_creation_input_tokens: 500, cache_creation: { ephemeral_5m_input_tokens: 400, ephemeral_1h_input_tokens: 100 } } } },
+      { type: 'assistant', message: { id: 'msg-b', model, usage: { input_tokens: 7, output_tokens: 20, cache_read_input_tokens: 2500, cache_creation_input_tokens: 60, cache_creation: { ephemeral_5m_input_tokens: 40, ephemeral_1h_input_tokens: 20 } } } },
+    ],
+    quotaTokenCount: { inputTokens: 107, outputTokens: 30, cachedInputTokens: 4500, cachedWriteTokens: 560, totalTokens: 5197 },
+  });
+  assert.equal(view.observedUsage.observations.length, 2, '只留两条 SDK 消息，绝不把 quota 累计行另记第三行');
+  assert.equal(sessionRows.length, 2, '会话账本只写两条 SDK 消息行');
+  const sum = field => sessionRows.reduce((acc, row) => acc + (row[field] || 0), 0);
+  assert.equal(sum('inputTokens'), 107);
+  assert.equal(sum('outputTokens'), 30);
+  assert.equal(sum('cacheReadTokens'), 4500);
+  assert.equal(sum('cacheWriteTokens'), 560);
+  assert.equal(sum('cacheWrite5mTokens'), 440);
+  assert.equal(sum('cacheWrite1hTokens'), 120);
+  assert.ok(sessionRows.every(row => row.reconcileStatus === 'verified' && row.costUsd === null));
+
+  assert.equal(runRows.length, 1);
+  assert.equal(runRows[0].outcome, 'ok');
+  assert.equal(runRows[0].inputTokens, 107);
+  assert.equal(runRows[0].outputTokens, 30);
+  assert.equal(runRows[0].cacheReadTokens, 4500);
+  assert.equal(runRows[0].cacheWriteTokens, 560);
+  assert.equal(runRows[0].cacheWrite5mTokens, 440);
+  assert.equal(runRows[0].cacheWrite1hTokens, 120);
+  assert.equal(runRows[0].reconcileStatus, 'verified');
+  assert.equal(runRows[0].costUsd, null);
+});
+
+test('回归：多消息 Claude 缺 5m/1h 细分轮绝不落出虚假 verified quota 行，run 行合计完整（#1586 P2-2 / P2-3）', async t => {
+  const model = 'claude-opus-5-5';
+  const { sessionRows, runRows } = await runMultiMessageClaudeScenario(t, {
+    sdkMessages: [
+      { type: 'assistant', message: { id: 'msg-nb-a', model, usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 2000, cache_creation_input_tokens: 500 } } },
+      { type: 'assistant', message: { id: 'msg-nb-b', model, usage: { input_tokens: 7, output_tokens: 20, cache_read_input_tokens: 2500, cache_creation_input_tokens: 60 } } },
+    ],
+    quotaTokenCount: { inputTokens: 107, outputTokens: 30, cachedInputTokens: 4500, cachedWriteTokens: 560, totalTokens: 5197 },
+  });
+  assert.equal(sessionRows.length, 2, '缺细分多消息轮绝不多写第三条 quota 行');
+  assert.ok(sessionRows.every(row => row.reconcileStatus === 'partial' && row.cacheWriteBreakdownPresent === false && row.costUsd === null),
+    '会话账本绝不出现虚假 verified');
+  const sum = field => sessionRows.reduce((acc, row) => acc + (row[field] || 0), 0);
+  assert.equal(sum('inputTokens'), 107);
+  assert.equal(sum('outputTokens'), 30);
+  assert.equal(sum('cacheReadTokens'), 4500);
+  assert.equal(sum('cacheWriteTokens'), 560);
+
+  assert.equal(runRows.length, 1);
+  assert.equal(runRows[0].outcome, 'reconcile_anomaly');
+  assert.equal(runRows[0].inputTokens, 107);
+  assert.equal(runRows[0].outputTokens, 30);
+  assert.equal(runRows[0].cacheReadTokens, 4500);
+  assert.equal(runRows[0].cacheWriteTokens, 560);
+  assert.equal(runRows[0].reconcileStatus, 'partial');
+  assert.equal(runRows[0].cacheWriteBreakdownPresent, false);
+  assert.equal(runRows[0].costUsd, null);
+});
+
+test('回归：不同 message id 同为 3/1 而缓存不同绝不合并，合计等于 quota（#1586 P2-2）', async t => {
+  const model = 'claude-opus-5-5';
+  const { view, sessionRows, runRows } = await runMultiMessageClaudeScenario(t, {
+    sdkMessages: [
+      { type: 'assistant', message: { id: 'msg-same-1', model, usage: { input_tokens: 3, output_tokens: 1, cache_read_input_tokens: 100, cache_creation_input_tokens: 0 } } },
+      { type: 'assistant', message: { id: 'msg-same-2', model, usage: { input_tokens: 3, output_tokens: 1, cache_read_input_tokens: 500, cache_creation_input_tokens: 20 } } },
+    ],
+    quotaTokenCount: { inputTokens: 6, outputTokens: 2, cachedInputTokens: 600, cachedWriteTokens: 20, totalTokens: 628 },
+  });
+  assert.equal(view.observedUsage.observations.length, 2, '不同 message id 不得因 input/output 相同被合并');
+  assert.equal(sessionRows.length, 2);
+  const sum = field => sessionRows.reduce((acc, row) => acc + (row[field] || 0), 0);
+  assert.equal(sum('inputTokens'), 6);
+  assert.equal(sum('outputTokens'), 2);
+  assert.equal(sum('cacheReadTokens'), 600);
+  assert.equal(sum('cacheWriteTokens'), 20);
+  assert.equal(runRows.length, 1);
+  assert.equal(runRows[0].inputTokens, 6);
+  assert.equal(runRows[0].outputTokens, 2);
+  assert.equal(runRows[0].cacheReadTokens, 600);
+  assert.equal(runRows[0].cacheWriteTokens, 20);
+  assert.equal(runRows[0].reconcileStatus, 'partial');
+  assert.equal(runRows[0].costUsd, null);
 });

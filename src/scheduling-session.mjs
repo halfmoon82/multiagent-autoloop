@@ -42,7 +42,7 @@ import { resolveProjectWorkspace } from './projects.mjs';
 import { prepareNativeLauncher } from './native-launcher.mjs';
 import { captureSessionBillingSnapshot } from './billing-snapshot.mjs';
 import { CONTEXT_SOURCES, NATIVE_COMPACT_HOSTS, buildContextUsage, decideManualCompact, normalizeContextUsage, SessionContextError } from './session-context.mjs';
-import { ClaudeUsageCollector, promptBillingUsage } from './provider-usage.mjs';
+import { ClaudeUsageCollector, promptBillingUsage, observePromptUsage, appendUsageRequestLedger } from './provider-usage.mjs';
 import { NativePermissionBridge } from './session-full-access.mjs';
 import { SESSION_TIERS, normalizeExplicitTier, PlatformModelsError } from './platform-models.mjs';
 
@@ -554,6 +554,8 @@ function toPublicSession(record) {
     ...(record.missionSummary ? { missionSummary: { ...record.missionSummary } } : {}),
     ...(record.missionReconciliation ? { missionReconciliation: structuredClone(record.missionReconciliation) } : {}),
     ...(record.billingUsage ? { billingUsage: structuredClone(record.billingUsage) } : {}),
+    // #1586 用量可观测：本轮脱敏计数（含失败/取消/缺 5m/1h 细分轮次），无观测记录时不给键。
+    ...(record.observedUsage ? { observedUsage: structuredClone(record.observedUsage) } : {}),
     // 上下文环形指示器（Spec §2.3）：普通/设计会话只读采集，调度会话恒 { applicable: false }。
     // 无采集记录（存档回放等）时按宿主能力与接线现状诚实回传，绝不编造窗口长度。
     contextUsage: isPlainObjectValue(record.contextUsage)
@@ -1389,7 +1391,7 @@ export class SchedulingSessionManager {
     if (isRestartActive(this.runtimeRoot)) throw new SchedulingSessionError('控制台或 Hub 正在安全重启，暂不接受新任务，请稍后再试', { status: 503 });
   }
 
-  async start({ kind = 'scheduling', prompt, project, attachments = [], continuedFrom = null, planApproved = false, platform = null, tier = null, switchReplaceId = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null, ownerMessage = false } = {}) {
+  async start({ kind = 'scheduling', prompt, project, attachments = [], continuedFrom = null, planApproved = false, platform = null, tier = null, switchReplaceId = null, workerLaunch = null, workerSignal = null, workerReceiptRepair = false, workerResume = null, workerParent = null, workerScheduling = false, workerMeta = null, precreatedDag = null, onDagPrepared = null, compatApprovedDesign = null, ownerMessage = false } = {}) {
     workerSignal?.throwIfAborted();
     this.#assertNotRestarting();
     const sessionKind = SESSION_KINDS.includes(kind) ? kind : 'scheduling';
@@ -1720,6 +1722,7 @@ export class SchedulingSessionManager {
         workerSession: Boolean(workerLaunch),
         workerParent: workerLaunch ? workerParent : null,
         workerScheduling: Boolean(workerLaunch && workerScheduling),
+        workerMeta: workerLaunch && workerMeta && typeof workerMeta === 'object' ? { ...workerMeta } : null,
         workerProcessGroup,
         // 决策卡状态只属于人类设计会话；续跑时接上原会话的决策卡（已选定的仍不可改）。
         decisions: sessionKind === 'design' && !workerLaunch ? (continuedFrom ? readDecisionState(this.archive?.root, continuedFrom) : createDecisionState()) : null,
@@ -1764,6 +1767,14 @@ export class SchedulingSessionManager {
         const update = notification?.params?.update || {};
         // 上下文占用只读采集（Spec §2.3 数据源 1/2）：ACP usage_update 与 Codex token_count 都从这里进。
         this.#collectAcpContextUsage(record, update);
+        if (Array.isArray(record.turnUsageUpdates) && record.turnUsageUpdates.length < 64
+          && (update?.usage || update?.usageMetadata || update?._meta?.usage)) {
+          record.turnUsageUpdates.push({
+            ...(update.usage ? { usage: update.usage } : {}),
+            ...(update.usageMetadata ? { usageMetadata: update.usageMetadata } : {}),
+            ...(update._meta?.usage ? { _meta: { usage: update._meta.usage } } : {}),
+          });
+        }
         if (update.sessionUpdate === 'session_info_update' && notification?.params?.sessionId === record.sessionId) {
           if (record.titleFromHost && !record.closed) {
             const title = semanticTaskTitle(update.title);
@@ -5310,6 +5321,10 @@ ${manifest}`;
     if (!gateAuto) record.missionAutoContinue.consecutiveCount = 0;
     record.billingUsage = null;
     record.claudeUsage = new ClaudeUsageCollector();
+    // #1586 用量可观测：本轮宽松观测（脱敏标量计数）与轮次起始毫秒，收口时无论成败都落一次。
+    record.observedUsage = null;
+    record.turnUsageUpdates = [];
+    const turnStartedMs = Number.isFinite(this.now()?.getTime?.()) ? this.now().getTime() : null;
     record.multiplePromptResponses = false;
     // Each attempt clears old green before a prompt can fail or the process can disappear.
     if (record.runtimeValidation) record.runtimeValidation = beginRuntimeValidation(record.runtimeValidation, this.now());
@@ -5345,6 +5360,8 @@ ${manifest}`;
       }
       return response;
     })();
+    // 本轮真实回包（失败时为 null）：仅供收口处的宽松观测读取，不进任何计费证据。
+    let observedResponse = null;
     const finish = async (reply, stopReason, error) => {
       if (record.closed) return;
       if (record.titleFromHost) {
@@ -5417,6 +5434,12 @@ ${manifest}`;
           if (suggestion) record.upgrade = { ...suggestion, status: 'pending', suggestedAt: this.now().toISOString(), error: null };
         }
       }
+      // #1586 用量可观测收口：成功/失败/取消/steer/对账不 verified 一律保留脱敏计数并旁车记账。
+      // 结局词按事实取：本地打断=cancelled，非 end_turn 的宿主停止原因原样留下（cancelled/refusal/…），绝不改写成成功。
+      const stopOutcome = stopReason && stopReason !== 'end_turn' ? String(stopReason).slice(0, 32) : null;
+      this.#settleObservedUsage(record, observedResponse,
+        error ? 'error' : interrupted || stopOutcome === 'cancelled' ? 'cancelled'
+          : stopOutcome || (record.multiplePromptResponses ? 'steered' : 'completed'), turnStartedMs);
       record.updatedAt = this.now().toISOString();
       this.#persist(record);
       if (turnOwner && !record.closed) this.#recordOwnerTurnDelta(record, turnUserText, reply && !interrupted ? reply : '');
@@ -5439,12 +5462,173 @@ ${manifest}`;
       this.#scheduleMissionSummary(record);
     };
     record.promptTurn.then(response => {
+      observedResponse = response;
       // 数据源 3：轮次结束回传里若带 usage（部分适配器/代理会附），一并只读采集；没有就保持上次诚实值。
       this.#observeProviderTurnUsage(record, response);
       record.billingUsage = record.multiplePromptResponses ? null : promptBillingUsage({ use: record.use, sessionId: record.sessionId, response, claude: record.claudeUsage });
       const interrupted = response?.stopReason && response.stopReason !== 'end_turn';
       return finish(interrupted ? '' : record.liveText.trim(), response?.stopReason, null);
     }).catch(error => finish('', null, error));
+  }
+
+  /**
+   * #1586 用量可观测收口：本轮烧掉的 token 一律留下脱敏标量证据。
+   * 成功 / 失败 / 取消 / steer / 对账不 verified / 缺 5m/1h 细分都走这里：
+   *   - record.observedUsage 保留宽松观测计数，costUsd 恒 null（绝不编造费用）；
+   *   - 有受管运行目录（AGENT_AUTOLOOP_HOME / archiveRoot）时旁车追加一行 0600 usage-requests.jsonl；
+   *   - 只交标量白名单字段，绝不带提示词、回复正文、凭据或个人绝对路径；
+   *   - 观测旁车绝不因数据形状或文件系统问题影响主流程（整体 try/catch 吞掉）。
+   */
+  #settleObservedUsage(record, response, outcome, startedMs = null) {
+    if (!record || record.closed) return;
+    try {
+      const observation = observePromptUsage({ use: record.use, sessionId: record.sessionId, response, claude: record.claudeUsage, updates: record.turnUsageUpdates });
+      const reportedModel = record.reportedModel || record.model || null;
+      const durationMs = Number.isFinite(startedMs) ? Math.max(0, this.now().getTime() - startedMs) : null;
+      const completeness = row => {
+        let score = 0;
+        if (Number.isFinite(row.cached)) score += 8;
+        if (Number.isFinite(row.cacheWrite)) score += 8;
+        if (row.cacheWrite5mTokens != null || row.cacheWrite1hTokens != null) score += 2;
+        if (row.cacheWriteBreakdownPresent === true) score += 2;
+        if (row.reconcileStatus != null && row.reconcileStatus !== 'verified') score += 1;
+        return score;
+      };
+      const rawRows = Array.isArray(observation.observations) ? observation.observations : [];
+      const sdkRows = [];
+      const quotaRows = [];
+      const otherRows = [];
+      for (const row of rawRows) {
+        if (row?.source === 'sdk') {
+          // Different SDK message IDs are distinct API calls and must never be collapsed even
+          // when two messages share identical input/output counts.
+          if (row.messageId) {
+            const idx = sdkRows.findIndex(prev => prev.messageId === row.messageId);
+            if (idx === -1) sdkRows.push({ ...row });
+            else if (completeness(row) > completeness(sdkRows[idx])) sdkRows[idx] = { ...row };
+          } else {
+            sdkRows.push({ ...row });
+          }
+        } else if (row?.source === 'quota') {
+          quotaRows.push({ ...row });
+        } else if (row) {
+          otherRows.push({ ...row });
+        }
+      }
+      const rows = [];
+      if (sdkRows.length) {
+        // claude-agent-acp quota.model_usage is a cumulative per-model turn total, never a
+        // separate billable request. When SDK message rows exist for that model, reconcile the
+        // per-model sum against quota instead of appending a duplicate cumulative ledger row.
+        const byModel = new Map();
+        for (const row of sdkRows) {
+          const key = row.model ?? reportedModel ?? '__default__';
+          if (!byModel.has(key)) byModel.set(key, []);
+          byModel.get(key).push(row);
+        }
+        const uncoveredQuota = [];
+        for (const quota of quotaRows) {
+          const modelKey = quota.model ?? reportedModel ?? '__default__';
+          const matched = byModel.get(modelKey) || (quota.model == null ? sdkRows : null);
+          if (!matched?.length) { uncoveredQuota.push(quota); continue; }
+          const disagrees = ['input', 'output', 'cached', 'cacheWrite'].some(field => {
+            if (!Number.isFinite(quota[field])) return false;
+            const sum = matched.reduce((acc, item) => acc + (Number.isFinite(item[field]) ? item[field] : 0), 0);
+            return sum !== quota[field];
+          });
+          if (disagrees) {
+            for (const item of matched) {
+              item.reconcileStatus = 'mismatch';
+              item.unpricedReason = 'reconcile_not_verified';
+            }
+          }
+        }
+        rows.push(...sdkRows, ...uncoveredQuota);
+      } else {
+        for (const row of [...quotaRows, ...otherRows]) {
+          const matchIndex = rows.findIndex(prev =>
+            (prev.messageId == null && row.messageId == null)
+            && (prev.input ?? null) === (row.input ?? null)
+            && (prev.output ?? null) === (row.output ?? null)
+            && (prev.model == null || row.model == null || prev.model === row.model));
+          if (matchIndex === -1) { rows.push(row); continue; }
+          if (completeness(row) > completeness(rows[matchIndex])) rows[matchIndex] = row;
+        }
+      }
+      record.observedUsage = {
+        sessionId: observation.sessionId ?? record.id,
+        provider: observation.provider ?? null,
+        outcome,
+        model: reportedModel,
+        at: this.now().toISOString(),
+        durationMs,
+        observations: rows.map(row => ({
+          model: row.model ?? reportedModel,
+          input: row.input ?? null,
+          output: row.output ?? null,
+          cached: row.cached ?? null,
+          cacheWrite: row.cacheWrite ?? null,
+          cacheWrite5mTokens: row.cacheWrite5mTokens ?? null,
+          cacheWrite1hTokens: row.cacheWrite1hTokens ?? null,
+          reconcileStatus: row.reconcileStatus ?? null,
+          cacheWriteBreakdownPresent: row.cacheWriteBreakdownPresent === true,
+          costUsd: null,
+          unpricedReason: row.unpricedReason ?? null,
+        })),
+      };
+      // 没有可辨识计数时也要留下这一轮的结局行（只有标识与 outcome，不编造任何 token）。
+      const ledgerRoot = this.runtimeRoot || String(process.env.AGENT_AUTOLOOP_HOME || '').trim() || null;
+      if (!ledgerRoot) return;
+      const workerMeta = record.workerMeta || null;
+      const base = {
+        sessionId: record.id,
+        ...(workerMeta?.requestId ? { requestId: workerMeta.requestId } : {}),
+        ...(workerMeta?.runId ? { runId: workerMeta.runId } : {}),
+        ...(workerMeta?.rootRunId ? { rootRunId: workerMeta.rootRunId } : {}),
+        ...(workerMeta?.nodeId ? { nodeId: workerMeta.nodeId } : {}),
+        ...(workerMeta?.reworkId ? { reworkId: workerMeta.reworkId } : {}),
+        ...(workerMeta?.acceptanceId ? { acceptanceId: workerMeta.acceptanceId } : {}),
+        ...(typeof workerMeta?.attempt === 'number' && Number.isFinite(workerMeta.attempt) ? { attempt: workerMeta.attempt } : {}),
+        platform: record.platform || null,
+        provider: observation.provider || null,
+        model: reportedModel,
+        role: record.hub ? 'hub' : record.workerSession ? 'worker' : 'session',
+        outcome,
+        durationMs,
+        compacted: record.compacted === true,
+        continued: Boolean(record.continuedFrom),
+        resumed: record.resumed === true,
+      };
+      const entries = rows.length ? rows : [null];
+      for (const row of entries) {
+        const input = row?.input ?? null;
+        const cached = row?.cached ?? null;
+        const cacheWrite = row?.cacheWrite ?? null;
+        const output = row?.output ?? null;
+        const total = [input, cached, cacheWrite, output].every(value => Number.isFinite(value))
+          ? input + cached + cacheWrite + output : null;
+        appendUsageRequestLedger({
+          root: ledgerRoot,
+          record: {
+            ...base,
+            model: row?.model ?? reportedModel,
+            reconcileStatus: row?.reconcileStatus ?? null,
+            unpricedReason: row?.unpricedReason ?? null,
+            costSource: row ? 'unpriced' : 'none',
+            costUsd: null, // 观测旁车绝不编造费用：显式落 null，让下游读到的是"未定价"而非"字段缺失"。
+            inputTokens: input,
+            cacheReadTokens: cached,
+            cacheWriteTokens: cacheWrite,
+            cacheWrite5mTokens: row?.cacheWrite5mTokens ?? null,
+            cacheWrite1hTokens: row?.cacheWrite1hTokens ?? null,
+            outputTokens: output,
+            totalTokens: total,
+            cacheWriteBreakdownPresent: row?.cacheWriteBreakdownPresent === true,
+          },
+          onError: () => {},
+        });
+      }
+    } catch { /* 观测旁车失败绝不影响本轮结果 */ }
   }
 
   #drainQueue(record) {

@@ -3,6 +3,7 @@
 import { el } from './views.mjs';
 import { formatModel } from './format.mjs';
 import { assignmentReason, modelChoiceOptions, runtimeValidationSummary } from '../mobile/src/core/admin.mjs';
+import { createPlanQuotaController, placePlanQuota, renderPlanQuota } from '../mobile/src/core/plan-quota.mjs';
 export { assignmentReason };
 
 // 执行三档（自动开发/审阅执行者与规则只用这三档）；xhigh 是三档之外按平台独立保存的选填第四档：
@@ -93,6 +94,16 @@ export function initAdmin({ api, toast }) {
   let limit = null; let limitDraft = ''; let limitError = ''; let limitSaving = false;
   // 一键配置（设计稿 ①–④）：status idle|probing|ready|applied；applied 时 marks 记下被建议改动的格子与理由，before 用于撤回。
   let oneClick = { status: 'idle', result: null, error: '', marks: {}, before: null, run: 0, started: 0 };
+
+  // 套餐余量：独立请求与局部替换，失败不影响平台配置的读取与保存。
+  const quota = createPlanQuotaController({
+    fetchQuota: force => api(`/api/plan-quota${force ? '?refresh=1' : ''}`, { headers: { 'x-console-request': '1' }, timeoutMs: 45_000 }),
+    onChange: () => { if (data) { placePlanQuota(root, quotaPanel()); renderedSignature = ''; } },
+    isActive: () => root.getClientRects().length > 0 && document.visibilityState !== 'hidden',
+  });
+  const quotaPanel = () => renderPlanQuota(quota.payload(), {
+    toolNames: Object.fromEntries(data.platforms.map(platform => [platform.id, platform.name])), busy: quota.busy(), onRefresh: () => { void quota.refresh(true); },
+  });
 
   let renderedSignature = '';
   const rerender = () => {
@@ -479,7 +490,7 @@ export function initAdmin({ api, toast }) {
   }
 
   function render() {
-    const nodes = [switchPanel(), sessionLimitPanel(), oneClickPanel(), platformPanel(), billingPanel(), rolesPanel(), routingPanel(), floorsPanel(), previewPanel(), el('div', 'note', '保存会改动真实调度配置：先自动备份，再更新执行者与分档规则；原有规则保留作兜底。正在运行的节点和已打开的会话不受影响。')];
+    const nodes = [quotaPanel(), switchPanel(), sessionLimitPanel(), oneClickPanel(), platformPanel(), billingPanel(), rolesPanel(), routingPanel(), floorsPanel(), previewPanel(), el('div', 'note', '保存会改动真实调度配置：先自动备份，再更新执行者与分档规则；原有规则保留作兜底。正在运行的节点和已打开的会话不受影响。')].filter(Boolean);
     if (error) { const box = el('div', 'dialog-error', error); box.setAttribute('role', 'alert'); box.id = 'admin-error'; nodes.push(box); }
     nodes.push(actions());
     return nodes;
@@ -506,6 +517,7 @@ export function initAdmin({ api, toast }) {
       const [next, limitData] = await Promise.all([api('/api/admin/platform-models'), api('/api/session-limit').catch(() => null)]);
       data = next; limit = limitData; limitDraft = limitData ? String(limitData.maxSessions) : '';
       draft = initialDraft(data); oneClick = { ...oneClick, status: oneClick.result ? 'ready' : 'idle', marks: {}, before: null }; error = ''; limitError = limitData ? '' : '上限读取失败，请刷新重试'; rerender();
+      void quota.start();
     }
     catch (failure) { renderedSignature = ''; root.replaceChildren(el('div', 'dialog-error', `读取失败：${failure.message}`)); }
   }
