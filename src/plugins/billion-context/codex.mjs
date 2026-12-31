@@ -11,7 +11,7 @@ function stringValue(statement) {
 }
 
 // Only a fresh console-managed home may be rewritten. Never touch the user's home.
-export function buildCodexHomeConfig({ env, proxyOrigin, sessionId }) {
+export function buildCodexHomeConfig({ env, proxyOrigin, sessionId, mcpServer = null }) {
   if (!env.CODEX_HOME || !sessionId) throw new Error('Codex 缺少专用配置或会话标识');
   const file = path.join(env.CODEX_HOME, 'config.toml');
   if (lstatSync(env.CODEX_HOME).isSymbolicLink() || lstatSync(file).isSymbolicLink()) throw new Error('Codex 专用配置不能是符号链接');
@@ -69,6 +69,19 @@ export function buildCodexHomeConfig({ env, proxyOrigin, sessionId }) {
   if (headerIndex < 0 && nestedHeaderIndex < 0) additions.push(`http_headers = { ${pair} }`);
   if (tableIndex >= 0) statements[tableIndex] += `\n${additions.join('\n')}`;
   else statements.push(`[${table}]`, 'name = "OpenAI"', 'wire_api = "responses"', 'requires_openai_auth = true', ...additions);
+  // Codex 的四个上下文管理工具（compress/decompress/search_context/acp_status）只能经 bili 的 MCP 工具面拿到：
+  // 代理注入的 Responses tools 对 Codex 不生效（#1600：会话能走代理但模型手里没有 compress，手动折叠必然失败）。
+  // 每次开会话重写的专用 config.toml 里补 [mcp_servers.bili]，BILI_MCP_PROXY 指向本次会话的代理。
+  if (mcpServer && typeof mcpServer.command === 'string' && Array.isArray(mcpServer.args) && mcpServer.args.length) {
+    const hasBiliMcp = sections.some((section, i) => section === 'mcp_servers.bili' && /^\s*\[/.test(statements[i] || ''));
+    if (!hasBiliMcp) {
+      statements.push('[mcp_servers.bili]', `command = ${JSON.stringify(mcpServer.command)}`,
+        `args = [${mcpServer.args.map(arg => JSON.stringify(String(arg))).join(', ')}]`);
+      const envPairs = Object.entries(mcpServer.env || {}).filter(([, v]) => typeof v === 'string' && v.length)
+        .map(([k, v]) => `${JSON.stringify(k)} = ${JSON.stringify(v)}`);
+      if (envPairs.length) statements.push('[mcp_servers.bili.env]', ...envPairs);
+    }
+  }
   return { upstream, wrapped, config: { file, before: text, after: statements.join('\n') } };
 }
 

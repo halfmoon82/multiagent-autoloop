@@ -70,3 +70,21 @@ test('Codex cannot claim wiring without a dedicated config or with ambiguous pro
   assert.equal(wire({ ...env, CODEX_CONFIG: '{"model_provider":"elsewhere"}' }).wired, false);
   assert.equal(readFileSync(path.join(home, 'config.toml'), 'utf8'), before);
 });
+
+test('Codex wiring registers the bili MCP tools surface so the session has the compress tool', t => {
+  const { env, home } = fixture(t, 'model_provider="relay"\n[model_providers.relay]\nname="Relay"\nbase_url="https://relay.example/v1"\nenv_key="RELAY_KEY"\n');
+  const script = '/opt/plugins/billion-context/node_modules/billion-context/dist/mcp.js';
+  const build = () => buildSessionWiring({ host: 'codex', config, sessionKind: 'userSession', proxyHealth: { status: 'healthy' },
+    proxyInfo: { port: 18787, sessionId: 'mcp-session' }, baseEnv: env, mcpScriptPath: script });
+  const first = build();
+  assert.equal(first.wired, true);
+  applyCodexHomeConfig(first.codexConfig);
+  const text = readFileSync(path.join(home, 'config.toml'), 'utf8');
+  assert.match(text, /\[mcp_servers\.bili\]/);
+  assert.ok(text.includes(script), 'MCP 工具面脚本路径必须写入');
+  assert.match(text, /\[mcp_servers\.bili\.env\]/);
+  assert.match(text, /"?BILI_MCP_PROXY"? = "http:\/\/127\.0\.0\.1:18787"/);
+  // 同会话再次接线不得重复堆叠 MCP 段
+  applyCodexHomeConfig(build().codexConfig);
+  assert.equal((readFileSync(path.join(home, 'config.toml'), 'utf8').match(/\[mcp_servers\.bili\]/g) || []).length, 1);
+});
