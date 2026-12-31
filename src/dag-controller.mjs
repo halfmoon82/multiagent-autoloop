@@ -908,7 +908,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     if (attempt >= MAX_ATTEMPTS && run.generation > 1) return gate(root, st, id, reason, role);
     if (attempt >= MAX_ATTEMPTS) {
       const detail = failureDetail ?? run?.appliedAdvance?.result?.detail ?? null;
-      const failedTests = n.tests?.exitCode !== 0 ? n.tests : null;
+      // 只认本次 run 自己那次验证的结果：上一轮遗留的 n.tests 不得把本轮失败误归瞬态。
+      const failedTests = n.tests?.exitCode !== 0 && n.testsRunId === run?.runId ? n.tests : null;
       // Spec §2.4：结构化瞬态字段（verifyResult/timedOut/signal/exitCode）端到端透传给分流。
       const structuredFailure = { verifyResult: failedTests, timedOut: failedTests?.timedOut, signal: failedTests?.signal, exitCode: failedTests?.exitCode };
       const failureCategory = classifyFailure({
@@ -1011,15 +1012,29 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     };
     let task = verifications.get(id);
     if (!task) {
-      const limit = mem?.monitor?.level === 'critical' || mem?.phase === 'degraded' ? 1 : 2;
-      if ([...verifications.values()].filter(item => !item.done).length >= limit) return;
-      task = { done: false, notify: false }; verifications.set(id, task);
-      launchVerify(task);
+      const rerun = n.verifyRerun && n.verifyRerun.commit === String(verifying.commit ?? '') && n.verifyRerun.ok == null ? n.verifyRerun : null;
+      if (rerun && verifying.rerunStarted) {
+        // 复跑已启动但内存任务丢失（控制器重启）：不再启动，按首次瞬态结果记为复跑中断。
+        n.verifyRerun = { ...rerun, interrupted: true };
+        task = { done: true, notify: false, result: {
+          ok: false, interrupted: true, verifyTier: rerun.verifyTier, command: rerun.command,
+          tests: { exitCode: rerun.firstExitCode, timedOut: rerun.reason.startsWith('timeout'), signal: rerun.signal, tail: '瞬态复跑因控制器重启中断，不再重复执行' },
+        } };
+        verifications.set(id, task);
+      } else {
+        const limit = mem?.monitor?.level === 'critical' || mem?.phase === 'degraded' ? 1 : 2;
+        if ([...verifications.values()].filter(item => !item.done).length >= limit) return;
+        task = { done: false, notify: false }; verifications.set(id, task);
+        // 先落盘启动标记再启动，重启后才能区分「已启动」与「仅登记」。
+        if (rerun) { verifying.rerunStarted = true; persist(root, st); }
+        launchVerify(task);
+      }
     }
     await Promise.resolve();
     if (!task.done) { task.notify = true; return; }
     if (task.failed) {
       verifications.delete(id);
+      delete verifying.rerunStarted; // 验证设施报错不是进程重启，保持原有的重试语义。
       const error = task.error ?? new Error('验证设施失败（未提供错误信息）');
       verifying.lastError = msg(error);
       throw error;
@@ -1027,7 +1042,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     n.lastError = null;
     const ver = task.result;
     applyVerification(root, id, n, ver);
-    recordVerifyTelemetryEntry(root, id, ver);
+    n.testsRunId = verifying.runId ?? (await latest(root, id, 'dev'))?.runId;
+    if (!ver.interrupted) recordVerifyTelemetryEntry(root, id, ver);
     if (ver.slotStateChanged) {
       delete n.verifyEvidence; // 槽位变动即作废：旧 commit 摘要不得再进后续审阅。
       n.state = 'blocked'; n.blockedRole = 'dev'; n.blockedReason = 'verify-changed-slot';
@@ -1039,6 +1055,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       const tests = ver.tests || null;
       const transient = Boolean(tests) && isTransientFailure({ timedOut: tests.timedOut, signal: tests.signal });
       const rerunRecord = n.verifyRerun && n.verifyRerun.commit === String(verifying.commit ?? '') ? n.verifyRerun : null;
+      delete verifying.rerunStarted;
       if (transient && !(rerunRecord && rerunRecord.rerunCount >= 1)) {
         n.verifyRerun = {
           commit: String(verifying.commit ?? ''),
@@ -1852,7 +1869,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         const failureDetail = (role === 'dev' && prev?.outcome === 'done' && n.lastCodeRework && !n.codeReviewAccepted)
           ? { ...(n.lastCodeRework.failureCategory ? { failureCategory: n.lastCodeRework.failureCategory } : {}), tests: n.lastCodeRework.summary }
           : (prev?.appliedAdvance?.result?.detail || null);
-        const failedTests = n.tests?.exitCode !== 0 ? n.tests : null;
+        const failedTests = n.tests?.exitCode !== 0 && n.testsRunId === prev?.runId ? n.tests : null;
         // Spec §2.4：结构化瞬态字段（verifyResult/timedOut/signal/exitCode）端到端透传给分流。
         const structuredFailure = { verifyResult: failedTests, timedOut: failedTests?.timedOut, signal: failedTests?.signal, exitCode: failedTests?.exitCode };
         const failureCategory = classifyFailure({

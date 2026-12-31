@@ -552,6 +552,42 @@ test('Spec §2.4：timedOut 复跑 1 次仍失败 → 不再二次复跑（无�
   assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
 });
 
+test('Spec §2.4：上一轮超时遗留的 n.tests 不污染后续未声明类别的能力不足失败（仍归 capability_gap 并升档）', async () => {
+  const s = setup([mkNode('a')]);
+  s.publisher.verify = async () => ({ ok: false, verifyTier: 'base', tests: { exitCode: 124, timedOut: true } });
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  await s.ctl.tick(); await turn(); await s.ctl.tick(); await turn();
+  for (let i = 0; i < 2; i++) {
+    s.claimAll(); s.receipt('a', 'dev', 'failed', { detail: { tests: 'context window exceeded' } });
+    await s.ctl.tick(); await turn(); await s.ctl.tick(); await turn();
+  }
+  const changes = s.store.getRun(s.root.runId).publish.approachChanges;
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].failureCategory, 'capability_gap');
+  assert.equal(changes[0].tierBump, 1);
+});
+
+test('Spec §2.4：复跑进行中控制器重启 → 不再启动第 3 次验证，按复跑中断交回正常重试', async () => {
+  const s = setup([mkNode('a')]);
+  let calls = 0;
+  s.publisher.verify = () => (++calls === 1
+    ? Promise.resolve({ ok: false, verifyTier: 'base', tests: { exitCode: 124, timedOut: true } })
+    : new Promise(() => {}));
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  await s.ctl.tick(); await turn(); await s.ctl.tick(); await turn();
+  assert.equal(calls, 2);
+  const ctl = restart(s);
+  await ctl.tick(); await turn(); await ctl.tick(); await turn();
+  assert.equal(calls, 2, '同一 commit 重启后不得超过一次复跑');
+  const node = ctl.snapshot().nodes.a;
+  assert.equal(node.verifyRerun.ok, false);
+  assert.equal(node.verifyRerun.interrupted, true);
+  assert.equal(typeof node.verifyRerun.completedAt, 'number');
+  assert.equal(node.verifying, undefined);
+  assert.equal(node.state, 'dev');
+  assert.equal(s.runOf('a').attempt, 2);
+});
+
 test('Spec §2.4：普通失败（exitCode=1、无超时无信号）不触发无模型复跑', async () => {
   const s = setup([mkNode('a')]);
   let calls = 0;
