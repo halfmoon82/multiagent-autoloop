@@ -515,6 +515,28 @@ for (const stop of ['abort', 'timeout']) test(`startup ${stop} during ACP initia
   } finally { f.manager.dispose(); }
 });
 
+test('#1544 session create gets its own wider createTimeoutMs while other requests keep requestTimeoutMs', async () => {
+  const f = workerFixture({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: fixedReply } }] });
+  const output = [];
+  try {
+    const text = await runConsoleWorker(f.turn, { ...f.client, requestTimeoutMs: 40, createTimeoutMs: 5000, emit: value => output.push(value), fetchFn: async (url, init) => {
+      // 建会话比普通请求的 40ms 慢得多，但在 createTimeoutMs 内：旧实现会在 40ms 处 abort 成 timeout
+      if (url.endsWith('/api/worker-sessions')) await new Promise(resolve => setTimeout(resolve, 160));
+      return f.fetchFn(url, init);
+    } });
+    assert.equal(text, fixedReply);
+  } finally { f.manager.dispose(); }
+});
+
+test('#1544 background hub worker widens session-create timeout by default with env override', async () => {
+  const { DEFAULT_WORKER_CREATE_TIMEOUT_MS, workerCreateTimeoutMs } = await import('../src/hub-acp-worker.mjs');
+  assert.equal(DEFAULT_WORKER_CREATE_TIMEOUT_MS, 90_000);
+  assert.equal(workerCreateTimeoutMs({}), 90_000);
+  assert.equal(workerCreateTimeoutMs({ AUTOLOOP_WORKER_CREATE_TIMEOUT_MS: '180000' }), 180_000);
+  assert.equal(workerCreateTimeoutMs({ AUTOLOOP_WORKER_CREATE_TIMEOUT_MS: 'not-a-number' }), 90_000);
+  assert.equal(workerCreateTimeoutMs({ AUTOLOOP_WORKER_CREATE_TIMEOUT_MS: '-5' }), 90_000);
+});
+
 test('a repair that still has invalid JSON is returned intact for Hub validation', async () => {
   const f = workerFixture({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: brokenReply } }] });
   const output = [];

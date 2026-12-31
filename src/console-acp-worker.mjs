@@ -684,7 +684,7 @@ export class ConsoleWorkerRequests {
   }
 }
 
-export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requestFn = null, pollMs = 500, requestTimeoutMs = 15000, signal, emit = value => console.log(JSON.stringify(value)) } = {}) {
+export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requestFn = null, pollMs = 500, requestTimeoutMs = 15000, createTimeoutMs = requestTimeoutMs, signal, emit = value => console.log(JSON.stringify(value)) } = {}) {
   const base = requestFn ? null : localConsoleUrl(consoleUrl);
   let scheduling = false;
   let schedulingLane = false;
@@ -763,9 +763,14 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   }
   if (turn.access !== 'edit') throw new Error('console-acp requires explicit edit access');
   let requestId = randomUUID();
+  // 建立会话（ACP 初始化 + SDK 启动）在高负载下可显著超过普通请求的 15s：#1544 实测 claude 档
+  // sdk-initialize 8.5-10.7s，叠加 claude auth 探活后整体越过 15s 就被 abort 成失败并烧 attempts。
+  // 建会话单独用更宽的 createTimeoutMs，其它轮询/列表/收尾仍按 requestTimeoutMs。
+  const timeoutForEndpoint = endpoint => (endpoint === '/api/worker-sessions' ? createTimeoutMs : requestTimeoutMs);
   const request = async (endpoint, body, requestSignal = signal) => {
+    const timeoutMs = timeoutForEndpoint(endpoint);
     if (requestFn) {
-      const deadline = requestSignal ? AbortSignal.any([requestSignal, AbortSignal.timeout(requestTimeoutMs)]) : AbortSignal.timeout(requestTimeoutMs);
+      const deadline = requestSignal ? AbortSignal.any([requestSignal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
       return new Promise((resolve, reject) => {
         if (deadline.aborted) return reject(deadline.reason);
         const abort = () => reject(deadline.reason);
@@ -776,7 +781,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     }
     const response = await fetchFn(`${base}${endpoint}`, { method: body === undefined ? 'GET' : 'POST',
       headers: { 'content-type': 'application/json', 'x-console-request': '1' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: requestSignal ? AbortSignal.any([requestSignal, AbortSignal.timeout(requestTimeoutMs)]) : AbortSignal.timeout(requestTimeoutMs) });
+      signal: requestSignal ? AbortSignal.any([requestSignal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs) });
     const value = await response.json();
     if (!response.ok) throw new Error(value.error || `console request failed: ${response.status}`);
     return value;
