@@ -124,6 +124,8 @@ npm run test:browser
 
 维护 `127.0.0.1:50761` 前先用进程 cwd 和监听信息确认服务来源。源码合并不等于服务已切换；重启、切换运行目录或修改真实规则必须单独验证并明确汇报影响。
 
+官方应用级中转服务器的部署拓扑、发布/回滚、只读巡检入口与日志诊断，统一从 [`docs/install/relay-operations.md`](docs/install/relay-operations.md) 查阅；开发 `vpn-service/` 或排查官方中转可用性前先读该手册。实例身份与认证方式按当前本机部署记录核实，不把 IP、账号或密钥写进通用文档。
+
 脱离交互 shell 的重启/推送链（launchd、cron、nohup 等）调用 node 或 CLI 一律写绝对路径（先 `which node` 取值），脚本首步做 `command -v` 预检并 fail-loud 写日志；链执行后必须由存活会话核查结果日志再汇报，不得默认成功（2026-12-02 实证：launchd 环境无 node PATH，终验推送静默未发）。
 
 ## 10. 设计会话交付契约（2026-11-21 主人定）
