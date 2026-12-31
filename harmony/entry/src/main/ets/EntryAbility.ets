@@ -78,6 +78,7 @@ import type {
   QrDecodeResult,
   RevokeCredentialResult,
   SaveArtifactFn,
+  SaveArtifactStreamFn,
   ScanBarcodeApiLike,
   UserAuthApiLike,
 } from './NativeCapabilities';
@@ -181,6 +182,7 @@ export interface HarmonyStageRuntimeOptions {
   scanBarcodeImpl?: () => Promise<string[]>;
   pickQrImpl?: () => Promise<string[]>;
   saveArtifactImpl?: SaveArtifactFn;
+  saveArtifactStreamImpl?: SaveArtifactStreamFn;
   openArtifactImpl?: OpenArtifactFn;
   documentPicker?: DocumentSavePickerLike;
   downloadDirStore?: DownloadDirStoreLike;
@@ -500,6 +502,7 @@ export function createHarmonyStageRuntime(options?: HarmonyStageRuntimeOptions):
   nativeDeps.scanBarcodeImpl = options?.scanBarcodeImpl;
   nativeDeps.pickQrImpl = options?.pickQrImpl;
   nativeDeps.saveArtifactImpl = options?.saveArtifactImpl;
+  nativeDeps.saveArtifactStreamImpl = options?.saveArtifactStreamImpl;
   nativeDeps.openArtifactImpl = options?.openArtifactImpl;
   nativeDeps.documentPicker = options?.documentPicker;
   nativeDeps.downloadDirStore = options?.downloadDirStore;
@@ -1079,6 +1082,7 @@ function mergeRuntimeOptions(
     scanBarcodeImpl: overrides?.scanBarcodeImpl,
     pickQrImpl: overrides?.pickQrImpl,
     saveArtifactImpl: overrides?.saveArtifactImpl,
+    saveArtifactStreamImpl: overrides?.saveArtifactStreamImpl,
     openArtifactImpl: overrides?.openArtifactImpl,
     documentPicker: overrides?.documentPicker,
     downloadDirStore: overrides?.downloadDirStore,
@@ -1111,6 +1115,7 @@ class NativeDepsHolder implements NativeCapabilitiesDeps {
   scanBarcodeImpl?: () => Promise<string[]>;
   pickQrImpl?: () => Promise<string[]>;
   saveArtifactImpl?: SaveArtifactFn;
+  saveArtifactStreamImpl?: SaveArtifactStreamFn;
   openArtifactImpl?: OpenArtifactFn;
   onDownloadProgress?: (event: ArtifactDownloadProgressEvent) => void;
   documentPicker?: DocumentSavePickerLike;

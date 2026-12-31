@@ -28,7 +28,7 @@ export { loadViewModel };
 
 const str = value => String(value ?? '');
 const FOLD_MIN_WIDTH = 900;
-const MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES = Number.POSITIVE_INFINITY; // 下载不限大小
 const VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogv']);
 const AUDIO_EXTS = new Set(['mp3', 'wav', 'm4a', 'aac', 'ogg', 'oga', 'opus', 'flac', 'weba']);
 const EXTRA_IMAGE_EXTS = new Set(['svg', 'bmp', 'avif', 'ico']);
@@ -201,7 +201,7 @@ function setup(ctx, doc, win, root, F) {
     for (const item of normalize(list)) {
       if (!item || typeof item !== 'object') continue;
       const id = str(item.id || `${str(item.sessionId ?? fallbackSessionId)}:${str(item.path)}`);
-      if (Boolean(item.overDownloadLimit) || Number(item.size) > MAX_DOWNLOAD_BYTES) next.add(id);
+      if (Number(item.size) > MAX_DOWNLOAD_BYTES) next.add(id);
     }
     overLimitIds = next;
   }

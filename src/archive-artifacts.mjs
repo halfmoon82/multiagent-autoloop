@@ -149,7 +149,7 @@ export async function streamFileDownload(req, res, file, { inline = false, baseH
     const stat = fstatSync(fd, { bigint: true });
     const size = Number(stat.size);
     if (size > maxBytes) {
-      throw Object.assign(new Error('文件超过 300MB 下载上限'), { status: 400 });
+      throw Object.assign(new Error('文件超过下载上限'), { status: 400 });
     }
     const etag = `"${stat.dev.toString(16)}-${stat.ino.toString(16)}-${stat.size.toString(16)}-${stat.mtimeNs.toString(16)}-${stat.ctimeNs.toString(16)}"`;
     const rangeResult = parseSingleByteRange(req.headers.range, size, { ifRange: req.headers['if-range'], etag });

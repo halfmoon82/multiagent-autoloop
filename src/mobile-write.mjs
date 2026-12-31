@@ -75,7 +75,7 @@ function isDocArtifact(name) {
   return DOC_EXTENSIONS.has(path.extname(String(name || '')).toLowerCase());
 }
 function withArtifactMeta(artifact) {
-  const overDownloadLimit = Boolean(artifact?.overDownloadLimit) || num(artifact?.size) > MAX_DOWNLOAD_BYTES;
+  const overDownloadLimit = num(artifact?.size) > MAX_DOWNLOAD_BYTES;
   const base = { ...artifact, overDownloadLimit };
   const ext = mobileImageExt(base?.name || base?.path);
   if (!ext) return base;
@@ -529,7 +529,7 @@ async function artifactsRoute(res, ctx) {
 }
 
 // 会话产物列表：与网页版会话产物面板同一口径（issue #364 + R8 全类型产物）——全部文件类型列出，
-// 图片标注在线查看元信息，超 300MB 标 overDownloadLimit；下载走既有 session-download 路由。
+// 图片标注在线查看元信息，下载不限大小，overDownloadLimit 恒为 false；下载走既有 session-download 路由。
 async function sessionArtifactsRoute(res, url, route, ctx) {
   const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
   const found = await ctx.config.schedulingSessions.listSessionArtifacts(id);
