@@ -189,3 +189,31 @@ test('清理失败后的重试不覆盖已有的完好 WIP 存档', async () => 
   assert.equal(sh(project, 'show', `${out.wipRef}:README.md`), 'changed');
   await rt.prepare({ slot: 1, nodeId: 'b', branch: 'feat/b', base: 'main' });
 });
+
+test('未忽略的指向工作区外符号链接跳过不报 WIP_INCOMPLETE，清槽不删外部目标', async () => {
+  const { project, rt, dir } = await boot();
+  const external = mkdtempSync(path.join(tmpdir(), 'wip-ext-symlink-'));
+  try {
+    writeFileSync(path.join(external, 'keep.wav'), 'audio');
+    mkdirSync(path.join(dir, 'data'), { recursive: true });
+    symlinkSync(external, path.join(dir, 'data', 'clips_ext'), 'dir');
+    writeFileSync(path.join(dir, '中文文件.txt'), 'utf8');
+    const out = await releaseSlotWorktree(rt, { slot: 1, nodeId: 'a', attempt: 1 });
+    assert.match(out.wipRef, /dag-wip/);
+    assert.equal(sh(dir, 'status', '--porcelain'), '');
+    assert.equal(existsSync(path.join(dir, 'data', 'clips_ext')), false);
+    assert.equal(readFileSync(path.join(external, 'keep.wav'), 'utf8'), 'audio');
+    assert.equal(sh(project, 'show', `${out.wipRef}:new-file.txt`), 'brand new');
+    assert.equal(sh(project, 'show', `${out.wipRef}:中文文件.txt`), 'utf8');
+    await rt.prepare({ slot: 1, nodeId: 'b', branch: 'feat/b', base: 'main' });
+    // 仅剩根外符号链接时，清槽同样安全移除符号链接并恢复干净槽位
+    const dirB = rt.slotPath(1);
+    mkdirSync(path.join(dirB, 'data'), { recursive: true });
+    symlinkSync(external, path.join(dirB, 'data', 'only_ext'), 'dir');
+    await releaseSlotWorktree(rt, { slot: 1, nodeId: 'b', attempt: 1 });
+    assert.equal(sh(dirB, 'status', '--porcelain'), '');
+    assert.equal(readFileSync(path.join(external, 'keep.wav'), 'utf8'), 'audio');
+  } finally {
+    rmSync(external, { recursive: true, force: true });
+  }
+});
