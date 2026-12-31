@@ -49,6 +49,26 @@ function makeRuntimeFixture(t) {
   return { base, root, projectsRoot, projectA, projectB, consoleInstallDir };
 }
 
+test('调度进度通知先交接再结案，交接失败时保留原卡', async () => {
+  for (const fail of [false, true]) {
+    const events = [];
+    const resolved = [];
+    const errors = [];
+    const routing = createCardRouting({
+      defaultActive: true,
+      delegateStore: createCardDelegateStore(),
+      resolveProject: () => '/demo',
+      postEvent: async event => { events.push(event); if (fail) throw new Error('offline'); return {}; },
+      resolveCard: async id => resolved.push(id),
+      onError: error => errors.push(error.message),
+    });
+    const notice = { id: 660, state: 'open', kind: 'notice', lane: 'scheduling:demo', options: [], title: '无新待决项', text: '后续节点自动推进。' };
+    await routing.routeOpenCards([notice]);
+    assert.equal(events.length, 1, errors.join('; '));
+    assert.equal(resolved.length, fail ? 0 : 1);
+  }
+});
+
 test('卡 322/332 型 Hub 失败/停止通知卡不进待我处理，立即转调度自愈且不被穷尽正则拉给主人', async t => {
   const f = makeRuntimeFixture(t);
 
