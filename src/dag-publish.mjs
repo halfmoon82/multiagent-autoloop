@@ -155,7 +155,9 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
     finally { if (temporary) rmSync(temporary, { recursive: true, force: true }); }
   };
   // worker 可能先 git commit：scope 必须同时覆盖未提交状态和 base..HEAD 已提交差异。
-  const committed = async (cwd, base) => String(await rt.git(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--name-only', '-z', base, 'HEAD']) ?? '').split('\0').filter(Boolean);
+  // --no-renames：git 默认重命名检测在 --name-only 下只输出新路径，会把被改名的门禁/敏感旧路径
+  //（如 src/server.mjs → src/web.mjs）从定档依据里隐藏而降级 V3→V1，必须双路径全列。
+  const committed = async (cwd, base) => String(await rt.git(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', base, 'HEAD']) ?? '').split('\0').filter(Boolean);
   // 验证档定档依据：显式传入优先，其次 union(声明文件, 实际改动文件) 取最高风险档——绝不允许仅按声明降档。
   // changedFiles/declaredFiles 均未传时从 git 现取 base..HEAD+工作区差异，兼容旧调用方。
   const budgetFor = async ({ nodeId, worktree, commit, declaredFiles, changedFiles, verifyBudget, base }) => {
@@ -167,7 +169,7 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
         ? String(await rt.git(worktree, ['rev-parse', '--verify', `${String(base)}^{commit}`]).catch(() => '')).trim()
         : '';
       if (sha && baseCommit) actual = [...new Set([...await committed(worktree, baseCommit), ...(await changed(worktree)).map(normalizeProjectPath)])];
-      else if (sha) actual = String(await rt.git(worktree, ['diff', '--no-ext-diff', '--no-textconv', '--name-only', '-z', `${sha}^`, sha]).catch(() => '') ?? '').split('\0').filter(Boolean);
+      else if (sha) actual = String(await rt.git(worktree, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', `${sha}^`, sha]).catch(() => '') ?? '').split('\0').filter(Boolean);
       else actual = await changed(worktree);
     }
     const declared = Array.isArray(declaredFiles) ? declaredFiles : (store.getRun(rootRunId).nodes || []).find(item => item.id === nodeId)?.contract?.files ?? [];

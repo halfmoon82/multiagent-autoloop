@@ -2,7 +2,7 @@
 // 精确 (commit, verifyTier, envContractDigest) 缓存契约、审阅摘要、0600 遥测与环境隔离。
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   DOC_GUARD_REGISTRY,
@@ -46,8 +46,11 @@ test('V0：已映射文档跑注册表内守卫测试', () => {
     packageJson: MODERN_PKG,
   });
   assert.equal(budget.verifyTier, 'V0');
-  assert.equal(budget.command, 'node --test test/scheduling-contract.test.mjs');
-  assert.deepEqual(budget.guardTests, ['test/scheduling-contract.test.mjs']);
+  // 现在有两个守卫测试：scheduling-contract 和 ponytail-injection
+  assert.ok(budget.command.includes('test/scheduling-contract.test.mjs'));
+  assert.ok(budget.command.includes('test/ponytail-injection.test.mjs'));
+  assert.ok(budget.guardTests.includes('test/scheduling-contract.test.mjs'));
+  assert.ok(budget.guardTests.includes('test/ponytail-injection.test.mjs'));
   assert.ok(budget.changedFiles.includes('docs/scheduling-contract.md'));
 });
 
@@ -146,10 +149,11 @@ test('V2：映射 UI 文件按确定性映射追加对应浏览器套件命令',
 });
 
 test('V2：未映射 UI 路径保守运行全量 npm run test:browser', () => {
+  const MODERN_WITH_BROWSER = { ...MODERN_PKG, scripts: { ...MODERN_PKG.scripts, 'test:browser': 'node test/browser.js' } };
   const budget = resolveVerifyBudget({
     declaredFiles: ['public/qr.mjs'],
     actualChangedFiles: [],
-    packageJson: MODERN_PKG,
+    packageJson: MODERN_WITH_BROWSER,
   });
   assert.equal(budget.verifyTier, 'V2');
   assert.equal(budget.command, 'npm run test:base && npm run test:browser');
@@ -177,10 +181,11 @@ test('V3：glob 类门禁路径（.github/**、docs/install/**、src/plugins/not
 });
 
 test('V3：同提交触及 public/** 时全量之外必要时含浏览器', () => {
+  const MODERN_WITH_BROWSER = { ...MODERN_PKG, scripts: { ...MODERN_PKG.scripts, 'test:browser': 'node test/browser.js' } };
   const budget = resolveVerifyBudget({
     declaredFiles: ['src/dag-controller.mjs', 'public/app.mjs'],
     actualChangedFiles: [],
-    packageJson: MODERN_PKG,
+    packageJson: MODERN_WITH_BROWSER,
   });
   assert.equal(budget.verifyTier, 'V3');
   assert.equal(budget.command, 'npm test && npm run test:browser');
@@ -281,22 +286,279 @@ test('遥测：0600 追加写、多次追加不丢行、失败静默不抛出', 
   assert.equal(recordVerifyTelemetry({ telemetryPath: '', entry: {} }), false);
 });
 
-test('环境净化：绝不向测试子进程暴露 AGENT_AUTOLOOP_HOME 等隔离键', () => {
+test('环境净化：严格最小白名单，仅透传 PATH/HOME/TMPDIR/NODE_OPTIONS', () => {
   const env = sanitizeVerifyChildEnv({
     AGENT_AUTOLOOP_HOME: '/home/agent',
     AGENT_AUTOLOOP_RUN: 'run-1',
-    AGENT_AUTOLOOP_CONTEXT: 'ctx',
     PATH: '/usr/bin',
     HOME: '/home/dev',
-    HTTPS_PROXY: 'http://proxy:8080',
+    TMPDIR: '/tmp',
+    NODE_OPTIONS: '--max-old-space-size=4096',
+    GH_TOKEN: 'ghp_xxx',
+    ANTHROPIC_API_KEY: 'sk-ant-xxx',
+    SSH_AUTH_SOCK: '/tmp/ssh.sock',
+    CUSTOM_SECRET: 'secret123',
   });
-  assert.equal(env.AGENT_AUTOLOOP_HOME, undefined);
-  assert.equal(env.AGENT_AUTOLOOP_RUN, undefined);
-  assert.equal(env.AGENT_AUTOLOOP_CONTEXT, undefined);
+  // 仅白名单 4 项存在
   assert.equal(env.PATH, '/usr/bin');
   assert.equal(env.HOME, '/home/dev');
-  assert.equal(env.HTTPS_PROXY, 'http://proxy:8080');
-  // 缺省取 process.env 亦不泄漏
+  assert.equal(env.TMPDIR, '/tmp');
+  assert.equal(env.NODE_OPTIONS, '--max-old-space-size=4096');
+  // 绝不泄露任何密钥或隔离键
+  assert.equal(env.AGENT_AUTOLOOP_HOME, undefined);
+  assert.equal(env.AGENT_AUTOLOOP_RUN, undefined);
+  assert.equal(env.GH_TOKEN, undefined);
+  assert.equal(env.ANTHROPIC_API_KEY, undefined);
+  assert.equal(env.SSH_AUTH_SOCK, undefined);
+  assert.equal(env.CUSTOM_SECRET, undefined);
+  // 输出仅含白名单键（或空对象）
+  assert.deepEqual(Object.keys(env).sort(), ['HOME', 'NODE_OPTIONS', 'PATH', 'TMPDIR']);
+  // 缺省取 process.env 亦不泄漏（仅白名单键可能存在）
   const fromProcess = sanitizeVerifyChildEnv();
-  assert.ok(Object.keys(fromProcess).every(key => !key.toUpperCase().startsWith('AGENT_AUTOLOOP_')));
+  assert.ok(Object.keys(fromProcess).every(key => ['PATH', 'HOME', 'TMPDIR', 'NODE_OPTIONS'].includes(key)));
+});
+
+test('环境净化：空值白名单键不透传', () => {
+  const env = sanitizeVerifyChildEnv({
+    PATH: '',
+    HOME: null,
+    TMPDIR: undefined,
+    NODE_OPTIONS: 0,
+  });
+  assert.deepEqual(env, {});
+});
+
+// DOC_GUARD_REGISTRY 完整性测试
+test('DOC_GUARD_REGISTRY 完整性：注册表中的每个文档和测试文件在本仓真实存在', () => {
+  for (const [doc, guards] of Object.entries(DOC_GUARD_REGISTRY)) {
+    // 检查文档文件存在
+    assert.ok(existsSync(doc), `文档不存在: ${doc}`);
+
+    // 检查每个守卫测试文件存在
+    for (const guard of guards) {
+      assert.ok(existsSync(guard), `守卫测试文件不存在: ${guard} (注册于 ${doc})`);
+    }
+  }
+});
+
+test('DOC_GUARD_REGISTRY 完整性：扫描仓内读取已注册文档的测试必须包含在注册表中', () => {
+  const testFiles = readdirSync('test', { withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name.endsWith('.test.mjs'))
+    // 排除扫描器自身：本文件源码以字面量/注释形式内嵌全部扫描模式与文档路径示例，自扫必然误报
+    .filter(entry => entry.name !== 'verify-budget.test.mjs')
+    .map(entry => `test/${entry.name}`);
+
+  // 对每个已注册的文档，扫描所有测试文件，看哪些测试实际读取该文档
+  const expectedMappings = new Map();
+  for (const doc of Object.keys(DOC_GUARD_REGISTRY)) {
+    expectedMappings.set(doc, new Set());
+    for (const testFile of testFiles) {
+      try {
+        const content = readFileSync(testFile, 'utf8');
+
+        // 更精确的检测：检查是否有实际的 readFileSync 或 URL 构造来读取该文档
+        // 模式1: readFileSync(new URL('../docs/scheduling-contract.md', import.meta.url))
+        // 模式2: readFileSync(path.join(REPO_ROOT, 'docs', 'scheduling-contract.md'))
+        // 模式3: readFileSync(join(..., 'scheduling-contract.md'))
+
+        const docBase = doc.split('/').pop(); // 如 scheduling-contract.md
+        const docDir = doc.includes('/') ? doc.split('/')[0] : ''; // 如 docs
+
+        // 检查是否静态读取该文档的多种模式
+        const readPatterns = [
+          // new URL('../docs/scheduling-contract.md', ...)
+          new RegExp(`new URL\\([^)]*${docBase.replace('.', '\\.')}[^)]*\\)`),
+          // readFileSync(path.join(REPO_ROOT, 'docs', 'scheduling-contract.md'))——仅认读取构造；
+          // writeFileSync(path.join(临时目录, 'docs', …)) 之类夹具写盘是假路径，不算文档守卫
+          new RegExp(`readFileSync\\([^)]*(?:path\\.)?join\\([^)]*['"]${docDir}['"][^)]*['"]${docBase.replace('.', '\\.')}['"]`),
+          // readFileSync(...docs/...scheduling-contract.md...)
+          new RegExp(`readFileSync\\([^)]*${docDir}/${docBase.replace('.', '\\.')}[^)]*\\)`),
+        ];
+
+        // 仅扫描真实代码行：以引号开头的行是字符串字面量夹具（如 test-inventory 生成的
+        // 合成测试源码行），其中的 new URL('…md') 只是被写入临时仓的假路径数据，不算守卫。
+        const codeLines = content.split('\n').filter(line => !/^\s*['"]/.test(line));
+        const matches = readPatterns.some(pattern => codeLines.some(line => pattern.test(line)));
+
+        if (matches) {
+          expectedMappings.get(doc).add(testFile);
+        }
+      } catch {
+        // 文件读取失败，忽略
+      }
+    }
+  }
+
+  // 断言：所有实际读取已注册文档的测试都在注册表中
+  for (const [doc, expectedTests] of expectedMappings) {
+    const registeredTests = new Set(DOC_GUARD_REGISTRY[doc] || []);
+    for (const expectedTest of expectedTests) {
+      assert.ok(
+        registeredTests.has(expectedTest),
+        `测试文件 ${expectedTest} 读取文档 ${doc} 但未在 DOC_GUARD_REGISTRY 中注册`
+      );
+    }
+  }
+
+  // 特别断言：docs/scheduling-contract.md 必须包含 test/ponytail-injection.test.mjs
+  assert.ok(
+    DOC_GUARD_REGISTRY['docs/scheduling-contract.md'].includes('test/ponytail-injection.test.mjs'),
+    'docs/scheduling-contract.md 未注册 test/ponytail-injection.test.mjs'
+  );
+});
+
+// 非 Node 项目回落测试
+test('非 Node 项目回落：Python 仓（仅 pyproject.toml）返回 nonNode', () => {
+  const repo = tempDir('python-repo');
+  writeFileSync(join(repo, 'pyproject.toml'), '[project]\nname = "test"\n');
+
+  const budget = resolveVerifyBudget({
+    declaredFiles: ['src/app.py'],
+    actualChangedFiles: [],
+    repoRoot: repo,
+    packageJson: null,
+  });
+
+  assert.equal(budget.verifyTier, 'V1');
+  assert.equal(budget.command, '');
+  assert.equal(budget.projectKind, 'nonNode');
+  assert.equal(budget.failClosed, false);
+  assert.ok(budget.reasons.some(r => r === 'non-node-project:fallback'));
+  // 非 Node 仓改动未映射文档仍保留 failClosed 风险语义，但命令保持空串由原探测接管
+  const docBudget = resolveVerifyBudget({
+    declaredFiles: ['docs/some-doc.md'],
+    actualChangedFiles: [],
+    repoRoot: repo,
+    packageJson: null,
+  });
+  assert.equal(docBudget.verifyTier, 'V1');
+  assert.equal(docBudget.command, '');
+  assert.equal(docBudget.projectKind, 'nonNode');
+  assert.equal(docBudget.failClosed, true);
+});
+
+test('非 Node 项目回落：Go 仓（仅 go.mod）返回 nonNode', () => {
+  const repo = tempDir('go-repo');
+  writeFileSync(join(repo, 'go.mod'), 'module test\n\ngo 1.21\n');
+
+  const budget = resolveVerifyBudget({
+    declaredFiles: ['src/main.go'],
+    actualChangedFiles: [],
+    repoRoot: repo,
+    packageJson: null,
+  });
+
+  assert.equal(budget.verifyTier, 'V1');
+  assert.equal(budget.command, '');
+  assert.equal(budget.projectKind, 'nonNode');
+});
+
+test('非 Node 项目回落：Rust 仓（仅 Cargo.toml）返回 nonNode', () => {
+  const repo = tempDir('rust-repo');
+  writeFileSync(join(repo, 'Cargo.toml'), '[package]\nname = "test"\nversion = "0.1.0"\n');
+
+  const budget = resolveVerifyBudget({
+    declaredFiles: ['src/lib.rs'],
+    actualChangedFiles: [],
+    repoRoot: repo,
+    packageJson: null,
+  });
+
+  assert.equal(budget.verifyTier, 'V1');
+  assert.equal(budget.command, '');
+  assert.equal(budget.projectKind, 'nonNode');
+});
+
+// 外部 Node 仓缺脚本/缺测试文件回落测试
+test('外部 Node 仓修改 public/index.html：回落 npm test，不引用不存在的测试文件', () => {
+  const repo = tempDir('external-node-html');
+  const pkg = { scripts: { test: 'node -e 0' } }; // 仅有 test，无 test:base 和 test:browser
+  writeFileSync(join(repo, 'package.json'), JSON.stringify(pkg));
+
+  const budget = resolveVerifyBudget({
+    declaredFiles: ['public/index.html'],
+    actualChangedFiles: [],
+    repoRoot: repo,
+    packageJson: pkg,
+  });
+
+  assert.equal(budget.verifyTier, 'V2');
+  assert.equal(budget.command, 'npm test'); // 只运行基础测试，不引用不存在的浏览器测试
+  assert.ok(!budget.command.includes('test/browser')); // 不引用不存在的测试文件
+  assert.ok(!budget.command.includes('npm run test:browser')); // 不调用不存在的脚本
+});
+
+test('外部 Node 仓修改 public/foo.js：回落 npm test，不引用不存在的测试文件', () => {
+  const repo = tempDir('external-node-js');
+  const pkg = { scripts: { test: 'node -e 0' } };
+  writeFileSync(join(repo, 'package.json'), JSON.stringify(pkg));
+
+  const budget = resolveVerifyBudget({
+    declaredFiles: ['public/foo.js'],
+    actualChangedFiles: [],
+    repoRoot: repo,
+    packageJson: pkg,
+  });
+
+  assert.equal(budget.verifyTier, 'V2');
+  assert.equal(budget.command, 'npm test');
+  assert.ok(!budget.command.includes('test/browser'));
+  assert.ok(!budget.command.includes('npm run test:browser'));
+});
+
+test('外部 Node 仓修改 AGENTS.md：回落 npm test，不引用不存在的文档守卫测试', () => {
+  const repo = tempDir('external-node-agents');
+  const pkg = { scripts: { test: 'node -e 0' } };
+  writeFileSync(join(repo, 'package.json'), JSON.stringify(pkg));
+
+  const budget = resolveVerifyBudget({
+    declaredFiles: ['AGENTS.md'],
+    actualChangedFiles: [],
+    repoRoot: repo,
+    packageJson: pkg,
+  });
+
+  assert.equal(budget.verifyTier, 'V1'); // fail-closed 回落到 V1
+  assert.equal(budget.command, 'npm test');
+  assert.equal(budget.failClosed, true);
+  assert.ok(!budget.command.includes('test/scheduling-contract.test.mjs'));
+  assert.ok(budget.reasons.some(r => r.startsWith('v0-guard-missing:')));
+});
+
+test('外部 Node 仓有 test:browser 脚本但无测试文件：运行 npm test && npm run test:browser', () => {
+  const repo = tempDir('external-node-with-browser-script');
+  const pkg = {
+    scripts: {
+      test: 'node -e 0',
+      'test:browser': 'node -e 0',
+    },
+  };
+  writeFileSync(join(repo, 'package.json'), JSON.stringify(pkg));
+
+  const budget = resolveVerifyBudget({
+    declaredFiles: ['public/harmony-topbar.mjs'], // 映射到不存在的 test/browser-harmony-topbar.spec.mjs
+    actualChangedFiles: [],
+    repoRoot: repo,
+    packageJson: pkg,
+  });
+
+  assert.equal(budget.verifyTier, 'V2');
+  assert.equal(budget.command, 'npm test && npm run test:browser'); // 有 test:browser 脚本，即使测试文件不存在也运行
+});
+
+test('外部 Node 仓 V3 门禁文件修改：回落 npm test，不引用不存在的浏览器测试', () => {
+  const repo = tempDir('external-node-v3');
+  const pkg = { scripts: { test: 'node -e 0' } }; // 无 test:browser
+  writeFileSync(join(repo, 'package.json'), JSON.stringify(pkg));
+
+  const budget = resolveVerifyBudget({
+    declaredFiles: ['scripts/run-tests.mjs', 'public/app.mjs'], // V3 + UI
+    actualChangedFiles: [],
+    repoRoot: repo,
+    packageJson: pkg,
+  });
+
+  assert.equal(budget.verifyTier, 'V3');
+  assert.equal(budget.command, 'npm test'); // 无 test:browser 脚本，不拼接浏览器测试
+  assert.ok(!budget.command.includes('npm run test:browser'));
 });

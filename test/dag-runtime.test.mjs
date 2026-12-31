@@ -1,12 +1,13 @@
 // #54 生产装配：Hub 适配（经 /v1/events，不起 ACP）、启动恢复、有界轮询、blocked 证据。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { createController } from '../src/dag-controller.mjs';
 import { createBlockedEvidence, createDagCardChannel, createHubAdapter, createDagRuntime, createVerifyTelemetryRecorder, dagEventType, defaultRunTests, deliverDagFinalReport, detectVerifyCommand, mergeHubCards, startDagControllers, MIN_POLL_MS, ROOT_TICK_TIMEOUT_MS, authorizationSessionId, isSchedulingSessionLive } from '../src/dag-runtime.mjs';
+import { resolveVerifyBudget } from '../src/verify-budget.mjs';
 import { designContractDigest } from '../src/design-baseline.mjs';
 import { ensureMirror } from '../src/dag-mirror.mjs';
 import { buildRules } from '../src/platform-models.mjs';
@@ -1288,17 +1289,33 @@ test('detectVerifyCommand：budget 分档命令拆串行段，老分支缺 test:
     assert.equal(legacy.label, 'npm test');
     assert.deepEqual(legacy.segments, [{ command: 'npm', args: ['test'], label: 'npm test' }]);
 
-    // V0 文档守卫：node --test 多文件单段。
+    // V0 文档守卫：node --test 多文件单段（引用的测试文件必须真实存在于 cwd，否则回落完整测试）。
+    mkdirSync(path.join(root, 'test'), { recursive: true });
+    writeFileSync(path.join(root, 'test', 'a.test.mjs'), "import test from 'node:test';\ntest('a', () => {});\n");
+    writeFileSync(path.join(root, 'test', 'b.test.mjs'), "import test from 'node:test';\ntest('b', () => {});\n");
     const v0 = detectVerifyCommand(root, { verifyTier: 'V0', command: 'node --test test/a.test.mjs test/b.test.mjs' });
     assert.deepEqual(v0.segments, [{ command: 'node', args: ['--test', 'test/a.test.mjs', 'test/b.test.mjs'], label: 'node --test test/a.test.mjs test/b.test.mjs' }]);
 
-    // V2/V3 复合命令：按 && 拆成有序串行段。
+    // 引用的守卫测试文件缺失 → fail-closed 回落目标仓完整测试（npm test），绝不执行不存在的文件。
+    rmSync(path.join(root, 'test', 'b.test.mjs'));
+    const v0Missing = detectVerifyCommand(root, { verifyTier: 'V0', command: 'node --test test/a.test.mjs test/b.test.mjs' });
+    assert.equal(v0Missing.label, 'npm test');
+    writeFileSync(path.join(root, 'test', 'b.test.mjs'), "import test from 'node:test';\ntest('b', () => {});\n");
+
+    // V2/V3 复合命令：按 && 拆成有序串行段（test:browser 脚本存在）。
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ private: true, scripts: { test: 'node --test', 'test:browser': 'node browser-probe.mjs' } }));
     const v3 = detectVerifyCommand(root, { verifyTier: 'V3', command: 'npm test && npm run test:browser' });
     assert.equal(v3.label, 'npm test && npm run test:browser');
     assert.deepEqual(v3.segments, [
       { command: 'npm', args: ['test'], label: 'npm test' },
       { command: 'npm', args: ['run', 'test:browser'], label: 'npm run test:browser' },
     ]);
+
+    // budget 引用的 npm script 不在 package.json scripts 中 → 整条回落目标仓完整测试（npm test）。
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ private: true, scripts: { test: 'node --test' } }));
+    const missingScript = detectVerifyCommand(root, { verifyTier: 'V2', command: 'npm test && npm run test:browser' });
+    assert.equal(missingScript.label, 'npm test');
+    assert.deepEqual(missingScript.segments, [{ command: 'npm', args: ['test'], label: 'npm test' }]);
 
     // 空/畸形 budget.command 回落项目类型探测，不抛错。
     assert.equal(detectVerifyCommand(root, { command: '   ' }).label, 'npm test');
@@ -1308,9 +1325,109 @@ test('detectVerifyCommand：budget 分档命令拆串行段，老分支缺 test:
   }
 });
 
+test('P1-1 defaultRunTests 子进程环境严格 4 项最小白名单：GH_TOKEN/ANTHROPIC_API_KEY/SSH_AUTH_SOCK/AGENT_AUTOLOOP_HOME 绝不透传，PATH/HOME/TMPDIR 正常存在', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-runtime-whitelist-'));
+  try {
+    const probeFile = path.join(root, 'probe.json');
+    writeFileSync(path.join(root, 'env-probe.mjs'), [
+      "import { writeFileSync } from 'node:fs';",
+      `writeFileSync(${JSON.stringify(probeFile)}, JSON.stringify({`,
+      "  GH_TOKEN: process.env.GH_TOKEN ?? null,",
+      "  ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY ?? null,",
+      "  SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK ?? null,",
+      "  AGENT_AUTOLOOP_HOME: process.env.AGENT_AUTOLOOP_HOME ?? null,",
+      "  hasPath: typeof process.env.PATH === 'string' && process.env.PATH.length > 0,",
+      "  hasHome: typeof process.env.HOME === 'string' && process.env.HOME.length > 0,",
+      "  hasTmpdir: typeof process.env.TMPDIR === 'string' && process.env.TMPDIR.length > 0,",
+      '}));',
+    ].join('\n'));
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+      private: true, type: 'module', scripts: { test: 'node env-probe.mjs' },
+    }));
+    const watched = ['GH_TOKEN', 'ANTHROPIC_API_KEY', 'SSH_AUTH_SOCK', 'AGENT_AUTOLOOP_HOME'];
+    const previous = Object.fromEntries(watched.map(key => [key, process.env[key]]));
+    for (const key of watched) process.env[key] = `fake-${key}-value`;
+    try {
+      const result = await defaultRunTests(root);
+      assert.equal(result.exitCode, 0, result.tail);
+      const probe = JSON.parse(readFileSync(probeFile, 'utf8'));
+      for (const key of watched) {
+        assert.equal(probe[key], null, `子进程绝不收到 ${key}`);
+      }
+      assert.equal(probe.hasPath, true, '子进程必须保留 PATH');
+      assert.equal(probe.hasHome, true, '子进程必须保留临时 HOME');
+      assert.equal(probe.hasTmpdir, true, '子进程必须保留 TMPDIR');
+    } finally {
+      for (const key of watched) {
+        if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key];
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('P1-2 非 Node 项目：budget 绝不压过原项目类型探测，resolveVerifyBudget→defaultRunTests 真正执行 pytest 而非 npm test', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-runtime-nonode-'));
+  const bin = mkdtempSync(path.join(tmpdir(), 'dag-runtime-bin-'));
+  try {
+    writeFileSync(path.join(root, 'pyproject.toml'), '[project]\nname = "demo"\n');
+    const marker = path.join(root, 'pytest-called.txt');
+    writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\nprintf 'pytest-ran' >> "${marker}"\nexit 0\n`, { mode: 0o755 });
+    // 非 Node 仓定档：command 为空串、projectKind=nonNode → defaultRunTests 自然走原探测。
+    const budget = resolveVerifyBudget({ actualChangedFiles: ['src/app.py'], repoRoot: root });
+    assert.equal(budget.projectKind, 'nonNode');
+    assert.equal(budget.command, '');
+    // 即便上游误传非空 npm budget，非 Node 项目也必须保留原探测（pytest），绝不回落 npm test。
+    assert.equal(detectVerifyCommand(root, { verifyTier: 'V1', command: 'npm test' }).label, 'python3 -m pytest -q');
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${bin}:${previousPath}`;
+    try {
+      const result = await defaultRunTests(root, { budget });
+      assert.equal(result.exitCode, 0, result.tail);
+      assert.equal(result.command, 'python3 -m pytest -q');
+      assert.ok(existsSync(marker), '必须真正执行原探测命令 pytest 而非 npm test');
+      const bogus = await defaultRunTests(root, { budget: { verifyTier: 'V1', command: 'npm test' } });
+      assert.equal(bogus.command, 'python3 -m pytest -q', '误传 npm budget 也不得压过非 Node 探测');
+    } finally {
+      process.env.PATH = previousPath;
+    }
+    // go.mod / Cargo.toml 探测同样不被 budget 压过。
+    rmSync(path.join(root, 'pyproject.toml'));
+    writeFileSync(path.join(root, 'go.mod'), 'module demo\n');
+    assert.equal(detectVerifyCommand(root, { verifyTier: 'V1', command: 'npm test' }).label, 'go test ./...');
+    rmSync(path.join(root, 'go.mod'));
+    writeFileSync(path.join(root, 'Cargo.toml'), '[package]\nname = "demo"\n');
+    assert.equal(detectVerifyCommand(root, { verifyTier: 'V1', command: 'npm test' }).label, 'cargo test -q');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+test('P1-2 外部 Node 仓缺 test:base/test:browser/映射测试文件：resolveVerifyBudget→defaultRunTests 端到端回落 npm test 并通过', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-runtime-extnode-'));
+  try {
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+      private: true, type: 'module', scripts: { test: 'node -e "process.exit(0)"' },
+    }));
+    for (const changed of [['public/index.html'], ['public/foo.js'], ['AGENTS.md']]) {
+      const budget = resolveVerifyBudget({ actualChangedFiles: changed, repoRoot: root });
+      assert.equal(budget.command, 'npm test', `${changed[0]} 应回落该仓 npm test`);
+      const result = await defaultRunTests(root, { budget });
+      assert.equal(result.exitCode, 0, result.tail);
+      assert.equal(result.command, 'npm test');
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('defaultRunTests 执行 budget 分档命令：V0 node --test、&& 串行全跑、首段失败即停，子进程绝不收到 AGENT_AUTOLOOP_*', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'dag-runtime-tier-'));
   try {
+    // budget 分档命令仅在 Node 仓（有 package.json）生效；非 Node 项目保留原探测（P1-2 不变量）。
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ private: true, type: 'module', scripts: { test: 'node --test' } }));
     writeFileSync(path.join(root, 'a.test.mjs'), [
       "import test from 'node:test';",
       "import assert from 'node:assert/strict';",

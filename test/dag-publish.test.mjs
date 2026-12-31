@@ -17,8 +17,9 @@ import { computeEnvContractDigest, computeVerifyCacheKey, verifyCacheFileName, r
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const node = (id, files) => ({ id, depends_on: [], contract: { files } });
-async function boot({ actions = ALLOWED_ACTIONS, designBaseline = null, designInScope = false, verifyDesign, ui = false, aFiles = null, readToken = async () => 'test-gh-token', approvedVerifiers = null, testRunner = async () => ({ exitCode: 0, summary: '1 passed' }) } = {}) {
+async function boot({ actions = ALLOWED_ACTIONS, designBaseline = null, designInScope = false, verifyDesign, ui = false, aFiles = null, readToken = async () => 'test-gh-token', approvedVerifiers = null, setupProject = null, testRunner = async () => ({ exitCode: 0, summary: '1 passed' }) } = {}) {
   const { project, remote } = makeRepo();
+  if (setupProject) setupProject({ project, remote });
   if (approvedVerifiers) {
     const primaryPath = 'docs/design/demo/verify.mjs'; const fallbackPath = 'docs/design/demo/fallback.mjs';
     for (const [file, source] of [[primaryPath, approvedVerifiers.primary], [fallbackPath, approvedVerifiers.fallback]]) {
@@ -924,4 +925,34 @@ test('verify：脏工作区（未提交改动）不命中缓存，须实跑', as
   const dirty = await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: budget });
   assert.equal(dirty.cached, false, '脏工作区不得命中缓存');
   assert.equal(t.tests.length, 2, '脏工作区必须实跑');
+});
+
+test('重命名反例：高相似度 git mv 时 diff 必须列出新旧双路径，V3 门禁档不得被重命名检测降级为 V1', async () => {
+  // 内容足够长且完全一致：不加 --no-renames 时 git 会识别为 rename，--name-only 只输出新路径 src/web.mjs。
+  const body = Array.from({ length: 200 }, (_, i) => `export const fn${i} = () => ${i} * 2;\n`).join('');
+  // base 提交必须已含 src/server.mjs，重命名才构成 R100 对，diff 才能隐藏旧路径。
+  const t = await boot({ setupProject: ({ project }) => {
+    mkdirSync(path.join(project, 'src'), { recursive: true });
+    writeFileSync(path.join(project, 'src/server.mjs'), body);
+    sh(project, 'add', 'src/server.mjs'); sh(project, 'commit', '-qm', 'add server entry'); sh(project, 'push', '-q', 'origin', 'main');
+  } });
+  const wt = t.ctx.worktree;
+  sh(wt, 'mv', 'src/server.mjs', 'src/web.mjs'); sh(wt, 'commit', '-qm', 'rename server to web');
+  const sha = sh(wt, 'rev-parse', 'HEAD');
+
+  // 反例 1（budgetFor :158 committed 路径）：base 有效时取 base..HEAD 差异定档。
+  const withBase = await t.pub.verify({ ...t.ctx, commit: sha });
+  assert.ok(withBase.changedFiles.includes('src/server.mjs'), '重命名旧路径必须出现在 changedFiles');
+  assert.ok(withBase.changedFiles.includes('src/web.mjs'));
+  assert.equal(withBase.verifyTier, 'V3', 'src/server.mjs 属 V3 门禁路径，不得被重命名检测隐藏而降档');
+
+  // 反例 2（budgetFor :170 sha^..sha 单提交回读路径）：base 非法时回落提交自身差异，强制实跑避免缓存遮蔽。
+  const single = await t.pub.verify({ ...t.ctx, base: '', commit: sha, allowCache: false });
+  assert.ok(single.changedFiles.includes('src/server.mjs'), 'sha^..sha 回读也必须列出重命名旧路径');
+  assert.equal(single.verifyTier, 'V3');
+
+  // 反例 3（commitPr changedFiles 路径）：回传的 changedFiles 同样必须含新旧双路径。
+  const pr = await t.pub.commitPr(t.ctx);
+  assert.ok(pr.changedFiles.includes('src/server.mjs'), 'commitPr changedFiles 必须含重命名旧路径');
+  assert.ok(pr.changedFiles.includes('src/web.mjs'));
 });

@@ -232,14 +232,17 @@ export function createHubAdapter({ config, request = hubRequest, project } = {})
 // 验证命令按项目类型探测（#448）：此前固定 npm test，非 Node 项目（tjfund 等 Python DAG）无法配置自己的验证。
 // 判据是项目根的确切构建文件，不做启发式猜测；都找不到时回退 npm test，保持既有行为。
 // 传入 budget 时执行 verify-budget 定档的分档命令（Spec §2.3）：V0 文档守卫 / V1 test:base / V2 敏感·UI / V3 全量，
-// 复合命令按 "&&" 拆成有序串行段；老分支 package.json 缺 test:base 脚本时回落 npm test（向后兼容不变量）。
-function packageJsonHasTestBase(cwd) {
+// 复合命令按 "&&" 拆成有序串行段。两条不变量（P1-2）：
+// 1) 非 Node 项目（cwd 无 package.json，如 pyproject.toml/go.mod/Cargo.toml）绝不接受 budget——哪怕传入
+//    budget.command 也保留原项目类型探测（pytest/go test/cargo test），不回落 npm test；
+// 2) 外部 Node 仓的 budget 引用了不存在的 npm script 或测试文件时，整条回落目标仓完整测试（原探测/npm test），
+//    绝不执行不存在的脚本或测试文件（空串 budget.command，如 projectKind=nonNode，自然走原探测）。
+function readPackageJsonScripts(cwd) {
   try {
     const pkg = JSON.parse(readFileSync(path.join(cwd, 'package.json'), 'utf8'));
-    const script = pkg?.scripts?.['test:base'];
-    return typeof script === 'string' && script.trim() !== '';
+    return (pkg?.scripts && typeof pkg.scripts === 'object') ? pkg.scripts : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -251,14 +254,31 @@ function parseVerifyCommandSegments(command) {
   });
 }
 
+// budget 分档命令对目标仓可执行性校验：npm run <script> 必须真实存在于 scripts；node 段的文件参数必须存在。
+function budgetSegmentsExecutable(cwd, segments) {
+  const scripts = readPackageJsonScripts(cwd);
+  if (!scripts) return false;
+  return segments.every(segment => {
+    if (segment.command === 'npm') {
+      if (segment.args[0] !== 'run') return true; // npm test 等保持既有行为
+      const script = segment.args[1];
+      return typeof script === 'string' && typeof scripts[script] === 'string' && scripts[script].trim() !== '';
+    }
+    if (segment.command === 'node') {
+      return segment.args.filter(arg => !arg.startsWith('-')).every(file => existsSync(path.join(cwd, file)));
+    }
+    return true;
+  });
+}
+
 export function detectVerifyCommand(cwd, budget = null) {
   const budgetCommand = String(budget?.command ?? '').trim();
-  if (budgetCommand) {
-    const command = budgetCommand.split('&&').map(segment => segment.trim())
-      .map(segment => (segment === 'npm run test:base' && !packageJsonHasTestBase(cwd)) ? 'npm test' : segment)
-      .join(' && ');
-    const segments = parseVerifyCommandSegments(command);
-    if (segments.length > 0) return { command: segments[0].command, args: segments[0].args, label: command, segments };
+  // P1-2：budget 仅在 Node 仓（cwd 有 package.json）生效，且每段引用的脚本/测试文件必须真实存在。
+  if (budgetCommand && existsSync(path.join(cwd, 'package.json'))) {
+    const segments = parseVerifyCommandSegments(budgetCommand);
+    if (segments.length > 0 && budgetSegmentsExecutable(cwd, segments)) {
+      return { command: segments[0].command, args: segments[0].args, label: budgetCommand, segments };
+    }
   }
   const has = name => existsSync(path.join(cwd, name));
   const detected = has('package.json')
