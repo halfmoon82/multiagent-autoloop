@@ -60,10 +60,10 @@ test('产物输出纪律的发现规则与 artifacts.mjs 实际行为一致：�
 
 test('产物输出纪律不得声称手机产物页看不到下载类文件（手机端 artifactsRoute 带 includeFiles，列出 apk/zip/pdf/图片）', async () => {
   const { ARTIFACT_OUTPUT_PROMPT } = await import('../src/scheduling-session.mjs');
-  const { MAX_BYTES, MAX_DOWNLOAD_BYTES } = await import('../src/artifacts.mjs');
+  const { MAX_BYTES } = await import('../src/artifacts.mjs');
   assert.ok(!/手机[^。]*看不到/.test(ARTIFACT_OUTPUT_PROMPT), '提示词不得写手机端看不到');
   assert.ok(!ARTIFACT_OUTPUT_PROMPT.includes('只在桌面端'), '提示词不得写只在桌面端');
-  assert.ok(ARTIFACT_OUTPUT_PROMPT.includes(`${MAX_BYTES / 1024}KB`) && ARTIFACT_OUTPUT_PROMPT.includes(`${MAX_DOWNLOAD_BYTES / 1024 / 1024}MB`));
+  assert.ok(ARTIFACT_OUTPUT_PROMPT.includes(`${MAX_BYTES / 1024}KB`) && ARTIFACT_OUTPUT_PROMPT.includes('下载不限文件大小') && !ARTIFACT_OUTPUT_PROMPT.includes('Infinity'));
   assert.ok(!ARTIFACT_OUTPUT_PROMPT.includes('新的优先'), '50 个上限按遍历顺序截断，不是按时间取最新');
 });
 

@@ -974,7 +974,7 @@ test('下载走官方 VPN 点对点/中转通道：HTTP 局域网基址与中转
 // ---------------------------------------------------------------------------
 // artifact-all-types（PRD R8 / §9.2）：全类型产物、显式优先、超下载上限标注「超过上限」且禁用下载。
 // ---------------------------------------------------------------------------
-test('移动端产物服务：列出 parquet/exe/mp3/无扩展名、显式交付排前、标注超 300MB 下载上限', async () => {
+test('移动端产物服务：列出 parquet/exe/mp3/无扩展名、显式交付排前、大文件（>300MB）不再被标超限', async () => {
   const ws = mkdtempSync(path.join(tmpdir(), 'mobile-all-types-'));
   mkdirSync(path.join(ws, 'out'), { recursive: true });
   writeFileSync(path.join(ws, 'out', 'table.parquet'), Buffer.from([0x50, 0x41, 0x52, 0x31]));
@@ -1027,17 +1027,17 @@ test('移动端产物服务：列出 parquet/exe/mp3/无扩展名、显式交付
   assert.equal(globalRes.data.files.length, 50, '全局产物列表最终截断到 50 项');
   assert.equal(globalRes.data.files[0].path, 'out/table.parquet', '显式交付物在跨会话汇总中排在最前不被挤出');
   const giantGlobal = globalRes.data.files.find(f => f.path === 'out/giant.bin');
-  assert.ok(giantGlobal && giantGlobal.overDownloadLimit === true, '超下载上限标记保留');
+  assert.ok(giantGlobal && giantGlobal.overDownloadLimit === false, '下载不限大小：即使旧记录带 true 也被纠正为 false');
 
   const sessRes = await call('/api/mobile/sessions/s-exp/artifacts');
   assert.equal(sessRes.status, 200);
   for (const name of ['table.parquet', 'tool.exe', 'voice.mp3', 'Makefile', 'giant.bin']) {
     assert.ok(sessRes.data.files.some(f => f.name === name), `会话产物列表含 ${name}`);
   }
-  assert.equal(sessRes.data.files.find(f => f.name === 'giant.bin').overDownloadLimit, true);
+  assert.equal(sessRes.data.files.find(f => f.name === 'giant.bin').overDownloadLimit, false);
 });
 
-test('mount 安卓产物页：列出全类型可下载；超 300MB 文件标「超过上限」且禁用下载', () => {
+test('mount 安卓产物页：列出全类型可下载；超 300MB 文件同样可下载', () => {
   const doc = fakeDoc();
   const root = doc.add('page-artifacts');
   const win = { innerWidth: 390, location: { origin: 'https://auto.example' }, addEventListener() {}, removeEventListener() {} };
@@ -1064,7 +1064,7 @@ test('mount 安卓产物页：列出全类型可下载；超 300MB 文件标「�
   }
   const giantRow = buttonsNamed(root, 'giant.bin')[0];
   assert.ok(giantRow, '超限文件照常列出');
-  assert.match(giantRow.textContent, /超过上限/, '列表行标注「超过上限」');
+  assert.doesNotMatch(giantRow.textContent, /超过上限/, '大文件不标「超过上限」');
 
   // 普通非白名单类型可正常下载
   buttonsNamed(root, 'table.parquet')[0].click();
@@ -1072,14 +1072,13 @@ test('mount 安卓产物页：列出全类型可下载；超 300MB 文件标「�
   assert.equal(downloads.length, 1);
   assert.equal(downloads[0][1], 'table.parquet');
 
-  // 超限文件进入详情：标「超过上限」且禁用下载，点击不触发 hooks.download
+  // 大文件进入详情：不标超限，下载按钮可用并触发 hooks.download
   buttonsNamed(root, '返回列表')[0].click();
   buttonsNamed(root, 'giant.bin')[0].click();
-  assert.match(elText(root), /超过上限/, '详情区标注「超过上限」');
-  const dlBtns = collect(root).filter(n => n.tag === 'button' && String(n.getAttribute('class') || '').includes('artifacts-download'));
-  assert.ok(dlBtns.length > 0 && dlBtns.every(b => b.disabled === true || b.getAttribute('disabled') !== null), '超限文件下载按钮禁用');
-  for (const b of dlBtns) b.click();
-  assert.equal(downloads.length, 1, '点击超限文件按钮不得触发下载');
+  assert.doesNotMatch(elText(root), /超过上限/, '详情区不标「超过上限」');
+  buttonsNamed(root, '下载')[0].click();
+  assert.equal(downloads.length, 2, '大文件可触发下载');
+  assert.equal(downloads[1][1], 'giant.bin');
 });
 
 test('sendPreviewHtml 补齐 img-src data: 且 /preview-ticket 支持 2MB HTML、拦截超 20MB HTML', async () => {

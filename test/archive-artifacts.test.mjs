@@ -217,6 +217,8 @@ test('R7 网页 renderArtifactPanel：原文件已不在工作区时保留条目
     assert.deepEqual(missingBtns.map(b => b.dataset.action), ['artifact-download']);
     assert.equal(missingBtns[0].disabled, true);
     assert.equal(missingBtns[0].getAttribute('aria-disabled'), 'true');
-    assert.match(collect(rows[2]).map(n => n.textContent || '').join(' '), /超过上限/);
+    // 下载不限大小：残留 overDownloadLimit 标记的大文件仍可下载。
+    assert.doesNotMatch(collect(rows[2]).map(n => n.textContent || '').join(' '), /超过上限/);
+    assert.ok(collect(rows[2]).filter(n => n.tagName === 'BUTTON').every(b => b.disabled === false));
   } finally { globalThis.document = prevDoc; }
 });
