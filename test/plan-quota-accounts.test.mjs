@@ -63,7 +63,7 @@ test('Codex 只有 API key 且档位未知：不算套餐，跳过', () => {
 test('Codex 有 tokens：即使只有 API key 也按套餐登录，id 带 account_id 摘要', () => {
   const rows = run({ toml: '', auth: { OPENAI_API_KEY: 'sk', tokens: { account_id: 'acct-1' } } });
   assert.deepEqual(view(rows), [['openai', 'codex', 'query', null]]);
-  assert.match(rows[0].id, /^openai:cli[0-9a-f]{16}$/);
+  assert.match(rows[0].id, /^openai:cli[0-9a-f]{64}$/);
 });
 
 test('Codex 接 Kimi：自定义地址认出套餐，有 key 即可查询', () => {
@@ -85,6 +85,8 @@ test('Codex+Claude 同 key：合并成一行，tools 按出现顺序', () => {
   });
   assert.deepEqual(view(rows), [['kimi', 'codex+claude', 'query', 'api.kimi.com']]);
   assert.ok(!rows[0].id.includes('kk'), 'id 不得包含明文 key');
+  assert.match(rows[0].id, /^kimi:[0-9a-f]{64}$/);
+  assert.equal(run({ toml: customToml(KIMI), env: { K1: 'kk' } })[0].id, rows[0].id);
 });
 
 test('Codex+Claude 不同 key：两行不合并', () => {

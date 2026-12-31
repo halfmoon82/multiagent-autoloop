@@ -14,9 +14,9 @@ const root = mkdtempSync(path.join(tmpdir(), 'browser-plan-quota-'));
 const write = (file, value) => { mkdirSync(path.dirname(path.join(root, file)), { recursive: true }); writeFileSync(path.join(root, file), typeof value === 'string' ? value : JSON.stringify(value)); };
 const setBilling = mode => write('platform-models.json', { billingByPlatform: { codex: mode, claude: mode, workbuddy: mode, antigravity: 'pay-as-you-go' } });
 let used = 65; let failing = false;
-const upstream = await fakeHub((req, res) => (failing ? json(res, {}, 500) : json(res, { code: 0, data: { usages: [
-  { period: '5h', used_percent: used, reset_at: new Date(Date.now() + 3_600_000).toISOString() }, { period: 'weekly', used_percent: 30, reset_at: new Date(Date.now() + 3 * 86_400_000).toISOString() },
-] } })));
+const upstream = await fakeHub(async (req, res) => { const snapshotUsed = used; const snapshotFailing = failing; await new Promise(resolve => setTimeout(resolve, 150)); return (snapshotFailing ? json(res, {}, 500) : json(res, { code: 0, data: { usages: [
+  { period: '5h', used_percent: snapshotUsed, reset_at: new Date(Date.now() + 3_600_000).toISOString() }, { period: 'weekly', used_percent: 30, reset_at: new Date(Date.now() + 3 * 86_400_000).toISOString() },
+] } })); });
 const saved = { ...process.env };
 for (const key of Object.keys(process.env)) if (/^AUTOLOOP_QUOTA_|_API_KEY$/.test(key)) delete process.env[key];
 Object.assign(process.env, { HOME: root, CODEX_HOME: path.join(root, '.codex'), PATH: '/usr/bin:/bin', TOOL_KEY: 'sk-browser-secret', AUTOLOOP_QUOTA_KIMI_URL: `${upstream.url}/kimi` });
@@ -57,6 +57,7 @@ try {
   for (const surface of ['web', 'app']) {
     used = 65; failing = false; setBilling('subscription');
     const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    page.setDefaultTimeout(5000);
     if (surface === 'web') {
       await page.goto(url);
       await page.getByRole('button', { name: '管理后台', exact: true }).click();
@@ -74,7 +75,13 @@ try {
       await page.locator('#unlock').click();
       await page.locator('[data-tab="admin"]').click();
     }
-    const refresh = () => page.evaluate(() => document.querySelector('[data-plan-quota-refresh]').click());
+    const refresh = async () => {
+      await page.evaluate(() => document.querySelector('[data-plan-quota-refresh]').click());
+      await page.waitForFunction(() => {
+        const button = document.querySelector('[data-plan-quota-refresh]');
+        return !button || button.getAttribute('aria-busy') !== 'true';
+      });
+    };
     await page.waitForFunction(() => document.querySelector('#plan-quota'));
     await refresh();
     await waitRemaining(page, '35%');

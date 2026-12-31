@@ -3,7 +3,7 @@
 // 真实字段若有出入，以实测为准再调整。
 // 测试一律使用临时目录与显式 env 对象，不访问真实服务商地址或真实 CLI。
 import { existsSync, readFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { PROVIDERS, recognizeService, normalizeHost } from './plan-quota-providers.mjs';
@@ -23,8 +23,9 @@ const readJson = (file) => {
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-// key 的 sha256 十六进制前 16 位（不还原明文，也不把明文放进 id）。
-const sha16 = (value) => createHash('sha256').update(String(value)).digest('hex').slice(0, 16);
+// 标识仅用于进程内缓存；随机密钥避免公开的无盐凭据摘要。
+const identityKey = randomBytes(32);
+const accountIdentity = (value) => createHmac('sha256', identityKey).update(String(value)).digest('hex');
 
 // 程序名：取 basename、去 .exe、转小写；拿不到返回空串。
 const baseName = (value) => {
@@ -177,7 +178,7 @@ export function discoverAccounts({ root, rulesFile } = {}, { env = process.env }
   // 账号 id：providerId 为空用 unknown:host/tool；有 key 用 key 摘要；cli 用 'cli'；其余 'none'。
   function idFor(spec) {
     if (!spec.providerId) return `unknown:${spec.serviceHost || spec.toolId}`;
-    if (spec.key) return `${spec.providerId}:${sha16(spec.key)}`;
+    if (spec.key) return `${spec.providerId}:${accountIdentity(spec.key)}`;
     if (PROVIDERS[spec.providerId]?.kind === 'cli') {
       const suffix = spec.providerId === 'openai' && spec.codexAccountId ? spec.codexAccountId : '';
       return `${spec.providerId}:cli${suffix}`;
@@ -201,7 +202,7 @@ export function discoverAccounts({ root, rulesFile } = {}, { env = process.env }
     const serviceHost = normalizeHost(baseUrl);
     const hit = recognizeService(baseUrl, env);
     if (!hit) {
-      if (key) unknownKeys.add(sha16(key));
+      if (key) unknownKeys.add(accountIdentity(key));
       // 认不出：只有明确的 subscription 才作为「不支持」露出。
       if (mode === 'subscription') {
         push({ providerId: null, providerName: null, officialUrl: null, serviceHost, key: null, baseUrl, state: 'unsupported', toolId });
@@ -211,7 +212,7 @@ export function discoverAccounts({ root, rulesFile } = {}, { env = process.env }
     const provider = PROVIDERS[hit.providerId];
     if (!provider) return;
     if (mode === 'pay-as-you-go') {
-      if (provider.kind === 'http' && key) blocked.add(`${provider.id}:${sha16(key)}`);
+      if (provider.kind === 'http' && key) blocked.add(`${provider.id}:${accountIdentity(key)}`);
       return;
     }
     // 只证明是 API 地址、证明不了套餐，且档位未知：不显示。
@@ -255,7 +256,7 @@ export function discoverAccounts({ root, rulesFile } = {}, { env = process.env }
         const accountId = trimmedString(tokens?.account_id);
         push(known('openai', {
           toolId: 'codex', key: null, baseUrl: null, serviceHost: null, state: 'query',
-          codexAccountId: accountId ? sha16(accountId) : null,
+          codexAccountId: accountId ? accountIdentity(accountId) : null,
         }));
       }
     } else {
@@ -323,8 +324,8 @@ export function discoverAccounts({ root, rulesFile } = {}, { env = process.env }
     if (provider.kind !== 'http') continue;
     const key = envString(env, provider.envKey);
     if (!key) continue;
-    const id = `${provider.id}:${sha16(key)}`;
-    if (blocked.has(id) || byId.has(id) || unknownKeys.has(sha16(key))) continue;
+    const id = `${provider.id}:${accountIdentity(key)}`;
+    if (blocked.has(id) || byId.has(id) || unknownKeys.has(accountIdentity(key))) continue;
     if (billing[provider.id] === 'pay-as-you-go') continue;
     // 没有对应的 agent：tools 留空，只表示「凭环境变量发现」。
     push(known(provider.id, {
@@ -333,7 +334,7 @@ export function discoverAccounts({ root, rulesFile } = {}, { env = process.env }
     }));
   }
 
-  return rows.filter(row => !row.key || !unknownKeys.has(sha16(row.key)));
+  return rows.filter(row => !row.key || !unknownKeys.has(accountIdentity(row.key)));
 }
 
 export default discoverAccounts;
