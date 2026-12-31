@@ -69,7 +69,11 @@ export async function publishSiteFiles({ client, files }) {
     } catch (error) {
       if (error.status !== 404) throw error;
     }
-    const opts = { contentType: contentTypeFor(file.key), cacheControl: 'no-cache' };
+    const opts = {
+      contentType: contentTypeFor(file.key),
+      cacheControl: 'no-cache',
+      ...(['index.html', 'en.html'].includes(file.key) ? { acl: 'public-read' } : {}),
+    };
     const put = await client.putObject(file.key, body, opts);
     const readBack = await client.getObjectBuffer(file.key);
     if (readBack.length !== body.length || sha256Hex(readBack) !== put.sha256) {

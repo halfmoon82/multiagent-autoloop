@@ -505,6 +505,9 @@ test('页面发布：需 --confirm-publish；上传六个文件；回读校验�
   assert.deepEqual(pub.published.map(p => p.key), ['index.html', 'en.html', 'harness.html', 'robots.txt', 'sitemap.xml', 'llms.txt']);
   assert.equal(site.get('sitemap.xml').headers['content-type'], 'application/xml; charset=utf-8');
   assert.equal(site.get('index.html').headers['cache-control'], 'no-cache');
+  assert.equal(site.get('index.html').headers['x-oss-object-acl'], 'public-read');
+  assert.equal(site.get('en.html').headers['x-oss-object-acl'], 'public-read');
+  assert.equal(site.get('harness.html').headers['x-oss-object-acl'], undefined);
 
   // 回读被篡改：回传上一版
   const before = site.get('index.html').body.toString();

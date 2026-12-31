@@ -508,6 +508,7 @@ node scripts/install-pr-review-wiring.mjs --project "$PROJECT_DIR" --console-dir
 
 ### 2.0 官方免域名内嵌应用级 VPN + 三合一绑定
 
+- **服务器部署与运维索引**：官方 `vpn-service` 的生产部署拓扑、带宽/容量口径、只读日志检查与升级/回滚步骤见 [`relay-operations.md`](relay-operations.md)。本节描述用户绑定流程；不要从这里复制旧临时部署命令去变更生产服务器。
 - **适用**：不想买域名、不想注册 Cloudflare/第三方 VPN 账号，只装 NoMoTo 应用本身即可连接本机控制台（**不装第二个软件、不占系统全局 VPN**）。
 - **安全边界**：本机控制台仍**严格只监听 `127.0.0.1`**；内置通道桥（`src/app-vpn.mjs`）仅回环转发经设备独立凭证鉴权的 `/api/mobile/*` 请求（强制带 `x-app-vpn-forward: 1` 隔离守卫，严禁访问 `/api/devices` 等管理后台路由）；局域网发现与配对端口（`src/wifi-pair.mjs`）**仅在点击生成绑定后的 10 分钟显式窗口内临时开启**，到期/兑换成功/6 位对位码连错满 3 次立即关闭归零，全程采用 X25519 + 6 位码 HKDF-SHA256 / AES-256-GCM 加密信封交换，**零明文设备令牌**；解绑设备 1 秒内主动掐断活跃通道流并吊销票据。
 - **同机轻量云隔离部署（自建或运维 `vpn-service` 时）**：
