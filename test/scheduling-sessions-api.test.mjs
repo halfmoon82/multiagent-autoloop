@@ -1158,3 +1158,36 @@ test('#1501 接线：reconcilePrFacts 按 session / 仅同项目自动对账，�
   reconcile({ number: 11, repo: 'o/r', state: 'MERGED', project: path.join(tmpdir(), 'recon-wiring-c-never-exists') });
   assert.deepEqual(calls, [], '无 session/project 或归属项目无会话时不写任何主线');
 });
+
+test('会话宿主进程 spawn 失败（error 事件）不击落控制台，按建会话失败收尾', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { PassThrough } = await import('node:stream');
+  const { mkdtempSync: mkdtemp, rmSync } = await import('node:fs');
+  const root = mkdtemp(path.join(tmpdir(), 'api-spawn-error-'));
+  let spawned = null;
+  let listenerAtEmit = 0;
+  const manager = new SchedulingSessionManager({
+    archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    spawnFn: () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
+      child.pid = 4242; child.exitCode = null; child.kill = () => {};
+      spawned = child;
+      // 模拟真实 spawn 失败（ENOENT/EACCES）：子进程异步发 'error' 并销毁输入流。
+      queueMicrotask(() => {
+        listenerAtEmit = child.listenerCount('error');
+        child.emit('error', Object.assign(new Error('spawn /no/such ENOENT'), { code: 'ENOENT' }));
+        child.stdin.destroy(); child.stdout.end(); child.stderr.end();
+      });
+      return child;
+    },
+  });
+  try {
+    await assert.rejects(
+      () => manager.start({ kind: 'normal', project: fixtureProject('api-spawn-error'), prompt: '能建起来吗' }),
+      error => error instanceof SchedulingSessionError && error.status === 502,
+    );
+    assert.ok(spawned, '确实走到 spawn');
+    assert.ok(listenerAtEmit >= 1, 'child 必须有 error 监听，否则未捕获 error 事件会击落整个控制台进程');
+  } finally { manager.dispose(); rmSync(root, { recursive: true, force: true }); }
+});

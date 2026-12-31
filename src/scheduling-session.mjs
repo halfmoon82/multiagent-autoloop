@@ -1652,6 +1652,9 @@ export class SchedulingSessionManager {
         child = this.spawnFn(command[0], command.slice(1), { cwd: sessionCwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
           ...(workerProcessGroup ? { detached: true } : {}) });
         if (!child?.stdin || !child?.stdout || !child?.stderr) throw new SchedulingSessionError(`无法启动 ${launch?.label || 'Codex'} ACP 适配器`, { status: 500 });
+        // 子进程启动失败（如 ENOENT/EACCES）会异步抛 'error'：没有监听就是未捕获异常，整个控制台进程退出（launchd 立刻拉起=所有会话被断）。
+        // 只记日志不抛：流关闭后连接进 closed、initialize 以「连接已关闭」失败，走正常建会话失败分支。
+        child.once?.('error', error => { console.error(`[scheduling-session] 会话宿主进程错误：${safeMessage(error)}`); });
       } catch (error) { await nativeGuard?.close(); finishRuntimeValidation(runtimeValidation, { at: this.now() }); throw error; }
 
       const inheritedMission = continuedFrom ? this.#readMissionSidecar(continuedFrom) : null;
@@ -1747,6 +1750,7 @@ export class SchedulingSessionManager {
       // stdout and stderr can drain in either order during process exit.
       if (record.closed && authenticationFailure(stderrTail)) this.#recordRuntimeValidation(record, false, { message: stderrTail });
     };
+    child.stderr.on?.('error', () => {});
     child.stderr.on('data', chunk => {
       appendStderr(typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk));
     });

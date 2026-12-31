@@ -78,6 +78,7 @@ const runCli = (command, args, { cwd, timeoutMs, env }) => new Promise(resolve =
   const child = execFile(command, args, { cwd, env, timeout: timeoutMs, maxBuffer: 256 * 1024, windowsHide: true }, (error, stdout, stderr) => {
     resolve({ stdout: String(stdout || ''), stderr: String(stderr || ''), error, timedOut: Boolean(error?.killed || error?.signal) || Date.now() - started >= timeoutMs - 100 });
   });
+  child.stdin?.on('error', () => {});
   child.stdin?.end();
 });
 
@@ -106,6 +107,9 @@ export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(r
   const prompt = () => send({ id: 4, method: 'session/prompt', params: { sessionId, prompt: [{ type: 'text', text: PROBE_PROMPT }] } });
   child.once('error', error => finish({ error }));
   child.once('exit', () => finish({}));
+  // stdout/stderr 的流错误不能变成未捕获 error 事件击落控制台（与 stdin 同一事故类，独立审阅 P3 遗留）。
+  child.stdout.on('error', () => finish({}));
+  child.stderr.on('error', () => finish({}));
   child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4000); });
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', chunk => {
