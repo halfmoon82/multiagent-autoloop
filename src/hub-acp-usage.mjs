@@ -37,7 +37,7 @@ function newObservedBag() {
   return { observations: [], seen: new Set() };
 }
 
-function collectScalarObservation(bag, source) {
+function collectScalarObservation(bag, source, { dedupe = true } = {}) {
   if (!isObj(bag) || !isObj(source)) return null;
   let scalar = null;
   try { scalar = sanitizeScalarUsage(source); } catch { return null; }
@@ -58,6 +58,7 @@ function collectScalarObservation(bag, source) {
   // Pin the "explicitly unpriced" marker: a scalar projection never carries a price it does not have,
   // and downstream must never read a missing key as a priced round.
   if (scalar.cost == null && scalar.costUsd == null) scalar.costUsd = null;
+  if (!dedupe) { bag.observations.push(scalar); return scalar; }
   const key = JSON.stringify(scalar);
   if (!bag.seen.has(key)) { bag.seen.add(key); bag.observations.push(scalar); }
   return scalar;
@@ -401,11 +402,20 @@ export function buildHubAcpResultEvent(baseResult, {
       // Failure / cancel / reconciliation-exception branch: only sanitized scalar observations may
       // cross this boundary. No prompt or reply body, no billing rows, no credentials or environment.
       const bag = newObservedBag();
-      for (const row of observedRowsOf(observedUsage)) collectScalarObservation(bag, row);
-      for (const row of Array.isArray(billingUsage?.rows) ? billingUsage.rows : []) collectScalarObservation(bag, row);
-      for (const row of observedRowsOf(billingUsage?.observedUsage)) collectScalarObservation(bag, row);
-      if (isObj(billingUsage?.hubUsage)) collectScalarObservation(bag, billingUsage.hubUsage);
-      if (isObj(base.usage)) collectScalarObservation(bag, base.usage);
+      const explicitObserved = observedRowsOf(observedUsage);
+      if (explicitObserved.length) {
+        // Already deduplicated per-message list from the session: preserve distinct messages even
+        // when two messages happen to share identical numeric counts.
+        for (const row of explicitObserved) collectScalarObservation(bag, row, { dedupe: false });
+      }
+      if (!bag.observations.length && Array.isArray(billingUsage?.rows) && billingUsage.rows.length) {
+        for (const row of billingUsage.rows) collectScalarObservation(bag, row, { dedupe: false });
+      }
+      if (!bag.observations.length) {
+        for (const row of observedRowsOf(billingUsage?.observedUsage)) collectScalarObservation(bag, row);
+        if (isObj(billingUsage?.hubUsage)) collectScalarObservation(bag, billingUsage.hubUsage);
+        if (isObj(base.usage)) collectScalarObservation(bag, base.usage);
+      }
       let observed = bag.observations;
       if (!observed.length) {
         try {

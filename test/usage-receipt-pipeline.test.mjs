@@ -818,6 +818,39 @@ test('回归：失败/取消/缺 5m·1h 细分轮次仅透传纯标量观测，�
   assert.equal(emptyFailed.observedUsage, undefined);
   assert.equal(emptyFailed.usage, undefined);
 
+  // 失败分支传入 cached+cacheWrite>input 的 response（quota 与裸归一化 usage）：不得丢 input/output/cacheWrite
+  const failedClaudeQuota = buildHubAcpResultEvent(
+    { ok: false, error: 'worker failed', session: 'req-fail-claude-quota' },
+    {
+      platform: 'claude', use: 'claude', sessionId: 'req-fail-claude-quota',
+      response: {
+        stopReason: 'error',
+        _meta: { quota: { model_usage: [{ model: 'claude-opus-5-5',
+          token_count: { inputTokens: 100, outputTokens: 10, cachedInputTokens: 2000, cachedWriteTokens: 500, totalTokens: 2610 } }] } },
+      },
+    },
+  );
+  assert.equal(failedClaudeQuota.observedUsage.length, 1);
+  assert.equal(failedClaudeQuota.observedUsage[0].input, 100);
+  assert.equal(failedClaudeQuota.observedUsage[0].output, 10);
+  assert.equal(failedClaudeQuota.observedUsage[0].cached, 2000);
+  assert.equal(failedClaudeQuota.observedUsage[0].cacheWrite, 500);
+  assert.equal(failedClaudeQuota.observedUsage[0].costUsd, null);
+
+  const failedClaudeShort = buildHubAcpResultEvent(
+    { ok: false, error: 'worker failed', session: 'req-fail-claude-short' },
+    {
+      platform: 'claude', use: 'claude', sessionId: 'req-fail-claude-short',
+      response: { usage: { input: 100, output: 10, cached: 2000, cacheWrite: 500 } },
+    },
+  );
+  assert.equal(failedClaudeShort.observedUsage.length, 1);
+  assert.equal(failedClaudeShort.observedUsage[0].input, 100);
+  assert.equal(failedClaudeShort.observedUsage[0].output, 10);
+  assert.equal(failedClaudeShort.observedUsage[0].cached, 2000);
+  assert.equal(failedClaudeShort.observedUsage[0].cacheWrite, 500);
+  assert.equal(failedClaudeShort.observedUsage[0].costUsd, null);
+
   // b) 成功但对不齐（缺 5m/1h 细分、缺费率）：保留脱敏计数 + costUsd null + unpricedReason
   const unpriced = buildHubAcpResultEvent(
     { type: 'result', subtype: 'success', session: 'req-unpriced', text: 'done', finished: true },
@@ -968,4 +1001,147 @@ test('回归：同一笔 Claude 用量的 SDK 行与残缺 quota 行去重——
   assert.equal(entry.reconcileStatus, 'partial', '残缺 quota 行绝不产出虚假 verified');
   assert.equal(entry.cacheWriteBreakdownPresent, false);
   assert.equal(entry.costUsd, null);
+});
+
+async function runMultiMessageClaudeScenario(t, { sdkMessages, quotaTokenCount }) {
+  const root = makeRoot(t);
+  const project = path.join(root, 'project');
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const dir = path.join(root, 'worker', 'runs', '902-1');
+  mkdirSync(dir, { recursive: true });
+  const contextFile = path.join(dir, 'context.json');
+  writeFileSync(contextFile, '{}');
+  const model = 'claude-opus-5-5';
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    agents: {
+      claude: { worker: 'w', use: 'claude', access: 'edit', model },
+      bridge: { worker: 'w', use: 'hub-acp', access: 'edit', command: ['hub-session', 'claude'], model },
+    },
+    rules: [],
+  }));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({
+    billingByPlatform: { claude: 'pay-as-you-go' }, fullAccessByPlatform: { claude: false },
+  }));
+  const fake = fakeAcp({
+    sdkMessages,
+    promptResponse: { _meta: { quota: { model_usage: [{ model, token_count: quotaTokenCount }] } } },
+    updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'completed' } }],
+  });
+  const manager = new SchedulingSessionManager({ cwd: project, archiveRoot: root, hubScheduling: false, userCodexHome: path.join(root, 'empty'), spawnFn: () => fake.child });
+  t.after(() => manager.dispose());
+  const requests = new ConsoleWorkerRequests(manager, { contextFile });
+  const captured = new Map();
+  const requestFn = async (endpoint, body) => {
+    if (endpoint === '/api/worker-sessions') return requests.start({ root, rulesFile, projectRoots: [root] }, body);
+    if (endpoint === '/api/scheduling-sessions') {
+      const views = manager.list();
+      for (const view of views) if (view.observedUsage?.observations?.length) captured.set(view.id, view);
+      return views;
+    }
+    const [, id, action] = /^\/api\/worker-sessions\/([^/]+)\/(finish|cancel)$/.exec(endpoint);
+    return action === 'finish' ? requests.finish(id) : requests.cancel(id);
+  };
+  assert.equal(await runConsoleWorker({ command: ['hub-session', 'claude'], model, cwd: project, prompt: 'fixture', access: 'edit', contextFile }, {
+    requestFn, pollMs: 1, emit: () => {},
+  }), 'completed');
+  const ledgerFile = path.join(root, USAGE_LEDGER_FILENAME);
+  let ledger = [];
+  for (let attempt = 0; attempt < 400 && ledger.length < 3; attempt++) {
+    try {
+      ledger = readFileSync(ledgerFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+    } catch { /* wait */ }
+    if (ledger.length < 3) await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  return {
+    view: captured.get([...captured.keys()].at(-1)),
+    sessionRows: ledger.filter(line => line.role === 'worker'),
+    runRows: ledger.filter(line => !line.role),
+  };
+}
+
+test('回归：多消息 Claude 成功轮不把 quota 累计行另记一笔，会话与 run 行合计等于 quota（#1586 P2-2 / P2-3）', async t => {
+  const model = 'claude-opus-5-5';
+  const { view, sessionRows, runRows } = await runMultiMessageClaudeScenario(t, {
+    sdkMessages: [
+      { type: 'assistant', message: { id: 'msg-a', model, usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 2000, cache_creation_input_tokens: 500, cache_creation: { ephemeral_5m_input_tokens: 400, ephemeral_1h_input_tokens: 100 } } } },
+      { type: 'assistant', message: { id: 'msg-b', model, usage: { input_tokens: 7, output_tokens: 20, cache_read_input_tokens: 2500, cache_creation_input_tokens: 60, cache_creation: { ephemeral_5m_input_tokens: 40, ephemeral_1h_input_tokens: 20 } } } },
+    ],
+    quotaTokenCount: { inputTokens: 107, outputTokens: 30, cachedInputTokens: 4500, cachedWriteTokens: 560, totalTokens: 5197 },
+  });
+  assert.equal(view.observedUsage.observations.length, 2, '只留两条 SDK 消息，绝不把 quota 累计行另记第三行');
+  assert.equal(sessionRows.length, 2, '会话账本只写两条 SDK 消息行');
+  const sum = field => sessionRows.reduce((acc, row) => acc + (row[field] || 0), 0);
+  assert.equal(sum('inputTokens'), 107);
+  assert.equal(sum('outputTokens'), 30);
+  assert.equal(sum('cacheReadTokens'), 4500);
+  assert.equal(sum('cacheWriteTokens'), 560);
+  assert.equal(sum('cacheWrite5mTokens'), 440);
+  assert.equal(sum('cacheWrite1hTokens'), 120);
+  assert.ok(sessionRows.every(row => row.reconcileStatus === 'verified' && row.costUsd === null));
+
+  assert.equal(runRows.length, 1);
+  assert.equal(runRows[0].outcome, 'ok');
+  assert.equal(runRows[0].inputTokens, 107);
+  assert.equal(runRows[0].outputTokens, 30);
+  assert.equal(runRows[0].cacheReadTokens, 4500);
+  assert.equal(runRows[0].cacheWriteTokens, 560);
+  assert.equal(runRows[0].cacheWrite5mTokens, 440);
+  assert.equal(runRows[0].cacheWrite1hTokens, 120);
+  assert.equal(runRows[0].reconcileStatus, 'verified');
+  assert.equal(runRows[0].costUsd, null);
+});
+
+test('回归：多消息 Claude 缺 5m/1h 细分轮绝不落出虚假 verified quota 行，run 行合计完整（#1586 P2-2 / P2-3）', async t => {
+  const model = 'claude-opus-5-5';
+  const { sessionRows, runRows } = await runMultiMessageClaudeScenario(t, {
+    sdkMessages: [
+      { type: 'assistant', message: { id: 'msg-nb-a', model, usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 2000, cache_creation_input_tokens: 500 } } },
+      { type: 'assistant', message: { id: 'msg-nb-b', model, usage: { input_tokens: 7, output_tokens: 20, cache_read_input_tokens: 2500, cache_creation_input_tokens: 60 } } },
+    ],
+    quotaTokenCount: { inputTokens: 107, outputTokens: 30, cachedInputTokens: 4500, cachedWriteTokens: 560, totalTokens: 5197 },
+  });
+  assert.equal(sessionRows.length, 2, '缺细分多消息轮绝不多写第三条 quota 行');
+  assert.ok(sessionRows.every(row => row.reconcileStatus === 'partial' && row.cacheWriteBreakdownPresent === false && row.costUsd === null),
+    '会话账本绝不出现虚假 verified');
+  const sum = field => sessionRows.reduce((acc, row) => acc + (row[field] || 0), 0);
+  assert.equal(sum('inputTokens'), 107);
+  assert.equal(sum('outputTokens'), 30);
+  assert.equal(sum('cacheReadTokens'), 4500);
+  assert.equal(sum('cacheWriteTokens'), 560);
+
+  assert.equal(runRows.length, 1);
+  assert.equal(runRows[0].outcome, 'reconcile_anomaly');
+  assert.equal(runRows[0].inputTokens, 107);
+  assert.equal(runRows[0].outputTokens, 30);
+  assert.equal(runRows[0].cacheReadTokens, 4500);
+  assert.equal(runRows[0].cacheWriteTokens, 560);
+  assert.equal(runRows[0].reconcileStatus, 'partial');
+  assert.equal(runRows[0].cacheWriteBreakdownPresent, false);
+  assert.equal(runRows[0].costUsd, null);
+});
+
+test('回归：不同 message id 同为 3/1 而缓存不同绝不合并，合计等于 quota（#1586 P2-2）', async t => {
+  const model = 'claude-opus-5-5';
+  const { view, sessionRows, runRows } = await runMultiMessageClaudeScenario(t, {
+    sdkMessages: [
+      { type: 'assistant', message: { id: 'msg-same-1', model, usage: { input_tokens: 3, output_tokens: 1, cache_read_input_tokens: 100, cache_creation_input_tokens: 0 } } },
+      { type: 'assistant', message: { id: 'msg-same-2', model, usage: { input_tokens: 3, output_tokens: 1, cache_read_input_tokens: 500, cache_creation_input_tokens: 20 } } },
+    ],
+    quotaTokenCount: { inputTokens: 6, outputTokens: 2, cachedInputTokens: 600, cachedWriteTokens: 20, totalTokens: 628 },
+  });
+  assert.equal(view.observedUsage.observations.length, 2, '不同 message id 不得因 input/output 相同被合并');
+  assert.equal(sessionRows.length, 2);
+  const sum = field => sessionRows.reduce((acc, row) => acc + (row[field] || 0), 0);
+  assert.equal(sum('inputTokens'), 6);
+  assert.equal(sum('outputTokens'), 2);
+  assert.equal(sum('cacheReadTokens'), 600);
+  assert.equal(sum('cacheWriteTokens'), 20);
+  assert.equal(runRows.length, 1);
+  assert.equal(runRows[0].inputTokens, 6);
+  assert.equal(runRows[0].outputTokens, 2);
+  assert.equal(runRows[0].cacheReadTokens, 600);
+  assert.equal(runRows[0].cacheWriteTokens, 20);
+  assert.equal(runRows[0].reconcileStatus, 'partial');
+  assert.equal(runRows[0].costUsd, null);
 });

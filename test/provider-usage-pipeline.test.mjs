@@ -122,6 +122,35 @@ test('sanitizeScalarUsage：只输出纯标量归一化计数，正文/密钥/�
   assert.equal(sanitizeScalarUsage({ prompt: 'nothing numeric here' }), null);
 });
 
+test('sanitizeScalarUsage：严格幂等，且 cached+cacheWrite>input（Claude 常态）二次脱敏不丢计数', () => {
+  const cases = [
+    // 缺 5m/1h 细分（Claude 常态：缓存远大于未缓存 input）
+    { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 2000, cache_creation_input_tokens: 500 },
+    // 带完整 5m/1h 细分
+    { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 2000, cache_creation_input_tokens: 500,
+      cache_creation: { ephemeral_5m_input_tokens: 400, ephemeral_1h_input_tokens: 100 } },
+    // 无缓存写但缓存读大于 input
+    { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 2000, cache_creation_input_tokens: 0 },
+    // 已归一化短键对象（cached+cacheWrite > input）
+    { input: 100, output: 10, cached: 2000, cacheWrite: 500, reconcileStatus: 'partial',
+      cacheWriteBreakdownPresent: false, costUsd: null, unpricedReason: 'reconcile_not_verified' },
+    // 已归一化短键裸对象（无状态字段）
+    { input: 100, output: 10, cached: 2000, cacheWrite: 500 },
+  ];
+  for (const sample of cases) {
+    const once = sanitizeScalarUsage(sample);
+    assert.ok(once, '首次脱敏必须保留观测对象');
+    assert.equal(once.input, 100, '首次脱敏不得丢 input');
+    assert.equal(once.output, 10, '首次脱敏不得丢 output');
+    assert.equal(once.cached, 2000, '首次脱敏不得丢 cached');
+    if ((sample.cache_creation_input_tokens ?? sample.cacheWrite ?? 0) > 0) {
+      assert.equal(once.cacheWrite, 500, '首次脱敏不得丢 cacheWrite');
+    }
+    const twice = sanitizeScalarUsage(once);
+    assert.deepEqual(twice, once, `二次脱敏必须与一次严格一致：${JSON.stringify(sample)}`);
+  }
+});
+
 test('appendUsageRequestLedger：写 usage-requests.jsonl 且 0600 权限、零泄漏、写盘异常不抛错', t => {
   const root = mkdtempSync(path.join(tmpdir(), 'usage-ledger-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

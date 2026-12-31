@@ -28,12 +28,14 @@ export function extractClaudeTokenObservation(usage) {
   if (!object(usage)) return null;
   const observed = {};
   const knownShape = ['input_tokens', 'inputTokens', 'cache_read_input_tokens', 'cacheReadTokens',
-    'cache_creation_input_tokens', 'cacheWriteTokens', 'output_tokens', 'outputTokens', 'cache_creation',
+    'cachedInputTokens', 'cachedReadTokens', 'cacheReadInputTokens',
+    'cache_creation_input_tokens', 'cacheWriteTokens', 'cachedWriteTokens', 'cacheWriteInputTokens',
+    'cacheCreationInputTokens', 'output_tokens', 'outputTokens', 'cache_creation',
     'cacheWrite5mTokens', 'cacheWrite1hTokens'].some(key => key in usage);
   if (!knownShape) return null;
   const inputTokens = pickCount(usage, 'input_tokens', 'inputTokens', 'input');
-  const cacheReadTokens = pickCount(usage, 'cache_read_input_tokens', 'cacheReadTokens', 'cached');
-  const cacheWriteTokens = pickCount(usage, 'cache_creation_input_tokens', 'cacheWriteTokens', 'cacheWrite');
+  const cacheReadTokens = pickCount(usage, 'cache_read_input_tokens', 'cacheReadTokens', 'cachedInputTokens', 'cachedReadTokens', 'cacheReadInputTokens', 'cached');
+  const cacheWriteTokens = pickCount(usage, 'cache_creation_input_tokens', 'cacheWriteTokens', 'cachedWriteTokens', 'cacheWriteInputTokens', 'cacheCreationInputTokens', 'cacheWrite');
   const outputTokens = pickCount(usage, 'output_tokens', 'outputTokens', 'output');
   if (inputTokens !== undefined) observed.inputTokens = inputTokens;
   if (cacheReadTokens !== undefined) observed.cacheReadTokens = cacheReadTokens;

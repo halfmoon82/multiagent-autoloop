@@ -2086,3 +2086,77 @@ test('P2-3 失败轮：不注入 turn.usage，仍从真实会话观测链路保�
   assert.equal(workerRow.sessionId, sessionRow.sessionId);
   assert.doesNotMatch(JSON.stringify(allRows), /SECRET-PROMPT-BODY|SECRET-PARTIAL-REPLY/);
 });
+
+test('P2-3 缓存大于输入（100/10/2000/500）：成功、缺细分、失败三类 run 行计数完整且多消息失败等于整轮合计', async t => {
+  const model = 'claude-opus-5-5';
+  // 1) 单消息成功（带 5m/1h 细分）
+  {
+    const f = usageLedgerFixture(t, {
+      fakeOptions: {
+        sdkMessages: [{ type: 'assistant', message: { id: 'msg-big-ok', model,
+          usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 2000, cache_creation_input_tokens: 500,
+            cache_creation: { ephemeral_5m_input_tokens: 400, ephemeral_1h_input_tokens: 100 } },
+          content: [{ type: 'text', text: 'ok' }] } }],
+        promptResponse: { _meta: { quota: { model_usage: [{ model, token_count: { inputTokens: 100, outputTokens: 10, cachedInputTokens: 2000, cachedWriteTokens: 500, totalTokens: 2610 } }] } } },
+        updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } }],
+      },
+    });
+    assert.equal(await runConsoleWorker(f.turn, { requestFn: f.requestFn, pollMs: 1, emit: () => {} }), 'ok');
+    await waitFor(() => f.readLedger().length >= 2, 1000);
+    const runRow = f.readLedger().find(line => !line.role);
+    assert.equal(runRow.outcome, 'ok');
+    assert.equal(runRow.inputTokens, 100);
+    assert.equal(runRow.outputTokens, 10);
+    assert.equal(runRow.cacheReadTokens, 2000);
+    assert.equal(runRow.cacheWriteTokens, 500);
+    assert.equal(runRow.cacheWrite5mTokens, 400);
+    assert.equal(runRow.cacheWrite1hTokens, 100);
+    assert.equal(runRow.costUsd, null);
+  }
+  // 2) 单消息缺 5m/1h 细分
+  {
+    const f = usageLedgerFixture(t, {
+      fakeOptions: {
+        sdkMessages: [{ type: 'assistant', message: { id: 'msg-big-nb', model,
+          usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 2000, cache_creation_input_tokens: 500 },
+          content: [{ type: 'text', text: 'ok-nb' }] } }],
+        promptResponse: { _meta: { quota: { model_usage: [{ model, token_count: { inputTokens: 100, outputTokens: 10, cachedInputTokens: 2000, cachedWriteTokens: 500, totalTokens: 2610 } }] } } },
+        updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok-nb' } }],
+      },
+    });
+    assert.equal(await runConsoleWorker(f.turn, { requestFn: f.requestFn, pollMs: 1, emit: () => {} }), 'ok-nb');
+    await waitFor(() => f.readLedger().length >= 2, 1000);
+    const runRow = f.readLedger().find(line => !line.role);
+    assert.equal(runRow.outcome, 'reconcile_anomaly');
+    assert.equal(runRow.inputTokens, 100);
+    assert.equal(runRow.outputTokens, 10);
+    assert.equal(runRow.cacheReadTokens, 2000);
+    assert.equal(runRow.cacheWriteTokens, 500);
+    assert.equal(runRow.reconcileStatus, 'partial');
+    assert.equal(runRow.cacheWriteBreakdownPresent, false);
+    assert.equal(runRow.costUsd, null);
+  }
+  // 3) 单消息与多消息失败（cached+cacheWrite > input）
+  {
+    const f = usageLedgerFixture(t, {
+      fakeOptions: {
+        promptError: 'big cache multi failed',
+        sdkMessages: [
+          { type: 'assistant', message: { id: 'msg-big-fail-a', model,
+            usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 2000, cache_creation_input_tokens: 500 } } },
+          { type: 'assistant', message: { id: 'msg-big-fail-b', model,
+            usage: { input_tokens: 7, output_tokens: 20, cache_read_input_tokens: 2500, cache_creation_input_tokens: 60 } } },
+        ],
+      },
+    });
+    await assert.rejects(runConsoleWorker(f.turn, { requestFn: f.requestFn, pollMs: 1, emit: () => {} }), /big cache multi failed|worker/);
+    await waitFor(() => f.readLedger().length >= 3, 1000);
+    const runRow = f.readLedger().find(line => !line.role);
+    assert.equal(runRow.outcome, 'failed');
+    assert.equal(runRow.inputTokens, 107);
+    assert.equal(runRow.outputTokens, 30);
+    assert.equal(runRow.cacheReadTokens, 4500);
+    assert.equal(runRow.cacheWriteTokens, 560);
+    assert.equal(runRow.costUsd, null);
+  }
+});

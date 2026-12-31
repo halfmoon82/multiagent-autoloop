@@ -90,11 +90,52 @@ function appendWorkerUsageLedger({ root = null, outcome = 'ok', usage = null, bi
         }
       : row,
   );
+  // Sum scalar counts across every message in a multi-message turn and merge accounting
+  // state conservatively (any non-verified / missing-breakdown leg keeps the whole run unpriced).
+  const aggregateRows = rows => {
+    if (!Array.isArray(rows) || !rows.length) return null;
+    const items = rows.map(rowScalar).filter(Boolean);
+    if (!items.length) return null;
+    if (items.length === 1) return items[0];
+    const acc = {};
+    for (const key of ['input', 'output', 'cached', 'cacheWrite', 'cacheWrite5mTokens', 'cacheWrite1hTokens', 'totalTokens']) {
+      let seen = false;
+      let sum = 0;
+      for (const item of items) {
+        const value = num(item[key]);
+        if (value == null) continue;
+        seen = true;
+        sum += value;
+      }
+      if (seen) acc[key] = sum;
+    }
+    const statuses = items.map(item => item.reconcileStatus).filter(value => typeof value === 'string');
+    if (statuses.includes('mismatch')) acc.reconcileStatus = 'mismatch';
+    else if (statuses.includes('partial')) acc.reconcileStatus = 'partial';
+    else {
+      const nonVerified = statuses.find(status => status !== 'verified');
+      if (nonVerified) acc.reconcileStatus = nonVerified;
+      else if (statuses.length) acc.reconcileStatus = 'verified';
+    }
+    const breakdowns = items.map(item => item.cacheWriteBreakdownPresent).filter(value => typeof value === 'boolean');
+    if (breakdowns.includes(false)) acc.cacheWriteBreakdownPresent = false;
+    else if (breakdowns.length) acc.cacheWriteBreakdownPresent = true;
+    const allPriced = items.every(item => typeof item.costUsd === 'number' && Number.isFinite(item.costUsd) && item.costUsd >= 0);
+    acc.costUsd = allPriced ? items.reduce((sum, item) => sum + item.costUsd, 0) : null;
+    const unpricedItem = items.find(item => item.reconcileStatus != null && item.reconcileStatus !== 'verified' && typeof item.unpricedReason === 'string')
+      || items.find(item => typeof item.unpricedReason === 'string');
+    if (unpricedItem) acc.unpricedReason = unpricedItem.unpricedReason;
+    else if (acc.reconcileStatus != null && acc.reconcileStatus !== 'verified') acc.unpricedReason = 'reconcile_not_verified';
+    else if (num(acc.cacheWrite) > 0 && acc.cacheWriteBreakdownPresent === false) acc.unpricedReason = 'cache_write_breakdown_missing';
+    const costSources = new Set(items.map(item => item.costSource).filter(value => typeof value === 'string'));
+    if (costSources.size === 1) acc.costSource = [...costSources][0];
+    return acc;
+  };
   const scalar = sanitizeScalarUsage(usage)
-    || observedList.map(rowScalar).find(Boolean)
+    || aggregateRows(observedList)
     || sanitizeScalarUsage(billingUsage?.hubUsage)
-    || (Array.isArray(billingUsage?.rows) ? billingUsage.rows.map(rowScalar).find(Boolean) : null)
-    || (Array.isArray(billingUsage?.observedUsage) ? billingUsage.observedUsage.map(rowScalar).find(Boolean) : null);
+    || aggregateRows(billingUsage?.rows)
+    || aggregateRows(billingUsage?.observedUsage);
   const record = {
     ...(ledgerTextValue(meta?.ts) ? { ts: ledgerTextValue(meta.ts) } : {}),
     outcome: ledgerTextValue(outcome) || 'ok',
@@ -1063,7 +1104,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
       );
       if (Array.isArray(scalar?.observedUsage)) {
         usageObserved = scalar.observedUsage;
-        usageBilling = scalar.observedUsage[0] ?? null;
+        usageBilling = null;
       }
     } catch { /* 观测失败绝不改写真实错误 */ }
     throw error;

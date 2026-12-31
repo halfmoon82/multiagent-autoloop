@@ -254,12 +254,12 @@ export function normalizeTokenUsage(raw, { provider = null, cacheIncludedInInput
 // costUsd left null and unpricedReason explaining why nothing was priced.
 // ---------------------------------------------------------------------------
 
-const INPUT_KEYS = ['input_tokens', 'inputTokens', 'promptTokenCount', 'prompt'];
-const OUTPUT_KEYS = ['output_tokens', 'outputTokens', 'candidatesTokenCount', 'candidates'];
+const INPUT_KEYS = ['input_tokens', 'inputTokens', 'promptTokenCount', 'prompt', 'input'];
+const OUTPUT_KEYS = ['output_tokens', 'outputTokens', 'candidatesTokenCount', 'candidates', 'output'];
 const CACHED_KEYS = ['cache_read_input_tokens', 'cached_input_tokens', 'cachedReadTokens', 'cachedInputTokens',
   'cacheReadTokens', 'cacheReadInputTokens', 'cachedContentTokenCount', 'cached'];
 const WRITE_KEYS = ['cache_creation_input_tokens', 'cache_write_input_tokens', 'cachedWriteTokens',
-  'cacheWriteInputTokens', 'cacheCreationInputTokens', 'cacheWriteTokens'];
+  'cacheWriteInputTokens', 'cacheCreationInputTokens', 'cacheWriteTokens', 'cacheWrite'];
 
 const firstCount = (source, keys) => {
   for (const key of keys) if (tokenCount(source?.[key])) return source[key];
@@ -359,24 +359,39 @@ export function sanitizeScalarUsage(usage) {
       if (typeof value === 'number' && Number.isFinite(value)) scalars[key] = value;
       else if (typeof value === 'boolean') scalars[key] = value;
     }
+    for (const key of ['cacheWrite5mTokens', 'cacheWrite1hTokens']) {
+      if (scalars[key] == null && typeof target[key] === 'number' && Number.isFinite(target[key])) scalars[key] = target[key];
+    }
     for (const key of ['reconcileStatus', 'unpricedReason']) {
       const value = source[key];
       if (typeof value === 'string' && SAFE_SCALAR_STRING.test(value)) scalars[key] = value;
     }
     if (typeof source.cacheWriteBreakdownPresent === 'boolean') scalars.cacheWriteBreakdownPresent = source.cacheWriteBreakdownPresent;
     // Never let a lenient re-derivation silently upgrade an explicit conservative accounting
-    // state (partial / mismatch / cacheWriteBreakdownPresent: false / unpricedReason) from the input.
+    // state (partial / mismatch / cacheWriteBreakdownPresent: false / unpricedReason) from the input,
+    // nor invent a spurious unpricedReason when re-sanitizing an already-verified Claude observation
+    // where cached + cacheWrite > input.
+    let explicitUnpricedReason = false;
     for (const carrier of wrapped ? [target, usage] : [usage]) {
       if (typeof carrier.reconcileStatus === 'string' && SAFE_SCALAR_STRING.test(carrier.reconcileStatus)) {
         scalars.reconcileStatus = carrier.reconcileStatus;
       }
       if (typeof carrier.unpricedReason === 'string' && SAFE_SCALAR_STRING.test(carrier.unpricedReason)) {
         scalars.unpricedReason = carrier.unpricedReason;
+        explicitUnpricedReason = true;
       }
       if (typeof carrier.cacheWriteBreakdownPresent === 'boolean') {
         scalars.cacheWriteBreakdownPresent = carrier.cacheWriteBreakdownPresent;
       }
       if (carrier.costUsd === null && scalars.cost == null) scalars.costUsd = null;
+    }
+    if (!explicitUnpricedReason && scalars.reconcileStatus === 'verified'
+      && unpricedReasonOf({
+        reconcileStatus: scalars.reconcileStatus,
+        cacheWrite: scalars.cacheWrite ?? null,
+        cacheWriteBreakdownPresent: scalars.cacheWriteBreakdownPresent === true,
+      }) === null) {
+      delete scalars.unpricedReason;
     }
     return Object.keys(scalars).length ? scalars : null;
   } catch { return null; }
@@ -391,15 +406,41 @@ export function observePromptUsage({ use = null, sessionId = null, response = nu
     const observations = [];
     const push = observation => { if (observation) observations.push(observation); };
     const collected = typeof claude?.observedRows === 'function' ? claude.observedRows() : [];
-    for (const row of collected) push({ ...(row.usage || {}), model: row.model ?? null });
-    const sources = [];
-    if (isObj(response)) {
-      sources.push(response.usage, response._meta?.usage, response.message?.usage, response.usageMetadata);
-      const rows = rowsOf(response);
-      if (Array.isArray(rows)) for (const row of rows) sources.push(row.token_count || row.usage || row.usageMetadata);
+    for (const row of collected) {
+      push({ ...(row.usage || {}), model: row.model ?? null, source: 'sdk', ...(row.messageId ? { messageId: row.messageId } : {}) });
     }
-    if (Array.isArray(updates)) for (const update of updates) sources.push(update?.usage, update?.usageMetadata, update?._meta?.usage);
-    for (const source of sources) push(observeTokenUsage(source, { provider }));
+    if (isObj(response)) {
+      const directSources = [response.usage, response._meta?.usage, response.message?.usage, response.usageMetadata].filter(isObj);
+      for (const source of directSources) {
+        const obs = observeTokenUsage(source, { provider });
+        if (obs) push({ ...obs, source: 'response' });
+      }
+      const rows = rowsOf(response);
+      if (Array.isArray(rows)) {
+        for (const row of rows) {
+          const obs = observeTokenUsage(row?.token_count || row?.usage || row?.usageMetadata, { provider });
+          if (!obs) continue;
+          // Claude ACP quota.model_usage is a cumulative summary without per-message SDK breakdown;
+          // standing alone it cannot be treated as strictly reconciled.
+          const reconciled = provider === 'anthropic' && obs.reconcileStatus === 'verified'
+            ? { ...obs, reconcileStatus: 'partial', unpricedReason: obs.unpricedReason || 'reconcile_not_verified' }
+            : obs;
+          push({ ...reconciled, model: validModel(row?.model) ? row.model : null, source: 'quota' });
+        }
+      }
+      if (!directSources.length && (!Array.isArray(rows) || !rows.length)) {
+        const bare = observeTokenUsage(response, { provider });
+        if (bare) push({ ...bare, source: 'response' });
+      }
+    }
+    if (Array.isArray(updates)) {
+      for (const update of updates) {
+        for (const source of [update?.usage, update?.usageMetadata, update?._meta?.usage]) {
+          const obs = observeTokenUsage(source, { provider });
+          if (obs) push({ ...obs, source: 'update' });
+        }
+      }
+    }
     return { sessionId: sessionId ?? null, provider: provider ?? null, observations };
   } catch { return { sessionId: sessionId ?? null, provider: null, observations: [] }; }
 }
@@ -503,7 +544,7 @@ export class ClaudeUsageCollector {
     const usage = claudeTokenUsage(message.usage);
     this.messages.set(message.id, { model: message.model, usage });
     // Strict rows can still be null below; the sanitized counts stay observable either way.
-    this.observations.set(message.id, { model: message.model, usage: observeTokenUsage(message.usage, { provider: 'anthropic' }) });
+    this.observations.set(message.id, { messageId: message.id, model: message.model, usage: observeTokenUsage(message.usage, { provider: 'anthropic' }) });
   }
   // Lenient view for failed / cancelled / steered turns: sanitized counts per message
   // even when strict pricing rejected the message (missing breakdown, partial, mismatch).

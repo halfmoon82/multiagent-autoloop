@@ -5481,10 +5481,6 @@ ${manifest}`;
       const observation = observePromptUsage({ use: record.use, sessionId: record.sessionId, response, claude: record.claudeUsage, updates: record.turnUsageUpdates });
       const reportedModel = record.reportedModel || record.model || null;
       const durationMs = Number.isFinite(startedMs) ? Math.max(0, this.now().getTime() - startedMs) : null;
-      // 同一轮里 SDK 行与 quota 行常是同一笔用量的两种呈现：按核心身份（input+output，model 相容即
-      // 相等或一侧未知——quota 观测行本就不带 model）去重，优先保留信息更完整的一行（带缓存计数/
-      // 细分、非虚假对账状态）；残缺行绝不覆盖完整行，与出现顺序无关；同轮内 input/output 或
-      // model 真正不同的独立请求不会被误删。
       const completeness = row => {
         let score = 0;
         if (Number.isFinite(row.cached)) score += 8;
@@ -5494,14 +5490,66 @@ ${manifest}`;
         if (row.reconcileStatus != null && row.reconcileStatus !== 'verified') score += 1;
         return score;
       };
+      const rawRows = Array.isArray(observation.observations) ? observation.observations : [];
+      const sdkRows = [];
+      const quotaRows = [];
+      const otherRows = [];
+      for (const row of rawRows) {
+        if (row?.source === 'sdk') {
+          // Different SDK message IDs are distinct API calls and must never be collapsed even
+          // when two messages share identical input/output counts.
+          if (row.messageId) {
+            const idx = sdkRows.findIndex(prev => prev.messageId === row.messageId);
+            if (idx === -1) sdkRows.push({ ...row });
+            else if (completeness(row) > completeness(sdkRows[idx])) sdkRows[idx] = { ...row };
+          } else {
+            sdkRows.push({ ...row });
+          }
+        } else if (row?.source === 'quota') {
+          quotaRows.push({ ...row });
+        } else if (row) {
+          otherRows.push({ ...row });
+        }
+      }
       const rows = [];
-      for (const row of (Array.isArray(observation.observations) ? observation.observations : [])) {
-        const matchIndex = rows.findIndex(prev =>
-          (prev.input ?? null) === (row.input ?? null)
-          && (prev.output ?? null) === (row.output ?? null)
-          && (prev.model == null || row.model == null || prev.model === row.model));
-        if (matchIndex === -1) { rows.push(row); continue; }
-        if (completeness(row) > completeness(rows[matchIndex])) rows[matchIndex] = row;
+      if (sdkRows.length) {
+        // claude-agent-acp quota.model_usage is a cumulative per-model turn total, never a
+        // separate billable request. When SDK message rows exist for that model, reconcile the
+        // per-model sum against quota instead of appending a duplicate cumulative ledger row.
+        const byModel = new Map();
+        for (const row of sdkRows) {
+          const key = row.model ?? reportedModel ?? '__default__';
+          if (!byModel.has(key)) byModel.set(key, []);
+          byModel.get(key).push(row);
+        }
+        const uncoveredQuota = [];
+        for (const quota of quotaRows) {
+          const modelKey = quota.model ?? reportedModel ?? '__default__';
+          const matched = byModel.get(modelKey) || (quota.model == null ? sdkRows : null);
+          if (!matched?.length) { uncoveredQuota.push(quota); continue; }
+          const disagrees = ['input', 'output', 'cached', 'cacheWrite'].some(field => {
+            if (!Number.isFinite(quota[field])) return false;
+            const sum = matched.reduce((acc, item) => acc + (Number.isFinite(item[field]) ? item[field] : 0), 0);
+            return sum !== quota[field];
+          });
+          if (disagrees) {
+            for (const item of matched) {
+              item.reconcileStatus = 'mismatch';
+              item.unpricedReason = 'reconcile_not_verified';
+            }
+          }
+        }
+        rows.push(...sdkRows, ...uncoveredQuota);
+      } else {
+        for (const row of [...quotaRows, ...otherRows]) {
+          const matchIndex = rows.findIndex(prev =>
+            (prev.messageId == null && row.messageId == null)
+            && (prev.input ?? null) === (row.input ?? null)
+            && (prev.output ?? null) === (row.output ?? null)
+            && (prev.model == null || row.model == null || prev.model === row.model));
+          if (matchIndex === -1) { rows.push(row); continue; }
+          if (completeness(row) > completeness(rows[matchIndex])) rows[matchIndex] = row;
+        }
       }
       record.observedUsage = {
         sessionId: observation.sessionId ?? record.id,
