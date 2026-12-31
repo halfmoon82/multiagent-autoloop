@@ -296,3 +296,7 @@ form.session-message .button{white-space:nowrap}
 .oneclick-ok{color:var(--accent-dark);font-weight:650}.oneclick-bad{color:#b44141;font-weight:650}.oneclick-warn{color:#a55b12;font-weight:650}
 .oneclick-results summary{cursor:pointer;font-size:13px;font-weight:650;margin-bottom:6px}
 .oneclick-ready{margin:0;font-size:13px}
+/* 中英切换（i18n.mjs）：顶栏两段式开关；英文模式首帧隐藏直至译完 */
+html.i18n-pending body{visibility:hidden}
+.lang-switch{display:inline-flex;flex:none;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--surface)}.lang-switch button{border:0;background:transparent;color:var(--muted);font:inherit;font-size:12px;font-weight:650;padding:6px 9px;cursor:pointer;min-width:36px}.lang-switch button+button{border-left:1px solid var(--line)}.lang-switch button[aria-pressed="true"]{background:var(--accent);color:#fff}.lang-switch button:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+@media(max-width:800px){html[lang="en"] .device-entry-text::before{content:"Devices"}.lang-switch button{padding:6px 7px;min-width:30px}}
