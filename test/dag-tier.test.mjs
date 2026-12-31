@@ -15,6 +15,7 @@ import {
   loadEnabledTiers,
 } from '../src/dag-tier.mjs';
 import { createHubAdapter, dagEventType } from '../src/dag-runtime.mjs';
+import { canBumpTierForFailure } from '../src/dag-approach.mjs';
 import { setup, mkNode } from './dag-fakes.mjs';
 
 const node = (files, extra = {}) => ({ id: 'n', depends_on: [], contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files }, ...extra });
@@ -248,4 +249,20 @@ test('控制器：仅 capability_gap 失败 3 次升档且按角色隔离（不�
   const envChange = sEnv.ctl.snapshot().approachChanges.find(c => c.nodeId === 'b');
   assert.equal(envChange.tier, 'light');
   assert.equal(envChange.failureCategory, 'env');
+});
+
+test('§2.4 底线回归：敏感/审阅 heavy 底线、仅 capability_gap 允许升档、永不自动进入 xhigh', () => {
+  // 敏感节点审阅 heavy 底线不受 bump 影响
+  assert.equal(nodeTier(node(['src/service-restart.mjs'], { complexity: 'light' }), 'review', { bump: 0 }), 'heavy');
+  // 非法 reviewFloor（如 xhigh）不得突破 TIERS 边界；任意 bump 均封顶 heavy
+  assert.equal(nodeTier(node(['src/a.mjs']), 'review', { reviewFloor: 'xhigh', bump: 99 }), 'heavy');
+  assert.equal(nodeTier(node(['src/a.mjs']), 'dev', { bump: 99 }), 'heavy');
+  assert.ok(!TIERS.includes('xhigh'), 'TIERS 永不含 xhigh');
+  // 仅 capability_gap 允许升档（Spec §2.4：其余类别一律不升档）
+  assert.equal(canBumpTierForFailure('capability_gap'), true);
+  for (const cat of ['env', 'auth', 'deps', 'test_baseline', 'approach', 'unknown']) {
+    assert.equal(canBumpTierForFailure(cat), false, cat);
+  }
+  // capability_gap 换打法事实 → 整合审阅 heavy
+  assert.equal(resolveIntegrationReviewTier([node(['src/a.mjs'])], { approachChanges: [{ failureCategory: 'capability_gap', tierBump: 1 }] }), 'heavy');
 });

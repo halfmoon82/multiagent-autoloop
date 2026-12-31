@@ -28,7 +28,36 @@ const TEST_BASELINE_PATTERN = /\b(pre-existing|unrelated test|flaky test|test ba
 const APPROACH_PATTERN = /\b(wrong approach|split task|scope mismatch|nothing-to-publish|waiting-unverifiable|design-deviation|sensitive-path)\b|换打法|拆小任务|无模型脚本|实现路径/i;
 const CAPABILITY_PATTERN = /\b(capability[_ -]?gap|reasoning[_ -]?fail(?:ed|ure)?|model[_ -]?capability|cannot solve|unable to resolve complex|logic invariant|(?<!disk\s)capacity[_ -]?(?:limit|exceeded|insufficient|gap|exhausted|bound(?:ary)?)|out of capacity|context[_ -]?(?:limit|window|length|overflow|exceeded)|token[_ -]?limit|max[_ -]?turns?(?: reached| exceeded)?|too complex)\b|能力不足|能力受限|推理不足|模型能力|(?<!磁盘)容量(?:不足|受限|上限|超限|无法完成)|(?:超出|超过)(?!磁盘)容量|因容量无法完成|上下文(?:不足|超限|受限|窗口不足)|(?:超出|超过)上下文/i;
 
-export function classifyFailure({ failureCategory, reason, detail, lastError, tests, receiptDiag } = {}) {
+// §2.4 结构化优先失败分流：瞬态超时/信号终止判定（供 classifyFailure 与控制器复跑接线复用）。
+// 瞬态退出码：124（命令超时）与 128+N（被信号 N 终止，N<=64）。
+const SIGNAL_EXIT_BASE = 128;
+const SIGNAL_EXIT_MAX = 192;
+
+export function isTransientVerifyExitCode(exitCode) {
+  const code = Number(exitCode);
+  if (!Number.isInteger(code)) return false;
+  return code === 124 || (code >= SIGNAL_EXIT_BASE && code <= SIGNAL_EXIT_MAX);
+}
+
+export function isTransientFailure({ timedOut, signal, exitCode } = {}) {
+  if (timedOut === true) return true;
+  if (typeof signal === 'string' && signal.trim()) return true;
+  if (typeof signal === 'number' && Number.isFinite(signal) && signal > 0) return true;
+  return isTransientVerifyExitCode(exitCode);
+}
+
+// 文本回落抗误报：HTTP 状态码断言失败行（含 200 !== 401、expected 200 to equal 401、
+// TAP/AssertionError 独立字段 expected: 401 / actual: 401, 以及断言 diff +401/-401）是单测断言噪声，不是真实 auth 故障。
+const HTTP_ASSERTION_LINE = /\b\d{3}\s*(?:!==|===|==|!=|<=|>=|<>)\s*\d{3}\b|\b(?:expected|actual|assert(?:ed|ion)?|got|received)\b[^\n]*?\b\d{3}\b[^\n]*?\b\d{3}\b|^\s*(?:expected|actual|received|got)\s*:\s*['"]?\d{3}['"]?\s*,?\s*$|^\s*[+-]\s*['"]?\d{3}['"]?\s*,?\s*$/i;
+// 测试名/用例标题行与堆栈定位噪声（TAP # Subtest: / not ok / ok N、spec ✖ / ▶ 等标记、FAIL xxx.test.mjs、location/stack）：
+// 其措辞不构成真实错误证据，防止测试标题或文件路径里的 context window / 401 等字样误触发 capability_gap 升档或 auth 误判。
+const TEST_RUNNER_TITLE_LINE = /^\s*(?:not ok\b|ok \d+\s*[-#]|#\s*(?:sub)?test\b|[✗✔✓✘✖×√❌⚠▶]\s*|(?:FAIL|PASS)(?:ED)?\s+[^\n]*\.(?:test|spec)\.\w+|location:\s*|test at\s+[^\n]+:\d+:\d+\s*$|at\s+[^\n]+:\d+:\d+\)?(?:\s*\{)?\s*$|[\w.<>$]+\s+\((?:file:\/\/|node:|\/)[^\n]+:\d+:\d+\)\s*$)/i;
+const TEST_TITLE_LINE = new RegExp(
+  `${TEST_RUNNER_TITLE_LINE.source}|^\\s*(?:\\d+[.)]\\s|[-*•]\\s*(?:test|it|spec|case|scenario|用例|场景)\\b)`,
+  'i',
+);
+
+export function classifyFailure({ failureCategory, reason, detail, lastError, tests, receiptDiag, verifyResult, timedOut, signal, exitCode } = {}) {
   const explicit = String(failureCategory ?? detail?.failureCategory ?? detail?.category ?? '').trim();
   if (FAILURE_CATEGORY_SET.has(explicit)) return explicit;
 
@@ -37,20 +66,44 @@ export function classifyFailure({ failureCategory, reason, detail, lastError, te
     return 'approach';
   }
 
+  // §2.4 结构化字段优先：显式 failureCategory / reason 之后、文本回落之前，
+  // 从顶层入参与 verifyResult / tests / detail / receiptDiag 提取 timedOut / signal / exitCode；
+  // 明确瞬态超时或信号终止归 env（瞬态复跑由控制器接线，绝不据此升档）。
+  const structuredSources = [{ timedOut, signal, exitCode }, verifyResult, tests, detail, receiptDiag];
+  const pickStructured = key => {
+    for (const source of structuredSources) {
+      const value = source?.[key];
+      if (value !== undefined && value !== null && value !== '') return value;
+    }
+    return undefined;
+  };
+  if (isTransientFailure({
+    timedOut: pickStructured('timedOut'),
+    signal: pickStructured('signal'),
+    exitCode: pickStructured('exitCode'),
+  })) return 'env';
+
   const text = [
     reasonStr,
     detail?.tests,
     detail?.reason,
     lastError,
     tests?.exitCode === 0 ? null : tests?.tail,
+    verifyResult?.exitCode === 0 ? null : verifyResult?.tail,
     receiptDiag?.category,
     receiptDiag?.reason,
     receiptDiag?.sample,
   ].filter(v => typeof v === 'string' && v.trim()).join('\n');
 
   if (!text) return 'unknown';
-  if (CAPABILITY_PATTERN.test(text)) return 'capability_gap';
-  if (AUTH_PATTERN.test(text)) return 'auth';
+
+  const lines = text.split('\n');
+  // capability 扫描排除测试标题与堆栈定位行；auth 扫描排除 HTTP 状态码断言行与测试运行器标题/堆栈行；其余类别仍扫全文。
+  const capabilityText = lines.filter(line => !TEST_TITLE_LINE.test(line)).join('\n');
+  const authText = lines.filter(line => !HTTP_ASSERTION_LINE.test(line) && !TEST_RUNNER_TITLE_LINE.test(line)).join('\n');
+
+  if (capabilityText && CAPABILITY_PATTERN.test(capabilityText)) return 'capability_gap';
+  if (authText && AUTH_PATTERN.test(authText)) return 'auth';
   if (DEPS_PATTERN.test(text)) return 'deps';
   if (ENV_PATTERN.test(text)) return 'env';
   if (TEST_BASELINE_PATTERN.test(text)) return 'test_baseline';
@@ -90,6 +143,11 @@ export function createCrossPlatformApproachChooser({ config, probe = defaultProb
       lastError: failure?.lastError ?? run?.lastError,
       tests: failure?.tests ?? run?.tests,
       receiptDiag: failure?.receiptDiag ?? run?.hub?.receiptDiag,
+      // §2.4 结构化透传：验证回执的 timedOut/signal/exitCode 优先于文本参与分流。
+      verifyResult: failure?.verifyResult ?? run?.verifyResult ?? null,
+      timedOut: failure?.timedOut ?? failure?.verifyResult?.timedOut ?? run?.timedOut,
+      signal: failure?.signal ?? failure?.verifyResult?.signal ?? run?.signal,
+      exitCode: failure?.exitCode ?? failure?.verifyResult?.exitCode ?? run?.exitCode,
     });
     const allowBump = canBumpTierForFailure(category);
     const tierBump = allowBump ? 1 : 0;

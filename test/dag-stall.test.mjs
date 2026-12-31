@@ -960,6 +960,145 @@ test('verify 失败用例归一：剥离长 worktree 路径前缀，跨槽位一
   assert.deepEqual(s1.cases, ['test/usage-settlement-accuracy.test.mjs']);
 });
 
+// ── Spec §2.4（#1590）：结构化瞬态分流——stall 汇总/唤醒签名归一对 timedOut/signal 结构化优先，不被普通文本误导 ──
+test('Spec §2.4 结构化瞬态分流：timedOut/signal 归一为稳定瞬态签名，不被 tail 文本噪声分流，普通失败不误入瞬态', () => {
+  const t1 = normalizeFailureSignature({ verifyResult: { exitCode: 124, timedOut: true, tail: 'verify timed out after 300000ms (pid=4321)' } });
+  const t2 = normalizeFailureSignature({ verifyResult: { exitCode: 124, timedOut: true, tail: 'verify timed out after 30000ms (pid=9999)' } });
+  const sig = normalizeFailureSignature({ verifyResult: { ok: false, signal: 'SIGKILL', summary: 'worker killed by signal' } });
+  assert.ok(t1.signature && t2.signature && sig.signature, '结构化瞬态失败不得退化为空签名');
+  assert.equal(t1.signature, t2.signature, '不同耗时/pid 的超时归一为同一瞬态签名');
+  assert.match(t1.signature, /^verify:transient:.*timeout/, '超时归一为 verify:transient 稳定签名');
+  assert.match(sig.signature, /^verify:transient:.*sigkill/, '信号终止归一为可区分的瞬态签名');
+  assert.notEqual(t1.signature, sig.signature, '超时与信号终止签名必须可区分，不得误归为无关错误');
+  assert.match(t1.label, /瞬态/);
+
+  // 结构化优先：timedOut 为真时即使带失败用例/文本，也走瞬态签名（与控制器复跑判定同口径）。
+  const mix = normalizeFailureSignature({ verifyResult: { exitCode: 124, timedOut: true, failedTests: ['test/b.test.mjs'], tail: '✖ test/b.test.mjs' } });
+  assert.equal(mix.signature, t1.signature, 'timedOut 为真时结构化瞬态优先于失败用例文本签名');
+
+  // 抗误报回归：普通验证失败（断言文本 200 !== 401、测试名含 context window）不得误入瞬态签名。
+  const plain = normalizeFailureSignature({
+    verifyResult: { exitCode: 1, tail: '✖ test/auth.test.mjs\nExpected 200 !== 401\n✖ context window limit overflow test' },
+  });
+  assert.doesNotMatch(String(plain.signature), /transient/, '普通失败不因文本噪声误入瞬态签名');
+  assert.deepEqual(plain.cases, ['context window limit overflow test', 'test/auth.test.mjs']);
+});
+
+test('Spec §2.4 stall 唤醒：节点因验证瞬态超时停靠时，wake 签名与原因用瞬态签名而非无关文本', () => {
+  const now = 1_700_000_600_000;
+  const rootRun = { runId: 'dagrun-ts-0001', nodeId: ROOT_NODE, status: 'running', project: '/proj', planId: 'p-ts', publish: { nodes: {} } };
+  const ev = buildStallEvent({
+    runId: rootRun.runId, planId: rootRun.planId, project: '/proj', nodeId: 'n1', state: 'blocked',
+    since: now - 10 * 60_000, count: 1, error: 'verify-failed',
+    verifyResult: { exitCode: 124, timedOut: true, tail: 'verify timed out after 300000ms (pid=4321)' },
+  }, now, { rootRun });
+  assert.match(String(ev._wakeMeta.signature), /^verify:transient:.*timeout/);
+  assert.match(String(ev._wakeMeta.reason), /瞬态/);
+});
+
+test('Spec §2.4 连续同错判断：连续瞬态超时子 run 归一为同一签名并触发重复原因标注', () => {
+  const root = {
+    runId: 'dagrun-tsrec-0001', nodeId: ROOT_NODE, status: 'running', project: '/proj', planId: 'p-tsrec',
+    publish: {
+      nodes: {
+        a: {
+          state: 'gated', gateReason: 'verify-failed', gateAt: 2000,
+          verifyResult: { exitCode: 124, timedOut: true, tail: 'verify timed out after 300000ms' },
+        },
+      },
+    },
+  };
+  const children = [
+    { runId: 'dagrun-c1-11111111', rootRunId: root.runId, project: '/proj', planId: 'p-tsrec', nodeId: 'a', role: 'dev', generation: 1, attempt: 1, status: 'done', outcome: 'failed', verifyResult: { exitCode: 124, timedOut: true, tail: 'verify timed out after 300000ms (pid=4321)' } },
+    { runId: 'dagrun-c2-22222222', rootRunId: root.runId, project: '/proj', planId: 'p-tsrec', nodeId: 'a', role: 'dev', generation: 1, attempt: 2, status: 'done', outcome: 'failed', verifyResult: { exitCode: 124, timedOut: true, tail: 'verify timed out after 30000ms (pid=9999)' } },
+  ];
+  const ev = buildProgressEvent(root, { progress: [{ nodeId: 'a', from: 'dev', to: 'gated', at: 3000 }] }, { runs: [root, ...children] });
+  assert.match(JSON.parse(ev.detail).text, /重复原因（第 2 次）：verify 瞬态失败（timedOut）/, '连续瞬态超时跨不同 tail 文本仍判为同一错误');
+  assert.equal(ev._wakeMeta.signals[0].signature, 'verify:transient:timeout', '唤醒信号携带结构化瞬态签名，不漏传 timedOut 字段');
+});
+
+test('Spec §2.4 回归：先前 timeout 留在 node.tests 后出现独立 disk ENOSPC 错误，不得误记为 timeout 签名或连续同错', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'stall-stale-tests-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const wakeHistory = createWakeHistoryStore({ file: path.join(dir, 'wake-history.json') });
+
+  const t1 = 1_700_000_000_000;
+  const priorTimeoutChild = {
+    runId: 'dagrun-c1-11111111', rootRunId: 'dagrun-stale-0001', project: '/proj', planId: 'p-stale',
+    nodeId: 'a', role: 'dev', generation: 1, attempt: 1, status: 'done', outcome: 'failed',
+    verifyResult: { exitCode: 124, timedOut: true, tail: 'verify timed out after 300000ms (pid=4321)' },
+  };
+  // 第 1 次唤醒：节点确实因 verify timeout 被 gate
+  const rootTimeout = {
+    runId: 'dagrun-stale-0001', nodeId: ROOT_NODE, status: 'running', project: '/proj', planId: 'p-stale',
+    publish: {
+      nodes: {
+        a: {
+          state: 'gated', gateReason: 'verify-failed', gateAt: t1 - STALL_THRESHOLD_MS - 1,
+          tests: { exitCode: 124, timedOut: true, tail: 'verify timed out after 300000ms' },
+        },
+      },
+    },
+  };
+  const posted = [];
+  const sent = new Set();
+  const lastWoke = new Map();
+  const post = async ev => { posted.push(ev); return { event: posted.length }; };
+
+  await sweepDagStalls({ runs: [rootTimeout, priorTimeoutChild], post, sent, lastWoke, now: t1, wakeHistory });
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0]._wakeMeta.signature, 'verify:transient:timeout', '首次 timeout gate 仍归一为瞬态超时签名');
+
+  // 第 2 次唤醒（复活后跨冷却）：旧 node.tests（timeout）与旧 gateReason 仍在节点上，
+  // 但当前持续报错已是独立的磁盘 ENOSPC 错误。
+  const t2 = t1 + WAKE_COOLDOWN_MS + 1000;
+  const rootEnospc = {
+    runId: 'dagrun-stale-0001', nodeId: ROOT_NODE, status: 'running', project: '/proj', planId: 'p-stale',
+    publish: {
+      nodes: {
+        a: {
+          state: 'dev',
+          gateReason: 'verify-failed',
+          tests: { exitCode: 124, timedOut: true, tail: 'verify timed out after 300000ms' },
+          lastError: 'ENOSPC: no space left on device, write',
+          errorSince: t2 - STALL_THRESHOLD_MS - 1,
+          errorCount: 3,
+        },
+      },
+    },
+  };
+  const stalls = findDagStalls([rootEnospc], { now: t2 });
+  assert.equal(stalls.length, 1);
+  assert.equal(stalls[0].verifyResult, undefined, '具体非验证错误（ENOSPC）不得携带过期的 node.tests');
+
+  await sweepDagStalls({ runs: [rootEnospc, priorTimeoutChild], post, sent, lastWoke, now: t2, wakeHistory });
+  assert.equal(posted.length, 2);
+  const enospcEv = posted[1];
+  assert.notEqual(enospcEv._wakeMeta.signature, 'verify:transient:timeout', '独立 ENOSPC 错误不得沿用旧 timeout 签名');
+  assert.match(String(enospcEv._wakeMeta.signature), /^reason:.*enospc/);
+  assert.doesNotMatch(JSON.parse(enospcEv.detail).text, /重复原因/, '与前次 timeout 不同错误，不得误判为连续同错');
+  assert.equal(JSON.parse(enospcEv.detail).repeat, undefined);
+
+  // 第 3 次唤醒（再次 ENOSPC 跨冷却）：同为 ENOSPC 才触发连续同错（第 2 次）
+  const t3 = t2 + WAKE_COOLDOWN_MS + 1000;
+  const rootEnospcAgain = {
+    ...rootEnospc,
+    publish: {
+      nodes: {
+        a: {
+          ...rootEnospc.publish.nodes.a,
+          errorSince: t3 - STALL_THRESHOLD_MS - 1,
+          errorCount: 4,
+        },
+      },
+    },
+  };
+  await sweepDagStalls({ runs: [rootEnospcAgain, priorTimeoutChild], post, sent, lastWoke, now: t3, wakeHistory });
+  assert.equal(posted.length, 3);
+  assert.equal(posted[2]._wakeMeta.signature, enospcEv._wakeMeta.signature);
+  assert.match(JSON.parse(posted[2].detail).text, /重复原因（第 2 次）：.*ENOSPC/, '连续独立 ENOSPC 才触发第 2 次重复原因标注');
+});
+
 // ── #1139：integration-review 零登记 patchWait 满 5 分钟主干未推进即唤醒，冷却内不重复轰炸 ──
 test('#1139 findDagPatchWaitUnregistered 与 sweep：零登记 patchWait 满 5 分钟主干未推进即触发一次唤醒，冷却期内不重复轰炸，已登记补丁不误报', async () => {
   assert.equal(PATCH_WAIT_GRACE_MS, 5 * 60 * 1000);
