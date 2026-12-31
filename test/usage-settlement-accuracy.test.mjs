@@ -1338,7 +1338,12 @@ test('真机大轮次 P2 回归：1500 轮带运行目录快照与日志时稳�
 });
 
 test('前端界面改动范围守卫：public/ 与 mobile/ 仅允许已确认时区合同声明的 4 个文件变动', () => {
-  const allowed = new Set(['public/app.mjs', 'public/views.mjs', 'mobile/app/www/pages/core.mjs', 'mobile/app/www/shell.mjs']);
+  const allowed = new Set([
+    'public/app.mjs', 'public/views.mjs', 'mobile/app/www/pages/core.mjs', 'mobile/app/www/shell.mjs',
+    // 套餐余量（docs/2026-12-25-platform-balance-prd.md）新增或修改的界面文件；未暂存时 git 只列出新目录。
+    'public/admin-platform-models.mjs', 'public/styles.css', 'mobile/app/www/app.mjs', 'mobile/app/www/pages/admin.mjs', 'mobile/app/www/pages/admin.css',
+    'mobile/src/features/plan-quota/', 'mobile/src/features/plan-quota/index.mjs',
+  ]);
   const out = execFileSync('git', ['status', '--porcelain', '--', 'public', 'mobile'], { encoding: 'utf8' });
   const unexpected = out
     .split('\n')

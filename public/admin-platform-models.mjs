@@ -3,6 +3,7 @@
 import { el } from './views.mjs';
 import { formatModel } from './format.mjs';
 import { assignmentReason, modelChoiceOptions, runtimeValidationSummary } from '../mobile/src/core/admin.mjs';
+import { createPlanQuotaPanel } from '../mobile/src/features/plan-quota/index.mjs';
 export { assignmentReason };
 
 const TIERS = [['light', '便宜档'], ['standard', '中档'], ['heavy', '高档']];
@@ -75,6 +76,13 @@ export function initAdmin({ api, toast }) {
   let oneClick = { status: 'idle', result: null, error: '', marks: {}, before: null, run: 0, started: 0 };
 
   let renderedSignature = '';
+  // 套餐余量单独读取和刷新，失败不影响平台设置的读取与保存；网页同源请求必须带控制台标记。
+  const planQuota = createPlanQuotaPanel({
+    fetchQuota: refresh => api(`/api/plan-quota${refresh ? '?refresh=1' : ''}`, { headers: { 'x-console-request': '1' } }),
+    isVisible: () => !document.hidden && root.getClientRects().length > 0,
+    place: section => document.getElementById('admin-billing')?.before(section),
+    renderOptions: () => ({ toolNames: Object.fromEntries((data?.platforms || []).map(platform => [platform.id, platform.name])) }),
+  });
   const rerender = () => {
     if (!data) return;
     const nodes = render();
@@ -210,7 +218,7 @@ export function initAdmin({ api, toast }) {
   }
 
   function billingPanel() {
-    const panel = el('section', 'panel');
+    const panel = el('section', 'panel'); panel.id = 'admin-billing';
     panel.append(heading('平台计费方式', '按当前机器使用的账号选择'));
     const list = el('div', 'list');
     for (const platform of data.platforms) {
@@ -444,7 +452,7 @@ export function initAdmin({ api, toast }) {
   }
 
   function render() {
-    const nodes = [switchPanel(), sessionLimitPanel(), oneClickPanel(), platformPanel(), billingPanel(), rolesPanel(), routingPanel(), floorsPanel(), previewPanel(), el('div', 'note', '保存会改动真实调度配置：先自动备份，再更新执行者与分档规则；原有规则保留作兜底。正在运行的节点和已打开的会话不受影响。')];
+    const nodes = [switchPanel(), sessionLimitPanel(), oneClickPanel(), platformPanel(), ...[planQuota.element()].filter(Boolean), billingPanel(), rolesPanel(), routingPanel(), floorsPanel(), previewPanel(), el('div', 'note', '保存会改动真实调度配置：先自动备份，再更新执行者与分档规则；原有规则保留作兜底。正在运行的节点和已打开的会话不受影响。')];
     if (error) { const box = el('div', 'dialog-error', error); box.setAttribute('role', 'alert'); box.id = 'admin-error'; nodes.push(box); }
     nodes.push(actions());
     return nodes;
@@ -466,6 +474,7 @@ export function initAdmin({ api, toast }) {
   }
 
   async function load() {
+    void planQuota.open();
     try {
       const [next, limitData] = await Promise.all([api('/api/admin/platform-models'), api('/api/session-limit').catch(() => null)]);
       data = next; limit = limitData; limitDraft = limitData ? String(limitData.maxSessions) : '';
@@ -474,7 +483,7 @@ export function initAdmin({ api, toast }) {
     catch (failure) { renderedSignature = ''; root.replaceChildren(el('div', 'dialog-error', `读取失败：${failure.message}`)); }
   }
 
-  return { load, loaded: () => Boolean(data) };
+  return { load, loaded: () => Boolean(data), onShow: () => { void planQuota.open(); } };
 }
 
 // 建议与当前草稿逐格对比：返回 { 'platforms.<id>.<tier>' | 'roles.<role>.<side>' | 'sessions.<kind>.<field>': { changed, was, why } }。

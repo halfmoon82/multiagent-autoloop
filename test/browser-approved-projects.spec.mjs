@@ -10,7 +10,7 @@ import path from 'node:path';
 import { chromium } from '@playwright/test';
 import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
-import { close, fakeHub, json, listen } from './helpers.mjs';
+import { close, fakeHub, json, listen, noPlanQuota } from './helpers.mjs';
 
 delete process.env.AGENT_AUTOLOOP_HOME;
 
@@ -107,6 +107,7 @@ const hub = await fakeHub((req, res) => json(res, {
 }));
 
 const server = createConsoleServer({
+  planQuota: noPlanQuota,
   hubUrl: hub.url,
   ownerKey: 'owner-secret',
   host: '127.0.0.1',

@@ -108,7 +108,7 @@ export function normalizeBaseUrl(raw, { allowLocalHttp = true, allowPrivateLanHt
 // 不代理任意 URL；设备授权管理（/api/devices）只对网页管理后台开放，绝不出现在这里。
 export const MOBILE_API_KEYS = Object.freeze([
   'state', 'projects', 'rules', 'dag-runs', 'archive', 'closeouts', 'detours', 'serial-progress', 'project-usage',
-  'sessions', 'session-archives',
+  'sessions', 'session-archives', 'plan-quota',
 ]);
 
 export function mobileSessionUrl(base) { return new URL('/api/mobile/session', base).toString(); }
@@ -644,6 +644,7 @@ export function createMobileClient({ base, state = new ShellState(), tokenStore 
       if (timeZone && (key === 'state' || key === 'project-usage')) {
         url += `?timeZone=${encodeURIComponent(timeZone)}`;
       }
+      if (key === 'plan-quota' && options?.refresh === true) url += '?refresh=1';
       const token = await tokenStore.get();
       if (!token) throw new MobileShellError('DEVICE_NOT_BOUND', '尚未绑定设备，请先扫码绑定');
       return request(url, { token });

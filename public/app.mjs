@@ -928,7 +928,7 @@ const devicesApi = async (path, options) => {
 function showView(name) {
   const prevView = state.view;
   state.view = name;
-  if (name === 'admin' && !admin.loaded()) admin.load();
+  if (name === 'admin') { if (admin.loaded()) admin.onShow(); else admin.load(); }
   if (name === 'sessions') { sessionPlugins.load(); if (!state.sessionPlatforms.length) loadSessionPlatforms(); }
   document.querySelectorAll('.view').forEach(view => { view.hidden = view.id !== `view-${name}`; });
   if (name === 'devices' && devices) devices.onShow();
@@ -1010,6 +1010,7 @@ document.querySelectorAll('.admin-subnav a[data-admin-pane]').forEach(link => li
     if (active) item.setAttribute('aria-current', 'page'); else item.removeAttribute('aria-current');
     $(item.dataset.adminPane).hidden = !active;
   });
+  if (link.dataset.adminPane === 'admin-platform-models' && admin.loaded()) admin.onShow();
 }));
 // 软件更新：「交给会话处理」预选本控制台仓库项目 + 普通会话，预填 GitHub 地址与更新命令；不自动创建。
 const hubUpdateCheck = mountHubUpdateCheck({ api: updateApi, host: $('hub-update-result'), button: $('hub-update-check'), badge: $('hub-update-badge'),

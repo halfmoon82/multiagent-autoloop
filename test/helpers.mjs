@@ -49,3 +49,6 @@ export function fixtureProbe(state = {}) {
     configuredModel: 'configuredModel' in state ? state.configuredModel : defaultModelOf(agent || {}),
   });
 }
+
+// 会打开管理后台、又沿用本机真实 HOME 的浏览器回归用：不读本机套餐账号，也不向真实服务商查询余量。
+export const noPlanQuota = { snapshot: async () => ({ generatedAt: new Date().toISOString(), accounts: [] }) };

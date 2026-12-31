@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from '@playwright/test';
 import { createConsoleServer } from '../src/server.mjs';
-import { fakeHub, json, listen, close } from './helpers.mjs';
+import { fakeHub, json, listen, close, noPlanQuota } from './helpers.mjs';
 
 const root = mkdtempSync(path.join(tmpdir(), 'console-restart-data-'));
 const profile = mkdtempSync(path.join(tmpdir(), 'console-restart-profile-'));
@@ -13,7 +13,7 @@ writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ rules: [] }));
 const snapshot = { seq: 1, totals: {}, spending: { today: {} }, cards: [], agents: [], channels: [], lines: [], runs: [], timers: [] };
 const hub = await fakeHub((req, res) => json(res, req.url.startsWith('/v1/state') ? snapshot : {}));
 const sessions = { async list() { return []; }, async listArchived() { return []; }, async restoreFromHub() {}, dispose() {} };
-const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'k', rulesFile: path.join(root, 'rules.json'), root, projectRoots: [], serviceRestart: null }, sessions);
+const server = createConsoleServer({ planQuota: noPlanQuota, hubUrl: hub.url, ownerKey: 'k', rulesFile: path.join(root, 'rules.json'), root, projectRoots: [], serviceRestart: null }, sessions);
 const url = await listen(server);
 
 // 路由脚本：POST 结果与随后的读回序列（'drop' = 模拟控制台重启期间断连）。

@@ -379,10 +379,11 @@ function boot() {
         allowPrivateLanHttp: Boolean(peerMeta?.peerId), // 已绑定 peerId 的局域网应用内通道端点才放行私网 http
       }); // 内部强制 HTTPS / 站点根校验
       const origApi = rawClient.api.bind(rawClient);
-      rawClient.api = async key => {
+      rawClient.api = async (key, options) => {
         const epochAtStart = mobileCardEpoch;
         try {
-          const data = await origApi(key);
+          // 只透传套餐余量的手动刷新参数，其余只读接口保持原有请求形态。
+          const data = await origApi(key, key === 'plan-quota' ? options : undefined);
           if (state.canShowMain()) hasInitialContent = true;
           if (key === 'state' && data && typeof data === 'object') {
             activeMobileTodosError = '';

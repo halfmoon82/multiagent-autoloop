@@ -113,6 +113,7 @@ import {
   SOURCE_AUDIT_DIRECTIONS,
   summarizeOptChainProgress,
 } from './opt-chain.mjs';
+import { createPlanQuotaService } from './plan-quota.mjs';
 import { createOptChainSweeper, readOptChainState } from './opt-chain-sweep.mjs';
 import { createConsoleReviewDispatch } from './pr-review-sweep.mjs';
 import { reconcileSessionCloseoutRule } from './session-closeout.mjs';
@@ -242,7 +243,7 @@ const MOBILE_API_ALLOWLIST = new Map([
   ['dag-runs', '/api/dag-runs'], ['archive', '/api/archive'], ['closeouts', '/api/closeouts'],
   ['sessions', '/api/scheduling-sessions'], ['session-archives', '/api/session-archives'],
   ['detours', '/api/detours'], ['serial-progress', '/api/serial-progress'], ['project-usage', '/api/project-usage'],
-  ['source-audits', '/api/source-audits'], ['artifacts', '/api/artifacts'],
+  ['source-audits', '/api/source-audits'], ['artifacts', '/api/artifacts'], ['plan-quota', '/api/plan-quota'],
 ]);
 // 移动端静态资源内容 hash 长缓存：版本 = 全部移动端文件内容的 sha256 前 16 位。
 // 入口文档仍 no-store，并把本地 css/mjs 引用与模块 import 改写成带 ?v=<版本>；URL 版本与当前内容一致才发 immutable，
@@ -445,6 +446,21 @@ function speechCaller(config, req) {
   if (origin && !originAllowed(origin, req.headers.host, config.publicHost)) throw new RequestError(403, '拒绝跨站操作');
   if (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site'])) throw new RequestError(403, '拒绝跨站操作');
   return WEB_SPEECH_KEY;
+}
+// 套餐余量读取权限：已配对设备（x-device-token）或同源网页控制台（x-console-request）。
+// 带了设备令牌就只认令牌，不退回网页通道；任何不满足一律 401，不给余量数据。
+function planQuotaAuthorized(config, req) {
+  const token = req.headers['x-device-token'];
+  if (token !== undefined) return typeof token === 'string' && Boolean(config.deviceAuth?.isAuthorizedToken(token));
+  if (req.headers['x-console-request'] !== '1') return false;
+  const origin = req.headers.origin;
+  if (origin && !originAllowed(origin, req.headers.host, config.publicHost)) return false;
+  return !req.headers['sec-fetch-site'] || ['same-origin', 'none'].includes(req.headers['sec-fetch-site']);
+}
+async function handlePlanQuota(config, req, res, url) {
+  if (!planQuotaAuthorized(config, req)) return jsonResponse(res, 401, { error: { code: 'unauthorized', message: '设备未授权或授权已失效，请重新绑定' } });
+  requireSecureTransport(req);
+  return jsonResponse(res, 200, await config.planQuota.snapshot({ refresh: url.searchParams.get('refresh') === '1' }));
 }
 // 只读：转写工具是否可用；不回传路径等细节。
 function handleSpeechStatus(config, req, res) {
@@ -2312,6 +2328,7 @@ async function handleApi(config, req, res, url) {
       todayBackfillPending: settled.backfillPending,
     }));
   }
+  if (req.method === 'GET' && url.pathname === '/api/plan-quota') return handlePlanQuota(config, req, res, url);
   if (req.method === 'GET' && url.pathname === '/api/closeouts') return jsonResponse(res, 200, { closeouts: readCloseouts(config.root) });
   if (req.method === 'GET' && url.pathname === '/api/devices') {
     if (!config.deviceAuth) throw new RequestError(503, '设备授权通道不可用（未配置数据目录）');
@@ -2587,6 +2604,7 @@ async function handleApi(config, req, res, url) {
       const mapped = new URL(target, 'http://localhost');
       if (relayMatch[1] === 'state' && url.searchParams.has('before')) mapped.searchParams.set('before', url.searchParams.get('before'));
       if (['state', 'project-usage'].includes(relayMatch[1]) && url.searchParams.has('timeZone')) mapped.searchParams.set('timeZone', url.searchParams.get('timeZone'));
+      if (relayMatch[1] === 'plan-quota' && url.searchParams.get('refresh') === '1') mapped.searchParams.set('refresh', '1');
       if (relayMatch[1] === 'sessions' && url.searchParams.has('id')) mapped.searchParams.set('id', url.searchParams.get('id'));
       if (relayMatch[1] === 'session-archives') {
         if (url.searchParams.has('id')) mapped.searchParams.set('id', url.searchParams.get('id'));
@@ -3417,7 +3435,9 @@ export function createConsoleServer(config, schedulingSessions) {
   const baseConfig = { ...config, sessionPlugins, designConfirm, sessionDecisions, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache, usageProjector, archiveUsageProjector, hubSnapshot, hubCardReaders, hubSnapshotPrecomputed: () => hubSnapshotPrecomputed };
   const cardRouting = config.cardRouting === false ? null : (config.cardRouting || getCardRouting(baseConfig));
   const vpnController = createConsoleVpnController(configRef);
-  config = { ...baseConfig, cardRouting, _vpnController: vpnController, hubCardReadKey: Symbol() };
+  // 套餐余量：每台控制台一个实例，缓存与单飞在所有客户端之间共用。
+  const planQuota = config.planQuota || createPlanQuotaService({ root: config.root || null, rulesFile: config.rulesFile || null });
+  config = { ...baseConfig, planQuota, cardRouting, _vpnController: vpnController, hubCardReadKey: Symbol() };
   configRef.current = config;
   const server = http.createServer(async (req, res) => {
     if (req.headers['x-app-vpn-forward'] !== undefined) {

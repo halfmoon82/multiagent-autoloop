@@ -20,6 +20,8 @@ export const LIMIT_PROMPTS = Object.freeze({
   retry: '重试',
   defaults: limit => `默认 ${limit.default} 个 · 允许 ${limit.min}–${limit.max}`,
 });
+// 套餐余量块（与网页共用 src/features/plan-quota）：随平台分区创建，重新加载分区时先停掉旧的定时刷新。
+let planQuota = null;
 const loadModel = () => import('../src/core/index.mjs');
 
 /** 页面挂载点。ctx.hooks.admin 可由后续节点补 loader(paneId, host)：返回 Promise，resolve 即视为已加载。 */
@@ -75,6 +77,7 @@ export function mount(ctx) {
       if (active) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
     }
     if (!loaded.has(pane)) void load(pane);
+    else if (pane === 'admin-pane-platform') void planQuota?.open();
   };
   for (const link of root.querySelectorAll('[data-admin-pane]')) {
     link.addEventListener('click', event => { event.preventDefault(); showPane(link.dataset.adminPane); });
@@ -85,7 +88,7 @@ export function mount(ctx) {
     ...(hooks.admin || {}),
     loaded: pane => loaded.has(pane || current()),
     showPane,
-    onShow: () => { const pane = current(); if (!loaded.has(pane)) void load(pane); },
+    onShow: () => { const pane = current(); if (!loaded.has(pane)) void load(pane); else if (pane === 'admin-pane-platform') void planQuota?.open(); },
   };
 }
 
@@ -375,6 +378,15 @@ async function loadPlatform(ctx, model, host) {
     catch (failure) { limitError = String(failure?.message || LIMIT_PROMPTS.unreachable); }
   };
   await loadLimit();
+  const { createPlanQuotaPanel } = await import('../src/features/plan-quota/index.mjs');
+  planQuota?.dispose();
+  const quota = planQuota = createPlanQuotaPanel({
+    fetchQuota: refresh => ctx.client.api('plan-quota', { refresh }),
+    isVisible: () => !document.hidden && host.getClientRects().length > 0,
+    place: section => host.querySelector('[data-admin-billing]')?.before(section),
+    renderOptions: () => ({ className: 'card', headingTag: 'h3', toolNames: Object.fromEntries(page.platforms.map(platform => [platform.id, platform.name])) }),
+    sourceKey: () => ctx.client?.origin || '',
+  });
 
   const rerender = () => host.replaceChildren(...render());
   const change = mutate => { mutate(draft); error = ''; notice = ''; confirming = false; rerender(); };
@@ -478,7 +490,9 @@ async function loadPlatform(ctx, model, host) {
     }
     nodes.push(plat);
 
+    if (quota.element()) nodes.push(quota.element());
     const billing = el('section', 'card');
+    billing.dataset.adminBilling = '';
     billing.append(el('h3', '', '平台计费方式'), el('p', 'hint', '按当前机器使用的账号选择'));
     for (const platform of page.platforms) {
       billing.append(field(platform.name, select([['unknown', '尚未设置'], ['subscription', '套餐'], ['pay-as-you-go', '按量计费']],
@@ -578,6 +592,7 @@ async function loadPlatform(ctx, model, host) {
       saving = false;
       confirming = false;
       notice = `已保存，备份 ${result?.backup || '无'}`;
+      void quota.open();
       try { raw = await write.getPlatformModels(); page = model.buildAdminPlatformPage(raw); draft = page.draft; } catch { /* 已保存成功；刷新失败不丢提示 */ }
       rerender();
     } catch (failure) {
@@ -589,4 +604,5 @@ async function loadPlatform(ctx, model, host) {
   }
 
   rerender();
+  void quota.open();
 }

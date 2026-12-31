@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from '@playwright/test';
 import { createConsoleServer } from '../src/server.mjs';
-import { fakeHub, json, listen, close } from './helpers.mjs';
+import { fakeHub, json, listen, close, noPlanQuota } from './helpers.mjs';
 
 const tmp = prefix => realpathSync(mkdtempSync(path.join(tmpdir(), prefix)));
 const root = tmp('upd-data-');
@@ -36,7 +36,7 @@ const updateFetch = async url => {
   if (String(url).includes('KKKKhazix')) return { ok: true, json: async () => [rel(mode === 'new' ? 'v2.0.0' : 'v1.0.0')] };
   return { ok: true, json: async () => (mode === 'new' ? [rel('v999.0.0'), rel('app-v999.0.0')] : [rel('v0.0.1')]) };
 };
-const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'k', rulesFile: path.join(root, 'rules.json'), root, projectRoots: [projectsRoot], projectsRoot, projectCreateGh: fakeGh, updateFetch }, sessions);
+const server = createConsoleServer({ planQuota: noPlanQuota, hubUrl: hub.url, ownerKey: 'k', rulesFile: path.join(root, 'rules.json'), root, projectRoots: [projectsRoot], projectsRoot, projectCreateGh: fakeGh, updateFetch }, sessions);
 const url = await listen(server);
 let context;
 try {
