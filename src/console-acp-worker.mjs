@@ -553,6 +553,7 @@ export class ConsoleWorkerRequests {
       }
     }
     if (scheduling) prompt += '\n【Hub 回执传输格式】agent-autoloop 开始和结束代码围栏必须各自独立占一行，前后使用换行。events[].detail 必须是文字；结构化动作先 JSON.stringify 成 JSON 字符串，不能直接放对象。只回传已经获授权的动作，不扩大执行授权。禁止在调度轮回执中设置 timers / later 定时复查闹钟（由控制台 0 Token 巡检事件驱动唤醒）。禁止单次或循环 sleep/轮询干等超过 4 分钟；超时未完成按既有回执如实报告进度与未决项（不新设 timers/later）。';
+    if (scheduling) prompt += '\n【进度汇报】普通进度、已完成事项和无待决项只写会话正文，不要放进 notice 或 ask；需要跟踪的未解决工程异常按既有 notice 契约留痕。';
     const prChain = !scheduling && Boolean(body.prChain || prior?.prChain || isPrChainTurn({ rule: body.rule, prompt: body.prompt }));
     if (prChain) prompt += '\n【PR 审阅链回执约束】禁止在回执中设置 timers / later 定时复查闹钟（PR 审阅与返工闭环由控制台 0 Token 巡检事件驱动；确需人工介入或被阻塞时直接输出对应结论首行）。禁止 sleep/轮询干等超过 4 分钟；超时未就绪按既有结论首行如实返回当前状态或阻塞，不写 waiting 回执。';
     let coldHandoff = false;

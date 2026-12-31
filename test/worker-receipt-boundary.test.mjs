@@ -44,6 +44,7 @@ test('scheduling worker gets exact upstream receipt transport instructions', asy
   const { launch } = await workerReply(t, 'done');
   assert.match(launch.prompt, /detail.*JSON\.stringify/);
   assert.match(launch.prompt, /agent-autoloop.*独立.*行/);
+  assert.match(launch.prompt, /进度.*正文.*不要.*notice/);
   assert.match(launch.prompt, /Read approved fixture only/);
   assert.equal((await workerReply(t, 'done', false)).launch.prompt, 'Read approved fixture only');
 });

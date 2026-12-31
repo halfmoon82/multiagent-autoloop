@@ -74,6 +74,17 @@ export function isHubFailureNoticeCard(card = {}) {
   return !NON_EXHAUSTED_GATES.some(([, words]) => hit(lower, words));
 }
 
+function isSchedulingProgressNotice(card = {}) {
+  if (card.kind !== 'notice' || isReescalatedCard(card) || isFallbackPresentedCard(card) || realDecisionOptions(card).length) return false;
+  if (!/^scheduling:/i.test(String(card.lane || ''))) return false;
+  const title = String(card.title || '').trim();
+  const text = String(card.text || '');
+  const content = `${title}\n${text}`;
+  if (/[?？]|需要|请主人|请用户|等待.{0,6}(?:主人|用户)|仍有|未恢复|丢失|失败|报错|漏洞|泄露|损坏|预算|超支|欠费|支付|扣费|账单|购买/.test(content)) return false;
+  if (isExhaustedEscalation(card) || NON_EXHAUSTED_GATES.some(([gate, words]) => gate !== 'finance' && hit(content.toLowerCase(), words))) return false;
+  return /^(?:无(?:新)?待决项|.{1,32}已(?:复原|合并|建并派单))$/i.test(title);
+}
+
 export function isExhaustedEscalation(card = {}) {
   if (!card || typeof card !== 'object') return false;
   if (isHubFailureNoticeCard(card)) return false;
@@ -302,6 +313,9 @@ function ruleDecision(card, features, rules, context = {}) {
   // 1) isHubFailureNoticeCard → scheduler 自愈
   if (isHubFailureNoticeCard(card)) {
     return decision('scheduler', { autoRoute: true, confidence: 0.95, reasons: ['Hub 失败/停止通知卡转调度自愈'] });
+  }
+  if (isSchedulingProgressNotice(card)) {
+    return decision('scheduler', { autoRoute: true, confidence: 0.95, reasons: ['调度进度通知转回调度'] });
   }
 
   const hits = features.hardGateHits;

@@ -10,6 +10,31 @@ import { createCardDelegateStore } from '../src/card-delegate.mjs';
 const card = (title, text = '', extra = {}) => ({ id: 1, state: 'open', title, text, options: ['是', '否'], project: '/demo', ...extra });
 const ctx = (extra = {}) => ({ rules: DEFAULT_RULES, ruleVersion: 'v1', mode: 'active', ...extra });
 
+test('调度会话的无待决进度通知交回调度，真正需要人工决策的通知保留', () => {
+  const base = { kind: 'notice', lane: 'scheduling:fixture', rule: '调度会话执行', options: [] };
+  for (const [title, text] of [
+    ['无新待决项', '本轮无需主人裁定的新决策卡；后续节点由控制器自动推进。'],
+    ['主工作区已复原', '临时计划文件曾覆盖本地修改，已从 git 恢复，状态与前一轮一致。'],
+    ['第七批 DAG 链已建并派单', '保留 8.82 美元付费测试；首节点已进入 dev 派发。'],
+    ['PR #250 已合并', '独立审阅未发现 P0–P2，已合并进 main。'],
+  ]) {
+    const d = routeCard(card(title, text, base), ctx());
+    assert.equal(d.route, 'scheduler', title);
+    assert.equal(d.autoRoute, true, title);
+  }
+  for (const [title, text] of [
+    ['预算已用完', '需要主人批准增加预算才能继续。'],
+    ['主工作区已复原', '仍有未恢复的本地修改，请主人确认是否丢失。'],
+    ['需要登录', '请提供验证码。'],
+    ['主工作区已复原', '个人隐私内容意外进入公开日志。'],
+    ['PR #250 已合并', '凭据泄露到公开仓库。'],
+  ]) {
+    assert.notEqual(routeCard(card(title, text, base), ctx()).route, 'scheduler', title);
+  }
+  assert.notEqual(routeCard(card('无新待决项', '后续节点自动推进。', { ...base, fallbackPresented: true }), ctx()).route, 'scheduler');
+  assert.notEqual(routeCard(card('无新待决项', '后续节点自动推进。', { ...base, sourceCardId: 1 }), ctx()).route, 'scheduler');
+});
+
 for (const options of [[], ['先构建', '先测试']]) {
   test(`合格工程卡未退回时仍可见（${options.length} 个选项）`, () => {
     const c = card('构建与测试顺序确认', '当前构建报错，需要安排测试。', { options });
