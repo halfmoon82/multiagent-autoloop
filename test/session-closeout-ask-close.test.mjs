@@ -170,6 +170,10 @@ test('网页与 App 的收口完成卡：待选两颗按钮、同文案；已选
   const [appCard] = app.closeoutAskNodes({ status: 'pending' }, choice => picks.push(choice));
   const buttons = collect(appCard, el => String(el?.attrs?.['data-action'] || '').startsWith('closeout-'));
   assert.equal(buttons.length, 2);
+  // 「关闭会话」需二次确认：第一次点只改成「确认关闭」不提交，再点一次才提交。
+  buttons[0].click();
+  assert.equal(buttons[0].textContent, '确认关闭');
+  assert.deepEqual(picks, []);
   buttons[0].click(); buttons[1].click();
   assert.deepEqual(picks, ['closeout-close', 'closeout-keep']);
   assert.deepEqual(app.closeoutAskNodes({ status: 'keep' }, () => {}), []);
@@ -180,4 +184,13 @@ test('设计标记落在验证器要求的文件里', () => {
   const read = rel => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
   for (const rel of ['public/views.mjs', 'mobile/app/www/pages/sessions.mjs']) assert.ok(read(rel).includes('design:closeout-ask-close-card'), rel);
   for (const id of ['keep', 'no-auto']) assert.ok(read('src/session-closeout.mjs').includes(`design:closeout-ask-close-${id}`), id);
+});
+
+test('关闭/归档会话的二次确认文案：空闲说明可再查看，运行中区分中台继续与本机停止', async () => {
+  const web = await import('../public/views.mjs');
+  assert.match(web.closeSessionConfirmText(null), /已归档与历史/);
+  assert.match(web.closeSessionConfirmText({ status: 'idle' }), /之后仍可查看或继续/);
+  assert.match(web.closeSessionConfirmText({ status: 'running' }), /正在运行的一轮会被立即停止/);
+  assert.match(web.closeSessionConfirmText({ status: 'running', hubSubject: 'scheduling:x' }), /中台正在跑的这一轮会继续/);
+  assert.match(web.CLOSEOUT_CONFIRM_TEXT, /确认关闭本会话/);
 });

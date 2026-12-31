@@ -593,14 +593,20 @@ export const UPGRADE_TEXT = Object.freeze({
 // design:closeout-ask-close-keep 选保留后卡收起；design:closeout-ask-close-no-auto 关闭只由主人点出。
 export const CLOSEOUT_ASK_TEXT = Object.freeze({
   title: '收口已完成，是否关闭本会话',
-  close: '关闭会话', keep: '保留',
+  close: '关闭会话', confirmClose: '确认关闭', keep: '保留',
   failed: reason => `没能关闭会话：${reason}。卡片保持待选，你可以稍后再点。`,
 });
 export function closeoutAskNodes(ask, onChoose) {
   if (!ask || typeof ask !== 'object' || ask.status !== 'pending') return [];
   const close = node('button', { type: 'button', className: 'sessions-design-btn primary', text: CLOSEOUT_ASK_TEXT.close, attrs: { 'data-action': 'closeout-close' } });
   const keep = node('button', { type: 'button', className: 'sessions-design-btn', text: CLOSEOUT_ASK_TEXT.keep, attrs: { 'data-action': 'closeout-keep' } });
-  close.addEventListener('click', event => { event?.stopPropagation?.(); onChoose?.('closeout-close'); });
+  // 关闭会话需二次确认：第一次点只把按钮改成「确认关闭」，再点一次才提交。
+  let closeArmed = false;
+  close.addEventListener('click', event => {
+    event?.stopPropagation?.();
+    if (!closeArmed) { closeArmed = true; close.textContent = CLOSEOUT_ASK_TEXT.confirmClose; close.dataset.confirm = '1'; return; }
+    onChoose?.('closeout-close');
+  });
   keep.addEventListener('click', event => { event?.stopPropagation?.(); onChoose?.('closeout-keep'); });
   const nodes = [node('div', { className: 'sessions-permission-card sessions-closeout-ask-card', attrs: { role: 'alert', 'data-closeout-ask': 'pending' } }, [
     node('strong', { className: 'sessions-permission-title', text: CLOSEOUT_ASK_TEXT.title }),
@@ -1779,7 +1785,7 @@ export function mount(ctx) {
     }
   }
 
-  // 会话行：左滑露出「关闭」→ 点一次即归档，不再二次确认。滑动中不触发点击进入。
+  // 会话行：左滑露出「关闭」→ 二次确认（点一次变「确认关闭」，再点一次才归档）。滑动中不触发点击进入。
   let openSwipeRow = null;
   let activeRowGestures = 0; // 正在进行的行内手势数（pointerdown 起、pointerup/cancel 止）
   // 列表是否正被主人操作：有展开的左滑行、处于二次确认态、或手指还按在某行上。供自动刷新判断是否让路。
@@ -1855,6 +1861,10 @@ export function mount(ctx) {
     closeBtn.addEventListener('click', event => {
       event.stopPropagation();
       if (closeBtn.disabled) return;
+      // 二次确认：第一次点「关闭」只进入确认态（按钮变「确认关闭」），再点一次才提交；划走/失败回到初始态。
+      const step = closeConfirm.press();
+      if (step === 'arm') { closeBtn.textContent = closeConfirm.label; closeBtn.dataset.confirm = '1'; return; }
+      if (step !== 'submit') return;
       void closeSessionRow(item, closeBtn, errorLine, collapse);
     });
 
