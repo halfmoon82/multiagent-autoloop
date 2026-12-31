@@ -485,6 +485,8 @@ test('生成规则与路由契约：生成的事件类型 == 路由解析出的�
   assert.equal(review.cwd, '/w/wealth');
   assert.equal(review.to, 'claude');
   assert.equal(rework.to, 'codex');
+  assert.equal(review.parallel, 2, '生成的审阅规则带 parallel：不同 PR 可并行，同 PR 仍串行');
+  assert.equal(rework.parallel, 2, '生成的返工规则带 parallel');
   const route = resolvePrRoute([review, rework], '/w/wealth');
   assert.equal(route.reviewType, prChainEventType('/w/wealth', 'review'));
   assert.equal(route.reworkType, prChainEventType('/w/wealth', 'rework'));
