@@ -280,6 +280,7 @@ export function buildSessionWiring({
   proxyInfo = null,
   baseEnv = process.env,
   healthTimeoutMs = 800,
+  mcpScriptPath = null,
 } = {}) {
   const normalizedHost = String(host || '').toLowerCase().trim();
   const isSupported = SUPPORTED_HOSTS.includes(normalizedHost);
@@ -391,7 +392,8 @@ export function buildSessionWiring({
   if (normalizedHost === HOST_CODEX) {
     try {
       const origin = proxyInfo?.proxyUrl?.replace(/\/+$/, '') || `http://${proxyInfo?.host || '127.0.0.1'}:${portNum}`;
-      const result = buildCodexHomeConfig({ env: baseEnv, proxyOrigin: origin, sessionId: sessionIdOut });
+      const mcpServer = mcpScriptPath ? { command: process.execPath, args: [mcpScriptPath], env: { BILI_MCP_PROXY: origin } } : null;
+      const result = buildCodexHomeConfig({ env: baseEnv, proxyOrigin: origin, sessionId: sessionIdOut, mcpServer });
       codexUpstream = result.upstream;
       codexConfig = result.config;
       env.OPENAI_BASE_URL = env.OPENAI_API_BASE = result.wrapped;

@@ -1557,6 +1557,8 @@ export function createSessionPluginService({
 
   // ─── billion-context 运行时插件生命周期（Spec §2.2 / §3 / §4）─────────────
   const bcPluginDir = billionContextPluginDir || resolvePluginDir(root ? { ...env, AGENT_AUTOLOOP_HOME: root } : env);
+  // Codex 的 bili MCP 工具面脚本（billion-context 包自带）；存在才接，缺包不阻断接线。
+  const bcMcpScriptPath = path.join(bcPluginDir, 'node_modules', 'billion-context', 'dist', 'mcp.js');
   let bcProxyManager = billionContextProxyManager || null;
   let bcExitHandler = null;
   let bcClosePromise = null;
@@ -1625,6 +1627,7 @@ export function createSessionPluginService({
       proxyInfo: { ...bcProxyInfo(manager), sessionId },
       baseEnv,
       healthTimeoutMs,
+      mcpScriptPath: existsSync(bcMcpScriptPath) ? bcMcpScriptPath : null,
     });
     return {
       ...wiring,
@@ -1685,6 +1688,7 @@ export function createSessionPluginService({
       const wiring = await prepareSessionWiring({
         ...input, config, proxyHealth,
         proxyInfo: { ...bcProxyInfo(manager), sessionId: input.sessionId },
+        mcpScriptPath: existsSync(bcMcpScriptPath) ? bcMcpScriptPath : null,
       });
       if (wiring.close) {
         const closeRelay = wiring.close;
