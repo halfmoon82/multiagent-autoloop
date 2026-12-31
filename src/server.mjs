@@ -12,6 +12,7 @@ import { readRuleOptionsAsync, saveRule, RuleError, defaultCheck } from './rules
 import { readPlatformModelsAsync, applyPlatformModels, discoverPlatforms, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE, refreshConsoleAcpPlugin } from './platform-models.mjs';
 import { ArchiveError, ARCHIVE_STAMP, ARCHIVE_SEARCH_SUMMARY, archiveSearchSummary, archiveTranscriptCount, isArchiveId, resumeArchivedSession, toArchiveSummary } from './session-archive.mjs';
 import { loadPolicy } from './detour-policy.mjs';
+import { createPlanQuotaService } from './plan-quota.mjs';
 import { modelLabels } from './models.mjs';
 import {
   SchedulingSessionManager,
@@ -243,6 +244,7 @@ const MOBILE_API_ALLOWLIST = new Map([
   ['sessions', '/api/scheduling-sessions'], ['session-archives', '/api/session-archives'],
   ['detours', '/api/detours'], ['serial-progress', '/api/serial-progress'], ['project-usage', '/api/project-usage'],
   ['source-audits', '/api/source-audits'], ['artifacts', '/api/artifacts'],
+  ['plan-quota', '/api/plan-quota'],
 ]);
 // 移动端静态资源内容 hash 长缓存：版本 = 全部移动端文件内容的 sha256 前 16 位。
 // 入口文档仍 no-store，并把本地 css/mjs 引用与模块 import 改写成带 ?v=<版本>；URL 版本与当前内容一致才发 immutable，
@@ -445,6 +447,25 @@ function speechCaller(config, req) {
   if (origin && !originAllowed(origin, req.headers.host, config.publicHost)) throw new RequestError(403, '拒绝跨站操作');
   if (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site'])) throw new RequestError(403, '拒绝跨站操作');
   return WEB_SPEECH_KEY;
+}
+// 套餐额度服务：同一 config 复用一份（缓存与单飞才有效）；测试可注入 config.planQuota。
+const planQuotaServices = new WeakMap();
+function planQuota(config) {
+  if (config.planQuota) return config.planQuota;
+  let service = planQuotaServices.get(config);
+  if (!service) { service = createPlanQuotaService(config); planQuotaServices.set(config, service); }
+  return service;
+}
+// 套餐额度只读：设备令牌走设备授权（无效即 401，不退回网页通道）；
+// 无令牌的是网页控制台，须同时满足同源与控制台请求标记，任一不满足都是 401（不是 403）。
+// 鉴权全部通过后才要求 HTTPS。
+function planQuotaCaller(config, req) {
+  if (req.headers['x-device-token'] !== undefined) { requireMobileDevice(req, config); return requireSecureTransport(req); }
+  if (req.headers['x-console-request'] !== '1') throw new RequestError(401, '设备未授权或授权已失效，请重新绑定');
+  const origin = req.headers.origin;
+  if (origin && !originAllowed(origin, req.headers.host, config.publicHost)) throw new RequestError(401, '设备未授权或授权已失效，请重新绑定');
+  if (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site'])) throw new RequestError(401, '设备未授权或授权已失效，请重新绑定');
+  requireSecureTransport(req);
 }
 // 只读：转写工具是否可用；不回传路径等细节。
 function handleSpeechStatus(config, req, res) {
@@ -1906,6 +1927,16 @@ async function handleApi(config, req, res, url) {
     if (operationId) return jsonResponse(res, 200, publicRestart(await restart.status(operationId)));
     return jsonResponse(res, 200, { supported: true, active: publicRestart(await restart.active()) });
   }
+  // 套餐额度快照：鉴权必须先于任何查询（未授权的请求绝不去连服务商）。
+  if (req.method === 'GET' && url.pathname === '/api/plan-quota') {
+    try { planQuotaCaller(config, req); }
+    catch (error) {
+      if (!(error instanceof RequestError)) throw error;
+      return jsonResponse(res, 401, { error: { code: 'unauthorized', message: error.message } });
+    }
+    const snapshot = await planQuota(config).snapshot({ refresh: url.searchParams.get('refresh') === '1' });
+    return jsonResponse(res, 200, snapshot);
+  }
   if (req.method === 'GET' && url.pathname === '/api/admin/platform-models') {
     let policy = null; try { policy = loadPolicy(config); } catch { policy = null; }
     const payload = await readPlatformModelsAsync(config, { ...(config.platformCatalog ? { catalog: config.platformCatalog } : {}), policy });
@@ -2596,6 +2627,7 @@ async function handleApi(config, req, res, url) {
       if (relayMatch[1] === 'artifacts' && ['1', 'true'].includes(String(url.searchParams.get('includeFiles') || '').toLowerCase())) {
         mapped.searchParams.set('includeFiles', '1');
       }
+      if (relayMatch[1] === 'plan-quota' && url.searchParams.get('refresh') === '1') mapped.searchParams.set('refresh', '1');
       return handleApi(config, req, res, mapped);
     }
     throw new RequestError(404, '没有这个控制台地址');
@@ -2835,7 +2867,10 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'PUT' && url.pathname === '/api/admin/platform-models') {
     // DAG 分档规则只为控制台已发现的 Git 项目生成；事件类型由 dagEventType 统一计算（与派发方一致）。
     const dagProjects = (await ensureKnownProjects(config, (await readRuleOptionsAsync(config)).rules || [])).map(item => item.path);
-    return jsonResponse(res, 200, await applyPlatformModels(config, body, { check: config.platformCheck || defaultCheck, dagProjects }));
+    const saved = await applyPlatformModels(config, body, { check: config.platformCheck || defaultCheck, dagProjects });
+    // 平台与模型改了，计费档位与执行者也可能变：让额度快照重新发现账号。余量问题绝不能影响保存。
+    try { planQuota(config).reconcile(); } catch { /* 忽略 */ }
+    return jsonResponse(res, 200, saved);
   }
   let match;
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/clear$/))) return jsonResponse(res, 200, await config.schedulingSessions.clearQueued(decodeURIComponent(match[1])));

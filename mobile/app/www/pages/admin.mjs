@@ -340,7 +340,9 @@ async function loadRuntime(ctx, model, host) {
   await load();
 }
 
+let activeQuota = null;
 async function loadPlatform(ctx, model, host) {
+  activeQuota?.stop();
   const write = model.createCoreWrite(ctx.client);
   // 最大会话数：与网页版同一个 /api/session-limit（当前值/默认值/上下限同源）；设备鉴权后直接读写控制台。
   const limitCall = async (method, body) => {
@@ -376,6 +378,22 @@ async function loadPlatform(ctx, model, host) {
   };
   await loadLimit();
 
+  // 套餐余量：看当前连接的那台机器；独立请求与局部替换，失败不影响平台配置。
+  const quota = model.createPlanQuotaController({
+    fetchQuota: async force => {
+      const token = await ctx.client.tokenStore.get();
+      const response = await globalThis.fetch(new URL(`/api/mobile/api/plan-quota${force ? '?refresh=1' : ''}`, ctx.client.origin).toString(), { headers: { accept: 'application/json', 'x-device-token': String(token || '') } });
+      if (!response.ok) throw Object.assign(new Error('套餐余量读取失败'), { status: response.status });
+      return response.json();
+    },
+    onChange: () => model.placePlanQuota(host, quotaCard()),
+    isActive: () => host.getClientRects().length > 0 && document.visibilityState !== 'hidden',
+  });
+  activeQuota = quota;
+  const quotaCard = () => model.renderPlanQuota(quota.payload(), {
+    toolNames: Object.fromEntries(page.platforms.map(platform => [platform.id, platform.name])), busy: quota.busy(), onRefresh: () => { void quota.refresh(true); },
+    sectionClass: 'card', buttonClass: 'core-action',
+  });
   const rerender = () => host.replaceChildren(...render());
   const change = mutate => { mutate(draft); error = ''; notice = ''; confirming = false; rerender(); };
   const select = (options, value, label, onChange, disabled = new Set()) => {
@@ -401,7 +419,7 @@ async function loadPlatform(ctx, model, host) {
   const field = (label, control) => { const wrap = el('label', 'admin-field'); wrap.append(el('span', 'core-meta', label), control); return wrap; };
 
   function render() {
-    const nodes = [];
+    const nodes = [quotaCard()].filter(Boolean);
     const sw = el('section', 'card');
     const toggle = el('button', `core-action${draft.enabled ? ' primary' : ''}`, draft.enabled ? '按档位选模型：已开启' : '按档位选模型：已关闭');
     toggle.type = 'button';
@@ -580,6 +598,7 @@ async function loadPlatform(ctx, model, host) {
       notice = `已保存，备份 ${result?.backup || '无'}`;
       try { raw = await write.getPlatformModels(); page = model.buildAdminPlatformPage(raw); draft = page.draft; } catch { /* 已保存成功；刷新失败不丢提示 */ }
       rerender();
+      void quota.refresh(false);
     } catch (failure) {
       saving = false;
       confirming = false;
@@ -589,4 +608,5 @@ async function loadPlatform(ctx, model, host) {
   }
 
   rerender();
+  void quota.start();
 }
