@@ -2,7 +2,7 @@ import { openRuleForm } from './rule-form.mjs';
 import { renderProjectCreatePreview, renderProjectManageBody, projectNameValid, renderSummary, renderCapacityStatus, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, formatCardAnswer, safeProjectForCard, designConfirmSessions, renderSourceAuditProgress, renderWorkSections, renderSessionItems, sessionItemStatus, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine, toggleContextPopover, isContextPopoverOpen, setContextCompactPending, isContextCompactPending } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
-import { el, openInlinePrompt, renderDecisionCards, SESSION_ATTACHMENT_ACCEPT } from './views.mjs';
+import { el, openInlinePrompt, renderDecisionCards, SESSION_ATTACHMENT_ACCEPT, closeSessionConfirmText, CLOSEOUT_CONFIRM_TEXT } from './views.mjs';
 import { initDag } from './dag-app.mjs';
 import { initAdmin } from './admin-platform-models.mjs';
 import { initDevices } from './device.mjs';
@@ -1034,6 +1034,7 @@ async function closeAndArchiveSession(id) {
   const target = (state.sessions || []).find(item => item.id === id) || null;
   const running = Boolean(target && (target.busy === true || target.status === 'running'));
   const isHub = Boolean(target && (target.hubSubject || target.hubRunId || target.hub));
+  if (!confirm(closeSessionConfirmText(target))) return;
   await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/close`, { method: 'POST', body: JSON.stringify({}) });
   showToast(running
     ? (isHub ? '已归档，进行中的一轮会继续' : '已归档，进行中的一轮已停止')
@@ -1286,6 +1287,7 @@ document.addEventListener('click', async event => {
     // 失败（含 409）由 showActionError 如实显示原因；服务端同时把原因记在卡上，刷新后卡仍可再选。
     if (action === 'session-upgrade') {
       const [sessionId, choice] = id.split('|');
+      if (choice === 'closeout-close' && !confirm(CLOSEOUT_CONFIRM_TEXT)) return;
       let result;
       try { result = await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/upgrade`, { method: 'POST', body: JSON.stringify({ choice }) }); }
       catch (error) { await refresh(); throw error; }

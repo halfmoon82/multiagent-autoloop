@@ -805,7 +805,7 @@ export function renderUpgradeCard(session) {
 // 关闭失败（如会话仍在运行一轮）如实显示原因，卡保持待选；一直不点则一直在，不催。
 export const CLOSEOUT_ASK_TEXT = Object.freeze({
   title: '收口已完成，是否关闭本会话',
-  close: '关闭会话', keep: '保留',
+  close: '关闭会话', confirmClose: '确认关闭', keep: '保留',
   failed: reason => `没能关闭会话：${reason}。卡片保持待选，你可以稍后再点。`,
 });
 export function renderCloseoutAskCard(session) {
@@ -2203,3 +2203,15 @@ export function renderProjectManageBody(pm = {}, { deviceMode = false } = {}) {
   root.append(listBox);
   return root;
 }
+
+// 关闭/归档会话的二次确认文案（误触保护，2026-12-31 主人定）：会话进「已归档与历史」仍可查看或继续；
+// 运行中按中台/本机说明后果（中台会话这一轮会继续，本机会话会被立即停止）。
+export function closeSessionConfirmText(session = null) {
+  const running = Boolean(session && (session.busy === true || session.status === 'running'));
+  const hub = Boolean(session && (session.hubSubject || session.hubRunId || session.hub));
+  if (!running) return '关闭这个会话？会话会归档到「已归档与历史」，之后仍可查看或继续。';
+  return hub
+    ? '关闭这个会话？会话会归档到「已归档与历史」；中台正在跑的这一轮会继续。'
+    : '关闭这个会话？会话会归档到「已归档与历史」；正在运行的一轮会被立即停止。';
+}
+export const CLOSEOUT_CONFIRM_TEXT = '确认关闭本会话？会话会归档到「已归档与历史」，转录保留，之后仍可查看或继续。';
