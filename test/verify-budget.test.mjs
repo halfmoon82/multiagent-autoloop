@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { dirname, join } from 'node:path';
 import {
   DOC_GUARD_REGISTRY,
+  TEMP_HOME_INCOMPATIBLE_BROWSER_SUITES,
   VERIFY_TIERS,
   resolveVerifyBudget,
   computeEnvContractDigest,
@@ -561,4 +562,50 @@ test('外部 Node 仓 V3 门禁文件修改：回落 npm test，不引用不存�
   assert.equal(budget.verifyTier, 'V3');
   assert.equal(budget.command, 'npm test'); // 无 test:browser 脚本，不拼接浏览器测试
   assert.ok(!budget.command.includes('npm run test:browser'));
+});
+
+test('V2 未映射 UI（public/views.mjs）展开非 notebooklm 浏览器套件并显式记录排除依据', () => {
+  const budget = resolveVerifyBudget({
+    declaredFiles: ['public/views.mjs'],
+    actualChangedFiles: [],
+    repoRoot: process.cwd(),
+  });
+  assert.equal(budget.verifyTier, 'V2');
+  assert.ok(budget.command.startsWith('npm run test:base && '));
+  assert.ok(!budget.command.includes('npm run test:browser'), '应展开为具体可运行套件而非整体 test:browser');
+  assert.ok(!budget.command.includes('test/browser-notebooklm.spec.mjs'), '临时 HOME 不兼容套件不得进入执行命令');
+  assert.ok(budget.browserSuites.includes('test/browser.spec.mjs'));
+  assert.ok(!budget.browserSuites.includes('test/browser-notebooklm.spec.mjs'));
+  assert.deepEqual(budget.excludedBrowserSuites, [{
+    suite: 'test/browser-notebooklm.spec.mjs',
+    reason: TEMP_HOME_INCOMPATIBLE_BROWSER_SUITES['test/browser-notebooklm.spec.mjs'],
+  }]);
+  assert.ok(budget.reasons.some(r => r.startsWith('browser-suite-excluded:test/browser-notebooklm.spec.mjs:')));
+});
+
+test('V3+UI（src/server.mjs + public/app.mjs）展开非 notebooklm 浏览器套件并在定档依据与审阅摘要显式披露', () => {
+  const budget = resolveVerifyBudget({
+    declaredFiles: ['src/server.mjs', 'public/app.mjs'],
+    actualChangedFiles: [],
+    repoRoot: process.cwd(),
+  });
+  assert.equal(budget.verifyTier, 'V3');
+  assert.ok(budget.command.startsWith('npm test && '));
+  assert.ok(!budget.command.includes('npm run test:browser'));
+  assert.ok(!budget.command.includes('test/browser-notebooklm.spec.mjs'));
+  assert.ok(budget.browserSuites.includes('test/browser.spec.mjs'));
+  assert.equal(budget.excludedBrowserSuites.length, 1);
+  assert.equal(budget.excludedBrowserSuites[0].suite, 'test/browser-notebooklm.spec.mjs');
+  assert.ok(budget.reasons.some(r => r.startsWith('browser-suite-excluded:test/browser-notebooklm.spec.mjs:')));
+
+  const summary = JSON.parse(formatVerifiedSummary({
+    commit: 'abc123',
+    verifyTier: budget.verifyTier,
+    command: budget.command,
+    changedFiles: budget.changedFiles,
+    envContractDigest: 'deadbeef',
+    verifiedAt: '2026-12-31T00:00:00.000Z',
+    excludedBrowserSuites: budget.excludedBrowserSuites,
+  }));
+  assert.deepEqual(summary.excludedBrowserSuites, budget.excludedBrowserSuites);
 });

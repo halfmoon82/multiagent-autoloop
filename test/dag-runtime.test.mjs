@@ -1493,3 +1493,40 @@ test('createVerifyTelemetryRecorder：0600 追加写耗时遥测，无路径/写
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('resolveVerifyBudget → detectVerifyCommand：完整浏览器分支（public/views.mjs、src/server.mjs+public/app.mjs）展开为可执行段且 defaultRunTests 保持临时 HOME 隔离', async () => {
+  const repoRoot = process.cwd();
+  for (const [label, files, expectedTier, firstSeg] of [
+    ['V2 未映射 UI', ['public/views.mjs'], 'V2', 'npm run test:base'],
+    ['V3+UI', ['src/server.mjs', 'public/app.mjs'], 'V3', 'npm test'],
+  ]) {
+    const budget = resolveVerifyBudget({ declaredFiles: files, actualChangedFiles: [], repoRoot });
+    assert.equal(budget.verifyTier, expectedTier, label);
+    assert.ok(Array.isArray(budget.excludedBrowserSuites) && budget.excludedBrowserSuites.length === 1, label);
+    assert.equal(budget.excludedBrowserSuites[0].suite, 'test/browser-notebooklm.spec.mjs', label);
+    assert.ok(budget.reasons.some(r => r.startsWith('browser-suite-excluded:test/browser-notebooklm.spec.mjs:')), label);
+
+    const detected = detectVerifyCommand(repoRoot, budget);
+    assert.equal(detected.label, budget.command, `${label} 展开命令必须全部可执行、不回落整包 npm test`);
+    assert.equal(detected.segments[0].label, firstSeg, label);
+    assert.ok(detected.segments.length > 2, `${label} 应包含展开的确定性浏览器套件段`);
+    assert.ok(detected.segments.every(seg => !seg.label.includes('test/browser-notebooklm.spec.mjs')), label);
+  }
+
+  // defaultRunTests 绝不放开真实 HOME，且结束后清理临时 HOME。
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-runtime-home-iso-'));
+  try {
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ private: true, type: 'module', scripts: { test: 'node check-home.mjs' } }));
+    writeFileSync(path.join(root, 'check-home.mjs'), [
+      "import { writeFileSync } from 'node:fs';",
+      "writeFileSync('observed-home.txt', String(process.env.HOME ?? ''));",
+    ].join('\n'));
+    const res = await defaultRunTests(root, { budget: { verifyTier: 'V1', command: 'node check-home.mjs' } });
+    assert.equal(res.exitCode, 0, res.tail);
+    const observedHome = readFileSync(path.join(root, 'observed-home.txt'), 'utf8').trim();
+    assert.ok(observedHome.length > 0 && observedHome !== process.env.HOME, '子进程不得收到真实 HOME');
+    assert.ok(!existsSync(observedHome), 'defaultRunTests 结束后必须清理临时 HOME');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

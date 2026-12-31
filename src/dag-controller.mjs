@@ -1034,8 +1034,9 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         envContractDigest: ver.envContractDigest != null ? String(ver.envContractDigest) : null,
         changedFiles: Array.isArray(ver.changedFiles) ? [...new Set(ver.changedFiles.map(normalizeProjectPath))].sort() : [],
         verifiedAt: ver.verifiedAt != null ? String(ver.verifiedAt) : null,
+        ...(Array.isArray(ver.excludedBrowserSuites) && ver.excludedBrowserSuites.length ? { excludedBrowserSuites: ver.excludedBrowserSuites } : {}),
         verifiedSummary: ver.verifiedSummary
-          || (ver.verifyTier ? formatVerifiedSummary({ commit, verifyTier: ver.verifyTier, command: ver.command, changedFiles: ver.changedFiles, envContractDigest: ver.envContractDigest, verifiedAt: ver.verifiedAt }) : null),
+          || (ver.verifyTier ? formatVerifiedSummary({ commit, verifyTier: ver.verifyTier, command: ver.command, changedFiles: ver.changedFiles, envContractDigest: ver.envContractDigest, verifiedAt: ver.verifiedAt, excludedBrowserSuites: ver.excludedBrowserSuites }) : null),
         cached: ver.cached === true,
       };
       if (verifying.after === 'review') delete n.lastOwnerDecision;

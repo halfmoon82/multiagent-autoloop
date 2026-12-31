@@ -956,3 +956,32 @@ test('重命名反例：高相似度 git mv 时 diff 必须列出新旧双路径
   assert.ok(pr.changedFiles.includes('src/server.mjs'), 'commitPr changedFiles 必须含重命名旧路径');
   assert.ok(pr.changedFiles.includes('src/web.mjs'));
 });
+
+test('verify：非 Node 项目已验证摘要保留真实探测 command，且排除浏览器套件显式进摘要', async () => {
+  const t = await boot({ testRunner: async () => ({ exitCode: 0, command: 'python3 -m pytest -q' }) });
+  t.write('src/a.mjs', 'non-node\n'); const pr = await t.pub.commitPr(t.ctx);
+  const nonNodeVer = await t.pub.verify({
+    ...t.ctx,
+    commit: pr.commit,
+    verifyBudget: { verifyTier: 'V1', command: '', projectKind: 'nonNode', changedFiles: ['app.py'], reasons: ['non-node-project:fallback'], failClosed: false },
+  });
+  assert.equal(nonNodeVer.command, 'python3 -m pytest -q');
+  assert.equal(JSON.parse(nonNodeVer.verifiedSummary).command, 'python3 -m pytest -q');
+
+  const excluded = [{ suite: 'test/browser-notebooklm.spec.mjs', reason: 'isolated-temp-home-chrome-keychain' }];
+  const uiVer = await t.pub.verify({
+    ...t.ctx,
+    commit: pr.commit,
+    allowCache: false,
+    verifyBudget: {
+      verifyTier: 'V2',
+      command: 'npm run test:base && node test/browser.spec.mjs',
+      changedFiles: ['public/views.mjs'],
+      reasons: ['v2-ui-file:public/views.mjs', 'browser-suite-excluded:test/browser-notebooklm.spec.mjs:isolated-temp-home-chrome-keychain'],
+      excludedBrowserSuites: excluded,
+      failClosed: false,
+    },
+  });
+  assert.deepEqual(uiVer.excludedBrowserSuites, excluded);
+  assert.deepEqual(JSON.parse(uiVer.verifiedSummary).excludedBrowserSuites, excluded);
+});

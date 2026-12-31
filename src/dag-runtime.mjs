@@ -523,28 +523,13 @@ export async function createDagRuntime({ rootRun, config, store, request = hubRe
   const rt = createSlotRuntime({ project: rootRun.mirrorPath, gitDir: rootRun.mirrorPath, runId: rootRun.runId, ...(git ? { git } : {}), ...(sharedDeps ? { depsSource: sharedDeps.resolve } : {}) });
   await rt.ensureSlots();
   const adapter = gh || createGhAdapter({ cwd: rootRun.project });
-  // 验证耗时遥测（可选接入）：包裹 runTests 记录分档命令与耗时，不改变 onVerifySettled 等既有回调语义。
-  const recordVerifyTelemetryEntry = createVerifyTelemetryRecorder({
-    telemetryPath: String(verifyTelemetryPath || config?.verifyTelemetryPath || '').trim() || null,
-    rootRunId: rootRun?.runId, now,
-  });
-  const observedRunTests = async (worktree, opts = {}) => {
-    const started = Date.now();
-    try {
-      const result = await runTests(worktree, opts);
-      recordVerifyTelemetryEntry(opts, { exitCode: result?.exitCode ?? null, durationMs: Date.now() - started });
-      return result;
-    } catch (error) {
-      recordVerifyTelemetryEntry(opts, { exitCode: null, durationMs: Date.now() - started });
-      throw error;
-    }
-  };
-  const publisher = createPublisher({ store, rootRunId: rootRun.runId, rt, gh: adapter, runTests: observedRunTests, verifyDesign, baseRef: `refs/heads/${rootRun.baseBranch}`, readToken });
+  const telemetryPath = String(verifyTelemetryPath || config?.verifyTelemetryPath || '').trim() || null;
+  const publisher = createPublisher({ store, rootRunId: rootRun.runId, rt, gh: adapter, runTests, verifyDesign, baseRef: `refs/heads/${rootRun.baseBranch}`, readToken });
   const hub = createHubAdapter({ config, request, project: rootRun.project });
   const baseRef = rootRun.baseBranch ? `refs/heads/${rootRun.baseBranch}` : 'origin/main';
   const cards = createDagCardChannel({ config, request });
   const externalInspectors = createExternalDeliveryInspectors({ rootRun, rt, publisher, verifyDesign, store, baseRef });
-  return createController({ store, rootRunId: rootRun.runId, hub, rt, wip, publisher, baseRef, now, chooseApproach, blockedEvidence: createBlockedEvidence({ request, config }), cards, onVerifySettled, ...externalInspectors });
+  return createController({ store, rootRunId: rootRun.runId, hub, rt, wip, publisher, baseRef, now, chooseApproach, blockedEvidence: createBlockedEvidence({ request, config }), cards, onVerifySettled, verifyTelemetryPath: telemetryPath, ...externalInspectors });
 }
 
 // hub.db 投影里 options 是 JSON 字符串，/v1/state 的 cardView 则是数组；对齐供 ownerAnswer 按 choice 取选项文案。

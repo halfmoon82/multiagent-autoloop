@@ -52,7 +52,15 @@ export const DOC_GUARD_REGISTRY = Object.freeze({
 });
 
 // V2 UI 确定性映射：public/** → package.json test:browser 套件（含盘点确认的额外 spec）中文件名亲和且有实证的条目；
-// 未映射 UI 路径保守运行全量 `npm run test:browser`。
+// 未映射 UI 路径保守运行完整浏览器套件。
+// defaultRunTests 在隔离临时 HOME 下执行（绝不放开真实 HOME/钥匙串/密钥）；
+// 登记确证与隔离临时 HOME 不兼容的浏览器套件：test/browser-notebooklm.spec.mjs 经 NotebookBrowserManager
+// 启动原生 Chrome 未传 --use-mock-keychain，临时 HOME 下 macOS Keychain 阻塞全部 HTTP(S) 导航。
+// 完整浏览器分支展开其余可运行套件并在定档依据与审阅摘要显式披露排除项，绝不静默跳过。
+export const TEMP_HOME_INCOMPATIBLE_BROWSER_SUITES = Object.freeze({
+  'test/browser-notebooklm.spec.mjs': 'isolated-temp-home-chrome-keychain',
+});
+
 export const UI_BROWSER_SUITE_MAP = Object.freeze({
   'public/harmony-dag.mjs': Object.freeze(['test/browser-harmony-dag.spec.mjs']),
   'public/harmony-dag.css': Object.freeze(['test/browser-harmony-dag.spec.mjs']),
@@ -128,6 +136,43 @@ function hasScript(pkg, scriptName) {
   return Boolean(scripts[scriptName] && typeof scripts[scriptName] === 'string' && scripts[scriptName].trim());
 }
 
+// 完整浏览器分支（V2 未映射 UI / V3+UI）：若 test:browser 由 "node test/browser*.spec.mjs && ..." 组成且含临时 HOME
+// 不兼容套件，展开其余真实存在的套件并显式返回 excludedBrowserSuites 与 reasons；其余情形保持 `npm run test:browser`。
+const BROWSER_SPEC_SEGMENT = /^node\s+(test\/browser[^\s]*\.spec\.mjs)$/;
+function resolveFullBrowserPlan(pkg, root) {
+  if (!hasScript(pkg, 'test:browser')) {
+    return { commands: [], browserSuites: [], excludedBrowserSuites: [], reasons: [] };
+  }
+  const parts = String(pkg.scripts['test:browser']).split('&&').map(part => part.trim()).filter(Boolean);
+  const parsed = parts.map(part => part.match(BROWSER_SPEC_SEGMENT)?.[1] ?? null);
+  const hasIncompatible = parsed.some(suite => suite && Object.hasOwn(TEMP_HOME_INCOMPATIBLE_BROWSER_SUITES, suite));
+  if (parts.length > 0 && parsed.every(Boolean) && hasIncompatible) {
+    const included = [];
+    const excludedBrowserSuites = [];
+    for (const suite of parsed) {
+      if (Object.hasOwn(TEMP_HOME_INCOMPATIBLE_BROWSER_SUITES, suite)) {
+        excludedBrowserSuites.push({ suite, reason: TEMP_HOME_INCOMPATIBLE_BROWSER_SUITES[suite] });
+      } else if (!included.includes(suite)) {
+        included.push(suite);
+      }
+    }
+    if (included.length > 0 && included.every(suite => existsSync(join(root, suite)))) {
+      return {
+        commands: included.map(suite => `node ${suite}`),
+        browserSuites: included,
+        excludedBrowserSuites,
+        reasons: excludedBrowserSuites.map(item => `browser-suite-excluded:${item.suite}:${item.reason}`),
+      };
+    }
+  }
+  return {
+    commands: ['npm run test:browser'],
+    browserSuites: ['npm run test:browser'],
+    excludedBrowserSuites: [],
+    reasons: [],
+  };
+}
+
 function resolveBrowserSuites(uiFiles, repoRoot = null, packageJson = null) {
   const root = String(repoRoot || process.cwd());
   const suites = [];
@@ -196,14 +241,14 @@ export function resolveVerifyBudget({
   const v3Hit = changedFiles.find(isV3File);
   if (v3Hit) {
     const browserNeeded = changedFiles.some(isUiFile);
-    // 仅当存在 test:browser 脚本时才拼接浏览器测试
-    const hasBrowserScript = hasScript(pkg, 'test:browser');
+    const fullPlan = browserNeeded ? resolveFullBrowserPlan(pkg, root) : { commands: [], browserSuites: [], excludedBrowserSuites: [], reasons: [] };
     return finalize({
       verifyTier: 'V3',
-      command: (browserNeeded && hasBrowserScript) ? 'npm test && npm run test:browser' : 'npm test',
+      command: fullPlan.commands.length ? ['npm test', ...fullPlan.commands].join(' && ') : 'npm test',
       changedFiles,
-      reasons: [`v3-gate-file:${v3Hit}`],
-      browserSuites: (browserNeeded && hasBrowserScript) ? ['npm run test:browser'] : [],
+      reasons: [`v3-gate-file:${v3Hit}`, ...fullPlan.reasons],
+      browserSuites: fullPlan.browserSuites,
+      ...(fullPlan.excludedBrowserSuites.length ? { excludedBrowserSuites: fullPlan.excludedBrowserSuites } : {}),
       failClosed: false,
     });
   }
@@ -218,14 +263,20 @@ export function resolveVerifyBudget({
     if (sensitiveHit) reasons.push(`v2-sensitive-file:${sensitiveHit}`);
     for (const file of uiFiles) reasons.push(`v2-ui-file:${file}`);
 
-    // 如果有 UI 文件或无可用测试文件，需要检查浏览器测试
-    const hasBrowserScript = hasScript(pkg, 'test:browser');
-    if (fullBrowser && hasBrowserScript) {
-      parts.push('npm run test:browser');
-      reasons.push('v2-ui-unmapped:full-browser');
+    let browserSuites = [];
+    let excludedBrowserSuites = [];
+    if (fullBrowser) {
+      const fullPlan = resolveFullBrowserPlan(pkg, root);
+      if (fullPlan.commands.length) {
+        parts.push(...fullPlan.commands);
+        reasons.push('v2-ui-unmapped:full-browser', ...fullPlan.reasons);
+        browserSuites = fullPlan.browserSuites;
+        excludedBrowserSuites = fullPlan.excludedBrowserSuites;
+      }
     } else if (suites.length > 0) {
       // 有映射的测试文件且存在
       parts.push(...suites.map(suite => `node ${suite}`));
+      browserSuites = suites;
     }
     // 若既无 fullBrowser 也无可用测试文件且无 test:browser 脚本，则只运行基础测试
 
@@ -234,7 +285,8 @@ export function resolveVerifyBudget({
       command: parts.join(' && '),
       changedFiles,
       reasons,
-      browserSuites: (fullBrowser && hasBrowserScript) ? ['npm run test:browser'] : (suites.length > 0 ? suites : []),
+      browserSuites,
+      ...(excludedBrowserSuites.length ? { excludedBrowserSuites } : {}),
       failClosed: false,
     });
   }
@@ -329,8 +381,14 @@ export function clearVerifyCache(cacheDir, key) {
   return existed;
 }
 
-// 只读已验证审阅摘要：验证通过后注入审阅提示词，字段固定六项，changedFiles 排序稳定，供 JSON 解析。
-export function formatVerifiedSummary({ commit, verifyTier, command, changedFiles, envContractDigest, verifiedAt }) {
+// 只读已验证审阅摘要：验证通过后注入审阅提示词，字段固定六项，changedFiles 排序稳定，供 JSON 解析；
+// 存在隔离临时 HOME 排除的浏览器套件时显式附带 excludedBrowserSuites，绝不静默跳过。
+export function formatVerifiedSummary({ commit, verifyTier, command, changedFiles, envContractDigest, verifiedAt, excludedBrowserSuites = [] }) {
+  const excluded = Array.isArray(excludedBrowserSuites)
+    ? excludedBrowserSuites
+      .filter(item => item && typeof item.suite === 'string' && item.suite.trim())
+      .map(item => ({ suite: normalizePath(item.suite), reason: String(item.reason ?? '') }))
+    : [];
   return JSON.stringify({
     commit: String(commit ?? ''),
     verifyTier: String(verifyTier ?? ''),
@@ -338,6 +396,7 @@ export function formatVerifiedSummary({ commit, verifyTier, command, changedFile
     changedFiles: [...new Set(toFileList(changedFiles))].sort(),
     envContractDigest: String(envContractDigest ?? ''),
     verifiedAt: String(verifiedAt ?? ''),
+    ...(excluded.length ? { excludedBrowserSuites: excluded } : {}),
   });
 }
 

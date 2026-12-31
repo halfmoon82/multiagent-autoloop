@@ -13,7 +13,7 @@ import { dagReviewHolder } from './review-claim.mjs';
 import { validateDesignEvidence } from './design-verify.mjs';
 import {
   resolveVerifyBudget, computeEnvContractDigest, computeVerifyCacheKey, verifyCacheFileName,
-  verifyCacheEntryMatches, clearVerifyCache, formatVerifiedSummary, recordVerifyTelemetry,
+  verifyCacheEntryMatches, clearVerifyCache, formatVerifiedSummary,
 } from './verify-budget.mjs';
 
 export class PublishError extends Error {
@@ -89,7 +89,7 @@ const parseStatus = out => {
   return files;
 };
 
-export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesign, baseRef = 'origin/main', readToken = defaultGhToken, verifyTelemetryPath = null } = {}) {
+export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesign, baseRef = 'origin/main', readToken = defaultGhToken } = {}) {
   const need = (actions, why) => {
     const root = store.getRun(rootRunId); // 读取时已校验快照 digest，被篡改直接抛错
     const allowed = root.authorizationSnapshot.allowedActions;
@@ -417,13 +417,21 @@ export function createPublisher({ store, rootRunId, rt, gh, runTests, verifyDesi
       }
       const node = nodeOf(root, nodeId);
       const design = assertNodeDesignSnapshot(root, node).design;
-      // 验证摘要六项固定字段：定档命令、三元组与实跑文件清单，供审阅提示词只读注入。
+      // 验证摘要六项固定字段：定档命令（非 Node 项目回落真实探测到的 tests.command）、三元组与实跑文件清单；
+      // 若排除临时 HOME 不兼容浏览器套件，同步显式附带 excludedBrowserSuites 供审阅只读核对。
+      const effectiveCommand = String(budget.command || tests?.command || '').trim();
+      const excludedBrowserSuites = Array.isArray(budget.excludedBrowserSuites) && budget.excludedBrowserSuites.length
+        ? budget.excludedBrowserSuites : [];
       const verifiedAt = cachedEntry?.verifiedAt || new Date().toISOString();
       const verifyMeta = {
-        verifyTier: budget.verifyTier, command: budget.command, envContractDigest,
+        verifyTier: budget.verifyTier, command: effectiveCommand, envContractDigest,
         changedFiles: [...new Set((budget.changedFiles || []).map(normalizeProjectPath))].sort(),
         cached: cachedTests !== null, durationMs: Date.now() - startedAt, verifiedAt,
-        verifiedSummary: formatVerifiedSummary({ commit: String(commit ?? ''), verifyTier: budget.verifyTier, command: budget.command, changedFiles: budget.changedFiles, envContractDigest, verifiedAt }),
+        ...(excludedBrowserSuites.length ? { excludedBrowserSuites } : {}),
+        verifiedSummary: formatVerifiedSummary({
+          commit: String(commit ?? ''), verifyTier: budget.verifyTier, command: effectiveCommand,
+          changedFiles: budget.changedFiles, envContractDigest, verifiedAt, excludedBrowserSuites,
+        }),
       };
       if (!design || tests.exitCode !== 0) {
         const after = (await changed(worktree)).sort().join('\n');
