@@ -335,9 +335,11 @@ test('大文件下载（#1275）：按 1MB Range 分块取回并逐块上报进�
   const src = readRepoText('harmony/entry/src/main/ets/NativeCapabilities.ets');
   assert.match(src, /ARTIFACT_DOWNLOAD_CHUNK_BYTES\s*=\s*1024 \* 1024/);
   assert.match(src, /'range':\s*`bytes=0-\$\{ARTIFACT_DOWNLOAD_CHUNK_BYTES - 1\}`/, '首块带 Range');
-  assert.match(src, /res\.status === 206/, '对端支持 Range 时走分块');
+  assert.match(src, /res\.status !== 206[\s\S]{0,200}partial: false/, '对端不支持 Range（非 206）时按整包处理，其余走分块');
   assert.match(src, /parseContentRangeTotal\(readResponseHeader\(res, 'content-range'\)\)/, '从 content-range 读总大小');
-  assert.match(src, /total > ARTIFACT_MAX_DOWNLOAD_BYTES/, '分配整块内存前先校验 300MB 上限');
+  assert.match(src, /total > ARTIFACT_MAX_IN_MEMORY_BYTES/, '整包进内存的操作（分享/预览）分配前先校验内存保护上限');
+  assert.doesNotMatch(src, /ARTIFACT_MAX_DOWNLOAD_BYTES/, '下载保存不再有大小上限常量');
+  assert.match(src, /saveStreamToDownloadDir/, '下载保存走分块写盘');
   assert.match(src, /part\.status !== 206/, '后续块必须是 206，否则报错而非拼出残缺文件');
   assert.match(src, /onProgress\(filled, total\)/, '每块完成实时上报进度');
 });
@@ -490,11 +492,95 @@ test('downloadArtifact 进度通道：1MB Range 分块连续上报 downloading -
   assert.equal(res.savedPath, 'file://docs/storage/Download/big.bin');
 });
 
-test('downloadArtifact 边界：300MB 封顶即停、下载失败与保存取消都走 error 进度事件且不卡死', async () => {
+function makeStreamBridge(nativeMod, { total, failAtOffset = -1, events = [], diskOps = {} } = {}) {
+  const CHUNK = 1024 * 1024;
+  const disk = { files: new Map(), maxChunk: 0, removed: [] };
+  const fetches = [];
+  const bridge = nativeMod.createNativeCapabilitiesBridge({
+    tunnelClient: {
+      fetchForConsole: async (_id, _target, init) => {
+        const m = /^bytes=(\d+)-(\d+)$/.exec(String(init?.headers?.range ?? ''));
+        const start = Number(m[1]);
+        const end = Math.min(Number(m[2]), total - 1);
+        fetches.push(start);
+        if (start === failAtOffset) return new Response('boom', { status: 502 });
+        return new Response(new Uint8Array(end - start + 1).fill(start / CHUNK % 251), {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/${total}` },
+        });
+      },
+    },
+    documentPicker: { save: async () => ['file://docs/storage/Download/'] },
+    downloadDirStore: { read: async () => 'file://docs/storage/Download/', write: async () => {} },
+    artifactFileOps: {
+      exists: (_dir, name) => disk.files.has(name),
+      write: (_dir, name, bytes) => { disk.maxChunk = Math.max(disk.maxChunk, bytes.byteLength); disk.files.set(name, { size: bytes.byteLength, first: bytes[0], last: bytes[bytes.byteLength - 1] }); },
+      append: (_dir, name, bytes) => { disk.maxChunk = Math.max(disk.maxChunk, bytes.byteLength); const f = disk.files.get(name); f.size += bytes.byteLength; f.last = bytes[bytes.byteLength - 1]; },
+      remove: (_dir, name) => { disk.removed.push(name); disk.files.delete(name); },
+      ...diskOps,
+    },
+    onDownloadProgress: (event) => { events.push(event); },
+  });
+  return { bridge, disk, fetches };
+}
+
+test('downloadArtifact 分块写盘：>300MB 文件逐块追加落盘、不设大小上限，内存只占一块（1MB）', async () => {
+  const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  const frame = { isMainFrame: true, origin: 'nomoto://console' };
+  const CHUNK = 1024 * 1024;
+  const total = 301 * CHUNK + 512 * 1024;
+  const events = [];
+  const { bridge, disk, fetches } = makeStreamBridge(nativeMod, { total, events });
+  const res = await bridge.downloadArtifact(frame, 'peer_a', { sessionId: 's1', path: 'movie.mp4' });
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.bytes, total);
+  assert.equal(res.savedPath, 'file://docs/storage/Download/movie.mp4');
+  assert.equal(disk.files.get('movie.mp4').size, total, '落盘总字节等于文件大小');
+  assert.ok(disk.maxChunk <= CHUNK, `任一次写盘不超过 1MB，实际 ${disk.maxChunk}`);
+  assert.equal(fetches.length, 302, '首块 + 301 块，每块一次 Range 请求');
+  assert.deepEqual(fetches.slice(0, 3), [0, CHUNK, 2 * CHUNK], '按偏移顺序取块');
+  assert.equal(events.at(-1).phase, 'done');
+  assert.equal(events.at(-1).loadedBytes, total);
+  assert.ok(events.some((e) => e.phase === 'downloading' && e.loadedBytes > 300 * CHUNK), '进度越过 300MB 继续上报');
+});
+
+test('downloadArtifact 分块写盘：中途分块失败删除半成品并带回「下载失败」原因，不留残缺文件', async () => {
+  const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  const frame = { isMainFrame: true, origin: 'nomoto://console' };
+  const CHUNK = 1024 * 1024;
+  const events = [];
+  const { bridge, disk } = makeStreamBridge(nativeMod, { total: 5 * CHUNK, failAtOffset: 3 * CHUNK, events });
+  const res = await bridge.downloadArtifact(frame, 'peer_a', { sessionId: 's1', path: 'broken.bin' });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /下载失败（分块 502）/);
+  assert.deepEqual(disk.removed, ['broken.bin'], '半成品被清理');
+  assert.equal(disk.files.size, 0);
+  assert.equal(events.at(-1).phase, 'error');
+});
+
+test('downloadArtifact 分块写盘：同名文件自动编号；文件接口缺少 append 时退回整包保存', async () => {
+  const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  const frame = { isMainFrame: true, origin: 'nomoto://console' };
+  const CHUNK = 1024 * 1024;
+  const first = makeStreamBridge(nativeMod, { total: 3 * CHUNK });
+  first.disk.files.set('dup.bin', { size: 1 });
+  const ok = await first.bridge.downloadArtifact(frame, 'peer_a', { sessionId: 's1', path: 'dup.bin' });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.fileName, 'dup (1).bin');
+  assert.equal(first.disk.files.get('dup.bin').size, 1, '旧文件不被覆盖');
+
+  // 自定义文件接口没有 append：退回整包保存（文件在内存保护上限内仍能保存），不写出残缺文件。
+  const noAppend = makeStreamBridge(nativeMod, { total: 3 * CHUNK, diskOps: { append: undefined } });
+  const fallback = await noAppend.bridge.downloadArtifact(frame, 'peer_a', { sessionId: 's1', path: 'x.bin' });
+  assert.equal(fallback.ok, true);
+  assert.equal(noAppend.disk.files.get('x.bin').size, 3 * CHUNK, '整包一次写入完整内容');
+});
+
+test('downloadArtifact 边界：注入整包保存器时仍有内存保护、下载失败与保存取消都走 error 进度事件且不卡死', async () => {
   const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
   const frame = { isMainFrame: true, origin: 'nomoto://console' };
 
-  // 300MB 封顶：首块 content-range 超限时立即报错，不再继续拉块
+  // 整包保存器（注入/测试用）需要整个文件进内存：首块 content-range 超过内存保护上限时立即报错，不再继续拉块
   let hugeFetchCount = 0;
   const hugeEvents = [];
   const hugeBridge = nativeMod.createNativeCapabilitiesBridge({
@@ -508,11 +594,12 @@ test('downloadArtifact 边界：300MB 封顶即停、下载失败与保存取消
         });
       },
     },
+    saveArtifactImpl: async (fileName) => ({ saved: true, fileName }),
     onDownloadProgress: (event) => { hugeEvents.push(event); },
   });
   const hugeRes = await hugeBridge.downloadArtifact(frame, 'peer_a', { sessionId: 's1', path: 'huge.bin' });
   assert.equal(hugeRes.ok, false);
-  assert.match(hugeRes.error, /300MB/);
+  assert.match(hugeRes.error, /文件过大/);
   assert.equal(hugeFetchCount, 1, '超限后不得继续分块下载');
   assert.equal(hugeEvents.at(-1).phase, 'error');
 

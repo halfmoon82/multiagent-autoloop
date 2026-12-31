@@ -439,6 +439,9 @@ export interface DownloadDirStoreLike {
 export interface ArtifactFileOpsLike {
   exists: (dirUri: string, fileName: string) => boolean;
   write: (dirUri: string, fileName: string, bytes: Uint8Array) => void;
+  // 分块写盘用：在已由 write 创建的文件末尾追加；失败清理半成品用 remove。未提供时只能走整包保存。
+  append?: (dirUri: string, fileName: string, bytes: Uint8Array) => void;
+  remove?: (dirUri: string, fileName: string) => void;
 }
 
 export interface ArtifactSaveRuntimeLike {
@@ -488,6 +491,16 @@ export type SaveArtifactFn = (
   bytes: Uint8Array,
   options?: SaveArtifactOptions,
 ) => Promise<ArtifactSaveResult>;
+// 分块保存：首块已在手，其余按偏移向对端取；每块取回即追加落盘，内存里始终只有一块，因此不受文件大小限制。
+export type ArtifactChunkReaderFn = (offset: number, length: number) => Promise<Uint8Array>;
+export type SaveArtifactStreamFn = (
+  fileName: string,
+  firstChunk: Uint8Array,
+  totalBytes: number,
+  readChunk: ArtifactChunkReaderFn,
+  onProgress: (loadedBytes: number) => void,
+  options?: SaveArtifactOptions,
+) => Promise<ArtifactSaveResult>;
 export type ShareArtifactFn = (fileName: string, bytes: Uint8Array, mimeType: string) => Promise<ArtifactShareResult>;
 
 export interface ShareArtifactOptions {
@@ -499,6 +512,15 @@ interface ArtifactBytesFetchOutcome {
   ok: boolean;
   bytes?: Uint8Array;
   totalBytes?: number;
+  error?: string;
+}
+
+// 首次探测结果：partial=true 表示对端按 Range 返回 206，bytes 只是首块，totalBytes 为整文件大小。
+interface ArtifactDownloadProbe {
+  ok: boolean;
+  bytes?: Uint8Array;
+  partial: boolean;
+  totalBytes: number;
   error?: string;
 }
 
@@ -548,6 +570,7 @@ export interface NativeCapabilitiesDeps {
   scanBarcodeImpl?: () => Promise<string[]>;
   pickQrImpl?: () => Promise<string[]>;
   saveArtifactImpl?: SaveArtifactFn;
+  saveArtifactStreamImpl?: SaveArtifactStreamFn;
   openArtifactImpl?: OpenArtifactFn;
   // 下载进度实时上报：downloading 分块 -> saving 写盘 -> done/error 终态。
   onDownloadProgress?: (event: ArtifactDownloadProgressEvent) => void;
@@ -650,8 +673,10 @@ const ARTIFACT_MIME_BY_EXT: Record<string, string> = {
   '.m4v': 'video/mp4',
 };
 const ARTIFACT_MAX_PREVIEW_BYTES = 20 * 1024 * 1024;
-const ARTIFACT_MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024;
+// 仅约束「必须整包读进内存」的操作（分享、预览、注入的整包保存器）；下载保存走分块写盘，不设上限。
+const ARTIFACT_MAX_IN_MEMORY_BYTES = 300 * 1024 * 1024;
 const ARTIFACT_DOWNLOAD_CHUNK_BYTES = 1024 * 1024;
+const ARTIFACT_IN_MEMORY_LIMIT_ERROR = '文件过大，无法在应用内直接分享或预览，请改用下载保存';
 
 function readResponseHeader(res: HarmonyHttpResponse, name: string): string {
   let found = '';
@@ -1029,6 +1054,18 @@ const defaultArtifactFileOps: ArtifactFileOpsLike = {
       fileIo.closeSync(file);
     }
   },
+  append: (dirUri: string, fileName: string, bytes: Uint8Array): void => {
+    const target = resolveArtifactFsPath(dirUri, fileName);
+    const file = fileIo.openSync(target, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.APPEND);
+    try {
+      fileIo.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+    } finally {
+      fileIo.closeSync(file);
+    }
+  },
+  remove: (dirUri: string, fileName: string): void => {
+    fileIo.unlinkSync(resolveArtifactFsPath(dirUri, fileName));
+  },
 };
 
 // 把字节写进指定下载目录：先做同名自动编号，再落盘；返回 savedPath（目录 URI + 文件名）。
@@ -1041,6 +1078,51 @@ export async function saveBytesToDownloadDir(
   const fileOps = runtime.fileOps ?? defaultArtifactFileOps;
   const uniqueName = resolveUniqueFileName(fileName, (name: string): boolean => fileOps.exists(dirUri, name));
   fileOps.write(dirUri, uniqueName, bytes);
+  const okRes: ArtifactSaveResult = { saved: true, fileName: uniqueName, uri: joinArtifactFileUri(dirUri, uniqueName) };
+  return okRes;
+}
+
+// 分块落盘：首块 write 创建文件，其余块 append；任何一步失败都删除半成品，避免留下残缺文件。
+export async function saveStreamToDownloadDir(
+  fileName: string,
+  firstChunk: Uint8Array,
+  totalBytes: number,
+  readChunk: ArtifactChunkReaderFn,
+  onProgress: (loadedBytes: number) => void,
+  dirUri: string,
+  runtime: ArtifactSaveRuntimeLike,
+): Promise<ArtifactSaveResult> {
+  const fileOps = runtime.fileOps ?? defaultArtifactFileOps;
+  const appendChunk = fileOps.append;
+  if (!appendChunk) {
+    throw new Error('SAVE_ARTIFACT_APPEND_UNSUPPORTED');
+  }
+  const uniqueName = resolveUniqueFileName(fileName, (name: string): boolean => fileOps.exists(dirUri, name));
+  fileOps.write(dirUri, uniqueName, firstChunk);
+  try {
+    let written = firstChunk.byteLength;
+    onProgress(written);
+    while (written < totalBytes) {
+      const want = Math.min(ARTIFACT_DOWNLOAD_CHUNK_BYTES, totalBytes - written);
+      const chunk = await readChunk(written, want);
+      if (chunk.byteLength === 0 || written + chunk.byteLength > totalBytes) {
+        throw new Error('下载失败（分块大小异常）');
+      }
+      appendChunk(dirUri, uniqueName, chunk);
+      written += chunk.byteLength;
+      onProgress(written);
+    }
+  } catch (err) {
+    const removeFile = fileOps.remove;
+    if (removeFile) {
+      try {
+        removeFile(dirUri, uniqueName);
+      } catch {
+        // 清理失败不覆盖原始错误
+      }
+    }
+    throw err;
+  }
   const okRes: ArtifactSaveResult = { saved: true, fileName: uniqueName, uri: joinArtifactFileUri(dirUri, uniqueName) };
   return okRes;
 }
@@ -1069,53 +1151,95 @@ async function requestArtifactDownloadDirUri(runtime: ArtifactSaveRuntimeLike): 
   return firstUri.endsWith('/') ? firstUri : `${firstUri}/`;
 }
 
-// 生成产物保存器：DOWNLOAD 模式目录优先复用（options > 注入存储 > 实例内缓存），
-// 目录失效（写盘抛错）时丢弃缓存重新拉取一次；权限取消/目录不可得返回 cancelled。
-export function createArtifactSaveFn(runtime: ArtifactSaveRuntimeLike): SaveArtifactFn {
-  let instanceCachedDirUri = '';
-  const saver: SaveArtifactFn = async (fileName: string, bytes: Uint8Array, options?: SaveArtifactOptions): Promise<ArtifactSaveResult> => {
-    try {
-      let dirUri = String(options?.downloadDirUri ?? '').trim();
-      if (!dirUri && runtime.downloadDirStore) {
-        dirUri = String(await runtime.downloadDirStore.read() ?? '').trim();
-      }
-      if (!dirUri) {
-        dirUri = instanceCachedDirUri;
-      }
-      if (dirUri) {
-        let writeFailed = false;
-        try {
-          const directRes = await saveBytesToDownloadDir(fileName, bytes, dirUri, runtime);
-          instanceCachedDirUri = dirUri.endsWith('/') ? dirUri : `${dirUri}/`;
-          return directRes;
-        } catch {
-          writeFailed = true;
-        }
-        if (writeFailed && dirUri === instanceCachedDirUri) {
-          instanceCachedDirUri = '';
-        }
-      }
-      const freshDir = await requestArtifactDownloadDirUri(runtime);
-      instanceCachedDirUri = freshDir;
-      if (runtime.downloadDirStore) {
-        await runtime.downloadDirStore.write(freshDir);
-      }
-      const savedRes = await saveBytesToDownloadDir(fileName, bytes, freshDir, runtime);
-      return savedRes;
-    } catch (err) {
-      const code = Number((err as BusinessError)?.code ?? 0);
-      if (code === 13900042 || code === 201) {
-        const cancelledRes: ArtifactSaveResult = { saved: false, cancelled: true, fileName: fileName, error: 'SAVE_ARTIFACT_CANCELLED' };
-        return cancelledRes;
-      }
-      const message = String((err as Error)?.message ?? '');
-      if (message === 'SAVE_ARTIFACT_DIR_UNAVAILABLE') {
-        const cancelledRes: ArtifactSaveResult = { saved: false, cancelled: true, fileName: fileName, error: 'SAVE_ARTIFACT_CANCELLED' };
-        return cancelledRes;
-      }
-      const failedRes: ArtifactSaveResult = { saved: false, fileName: fileName, error: 'SAVE_ARTIFACT_FAILED' };
-      return failedRes;
+// 下载目录解析 + 失败重试的共用骨架：整包保存器与分块保存器都经它落盘，行为一致。
+// 目录失效（写盘抛错）时丢弃缓存重新拉取一次；「下载失败」类网络错误不是目录问题，直接上抛不重试。
+class ArtifactDirCache {
+  dirUri: string = '';
+}
+
+async function saveViaDownloadDir(
+  runtime: ArtifactSaveRuntimeLike,
+  cache: ArtifactDirCache,
+  fileName: string,
+  options: SaveArtifactOptions | undefined,
+  perform: (dirUri: string) => Promise<ArtifactSaveResult>,
+): Promise<ArtifactSaveResult> {
+  try {
+    let dirUri = String(options?.downloadDirUri ?? '').trim();
+    if (!dirUri && runtime.downloadDirStore) {
+      dirUri = String(await runtime.downloadDirStore.read() ?? '').trim();
     }
+    if (!dirUri) {
+      dirUri = cache.dirUri;
+    }
+    if (dirUri) {
+      let writeFailed = false;
+      try {
+        const directRes = await perform(dirUri);
+        cache.dirUri = dirUri.endsWith('/') ? dirUri : `${dirUri}/`;
+        return directRes;
+      } catch (err) {
+        if (String((err as Error)?.message ?? '').startsWith('下载失败')) {
+          throw err;
+        }
+        writeFailed = true;
+      }
+      if (writeFailed && dirUri === cache.dirUri) {
+        cache.dirUri = '';
+      }
+    }
+    const freshDir = await requestArtifactDownloadDirUri(runtime);
+    cache.dirUri = freshDir;
+    if (runtime.downloadDirStore) {
+      await runtime.downloadDirStore.write(freshDir);
+    }
+    const savedRes = await perform(freshDir);
+    return savedRes;
+  } catch (err) {
+    const code = Number((err as BusinessError)?.code ?? 0);
+    if (code === 13900042 || code === 201) {
+      const cancelledRes: ArtifactSaveResult = { saved: false, cancelled: true, fileName: fileName, error: 'SAVE_ARTIFACT_CANCELLED' };
+      return cancelledRes;
+    }
+    const message = String((err as Error)?.message ?? '');
+    if (message === 'SAVE_ARTIFACT_DIR_UNAVAILABLE') {
+      const cancelledRes: ArtifactSaveResult = { saved: false, cancelled: true, fileName: fileName, error: 'SAVE_ARTIFACT_CANCELLED' };
+      return cancelledRes;
+    }
+    if (message.startsWith('下载失败')) {
+      const netFailed: ArtifactSaveResult = { saved: false, fileName: fileName, error: message };
+      return netFailed;
+    }
+    const failedRes: ArtifactSaveResult = { saved: false, fileName: fileName, error: 'SAVE_ARTIFACT_FAILED' };
+    return failedRes;
+  }
+}
+
+// 生成产物保存器：DOWNLOAD 模式目录优先复用（options > 注入存储 > 实例内缓存），
+// 权限取消/目录不可得返回 cancelled。
+export function createArtifactSaveFn(runtime: ArtifactSaveRuntimeLike): SaveArtifactFn {
+  const cache = new ArtifactDirCache();
+  const saver: SaveArtifactFn = async (fileName: string, bytes: Uint8Array, options?: SaveArtifactOptions): Promise<ArtifactSaveResult> => {
+    return await saveViaDownloadDir(runtime, cache, fileName, options,
+      (dirUri: string): Promise<ArtifactSaveResult> => saveBytesToDownloadDir(fileName, bytes, dirUri, runtime));
+  };
+  return saver;
+}
+
+// 分块保存器：与整包保存器共用目录解析/重试逻辑，区别只在落盘方式（逐块追加，内存只占一块）。
+export function createArtifactStreamSaveFn(runtime: ArtifactSaveRuntimeLike): SaveArtifactStreamFn {
+  const cache = new ArtifactDirCache();
+  const saver: SaveArtifactStreamFn = async (
+    fileName: string,
+    firstChunk: Uint8Array,
+    totalBytes: number,
+    readChunk: ArtifactChunkReaderFn,
+    onProgress: (loadedBytes: number) => void,
+    options?: SaveArtifactOptions,
+  ): Promise<ArtifactSaveResult> => {
+    return await saveViaDownloadDir(runtime, cache, fileName, options,
+      (dirUri: string): Promise<ArtifactSaveResult> =>
+        saveStreamToDownloadDir(fileName, firstChunk, totalBytes, readChunk, onProgress, dirUri, runtime));
   };
   return saver;
 }
@@ -2166,34 +2290,73 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     }
   };
 
+  const artifactDownloadPath = (clean: ValidatedArtifactInput): string =>
+    `/api/mobile/sessions/${encodeURIComponent(clean.sessionId)}/download?path=${encodeURIComponent(clean.path)}`;
+
+  // 首次探测：只取首块（Range 0-1MB），据 206 的 content-range 得到总大小；对端不支持 Range 时 200 返回整包。
+  // 大文件整包一次取回会撞上中转的单次响应上限/超时（128MB APK 报 502），所以一律按 1MB 分块。
+  const probeArtifactDownload = async (cleanId: string, clean: ValidatedArtifactInput): Promise<ArtifactDownloadProbe> => {
+    if (!deps?.tunnelClient) {
+      const noClient: ArtifactDownloadProbe = { ok: false, partial: false, totalBytes: 0, error: '控制台未连接' };
+      return noClient;
+    }
+    const firstHeaders: Record<string, string> = { 'range': `bytes=0-${ARTIFACT_DOWNLOAD_CHUNK_BYTES - 1}` };
+    const firstInit: HarmonyFetchInit = { headers: firstHeaders };
+    const res = await deps.tunnelClient.fetchForConsole(cleanId, artifactDownloadPath(clean), firstInit);
+    if (!res.ok) {
+      const failRes: ArtifactDownloadProbe = { ok: false, partial: false, totalBytes: 0, error: `下载失败（${res.status}）` };
+      return failRes;
+    }
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (res.status !== 206) {
+      const whole: ArtifactDownloadProbe = { ok: true, bytes: bytes, partial: false, totalBytes: bytes.byteLength };
+      return whole;
+    }
+    const total = parseContentRangeTotal(readResponseHeader(res, 'content-range'));
+    if (total <= 0) {
+      const badRange: ArtifactDownloadProbe = { ok: false, partial: false, totalBytes: 0, error: '下载失败（无法确定文件大小）' };
+      return badRange;
+    }
+    const partialRes: ArtifactDownloadProbe = { ok: true, bytes: bytes, partial: true, totalBytes: total };
+    return partialRes;
+  };
+
+  // 取 [offset, offset+length) 一块；后续块必须是 206，否则报错而非拼出残缺文件。
+  const readArtifactRange = async (
+    cleanId: string,
+    clean: ValidatedArtifactInput,
+    offset: number,
+    length: number,
+  ): Promise<Uint8Array> => {
+    if (!deps?.tunnelClient) {
+      throw new Error('下载失败（控制台未连接）');
+    }
+    const chunkHeaders: Record<string, string> = { 'range': `bytes=${offset}-${offset + length - 1}` };
+    const chunkInit: HarmonyFetchInit = { headers: chunkHeaders };
+    const part = await deps.tunnelClient.fetchForConsole(cleanId, artifactDownloadPath(clean), chunkInit);
+    if (part.status !== 206) {
+      throw new Error(`下载失败（分块 ${part.status}）`);
+    }
+    return new Uint8Array(await part.arrayBuffer());
+  };
+
+  // 整包读进内存的取回：仅用于分享、预览和注入的整包保存器，受内存保护上限约束；下载保存走分块写盘，不经这里。
   const fetchArtifactBytesForConsole = async (
     cleanId: string,
     clean: ValidatedArtifactInput,
     onProgress?: ArtifactFetchProgressFn,
+    knownProbe?: ArtifactDownloadProbe,
   ): Promise<ArtifactBytesFetchOutcome> => {
-    if (!deps?.tunnelClient) {
-      const noClient: ArtifactBytesFetchOutcome = { ok: false, error: '控制台未连接' };
-      return noClient;
+    const probe = knownProbe ?? await probeArtifactDownload(cleanId, clean);
+    if (!probe.ok || !probe.bytes) {
+      const probeFail: ArtifactBytesFetchOutcome = { ok: false, error: probe.error ?? '下载失败，请重试' };
+      return probeFail;
     }
-    const downloadPath = `/api/mobile/sessions/${encodeURIComponent(clean.sessionId)}/download?path=${encodeURIComponent(clean.path)}`;
-    // 大文件整包一次取回会撞上中转的单次响应上限/超时（128MB APK 报 502），
-    // 所以按 1MB Range 分块取，每块完成实时上报进度；对端不支持 Range 时第一块返回 200，等同整包下载。
-    const firstHeaders: Record<string, string> = { 'range': `bytes=0-${ARTIFACT_DOWNLOAD_CHUNK_BYTES - 1}` };
-    const firstInit: HarmonyFetchInit = { headers: firstHeaders };
-    const res = await deps.tunnelClient.fetchForConsole(cleanId, downloadPath, firstInit);
-    if (!res.ok) {
-      const failRes: ArtifactBytesFetchOutcome = { ok: false, error: `下载失败（${res.status}）` };
-      return failRes;
-    }
-    let bytes = new Uint8Array(await res.arrayBuffer());
-    if (res.status === 206) {
-      const total = parseContentRangeTotal(readResponseHeader(res, 'content-range'));
-      if (total <= 0) {
-        const badRange: ArtifactBytesFetchOutcome = { ok: false, error: '下载失败（无法确定文件大小）' };
-        return badRange;
-      }
-      if (total > ARTIFACT_MAX_DOWNLOAD_BYTES) {
-        const tooBig: ArtifactBytesFetchOutcome = { ok: false, error: '文件超过 300MB 上限' };
+    let bytes = probe.bytes;
+    if (probe.partial) {
+      const total = probe.totalBytes;
+      if (total > ARTIFACT_MAX_IN_MEMORY_BYTES) {
+        const tooBig: ArtifactBytesFetchOutcome = { ok: false, error: ARTIFACT_IN_MEMORY_LIMIT_ERROR };
         return tooBig;
       }
       const whole = new Uint8Array(total);
@@ -2201,15 +2364,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       let filled = bytes.byteLength;
       if (onProgress) onProgress(filled, total);
       while (filled < total) {
-        const last = Math.min(filled + ARTIFACT_DOWNLOAD_CHUNK_BYTES, total) - 1;
-        const chunkHeaders: Record<string, string> = { 'range': `bytes=${filled}-${last}` };
-        const chunkInit: HarmonyFetchInit = { headers: chunkHeaders };
-        const part = await deps.tunnelClient.fetchForConsole(cleanId, downloadPath, chunkInit);
-        if (part.status !== 206) {
-          const partFail: ArtifactBytesFetchOutcome = { ok: false, error: `下载失败（分块 ${part.status}）` };
-          return partFail;
-        }
-        const chunk = new Uint8Array(await part.arrayBuffer());
+        const chunk = await readArtifactRange(cleanId, clean, filled, Math.min(ARTIFACT_DOWNLOAD_CHUNK_BYTES, total - filled));
         if (chunk.byteLength === 0 || filled + chunk.byteLength > total) {
           const partBad: ArtifactBytesFetchOutcome = { ok: false, error: '下载失败（分块大小异常）' };
           return partBad;
@@ -2220,12 +2375,12 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       }
       bytes = whole;
     }
-    if (bytes.byteLength > ARTIFACT_MAX_DOWNLOAD_BYTES) {
-      const tooLarge: ArtifactBytesFetchOutcome = { ok: false, error: '文件超过 300MB 上限' };
+    if (bytes.byteLength > ARTIFACT_MAX_IN_MEMORY_BYTES) {
+      const tooLarge: ArtifactBytesFetchOutcome = { ok: false, error: ARTIFACT_IN_MEMORY_LIMIT_ERROR };
       return tooLarge;
     }
     // 200 全量或对端不带 Content-Length/Range 时优雅兼容：整包到手即视为 100%（206 分块路径已逐块上报，不重复）。
-    if (res.status !== 206 && onProgress) onProgress(bytes.byteLength, bytes.byteLength);
+    if (!probe.partial && onProgress) onProgress(bytes.byteLength, bytes.byteLength);
     const okBytes: ArtifactBytesFetchOutcome = { ok: true, bytes: bytes, totalBytes: bytes.byteLength };
     return okBytes;
   };
@@ -2255,6 +2410,7 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     fileOps: deps?.artifactFileOps,
   };
   const bridgeArtifactSaver: SaveArtifactFn = deps?.saveArtifactImpl ?? createArtifactSaveFn(bridgeSaveRuntime);
+  const bridgeArtifactStreamSaver: SaveArtifactStreamFn = deps?.saveArtifactStreamImpl ?? createArtifactStreamSaveFn(bridgeSaveRuntime);
 
   const downloadArtifact = async (
     frame: BridgeFrameContext,
@@ -2301,18 +2457,45 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     }
     emitProgress('downloading', 0, 0);
     try {
-      const fetched = await fetchArtifactBytesForConsole(cleanId, clean, (loadedBytes: number, totalBytes: number): void => {
-        emitProgress('downloading', loadedBytes, totalBytes);
-      });
-      if (!fetched.ok || !fetched.bytes) {
-        const message = fetched.error ?? '下载失败，请重试';
+      const probe = await probeArtifactDownload(cleanId, clean);
+      if (!probe.ok || !probe.bytes) {
+        const message = probe.error ?? '下载失败，请重试';
         emitProgress('error', 0, 0, undefined, message);
         const failRes: ArtifactDownloadResult = { ok: false, downloadId: downloadId, fileName: fileName, error: message };
         return failRes;
       }
-      const totalBytes = fetched.bytes.byteLength;
-      emitProgress('saving', totalBytes, totalBytes);
-      const saved = await bridgeArtifactSaver(fileName, fetched.bytes);
+      const firstChunk = probe.bytes;
+      let totalBytes = probe.totalBytes;
+      let saved: ArtifactSaveResult;
+      // 分块写盘：对端按 Range 返回 206、文件不止一块、且没有注入整包保存器时，逐块追加落盘，内存只占一块，下载不限大小。
+      // 自定义文件接口没有 append 时退回整包保存（受内存保护上限约束），默认文件接口恒有 append。
+      const canStream = !deps?.saveArtifactImpl && (!deps?.artifactFileOps || deps.artifactFileOps.append !== undefined);
+      if (probe.partial && totalBytes > firstChunk.byteLength && canStream) {
+        emitProgress('downloading', firstChunk.byteLength, totalBytes);
+        saved = await bridgeArtifactStreamSaver(
+          fileName,
+          firstChunk,
+          totalBytes,
+          (offset: number, length: number): Promise<Uint8Array> => readArtifactRange(cleanId, clean, offset, length),
+          (loadedBytes: number): void => { emitProgress('downloading', loadedBytes, totalBytes); },
+        );
+        if (saved.saved) {
+          emitProgress('saving', totalBytes, totalBytes);
+        }
+      } else {
+        const fetched = await fetchArtifactBytesForConsole(cleanId, clean, (loadedBytes: number, loadedTotal: number): void => {
+          emitProgress('downloading', loadedBytes, loadedTotal);
+        }, probe);
+        if (!fetched.ok || !fetched.bytes) {
+          const message = fetched.error ?? '下载失败，请重试';
+          emitProgress('error', 0, 0, undefined, message);
+          const failRes: ArtifactDownloadResult = { ok: false, downloadId: downloadId, fileName: fileName, error: message };
+          return failRes;
+        }
+        totalBytes = fetched.bytes.byteLength;
+        emitProgress('saving', totalBytes, totalBytes);
+        saved = await bridgeArtifactSaver(fileName, fetched.bytes);
+      }
       if (saved.cancelled) {
         const message = saved.error ?? 'SAVE_ARTIFACT_CANCELLED';
         emitProgress('error', totalBytes, totalBytes, undefined, message);
