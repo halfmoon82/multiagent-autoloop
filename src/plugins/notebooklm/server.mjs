@@ -22,6 +22,11 @@ export const MCP_PROTOCOL_VERSION = '2025-06-18';
 const MAX_TEXT_JSON = 12000;
 const INTERNAL_DELIVERY_TOOLS = new Set(['notebooklm_claim_deliverables', 'notebooklm_confirm_delivery']);
 
+// 套餐页面只显示当前档位徽标：Pro 显示 PRO、Ultra 显示 ULTRA，两者都代表付费权益已生效。
+export function hasPaidPlanBadge(text) {
+  return /\b(?:pro|ultra)\b/i.test(String(text || ''));
+}
+
 const appUi = visibility => ({ ui: { resourceUri: PANEL_URI, visibility } });
 
 const textProp = { type: 'string' };
@@ -260,7 +265,7 @@ export function createNotebooklmService({
             const st = await inspectLogin(cdp);
             if (st.onAccountsHost || st.hasPassword || st.hasCaptcha || st.landingSignIn) return { loginStatus: 'login_required', pro: false, message: '登录已失效，请在浏览器处理。' };
             if (st.hasNewNotebook || /\/notebook\//.test(new URL(st.url).pathname)) {
-              const pro = await cdp.evaluate(`document.body.innerText.slice(0, 3000)`).then(t => /\bPRO\b/i.test(t)).catch(() => false);
+              const pro = await cdp.evaluate(`document.body.innerText.slice(0, 3000)`).then(hasPaidPlanBadge).catch(() => false);
               return { loginStatus: 'ok', pro, message: '已连接本机已登录的 Google 账号（复用现有页面核验）。' };
             }
           } finally { cdp.close(); }
@@ -280,7 +285,7 @@ export function createNotebooklmService({
         return { loginStatus: 'login_required', pro: false, message: '未登录或登录已过期，请点「打开本机登录窗口」亲自登录。' };
       }
       if (state?.hasNewNotebook) {
-        return { loginStatus: 'ok', pro: /\bPro\b/i.test(state.bodyHead || ''), message: '已连接本机 Google 账号。' };
+        return { loginStatus: 'ok', pro: hasPaidPlanBadge(state.bodyHead), message: '已连接本机 Google 账号。' };
       }
       return { loginStatus: 'unknown', pro: false, message: '页面已打开但暂未确认账号头像，请稍后再点「重新检测登录」。' };
     } finally {
