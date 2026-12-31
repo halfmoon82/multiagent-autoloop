@@ -697,6 +697,12 @@ function parseContentRangeTotal(value: string): number {
   return Number.isSafeInteger(total) && total > 0 ? total : 0;
 }
 
+// 解析 content-range 起始偏移（bytes 100-199/500 → 100）；格式不符返回 -1 表示无法校验。
+function parseContentRangeStart(value: string): number {
+  const m = /^bytes\s+(\d+)-\d+\/\d+$/.exec(String(value || '').trim());
+  return m ? Number(m[1]) : -1;
+}
+
 function parsePositiveContentLength(res: HarmonyHttpResponse): number {
   const raw = readResponseHeader(res, 'content-length').trim();
   if (!raw) return 0;
@@ -1098,8 +1104,8 @@ export async function saveStreamToDownloadDir(
     throw new Error('SAVE_ARTIFACT_APPEND_UNSUPPORTED');
   }
   const uniqueName = resolveUniqueFileName(fileName, (name: string): boolean => fileOps.exists(dirUri, name));
-  fileOps.write(dirUri, uniqueName, firstChunk);
   try {
+    fileOps.write(dirUri, uniqueName, firstChunk);
     let written = firstChunk.byteLength;
     onProgress(written);
     while (written < totalBytes) {
@@ -2337,7 +2343,17 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
     if (part.status !== 206) {
       throw new Error(`下载失败（分块 ${part.status}）`);
     }
-    return new Uint8Array(await part.arrayBuffer());
+    // 响应区段必须与请求起点一致，否则拼出的文件会错位；起点校验在 content-range 可解析时进行。
+    const rangeStart = parseContentRangeStart(readResponseHeader(part, 'content-range'));
+    if (rangeStart >= 0 && rangeStart !== offset) {
+      throw new Error('下载失败（分块区段错位）');
+    }
+    try {
+      return new Uint8Array(await part.arrayBuffer());
+    } catch {
+      // 网络中断时 arrayBuffer 抛平台错误；必须归为「下载失败」，否则会被误判为保存目录失效而从头重下。
+      throw new Error('下载失败（分块读取中断）');
+    }
   };
 
   // 整包读进内存的取回：仅用于分享、预览和注入的整包保存器，受内存保护上限约束；下载保存走分块写盘，不经这里。
@@ -2471,7 +2487,6 @@ export function createNativeCapabilitiesBridge(deps?: NativeCapabilitiesDeps): N
       // 自定义文件接口没有 append 时退回整包保存（受内存保护上限约束），默认文件接口恒有 append。
       const canStream = !deps?.saveArtifactImpl && (!deps?.artifactFileOps || deps.artifactFileOps.append !== undefined);
       if (probe.partial && totalBytes > firstChunk.byteLength && canStream) {
-        emitProgress('downloading', firstChunk.byteLength, totalBytes);
         saved = await bridgeArtifactStreamSaver(
           fileName,
           firstChunk,

@@ -492,7 +492,7 @@ test('downloadArtifact 进度通道：1MB Range 分块连续上报 downloading -
   assert.equal(res.savedPath, 'file://docs/storage/Download/big.bin');
 });
 
-function makeStreamBridge(nativeMod, { total, failAtOffset = -1, events = [], diskOps = {} } = {}) {
+function makeStreamBridge(nativeMod, { total, failAtOffset = -1, abortAtOffset = -1, events = [], diskOps = {} } = {}) {
   const CHUNK = 1024 * 1024;
   const disk = { files: new Map(), maxChunk: 0, removed: [] };
   const fetches = [];
@@ -504,13 +504,16 @@ function makeStreamBridge(nativeMod, { total, failAtOffset = -1, events = [], di
         const end = Math.min(Number(m[2]), total - 1);
         fetches.push(start);
         if (start === failAtOffset) return new Response('boom', { status: 502 });
+        if (start === abortAtOffset) {
+          return { status: 206, headers: new Headers({ 'content-range': `bytes ${start}-${end}/${total}` }), arrayBuffer: async () => { throw new Error('network reset'); } };
+        }
         return new Response(new Uint8Array(end - start + 1).fill(start / CHUNK % 251), {
           status: 206,
           headers: { 'content-range': `bytes ${start}-${end}/${total}` },
         });
       },
     },
-    documentPicker: { save: async () => ['file://docs/storage/Download/'] },
+    documentPicker: { save: async () => { disk.pickerCalls = (disk.pickerCalls || 0) + 1; return ['file://docs/storage/Download/']; } },
     downloadDirStore: { read: async () => 'file://docs/storage/Download/', write: async () => {} },
     artifactFileOps: {
       exists: (_dir, name) => disk.files.has(name),
@@ -555,6 +558,22 @@ test('downloadArtifact 分块写盘：中途分块失败删除半成品并带回
   assert.match(res.error, /下载失败（分块 502）/);
   assert.deepEqual(disk.removed, ['broken.bin'], '半成品被清理');
   assert.equal(disk.files.size, 0);
+  assert.equal(events.at(-1).phase, 'error');
+});
+
+test('downloadArtifact 分块写盘：分块响应体读取中途网络异常 → 报下载失败、清理半成品，不重取保存目录、不从头重下', async () => {
+  const nativeMod = await importArkTs('harmony/entry/src/main/ets/NativeCapabilities.ets');
+  const frame = { isMainFrame: true, origin: 'nomoto://console' };
+  const CHUNK = 1024 * 1024;
+  const events = [];
+  const { bridge, disk, fetches } = makeStreamBridge(nativeMod, { total: 6 * CHUNK, abortAtOffset: 4 * CHUNK, events });
+  const res = await bridge.downloadArtifact(frame, 'peer_a', { sessionId: 's1', path: 'drop.bin' });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /下载失败（分块读取中断）/);
+  assert.deepEqual(disk.removed, ['drop.bin'], '半成品被清理');
+  assert.equal(disk.files.size, 0);
+  assert.equal(disk.pickerCalls || 0, 0, '网络错误不得触发重新选择下载目录');
+  assert.deepEqual(fetches, [0, CHUNK, 2 * CHUNK, 3 * CHUNK, 4 * CHUNK], '不得从首块重新下载');
   assert.equal(events.at(-1).phase, 'error');
 });
 
