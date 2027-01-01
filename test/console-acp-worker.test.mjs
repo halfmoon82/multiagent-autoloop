@@ -4,14 +4,14 @@ import fs, { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdi
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createConsoleServer } from '../src/server.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { fakeAcp, ALLOW_ONCE, waitFor } from './fake-acp.mjs';
-import { ConsoleWorkerRequests, resolveWorkerLaunch, runConsoleWorker, workerPluginSource } from '../src/console-acp-worker.mjs';
+import { ConsoleWorkerRequests, resolveWorkerLaunch, runConsoleWorker, stripAcpCompressionFailureNoise, workerPluginSource } from '../src/console-acp-worker.mjs';
 import { ALLOWED_ACTIONS, createRunStore, ROOT_NODE } from '../src/dag-run.mjs';
 
 test('worker continues beyond 30 minutes until a completed result arrives', async t => {
@@ -546,6 +546,142 @@ test('a repair that still has invalid JSON is returned intact for Hub validation
     assert.equal(await runConsoleWorker({ ...f.turn, resume: session, prompt: repairPrompt('不是合法的 JSON') }, f.client), brokenReply);
     assert.equal(f.manager.list().length, 0);
   } finally { f.manager.dispose(); }
+});
+
+test('#1622 压缩失败回执从助手正文中剥离；仅含压缩失败时不静默清空', () => {
+  const noise = '❌ [ACP] Compression FAILED: no valid ranges parsed (kind=content-not-array, dropped=1). Rejected entries: entry 0.';
+  const body = '待你处理：需要主人在控制台确认凭据后继续。';
+  // 1) 开头被污染：剥离后取真实正文
+  assert.equal(stripAcpCompressionFailureNoise(`${noise}\n${body}`), body);
+  assert.equal(stripAcpCompressionFailureNoise(`${noise}\n${noise}\n${body}`), body);
+  // 2) 无污染原样返回
+  assert.equal(stripAcpCompressionFailureNoise(body), body);
+  // 3) 中间出现也剥离该行
+  assert.equal(stripAcpCompressionFailureNoise(`第一行\n${noise}\n第三行`), '第一行\n第三行');
+  // 4) 确认 marker 不误伤
+  assert.equal(stripAcpCompressionFailureNoise(`📦 [ACP] Compressed m00001–m00010 Auth\n${body}`), `📦 [ACP] Compressed m00001–m00010 Auth\n${body}`);
+  // 5) 仅含压缩失败无正文：不静默清空，保留原文
+  assert.equal(stripAcpCompressionFailureNoise(noise), noise);
+  assert.equal(stripAcpCompressionFailureNoise(`${noise}\n`), `${noise}\n`);
+  // 6) refused/no-op 变体与 [Compressed 失败前缀同样剥离
+  assert.equal(stripAcpCompressionFailureNoise(`❌ [ACP] Compression refused: quota\n${body}`), body);
+  assert.equal(stripAcpCompressionFailureNoise(`❌ [ACP] Compression no-op\n${body}`), body);
+  assert.equal(stripAcpCompressionFailureNoise(`[Compressed] entry 0 rejected\n${body}`), body);
+  // 7) 回执块不受影响
+  const receipt = `${noise}\n结论：交付完成\n\`\`\`agent-autoloop\n{"events":[]}\n\`\`\``;
+  assert.equal(stripAcpCompressionFailureNoise(receipt), `结论：交付完成\n\`\`\`agent-autoloop\n{"events":[]}\n\`\`\``);
+});
+
+test('#1622 复审 P2-3：finish 端到端净化 archive.reply 与 2000 字截断前的 recentRounds', async t => {
+  // 1980 字压缩失败前缀 + 真实业务结论：旧实现先 slice(0, 2000) 把真实结论挤丢，且 archive.reply 未净化。
+  const longNoise = `❌ [ACP] Compression FAILED: ${'x'.repeat(1960)}`;
+  const realConclusion = '真实结论：已完成全量核验并交付 PR #1654。';
+  const userPrompt = '排查日志里的 [Compressed] entry 0 rejected 问题';
+  const f = workerFixture({
+    updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `${longNoise}\n${realConclusion}` } }],
+  });
+  t.after(() => { f.manager.dispose(); rmSync(f.root, { recursive: true, force: true }); });
+  const output = [];
+  const reply = await runConsoleWorker(
+    { ...f.turn, prompt: userPrompt },
+    { ...f.client, emit: value => output.push(value) },
+  );
+  assert.equal(reply, realConclusion);
+  const requestId = output.at(-1).session;
+  const archive = JSON.parse(readFileSync(path.join(f.root, 'console-worker-continuations', `${requestId}.json`), 'utf8'));
+  assert.equal(archive.reply, realConclusion, 'archive.reply 应已剥离压缩报错噪声');
+  assert.doesNotMatch(archive.reply, /Compression FAILED/);
+  const agentRound = archive.recentRounds.find(item => item.role === 'agent');
+  const userRound = archive.recentRounds.find(item => item.role === 'user');
+  assert.equal(agentRound?.text, realConclusion, 'recentRounds 应在 2000 字截断前净化，避免超长报错前缀挤丢真实结论');
+  assert.equal(userRound?.text, userPrompt, 'user 原始提问不被误删');
+});
+
+test('#1621 复审 P1：session/load 返回 -32603+data.details(no rollout found) 端到端命中不可续接分支并写入 resumeInvalidated:true', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'console-worker-no-rollout-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  execFileSync('git', ['init', root], { stdio: 'ignore' });
+  const command = ['/fixture/codebuddy', '--acp', '--permission-mode', 'default'];
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({ agents: { buddy: { use: 'console-acp', access: 'edit', command } }, rules: [] }));
+  const contextFile = path.join(root, 'context.json');
+  writeFileSync(contextFile, JSON.stringify({ events: [{ type: 'scheduling.message', detail: JSON.stringify({ project: root, text: '首轮' }) }] }));
+
+  let spawnCount = 0;
+  const makeNoRolloutLoadChild = () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let buffer = '';
+    const child = { stdin, stdout, stderr, pid: 5254, kill() { stdout.end(); } };
+    stdin.on('data', chunk => {
+      buffer += chunk.toString();
+      let nl;
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        const raw = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!raw) continue;
+        const msg = JSON.parse(raw);
+        if (msg.method === 'initialize') {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentInfo: { name: 'fake-codex' }, agentCapabilities: { loadSession: true } } })}\n`);
+        } else if (msg.method === 'session/load') {
+          stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32603, message: 'Internal error', data: { details: 'no rollout found for thread-x' } },
+          })}\n`);
+        }
+      }
+    });
+    return child;
+  };
+
+  const manager = new SchedulingSessionManager({
+    cwd: root,
+    archiveRoot: root,
+    hubScheduling: false,
+    spawnFn: () => {
+      spawnCount += 1;
+      if (spawnCount === 1) {
+        return fakeAcp({
+          loadSession: true,
+          updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '首轮完成' } }],
+        }).child;
+      }
+      return makeNoRolloutLoadChild();
+    },
+  });
+  t.after(() => manager.dispose());
+  const server = createConsoleServer({ root, rulesFile, projectRoots: [root], hubUrl: 'http://127.0.0.1:1' }, manager);
+  const fetchFn = async (url, init) => {
+    const response = await request(server, init.body ? JSON.parse(init.body) : undefined, { url: new URL(url).pathname, method: init.method });
+    return { ok: response.status < 400, json: async () => response.body };
+  };
+  const client = { consoleUrl: 'http://127.0.0.1:50761', fetchFn, pollMs: 1, emit: () => {} };
+
+  const output = [];
+  await runConsoleWorker({ access: 'edit', command, cwd: root, prompt: '首轮任务', contextFile }, { ...client, emit: v => output.push(v) });
+  const priorSession = output.at(-1).session;
+
+  // 第二轮续跑遇到 -32603 + data.details(no rollout found)：必须命中不可续接分支，不空转重试
+  await assert.rejects(
+    () => runConsoleWorker({ access: 'edit', command, cwd: root, prompt: '继续', contextFile, resume: priorSession }, client),
+    error => {
+      assert.match(error.message, /resume or receipt repair requires a completed matching worker request/);
+      assert.match(error.message, /no rollout found for thread-x/);
+      return true;
+    },
+  );
+  const contArchive = JSON.parse(readFileSync(path.join(root, 'console-worker-continuations', `${priorSession}.json`), 'utf8'));
+  assert.equal(contArchive.resumeInvalidated, true, '命中不可续接分支后必须标记 resumeInvalidated: true');
+  assert.match(contArchive.recoveryFailure?.reason || '', /no rollout found for thread-x/);
+
+  // 再次用同一失效档案续跑应直接拒掉，不再 spawn 新 ACP 进程
+  await assert.rejects(
+    () => runConsoleWorker({ access: 'edit', command, cwd: root, prompt: '再次继续', contextFile, resume: priorSession }, client),
+    /resume or receipt repair requires a completed matching worker request/,
+  );
+  assert.equal(spawnCount, 2, '已标记 resumeInvalidated 后不得再次 spawn ACP 进程');
 });
 
 test('调度轮次通过 WorkBuddy 桥接续接原会话', async () => {
