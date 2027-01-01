@@ -1,0 +1,104 @@
+{
+  "plan_id": "2027-01-01-today-usage-completeness",
+  "title": "总览今日统计纳入直连会话与根治轮次数据缺失",
+  "status": "confirmed",
+  "confirmed_on": "2027-01-01",
+  "epic_issue": 1643,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1643",
+  "decisionRef": "console-session:aeb56266-dc6d-49fc-80f8-8ba434d1c71c 主人 2027-01-01 拍板 d4/d5 并指示拆出本独立计划（已吸收独立审阅 P0-2/P1-4/P2-3/P2-5 修补）",
+  "optionalHighRiskActions": [],
+  "nodes": [
+    {
+      "id": "usage-no-model-and-platform-capture",
+      "issue": 1644,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1644",
+      "title": "踢除无模型脚本误报与打通全平台 Token 多源采集",
+      "depends_on": [],
+      "complexity": "heavy",
+      "contract": {
+        "input": "PRD/Spec 节点 2.1，决策 d5 及独立审阅 P0-2/P1-4 修补要求",
+        "output": "src/chain-usage.mjs 统一无模型执行者判定并显式排除真实调模型的 opt-chain-stage-*；在 src/console-acp-worker.mjs、src/hub-acp-worker.mjs、src/hub-acp-usage.mjs、src/provider-usage.mjs、src/opt-chain.mjs 修通 WorkBuddy/Claude/Antigravity/Codex/opt-chain 多源 Token 采集与 Claude 对账误判，并将普通 Hub run 的数字 runId 落账进 usage-requests.jsonl；provider-usage 4MiB 轮转改为保留 .1 备份防止丢当日账",
+        "error_behavior": "采集异常绝不阻塞或影响主执行轮次；无可靠 Token 证据时不编造数值；不把真实调模型的 opt-chain-stage-* 误判为无模型；轮转不清空丢当日数据",
+        "acceptance_example": "无模型脚本识别（含 opt-chain-stage-* 反例）、全平台多源采集与普通 Hub runId 落账、Claude 对账修正、4MiB 轮转保留 .1 备份单测通过，npm test 全绿",
+        "files": [
+          "src/hub-acp-worker.mjs",
+          "src/console-acp-worker.mjs",
+          "src/hub-acp-usage.mjs",
+          "src/provider-usage.mjs",
+          "src/chain-usage.mjs",
+          "src/opt-chain.mjs",
+          "test/usage-receipt-pipeline.test.mjs",
+          "test/provider-usage-pipeline.test.mjs",
+          "test/chain-usage.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "direct-session-ledger-and-subscription-policy",
+      "issue": 1645,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1645",
+      "title": "直连会话脱敏轮次标识与包月套餐不折算官价口径",
+      "depends_on": [],
+      "complexity": "heavy",
+      "contract": {
+        "input": "PRD/Spec 节点 2.2，决策 d4/d5 及独立审阅 P2-5 兼容约束",
+        "output": "src/scheduling-session.mjs 为直连普通会话（normal）与设计会话（design）每轮写入稳定 turnId 与 sessionKind，严守 usage-requests.jsonl 零提示词/正文/密钥/个人绝对路径脱敏；src/official-cost.mjs 固化 subscription 包月套餐轮次仅标 billing.subscription（套餐内）不做官价折算，同时完整保留按量付费（pay-as-you-go）既有官价估算契约",
+        "error_behavior": "绝不向旁车账本写入个人绝对路径或敏感文本；包月套餐绝不折算生成官价估算；严禁破坏按量付费既有 officialCost 契约与测试",
+        "acceptance_example": "直连 normal/design 轮次 turnId 与 sessionKind 写入+脱敏测试、包月套餐标 subscription 且不生成 officialCost 同时 pay-as-you-go 契约保持全绿，npm test 通过",
+        "files": [
+          "src/scheduling-session.mjs",
+          "src/official-cost.mjs",
+          "test/scheduling-session.test.mjs",
+          "test/official-cost.test.mjs",
+          "test/billing-label.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "today-settlement-merge-and-backfill",
+      "issue": 1641,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1641",
+      "title": "直连会话融合今日总账、旁车反补与无模型脚本清零",
+      "depends_on": [
+        "usage-no-model-and-platform-capture",
+        "direct-session-ledger-and-subscription-policy"
+      ],
+      "complexity": "heavy",
+      "contract": {
+        "input": "PRD/Spec 节点 2.3，决策 d4/d5 及独立审阅 P1-4/P2-3 修补要求",
+        "output": "usage-settlement 与 project-usage 消费 noModelAgentsOf 自动标无模型脚本 usageNoModel=true 零误报；兼容读取 usage-requests.jsonl 与 .1 轮转备份并按 runId 反补缺失 Hub Token；读取当日 role=session 直连普通/设计会话轮次按 (sessionId, turnId) 合并去重并排除 role=hub/worker 与含 runId 记录，经 sessionId 归一化归属项目，默认主机时区与显式时区路径均将轮次/Token/实报费用与套餐内状态并入 totals.doneToday 与项目今日统计；server.mjs 将账本文件签名（ino:size:mtimeMs）纳入 /api/state 与 /api/project-usage 缓存键实现即时刷新",
+        "error_behavior": "绝不与 Hub 调度/worker 轮次双算；同轮多请求合并计 1 轮；跨结算日严格隔离；无定价依据不编造费用或假 $0；兼容空运行目录静态测试；零前端 UI 改动",
+        "acceptance_example": "普通与设计会话计入默认时区总览 doneToday 及项目今日统计、与 Hub 去重不双算、无模型脚本零误报、双文件旁车按 runId 反补、账本变化立即失效缓存、包月套餐标套餐内且不做官价折算回归测试全绿，npm test 与 npm run test:browser 通过",
+        "files": [
+          "src/usage-settlement.mjs",
+          "src/project-usage.mjs",
+          "src/server.mjs",
+          "test/usage-settlement-accuracy.test.mjs",
+          "test/project-usage.test.mjs",
+          "test/state.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "integration-review",
+      "issue": 1646,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1646",
+      "title": "今日统计纳入直连会话与根治轮次数据缺失全链独立只读整合审阅",
+      "depends_on": [
+        "usage-no-model-and-platform-capture",
+        "direct-session-ledger-and-subscription-policy",
+        "today-settlement-merge-and-backfill"
+      ],
+      "complexity": "heavy",
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "全部 3 个业务节点交付 PR、审阅记录与 PRD/Spec 全部验收标准（d4/d5）",
+        "output": "独立只读审查无模型脚本零误报（不误杀 opt-chain-stage-*）、全平台 Token 采集与双文件旁车按 runId 反补、直连普通/设计会话与 Hub 去重不双算、默认时区与缓存即时刷新、包月套餐标套餐内不做官价折算（不破按量契约）与旁车账本脱敏不变量",
+        "error_behavior": "P0–P2 问题阻断并退回对应节点；不部署、不改本机真实规则",
+        "acceptance_example": "npm test 与 npm run test:browser 全绿，P0–P2 清零",
+        "files": []
+      }
+    }
+  ]
+}
