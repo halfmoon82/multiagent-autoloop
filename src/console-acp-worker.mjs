@@ -251,6 +251,16 @@ export function resolveWorkerLaunch(config, body, { priorWorkspace = false, dagW
 const REPAIR_PREFIX = '你上一条消息的回执读不懂（';
 const REPAIR_SUFFIX = '）。你做过的事不要重做，也不要调用任何工具，只把最后一条消息按格式重写一遍：第一行是结论，末尾一个标记为 agent-autoloop 的代码块，里面是合法的 JSON。';
 const SCHEDULING_RECEIPT_FENCE = /(?<=^|\n)([ \t]*```agent-autoloop[ \t]*\r?\n)([\s\S]*?)(\r?\n[ \t]*```[ \t]*(?=\r?\n|$))/g;
+// billion-context 压缩失败回执（❌ [ACP] Compression FAILED/refused/no-op）与失败标记（[Compressed] 前缀）
+// 由代理注入助手正文开头；确认 marker（📦 [ACP] Compressed …）不在此列。
+const ACP_COMPRESSION_FAILURE_LINE = /^[^\S\n]*(?:❌ \[ACP\] Compression (?:FAILED|refused|no-op)|\[Compressed\])[^\n]*(?:\r?\n|$)/gm;
+
+// #1622：剥离注入的压缩失败回执，只留真实业务正文；剥离后为空则保留原文（不静默清空）。
+export function stripAcpCompressionFailureNoise(text) {
+  if (typeof text !== 'string' || !text.includes('[ACP]') && !text.includes('[Compressed]')) return text;
+  const stripped = text.replace(ACP_COMPRESSION_FAILURE_LINE, '');
+  return stripped.trim() ? stripped : text;
+}
 
 export function isPrChainRuleName(name) {
   return /^(?:PR独立审阅|PR返工)(?:·.+)?$/.test(String(name ?? '').trim());
@@ -1041,7 +1051,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
       }
     }
     if (typeof session?.completedText === 'string') {
-      const text = session.completedText;
+      const text = stripAcpCompressionFailureNoise(session.completedText);
       // 结果事件统一走 buildHubAcpResultEvent：成功轮附归一化 usage，异常轮只透传纯标量脱敏观测。
       const completed = buildHubAcpResultEvent(
         { type: 'result', subtype: 'success', result: text, session: turn.resume || requestId, text, finished: true },
@@ -1066,7 +1076,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
       if (current.status === 'error' || current.status === 'closed') throw new Error(current.error || 'worker console session closed before completion');
       if (current.liveText && current.liveText !== lastLive) {
         lastLive = current.liveText;
-        emit({ type: 'assistant', message: { content: [{ type: 'text', text: lastLive }] } });
+        emit({ type: 'assistant', message: { content: [{ type: 'text', text: stripAcpCompressionFailureNoise(lastLive) }] } });
       }
       if (current.activity && current.activity !== lastActivity) { lastActivity = current.activity; emit({ type: 'tool_progress' }); }
       if (current.status === 'idle' && !current.hasPendingPermissions && !current.pendingPermissions?.length) {
@@ -1074,8 +1084,8 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         if (current.stopReason !== 'end_turn' || !text?.trim()) throw new Error('worker ended without a completed text response');
         const completed = await request(`/api/worker-sessions/${requestId}/finish`, {});
         const stripLabel = scheduling ? '调度轮' : (prChain ? 'PR 审阅/返工轮' : null);
-        const finalText = stripLabel && typeof completed.text === 'string'
-          ? stripSchedulingTimersFromReceipt(completed.text, { label: stripLabel })
+        const finalText = typeof completed.text === 'string'
+          ? stripAcpCompressionFailureNoise(stripLabel ? stripSchedulingTimersFromReceipt(completed.text, { label: stripLabel }) : completed.text)
           : completed.text;
         const settledObserved = completed.observedUsage ?? lastSessionObservedUsage ?? null;
         const settled = buildHubAcpResultEvent(

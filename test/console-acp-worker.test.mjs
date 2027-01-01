@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createConsoleServer } from '../src/server.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { fakeAcp, ALLOW_ONCE, waitFor } from './fake-acp.mjs';
-import { ConsoleWorkerRequests, resolveWorkerLaunch, runConsoleWorker, workerPluginSource } from '../src/console-acp-worker.mjs';
+import { ConsoleWorkerRequests, resolveWorkerLaunch, runConsoleWorker, stripAcpCompressionFailureNoise, workerPluginSource } from '../src/console-acp-worker.mjs';
 import { ALLOWED_ACTIONS, createRunStore, ROOT_NODE } from '../src/dag-run.mjs';
 
 test('worker continues beyond 30 minutes until a completed result arrives', async t => {
@@ -546,6 +546,30 @@ test('a repair that still has invalid JSON is returned intact for Hub validation
     assert.equal(await runConsoleWorker({ ...f.turn, resume: session, prompt: repairPrompt('不是合法的 JSON') }, f.client), brokenReply);
     assert.equal(f.manager.list().length, 0);
   } finally { f.manager.dispose(); }
+});
+
+test('#1622 压缩失败回执从助手正文中剥离；仅含压缩失败时不静默清空', () => {
+  const noise = '❌ [ACP] Compression FAILED: no valid ranges parsed (kind=content-not-array, dropped=1). Rejected entries: entry 0.';
+  const body = '待你处理：需要主人在控制台确认凭据后继续。';
+  // 1) 开头被污染：剥离后取真实正文
+  assert.equal(stripAcpCompressionFailureNoise(`${noise}\n${body}`), body);
+  assert.equal(stripAcpCompressionFailureNoise(`${noise}\n${noise}\n${body}`), body);
+  // 2) 无污染原样返回
+  assert.equal(stripAcpCompressionFailureNoise(body), body);
+  // 3) 中间出现也剥离该行
+  assert.equal(stripAcpCompressionFailureNoise(`第一行\n${noise}\n第三行`), '第一行\n第三行');
+  // 4) 确认 marker 不误伤
+  assert.equal(stripAcpCompressionFailureNoise(`📦 [ACP] Compressed m00001–m00010 Auth\n${body}`), `📦 [ACP] Compressed m00001–m00010 Auth\n${body}`);
+  // 5) 仅含压缩失败无正文：不静默清空，保留原文
+  assert.equal(stripAcpCompressionFailureNoise(noise), noise);
+  assert.equal(stripAcpCompressionFailureNoise(`${noise}\n`), `${noise}\n`);
+  // 6) refused/no-op 变体与 [Compressed 失败前缀同样剥离
+  assert.equal(stripAcpCompressionFailureNoise(`❌ [ACP] Compression refused: quota\n${body}`), body);
+  assert.equal(stripAcpCompressionFailureNoise(`❌ [ACP] Compression no-op\n${body}`), body);
+  assert.equal(stripAcpCompressionFailureNoise(`[Compressed] entry 0 rejected\n${body}`), body);
+  // 7) 回执块不受影响
+  const receipt = `${noise}\n结论：交付完成\n\`\`\`agent-autoloop\n{"events":[]}\n\`\`\``;
+  assert.equal(stripAcpCompressionFailureNoise(receipt), `结论：交付完成\n\`\`\`agent-autoloop\n{"events":[]}\n\`\`\``);
 });
 
 test('调度轮次通过 WorkBuddy 桥接续接原会话', async () => {
