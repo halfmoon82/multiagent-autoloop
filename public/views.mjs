@@ -292,6 +292,28 @@ export function extractFinalReportMeta(message) {
   };
 }
 
+const ARTIFACT_LABEL_BY_EXT = {
+  html: '网页预览', htm: '网页预览',
+  pdf: 'PDF 文档',
+  md: '文档', markdown: '文档', txt: '文档', rst: '文档', adoc: '文档', rtf: '文档',
+  png: '图片', jpg: '图片', jpeg: '图片', gif: '图片', webp: '图片', svg: '图片', bmp: '图片', avif: '图片', ico: '图片', heic: '图片', heif: '图片',
+  mp4: '视频', webm: '视频', mov: '视频', m4v: '视频', ogv: '视频', mkv: '视频', avi: '视频',
+  mp3: '音频', wav: '音频', m4a: '音频', aac: '音频', ogg: '音频', oga: '音频', opus: '音频', flac: '音频', weba: '音频',
+  apk: '安装包', hap: '安装包', app: '安装包', ipa: '安装包', dmg: '安装包', pkg: '安装包', msi: '安装包', exe: '安装包', deb: '安装包', rpm: '安装包', appimage: '安装包',
+  zip: '压缩包', tar: '压缩包', gz: '压缩包', tgz: '压缩包', bz2: '压缩包', xz: '压缩包', '7z': '压缩包', rar: '压缩包',
+  doc: '办公文档', docx: '办公文档', xls: '办公文档', xlsx: '办公文档', ppt: '办公文档', pptx: '办公文档', csv: '办公文档', ods: '办公文档', odt: '办公文档', odp: '办公文档',
+};
+
+function fallbackArtifactLabel(file) {
+  if (file?.source === 'dag-final-report') return 'DAG 终态交付报告';
+  const target = String(file?.path || file?.name || '');
+  const base = target.split(/[\\/]/).pop() || '';
+  const match = /\.([a-z0-9]+)$/i.exec(base);
+  const ext = match ? match[1].toLowerCase() : '';
+  if (ext && ARTIFACT_LABEL_BY_EXT[ext]) return ARTIFACT_LABEL_BY_EXT[ext];
+  return file?.kind === 'doc' ? '文档' : '文件';
+}
+
 export function renderArtifactPanel(sessionId, artifactsPanel) {
   const panel = el('div', 'artifact-panel');
   panel.setAttribute('aria-label', '会话产物文件');
@@ -302,9 +324,10 @@ export function renderArtifactPanel(sessionId, artifactsPanel) {
     const sizeText = file.size >= 1048576 ? `${Math.round(file.size / 1048576)}MB` : `${Math.max(1, Math.round(file.size / 1024))}KB`;
     item.title = `${file.name || file.path} · ${sizeText}${Number.isInteger(file.turn) && file.turn > 0 ? ` · 第 ${file.turn} 轮` : ''}${file.sha256 ? ` · .sha256 ${file.sha256.slice(0, 12)}` : ''}`;
     row.append(item);
-    if (file.source === 'dag-final-report' || file.label) {
-      row.append(el('span', 'chip artifact-tag', file.label || 'DAG 终态交付报告'));
-    }
+    const tagText = (typeof file.label === 'string' && file.label.trim()) || fallbackArtifactLabel(file);
+    const tag = el('span', 'chip artifact-tag', tagText);
+    tag.title = tagText;
+    row.append(tag);
     if (file.missing === true) {
       row.classList.add('artifact-row-missing');
       row.dataset.missing = '1';

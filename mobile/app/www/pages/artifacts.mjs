@@ -44,6 +44,25 @@ function extOf(nameOrPath) {
   return m ? m[1].toLowerCase() : '';
 }
 
+const MOBILE_LABEL_BY_EXT = {
+  html: '网页预览', htm: '网页预览',
+  pdf: 'PDF 文档',
+  md: '文档', markdown: '文档', txt: '文档', rst: '文档', adoc: '文档', rtf: '文档',
+  png: '图片', jpg: '图片', jpeg: '图片', gif: '图片', webp: '图片', svg: '图片', bmp: '图片', avif: '图片', ico: '图片', heic: '图片', heif: '图片',
+  mp4: '视频', webm: '视频', mov: '视频', m4v: '视频', ogv: '视频', mkv: '视频', avi: '视频',
+  mp3: '音频', wav: '音频', m4a: '音频', aac: '音频', ogg: '音频', oga: '音频', opus: '音频', flac: '音频', weba: '音频',
+  apk: '安装包', hap: '安装包', app: '安装包', ipa: '安装包', dmg: '安装包', pkg: '安装包', msi: '安装包', exe: '安装包', deb: '安装包', rpm: '安装包', appimage: '安装包',
+  zip: '压缩包', tar: '压缩包', gz: '压缩包', tgz: '压缩包', bz2: '压缩包', xz: '压缩包', '7z': '压缩包', rar: '压缩包',
+  doc: '办公文档', docx: '办公文档', xls: '办公文档', xlsx: '办公文档', ppt: '办公文档', pptx: '办公文档', csv: '办公文档', ods: '办公文档', odt: '办公文档', odp: '办公文档',
+};
+
+function inferMobileArtifactLabel(entry) {
+  if (entry?.source === 'dag-final-report') return 'DAG 终态交付报告';
+  const ext = extOf(entry?.path || entry?.name || '');
+  if (ext && MOBILE_LABEL_BY_EXT[ext]) return MOBILE_LABEL_BY_EXT[ext];
+  return entry?.kind === 'doc' ? '文档' : '文件';
+}
+
 function formatBytes(bytes) {
   const n = Number(bytes);
   if (!Number.isFinite(n) || n < 0) return '';
@@ -196,14 +215,26 @@ function setup(ctx, doc, win, root, F) {
 
   const normalize = value => (Array.isArray(value) ? value : []);
   let overLimitIds = new Set();
+  let artifactLabels = new Map();
   function rememberOverLimit(list, fallbackSessionId = '') {
     const next = new Set();
+    const nextLabels = new Map();
     for (const item of normalize(list)) {
       if (!item || typeof item !== 'object') continue;
       const id = str(item.id || `${str(item.sessionId ?? fallbackSessionId)}:${str(item.path)}`);
       if (Number(item.size) > MAX_DOWNLOAD_BYTES) next.add(id);
+      const rawLabel = typeof item.label === 'string' ? item.label.trim() : '';
+      nextLabels.set(id, rawLabel || inferMobileArtifactLabel(item));
     }
     overLimitIds = next;
+    artifactLabels = nextLabels;
+  }
+  function labelForRow(row) {
+    const fromRow = typeof row?.label === 'string' ? row.label.trim() : '';
+    if (fromRow) return fromRow;
+    const saved = artifactLabels.get(str(row?.id));
+    if (saved) return saved;
+    return inferMobileArtifactLabel(row);
   }
   function isOverDownloadLimit(rowId) {
     const id = str(rowId);
@@ -557,13 +588,20 @@ function setup(ctx, doc, win, root, F) {
     list.hidden = !plan.listVisible;
     for (const row of plan.artifacts) {
       const overLimit = isOverDownloadLimit(row.id);
-      const label = `${row.name} · ${row.taskLabel} · ${row.sizeText}${overLimit ? ' · 超过上限' : ''}`;
+      const rowLabel = labelForRow(row);
+      const label = `${row.name} · ${row.taskLabel} · ${row.sizeText}${overLimit ? ' · 超过上限' : ''} `;
       const item = button(doc, overLimit ? 'artifacts-row artifacts-row-over-limit' : 'artifacts-row', label, () => {
         pauseMediaTree(root);
         revokeObjectUrls();
         actionNotice = '';
         apply(openArtifactReader(browser, row.id));
       });
+      if (rowLabel) {
+        item.setAttribute('data-artifact-label', rowLabel);
+        const tag = el(doc, 'span', 'chip artifact-tag artifacts-row-tag', rowLabel);
+        tag.setAttribute('style', 'margin-left:6px;display:inline-block;padding:1px 6px;border-radius:5px;background:#eef3f1;color:#4a5a53;font-size:11px;line-height:1.4;vertical-align:middle;max-width:100%;overflow-wrap:anywhere');
+        item.appendChild(tag);
+      }
       if (row.selected) item.setAttribute('data-selected', '1');
       if (overLimit) item.setAttribute('data-over-limit', '1');
       list.appendChild(item);
@@ -600,8 +638,9 @@ function setup(ctx, doc, win, root, F) {
 
       const contentWrap = el(doc, 'div', 'artifacts-reader-content');
       for (const banner of banners) contentWrap.appendChild(banner);
+      const selectedLabel = labelForRow(plan.selected);
       contentWrap.appendChild(el(doc, 'p', 'artifacts-reader-meta',
-        `${plan.selected.path} · ${plan.selected.kindLabel} · ${sizeText} · 只读`));
+        `${plan.selected.path} · ${selectedLabel || plan.selected.kindLabel} · ${sizeText} · 只读`));
 
       if (actionNotice) {
         const noticeEl = el(doc, 'p', 'artifacts-action-notice', actionNotice);
