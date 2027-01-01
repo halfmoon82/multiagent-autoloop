@@ -35,12 +35,22 @@ export function resolveGhExecutable(env = process.env, { resolve = resolveExecut
 
 export const SWEEP_STATE_FILE = 'pr-review-chain-state.json';
 export const CLAIM_RELEASE_AUDIT_FILE = 'pr-review-claim-releases.jsonl';
+export const HANDOFF_METRICS_FILE = 'pr-review-handoff-metrics.jsonl';
+export const SWEEP_LOCK_BUSY_EXIT_CODE = 75;
+export const SWEEP_LOCK_BUSY_STATUS = 'lock_busy';
+export const DEFAULT_EDGE_DEBOUNCE_MS = 1_000;
+export const DEFAULT_EDGE_MIN_INTERVAL_MS = 10_000;
+export const DEFAULT_EDGE_LOCK_RETRY_MS = 2_000;
+export const DEFAULT_EDGE_MAX_LOCK_RETRIES = 6;
 const WAKE_AUDIT_FILE = 'pr-review-wakes.jsonl';
 const MAX_WAKE_ATTEMPTS = 12;
 const MAX_WAKE_MARKER_ATTEMPTS = 3;
 const AUDIT_FILE = 'permission-audit.jsonl';
 const MAX_AUDIT_BYTES = 4 * 1024 * 1024; // 只读审计文件末尾这么多字节：巡检看最近的，不扫全量
 const MAX_RELEASE_AUDIT_BYTES = 256 * 1024;
+const MAX_HANDOFF_METRICS_BYTES = 256 * 1024;
+const PENDING_HANDOFF_LIMIT = 200;
+const PENDING_HANDOFF_TTL_MS = 24 * 60 * 60 * 1000;
 const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const MAX_PRIOR_SUMMARY_CHARS = 2000;
 const LOOKBACK_MS = 6 * 60 * 60 * 1000; // 只处理最近 6 小时内开的 PR：上线时不追溯旧 PR
@@ -545,6 +555,45 @@ function appendClaimReleaseAudit(root, record) {
   try {
     if (statSync(file).size > MAX_RELEASE_AUDIT_BYTES) {
       writeFileSync(file, readClaimReleaseAudit(root, 50).map(row => `${JSON.stringify(row)}\n`).join(''), { mode: 0o600 });
+    }
+  } catch { /* 轮转失败不阻断巡检 */ }
+}
+
+function isoOrNull(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const ms = typeof value === 'number' ? value : Date.parse(String(value));
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function delayMsBetween(startIso, endIso) {
+  if (!startIso || !endIso) return null;
+  const a = Date.parse(startIso);
+  const b = Date.parse(endIso);
+  return Number.isFinite(a) && Number.isFinite(b) ? Math.max(0, b - a) : null;
+}
+
+/** 读取全链路交接 4 时间点度量记录（按时间顺序返回最近 limit 条）。 */
+export function readHandoffMetrics(root, limit = 50) {
+  if (!root) return [];
+  let raw;
+  try { raw = readFileSync(path.join(root, HANDOFF_METRICS_FILE), 'utf8'); }
+  catch { return []; }
+  const rows = [];
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    try { rows.push(JSON.parse(line)); } catch { /* 跳过坏行 */ }
+  }
+  return rows.slice(-limit);
+}
+
+function appendHandoffMetric(root, record) {
+  if (!root) return;
+  const file = path.join(root, HANDOFF_METRICS_FILE);
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  appendFileSync(file, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+  try {
+    if (statSync(file).size > MAX_HANDOFF_METRICS_BYTES) {
+      writeFileSync(file, readHandoffMetrics(root, 100).map(row => `${JSON.stringify(row)}\n`).join(''), { mode: 0o600 });
     }
   } catch { /* 轮转失败不阻断巡检 */ }
 }
@@ -1369,28 +1418,88 @@ export const SCHEDULING_HANDOFF_WAKE_VERDICTS = new Set(['blocked', 'over-limit-
  * - ensureWakeMarker({ repo, pr, verdict, body })：确认此结论的标记存在，缺失才追加。
  */
 export function createPrReviewSweeper({
-  root, readAudit, lookupPr, resolveBranch = async () => null, readRules, repoOf = gitRepoOf, rootOf = gitMainCheckout, postEvent, readRuns, readCards = async () => [], listSessions = null, readDagRuns = null, wake, now = () => Date.now(), log = console.log,
+  root, readAudit, lookupPr: rawLookupPr, resolveBranch = async () => null, readRules, repoOf = gitRepoOf, rootOf = gitMainCheckout, postEvent: rawPostEvent, readRuns: rawReadRuns, readCards: rawReadCards = async () => [], listSessions = null, readDagRuns = null, wake, now = () => Date.now(), log = console.log,
   // 僵死审阅轮次自愈（#790 / #823）与终态真实持有者即时释放（#938）：取消卡住的 run、查询并按真实 holder 释放占位。
-  cancelRun = null, releaseClaim = null, inspectClaim = null, findRun = null, lookupPrState = null, ensureWakeMarker = null, readEvent = null, readRuleRuns = null,
+  cancelRun: rawCancelRun = null, releaseClaim: rawReleaseClaim = null, inspectClaim: rawInspectClaim = null, findRun: rawFindRun = null, lookupPrState: rawLookupPrState = null, ensureWakeMarker: rawEnsureWakeMarker = null, readEvent: rawReadEvent = null, readRuleRuns: rawReadRuleRuns = null,
   stuckReviewMs = null, reviewSilenceMs = null, isProcessAlive = defaultIsProcessAlive,
   // PRD R5/#1501：可选主线对账回调 reconcilePrFacts(fact)，fact = { number, repo, state, verified, project, session }。
   // 仅在按 GitHub/Hub 实核 PR 真值后调用：MERGED/CLOSED 传核实终态（verified:true），核实失败传 state:null、verified:false。
   // 严格 repo+PR+project 边界（project 取被跟踪项自己的归属项目）；回调异常/缺失不阻断审阅主链路。
   reconcilePrFacts = null,
+  // 边沿触发场景传入快照首次观测到终态的时间点（ISO），与 runFinishedAt / nextEnqueuedAt / nextClaimedAt 组成 4 时间点交接度量。
+  edgeObservedAt = null,
   consoleBase = null, fetchImpl = globalThis.fetch,
 } = {}) {
   if (!root) throw new Error('PR 审阅巡检需要运行目录');
   const stateFile = path.join(root, SWEEP_STATE_FILE);
 
   async function sweep() {
+    const wallStart = Date.now();
+    const requestCounts = { hub: 0, github: 0 };
+    const wrapHub = fn => (typeof fn === 'function' ? (...args) => { requestCounts.hub += 1; return fn(...args); } : fn);
+    const wrapGh = fn => (typeof fn === 'function' ? (...args) => { requestCounts.github += 1; return fn(...args); } : fn);
+    const lookupPr = wrapGh(rawLookupPr);
+    const lookupPrState = wrapGh(rawLookupPrState);
+    const ensureWakeMarker = wrapGh(rawEnsureWakeMarker);
+    const inspectClaim = wrapGh(rawInspectClaim);
+    const releaseClaim = wrapGh(rawReleaseClaim);
+    const postEvent = wrapHub(rawPostEvent);
+    const readRuns = wrapHub(rawReadRuns);
+    const readCards = wrapHub(rawReadCards);
+    const cancelRun = wrapHub(rawCancelRun);
+    const findRun = wrapHub(rawFindRun);
+    const readEvent = wrapHub(rawReadEvent);
+    const readRuleRuns = wrapHub(rawReadRuleRuns);
+
+    const handoffs = [];
     const result = { requested: [], reported: [], reworked: [], escalated: [], skippedDag: [], healed: [], releasedClaims: [], unparsed: [], reconciled: [], errors: [] };
     const cancelledRunIds = new Set();
     const effectiveStuckMs = resolveStuckReviewMs(stuckReviewMs);
     const effectiveSilenceMs = resolveReviewSilenceMs(reviewSilenceMs, effectiveStuckMs);
     const state = readJson(stateFile, { prs: {}, reported: {} });
-    state.prs ||= {}; state.reported ||= {}; state.resolved ||= {}; state.unrouted ||= {}; state.runProbes ||= {};
+    state.prs ||= {}; state.reported ||= {}; state.resolved ||= {}; state.unrouted ||= {}; state.runProbes ||= {}; state.pendingHandoffs ||= {};
     const at = now();
     const isoAt = new Date(at).toISOString();
+    const observedIso = isoOrNull(edgeObservedAt) || isoAt;
+    const recordHandoffEnqueued = (item, { kind, sourceRun = null, event = null, response = null } = {}) => {
+      if (!item || !event?.id) return;
+      const runFinishedIso = isoOrNull(sourceRun?.finishedAt ?? sourceRun?.finished_at);
+      const enqueuedIso = new Date(now()).toISOString();
+      const effectiveObserved = runFinishedIso && Date.parse(observedIso) >= Date.parse(runFinishedIso) ? observedIso : isoAt;
+      const nextHubEventId = positiveInt(response?.event);
+      const record = {
+        stage: 'enqueued',
+        kind,
+        repo: item.repo || null,
+        pr: Number(item.number) || null,
+        sourceRunId: positiveInt(sourceRun?.id),
+        nextEventId: event.id,
+        nextHubEventId,
+        nextRunId: null,
+        runFinishedAt: runFinishedIso,
+        observedAt: effectiveObserved,
+        nextEnqueuedAt: enqueuedIso,
+        nextClaimedAt: null,
+        observeDelayMs: delayMsBetween(runFinishedIso, effectiveObserved),
+        enqueueDelayMs: delayMsBetween(effectiveObserved, enqueuedIso),
+        claimDelayMs: null,
+        totalHandoffMs: null,
+      };
+      handoffs.push(record);
+      state.pendingHandoffs[event.id] = {
+        kind,
+        repo: record.repo,
+        pr: record.pr,
+        sourceRunId: record.sourceRunId,
+        nextEventId: record.nextEventId,
+        nextHubEventId: record.nextHubEventId,
+        runFinishedAt: record.runFinishedAt,
+        observedAt: record.observedAt,
+        nextEnqueuedAt: record.nextEnqueuedAt,
+        recordedAt: at,
+      };
+      try { appendHandoffMetric(root, record); } catch { /* 度量写盘失败不阻断巡检 */ }
+    };
     const notifyPrFact = createPrFactNotifier(reconcilePrFacts || createConsolePrFactReconciler(root, { consoleBase, fetchImpl }));
     const saveState = () => {
       mergeExternalTables(state, readJson(stateFile, null));
@@ -1732,6 +1841,9 @@ export function createPrReviewSweeper({
           trackedEntry.reviewHead = initialHead;
           if (initialHead) { trackedEntry.lastReviewedHead = initialHead; delete trackedEntry.reviewHeadPending; }
           else trackedEntry.reviewHeadPending = true;
+          if (!postedReview?.duplicate) {
+            recordHandoffEnqueued(trackedEntry, { kind: 'pr-create-to-review', sourceRun: null, event: reviewRequestEvent, response: postedReview });
+          }
         }
         if (!postedReview?.duplicate) result.requested.push(pr.number);
         log(`[pr-review-chain] ${postedReview?.duplicate ? '已同步追踪（Hub 已登记重复事件）' : '已登记审阅'}：${repo} PR #${pr.number}（会话 ${String(effectiveSession).slice(0, 8)}${author.resolvedFromWorker ? '，已由调度轮解析' : ''}，规则 ${route.reviewRule}）`);
@@ -1741,11 +1853,12 @@ export function createPrReviewSweeper({
       // 不同仓库的 PR 号会重复：按「规则所属项目的仓库 + PR 号」对应登记项，不按号码单独对应。
       const tracked = new Map();
       const trackedRuleNames = new Set();
-      const notePostedEvent = (item, event, response) => {
+      const notePostedEvent = (item, event, response, { kind = null, sourceRun = null } = {}) => {
         if (!item) return;
         if (event?.id) { item.eventId = event.id; item.eventIds = appendUniqueCapped(item.eventIds, event.id, 30); }
         const numericId = positiveInt(response?.event);
         if (numericId) { item.hubEventId = numericId; item.hubEventIds = appendUniqueCapped(item.hubEventIds, numericId, 30); }
+        if (kind && event?.id && !response?.duplicate) recordHandoffEnqueued(item, { kind, sourceRun, event, response });
       };
 
       for (const item of Object.values(state.prs)) {
@@ -1772,6 +1885,7 @@ export function createPrReviewSweeper({
           if (typeof readEvent === 'function') return await readEvent(evId);
           const cfg = await getHubCfg();
           if (!cfg?.hubUrl || !cfg?.sourceKey) return null;
+          requestCounts.hub += 1;
           return await hubRequest(cfg, `/v1/events/${encodeURIComponent(evId)}`, { auth: 'source' });
         } catch { return null; }
       };
@@ -1786,6 +1900,7 @@ export function createPrReviewSweeper({
           for (let page = 0; page < 3 && out.length < limit; page += 1) {
             const params = new URLSearchParams({ rule: ruleName });
             if (before) params.set('before', String(before));
+            requestCounts.hub += 1;
             const payload = await hubRequest(cfg, `/v1/runs?${params.toString()}`, { cacheMs: 0 });
             const batch = Array.isArray(payload?.runs) ? payload.runs : [];
             for (const run of batch) {
@@ -1863,6 +1978,43 @@ export function createPrReviewSweeper({
         }
       }
       const runs = [...runById.values()];
+      // 补齐已入队交接的第 4 个时间点（被领取 nextClaimedAt）：匹配到对应 run 的 claimedAt 后写穿度量并移出 pendingHandoffs。
+      for (const [handoffKey, pending] of Object.entries(state.pendingHandoffs)) {
+        if (!pending || typeof pending !== 'object') { delete state.pendingHandoffs[handoffKey]; continue; }
+        const hubOutcomeRuns = pending.nextHubEventId ? (eventOutcomeCache.get(pending.nextHubEventId)?.runs || []) : [];
+        const linkedRunIds = new Set(hubOutcomeRuns.map(entry => positiveInt(entry?.run ?? entry?.id)).filter(Boolean));
+        const matchedRun = runs.find(candidate => {
+          if (!candidate) return false;
+          const cid = positiveInt(candidate.id);
+          if (cid && linkedRunIds.has(cid)) return true;
+          const evs = Array.isArray(candidate.events) ? candidate.events : [];
+          return evs.some(ev => (pending.nextEventId && ev?.id === pending.nextEventId)
+            || (pending.nextHubEventId && positiveInt(ev?.event ?? ev?.id) === pending.nextHubEventId));
+        });
+        const claimedIso = isoOrNull(matchedRun?.claimedAt ?? matchedRun?.claimed_at);
+        if (!matchedRun || !claimedIso) continue;
+        const completed = {
+          stage: 'claimed',
+          kind: pending.kind || 'handoff',
+          repo: pending.repo || null,
+          pr: Number(pending.pr) || null,
+          sourceRunId: positiveInt(pending.sourceRunId),
+          nextEventId: pending.nextEventId || handoffKey,
+          nextHubEventId: positiveInt(pending.nextHubEventId),
+          nextRunId: positiveInt(matchedRun.id),
+          runFinishedAt: isoOrNull(pending.runFinishedAt),
+          observedAt: isoOrNull(pending.observedAt),
+          nextEnqueuedAt: isoOrNull(pending.nextEnqueuedAt),
+          nextClaimedAt: claimedIso,
+          observeDelayMs: delayMsBetween(pending.runFinishedAt, pending.observedAt),
+          enqueueDelayMs: delayMsBetween(pending.observedAt, pending.nextEnqueuedAt),
+          claimDelayMs: delayMsBetween(pending.nextEnqueuedAt, claimedIso),
+          totalHandoffMs: delayMsBetween(pending.runFinishedAt, claimedIso),
+        };
+        handoffs.push(completed);
+        try { appendHandoffMetric(root, completed); } catch { /* 度量写盘失败不阻断巡检 */ }
+        delete state.pendingHandoffs[handoffKey];
+      }
       let cards = [];
       try { cards = (await readCards()) || []; } catch { cards = []; }
       const resolvedRunPrCache = new Map();
@@ -1934,7 +2086,7 @@ export function createPrReviewSweeper({
           round: Number(item.round) || 1, minTier: item.minTier || 'light', escalationRound: Number(item.escalationRound) || 0,
           type: route.reviewType, subject: route.subject(item.number), rereviewRound: nextRound, rereviewReason: reason,
         });
-        try { notePostedEvent(item, event, await postEvent(event)); }
+        try { notePostedEvent(item, event, await postEvent(event), { kind: 'unparsed-to-rereview', sourceRun: runId != null ? runById.get(String(runId)) || null : null }); }
         catch (error) { result.errors.push(`${label}：无结论自动重审投递失败：${error.message}`); return 'error'; }
         // 仅在派发成功后才递增计数并钉住 head；投递失败保持原状，下轮可重试。
         item.rereviewCount = nextRound;
@@ -2140,7 +2292,7 @@ export function createPrReviewSweeper({
               let postedReconcile = null;
               try { postedReconcile = await postEvent(event); }
               catch (error) { result.errors.push(`${item.repo} PR #${number}：对账重审投递失败：${error.message}`); continue; }
-              notePostedEvent(item, event, postedReconcile);
+              notePostedEvent(item, event, postedReconcile, { kind: 'reconcile-to-review', sourceRun: run });
               item.reviewHead = currentHead; delete item.reviewHeadPending;
               item.lastHealAt = at;
               result.healed.push(number);
@@ -2276,7 +2428,7 @@ export function createPrReviewSweeper({
                 ...(item.overLimitReviewActive ? { overLimit: true } : {}),
                 ...(item.priorReview ? { priorReview: item.priorReview } : {}),
               });
-              notePostedEvent(item, escalateEvent, await postEvent(escalateEvent));
+              notePostedEvent(item, escalateEvent, await postEvent(escalateEvent), { kind: 'review-to-escalate', sourceRun: run });
               item.minTier = targetTier;
               item.escalationRound = nextEscRound;
               if (targetHead) item.reviewHead = targetHead;
@@ -2293,7 +2445,7 @@ export function createPrReviewSweeper({
             const canonicalItemRepo = canonicalizeRepo(item.repo) || item.repo;
             const reworkEvent = { id: `console:pr-rework:${String(canonicalItemRepo).replace(/[^A-Za-z0-9._-]/g, '_')}:${number}:${run.id}`, type: route.reworkType, subject, summary: `PR #${number} 返工（第 ${round} 轮审阅有 P0–P2）`,
               detail: JSON.stringify({ pr: number, branch: item.branch, repo: item.repo, round, reviewRun: run.id, ...(findingsSummary ? { findingsSummary } : {}) }) };
-            notePostedEvent(item, reworkEvent, await postEvent(reworkEvent));
+            notePostedEvent(item, reworkEvent, await postEvent(reworkEvent), { kind: 'review-to-rework', sourceRun: run });
             result.reworked.push(number);
           } else if (!route.selfLoop && !review && verdict.kind === 'rework-done') {
             let prInfo = null;
@@ -2358,7 +2510,7 @@ export function createPrReviewSweeper({
             } else if (isOverLimit && baselineHead && realHead === baselineHead) {
               reviewEvent.id = `${reviewEvent.id}:over-limit`;
             }
-            notePostedEvent(item, reviewEvent, await postEvent(reviewEvent));
+            notePostedEvent(item, reviewEvent, await postEvent(reviewEvent), { kind: 'rework-to-review', sourceRun: run });
             item.round = nextRound; // 投成功后才推进轮次，失败重试不会多算
             item.reviewHead = realHead;
             delete item.emptyReworkNotifiedHead;
@@ -2461,7 +2613,7 @@ export function createPrReviewSweeper({
           let postedStuckRetry = null;
           try { postedStuckRetry = await postEvent(event); }
           catch (error) { result.errors.push(`${item.repo} PR #${item.number}：僵死重投失败：${error.message}`); continue; }
-          notePostedEvent(item, event, postedStuckRetry);
+          notePostedEvent(item, event, postedStuckRetry, { kind: 'heal-to-review', sourceRun: stuck });
           item.stuckRetry = { count: retries + 1, at }; item.lastHealAt = at;
           result.healed.push(item.number);
           log(`[pr-review-chain] 审阅僵死自愈：${item.repo} PR #${item.number} 取消 run ${stuck.id}，按同 head 重投（第 ${retries + 1} 次）`);
@@ -2510,7 +2662,7 @@ export function createPrReviewSweeper({
               ...(item.priorReview ? { priorReview: item.priorReview } : {}),
             });
             try {
-              notePostedEvent(item, overLimitEvent, await postEvent(overLimitEvent));
+              notePostedEvent(item, overLimitEvent, await postEvent(overLimitEvent), { kind: 'heal-to-review' });
             } catch (error) { result.errors.push(`${item.repo} PR #${item.number}：超限复审投递失败：${error.message}`); continue; }
             item.round = nextRound; item.reviewHead = head; item.overLimitReviewHead = head; item.overLimitReviewActive = true;
             item.lastHealAt = at; item.reheadAt = at; delete item.emptyReworkNotifiedHead;
@@ -2524,7 +2676,7 @@ export function createPrReviewSweeper({
             ...(roundNum >= 2 && item.priorReview ? { priorReview: item.priorReview } : {}),
           });
           try {
-            notePostedEvent(item, headEvent, await postEvent(headEvent));
+            notePostedEvent(item, headEvent, await postEvent(headEvent), { kind: 'heal-to-review' });
           } catch (error) { result.errors.push(`${item.repo} PR #${item.number}：新提交重派审阅失败：${error.message}`); continue; }
           item.reviewHead = head; item.lastHealAt = at; item.reheadAt = at; delete item.emptyReworkNotifiedHead;
           result.healed.push(item.number);
@@ -2556,7 +2708,7 @@ export function createPrReviewSweeper({
         let postedMergeRetry = null;
         try { postedMergeRetry = await postEvent(event); }
         catch (error) { result.errors.push(`${item.repo} PR #${item.number}：合并重试投递失败：${error.message}`); continue; }
-        notePostedEvent(item, event, postedMergeRetry);
+        notePostedEvent(item, event, postedMergeRetry, { kind: 'heal-to-review', sourceRun: latestReview });
         item.mergeRetry = { count: retries + 1, at }; item.lastHealAt = at;
         result.healed.push(item.number);
         log(`[pr-review-chain] 合并未完成自愈：${item.repo} PR #${item.number} 重派合并审阅（第 ${retries + 1} 次）`);
@@ -2582,10 +2734,359 @@ export function createPrReviewSweeper({
         toTrim -= 1;
       }
     }
+    for (const [key, pending] of Object.entries(state.pendingHandoffs)) {
+      if (!pending || (Number.isFinite(pending.recordedAt) && at - pending.recordedAt > PENDING_HANDOFF_TTL_MS)) {
+        delete state.pendingHandoffs[key];
+      }
+    }
+    const pendingHandoffKeys = Object.keys(state.pendingHandoffs);
+    for (let i = 0; i < pendingHandoffKeys.length - PENDING_HANDOFF_LIMIT; i += 1) {
+      delete state.pendingHandoffs[pendingHandoffKeys[i]];
+    }
     try { writeJsonAtomic(stateFile, state); } catch (error) { result.errors.push(`状态落盘失败：${error.message}`); }
+    result.metrics = {
+      startedAt: isoAt,
+      finishedAt: new Date(now()).toISOString(),
+      durationMs: Math.max(0, Date.now() - wallStart),
+      hubRequests: requestCounts.hub,
+      githubRequests: requestCounts.github,
+      handoffs,
+    };
     if (result.errors.length) log(`[pr-review-chain] 部分失败（下轮重试）：${result.errors.join('；')}`);
     return result;
   }
 
   return { sweep };
+}
+
+const DEFAULT_SWEEP_SCRIPT = path.resolve(DEFAULT_SCRIPT_DIR, 'scripts', 'pr-review-sweep.mjs');
+const MAX_SEEN_TERMINAL_RUNS = 2000;
+
+function isPrReviewOrReworkRuleName(name) {
+  const text = String(name ?? '');
+  return text.startsWith('PR独立审阅') || text.startsWith('PR返工');
+}
+
+function isRouterRun(run) {
+  return String(run?.agent || '').startsWith('pr-dispatch-router-')
+    || String(run?.summary || '').startsWith('PR 分档路由已投递 ');
+}
+
+function runRepoFromEvents(run) {
+  for (const ev of Array.isArray(run?.events) ? run.events : []) {
+    const detail = parseJsonSafe(ev?.detail);
+    if (typeof detail?.repo === 'string' && detail.repo.trim()) return detail.repo.trim();
+  }
+  return null;
+}
+
+/** 识别巡检子进程是否撞锁（G4：退出码 75 或 JSON status=lock_busy / lockBusy=true）。 */
+export function isSweepLockBusyResult(outcome) {
+  if (!outcome || typeof outcome !== 'object') return false;
+  if (outcome.lockBusy === true) return true;
+  if (Number(outcome.code) === SWEEP_LOCK_BUSY_EXIT_CODE || Number(outcome.exitCode) === SWEEP_LOCK_BUSY_EXIT_CODE) return true;
+  if (outcome.status === SWEEP_LOCK_BUSY_STATUS || outcome.code === 'LOCK_BUSY') return true;
+  const parsed = outcome.data && typeof outcome.data === 'object' ? outcome.data : parseJsonSafe(outcome.stdout);
+  if (parsed && typeof parsed === 'object') {
+    if (parsed.lockBusy === true || parsed.status === SWEEP_LOCK_BUSY_STATUS || parsed.code === 'LOCK_BUSY') return true;
+  }
+  return false;
+}
+
+/**
+ * 判断一条 Hub run 是否属于「已追踪 PR 的审阅/返工全终态」（修正 F3）：
+ * - 覆盖 done / failed / canceled / cancelled / error / timeout 等全部终态，确保失败或取消也能即时释放占位；
+ * - 忽略非 PR 规则、分档路由代理 run、未追踪 PR 及已结案且无未送达唤醒的 PR。
+ */
+export function isTrackedPrTerminalRun(run, { trackedPrs = {}, runs = [], cards = [], root = null } = {}) {
+  if (!run || typeof run !== 'object') return null;
+  const state = String(run.state ?? '').toLowerCase();
+  if (!TERMINAL_RUN_STATES.has(state)) return null;
+  if (!isPrReviewOrReworkRuleName(run.rule) || isRouterRun(run)) return null;
+  const items = Object.values(trackedPrs || {}).filter(item => item && typeof item === 'object' && item.number && (
+    !item.done
+    || Object.values(item.pendingWake || {}).some(wake => !wake?.deliveredAt && (wake?.attempts || 0) < MAX_WAKE_ATTEMPTS)
+  ));
+  if (!items.length) return null;
+
+  const rid = positiveInt(run.id);
+  const runRepo = runRepoFromEvents(run);
+  const resolved = resolveRunPr(run, { root, runs, cards });
+  for (const item of items) {
+    const knownRunIds = new Set([
+      ...(Array.isArray(item.reviewRunIds) ? item.reviewRunIds : []),
+      item.runId,
+      item.reviewRunId,
+    ].map(positiveInt).filter(Boolean));
+    const matchedByRunId = Boolean(rid && knownRunIds.has(rid));
+    const matchedByPr = Boolean(
+      resolved.number
+      && Number(item.number) === Number(resolved.number)
+      && (!runRepo || !item.repo || sameRepo(runRepo, item.repo)),
+    );
+    if (matchedByRunId || matchedByPr) {
+      return {
+        pr: Number(item.number),
+        repo: item.repo || runRepo || null,
+        runId: rid ?? String(run.id ?? ''),
+        rule: run.rule,
+        state,
+        runFinishedAt: isoOrNull(run.finishedAt ?? run.finished_at),
+      };
+    }
+  }
+  return null;
+}
+
+function defaultRunSweepSubprocess({
+  root, consoleUrl = null, scriptPath = DEFAULT_SWEEP_SCRIPT, nodePath = process.execPath, observedAt = null, timeoutMs = 120_000,
+}) {
+  const args = [scriptPath, '--json'];
+  if (consoleUrl) args.push('--console', consoleUrl);
+  if (observedAt) args.push('--observed-at', observedAt);
+  const env = {
+    ...process.env,
+    AGENT_AUTOLOOP_HOME: root,
+    ...(observedAt ? { PR_REVIEW_EDGE_OBSERVED_AT: observedAt } : {}),
+  };
+  return new Promise(resolve => {
+    execFile(nodePath, args, { env, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+      const parsed = parseJsonSafe(String(stdout || '').trim());
+      if (!error) {
+        resolve({ ok: true, code: 0, lockBusy: isSweepLockBusyResult({ data: parsed }), status: parsed?.status || 'ok', data: parsed, stdout, stderr });
+        return;
+      }
+      const exitCode = Number.isInteger(error.code) ? error.code : null;
+      const lockBusy = isSweepLockBusyResult({ code: exitCode, data: parsed, stdout });
+      resolve({
+        ok: false,
+        code: exitCode,
+        lockBusy,
+        status: lockBusy ? SWEEP_LOCK_BUSY_STATUS : (parsed?.status || 'error'),
+        data: parsed,
+        stdout,
+        stderr,
+        error: error.message,
+      });
+    });
+  });
+}
+
+/**
+ * PR 审阅/返工事件边沿单飞补位触发器（Spec 2.4 #3 / F1–F4 / G1–G4 / Issue #1639 P1-1）：
+ * - 独立于 createHubSnapshot 导出，由外层装配通过 attachPrReviewEdgeSweeper 注册到 hubSnapshot.onPersisted；
+ * - onSnapshot 严格同步且只置边沿标记，绝不等待子进程完成（消除 F2 死锁）；
+ * - 仅响应已追踪 PR 的审阅/返工全终态（done/failed/canceled 等，修正 F3），合并同批边沿并施加最小防抖间隔（防止 G3 放大巡检）；
+ * - 回调外单飞拉起 scripts/pr-review-sweep.mjs；启动时补扫一次防重启漏边沿；撞锁（exit 75 / lock_busy）保留标记自动退避重试（修正 G4）；
+ * - 首版强制保留每 5 分钟定时兜底且不做空载短路（严守 G1/G2）。
+ */
+export function createPrReviewEdgeSweeper({
+  root,
+  consoleUrl = null,
+  scriptPath = DEFAULT_SWEEP_SCRIPT,
+  nodePath = process.execPath,
+  debounceMs = DEFAULT_EDGE_DEBOUNCE_MS,
+  minIntervalMs = DEFAULT_EDGE_MIN_INTERVAL_MS,
+  lockRetryMs = DEFAULT_EDGE_LOCK_RETRY_MS,
+  maxLockRetries = DEFAULT_EDGE_MAX_LOCK_RETRIES,
+  startupSweep = true,
+  now = Date.now,
+  setTimer = setTimeout,
+  clearTimer = clearTimeout,
+  readTrackedPrs = null,
+  runSweep = null,
+  log = line => console.error(line),
+} = {}) {
+  if (!root) throw new Error('PR 边沿补位触发器需要运行目录');
+  let started = false;
+  let stopped = false;
+  let pending = false;
+  let pendingObservedAt = null;
+  let pendingTriggers = [];
+  let inFlight = null;
+  let timer = null;
+  let lastRunStartedAt = 0;
+  let lockRetryCount = 0;
+  const seenTerminal = new Map(); // runId -> terminalState
+  const stats = { triggers: 0, coalesced: 0, launches: 0, lockBusyRetries: 0, lastError: null };
+
+  const loadTrackedPrs = () => {
+    if (typeof readTrackedPrs === 'function') return readTrackedPrs() || {};
+    return readJson(path.join(root, SWEEP_STATE_FILE), { prs: {} })?.prs || {};
+  };
+
+  const rememberSeen = (runIdKey, state) => {
+    seenTerminal.set(runIdKey, state);
+    if (seenTerminal.size > MAX_SEEN_TERMINAL_RUNS) {
+      const oldest = seenTerminal.keys().next().value;
+      if (oldest !== undefined) seenTerminal.delete(oldest);
+    }
+  };
+
+  const clearPendingTimer = () => {
+    if (timer !== null) {
+      clearTimer(timer);
+      timer = null;
+    }
+  };
+
+  const armTimer = delayMs => {
+    if (stopped || timer !== null) return;
+    timer = setTimer(() => {
+      timer = null;
+      void executeOnce();
+    }, Math.max(0, delayMs));
+    timer?.unref?.();
+  };
+
+  const nextDebounceDelay = (immediate = false) => {
+    if (immediate) return 0;
+    const sinceLast = lastRunStartedAt > 0 ? Math.max(0, minIntervalMs - Math.max(0, now() - lastRunStartedAt)) : 0;
+    return Math.max(debounceMs, sinceLast);
+  };
+
+  const markPending = ({ reason = 'edge', matched = [], observedAt = null, immediate = false } = {}) => {
+    if (stopped) return;
+    const obs = isoOrNull(observedAt) || new Date(now()).toISOString();
+    if (pending) stats.coalesced += Math.max(1, matched.length || 1);
+    else stats.triggers += 1;
+    pending = true;
+    if (!pendingObservedAt) pendingObservedAt = obs;
+    if (matched.length) pendingTriggers.push(...matched.slice(0, 50));
+    else pendingTriggers.push({ reason, observedAt: obs });
+    if (pendingTriggers.length > 100) pendingTriggers = pendingTriggers.slice(-100);
+    if (inFlight || timer !== null) return;
+    armTimer(nextDebounceDelay(immediate));
+  };
+
+  const executeOnce = () => {
+    if (stopped || inFlight || !pending) return inFlight;
+    const batch = pendingTriggers;
+    const observedAt = pendingObservedAt;
+    pending = false;
+    pendingTriggers = [];
+    pendingObservedAt = null;
+    lastRunStartedAt = now();
+    stats.launches += 1;
+    let retryDelayMs = null;
+
+    const runner = typeof runSweep === 'function'
+      ? () => runSweep({ root, consoleUrl, observedAt, triggers: batch })
+      : () => defaultRunSweepSubprocess({ root, consoleUrl, scriptPath, nodePath, observedAt });
+
+    inFlight = Promise.resolve()
+      .then(runner)
+      .then(outcome => {
+        if (isSweepLockBusyResult(outcome)) {
+          lockRetryCount += 1;
+          stats.lockBusyRetries += 1;
+          if (lockRetryCount <= maxLockRetries) {
+            // G4：保留待执行边沿标记并按退避自动重试，绝不因撞锁丢失补位。
+            pending = true;
+            if (!pendingObservedAt) pendingObservedAt = observedAt;
+            pendingTriggers = [...batch, ...pendingTriggers].slice(-100);
+            retryDelayMs = Math.min(lockRetryMs * (2 ** (lockRetryCount - 1)), 30_000);
+          } else {
+            stats.lastError = `边沿巡检连续撞锁 ${lockRetryCount} 次，交由 */5 定时兜底`;
+            lockRetryCount = 0;
+            log(`[pr-review-edge] ${stats.lastError}`);
+          }
+          return;
+        }
+        lockRetryCount = 0;
+        if (outcome && outcome.ok === false && outcome.error) {
+          stats.lastError = outcome.error;
+        }
+      })
+      .catch(error => {
+        stats.lastError = error?.message || String(error);
+        log(`[pr-review-edge] 边沿巡检子进程失败：${stats.lastError}`);
+      })
+      .finally(() => {
+        inFlight = null;
+        if (stopped || !pending || timer !== null) return;
+        armTimer(retryDelayMs !== null ? retryDelayMs : nextDebounceDelay(false));
+      });
+    return inFlight;
+  };
+
+  return {
+    start() {
+      stopped = false;
+      if (started) return;
+      started = true;
+      if (startupSweep) markPending({ reason: 'startup', immediate: true });
+    },
+    stop() {
+      stopped = true;
+      pending = false;
+      pendingTriggers = [];
+      pendingObservedAt = null;
+      clearPendingTimer();
+    },
+    onSnapshot(view) {
+      if (stopped || !Array.isArray(view?.state?.runs)) return false;
+      const runs = view.state.runs;
+      const candidates = [];
+      for (const run of runs) {
+        if (!run || typeof run !== 'object') continue;
+        const st = String(run.state ?? '').toLowerCase();
+        if (!TERMINAL_RUN_STATES.has(st)) continue;
+        if (!isPrReviewOrReworkRuleName(run.rule) || isRouterRun(run)) continue;
+        const key = run.id != null ? String(run.id) : null;
+        if (key && seenTerminal.get(key) === st) continue;
+        candidates.push({ run, key, st });
+      }
+      if (!candidates.length) return false;
+      const trackedPrs = loadTrackedPrs();
+      const cards = Array.isArray(view.state.cards) ? view.state.cards : [];
+      const matched = [];
+      for (const { run, key, st } of candidates) {
+        if (key) rememberSeen(key, st);
+        const hit = isTrackedPrTerminalRun(run, { trackedPrs, runs, cards, root });
+        if (hit) matched.push(hit);
+      }
+      if (!matched.length) return false;
+      markPending({ reason: 'snapshot-edge', matched, observedAt: new Date(now()).toISOString() });
+      return true;
+    },
+    notifyEdge(reason = 'manual') {
+      markPending({ reason });
+    },
+    state() {
+      return {
+        started,
+        stopped,
+        pending,
+        inFlight: Boolean(inFlight),
+        lockRetryCount,
+        stats: { ...stats },
+      };
+    },
+    async waitForIdle() {
+      while (inFlight) await inFlight;
+    },
+  };
+}
+
+/**
+ * 独立受控的边沿补位装配工厂（Issue #1639 P1-1）：
+ * 供生产入口挂载到 hubSnapshot.onPersisted，避免把子进程拉起写死在 createHubSnapshot 内部。
+ */
+export function attachPrReviewEdgeSweeper(hubSnapshot, options = {}) {
+  if (!hubSnapshot || typeof hubSnapshot.onPersisted !== 'function') {
+    throw new Error('attachPrReviewEdgeSweeper 需要支持 onPersisted 的 hubSnapshot 实例');
+  }
+  const sweeper = createPrReviewEdgeSweeper(options);
+  const unsubscribe = hubSnapshot.onPersisted(view => {
+    sweeper.onSnapshot(view);
+  });
+  if (options.autoStart !== false) sweeper.start();
+  return {
+    sweeper,
+    stop() {
+      unsubscribe();
+      sweeper.stop();
+    },
+  };
 }

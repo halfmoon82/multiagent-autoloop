@@ -10,18 +10,28 @@ import http from 'node:http';
 
 const execFileAsync = promisify(execFile);
 import { claimMarker, createReviewClaims, parseClaims } from '../src/review-claim.mjs';
+import { withStateLockAsync } from '../src/detour.mjs';
+import { createHubSnapshot } from '../src/hub-snapshot.mjs';
 import {
   CLAIM_RELEASE_AUDIT_FILE,
+  HANDOFF_METRICS_FILE,
+  SWEEP_LOCK_BUSY_EXIT_CODE,
+  SWEEP_LOCK_BUSY_STATUS,
   SWEEP_STATE_FILE,
+  attachPrReviewEdgeSweeper,
   checkSweepVersion,
   createConsoleReviewDispatch,
+  createPrReviewEdgeSweeper,
   createPrReviewSweeper,
   dedupeTrackedPrs,
   gitMainCheckout,
   isDagOwnedPr,
+  isSweepLockBusyResult,
+  isTrackedPrTerminalRun,
   mergeExternalTables,
   normalizePrProject,
   readClaimReleaseAudit,
+  readHandoffMetrics,
   recordRegisteredPr,
   resolveGhExecutable,
   resolveRunPr,
@@ -2313,4 +2323,317 @@ test('#1501：createConsoleReviewDispatch 暴露安全对账回调——lookupPr
   assert.equal(noop.reconcilePrFacts, null);
   const openPr = await noop.lookupPr({ repo: 'o/r' });
   assert.equal(openPr.number, 9);
+});
+
+// ── #1639（Spec 2.4）：全链路 4 时间点交接度量、单飞边沿补位与撞锁重试 ──
+
+test('#1639 度量：记录 run 终态/被观测/后续入队/被领取 4 时间点与巡检耗时、Hub/GitHub 请求数', async t => {
+  let clock = Date.parse('2027-01-01T10:00:30.000Z');
+  const finishedAt = '2027-01-01T10:00:00.000Z';
+  const edgeObservedAt = '2027-01-01T10:00:25.000Z';
+  const posted = [];
+  const rig = makeWakeRig(t, {
+    now: () => clock,
+    edgeObservedAt,
+    postEvent: async event => {
+      clock += 2000;
+      posted.push(event);
+      return { event: 7001, routed: ['PR返工'] };
+    },
+    lookupPr: async () => ({ number: 42, headSha: 'sha1' }),
+  });
+
+  // 第一轮：审阅 CHANGES 结束 → 观测 → 派发返工事件入队
+  rig.runs.push({
+    id: 501,
+    rule: 'PR独立审阅',
+    state: 'done',
+    finishedAt,
+    summary: 'VERDICT: CHANGES\nP1: 修复边界条件',
+    events: [{ subject: 'pr-42' }],
+  });
+  const first = await rig.sweep();
+  assert.equal(first.reworked.includes(42), true);
+  assert.equal(typeof first.metrics.durationMs, 'number');
+  assert.ok(first.metrics.durationMs >= 0);
+  assert.ok(first.metrics.hubRequests >= 2, '应计入 readRuns / readCards / postEvent 等 Hub 请求');
+  assert.ok(first.metrics.githubRequests >= 1, '应计入 lookupPr 等 GitHub 请求');
+  const enqueued = first.metrics.handoffs.find(h => h.stage === 'enqueued' && h.kind === 'review-to-rework');
+  assert.ok(enqueued, '应记录 review-to-rework 入队度量');
+  assert.equal(enqueued.runFinishedAt, finishedAt);
+  assert.equal(enqueued.observedAt, edgeObservedAt);
+  assert.equal(enqueued.nextEnqueuedAt, '2027-01-01T10:00:32.000Z');
+  assert.equal(enqueued.nextClaimedAt, null);
+  assert.equal(enqueued.observeDelayMs, 25_000);
+  assert.equal(enqueued.enqueueDelayMs, 7_000);
+
+  // 第二轮：返工 run 被领取（claimedAt）→ 补齐第 4 个时间点并持久化到 JSONL
+  clock = Date.parse('2027-01-01T10:00:40.000Z');
+  const claimedAt = '2027-01-01T10:00:35.000Z';
+  rig.runs.push({
+    id: 502,
+    rule: 'PR返工',
+    state: 'claimed',
+    claimedAt,
+    events: [{ id: posted[0].id, event: 7001, subject: 'pr-42' }],
+  });
+  const second = await rig.sweep();
+  const claimed = second.metrics.handoffs.find(h => h.stage === 'claimed' && h.nextRunId === 502);
+  assert.ok(claimed, '第二轮应匹配到被领取的返工 run 并产出完整 4 时间点记录');
+  assert.equal(claimed.runFinishedAt, finishedAt);
+  assert.equal(claimed.observedAt, edgeObservedAt);
+  assert.equal(claimed.nextEnqueuedAt, '2027-01-01T10:00:32.000Z');
+  assert.equal(claimed.nextClaimedAt, claimedAt);
+  assert.equal(claimed.observeDelayMs, 25_000);
+  assert.equal(claimed.enqueueDelayMs, 7_000);
+  assert.equal(claimed.claimDelayMs, 3_000);
+  assert.equal(claimed.totalHandoffMs, 35_000);
+
+  const persisted = readHandoffMetrics(rig.root);
+  assert.equal(persisted.length, 2, `${HANDOFF_METRICS_FILE} 应留存入队与领取两条记录`);
+  assert.equal(persisted[1].nextClaimedAt, claimedAt);
+});
+
+test('#1639 F3：边沿过滤仅响应已追踪 PR 的审阅/返工全终态（done/failed/canceled），忽略未追踪/非 PR/路由/在途 run', () => {
+  const trackedPrs = {
+    'o/r#feat/a': { number: 42, repo: 'o/r', done: false, reviewRunIds: [801] },
+    'o/r#feat/done': { number: 43, repo: 'o/r', done: true },
+  };
+  const check = run => isTrackedPrTerminalRun(run, { trackedPrs });
+
+  assert.equal(check({ id: 801, rule: 'PR独立审阅', state: 'done', events: [{ subject: 'pr-42' }] })?.state, 'done');
+  assert.equal(check({ id: 802, rule: 'PR独立审阅·app·pr-tier-heavy', state: 'failed', events: [{ subject: 'pr-42' }] })?.state, 'failed');
+  assert.equal(check({ id: 803, rule: 'PR返工·app', state: 'canceled', events: [{ subject: 'pr-42' }] })?.state, 'canceled');
+  assert.equal(check({ id: 804, rule: 'PR独立审阅', state: 'claimed', events: [{ subject: 'pr-42' }] }), null, '在途不触发');
+  assert.equal(check({ id: 805, rule: 'PR独立审阅', state: 'done', events: [{ subject: 'pr-999' }] }), null, '未追踪 PR 不触发');
+  assert.equal(check({ id: 806, rule: 'PR独立审阅', state: 'done', events: [{ subject: 'pr-43' }] }), null, '已结案 PR 不触发');
+  assert.equal(check({ id: 807, rule: 'DAG·app·dev', state: 'done', events: [{ subject: 'pr-42' }] }), null, '非 PR 审阅/返工规则不触发');
+  assert.equal(check({ id: 808, rule: 'PR独立审阅', agent: 'pr-dispatch-router-1234', state: 'done', events: [{ subject: 'pr-42' }] }), null, '分档路由 run 不触发');
+});
+
+test('#1639 G3：边沿同批合并 + 单飞 + 最小防抖间隔 + 启动补扫一次', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-edge-coalesce-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  recordRegisteredPr(root, { repo: 'o/r', pr: 11, branch: 'feat/a', session: 's1', project: '/p', at: T0 });
+  recordRegisteredPr(root, { repo: 'o/r', pr: 12, branch: 'feat/b', session: 's2', project: '/p', at: T0 });
+
+  let clock = T0;
+  const timers = [];
+  const setTimer = (fn, ms) => {
+    const entry = { fn, at: clock + ms, cancelled: false, unref() {} };
+    timers.push(entry);
+    return entry;
+  };
+  const clearTimer = entry => { if (entry) entry.cancelled = true; };
+  const advance = async ms => {
+    const target = clock + ms;
+    while (true) {
+      timers.sort((a, b) => a.at - b.at);
+      const idx = timers.findIndex(item => !item.cancelled && item.at <= target);
+      if (idx < 0) break;
+      const [next] = timers.splice(idx, 1);
+      clock = next.at;
+      next.fn();
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    clock = target;
+  };
+
+  let active = 0;
+  let maxActive = 0;
+  const launches = [];
+  let releaseFirst = null;
+  const sweeper = createPrReviewEdgeSweeper({
+    root,
+    debounceMs: 1000,
+    minIntervalMs: 10_000,
+    startupSweep: true,
+    now: () => clock,
+    setTimer,
+    clearTimer,
+    runSweep: async ctx => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      launches.push(ctx);
+      if (launches.length === 1) {
+        await new Promise(resolve => { releaseFirst = resolve; });
+      }
+      active -= 1;
+      return { ok: true, code: 0, lockBusy: false };
+    },
+  });
+  t.after(() => sweeper.stop());
+
+  // 1) 启动立即排一次补扫（防重启期间漏边沿）
+  sweeper.start();
+  await advance(0);
+  assert.equal(launches.length, 1, '启动应补扫一次');
+  assert.equal(sweeper.state().inFlight, true);
+
+  // 2) 在途期间同批到达两个已追踪 PR 终态（done + failed）：不并发启动第二个子进程，合并成一次待补位
+  const triggered = sweeper.onSnapshot({
+    state: {
+      runs: [
+        { id: 901, rule: 'PR独立审阅', state: 'done', events: [{ subject: 'pr-11' }] },
+        { id: 902, rule: 'PR返工', state: 'failed', events: [{ subject: 'pr-12' }] },
+      ],
+    },
+  });
+  assert.equal(triggered, true);
+  assert.equal(launches.length, 1, '单飞期间不得并发拉起第二个巡检');
+
+  // 3) 首次巡检完成后，受 minIntervalMs=10s 约束，不立即放大巡检；满 10s 后合并跑 1 次
+  releaseFirst();
+  await sweeper.waitForIdle();
+  await advance(9_000);
+  assert.equal(launches.length, 1, '最小防抖/冷却间隔内不重复触发');
+  await advance(1_500);
+  assert.equal(launches.length, 2, '冷却结束后同批合并的边沿只触发一次');
+  assert.equal(maxActive, 1, '全程严格单飞');
+  assert.equal(launches[1].triggers.length, 2, '同批两个终态 run 合并进同一次巡检');
+
+  // 4) 相同快照再次到达不重复触发
+  const duplicate = sweeper.onSnapshot({
+    state: {
+      runs: [
+        { id: 901, rule: 'PR独立审阅', state: 'done', events: [{ subject: 'pr-11' }] },
+        { id: 902, rule: 'PR返工', state: 'failed', events: [{ subject: 'pr-12' }] },
+      ],
+    },
+  });
+  assert.equal(duplicate, false, '已见过的终态 run 不得重复触发');
+});
+
+test('#1639 G4：scripts/pr-review-sweep.mjs 撞锁返回机器可读 lock_busy + 退出码 75，且父进程保留标记自动重试', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-lock-busy-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'config.json'), JSON.stringify({ url: 'http://127.0.0.1:1', owner: 'k' }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ rules: [], agents: {} }));
+  const lockDir = path.join(root, '.pr-review-sweep');
+  mkdirSync(lockDir, { recursive: true });
+
+  // 真实子进程撞锁验证：提前占住 .pr-review-sweep 锁，运行 scripts/pr-review-sweep.mjs --json
+  let releaseLock;
+  const lockHeld = new Promise(resolve => { releaseLock = resolve; });
+  const holder = withStateLockAsync({ root: lockDir }, async () => { await lockHeld; }, { timeoutMs: 5000 });
+  let cliResult;
+  try {
+    await execFileAsync(process.execPath, [path.resolve('scripts/pr-review-sweep.mjs'), '--json'], {
+      env: { ...process.env, AGENT_AUTOLOOP_HOME: root },
+      timeout: 15_000,
+    });
+    assert.fail('撞锁时不得静默以 0 退出');
+  } catch (error) {
+    cliResult = error;
+  } finally {
+    releaseLock();
+    await holder;
+  }
+  assert.equal(cliResult.code, SWEEP_LOCK_BUSY_EXIT_CODE, '撞锁应返回独立退出码 75');
+  const payload = JSON.parse(String(cliResult.stdout || '{}'));
+  assert.equal(payload.ok, false);
+  assert.equal(payload.status, SWEEP_LOCK_BUSY_STATUS);
+  assert.equal(payload.lockBusy, true);
+  assert.equal(payload.code, 'LOCK_BUSY');
+  assert.equal(isSweepLockBusyResult({ code: cliResult.code, stdout: cliResult.stdout }), true);
+
+  // 父进程边沿触发器撞锁重试验证：前两次返回 lock_busy，保留标记自动重试，第三次成功
+  recordRegisteredPr(root, { repo: 'o/r', pr: 77, branch: 'feat/lock', session: 's1', project: '/p', at: T0 });
+  let clock = T0;
+  const timers = [];
+  const setTimer = (fn, ms) => { const e = { fn, at: clock + ms, cancelled: false, unref() {} }; timers.push(e); return e; };
+  const clearTimer = e => { if (e) e.cancelled = true; };
+  const advance = async ms => {
+    const target = clock + ms;
+    while (true) {
+      timers.sort((a, b) => a.at - b.at);
+      const idx = timers.findIndex(item => !item.cancelled && item.at <= target);
+      if (idx < 0) break;
+      const [next] = timers.splice(idx, 1);
+      clock = next.at;
+      next.fn();
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    clock = target;
+  };
+
+  let attempts = 0;
+  const edge = createPrReviewEdgeSweeper({
+    root,
+    startupSweep: false,
+    debounceMs: 500,
+    minIntervalMs: 1000,
+    lockRetryMs: 2000,
+    now: () => clock,
+    setTimer,
+    clearTimer,
+    runSweep: async () => {
+      attempts += 1;
+      if (attempts <= 2) return { ok: false, code: SWEEP_LOCK_BUSY_EXIT_CODE, lockBusy: true, status: SWEEP_LOCK_BUSY_STATUS };
+      return { ok: true, code: 0, lockBusy: false };
+    },
+  });
+  t.after(() => edge.stop());
+  edge.start();
+  edge.onSnapshot({ state: { runs: [{ id: 950, rule: 'PR独立审阅', state: 'canceled', events: [{ subject: 'pr-77' }] }] } });
+  await advance(500);
+  assert.equal(attempts, 1, '首次边沿触发执行');
+  assert.equal(edge.state().stats.lockBusyRetries, 1);
+  assert.equal(edge.state().pending, true, '撞锁后必须保留待执行标记');
+  await advance(2_000);
+  assert.equal(attempts, 2, '退避 2s 后第 1 次撞锁重试');
+  assert.equal(edge.state().stats.lockBusyRetries, 2);
+  await advance(4_000);
+  assert.equal(attempts, 3, '退避 4s 后第 2 次撞锁重试成功');
+  assert.equal(edge.state().pending, false);
+  assert.equal(edge.state().lockRetryCount, 0);
+});
+
+test('#1639 F2/P1-1：attachPrReviewEdgeSweeper 挂到 hubSnapshot.onPersisted 不阻塞快照刷新与 precomputing', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-edge-snap-f2-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  recordRegisteredPr(root, { repo: 'o/r', pr: 88, branch: 'feat/f2', session: 's1', project: '/p', at: T0 });
+
+  let seq = 1;
+  const snapshot = createHubSnapshot({
+    config: { hubUrl: 'http://127.0.0.1:1', ownerKey: 'k', root },
+    intervalMs: 30_000,
+    readState: async () => ({
+      state: {
+        seq,
+        runs: seq === 1
+          ? [{ id: 1001, rule: 'PR独立审阅', state: 'done', events: [{ subject: 'pr-88' }] }]
+          : [{ id: 1001, rule: 'PR独立审阅', state: 'done', events: [{ subject: 'pr-88' }] }],
+        cards: [],
+      },
+      transport: 'test',
+    }),
+  });
+  t.after(() => snapshot.stop());
+
+  let sweepStarted;
+  const sweepStartedPromise = new Promise(resolve => { sweepStarted = resolve; });
+  let releaseSweep;
+  const attached = attachPrReviewEdgeSweeper(snapshot, {
+    root,
+    startupSweep: false,
+    debounceMs: 10,
+    minIntervalMs: 10,
+    runSweep: async () => {
+      sweepStarted();
+      await new Promise(resolve => { releaseSweep = resolve; });
+      return { ok: true, code: 0, lockBusy: false };
+    },
+  });
+  t.after(() => { releaseSweep?.(); attached.stop(); });
+
+  // 即使边沿巡检一直挂起，snapshot.start() 与 readSnapshot() 必须立刻完成（零死锁）
+  await snapshot.start();
+  const view = await snapshot.readSnapshot();
+  assert.equal(view.state.seq, 1);
+  await sweepStartedPromise;
+  assert.equal(attached.sweeper.state().inFlight, true, '边沿巡检已在回调外异步启动');
+  releaseSweep();
+  await attached.sweeper.waitForIdle();
+  assert.equal(attached.sweeper.state().inFlight, false);
 });

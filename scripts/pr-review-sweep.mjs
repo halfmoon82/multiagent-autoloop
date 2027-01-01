@@ -12,11 +12,18 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { loadConsoleConfig } from '../src/config.mjs';
-import { withStateLockAsync } from '../src/detour.mjs';
+import { DetourError, withStateLockAsync } from '../src/detour.mjs';
 import { hubRequest, readSchedulingEvent } from '../src/hub.mjs';
 import { numericEventId } from '../src/hub-scheduling-session.mjs';
 import { canonicalizeRepo, repoAliasesFor } from '../src/pr-review-chain.mjs';
-import { checkSweepVersion, createPrReviewSweeper, readRecentAudit, resolveGhExecutable } from '../src/pr-review-sweep.mjs';
+import {
+  SWEEP_LOCK_BUSY_EXIT_CODE,
+  SWEEP_LOCK_BUSY_STATUS,
+  checkSweepVersion,
+  createPrReviewSweeper,
+  readRecentAudit,
+  resolveGhExecutable,
+} from '../src/pr-review-sweep.mjs';
 import { createReviewClaims } from '../src/review-claim.mjs';
 import { readHubSnapshotState } from '../src/card-closeout.mjs';
 import { createUsageRunsReader } from '../src/hub-usage-db.mjs';
@@ -204,6 +211,7 @@ const sweeper = createPrReviewSweeper({
   cancelRun: id => hubRequest(config, `/v1/runs/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: {} }),
   inspectClaim: ({ repo, pr }) => reviewClaims.inspect({ repo, pr }),
   releaseClaim: ({ repo, pr, holder }) => reviewClaims.release({ repo, pr, holder }),
+  edgeObservedAt: typeof options['observed-at'] === 'string' ? options['observed-at'] : (process.env.PR_REVIEW_EDGE_OBSERVED_AT || null),
   log: line => console.error(line),
 });
 
@@ -214,8 +222,22 @@ try {
   result = await withStateLockAsync({ root: lockDir }, sweeper.sweep, { timeoutMs: 100, staleMs: 30 * 60_000 });
 }
 catch (error) {
+  const lockBusy = error instanceof DetourError || /状态被其他操作占用/.test(String(error?.message || ''));
+  if (lockBusy) {
+    // G4：撞锁不再静默以 0 退出，返回机器可读 lock_busy 状态与独立退出码供父进程保留边沿标记并自动重试。
+    const payload = {
+      ok: false,
+      status: SWEEP_LOCK_BUSY_STATUS,
+      lockBusy: true,
+      code: 'LOCK_BUSY',
+      message: error.message,
+    };
+    if (options.json === true) console.log(JSON.stringify(payload, null, 2));
+    else console.error(`[pr-review-chain] 巡检状态锁被占用（${SWEEP_LOCK_BUSY_STATUS}）：${error.message}`);
+    process.exit(SWEEP_LOCK_BUSY_EXIT_CODE);
+  }
   console.error(`[pr-review-chain] 巡检无法取得状态锁：${error.message}`);
-  process.exit(0);
+  process.exit(1);
 }
 const output = {
   ...result,
