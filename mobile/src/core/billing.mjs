@@ -116,6 +116,19 @@ export function addBilling(target, counts, meta = null) {
 // Old servers have no billing field: their original labels stay with the caller.
 const originalText = (key, ...args) => key.replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)]));
 
+export function formatDagUsage(usage, translate = originalText) {
+  const number = new Intl.NumberFormat('zh-CN');
+  const tokenReported = usage.input > 0 || usage.output > 0 || usage.tokens > 0;
+  if (!usage.billing && usage.unreportable && usage.cost === null && !tokenReported) return translate('该执行者不上报用量');
+  if (!usage.billing && usage.noModel && usage.cost === null && !tokenReported) return translate('不需要模型');
+  const costText = billingLabel(usage, undefined, translate) || [
+    typeof usage.cost === 'number' && Number.isFinite(usage.cost) ? translate('费用 ${0}', usage.cost.toFixed(2)) : null,
+    typeof usage.officialCost === 'number' && Number.isFinite(usage.officialCost) ? translate('官价估算 ${0}', usage.officialCost.toFixed(2)) : null,
+  ].filter(Boolean).join(' · ') || translate('费用未上报');
+  const tokenText = tokenReported ? translate('Token {0}（入 {1} / 出 {2}）', number.format(usage.tokens), number.format(usage.input), number.format(usage.output)) : translate('Token 未上报');
+  return `${costText} · ${tokenText}`;
+}
+
 export function billingLabel(usage, raw = usage?.cost, translate = originalText) {
   const counts = usage?.billing;
   if (!counts) return '';

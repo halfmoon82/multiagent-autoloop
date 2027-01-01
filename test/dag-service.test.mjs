@@ -162,6 +162,8 @@ test('#909 listSlim 精简默认列表载荷 ≥70%，同时保持网页、手�
   const pickedActive = selectRing(ringView, ringView.rings.items[0].taskId);
   const activeNode0 = pickedActive.selected.nodes[0];
   const nodeDetail = buildNodeDetailView(activeNode0);
+  assert.equal(nodeDetail.usage.input, 200, '节点结构化用量经过完整投影保留');
+  assert.equal(pickedActive.selected.summary.usage.input, 4000, '任务环结构化用量经过完整投影保留');
   assert.equal(nodeDetail.contract.length, 4, '在途环节点点击仍可查看完整契约四段');
   assert.equal(nodeDetail.contract.find(row => row.key === 'input')?.value, nodes[0].contract.input, '在途环节点 input 契约不得被截断');
   assert.equal(nodeDetail.contract.find(row => row.key === 'output')?.value, nodes[0].contract.output, '在途环节点 output 契约不得被截断');
@@ -187,14 +189,16 @@ test('#909 listSlim 精简默认列表载荷 ≥70%，同时保持网页、手�
     waves: [{ wave: 1, nodes: [{ id: 'n1', title: 'N1', statusKind: 'active' }] }],
     nodes: [{
       id: 'n1', title: 'N1', wave: 1, state: 'dev', statusLabel: '开发中', statusKind: 'active',
-      agent: 'codex', model: 'gpt-5.4', usageText: '费用 $0.01', summary: longText,
+      agent: 'codex', model: 'gpt-5.4', usageText: '费用 $0.01', usage: { cost: 0.01, input: 30, output: 10, tokens: 40 }, summary: longText,
       contract: { input: longText, output: longText, error_behavior: longText, acceptance_example: longText, files: ['src/a.mjs'] },
       evidence: [{ kind: 'branch', label: '分支', value: 'feat/n1' }],
     }],
-    summary: { totalWaves: 1, currentWave: 1, nodeCount: 1, doneCount: 0, slotsUsed: 1, quarantined: [], usageText: '费用 $0.01' },
+    summary: { totalWaves: 1, currentWave: 1, nodeCount: 1, doneCount: 0, slotsUsed: 1, quarantined: [], usageText: '费用 $0.01', usage: { cost: 0.01, input: 30, output: 10, tokens: 40 } },
     empty: false, emptyReason: null,
   };
   const slimActive = slimDagRing(sampleRing, { superseded: false });
+  assert.deepEqual(slimActive.nodes[0].usage, sampleRing.nodes[0].usage);
+  assert.deepEqual(slimActive.summary.usage, sampleRing.summary.usage);
   assert.equal(slimActive.nodes[0].contract.input.length, 500);
   assert.equal(slimActive.nodes[0].contract.output.length, 500);
   assert.equal(slimActive.nodes[0].contract.error_behavior.length, 500);

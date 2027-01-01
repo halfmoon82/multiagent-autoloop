@@ -146,6 +146,7 @@ export function buildNodeDetailView(node) {
     agent: text(source.agent),
     model: text(source.model),
     usageText: text(source.usageText),
+    usage: source.usage && typeof source.usage === 'object' ? source.usage : null,
     summary: text(source.summary),
     contract: contractRows,
     evidence,

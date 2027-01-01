@@ -1,5 +1,5 @@
 import { t, i18nTable } from './i18n.mjs';
-import { billingLabel, addBilling } from '../mobile/src/core/billing.mjs';
+import { formatDagUsage, addBilling } from '../mobile/src/core/billing.mjs';
 import { isEngineeringGate, gateText, formatGateSummary } from '../mobile/src/core/contract.mjs';
 import { modelDisplay } from './format.mjs';
 export { gateText, formatGateSummary };
@@ -37,16 +37,7 @@ export function sumUsage(items = []) {
   return { ...summary, cost, ...(officialCost !== null ? { officialCost } : {}), input, output, tokens: input + output, reported: Boolean(summary.billing) || cost !== null || officialCost !== null || tokenReported };
 }
 export function formatUsage(usage) {
-  const number = new Intl.NumberFormat('zh-CN');
-  const tokenReported = usage.input > 0 || usage.output > 0 || usage.tokens > 0;
-  if (!usage.billing && usage.unreportable && usage.cost === null && !tokenReported) return t('该执行者不上报用量');
-  if (!usage.billing && usage.noModel && usage.cost === null && !tokenReported) return t('不需要模型');
-  const costText = billingLabel(usage, undefined, t) || [
-    isNum(usage.cost) ? t('费用 ${0}', usage.cost.toFixed(2)) : null,
-    isNum(usage.officialCost) ? t('官价估算 ${0}', usage.officialCost.toFixed(2)) : null,
-  ].filter(Boolean).join(' · ') || t('费用未上报');
-  const tokenText = tokenReported ? t('Token {0}（入 {1} / 出 {2}）', number.format(usage.tokens), number.format(usage.input), number.format(usage.output)) : t('Token 未上报');
-  return `${costText} · ${tokenText}`;
+  return formatDagUsage(usage, t);
 }
 
 function depths(list) {

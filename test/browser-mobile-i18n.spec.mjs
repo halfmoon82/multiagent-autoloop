@@ -46,8 +46,9 @@ try {
   await page.route('**/api/mobile/api/source-audits', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ active: [{ id: 'audit-i18n', projectLabel: '用户项目', round: 1, maxRounds: 2, steps: [{ state: 'now', label: '用户阶段', detail: '用户详情' }] }], pendingCards: [], history: [{ id: 'audit-history-i18n', projectLabel: '历史项目', approvalState: 'dismissed' }, { id: 'audit-approved', projectLabel: '审批项目', approvalState: 'approved' }, { id: 'audit-error', projectLabel: '异常项目', error: '原始错误' }] }) }));
   await page.route(/\/api\/mobile\/api\/state(?:\?.*)?$/, route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ cards: [{ id: 'i18n-todo', state: 'open', title: '用户待办', text: '用户说明', options: ['用户选项'] }], runs: [], lines: [{ name: '用户规则' }], spending: { today: { cost: 1.25, tokens: 100, billing: { subscription: 1, unavailable: 1, unpricedReasons: ['模型别名 用户模型 无官价'] } } } }) }));
   await page.route('**/api/mobile/api/rules', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ rules: [{ name: '用户规则', cwd: '/用户项目', to: '用户执行者' }] }) }));
-  const dagNode = { id: 'node-i18n', title: '用户节点', state: 'dev', statusLabel: '开发中', statusKind: 'active', wave: 1, slot: 2, summary: '用户摘要', contract: { output: '用户交付' } };
-  const dagFixture = { runId: 'run-i18n', project: '/用户项目', planId: 'plan-i18n', status: 'running', mobileSummary: { runId: 'run-i18n', project: '/用户项目', planId: 'plan-i18n', status: 'running', ring: { ring: { percent: 30 }, summary: { nodeCount: 1, doneCount: 0, slotsUsed: 1, currentWave: 1, totalWaves: 1 }, waves: [{ wave: 1, nodes: [dagNode] }], nodes: [dagNode] } } };
+  const dagUsage = { cost: null, input: 30, output: 10, tokens: 40, billing: { subscription: 1 } };
+  const dagNode = { id: 'node-i18n', title: '用户节点', state: 'review', statusLabel: '独立审阅', statusKind: 'review', wave: 1, slot: 2, summary: '用户摘要', usage: dagUsage, usageText: '套餐用量 · 费用不按量上报', contract: { output: '用户交付' }, evidence: [{ kind: 'merge', label: '合并提交', value: '用户提交' }] };
+  const dagFixture = { runId: 'run-i18n', project: '/用户项目', planId: 'plan-i18n', status: 'running', mobileSummary: { runId: 'run-i18n', project: '/用户项目', planId: 'plan-i18n', status: 'running', ring: { ring: { percent: 30 }, summary: { nodeCount: 1, doneCount: 0, slotsUsed: 1, currentWave: 1, totalWaves: 1, usage: dagUsage, usageText: '套餐用量 · 费用不按量上报' }, waves: [{ wave: 1, nodes: [dagNode] }], nodes: [dagNode] } } };
   await page.route('**/api/mobile/api/dag-runs', route => route.fulfill({ json: { runs: [dagFixture] } }));
   await page.click('#unlock');
   await page.waitForSelector('#app-main:not([hidden])');
@@ -238,6 +239,9 @@ try {
   assert.match(await page.locator('#page-dag').textContent(), /Slot 2/);
   assert.match(await page.locator('#page-dag').textContent(), /用户节点.*用户摘要/s);
   assert.match(await page.locator('#page-dag').textContent(), /Node contract.*Output.*用户交付/s);
+  assert.match(await page.locator('#page-dag').textContent(), /Independent review/);
+  assert.match(await page.locator('#page-dag').textContent(), /Merge commit.*用户提交/);
+  assert.match(await page.locator('#page-dag').textContent(), /Subscription usage.*Cost not reported by usage/);
   assert.doesNotMatch(await page.locator('#page-dag').textContent(), /节点契约|波次|槽位|状态未知/);
   await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
   assert.match(await page.locator('#page-dag').textContent(), /波次 1/);

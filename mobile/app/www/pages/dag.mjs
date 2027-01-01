@@ -3,6 +3,7 @@
 // 视图模型经相对路径 ../src/... 动态加载（受限静态服务）；Node 边界测试不装配 DOM。
 // 所有上游文本用 textContent 等安全方式渲染，不拼接 HTML；项目筛选通过全局广播同步重渲染。
 import { t, onLangChange } from '../i18n.mjs';
+const { formatDagUsage } = await import(typeof window === 'undefined' ? '../../../src/core/billing.mjs' : '../src/core/billing.mjs');
 
 const loadViewModel = typeof window === 'undefined'
   ? () => Promise.resolve(null)
@@ -13,10 +14,12 @@ const loadFilterModel = typeof window === 'undefined'
 
 export { loadViewModel };
 
-export const DAG_FIXED_STATUS_LABELS = Object.freeze(['运行中', '排队中', '失联待核实', '已完成', '无需处理', '已停止', '待处理', '已回答', '已结案', '已取消', '已放弃', '等待人工决策', '调度处理中', '开发中', '进行中', '审阅中', '返工中', '外部验证中', '卡住', '未开始', '状态未知', '未知状态', '未知']);
+export const DAG_FIXED_STATUS_LABELS = Object.freeze(['运行中', '排队中', '失联待核实', '已完成', '无需处理', '已停止', '待处理', '已回答', '已结案', '已取消', '已放弃', '等待人工决策', '调度处理中', '开发中', '进行中', '审阅中', '独立审阅', '已合并', '阻塞', '等待到期', '返工中', '外部验证中', '卡住', '未开始', '状态未知', '未知状态', '未知']);
 const STATUS_LABELS = new Set(DAG_FIXED_STATUS_LABELS);
 const statusText = value => STATUS_LABELS.has(value) ? t(value) : value;
-const usageText = value => !value || value === '费用未上报' ? t('费用未上报') : value;
+const usageText = (value, usage) => usage && typeof usage === 'object' ? formatDagUsage(usage, t) : (!value || value === '费用未上报' ? t('费用未上报') : value);
+const reportedText = value => value === '未上报' ? t('未上报') : value;
+const EVIDENCE_LABELS = Object.freeze({ merge: '合并提交', branch: '分支', slot: '槽位' });
 
 const node = (tag, { className, text, attrs = {} } = {}, children = []) => {
   const element = document.createElement(tag);
@@ -147,7 +150,7 @@ export function mount(ctx) {
           node('span', { className: 'dag-ring-info' }, [
             node('strong', { className: 'dag-ring-title', text: `${ring.projectLabel} · ${ring.planId}` }),
             node('span', { className: 'dag-ring-status', text: statusText(ring.statusLabel || '状态未知') }),
-            node('span', { className: 'dag-ring-meta', text: t('{0} 槽位 · {1}', ring.summary.slotsUsed ?? 0, usageText(ring.summary.usageText)) }),
+            node('span', { className: 'dag-ring-meta', text: t('{0} 槽位 · {1}', ring.summary.slotsUsed ?? 0, usageText(ring.summary.usageText, ring.summary.usage)) }),
             waves,
           ]),
         ]);
@@ -214,7 +217,7 @@ export function mount(ctx) {
         node('h3', { text: chosen.projectLabel }),
         node('p', { className: 'dag-detail-badge', text: t('并行 DAG') }),
         node('p', { className: 'hint', text: t('{0} · {1} 个节点 · {2}', chosen.planId || t('未命名计划'), chosen.summary?.nodeCount ?? chosen.nodes.length, chosen.createdAt ? t('创建于 {0}', chosen.createdAt) : t('创建时间未上报')) }),
-        node('p', { className: 'dag-detail-usage', text: t('本次运行 · {0}', usageText(chosen.usageText)) }),
+        node('p', { className: 'dag-detail-usage', text: t('本次运行 · {0}', usageText(chosen.usageText, chosen.summary?.usage)) }),
         node('p', { className: 'hint', text: t('状态 {0} · 运行 {1}', statusText(chosen.statusLabel || '未知'), chosen.runId || t('未知')) }),
         ...(prLinks.length ? prLinks : []),
         nodeList,
@@ -227,14 +230,14 @@ export function mount(ctx) {
         className: 'dag-contract-row', attrs: { 'data-contract-key': row.key },
       }, [node('strong', { text: t(row.label) }), node('span', { text: row.value })]));
       const evidenceRows = detail.evidence.map(row => node('div', { className: 'dag-evidence-row' }, [
-        node('strong', { text: `${row.label}：` }), node('span', { text: row.value }),
+        node('strong', { text: `${EVIDENCE_LABELS[row.kind] === row.label ? t(row.label) : row.label}：` }), node('span', { text: row.value }),
       ]));
       detailEl.appendChild(node('section', { className: 'card dag-node-detail' }, [
         node('h3', { text: detail.title || detail.id }),
         node('p', { className: 'dag-node-meta', text: [
           statusText(detail.statusLabel), detail.wave != null ? t('波次 {0}', detail.wave) : null,
           detail.slot != null ? t('槽位 {0}', detail.slot) : null, detail.branch,
-          detail.agent, detail.model, detail.usageText, detail.summary,
+          reportedText(detail.agent), reportedText(detail.model), detail.usage ? formatDagUsage(detail.usage, t) : detail.usageText, detail.summary,
         ].filter(Boolean).join(' · ') }),
         ...(contractRows.length ? [node('h4', { text: t('节点契约') }), ...contractRows] : []),
         ...(evidenceRows.length ? [node('h4', { text: t('证据') }), ...evidenceRows] : []),
