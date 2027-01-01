@@ -1,11 +1,11 @@
 {
   "plan_id": "2027-01-01-post-263-regression-fix",
-  "title": "2.6.3 升级后紧急修复、体验回归与中台空槽即时补位迭代",
+  "title": "2.6.3 升级后紧急修复、体验回归、空槽补位与直连会话今日统计迭代",
   "status": "confirmed",
   "confirmed_on": "2027-01-01",
   "epic_issue": 1631,
   "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1631",
-  "decisionRef": "console-session:aeb56266-dc6d-49fc-80f8-8ba434d1c71c 主人 2027-01-01 拍板 d1/d2/d3（将空槽即时补位与消空转合入 #1631）、确认更新版对照设计稿并放行落盘",
+  "decisionRef": "console-session:aeb56266-dc6d-49fc-80f8-8ba434d1c71c 主人 2027-01-01 拍板 d1/d2/d3/d4（含合入空槽即时补位与直连普通/设计会话今日统计）、确认更新版对照设计稿并放行落盘",
   "optionalHighRiskActions": [],
   "design": {
     "manifestPath": "docs/design/2027-01-01-post-263-regression-fix/design-manifest.json",
@@ -199,10 +199,38 @@
       }
     },
     {
+      "id": "direct-session-today-usage",
+      "issue": 1641,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1641",
+      "title": "总览与项目今日统计统一纳入普通会话与设计会话每轮用量",
+      "depends_on": [
+        "turn-gate-and-session-reliability",
+        "dag-immediate-wake-and-idle-backoff"
+      ],
+      "complexity": "heavy",
+      "contract": {
+        "input": "PRD/Spec 节点 2.8，决策 d4（轮次、Token、费用三项全部统一计入中台任务 + 普通会话 + 设计会话）",
+        "output": "直连普通会话（normal）与设计会话（design）每轮在 usage-requests.jsonl 写入稳定 turnId 与 sessionKind（保持零绝对路径脱敏）；usage-settlement 与 project-usage 读取当日 role=session 记录按 (sessionId, turnId) 合并去重并严格排除 role=hub/worker 与含 runId 记录，将轮次、Token 与可核验费用统一并入总览与按项目今日统计；server.mjs 透传至 /api/state 与 /api/project-usage",
+        "error_behavior": "绝不与 Hub 调度/worker 轮次双算；同轮多条底层请求合并计 1 轮；无定价依据绝不编造费用或假 $0；跨结算日严格隔离；旁车账本维持零提示词/正文/密钥/绝对路径不变量",
+        "acceptance_example": "普通会话与设计会话当日轮次/Token/费用同步计入总览与项目卡片、与 Hub run 去重、同轮多请求合并、跨日隔离、未定价不编造费用及脱敏断言测试全绿，npm test 通过",
+        "files": [
+          "src/scheduling-session.mjs",
+          "src/provider-usage.mjs",
+          "src/usage-settlement.mjs",
+          "src/project-usage.mjs",
+          "src/server.mjs",
+          "test/usage-settlement.test.mjs",
+          "test/project-usage.test.mjs",
+          "test/scheduling-session.test.mjs",
+          "test/state.test.mjs"
+        ]
+      }
+    },
+    {
       "id": "integration-review",
       "issue": 1637,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1637",
-      "title": "2.6.3 升级后紧急修复与空槽补位全链独立只读整合审阅",
+      "title": "2.6.3 升级后紧急修复、空槽补位与直连今日统计全链独立只读整合审阅",
       "depends_on": [
         "turn-gate-and-session-reliability",
         "worker-permission-fixes",
@@ -210,14 +238,15 @@
         "slot-refill-pr-parallel-and-edge-sweep",
         "artifact-labels-api-and-ui",
         "session-create-and-harmony-dag-ui",
-        "dag-immediate-wake-and-idle-backoff"
+        "dag-immediate-wake-and-idle-backoff",
+        "direct-session-today-usage"
       ],
       "complexity": "heavy",
       "integration_review": true,
       "read_only": true,
       "contract": {
-        "input": "全部 7 个业务节点交付 PR、审阅记录、已确认设计基线与 PRD/Spec 全部验收标准",
-        "output": "独立只读审查主线防停摆、权限安全底线、跨项目隔离、升级路径对齐、全端产物中文标签、新建会话核对、鸿蒙 DAG 去重与空槽即时补位/消空转 5 步收敛条件，并核对 #1381/#1499 既有主线修复关单依据",
+        "input": "全部 8 个业务节点交付 PR、审阅记录、已确认设计基线与 PRD/Spec 全部验收标准",
+        "output": "独立只读审查主线防停摆、权限安全底线、跨项目隔离、升级路径对齐、全端产物中文标签、新建会话核对、鸿蒙 DAG 去重、空槽即时补位/消空转 5 步收敛条件以及直连普通/设计会话今日统计去重与脱敏计价口径，并核对 #1381/#1499 既有主线修复关单依据",
         "error_behavior": "P0–P2 问题直接阻断并退回对应节点；未真机验证的鸿蒙项如实标注；不部署不改真实规则",
         "acceptance_example": "npm test、npm run test:browser、npm --prefix desktop test 全部通过，设计基线 3 处表面证据核验通过，P0–P2 清零",
         "files": []

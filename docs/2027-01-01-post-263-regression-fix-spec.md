@@ -1,6 +1,6 @@
 # 技术规格 Spec：2.6.3 升级后紧急修复、体验回归与中台空槽即时补位迭代
 
-- **状态**：已确认（2027-01-01，含 `d3` 合入第 15 项修订）
+- **状态**：已确认（2027-01-01，含 `d3` 合入第 15 项、`d4` 合入第 16 项修订）
 - **Plan ID**：`2027-01-01-post-263-regression-fix`
 - **Epic Issue**：[#1631](https://github.com/halfmoon82/multiagent-autoloop/issues/1631)
 - **对应 PRD**：[2027-01-01-post-263-regression-fix-prd.md](./2027-01-01-post-263-regression-fix-prd.md)
@@ -8,7 +8,7 @@
 
 ## 1. 节点拓扑与写范围隔离
 
-遵循最小完备与高内聚原则，拆分为 **7 个业务节点 + 1 个只读整合审阅节点**（同波次写范围 100% 零交集）：
+遵循最小完备与高内聚原则，拆分为 **8 个业务节点 + 1 个只读整合审阅节点**（同波次写范围 100% 零交集）：
 
 | 波次 | 节点 ID | Issue | 依赖 | UI 表面 | 核心写范围 |
 | --- | --- | --- | --- | --- | --- |
@@ -19,7 +19,8 @@
 | wave-1 | `artifact-labels-api-and-ui` | #1635 | `turn-gate-and-session-reliability` | `artifact-labels` | `src/artifacts.mjs`, `src/server.mjs`, `public/views.mjs`, `public/styles.css`, `public/harmony-session.css`, `mobile/app/www/pages/artifacts.mjs`, `test/artifacts.test.mjs`, `test/browser-artifacts.spec.mjs`, `test/post-263-design-evidence.mjs` |
 | wave-2 | `session-create-and-harmony-dag-ui` | #1636 | `artifact-labels-api-and-ui` | `session-create-dialog`, `harmony-dag-capacity` | `public/app.mjs`, `public/harmony-dag.css`, `harmony/entry/src/main/ets/NomotoSchemeHandler.ets`, `harmony/entry/src/main/ets/HarmonyTunnelClient.ets`, `test/browser-session-create.spec.mjs`, `test/harmony-shell-contract.test.mjs`, `test/browser-dag.spec.mjs`, `test/post-263-design-evidence.mjs` |
 | wave-2 | `dag-immediate-wake-and-idle-backoff` | #1640 | `artifact-labels-api-and-ui`, `slot-refill-pr-parallel-and-edge-sweep` | 非 UI | `src/dag-runtime.mjs`, `src/dag-controller.mjs`, `src/dag-stall.mjs`, `src/mobile-write.mjs`, `src/server.mjs` + 对应单测 |
-| wave-3 | `integration-review` | #1637 | 全部 7 业务节点 | 只读审查 | `[]`（只读） |
+| wave-2 | `direct-session-today-usage` | #1641 | `turn-gate-and-session-reliability`, `dag-immediate-wake-and-idle-backoff` | 非 UI | `src/scheduling-session.mjs`, `src/provider-usage.mjs`, `src/usage-settlement.mjs`, `src/project-usage.mjs`, `src/server.mjs` + 对应单测 |
+| wave-3 | `integration-review` | #1637 | 全部 8 业务节点 | 只读审查 | `[]`（只读） |
 
 ## 2. 分节点技术规格
 
@@ -84,9 +85,21 @@
 2. **外部补丁合入定向核对（修正 G5）**：PR 巡检核实 `MERGED` 后，按仓库与 PR 号匹配活跃等待补丁，向控制器发出一次性定向核对信号；信号在控制器 tick 内部安全消费（绝不由外部进程直接改写 `checkedAt` 避免被 `persist()` 覆盖），核对仍严格校验 `reviewedHeadSha` 与主干合入后再解除等待，不绕过校验直接复活节点。
 3. **空载安全退避（修正 G6）**：`src/dag-runtime.mjs` 仅在同时确认「无活跃根链、无待对账投递回执、无终态收尾及报告重试待办」时，才拉长轮询间隔减少空转；任意上述事件或入口唤醒到达立即切回即时执行。
 
-### 2.8 `integration-review`（只读整合审阅）
+### 2.8 `direct-session-today-usage`（第 16 项 · 按 `d4` 已批准决策）
 
-- 全量独立只读审查全部 7 个业务节点的 PR、回归与反例测试、安全底线、设计基线 3 处表面证据及空槽补位/消空转 5 步收敛条件。
+1. **直连会话轮次标识与安全脱敏**：
+   - `src/scheduling-session.mjs`（`#settleObservedUsage`）与 `src/provider-usage.mjs` 为直连会话（`role === 'session'`，即非 Hub 驱动的 `kind === 'normal'` 与 `kind === 'design'`）写入稳定 `turnId`（唯一轮次防重键）与 `sessionKind`（`normal` / `design`）；
+   - 严格保持 `usage-requests.jsonl` 脱敏不变量（零提示词、零正文、零密钥、零个人绝对路径）；项目归属在读取结算时通过 `sessionId` 关联内存会话表或 `console-sessions/<sessionId>.json` 解析并用 `normalizeProjectRoot` 归一化。
+2. **统一今日结算与按项目融合（`d4` 口径）**：
+   - `src/usage-settlement.mjs` 新增只读消费 `usage-requests.jsonl` 当日（同 `resolveUsageTimeZone` 结算日）`role === 'session'` 记录的聚合逻辑：严格过滤排除 `role === 'hub'`、`role === 'worker'` 或含 `runId` 的记录（绝不与 Hub `runs` 双算）；
+   - 按 `(sessionId, turnId)` 将同一轮内多条 SDK/API 请求合并为 1 条结算轮次，统一并入 `computeTodayOverview`、`summarizeTodaySpending` 与 `aggregateProjectUsage`（`src/project-usage.mjs` + `src/server.mjs`）：
+     - 成功完成轮次计入 `doneToday`、`tokens`（`input + output`）与可核验费用（实报 `cost` 与官价估算 `officialCost` 严格分账，缺依据诚实标未计价绝不编造费用）；
+     - 失败/取消但产生可观测用量的轮次入账 Token/费用不丢账，零用量且未完成轮次不虚增 `doneToday`。
+3. **零界面版式改动**：网页、桌面、鸿蒙与手机端总览及项目卡片直接复用 `/api/state` 与 `/api/project-usage` 同源字段生效。
+
+### 2.9 `integration-review`（只读整合审阅）
+
+- 全量独立只读审查全部 8 个业务节点的 PR、回归与反例测试、安全底线、设计基线 3 处表面证据、空槽补位/消空转 5 步收敛条件以及直连会话今日统计去重与脱敏计价口径。
 - 运行 `npm test`、`npm run test:browser`、`npm --prefix desktop test`，确认 P0–P2 清零，并核实 `#1381`/`#1499` 既有修复关单依据。
 
 ## 3. 已知权衡与安全底线
