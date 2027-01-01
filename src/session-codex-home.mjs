@@ -2,7 +2,7 @@
 // 背景：会话曾继承用户全局 ~/.codex/config.toml 的 approval_policy="never"，旁路控制台权限门。
 // 做法：每次启动会话前重写 <home>/config.toml（不信任残留内容）：强制 approval_policy="on-request"，
 // 只从用户配置白名单继承模型/供应商段；hooks（notify）、MCP、项目信任、沙箱/审批相关项一律不继承。
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, constants as fsConstants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -134,8 +134,28 @@ function copySessionRollouts({ sourceRoot, storeRoot, sessionId }) {
       const dest = path.join(storeRoot, entry.name);
       if (existsSync(dest)) continue;
       mkdirSync(storeRoot, { recursive: true, mode: 0o700 });
-      try { copyFileSync(source, dest); } catch { continue; }
-      moved += 1;
+      // 临时文件 + 0600 + linkSync 原子不覆盖落位：并发或中途退出既不会留半截 rollout，也不会覆盖既有文件。
+      const tmp = `${dest}.${randomUUID()}.tmp`;
+      let placed = false;
+      try {
+        copyFileSync(source, tmp, fsConstants.COPYFILE_EXCL);
+        chmodSync(tmp, 0o600);
+        try {
+          linkSync(tmp, dest);
+          placed = true;
+        } catch (linkError) {
+          if (linkError?.code === 'EEXIST') continue;
+          if (!['EPERM', 'ENOTSUP', 'ENOSYS', 'EXDEV'].includes(linkError?.code)) throw linkError;
+          if (existsSync(dest)) continue;
+          renameSync(tmp, dest);
+          placed = true;
+        }
+      } catch {
+        continue;
+      } finally {
+        try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
+      }
+      if (placed) moved += 1;
     }
   }
   return moved;

@@ -1,7 +1,7 @@
 import { fixtureProject } from './session-project-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, lstatSync, existsSync, symlinkSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, lstatSync, existsSync, symlinkSync, readdirSync, realpathSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
@@ -129,6 +129,28 @@ test('#1621 migrateUserCodexSessions 只按 sessionId 命中、跳过已存在�
   assert.equal(readFileSync(path.join(store, 'sessions', 'd1', 'rollout-c-thread1.jsonl'), 'utf8'), 'keep', '已存在不覆盖');
   assert.equal(migrateUserCodexSessions({ userCodexHome: user, sessionStoreDir: store, sessionId: '' }), 0);
   assert.equal(migrateUserCodexSessions({ userCodexHome: path.join(user, 'nope'), sessionStoreDir: store, sessionId: 'thread1' }), 0);
+});
+
+test('#1621 复审 P2：迁移落位原子化（临时文件+rename）且权限 0600、不覆盖已存在文件', () => {
+  const user = mkdtempSync(path.join(tmpdir(), 'migrate-atomic-user-'));
+  const store = mkdtempSync(path.join(tmpdir(), 'migrate-atomic-store-'));
+  mkdirSync(path.join(user, 'sessions'), { recursive: true });
+  writeFileSync(path.join(user, 'sessions', 'rollout-1-thread9.jsonl'), 'payload-1');
+  writeFileSync(path.join(user, 'sessions', 'rollout-2-thread9.jsonl'), 'payload-2');
+  // 库中已有同sessionId的既有文件：不覆盖
+  mkdirSync(path.join(store, 'sessions'), { recursive: true });
+  writeFileSync(path.join(store, 'sessions', 'rollout-1-thread9.jsonl'), 'existing');
+  chmodSync(path.join(store, 'sessions', 'rollout-1-thread9.jsonl'), 0o644);
+
+  const moved = migrateUserCodexSessions({ userCodexHome: user, sessionStoreDir: store, sessionId: 'thread9' });
+  assert.equal(moved, 1, '只迁移库中缺失的那份');
+  const migrated = path.join(store, 'sessions', 'rollout-2-thread9.jsonl');
+  assert.equal(readFileSync(migrated, 'utf8'), 'payload-2');
+  assert.equal(readFileSync(path.join(store, 'sessions', 'rollout-1-thread9.jsonl'), 'utf8'), 'existing', '已存在文件不被覆盖');
+  assert.equal(lstatSync(migrated).mode & 0o777, 0o600, '迁移文件权限为 0600');
+  assert.equal(lstatSync(path.join(store, 'sessions', 'rollout-1-thread9.jsonl')).mode & 0o777, 0o644, '既有文件权限不动');
+  const leftovers = readdirSync(path.join(store, 'sessions')).filter(name => name.endsWith('.tmp'));
+  assert.deepEqual(leftovers, [], '不留临时文件');
 });
 
 const USER_CONFIG = `model = "kimi-for-coding"
