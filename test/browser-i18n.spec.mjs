@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { chromium } from '@playwright/test';
 import { createConsoleServer } from '../src/server.mjs';
+import { buildDagProgressView } from '../src/overview-progress.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 const tempRoot = path.resolve('.tmp');
@@ -197,6 +198,46 @@ try {
     return text;
   });
   assert.match(promptText, /Enter a description.*Enter a value.*Cancel.*Confirm/);
+  const fallbackDagRun = {
+    runId: 'dagrun-fallback-en',
+    nodeId: '__root__',
+    role: 'root',
+    project: '/work/example',
+    planId: 'example',
+    status: 'running',
+    nodes: [{ id: 'n1', title: 'Build API', depends_on: [], contract: { output: 'User deliverable' } }],
+    publish: { nodes: { n1: { state: 'dev', slot: 1, branch: 'feat/n1' } } },
+  };
+  const fallbackProgress = JSON.parse(JSON.stringify(buildDagProgressView(fallbackDagRun)));
+  const dagListRoute = route => route.fulfill({ json: { runs: [{ runId: 'dagrun-fallback-en', project: '/work/example', planId: 'example', status: 'running' }], creations: [] } });
+  const dagDetail404Route = route => route.fulfill({ status: 404, json: { error: 'Not found' } });
+  const serialProgressRoute = route => route.fulfill({ json: { chains: [], dagRuns: [fallbackProgress], dagRunsMeta: { skipped: 0, degraded: false, reason: null } } });
+  await page.route('**/api/dag-runs', dagListRoute);
+  await page.route('**/api/dag-runs/dagrun-fallback-en', dagDetail404Route);
+  await page.route('**/api/serial-progress', serialProgressRoute);
+  await page.locator('#refresh').click();
+  await page.waitForSelector('#dag-overview-list [data-dag-run="dagrun-fallback-en"]');
+  const fallbackOverview = await page.locator('#dag-overview-list [data-dag-run="dagrun-fallback-en"]').textContent();
+  assert.match(fallbackOverview, /example · 1 nodes · Wave 1\/1/);
+  assert.match(fallbackOverview, /In development/);
+  assert.match(fallbackOverview, /Output contract: User deliverable/);
+  assert.doesNotMatch(fallbackOverview, /[\u3400-\u9fff]/);
+  await page.locator('#dag-overview-list [data-dag-open="dagrun-fallback-en"]').click();
+  await page.waitForSelector('#dag-detail [data-dag-node="n1"]');
+  await page.locator('#dag-detail [data-dag-node="n1"]').click();
+  const fallbackDetail = await page.locator('#dag-detail').textContent();
+  assert.match(fallbackDetail, /example · 1 nodes · Wave 1\/1/);
+  assert.match(fallbackDetail, /Wave 1/);
+  assert.match(fallbackDetail, /In development/);
+  assert.match(fallbackDetail, /Output contract: User deliverable/);
+  assert.doesNotMatch(fallbackDetail, /[\u3400-\u9fff]/);
+  await page.unroute('**/api/dag-runs', dagListRoute);
+  await page.unroute('**/api/dag-runs/dagrun-fallback-en', dagDetail404Route);
+  await page.unroute('**/api/serial-progress', serialProgressRoute);
+  await page.click('[data-view="overview"]');
+  await page.locator('#refresh').click();
+  await page.waitForFunction(() => !document.querySelector('#dag-overview-list [data-dag-run="dagrun-fallback-en"]'));
+
   for (const view of ['overview', 'rules', 'sessions', 'runs', 'cards', 'admin']) {
     await page.click(`[data-view="${view}"]`);
     await page.waitForTimeout(300);

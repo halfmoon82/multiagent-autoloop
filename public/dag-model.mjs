@@ -1,6 +1,6 @@
 import { t, i18nTable } from './i18n.mjs';
 import { formatDagUsage, addBilling } from '../mobile/src/core/billing.mjs';
-import { isEngineeringGate, gateText, formatGateSummary } from '../mobile/src/core/contract.mjs';
+import { isEngineeringGate, gateStatusLabel, gateText, formatGateSummary } from '../mobile/src/core/contract.mjs';
 import { modelDisplay } from './format.mjs';
 export { gateText, formatGateSummary };
 // DAG 前端数据模型：纯函数，输入 GET /api/dag-runs/:id 的详情，输出节点/波次/分段环/用量。
@@ -87,6 +87,29 @@ export function waitingSummary(waiting) {
   return dueAt ? t('等待到期（已约自动复活 {0}）{1}', dueAt, reason) : t('等待中（未约到期时间，待调度会话接手）{0}', reason);
 }
 
+export function localizedGateSummary(gateReason) {
+  const reasonText = gateText(gateReason);
+  if (!reasonText) return '';
+  return t('{0}：{1}', t(gateStatusLabel(gateReason)), reasonText === String(gateReason).trim() ? reasonText : t(reasonText));
+}
+
+export function formatDagNodeSummary({ state = 'pending', contractOutput = '', waiting = null, blockedReason = '', gateReason = '', warnings = null } = {}) {
+  const output = typeof contractOutput === 'string' ? contractOutput : String(contractOutput ?? '');
+  const blocked = typeof blockedReason === 'string' ? blockedReason : String(blockedReason ?? '');
+  const gate = state === 'gated' ? String(gateReason ?? '').trim() : '';
+  let summary = output ? t('产出契约：{0}', output) : t('暂无任务摘要');
+  if (state === 'waiting') summary = waitingSummary(waiting);
+  else if (state === 'blocked' && blocked) summary = t('阻塞：{0}', blocked);
+  else if (state === 'gated' && gate) summary = localizedGateSummary(gate);
+  const warningText = warnings && typeof warnings === 'object'
+    ? Object.entries(warnings)
+      .map(([kind, value]) => t('{0}：{1}', kind === 'outOfScope' ? t('越界') : t('设计证据'), Array.isArray(value) ? value.join(', ') : value))
+      .join(t('；'))
+    : '';
+  if (warningText) summary = t('{0}｜警示：{1}', summary, warningText);
+  return summary;
+}
+
 export function buildDagNodes(detail) {
   const run = detail?.run || {}; const planNodes = (run.nodes || []).filter(node => node.id !== '__root__');
   const runtime = run.publish?.nodes || {}; const nodeRuns = detail?.nodeRuns || [];
@@ -105,13 +128,15 @@ export function buildDagNodes(detail) {
     const prs = rootPrs.length ? (livePr ? [livePr] : []) : mine.flatMap(item => item.prs || []);
     const gateReason = state === 'gated' ? String(saved.gateReason ?? '').trim() : '';
     const status = nodeStatus(state, gateReason);
-    let summary = node.contract?.output ? t('产出契约：{0}', node.contract.output) : t('暂无任务摘要');
-    if (state === 'waiting') summary = waitingSummary(saved.waiting);
-    else if (state === 'blocked' && saved.blockedReason) summary = t('阻塞：{0}', saved.blockedReason);
-    else if (state === 'gated' && gateReason) summary = formatGateSummary(gateReason);
     const warnings = saved.warnings || null;
-    const warningText = warnings ? Object.entries(warnings).map(([kind, value]) => t('{0}：{1}', kind === 'outOfScope' ? t('越界') : t('设计证据'), Array.isArray(value) ? value.join(', ') : value)).join(t('；')) : '';
-    if (warningText) summary = t('{0}｜警示：{1}', summary, warningText);
+    const summary = formatDagNodeSummary({
+      state,
+      contractOutput: node.contract?.output || '',
+      waiting: saved.waiting,
+      blockedReason: saved.blockedReason || '',
+      gateReason,
+      warnings,
+    });
     return {
       id: node.id, title: node.title || node.id, state, status, gateReason,
       wave: review ? lastBusiness + 1 : depth.get(node.id) || 1, dependsOn: node.depends_on || [],

@@ -2,8 +2,8 @@ import { t, i18nTable } from './i18n.mjs';
 // DAG 视图：总览分组、运行详情、历史运行。所有上游文本只经 textContent 写入。
 // #75：节点/波次/环形/详情统一走 progress-view.mjs 的同一套组件语言，与串行链同构。
 import { el, projectStatusChips, renderCapacityStatus } from './views.mjs';
-import { projectName } from './format.mjs';
-import { buildDagNodes, donutModel, formatUsage, nodeStatus, segmentColor, sumUsage } from './dag-model.mjs';
+import { formatDateTime, projectName } from './format.mjs';
+import { buildDagNodes, donutModel, formatDagNodeSummary, formatUsage, groupWaves, nodeStatus, segmentColor, sumUsage, waitingSummary } from './dag-model.mjs';
 import { buildDagView, progressDonut, progressNodeCard, progressOverview, renderProgressDetail } from './progress-view.mjs';
 
 const TERMINAL = new Set(['done', 'cancelled', 'abandoned', 'blocked_unknown']);
@@ -66,7 +66,98 @@ const reportedText = (...values) => {
   }
   return '未上报'; // i18n-ignore: upstream sentinel
 };
-const translateUnreported = value => value === '未上报' ? t('未上报') : value; // i18n-ignore: upstream sentinel
+const translateSentinel = value => (
+  // i18n-ignore: upstream sentinel
+  value === '未上报' || value === '待派发' || value === '模型待选择' || value === '费用未上报 · Token 未上报' || value === '费用未上报'
+    ? t(value)
+    : value
+);
+const formatStructuredUsage = usage => {
+  if (!usage || typeof usage !== 'object') return '';
+  const summed = sumUsage([{ usage }]);
+  return summed.reported || usage.unreportable || usage.noModel
+    ? formatUsage({ ...summed, unreportable: usage.unreportable, noModel: usage.noModel })
+    : '';
+};
+
+function localizeWaveLabel(label) {
+  const match = /^第\s*(\d+)\s*波$/.exec(String(label || '').trim());
+  return match ? t('第 {0} 波', Number(match[1])) : String(label || '');
+}
+
+function localizeProgressStatus(node) {
+  if (node?.state) {
+    const mapped = nodeStatus(node.state, node.gateReason || '');
+    if (mapped.kind !== 'unknown' || !node.status?.kind || node.status.kind === 'unknown') return mapped;
+  }
+  if (node?.status && typeof node.status === 'object') {
+    return { ...node.status, label: node.status.label ? t(node.status.label) : t('未知状态') };
+  }
+  return nodeStatus('');
+}
+
+function localizeLegacyWarningPart(part) {
+  const outOfScopePrefix = '越界：'; // i18n-ignore: upstream sentinel
+  const designEvidencePrefix = '设计证据：'; // i18n-ignore: upstream sentinel
+  const itemSep = '；'; // i18n-ignore: upstream sentinel
+  return part.split(itemSep).map(item => {
+    if (item.startsWith(outOfScopePrefix)) return t('{0}：{1}', t('越界'), item.slice(outOfScopePrefix.length));
+    if (item.startsWith(designEvidencePrefix)) return t('{0}：{1}', t('设计证据'), item.slice(designEvidencePrefix.length));
+    return item;
+  }).join(t('；'));
+}
+
+function localizeLegacySummary(raw) {
+  const warnSep = '｜警示：'; // i18n-ignore: upstream sentinel
+  const warnIdx = raw.indexOf(warnSep);
+  const base = warnIdx >= 0 ? raw.slice(0, warnIdx) : raw;
+  const warnPart = warnIdx >= 0 ? localizeLegacyWarningPart(raw.slice(warnIdx + warnSep.length)) : '';
+  const emptySummary = '暂无任务摘要'; // i18n-ignore: upstream sentinel
+  const outputPrefix = '产出契约：'; // i18n-ignore: upstream sentinel
+  const blockedPrefix = '阻塞：'; // i18n-ignore: upstream sentinel
+  const manualGatePrefix = '等待人工决策：'; // i18n-ignore: upstream sentinel
+  const engGatePrefix = '调度处理中：'; // i18n-ignore: upstream sentinel
+  let localizedBase = base;
+  if (!base || base === emptySummary) localizedBase = t('暂无任务摘要');
+  else if (base.startsWith(outputPrefix)) localizedBase = t('产出契约：{0}', base.slice(outputPrefix.length));
+  else if (base.startsWith(blockedPrefix)) localizedBase = t('阻塞：{0}', base.slice(blockedPrefix.length));
+  else if (base.startsWith(manualGatePrefix)) localizedBase = t('{0}：{1}', t('等待人工决策'), base.slice(manualGatePrefix.length));
+  else if (base.startsWith(engGatePrefix)) localizedBase = t('{0}：{1}', t('调度处理中'), base.slice(engGatePrefix.length));
+  else {
+    const dueMatch = /^等待到期（已约自动复活 (\d{4}-\d{2}-\d{2})）(?:：([\s\S]*))?$/.exec(base);
+    const escMatch = !dueMatch && /^等待中（到期时间连续未推进，转调度会话接手）(?:：([\s\S]*))?$/.exec(base);
+    const openWaitMatch = !dueMatch && !escMatch && /^等待中（未约到期时间，待调度会话接手）(?:：([\s\S]*))?$/.exec(base);
+    if (dueMatch) localizedBase = waitingSummary({ dueAt: dueMatch[1], reason: dueMatch[2] || '' });
+    else if (escMatch) localizedBase = waitingSummary({ escalated: true, reason: escMatch[1] || '' });
+    else if (openWaitMatch) localizedBase = waitingSummary({ reason: openWaitMatch[1] || '' });
+  }
+  return warnPart ? t('{0}｜警示：{1}', localizedBase, warnPart) : localizedBase;
+}
+
+function localizeFallbackSummary(node, reported) {
+  if (node.summaryInfo?.kind === 'output' && !node.warnings) return t('产出契约：{0}', node.summaryInfo.value);
+  if (node.summaryInfo?.kind === 'empty' && !node.warnings) return t('暂无任务摘要');
+  const hasStructured = Boolean(
+    node.contractOutput
+    || node.blockedReason
+    || (node.state === 'gated' && node.gateReason)
+    || (node.state === 'waiting' && (node.waiting || !node.summary))
+    || node.warnings
+  );
+  if (hasStructured) {
+    return formatDagNodeSummary({
+      state: node.state,
+      contractOutput: node.contractOutput || '',
+      waiting: node.waiting || null,
+      blockedReason: node.blockedReason || '',
+      gateReason: node.gateReason || '',
+      warnings: node.warnings || null,
+    });
+  }
+  const raw = String(node.summary || reported?.summary || '').trim();
+  if (!raw) return t('暂无任务摘要');
+  return localizeLegacySummary(raw);
+}
 
 function dagView(detail) {
   if (!detail.progress) return buildDagView(detail);
@@ -79,38 +170,94 @@ function dagView(detail) {
   );
   const nodes = progress.nodes.map(node => {
     const reported = ringById.get(String(node.id));
-    const summed = node.usage ? sumUsage([{ usage: node.usage }]) : null;
-    const progressUsage = summed && (summed.reported || node.usage.unreportable || node.usage.noModel)
-      ? formatUsage({ ...summed, unreportable: node.usage.unreportable, noModel: node.usage.noModel })
-      : '';
+    const structuredUsage = formatStructuredUsage(reported?.usage) || formatStructuredUsage(node.usage);
     return {
       ...node,
-      status: node.state ? nodeStatus(node.state, node.gateReason) : node.status,
-      group: Number.isFinite(node.wave) ? t('第 {0} 波', node.wave) : node.group,
-      agent: translateUnreported(reportedText(reported?.agent, node.agent)),
-      model: translateUnreported(reportedText(reported?.model, node.model)),
-      usageText: translateUnreported(reportedText(reported?.usageText, node.usageText, progressUsage)),
+      status: localizeProgressStatus(node),
+      group: Number.isFinite(node.wave) ? t('第 {0} 波', node.wave) : localizeWaveLabel(node.group),
+      agent: translateSentinel(reportedText(reported?.agent, node.agent)),
+      model: translateSentinel(reportedText(reported?.model, node.model)),
+      usageText: translateSentinel(structuredUsage || reportedText(reported?.usageText, node.usageText)),
       slot: node.slot ?? reported?.slot ?? null,
       branch: node.branch || reported?.branch || '',
       prUrl: safeHref(node.prUrl || reported?.prUrl),
-      summary: node.summaryInfo?.kind === 'output' ? t('产出契约：{0}', node.summaryInfo.value) : node.summaryInfo?.kind === 'empty' ? t('暂无任务摘要') : (node.summary || reported?.summary || t('暂无任务摘要')),
+      summary: localizeFallbackSummary(node, reported),
     };
   });
   const byId = new Map(nodes.map(node => [node.id, node]));
-  const runUsage = reportedText(ring?.summary?.usageText, detail.run?.mobileSummary?.usageText, progress.usageText);
+  const waves = groupWaves(nodes);
+  const openWave = waves.find(wave => wave.nodes.some(node => node.status.kind !== 'done'));
+  const nodeCount = Number.isFinite(progress.extra?.nodeCount) ? progress.extra.nodeCount : nodes.length;
+  const doneCount = Number.isFinite(progress.extra?.doneCount)
+    ? progress.extra.doneCount
+    : nodes.filter(node => node.status.kind === 'done').length;
+  const totalWaves = Number.isFinite(progress.extra?.totalWaves) ? progress.extra.totalWaves : waves.length;
+  const currentWave = Number.isFinite(progress.extra?.currentWave)
+    ? progress.extra.currentWave
+    : (openWave ? openWave.wave : totalWaves);
+  const planId = detail.run?.planId || progress.planId || detail.run?.runId || progress.runId || '';
+  const createdAt = detail.run?.createdAt || progress.createdAt || '';
+  const createdText = createdAt ? formatDateTime(createdAt) : '';
+  const subtitle = t(
+    '{0} · {1} 个节点 · 第 {2}/{3} 波{4}',
+    planId, nodeCount, currentWave, totalWaves,
+    createdText ? t(' · 创建于 {0}', createdText) : '',
+  );
+  const waveSublabel = list => (
+    list.length
+      ? (list.every(node => node.status?.kind === 'done')
+        ? t('{0} 个已完成', list.length)
+        : t('{0} 路在途', list.filter(node => ['active', 'review'].includes(node.status?.kind)).length))
+      : ''
+  );
+  const groups = Array.isArray(progress.groups) && progress.groups.length
+    ? progress.groups.map(group => {
+        const groupNodes = (Array.isArray(group.nodes) ? group.nodes : []).map(id => byId.get(id)).filter(Boolean);
+        const waveNum = groupNodes.find(node => Number.isFinite(node.wave))?.wave;
+        return {
+          ...group,
+          label: Number.isFinite(waveNum) ? t('第 {0} 波', waveNum) : localizeWaveLabel(group.label),
+          sublabel: waveSublabel(groupNodes),
+          nodes: groupNodes,
+        };
+      })
+    : waves.map(wave => ({
+        label: t('第 {0} 波', wave.wave),
+        sublabel: waveSublabel(wave.nodes),
+        nodes: wave.nodes,
+      }));
+  const currentId = progress.extra?.current?.id;
+  const currentNode = currentId ? byId.get(currentId) : null;
+  const structuredRunUsage = formatStructuredUsage(ring?.summary?.usage) || formatStructuredUsage(detail.run?.mobileSummary?.usage);
+  const runUsage = structuredRunUsage || reportedText(ring?.summary?.usageText, detail.run?.mobileSummary?.usageText, progress.usageText);
   const unreported = '未上报'; // i18n-ignore: upstream sentinel
+  const unreportedRunUsage = '本次运行 · 费用与 Token 未上报'; // i18n-ignore: upstream sentinel
+  const runPrefixWithDot = '本次运行 · '; // i18n-ignore: upstream sentinel prefix
   const runPrefix = '本次运行'; // i18n-ignore: upstream sentinel prefix
+  const usageText = runUsage === unreported || runUsage === unreportedRunUsage
+    ? t('本次运行 · 费用与 Token 未上报')
+    : runUsage.startsWith(runPrefixWithDot)
+      ? t('本次运行 · {0}', translateSentinel(runUsage.slice(runPrefixWithDot.length)))
+      : (runUsage.startsWith(runPrefix) ? runUsage : t('本次运行 · {0}', translateSentinel(runUsage)));
   return {
-    ...progress, nodes, segmentNote: t('颜色 = 波次 · 深浅 = 完成度'),
-    subtitle: t('{0} · {1} 个节点 · 第 {2}/{3} 波{4}', progress.planId || progress.runId || '', progress.extra.nodeCount, progress.extra.currentWave, progress.extra.totalWaves, ''),
-    groups: progress.groups.map(group => {
-      const members = group.nodes.map(id => byId.get(id)).filter(Boolean);
-      return { ...group, label: Number.isFinite(members[0]?.wave) ? t('第 {0} 波', members[0].wave) : group.label, nodes: members };
-    }),
-    usageText: runUsage === unreported ? t('本次运行 · 费用与 Token 未上报') : (runUsage.startsWith(runPrefix) ? runUsage : t('本次运行 · {0}', runUsage)),
+    ...progress,
+    title: projectName(detail.run?.project || progress.project || progress.title || ''),
+    subtitle,
+    nodes,
+    segmentNote: t('颜色 = 波次 · 深浅 = 完成度'),
+    groups,
+    usageText,
+    extra: {
+      ...(progress.extra || {}),
+      current: currentNode ? { id: currentNode.id, title: currentNode.title, status: currentNode.status } : (progress.extra?.current ?? null),
+      currentWave,
+      totalWaves,
+      nodeCount,
+      doneCount,
+    },
     metrics: [
-      [t('当前波次'), `${progress.extra.currentWave} / ${progress.extra.totalWaves}`],
-      [t('已完成'), `${progress.extra.doneCount} / ${progress.extra.nodeCount}`],
+      [t('当前波次'), `${currentWave} / ${totalWaves}`],
+      [t('已完成'), `${doneCount} / ${nodeCount}`],
     ],
     detailFacts: node => [
       [t('槽位'), node.slot != null ? `dag-slot-${node.slot}` : t('未占用')],

@@ -9,6 +9,7 @@ import { buildDagProgressView } from '../src/overview-progress.mjs';
 installFakeDom();
 const { renderDagOverview, renderDagDetail, renderDagCapacityStatus, renderDagHistory } = await import('../public/dag-views.mjs');
 const { progressOverview } = await import('../public/progress-view.mjs');
+const { localizedGateSummary } = await import('../public/dag-model.mjs');
 const { setLang } = await import('../public/i18n.mjs');
 
 test('404 fallback localizes structured DAG labels while preserving user text', () => {
@@ -18,6 +19,7 @@ test('404 fallback localizes structured DAG labels while preserving user text', 
   document.documentElement = {};
   try {
     setLang('en');
+    assert.match(localizedGateSummary('开发中'), /开发中$/);
     for (const element of [renderDagOverview([{ run, progress }])[0], renderDagDetail({ run, progress }, { selectedNode: 'n1' })]) {
       const rendered = textOf(element);
       assert.match(rendered, /Development|Developing|In development/i);
@@ -32,7 +34,7 @@ test('404 fallback localizes structured DAG labels while preserving user text', 
     assert.equal(`产出契约：${longProgress.nodes[0].summaryInfo.value}`, longProgress.nodes[0].summary);
     const legacy = makeProgress([{ id: 'n1', title: '用户节点', state: 'dev', wave: 1, status: { kind: 'active', label: '开发中' }, summary: '产出契约：用户原文' }]);
     setLang('en');
-    assert.match(textOf(renderDagOverview([{ run, progress: legacy }])[0]), /产出契约：用户原文/);
+    assert.match(textOf(renderDagOverview([{ run, progress: legacy }])[0]), /Output contract: 用户原文/);
   } finally { setLang('zh'); delete globalThis.localStorage; }
 });
 
@@ -282,4 +284,120 @@ test('404 兜底（missing）：两处均无执行者数据或仅含空 usage �
   assert.equal(dlFacts['执行 Agent'], '未上报');
   assert.equal(dlFacts['模型'], '未上报');
   assert.equal(dlFacts['费用 / Token'], '未上报');
+});
+
+test('英文降级视图：buildDagProgressView 经 JSON 往返后，总览与详情按客户端语言渲染固定文案并保留用户交付文本', () => {
+  globalThis.localStorage = { setItem() {} };
+  document.documentElement = {};
+  try {
+    setLang('zh');
+    const serverRun = {
+      runId: 'dagrun-example',
+      nodeId: '__root__',
+      role: 'root',
+      project: '/work/example',
+      planId: 'example',
+      status: 'running',
+      nodes: [
+        { id: 'n1', title: 'Build API', depends_on: [], contract: { output: 'User deliverable' } },
+      ],
+      publish: {
+        nodes: {
+          n1: { state: 'dev', slot: 1, branch: 'feat/n1' },
+        },
+      },
+    };
+    const progress = JSON.parse(JSON.stringify(buildDagProgressView(serverRun)));
+    const listRun = { runId: 'dagrun-example', project: '/work/example', planId: 'example', status: 'running' };
+
+    setLang('en');
+    const [card] = renderDagOverview([{ run: listRun, progress }]);
+    const overviewText = textOf(card);
+    assert.match(overviewText, /example · 1 nodes · Wave 1\/1/);
+    assert.match(overviewText, /In development/);
+    assert.match(overviewText, /Output contract: User deliverable/);
+    assert.doesNotMatch(overviewText, /[\u3400-\u9fff]/);
+
+    const detail = renderDagDetail({ run: listRun, progress }, { selectedNode: 'n1' });
+    const detailText = textOf(detail);
+    assert.match(detailText, /example · 1 nodes · Wave 1\/1/);
+    assert.match(detailText, /Wave 1/);
+    assert.match(detailText, /1 lanes in flight/);
+    assert.match(detailText, /In development/);
+    assert.match(detailText, /Output contract: User deliverable/);
+    assert.doesNotMatch(detailText, /[\u3400-\u9fff]/);
+
+    // 中文用户交付文本必须原样保留，仅固定框架文案切为英文
+    setLang('zh');
+    const zhContentRun = {
+      ...serverRun,
+      runId: 'dagrun-zh-user',
+      nodes: [
+        { id: 'n1', title: '用户节点', depends_on: [], contract: { output: '用户交付文本' } },
+        { id: 'n2', title: '阻塞节点', depends_on: ['n1'], contract: { output: '另一交付' } },
+        { id: 'n3', title: '等待节点', depends_on: ['n1'] },
+        { id: 'n4', title: '暂停节点', depends_on: ['n1'] },
+      ],
+      publish: {
+        nodes: {
+          n1: { state: 'dev', warnings: { outOfScope: ['extra.mjs'] } },
+          n2: { state: 'blocked', blockedReason: '上游缺少凭据' },
+          n3: { state: 'waiting', waiting: { dueAt: '2027-01-10', reason: '等待窗口开启' } },
+          n4: { state: 'gated', gateReason: 'verify-failed' },
+        },
+      },
+    };
+    const multiProgress = JSON.parse(JSON.stringify(buildDagProgressView(zhContentRun)));
+    const multiListRun = { runId: 'dagrun-zh-user', project: '/work/example', planId: 'example', status: 'running' };
+    setLang('en');
+    const multiDetail = renderDagDetail({ run: multiListRun, progress: multiProgress }, { selectedNode: 'n1' });
+    const multiText = textOf(multiDetail);
+    assert.match(multiText, /example · 4 nodes · Wave 1\/2/);
+    assert.match(multiText, /Wave 1/);
+    assert.match(multiText, /Wave 2/);
+    assert.match(multiText, /Output contract: 用户交付文本 \| Warning: Out of scope: extra\.mjs/);
+    assert.match(multiText, /Blocked: 上游缺少凭据/);
+    assert.match(multiText, /Waiting until due \(auto-revive scheduled 2027-01-10\)\s*: 等待窗口开启/);
+    assert.match(multiText, /Scheduling in progress:/);
+    assert.doesNotMatch(multiText, /产出契约|第 \d+ 波|第 \d+\/\d+ 波|个节点|开发中|等待到期|阻塞：|调度处理中：/);
+
+    // 旧服务端仅传字符串模板、不含结构化摘要字段时同样本地化固定前缀并保留用户交付文本
+    const legacyProgress = {
+      ...progress,
+      nodes: progress.nodes.map(({ summaryInfo: _si, contractOutput: _co, blockedReason: _br, waiting: _w, warnings: _wa, ...rest }) => rest),
+    };
+    const [legacyCard] = renderDagOverview([{ run: listRun, progress: legacyProgress }]);
+    assert.match(textOf(legacyCard), /Output contract: User deliverable/);
+    assert.doesNotMatch(textOf(legacyCard), /[\u3400-\u9fff]/);
+
+    // 404 降级且 listRun 带 mobileSummary.ring 结构化用量与待派发哨兵时，英文视图不残留中文
+    const ringListRun = {
+      ...listRun,
+      mobileSummary: {
+        ring: {
+          summary: {
+            usageText: '套餐用量 · 费用不按量上报 · Token 40（入 30 / 出 10）',
+            usage: { billing: { subscription: 1 }, input: 30, output: 10, tokens: 40 },
+          },
+          nodes: [
+            {
+              id: 'n1',
+              agent: '待派发',
+              model: '模型待选择',
+              usageText: '费用未上报 · Token 未上报',
+              usage: { billing: { subscription: 1 }, input: 30, output: 10, tokens: 40 },
+            },
+          ],
+        },
+      },
+    };
+    const [ringCard] = renderDagOverview([{ run: ringListRun, progress }]);
+    assert.match(textOf(ringCard), /Pending dispatch/);
+    assert.match(textOf(ringCard), /Model pending/);
+    assert.match(textOf(ringCard), /Subscription usage · Cost not reported by usage/);
+    assert.doesNotMatch(textOf(ringCard), /[\u3400-\u9fff]/);
+  } finally {
+    setLang('zh');
+    delete globalThis.localStorage;
+  }
 });

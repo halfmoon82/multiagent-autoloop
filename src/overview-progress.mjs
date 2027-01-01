@@ -26,16 +26,37 @@ function runStatus(run, nodes) {
 export function buildDagProgressView(run) {
   const detail = { run, nodeRuns: [] };
   const raw = buildDagNodes(detail);
+  const runtime = run?.publish?.nodes || {};
   const nodes = raw.map(node => {
+    const saved = runtime[node.id] || {};
     const gateReason = node.state === 'gated' ? text(node.gateReason, 200).trim() : '';
-    const saved = run.publish?.nodes?.[node.id] || {};
     const summaryInfo = !saved.warnings && node.state !== 'waiting' && !(node.state === 'blocked' && saved.blockedReason) && !gateReason
-      ? (node.contract?.output ? { kind: 'output', value: text(node.contract.output, 300 - '产出契约：'.length) } : { kind: 'empty' })
+      ? (node.contract?.output ? { kind: 'output', value: text(node.contract.output, 300 - '产出契约：'.length) } : { kind: 'empty' }) : null;
+    const contractOutput = text(node.contract?.output, 300 - '产出契约：'.length);
+    const blockedReason = node.state === 'blocked' ? text(saved.blockedReason, 200) : '';
+    const waiting = node.state === 'waiting' && saved.waiting && typeof saved.waiting === 'object'
+      ? {
+          ...(typeof saved.waiting.dueAt === 'string' && saved.waiting.dueAt ? { dueAt: text(saved.waiting.dueAt, 40) } : {}),
+          ...(typeof saved.waiting.reason === 'string' && saved.waiting.reason ? { reason: text(saved.waiting.reason, 200) } : {}),
+          ...(saved.waiting.escalated ? { escalated: true } : {}),
+        }
+      : null;
+    const warnings = node.warnings && typeof node.warnings === 'object' && !Array.isArray(node.warnings)
+      ? Object.fromEntries(
+          Object.entries(node.warnings).map(([kind, value]) => [
+            text(kind, 40),
+            Array.isArray(value) ? value.slice(0, 20).map(item => text(item, 120)) : text(value, 200),
+          ]),
+        )
       : null;
     return {
       id: text(node.id, 80), title: text(node.title, 120), state: text(node.state, 40), status: node.status,
       ...(summaryInfo ? { summaryInfo } : {}),
       ...(gateReason ? { gateReason } : {}),
+      ...(contractOutput ? { contractOutput } : {}),
+      ...(blockedReason ? { blockedReason } : {}),
+      ...(waiting ? { waiting } : {}),
+      ...(warnings ? { warnings } : {}),
       wave: node.wave, groupOrder: node.wave, group: `第 ${node.wave} 波`, dependsOn: (node.dependsOn || []).map(id => text(id, 80)),
       slot: node.slot ?? null, branch: text(node.branch, 200), prUrl: httpUrl(node.prUrl),
       summary: text(node.summary, 300), percent: Math.round(donutModel([node]).percent), color: segmentColor(node),
