@@ -515,7 +515,9 @@ function sessionCompactHost({ use = '', antigravity = false, platformLabel = '' 
   if (normalized === 'codex' || normalized === 'claude') return normalized;
   if (normalized !== 'acp') return normalized;
   const label = String(platformLabel || '').toLowerCase().trim();
-  if (label === 'workbuddy' || label === 'workbuddy ai' || label === 'codebuddy') return 'workbuddy';
+  // WorkBuddy 的 ACP 平台 id 有 workbuddy / workbuddy-tier-<档> / codebuddy，record.platformLabel 还会是 "WorkBuddy AI·standard" 或带"（备用平台…）"后缀；
+  // 这些统一映射到 workbuddy 宿主（billion-context 接线只认这一个 host）。
+  if (/^(?:workbuddy|codebuddy)(?:-tier-(?:light|standard|heavy))?$/.test(label) || label.startsWith('workbuddy ai')) return 'workbuddy';
   return NATIVE_COMPACT_HOSTS.includes(label) ? label : '';
 }
 
