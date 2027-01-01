@@ -502,6 +502,7 @@ export function getHostLabel(host) {
     codex: 'Codex',
     claude: 'Claude Code',
     antigravity: 'Antigravity',
+    workbuddy: 'WorkBuddy',
   };
   return labels[String(host || '').toLowerCase()] || host;
 }
