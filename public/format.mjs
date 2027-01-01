@@ -5,7 +5,7 @@ export const formatNumber = value => new Intl.NumberFormat('zh-CN').format(Numbe
 export const formatTime = value => value ? new Intl.DateTimeFormat(locale(), { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(value)) : '—';
 export const formatDateTime = value => { if (/^\d{4}-\d{2}-\d{2}$/.test(String(value ?? ''))) return String(value); const time = Date.parse(String(value ?? '')); return Number.isFinite(time) ? new Intl.DateTimeFormat(locale(), { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(time)) : ''; };
 export function formatCost(spending = {}) {
-  if (spending.billing) return billingLabel(spending, spending.rounds && spending.missingCost === spending.rounds ? null : spending.cost);
+  if (spending.billing) return billingLabel(spending, spending.rounds && spending.missingCost === spending.rounds ? null : spending.cost, t);
   const official = typeof spending.officialCost === 'number' ? t(' · 官价估算 ${0}', spending.officialCost.toFixed(2)) : '';
   if (spending.missingCost === spending.rounds || (!spending.rounds && !spending.cost)) return t('未上报{0}', official);
   const missing = spending.missingCost ? t('（{0} 轮未报）', spending.missingCost) : '';

@@ -32,7 +32,7 @@ export function archiveUsageText(usage) {
   const tokens = Number(usage.tokens) || 0;
   const tokenText = tokens > 0 ? t('Token {0}（入 {1} / 出 {2}）', formatNumber(tokens), formatNumber(usage.input), formatNumber(usage.output)) : t('Token 未上报');
   if (usage.noModel && !usage.billing) return t('不需要模型');
-  const costText = billingLabel(usage) || [typeof usage.cost === 'number' ? t('费用 ${0}', usage.cost.toFixed(2)) : null, typeof usage.officialCost === 'number' ? t('官价估算 ${0}', usage.officialCost.toFixed(2)) : null].filter(Boolean).join(' · ') || t('费用未上报');
+  const costText = billingLabel(usage, undefined, t) || [typeof usage.cost === 'number' ? t('费用 ${0}', usage.cost.toFixed(2)) : null, typeof usage.officialCost === 'number' ? t('官价估算 ${0}', usage.officialCost.toFixed(2)) : null].filter(Boolean).join(' · ') || t('费用未上报');
   const partial = !usage.billing && Number(usage.missingCostRounds) > 0 && typeof usage.cost === 'number' ? t('（{0} 轮未上报费用，实际更高）', formatNumber(usage.missingCostRounds)) : '';
   return `${costText}${partial} · ${tokenText}`;
 }

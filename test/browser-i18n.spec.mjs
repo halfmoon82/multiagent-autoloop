@@ -79,6 +79,29 @@ try {
   assert.equal(await page.textContent('#progress-title'), 'Project task progress');
   assert.equal(await page.getAttribute('#session-search', 'placeholder'), 'Search sessions');
   assert.match(await page.textContent('#connection'), /Connected/);
+  const subscriptionText = await page.evaluate(async () => {
+    const { renderRuns } = await import('/views.mjs');
+    return renderRuns({ runs: [{ id: 'billing-fixture', state: 'done', rule: '用户规则', usage: { billing: { subscription: 1 }, input: 30, output: 10 } }] })[0].textContent;
+  });
+  assert.match(subscriptionText, /Subscription usage.*Cost not reported by usage.*40 Token/);
+  assert.match(subscriptionText, /用户规则/);
+  const billingAcrossViews = await page.evaluate(async () => {
+    const usage = { billing: { subscription: 1 }, input: 30, output: 10, tokens: 40 };
+    const [{ formatCost }, { billingText, projectUsageText }, { formatUsage }, { archiveUsageText }, { chainUsageText }] = await Promise.all([
+      import('/format.mjs'), import('/status-sections.mjs'), import('/dag-model.mjs'), import('/archive-view.mjs'), import('/views.mjs'),
+    ]);
+    return [formatCost(usage), billingText({ usage }), projectUsageText('用户项目', usage), formatUsage(usage), archiveUsageText(usage), chainUsageText(usage)];
+  });
+  for (const text of billingAcrossViews) assert.match(text, /Subscription usage.*Cost not reported by usage/);
+  const chineseSubscription = await page.evaluate(async () => {
+    const { setLang } = await import('/i18n.mjs');
+    const { billingText } = await import('/status-sections.mjs');
+    setLang('zh');
+    const text = billingText({ usage: { billing: { subscription: 1 }, input: 30, output: 10 } });
+    setLang('en');
+    return text;
+  });
+  assert.equal(chineseSubscription, '套餐用量 · 费用不按量上报 · 40 Token');
   await page.locator('#refresh').click();
   await page.waitForFunction(() => document.getElementById('refresh')?.textContent === 'Refresh' && document.body.textContent?.includes('Refreshed '));
   const capacityText = await page.evaluate(async () => {

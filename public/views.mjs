@@ -1779,7 +1779,7 @@ function countsChips(activity, cardsHere, today, doneToday = activity.doneToday)
     el('span', 'chip', t('等待重试 {0}', activity.waiting)),
     el('span', 'chip', t('今日完成 {0}', doneToday)),
     el('span', 'chip', t('待您处理 {0} 张', cardsHere)),
-    el('span', 'chip', t('今日费用 {0}', billingLabel(today) || cost + official)),
+    el('span', 'chip', t('今日费用 {0}', billingLabel(today, undefined, t) || cost + official)),
   );
   return chips;
 }
@@ -1791,7 +1791,7 @@ export function chainUsageText(usage) {
   const tokens = (usage.tokens || 0).toLocaleString('en-US');
   // 台账还没翻到底（历史回填中）与未上报轮次都要如实标注，不把部分覆盖冒充全量。
   const notes = usageNotes(usage);
-  if (usage.billing) return t('链累计 · {0} Token · {1}{2}', tokens, billingLabel(usage), notes);
+  if (usage.billing) return t('链累计 · {0} Token · {1}{2}', tokens, billingLabel(usage, undefined, t), notes);
   if (typeof usage.cost === 'number') return t('链累计 · {0} Token · ${1}{2}{3}', tokens, usage.cost.toFixed(2), typeof usage.officialCost === 'number' ? t(' · 官价估算 ${0}', usage.officialCost.toFixed(2)) : '', notes);
   if (typeof usage.officialCost === 'number') return t('链累计 · {0} Token · 官价估算 ${1}{2}', tokens, usage.officialCost.toFixed(2), notes);
   if (usage.tokens > 0) return t('链累计 · {0} Token · 费用未上报{1}', tokens, notes);

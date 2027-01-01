@@ -6,7 +6,7 @@ export function billingText(run) {
   if (run?.usageNoModel) return t('不需要模型');
   if (usage.billing) {
     const tokens = Number.isFinite(usage.input) || Number.isFinite(usage.output) ? ((usage.input || 0) + (usage.output || 0)).toLocaleString('en-US') + ' Token' : '';
-    return [billingLabel(usage), tokens].filter(Boolean).join(' · ');
+    return [billingLabel(usage, undefined, t), tokens].filter(Boolean).join(' · ');
   }
   if (typeof usage.cost === 'number') return `$${usage.cost.toFixed(2)}${typeof usage.officialCost?.amount === 'number' ? t(' · 官价估算 ${0}', usage.officialCost.amount.toFixed(2)) : ''}`;
   if (typeof usage.officialCost?.amount === 'number') return t('官价估算 ${0}', usage.officialCost.amount.toFixed(2));
@@ -22,7 +22,7 @@ export function projectUsageText(label, usage) {
   const fmt = value => Number(value || 0).toLocaleString('en-US');
   const tokens = fmt(usage.tokens);
   const split = (usage.input > 0 || usage.output > 0) ? t('（入 {0} / 出 {1}）', fmt(usage.input), fmt(usage.output)) : '';
-  const cost = billingLabel(usage) || [typeof usage.cost === 'number' ? t('费用 ${0}', usage.cost.toFixed(2)) : null, typeof usage.officialCost === 'number' ? t('官价估算 ${0}', usage.officialCost.toFixed(2)) : null].filter(Boolean).join(' · ') || null;
+  const cost = billingLabel(usage, undefined, t) || [typeof usage.cost === 'number' ? t('费用 ${0}', usage.cost.toFixed(2)) : null, typeof usage.officialCost === 'number' ? t('官价估算 ${0}', usage.officialCost.toFixed(2)) : null].filter(Boolean).join(' · ') || null;
   const token = usage.tokens > 0 ? `Token ${tokens}${split}` : null;
   if (cost && token) return `${label} · ${cost} · ${token}${notes}`;
   if (cost) return `${label} · ${cost}${notes}`;

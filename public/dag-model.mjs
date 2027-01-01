@@ -41,7 +41,7 @@ export function formatUsage(usage) {
   const tokenReported = usage.input > 0 || usage.output > 0 || usage.tokens > 0;
   if (!usage.billing && usage.unreportable && usage.cost === null && !tokenReported) return t('该执行者不上报用量');
   if (!usage.billing && usage.noModel && usage.cost === null && !tokenReported) return t('不需要模型');
-  const costText = billingLabel(usage) || [
+  const costText = billingLabel(usage, undefined, t) || [
     isNum(usage.cost) ? t('费用 ${0}', usage.cost.toFixed(2)) : null,
     isNum(usage.officialCost) ? t('官价估算 ${0}', usage.officialCost.toFixed(2)) : null,
   ].filter(Boolean).join(' · ') || t('费用未上报');

@@ -231,6 +231,11 @@ test('i18n：HTML 文案扫描排除注释和脚本但保留文本与属性', ()
   assert.deepEqual([...htmlInterfaceTexts(html)].sort(), ['内容', '标题']);
 });
 
+test('i18n：移动端 DAG 固定状态均有英文译文', async () => {
+  const { DAG_FIXED_STATUS_LABELS } = await import('../mobile/app/www/pages/dag.mjs');
+  assert.deepEqual(DAG_FIXED_STATUS_LABELS.filter(key => !Object.hasOwn(EN, key)), []);
+});
+
 test('i18n：index.html 的静态中文文案都有英文译文', () => {
   const texts = htmlInterfaceTexts(read('index.html'));
   texts.delete('中文'); texts.delete('界面语言 / Language'); // 语言切换控件双语书写（data-i18n-skip）
