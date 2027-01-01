@@ -314,7 +314,7 @@ test('GET /api/session-plugins/marketplace 返回 notebooklm + billion-context�
   assert.deepEqual(ids.slice().sort(), ['billion-context', 'notebooklm']);
   const bc = marketplace.body.plugins.find(item => item.id === 'billion-context');
   assert.equal(bc.installed, false);
-  assert.deepEqual(bc.supportedHosts, ['codex', 'claude', 'antigravity']);
+  assert.deepEqual(bc.supportedHosts, ['codex', 'claude', 'antigravity', 'workbuddy']);
 
   // NotebookLM 既有端点：列表 + 本机扫描保持原契约，未装市场插件不影响。
   const list = await webCall(base, 'GET', '/api/session-plugins');
