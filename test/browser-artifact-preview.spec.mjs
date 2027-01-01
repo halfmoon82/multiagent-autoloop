@@ -237,6 +237,15 @@ async function verifyWebAndHarmony(browser) {
     const pausesAfterBack = await page.evaluate(() => window.__pauseCount);
     assert.ok(pausesAfterBack > pausesBeforeBack, '离开预览须自动暂停视频');
 
+    await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+    await page.locator('button[data-action="artifact-view"][data-path="out/tool.exe"]').click();
+    await page.locator('#artifact-dialog[open]').waitFor();
+    assert.equal(await page.textContent('#artifact-dialog-share'), 'Share');
+    assert.match(await page.locator('#artifact-body').textContent(), /Executable or installer files do not run in preview/);
+    assert.match(await page.locator('#artifact-body').textContent(), /tool\.exe/);
+    await page.locator('#artifact-dialog-back').click();
+    await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
+
     // 2. 鸿蒙内屏（850×601）→ 外屏折叠（416×608）停播与全屏顶栏
     await page.evaluate(() => { document.documentElement.dataset.shell = 'harmony'; });
     await page.setViewportSize({ width: 850, height: 601 });
@@ -443,6 +452,9 @@ async function verifyMobileApp(browser) {
 
   try {
     await page.route('https://test.local/artifacts.mjs', route => route.fulfill({ status: 200, contentType: 'text/javascript', body: pageSource }));
+    for (const [url, file] of [['https://test.local/i18n.mjs', '../mobile/app/www/i18n.mjs'], ['https://test.local/src/core/i18n.mjs', '../mobile/src/core/i18n.mjs'], ['https://test.local/src/core/i18n-en.mjs', '../mobile/src/core/i18n-en.mjs']]) {
+      await page.route(url, route => route.fulfill({ status: 200, contentType: 'text/javascript', body: readFileSync(new URL(file, import.meta.url), 'utf8') }));
+    }
     for (const name of ['index.mjs', 'browser.mjs', 'contract.mjs', 'page.mjs', 'views.mjs']) {
       await page.route(`https://test.local/src/features/artifacts/${name}`, route => route.fulfill({
         status: 200,
@@ -550,11 +562,10 @@ async function verifyMobileApp(browser) {
 
     // 展开→折叠停播
     await page.setViewportSize({ width: 960, height: 700 });
-    await page.waitForTimeout(100);
+    await page.waitForSelector('.artifacts-layout');
     const pausesBeforeMobileFold = await page.evaluate(() => window.__mobilePauses);
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.waitForTimeout(100);
-    assert.ok(await page.evaluate(() => window.__mobilePauses) > pausesBeforeMobileFold, '安卓折叠视口变化须暂停播放');
+    await page.waitForFunction(previous => window.__mobilePauses > previous && !document.querySelector('.artifacts-layout'), pausesBeforeMobileFold);
 
     const pausesBeforeMobileBack = await page.evaluate(() => window.__mobilePauses);
     await page.locator('.artifacts-topbar-back').click();

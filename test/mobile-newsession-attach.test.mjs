@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from '@playwright/test';
 import { collectAttachmentFiles } from '../mobile/app/www/pages/sessions.mjs';
+import { setLang } from '../mobile/app/www/i18n.mjs';
 import { SESSION_ATTACHMENT_ACCEPT } from '../public/views.mjs';
 import { buildIndexPageArkTs } from '../scripts/build-harmony.mjs';
 import {
@@ -19,6 +20,22 @@ import { createConsoleServer } from '../src/server.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
+test('attachment errors use the selected language and preserve filenames and upstream errors', async () => {
+  globalThis.localStorage = { setItem() {} };
+  globalThis.document = { documentElement: {} };
+  try {
+    setLang('en');
+    const problems = await collectAttachmentFiles({ files: [{ name: '用户大文件', size: 6 * 1024 * 1024 }, { name: '用户文件', size: 1 }], pending: [], read: async () => { throw new Error('上游错误'); } });
+    assert.match(problems[0], /用户大文件.*5MB/);
+    assert.doesNotMatch(problems[0], /未添加/);
+    assert.match(problems[1], /上游错误/);
+    assert.doesNotMatch(problems[1], /其他附件/);
+  } finally {
+    setLang('zh');
+    delete globalThis.localStorage;
+    delete globalThis.document;
+  }
+});
 const readRepo = rel => readFileSync(path.join(ROOT, rel), 'utf8');
 const browserLaunchOptions = (() => {
   try { if (existsSync(chromium.executablePath())) return { headless: true }; } catch {}

@@ -104,6 +104,7 @@ function runStep(name, args) {
 function fakeUpstream(root) {
   const file = path.join(root, 'app/bin/agent-autoloop.ts');
   mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(path.join(root, 'app/package.json'), JSON.stringify({ type: 'module' }));
   writeFileSync(file, `#!${process.execPath}\nimport fs from 'node:fs';
 import path from 'node:path';
 const root = process.env.AGENT_AUTOLOOP_HOME;

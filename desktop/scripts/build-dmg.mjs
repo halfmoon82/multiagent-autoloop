@@ -445,6 +445,11 @@ export function stageDesktopSharedModules(resourcesDir) {
   for (const name of ['index.mjs', 'contract.mjs', 'sync.mjs', 'view.mjs']) {
     copyFileSync(path.join(REPO_ROOT, syncDir, name), path.join(resourcesDir, syncDir, name));
   }
+  const i18nDir = 'mobile/src/core';
+  mkdirSync(path.join(resourcesDir, i18nDir), { recursive: true });
+  for (const name of ['i18n.mjs', 'i18n-en.mjs']) {
+    copyFileSync(path.join(REPO_ROOT, i18nDir, name), path.join(resourcesDir, i18nDir, name));
+  }
 }
 
 function assertPackagedVpnLoads(resourcesDir) {

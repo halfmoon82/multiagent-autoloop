@@ -220,16 +220,16 @@ const cardIdFromWriteUrl = url => {
 };
 
 // 写操作：只打 src/mobile-write.mjs 已登记的固定写路由；同源、设备凭证在头。
-export function createSessionsWrite(client, { fetchImpl } = {}) {
+export function createSessionsWrite(client, { fetchImpl, translate = (key, ...args) => key.replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)])) } = {}) {
   if (!client || !client.origin || typeof client.tokenStore?.get !== 'function') {
     throw new TypeError('createSessionsWrite 需要带 origin/tokenStore 的移动端客户端');
   }
   const doFetch = fetchImpl || ((url, init) => globalThis.fetch(url, init));
   const call = async (path, body, method = 'POST') => {
     const token = await client.tokenStore.get();
-    if (typeof token !== 'string' || !token) throw new Error('尚未绑定设备，请重新绑定后再操作');
+    if (typeof token !== 'string' || !token) throw new Error(translate('尚未绑定设备，请重新绑定后再操作'));
     const url = new URL(path, client.origin);
-    if (url.origin !== client.origin) throw new Error('写操作目标不是当前控制台');
+    if (url.origin !== client.origin) throw new Error(translate('写操作目标不是当前控制台'));
     let response;
     try {
       response = await doFetch(url.toString(), {
@@ -241,7 +241,7 @@ export function createSessionsWrite(client, { fetchImpl } = {}) {
         },
         ...(method === 'GET' ? {} : { body: JSON.stringify(body) }),
       });
-    } catch { throw new Error('无法连接控制台，操作未提交，请重试'); }
+    } catch { throw new Error(translate('无法连接控制台，操作未提交，请重试')); }
     let payload = {};
     try { payload = await response.json(); } catch { /* 非 JSON 响应用通用错误文案 */ }
     if (!response.ok) {
@@ -251,7 +251,7 @@ export function createSessionsWrite(client, { fetchImpl } = {}) {
         if (answeredId) markCardAnsweredLocal(answeredId, body);
         return { ...payload, ok: true };
       }
-      throw new Error(String(payload?.error || `操作失败（${response.status}），请重试`));
+      throw new Error(String(payload?.error || translate('操作失败（{0}），请重试', response.status)));
     }
     // 办结类写成功（含幂等成功）都登记统一「卡已答」源；非卡路径不受影响。
     const answeredId = cardIdFromWriteUrl(url);

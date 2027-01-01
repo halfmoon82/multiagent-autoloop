@@ -1,5 +1,6 @@
 // 界面系统通知权限关闭时的可恢复提示与通知点击直达路由（Spec §2.2.4 / surface rich-notifications）。
 // 全程使用 createElement + textContent 安全构建 DOM，零 innerHTML。
+import { t } from './i18n.mjs';
 
 export const MACOS_NOTIFICATION_SETTINGS_URL = 'x-apple.systempreferences:com.apple.Notifications-Settings.extension';
 export const NOTIFY_ROUTE_EVENT = 'nomoto:notification-route';
@@ -17,21 +18,21 @@ export function evaluateNotifyPermissionState({ permission, bridgePermission = n
   return {
     state: effective,
     denied,
-    title: '权限关闭时的可恢复提示：',
-    message: mac ? 'Mac 通知权限已关闭，无法弹窗提醒。' : '系统通知权限已关闭，无法弹窗提醒。',
-    actionLabel: '前往系统设置开启',
+    title: t('权限关闭时的可恢复提示：'),
+    message: mac ? t('Mac 通知权限已关闭，无法弹窗提醒。') : t('系统通知权限已关闭，无法弹窗提醒。'),
+    actionLabel: t('前往系统设置开启'),
     settingsUrl: MACOS_NOTIFICATION_SETTINGS_URL,
   };
 }
 
 const VALID_SESSION_KINDS = new Set(['normal', 'scheduling', 'design']);
-export const SESSION_KIND_SHORT_LABELS = Object.freeze({ normal: '普通', design: '设计', scheduling: '调度' });
-export const SESSION_KIND_BADGES = Object.freeze({ normal: '【普通】', design: '【设计】', scheduling: '【调度】' });
+export const SESSION_KIND_SHORT_LABELS = Object.freeze({ normal: '普通', design: '设计', scheduling: '调度' }); // i18n-ignore: compatibility export
+export const SESSION_KIND_BADGES = Object.freeze({ normal: '【普通】', design: '【设计】', scheduling: '【调度】' }); // i18n-key: translated when displayed
 
 const WEB_SECRET_PATTERNS = Object.freeze([
-  [/\b(token|password|passwd|secret|api[_-]?key|apikey|private[_-]?key|credentials?|authorization)\s*[:=]\s*\S+/gi, '$1=[已隐藏]'],
-  [/\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[A-Za-z0-9_\-]+/gi, '[已隐藏]'],
-  [/\bBearer\s+[A-Za-z0-9._\-]+/gi, 'Bearer [已隐藏]'],
+  [/\b(token|password|passwd|secret|api[_-]?key|apikey|private[_-]?key|credentials?|authorization)\s*[:=]\s*\S+/gi, '$1=[已隐藏]'], // i18n-ignore: redaction sentinel
+  [/\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[A-Za-z0-9_\-]+/gi, '[已隐藏]'], // i18n-ignore: redaction sentinel
+  [/\bBearer\s+[A-Za-z0-9._\-]+/gi, 'Bearer [已隐藏]'], // i18n-ignore: redaction sentinel
 ]);
 
 const WEB_GRAPHEME_SEGMENTER = typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
@@ -65,14 +66,14 @@ function cleanWebText(value, max = 240) {
   return units.length <= max ? text : units.slice(0, max).join('');
 }
 
-export function formatWebNotificationSubtitle(event = {}, fallbackConsole = '本机控制台') {
+export function formatWebNotificationSubtitle(event = {}, fallbackConsole = '') {
   const src = event && typeof event === 'object' ? event : {};
-  const consoleLabel = cleanWebText(src.consoleName, 60) || cleanWebText(fallbackConsole, 60) || '本机控制台';
+  const consoleLabel = cleanWebText(src.consoleName, 60) || cleanWebText(fallbackConsole, 60) || t('本机控制台');
   const rawProject = String(src.project ?? src.cwd ?? '').trim().replace(/[/\\]+$/, '');
-  const project = cleanWebText(rawProject ? (rawProject.split(/[/\\]/).filter(Boolean).pop() || rawProject) : '', 60) || '未识别';
+  const project = cleanWebText(rawProject ? (rawProject.split(/[/\\]/).filter(Boolean).pop() || rawProject) : '', 60) || t('未识别');
   if (String(src.kind || '') === 'session-reply') {
     const rawKind = String(src.sessionType ?? src.sessionKind ?? src.route?.sessionType ?? src.click?.sessionType ?? '').trim();
-    const badge = SESSION_KIND_BADGES[VALID_SESSION_KINDS.has(rawKind) ? rawKind : 'normal'];
+    const badge = t(SESSION_KIND_BADGES[VALID_SESSION_KINDS.has(rawKind) ? rawKind : 'normal']);
     return `${consoleLabel} · ${project} · ${badge}`;
   }
   const existing = cleanWebText(src.subtitle, 160);
@@ -84,7 +85,7 @@ export function renderNotificationBanner(doc, event = {}, { onClick = null, win 
   const src = event && typeof event === 'object' ? event : {};
   const isReply = String(src.kind || '') === 'session-reply';
   const rawKind = String(src.sessionType ?? src.sessionKind ?? src.route?.sessionType ?? src.click?.sessionType ?? '').trim();
-  const badge = isReply ? SESSION_KIND_BADGES[VALID_SESSION_KINDS.has(rawKind) ? rawKind : 'normal'] : '';
+  const badge = isReply ? t(SESSION_KIND_BADGES[VALID_SESSION_KINDS.has(rawKind) ? rawKind : 'normal']) : '';
   const banner = doc.createElement('div');
   banner.className = 'notice notify-live-banner';
   banner.setAttribute('role', 'status');
@@ -93,7 +94,7 @@ export function renderNotificationBanner(doc, event = {}, { onClick = null, win 
 
   const titleEl = doc.createElement('strong');
   titleEl.className = 'notify-banner-title';
-  titleEl.textContent = cleanWebText(src.title || 'NoMoTo 通知', 120) || 'NoMoTo 通知';
+  titleEl.textContent = cleanWebText(src.title, 120) || t('NoMoTo 通知');
 
   const subtitleEl = doc.createElement('div');
   subtitleEl.className = 'notify-banner-subtitle';
@@ -258,7 +259,7 @@ export function routeFromNotificationClick(win, payload = {}) {
         finalView = 'overview';
         fallback = true;
         doc.querySelector('[data-view="overview"]')?.click?.();
-        showFallbackNotice(doc, '该通知对应的会话已结束或不存在，已返回总览。');
+        showFallbackNotice(doc, t('该通知对应的会话已结束或不存在，已返回总览。'));
       }
     } else if (view === 'cards' && route.cardId && doc?.querySelector) {
       const cid = escapeAttrValue(win, route.cardId);
@@ -269,7 +270,7 @@ export function routeFromNotificationClick(win, payload = {}) {
         finalView = 'overview';
         fallback = true;
         doc.querySelector('[data-view="overview"]')?.click?.();
-        showFallbackNotice(doc, '该通知对应的待处理事项已处理或不存在，已返回总览。');
+        showFallbackNotice(doc, t('该通知对应的待处理事项已处理或不存在，已返回总览。'));
       }
     }
     finalizeRouteEvent(win, finalView, route, targetUrl, { located: !fallback, fallback });

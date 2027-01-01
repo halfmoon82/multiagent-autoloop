@@ -169,6 +169,28 @@ async function withDom() {
   dom.installFakeDom();
   return dom;
 }
+
+test('App 升级卡英文界面保留原始理由和错误', async () => {
+  const { textOf } = await withDom();
+  const { upgradeCardNodes } = await import('../mobile/app/www/pages/sessions.mjs');
+  const { setLang } = await import('../public/i18n.mjs');
+  const doc = globalThis.document;
+  const storage = globalThis.localStorage;
+  globalThis.localStorage = { setItem() {} };
+  globalThis.document = { documentElement: {} };
+  try {
+    setLang('en');
+    globalThis.document = doc;
+    const nodes = upgradeCardNodes({ ...PENDING, reason: '用户理由', error: '用户错误' }, () => {});
+    assert.match(textOf(nodes[0]), /Suggest opening a design session.*S1: 17.*Reason: 用户理由/s);
+    assert.match(textOf(nodes[1]), /Could not create a design session: 用户错误/);
+  } finally {
+    globalThis.document = { documentElement: {} };
+    setLang('zh');
+    globalThis.document = doc;
+    globalThis.localStorage = storage;
+  }
+});
 const collect = (el, match, out = []) => { if (match(el)) out.push(el); for (const c of el?.children || []) collect(c, match, out); return out; };
 const PENDING = { score: 17, reason: '可同时开工的节点约 4 个；预计跨天；失败代价高', status: 'pending', error: null };
 

@@ -38,8 +38,8 @@ test('会话列表：标题组、全宽新建、独立搜索与数量筛选按�
   const cssSessions = read('mobile/app/www/pages/sessions.css');
   assert.match(src, /className: 'page-heading sessions-heading'/);
   assert.match(src, /text: 'SESSIONS'/);
-  assert.match(src, /text: '会话管理'/);
-  assert.match(src, /text: '对话、调度与 PRD 设计，各就其位。'/);
+  assert.match(src, /text: t\('会话管理'\)/);
+  assert.match(src, /text: t\('对话、调度与 PRD 设计，各就其位。'\)/);
   const headingAt = src.indexOf("className: 'page-heading sessions-heading'");
   const newAt = src.indexOf("className: 'sessions-new-btn primary-btn full-btn'");
   const searchAt = src.indexOf("className: 'sessions-search-box search-box'");
@@ -75,7 +75,7 @@ test('会话 composer 与新建表单：使用既有图标语义和完整标题�
   assert.match(src, /attrs: \{ 'data-icon': 'mic'/);
   assert.match(src, /attrs: \{ 'data-icon': 'send'/);
   assert.match(src, /text: 'NEW SESSION'/);
-  assert.match(src, /text: '您想做什么？'/);
+  assert.match(src, /text: t\('您想做什么？'\)/);
   assert.match(cssSessions, /\.sessions-composer\s*\{[^}]*border-radius:\s*16px/);
   assert.match(cssSessions, /\.sessions-send\.send-btn\s*\{[^}]*border-radius:\s*50%/);
 });

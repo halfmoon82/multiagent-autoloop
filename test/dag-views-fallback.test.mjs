@@ -6,7 +6,40 @@ import assert from 'node:assert/strict';
 import { installFakeDom, byClass, textOf, walk } from './mobile-dag-ring-fake-dom.test.mjs';
 
 installFakeDom();
-const { renderDagOverview, renderDagDetail } = await import('../public/dag-views.mjs');
+const { renderDagOverview, renderDagDetail, renderDagCapacityStatus, renderDagHistory } = await import('../public/dag-views.mjs');
+const { progressOverview } = await import('../public/progress-view.mjs');
+const { setLang } = await import('../public/i18n.mjs');
+
+test('DAG capacity note uses the selected language', () => {
+  globalThis.localStorage = { setItem() {} };
+  document.documentElement = {};
+  const createElement = document.createElement;
+  document.createElement = tag => {
+    const node = createElement(tag);
+    node.classList = { add: name => { node.className += ` ${name}`; } };
+    return node;
+  };
+  try {
+    setLang('en');
+    assert.match(textOf(renderDagCapacityStatus()[0]), /verified execution/);
+  } finally {
+    setLang('zh');
+    document.createElement = createElement;
+    delete globalThis.localStorage;
+  }
+});
+
+test('empty progress node panel uses the selected language', () => {
+  globalThis.localStorage = { setItem() {} };
+  document.documentElement = {};
+  try {
+    setLang('en');
+    assert.match(textOf(progressOverview(makeProgress([]))), /No nodes yet/);
+  } finally {
+    setLang('zh');
+    delete globalThis.localStorage;
+  }
+});
 
 function makeProgress(nodes, extra = {}) {
   return {
@@ -61,6 +94,46 @@ const cardFields = (root, nodeId) => {
       .map(row => [textOf(byClass(row, 'node-field-label')[0]), textOf(byClass(row, 'node-field-value')[0])]),
   );
 };
+
+test('DAG fallback detail translates labels while preserving reported names', () => {
+  globalThis.localStorage = { setItem() {} };
+  document.documentElement = {};
+  try {
+    setLang('en');
+    const progress = makeProgress([baseNode('n1', '用户节点', { agent: '自定义执行者', model: '模型原名' })]);
+    const run = { runId: 'dagrun-legacy', project: '/work/console', planId: 'plan-legacy', status: 'running' };
+    const detail = renderDagDetail({ run, progress }, { selectedNode: 'n1' });
+    const facts = detailFacts(detail);
+    assert.equal(facts['Executing agent'], '自定义执行者');
+    assert.equal(facts['Model'], '模型原名');
+    assert.match(textOf(detail), /Current task summary/);
+    assert.match(textOf(detail), /节点进度摘要/);
+    progress.extra.sum = { slotsUsed: 2, quarantined: [1] };
+    assert.match(textOf(renderDagOverview([{ run, progress }])[0]), /2\/5 slots occupied.*1 quarantined slot.*only after PR merge/i);
+  } finally {
+    setLang('zh');
+    delete globalThis.localStorage;
+  }
+});
+
+test('DAG history translates loading and retry labels while retaining errors', () => {
+  globalThis.localStorage = { setItem() {} };
+  document.documentElement = {};
+  try {
+    setLang('en');
+    const run = { runId: 'old-run', planId: '用户计划', project: '/work/console', status: 'done' };
+    const detail = { run, summaryOnly: true };
+    assert.match(textOf(renderDagHistory([detail], { open: true })), /Past DAG runs/);
+    const errorText = textOf(renderDagDetail(detail, { detailError: '上游自定义错误' }));
+    assert.match(errorText, /Failed to load history details: 上游自定义错误/);
+    assert.match(errorText, /Retry/);
+    assert.match(errorText, /用户计划/);
+    assert.doesNotMatch(textOf(renderDagDetail(detail, { detailError: { fallback: true } })), /\[object Object\]/);
+  } finally {
+    setLang('zh');
+    delete globalThis.localStorage;
+  }
+});
 
 test('404 兜底（reported）：优先读取 run.mobileSummary.ring.nodes 的执行 Agent、模型与用量', () => {
   const progress = makeProgress([

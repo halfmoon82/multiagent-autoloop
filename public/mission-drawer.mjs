@@ -1,6 +1,7 @@
 // 主线目标抽屉（四端共用渲染契约的网页/鸿蒙实现）：只追加轻量入口与内联抽屉，不改动顶栏或会话骨架。
 // 全部上游文本经 textContent 渲染；状态仅存内存，勾选/编辑保存走既有 PUT /api/scheduling-sessions/:id/mission。
-export const MISSION_GATE_PREFIX = '【回合末本地门检】';
+import { t } from './i18n.mjs';
+export const MISSION_GATE_PREFIX = '【回合末本地门检】'; // i18n-ignore: message protocol marker
 
 const openState = new Map();
 const busySessions = new Set();
@@ -15,7 +16,7 @@ const h = (tag, className, text) => {
 
 export function missionGateKind(text) {
   const value = String(text ?? '').trimStart();
-  if (!value.startsWith(MISSION_GATE_PREFIX) && !value.startsWith('【回合末本地门检')) return '';
+  if (!value.startsWith(MISSION_GATE_PREFIX) && !value.startsWith('【回合末本地门检')) return ''; // i18n-ignore: message protocol marker
   return /(停止自动续推|安全停靠|已停靠|停靠在|等待主人拍板|连续自动推进\s*\d+\s*轮仍停)/.test(value) ? 'warn' : 'info';
 }
 
@@ -40,21 +41,21 @@ export function missionTriggerButton(session, { harmony = false } = {}) {
   const { done, total } = missionCounts(session?.mission);
   const hardStop = latestGateNotice(session?.messages)?.kind === 'warn';
   const cls = `mission-drawer-trigger${open ? ' open' : ''}${hardStop && !open ? ' warn' : ''}${harmony ? ' mission-harmony-trigger' : ''}`;
-  const btn = h('button', cls, `主线 (${done}/${total})${hardStop && !open ? ' · 待拍板' : ''}${open ? ' ▴' : ' ▾'}`);
+  const btn = h('button', cls, `${t('主线 ({0}/{1})', done, total)}${hardStop && !open ? t(' · 待拍板') : ''}${open ? ' ▴' : ' ▾'}`);
   btn.type = 'button';
   btn.dataset.missionAction = 'toggle-drawer';
   btn.dataset.missionSession = id;
   btn.setAttribute('aria-expanded', open ? 'true' : 'false');
   btn.setAttribute('aria-controls', `mission-panel-${id}`);
-  btn.title = '展开/收起本会话主线目标抽屉';
+  btn.title = t('展开/收起本会话主线目标抽屉');
   return btn;
 }
 
 function buildGoalSection(session, mission) {
   const state = session?.missionSummary;
-  const text = mission?.goal ? `主线目标：${mission.goal}${state?.historyIncomplete ? '（历史不完整）' : ''}${state?.outdated ? '（等待更新）' : ''}${state?.status === 'error' ? '（更新失败）' : ''}`
-    : state?.status === 'error' ? '自动归纳暂不可用' : '正在根据会话记录归纳';
-  const prText = Array.isArray(mission?.prs) && mission.prs.length ? `（PR：${mission.prs.map(p => `#${p.number} ${p.state || '?'}${p.ci ? ' ' + p.ci : ''}`).join('、')}）` : '';
+  const text = mission?.goal ? `${t('主线目标：{0}', mission.goal)}${state?.historyIncomplete ? t('（历史不完整）') : ''}${state?.outdated ? t('（等待更新）') : ''}${state?.status === 'error' ? t('（更新失败）') : ''}`
+    : state?.status === 'error' ? t('自动归纳暂不可用') : t('正在根据会话记录归纳');
+  const prText = Array.isArray(mission?.prs) && mission.prs.length ? t('（PR：{0}）', mission.prs.map(p => `#${p.number} ${p.state || '?'}${p.ci ? ' ' + p.ci : ''}`).join(t('、'))) : '';
   return h('div', 'mission-goal-line', text + prText);
 }
 
@@ -88,14 +89,14 @@ export function buildMissionDrawerPanel(session) {
 
   const bounds = h('div', 'mission-bounds');
   const auth = h('div', 'mission-bound mission-bound-auth');
-  auth.append(h('div', 'mission-bound-title', '✓ 已获授权可直接推进的范围'), h('div', 'mission-bound-text', mission?.authorizedScope || '未填写'));
+  auth.append(h('div', 'mission-bound-title', t('✓ 已获授权可直接推进的范围')), h('div', 'mission-bound-text', mission?.authorizedScope || t('未填写')));
   const owner = h('div', 'mission-bound mission-bound-owner');
-  owner.append(h('div', 'mission-bound-title', '⚑ 需主人拍板的边界'), h('div', 'mission-bound-text', mission?.ownerBoundary || '未填写'));
+  owner.append(h('div', 'mission-bound-title', t('⚑ 需主人拍板的边界')), h('div', 'mission-bound-text', mission?.ownerBoundary || t('未填写')));
   bounds.append(auth, owner);
   panel.append(bounds);
 
   if (hardStop) {
-    panel.append(h('div', 'mission-hard-stop', `已停靠等待主人查看：${gate.text}`));
+    panel.append(h('div', 'mission-hard-stop', t('已停靠等待主人查看：{0}', gate.text)));
   }
   return panel;
 }
@@ -129,7 +130,7 @@ export function initMissionDrawer({ api, getSession, onUpdated, onError } = {}) 
       return true;
     } catch (error) {
       if (patch.autoSummary) onUpdated?.(sessionId, (getSession?.(sessionId) || lastSessions.get(sessionId))?.mission, { status: 'error' });
-      onError?.(error?.message || '主线保存失败，请重试');
+      onError?.(error?.message || t('主线保存失败，请重试'));
       return false;
     } finally {
       busySessions.delete(sessionId);

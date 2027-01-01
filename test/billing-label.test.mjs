@@ -18,6 +18,19 @@ import { refreshUsage } from '../src/chain-usage.mjs';
 import { fakeHub, json, close } from './helpers.mjs';
 import { buildOverview } from '../mobile/src/core/pages.mjs';
 import { billingText as mobileBillingText, archiveUsageLabel } from '../mobile/src/core/contract.mjs';
+
+test('mobile billing labels can translate fixed text while retaining model names', () => {
+  const translations = {
+    '实报 ${0}': 'Reported ${0}',
+    '套餐用量 · 费用不按量上报': 'Subscription usage · Cost not reported by usage',
+    '模型别名 {0} 无官价': 'No list price for model alias {0}',
+    '{0} 轮无法估算（{1}）{2}': '{0} runs could not be estimated ({1}){2}',
+    '，实际更高': ', actual cost is higher',
+  };
+  const translate = (key, ...args) => (translations[key] || key).replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)]));
+  const usage = { billing: { subscription: 1, unavailable: 1, unpricedReasons: ['模型别名 用户模型 无官价'] } };
+  assert.equal(billingLabel(usage, 1.25, translate), 'Reported $1.25 · Subscription usage · Cost not reported by usage · 1 runs could not be estimated (No list price for model alias 用户模型), actual cost is higher');
+});
 import * as webSections from '../public/status-sections.mjs';
 import * as webDag from '../public/dag-model.mjs';
 import * as mobileDag from '../mobile/src/features/dag-ring/usage.mjs';

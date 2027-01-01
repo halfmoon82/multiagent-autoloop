@@ -18,6 +18,8 @@ const HOST_LABELS = Object.freeze({
   antigravity: 'Antigravity',
 });
 
+import { t, getLang, i18nTable, onLangChange } from './i18n.mjs';
+
 const ALLOWED_BRIDGE_METHODS = new Set([
   'ui/initialize',
   'ui/notifications/initialized',
@@ -26,7 +28,7 @@ const ALLOWED_BRIDGE_METHODS = new Set([
   'ui/message',
 ]);
 
-const AUTH_EXPIRED_MESSAGE = '设备授权已失效，请重新绑定或解锁控制台后再试';
+const AUTH_EXPIRED_MESSAGE = '设备授权已失效，请重新绑定或解锁控制台后再试'; // i18n-key: translated at use
 
 export function initSessionPlugins({
   api,
@@ -104,7 +106,7 @@ export function initSessionPlugins({
   const enabledCount = () => state.plugins.filter(plugin => plugin.enabled).length;
   const triggerLabel = () => {
     const count = enabledCount();
-    return count > 0 ? `🔌 插件（${count}）` : '🔌 插件';
+    return count > 0 ? t('🔌 插件（{0}）', count) : t('🔌 插件');
   };
 
   function ensureHeaderEntry() {
@@ -146,12 +148,13 @@ export function initSessionPlugins({
       if (!paneEl) {
         paneEl = el('aside', 'session-plugin-pane');
         paneEl.id = 'session-plugin-pane';
-        paneEl.setAttribute('aria-label', '会话插件与隔离沙箱面板');
+        paneEl.setAttribute('aria-label', t('会话插件与隔离沙箱面板'));
         paneEl.hidden = true;
         workspace.append(paneEl);
       }
     }
     workspace.classList.toggle('has-plugin-pane', state.open);
+    paneEl.setAttribute('aria-label', t('会话插件与隔离沙箱面板'));
     paneEl.hidden = !state.open;
     return paneEl;
   }
@@ -162,6 +165,8 @@ export function initSessionPlugins({
     document.querySelectorAll('#session-workspace-body .session-plugin-trigger').forEach(btn => {
       if (btn.textContent !== label) btn.textContent = label;
       btn.setAttribute('aria-expanded', state.open ? 'true' : 'false');
+      btn.setAttribute('aria-label', t('会话插件与隔离面板'));
+      btn.title = deviceMode ? t('查看控制台插件、一键导入或打开面板') : t('查看已配置标准插件、一键导入或打开隔离沙箱面板');
       btn.classList.toggle('active', state.open);
     });
   }
@@ -174,9 +179,9 @@ export function initSessionPlugins({
     btn.type = 'button';
     btn.dataset.pluginTrigger = session.id;
     btn.setAttribute('aria-controls', 'session-plugin-pane');
-    btn.setAttribute('aria-label', '会话插件与隔离面板');
+    btn.setAttribute('aria-label', t('会话插件与隔离面板'));
     btn.setAttribute('aria-expanded', state.open ? 'true' : 'false');
-    btn.title = deviceMode ? '查看控制台插件、一键导入或打开面板' : '查看已配置标准插件、一键导入或打开隔离沙箱面板';
+    btn.title = deviceMode ? t('查看控制台插件、一键导入或打开面板') : t('查看已配置标准插件、一键导入或打开隔离沙箱面板');
     btn.addEventListener('click', () => {
       if (state.open) closePane();
       else openList();
@@ -205,8 +210,8 @@ export function initSessionPlugins({
       state.listError = '';
     } catch (error) {
       if (seq !== listOpSeq) return state.plugins;
-      state.listError = deviceMode && error?.status === 401 ? AUTH_EXPIRED_MESSAGE : error.message;
-      if (!silent && !deviceMode) notify(`读取插件列表失败：${error.message}`);
+      state.listError = deviceMode && error?.status === 401 ? t(AUTH_EXPIRED_MESSAGE) : error.message;
+      if (!silent && !deviceMode) notify(t('读取插件列表失败：{0}', error.message));
     }
     syncTriggerButtons();
     if (state.open && state.mode === 'list') renderPane();
@@ -231,13 +236,13 @@ export function initSessionPlugins({
   function buildTabBar() {
     const tabs = el('div', 'session-plugin-tabs');
     tabs.setAttribute('role', 'tablist');
-    tabs.setAttribute('aria-label', '插件页签');
+    tabs.setAttribute('aria-label', t('插件页签'));
     const items = [
-      { key: 'installed', label: '已安装' },
-      { key: 'marketplace', label: '插件市场' },
+      { key: 'installed', label: '已安装' }, // i18n-key
+      { key: 'marketplace', label: '插件市场' }, // i18n-key
     ];
     for (const item of items) {
-      const btn = el('button', 'session-plugin-tab', item.label);
+      const btn = el('button', 'session-plugin-tab', t(item.label));
       btn.type = 'button';
       btn.dataset.pluginTab = item.key;
       btn.setAttribute('role', 'tab');
@@ -258,12 +263,12 @@ export function initSessionPlugins({
     renderPane();
   }
 
-  const BILLION_CONTEXT_DISCLOSURES = [
+  const BILLION_CONTEXT_DISCLOSURES = i18nTable([
     '本机明文缓存：完整对话仅在主机本机明文缓存，不上传至 NoMoTo 云端或第三方；配置以 0600 权限原子写入。',
     '隔离安装与更新控制：原样装入 NoMoTo 专用隔离目录，不修改全局 PATH、不覆盖本机已有 bili 等命令，并强制关闭上游自动更新。',
     '缓存复用说明：触发压缩会打断一次上游缓存复用，短会话未必省额度（主要面向长会话自动减压）。',
     '故障兜底：本机压缩代理异常或不可达时自动回退直连，不阻塞会话与后台任务。',
-  ];
+  ]);
 
   function consentCheckbox() {
     const wrap = el('div', 'plugin-consent-box');
@@ -284,7 +289,7 @@ export function initSessionPlugins({
     });
     label.append(
       box,
-      el('span', '', '我已阅读并知晓以上四项隐私与风险告知，同意在专用隔离目录安装并启用 billion-context。'),
+      el('span', '', t('我已阅读并知晓以上四项隐私与风险告知，同意在专用隔离目录安装并启用 billion-context。')),
     );
     wrap.append(list, label);
     return wrap;
@@ -308,13 +313,13 @@ export function initSessionPlugins({
   function buildMarketplaceList() {
     const list = el('div', 'plugin-list plugin-marketplace-list');
     if (state.marketplaceLoading && !state.marketplace.length) {
-      list.append(el('p', 'plugin-empty', '正在读取官方插件市场…'));
+      list.append(el('p', 'plugin-empty', t('正在读取官方插件市场…')));
       return list;
     }
     if (state.marketplaceError && !state.marketplace.length) {
       const box = el('div', 'plugin-empty');
-      box.append(el('p', 'subtle', `无法读取插件市场：${state.marketplaceError}`));
-      const retry = el('button', 'button secondary plugin-btn-sm', '重试');
+      box.append(el('p', 'subtle', t('无法读取插件市场：{0}', state.marketplaceError)));
+      const retry = el('button', 'button secondary plugin-btn-sm', t('重试'));
       retry.type = 'button';
       retry.addEventListener('click', () => loadMarketplace({ silent: false }));
       box.append(retry);
@@ -326,7 +331,7 @@ export function initSessionPlugins({
       else list.append(buildGenericMarketRow(entry));
     }
     if (!state.marketplace.length) {
-      list.append(el('p', 'plugin-empty', '官方插件市场暂无可安装条目。'));
+      list.append(el('p', 'plugin-empty', t('官方插件市场暂无可安装条目。')));
     }
     return list;
   }
@@ -340,32 +345,32 @@ export function initSessionPlugins({
       : Boolean(entry?.installed);
     const info = el('div', 'plugin-row-info');
     const title = el('div', 'plugin-row-title');
-    title.append(el('strong', '', entry?.name || entry?.id || '未命名插件'));
-    title.append(el('span', 'status', installed ? '已安装' : entry?.kind === 'runtime-proxy' ? '运行时代理' : '官方内置'));
+    title.append(el('strong', '', entry?.name || entry?.id || t('未命名插件')));
+    title.append(el('span', 'status', installed ? t('已安装') : entry?.kind === 'runtime-proxy' ? t('运行时代理') : t('官方内置')));
     info.append(title);
     if (entry?.description) info.append(el('p', 'plugin-row-desc', entry.description));
     if (isNotebooklm && deviceMode) {
-      info.append(el('p', 'plugin-row-meta', '首次登录需在电脑端完成'));
+      info.append(el('p', 'plugin-row-meta', t('首次登录需在电脑端完成')));
     }
     row.append(info);
     const controls = el('div', 'plugin-row-controls');
     if (isNotebooklm) {
       if (installed) {
-        const openBtn = el('button', 'button secondary plugin-btn-sm', '打开面板');
+        const openBtn = el('button', 'button secondary plugin-btn-sm', t('打开面板'));
         openBtn.type = 'button';
         openBtn.addEventListener('click', () => openSandboxPanel('notebooklm'));
         controls.append(openBtn);
       } else {
-        const addBtn = el('button', 'button primary plugin-btn-sm', state.busyId === 'notebooklm-builtin' ? '添加中…' : '添加并配置');
+        const addBtn = el('button', 'button primary plugin-btn-sm', state.busyId === 'notebooklm-builtin' ? t('添加中…') : t('添加并配置'));
         addBtn.type = 'button';
         addBtn.dataset.pluginBuiltinAdd = 'notebooklm';
         addBtn.disabled = Boolean(state.busyId) || deviceMode;
-        if (deviceMode) addBtn.title = '首次登录需在电脑端完成';
+        if (deviceMode) addBtn.title = t('首次登录需在电脑端完成');
         addBtn.addEventListener('click', () => addBuiltinNotebooklm());
         controls.append(addBtn);
       }
     } else {
-      const btn = el('button', 'button secondary plugin-btn-sm', installed ? '已安装' : '安装');
+      const btn = el('button', 'button secondary plugin-btn-sm', installed ? t('已安装') : t('安装'));
       btn.type = 'button';
       btn.disabled = true;
       controls.append(btn);
@@ -385,31 +390,31 @@ export function initSessionPlugins({
     const info = el('div', 'plugin-row-info');
     const title = el('div', 'plugin-row-title');
     title.append(el('strong', '', entry?.name || 'billion-context'));
-    title.append(el('span', 'status', installed ? (enabled ? '已安装 · 已启用' : '已安装 · 已停用') : '官方推荐'));
+    title.append(el('span', 'status', installed ? (enabled ? t('已安装 · 已启用') : t('已安装 · 已停用')) : t('官方推荐')));
     info.append(title);
-    info.append(el('p', 'plugin-row-desc', entry?.description || 'billion-context 上下文压缩：在本机隔离目录运行压缩代理，长会话自动折叠历史，降低 token 消耗。'));
+    info.append(el('p', 'plugin-row-desc', entry?.description || t('billion-context 上下文压缩：在本机隔离目录运行压缩代理，长会话自动折叠历史，降低 token 消耗。')));
     const hosts = Array.isArray(entry?.supportedHosts) && entry.supportedHosts.length
       ? entry.supportedHosts.map(host => HOST_LABELS[host] || host).join(' / ')
       : MARKETPLACE_PROXY_HOSTS.map(host => HOST_LABELS[host]).join(' / ');
-    info.append(el('p', 'plugin-row-meta', `支持宿主：${hosts}`));
+    info.append(el('p', 'plugin-row-meta', t('支持宿主：{0}', hosts)));
     if (!installed) info.append(consentCheckbox());
     row.append(info);
 
     const controls = el('div', 'plugin-row-controls');
     if (!installed) {
-      const installBtn = el('button', 'button primary plugin-btn-sm', '安装并启动代理');
+      const installBtn = el('button', 'button primary plugin-btn-sm', t('安装并启动代理'));
       installBtn.type = 'button';
       installBtn.dataset.pluginMarketplaceInstall = '1';
       installBtn.disabled = !state.consentAccepted || state.settingsBusy;
       installBtn.addEventListener('click', () => installBillionContext());
       controls.append(installBtn);
     } else {
-      const settingsBtn = el('button', 'button secondary plugin-btn-sm', '设置');
+      const settingsBtn = el('button', 'button secondary plugin-btn-sm', t('设置'));
       settingsBtn.type = 'button';
       settingsBtn.dataset.pluginBillionContextSettings = '1';
       settingsBtn.addEventListener('click', () => openBillionContextSettings());
       controls.append(settingsBtn);
-      const toggleBtn = el('button', 'button secondary plugin-btn-sm', enabled ? '停用' : '启用');
+      const toggleBtn = el('button', 'button secondary plugin-btn-sm', enabled ? t('停用') : t('启用'));
       toggleBtn.type = 'button';
       toggleBtn.dataset.pluginBillionContextToggle = '1';
       toggleBtn.disabled = state.settingsBusy;
@@ -432,18 +437,18 @@ export function initSessionPlugins({
 
   function proxyHealthText(entry) {
     const health = entry?.proxyHealth;
-    if (!health) return '未探测';
+    if (!health) return t('未探测');
     const reason = health.reason || health.message || '';
     if (isProxyHealthy(health)) {
-      return typeof health.latencyMs === 'number' ? `健康（延迟 ${health.latencyMs}ms）` : '健康（运行中）';
+      return typeof health.latencyMs === 'number' ? t('健康（延迟 {0}ms）', health.latencyMs) : t('健康（运行中）');
     }
     if (health.status === 'degraded' || health.ok === false) {
-      return `代理异常·已自动跳过直连${reason ? `（${reason}）` : ''}`;
+      return reason ? t('代理异常·已自动跳过直连（{0}）', reason) : t('代理异常·已自动跳过直连');
     }
     if (health.status === 'stopped') {
-      return `已停止${reason ? `（${reason}）` : ''}`;
+      return reason ? t('已停止（{0}）', reason) : t('已停止');
     }
-    return reason || String(health.status || '未知');
+    return reason || String(health.status || t('未知'));
   }
 
   function syncOpenSettingsDialog() {
@@ -459,7 +464,7 @@ export function initSessionPlugins({
   function openBillionContextSettings() {
     const entry = billionContextEntry();
     if (!entry?.installed) {
-      notify('billion-context 尚未安装');
+      notify(t('billion-context 尚未安装'));
       return;
     }
     ensureSettingsDialog();
@@ -472,30 +477,30 @@ export function initSessionPlugins({
     const degraded = isProxyDegraded(entry?.proxyHealth, enabled);
     const heading = el('div', 'dialog-heading');
     const headingText = el('div');
-    const title = el('h2', '', 'billion-context 设置');
+    const title = el('h2', '', t('billion-context 设置'));
     title.id = 'billion-context-settings-title';
     headingText.append(el('p', 'eyebrow', 'BILLION-CONTEXT RUNTIME PROXY'), title);
-    heading.append(headingText, el('span', 'status', enabled ? '压缩代理已启用' : '压缩代理已停用'));
+    heading.append(headingText, el('span', 'status', enabled ? t('压缩代理已启用') : t('压缩代理已停用')));
     const closeX = el('button', 'icon-button', '×');
     closeX.type = 'button';
-    closeX.setAttribute('aria-label', '关闭');
+    closeX.setAttribute('aria-label', getLang() === 'en' ? 'Close' : t('关闭'));
     closeX.addEventListener('click', () => dialog.close());
     heading.append(closeX);
 
     const body = el('div', 'plugin-settings-body');
     body.dataset.pluginSettingsPanel = '1';
 
-    const hostsLine = el('p', 'plugin-row-meta', `接线宿主状态：${(Array.isArray(entry.supportedHosts) && entry.supportedHosts.length ? entry.supportedHosts : MARKETPLACE_PROXY_HOSTS).map(host => HOST_LABELS[host] || host).join(' / ')}；未支持宿主自动直连原生 /compact。`);
+    const hostsLine = el('p', 'plugin-row-meta', t('接线宿主状态：{0}；未支持宿主自动直连原生 /compact。', (Array.isArray(entry.supportedHosts) && entry.supportedHosts.length ? entry.supportedHosts : MARKETPLACE_PROXY_HOSTS).map(host => HOST_LABELS[host] || host).join(' / ')));
     body.append(hostsLine);
-    body.append(el('p', 'plugin-row-meta', `压缩代理：${proxyHealthText(entry)}`));
+    body.append(el('p', 'plugin-row-meta', t('压缩代理：{0}', proxyHealthText(entry))));
 
     if (degraded) {
       const warn = el('div', 'dialog-conflict');
       warn.setAttribute('role', 'alert');
       const reason = entry.proxyHealth?.reason || entry.proxyHealth?.message || '';
-      warn.append(el('p', '', `代理异常·已自动跳过直连，长会话将暂时走原生 /compact。${reason}`));
+      warn.append(el('p', '', t('代理异常·已自动跳过直连，长会话将暂时走原生 /compact。{0}', reason)));
       const actions = el('div', 'dialog-conflict-actions');
-      const restartBtn = el('button', 'button primary plugin-btn-sm', state.proxyRestarting ? '正在重启…' : '重启本地代理');
+      const restartBtn = el('button', 'button primary plugin-btn-sm', state.proxyRestarting ? t('正在重启…') : t('重启本地代理'));
       restartBtn.type = 'button';
       restartBtn.dataset.pluginRestartProxy = '1';
       restartBtn.disabled = state.proxyRestarting || state.settingsBusy;
@@ -505,9 +510,9 @@ export function initSessionPlugins({
       body.append(warn);
     }
 
-    body.append(toggleSwitchRow('enabled', '总开关', '关闭后立即停止代理或切为直连', enabled, next => patchBillionContextSettings({ enabled: next })));
-    body.append(toggleSwitchRow('applyToUserSessions', '手动对话生效', '在当前普通/设计会话的手动压缩中生效', entry?.applyToUserSessions, next => patchBillionContextSettings({ applyToUserSessions: next })));
-    body.append(toggleSwitchRow('applyToBackgroundTasks', '后台任务生效', '对后台/调度任务同样应用压缩', entry?.applyToBackgroundTasks, next => patchBillionContextSettings({ applyToBackgroundTasks: next })));
+    body.append(toggleSwitchRow('enabled', t('总开关'), t('关闭后立即停止代理或切为直连'), enabled, next => patchBillionContextSettings({ enabled: next })));
+    body.append(toggleSwitchRow('applyToUserSessions', t('手动对话生效'), t('在当前普通/设计会话的手动压缩中生效'), entry?.applyToUserSessions, next => patchBillionContextSettings({ applyToUserSessions: next })));
+    body.append(toggleSwitchRow('applyToBackgroundTasks', t('后台任务生效'), t('对后台/调度任务同样应用压缩'), entry?.applyToBackgroundTasks, next => patchBillionContextSettings({ applyToBackgroundTasks: next })));
 
     if (state.settingsError) {
       const err = el('div', 'dialog-error', state.settingsError);
@@ -517,19 +522,19 @@ export function initSessionPlugins({
 
     const stats = entry?.stats;
     if (stats) {
-      body.append(el('p', 'plugin-row-meta', `本机统计：已压缩 ${stats.compactedSessions ?? 0} 个会话，节省约 ${stats.savedTokens ?? 0} tokens`));
+      body.append(el('p', 'plugin-row-meta', t('本机统计：已压缩 {0} 个会话，节省约 {1} tokens', stats.compactedSessions ?? 0, stats.savedTokens ?? 0)));
     }
 
     const footer = el('div', 'plugin-settings-actions');
     if (!degraded) {
-      const restartBtn = el('button', 'button secondary plugin-btn-sm', state.proxyRestarting ? '正在重启…' : '重启本地代理');
+      const restartBtn = el('button', 'button secondary plugin-btn-sm', state.proxyRestarting ? t('正在重启…') : t('重启本地代理'));
       restartBtn.type = 'button';
       restartBtn.dataset.pluginRestartProxy = '1';
       restartBtn.disabled = state.proxyRestarting || state.settingsBusy;
       restartBtn.addEventListener('click', () => restartBillionContextProxy());
       footer.append(restartBtn);
     }
-    const uninstallBtn = el('button', 'button secondary plugin-btn-sm', '卸载');
+    const uninstallBtn = el('button', 'button secondary plugin-btn-sm', t('卸载'));
     uninstallBtn.type = 'button';
     uninstallBtn.dataset.pluginUninstall = '1';
     uninstallBtn.disabled = state.settingsBusy;
@@ -582,8 +587,8 @@ export function initSessionPlugins({
       }));
     } catch (error) {
       if (seq !== marketplaceOpSeq) return state.marketplace;
-      state.marketplaceError = error?.message || '读取插件市场失败';
-      if (!silent) notify(`读取插件市场失败：${state.marketplaceError}`);
+      state.marketplaceError = error?.message || t('读取插件市场失败');
+      if (!silent) notify(t('读取插件市场失败：{0}', state.marketplaceError));
     } finally {
       if (seq === marketplaceOpSeq) state.marketplaceLoading = false;
     }
@@ -594,7 +599,7 @@ export function initSessionPlugins({
 
   async function installBillionContext() {
     if (!state.consentAccepted) {
-      notify('首次安装 billion-context 前必须先勾选隐私确认');
+      notify(t('首次安装 billion-context 前必须先勾选隐私确认'));
       return;
     }
     state.settingsBusy = true;
@@ -605,12 +610,12 @@ export function initSessionPlugins({
         method: 'POST',
         body: JSON.stringify({ consentAccepted: true }),
       });
-      toast('已安装 billion-context 上下文压缩（默认开启，代理已启动）');
+      toast(t('已安装 billion-context 上下文压缩（默认开启，代理已启动）'));
       notifyMarketplaceChange();
       await Promise.all([loadMarketplace({ silent: false }), loadPlugins({ silent: false })]);
     } catch (error) {
-      state.settingsError = error?.message || '安装失败';
-      notify(`安装 billion-context 失败：${state.settingsError}`);
+      state.settingsError = error?.message || t('安装失败');
+      notify(t('安装 billion-context 失败：{0}', state.settingsError));
     } finally {
       state.settingsBusy = false;
       renderPane();
@@ -620,7 +625,7 @@ export function initSessionPlugins({
   async function patchBillionContextSettings(patch) {
     const entry = billionContextEntry();
     if (!entry?.installed) {
-      notify('billion-context 尚未安装，无法修改设置');
+      notify(t('billion-context 尚未安装，无法修改设置'));
       return;
     }
     state.settingsBusy = true;
@@ -639,8 +644,8 @@ export function initSessionPlugins({
       await loadPlugins({ silent: true });
       notifyMarketplaceChange();
     } catch (error) {
-      state.settingsError = error?.message || '更新设置失败';
-      notify(`更新 billion-context 设置失败：${state.settingsError}`);
+      state.settingsError = error?.message || t('更新设置失败');
+      notify(t('更新 billion-context 设置失败：{0}', state.settingsError));
     } finally {
       state.settingsBusy = false;
       renderPane();
@@ -659,8 +664,8 @@ export function initSessionPlugins({
         body: JSON.stringify({}),
       });
       const health = res?.proxyHealth || res?.plugin?.proxyHealth || null;
-      if (isProxyHealthy(health)) toast('压缩代理已重启并通过健康检查');
-      else toast('压缩代理已重启，但健康检查仍未通过，请查看设置面板');
+      if (isProxyHealthy(health)) toast(t('压缩代理已重启并通过健康检查'));
+      else toast(t('压缩代理已重启，但健康检查仍未通过，请查看设置面板'));
       if (res?.plugin || health) {
         state.marketplace = state.marketplace.map(item => (item?.id === BILLION_CONTEXT_ID
           ? { ...item, ...(res?.plugin || {}), ...(health ? { proxyHealth: health } : {}) }
@@ -670,8 +675,8 @@ export function initSessionPlugins({
       await loadMarketplace({ silent: true });
       await loadPlugins({ silent: true });
     } catch (error) {
-      state.settingsError = error?.message || '重启代理失败';
-      notify(`重启压缩代理失败：${state.settingsError}`);
+      state.settingsError = error?.message || t('重启代理失败');
+      notify(t('重启压缩代理失败：{0}', state.settingsError));
     } finally {
       state.proxyRestarting = false;
       renderPane();
@@ -680,19 +685,19 @@ export function initSessionPlugins({
   }
 
   async function uninstallBillionContext() {
-    if (!confirm('确定卸载 billion-context？将停止本机压缩代理并清理接线配置，会话历史不受影响。')) return;
+    if (!confirm(t('确定卸载 billion-context？将停止本机压缩代理并清理接线配置，会话历史不受影响。'))) return;
     state.settingsBusy = true;
     state.settingsError = '';
     renderPane();
     try {
       await api('/api/session-plugins/billion-context', { method: 'DELETE', body: JSON.stringify({}) });
-      toast('已卸载 billion-context，相关会话回退为原生 /compact 直连');
+      toast(t('已卸载 billion-context，相关会话回退为原生 /compact 直连'));
       state.consentAccepted = false;
       notifyMarketplaceChange();
       await Promise.all([loadMarketplace({ silent: false }), loadPlugins({ silent: false })]);
     } catch (error) {
-      state.settingsError = error?.message || '卸载失败';
-      notify(`卸载 billion-context 失败：${state.settingsError}`);
+      state.settingsError = error?.message || t('卸载失败');
+      notify(t('卸载 billion-context 失败：{0}', state.settingsError));
     } finally {
       state.settingsBusy = false;
       renderPane();
@@ -710,7 +715,7 @@ export function initSessionPlugins({
       });
       const updated = res.plugin;
       state.plugins = state.plugins.map(item => (item.id === id ? updated : item));
-      toast(updated.enabled ? `已启用插件「${updated.name}」（新建会话自动注入）` : `已停用插件「${updated.name}」`);
+      toast(updated.enabled ? t('已启用插件「{0}」（新建会话自动注入）', updated.name) : t('已停用插件「{0}」', updated.name));
       if (!updated.enabled && state.activePluginId === id && state.mode === 'panel') {
         panelOpSeq++;
         state.mode = 'list';
@@ -719,7 +724,7 @@ export function initSessionPlugins({
         frameRevoked = false;
       }
     } catch (error) {
-      notify(`切换插件状态失败：${error.message}`);
+      notify(t('切换插件状态失败：{0}', error.message));
     } finally {
       endBusy(busyToken);
       syncTriggerButtons();
@@ -739,10 +744,10 @@ export function initSessionPlugins({
         state.plugins = state.plugins.map(item => (item.id === id ? res.plugin : item));
       }
       toast(res.plugin?.hasPanel
-        ? `已发现 ${res.tools?.length || 0} 个工具（带 MCP Apps 面板）`
-        : `已发现 ${res.tools?.length || 0} 个工具（无面板 · 仅对话调用）`);
+        ? t('已发现 {0} 个工具（带 MCP Apps 面板）', res.tools?.length || 0)
+        : t('已发现 {0} 个工具（无面板 · 仅对话调用）', res.tools?.length || 0));
     } catch (error) {
-      notify(`探测插件失败：${error.message}`);
+      notify(t('探测插件失败：{0}', error.message));
     } finally {
       endBusy(busyToken);
       syncTriggerButtons();
@@ -753,7 +758,7 @@ export function initSessionPlugins({
   async function removePlugin(id) {
     const plugin = state.plugins.find(item => item.id === id);
     if (!plugin) return;
-    if (!confirm(`确定删除插件「${plugin.name}」？不会修改原宿主配置文件。`)) return;
+    if (!confirm(t('确定删除插件「{0}」？不会修改原宿主配置文件。', plugin.name))) return;
     const busyToken = beginBusy(id);
     renderPane();
     try {
@@ -771,9 +776,9 @@ export function initSessionPlugins({
         iframeEl = null;
         frameRevoked = false;
       }
-      toast(`已删除插件「${plugin.name}」`);
+      toast(t('已删除插件「{0}」', plugin.name));
     } catch (error) {
-      notify(`删除插件失败：${error.message}`);
+      notify(t('删除插件失败：{0}', error.message));
     } finally {
       endBusy(busyToken);
       syncTriggerButtons();
@@ -812,7 +817,7 @@ export function initSessionPlugins({
       state.panelError = {
         pluginId: id,
         pluginName: plugin?.name || id,
-        message: error.message || '插件面板加载失败',
+        message: error.message || t('插件面板加载失败'),
         code: error.code || 'PLUGIN_ERROR',
       };
       return false;
@@ -844,7 +849,7 @@ export function initSessionPlugins({
         state.plugins = state.plugins.map(item => (item.id === id ? reconnected.plugin : item));
       }
       const opened = await openSandboxPanel(id);
-      if (opened) toast(`插件「${plugin?.name || id}」已重新连接`);
+      if (opened) toast(t('插件「{0}」已重新连接', plugin?.name || id));
     } catch (error) {
       endBusy(busyToken);
       if (seq !== panelOpSeq || !state.open) return;
@@ -852,7 +857,7 @@ export function initSessionPlugins({
       state.panelError = {
         pluginId: id,
         pluginName: plugin?.name || id,
-        message: error.message || '重新连接插件失败',
+        message: error.message || t('重新连接插件失败'),
         code: error.code || 'PLUGIN_RECONNECT_FAILED',
       };
       renderPane();
@@ -877,7 +882,7 @@ export function initSessionPlugins({
 
     if (!ALLOWED_BRIDGE_METHODS.has(method)) {
       if (validId !== undefined) {
-        postToFrame({ jsonrpc: '2.0', id: validId, error: { code: -32601, message: '沙箱桥不允许的方法' } });
+        postToFrame({ jsonrpc: '2.0', id: validId, error: { code: -32601, message: '沙箱桥不允许的方法' } }); // i18n-ignore: protocol error response
       }
       return;
     }
@@ -925,7 +930,7 @@ export function initSessionPlugins({
       let accepted = false;
       if (text) {
         accepted = onPluginMessage(text) !== false;
-        toast(accepted ? '已将插件选中结果填入当前会话输入框' : '当前没有可写入的活动会话，请先选择一个会话');
+        toast(accepted ? t('已将插件选中结果填入当前会话输入框') : t('当前没有可写入的活动会话，请先选择一个会话'));
       }
       if (validId !== undefined) postToFrame({ jsonrpc: '2.0', id: validId, result: { accepted } });
       return;
@@ -951,7 +956,7 @@ export function initSessionPlugins({
       } catch (error) {
         if (iframeEl !== sourceFrame || !state.open || state.activePluginId !== pluginId) return;
         if (validId !== undefined) {
-          postToFrame({ jsonrpc: '2.0', id: validId, error: { code: -32000, message: error.message || '工具调用失败' } });
+          postToFrame({ jsonrpc: '2.0', id: validId, error: { code: -32000, message: error.message || '工具调用失败' } }); // i18n-ignore: protocol error response
         }
         if ((error.status || 0) >= 500) {
           const plugin = state.plugins.find(item => item.id === pluginId);
@@ -961,7 +966,7 @@ export function initSessionPlugins({
           state.panelError = {
             pluginId,
             pluginName: plugin?.name || pluginId,
-            message: error.message || '插件连接中断',
+            message: error.message || t('插件连接中断'),
             code: error.code || 'PLUGIN_CRASHED',
           };
           renderPane();
@@ -985,12 +990,12 @@ export function initSessionPlugins({
       state.tab = 'installed';
       await loadPlugins({ silent: true });
       void loadMarketplace({ silent: true });
-      toast('已添加内置插件「NotebookLM 研究助手」，请先完成风险同意与本机登录');
+      toast(t('已添加内置插件「NotebookLM 研究助手」，请先完成风险同意与本机登录'));
       endBusy(busyToken);
       await openSandboxPanel('notebooklm');
       return;
     } catch (error) {
-      notify(`添加内置插件失败：${error.message}`);
+      notify(t('添加内置插件失败：{0}', error.message));
     } finally {
       endBusy(busyToken);
       renderPane();
@@ -1005,31 +1010,31 @@ export function initSessionPlugins({
     const nameLine = el('div', 'plugin-row-title');
     nameLine.append(
       el('strong', '', plugin.name),
-      el('span', plugin.hasPanel ? 'status good' : 'status', plugin.hasPanel ? '带面板' : '无面板 · 仅对话调用'),
+      el('span', plugin.hasPanel ? 'status good' : 'status', plugin.hasPanel ? t('带面板') : t('无面板 · 仅对话调用')),
     );
     const sourceText = plugin.id === 'notebooklm'
-      ? '内置插件'
+      ? t('内置插件')
       : plugin.source?.kind === 'imported' && plugin.source?.host
-        ? `导入自 ${HOST_LABELS[plugin.source.host] || plugin.source.host}`
-        : '手动配置';
+        ? t('导入自 {0}', HOST_LABELS[plugin.source.host] || plugin.source.host)
+        : t('手动配置');
     const metaParts = deviceMode ? [] : [plugin.transport.toUpperCase(), sourceText];
-    if (plugin.toolsCount !== null && plugin.toolsCount !== undefined) metaParts.push(`${plugin.toolsCount} 个工具`);
+    if (plugin.toolsCount !== null && plugin.toolsCount !== undefined) metaParts.push(t('{0} 个工具', plugin.toolsCount));
     const refNames = [
       ...(plugin.envRefs || []),
       ...Object.values(plugin.headerRefs || {}),
     ];
-    if (refNames.length) metaParts.push(`凭据引用：${refNames.join(', ')}（不回显明文）`);
-    const desc = plugin.description || (plugin.hasPanel ? '可在会话右侧打开隔离沙箱交互面板' : '会话里的 AI 可直接调用工具，无可视化界面');
+    if (refNames.length) metaParts.push(t('凭据引用：{0}（不回显明文）', refNames.join(', ')));
+    const desc = plugin.description || (plugin.hasPanel ? t('可在会话右侧打开隔离沙箱交互面板') : t('会话里的 AI 可直接调用工具，无可视化界面'));
     info.append(nameLine, el('div', 'plugin-row-desc', desc));
     if (metaParts.length) info.append(el('div', 'plugin-row-meta', metaParts.join(' · ')));
 
     const controls = el('div', 'plugin-row-controls');
     if (!deviceMode) {
-      const toggleBtn = el('button', `button secondary plugin-btn-sm plugin-toggle${plugin.enabled ? ' on' : ''}`, plugin.enabled ? '已启用' : '已停用');
+      const toggleBtn = el('button', `button secondary plugin-btn-sm plugin-toggle${plugin.enabled ? ' on' : ''}`, plugin.enabled ? t('已启用') : t('已停用'));
       toggleBtn.type = 'button';
       toggleBtn.setAttribute('role', 'switch');
       toggleBtn.setAttribute('aria-checked', plugin.enabled ? 'true' : 'false');
-      toggleBtn.setAttribute('aria-label', `${plugin.name} 启用开关`);
+      toggleBtn.setAttribute('aria-label', t('{0} 启用开关', plugin.name));
       toggleBtn.dataset.pluginToggle = plugin.id;
       toggleBtn.disabled = state.busyId === plugin.id;
       toggleBtn.addEventListener('click', () => togglePlugin(plugin.id, !plugin.enabled));
@@ -1037,7 +1042,7 @@ export function initSessionPlugins({
     }
 
     if (plugin.hasPanel) {
-      const openBtn = el('button', 'button primary plugin-btn-sm', state.busyId === plugin.id ? '加载中…' : '打开面板');
+      const openBtn = el('button', 'button primary plugin-btn-sm', state.busyId === plugin.id ? t('加载中…') : t('打开面板'));
       openBtn.type = 'button';
       openBtn.dataset.pluginOpen = plugin.id;
       openBtn.disabled = !plugin.enabled || state.busyId === plugin.id;
@@ -1046,13 +1051,13 @@ export function initSessionPlugins({
     }
 
     if (!deviceMode) {
-      const discoverBtn = el('button', 'button secondary plugin-btn-sm', '检测');
+      const discoverBtn = el('button', 'button secondary plugin-btn-sm', t('检测'));
       discoverBtn.type = 'button';
       discoverBtn.dataset.pluginDiscover = plugin.id;
       discoverBtn.disabled = state.busyId === plugin.id;
       discoverBtn.addEventListener('click', () => discoverPlugin(plugin.id));
 
-      const delBtn = el('button', 'button danger plugin-btn-sm', '删除');
+      const delBtn = el('button', 'button danger plugin-btn-sm', t('删除'));
       delBtn.type = 'button';
       delBtn.dataset.pluginRemove = plugin.id;
       delBtn.disabled = state.busyId === plugin.id;
@@ -1072,27 +1077,39 @@ export function initSessionPlugins({
       const plugin = state.panelData.plugin || state.plugins.find(item => item.id === state.activePluginId) || { id: state.activePluginId, name: state.activePluginId };
       // 同一一次性票据对应的活动沙箱 iframe 不重建（避免点击刷新时在等待新票据期间把旧过期 URL 重新加载成 404）。
       if (host.dataset.pluginState === 'panel-open' && iframeEl && iframeEl.isConnected && iframeEl.dataset.frameUrl === state.panelData.frameUrl) {
+        const title = host.querySelector('.plugin-pane-title strong');
+        if (title) title.textContent = t('面板 · {0}（MCP Apps）', plugin.name);
+        const list = host.querySelector('[data-plugin-list]');
+        if (list) list.textContent = t('列表');
+        const close = host.querySelector('[data-plugin-close]');
+        if (close) close.textContent = t('收起');
+        const labels = host.querySelectorAll('.plugin-sandbox-bar span');
+        if (labels[0]) labels[0].textContent = t('🔒 隔离沙箱面板 · 无法读取控制台密钥');
+        if (labels[1]) labels[1].textContent = t('行业标准 MCP Apps');
+        iframeEl.title = t('插件隔离沙箱面板 · {0}', plugin.name);
         const existingReload = host.querySelector('[data-plugin-reload]');
         if (existingReload) {
           existingReload.disabled = state.busyId === plugin.id;
-          existingReload.textContent = state.busyId === plugin.id ? '刷新中…' : '刷新';
+          existingReload.textContent = state.busyId === plugin.id ? t('刷新中…') : t('刷新');
         }
         return;
       }
       host.dataset.pluginState = 'panel-open';
       const head = el('div', 'plugin-pane-head');
       const titleBox = el('div', 'plugin-pane-title');
-      titleBox.append(el('strong', '', `面板 · ${plugin.name}（MCP Apps）`));
+      titleBox.append(el('strong', '', t('面板 · {0}（MCP Apps）', plugin.name)));
       const headActions = el('div', 'plugin-pane-actions');
-      const listBtn = el('button', 'button secondary plugin-btn-sm', '列表');
+      const listBtn = el('button', 'button secondary plugin-btn-sm', t('列表'));
+      listBtn.dataset.pluginList = '1';
       listBtn.type = 'button';
       listBtn.addEventListener('click', () => openList());
-      const reloadBtn = el('button', 'button secondary plugin-btn-sm', state.busyId === plugin.id ? '刷新中…' : '刷新');
+      const reloadBtn = el('button', 'button secondary plugin-btn-sm', state.busyId === plugin.id ? t('刷新中…') : t('刷新'));
       reloadBtn.type = 'button';
       reloadBtn.dataset.pluginReload = plugin.id;
       reloadBtn.disabled = state.busyId === plugin.id;
       reloadBtn.addEventListener('click', () => openSandboxPanel(plugin.id));
-      const closeBtn = el('button', 'button secondary plugin-btn-sm', '收起');
+      const closeBtn = el('button', 'button secondary plugin-btn-sm', t('收起'));
+      closeBtn.dataset.pluginClose = '1';
       closeBtn.type = 'button';
       closeBtn.addEventListener('click', () => closePane());
       headActions.append(listBtn, reloadBtn, closeBtn);
@@ -1100,15 +1117,15 @@ export function initSessionPlugins({
 
       const sandboxBar = el('div', 'plugin-sandbox-bar');
       sandboxBar.append(
-        el('span', '', '🔒 隔离沙箱面板 · 无法读取控制台密钥'),
-        el('span', '', '行业标准 MCP Apps'),
+        el('span', '', t('🔒 隔离沙箱面板 · 无法读取控制台密钥')),
+        el('span', '', t('行业标准 MCP Apps')),
       );
 
       const body = el('div', 'plugin-pane-body plugin-frame-wrap');
       const frame = el('iframe', 'plugin-sandbox-frame');
       frame.setAttribute('sandbox', 'allow-scripts');
       frame.setAttribute('referrerpolicy', 'no-referrer');
-      frame.title = `插件隔离沙箱面板 · ${plugin.name}`;
+      frame.title = t('插件隔离沙箱面板 · {0}', plugin.name);
       frame.dataset.frameUrl = state.panelData.frameUrl;
       let loadCount = 0;
       frame.addEventListener('load', () => {
@@ -1122,7 +1139,7 @@ export function initSessionPlugins({
           state.panelError = {
             pluginId: plugin.id,
             pluginName: plugin.name,
-            message: '插件面板尝试离开初始沙箱文档，已出于安全原因断开连接',
+            message: t('插件面板尝试离开初始沙箱文档，已出于安全原因断开连接'),
             code: 'PLUGIN_SANDBOX_NAVIGATION_BLOCKED',
           };
           renderPane();
@@ -1143,30 +1160,30 @@ export function initSessionPlugins({
       const err = state.panelError;
       const head = el('div', 'plugin-pane-head');
       head.append(
-        el('strong', '', `面板 · ${err.pluginName}`),
-        el('span', 'status bad', '连接中断'),
+        el('strong', '', t('面板 · {0}', err.pluginName)),
+        el('span', 'status bad', t('连接中断')),
       );
 
       const body = el('div', 'plugin-pane-body plugin-error-body');
       const banner = el('div', 'plugin-error-banner');
       banner.setAttribute('role', 'alert');
       banner.append(
-        el('strong', '', err.message || '插件连接中断'),
-        el('p', 'plugin-error-note', '左侧会话对话、历史记录和输入框草稿均完整保留，不受插件故障影响。'),
+        el('strong', '', err.code === 'PLUGIN_SANDBOX_NAVIGATION_BLOCKED' ? t('插件面板尝试离开初始沙箱文档，已出于安全原因断开连接') : err.message || t('插件连接中断')),
+        el('p', 'plugin-error-note', t('左侧会话对话、历史记录和输入框草稿均完整保留，不受插件故障影响。')),
       );
 
       const actions = el('div', 'plugin-error-actions');
-      const retryBtn = el('button', 'button primary plugin-btn-sm', state.busyId === err.pluginId ? '正在重连…' : '重新连接插件');
+      const retryBtn = el('button', 'button primary plugin-btn-sm', state.busyId === err.pluginId ? t('正在重连…') : t('重新连接插件'));
       retryBtn.type = 'button';
       retryBtn.dataset.pluginRetry = err.pluginId;
       retryBtn.disabled = state.busyId === err.pluginId;
       retryBtn.addEventListener('click', () => retryPlugin(err.pluginId));
 
-      const closeBtn = el('button', 'button secondary plugin-btn-sm', '关闭面板，仅继续文字会话');
+      const closeBtn = el('button', 'button secondary plugin-btn-sm', t('关闭面板，仅继续文字会话'));
       closeBtn.type = 'button';
       closeBtn.addEventListener('click', () => closePane());
 
-      const listBtn = el('button', 'button secondary plugin-btn-sm', '返回列表');
+      const listBtn = el('button', 'button secondary plugin-btn-sm', t('返回列表'));
       listBtn.type = 'button';
       listBtn.addEventListener('click', () => openList());
 
@@ -1180,32 +1197,32 @@ export function initSessionPlugins({
     host.dataset.pluginState = 'plugin-list';
     iframeEl = null;
     const head = el('div', 'plugin-pane-head');
-    head.append(el('strong', '', deviceMode ? '当前控制台的插件' : '已配置插件（跨全部宿主通用）'));
+    head.append(el('strong', '', deviceMode ? t('当前控制台的插件') : t('已配置插件（跨全部宿主通用）')));
     const headActions = el('div', 'plugin-pane-actions');
     if (deviceMode) {
-      const importBtn = el('button', 'button primary plugin-btn-sm', '一键导入');
+      const importBtn = el('button', 'button primary plugin-btn-sm', t('一键导入'));
       importBtn.type = 'button';
       importBtn.dataset.pluginImportOpen = '1';
       importBtn.addEventListener('click', () => openImportDialog());
 
-      const refreshBtn = el('button', 'button secondary plugin-btn-sm', '刷新列表');
+      const refreshBtn = el('button', 'button secondary plugin-btn-sm', t('刷新列表'));
       refreshBtn.type = 'button';
       refreshBtn.addEventListener('click', () => openList());
       headActions.append(importBtn, refreshBtn);
     } else {
-      const importBtn = el('button', 'button primary plugin-btn-sm', '一键导入');
+      const importBtn = el('button', 'button primary plugin-btn-sm', t('一键导入'));
       importBtn.type = 'button';
       importBtn.dataset.pluginImportOpen = '1';
       importBtn.addEventListener('click', () => openImportDialog());
 
-      const addBtn = el('button', 'button secondary plugin-btn-sm', '＋ 手动添加');
+      const addBtn = el('button', 'button secondary plugin-btn-sm', t('＋ 手动添加'));
       addBtn.type = 'button';
       addBtn.dataset.pluginAddOpen = '1';
       addBtn.addEventListener('click', () => openAddDialog());
       headActions.append(importBtn, addBtn);
     }
 
-    const closeBtn = el('button', 'button secondary plugin-btn-sm', '收起');
+    const closeBtn = el('button', 'button secondary plugin-btn-sm', t('收起'));
     closeBtn.type = 'button';
     closeBtn.addEventListener('click', () => closePane());
 
@@ -1222,16 +1239,16 @@ export function initSessionPlugins({
     }
     const bcInstalled = billionContextEntry();
     if (deviceMode && state.listError) {
-      const error = el('p', 'plugin-empty', `无法读取插件列表，${state.listError}`);
+      const error = el('p', 'plugin-empty', t('无法读取插件列表，{0}', state.listError));
       error.setAttribute('role', 'alert');
       body.append(error);
     } else if (deviceMode && !state.plugins.length && !bcInstalled?.installed) {
       if (!state.loaded) {
-        body.append(el('p', 'plugin-empty', '正在读取插件列表…'));
+        body.append(el('p', 'plugin-empty', t('正在读取插件列表…')));
       } else {
         const emptyBox = el('div', 'plugin-empty');
-        emptyBox.append(el('p', 'subtle', '当前控制台没有已启用的插件。可前往「插件市场」安装官方插件，或一键只读导入控制台主机已有的标准 MCP 配置。'));
-        const cta = el('button', 'button primary plugin-btn-sm', '一键导入本机配置');
+        emptyBox.append(el('p', 'subtle', t('当前控制台没有已启用的插件。可前往「插件市场」安装官方插件，或一键只读导入控制台主机已有的标准 MCP 配置。')));
+        const cta = el('button', 'button primary plugin-btn-sm', t('一键导入本机配置'));
         cta.type = 'button';
         cta.dataset.pluginImportOpen = '1';
         cta.addEventListener('click', () => openImportDialog());
@@ -1247,10 +1264,10 @@ export function initSessionPlugins({
         const emptyBox = el('div', 'plugin-empty');
         emptyBox.append(
           el('p', 'subtle', bcInstalled?.installed
-            ? '其他标准插件（暂未配置）。支持一键只读导入本机 Codex / Claude Code / Antigravity 的标准 MCP 配置，跨宿主通用。'
-            : '暂未安装插件。可切到「插件市场」安装官方插件，或一键只读导入本机 Codex / Claude Code / Antigravity 的标准 MCP 配置，跨宿主通用。'),
+            ? t('其他标准插件（暂未配置）。支持一键只读导入本机 Codex / Claude Code / Antigravity 的标准 MCP 配置，跨宿主通用。')
+            : t('暂未安装插件。可切到「插件市场」安装官方插件，或一键只读导入本机 Codex / Claude Code / Antigravity 的标准 MCP 配置，跨宿主通用。')),
         );
-        const cta = el('button', 'button secondary plugin-btn-sm', '一键导入本机配置');
+        const cta = el('button', 'button secondary plugin-btn-sm', t('一键导入本机配置'));
         cta.type = 'button';
         cta.dataset.pluginImportOpen = '1';
         cta.addEventListener('click', () => openImportDialog());
@@ -1278,26 +1295,26 @@ export function initSessionPlugins({
     const dialog = ensureImportDialog();
     const heading = el('div', 'dialog-heading');
     const headingText = el('div');
-    const title = el('h2', '', deviceMode ? '一键导入控制台主机已有标准插件' : '一键导入本机已有行业标准插件');
+    const title = el('h2', '', deviceMode ? t('一键导入控制台主机已有标准插件') : t('一键导入本机已有行业标准插件'));
     title.id = 'plugin-import-title';
     headingText.append(
       el('p', 'eyebrow', 'MCP LOCAL IMPORT'),
       title,
       el('p', 'subtle', deviceMode
-        ? '只读扫描控制台主机上已有的 Codex / Claude Code / Antigravity 标准 MCP 配置，绝不改写原宿主文件；凭据按环境变量引用，不回显明文。'
-        : '只读扫描本机 Codex / Claude Code / Antigravity 标准 MCP 配置，绝不改写原宿主文件；凭据按环境变量引用，不回显明文。'),
+        ? t('只读扫描控制台主机上已有的 Codex / Claude Code / Antigravity 标准 MCP 配置，绝不改写原宿主文件；凭据按环境变量引用，不回显明文。')
+        : t('只读扫描本机 Codex / Claude Code / Antigravity 标准 MCP 配置，绝不改写原宿主文件；凭据按环境变量引用，不回显明文。')),
     );
     const closeX = el('button', 'icon-button', '×');
     closeX.type = 'button';
-    closeX.setAttribute('aria-label', '关闭');
+    closeX.setAttribute('aria-label', getLang() === 'en' ? 'Close' : t('关闭'));
     closeX.addEventListener('click', () => dialog.close());
-    heading.append(headingText, el('span', 'status good', deviceMode ? '主机只读扫描 · 不改原配置' : '只读扫描 · 不改原配置'), closeX);
+    heading.append(headingText, el('span', 'status good', deviceMode ? t('主机只读扫描 · 不改原配置') : t('只读扫描 · 不改原配置')), closeX);
 
     const body = el('div', 'plugin-import-body');
     if (state.scanLoading) {
       body.append(el('p', 'subtle', deviceMode
-        ? '正在只读扫描控制台主机 Codex / Claude Code / Antigravity 配置…'
-        : '正在只读扫描本机 Codex / Claude Code / Antigravity 配置…'));
+        ? t('正在只读扫描控制台主机 Codex / Claude Code / Antigravity 配置…')
+        : t('正在只读扫描本机 Codex / Claude Code / Antigravity 配置…')));
     } else {
       if (state.scanError) {
         const errEl = el('div', 'dialog-error', state.scanError);
@@ -1307,8 +1324,8 @@ export function initSessionPlugins({
       if (!state.scanCandidates.length) {
         if (!state.scanError) {
           body.append(el('p', 'subtle', deviceMode
-            ? '未在控制台主机的 Codex / Claude Code / Antigravity 配置文件中发现可导入的标准 MCP 服务。'
-            : '未在本机 Codex / Claude Code / Antigravity 配置文件中发现可导入的标准 MCP 服务。'));
+            ? t('未在控制台主机的 Codex / Claude Code / Antigravity 配置文件中发现可导入的标准 MCP 服务。')
+            : t('未在本机 Codex / Claude Code / Antigravity 配置文件中发现可导入的标准 MCP 服务。')));
         }
       } else {
         const list = el('div', 'plugin-import-list');
@@ -1324,23 +1341,23 @@ export function initSessionPlugins({
           checkbox.disabled = !selectable || state.scanAuthExpired || state.scanImporting;
           checkbox.addEventListener('change', () => updateImportSubmitLabel());
           const detail = el('div', 'plugin-import-detail');
-          const nameText = `${candidate.name}（来自 ${candidate.hostLabel} · ${candidate.hasPanel ? '带标准面板' : '仅工具'}）`;
+          const nameText = t('{0}（来自 {1} · {2}）', candidate.name, candidate.hostLabel, candidate.hasPanel ? t('带标准面板') : t('仅工具'));
           detail.append(el('strong', '', nameText));
           const notes = [candidate.transport.toUpperCase()];
           const refNames = [
             ...(candidate.envRefs || []),
             ...Object.values(candidate.headerRefs || {}),
           ];
-          if (refNames.length) notes.push(`凭据按环境变量引用：${refNames.join(', ')}`);
-          if (candidate.invalidReason) notes.push(`原因：${candidate.invalidReason}`);
+          if (refNames.length) notes.push(t('凭据按环境变量引用：{0}', refNames.join(', ')));
+          if (candidate.invalidReason) notes.push(t('原因：{0}', candidate.invalidReason));
           detail.append(el('div', 'plugin-row-meta', notes.join(' · ')));
           left.append(checkbox, detail);
 
           const badge = candidate.invalid
-            ? el('span', 'status bad', '配置非法，已拒绝')
+            ? el('span', 'status bad', t('配置非法，已拒绝'))
             : candidate.duplicate
-              ? el('span', 'status', '已存在，自动跳过')
-              : el('span', 'status good', '可导入');
+              ? el('span', 'status', t('已存在，自动跳过'))
+              : el('span', 'status good', t('可导入'));
           label.append(left, badge);
           list.append(label);
         }
@@ -1349,16 +1366,16 @@ export function initSessionPlugins({
     }
 
     const actions = el('div', 'dialog-actions');
-    const rescanBtn = el('button', 'button secondary', '重新扫描');
+    const rescanBtn = el('button', 'button secondary', t('重新扫描'));
     rescanBtn.type = 'button';
     rescanBtn.disabled = state.scanLoading || state.scanImporting;
     rescanBtn.addEventListener('click', () => scanLocalCandidates());
 
-    const cancelBtn = el('button', 'button secondary', '取消');
+    const cancelBtn = el('button', 'button secondary', t('取消'));
     cancelBtn.type = 'button';
     cancelBtn.addEventListener('click', () => dialog.close());
 
-    const submitBtn = el('button', 'button primary', '导入选中的 0 个插件');
+    const submitBtn = el('button', 'button primary', t('导入选中的 {0} 个插件', 0));
     submitBtn.type = 'button';
     submitBtn.id = 'plugin-import-submit';
     submitBtn.addEventListener('click', () => importSelectedPlugins());
@@ -1377,7 +1394,7 @@ export function initSessionPlugins({
     const submitBtn = importDialog?.querySelector('#plugin-import-submit');
     if (!submitBtn) return;
     const count = selectedImportKeys().length;
-    submitBtn.textContent = state.scanImporting ? '正在导入…' : `导入选中的 ${count} 个插件`;
+    submitBtn.textContent = state.scanImporting ? t('正在导入…') : t('导入选中的 {0} 个插件', count);
     submitBtn.disabled = state.scanLoading || state.scanImporting || state.scanAuthExpired || count === 0;
   }
 
@@ -1393,9 +1410,9 @@ export function initSessionPlugins({
     } catch (error) {
       if (error?.status === 401) {
         state.scanAuthExpired = true;
-        state.scanError = AUTH_EXPIRED_MESSAGE;
+        state.scanError = t(AUTH_EXPIRED_MESSAGE);
       } else {
-        state.scanError = `扫描失败：${error.message}`;
+        state.scanError = t('扫描失败：{0}', error.message);
       }
     } finally {
       state.scanLoading = false;
@@ -1420,9 +1437,9 @@ export function initSessionPlugins({
         method: 'POST',
         body: JSON.stringify({ candidateKeys }),
       });
-      const parts = [`已导入 ${res.imported?.length || 0} 个标准插件`];
-      if (res.skipped?.length) parts.push(`跳过重复 ${res.skipped.length} 个`);
-      if (res.rejected?.length) parts.push(`拒绝非法 ${res.rejected.length} 个`);
+      const parts = [t('已导入 {0} 个标准插件', res.imported?.length || 0)];
+      if (res.skipped?.length) parts.push(t('跳过重复 {0} 个', res.skipped.length));
+      if (res.rejected?.length) parts.push(t('拒绝非法 {0} 个', res.rejected.length));
       toast(parts.join(' · '));
       importDialog?.close();
       state.scanImporting = false;
@@ -1439,9 +1456,9 @@ export function initSessionPlugins({
       state.scanImporting = false;
       if (error?.status === 401) {
         state.scanAuthExpired = true;
-        state.scanError = AUTH_EXPIRED_MESSAGE;
+        state.scanError = t(AUTH_EXPIRED_MESSAGE);
       } else {
-        state.scanError = `导入失败：${error.message}`;
+        state.scanError = t('导入失败：{0}', error.message);
       }
       renderImportDialog();
     }
@@ -1461,17 +1478,17 @@ export function initSessionPlugins({
     if (deviceMode) return;
     const dialog = ensureAddDialog();
     const heading = el('div', 'dialog-heading');
-    const title = el('h2', '', '添加标准 MCP 插件');
+    const title = el('h2', '', t('添加标准 MCP 插件'));
     title.id = 'plugin-add-title';
     const headingText = el('div');
     headingText.append(
       el('p', 'eyebrow', 'ADD MCP PLUGIN'),
       title,
-      el('p', 'subtle', '支持 stdio 本地进程与 Streamable HTTP；敏感凭据仅填环境变量名（引用），不保存明文。'),
+      el('p', 'subtle', t('支持 stdio 本地进程与 Streamable HTTP；敏感凭据仅填环境变量名（引用），不保存明文。')),
     );
     const closeX = el('button', 'icon-button', '×');
     closeX.type = 'button';
-    closeX.setAttribute('aria-label', '关闭');
+    closeX.setAttribute('aria-label', getLang() === 'en' ? 'Close' : t('关闭'));
     closeX.addEventListener('click', () => dialog.close());
     heading.append(headingText, closeX);
 
@@ -1481,19 +1498,19 @@ export function initSessionPlugins({
       wrap.append(inputEl);
       return wrap;
     };
-    const nameInput = el('input'); nameInput.name = 'name'; nameInput.placeholder = '例如 设计画布'; nameInput.required = true;
-    const idInput = el('input'); idInput.name = 'id'; idInput.placeholder = '例如 design-canvas（可选）';
+    const nameInput = el('input'); nameInput.name = 'name'; nameInput.placeholder = t('例如 设计画布'); nameInput.required = true;
+    const idInput = el('input'); idInput.name = 'id'; idInput.placeholder = t('例如 design-canvas（可选）');
     const transportSelect = el('select'); transportSelect.name = 'transport';
-    transportSelect.append(new Option('stdio（本机命令）', 'stdio'), new Option('http（Streamable HTTP）', 'http'));
-    const commandInput = el('input'); commandInput.name = 'command'; commandInput.placeholder = '例如 npx 或 /usr/local/bin/node';
-    const argsInput = el('input'); argsInput.name = 'args'; argsInput.placeholder = '参数，空格分隔（可选）';
+    transportSelect.append(new Option(t('stdio（本机命令）'), 'stdio'), new Option(t('http（Streamable HTTP）'), 'http'));
+    const commandInput = el('input'); commandInput.name = 'command'; commandInput.placeholder = t('例如 npx 或 /usr/local/bin/node');
+    const argsInput = el('input'); argsInput.name = 'args'; argsInput.placeholder = t('参数，空格分隔（可选）');
     const urlInput = el('input'); urlInput.name = 'url'; urlInput.placeholder = 'https://mcp.example.com/rpc';
-    const panelUriInput = el('input'); panelUriInput.name = 'panelUri'; panelUriInput.placeholder = 'ui://plugin-name/panel（可选，带 MCP Apps 面板时填写）';
-    const envRefsInput = el('input'); envRefsInput.name = 'envRefs'; envRefsInput.placeholder = '环境变量引用名，逗号分隔，如 FIGMA_TOKEN（可选）';
+    const panelUriInput = el('input'); panelUriInput.name = 'panelUri'; panelUriInput.placeholder = t('ui://plugin-name/panel（可选，带 MCP Apps 面板时填写）');
+    const envRefsInput = el('input'); envRefsInput.name = 'envRefs'; envRefsInput.placeholder = t('环境变量引用名，逗号分隔，如 FIGMA_TOKEN（可选）');
 
-    const cmdField = makeField('启动命令（stdio）', commandInput);
-    const argsField = makeField('启动参数（stdio）', argsInput);
-    const urlField = makeField('服务地址（http/https）', urlInput);
+    const cmdField = makeField(t('启动命令（stdio）'), commandInput);
+    const argsField = makeField(t('启动参数（stdio）'), argsInput);
+    const urlField = makeField(t('服务地址（http/https）'), urlInput);
     urlField.hidden = true;
 
     transportSelect.addEventListener('change', () => {
@@ -1502,30 +1519,30 @@ export function initSessionPlugins({
       argsField.hidden = isHttp;
       urlField.hidden = !isHttp;
       envRefsInput.placeholder = isHttp
-        ? '请求头凭据引用，如 GITHUB_TOKEN 或 X-Api-Key=API_KEY（可选）'
-        : '环境变量引用名，逗号分隔，如 FIGMA_TOKEN（可选）';
+        ? t('请求头凭据引用，如 GITHUB_TOKEN 或 X-Api-Key=API_KEY（可选）')
+        : t('环境变量引用名，逗号分隔，如 FIGMA_TOKEN（可选）');
     });
 
     const errBox = el('div', 'dialog-error');
     errBox.hidden = true;
 
     const actions = el('div', 'dialog-actions');
-    const cancelBtn = el('button', 'button secondary', '取消');
+    const cancelBtn = el('button', 'button secondary', t('取消'));
     cancelBtn.type = 'button';
     cancelBtn.addEventListener('click', () => dialog.close());
-    const saveBtn = el('button', 'button primary', '保存插件');
+    const saveBtn = el('button', 'button primary', t('保存插件'));
     saveBtn.type = 'submit';
     actions.append(cancelBtn, saveBtn);
 
     form.append(
-      makeField('插件名称', nameInput),
-      makeField('插件 ID', idInput),
-      makeField('传输方式', transportSelect),
+      makeField(t('插件名称'), nameInput),
+      makeField(t('插件 ID'), idInput),
+      makeField(t('传输方式'), transportSelect),
       cmdField,
       argsField,
       urlField,
-      makeField('MCP Apps 面板 URI（可选）', panelUriInput),
-      makeField('凭据环境变量引用（不保存明文）', envRefsInput),
+      makeField(t('MCP Apps 面板 URI（可选）'), panelUriInput),
+      makeField(t('凭据环境变量引用（不保存明文）'), envRefsInput),
       errBox,
       actions,
     );
@@ -1566,7 +1583,7 @@ export function initSessionPlugins({
           body: JSON.stringify(payload),
         });
         state.plugins = [...state.plugins, res.plugin];
-        toast(`已添加插件「${res.plugin.name}」`);
+        toast(t('已添加插件「{0}」', res.plugin.name));
         dialog.close();
         state.open = true;
         state.mode = 'list';
@@ -1585,6 +1602,7 @@ export function initSessionPlugins({
     nameInput.focus();
   }
 
+  onLangChange(() => { ensureHeaderEntry(); syncTriggerButtons(); if (state.open) renderPane(); syncOpenSettingsDialog(); });
   return {
     load: loadPlugins,
     attachComposerButton,

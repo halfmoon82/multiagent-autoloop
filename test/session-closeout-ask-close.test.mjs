@@ -193,4 +193,36 @@ test('关闭/归档会话的二次确认文案：空闲说明可再查看，运�
   assert.match(web.closeSessionConfirmText({ status: 'running' }), /正在运行的一轮会被立即停止/);
   assert.match(web.closeSessionConfirmText({ status: 'running', hubSubject: 'scheduling:x' }), /中台正在跑的这一轮会继续/);
   assert.match(web.CLOSEOUT_CONFIRM_TEXT, /确认关闭本会话/);
+  const { setLang, t: translate } = await import('../public/i18n.mjs');
+  const storage = globalThis.localStorage;
+  const document = globalThis.document;
+  globalThis.localStorage = { setItem() {} };
+  globalThis.document = { documentElement: {} };
+  try {
+    setLang('en');
+    assert.match(web.closeSessionConfirmText({ status: 'running' }), /current turn will be stopped immediately/);
+    assert.match(web.closeSessionConfirmText({ status: 'running', hubSubject: 'scheduling:x' }), /current turn on the hub will continue/);
+    assert.match(translate(web.CLOSEOUT_CONFIRM_TEXT), /Close this session/);
+  } finally { setLang('zh'); globalThis.localStorage = storage; globalThis.document = document; }
+});
+
+test('收口卡在网页和 App 中切换英文并保留原始错误', async () => {
+  const web = await import('../public/views.mjs');
+  const app = await import('../mobile/app/www/pages/sessions.mjs');
+  const { setLang } = await import('../public/i18n.mjs');
+  const storage = globalThis.localStorage;
+  const doc = globalThis.document;
+  globalThis.localStorage = { setItem() {} };
+  globalThis.document = { documentElement: {} };
+  try {
+    setLang('en');
+    for (const text of [web.CLOSEOUT_ASK_TEXT, app.CLOSEOUT_ASK_TEXT]) {
+      assert.match(text.title, /close this session/i);
+      assert.match(text.failed('原始错误'), /Couldn't close the session: 原始错误/);
+    }
+  } finally {
+    setLang('zh');
+    globalThis.localStorage = storage;
+    globalThis.document = doc;
+  }
 });

@@ -4,6 +4,7 @@
 import { renderIcons } from '../icons.mjs';
 import { copyText, fetchWithTimeout, createInflightGate, attachForegroundResume, OFFLINE_GRACE_MS } from '../shell.mjs';
 import { looksLikeDispatchPrompt, DISPATCH_PRESELECT_HINT } from './dispatch-prompt.mjs';
+import { t, i18nTable, getLang, onLangChange } from '../i18n.mjs';
 
 const loadViewModel = typeof window === 'undefined'
   ? () => Promise.resolve(null)
@@ -168,9 +169,9 @@ export const AGENTS_OPTION_TEXT = Object.freeze({
 
 export function validateProjectName(name) {
   const text = String(name ?? '');
-  if (!text) return { ok: false, reason: 'empty', message: '输入名称后预览将创建的路径' };
+  if (!text) return { ok: false, reason: 'empty', message: t('输入名称后预览将创建的路径') };
   if (text.length > PROJECT_NAME_MAX || !PROJECT_NAME_PATTERN.test(text)) {
-    return { ok: false, reason: 'invalid', message: '仅支持字母、数字与中划线，不能以中划线开头结尾（最长 100 个字符）' };
+    return { ok: false, reason: 'invalid', message: t('仅支持字母、数字与中划线，不能以中划线开头结尾（最长 100 个字符）') };
   }
   return { ok: true, reason: null, message: '' };
 }
@@ -181,8 +182,8 @@ export function previewProjectPaths(name) {
   const remote = `github.com/${PROJECT_REMOTE_OWNER}/${name}`;
   return {
     local, remote,
-    localText: `本地：${local}（git init + 初始提交）`,
-    remoteText: `远端：${remote}（私有，origin + 首推）`,
+    localText: t('本地：{0}（git init + 初始提交）', local),
+    remoteText: t('远端：{0}（私有，origin + 首推）', remote),
   };
 }
 
@@ -197,7 +198,7 @@ export async function requestProjectCreate(client, { name, remoteName, visibilit
   if (!check.ok) return { status: 'invalid', message: check.message };
   let token;
   try { token = await client.tokenStore.get(); } catch { token = null; }
-  if (typeof token !== 'string' || !token) return { status: 'network-error', message: '尚未绑定设备，请重新绑定后再操作' };
+  if (typeof token !== 'string' || !token) return { status: 'network-error', message: t('尚未绑定设备，请重新绑定后再操作') };
   const doFetch = fetchImpl || ((url, init) => globalThis.fetch(url, init));
   let response;
   try {
@@ -217,15 +218,15 @@ export async function requestProjectCreate(client, { name, remoteName, visibilit
             },
       ),
     });
-  } catch { return { status: 'network-error', message: '无法连接控制台，操作未提交，请重试' }; }
+  } catch { return { status: 'network-error', message: t('无法连接控制台，操作未提交，请重试') }; }
   let payload = {};
   try { payload = await response.json(); } catch { /* 非 JSON 响应走通用文案 */ }
   if (response.ok) {
     const project = payload?.project && payload.project.path ? { name: String(payload.project.name || clean), path: String(payload.project.path) } : null;
-    if (!project) return { status: 'network-error', message: '控制台返回的结果不完整，请刷新项目列表确认' };
+    if (!project) return { status: 'network-error', message: t('控制台返回的结果不完整，请刷新项目列表确认') };
     return { status: 'success', project, remoteUrl: payload?.remote?.url ? String(payload.remote.url) : null };
   }
-  const message = String(payload?.error || `操作失败（${response.status}），请重试`);
+  const message = String(payload?.error || t('操作失败（{0}），请重试', response.status));
   if (payload?.kind === 'validation') return { status: 'invalid', message };
   if (payload?.kind === 'wiring') {
     const project = payload.project?.path ? { name: String(payload.project.name || clean), path: String(payload.project.path) } : null;
@@ -288,8 +289,8 @@ export function resolveSessionTierControl({ kind = 'normal', platforms = [], sel
       disabled: true,
       selectedTier: '',
       xhighDisabled: true,
-      hint: '调度会话由中台规则按策略自动定档，不支持单次指定档位。',
-      options: NEW_SESSION_TIER_OPTIONS.map(item => ({ ...item, disabled: item.id === 'xhigh' })),
+      hint: t('调度会话由中台规则按策略自动定档，不支持单次指定档位。'),
+      options: NEW_SESSION_TIER_OPTIONS.map(item => ({ ...item, label: t(item.label), disabled: item.id === 'xhigh' })),
     };
   }
   const list = Array.isArray(platforms) ? platforms : [];
@@ -306,15 +307,15 @@ export function resolveSessionTierControl({ kind = 'normal', platforms = [], sel
     : (!list.length || list.some(item => Boolean(String(item?.tiers?.xhigh || '').trim())));
   const effectiveTier = !hasXhigh && validTier === 'xhigh' ? '' : validTier;
   const options = NEW_SESSION_TIER_OPTIONS.map(item => {
-    if (item.id !== 'xhigh') return { ...item, disabled: false };
-    return { ...item, label: hasXhigh ? item.label : '专家档（xhigh · 未配置）', disabled: !hasXhigh };
+    if (item.id !== 'xhigh') return { ...item, label: t(item.label), disabled: false };
+    return { ...item, label: hasXhigh ? t(item.label) : t('专家档（xhigh · 未配置）'), disabled: !hasXhigh };
   });
   let hint = '';
   if (!hasXhigh) {
-    const label = selected ? (selected.name || selected.id) : '当前默认平台';
-    hint = `${label} 未配置专家档（xhigh），已禁用专家档选项；可在「管理后台 → 平台与模型」中选填。`;
+    const label = selected ? (selected.name || selected.id) : t('当前默认平台');
+    hint = t('{0} 未配置专家档（xhigh），已禁用专家档选项；可在「管理后台 → 平台与模型」中选填。', label);
   } else if (kind === 'design') {
-    hint = '留空按管理后台默认（设计会话默认专家档，未配时回退高档）。';
+    hint = t('留空按管理后台默认（设计会话默认专家档，未配时回退高档）。');
   }
   return { disabled: false, selectedTier: effectiveTier, xhighDisabled: !hasXhigh, hint, options };
 }
@@ -323,12 +324,12 @@ export function resolveSessionTierControl({ kind = 'normal', platforms = [], sel
 export async function requestCreateSessionWithTier(client, { project, prompt, kind, platform, tier, attachments } = {}, { fetchImpl } = {}) {
   const value = String(project ?? '').trim();
   const firstTurn = String(prompt ?? '').trim();
-  if (!value || !firstTurn) throw new Error('请选择项目并输入首轮提示词');
+  if (!value || !firstTurn) throw new Error(t('请选择项目并输入首轮提示词'));
   let token;
   try { token = await client.tokenStore.get(); } catch { token = null; }
-  if (typeof token !== 'string' || !token) throw new Error('尚未绑定设备，请重新绑定后再操作');
+  if (typeof token !== 'string' || !token) throw new Error(t('尚未绑定设备，请重新绑定后再操作'));
   const url = new URL('/api/mobile/sessions', client.origin);
-  if (url.origin !== new URL(client.origin).origin) throw new Error('写操作目标不是当前控制台');
+  if (url.origin !== new URL(client.origin).origin) throw new Error(t('写操作目标不是当前控制台'));
   const body = { project: value, prompt: firstTurn };
   if (kind) body.kind = String(kind);
   if (platform) body.platform = String(platform);
@@ -342,10 +343,10 @@ export async function requestCreateSessionWithTier(client, { project, prompt, ki
       headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token },
       body: JSON.stringify(body),
     });
-  } catch { throw new Error('无法连接控制台，操作未提交，请重试'); }
+  } catch { throw new Error(t('无法连接控制台，操作未提交，请重试')); }
   let payload = {};
   try { payload = await response.json(); } catch { /* 非 JSON 响应用通用文案 */ }
-  if (!response.ok) throw new Error(String(payload?.error || `操作失败（${response.status}），请重试`));
+  if (!response.ok) throw new Error(String(payload?.error || t('操作失败（{0}），请重试', response.status)));
   return payload;
 }
 
@@ -355,22 +356,22 @@ export async function requestCreateSessionWithTier(client, { project, prompt, ki
 export const RESUME_DEFAULT_LABEL = '默认（管理后台设置）';
 export function resumePlatformOptions(platforms = [], kind = 'scheduling') {
   const tiered = kind === 'design' || kind === 'normal';
-  if (!tiered) return { disabled: true, hint: '调度会话由中台规则分派执行者，不按平台启动', options: [{ id: '', label: '中台规则分派' }] };
+  if (!tiered) return { disabled: true, hint: t('调度会话由中台规则分派执行者，不按平台启动'), options: [{ id: '', label: t('中台规则分派') }] };
   const items = (Array.isArray(platforms) ? platforms : []).filter(item => item && typeof item.id === 'string' && item.id)
-    .map(item => ({ id: item.id, label: `${item.name || item.id}${item.defaultModel ? ` · ${item.defaultModel}` : ''}${item.availability === 'unknown' ? ` · ⚠ 状态未知${item.unavailableReason ? `（${item.unavailableReason}）` : ''}，可试运行` : ''}` }));
-  return { disabled: false, hint: '', options: [{ id: '', label: RESUME_DEFAULT_LABEL }, ...items] };
+    .map(item => ({ id: item.id, label: `${item.name || item.id}${item.defaultModel ? ` · ${item.defaultModel}` : ''}${item.availability === 'unknown' ? t(' · ⚠ 状态未知{0}，可试运行', item.unavailableReason ? t('（{0}）', item.unavailableReason) : '') : ''}` }));
+  return { disabled: false, hint: '', options: [{ id: '', label: t(RESUME_DEFAULT_LABEL) }, ...items] };
 }
 
 // design:resume-no-fallback：带上所选平台调设备鉴权写路由；失败（分档未开启 / 握手失败）抛出服务端原文，
 // 不换平台重试、不回退旧平台。成功返回新会话。
 export async function requestResume(client, id, platform = '', { fetchImpl } = {}) {
   const value = String(id ?? '').trim();
-  if (!value) throw new Error('会话不存在或已失效');
+  if (!value) throw new Error(t('会话不存在或已失效'));
   let token;
   try { token = await client.tokenStore.get(); } catch { token = null; }
-  if (typeof token !== 'string' || !token) throw new Error('尚未绑定设备，请重新绑定后再操作');
+  if (typeof token !== 'string' || !token) throw new Error(t('尚未绑定设备，请重新绑定后再操作'));
   const url = new URL(`/api/mobile/sessions/${encodeURIComponent(value)}/continue`, client.origin);
-  if (url.origin !== new URL(client.origin).origin) throw new Error('写操作目标不是当前控制台');
+  if (url.origin !== new URL(client.origin).origin) throw new Error(t('写操作目标不是当前控制台'));
   const chosen = String(platform ?? '').trim();
   const doFetch = fetchImpl || ((target, init) => globalThis.fetch(target, init));
   let response;
@@ -380,10 +381,10 @@ export async function requestResume(client, id, platform = '', { fetchImpl } = {
       headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token },
       body: JSON.stringify(chosen ? { platform: chosen } : {}),
     });
-  } catch { throw new Error('无法连接控制台，操作未提交，请重试'); }
+  } catch { throw new Error(t('无法连接控制台，操作未提交，请重试')); }
   let payload = {};
   try { payload = await response.json(); } catch { /* 非 JSON 响应用通用文案 */ }
-  if (!response.ok) throw new Error(String(payload?.error || `操作失败（${response.status}），请重试`));
+  if (!response.ok) throw new Error(String(payload?.error || t('操作失败（{0}），请重试', response.status)));
   return payload;
 }
 
@@ -511,39 +512,39 @@ export function decisionCardNodes(session, onPick, drafts = new Map()) {
     const title = node('strong', { className: 'sessions-permission-title', text: decision.question || '' });
     if (decision.status === 'chosen' && decision.chosen) {
       nodes.push(node('details', { className: 'sessions-permission-card sessions-decision-card chosen', attrs: { 'data-decision': decision.id } }, [
-        node('summary', { text: '已选择 · 查看决策' }),
+        node('summary', { text: t('已选择 · 查看决策') }),
         title,
-        node('div', { className: 'sessions-decision-banner ok', text: `已选：${decision.chosen.option} · ${decision.chosen.by || '主人'} · ${decisionStamp(decision.chosen.at)}` }),
+        node('div', { className: 'sessions-decision-banner ok', text: t('已选：{0} · {1} · {2}', decision.chosen.option, decision.chosen.by || t('主人'), decisionStamp(decision.chosen.at)) }),
       ]));
       continue;
     }
     const options = (Array.isArray(decision.options) ? decision.options : []).map(option => {
-      const pick = node('button', { type: 'button', className: `sessions-design-btn${option.recommended ? ' primary' : ''}`, text: '选这个', attrs: { 'data-action': 'decision-pick', 'data-option': option.label } });
+      const pick = node('button', { type: 'button', className: `sessions-design-btn${option.recommended ? ' primary' : ''}`, text: t('选这个'), attrs: { 'data-action': 'decision-pick', 'data-option': option.label } });
       pick.addEventListener('click', event => { event?.stopPropagation?.(); onPick?.(decision.id, option.label, pick); });
       return node('div', { className: 'sessions-decision-option' }, [
         node('span', { className: 'sessions-decision-text' }, [
-          node('b', { text: `${option.label}${option.recommended ? '（推荐）' : ''}` }),
-          node('span', { text: `收益：${option.benefit}` }),
-          node('span', { text: `代价：${option.cost}` }),
+          node('b', { text: `${option.label}${option.recommended ? t('（推荐）') : ''}` }),
+          node('span', { text: t('收益：{0}', option.benefit) }),
+          node('span', { text: t('代价：{0}', option.cost) }),
         ]),
         pick,
       ]);
     });
-    const input = node('textarea', { attrs: { placeholder: '写下你的决定', maxlength: '4000', 'aria-label': '我有其他想法' } });
+    const input = node('textarea', { attrs: { placeholder: t('写下你的决定'), maxlength: '4000', 'aria-label': t('我有其他想法') } });
     input.value = drafts.get(decision.id) || '';
     input.addEventListener('input', () => drafts.set(decision.id, input.value));
-    const submit = node('button', { type: 'button', className: 'sessions-design-btn primary', text: '提交想法' });
+    const submit = node('button', { type: 'button', className: 'sessions-design-btn primary', text: t('提交想法') });
     submit.addEventListener('click', event => { event?.stopPropagation?.(); const value = input.value.trim(); if (value) onPick?.(decision.id, value, submit, true); });
     nodes.push(node('div', { className: 'sessions-permission-card sessions-decision-card', attrs: { role: 'alert', 'data-decision': decision.id } }, [
       title,
       decision.impact ? node('p', { className: 'sessions-permission-reason', text: decision.impact }) : null,
       node('div', { className: 'sessions-decision-options' }, options),
-      decision.reason ? node('p', { className: 'sessions-decision-reason', text: `推荐理由：${decision.reason}` }) : null,
-      node('div', { className: 'sessions-decision-other' }, [node('strong', { text: '我有其他想法' }), input, submit]),
+      decision.reason ? node('p', { className: 'sessions-decision-reason', text: t('推荐理由：{0}', decision.reason) }) : null,
+      node('div', { className: 'sessions-decision-other' }, [node('strong', { text: t('我有其他想法') }), input, submit]),
     ]));
   }
   for (const reject of Array.isArray(session?.decisionRejects) ? session.decisionRejects : []) {
-    nodes.push(node('div', { className: 'sessions-decision-banner bad', text: DECISION_REJECTED_TEXT, attrs: { 'data-decision-rejected': String(reject?.id ?? '') } }));
+    nodes.push(node('div', { className: 'sessions-decision-banner bad', text: t(DECISION_REJECTED_TEXT), attrs: { 'data-decision-rejected': String(reject?.id ?? '') } }));
   }
   return nodes;
 }
@@ -557,7 +558,7 @@ const decisionKeyOf = entry => JSON.stringify([(entry?.decisions || []).map(item
 export function readAttachmentFile(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error(`无法读取附件 ${file.name}`));
+    reader.onerror = () => reject(new Error(t('无法读取附件 {0}', file.name)));
     reader.onload = () => resolve({ name: file.name, type: file.type || 'application/octet-stream', size: file.size, dataBase64: String(reader.result).split(',')[1] || '' });
     reader.readAsDataURL(file);
   });
@@ -566,11 +567,11 @@ export async function collectAttachmentFiles({ files, pending, read = readAttach
   const problems = [];
   let total = pending.reduce((sum, item) => sum + (item.size || 0), 0);
   for (const file of files) {
-    if (file.size > 5 * 1024 * 1024) { problems.push(`${file.name} 超过 5MB，未添加；其他附件不受影响`); continue; }
+    if (file.size > 5 * 1024 * 1024) { problems.push(t('{0} 超过 5MB，未添加；其他附件不受影响', file.name)); continue; }
     // 合计上限与服务端 MAX_ATTACHMENT_TOTAL_BYTES 同口径（30MB）：只跳过让合计越界的这个文件。
-    if (total + file.size > 30 * 1024 * 1024) { problems.push(`${file.name} 加入后附件合计超过 30MB，未添加；其他附件不受影响`); continue; }
+    if (total + file.size > 30 * 1024 * 1024) { problems.push(t('{0} 加入后附件合计超过 30MB，未添加；其他附件不受影响', file.name)); continue; }
     try { pending.push(await read(file)); total += file.size; }
-    catch (error) { problems.push(`${error?.message || `无法读取附件 ${file.name}`}，未添加；其他附件不受影响`); }
+    catch (error) { problems.push(t('{0}，未添加；其他附件不受影响', error?.message || t('无法读取附件 {0}', file.name))); }
   }
   return problems;
 }
@@ -580,21 +581,21 @@ export const NEW_SESSION_DEFAULT_HINT = '默认普通会话。需要从完整 PR
 // 「建议改开设计会话」卡（设计稿 ②，与网页同文案）。
 // design:upgrade-card-suggest 普通会话首轮按 S1 建议升级时出卡：评分行 + 理由 + 「开设计会话」「留在本会话」。
 // design:upgrade-stay 选定后只显示结果、不再有按钮；留在本会话后不再就此提醒。新建失败如实显示原因，卡仍可再选。
-export const UPGRADE_TEXT = Object.freeze({
+export const UPGRADE_TEXT = i18nTable({
   title: '建议改开设计会话',
   open: '开设计会话', stay: '留在本会话',
   choseDesign: '已选：开设计会话',
   choseStay: '已选：留在本会话。本会话不再就此提醒。',
   closed: '已新建设计会话，并带上了本会话的摘要。本会话已自动关闭，转录保留在归档里。',
   closePending: '已新建设计会话。本会话还在运行一轮，不会被打断，这一轮结束后自动关闭。',
-  failed: reason => `没能新建设计会话：${reason}。本会话保持不变，不会关闭。`,
+  failed: reason => t('没能新建设计会话：{0}。本会话保持不变，不会关闭。', reason),
 });
 // design:closeout-ask-close-card 收口汇报全部处理完后的「收口已完成，是否关闭本会话」卡（与网页同文案）。
 // design:closeout-ask-close-keep 选保留后卡收起；design:closeout-ask-close-no-auto 关闭只由主人点出。
-export const CLOSEOUT_ASK_TEXT = Object.freeze({
+export const CLOSEOUT_ASK_TEXT = i18nTable({
   title: '收口已完成，是否关闭本会话',
   close: '关闭会话', confirmClose: '确认关闭', keep: '保留',
-  failed: reason => `没能关闭会话：${reason}。卡片保持待选，你可以稍后再点。`,
+  failed: reason => t('没能关闭会话：{0}。卡片保持待选，你可以稍后再点。', reason),
 });
 export function closeoutAskNodes(ask, onChoose) {
   if (!ask || typeof ask !== 'object' || ask.status !== 'pending') return [];
@@ -629,8 +630,8 @@ export function upgradeCardNodes(upgrade, onChoose) {
   stay.addEventListener('click', event => { event?.stopPropagation?.(); onChoose?.('stay'); });
   const nodes = [node('div', { className: 'sessions-permission-card sessions-upgrade-card', attrs: { role: 'alert', 'data-upgrade': 'pending' } }, [
     title,
-    node('p', { className: 'sessions-permission-reason', text: `S1：${upgrade.score} → 建议设计会话` }),
-    upgrade.reason ? node('p', { className: 'sessions-permission-reason', text: `理由：${upgrade.reason}` }) : null,
+    node('p', { className: 'sessions-permission-reason', text: t('S1：{0} → 建议设计会话', upgrade.score) }),
+    upgrade.reason ? node('p', { className: 'sessions-permission-reason', text: t('理由：{0}', upgrade.reason) }) : null,
     node('div', { className: 'sessions-permission-actions' }, [open, stay]),
   ])];
   if (upgrade.error) nodes.push(node('div', { className: 'sessions-decision-banner bad', text: UPGRADE_TEXT.failed(String(upgrade.error).replace(/[。.]+$/, '')) }));
@@ -772,7 +773,7 @@ export function mount(ctx) {
   const banner = node('div', { className: 'sessions-banner', attrs: { hidden: '' } }, [
     node('span', { className: 'sessions-banner-text' }),
   ]);
-  const bannerRetry = node('button', { type: 'button', className: 'sessions-retry', text: '重试' });
+  const bannerRetry = node('button', { type: 'button', className: 'sessions-retry', text: t('重试') });
   bannerRetry.addEventListener('click', () => { void reload(); });
   banner.appendChild(bannerRetry);
 
@@ -780,18 +781,18 @@ export function mount(ctx) {
   // 「管理项目」只在顶部全局入口出现（project-filter），会话页不再重复放。
   const projectCreateBtn = node('button', {
     type: 'button', className: 'sessions-project-create-btn icon-btn',
-    attrs: { 'aria-label': '新建项目', title: '新建项目', 'data-action': 'new-project' },
+    attrs: { 'aria-label': t('新建项目'), title: t('新建项目'), 'data-action': 'new-project' },
   }, [node('span', { attrs: { 'data-icon': 'plus', 'aria-hidden': 'true' } })]);
   const heading = node('div', { className: 'page-heading sessions-heading' }, [
     node('p', { className: 'eyebrow', text: 'SESSIONS' }),
-    node('h1', { className: 'page-title', text: '会话管理' }),
-    node('p', { className: 'page-subtitle', text: '对话、调度与 PRD 设计，各就其位。' }),
+    node('h1', { className: 'page-title', text: t('会话管理') }),
+    node('p', { className: 'page-subtitle', text: t('对话、调度与 PRD 设计，各就其位。') }),
     projectCreateBtn,
   ]);
-  const newButton = node('button', { type: 'button', className: 'sessions-new-btn primary-btn full-btn', text: '＋ 新建会话' });
+  const newButton = node('button', { type: 'button', className: 'sessions-new-btn primary-btn full-btn', text: t('＋ 新建会话') });
   const searchInput = node('input', {
     className: 'sessions-search',
-    attrs: { type: 'search', placeholder: '搜索会话', 'aria-label': '搜索会话' },
+    attrs: { type: 'search', placeholder: t('搜索会话'), 'aria-label': t('搜索会话') },
   });
   const searchRow = node('div', { className: 'sessions-search-box search-box' }, [
     node('span', { className: 'search-icon', attrs: { 'data-icon': 'search', 'aria-hidden': 'true' } }),
@@ -809,8 +810,8 @@ export function mount(ctx) {
   const detailTitleText = node('span', { className: 'sessions-detail-title-text' });
   const detailTitle = node('button', { className: 'sessions-detail-title', attrs: { type: 'button', 'aria-expanded': 'false', 'aria-haspopup': 'dialog' } }, [detailTitleText]);
   const titleDialogText = node('p');
-  const titleDialogClose = node('button', { type: 'button', text: '关闭' });
-  const titleDialog = node('dialog', { className: 'sessions-title-dialog', attrs: { 'aria-label': '完整会话标题' } }, [titleDialogText, titleDialogClose]);
+  const titleDialogClose = node('button', { type: 'button', text: getLang() === 'zh' ? '关闭' : t('关闭对话框') });
+  const titleDialog = node('dialog', { className: 'sessions-title-dialog', attrs: { 'aria-label': t('完整会话标题') } }, [titleDialogText, titleDialogClose]);
   detailTitle.addEventListener('click', () => {
     titleDialogText.textContent = detailTitleText.textContent;
     titleDialog.showModal();
@@ -857,12 +858,13 @@ export function mount(ctx) {
   };
   const detailMeta = node('span', { className: 'sessions-detail-meta' });
   const detailPrompt = node('button', { type: 'button', className: 'sessions-detail-prompt', attrs: { hidden: '' } });
+  const artifactsLabel = node('span', { text: t('产物') });
   const artifactsBtn = node('button', { type: 'button', className: 'sessions-artifacts-btn' }, [
     node('span', { attrs: { 'data-icon': 'file', 'aria-hidden': 'true' } }),
-    node('span', { text: '产物' }),
+    artifactsLabel,
   ]);
-  const pluginEntry = node('button', { className: 'sessions-plugin-entry', text: '🔌', attrs: { type: 'button', 'aria-label': '会话插件', title: '会话插件', hidden: '' } });
-  const detailBack = node('button', { type: 'button', className: 'sessions-back icon-btn', attrs: { 'aria-label': '返回会话列表' } }, [
+  const pluginEntry = node('button', { className: 'sessions-plugin-entry', text: '🔌', attrs: { type: 'button', 'aria-label': t('会话插件'), title: t('会话插件'), hidden: '' } });
+  const detailBack = node('button', { type: 'button', className: 'sessions-back icon-btn', attrs: { 'aria-label': t('返回会话列表') } }, [
     node('span', { attrs: { 'data-icon': 'back', 'aria-hidden': 'true' } }),
   ]);
   const detailHero = node('div', { className: 'sessions-detail-hero' }, [
@@ -872,7 +874,7 @@ export function mount(ctx) {
   ]);
   const detailContextText = node('span', { className: 'sessions-context-text' });
   const detailContext = node('div', { className: 'sessions-context-bar' }, [detailContextText]);
-  const infoToggle = node('button', { type: 'button', className: 'sessions-info-toggle', text: '会话详情', attrs: { 'aria-expanded': 'false' } });
+  const infoToggle = node('button', { type: 'button', className: 'sessions-info-toggle', text: t('会话详情'), attrs: { 'aria-expanded': 'false' } });
   const queueToggle = node('button', { type: 'button', className: 'sessions-queue-toggle', attrs: { 'aria-expanded': 'false' } });
   const missionToggle = node('button', { type: 'button', className: 'sessions-mission-toggle mission-drawer-trigger', text: '主线 (0/0) ▾', attrs: { type: 'button', 'aria-expanded': 'false', 'data-mission-action': 'toggle-drawer' } });
   const sessionTools = node('div', { className: 'sessions-tools' }, [infoToggle, queueToggle, missionToggle]);
@@ -897,28 +899,28 @@ export function mount(ctx) {
   const runStatus = node('div', { className: 'sessions-run-status', attrs: { role: 'status', 'data-run-status': 'idle', hidden: '' } }, [
     runStatusPill, runStatusActivity, runStatusElapsed,
   ]);
-  const backBottom = node('button', { type: 'button', className: 'sessions-back-bottom', text: '回到底部 ↓', attrs: { hidden: '' } });
+  const backBottom = node('button', { type: 'button', className: 'sessions-back-bottom', text: t('回到底部 ↓'), attrs: { hidden: '' } });
   const composerInput = node('textarea', {
     className: 'sessions-composer-input',
-    attrs: { rows: '2', placeholder: '继续补充，或使用语音…', 'aria-label': '输入回答或消息', enterkeyhint: 'send' },
+    attrs: { rows: '2', placeholder: t('继续补充，或使用语音…'), 'aria-label': t('输入回答或消息'), enterkeyhint: 'send' },
   });
-  const micBtn = node('button', { type: 'button', className: 'sessions-mic mic-btn', attrs: { 'aria-label': '语音输入', hidden: '' } }, [
+  const micBtn = node('button', { type: 'button', className: 'sessions-mic mic-btn', attrs: { 'aria-label': t('语音输入'), hidden: '' } }, [
     node('span', { attrs: { 'data-icon': 'mic', 'aria-hidden': 'true' } }),
   ]);
-  const composerSend = node('button', { type: 'button', className: 'sessions-send send-btn', attrs: { disabled: '', 'aria-label': '发送' } }, [
+  const composerSend = node('button', { type: 'button', className: 'sessions-send send-btn', attrs: { disabled: '', 'aria-label': t('发送') } }, [
     node('span', { attrs: { 'data-icon': 'send', 'aria-hidden': 'true' } }),
   ]);
   // 打断（设计稿 ② G/H，与网页同一套）：输入为空 = 纯停止；有内容 = 停止当前轮并立即发送。
-  const steerBtn = node('button', { type: 'button', className: 'sessions-steer-btn', text: '打断', attrs: { hidden: '', title: '输入为空：只停止当前轮；有内容：停止并立即发送', 'aria-label': '打断' } });
+  const steerBtn = node('button', { type: 'button', className: 'sessions-steer-btn', text: t('打断'), attrs: { hidden: '', title: t('输入为空：只停止当前轮；有内容：停止并立即发送'), 'aria-label': t('打断') } });
   // 运行中发送键变「排队」（设计稿 ② B）：本轮结束后自动发送。
-  const sendQueueLabel = node('span', { className: 'sessions-send-label', text: '排队', attrs: { hidden: '' } });
+  const sendQueueLabel = node('span', { className: 'sessions-send-label', text: t('排队'), attrs: { hidden: '' } });
   composerSend.appendChild(sendQueueLabel);
   // 运行中的发送口径说明只留给读屏，不再占一行可见文字（设计稿 ② B 只有状态小字一行）。
   const sendMode = node('span', { className: 'sessions-send-mode sessions-sr-only', attrs: { hidden: '' } });
   const attachmentInput = node('input', { className: 'sessions-attachment-input', attrs: { type: 'file', hidden: '', multiple: '', accept: '*/*' } });
-  const attachBtn = node('button', { type: 'button', className: 'sessions-attach-btn', attrs: { 'aria-label': '添加附件', title: '可一次多选，单个文件不超过 5MB' } }, [
+  const attachBtn = node('button', { type: 'button', className: 'sessions-attach-btn', attrs: { 'aria-label': t('添加附件'), title: t('可一次多选，单个文件不超过 5MB') } }, [
     node('span', { attrs: { 'data-icon': 'plus', 'aria-hidden': 'true' } }),
-    node('span', { className: 'sessions-attach-label', text: '添加附件' }),
+    node('span', { className: 'sessions-attach-label', text: t('添加附件') }),
   ]);
   // 待发附件芯片在输入框内、工具行之上自动换行：多少个都完整显示，不被截断（设计稿 ② D）。
   const attachmentList = node('div', { className: 'sessions-attachments' });
@@ -947,10 +949,10 @@ export function mount(ctx) {
   const contextModeText = node('p', { className: 'sessions-context-mode', attrs: { 'data-context-mode': '1' } });
   const contextHintText = node('p', { className: 'sessions-context-hint', attrs: { role: 'status', 'data-context-hint': '1', hidden: '' } });
   const contextStatusText = node('p', { className: 'sessions-context-status', attrs: { role: 'status', 'data-context-status': '1', hidden: '' } });
-  const contextCompactBtn = node('button', { type: 'button', className: 'sessions-context-compact', text: '手动压缩', attrs: { 'data-context-compact': '1' } });
+  const contextCompactBtn = node('button', { type: 'button', className: 'sessions-context-compact', text: t('手动压缩'), attrs: { 'data-context-compact': '1' } });
   const contextPopover = node('div', {
     className: 'sessions-context-popover',
-    attrs: { 'data-context-popover': '1', role: 'group', 'aria-label': '上下文用量与手动压缩', hidden: '' },
+    attrs: { 'data-context-popover': '1', role: 'group', 'aria-label': t('上下文用量与手动压缩'), hidden: '' },
   }, [contextUsageText, contextLevelText, contextModeText, contextCompactBtn, contextHintText, contextStatusText]);
   // 输入框独占上一行，加号/语音/打断/圆环/发送固定在下方独立工具行：行高恒定，不随输入框增高漂移。
   // 圆环 DOM 顺序严格紧邻发送键左侧（发送键 margin-left:auto 把「圆环+发送」整体推到行尾），
@@ -974,79 +976,87 @@ export function mount(ctx) {
     detailActions, detailContext, sessionTools, infoPanel, queuePanel, missionPanel, pendingStrip, cardNoticeEl,
   ]);
   const pluginTabs = {
-    chat: node('button', { text: '对话', attrs: { type: 'button', 'aria-pressed': 'true' } }),
-    plugin: node('button', { text: '插件', attrs: { type: 'button', 'aria-pressed': 'false' } }),
+    chat: node('button', { text: t('对话'), attrs: { type: 'button', 'aria-pressed': 'true' } }),
+    plugin: node('button', { text: t('插件'), attrs: { type: 'button', 'aria-pressed': 'false' } }),
   };
-  const pluginPager = node('div', { className: 'sessions-plugin-toggle', attrs: { role: 'group', 'aria-label': '会话页面', hidden: '' } }, Object.values(pluginTabs));
+  const pluginPager = node('div', { className: 'sessions-plugin-toggle', attrs: { role: 'group', 'aria-label': t('会话页面'), hidden: '' } }, Object.values(pluginTabs));
   detailContext.append(pluginPager);
   const chatPage = node('div', { className: 'sessions-chat-page' }, [
     detailTop, messageWindow, backBottom, queuePreview, attachmentInput, composerNote, composerRow,
   ]);
-  const pluginPanel = node('section', { className: 'sessions-plugin-panel', attrs: { 'aria-label': '插件面板', hidden: '' } });
-  const pluginContextText = node('span', { className: 'sessions-context-text', text: '插件' });
+  const pluginPanel = node('section', { className: 'sessions-plugin-panel', attrs: { 'aria-label': t('插件面板'), hidden: '' } });
+  const pluginContextText = node('span', { className: 'sessions-context-text', text: t('插件') });
   const pluginContext = node('div', { className: 'sessions-context-bar sessions-plugin-context' }, [pluginContextText]);
   const pluginPage = node('div', { className: 'sessions-plugin-page' }, [pluginContext, pluginPanel]);
   // 面板模块会替换加载/错误/iframe 内容，页头留在外面；名称取实际 iframe 的标题。
-  new MutationObserver(() => {
+  function renderPluginContext() {
     const name = pluginPanel.querySelector('iframe')?.title;
-    pluginContextText.textContent = name ? `插件 · ${name}` : '插件';
-  }).observe(pluginPanel, { childList: true });
+    pluginContextText.textContent = name ? t('插件 · {0}', name) : t('插件');
+  }
+  new MutationObserver(renderPluginContext).observe(pluginPanel, { childList: true });
   const pluginTrack = node('div', { className: 'sessions-plugin-track' }, [chatPage, pluginPage]);
   const detailView = node('section', { className: 'sessions-view', attrs: { 'data-view': 'detail', hidden: '' } }, [
     detailHero, pluginTrack,
   ]);
 
   const archiveBody = node('div', { className: 'sessions-archive-body' });
-  const archiveRestore = node('button', { type: 'button', className: 'sessions-restore primary', text: '继续调度 · 新建会话' });
-  const archiveBack = node('button', { type: 'button', className: 'sessions-back', text: '‹ 会话列表' });
+  const archiveRestore = node('button', { type: 'button', className: 'sessions-restore primary', text: t('继续调度 · 新建会话') });
+  const archiveBack = node('button', { type: 'button', className: 'sessions-back', text: t('‹ 会话列表') });
   // 已关闭会话的显式登记产物（DAG 终态报告/交付物）入口：与会话详情「产物」同一产物浏览器，按归档会话 ID 读取。
+  const archiveArtifactsLabel = node('span', { text: t('产物') });
   const archiveArtifacts = node('button', { type: 'button', className: 'sessions-artifacts-btn sessions-archive-artifacts', attrs: { hidden: '' } }, [
     node('span', { attrs: { 'data-icon': 'file', 'aria-hidden': 'true' } }),
-    node('span', { text: '产物' }),
+    archiveArtifactsLabel,
   ]);
   // design:resume-platform-dropdown：「继续调度」旁的平台下拉。
-  const archivePlatform = node('select', { className: 'sessions-project-select sessions-resume-platform', attrs: { 'aria-label': '继续调度的平台' } });
+  const archivePlatform = node('select', { className: 'sessions-project-select sessions-resume-platform', attrs: { 'aria-label': t('继续调度的平台') } });
   const archiveResume = node('div', { className: 'sessions-resume-row' }, [archivePlatform, archiveRestore]);
   const archiveView = node('section', { className: 'sessions-view', attrs: { 'data-view': 'archive', hidden: '' } }, [
     archiveBack, archiveArtifacts, archiveBody, archiveResume,
   ]);
 
-  const newProjects = node('select', { className: 'sessions-project-select', attrs: { 'aria-label': '项目工作区' } });
+  const newProjects = node('select', { className: 'sessions-project-select', attrs: { 'aria-label': t('项目工作区') } });
   const newProjectsBox = node('div', { className: 'sessions-new-project-row' }, [newProjects]);
   const newPrompt = node('textarea', {
     className: 'sessions-new-prompt',
-    attrs: { rows: '2', placeholder: '例如：设计移动端控制台并拆解产品需求…', 'aria-label': '首轮提示词' },
+    attrs: { rows: '2', placeholder: t('例如：设计移动端控制台并拆解产品需求…'), 'aria-label': t('首轮提示词') },
   });
-  const newMic = node('button', { type: 'button', className: 'sessions-mic sessions-new-mic mic-btn', attrs: { 'aria-label': '语音输入', hidden: '' } }, [node('span', { attrs: { 'data-icon': 'mic', 'aria-hidden': 'true' } })]);
+  const newMic = node('button', { type: 'button', className: 'sessions-mic sessions-new-mic mic-btn', attrs: { 'aria-label': t('语音输入'), hidden: '' } }, [node('span', { attrs: { 'data-icon': 'mic', 'aria-hidden': 'true' } })]);
   const newPromptRow = node('div', { className: 'sessions-new-prompt-row' }, [newPrompt, newMic]);
   const newKinds = node('div', { className: 'sessions-new-kinds' });
-  const newPlatform = node('select', { className: 'sessions-project-select sessions-platform-select', attrs: { 'aria-label': '会话平台' } });
-  const newTier = node('select', { className: 'sessions-project-select sessions-tier-select', attrs: { id: 'sessions-new-tier-select', 'aria-label': '模型档位', 'data-new-session-tier': '' } });
+  const newPlatform = node('select', { className: 'sessions-project-select sessions-platform-select', attrs: { 'aria-label': t('会话平台') } });
+  const newTier = node('select', { className: 'sessions-project-select sessions-tier-select', attrs: { id: 'sessions-new-tier-select', 'aria-label': t('模型档位'), 'data-new-session-tier': '' } });
   // P2-2 可见标题（设计稿 mobile-new-session-after.jpg）：档位选择器不能只有 aria-label，须有看得见的「模型档位」。
-  const newTierLabel = node('label', { className: 'sessions-tier-label', text: '模型档位', attrs: { for: 'sessions-new-tier-select', 'data-new-session-tier-label': '' } });
+  const newTierLabel = node('label', { className: 'sessions-tier-label', text: t('模型档位'), attrs: { for: 'sessions-new-tier-select', 'data-new-session-tier-label': '' } });
   const newTierHint = node('p', { className: 'hint sessions-tier-hint', attrs: { hidden: '', 'data-new-session-tier-hint': '' } });
   const newTierBox = node('div', { className: 'sessions-tier-field' }, [newTierLabel, newTier, newTierHint]);
   const newRecommend = node('p', { className: 'hint sessions-recommend' });
   // design:newsession-attach 新建会话附件：按钮 + 芯片列表，复用 composer 同款样式与多选口径。
   // 独立 class（sessions-new-*）：与详情 composer 的同名控件区分，浏览器测试与样式互不干扰。
   const newAttachmentInput = node('input', { className: 'sessions-new-attachment-input', attrs: { type: 'file', hidden: '', multiple: '', accept: '*/*' } });
-  const newAttachBtn = node('button', { type: 'button', className: 'sessions-new-attach-btn', attrs: { 'aria-label': '添加附件', title: '可一次多选，单个文件不超过 5MB' } }, [
+  const newAttachBtn = node('button', { type: 'button', className: 'sessions-new-attach-btn', attrs: { 'aria-label': t('添加附件'), title: t('可一次多选，单个文件不超过 5MB') } }, [
     node('span', { 'aria-hidden': 'true', text: '＋' }),
-    node('span', { className: 'sessions-attach-label', text: '添加附件' }),
+    node('span', { className: 'sessions-attach-label', text: t('添加附件') }),
   ]);
   const newAttachmentList = node('div', { className: 'sessions-new-attachments sessions-attachments' });
-  const newSubmit = node('button', { type: 'button', className: 'primary sessions-new-submit', text: '创建并发送首轮' });
+  const newSubmit = node('button', { type: 'button', className: 'primary sessions-new-submit', text: t('创建并发送首轮') });
   const newView = node('section', { className: 'sessions-view', attrs: { 'data-view': 'new', hidden: '' } }, [
-    node('button', { type: 'button', className: 'sessions-back', text: '‹ 会话列表' }),
+    node('button', { type: 'button', className: 'sessions-back', text: t('‹ 会话列表') }),
     node('div', { className: 'page-heading sessions-new-heading' }, [
       node('p', { className: 'eyebrow', text: 'NEW SESSION' }),
-      node('h1', { className: 'page-title', text: '您想做什么？' }),
-      node('p', { className: 'page-subtitle', text: '默认普通会话，您也可以手动选择类型。' }),
+      node('h1', { className: 'page-title', text: t('您想做什么？') }),
+      node('p', { className: 'page-subtitle', text: t('默认普通会话，您也可以手动选择类型。') }),
     ]),
     newProjectsBox, newPlatform, newTierBox, newPromptRow, newAttachBtn, newAttachmentInput, newAttachmentList, newRecommend, newKinds, newSubmit,
   ]);
 
   // ---- 新建项目 bottom sheet（固定节点，仅更新内部文本，不整块重建） ----
+  const pcStaticText = [];
+  const pcText = (tag, className, key, attrs = {}) => {
+    const element = node(tag, { className, text: t(key), attrs });
+    pcStaticText.push([element, key]);
+    return element;
+  };
   const pcMask = node('div', { className: 'project-create-mask', attrs: { hidden: '' } });
   const pcName = node('input', { className: 'project-create-input', attrs: { type: 'text', id: 'project-create-name', placeholder: '例如 my-new-tool', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', 'aria-describedby': 'project-create-preview' } });
   const pcRepoName = node('input', { className: 'project-create-input', attrs: { type: 'text', id: 'project-create-repo-name', placeholder: '例如 my-project', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', maxlength: '100' } });
@@ -1061,39 +1071,39 @@ export function mount(ctx) {
   const pcOk = node('p', { className: 'project-create-msg project-create-ok', attrs: { hidden: '', role: 'status' } });
   const pcErr = node('p', { className: 'project-create-msg project-create-err', attrs: { hidden: '', role: 'alert' } });
   const pcRemoteLink = node('a', { className: 'project-create-link', attrs: { hidden: '', target: '_blank', rel: 'noopener noreferrer' } });
-  const pcCancel = node('button', { type: 'button', className: 'project-create-cancel', text: '取消' });
+  const pcCancel = node('button', { type: 'button', className: 'project-create-cancel', text: t('取消') });
   const pcAgents = node('input', { attrs: { type: 'checkbox', id: 'project-create-agents' } });
   const pcDeploy = node('input', { attrs: { type: 'checkbox', id: 'project-create-deploy' } });
   const pcDeployHint = node('p', { className: 'hint', text: AGENTS_OPTION_TEXT.deployOff });
   const pcDeployBox = node('div', { className: 'project-create-deploy', attrs: { hidden: '' } }, [
-    node('label', { className: 'project-create-check' }, [pcDeploy, node('span', { text: AGENTS_OPTION_TEXT.deployLabel })]),
+    node('label', { className: 'project-create-check' }, [pcDeploy, pcText('span', '', AGENTS_OPTION_TEXT.deployLabel)]),
     pcDeployHint,
   ]);
   const pcAgentsBox = node('div', { className: 'project-create-agents' }, [
-    node('label', { className: 'project-create-check' }, [pcAgents, node('span', { text: AGENTS_OPTION_TEXT.label })]),
-    node('p', { className: 'hint', text: AGENTS_OPTION_TEXT.hint }),
+    node('label', { className: 'project-create-check' }, [pcAgents, pcText('span', '', AGENTS_OPTION_TEXT.label)]),
+    pcText('p', 'hint', AGENTS_OPTION_TEXT.hint),
     pcDeployBox,
   ]);
   const pcSubmit = node('button', { type: 'button', className: 'primary project-create-submit', text: '创建项目', attrs: { disabled: '' } });
   const pcSheet = node('div', { className: 'project-create-sheet', attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-label': '新建项目', hidden: '' } }, [
-    node('h2', { className: 'project-create-title', text: '新建项目' }),
-    node('p', { className: 'hint', text: '创建本地项目并关联 GitHub 仓库。' }),
-    node('label', { className: 'project-create-label', text: '项目名称', attrs: { for: 'project-create-name' } }),
+    pcText('h2', 'project-create-title', '新建项目'),
+    pcText('p', 'hint', '创建本地项目并关联 GitHub 仓库。'),
+    pcText('label', 'project-create-label', '项目名称', { for: 'project-create-name' }),
     pcName,
-    node('label', { className: 'project-create-label', text: 'GitHub 仓库名称', attrs: { for: 'project-create-repo-name' } }),
+    pcText('label', 'project-create-label', 'GitHub 仓库名称', { for: 'project-create-repo-name' }),
     pcRepoName,
-    node('p', { className: 'hint', text: '支持英文字母、数字、点、下划线和中划线，须以字母或数字开头且不能以 .git 结尾。' }),
-    node('div', { className: 'project-create-label', text: '远端仓库可见性' }),
+    pcText('p', 'hint', '支持英文字母、数字、点、下划线和中划线，须以字母或数字开头且不能以 .git 结尾。'),
+    pcText('div', 'project-create-label', '远端仓库可见性'),
     node('div', { className: 'project-create-visibility-row' }, [
-      node('label', { className: 'project-create-check' }, [pcPrivate, node('span', { text: '私有' })]),
-      node('label', { className: 'project-create-check' }, [pcPublic, node('span', { text: '公开' })]),
+      node('label', { className: 'project-create-check' }, [pcPrivate, pcText('span', '', '私有')]),
+      node('label', { className: 'project-create-check' }, [pcPublic, pcText('span', '', '公开')]),
     ]),
-    node('p', { className: 'hint', text: '公开仓库及其内容可被任何人查看。' }),
+    pcText('p', 'hint', '公开仓库及其内容可被任何人查看。'),
     pcAgentsBox, pcPreview, pcBusy, pcOk, pcErr, pcRemoteLink,
     node('div', { className: 'project-create-actions' }, [pcCancel, pcSubmit]),
   ]);
 
-  const menuCopy = node('button', { type: 'button', text: '复制' });
+  const menuCopy = node('button', { type: 'button', text: t('复制') });
   const menu = node('div', { className: 'sessions-menu', attrs: { hidden: '' } }, [menuCopy]);
   host.replaceChildren(banner, listView, detailView, archiveView, newView, menu, pcMask, pcSheet, titleDialog);
   renderIcons(host);
@@ -1160,6 +1170,7 @@ export function mount(ctx) {
     if (name !== 'list' && typeof hooks.pushView === 'function') hooks.pushView({ type: 'sessions', view: name, ...(navId ? { id: navId } : {}) });
   };
   let archiveOpenSeq = 0;
+  let archiveDisplay = null;
   const showView = (name, { navId = null } = {}) => {
     if (name !== 'detail' && titleDialog.open) titleDialog.close();
     if (name !== 'archive') archiveOpenSeq += 1;
@@ -1177,7 +1188,10 @@ export function mount(ctx) {
     regrow();
   };
 
-  const showBanner = text => {
+  let bannerMessage = '';
+  const showBanner = message => {
+    bannerMessage = message;
+    const text = typeof message === 'function' ? message() : message;
     banner.querySelector('.sessions-banner-text').textContent = String(text || '');
     banner.hidden = !text;
   };
@@ -1233,7 +1247,8 @@ export function mount(ctx) {
     const gate = mobileGateNotice(session);
     const hard = gate?.kind === 'warn';
     const open = mobileMissionUi.open;
-    missionToggle.textContent = `主线 (${done}/${items.length})${hard && !open ? ' · 待拍板' : ''}${open ? ' ▴' : ' ▾'}`;
+    missionToggle.textContent = `${t('主线 ({0}/{1})', done, items.length)}${hard && !open ? t(' · 待拍板') : ''}${open ? ' ▴' : ' ▾'}`;
+    missionToggle.setAttribute('aria-label', t('展开/收起本会话主线目标抽屉'));
     missionToggle.setAttribute('aria-expanded', String(open));
     missionToggle.classList.toggle('active', open);
     missionToggle.classList.toggle('warn', hard && !open);
@@ -1245,9 +1260,9 @@ export function mount(ctx) {
     missionPanel.classList.toggle('paused-hard', hard);
     missionPanel.replaceChildren();
     const summary = session.missionSummary || summaryById.get(session.id);
-    const goalText = mission?.goal ? `主线目标：${mission.goal}${summary?.historyIncomplete ? '（历史不完整）' : ''}${summary?.outdated ? '（等待更新）' : ''}${summary?.status === 'error' ? '（更新失败）' : ''}`
-      : summary?.status === 'error' ? '自动归纳暂不可用' : '正在根据会话记录归纳';
-    const prText = Array.isArray(mission?.prs) && mission.prs.length ? `（PR：${mission.prs.map(p => `#${p.number} ${p.state || '?'}${p.ci ? ' ' + p.ci : ''}`).join('、')}）` : '';
+    const goalText = mission?.goal ? `${t('主线目标：{0}', mission.goal)}${summary?.historyIncomplete ? t('（历史不完整）') : ''}${summary?.outdated ? t('（等待更新）') : ''}${summary?.status === 'error' ? t('（更新失败）') : ''}`
+      : summary?.status === 'error' ? t('自动归纳暂不可用') : t('正在根据会话记录归纳');
+    const prText = Array.isArray(mission?.prs) && mission.prs.length ? t('（PR：{0}）', mission.prs.map(p => `#${p.number} ${p.state || '?'}${p.ci ? ' ' + p.ci : ''}`).join(t('、'))) : '';
     missionPanel.appendChild(node('div', { className: 'sessions-mission-goal-line', text: goalText + prText }));
     const listBox = node('div', { className: 'sessions-mission-checklist' });
     for (const item of items) {
@@ -1260,15 +1275,15 @@ export function mount(ctx) {
     missionPanel.appendChild(listBox);
 
     const authCard = node('div', { className: 'sessions-mission-bound mission-bound-auth' }, [
-      node('strong', { text: '✓ 已获授权可直接推进的范围' }),
-      node('div', { className: 'sessions-mission-bound-text', text: mission?.authorizedScope || '未填写' }),
+      node('strong', { text: t('✓ 已获授权可直接推进的范围') }),
+      node('div', { className: 'sessions-mission-bound-text', text: mission?.authorizedScope || t('未填写') }),
     ]);
     const ownerCard = node('div', { className: 'sessions-mission-bound mission-bound-owner' }, [
-      node('strong', { text: '⚑ 需主人拍板的边界' }),
-      node('div', { className: 'sessions-mission-bound-text', text: mission?.ownerBoundary || '未填写' }),
+      node('strong', { text: t('⚑ 需主人拍板的边界') }),
+      node('div', { className: 'sessions-mission-bound-text', text: mission?.ownerBoundary || t('未填写') }),
     ]);
     missionPanel.appendChild(node('div', { className: 'sessions-mission-bounds' }, [authCard, ownerCard]));
-    if (hard) missionPanel.appendChild(node('div', { className: 'sessions-mission-hard-stop', text: `已停靠等待主人查看：${gate.text}` }));
+    if (hard) missionPanel.appendChild(node('div', { className: 'sessions-mission-hard-stop', text: t('已停靠等待主人查看：{0}', gate.text) }));
   }
 
   async function syncMobileMission(sessionId, force = false) {
@@ -1296,7 +1311,7 @@ export function mount(ctx) {
       return true;
     } catch (error) {
       if (patch.autoSummary) summaryById.set(session.id, { status: 'error' });
-      showBanner(`主线保存失败：${error?.message || '请重试'}`);
+      showBanner(t('主线保存失败：{0}', error?.message || t('请重试')));
       return false;
     } finally { mobileMissionUi.saving = false; }
   }
@@ -1369,6 +1384,87 @@ export function mount(ctx) {
     const closeoutAsk = state.session ? closeoutAskNodes(decisionsFor(state.session.id).closeoutAsk, choice => void chooseUpgrade(state.session, choice)) : [];
     detailActions.replaceChildren(...(row ? [row] : []), ...permissionCards(state.session), ...decisions, ...upgrade, ...closeoutAsk);
   }
+  onLangChange(() => {
+    showBanner(bannerMessage);
+    micBtn.title = t(micBtn.hidden ? '当前未启用语音输入' : '语音输入');
+    newMic.title = micBtn.title;
+    pluginTabs.chat.textContent = t('对话');
+    pluginTabs.plugin.textContent = t('插件');
+    pluginPager.setAttribute('aria-label', t('会话页面'));
+    pluginPanel.setAttribute('aria-label', t('插件面板'));
+    renderPluginContext();
+    titleDialogClose.textContent = getLang() === 'zh' ? '关闭' : t('关闭对话框');
+    titleDialog.setAttribute('aria-label', t('完整会话标题'));
+    menuCopy.textContent = t('复制');
+    if (state.view === 'detail' && state.session) renderDetailActions();
+    if (state.view === 'new') renderNewForm();
+    if (state.view === 'list') applyFilters();
+    if (state.view === 'archive' && state.archiveRecord) renderResumePlatform(state.archiveRecord);
+    if (state.view === 'archive' && archiveDisplay) renderArchiveContent(archiveDisplay);
+    archiveBack.textContent = t('‹ 会话列表');
+    archiveRestore.textContent = t('继续调度 · 新建会话');
+    archiveArtifactsLabel.textContent = t('产物');
+    artifactsLabel.textContent = t('产物');
+    infoToggle.textContent = t('会话详情');
+    pluginEntry.setAttribute('aria-label', t('会话插件'));
+    pluginEntry.title = t('会话插件');
+    detailBack.setAttribute('aria-label', t('返回会话列表'));
+    backBottom.textContent = t('回到底部 ↓');
+    composerInput.placeholder = t('继续补充，或使用语音…');
+    composerInput.setAttribute('aria-label', t('输入回答或消息'));
+    micBtn.setAttribute('aria-label', t('语音输入'));
+    composerSend.setAttribute('aria-label', t(state.session?.busy ? '排队' : '发送'));
+    sendQueueLabel.textContent = t('排队');
+    steerBtn.textContent = t('打断');
+    steerBtn.setAttribute('aria-label', t('打断'));
+    steerBtn.title = t('输入为空：只停止当前轮；有内容：停止并立即发送');
+    attachBtn.setAttribute('aria-label', t('添加附件'));
+    attachBtn.title = t('可一次多选，单个文件不超过 5MB');
+    attachBtn.querySelector('.sessions-attach-label').textContent = t('添加附件');
+    contextPopover.setAttribute('aria-label', t('上下文用量与手动压缩'));
+    if (state.view === 'detail' && state.session) renderContextRing(state.session);
+    if (state.view === 'detail' && state.session) renderRunStatus(state.session);
+    if (state.view === 'detail' && state.session) translateQueuePanel(state.session);
+    if (state.view === 'detail' && state.session) {
+      renderMissionSection(state.session);
+      renderDetailContext(state.session);
+      renderPrompt(state.session);
+      renderAttachments();
+      translateMessageLabels();
+      translateQuestionLabels();
+    }
+    if (state.view === 'new') renderNewAttachments();
+    heading.querySelector('.page-title').textContent = t('会话管理');
+    heading.querySelector('.page-subtitle').textContent = t('对话、调度与 PRD 设计，各就其位。');
+    newButton.textContent = t('＋ 新建会话');
+    searchInput.placeholder = t('搜索会话');
+    searchInput.setAttribute('aria-label', t('搜索会话'));
+    bannerRetry.textContent = t('重试');
+    archivePlatform.setAttribute('aria-label', t('继续调度的平台'));
+    newView.querySelector('.sessions-back').textContent = t('‹ 会话列表');
+    newView.querySelector('.page-title').textContent = t('您想做什么？');
+    newView.querySelector('.page-subtitle').textContent = t('默认普通会话，您也可以手动选择类型。');
+    newProjects.setAttribute('aria-label', t('项目工作区'));
+    newPlatform.setAttribute('aria-label', t('会话平台'));
+    newPrompt.setAttribute('aria-label', t('首轮提示词'));
+    newPrompt.placeholder = t('例如：设计移动端控制台并拆解产品需求…');
+    newMic.setAttribute('aria-label', t('语音输入'));
+    newAttachBtn.setAttribute('aria-label', t('添加附件'));
+    newAttachBtn.title = t('可一次多选，单个文件不超过 5MB');
+    newAttachBtn.querySelector('.sessions-attach-label').textContent = t('添加附件');
+    newSubmit.textContent = t('创建并发送首轮');
+    newTierLabel.textContent = t('模型档位');
+    newTier.setAttribute('aria-label', t('模型档位'));
+    projectCreateBtn.setAttribute('aria-label', t('新建项目'));
+    projectCreateBtn.title = t('新建项目');
+    for (const [element, key] of pcStaticText) element.textContent = t(key);
+    pcSheet.setAttribute('aria-label', t('新建项目'));
+    pcName.placeholder = t('例如 my-new-tool');
+    pcRepoName.placeholder = t('例如 my-project');
+    pcCancel.textContent = t('取消');
+    if (!pc.busy && !pc.retryMode) pcSubmit.textContent = t('创建项目');
+    if (!pcSheet.hidden) pcRefresh();
+  });
 
   // 决策卡、设计挑战与一键派发状态：会话投影只放行既定展示字段，这里从同一次会话读取的原始响应里按 id 捕获（不多打请求）。
   const rawDecisions = new Map();
@@ -1410,16 +1506,16 @@ export function mount(ctx) {
     if (button) button.disabled = true;
     try {
       const token = await ctx.client.tokenStore.get();
-      if (typeof token !== 'string' || !token) throw new Error('尚未绑定设备，请重新绑定后再操作');
+      if (typeof token !== 'string' || !token) throw new Error(t('尚未绑定设备，请重新绑定后再操作'));
       let response;
       try {
         response = await globalThis.fetch(new URL(`/api/mobile/sessions/${encodeURIComponent(session.id)}/decisions/${encodeURIComponent(decisionId)}`, ctx.client.origin).toString(), {
           method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token }, body: JSON.stringify({ option, other }),
         });
-      } catch { throw new Error('无法连接控制台，操作未提交，请重试'); }
+      } catch { throw new Error(t('无法连接控制台，操作未提交，请重试')); }
       let payload = {};
       try { payload = await response.json(); } catch { /* 非 JSON 响应用通用文案 */ }
-      if (!response.ok) throw new Error(String(payload?.error || `操作失败（${response.status}），请重试`));
+      if (!response.ok) throw new Error(String(payload?.error || t('操作失败（{0}），请重试', response.status)));
       decisionDrafts.get(session.id)?.delete(decisionId);
       if (Array.isArray(payload?.decisions)) rawDecisions.set(session.id, { decisions: payload.decisions, decisionRejects: Array.isArray(payload.decisionRejects) ? payload.decisionRejects : [] });
       state.decisionKey = decisionKeyOf(decisionsFor(session.id));
@@ -1427,7 +1523,7 @@ export function mount(ctx) {
       showBanner('');
       renderDetailActions();
     } catch (error) {
-      showBanner(`选择失败：${error?.message || '请重试'}`);
+      showBanner(() => t('选择失败：{0}', error?.message || t('请重试')));
       renderDetailActions();
     } finally { decisionSubmitting = false; }
   }
@@ -1439,17 +1535,17 @@ export function mount(ctx) {
     detailActions.querySelectorAll?.('[data-action^="upgrade-"],[data-action^="closeout-"]')?.forEach?.(item => { item.disabled = true; });
     try {
       const token = await ctx.client.tokenStore.get();
-      if (typeof token !== 'string' || !token) throw new Error('尚未绑定设备，请重新绑定后再操作');
+      if (typeof token !== 'string' || !token) throw new Error(t('尚未绑定设备，请重新绑定后再操作'));
       let response;
       try {
         response = await globalThis.fetch(new URL(`/api/mobile/sessions/${encodeURIComponent(session.id)}/upgrade`, ctx.client.origin).toString(), {
           method: 'POST', headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token }, body: JSON.stringify({ choice }),
         });
-      } catch { throw new Error('无法连接控制台，操作未提交，请重试'); }
+      } catch { throw new Error(t('无法连接控制台，操作未提交，请重试')); }
       let payload = {};
       try { payload = await response.json(); } catch { /* 非 JSON 响应用通用文案 */ }
       if (!response.ok) {
-        const reason = String(payload?.error || `操作失败（${response.status}）`);
+        const reason = String(payload?.error || t('操作失败（{0}）', response.status));
         const entry = decisionsFor(session.id);
         if (choice.startsWith('closeout-')) { if (entry.closeoutAsk) rawDecisions.set(session.id, { ...entry, closeoutAsk: { ...entry.closeoutAsk, error: reason } }); }
         else if (entry.upgrade) rawDecisions.set(session.id, { ...entry, upgrade: { ...entry.upgrade, error: reason } });
@@ -1460,14 +1556,14 @@ export function mount(ctx) {
         rawDecisions.set(session.id, { ...entry, closeoutAsk: payload?.origin?.closeoutAsk || null });
         state.decisionKey = decisionKeyOf(decisionsFor(session.id));
         ctx.hooks?.haptic?.success?.();
-        if (choice === 'closeout-close') { showBanner('会话已关闭，转录保留在归档里。'); showView('list'); await reload(); return; }
+        if (choice === 'closeout-close') { showBanner(() => t('会话已关闭，转录保留在归档里。')); showView('list'); await reload(); return; }
         showBanner(''); renderDetailActions(); return;
       }
       if (payload?.origin?.upgrade) rawDecisions.set(session.id, { ...entry, upgrade: payload.origin.upgrade });
       state.decisionKey = decisionKeyOf(decisionsFor(session.id));
       ctx.hooks?.haptic?.success?.();
       if (choice === 'design' && payload?.session) {
-        showBanner(payload.originClosed ? UPGRADE_TEXT.closed : payload.closePending ? UPGRADE_TEXT.closePending : `已新建设计会话，并带上了本会话的摘要。本会话没能自动关闭（${payload.closeError || '原因未知'}），可以手动关闭。`);
+        showBanner(() => payload.originClosed ? UPGRADE_TEXT.closed : payload.closePending ? UPGRADE_TEXT.closePending : t('已新建设计会话，并带上了本会话的摘要。本会话没能自动关闭（{0}），可以手动关闭。', payload.closeError || t('原因未知')));
         showView('list');
         await reload();
         return;
@@ -1475,7 +1571,7 @@ export function mount(ctx) {
       showBanner('');
       renderDetailActions();
     } catch (error) {
-      showBanner(`没能完成：${error?.message || '请重试'}`);
+      showBanner(() => t('没能完成：{0}', error?.message || t('请重试')));
       renderDetailActions();
     }
   }
@@ -1488,12 +1584,12 @@ export function mount(ctx) {
         event.stopPropagation();
         void answerPermission(session, request.id, choice, card);
       });
-      const allow = node('button', { type: 'button', className: 'sessions-design-btn primary', text: '允许一次', attrs: { 'data-action': 'permission-allow' } });
-      const always = request.canAlways ? node('button', { type: 'button', className: 'sessions-design-btn', text: '始终允许', attrs: { 'data-action': 'permission-always' } }) : null;
-      const reject = node('button', { type: 'button', className: 'sessions-design-btn', text: '拒绝', attrs: { 'data-action': 'permission-reject' } });
+      const allow = node('button', { type: 'button', className: 'sessions-design-btn primary', text: t('允许一次'), attrs: { 'data-action': 'permission-allow' } });
+      const always = request.canAlways ? node('button', { type: 'button', className: 'sessions-design-btn', text: t('始终允许'), attrs: { 'data-action': 'permission-always' } }) : null;
+      const reject = node('button', { type: 'button', className: 'sessions-design-btn', text: t('拒绝'), attrs: { 'data-action': 'permission-reject' } });
       const card = node('div', { className: 'sessions-permission-card', attrs: { role: 'alert', 'data-permission': request.id } }, [
-        node('strong', { className: 'sessions-permission-title', text: '需要您确认' }),
-        node('p', { className: 'sessions-permission-reason', text: request.reason || '这个操作需要您决定' }),
+        node('strong', { className: 'sessions-permission-title', text: t('需要您确认') }),
+        node('p', { className: 'sessions-permission-reason', text: request.reason || t('这个操作需要您决定') }),
         detail ? node('pre', { className: 'sessions-permission-detail', text: detail }) : null,
         node('div', { className: 'sessions-permission-actions' }, [allow, always, reject].filter(Boolean)),
       ]);
@@ -1516,7 +1612,7 @@ export function mount(ctx) {
       ctx.hooks?.notify?.refresh?.({ force: true });
     } catch (error) {
       card.querySelectorAll('button').forEach(button => { button.disabled = false; });
-      showBanner(`答复失败：${error?.message || '请重试'}`);
+      showBanner(() => t('答复失败：{0}', error?.message || t('请重试')));
     }
   }
 
@@ -1544,14 +1640,17 @@ export function mount(ctx) {
       if (action.id === 'design-challenge' && challengePhase === 'early-wish' && action.status === 'ready') {
         action = { ...action, label: '🚀 启动 100 倍破框挑战（早期愿景）' };
       }
+      if (action.id === 'design-challenge' && action.status === 'running') {
+        action = { ...action, label: t('设计挑战运行中（第 {0}/{1} 轮）…', challenge?.round || 1, challenge?.maxRounds || 2) };
+      }
       if (action.id === 'dispatch-plan' && deliveryPending && action.state !== 'dispatching') {
         action = {
           ...action,
-          label: existingRunId ? `补投调度会话（${existingRunId}）` : '补投调度会话',
+          label: existingRunId ? t('补投调度会话（{0}）', existingRunId) : t('补投调度会话'),
           color: 'green',
           state: 'delivery-pending',
           disabled: false,
-          reason: dispatch?.reason || `已建链 ${existingRunId}，点击幂等补投启动通知`,
+          reason: dispatch?.reason || t('已建链 {0}，点击幂等补投启动通知', existingRunId),
         };
       }
       const extraCls = (action.id === 'design-challenge' || action.id === 'dispatch-plan')
@@ -1576,7 +1675,7 @@ export function mount(ctx) {
         type: 'button',
         className: `sessions-design-btn${extraCls}`,
         attrs,
-        text: action.label,
+        text: t(action.label),
       });
       if (action.disabled) button.disabled = true;
       if (action.id === 'dispatch-plan' && action.state === 'dispatching') button.style.opacity = '0.6';
@@ -1600,7 +1699,7 @@ export function mount(ctx) {
       const planLine = node('div', {
         className: 'sessions-challenge-reason',
         attrs: { 'data-dispatch-plan-id': dispatch.planId },
-        text: `目标计划：${dispatch.planId}${existingRunId ? ` · 已建链 ${existingRunId}` : ''}`,
+        text: t('目标计划：{0}{1}', dispatch.planId, existingRunId ? ` · ${t('已建链 {0}', existingRunId)}` : ''),
       });
       planLine.style.margin = '3px 0 0';
       planLine.style.fontSize = '10.5px';
@@ -1612,21 +1711,21 @@ export function mount(ctx) {
         banner = node('div', { className: 'sessions-challenge-reason', attrs: { 'data-dispatch-banner': session.id, 'data-dispatch-state': dispatchAction.state }, text: dispatchAction.reason });
         banner.style.color = '#8a5a00';
       } else if (dispatchAction.state === 'delivery-pending') {
-        banner = node('div', { className: 'sessions-challenge-reason', attrs: { 'data-dispatch-banner': session.id, 'data-dispatch-state': dispatchAction.state }, text: dispatchAction.reason || `已建链 ${existingRunId}，启动通知待补投` });
+        banner = node('div', { className: 'sessions-challenge-reason', attrs: { 'data-dispatch-banner': session.id, 'data-dispatch-state': dispatchAction.state }, text: dispatch?.reason || t('已建链 {0}，点击幂等补投启动通知', existingRunId) });
         banner.style.color = '#8a5a00';
       } else if (dispatchAction.state === 'dispatch-green' && dispatchAction.hint) {
         banner = node('div', { className: 'sessions-challenge-reason', attrs: { 'data-dispatch-banner': session.id, 'data-dispatch-state': dispatchAction.state }, text: dispatchAction.hint });
         banner.style.color = '#0a7d32';
       } else if (dispatchAction.state === 'dispatched') {
-        const label = dispatchAction.targetSessionTitle || (dispatchAction.targetSessionId ? dispatchAction.targetSessionId.slice(0, 8) : '调度会话');
-        const children = [node('span', { text: `计划已交给调度会话「${label}」${existingRunId ? ` · ${existingRunId}` : ''}` })];
+        const label = dispatchAction.targetSessionTitle || (dispatchAction.targetSessionId ? dispatchAction.targetSessionId.slice(0, 8) : t('调度会话'));
+        const children = [node('span', { text: t('计划已交给调度会话「{0}」{1}', label, existingRunId ? ` · ${existingRunId}` : '') })];
         if (dispatchAction.targetSessionId) {
           children.push(node('span', { text: ' · ' }));
           const jump = node('button', {
             type: 'button',
             className: 'sessions-design-btn',
             attrs: { 'data-action': 'open-dispatched-session', 'data-target-session': dispatchAction.targetSessionId },
-            text: '打开调度会话',
+            text: t('打开调度会话'),
           });
           jump.style.padding = '1px 6px';
           jump.style.fontSize = '11px';
@@ -1640,7 +1739,7 @@ export function mount(ctx) {
         banner = node('div', { className: 'sessions-challenge-reason', attrs: { 'data-dispatch-banner': session.id, 'data-dispatch-state': dispatchAction.state } }, children);
         banner.style.color = '#0a7d32';
       } else if (dispatchAction.state === 'dispatch-failed' && dispatchAction.error) {
-        banner = node('div', { className: 'sessions-challenge-reason', attrs: { 'data-dispatch-banner': session.id, 'data-dispatch-state': dispatchAction.state }, text: `没派出去：${dispatchAction.error}` });
+        banner = node('div', { className: 'sessions-challenge-reason', attrs: { 'data-dispatch-banner': session.id, 'data-dispatch-state': dispatchAction.state }, text: t('没派出去：{0}', dispatchAction.error) });
         banner.style.color = '#b00020';
       }
       if (banner) {
@@ -1699,7 +1798,7 @@ export function mount(ctx) {
       state.decisionKey = decisionKeyOf(decisionsFor(session.id));
       if (data?.deliveryPending || data?.ok === false) {
         dispatchUiMap.set(session.id, { dispatching: false, error: '' });
-        showBanner(`DAG 已建链（${data?.runId || '在途'}），请点「补投调度会话」一键恢复投递。`);
+        showBanner(() => t('DAG 已建链（{0}），请点「补投调度会话」一键恢复投递。', data?.runId || t('在途')));
       } else {
         dispatchUiMap.delete(session.id);
         ctx.hooks?.haptic?.success?.();
@@ -1725,7 +1824,7 @@ export function mount(ctx) {
     if (target) {
       await openSession(target);
     } else {
-      showBanner('未找到对应的进行中调度会话，可能已归档。');
+      showBanner(() => t('未找到对应的进行中调度会话，可能已归档。'));
     }
   }
 
@@ -1747,12 +1846,12 @@ export function mount(ctx) {
       if (!response.ok) throw new Error(data.error || `启动设计挑战失败（${response.status}）`);
       const entry = decisionsFor(session.id);
       if (data.designChallenge) rawDecisions.set(session.id, { ...entry, designChallenge: data.designChallenge });
-      showBanner('已启动只读设计挑战，完成后结论将自动回传本会话。');
+      showBanner(() => t('已启动只读设计挑战，完成后结论将自动回传本会话。'));
       ctx.hooks?.haptic?.success?.();
       applyFilters();
       if (state.view === 'detail' && state.session?.id === session.id) renderDetailActions();
     } catch (error) {
-      showBanner(`启动设计挑战失败：${error?.message || '请重试'}`);
+      showBanner(() => t('启动设计挑战失败：{0}', error?.message || t('请重试')));
       button.disabled = false;
     }
   }
@@ -1780,7 +1879,7 @@ export function mount(ctx) {
       if (state.view === 'detail' && state.session?.id === session.id) renderDetailActions();
       if (entry.designDispatch) void (state.view === 'detail' ? refreshDetail({ force: true }) : load({ quiet: true }));
     } catch (error) {
-      showBanner(`放行落盘失败：${error?.message || '请重试'}`);
+      showBanner(() => t('放行落盘失败：{0}', error?.message || t('请重试')));
       button.disabled = false;
     }
   }
@@ -1791,24 +1890,30 @@ export function mount(ctx) {
   // 列表是否正被主人操作：有展开的左滑行、处于二次确认态、或手指还按在某行上。供自动刷新判断是否让路。
   const listInteractionBusy = () => Boolean(openSwipeRow) || activeRowGestures > 0
     || Boolean(listBox?.querySelector?.('.sessions-close-action[data-confirm="1"]'));
+  const sessionStatusText = item => {
+    const labels = { initializing: '初始化中', running: '运行中', idle: '待命', error: '异常', unknown: '待复核', closing: '关闭中', closed: '会话已关闭' };
+    if (item.status === 'closed' && getLang() === 'zh') return '已关闭';
+    return labels[item.status] ? t(labels[item.status]) : (item.statusLabel || t('状态未知'));
+  };
+  const closeSessionLabel = () => getLang() === 'zh' ? '关闭' : t('关闭会话');
   function sessionItem(item) {
     const swipe = smodel.createRowSwipe();
     const status = item.status === 'running' ? 'active' : (item.status === 'idle' ? 'done' : 'neutral');
     const box = node('button', { type: 'button', className: 'sessions-item session-item', attrs: { 'data-session-id': item.id } }, [
       node('div', { className: 'item-top' }, [
-        node('strong', { className: 'item-title', text: item.title || '会话' }),
-        node('span', { className: 'status-chip', attrs: { 'data-status': status }, text: item.statusLabel || '状态未知' }),
+        node('strong', { className: 'item-title', text: item.title || t('会话') }),
+        node('span', { className: 'status-chip', attrs: { 'data-status': status }, text: sessionStatusText(item) }),
       ]),
-      node('span', { className: 'item-subtitle', text: [item.projectLabel, item.kindLabel].filter(Boolean).join(' · ') }),
-      node('span', { className: 'item-description', text: [item.updatedLabel, item.queuedCount ? `${item.queuedCount} 条排队消息` : ''].filter(Boolean).join(' · ') }),
+      node('span', { className: 'item-subtitle', text: [item.projectLabel, item.kindLabel && t(item.kindLabel)].filter(Boolean).join(' · ') }),
+      node('span', { className: 'item-description', text: [item.updatedLabel, item.queuedCount ? t('{0} 条排队消息', item.queuedCount) : ''].filter(Boolean).join(' · ') }),
     ]);
-    const closeBtn = node('button', { type: 'button', className: 'sessions-close-action', text: '关闭', attrs: { 'data-action': 'close-session', 'data-session-id': item.id, 'aria-label': '关闭会话' } });
+    const closeBtn = node('button', { type: 'button', className: 'sessions-close-action', text: closeSessionLabel(), attrs: { 'data-action': 'close-session', 'data-session-id': item.id, 'aria-label': t('关闭会话') } });
     const track = node('div', { className: 'sessions-swipe-track' }, [box]);
     const row = node('div', { className: 'sessions-swipe-row', attrs: { 'data-swipe-row': item.id } }, [closeBtn, track]);
     const errorLine = node('p', { className: 'status error', attrs: { hidden: '' } });
     const setOffset = (px, animate) => { track.style.transition = animate ? 'transform 160ms ease-out' : 'none'; track.style.transform = px ? `translateX(${px}px)` : ''; };
     const closeConfirm = smodel.createCloseConfirm();
-    const resetConfirm = () => { closeConfirm.reset(); closeBtn.textContent = closeConfirm.label; closeBtn.dataset.confirm = '0'; };
+    const resetConfirm = () => { closeConfirm.reset(); closeBtn.textContent = closeSessionLabel(); closeBtn.dataset.confirm = '0'; };
     resetConfirm();
     const collapse = () => { swipe.close(); setOffset(0, true); resetConfirm(); row.classList.remove('open'); if (openSwipeRow === collapse) openSwipeRow = null; };
     if (item.closeError) { errorLine.textContent = item.closeError; errorLine.hidden = false; }
@@ -1863,7 +1968,7 @@ export function mount(ctx) {
       if (closeBtn.disabled) return;
       // 二次确认：第一次点「关闭」只进入确认态（按钮变「确认关闭」），再点一次才提交；划走/失败回到初始态。
       const step = closeConfirm.press();
-      if (step === 'arm') { closeBtn.textContent = closeConfirm.label; closeBtn.dataset.confirm = '1'; return; }
+      if (step === 'arm') { closeBtn.textContent = t(closeConfirm.label); closeBtn.dataset.confirm = '1'; return; }
       if (step !== 'submit') return;
       void closeSessionRow(item, closeBtn, errorLine, collapse);
     });
@@ -1879,32 +1984,34 @@ export function mount(ctx) {
     const target = (state.snapshot?.sessions || []).find(entry => entry.id === item.id) || item;
     const running = Boolean(target && (target.busy === true || target.status === 'running'));
     const isHub = Boolean(target && (target.hubSubject || target.hubRunId || target.hub));
-    button.disabled = true; button.textContent = '关闭中…';
+    button.disabled = true; button.textContent = t('关闭中…');
     try {
       await write.closeSession(item.id);
       state.snapshot.sessions = (state.snapshot.sessions || []).filter(entry => entry.id !== item.id);
       if (state.snapshot.currentId === item.id) state.snapshot.currentId = state.snapshot.sessions[0]?.id || null;
       ctx.hooks?.haptic?.success?.();
-      if (running) showBanner(isHub ? '已归档，进行中的一轮会继续' : '已归档，进行中的一轮已停止');
+      if (running) showBanner(t(isHub ? '已归档，进行中的一轮会继续' : '已归档，进行中的一轮已停止'));
       applyFilters();
       void reload({ quiet: true });
     } catch (error) {
       // 失败保留列表原状并提示原因；收回操作位，允许再次尝试。
       button.disabled = false;
       collapse();
-      errorLine.textContent = `关闭失败：${error?.message || '请重试'}`;
+      errorLine.textContent = t('关闭失败：{0}', error?.message || t('请重试'));
       errorLine.hidden = false;
     }
   }
 
   function renderList(list) {
     if (!list) return;
+    const emptyReasons = new Set(['暂无会话', '暂无已归档会话', '会话数据缺失，未读取到会话列表', '归档数据缺失，未读取到已归档会话']);
+    const emptyReason = (reason, fallback) => emptyReasons.has(reason || fallback) ? t(reason || fallback) : reason;
     filters.replaceChildren(...list.kindFilter.options.map(option => {
       const chip = node('button', {
         type: 'button',
         className: `sessions-chip${option.id === list.kindFilter.selected ? ' active' : ''}`,
         attrs: { 'data-kind': option.id, 'aria-pressed': String(option.id === list.kindFilter.selected) },
-        text: `${option.label.replace('会话', '')} ${(Array.isArray(state.snapshot?.sessions) ? state.snapshot.sessions : []).filter(item => option.id === 'all' || item.kind === option.id).length}`,
+        text: `${t(option.label.replace('会话', ''))} ${(Array.isArray(state.snapshot?.sessions) ? state.snapshot.sessions : []).filter(item => option.id === 'all' || item.kind === option.id).length}`,
       });
       chip.addEventListener('click', () => { state.kind = option.id; saveContext(); applyFilters(); });
       return chip;
@@ -1915,29 +2022,29 @@ export function mount(ctx) {
 
     currentBox.replaceChildren();
     if (list.current && !list.sessions.items.some(item => item.id === list.current.id)) {
-      const open = node('button', { type: 'button', className: 'sessions-current-open', text: '进入会话 ›' });
+      const open = node('button', { type: 'button', className: 'sessions-current-open', text: t('进入会话 ›') });
       open.addEventListener('click', () => { void openSession(list.current); });
       currentBox.append(
         node('div', { className: 'sessions-current-card' }, [
-          node('span', { className: 'sessions-eyebrow', text: '当前会话' }),
-          node('strong', { text: list.current.title || '会话' }),
-          node('span', { className: 'sessions-meta', text: [list.current.projectLabel, list.current.statusLabel, list.current.kindLabel, list.current.updatedLabel].filter(Boolean).join(' · ') }),
+          node('span', { className: 'sessions-eyebrow', text: t('当前会话') }),
+          node('strong', { text: list.current.title || t('会话') }),
+          node('span', { className: 'sessions-meta', text: [list.current.projectLabel, list.current.statusLabel ? sessionStatusText(list.current) : '', list.current.kindLabel && t(list.current.kindLabel), list.current.updatedLabel].filter(Boolean).join(' · ') }),
         ]),
         open,
       );
     }
 
     listBox.replaceChildren();
-    if (list.sessions.empty) listBox.appendChild(node('p', { className: 'hint', text: list.sessions.reason || '暂无会话' }));
+    if (list.sessions.empty) listBox.appendChild(node('p', { className: 'hint', text: emptyReason(list.sessions.reason, '暂无会话') }));
     else for (const item of list.sessions.items) listBox.appendChild(sessionItem(item));
 
     const archived = list.archived;
-    archivedToggle.textContent = `已归档与历史 · ${archived.count || 0}${state.archivedExpanded ? ' ⌃' : ' ⌄'}`;
+    archivedToggle.textContent = t('已归档与历史 · {0}{1}', archived.count || 0, state.archivedExpanded ? ' ⌃' : ' ⌄');
     archivedToggle.setAttribute('aria-expanded', String(state.archivedExpanded));
     archivedBox.hidden = !state.archivedExpanded;
     archivedBox.replaceChildren();
     if (state.archivedExpanded) {
-      if (archived.empty) archivedBox.appendChild(node('p', { className: 'hint', text: archived.reason || '暂无已归档会话' }));
+      if (archived.empty) archivedBox.appendChild(node('p', { className: 'hint', text: emptyReason(archived.reason, '暂无已归档会话') }));
       else for (const record of archived.items) archivedBox.appendChild(archivedItem(record));
     }
     listView.scrollTop = state.listScroll;
@@ -2001,14 +2108,14 @@ export function mount(ctx) {
   function archivedItem(record) {
     const box = node('div', { className: 'sessions-archived-item', attrs: { 'data-archive-id': record.id } }, [
       node('strong', { text: record.title || record.shortId || String(record.id).slice(0, 8) }),
-      node('span', { className: 'sessions-meta', text: [record.projectLabel, record.kindLabel, record.endStatusLabel, `${record.transcriptCount} 条转录`].filter(Boolean).join(' · ') }),
+      node('span', { className: 'sessions-meta', text: [record.projectLabel, record.kindLabel && t(record.kindLabel), record.endStatusLabel && t(record.endStatusLabel), t('{0} 条转录', record.transcriptCount)].filter(Boolean).join(' · ') }),
     ]);
-    const view = node('button', { type: 'button', text: '查看' });
+    const view = node('button', { type: 'button', text: t('查看') });
     view.addEventListener('click', () => {
       const raw = state.rawArchives.find(item => item?.id === record.id);
       void openArchive(raw || record);
     });
-    const restore = node('button', { type: 'button', text: '继续调度' });
+    const restore = node('button', { type: 'button', text: t('继续调度') });
     restore.addEventListener('click', () => { void restoreArchive(record, restore); });
     const actions = node('div', { className: 'sessions-archived-actions' }, [view, restore]);
     if (record.restoreError) actions.appendChild(node('span', { className: 'status error', text: record.restoreError }));
@@ -2055,24 +2162,28 @@ export function mount(ctx) {
     saveContext();
   }
 
+  function renderDetailContext(session) {
+    detailContextText.textContent = t('项目 {0} · 会话上下文', session?.projectLabel || t('未识别'));
+  }
+
   function renderDetailMeta(session) {
     detailMeta.textContent = [session?.kindLabel, session?.platformLabel || session?.agent, session?.model, session?.statusLabel].filter(Boolean).join(' · ');
-    detailContextText.textContent = `项目 ${session?.projectLabel || '未识别'} · 会话上下文`;
+    renderDetailContext(session);
     renderRunStatus(session);
     renderContextRing(session);
     const queue = Array.isArray(session?.queue) ? session.queue : [];
-    queueToggle.textContent = `排队消息 ${queue.length}`;
+    queueToggle.textContent = t('排队消息 {0}', queue.length);
     queueToggle.setAttribute('aria-expanded', String(!queuePanel.hidden));
     const busy = session?.busy === true;
     steerBtn.hidden = !busy;
     sendQueueLabel.hidden = !busy;
     sendMode.hidden = !busy;
-    sendMode.textContent = '当前正在执行：默认排队；点「打断」停止当前轮，有内容会立即发送';
+    sendMode.textContent = t('当前正在执行：默认排队；点「打断」停止当前轮，有内容会立即发送');
     composerSend.classList.toggle('queue-mode', busy);
-    composerSend.setAttribute('aria-label', busy ? '排队' : '发送');
+    composerSend.setAttribute('aria-label', t(busy ? '排队' : '发送'));
     queuePreview.hidden = queue.length === 0;
     queuePreview.replaceChildren(...queue.map(item => {
-      const chip = node('button', { type: 'button', className: 'queue-chip', text: `${item.id} · ${item.text}`, attrs: { title: '打开队列管理' } });
+      const chip = node('button', { type: 'button', className: 'queue-chip', text: `${item.id} · ${item.text}`, attrs: { title: t('打开队列管理') } });
       chip.addEventListener('click', () => { queuePanel.hidden = false; queueToggle.setAttribute('aria-expanded', 'true'); });
       return chip;
     }));
@@ -2090,11 +2201,19 @@ export function mount(ctx) {
   });
   let contextCompactBusy = false;
   let contextResultNote = '';
+  let contextResultIsSuccess = false;
+
+  function contextUsageLabel(ring) {
+    return ring.percent === null
+      ? t('暂无上下文用量上报')
+      : t('已用 {0}{1} tokens（{2}%）', ring.usedText ?? '?', ring.windowText ? ` / ${ring.windowText}` : '', ring.percent);
+  }
 
   function hideContextPopover() {
     contextPopover.hidden = true;
     contextRingBtn.setAttribute('aria-expanded', 'false');
     contextResultNote = '';
+    contextResultIsSuccess = false;
     contextStatusText.hidden = true;
     contextStatusText.textContent = '';
   }
@@ -2103,16 +2222,16 @@ export function mount(ctx) {
     const ring = smodel?.buildContextRing ? smodel.buildContextRing(session) : null;
     if (!ring || ring.visible !== true) { hideContextPopover(); contextRingBtn.hidden = true; return false; }
     const compact = ring.compact || {};
-    contextUsageText.textContent = ring.usageText;
-    contextLevelText.textContent = ring.levelLabel;
+    contextUsageText.textContent = contextUsageLabel(ring);
+    contextLevelText.textContent = t(ring.levelLabel);
     contextLevelText.setAttribute('data-level', ring.level);
-    contextModeText.textContent = `压缩模式：${COMPACT_MODE_LABELS[compact.mode] || '未确定'}${compact.hint ? `。${compact.hint}` : ''}`;
+    contextModeText.textContent = t('压缩模式：{0}{1}', t(COMPACT_MODE_LABELS[compact.mode] || '未确定'), compact.hint ? t('。{0}', t(compact.hint)) : '');
     contextCompactBtn.disabled = contextCompactBusy || compact.available !== true;
-    contextCompactBtn.textContent = contextCompactBusy ? '压缩中…' : '手动压缩';
+    contextCompactBtn.textContent = t(contextCompactBusy ? '压缩中…' : '手动压缩');
     const reason = contextCompactBusy ? '' : String(compact.disabledReason || '');
-    contextHintText.textContent = reason;
+    contextHintText.textContent = reason ? t(reason) : '';
     contextHintText.hidden = !reason;
-    contextStatusText.textContent = contextResultNote;
+    contextStatusText.textContent = contextResultIsSuccess ? t('已触发压缩，用量将在下一轮刷新后更新') : contextResultNote;
     contextStatusText.hidden = !contextResultNote;
     return true;
   }
@@ -2127,7 +2246,7 @@ export function mount(ctx) {
     }
     contextRingBtn.hidden = false;
     contextRingBtn.setAttribute('data-level', ring.level);
-    contextRingBtn.setAttribute('aria-label', `上下文用量：${ring.usageText}。按开展开详情与手动压缩`);
+    contextRingBtn.setAttribute('aria-label', t('上下文用量：{0}。按开展开详情与手动压缩', contextUsageLabel(ring)));
     const pct = typeof ring.percent === 'number' && ring.percent >= 0 && ring.percent <= 100 ? ring.percent : null;
     const arc = pct === null ? 0 : RING_CIRCUMFERENCE * pct / 100;
     ringArcEl.setAttribute('stroke-dasharray', `${arc.toFixed(2)} ${RING_CIRCUMFERENCE.toFixed(2)}`);
@@ -2156,19 +2275,21 @@ export function mount(ctx) {
     const session = state.session;
     const ring = smodel?.buildContextRing ? smodel.buildContextRing(session) : null;
     if (contextCompactBusy || ring?.compact?.available !== true) return;
-    if (!write) { flashComposerNote('写通道尚未就绪，请稍后再试'); return; }
+    if (!write) { flashComposerNote(t('写通道尚未就绪，请稍后再试')); return; }
     contextCompactBusy = true;
     contextResultNote = '';
+    contextResultIsSuccess = false;
     renderContextPopover(session);
     void write.compactSession(session.id).then(() => {
       contextCompactBusy = false;
       contextResultNote = '已触发压缩，用量将在下一轮刷新后更新';
-      flashComposerNote('已提交手动压缩');
+      contextResultIsSuccess = true;
+      flashComposerNote(t('已提交手动压缩'));
       void refreshDetail({ force: true });
       if (!contextPopover.hidden) renderContextPopover(state.session);
     }).catch(error => {
       contextCompactBusy = false;
-      const message = String(error?.message || '手动压缩失败，请重试');
+      const message = String(error?.message || t('手动压缩失败，请重试'));
       contextResultNote = message;
       flashComposerNote(message);
       if (!contextPopover.hidden) renderContextPopover(state.session);
@@ -2192,15 +2313,43 @@ export function mount(ctx) {
     }
     runStatus.hidden = false;
     runStatus.setAttribute('data-run-status', 'busy');
-    runStatusPill.textContent = view.label;
+    runStatusPill.textContent = t(view.label);
     // 活动与时长都缺失时只写「处理中…」，不显示「正在运行」字样（与网页 composerStatusText 同口径）
-    const activity = view.activity || (view.elapsedLabel ? '' : '处理中…');
+    const activity = view.activity || (view.elapsedLabel ? '' : t('处理中…'));
     runStatusActivity.hidden = !activity;
     runStatusActivity.textContent = activity;
     // 工具调用是独立交互：带标题的活动来自服务端 activity（正在调用工具：<标题>），单独标记。
     runStatusActivity.classList.toggle('sessions-run-tool', view.isToolCall === true);
     runStatusElapsed.hidden = !view.elapsedLabel;
-    runStatusElapsed.textContent = view.elapsedLabel;
+    runStatusElapsed.textContent = view.elapsed ? t('已运行 {0}', view.elapsed) : '';
+  }
+
+  function translateQueuePanel(session) {
+    const items = Array.isArray(session?.queue) ? session.queue : [];
+    queueToggle.textContent = t('排队消息 {0}', items.length);
+    const head = queuePanel.querySelector('.sessions-queue-head');
+    if (!head) return;
+    head.querySelector('strong').textContent = t('排队消息 · {0}', items.length);
+    const clear = head.querySelector('.sessions-queue-clear');
+    clear.textContent = t('清空队列');
+    const first = head.querySelector('.sessions-queue-steer-first');
+    first.textContent = t('立即引导');
+    first.setAttribute('aria-label', items.length ? t('立即引导第一条排队消息') : t('立即引导（队列为空）'));
+    first.title = items.length ? '' : t(QUEUE_EMPTY_HINT);
+    const empty = queuePanel.querySelector('.sessions-queue-empty');
+    if (empty) empty.textContent = t(QUEUE_EMPTY_HINT);
+    queuePanel.querySelectorAll('.sessions-queue-item').forEach((row, index) => {
+      row.querySelector('textarea').setAttribute('aria-label', t('编辑排队消息 {0}', index + 1));
+      const [up, down, steer, remove] = row.querySelectorAll('.sessions-queue-actions button');
+      up.textContent = t('上移');
+      up.setAttribute('aria-label', t('上移排队消息 {0}', index + 1));
+      down.textContent = t('下移');
+      down.setAttribute('aria-label', t('下移排队消息 {0}', index + 1));
+      steer.textContent = t('立即引导');
+      remove.textContent = t('删除');
+    });
+    sendMode.textContent = t('当前正在执行：默认排队；点「打断」停止当前轮，有内容会立即发送');
+    queuePreview.querySelectorAll('.queue-chip').forEach(chip => { chip.title = t('打开队列管理'); });
   }
 
   function renderQueuePanel(session) {
@@ -2209,7 +2358,7 @@ export function mount(ctx) {
     // 重建会销毁聚焦中的 textarea，软键盘随之收起、输入内容丢失（App 端 2026-12-03 实测无法编辑）。
     // 编辑结束（失焦）后下一轮再刷新。
     const editing = document.activeElement;
-    if (editing && editing.classList?.contains('sessions-queue-input') && queuePanel.contains(editing)) return;
+    if (editing && editing.classList?.contains('sessions-queue-input') && queuePanel.contains(editing)) { translateQueuePanel(session); return; }
     queuePanel.replaceChildren();
     const clear =node('button', { type: 'button', className: 'sessions-queue-clear', text: '清空队列', attrs: { disabled: items.length ? '' : 'disabled' } });
     clear.disabled = items.length === 0;
@@ -2219,7 +2368,7 @@ export function mount(ctx) {
     steerFirst.disabled = items.length === 0;
     if (!items.length) steerFirst.title = QUEUE_EMPTY_HINT;
     steerFirst.addEventListener('click', () => {
-      if (!items.length) { showBanner(QUEUE_EMPTY_HINT); return; }
+      if (!items.length) { showBanner(t(QUEUE_EMPTY_HINT)); return; }
       void runQueueAction('steerQueued', items[0]);
     });
     queuePanel.appendChild(node('div', { className: 'sessions-queue-head' }, [
@@ -2227,6 +2376,7 @@ export function mount(ctx) {
     ]));
     if (!items.length) {
       queuePanel.appendChild(node('p', { className: 'hint sessions-queue-empty', text: QUEUE_EMPTY_HINT }));
+      translateQueuePanel(session);
       return;
     }
     items.forEach((item, index) => {
@@ -2248,15 +2398,16 @@ export function mount(ctx) {
         node('div', { className: 'sessions-queue-actions' }, [up, down, steer, remove]),
       ]));
     });
+    translateQueuePanel(session);
   }
 
   let pendingAttachments = [];
   function renderAttachments() {
     attachmentList.replaceChildren(...pendingAttachments.map((item, index) => {
       const chip = node('span', { className: 'sessions-attachment-chip' });
-      if (item.type.startsWith('image/')) chip.appendChild(node('img', { className: 'sessions-attachment-image', attrs: { alt: `预览 ${item.name}`, src: `data:${item.type};base64,${item.dataBase64}` } }));
+      if (item.type.startsWith('image/')) chip.appendChild(node('img', { className: 'sessions-attachment-image', attrs: { alt: t('预览 {0}', item.name), src: `data:${item.type};base64,${item.dataBase64}` } }));
       chip.appendChild(node('span', { text: `${item.name} · ${Math.ceil(item.size / 1024)}KB` }));
-      const remove = node('button', { type: 'button', text: '✕', attrs: { 'aria-label': `移除附件 ${item.name}` } });
+      const remove = node('button', { type: 'button', text: '✕', attrs: { 'aria-label': t('移除附件 {0}', item.name) } });
       remove.addEventListener('click', () => { pendingAttachments.splice(index, 1); renderAttachments(); });
       chip.appendChild(remove);
       return chip;
@@ -2293,10 +2444,10 @@ export function mount(ctx) {
       let result;
       if (action === 'clearQueued') result = await write.clearQueued(id);
       else result = await write[action](id, item.id, payload);
-      if (action === 'steerQueued' && result?.steered === 'queued') showBanner(STEER_QUEUED_HINT);
+      if (action === 'steerQueued' && result?.steered === 'queued') showBanner(t(STEER_QUEUED_HINT));
       await refreshSessionState();
     } catch (error) {
-      showBanner(`队列操作失败：${error?.message || '请重试'}`);
+      showBanner(t('队列操作失败：{0}', error?.message || t('请重试')));
     } finally {
       if (action === 'steerQueued') steeringIds.delete(item.id);
     }
@@ -2309,8 +2460,8 @@ export function mount(ctx) {
     detailPrompt.hidden = false;
     detailPrompt.classList.toggle('expanded', state.promptExpanded === true);
     detailPrompt.textContent = state.promptExpanded
-      ? `首轮提示词（点按收起）：\n${promptText}`
-      : `首轮提示词：${promptText.slice(0, 60)}${promptText.length > 60 ? '…' : ''}（点按展开全文）`;
+      ? t('首轮提示词（点按收起）：\n{0}', promptText)
+      : t('首轮提示词：{0}（点按展开全文）', `${promptText.slice(0, 60)}${promptText.length > 60 ? '…' : ''}`);
   }
 
   function mapMessages(session) {
@@ -2454,13 +2605,13 @@ export function mount(ctx) {
     const binding = qmodel.buildQuestionGroupBinding(state.group);
     const remaining = Math.max(0, binding.total - binding.answeredCount);
     pendingStrip.hidden = remaining === 0;
-    if (remaining > 0) pendingStrip.textContent = `还有 ${remaining} 个问题待回答 · 立即定位`;
+    if (remaining > 0) pendingStrip.textContent = t('还有 {0} 个问题待回答 · 立即定位', remaining);
     const track = node('div', { className: 'sessions-progress-track', attrs: { role: 'progressbar', 'aria-valuenow': binding.percent } });
     for (let i = 0; i < binding.total; i += 1) {
       track.appendChild(node('span', { className: i < binding.answeredCount ? 'done' : '' }));
     }
     const progressEl = node('div', { className: 'sessions-progress' }, [
-      node('strong', { text: `需要您的回答 · ${binding.answeredCount}/${binding.total}` }),
+      node('strong', { text: t('需要您的回答 · {0}/{1}', binding.answeredCount, binding.total) }),
       track,
     ]);
 
@@ -2487,7 +2638,7 @@ export function mount(ctx) {
         className: 'sessions-question-card',
         attrs: { 'data-question-id': String(active.id), 'data-card-id': String(active.id) },
       }, [
-        node('span', { className: 'sessions-question-count', text: `问题 ${binding.answeredCount + 1} / ${binding.total} · ${active.kindLabel}` }),
+        node('span', { className: 'sessions-question-count', text: t('问题 {0} / {1} · {2}', binding.answeredCount + 1, binding.total, t(active.kindLabel)) }),
         node('h3', { text: active.prompt }),
       ]);
       if (active.state === 'failed') card.appendChild(node('p', { className: 'status error', attrs: { 'data-question-error': '' }, text: active.error || '提交失败，请重试' }));
@@ -2509,7 +2660,7 @@ export function mount(ctx) {
       } else {
         const input = node('textarea', {
           className: 'sessions-question-input',
-          attrs: { rows: '2', placeholder: active.answerInput === 'voice' ? '输入或口述回答，文字可编辑' : '输入回答…', 'aria-label': '问题回答' },
+          attrs: { rows: '2', placeholder: t(active.answerInput === 'voice' ? '输入或口述回答，文字可编辑' : '输入回答…'), 'aria-label': t('问题回答') },
         });
         input.value = active.draft;
         input.addEventListener('compositionstart', () => { questionComposingSet.add(input); });
@@ -2525,26 +2676,26 @@ export function mount(ctx) {
         });
         card.appendChild(input);
         grow(input);
-        if (active.answerInput === 'voice') card.appendChild(node('p', { className: 'hint', text: '语音仅转写为文字，确认后才会提交' }));
+        if (active.answerInput === 'voice') card.appendChild(node('p', { className: 'hint', text: t('语音仅转写为文字，确认后才会提交'), attrs: { 'data-question-label': '语音仅转写为文字，确认后才会提交' } }));
       }
       const submit = node('button', {
-        type: 'button', className: 'primary sessions-question-submit', text: '提交并继续',
+        type: 'button', className: 'primary sessions-question-submit', text: t('提交并继续'),
         attrs: active.canSubmit ? {} : { disabled: '' },
       });
       submit.addEventListener('click', () => { void submitQuestion(active); });
       card.appendChild(submit);
       cardToMount = card;
     } else {
-      cardToMount = node('p', { className: 'hint', text: '全部问题均已回答，内容已保留在会话中' });
+      cardToMount = node('p', { className: 'hint', text: t('全部问题均已回答，内容已保留在会话中'), attrs: { 'data-question-label': '全部问题均已回答，内容已保留在会话中' } });
     }
 
     const answered = node('div', { className: 'sessions-answered' });
     for (const item of binding.answeredList) {
       const row = node('div', { className: 'sessions-answered-row' }, [
         node('strong', { text: item.prompt }),
-        node('span', { className: 'sessions-answer', text: item.collapsed ? '已回答（点开回看）' : item.answer }),
+        node('span', { className: 'sessions-answer', text: item.collapsed ? t('已回答（点开回看）') : item.answer, attrs: item.collapsed ? { 'data-question-label': '已回答（点开回看）' } : {} }),
       ]);
-      const toggle = node('button', { type: 'button', text: item.collapsed ? '展开' : '折叠' });
+      const toggle = node('button', { type: 'button', text: t(item.collapsed ? '展开' : '折叠'), attrs: { 'data-question-label': item.collapsed ? '展开' : '折叠' } });
       toggle.addEventListener('click', () => {
         state.group = qmodel.toggleAnswered(state.group, item.id);
         renderQuestion();
@@ -2563,6 +2714,25 @@ export function mount(ctx) {
     } else {
       questionBox.replaceChildren(progressEl, cardToMount, ...(answered.childElementCount ? [answered] : []));
     }
+  }
+
+  function translateQuestionLabels() {
+    if (!qmodel || !state.group) return;
+    const binding = qmodel.buildQuestionGroupBinding(state.group);
+    const remaining = Math.max(0, binding.total - binding.answeredCount);
+    if (remaining) pendingStrip.textContent = t('还有 {0} 个问题待回答 · 立即定位', remaining);
+    const progress = questionBox.querySelector('.sessions-progress strong');
+    if (progress) progress.textContent = t('需要您的回答 · {0}/{1}', binding.answeredCount, binding.total);
+    const count = questionBox.querySelector('.sessions-question-count');
+    if (count && binding.active) count.textContent = t('问题 {0} / {1} · {2}', binding.answeredCount + 1, binding.total, t(binding.active.kindLabel));
+    const input = questionBox.querySelector('.sessions-question-input');
+    if (input && binding.active) {
+      input.placeholder = t(binding.active.answerInput === 'voice' ? '输入或口述回答，文字可编辑' : '输入回答…');
+      input.setAttribute('aria-label', t('问题回答'));
+    }
+    const submit = questionBox.querySelector('.sessions-question-submit');
+    if (submit) submit.textContent = t('提交并继续');
+    questionBox.querySelectorAll('[data-question-label]').forEach(el => { el.textContent = t(el.dataset.questionLabel); });
   }
 
   async function submitQuestion(active) {
@@ -2602,7 +2772,7 @@ export function mount(ctx) {
     if (message.role === '主人' || !passphraseModel) { bubble.textContent = message.text || ''; return bubble; }
     for (const part of passphraseModel.splitCopyBlocks(message.text)) {
       if (part.type === 'copy-block') {
-        const button = node('button', { className: 'copy-block-button', text: '复制', attrs: { type: 'button', 'aria-live': 'polite' } });
+        const button = node('button', { className: 'copy-block-button', text: t('复制'), attrs: { type: 'button', 'aria-live': 'polite', 'data-i18n-message': '复制' } });
         const box = node('div', { className: 'copy-block' }, [
           node('div', { className: 'copy-block-bar' }, [node('span', { className: 'copy-block-language', text: part.language }), button]),
           node('pre', { text: part.text }),
@@ -2611,10 +2781,12 @@ export function mount(ctx) {
         button.addEventListener('click', async () => {
           const ok = await passphraseModel.copyReplyText(part.text);
           clearTimeout(reset);
-          button.textContent = ok ? '已复制' : '复制失败';
+          button.dataset.i18nMessage = ok ? '已复制' : '复制失败';
+          button.textContent = t(button.dataset.i18nMessage);
           box.classList.toggle('copy-block-failed', !ok);
           reset = setTimeout(() => {
-            button.textContent = '复制';
+            button.dataset.i18nMessage = '复制';
+            button.textContent = t('复制');
             box.classList.remove('copy-block-failed');
           }, 1200);
         });
@@ -2624,11 +2796,12 @@ export function mount(ctx) {
       for (const phrase of passphraseModel.splitPassphrases(part.text)) {
         if (phrase.type === 'text') { bubble.appendChild(document.createTextNode(phrase.text)); continue; }
         const wrap = node('span', { className: 'passphrase' }, [document.createTextNode(`「${phrase.value}」`)]);
-        const button = node('button', { className: 'copy-phrase', text: '复制', attrs: { type: 'button', title: '复制这句口令（不含引号）' } });
+        const button = node('button', { className: 'copy-phrase', text: t('复制'), attrs: { type: 'button', title: t('复制这句口令（不含引号）'), 'data-i18n-message': '复制' } });
         button.addEventListener('click', async () => {
           const ok = await copyText(phrase.value);
-          button.textContent = ok ? '已复制' : '复制失败';
-          setTimeout(() => { button.textContent = '复制'; }, 1200);
+          button.dataset.i18nMessage = ok ? '已复制' : '复制失败';
+          button.textContent = t(button.dataset.i18nMessage);
+          setTimeout(() => { button.dataset.i18nMessage = '复制'; button.textContent = t('复制'); }, 1200);
         });
         wrap.appendChild(button);
         bubble.appendChild(wrap);
@@ -2639,18 +2812,21 @@ export function mount(ctx) {
 
   function messageNode(message) {
     const gateKind = mobileMissionGateKind(message.text);
+    const role = message.role || '会话';
+    const roleNode = node('span', { className: 'sessions-role', text: role === '主人' || role === '会话' ? t(role) : role });
+    if (role === '主人' || role === '会话') roleNode.dataset.i18nRole = role;
     const box = node('div', { className: `sessions-message${message.role === '主人' ? ' user' : ''}${gateKind ? ` sessions-gate-notice ${gateKind}` : ''}` }, [
-      ...(gateKind ? [] : [node('span', { className: 'sessions-role', text: message.role || '会话' })]),
+      ...(gateKind ? [] : [roleNode]),
       bubbleContent(message),
     ]);
     if (gateKind) box.dataset.gateNotice = gateKind;
     if (message.at) box.appendChild(node('span', { className: 'sessions-time', text: message.at }));
-    if (message.sendState === 'sending') box.appendChild(node('span', { className: 'sessions-time sessions-send-state', text: '发送中…' }));
+    if (message.sendState === 'sending') box.appendChild(node('span', { className: 'sessions-time sessions-send-state', text: t('发送中…'), attrs: { 'data-i18n-message': '发送中…' } }));
     if (message.sendState === 'failed') {
-      box.appendChild(node('span', { className: 'sessions-time sessions-send-state failed', text: '发送失败' }));
-      box.appendChild(node('button', { type: 'button', className: 'sessions-retry', text: '重试', attrs: { 'data-local-id': message.localId } }));
+      box.appendChild(node('span', { className: 'sessions-time sessions-send-state failed', text: t('发送失败'), attrs: { 'data-i18n-message': '发送失败' } }));
+      box.appendChild(node('button', { type: 'button', className: 'sessions-retry', text: t('重试'), attrs: { 'data-local-id': message.localId, 'data-i18n-message': '重试' } }));
     }
-    if (message.image) box.appendChild(Object.assign(node('img', { className: 'sessions-image', attrs: { alt: '消息图片', loading: 'lazy' } }), { src: message.image }));
+    if (message.image) box.appendChild(Object.assign(node('img', { className: 'sessions-image', attrs: { alt: t('消息图片'), loading: 'lazy' } }), { src: message.image }));
     let timer = null;
     const show = event => showMenu(message.text || '', event.clientX || 40, event.clientY || 80);
     box.addEventListener('pointerdown', event => {
@@ -2664,10 +2840,17 @@ export function mount(ctx) {
     return box;
   }
 
+  function translateMessageLabels() {
+    messageWindow.querySelectorAll('.copy-phrase').forEach(el => { el.title = t('复制这句口令（不含引号）'); });
+    messageWindow.querySelectorAll('[data-i18n-role]').forEach(el => { el.textContent = t(el.dataset.i18nRole); });
+    messageWindow.querySelectorAll('[data-i18n-message]').forEach(el => { el.textContent = t(el.dataset.i18nMessage); });
+    messageWindow.querySelectorAll('.sessions-image').forEach(el => { el.alt = t('消息图片'); });
+  }
+
   function renderMessages() {
     const total = state.messages.length;
     messageWindow.replaceChildren();
-    if (!total) messageWindow.appendChild(node('p', { className: 'hint', text: '暂无在线转录；可查看归档会话或等待新消息' }));
+    if (!total) messageWindow.appendChild(node('p', { className: 'hint', text: t('暂无在线转录；可查看归档会话或等待新消息'), attrs: { 'data-i18n-message': '暂无在线转录；可查看归档会话或等待新消息' } }));
     else for (const message of state.messages) messageWindow.appendChild(messageNode(message));
     // 运行状态贴在消息流末尾（与网页「Agent 正在响应」同位置）：重渲染消息后仍保留。
     messageWindow.appendChild(runStatus);
@@ -2721,8 +2904,8 @@ export function mount(ctx) {
     void copyText(text, document).then(ok => {
       if (ok) return;
       // 失败要给可见反馈：真机上 clipboard 静默失败曾让用户以为"复制了其实没有"。
-      menuCopy.textContent = '复制失败，请长按选择复制';
-      setTimeout(() => { menuCopy.textContent = '复制'; }, 2000);
+      menuCopy.textContent = t('复制失败，请长按选择复制');
+      setTimeout(() => { menuCopy.textContent = t('复制'); }, 2000);
     });
   });
   document.addEventListener('click', event => {
@@ -2774,7 +2957,7 @@ export function mount(ctx) {
       state.respondingSince = 0;
       state.messages = autogrow.settleMessage(state.messages, localId, 'failed');
       renderMessages();
-      showBanner(`发送失败：${error?.message || '请重试'}（原文已保留，点消息下方「重试」）`);
+      showBanner(() => t('发送失败：{0}（原文已保留，点消息下方「重试」）', error?.message || t('请重试')));
     }
   }
   // design:composer-interrupt —— 与网页同一套（设计稿 ② G/H）：输入为空 = 纯停止（不上屏气泡）；
@@ -2785,20 +2968,20 @@ export function mount(ctx) {
     try {
       await write.sendMessage(sid, { text: '', interrupt: true });
       showBanner('');
-      flashComposerNote('已停止当前轮');
+      flashComposerNote(t('已停止当前轮'));
       ctx.hooks?.haptic?.tap?.();
       state.awaitingUntil = 0;
       setTimeout(() => { if (state.view === 'detail') void refreshDetail(); }, 300);
     } catch (error) {
-      showBanner(`停止失败：${error?.message || '请重试'}`);
+      showBanner(() => t('停止失败：{0}', error?.message || t('请重试')));
     }
   }
   function sendComposer(interrupt) {
     const text = composerInput.value.trim();
-    if (!write || !state.session || !autogrow) { showBanner('发送失败：会话尚未就绪，请稍后重试'); return Promise.resolve(); }
+    if (!write || !state.session || !autogrow) { showBanner(() => t('发送失败：会话尚未就绪，请稍后重试')); return Promise.resolve(); }
     if (!text) {
       if (interrupt === true) return stopOnly();
-      showBanner('请先输入消息内容');
+      showBanner(() => t('请先输入消息内容'));
       return Promise.resolve();
     }
     const localId = `local-${Date.now()}-${++localSeq}`;
@@ -2863,6 +3046,17 @@ export function mount(ctx) {
       }
     }
     state.archiveRecord = notFound ? null : resolved;
+    archiveDisplay = { resolved, loadError, notFound };
+    const detail = renderArchiveContent(archiveDisplay);
+    archiveRestore.hidden = Boolean(detail.empty);
+    archiveResume.hidden = Boolean(detail.empty);
+    archiveArtifacts.hidden = Boolean(detail.empty) || !resolved?.id;
+    renderResumePlatform(resolved);
+    showView('archive', { navId: record?.id });
+    // 平台清单每次进入存档页刷新一次；读取失败保留「默认」，不阻断继续调度。
+    if (write?.listPlatforms) void write.listPlatforms().then(list => { state.platforms = list; if (state.archiveRecord === resolved) renderResumePlatform(resolved); }).catch(() => {});
+  }
+  function renderArchiveContent({ resolved, loadError, notFound }) {
     const detail = reader.archiveDetail(notFound ? null : resolved);
     archiveBody.replaceChildren();
     if (detail.empty) archiveBody.appendChild(node('p', { className: 'hint', text: loadError || detail.reason || '会话存档不存在或数据缺失' }));
@@ -2871,24 +3065,18 @@ export function mount(ctx) {
         ? detail.transcriptCount
         : (Number.isInteger(resolved?.transcriptCount) && resolved.transcriptCount >= 0 ? resolved.transcriptCount : detail.transcriptCount);
       archiveBody.appendChild(node('h2', { text: detail.projectLabel || '已归档会话' }));
-      archiveBody.appendChild(node('p', { className: 'sessions-meta', text: `${detail.endStatusLabel || '未知'} · ${count} 条转录 · 只读` }));
+      archiveBody.appendChild(node('p', { className: 'sessions-meta', text: [t(detail.endStatusLabel || '未知'), t('{0} 条转录', count), t('只读')].join(' · ') }));
       if (loadError) {
         archiveBody.appendChild(node('p', { className: 'status error', text: loadError }));
       } else {
         const box = node('div', { className: 'sessions-archive-transcript' });
         for (const message of detail.messages.items || []) {
-          box.appendChild(node('p', { className: 'sessions-archive-line', text: `${message.role}：${message.text}` }));
+          box.appendChild(node('p', { className: 'sessions-archive-line', text: `${t(message.role)}：${message.text}` }));
         }
         archiveBody.appendChild(box);
       }
     }
-    archiveRestore.hidden = Boolean(detail.empty);
-    archiveResume.hidden = Boolean(detail.empty);
-    archiveArtifacts.hidden = Boolean(detail.empty) || !resolved?.id;
-    renderResumePlatform(resolved);
-    showView('archive', { navId: record?.id });
-    // 平台清单每次进入存档页刷新一次；读取失败保留「默认」，不阻断继续调度。
-    if (write?.listPlatforms) void write.listPlatforms().then(list => { state.platforms = list; if (state.archiveRecord === resolved) renderResumePlatform(resolved); }).catch(() => {});
+    return detail;
   }
   let archivePlatformSignature = '';
   function renderResumePlatform(record) {
@@ -2927,7 +3115,7 @@ export function mount(ctx) {
         state.list.archived = smodel.applyRestoreResult(state.list.archived, record.id, { ok: false, error: error?.message || '恢复失败，原记录已保留' });
         renderList(state.list);
       }
-      showBanner(`恢复失败：${error?.message || '请重试'}（原归档已保留）`);
+      showBanner(() => t('恢复失败：{0}（原归档已保留）', error?.message || t('请重试')));
     } finally {
       button.disabled = false;
     }
@@ -2951,7 +3139,7 @@ export function mount(ctx) {
     pcRepoName.classList.toggle('invalid', remoteName.length > 0 && !remoteOk);
     pcRepoName.setAttribute('aria-invalid', String(remoteName.length > 0 && !remoteOk));
     pcLocal.textContent = preview ? preview.localText : '';
-    pcRemote.textContent = preview ? `远端：github.com/${PROJECT_REMOTE_OWNER}/${remoteName || '请填写名称'}（${pcPublic.checked ? '公开' : '私有'}，origin + 首推）` : '';
+    pcRemote.textContent = preview ? t('远端：{0}（{1}，origin + 首推）', `github.com/${PROJECT_REMOTE_OWNER}/${remoteName || t('请填写名称')}`, pcPublic.checked ? t('公开') : t('私有')) : '';
     pcLocal.hidden = pcRemote.hidden = !preview;
     pcHint.textContent = preview ? '' : check.message;
     pcHint.hidden = Boolean(preview);
@@ -2965,14 +3153,17 @@ export function mount(ctx) {
     // 子选项依赖父选项：只有勾选 AGENTS.md 才显示「直接部署」，取消父选项时子选项复位。
     pcDeployBox.hidden = !pcAgents.checked;
     if (!pcAgents.checked) pcDeploy.checked = false;
-    pcDeployHint.textContent = pcDeploy.checked ? AGENTS_OPTION_TEXT.deployOn : AGENTS_OPTION_TEXT.deployOff;
+    pcDeployHint.textContent = t(pcDeploy.checked ? AGENTS_OPTION_TEXT.deployOn : AGENTS_OPTION_TEXT.deployOff);
   };
   const openProjectCreate = () => {
     if (pc.closeTimer) { clearTimeout(pc.closeTimer); pc.closeTimer = null; }
     pc.busy = false; pc.retryName = null; pc.retryMode = null;
     pcName.value = ''; pcRepoName.value = ''; pc.remoteEdited = false; pcPrivate.checked = true; pcPublic.checked = false; pcAgents.checked = false; pcDeploy.checked = false;
     pcClearMessages();
-    pcSubmit.textContent = '创建项目';
+    pcSheet.setAttribute('aria-label', t('新建项目'));
+    pcName.placeholder = t('例如 my-new-tool');
+    pcRepoName.placeholder = t('例如 my-project');
+    pcSubmit.textContent = t('创建项目');
     pcMask.hidden = false; pcSheet.hidden = false;
     host.classList.add('project-create-open');
     pcRefresh();
@@ -3026,8 +3217,8 @@ export function mount(ctx) {
     pc.busy = true;
     pcClearMessages();
     pcShow(pcBusy, retryWiring
-      ? '正在补齐后台规则接线（零远端 Git 操作）…'
-      : (retryRemote ? '正在重试关联远端（创建远端 → 推送）…' : '正在创建（本地 → 远端 → 推送）…'));
+      ? t('正在补齐后台规则接线（零远端 Git 操作）…')
+      : (retryRemote ? t('正在重试关联远端（创建远端 → 推送）…') : t('正在创建（本地 → 远端 → 推送）…')));
     pcRefresh();
     const outcome = await requestProjectCreate(ctx.client, {
       name,
@@ -3046,8 +3237,8 @@ export function mount(ctx) {
       adoptCreatedProject(outcome.project);
       ctx.hooks?.haptic?.success?.();
       pcShow(pcOk, retryWiring
-        ? `✓ 规则接线已补齐：${outcome.project.name} 已保留在项目列表并选中。`
-        : `✓ 创建成功：本地 + GitHub ${visibility === 'public' ? '公开' : '私有'}远端就绪，${outcome.project.name} 已加入项目列表并选中。`);
+        ? t('✓ 规则接线已补齐：{0} 已保留在项目列表并选中。', outcome.project.name)
+        : t('✓ 创建成功：本地 + GitHub {0}远端就绪，{1} 已加入项目列表并选中。', visibility === 'public' ? t('公开') : t('私有'), outcome.project.name));
       if (outcome.remoteUrl && /^https:\/\/github\.com\//.test(outcome.remoteUrl)) {
         pcRemoteLink.href = outcome.remoteUrl;
         pcRemoteLink.textContent = outcome.remoteUrl.replace(/^https:\/\//, '');
@@ -3069,7 +3260,7 @@ export function mount(ctx) {
       pc.retryMode = outcome.retryable ? 'wiring' : null;
       pcShow(pcErr, `✗ ${outcome.message}`);
       pcRefresh();
-      if (outcome.retryable) pcSubmit.textContent = '补齐规则接线';
+      if (outcome.retryable) pcSubmit.textContent = t('补齐规则接线');
       return;
     }
     if (outcome.status === 'remote-error') {
@@ -3079,10 +3270,10 @@ export function mount(ctx) {
       pc.retryMode = outcome.retryable ? 'remote' : null;
       pcShow(pcErr, `✗ ${outcome.message}`);
       pcRefresh();
-      if (outcome.retryable) pcSubmit.textContent = '重试关联远端';
+      if (outcome.retryable) pcSubmit.textContent = t('重试关联远端');
       return;
     }
-    pcShow(pcErr, outcome.status === 'local-error' ? `✗ 创建失败：${outcome.message}` : `✗ ${outcome.message}`);
+    pcShow(pcErr, outcome.status === 'local-error' ? t('✗ 创建失败：{0}', outcome.message) : `✗ ${outcome.message}`);
     pcRefresh();
   };
   projectCreateBtn.addEventListener('click', openProjectCreate);
@@ -3090,7 +3281,7 @@ export function mount(ctx) {
   pcMask.addEventListener('click', closeProjectCreate);
   pcName.addEventListener('input', () => {
     // 名称改动即作废「重试关联 / 补齐规则接线」状态与旧提示，回到普通创建。
-    if (pc.retryName && pcName.value.trim() !== pc.retryName) { pc.retryName = null; pc.retryMode = null; pcSubmit.textContent = '创建项目'; }
+    if (pc.retryName && pcName.value.trim() !== pc.retryName) { pc.retryName = null; pc.retryMode = null; pcSubmit.textContent = t('创建项目'); }
     if (!pc.remoteEdited) pcRepoName.value = validRemoteRepoName(pcName.value.trim()) ? pcName.value.trim() : '';
     pcClearMessages();
     pcRefresh();
@@ -3109,9 +3300,9 @@ export function mount(ctx) {
   function renderNewAttachments() {
     newAttachmentList.replaceChildren(...pendingNewAttachments.map((item, index) => {
       const chip = node('span', { className: 'sessions-attachment-chip' });
-      if (item.type.startsWith('image/')) chip.appendChild(node('img', { className: 'sessions-attachment-image', attrs: { alt: `预览 ${item.name}`, src: `data:${item.type};base64,${item.dataBase64}` } }));
+      if (item.type.startsWith('image/')) chip.appendChild(node('img', { className: 'sessions-attachment-image', attrs: { alt: t('预览 {0}', item.name), src: `data:${item.type};base64,${item.dataBase64}` } }));
       chip.appendChild(node('span', { text: `${item.name} · ${Math.ceil(item.size / 1024)}KB` }));
-      const remove = node('button', { type: 'button', text: '✕', attrs: { 'aria-label': `移除附件 ${item.name}` } });
+      const remove = node('button', { type: 'button', text: '✕', attrs: { 'aria-label': t('移除附件 {0}', item.name) } });
       remove.addEventListener('click', () => { pendingNewAttachments.splice(index, 1); renderNewAttachments(); });
       chip.appendChild(remove);
       return chip;
@@ -3148,7 +3339,13 @@ export function mount(ctx) {
       classification: null, selectedKind: state.selectedKind || 'normal',
       platforms: state.platforms, selectedPlatform: state.selectedPlatform,
     });
-    newPlatform.replaceChildren(...form.platformOptions.map(item => node('option', { text: item.label, attrs: { value: item.id } })));
+    newPlatform.replaceChildren(...form.platformOptions.map(item => {
+      const platform = state.platforms.find(entry => entry.id === item.id);
+      const base = platform ? `${platform.name || platform.id}${platform.defaultModel ? ` · ${platform.defaultModel}` : ''}` : item.label;
+      const reason = platform?.unavailableReason ? t('（{0}）', platform.unavailableReason) : '';
+      const label = !item.id ? t('默认平台') : platform?.availability === 'unknown' ? base + t(' · ⚠ 状态未知{0}，可试运行', reason) : base;
+      return node('option', { text: label, attrs: { value: item.id } });
+    }));
     newPlatform.value = form.selectedPlatform;
     const tierUi = resolveSessionTierControl({
       kind: form.selectedKind,
@@ -3173,19 +3370,19 @@ export function mount(ctx) {
         const option = node('option', { text: item.label, attrs: { value: item.id } });
         return option;
       })
-      : [node('option', { text: form.projectOptions.reason || '暂无可选项目', attrs: { value: '' } })]));
+      : [node('option', { text: t('暂无可选项目'), attrs: { value: '' } })]));
     if (state.activeProject) newProjects.value = state.activeProject;
     if (newPrompt.value !== form.prompt) newPrompt.value = form.prompt;
     // design:newsession-no-recommend 没有「· 推荐」后缀；是否改开设计会话由会话第一轮 agent 判断。
     newRecommend.textContent = !state.kindPicked && state.selectedKind === 'scheduling'
-      ? DISPATCH_PRESELECT_HINT
-      : form.selectedKind !== 'normal' ? `按你的选择创建${form.kindOptions.find(option => option.selected)?.label || '会话'}。` : NEW_SESSION_DEFAULT_HINT;
+      ? t(DISPATCH_PRESELECT_HINT)
+      : form.selectedKind !== 'normal' ? t('按你的选择创建{0}。', t(form.kindOptions.find(option => option.selected)?.label || '会话')) : t(NEW_SESSION_DEFAULT_HINT);
     const ordered = ['normal', 'design', 'scheduling'].map(id => form.kindOptions.find(option => option.id === id)).filter(Boolean);
     newKinds.replaceChildren(...ordered.map(option => {
       const chip = node('button', {
         type: 'button',
         className: `sessions-chip${option.selected ? ' active' : ''}`,
-        text: option.label,
+        text: t(option.label),
       });
       // design:newsession-manual-wins 手动点选的类型优先，按所选创建。
       chip.addEventListener('click', () => {
@@ -3225,7 +3422,7 @@ export function mount(ctx) {
         showView('list');
         await reload();
       } catch (error) {
-        showBanner(`创建失败：${error?.message || '请重试'}`);
+        showBanner(() => t('创建失败：{0}', error?.message || t('请重试')));
       } finally {
         newSubmit.disabled = false;
       }
@@ -3282,9 +3479,9 @@ export function mount(ctx) {
         // 锁屏/解除授权后停止在途读取：壳状态翻转为不可展示主界面时，后续读取全部跳过。
         isActive: () => (typeof ctx.state?.canShowMain === 'function' ? ctx.state.canShowMain() : true),
       });
-      write = smodel.createSessionsWrite(ctx.client);
+      write = smodel.createSessionsWrite(ctx.client, { translate: t });
       micBtn.hidden = !smodel.hasVoiceHook(ctx.hooks);
-      micBtn.title = micBtn.hidden ? '当前未启用语音输入' : '语音输入';
+      micBtn.title = t(micBtn.hidden ? '当前未启用语音输入' : '语音输入');
       newMic.hidden = micBtn.hidden;
       newMic.title = micBtn.title;
 
@@ -3442,10 +3639,10 @@ export function mount(ctx) {
       if (permissionId) {
         const card = Array.from(detailActions.querySelectorAll('[data-permission]')).find(item => item.dataset.permission === permissionId);
         if (card) card.scrollIntoView({ block: 'center' });
-        else showBanner('这条通知对应的权限请求已失效或已处理');
+        else showBanner(() => t('这条通知对应的权限请求已失效或已处理'));
       }
     }
-    else { if (state.view !== 'list') showView('list'); showBanner('这条通知对应的会话已失效或已关闭'); }
+    else { if (state.view !== 'list') showView('list'); showBanner(() => t('这条通知对应的会话已失效或已关闭')); }
   }
   pendingOpener = openPendingSession;
   window.addEventListener(OPEN_SESSION_EVENT_NAME, () => { void openPendingSession(); });

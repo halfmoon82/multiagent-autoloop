@@ -41,3 +41,4 @@
 .reconnect-actions > button { flex: 1; }
 .reconnect-actions + .reconnect-error { margin: 0.6rem 0 0; overflow-wrap: anywhere; }
 .reconnect-panel button { width: 100%; min-height: 48px; }
+.lang-switch{display:inline-flex;border:1px solid #b6c5bd;border-radius:5px;overflow:hidden}.lang-switch button{min-width:52px;min-height:40px;border:0;background:#fff;color:#24342f}.lang-switch button[aria-pressed="true"]{background:#157a65;color:#fff}

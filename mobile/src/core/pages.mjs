@@ -24,8 +24,9 @@ export const CARD_QUICK_ACTIONS = Object.freeze([
 ]);
 
 // 今日用量：Hub 实报费用和 Codex 官价估算分开展示；缺少两者时保留 Token/未上报文案。
-function usageText(state, runs, available, error) {
-  if (!available) return `状态数据缺失，用量未上报（${error || '未读取到控制台状态'}）`;
+const originalText = (key, ...args) => key.replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)]));
+function usageText(state, runs, available, error, translate = originalText) {
+  if (!available) return translate('状态数据缺失，用量未上报（{0}）', error || translate('未读取到控制台状态'));
   const today = object(state.spending?.today);
   const summary = { billing: today.billing };
   let tokens = 0;
@@ -46,13 +47,19 @@ function usageText(state, runs, available, error) {
   const tokenText = tokens > 0 ? `Token ${formatTokens(tokens)}` : null;
   if (summary.billing) {
     const raw = today.rounds && today.missingCost === today.rounds ? null : cost;
-    return [billingLabel({ ...summary, officialCost }, raw), tokenText].filter(Boolean).join(' · ');
+    return [billingLabel({ ...summary, officialCost }, raw, translate), tokenText].filter(Boolean).join(' · ');
   }
-  if (cost !== null && tokenText) return `费用 $${cost.toFixed(2)}${officialCost !== null ? ` · 官价估算 $${officialCost.toFixed(2)}` : ''} · ${tokenText}`;
-  if (cost !== null) return `费用 $${cost.toFixed(2)}${officialCost !== null ? ` · 官价估算 $${officialCost.toFixed(2)}` : ''}`;
-  if (officialCost !== null) return `官价估算 $${officialCost.toFixed(2)}${tokenText ? ` · ${tokenText}` : ''}`;
-  if (tokenText) return `${tokenText} · 费用未上报`;
-  return '用量未上报';
+  const parts = [];
+  if (cost !== null) parts.push(translate('费用 ${0}', cost.toFixed(2)));
+  if (officialCost !== null) parts.push(translate('官价估算 ${0}', officialCost.toFixed(2)));
+  if (tokenText) parts.push(tokenText);
+  if (tokenText && cost === null && officialCost === null) parts.push(translate('费用未上报'));
+  return parts.length ? parts.join(' · ') : translate('用量未上报');
+}
+
+export function overviewUsage(snapshot, translate = originalText) {
+  const state = object(snapshot?.state);
+  return usageText(state, array(state.runs), Boolean(snapshot?.available?.state), snapshot?.errors?.state || null, translate);
 }
 
 // 总览：四组计数与最近 5 条标题概要、待调度处理分组、项目 DAG 进度与最近动态。

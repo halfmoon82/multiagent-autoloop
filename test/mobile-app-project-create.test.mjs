@@ -11,6 +11,22 @@ import {
   validateProjectName, previewProjectPaths, requestProjectCreate,
 } from '../mobile/app/www/pages/sessions.mjs';
 import { isProjectName } from '../src/project-create.mjs';
+import { setLang } from '../mobile/app/www/i18n.mjs';
+
+test('project creation translates local failure messages but preserves upstream errors', async () => {
+  globalThis.localStorage = { setItem() {} };
+  try {
+    setLang('en');
+    const client = { origin: 'https://console.example', tokenStore: { get: async () => 'fixture' } };
+    const offline = await requestProjectCreate(client, { name: 'demo' }, { fetchImpl: async () => { throw new Error('offline'); } });
+    assert.match(offline.message, /connect.*console/i);
+    const upstream = await requestProjectCreate(client, { name: 'demo' }, { fetchImpl: async () => ({ ok: false, status: 400, json: async () => ({ kind: 'local', error: '用户自定义错误' }) }) });
+    assert.equal(upstream.message, '用户自定义错误');
+  } finally {
+    setLang('zh');
+    delete globalThis.localStorage;
+  }
+});
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 delete process.env.AGENT_AUTOLOOP_HOME;
@@ -141,8 +157,8 @@ test('网络失败与未绑定设备走既有错误口径，不当成成功', as
 
 test('源码口径：入口纯图标与 aria-label/title、sheet 对话框、仅安全渲染、无 innerHTML', () => {
   const src = read('mobile/app/www/pages/sessions.mjs');
-  assert.match(src, /'aria-label': '新建项目'/);
-  assert.match(src, /title: '新建项目'/);
+  assert.match(src, /'aria-label': t\('新建项目'\)/);
+  assert.match(src, /title: t\('新建项目'\)/);
   assert.match(src, /role: 'dialog'/);
   assert.match(src, /new-project/);
   assert.ok(src.includes('project-create-repo-name'), '缺少远端仓库名输入');

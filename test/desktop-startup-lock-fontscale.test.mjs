@@ -30,6 +30,7 @@ function makeFakeElectron() {
       this.options = opts;
       const listeners = new Map();
       this.webContents = {
+        sent: [],
         session: ensurePartition(opts?.webPreferences?.partition || '').protocol ? {
           protocol: { handle() {} },
         } : null,
@@ -38,12 +39,13 @@ function makeFakeElectron() {
         loadURL: async () => {},
         executeJavaScript: async () => ({}),
         on(ev, fn) { if (!listeners.has(ev)) listeners.set(ev, []); listeners.get(ev).push(fn); },
+        emit(ev, ...args) { for (const fn of listeners.get(ev) || []) fn(...args); },
         setWindowOpenHandler: () => {},
         isDestroyed: () => false,
         isLoading: () => false,
         isLoadingMainFrame: () => false,
         focus() {},
-        send() {},
+        send(ch, data) { this.sent.push({ ch, data }); },
         destroy() {},
       };
       this.setBounds = () => {};
@@ -113,7 +115,7 @@ test('Mac bindingStore 持久化启动锁开关、版本提示记录与五档字
   await s1.load();
   assert.deepEqual(s1.getSettings(), {
     defaultDeviceName: '我的 MacBook Pro', launchAtLogin: false,
-    startupLockEnabled: false, startupLockPromptedVersion: '', fontScale: 1,
+    startupLockEnabled: false, startupLockPromptedVersion: '', fontScale: 1, language: 'zh',
   });
   s1.setSettings({ startupLockEnabled: true, startupLockPromptedVersion: '2.4.2', fontScale: 1.35 });
   s1.setSettings({ fontScale: 1.5 });
@@ -173,6 +175,12 @@ test('Mac 开启需当场系统验证，取消/失败不开锁；开启后冷启
   assert.equal(cold.app.getStateSnapshot().uiMode, 'locked', '开启后冷启动进锁屏');
   assert.throws(() => cold.app.tabManager.openTab('con_missing'), /解锁|未绑定/);
   await assert.rejects(async () => cold.call('desktop:set-local-prefs', { startupLockEnabled: false }), /解锁/, '锁屏状态禁止通过 IPC 关锁');
+  assert.equal((await cold.call('desktop:set-language', 'en')).ok, true);
+  assert.equal(cold.bindingStore.getSettings().language, 'en');
+  assert.equal(cold.app.getStateSnapshot().uiMode, 'locked');
+  assert.equal((await cold.call('desktop:set-language', { startupLockEnabled: false })).ok, false);
+  assert.throws(() => cold.fake.handlers.get('desktop:set-language')({ sender: {} }, 'zh'), /仅桌面壳/);
+  assert.equal(cold.bindingStore.getSettings().startupLockEnabled, true);
   assert.equal((await cold.call('desktop:get-state')).uiMode, 'locked');
   assert.equal(await cold.app.unlock(), false, '验证取消仍留在锁屏');
   assert.equal(cold.app.getStateSnapshot().uiMode, 'locked');
@@ -208,16 +216,26 @@ test('Mac 五档字号应用到主窗口与所有控制台 WebContentsView，新
   assert.equal(first.fake.views[0].webContents.zoomFactors.at(-1), 1.25);
   assert.equal(first.fake.views[1].webContents.zoomFactors.at(-1), 1.25);
 
+  const langRes = await first.call('desktop:set-local-prefs', { language: 'en' });
+  assert.equal(langRes.ok, true);
+  for (const view of first.fake.views) {
+    assert.ok(view.webContents.sent.some(event => event.ch === 'desktop:language' && event.data === 'en'));
+  }
+
   const font2 = await first.call('desktop:set-local-prefs', { fontScale: 1.35 });
   assert.equal(font2.ok, true);
   assert.equal(first.fake.views[0].webContents.zoomFactors.at(-1), 1.35);
   first.app.tabManager.openTab('conC');
   assert.equal(first.fake.views[2].webContents.zoomFactors.at(-1), 1.35, '新开标签立即沿用已选倍率');
+  first.fake.views[2].webContents.sent.length = 0;
+  first.fake.views[2].webContents.emit('did-finish-load');
+  assert.ok(first.fake.views[2].webContents.sent.some(event => event.ch === 'desktop:language' && event.data === 'en'));
   first.app.quit();
 
   const store = createBindingStore({ dir, safeStorage });
   await store.load();
   assert.equal(store.getSettings().fontScale, 1.35, '字号重启后持久保留');
+  assert.equal(store.getSettings().language, 'en', '语言重启后持久保留');
 });
 
 test('Mac 壳 HTML 包含启动锁首屏、管理卡片五档选项', () => {

@@ -10,6 +10,7 @@ import {
   reloadAfterReconnect, TAB_REFRESH_EVENT, createAutoRefresher,
   resolveConsoleRouteLabel, normalizeAndroidStartupLock, decideStartupLockEnable,
 } from './shell.mjs';
+import { t, initI18n, mountLangButtons, onLangChange } from './i18n.mjs';
 import { readAppVersion } from './update.mjs';
 import { createScanSession, createUserMediaCamera, SCAN_MESSAGES } from './scan.mjs';
 import { createNativeScanSession, nativeScanBridge } from './native-scan.mjs';
@@ -179,6 +180,8 @@ function boot() {
   let clientBase = null;
   let clientTokens = null;
   let bindMessage = '';
+  const bindMessageKey = Symbol('bindMessageKey');
+  const fixedBindMessage = key => ({ [bindMessageKey]: key });
   let scanSession = null;
   let bindPending = false;
   let toastTimer = null;
@@ -436,21 +439,21 @@ function boot() {
 
   const currentRouteLabel = () => {
     const meta = currentPeerMeta();
-    return resolveConsoleRouteLabel({
+    return t(resolveConsoleRouteLabel({
       peerId: meta?.peerId || null,
       routeMode: activeRouteMode,
       connection: state.connection,
-    });
+    }));
   };
 
   const connectionLabel = (connection = state.connection) => {
     const routeText = currentRouteLabel();
     return ({
-      connecting: '正在连接…',
-      online: `已安全连接 · ${routeText}`,
-      offline: `网络已断开，等待重连 · ${routeText}`,
-      error: `连接异常，准备重试 · ${routeText}`,
-    })[connection] || '未连接';
+      connecting: t('正在连接…'),
+      online: t('已安全连接 · {0}', routeText),
+      offline: t('网络已断开，等待重连 · {0}', routeText),
+      error: t('连接异常，准备重试 · {0}', routeText),
+    })[connection] || t('未连接');
   };
 
   // ---- 路由与接缝 ----
@@ -599,7 +602,7 @@ function boot() {
       renderViewState();
       return;
     }
-    if (guard.press() === 'confirm') { showToast('再按一次退出'); return; }
+    if (guard.press() === 'confirm') { showToast(t('再按一次退出')); return; }
     if (typeof window.AutoloopApp?.exit === 'function') window.AutoloopApp.exit();
   }
   window.addEventListener('autoloop:back', onBack);
@@ -717,13 +720,13 @@ function boot() {
   const refreshActiveTab = async () => {
     if (refreshing || !state.canShowMain()) return;
     refreshing = true;
-    const label = PULL_REFRESH_TAB_LABELS[activeTab] || '当前页';
+    const label = t(PULL_REFRESH_TAB_LABELS[activeTab] || '当前页');
     if (state.connection !== 'online') {
-      ptrShow(48, false, true, '正在重连控制台…');
+      ptrShow(48, false, true, t('正在重连控制台…'));
       const online = typeof reconnectForRefresh === 'function' ? await reconnectForRefresh() : false;
-      if (!online) { refreshing = false; ptrHide(); showToast('控制台暂时连不上，稍后会自动重试'); return; }
+      if (!online) { refreshing = false; ptrHide(); showToast(t('控制台暂时连不上，稍后会自动重试')); return; }
     }
-    ptrShow(48, false, true, `正在刷新${label}…`);
+    ptrShow(48, false, true, t('正在刷新{0}…', label));
     try {
       // 下拉只管当前 Tab：派发带 tab 的刷新事件，各页只响应自己的 Tab（不再广播 online 让所有页一起重载）。
       // 页面通过 detail.track 登记自己的加载，指示器等它们落定（最多 8 秒）再收起，不再固定 600ms 就假装完成。
@@ -776,7 +779,7 @@ function boot() {
     // 滚动始终交还浏览器（2026-11-30 误触治理后的语义）。
     return pull.start({ x: p.x, y: p.y, t: ptrTime(e), atTop: isAtTop() });
   };
-  const ptrPullLabel = () => PULL_REFRESH_TAB_LABELS[activeTab] || '当前页';
+  const ptrPullLabel = () => t(PULL_REFRESH_TAB_LABELS[activeTab] || '当前页');
   let ptrDragging = false;
   let touchActive = false;
   const onTouchDown = e => {
@@ -792,7 +795,7 @@ function boot() {
     if (!r.pulling) return; // 未到顶：不阻止默认，列表照常滚动（触发失败不阻塞滚动）
     ptrDragging = true;
     if (e.cancelable !== false) e.preventDefault(); // 到顶下拉：挡住原生 overscroll / pointercancel
-    ptrShow(r.distance, r.ready, false, r.ready ? `松开立即刷新${ptrPullLabel()}` : `下拉刷新${ptrPullLabel()}`);
+    ptrShow(r.distance, r.ready, false, r.ready ? t('松开立即刷新{0}', ptrPullLabel()) : t('下拉刷新{0}', ptrPullLabel()));
   };
   const onTouchEnd = e => {
     if (!touchActive) return;
@@ -826,7 +829,7 @@ function boot() {
     if (r.disarmed) { ptrHide(); return; } // 与 touch 路径一致：解除武装即收起指示
     if (!r.pulling) return;
     ptrDragging = true;
-    ptrShow(r.distance, r.ready, false, r.ready ? `松开立即刷新${ptrPullLabel()}` : `下拉刷新${ptrPullLabel()}`);
+    ptrShow(r.distance, r.ready, false, r.ready ? t('松开立即刷新{0}', ptrPullLabel()) : t('下拉刷新{0}', ptrPullLabel()));
   };
   const onPtrUp = e => {
     if (pointerActiveId === null || e.pointerId !== pointerActiveId) return;
@@ -877,11 +880,11 @@ function boot() {
       // 原生内置壳：界面随安装包冻结，重载只会重放随包资源，拿不到控制台新界面。
       // 如实提示需更新安装包，不伪称已切换，也不重载丢掉当前 tab 与输入。
       if (isBundledShell(window.location.href, consoleBase())) {
-        showToast('控制台界面已更新，请更新安装包以获得新界面');
+        showToast(t('控制台界面已更新，请更新安装包以获得新界面'));
         return;
       }
       // 网页同源部署：入口 ?v= 来自服务端改写，整页重载可拿到新界面。
-      showToast('控制台界面已更新，自动为你切换到新版…');
+      showToast(t('控制台界面已更新，自动为你切换到新版…'));
       setTimeout(() => { window.location.reload(); }, 600);
     },
   });
@@ -920,10 +923,20 @@ function boot() {
   const pickerAdd = make('button', { id: 'console-add', type: 'button' }, '＋ 添加新控制台');
   const pickerError = make('p', { id: 'console-picker-error', className: 'status error' });
   pickerError.setAttribute('role', 'alert');
-  picker.append(make('h2', {}, '选择控制台'), make('p', { className: 'hint' }, '解锁一次，管理全部已绑定的控制台'), pickerList, pickerAdd, pickerError);
+  const pickerTitle = make('h2');
+  const pickerHint = make('p', { className: 'hint' });
+  picker.append(pickerTitle, pickerHint, pickerList, pickerAdd, pickerError);
   els.unlockCard.after(picker);
   const addCancel = make('button', { id: 'console-add-cancel', type: 'button', hidden: true }, '返回控制台列表');
   els.bindCard.append(addCancel);
+  const updatePickerLanguage = () => {
+    pickerTitle.textContent = t('选择控制台');
+    pickerHint.textContent = t('解锁一次，管理全部已绑定的控制台');
+    pickerAdd.textContent = t('＋ 添加新控制台');
+    addCancel.textContent = t('返回控制台列表');
+  };
+  updatePickerLanguage();
+  onLangChange(updatePickerLanguage);
 
   const reconnectBanner = make('p', { id: 'reconnect-banner', className: 'reconnect-banner', hidden: true });
   reconnectBanner.setAttribute('role', 'status');
@@ -944,18 +957,31 @@ function boot() {
   const reconnectActions = make('div', { className: 'reconnect-actions' });
   reconnectActions.append(reconnectNow, reconnectSwitch);
   const reconnectRetry = make('div');
+  const reconnectErrorText = make('p', { className: 'reconnect-error' });
+  const reconnectHint = make('p', { className: 'hint' });
   reconnectRetry.append(
-    make('p', { className: 'reconnect-error' }, '长时间连不上：已切换到中台不可达。原页面状态已保留。'),
+    reconnectErrorText,
     reconnectActions,
     reconnectFeedback,
-    make('p', { className: 'hint' }, '恢复后自动回到原来的页面，不停留在错误页。'),
+    reconnectHint,
   );
   const reconnectSwitcher = make('div', { hidden: true });
   const reconnectList = make('div', { id: 'reconnect-console-list' });
   const reconnectBack = make('button', { type: 'button' }, '返回连不上页');
   const reconnectSwitchError = make('p', { id: 'reconnect-switch-error', className: 'status error' });
   reconnectSwitchError.setAttribute('role', 'alert');
-  reconnectSwitcher.append(make('h2', {}, '选择控制台'), reconnectList, reconnectSwitchError, reconnectBack);
+  const reconnectTitle = make('h2');
+  reconnectSwitcher.append(reconnectTitle, reconnectList, reconnectSwitchError, reconnectBack);
+  const updateReconnectLanguage = () => {
+    keepaliveSwitch.textContent = t('切换控制台');
+    reconnectSwitch.textContent = t('切换控制台');
+    reconnectBack.textContent = t('返回连不上页');
+    reconnectTitle.textContent = t('选择控制台');
+    reconnectErrorText.textContent = t('长时间连不上：已切换到中台不可达。原页面状态已保留。');
+    reconnectHint.textContent = t('恢复后自动回到原来的页面，不停留在错误页。');
+  };
+  updateReconnectLanguage();
+  onLangChange(updateReconnectLanguage);
   reconnectPanel.append(reconnectRetry, reconnectSwitcher);
   reconnectSwitch.addEventListener('click', openReconnectSwitcher);
   reconnectBack.addEventListener('click', () => { keepaliveSwitching = false; closeReconnectSwitcher(); render(); reconnectSwitch.focus(); });
@@ -979,7 +1005,7 @@ function boot() {
       if (picker.hidden) return;
       settingsPage.renderConsoleList(pickerList, {
         consoles: hub.enabled ? hub.registry.list() : [],
-        onSelect: origin => { void selectConsole(origin).catch(error => { pickerError.textContent = error?.message || '切换失败，请重试'; }); },
+        onSelect: origin => { void selectConsole(origin).catch(error => { pickerError.textContent = error?.message || t('切换失败，请重试'); }); },
       });
     }).catch(() => { pickerError.textContent = '控制台列表加载失败，请重试'; });
   }
@@ -1000,7 +1026,7 @@ function boot() {
           switchingFromReconnect = true;
           reconnectSwitchError.textContent = '';
           try { await selectConsole(origin, { requireBound: true }); }
-          catch (error) { reconnectSwitchError.textContent = error?.message || '切换失败，请重试'; }
+          catch (error) { reconnectSwitchError.textContent = error?.message || t('切换失败，请重试'); }
           finally { switchingFromReconnect = false; }
         },
       });
@@ -1077,21 +1103,21 @@ function boot() {
       const reconnecting = view.connection !== 'online' && Boolean(view.alert);
       const keepAlive = hasKeepaliveContent(showMain);
       const failure = view.manualError;
-      const feedback = failure ? `${failure.at.toLocaleTimeString('zh-CN', { hourCycle: 'h23' })} 重试失败：${failure.message}` : '';
+      const feedback = failure ? t('{0} 重试失败：{1}', failure.at.toLocaleTimeString('zh-CN', { hourCycle: 'h23' }), failure.message) : '';
       if (reconnectFeedback.textContent !== feedback) reconnectFeedback.textContent = feedback;
       reconnectFeedback.hidden = !failure;
-      const statusText = reconnecting ? reconnectStatusText(view) : '';
+      const statusText = reconnecting ? reconnectStatusText(view, t) : '';
       const showKeepalive = reconnecting && keepAlive;
       keepaliveBanner.hidden = !showKeepalive;
       keepaliveRetry.disabled = view.manualRetrying;
-      keepaliveRetry.textContent = view.manualRetrying ? '正在重试…' : '立即重试';
-      const consoleLabel = (hooks.consoles?.list?.() || []).find(item => item.current)?.name || '控制台';
+      keepaliveRetry.textContent = view.manualRetrying ? t('正在重试…') : t('立即重试');
+      const consoleLabel = (hooks.consoles?.list?.() || []).find(item => item.current)?.name || t('控制台');
       const reason = view.alert === 'network'
-        ? '手机网络不通：请检查 Wi-Fi 或移动数据，恢复后自动刷新'
-        : `控制台没有回应：${consoleLabel} 已 15 秒无响应，可能休眠、断电或断网`;
+        ? t('手机网络不通：请检查 Wi-Fi 或移动数据，恢复后自动刷新')
+        : t('控制台没有回应：{0} 已 15 秒无响应，可能休眠、断电或断网', consoleLabel);
       const bannerMsg = failure
-        ? `${reason}（${feedback}）· 已保留当前页面与输入草稿`
-        : `${reason} · 已保留当前页面与输入草稿`;
+        ? t('{0}（{1}）· 已保留当前页面与输入草稿', reason, feedback)
+        : t('{0} · 已保留当前页面与输入草稿', reason);
       if (keepaliveText.textContent !== bannerMsg) keepaliveText.textContent = bannerMsg;
       reconnectBanner.hidden = !reconnecting || showKeepalive;
       reconnectBanner.textContent = statusText;
@@ -1101,21 +1127,25 @@ function boot() {
       if (reconnectPanel.hidden) closeReconnectSwitcher();
       reconnectSwitch.hidden = !hub.enabled;
       reconnectNow.disabled = view.manualRetrying;
-      reconnectNow.textContent = view.manualRetrying ? '正在重试…' : '立即重试';
+      reconnectNow.textContent = view.manualRetrying ? t('正在重试…') : t('立即重试');
       if (contentEl) contentEl.hidden = keepAlive ? false : !reconnectPanel.hidden;
       // 超时后内容保留但变浅；任何一次成功立即恢复。
       if (contentEl) { contentEl.classList.toggle('connection-stale', showKeepalive); contentEl.style.opacity = showKeepalive ? '0.55' : ''; }
     }
-    els.bindStatus.textContent = bindMessage;
+    els.bindStatus.textContent = bindMessage?.[bindMessageKey] ? t(bindMessage[bindMessageKey]) : bindMessage;
+    for (const button of document.querySelectorAll('#app-main [data-dismiss-banner]')) {
+      button.title = t('关闭报错');
+      button.setAttribute('aria-label', t('关闭报错'));
+    }
     els.lockError.textContent = state.lockError || '';
-    els.deviceName.textContent = state.device?.name || '未绑定设备';
+    els.deviceName.textContent = state.device?.name || t('未绑定设备');
     // 当前控制台常显（2026-12-05 主人定，设计稿 docs/2026-12-05-app-header-console-indicator.md）：
     // 与设置页「当前控制台」同一数据源，自定义名优先、缺省地址；未绑定不显示。
     const currentConsole = (hooks.consoles?.list?.() || []).find(item => item.current) || null;
     const consoleName = currentConsole ? String(currentConsole.name || currentConsole.origin || '') : '';
     els.consoleIndicator.hidden = !consoleName;
     if (consoleName) {
-      const label = `控制台：${consoleName}`;
+      const label = t('控制台：{0}', consoleName);
       if (els.consoleIndicator.textContent !== label) els.consoleIndicator.textContent = label;
       els.consoleIndicator.title = String(currentConsole.origin || consoleName);
     }
@@ -1125,7 +1155,7 @@ function boot() {
       if (els.routeModeBadge.textContent !== routeBadgeText) els.routeModeBadge.textContent = routeBadgeText;
     }
     if (els.settingsRouteStatus) {
-      const nextSettingsRoute = `当前链路状态：${routeBadgeText}`;
+      const nextSettingsRoute = t('当前链路状态：{0}', routeBadgeText);
       if (els.settingsRouteStatus.textContent !== nextSettingsRoute) els.settingsRouteStatus.textContent = nextSettingsRoute;
     }
     // 宽限期内失败不改顶栏圆点与文字：已有内容时仍显示在线，首连时显示正在连接。
@@ -1168,13 +1198,13 @@ function boot() {
       vpnRoute: targetMeta.route,
     }, async (_origin, consoleTokens) => {
       const vt = await ensureVpnTransport();
-      if (!vt) throw new MobileShellError('VPN_UNAVAILABLE', '官方通道模块未就绪，请重试');
+      if (!vt) throw new MobileShellError('VPN_UNAVAILABLE', t('官方通道模块未就绪，请重试'));
       const res = await vt.bindWithBackupOrQr({
         payloadText,
         name: els.bindName.value || 'Android 设备',
         platform: 'Android',
       });
-      if (typeof res?.deviceToken !== 'string' || !res.deviceToken) throw new MobileShellError('BIND_FAILED', '绑定失败：未取得设备凭证');
+      if (typeof res?.deviceToken !== 'string' || !res.deviceToken) throw new MobileShellError('BIND_FAILED', t('绑定失败：未取得设备凭证'));
       await consoleTokens.set(res.deviceToken);
       state.setToken(res.deviceToken);
       return res;
@@ -1183,7 +1213,7 @@ function boot() {
     if (wasUnlocked) {
       // 已解锁时添加：新控制台即当前，整页重建连接上下文并直接进入，免重复生物识别。
       rebuildShell(true);
-      return '绑定成功，正在切换到新控制台…';
+      return t('绑定成功，正在切换到新控制台…');
     }
     tokenStore = hub.registry.tokenStoreFor(hub.registry.current());
     if (!hub.booted) {
@@ -1192,7 +1222,7 @@ function boot() {
     }
     hub.adding = false;
     hub.enterAfterUnlock = true;
-    return '绑定成功，请通过系统验证解锁';
+    return t('绑定成功，请通过系统验证解锁');
   }
 
   async function doBind(payloadText) {
@@ -1213,19 +1243,19 @@ function boot() {
       if (hub.enabled) bindMessage = await bindHubConsole(payloadText, target);
       else {
         const vt = await ensureVpnTransport();
-        if (!vt) throw new MobileShellError('VPN_UNAVAILABLE', '官方通道模块未就绪，请重试');
+        if (!vt) throw new MobileShellError('VPN_UNAVAILABLE', t('官方通道模块未就绪，请重试'));
         const res = await vt.bindWithBackupOrQr({
           payloadText,
           name: els.bindName.value || 'Android 设备',
           platform: 'Android',
         });
-        if (typeof res?.deviceToken !== 'string' || !res.deviceToken) throw new MobileShellError('BIND_FAILED', '绑定失败：未取得设备凭证');
+        if (typeof res?.deviceToken !== 'string' || !res.deviceToken) throw new MobileShellError('BIND_FAILED', t('绑定失败：未取得设备凭证'));
         await tokenStore.set(res.deviceToken);
         state.setToken(res.deviceToken);
         singleVpnPeerMeta = res;
         activeRouteMode = 'relay';
         client = null;
-        bindMessage = '绑定成功，请通过系统验证解锁';
+        bindMessage = t('绑定成功，请通过系统验证解锁');
       }
       els.bindPayload.value = ''; // 一次性二维码内容不留在输入框里
       hub.storageFailed = false;
@@ -1234,7 +1264,7 @@ function boot() {
       await tryAutomaticUnlock();
       return true;
     } catch (error) {
-      bindMessage = error?.message || '绑定失败，请检查二维码是否有效或已过期';
+      bindMessage = error?.message || t('绑定失败，请检查二维码是否有效或已过期');
       render();
       return false;
     } finally {
@@ -1271,20 +1301,20 @@ function boot() {
     discoveredWifiConsole = null;
     els.wifiDiscoverBtn.disabled = true;
     if (els.wifiPairSubmit) els.wifiPairSubmit.disabled = true;
-    if (els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = '正在扫描同 Wi-Fi 控制台…';
+    if (els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = t('正在扫描同 Wi-Fi 控制台…');
     try {
       const vt = await ensureVpnTransport();
-      if (!vt) throw new Error('连接通道未就绪，请重试');
+      if (!vt) throw new Error(t('连接通道未就绪，请重试'));
       const res = await vt.discoverWifi();
       if (generation !== wifiDiscoverGeneration) return;
       if (res?.found) {
         discoveredWifiConsole = res;
-        if (els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = `已发现同 Wi-Fi 控制台：「${res.consoleName || 'NoMoTo 控制台'}」，请输入 6 位对位码`;
+        if (els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = t('已发现同 Wi-Fi 控制台：「{0}」，请输入 6 位对位码', res.consoleName || t('NoMoTo 控制台'));
       } else if (els.wifiDiscoverStatus) {
-        els.wifiDiscoverStatus.textContent = '未发现开启 10 分钟配对窗口的同 Wi-Fi 控制台（也可直接粘贴完整备用绑定码）';
+        els.wifiDiscoverStatus.textContent = t('未发现开启 10 分钟配对窗口的同 Wi-Fi 控制台（也可直接粘贴完整备用绑定码）');
       }
     } catch (error) {
-      if (generation === wifiDiscoverGeneration && els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = error?.message || '局域网扫描失败，请改用备用绑定码粘贴连接';
+      if (generation === wifiDiscoverGeneration && els.wifiDiscoverStatus) els.wifiDiscoverStatus.textContent = error?.message || t('局域网扫描失败，请改用备用绑定码粘贴连接');
     } finally {
       wifiDiscoverPending = false;
       els.wifiDiscoverBtn.disabled = false;
@@ -1296,7 +1326,7 @@ function boot() {
     if (wifiDiscoverPending || bindPending || scanSession) return;
     const vt = await ensureVpnTransport();
     if (wifiDiscoverPending || bindPending || scanSession) return;
-    if (!vt) { bindMessage = '连接通道未就绪，请重试'; render(); return; }
+    if (!vt) { bindMessage = fixedBindMessage('连接通道未就绪，请重试'); render(); return; }
     const pin = (els.wifiPairCode?.value || '').replace(/[\s-]+/g, '');
     bindPending = true;
     if (els.wifiPairSubmit) els.wifiPairSubmit.disabled = true;
@@ -1306,10 +1336,10 @@ function boot() {
     bindMessage = '';
     render();
     try {
-      if (!/^\d{6}$/.test(pin)) throw new MobileShellError('INVALID_PAIR', '请输入 6 位对位码');
+      if (!/^\d{6}$/.test(pin)) { bindMessage = fixedBindMessage('请输入 6 位对位码'); render(); return; }
       const targetWifi = discoveredWifiConsole || await vt.discoverWifi();
       discoveredWifiConsole = null;
-      if (!targetWifi?.found) throw new MobileShellError('WIFI_NOT_FOUND', '未发现同一 Wi-Fi 的控制台，请确认对位码已生成');
+      if (!targetWifi?.found) { bindMessage = fixedBindMessage('未发现同一 Wi-Fi 的控制台，请确认对位码已生成'); render(); return; }
       const res = await vt.pairWithSixDigitCode({
         pairCode: pin,
         name: els.bindName.value || 'Android 设备',
@@ -1318,7 +1348,7 @@ function boot() {
         tcpPort: targetWifi?.tcpPort,
         udpPort: targetWifi?.udpPort,
       });
-      if (typeof res?.deviceToken !== 'string' || !res.deviceToken || !res.peerId) throw new MobileShellError('BIND_FAILED', '绑定失败：未取得设备凭证');
+      if (typeof res?.deviceToken !== 'string' || !res.deviceToken || !res.peerId) { bindMessage = fixedBindMessage('绑定失败：未取得设备凭证'); render(); return; }
       const targetOrigin = res.lanOrigin || res.vpnRoute || window.location.origin;
       if (hub.enabled) {
         const wasUnlocked = state.canShowMain();
@@ -1339,7 +1369,7 @@ function boot() {
           activeRouteMode = res.lanOrigin ? 'p2p' : 'relay';
           client = null;
           if (els.wifiPairCode) els.wifiPairCode.value = '';
-          bindMessage = '同 Wi-Fi 6 位码配对成功，正在切换到新控制台…';
+          bindMessage = fixedBindMessage('同 Wi-Fi 6 位码配对成功，正在切换到新控制台…');
           rebuildShell(true);
           return;
         }
@@ -1362,12 +1392,12 @@ function boot() {
       if (els.wifiPairCode) els.wifiPairCode.value = '';
       hub.storageFailed = false;
       state.lockError = null;
-      bindMessage = '同 Wi-Fi 6 位码配对成功，请通过系统验证解锁';
+      bindMessage = fixedBindMessage('同 Wi-Fi 6 位码配对成功，请通过系统验证解锁');
       render();
       await tryAutomaticUnlock();
     } catch (error) {
       const raw = String(error?.message || '').replace(/autoloop:\/\/bind\S*|[0-9a-f]{64}/gi, '').trim();
-      bindMessage = raw || '6 位对位码验证失败，请核对电脑屏幕上的数字';
+      bindMessage = raw || fixedBindMessage('6 位对位码验证失败，请核对电脑屏幕上的数字');
       render();
     } finally {
       bindPending = false;
@@ -1379,11 +1409,17 @@ function boot() {
   });
 
   // 取景框收起后文案会上移：把状态行滚进可视区，保证失败原因手机上看得见（非浏览器环境无此方法时忽略）。
-  const showScanStatus = text => {
+  let scanStatusValue = '';
+  const showScanStatus = value => {
+    scanStatusValue = value;
+    const text = typeof value === 'function' ? value() : value;
     els.scanStatus.textContent = text;
     els.scanStatus.dataset.state = text ? 'shown' : '';
     if (text) { try { els.scanStatus.scrollIntoView?.({ block: 'nearest' }); } catch { /* 滚动失败不影响提示 */ } }
   };
+  onLangChange(() => {
+    if (typeof scanStatusValue === 'function') els.scanStatus.textContent = scanStatusValue();
+  });
 
   // 只清理「当前」会话：被取消/取代的旧启动晚归时不得误关新会话（pending start 与重启隔离）。
   const stopScan = (target = scanSession) => {
@@ -1400,7 +1436,7 @@ function boot() {
 
   const startScan = async (album = false) => {
     if (bindPending || els.bindSubmit.disabled || scanSession || els.scanBind.disabled) return;
-    showScanStatus(album ? '正在选择图片…' : '正在打开摄像头，请对准二维码…');
+    showScanStatus(() => album ? t('正在选择图片…') : t('正在打开摄像头，请对准二维码…'));
     const native = Boolean(window.Capacitor);
     els.scanVideo.hidden = native || album;
     els.scanCancel.hidden = false;
@@ -1409,23 +1445,24 @@ function boot() {
     els.bindSubmit.disabled = true;
     const camera = native || album ? null : window.AutoloopScanCamera || createUserMediaCamera({ video: els.scanVideo });
     const callbacks = {
-      onProgress: message => { if (scanSession === session) showScanStatus(message); },
+      onProgress: message => { if (scanSession === session) showScanStatus(() => t(message)); },
       onPayload: payloadText => {
         if (scanSession !== session) return;
         // 相机已先关闭，取景框收起；识别成功与绑定结果都落在固定状态行，不依赖输入框是否有内容。
         stopScan(session);
-        showScanStatus(SCAN_MESSAGES.recognized);
+        showScanStatus(() => t(SCAN_MESSAGES.recognized));
         els.bindPayload.value = payloadText; // 自动填入后走同一提交路径
         void doBind(payloadText).then(ok => {
           els.bindPayload.value = ''; // 扫到的码无论成败都不留在输入框
           // 成功：绑定成功文案在 bind-status；失败：把原因同时留在扫码状态行并提示可重试，且不出现任何成功文案。
-          showScanStatus(ok ? '' : `${bindMessage || '绑定未完成'}（二维码已识别但绑定未完成，可重新扫码或手工粘贴）`);
+          const reason = bindMessage;
+          showScanStatus(ok ? '' : () => t('{0}（二维码已识别但绑定未完成，可重新扫码或手工粘贴）', reason?.[bindMessageKey] ? t(reason[bindMessageKey]) : reason || t('绑定未完成')));
         });
       },
       onError: message => {
         if (scanSession !== session) return;
         stopScan(session);
-        showScanStatus(`${message}（可继续手工粘贴）`);
+        showScanStatus(() => t('{0}（可继续手工粘贴）', t(message)));
       },
     };
     const session = native || album
@@ -1442,14 +1479,14 @@ function boot() {
       // start 内部已覆盖已知失败；兜底：未知异常也必须关相机并给出可读提示，不再静默吞掉。
       if (scanSession === session) {
         stopScan(session);
-        showScanStatus(`${SCAN_MESSAGES.generic}`);
+        showScanStatus(() => t(SCAN_MESSAGES.generic));
       }
     }
   };
 
   els.scanBind.addEventListener('click', () => { void startScan(); });
   els.albumBind.addEventListener('click', () => { void startScan(true); });
-  els.scanCancel.addEventListener('click', () => { stopScan(); showScanStatus('已取消，可重新扫码或从相册选择。'); });
+  els.scanCancel.addEventListener('click', () => { stopScan(); showScanStatus(() => t('已取消，可重新扫码或从相册选择。')); });
   // 事件对象不能当作 stopScan 的 target 传入：用无参包装，离开页面时关闭当前会话的相机。
   const stopCurrentScan = () => { stopScan(); };
   window.addEventListener('pagehide', stopCurrentScan);
@@ -1487,7 +1524,7 @@ function boot() {
 
   const persistStartupLock = async (enabled, promptedVersion) => {
     const res = await window.AutoloopBiometric?.setStartupLock?.(enabled, promptedVersion);
-    if (!res || res.ok !== true) throw new Error(res?.message || '启动锁偏好保存失败');
+    if (!res || res.ok !== true) throw new Error(res?.message || t('启动锁偏好保存失败'));
     startupLock.enabled = Boolean(res.enabled);
     startupLock.promptedVersion = String(res.promptedVersion ?? promptedVersion ?? '');
     refreshStartupPromptFlag();
@@ -1511,7 +1548,7 @@ function boot() {
       await persistStartupLock(false, startupLock.version);
       await afterStartupChoice();
     } catch (error) {
-      if (els.startupGuideStatus) els.startupGuideStatus.textContent = error?.message || '保存失败，请重试';
+      if (els.startupGuideStatus) els.startupGuideStatus.textContent = error?.message || t('保存失败，请重试');
     } finally { els.startupGuideSkip.disabled = false; els.startupGuideEnable.disabled = false; }
   });
 
@@ -1521,20 +1558,20 @@ function boot() {
     try {
       try { startupLock.hasCredential = Boolean((await window.AutoloopBiometric?.getStartupLock?.())?.hasCredential); } catch { /* 用已读状态 */ }
       if (!startupLock.hasCredential) {
-        if (els.startupGuideStatus) els.startupGuideStatus.textContent = '请先为设备设置锁屏密码';
+        if (els.startupGuideStatus) els.startupGuideStatus.textContent = t('请先为设备设置锁屏密码');
         return;
       }
       let verified = false;
       try { verified = await biometric.verify(); } catch { verified = false; }
       const decision = decideStartupLockEnable({ hasCredential: true, verified });
       if (!decision.ok) {
-        if (els.startupGuideStatus) els.startupGuideStatus.textContent = decision.message;
+        if (els.startupGuideStatus) els.startupGuideStatus.textContent = t(decision.message);
         return;
       }
       try {
         await persistStartupLock(true, startupLock.version);
       } catch (error) {
-        if (els.startupGuideStatus) els.startupGuideStatus.textContent = error?.message || '未完成验证，启动锁未开启';
+        if (els.startupGuideStatus) els.startupGuideStatus.textContent = error?.message || t('未完成验证，启动锁未开启');
         return;
       }
       await afterStartupChoice();
@@ -1548,14 +1585,14 @@ function boot() {
     try {
       if (!want) {
         await persistStartupLock(false, startupLock.version);
-        if (els.startupLockStatus) els.startupLockStatus.textContent = '已关闭启动锁，下次冷启动直接进入';
+        if (els.startupLockStatus) els.startupLockStatus.textContent = t('已关闭启动锁，下次冷启动直接进入');
         render();
         return;
       }
       try { startupLock.hasCredential = Boolean((await window.AutoloopBiometric?.getStartupLock?.())?.hasCredential); } catch { /* 用已读状态 */ }
       if (!startupLock.hasCredential) {
         els.chkStartupLock.checked = false;
-        if (els.startupLockStatus) els.startupLockStatus.textContent = '请先为设备设置锁屏密码';
+        if (els.startupLockStatus) els.startupLockStatus.textContent = t('请先为设备设置锁屏密码');
         return;
       }
       let verified = false;
@@ -1563,16 +1600,16 @@ function boot() {
       const decision = decideStartupLockEnable({ hasCredential: true, verified });
       if (!decision.ok) {
         els.chkStartupLock.checked = false;
-        if (els.startupLockStatus) els.startupLockStatus.textContent = decision.message;
+        if (els.startupLockStatus) els.startupLockStatus.textContent = t(decision.message);
         return;
       }
       await persistStartupLock(true, startupLock.version);
       state.unlockSuccess();
       try { await hub.storage?.markSessionUnlocked?.(true); } catch { /* 忽略标记失败 */ }
-      if (els.startupLockStatus) els.startupLockStatus.textContent = '已开启启动锁';
+      if (els.startupLockStatus) els.startupLockStatus.textContent = t('已开启启动锁');
     } catch (error) {
       els.chkStartupLock.checked = Boolean(startupLock.enabled);
-      if (els.startupLockStatus) els.startupLockStatus.textContent = error?.message || '设置失败，请重试';
+      if (els.startupLockStatus) els.startupLockStatus.textContent = error?.message || t('设置失败，请重试');
     } finally { els.chkStartupLock.disabled = false; }
   });
 
@@ -1600,7 +1637,7 @@ function boot() {
       render();
       await reconnect();
     } catch (error) {
-      state.unlockFailure(error?.message || '生物识别不可用，请在已安装的 App 内打开');
+      state.unlockFailure(error?.message || t('生物识别不可用，请在已安装的 App 内打开'));
       render();
     }
   });
@@ -1609,17 +1646,16 @@ function boot() {
   // 「重新绑定 / 退出」一键清凭证且不可恢复：第一次点击只转为确认提示，3 秒内再点一次才执行。
   let rebindArmed = false;
   let rebindArmTimer = null;
-  const rebindLabel = els.rebind.textContent;
   const disarmRebind = () => {
     rebindArmed = false;
     if (rebindArmTimer) { clearTimeout(rebindArmTimer); rebindArmTimer = null; }
-    els.rebind.textContent = rebindLabel;
+    els.rebind.textContent = t('重新绑定 / 退出');
   };
   reconnectNow.addEventListener('click', () => { void reconnector.manualRetry().catch(() => {}); });
   els.rebind.addEventListener('click', () => {
     if (!rebindArmed) {
       rebindArmed = true;
-      els.rebind.textContent = '确认退出绑定？';
+      els.rebind.textContent = t('确认退出绑定？');
       rebindArmTimer = setTimeout(disarmRebind, 3000);
       return;
     }
@@ -1670,8 +1706,8 @@ function boot() {
       if ((clearTarget === true || clearTarget === 'core') && banner.classList.contains('core-banner')) banner.hidden = true;
       if ((clearTarget === true || clearTarget === 'sessions') && banner.classList.contains('sessions-banner')) banner.hidden = true;
       if (!banner.querySelector('[data-dismiss-banner]')) {
-        const dismiss = make('button', { type: 'button', className: 'core-banner-dismiss', title: '关闭报错' }, '×');
-        dismiss.setAttribute('aria-label', '关闭报错');
+        const dismiss = make('button', { type: 'button', className: 'core-banner-dismiss', title: t('关闭报错') }, '×');
+        dismiss.setAttribute('aria-label', t('关闭报错'));
         dismiss.dataset.dismissBanner = '';
         banner.appendChild(dismiss);
       }
@@ -1681,7 +1717,7 @@ function boot() {
     const banner = document.querySelector('#page-todos .core-banner');
     if (!banner) return;
     const msgEl = banner.querySelector('.core-banner-text');
-    if (msgEl) msgEl.textContent = String(text || '操作失败');
+    if (msgEl) msgEl.textContent = String(text || t('操作失败'));
     banner.hidden = false;
     syncMobileErrorBanners(false);
   };
@@ -1700,7 +1736,7 @@ function boot() {
       if (errEl) cardEl.insertBefore(statusEl, errEl);
       else cardEl.appendChild(statusEl);
     }
-    statusEl.textContent = '已提交，等会话接手';
+    statusEl.textContent = t('已提交，等会话接手');
     statusEl.hidden = false;
     if (answerText) statusEl.dataset.answer = answerText;
   };
@@ -1719,7 +1755,7 @@ function boot() {
     if (!host) {
       host = make('div', { id: 'mobile-decided-cards', className: 'mobile-decided-cards' });
       const todosSection = todosPage.querySelector('[data-core-section="todos"]');
-      if (todosSection?.parentElement) todosSection.parentElement.after(host);
+      if (todosSection) todosSection.after(host);
       else todosPage.appendChild(host);
     }
     const activeFilter = hooks.projectFilter?.current?.() || null;
@@ -1802,7 +1838,7 @@ function boot() {
     if (decidedBtn) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      showToast('这张卡已经回答过了');
+      showToast(t('这张卡已经回答过了'));
       return;
     }
     const cardEl = target.closest('#page-todos [data-card-id]');
@@ -1814,7 +1850,7 @@ function boot() {
     if ((isOption || isSubmit) && (mobileSubmittingCards.has(cardId) || mobileAnsweredReceipts.has(cardId))) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      showToast('这张卡已经回答过了');
+      showToast(t('这张卡已经回答过了'));
       return;
     }
     if (isSubmit) {
@@ -1887,7 +1923,7 @@ function boot() {
         }
         const isDup = payload?.idempotent === true || payload?.alreadyAnswered === true;
         if (isDup) {
-          showToast('这张卡已经回答过了');
+          showToast(t('这张卡已经回答过了'));
         }
         const rawCard = latestMobileCards.find(item => String(item?.id) === cardId);
         const priorAns = mobileAnsweredReceipts.get(cardId)?.answer || formatMobileCardAnswer({ ...(rawCard || {}), ...(payload || {}) });
@@ -1908,7 +1944,7 @@ function boot() {
       } catch (error) {
         mobileSubmittingCards.delete(cardId);
         clearCardSubmittingDom(cardId);
-        activeMobileTodosError = error?.message || '无法连接控制台，请重试';
+        activeMobileTodosError = error?.message || t('无法连接控制台，请重试');
         setTimeout(() => showMobileTodosBanner(activeMobileTodosError), 0);
         throw error;
       } finally {
@@ -2085,6 +2121,7 @@ function boot() {
     }).catch(() => { showPushStatus({ available: false, reason: 'LOAD_FAILED' }); });
   }
 
+  onLangChange(render);
   render();
 
   // 重启 App：安全存储里已有设备凭证时恢复「已绑定」状态，显示解锁卡而不是再次要求绑定。
@@ -2121,7 +2158,7 @@ function boot() {
         state.unlockSuccess();
         if (enterRequested) {
           try { await enterConsole(hub.registry.current()); return; }
-          catch (error) { hub.adding = true; bindMessage = error?.message || '连接失败，请重试'; }
+          catch (error) { hub.adding = true; bindMessage = error?.message || t('连接失败，请重试'); }
         }
       }
       render();
@@ -2136,4 +2173,8 @@ function boot() {
   })().catch(error => { console.error('[boot]', error?.message || 'boot failed'); render(); });
 }
 
-if (typeof document !== 'undefined') boot();
+if (typeof document !== 'undefined') {
+  initI18n();
+  mountLangButtons(document.getElementById('lang-switch'));
+  boot();
+}

@@ -58,6 +58,11 @@ try {
   assert.equal(await page.locator('#update-badge').textContent(), '有新版本');
   assert.match(await page.locator('.update-title').textContent(), /v999\.0\.0/);
   assert.match(await page.locator('.update-command').textContent(), /git merge --ff-only v999\.0\.0/);
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+  await page.waitForFunction(() => document.querySelector('#update-badge')?.textContent === 'New version available', null, { timeout: 5000 });
+  assert.match(await page.locator('.update-title').textContent(), /v999\.0\.0/);
+  assert.equal(await page.getByRole('button', { name: 'Hand to a session' }).count(), 1);
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
   for (const name of ['复制更新命令', '交给会话处理', '查看 release']) assert.equal(await page.getByText(name, { exact: true }).count(), 1, name);
   assert.equal(await page.getByRole('link', { name: '查看 release' }).getAttribute('href'), 'https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v999.0.0');
   await page.getByRole('button', { name: '复制更新命令' }).click();
@@ -99,6 +104,9 @@ try {
   await page.locator('#hub-update-check').click();
   await page.locator('#hub-update-result.new').waitFor();
   assert.equal(await page.locator('#hub-update-badge').textContent(), '有新版本');
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+  assert.match(await page.locator('#hub-update-result').textContent(), /Hub version.*v2\.0\.0.*current/i);
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
   await page.locator('#hub-update-result').getByRole('button', { name: '交给会话处理' }).click();
   await page.locator('#new-session-dialog[open]').waitFor();
   const hubPrompt = await page.locator('#new-session-request').inputValue();
@@ -109,6 +117,13 @@ try {
   await page.locator('.admin-subnav a[data-admin-pane="admin-updates"]').click();
   mode = 'latest'; await page.locator('#hub-update-check').click(); await page.locator('#hub-update-result.ok').waitFor();
   mode = 'fail'; await page.locator('#hub-update-check').click(); await page.locator('#hub-update-result.err').waitFor();
+  await page.route('**/api/hub-update-check', route => route.fulfill({ status: 200, contentType: 'application/json', body: '{' }));
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+  await page.locator('#hub-update-check').click();
+  await page.waitForFunction(() => document.querySelector('#hub-update-result')?.textContent.includes('Cannot reach the console'));
+  assert.match(await page.locator('#hub-update-result').textContent(), /Cannot reach the console/i);
+  await page.unroute('**/api/hub-update-check');
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
 
   // ---- 新建项目 · AGENTS.md ----
   await page.locator('#new-project-entry').click();
@@ -134,8 +149,10 @@ try {
   await page.locator('#new-project-entry').click();
   assert.equal(await page.locator('#project-create-agents').isChecked(), false, '再次打开恢复未勾选');
   await page.locator('#project-create-name').fill('ui-plain-app');
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
   await page.locator('#project-create-submit').click();
   await page.locator('#project-create-ok').waitFor();
+  assert.match(await page.locator('#project-create-ok').textContent(), /Created.*private.*ui-plain-app/i);
   assert.equal(existsSync(path.join(projectsRoot, 'ui-plain-app', 'AGENTS.md')), false);
 
   assert.deepEqual(errors, [], `页面不应有控制台错误：${errors.join(' | ')}`);

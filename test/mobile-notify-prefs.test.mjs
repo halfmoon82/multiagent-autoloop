@@ -85,6 +85,25 @@ function build({ consoles, net = fakeNet(), storage = keyedStorage() } = {}) {
   return { root, net, storage, list, timers, dispose, listeners, hub };
 }
 
+test('notification settings translate on language change and preserve console names', async () => {
+  const { setLang } = await import('../mobile/app/www/i18n.mjs');
+  globalThis.localStorage = { setItem() {} };
+  const h = build();
+  try {
+    await flush();
+    setLang('en');
+    assert.match(text(h.root), /System notifications: on/i);
+    assert.match(text(h.root), /台式机（书房）/);
+    assert.match(text(h.root), /Sending notifications/i);
+    setLang('zh');
+    assert.match(text(h.root), /系统通知：已开启/);
+  } finally {
+    h.dispose();
+    setLang('zh');
+    delete globalThis.localStorage;
+  }
+});
+
 test('列表：每台已绑定控制台一行，显示名称+origin，解绑设备不出现', async () => {
   const h = build();
   await flush();

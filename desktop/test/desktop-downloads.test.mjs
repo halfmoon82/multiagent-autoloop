@@ -412,8 +412,10 @@ test('will-download 全状态流转：downloading/completed/failed/cancelled/fil
   const openedPaths = [];
   const completedNotifications = [];
   const retriedCalls = [];
+  let language = 'zh';
 
   const manager = createDownloadManager({
+    getLanguage: () => language,
     downloadsDir,
     storePath: path.join(dir, 'downloads.json'),
     now: () => nowMs,
@@ -440,6 +442,10 @@ test('will-download 全状态流转：downloading/completed/failed/cancelled/fil
     totalBytes: 1000 * 1024,
   });
   const rec1 = manager.handleWillDownload(item1, { consoleId: 'con-a', consoleName: '主力控制台' });
+  language = 'en';
+  assert.match(manager.getSnapshot().items[0].statusText, /Downloading/);
+  assert.equal(manager.getSnapshot().items[0].consoleName, '主力控制台');
+  language = 'zh';
   assert.equal(rec1.status, 'downloading');
   assert.equal(rec1.consoleName, '主力控制台');
   assert.equal(item1.getSavePath(), path.join(downloadsDir, '项目交付包.zip'));

@@ -296,6 +296,11 @@ test('网页/Mac 浏览器：点击即显「已提交，等会话接手」、确
   });
   await page.waitForFunction(() => document.getElementById('toast')?.textContent?.includes('这张卡已经回答过了'));
 
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+  await page.evaluate(() => document.querySelector('#cards-list .decision-card[data-card="401"] button[data-action="answer-choice"][data-id="401:1"]').click());
+  await page.waitForFunction(() => document.getElementById('toast')?.textContent?.includes('This card has already been answered'));
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
+
   // 2. 请求落定（decided 未 closed）：显示「已回答：先完成验收」，待作答角标立即从 2 扣减到 1
   await page.waitForFunction(() => true); // 确保 release401 已挂载
   for (let i = 0; i < 30 && !release401; i++) await new Promise(r => setTimeout(r, 20));

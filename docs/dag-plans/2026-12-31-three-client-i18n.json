@@ -1,0 +1,26 @@
+{
+  "plan_id": "2026-12-31-three-client-i18n",
+  "title": "网页、Mac 与 APK 中英双语补全",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-31",
+  "decisionRef": "console-session:c826e2ea-1f00-4a9d-b4f3-036096a451f1 decision-i18n-three-client-design-20261231",
+  "design": {
+    "manifestPath": "docs/design/2026-12-31-three-client-i18n/design-manifest.json",
+    "approvalPath": "docs/design/2026-12-31-three-client-i18n/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "three-client-i18n",
+      "title": "补齐网页、Mac 与 APK 中英双语及回归",
+      "depends_on": [],
+      "task": {
+        "input": "#1252 的云端候选与已确认三端对照设计；鸿蒙不在范围内。",
+        "output": "三端固定界面、状态和错误消息可在中英间切换，保留用户内容，语言偏好持久化。",
+        "error_behavior": "语言存储不可用时回落中文，不影响已有功能。",
+        "acceptance_example": "英文界面无未翻译固定文案；中文逐字保持；390px 与 768px 无溢出；npm test 与 npm run test:browser 通过。",
+        "files": ["public/", "mobile/", "desktop/", "src/server.mjs", "test/", "package.json"],
+        "design": { "surfaceIds": ["web", "mac", "apk"], "states": ["zh", "en"], "interactions": ["switch-language", "reload"] }
+      }
+    }
+  ]
+}

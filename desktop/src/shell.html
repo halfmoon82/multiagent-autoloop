@@ -24,6 +24,7 @@
     </button>
     <button id="btn-notify-perm" class="notify-perm-pill" type="button" data-permission="unknown" title="点击打开系统通知设置">无法确认通知权限</button>
     <button id="btn-go-bind" class="add-tab" type="button">＋ 添加 / 打开控制台</button>
+    <div id="lang-switch" class="lang-switch" role="group" aria-label="界面语言 / Language" data-i18n-skip><button type="button" data-lang="zh" aria-pressed="true">中文</button><button type="button" data-lang="en" aria-pressed="false">EN</button></div>
   </header>
 
   <div id="notify-perm-banner" class="banner warn shell-banner" role="status" data-state="unknown" hidden>
@@ -39,12 +40,14 @@
 
   <main id="shell-stage" class="shell-stage">
     <section id="view-locked" class="bind-shell" aria-label="解锁 NoMoTo" hidden>
+      <div id="locked-lang-switch" class="lang-switch" role="group" aria-label="界面语言 / Language" data-i18n-skip><button type="button" data-lang="zh" aria-pressed="true">中文</button><button type="button" data-lang="en" aria-pressed="false">EN</button></div>
       <button id="unlock-app" type="button" class="btn-sm primary">使用系统验证解锁</button>
       <p id="unlock-status" class="status-line" role="status"></p>
     </section>
     <!-- 状态：启动锁首屏引导（初次安装或版本更新后首次打开且未开启时显示） -->
     <section id="view-startup-guide" class="bind-shell" aria-label="启动锁设置引导" hidden>
       <div class="box-inner">
+        <div id="startup-lang-switch" class="lang-switch" role="group" aria-label="界面语言 / Language" data-i18n-skip><button type="button" data-lang="zh" aria-pressed="true">中文</button><button type="button" data-lang="en" aria-pressed="false">EN</button></div>
         <h1 class="bind-heading">开启启动锁，保护控制台</h1>
         <p class="subtle">开启后，每次打开 App 都需使用 Touch ID 或这台 Mac 的登录密码验证才能进入控制台。</p>
         <p class="subtle">提示：未开启时，任何能打开本应用的人都能直接进入您的控制台。</p>

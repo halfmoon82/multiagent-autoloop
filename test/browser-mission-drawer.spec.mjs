@@ -182,6 +182,14 @@ try {
     });
     assert.equal(opened.exists, true, '点击入口应展开抽屉');
     assert.ok(opened.goalText.includes('完成日报接口、回归测试与合并单闭环'));
+    await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+    await page.waitForFunction(() => document.querySelector('.session-card[data-session="sess-mission-main"] .mission-bound-auth')?.textContent.includes('Authorized scope'), null, { timeout: 5000 });
+    const englishMission = await page.evaluate(() => document.querySelector('.session-card[data-session="sess-mission-main"] .mission-drawer')?.textContent || '');
+    assert.match(englishMission, /完成日报接口、回归测试与合并单闭环/);
+    assert.match(englishMission, /调整日报口径/);
+    assert.match(await page.locator('#session-items .session-item[data-session="sess-mission-main"] [data-session-preview]').textContent(), /Mission 2\/4 · 完成日报接口/);
+    assert.match(await page.locator('#session-sidebar-rail').getAttribute('aria-label'), /Expand sessions sidebar/);
+    await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
     assert.equal(opened.editLabel, '');
     assert.equal(puts.filter(item => item.id === 'sess-mission-main' && item.patch.autoSummary === true).length, 0, '展开抽屉不再自动发起模型归纳请求');
     assert.equal(opened.checkCount, 4);

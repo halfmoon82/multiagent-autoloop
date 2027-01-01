@@ -4,6 +4,7 @@
 // 不调用真实模型、不操作真实规则；移动端 core 为纯逻辑，可在 Node 里直接做边界测试。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -433,8 +434,9 @@ test('src/projects.mjs 只读摘要：稳定 id/显示名，空列表返回空�
   assert.equal(mobileProjectSummaries([{ name: '', path: '' }]).length, 0, '无效项目不编造条目');
   const root = mkdtempSync(path.join(tmpdir(), 'mobile-core-projects-'));
   try {
-    mkdirSync(path.join(root, 'alpha', '.git'), { recursive: true });
-    const found = discoverGitProjects({ roots: [root] });
+    mkdirSync(path.join(root, 'alpha'), { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: path.join(root, 'alpha') });
+    const found = discoverGitProjects({ roots: [root], home: null });
     assert.equal(found.length, 1);
     assert.deepEqual(found[0].mobileSummary, { id: path.join(root, 'alpha'), label: 'alpha' });
   } finally { rmSync(root, { recursive: true, force: true }); }

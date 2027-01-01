@@ -24,6 +24,19 @@ const dagDetail = {
   nodeRuns: [{ nodeId: 'a', status: 'done', agent: 'Codex', model: 'K3.1', usage: { cost: 0.5, input: 10, output: 5 } }],
 };
 
+test('英文 DAG 进度翻译指标并保留节点原名', async () => {
+  const { setLang } = await import('../public/i18n.mjs');
+  const previous = globalThis.localStorage;
+  globalThis.localStorage = { setItem() {} };
+  try {
+    setLang('en');
+    const view = buildDagView(dagDetail);
+    assert.equal(view.metrics[0][0], 'Current wave');
+    assert.match(view.subtitle, /3 nodes/);
+    assert.equal(view.nodes[0].title, '账户');
+  } finally { setLang('zh'); globalThis.localStorage = previous; }
+});
+
 test('串行链与 DAG 映射为同构视图模型：相同分组语言、相同四栏节点字段', () => {
   const s = buildSerialView(serialChain, '链累计 · 120 Token · $0.21');
   const d = buildDagView(dagDetail);

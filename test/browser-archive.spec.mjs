@@ -89,6 +89,11 @@ try {
   await dagItem.locator('.arch-art-row').first().waitFor();
   assert.equal(await dagItem.locator('.arch-art-row').count(), 1, '产物列表只列真实存在的计划文件');
   assert.ok((await dagItem.locator('.arch-art-row').first().innerText()).includes('docs/report.md'));
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+  await page.waitForFunction(() => document.querySelector('.arch-art-row button[data-action="archive-artifact-view"]')?.textContent === 'Preview', null, { timeout: 5000 });
+  assert.match(await section.innerText(), /Alpha DAG 任务/);
+  assert.match(await section.innerText(), /docs\/report\.md/);
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
   await dagItem.locator('.arch-art-row button[data-action="archive-artifact-view"]').click();
   await page.locator('#artifact-dialog[open]').waitFor();
   assert.equal(await page.locator('#artifact-title').innerText(), 'report.md');

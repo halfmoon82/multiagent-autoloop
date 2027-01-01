@@ -474,6 +474,8 @@ export function buildContextRing(session = null) {
     percent,
     usedTokens: used,
     windowTokens: window,
+    usedText,
+    windowText,
     usageText,
     source: usage?.source ?? null,
     updatedAt: usage?.updatedAt ?? null,

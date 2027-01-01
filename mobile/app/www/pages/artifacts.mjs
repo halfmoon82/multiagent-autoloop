@@ -3,6 +3,7 @@
 // 预览打开即全屏，顶栏「‹ 返回 / 文件名 / 下载 / 分享」；音视频原生控件 + 倍速，离开/折叠自动停播；
 // 图片可缩放（SVG 仅按 <img> 显示）；HTML 全屏沙箱；其余类型卡片仅给下载/用系统打开/分享，不运行可执行文件。
 // 下载经 ctx.hooks.download(url, name) 走原生桥，不用普通链接跳转；返回会话保留返回态。
+import { t } from '../i18n.mjs';
 
 // 视图模型按环境解析：浏览器里 /mobile/pages/ 用 ../src/ 命中 /mobile/src/；Node 测试从文件路径回退。
 const loadViewModel = typeof window === 'undefined'
@@ -16,12 +17,12 @@ const ARTIFACT_HTML_MAX_BYTES = 20 * 1024 * 1024;
 function friendlyHtmlPreviewError(err) {
   const msg = String(err?.message || '').trim();
   if (err?.status === 413 || /20MB|过大|too large/i.test(msg)) {
-    return '该 HTML 文件超过 20MB 在线预览上限，请下载后查看';
+    return t('该 HTML 文件超过 20MB 在线预览上限，请下载后查看');
   }
-  if (/SVG/i.test(msg)) return 'SVG 仅支持按图片预览，不能作为 HTML 执行';
-  if (/不存在|移出|404/i.test(msg)) return '产物不存在或已移出会话目录，请稍后重试';
+  if (/SVG/i.test(msg)) return t('SVG 仅支持按图片预览，不能作为 HTML 执行');
+  if (/不存在|移出|404/i.test(msg)) return t('产物不存在或已移出会话目录，请稍后重试');
   if (msg && /[\u4e00-\u9fa5]/.test(msg) && msg.length <= 80 && !msg.startsWith('{')) return msg;
-  return '预览加载失败，请重试或下载查看';
+  return t('预览加载失败，请重试或下载查看');
 }
 
 export { loadViewModel };
@@ -271,10 +272,10 @@ function setup(ctx, doc, win, root, F) {
         await win.navigator.share({ title: payload.name, text: payload.name, url: payload.url });
         return;
       }
-      setActionNotice(`当前环境不支持直接分享，可下载 ${payload.name}`);
+      setActionNotice(t('当前环境不支持直接分享，可下载 {0}', payload.name));
     } catch (err) {
       if (err?.name === 'AbortError') return;
-      setActionNotice(`分享未完成：${str(err?.message || '请改用下载')}`);
+      setActionNotice(t('分享未完成：{0}', str(err?.message || t('请改用下载'))));
     }
   }
 
@@ -297,7 +298,7 @@ function setup(ctx, doc, win, root, F) {
       // 无系统打开桥时安全回落为下载，不在预览中执行可执行文件。
       apply(downloadArtifact(browser, selected.id, baseUrl(), ctx.peerMeta));
     } catch (err) {
-      setActionNotice(`无法调用系统打开：${str(err?.message || '请先下载查看')}`);
+      setActionNotice(t('无法调用系统打开：{0}', str(err?.message || t('请先下载查看'))));
     }
   }
 
@@ -323,7 +324,7 @@ function setup(ctx, doc, win, root, F) {
   function buildRateControls(mediaEl) {
     const bar = el(doc, 'div', 'artifacts-media-controls');
     bar.setAttribute('role', 'group');
-    bar.setAttribute('aria-label', '播放倍速');
+    bar.setAttribute('aria-label', t('播放倍速'));
     const btns = [];
     for (const rate of PLAYBACK_RATES) {
       const btn = button(doc, rate === 1 ? 'artifacts-rate-btn active' : 'artifacts-rate-btn', `${rate}x`, () => {
@@ -357,7 +358,7 @@ function setup(ctx, doc, win, root, F) {
     applyScale(1);
     const outBtn = button(doc, 'artifacts-zoom-btn artifacts-zoom-out', '−', () => applyScale(scale - 0.25));
     const inBtn = button(doc, 'artifacts-zoom-btn artifacts-zoom-in', '+', () => applyScale(scale + 0.25));
-    const fitBtn = button(doc, 'artifacts-zoom-btn artifacts-zoom-fit', '适应', () => applyScale(1));
+    const fitBtn = button(doc, 'artifacts-zoom-btn artifacts-zoom-fit', t('适应'), () => applyScale(1));
     imgEl.addEventListener('dblclick', () => applyScale(scale > 1 ? 1 : 2));
     bar.appendChild(outBtn);
     bar.appendChild(resetBtn);
@@ -498,16 +499,16 @@ function setup(ctx, doc, win, root, F) {
     if (previewFailure && (!plan.selected || str(plan.selected.id) !== previewFailure.id)) previewFailure = null;
 
     const head = el(doc, 'div', 'artifacts-head');
-    head.appendChild(el(doc, 'strong', 'artifacts-entry', plan.entryLabel));
-    head.appendChild(el(doc, 'span', 'artifacts-count', `${plan.count} 项`));
-    if (plan.layout === 'fold') head.appendChild(el(doc, 'span', 'artifacts-layout', plan.layoutLabel));
+    head.appendChild(el(doc, 'strong', 'artifacts-entry', t(plan.entryLabel)));
+    head.appendChild(el(doc, 'span', 'artifacts-count', t('{0} 项', plan.count)));
+    if (plan.layout === 'fold') head.appendChild(el(doc, 'span', 'artifacts-layout', t(plan.layoutLabel)));
     nodes.push(head);
 
     const banners = [];
     if (plan.error) {
       const errorBox = el(doc, 'div', 'artifacts-error');
       errorBox.appendChild(el(doc, 'span', 'artifacts-error-text', plan.error));
-      errorBox.appendChild(button(doc, 'artifacts-retry', '重试', () => {
+      errorBox.appendChild(button(doc, 'artifacts-retry', t('重试'), () => {
         browser = clearError(browser);
         render();
       }));
@@ -517,8 +518,8 @@ function setup(ctx, doc, win, root, F) {
     if (previewFailure) {
       const box = el(doc, 'div', 'artifacts-preview-error');
       box.setAttribute('role', 'status');
-      box.appendChild(el(doc, 'span', 'artifacts-preview-error-text', previewFailure.message || '预览加载失败，可重试'));
-      box.appendChild(button(doc, 'artifacts-preview-retry', '重试', () => {
+      box.appendChild(el(doc, 'span', 'artifacts-preview-error-text', previewFailure.message || t('预览加载失败，可重试')));
+      box.appendChild(button(doc, 'artifacts-preview-retry', t('重试'), () => {
         const target = previewFailure;
         previewFailure = null;
         if (target.kind === 'html') void togglePreview(target.selected);
@@ -526,7 +527,7 @@ function setup(ctx, doc, win, root, F) {
         else void openImagePreview(target.selected);
       }));
       if (previewFailure.selected && !isOverDownloadLimit(previewFailure.selected.id)) {
-        box.appendChild(button(doc, 'artifacts-preview-download', '下载', () => {
+        box.appendChild(button(doc, 'artifacts-preview-download', t('下载'), () => {
           apply(downloadArtifact(browser, previewFailure.selected.id, baseUrl(), ctx.peerMeta));
         }));
       }
@@ -539,10 +540,10 @@ function setup(ctx, doc, win, root, F) {
       box.setAttribute('data-phase', feedback.phase);
       box.appendChild(el(doc, 'span', 'artifacts-download-text', feedback.text));
       if (feedback.retry && feedback.effect) {
-        box.appendChild(button(doc, 'artifacts-download-retry', '重试', () => runDownload(feedback.effect)));
+        box.appendChild(button(doc, 'artifacts-download-retry', t('重试'), () => runDownload(feedback.effect)));
       }
       if (feedback.rebind) {
-        box.appendChild(button(doc, 'artifacts-download-rebind', '去重新绑定', () => {
+        box.appendChild(button(doc, 'artifacts-download-rebind', t('去重新绑定'), () => {
           if (typeof hooks.openSettings === 'function') hooks.openSettings();
         }));
       }
@@ -557,7 +558,7 @@ function setup(ctx, doc, win, root, F) {
     list.hidden = !plan.listVisible;
     for (const row of plan.artifacts) {
       const overLimit = isOverDownloadLimit(row.id);
-      const label = `${row.name} · ${row.taskLabel} · ${row.sizeText}${overLimit ? ' · 超过上限' : ''}`;
+      const label = `${row.name} · ${row.taskLabel} · ${row.sizeText}${overLimit ? ` · ${t('超过上限')}` : ''}`;
       const item = button(doc, overLimit ? 'artifacts-row artifacts-row-over-limit' : 'artifacts-row', label, () => {
         pauseMediaTree(root);
         revokeObjectUrls();
@@ -576,32 +577,32 @@ function setup(ctx, doc, win, root, F) {
       const selectedOverLimit = isOverDownloadLimit(plan.selected.id);
       const kindInfo = classifyMobilePreview(plan.selected);
       const raw = rawArtifactById(plan.selected.id);
-      const sizeText = str(plan.selected.sizeText || formatBytes(raw?.size) || '未知大小');
+      const sizeText = str(plan.selected.sizeText || formatBytes(raw?.size) || t('未知大小'));
       reader.setAttribute('data-fullscreen', '1');
       reader.setAttribute('data-preview-kind', kindInfo.kind);
 
       // 顶栏：‹ 返回 / 文件名 / 下载 / 分享
       const topbar = el(doc, 'div', 'artifacts-reader-topbar');
-      topbar.appendChild(button(doc, 'artifacts-topbar-back', '‹ 返回', () => leavePreview()));
+      topbar.appendChild(button(doc, 'artifacts-topbar-back', t('‹ 返回'), () => leavePreview()));
       topbar.appendChild(el(doc, 'h3', 'artifacts-reader-title', plan.selected.name));
       if (selectedOverLimit) {
-        const dlBtn = button(doc, 'artifacts-download artifacts-download-disabled', '超过上限，无法下载', () => {});
+        const dlBtn = button(doc, 'artifacts-download artifacts-download-disabled', t('超过上限，无法下载'), () => {});
         dlBtn.disabled = true;
         dlBtn.setAttribute('disabled', 'disabled');
         dlBtn.setAttribute('aria-disabled', 'true');
         topbar.appendChild(dlBtn);
       } else {
-        topbar.appendChild(button(doc, 'artifacts-download', `下载 ${plan.selected.name}`, () => {
+        topbar.appendChild(button(doc, 'artifacts-download', t('下载 {0}', plan.selected.name), () => {
           apply(downloadArtifact(browser, plan.selected.id, baseUrl(), ctx.peerMeta));
         }));
       }
-      topbar.appendChild(button(doc, 'artifacts-topbar-share', '分享', () => { void shareSelected(plan.selected); }));
+      topbar.appendChild(button(doc, 'artifacts-topbar-share', t('分享'), () => { void shareSelected(plan.selected); }));
       reader.appendChild(topbar);
 
       const contentWrap = el(doc, 'div', 'artifacts-reader-content');
       for (const banner of banners) contentWrap.appendChild(banner);
       contentWrap.appendChild(el(doc, 'p', 'artifacts-reader-meta',
-        `${plan.selected.path} · ${plan.selected.kindLabel} · ${sizeText} · 只读`));
+        `${plan.selected.path} · ${plan.selected.kindLabel} · ${sizeText} · ${t('只读')}`));
 
       if (actionNotice) {
         const noticeEl = el(doc, 'p', 'artifacts-action-notice', actionNotice);
@@ -610,7 +611,7 @@ function setup(ctx, doc, win, root, F) {
       }
 
       if (selectedOverLimit) {
-        contentWrap.appendChild(el(doc, 'div', 'artifacts-unsupported-preview', '文件超过 300MB 下载上限，无法在线预览或下载'));
+        contentWrap.appendChild(el(doc, 'div', 'artifacts-unsupported-preview', t('文件超过 300MB 下载上限，无法在线预览或下载')));
       } else if (kindInfo.kind === 'video') {
         const inlineUrl = buildInlineMediaUrl(baseUrl(), plan.selected.sessionId, plan.selected.path);
         previewBox = el(doc, 'div', 'artifacts-preview artifacts-preview-video');
@@ -633,7 +634,7 @@ function setup(ctx, doc, win, root, F) {
         previewBox.hidden = false;
         const card = el(doc, 'div', 'artifacts-audio-card');
         const headRow = el(doc, 'div', 'artifacts-audio-head');
-        headRow.appendChild(el(doc, 'span', 'artifacts-audio-badge', '音频'));
+        headRow.appendChild(el(doc, 'span', 'artifacts-audio-badge', t('音频')));
         const metaWrap = el(doc, 'div', 'artifacts-audio-meta-wrap');
         metaWrap.appendChild(el(doc, 'strong', 'artifacts-audio-name', plan.selected.name));
         metaWrap.appendChild(el(doc, 'span', 'artifacts-audio-size', sizeText));
@@ -655,13 +656,13 @@ function setup(ctx, doc, win, root, F) {
         if (Number.isFinite(htmlSize) && htmlSize > ARTIFACT_HTML_MAX_BYTES) {
           const capBox = el(doc, 'div', 'artifacts-preview-error artifacts-html-cap');
           capBox.setAttribute('role', 'status');
-          capBox.appendChild(el(doc, 'span', 'artifacts-preview-error-text', '该 HTML 文件超过 20MB 在线预览上限，请下载后查看'));
-          capBox.appendChild(button(doc, 'artifacts-preview-download', '下载', () => {
+          capBox.appendChild(el(doc, 'span', 'artifacts-preview-error-text', t('该 HTML 文件超过 20MB 在线预览上限，请下载后查看')));
+          capBox.appendChild(button(doc, 'artifacts-preview-download', t('下载'), () => {
             apply(downloadArtifact(browser, plan.selected.id, baseUrl(), ctx.peerMeta));
           }));
           contentWrap.appendChild(capBox);
         } else {
-          contentWrap.appendChild(button(doc, 'artifacts-preview-toggle', '预览', () => {
+          contentWrap.appendChild(button(doc, 'artifacts-preview-toggle', t('预览'), () => {
             void togglePreview(plan.selected);
           }));
           previewBox = el(doc, 'div', 'artifacts-preview artifacts-preview-html');
@@ -675,15 +676,15 @@ function setup(ctx, doc, win, root, F) {
       } else if (kindInfo.kind === 'image') {
         if (plan.selected.imageOverCap) {
           contentWrap.appendChild(el(doc, 'div', 'artifacts-image-cap',
-            '图片超过 5MB，无法在线预览，请下载查看'));
+            t('图片超过 5MB，无法在线预览，请下载查看')));
         } else {
-          contentWrap.appendChild(button(doc, 'artifacts-preview-toggle artifacts-image-preview', '在线查看', () => {
+          contentWrap.appendChild(button(doc, 'artifacts-preview-toggle artifacts-image-preview', t('在线查看'), () => {
             void openImagePreview(plan.selected);
           }));
           previewBox = el(doc, 'div', 'artifacts-preview artifacts-preview-image-box');
           previewBox.hidden = true;
           const img = el(doc, 'img', 'artifacts-preview-image');
-          img.setAttribute('alt', `${plan.selected.name} 预览`);
+          img.setAttribute('alt', t('{0} 预览', plan.selected.name));
           previewBox.appendChild(buildZoomableImageBox(img));
           contentWrap.appendChild(previewBox);
         }
@@ -693,16 +694,16 @@ function setup(ctx, doc, win, root, F) {
         previewBox = el(doc, 'div', 'artifacts-preview artifacts-preview-image-box');
         previewBox.hidden = false;
         const img = el(doc, 'img', 'artifacts-preview-image');
-        img.setAttribute('alt', `${plan.selected.name} 预览`);
+        img.setAttribute('alt', t('{0} 预览', plan.selected.name));
         img.setAttribute('src', inlineUrl);
         previewBox.appendChild(buildZoomableImageBox(img));
         contentWrap.appendChild(previewBox);
       } else if (kindInfo.kind === 'text') {
         if (plan.selected.textOverCap) {
           contentWrap.appendChild(el(doc, 'div', 'artifacts-text-cap',
-            '文本超过 500KB，无法在线预览，请下载查看'));
+            t('文本超过 500KB，无法在线预览，请下载查看')));
         } else {
-          contentWrap.appendChild(button(doc, 'artifacts-preview-toggle artifacts-text-preview', '在线预览', () => {
+          contentWrap.appendChild(button(doc, 'artifacts-preview-toggle artifacts-text-preview', t('在线预览'), () => {
             void openTextPreview(plan.selected);
           }));
           previewBox = el(doc, 'div', 'artifacts-preview artifacts-preview-doc');
@@ -719,17 +720,17 @@ function setup(ctx, doc, win, root, F) {
         card.appendChild(el(doc, 'strong', 'artifacts-other-name', plan.selected.name));
         card.appendChild(el(doc, 'span', 'artifacts-other-size', sizeText));
         const hint = kindInfo.executable
-          ? '可执行或安装包文件不在预览中运行，请下载或用系统打开'
-          : '该格式暂不支持在线预览，请下载后查看';
+          ? t('可执行或安装包文件不在预览中运行，请下载或用系统打开')
+          : t('该格式暂不支持在线预览，请下载后查看');
         card.appendChild(el(doc, 'div', 'artifacts-unsupported-preview', hint));
         const actions = el(doc, 'div', 'artifacts-other-actions');
-        actions.appendChild(button(doc, 'artifacts-card-download', '下载', () => {
+        actions.appendChild(button(doc, 'artifacts-card-download', t('下载'), () => {
           apply(downloadArtifact(browser, plan.selected.id, baseUrl(), ctx.peerMeta));
         }));
-        actions.appendChild(button(doc, 'artifacts-card-open', '用系统打开', () => {
+        actions.appendChild(button(doc, 'artifacts-card-open', t('用系统打开'), () => {
           void openWithSystem(plan.selected);
         }));
-        actions.appendChild(button(doc, 'artifacts-card-share', '分享', () => {
+        actions.appendChild(button(doc, 'artifacts-card-share', t('分享'), () => {
           void shareSelected(plan.selected);
         }));
         card.appendChild(actions);
@@ -742,9 +743,9 @@ function setup(ctx, doc, win, root, F) {
 
     const backBar = el(doc, 'div', 'artifacts-back');
     if (plan.canReturn) {
-      backBar.appendChild(button(doc, 'artifacts-back-session', '返回会话', () => leavePreview()));
+      backBar.appendChild(button(doc, 'artifacts-back-session', t('返回会话'), () => leavePreview()));
     } else if (plan.readerVisible) {
-      backBar.appendChild(button(doc, 'artifacts-back-list', '返回列表', () => leavePreview()));
+      backBar.appendChild(button(doc, 'artifacts-back-list', t('返回列表'), () => leavePreview()));
     }
     if (backBar.children.length) nodes.push(backBar);
 

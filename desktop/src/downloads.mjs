@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { translateFor } from '../../mobile/src/core/i18n.mjs';
 
 export const MAX_DOWNLOAD_ENTRIES = 100;
 export const DOWNLOAD_RETENTION_DAYS = 30;
@@ -118,25 +119,25 @@ export function formatDownloadSpeed(bytesPerSec) {
   return `${formatDownloadBytes(value)}/s`;
 }
 
-export function formatDownloadStatusText(item) {
+export function formatDownloadStatusText(item, language = 'zh') {
   if (!item || typeof item !== 'object') return '';
   switch (item.status) {
     case 'downloading': {
       const received = formatDownloadBytes(item.receivedBytes || 0);
       const sizePart = item.totalBytes > 0 ? `${received} / ${formatDownloadBytes(item.totalBytes)}` : received;
       const speedPart = formatDownloadSpeed(item.speedBytesPerSec);
-      return [sizePart, speedPart, '下载中'].filter(Boolean).join(' · ');
+      return [sizePart, speedPart, translateFor(language, '下载中')].filter(Boolean).join(' · ');
     }
     case 'completed': {
       const total = item.totalBytes || item.receivedBytes || 0;
-      return total > 0 ? `${formatDownloadBytes(total)} · 完成` : '完成';
+      return total > 0 ? translateFor(language, '{0} · 完成', formatDownloadBytes(total)) : translateFor(language, '完成');
     }
     case 'failed':
-      return `失败 · ${cleanText(item.error || '下载中断，请重试', 160)}`;
+      return translateFor(language, '失败 · {0}', cleanText(item.error || translateFor(language, '下载中断，请重试'), 160));
     case 'cancelled':
-      return '已取消';
+      return translateFor(language, '已取消');
     case 'file-deleted':
-      return '文件已删除 · 原文件已移走或删除';
+      return translateFor(language, '文件已删除 · 原文件已移走或删除');
     default:
       return '';
   }
@@ -207,7 +208,7 @@ function normalizePersistedRecord(raw, nowIso) {
   };
 }
 
-function serializeForUi(record) {
+function serializeDownloadForUi(record, language) {
   return {
     id: record.id,
     filename: record.filename,
@@ -222,7 +223,7 @@ function serializeForUi(record) {
     progress: record.progress,
     error: record.error,
     retryable: isRetryableConsoleDownloadUrl(record.url),
-    statusText: formatDownloadStatusText(record),
+    statusText: formatDownloadStatusText(record, language),
     startedAt: record.startedAt,
     updatedAt: record.updatedAt,
     finishedAt: record.finishedAt,
@@ -255,7 +256,9 @@ export function createDownloadManager({
   onCompleted = () => {},
   onRetry = null,
   canResume = () => false,
+  getLanguage = () => 'zh',
 } = {}) {
+  const serializeForUi = record => serializeDownloadForUi(record, getLanguage());
   let records = [];
   const activeItems = new Map(); // id -> { item, lastBytes, lastAt }
   const reservedPaths = new Set();

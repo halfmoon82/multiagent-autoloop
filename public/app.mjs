@@ -1,3 +1,4 @@
+import { t, i18nTable, initI18n, mountLangButtons, setLang, useChineseForSession, onLangChange } from './i18n.mjs';
 import { openRuleForm } from './rule-form.mjs';
 import { renderProjectCreatePreview, renderProjectManageBody, projectNameValid, renderSummary, renderCapacityStatus, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, formatCardAnswer, safeProjectForCard, designConfirmSessions, renderSourceAuditProgress, renderWorkSections, renderSessionItems, sessionItemStatus, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine, toggleContextPopover, isContextPopoverOpen, setContextCompactPending, isContextCompactPending } from './views.mjs';
 import { projectName } from './format.mjs';
@@ -29,6 +30,18 @@ const sourceAuditSelections = new Map();
 let archivedViewSeq = 0;
 function clearArchivedView() { archivedViewSeq += 1; state.archivedView = ''; }
 const $ = id => document.getElementById(id);
+if (!isHarmonyShell()) {
+  initI18n();
+  mountLangButtons($('lang-switch'));
+  if (window.nomotoDesktop?.isDesktop && typeof window.nomotoDesktop.onLanguageChange === 'function') {
+    $('lang-switch').hidden = true;
+    window.nomotoDesktop.onLanguageChange(setLang);
+  }
+  onLangChange(() => { state.projectsKey = null; connectionState.refreshLanguage(); render(); updateNewSessionTier(); });
+} else {
+  useChineseForSession();
+  $('lang-switch').hidden = true;
+}
 const sidebar = $('session-sidebar');
 const sidebarToggle = $('session-sidebar-toggle');
 const sidebarRail = $('session-sidebar-rail');
@@ -62,8 +75,8 @@ function setNoticeDom(text, isError = false) {
     const dismiss = el('button', 'notice-dismiss', '×');
     dismiss.type = 'button';
     dismiss.dataset.action = 'dismiss-notice';
-    dismiss.setAttribute('aria-label', '关闭报错');
-    dismiss.title = '关闭报错';
+    dismiss.setAttribute('aria-label', t('关闭报错'));
+    dismiss.title = t('关闭报错');
     box.replaceChildren(span, dismiss);
   }
   span.textContent = currentNoticeText;
@@ -121,7 +134,7 @@ export async function api(path, options = {}) {
   const timedOut = new Promise((_, reject) => {
     timer = setTimeout(() => {
       controller.abort();
-      reject(Object.assign(new Error('请求超时，请稍后重试'), { name: 'TimeoutError', code: 'REQUEST_TIMEOUT' }));
+      reject(Object.assign(new Error(t('请求超时，请稍后重试')), { name: 'TimeoutError', code: 'REQUEST_TIMEOUT' }));
     }, timeoutMs);
     timer?.unref?.();
   });
@@ -140,14 +153,14 @@ export async function api(path, options = {}) {
       const trimmed = String(rawText || '').trimStart();
       const isHtml = /text\/html/i.test(contentType) || /^<!doctype\s+html[\s>]|^<html[\s>]/i.test(trimmed);
       const error = new Error(isHtml
-        ? `接口 ${path} 返回了网页（HTML）而非数据，请检查自有域名是否指向控制台服务`
-        : `接口 ${path} 返回的数据不是有效 JSON，请检查服务状态`);
+        ? t('接口 {0} 返回了网页（HTML）而非数据，请检查自有域名是否指向控制台服务', path)
+        : t('接口 {0} 返回的数据不是有效 JSON，请检查服务状态', path));
       error.code = isHtml ? 'NON_JSON_HTML_RESPONSE' : 'INVALID_JSON_RESPONSE';
       error.status = response.status;
       throw error;
     }
     if (!response.ok) {
-      const error = new Error(data.error || `请求失败（${response.status}）`);
+      const error = new Error(data.error || t('请求失败（{0}）', response.status));
       error.status = response.status;
       if (data.code) error.code = data.code;
       if (data.designHandoff) error.designHandoff = data.designHandoff;
@@ -182,7 +195,7 @@ function normalizeDesignHandoff(raw, audit = null, fallbackId = '') {
   const project = String(src.project || audit?.project || '').trim();
   const items = Array.isArray(src.items)
     ? src.items.map(item => ({
-      title: String(item?.title || '界面优化项').trim(),
+      title: String(item?.title || '界面优化项').trim(), // i18n-ignore: agent prompt fallback
       files: Array.isArray(item?.files) ? item.files.map(f => String(f || '').trim()).filter(Boolean) : [],
     })).filter(item => item.title || item.files.length)
     : [];
@@ -195,14 +208,14 @@ function normalizeDesignHandoff(raw, audit = null, fallbackId = '') {
 
 function buildDesignGatePrompt(handoff) {
   if (handoff?.prompt) return handoff.prompt;
-  const chainId = handoff?.auditChainId || '本次体检';
+  const chainId = handoff?.auditChainId || '本次体检'; // i18n-ignore: agent prompt fallback
   const items = Array.isArray(handoff?.items) ? handoff.items : [];
   const files = Array.isArray(handoff?.files) ? handoff.files : [];
-  const lines = items.map(item => `- ${item.title}${item.files?.length ? `（${item.files.join('、')}）` : ''}`);
+  const lines = items.map(item => `- ${item.title}${item.files?.length ? `（${item.files.join('、')}）` : ''}`); // i18n-ignore: agent prompt
   return [
-    `请为源码优化体检 ${chainId} 中涉及界面的优化项出设计基线并请我确认：`,
-    ...(lines.length ? lines : [`- 界面优化项（${files.join('、') || '界面文件'}）`]),
-    '确认后回到体检卡片再次批准，不用重做体检。',
+    `请为源码优化体检 ${chainId} 中涉及界面的优化项出设计基线并请我确认：`, // i18n-ignore: agent prompt
+    ...(lines.length ? lines : [`- 界面优化项（${files.join('、') || '界面文件'}）`]), // i18n-ignore: agent prompt
+    '确认后回到体检卡片再次批准，不用重做体检。', // i18n-ignore: agent prompt
   ].join('\n');
 }
 
@@ -220,25 +233,25 @@ function decorateSourceAuditDesignGates(cardNodes, pendingAudits = []) {
     box.dataset.designGate = chainId;
     box.dataset.designGateState = gate.creating ? 'creating' : gate.error ? 'create-failed' : 'gate-blocked';
     box.style.cssText = 'background:#fff7e6;border:1px solid #f0c36d;border-radius:8px;padding:10px 12px;margin-top:10px;color:#222;word-break:break-word;overflow-wrap:anywhere;';
-    const heading = el('strong', '', '这次优化要改界面，需要先确认设计样稿');
+    const heading = el('strong', '', t('这次优化要改界面，需要先确认设计样稿'));
     heading.style.cssText = 'color:#8a5a00;display:block;';
     box.append(heading);
     const files = gate.handoff?.files || [];
     if (files.length) {
-      const filesEl = el('div', 'row-meta', `涉及界面文件：${files.join('、')}`);
+      const filesEl = el('div', 'row-meta', t('涉及界面文件：{0}', files.join(t('、'))));
       filesEl.dataset.designGateFiles = '';
       filesEl.style.cssText = 'font-size:12px;color:#555;margin:6px 0 10px;';
       box.append(filesEl);
     }
     const actions = el('div', 'actions');
     actions.style.marginTop = '8px';
-    const createBtn = el('button', 'button primary', gate.creating ? '正在创建设计会话…' : '创建设计会话');
+    const createBtn = el('button', 'button primary', gate.creating ? t('正在创建设计会话…') : t('创建设计会话'));
     createBtn.type = 'button';
     createBtn.dataset.action = 'source-audit-design-session';
     createBtn.dataset.id = chainId;
     createBtn.disabled = Boolean(gate.creating);
     if (gate.creating) createBtn.style.opacity = '0.6';
-    const dismissBtn = el('button', 'button secondary', '暂不改动');
+    const dismissBtn = el('button', 'button secondary', t('暂不改动'));
     dismissBtn.type = 'button';
     dismissBtn.dataset.action = 'source-audit-dismiss';
     dismissBtn.dataset.id = chainId;
@@ -246,7 +259,7 @@ function decorateSourceAuditDesignGates(cardNodes, pendingAudits = []) {
     actions.append(createBtn, dismissBtn);
     box.append(actions);
     if (gate.error) {
-      const errEl = el('div', '', `设计会话没建成：${gate.error}`);
+      const errEl = el('div', '', t('设计会话没建成：{0}', gate.error));
       errEl.dataset.designGateError = '';
       errEl.style.cssText = 'color:#b00020;font-size:12px;margin-top:6px;';
       box.append(errEl);
@@ -486,7 +499,7 @@ function labelProjects(projects) {
 
 function syncProjectFilter() {
   const manageCount = $('manage-projects-count');
-  if (manageCount) manageCount.textContent = state.projects.length ? `（${state.projects.length}）` : '';
+  if (manageCount) manageCount.textContent = state.projects.length ? `（${state.projects.length}）` : ''; // i18n-ignore: numeric count punctuation
   const select = $('project-filter');
   if (hasLiveInteraction(select)) return; // 下拉展开或聚焦时不动选项，避免打断选择
   const cleanPath = value => String(value || '').trim().replace(/\/+$/, '');
@@ -508,7 +521,7 @@ function syncProjectFilter() {
   for (const project of uniqueProjects) counts.set(project.name, (counts.get(project.name) || 0) + 1);
   const projects = uniqueProjects.map(project => ({ ...project, label: counts.get(project.name) > 1 && !project.label?.includes(' · ') ? `${project.name} · ${project.path.slice(0, project.path.lastIndexOf('/'))}` : project.label || project.name }));
   if (state.projectFilter && !byPath.has(state.projectFilter)) state.projectFilter = '';
-  const entries = [['', '全部项目', ''], ...projects.map(project => [project.path, project.label, project.path])];
+  const entries = [['', t('全部项目'), ''], ...projects.map(project => [project.path, project.label, project.path])];
   select.replaceChildren(...entries.map(([value, label, title]) => {
     const option = el('option', '', label); option.value = value; if (title && title !== label) option.title = title; return option;
   }));
@@ -521,7 +534,7 @@ function syncProjectFilter() {
     if (hasLiveInteraction(projectSelect)) return; // 下拉展开或聚焦时不动选项，避免打断选择
     state.projectsKey = projectsKey;
     const previousProject = projectSelect.value;
-    projectSelect.replaceChildren(...[['', state.projects.length ? '选择被调度的项目' : '未发现 Git 项目（配置项目根目录）'], ...state.projects.map(project => [project.path, project.label || project.name])].map(([value, label]) => { const option = el('option', '', label); option.value = value; if (value) option.title = value; return option; }));
+    projectSelect.replaceChildren(...[['', state.projects.length ? t('选择被调度的项目') : t('未发现 Git 项目（配置项目根目录）')], ...state.projects.map(project => [project.path, project.label || project.name])].map(([value, label]) => { const option = el('option', '', label); option.value = value; if (value) option.title = value; return option; }));
     if (state.projects.some(project => project.path === previousProject)) projectSelect.value = previousProject;
   }
 }
@@ -673,8 +686,8 @@ function render() {
   const chainRows = renderProjectProgress({ chains: scopedChains, sessions: view.sessions, rules: view.rules, snapshot: view.snapshot, loadError: !!state.serialFailed, projectUsage: state.projectUsage || [], usageLoadError: !!state.projectUsageFailed, agentNames: agentNameMap(), agentAdapters: agentAdapterMap() });
   replace('progress-list', !scopedChains.length && (activeDagCount || scopedAudits.active.length) ? [] : chainRows);
   const progressState = $('progress-state');
-  const progressStateText = state.serialFailed ? '加载失败：节点进度读取失败，已保留最后成功数据，请点击顶部“刷新”重试。'
-    : !state.serial ? '加载中：正在读取节点进度…' : '';
+  const progressStateText = state.serialFailed ? t('加载失败：节点进度读取失败，已保留最后成功数据，请点击顶部“刷新”重试。')
+    : !state.serial ? t('加载中：正在读取节点进度…') : '';
   progressState.textContent = progressStateText;
   progressState.hidden = !progressStateText;
   progressState.className = `state-banner ${state.serialFailed ? 'error' : 'loading'}`;
@@ -724,12 +737,12 @@ function ensureArchivedTranscript(id) {
         rememberArchivedTranscript(key, { session: data.session, updatedAt: latestStamp || data.session.updatedAt || '' });
         return data.session;
       }
-      rememberArchivedTranscript(key, { transcriptError: '会话存档不存在或数据缺失', updatedAt: latestStamp });
+      rememberArchivedTranscript(key, { transcriptErrorKey: 'missing', updatedAt: latestStamp });
       return null;
     })
     .catch(error => {
       const latestStamp = ((state.archived || []).find(item => item.id === key) || summary)?.updatedAt || '';
-      rememberArchivedTranscript(key, { transcriptError: error?.message || '无法加载转录', updatedAt: latestStamp });
+      rememberArchivedTranscript(key, { transcriptError: error?.message || '', transcriptErrorKey: error?.message ? '' : 'loadFailed', updatedAt: latestStamp });
       return null;
     })
     .finally(() => { archivedTranscriptInflight.delete(key); });
@@ -743,6 +756,7 @@ function resolveArchivedRecord(summary) {
   const stampFresh = !summary.updatedAt || !cached?.updatedAt || cached.updatedAt === summary.updatedAt;
   if (cached?.session && stampFresh) return { ...summary, ...cached.session };
   if (cached?.transcriptError && stampFresh) return { ...summary, transcriptError: cached.transcriptError };
+  if (cached?.transcriptErrorKey && stampFresh) return { ...summary, transcriptError: cached.transcriptErrorKey === 'missing' ? t('会话存档不存在或数据缺失') : t('无法加载转录') };
   void ensureArchivedTranscript(summary.id).then(() => { if (state.archivedView === summary.id) render(); });
   return summary;
 }
@@ -754,7 +768,7 @@ function renderSessionsChrome(sessions) {
   const badge = $('session-sidebar-count');
   badge.textContent = String(attention);
   badge.hidden = attention === 0;
-  sidebarRail.setAttribute('aria-label', attention ? `展开会话管理栏，${attention} 个运行中或待确认会话` : '展开会话管理栏');
+  sidebarRail.setAttribute('aria-label', attention ? t('展开会话管理栏，{0} 个运行中或待确认会话', attention) : t('展开会话管理栏'));
   const byKind = { normal: [], scheduling: [], design: [] };
   for (const session of sessions) { const kind = session.kind || 'scheduling'; (byKind[kind] ||= []).push(session); }
   for (const [kind, list] of Object.entries(byKind)) {
@@ -806,7 +820,7 @@ function renderSessionsChrome(sessions) {
     sessionPlugins.attachComposerButton(card, selected);
     workspaceNodes = [card];
   } else {
-    workspaceNodes = [el('div', 'workspace-empty', '从左侧选择一个会话，或输入首轮提示词新建会话。')];
+    workspaceNodes = [el('div', 'workspace-empty', t('从左侧选择一个会话，或输入首轮提示词新建会话。'))];
   }
   replaceKeyedPreserving('session-workspace-body', workspaceNodes, 'ws', state.skipPinOnce ? `s:${state.skipPinOnce}` : null);
   if (selected && !archive) {
@@ -863,7 +877,7 @@ function syncComposerStatusLine(session) {
   if (!card) return;
   const topBadge = card.querySelector('.run-top > .status');
   if (topBadge) {
-    const label = session.statusText || session.status || '未知';
+    const label = session.statusText || session.status || t('未知');
     const kind = session.status === 'error' ? 'bad' : session.status === 'idle' ? 'good' : '';
     const cls = `status${kind ? ` ${kind}` : ''}`;
     if (topBadge.className !== cls) topBadge.className = cls;
@@ -1037,24 +1051,24 @@ async function closeAndArchiveSession(id) {
   if (!confirm(closeSessionConfirmText(target))) return;
   await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/close`, { method: 'POST', body: JSON.stringify({}) });
   showToast(running
-    ? (isHub ? '已归档，进行中的一轮会继续' : '已归档，进行中的一轮已停止')
-    : '会话已归档，转录保留在“已归档与历史”。');
+    ? (isHub ? t('已归档，进行中的一轮会继续') : t('已归档，进行中的一轮已停止'))
+    : t('会话已归档，转录保留在“已归档与历史”。'));
   if (state.selectedSession === id) state.selectedSession = '';
   delete state.collapsedSessions[id];
   await refresh();
 }
 async function perform(action, id, body = {}) {
   const paths = { resolve: `/api/cards/${id}/resolve`, run: `/api/rules/${encodeURIComponent(id)}/run`, pause: `/api/rules/${encodeURIComponent(id)}/pause`, resume: `/api/rules/${encodeURIComponent(id)}/resume`, cancel: `/api/runs/${id}/cancel`, 'close-session': `/api/scheduling-sessions/${encodeURIComponent(id)}/close` };
-  if (!paths[action]) throw new Error('不支持的操作');
-  await api(paths[action], { method: 'POST', body: JSON.stringify(body) }); showNotice('操作已完成，正在刷新状态。'); await refresh();
+  if (!paths[action]) throw new Error(t('不支持的操作'));
+  await api(paths[action], { method: 'POST', body: JSON.stringify(body) }); showNotice(t('操作已完成，正在刷新状态。')); await refresh();
 }
 // 答复卡片后的反馈：告诉用户调度会话是否已被通知，避免「提交了却没下文」。
 function wakeNotice(result) {
   const wake = result?.schedulingWake;
-  if (wake === 'sent') return '回答已提交，已通知调度会话继续处理，结论会出现在会话里。';
-  if (wake === 'no-session') return '回答已提交，但这张卡片没有对应的调度会话，后续由事件链自行继续。';
-  if (wake === 'failed') return '回答已提交，但通知调度会话失败，请在会话里手动说一声。';
-  return '回答已提交，任务将继续。';
+  if (wake === 'sent') return t('回答已提交，已通知调度会话继续处理，结论会出现在会话里。');
+  if (wake === 'no-session') return t('回答已提交，但这张卡片没有对应的调度会话，后续由事件链自行继续。');
+  if (wake === 'failed') return t('回答已提交，但通知调度会话失败，请在会话里手动说一声。');
+  return t('回答已提交，任务将继续。');
 }
 // Agent id → 显示名：正在运行列表与串行节点执行者共用同一口径。
 function agentNameMap() { return Object.fromEntries((state.agents || []).map(agent => [agent.id, agent.name]).filter(([, name]) => name)); }
@@ -1095,7 +1109,7 @@ async function submitDecision(sessionId, decisionId, option, { other = false } =
       decisionReceipts.set(key, { chosen, epoch: ++decisionReceiptEpoch });
       findCard()?.replaceWith(...renderDecisionCards({ id: sessionId, decisions: [chosen] }));
     }
-    showNotice(other ? '已记录想法，已告知设计会话。' : `已选定「${option}」，已告知设计会话。`);
+    showNotice(other ? t('已记录想法，已告知设计会话。') : t('已选定「{0}」，已告知设计会话。', option));
     void refresh();
   } catch (error) {
     showActionError(error.message);
@@ -1110,7 +1124,7 @@ async function submitCardAnswer(cardId, payload, answerLabel) {
   const existing = (state.snapshot?.cards || []).find(item => String(item.id) === key);
   const fb = cardFeedback.get(key);
   if (fb?.status === 'submitting' || fb?.status === 'answered' || (existing && existing.state !== 'open')) {
-    showToast('这张卡已经回答过了');
+    showToast(t('这张卡已经回答过了'));
     return;
   }
   cardFeedback.set(key, { status: 'submitting', answer: answerLabel, error: '', epoch: ++cardFeedbackEpoch });
@@ -1130,7 +1144,7 @@ async function submitCardAnswer(cardId, payload, answerLabel) {
       if (existing) existing.state = answered.state || 'decided';
       state.skipPinOnce = key;
       render();
-      showToast('这张卡已经回答过了');
+      showToast(t('这张卡已经回答过了'));
       void refresh({ force: true });
       return;
     }
@@ -1152,11 +1166,11 @@ async function submitCardAnswer(cardId, payload, answerLabel) {
       if (existing) existing.state = 'decided';
       state.skipPinOnce = key;
       render();
-      showToast('这张卡已经回答过了');
+      showToast(t('这张卡已经回答过了'));
       void refresh({ force: true });
       return;
     }
-    cardFeedback.set(key, { status: 'pending', answer: '', error: `提交失败 · ${error.message}`, epoch: ++cardFeedbackEpoch });
+    cardFeedback.set(key, { status: 'pending', answer: '', error: t('提交失败 · {0}', error.message), epoch: ++cardFeedbackEpoch });
     state.skipPinOnce = key;
     render();
     showActionError(error.message);
@@ -1182,25 +1196,25 @@ async function compactSessionContext(sessionId, button) {
   const syncCompactButtons = () => {
     document.querySelectorAll(`button[data-action="session-compact"][data-id="${CSS.escape(String(sessionId))}"]`).forEach(node => {
       node.disabled = isContextCompactPending(sessionId);
-      node.textContent = isContextCompactPending(sessionId) ? '压缩中…' : '手动压缩';
+      node.textContent = isContextCompactPending(sessionId) ? t('压缩中…') : t('手动压缩');
     });
   };
   syncCompactButtons();
   try {
     const result = await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/compact`, { method: 'POST', body: JSON.stringify({}) });
-    const modeLabel = result?.mode === 'plugin-fold' ? 'billion-context 插件折叠' : '原生 /compact';
-    showNotice(`已触发手动压缩（${modeLabel}），会话将在本轮折叠上下文，占用稍后自动刷新。`);
+    const modeLabel = result?.mode === 'plugin-fold' ? t('billion-context 插件折叠') : t('原生 /compact');
+    showNotice(t('已触发手动压缩（{0}），会话将在本轮折叠上下文，占用稍后自动刷新。', modeLabel));
     await refreshSessions({ force: true });
   } catch (error) {
     const text = error?.code === 'COMPACT_UNSUPPORTED'
-      ? '手动压缩失败：当前宿主不支持压缩。可在插件市场安装 billion-context，或切换到支持原生 /compact 的宿主后重试。'
+      ? t('手动压缩失败：当前宿主不支持压缩。可在插件市场安装 billion-context，或切换到支持原生 /compact 的宿主后重试。')
       : error?.code === 'SESSION_BUSY'
-        ? '会话忙碌：请等待当前轮结束后再触发手动压缩。'
+        ? t('会话忙碌：请等待当前轮结束后再触发手动压缩。')
         : error?.code === 'SESSION_CLOSED'
-          ? '会话已关闭，无法压缩上下文。'
+          ? t('会话已关闭，无法压缩上下文。')
           : error?.code === 'COMPACT_NOT_APPLICABLE'
-            ? '调度会话不支持手动压缩上下文。'
-            : `手动压缩失败：${error?.message || '请稍后重试'}`;
+            ? t('调度会话不支持手动压缩上下文。')
+            : t('手动压缩失败：{0}', error?.message || t('请稍后重试'));
     showActionError(text);
   } finally {
     setContextCompactPending(sessionId, false);
@@ -1227,7 +1241,7 @@ document.addEventListener('click', async event => {
     const cardId = id.slice(0, split);
     const choice = Number(id.slice(split + 1));
     const card = (state.snapshot?.cards || []).find(item => String(item.id) === String(cardId));
-    const label = String(card?.options?.[choice] ?? button.textContent ?? `选项 ${choice}`).trim();
+    const label = String(card?.options?.[choice] ?? button.textContent ?? t('选项 {0}', choice)).trim();
     await submitCardAnswer(cardId, { choice }, label);
     return;
   }
@@ -1240,7 +1254,7 @@ document.addEventListener('click', async event => {
     }
     if (action === 'switch-session-platform') {
       const targetPlatform = button.dataset.platform || button.closest('.session-card')?.querySelector('[data-switch-target]')?.value || '';
-      showNotice('正在切换平台：新平台准备好前原会话不会被关闭，请稍候…');
+      showNotice(t('正在切换平台：新平台准备好前原会话不会被关闭，请稍候…'));
       const switched = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/switch-platform`, { method: 'POST', body: JSON.stringify(targetPlatform ? { platform: targetPlatform } : {}) });
       dismissedQuotaKeys.clear();
       delete state.pendingMessages[id];
@@ -1248,15 +1262,15 @@ document.addEventListener('click', async event => {
       state.sessionTab = switched.kind || state.sessionTab || 'normal';
       state.artifactsPanel = null;
       state.skipPinOnce = switched.id;
-      showNotice(`已切换到 ${switched.platformLabel || switched.platform || '新平台'} 继续，原会话已自动归档。`);
+      showNotice(t('已切换到 {0} 继续，原会话已自动归档。', switched.platformLabel || switched.platform || t('新平台')));
       await refresh();
       return;
     }
-    if (action === 'run' && !confirm(`立即运行“${id}”？这会启动对应 Agent，并可能消耗模型额度。`)) return;
-    if (action === 'cancel' && !confirm(`确定停止第 ${id} 轮？`)) return;
+    if (action === 'run' && !confirm(t('立即运行“{0}”？这会启动对应 Agent，并可能消耗模型额度。', id))) return;
+    if (action === 'cancel' && !confirm(t('确定停止第 {0} 轮？', id))) return;
     if (action === 'close-session') { await closeAndArchiveSession(id); return; }
     if (action === 'edit') { const rule = state.rules.find(item => item.name === id); openRuleForm({ rule, agents: state.agents, sources: state.sources, projects: state.projects, api, onSaved: refresh }); return; }
-    if (action === 'session-permission') { const [sessionId, requestId, choice] = id.split('|'); await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(requestId)}`, { method: 'POST', body: JSON.stringify({ choice }) }); showNotice(choice === 'allow' ? '已允许这一次。' : choice === 'always' ? '已始终允许，本会话内同类请求不再询问。' : '已拒绝。'); await refresh(); return; }
+    if (action === 'session-permission') { const [sessionId, requestId, choice] = id.split('|'); await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(requestId)}`, { method: 'POST', body: JSON.stringify({ choice }) }); showNotice(choice === 'allow' ? t('已允许这一次。') : choice === 'always' ? t('已始终允许，本会话内同类请求不再询问。') : t('已拒绝。')); await refresh(); return; }
     // design:confirm-by-click 网页点设计稿确认卡：id = 会话|设计稿摘要；摘要随卡片带回，设计稿已更新则服务端拒绝并提示重新确认。
     if (action === 'design-confirm' || action === 'design-revise') {
       const [sessionId, digest] = id.split('|');
@@ -1266,17 +1280,17 @@ document.addEventListener('click', async event => {
         const host = button.closest('.design-confirm-card, .decision-card, .session-card, article') || button.parentElement;
         const inputNote = await openInlinePrompt(host, {
           kind: 'design-revise',
-          label: '修改意见（提交后发回设计会话，旧确认作废）',
-          placeholder: '请写明需要调整的页面或交互细节…',
+          label: t('修改意见（提交后发回设计会话，旧确认作废）'),
+          placeholder: t('请写明需要调整的页面或交互细节…'),
           allowEmpty: false,
-          confirmText: '发送修改意见',
+          confirmText: t('发送修改意见'),
         });
         if (!inputNote) return;
         note = inputNote;
         button.disabled = true;
       }
       const result = await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/design-confirm`, { method: 'POST', body: JSON.stringify({ action: action === 'design-confirm' ? 'confirm' : 'revise', digest, note }) });
-      showNotice(action === 'design-confirm' ? '已确认设计稿。' : result.notified === false ? '已记录修改意见，但设计会话暂时没收到，请在会话里再说一遍。' : '已把修改意见发给设计会话，旧确认已作废。'); await refresh(); return;
+      showNotice(action === 'design-confirm' ? t('已确认设计稿。') : result.notified === false ? t('已记录修改意见，但设计会话暂时没收到，请在会话里再说一遍。') : t('已把修改意见发给设计会话，旧确认已作废。')); await refresh(); return;
     }
     // design:decision-pick-option 网页点决策卡：id = 会话|决策编号|选项（选项名可能含 |，取前两段之后的全部）。
     if (action === 'pick-decision') {
@@ -1287,26 +1301,26 @@ document.addEventListener('click', async event => {
     // 失败（含 409）由 showActionError 如实显示原因；服务端同时把原因记在卡上，刷新后卡仍可再选。
     if (action === 'session-upgrade') {
       const [sessionId, choice] = id.split('|');
-      if (choice === 'closeout-close' && !confirm(CLOSEOUT_CONFIRM_TEXT)) return;
+      if (choice === 'closeout-close' && !confirm(t(CLOSEOUT_CONFIRM_TEXT))) return;
       let result;
       try { result = await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/upgrade`, { method: 'POST', body: JSON.stringify({ choice }) }); }
       catch (error) { await refresh(); throw error; }
       if (choice === 'design' && result.session) {
-        showNotice(result.originClosed ? UPGRADE_TEXT.closed : result.closePending ? UPGRADE_TEXT.closePending : `已新建设计会话，并带上了本会话的摘要。本会话没能自动关闭（${result.closeError || '原因未知'}），可以手动关闭。`);
+        showNotice(result.originClosed ? UPGRADE_TEXT.closed : result.closePending ? UPGRADE_TEXT.closePending : t('已新建设计会话，并带上了本会话的摘要。本会话没能自动关闭（{0}），可以手动关闭。', result.closeError || t('原因未知')));
         state.sessionTab = 'design'; state.selectedSession = result.session.id; clearArchivedView();
       } else showNotice(UPGRADE_TEXT.choseStay);
       await refresh(); return;
     }
     if (action === 'delegate-card') {
       const result = await api(`/api/cards/${encodeURIComponent(id)}/delegate`, { method: 'POST', body: JSON.stringify({}) });
-      showNotice(result?.idempotent ? '这张卡已经退回过调度，未重复派发。' : '已退回调度处理，原卡已结案。');
+      showNotice(result?.idempotent ? t('这张卡已经退回过调度，未重复派发。') : t('已退回调度处理，原卡已结案。'));
       await refresh();
       return;
     }
     if (action === 'queue-steer-first') {
       // design:composer-steer-now —— 队列头「立即引导」：引导第一条排队消息；队列为空时按钮禁用，并就地提示（与 App 同文案）
       const first = (state.sessions || []).find(session => session.id === id)?.queued?.[0];
-      if (!first) { showNotice(QUEUE_EMPTY_HINT); return; }
+      if (!first) { showNotice(t(QUEUE_EMPTY_HINT)); return; }
       const steered = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(first.id)}/steer`, { method: 'POST', body: JSON.stringify({}) });
       showNotice(steerNotice(steered));
       await refresh();
@@ -1322,7 +1336,7 @@ document.addEventListener('click', async event => {
         showNotice(steerNotice(steered));
       } else {
         await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}`, { method: 'DELETE', body: JSON.stringify({}) });
-        showNotice('已删除队列消息。');
+        showNotice(t('已删除队列消息。'));
       }
       await refresh();
       return;
@@ -1335,7 +1349,7 @@ document.addEventListener('click', async event => {
       if (text) { sendSessionMessage(id, text, { interrupt: true }); return; }
       await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/messages`, { method: 'POST', body: JSON.stringify({ text: '', interrupt: true }) });
       await refresh();
-      showNotice('已停止当前轮');
+      showNotice(t('已停止当前轮'));
       return;
     }
     if (await harmonySession.handleAction(action, id)) return;
@@ -1363,7 +1377,7 @@ document.addEventListener('click', async event => {
         method: 'POST',
         body: JSON.stringify(digest ? { digest } : {}),
       });
-      showToast(`已启动 100 倍只读设计挑战（${started.chain?.id?.slice(0, 12) || '进行中'}），完成后将按双轨自动回传本会话。`);
+      showToast(t('已启动 100 倍只读设计挑战（{0}），完成后将按双轨自动回传本会话。', started.chain?.id?.slice(0, 12) || t('进行中')));
       await refresh();
       return;
     }
@@ -1382,8 +1396,8 @@ document.addEventListener('click', async event => {
         sourceAuditDesignGates.delete(id);
         sourceAuditSelections.delete(String(id));
         showNotice(op === 'approve'
-          ? `已批准所选跃迁项并自动创建优化 DAG（${decided.dagRun?.runId || decided.dagRun?.planId || '已启动'}）。`
-          : '已归档体检报告，未改动代码。');
+          ? t('已批准所选跃迁项并自动创建优化 DAG（{0}）。', decided.dagRun?.runId || decided.dagRun?.planId || t('已启动'))
+          : t('已归档体检报告，未改动代码。'));
         await refresh();
         return;
       } catch (error) {
@@ -1405,14 +1419,14 @@ document.addEventListener('click', async event => {
       render();
       try {
         const project = String(gate.handoff?.project || '').trim();
-        if (!project) throw new Error('未识别体检所属项目，请刷新后重试');
+        if (!project) throw new Error(t('未识别体检所属项目，请刷新后重试'));
         const prompt = buildDesignGatePrompt(gate.handoff);
         const session = await api('/api/scheduling-sessions', {
           method: 'POST',
           body: JSON.stringify({ project, kind: 'design', prompt }),
         });
         sourceAuditDesignGates.delete(id);
-        showToast('设计会话已创建并进入设计会话列表。');
+        showToast(t('设计会话已创建并进入设计会话列表。'));
         state.projectFilter = session.project || '';
         state.sessionTab = session.kind || 'design';
         state.selectedSession = session.id;
@@ -1423,16 +1437,16 @@ document.addEventListener('click', async event => {
         await refresh();
       } catch (error) {
         gate.creating = false;
-        gate.error = error?.message || '创建失败，请重试';
+        gate.error = error?.message || t('创建失败，请重试');
         render();
       }
       return;
     }
     if (action === 'approve-plan') {
-      if (!confirm('确认计划已定稿？放行后该设计会话将退出 Plan Mode 并获得本仓库工作区写权限，立即落盘计划文档并登记 GitHub 事项（AGENTS.md §10）。')) return;
+      if (!confirm(t('确认计划已定稿？放行后该设计会话将退出 Plan Mode 并获得本仓库工作区写权限，立即落盘计划文档并登记 GitHub 事项（AGENTS.md §10）。'))) return;
       const released = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/approve-plan`, { method: 'POST', body: JSON.stringify({}) });
       designDispatchUi.delete(id);
-      showToast(`会话 ${released.id.slice(0, 8)} 已放行：退出 Plan Mode，可落盘与登记。`);
+      showToast(t('会话 {0} 已放行：退出 Plan Mode，可落盘与登记。', released.id.slice(0, 8)));
       await refresh();
       return;
     }
@@ -1453,17 +1467,19 @@ document.addEventListener('click', async event => {
         if (target && result.designDispatch) target.designDispatch = result.designDispatch;
         if (result.deliveryPending || result.ok === false) {
           designDispatchUi.set(id, { selectedPlanId: chosenPlanId, dispatching: false, error: '' });
-          showToast(`DAG 已建链（${result.runId || '在途'}），启动通知待补投，点击「补投调度会话」即可一键恢复。`);
+          showToast(t('DAG 已建链（{0}），启动通知待补投，点击「补投调度会话」即可一键恢复。', result.runId || t('在途')));
           await refresh();
           return;
         }
         designDispatchUi.delete(id);
+        const dispatchTarget = result.targetSessionTitle || result.targetSessionId?.slice(0, 8) || t('调度');
+        const runSuffix = result.runId ? t('（{0}）', result.runId) : '';
         showToast(result.idempotent
-          ? `该计划已派发给调度会话「${result.targetSessionTitle || result.targetSessionId?.slice(0, 8) || '调度'}」${result.runId ? `（${result.runId}）` : ''}。`
-          : `计划已交给调度会话「${result.targetSessionTitle || result.targetSessionId?.slice(0, 8) || '调度'}」${result.runId ? `（${result.runId}）` : ''}。`);
+          ? t('该计划已派发给调度会话「{0}」{1}。', dispatchTarget, runSuffix)
+          : t('计划已交给调度会话「{0}」{1}。', dispatchTarget, runSuffix));
         await refresh();
       } catch (error) {
-        designDispatchUi.set(id, { selectedPlanId: chosenPlanId, dispatching: false, error: error?.message || '派发失败，请稍后重试' });
+        designDispatchUi.set(id, { selectedPlanId: chosenPlanId, dispatching: false, error: error?.message || t('派发失败，请稍后重试') });
         render();
       }
       return;
@@ -1484,18 +1500,18 @@ document.addEventListener('click', async event => {
         showView('sessions');
         render();
       } else {
-        showToast('未找到对应的进行中调度会话，可能已归档。');
+        showToast(t('未找到对应的进行中调度会话，可能已归档。'));
       }
       return;
     }
     if (action === 'design-authorize') { showView('authorize'); return; }
     if (action === 'continue-session') {
-      if (!confirm('继续调度将新建会话、注入该存档最近 10 轮转录，并启动 Codex 消耗模型额度。继续？')) return;
+      if (!confirm(t('继续调度将新建会话、注入该存档最近 10 轮转录，并启动 Codex 消耗模型额度。继续？'))) return;
       // design:resume-platform-dropdown / design:resume-no-fallback：以下拉所选为准；分档未开启或平台握手失败时服务端报错，这里只提示，不换平台。
       // 选择存在 state（change 事件写入），不读 DOM：轮询重建的下拉可能已被冲回默认。
       const platform = state.resumePlatformChoice[id] || undefined;
       const resumed = await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/continue`, { method: 'POST', body: JSON.stringify({ platform }) });
-      showNotice(`会话 ${resumed.id.slice(0, 8)} 已从存档继续。`);
+      showNotice(t('会话 {0} 已从存档继续。', resumed.id.slice(0, 8)));
       state.projectFilter = resumed.project || '';
       state.sessionTab = resumed.kind || 'scheduling'; state.selectedSession = resumed.id; clearArchivedView();
       await refresh();
@@ -1509,7 +1525,7 @@ document.addEventListener('click', async event => {
       await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}`, { method: 'PUT', body: JSON.stringify({ text: editor?.value ?? '' }) });
       state.queueEditing = null;
       editor?.blur(); // 焦点离开编辑器，避免钉住旧编辑态 DOM，让本轮刷新重建为芯片
-      showNotice('已保存排队消息修改。');
+      showNotice(t('已保存排队消息修改。'));
       await refresh();
       return;
     }
@@ -1537,9 +1553,9 @@ document.addEventListener('click', async event => {
     }
     if (action === 'artifact-close') { closeArtifactPreview(); return; }
     if (action === 'queue-clear') {
-      if (!confirm('清空队列中的全部消息？')) return;
+      if (!confirm(t('清空队列中的全部消息？'))) return;
       await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/queue/clear`, { method: 'POST', body: JSON.stringify({}) });
-      showNotice('队列已清空。');
+      showNotice(t('队列已清空。'));
       await refresh();
       return;
     }
@@ -1550,17 +1566,17 @@ document.addEventListener('click', async event => {
       const reason = await openInlinePrompt(host, action === 'pause'
         ? {
           kind: 'pause',
-          label: '暂停原因（可留空）',
-          placeholder: '例如：维护窗口期间暂停 30 分钟',
+          label: t('暂停原因（可留空）'),
+          placeholder: t('例如：维护窗口期间暂停 30 分钟'),
           allowEmpty: true,
-          confirmText: '确认暂停',
+          confirmText: t('确认暂停'),
         }
         : {
           kind: 'resolve',
-          label: '结案说明（可留空）',
-          placeholder: '例如：已在现场手动处理完成，无需继续跟进',
+          label: t('结案说明（可留空）'),
+          placeholder: t('例如：已在现场手动处理完成，无需继续跟进'),
           allowEmpty: true,
-          confirmText: '确认结案',
+          confirmText: t('确认结案'),
         });
       if (reason === null) return;
       button.disabled = true;
@@ -1690,19 +1706,19 @@ async function deliverSessionMessage(localId) {
       state.selectedSession = result.id;
       state.sessionTab = result.kind || state.sessionTab || 'normal';
       state.skipPinOnce = result.id;
-      showNotice(`已切换到 ${result.platformLabel || result.platform || '新平台'} 继续，原会话已自动归档。`);
+      showNotice(t('已切换到 {0} 继续，原会话已自动归档。', result.platformLabel || result.platform || t('新平台')));
       await refresh();
       return;
     }
     state.skipPinOnce = sessionId;
     const queued = result.queuedCount || 0;
     await refresh();
-    showNotice(interrupt ? '已停止当前轮并立即发送。' : queued ? `已排队，本轮结束后自动跟进（队列 ${queued} 条）。` : '已发送。');
+    showNotice(interrupt ? t('已停止当前轮并立即发送。') : queued ? t('已排队，本轮结束后自动跟进（队列 {0} 条）。', queued) : t('已发送。'));
   }
   catch (error) {
     if (item) item.sendState = 'failed';
     render();
-    showActionError(`发送失败：${error.message}（原文已保留，点气泡下「重试」可重发）`);
+    showActionError(t('发送失败：{0}（原文已保留，点气泡下「重试」可重发）', error.message));
   }
 }
 // 系统文件选择器开着的几秒里，页面每秒轮询会重建会话卡片：卡片里的 <input type=file> 被换掉，
@@ -1729,7 +1745,7 @@ function readAttachment(file) {
   // 与 App composer 同协议：dataURL → dataBase64（服务端 session-attachments.mjs 为唯一校验权威）
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error(`无法读取附件 ${file.name}`));
+    reader.onerror = () => reject(new Error(t('无法读取附件 {0}', file.name)));
     reader.onload = () => resolve({ name: file.name, type: file.type || 'application/octet-stream', size: file.size, dataBase64: String(reader.result).split(',')[1] || '' });
     reader.readAsDataURL(file);
   });
@@ -1776,15 +1792,15 @@ document.addEventListener('change', async event => {
   const problems = [];
   let total = current.reduce((sum, item) => sum + (item.size || 0), 0);
   for (const file of files) {
-    if (file.size > 5 * 1024 * 1024) { problems.push(`${file.name} 超过 5MB，未添加；其他附件不受影响`); continue; }
+    if (file.size > 5 * 1024 * 1024) { problems.push(t('{0} 超过 5MB，未添加；其他附件不受影响', file.name)); continue; }
     // 合计上限与服务端 MAX_ATTACHMENT_TOTAL_BYTES 同口径（30MB）：只跳过让合计越界的这个文件。
-    if (total + file.size > 30 * 1024 * 1024) { problems.push(`${file.name} 加入后附件合计超过 30MB，未添加；其他附件不受影响`); continue; }
+    if (total + file.size > 30 * 1024 * 1024) { problems.push(t('{0} 加入后附件合计超过 30MB，未添加；其他附件不受影响', file.name)); continue; }
     try { current.push(await readAttachment(file)); total += file.size; }
-    catch (error) { problems.push(`${error.message || `无法读取附件 ${file.name}`}，未添加；其他附件不受影响`); }
+    catch (error) { problems.push(t('{0}，未添加；其他附件不受影响', error.message || t('无法读取附件 {0}', file.name))); }
   }
   state.attachments[sessionId] = current;
   refreshSessionAttachmentChips(sessionId);
-  if (problems.length) showActionError(problems.join('；'));
+  if (problems.length) showActionError(problems.join(t('；')));
 });
 $('new-rule').addEventListener('click', () => openRuleForm({ agents: state.agents, sources: state.sources, projects: state.projects, api, onSaved: refresh }));
 $('authorize-back').addEventListener('click', () => showView('sessions'));
@@ -1801,18 +1817,18 @@ $('session-search').addEventListener('input', event => { state.sessionQuery = ev
 // design:newsession-default-normal 类型默认普通会话，不再请求首句分类，类型不随输入变化。
 // design:newsession-no-recommend 没有「· 推荐」后缀；是否改开设计会话由会话第一轮 agent 判断（见「建议改开设计会话」卡）。
 // design:newsession-manual-wins 手动点选的类型优先于一切自动判断，按所选创建。
-const KIND_NAMES = { normal: '普通会话', scheduling: '调度会话', design: '设计会话' };
-const CLASS_META = {
+const KIND_NAMES = i18nTable({ normal: '普通会话', scheduling: '调度会话', design: '设计会话' });
+const CLASS_META = i18nTable({
   normal: { icon: '○', title: '普通会话', reason: '单次问答、分析或普通开发，不需要调度协调或 PRD 引导。', contract: '普通会话：直接创建于项目工作区，不组装额外提示词。' },
   scheduling: { icon: '↻', title: '调度会话', reason: '意图是读取状态、诊断失败或恢复规则，沿用现有调度协议。', contract: '调度会话：保留现有调度提示词与 Hub 状态工具，负责协调、自愈和最小升级。' },
   design: { icon: '▣', title: '设计会话', reason: '涉及跨模块新能力或产品取舍，需要先形成 PRD、Spec 与 DAG。', contract: '设计会话：原生 Plan Mode + read-only；内嵌 PRD 引导（五话题/设计稿门），落盘契约强制 UI 计划带 design 块。' },
-};
+});
 const newSessionDialog = $('new-session-dialog');
 newSessionDialog.querySelector('.session-attachment-input').accept = SESSION_ATTACHMENT_ACCEPT;
 const overrideButtons = [...document.querySelectorAll('[data-type-override]')];
 // 两端同一套文案（设计稿 ①）：默认态提示升级由会话内建议；手动选了别的类型就按所选创建。
-const NEW_SESSION_DEFAULT_HINT = '默认普通会话。需要从完整 PRD 开始的大项目，会话里会建议你改开设计会话。';
-const NEW_SESSION_MANUAL_HINT = '按你的选择创建{kind}。';
+const NEW_SESSION_DEFAULT_HINT = '默认普通会话。需要从完整 PRD 开始的大项目，会话里会建议你改开设计会话。'; // i18n-key：使用处 t() 翻译
+const NEW_SESSION_MANUAL_HINT = '按你的选择创建{kind}。'; // i18n-key：使用处 t() 翻译
 let typeOverride = 'normal';
 let typePicked = false; // 主人是否手动点过类型（预填入口视同手动）
 let dispatchPreselected = false; // 口令识别预选（手动点选后不再自动改）
@@ -1827,11 +1843,11 @@ function paintClassification() {
   $('create-session').disabled = !text;
   const meta = CLASS_META[typeOverride];
   $('classification-icon').textContent = meta.icon;
-  $('classification-title').textContent = typePicked ? `${meta.title} · 手动指定` : meta.title;
+  $('classification-title').textContent = typePicked ? t('{0} · 手动指定', meta.title) : meta.title;
   // design:newsession-dispatch-preselect 命中调度口令时预选调度会话并给一行说明；手动选择优先。
   $('classification-reason').textContent = typePicked && typeOverride !== 'normal'
-    ? NEW_SESSION_MANUAL_HINT.replace('{kind}', meta.title)
-    : dispatchPreselected && typeOverride === 'scheduling' ? DISPATCH_PRESELECT_HINT : NEW_SESSION_DEFAULT_HINT;
+    ? t(NEW_SESSION_MANUAL_HINT).replace('{kind}', meta.title)
+    : dispatchPreselected && typeOverride === 'scheduling' ? t(DISPATCH_PRESELECT_HINT) : t(NEW_SESSION_DEFAULT_HINT);
   $('classification-contract').textContent = meta.contract;
   updateNewSessionTier();
 }
@@ -1861,8 +1877,8 @@ function updateNewSessionTier() {
   if (typeOverride === 'scheduling') {
     tierSelect.value = '';
     tierSelect.disabled = true;
-    if (xhighOpt) { xhighOpt.disabled = true; xhighOpt.textContent = '专家档（xhigh）'; }
-    tierHint.textContent = '调度会话由中台规则按策略自动定档，不支持单次指定档位。';
+    if (xhighOpt) { xhighOpt.disabled = true; xhighOpt.textContent = t('专家档（xhigh）'); }
+    tierHint.textContent = t('调度会话由中台规则按策略自动定档，不支持单次指定档位。');
     tierHint.classList.remove('is-info');
     tierHint.hidden = false;
     return;
@@ -1880,16 +1896,16 @@ function updateNewSessionTier() {
     : (!platforms.length || platforms.some(item => Boolean(String(item.tiers?.xhigh || '').trim())));
   if (xhighOpt) {
     xhighOpt.disabled = !hasXhigh;
-    xhighOpt.textContent = hasXhigh ? '专家档（xhigh）' : '专家档（xhigh · 未配置）';
+    xhighOpt.textContent = hasXhigh ? t('专家档（xhigh）') : t('专家档（xhigh · 未配置）');
   }
   if (!hasXhigh && tierSelect.value === 'xhigh') tierSelect.value = '';
   if (!hasXhigh) {
-    const label = selected ? (selected.name || selected.id) : '当前默认平台';
-    tierHint.textContent = `${label} 未配置专家档（xhigh），已禁用专家档选项；可在「管理后台 → 平台与模型」中选填。`;
+    const label = selected ? (selected.name || selected.id) : t('当前默认平台');
+    tierHint.textContent = t('{0} 未配置专家档（xhigh），已禁用专家档选项；可在「管理后台 → 平台与模型」中选填。', label);
     tierHint.classList.remove('is-info');
     tierHint.hidden = false;
   } else if (typeOverride === 'design') {
-    tierHint.textContent = '留空按管理后台默认（设计会话默认专家档，未配时回退高档）。';
+    tierHint.textContent = t('留空按管理后台默认（设计会话默认专家档，未配时回退高档）。');
     tierHint.classList.add('is-info');
     tierHint.hidden = false;
   } else {
@@ -1905,7 +1921,7 @@ async function loadSessionPlatforms() {
   try {
     const { platforms = [] } = await api('/api/session-platforms');
     state.sessionPlatforms = platforms;
-    select.replaceChildren(new Option('默认（管理后台设置）', ''), ...platforms.map(item => new Option(platformOptionLabel(item), item.id)));
+    select.replaceChildren(new Option(t('默认（管理后台设置）'), ''), ...platforms.map(item => new Option(platformOptionLabel(item), item.id)));
     if ([...select.options].some(option => option.value === previous)) select.value = previous;
   } catch { /* 平台清单暂不可用：保留「默认」，不阻断创建 */ }
   updateNewSessionTier();
@@ -1916,7 +1932,7 @@ function openNewSession(prefill = null) {
   loadSessionPlatforms();
   loadSessionDefaultPlatforms().then(updateNewSessionTier); // 打开弹窗即取最新分类型默认平台，就位后重算专家档可用性
   showView('sessions');
-  if (!$('new-session-project').options.length) { showNotice('未发现可用项目，请先配置 AUTOLOOP_PROJECT_ROOTS。'); return; }
+  if (!$('new-session-project').options.length) { showNotice(t('未发现可用项目，请先配置 AUTOLOOP_PROJECT_ROOTS。')); return; }
   selectType('normal', false);
   dispatchPreselected = false;
   $('new-session-request').value = '';
@@ -1947,8 +1963,8 @@ function showDialogError(text) {
 function showDialogConflict(conflict) {
   pendingConflict = conflict;
   $('new-session-error').hidden = true;
-  const name = KIND_NAMES[conflict.kind] || '会话';
-  $('new-session-conflict-text').textContent = `项目 ${projectName(conflict.project)} 已有一个进行中的${name}（${String(conflict.sessionId).slice(0, 8)}）。同一项目同时只开一个${name}，避免两个会话重复派活、互相打架。你可以继续旧会话（上下文都在），或者关闭旧会话后新建（旧会话进历史区，之后仍可查看或继续）。`;
+  const name = KIND_NAMES[conflict.kind] || t('会话');
+  $('new-session-conflict-text').textContent = t('项目 {0} 已有一个进行中的{1}（{2}）。同一项目同时只开一个{3}，避免两个会话重复派活、互相打架。你可以继续旧会话（上下文都在），或者关闭旧会话后新建（旧会话进历史区，之后仍可查看或继续）。', projectName(conflict.project), name, String(conflict.sessionId).slice(0, 8), name);
   $('new-session-conflict').hidden = false;
 }
 // 本地先查一次（与服务端同口径：同项目 + 同类型），在弹「会消耗额度」确认框之前就说明冲突。
@@ -1966,7 +1982,7 @@ async function createFromDialog() {
   const attachments = state.attachments[NEW_SESSION_KEY] || [];
   const session = await api('/api/scheduling-sessions', { method: 'POST', body: JSON.stringify({ project, prompt, kind, platform, ...(tier ? { tier } : {}), ...(attachments.length ? { attachments } : {}) }) });
   state.attachments[NEW_SESSION_KEY] = [];
-  showToast(`${KIND_NAMES[session.kind] || '会话'}已创建并进入${KIND_NAMES[session.kind] || '会话'}列表。`);
+  showToast(t('{0}已创建并进入{1}列表。', KIND_NAMES[session.kind] || t('会话'), KIND_NAMES[session.kind] || t('会话')));
   state.projectFilter = session.project || '';
   state.sessionTab = session.kind || 'scheduling'; state.selectedSession = session.id; clearArchivedView(); state.sessionQuery = '';
   harmonySession.setOuterPane('detail');
@@ -1994,13 +2010,13 @@ $('create-session').addEventListener('click', async event => {
   const button = event.currentTarget;
   const project = $('new-session-project').value.trim();
   const prompt = $('new-session-request').value.trim();
-  if (!project) { showDialogError('请先从列表选择项目工作区。'); return; }
-  if (!prompt) { showDialogError('请先输入首轮提示词。'); return; }
+  if (!project) { showDialogError(t('请先从列表选择项目工作区。')); return; }
+  if (!prompt) { showDialogError(t('请先输入首轮提示词。')); return; }
   // 确认门：按所选类型（默认普通会话）；确认后创建会话并随首轮一次性发送。
   const kind = typeOverride;
   const conflict = localConflict(project, kind);
   if (conflict) { showDialogConflict(conflict); return; }
-  if (!confirm(`为项目 ${projectName(project)} 开启${KIND_NAMES[kind] || '会话'}并发送首轮？这会启动 ${$('new-session-platform').selectedOptions[0]?.value ? $('new-session-platform').selectedOptions[0].textContent.split(' · ')[0] : '所选平台'}，并可能消耗模型额度。`)) return;
+  if (!confirm(t('为项目 {0} 开启{1}并发送首轮？这会启动 {2}，并可能消耗模型额度。', projectName(project), KIND_NAMES[kind] || t('会话'), $('new-session-platform').selectedOptions[0]?.value ? $('new-session-platform').selectedOptions[0].textContent.split(' · ')[0] : t('所选平台')))) return;
   button.disabled = true;
   try { await createFromDialog(); }
   catch (error) { if (error.conflict) showDialogConflict(error.conflict); else showDialogError(error.message); }
@@ -2024,13 +2040,13 @@ $('conflict-continue').addEventListener('click', async () => {
   const input = document.querySelector(`form[data-action="session-message"][data-id="${CSS.escape(sessionId)}"] [name="message"]`);
   // 旧会话输入框里可能已有没发出的草稿：不覆盖，把刚写的内容追加在后面，两份都保留。
   if (input && draft) { input.value = input.value.trim() ? `${input.value.trimEnd()}\n\n${draft}` : draft; autoGrow(input); input.focus(); }
-  showToast(carried.length ? '已切到旧会话，刚才写的内容和附件放进了输入框，确认后点发送。' : '已切到旧会话，刚才写的内容放进了输入框，确认后点发送。');
+  showToast(carried.length ? t('已切到旧会话，刚才写的内容和附件放进了输入框，确认后点发送。') : t('已切到旧会话，刚才写的内容放进了输入框，确认后点发送。'));
 });
 // 关闭旧会话并新建：先确认（会话进历史区，可恢复），关闭成功后再走正常创建与额度确认。
 $('conflict-replace').addEventListener('click', async event => {
   if (!pendingConflict) return;
   const { sessionId, kind, project } = pendingConflict;
-  if (!confirm(`关闭旧${KIND_NAMES[kind] || '会话'}（${String(sessionId).slice(0, 8)}）后新建？旧会话会进入历史区，之后仍可查看或继续。新会话会启动 Codex，并可能消耗模型额度。`)) return;
+  if (!confirm(t('关闭旧{0}（{1}）后新建？旧会话会进入历史区，之后仍可查看或继续。新会话会启动 Codex，并可能消耗模型额度。', KIND_NAMES[kind] || t('会话'), String(sessionId).slice(0, 8)))) return;
   const button = event.currentTarget; button.disabled = true;
   let closed = false;
   try {
@@ -2043,7 +2059,7 @@ $('conflict-replace').addEventListener('click', async event => {
   } catch (error) {
     if (error.conflict) showDialogConflict(error.conflict);
     // 关闭已成功、新建失败：明说旧会话已关，免得以为两边都没动。
-    else showDialogError(closed ? `旧会话已关闭（可在会话管理的历史区继续），但新会话没建成：${error.message}` : error.message);
+    else showDialogError(closed ? t('旧会话已关闭（可在会话管理的历史区继续），但新会话没建成：{0}', error.message) : error.message);
   }
   finally { button.disabled = false; }
 });
@@ -2058,7 +2074,7 @@ function openSourceAuditModal() {
   const projects = state.projects || [];
   sourceAuditProject.replaceChildren();
   if (!projects.length) {
-    const emptyOpt = el('option', '', '未发现可用的 Git 项目');
+    const emptyOpt = el('option', '', t('未发现可用的 Git 项目'));
     emptyOpt.value = '';
     sourceAuditProject.append(emptyOpt);
   } else {
@@ -2091,7 +2107,7 @@ sourceAuditSubmit.addEventListener('click', async () => {
     showToast(sourceAuditStartedToast());
     await refresh();
   } catch (error) {
-    sourceAuditError.textContent = error.message || '启动后台体检失败';
+    sourceAuditError.textContent = error.message || t('启动后台体检失败');
     sourceAuditError.hidden = false;
     if (error.code === 'SOURCE_AUDIT_START_UNCERTAIN') await refresh();
   } finally {
@@ -2128,8 +2144,8 @@ function paintAgentsOptions() { // 子选项依赖父选项：只有勾选 AGENT
   $('project-create-deploy-box').hidden = !agentsCheck.checked;
   if (!agentsCheck.checked) deployCheck.checked = false;
   $('project-create-deploy-hint').textContent = deployCheck.checked
-    ? '开启：AGENTS.md 写明「验证绿后可直接部署；部署后须跑冒烟并保留回滚路径」。'
-    : '关闭：AGENTS.md 写明「部署前须主人批准」。';
+    ? t('开启：AGENTS.md 写明「验证绿后可直接部署；部署后须跑冒烟并保留回滚路径」。')
+    : t('关闭：AGENTS.md 写明「部署前须主人批准」。');
 }
 agentsCheck.addEventListener('change', paintAgentsOptions);
 deployCheck.addEventListener('change', paintAgentsOptions);
@@ -2140,7 +2156,7 @@ function setProjectCreateBusy(busy) {
   projectCreateBusy = busy; $('project-create-busy').hidden = !busy; projectCreateRetry.disabled = busy; projectCreateName.disabled = busy; projectCreateRepoName.disabled = busy || projectCreateRetryMode === 'remote'; projectCreateVisibility.forEach(input => { input.disabled = busy || projectCreateRetryMode === 'remote'; }); agentsCheck.disabled = busy; deployCheck.disabled = busy; createPathPreview();
 }
 function openProjectCreate() {
-  projectCreateRetryMode = null; projectCreateRetry.textContent = '重试关联远端';
+  projectCreateRetryMode = null; projectCreateRetry.textContent = t('重试关联远端');
   projectCreateName.value = ''; projectCreateRepoName.value = ''; projectCreateRemoteEdited = false; projectCreateVisibility.forEach(input => { input.checked = input.value === 'private'; }); agentsCheck.checked = false; deployCheck.checked = false; paintAgentsOptions(); resetProjectCreateFeedback(); setProjectCreateBusy(false);
   projectCreateDialog.showModal(); projectCreateName.focus();
 }
@@ -2152,8 +2168,8 @@ async function submitProjectCreate(retryMode) {
   const isWiringRetry = retryMode === 'wiring';
   const isRemoteRetry = retryMode === 'remote' || retryMode === true;
   $('project-create-busy').textContent = isWiringRetry
-    ? '正在补齐后台规则接线（零远端 Git 操作）…'
-    : (isRemoteRetry ? '正在重试关联远端（创建远端 → 推送）…' : '正在创建（本地 → 远端 → 推送）…');
+    ? t('正在补齐后台规则接线（零远端 Git 操作）…')
+    : (isRemoteRetry ? t('正在重试关联远端（创建远端 → 推送）…') : t('正在创建（本地 → 远端 → 推送）…'));
   resetProjectCreateFeedback(); setProjectCreateBusy(true);
   try {
     const payload = isWiringRetry
@@ -2169,19 +2185,19 @@ async function submitProjectCreate(retryMode) {
     state.projectFilter = created.path;
     const ok = $('project-create-ok');
     ok.textContent = isWiringRetry
-      ? `✓ 规则接线已补齐：${created.name} 已保留在项目列表中并自动选中，可直接新建调度会话。`
-      : `✓ 创建成功：本地仓库 + GitHub ${visibility === 'public' ? '公开' : '私有'}远端已就绪，${created.name} 已加入项目列表并自动选中，可直接新建调度会话。`;
-    if (result.remote?.url) { ok.append(document.createTextNode(' 远端：')); const link = el('a', '', result.remote.url); link.href = result.remote.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; ok.append(link); }
+      ? t('✓ 规则接线已补齐：{0} 已保留在项目列表中并自动选中，可直接新建调度会话。', created.name)
+      : t('✓ 创建成功：本地仓库 + GitHub {0}远端已就绪，{1} 已加入项目列表并自动选中，可直接新建调度会话。', visibility === 'public' ? t('公开') : t('私有'), created.name);
+    if (result.remote?.url) { ok.append(document.createTextNode(` ${t('远端：')}`)); const link = el('a', '', result.remote.url); link.href = result.remote.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; ok.append(link); }
     ok.hidden = false;
     render(); refresh();
-    showToast(isWiringRetry ? `项目 ${created.name} 规则接线已补齐` : `项目 ${created.name} 已创建并选中`);
+    showToast(isWiringRetry ? t('项目 {0} 规则接线已补齐', created.name) : t('项目 {0} 已创建并选中', created.name));
     setTimeout(() => { if (projectCreateDialog.open && !projectCreateBusy) projectCreateDialog.close(); }, 1500);
   } catch (error) {
     const box = $('project-create-error');
     box.textContent = `✗ ${error.message}`; box.dataset.kind = error.kind || 'request'; box.hidden = false;
     if (error.kind === 'wiring' && error.retryable) {
       projectCreateRetryMode = 'wiring';
-      projectCreateRetry.textContent = '补齐规则接线';
+      projectCreateRetry.textContent = t('补齐规则接线');
       projectCreateRetry.hidden = false;
       if (error.project?.path) {
         state.excludedProjects = (state.excludedProjects || []).filter(p => p !== error.project.path);
@@ -2191,7 +2207,7 @@ async function submitProjectCreate(retryMode) {
       render(); refresh();
     } else if (error.kind === 'remote' && error.retryable) {
       projectCreateRetryMode = 'remote';
-      projectCreateRetry.textContent = '重试关联远端';
+      projectCreateRetry.textContent = t('重试关联远端');
       projectCreateRetry.hidden = false;
       if (error.project?.path && !state.createdProjects.includes(error.project.path)) state.createdProjects.push(error.project.path);
       refresh();
@@ -2226,11 +2242,16 @@ function paintProjectManage() {
   const sub = $('project-manage-subtitle');
   if (sub) {
     sub.textContent = isMacDevice
-      ? '按远程安全口径：点「扫描本地项目」多选主机未纳入仓库后「一键导入 NoMoTo」，或将已有项目移出列表（不提供任意路径输入框，移出不删主机文件与仓库）。'
-      : '仅展示已纳入的工作区项目。点「扫描本地项目」多选未纳入的本地 Git 工作区后「一键导入 NoMoTo」；「移出列表」只取消登记，绝不删除本地文件、Git 仓库或远端。';
+      ? t('按远程安全口径：点「扫描本地项目」多选主机未纳入仓库后「一键导入 NoMoTo」，或将已有项目移出列表（不提供任意路径输入框，移出不删主机文件与仓库）。')
+      : t('仅展示已纳入的工作区项目。点「扫描本地项目」多选未纳入的本地 Git 工作区后「一键导入 NoMoTo」；「移出列表」只取消登记，绝不删除本地文件、Git 仓库或远端。');
   }
   projectManageBody.replaceChildren(renderProjectManageBody(projectManageState, { deviceMode: isMacDevice }));
 }
+
+onLangChange(() => {
+  if (projectManageDialog?.open) paintProjectManage();
+  if (projectCreateDialog?.open) { createPathPreview(); paintAgentsOptions(); }
+});
 
 async function loadProjectManageData({ keepSelection = false } = {}) {
   projectManageState.loading = true;
@@ -2255,9 +2276,9 @@ async function loadProjectManageData({ keepSelection = false } = {}) {
   } catch (error) {
     if (isMacDevice && error?.status === 401) {
       projectManageState.authExpired = true;
-      projectManageState.error = '设备授权已失效，请重新绑定或解锁控制台后再试。';
+      projectManageState.error = t('设备授权已失效，请重新绑定或解锁控制台后再试。');
     } else {
-      projectManageState.error = error?.message || '读取项目候选列表失败';
+      projectManageState.error = error?.message || t('读取项目候选列表失败');
     }
     if (!projectManageState.registered.length) {
       projectManageState.registered = state.projects.map(p => ({ name: p.name, path: p.path, source: p.source || 'migrated', activeDagRuns: 0, activeSessions: 0 }));
@@ -2302,26 +2323,26 @@ async function submitImportProjectCandidates() {
       projectManageState.wiringFailedMap.delete(p);
     }
     for (const wf of wiringFailed) {
-      if (wf?.id) projectManageState.wiringFailedMap.set(wf.id, wf.reason || '后台规则待补接线');
+      if (wf?.id) projectManageState.wiringFailedMap.set(wf.id, wf.reason || t('后台规则待补接线'));
     }
     projectManageState.selectedKeys = new Set();
     projectManageState.mode = 'list';
     await refresh();
     await loadProjectManageData();
     if (wiringFailed.length) {
-      const failedNames = wiringFailed.map(w => `「${w.name || w.id}」`).join('、');
-      projectManageState.error = `已导入 ${addedCount} 个项目（均已保留在列表中）；其中 ${failedNames} 规则接线未完成（${wiringFailed[0].reason}），可点「补齐规则接线」单独重试。`;
+      const failedNames = wiringFailed.map(w => `「${w.name || w.id}」`).join(t('、')); // i18n-ignore: project name delimiters
+      projectManageState.error = t('已导入 {0} 个项目（均已保留在列表中）；其中 {1} 规则接线未完成（{2}），可点「补齐规则接线」单独重试。', addedCount, failedNames, wiringFailed[0].reason);
       projectManageState.notice = '';
     } else {
-      projectManageState.notice = `✓ 已将 ${addedCount} 个本地项目一键导入 NoMoTo，并配齐后台规则。`;
+      projectManageState.notice = t('✓ 已将 {0} 个本地项目一键导入 NoMoTo，并配齐后台规则。', addedCount);
     }
-    showToast(`已导入 ${addedCount} 个项目`);
+    showToast(t('已导入 {0} 个项目', addedCount));
   } catch (error) {
     if (isMacDevice && error?.status === 401) {
       projectManageState.authExpired = true;
-      projectManageState.error = '设备授权已失效，请重新绑定或解锁控制台后再试。';
+      projectManageState.error = t('设备授权已失效，请重新绑定或解锁控制台后再试。');
     } else {
-      projectManageState.error = `✗ ${error?.message || '导入项目失败'}`;
+      projectManageState.error = `✗ ${error?.message || t('导入项目失败')}`;
     }
   } finally {
     projectManageState.busy = false;
@@ -2343,14 +2364,14 @@ async function submitRetryProjectWiring(projectId, projectName) {
     projectManageState.wiringFailedMap.delete(projectId);
     await refresh();
     await loadProjectManageData();
-    projectManageState.notice = `✓ 「${projectName || projectId}」后台任务派发与独立审阅规则已补齐！`;
-    showToast(`已补齐 ${projectName || '项目'} 规则接线`);
+    projectManageState.notice = t('✓ 「{0}」后台任务派发与独立审阅规则已补齐！', projectName || projectId);
+    showToast(t('已补齐 {0} 规则接线', projectName || t('项目')));
   } catch (error) {
     if (isMacDevice && error?.status === 401) {
       projectManageState.authExpired = true;
-      projectManageState.error = '设备授权已失效，请重新绑定或解锁控制台后再试。';
+      projectManageState.error = t('设备授权已失效，请重新绑定或解锁控制台后再试。');
     } else {
-      const reason = error?.message || '补齐规则接线失败';
+      const reason = error?.message || t('补齐规则接线失败');
       projectManageState.wiringFailedMap.set(projectId, reason);
       projectManageState.error = `✗ ${reason}`;
     }
@@ -2379,10 +2400,10 @@ async function submitConfirmRemoveProject() {
     if (!state.excludedProjects.includes(projectId)) state.excludedProjects.push(projectId);
     if (state.projectFilter === projectId) state.projectFilter = '';
     projectManageState.confirmRemove = null;
-    projectManageState.notice = `✓ 已将「${target.name}」移出项目列表（本地文件与仓库均未改动，随时可重新加回）。`;
+    projectManageState.notice = t('✓ 已将「{0}」移出项目列表（本地文件与仓库均未改动，随时可重新加回）。', target.name);
     await refresh();
     await loadProjectManageData();
-    showToast(`已将 ${target.name} 移出列表`);
+    showToast(t('已将 {0} 移出列表', target.name));
   } catch (error) {
     if (error?.status === 409 && error?.active) {
       projectManageState.confirmRemove = {
@@ -2392,9 +2413,9 @@ async function submitConfirmRemoveProject() {
       };
     } else if (isMacDevice && error?.status === 401) {
       projectManageState.authExpired = true;
-      projectManageState.error = '设备授权已失效，请重新绑定或解锁控制台后再试。';
+      projectManageState.error = t('设备授权已失效，请重新绑定或解锁控制台后再试。');
     } else {
-      projectManageState.error = `✗ ${error?.message || '移出项目失败'}`;
+      projectManageState.error = `✗ ${error?.message || t('移出项目失败')}`;
     }
   } finally {
     projectManageState.busy = false;
@@ -2410,7 +2431,7 @@ projectManageBody?.addEventListener('change', event => {
     if (input.checked) {
       if (projectManageState.selectedKeys.size >= MAX_PROJECT_IMPORT_BATCH) {
         input.checked = false;
-        projectManageState.notice = `单批最多导入 ${MAX_PROJECT_IMPORT_BATCH} 个项目。`;
+        projectManageState.notice = t('单批最多导入 {0} 个项目。', MAX_PROJECT_IMPORT_BATCH);
       } else {
         projectManageState.selectedKeys.add(input.dataset.candidateKey);
       }
@@ -2436,7 +2457,7 @@ projectManageBody?.addEventListener('click', event => {
     const unregistered = projectManageState.candidates.filter(c => !c.alreadyRegistered);
     projectManageState.selectedKeys = new Set(unregistered.slice(0, MAX_PROJECT_IMPORT_BATCH).map(c => c.candidateKey));
     projectManageState.notice = unregistered.length > MAX_PROJECT_IMPORT_BATCH
-      ? `单批最多导入 ${MAX_PROJECT_IMPORT_BATCH} 个项目，已自动勾选前 ${MAX_PROJECT_IMPORT_BATCH} 个。`
+      ? t('单批最多导入 {0} 个项目，已自动勾选前 {1} 个。', MAX_PROJECT_IMPORT_BATCH, MAX_PROJECT_IMPORT_BATCH)
       : '';
     paintProjectManage();
     return;
@@ -2518,10 +2539,10 @@ function setRefreshButtonBusy(busy) {
   button.disabled = busy;
   if (busy) {
     button.setAttribute('aria-busy', 'true');
-    button.textContent = '刷新中…';
+    button.textContent = t('刷新中…');
   } else {
     button.removeAttribute('aria-busy');
-    button.textContent = '刷新';
+    button.textContent = t('刷新');
   }
 }
 async function forceRefreshDag() {
@@ -2581,7 +2602,7 @@ export async function manualRefresh({ timeoutMs = MANUAL_REFRESH_TIMEOUT_MS, rel
   let timer;
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      reject(Object.assign(new Error('刷新超时'), { name: 'TimeoutError', code: 'MANUAL_REFRESH_TIMEOUT' }));
+      reject(Object.assign(new Error(t('刷新超时')), { name: 'TimeoutError', code: 'MANUAL_REFRESH_TIMEOUT' }));
     }, timeoutMs);
     timer?.unref?.();
   });
@@ -2597,12 +2618,12 @@ export async function manualRefresh({ timeoutMs = MANUAL_REFRESH_TIMEOUT_MS, rel
     clearTimeout(timer);
     setRefreshButtonBusy(false);
     manualRefreshing = false;
-    showToast(`已刷新 ${formatRefreshTime()}`);
+    showToast(t('已刷新 {0}', formatRefreshTime()));
     return true;
   } catch (error) {
     clearTimeout(timer);
-    const reason = error?.message || '请求失败';
-    showActionError(`刷新失败：${reason}；正在重新加载页面…`);
+    const reason = error?.message || t('请求失败');
+    showActionError(t('刷新失败：{0}；正在重新加载页面…', reason));
     if (!manualReloadScheduled) {
       manualReloadScheduled = true;
       try { sessionStorage.setItem(MANUAL_REFRESH_RELOAD_KEY, String(Date.now())); } catch { /* 隐私模式忽略 */ }
@@ -2637,7 +2658,7 @@ function tryApplyLoadedNotificationRoute(view, route = {}, { afterRefresh = fals
     }
     const target = (state.sessions || []).find(item => String(item?.id) === String(route.sessionId));
     if (!target) {
-      return { found: false, reason: '该通知对应的会话已结束或不存在，已返回总览。' };
+      return { found: false, reason: t('该通知对应的会话已结束或不存在，已返回总览。') };
     }
     if (route.permissionId && !afterRefresh) {
       const hasPerm = (target.pendingPermissions || []).some(item => String(item?.id) === String(route.permissionId));
@@ -2665,7 +2686,7 @@ function tryApplyLoadedNotificationRoute(view, route = {}, { afterRefresh = fals
       const pid = CSS.escape(String(route.permissionId));
       const permEl = document.querySelector(`#session-workspace-body .session-card[data-session="${sid}"] .permission-card[data-permission="${pid}"]`);
       if (permEl) permEl.scrollIntoView?.({ block: 'nearest' });
-      else showNotice('该待允许操作已处理，已为您打开对应会话。');
+      else showNotice(t('该待允许操作已处理，已为您打开对应会话。'));
     }
     return { found: true, located: true, fallback: false, view: 'sessions', sessionId: target.id, sessionType: kind };
   }
@@ -2681,7 +2702,7 @@ function tryApplyLoadedNotificationRoute(view, route = {}, { afterRefresh = fals
     const designSession = designConfirmSessions(state.sessions || []).find(s => `design-${s.id}` === cidRaw);
     const auditCard = (state.sourceAudits?.pendingCards || []).find(a => String(a?.id) === cidRaw || `audit-${a?.id}` === cidRaw);
     if (!hubCard && !designSession && !auditCard) {
-      return { found: false, reason: '该通知对应的待处理事项已处理或不存在，已返回总览。' };
+      return { found: false, reason: t('该通知对应的待处理事项已处理或不存在，已返回总览。') };
     }
     const cardProject = hubCard ? safeProjectForCard(hubCard, state.rules) : (designSession?.project || auditCard?.project || '');
     if (state.projectFilter && cardProject && !matchesProject(cardProject, state.projectFilter, state.projects)) {
@@ -2722,7 +2743,7 @@ function tryApplyLoadedNotificationRoute(view, route = {}, { afterRefresh = fals
     }
     return { found: true, located: true, fallback: false, view: state.view, runId: route.runId };
   }
-  return { found: false, reason: '该通知对应的任务记录已归档或不存在，已返回总览。' };
+  return { found: false, reason: t('该通知对应的任务记录已归档或不存在，已返回总览。') };
 }
 
 window.__nomotoRouteNotification = ({ view, route } = {}) => {
@@ -2769,7 +2790,7 @@ window.__nomotoRouteNotification = ({ view, route } = {}) => {
       return retried;
     }
     showView('overview');
-    showNotifyFallbackNotice(retried.reason || '该通知对应的目标已不存在，已返回总览。');
+    showNotifyFallbackNotice(retried.reason || t('该通知对应的目标已不存在，已返回总览。'));
     return { located: false, fallback: true, view: 'overview', reason: retried.reason };
   })();
   return { view, pending: true, promise };

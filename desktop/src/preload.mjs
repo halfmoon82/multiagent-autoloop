@@ -2,6 +2,7 @@
 // - 桌面壳页面（shell.html）仅获得受白名单约束的 window.nomotoShell，绝不暴露明文设备令牌或原生 fs/ipcRenderer。
 // - 各控制台 WebContentsView 页面仅获得最小 window.nomotoDesktop（通知权限状态与打开系统设置），无法访问壳状态或其他控制台。
 import { createRequire } from 'node:module';
+import { translateFor } from '../../mobile/src/core/i18n.mjs';
 
 export function isShellLocation(href, moduleUrl = import.meta.url) {
   const raw = String(href || '').trim();
@@ -27,6 +28,12 @@ export function createPreloadApi({ ipcRenderer, isShell = false, getPermission =
     openNotificationSettings() {
       return ipcRenderer.invoke('desktop:open-notification-settings');
     },
+    onLanguageChange(listener) {
+      if (typeof listener !== 'function' || typeof ipcRenderer.on !== 'function') return () => {};
+      const wrapped = (_event, value) => { if (value === 'zh' || value === 'en') listener(value); };
+      ipcRenderer.on('desktop:language', wrapped);
+      return () => ipcRenderer.removeListener?.('desktop:language', wrapped);
+    },
   });
 
   if (typeof ipcRenderer.on === 'function') {
@@ -43,6 +50,7 @@ export function createPreloadApi({ ipcRenderer, isShell = false, getPermission =
     getState: () => ipcRenderer.invoke('desktop:get-state'),
     unlock: () => ipcRenderer.invoke('desktop:unlock'),
     setLocalPreferences: patch => ipcRenderer.invoke('desktop:set-local-prefs', patch || {}),
+    setLanguage: language => ipcRenderer.invoke('desktop:set-language', language),
     onStateChange(listener) {
       if (typeof listener !== 'function' || typeof ipcRenderer.on !== 'function') return () => {};
       const wrapped = (_event, state) => listener(state);
@@ -89,12 +97,23 @@ export function createPreloadApi({ ipcRenderer, isShell = false, getPermission =
 export function wireShellVpnUi({ doc, api }) {
   if (!doc || !api) return;
   const $ = id => doc.getElementById(id);
+  const tr = (key, ...args) => translateFor(doc.documentElement?.lang === 'en' ? 'en' : 'zh', key, ...args);
+  const localizedLines = new Map();
 
   function setLine(el, text, isErr = false) {
     if (!el) return;
+    localizedLines.delete(el);
     el.textContent = text || '';
     el.classList?.toggle?.('error', Boolean(isErr));
   }
+  function setLocalizedLine(el, key, args = [], isErr = false) {
+    if (!el) return;
+    setLine(el, tr(key, ...args), isErr);
+    localizedLines.set(el, { key, args });
+  }
+  doc.defaultView?.addEventListener?.('console-langchange', () => {
+    for (const [el, { key, args }] of localizedLines) el.textContent = tr(key, ...args);
+  });
 
   function wireEntry(prefix) {
     const discoverBtn = $(`${prefix}-wifi-discover`);
@@ -132,16 +151,16 @@ export function wireShellVpnUi({ doc, api }) {
     tabLocal?.addEventListener('click', () => selectMode('local'));
 
     const connectLocal = async () => {
-      setLine(statusEl, '正在连接本机控制台…');
+      setLocalizedLine(statusEl, '正在连接本机控制台…');
       try {
         await api.bindLocalConsole({
           origin: String(originInput?.value || '').trim(),
           deviceName: String(deviceInput?.value || '').trim(),
           consoleName: String(nameInput?.value || '').trim(),
         });
-        setLine(statusEl, '本机控制台已连接');
+        setLocalizedLine(statusEl, '本机控制台已连接');
       } catch (err) {
-        setLine(statusEl, err?.message || '本机连接失败', true);
+        if (err?.message) setLine(statusEl, err.message, true); else setLocalizedLine(statusEl, '本机连接失败', [], true);
       }
     };
     connectLocalBtn?.addEventListener('click', connectLocal);
@@ -153,23 +172,23 @@ export function wireShellVpnUi({ doc, api }) {
     });
 
     discoverBtn?.addEventListener('click', async () => {
-      setLine(discoverStatus, '正在扫描同 Wi-Fi 控制台…');
+      setLocalizedLine(discoverStatus, '正在扫描同 Wi-Fi 控制台…');
       try {
         const res = await api.discoverWifiConsoles({});
         if (res?.found) {
           discovered = res;
-          setLine(discoverStatus, `已发现同 Wi-Fi 控制台：「${res.consoleName || 'NoMoTo 控制台'}」，请输入 6 位对位码`);
+          setLocalizedLine(discoverStatus, '已发现同 Wi-Fi 控制台：「{0}」，请输入 6 位对位码', [res.consoleName || 'NoMoTo 控制台']);
         } else {
-          setLine(discoverStatus, '未发现开启 10 分钟配对窗口的同 Wi-Fi 控制台');
+          setLocalizedLine(discoverStatus, '未发现开启 10 分钟配对窗口的同 Wi-Fi 控制台');
         }
       } catch (err) {
-        setLine(discoverStatus, err?.message || '同 Wi-Fi 扫描失败', true);
+        if (err?.message) setLine(discoverStatus, err.message, true); else setLocalizedLine(discoverStatus, '同 Wi-Fi 扫描失败', [], true);
       }
     });
 
     pinBtn?.addEventListener('click', async () => {
       const pairCode = String(pinInput?.value || '').trim();
-      setLine(statusEl, '正在通过同 Wi-Fi 6 位码加密配对…');
+      setLocalizedLine(statusEl, '正在通过同 Wi-Fi 6 位码加密配对…');
       try {
         await api.pairWifiConsole({
           pairCode,
@@ -180,9 +199,9 @@ export function wireShellVpnUi({ doc, api }) {
           consoleName: String(nameInput?.value || '').trim(),
         });
         if (pinInput) pinInput.value = '';
-        setLine(statusEl, '同 Wi-Fi 6 位码绑定成功，已同时开通内外网凭证');
+        setLocalizedLine(statusEl, '同 Wi-Fi 6 位码绑定成功，已同时开通内外网凭证');
       } catch (err) {
-        setLine(statusEl, err?.message || '6 位码配对失败，请核对电脑屏幕数字', true);
+        if (err?.message) setLine(statusEl, err.message, true); else setLocalizedLine(statusEl, '6 位码配对失败，请核对电脑屏幕数字', [], true);
       }
     });
 
@@ -195,10 +214,10 @@ export function wireShellVpnUi({ doc, api }) {
         } catch { /* ignore */ }
       }
       if (!code) {
-        setLine(statusEl, '请先复制并粘贴完整备用绑定码', true);
+        setLocalizedLine(statusEl, '请先复制并粘贴完整备用绑定码', [], true);
         return;
       }
-      setLine(statusEl, '正在通过备用完整绑定码连接…');
+      setLocalizedLine(statusEl, '正在通过备用完整绑定码连接…');
       try {
         await api.bindConsole({
           bindCode: code,
@@ -207,9 +226,9 @@ export function wireShellVpnUi({ doc, api }) {
           consoleName: String(nameInput?.value || '').trim(),
         });
         if (codeInput) codeInput.value = '';
-        setLine(statusEl, '绑定成功，已在新标签打开控制台');
+        setLocalizedLine(statusEl, '绑定成功，已在新标签打开控制台');
       } catch (err) {
-        setLine(statusEl, err?.message || '备用绑定码连接失败', true);
+        if (err?.message) setLine(statusEl, err.message, true); else setLocalizedLine(statusEl, '备用绑定码连接失败', [], true);
       }
     });
 
@@ -219,7 +238,7 @@ export function wireShellVpnUi({ doc, api }) {
       if (!code.startsWith('autoloop://bind?') || !code.includes('route=')) return;
       ev.preventDefault();
       ev.stopImmediatePropagation();
-      setLine(statusEl, '正在连接官方免域名应用级 VPN 通道…');
+      setLocalizedLine(statusEl, '正在连接官方免域名应用级 VPN 通道…');
       try {
         await api.bindConsole({
           bindCode: code,
@@ -228,9 +247,9 @@ export function wireShellVpnUi({ doc, api }) {
           consoleName: String(nameInput?.value || '').trim(),
         });
         if (codeInput) codeInput.value = '';
-        setLine(statusEl, '绑定成功，已在新标签打开控制台');
+        setLocalizedLine(statusEl, '绑定成功，已在新标签打开控制台');
       } catch (err) {
-        setLine(statusEl, err?.message || '绑定失败，请检查绑定码是否有效', true);
+        if (err?.message) setLine(statusEl, err.message, true); else setLocalizedLine(statusEl, '绑定失败，请检查绑定码是否有效', [], true);
       }
     }, true);
   }
@@ -239,6 +258,12 @@ export function wireShellVpnUi({ doc, api }) {
   wireEntry('multi');
 
   const routeBadge = $('active-route-badge');
+  const routeLabels = new Set(['点对点直连', '官方兜底中转', '目标电脑离线', '自有域名', '本机连接', '需要重新绑定']);
+  let activeRouteLabel = '';
+  const renderRoute = () => {
+    if (routeBadge && activeRouteLabel) routeBadge.textContent = routeLabels.has(activeRouteLabel) ? tr(activeRouteLabel) : activeRouteLabel;
+  };
+  doc.defaultView?.addEventListener?.('console-langchange', renderRoute);
   api.onStateChange(state => {
     if (!routeBadge || !state) return;
     const activeTab = (state.tabs || []).find(t => t.active) || null;
@@ -247,8 +272,9 @@ export function wireShellVpnUi({ doc, api }) {
       return;
     }
     routeBadge.hidden = false;
-    routeBadge.textContent = activeTab.routeLabel || '需要重新绑定';
-    routeBadge.dataset.routeLabel = activeTab.routeLabel || '需要重新绑定';
+    activeRouteLabel = activeTab.routeLabel || '需要重新绑定';
+    routeBadge.dataset.routeLabel = activeRouteLabel;
+    renderRoute();
   });
 }
 

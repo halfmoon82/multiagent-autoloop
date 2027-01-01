@@ -83,8 +83,11 @@ try {
     await page.evaluate(() => { document.querySelector('.session-select')?.click(); });
     await page.waitForFunction(() => Boolean(document.querySelector('[data-switch-card="quota"]')));
 
+    await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+    assert.match(await page.locator('.switch-card').textContent(), /quota.*exhausted/i);
     await page.evaluate(() => { document.querySelector('.switch-card [data-action="switch-session-platform"]')?.click(); });
     await page.waitForFunction(() => document.querySelector('.session-card')?.dataset.session === 'next-sess-a1' && Boolean(document.querySelector('.switch-divider[data-switch-divider="1"]')));
+    assert.match(await page.textContent('#notice'), /Switched to Codex/);
     const result = await page.evaluate(() => ({
       text: document.querySelector('.session-card')?.textContent || '',
       hasQuotaCard: Boolean(document.querySelector('[data-switch-card="quota"]')),
@@ -112,6 +115,7 @@ try {
       document.querySelector('.session-select')?.click();
     });
     await page.waitForFunction(() => Boolean(document.querySelector('form.session-message textarea[name="message"]')));
+    await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
     await page.evaluate(() => {
       const ta = document.querySelector('form.session-message textarea[name="message"]');
       ta.value = '切到 Codex';
@@ -119,6 +123,7 @@ try {
       ta.closest('form').requestSubmit();
     });
     await page.waitForFunction(() => document.querySelector('.session-card')?.dataset.session === 'next-sess-b1' && Boolean(document.querySelector('.switch-divider')));
+    assert.match(await page.locator('body').textContent(), /Switched to Codex.*original session.*archived/i);
     await context.close();
   }
 
@@ -153,6 +158,25 @@ try {
     await context.close();
   }
 
+  {
+    current = null;
+    const archiveId = 'deadbeef-aaaa-bbbb-cccc-ddddeeee1234';
+    archived = [{ id: archiveId, project: repo, agent: '用户 Agent', endStatus: 'closed', updatedAt: '2026-12-22T07:00:00Z' }];
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.goto(url);
+    await page.evaluate(() => document.querySelector('[data-view="sessions"]')?.click());
+    await page.locator('#archived-toggle').click();
+    await page.locator(`[data-archive="${archiveId}"] [data-action="view-archive"]`).click();
+    await page.waitForFunction(() => document.querySelector('#session-workspace')?.textContent.includes('会话存档不存在或数据缺失'));
+    await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+    await page.waitForFunction(() => document.querySelector('#session-workspace')?.textContent.includes('Session archive is missing or incomplete'), null, { timeout: 5000 });
+    assert.match(await page.locator('#session-workspace .run-card.archived').textContent(), /Failed to load transcript: Session archive is missing or incomplete/);
+    assert.match(await page.locator(`.archived-entry[data-archive="${archiveId}"]`).textContent(), /用户 Agent.*0 transcript entries/);
+    await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
+    await page.waitForFunction(() => document.querySelector('#session-workspace')?.textContent.includes('会话存档不存在或数据缺失'));
+    await context.close();
+  }
   console.log('browser-session-switch: ok');
 } finally {
   if (browser) await browser.close();

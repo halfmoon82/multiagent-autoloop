@@ -1,0 +1,1178 @@
+[
+  {
+    "file": "harmony-dag.mjs",
+    "line": 23,
+    "reason": "Harmony-only interface",
+    "sample": "'已启动后台源码优化体检，进度在 DAG 页。'",
+    "fingerprint": "19ee0f3e8e2dff5cf52cd8f11cfd06c1cd7862925045ab1cf8e9b98878975f8a"
+  },
+  {
+    "file": "harmony-dag.mjs",
+    "line": 49,
+    "reason": "Harmony-only interface",
+    "sample": "'‹ 返回 DAG'",
+    "fingerprint": "b5d470f038fe1bfbbb4407ac748458a70802a2b68270530773344e9662c59df7"
+  },
+  {
+    "file": "harmony-dag.mjs",
+    "line": 59,
+    "reason": "Harmony-only interface",
+    "sample": "'🔍 源码优化体检'",
+    "fingerprint": "3de4f8b0083f8e38a3231ac978ee1a0c54838a5f41f4b91559ea7880492b462f"
+  },
+  {
+    "file": "harmony-dag.mjs",
+    "line": 170,
+    "reason": "Harmony-only interface",
+    "sample": "'已完成'",
+    "fingerprint": "437d64db57f6d05d2d9f1ee808ba8c7084c7971d6038360305feb6b871b2751f"
+  },
+  {
+    "file": "harmony-dag.mjs",
+    "line": 170,
+    "reason": "Harmony-only interface",
+    "sample": "'已归档'",
+    "fingerprint": "db6bef5eec49249bec96b2373aa79e8844cad190061c6a4b428a0e7684e71cc2"
+  },
+  {
+    "file": "harmony-dag.mjs",
+    "line": 180,
+    "reason": "Harmony-only interface",
+    "sample": "'串行链'",
+    "fingerprint": "f90f5d098114b97805b9bf13ac8fc66592ea546eb67354ebafb2a8ce7d664650"
+  },
+  {
+    "file": "harmony-dag.mjs",
+    "line": 181,
+    "reason": "Harmony-only interface",
+    "sample": "'全部完成'",
+    "fingerprint": "ae57ab3e650740846f2347f69366239d73de7824b69cc436a30c19634cce2cc3"
+  },
+  {
+    "file": "harmony-dag.mjs",
+    "line": 181,
+    "reason": "Harmony-only interface",
+    "sample": "'已归档'",
+    "fingerprint": "a0e796175daae75a2225686a3de0390cf976933d31873b2b4baa006b166911e9"
+  },
+  {
+    "file": "harmony-dag.mjs",
+    "line": 219,
+    "reason": "Harmony-only interface",
+    "sample": "'串行任务链'",
+    "fingerprint": "f7a8e635b2c2cf1ef635c92e1d5ade193e9245c399c211daeb483eebce8df63d"
+  },
+  {
+    "file": "harmony-dag.mjs",
+    "line": 219,
+    "reason": "Harmony-only interface",
+    "sample": "`${scopedChains.length} 条`",
+    "fingerprint": "fc32db68e944b9515cc9f8b20c71aa6d0194dce011cdfdb43a88946d047a3e6a"
+  },
+  {
+    "file": "harmony-dag.mjs",
+    "line": 236,
+    "reason": "Harmony-only interface",
+    "sample": "'源码优化体检'",
+    "fingerprint": "5fac320e39a14506ecbdd6546fd5cd9d68c0afa88bf3c71e74e8b0ae54231db7"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 8,
+    "reason": "Harmony-only interface",
+    "sample": "'普通会话'",
+    "fingerprint": "db5a789e1d3f4bf6c12c1add3ec1fb3505481c2315e07eacecb3201f0e359e78"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 8,
+    "reason": "Harmony-only interface",
+    "sample": "'调度会话'",
+    "fingerprint": "5cf30629b2c47ad53923feb9073b6ccc16435a87dbedefb881f138caeac35c5b"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 8,
+    "reason": "Harmony-only interface",
+    "sample": "'设计会话'",
+    "fingerprint": "dd1e813ece0aa01889667e6f4aa1fef758b4b43f8ca1f8ade191b51e54df2a37"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 106,
+    "reason": "Harmony-only interface",
+    "sample": "'会话页面切换'",
+    "fingerprint": "38b85f3e04785290938cba27279bd482542a20c616c026d773c8c0945637129e"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 108,
+    "reason": "Harmony-only interface",
+    "sample": "'对话'",
+    "fingerprint": "99671bf156c6171c1b682f0977899156436c43866487cdc07c73f1ae0c207e6e"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 108,
+    "reason": "Harmony-only interface",
+    "sample": "'插件'",
+    "fingerprint": "3cd1a6b4779aa9474dc3c46bab6b45bea3400ef1879d4afc3b57111688e2dbfb"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 122,
+    "reason": "Harmony-only interface",
+    "sample": "'会话详情分段'",
+    "fingerprint": "bb9b386d2b0e773b7e2d798984f40a4625af94e920c49bc6d3250a3b7aa4cd40"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 124,
+    "reason": "Harmony-only interface",
+    "sample": "'对话'",
+    "fingerprint": "510aee95f485793e5eeed9b747093199fb07820e98e04912a84435da8fcf4a4e"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 124,
+    "reason": "Harmony-only interface",
+    "sample": "'产物'",
+    "fingerprint": "00b5c9ae7331020e4c807da4a40e1f1b681f8af99f6996add77014816e439113"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 139,
+    "reason": "Harmony-only interface",
+    "sample": "'更多操作'",
+    "fingerprint": "398569a41e1dfa442dd67bcbb6dee4dfb436be388b4abc4b78bca6e13339d029"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 147,
+    "reason": "Harmony-only interface",
+    "sample": "'会话右侧副栏'",
+    "fingerprint": "80152822c26b481268c21a8b896c54396601b2123e7788598b36cab9870611bd"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 170,
+    "reason": "Harmony-only interface",
+    "sample": "'回到底部'",
+    "fingerprint": "3bf1847abdffab64be390ed01044c77d3c3e960de48a2850cf1c2b1f9c3cd86f"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 171,
+    "reason": "Harmony-only interface",
+    "sample": "'回到底部'",
+    "fingerprint": "fea46b80f097e0d349124e508f8d04013194827c07b26b45b5a12bf06312734a"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 248,
+    "reason": "Harmony-only interface",
+    "sample": "'‹ 返回会话'",
+    "fingerprint": "dbb0f0d5b71fb10ae2fe33b47bdd2671f079ee8b45eec189c3c5175b4fb8779b"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 356,
+    "reason": "Harmony-only interface",
+    "sample": "'松开立即刷新'",
+    "fingerprint": "903303b2e21564b0d60a6ac33c659bbe6f16a472d7926ac0ad9c7aae7d50ecbe"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 370,
+    "reason": "Harmony-only interface",
+    "sample": "'正在刷新…'",
+    "fingerprint": "16a8a58f0e8c830184720a6c0bd36733e77f329b04bbd76d9d1a62407f7b79fa"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 490,
+    "reason": "Harmony-only interface",
+    "sample": "'本会话产物'",
+    "fingerprint": "0a244d5287266ca4c01d6d9dbaa7e9f3c4d0b8643bc018c87ad66fc1a4013f9e"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 490,
+    "reason": "Harmony-only interface",
+    "sample": "`${count} 项`",
+    "fingerprint": "39b6218ed0032fdf40eb773312cf3a26798dd48c4fdee319e7f1cf01f848e2b7"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 494,
+    "reason": "Harmony-only interface",
+    "sample": "`${count} 项`",
+    "fingerprint": "b5b14c4828dcdd0f4d721d4039f71c986de21e7b4e6c6c10d1f1cef2310c6824"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 498,
+    "reason": "Harmony-only interface",
+    "sample": "'↓ 下拉刷新 · 产物不单独归档，随会话归档'",
+    "fingerprint": "53ab237c6f3def7dccf5595ec9d63b52bf5110add5e7ee444318ee22a99babc8"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 504,
+    "reason": "Harmony-only interface",
+    "sample": "'↓ 下拉刷新 · 产物不单独归档，随会话归档'",
+    "fingerprint": "10a0b46ab0814d83dcfc79a6871bea2217550745e3c141b668199c8b11ac5cc8"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 516,
+    "reason": "Harmony-only interface",
+    "sample": "'归档'",
+    "fingerprint": "ac08a3f9a81a383a8e5ea4b7056ca19ceda1aca57e046f1fc8e3c3b864944c70"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 519,
+    "reason": "Harmony-only interface",
+    "sample": "'归档会话'",
+    "fingerprint": "b2ba554a843a61353f2a37a8c38f7dc9f42a22ee681b7608014c02495927e6b6"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 642,
+    "reason": "Harmony-only interface",
+    "sample": "'全部 '",
+    "fingerprint": "12a74249e48a56180708830e55cc9761fbe00d1848a6110e46f3d093291fdf90"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 667,
+    "reason": "Harmony-only interface",
+    "sample": "'↓ 下拉刷新 · 松开刷新'",
+    "fingerprint": "13e54e56bd6ff069a56052be857acfe4ec29cf356e2a96f597b3a1c40ffcdef4"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 673,
+    "reason": "Harmony-only interface",
+    "sample": "'↓ 下拉刷新 · 松开刷新'",
+    "fingerprint": "e819d5f6d01d80adcc0bc7a73697c13df6f98b18c318d56549124349dfad0646"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 733,
+    "reason": "Harmony-only interface",
+    "sample": "`产物 (${artCount})`",
+    "fingerprint": "f83152eac0ca2aa477e164cf0d551a252147c7c8ae811f913c54bef411f67687"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 733,
+    "reason": "Harmony-only interface",
+    "sample": "'产物'",
+    "fingerprint": "1a1fc4377d1435034ccbf978a15571ac95a06b85dcecfaf4c28d3c27e2674bb3"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 744,
+    "reason": "Harmony-only interface",
+    "sample": "'🔌 插件'",
+    "fingerprint": "42bf9da8f601584daa920670b4b3fece1fb5e652ee5fe331273ef2fe21d16a09"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 745,
+    "reason": "Harmony-only interface",
+    "sample": "'会话详情'",
+    "fingerprint": "73cdd0d405bce2a1fe10a4fecede14cef8ac1113fcdbe645c35a330adf5aaba1"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 746,
+    "reason": "Harmony-only interface",
+    "sample": "'继续调度 · 新建会话'",
+    "fingerprint": "048f33126fcaf315715e22a79642cd6de712092500605f4769441f04ac21228e"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 749,
+    "reason": "Harmony-only interface",
+    "sample": "'放行计划'",
+    "fingerprint": "31c4f33a40027dcbe8cad8c2c34811cc395e25b745a900f360631177b3074047"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 752,
+    "reason": "Harmony-only interface",
+    "sample": "'关闭会话'",
+    "fingerprint": "01c51d6b60b8f33cc9d32f25840576786ef7aced3a8733d6ec27568a2920ae36"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 779,
+    "reason": "Harmony-only interface",
+    "sample": "'调度会话'",
+    "fingerprint": "4490b94786df9656c92f87c58d595d7755a232350a4de070e542c83619aa5569"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 794,
+    "reason": "Harmony-only interface",
+    "sample": "'更多'",
+    "fingerprint": "42c43781d154290e92432b482da2dbf566d897e0e9e78014f6fabb94fade7d5b"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 795,
+    "reason": "Harmony-only interface",
+    "sample": "'更多'",
+    "fingerprint": "5d6a4b5c48ae3cad796aa08d47b79b1e44060ed835f95fdda4af88d192f1f9f1"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 806,
+    "reason": "Harmony-only interface",
+    "sample": "'‹ 会话列表'",
+    "fingerprint": "2f27e668b5d4e7aecbb5fad1c1ade53f73751d7957e63caf29561f855e83e91d"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 809,
+    "reason": "Harmony-only interface",
+    "sample": "'返回会话列表'",
+    "fingerprint": "1c5685d1604ec5f8e06efe23b0e02c791ea998a1a72d9bcfdd152f475f7dd363"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 810,
+    "reason": "Harmony-only interface",
+    "sample": "'已归档会话'",
+    "fingerprint": "31d00d66a4f9b60a317217c263f352afbd64761be97b7d3e8b79a98c0be6ca3d"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 902,
+    "reason": "Harmony-only interface",
+    "sample": "'当前没有在途项目任务。'",
+    "fingerprint": "b89ec96fdf98626faa2fb5583d78989ac24073b725931d7add8d755352fd9f77"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 934,
+    "reason": "Harmony-only interface",
+    "sample": "`切换到第 ${i + 1} 条 DAG`",
+    "fingerprint": "bc950bebd91d3c4a2700f2903e20e32cb7ef47a44f2715684a1c80baf97f066d"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 951,
+    "reason": "Harmony-only interface",
+    "sample": "'查看运行详情 →'",
+    "fingerprint": "17cee3b7c185fedcd13af975cdeeaa2c205fb81240e65bfc78b3d0c29db755ab"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1016,
+    "reason": "Harmony-only interface",
+    "sample": "'收起'",
+    "fingerprint": "819e109af9250bf715664090cbde569ab7e403ff9dceb5b11930cd8839fcb648"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1017,
+    "reason": "Harmony-only interface",
+    "sample": "'项目任务进度'",
+    "fingerprint": "1002376f2c6b7742e09a1743e77d0393d58f570b7f0dfd2354b688a094813c04"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1090,
+    "reason": "Harmony-only interface",
+    "sample": "`插件市场加载失败：${error?.message || error}`",
+    "fingerprint": "cd5e3c12da7e6db02de7a4dd0376d659edd4077fa13b26c155eee12ca32e39fc"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1122,
+    "reason": "Harmony-only interface",
+    "sample": "'把资料放进笔记本，做问答式检索与摘要。'",
+    "fingerprint": "ac956c302ff26bd1ec1cd849e90193c9b68ceec824308b9ecb9428b40dc5a0e8"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1125,
+    "reason": "Harmony-only interface",
+    "sample": "'已安装'",
+    "fingerprint": "391a3bf789a744b2c5180b118044ef3d8a4d42af95d9b34f9bd554980a907a23"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1126,
+    "reason": "Harmony-only interface",
+    "sample": "'安装'",
+    "fingerprint": "5fd52298ee48497887597541a83c2a0212628e75ef2bf785eba6b1de29469ca3"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1130,
+    "reason": "Harmony-only interface",
+    "sample": "'首次登录需在电脑端完成'",
+    "fingerprint": "5e9b8f08a583bcd95a59be6dc9637e936ac91e56baa8a14d8845d12c95909dcb"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1137,
+    "reason": "Harmony-only interface",
+    "sample": "'本机明文缓存：完整对话仅在主机本机明文缓存，不上传至 NoMoTo 云端或第三方；配置以 0600 权限原子写入。'",
+    "fingerprint": "fd5ec86bb83628c69f4b7750497c88b747fefba906b984959f90857e1fc2d212"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1138,
+    "reason": "Harmony-only interface",
+    "sample": "'隔离安装与更新控制：原样装入 NoMoTo 专用隔离目录，不修改全局 PATH、不覆盖本机已有 bili 等命令，并强制关闭上游自动更新。'",
+    "fingerprint": "c6e41b5ad1e8caaf90cabcf98e29641c8f3090c20f136ba1bb0f88b7a7a0eb2e"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1139,
+    "reason": "Harmony-only interface",
+    "sample": "'缓存复用说明：触发压缩会打断一次上游缓存复用，短会话未必省额度（主要面向长会话自动减压）。'",
+    "fingerprint": "4e7534441d93513a0c69f498080f05f2351f411f953eb77efc4a4489ff0cad3e"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1140,
+    "reason": "Harmony-only interface",
+    "sample": "'故障兜底：本机压缩代理异常或不可达时自动回退直连，不阻塞会话与后台任务。'",
+    "fingerprint": "de59e8159612396c20b30a065b75b0be3192781934decab110be188e56b2cf16"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1158,
+    "reason": "Harmony-only interface",
+    "sample": "'为会话提供超长上下文与自动压缩代理。'",
+    "fingerprint": "dfe9db100860be5301bd56a51defbecdb38e366e0d1c2aa6903c319aefc89f5d"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1168,
+    "reason": "Harmony-only interface",
+    "sample": "'我已知悉以下隐私说明，同意安装 billion-context'",
+    "fingerprint": "42d7ae060bd7fa5bc640cd49af7515ce3c705daf36d5582708817094ffb821f8"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1171,
+    "reason": "Harmony-only interface",
+    "sample": "'远程安装'",
+    "fingerprint": "843cd8eda1e63e379c7846caeb30cc8ac4a4dbce086ab6e820b12c2d37dd32f0"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1187,
+    "reason": "Harmony-only interface",
+    "sample": "`运行状态：${marketLoading ? '查询中…' : running ? '运行中' : '未运行'}`",
+    "fingerprint": "db9850f16306a4da8902b70bddfd3e106cc26a46eaf997430cc507abf15976c5"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1187,
+    "reason": "Harmony-only interface",
+    "sample": "'查询中…'",
+    "fingerprint": "da07256e95a6023a4442fd0cfc9c9aac9614a9bb1dd0d4aba096a5d307c24890"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1187,
+    "reason": "Harmony-only interface",
+    "sample": "'运行中'",
+    "fingerprint": "67547b212e373288ff771d95e4a2669e5959eb2a0afb665726115679b5d3743e"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1187,
+    "reason": "Harmony-only interface",
+    "sample": "'未运行'",
+    "fingerprint": "4d3b1b027687205b56efff16a6ab1281bee3ca57587e47924a92ebb68e9e6ce2"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1192,
+    "reason": "Harmony-only interface",
+    "sample": "`代理异常·已自动跳过直连${reason ? `（${reason}）` : ''}`",
+    "fingerprint": "9fbf28b4eb225e4c289a38a8a76927d8430ce9ac39755bd54308df3d8a775cc6"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1192,
+    "reason": "Harmony-only interface",
+    "sample": "`（${reason}）`",
+    "fingerprint": "a584c87c27001308393e40ace65929939e12e48810820abaa89f3a7ce4078694"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1200,
+    "reason": "Harmony-only interface",
+    "sample": "`${key}：${String(value)}`",
+    "fingerprint": "3870ac63b4fc7bc456b8511cf8678fca396d5e27b905bfa51885a69e1df94f80"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1209,
+    "reason": "Harmony-only interface",
+    "sample": "'启用上下文代理'",
+    "fingerprint": "bec568332826f6a4451fdb9eff5c54e59bbd8fda821cf57c9fdaa4dfa78d0157"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1210,
+    "reason": "Harmony-only interface",
+    "sample": "'应用于用户会话'",
+    "fingerprint": "275e9b5c8bddbf259cd9254209a6c6d9cbcdaec2adc01dcec0bfafa61886b3fe"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1211,
+    "reason": "Harmony-only interface",
+    "sample": "'应用于后台任务'",
+    "fingerprint": "28ad31c2c49dc43c4ed7a153dc31b6a9a90639e45d3424606dc8e8736fce53f2"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1227,
+    "reason": "Harmony-only interface",
+    "sample": "'重启代理'",
+    "fingerprint": "e2ddec283d7f43ad271a54eff19441c9f1bc3f159d1af202ff1ab4e3d3a35b22"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1228,
+    "reason": "Harmony-only interface",
+    "sample": "'卸载'",
+    "fingerprint": "8376a02d1e3ddc8e59a1fe5da565d7321580b2514f9314bd3932471a312e9232"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1240,
+    "reason": "Harmony-only interface",
+    "sample": "'插件市场'",
+    "fingerprint": "9a7a99f02bc3cb5d359571fd665f59092b87faf657564989dd90ca1789000d08"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1241,
+    "reason": "Harmony-only interface",
+    "sample": "'加载中…'",
+    "fingerprint": "b36ff853132a321e810ac4c750e8bf55bf87d6449eecaf7e7995fe767de81c00"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1241,
+    "reason": "Harmony-only interface",
+    "sample": "'刷新'",
+    "fingerprint": "3643ec10d0e5d4d3e55923cca39dfacc653b794a82857402ab50f903165a80c4"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1249,
+    "reason": "Harmony-only interface",
+    "sample": "'正在加载插件市场…'",
+    "fingerprint": "1de0c79119ee1e68080096afd79ee984ae24e2f453fa1d4659ce19050823be0b"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1268,
+    "reason": "Harmony-only interface",
+    "sample": "'已安装'",
+    "fingerprint": "215d3ab9b8fc92b633c63e41190ede42070d68e380a1ea5dd04ffb721ba6842b"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1268,
+    "reason": "Harmony-only interface",
+    "sample": "'插件市场'",
+    "fingerprint": "4e0ab8a6f8d394b87a7fb45bca27cfc4658599cc901b7a0e4e1e39e6decbb543"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1319,
+    "reason": "Harmony-only interface",
+    "sample": "`安装失败：${error?.message || error}`",
+    "fingerprint": "2a88ddb27d868033acda6f413e0c21f97c49c794f9cea0a310af22ab4980f839"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1348,
+    "reason": "Harmony-only interface",
+    "sample": "`${key === 'billion-restart' ? '重启' : '卸载'}失败：${error?.message || error}`",
+    "fingerprint": "dc787759bb607ec95aaae4cec606af7cd5ccbc2af88cc82e3117d2164574b50c"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1348,
+    "reason": "Harmony-only interface",
+    "sample": "'重启'",
+    "fingerprint": "4af42fb8e9bb33e81cc2e262b86307a5ee063274ff1ff960a6d93a0f420a632d"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1348,
+    "reason": "Harmony-only interface",
+    "sample": "'卸载'",
+    "fingerprint": "9e93a28580aef3486b429fdfe9c2098cd15417e2f7c25069253970435de181a9"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1372,
+    "reason": "Harmony-only interface",
+    "sample": "`保存设置失败：${error?.message || error}`",
+    "fingerprint": "f9cce02417f16fd3ad12c067c0f77787cbfde10e7f75f60e502f35f1cb99456e"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1441,
+    "reason": "Harmony-only interface",
+    "sample": "'用量'",
+    "fingerprint": "649635fda0e1824b93325f5e5cc10814e51a1db607df6d8963257b71affe0c4d"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1444,
+    "reason": "Harmony-only interface",
+    "sample": "'暂未上报上下文用量'",
+    "fingerprint": "c0335ac3eba1e4847e3ed937ee267e8573d4aa19989bf11da04a139d373d3aa7"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1445,
+    "reason": "Harmony-only interface",
+    "sample": "`Token ${formatTokenCount(usage.usedTokens)} / ${formatTokenCount(usage.windowTokens)}（${usage.perce",
+    "fingerprint": "963fb2a54483961b9f340847bda028b78c7fb16b3f3cf7d649045e2a8333358d"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1451,
+    "reason": "Harmony-only interface",
+    "sample": "'压缩模式'",
+    "fingerprint": "e729a580f07e2cfd392f6bdaf43cb2b91e36d59004ae4c384bb672efd32c29c3"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1454,
+    "reason": "Harmony-only interface",
+    "sample": "'plugin-fold（插件折叠）'",
+    "fingerprint": "7c7dd74dee929d8f165946ee0e668f3861f91ab56961cbd86eb0520bc848cb55"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1456,
+    "reason": "Harmony-only interface",
+    "sample": "'native（原生存档）'",
+    "fingerprint": "80cd6d85dc7d6622d3d35c5b9599ba313ca18980738764b27e88a2cea44e3127"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1457,
+    "reason": "Harmony-only interface",
+    "sample": "'unsupported（暂不支持压缩）'",
+    "fingerprint": "3c0b17bbb28f270962597ed2248149f261bb5421f1a75eb629bf93b68140cb9b"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1462,
+    "reason": "Harmony-only interface",
+    "sample": "'正在压缩，请稍候…'",
+    "fingerprint": "b575d3454949a66dba7704cbe510e98c7b2b9c69992315aa4948687fe2682611"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1464,
+    "reason": "Harmony-only interface",
+    "sample": "'会话忙：本轮结束后再压缩'",
+    "fingerprint": "f508fe56ce0d9e0c87f8a4880a735d1ad9e707e1d967a28f09f381f2baa0bf74"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1466,
+    "reason": "Harmony-only interface",
+    "sample": "'当前会话不支持压缩'",
+    "fingerprint": "812ed2903c9521513b037cca3ce5bfe3c58f75ce190e05a75c5749dc73fd99f9"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1468,
+    "reason": "Harmony-only interface",
+    "sample": "'暂无用量上报，可先手动压缩'",
+    "fingerprint": "4a36b3071b324c72a1e96acb5648eaf9f4d10a0b11fccb94308bbf47d17f1ad6"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1474,
+    "reason": "Harmony-only interface",
+    "sample": "'。'",
+    "fingerprint": "753128591288698d1926c54626463a84a7be8ae2e44d4d828f107346169311a0"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1478,
+    "reason": "Harmony-only interface",
+    "sample": "'压缩中…'",
+    "fingerprint": "38ddeffc7665d6b3df91d693f0619ff6066c0ab4f4a564458b4d9573b09ff49a"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1478,
+    "reason": "Harmony-only interface",
+    "sample": "'手动压缩'",
+    "fingerprint": "a4fa6b4c1844b7b4589c5a378891e5748e3fc741bcc3b44d65fb36b0cec4e850"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1528,
+    "reason": "Harmony-only interface",
+    "sample": "`上下文用量 ${usage.percent}%`",
+    "fingerprint": "711388279dc3ea717eb6d3e9798241464491d8efc3d81c07e4136153cc15d8be"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1528,
+    "reason": "Harmony-only interface",
+    "sample": "'上下文用量暂未上报'",
+    "fingerprint": "26b00b0c66e51c7a24c42f7ce261370f47ae3f5bd2fa5244b1e2cf366b7d8c02"
+  },
+  {
+    "file": "harmony-session.mjs",
+    "line": 1591,
+    "reason": "Harmony-only interface",
+    "sample": "`压缩失败：${error?.message || error}`",
+    "fingerprint": "43feac4ee669beb89a6c155101ce9ed4297bf9d3ccefd45cf0a1737e53f1cc5b"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 38,
+    "reason": "Harmony-only interface",
+    "sample": "'自有域名'",
+    "fingerprint": "e32d573ef79603b2aa72e16c79a570a6207df6764f614671df7e01f0fe25893d"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 38,
+    "reason": "Harmony-only interface",
+    "sample": "'点对点'",
+    "fingerprint": "b2a2cdb4c4d7113fda91362dc18632b4a0c029bed1fc8f579c78eb8a2acbfd8c"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 38,
+    "reason": "Harmony-only interface",
+    "sample": "'官方中转'",
+    "fingerprint": "f97de717e98cd05b74d226aef038ac54f64a33816cf6176c5ad8eb8e5f648afb"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 38,
+    "reason": "Harmony-only interface",
+    "sample": "'在线'",
+    "fingerprint": "ddd4641c1bda0911eb44e7c305db6b7da57969b77e4d39a1c4560a0affb07db2"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 40,
+    "reason": "Harmony-only interface",
+    "sample": "'已断开'",
+    "fingerprint": "cfd7515fff9b27bb4ab00285ed47b16480ad1fb800bd80fcf3a5f9200c8e14e6"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 40,
+    "reason": "Harmony-only interface",
+    "sample": "'重连中'",
+    "fingerprint": "7b2168889559479a9a29c5397ad54abe8be5449d481a952acb7f616a9419c6d5"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 54,
+    "reason": "Harmony-only interface",
+    "sample": "'今日完成'",
+    "fingerprint": "9078076480eb2d5ef9f50dfb0566f08370b233f38add7fba7b0acc2af0661acb"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 65,
+    "reason": "Harmony-only interface",
+    "sample": "`今日费用 ${usage[2]} · Token ${usage[1]}`",
+    "fingerprint": "0040144f4d86a7edf6e54bf7996ec90210a074bff9fb98b9fac11084fd820fa1"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 66,
+    "reason": "Harmony-only interface",
+    "sample": "'今天已完成的轮次'",
+    "fingerprint": "9e973b94d40f1cd4c5fac1ee63c1f1be41420d231ee20104ff36794bfdf63f41"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 74,
+    "reason": "Harmony-only interface",
+    "sample": "'操作未完成'",
+    "fingerprint": "8a886d66178d9c925f70c173534fb542e3cb517d1d065e670ed2b394aa99439b"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 76,
+    "reason": "Harmony-only interface",
+    "sample": "'本机操作未完成，请重试'",
+    "fingerprint": "05b8930722aa8eb21482fae281bc3fd9ff31e14ad9f3ccc7e98fd90c1976b6d8"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 89,
+    "reason": "Harmony-only interface",
+    "sample": "'＋ 添加控制台'",
+    "fingerprint": "5e49550a0811417fd7817fc7165176645718c4fb12bd2e10668ca8693a66fe1b"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 110,
+    "reason": "Harmony-only interface",
+    "sample": "'切换控制台'",
+    "fingerprint": "71eaa88ca2d097b2ab2944d6dfe4911b9d80ad3b907be0718f1e740a33f88196"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 111,
+    "reason": "Harmony-only interface",
+    "sample": "'控制台'",
+    "fingerprint": "dd3b5cc11e83ef8a098880e2ba96572a83b7b8865cdd0f1ac3986a3f771529e6"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 111,
+    "reason": "Harmony-only interface",
+    "sample": "'＋ 添加控制台'",
+    "fingerprint": "5bbc7a84325f40a98a070c019401900153f4f2f1ae9a8a4756441511d5014376"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 120,
+    "reason": "Harmony-only interface",
+    "sample": "'下载'",
+    "fingerprint": "1353388517d3e5b1cec334143a40ec6a43a70c9e3a65d4d40bfb206a6b48b30c"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 120,
+    "reason": "Harmony-only interface",
+    "sample": "'设置'",
+    "fingerprint": "79ef6552e52746f4634f15b6efc6d9a431f57e18a69ccb09aece60a840287020"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 138,
+    "reason": "Harmony-only interface",
+    "sample": "'连接状态只看颜色，文字写连接方式'",
+    "fingerprint": "c8f3ac7622d6901649df8c8c9b2e8b6b53c8100395acc26d27e119036c2bda7d"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 140,
+    "reason": "Harmony-only interface",
+    "sample": "'自有域名：已连接 · 点对点 · 自有域名'",
+    "fingerprint": "28ad10f6dda0c95d4154af54dbaede909981b5d9ed7996be69ce8c1b9f4aa21a"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 140,
+    "reason": "Harmony-only interface",
+    "sample": "'点对点：已连接 · 点对点直连'",
+    "fingerprint": "2b779577faf685907db81d1c1c67668c6bdb8129ea202350032746fc35c72259"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 140,
+    "reason": "Harmony-only interface",
+    "sample": "'官方中转：已连接 · 经官方中转'",
+    "fingerprint": "402cecb584d4e329f44397ab2646030085e5eeaa7327cb0fabf0632c050e04a7"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 151,
+    "reason": "Harmony-only interface",
+    "sample": "'超时后正在重连'",
+    "fingerprint": "e05cd4eb832250e192a867b8b99efcf36657372051720cd29af3be3e1df78383"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 151,
+    "reason": "Harmony-only interface",
+    "sample": "'超时后已断开'",
+    "fingerprint": "1278de44d923fc59eff722f6b9d88413d4f63d79d04d51f0f7946fa06956d802"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 162,
+    "reason": "Harmony-only interface",
+    "sample": "'点击查看连接状态说明'",
+    "fingerprint": "226dc58b6c8ba0c24455701d00f5343f3cca14da8c8312032263c2e9e6b06247"
+  },
+  {
+    "file": "harmony-topbar.mjs",
+    "line": 202,
+    "reason": "Harmony-only interface",
+    "sample": "'今天已完成的轮次'",
+    "fingerprint": "020db30a5d9254e76669ff0724ef340f28a67605c68652f362bfc63ec818fa9d"
+  },
+  {
+    "file": "progress-view.mjs",
+    "line": 579,
+    "reason": "Harmony-only interface",
+    "sample": "`第 ${sum.currentWave}/${sum.totalWaves} 波 · ${current.percent}%`",
+    "fingerprint": "5fee9c1d72ce889dd7eb50b765b49898104260c993efcc71a3fa5a95db034856"
+  },
+  {
+    "file": "progress-view.mjs",
+    "line": 591,
+    "reason": "Harmony-only interface",
+    "sample": "`切换到第 ${i + 1} 条 DAG`",
+    "fingerprint": "7dee80bc2dec0a2faf57644e53fbd7a67f1f3b17904a7eb9b65def8f8803a7b7"
+  },
+  {
+    "file": "progress-view.mjs",
+    "line": 647,
+    "reason": "Harmony-only interface",
+    "sample": "'查看运行详情 →'",
+    "fingerprint": "8060d123e89eb6dfc53bc563d7561f9b5c9447f8defe56121e835ca1137a9ea8"
+  },
+  {
+    "file": "progress-view.mjs",
+    "line": 664,
+    "reason": "Harmony-only interface",
+    "sample": "'当前没有在途项目任务。'",
+    "fingerprint": "152d22fb32d87017f04f9b7924622f0b98b468d11e7f39e0904a60e9e37a5c37"
+  },
+  {
+    "file": "progress-view.mjs",
+    "line": 677,
+    "reason": "Harmony-only interface",
+    "sample": "`已归档的任务环 ${archivedItems.length}`",
+    "fingerprint": "0b59648da7e3a9abad75b8b3b2b1d8c6d7dc6da2c9a81b381361669f2a169f3f"
+  },
+  {
+    "file": "progress-view.mjs",
+    "line": 685,
+    "reason": "Harmony-only interface",
+    "sample": "'暂无已归档的任务环。'",
+    "fingerprint": "190cd9e07d487c10e58bc942cefdf18d13eedbc846344a2e245c9bac1a722c1a"
+  },
+  {
+    "file": "update-check.mjs",
+    "line": 44,
+    "reason": "Agent handoff prompt",
+    "sample": "`自有 OSS（${OSS_ORIGIN}/）`",
+    "fingerprint": "2fc767affa74eaaa17a8ae36770d651dc2fc9114286f44243ce522177fa6ce74"
+  },
+  {
+    "file": "update-check.mjs",
+    "line": 44,
+    "reason": "Agent handoff prompt",
+    "sample": "`GitHub（${LEGACY_UPDATE_REPO}）`",
+    "fingerprint": "5888804c294fe4ffef89a8aa3717b3f12de196fb4cbdadc776b06b9bef4df025"
+  },
+  {
+    "file": "update-check.mjs",
+    "line": 49,
+    "reason": "Agent handoff prompt",
+    "sample": "`把控制台更新到 ${tag} 并重启（实际检查源：${activeSource}）。`",
+    "fingerprint": "e8ded21192d552af6e52e3246cd3675baff0f4943b668385b577a61cba2282f7"
+  },
+  {
+    "file": "update-check.mjs",
+    "line": 50,
+    "reason": "Agent handoff prompt",
+    "sample": "`发布说明：${safeRelease}`",
+    "fingerprint": "8850ddab3d2befa9f1975035a1a6c6eb3dd8f4a6a1ee2d00790cc9b76604192b"
+  },
+  {
+    "file": "update-check.mjs",
+    "line": 51,
+    "reason": "Agent handoff prompt",
+    "sample": "'请按以下分步命令逐条单独执行（禁止串链执行，保持主工作区常驻 main 分支，不得切游离 HEAD）：'",
+    "fingerprint": "f4396c55c3840330af6110e89dfd7ce7859822a921316217972f3aaf2b0bc1b5"
+  },
+  {
+    "file": "update-check.mjs",
+    "line": 52,
+    "reason": "Agent handoff prompt",
+    "sample": "'【Git 部署目录】逐条单独执行（兼容地址更名前可直接拉取，更名为 halfmoon82/nomoto 后由 GitHub 自动重定向）：'",
+    "fingerprint": "c2f32e26ddcb9778bb7ea52db48f5e83ed73f8f40c559bdc8df59123524c2219"
+  },
+  {
+    "file": "update-check.mjs",
+    "line": 56,
+    "reason": "Agent handoff prompt",
+    "sample": "'【归档包部署目录】若当前运行目录非 Git 仓库，单独下载发行归档包并核对 SHA-256 通过后再覆盖文件：'",
+    "fingerprint": "e89a1e4d0fc2573651d7f08eb3b7a50484b00e56108cc56ec6561f38322c5eda"
+  },
+  {
+    "file": "update-check.mjs",
+    "line": 57,
+    "reason": "Agent handoff prompt",
+    "sample": "`归档包地址：${archiveTarball}`",
+    "fingerprint": "a7c80ccc474e619bb3f616931aa029a0e376f763da2f4adb3190ab0c31c16c64"
+  },
+  {
+    "file": "update-check.mjs",
+    "line": 58,
+    "reason": "Agent handoff prompt",
+    "sample": "`SHA-256 校验文件：${archiveSha}`",
+    "fingerprint": "c296233c65d2536d27bf02859aabd9bb847990ead08a71e5117f3e661e65187d"
+  },
+  {
+    "file": "update-check.mjs",
+    "line": 60,
+    "reason": "Agent handoff prompt",
+    "sample": "'【归档包部署目录】若当前运行目录非 Git 仓库，请从上方发布说明页下载对应版本发行归档包并核对 SHA-256 通过后再覆盖文件。'",
+    "fingerprint": "b4c8332515b49f119f3157a6e6452bfbfe55bd74a3f01b607f4de06049542a7e"
+  },
+  {
+    "file": "update-check.mjs",
+    "line": 61,
+    "reason": "Agent handoff prompt",
+    "sample": "'更新后单独运行 npm test 核验；重启前先向我确认，征得同意后再执行安全重启并汇报版本与结果。'",
+    "fingerprint": "a36998f3e074f2a32ea6d8d916877d5e94efbc7d233f3e416c4f9525708e7cef"
+  },
+  {
+    "file": "update-check.mjs",
+    "line": 205,
+    "reason": "Agent handoff prompt",
+    "sample": "`请检查并处理 Hub 中台更新。本机版本：${version}；上游目标：${target}。`",
+    "fingerprint": "8cd03ffa8a03e0b05f2202c1443f138ece0cf01cc30c09e5f3bcf251ac34c8d5"
+  },
+  {
+    "file": "update-check.mjs",
+    "line": 206,
+    "reason": "Agent handoff prompt",
+    "sample": "'先核对安装来源、本地修改和上游变更，检查控制台插件、规则与所有现有接线的兼容性（每步命令单独执行，不串链）。'",
+    "fingerprint": "3ce7ef24172e50a742061e263342ee431bcd834a70f2aa2314b375e6ca0e2ef7"
+  },
+  {
+    "file": "update-check.mjs",
+    "line": 207,
+    "reason": "Agent handoff prompt",
+    "sample": "'更新前核实无活跃任务，建立并验证备份与回退点；无法确认时停止。'",
+    "fingerprint": "8540530ec55e04c50027cfcab422ab03fd5bc36b31a2890456e7e2452a4b31d4"
+  },
+  {
+    "file": "update-check.mjs",
+    "line": 208,
+    "reason": "Agent handoff prompt",
+    "sample": "'遵守既有维护流程，真实服务更新和重启须有独立授权。更新后验证中台、规则与接线；失败按回退方案处理并汇报。'",
+    "fingerprint": "76e4d59b237f8716db0587ec905dd388f2d16a67592acb049765e6e2d8724f89"
+  },
+  {
+    "file": "views.mjs",
+    "line": 954,
+    "reason": "Harmony-only interface",
+    "sample": "'返回会话列表'",
+    "fingerprint": "ac7a461b9c759f9ac47883bc8e468bf460d038c164e369096462abfc17e38749"
+  },
+  {
+    "file": "views.mjs",
+    "line": 955,
+    "reason": "Harmony-only interface",
+    "sample": "'返回会话列表'",
+    "fingerprint": "529351256a440bc206c0d4f830732fae5db0a5dc9fa20acfd1cf7d0cd8d3879c"
+  },
+  {
+    "file": "views.mjs",
+    "line": 958,
+    "reason": "Harmony-only interface",
+    "sample": "'调度'",
+    "fingerprint": "87d1af9faf4d08a62c86c9de2d1bd3e695fde58ef5d79131dc3ac58944c6011b"
+  },
+  {
+    "file": "views.mjs",
+    "line": 975,
+    "reason": "Harmony-only interface",
+    "sample": "'详情'",
+    "fingerprint": "657b2c2a1adce68af87a9aa069f5f11479cb9ff72daea5efd3b13b9432ac7375"
+  },
+  {
+    "file": "views.mjs",
+    "line": 976,
+    "reason": "Harmony-only interface",
+    "sample": "'会话详情'",
+    "fingerprint": "5a22c306fa8554e21e6a071a2bd8656853671b20c002de46598134bccd8fbcb1"
+  },
+  {
+    "file": "views.mjs",
+    "line": 979,
+    "reason": "Harmony-only interface",
+    "sample": "'📄 产物'",
+    "fingerprint": "50118c9b99b54712bb2f59501a0aa5c433d7b4f2fa53ea13f006f45ef7705faf"
+  },
+  {
+    "file": "views.mjs",
+    "line": 980,
+    "reason": "Harmony-only interface",
+    "sample": "'产物'",
+    "fingerprint": "648b597a8cede3916b444cd948e2c2ca70488640e12e5085cc220143c99a7a96"
+  },
+  {
+    "file": "views.mjs",
+    "line": 981,
+    "reason": "Harmony-only interface",
+    "sample": "'产物'",
+    "fingerprint": "835f3c1492aba0bd2372fdce689b278970a47a2178ae970c0031c2f7f10172ad"
+  },
+  {
+    "file": "views.mjs",
+    "line": 985,
+    "reason": "Harmony-only interface",
+    "sample": "'会话插件'",
+    "fingerprint": "2a51c8b01a32c76fe19654202aeb2bc358b2cab172c1ad6a7d9ce17665b744e4"
+  },
+  {
+    "file": "views.mjs",
+    "line": 986,
+    "reason": "Harmony-only interface",
+    "sample": "'会话插件'",
+    "fingerprint": "f3b2070256eb9ecfafb9e288e2d6da609d906d7134e89f2b343276d9b8aabe7f"
+  },
+  {
+    "file": "views.mjs",
+    "line": 991,
+    "reason": "Harmony-only interface",
+    "sample": "'项目任务进度'",
+    "fingerprint": "a426e4be241541d05801269f5f1036f2d392c0db2c19f435e585fe0042e02a73"
+  },
+  {
+    "file": "views.mjs",
+    "line": 992,
+    "reason": "Harmony-only interface",
+    "sample": "'项目任务进度'",
+    "fingerprint": "5ebd1b0d54c0cb52e96c469545dfe455e19c90a24b7399ef04e19f34e9b9b3d7"
+  },
+  {
+    "file": "views.mjs",
+    "line": 1000,
+    "reason": "Harmony-only interface",
+    "sample": "'100倍挑战'",
+    "fingerprint": "9ff6c319bd3a0a6f13f337c5c18ef94b5ffb8ef28e17f48331452cc2116c623b"
+  },
+  {
+    "file": "views.mjs",
+    "line": 1010,
+    "reason": "Harmony-only interface",
+    "sample": "'确认计划 · 放行落盘'",
+    "fingerprint": "74abc411c4c1844ef8cb65ee5f6497ba2e20ecf60c0f55e0d5d6d744551d97ad"
+  },
+  {
+    "file": "views.mjs",
+    "line": 1011,
+    "reason": "Harmony-only interface",
+    "sample": "'确认计划 · 放行落盘'",
+    "fingerprint": "647c4b14fc074119de1b11684a5d4b5598ec9847cdca32e16b80efad01384b91"
+  }
+]

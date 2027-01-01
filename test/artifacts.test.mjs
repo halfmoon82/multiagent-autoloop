@@ -490,6 +490,10 @@ test('网页 renderArtifactPanel 列出全类型产物并可下载，大文件�
     return out;
   };
   const prevDoc = globalThis.document;
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = { setItem() {} };
+  const { setLang } = await import('../public/i18n.mjs');
+  setLang('en');
   globalThis.document = {
     createElement: makeNode,
     createTextNode: text => ({ textContent: String(text ?? '') }),
@@ -518,7 +522,12 @@ test('网页 renderArtifactPanel 列出全类型产物并可下载，大文件�
     assert.doesNotMatch(collectNodes(bigRow).map(n => n.textContent || '').join(' '), /超过上限/);
     const bigDl = collectNodes(bigRow).filter(n => n.tagName === 'BUTTON').find(b => b.dataset.action === 'artifact-download');
     assert.ok(bigDl && bigDl.disabled === false, '大文件下载按钮可用');
+    assert.equal(bigDl.textContent, 'Download');
+    const missing = renderArtifactPanel('sess-web', { files: [{ path: '用户报告.pdf', size: 12, missing: true }] });
+    assert.match(collectNodes(missing).map(n => n.textContent || '').join(' '), /用户报告\.pdf.*File no longer in workspace/);
   } finally {
     globalThis.document = prevDoc;
+    setLang('zh');
+    globalThis.localStorage = prevStorage;
   }
 });

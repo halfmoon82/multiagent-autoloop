@@ -2,6 +2,7 @@
 // 页面只改自己的容器，跨页互调走 ctx.hooks；所有上游文本用 textContent 渲染，不拼接 HTML。
 // 视图模型经相对路径 ../src/... 加载（受限静态服务 /mobile/src/）；Node 边界测试不装配 DOM，
 // 所以不在模块顶层静态导入 ../src/...（Node 下会解析到 www/src 而不是 mobile/src）。
+import { t, onLangChange } from '../i18n.mjs';
 const loadViewModel = typeof window === 'undefined'
   ? () => Promise.resolve(null)
   : () => import('../src/core/index.mjs');
@@ -77,7 +78,7 @@ export function nodeInnerProgress(sector) {
   if (Number.isFinite(percent) && percent > 0) return { value: Math.min(1, percent / 100), reported: true };
   return { value: Math.min(1, Math.max(0, Number(sector?.completion) || 0)), reported: false };
 }
-const innerProgressText = inner => (inner.reported ? `节点内进度 ${Math.round(inner.value * 100)}%` : `完成度档 ${Math.round(inner.value * 100)}%`);
+const innerProgressText = inner => t(inner.reported ? '节点内进度 {0}%' : '完成度档 {0}%', Math.round(inner.value * 100));
 
 // 指针位置（占整圈的比例 0..1）：第 index 个扇区起点 + 节点内进度 × 一个扇区，即内圈弧填充末端。
 export function ringPointerFraction(index, count, inner) {
@@ -92,7 +93,9 @@ export function buildProgressRing(view, { selectedId = '', onPick = null } = {})
   const count = nodes.length;
   const center = RING_SIZE / 2;
   const radius = RING_RADIUS;
-  const wrap = node('div', { className: 'pring', attrs: { 'data-ring-segments': String(count), role: 'group', 'aria-label': `${view.title || ''} 节点环，共 ${count} 个节点，点击扇区切换详情` } });
+  const ariaKey = '{0} 节点环，共 {1} 个节点，点击扇区切换详情';
+  const ariaArgs = [view.title || '', count];
+  const wrap = node('div', { className: 'pring', attrs: { 'data-ring-segments': String(count), role: 'group', 'aria-label': t(ariaKey, ...ariaArgs), 'data-core-aria-template': ariaKey, 'data-core-aria-args': JSON.stringify(ariaArgs) } });
   const svg = svgNode('svg', { viewBox: `0 0 ${RING_SIZE} ${RING_SIZE}`, class: 'pring-svg' });
   const segs = svgNode('g', { class: 'ring-segs' });
   const innerTrack = svgNode('g', { class: 'ring-inner-track' });
@@ -133,7 +136,8 @@ export function buildProgressRing(view, { selectedId = '', onPick = null } = {})
     seg.setAttribute('role', 'button');
     seg.setAttribute('tabindex', '0');
     seg.setAttribute('aria-pressed', String(selected));
-    seg.setAttribute('aria-label', `${sector.title}，${sector.status.label}，${innerProgressText(inner)}${selected ? '，当前选中' : ''}`);
+    seg.setAttribute('aria-label', t('{0}，{1}，{2}{3}', sector.title, sector.status.label, innerProgressText(inner), selected ? t('，当前选中') : ''));
+    seg.setAttribute('data-core-segment', JSON.stringify({ title: sector.title, status: sector.status.label, inner, selected }));
     const tip = svgNode('title');
     tip.textContent = `${sector.title} · ${sector.status.label} · ${innerProgressText(inner)}`;
     seg.appendChild(tip);
@@ -203,7 +207,9 @@ export function buildProgressRing(view, { selectedId = '', onPick = null } = {})
   const percent = svgNode('text', { x: center, y: center - 2, 'text-anchor': 'middle', class: 'pring-percent' });
   percent.textContent = `${view.percent}%`;
   const sub = svgNode('text', { x: center, y: center + 18, 'text-anchor': 'middle', class: 'pring-sub' });
-  sub.textContent = `总进度 · ${count} 个节点`;
+  const progressText = localizedCoreText('总进度 · {0} 个节点', count);
+  sub.textContent = progressText.text;
+  for (const [key, value] of Object.entries(progressText.attrs)) sub.setAttribute(key, value);
   svg.append(segs, innerTrack, innerArcs, pointers, dividers, labels, percent, sub);
   wrap.appendChild(svg);
   return wrap;
@@ -216,23 +222,34 @@ export function buildRingNodePanel(sector, view, { onRunDetail = null } = {}) {
   const fill = () => {
     panel.replaceChildren();
     try {
-      if (!sector) { panel.appendChild(node('p', { className: 'hint', text: '暂无节点。' })); return; }
+      if (!sector) { panel.appendChild(node('p', { className: 'hint', ...localizedCoreText('暂无节点。') })); return; }
       const kind = sector.status.kind === 'done' ? 'good' : sector.status.kind === 'blocked' ? 'warn' : '';
       panel.appendChild(node('div', { className: 'pring-node-head' }, [
         node('strong', { text: sector.title }),
         node('span', { className: `pring-badge ${kind}`.trim(), text: sector.status.label }),
       ]));
-      panel.appendChild(node('p', { className: 'pring-node-note', text: `${view.segmentNote} · 点扇区切换节点` }));
+      const knownNotes = ['颜色 = 波次 · 深浅 = 完成度', '同一色相 · 深浅 = 状态'];
+      const note = knownNotes.includes(view.segmentNote) ? localizedCoreText(view.segmentNote) : { text: view.segmentNote };
+      panel.appendChild(node('p', { className: 'pring-node-note' }, [
+        node('span', note), node('span', localizedCoreText(' · 点扇区切换节点')),
+      ]));
       const facts = node('div', { className: 'pring-facts' });
-      const fact = (label, value, key) => facts.appendChild(node('div', { className: 'pring-fact', attrs: { 'data-fact': key } }, [
-        node('span', { className: 'pring-fact-label', text: label }),
-        node('span', { className: 'pring-fact-value', text: value }),
+      const fact = (label, value, key, valueAttrs = {}) => facts.appendChild(node('div', { className: 'pring-fact', attrs: { 'data-fact': key } }, [
+        node('span', { className: 'pring-fact-label', ...localizedCoreText(label) }),
+        node('span', { className: 'pring-fact-value', text: value, attrs: valueAttrs }),
       ]));
       fact('状态', `${sector.status.label}${sector.part ? ` · ${sector.part}` : ''}`, 'status');
-      if (Number.isFinite(sector.wave)) fact('波次', `第 ${sector.wave} 波`, 'wave');
+      if (Number.isFinite(sector.wave)) {
+        const wave = localizedCoreText('第 {0} 波', sector.wave);
+        fact('波次', wave.text, 'wave', wave.attrs);
+      }
       if (sector.slot != null) fact('槽位', `dag-slot-${sector.slot}`, 'slot');
       if (sector.branch) fact('分支', sector.branch, 'branch');
-      fact('节点内进度', Number.isFinite(sector.percent) ? `${sector.percent}%` : `${innerProgressText(nodeInnerProgress(sector))}（未上报实测，按状态推导）`, 'inner');
+      if (Number.isFinite(sector.percent)) fact('节点内进度', `${sector.percent}%`, 'inner');
+      else {
+        const inner = nodeInnerProgress(sector);
+        fact('节点内进度', t('{0}（未上报实测，按状态推导）', innerProgressText(inner)), 'inner', { 'data-core-inner-progress': JSON.stringify(inner) });
+      }
       fact('任务摘要', sector.summary, 'summary');
       fact('执行 Agent', sector.agent, 'agent');
       fact('模型', sector.model, 'model');
@@ -240,10 +257,12 @@ export function buildRingNodePanel(sector, view, { onRunDetail = null } = {}) {
       panel.appendChild(facts);
       const links = node('div', { className: 'pring-links' });
       if (/^https:\/\//.test(String(sector.prUrl || ''))) {
-        links.appendChild(node('a', { className: 'pring-link', text: '查看 PR', attrs: { href: sector.prUrl, rel: 'noreferrer', target: '_blank' } }));
+        const prLabel = localizedCoreText('查看 PR');
+        links.appendChild(node('a', { className: 'pring-link', ...prLabel, attrs: { ...prLabel.attrs, href: sector.prUrl, rel: 'noreferrer', target: '_blank' } }));
       }
       if (onRunDetail) {
-        const open = node('button', { className: 'core-action pring-run', text: '查看运行详情 →', attrs: { type: 'button', 'data-ring-run': view.runId || '', 'data-ring-run-node': sector.id } });
+        const label = localizedCoreText('查看运行详情 →');
+        const open = node('button', { className: 'core-action pring-run', ...label, attrs: { ...label.attrs, type: 'button', 'data-ring-run': view.runId || '', 'data-ring-run-node': sector.id } });
         open.addEventListener('click', () => onRunDetail(sector));
         links.appendChild(open);
       }
@@ -322,7 +341,7 @@ export function buildArchivedRingSection(archived, { isOpen = false, onToggle = 
     }
   }
   const toggle = node('button', { className: 'pring-archived-toggle', attrs: { type: 'button', 'aria-expanded': String(isOpen), 'data-archived-toggle': '' } }, [
-    node('span', { className: 'pring-archived-title', text: archived.title }),
+    node('span', { className: 'pring-archived-title', ...localizedCoreText(archived.title) }),
     node('span', { className: 'pring-badge', attrs: { 'data-archived-count': '' }, text: String(archived.count) }),
     node('span', { className: 'pring-archived-sub', attrs: { 'data-archived-summary': '' }, text: archived.summary }),
   ]);
@@ -331,7 +350,7 @@ export function buildArchivedRingSection(archived, { isOpen = false, onToggle = 
   if (!isOpen) body.hidden = true;
   toggle.addEventListener('click', () => onToggle(!isOpen));
   if (isOpen) {
-    if (archived.empty) body.appendChild(node('p', { className: 'hint', text: archived.empty }));
+    if (archived.empty) body.appendChild(node('p', { className: 'hint', ...localizedCoreText(archived.empty) }));
     for (const group of archived.groups) {
       const box = node('div', { className: 'pring-archived-group' });
       if (group.name) box.appendChild(node('div', { className: 'pring-archived-group-name', text: group.name }));
@@ -363,12 +382,16 @@ export function buildArchivedRingSection(archived, { isOpen = false, onToggle = 
 function makeSection(container, key, title) {
   // 标题为空的区块不渲染标题（总览顶部的四类计数直接显示费用与卡片，不加标题）。
   const card = node('section', { className: 'card core-section', attrs: { 'data-core-section': key } }, title ? [
-    node('h3', { text: title }),
+    node('h3', { text: t(title), attrs: { 'data-core-title': title } }),
   ] : []);
   const body = node('div', { className: 'core-section-body' });
   card.appendChild(body);
   container.appendChild(card);
   return body;
+}
+
+function localizedCoreText(key, ...args) {
+  return { text: t(key, ...args), attrs: { 'data-core-template': key, 'data-core-args': JSON.stringify(args) } };
 }
 
 // ---------- 总览区块顺序（parity-overview，2026-12-02 主人定：以网页端为准）----------
@@ -491,16 +514,17 @@ export function renderOverviewSections(refs, page, snapshot = null) {
   // 四类计数：与下方面板同一份数据，缺状态时整块如实提示「状态数据缺失」，不编造数字。
   refs.counters.replaceChildren();
   if (!page.ready) {
-    refs.counters.appendChild(node('p', { className: 'hint', text: '状态数据缺失' }));
+    refs.counters.appendChild(node('p', { className: 'hint', text: t('状态数据缺失') }));
     if (page.error) refs.counters.appendChild(node('p', { className: 'hint', text: page.error }));
   } else {
-    refs.counters.appendChild(node('p', { className: 'core-cost-top', attrs: { 'data-overview-cost': '' }, text: `今日${page.usage || '费用未上报'}` }));
+    const usage = page.usage === '用量未上报' ? t('用量未上报') : (page.usage || t('费用未上报'));
+    refs.counters.appendChild(node('p', { className: 'core-cost-top', attrs: { 'data-overview-cost': '' }, text: t('今日{0}', usage) }));
     const grid = node('div', { className: 'core-boxes', attrs: { 'data-overview-boxes': '' } });
     for (const tile of overviewCounters(snapshot?.state, page.metrics?.items || [])) {
       grid.appendChild(node('div', { className: 'core-metric core-box', attrs: { 'data-metric': tile.id } }, [
-        node('span', { className: 'core-box-label', text: tile.label }),
+        node('span', { className: 'core-box-label', text: t(tile.label) }),
         node('strong', { className: 'core-box-value', text: String(tile.count) }),
-        node('span', { className: 'core-box-note', text: COUNTER_NOTES[tile.id] }),
+        node('span', { className: 'core-box-note', text: t(COUNTER_NOTES[tile.id]) }),
       ]));
     }
     refs.counters.appendChild(grid);
@@ -508,17 +532,17 @@ export function renderOverviewSections(refs, page, snapshot = null) {
   // 四组各自带网页版同款空态文案；待调度处理不等于待用户处理，不升级给用户。
   renderCollection(refs.metrics, page.metrics, group => {
     const box = node('div', { className: 'core-metric', attrs: { 'data-metric': group.id } }, [
-      node('strong', { text: group.label }),
-      node('span', { className: 'hint', text: '最近 5 条' }),
+      node('strong', { text: t(group.label) }),
+      node('span', { className: 'hint', text: t('最近 5 条') }),
     ]);
     if (group.titles?.length) {
       const list = node('ul', { className: 'core-list' });
       for (const title of group.titles) list.appendChild(node('li', { text: title }));
       box.appendChild(list);
     } else {
-      box.appendChild(node('p', { className: 'hint', text: group.emptyReason || '暂无数据' }));
+      box.appendChild(node('p', { className: 'hint', text: t(group.emptyReason || '暂无数据') }));
     }
-    if (group.id === 'attention') box.appendChild(node('p', { className: 'hint', text: '调度方按契约自行处理，不升级给您' }));
+    if (group.id === 'attention') box.appendChild(node('p', { className: 'hint', text: t('调度方按契约自行处理，不升级给您') }));
     return box;
   });
   // 接下来待复查：与网页 renderTimers 同字段（规则名 / 事项 / 到期时间）、同空态；
@@ -526,7 +550,7 @@ export function renderOverviewSections(refs, page, snapshot = null) {
   const timers = Array.isArray(snapshot?.state?.timers) ? snapshot.state.timers : [];
   refs.review.replaceChildren();
   if (!timers.length) {
-    refs.review.appendChild(node('p', { className: 'hint', text: '没有等待到期的复查。' }));
+    refs.review.appendChild(node('p', { className: 'hint', text: t('没有等待到期的复查。') }));
   } else {
     for (const timer of timers) {
       refs.review.appendChild(node('div', { className: 'core-item' }, [
@@ -838,7 +862,7 @@ export function mount(ctx) {
     if (!cardWritePromise) {
       cardWritePromise = loadCardWrite()
         .then(model => (model && typeof model.createSessionsWrite === 'function'
-          ? model.createSessionsWrite(ctx.client, { fetchImpl: writeFetchImpl })
+          ? model.createSessionsWrite(ctx.client, { fetchImpl: writeFetchImpl, translate: t })
           : null))
         .catch(() => null);
     }
@@ -925,15 +949,17 @@ export function mount(ctx) {
       existing.remove?.();
     }
     const sheet = node('div', { className: 'core-inline-prompt', attrs: { 'data-inline-prompt': kind } });
-    const titleEl = node('p', { className: 'core-meta' }, [node('strong', { text: label })]);
+    const titleEl = node('p', { className: 'core-meta' }, [node('strong', localizedCoreText(label))]);
     const input = node('input', {
       className: 'core-inline-prompt-input',
-      attrs: { type: 'text', 'data-inline-prompt-input': '', placeholder: placeholder || '' },
+      attrs: { type: 'text', 'data-inline-prompt-input': '', placeholder: t(placeholder || ''), 'data-core-placeholder-key': placeholder || '' },
     });
     trackComposing(input);
     const actions = node('div', { className: 'core-actions' });
-    const cancelBtn = node('button', { type: 'button', className: 'core-action', attrs: { 'data-inline-prompt-cancel': '' }, text: '取消' });
-    const confirmBtn = node('button', { type: 'button', className: 'core-action primary', attrs: { 'data-inline-prompt-confirm': '' }, text: confirmText });
+    const cancelLabel = localizedCoreText('取消');
+    const confirmLabel = localizedCoreText(confirmText);
+    const cancelBtn = node('button', { type: 'button', className: 'core-action', ...cancelLabel, attrs: { ...cancelLabel.attrs, 'data-inline-prompt-cancel': '' } });
+    const confirmBtn = node('button', { type: 'button', className: 'core-action primary', ...confirmLabel, attrs: { ...confirmLabel.attrs, 'data-inline-prompt-confirm': '' } });
     const closeSheet = () => { composingSet.delete(input); sheet.remove ? sheet.remove() : hostBox.removeChild(sheet); };
     const submitSheet = async () => {
       if (confirmBtn.disabled) return;
@@ -1166,8 +1192,8 @@ export function mount(ctx) {
     const historyAudits = Array.isArray(sourceAudits?.history) ? sourceAudits.history : [];
     for (const audit of activeAudits) {
       const card = node('div', { className: 'core-card source-audit-card', attrs: { 'data-source-audit': audit.id, 'data-audit-status': 'active' } }, [
-        node('strong', { text: `后台源码优化体检 · ${audit.projectLabel || audit.project || ''}` }),
-        node('p', { className: 'core-meta', text: `后台只读体检中 · 第 ${audit.round || 1}/${audit.maxRounds || 2} 轮` }),
+        node('strong', localizedCoreText('后台源码优化体检 · {0}', audit.projectLabel || audit.project || '')),
+        node('p', { className: 'core-meta', ...localizedCoreText('后台只读体检中 · 第 {0}/{1} 轮', audit.round || 1, audit.maxRounds || 2) }),
       ]);
       for (const step of audit.steps || []) {
         const icon = step.state === 'done' ? '✓' : step.state === 'now' ? '●' : '○';
@@ -1186,17 +1212,21 @@ export function mount(ctx) {
     }
     if (historyAudits.length) {
       const details = node('details', { className: 'source-audit-history', attrs: { 'data-source-audit-history': '' } }, [
-        node('summary', { text: `查看最近源码体检历史（已归档） · ${historyAudits.length} 条` }),
+        node('summary', localizedCoreText('查看最近源码体检历史（已归档） · {0} 条', historyAudits.length)),
       ]);
       for (const item of historyAudits) {
-        const label = item.archivedSilent || item.approvalState === 'archived-silent'
-          ? '静默归档（无高价值发现，不进待办）'
+        const project = item.projectLabel || item.project || '';
+        const [key, ...args] = item.archivedSilent || item.approvalState === 'archived-silent'
+          ? ['{0} · 静默归档（无高价值发现，不进待办）', project]
           : item.approvalState === 'approved'
-            ? `已批准建 DAG（${item.dagRunId || item.planId || '已启动'}）`
+            ? (item.dagRunId || item.planId
+                ? ['{0} · 已批准建 DAG（{1}）', project, item.dagRunId || item.planId]
+                : ['{0} · 已批准建 DAG（已启动）', project])
             : item.approvalState === 'dismissed'
-              ? '已归档（暂不改动）'
-              : `异常：${item.error || '未完成'}`;
-        details.appendChild(node('p', { className: 'hint', attrs: { 'data-audit-history-id': item.id }, text: `${item.projectLabel || item.project || ''} · ${label}` }));
+              ? ['{0} · 已归档（暂不改动）', project]
+              : item.error ? ['{0} · 异常：{1}', project, item.error] : ['{0} · 异常：未完成', project];
+        const localized = localizedCoreText(key, ...args);
+        details.appendChild(node('p', { className: 'hint', ...localized, attrs: { ...localized.attrs, 'data-audit-history-id': item.id } }));
       }
       refs.projects.appendChild(details);
     }
@@ -1211,12 +1241,40 @@ export function mount(ctx) {
     }
   }
 
+  let lastOverview = null;
   function renderOverview(page, snapshot) {
+    lastOverview = { page, snapshot };
     // 计数与面板必须用同一份（筛选后的）快照：传全局快照会让选了项目的用户看到全局数字。
-    renderOverviewSections(refs, page, snapshot);
+    renderOverviewSections(refs, { ...page, usage: coreModel.overviewUsage(snapshot, t) }, snapshot);
     // 项目任务进度：串行链 + 活跃并行 DAG + 后台源码体检同面板呈现；视图模型未就绪时如实提示。
     renderProjects(page.projectProgress, page.sourceAudits);
   }
+
+  onLangChange(() => {
+    for (const title of document.querySelectorAll('[data-core-title]')) title.textContent = t(title.getAttribute('data-core-title'));
+    for (const container of [refs.projects, refs.todos, refs.rules]) {
+      for (const item of container.querySelectorAll('[data-core-template]')) {
+        item.textContent = t(item.getAttribute('data-core-template'), ...JSON.parse(item.getAttribute('data-core-args')));
+      }
+      for (const input of container.querySelectorAll('[data-core-placeholder-key]')) {
+        input.setAttribute('placeholder', t(input.getAttribute('data-core-placeholder-key')));
+      }
+    }
+    for (const item of refs.projects.querySelectorAll('[data-core-aria-template]')) {
+      item.setAttribute('aria-label', t(item.getAttribute('data-core-aria-template'), ...JSON.parse(item.getAttribute('data-core-aria-args'))));
+    }
+    for (const item of refs.projects.querySelectorAll('[data-core-segment]')) {
+      const { title, status, inner, selected } = JSON.parse(item.getAttribute('data-core-segment'));
+      const progress = innerProgressText(inner);
+      item.setAttribute('aria-label', t('{0}，{1}，{2}{3}', title, status, progress, selected ? t('，当前选中') : ''));
+      const tip = item.querySelector('title');
+      if (tip) tip.textContent = `${title} · ${status} · ${progress}`;
+    }
+    for (const item of refs.projects.querySelectorAll('[data-core-inner-progress]')) {
+      item.textContent = t('{0}（未上报实测，按状态推导）', innerProgressText(JSON.parse(item.getAttribute('data-core-inner-progress'))));
+    }
+    if (lastOverview) renderOverviewSections(refs, { ...lastOverview.page, usage: coreModel.overviewUsage(lastOverview.snapshot, t) }, lastOverview.snapshot);
+  });
 
   function renderRules(page) {
     const existingByName = new Map();
@@ -1241,15 +1299,16 @@ export function mount(ctx) {
       const box = node('div', { className: 'core-card', attrs: { 'data-rule-name': rule.name } }, [
         node('strong', { text: rule.name }),
         node('p', { className: 'core-meta', text: [rule.projectLabel, rule.agentLabel || rule.agent, rule.trigger].filter(Boolean).join(' · ') }),
-        node('p', { className: `core-status ${rule.statusKind || ''}`, text: rule.statusLabel }),
+        node('p', { className: `core-status ${rule.statusKind || ''}`, ...localizedCoreText(rule.statusLabel) }),
       ]);
       if (rule.statusDetail) box.appendChild(node('p', { className: 'hint', text: rule.statusDetail }));
       const errorNode = node('p', { className: 'status error', attrs: { hidden: '' } });
       const actions = node('div', { className: 'core-actions' });
       for (const action of ['run', 'pause', 'resume']) {
         if (!(rule.actions || []).includes(action)) continue;
+        const actionLabel = localizedCoreText(LABELS[action]);
         const button = node('button', {
-          type: 'button', className: 'core-action', attrs: { 'data-rule-action': action }, text: LABELS[action],
+          type: 'button', className: 'core-action', ...actionLabel, attrs: { ...actionLabel.attrs, 'data-rule-action': action },
         });
         // 规则状态未知或整页数据缺失时禁用，不把「未就绪」伪装成可执行。
         const ready = page.ready && rule.statusKnown !== false;
@@ -1309,7 +1368,7 @@ export function mount(ctx) {
     const choices = node('div', { className: 'core-choices' });
     const textarea = node('textarea', {
       className: 'core-answer-text',
-      attrs: { 'data-card-text': '', rows: '2', placeholder: '或直接输入文字回答' },
+      attrs: { 'data-card-text': '', rows: '2', placeholder: t('或直接输入文字回答'), 'data-core-placeholder-key': '或直接输入文字回答' },
     });
     textarea.value = saved.text || '';
     trackComposing(textarea);
@@ -1331,21 +1390,24 @@ export function mount(ctx) {
       writeTodoDraft(item.id, { text: textarea.value, choice: selected });
       errorNode.hidden = true;
     });
+    const voiceLabel = localizedCoreText('🎤 语音口述');
     const voiceBtn = node('button', {
       type: 'button',
       className: 'core-action core-voice-trigger',
-      attrs: { 'data-voice-trigger': '', ...(voiceUnavailable ? { hidden: '' } : {}) },
-      text: '🎤 语音口述',
+      ...voiceLabel,
+      attrs: { ...voiceLabel.attrs, 'data-voice-trigger': '', ...(voiceUnavailable ? { hidden: '' } : {}) },
     });
     voiceBtn.addEventListener('click', () => { void ctx.hooks?.attachVoice?.(textarea); });
+    const submitLabel = localizedCoreText('提交回答');
     const submit = node('button', {
       type: 'button', className: 'core-action primary',
-      attrs: { 'data-card-submit': '' }, text: '提交回答',
+      ...submitLabel,
+      attrs: { ...submitLabel.attrs, 'data-card-submit': '' },
     });
     submit.addEventListener('click', () => {
       const text = textarea.value || readTodoDraft(item.id).text || '';
       if (selected === null && !text.trim()) {
-        errorNode.textContent = '请选择一项或输入文字回答';
+        errorNode.textContent = t('请选择一项或输入文字回答');
         errorNode.hidden = false;
         return;
       }
@@ -1358,9 +1420,10 @@ export function mount(ctx) {
     for (const action of item.quickActions || []) {
       const method = CARD_QUICK_METHOD[action.id];
       if (!method) continue;
+      const actionLabel = localizedCoreText(action.label);
       const button = node('button', {
         type: 'button', className: 'core-action',
-        attrs: { 'data-card-quick': action.id }, text: action.label,
+        ...actionLabel, attrs: { ...actionLabel.attrs, 'data-card-quick': action.id },
       });
       button.addEventListener('click', () => {
         if (action.id === 'resolve') {
