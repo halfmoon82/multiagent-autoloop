@@ -503,22 +503,57 @@ function isPlainObjectValue(value) {
 }
 
 /**
- * 会话宿主归一（Spec §2.3 compactMode 分流依据）：codex / claude / antigravity 支持原生
- * /compact，其余宿主一律返回 ''（诚实「不支持」，绝不猜宿主能力）。
+ * 会话宿主归一（Spec §2.3 compactMode 分流与 billion-context 接线归属依据）：
+ * codex / claude / antigravity 支持原生 /compact；WorkBuddy 归一为宿主 'workbuddy'——
+ * 覆盖分档/绕行的 ACP 平台 id（workbuddy、workbuddy-tier-light/standard/heavy、codebuddy）
+ * 与展示标签（"WorkBuddy AI"、"WorkBuddy AI·standard"、"WorkBuddy AI（备用平台·主平台限额绕行中）"），
+ * 仅表示接线识别；'workbuddy' 不在 NATIVE_COMPACT_HOSTS，永不声称支持原生 /compact
+ * （未接线 unsupported、接线 plugin-fold）。其余宿主一律返回 ''（诚实「不支持」，绝不猜宿主能力）。
+ * 导出仅供回归测试直连断言（P1：分档标签曾静默跳过接线与陈旧 /bili/ 清理）。
  *
  * @param {object} shape - { use, antigravity, platformLabel }
  * @returns {string}
  */
-function sessionCompactHost({ use = '', antigravity = false, platformLabel = '' } = {}) {
+export function sessionCompactHost({ use = '', antigravity = false, platformLabel = '' } = {}) {
   if (antigravity === true) return 'antigravity';
   const normalized = String(use || '').toLowerCase().trim();
   if (normalized === 'codex' || normalized === 'claude') return normalized;
   if (normalized !== 'acp') return normalized;
   const label = String(platformLabel || '').toLowerCase().trim();
+  // WorkBuddy 的 ACP 平台 id 有 workbuddy / workbuddy-tier-<档> / codebuddy，record.platformLabel 还会是 "WorkBuddy AI·standard" 或带"（备用平台…）"后缀；
+  // 这些统一映射到 workbuddy 宿主（billion-context 接线只认这一个 host）。
+  if (/^(?:workbuddy|codebuddy)(?:-tier-(?:light|standard|heavy))?$/.test(label) || label.startsWith('workbuddy ai')) return 'workbuddy';
   return NATIVE_COMPACT_HOSTS.includes(label) ? label : '';
 }
 
 /** billion-context 接线归属：主人手动会话走 userSession，调度/后台走 backgroundTask（Spec §2.1 开关分流）。 */
+/**
+ * Claude 会话 session/new 的 _meta：~/.claude/settings.json 的 env 优先级高于进程 env，
+ * 所以 billion-context wiring 的代理地址要放进 --settings 层（高于 user settings），否则仍直连旧中转。
+ */
+/** 只读 ~/.claude/settings.json 的 env（不存在/损坏就当没有）；给 Claude 接线取用户实际中转地址。 */
+export function readClaudeSettingsEnv(userHome = null) {
+  try {
+    const file = path.join(userHome || process.env.HOME || homedir(), '.claude', 'settings.json');
+    const env = JSON.parse(readFileSync(file, 'utf8'))?.env;
+    return env && typeof env === 'object' && !Array.isArray(env) ? env : {};
+  } catch { return {}; }
+}
+
+export function buildClaudeNativeMeta({ use = '', nativeGuard = null, wired = false, baseUrl = '' } = {}) {
+  if (use !== 'claude') return {};
+  const claudeSettings = {
+    ...(nativeGuard ? { disableAllHooks: false, hooks: nativeGuard.hooks } : {}),
+    ...(wired && typeof baseUrl === 'string' && baseUrl.trim() ? { env: { ANTHROPIC_BASE_URL: baseUrl.trim() } } : {}),
+  };
+  return {
+    _meta: { claudeCode: {
+      emitRawSDKMessages: [{ type: 'assistant' }],
+      ...(Object.keys(claudeSettings).length ? { options: { settings: claudeSettings } } : {}),
+    } },
+  };
+}
+
 function billionContextSessionKind(record, backgroundWorker = false) {
   if (backgroundWorker === true || record?.backgroundTask === true || record?.kind === 'backgroundTask') return 'backgroundTask';
   return (record.kind || 'scheduling') === 'scheduling' ? 'backgroundTask' : 'userSession';
@@ -1577,6 +1612,14 @@ export class SchedulingSessionManager {
         throw new SchedulingSessionError(`无法准备会话专用 CODEX_HOME：${safeMessage(error)}`, { status: 500 });
       }
     }
+    // Claude Code 的 ~/.claude/settings.json env 优先级高于进程 env：先把其中的 ANTHROPIC_BASE_URL 作为接线基准上游，
+    // 否则 wiring 在 process.env 没有该值时回退 api.anthropic.com，--settings 层会把用户的中转改道（复审 F1）。
+    if (use === 'claude' && !String(env.ANTHROPIC_BASE_URL || '').trim()) {
+      const claudeSettingsEnv = readClaudeSettingsEnv(this.userHome);
+      if (typeof claudeSettingsEnv.ANTHROPIC_BASE_URL === 'string' && claudeSettingsEnv.ANTHROPIC_BASE_URL.trim()) {
+        env = { ...env, ANTHROPIC_BASE_URL: claudeSettingsEnv.ANTHROPIC_BASE_URL.trim() };
+      }
+    }
     // billion-context 接线：代理健康才注入代理环境变量；未就绪/异常一律降级原样直连，不阻塞启动（Spec §4.2）。
     let billionContextWiringInfo = await this.#resolveBillionContextWiring({
       use, antigravity: isAntigravityLaunch(launch), platformLabel: launch?.platform,
@@ -1875,10 +1918,7 @@ export class SchedulingSessionManager {
       // 调度会话仅保留 autoloop-hub（与 session-permission 矩阵一致），普通/设计会话跨宿主注入已启用用户插件。
       const pluginServers = !workerLaunch && sessionKind !== 'scheduling' ? this.#resolvePluginMcpServers(initialized.agentCapabilities, record.id) : [];
       const mcpServers = [...hubServers, ...pluginServers.filter(server => !hubServers.some(hub => hub.name === server.name))];
-      const nativeMeta = use === 'claude' ? { _meta: { claudeCode: {
-        emitRawSDKMessages: [{ type: 'assistant' }],
-        ...(nativeGuard ? { options: { settings: { disableAllHooks: false, hooks: nativeGuard.hooks } } } : {}),
-      } } } : {};
+      const nativeMeta = buildClaudeNativeMeta({ use, nativeGuard, wired: billionContextWiringInfo?.wired === true, baseUrl: billionContextWiringInfo?.env?.ANTHROPIC_BASE_URL });
       if (workerResume) {
         if (!workerLaunch || !initialized.agentCapabilities?.loadSession) throw new SchedulingSessionError('ACP 不支持恢复原会话', { status: 503 });
         const loaded = await connection.agent.request(methods.agent.session.load, { sessionId: workerResume, cwd: sessionCwd, mcpServers, ...nativeMeta });

@@ -37,7 +37,7 @@ export class BillionContextError extends Error {
 
 export const CONSENT_VERSION = 'v1';
 export const CONFIG_SCHEMA = 1;
-export const SUPPORTED_HOSTS = Object.freeze(['codex', 'claude', 'antigravity']);
+export const SUPPORTED_HOSTS = Object.freeze(['codex', 'claude', 'antigravity', 'workbuddy']);
 export const PROXY_HOST = '127.0.0.1';
 export const DEFAULT_HEALTH_TIMEOUT_MS = 800;
 // Spec §4.2 硬上限：本机健康探测超时不得超过 800ms，超时即降级直连

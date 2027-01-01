@@ -1819,7 +1819,16 @@ async function withCapacityStatus(state, config) {
     const snapshot = await config.dagService?.readSnapshot?.() || config.dagService;
     dagRuns = snapshot?.list?.() || [];
   } catch { dagRuns = [{ runId: null, status: 'unknown' }]; }
-  return { ...state, capacityStatus: buildCapacityStatus(state, { workerCapacity: config.workerCapacity, dagRuns }) };
+  // 空槽归因要复算 Hub claimNext 的闸门（parallel / maxActive / group），读一次 rules.json；读不到就由 buildCapacityStatus 给 unverified。
+  let rules = null;
+  let agents = null;
+  try {
+    // rulesFile 缺省时只回退到运行目录下的 rules.json；两者都没有就不读，避免误读当前工作目录里的同名文件。
+    const raw = JSON.parse(await readFile(config.rulesFile || (config.root ? path.join(config.root, 'rules.json') : null), 'utf8'));
+    rules = raw.rules || null;
+    agents = raw.agents || null;
+  } catch { /* 规则文件不可读时保持 null */ }
+  return { ...state, capacityStatus: buildCapacityStatus(state, { workerCapacity: config.workerCapacity, dagRuns, rules, agents }) };
 }
 
 // 已归档任务的只读产物查询：浏览器 /api/archive/* 与设备 /api/mobile/archive/* 共用同一套越界与类型校验。

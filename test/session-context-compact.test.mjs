@@ -160,6 +160,8 @@ test('compactMode 分流：接线→plugin-fold，原生宿主→native，其余
   assert.equal(resolveCompactMode({ pluginWired: true, host: 'codex' }), 'plugin-fold');
   for (const host of NATIVE_COMPACT_HOSTS) assert.equal(resolveCompactMode({ host }), 'native');
   assert.equal(resolveCompactMode({ host: 'workbuddy' }), 'unsupported');
+  // PR #1619 复审：接线后的 WorkBuddy 走 plugin-fold，任何情况不假装原生 /compact
+  assert.equal(resolveCompactMode({ host: 'workbuddy', pluginWired: true }), 'plugin-fold');
   assert.equal(resolveCompactMode({}), 'unsupported');
   const wired = normalizeContextUsage({ sessionKind: 'userSession', sessionId: 's', pluginWired: true, host: 'codex' });
   assert.equal(wired.compactMode, 'plugin-fold');

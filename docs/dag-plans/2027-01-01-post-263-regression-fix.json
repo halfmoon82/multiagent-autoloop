@@ -1,0 +1,172 @@
+{
+  "plan_id": "2027-01-01-post-263-regression-fix",
+  "title": "2.6.3 升级后紧急修复与体验回归迭代",
+  "status": "confirmed",
+  "confirmed_on": "2027-01-01",
+  "epic_issue": 1631,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1631",
+  "decisionRef": "console-session:aeb56266-dc6d-49fc-80f8-8ba434d1c71c 主人 2027-01-01 拍板 d1/d2、确认更新版对照设计稿（含鸿蒙 DAG 去重）并在界面放行落盘",
+  "optionalHighRiskActions": [],
+  "design": {
+    "manifestPath": "docs/design/2027-01-01-post-263-regression-fix/design-manifest.json",
+    "approvalPath": "docs/design/2027-01-01-post-263-regression-fix/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "turn-gate-and-session-reliability",
+      "issue": 1632,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1632",
+      "title": "主线防停摆、老会话续跑迁移、压缩报错净化与平台回退明确化",
+      "depends_on": [],
+      "complexity": "heavy",
+      "contract": {
+        "input": "PRD/Spec 节点 2.1，决策 d1（默认续推未完主线，遇硬卡点才停，最多连推 3 轮），#1620/#1621/#1622/#1458",
+        "output": "普通会话陈述式收尾在未完主线且无硬卡点时默认自动续推；老会话续跑自动从 userCodexHome/sessions 迁入缺失 rollout 并透出 error.data.details、不可续接不空转重试；压缩失败回执不污染助手正文与 summary；关闭分档不静默回退 Codex ACP 并放宽 ACP 探测超时至 15s",
+        "error_behavior": "命中硬卡点、有待决权限/卡片或达 3 轮上限时停止自动续推；不可续接错误进入不可续接分支不无限重试；仅含压缩失败无正文时不静默清空；关闭分档明确报错不误指未登录平台",
+        "acceptance_example": "陈述式收尾续推/硬卡点停/3轮上限、旧 rollout 自动迁移与 details 透出、压缩报错净化、关闭分档明确提示与 15s 握手回归测试通过，npm test 全绿",
+        "files": [
+          "src/session-mission.mjs",
+          "src/session-codex-home.mjs",
+          "src/scheduling-session.mjs",
+          "src/platform-models.mjs",
+          "src/acp-probe.mjs",
+          "scripts/probe-acp.mjs",
+          "scripts/console-acp-worker.mjs",
+          "src/plugins/billion-context/wiring.mjs",
+          "test/session-mission.test.mjs",
+          "test/session-codex-home.test.mjs",
+          "test/scheduling-session.test.mjs",
+          "test/platform-models.test.mjs",
+          "test/probe-acp.test.mjs",
+          "test/console-acp-worker.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "worker-permission-fixes",
+      "issue": 1633,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1633",
+      "title": "后台 worker 权限误拦五连修（#1624/#1618/#1613/#1487/#1486）",
+      "depends_on": [],
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD/Spec 节点 2.2，#1624/#1618/#1613/#1487/#1486 及现有权限裁定矩阵",
+        "output": "修复 cd 命令替换配 2>/dev/null 误判、heredoc 正文 $VAR 重定向误判、WorkBuddy ViewImage 只读看图误拒、DeferExecuteTool 包装 MCP 工具误拒、git push -u origin HEAD 解析当前分支核验",
+        "error_behavior": "不放松项目工作区外越界写入、直推 main/master/受保护分支、带越界路径的 ViewImage 与非 MCP DeferExecuteTool 的严格拦截",
+        "acceptance_example": "5 类正例复现全部放行 + 越界写入/直推 main/detached HEAD 等反例均被严格拦截，npm test 通过",
+        "files": [
+          "src/session-permission.mjs",
+          "test/session-permission.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "context-isolation-and-upgrade-paths",
+      "issue": 1634,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1634",
+      "title": "控制台跨项目卡片隔离与升级路径全字段对齐（#1538/#1609）",
+      "depends_on": [],
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD/Spec 节点 2.3，#1538（控制台侧）与 #1609",
+        "output": "src/scheduling-context.mjs 按当前项目/会话 lane 严格过滤开放待办卡片；src/rules-release-paths.mjs 扩展覆盖 rules[*].cwd 与 rules[*].prompt 旧 release 路径；docs/install/playbook.md 补齐升级后核对检查项",
+        "error_behavior": "其他项目/会话开放卡片绝不混入当前会话资料；目标 release 路径不存在时 fail-closed 不改写且保留备份与审计；不越界改上游内核代码",
+        "acceptance_example": "跨项目开放卡片隔离回归测试 + rules[*].cwd/prompt 对齐及缺文件不改写反例测试通过，npm test 通过",
+        "files": [
+          "src/scheduling-context.mjs",
+          "src/rules-release-paths.mjs",
+          "docs/install/playbook.md",
+          "test/scheduling-context.test.mjs",
+          "test/rules-release-paths.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "artifact-labels-api-and-ui",
+      "issue": 1635,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1635",
+      "title": "全端产物页中文小标签双来源全覆盖与设计证据（#1614）",
+      "depends_on": [
+        "turn-gate-and-session-reliability"
+      ],
+      "complexity": "heavy",
+      "contract": {
+        "input": "PRD/Spec 节点 2.4，决策 d2（助手自定义说明 + 自动类型标签兜底），#1614 与已确认设计稿 artifact-labels",
+        "output": "服务端补齐受控普通会话产物说明登记入口与默认中文类型标签推导；网页/桌面/鸿蒙与手机端产物列表统一展示中文小标签；提供 test/post-263-design-evidence.mjs 采集 artifact-labels 双视口真实界面证据",
+        "error_behavior": "显式登记严格校验会话归属、3层工作区安全路径边界与纯文本标签长度；越界路径或非法来源拒绝登记；不破坏已有预览/下载与缺失提示",
+        "acceptance_example": "API 登记/越界拦截/自动兜底单测、浏览器产物页测试与 design verifier artifact-labels 通过，npm test 与 npm run test:browser 全绿",
+        "design": {
+          "surfaceIds": [
+            "artifact-labels"
+          ]
+        },
+        "files": [
+          "src/artifacts.mjs",
+          "src/server.mjs",
+          "public/views.mjs",
+          "public/styles.css",
+          "public/harmony-session.css",
+          "mobile/app/www/pages/artifacts.mjs",
+          "test/artifacts.test.mjs",
+          "test/browser-artifacts.spec.mjs",
+          "test/post-263-design-evidence.mjs"
+        ]
+      }
+    },
+    {
+      "id": "session-create-and-harmony-dag-ui",
+      "issue": 1636,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1636",
+      "title": "新建/替换会话准确核对与鸿蒙 DAG 页去重（#1626 + 鸿蒙调度状态）",
+      "depends_on": [
+        "artifact-labels-api-and-ui"
+      ],
+      "complexity": "heavy",
+      "contract": {
+        "input": "PRD/Spec 节点 2.5，#1626、鸿蒙版 DAG 页去重需求与已确认设计稿 session-create-dialog / harmony-dag-capacity",
+        "output": "public/app.mjs 拆分创建与刷新错误边界、识别 SESSION_CREATE_UNCERTAIN/502/超时自动刷新核对并更新冲突文案；鸿蒙端补齐不确定态识别与 30s 超时；鸿蒙 DAG 页隐藏重复调度状态卡片并保留总览页与网页版行为；扩展设计证据脚本覆盖两处表面",
+        "error_behavior": "创建成功但刷新失败仍关闭弹窗不误报未建成；结果未确认且刷新未见新会话时显示中性核对提示；保留普通网页版 DAG 调度状态与全部已有交互",
+        "acceptance_example": "模拟 SESSION_CREATE_UNCERTAIN 自动切入、POST 成功刷新报错仍关窗、冲突文案断言、鸿蒙壳契约测试、鸿蒙 DAG 去重与设计证据校验通过，npm test / test:browser / desktop test 全绿",
+        "design": {
+          "surfaceIds": [
+            "session-create-dialog",
+            "harmony-dag-capacity"
+          ]
+        },
+        "files": [
+          "public/app.mjs",
+          "public/harmony-dag.css",
+          "harmony/entry/src/main/ets/NomotoSchemeHandler.ets",
+          "harmony/entry/src/main/ets/HarmonyTunnelClient.ets",
+          "test/browser-session-create.spec.mjs",
+          "test/harmony-shell-contract.test.mjs",
+          "test/browser-dag.spec.mjs",
+          "test/post-263-design-evidence.mjs"
+        ]
+      }
+    },
+    {
+      "id": "integration-review",
+      "issue": 1637,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1637",
+      "title": "2.6.3 升级后紧急修复全链独立只读整合审阅",
+      "depends_on": [
+        "turn-gate-and-session-reliability",
+        "worker-permission-fixes",
+        "context-isolation-and-upgrade-paths",
+        "artifact-labels-api-and-ui",
+        "session-create-and-harmony-dag-ui"
+      ],
+      "complexity": "heavy",
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "全部 5 个业务节点交付 PR、审阅记录、已确认设计基线与 PRD/Spec 全部验收标准",
+        "output": "独立只读审查主线防停摆、权限安全底线、跨项目隔离、升级路径对齐、全端产物中文标签、新建会话核对与鸿蒙 DAG 去重，并核对 #1381/#1499 既有主线修复关单依据",
+        "error_behavior": "P0–P2 问题直接阻断并退回对应节点；未真机验证的鸿蒙项如实标注；不部署不改真实规则",
+        "acceptance_example": "npm test、npm run test:browser、npm --prefix desktop test 全部通过，设计基线 3 处表面证据核验通过，P0–P2 清零",
+        "files": []
+      }
+    }
+  ]
+}
