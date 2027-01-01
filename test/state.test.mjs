@@ -49,6 +49,7 @@ test('GET /api/state returns observed capacity facts without inferring dispatcha
       configuredCapacity: 2,
       dispatchable: null,
       waitingReason: 'configured-capacity-reached',
+      emptySlotReason: 'capacity-reached',
     });
   } finally { await close(server); await close(hub.server); }
 });

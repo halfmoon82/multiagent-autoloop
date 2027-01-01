@@ -25,6 +25,8 @@ function blockedBy(run, ctx) {
   if (!rule) return 'no-rule';
   const pause = ctx.pauses.get(run.rule);
   if (pause && (pause.until === null || pause.until === undefined || (isoMs(pause.until) ?? 0) > ctx.now)) return 'paused';
+  const agentFor = run.agent || rule.to;
+  if (!agentFor || (ctx.agents && Object.keys(ctx.agents).length && !ctx.agents[agentFor])) return 'no-agent';
   const maxActive = Number.isSafeInteger(rule.maxActive) && rule.maxActive > 0 ? rule.maxActive : null;
   const notBefore = isoMs(run.notBefore);
   if (notBefore !== null && notBefore > ctx.now) return 'not-before';
@@ -58,6 +60,7 @@ function emptySlotReason(state, running, queued, capacity, options) {
   const ctx = {
     now: isoMs(state.now) ?? Date.now(),
     rules,
+    agents,
     pauses: new Map((Array.isArray(state.pauses) ? state.pauses : []).map(item => [item?.name, item])),
     claimedLanes: new Set(claimed.map(run => `${rules.get(run?.rule)?.group || run?.rule}\u0000${rules.get(run?.rule)?.parallel ? eventSubject(run) : ''}`)),
     claimedByGroup: new Map(),
