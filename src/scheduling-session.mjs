@@ -527,6 +527,24 @@ export function sessionCompactHost({ use = '', antigravity = false, platformLabe
 }
 
 /** billion-context 接线归属：主人手动会话走 userSession，调度/后台走 backgroundTask（Spec §2.1 开关分流）。 */
+/**
+ * Claude 会话 session/new 的 _meta：~/.claude/settings.json 的 env 优先级高于进程 env，
+ * 所以 billion-context wiring 的代理地址要放进 --settings 层（高于 user settings），否则仍直连旧中转。
+ */
+export function buildClaudeNativeMeta({ use = '', nativeGuard = null, wired = false, baseUrl = '' } = {}) {
+  if (use !== 'claude') return {};
+  const claudeSettings = {
+    ...(nativeGuard ? { disableAllHooks: false, hooks: nativeGuard.hooks } : {}),
+    ...(wired && typeof baseUrl === 'string' && baseUrl ? { env: { ANTHROPIC_BASE_URL: baseUrl } } : {}),
+  };
+  return {
+    _meta: { claudeCode: {
+      emitRawSDKMessages: [{ type: 'assistant' }],
+      ...(Object.keys(claudeSettings).length ? { options: { settings: claudeSettings } } : {}),
+    } },
+  };
+}
+
 function billionContextSessionKind(record, backgroundWorker = false) {
   if (backgroundWorker === true || record?.backgroundTask === true || record?.kind === 'backgroundTask') return 'backgroundTask';
   return (record.kind || 'scheduling') === 'scheduling' ? 'backgroundTask' : 'userSession';
@@ -1871,10 +1889,7 @@ export class SchedulingSessionManager {
       // 调度会话仅保留 autoloop-hub（与 session-permission 矩阵一致），普通/设计会话跨宿主注入已启用用户插件。
       const pluginServers = !workerLaunch && sessionKind !== 'scheduling' ? this.#resolvePluginMcpServers(initialized.agentCapabilities, record.id) : [];
       const mcpServers = [...hubServers, ...pluginServers.filter(server => !hubServers.some(hub => hub.name === server.name))];
-      const nativeMeta = use === 'claude' ? { _meta: { claudeCode: {
-        emitRawSDKMessages: [{ type: 'assistant' }],
-        ...(nativeGuard ? { options: { settings: { disableAllHooks: false, hooks: nativeGuard.hooks } } } : {}),
-      } } } : {};
+      const nativeMeta = buildClaudeNativeMeta({ use, nativeGuard, wired: billionContextWiringInfo?.wired === true, baseUrl: billionContextWiringInfo?.env?.ANTHROPIC_BASE_URL });
       if (workerResume) {
         if (!workerLaunch || !initialized.agentCapabilities?.loadSession) throw new SchedulingSessionError('ACP 不支持恢复原会话', { status: 503 });
         const loaded = await connection.agent.request(methods.agent.session.load, { sessionId: workerResume, cwd: sessionCwd, mcpServers, ...nativeMeta });
