@@ -319,7 +319,27 @@ const sourceTilesVisibleFn = () => {
   });
 };
 
+// 窄屏/小视口下 NotebookLM 折叠为顶部 Sources / 对话 / Studio 三标签且默认停在「对话」；存在未激活目标标签时先切换。
+export async function ensurePanelTab(cdp, labels) {
+  const switched = await pageEval(cdp, tabLabels => {
+    const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+    const clean = el => {
+      const c = el.cloneNode(true);
+      c.querySelectorAll('mat-icon, .material-icons, svg').forEach(x => x.remove());
+      return (c.innerText || '').trim().replace(/\s+/g, ' ');
+    };
+    const tabs = [...document.querySelectorAll('button[role="tab"], [role="tab"]')].filter(visible);
+    const target = tabs.find(el => tabLabels.includes(clean(el)));
+    if (!target || target.getAttribute('aria-selected') === 'true') return false;
+    target.click();
+    return true;
+  }, labels);
+  if (switched) await sleep(500);
+  return Boolean(switched);
+}
+
 export async function ensureSourcePanel(cdp) {
+  await ensurePanelTab(cdp, ['Sources', '来源']);
   if (await pageEval(cdp, sourceTilesVisibleFn)) return;
   const clickedAdd = await pageEval(cdp, () => {
     const el = document.querySelector('button[aria-label="添加来源"], .add-source-button');
@@ -409,8 +429,9 @@ export async function closeSourceDialogForResearch(cdp) {
 
 const scopeTextareaSel = 'textarea[aria-label="基于输入的查询发现来源"]';
 
-async function selectResearchModeInPanel(cdp, modeLabel) {
+export async function selectResearchModeInPanel(cdp, modeLabel) {
   for (let attempt = 0; attempt < 3; attempt++) {
+    const switched = await ensurePanelTab(cdp, ['Sources', '来源']);
     const state = await pageEval(cdp, ({ label }) => {
       const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
       const clean = el => { const c = el.cloneNode(true); c.querySelectorAll('mat-icon, .material-icons, svg').forEach(x => x.remove()); return (c.innerText || '').trim().replace(/\s+/g, ' '); };
@@ -423,7 +444,10 @@ async function selectResearchModeInPanel(cdp, modeLabel) {
       return 'opened';
     }, { label: modeLabel });
     if (state === 'already') return true;
-    if (state === 'missing') throw new NotebookPageError('MODE_SELECTOR_NOT_FOUND', '未找到来源面板的 Research 模式下拉按钮');
+    if (state === 'missing') {
+      if (switched && attempt < 2) { await sleep(600); continue; }
+      throw new NotebookPageError('MODE_SELECTOR_NOT_FOUND', '未找到来源面板的 Research 模式下拉按钮');
+    }
     await sleep(600);
     const picked = await pageEval(cdp, label => {
       const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
@@ -562,6 +586,7 @@ export async function readLatestAnswer(cdp, prevAnswer = null, { prevSaveCount =
 
 export async function askQuestion(cdp, question, { signal, answerTimeoutMs = 120000, stableMs = 2000 } = {}) {
   throwIfAborted(signal);
+  await ensurePanelTab(cdp, ['对话', 'Chat']);
   const prev = await pageEval(cdp, askQuestionPollFn, { prevAnswer: null, baseline: null }).catch(() => null);
   const prevAnswer = prev?.answer || null;
   const prevSaveCount = await pageEval(cdp, () => [...document.querySelectorAll('button')].filter(b => (b.innerText || '').includes('保存到笔记')).length).catch(() => 0);
@@ -670,6 +695,7 @@ export async function runDeepResearch(cdp, topic, { signal, deepTimeoutMs = 45 *
 }
 
 export async function clickStudioTile(cdp, label) {
+  await ensurePanelTab(cdp, ['Studio']);
   const viaTile = await pageEval(cdp, tileLabel => {
     const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
     const clean = el => { const c = el.cloneNode(true); c.querySelectorAll('mat-icon, .material-icons, svg').forEach(x => x.remove()); return (c.innerText || '').trim().replace(/\s+/g, ' '); };
