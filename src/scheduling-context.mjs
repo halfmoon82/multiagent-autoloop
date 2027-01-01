@@ -301,17 +301,53 @@ export function isBareContinuation(text) {
   return /^\s*(继续|接着|好了?|已解决|已处理|搞定|done|ok|继续吧|continue)\s*[。.!！]*\s*$/i.test(String(text ?? ''));
 }
 
-/** 快照行：按 /v1/state 真实字段（runs[].id、usage.cost、lines[].paused）排版。 */
-export function snapshotLinesFrom(state, { project = '', ruleCwds = new Map() } = {}) {
+const normalizeDir = value => {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  return raw.replace(/\/+$/, '') || '/';
+};
+
+const isUnderProject = (dir, target) => {
+  const d = normalizeDir(dir);
+  const t = normalizeDir(target);
+  if (!d || !t) return false;
+  return t === '/' ? d.startsWith('/') : (d === t || d.startsWith(`${t}/`));
+};
+
+// 从 card.lane 或旧卡片 card.key（如 thread:<rule>:scheduling:<id>:<slug>）提取会话 lane。
+const cardLaneOf = card => {
+  const lane = String(card?.lane ?? '').trim();
+  if (lane) return lane;
+  return /(?:^|:)(scheduling:[^:\s]+)/i.exec(String(card?.key ?? '').trim())?.[1] || '';
+};
+
+const matchesCardScope = (card, { project, lane, inProject }) => {
+  if (!project && !lane) return true;
+  const cardProject = String(card?.project || card?.cwd || '').trim();
+  if (project && cardProject && !isUnderProject(cardProject, project)) return false;
+  const cardLane = cardLaneOf(card);
+  if (lane) {
+    if (cardLane) return cardLane === lane;
+    return Boolean(project && cardProject && isUnderProject(cardProject, project));
+  }
+  // 仅传 project 未传会话 lane 时，带 scheduling: lane 的卡片无法证明归属当前会话，按 fail-closed 过滤。
+  if (/^scheduling:/i.test(cardLane)) return false;
+  if (cardProject) return isUnderProject(cardProject, project);
+  return inProject(card?.rule);
+};
+
+/** 快照行：按 /v1/state 真实字段（runs[].id、usage.cost、lines[].paused）排版；传 project/lane/subject 时严格隔离开放卡片。 */
+export function snapshotLinesFrom(state, { project = '', ruleCwds = new Map(), lane = '', subject = '' } = {}) {
+  const targetProject = normalizeDir(project);
+  const targetLane = String(lane || subject || '').trim();
+  // /v1/state 的 lines 不带 cwd：规则名 → cwd 由调用方从 rules.json 对出；project 下的规则排最前，暂停的其次。
+  const inProject = name => isUnderProject(ruleCwds.get(name), targetProject);
   const lines = Array.isArray(state?.lines) ? state.lines : [];
   const runs = Array.isArray(state?.runs) ? [...state.runs].sort((a, b) => Number(b.id) - Number(a.id)) : [];
-  const cards = Array.isArray(state?.cards) ? state.cards.filter(card => card?.state === 'open') : [];
+  const cards = (Array.isArray(state?.cards) ? state.cards : []).filter(card => (
+    card?.state === 'open' && matchesCardScope(card, { project: targetProject, lane: targetLane, inProject })
+  ));
   const cost = usage => (typeof usage?.cost === 'number' ? `｜$${usage.cost.toFixed(4)}` : '｜费用未上报');
-  // /v1/state 的 lines 不带 cwd：规则名 → cwd 由调用方从 rules.json 对出；project 下的规则排最前，暂停的其次。
-  const inProject = name => {
-    const cwd = ruleCwds.get(name);
-    return Boolean(project && cwd && (cwd === project || cwd.startsWith(`${project}/`)));
-  };
   const rank = line => (inProject(line.name) ? 0 : line.paused ? 1 : 2);
   const ordered = lines.map((line, index) => ({ line, index })).sort((a, b) => rank(a.line) - rank(b.line) || a.index - b.index).map(item => item.line);
   return {

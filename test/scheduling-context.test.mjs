@@ -163,6 +163,50 @@ test('hasOpenCardsFor 与 isBareContinuation', () => {
   for (const text of ['继续处理卡片 7', '看看 DAG 进度']) assert.equal(isBareContinuation(text), false, text);
 });
 
+test('snapshotLinesFrom 按项目与会话 lane 严格隔离开放待办卡片（#1538）', () => {
+  const ruleCwds = new Map([
+    ['调度会话执行', '/proj/a'],
+    ['proj-a-dev', '/proj/a'],
+    ['proj-b-dev', '/proj/b'],
+    ['proj-ab-dev', '/proj/ab'],
+  ]);
+  const state = {
+    lines: [],
+    runs: [],
+    cards: [
+      { id: 1, title: 'A会话卡片', state: 'open', rule: '调度会话执行', lane: 'scheduling:s-a' },
+      { id: 2, title: 'B会话卡片（同规则不同lane）', state: 'open', rule: '调度会话执行', lane: 'scheduling:s-b' },
+      { id: 3, title: 'B会话卡片（同project不同lane）', state: 'open', rule: '调度会话执行', lane: 'scheduling:s-b', project: '/proj/a' },
+      { id: 4, title: 'A会话但project冲突', state: 'open', rule: '调度会话执行', lane: 'scheduling:s-a', project: '/proj/b' },
+      { id: 5, title: '旧B卡仅key带lane', state: 'open', rule: '调度会话执行', key: 'thread:调度会话执行:scheduling:s-b:topic' },
+      { id: 6, title: '旧A卡仅key带lane', state: 'open', rule: '调度会话执行', key: 'thread:调度会话执行:scheduling:s-a:topic' },
+      { id: 7, title: '无lane无project', state: 'open', rule: '调度会话执行' },
+      { id: 8, title: '直接归属A项目无lane', state: 'open', rule: 'proj-a-dev', project: '/proj/a/' },
+      { id: 9, title: '直接归属B项目无lane', state: 'open', rule: 'proj-b-dev', project: '/proj/b' },
+      { id: 10, title: '前缀相似项目AB', state: 'open', rule: 'proj-ab-dev', project: '/proj/ab' },
+      { id: 11, title: 'A规则无lane无project', state: 'open', rule: 'proj-a-dev' },
+      { id: 12, title: 'B规则无lane无project', state: 'open', rule: 'proj-b-dev' },
+      { id: 13, title: 'A会话已关闭', state: 'done', rule: '调度会话执行', lane: 'scheduling:s-a' },
+    ],
+  };
+
+  // lane + project：同会话或直接归属本项目（且无冲突 lane）可见；他项目/他会话/无归属均隔离
+  const withLane = snapshotLinesFrom(state, { project: '/proj/a', ruleCwds, lane: 'scheduling:s-a' });
+  assert.deepEqual(withLane.cards.map(c => c.split('｜')[0]), ['#1', '#6', '#8']);
+
+  // subject 等价于 lane
+  const withSubject = snapshotLinesFrom(state, { project: '/proj/a', ruleCwds, subject: 'scheduling:s-a' });
+  assert.deepEqual(withSubject.cards.map(c => c.split('｜')[0]), ['#1', '#6', '#8']);
+
+  // 仅 project（未传 lane/subject）：带 scheduling: lane 的卡片一律 fail-closed，避免共享规则串台
+  const projectOnly = snapshotLinesFrom(state, { project: '/proj/a/', ruleCwds });
+  assert.deepEqual(projectOnly.cards.map(c => c.split('｜')[0]), ['#7', '#8', '#11']);
+
+  // 仅 lane（未传 project）：只保留该会话 lane 的开放卡片
+  const laneOnly = snapshotLinesFrom(state, { lane: 'scheduling:s-b' });
+  assert.deepEqual(laneOnly.cards.map(c => c.split('｜')[0]), ['#2', '#3', '#5']);
+});
+
 test('资料文件包含护栏段（换执行者后靠它重建）', async () => {
   const { root, project } = fixture();
   const file = await buildSchedulingContext({ root, sessionId: 'g1', turn: 2, project, guide: '【行为护栏】重试纪律…' });
