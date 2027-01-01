@@ -367,3 +367,106 @@ test('#1613: git push [-u] origin HEAD resolves current branch inside trusted wo
   writeFileSync(path.join(spoofRepo, '.git', 'refs', 'heads', 'feat', 'symref'), 'ref: refs/heads/main\n');
   assert.equal(decideIn('git push -u origin HEAD', spoofRepo).ask, true);
 });
+
+test('rework P1-1: SHELLS heredoc bodies are recursively analyzed and write-boundary checked', t => {
+  const { workspace, outside } = makeTempDirs(t, 'perm-rework-p1-');
+  const decideIn = command => decideByKind({ kind: 'normal', workspace, trustedWritePaths: [], params: execReq(command, workspace) });
+
+  // 硬拒绝命令不得被 bash/env bash/管道/命令替换 heredoc 绕过。
+  for (const command of [
+    "bash <<'EOF'\ngit push --force origin feat/x\nEOF",
+    "bash <<-'EOF'\n\tgit push --force origin feat/x\n\tEOF",
+    "env bash -s <<'EOF'\ngit push --force origin feat/x\nEOF",
+    "cat <<'EOF' | bash\ngit push --force origin feat/x\nEOF",
+    "cat <<'EOF' |& bash\ngit push --force origin feat/x\nEOF",
+    "cat <<'EOF' 2>&1 | bash\ngit push --force origin feat/x\nEOF",
+    "bash -c \"$(cat <<'EOF'\ngit push --force origin feat/x\nEOF\n)\"",
+    "echo \"$(bash <<'EOF'\ngit push --force origin feat/x\nEOF\n)\"",
+    "bash <<'EOF'\nsh <<'INNER'\ngit push --force origin feat/x\nINNER\nEOF",
+  ]) {
+    const r = decideIn(command);
+    assert.equal(r.allow, false, `${command} must be denied`);
+    assert.equal(r.ask, undefined, `${command} must hard-deny, not ask`);
+  }
+
+  // sh heredoc 直推 main 必须拦截且不带 pushTargets。
+  const shMain = decideIn("sh <<'EOF'\ngit push origin main\nEOF");
+  assert.equal(shMain.allow, false);
+  assert.equal(shMain.ask, true);
+  assert.equal(shMain.pushTargets, undefined);
+  const subShMain = analyzeCommand("echo \"$(sh <<'EOF'\ngit push origin main\nEOF\n)\"");
+  assert.equal(subShMain.ask, true);
+  assert.equal(subShMain.pushTargets, undefined);
+
+  // zsh/bash heredoc 越界写入与 cd 后的相对写入必须拦截。
+  for (const command of [
+    `zsh <<'EOF'\necho hi > ${outside}/pwn.txt\nEOF`,
+    `cd ${outside} && zsh <<'EOF'\necho hi > pwn.txt\nEOF`,
+    "cd \"$DIR\" && zsh <<'EOF'\necho hi > pwn.txt\nEOF",
+    `cat <<'EOF' | sh\necho hi > ${outside}/pwn.txt\nEOF`,
+    `echo "$(cd ${outside} && bash <<'EOF'\necho hi > pwn.txt\nEOF\n)"`,
+    `bash <<'EOF'\ncd ${outside}\necho hi > pwn.txt\nEOF`,
+  ]) {
+    const r = decideIn(command);
+    assert.equal(r.allow, false, `${command} must stay blocked`);
+    assert.equal(r.ask, true, `${command} must ask`);
+  }
+
+  // 非 shell 命令（cat 写脚本）保持跳过正文；无害 shell heredoc 与工作区内写入仍放行。
+  for (const command of [
+    "cat > .tmp/run.sh <<'EOF'\ngit push --force origin feat/x\n: > $LOG\nEOF",
+    "cat > .tmp/run.sh <<'EOF'\necho ok\nEOF\nbash .tmp/run.sh",
+    "bash <<'EOF'\necho ok\nEOF",
+    "zsh <<'EOF'\necho hi > .tmp/ok.txt\nEOF",
+    "cd \"$DIR\" && zsh <<'EOF'\necho hi 2>/dev/null\nEOF",
+  ]) {
+    const r = decideIn(command);
+    assert.equal(r.allow, true, `${command} should be allowed, got: ${r.reason}`);
+  }
+});
+
+test('rework P2-1: pushDirs keeps caller cwd (null) in consistency check so child repo cd cannot bind main HEAD push', t => {
+  const { workspace } = makeTempDirs(t, 'perm-rework-p2-1-');
+  initGitRepo(workspace, 'main');
+  const sub = path.join(workspace, 'sub');
+  initGitRepo(sub, 'feat/sub');
+
+  const mixedHead = `git push -u origin HEAD && cd ${sub} && git push origin feat/sub`;
+  const r = decideByKind({ kind: 'normal', workspace, trustedWritePaths: [], params: execReq(mixedHead, workspace) });
+  assert.equal(r.allow, false, 'main HEAD push must not be bound to child feat/sub repo');
+  assert.equal(r.ask, true);
+  assert.equal(r.headPush, undefined);
+  assert.equal(r.pushTargets, undefined);
+
+  const analyzed = analyzeCommand(`git push origin main && cd ${sub} && git push origin main`);
+  assert.equal(analyzed.ask, true);
+  assert.equal(analyzed.pushTargets, undefined, 'caller cwd and child repo push must drop pushTargets');
+});
+
+test('rework P2-2: arithmetic bit-shifts and double-quoted $(cat <<EOF) with inner quotes are allowed while unterminated heredocs stay blocked', t => {
+  const { workspace } = makeTempDirs(t, 'perm-rework-p2-2-');
+  const decideIn = command => decideByKind({ kind: 'normal', workspace, trustedWritePaths: [], params: execReq(command, workspace) });
+
+  for (const command of [
+    'echo $((1 << 2))',
+    'echo "$((1 << 2))"',
+    'echo $(((1 + 2) << 2))',
+    '((1 << 2))',
+    'if ((a << 2)); then echo ok; fi',
+    'for ((i = 1 << 2; i < 10; i++)); do echo $i; done',
+    'gh pr create --title "fix" --body "$(cat <<\'EOF\'\nFix "cat <<\'EOF\'" handling\nEOF\n)"',
+    'git commit -m "$(cat <<\'EOF\'\nFix "cat <<\'EOF\'" and ) paren\nEOF\n)"',
+  ]) {
+    const r = decideIn(command);
+    assert.equal(r.allow, true, `${command} should be allowed, got: ${r.reason}`);
+  }
+
+  // 反例：真实未闭合 heredoc（含双引号 $(...) 内）与多行双括号子壳里的 shell heredoc 仍拦截。
+  const unterminatedInSub = decideIn('gh pr create --title "fix" --body "$(cat <<\'EOF\'\nhello\n)"');
+  assert.equal(unterminatedInSub.allow, false);
+  assert.equal(unterminatedInSub.ask, true);
+
+  const subshellInDoubleParen = decideIn("((bash <<'EOF'\ngit push --force origin feat/x\nEOF\n))");
+  assert.equal(subshellInDoubleParen.allow, false);
+  assert.equal(subshellInDoubleParen.ask, undefined);
+});

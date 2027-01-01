@@ -128,7 +128,7 @@ function isWithinTrusted(roots, target) { return roots.some(root => isWithin(roo
 
 // ---- shell 命令分析（普通会话）----
 const NO_HEREDOC = Object.freeze({
-  stripped: '', unquotedDynamicBodies: [], hasHeredoc: false,
+  stripped: '', unquotedDynamicBodies: [], shellHeredocs: [], hasHeredoc: false,
   hasUnquotedCommandSub: false, unterminated: false, invalidDelimiter: false,
 });
 
@@ -141,106 +141,289 @@ function bodyHasCommandSub(body) {
   return false;
 }
 
-// 识别 POSIX heredoc：引号/反斜杠定界符禁展开，跳过正文；无引号定界符跳过普通文本，
-// 但保留含 $(...) / 反引号 的正文供 analyzeCommand 与写边界 fail-closed 拦截。
+function isArithmeticClose(command, openIdx) {
+  let depth = 0;
+  for (let k = openIdx + 2; k < command.length; k += 1) {
+    const c = command[k];
+    if (c === '\n' || c === "'" || c === '"' || c === '`') return false;
+    if (c === '\\' && k + 1 < command.length) { k += 1; continue; }
+    if (c === '$' && command[k + 1] === '(') {
+      let sub = 1;
+      let q = null;
+      k += 2;
+      while (k < command.length && sub > 0) {
+        const sc = command[k];
+        if (q === "'") { if (sc === "'") q = null; k += 1; continue; }
+        if (q === '"') { if (sc === '\\') { k += 2; continue; } if (sc === '"') q = null; k += 1; continue; }
+        if (sc === '\\') { k += 2; continue; }
+        if (sc === "'" || sc === '"') { q = sc; k += 1; continue; }
+        if (sc === '(') sub += 1;
+        else if (sc === ')') sub -= 1;
+        k += 1;
+      }
+      if (sub !== 0) return false;
+      k -= 1;
+      continue;
+    }
+    if (c === '(') depth += 1;
+    else if (c === ')') {
+      if (depth === 0) return command[k + 1] === ')';
+      depth -= 1;
+    }
+  }
+  return false;
+}
+
+function isArithmeticStart(segText) {
+  const trimmed = segText.trim();
+  return !trimmed || /^(?:if|elif|while|until|for|!)$/.test(trimmed);
+}
+
+function segmentIsShell(segText) {
+  const segments = tokenize(segText);
+  if (!segments.length) return false;
+  const head = segmentHead(segments[segments.length - 1]);
+  return Boolean(head && (SHELLS.has(head.name) || head.name === 'eval'));
+}
+
+function segmentChangesDir(segText) {
+  return tokenize(segText).some(tokens => {
+    const head = segmentHead(tokens);
+    return Boolean(head && (head.name === 'cd' || head.name === 'pushd' || head.name === 'popd'));
+  });
+}
+
+// 识别 POSIX heredoc：引号/反斜杠定界符禁展开，跳过非 shell 正文；喂给 SHELLS/eval 的正文（含管道与
+// 命令替换内）保留至 shellHeredocs 供递归审查。跳过算术 << 并递归跟踪双引号内的 $(...) 作用域。
 function stripHeredocs(command) {
   if (!command.includes('<<')) return { ...NO_HEREDOC, stripped: command };
   let stripped = '';
-  let pending = [];
   const unquotedDynamicBodies = [];
+  const shellHeredocs = [];
   let hasHeredoc = false;
   let hasUnquotedCommandSub = false;
   let unterminated = false;
   let invalidDelimiter = false;
-  let quote = null;
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i];
-    if (quote === "'") {
-      stripped += ch;
-      if (ch === "'") quote = null;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '\\' && i + 1 < command.length) { stripped += command.slice(i, i + 2); i += 1; continue; }
-      stripped += ch;
-      if (ch === '"') quote = null;
-      continue;
-    }
-    if (ch === '\\' && i + 1 < command.length) { stripped += command.slice(i, i + 2); i += 1; continue; }
-    if (ch === "'" || ch === '"') { quote = ch; stripped += ch; continue; }
-    if (ch === '#' && (i === 0 || /[\s;&|()]/.test(command[i - 1]))) {
-      while (i < command.length && command[i] !== '\n') stripped += command[i++];
-      if (i < command.length) i -= 1;
-      continue;
-    }
-    if (ch === '<' && command[i + 1] === '<') {
-      if (command[i + 2] === '<') {
-        let k = i;
-        while (k < command.length && command[k] === '<') stripped += command[k++];
-        i = k - 1;
-        continue;
+  let topSegIndex = 0;
+
+  const scanScope = (start, { stopChar = null, arith = false, inShell = false, fixedTopSeg = 0, depth = 0 } = {}) => {
+    if (depth > 16) { unterminated = true; return command.length - 1; }
+    let pending = [];
+    let pipelineHeredocs = [];
+    let segStart = stripped.length;
+    let hasCd = false;
+    let quote = null;
+    let parenDepth = 0;
+
+    const currentTopSeg = () => (depth === 0 ? topSegIndex : fixedTopSeg);
+    const finishSegment = (endPipeline = false) => {
+      const segText = stripped.slice(segStart);
+      if (segmentIsShell(segText)) {
+        for (const item of pipelineHeredocs) item.feedsShell = true;
       }
-      hasHeredoc = true;
-      let j = i + 2;
-      let stripTabs = false;
-      if (command[j] === '-') { stripTabs = true; j += 1; }
-      while (j < command.length && (command[j] === ' ' || command[j] === '\t')) j += 1;
-      let delimiter = '';
-      let isQuoted = false;
-      let hasWord = false;
-      let dQuote = null;
-      while (j < command.length) {
-        const c = command[j];
-        if (dQuote === "'") {
-          if (c === "'") dQuote = null; else delimiter += c;
-          j += 1; continue;
-        }
-        if (dQuote === '"') {
-          if (c === '\\' && j + 1 < command.length) { delimiter += command[j + 1]; j += 2; continue; }
-          if (c === '"') dQuote = null; else delimiter += c;
-          j += 1; continue;
-        }
-        if (c === "'" || c === '"') { dQuote = c; isQuoted = true; hasWord = true; j += 1; continue; }
-        if (c === '\\' && j + 1 < command.length) { delimiter += command[j + 1]; isQuoted = true; hasWord = true; j += 2; continue; }
-        if (/[\s;&|()<>]/.test(c)) break;
-        delimiter += c; hasWord = true; j += 1;
-      }
-      stripped += command.slice(i, j);
-      i = j - 1;
-      if (!hasWord || dQuote) invalidDelimiter = true;
-      else pending.push({ delimiter, stripTabs, isQuoted });
-      continue;
-    }
-    stripped += ch;
-    if (ch === '\n' && pending.length) {
+      if (depth > 0 && segmentChangesDir(segText)) hasCd = true;
+      if (depth === 0 && tokenize(segText).length > 0) topSegIndex += 1;
+      if (endPipeline) pipelineHeredocs = [];
+      segStart = stripped.length;
+    };
+    const flushPending = (fromIdx) => {
+      let pos = fromIdx;
       const queue = pending;
       pending = [];
       for (const spec of queue) {
         const bodyLines = [];
         let closed = false;
-        while (i + 1 < command.length) {
-          const start = i + 1;
-          const nl = command.indexOf('\n', start);
+        while (pos + 1 < command.length) {
+          const lineStart = pos + 1;
+          const nl = command.indexOf('\n', lineStart);
           const end = nl === -1 ? command.length : nl;
-          const line = command.slice(start, end);
-          i = nl === -1 ? command.length - 1 : nl;
+          const line = command.slice(lineStart, end);
+          pos = nl === -1 ? command.length - 1 : nl;
           const candidate = spec.stripTabs ? line.replace(/^\t+/, '') : line;
           if (candidate === spec.delimiter) { closed = true; break; }
           bodyLines.push(line);
         }
         if (!closed) unterminated = true;
-        if (!spec.isQuoted && bodyLines.length) {
-          const body = bodyLines.join('\n');
-          if (bodyHasCommandSub(body)) {
+        if (bodyLines.length) {
+          const rawBody = bodyLines.join('\n');
+          const body = spec.stripTabs ? bodyLines.map(line => line.replace(/^\t+/, '')).join('\n') : rawBody;
+          if (!spec.isQuoted && bodyHasCommandSub(rawBody)) {
             hasUnquotedCommandSub = true;
             unquotedDynamicBodies.push(body);
           }
+          if (spec.feedsShell) {
+            shellHeredocs.push({ body, topSegIndex: spec.topSegIndex, dynamicSub: spec.dynamicSub });
+          }
         }
       }
+      return pos;
+    };
+
+    let i = start;
+    for (; i < command.length; i += 1) {
+      const ch = command[i];
+      if (arith) {
+        if (ch === '$' && command[i + 1] === '(') {
+          if (command[i + 2] === '(' && isArithmeticClose(command, i + 1)) {
+            stripped += '$((';
+            i = scanScope(i + 3, { arith: true, inShell, fixedTopSeg: currentTopSeg(), depth: depth + 1 });
+          } else {
+            stripped += '$(';
+            i = scanScope(i + 2, { stopChar: ')', inShell, fixedTopSeg: currentTopSeg(), depth: depth + 1 });
+          }
+          continue;
+        }
+        if (ch === '(') { parenDepth += 1; stripped += ch; continue; }
+        if (ch === ')') {
+          if (parenDepth === 0 && command[i + 1] === ')') { stripped += '))'; return i + 1; }
+          if (parenDepth > 0) parenDepth -= 1;
+          stripped += ch;
+          continue;
+        }
+        if (ch === '<' && command[i + 1] === '<') { stripped += '<<'; i += 1; continue; }
+        stripped += ch;
+        continue;
+      }
+      if (quote === "'") {
+        stripped += ch;
+        if (ch === "'") quote = null;
+        continue;
+      }
+      if (quote === '"') {
+        if (ch === '\\' && i + 1 < command.length) { stripped += command.slice(i, i + 2); i += 1; continue; }
+        if (ch === '$' && command[i + 1] === '(') {
+          const childInShell = inShell || segmentIsShell(stripped.slice(segStart));
+          if (command[i + 2] === '(' && isArithmeticClose(command, i + 1)) {
+            stripped += '$((';
+            i = scanScope(i + 3, { arith: true, inShell: childInShell, fixedTopSeg: currentTopSeg(), depth: depth + 1 });
+          } else {
+            stripped += '$(';
+            i = scanScope(i + 2, { stopChar: ')', inShell: childInShell, fixedTopSeg: currentTopSeg(), depth: depth + 1 });
+          }
+          continue;
+        }
+        stripped += ch;
+        if (ch === '"') quote = null;
+        continue;
+      }
+      if (ch === '\\' && i + 1 < command.length) { stripped += command.slice(i, i + 2); i += 1; continue; }
+      if (ch === "'" || ch === '"') { quote = ch; stripped += ch; continue; }
+      if (ch === '#' && (i === start || /[\s;&|()]/.test(command[i - 1]))) {
+        while (i < command.length && command[i] !== '\n') stripped += command[i++];
+        if (i < command.length) i -= 1;
+        continue;
+      }
+      if (ch === '$' && command[i + 1] === '(') {
+        const childInShell = inShell || segmentIsShell(stripped.slice(segStart));
+        if (command[i + 2] === '(' && isArithmeticClose(command, i + 1)) {
+          stripped += '$((';
+          i = scanScope(i + 3, { arith: true, inShell: childInShell, fixedTopSeg: currentTopSeg(), depth: depth + 1 });
+        } else {
+          stripped += '$(';
+          i = scanScope(i + 2, { stopChar: ')', inShell: childInShell, fixedTopSeg: currentTopSeg(), depth: depth + 1 });
+        }
+        continue;
+      }
+      if (ch === '(' && command[i + 1] === '(' && isArithmeticStart(stripped.slice(segStart)) && isArithmeticClose(command, i)) {
+        stripped += '((';
+        i = scanScope(i + 2, { arith: true, inShell, fixedTopSeg: currentTopSeg(), depth: depth + 1 });
+        continue;
+      }
+      if (ch === stopChar) {
+        finishSegment(true);
+        stripped += ch;
+        if (pending.length) i = flushPending(i);
+        return i;
+      }
+      if (ch === ';' || ch === '&' || ch === '|' || ch === '\n' || ch === '(' || ch === ')') {
+        const segTextBefore = stripped.slice(segStart);
+        const endsWithSinglePipe = ch === '\n' && /\|$/.test(segTextBefore.trimEnd()) && !/\|\|$/.test(segTextBefore.trimEnd());
+        const isAndSep = ch === '&' && command[i + 1] === '&';
+        const isOrSep = ch === '|' && command[i + 1] === '|';
+        const isPipeAmp = ch === '|' && command[i + 1] === '&';
+        const isPipe = ch === '|' && !isOrSep;
+        const isBgSep = ch === '&' && !isAndSep;
+        const prevChar = stripped.length > 0 ? stripped[stripped.length - 1] : '';
+        if ((isPipe || isBgSep) && (prevChar === '>' || prevChar === '<')) {
+          stripped += ch;
+          continue;
+        }
+        finishSegment(!isPipe && !endsWithSinglePipe);
+        stripped += ch;
+        if (isAndSep || isOrSep || isPipeAmp) { stripped += command[++i]; }
+        segStart = stripped.length;
+        if (ch === '\n' && pending.length) {
+          i = flushPending(i);
+          segStart = stripped.length;
+        }
+        continue;
+      }
+      if (ch === '{' || ch === '}') {
+        const prev = stripped.length > segStart ? stripped[stripped.length - 1] : '';
+        const next = command[i + 1] || '';
+        if ((!prev || /[\s;&|\n(){}]/.test(prev)) && (!next || /[\s;&|\n(){}]/.test(next))) {
+          finishSegment(true);
+          stripped += ch;
+          segStart = stripped.length;
+          continue;
+        }
+      }
+      if (ch === '<' && command[i + 1] === '<') {
+        if (command[i + 2] === '<') {
+          let k = i;
+          while (k < command.length && command[k] === '<') stripped += command[k++];
+          i = k - 1;
+          continue;
+        }
+        hasHeredoc = true;
+        let j = i + 2;
+        let stripTabs = false;
+        if (command[j] === '-') { stripTabs = true; j += 1; }
+        while (j < command.length && (command[j] === ' ' || command[j] === '\t')) j += 1;
+        let delimiter = '';
+        let isQuoted = false;
+        let hasWord = false;
+        let dQuote = null;
+        while (j < command.length) {
+          const c = command[j];
+          if (dQuote === "'") {
+            if (c === "'") dQuote = null; else delimiter += c;
+            j += 1; continue;
+          }
+          if (dQuote === '"') {
+            if (c === '\\' && j + 1 < command.length) { delimiter += command[j + 1]; j += 2; continue; }
+            if (c === '"') dQuote = null; else delimiter += c;
+            j += 1; continue;
+          }
+          if (c === "'" || c === '"') { dQuote = c; isQuoted = true; hasWord = true; j += 1; continue; }
+          if (c === '\\' && j + 1 < command.length) { delimiter += command[j + 1]; isQuoted = true; hasWord = true; j += 2; continue; }
+          if (/[\s;&|()<>]/.test(c)) break;
+          delimiter += c; hasWord = true; j += 1;
+        }
+        stripped += command.slice(i, j);
+        i = j - 1;
+        if (!hasWord || dQuote) invalidDelimiter = true;
+        else {
+          const spec = {
+            delimiter, stripTabs, isQuoted,
+            topSegIndex: currentTopSeg(),
+            feedsShell: inShell,
+            dynamicSub: depth > 0 && hasCd,
+          };
+          pending.push(spec);
+          pipelineHeredocs.push(spec);
+        }
+        continue;
+      }
+      stripped += ch;
     }
-  }
-  if (pending.length) unterminated = true;
-  return { stripped, unquotedDynamicBodies, hasHeredoc, hasUnquotedCommandSub, unterminated, invalidDelimiter };
+    finishSegment(true);
+    if (pending.length) unterminated = true;
+    return i;
+  };
+
+  scanScope(0);
+  return { stripped, unquotedDynamicBodies, shellHeredocs, hasHeredoc, hasUnquotedCommandSub, unterminated, invalidDelimiter };
 }
 
 function tokenize(command, onWriteRedirect = () => {}) {
@@ -398,6 +581,7 @@ function commandWriteBoundary(command, workspace, cwd, depth = 0, directoryChang
     if (target !== '/dev/null' && !isWithin(workspace, path.resolve(dir, target))) return ask('命令重定向写入越出项目工作区，需要主人确认');
     return null;
   };
+  const checkedShellHeredocs = new Set();
   for (let index = 0; index < segments.length; index += 1) {
     const tokens = segments[index];
     const head = segmentHead(tokens);
@@ -427,6 +611,19 @@ function commandWriteBoundary(command, workspace, cwd, depth = 0, directoryChang
       }
     } else if (head && head.name === 'eval') {
       const verdict = commandWriteBoundary(head.args.join(' '), workspace, dir, depth + 1, dynamic);
+      if (verdict) return verdict;
+    }
+    for (const item of heredocs.shellHeredocs) {
+      if (item.topSegIndex !== index) continue;
+      checkedShellHeredocs.add(item);
+      const verdict = commandWriteBoundary(item.body, workspace, dir, depth + 1, dynamic || item.dynamicSub);
+      if (verdict) return verdict;
+    }
+  }
+  for (const item of heredocs.shellHeredocs) {
+    if (checkedShellHeredocs.has(item)) continue;
+    for (const dir of new Set([initial, current])) {
+      const verdict = commandWriteBoundary(item.body, workspace, dir, depth + 1, dynamic || item.dynamicSub);
       if (verdict) return verdict;
     }
   }
@@ -722,7 +919,7 @@ export function analyzeCommand(command, depth = 0) {
   if (depth > 4) return deny('命令嵌套过深，无法审查');
   const text = String(command || '');
   const heredocs = stripHeredocs(text);
-  const heredocUnsafe = heredocs.hasUnquotedCommandSub || heredocs.unterminated || heredocs.invalidDelimiter;
+  const heredocUnsafe = heredocs.hasUnquotedCommandSub || heredocs.unterminated || heredocs.invalidDelimiter || heredocs.shellHeredocs.length > 0;
   let pending = null; // ask 先记下：同一命令里只要有一处硬拒绝，整条按拒绝处理
   const asks = [];
   const take = result => { if (!result.allow && !result.ask) return result; if (result.ask) { asks.push(result); if (!pending) pending = result; } return null; };
@@ -731,6 +928,10 @@ export function analyzeCommand(command, depth = 0) {
       const hit = take(analyzeCommand(match[1] ?? match[2], depth + 1));
       if (hit) return hit;
     }
+  }
+  for (const item of heredocs.shellHeredocs) {
+    const hit = take(analyzeCommand(item.body, depth + 1));
+    if (hit) return hit;
   }
   // 命令级安全扫描（审阅 P1-1/P2-1，R2 返工）：段**白名单**——只有 git 安全子命令、受控 cd 与
   // 无害只读命令同现时才保留落盘标记。黑名单不可靠：sh -c/eval/make/node 等任何命令都能在内部
@@ -775,7 +976,7 @@ export function analyzeCommand(command, depth = 0) {
   // 未核验的 tag/分支会搭车放行——宁可多弹一次卡，不做部分放行。
   const innerDirs = asks.map(item => item.pushCwd).filter(Boolean);
   const dirs = [...new Set([...pushDirs.filter(dir => dir !== null), ...innerDirs])];
-  const dirBroken = dirs.includes('?') || dirs.length > 1;
+  const dirBroken = dirs.includes('?') || dirs.length > 1 || (pushDirs.includes(null) && dirs.length > 0);
   if (!mutating && !grouping && !dirBroken && !heredocUnsafe && asks.every(item => item.headPush === true) && !hasCommandSubstitution(heredocs.stripped)) {
     return { ...pending, headPush: true, pushCwd: dirs[0] ?? null };
   }
