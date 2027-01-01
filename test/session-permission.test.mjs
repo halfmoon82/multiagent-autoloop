@@ -470,3 +470,53 @@ test('rework P2-2: arithmetic bit-shifts and double-quoted $(cat <<EOF) with inn
   assert.equal(subshellInDoubleParen.allow, false);
   assert.equal(subshellInDoubleParen.ask, undefined);
 });
+test('rework#2 P1-1: shell heredoc after command substitution args / reserved words is still reviewed', t => {
+  const { workspace, outside } = makeTempDirs(t, 'perm-rework2-p1-1-');
+  const decideIn = command => decideByKind({ kind: 'normal', workspace, trustedWritePaths: [], params: execReq(command, workspace) });
+  for (const command of [
+    "bash -s $(echo arg) <<'EOF'\ngit push --force origin main\nEOF",
+    "cat <<'EOF' | bash -s $(echo arg)\ngit push --force origin main\nEOF",
+    "if true; then bash <<'EOF'\ngit push --force origin main\nEOF\nfi",
+    "for i in 1; do sh <<'EOF'\ngit push --force origin main\nEOF\ndone",
+    `for i in 1; do sh <<'EOF'\necho hi > ${outside}/p.txt\nEOF\ndone`,
+    `if true; then bash <<'EOF'\necho hi > ${outside}/p.txt\nEOF\nfi`,
+  ]) {
+    const r = decideIn(command);
+    assert.equal(r.allow, false, `${command} must stay blocked`);
+  }
+  // 正例：同形态的无害 shell heredoc 仍放行。
+  for (const command of [
+    "bash -s $(echo arg) <<'EOF'\necho ok\nEOF",
+    "if true; then bash <<'EOF'\necho ok\nEOF\nfi",
+  ]) {
+    const r = decideIn(command);
+    assert.equal(r.allow, true, `${command} should be allowed, got: ${r.reason}`);
+  }
+});
+
+test('rework#2 P1-2: command substitutions before cd do not shift the heredoc segment index', t => {
+  const { workspace, outside } = makeTempDirs(t, 'perm-rework2-p1-2-');
+  const decideIn = command => decideByKind({ kind: 'normal', workspace, trustedWritePaths: [], params: execReq(command, workspace) });
+  for (const prefix of ['VAR=$(pwd)', 'echo $(pwd)', 'echo $((1<<2))', 'echo $(pwd) $(pwd)']) {
+    const r = decideIn(`${prefix} && cd ${outside} && bash <<'EOF'\necho hi > pwn.txt\nEOF`);
+    assert.equal(r.allow, false, `${prefix}: relative write after outside cd must be blocked`);
+    assert.equal(r.ask, true);
+  }
+});
+
+test('rework#2 P2-1: closed heredoc inside bash -c/eval "$(cat <<EOF)" is not reported as unterminated', t => {
+  const { workspace } = makeTempDirs(t, 'perm-rework2-p2-1-');
+  const decideIn = command => decideByKind({ kind: 'normal', workspace, trustedWritePaths: [], params: execReq(command, workspace) });
+  for (const command of [
+    "bash -c \"$(cat <<'EOF'\necho ok\nEOF\n)\"",
+    "sh -c \"$(cat <<'EOF'\necho ok\nEOF\n)\"",
+    "eval \"$(cat <<'EOF'\necho ok\nEOF\n)\"",
+  ]) {
+    const r = decideIn(command);
+    assert.equal(r.allow, true, `${command} should be allowed, got: ${r.reason}`);
+  }
+  // 反例：内层越界写入与真正未闭合仍拦截。
+  assert.equal(decideIn("bash -c \"$(cat <<'EOF'\necho hi > /etc/pwn\nEOF\n)\"").allow, false);
+  assert.equal(decideIn("bash -c \"$(cat <<'EOF'\necho ok\n)\"").allow, false);
+  assert.equal(decideIn("bash -c \"$(cat <<'EOF'\ngit push --force origin main\nEOF\n)\"").allow, false);
+});

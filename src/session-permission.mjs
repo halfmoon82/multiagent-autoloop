@@ -23,6 +23,7 @@ const CANCEL_RUN_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const FEATURE_BRANCH = /^(feature|feat|fix|hotfix|chore|docs|refactor|test|perf|ci|build|rework)\/[A-Za-z0-9._/-]+$/;
 const WRAPPERS = new Set(['env', 'sudo', 'command', 'time', 'nohup', 'exec', 'nice', 'builtin', 'xargs']);
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
+const SHELL_RESERVED = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', 'time']);
 const GIT_GLOBAL_WITH_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--super-prefix']);
 const PUSH_OPTION_WITH_VALUE = new Set(['-o', '--push-option', '--repo', '--receive-pack', '--exec']);
 const PUSH_DENIED_FLAGS = new Set(['--force', '--force-if-includes', '--delete', '--mirror', '--all', '--prune']);
@@ -180,9 +181,13 @@ function isArithmeticStart(segText) {
 }
 
 function segmentIsShell(segText) {
+  // 命令词只在段首（剥掉 then/do/else/if/! 等保留字后）；`bash -s $(…)` 的命令替换会把后半截切成
+  // 后续段，取末段会误判成非 shell，让 heredoc 正文绕过递归审查。
   const segments = tokenize(segText);
   if (!segments.length) return false;
-  const head = segmentHead(segments[segments.length - 1]);
+  const words = segments[0].slice();
+  while (words.length && !words[0].quoted && SHELL_RESERVED.has(words[0].text)) words.shift();
+  const head = segmentHead(words);
   return Boolean(head && (SHELLS.has(head.name) || head.name === 'eval'));
 }
 
@@ -222,7 +227,7 @@ function stripHeredocs(command) {
         for (const item of pipelineHeredocs) item.feedsShell = true;
       }
       if (depth > 0 && segmentChangesDir(segText)) hasCd = true;
-      if (depth === 0 && tokenize(segText).length > 0) topSegIndex += 1;
+      if (depth === 0) topSegIndex += tokenize(segText).length; // 与 commandWriteBoundary 的 tokenize(stripped) 段号逐段对齐
       if (endPipeline) pipelineHeredocs = [];
       segStart = stripped.length;
     };
@@ -244,6 +249,8 @@ function stripHeredocs(command) {
           bodyLines.push(line);
         }
         if (!closed) unterminated = true;
+        // 已闭合的 heredoc 正文已从 stripped 剔除，留着 `<<'EOF'` 会让 bash -c/eval 递归把参数当成未闭合；等长补空格不挪动下标。
+        else stripped = stripped.slice(0, spec.opStart) + ' '.repeat(spec.opEnd - spec.opStart) + stripped.slice(spec.opEnd);
         if (bodyLines.length) {
           const rawBody = bodyLines.join('\n');
           const body = spec.stripTabs ? bodyLines.map(line => line.replace(/^\t+/, '')).join('\n') : rawBody;
@@ -400,7 +407,9 @@ function stripHeredocs(command) {
           if (/[\s;&|()<>]/.test(c)) break;
           delimiter += c; hasWord = true; j += 1;
         }
+        const opStart = stripped.length;
         stripped += command.slice(i, j);
+        const opEnd = stripped.length;
         i = j - 1;
         if (!hasWord || dQuote) invalidDelimiter = true;
         else {
@@ -409,6 +418,7 @@ function stripHeredocs(command) {
             topSegIndex: currentTopSeg(),
             feedsShell: inShell,
             dynamicSub: depth > 0 && hasCd,
+            opStart, opEnd,
           };
           pending.push(spec);
           pipelineHeredocs.push(spec);
