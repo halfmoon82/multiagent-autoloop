@@ -1,9 +1,13 @@
 // 调度会话受控取消 DAG run 的权限矩阵单元测试（#1512 / scheduling-cancel 节点）。
 // 只测 src/session-permission.mjs 的 decideByKind 裁定：受控取消入口精确放行，
 // 其余 HTTP/curl 写操作、任意 URL、越权 MCP 调用维持既有硬拒绝，不降级。
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { decideByKind, HUB_SERVER, HUB_CANCEL_TOOL } from '../src/session-permission.mjs';
+import { analyzeCommand, decideByKind, HUB_SERVER, HUB_CANCEL_TOOL } from '../src/session-permission.mjs';
 
 const ALLOW_ONCE = [{ optionId: 'allow', kind: 'allow_once' }];
 const REJECT_ONCE = [{ optionId: 'deny', kind: 'reject_once' }];
@@ -76,4 +80,290 @@ test('scheduling: hard denials untouched — force push, cross-workspace delete,
   const unknown = decide('scheduling', { toolCall: { toolCallId: 'u1', status: 'pending' }, options });
   assert.equal(unknown.allow, false);
   assert.equal(unknown.optionId, 'deny');
+});
+
+// ---- 2.6.3 后台 worker 权限误拦五连修（#1624/#1487/#1618/#1486/#1613，含 P0-6 安全反例） ----
+function makeTempDirs(t, prefix = 'worker-perm-') {
+  const root = mkdtempSync(path.join(tmpdir(), prefix));
+  const workspace = path.join(root, 'project');
+  const outside = path.join(root, 'outside');
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return { root, workspace, outside };
+}
+
+function execReq(command, cwd) {
+  return {
+    toolCall: { toolCallId: `cmd-${command.slice(0, 24)}`, kind: 'execute', status: 'pending', title: 'bash', rawInput: cwd ? { command, cwd } : { command } },
+    options,
+  };
+}
+
+function gitIn(cwd, args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+}
+
+function initGitRepo(dir, branch = 'feat/test-branch') {
+  mkdirSync(dir, { recursive: true });
+  gitIn(dir, ['init', '-b', branch]);
+  gitIn(dir, ['config', 'user.email', 'test@example.com']);
+  gitIn(dir, ['config', 'user.name', 'Test User']);
+  writeFileSync(path.join(dir, 'README.md'), 'init\n');
+  gitIn(dir, ['add', 'README.md']);
+  gitIn(dir, ['commit', '-m', 'init']);
+}
+
+test('#1624: cd with command substitution allows /dev/null redirects while blocking real writes', t => {
+  const { workspace, outside } = makeTempDirs(t, 'perm-1624-');
+  const decideIn = command => decideByKind({ kind: 'normal', workspace, trustedWritePaths: [], params: execReq(command, workspace) });
+  for (const command of [
+    'cd "$(pwd)" && ls scripts 2>/dev/null',
+    'cd "$(pwd)" && git status --short && git log --oneline -3 && git branch --show-current && ls scripts | head -30 && ls tests/scripts 2>/dev/null && ls docs/design-review-annotator-dmg 2>/dev/null',
+    'cd "$(pwd)" && ls scripts > /dev/null',
+    'cd "$(pwd)" && ls scripts 2>&1',
+    '(cd "$(pwd)" && ls scripts 2>/dev/null) > /dev/null',
+  ]) {
+    const r = decideIn(command);
+    assert.equal(r.allow, true, `${command} should be allowed, got: ${r.reason}`);
+  }
+  for (const command of [
+    'cd "$(pwd)" && echo hi > /etc/x',
+    'cd "$(pwd)" && echo hi > result.txt',
+    'cd "$(pwd)" && ls 2>/dev/null && echo hi > /etc/x',
+    'cd "$(pwd)" && ls > /dev/null/foo',
+    "cd \"$(pwd)\" && bash -c 'echo hi > result.txt'",
+    `cd "$TARGET" && > ${outside}/x.txt`,
+    `(cd "$(pwd)" && ls 2>/dev/null) > ${outside}/build.log`,
+  ]) {
+    const r = decideIn(command);
+    assert.equal(r.allow, false, `${command} must stay blocked`);
+    assert.equal(r.ask, true, `${command} must ask`);
+  }
+});
+
+test('#1487: quoted heredoc bodies skip redirects; unquoted heredocs block command substitutions; headers stay checked', t => {
+  const { workspace, outside } = makeTempDirs(t, 'perm-1487-');
+  const decideIn = command => decideByKind({ kind: 'normal', workspace, trustedWritePaths: [], params: execReq(command, workspace) });
+
+  const reproQuoted = [
+    'mkdir -p .tmp',
+    "cat > .tmp/run-accept.sh <<'EOF'",
+    '#!/bin/zsh',
+    'WT=$(pwd)',
+    'LOG=$WT/.tmp/accept-results.txt',
+    ': > $LOG',
+    'run_cmd() { local logf="$WT/.tmp/$name.log"; echo ok > $logf; }',
+    'EOF',
+    'echo done',
+  ].join('\n');
+  for (const command of [
+    reproQuoted,
+    'cat > .tmp/run.sh <<"EOF"\nWT=$(pwd)\n: > $LOG\nEOF',
+    'cat > .tmp/run.sh <<\\EOF\nWT=$(pwd)\n: > $LOG\nEOF',
+    "cat > .tmp/run.sh <<'E'OF\nWT=$(pwd)\n: > $LOG\nEOF",
+    "cat > .tmp/run.sh <<-'EOF'\n\t: > $LOG\n\tEOF",
+    'cat > .tmp/run.sh <<EOF\n: > $LOG\necho ok > $logf\nEOF',
+    "cat <<'EOF' > .tmp/a.sh\n: > $LOG\nEOF",
+    'cat <<< hi',
+    "paste <<'A' <<'B'\n: > $X\nA\n: > $Y\nB",
+  ]) {
+    const r = decideIn(command);
+    assert.equal(r.allow, true, `${command} should be allowed, got: ${r.reason}`);
+  }
+
+  // 反例：头部越界、正文后越界、无引号 heredoc 命令替换、未闭合与缺定界符全部拦截。
+  for (const command of [
+    `cat > ${outside}/run.sh <<'EOF'\n: > $LOG\nEOF`,
+    `cat <<'EOF' > ${outside}/run.sh\n: > $LOG\nEOF`,
+    `cat > .tmp/run.sh <<'EOF'\nhello\nEOF\necho hi > ${outside}/bad.txt`,
+    'cat > .tmp/run.sh <<EOF\nWT=$(pwd)\n: > $LOG\nEOF',
+    'cat > .tmp/run.sh <<EOF\nX=`id`\nEOF',
+    'cat > .tmp/run.sh <<EOF\nX=\\\\$(id)\nEOF',
+    "cat > .tmp/run.sh <<'EOF'\n: > $LOG",
+    'cat <<\nhello',
+  ]) {
+    const r = decideIn(command);
+    assert.equal(r.allow, false, `${command} must stay blocked`);
+    assert.equal(r.ask, true, `${command} must ask`);
+  }
+
+  // 无引号 heredoc 内嵌硬拒绝命令仍按 deny 拦截。
+  const hardDeny = decideIn('cat > .tmp/run.sh <<EOF\n$(git push --force origin feat/x)\nEOF');
+  assert.equal(hardDeny.allow, false);
+  assert.equal(hardDeny.ask, undefined);
+
+  // 无引号 heredoc 含命令替换时不得保留 docs-only main push 标记。
+  const mainPush = analyzeCommand('true <<EOF\n$(id)\nEOF\ngit push origin main');
+  assert.equal(mainPush.ask, true);
+  assert.equal(mainPush.pushTargets, undefined);
+});
+
+test('#1618: ViewImage permits only non-empty workspace paths and keeps scheduling/outside/spoof blocked', t => {
+  const { workspace, outside } = makeTempDirs(t, 'perm-1618-');
+  const sub = path.join(workspace, 'qa');
+  mkdirSync(sub, { recursive: true });
+  const insideFile = path.join(sub, 'frame.png');
+  const outsideFile = path.join(outside, 'secret.png');
+  const linkFile = path.join(workspace, 'escape.png');
+  writeFileSync(insideFile, 'png');
+  writeFileSync(outsideFile, 'png');
+  symlinkSync(outsideFile, linkFile);
+
+  const viewReq = (rawInput, locations = [], title = 'ViewImage') => ({
+    toolCall: { toolCallId: 'vi', kind: 'other', status: 'pending', title, locations, rawInput },
+    options,
+  });
+  const call = (kind, rawInput, locations = [], title = 'ViewImage') =>
+    decideByKind({ kind, params: viewReq(rawInput, locations, title), known: {}, workspace, writableDir: outside });
+
+  assert.equal(call('normal', { file_path: insideFile }).allow, true);
+  assert.equal(call('normal', { image_path: insideFile }).allow, true);
+  assert.equal(call('normal', { path: 'qa/frame.png' }).allow, true);
+  assert.equal(call('design', { file_path: insideFile }).allow, true);
+
+  for (const bad of [
+    [{ file_path: outsideFile }, []],
+    [{ image_path: outsideFile }, []],
+    [{ path: '../outside/secret.png' }, []],
+    [{ file_path: linkFile }, []],
+    [{}, []],
+    [{ file_path: '   ' }, []],
+    [{ file_path: 42 }, []],
+    [{ file_path: insideFile, image_path: outsideFile }, []],
+    [{ path: outsideFile }, [{ path: insideFile }]],
+    [{ file_path: insideFile }, [{ path: outsideFile }]],
+    [{ file_path: insideFile, command: 'rm -rf /' }, []],
+    [{ file_path: insideFile }, [], 'ViewImageAndUpload'],
+  ]) {
+    const r = call('normal', bad[0], bad[1], bad[2]);
+    assert.equal(r.allow, false, `ViewImage ${JSON.stringify(bad)} must be blocked`);
+    assert.equal(r.ask, true, `ViewImage ${JSON.stringify(bad)} must ask`);
+  }
+
+  const sched = call('scheduling', { file_path: insideFile });
+  assert.equal(sched.allow, false);
+  assert.equal(sched.ask, undefined);
+});
+
+test('#1486: DeferExecuteTool unwraps valid MCP tool names and preserves scheduling HUB_SERVER isolation', () => {
+  const deferReq = (rawInput, title = 'DeferExecuteTool') => ({
+    toolCall: { toolCallId: 'df', kind: 'other', status: 'pending', title, rawInput },
+    options,
+  });
+  const call = (kind, rawInput, title = 'DeferExecuteTool') =>
+    decideByKind({ kind, params: deferReq(rawInput, title), known: {}, workspace: '/tmp/project', writableDir: '/tmp/home/scripts' });
+
+  // 正例：普通/设计会话解包合法 MCP；调度会话仅放行 Hub 白名单与合法 dag_cancel。
+  assert.equal(call('normal', { toolName: 'mcp__autoloop-hub__list_runs', arguments: {} }).allow, true);
+  assert.equal(call('normal', { toolName: 'mcp__exa__web_search', arguments: {} }).allow, true);
+  assert.equal(call('design', { toolName: 'mcp__autoloop-hub__list_runs', arguments: {} }).allow, true);
+  assert.equal(call('scheduling', { toolName: 'mcp__autoloop-hub__list_runs', arguments: {} }).allow, true);
+  assert.equal(call('scheduling', { toolName: 'mcp__autoloop-hub__dag_cancel', arguments: { runId: 'run-123' } }).allow, true);
+
+  // 反例：调度会话严守 HUB_SERVER 白名单；非 MCP / 畸形 / 带 command 均拦截。
+  for (const rawInput of [
+    { toolName: 'mcp__evil-server__run_rule', arguments: {} },
+    { toolName: 'mcp__autoloop-hub__merge_pr', arguments: {} },
+    { toolName: 'mcp__autoloop-hub__dag_cancel', arguments: { runId: '../bad' } },
+    { toolName: 'mcp__autoloop-hub__dag_cancel', arguments: {} },
+    { toolName: 'Bash', arguments: {} },
+    {},
+  ]) {
+    const r = call('scheduling', rawInput);
+    assert.equal(r.allow, false, `scheduling DeferExecuteTool ${JSON.stringify(rawInput)} must be denied`);
+    assert.equal(r.ask, undefined);
+  }
+  for (const [rawInput, title] of [
+    [{ toolName: 'Bash', arguments: {} }, 'DeferExecuteTool'],
+    [{}, 'DeferExecuteTool'],
+    [{ toolName: 'mcp__autoloop-hub__', arguments: {} }, 'DeferExecuteTool'],
+    [{ toolName: 'mcp____list_runs', arguments: {} }, 'DeferExecuteTool'],
+    [{ toolName: 'mcp__a.b__list_runs', arguments: {} }, 'DeferExecuteTool'],
+    [{ toolName: 'mcp__autoloop-hub__list_runs', command: 'id' }, 'DeferExecuteTool'],
+    [{ toolName: 'mcp__autoloop-hub__list_runs', arguments: { command: 'id' } }, 'DeferExecuteTool'],
+    [{ toolName: 'mcp__autoloop-hub__list_runs', arguments: {} }, 'NotDeferExecuteTool'],
+  ]) {
+    const r = call('normal', rawInput, title);
+    assert.equal(r.allow, false, `normal DeferExecuteTool ${JSON.stringify({ rawInput, title })} must stay blocked`);
+    assert.equal(r.ask, true);
+  }
+});
+
+test('#1613: git push [-u] origin HEAD resolves current branch inside trusted workspace and blocks TOCTOU/protected/detached', t => {
+  const { root, workspace, outside } = makeTempDirs(t, 'perm-1613-');
+  const decideIn = (command, ws = workspace, cwd = ws) =>
+    decideByKind({ kind: 'normal', workspace: ws, trustedWritePaths: [], params: execReq(command, cwd) });
+
+  // 正例：普通仓库 feat 分支、子目录 cd、以及真实 git worktree（.git 为文件）。
+  initGitRepo(workspace, 'feat/dag-worker-head');
+  const sub = path.join(workspace, 'sub');
+  mkdirSync(sub, { recursive: true });
+  assert.equal(decideIn('git push -u origin HEAD 2>&1 | tail -15').allow, true);
+  assert.equal(decideIn('git status && git push -u origin HEAD').allow, true);
+  assert.equal(decideIn(`cd ${sub} && git push -u origin HEAD 2>&1 | tail -15`).allow, true);
+
+  const worktreeDir = path.join(root, 'wt-feat');
+  gitIn(workspace, ['worktree', 'add', '-b', 'fix/wt-branch', worktreeDir]);
+  assert.equal(decideIn('git push -u origin HEAD 2>&1 | tail -15', worktreeDir).allow, true);
+
+  // 反例：前序切分支/改目录/命令替换/混合推送/越界重定向必须 fail-closed。
+  for (const command of [
+    'git checkout main && git push -u origin HEAD',
+    'git switch main && git push -u origin HEAD',
+    'git branch -M main && git push -u origin HEAD',
+    'git reset --soft main && git push -u origin HEAD',
+    `git -C ${outside} push -u origin HEAD`,
+    `git -C ${workspace} push -u origin HEAD`,
+    `GIT_DIR=${outside}/.git git push -u origin HEAD`,
+    'cd "$DIR" && git push -u origin HEAD',
+    `cd ${outside} && git push -u origin HEAD`,
+    'echo $(git switch main) && git push -u origin HEAD',
+    'git push -u origin HEAD && git push -u origin main',
+    `git push -u origin HEAD 2>${outside}/err.log`,
+  ]) {
+    const r = decideIn(command);
+    assert.equal(r.allow, false, `${command} must stay blocked`);
+    assert.equal(r.ask, true, `${command} must ask`);
+    assert.equal(r.pushTargets, undefined, `${command} must not carry pushTargets`);
+  }
+
+  // 反例：强推 HEAD 仍为硬拒绝；HEAD:main 维持既有 pushTargets/pushSources。
+  const forceHead = decideIn('git push --force origin HEAD');
+  assert.equal(forceHead.allow, false);
+  assert.equal(forceHead.ask, undefined);
+  const plusHead = decideIn('git push origin +HEAD');
+  assert.equal(plusHead.allow, false);
+  assert.equal(plusHead.ask, undefined);
+  const headToMain = decideIn('git push origin HEAD:main');
+  assert.equal(headToMain.ask, true);
+  assert.deepEqual(headToMain.pushTargets, ['main']);
+  assert.deepEqual(headToMain.pushSources, ['HEAD']);
+
+  // 反例：main / master / release / detached HEAD。
+  for (const branch of ['main', 'master', 'release/v1']) {
+    const repo = path.join(root, `repo-${branch.replace('/', '-')}`);
+    initGitRepo(repo, branch);
+    const r = decideIn('git push -u origin HEAD', repo);
+    assert.equal(r.allow, false, `branch ${branch} must stay blocked`);
+    assert.equal(r.ask, true, `branch ${branch} must ask`);
+    assert.equal(r.pushTargets, undefined);
+  }
+  const detached = path.join(root, 'repo-detached');
+  initGitRepo(detached, 'feat/detach');
+  gitIn(detached, ['checkout', '--detach', 'HEAD']);
+  const detachedRes = decideIn('git push -u origin HEAD', detached);
+  assert.equal(detachedRes.allow, false);
+  assert.equal(detachedRes.ask, true);
+
+  // 反例：workspace 非 git 仓库，即使父目录是 feat 分支 repo 也绝不能越界向上读取 .git。
+  const childNonRepo = path.join(workspace, 'nested-non-repo');
+  mkdirSync(childNonRepo, { recursive: true });
+  assert.equal(decideIn('git push -u origin HEAD', childNonRepo).ask, true);
+
+  // 反例：refs/heads/<branch> 被篡改为 symref（指向 main）时 fail-closed。
+  const spoofRepo = path.join(root, 'repo-symref');
+  initGitRepo(spoofRepo, 'feat/symref');
+  writeFileSync(path.join(spoofRepo, '.git', 'refs', 'heads', 'feat', 'symref'), 'ref: refs/heads/main\n');
+  assert.equal(decideIn('git push -u origin HEAD', spoofRepo).ask, true);
 });
