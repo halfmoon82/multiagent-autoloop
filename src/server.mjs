@@ -1820,7 +1820,8 @@ async function withCapacityStatus(state, config) {
   let rules = null;
   let agents = null;
   try {
-    const raw = JSON.parse(await readFile(config.rulesFile || path.join(config.root || '', 'rules.json'), 'utf8'));
+    // rulesFile 缺省时只回退到运行目录下的 rules.json；两者都没有就不读，避免误读当前工作目录里的同名文件。
+    const raw = JSON.parse(await readFile(config.rulesFile || (config.root ? path.join(config.root, 'rules.json') : null), 'utf8'));
     rules = raw.rules || null;
     agents = raw.agents || null;
   } catch { /* 规则文件不可读时保持 null */ }
