@@ -2060,8 +2060,8 @@ export function mount(ctx) {
     const archived = kind === 'archived';
     const { item } = hit;
     const title = item.title || item.shortId || String(item.id).slice(0, 8);
-    const where = [item.projectLabel, item.kindLabel, archived ? `${item.endStatusLabel || '未知'} · 只读` : item.updatedLabel].filter(Boolean).join(' · ');
-    const degradedNote = hit.degraded ? '（摘要不可用，仅按标题/提示词/项目名匹配）' : '';
+    const where = [item.projectLabel, item.kindLabel && t(item.kindLabel), archived ? t('{0} · 只读', item.endStatusLabel ? t(item.endStatusLabel) : t('未知')) : item.updatedLabel].filter(Boolean).join(' · ');
+    const degradedNote = hit.degraded ? t('（摘要不可用，仅按标题/提示词/项目名匹配）') : '';
     const box = node('button', {
       type: 'button',
       className: `sessions-item sessions-search-hit${archived ? ' archived' : ''}`,
@@ -2069,10 +2069,10 @@ export function mount(ctx) {
     }, [
       node('div', { className: 'item-top' }, [
         highlighted('strong', title, query, 'item-title'),
-        node('span', { className: `status-chip sessions-search-tag`, attrs: { 'data-status': archived ? 'neutral' : 'active' }, text: archived ? '已归档' : '进行中' }),
+        node('span', { className: `status-chip sessions-search-tag`, attrs: { 'data-status': archived ? 'neutral' : 'active' }, text: t(archived ? '已归档' : '进行中') }),
       ]),
       highlighted('span', where, query, 'item-subtitle'),
-      node('span', { className: 'sessions-search-source', text: `命中：${hit.sources.join('、')}${degradedNote}` }),
+      node('span', { className: 'sessions-search-source', text: t('命中：{0}{1}', hit.sources.map(source => t(source)).join(t('、')), degradedNote) }),
       hit.excerpt ? highlighted('span', hit.excerpt.length > 60 ? `${hit.excerpt.slice(0, 60)}…` : hit.excerpt, query, 'sessions-search-excerpt') : null,
     ]);
     box.addEventListener('click', () => {
@@ -2092,14 +2092,14 @@ export function mount(ctx) {
     const nodes = [];
     const group = (label, kind, hits) => {
       if (!hits.length) return;
-      nodes.push(node('div', { className: 'sessions-search-group', text: `${label} ${hits.length} 条`, attrs: { 'data-search-group': kind } }));
+      nodes.push(node('div', { className: 'sessions-search-group', text: t('{0} {1} 条', t(label), hits.length), attrs: { 'data-search-group': kind } }));
       for (const hit of hits) nodes.push(searchHit(hit, kind, search.query));
     };
     group('进行中', 'active', search.active);
     group('已归档', 'archived', search.archived);
     if (!search.total) {
-      const archiveNote = Array.isArray(state.snapshot?.archives) ? '' : '（已归档会话读取失败，本次仅搜索了进行中会话）';
-      nodes.push(node('p', { className: 'hint sessions-search-empty', text: `没有找到匹配“${state.query.trim()}”的会话。${SEARCH_SCOPE_TEXT}${archiveNote}` }));
+      const archiveNote = Array.isArray(state.snapshot?.archives) ? '' : t('（已归档会话读取失败，本次仅搜索了进行中会话）');
+      nodes.push(node('p', { className: 'hint sessions-search-empty', text: t('没有找到匹配“{0}”的会话。{1}', state.query.trim(), `${t(SEARCH_SCOPE_TEXT)}${archiveNote}`) }));
     }
     listBox.replaceChildren(...nodes);
     listView.scrollTop = state.listScroll;
@@ -2119,7 +2119,7 @@ export function mount(ctx) {
     restore.addEventListener('click', () => { void restoreArchive(record, restore); });
     const actions = node('div', { className: 'sessions-archived-actions' }, [view, restore]);
     if (record.restoreError) actions.appendChild(node('span', { className: 'status error', text: record.restoreError }));
-    if (record.restoredTo) actions.appendChild(node('span', { className: 'sessions-meta', text: `已创建 ${record.restoredTo}` }));
+    if (record.restoredTo) actions.appendChild(node('span', { className: 'sessions-meta', text: t('已创建 {0}', record.restoredTo) }));
     box.appendChild(actions);
     return box;
   }

@@ -211,11 +211,28 @@ test('i18n：桌面预加载层的绑定提示都有英文译文', () => {
   assert.deepEqual(missing, []);
 });
 
-test('i18n：index.html 的静态中文文案都有英文译文', () => {
-  const html = read('index.html').replace(/<!--[\s\S]*?-->/g, '').replace(/<(script|style)[\s\S]*?<\/\1>/g, '');
+function htmlInterfaceTexts(html) {
   const texts = new Set();
-  for (const [, text] of html.matchAll(/>([^<>]+)</g)) if (HAN.test(text)) texts.add(text.trim());
-  for (const [, , value] of html.matchAll(/\s(placeholder|title|aria-label|alt)="([^"]*)"/g)) if (HAN.test(value)) texts.add(value.trim());
+  const tokens = /<!--[\s\S]*?-->|<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>|<[^>]*>|[^<]+/gi;
+  for (const match of html.matchAll(tokens)) {
+    const token = match[0];
+    if (token.startsWith('<!--') || match[1]) continue;
+    if (token.startsWith('<')) {
+      for (const [, value] of token.matchAll(/\s(?:placeholder|title|aria-label|alt)="([^"]*)"/g)) {
+        if (HAN.test(value)) texts.add(value.trim());
+      }
+    } else if (HAN.test(token)) texts.add(token.trim());
+  }
+  return texts;
+}
+
+test('i18n：HTML 文案扫描排除注释和脚本但保留文本与属性', () => {
+  const html = '<!-- 隐藏注释 --><script>const x = "脚本文字";</script><div title="标题">内容</div>';
+  assert.deepEqual([...htmlInterfaceTexts(html)].sort(), ['内容', '标题']);
+});
+
+test('i18n：index.html 的静态中文文案都有英文译文', () => {
+  const texts = htmlInterfaceTexts(read('index.html'));
   texts.delete('中文'); texts.delete('界面语言 / Language'); // 语言切换控件双语书写（data-i18n-skip）
   const missing = [...texts].filter(text => !Object.hasOwn(EN, text));
   assert.deepEqual(missing, []);

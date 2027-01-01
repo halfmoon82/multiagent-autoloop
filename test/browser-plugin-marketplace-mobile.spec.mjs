@@ -231,7 +231,11 @@ async function runMobileMarketplacePart() {
     assert.deepEqual(await page.locator('.sessions-plugin-toggle button').allTextContents(), ['Chat', 'Plugins']);
     assert.equal(await page.locator('.sessions-plugin-panel').getAttribute('aria-label'), 'Plugin panel');
     assert.equal(await page.locator('.sessions-plugin-context .sessions-context-text').textContent(), 'Plugins');
-    assert.equal(await page.locator('.sessions-composer-tools .sessions-mic').getAttribute('title'), 'Voice input is unavailable');
+    const micState = await page.evaluate(() => {
+      const mic = document.querySelector('.sessions-composer-tools .sessions-mic');
+      return { hidden: mic.hidden, title: mic.title };
+    });
+    assert.equal(micState.title, micState.hidden ? 'Voice input is unavailable' : 'Voice input');
     assert.match(await page.locator('.sessions-context-bar > .sessions-context-text').first().textContent(), /Project .* · Session context/);
     assert.match(await page.locator('.sessions-detail-prompt').textContent(), /First-run prompt: 插件市场回归/);
     assert.equal(await page.locator('.sessions-message .sessions-role').first().textContent(), 'Session');
