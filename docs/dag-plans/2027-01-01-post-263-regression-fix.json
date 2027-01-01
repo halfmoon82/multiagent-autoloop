@@ -5,7 +5,7 @@
   "confirmed_on": "2027-01-01",
   "epic_issue": 1631,
   "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1631",
-  "decisionRef": "console-session:aeb56266-dc6d-49fc-80f8-8ba434d1c71c 主人 2027-01-01 拍板 d1/d2/d3/d4（含合入空槽即时补位与直连普通/设计会话今日统计）、确认更新版对照设计稿并放行落盘",
+  "decisionRef": "console-session:aeb56266-dc6d-49fc-80f8-8ba434d1c71c 主人 2027-01-01 拍板 d1–d5（含合入空槽即时补位、直连普通/设计会话今日统计及根治轮次数据缺失与套餐标套餐内不做官价折算）、确认更新版对照设计稿并放行落盘",
   "optionalHighRiskActions": [],
   "design": {
     "manifestPath": "docs/design/2027-01-01-post-263-regression-fix/design-manifest.json",
@@ -202,26 +202,31 @@
       "id": "direct-session-today-usage",
       "issue": 1641,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1641",
-      "title": "总览与项目今日统计统一纳入普通会话与设计会话每轮用量",
+      "title": "直连会话并入今日统计与根治轮次数据缺失（d4/d5）",
       "depends_on": [
         "turn-gate-and-session-reliability",
         "dag-immediate-wake-and-idle-backoff"
       ],
       "complexity": "heavy",
       "contract": {
-        "input": "PRD/Spec 节点 2.8，决策 d4（轮次、Token、费用三项全部统一计入中台任务 + 普通会话 + 设计会话）",
-        "output": "直连普通会话（normal）与设计会话（design）每轮在 usage-requests.jsonl 写入稳定 turnId 与 sessionKind（保持零绝对路径脱敏）；usage-settlement 与 project-usage 读取当日 role=session 记录按 (sessionId, turnId) 合并去重并严格排除 role=hub/worker 与含 runId 记录，将轮次、Token 与可核验费用统一并入总览与按项目今日统计；server.mjs 透传至 /api/state 与 /api/project-usage",
-        "error_behavior": "绝不与 Hub 调度/worker 轮次双算；同轮多条底层请求合并计 1 轮；无定价依据绝不编造费用或假 $0；跨结算日严格隔离；旁车账本维持零提示词/正文/密钥/绝对路径不变量",
-        "acceptance_example": "普通会话与设计会话当日轮次/Token/费用同步计入总览与项目卡片、与 Hub run 去重、同轮多请求合并、跨日隔离、未定价不编造费用及脱敏断言测试全绿，npm test 通过",
+        "input": "PRD/Spec 节点 2.8，决策 d4（轮次/Token/费用三项统一计入中台+普通+设计会话）与 d5（清无模型脚本误报、打通全平台 Token 采集与旁车反补、包月套餐只统计 Token 并标套餐内不做官价折算）",
+        "output": "直连普通/设计会话每轮写入稳定 turnId 与 sessionKind（零绝对路径脱敏）并按日融合进总览与项目今日统计；无模型脚本轮次自动标 usageNoModel=true 零误报；修通 WorkBuddy/Claude/Antigravity/Codex/opt-chain 多源 Token 采集与 Claude 对账误判，Hub run 缺 usage 时按 runId 从旁车反补真实 Token；包月套餐轮次仅统计 Token 并归类 billing.subscription（套餐内）不做官价折算；server.mjs 透传至 /api/state 与 /api/project-usage",
+        "error_behavior": "绝不与 Hub 调度/worker 轮次双算；同轮多条底层请求合并计 1 轮；包月套餐不做官价折算且绝不编造费用或假 $0；无模型脚本不计入 missingCostRounds；跨结算日严格隔离；旁车账本维持零提示词/正文/密钥/绝对路径不变量",
+        "acceptance_example": "普通与设计会话计入今日统计、与 Hub 去重不双算、无模型脚本零误报、WorkBuddy/Claude/Antigravity 采集与旁车按 runId 反补、包月套餐标套餐内且不做官价折算、跨日隔离与脱敏断言测试全绿，npm test 通过",
         "files": [
           "src/scheduling-session.mjs",
           "src/provider-usage.mjs",
+          "src/hub-acp-usage.mjs",
+          "src/official-cost.mjs",
+          "scripts/hub-acp-worker.mjs",
           "src/usage-settlement.mjs",
           "src/project-usage.mjs",
           "src/server.mjs",
           "test/usage-settlement.test.mjs",
           "test/project-usage.test.mjs",
           "test/scheduling-session.test.mjs",
+          "test/hub-acp-usage.test.mjs",
+          "test/provider-usage.test.mjs",
           "test/state.test.mjs"
         ]
       }
