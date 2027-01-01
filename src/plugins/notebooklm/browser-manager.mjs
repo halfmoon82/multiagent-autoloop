@@ -8,6 +8,7 @@ import { CdpSession, cdpHttp, closeTarget, createTarget, listTargets } from './c
 import { ensurePrivateDir } from './policy.mjs';
 
 const HOME = homedir();
+export const TASK_VIEWPORT = Object.freeze({ width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 const CANDIDATES = [
   process.env.NOTEBOOKLM_CHROME_PATH,
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -268,6 +269,8 @@ export class NotebookBrowserManager {
       const cdp = await CdpSession.connect(info.webSocketDebuggerUrl);
       await cdp.send('Page.enable');
       await cdp.send('Runtime.enable');
+      // 本机主屏可能很窄（如副屏/Snag 缩放），仅覆写本任务标签视口以保持桌面三栏布局，不改动用户可见窗口或其他标签。
+      await cdp.send('Emulation.setDeviceMetricsOverride', TASK_VIEWPORT);
       let closed = false;
       return {
         cdp,
