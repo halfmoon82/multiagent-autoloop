@@ -1820,7 +1820,7 @@ async function withCapacityStatus(state, config) {
   let rules = null;
   let agents = null;
   try {
-    const raw = JSON.parse(await readFile(config.rulesFile, 'utf8'));
+    const raw = JSON.parse(await readFile(config.rulesFile || path.join(config.root || '', 'rules.json'), 'utf8'));
     rules = raw.rules || null;
     agents = raw.agents || null;
   } catch { /* 规则文件不可读时保持 null */ }

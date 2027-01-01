@@ -19,19 +19,35 @@ function eventSubject(run) {
   return hit ? hit.subject : '';
 }
 
+// Hub 的 run 行自带 lane（事件 subject 落库，timer/manual 轮次为 ''），优先用它；
+// 只有读不到 lane 的旧响应或测试构造才回退到事件 subject，避免同 subject 的串行归因失真。
+function runLane(run, rule) {
+  if (typeof run?.lane === 'string') return rule?.parallel ? run.lane : '';
+  return rule?.parallel ? eventSubject(run) : '';
+}
+
 // 按 Hub claimNext 的闸门顺序复算一条排队 run 被什么卡住（与容量基线 §2 同一组名字）。
+// 暂停事实优先读 state.pauses；Hub 响应只带 lines[].paused 时按规则名兜底。
+// until 读不懂（缺字段或无法解析）按「仍在暂停」处理：宁可不归因成可派发，也不把暂停误判成过期。
+function pauseOf(ctx, ruleName) {
+  const pause = ctx.pauses.get(ruleName) ?? ctx.linePauses.get(ruleName);
+  if (!pause) return null;
+  if (pause.until === null || pause.until === undefined) return true;
+  const until = isoMs(pause.until);
+  return until === null ? true : until > ctx.now;
+}
+
 function blockedBy(run, ctx) {
   const rule = ctx.rules.get(run?.rule);
   if (!rule) return 'no-rule';
-  const pause = ctx.pauses.get(run.rule);
-  if (pause && (pause.until === null || pause.until === undefined || (isoMs(pause.until) ?? 0) > ctx.now)) return 'paused';
+  if (pauseOf(ctx, run.rule)) return 'paused';
   const agentFor = run.agent || rule.to;
   if (!agentFor || (ctx.agents && Object.keys(ctx.agents).length && !ctx.agents[agentFor])) return 'no-agent';
   const maxActive = Number.isSafeInteger(rule.maxActive) && rule.maxActive > 0 ? rule.maxActive : null;
   const notBefore = isoMs(run.notBefore);
   if (notBefore !== null && notBefore > ctx.now) return 'not-before';
   const grp = rule.group || run.rule;
-  const lane = rule.parallel ? eventSubject(run) : '';
+  const lane = runLane(run, rule);
   if (ctx.claimedLanes.has(`${grp}\u0000${lane}`)) return 'lane-busy';
   if ((ctx.claimedByGroup.get(grp) || 0) >= ctx.groupLimit(grp)) return 'group-parallel';
   if (maxActive !== null && (ctx.claimedByRule.get(run.rule) || 0) >= maxActive) return 'rule-max-active';
@@ -62,7 +78,12 @@ function emptySlotReason(state, running, queued, capacity, options) {
     rules,
     agents,
     pauses: new Map((Array.isArray(state.pauses) ? state.pauses : []).map(item => [item?.name, item])),
-    claimedLanes: new Set(claimed.map(run => `${rules.get(run?.rule)?.group || run?.rule}\u0000${rules.get(run?.rule)?.parallel ? eventSubject(run) : ''}`)),
+    linePauses: new Map((Array.isArray(state.lines) ? state.lines : [])
+      .filter(line => line?.name && line.paused).map(line => [line.name, line.paused])),
+    claimedLanes: new Set(claimed.map(run => {
+      const rule = rules.get(run?.rule);
+      return `${rule?.group || run?.rule}\u0000${runLane(run, rule)}`;
+    })),
     claimedByGroup: new Map(),
     claimedByRule: new Map(),
     claimedByAgent: new Map(),
@@ -73,7 +94,8 @@ function emptySlotReason(state, running, queued, capacity, options) {
     const grp = rules.get(run?.rule)?.group || run?.rule;
     ctx.claimedByGroup.set(grp, (ctx.claimedByGroup.get(grp) || 0) + 1);
     ctx.claimedByRule.set(run?.rule, (ctx.claimedByRule.get(run?.rule) || 0) + 1);
-    if (run?.agent) ctx.claimedByAgent.set(run.agent, (ctx.claimedByAgent.get(run.agent) || 0) + 1);
+    const agent = run?.agent || rules.get(run?.rule)?.to;
+    if (agent) ctx.claimedByAgent.set(agent, (ctx.claimedByAgent.get(agent) || 0) + 1);
   }
   const counts = new Map();
   for (const run of state.runs.filter(item => item?.state === 'queued')) {
