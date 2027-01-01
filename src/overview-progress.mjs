@@ -28,8 +28,13 @@ export function buildDagProgressView(run) {
   const raw = buildDagNodes(detail);
   const nodes = raw.map(node => {
     const gateReason = node.state === 'gated' ? text(node.gateReason, 200).trim() : '';
+    const saved = run.publish?.nodes?.[node.id] || {};
+    const summaryInfo = !saved.warnings && node.state !== 'waiting' && !(node.state === 'blocked' && saved.blockedReason) && !gateReason
+      ? (node.contract?.output ? { kind: 'output', value: text(node.contract.output, 300 - '产出契约：'.length) } : { kind: 'empty' })
+      : null;
     return {
       id: text(node.id, 80), title: text(node.title, 120), state: text(node.state, 40), status: node.status,
+      ...(summaryInfo ? { summaryInfo } : {}),
       ...(gateReason ? { gateReason } : {}),
       wave: node.wave, groupOrder: node.wave, group: `第 ${node.wave} 波`, dependsOn: (node.dependsOn || []).map(id => text(id, 80)),
       slot: node.slot ?? null, branch: text(node.branch, 200), prUrl: httpUrl(node.prUrl),

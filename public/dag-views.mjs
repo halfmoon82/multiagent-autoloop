@@ -3,7 +3,7 @@ import { t, i18nTable } from './i18n.mjs';
 // #75：节点/波次/环形/详情统一走 progress-view.mjs 的同一套组件语言，与串行链同构。
 import { el, projectStatusChips, renderCapacityStatus } from './views.mjs';
 import { projectName } from './format.mjs';
-import { buildDagNodes, donutModel, formatUsage, segmentColor, sumUsage } from './dag-model.mjs';
+import { buildDagNodes, donutModel, formatUsage, nodeStatus, segmentColor, sumUsage } from './dag-model.mjs';
 import { buildDagView, progressDonut, progressNodeCard, progressOverview, renderProgressDetail } from './progress-view.mjs';
 
 const TERMINAL = new Set(['done', 'cancelled', 'abandoned', 'blocked_unknown']);
@@ -85,13 +85,15 @@ function dagView(detail) {
       : '';
     return {
       ...node,
+      status: node.state ? nodeStatus(node.state, node.gateReason) : node.status,
+      group: Number.isFinite(node.wave) ? t('第 {0} 波', node.wave) : node.group,
       agent: translateUnreported(reportedText(reported?.agent, node.agent)),
       model: translateUnreported(reportedText(reported?.model, node.model)),
       usageText: translateUnreported(reportedText(reported?.usageText, node.usageText, progressUsage)),
       slot: node.slot ?? reported?.slot ?? null,
       branch: node.branch || reported?.branch || '',
       prUrl: safeHref(node.prUrl || reported?.prUrl),
-      summary: node.summary || reported?.summary || t('暂无任务摘要'),
+      summary: node.summaryInfo?.kind === 'output' ? t('产出契约：{0}', node.summaryInfo.value) : node.summaryInfo?.kind === 'empty' ? t('暂无任务摘要') : (node.summary || reported?.summary || t('暂无任务摘要')),
     };
   });
   const byId = new Map(nodes.map(node => [node.id, node]));
@@ -100,7 +102,11 @@ function dagView(detail) {
   const runPrefix = '本次运行'; // i18n-ignore: upstream sentinel prefix
   return {
     ...progress, nodes, segmentNote: t('颜色 = 波次 · 深浅 = 完成度'),
-    groups: progress.groups.map(group => ({ ...group, nodes: group.nodes.map(id => byId.get(id)).filter(Boolean) })),
+    subtitle: t('{0} · {1} 个节点 · 第 {2}/{3} 波{4}', progress.planId || progress.runId || '', progress.extra.nodeCount, progress.extra.currentWave, progress.extra.totalWaves, ''),
+    groups: progress.groups.map(group => {
+      const members = group.nodes.map(id => byId.get(id)).filter(Boolean);
+      return { ...group, label: Number.isFinite(members[0]?.wave) ? t('第 {0} 波', members[0].wave) : group.label, nodes: members };
+    }),
     usageText: runUsage === unreported ? t('本次运行 · 费用与 Token 未上报') : (runUsage.startsWith(runPrefix) ? runUsage : t('本次运行 · {0}', runUsage)),
     metrics: [
       [t('当前波次'), `${progress.extra.currentWave} / ${progress.extra.totalWaves}`],

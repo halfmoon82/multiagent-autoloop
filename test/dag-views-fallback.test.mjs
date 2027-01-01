@@ -4,11 +4,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { installFakeDom, byClass, textOf, walk } from './mobile-dag-ring-fake-dom.test.mjs';
+import { buildDagProgressView } from '../src/overview-progress.mjs';
 
 installFakeDom();
 const { renderDagOverview, renderDagDetail, renderDagCapacityStatus, renderDagHistory } = await import('../public/dag-views.mjs');
 const { progressOverview } = await import('../public/progress-view.mjs');
 const { setLang } = await import('../public/i18n.mjs');
+
+test('404 fallback localizes structured DAG labels while preserving user text', () => {
+  const run = { runId: 'fallback-i18n', project: '/work/example', planId: 'example', status: 'running', nodes: [{ id: 'n1', title: '用户节点', contract: { output: 'User deliverable' } }], publish: { nodes: { n1: { state: 'dev' } } } };
+  const progress = JSON.parse(JSON.stringify(buildDagProgressView(run)));
+  globalThis.localStorage = { setItem() {} };
+  document.documentElement = {};
+  try {
+    setLang('en');
+    for (const element of [renderDagOverview([{ run, progress }])[0], renderDagDetail({ run, progress }, { selectedNode: 'n1' })]) {
+      const rendered = textOf(element);
+      assert.match(rendered, /Development|Developing|In development/i);
+      assert.match(rendered, /Wave 1/i);
+      assert.match(rendered, /User deliverable/);
+      assert.doesNotMatch(rendered, /开发中|第 1 波|产出契约：|个节点/);
+    }
+    setLang('zh');
+    assert.match(textOf(renderDagOverview([{ run, progress }])[0]), /开发中.*产出契约：User deliverable/s);
+    const longRun = { ...run, nodes: [{ id: 'n1', title: '节点', contract: { output: '长'.repeat(400) } }] };
+    const longProgress = JSON.parse(JSON.stringify(buildDagProgressView(longRun)));
+    assert.equal(`产出契约：${longProgress.nodes[0].summaryInfo.value}`, longProgress.nodes[0].summary);
+    const legacy = makeProgress([{ id: 'n1', title: '用户节点', state: 'dev', wave: 1, status: { kind: 'active', label: '开发中' }, summary: '产出契约：用户原文' }]);
+    setLang('en');
+    assert.match(textOf(renderDagOverview([{ run, progress: legacy }])[0]), /产出契约：用户原文/);
+  } finally { setLang('zh'); delete globalThis.localStorage; }
+});
 
 test('DAG capacity note uses the selected language', () => {
   globalThis.localStorage = { setItem() {} };
