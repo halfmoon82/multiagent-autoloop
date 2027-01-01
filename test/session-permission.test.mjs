@@ -520,3 +520,58 @@ test('rework#2 P2-1: closed heredoc inside bash -c/eval "$(cat <<EOF)" is not re
   assert.equal(decideIn("bash -c \"$(cat <<'EOF'\necho ok\n)\"").allow, false);
   assert.equal(decideIn("bash -c \"$(cat <<'EOF'\ngit push --force origin main\nEOF\n)\"").allow, false);
 });
+
+test('rework#3 P1-1: quoted/command-substitution assignments before the shell word do not skip heredoc review', t => {
+  const { workspace, outside } = makeTempDirs(t, 'perm-rework3-p1-1-');
+  const decideIn = command => decideByKind({ kind: 'normal', workspace, trustedWritePaths: [], params: execReq(command, workspace) });
+
+  // 反例：段首带引号赋值或含命令替换的赋值时，真实命令词仍是 shell，正文硬拒绝必须拦下。
+  for (const prefix of [
+    'FOO=$(pwd) bash',
+    'FOO="$(pwd)" bash',
+    'FOO="bar" bash',
+    "FOO='bar' sh",
+    'FOO=bar zsh',
+    'env FOO="bar" bash',
+    "env -i FOO='bar' sh",
+    'command FOO="bar" bash',
+  ]) {
+    const force = decideIn(`${prefix} <<'EOF'\ngit push --force origin feat/x\nEOF`);
+    assert.equal(force.allow, false, `${prefix}: force push in heredoc must be denied`);
+    assert.equal(force.ask, undefined, `${prefix}: force push must hard-deny, not ask`);
+    const write = decideIn(`${prefix} <<'EOF'\necho hi > ${outside}/pwn.txt\nEOF`);
+    assert.equal(write.allow, false, `${prefix}: outside write in heredoc must stay blocked`);
+    assert.equal(write.ask, true, `${prefix}: outside write must ask`);
+    const mainPush = decideIn(`${prefix} <<'EOF'\ngit push origin main\nEOF`);
+    assert.equal(mainPush.allow, false, `${prefix}: main push in heredoc must not be allowed`);
+    assert.equal(mainPush.pushTargets, undefined, `${prefix}: main push in heredoc must not carry pushTargets`);
+  }
+
+  // 管道右侧的赋值前缀同样不得漏审（ef32bc10 退化）。
+  for (const command of [
+    "cat <<'EOF'|FOO=$(pwd) bash\ngit push --force origin feat/x\nEOF",
+    "cat <<'EOF' | FOO=\"bar\" sh\necho hi > " + outside + "/pwn.txt\nEOF",
+  ]) {
+    const r = decideIn(command);
+    assert.equal(r.allow, false, `${command.split('\n')[0]} must stay blocked`);
+  }
+
+  // bash -c "$(cat <<EOF)" 形式：赋值前缀后的 shell 仍要把内层 heredoc 当 shell 审查。
+  const innerShell = decideIn("FOO=\"bar\" bash -c \"$(cat <<'EOF'\ngit push --force origin feat/x\nEOF\n)\"");
+  assert.equal(innerShell.allow, false, 'assignment before bash -c "$(cat <<EOF)" must still review the body');
+  assert.equal(innerShell.ask, undefined);
+
+  // 正例：同样形态的无害 shell heredoc 仍放行；非 shell 命令（cat 写脚本）继续跳过正文。
+  for (const command of [
+    "FOO=$(pwd) bash <<'EOF'\necho ok\nEOF",
+    "FOO=\"bar\" bash <<'EOF'\necho ok\nEOF",
+    "FOO='bar' sh <<'EOF'\necho ok\nEOF",
+    "env FOO=\"bar\" bash <<'EOF'\necho ok\nEOF",
+    "cat <<'EOF'|FOO=$(pwd) bash\necho ok\nEOF",
+    "FOO=\"bar\" bash -c \"$(cat <<'EOF'\necho ok\nEOF\n)\"",
+    "FOO=\"bar\" cat > .tmp/run.sh <<'EOF'\ngit push --force origin feat/x\nEOF",
+  ]) {
+    const r = decideIn(command);
+    assert.equal(r.allow, true, `${command} should be allowed, got: ${r.reason}`);
+  }
+});

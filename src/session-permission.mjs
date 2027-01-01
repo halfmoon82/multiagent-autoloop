@@ -180,15 +180,131 @@ function isArithmeticStart(segText) {
   return !trimmed || /^(?:if|elif|while|until|for|!)$/.test(trimmed);
 }
 
+// 按词法读一个 shell 词：引号/转义/$(…)/反引号都算同一词。tokenize 会在 `(`/`)` 处切段并把整词标
+// quoted，段首赋值（`FOO=$(pwd)`、`FOO="bar"`）会把真实命令词挤到后续段，导致 shell heredoc 正文漏审。
+function skipCommandSub(text, start) {
+  let depth = 0;
+  let quote = null;
+  for (let i = start + 1; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote === "'") { if (ch === "'") quote = null; continue; }
+    if (quote === '"') { if (ch === '\\') { i += 1; continue; } if (ch === '"') quote = null; continue; }
+    if (ch === '\\') { i += 1; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') { depth -= 1; if (depth === 0) return i + 1; }
+  }
+  return text.length;
+}
+
+function skipBacktick(text, start) {
+  for (let i = start + 1; i < text.length; i += 1) {
+    if (text[i] === '\\') { i += 1; continue; }
+    if (text[i] === '`') return i + 1;
+  }
+  return text.length;
+}
+
+function readShellWord(text, start) {
+  let i = start;
+  let value = '';
+  let quoted = false;
+  let dynamic = false;
+  let prefixQuoted = false;
+  let sawUnquotedEq = false;
+  const markQuoted = () => { quoted = true; if (!sawUnquotedEq) prefixQuoted = true; };
+  while (i < text.length) {
+    const ch = text[i];
+    if (/\s/.test(ch) || ';|&<>()'.includes(ch)) break;
+    if (ch === "'") {
+      markQuoted();
+      const end = text.indexOf("'", i + 1);
+      const stop = end < 0 ? text.length : end;
+      value += text.slice(i + 1, stop);
+      i = end < 0 ? text.length : end + 1;
+      continue;
+    }
+    if (ch === '"') {
+      markQuoted();
+      i += 1;
+      while (i < text.length && text[i] !== '"') {
+        const c = text[i];
+        if (c === '\\' && i + 1 < text.length) { value += text[i + 1]; i += 2; continue; }
+        if (c === '$' && text[i + 1] === '(') { const end = skipCommandSub(text, i); value += text.slice(i, end); dynamic = true; i = end; continue; }
+        if (c === '`') { const end = skipBacktick(text, i); value += text.slice(i, end); dynamic = true; i = end; continue; }
+        if (c === '$') dynamic = true;
+        value += c; i += 1;
+      }
+      if (i < text.length) i += 1;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < text.length) { markQuoted(); value += text[i + 1]; i += 2; continue; }
+    if (ch === '$' && text[i + 1] === '(') {
+      markQuoted();
+      const end = skipCommandSub(text, i);
+      value += text.slice(i, end);
+      dynamic = true;
+      i = end;
+      continue;
+    }
+    if (ch === '`') { markQuoted(); const end = skipBacktick(text, i); value += text.slice(i, end); dynamic = true; i = end; continue; }
+    if (ch === '$') dynamic = true;
+    value += ch;
+    if (ch === '=' && !sawUnquotedEq) sawUnquotedEq = true;
+    i += 1;
+  }
+  const assignment = sawUnquotedEq && !prefixQuoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(value);
+  return { word: { value, quoted, dynamic, assignment }, next: i };
+}
+
+// 重定向操作符连同目标词一起跳过（`2>err bash`、`<in bash`），目标词不能当命令词。
+function skipRedirect(text, start) {
+  const m = /^(?:[0-9]+)?(?:<<<|<<-|<<|<>|>>|<|>)/.exec(text.slice(start));
+  if (!m) return start;
+  let j = start + m[0].length;
+  if (text[j] === '&' && /^[0-9-]/.test(text.slice(j + 1))) {
+    j += 1;
+    while (j < text.length && /[0-9-]/.test(text[j])) j += 1;
+    return j;
+  }
+  if (text[j] === '&' || text[j] === '|') j += 1;
+  while (j < text.length && /\s/.test(text[j])) j += 1;
+  return j < text.length ? readShellWord(text, j).next : j;
+}
+
 function segmentIsShell(segText) {
-  // 命令词只在段首（剥掉 then/do/else/if/! 等保留字后）；`bash -s $(…)` 的命令替换会把后半截切成
-  // 后续段，取末段会误判成非 shell，让 heredoc 正文绕过递归审查。
-  const segments = tokenize(segText);
-  if (!segments.length) return false;
-  const words = segments[0].slice();
-  while (words.length && !words[0].quoted && SHELL_RESERVED.has(words[0].text)) words.shift();
-  const head = segmentHead(words);
-  return Boolean(head && (SHELLS.has(head.name) || head.name === 'eval'));
+  // 命令词按词法定位：跳过未加引号的保留字（then/do/if/! 等）、段首赋值（值可含引号或平衡的 $(…)）、
+  // WRAPPERS 及其选项；命令词动态（$VAR/$(…)/反引号）无法静态判定，保守按 shell 审查 heredoc 正文。
+  let i = 0;
+  for (;;) {
+    while (i < segText.length && /\s/.test(segText[i])) i += 1;
+    if (i >= segText.length) return false;
+    const redirected = skipRedirect(segText, i);
+    if (redirected !== i) { i = redirected; continue; }
+    const { word, next } = readShellWord(segText, i);
+    if (next === i) { i += 1; continue; }
+    i = next;
+    const name = path.basename(word.value);
+    if (!word.quoted && !word.dynamic && SHELL_RESERVED.has(word.value)) continue;
+    if (word.assignment) continue;
+    if (!word.dynamic && WRAPPERS.has(name)) {
+      for (;;) {
+        let j = i;
+        while (j < segText.length && /\s/.test(segText[j])) j += 1;
+        if (j < segText.length) {
+          const r = skipRedirect(segText, j);
+          if (r !== j) { i = r; continue; }
+        }
+        const peek = readShellWord(segText, j);
+        if (peek.next === j) break;
+        if (!peek.word.quoted && !peek.word.dynamic && peek.word.value.startsWith('-')) { i = peek.next; continue; }
+        break;
+      }
+      continue;
+    }
+    if (word.dynamic) return true;
+    return SHELLS.has(name) || name === 'eval';
+  }
 }
 
 function segmentChangesDir(segText) {
