@@ -299,6 +299,7 @@ test('/api/state 返回预计算结果 + 本地卡片覆盖，库故障退回快
     configuredCapacity: 2,
     dispatchable: null,
     waitingReason: 'unverified',
+    emptySlotReason: 'lane-busy',
   }, '预计算快照也必须携带容量事实，不能在快照路径遗漏');
   assert.equal(res.headers.get('x-nomoto-state-stale'), null);
 

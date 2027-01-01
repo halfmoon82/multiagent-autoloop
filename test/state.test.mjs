@@ -49,7 +49,24 @@ test('GET /api/state returns observed capacity facts without inferring dispatcha
       configuredCapacity: 2,
       dispatchable: null,
       waitingReason: 'configured-capacity-reached',
+      emptySlotReason: 'capacity-reached',
     });
+  } finally { await close(server); await close(hub.server); }
+});
+
+test('GET /api/state 没有规则来源时空槽归因给 unverified，不去读别处的 rules.json', async () => {
+  const hub = await fakeHub((_req, res) => json(res, {
+    seq: 11,
+    now: '2027-01-01T00:00:00.000Z',
+    runs: [{ id: 1, state: 'claimed', rule: 'r', agent: 'a' }, { id: 2, state: 'queued', rule: 'r' }],
+    cards: [],
+  }));
+  const server = createConsoleServer({ ...configFor(hub.url), workerCapacity: 5 }, false);
+  const url = await listen(server);
+  try {
+    const status = (await (await fetch(url + '/api/state')).json()).capacityStatus;
+    assert.deepEqual({ running: status.running, queued: status.queued, emptySlotReason: status.emptySlotReason },
+      { running: 1, queued: 1, emptySlotReason: 'unverified' }, '闸门算不出来就如实待核验，不得凭猜测归因');
   } finally { await close(server); await close(hub.server); }
 });
 
