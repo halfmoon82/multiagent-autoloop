@@ -68,6 +68,8 @@ export function createHubSnapshot({
   let readTimes = [];
   let precomputing = Promise.resolve();
   const listeners = new Set();
+  // 快照落盘后的非阻塞边沿通知钩子（F2）：绝不进入 precomputing、绝不 await，杜绝阻塞快照循环或死锁 /api/state。
+  const persistedListeners = new Set();
 
   const pruneReads = () => {
     const cutoff = now() - READS_WINDOW_MS;
@@ -125,6 +127,16 @@ export function createHubSnapshot({
           source = 'memory';
           persistSnapshot(config.root, { state, fetchedAt: current.fetchedAt, generation: writeGeneration });
           const snapshotView = viewOf();
+          for (const listener of persistedListeners) {
+            try {
+              const maybePromise = listener(snapshotView);
+              if (maybePromise && typeof maybePromise.catch === 'function') {
+                maybePromise.catch(error => console.error(`[hub-snapshot] 快照落盘异步通知失败：${error?.message || error}`));
+              }
+            } catch (error) {
+              console.error(`[hub-snapshot] 快照落盘通知失败：${error?.message || error}`);
+            }
+          }
           precomputing = (async () => {
             for (const listener of listeners) {
               try { await listener(snapshotView); }
@@ -173,6 +185,10 @@ export function createHubSnapshot({
     onTick(fn) {
       if (typeof fn === 'function') listeners.add(fn);
       return () => listeners.delete(fn);
+    },
+    onPersisted(fn) {
+      if (typeof fn === 'function') persistedListeners.add(fn);
+      return () => persistedListeners.delete(fn);
     },
     meta() {
       const ageMs = current ? Math.max(0, now() - current.fetchedAt) : null;

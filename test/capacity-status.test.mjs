@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildCapacityStatus } from '../src/capacity-status.mjs';
+import { buildCapacityStatus, createEmptySlotAnomalyTracker, resetEmptySlotAnomalyTracking } from '../src/capacity-status.mjs';
 
 test('容量摘要只陈述观测到的运行与配置，不把静态上限当作可派发槽位', () => {
   const status = buildCapacityStatus({
@@ -199,4 +199,86 @@ test('空槽归因：优先用 Hub run 自带的 lane 判同 subject 串行', ()
     runs: [claimed(1, 'r', { agent: 'a', lane: 'pr-1' }), queued(2, 'r', { lane: 'pr-2' })],
   }, { workerCapacity: 5, rules, agents });
   assert.equal(freeLane.emptySlotReason, 'dispatchable-pending', '不同 lane 仍可并行');
+});
+
+// ── F8：并列原因计数 reasonCounts + 连续两次可派空闲才报异常 ──
+
+test('reasonCounts：并列原因逐条计数，不再被单一主原因遮蔽', () => {
+  const rules = [{ name: 'r', to: 'a', parallel: 2 }];
+  const agents = { a: { maxActive: 1 } };
+  const status = buildCapacityStatus({
+    now: NOW,
+    runs: [
+      claimed(1, 'r', { agent: 'a', lane: 'x' }),
+      queued(2, 'r', { lane: 'x' }),
+      queued(3, 'r', { lane: 'y' }),
+    ],
+  }, { workerCapacity: 5, rules, agents, anomalyTracker: createEmptySlotAnomalyTracker() });
+  assert.equal(status.emptySlotReason, 'lane-busy', '主原因保持最高计数兼容口径');
+  assert.deepEqual(status.reasonCounts, { 'lane-busy': 1, 'agent-max-active': 1 }, '并列原因都要计数');
+});
+
+test('F8 防单原因遮蔽：lane-busy 占多数但并存 dispatchable-pending 时，连续两次快照仍报异常', () => {
+  const rules = [{ name: 'r', to: 'a', parallel: 3 }];
+  const agents = { a: {} };
+  const tracker = createEmptySlotAnomalyTracker();
+  const runs = [
+    claimed(1, 'r', { agent: 'a', lane: 'pr-1' }),
+    queued(2, 'r', { lane: 'pr-1' }),
+    queued(3, 'r', { lane: 'pr-1' }),
+    queued(4, 'r', { lane: 'pr-2' }),
+  ];
+  const first = buildCapacityStatus({ seq: 1, now: '2027-01-01T00:00:00.000Z', runs }, { workerCapacity: 5, rules, agents, anomalyTracker: tracker });
+  assert.equal(first.emptySlotReason, 'lane-busy', '最高频原因保持向后兼容');
+  assert.deepEqual(first.reasonCounts, { 'lane-busy': 2, 'dispatchable-pending': 1 });
+  assert.equal(Boolean(first.emptySlotAnomaly), false, '单次快照不报异常');
+
+  const second = buildCapacityStatus({ seq: 2, now: '2027-01-01T00:00:30.000Z', runs }, { workerCapacity: 5, rules, agents, anomalyTracker: tracker });
+  assert.equal(second.emptySlotReason, 'lane-busy');
+  assert.equal(second.emptySlotAnomaly, true, '连续两次并存 dispatchable-pending 必须报异常，不能被 lane-busy 遮蔽');
+});
+
+test('可派空闲异常：同一次快照重复渲染不误计成两次，连续两次不同快照才报异常', () => {
+  resetEmptySlotAnomalyTracking();
+  const rules = [{ name: 'r', to: 'a', parallel: 2 }];
+  const agents = { a: {} };
+  const runs = [claimed(1, 'r', { agent: 'a', lane: 'pr-1' }), queued(2, 'r', { lane: 'pr-2' })];
+  const options = { workerCapacity: 5, rules, agents };
+
+  const first = buildCapacityStatus({ seq: 10, now: '2027-01-01T00:00:00.000Z', runs }, options);
+  assert.equal(first.emptySlotReason, 'dispatchable-pending');
+  assert.equal(Boolean(first.emptySlotAnomaly), false, '首次快照不报异常');
+
+  // 模拟同一快照被 onTick 与 GET /api/state 重复读取：seq+now 相同不得误报
+  const sameSnapAgain = buildCapacityStatus({ seq: 10, now: '2027-01-01T00:00:00.000Z', runs }, options);
+  assert.equal(Boolean(sameSnapAgain.emptySlotAnomaly), false, '同一快照重复读取不重复计次');
+
+  const second = buildCapacityStatus({ seq: 10, now: '2027-01-01T00:00:30.000Z', runs }, options);
+  assert.equal(second.emptySlotReason, 'dispatchable-pending');
+  assert.equal(second.emptySlotAnomaly, true, '连续第二次不同快照仍可派空闲才报异常');
+  resetEmptySlotAnomalyTracking();
+});
+
+test('可派空闲异常：中间隔一次其他原因或 unverified，计数中断不报异常', () => {
+  const rules = [{ name: 'r', to: 'a', parallel: 2 }];
+  const agents = { a: {} };
+  const tracker = createEmptySlotAnomalyTracker();
+  const options = { workerCapacity: 5, rules, agents, anomalyTracker: tracker };
+  const idleRuns = [claimed(1, 'r', { agent: 'a', lane: 'pr-1' }), queued(2, 'r', { lane: 'pr-2' })];
+  const blockedRuns = [claimed(1, 'r', { agent: 'a', lane: 'pr-1' }), queued(2, 'r', { lane: 'pr-1' })];
+
+  buildCapacityStatus({ seq: 1, now: '2027-01-01T00:00:00.000Z', runs: idleRuns }, options);
+  const interrupted = buildCapacityStatus({ seq: 2, now: '2027-01-01T00:00:30.000Z', runs: blockedRuns }, options);
+  assert.equal(interrupted.emptySlotReason, 'lane-busy');
+  assert.equal(Boolean(interrupted.emptySlotAnomaly), false);
+  const resumed = buildCapacityStatus({ seq: 3, now: '2027-01-01T00:01:00.000Z', runs: idleRuns }, options);
+  assert.equal(Boolean(resumed.emptySlotAnomaly), false, '中断后重新计次，单次不报');
+
+  // unverified / 缺失规则不得进入异常计数，连续多次也不误报
+  const unv1 = buildCapacityStatus({ seq: 4, now: '2027-01-01T00:01:30.000Z', runs: idleRuns }, { workerCapacity: 5, rules: [], anomalyTracker: tracker });
+  assert.equal(unv1.emptySlotReason, 'unverified');
+  assert.equal(unv1.reasonCounts, undefined);
+  assert.equal(Boolean(unv1.emptySlotAnomaly), false);
+  const unv2 = buildCapacityStatus({ seq: 5, now: '2027-01-01T00:02:00.000Z', runs: idleRuns }, { workerCapacity: 5, rules: [], anomalyTracker: tracker });
+  assert.equal(Boolean(unv2.emptySlotAnomaly), false, '连续 unverified 不误报异常');
 });
