@@ -503,13 +503,18 @@ function isPlainObjectValue(value) {
 }
 
 /**
- * 会话宿主归一（Spec §2.3 compactMode 分流依据）：codex / claude / antigravity 支持原生
- * /compact，其余宿主一律返回 ''（诚实「不支持」，绝不猜宿主能力）。
+ * 会话宿主归一（Spec §2.3 compactMode 分流与 billion-context 接线归属依据）：
+ * codex / claude / antigravity 支持原生 /compact；WorkBuddy 归一为宿主 'workbuddy'——
+ * 覆盖分档/绕行的 ACP 平台 id（workbuddy、workbuddy-tier-light/standard/heavy、codebuddy）
+ * 与展示标签（"WorkBuddy AI"、"WorkBuddy AI·standard"、"WorkBuddy AI（备用平台·主平台限额绕行中）"），
+ * 仅表示接线识别；'workbuddy' 不在 NATIVE_COMPACT_HOSTS，永不声称支持原生 /compact
+ * （未接线 unsupported、接线 plugin-fold）。其余宿主一律返回 ''（诚实「不支持」，绝不猜宿主能力）。
+ * 导出仅供回归测试直连断言（P1：分档标签曾静默跳过接线与陈旧 /bili/ 清理）。
  *
  * @param {object} shape - { use, antigravity, platformLabel }
  * @returns {string}
  */
-function sessionCompactHost({ use = '', antigravity = false, platformLabel = '' } = {}) {
+export function sessionCompactHost({ use = '', antigravity = false, platformLabel = '' } = {}) {
   if (antigravity === true) return 'antigravity';
   const normalized = String(use || '').toLowerCase().trim();
   if (normalized === 'codex' || normalized === 'claude') return normalized;

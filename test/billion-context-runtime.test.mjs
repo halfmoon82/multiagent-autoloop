@@ -42,12 +42,16 @@ import {
   buildBatchWiring,
   isHostSupported,
   getHostLabel,
+  buildDirectEnv,
 } from '../src/plugins/billion-context/wiring.mjs';
 
 import {
   sanitizeCompressedOutput,
   hasCompressedLine,
 } from '../src/plugins/billion-context/sanitize.mjs';
+
+import { sessionCompactHost } from '../src/scheduling-session.mjs';
+import { resolveCompactMode, NATIVE_COMPACT_HOSTS } from '../src/session-context.mjs';
 
 // ─── 测试辅助 ───────────────────────────────────────────────────────────────
 
@@ -937,6 +941,7 @@ describe('billion-context 跨宿主接线', () => {
     assert.equal(getHostLabel('codex'), 'Codex');
     assert.equal(getHostLabel('claude'), 'Claude Code');
     assert.equal(getHostLabel('antigravity'), 'Antigravity');
+    assert.equal(getHostLabel('workbuddy'), 'WorkBuddy');
     assert.equal(getHostLabel('unknown'), 'unknown');
   });
 
@@ -1292,6 +1297,72 @@ describe('billion-context 跨宿主接线', () => {
     assert.ok(result.env.OPENAI_BASE_URL.includes('8080'));
     // 原有 API key 应保留
     assert.equal(result.env.ANTHROPIC_API_KEY, 'sk-test');
+  });
+});
+
+// PR #1619 复审 P1：分档/绕行的 WorkBuddy 平台 id 与限额绕行展示标签必须归一为
+// host='workbuddy'，否则实测 165 条分档 WorkBuddy 规则静默跳过 billion-context 接线，
+// 并跳过陈旧本机 /bili/ 代理地址清理（旧实现仅认精确 'workbuddy' 标签）。
+describe('WorkBuddy 宿主识别回归（PR #1619 复审 P1）', () => {
+  const acp = (platformLabel) => ({ use: 'acp', platformLabel });
+
+  it('分档平台 id 与绕行展示标签归一为 workbuddy', () => {
+    const labels = [
+      'workbuddy',
+      'codebuddy',
+      'workbuddy-tier-light',
+      'workbuddy-tier-standard',
+      'workbuddy-tier-heavy',
+      'WorkBuddy AI',
+      'WorkBuddy AI·standard',
+      'WorkBuddy AI（备用平台·主平台限额绕行中）',
+    ];
+    for (const platformLabel of labels) {
+      assert.equal(sessionCompactHost(acp(platformLabel)), 'workbuddy', platformLabel);
+    }
+  });
+
+  it('非 WorkBuddy 与畸形标签仍诚实返回空串，既有宿主归一不受影响', () => {
+    for (const platformLabel of ['easycode', 'workbuddyai', 'workbuddy-tier-medium', 'workbuddyx-tier-light', 'codebuddy-plus']) {
+      assert.equal(sessionCompactHost(acp(platformLabel)), '', platformLabel);
+    }
+    assert.equal(sessionCompactHost(acp('')), '');
+    assert.equal(sessionCompactHost({ use: 'codex' }), 'codex');
+    assert.equal(sessionCompactHost({ use: 'claude' }), 'claude');
+    assert.equal(sessionCompactHost(acp('unknown-platform')), '');
+    assert.equal(sessionCompactHost({ use: 'acp', antigravity: true, platformLabel: 'workbuddy' }), 'antigravity');
+  });
+
+  it('归一后的 workbuddy 宿主：接线指向 /bili/，陈旧代理地址被清理', () => {
+    const host = sessionCompactHost(acp('workbuddy-tier-standard'));
+    const result = buildSessionWiring({
+      host,
+      config: { ...defaultConfig(), installed: true, enabled: true, applyToUserSessions: true, applyToBackgroundTasks: true },
+      sessionKind: 'userSession',
+      proxyHealth: { status: 'healthy' },
+      proxyInfo: { host: '127.0.0.1', port: 44462, proxyUrl: 'http://127.0.0.1:44462' },
+      baseEnv: {},
+    });
+    assert.equal(result.wired, true);
+    assert.equal(result.env.CODEBUDDY_BASE_URL, 'http://127.0.0.1:44462/bili/https://tencent.sso.codebuddy.cn/v2');
+
+    const stale = {
+      CODEBUDDY_BASE_URL: 'http://127.0.0.1:44462/bili/https://tencent.sso.codebuddy.cn/v2',
+      KEEP_ME: 'value',
+      OTHER_RELAY: 'https://relay.example.com',
+    };
+    const cleaned = buildDirectEnv(stale, host);
+    assert.equal(cleaned.CODEBUDDY_BASE_URL, undefined);
+    assert.equal(cleaned.KEEP_ME, 'value');
+    assert.equal(cleaned.OTHER_RELAY, 'https://relay.example.com');
+    // 对照：识别失败（host=''，即本次 P1 缺陷形态）时不清理——回归的意义所在
+    assert.equal(buildDirectEnv(stale, '').CODEBUDDY_BASE_URL, stale.CODEBUDDY_BASE_URL);
+  });
+
+  it('workbuddy 不在原生 compact 名单：未接线 unsupported、接线 plugin-fold、任何情况不声称 native', () => {
+    assert.ok(!NATIVE_COMPACT_HOSTS.includes('workbuddy'));
+    assert.equal(resolveCompactMode({ host: 'workbuddy' }), 'unsupported');
+    assert.equal(resolveCompactMode({ host: 'workbuddy', pluginWired: true }), 'plugin-fold');
   });
 });
 
