@@ -49,7 +49,16 @@ import { mergeDagProgress } from './overview-progress.mjs';
 import { aggregateProjectUsage } from './project-usage.mjs';
 import { readArchive } from './archive.mjs';
 import { isSvgPreviewBlocked, listArchiveArtifacts, readArchiveArtifact, resolveArchiveDownload, streamFileDownload } from './archive-artifacts.mjs';
-import { listSessionArtifacts, MAX_HTML_PREVIEW_BYTES, readableArtifactError, readResolvedHtmlPreview, readSessionHtmlPreview } from './artifacts.mjs';
+import {
+  EXPLICIT_SESSION_ARTIFACT_SOURCES,
+  listSessionArtifacts,
+  MAX_HTML_PREVIEW_BYTES,
+  readableArtifactError,
+  readResolvedHtmlPreview,
+  readSessionHtmlPreview,
+  registerSessionArtifact,
+  validateArtifactLabel,
+} from './artifacts.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
 import { computeTodayOverview, dedupeDagNodeRuns, settlementDayKey, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
@@ -2984,6 +2993,65 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, saved);
   }
   let match;
+  // #1614：普通会话显式登记产物说明入口（严禁加入 /api/mobile/* 远端白名单）。
+  // 严格校验本机回环 Host/Origin、x-console-request、活跃会话归属、3 层工作区安全路径边界、合法来源与 ≤32 字纯文本 label。
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/artifacts\/register$/))) {
+    const reqHost = String(req.headers.host || '').toLowerCase();
+    const isLocalHost = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(reqHost);
+    const isLocalRemote = !req.socket?.remoteAddress
+      || ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+    if (!isLocalHost || !isLocalRemote || req.headers['x-forwarded-for'] || req.headers['x-forwarded-host'] || req.headers.forwarded) {
+      throw new RequestError(403, '仅允许本机控制台登记会话产物说明');
+    }
+    if (req.headers.origin && !originAllowed(req.headers.origin, req.headers.host, null)) {
+      throw new RequestError(403, '拒绝跨站操作');
+    }
+    let sessionId;
+    try { sessionId = decodeURIComponent(match[1]); }
+    catch { throw new RequestError(400, '会话 ID 格式无效'); }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new RequestError(400, '请求体必须是 JSON 对象');
+    if (body.sessionId !== undefined && String(body.sessionId) !== sessionId) {
+      throw new RequestError(403, '拒绝跨会话登记产物说明');
+    }
+    const sessionsApi = config.schedulingSessions;
+    const listed = typeof sessionsApi?.list === 'function' ? await sessionsApi.list() : [];
+    const session = (Array.isArray(listed) ? listed : []).find(item => String(item?.id ?? '') === sessionId);
+    if (!session) throw new RequestError(404, '调度会话不存在或已归档');
+    if (['closed', 'closing'].includes(String(session.status || ''))) {
+      throw new RequestError(409, '已关闭会话不允许登记产物说明');
+    }
+    const cwd = [session.cwd, session.project].find(dir => {
+      if (typeof dir !== 'string' || !dir || !path.isAbsolute(dir)) return false;
+      try { return statSync(dir).isDirectory(); } catch { return false; }
+    });
+    if (!cwd) throw new RequestError(400, '会话没有可用工作目录');
+    const relPath = typeof body.path === 'string' ? body.path.trim() : '';
+    if (!relPath) throw new RequestError(400, '缺少产物相对路径');
+    const rawSource = body.source === undefined || body.source === null || body.source === '' ? 'session-explicit' : body.source;
+    if (typeof rawSource !== 'string' || !EXPLICIT_SESSION_ARTIFACT_SOURCES.has(rawSource)) {
+      throw new RequestError(400, '非法的产物登记来源');
+    }
+    let cleanLabel;
+    try { cleanLabel = validateArtifactLabel(body.label); }
+    catch (error) { throw new RequestError(400, error.message); }
+    const registryRoot = sessionsApi?.runtimeRoot || config.root || null;
+    if (!registryRoot) throw new RequestError(500, '缺少产物登记存储目录');
+    try {
+      const artifact = registerSessionArtifact({
+        root: registryRoot,
+        sessionId,
+        cwd,
+        path: relPath,
+        label: cleanLabel,
+        source: rawSource,
+      });
+      return jsonResponse(res, 200, { ok: true, artifact });
+    } catch (error) {
+      const msg = String(error?.message || error || '登记产物失败');
+      if (/不存在/.test(msg)) throw new RequestError(404, msg);
+      throw new RequestError(400, msg);
+    }
+  }
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/clear$/))) return jsonResponse(res, 200, await config.schedulingSessions.clearQueued(decodeURIComponent(match[1])));
   if (req.method === 'PUT' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.updateQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.text ?? '')));
   if (req.method === 'PUT' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/mission$/))) return jsonResponse(res, 200, await config.schedulingSessions.updateMission(decodeURIComponent(match[1]), body));

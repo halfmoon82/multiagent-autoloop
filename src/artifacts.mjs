@@ -14,9 +14,61 @@ export const MAX_DEPTH = 3;
 export const MAX_FILES = 50;
 export const MAX_BYTES = 500 * 1024;
 export const MAX_HTML_PREVIEW_BYTES = 20 * 1024 * 1024;
+export const MAX_ARTIFACT_LABEL_LENGTH = 32;
 export const SESSION_ARTIFACTS_DIR = 'session-artifacts';
+export const EXPLICIT_SESSION_ARTIFACT_SOURCES = new Set(['explicit', 'session-explicit', 'assistant', 'user']);
 const SAFE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const HTML_BRACKET_RE = /[<>]/;
 const normalizeRelPath = value => String(value ?? '').replace(/\\/g, '/');
+
+const LABEL_BY_EXT = new Map([
+  ['.html', '网页预览'], ['.htm', '网页预览'],
+  ['.pdf', 'PDF 文档'],
+  ['.md', '文档'], ['.markdown', '文档'], ['.txt', '文档'], ['.rst', '文档'], ['.adoc', '文档'], ['.rtf', '文档'],
+  ['.png', '图片'], ['.jpg', '图片'], ['.jpeg', '图片'], ['.gif', '图片'], ['.webp', '图片'],
+  ['.svg', '图片'], ['.bmp', '图片'], ['.avif', '图片'], ['.ico', '图片'], ['.heic', '图片'], ['.heif', '图片'],
+  ['.mp4', '视频'], ['.webm', '视频'], ['.mov', '视频'], ['.m4v', '视频'], ['.ogv', '视频'], ['.mkv', '视频'], ['.avi', '视频'],
+  ['.mp3', '音频'], ['.wav', '音频'], ['.m4a', '音频'], ['.aac', '音频'], ['.ogg', '音频'],
+  ['.oga', '音频'], ['.opus', '音频'], ['.flac', '音频'], ['.weba', '音频'],
+  ['.apk', '安装包'], ['.hap', '安装包'], ['.app', '安装包'], ['.ipa', '安装包'], ['.dmg', '安装包'],
+  ['.pkg', '安装包'], ['.msi', '安装包'], ['.exe', '安装包'], ['.deb', '安装包'], ['.rpm', '安装包'], ['.appimage', '安装包'],
+  ['.zip', '压缩包'], ['.tar', '压缩包'], ['.gz', '压缩包'], ['.tgz', '压缩包'],
+  ['.bz2', '压缩包'], ['.xz', '压缩包'], ['.7z', '压缩包'], ['.rar', '压缩包'],
+  ['.doc', '办公文档'], ['.docx', '办公文档'], ['.xls', '办公文档'], ['.xlsx', '办公文档'],
+  ['.ppt', '办公文档'], ['.pptx', '办公文档'], ['.csv', '办公文档'], ['.ods', '办公文档'], ['.odt', '办公文档'], ['.odp', '办公文档'],
+]);
+
+// shortcut: inferDefaultArtifactLabel 基于扩展名与来源无模型确定性推导默认中文类型标签, 精细业务用途由显式登记 label 承载
+export function inferDefaultArtifactLabel(entry) {
+  if (entry && typeof entry === 'object' && entry.source === 'dag-final-report') {
+    return 'DAG 终态交付报告';
+  }
+  const target = typeof entry === 'string'
+    ? entry
+    : String(entry?.path || entry?.name || '');
+  const ext = path.extname(target).toLowerCase();
+  if (ext && LABEL_BY_EXT.has(ext)) return LABEL_BY_EXT.get(ext);
+  if (entry && typeof entry === 'object' && entry.kind === 'doc') return '文档';
+  return '文件';
+}
+
+export function validateArtifactLabel(raw, { maxLength = MAX_ARTIFACT_LABEL_LENGTH } = {}) {
+  if (typeof raw !== 'string') throw new Error('产物说明必须是单行纯文本字符串');
+  if (CONTROL_CHAR_RE.test(raw) || HTML_BRACKET_RE.test(raw)) {
+    throw new Error('产物说明必须是单行纯文本，不能包含换行、控制字符或 HTML 标签');
+  }
+  const clean = raw.trim();
+  if (!clean) throw new Error('产物说明不能为空');
+  if ([...clean].length > maxLength) throw new Error(`产物说明不能超过 ${maxLength} 字`);
+  return clean;
+}
+
+function cleanStoredLabel(raw) {
+  if (typeof raw !== 'string') return '';
+  if (CONTROL_CHAR_RE.test(raw)) return '';
+  return raw.trim();
+}
 
 function insideRoot(root, target) {
   return target === root || target.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
@@ -377,7 +429,7 @@ export function registerSessionArtifact({
     source: String(source || 'explicit'),
     ...(runId ? { runId: String(runId) } : {}),
     ...(planId ? { planId: String(planId) } : {}),
-    ...(label ? { label: String(label) } : {}),
+    ...(cleanStoredLabel(label) ? { label: cleanStoredLabel(label) } : {}),
     ...(sha256 ? { sha256: String(sha256) } : {}),
   };
   const merged = mergeSessionArtifacts(existing, [entry], { maxFiles, maxDownloadBytes });
@@ -514,5 +566,9 @@ export function resolveSessionArtifacts({
       });
     } catch { /* 无效项跳过 */ }
   }
-  return mergeSessionArtifacts(tracked, [...explicitFromDisk, ...inlineExplicit], { maxFiles, maxDownloadBytes });
+  return mergeSessionArtifacts(tracked, [...explicitFromDisk, ...inlineExplicit], { maxFiles, maxDownloadBytes })
+    .map(item => ({
+      ...item,
+      label: cleanStoredLabel(item.label) || inferDefaultArtifactLabel(item),
+    }));
 }
