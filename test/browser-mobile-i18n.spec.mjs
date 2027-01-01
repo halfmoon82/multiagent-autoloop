@@ -17,7 +17,7 @@ const url = await listen(server);
 let browser;
 try {
   browser = await chromium.launch({ channel: 'chrome', headless: true });
-  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, locale: 'en-US' });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(() => {
@@ -30,6 +30,16 @@ try {
   });
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
+  await page.locator('#entry-lang-switch [data-lang="en"]').click({ timeout: 5000 });
+  assert.equal(await page.locator('#bind-card h2').textContent(), 'Device pairing');
+  assert.equal(await page.locator('#entry-lang-switch [data-lang="en"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('#lang-switch [data-lang="en"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.reload();
+  await page.waitForFunction(() => Boolean(window.AutoloopHooks));
+  assert.equal(await page.locator('#bind-card h2').textContent(), 'Device pairing');
+  await page.locator('#entry-lang-switch [data-lang="zh"]').click();
+  assert.equal(await page.locator('#bind-card h2').textContent(), '设备绑定');
   await page.fill('#bind-payload', await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.click('#bind-submit');
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
@@ -42,6 +52,7 @@ try {
   await page.click('#open-settings');
   await page.waitForSelector('#page-settings:not([hidden])');
   await page.click('#lang-switch [data-lang="en"]');
+  assert.equal(await page.getAttribute('#entry-lang-switch [data-lang="en"]', 'aria-pressed'), 'true');
   await page.evaluate(() => {
     window.__originalSetStartupLock = window.AutoloopBiometric.setStartupLock;
     window.AutoloopBiometric.setStartupLock = async () => { throw {}; };
@@ -154,7 +165,7 @@ try {
   await page.locator('#page-devices .devices-refresh').click();
   await page.waitForFunction(() => document.querySelector('#page-devices .devices-banner')?.dataset.kind === 'stale');
   assert.match(await page.textContent('#page-devices .devices-banner'), /last consistent state \(version 3\)/i);
-  await page.click('#lang-switch [data-lang="zh"]');
+  await page.evaluate(() => document.querySelector('#lang-switch [data-lang="zh"]').click());
   assert.equal(await page.textContent('#page-core [data-core-section="metrics"] h3'), '任务概览');
   assert.match(await page.textContent('#page-core [data-overview-cost]'), /实报 \$1\.25.*模型别名 用户模型 无官价/);
   assert.deepEqual(await page.locator('#page-core [data-overview-boxes] .core-box-label').allTextContents(), ['正在运行', '等待重试', '今日完成', '待调度处理']);
@@ -179,7 +190,7 @@ try {
   assert.equal(await page.inputValue('#page-todos [data-inline-prompt-input]'), '结案草稿');
   assert.match(await page.textContent('#page-devices .devices-banner'), /版本 3/);
   assert.equal(await page.locator('#page-devices .devices-value').first().textContent(), '用户设备');
-  await page.click('#lang-switch [data-lang="en"]');
+  await page.evaluate(() => document.querySelector('#lang-switch [data-lang="en"]').click());
   await page.unroute('**/api/mobile/sync');
   await page.waitForSelector('#settings-console h3');
   assert.equal(await page.textContent('#settings-console h3'), 'Current console');

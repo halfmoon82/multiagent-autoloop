@@ -2176,5 +2176,6 @@ function boot() {
 if (typeof document !== 'undefined') {
   initI18n();
   mountLangButtons(document.getElementById('lang-switch'));
+  mountLangButtons(document.getElementById('entry-lang-switch'));
   boot();
 }
