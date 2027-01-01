@@ -1,6 +1,6 @@
 # 技术规格 Spec：2.6.3 升级后紧急修复、体验回归与中台空槽即时补位迭代
 
-- **状态**：已确认（2027-01-01，含 `d3`/`d4`/`d5` 最终修订）
+- **状态**：已确认（2027-01-01，含 `d3` 合入第 15 项修订）
 - **Plan ID**：`2027-01-01-post-263-regression-fix`
 - **Epic Issue**：[#1631](https://github.com/halfmoon82/multiagent-autoloop/issues/1631)
 - **对应 PRD**：[2027-01-01-post-263-regression-fix-prd.md](./2027-01-01-post-263-regression-fix-prd.md)
@@ -8,7 +8,7 @@
 
 ## 1. 节点拓扑与写范围隔离
 
-遵循最小完备与高内聚原则，拆分为 **8 个业务节点 + 1 个只读整合审阅节点**（同波次写范围 100% 零交集）：
+遵循最小完备与高内聚原则，拆分为 **7 个业务节点 + 1 个只读整合审阅节点**（同波次写范围 100% 零交集）：
 
 | 波次 | 节点 ID | Issue | 依赖 | UI 表面 | 核心写范围 |
 | --- | --- | --- | --- | --- | --- |
@@ -19,8 +19,7 @@
 | wave-1 | `artifact-labels-api-and-ui` | #1635 | `turn-gate-and-session-reliability` | `artifact-labels` | `src/artifacts.mjs`, `src/server.mjs`, `public/views.mjs`, `public/styles.css`, `public/harmony-session.css`, `mobile/app/www/pages/artifacts.mjs`, `test/artifacts.test.mjs`, `test/browser-artifacts.spec.mjs`, `test/post-263-design-evidence.mjs` |
 | wave-2 | `session-create-and-harmony-dag-ui` | #1636 | `artifact-labels-api-and-ui` | `session-create-dialog`, `harmony-dag-capacity` | `public/app.mjs`, `public/harmony-dag.css`, `harmony/entry/src/main/ets/NomotoSchemeHandler.ets`, `harmony/entry/src/main/ets/HarmonyTunnelClient.ets`, `test/browser-session-create.spec.mjs`, `test/harmony-shell-contract.test.mjs`, `test/browser-dag.spec.mjs`, `test/post-263-design-evidence.mjs` |
 | wave-2 | `dag-immediate-wake-and-idle-backoff` | #1640 | `artifact-labels-api-and-ui`, `slot-refill-pr-parallel-and-edge-sweep` | 非 UI | `src/dag-runtime.mjs`, `src/dag-controller.mjs`, `src/dag-stall.mjs`, `src/mobile-write.mjs`, `src/server.mjs` + 对应单测 |
-| wave-2 | `direct-session-today-usage` | #1641 | `turn-gate-and-session-reliability`, `dag-immediate-wake-and-idle-backoff` | 非 UI | `src/scheduling-session.mjs`, `src/provider-usage.mjs`, `src/hub-acp-usage.mjs`, `src/official-cost.mjs`, `scripts/hub-acp-worker.mjs`, `src/usage-settlement.mjs`, `src/project-usage.mjs`, `src/server.mjs` + 对应单测 |
-| wave-3 | `integration-review` | #1637 | 全部 8 业务节点 | 只读审查 | `[]`（只读） |
+| wave-3 | `integration-review` | #1637 | 全部 7 业务节点 | 只读审查 | `[]`（只读） |
 
 ## 2. 分节点技术规格
 
@@ -85,23 +84,9 @@
 2. **外部补丁合入定向核对（修正 G5）**：PR 巡检核实 `MERGED` 后，按仓库与 PR 号匹配活跃等待补丁，向控制器发出一次性定向核对信号；信号在控制器 tick 内部安全消费（绝不由外部进程直接改写 `checkedAt` 避免被 `persist()` 覆盖），核对仍严格校验 `reviewedHeadSha` 与主干合入后再解除等待，不绕过校验直接复活节点。
 3. **空载安全退避（修正 G6）**：`src/dag-runtime.mjs` 仅在同时确认「无活跃根链、无待对账投递回执、无终态收尾及报告重试待办」时，才拉长轮询间隔减少空转；任意上述事件或入口唤醒到达立即切回即时执行。
 
-### 2.8 `direct-session-today-usage`（第 16 项 · 按 `d4` + `d5` 已批准决策）
+### 2.8 `integration-review`（只读整合审阅）
 
-1. **直连会话轮次标识与安全脱敏（`d4`）**：
-   - `src/scheduling-session.mjs`（`#settleObservedUsage`）与 `src/provider-usage.mjs` 为直连会话（`role === 'session'`，`kind === 'normal'` / `'design'`）写入稳定 `turnId` 与 `sessionKind`；保持 `usage-requests.jsonl` 脱敏不变量（零提示词/正文/密钥/个人绝对路径），项目归属在结算读取时通过 `sessionId` 关联内存会话或 `console-sessions/<sessionId>.json` 并经 `normalizeProjectRoot` 归一化。
-2. **彻底清除无模型脚本误报（`d5-1`）**：
-   - `src/usage-settlement.mjs` 与 `src/project-usage.mjs` 按执行者类型（`use === 'command'` 及 `pr-review-sweep`、`supervisor-scan`、`quota-scan`、`detour-verify`、`pr-dispatch-router-*`、`opt-chain-sweep`、`sched-action` 等无模型内置脚本）自动标记 `usageNoModel = true`，绝不计入 `missingCostRounds` 或「未取到/未上报」。
-3. **全平台 Token 采集修通与旁车按 `runId` 反补（`d5-2`）**：
-   - 修通 `scripts/hub-acp-worker.mjs`、`src/hub-acp-usage.mjs`、`src/provider-usage.mjs` 对 WorkBuddy、Claude、Antigravity、Codex 及 `opt-chain-stage-*` 通道的多源 Token 采集与回填，修正 Claude 多条 SDK 消息与累计配额对账误判 `mismatch`；
-   - `src/usage-settlement.mjs` 在 Hub run 缺少 `usage` 时，按 `runId` 精确从 `usage-requests.jsonl` 反补真实 Token（仅补 Token 与状态，绝不伪造费用）。
-4. **统一今日结算融合与套餐口径固化（`d4` + `d5-3`）**：
-   - `src/usage-settlement.mjs` 读取当日（同结算时区）`role === 'session'` 直连会话记录，按 `(sessionId, turnId)` 合并同轮多条请求并严格排除 `role === 'hub'` / `'worker'` 与含 `runId` 记录（绝不双算），将轮次（`doneToday`）、Token（`input + output`）与实报费用统一并入总览与按项目今日统计；
-   - 严格按 `d5` 口径：`src/official-cost.mjs` 与结算层对包月套餐轮次仅统计 Token 并归类为 `billing.subscription`（「套餐内」），**不做官价折算**（不生成套餐轮次的 `officialCost`）；按量实报费用如实累加；仅真正未产生任何回复即异常中断的模型轮次如实留痕。
-5. **零界面版式改动**：`src/server.mjs` 透传至 `/api/state` 与 `/api/project-usage`，四端直接生效。
-
-### 2.9 `integration-review`（只读整合审阅）
-
-- 全量独立只读审查全部 8 个业务节点的 PR、回归与反例测试、安全底线、设计基线 3 处表面证据、空槽补位/消空转 5 步收敛条件、直连会话今日统计去重，以及无模型脚本零误报、全平台 Token 旁车反补与包月套餐「套餐内」不做官价折算口径。
+- 全量独立只读审查全部 7 个业务节点的 PR、回归与反例测试、安全底线、设计基线 3 处表面证据及空槽补位/消空转 5 步收敛条件。
 - 运行 `npm test`、`npm run test:browser`、`npm --prefix desktop test`，确认 P0–P2 清零，并核实 `#1381`/`#1499` 既有修复关单依据。
 
 ## 3. 已知权衡与安全底线
