@@ -440,8 +440,37 @@ test('buildMissionPromptBlock：包含紧凑主线卡全部约定段与接口地
   assert.ok(block.endsWith('PUT /api/scheduling-sessions/sess-abc/mission。'));
 });
 
-test('evaluateTurnGate：B 客气反问在已授权未完项下续推，连续 3 轮后第 4 次只停靠', () => {
-  const r1 = evaluateTurnGate(baseGateInput());
+test('#1620 陈述式收尾（非措辞正则）在已授权未完主线且无硬卡点时默认续推；结构化端点状态可停', () => {
+  // 陈述式收尾：不命中 WAIT_REPLY_RE / POLITE_CONTINUE_RE
+  const declarative = '下一步：改控制台 wiring——Claude 用会话级 settings 覆盖。\n这一步还没动手。';
+  const r1 = evaluateTurnGate(baseGateInput({ reply: declarative }));
+  assert.equal(r1.action, 'continue');
+  assert.equal(r1.reason, 'default-continue');
+  assert.equal(r1.consecutiveCount, 1);
+  assert.ok(r1.prompt.startsWith(MISSION_GATE_PREFIX));
+  assert.ok(r1.prompt.includes('1/3'));
+
+  // 结构化端点状态：显式声明阻塞待外部/等主人 → 不默认续推
+  const endpoint = '本轮到此。\n{"endpointStatus":"blocked-external","reason":"等待 CI 回传"}';
+  assert.equal(evaluateTurnGate(baseGateInput({ reply: endpoint })).action, 'skip');
+  assert.equal(evaluateTurnGate(baseGateInput({ reply: '{"endpointStatus":"wait-owner"}' })).action, 'skip');
+  // 做完声明走已完成主线 skip（结构化声明 done）
+  assert.equal(
+    evaluateTurnGate(baseGateInput({ reply: '{"endpointStatus":"done"}', mission: sampleMission({ items: [{ id: 'a', text: '活', done: false }] }) })).reason,
+    'endpoint-done',
+  );
+
+  // 连续 3 轮后第 4 次停靠（与既有上限一致）
+  const r4 = evaluateTurnGate(baseGateInput({ reply: declarative, consecutiveCount: 3 }));
+  assert.equal(r4.action, 'stop');
+  assert.equal(r4.reason, 'consecutive-limit');
+
+  // 无授权边界 / 主线全完成仍 skip（不因默认续推而越过）
+  assert.equal(evaluateTurnGate(baseGateInput({ reply: declarative, mission: sampleMission({ authorizedScope: '' }) })).action, 'skip');
+  assert.equal(evaluateTurnGate(baseGateInput({ reply: declarative, mission: sampleMission({ items: [{ id: 'a', text: '完成', done: true }] }) })).action, 'skip');
+});
+
+test('evaluateTurnGate：B 客气反问在已授权未完项下续推，连续 3 轮后第 4 次只停靠', () => {  const r1 = evaluateTurnGate(baseGateInput());
   assert.equal(r1.action, 'continue');
   assert.equal(r1.consecutiveCount, 1);
   assert.ok(r1.prompt.startsWith(MISSION_GATE_PREFIX));
@@ -510,7 +539,7 @@ test('hasSessionOpenReviewTracking：只认本会话未结案审阅追踪项', (
 
 test('会话主线：普通和设计会话持久化旁车、重启续跑不丢、每轮置顶注入主线卡', async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'session-mission-persist-'));
-  const { manager, perSpawnPrompts } = makeManager(root, () => '本轮正常完成。');
+  const { manager, perSpawnPrompts } = makeManager(root, () => '本轮正常完成。\n{"endpointStatus":"done"}');
   t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
 
   const expected = [];
@@ -563,10 +592,12 @@ test('普通会话回合末门检：A 空口等待触发 gateAuto 续推到 3 �
     '还在等后台结果，等后台通知即可。', // 1 续推 1 回复 → 续推 2
     '仍需等审阅完成，等审阅结果。',     // 2 续推 2 回复 → 续推 3
     '继续等远端流水线，等远端通知。',   // 3 续推 3 回复（count 已 3）→ 只写停靠
-    '主人已发话，正常收尾。',           // 4 主人新轮回复（计数应已重置 0）
+    '主人已发话，正常收尾。',           // 4 主人新轮回复（此时主线未建，无触发；计数重置 0）
     '测试已绿，要不要继续下一步？',     // 5 主人发话后 → B 续推一次（count=1）
-    '这一步已继续推进完毕。',           // 6 B 自动续推 1 的回复（不反问不等待 → 保持 idle、count=1）
-    '外部回传已消化完毕。',             // 7 外部回传轮（count 重置 0）
+    '这一步已继续推进完毕。',           // 6 B 自动续推 1 的回复（默认续推 → count=2）
+    '外部回传已消化完毕。',             // 7 默认续推 2 的回复（默认续推 → count=3）
+    '好的。',                           // 8 默认续推 3 的回复（count 已 3）→ 只写停靠
+    '外部回传已消化完毕。\n{"endpointStatus":"done"}', // 9 外部回传轮显式声明做完 → 停在 0
   ];
   let replyIndex = 0;
   const { manager, perSpawnPrompts } = makeManager(root, () => replies[replyIndex++] ?? '好的。');
@@ -584,15 +615,15 @@ test('普通会话回合末门检：A 空口等待触发 gateAuto 续推到 3 �
   await waitFor(() => replyIndex === 5 && manager.list({ id })[0]?.status === 'idle');
   assert.equal(manager.sessions.get(id).missionAutoContinue.consecutiveCount, 0);
 
-  // 补上已授权未完主线，B 客气反问触发 1 次（count=1）后停在非反问回复。
+  // 补上已授权未完主线，B 客气反问触发 1 次（count=1），随后默认续推继续推到上限停住（reply 6/7/8 各 +1，count=3 停）。
   await manager.updateMission(id, { goal: '收尾主线', items: [{ text: '剩余提交' }], authorizedScope: '允许提交' });
   await manager.send(id, '请检查提交状态');
-  await waitFor(() => replyIndex === 7 && manager.list({ id })[0]?.status === 'idle');
-  assert.equal(manager.sessions.get(id).missionAutoContinue.consecutiveCount, 1, '门检自身消息不重置计数，B 续推后停在 1');
+  await waitFor(() => replyIndex === 9 && manager.list({ id })[0]?.status === 'idle');
+  assert.equal(manager.sessions.get(id).missionAutoContinue.consecutiveCount, 3, 'B 续推 + 默认续推合计到上限 3');
 
-  // 外部异步回传消息将计数重置为 0。
+  // 外部异步回传消息将计数重置为 0；回复显式声明端点做完 → 不再默认续推，停在 0。
   await manager.send(id, '【PR 审阅结论】外部回传到达');
-  await waitFor(() => replyIndex === 8 && manager.list({ id })[0]?.status === 'idle');
+  await waitFor(() => replyIndex === 10 && manager.list({ id })[0]?.status === 'idle');
   assert.equal(manager.sessions.get(id).missionAutoContinue.consecutiveCount, 0);
 });
 
