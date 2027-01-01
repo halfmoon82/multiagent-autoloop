@@ -5,6 +5,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { installFakeDom, byClass, textOf, walk } from './mobile-dag-ring-fake-dom.test.mjs';
 import { buildDagProgressView } from '../src/overview-progress.mjs';
+import { buildDagRing } from '../src/dag-model.mjs';
+import { slimDagRing } from '../src/dag-service.mjs';
 
 installFakeDom();
 const { renderDagOverview, renderDagDetail, renderDagCapacityStatus, renderDagHistory } = await import('../public/dag-views.mjs');
@@ -12,6 +14,28 @@ const { progressOverview } = await import('../public/progress-view.mjs');
 const { localizedGateSummary } = await import('../public/dag-model.mjs');
 const { setLang } = await import('../public/i18n.mjs');
 
+test('404 fallback preserves official estimates from production aggregated and raw usage', () => {
+  const run = { runId: 'estimate-run', project: '/work/example', planId: 'estimate', status: 'running', nodes: [{ id: 'n1', title: '用户节点' }], publish: { nodes: { n1: { state: 'dev' } } } };
+  const nodeRun = { nodeId: 'n1', status: 'claimed', usage: { input: 1000, output: 100, officialCost: { amount: 0.25 }, billing: { priced: 1 } } };
+  const ring = slimDagRing(buildDagRing(run, [nodeRun]));
+  const listRun = { ...run, mobileSummary: { ring } };
+  const progress = JSON.parse(JSON.stringify(buildDagProgressView(run)));
+  globalThis.localStorage = { setItem() {} };
+  document.documentElement = {};
+  try {
+    for (const lang of ['zh', 'en']) {
+      setLang(lang);
+      for (const view of [renderDagOverview([{ run: listRun, progress }])[0], renderDagDetail({ run: listRun, progress }, { selectedNode: 'n1' })]) {
+        const rendered = textOf(view);
+        assert.match(rendered, /\$0\.25/);
+        assert.doesNotMatch(rendered, /费用未上报|Cost not reported/);
+      }
+    }
+    const rawProgress = JSON.parse(JSON.stringify(progress));
+    rawProgress.nodes[0].usage = nodeRun.usage;
+    assert.match(textOf(renderDagDetail({ run, progress: rawProgress }, { selectedNode: 'n1' })), /\$0\.25/);
+  } finally { setLang('zh'); delete globalThis.localStorage; }
+});
 test('404 fallback localizes structured DAG labels while preserving user text', () => {
   const run = { runId: 'fallback-i18n', project: '/work/example', planId: 'example', status: 'running', nodes: [{ id: 'n1', title: '用户节点', contract: { output: 'User deliverable' } }], publish: { nodes: { n1: { state: 'dev' } } } };
   const progress = JSON.parse(JSON.stringify(buildDagProgressView(run)));

@@ -74,7 +74,10 @@ const translateSentinel = value => (
 );
 const formatStructuredUsage = usage => {
   if (!usage || typeof usage !== 'object') return '';
-  const summed = sumUsage([{ usage }]);
+  const normalized = typeof usage.officialCost === 'number'
+    ? { ...usage, officialCost: { amount: usage.officialCost } }
+    : usage;
+  const summed = sumUsage([{ usage: normalized }]);
   return summed.reported || usage.unreportable || usage.noModel
     ? formatUsage({ ...summed, unreportable: usage.unreportable, noModel: usage.noModel })
     : '';
