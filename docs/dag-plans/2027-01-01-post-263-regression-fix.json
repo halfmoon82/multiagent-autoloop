@@ -1,11 +1,11 @@
 {
   "plan_id": "2027-01-01-post-263-regression-fix",
-  "title": "2.6.3 升级后紧急修复与体验回归迭代",
+  "title": "2.6.3 升级后紧急修复、体验回归与中台空槽即时补位迭代",
   "status": "confirmed",
   "confirmed_on": "2027-01-01",
   "epic_issue": 1631,
   "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1631",
-  "decisionRef": "console-session:aeb56266-dc6d-49fc-80f8-8ba434d1c71c 主人 2027-01-01 拍板 d1/d2、确认更新版对照设计稿（含鸿蒙 DAG 去重）并在界面放行落盘",
+  "decisionRef": "console-session:aeb56266-dc6d-49fc-80f8-8ba434d1c71c 主人 2027-01-01 拍板 d1/d2/d3（将空槽即时补位与消空转合入 #1631）、确认更新版对照设计稿并放行落盘",
   "optionalHighRiskActions": [],
   "design": {
     "manifestPath": "docs/design/2027-01-01-post-263-regression-fix/design-manifest.json",
@@ -82,6 +82,31 @@
       }
     },
     {
+      "id": "slot-refill-pr-parallel-and-edge-sweep",
+      "issue": 1639,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1639",
+      "title": "存量PR规则并行迁移、事件边沿即时补位与交接度量",
+      "depends_on": [],
+      "complexity": "heavy",
+      "contract": {
+        "input": "PRD/Spec 节点 2.4，决策 d3 及 opt-chain 双轮对质收敛条件 F1–F8 / G1–G4",
+        "output": "记录 run 终态/被观测/后续入队/被领取 4 时间点及巡检耗时与请求量；提供状态锁内一次性幂等迁移与成对回滚脚本 scripts/migrate-pr-rule-parallel.mjs；hub-snapshot 回调外单飞子进程边沿补位仅响应已追踪 PR 全终态、撞锁返回机器可读锁忙状态自动重试并保留 */5 兜底；capacity-status 新增并列原因计数 reasonCounts 且连续两次可派空闲才报异常",
+        "error_behavior": "不阻塞快照 precomputing 循环；同 PR 严格串行；cron 与单一 subject 规则不动；首版不做空载短路确保零漏审漏回传；不改 saveRule 清空语义且不随重存覆盖回滚",
+        "acceptance_example": "迁移幂等与成对回滚、快照不死锁、撞锁重试、已追踪 PR 全终态边沿合并、4 时间点度量与并列空槽计数回归测试全绿，npm test 通过",
+        "files": [
+          "src/capacity-status.mjs",
+          "src/pr-review-sweep.mjs",
+          "src/hub-snapshot.mjs",
+          "scripts/pr-review-sweep.mjs",
+          "scripts/migrate-pr-rule-parallel.mjs",
+          "test/capacity-status.test.mjs",
+          "test/pr-review-sweep.test.mjs",
+          "test/hub-snapshot.test.mjs",
+          "test/migrate-pr-rule-parallel.test.mjs"
+        ]
+      }
+    },
+    {
       "id": "artifact-labels-api-and-ui",
       "issue": 1635,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1635",
@@ -91,7 +116,7 @@
       ],
       "complexity": "heavy",
       "contract": {
-        "input": "PRD/Spec 节点 2.4，决策 d2（助手自定义说明 + 自动类型标签兜底），#1614 与已确认设计稿 artifact-labels",
+        "input": "PRD/Spec 节点 2.5，决策 d2（助手自定义说明 + 自动类型标签兜底），#1614 与已确认设计稿 artifact-labels",
         "output": "服务端补齐受控普通会话产物说明登记入口与默认中文类型标签推导；网页/桌面/鸿蒙与手机端产物列表统一展示中文小标签；提供 test/post-263-design-evidence.mjs 采集 artifact-labels 双视口真实界面证据",
         "error_behavior": "显式登记严格校验会话归属、3层工作区安全路径边界与纯文本标签长度；越界路径或非法来源拒绝登记；不破坏已有预览/下载与缺失提示",
         "acceptance_example": "API 登记/越界拦截/自动兜底单测、浏览器产物页测试与 design verifier artifact-labels 通过，npm test 与 npm run test:browser 全绿",
@@ -123,7 +148,7 @@
       ],
       "complexity": "heavy",
       "contract": {
-        "input": "PRD/Spec 节点 2.5，#1626、鸿蒙版 DAG 页去重需求与已确认设计稿 session-create-dialog / harmony-dag-capacity",
+        "input": "PRD/Spec 节点 2.6，#1626、鸿蒙版 DAG 页去重需求与已确认设计稿 session-create-dialog / harmony-dag-capacity",
         "output": "public/app.mjs 拆分创建与刷新错误边界、识别 SESSION_CREATE_UNCERTAIN/502/超时自动刷新核对并更新冲突文案；鸿蒙端补齐不确定态识别与 30s 超时；鸿蒙 DAG 页隐藏重复调度状态卡片并保留总览页与网页版行为；扩展设计证据脚本覆盖两处表面",
         "error_behavior": "创建成功但刷新失败仍关闭弹窗不误报未建成；结果未确认且刷新未见新会话时显示中性核对提示；保留普通网页版 DAG 调度状态与全部已有交互",
         "acceptance_example": "模拟 SESSION_CREATE_UNCERTAIN 自动切入、POST 成功刷新报错仍关窗、冲突文案断言、鸿蒙壳契约测试、鸿蒙 DAG 去重与设计证据校验通过，npm test / test:browser / desktop test 全绿",
@@ -146,23 +171,53 @@
       }
     },
     {
+      "id": "dag-immediate-wake-and-idle-backoff",
+      "issue": 1640,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1640",
+      "title": "DAG 全入口合并即时唤醒、补丁合入定向核对与空载安全退避",
+      "depends_on": [
+        "artifact-labels-api-and-ui",
+        "slot-refill-pr-parallel-and-edge-sweep"
+      ],
+      "complexity": "heavy",
+      "contract": {
+        "input": "PRD/Spec 节点 2.7，决策 d3 及 opt-chain 对质收敛条件 G5 / G6",
+        "output": "在 server.mjs（create/cancel/revive）、mobile-write.mjs 与 dag-stall.mjs 自动复活补齐合并即时唤醒；PR 巡检核实 MERGED 后按仓库和 PR 号匹配活跃等待补丁并发出一次性定向核对信号（tick 内消费并校验 reviewedHeadSha 与主干合入）；dag-runtime 仅在无活跃根链且无投递对账/终态收尾重试待办时拉长空载退避间隔",
+        "error_behavior": "绝不绕过 reviewedHeadSha 与主干合入直接复活节点；不在外部改写 checkedAt 避免被 persist 覆盖；存在待对账或终态收尾任务时不进入空载退避；高频并发唤醒合并去重不放大远端刷新",
+        "acceptance_example": "多入口合并唤醒、补丁合入定向核对与 reviewedHeadSha 拦截反例、空载退避及有待办不退避反例回归测试通过，npm test 全绿",
+        "files": [
+          "src/dag-runtime.mjs",
+          "src/dag-controller.mjs",
+          "src/dag-stall.mjs",
+          "src/mobile-write.mjs",
+          "src/server.mjs",
+          "test/dag-runtime.test.mjs",
+          "test/dag-controller.test.mjs",
+          "test/dag-stall.test.mjs",
+          "test/mobile-dag-actions.test.mjs"
+        ]
+      }
+    },
+    {
       "id": "integration-review",
       "issue": 1637,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1637",
-      "title": "2.6.3 升级后紧急修复全链独立只读整合审阅",
+      "title": "2.6.3 升级后紧急修复与空槽补位全链独立只读整合审阅",
       "depends_on": [
         "turn-gate-and-session-reliability",
         "worker-permission-fixes",
         "context-isolation-and-upgrade-paths",
+        "slot-refill-pr-parallel-and-edge-sweep",
         "artifact-labels-api-and-ui",
-        "session-create-and-harmony-dag-ui"
+        "session-create-and-harmony-dag-ui",
+        "dag-immediate-wake-and-idle-backoff"
       ],
       "complexity": "heavy",
       "integration_review": true,
       "read_only": true,
       "contract": {
-        "input": "全部 5 个业务节点交付 PR、审阅记录、已确认设计基线与 PRD/Spec 全部验收标准",
-        "output": "独立只读审查主线防停摆、权限安全底线、跨项目隔离、升级路径对齐、全端产物中文标签、新建会话核对与鸿蒙 DAG 去重，并核对 #1381/#1499 既有主线修复关单依据",
+        "input": "全部 7 个业务节点交付 PR、审阅记录、已确认设计基线与 PRD/Spec 全部验收标准",
+        "output": "独立只读审查主线防停摆、权限安全底线、跨项目隔离、升级路径对齐、全端产物中文标签、新建会话核对、鸿蒙 DAG 去重与空槽即时补位/消空转 5 步收敛条件，并核对 #1381/#1499 既有主线修复关单依据",
         "error_behavior": "P0–P2 问题直接阻断并退回对应节点；未真机验证的鸿蒙项如实标注；不部署不改真实规则",
         "acceptance_example": "npm test、npm run test:browser、npm --prefix desktop test 全部通过，设计基线 3 处表面证据核验通过，P0–P2 清零",
         "files": []
