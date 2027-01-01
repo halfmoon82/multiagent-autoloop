@@ -531,11 +531,20 @@ export function sessionCompactHost({ use = '', antigravity = false, platformLabe
  * Claude 会话 session/new 的 _meta：~/.claude/settings.json 的 env 优先级高于进程 env，
  * 所以 billion-context wiring 的代理地址要放进 --settings 层（高于 user settings），否则仍直连旧中转。
  */
+/** 只读 ~/.claude/settings.json 的 env（不存在/损坏就当没有）；给 Claude 接线取用户实际中转地址。 */
+export function readClaudeSettingsEnv(userHome = null) {
+  try {
+    const file = path.join(userHome || process.env.HOME || homedir(), '.claude', 'settings.json');
+    const env = JSON.parse(readFileSync(file, 'utf8'))?.env;
+    return env && typeof env === 'object' && !Array.isArray(env) ? env : {};
+  } catch { return {}; }
+}
+
 export function buildClaudeNativeMeta({ use = '', nativeGuard = null, wired = false, baseUrl = '' } = {}) {
   if (use !== 'claude') return {};
   const claudeSettings = {
     ...(nativeGuard ? { disableAllHooks: false, hooks: nativeGuard.hooks } : {}),
-    ...(wired && typeof baseUrl === 'string' && baseUrl ? { env: { ANTHROPIC_BASE_URL: baseUrl } } : {}),
+    ...(wired && typeof baseUrl === 'string' && baseUrl.trim() ? { env: { ANTHROPIC_BASE_URL: baseUrl.trim() } } : {}),
   };
   return {
     _meta: { claudeCode: {
@@ -1601,6 +1610,14 @@ export class SchedulingSessionManager {
       } catch (error) {
         this.startingAcpSessions.delete(sessionRecordId);
         throw new SchedulingSessionError(`无法准备会话专用 CODEX_HOME：${safeMessage(error)}`, { status: 500 });
+      }
+    }
+    // Claude Code 的 ~/.claude/settings.json env 优先级高于进程 env：先把其中的 ANTHROPIC_BASE_URL 作为接线基准上游，
+    // 否则 wiring 在 process.env 没有该值时回退 api.anthropic.com，--settings 层会把用户的中转改道（复审 F1）。
+    if (use === 'claude' && !String(env.ANTHROPIC_BASE_URL || '').trim()) {
+      const claudeSettingsEnv = readClaudeSettingsEnv(this.userHome);
+      if (typeof claudeSettingsEnv.ANTHROPIC_BASE_URL === 'string' && claudeSettingsEnv.ANTHROPIC_BASE_URL.trim()) {
+        env = { ...env, ANTHROPIC_BASE_URL: claudeSettingsEnv.ANTHROPIC_BASE_URL.trim() };
       }
     }
     // billion-context 接线：代理健康才注入代理环境变量；未就绪/异常一律降级原样直连，不阻塞启动（Spec §4.2）。
