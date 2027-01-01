@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "designDigest": "78da7f261f4fee16e4bd16b8f56020fc37d3a4b7bcfcb243b8ccdea0dee5cfd7",
+  "confirmedAt": "2027-01-01T07:33:32.000Z",
+  "confirmedBy": "主人",
+  "decisionRef": "console-session:aeb56266-dc6d-49fc-80f8-8ba434d1c71c 主人 2027-01-01 确认对照设计稿（含鸿蒙 DAG 去重页）并在界面放行计划",
+  "note": "批准设计稿展示的三处现有界面改动范围（产物中文标签、新建/替换会话冲突与不确定态、鸿蒙版 DAG 页去除重复调度状态）；实际界面与交互按节点合同验证。"
+}
