@@ -594,6 +594,7 @@ export class ConsoleWorkerRequests {
     const requestedCwdMissing = typeof body.cwd !== 'string' || !path.isAbsolute(body.cwd) || !existsSync(path.join(body.cwd, '.git'));
     if (body.resume && (priorWorkspaceGone || prior?.resumeInvalidated || (!prior?.reply && requestedCwdMissing))) {
       const rejectMsg = 'resume or receipt repair requires a completed matching worker request';
+      if (prior) prior.resumeInvalidated = true;
       recordWorkerFailureTrack(config.root, requestIdentity(body.resume), {
         recoveryFailure: { reason: rejectMsg, at: new Date().toISOString(), requestId: id },
         invalidateContinuation: true,
@@ -705,6 +706,7 @@ export class ConsoleWorkerRequests {
       }
       if (!repair && !resumeSession) {
         const rejectMsg = 'resume session is unavailable';
+        if (prior) prior.resumeInvalidated = true;
         recordWorkerFailureTrack(config.root, requestIdentity(body.resume), {
           recoveryFailure: { reason: rejectMsg, at: new Date().toISOString(), requestId: id },
           invalidateContinuation: true,
@@ -773,8 +775,10 @@ export class ConsoleWorkerRequests {
       .then(session => { entry.session = session; return session; })
       .catch(error => {
         const message = String(error?.message ?? error);
-        if (body.resume && !entry.coldHandoff && /ACP 不支持恢复原会话|session\/load|loadSession|(?:session|conversation|thread).*(?:not found|does not exist|expired|unavailable|invalid)|no\s+(?:session|conversation|thread|rollout)\b.*\bfound|(?:failed|unable)\s+to\s+(?:load|resume|restore)\s+(?:session|conversation|thread|rollout)|method not found|resource not found|unknown session|invalid session/i.test(message)) {
+        if (body.resume && !entry.coldHandoff && /ACP 不支持恢复原会话|session\/load|loadSession|(?:session|conversation|thread|rollout).*(?:not found|does not exist|expired|unavailable|invalid)|no\s+(?:session|conversation|thread|rollout)\b.*\bfound|(?:failed|unable)\s+to\s+(?:load|resume|restore)\s+(?:session|conversation|thread|rollout)|method not found|resource not found|unknown session|invalid session/i.test(message)) {
           const rejectMsg = `resume or receipt repair requires a completed matching worker request (${message})`;
+          // 同步失活内存缓存与磁盘档案：同进程内后续重试不再读到未失活的内存条目而重复拉起 ACP。
+          if (prior) prior.resumeInvalidated = true;
           recordWorkerFailureTrack(config.root, requestIdentity(body.resume), {
             recoveryFailure: { reason: rejectMsg, at: new Date().toISOString(), requestId: id },
             invalidateContinuation: true,
@@ -803,7 +807,8 @@ export class ConsoleWorkerRequests {
       ?.replace(/(\S)([ \t]*```agent-autoloop[ \t]*\r?\n)/g, '$1\n$2');
     if (current?.status !== 'idle' || current.stopReason !== 'end_turn' || current.hasPendingPermissions || current.pendingPermissions?.length || !rawText?.trim()) throw new Error('worker ended without a completed text response');
     const stripLabel = entry.scheduling === true ? '调度轮' : (entry.prChain === true ? 'PR 审阅/返工轮' : null);
-    const text = stripLabel ? stripSchedulingTimersFromReceipt(rawText, { label: stripLabel }) : rawText;
+    const cleanedRawText = stripAcpCompressionFailureNoise(rawText);
+    const text = stripLabel ? stripSchedulingTimersFromReceipt(cleanedRawText, { label: stripLabel }) : cleanedRawText;
     // 所有完成的 worker 请求都落续接档案（不止调度轮）：控制台重启后 card.answered 投递、裸 resume 与回执修复才能恢复（#707/#708）。
     // shortcut: 档案只增不清，量随 worker 请求数增长；单文件 <10KB，积压成问题时再加清理。
     if (entry.root && entry.session?.sessionId) {
@@ -813,7 +818,12 @@ export class ConsoleWorkerRequests {
       const completedAt = new Date(this.now()).toISOString();
       const roundMessages = (Array.isArray(current.messages) ? current.messages : [])
         .filter(m => (m?.role === 'user' || m?.role === 'agent') && typeof m.text === 'string' && m.text.trim())
-        .map(m => ({ role: m.role, text: m.text.slice(0, 2_000) }));
+        // 仅对 agent 消息在 2000 字截断前剥离 ACP 压缩失败噪声：避免超长噪声前缀挤丢真实结论，不误伤 user 原文（复审 P2-3）。
+        .map(m => {
+          const cleaned = (m.role === 'agent' ? stripAcpCompressionFailureNoise(m.text) : m.text).trim();
+          return cleaned ? { role: m.role, text: cleaned.slice(0, 2_000) } : null;
+        })
+        .filter(Boolean);
       const recentRounds = [...(entry.priorRecentRounds || []), ...roundMessages].slice(-3);
       const contextTokens = contextTokensOf(current);
       const originPrompt = entry.originPrompt ?? null;

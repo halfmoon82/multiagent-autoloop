@@ -464,7 +464,12 @@ const isCodeBuddyLaunch = (use, launch) => use === 'acp'
   && (/^codebuddy(?:\.exe)?$/i.test(path.basename(launch?.command?.[0] || '')) || /workbuddy|codebuddy/i.test(`${launch?.platform || ''} ${launch?.label || ''}`));
 
 function formatSessionOpenError(error, { use = 'codex', launch = null } = {}) {
-  const base = safeMessage(error);
+  // 上游 JSON-RPC 错误可能只给通用 "Internal error"，细节在 error.data.details（如 "no rollout found"）：
+  // 先脱敏再压成单行透出，既不泄露凭据，也让下游不可续接判定（resumeInvalidated 正则）能命中真实原因。
+  const baseMessage = safeMessage(error);
+  const rawDetail = typeof error?.data?.details === 'string' ? error.data.details.trim() : '';
+  const detail = rawDetail ? redactTitle(rawDetail).replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300) : '';
+  const base = detail && !baseMessage.includes(detail) ? `${baseMessage}（${detail}）` : baseMessage;
   const isAuth = error?.data?.category === 'auth' || authenticationFailure(base);
   if (!isAuth) return base;
   if (isCodeBuddyLaunch(use, launch)) return `${base}（WorkBuddy/CodeBuddy 尚未登录或凭据文件无法读取：请先在不受沙盒限制的系统原生终端运行 codebuddy 并执行 /login 完成扫码登录；若已登录仍报此错，请勿在 WorkBuddy 沙盒或受限权限壳内启动控制台）`;
