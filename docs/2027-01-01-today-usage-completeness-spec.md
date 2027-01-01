@@ -1,6 +1,6 @@
-# 技术规格 Spec：总览今日统计纳入直连会话、根治轮次数据缺失与 `hub.db` 只读连接单例化
+# 技术规格 Spec：今日统计补齐、`hub.db` 只读单例与禁发纯 notice 进决策卡
 
-- **状态**：已确认（2027-01-01，已吸收独立只读计划审阅 P0-2 / P1-4 / P2-3 / P2-5 修补并纳入 `#1648` `hub.db` 共享只读单例）
+- **状态**：已确认（2027-01-01，已含 `#1648` `hub.db` 共享单例与 `#1652` 禁发纯 notice 进决策卡）
 - **Plan ID**：`2027-01-01-today-usage-completeness`
 - **Epic Issue**：[#1643](https://github.com/halfmoon82/multiagent-autoloop/issues/1643)
 - **对应 PRD**：[2027-01-01-today-usage-completeness-prd.md](./2027-01-01-today-usage-completeness-prd.md)
@@ -8,15 +8,16 @@
 
 ## 1. 节点拓扑与写范围隔离（纯后端 · 零 UI 改动）
 
-拆分为 **4 个高内聚业务节点 + 1 个只读整合审阅节点**，同波次写范围 100% 零交集：
+拆分为 **5 个高内聚业务节点 + 1 个只读整合审阅节点**，同波次写范围 100% 零交集：
 
 | 波次 | 节点 ID | Issue | 依赖 | 核心写范围 |
 | --- | --- | --- | --- | --- |
 | wave-0 | `usage-no-model-and-platform-capture` | #1644 | 无 | `src/hub-acp-worker.mjs`, `src/console-acp-worker.mjs`, `src/hub-acp-usage.mjs`, `src/provider-usage.mjs`, `src/chain-usage.mjs`, `src/opt-chain.mjs`, `test/usage-receipt-pipeline.test.mjs`, `test/provider-usage-pipeline.test.mjs`, `test/chain-usage.test.mjs` |
 | wave-0 | `direct-session-ledger-and-subscription-policy` | #1645 | 无 | `src/scheduling-session.mjs`, `src/official-cost.mjs`, `test/scheduling-session.test.mjs`, `test/official-cost.test.mjs`, `test/billing-label.test.mjs` |
 | wave-1 | `today-settlement-merge-and-backfill` | #1641 | `usage-no-model-and-platform-capture`, `direct-session-ledger-and-subscription-policy` | `src/usage-settlement.mjs`, `src/project-usage.mjs`, `src/server.mjs`, `test/usage-settlement-accuracy.test.mjs`, `test/project-usage.test.mjs`, `test/state.test.mjs` |
+| wave-1 | `block-non-decision-notice-cards` | #1652 | `usage-no-model-and-platform-capture` | `src/card-router.mjs`, `src/card-routing.mjs`, `src/card-quality.mjs`, `src/card-closeout.mjs`, `src/console-acp-worker.mjs`, `test/card-router.test.mjs`, `test/card-routing-selfheal.test.mjs`, `test/card-quality.test.mjs`, `test/worker-receipt-boundary.test.mjs` |
 | wave-2 | `shared-hub-db-readonly-pool` | #1648 | `today-settlement-merge-and-backfill` | `src/hub-usage-db.mjs`, `src/hub-scheduling-session.mjs`, `src/notifier.mjs`, `src/dag-runtime.mjs`, `src/chain-usage.mjs`, `src/usage-settlement.mjs`, `src/server.mjs`, `scripts/pr-review-sweep.mjs`, `test/hub-usage-db.test.mjs`, `test/hub-scheduling-session.test.mjs`, `test/notifier.test.mjs`, `test/dag-runtime.test.mjs`, `test/hub-state-readers-guard.test.mjs` |
-| wave-3 | `integration-review` | #1646 | 全部 4 个业务节点 | `[]`（只读） |
+| wave-3 | `integration-review` | #1646 | 全部 5 个业务节点 | `[]`（只读） |
 
 ## 2. 分节点技术规格
 
@@ -48,7 +49,16 @@
    - 按 `d4` 口径将**轮次计数（`doneToday`）、Token（`input + output`）、实报费用与套餐内标注**并入总览与按项目今日统计；**默认主机时区路径（未显式传 `timeZone` 时）同样叠加直连会话今日轮次到 `totals.doneToday`**（兼容空运行目录静态测试）；
    - `src/server.mjs` 将 `usage-requests.jsonl` 的文件签名（`ino:size:mtimeMs`）纳入 `/api/state` 与 `/api/project-usage` 预计算缓存失效键，确保直连会话刚结束时即使 Hub `state.seq` 未变也能立即反映最新统计，零前端版式改动。
 
-### 2.4 `shared-hub-db-readonly-pool`（#1648，wave-2）
+### 2.4 `block-non-decision-notice-cards`（#1652，wave-1）
+
+1. **回执源头禁发纯 `notice` 进 Hub 决策卡（`src/console-acp-worker.mjs`）**：
+   - 更新调度与后台 worker 回执提示词：严禁使用 `notice` 发中台卡片，普通通知、进度与需跟踪工程异常一律走会话正文或调度事件；
+   - 在回执出口增加结构化过滤守卫：任何 `notice`（或无 ≥2 个真实选项且不含明确凭据/密钥/人工授权请求的回执卡片项）不得写入 Hub 卡片表，剥离并保留原文到会话输出/事件留痕，避免静默丢信息。
+2. **卡片路由与收口硬拦截（`src/card-router.mjs`、`src/card-routing.mjs`、`src/card-quality.mjs`、`src/card-closeout.mjs`）**：
+   - 泛化替换极窄的 `isSchedulingProgressNotice` 正则：凡 `kind === 'notice'` 且 `realDecisionOptions(card).length < 2`、且不属于明确凭据/密钥/真机操作授权或系统兜底呈报（`fallbackPresented`）的纯通知卡片，统一判定转调度/自动收口归档，严禁进入「待我处理」决策卡列表与人工通知；
+   - 保持真正 ≥2 选项的决策卡与凭据/真机硬门禁正常送达主人，绝不误吞真实人工阻塞。
+
+### 2.5 `shared-hub-db-readonly-pool`（#1648，wave-2）
 
 1. **按规范化路径共享只读 `DatabaseSync` 单例池**：
    - 在 `src/hub-usage-db.mjs` 实现按规范化绝对路径（`realpath` 回退 `path.resolve`）复用的只读连接池，导出 `getSharedHubDb(root, opts)`、`closeSharedHubDb(root, opts)`、`closeAllSharedHubDbs()`；
@@ -61,6 +71,6 @@
    - `src/server.mjs`（`localRunReaders` 与 `hubCardReaders`）：复用共享单例，在 `server.on('close', ...)` 清理对应 root 缓存与关闭句柄（防止测试与重启残留句柄泄漏）；
    - `scripts/pr-review-sweep.mjs`：进程退出 `finally` 显式关闭只读连接。
 
-### 2.5 `integration-review`（#1646，wave-3，只读）
+### 2.6 `integration-review`（#1646，wave-3，只读）
 
-- 独立只读审查全部 4 个业务节点 PR：核查去重与脱敏不变量、无模型零误报（且不误杀 `opt-chain-stage-*`）、4 MiB 轮转不丢账、默认时区 `doneToday` 生效与缓存即时失效、套餐不折算官价且不破坏按量付费官价契约，以及 `hub.db` 共享只读单例收敛、文件替换自动重开与全部未关闭路径清理，运行 `npm test` 与 `npm run test:browser`，确认 P0–P2 清零。
+- 独立只读审查全部 5 个业务节点 PR：核查去重与脱敏不变量、无模型零误报（且不误杀 `opt-chain-stage-*`）、4 MiB 轮转不丢账、默认时区 `doneToday` 生效与缓存即时失效、套餐不折算官价且不破坏按量付费官价契约、`hub.db` 共享只读单例收敛与全部未关闭路径清理，以及无选项无决策要求 `notice` 在源头与路由两道硬拦截且不误吞真决策/凭据硬门禁，运行 `npm test` 与 `npm run test:browser`，确认 P0–P2 清零。
