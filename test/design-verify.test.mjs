@@ -46,6 +46,34 @@ test('design verifier runs in a sanitized child process and binds server identit
   }
 });
 
+test('design verifier child process inherits proxy env so npm ci can reach the registry', async () => {
+  const { project } = makeRepo();
+  mkdirSync(path.dirname(path.join(project, verifierPath)), { recursive: true });
+  const approved = `import { mkdirSync, writeFileSync } from 'node:fs';\nimport path from 'node:path';\nexport async function verify({ evidenceDir }) {\n  const proxy = process.env.HTTPS_PROXY === 'http://127.0.0.1:7897' && process.env.HTTP_PROXY === 'http://127.0.0.1:7897' && process.env.NO_PROXY === 'localhost' && process.env.https_proxy === 'http://127.0.0.1:7897';\n  mkdirSync(evidenceDir, { recursive: true });\n  const capture = path.join(evidenceDir, 'overview-1440x900-normal.png');\n  writeFileSync(capture, 'approved-normal');\n  return { ok: proxy, checks: [{ id: 'proxy', ok: proxy }], captures: [{ surfaceId: 'overview', viewport: '1440x900', state: 'normal', path: capture }] };\n}\n`;
+  writeFileSync(path.join(project, verifierPath), approved);
+  sh(project, 'add', verifierPath); sh(project, 'commit', '-qm', 'approved verifier with proxy check');
+  const commit = sh(project, 'rev-parse', 'HEAD');
+  const designBaseline = {
+    designDigest: 'a'.repeat(64), manifestPath: 'docs/design/demo/design-manifest.json',
+    manifest: { schema: 1, designId: 'demo', verifierPath, artifacts: [{ path: verifierPath, sha256: sha256(approved) }], surfaces: [{ id: 'overview', route: '/', viewports: ['1440x900'], states: ['normal'], interactions: [], referencePaths: [] }] },
+    readOnlyPaths: [verifierPath],
+  };
+  const contract = { surfaceIds: ['overview'], states: ['normal'], interactions: [] };
+  const evidenceDir = mkdtempSync(path.join(tmpdir(), 'design-verify-proxy-'));
+  const previous = { HTTP_PROXY: process.env.HTTP_PROXY, HTTPS_PROXY: process.env.HTTPS_PROXY, NO_PROXY: process.env.NO_PROXY, https_proxy: process.env.https_proxy };
+  process.env.HTTP_PROXY = 'http://127.0.0.1:7897'; process.env.HTTPS_PROXY = 'http://127.0.0.1:7897'; process.env.NO_PROXY = 'localhost'; process.env.https_proxy = 'http://127.0.0.1:7897';
+  try {
+    const result = await verifyDesignModule({
+      nodeId: 'ui', worktree: project, project, git: defaultGit,
+      commit, designBaseline, contract, evidenceDir,
+    });
+    assert.equal(result.ok, true, JSON.stringify(result.evidence));
+    assert.equal(result.evidence.verifierOk, true);
+  } finally {
+    for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
+});
+
 test('a worker-committed verifier with a different hash is rejected before import', async () => {
   const f = makeVerifierProject();
   const attacker = `export async function verify() { return { ok: true, checks: [{ id: 'attacker', ok: true }] }; }\n`;

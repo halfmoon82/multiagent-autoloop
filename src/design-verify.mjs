@@ -251,6 +251,20 @@ async function executeVerifier({ source, execRoot, spec, exportKind, payload, ch
   } finally { rmSync(execDir, { recursive: true, force: true }); }
 }
 
+// 代理环境变量必须透传给 verifier 子进程：临时 HOME 下没有 ~/.npmrc，丢掉代理后
+// executeVerifier 的 npm ci 访问 registry 会 ECONNRESET，主 verifier 永远起不来
+// （2027-01-01 设计验证死循环事故）。大小写两种写法都透传，npm 两边都认。
+const PROXY_ENV_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'all_proxy'];
+
+function verifierChildEnv(childHome, env = process.env) {
+  const childEnv = { PATH: env.PATH || '/usr/bin:/bin', HOME: childHome, TMPDIR: tmpdir(), NODE_OPTIONS: '', GIT_TERMINAL_PROMPT: '0' };
+  for (const key of PROXY_ENV_KEYS) {
+    const value = env[key];
+    if (typeof value === 'string' && value.trim()) childEnv[key] = value;
+  }
+  return childEnv;
+}
+
 async function runDesignVerification({ nodeId, project, commit, designBaseline, contract, evidenceDir, timeoutMs = CHILD_TIMEOUT_MS, smoke = false, depsCache = null } = {}) {
   if (!String(project ?? '').trim()) throw new DesignVerifyError('设计 verifier 需要 project');
   if (!String(commit ?? '').trim()) throw new DesignVerifyError('设计 verifier 需要 commit');
@@ -261,7 +275,7 @@ async function runDesignVerification({ nodeId, project, commit, designBaseline, 
   const worktrees = path.join(project, '.worktrees'); mkdirSync(worktrees, { recursive: true });
   const source = mkdtempSync(path.join(worktrees, 'design-verify-'));
   const childHome = mkdtempSync(path.join(tmpdir(), 'design-verify-home-'));
-  const childEnv = { PATH: process.env.PATH || '/usr/bin:/bin', HOME: childHome, TMPDIR: tmpdir(), NODE_OPTIONS: '', GIT_TERMINAL_PROMPT: '0' };
+  const childEnv = verifierChildEnv(childHome);
   const safeGit = createGitRunner({ env: childEnv });
   try {
     await safeGit(project, ['worktree', 'add', '--no-checkout', '--detach', source, commit]);
