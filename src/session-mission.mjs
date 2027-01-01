@@ -152,6 +152,9 @@ export function evaluateTurnGate(input = {}) {
   } else if (hasOpenAuthorizedWork && POLITE_CONTINUE_RE.test(reply)) {
     gateKind = 'B';
   } else if (hasOpenAuthorizedWork) {
+    // 已登记外部等待（审阅追踪/外部回传/定时器）时陈述式收尾不默认续推：真实回传到达后会自然唤醒，
+    // 续推只会与回传赛跑、连推多轮空转（#1620 复审 P2）。
+    if (input.hasOpenReviewTracking || input.hasExternalWake || input.hasScheduledTimer) return skip('external-wait-registered');
     // #1620 决策 d1：默认续推——陈述式收尾等任何非硬卡点收尾，只要主线有已授权未完成项就继续推进，
     // 不再依赖措辞正则命中；上限与重置逻辑与 A/B 一致。
     gateKind = 'default';

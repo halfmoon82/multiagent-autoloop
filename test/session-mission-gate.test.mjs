@@ -470,6 +470,17 @@ test('#1620 陈述式收尾（非措辞正则）在已授权未完主线且无�
   assert.equal(evaluateTurnGate(baseGateInput({ reply: declarative, mission: sampleMission({ items: [{ id: 'a', text: '完成', done: true }] }) })).action, 'skip');
 });
 
+test('#1620 复审 P2：已登记外部等待（审阅追踪/外部回传/定时器）时陈述式收尾不默认续推', () => {
+  const declarative = '测试已绿，本轮到此。';
+  for (const [flag, label] of [['hasOpenReviewTracking', '审阅追踪'], ['hasExternalWake', '外部回传'], ['hasScheduledTimer', '定时器']]) {
+    const result = evaluateTurnGate(baseGateInput({ reply: declarative, [flag]: true }));
+    assert.equal(result.action, 'skip', `${label}已登记时应跳过默认续推`);
+    assert.equal(result.reason, 'external-wait-registered');
+  }
+  // 三项都未登记时仍默认续推（既有行为不回退）
+  assert.equal(evaluateTurnGate(baseGateInput({ reply: declarative })).reason, 'default-continue');
+});
+
 test('evaluateTurnGate：B 客气反问在已授权未完项下续推，连续 3 轮后第 4 次只停靠', () => {  const r1 = evaluateTurnGate(baseGateInput());
   assert.equal(r1.action, 'continue');
   assert.equal(r1.consecutiveCount, 1);
