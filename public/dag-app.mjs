@@ -271,6 +271,13 @@ export function initDag({ api, notify, showView, getProjects, getOverviewContext
       renderAuth();
     }
   });
+  onLangChange(() => {
+    const select = $('authorize-project');
+    if (select) delete select.dataset.key;
+    syncProjects();
+    renderAuth();
+    renderAll();
+  });
   renderAuth(); renderAll();
   return { refreshDag, openSerialDetail, openRun, ensureSelectedDetail };
 }

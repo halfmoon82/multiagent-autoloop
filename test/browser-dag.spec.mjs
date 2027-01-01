@@ -118,6 +118,11 @@ try {
   await page.locator('#authorize-plan').fill('plan-one');
   await page.getByRole('button', { name: '读取计划与预检' }).click();
   await page.locator('[data-auth-repo]').waitFor();
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+  assert.equal(await page.locator('#authorize-project option').first().textContent(), 'Select target repository');
+  assert.equal(await page.locator('#authorize-project').inputValue(), project);
+  assert.match(await page.locator('#authorize-body').textContent(), /nodes|authorization/i);
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
   assert.equal(await page.locator('[data-auth-repo]').innerText(), project);
   assert.equal(await page.locator('[data-auth-node]').count(), 4);
   assert.match(await page.locator('[data-auth-node="a"]').innerText(), /src\/a\.mjs/);
@@ -136,6 +141,9 @@ try {
   assert.equal(await page.locator('#authorize-button').isEnabled(), true);
   await page.locator('#authorize-button').click();
   await page.locator('#dag-detail .dag-detail').waitFor();
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+  assert.match(await page.locator('#dag-detail').textContent(), /Node|Wave|Status/);
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
   assert.equal(await page.locator('.navigation .nav-item.active').count(), 0, '情境屏幕不点亮任何主导航项');
   assert.equal(hub.requests.some(r => r.url.includes('/v1/runs')), false, '创建 DAG 不触碰 Hub 旧通道');
   const runs = store.listRuns(); assert.equal(runs.length, 1);

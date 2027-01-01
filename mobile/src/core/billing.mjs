@@ -138,7 +138,7 @@ export function billingLabel(usage, raw = usage?.cost, translate = originalText)
   const hasEstimate = Boolean(counts.priced && Number.isFinite(amount));
   const parts = hasRaw ? [translate('实报 ${0}', raw.toFixed(2))] : [];
   if (hasEstimate) {
-    const basis = estimate?.sources?.map(row => [row.source, row.priceDate].filter(Boolean).join(' ')).join('、');
+    const basis = estimate?.sources?.map(row => [row.source, row.priceDate].filter(Boolean).join(' ')).join(translate('、'));
     parts.push(translate('官价估算 ${0}', amount.toFixed(2)) + (basis ? translate('（{0}）', basis) : ''));
   }
   if (counts.subscription) parts.push(translate('套餐用量 · 费用不按量上报'));

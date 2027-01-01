@@ -31,6 +31,13 @@ test('mobile billing labels can translate fixed text while retaining model names
   const usage = { billing: { subscription: 1, unavailable: 1, unpricedReasons: ['模型别名 用户模型 无官价'] } };
   assert.equal(billingLabel(usage, 1.25, translate), 'Reported $1.25 · Subscription usage · Cost not reported by usage · 1 runs could not be estimated (No list price for model alias 用户模型), actual cost is higher');
 });
+
+test('billing estimate joins provider evidence using the selected language', () => {
+  const usage = { billing: { priced: 1 }, officialCost: { amount: 0.12, sources: [{ source: 'Provider A', priceDate: '2026-01-01' }, { source: 'Provider B' }] } };
+  const translate = (key, ...args) => (key === '、' ? ', ' : key).replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)]));
+  assert.match(billingLabel(usage, undefined, translate), /Provider A 2026-01-01, Provider B/);
+  assert.match(billingLabel(usage), /Provider A 2026-01-01、Provider B/);
+});
 import * as webSections from '../public/status-sections.mjs';
 import * as webDag from '../public/dag-model.mjs';
 import * as mobileDag from '../mobile/src/features/dag-ring/usage.mjs';

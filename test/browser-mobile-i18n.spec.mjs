@@ -257,8 +257,10 @@ try {
   });
   await englishPage.goto(`${url}/mobile/`);
   await englishPage.waitForFunction(() => Boolean(window.AutoloopHooks));
+  // atomic-ok: dispatches a window event without locating a replaceable element.
   await englishPage.evaluate(() => window.dispatchEvent(new CustomEvent('autoloop:secure-storage-error')));
   assert.equal(await englishPage.textContent('#bind-status'), 'Secure storage is unavailable. Scan the QR code to bind again.');
+  // atomic-ok: dispatches a window event without locating a replaceable element.
   await englishPage.evaluate(() => window.dispatchEvent(new CustomEvent('autoloop:secure-storage-error', { detail: { message: '用户原始错误' } })));
   assert.equal(await englishPage.textContent('#bind-status'), '用户原始错误');
   await englishPage.fill('#bind-payload', await officialMobilePayload(englishPage, deviceAuth.createBinding().qrPayload));
