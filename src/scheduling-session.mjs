@@ -26,7 +26,7 @@ import { compareArtifacts, listExplicitSessionArtifacts, readArtifact, resolveDo
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { PONYTAIL_DEV_PROMPT, PONYTAIL_DESIGN_PROMPT, CONTEXT_ECONOMY_PROMPT } from './ponytail-guide.mjs';
-import { findLegacyCodexHome, prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
+import { findLegacyCodexHome, migrateUserCodexSessions, prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
 import { applyCodexHomeConfig } from './plugins/billion-context/codex.mjs';
 import { buildDirectEnv } from './plugins/billion-context/wiring.mjs';
 import { HubSchedulingSessionAdapter, HubSchedulingError, HUB_SCHEDULING_AGENT_LABEL, HUB_RECONCILE_INTERVAL_MS, schedulingSubject, schedulingEventId, mapHubStateToStatus, numericEventId, readHubRun, hubEventBlockedReason, queuedActivityText, isHubSessionClosedOnDisk } from './hub-scheduling-session.mjs';
@@ -1604,6 +1604,12 @@ export class SchedulingSessionManager {
         const targetDir = legacyHome || (hasWiring ? path.join(this.codexHomeDir, `session-${sessionRecordId}`)
           : launch?.model ? path.join(this.codexHomeDir, 'model-' + createHash('sha256').update(launch.model).digest('hex').slice(0, 24)) : this.codexHomeDir);
         const resolvedUserCodexHome = this.userCodexHome || defaultUserCodexHome(process.env, { home: this.userHome, excludeDir: this.codexHomeDir });
+        // #1621：老线程 rollout 可能还留在用户主 CODEX_HOME；共享库（wiring 场景 sessionStoreDir=codexHomeDir，
+        // 非 wiring 场景 targetDir 即库）缺该 rollout 时先迁入，避免 no rollout found 反复重试。
+        if (workerResume && !legacyHome) {
+          try { migrateUserCodexSessions({ userCodexHome: resolvedUserCodexHome, sessionStoreDir: (hasWiring ? this.codexHomeDir : targetDir), sessionId: workerResume }); }
+          catch { /* 迁移失败不阻断启动；错误信息随后按不可续接/正常报错路径透出 */ }
+        }
         env.CODEX_HOME = prepareSessionCodexHome({ targetDir, userCodexHome: resolvedUserCodexHome, model: launch?.model || null,
           sessionStoreDir: hasWiring && !legacyHome ? this.codexHomeDir : null });
         env.CODEX_HOME_USER = resolvedUserCodexHome;

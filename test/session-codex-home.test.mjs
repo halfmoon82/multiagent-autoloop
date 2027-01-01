@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, lstatSync, existsS
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
-import { prepareSessionCodexHome, defaultUserCodexHome } from '../src/session-codex-home.mjs';
+import { prepareSessionCodexHome, defaultUserCodexHome, migrateUserCodexSessions } from '../src/session-codex-home.mjs';
 import { fakeAcp } from './fake-acp.mjs';
 import { buildSessionWiring } from '../src/plugins/billion-context/wiring.mjs';
 
@@ -79,6 +79,56 @@ test('worker resume reuses an old model-specific Codex home when its session rec
     workerResume: 'legacy-session' });
   assert.equal(seenEnv.CODEX_HOME, oldHome);
   assert.equal(realpathSync(path.join(seenEnv.CODEX_HOME, 'sessions')), realpathSync(path.join(oldHome, 'sessions')));
+});
+
+test('#1621 worker resume migrates missing rollouts from userCodexHome/sessions into the shared store', async t => {
+  const user = userHome();
+  const target = path.join(mkdtempSync(path.join(tmpdir(), 'migrate-codex-home-')), 'codex-home');
+  // 旧线程 rollout 只在用户主 CODEX_HOME（2026/12/22 相对路径），共享库 codex-home/sessions 缺失。
+  const userSessions = path.join(user, 'sessions', '2026', '12', '22');
+  const rolloutName = 'rollout-2026-12-22T19-57-40-01a29d9d-thread.jsonl';
+  mkdirSync(userSessions, { recursive: true });
+  writeFileSync(path.join(userSessions, rolloutName), '{"session_id":"01a29d9d-thread"}\n');
+  // archived_sessions 同样要迁。
+  const userArchived = path.join(user, 'archived_sessions', '2026', '11', '02');
+  const archivedName = 'rollout-2026-11-02T10-00-00-01a29d9d-archived.jsonl';
+  mkdirSync(userArchived, { recursive: true });
+  writeFileSync(path.join(userArchived, archivedName), '{"session_id":"01a29d9d-archived"}\n');
+  const fake = fakeAcp({ loadSession: true });
+  let seenEnv = null;
+  const manager = new SchedulingSessionManager({
+    cwd: fixtureProject('resume'), codexHomeDir: target, userCodexHome: user,
+    billionContextWiring: input => buildSessionWiring({ host: input.host,
+      config: { installed: false, enabled: false }, sessionKind: input.sessionKind, baseEnv: input.env }),
+    spawnFn: (_command, _args, options) => { seenEnv = options.env; return fake.child; },
+  });
+  t.after(() => manager.dispose());
+  await manager.start({ kind: 'normal', project: fixtureProject('resume'), prompt: 'resume',
+    workerLaunch: { platform: 'codex', use: 'codex', model: 'new-model', command: ['/fixture/acp'] },
+    workerResume: '01a29d9d-thread' });
+  // 迁移后共享库按原相对路径持有该 rollout，且 CODEX_HOME 的 sessions 软链指向共享库。
+  const migrated = path.join(target, 'sessions', '2026', '12', '22', rolloutName);
+  assert.ok(existsSync(migrated), 'rollout 迁入共享库');
+  assert.equal(readFileSync(migrated, 'utf8'), '{"session_id":"01a29d9d-thread"}\n');
+  assert.equal(realpathSync(path.join(seenEnv.CODEX_HOME, 'sessions')), realpathSync(path.join(target, 'sessions')));
+});
+
+test('#1621 migrateUserCodexSessions 只按 sessionId 命中、跳过已存在文件、无目录时安全返回 0', () => {
+  const user = mkdtempSync(path.join(tmpdir(), 'migrate-unit-user-'));
+  const store = mkdtempSync(path.join(tmpdir(), 'migrate-unit-store-'));
+  mkdirSync(path.join(user, 'sessions', 'x'), { recursive: true });
+  mkdirSync(path.join(user, 'sessions', 'y'), { recursive: true });
+  writeFileSync(path.join(user, 'sessions', 'x', 'rollout-a-thread1.jsonl'), 'a');
+  writeFileSync(path.join(user, 'sessions', 'y', 'rollout-b-other.jsonl'), 'b');
+  mkdirSync(path.join(store, 'sessions', 'd1'), { recursive: true });
+  writeFileSync(path.join(store, 'sessions', 'd1', 'rollout-c-thread1.jsonl'), 'keep');
+  const moved = migrateUserCodexSessions({ userCodexHome: user, sessionStoreDir: store, sessionId: 'thread1' });
+  assert.equal(moved, 1, '只迁移命中 sessionId 且库中缺失的文件');
+  assert.equal(readFileSync(path.join(store, 'sessions', 'x', 'rollout-a-thread1.jsonl'), 'utf8'), 'a');
+  assert.ok(!existsSync(path.join(store, 'sessions', 'y')), '不迁移不匹配的文件');
+  assert.equal(readFileSync(path.join(store, 'sessions', 'd1', 'rollout-c-thread1.jsonl'), 'utf8'), 'keep', '已存在不覆盖');
+  assert.equal(migrateUserCodexSessions({ userCodexHome: user, sessionStoreDir: store, sessionId: '' }), 0);
+  assert.equal(migrateUserCodexSessions({ userCodexHome: path.join(user, 'nope'), sessionStoreDir: store, sessionId: 'thread1' }), 0);
 });
 
 const USER_CONFIG = `model = "kimi-for-coding"

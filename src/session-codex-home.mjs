@@ -2,7 +2,7 @@
 // 背景：会话曾继承用户全局 ~/.codex/config.toml 的 approval_policy="never"，旁路控制台权限门。
 // 做法：每次启动会话前重写 <home>/config.toml（不信任残留内容）：强制 approval_policy="on-request"，
 // 只从用户配置白名单继承模型/供应商段；hooks（notify）、MCP、项目信任、沙箱/审批相关项一律不继承。
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -115,6 +115,40 @@ export function findLegacyCodexHome({ codexHomeDir, sessionId } = {}) {
     if (hasSessionRecord(path.join(candidate, 'sessions'), String(sessionId))) return candidate;
   }
   return null;
+}
+
+// #1621：老会话 resume 时，线程 rollout 可能仍留在用户主 CODEX_HOME（sessions / archived_sessions），
+// 而共享 codex-home/sessions 缺失（12-31 起 sessions 软链指向共享库后旧 rollout 不在新库）。
+// 按文件名含 sessionId 在用户主库两目录下递归查找，命中则按原相对路径（YYYY/MM/DD/…）复制进共享库。
+function copySessionRollouts({ sourceRoot, storeRoot, sessionId }) {
+  if (!sourceRoot || !storeRoot || !sessionId) return 0;
+  let entries;
+  try { entries = readdirSync(sourceRoot, { withFileTypes: true }); } catch { return 0; }
+  let moved = 0;
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const source = path.join(sourceRoot, entry.name);
+    if (entry.isDirectory()) {
+      moved += copySessionRollouts({ sourceRoot: source, storeRoot: path.join(storeRoot, entry.name), sessionId });
+    } else if (entry.isFile() && entry.name.includes(sessionId)) {
+      const dest = path.join(storeRoot, entry.name);
+      if (existsSync(dest)) continue;
+      mkdirSync(storeRoot, { recursive: true, mode: 0o700 });
+      try { copyFileSync(source, dest); } catch { continue; }
+      moved += 1;
+    }
+  }
+  return moved;
+}
+
+export function migrateUserCodexSessions({ userCodexHome, sessionStoreDir, sessionId } = {}) {
+  if (!userCodexHome || !sessionStoreDir || !sessionId) return 0;
+  const store = path.resolve(sessionStoreDir);
+  let moved = 0;
+  for (const name of ['sessions', 'archived_sessions']) {
+    moved += copySessionRollouts({ sourceRoot: path.join(path.resolve(userCodexHome), name), storeRoot: path.join(store, name), sessionId });
+  }
+  return moved;
 }
 
 // 返回专用 CODEX_HOME 绝对路径；任何一步失败都抛错，由调用方拒绝启动（不回退全局配置）。
