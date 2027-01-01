@@ -257,9 +257,17 @@ try {
   });
   await englishPage.goto(`${url}/mobile/`);
   await englishPage.waitForFunction(() => Boolean(window.AutoloopHooks));
+  await englishPage.evaluate(() => window.dispatchEvent(new CustomEvent('autoloop:secure-storage-error')));
+  assert.equal(await englishPage.textContent('#bind-status'), 'Secure storage is unavailable. Scan the QR code to bind again.');
+  await englishPage.evaluate(() => window.dispatchEvent(new CustomEvent('autoloop:secure-storage-error', { detail: { message: '用户原始错误' } })));
+  assert.equal(await englishPage.textContent('#bind-status'), '用户原始错误');
   await englishPage.fill('#bind-payload', await officialMobilePayload(englishPage, deviceAuth.createBinding().qrPayload));
   await englishPage.click('#bind-submit');
   await englishPage.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('Binding successful'), null, { timeout: 5000 });
+  await englishPage.locator('#entry-lang-switch [data-lang="zh"]').click();
+  assert.match(await englishPage.textContent('#bind-status'), /绑定成功/);
+  await englishPage.locator('#entry-lang-switch [data-lang="en"]').click();
+  assert.match(await englishPage.textContent('#bind-status'), /Binding successful/);
   await englishPage.close();
   assert.deepEqual(errors, []);
   console.log('browser-mobile-i18n: ok');

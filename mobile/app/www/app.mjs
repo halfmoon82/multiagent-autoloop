@@ -1007,7 +1007,7 @@ function boot() {
         consoles: hub.enabled ? hub.registry.list() : [],
         onSelect: origin => { void selectConsole(origin).catch(error => { pickerError.textContent = error?.message || t('切换失败，请重试'); }); },
       });
-    }).catch(() => { pickerError.textContent = '控制台列表加载失败，请重试'; });
+    }).catch(() => { pickerError.textContent = t('控制台列表加载失败，请重试'); });
   }
 
   let switchingFromReconnect = false;
@@ -1030,7 +1030,7 @@ function boot() {
           finally { switchingFromReconnect = false; }
         },
       });
-    }).catch(() => { reconnectSwitchError.textContent = '控制台列表加载失败，请返回后重试'; });
+    }).catch(() => { reconnectSwitchError.textContent = t('控制台列表加载失败，请返回后重试'); });
     reconnectBack.focus();
   }
   function closeReconnectSwitcher() {
@@ -1137,7 +1137,7 @@ function boot() {
       button.title = t('关闭报错');
       button.setAttribute('aria-label', t('关闭报错'));
     }
-    els.lockError.textContent = state.lockError || '';
+    els.lockError.textContent = state.lockError?.[bindMessageKey] ? t(state.lockError[bindMessageKey]) : state.lockError || '';
     els.deviceName.textContent = state.device?.name || t('未绑定设备');
     // 当前控制台常显（2026-12-05 主人定，设计稿 docs/2026-12-05-app-header-console-indicator.md）：
     // 与设置页「当前控制台」同一数据源，自定义名优先、缺省地址；未绑定不显示。
@@ -1213,7 +1213,7 @@ function boot() {
     if (wasUnlocked) {
       // 已解锁时添加：新控制台即当前，整页重建连接上下文并直接进入，免重复生物识别。
       rebuildShell(true);
-      return t('绑定成功，正在切换到新控制台…');
+      return fixedBindMessage('绑定成功，正在切换到新控制台…');
     }
     tokenStore = hub.registry.tokenStoreFor(hub.registry.current());
     if (!hub.booted) {
@@ -1222,7 +1222,7 @@ function boot() {
     }
     hub.adding = false;
     hub.enterAfterUnlock = true;
-    return t('绑定成功，请通过系统验证解锁');
+    return fixedBindMessage('绑定成功，请通过系统验证解锁');
   }
 
   async function doBind(payloadText) {
@@ -1255,7 +1255,7 @@ function boot() {
         singleVpnPeerMeta = res;
         activeRouteMode = 'relay';
         client = null;
-        bindMessage = t('绑定成功，请通过系统验证解锁');
+        bindMessage = fixedBindMessage('绑定成功，请通过系统验证解锁');
       }
       els.bindPayload.value = ''; // 一次性二维码内容不留在输入框里
       hub.storageFailed = false;
@@ -1264,7 +1264,7 @@ function boot() {
       await tryAutomaticUnlock();
       return true;
     } catch (error) {
-      bindMessage = error?.message || t('绑定失败，请检查二维码是否有效或已过期');
+      bindMessage = error?.message || fixedBindMessage('绑定失败，请检查二维码是否有效或已过期');
       render();
       return false;
     } finally {
@@ -1626,7 +1626,7 @@ function boot() {
     try {
       startup.mark('unlock-start');
       const ok = await startup.span('unlock-verify', () => biometric.verify());
-      if (!ok) { state.unlockFailure('系统验证未通过，请重试'); render(); return; }
+      if (!ok) { state.unlockFailure(fixedBindMessage('系统验证未通过，请重试')); render(); return; }
       state.unlockSuccess();
       if (hub.enabled) {
         void hub.storage.markSessionUnlocked(true);
@@ -1681,7 +1681,7 @@ function boot() {
       state.lock();
       state.connection = 'offline';
       state.error = null;
-      state.lockError = '已退出绑定，请重新扫码绑定';
+      state.lockError = fixedBindMessage('已退出绑定，请重新扫码绑定');
       bindMessage = '';
       if (hub.enabled) {
         hub.entered = false;
@@ -1696,7 +1696,7 @@ function boot() {
   // 原生安全存储不可用（如 Keystore 在覆盖安装后失效）：原生桥广播此事件，必须变成绑定页上的
   // 可读指引，而不是停在一个毫无提示的绑定页（2026-11-24 真机事故：用户无从知晓需要重新绑定）。
   window.addEventListener('autoloop:secure-storage-error', event => {
-    bindMessage = event?.detail?.message || '安全存储不可用，请重新扫码绑定';
+    bindMessage = event?.detail?.message || fixedBindMessage('安全存储不可用，请重新扫码绑定');
     render();
   });
 
@@ -1961,10 +1961,10 @@ function boot() {
     const entry = list.find(item => (item.consoleId || item.origin) === origin)
       || (list.filter(item => item.origin === origin).length === 1 ? list.find(item => item.origin === origin) : undefined);
     if (androidBindingNeedsMigration(entry)) {
-      const error = new MobileShellError('BIND_REQUIRES_REISSUE', '旧版自有域名连接已停用，请重新绑定控制台');
+      const error = new MobileShellError('BIND_REQUIRES_REISSUE', t('旧版自有域名连接已停用，请重新绑定控制台'));
       if (requireBound) throw error;
       hub.adding = true;
-      bindMessage = error.message;
+      bindMessage = fixedBindMessage('旧版自有域名连接已停用，请重新绑定控制台');
       render();
       return;
     }
@@ -1972,10 +1972,10 @@ function boot() {
     try { token = await hub.registry.tokenStoreFor(origin).get(); }
     catch (error) { if (requireBound) throw error; hub.storageFailed = true; }
     if (!token) {
-      if (requireBound) throw new MobileShellError('DEVICE_NOT_BOUND', '该控制台需要重新扫码绑定');
+      if (requireBound) throw new MobileShellError('DEVICE_NOT_BOUND', t('该控制台需要重新扫码绑定'));
       els.baseUrl.value = entry?.origin || '';
       hub.adding = true;
-      bindMessage = hub.storageFailed ? '安全存储读写失败，请重新添加控制台' : '该控制台需要重新扫码绑定';
+      bindMessage = fixedBindMessage(hub.storageFailed ? '安全存储读写失败，请重新添加控制台' : '该控制台需要重新扫码绑定');
       render();
       return;
     }
@@ -2149,7 +2149,7 @@ function boot() {
         }
       } catch {
         hub.storageFailed = true; // 凭证读写失败 fail-closed 回添加页
-        bindMessage = '安全存储读写失败，请重新添加控制台';
+        bindMessage = fixedBindMessage('安全存储读写失败，请重新添加控制台');
       }
       if (startupLock.active) await loadStartupLockPrefs();
       notifyConsoles();
@@ -2158,7 +2158,7 @@ function boot() {
         state.unlockSuccess();
         if (enterRequested) {
           try { await enterConsole(hub.registry.current()); return; }
-          catch (error) { hub.adding = true; bindMessage = error?.message || t('连接失败，请重试'); }
+          catch (error) { hub.adding = true; bindMessage = error?.message || fixedBindMessage('连接失败，请重试'); }
         }
       }
       render();

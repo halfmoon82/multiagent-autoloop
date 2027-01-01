@@ -150,6 +150,10 @@ function injectConsoleNameField() {
   input.autocomplete = 'off';
   const note = make(document, 'span', 'console-name-note hint');
   note.setAttribute('role', 'status');
+  onLangChange(() => {
+    label.textContent = t('控制台自定义名称（可选，缺省显示地址）');
+    input.placeholder = t('自定义名称（可选，缺省显示地址）');
+  });
   const baseLabel = card.querySelector('label[for="base-url"]');
   if (baseLabel) {
     card.insertBefore(label, baseLabel);

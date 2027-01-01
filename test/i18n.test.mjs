@@ -236,10 +236,18 @@ test('i18n：移动端 DAG 固定状态均有英文译文', async () => {
   assert.deepEqual(DAG_FIXED_STATUS_LABELS.filter(key => !Object.hasOwn(EN, key)), []);
 });
 
-test('i18n：index.html 的静态中文文案都有英文译文', () => {
-  const texts = htmlInterfaceTexts(read('index.html'));
-  texts.delete('中文'); texts.delete('界面语言 / Language'); // 语言切换控件双语书写（data-i18n-skip）
-  const missing = [...texts].filter(text => !Object.hasOwn(EN, text));
+test('i18n：三端静态 HTML 的中文文案都有英文译文', () => {
+  const files = [
+    ['public/index.html', read('index.html')],
+    ['mobile/app/www/index.html', readFileSync(new URL('../mobile/app/www/index.html', import.meta.url), 'utf8')],
+    ['desktop/src/shell.html', readFileSync(new URL('../desktop/src/shell.html', import.meta.url), 'utf8')],
+  ];
+  const missing = [];
+  for (const [name, html] of files) {
+    const texts = htmlInterfaceTexts(html);
+    texts.delete('中文'); texts.delete('界面语言 / Language');
+    for (const text of texts) if (!Object.hasOwn(EN, text)) missing.push(`${name}: ${text}`);
+  }
   assert.deepEqual(missing, []);
 });
 
