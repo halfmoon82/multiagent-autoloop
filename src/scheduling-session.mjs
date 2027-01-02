@@ -2014,7 +2014,7 @@ export class SchedulingSessionManager {
     const guide = record.guide || buildSchedulingPrompt({ project: record.project, writableDir: this.writableDir, hub: true });
     const file = await buildSchedulingContext({
       root: this.runtimeRoot, sessionId: record.id, turn, attempt: this.hubScheduling?.attemptFor?.(record.id, turn) || 0, project: record.project, lastSummary, prevAgent,
-      guide, userText: text, providers: this.#snapshotProviders(hubState, record.project),
+      guide, userText: text, providers: this.#snapshotProviders(hubState, record.project, subject),
       // 交接段：本轮消息尚未写进转录，配出来的最后一轮就是「上一轮」。
       exchanges: exchangesFrom(record.messages, { rounds: HANDOVER_ROUNDS }),
     }).catch(() => null);
@@ -2040,9 +2040,9 @@ export class SchedulingSessionManager {
 
   // 状态快照的四个 provider：规则/轮次/卡片来自本轮共享的 /v1/state，DAG 读运行目录 dag-runs/*.json 的根 run（本项目）。
   // 任何一节失败只影响该行，不阻断资料落盘。
-  #snapshotProviders(hubState, project = '') {
+  #snapshotProviders(hubState, project = '', lane = '') {
     const root = this.runtimeRoot;
-    const lines = hubState ? snapshotLinesFrom(hubState, { project, ruleCwds: this.#ruleCwds() }) : { rules: [], runs: [], cards: [] };
+    const lines = hubState ? snapshotLinesFrom(hubState, { project, ruleCwds: this.#ruleCwds(), lane }) : { rules: [], runs: [], cards: [] };
     return {
       rules: () => lines.rules,
       runs: () => lines.runs,
