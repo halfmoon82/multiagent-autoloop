@@ -36,7 +36,9 @@ export async function requestUpdateCheck(client, current, { fetchImpl, source, s
   } catch { return { status: 'error', error: 'unreachable', message: '无法连接控制台，请检查网络后重试' }; }
   let payload = null;
   try { payload = await response.json(); } catch { /* 非 JSON 走通用文案 */ }
-  if (!response.ok) return { status: 'error', error: 'http', message: String(payload?.error || `检查失败（${response.status}），请重试`) };
+  if (!response.ok) return payload?.error
+    ? { status: 'error', error: 'http', message: String(payload.error) }
+    : { status: 'error', error: 'local-http', httpStatus: response.status };
   return payload && typeof payload === 'object' ? payload : { status: 'error', error: 'local-bad-response', message: '控制台返回内容无法解析，请重试' };
 }
 
@@ -127,6 +129,7 @@ export function updateView(result, current, translate = (key, ...args) => key.re
     unreachable: '无法连接控制台，请检查网络后重试',
     'local-bad-response': '控制台返回内容无法解析，请重试',
   };
+  if (result.error === 'local-http') return { tone: 'err', badge: translate('检查失败'), title: translate('检查失败（{0}），请重试', result.httpStatus), retry: true };
   return { tone: 'err', badge: translate('检查失败'), title: localErrors[result.error] ? translate(localErrors[result.error]) : (result.message || translate('检查更新失败，请重试。')), retry: true };
 }
 

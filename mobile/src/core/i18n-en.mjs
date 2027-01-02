@@ -1550,6 +1550,7 @@ export const EN = {
   "重启前先向我确认；更新后跑测试并汇报版本与结果。": "Confirm with me before restarting; after updating, run the tests and report the version and results.",
   "更新说明（摘自 release）：": "Release notes (from the release):",
   "检查失败": "Check failed",
+  "检查失败（{0}），请重试": "Check failed ({0}), please retry",
   "检查更新失败，请重试。": "Update check failed, please retry.",
   "已是最新": "Up to date",
   "当前 v{0} 已是最新版本。": "Current v{0} is the latest version.",
