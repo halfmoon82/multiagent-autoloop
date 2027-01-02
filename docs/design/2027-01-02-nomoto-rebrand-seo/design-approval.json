@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "designDigest": "554aac114b3537b7cca288efca49fd9ccc9616206aa1025150a04ae12c3e301a",
+  "confirmedAt": "2027-01-02T05:12:50.000Z",
+  "confirmedBy": "主人",
+  "decisionRef": "console-session:8bdffd8a-9c01-4b4e-8323-cf88040a24d6 主人 2027-01-02 回复「确认对照稿」",
+  "note": "确认阶段 A 改动前/改动后对照页所列 3 处界面文件表面改动（官网链接与消歧元数据、网页/手机端顶栏仓库链接、手机端更新来源文案）；视觉布局零变化。"
+}

@@ -71,7 +71,7 @@
 
 ## 4. 设计基线门禁说明
 
-因本计划阶段 A 修改 `public/index.html`、`mobile/app/www/index.html`、`mobile/app/www/update.mjs` 与 `scripts/lib/nomoto-site/*.html` 的外链、来源文案和 `<head>` 元数据（**零视觉布局变化**），控制台 `src/dag-plan.mjs` 按文件路径识别为 UI 节点。已备好 `schema: 2` 改动前/改动后对照页（[2027-01-02-nomoto-rebrand-seo-design.html](./2027-01-02-nomoto-rebrand-seo-design.html) 及同名 PDF 与清单），**须待主人审阅确认对照页并生成批准记录后，才可创建本 DAG 运行**（设计门禁不豁免）。
+因本计划阶段 A 修改 `public/index.html`、`mobile/app/www/index.html`、`mobile/app/www/update.mjs` 与 `scripts/lib/nomoto-site/*.html` 的外链、来源文案和 `<head>` 元数据（**零视觉布局变化**），控制台 `src/dag-plan.mjs` 按文件路径识别为 UI 节点。主人已于 2027-01-02 确认 `schema: 2` 改动前/改动后对照页（[2027-01-02-nomoto-rebrand-seo-design.html](./2027-01-02-nomoto-rebrand-seo-design.html) 及同名 PDF 与清单），并写入正式批准记录 `docs/design/2027-01-02-nomoto-rebrand-seo/design-approval.json`，阶段 A DAG 已具备建链放行条件。
 
 ---
 
