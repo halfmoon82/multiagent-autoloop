@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { attachOfficialCostToRuns, calculateCodexOfficialCost, formatOfficialUnpricedReason, probeCodexRun, runBilling } from '../src/official-cost.mjs';
+import { attachOfficialCostToNodeRuns, attachOfficialCostToRuns, calculateCodexOfficialCost, formatOfficialUnpricedReason, isSubscriptionOnlyBilling, probeCodexRun, runBilling, sessionBilling } from '../src/official-cost.mjs';
 const payg = dir => writeFileSync(path.join(dir, 'billing-snapshot.json'), JSON.stringify({ platform: 'codex', mode: 'pay-as-you-go' }));
 
 test('calculateCodexOfficialCost uses official Standard input, cached input and output rates', () => {
@@ -583,4 +583,181 @@ test('P2-1：新原因码文案清晰不退化为「原因未知」', t => {
   const r = runBilling({ root, homeDir: emptyHome, runId: 901, attempts: 1 });
   assert.deepEqual(r.billing.unpricedReasons, ['模型别名 sonnet 无官价']);
   assert.ok(!r.billing.unpricedReasons.includes('原因未知'), 'billing.unpricedReasons 不得退化为「原因未知」');
+});
+
+test('#1645 d5-3/P2-5：包月套餐全平台仅标 billing.subscription 且不做官价折算、不回填合成 log 费用，同时完整保留 pay-as-you-go 官价契约', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'official-cost-subscription-policy-'));
+  const home = mkdtempSync(path.join(tmpdir(), 'official-cost-subscription-home-'));
+  t.after(() => { rmSync(root, { recursive: true, force: true }); rmSync(home, { recursive: true, force: true }); });
+
+  const threadSub = '11112222-3333-4444-5555-666677778888';
+  const threadPayg = '99992222-3333-4444-5555-666677778888';
+  const sessionDir = path.join(home, '.codex', 'sessions', '2027', '01', '01');
+  mkdirSync(sessionDir, { recursive: true });
+  writeFileSync(path.join(sessionDir, `rollout-${threadSub}.jsonl`), '{"type":"session_meta","model":"gpt-6.1-sol"}\n');
+  writeFileSync(path.join(sessionDir, `rollout-${threadPayg}.jsonl`), '{"type":"session_meta","model":"gpt-6-luna"}\n');
+
+  // 951: Codex subscription（即便完整 stdout + rollout 齐全，也绝不折算官价）
+  const dir951 = path.join(root, 'worker', 'runs', '951-1');
+  mkdirSync(dir951, { recursive: true });
+  writeFileSync(path.join(dir951, 'billing-snapshot.json'), JSON.stringify({ platform: 'codex', mode: 'subscription' }));
+  writeFileSync(path.join(dir951, 'stdout-1.log'), [
+    JSON.stringify({ type: 'thread.started', thread_id: threadSub }),
+    JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100_000, cached_input_tokens: 25_000, cache_write_input_tokens: 0, output_tokens: 10_000 } }),
+  ].join('\n'));
+
+  // 952: Claude subscription（即便 stdout 含完整 5m/1h 细分与 total_cost_usd，也仅标 subscription、保留 Token、不生 officialCost、不把合成 total_cost_usd 写入 usage.cost）
+  const dir952 = path.join(root, 'worker', 'runs', '952-1');
+  mkdirSync(dir952, { recursive: true });
+  writeFileSync(path.join(dir952, 'billing-snapshot.json'), JSON.stringify({ platform: 'claude', mode: 'subscription' }));
+  writeFileSync(path.join(dir952, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-952',
+    total_cost_usd: 0.72,
+    usage: { input_tokens: 100_000, cache_read_input_tokens: 25_000, cache_creation_input_tokens: 20_000, output_tokens: 10_000 },
+    billingUsage: {
+      version: 1,
+      provider: 'anthropic',
+      total_cost_usd: 0.72,
+      rows: [{ model: 'claude-opus-5-5', usage: {
+        input_tokens: 100_000, cache_read_input_tokens: 25_000, cache_creation_input_tokens: 20_000, output_tokens: 10_000,
+        cache_creation: { ephemeral_5m_input_tokens: 15_000, ephemeral_1h_input_tokens: 5_000 },
+      } }],
+    },
+  }));
+
+  // 953: Antigravity/Google subscription（有完整 usageMetadata 与在表模型，也绝不折算官价）
+  const dir953 = path.join(root, 'worker', 'runs', '953-1');
+  mkdirSync(dir953, { recursive: true });
+  writeFileSync(path.join(dir953, 'billing-snapshot.json'), JSON.stringify({ platform: 'antigravity', mode: 'subscription' }));
+  writeFileSync(path.join(dir953, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-953',
+    model: 'gemini-4-neon',
+    usageMetadata: { promptTokenCount: 100_000, cachedContentTokenCount: 25_000, candidatesTokenCount: 10_000, thoughtsTokenCount: 0, totalTokenCount: 110_000 },
+  }));
+
+  // 954: 混合 attempt（attempt 1 subscription + attempt 2 pay-as-you-go）：只估算 attempt 2，绝不折算 attempt 1
+  const dir954a = path.join(root, 'worker', 'runs', '954-1');
+  const dir954b = path.join(root, 'worker', 'runs', '954-2');
+  mkdirSync(dir954a, { recursive: true });
+  mkdirSync(dir954b, { recursive: true });
+  writeFileSync(path.join(dir954a, 'billing-snapshot.json'), JSON.stringify({ platform: 'codex', mode: 'subscription' }));
+  writeFileSync(path.join(dir954a, 'stdout-1.log'), [
+    JSON.stringify({ type: 'thread.started', thread_id: threadSub }),
+    JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100_000, cached_input_tokens: 25_000, cache_write_input_tokens: 0, output_tokens: 10_000 } }),
+  ].join('\n'));
+  writeFileSync(path.join(dir954b, 'billing-snapshot.json'), JSON.stringify({ platform: 'codex', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir954b, 'stdout-1.log'), [
+    JSON.stringify({ type: 'thread.started', thread_id: threadPayg }),
+    JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100_000, cached_input_tokens: 25_000, cache_write_input_tokens: 0, output_tokens: 10_000 } }),
+  ].join('\n'));
+
+  // 955: 对照组 pay-as-you-go（P2-5 契约必须保持完整不变）
+  const dir955 = path.join(root, 'worker', 'runs', '955-1');
+  mkdirSync(dir955, { recursive: true });
+  writeFileSync(path.join(dir955, 'billing-snapshot.json'), JSON.stringify({ platform: 'claude', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir955, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-955',
+    total_cost_usd: 0.72,
+    usage: { input_tokens: 100_000, cache_read_input_tokens: 25_000, cache_creation_input_tokens: 20_000, output_tokens: 10_000 },
+    billingUsage: {
+      version: 1,
+      provider: 'anthropic',
+      total_cost_usd: 0.72,
+      rows: [{ model: 'claude-opus-5-5', usage: {
+        input_tokens: 100_000, cache_read_input_tokens: 25_000, cache_creation_input_tokens: 20_000, output_tokens: 10_000,
+        cache_creation: { ephemeral_5m_input_tokens: 15_000, ephemeral_1h_input_tokens: 5_000 },
+      } }],
+    },
+  }));
+
+  for (const id of [951, 952, 953]) {
+    const rb = runBilling({ root, homeDir: home, runId: id, attempts: 1 });
+    assert.deepEqual(rb.billing, { subscription: 1 }, `run ${id} 套餐轮次仅标 billing.subscription`);
+    assert.equal(isSubscriptionOnlyBilling(rb.billing), true);
+    assert.equal(rb.officialCost, undefined, `run ${id} 套餐轮次绝不生成 officialCost`);
+    assert.equal(rb.unpricedReason, undefined);
+    assert.equal(probeCodexRun({ root, homeDir: home, runId: id }), null);
+  }
+
+  const now = '2027-01-01T08:00:00Z';
+  const projected = attachOfficialCostToRuns({
+    root,
+    homeDir: home,
+    runs: [
+      { id: 951, state: 'done', finishedAt: now, claimedAt: now, usage: { officialCost: { amount: 9.99 } } },
+      { id: 952, state: 'done', finishedAt: now, claimedAt: now, usage: null },
+      { id: 953, state: 'done', finishedAt: now, claimedAt: now, usage: null },
+      { id: 954, state: 'done', finishedAt: now, claimedAt: now, attempts: 2, usage: null },
+      { id: 955, state: 'done', finishedAt: now, claimedAt: now, usage: null },
+    ],
+  });
+
+  // 951: 剥离任何残留 officialCost，保留 Token，仅标 subscription
+  assert.deepEqual(projected[0].usage.billing, { subscription: 1 });
+  assert.equal(projected[0].usage.officialCost, undefined);
+  assert.equal(projected[0].usage.input, 100_000);
+  assert.equal(projected[0].usage.output, 10_000);
+
+  // 952: Claude 套餐保留 Token，不生成 officialCost，也不回填日志合成 total_cost_usd
+  assert.deepEqual(projected[1].usage.billing, { subscription: 1 });
+  assert.equal(projected[1].usage.officialCost, undefined);
+  assert.equal(projected[1].usage.cost, undefined);
+  assert.equal(projected[1].usage.input, 145_000);
+  assert.equal(projected[1].usage.output, 10_000);
+
+  // 953: Antigravity 套餐保留 Token，不生成 officialCost
+  assert.deepEqual(projected[2].usage.billing, { subscription: 1 });
+  assert.equal(projected[2].usage.officialCost, undefined);
+  assert.equal(projected[2].usage.input, 100_000);
+  assert.equal(projected[2].usage.output, 10_000);
+
+  // 954: 混合 attempt 只计算 pay-as-you-go attempt 2（gpt-6-luna = 0.01275），绝不折算 attempt 1
+  assert.deepEqual(projected[3].usage.billing, { subscription: 1, priced: 1 });
+  assert.equal(isSubscriptionOnlyBilling(projected[3].usage.billing), false);
+  assert.equal(projected[3].usage.officialCost.amount, 0.01275);
+  assert.equal(projected[3].usage.officialCost.completedTurns, 1);
+
+  // 955: 按量付费对照组完整保留 officialCost 与日志实报 cost
+  assert.deepEqual(projected[4].usage.billing, { priced: 1 });
+  assert.ok(Math.abs(projected[4].usage.officialCost.amount - 0.72) < 1e-12);
+  assert.equal(projected[4].usage.cost, 0.72);
+
+  // NodeRuns 同样保持一致
+  const nodeRuns = attachOfficialCostToNodeRuns({
+    root,
+    homeDir: home,
+    nodeRuns: [{ hub: { hubRun: 952 }, status: 'done', usage: null }],
+  });
+  assert.deepEqual(nodeRuns[0].usage.billing, { subscription: 1 });
+  assert.equal(nodeRuns[0].usage.officialCost, undefined);
+  assert.equal(nodeRuns[0].usage.cost, undefined);
+});
+
+test('#1645 sessionBilling：直连会话读取 console-billing 冻结快照，套餐仅标 subscription 不折算官价，非法/缺失回落 unknown', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'official-cost-session-billing-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const subId = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const paygId = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const missingId = 'cccccccc-3333-4333-8333-333333333333';
+
+  mkdirSync(path.join(root, 'console-billing', subId), { recursive: true });
+  writeFileSync(path.join(root, 'console-billing', subId, 'billing-snapshot.json'), JSON.stringify({ platform: 'claude', mode: 'subscription' }));
+  mkdirSync(path.join(root, 'console-billing', paygId), { recursive: true });
+  writeFileSync(path.join(root, 'console-billing', paygId, 'billing-snapshot.json'), JSON.stringify({ platform: 'codex', mode: 'pay-as-you-go' }));
+
+  const sub = sessionBilling({ root, sessionId: subId });
+  assert.deepEqual(sub, { billing: { subscription: 1 }, mode: 'subscription', platform: 'claude' });
+  assert.equal(sub.officialCost, undefined);
+  assert.equal(isSubscriptionOnlyBilling(sub.billing), true);
+
+  const paygRes = sessionBilling({ root, sessionId: paygId });
+  assert.deepEqual(paygRes, { billing: { unavailable: 1 }, mode: 'pay-as-you-go', platform: 'codex' });
+  assert.equal(isSubscriptionOnlyBilling(paygRes.billing), false);
+
+  assert.deepEqual(sessionBilling({ root, sessionId: missingId }), { billing: { unknown: 1 }, mode: 'unknown', platform: null });
+  assert.deepEqual(sessionBilling({ root, sessionId: '../escape' }), { billing: { unknown: 1 }, mode: 'unknown', platform: null });
 });
