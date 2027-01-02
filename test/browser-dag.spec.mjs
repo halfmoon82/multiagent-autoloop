@@ -15,6 +15,7 @@ import { fakeHub, json, listen, close } from './helpers.mjs';
 import { runBrowserOverviewTests } from './browser-overview.spec.mjs';
 import { runBrowserSessionCreateTests } from './browser-session-create.spec.mjs';
 import './browser-scheduling-rework.spec.mjs';
+import { runBrowserArtifactsTests } from './browser-artifacts.spec.mjs';
 
 // 预检需要的能力记录：vibe 5.2.7 `vibe attest` 真实写出的形态（测试夹具，非控制台代写）。
 function attestRecord() {
@@ -730,6 +731,11 @@ test('总览容量状态与会话主线抽屉 PR 核验回归：待核验不裸�
 // ---- #1626 新建/替换会话准确核对与错误边界分离回归（复用 browser-session-create，纳入 test:browser 主链）----
 test('新建/替换会话冲突文案、错误边界分离与不确定态自动刷新核对回归', async () => {
   await runBrowserSessionCreateTests();
+});
+
+// ---- #1614 产物页中文小标签双来源（显式登记 + 默认推导）回归：复用 browser-artifacts 全端用例，纳入 test:browser 主链 ----
+test('产物页中文小标签全端回归：桌面/窄屏/鸿蒙外屏/手机端显式与默认标签一致', async () => {
+  await runBrowserArtifactsTests();
 });
 
 // ---- 鸿蒙版 DAG 页去除重复「调度状态」面板回归：隐藏鸿蒙 DAG 页 #dag-capacity-status，保留鸿蒙总览与网页版行为 ----
