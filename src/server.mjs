@@ -64,7 +64,7 @@ import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
 import { computeTodayOverview, dedupeDagNodeRuns, settlementDayKey, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
 import { createHubSnapshot } from './hub-snapshot.mjs';
 import { buildCapacityStatus } from './capacity-status.mjs';
-import { createHubCardReaders, createUsageRunsReader } from './hub-usage-db.mjs';
+import { closeAllSharedHubDbs, createHubCardReaders, createUsageRunsReader } from './hub-usage-db.mjs';
 import { createUsageProjector } from './usage-projection-worker.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
 import { createDagService, createDagBounded, DagServiceError, withHubUsage, collectHubRuns, slimDagRing } from './dag-service.mjs';
@@ -3827,6 +3827,7 @@ export function createConsoleServer(config, schedulingSessions) {
     sessionPlugins?.dispose?.();
     usageProjector?.dispose?.();
     archiveUsageProjector?.dispose?.();
+    closeAllSharedHubDbs();
   });
   return server;
 }

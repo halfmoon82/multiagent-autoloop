@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createHubSnapshot, readSnapshotFile } from '../src/hub-snapshot.mjs';
+import { createHubSnapshot, readSnapshotFile, HUB_SNAPSHOT_STATE_READ_TIMEOUT_MS } from '../src/hub-snapshot.mjs';
 import { hubRequest, resetHubStateCache } from '../src/hub.mjs';
 import { createUsageRunsReader, createHubCardReaders } from '../src/hub-usage-db.mjs';
 import { createConsoleServer } from '../src/server.mjs';
@@ -453,4 +453,29 @@ test('onPersisted 在磁盘快照落盘后非阻塞触发：即使回调永不 r
   seq = 3;
   await scheduler.advance(30_000);
   assert.equal(observed.length, 2, '取消订阅后不再收到通知');
+});
+
+test('快照默认 /v1/state 读取超时放宽到 180s，慢中台不误判失败触发退避', async t => {
+  assert.ok(HUB_SNAPSHOT_STATE_READ_TIMEOUT_MS > 90_000, '快照读取超时需高于 /v1/state 默认 90s');
+  resetHubStateCache();
+  const root = makeRoot(t, 'hub-snap-timeout-');
+  const scheduler = manualScheduler();
+  const hub = await fakeHub(async (_req, res) => {
+    await new Promise(resolve => setTimeout(resolve, 5200));
+    json(res, { seq: 1, runs: [{ id: 1, state: 'done' }], cards: [] });
+  });
+  t.after(() => close(hub.server));
+  // 不注入 readState，走生产默认 readFullState，验证 5s 以上的慢读也能完成快照。
+  const snapshot = createHubSnapshot({
+    config: { hubUrl: hub.url, ownerKey: 'owner-k', root },
+    intervalMs: 30_000,
+    ...scheduler,
+  });
+  t.after(() => snapshot.stop());
+
+  await snapshot.start();
+  const view = await snapshot.readSnapshot();
+  assert.equal(view.state.seq, 1);
+  assert.equal(view.error, null);
+  assert.equal(view.stale, false);
 });

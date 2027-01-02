@@ -9,7 +9,13 @@ const DEFAULT_MAX_AGE_MS = 300_000;
 const STALE_AFTER_ERROR_MS = 120_000;
 const STALE_MAX_AGE_MS = 300_000;
 const READS_WINDOW_MS = 600_000;
-const readFullState = async cfg => ({ state: await hubRequest(cfg, '/v1/state'), transport: 'state' });
+// 中台 hub.db 膨胀（1.7G + WAL 172M）下 /v1/state 冷读实测 5–9s、峰值曾超 90s；
+// 快照唯一读取者显式给 180s 超时，避免慢读被误判为失败后指数退避、页面冻结在旧快照。
+export const HUB_SNAPSHOT_STATE_READ_TIMEOUT_MS = 180_000;
+const readFullState = async cfg => ({
+  state: await hubRequest(cfg, '/v1/state', { timeout: HUB_SNAPSHOT_STATE_READ_TIMEOUT_MS }),
+  transport: 'state',
+});
 
 export function snapshotFilePath(root) {
   return path.join(root, 'state', 'hub-snapshot.json');
