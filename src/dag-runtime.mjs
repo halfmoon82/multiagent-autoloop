@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { createController, HUB_TERMINAL, verificationTail } from './dag-controller.mjs';
 import { extractApprovedShaFromComments } from './dag-controller.mjs';
 import { createGhAdapter } from './dag-gh.mjs';
-import { repoFromRemote } from './pr-review-chain.mjs';
+import { canonicalizeRepo, repoFromRemote, sameRepo } from './pr-review-chain.mjs';
 import { acquireControllerLock } from './dag-lock.mjs';
 import { createPublisher } from './dag-publish.mjs';
 import { ROOT_NODE, belongsToRoot, createRunStore, isTerminal, RECEIPT_DIAG_CATEGORIES, redactDiagText } from './dag-run.mjs';
@@ -42,6 +42,66 @@ import { collectUnpricedReasons } from '../mobile/src/core/billing.mjs';
 export { dagEventType } from './dag-routing.mjs';
 
 export const MIN_POLL_MS = 5000;
+export const DEFAULT_IDLE_POLL_MS = 60_000;
+export const MAX_IDLE_POLL_MS = 120_000;
+export const DEFAULT_WAKE_COALESCE_MS = 25;
+const SWEEP_STATE_FILE = 'pr-review-chain-state.json';
+const SEEN_SWEEP_MERGED_LIMIT = 500;
+
+/**
+ * 统一合并即时唤醒入口（Spec §2.7）：接受 config（读 _dagControllers）或控制器管理器实例。
+ * 最佳努力唤醒，缺失或抛错绝不阻断调用方主请求。
+ */
+export function wakeDagControllers(target, signal = {}) {
+  const manager = target && typeof target === 'object' && '_dagControllers' in target
+    ? target._dagControllers
+    : target;
+  if (!manager || typeof manager !== 'object') return false;
+  try {
+    if (typeof manager.wake === 'function') { void manager.wake(signal); return true; }
+    if (typeof manager.tickOnce === 'function') { void manager.tickOnce(); return true; }
+  } catch { /* 唤醒失败不影响主流程 */ }
+  return false;
+}
+
+/**
+ * 按仓库与 PR 号匹配活跃等待补丁（G5）：仅命中非终态、未取消且处于 patchWait（无待办）的活跃补丁。
+ * 绝不修改任何磁盘状态（包括 checkedAt），只返回待发一次性定向核对信号的目标清单。
+ */
+export function matchActivePatchWaits(runs, { repo = null, prNumber = null } = {}) {
+  const cleanRepo = typeof repo === 'string' && repo.trim() ? repo.trim() : null;
+  const num = Number(prNumber);
+  if (!cleanRepo || !Number.isSafeInteger(num) || num <= 0) return [];
+  const matched = [];
+  for (const root of Array.isArray(runs) ? runs : []) {
+    if (!root || root.nodeId !== ROOT_NODE || isTerminal(root.status) || root.publish?.cancelRequested) continue;
+    const rootRepo = root.remoteUrl ? repoFromRemote(root.remoteUrl) : null;
+    if (rootRepo && !sameRepo(rootRepo, cleanRepo)) continue;
+    for (const [nodeId, node] of Object.entries(root.publish?.nodes || {})) {
+      if (node?.state !== 'waiting' || node.waiting?.patchWait !== true || node.todo) continue;
+      const waitRunId = node.waiting.runId || null;
+      const registered = Array.isArray(root.publish?.reworkPatches?.[nodeId])
+        ? root.publish.reworkPatches[nodeId].filter(p => p && (!waitRunId || p.waitRunId === waitRunId))
+        : [];
+      const patches = registered.length
+        ? registered
+        : (Array.isArray(node.waiting.patches) ? node.waiting.patches : []);
+      const hit = patches.find(p =>
+        p && !['closed', 'superseded'].includes(p.state)
+        && Number(p.prNumber) === num
+        && sameRepo(p.repo || rootRepo, cleanRepo));
+      if (!hit) continue;
+      matched.push({
+        rootRunId: root.runId,
+        nodeId,
+        waitRunId,
+        repo: hit.repo || rootRepo || cleanRepo,
+        prNumber: num,
+      });
+    }
+  }
+  return matched;
+}
 const execFileAsync = promisify(execFile);
 const COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const GITHUB_PR_URL = new RegExp('^https://github\\.com/([^/]+/[^/]+)/pull/(\\d+)$');
@@ -1804,13 +1864,59 @@ function loadOrInitFinalReportCutoff({ mode = 'auto', baseDir, roots, store, con
   return { activatedAtMs, skippedRunIds };
 }
 
+function hasPendingDeliveryReconcile(deliveryStore, { schedulingSessions = null } = {}) {
+  if (!deliveryStore?.all) return false;
+  let records;
+  try { records = deliveryStore.all(); } catch { return true; }
+  const canDeliverSession = typeof schedulingSessions?.deliverDagMessage === 'function';
+  for (const rec of Array.isArray(records) ? records : []) {
+    if (!rec?.enqueued || (rec.consumed && rec.sessionWritten)) continue;
+    if (!rec.consumed && Number.isSafeInteger(rec.hubEventId)) return true;
+    if (!rec.sessionWritten && rec.targetSessionId && rec.project && canDeliverSession) return true;
+  }
+  return false;
+}
+
 // 启动接线：发现全部未终结 DAG，独立恢复控制器并以有界频率轮询。单 DAG 单写入者（进程锁 + 本进程 in-flight 守卫）。
-export function startDagControllers({ config, store, directory = path.join(config.root, 'dag-runs'), intervalMs = 15000, log = console.error, build = createDagRuntime, request = hubRequest, setIntervalFn = setInterval, clearIntervalFn = clearInterval, deliverFinalReport = deliverDagFinalReport, deliverMessage = null, schedulingSessions = null, finalReportCutoff = 'auto', ...rest } = {}) {
+export function startDagControllers({
+  config, store, directory = path.join(config.root, 'dag-runs'), intervalMs = 15000,
+  idleIntervalMs = undefined, maxIdleIntervalMs = undefined, wakeCoalesceMs = DEFAULT_WAKE_COALESCE_MS,
+  log = console.error, build = createDagRuntime, request = hubRequest,
+  setIntervalFn = setInterval, clearIntervalFn = clearInterval,
+  setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout,
+  deliverFinalReport = deliverDagFinalReport, deliverMessage = null, schedulingSessions = null,
+  finalReportCutoff = 'auto', ...rest
+} = {}) {
   const runStore = store || createRunStore({ directory });
   const controllers = new Map(); // rootRunId → { ctl, lock, adoptPromise?, tickPromise?, ... }
   const terminalTasks = new Map(); // rootRunId → Promise（慢终态回收/报告单飞隔离）
+  const pendingPatchChecks = new Map(); // rootRunId → Map<sigKey, { nodeId, repo, prNumber }>
+  const seenSweepMergedKeys = new Set(); // 已从 pr-review-chain-state.json 消费过的合并信号去重
+  let sweepStateStamp = '';
   let inflight = null; let stopped = false; let pendingRerun = false;
+  let pendingRerunFull = false;
+  const pendingRerunRoots = new Set();
+  let pendingWakeFull = false;
+  const pendingWakeRoots = new Set();
+  let wakeTimer = null;
+  let wakePromise = null;
+  let resolveWakePromise = null;
+
   const every = Math.max(MIN_POLL_MS, Number(intervalMs) || MIN_POLL_MS);
+  const idleTarget = idleIntervalMs === false
+    ? every
+    : (Number.isFinite(Number(idleIntervalMs)) && Number(idleIntervalMs) > 0
+      ? Math.max(every, Number(idleIntervalMs))
+      : Math.max(every * 4, DEFAULT_IDLE_POLL_MS));
+  const idleCeiling = Number.isFinite(Number(maxIdleIntervalMs)) && Number(maxIdleIntervalMs) > 0
+    ? Math.max(idleTarget, Number(maxIdleIntervalMs))
+    : (idleIntervalMs !== undefined ? idleTarget : Math.max(idleTarget, MAX_IDLE_POLL_MS));
+  const coalesceMs = Math.max(0, Number.isFinite(Number(wakeCoalesceMs)) ? Number(wakeCoalesceMs) : DEFAULT_WAKE_COALESCE_MS);
+  let currentPollMs = every;
+  let idleStreak = 0;
+  let lastIdleBlockers = [];
+  let timer = null;
+
   const rootTickTimeoutMs = Number.isFinite(Number(rest.rootTickTimeoutMs)) && Number(rest.rootTickTimeoutMs) > 0
     ? Number(rest.rootTickTimeoutMs) : ROOT_TICK_TIMEOUT_MS;
   const startGraceMs = Number.isFinite(Number(rest.rootTickStartGraceMs)) && Number(rest.rootTickStartGraceMs) > 0
@@ -1818,8 +1924,8 @@ export function startDagControllers({ config, store, directory = path.join(confi
   const waitGrace = promise => Promise.race([
     promise,
     new Promise(resolve => {
-      const timer = setTimeout(resolve, startGraceMs);
-      timer?.unref?.();
+      const graceTimer = setTimeout(resolve, startGraceMs);
+      graceTimer?.unref?.();
     }),
   ]);
   // sent 持久化：重启后同批状态变化不重复投递。与卡住巡检共用同一去重表与唤醒历史文件。
@@ -1845,6 +1951,89 @@ export function startDagControllers({ config, store, directory = path.join(confi
     getRuns: () => runStore.listRuns(),
   });
 
+  function enqueuePatchCheckSignal(rootRunId, sig) {
+    if (!rootRunId || !sig) return;
+    let map = pendingPatchChecks.get(rootRunId);
+    if (!map) {
+      map = new Map();
+      pendingPatchChecks.set(rootRunId, map);
+    }
+    const key = `${sig.nodeId || '*'}:${String(sig.repo || '').toLowerCase()}#${Number(sig.prNumber) || 0}`;
+    map.set(key, {
+      nodeId: sig.nodeId || null,
+      repo: sig.repo || null,
+      prNumber: Number.isSafeInteger(Number(sig.prNumber)) && Number(sig.prNumber) > 0 ? Number(sig.prNumber) : null,
+    });
+  }
+
+  function drainPatchChecksIntoController(rootRunId, ctl) {
+    const map = pendingPatchChecks.get(rootRunId);
+    if (!map?.size || typeof ctl?.requestPatchCheck !== 'function') return;
+    for (const sig of map.values()) ctl.requestPatchCheck(sig);
+    pendingPatchChecks.delete(rootRunId);
+  }
+
+  // 兜底：独立运行的 scripts/pr-review-sweep.mjs 若因无 item.session 未调控制台接口，
+  // 仅更新了 pr-review-chain-state.json 的 verdict=merged（reported 或 prs[*].pendingWake）；
+  // 在有活跃 patchWait 根链且文件 mtime/size 变化时补发一次性定向核对信号。
+  function observeSweepMergedPrs(roots) {
+    if (!config?.root) return;
+    const hasPatchWait = roots.some(root =>
+      root && !isTerminal(root.status) && !root.publish?.cancelRequested
+      && Object.values(root.publish?.nodes || {}).some(n => n?.state === 'waiting' && n.waiting?.patchWait === true && !n.todo));
+    if (!hasPatchWait) return;
+    const sweepFile = path.join(config.root, SWEEP_STATE_FILE);
+    let st;
+    try { st = statSync(sweepFile); } catch { return; }
+    if (!st?.isFile?.()) return;
+    const stamp = `${st.mtimeMs}:${st.size}`;
+    if (stamp === sweepStateStamp) return;
+    sweepStateStamp = stamp;
+    let parsed;
+    try { parsed = JSON.parse(readFileSync(sweepFile, 'utf8')); } catch { return; }
+    const candidates = [];
+    const reported = parsed?.reported && typeof parsed.reported === 'object' ? Object.values(parsed.reported) : [];
+    for (const entry of reported) {
+      if (entry && entry.verdict === 'merged' && entry.repo && entry.pr) {
+        candidates.push({ repo: entry.repo, prNumber: entry.pr });
+      }
+    }
+    const trackedPrs = parsed?.prs && typeof parsed.prs === 'object' ? Object.values(parsed.prs) : [];
+    for (const item of trackedPrs) {
+      if (!item || !item.done || !item.number || !item.repo) continue;
+      const wakes = item.pendingWake && typeof item.pendingWake === 'object' ? Object.values(item.pendingWake) : [];
+      if (wakes.some(w => w?.verdict === 'merged')) {
+        candidates.push({ repo: item.repo, prNumber: item.number });
+      }
+    }
+    for (const cand of candidates) {
+      for (const hit of matchActivePatchWaits(roots, cand)) {
+        const seenKey = `${hit.rootRunId}:${hit.nodeId}:${hit.waitRunId || ''}:${canonicalizeRepo(hit.repo)}#${hit.prNumber}`;
+        if (seenSweepMergedKeys.has(seenKey)) continue;
+        seenSweepMergedKeys.add(seenKey);
+        if (seenSweepMergedKeys.size > SEEN_SWEEP_MERGED_LIMIT) {
+          const oldest = seenSweepMergedKeys.values().next().value;
+          if (oldest !== undefined) seenSweepMergedKeys.delete(oldest);
+        }
+        enqueuePatchCheckSignal(hit.rootRunId, hit);
+      }
+    }
+  }
+
+  function reschedulePoll(nextMs) {
+    if (stopped || nextMs === currentPollMs) return;
+    if (timer !== null) clearIntervalFn(timer);
+    currentPollMs = nextMs;
+    timer = setIntervalFn(() => { tickOnce(); }, currentPollMs);
+    timer?.unref?.();
+  }
+
+  function resetIdleBackoff() {
+    idleStreak = 0;
+    lastIdleBlockers = [];
+    reschedulePoll(every);
+  }
+
   function startAdopt(rootRun) {
     const existing = controllers.get(rootRun.runId);
     if (existing) return existing;
@@ -1854,7 +2043,7 @@ export function startDagControllers({ config, store, directory = path.join(confi
     controllers.set(rootRun.runId, held);
     held.adoptPromise = Promise.resolve().then(async () => {
       try {
-        const ctl = await build({ rootRun, config, store: runStore, request, onVerifySettled: () => { void tickOnce(); }, ...rest });
+        const ctl = await build({ rootRun, config, store: runStore, request, onVerifySettled: () => { void wake({ reason: 'verify-settled', rootRunId: rootRun.runId }); }, ...rest });
         if (stopped || controllers.get(rootRun.runId) !== held) {
           lock.release();
           return;
@@ -1871,7 +2060,7 @@ export function startDagControllers({ config, store, directory = path.join(confi
         delete held.adoptPromise;
         if (!stopped && controllers.get(rootRun.runId) === held && held.ctl && held.pendingTick) {
           held.pendingTick = false;
-          void tickOnce();
+          void wake({ reason: 'adopt-settled', rootRunId: rootRun.runId });
         }
       }
     });
@@ -1884,76 +2073,249 @@ export function startDagControllers({ config, store, directory = path.join(confi
     return held;
   }
 
-  // DAG 终结（done/cancelled）后回收它的槽位 worktree：每个进程每条 run 只回收一次；
+  // DAG 终结（done/cancelled）后回收它的槽位 worktree：失败允许下轮重试且阻止空载退避；
   // 有未保存改动的槽位保留（不丢 WIP）并记日志，下次启动再试。
   const pruned = new Set();
+  const pruneFailed = new Set();
   async function pruneSlots(rootRun) {
     if (pruned.has(rootRun.runId) || !rootRun.mirrorPath) return;
     pruned.add(rootRun.runId);
     try {
       const result = await (rest.removeSlots || (run => createSlotRuntime({ project: run.mirrorPath, gitDir: run.mirrorPath, runId: run.runId }).removeSlots()))(rootRun);
-      if (result?.removed?.length || result?.kept?.length) log(`[dag] 回收已终结 DAG 槽位 ${rootRun.runId}：移除 ${result.removed.length} 个${result.kept.length ? `，保留有未保存改动的槽位 ${result.kept.join(',')}` : ''}`);
-    } catch (error) { log(`[dag] 回收槽位失败 ${rootRun.runId}：${msg(error)}`); }
+      pruneFailed.delete(rootRun.runId);
+      if (result?.removed?.length || result?.kept?.length) log(`[dag] 回收已终结 DAG 槽位 ${rootRun.runId}：移除 ${result.removed.length} 个${result.kept?.length ? `，保留有未保存改动的槽位 ${result.kept.join(',')}` : ''}`);
+    } catch (error) {
+      pruned.delete(rootRun.runId);
+      pruneFailed.add(rootRun.runId);
+      log(`[dag] 回收槽位失败 ${rootRun.runId}：${msg(error)}`);
+    }
   }
 
   let cutoff = null;
-  async function ensureFinalReport(rootRun, { liveTransition = false } = {}) {
-    if (!rootRun || !isTerminal(rootRun.status)) return;
+  const finalReportPending = new Set();
+  const finalReportDone = new Set();
+
+  function isFinalReportEligible(rootRun, { liveTransition = false } = {}) {
+    if (!rootRun || !isTerminal(rootRun.status)) return false;
     const done = rootRun.publish?.finalReport;
-    if (done?.reportWritten && done?.artifactsRegistered && done?.messageDelivered) return;
+    if (done?.reportWritten && done?.artifactsRegistered && done?.messageDelivered) return false;
+    if (finalReportDone.has(rootRun.runId)) return false;
     if (!liveTransition && !hasExistingFinalReportProgress(rootRun, runStore, config)) {
-      if (cutoff?.skippedRunIds?.has(rootRun.runId)) return;
+      if (cutoff?.skippedRunIds?.has(rootRun.runId)) return false;
       if (Number.isFinite(cutoff?.activatedAtMs)) {
         const terminalMs = Date.parse(String(rootRun.finishedAt || rootRun.updatedAt || rootRun.createdAt || ''));
-        if (Number.isFinite(terminalMs) && terminalMs < cutoff.activatedAtMs) return;
+        if (Number.isFinite(terminalMs) && terminalMs < cutoff.activatedAtMs) return false;
       }
     }
-    if (!rootRun.project || !existsSync(rootRun.project)) return;
+    if (!rootRun.project || !existsSync(rootRun.project)) return false;
+    const state = loadFinalReportState(finalReportStateFile({ store: runStore, config, runId: rootRun.runId }), rootRun);
+    if (state.reportWritten && state.artifactsRegistered && state.messageDelivered) {
+      finalReportDone.add(rootRun.runId);
+      finalReportPending.delete(rootRun.runId);
+      return false;
+    }
+    return true;
+  }
+
+  async function ensureFinalReport(rootRun, { liveTransition = false } = {}) {
+    if (!isFinalReportEligible(rootRun, { liveTransition })) {
+      if (rootRun?.runId) finalReportPending.delete(rootRun.runId);
+      return;
+    }
     try {
-      await deliverFinalReport({ rootRun, store: runStore, config, request, deliverMessage, schedulingSessions, log });
+      const res = await deliverFinalReport({ rootRun, store: runStore, config, request, deliverMessage, schedulingSessions, log });
+      const finished = Boolean(
+        res && (
+          res.skipped
+          || (res.ok === true && !res.pending && !res.partial
+            && (res.reportWritten === undefined || (res.reportWritten && res.artifactsRegistered && res.messageDelivered)))
+        ),
+      );
+      if (finished) {
+        finalReportDone.add(rootRun.runId);
+        finalReportPending.delete(rootRun.runId);
+      } else {
+        finalReportPending.add(rootRun.runId);
+      }
     } catch (error) {
+      finalReportPending.add(rootRun.runId);
       log(`[dag-final-report] 终态报告交付异常 ${rootRun.runId}：${msg(error)}`);
     }
   }
 
+  function hasPendingTerminalWork(roots) {
+    if (terminalTasks.size > 0) return true;
+    const terminalIds = new Set(roots.filter(root => root && isTerminal(root.status)).map(root => root.runId));
+    for (const id of pruneFailed) if (!terminalIds.has(id)) pruneFailed.delete(id);
+    for (const id of finalReportPending) if (!terminalIds.has(id)) finalReportPending.delete(id);
+    if (pruneFailed.size > 0 || finalReportPending.size > 0) return true;
+    for (const root of roots) {
+      if (!root || !isTerminal(root.status)) continue;
+      if (root.mirrorPath && !pruned.has(root.runId)) return true;
+      let latest = root;
+      try { latest = runStore.getRun(root.runId) || root; } catch { latest = root; }
+      if (isFinalReportEligible(latest)) return true;
+    }
+    return false;
+  }
+
+  function updateIdleBackoff({ roots, readFailed = false, deliveryError = false, fromWake = false }) {
+    const blockers = [];
+    if (readFailed) blockers.push('read-error');
+    if (roots.some(root => root && !isTerminal(root.status))) blockers.push('active-roots');
+    if (controllers.size > 0) blockers.push('active-controllers');
+    if (deliveryError || hasPendingDeliveryReconcile(deliveryStore, { schedulingSessions })) blockers.push('pending-deliveries');
+    if (hasPendingTerminalWork(roots)) blockers.push('pending-terminal-work');
+    if (pendingRerun || pendingWakeFull || pendingWakeRoots.size > 0 || pendingPatchChecks.size > 0) blockers.push('pending-wake');
+    lastIdleBlockers = blockers;
+    if (blockers.length > 0) {
+      idleStreak = 0;
+      reschedulePoll(every);
+      return;
+    }
+    if (fromWake || idleCeiling <= every) {
+      idleStreak = 0;
+      reschedulePoll(every);
+      return;
+    }
+    idleStreak += 1;
+    const nextMs = Math.min(idleCeiling, every * (2 ** Math.min(idleStreak, 10)));
+    reschedulePoll(nextMs);
+  }
+
   // Coalesce overlapping scans, but a slow root is tracked by its own promise and does
   // not keep this scan in flight. A wake during a root tick is retained on that root.
-  const tickOnce = () => {
+  const scheduleScan = ({ full = true, targetRootIds = null, fromWake = false } = {}) => {
     if (stopped) return Promise.resolve();
-    if (inflight) { pendingRerun = true; return inflight; }
+    if (inflight) {
+      pendingRerun = true;
+      if (full || !targetRootIds?.size) pendingRerunFull = true;
+      else for (const id of targetRootIds) pendingRerunRoots.add(id);
+      return inflight;
+    }
+    let currentFull = full || !targetRootIds?.size;
+    let currentTargets = currentFull ? null : new Set(targetRootIds);
+    let currentFromWake = fromWake;
     pendingRerun = false;
+    pendingRerunFull = false;
+    pendingRerunRoots.clear();
     inflight = Promise.resolve().then(async () => {
       try {
         while (!stopped) {
-          await runOnce();
+          await runOnce({ targetRootIds: currentFull ? null : currentTargets, fromWake: currentFromWake });
           if (!pendingRerun) break;
+          currentFull = pendingRerunFull || pendingRerunRoots.size === 0;
+          currentTargets = currentFull ? null : new Set(pendingRerunRoots);
+          currentFromWake = false;
           pendingRerun = false;
+          pendingRerunFull = false;
+          pendingRerunRoots.clear();
         }
       } finally { inflight = null; }
     });
     return inflight;
   };
-  async function runOnce() {
-    try {
-      let runs;
-      try { runs = typeof runStore.readRuns === 'function' ? await runStore.readRuns() : runStore.listRuns(); }
-      catch (error) { log(`[dag] 读取 dag-runs 失败（fail closed，本轮不推进）：${msg(error)}`); return; }
-      try {
-        const deliveries = await reconcileDeliveries();
-        if (deliveries.errors.length) log(`[dag-delivery] 对账失败：${deliveries.errors.join('；')}`);
-      } catch (error) { log(`[dag-delivery] 对账异常：${msg(error)}`); }
-      if (stopped) return;
-      const roots = runs.filter(run => run.nodeId === ROOT_NODE);
-      if (!cutoff) {
-        cutoff = loadOrInitFinalReportCutoff({
-          mode: finalReportCutoff,
-          baseDir: runStore.directory || directory,
-          roots,
-          store: runStore,
-          config,
-          now: rest.now || Date.now,
-        });
+  const tickOnce = () => scheduleScan({ full: true, fromWake: false });
+
+  function flushWake() {
+    wakeTimer = null;
+    const resolve = resolveWakePromise;
+    resolveWakePromise = null;
+    wakePromise = null;
+    const full = pendingWakeFull || pendingWakeRoots.size === 0;
+    const rootIds = full ? null : new Set(pendingWakeRoots);
+    pendingWakeFull = false;
+    pendingWakeRoots.clear();
+    if (stopped) {
+      resolve?.();
+      return;
+    }
+    Promise.resolve(scheduleScan({ full, targetRootIds: rootIds, fromWake: true }))
+      .finally(() => resolve?.());
+  }
+
+  // 高频并发唤醒合并去重（G6）：同一窗口内多次调用共享一次扫描，定向 rootRunId 不放大无关根链与远端刷新。
+  const wake = ({ reason: _reason = 'wake', rootRunId = null, full = false } = {}) => {
+    if (stopped) return Promise.resolve();
+    resetIdleBackoff();
+    const cleanRootId = typeof rootRunId === 'string' && rootRunId.trim() ? rootRunId.trim() : null;
+    if (full || !cleanRootId) pendingWakeFull = true;
+    else pendingWakeRoots.add(cleanRootId);
+    if (!wakePromise) {
+      wakePromise = new Promise(resolve => { resolveWakePromise = resolve; });
+      if (coalesceMs <= 0) {
+        Promise.resolve().then(() => { if (wakePromise) flushWake(); });
+      } else {
+        wakeTimer = setTimeoutFn(flushWake, coalesceMs);
+        wakeTimer?.unref?.();
       }
+    }
+    return wakePromise;
+  };
+
+  function notifyPrMerged({ repo = null, prNumber = null, state = 'MERGED', verified = true } = {}) {
+    if (stopped) return { matched: [], woken: false };
+    if (String(state ?? '').toUpperCase() !== 'MERGED' || verified !== true) return { matched: [], woken: false };
+    let runs;
+    try { runs = runStore.listRuns(); } catch { return { matched: [], woken: false }; }
+    const matched = matchActivePatchWaits(runs, { repo, prNumber });
+    if (!matched.length) return { matched: [], woken: false };
+    const wokenRoots = new Set();
+    for (const hit of matched) {
+      enqueuePatchCheckSignal(hit.rootRunId, hit);
+      if (!wokenRoots.has(hit.rootRunId)) {
+        wokenRoots.add(hit.rootRunId);
+        void wake({ reason: 'patch-merged', rootRunId: hit.rootRunId, nodeId: hit.nodeId });
+      }
+    }
+    return { matched, woken: true };
+  }
+
+  async function runOnce({ targetRootIds = null, fromWake = false } = {}) {
+    const targeted = Boolean(targetRootIds && targetRootIds.size > 0);
+    let deliveryError = false;
+    try {
+      let roots = [];
+      if (targeted) {
+        for (const id of targetRootIds) {
+          try {
+            const root = runStore.getRun(id);
+            if (root && root.nodeId === ROOT_NODE) roots.push(root);
+          } catch { /* 目标根 run 尚未落盘或已删除，跳过 */ }
+        }
+      } else {
+        let runs;
+        try { runs = typeof runStore.readRuns === 'function' ? await runStore.readRuns() : runStore.listRuns(); }
+        catch (error) {
+          log(`[dag] 读取 dag-runs 失败（fail closed，本轮不推进）：${msg(error)}`);
+          updateIdleBackoff({ roots: [], readFailed: true, fromWake });
+          return;
+        }
+        try {
+          const deliveries = await reconcileDeliveries();
+          if (deliveries.errors.length) {
+            deliveryError = true;
+            log(`[dag-delivery] 对账失败：${deliveries.errors.join('；')}`);
+          }
+        } catch (error) {
+          deliveryError = true;
+          log(`[dag-delivery] 对账异常：${msg(error)}`);
+        }
+        if (stopped) return;
+        roots = runs.filter(run => run.nodeId === ROOT_NODE);
+        if (!cutoff) {
+          cutoff = loadOrInitFinalReportCutoff({
+            mode: finalReportCutoff,
+            baseDir: runStore.directory || directory,
+            roots,
+            store: runStore,
+            config,
+            now: rest.now || Date.now,
+          });
+        }
+        observeSweepMergedPrs(roots);
+      }
+      if (stopped) return;
       const advanceRoot = async rootRun => {
         if (stopped) return;
         if (isTerminal(rootRun.status)) {
@@ -1961,6 +2323,7 @@ export function startDagControllers({ config, store, directory = path.join(confi
           // 正在恢复或执行的控制器不能安全地提前释放锁或删除引用。终态收口留给它完成后的下一轮。
           if (held?.tickPromise || held?.adoptPromise || held?.reconcilePromise) return;
           held?.lock?.release(); controllers.delete(rootRun.runId);
+          pendingPatchChecks.delete(rootRun.runId);
           let cleanup = terminalTasks.get(rootRun.runId);
           if (!cleanup) {
             cleanup = Promise.resolve().then(async () => {
@@ -1998,6 +2361,7 @@ export function startDagControllers({ config, store, directory = path.join(confi
           try {
             do {
               held.pendingTick = false;
+              drainPatchChecksIntoController(rootRun.runId, held.ctl);
               const snap = await held.ctl.tick();
           // 心跳：每轮推进成功后刷新本 run 控制器锁文件的 mtime。dag-stall 靠它判断控制器是否停摆——
           // tick 是单飞的，某一步挂住就再也不会写 publish，界面上只看到节点不动（2026-12-04 事故）。
@@ -2013,7 +2377,7 @@ export function startDagControllers({ config, store, directory = path.join(confi
               if (latestRoot && isTerminal(latestRoot.status)) {
                 await ensureFinalReport(latestRoot, { liveTransition: true });
               }
-            } while (held.pendingTick && !held.reconcilePromise && !stopped && controllers.get(rootRun.runId) === held);
+            } while ((held.pendingTick || pendingPatchChecks.get(rootRun.runId)?.size) && !held.reconcilePromise && !stopped && controllers.get(rootRun.runId) === held);
           } catch (error) { log(`[dag] tick 失败 ${rootRun.runId}：${msg(error)}`); }
           finally {
             if (controllers.get(rootRun.runId) !== held) return;
@@ -2036,10 +2400,16 @@ export function startDagControllers({ config, store, directory = path.join(confi
         return waitGrace(held.tickPromise);
       };
       await Promise.all(roots.map(advanceRoot));
-    } catch (error) { log(`[dag] 轮询异常：${msg(error)}`); }
+      if (!targeted && !stopped) {
+        updateIdleBackoff({ roots, readFailed: false, deliveryError, fromWake });
+      }
+    } catch (error) {
+      log(`[dag] 轮询异常：${msg(error)}`);
+      if (!targeted && !stopped) updateIdleBackoff({ roots: [], readFailed: true, fromWake });
+    }
   }
 
-  const timer = setIntervalFn(() => { tickOnce(); }, every);
+  timer = setIntervalFn(() => { tickOnce(); }, every);
   timer?.unref?.();
   tickOnce();
   async function reconcileDelivery(rootRunId, input) {
@@ -2068,16 +2438,44 @@ export function startDagControllers({ config, store, directory = path.join(confi
         delete held.reconcilePromise;
         const pending = held.pendingTick;
         delete held.pendingTick;
-        if (pending && !stopped) void tickOnce();
+        if (pending && !stopped) void wake({ reason: 'reconcile-settled', rootRunId });
       }
     }
   }
   return {
     tickOnce,
+    wake,
+    notifyPrMerged,
     reconcileDelivery,
+    pollState() {
+      return {
+        pollIntervalMs: currentPollMs,
+        baseIntervalMs: every,
+        idleCeilingMs: idleCeiling,
+        idleBackedOff: currentPollMs > every,
+        idleStreak,
+        lastIdleBlockers: [...lastIdleBlockers],
+      };
+    },
     stop() {
       stopped = true;
-      clearIntervalFn(timer);
+      if (wakeTimer !== null) {
+        clearTimeoutFn(wakeTimer);
+        wakeTimer = null;
+      }
+      if (resolveWakePromise) {
+        const resolve = resolveWakePromise;
+        resolveWakePromise = null;
+        wakePromise = null;
+        resolve();
+      }
+      pendingWakeFull = false;
+      pendingWakeRoots.clear();
+      pendingPatchChecks.clear();
+      if (timer !== null) {
+        clearIntervalFn(timer);
+        timer = null;
+      }
       for (const held of controllers.values()) {
         if (held.tickTimeoutTimer) clearTimeout(held.tickTimeoutTimer);
         if (held.adoptTimeoutTimer) clearTimeout(held.adoptTimeoutTimer);
