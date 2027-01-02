@@ -1,4 +1,4 @@
-import { appendFileSync, chmodSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { claudeTokenUsage, extractClaudeTokenObservation, tokenCount } from './provider-cost.mjs';
 
@@ -9,13 +9,15 @@ const rowsOf = response => response?._meta?.quota?.model_usage;
 const validRows = rows => Array.isArray(rows) && rows.length > 0 && rows.length <= 64 && rows.every(row => validModel(row?.model))
   && new Set(rows.map(row => row.model)).size === rows.length;
 
-function normalizeProvider(hint) {
-  const value = String(hint || '').trim().toLowerCase();
+export function normalizeProvider(hint) {
+  const value = String(hint || '').trim().toLowerCase()
+    .replace(/^coord-acp-/, '')
+    .replace(/-tier-(?:light|standard|heavy)$/, '');
   if (!value) return null;
-  if (value === 'openai' || value === 'codex') return 'openai';
-  if (value === 'anthropic' || value === 'claude') return 'anthropic';
-  if (value === 'google' || value === 'gemini' || value === 'antigravity') return 'google';
-  if (value === 'workbuddy' || value === 'codebuddy') return 'workbuddy';
+  if (value === 'openai' || value === 'codex' || /^(?:openai[/:]|codex[-_]|gpt-|o[134](?:-|$))/.test(value)) return 'openai';
+  if (value === 'anthropic' || value === 'claude' || /^(?:anthropic[/:]|claude[-_]|(?:opus|sonnet|haiku)-)/.test(value)) return 'anthropic';
+  if (value === 'google' || value === 'gemini' || value === 'antigravity' || value === 'agy' || /^(?:google[/:]|gemini[-_]|antigravity[-_]|agy[-_])/.test(value)) return 'google';
+  if (value === 'workbuddy' || value === 'codebuddy' || /^(?:workbuddy[-_]|codebuddy[-_])/.test(value)) return 'workbuddy';
   return null;
 }
 
@@ -84,26 +86,28 @@ export function normalizeTokenUsage(raw, { provider = null, cacheIncludedInInput
     if (!isObj(raw)) return null;
     const canonical = normalizeProvider(provider);
 
-    // 1) Google Gemini usageMetadata: promptTokenCount already includes cachedContentTokenCount.
-    if ('promptTokenCount' in raw || 'candidatesTokenCount' in raw) {
-      if (!tokenCount(raw.promptTokenCount) || !tokenCount(raw.candidatesTokenCount)) return null;
-      const cached = raw.cachedContentTokenCount;
-      const thoughts = raw.thoughtsTokenCount;
-      const total = raw.totalTokenCount;
-      if (cached != null && (!tokenCount(cached) || cached > raw.promptTokenCount)) return null;
+    // 1) Google Gemini usageMetadata (camelCase or snake_case): promptTokenCount already includes cachedContentTokenCount.
+    if ('promptTokenCount' in raw || 'candidatesTokenCount' in raw || 'prompt_token_count' in raw || 'candidates_token_count' in raw) {
+      const promptCount = raw.promptTokenCount ?? raw.prompt_token_count;
+      const candCount = raw.candidatesTokenCount ?? raw.candidates_token_count;
+      if (!tokenCount(promptCount) || !tokenCount(candCount)) return null;
+      const cached = raw.cachedContentTokenCount ?? raw.cached_content_token_count;
+      const thoughts = raw.thoughtsTokenCount ?? raw.thoughts_token_count;
+      const total = raw.totalTokenCount ?? raw.total_token_count;
+      if (cached != null && (!tokenCount(cached) || cached > promptCount)) return null;
       if (thoughts != null && !tokenCount(thoughts)) return null;
       if (total != null && !tokenCount(total)) return null;
       let output;
       if (total != null) {
-        if (thoughts != null && total === raw.promptTokenCount + raw.candidatesTokenCount + thoughts) {
-          output = raw.candidatesTokenCount + thoughts;
-        } else if (total === raw.promptTokenCount + raw.candidatesTokenCount && (thoughts == null || thoughts <= raw.candidatesTokenCount)) {
-          output = raw.candidatesTokenCount;
+        if (thoughts != null && total === promptCount + candCount + thoughts) {
+          output = candCount + thoughts;
+        } else if (total === promptCount + candCount && (thoughts == null || thoughts <= candCount)) {
+          output = candCount;
         } else return null;
       } else {
-        output = raw.candidatesTokenCount + (thoughts || 0);
+        output = candCount + (thoughts || 0);
       }
-      return { input: raw.promptTokenCount, output, ...(cached != null ? { cached } : {}) };
+      return { input: promptCount, output, ...(cached != null ? { cached } : {}) };
     }
 
     // 2) Gemini/Antigravity CLI stats.models.<m>.tokens ({ prompt, candidates, cached?, thoughts?, total? }).
@@ -240,6 +244,48 @@ export function normalizeTokenUsage(raw, { provider = null, cacheIncludedInInput
       };
     }
 
+    // 6) OpenAI Chat Completions / WorkBuddy gateway format ({ prompt_tokens, completion_tokens, ... }).
+    if (('prompt_tokens' in raw && 'completion_tokens' in raw) || ('promptTokens' in raw && 'completionTokens' in raw)) {
+      const promptTokens = raw.prompt_tokens ?? raw.promptTokens;
+      const completionTokens = raw.completion_tokens ?? raw.completionTokens;
+      if (!tokenCount(promptTokens) || !tokenCount(completionTokens)) return null;
+      const detailsCached = isObj(raw.prompt_tokens_details) ? raw.prompt_tokens_details.cached_tokens
+        : isObj(raw.promptTokensDetails) ? raw.promptTokensDetails.cachedTokens : null;
+      const cachedVals = [raw.cached_tokens, raw.cachedTokens, raw.cache_read_input_tokens, raw.cached_input_tokens, detailsCached].filter(v => v != null);
+      if (cachedVals.length > 1 && new Set(cachedVals).size > 1) return null;
+      const cachedRaw = cachedVals[0] ?? null;
+      const cacheWriteRaw = raw.cache_creation_input_tokens ?? raw.cache_write_input_tokens ?? raw.cacheWriteTokens ?? null;
+      const total = raw.total_tokens ?? raw.totalTokens ?? null;
+      if (cachedRaw != null && !tokenCount(cachedRaw)) return null;
+      if (cacheWriteRaw != null && !tokenCount(cacheWriteRaw)) return null;
+      if (total != null && !tokenCount(total)) return null;
+      const cached = cachedRaw ?? 0;
+      const cacheWrite = cacheWriteRaw ?? 0;
+      const preferExclusive = cacheIncludedInInput === false
+        || (cacheIncludedInInput !== true && (raw.cache_read_input_tokens != null || raw.cache_creation_input_tokens != null || canonical === 'anthropic'));
+      let input;
+      if (total != null) {
+        const matches = [];
+        if (cached + cacheWrite <= promptTokens && total === promptTokens + completionTokens) {
+          matches.push({ exclusive: false, input: promptTokens });
+        }
+        if (total === promptTokens + cached + cacheWrite + completionTokens) {
+          matches.push({ exclusive: true, input: promptTokens + cached + cacheWrite });
+        }
+        if (!matches.length) return null;
+        input = (matches.find(m => m.exclusive === preferExclusive) || matches[0]).input;
+      } else {
+        if (!preferExclusive && cached + cacheWrite > promptTokens) return null;
+        input = preferExclusive ? promptTokens + cached + cacheWrite : promptTokens;
+      }
+      return {
+        input,
+        output: completionTokens,
+        ...(cachedRaw != null ? { cached: cachedRaw } : {}),
+        ...(cacheWrite > 0 ? { cacheWrite } : {}),
+      };
+    }
+
     // Context-only usage_update ({ used, size }) or unrecognized shapes fail closed.
     return null;
   } catch { return null; }
@@ -254,10 +300,10 @@ export function normalizeTokenUsage(raw, { provider = null, cacheIncludedInInput
 // costUsd left null and unpricedReason explaining why nothing was priced.
 // ---------------------------------------------------------------------------
 
-const INPUT_KEYS = ['input_tokens', 'inputTokens', 'promptTokenCount', 'prompt', 'input'];
-const OUTPUT_KEYS = ['output_tokens', 'outputTokens', 'candidatesTokenCount', 'candidates', 'output'];
-const CACHED_KEYS = ['cache_read_input_tokens', 'cached_input_tokens', 'cachedReadTokens', 'cachedInputTokens',
-  'cacheReadTokens', 'cacheReadInputTokens', 'cachedContentTokenCount', 'cached'];
+const INPUT_KEYS = ['input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens', 'promptTokenCount', 'prompt_token_count', 'prompt', 'input'];
+const OUTPUT_KEYS = ['output_tokens', 'outputTokens', 'completion_tokens', 'completionTokens', 'candidatesTokenCount', 'candidates_token_count', 'candidates', 'output'];
+const CACHED_KEYS = ['cache_read_input_tokens', 'cached_input_tokens', 'cached_tokens', 'cachedTokens', 'cachedReadTokens', 'cachedInputTokens',
+  'cacheReadTokens', 'cacheReadInputTokens', 'cachedContentTokenCount', 'cached_content_token_count', 'cached'];
 const WRITE_KEYS = ['cache_creation_input_tokens', 'cache_write_input_tokens', 'cachedWriteTokens',
   'cacheWriteInputTokens', 'cacheCreationInputTokens', 'cacheWriteTokens', 'cacheWrite'];
 
@@ -320,14 +366,29 @@ export function observeTokenUsage(raw, { provider = null, cacheIncludedInInput =
       return { ...observation, costUsd: null, unpricedReason: unpricedReasonOf(observation) };
     }
     // Strict leg rejected the shape: harvest every raw scalar it does contain.
+    const canonical = normalizeProvider(provider);
     const input = firstCount(raw, INPUT_KEYS);
     const output = firstCount(raw, OUTPUT_KEYS);
-    const cached = firstCount(raw, CACHED_KEYS);
+    const cached = firstCount(raw, CACHED_KEYS)
+      ?? (isObj(raw.input_tokens_details) && tokenCount(raw.input_tokens_details.cached_tokens) ? raw.input_tokens_details.cached_tokens : null)
+      ?? (isObj(raw.prompt_tokens_details) && tokenCount(raw.prompt_tokens_details.cached_tokens) ? raw.prompt_tokens_details.cached_tokens : null);
     const cacheWrite = firstCount(raw, WRITE_KEYS);
     if ([input, output, cached, cacheWrite].every(value => value == null)) return null;
+    const total = firstCount(raw, ['total_tokens', 'totalTokens', 'totalTokenCount', 'total_token_count', 'total']);
+    const thoughts = firstCount(raw, ['thoughtTokens', 'thoughtsTokenCount', 'thoughts_token_count', 'thoughts']) ?? 0;
+    const inclusiveProvider = canonical === 'openai' || canonical === 'google';
+    const totalContradicts = tokenCount(total) && tokenCount(input) && tokenCount(output)
+      && total !== input + output
+      && total !== input + output + thoughts
+      && total !== input + (cached ?? 0) + (cacheWrite ?? 0) + output
+      && total !== input + (cached ?? 0) + (cacheWrite ?? 0) + output + thoughts;
     let reconcileStatus = 'verified';
-    if (cached != null && cacheWrite != null && tokenCount(input) && cached + cacheWrite > input) reconcileStatus = 'mismatch';
-    else if (cached == null || cacheWrite == null || !tokenCount(input) || !tokenCount(output)) reconcileStatus = 'partial';
+    if (totalContradicts || (inclusiveProvider && (cached != null || cacheWrite != null) && tokenCount(input) && (cached ?? 0) + (cacheWrite ?? 0) > input)) {
+      reconcileStatus = 'mismatch';
+    } else if ((tokenCount(cacheWrite) && cacheWrite > 0) || !tokenCount(input) || !tokenCount(output)
+      || (cached == null && cacheWrite == null && !tokenCount(input))) {
+      reconcileStatus = 'partial';
+    }
     const observation = {
       input, output, cached, cacheWrite, cacheWrite5mTokens: null, cacheWrite1hTokens: null,
       reconcileStatus, cacheWriteBreakdownPresent: cacheWrite == null ? true : cacheWrite === 0,
@@ -344,13 +405,14 @@ const SCALAR_USAGE_FIELDS = ['input', 'output', 'cached', 'cacheWrite', 'cacheWr
   'cost', 'costUsd', 'retryCount', 'durationMs', 'waitMs'];
 const SAFE_SCALAR_STRING = /^[A-Za-z0-9][A-Za-z0-9._:\/+-]{0,199}$/;
 
-export function sanitizeScalarUsage(usage) {
+export function sanitizeScalarUsage(usage, { provider = null } = {}) {
   try {
     if (!isObj(usage)) return null;
     // Unwrap wrapper rows shaped like { model, usage: { ... } } (e.g. billingUsage.rows / observedRows).
     const wrapped = isObj(usage.usage) ? usage.usage : null;
     const target = wrapped || usage;
-    const observation = observeTokenUsage(target);
+    const resolvedProvider = provider || usage.provider || target.provider || usage.model || target.model || null;
+    const observation = observeTokenUsage(target, { provider: resolvedProvider });
     const source = observation || target;
     const scalars = {};
     for (const key of SCALAR_USAGE_FIELDS) {
@@ -406,11 +468,20 @@ export function observePromptUsage({ use = null, sessionId = null, response = nu
     const observations = [];
     const push = observation => { if (observation) observations.push(observation); };
     const collected = typeof claude?.observedRows === 'function' ? claude.observedRows() : [];
+    const sdkSumByModel = new Map();
     for (const row of collected) {
       push({ ...(row.usage || {}), model: row.model ?? null, source: 'sdk', ...(row.messageId ? { messageId: row.messageId } : {}) });
+      if (row.model && isObj(row.usage)) {
+        const acc = sdkSumByModel.get(row.model) || { input: 0, output: 0, cached: 0, cacheWrite: 0 };
+        if (Number.isFinite(row.usage.input)) acc.input += row.usage.input;
+        if (Number.isFinite(row.usage.output)) acc.output += row.usage.output;
+        if (Number.isFinite(row.usage.cached)) acc.cached += row.usage.cached;
+        if (Number.isFinite(row.usage.cacheWrite)) acc.cacheWrite += row.usage.cacheWrite;
+        sdkSumByModel.set(row.model, acc);
+      }
     }
     if (isObj(response)) {
-      const directSources = [response.usage, response._meta?.usage, response.message?.usage, response.usageMetadata].filter(isObj);
+      const directSources = [response.usage, response._meta?.usage, response.message?.usage, response.usageMetadata, response.usage_metadata].filter(isObj);
       for (const source of directSources) {
         const obs = observeTokenUsage(source, { provider });
         if (obs) push({ ...obs, source: 'response' });
@@ -418,14 +489,31 @@ export function observePromptUsage({ use = null, sessionId = null, response = nu
       const rows = rowsOf(response);
       if (Array.isArray(rows)) {
         for (const row of rows) {
-          const obs = observeTokenUsage(row?.token_count || row?.usage || row?.usageMetadata, { provider });
+          const tc = row?.token_count || row?.usage || row?.usageMetadata || row?.usage_metadata;
+          let obs = observeTokenUsage(tc, { provider });
           if (!obs) continue;
+          const rowModel = validModel(row?.model) ? row.model : null;
+          // Normalize inclusive Claude quota token_count (totalTokens === inputTokens + outputTokens)
+          // back to uncached input so it reconciles cleanly against per-message SDK input_tokens.
+          if (provider === 'anthropic' && isObj(tc) && tokenCount(tc.totalTokens) && tokenCount(tc.inputTokens) && tokenCount(tc.outputTokens)) {
+            const cachedVal = obs.cached ?? 0;
+            const writeVal = obs.cacheWrite ?? 0;
+            if (cachedVal + writeVal > 0 && cachedVal + writeVal <= tc.inputTokens && tc.totalTokens === tc.inputTokens + tc.outputTokens) {
+              obs = { ...obs, input: tc.inputTokens - cachedVal - writeVal };
+            }
+          }
           // Claude ACP quota.model_usage is a cumulative summary without per-message SDK breakdown;
           // standing alone it cannot be treated as strictly reconciled.
           const reconciled = provider === 'anthropic' && obs.reconcileStatus === 'verified'
             ? { ...obs, reconcileStatus: 'partial', unpricedReason: obs.unpricedReason || 'reconcile_not_verified' }
             : obs;
-          push({ ...reconciled, model: validModel(row?.model) ? row.model : null, source: 'quota' });
+          // Resumed multi-turn Claude sessions report session-cumulative quota strictly above this turn's SDK sum.
+          // Tag as quota_cumulative so downstream reconcilers do not falsely stamp current-turn SDK messages as mismatch.
+          const sdkSum = rowModel ? sdkSumByModel.get(rowModel) : null;
+          const isCumulativeSuperset = provider === 'anthropic' && response.stopReason !== 'cancelled' && Boolean(sdkSum)
+            && ['input', 'output', 'cached', 'cacheWrite'].every(field => !Number.isFinite(reconciled[field]) || reconciled[field] >= sdkSum[field])
+            && ['input', 'output', 'cached', 'cacheWrite'].some(field => Number.isFinite(reconciled[field]) && reconciled[field] > sdkSum[field]);
+          push({ ...reconciled, model: rowModel, source: isCumulativeSuperset ? 'quota_cumulative' : 'quota' });
         }
       }
       if (!directSources.length && (!Array.isArray(rows) || !rows.length)) {
@@ -435,9 +523,21 @@ export function observePromptUsage({ use = null, sessionId = null, response = nu
     }
     if (Array.isArray(updates)) {
       for (const update of updates) {
-        for (const source of [update?.usage, update?.usageMetadata, update?._meta?.usage]) {
+        if (!isObj(update)) continue;
+        const sources = [
+          update.usage, update.usageMetadata, update.usage_metadata,
+          update._meta?.usage, update.token_count,
+          update.info?.total_token_usage, update.total_token_usage, update.last_token_usage,
+          update.payload?.info?.total_token_usage,
+        ].filter(isObj);
+        let matchedAny = false;
+        for (const source of sources) {
           const obs = observeTokenUsage(source, { provider });
-          if (obs) push({ ...obs, source: 'update' });
+          if (obs) { push({ ...obs, source: 'update' }); matchedAny = true; }
+        }
+        if (!matchedAny) {
+          const bare = observeTokenUsage(update, { provider });
+          if (bare) push({ ...bare, source: 'update' });
         }
       }
     }
@@ -451,6 +551,12 @@ export function observePromptUsage({ use = null, sessionId = null, response = nu
 // ---------------------------------------------------------------------------
 
 export const USAGE_LEDGER_FILENAME = 'usage-requests.jsonl';
+export const USAGE_LEDGER_BACKUP_FILENAME = `${USAGE_LEDGER_FILENAME}.1`;
+export function usageLedgerPaths(root) {
+  if (!root || typeof root !== 'string' || !root.trim()) return [];
+  const base = path.resolve(root.trim());
+  return [path.join(base, USAGE_LEDGER_BACKUP_FILENAME), path.join(base, USAGE_LEDGER_FILENAME)];
+}
 
 const LEDGER_TEXT_FIELDS = new Set(['runId', 'rootRunId', 'nodeId', 'requestId', 'sessionId', 'reworkId',
   'acceptanceId', 'platform', 'provider', 'model', 'channel', 'role', 'outcome', 'reconcileStatus',
@@ -514,14 +620,42 @@ export function appendUsageRequestLedger({ root = null, filePath = null, record 
     const bytes = Buffer.byteLength(line);
     const limit = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 4 * 1024 * 1024;
     let existing = 0;
-    try { existing = statSync(target).size; } catch { existing = 0; }
+    let isFile = false;
+    try {
+      const st = statSync(target);
+      if (st.isDirectory()) throw Object.assign(new Error('ledger target is a directory'), { code: 'EISDIR' });
+      isFile = st.isFile();
+      existing = st.size;
+    } catch (statError) {
+      if (statError?.code === 'EISDIR') throw statError;
+      existing = 0;
+    }
     const rotated = existing + bytes > limit;
     mkdirSync(path.dirname(target), { recursive: true });
-    // shortcut: 单文件上限 maxBytes（默认 4 MiB）；超限时丢弃全部旧行只留最新一条，避免无界增长。
-    if (rotated) writeFileSync(target, line, { mode: 0o600 });
-    else appendFileSync(target, line, { mode: 0o600 });
+    // 单文件超限（默认 4 MiB）时先改名保留 .1 备份再开启新文件，防止清空丢失当日账目。
+    const backup = `${target}.1`;
+    let backupWritten = false;
+    if (rotated) {
+      if (isFile && existing > 0) {
+        try {
+          renameSync(target, backup);
+        } catch (renameError) {
+          if (renameError?.code === 'EPERM' || renameError?.code === 'EEXIST') {
+            unlinkSync(backup);
+            renameSync(target, backup);
+          } else {
+            throw renameError;
+          }
+        }
+        try { chmodSync(backup, 0o600); } catch { /* best-effort */ }
+        backupWritten = true;
+      }
+      writeFileSync(target, line, { mode: 0o600 });
+    } else {
+      appendFileSync(target, line, { mode: 0o600 });
+    }
     try { chmodSync(target, 0o600); } catch { /* best-effort: mode already requested at write time */ }
-    result = { ok: true, path: target, bytes, rotated };
+    result = { ok: true, path: target, bytes, rotated, ...(backupWritten ? { backupPath: backup } : {}) };
   } catch (error) {
     result = { ok: false, error: error?.code || error?.message || 'ledger_write_failed' };
   }
@@ -540,11 +674,22 @@ export class ClaudeUsageCollector {
   observe(event) {
     if (event?.type !== 'assistant') return;
     const message = event.message;
-    if (typeof message?.id !== 'string' || !message.id || message.id.length > 256 || !validModel(message.model) || this.messages.size >= 4096) { this.invalid = true; return; }
+    // Ignore local synthetic assistant messages that carry no real model token usage.
+    if (message?.model === '<synthetic>') {
+      const obs = observeTokenUsage(message.usage, { provider: 'anthropic' });
+      if (!obs || ((obs.input ?? 0) === 0 && (obs.output ?? 0) === 0 && (obs.cached ?? 0) === 0 && (obs.cacheWrite ?? 0) === 0)) return;
+    }
+    if (typeof message?.id !== 'string' || !message.id || message.id.length > 256 || !validModel(message.model)
+      || (!this.messages.has(message.id) && this.messages.size >= 4096)) { this.invalid = true; return; }
+    const obs = observeTokenUsage(message.usage, { provider: 'anthropic' });
+    // Trailing content/stop chunks for an already-observed message may omit usage; never clobber captured counts.
+    if (this.messages.has(message.id) && !obs) return;
     const usage = claudeTokenUsage(message.usage);
-    this.messages.set(message.id, { model: message.model, usage });
+    const prev = this.messages.get(message.id);
+    if (prev?.usage && usage && prev.usage.input_tokens === usage.input_tokens && prev.usage.output_tokens > usage.output_tokens) return;
+    this.messages.set(message.id, { model: message.model, usage: usage || (obs ? null : prev?.usage || null) });
     // Strict rows can still be null below; the sanitized counts stay observable either way.
-    this.observations.set(message.id, { messageId: message.id, model: message.model, usage: observeTokenUsage(message.usage, { provider: 'anthropic' }) });
+    this.observations.set(message.id, { messageId: message.id, model: message.model, usage: obs });
   }
   // Lenient view for failed / cancelled / steered turns: sanitized counts per message
   // even when strict pricing rejected the message (missing breakdown, partial, mismatch).
@@ -564,7 +709,17 @@ export class ClaudeUsageCollector {
     }
     if (totals.size !== expected.length || !expected.every(row => {
       const total = totals.get(row.model);
-      return total && Object.keys(total).every(key => tokenCount(row.token_count?.[key]) && total[key] === row.token_count[key]);
+      const tc = row.token_count;
+      if (!total || !isObj(tc)) return false;
+      const tcInput = tc.inputTokens;
+      const tcOutput = tc.outputTokens;
+      const tcCached = tc.cachedInputTokens ?? tc.cacheReadInputTokens ?? tc.cachedReadTokens ?? (total.cachedInputTokens === 0 ? 0 : undefined);
+      const tcWrite = tc.cachedWriteTokens ?? tc.cacheCreationInputTokens ?? tc.cacheWriteInputTokens ?? (total.cachedWriteTokens === 0 ? 0 : undefined);
+      if (![tcInput, tcOutput, tcCached, tcWrite].every(tokenCount)) return false;
+      if (tcOutput !== total.outputTokens || tcCached !== total.cachedInputTokens || tcWrite !== total.cachedWriteTokens) return false;
+      if (tcInput === total.inputTokens) return true;
+      const inclusiveInput = total.inputTokens + total.cachedInputTokens + total.cachedWriteTokens;
+      return tokenCount(tc.totalTokens) && tc.totalTokens === tcInput + tcOutput && tcInput === inclusiveInput;
     })) return null;
     return rows;
   }
@@ -638,7 +793,8 @@ export function promptBillingUsage({ use, sessionId = null, response, claude } =
   try {
     if (!isObj(response)) return null;
     const reportedCost = extractReportedCostUsd(response);
-    if (use === 'claude') {
+    const canonical = normalizeProvider(use);
+    if (canonical === 'anthropic') {
       const expected = rowsOf(response);
       if (expected == null) return hubUsageFallback(use, sessionId, response);
       if (!validRows(expected)) return null;
@@ -650,7 +806,7 @@ export function promptBillingUsage({ use, sessionId = null, response, claude } =
         ...(observedUsage.length ? { observedUsage } : {}),
         ...(reportedCost != null ? { total_cost_usd: reportedCost } : {}) } : null;
     }
-    if (use === 'codex') {
+    if (canonical === 'openai') {
       const expected = rowsOf(response);
       if (expected == null) return hubUsageFallback(use, sessionId, response);
       if (!validRows(expected)) return null;
@@ -679,7 +835,7 @@ export function promptBillingUsage({ use, sessionId = null, response, claude } =
       }
       return { version: 1, provider: 'openai', sessionId, rows, ...(reportedCost != null ? { total_cost_usd: reportedCost } : {}) };
     }
-    if (use === 'acp' || use === 'antigravity' || use === 'workbuddy' || use === 'google') {
+    if (use === 'acp' || canonical === 'google' || canonical === 'workbuddy') {
       const googleRows = googlePromptRows(response);
       if (googleRows) return { version: 1, provider: 'google', sessionId, rows: googleRows, ...(reportedCost != null ? { total_cost_usd: reportedCost } : {}) };
       // Non-priceable ACP responses (e.g. Antigravity display aliases or WorkBuddy ACP carrying
@@ -768,8 +924,14 @@ function extractTokensFromUpdates(updates, provider) {
     if (!isObj(update)) continue;
     const rawUsage = isObj(update.usage) ? update.usage
       : isObj(update.usageMetadata) ? update.usageMetadata
-      : isObj(update._meta?.usage) ? update._meta.usage : null;
-    if (!rawUsage) continue;
+      : isObj(update.usage_metadata) ? update.usage_metadata
+      : isObj(update._meta?.usage) ? update._meta.usage
+      : isObj(update.token_count) ? update.token_count
+      : isObj(update.info?.total_token_usage) ? update.info.total_token_usage
+      : isObj(update.total_token_usage) ? update.total_token_usage
+      : isObj(update.last_token_usage) ? update.last_token_usage
+      : isObj(update.payload?.info?.total_token_usage) ? update.payload.info.total_token_usage
+      : update;
     const tokens = normalizeTokenUsage(rawUsage, { provider });
     if (!tokens) continue;
     if (validModel(update.model)) models.add(update.model);
@@ -827,18 +989,23 @@ export function extractProviderUsage({ platform = null, use = null, event = null
       return { ...quota, ...(reportedCost != null ? { cost: reportedCost } : {}), provider };
     }
 
-    // 2) Gemini usageMetadata
-    const geminiMeta = source.usageMetadata || source._meta?.usageMetadata;
+    // 2) Gemini usageMetadata (camelCase or snake_case)
+    const geminiMeta = source.usageMetadata || source._meta?.usageMetadata || source.usage_metadata || source._meta?.usage_metadata;
     if (isObj(geminiMeta)) {
       const tokens = normalizeTokenUsage(geminiMeta, { provider: 'google' });
       if (tokens) return { ...tokens, ...(reportedCost != null ? { cost: reportedCost } : {}), provider: 'google', models };
     }
 
-    // 3) Direct usage object (native Codex turn.completed, native Claude result.usage, WorkBuddy usage_update, ACP PromptResponse.usage)
+    // 3) Direct usage object (native Codex turn.completed/token_count, native Claude result.usage, WorkBuddy usage_update, ACP PromptResponse.usage, flat token frames)
     const rawUsage = isObj(source.usage) ? source.usage
       : isObj(source._meta?.usage) ? source._meta.usage
       : isObj(source.message?.usage) ? source.message.usage
-      : null;
+      : isObj(source.token_count) ? source.token_count
+      : isObj(source.info?.total_token_usage) ? source.info.total_token_usage
+      : isObj(source.payload?.info?.total_token_usage) ? source.payload.info.total_token_usage
+      : isObj(source.total_token_usage) ? source.total_token_usage
+      : isObj(source.last_token_usage) ? source.last_token_usage
+      : source;
     if (rawUsage) {
       const tokens = normalizeTokenUsage(rawUsage, { provider });
       if (tokens) {

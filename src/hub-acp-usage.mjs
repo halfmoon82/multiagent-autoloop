@@ -4,9 +4,11 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { readBillingSnapshot } from './billing-snapshot.mjs';
+import { isOptStageAgent, resolveOptStagePlatform } from './opt-chain.mjs';
 import {
   extractProviderUsage,
   extractReportedCostUsd,
+  normalizeProvider,
   normalizeTokenUsage,
   observePromptUsage,
   promptBillingUsage,
@@ -37,10 +39,10 @@ function newObservedBag() {
   return { observations: [], seen: new Set() };
 }
 
-function collectScalarObservation(bag, source, { dedupe = true } = {}) {
+function collectScalarObservation(bag, source, { dedupe = true, provider = null } = {}) {
   if (!isObj(bag) || !isObj(source)) return null;
   let scalar = null;
-  try { scalar = sanitizeScalarUsage(source); } catch { return null; }
+  try { scalar = sanitizeScalarUsage(source, { provider }); } catch { return null; }
   if (!scalar) return null;
   // The source observation's accounting state is authoritative: sanitizeScalarUsage may re-derive
   // counts through a lenient normalizer, but that re-derivation must never UPGRADE a partial,
@@ -133,6 +135,34 @@ function addToAcc(acc, usage) {
   }
 }
 
+function usageFromObservedRows(rows, provider = null) {
+  if (!Array.isArray(rows) || !rows.length) return null;
+  const canonical = normalizeProvider(provider);
+  const acc = emptyAcc();
+  for (const row of rows) {
+    if (!isObj(row) || row.reconcileStatus === 'mismatch') continue;
+    const raw = isObj(row.usage) ? row.usage : row;
+    const input = raw.input;
+    const output = raw.output;
+    if (!finiteNonNeg(input) || !finiteNonNeg(output)) continue;
+    const cached = finiteNonNeg(raw.cached) ? raw.cached : 0;
+    const cacheWrite = finiteNonNeg(raw.cacheWrite) ? raw.cacheWrite : 0;
+    const rowProvider = normalizeProvider(row.provider || row.model) || canonical;
+    // Anthropic SDK observations keep input uncached; Hub usage.input represents total input tokens.
+    const alreadyInclusive = finiteNonNeg(raw.totalTokens) && raw.totalTokens === input + output && cached + cacheWrite <= input;
+    const hubInput = !alreadyInclusive && (rowProvider === 'anthropic' || cached + cacheWrite > input)
+      ? input + cached + cacheWrite
+      : input;
+    addToAcc(acc, {
+      input: hubInput,
+      output,
+      ...(finiteNonNeg(raw.cached) ? { cached: raw.cached } : {}),
+      ...(cacheWrite > 0 ? { cacheWrite } : {}),
+    });
+  }
+  return finalizeAcc(acc);
+}
+
 function finalizeAcc(acc) {
   if (!acc.hasTokens && !acc.hasCost) return null;
   return {
@@ -146,7 +176,9 @@ function finalizeAcc(acc) {
 function isContextOnlyUpdate(event) {
   if (!isObj(event)) return false;
   if (event.sessionUpdate !== 'usage_update' && event.type !== 'usage_update') return false;
-  return ('used' in event || 'size' in event) && !isObj(event.usage) && !('input_tokens' in event) && !('inputTokens' in event);
+  return ('used' in event || 'size' in event) && !isObj(event.usage)
+    && !('input_tokens' in event) && !('inputTokens' in event)
+    && !('prompt_tokens' in event) && !('promptTokens' in event);
 }
 
 const KNOWN_USAGE_REPORTING_PLATFORMS = new Set(['codex', 'claude']);
@@ -244,17 +276,20 @@ function parseNdjsonInto(stdout, state, { platform = null } = {}) {
 
     if (event.type === 'assistant' && isObj(event.message)) {
       const msgId = typeof event.message.id === 'string' && event.message.id ? event.message.id : null;
-      if (msgId && isObj(event.message.usage)) {
+      if (isObj(event.message.usage)) {
         const extracted = extractProviderUsage({ platform: platform || 'claude', event });
         if (extracted) {
-          pendingAssistant.set(msgId, extracted);
+          if (msgId) pendingAssistant.set(msgId, extracted);
+          else pendingCumulativeUpdate = extracted;
           for (const m of extracted.models || []) state.models.add(m);
         }
       }
       continue;
     }
 
-    if (event.type === 'usage_update' || event.sessionUpdate === 'usage_update') {
+    if (event.type === 'usage_update' || event.sessionUpdate === 'usage_update'
+      || event.type === 'token_count' || event.sessionUpdate === 'token_count'
+      || (event.type === 'event_msg' && event.payload?.type === 'token_count')) {
       const usd = extractReportedCostUsd(event);
       if (usd != null) turnUpdateUsdCost = usd;
       const extracted = extractProviderUsage({ platform, event });
@@ -269,11 +304,14 @@ function parseNdjsonInto(stdout, state, { platform = null } = {}) {
       continue;
     }
 
-    const isStandaloneStats = !event.type && !event.finished && (isObj(event.stats?.models) || isObj(event.usageMetadata));
+    const isStandaloneStats = !event.type && !event.finished && (isObj(event.stats?.models) || isObj(event.usageMetadata) || isObj(event.usage_metadata));
     if (event.type === 'result' || event.finished === true || isStandaloneStats) {
       state.sawCompletedTurn = true;
       const extracted = extractProviderUsage({ platform, event });
-      const rawClean = cleanUsage(extracted);
+      let rawClean = cleanUsage(extracted);
+      if (!rawClean && event.ok !== false && !event.error && Array.isArray(event.observedUsage) && event.observedUsage.length) {
+        rawClean = cleanUsage(usageFromObservedRows(event.observedUsage, platform));
+      }
       const identity = typeof event.session === 'string' && event.session ? `session:${event.session}`
         : typeof event.uuid === 'string' && event.uuid ? `uuid:${event.uuid}` : null;
       const hasUsageCarrier = Boolean(rawClean) || event.billingUsage !== undefined || event.usage !== undefined;
@@ -397,6 +435,7 @@ export function buildHubAcpResultEvent(baseResult, {
   const base = isObj(baseResult) ? { ...baseResult } : {};
   const failed = failureMode === true || includeScalarUsageOnly === true || base.ok === false || base.error != null;
   const observedRowsOf = value => (Array.isArray(value) ? value : Array.isArray(value?.observations) ? value.observations : []);
+  const resolvedProvider = normalizeProvider(platform || use || billingUsage?.provider || observedUsage?.provider);
   try {
     if (failed) {
       // Failure / cancel / reconciliation-exception branch: only sanitized scalar observations may
@@ -406,21 +445,21 @@ export function buildHubAcpResultEvent(baseResult, {
       if (explicitObserved.length) {
         // Already deduplicated per-message list from the session: preserve distinct messages even
         // when two messages happen to share identical numeric counts.
-        for (const row of explicitObserved) collectScalarObservation(bag, row, { dedupe: false });
+        for (const row of explicitObserved) collectScalarObservation(bag, row, { dedupe: false, provider: resolvedProvider });
       }
       if (!bag.observations.length && Array.isArray(billingUsage?.rows) && billingUsage.rows.length) {
-        for (const row of billingUsage.rows) collectScalarObservation(bag, row, { dedupe: false });
+        for (const row of billingUsage.rows) collectScalarObservation(bag, row, { dedupe: false, provider: resolvedProvider });
       }
       if (!bag.observations.length) {
-        for (const row of observedRowsOf(billingUsage?.observedUsage)) collectScalarObservation(bag, row);
-        if (isObj(billingUsage?.hubUsage)) collectScalarObservation(bag, billingUsage.hubUsage);
-        if (isObj(base.usage)) collectScalarObservation(bag, base.usage);
+        for (const row of observedRowsOf(billingUsage?.observedUsage)) collectScalarObservation(bag, row, { provider: resolvedProvider });
+        if (isObj(billingUsage?.hubUsage)) collectScalarObservation(bag, billingUsage.hubUsage, { provider: resolvedProvider });
+        if (isObj(base.usage)) collectScalarObservation(bag, base.usage, { provider: resolvedProvider });
       }
       let observed = bag.observations;
       if (!observed.length) {
         try {
-          for (const item of observePromptUsage({ use, sessionId, response, claude, updates }).observations || []) {
-            collectScalarObservation(bag, item);
+          for (const item of observePromptUsage({ use: use || platform || resolvedProvider, sessionId, response, claude, updates }).observations || []) {
+            collectScalarObservation(bag, item, { provider: resolvedProvider });
           }
         } catch { /* never block a failed turn on usage extraction */ }
         observed = bag.observations;
@@ -429,22 +468,58 @@ export function buildHubAcpResultEvent(baseResult, {
       const priced = finiteNonNeg(base.usage?.cost) || finiteNonNeg(billingUsage?.rows?.[0]?.cost);
       return { ...base, ...observedSummary(observed, priced) };
     }
-    const resolvedBilling = billingUsage || (response ? promptBillingUsage({ use: use || platform, sessionId, response, claude }) : null);
-    const extracted = extractProviderUsage({ platform, use, response, billingUsage: resolvedBilling, updates });
-    const usage = cleanUsage(extracted);
+    const resolvedBilling = billingUsage || (response ? promptBillingUsage({ use: use || platform || resolvedProvider, sessionId, response, claude }) : null);
+    const extracted = extractProviderUsage({ platform: platform || resolvedProvider, use: use || resolvedProvider, response, billingUsage: resolvedBilling, updates });
     const observations = [];
     const bag = newObservedBag();
-    for (const row of Array.isArray(resolvedBilling?.rows) ? resolvedBilling.rows : []) collectScalarObservation(bag, row);
-    for (const row of observedRowsOf(resolvedBilling?.observedUsage)) collectScalarObservation(bag, row);
-    for (const row of observedRowsOf(observedUsage)) collectScalarObservation(bag, row);
-    if (isObj(resolvedBilling?.hubUsage)) collectScalarObservation(bag, resolvedBilling.hubUsage);
-    for (const item of observePromptUsage({ use, sessionId, response, claude, updates }).observations || []) {
-      collectScalarObservation(bag, item);
+    const explicitObserved = observedRowsOf(observedUsage);
+    const billingRows = Array.isArray(resolvedBilling?.rows) ? resolvedBilling.rows : [];
+    const billingObserved = observedRowsOf(resolvedBilling?.observedUsage);
+    const coveredModels = new Set();
+    const noteModel = row => { if (typeof row?.model === 'string' && row.model) coveredModels.add(row.model); };
+    let hasPerMessageSdkRows = false;
+    if (billingRows.length) {
+      hasPerMessageSdkRows = true;
+      for (const row of billingRows) { noteModel(row); collectScalarObservation(bag, row, { dedupe: false, provider: resolvedProvider }); }
+    } else if (explicitObserved.length) {
+      hasPerMessageSdkRows = true;
+      for (const row of explicitObserved) { noteModel(row); collectScalarObservation(bag, row, { dedupe: false, provider: resolvedProvider }); }
+    } else if (billingObserved.length) {
+      hasPerMessageSdkRows = true;
+      for (const row of billingObserved) { noteModel(row); collectScalarObservation(bag, row, { dedupe: false, provider: resolvedProvider }); }
+    }
+    if (isObj(resolvedBilling?.hubUsage) && !bag.observations.length) {
+      collectScalarObservation(bag, resolvedBilling.hubUsage, { provider: resolvedProvider });
+    }
+    const promptObs = observePromptUsage({ use: use || platform || resolvedProvider, sessionId, response, claude, updates }).observations || [];
+    const sdkFromPrompt = promptObs.filter(item => item?.source === 'sdk');
+    if (sdkFromPrompt.length) {
+      hasPerMessageSdkRows = true;
+      for (const item of sdkFromPrompt) noteModel(item);
+      if (!bag.observations.length) {
+        for (const item of sdkFromPrompt) collectScalarObservation(bag, item, { dedupe: false, provider: resolvedProvider });
+      }
+    }
+    for (const item of promptObs) {
+      if (item?.source === 'sdk') continue;
+      // Do not append cumulative quota rows already covered by per-message SDK rows; doing so would
+      // duplicate counts and falsely downgrade a verified multi-message Claude turn to partial.
+      if ((item?.source === 'quota' || item?.source === 'quota_cumulative') && hasPerMessageSdkRows
+        && (!item.model || coveredModels.size === 0 || coveredModels.has(item.model))) continue;
+      collectScalarObservation(bag, item, { provider: resolvedProvider });
     }
     if (Array.isArray(extracted?.observedUsage)) {
-      for (const item of extracted.observedUsage) collectScalarObservation(bag, item);
+      for (const item of extracted.observedUsage) collectScalarObservation(bag, item, { provider: resolvedProvider });
     }
     observations.push(...bag.observations);
+    const hasCumulativeQuota = resolvedProvider === 'anthropic' && !resolvedBilling
+      && sdkFromPrompt.length > 0 && promptObs.some(item => item?.source === 'quota_cumulative');
+    const usage = hasCumulativeQuota
+      ? cleanUsage(usageFromObservedRows(sdkFromPrompt, 'anthropic'))
+      : (cleanUsage(extracted) || cleanUsage(usageFromObservedRows(
+        explicitObserved.length ? explicitObserved : observations,
+        resolvedProvider,
+      )));
     const priced = finiteNonNeg(usage?.cost);
     return {
       ...base,
@@ -617,6 +692,10 @@ export function canonicalPlatformFromHint(id, agent, agents = {}, seen = new Set
     if (seen.has(id)) return 'unknown';
     seen.add(id);
   }
+  if (isOptStageAgent(id, agent)) {
+    const stagePlatform = resolveOptStagePlatform(id, agent, agents);
+    if (stagePlatform) return canonicalPlatformFromHint(stagePlatform, agents[stagePlatform], agents, seen);
+  }
   if (isObj(agent) && ['hub-session', 'console-session'].includes(agent.command?.[0]) && agent.command[1]) {
     const sourceId = agent.command[1];
     return canonicalPlatformFromHint(sourceId, agents[sourceId], agents, seen);
@@ -641,7 +720,8 @@ export function canonicalPlatformFromHint(id, agent, agents = {}, seen = new Set
   return stripped || 'unknown';
 }
 
-function classifyRunChannel(agent) {
+function classifyRunChannel(agent, agentId = '') {
+  if (isOptStageAgent(agentId, agent)) return 'opt-chain';
   const use = String(agent?.use || '').trim().toLowerCase();
   if (!use) return 'unknown';
   if (NO_MODEL_USES.has(use)) return 'no-model';
@@ -716,8 +796,9 @@ export function diagnoseUsageReceipts({ runs = [], agents = {}, root = null, ind
     if (!isObj(run)) continue;
     const agentId = String(run.agent || '').trim();
     const agent = agentId && isObj(agents) ? agents[agentId] : null;
-    const channel = classifyRunChannel(agent);
-    if (run.usageNoModel || noModelSet.has(agentId) || channel === 'no-model') {
+    const channel = classifyRunChannel(agent, agentId);
+    const isOptStage = isOptStageAgent(agentId, agent);
+    if (!isOptStage && (run.usageNoModel || noModelSet.has(agentId) || channel === 'no-model')) {
       excludedNoModel += 1;
       continue;
     }

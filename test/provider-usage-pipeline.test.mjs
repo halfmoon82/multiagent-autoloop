@@ -9,7 +9,7 @@ import { ConsoleWorkerRequests, runConsoleWorker } from '../src/console-acp-work
 import { fakeAcp } from './fake-acp.mjs';
 import { probeCodexRun } from '../src/official-cost.mjs';
 import { observeTokenUsage, observePromptUsage, sanitizeScalarUsage, appendUsageRequestLedger,
-  ClaudeUsageCollector, USAGE_LEDGER_FILENAME } from '../src/provider-usage.mjs';
+  ClaudeUsageCollector, promptBillingUsage, USAGE_LEDGER_FILENAME, USAGE_LEDGER_BACKUP_FILENAME } from '../src/provider-usage.mjs';
 
 for (const use of ['codex', 'claude']) test(`${use} ACP：prompt 计费证据经 manager、finish、worker stdout 到探针，重复 finish 不重计`, async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'provider-usage-pipeline-'));
@@ -236,3 +236,123 @@ for (const [outcome, options] of [['cancelled', { stopReason: 'cancelled' }], ['
     }
   });
 }
+
+
+test('appendUsageRequestLedger：超限轮转保留 .1 备份（0600）防止清空丢失当日账', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'usage-ledger-rotate-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const activeFile = path.join(root, USAGE_LEDGER_FILENAME);
+  const backupFile = path.join(root, USAGE_LEDGER_BACKUP_FILENAME);
+  assert.equal(USAGE_LEDGER_BACKUP_FILENAME, 'usage-requests.jsonl.1');
+
+  const r1 = appendUsageRequestLedger({ root, maxBytes: 180, record: { runId: '1001', outcome: 'ok', inputTokens: 100, outputTokens: 10 } });
+  const r2 = appendUsageRequestLedger({ root, maxBytes: 180, record: { runId: '1002', outcome: 'ok', inputTokens: 200, outputTokens: 20 } });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.rotated, false);
+  assert.equal(r2.ok, true);
+  assert.equal(r2.rotated, false);
+
+  // 第三条越过 maxBytes：必须先把旧文件改名保留为 .1 备份，再把新行写入主文件
+  const r3 = appendUsageRequestLedger({ root, maxBytes: 180, record: { runId: '1003', outcome: 'ok', inputTokens: 300, outputTokens: 30 } });
+  assert.equal(r3.ok, true);
+  assert.equal(r3.rotated, true);
+  assert.equal(r3.backupPath, backupFile);
+  assert.equal(statSync(activeFile).mode & 0o777, 0o600);
+  assert.equal(statSync(backupFile).mode & 0o777, 0o600);
+
+  const backupRows = readFileSync(backupFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  const activeRows = readFileSync(activeFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.deepEqual(backupRows.map(r => r.runId), ['1001', '1002'], '轮转前的历史账目必须完整保留在 .1 备份');
+  assert.deepEqual(activeRows.map(r => r.runId), ['1003'], '新写入行进入主文件');
+});
+
+test('Claude 对账修正：流式空 usage 分片、synthetic 消息、inclusive/别名 quota 与续跑累计 quota 不误判 mismatch', async t => {
+  const model = 'claude-opus-5-5';
+
+  // 1) ClaudeUsageCollector：空 usage 分片与 <synthetic> 空消息不抹掉已采集用量；支持 inclusive totalTokens 与别名键
+  const collector = new ClaudeUsageCollector();
+  collector.observe({ type: 'assistant', message: { id: 'm1', model, usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 2000, cache_creation_input_tokens: 500, cache_creation: { ephemeral_5m_input_tokens: 400, ephemeral_1h_input_tokens: 100 } } } });
+  collector.observe({ type: 'assistant', message: { id: 'm1', model, content: [{ type: 'text', text: 'trailing chunk without usage' }] } });
+  collector.observe({ type: 'assistant', message: { id: 'm-syn', model: '<synthetic>', content: [{ type: 'text', text: 'local note' }] } });
+  collector.observe({ type: 'assistant', message: { id: 'm2', model, usage: { input_tokens: 50, output_tokens: 20, cache_read_input_tokens: 1000, cache_creation_input_tokens: 100, cache_creation: { ephemeral_5m_input_tokens: 60, ephemeral_1h_input_tokens: 40 } } } });
+
+  const inclusiveBilling = promptBillingUsage({
+    use: 'claude-tier-heavy',
+    sessionId: 'sess-inc',
+    claude: collector,
+    response: {
+      _meta: {
+        quota: {
+          model_usage: [{
+            model,
+            token_count: { inputTokens: 3750, cacheReadInputTokens: 3000, cacheCreationInputTokens: 600, outputTokens: 30, totalTokens: 3780 },
+          }],
+        },
+      },
+    },
+  });
+  assert.ok(inclusiveBilling, 'inclusive quota + 别名键 + 尾部空 usage 分片必须通过严格对账');
+  assert.equal(inclusiveBilling.rows.length, 2);
+
+  // 2) 短键 Claude 观测（cached + cacheWrite > input）二次脱敏绝不误标 mismatch
+  const shortObs = observeTokenUsage({ input: 100, output: 10, cached: 2000, cacheWrite: 500 });
+  assert.notEqual(shortObs.reconcileStatus, 'mismatch', 'Claude 独立缓存语义不得误判为 mismatch');
+  assert.equal(shortObs.reconcileStatus, 'partial');
+  const shortScalar = sanitizeScalarUsage({ input: 100, output: 10, cached: 2000, cacheWrite: 500 });
+  assert.notEqual(shortScalar.reconcileStatus, 'mismatch');
+
+  // 3) 多轮续跑累计 quota（quota 严格大于本轮 SDK 合计）：会话收口不把有效 SDK 消息误判为 mismatch
+  const root = mkdtempSync(path.join(tmpdir(), 'claude-cum-quota-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'project'); execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const dir = path.join(root, 'worker', 'runs', '310-1'); mkdirSync(dir, { recursive: true });
+  const contextFile = path.join(dir, 'context.json'); writeFileSync(contextFile, '{}');
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    agents: {
+      claude: { worker: 'w', use: 'claude', access: 'edit', model },
+      bridge: { worker: 'w', use: 'hub-acp', access: 'edit', command: ['hub-session', 'claude'], model },
+    },
+    rules: [],
+  }));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({ billingByPlatform: { claude: 'pay-as-you-go' }, fullAccessByPlatform: { claude: false } }));
+  const fake = fakeAcp({
+    sdkMessages: [
+      { type: 'assistant', message: { id: 'turn2-a', model, usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 2000, cache_creation_input_tokens: 0 } } },
+      { type: 'assistant', message: { id: 'turn2-b', model, usage: { input_tokens: 50, output_tokens: 20, cache_read_input_tokens: 1000, cache_creation_input_tokens: 0 } } },
+    ],
+    // 模拟续跑会话：quota 含前序轮次累计，严格大于本轮两条 SDK 之和（150 / 30 / 3000）
+    promptResponse: {
+      _meta: {
+        quota: {
+          model_usage: [{
+            model,
+            token_count: { inputTokens: 500, outputTokens: 120, cachedInputTokens: 9000, cachedWriteTokens: 0, totalTokens: 9620 },
+          }],
+        },
+      },
+    },
+    updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'turn2 done' } }],
+  });
+  const manager = new SchedulingSessionManager({ cwd: project, archiveRoot: root, hubScheduling: false, userCodexHome: path.join(root, 'empty'), spawnFn: () => fake.child });
+  t.after(() => manager.dispose());
+  const requests = new ConsoleWorkerRequests(manager, { contextFile });
+  const emitted = [];
+  const requestFn = async (endpoint, body) => {
+    if (endpoint === '/api/worker-sessions') return requests.start({ root, rulesFile, projectRoots: [root] }, body);
+    if (endpoint === '/api/scheduling-sessions') return manager.list();
+    const [, id, action] = /^\/api\/worker-sessions\/([^/]+)\/(finish|cancel)$/.exec(endpoint);
+    return action === 'finish' ? requests.finish(id) : requests.cancel(id);
+  };
+  assert.equal(await runConsoleWorker({ command: ['hub-session', 'claude'], model, cwd: project, prompt: 'fixture', access: 'edit', contextFile }, {
+    requestFn, pollMs: 1, emit: event => emitted.push(event),
+  }), 'turn2 done');
+  const result = emitted.find(event => event.type === 'result');
+  assert.ok(result, '必须产出终态 result 事件');
+  assert.notEqual(result.reconcileStatus, 'mismatch', '续跑会话累计 quota 不得将本轮有效 SDK 消息误判为 mismatch');
+  // 本轮真实 SDK Token（150+3000=3150 input, 30 output）写回 Hub result.usage，且不编造费用
+  assert.deepEqual(result.usage, { input: 3150, output: 30, cached: 3000 });
+  const ledgerRows = readFileSync(path.join(root, USAGE_LEDGER_FILENAME), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.ok(ledgerRows.every(row => row.reconcileStatus !== 'mismatch'), '旁车账本不得出现误判 mismatch');
+  assert.ok(ledgerRows.every(row => row.runId === '310'), '普通 Hub run 的数字 runId 必须落账');
+});
