@@ -696,3 +696,77 @@ test('narrow tabs: ensurePanelTab and selectResearchModeInPanel switch from 对�
   const desktopCdp = { evaluate: async expr => new Function('document', `return ${expr}`)(desktopDoc) };
   assert.equal(await ensurePanelTab(desktopCdp, ['Sources', '来源']), false);
 });
+
+test('selectResearchModeInPanel waits for delayed Research toggle mount on desktop 3-column layout and delayed menu items', async () => {
+  const makeEl = ({ text = '', role = null, onClick = () => {} }) => ({
+    offsetParent: {},
+    innerText: text,
+    getClientRects: () => [{}],
+    getAttribute: name => (name === 'role' ? role : null),
+    cloneNode() { return { innerText: text, querySelectorAll: () => [] }; },
+    click: onClick,
+  });
+
+  // 1) 桌面三栏（无 role="tab"，ensurePanelTab 返回 false），按钮在第 3 次轮询才挂载
+  let spPolls = 0;
+  let menuPolls = 0;
+  let toggleClicks = 0;
+  let menuOpen = false;
+  let mode = 'Fast Research';
+  const delayedDoc = {
+    querySelector(sel) {
+      if (sel !== '.source-panel') return null;
+      return {
+        querySelectorAll(sub) {
+          if (sub !== 'button') return [];
+          spPolls += 1;
+          if (spPolls < 3) return [];
+          return [makeEl({ text: mode, onClick: () => { toggleClicks += 1; menuOpen = true; } })];
+        },
+      };
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('menuitem') && menuOpen) {
+        menuPolls += 1;
+        if (menuPolls < 3) return [];
+        return [makeEl({ role: 'menuitem', text: 'Deep Research', onClick: () => { mode = 'Deep Research'; menuOpen = false; } })];
+      }
+      return [];
+    },
+  };
+  const delayedCdp = { evaluate: async expr => new Function('document', `return ${expr}`)(delayedDoc) };
+  assert.equal(await selectResearchModeInPanel(delayedCdp, 'Deep Research', { timeoutMs: 500, intervalMs: 10, menuTimeoutMs: 200 }), true);
+  assert.equal(mode, 'Deep Research');
+  assert.equal(toggleClicks, 1, 'delayed menu mount must not click toggle again and close it');
+
+  // 2) 按钮始终未挂载时超时抛 MODE_SELECTOR_NOT_FOUND
+  const emptyDoc = { querySelector: () => ({ querySelectorAll: () => [] }), querySelectorAll: () => [] };
+  const emptyCdp = { evaluate: async expr => new Function('document', `return ${expr}`)(emptyDoc) };
+  await assert.rejects(
+    () => selectResearchModeInPanel(emptyCdp, 'Deep Research', { timeoutMs: 40, intervalMs: 10, menuTimeoutMs: 50 }),
+    err => err?.code === 'MODE_SELECTOR_NOT_FOUND',
+  );
+
+  // 3) 按钮存在但菜单项缺失时最多点 3 次即抛 MODE_OPTION_NOT_FOUND
+  let brokenClicks = 0;
+  const brokenMenuDoc = {
+    querySelector: sel => (sel === '.source-panel'
+      ? { querySelectorAll: sub => (sub === 'button' ? [makeEl({ text: 'Fast Research', onClick: () => { brokenClicks += 1; } })] : []) }
+      : null),
+    querySelectorAll: () => [],
+  };
+  const brokenMenuCdp = { evaluate: async expr => new Function('document', `return ${expr}`)(brokenMenuDoc) };
+  await assert.rejects(
+    () => selectResearchModeInPanel(brokenMenuCdp, 'Deep Research', { timeoutMs: 500, intervalMs: 10, menuTimeoutMs: 25 }),
+    err => err?.code === 'MODE_OPTION_NOT_FOUND',
+  );
+  assert.equal(brokenClicks, 3);
+
+  // 4) 等待挂载期间取消信号应立刻中止
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () => selectResearchModeInPanel(emptyCdp, 'Deep Research', { timeoutMs: 500, intervalMs: 10, signal: ac.signal }),
+    err => err?.code === 'CANCELLED',
+  );
+});
