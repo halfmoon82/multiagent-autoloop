@@ -1,0 +1,82 @@
+{
+  "schema": 2,
+  "designId": "2027-01-01-post-263-regression-fix",
+  "verifierPath": "docs/design/2027-01-01-post-263-regression-fix/verifier.mjs",
+  "fallbackVerifierPath": "docs/design/2027-01-01-post-263-regression-fix/fallback.mjs",
+  "artifacts": [
+    {
+      "path": "docs/2027-01-01-post-263-regression-fix-design.html",
+      "sha256": "68afd4ff63c332efc1ab75e32c542b5b6efa591c353587245b838a49d7c00ea9"
+    },
+    {
+      "path": "docs/2027-01-01-post-263-regression-fix-design.pdf",
+      "sha256": "543a380e5c1f0dd4b1a1cac6e0d27cb45796e3cb656ddda625e7f78f8381d6ae"
+    },
+    {
+      "path": "docs/design/2027-01-01-post-263-regression-fix/verifier.mjs",
+      "sha256": "9149e77474e484f7dbd095f413e98dc830a1763579b17e12629268cdb0ad87da"
+    },
+    {
+      "path": "docs/design/2027-01-01-post-263-regression-fix/fallback.mjs",
+      "sha256": "52cd32457e5e6af0c84720a8f0340207e2a995aa4201b4485b9509f1fe799809"
+    }
+  ],
+  "surfaces": [
+    {
+      "id": "artifact-labels",
+      "route": "sessions",
+      "change": "modify",
+      "comparisonPath": "docs/2027-01-01-post-263-regression-fix-design.html",
+      "referencePaths": [
+        "docs/2027-01-01-post-263-regression-fix-design.html"
+      ],
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "explicit-and-fallback-labels"
+      ],
+      "interactions": [
+        "open-artifacts-panel"
+      ]
+    },
+    {
+      "id": "session-create-dialog",
+      "route": "sessions",
+      "change": "modify",
+      "comparisonPath": "docs/2027-01-01-post-263-regression-fix-design.html",
+      "referencePaths": [
+        "docs/2027-01-01-post-263-regression-fix-design.html"
+      ],
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "conflict-unclosed",
+        "create-uncertain"
+      ],
+      "interactions": [
+        "conflict-replace"
+      ]
+    },
+    {
+      "id": "harmony-dag-capacity",
+      "route": "dag",
+      "change": "modify",
+      "comparisonPath": "docs/2027-01-01-post-263-regression-fix-design.html",
+      "referencePaths": [
+        "docs/2027-01-01-post-263-regression-fix-design.html"
+      ],
+      "viewports": [
+        "390x844"
+      ],
+      "states": [
+        "harmony-dag-tab",
+        "harmony-overview-tab"
+      ],
+      "interactions": []
+    }
+  ]
+}

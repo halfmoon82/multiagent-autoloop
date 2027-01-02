@@ -299,6 +299,8 @@ test('/api/state 返回预计算结果 + 本地卡片覆盖，库故障退回快
     configuredCapacity: 2,
     dispatchable: null,
     waitingReason: 'unverified',
+    emptySlotReason: 'lane-busy',
+    reasonCounts: { 'lane-busy': 1 },
   }, '预计算快照也必须携带容量事实，不能在快照路径遗漏');
   assert.equal(res.headers.get('x-nomoto-state-stale'), null);
 
@@ -406,4 +408,49 @@ test('控制台启动时 hub.db 尚未生成，后续生成后自动恢复本地
   const body = await after.json();
   assert.equal(body.cardsStale, undefined, 'hub.db 生成后不再停留在卡片降级状态');
   assert.equal(body.cards[0].title, '本地新卡片');
+});
+
+test('onPersisted 在磁盘快照落盘后非阻塞触发：即使回调永不 resolve 也不阻塞 precomputing 与后续周期（F2）', async t => {
+  resetHubStateCache();
+  const root = makeRoot(t, 'hub-snap-persisted-');
+  const scheduler = manualScheduler();
+  let seq = 1;
+  const hub = await fakeHub((_req, res) => json(res, { seq, runs: [{ id: seq, state: 'done' }], cards: [] }));
+  t.after(() => close(hub.server));
+  const snapshot = createHubSnapshot({
+    config: { hubUrl: hub.url, ownerKey: 'owner-k', root },
+    intervalMs: 30_000,
+    readState: cfg => hubRequest(cfg, '/v1/state', { cacheMs: 0 }),
+    ...scheduler,
+  });
+  t.after(() => snapshot.stop());
+
+  const observed = [];
+  let neverResolvingCount = 0;
+  // 故意注册一个永不 resolve 的异步监听和一个抛错监听，验证快照刷新、readSnapshot 与下一周期全都不受阻塞。
+  const unsubHang = snapshot.onPersisted(view => {
+    neverResolvingCount += 1;
+    const disk = readSnapshotFile(root, { now: scheduler.now });
+    observed.push({ viewSeq: view.state.seq, diskSeq: disk?.state?.seq });
+    return new Promise(() => {});
+  });
+  snapshot.onPersisted(() => { throw new Error('boom-sync'); });
+
+  await snapshot.start();
+  const firstView = await snapshot.readSnapshot();
+  assert.equal(firstView.state.seq, 1);
+  assert.deepEqual(observed, [{ viewSeq: 1, diskSeq: 1 }], 'onPersisted 触发时磁盘快照已落盘且内容一致');
+  assert.equal(neverResolvingCount, 1);
+
+  seq = 2;
+  await scheduler.advance(30_000);
+  const secondView = await snapshot.readSnapshot();
+  assert.equal(secondView.state.seq, 2, '挂起的 onPersisted 不阻塞下一轮周期刷新与 readSnapshot');
+  assert.equal(observed.length, 2);
+  assert.deepEqual(observed[1], { viewSeq: 2, diskSeq: 2 });
+
+  unsubHang();
+  seq = 3;
+  await scheduler.advance(30_000);
+  assert.equal(observed.length, 2, '取消订阅后不再收到通知');
 });

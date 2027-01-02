@@ -17,7 +17,8 @@ import {
 } from '../src/plugins/notebooklm/policy.mjs';
 import { JobStore } from '../src/plugins/notebooklm/jobs.mjs';
 import { createNotebooklmService, hasPaidPlanBadge } from '../src/plugins/notebooklm/server.mjs';
-import { openNotebook } from '../src/plugins/notebooklm/notebook-page.mjs';
+import { openNotebook, ensurePanelTab, selectResearchModeInPanel } from '../src/plugins/notebooklm/notebook-page.mjs';
+import crypto from 'node:crypto';
 
 function tempDir(t) {
   const dir = mkdtempSync(path.join(tmpdir(), 'nb-engine-'));
@@ -559,4 +560,139 @@ test('login: check_login maps landingSignIn to login_required and keeps queue pa
   assert.equal(loadSettings(dir).loginStatus, 'login_required');
   const panel = await svc.callTool('notebooklm_panel_state');
   assert.equal(panel.structuredContent.queueStats.paused, true);
+});
+
+function createMinimalWsCdpServer(t) {
+  const received = [];
+  const srv = http.createServer((req, res) => {
+    const port = srv.address().port;
+    if (req.url === '/json/version') {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ Browser: 'Chrome/fake', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/fake` }));
+      return;
+    }
+    if (req.url === '/json/list') {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify([{ id: 'tab-1', type: 'page', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/tab-1` }]));
+      return;
+    }
+    if (req.url?.startsWith('/json/close/')) {
+      res.end('Target is closing');
+      return;
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+  srv.on('upgrade', (req, socket) => {
+    const key = req.headers['sec-websocket-key'];
+    const accept = crypto.createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    let buf = Buffer.alloc(0);
+    const sendJson = obj => {
+      const payload = Buffer.from(JSON.stringify(obj), 'utf8');
+      const header = payload.length < 126
+        ? Buffer.from([0x81, payload.length])
+        : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
+      socket.write(Buffer.concat([header, payload]));
+    };
+    socket.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        const opcode = buf[0] & 0x0f;
+        if (opcode === 0x08) { socket.end(); return; }
+        let len = buf[1] & 0x7f;
+        let offset = 2;
+        if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); offset = 4; }
+        const masked = Boolean(buf[1] & 0x80);
+        const maskLen = masked ? 4 : 0;
+        if (buf.length < offset + maskLen + len) return;
+        const mask = masked ? buf.subarray(offset, offset + 4) : null;
+        const raw = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + len));
+        if (mask) for (let i = 0; i < raw.length; i++) raw[i] ^= mask[i % 4];
+        buf = buf.subarray(offset + maskLen + len);
+        if (opcode !== 0x01) continue;
+        const msg = JSON.parse(raw.toString('utf8'));
+        received.push({ path: req.url, method: msg.method, params: msg.params });
+        const result = msg.method === 'Target.createTarget' ? { targetId: 'tab-1' } : {};
+        sendJson({ id: msg.id, result });
+      }
+    });
+  });
+  t.after(() => new Promise(r => srv.close(r)));
+  return new Promise(resolve => srv.listen(0, '127.0.0.1', () => resolve({ srv, received })));
+}
+
+test('viewport: openPage sets desktop device metrics override on task tab without touching host window', async t => {
+  const dir = tempDir(t);
+  const { srv, received } = await createMinimalWsCdpServer(t);
+  const prevEnv = process.env.NOTEBOOKLM_ATTACH_URL;
+  process.env.NOTEBOOKLM_ATTACH_URL = `http://127.0.0.1:${srv.address().port}`;
+  t.after(() => { if (prevEnv === undefined) delete process.env.NOTEBOOKLM_ATTACH_URL; else process.env.NOTEBOOKLM_ATTACH_URL = prevEnv; });
+  const manager = new NotebookBrowserManager(dir);
+  const page = await manager.openPage('about:blank', { background: true });
+  await page.close();
+  const override = received.find(m => m.path === '/devtools/page/tab-1' && m.method === 'Emulation.setDeviceMetricsOverride');
+  assert.ok(override, 'openPage must send Emulation.setDeviceMetricsOverride on the task tab');
+  assert.ok(override.params.width >= 1280, `viewport width must trigger desktop 3-column layout, got ${override.params.width}`);
+  assert.ok(override.params.height >= 720, `viewport height must fit desktop layout, got ${override.params.height}`);
+  assert.equal(override.params.mobile, false);
+  assert.ok(!received.some(m => m.method === 'Browser.setWindowBounds'), 'must not resize shared visible Chrome window');
+});
+
+test('narrow tabs: ensurePanelTab and selectResearchModeInPanel switch from 对话 to Sources tab before locating Research toggle', async () => {
+  let activeTab = '对话';
+  let clickedTabs = [];
+  let menuOpen = false;
+  let mode = 'Fast Research';
+  const makeEl = ({ tag = 'BUTTON', role = null, text = '', ariaSelected = null, onClick = () => {}, visible = true }) => ({
+    tagName: tag,
+    offsetParent: visible ? {} : null,
+    innerText: text,
+    getClientRects: () => (visible ? [{}] : []),
+    getAttribute: name => (name === 'role' ? role : name === 'aria-selected' ? ariaSelected : null),
+    cloneNode() { return { innerText: text, querySelectorAll: () => [] }; },
+    click: onClick,
+  });
+  const doc = {
+    querySelector(sel) {
+      if (sel === '.source-panel') {
+        return {
+          querySelectorAll(sub) {
+            if (sub !== 'button' || activeTab !== 'Sources') return [];
+            return [makeEl({ text: mode, onClick: () => { menuOpen = true; } })];
+          },
+        };
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('role="tab"')) {
+        return ['Sources', '对话', 'Studio'].map(name => makeEl({
+          role: 'tab',
+          text: name,
+          ariaSelected: activeTab === name ? 'true' : 'false',
+          onClick: () => { clickedTabs.push(name); activeTab = name; },
+        }));
+      }
+      if (sel.includes('menuitem') && menuOpen) {
+        return [makeEl({ role: 'menuitem', text: 'Deep Research', onClick: () => { mode = 'Deep Research'; menuOpen = false; } })];
+      }
+      return [];
+    },
+  };
+  const cdp = { evaluate: async expr => new Function('document', `return ${expr}`)(doc) };
+
+  // 已在目标 tab 时不重复点击
+  assert.equal(await ensurePanelTab(cdp, ['对话', 'Chat']), false);
+  // 从「对话」切到「Sources」后才找得到 Research 下拉按钮
+  assert.equal(await selectResearchModeInPanel(cdp, 'Deep Research'), true);
+  assert.deepEqual(clickedTabs, ['Sources']);
+  assert.equal(activeTab, 'Sources');
+
+  // 桌面三栏（无 role="tab"）时直接无副作用返回 false
+  const desktopDoc = { querySelector: () => null, querySelectorAll: () => [] };
+  const desktopCdp = { evaluate: async expr => new Function('document', `return ${expr}`)(desktopDoc) };
+  assert.equal(await ensurePanelTab(desktopCdp, ['Sources', '来源']), false);
 });

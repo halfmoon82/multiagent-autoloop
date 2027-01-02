@@ -28,7 +28,7 @@ function args() {
 
 // 拒答/限额信号：有的 CLI（实测 codebuddy/ACP）被拒时把「429 额度已用尽」打到输出但退出码仍是 0，
 // 只看退出码会把永久拒答误判为已恢复（2026-11-24/25 事故：绕行被自动回归后真实派发再次 refusal）。
-export const PROBE_REFUSAL_RE = /额度已用尽|余额不足|refusal|rate\s?limit|too many requests|quota[_\s-]?(exhausted|balance)|bizCode=14018|httpStatus=429/i;
+export const PROBE_REFUSAL_RE = /额度已用尽|余额不足|refusal|rate\s?limit|too many requests|quota[_\s-]?(?:exhausted|balance|exceeded)|exceeds?\s+frequency\s+limit|frequency\s+limit|频率限制|bizCode=14018|httpStatus=429/i;
 const PROBE_OUTPUT_CAP = 65536;
 
 /** 收集输出到封顶缓冲（data 事件本身就在排水，不会堵管道），超帽后丢弃内容只计数。 */

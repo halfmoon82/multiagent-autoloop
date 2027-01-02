@@ -26,7 +26,7 @@ import { compareArtifacts, listExplicitSessionArtifacts, readArtifact, resolveDo
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { PONYTAIL_DEV_PROMPT, PONYTAIL_DESIGN_PROMPT, CONTEXT_ECONOMY_PROMPT } from './ponytail-guide.mjs';
-import { findLegacyCodexHome, prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
+import { findLegacyCodexHome, migrateUserCodexSessions, prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
 import { applyCodexHomeConfig } from './plugins/billion-context/codex.mjs';
 import { buildDirectEnv } from './plugins/billion-context/wiring.mjs';
 import { HubSchedulingSessionAdapter, HubSchedulingError, HUB_SCHEDULING_AGENT_LABEL, HUB_RECONCILE_INTERVAL_MS, schedulingSubject, schedulingEventId, mapHubStateToStatus, numericEventId, readHubRun, hubEventBlockedReason, queuedActivityText, isHubSessionClosedOnDisk } from './hub-scheduling-session.mjs';
@@ -464,7 +464,12 @@ const isCodeBuddyLaunch = (use, launch) => use === 'acp'
   && (/^codebuddy(?:\.exe)?$/i.test(path.basename(launch?.command?.[0] || '')) || /workbuddy|codebuddy/i.test(`${launch?.platform || ''} ${launch?.label || ''}`));
 
 function formatSessionOpenError(error, { use = 'codex', launch = null } = {}) {
-  const base = safeMessage(error);
+  // 上游 JSON-RPC 错误可能只给通用 "Internal error"，细节在 error.data.details（如 "no rollout found"）：
+  // 先脱敏再压成单行透出，既不泄露凭据，也让下游不可续接判定（resumeInvalidated 正则）能命中真实原因。
+  const baseMessage = safeMessage(error);
+  const rawDetail = typeof error?.data?.details === 'string' ? error.data.details.trim() : '';
+  const detail = rawDetail ? redactTitle(rawDetail).replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300) : '';
+  const base = detail && !baseMessage.includes(detail) ? `${baseMessage}（${detail}）` : baseMessage;
   const isAuth = error?.data?.category === 'auth' || authenticationFailure(base);
   if (!isAuth) return base;
   if (isCodeBuddyLaunch(use, launch)) return `${base}（WorkBuddy/CodeBuddy 尚未登录或凭据文件无法读取：请先在不受沙盒限制的系统原生终端运行 codebuddy 并执行 /login 完成扫码登录；若已登录仍报此错，请勿在 WorkBuddy 沙盒或受限权限壳内启动控制台）`;
@@ -527,6 +532,33 @@ export function sessionCompactHost({ use = '', antigravity = false, platformLabe
 }
 
 /** billion-context 接线归属：主人手动会话走 userSession，调度/后台走 backgroundTask（Spec §2.1 开关分流）。 */
+/**
+ * Claude 会话 session/new 的 _meta：~/.claude/settings.json 的 env 优先级高于进程 env，
+ * 所以 billion-context wiring 的代理地址要放进 --settings 层（高于 user settings），否则仍直连旧中转。
+ */
+/** 只读 ~/.claude/settings.json 的 env（不存在/损坏就当没有）；给 Claude 接线取用户实际中转地址。 */
+export function readClaudeSettingsEnv(userHome = null) {
+  try {
+    const file = path.join(userHome || process.env.HOME || homedir(), '.claude', 'settings.json');
+    const env = JSON.parse(readFileSync(file, 'utf8'))?.env;
+    return env && typeof env === 'object' && !Array.isArray(env) ? env : {};
+  } catch { return {}; }
+}
+
+export function buildClaudeNativeMeta({ use = '', nativeGuard = null, wired = false, baseUrl = '' } = {}) {
+  if (use !== 'claude') return {};
+  const claudeSettings = {
+    ...(nativeGuard ? { disableAllHooks: false, hooks: nativeGuard.hooks } : {}),
+    ...(wired && typeof baseUrl === 'string' && baseUrl.trim() ? { env: { ANTHROPIC_BASE_URL: baseUrl.trim() } } : {}),
+  };
+  return {
+    _meta: { claudeCode: {
+      emitRawSDKMessages: [{ type: 'assistant' }],
+      ...(Object.keys(claudeSettings).length ? { options: { settings: claudeSettings } } : {}),
+    } },
+  };
+}
+
 function billionContextSessionKind(record, backgroundWorker = false) {
   if (backgroundWorker === true || record?.backgroundTask === true || record?.kind === 'backgroundTask') return 'backgroundTask';
   return (record.kind || 'scheduling') === 'scheduling' ? 'backgroundTask' : 'userSession';
@@ -1577,12 +1609,26 @@ export class SchedulingSessionManager {
         const targetDir = legacyHome || (hasWiring ? path.join(this.codexHomeDir, `session-${sessionRecordId}`)
           : launch?.model ? path.join(this.codexHomeDir, 'model-' + createHash('sha256').update(launch.model).digest('hex').slice(0, 24)) : this.codexHomeDir);
         const resolvedUserCodexHome = this.userCodexHome || defaultUserCodexHome(process.env, { home: this.userHome, excludeDir: this.codexHomeDir });
+        // #1621：老线程 rollout 可能还留在用户主 CODEX_HOME；共享库（wiring 场景 sessionStoreDir=codexHomeDir，
+        // 非 wiring 场景 targetDir 即库）缺该 rollout 时先迁入，避免 no rollout found 反复重试。
+        if (workerResume && !legacyHome) {
+          try { migrateUserCodexSessions({ userCodexHome: resolvedUserCodexHome, sessionStoreDir: (hasWiring ? this.codexHomeDir : targetDir), sessionId: workerResume }); }
+          catch { /* 迁移失败不阻断启动；错误信息随后按不可续接/正常报错路径透出 */ }
+        }
         env.CODEX_HOME = prepareSessionCodexHome({ targetDir, userCodexHome: resolvedUserCodexHome, model: launch?.model || null,
           sessionStoreDir: hasWiring && !legacyHome ? this.codexHomeDir : null });
         env.CODEX_HOME_USER = resolvedUserCodexHome;
       } catch (error) {
         this.startingAcpSessions.delete(sessionRecordId);
         throw new SchedulingSessionError(`无法准备会话专用 CODEX_HOME：${safeMessage(error)}`, { status: 500 });
+      }
+    }
+    // Claude Code 的 ~/.claude/settings.json env 优先级高于进程 env：先把其中的 ANTHROPIC_BASE_URL 作为接线基准上游，
+    // 否则 wiring 在 process.env 没有该值时回退 api.anthropic.com，--settings 层会把用户的中转改道（复审 F1）。
+    if (use === 'claude' && !String(env.ANTHROPIC_BASE_URL || '').trim()) {
+      const claudeSettingsEnv = readClaudeSettingsEnv(this.userHome);
+      if (typeof claudeSettingsEnv.ANTHROPIC_BASE_URL === 'string' && claudeSettingsEnv.ANTHROPIC_BASE_URL.trim()) {
+        env = { ...env, ANTHROPIC_BASE_URL: claudeSettingsEnv.ANTHROPIC_BASE_URL.trim() };
       }
     }
     // billion-context 接线：代理健康才注入代理环境变量；未就绪/异常一律降级原样直连，不阻塞启动（Spec §4.2）。
@@ -1883,10 +1929,7 @@ export class SchedulingSessionManager {
       // 调度会话仅保留 autoloop-hub（与 session-permission 矩阵一致），普通/设计会话跨宿主注入已启用用户插件。
       const pluginServers = !workerLaunch && sessionKind !== 'scheduling' ? this.#resolvePluginMcpServers(initialized.agentCapabilities, record.id) : [];
       const mcpServers = [...hubServers, ...pluginServers.filter(server => !hubServers.some(hub => hub.name === server.name))];
-      const nativeMeta = use === 'claude' ? { _meta: { claudeCode: {
-        emitRawSDKMessages: [{ type: 'assistant' }],
-        ...(nativeGuard ? { options: { settings: { disableAllHooks: false, hooks: nativeGuard.hooks } } } : {}),
-      } } } : {};
+      const nativeMeta = buildClaudeNativeMeta({ use, nativeGuard, wired: billionContextWiringInfo?.wired === true, baseUrl: billionContextWiringInfo?.env?.ANTHROPIC_BASE_URL });
       if (workerResume) {
         if (!workerLaunch || !initialized.agentCapabilities?.loadSession) throw new SchedulingSessionError('ACP 不支持恢复原会话', { status: 503 });
         const loaded = await connection.agent.request(methods.agent.session.load, { sessionId: workerResume, cwd: sessionCwd, mcpServers, ...nativeMeta });

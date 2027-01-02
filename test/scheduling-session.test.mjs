@@ -1998,6 +1998,72 @@ test('WorkBuddy/CodeBuddy ACP session/new 返回 Authentication required 时直�
   assert.equal(requests.some(r => r.method === 'session/prompt'), false);
 });
 
+test('会话开启失败脱敏透出 error.data.details 细节（通用 Internal error + no rollout found 实况，复审 P1）', async t => {
+  // session/load 返回 -32603 "Internal error"、细节在 data.details（"no rollout found"）时，
+  // 报错必须脱敏并单行透出细节，否则 resume 失败判定正则不命中，worker 只能空转重试。
+  const archiveRoot = mkdtempSync(path.join(tmpdir(), 'wb-details-err-'));
+  const makeDetailsFake = () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let buffer = '';
+    const child = { stdin, stdout, stderr, pid: 5253, kill() { stdout.end(); } };
+    stdin.on('data', chunk => {
+      buffer += chunk.toString();
+      let nl;
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        const req = JSON.parse(line);
+        if (req.method === 'initialize') {
+          stdout.write(jsonLine({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, authMethods: [], agentCapabilities: { loadSession: true } } }));
+        } else if (req.method === 'session/load') {
+          stdout.write(jsonLine({
+            jsonrpc: '2.0',
+            id: req.id,
+            error: {
+              code: -32603,
+              message: 'Internal error',
+              data: { details: 'no rollout found\nfor thread-x (Bearer tok-secret-1234567890abcdef sk-secretkey1234567890abcdef)' },
+            },
+          }));
+        }
+      }
+    });
+    return child;
+  };
+  const manager = new SchedulingSessionManager({
+    hubScheduling: false,
+    cwd: '/workspace/control-plane',
+    adapterPath: '/fixed/codex-acp.js',
+    archiveRoot,
+    spawnFn: () => makeDetailsFake(),
+  });
+  t.after(() => {
+    manager.dispose();
+    rmSync(archiveRoot, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    () => manager.start({
+      kind: 'normal',
+      project: fixtureProject('owner/wb-details-err'),
+      prompt: '续接',
+      workerLaunch: { use: 'acp', command: ['/fixture/codex-acp'], platform: 'codex' },
+      workerResume: '01a29d9d-thread-x',
+    }),
+    error => {
+      // message 与单行化的 details 都要透出，且凭据已被脱敏
+      assert.match(error.message, /Internal error/);
+      assert.match(error.message, /no rollout found for thread-x/);
+      assert.doesNotMatch(error.message, /\r|\n/);
+      assert.doesNotMatch(error.message, /tok-secret-1234567890abcdef|sk-secretkey1234567890abcdef/);
+      return true;
+    },
+  );
+});
+
 test('单次显式 tier 持久化并贯穿新建、续接与切换平台；scheduling 传 tier、未知档位及目标平台缺 xhigh 明确 400', async t => {
   const archiveRoot = mkdtempSync(path.join(tmpdir(), 'session-tier-persist-'));
   const codexHomeDir = mkdtempSync(path.join(tmpdir(), 'session-tier-home-'));

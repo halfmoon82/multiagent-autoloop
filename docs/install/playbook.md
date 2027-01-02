@@ -21,9 +21,47 @@
 | 当前状态 | 必须执行的路径 | 完成证据 |
 | --- | --- | --- |
 | 全新安装 | 1.1–1.8 初始化、登记所选平台与项目，然后 1.9 完整迁移与真实验证 | 控制台与 Hub 在线；所选能力逐项核实；项目开发/审阅及调度消息/动作各有唯一消费者 |
-| 已有安装升级 | 先读维护 runbook，确认原服务和私有备份；在稳定目录解包、npm ci，保留原配置，按接线教程 §2 预览、停服务、迁移、恢复服务；计费方式尚未设置的平台在「平台与模型」选择并保存（见 [v2.0.0 升级说明](2026-12-09-v200-upgrade.md)）。升级到 v2.3 还要按 [v2.3.0 升级说明](2026-12-16-v230-upgrade.md) 核对项目登记表 | 新进程来自新包；容量与插件已生效；再次预览 changed=false；原角色、模型、provider、项目与凭据保留；项目登记表条数与升级前列表一致；核对已有计费设置与原生启动器 |
+| 已有安装升级 | 先读维护 runbook，确认原服务和私有备份；在稳定目录解包、npm ci，保留原配置，按接线教程 §2 预览、停服务、迁移、恢复服务；计费方式尚未设置的平台在「平台与模型」选择并保存（见 [v2.0.0 升级说明](2026-12-09-v200-upgrade.md)）。升级到 v2.3 还要按 [v2.3.0 升级说明](2026-12-16-v230-upgrade.md) 核对项目登记表；升级重启后核对 `rules.json` 的 `agents` 与 `rules[*].cwd` / `rules[*].prompt` 已对齐当前 release 目录（见下方只读核对命令；尚未包含启动对齐的旧版如 2.6.3 需备份后手工核对） | 新进程来自新包；容量与插件已生效；再次预览 changed=false；原角色、模型、provider、项目与凭据保留；项目登记表条数与升级前列表一致；核对已有计费设置与原生启动器；`rules.json` 的 `agents`、`rules[*].cwd`、`rules[*].prompt` 无旧 release 目录残留（若目标在新版中不存在则 fail-closed 保持原样，有改写时保留 `rules.json.bak-align-*` 备份与 `logs/rules-release-path-align.jsonl` 审计） |
 | 新增项目或修改平台设置 | 重新读取项目列表与平台设置，按 1.9 检查和补接线；未纳入的本地 Git 仓库在顶栏「管理项目 → 扫描本地项目」中多选后点「一键导入 NoMoTo」加入（自动配齐后台规则；若仅规则接线未完成则保留项目并点「补齐规则接线」单独重试），移出会记入 `removed`，不再自动带回 | 新项目与历史项目遵守同一工作区契约；DAG 开发/审阅含启用的分档路由，无重复消费者 |
 | 只有单轮 CLI 能力的平台 | 按八平台表登记 command，并明确 adapter:none 的能力范围 | 单轮任务可用不计为普通/设计/调度持续会话通过；不为凑全链路安装用户未选的平台 |
+
+#### 升级后 `rules.json` release 路径核对（只读）
+
+升级到新 release 并重启控制台后（本仓启动时会自动对齐 `agents`、`rules[*].cwd` 与 `rules[*].prompt`；仍建议复核，2.6.3 等未自动对齐 `rules[*]` 的旧版尤须执行），在当前 release 根目录运行：
+
+```bash
+# 只读输出仍指向其他 release 目录的字段位置与路径 token（不打印完整命令、提示词或凭据）
+CURRENT_DIR="$(pwd -P)"
+node -e '
+const fs = require("fs");
+const path = require("path");
+const [rulesFile, currentDir] = process.argv.slice(1);
+const raw = JSON.parse(fs.readFileSync(rulesFile, "utf8"));
+const re = /(\/[^\s"'\''`]*\/releases\/multiagent-autoloop-[^/\s"'\''`;,()&|<>，。；：、）]+)/g;
+const current = path.resolve(currentDir);
+const stale = [];
+const scan = (loc, value) => {
+  if (typeof value === "string") {
+    for (const m of value.matchAll(re)) {
+      if (path.resolve(m[1]) !== current) stale.push(`${loc} -> ${m[1]}`);
+    }
+  } else if (Array.isArray(value)) value.forEach((v, i) => scan(`${loc}[${i}]`, v));
+  else if (value && typeof value === "object") for (const [k, v] of Object.entries(value)) scan(`${loc}.${k}`, v);
+};
+scan("agents", raw.agents);
+(raw.rules || []).forEach((r, i) => {
+  const tag = `rules[${r?.name || i}]`;
+  scan(`${tag}.cwd`, r?.cwd);
+  scan(`${tag}.prompt`, r?.prompt);
+});
+if (stale.length) { console.log("发现旧 release 路径残留：\n" + stale.join("\n")); process.exit(1); }
+console.log("ok: agents / rules.cwd / rules.prompt 无旧 release 路径残留");
+' "$AGENT_AUTOLOOP_HOME/rules.json" "$CURRENT_DIR"
+# 若本次启动触发了自动对齐，核对备份与审计记录：
+test -f "$AGENT_AUTOLOOP_HOME/logs/rules-release-path-align.jsonl" && tail -n 5 "$AGENT_AUTOLOOP_HOME/logs/rules-release-path-align.jsonl"
+```
+
+退出码 `0` 表示无旧 release 路径残留；退出码 `1` 时逐项核实目标文件/目录在当前 release 中是否存在（不存在的项会被 fail-closed 保留原样，确认不再使用后停用或修正规则）。
 
 阶段一交付前执行接线教程 §3–6：可丢弃项目内写入、跨区允许/拒绝与原操作续接、未批准设计零写、实际 Hub 派发、容量并行验证。最小真实推理和试写须处于用户授权范围；未授权则单列待验，不能拿 doctor 或假服务替代。阶段二独立记录远程通道、设备绑定、手机实际收到通知和答同卡，未连接手机就报告未验。
 
