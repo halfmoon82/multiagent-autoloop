@@ -5,7 +5,7 @@
 import { t, onLangChange } from '../i18n.mjs';
 import { statusText, localizeDagNodeAgent, localizeDagNodeModel, localizeDagNodeSummary, localizeDagUsageText } from './dag.mjs';
 const { formatDagUsage, billingLabel } = await import(typeof window === 'undefined' ? '../../../src/core/billing.mjs' : '../src/core/billing.mjs');
-const ringValue = (kind, value) => ({ status: statusText, agent: localizeDagNodeAgent, model: localizeDagNodeModel, summary: localizeDagNodeSummary, usage: localizeDagUsageText }[kind](value));
+const ringValue = (kind, value) => kind === 'summary' && value === '暂无任务摘要：节点推进后由开发/审阅上报一句话进展。' ? t(value) : ({ status: statusText, agent: localizeDagNodeAgent, model: localizeDagNodeModel, summary: localizeDagNodeSummary, usage: localizeDagUsageText }[kind](value));
 const localizedRingValue = (kind, value) => ({ text: ringValue(kind, value), attrs: { 'data-ring-value': JSON.stringify({ kind, value }) } });
 const loadViewModel = typeof window === 'undefined'
   ? () => Promise.resolve(null)
@@ -140,7 +140,7 @@ export function buildProgressRing(view, { selectedId = '', onPick = null } = {})
     seg.setAttribute('role', 'button');
     seg.setAttribute('tabindex', '0');
     seg.setAttribute('aria-pressed', String(selected));
-    const segmentStatus = view.kind === 'dag' ? statusText(sector.status.label) : sector.status.label;
+    const segmentStatus = statusText(sector.status.label);
     seg.setAttribute('aria-label', t('{0}，{1}，{2}{3}', sector.title, segmentStatus, innerProgressText(inner), selected ? t('，当前选中') : ''));
     seg.setAttribute('data-core-segment', JSON.stringify({ title: sector.title, status: sector.status.label, inner, selected, dag: view.kind === 'dag' }));
     const tip = svgNode('title');
@@ -230,7 +230,7 @@ export function buildRingNodePanel(sector, view, { onRunDetail = null } = {}) {
     try {
       if (!sector) { panel.appendChild(node('p', { className: 'hint', ...localizedCoreText('暂无节点。') })); return; }
       const kind = sector.status.kind === 'done' ? 'good' : sector.status.kind === 'blocked' ? 'warn' : '';
-      const localize = (key, value) => view.kind === 'dag' ? localizedRingValue(key, value) : { text: value, attrs: {} };
+      const localize = (key, value) => localizedRingValue(key, value);
       panel.appendChild(node('div', { className: 'pring-node-head' }, [
         node('strong', { text: sector.title }),
         node('span', { className: `pring-badge ${kind}`.trim(), ...localize('status', sector.status.label) }),
@@ -246,7 +246,7 @@ export function buildRingNodePanel(sector, view, { onRunDetail = null } = {}) {
         node('span', { className: 'pring-fact-value', text: value, attrs: valueAttrs }),
       ]));
       const status = localize('status', sector.status.label);
-      if (sector.part && view.kind === 'dag') status.attrs['data-ring-value'] = JSON.stringify({ kind: 'status', value: sector.status.label, suffix: ` · ${sector.part}` });
+      if (sector.part) status.attrs['data-ring-value'] = JSON.stringify({ kind: 'status', value: sector.status.label, suffix: ` · ${sector.part}` });
       fact('状态', `${status.text}${sector.part ? ` · ${sector.part}` : ''}`, 'status', status.attrs);
       if (Number.isFinite(sector.wave)) {
         const wave = localizedCoreText('第 {0} 波', sector.wave);
@@ -263,7 +263,7 @@ export function buildRingNodePanel(sector, view, { onRunDetail = null } = {}) {
         const localized = localize(key, value);
         fact(label, localized.text, key, localized.attrs);
       }
-      const usage = localize('usage', sector.usageText);
+      const usage = view.kind === 'serial' ? serialUsageValue(sector) : localize('usage', sector.usageText);
       const structuredUsage = view.kind === 'dag' && sector.usage;
       fact('费用 Token', structuredUsage ? formatDagUsage(structuredUsage, t) : usage.text, 'usage', structuredUsage ? { 'data-ring-node-usage': JSON.stringify(structuredUsage) } : usage.attrs);
       panel.appendChild(facts);
@@ -297,23 +297,51 @@ function buildSerialRunDetail(view) {
   for (const [label, match] of groups) {
     const list = view.nodes.filter(match);
     if (!list.length) continue;
-    const group = node('div', { className: 'pring-run-group' }, [node('strong', { text: `${label} · ${list.length} 个节点` })]);
+    const group = node('div', { className: 'pring-run-group' }, [node('strong', { text: t('{0} · {1} 个节点', t(label), list.length), attrs: { 'data-serial-group': JSON.stringify({ label, count: list.length }) } })]);
     const ul = node('ul', { className: 'core-list' });
-    for (const n of list) ul.appendChild(node('li', { attrs: { 'data-ring-run-row': n.id }, text: [n.title, n.status.label, `${n.percent}%`, n.agent, n.model, n.usageText].join(' · ') }));
+    for (const n of list) ul.appendChild(node('li', { attrs: { 'data-ring-run-row': n.id, 'data-serial-row': JSON.stringify(n) }, text: serialRowText(n) }));
     group.appendChild(ul);
     panel.appendChild(group);
   }
   return panel;
 }
 
+function serialUsageText(n) {
+  const round = n.serialRound;
+  if (round?.usage && (round.usage.billing || ['input', 'output', 'cost'].some(key => Number.isFinite(round.usage[key])))) {
+    return `${t(round.running ? '本轮' : '最近一轮')} · ${formatDagUsage(round.usage, t)}`;
+  }
+  return t(n.usageText);
+}
+function serialUsageValue(n) {
+  return { text: serialUsageText(n), attrs: { 'data-serial-usage': JSON.stringify(n) } };
+}
+function serialRowText(n) {
+  return [n.title, statusText(n.status.label), `${n.percent}%`, localizeDagNodeAgent(n.agent), localizeDagNodeModel(n.model), serialUsageText(n)].join(' · ');
+}
+function serialSubtitle(details) {
+  return t('{0} 个节点 · 按执行顺序排列{1}{2}', details.count, details.current ? t(' · 当前 {0}', details.current) : '', details.created ? t(' · 创建于 {0}', details.created) : '');
+}
+
 const chipsLine = (chips, className) => {
   const line = node('div', { className: `pring-chips ${className}`.trim() });
   for (const chip of chips || []) {
-    const localized = chip.template ? localizedCoreText(chip.template, ...(chip.args || [])) : chip.id === 'cost-today' ? { text: localizedTodayCost(chip.todayUsage), attrs: { 'data-chip-cost': JSON.stringify(chip.todayUsage) } } : { text: chip.text };
+    const localized = chip.template ? localizedCoreText(chip.template, ...(chip.args || [])) : chip.id === 'cost-today' ? { text: localizedTodayCost(chip.todayUsage), attrs: { 'data-chip-cost': JSON.stringify(chip.todayUsage) } } : chip.id === 'chain-usage' && chip.chainUsage ? { text: localizedChainUsage(chip.chainUsage), attrs: { 'data-chain-usage': JSON.stringify(chip.chainUsage) } } : { text: chip.text };
     line.appendChild(node('span', { className: 'pring-chip', ...localized, attrs: { ...localized.attrs, 'data-chip': chip.id } }));
   }
   return line;
 };
+
+function localizedChainUsage(usage) {
+  const tokens = (usage.tokens || 0).toLocaleString('en-US');
+  const notes = [usage.backfillPending ? t('历史补全中') : '', usage.missingCostRounds > 0 ? t('{0} 轮未上报费用', usage.missingCostRounds) : '', usage.unresolvedRounds > 0 ? t('{0} 轮长期未完成未计入', usage.unresolvedRounds) : ''].filter(Boolean);
+  const suffix = notes.length ? ` · ${notes.join(' · ')}` : '';
+  if (usage.billing) return t('链累计 · {0} Token · {1}{2}', tokens, billingLabel(usage, undefined, t), suffix);
+  if (typeof usage.cost === 'number') return t('链累计 · {0} Token · ${1}{2}{3}', tokens, usage.cost.toFixed(2), typeof usage.officialCost === 'number' ? t(' · 官价估算 ${0}', usage.officialCost.toFixed(2)) : '', suffix);
+  if (typeof usage.officialCost === 'number') return t('链累计 · {0} Token · 官价估算 ${1}{2}', tokens, usage.officialCost.toFixed(2), suffix);
+  if (usage.tokens > 0) return t('链累计 · {0} Token · 费用未上报{1}', tokens, suffix);
+  return t('链累计 · 暂无用量{0}', suffix);
+}
 
 function localizedTodayCost(usage) {
   const cost = typeof usage?.cost === 'number' ? `$${usage.cost.toFixed(2)}` : t('未上报');
@@ -336,12 +364,12 @@ export function buildProjectRingCard(card, { selectedId = '', defaultId = '', on
   const wrap = node('article', { className: 'pring-card', attrs: { 'data-ring-card': card.key, 'data-ring-kind': card.kind, 'data-ring-run-id': card.runId || '' } });
   wrap.appendChild(node('div', { className: 'pring-head' }, [
     node('strong', { className: 'pring-title', text: card.title }),
-    node('span', { className: `pring-badge ${card.kind === 'dag' ? 'good' : ''}`.trim(), ...(card.kind === 'dag' ? localizedCoreText('并行 DAG') : { text: card.badge }) }),
+    node('span', { className: `pring-badge ${card.kind === 'dag' ? 'good' : ''}`.trim(), ...localizedCoreText(card.kind === 'dag' ? '并行 DAG' : '串行链') }),
     node('span', { className: 'pring-pct', text: `${card.percent}%` }),
   ]));
   const details = card.kind === 'dag' && card.i18nDetails;
   const cardText = kind => ({ text: dagCardText(kind, details), attrs: { 'data-dag-card-text': JSON.stringify({ kind, details }) } });
-  wrap.appendChild(node('p', { className: 'pring-sub', ...(details ? cardText('subtitle') : { text: card.subtitle }) }));
+  wrap.appendChild(node('p', { className: 'pring-sub', ...(details ? cardText('subtitle') : card.serialDetails ? { text: serialSubtitle(card.serialDetails), attrs: { 'data-serial-subtitle': JSON.stringify(card.serialDetails) } } : { text: card.subtitle }) }));
   if (card.kind === 'dag') wrap.appendChild(node('p', { className: 'pring-usage', ...(details ? cardText('usage') : { attrs: { 'data-ring-usage': '' }, text: card.usageText }) }));
   if (card.emptyReason) wrap.appendChild(node('p', { className: 'hint', text: card.emptyReason }));
   wrap.appendChild(buildProgressRing(card, { selectedId: chosen?.id || '', onPick }));
@@ -1286,9 +1314,10 @@ export function mount(ctx) {
       const usage = JSON.parse(item.getAttribute('data-chip-cost'));
       item.textContent = localizedTodayCost(usage);
     }
+    for (const item of refs.projects.querySelectorAll('[data-chain-usage]')) item.textContent = localizedChainUsage(JSON.parse(item.getAttribute('data-chain-usage')));
     for (const item of refs.projects.querySelectorAll('[data-ring-pointer-text]')) {
       const { mode, title, status, dag } = JSON.parse(item.getAttribute('data-ring-pointer-text'));
-      const label = dag ? statusText(status) : status;
+      const label = statusText(status);
       item.textContent = mode === 'waiting' ? t('{0}：{1}', label || t('等待'), title) : t('进行中：{0}（{1}）', title, label);
     }
     for (const item of refs.projects.querySelectorAll('[data-dag-card-text]')) {
@@ -1299,6 +1328,10 @@ export function mount(ctx) {
       const { kind, value, suffix = '' } = JSON.parse(item.getAttribute('data-ring-value'));
       item.textContent = ringValue(kind, value) + suffix;
     }
+    for (const item of refs.projects.querySelectorAll('[data-serial-subtitle]')) item.textContent = serialSubtitle(JSON.parse(item.getAttribute('data-serial-subtitle')));
+    for (const item of refs.projects.querySelectorAll('[data-serial-group]')) { const { label, count } = JSON.parse(item.getAttribute('data-serial-group')); item.textContent = t('{0} · {1} 个节点', t(label), count); }
+    for (const item of refs.projects.querySelectorAll('[data-serial-row]')) item.textContent = serialRowText(JSON.parse(item.getAttribute('data-serial-row')));
+    for (const item of refs.projects.querySelectorAll('[data-serial-usage]')) item.textContent = serialUsageText(JSON.parse(item.getAttribute('data-serial-usage')));
     for (const item of refs.projects.querySelectorAll('[data-ring-node-usage]')) item.textContent = formatDagUsage(JSON.parse(item.getAttribute('data-ring-node-usage')), t);
     for (const title of document.querySelectorAll('[data-core-title]')) title.textContent = t(title.getAttribute('data-core-title'));
     for (const container of [refs.projects, refs.todos, refs.rules]) {
@@ -1314,7 +1347,7 @@ export function mount(ctx) {
     }
     for (const item of refs.projects.querySelectorAll('[data-core-segment]')) {
       const { title, status: rawStatus, inner, selected, dag } = JSON.parse(item.getAttribute('data-core-segment'));
-      const status = dag ? statusText(rawStatus) : rawStatus;
+      const status = statusText(rawStatus);
       const progress = innerProgressText(inner);
       item.setAttribute('aria-label', t('{0}，{1}，{2}{3}', title, status, progress, selected ? t('，当前选中') : ''));
       const tip = item.querySelector('title');

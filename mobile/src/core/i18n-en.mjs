@@ -1379,6 +1379,7 @@ export const EN = {
   "本轮进行中 · 费用未上报 · Token 未上报": "This run in progress · Cost not reported · Tokens not reported",
   "当前": "Current",
   "待开始": "To start",
+  "{0} · {1} 个节点": "{0} · {1} nodes",
   "暂无任务摘要：节点推进后由开发/审阅上报一句话进展。": "No task summary yet: once the node advances, development/review will report a one-line progress update.",
   "前 {0} 个节点": "First {0} nodes",
   "第 {0} 个节点": "Node {0}",

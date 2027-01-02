@@ -62,7 +62,7 @@ export function buildSerialRingView(chain, { usageText = UNKNOWN_USAGE, executor
       summary: text(node.summary) || '暂无任务摘要：节点推进后由开发/审阅上报一句话进展。',
       agent: executor?.agent || '未上报',
       model: executor?.model || (node.id === currentId ? '模型待选择' : '未上报'),
-      usageText: serialNodeUsage(executor),
+      usageText: serialNodeUsage(executor), serialRound: executor ? { running: executor.running, usage: reported(executor.usage) ? sumUsage([{ usage: executor.usage }]) : null } : null,
       part: text(node.part), percent: Number(node.percent) || 0, prUrl: text(node.prUrl),
       color: segmentColor(status.kind, null),
       completion: completionOf(status.kind),
@@ -77,6 +77,7 @@ export function buildSerialRingView(chain, { usageText = UNKNOWN_USAGE, executor
     subtitle: `${nodes.length} 个节点 · 按执行顺序排列${current ? ` · 当前 ${current.title}` : ''}${createdAt && formatDateTime(createdAt) ? ` · 创建于 ${formatDateTime(createdAt)}` : ''}`,
     percent: Math.round(Number(source.percent) || 0), segmentNote: '同一色相 · 深浅 = 状态',
     nodes, currentId: current?.id || '', usageText, createdAt,
+    serialDetails: { count: nodes.length, current: current?.title || '', created: createdAt ? formatDateTime(createdAt) : '' },
   };
 }
 
@@ -358,14 +359,15 @@ export function buildProjectProgress(snapshot, { filter = '' } = {}) {
   const chains = latestChainsByProject(allChains);
   const serialCards = chains.map(chain => {
     const executors = chainNodeExecutors(chain, rules, runs, allChains, models, agentNames, adapters);
-    const usageText = chainUsageText(chainUsage(chain, rules, lines, allChains));
+    const totalUsage = chainUsage(chain, rules, lines, allChains);
+    const usageText = chainUsageText(totalUsage);
     const view = buildSerialRingView(chain, { usageText, executors });
     const chips = chipsFor(view.project);
     const created = view.createdAt && formatDateTime(view.createdAt);
     return {
       ...view,
       defaultId: defaultNodeId(view),
-      chips: [...chips.counts, { id: 'chain-usage', text: usageText }, ...(created ? [{ id: 'chain-created', text: `创建于 ${created}` }] : [])],
+      chips: [...chips.counts, { id: 'chain-usage', text: usageText, chainUsage: totalUsage }, ...(created ? [{ id: 'chain-created', text: `创建于 ${created}`, template: '创建于 {0}', args: [created] }] : [])],
       projectChips: chips.project,
     };
   }).filter(card => card.runId && card.nodes.length);
