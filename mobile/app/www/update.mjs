@@ -34,10 +34,10 @@ export async function requestUpdateCheck(client, current, { fetchImpl, source, s
     if (source === 'oss' || source === 'github') url.searchParams.set('source', source);
     response = await doFetch(url.toString(), { method: 'GET', headers: { accept: 'application/json', 'x-console-request': '1', 'x-device-token': token } });
   } catch { return { status: 'error', error: 'unreachable', message: '无法连接控制台，请检查网络后重试' }; }
-  let payload = {};
+  let payload = null;
   try { payload = await response.json(); } catch { /* 非 JSON 走通用文案 */ }
   if (!response.ok) return { status: 'error', error: 'http', message: String(payload?.error || `检查失败（${response.status}），请重试`) };
-  return payload && typeof payload === 'object' ? payload : { status: 'error', error: 'bad-response', message: '控制台返回内容无法解析，请重试' };
+  return payload && typeof payload === 'object' ? payload : { status: 'error', error: 'local-bad-response', message: '控制台返回内容无法解析，请重试' };
 }
 
 function isAllowedAppUrl(rawUrl) {
@@ -125,7 +125,7 @@ export function updateView(result, current, translate = (key, ...args) => key.re
     'unknown-version': '无法读取本机 App 版本，不能比较。请重新安装最新安装包。',
     unbound: '尚未绑定设备，请重新绑定后再检查更新',
     unreachable: '无法连接控制台，请检查网络后重试',
-    'bad-response': '控制台返回内容无法解析，请重试',
+    'local-bad-response': '控制台返回内容无法解析，请重试',
   };
   return { tone: 'err', badge: translate('检查失败'), title: localErrors[result.error] ? translate(localErrors[result.error]) : (result.message || translate('检查更新失败，请重试。')), retry: true };
 }

@@ -274,7 +274,27 @@ try {
   assert.match(await designCard.textContent(), /Design.*confirmation/i);
   await page.unroute('**/api/mobile/api/sessions');
   await page.locator('[data-tab="admin"]').click();
+  await page.waitForFunction(() => typeof window.AutoloopHooks.admin?.showPane === 'function');
+  await page.evaluate(() => { window.AutoloopHooks.admin.loader = () => new Promise((resolve, reject) => { window.__rejectAdmin = reject; }); });
   await page.evaluate(() => document.querySelector('[data-admin-pane="admin-pane-updates"]').click());
+  assert.equal(await page.textContent('#admin-pane-updates .admin-state'), 'Loading…');
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
+  assert.equal(await page.textContent('#admin-pane-updates .admin-state'), '加载中…');
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+  await page.evaluate(() => window.__rejectAdmin({}));
+  await page.waitForSelector('#admin-pane-updates .admin-retry');
+  assert.equal(await page.textContent('#admin-pane-updates .admin-state'), 'Failed to load');
+  assert.equal(await page.textContent('#admin-pane-updates .admin-retry'), 'Retry');
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
+  assert.equal(await page.textContent('#admin-pane-updates .admin-state'), '加载失败');
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+  await page.evaluate(() => document.querySelector('#admin-pane-updates .admin-retry').click());
+  await page.evaluate(() => window.__rejectAdmin(new Error('用户原始错误')));
+  await page.waitForFunction(() => document.querySelector('#admin-pane-updates .admin-state')?.textContent === '用户原始错误');
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
+  assert.equal(await page.textContent('#admin-pane-updates .admin-state'), '用户原始错误');
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+  await page.evaluate(() => { delete window.AutoloopHooks.admin.loader; document.querySelector('#admin-pane-updates .admin-retry').click(); });
   await page.waitForSelector('.admin-update-check');
   assert.equal(await page.textContent('.admin-update-check'), 'Check for updates');
   assert.equal(await page.textContent('.admin-update-badge'), 'Not checked');
@@ -295,6 +315,14 @@ try {
   await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
   assert.match(await page.locator('.artifacts-card-download').textContent(), /Download/);
   assert.match(await page.locator('.artifacts-reader').textContent(), /报告\.apk/);
+  await page.evaluate(() => window.AutoloopHooks.openSessionArtifacts('test-session', { artifacts: [
+    { id: 'test-session:auto.pdf', name: 'auto.pdf', path: 'auto.pdf', sessionId: 'test-session', label: 'PDF 文档', labelSource: 'inferred' },
+    { id: 'test-session:custom.pdf', name: 'custom.pdf', path: 'custom.pdf', sessionId: 'test-session', label: 'PDF 文档', labelSource: 'explicit' },
+  ] }));
+  assert.deepEqual(await page.locator('.artifacts-row-tag').allTextContents(), ['PDF document', 'PDF 文档']);
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
+  assert.deepEqual(await page.locator('.artifacts-row-tag').allTextContents(), ['PDF 文档', 'PDF 文档']);
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
   await page.evaluate(() => window.AutoloopNav.selectTab('core'));
   await page.waitForSelector('#page-core [data-ring-node="node-i18n"]');
   await page.evaluate(() => document.querySelector('#page-core [data-ring-node="node-pending"]').dispatchEvent(new MouseEvent('click', { bubbles: true })));

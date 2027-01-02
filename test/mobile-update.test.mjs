@@ -14,6 +14,14 @@ test('update view translates local states and retains server messages', () => {
   assert.equal(updateView({ status: 'error', error: 'http', message: '用户原始错误' }, '1.2.3', translate).title, '用户原始错误');
 });
 
+test('server bad-response is not mistaken for a local parse error', async () => {
+  const message = 'GitHub 返回内容无法解析，请稍后重试。';
+  const result = await requestUpdateCheck(client, '1.5.0', { fetchImpl: async () => okJson({ status: 'error', error: 'bad-response', message }) });
+  assert.equal(updateView(result, '1.5.0', key => `translated:${key}`).title, message);
+  const invalid = await requestUpdateCheck(client, '1.5.0', { fetchImpl: async () => okJson(null) });
+  assert.equal(updateView(invalid, '1.5.0', key => `translated:${key}`).title, 'translated:控制台返回内容无法解析，请重试');
+});
+
 test('版本读取：只接受严格 x.y.z，读不到返回 null 而不是猜', async () => {
   assert.equal(await readAppVersion(async () => okJson({ version: '1.5.0' })), '1.5.0');
   for (const body of [{ version: '1.5' }, { version: 'abc' }, {}, null]) assert.equal(await readAppVersion(async () => okJson(body)), null);

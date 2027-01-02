@@ -225,16 +225,18 @@ function setup(ctx, doc, win, root, F) {
       const id = str(item.id || `${str(item.sessionId ?? fallbackSessionId)}:${str(item.path)}`);
       if (Number(item.size) > MAX_DOWNLOAD_BYTES) next.add(id);
       const rawLabel = typeof item.label === 'string' ? item.label.trim() : '';
-      nextLabels.set(id, rawLabel);
+      nextLabels.set(id, { label: rawLabel, source: item.labelSource });
     }
     overLimitIds = next;
     artifactLabels = nextLabels;
   }
   function labelForRow(row) {
+    const saved = artifactLabels.get(str(row?.id));
+    if (saved?.source === 'inferred') return t(saved.label || inferMobileArtifactLabel(row));
+    if (row?.labelSource === 'inferred') return t(row.label || inferMobileArtifactLabel(row));
     const fromRow = typeof row?.label === 'string' ? row.label.trim() : '';
     if (fromRow) return fromRow;
-    const saved = artifactLabels.get(str(row?.id));
-    if (saved) return saved;
+    if (saved?.label) return saved.label;
     return t(inferMobileArtifactLabel(row));
   }
   function isOverDownloadLimit(rowId) {

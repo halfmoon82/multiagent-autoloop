@@ -570,5 +570,6 @@ export function resolveSessionArtifacts({
     .map(item => ({
       ...item,
       label: cleanStoredLabel(item.label) || inferDefaultArtifactLabel(item),
+      labelSource: cleanStoredLabel(item.label) ? 'explicit' : 'inferred',
     }));
 }

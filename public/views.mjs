@@ -325,7 +325,7 @@ export function renderArtifactPanel(sessionId, artifactsPanel) {
     const sizeText = file.size >= 1048576 ? `${Math.round(file.size / 1048576)}MB` : `${Math.max(1, Math.round(file.size / 1024))}KB`;
     item.title = `${file.name || file.path} · ${sizeText}${Number.isInteger(file.turn) && file.turn > 0 ? t(' · 第 {0} 轮', file.turn) : ''}${file.sha256 ? ` · .sha256 ${file.sha256.slice(0, 12)}` : ''}`;
     row.append(item);
-    const tagText = (typeof file.label === 'string' && file.label.trim()) || t(fallbackArtifactLabel(file));
+    const tagText = file.labelSource === 'inferred' ? t(file.label || fallbackArtifactLabel(file)) : (typeof file.label === 'string' && file.label.trim()) || t(fallbackArtifactLabel(file));
     const tag = el('span', 'chip artifact-tag', tagText);
     tag.title = tagText;
     row.append(tag);

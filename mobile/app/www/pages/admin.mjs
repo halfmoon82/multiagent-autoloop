@@ -38,12 +38,13 @@ export function mount(ctx) {
     if (text !== undefined) element.textContent = text;
     return element;
   };
-  const renderState = (pane, kind, message) => {
-    const box = make('div', 'admin-state', message);
+  const renderState = (pane, kind, message, localized = false) => {
+    const box = make('div', 'admin-state', localized ? t(message) : message);
     box.dataset.state = kind;
+    if (localized) box.dataset.i18nKey = message;
     const nodes = [box];
     if (kind !== 'loading') {
-      const retry = make('button', 'admin-retry', '重试');
+      const retry = make('button', 'admin-retry', t('重试'));
       retry.type = 'button';
       retry.addEventListener('click', () => { void load(pane); });
       nodes.push(retry);
@@ -57,12 +58,12 @@ export function mount(ctx) {
     if (pane === 'admin-pane-mobile') { loaded.add(pane); return; }
     const loader = typeof hooks.admin?.loader === 'function' ? hooks.admin.loader : (id, node) => defaultLoader(ctx, id, node);
     loading.add(pane);
-    renderState(pane, 'loading', '加载中…');
+    renderState(pane, 'loading', '加载中…', true);
     try {
       await loader(pane, host);
       loaded.add(pane);
     } catch (error) {
-      renderState(pane, 'error', error?.message || '加载失败');
+      renderState(pane, 'error', error?.message || '加载失败', !error?.message);
     } finally {
       loading.delete(pane);
     }
@@ -80,6 +81,10 @@ export function mount(ctx) {
   for (const link of root.querySelectorAll('[data-admin-pane]')) {
     link.addEventListener('click', event => { event.preventDefault(); showPane(link.dataset.adminPane); });
   }
+  onLangChange(() => {
+    for (const item of root.querySelectorAll('.admin-state[data-i18n-key]')) item.textContent = t(item.dataset.i18nKey);
+    for (const item of root.querySelectorAll('.admin-retry')) item.textContent = t('重试');
+  });
 
   const current = () => (ADMIN_PANES.find(id => !document.getElementById(id).hidden) || ADMIN_PANES[0]);
   hooks.admin = {

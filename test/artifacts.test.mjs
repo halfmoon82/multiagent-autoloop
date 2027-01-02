@@ -528,6 +528,11 @@ test('网页 renderArtifactPanel 列出全类型产物并可下载，大文件�
     // 全端中文小标签兜底：未传 label 时前端同样补齐中文类型标签
     const tags = rows.map(r => collectNodes(r).find(n => n.className.includes('artifact-tag'))?.textContent || '');
     assert.deepEqual(tags, ['File', 'Installer', 'Audio', 'File', 'File']);
+    const labels = renderArtifactPanel('sess-web', { files: [
+      { path: 'auto.pdf', size: 1, label: 'PDF 文档', labelSource: 'inferred' },
+      { path: 'custom.pdf', size: 1, label: 'PDF 文档', labelSource: 'explicit' },
+    ] });
+    assert.deepEqual(labels.children.map(row => collectNodes(row).find(n => n.className.includes('artifact-tag')).textContent), ['PDF document', 'PDF 文档']);
   } finally {
     globalThis.document = prevDoc;
     setLang('zh');
@@ -606,6 +611,8 @@ test('inferDefaultArtifactLabel 与 validateArtifactLabel：中文类型兜底�
     assert.equal(byPath['docs/preview.html'], '网页预览', '无显式说明自动兜底网页预览');
     assert.equal(byPath['assets/frame.png'], '图片', '无显式说明自动兜底图片');
     assert.equal(byPath['output/demo.mp4'], '视频', '无显式说明自动兜底视频');
+    assert.equal(resolved.find(item => item.path === 'docs/upgrade.md').labelSource, 'explicit');
+    assert.equal(resolved.find(item => item.path === 'docs/preview.html').labelSource, 'inferred');
 
     const cross = listSessionArtifacts([{
       id: 'sess-label-1',
@@ -777,6 +784,7 @@ test('POST /api/scheduling-sessions/:id/artifacts/register 受控登记与安全
 
 test('手机端 pages/artifacts.mjs 统一展示服务端显式中文说明与自动类型兜底标签（#1614）', async () => {
   const { mount } = await import('../mobile/app/www/pages/artifacts.mjs');
+  const { setLang } = await import('../mobile/app/www/i18n.mjs');
   const artifactsFeature = await import('../mobile/src/features/artifacts/index.mjs');
   const makeFakeEl = (tag = 'div') => ({
     tag,
@@ -801,13 +809,26 @@ test('手机端 pages/artifacts.mjs 统一展示服务端显式中文说明与�
     createElement(tag) { return makeFakeEl(tag); },
   };
   const win = { innerWidth: 390, location: { origin: 'https://auto.example' }, addEventListener() {}, removeEventListener() {} };
+  const pdfDir = mkdtempSync(path.join(tmpdir(), 'artifact-i18n-projection-'));
+  writeFileSync(path.join(pdfDir, 'auto.pdf'), 'auto');
+  writeFileSync(path.join(pdfDir, 'custom.pdf'), 'custom');
+  const projected = resolveSessionArtifacts({ session: {
+    id: 's1', cwd: pdfDir,
+    artifacts: [{ path: 'auto.pdf' }, { path: 'custom.pdf' }],
+    explicitArtifacts: [{ path: 'custom.pdf', label: 'PDF 文档' }],
+  } });
+  const pdfRows = ['auto.pdf', 'custom.pdf'].map(name => projected.find(item => item.path === name));
+  assert.deepEqual(pdfRows.map(row => row.labelSource), ['inferred', 'explicit']);
   const rawList = [
     { id: 's1:docs/upgrade.md', path: 'docs/upgrade.md', name: 'upgrade.md', size: 2048, at: '2027-01-01T00:00:00Z', sessionId: 's1', task: '回归验收', label: '升级方案稿' },
     { id: 's1:docs/preview.html', path: 'docs/preview.html', name: 'preview.html', size: 1024, at: '2027-01-01T00:00:00Z', sessionId: 's1', task: '回归验收' },
     { id: 's1:apk/NoMoTo.apk', path: 'apk/NoMoTo.apk', name: 'NoMoTo.apk', size: 4096, at: '2027-01-01T00:00:00Z', sessionId: 's1', task: '回归验收' },
+    ...pdfRows.map(row => ({ ...row, id: `s1:${row.path}`, sessionId: 's1' })),
   ];
   const hooks = { artifacts: () => rawList, selectTab() {}, pushView() {}, popView() {}, download() { return Promise.resolve({ started: true }); } };
-  const dispose = mount({ client: {}, state: {}, hooks }, { doc, win, feature: artifactsFeature });
+  const previousStorage = globalThis.localStorage;
+  globalThis.localStorage = { setItem() {} };
+  let dispose = mount({ client: {}, state: {}, hooks }, { doc, win, feature: artifactsFeature });
   try {
     const collect = (node, out = []) => {
       out.push(node);
@@ -815,17 +836,25 @@ test('手机端 pages/artifacts.mjs 统一展示服务端显式中文说明与�
       return out;
     };
     const rows = collect(root).filter(n => n.tag === 'button' && (n.attrs.class || '').includes('artifacts-row'));
-    assert.equal(rows.length, 3);
-    assert.deepEqual(rows.map(r => r.getAttribute('data-artifact-label')), ['升级方案稿', '网页预览', '安装包']);
+    assert.equal(rows.length, 5);
+    assert.deepEqual(rows.map(r => r.getAttribute('data-artifact-label')), ['升级方案稿', '网页预览', '安装包', 'PDF 文档', 'PDF 文档']);
     assert.deepEqual(
       rows.map(r => (r.children.find(c => (c.attrs.class || '').includes('artifact-tag'))?.textContent || '')),
-      ['升级方案稿', '网页预览', '安装包'],
+      ['升级方案稿', '网页预览', '安装包', 'PDF 文档', 'PDF 文档'],
     );
     // 点开阅读页时元信息也保留自定义中文说明
     rows[0].click();
     const meta = collect(root).find(n => (n.attrs.class || '').includes('artifacts-reader-meta'));
     assert.ok(meta && meta.textContent.includes('升级方案稿'), `阅读页元信息应包含显式标签，实际：${meta?.textContent}`);
+    dispose();
+    setLang('en');
+    dispose = mount({ client: {}, state: {}, hooks }, { doc, win, feature: artifactsFeature });
+    const englishRows = collect(root).filter(n => n.tag === 'button' && (n.attrs.class || '').includes('artifacts-row'));
+    assert.deepEqual(englishRows.slice(-2).map(row => row.getAttribute('data-artifact-label')), ['PDF document', 'PDF 文档']);
   } finally {
     dispose();
+    setLang('zh');
+    globalThis.localStorage = previousStorage;
+    rmSync(pdfDir, { recursive: true, force: true });
   }
 });
