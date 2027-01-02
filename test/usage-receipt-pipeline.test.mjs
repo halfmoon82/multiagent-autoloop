@@ -15,11 +15,14 @@ import {
 } from '../src/provider-usage.mjs';
 import {
   buildHubAcpResultEvent,
+  canonicalPlatformFromHint,
   diagnoseUsageReceipts,
   extractRunUsageFromLogs,
   parseHubAcpPluginOutput,
   readHubAcpReceipt,
 } from '../src/hub-acp-usage.mjs';
+import { runBackgroundWorker } from '../src/hub-acp-worker.mjs';
+import { optStageAgentId } from '../src/opt-chain.mjs';
 import { execFileSync } from 'node:child_process';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { ConsoleWorkerRequests, runConsoleWorker } from '../src/console-acp-worker.mjs';
@@ -1144,4 +1147,144 @@ test('回归：不同 message id 同为 3/1 而缓存不同绝不合并，合计
   assert.equal(runRows[0].cacheWriteTokens, 20);
   assert.equal(runRows[0].reconcileStatus, 'partial');
   assert.equal(runRows[0].costUsd, null);
+});
+
+
+test('d5-2：WorkBuddy/Antigravity/Codex/Claude/opt-chain 多源采集与普通 Hub 数字 runId 落账', async t => {
+  // 1) WorkBuddy / OpenAI-compatible Chat Completions (prompt_tokens / completion_tokens + cached) 与扁平 usage_update
+  const wbChat = normalizeTokenUsage({
+    prompt_tokens: 12_000,
+    completion_tokens: 800,
+    total_tokens: 12_800,
+    prompt_tokens_details: { cached_tokens: 3_000 },
+  }, { provider: 'workbuddy' });
+  assert.deepEqual(wbChat, { input: 12_000, output: 800, cached: 3_000 });
+
+  const wbFlatReceipt = readHubAcpReceipt([
+    JSON.stringify({ type: 'usage_update', prompt_tokens: 5_000, completion_tokens: 400, total_tokens: 5_400, cached_tokens: 1_000 }),
+    JSON.stringify({ type: 'result', subtype: 'success', finished: true, text: 'ok' }),
+  ].join('\n'), { platform: 'workbuddy', channel: 'native' });
+  assert.deepEqual(wbFlatReceipt.usage, { input: 5_000, output: 400, cached: 1_000 });
+
+  // 2) Antigravity / Gemini snake_case usage_metadata 与 agy/分档别名路由
+  const agySnake = normalizeTokenUsage({
+    prompt_token_count: 8_000,
+    cached_content_token_count: 2_000,
+    candidates_token_count: 600,
+    thoughts_token_count: 200,
+    total_token_count: 8_800,
+  }, { provider: 'antigravity-tier-heavy' });
+  assert.deepEqual(agySnake, { input: 8_000, output: 800, cached: 2_000 });
+
+  const agyTierBilling = promptBillingUsage({
+    use: 'agy',
+    sessionId: 's-agy-tier',
+    response: { usage: { inputTokens: 20_000, cachedReadTokens: 4_000, outputTokens: 1_500, totalTokens: 21_500 } },
+  });
+  assert.deepEqual(billingUsageToHubUsage(agyTierBilling), { input: 20_000, output: 1_500, cached: 4_000 });
+
+  // 3) Codex token_count event_msg 帧采集
+  const codexTokenCount = readHubAcpReceipt([
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 9_000, cached_input_tokens: 2_000, output_tokens: 700 } } } }),
+    JSON.stringify({ type: 'result', subtype: 'success', finished: true, text: 'ok' }),
+  ].join('\n'), { platform: 'codex', channel: 'hub-acp' });
+  assert.deepEqual(codexTokenCount.usage, { input: 9_000, output: 700, cached: 2_000 });
+
+  // 4) Claude 多消息已核验轮经 buildHubAcpResultEvent 不被覆盖的 quota 行污染成 partial / 多出第三行
+  const collector = new ClaudeUsageCollector();
+  const model = 'claude-opus-5-5';
+  collector.observe({ type: 'assistant', message: { id: 'v1', model, usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 2000, cache_creation_input_tokens: 500, cache_creation: { ephemeral_5m_input_tokens: 400, ephemeral_1h_input_tokens: 100 } } } });
+  collector.observe({ type: 'assistant', message: { id: 'v2', model, usage: { input_tokens: 50, output_tokens: 20, cache_read_input_tokens: 1000, cache_creation_input_tokens: 100, cache_creation: { ephemeral_5m_input_tokens: 60, ephemeral_1h_input_tokens: 40 } } } });
+  const verifiedEvent = buildHubAcpResultEvent(
+    { type: 'result', subtype: 'success', session: 'req-v', text: 'done', finished: true },
+    {
+      platform: 'claude',
+      use: 'claude',
+      sessionId: 'req-v',
+      claude: collector,
+      response: {
+        stopReason: 'end_turn',
+        _meta: { quota: { model_usage: [{ model, token_count: { inputTokens: 150, outputTokens: 30, cachedInputTokens: 3000, cachedWriteTokens: 600, totalTokens: 3780 } }] } },
+      },
+    },
+  );
+  assert.deepEqual(verifiedEvent.usage, { input: 3750, output: 30, cached: 3000, cacheWrite: 600 });
+  assert.equal(verifiedEvent.reconcileStatus, 'verified', '已完整核验的多消息 Claude 轮次不得被累计 quota 降级为 partial');
+  assert.equal(verifiedEvent.observedUsage.length, 2, '不得把已被 SDK 覆盖的 quota 行重复塞成第三行');
+
+  // 5) opt-chain-stage-* 平台归属与诊断：不排除为无模型，归属底层平台与 opt-chain 通道
+  const stageClaude = optStageAgentId('claude');
+  const stageWb = optStageAgentId('workbuddy');
+  const agents = {
+    claude: { use: 'claude', command: ['claude'] },
+    workbuddy: { use: 'acp', command: ['/usr/local/bin/codebuddy', '--acp'] },
+    'opt-chain-sweep': { use: 'command', command: [process.execPath, '/c/scripts/opt-chain-sweep.mjs', '--root', '/r'] },
+    [stageClaude]: { use: 'command', command: [process.execPath, '/c/scripts/opt-chain-sweep.mjs', '--root', '/r', '--stage', 'claude'] },
+    [stageWb]: { use: 'command', command: [process.execPath, '/c/scripts/opt-chain-sweep.mjs', '--root', '/r', '--stage', 'workbuddy'] },
+  };
+  assert.equal(canonicalPlatformFromHint(stageClaude, agents[stageClaude], agents), 'claude');
+  assert.equal(canonicalPlatformFromHint(stageWb, agents[stageWb], agents), 'workbuddy');
+  const now = new Date().toISOString();
+  const diag = diagnoseUsageReceipts({
+    runs: [
+      { id: 801, agent: 'opt-chain-sweep', state: 'done', finishedAt: now, claimedAt: now, usage: null },
+      { id: 802, agent: stageClaude, state: 'done', finishedAt: now, claimedAt: now, usage: { input: 4000, output: 500, billing: { priced: 1 } } },
+      { id: 803, agent: stageWb, state: 'done', finishedAt: now, claimedAt: now, usage: { input: 2000, output: 300, billing: { subscription: 1 } } },
+    ],
+    agents,
+  });
+  assert.equal(diag.excludedNoModel, 1, '仅 opt-chain-sweep 排除为无模型，opt-chain-stage-* 不得误杀');
+  assert.equal(diag.totals.totalRounds, 2);
+  assert.equal(diag.byChannel['opt-chain'].totalRounds, 2);
+  assert.equal(diag.byPlatform.claude.tokenRounds, 1);
+  assert.equal(diag.byPlatform.workbuddy.tokenRounds, 1);
+
+  // 6) 普通 Hub run（非 DAG）经 runBackgroundWorker 落账：数字 runId + attempt 写入 usage-requests.jsonl，且缺 5m/1h 的 Claude 仍回填 Hub result.usage
+  const root = makeRoot(t);
+  const project = path.join(root, 'project');
+  execFileSync('git', ['init', project], { stdio: 'ignore' });
+  const runDir = path.join(root, 'worker', 'runs', '108138-2');
+  mkdirSync(runDir, { recursive: true });
+  const contextFile = path.join(runDir, 'context.json');
+  writeFileSync(contextFile, JSON.stringify({ events: [] }));
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    agents: {
+      claude: { worker: 'w', use: 'claude', access: 'edit', model },
+      bridge: { worker: 'w', use: 'hub-acp', access: 'edit', command: ['hub-session', 'claude'], model },
+    },
+    rules: [],
+  }));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({ billingByPlatform: { claude: 'pay-as-you-go' }, fullAccessByPlatform: { claude: false } }));
+  const fake = fakeAcp({
+    sdkMessages: [{
+      type: 'assistant',
+      message: { id: 'hub-msg-1', model, usage: { input_tokens: 100, output_tokens: 25, cache_read_input_tokens: 2000, cache_creation_input_tokens: 400 } },
+    }],
+    promptResponse: {
+      _meta: { quota: { model_usage: [{ model, token_count: { inputTokens: 100, outputTokens: 25, cachedInputTokens: 2000, cachedWriteTokens: 400, totalTokens: 2525 } }] } },
+    },
+    updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hub ok' } }],
+  });
+  const manager = new SchedulingSessionManager({ cwd: project, archiveRoot: root, hubScheduling: false, userCodexHome: path.join(root, 'empty'), spawnFn: () => fake.child });
+  t.after(() => manager.dispose());
+  const emitted = [];
+  assert.equal(await runBackgroundWorker(
+    { command: ['hub-session', 'claude'], model, cwd: project, prompt: 'fixture', access: 'edit', contextFile },
+    { config: { root, rulesFile, projectRoots: [root] }, manager, pollMs: 1, emit: event => emitted.push(event) },
+  ), 'hub ok');
+
+  const resultFrame = emitted.find(ev => ev.type === 'result');
+  assert.deepEqual(resultFrame?.usage, { input: 2500, output: 25, cached: 2000, cacheWrite: 400 }, '缺 5m/1h 细分时 Hub result.usage 仍应回填真实 Token（绝不编造费用）');
+  assert.equal(resultFrame.usage.cost, undefined);
+
+  const ledgerFile = path.join(root, USAGE_LEDGER_FILENAME);
+  const ledgerRows = readFileSync(ledgerFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  const workerRow = ledgerRows.find(r => !r.role);
+  const sessionRow = ledgerRows.find(r => r.role === 'worker');
+  assert.ok(workerRow && sessionRow, '应同时记录会话行与 worker 汇总行');
+  assert.equal(workerRow.runId, '108138', '普通 Hub run 的数字 runId 必须落入 worker 账本行');
+  assert.equal(workerRow.attempt, 2);
+  assert.equal(sessionRow.runId, '108138', '普通 Hub run 的数字 runId 必须落入会话账本行');
+  assert.equal(sessionRow.attempt, 2);
 });
