@@ -634,6 +634,9 @@ const LEDGER_TEXT_FIELDS = new Set(['runId', 'rootRunId', 'nodeId', 'requestId',
 const LEDGER_COUNT_FIELDS = new Set(['attempt', 'inputTokens', 'cacheReadTokens', 'cacheWriteTokens',
   'cacheWrite5mTokens', 'cacheWrite1hTokens', 'outputTokens', 'totalTokens', 'retryCount', 'durationMs', 'waitMs']);
 const LEDGER_BOOL_FIELDS = new Set(['cacheWriteBreakdownPresent', 'compacted', 'continued', 'resumed']);
+// 直连会话轮次标识与会话类型（#1645）：不走自由文本白名单，只按严格格式/两值枚举放行。
+const LEDGER_TURN_ID_RE = /^turn-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const LEDGER_SESSION_KINDS = new Set(['normal', 'design']);
 const LEDGER_SAFE_TEXT = /^[A-Za-z0-9][A-Za-z0-9._:@|+/_ -]{0,199}$/;
 const LEDGER_SECRET_PATTERNS = [
   /(?:^|[/\\])(?:Users|home|root|var|tmp|private|etc)(?:[/\\]|$)/, // absolute filesystem paths
@@ -668,6 +671,11 @@ export function sanitizeUsageLedgerRecord(record) {
     for (const key of LEDGER_BOOL_FIELDS) {
       if (typeof record[key] === 'boolean') clean[key] = record[key];
     }
+    if (typeof record.turnId === 'string') {
+      const turnId = record.turnId.trim();
+      if (LEDGER_TURN_ID_RE.test(turnId)) clean.turnId = turnId;
+    }
+    if (typeof record.sessionKind === 'string' && LEDGER_SESSION_KINDS.has(record.sessionKind)) clean.sessionKind = record.sessionKind;
     if (record.costUsd === null) clean.costUsd = null;
     else if (Number.isFinite(record.costUsd) && record.costUsd >= 0) clean.costUsd = record.costUsd;
     return Object.keys(clean).length ? clean : null;

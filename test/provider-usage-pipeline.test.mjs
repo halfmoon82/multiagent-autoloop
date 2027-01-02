@@ -8,7 +8,7 @@ import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { ConsoleWorkerRequests, runConsoleWorker } from '../src/console-acp-worker.mjs';
 import { fakeAcp } from './fake-acp.mjs';
 import { probeCodexRun } from '../src/official-cost.mjs';
-import { observeTokenUsage, observePromptUsage, sanitizeScalarUsage, appendUsageRequestLedger,
+import { observeTokenUsage, observePromptUsage, sanitizeScalarUsage, sanitizeUsageLedgerRecord, appendUsageRequestLedger,
   ClaudeUsageCollector, promptBillingUsage, USAGE_LEDGER_FILENAME, USAGE_LEDGER_BACKUP_FILENAME } from '../src/provider-usage.mjs';
 
 for (const use of ['codex', 'claude']) test(`${use} ACP：prompt 计费证据经 manager、finish、worker stdout 到探针，重复 finish 不重计`, async t => {
@@ -518,5 +518,77 @@ test('回归(P2-3)：observeTokenUsage 严格拒收后的 5 类畸形样本绝�
     }
     assert.equal(obs.costUsd, null, `${c.name}: costUsd 恒 null`);
     assert.equal(obs.unpricedReason, 'reconcile_not_verified', `${c.name}: unpricedReason 必须为 reconcile_not_verified`);
+  }
+});
+
+test('回归(P1-2)：sanitizeUsageLedgerRecord 严格放行直连 turnId(UUID) 与 sessionKind(normal/design)，畸形值一律丢弃', () => {
+  const turnId = 'turn-123e4567-e89b-42d3-a456-426614174000';
+  const kept = sanitizeUsageLedgerRecord({ sessionId: 'sess-1', outcome: 'ok', role: 'session', turnId, sessionKind: 'design', inputTokens: 10, outputTokens: 2 });
+  assert.equal(kept.turnId, turnId, '合法 turnId 必须保留');
+  assert.equal(kept.sessionKind, 'design', '合法 sessionKind 必须保留');
+  assert.deepEqual(sanitizeUsageLedgerRecord({ turnId, sessionKind: 'normal' }), { turnId, sessionKind: 'normal' });
+  const cases = [
+    [{ turnId: 'turn-not-a-uuid', sessionKind: 'normal' }, { sessionKind: 'normal' }],
+    [{ turnId: `/Users/smy/${turnId}`, sessionKind: 'normal' }, { sessionKind: 'normal' }],
+    [{ turnId: `${turnId}-suffix`, sessionKind: 'normal' }, { sessionKind: 'normal' }],
+    [{ turnId: 'turn-123e4567-e89b-42d3-a456-42661417400', sessionKind: 'normal' }, { sessionKind: 'normal' }],
+    [{ turnId, sessionKind: 'scheduling' }, { turnId }],
+    [{ turnId, sessionKind: 'normal ' }, { turnId }],
+    [{ turnId, sessionKind: 'design; rm -rf /' }, { turnId }],
+    [{ sessionKind: 'designx' }, null],
+  ];
+  for (const [input, expected] of cases) {
+    assert.deepEqual(sanitizeUsageLedgerRecord(input), expected, `畸形字段必须丢弃：${JSON.stringify(input)}`);
+  }
+});
+
+test('回归(P1-2)：直连会话行（turnId/sessionKind）与 worker 行共用账本锁并发轮转，.1 不丢历史且字段保留', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'usage-ledger-mixed-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const activeFile = path.join(root, USAGE_LEDGER_FILENAME);
+  const backupFile = path.join(root, USAGE_LEDGER_BACKUP_FILENAME);
+  const histIds = Array.from({ length: 40 }, (_, i) => `hist-${i + 1}`);
+  for (const id of histIds) {
+    const res = appendUsageRequestLedger({ root, maxBytes: 100_000, record: { runId: id, outcome: 'ok', inputTokens: 100, outputTokens: 10 } });
+    assert.equal(res.ok, true);
+  }
+  const maxBytes = statSync(activeFile).size + 20;
+  const providerUsageUrl = new URL('../src/provider-usage.mjs', import.meta.url).href;
+  const workerScript = `
+    import { appendUsageRequestLedger } from ${JSON.stringify(providerUsageUrl)};
+    const [root, maxBytes, runId, turnId, sessionKind] = process.argv.slice(1);
+    const record = { runId, outcome: 'ok', inputTokens: 500, outputTokens: 50,
+      ...(turnId ? { turnId } : {}), ...(sessionKind ? { sessionKind } : {}) };
+    const res = appendUsageRequestLedger({ root, maxBytes: Number(maxBytes), record });
+    if (!res.ok) { console.error(JSON.stringify(res)); process.exit(1); }
+  `;
+  const specs = Array.from({ length: 8 }, (_, i) => ({
+    runId: `mix-${i + 1}`,
+    turnId: i % 2 === 0 ? `turn-123e4567-e89b-42d3-a456-42661417400${i}` : '',
+    sessionKind: i % 2 === 0 ? (i % 4 === 0 ? 'normal' : 'design') : '',
+  }));
+  await Promise.all(specs.map(spec => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', workerScript, root, String(maxBytes), spec.runId, spec.turnId, spec.sessionKind], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('exit', code => (code === 0 ? resolve() : reject(new Error(`child ${spec.runId} failed (${code}): ${stderr}`))));
+  })));
+  const backupRows = readFileSync(backupFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  const activeRows = readFileSync(activeFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.deepEqual(backupRows.map(r => r.runId), histIds, '并发轮转时历史账目必须完整留在 .1');
+  const allRows = [...backupRows, ...activeRows];
+  for (const spec of specs) {
+    const row = allRows.find(r => r.runId === spec.runId);
+    assert.ok(row, `并发行 ${spec.runId} 不得丢失`);
+    if (spec.turnId) {
+      assert.equal(row.turnId, spec.turnId, '直连会话行 turnId 必须随行落盘');
+      assert.equal(row.sessionKind, spec.sessionKind, '直连会话行 sessionKind 必须随行落盘');
+    } else {
+      assert.equal(row.turnId, undefined);
+      assert.equal(row.sessionKind, undefined);
+    }
   }
 });
