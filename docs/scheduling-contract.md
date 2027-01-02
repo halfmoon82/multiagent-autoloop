@@ -547,3 +547,9 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
 - 本集 cap 余量：vids 10s、h3_cu 4.33、colab_3d_cu 2.57、flow 55、cash 0（账户月池仍有余：vids 2500s/月已用约 292、colab 500CU 已用 36、flow 10000 已用 0——缺的是**本集上限**，靠 `owner_budget_extensions` 追加）。
 - 同轮修掉的两条 P2：v2 `contract/shotlist.yaml`（`schema: 2`）同场混通道被 v1 单通道锁误杀 → `scripts/verify_jerusalem_series.py` 的 `_check_stage_artifacts` 只在 `sl_schema < 2` 才跑 chan_map 校验 + 回归测试 `tests/test_jerusalem_verify.py`（commit `0b6a8ab`）；`generation_manifest.json` 的 SH01 按卡 847 追加理由原文（已含「SH01 重提 3 秒」）补 `owner_approved_retry`（commit `0ddea15`）。
 - 预验收脚本 `MAIN_WS` 硬编码主 checkout，核别的工作树必须传 `--workspace`，否则报 missing 16。
+
+**gated 告警的频次与接续（2027-01-02 同日补，勿误判为死循环）**
+
+- gated 节点的「卡住」告警由 `src/dag-stall.mjs:736` `findDagGated` 产出：以 `gateAt` 为起点过阈值（10 分钟）报一次，事件 id 含 `since`（`console:dag-stall:<runId>:<nodeId>:<gateAt>`），中台按 id 去重 → **同一 gateAt 只报一次，不是每轮重试的死循环**（与 `lastError/errorSince` 的 `findDagStalls` 不同，别把 gated 的一次性提醒当「控制器每轮自动重试没进展」）。告警正文里的「同一错误已连续出现 1 次」「重复原因（第 2 次）」是把上一轮 `dag-progress`（gated 迁移的进度事件）算进了同签名重复计数，不代表第二次告警。
+- 接到 gated 告警时：先看 `context.open` 与 hub.db `cards` —— **同一阻塞已有 open 卡（或卡已 `decided`）就不要再发卡、不要 revive**；节点状态（state/gateAt/slot/todo）没变就核实后直接结束本轮，写「没事可做：…」即可，别为了「做点什么」去 revive 烧 attempt。
+- **卡被主人答复后，接续不是靠 gated 节点自己**：答复事件会另起一条同一 lane（`scheduling:<会话id>`）的排队 run（本轮实例：卡 873 于 06:40:59.564Z 被答复，同一时刻生成 run 108112 queued，`answers` 由那一轮读入）。hits 同 lane 串行 → 正在跑的告警核实轮看到卡已 `decided` 时**不要抢做接续轮的事**（算额度、起草返工计划等），收尾让出即可。
