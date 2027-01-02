@@ -65,6 +65,20 @@ export const MAX_RELEASE_ASSET_BYTES = 300 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 64 * 1024;
 
 const RELEASE_NOTES = {
+  '2.7.0': [
+    '# NoMoTo 控制台 v2.7.0（正式更名版）',
+    '',
+    '相对控制台 `v2.6.4` 的变更说明。本版正式完成 NoMoTo 品牌统一的最后一步：**包名与控制台安装压缩包名从 `multiagent-autoloop` 切换为 `nomoto`（`nomoto-2.7.0.tar.gz`）**。Android 与 macOS 客户端继续保持 `v2.6.3`。',
+    '',
+    '## 新增',
+    '',
+    '- **包名与控制台安装包名正式统一为 `nomoto`**：根 `package.json` / `package-lock.json` 名称切换为 `nomoto`，控制台发布目录、压缩包与 `manifest.json` 统一产出为 `nomoto-2.7.0.tar.gz`（#1668）',
+    '- **平滑兼容过渡**：`v2.6.4` 及以上控制台的升级恢复校验、项目识别与旧发布路径对齐同时接受 `multiagent-autoloop` 与 `nomoto` 双包名，支持直接升级与回滚',
+    '',
+    '## 修复',
+    '',
+    '- **升级引导提醒**：若存量部署的恢复脚本仍早于过渡兼容版 `v2.6.4`，请先升级到 `v2.6.4` 再切至 `nomoto-2.7.0.tar.gz`（历史版本归档链接、三端安装包 ID 与环境变量保持不变）',
+  ].join('\n') + '\n',
   '2.6.4': [
     '# NoMoTo 控制台 v2.6.4（过渡兼容版）',
     '',
