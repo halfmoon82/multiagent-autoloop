@@ -8,6 +8,7 @@ import {
   FAILURE_CATEGORIES,
   classifyFailure,
   canBumpTierForFailure,
+  shouldEarlyStepUpLightTier,
   isTransientFailure,
   isTransientVerifyExitCode,
 } from '../src/dag-approach.mjs';
@@ -408,4 +409,41 @@ test('chooseApproach 透传结构化字段：failure.verifyResult / failure.time
   assert.equal(out2.failureCategory, 'env');
   assert.equal(out2.tierBump, 0);
   assert.notEqual(out2.tier, 'xhigh');
+});
+
+test('#1655 shouldEarlyStepUpLightTier：仅 light 第 2 轮非外部/非瞬态返工升档，排除 env/auth/deps/test_baseline/超时/信号，封顶 heavy 不破既有契约', () => {
+  // 第 1 轮失败或第 1 次返工：不提前升档
+  assert.equal(shouldEarlyStepUpLightTier({ currentTier: 'light', failureCategory: 'approach', effectiveAttempt: 1, reworkCount: 0 }), false);
+  assert.equal(shouldEarlyStepUpLightTier({ currentTier: 'light', failureCategory: 'unknown', effectiveAttempt: 1, reworkCount: 1 }), false);
+  assert.equal(shouldEarlyStepUpLightTier({ currentTier: 'light', failureCategory: 'capability_gap', effectiveAttempt: 1, reworkCount: 1 }), false);
+
+  // 第 2 轮返工/重试（effectiveAttempt >= 2 或 reworkCount >= 2）且为逻辑/审阅/能力原因：升档 light -> standard
+  for (const cat of ['capability_gap', 'approach', 'unknown', '']) {
+    assert.equal(shouldEarlyStepUpLightTier({ currentTier: 'light', failureCategory: cat, effectiveAttempt: 2, reworkCount: 0 }), true, `effectiveAttempt=2 (${cat})`);
+    assert.equal(shouldEarlyStepUpLightTier({ currentTier: 'light', failureCategory: cat, effectiveAttempt: 1, reworkCount: 2 }), true, `reworkCount=2 (${cat})`);
+  }
+
+  // 严格排除外部/测试基线故障：即使到第 2、3 轮也绝不提前升档
+  for (const cat of ['env', 'auth', 'deps', 'test_baseline']) {
+    assert.equal(shouldEarlyStepUpLightTier({ currentTier: 'light', failureCategory: cat, effectiveAttempt: 2, reworkCount: 2 }), false, `${cat} 必须排除`);
+  }
+
+  // 严格排除瞬态超时与信号终止（顶层 / verifyResult / tests / detail / receiptDiag）
+  assert.equal(shouldEarlyStepUpLightTier({ currentTier: 'light', failureCategory: 'unknown', effectiveAttempt: 2, reworkCount: 2, timedOut: true }), false);
+  assert.equal(shouldEarlyStepUpLightTier({ currentTier: 'light', failureCategory: 'approach', effectiveAttempt: 2, reworkCount: 2, signal: 'SIGTERM' }), false);
+  assert.equal(shouldEarlyStepUpLightTier({ currentTier: 'light', failureCategory: 'unknown', effectiveAttempt: 2, reworkCount: 2, exitCode: 124 }), false);
+  assert.equal(shouldEarlyStepUpLightTier({ currentTier: 'light', failureCategory: 'unknown', effectiveAttempt: 2, reworkCount: 2, verifyResult: { exitCode: 137 } }), false);
+  assert.equal(shouldEarlyStepUpLightTier({ currentTier: 'light', failureCategory: 'unknown', effectiveAttempt: 2, reworkCount: 2, tests: { timedOut: true } }), false);
+  assert.equal(shouldEarlyStepUpLightTier({ currentTier: 'light', failureCategory: 'unknown', effectiveAttempt: 2, reworkCount: 2, detail: { signal: 'SIGKILL' } }), false);
+  assert.equal(shouldEarlyStepUpLightTier({ currentTier: 'light', failureCategory: 'unknown', effectiveAttempt: 2, reworkCount: 2, receiptDiag: { timedOut: true } }), false);
+
+  // standard / heavy / xhigh 绝不触发轻模型提前升档（保持 standard/heavy 既有 MAX_ATTEMPTS=3 与封顶 heavy 契约）
+  for (const tier of ['standard', 'heavy', 'xhigh', '', null, undefined]) {
+    assert.equal(shouldEarlyStepUpLightTier({ currentTier: tier, failureCategory: 'capability_gap', effectiveAttempt: 2, reworkCount: 2 }), false, `tier=${tier}`);
+  }
+  // 既有 canBumpTierForFailure 契约完全不变
+  assert.equal(canBumpTierForFailure('capability_gap'), true);
+  for (const cat of ['env', 'auth', 'deps', 'test_baseline', 'approach', 'unknown']) {
+    assert.equal(canBumpTierForFailure(cat), false);
+  }
 });

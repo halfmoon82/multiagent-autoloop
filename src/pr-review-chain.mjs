@@ -419,15 +419,47 @@ export function tieredPrType(type, tier) {
 }
 
 export function prDispatchType(rules, baseType, tier) {
-  const type = tieredPrType(baseType, tier);
+  const safeTier = String(tier ?? '').trim().toLowerCase() === 'xhigh' ? 'heavy' : tier;
+  const type = tieredPrType(baseType, safeTier);
   if (rules.some(rule => rule.when?.types?.includes(type))) return type;
   // 旧规则尚未重新保存、缺少 light 档审阅规则时，确定性回落 standard（不抛错、不静默落回平台默认模型）。
-  if (baseType.endsWith('.pr.review') && tier === 'light') {
+  if (baseType.endsWith('.pr.review') && safeTier === 'light') {
     const standardType = tieredPrType(baseType, 'standard');
     if (rules.some(rule => rule.when?.types?.includes(standardType))) return standardType;
   }
-  if (rules.some(rule => (rule.when?.types?.includes(baseType) && /-tier-(light|standard|heavy)$/.test(rule.to || '')) || ['light', 'standard', 'heavy'].some(level => rule.when?.types?.includes(tieredPrType(baseType, level))))) throw new Error(`PR 派发缺少 ${tier} 档规则`);
+  if (rules.some(rule => (rule.when?.types?.includes(baseType) && /-tier-(light|standard|heavy)$/.test(rule.to || '')) || ['light', 'standard', 'heavy'].some(level => rule.when?.types?.includes(tieredPrType(baseType, level))))) throw new Error(`PR 派发缺少 ${safeTier} 档规则`);
   return baseType;
+}
+
+/**
+ * #1655 独立 PR 审阅链轻模型二轮返工阶梯升档判定：
+ * 第 2 轮返工（round >= 2）且原返工档为 light 时升一档至 standard；
+ * 其余情况保持原档位（封顶 heavy，绝不自动进 xhigh）。
+ */
+export function resolvePrReworkTier({ round = 1, currentTier = 'light' } = {}) {
+  const fromTier = normalizePrTier(currentTier, 'light');
+  const roundNum = Number(round);
+  if (Number.isFinite(roundNum) && roundNum >= 2 && fromTier === 'light') {
+    return { tier: 'standard', escalated: true, fromTier };
+  }
+  return { tier: fromTier, escalated: false, fromTier };
+}
+
+/**
+ * #1655 解析 PR 返工事件类型：
+ * 仅当触发 light -> standard 二轮阶梯升档时经 prDispatchType 定位分档返工规则；
+ * 若当前配置无分档返工规则（或缺 standard 档）则安全回落基础返工规则，绝不阻断返工闭环。
+ */
+export function resolvePrReworkDispatchType(rules, reworkType, { round = 1, currentTier = 'light' } = {}) {
+  const decision = resolvePrReworkTier({ round, currentTier });
+  if (!decision.escalated || !reworkType) return { type: reworkType, ...decision };
+  const list = Array.isArray(rules) ? rules : [];
+  try {
+    const type = prDispatchType(list, reworkType, decision.tier);
+    return { type, ...decision };
+  } catch {
+    return { type: reworkType, ...decision, fallbackToBase: true };
+  }
 }
 const seg = value => String(value).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'x';
 export function prChainEventType(project, role) {

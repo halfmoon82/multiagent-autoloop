@@ -16,7 +16,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realp
 import {
   MAX_REVIEW_ROUNDS, MAX_SAME_HEAD_REREVIEWS, buildReviewReport, buildReviewRequest, canonicalizeRepo, extractFindingsSummary, isAlignmentGateOnlySummary, isWaitingForCiSummary, maxPrTier, nextPrTier,
   normalizePrTier, normalizeRereviewRound, parsePrCreate, parseReviewVerdict, summaryTail,
-  prNumberFromEventId, prNumberFromSubject, prNumberFromText, repoAliasesFor, repoFromRemote, resolvePrRoute, reviewRoundsExhausted, sameRepo,
+  prNumberFromEventId, prNumberFromSubject, prNumberFromText, repoAliasesFor, repoFromRemote, resolvePrReworkDispatchType, resolvePrRoute, reviewRoundsExhausted, sameRepo,
 } from './pr-review-chain.mjs';
 import { checksVerdict, parseHubReviewHolder, parseLegacyPrReviewHolder, parseReviewRunHolder } from './review-claim.mjs';
 import { resolveExecutable } from './platform-probe.mjs';
@@ -440,6 +440,20 @@ function extractTierFromRun(run) {
   for (const ev of Array.isArray(run?.events) ? run.events : []) {
     const detail = parseJsonSafe(ev?.detail);
     if (detail?.minTier) return normalizePrTier(detail.minTier, 'light');
+  }
+  return null;
+}
+
+function extractReworkTierFromRun(run) {
+  const fromRule = /·pr-tier-(light|standard|heavy)$/.exec(String(run?.rule ?? ''))?.[1];
+  if (fromRule) return fromRule;
+  for (const ev of Array.isArray(run?.events) ? run.events : []) {
+    const fromType = /\.pr\.rework\.(light|standard|heavy)$/.exec(String(ev?.type ?? ''))?.[1];
+    if (fromType) return fromType;
+  }
+  for (const ev of Array.isArray(run?.events) ? run.events : []) {
+    const detail = parseJsonSafe(ev?.detail);
+    if (detail?.reworkTier) return normalizePrTier(detail.reworkTier, 'light');
   }
   return null;
 }
@@ -1124,6 +1138,7 @@ export function dedupeTrackedPrs(prs, { root = null, sessions = null, cache = nu
       overLimitReviewActive: Boolean(qItem.overLimitReviewActive || bareItem.overLimitReviewActive) || undefined,
       overLimitStopped: Boolean(qItem.overLimitStopped || bareItem.overLimitStopped) || undefined,
       minTier: (qItem.minTier || bareItem.minTier) ? maxPrTier(qItem.minTier || 'light', bareItem.minTier || 'light') : undefined,
+      reworkTier: (qItem.reworkTier || bareItem.reworkTier) ? maxPrTier(qItem.reworkTier || 'light', bareItem.reworkTier || 'light') : undefined,
       escalationRound: Math.max(Number(qItem.escalationRound) || 0, Number(bareItem.escalationRound) || 0) || undefined,
       priorReview: qItem.priorReview || bareItem.priorReview || undefined,
       ...(qItem.pendingWake || bareItem.pendingWake
@@ -1131,7 +1146,7 @@ export function dedupeTrackedPrs(prs, { root = null, sessions = null, cache = nu
         : {}),
       session: resolvedSession,
     };
-    for (const optKey of ['lastReviewedHead', 'reviewHeadPending', 'overLimitReviewHead', 'overLimitReviewActive', 'overLimitStopped', 'minTier', 'escalationRound', 'priorReview']) {
+    for (const optKey of ['lastReviewedHead', 'reviewHeadPending', 'overLimitReviewHead', 'overLimitReviewActive', 'overLimitStopped', 'minTier', 'reworkTier', 'escalationRound', 'priorReview']) {
       if (prs[qKey][optKey] === undefined) delete prs[qKey][optKey];
     }
     delete prs[bareKey];
@@ -2443,11 +2458,24 @@ export function createPrReviewSweeper({
             overrideReportVerdict = { ...verdict, kind: 'over-limit-changes' };
           } else if (!route.selfLoop && review && verdict.kind === 'changes' && route.reworkType && !reviewRoundsExhausted(round)) {
             const canonicalItemRepo = canonicalizeRepo(item.repo) || item.repo;
-            const reworkEvent = { id: `console:pr-rework:${String(canonicalItemRepo).replace(/[^A-Za-z0-9._-]/g, '_')}:${number}:${run.id}`, type: route.reworkType, subject, summary: `PR #${number} 返工（第 ${round} 轮审阅有 P0–P2）`,
-              detail: JSON.stringify({ pr: number, branch: item.branch, repo: item.repo, round, reviewRun: run.id, ...(findingsSummary ? { findingsSummary } : {}) }) };
+            const lastReworkRun = [...runs]
+              .filter(r => matchesPrRule(r?.rule, route.reworkRule) && runPrNumber(r) === number)
+              .sort((a, b) => runOrder(b) - runOrder(a))[0] || null;
+            const priorReworkTier = extractReworkTierFromRun(lastReworkRun) || item.reworkTier || 'light';
+            const reworkDispatch = resolvePrReworkDispatchType(rules, route.reworkType, { round, currentTier: priorReworkTier });
+            if (reworkDispatch.escalated) {
+              item.reworkTier = reworkDispatch.tier;
+              log(`[pr-review-chain] 轻模型二轮返工阶梯升档：${item.repo || ''} PR #${number} 第 ${round} 轮返工 ${reworkDispatch.fromTier} → ${reworkDispatch.tier}（事件 ${reworkDispatch.type}）`);
+            } else if (!item.reworkTier && priorReworkTier) {
+              item.reworkTier = normalizePrTier(priorReworkTier, 'light');
+            }
+            const reworkEvent = { id: `console:pr-rework:${String(canonicalItemRepo).replace(/[^A-Za-z0-9._-]/g, '_')}:${number}:${run.id}`, type: reworkDispatch.type, subject, summary: `PR #${number} 返工（第 ${round} 轮审阅有 P0–P2）`,
+              detail: JSON.stringify({ pr: number, branch: item.branch, repo: item.repo, round, reviewRun: run.id, ...(reworkDispatch.escalated ? { reworkTier: reworkDispatch.tier, escalatedFromTier: reworkDispatch.fromTier } : {}), ...(findingsSummary ? { findingsSummary } : {}) }) };
             notePostedEvent(item, reworkEvent, await postEvent(reworkEvent), { kind: 'review-to-rework', sourceRun: run });
             result.reworked.push(number);
           } else if (!route.selfLoop && !review && verdict.kind === 'rework-done') {
+            const observedReworkTier = extractReworkTierFromRun(run);
+            if (observedReworkTier) item.reworkTier = observedReworkTier;
             let prInfo = null;
             try { prInfo = await lookupWithRepoAliases(lookupPr, { repo: item.repo, head: item.branch, project: item.project }); }
             catch (error) {

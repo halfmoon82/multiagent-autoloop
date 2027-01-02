@@ -113,6 +113,43 @@ export function classifyFailure({ failureCategory, reason, detail, lastError, te
 
 export const canBumpTierForFailure = category => category === 'capability_gap';
 
+const EARLY_STEP_UP_EXCLUDED_CATEGORIES = new Set(['env', 'auth', 'deps', 'test_baseline']);
+
+/**
+ * #1655 轻模型连续返工第 2 轮按原因自动阶梯升一档（light -> standard）：
+ * - 仅对 currentTier === 'light' 生效（standard/heavy 保持既有 MAX_ATTEMPTS=3 与 canBumpTierForFailure 契约，封顶 heavy 绝不进 xhigh）；
+ * - 仅在进入第 2 轮返工/重试（effectiveAttempt >= 2 或 reworkCount >= 2）时触发；
+ * - 严格排除外部/测试基线故障（env/auth/deps/test_baseline）与瞬态超时/信号终止。
+ */
+export function shouldEarlyStepUpLightTier({
+  currentTier,
+  failureCategory,
+  effectiveAttempt = 1,
+  reworkCount = 0,
+  timedOut,
+  signal,
+  exitCode,
+  verifyResult,
+  tests,
+  detail,
+  receiptDiag,
+} = {}) {
+  if (String(currentTier ?? '').trim().toLowerCase() !== 'light') return false;
+  const attemptNum = Number(effectiveAttempt);
+  const reworkNum = Number(reworkCount);
+  const atSecondRework = (Number.isFinite(attemptNum) && attemptNum >= 2)
+    || (Number.isFinite(reworkNum) && reworkNum >= 2);
+  if (!atSecondRework) return false;
+  for (const source of [{ timedOut, signal, exitCode }, verifyResult, tests, detail, receiptDiag]) {
+    if (source && isTransientFailure({ timedOut: source.timedOut, signal: source.signal, exitCode: source.exitCode })) {
+      return false;
+    }
+  }
+  const category = String(failureCategory ?? '').trim().toLowerCase();
+  if (EARLY_STEP_UP_EXCLUDED_CATEGORIES.has(category)) return false;
+  return true;
+}
+
 export function strategyForFailureCategory(category) {
   switch (category) {
     case 'capability_gap': return 'tier-up';

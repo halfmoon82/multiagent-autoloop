@@ -1,7 +1,7 @@
 // PR #52 返工回归：blocked 复活、无 hubRunId 槽位 fail closed、abandoned review 原 commit 重派、verify 改槽位。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ALLOWED_ACTIONS, ROOT_NODE, isTerminal } from '../src/dag-run.mjs';
+import { ALLOWED_ACTIONS, ROOT_NODE, MAX_RECEIPT_REPAIRS, effectiveAttempt, isTerminal } from '../src/dag-run.mjs';
 import { mkNode, setup } from './dag-fakes.mjs';
 
 async function blockDev(s, id = 'a') {
@@ -329,4 +329,163 @@ test('#911 返工：claimed dev 复活前先取消旧 run（Hub+store）并释�
   assert.equal(u.runOf('a', 'dev').status, 'unknown');
   assert.throws(() => u.ctl.revive('a', 'change-approach'), /RUN_UNKNOWN|unknown/);
   assert.deepEqual(u.hub.cancelled, [], 'unknown 不可取消');
+});
+
+test('#1655 控制器收尾纯回执补修：已完成业务（工作区有新提交）最多 2 次不烧正式预算、复用槽位不重做业务，超限回落失败收口', async () => {
+  assert.equal(MAX_RECEIPT_REPAIRS, 2);
+  const s = setup([mkNode('a')]);
+  let revListCount = '0';
+  s.rt.git = async (_cwd, args) => {
+    if (args[0] === 'rev-list' && args[1] === '--count') return `${revListCount}\n`;
+    return '';
+  };
+
+  await s.ctl.tick();
+  // 前 2 次正式失败，消耗到 attempt=3（正式第 3 次尝试）
+  for (let i = 0; i < 2; i++) {
+    s.claimAll();
+    s.receipt('a', 'dev', 'failed', { detail: { failureCategory: 'env', tests: 'transient env error' } });
+    await s.ctl.tick();
+  }
+  const dev3 = s.runOf('a', 'dev');
+  assert.equal(dev3.attempt, 3);
+  assert.equal(effectiveAttempt(s.store.listRuns(), dev3), 3);
+
+  // 第 3 次业务已完成（工作区有新提交），但收尾仅因回执缺失/格式坏未入账 → 走第 1 次 receipt-repair（不烧预算、不换代、不重做 prepare）
+  revListCount = '1';
+  const prepareCountBefore = s.rt.events.filter(e => e[0] === 'prepare').length;
+  const slotBefore = s.ctl.snapshot().nodes.a.slot;
+  s.claimAll();
+  s.hub.set(dev3.hub.hubRunId, { status: 'done', hubRun: 301, receipts: [{ malformed: true, sample: 'bad receipt json' }] });
+  await s.ctl.tick();
+
+  assert.equal(s.store.getRun(dev3.runId).cancelReason, 'receipt-repair');
+  const rep1 = s.runOf('a', 'dev');
+  assert.equal(rep1.generation, 1, '第 1 次回执补修保持同代');
+  assert.equal(rep1.attempt, 4);
+  assert.equal(rep1.attemptReason, 'receipt-repair');
+  assert.equal(effectiveAttempt(s.store.listRuns(), rep1), 3, '扣除 1 次补修后仍为第 3 次正式尝试');
+  assert.equal(s.ctl.snapshot().nodes.a.slot, slotBefore, '回执补修复用原槽位');
+  assert.equal(s.rt.events.filter(e => e[0] === 'prepare').length, prepareCountBefore, '回执补修不得重新 prepare 重做业务');
+  assert.match(s.hub.last('a', 'dev').prompt, /纯回执格式补修|禁止重做/);
+  assert.match(s.hub.last('a', 'dev').prompt, /malformed-receipt/);
+
+  // 第 1 次补修仍无合法回执 → 走第 2 次 receipt-repair
+  s.claimAll();
+  s.hub.set(rep1.hub.hubRunId, { status: 'done', hubRun: 302, receipts: [] });
+  await s.ctl.tick();
+  assert.equal(s.store.getRun(rep1.runId).cancelReason, 'receipt-repair');
+  const rep2 = s.runOf('a', 'dev');
+  assert.equal(rep2.generation, 1);
+  assert.equal(rep2.attempt, 5);
+  assert.equal(rep2.attemptReason, 'receipt-repair');
+  assert.equal(effectiveAttempt(s.store.listRuns(), rep2), 3);
+
+  // 第 2 次补修仍无法产出合法回执 → 超出 MAX_RECEIPT_REPAIRS=2，按既有失败路径收口（满 3 次换打法进 gen 2，绝不死循环）
+  s.claimAll();
+  s.hub.set(rep2.hub.hubRunId, { status: 'done', hubRun: 303, receipts: [] });
+  await s.ctl.tick();
+  assert.equal(s.store.getRun(rep2.runId).cancelReason, 'attempts-exhausted', '超 2 次补修后按既有失败收口');
+  const afterExhausted = s.runOf('a', 'dev');
+  assert.equal(afterExhausted.generation, 2, '超限后按既有满次路径换打法，绝不死循环');
+  assert.equal(afterExhausted.attemptReason, 'change-approach');
+
+  // 补充：review 角色产出畸形回执（malformed-receipt）同样走有界 receipt-repair（最多 2 次，不重跑开发），超限按既有失败收口
+  const rv = setup([mkNode('r')]);
+  await rv.ctl.tick(); rv.claimAll(); rv.receipt('r', 'dev', 'done'); await rv.ctl.tick();
+  const devCountBefore = rv.hub.dispatched.filter(d => d.run.role === 'dev').length;
+  const rv1 = rv.runOf('r', 'review');
+  rv.claimAll();
+  rv.hub.set(rv1.hub.hubRunId, { status: 'done', hubRun: 401, receipts: [{ malformed: true, sample: 'bad review receipt' }] });
+  await rv.ctl.tick();
+  assert.equal(rv.store.getRun(rv1.runId).cancelReason, 'receipt-repair');
+  assert.equal(rv.runOf('r', 'review').attemptReason, 'receipt-repair');
+  assert.equal(rv.runOf('r', 'review').attempt, 2);
+  assert.equal(effectiveAttempt(rv.store.listRuns(), rv.runOf('r', 'review')), 1, '审阅补修不烧正式尝试');
+  assert.equal(rv.hub.dispatched.filter(d => d.run.role === 'dev').length, devCountBefore, '审阅回执补修不得重跑开发');
+
+  // 补修成功产出合法 accepted 后直接合并收口
+  rv.claimAll(); rv.receipt('r', 'review', 'accepted'); await rv.ctl.tick();
+  assert.equal(rv.ctl.snapshot().nodes.r.state, 'accepted');
+});
+
+test('#1655 light 档第 2 轮逻辑/审阅打回返工自动阶梯升一档（light -> standard），外部/瞬态故障不误升，standard/heavy 保持满 3 次与 heavy 封顶', async () => {
+  // 1) light 节点审阅打回：第 1 次返工保持 light，第 2 次审阅打回（逻辑缺陷）自动阶梯升 standard，且独立审阅保持 light
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick();
+  assert.equal(s.hub.last('a', 'dev').tier, 'light', '初始 dev 为 light');
+  // 第 1 轮开发 → 第 1 轮审阅打回（普通逻辑问题）→ 第 1 次返工仍 light
+  s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  s.claimAll();
+  s.receipt('a', 'review', 'rework', { detail: { pr: 10, head: 'sha-a', p1: 1, tests: '边界条件遗漏' } });
+  await s.ctl.tick();
+  assert.equal(s.runOf('a', 'dev').generation, 1);
+  assert.equal(s.runOf('a', 'dev').attempt, 2);
+  assert.equal(s.hub.last('a', 'dev').tier, 'light', '第 1 次返工保持 light');
+  assert.equal(s.hub.last('a', 'review').tier, 'light');
+
+  // 第 1 次返工提交 → 第 2 轮审阅再次打回（逻辑缺陷）→ 进入第 2 轮返工自动升 standard（不等满 3 次！）
+  s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  s.claimAll();
+  s.receipt('a', 'review', 'rework', { detail: { pr: 10, head: 'sha-a', p1: 1, tests: '核心状态转移逻辑仍有缺陷' } });
+  await s.ctl.tick();
+  assert.equal(s.runOf('a', 'dev').generation, 1, '同代阶梯升档不提前跳代');
+  assert.equal(s.runOf('a', 'dev').attempt, 3);
+  assert.equal(s.hub.last('a', 'dev').tier, 'standard', 'light 第 2 轮审阅返工自动阶梯升一档到 standard');
+  assert.equal(s.ctl.snapshot().nodes.a.tierBumpByRole.dev, 1);
+  assert.equal(s.ctl.snapshot().nodes.a.tierBumpByRole.review, 0, 'dev 升档不得抬高独立审阅');
+
+  // 第 2 轮返工（standard）交付后，独立审阅仍保持 light
+  s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(s.hub.last('a', 'review').tier, 'light', '独立审阅保持 light');
+
+  // 2) 外部/瞬态故障（env/auth/deps/test_baseline/timedOut/signal）绝不触发 light 提前升档
+  for (const [label, detail, verifyRes] of [
+    ['env', { failureCategory: 'env', tests: 'ECONNREFUSED' }, null],
+    ['auth', { failureCategory: 'auth', tests: '401 Unauthorized' }, null],
+    ['deps', { failureCategory: 'deps', tests: 'ERR_MODULE_NOT_FOUND' }, null],
+    ['test_baseline', { failureCategory: 'test_baseline', tests: 'pre-existing flaky test' }, null],
+    ['timedOut', { tests: 'verify timed out' }, { ok: false, tests: { exitCode: 124, timedOut: true } }],
+    ['signal', { tests: 'killed by signal' }, { ok: false, tests: { exitCode: 1, signal: 'SIGTERM' } }],
+  ]) {
+    const ext = setup([mkNode('b')]);
+    if (verifyRes) ext.publisher.verify = async () => verifyRes;
+    await ext.ctl.tick();
+    for (let i = 0; i < 2; i++) {
+      ext.claimAll();
+      if (verifyRes) {
+        ext.receipt('b', 'dev', 'done');
+        await ext.ctl.tick();
+        await new Promise(resolve => setTimeout(resolve, 0));
+        await ext.ctl.tick();
+        await new Promise(resolve => setTimeout(resolve, 0));
+        await ext.ctl.tick();
+      } else {
+        ext.receipt('b', 'dev', 'failed', { detail });
+        await ext.ctl.tick();
+      }
+    }
+    assert.equal(ext.runOf('b', 'dev').attempt, 3, `${label} 应正常进入 attempt 3`);
+    assert.equal(ext.hub.last('b', 'dev').tier, 'light', `${label} 绝不触发 light 提前升档`);
+  }
+
+  // 3) standard 与 heavy 节点保持既有 MAX_ATTEMPTS=3 契约，且封顶 heavy 绝不自动进 xhigh
+  for (const complexity of ['standard', 'heavy']) {
+    const node = { ...mkNode('c'), complexity };
+    const st = setup([node]);
+    await st.ctl.tick();
+    for (let i = 0; i < 2; i++) {
+      st.claimAll();
+      st.receipt('c', 'dev', 'failed', { detail: { failureCategory: 'capability_gap', tests: 'logic failure' } });
+      await st.ctl.tick();
+    }
+    assert.equal(st.runOf('c', 'dev').attempt, 3);
+    assert.equal(st.hub.last('c', 'dev').tier, complexity, `${complexity} 第 2 轮失败不得提前升档`);
+    st.claimAll();
+    st.receipt('c', 'dev', 'failed', { detail: { failureCategory: 'capability_gap', tests: 'logic failure' } });
+    await st.ctl.tick();
+    assert.equal(st.runOf('c', 'dev').generation, 2);
+    assert.equal(st.hub.last('c', 'dev').tier, 'heavy', `${complexity} 满 3 次后封顶 heavy`);
+    assert.notEqual(st.hub.last('c', 'dev').tier, 'xhigh', '绝不自动进入 xhigh');
+  }
 });

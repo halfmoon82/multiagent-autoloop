@@ -2649,3 +2649,130 @@ test('#1639 P1-1 生产装配：scripts/start.mjs 在 listen 后把边沿补位�
   const attachAt = startSrc.indexOf('attachPrReviewEdgeSweeper(server.hubSnapshot');
   assert.ok(listenAt > 0 && attachAt > listenAt, '边沿补位必须在 listen 就绪后才挂载');
 });
+
+test('#1655 独立 PR 审阅链第 2 轮返工自动阶梯升档（light -> standard），无分档规则安全回落基础返工规则，封顶 heavy 绝不进 xhigh', async () => {
+  const { resolvePrReworkTier, resolvePrReworkDispatchType, prDispatchType } = await import('../src/pr-review-chain.mjs');
+
+  // 1) 纯函数契约校验
+  assert.deepEqual(resolvePrReworkTier({ round: 1, currentTier: 'light' }), { tier: 'light', escalated: false, fromTier: 'light' });
+  assert.deepEqual(resolvePrReworkTier({ round: 2, currentTier: 'light' }), { tier: 'standard', escalated: true, fromTier: 'light' });
+  assert.deepEqual(resolvePrReworkTier({ round: 2, currentTier: 'standard' }), { tier: 'standard', escalated: false, fromTier: 'standard' });
+  assert.deepEqual(resolvePrReworkTier({ round: 2, currentTier: 'heavy' }), { tier: 'heavy', escalated: false, fromTier: 'heavy' });
+  assert.deepEqual(resolvePrReworkTier({ round: 2, currentTier: 'xhigh' }), { tier: 'heavy', escalated: false, fromTier: 'heavy' });
+
+  const tieredReworkRules = [
+    ...RULES,
+    { name: 'PR返工·pr-tier-light', cwd: '/p', when: { source: 'local', types: ['chain.pr.rework.light'] } },
+    { name: 'PR返工·pr-tier-standard', cwd: '/p', when: { source: 'local', types: ['chain.pr.rework.standard'] } },
+    { name: 'PR返工·pr-tier-heavy', cwd: '/p', when: { source: 'local', types: ['chain.pr.rework.heavy'] } },
+  ];
+  assert.equal(resolvePrReworkDispatchType(tieredReworkRules, 'chain.pr.rework', { round: 1, currentTier: 'light' }).type, 'chain.pr.rework');
+  assert.equal(resolvePrReworkDispatchType(tieredReworkRules, 'chain.pr.rework', { round: 2, currentTier: 'light' }).type, 'chain.pr.rework.standard');
+  assert.equal(resolvePrReworkDispatchType(RULES, 'chain.pr.rework', { round: 2, currentTier: 'light' }).type, 'chain.pr.rework', '无分档返工规则安全回落基础返工规则');
+  assert.equal(prDispatchType(tieredReworkRules, 'chain.pr.rework', 'xhigh'), 'chain.pr.rework.heavy', 'prDispatchType 绝不输出 xhigh');
+
+  // 2) 端到端 PR 审阅链：第 1 轮 CHANGES 走原返工规则；第 1 轮 light 返工后第 2 轮 CHANGES 自动经 prDispatchType 升 standard
+  const root = mkdtempSync(path.join(tmpdir(), 'pr-sweep-light-rework-'));
+  const posted = [];
+  const world = {
+    audit: [{
+      at: '2026-12-12T09:55:00Z', kind: 'normal', decision: 'allowed', toolKind: 'execute',
+      session: 'sess-author', project: '/p', command: 'gh pr create --head feat/rw --base main --title "rw"',
+    }],
+    prs: { 'feat/rw': { number: 77, title: 'rw', headSha: 'sha1', repo: 'o/r' } },
+    runs: [],
+  };
+  const sweeper = createPrReviewSweeper({
+    root, now: () => T0, log: () => {},
+    readAudit: async () => world.audit,
+    lookupPr: async ({ head }) => world.prs[head] ?? null,
+    readRules: async () => tieredReworkRules,
+    repoOf: async project => (project === '/p' ? 'o/r' : null),
+    postEvent: async event => { posted.push(event); return { event: 200 + posted.length }; },
+    readRuns: async () => world.runs,
+    wake: async () => {},
+  });
+
+  await sweeper.sweep();
+  assert.equal(posted.length, 1);
+
+  // 第 1 轮审阅 CHANGES → 第 1 轮返工（仍走基础路由 chain.pr.rework）
+  world.runs.push({
+    id: 9201, rule: 'PR独立审阅', state: 'done', finishedAt: new Date(T0 + 1000).toISOString(),
+    summary: 'VERDICT: CHANGES\nP1: 首轮逻辑缺边界校验',
+    events: [{ type: 'chain.pr.review', subject: 'pr-77', detail: posted[0].detail }],
+  });
+  await sweeper.sweep();
+  const rw1 = posted.at(-1);
+  assert.equal(rw1.type, 'chain.pr.rework', '第 1 轮返工不提前升档');
+
+  // 第 1 轮返工（light）完成推 sha2 → 派第 2 轮复审（round=2）
+  world.prs['feat/rw'].headSha = 'sha2';
+  world.runs.push({
+    id: 9202, rule: 'PR返工·pr-tier-light', state: 'done', finishedAt: new Date(T0 + 2000).toISOString(),
+    summary: 'REWORK-DONE: 1',
+    events: [{ type: 'chain.pr.rework.light', subject: 'pr-77' }],
+  });
+  await sweeper.sweep();
+  const rv2Event = posted.at(-1);
+  assert.equal(JSON.parse(rv2Event.detail).round, 2);
+
+  // 第 2 轮复审再次 CHANGES → 第 2 轮返工（round >= 2 且原返工档为 light）自动阶梯升一档到 chain.pr.rework.standard
+  world.runs.push({
+    id: 9203, rule: 'PR独立审阅', state: 'done', finishedAt: new Date(T0 + 3000).toISOString(),
+    summary: 'VERDICT: CHANGES\nP1: 返工后边界仍未闭环',
+    events: [{ type: 'chain.pr.review', subject: 'pr-77', detail: rv2Event.detail }],
+  });
+  await sweeper.sweep();
+  const rw2 = posted.at(-1);
+  assert.equal(rw2.type, 'chain.pr.rework.standard', '第 2 轮返工且原档为 light 时必须自动升至 standard');
+  const rw2Detail = JSON.parse(rw2.detail);
+  assert.equal(rw2Detail.reworkTier, 'standard');
+  assert.equal(rw2Detail.escalatedFromTier, 'light');
+
+  // 3) 若原返工档已为 heavy，第 2 轮 CHANGES 保持基础路由不越级、绝不自动进 xhigh
+  const rootHeavy = mkdtempSync(path.join(tmpdir(), 'pr-sweep-heavy-rework-'));
+  const postedHeavy = [];
+  const worldHeavy = {
+    audit: [{
+      at: '2026-12-12T09:55:00Z', kind: 'normal', decision: 'allowed', toolKind: 'execute',
+      session: 'sess-author', project: '/p', command: 'gh pr create --head feat/hv --base main --title "hv"',
+    }],
+    prs: { 'feat/hv': { number: 78, title: 'hv', headSha: 'sha-h1', repo: 'o/r' } },
+    runs: [],
+  };
+  const sweeperHeavy = createPrReviewSweeper({
+    root: rootHeavy, now: () => T0, log: () => {},
+    readAudit: async () => worldHeavy.audit,
+    lookupPr: async ({ head }) => worldHeavy.prs[head] ?? null,
+    readRules: async () => tieredReworkRules,
+    repoOf: async project => (project === '/p' ? 'o/r' : null),
+    postEvent: async event => { postedHeavy.push(event); return { event: 300 + postedHeavy.length }; },
+    readRuns: async () => worldHeavy.runs,
+    wake: async () => {},
+  });
+  await sweeperHeavy.sweep();
+  worldHeavy.runs.push({
+    id: 9301, rule: 'PR独立审阅', state: 'done', finishedAt: new Date(T0 + 1000).toISOString(),
+    summary: 'VERDICT: CHANGES\nP1: 首轮',
+    events: [{ type: 'chain.pr.review', subject: 'pr-78', detail: postedHeavy[0].detail }],
+  });
+  await sweeperHeavy.sweep();
+  worldHeavy.prs['feat/hv'].headSha = 'sha-h2';
+  worldHeavy.runs.push({
+    id: 9302, rule: 'PR返工·pr-tier-heavy', state: 'done', finishedAt: new Date(T0 + 2000).toISOString(),
+    summary: 'REWORK-DONE: 1',
+    events: [{ type: 'chain.pr.rework.heavy', subject: 'pr-78' }],
+  });
+  await sweeperHeavy.sweep();
+  const rv2Heavy = postedHeavy.at(-1);
+  worldHeavy.runs.push({
+    id: 9303, rule: 'PR独立审阅', state: 'done', finishedAt: new Date(T0 + 3000).toISOString(),
+    summary: 'VERDICT: CHANGES\nP1: 二轮仍未过',
+    events: [{ type: 'chain.pr.review', subject: 'pr-78', detail: rv2Heavy.detail }],
+  });
+  await sweeperHeavy.sweep();
+  const rw2Heavy = postedHeavy.at(-1);
+  assert.equal(rw2Heavy.type, 'chain.pr.rework', '原返工档为 heavy 时不得再自动升档或进 xhigh');
+  assert.ok(!rw2Heavy.type.includes('xhigh'), '绝不出现 xhigh');
+});
