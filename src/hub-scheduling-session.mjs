@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { closeAllSharedHubDbs, createHubCardReaders, getSharedHubDb } from './hub-usage-db.mjs';
+import { closeAllSharedHubDbs, closeSharedHubDb, createHubCardReaders, getSharedHubDb } from './hub-usage-db.mjs';
 
 export const HUB_SCHEDULING_AGENT_LABEL = 'Hub 事项';
 
@@ -178,8 +178,8 @@ function openLocalHubDb(root) {
   return { db: getSharedHubDb(root), cardReaders: createHubCardReaders(root) };
 }
 
-export function closeLocalHubDbs() {
-  return closeAllSharedHubDbs();
+export function closeLocalHubDbs(root) {
+  return root ? closeSharedHubDb(root) : closeAllSharedHubDbs();
 }
 
 const toLocalRun = row => ({
@@ -419,5 +419,9 @@ export class HubSchedulingSessionAdapter {
     if (!runId) return;
     try { await this.hubClient.cancelRun(this.#config(), runId); }
     catch (error) { throw new HubSchedulingError(`取消 Hub run 失败：${safeMessage(error)}`, { status: 502 }); }
+  }
+
+  close() {
+    return closeSharedHubDb(this.hubConfig?.root);
   }
 }

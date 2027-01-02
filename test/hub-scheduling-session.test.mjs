@@ -18,7 +18,9 @@ import {
   matterTurn,
   hubEventBlockedReason,
   queuedActivityText,
+  closeLocalHubDbs,
 } from '../src/hub-scheduling-session.mjs';
+import { closeAllSharedHubDbs, createUsageRunsReader, sharedHubDbStats } from '../src/hub-usage-db.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { postSchedulingEvent, readSchedulingEvent } from '../src/hub.mjs';
 
@@ -1319,7 +1321,10 @@ test('realtime-local：HubSchedulingSessionAdapter.readState 读本地 hub.db（
   assert.equal(state.cards[0].id, 88);
   assert.equal(state.lines[0].name, '调度会话执行');
   assert.deepEqual(state.lines[0].types, ['scheduling.message']);
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => {
+    closeLocalHubDbs(root);
+    rmSync(root, { recursive: true, force: true });
+  });
 });
 
 test('realtime-local：本地库损坏时 adapter.readState 显式抛 HubSchedulingError，不静默回退 /v1/state', async t => {
@@ -1333,13 +1338,19 @@ test('realtime-local：本地库损坏时 adapter.readState 显式抛 HubSchedul
   client.readState = async () => ({ runs: [], cards: [], lines: [] });
   const adapter = new HubSchedulingSessionAdapter({ hubConfig: { ...HUB_CONFIG, root }, hubClient: client });
   await assert.rejects(() => adapter.readState(), error => error instanceof HubSchedulingError);
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => {
+    closeLocalHubDbs(root);
+    rmSync(root, { recursive: true, force: true });
+  });
 });
 
 test('realtime-local：调度会话主路径（快照、后台唤醒轮次对账、单事件对账）只读本地 hub.db，/v1/events/<id> 保持可用', async t => {
   const { DatabaseSync } = await import('node:sqlite');
   const home = mkdtempSync(path.join(tmpdir(), 'sched-e2e-local-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  t.after(() => {
+    closeLocalHubDbs(home);
+    rmSync(home, { recursive: true, force: true });
+  });
   const db = new DatabaseSync(path.join(home, 'hub.db'));
   db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
   db.close();
@@ -1366,4 +1377,49 @@ test('realtime-local：调度会话主路径（快照、后台唤醒轮次对账
   const listed = manager.list().find(item => item.id === started.id);
   assert.ok(listed.messages.some(msg => msg.role === 'agent' && msg.text === '后台巡检唤醒结论'), '后台唤醒轮次应从本地库对账入转录');
   assert.equal(JSON.parse(readFileSync(path.join(home, 'console-sessions', `${started.id}.hub.json`), 'utf8')).lastAgent, 'agy');
+});
+
+test('shared-hub-db：HubSchedulingSessionAdapter 与其他 reader 共享单例，按 root 关闭互不影响且可重建', async t => {
+  closeAllSharedHubDbs();
+  const { DatabaseSync } = await import('node:sqlite');
+  const makeHub = prefix => {
+    const dir = mkdtempSync(path.join(tmpdir(), prefix));
+    const db = new DatabaseSync(path.join(dir, 'hub.db'));
+    db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+    db.prepare('INSERT INTO projections(collection,key,data) VALUES(?,?,?)')
+      .run('cards', '1', JSON.stringify({ id: 1, state: 'open', title: '卡1', rule: '调度会话执行' }));
+    db.close();
+    writeFileSync(path.join(dir, 'rules.json'), JSON.stringify({ rules: [], agents: {} }));
+    return dir;
+  };
+  const rootA = makeHub('sched-pool-a-');
+  const rootB = makeHub('sched-pool-b-');
+  t.after(() => {
+    closeAllSharedHubDbs();
+    rmSync(rootA, { recursive: true, force: true });
+    rmSync(rootB, { recursive: true, force: true });
+  });
+
+  const client = fakeHubClient();
+  client.readState = async () => { throw new Error('不应调用 HTTP /v1/state'); };
+  const adapterA = new HubSchedulingSessionAdapter({ hubConfig: { ...HUB_CONFIG, root: rootA }, hubClient: client });
+  const runsA = createUsageRunsReader(rootA);
+  const runsB = createUsageRunsReader(rootB);
+
+  const stateA = await adapterA.readState();
+  assert.equal(stateA.cards.length, 1);
+  await runsA(0, 10);
+  assert.equal(sharedHubDbStats().count, 1, 'adapter 与 usageRunsReader 共享同一 hub.db 连接');
+
+  await runsB(0, 10);
+  assert.equal(sharedHubDbStats().count, 2);
+
+  assert.equal(closeLocalHubDbs(rootA), true, '按 rootA 释放只关闭 rootA 句柄');
+  assert.equal(sharedHubDbStats().count, 1, 'rootB 句柄不受 rootA 释放影响');
+
+  // 释放后再读可安全重开，并通过 adapter.close() 释放
+  assert.equal((await adapterA.readState()).cards.length, 1);
+  assert.equal(sharedHubDbStats().count, 2);
+  assert.equal(adapterA.close(), true);
+  assert.equal(sharedHubDbStats().count, 1);
 });

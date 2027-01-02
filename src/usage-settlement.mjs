@@ -957,7 +957,8 @@ function settlementRunsReader(config) {
 }
 
 export function releaseSettlementReaders(root) {
-  const key = path.resolve(root || '');
+  if (!root || typeof root !== 'string') return false;
+  const key = path.resolve(root);
   settlementReaders.delete(key);
   missingDbLogged.delete(key);
   return closeSharedHubDb(key);

@@ -216,45 +216,51 @@ const sweeper = createPrReviewSweeper({
 });
 
 const lockDir = path.join(config.root, '.pr-review-sweep');
-let result;
+let exitCode = 0;
 try {
-  mkdirSync(lockDir, { recursive: true, mode: 0o700 });
-  result = await withStateLockAsync({ root: lockDir }, sweeper.sweep, { timeoutMs: 100, staleMs: 30 * 60_000 });
-}
-catch (error) {
-  const lockBusy = error instanceof DetourError || /状态被其他操作占用/.test(String(error?.message || ''));
-  if (lockBusy) {
-    // G4：撞锁不再静默以 0 退出，返回机器可读 lock_busy 状态与独立退出码供父进程保留边沿标记并自动重试。
-    const payload = {
-      ok: false,
-      status: SWEEP_LOCK_BUSY_STATUS,
-      lockBusy: true,
-      code: 'LOCK_BUSY',
-      message: error.message,
-    };
-    if (options.json === true) console.log(JSON.stringify(payload, null, 2));
-    else console.error(`[pr-review-chain] 巡检状态锁被占用（${SWEEP_LOCK_BUSY_STATUS}）：${error.message}`);
-    closeAllSharedHubDbs();
-    process.exit(SWEEP_LOCK_BUSY_EXIT_CODE);
+  let result;
+  try {
+    mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+    result = await withStateLockAsync({ root: lockDir }, sweeper.sweep, { timeoutMs: 100, staleMs: 30 * 60_000 });
+  } catch (error) {
+    const lockBusy = error instanceof DetourError || /状态被其他操作占用/.test(String(error?.message || ''));
+    if (lockBusy) {
+      // G4：撞锁不再静默以 0 退出，返回机器可读 lock_busy 状态与独立退出码供父进程保留边沿标记并自动重试。
+      const payload = {
+        ok: false,
+        status: SWEEP_LOCK_BUSY_STATUS,
+        lockBusy: true,
+        code: 'LOCK_BUSY',
+        message: error.message,
+      };
+      if (options.json === true) console.log(JSON.stringify(payload, null, 2));
+      else console.error(`[pr-review-chain] 巡检状态锁被占用（${SWEEP_LOCK_BUSY_STATUS}）：${error.message}`);
+      exitCode = SWEEP_LOCK_BUSY_EXIT_CODE;
+    } else {
+      console.error(`[pr-review-chain] 巡检无法取得状态锁：${error.message}`);
+      exitCode = 1;
+    }
+    result = null;
   }
-  console.error(`[pr-review-chain] 巡检无法取得状态锁：${error.message}`);
+  if (result) {
+    const output = {
+      ...result,
+      versionCheck,
+      ...(versionCheck.mismatch && versionCheck.warning ? { warnings: [versionCheck.warning] } : {}),
+    };
+    if (options.json === true) console.log(JSON.stringify(output, null, 2));
+    else if (result.requested.length || result.reported.length || result.reworked.length || (result.healed || []).length || (result.releasedClaims || []).length) {
+      console.log(`PR 审阅链：登记审阅 ${result.requested.length}，回传结论 ${result.reported.length}，串返工/复审 ${result.reworked.length}，卡住自愈 ${(result.healed || []).length}，释放终态占位 ${(result.releasedClaims || []).length}。`);
+      if (versionCheck.mismatch && versionCheck.warning) console.log(versionCheck.warning);
+    } else {
+      console.log(versionCheck.mismatch && versionCheck.warning
+        ? `没事可做：没有新开的 PR，也没有待回传的审阅结论。${versionCheck.warning}`
+        : '没事可做：没有新开的 PR，也没有待回传的审阅结论。');
+    }
+    for (const error of result.errors) console.error(`  ${error}`);
+  }
+} finally {
+  localRunsReader?.close?.();
   closeAllSharedHubDbs();
-  process.exit(1);
 }
-const output = {
-  ...result,
-  versionCheck,
-  ...(versionCheck.mismatch && versionCheck.warning ? { warnings: [versionCheck.warning] } : {}),
-};
-if (options.json === true) console.log(JSON.stringify(output, null, 2));
-else if (result.requested.length || result.reported.length || result.reworked.length || (result.healed || []).length || (result.releasedClaims || []).length) {
-  console.log(`PR 审阅链：登记审阅 ${result.requested.length}，回传结论 ${result.reported.length}，串返工/复审 ${result.reworked.length}，卡住自愈 ${(result.healed || []).length}，释放终态占位 ${(result.releasedClaims || []).length}。`);
-  if (versionCheck.mismatch && versionCheck.warning) console.log(versionCheck.warning);
-} else {
-  console.log(versionCheck.mismatch && versionCheck.warning
-    ? `没事可做：没有新开的 PR，也没有待回传的审阅结论。${versionCheck.warning}`
-    : '没事可做：没有新开的 PR，也没有待回传的审阅结论。');
-}
-for (const error of result.errors) console.error(`  ${error}`);
-closeAllSharedHubDbs();
-process.exit(0);
+process.exit(exitCode);
