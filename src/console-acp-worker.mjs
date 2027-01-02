@@ -871,6 +871,16 @@ export class ConsoleWorkerRequests {
   }
 }
 
+/** 调度会话存档的 workspace 旁车里的项目（subject=scheduling:<会话id> 或会话 id）；读不到就返回 null，不猜。 */
+function schedulingLaneProject(stateRoot, subject) {
+  const lane = /^scheduling:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.exec(typeof subject === 'string' ? subject : '')?.[1];
+  if (!stateRoot || !lane) return null;
+  try {
+    const workspace = JSON.parse(readFileSync(path.join(stateRoot, 'console-sessions', `${lane}.workspace.json`), 'utf8'));
+    return typeof workspace?.project === 'string' && path.isAbsolute(workspace.project) ? workspace.project : null;
+  } catch { return null; }
+}
+
 export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requestFn = null, pollMs = 500, requestTimeoutMs = 15000, createTimeoutMs = requestTimeoutMs, signal, emit = value => console.log(JSON.stringify(value)) } = {}) {
   const base = requestFn ? null : localConsoleUrl(consoleUrl);
   let scheduling = false;
@@ -902,6 +912,11 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     // 与 card-delegate 同一套兜底（hub.db 卡→run→rule→rules.json cwd），解析不到才维持原报错。
     const resolved = projects.map((project, index) => {
       if (typeof project === 'string' && path.isAbsolute(project)) return project;
+      // 会话回执类 scheduling.message（subject=scheduling:<会话id>）缺 project 时，按该会话存档的 workspace 旁车
+      // 解析——与「调度会话自己的回合」同一套口径。没有这层兜底时整批撞「调度项目资料缺失或不一致」，
+      // 源 run 的交付回执进不了会话（run 107579 连败 3 次，卡 871）。
+      const laneProject = schedulingLaneProject(stateRoot, schedulingEvents[index]?.subject);
+      if (laneProject) return laneProject;
       const cardId = Number(/^scheduling:card-delegate:([0-9]+)$/.exec(schedulingEvents[index]?.subject || '')?.[1]);
       if (!stateRoot || !Number.isSafeInteger(cardId) || cardId <= 0) return project;
       let fallbackOpts;
@@ -930,9 +945,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     const lanes = [...new Set(events.map(event => /^scheduling:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.exec(event.subject || '')?.[1]).filter(Boolean))];
     if (lanes.length > 1) throw new Error(`调度会话资料不一致（${lanes.map(id => `scheduling:${id}`).join('、')}）`);
     if (lanes.length === 1) {
-      let workspace = null;
-      try { workspace = JSON.parse(readFileSync(path.join(stateRoot, 'console-sessions', `${lanes[0]}.workspace.json`), 'utf8')); } catch { workspace = null; }
-      const project = typeof workspace?.project === 'string' && path.isAbsolute(workspace.project) ? workspace.project : null;
+      const project = schedulingLaneProject(stateRoot, `scheduling:${lanes[0]}`);
       if (!project) throw new Error(`调度会话工作区资料缺失（scheduling:${lanes[0]}）`);
       cwd = project;
       scheduling = true;

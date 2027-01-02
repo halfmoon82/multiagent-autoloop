@@ -1241,6 +1241,38 @@ test('退回调度事件缺 project 时按卡号只读兜底（claude CLI 源 ru
   } finally { f.manager.dispose(); }
 });
 
+test('调度会话交付回执缺 project 时按该会话 workspace 旁车解析（run 107579 / 卡 871 实况）', async () => {
+  // 2027-01-02：熟小麦批付后端核心规则跑完，回执事件 type=scheduling.message、subject=scheduling:<会话id>，但没带
+  // detail.project；worker 只对 scheduling:card-delegate:<卡号> 有兜底，整批撞「调度项目资料缺失或不一致」，
+  // 源 run 107579 连败 3 次（卡 871）。回执类事件按该会话存档的 workspace 旁车解析项目，与定时复查轮同一口径。
+  const f = workerFixture({ loadSession: true, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const lane = path.join(f.root, 'lane');
+  mkdirSync(lane); execFileSync('git', ['init', lane], { stdio: 'ignore' });
+  const laneId = randomUUID();
+  const sessions = path.join(f.root, 'console-sessions');
+  mkdirSync(sessions, { recursive: true });
+  const laneReal = realpathSync(lane);
+  writeFileSync(path.join(sessions, `${laneId}.workspace.json`), JSON.stringify({ project: laneReal, cwd: laneReal }));
+  const contextFile = path.join(f.root, 'worker', 'runs', '107579-1', 'context.json');
+  mkdirSync(path.dirname(contextFile), { recursive: true });
+  writeFileSync(contextFile, JSON.stringify({ events: [{ id: 'sxm-sft-payout-backend-core', type: 'scheduling.message', subject: `scheduling:${laneId}`, summary: '批付后端核心已完成', detail: '' }] }));
+  try {
+    await runConsoleWorker({ ...f.turn, contextFile }, f.client);
+    assert.equal(f.fakes[0].requests.find(item => item.method === 'session/new').params.cwd, laneReal, '会话回执轮必须落回该会话自己的项目');
+  } finally { f.manager.dispose(); }
+});
+
+test('调度会话交付回执缺 project 且该会话无 workspace 旁车时仍报原错误', async () => {
+  const f = workerFixture({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
+  const laneId = randomUUID();
+  const contextFile = path.join(f.root, 'worker', 'runs', '107580-1', 'context.json');
+  mkdirSync(path.dirname(contextFile), { recursive: true });
+  writeFileSync(contextFile, JSON.stringify({ events: [{ id: 'x', type: 'scheduling.message', subject: `scheduling:${laneId}`, detail: '' }] }));
+  try {
+    await assert.rejects(runConsoleWorker({ ...f.turn, contextFile }, f.client), new RegExp(`调度项目资料缺失或不一致（scheduling:${laneId}）`));
+  } finally { f.manager.dispose(); }
+});
+
 test('退回调度事件缺 project 且兜底解析不到时仍报原错误', async () => {
   const f = workerFixture({ updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } }] });
   const contextFile = path.join(f.root, 'worker', 'runs', '33113-1', 'context.json');
