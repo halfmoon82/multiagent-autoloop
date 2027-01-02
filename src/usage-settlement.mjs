@@ -418,7 +418,8 @@ function readUsageLedgerSnapshot(root) {
     const byAttempt = new Map();
     const allAttemptTotals = [];
     for (const [attemptKey, bucket] of attemptsMap) {
-      const chosen = bucket.summary.length ? sumTokenList(bucket.summary) : sumTokenList(bucket.detail);
+      // 优先取带 role/provider/totalTokens 的明细行，避免无元数据的 worker 汇总行丢失 Anthropic 排他缓存语义；为空时回落汇总行。
+      const chosen = bucket.detail.length ? sumTokenList(bucket.detail) : sumTokenList(bucket.summary);
       if (!chosen) continue;
       allAttemptTotals.push(chosen);
       if (typeof attemptKey === 'number') byAttempt.set(attemptKey, chosen);

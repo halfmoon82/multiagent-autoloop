@@ -1523,6 +1523,70 @@ test('#1641 双文件旁车按 runId 反补缺失 Hub Token（兼容 .1 备份�
   assert.equal(proj.doneToday, 4, 'failed 轮次 #503 计入 Token/spending 但不计入 doneToday');
 });
 
+test('#1641 回归：旁车反补优先采用 role=worker 明细行避免无元数据汇总行漏计 Claude 排他缓存，明细为空时回落汇总行', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'settlement-backfill-detail-priority-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'workspace', 'claude-backfill-proj');
+  mkdirSync(path.join(project, '.git'), { recursive: true });
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: {
+      claude: { name: 'Claude', use: 'claude', model: 'claude-sonnet-5-5' },
+    },
+    rules: [
+      { name: 'cl-dev', cwd: project, to: 'claude', when: { cron: '*/15 * * * *' }, prompt: 'dev' },
+    ],
+  }));
+
+  const now = new Date('2026-12-12T06:00:00Z');
+  const ts = '2026-12-12T04:00:00Z';
+
+  // #601：复现审阅 P1——Claude 缺失 Hub usage 且 cacheRead+cacheWrite (2000) <= inputTokens (5000)，
+  //       同时存在 scheduling-session 的 role=worker 明细行与 console-acp-worker 无 role/provider/totalTokens 汇总行；
+  //       必须优先取明细行算出 input=5000+1500+500=7000、output=200（总计 7200，而非漏计缓存的 5200）。
+  // #602：同轮多条 role=worker 明细行 + 无 role 汇总行，明细逐条按 Anthropic 排他缓存求和且不与汇总行双算。
+  // #603：role=worker 仅有无 token 结局行、无 role 汇总行含实测 token 时，bucket.detail 为空应回落 bucket.summary。
+  writeFileSync(path.join(root, 'usage-requests.jsonl'), [
+    JSON.stringify({ ts, runId: '601', attempt: 1, role: 'worker', platform: 'claude', provider: 'anthropic', inputTokens: 5000, cacheReadTokens: 1500, cacheWriteTokens: 500, outputTokens: 200, totalTokens: 7200, costUsd: null }),
+    JSON.stringify({ ts, runId: '601', attempt: 1, inputTokens: 5000, cacheReadTokens: 1500, cacheWriteTokens: 500, outputTokens: 200, costUsd: null }),
+    JSON.stringify({ ts, runId: '602', attempt: 1, role: 'worker', platform: 'claude', provider: 'anthropic', inputTokens: 3000, cacheReadTokens: 800, cacheWriteTokens: 200, outputTokens: 100, totalTokens: 4100, costUsd: null }),
+    JSON.stringify({ ts, runId: '602', attempt: 1, role: 'worker', platform: 'claude', provider: 'anthropic', inputTokens: 2000, cacheReadTokens: 600, cacheWriteTokens: 400, outputTokens: 50, totalTokens: 3050, costUsd: null }),
+    JSON.stringify({ ts, runId: '602', attempt: 1, inputTokens: 5000, cacheReadTokens: 1400, cacheWriteTokens: 600, outputTokens: 150, costUsd: null }),
+    JSON.stringify({ ts, runId: '603', attempt: 1, role: 'worker', platform: 'claude', provider: 'anthropic', outcome: 'ok', costUsd: null }),
+    JSON.stringify({ ts, runId: '603', attempt: 1, inputTokens: 900, outputTokens: 100, costUsd: null }),
+  ].join('\n') + '\n');
+
+  const { store: hubStore, handler } = makePagedHub({ pageSize: 10 });
+  hubStore.runs = [
+    { id: 601, rule: 'cl-dev', agent: 'claude', state: 'done', attempts: 1, createdAt: ts, claimedAt: ts, finishedAt: ts, usage: null },
+    { id: 602, rule: 'cl-dev', agent: 'claude', state: 'done', attempts: 1, createdAt: ts, claimedAt: ts, finishedAt: ts, usage: null },
+    { id: 603, rule: 'cl-dev', agent: 'claude', state: 'done', attempts: 1, createdAt: ts, claimedAt: ts, finishedAt: ts, usage: null },
+  ];
+
+  const hub = await fakeHub(handler);
+  t.after(() => close(hub.server));
+
+  const settled = await settleTodayHubRuns({
+    config: { hubUrl: hub.url, root, rulesFile, usageRuns: localUsageRuns(hubStore), usageNow: () => now, timeZone: 'Asia/Shanghai' },
+    now,
+  });
+  const byId = new Map(settled.todayRuns.map(r => [r.id, r]));
+
+  assert.equal(byId.get(601).usage.input, 7000, '优先取 role=worker 明细行，不得漏计 cacheRead+cacheWrite=2000');
+  assert.equal(byId.get(601).usage.output, 200);
+  assert.equal(byId.get(601).usage.cached, 1500);
+  assert.equal(byId.get(601).usage.cacheWrite, 500);
+
+  assert.equal(byId.get(602).usage.input, 7000, '多条 role=worker 明细行累加 (3000+1000)+(2000+1000)=7000 且不与汇总行双算');
+  assert.equal(byId.get(602).usage.output, 150);
+  assert.equal(byId.get(602).usage.cached, 1400);
+  assert.equal(byId.get(602).usage.cacheWrite, 600);
+
+  assert.equal(byId.get(603).usage.input, 900, '明细无 token 时必须回落无 role 汇总行');
+  assert.equal(byId.get(603).usage.output, 100);
+});
+
 test('#1641 直连普通/设计会话并入今日总账与默认主机时区 doneToday，同轮多请求合并去重、排除 hub/worker/含 runId/scheduling、跨日隔离', async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'settlement-direct-sessions-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
