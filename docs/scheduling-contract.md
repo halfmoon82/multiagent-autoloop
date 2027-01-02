@@ -320,6 +320,8 @@ cron 规则模板（每 30 分钟，提示词只调用 verify 并汇报，不手
 - **安全**：错误原文与前情摘要进中台前抹掉 URL 凭据、GitHub token、API key 与 Bearer 凭据，正文截断并确保 `detail` 不超 4000 字节。
 - **开关**：`AUTOLOOP_DAG_STALL=0`（或 `AUTOLOOP_DAG=0`）关闭。不新增中台规则、不改协议字段。
 
+- **claimed 过久（疑似挂住）告警的核实口径（2027-01-02，AI视频工作区 ep1 实案）**：worker 活动探针（`src/dag-stall.mjs` `createWorkerActivityProbe`，`WORKER_ACTIVITY_WINDOW_MS = 15 * 60 * 1000`）只看 `<home>/worker/runs/<轮次>-<尝试>/` 下最新文件的 mtime；长视频生成等「等 Colab / 等远端」的长活常有 16–19 分钟无文件写入，就会被判「worker 最后一次输出在 N 分钟前（疑似挂住）」。同一节点 `generate-and-review-shots-v2` 2027-01-01/02 连报 4 次（`claimed 137/314/43/86 分钟`）全部是误报：worker 存活并在告警后 1 分钟内正常交回 `outcome=waiting`。核实顺序：① `worker/runs/<轮次>-1/stdout-1.log` 是否还在增长（`ls -l` 隔几秒看字节数）；② `pgrep -fl hub-acp-worker` 是否活着；③ `hub.db` runs 的 `seen_at` 是否在刷新；④ `dag-runs/<runId>.json` 的 `publish.nodes.<nodeId>` 是否已转 `waiting`/`done`（已转就不是卡住，不需要 `dag.revive`）。告警时 worker 已自行交 waiting 的，本轮只需记录、不发任何调度命令；同签名重复不改变结论时要写明根因（探针 15 分钟窗口对长活过紧），不要原样重派。
+
 ### 13.2 链终结收口被取代的非终态 run（2026-11-20）
 
 背景：复活/换打法时 `createAttempt` 先生成新 run（`queued`），再由 prepare/send 派发；
@@ -498,3 +500,5 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
 - **不一次放开**：不给全部 heavy 执行者加 `timeout`——长会话会让跑飞的重活多占槽位与额度；按规则、按需一条一条加。
 - **心跳超时不是看门狗的问题**：看门狗看到的是「跑作业的本机房进程 180 秒没报活」；处置方向是回头查上游 worker 为什么没了（会话时长、被掐、崩溃），不是放宽阈值。
 - **配套要求**：长活流水线必须按件落盘进度（样例：`projects/H02-jerusalem-ep1/reviews/shots_state.json` 每镜一存），会话被掐只损当前一件、可断点续跑，不整批重来——这样即使估错时长，损失也有上界。
+
+- **2027-01-02 补：换打法路由同样要带 `timeout`**：`DAG·AI视频工作区·dev·heavy` 已指向 420 分钟的长会话执行者，但节点换打法后走的是 `DAG·换打法·dag.ai.dev.heavy.via-f0d485f4e88411eb`，当时仍指向无 `timeout` 的 `coord-acp-antigravity-tier-heavy`（默认 180 分钟）；2027-01-02 这一轮该节点实跑 141 分钟（23:01Z→01:22Z）后交 `waiting`。已新建 `coord-acp-antigravity-tier-heavy-long`（复制自 `coord-acp-antigravity-tier-heavy`，`timeout: 420`），把该换打法规则 `to` 指过去（改前备份 `rules.json.bak-selfheal-antigravity-heavy-long-20270102-092751`）。核对口径：同一项目的 dev / 换打法 两类规则都要查，不能只看 `dev.heavy` 一条；改完用 Hub `list_rules` 确认 `agent` 已变（Hub 每次现读 `rules.json`，无需重启）；实案：改完 11 秒后主人回答卡片 867，复活出的 `dagrun-mydqskrc-11196625`（gen2 att3，hub run 107528）派发目标立刻变成 `coord-acp-antigravity-tier-heavy-long`，`worker/runs/107528-1/entry.json` 里 `timeout: 420` 生效。
