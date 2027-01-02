@@ -264,6 +264,22 @@ test('App resume: 下拉默认 = 管理后台平台，调度会话置灰', async
   assert.deepEqual(sched.options.map(item => item.id), ['']);
 });
 
+test('App resume platform labels translate and preserve platform names and reasons', async () => {
+  const { resumePlatformOptions } = await import('../mobile/app/www/pages/sessions.mjs');
+  const { setLang } = await import('../mobile/app/www/i18n.mjs');
+  globalThis.localStorage = { setItem() {} };
+  try {
+    setLang('en');
+    const result = resumePlatformOptions([{ id: 'demo', name: '用户平台', availability: 'unknown', unavailableReason: '用户说明' }], 'normal');
+    assert.match(result.options[0].label, /Default/);
+    assert.match(result.options[1].label, /用户平台.*Status unknown.*用户说明/i);
+    assert.match(resumePlatformOptions([], 'scheduling').hint, /Scheduling sessions/);
+  } finally {
+    setLang('zh');
+    delete globalThis.localStorage;
+  }
+});
+
 test('App resume: 带所选平台请求；失败抛服务端原文且只请求一次', async () => {
   const { requestResume } = await import('../mobile/app/www/pages/sessions.mjs');
   const client = { origin: 'https://console.example', tokenStore: { get: async () => 'dev-token' } };

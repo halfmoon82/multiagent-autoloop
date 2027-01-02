@@ -50,7 +50,7 @@ async function clickEnabled(page, selector, text = '') {
 // 隐私告知四条须与网页端 BILLION_CONTEXT_DISCLOSURES 逐字一致、可见且不横向溢出。
 async function assertDisclosures(page, cardSelector, itemSelector, label) {
   const source = readFileSync(new URL('../public/session-plugins.mjs', import.meta.url), 'utf8');
-  const block = source.match(/BILLION_CONTEXT_DISCLOSURES = \[([\s\S]*?)\];/)?.[1] || '';
+  const block = source.match(/BILLION_CONTEXT_DISCLOSURES = i18nTable\(\[([\s\S]*?)\]\);/)?.[1] || '';
   const expected = [...block.matchAll(/'([^']+)'/g)].map(match => match[1]);
   assert.equal(expected.length, 4, '网页端告知口径应为四条');
   const actual = await page.evaluate(([cardSel, itemSel]) => {
@@ -99,16 +99,16 @@ async function runMobileMarketplacePart() {
   writeFileSync(rulesFile, JSON.stringify({ sources: {}, agents: {}, rules: [] }));
 
   const records = [
-    { id: 'sess-m-normal', kind: 'normal', contextUsage: usageOf('green', 0.2, 'plugin-fold') },
-    { id: 'sess-m-design', kind: 'design', contextUsage: usageOf('orange', 0.7, 'native') },
+    { id: 'sess-m-normal', kind: 'normal', queuedCount: 2, contextUsage: usageOf('green', 0.2, 'plugin-fold'), upgrade: { status: 'pending', score: 17, reason: '用户理由' }, pendingPermissions: [{ id: 'permission-i18n', reason: '用户授权原因', command: '用户命令', canAlways: true }] },
+    { id: 'sess-m-design', kind: 'design', planApproved: true, designDispatch: { status: 'delivery_pending', deliveryPending: true, planId: '用户计划', runId: '用户运行' }, contextUsage: usageOf('orange', 0.7, 'native') },
     { id: 'sess-m-red', kind: 'normal', contextUsage: usageOf('red', 0.9, 'unsupported') },
-    { id: 'sess-m-busy', kind: 'normal', contextUsage: usageOf('green', 0.3, 'plugin-fold'), busy: true },
+    { id: 'sess-m-busy', kind: 'normal', contextUsage: usageOf('green', 0.3, 'plugin-fold'), busy: true, queue: [{ id: 'queued-i18n', text: '用户排队内容' }] },
     { id: 'sess-m-unknown', kind: 'normal', contextUsage: { applicable: true, source: 'browser-spec', updatedAt: NOW } },
     { id: 'sess-m-sched', kind: 'scheduling' },
   ].map(session => ({
     sessionId: `acp-${session.id}`, agent: 'Codex ACP', model: 'gpt-5.4',
     project: repo, cwd: repo, title: `测试会话 ${session.id}`, status: 'idle', statusText: '待命',
-    prompt: '插件市场回归', messages: [{ role: 'agent', text: '你好，这是测试会话。', at: NOW }],
+    prompt: '插件市场回归', messages: [{ role: 'agent', text: '你好，这是测试会话。「用户口令」', at: NOW }],
     liveText: '', busy: false, queued: [], queuedCount: 0, pendingPermissions: [],
     decisions: [], decisionRejects: [], createdAt: NOW, updatedAt: NOW,
     ...session,
@@ -163,6 +163,14 @@ async function runMobileMarketplacePart() {
     const page = await context.newPage();
     const pageErrors = [];
     page.on('pageerror', error => pageErrors.push(error.message));
+    await page.route('**/api/mobile/api/sessions?id=sess-m-normal', async route => {
+      const response = await route.fetch();
+      const body = await response.json();
+      const list = Array.isArray(body) ? body : body.sessions;
+      const session = list?.find(item => item.id === 'sess-m-normal');
+      if (session) session.mission = { goal: '用户目标', items: [{ id: 'm1', text: '用户事项', done: false }], authorizedScope: '用户授权范围', ownerBoundary: '用户边界' };
+      await route.fulfill({ response, json: body });
+    });
     await page.route(/\/api\/mobile\/session-plugins(\/(marketplace|billion-context(\/(install|settings|restart))?)?)?\/?$/, async route => {
       const request = route.request();
       const target = new URL(request.url());
@@ -201,9 +209,86 @@ async function runMobileMarketplacePart() {
     await clickIn(page, '[data-tab="sessions"]');
     await waitForIn(page, '.sessions-item[data-session-id="sess-m-normal"]', '会话列表出现测试会话');
 
+    await page.locator('.sessions-chip[data-kind="design"]').click();
+    await page.waitForSelector('.sessions-current-card');
+    await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+    assert.equal(await page.locator('.sessions-current-card .sessions-eyebrow').textContent(), 'Current session');
+    assert.equal(await page.locator('.sessions-current-open').textContent(), 'Open session ›');
+    await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
+    assert.equal(await page.locator('.sessions-current-card .sessions-eyebrow').textContent(), '当前会话');
+    await page.locator('.sessions-chip[data-kind="all"]').click();
+    await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+    assert.match(await page.locator('.sessions-item[data-session-id="sess-m-normal"] .item-description').textContent(), /2 queued messages/);
+    await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
+
     // ---- 打开普通会话详情 → 插件弹窗双页签 ----
     await clickIn(page, '.sessions-item[data-session-id="sess-m-normal"]');
+    await waitForIn(page, '.sessions-upgrade-card', '升级卡出现');
+    await page.locator('.sessions-attachment-input').setInputFiles({ name: '用户图片.png', mimeType: 'image/png', buffer: Buffer.from('image') });
+    await page.waitForSelector('.sessions-attachment-chip');
+    await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+    assert.equal(await page.locator('.sessions-plugin-toggle').getAttribute('aria-label'), 'Session pages');
+    assert.deepEqual(await page.locator('.sessions-plugin-toggle button').allTextContents(), ['Chat', 'Plugins']);
+    assert.equal(await page.locator('.sessions-plugin-panel').getAttribute('aria-label'), 'Plugin panel');
+    assert.equal(await page.locator('.sessions-plugin-context .sessions-context-text').textContent(), 'Plugins');
+    const micState = await page.evaluate(() => {
+      const mic = document.querySelector('.sessions-composer-tools .sessions-mic');
+      return { hidden: mic.hidden, title: mic.title };
+    });
+    assert.equal(micState.title, micState.hidden ? 'Voice input is unavailable' : 'Voice input');
+    assert.match(await page.locator('.sessions-context-bar > .sessions-context-text').first().textContent(), /Project .* · Session context/);
+    assert.match(await page.locator('.sessions-detail-prompt').textContent(), /First-run prompt: 插件市场回归/);
+    assert.equal(await page.locator('.sessions-message .sessions-role').first().textContent(), 'Session');
+    assert.match(await page.locator('.sessions-message').first().textContent(), /你好，这是测试会话/);
+    assert.equal(await page.locator('.copy-phrase').first().textContent(), 'Copy');
+    assert.equal(await page.locator('.copy-phrase').first().getAttribute('title'), 'Copy this phrase (without quotes)');
+    assert.match(await page.locator('.sessions-message').first().textContent(), /用户口令/);
+    await page.locator('.sessions-detail-title').click();
+    assert.equal(await page.locator('.sessions-title-dialog').getAttribute('aria-label'), 'Full session title');
+    assert.equal(await page.locator('.sessions-title-dialog button').textContent(), 'Close dialog');
+    await page.locator('.sessions-title-dialog button').click();
+    assert.match(await page.locator('.sessions-mission-toggle').textContent(), /Mission/);
+    await page.locator('.sessions-mission-toggle').click();
+    await page.waitForFunction(() => document.querySelector('.sessions-mission-goal-line')?.textContent.includes('用户目标'));
+    assert.match(await page.locator('.sessions-mission-goal-line').textContent(), /Mission: 用户目标/);
+    assert.match(await page.locator('.sessions-mission-bounds').textContent(), /用户授权范围.*用户边界/s);
+    await page.locator('.sessions-mission-toggle').click();
+    assert.equal(await page.locator('.sessions-attachment-image').getAttribute('alt'), 'Preview 用户图片.png');
+    assert.equal(await page.locator('.sessions-attachment-chip button').getAttribute('aria-label'), 'Remove attachment 用户图片.png');
+    await page.locator('.sessions-attachment-chip button').click();
+    await page.waitForFunction(() => document.querySelector('.sessions-upgrade-card')?.textContent.includes('Suggest opening a design session'), null, { timeout: 5000 });
+    assert.match(await page.locator('.sessions-upgrade-card').textContent(), /Reason: 用户理由/);
+    await page.route('**/api/mobile/sessions/sess-m-normal/upgrade', route => route.fulfill({ status: 409, json: { error: '用户原始错误' } }));
+    await clickIn(page, '[data-action="upgrade-stay"]');
+    await page.waitForFunction(() => document.querySelector('.sessions-banner-text')?.textContent.includes('用户原始错误'));
+    assert.equal(await page.locator('.sessions-banner-text').textContent(), 'Could not complete: 用户原始错误');
+    await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
+    assert.equal(await page.locator('.sessions-banner-text').textContent(), '没能完成：用户原始错误');
+    await page.unroute('**/api/mobile/sessions/sess-m-normal/upgrade');
+    await page.waitForFunction(() => document.querySelector('.sessions-upgrade-card')?.textContent.includes('建议改开设计会话'), null, { timeout: 5000 });
     await waitForIn(page, '.sessions-composer-input', '进入会话详情');
+    await page.locator('.sessions-composer-input').fill('用户草稿');
+    await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+    await page.waitForFunction(() => document.querySelector('[data-permission="permission-i18n"]')?.textContent.includes('Allow once'));
+    const permissionText = await page.locator('[data-permission="permission-i18n"]').textContent();
+    assert.match(permissionText, /Allow once.*Deny/i);
+    assert.match(permissionText, /用户授权原因.*用户命令/);
+    await page.route('**/api/mobile/sessions/sess-m-normal/permissions/permission-i18n', route => route.fulfill({ status: 403, json: { error: '权限原始错误' } }));
+    await clickIn(page, '[data-permission="permission-i18n"] [data-action="permission-allow"]');
+    await page.waitForFunction(() => document.querySelector('.sessions-banner-text')?.textContent.includes('权限原始错误'));
+    assert.equal(await page.locator('.sessions-banner-text').textContent(), 'Response failed: 权限原始错误');
+    assert.equal(await page.locator('.sessions-info-toggle').textContent(), 'Session details');
+    assert.match(await page.locator('.sessions-detail-hero .sessions-artifacts-btn').textContent(), /Artifacts/);
+    assert.equal(await page.locator('.sessions-plugin-entry').getAttribute('aria-label'), 'Session plugins');
+    assert.equal(await page.locator('.sessions-detail-hero .sessions-back').getAttribute('aria-label'), 'Back to sessions');
+    assert.equal(await page.locator('.sessions-composer-input').getAttribute('aria-label'), 'Enter an answer or message');
+    assert.equal(await page.locator('.sessions-composer-input').inputValue(), '用户草稿');
+    assert.equal(await page.locator('.sessions-send').getAttribute('aria-label'), 'Send');
+    assert.equal(await page.locator('.sessions-attach-btn').getAttribute('aria-label'), 'Add attachment');
+    await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
+    assert.equal(await page.locator('.sessions-banner-text').textContent(), '答复失败：权限原始错误');
+    await page.unroute('**/api/mobile/sessions/sess-m-normal/permissions/permission-i18n');
+    await page.locator('.sessions-composer-input').fill('');
     await clickIn(page, '.sessions-plugin-entry');
     await waitForIn(page, '.sessions-plugin-dialog', '插件弹窗打开');
     await waitForIn(page, '.sessions-plugin-dialog [data-plugin-tabs]', '双页签栏渲染');
@@ -350,13 +435,28 @@ async function runMobileMarketplacePart() {
     assert.equal(popoverGeometry.aboveInput, true, '弹层悬在输入框上方，不遮草稿');
     assert.equal(popoverGeometry.draftKept, true, '开合弹层不清空草稿');
     assert.match(popoverGeometry.usageText, /已用.*tokens/, '弹层展示用量文案');
-
+    await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+    const englishContext = await page.locator('.sessions-context-popover').textContent();
+    assert.match(englishContext, /Used .*tokens/i);
+    assert.match(englishContext, /Compression mode.*Manual compression/i);
+    assert.equal(await page.locator('.sessions-composer-input').inputValue(), '草稿不应被弹层遮挡');
     // plugin-fold 路径：弹层内手动压缩 → POST /api/mobile/sessions/:id/compact
     await clickIn(page, '.sessions-context-popover [data-context-compact]');
     await waitNode(() => compactCalls.includes('sess-m-normal'), 'plugin-fold 会话发出 compact 请求');
+    await page.waitForFunction(() => document.querySelector('.sessions-context-popover [data-context-status]')?.textContent.includes('Compression submitted'));
+    await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
 
     // native 路径：设计会话 orange 圆环 + compact
+    await page.route('**/api/mobile/api/sessions', async route => {
+      if (route.request().method() !== 'GET') return route.continue();
+      await route.fulfill({ json: { sessions: records } });
+    });
     await openSession('sess-m-design');
+    await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+    await page.waitForFunction(() => document.querySelector('[data-dispatch-plan-id]')?.textContent.includes('Target plan'));
+    assert.equal(await page.locator('[data-dispatch-plan-id]').textContent(), 'Target plan: 用户计划 · Chain created 用户运行');
+    await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
+    assert.equal(await page.locator('[data-dispatch-plan-id]').textContent(), '目标计划：用户计划 · 已建链 用户运行');
     await page.waitForFunction(() => {
       const ring = document.querySelector('.sessions-context-ring-btn');
       return ring && !ring.hidden && ring.getAttribute('data-level') === 'orange';
@@ -389,6 +489,15 @@ async function runMobileMarketplacePart() {
     });
     assert.equal(busyState.disabled, true, 'busy 会话 compact 禁用');
     assert.match(busyState.hint, /忙碌|空闲/, 'busy 给出禁用原因');
+    await clickIn(page, '.sessions-queue-toggle');
+    await page.locator('.sessions-queue-input').fill('正在编辑的用户内容');
+    await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+    assert.equal(await page.locator('.sessions-run-pill').textContent(), 'Running');
+    assert.equal(await page.locator('.sessions-run-activity').textContent(), 'Working…');
+    assert.equal(await page.locator('.sessions-queue-input').inputValue(), '正在编辑的用户内容');
+    assert.equal(await page.locator('.sessions-queue-clear').textContent(), 'Clear queue');
+    assert.match(await page.locator('.sessions-queue-input').getAttribute('aria-label'), /Edit queued message/);
+    await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
 
     // unknown：无用量上报 → 灰态圆环，绝不编造数字
     await openSession('sess-m-unknown');

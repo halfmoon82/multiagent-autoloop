@@ -92,6 +92,27 @@ test('同网配对独立显示六位码，不生成二维码', async () => {
   assert.match(textOf(host), /自动发现/);
 });
 
+test('英文模式翻译配对引导并保持配对码原样', async () => {
+  const { setLang } = await import('../public/i18n.mjs');
+  const doc = globalThis.document;
+  const storage = globalThis.localStorage;
+  doc.documentElement = {};
+  globalThis.localStorage = { setItem() {} };
+  setLang('en');
+  try {
+    const { view } = setup();
+    await view.onShow();
+    await els['device-pair-create'].emit('click');
+    assert.equal(find(els['device-qr'], node => node.id === 'device-pair-code')?.textContent, '123 456');
+    assert.match(textOf(els['device-qr']), /Same Wi-Fi pairing code/);
+    assert.match(textOf(els['device-qr']), /three incorrect attempts/);
+  } finally {
+    setLang('zh');
+    delete doc.documentElement;
+    globalThis.localStorage = storage;
+  }
+});
+
 test('切换绑定方式只切换视图，不生成或复用另一种凭证', async () => {
   const { view } = setup();
   await view.onShow();

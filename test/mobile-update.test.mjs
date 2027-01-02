@@ -7,6 +7,30 @@ import { AGENTS_OPTION_TEXT, requestProjectCreate } from '../mobile/app/www/page
 const client = { origin: 'https://console.example', tokenStore: { get: async () => 'tok' } };
 const okJson = body => ({ ok: true, status: 200, json: async () => body });
 
+test('update view translates local states and retains server messages', () => {
+  const translate = (key, ...args) => `translated:${key}:${args.join('|')}`;
+  assert.match(updateView({ status: 'up-to-date', source: 'github' }, '1.2.3', translate).title, /^translated:/);
+  assert.match(updateView({ status: 'up-to-date', source: 'github' }, '1.2.3', translate).title, /github\.com\/halfmoon82\/nomoto/);
+  assert.match(updateView({ status: 'error', error: 'unreachable', message: '无法连接控制台，请检查网络后重试' }, '1.2.3', translate).title, /^translated:/);
+  assert.equal(updateView({ status: 'error', error: 'http', message: '用户原始错误' }, '1.2.3', translate).title, '用户原始错误');
+});
+
+test('server bad-response is not mistaken for a local parse error', async () => {
+  const message = 'GitHub 返回内容无法解析，请稍后重试。';
+  const result = await requestUpdateCheck(client, '1.5.0', { fetchImpl: async () => okJson({ status: 'error', error: 'bad-response', message }) });
+  assert.equal(updateView(result, '1.5.0', key => `translated:${key}`).title, message);
+  const invalid = await requestUpdateCheck(client, '1.5.0', { fetchImpl: async () => okJson(null) });
+  assert.equal(updateView(invalid, '1.5.0', key => `translated:${key}`).title, 'translated:控制台返回内容无法解析，请重试');
+});
+
+test('HTTP fallback is translated while server error text is preserved', async () => {
+  const html = await requestUpdateCheck(client, '1.5.0', { fetchImpl: async () => ({ ok: false, status: 502, json: async () => { throw new Error('invalid JSON'); } }) });
+  const translate = (key, ...args) => key === '检查失败（{0}），请重试' ? `Check failed (${args[0]}), please retry` : key;
+  assert.equal(updateView(html, '1.5.0', translate).title, 'Check failed (502), please retry');
+  const server = await requestUpdateCheck(client, '1.5.0', { fetchImpl: async () => ({ ok: false, status: 502, json: async () => ({ error: '上游原文' }) }) });
+  assert.equal(updateView(server, '1.5.0', translate).title, '上游原文');
+});
+
 test('版本读取：只接受严格 x.y.z，读不到返回 null 而不是猜', async () => {
   assert.equal(await readAppVersion(async () => okJson({ version: '1.5.0' })), '1.5.0');
   for (const body of [{ version: '1.5' }, { version: 'abc' }, {}, null]) assert.equal(await readAppVersion(async () => okJson(body)), null);

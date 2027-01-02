@@ -1,5 +1,6 @@
 // 网页 / Mac / 鸿蒙壳共享全屏产物预览与下载模块（会话产物 + 归档任务环产物共用）
 import { renderMarkdown } from './markdown-view.mjs';
+import { t } from './i18n.mjs';
 
 const $ = id => (typeof document !== 'undefined' ? document.getElementById(id) : null);
 const el = (tag, cls, text) => {
@@ -102,7 +103,7 @@ async function shareCurrentArtifact() {
         name: target.name,
         url: target.downloadUrl,
       });
-      showPreviewToast(`已调起系统分享：${target.name}`);
+      showPreviewToast(t('已调起系统分享：{0}', target.name));
       return;
     }
     if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
@@ -117,13 +118,13 @@ async function shareCurrentArtifact() {
         ? new URL(target.downloadUrl, window.location.origin).toString()
         : target.downloadUrl;
       await navigator.clipboard.writeText(fullUrl);
-      showPreviewToast(`已复制下载链接：${target.name}`);
+      showPreviewToast(t('已复制下载链接：{0}', target.name));
       return;
     }
-    showPreviewToast(`当前环境不支持直接分享，请先下载 ${target.name}`);
+    showPreviewToast(t('当前环境不支持直接分享，请先下载 {0}', target.name));
   } catch (err) {
     if (err?.name === 'AbortError') return;
-    showPreviewToast(`分享未完成：${err?.message || '请改用下载'}`);
+    showPreviewToast(t('分享未完成：{0}', err?.message || t('请改用下载')));
   }
 }
 
@@ -144,9 +145,9 @@ async function openArtifactWithSystem() {
     }
     // 浏览器与 Mac 端不直接执行可执行文件，先走标准下载落盘，由系统决定打开方式。
     await downloadArtifactFile({ id: target.id, taskId: target.taskId, filePath: target.filePath });
-    showPreviewToast(`已开始下载 ${target.name}，完成后可用系统应用打开`);
+    showPreviewToast(t('已开始下载 {0}，完成后可用系统应用打开', target.name));
   } catch (err) {
-    showPreviewToast(`无法打开：${err?.message || '请稍后重试'}`);
+    showPreviewToast(t('无法打开：{0}', err?.message || t('请稍后重试')));
   }
 }
 
@@ -178,29 +179,32 @@ function ensureTopbar(dialog) {
   if (!top) return;
   const title = $('artifact-title');
   if (!$('artifact-dialog-back')) {
-    const backBtn = el('button', 'queue-op artifact-preview-back', '‹ 返回');
+    const backBtn = el('button', 'queue-op artifact-preview-back', t('‹ 返回'));
     backBtn.type = 'button';
     backBtn.id = 'artifact-dialog-back';
-    backBtn.setAttribute('aria-label', '返回');
+    backBtn.setAttribute('aria-label', t('返回'));
     backBtn.addEventListener('click', () => closeArtifactPreview());
     if (title) top.insertBefore(backBtn, title);
     else top.prepend(backBtn);
   }
   const dlBtn = $('artifact-dialog-download');
   if (!$('artifact-dialog-share')) {
-    const shareBtn = el('button', 'queue-op artifact-preview-share', '分享');
+    const shareBtn = el('button', 'queue-op artifact-preview-share', t('分享'));
     shareBtn.type = 'button';
     shareBtn.id = 'artifact-dialog-share';
     shareBtn.addEventListener('click', () => { void shareCurrentArtifact(); });
     if (dlBtn && dlBtn.nextSibling) top.insertBefore(shareBtn, dlBtn.nextSibling);
     else top.append(shareBtn);
   }
+  $('artifact-dialog-back').textContent = t('‹ 返回');
+  $('artifact-dialog-back').setAttribute('aria-label', t('返回'));
+  $('artifact-dialog-share').textContent = t('分享');
 }
 
 function buildRateBar(media) {
   const bar = el('div', 'artifact-media-controls');
   bar.setAttribute('role', 'group');
-  bar.setAttribute('aria-label', '播放倍速');
+  bar.setAttribute('aria-label', t('播放倍速'));
   const buttons = [];
   for (const rate of PLAYBACK_RATES) {
     const btn = el('button', rate === 1 ? 'artifact-rate-btn active' : 'artifact-rate-btn', `${rate}x`);
@@ -227,7 +231,7 @@ function buildImageStage(inlineUrl, name) {
   const canvas = el('div', 'artifact-image-canvas');
   const img = el('img', 'artifact-image');
   img.src = inlineUrl;
-  img.alt = name ? `${name} 预览` : '产物图片预览';
+  img.alt = name ? t('{0} 预览', name) : t('产物图片预览');
 
   let scale = 1;
   const resetBtn = el('button', 'artifact-zoom-btn artifact-zoom-reset', '100%');
@@ -242,18 +246,18 @@ function buildImageStage(inlineUrl, name) {
 
   const outBtn = el('button', 'artifact-zoom-btn artifact-zoom-out', '−');
   outBtn.type = 'button';
-  outBtn.setAttribute('aria-label', '缩小');
+  outBtn.setAttribute('aria-label', t('缩小'));
   outBtn.addEventListener('click', () => applyScale(scale - 0.25));
 
-  resetBtn.setAttribute('aria-label', '重置缩放');
+  resetBtn.setAttribute('aria-label', t('重置缩放'));
   resetBtn.addEventListener('click', () => applyScale(1));
 
   const inBtn = el('button', 'artifact-zoom-btn artifact-zoom-in', '+');
   inBtn.type = 'button';
-  inBtn.setAttribute('aria-label', '放大');
+  inBtn.setAttribute('aria-label', t('放大'));
   inBtn.addEventListener('click', () => applyScale(scale + 0.25));
 
-  const fitBtn = el('button', 'artifact-zoom-btn artifact-zoom-fit', '适应');
+  const fitBtn = el('button', 'artifact-zoom-btn artifact-zoom-fit', t('适应'));
   fitBtn.type = 'button';
   fitBtn.addEventListener('click', () => applyScale(1));
 
@@ -292,8 +296,8 @@ function buildOtherCard({ name, ext, executable, sizeText, downloadUrl }) {
   const icon = el('div', 'artifact-other-icon', ext ? `.${ext.toUpperCase()}` : 'FILE');
   const title = el('h3', 'artifact-other-name', name);
   const hint = executable
-    ? '可执行或安装包文件不在预览中运行'
-    : '该类型不支持在预览中直接查看';
+    ? t('可执行或安装包文件不在预览中运行')
+    : t('该类型不支持在预览中直接查看');
   const meta = el('p', 'artifact-other-meta', sizeText ? `${sizeText} · ${hint}` : hint);
   const feedback = el('p', 'artifact-preview-feedback');
   feedback.id = 'artifact-preview-feedback';
@@ -301,17 +305,17 @@ function buildOtherCard({ name, ext, executable, sizeText, downloadUrl }) {
   feedback.hidden = true;
 
   const actions = el('div', 'artifact-other-actions');
-  const dlBtn = el('button', 'button primary artifact-other-download', '下载');
+  const dlBtn = el('button', 'button primary artifact-other-download', t('下载'));
   dlBtn.type = 'button';
   dlBtn.addEventListener('click', () => {
     if (!activeTarget) return;
     downloadArtifactFile({ id: activeTarget.id, taskId: activeTarget.taskId, filePath: activeTarget.filePath })
-      .catch(err => showPreviewToast(`下载失败：${err?.message || '请稍后重试'}`));
+      .catch(err => showPreviewToast(t('下载失败：{0}', err?.message || t('请稍后重试'))));
   });
-  const openBtn = el('button', 'button secondary artifact-other-open', '用系统打开');
+  const openBtn = el('button', 'button secondary artifact-other-open', t('用系统打开'));
   openBtn.type = 'button';
   openBtn.addEventListener('click', () => { void openArtifactWithSystem(); });
-  const shareBtn = el('button', 'button secondary artifact-other-share', '分享');
+  const shareBtn = el('button', 'button secondary artifact-other-share', t('分享'));
   shareBtn.type = 'button';
   shareBtn.addEventListener('click', () => { void shareCurrentArtifact(); });
 
@@ -328,10 +332,10 @@ function buildOtherCard({ name, ext, executable, sizeText, downloadUrl }) {
 }
 
 function defaultHtmlPreviewError(status) {
-  if (status === 413) return '该 HTML 文件超过 20MB 在线预览上限，请下载后查看';
-  if (status === 404) return '产物不存在或已移出会话目录，请稍后重试';
-  if (status === 400) return '该文件无法作为 HTML 在线预览，请下载后查看';
-  return '预览内容不可用，请下载后查看';
+  if (status === 413) return t('该 HTML 文件超过 20MB 在线预览上限，请下载后查看');
+  if (status === 404) return t('产物不存在或已移出会话目录，请稍后重试');
+  if (status === 400) return t('该文件无法作为 HTML 在线预览，请下载后查看');
+  return t('预览内容不可用，请下载后查看');
 }
 
 async function probeHtmlPreview(previewUrl) {
@@ -358,7 +362,7 @@ async function probeHtmlPreview(previewUrl) {
     } catch { /* 回退状态码默认可读提示 */ }
     return { ok: false, reason };
   } catch {
-    return { ok: false, reason: '无法连接控制台读取预览，请稍后重试或下载查看' };
+    return { ok: false, reason: t('无法连接控制台读取预览，请稍后重试或下载查看') };
   }
 }
 
@@ -374,14 +378,14 @@ function buildPreviewErrorCard({ name, ext, sizeText, reason }) {
   feedback.hidden = true;
 
   const actions = el('div', 'artifact-other-actions');
-  const dlBtn = el('button', 'button primary artifact-other-download', '下载');
+  const dlBtn = el('button', 'button primary artifact-other-download', t('下载'));
   dlBtn.type = 'button';
   dlBtn.addEventListener('click', () => {
     if (!activeTarget) return;
     downloadArtifactFile({ id: activeTarget.id, taskId: activeTarget.taskId, filePath: activeTarget.filePath })
-      .catch(err => showPreviewToast(`下载失败：${err?.message || '请稍后重试'}`));
+      .catch(err => showPreviewToast(t('下载失败：{0}', err?.message || t('请稍后重试'))));
   });
-  const shareBtn = el('button', 'button secondary artifact-other-share', '分享');
+  const shareBtn = el('button', 'button secondary artifact-other-share', t('分享'));
   shareBtn.type = 'button';
   shareBtn.addEventListener('click', () => { void shareCurrentArtifact(); });
 
@@ -425,7 +429,7 @@ export async function openArtifactPreview({ mode = 'session', id = '', taskId = 
   }
   body.replaceChildren();
 
-  const name = String(filePath || '').split(/[\\/]/).pop() || filePath || '产物预览';
+  const name = String(filePath || '').split(/[\\/]/).pop() || filePath || t('产物预览');
   const info = classifyPreviewKind(filePath);
   const fileUrl = isArchive
     ? `/api/archive/file?taskId=${encodeURIComponent(taskId)}&path=${encodeURIComponent(filePath)}`
@@ -475,7 +479,7 @@ export async function openArtifactPreview({ mode = 'session', id = '', taskId = 
     $('artifact-title').textContent = name;
     const card = el('div', 'artifact-audio-card');
     const head = el('div', 'artifact-audio-head');
-    head.append(el('span', 'artifact-audio-badge', '音频'));
+    head.append(el('span', 'artifact-audio-badge', t('音频')));
     const titleWrap = el('div', 'artifact-audio-title-wrap');
     titleWrap.append(el('strong', 'artifact-audio-name', name));
     if (sizeText) titleWrap.append(el('span', 'artifact-audio-meta', sizeText));
@@ -520,7 +524,7 @@ export async function downloadArtifactFile({ id = '', taskId = '', filePath = ''
     ? `/api/archive/download?taskId=${encodeURIComponent(taskId)}&path=${encodeURIComponent(filePath)}`
     : `/api/scheduling-sessions/${encodeURIComponent(id)}/download?path=${encodeURIComponent(filePath)}`;
   const check = await fetch(url, { method: 'HEAD' });
-  if (!check.ok) throw new Error('产物不存在、无法读取或超过下载上限');
+  if (!check.ok) throw new Error(t('产物不存在、无法读取或超过下载上限'));
   const link = el('a');
   link.href = url;
   // 鸿蒙 ArkWeb 会吞掉 nomoto:// 下带 download 属性的点击；改用普通导航，由外层 onLoadIntercept 转原生保存。
@@ -549,12 +553,12 @@ function enhanceArtifactPanelRows(root = typeof document !== 'undefined' ? docum
     if (row.querySelector('button[data-action="artifact-view"]')) continue;
     const dl = row.querySelector('button[data-action="artifact-download"]');
     if (!dl || dl.disabled || !dl.dataset.path) continue;
-    const viewBtn = el('button', 'button secondary', '预览');
+    const viewBtn = el('button', 'button secondary', t('预览'));
     viewBtn.type = 'button';
     viewBtn.dataset.action = 'artifact-view';
     viewBtn.dataset.id = dl.dataset.id || '';
     viewBtn.dataset.path = dl.dataset.path;
-    viewBtn.setAttribute('aria-label', `预览 ${dl.dataset.path}`);
+    viewBtn.setAttribute('aria-label', t('预览 {0}', dl.dataset.path));
     row.insertBefore(viewBtn, dl);
   }
 }

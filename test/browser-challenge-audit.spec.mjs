@@ -439,6 +439,10 @@ try {
   assert.equal(readyState.disabled, false);
   assert.equal(readyState.sameBar, true, '启动设计挑战必须与确认计划并列在同一操作栏');
   assert.match(readyState.reason, /适合|就绪/);
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+  assert.match(await page.locator('.session-card[data-session="sess-design-ready"] [data-action="design-challenge"]').textContent(), /Start 100x design challenge/);
+  assert.match(await page.locator('.session-card[data-session="sess-design-ready"] [data-challenge-reason]').textContent(), /适合|就绪/);
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
 
   // 状态 B：灰色阻塞（未决决策卡）
   await page.locator('#session-items [data-action="select-session"][data-id="sess-design-grey"]').click();
@@ -508,11 +512,15 @@ try {
   assert.equal(initialDispatchUi.optionCount, 2, '多计划提供核对/切换入口');
 
   // 第一次点击派发：建链 dagrun-top-bar-1147 成功但首次投递抖动 -> 顶栏变成「补投调度会话」且展示已建 runId
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
   await page.locator('.session-card[data-session="sess-design-dispatch-bar"] [data-action="dispatch-plan"]').click();
   await page.waitForFunction(() => {
     const btn = document.querySelector('.session-card[data-session="sess-design-dispatch-bar"] [data-action="dispatch-plan"]');
     return btn?.dataset.dispatchState === 'delivery-pending';
   }, undefined, { timeout: 15_000 });
+  assert.match(await page.textContent('#toast'), /DAG created/);
+  assert.match(await page.locator('.session-card[data-session="sess-design-dispatch-bar"] [data-action="dispatch-plan"]').textContent(), /Resend to scheduling session.*dagrun-top-bar-1147/);
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
   const pendingRetryUi = await page.evaluate(() => {
     const card = document.querySelector('.session-card[data-session="sess-design-dispatch-bar"]');
     const btn = card?.querySelector('[data-action="dispatch-plan"]');
@@ -670,8 +678,14 @@ try {
   assert.equal(mobileBtns.disabled, false);
   assert.match(mobileBtns.reason, /适合|就绪/);
 
+  await mobilePage.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en')); // atomic-ok: mobilePage is a Page
+  assert.equal(await mobilePage.locator('.sessions-detail-actions [data-design-actions="sess-design-mobile"] [data-action="design-challenge"]').textContent(), '⚡ Start design challenge (ready)');
+  await mobilePage.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh')); // atomic-ok: mobilePage is a Page
+
   await mobilePage.locator('.sessions-detail-actions [data-design-actions="sess-design-mobile"] [data-action="design-challenge"]').click();
   await mobilePage.waitForFunction(() => document.querySelector('.sessions-detail-actions [data-design-actions="sess-design-mobile"] [data-action="design-challenge"]')?.dataset.challengeStatus === 'running');
+  await mobilePage.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en')); // atomic-ok: mobilePage is a Page
+  assert.match(await mobilePage.locator('.sessions-detail-actions [data-design-actions="sess-design-mobile"] [data-action="design-challenge"]').textContent(), /Design challenge in progress \(round/);
   await mobilePage.close();
 
   assert.deepEqual(pageErrors, [], `页面不应出现未捕获异常：${pageErrors.join('; ')}`);

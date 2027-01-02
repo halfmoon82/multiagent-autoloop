@@ -218,6 +218,10 @@ try {
   assert.equal(gateBlocked.createText, '创建设计会话');
   assert.equal(gateBlocked.dismissText, '暂不改动');
   assert.equal(gateBlocked.createDisabled, false);
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+  await page.waitForFunction(id => document.querySelector(`[data-design-gate="${id}"]`)?.textContent.includes('Confirm the design first'), webAuditId);
+  assert.match(await page.locator(`[data-design-gate="${webAuditId}"]`).textContent(), /public\/app\.mjs/);
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
 
   // 3. Create failure -> shows truthful error and stays retryable
   nextStartBehavior = async () => {

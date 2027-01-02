@@ -15,6 +15,9 @@ async function boot(t, { artifacts, artifactFile, downloadImpl = 'ok' }) {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   page.on('pageerror', e => console.log('PAGE_ERROR', e.message));
   await page.route('**/artifacts.mjs', route => route.fulfill({ status: 200, contentType: 'text/javascript', body: pageSource }));
+  for (const [url, file] of [['**/i18n.mjs', '../mobile/app/www/i18n.mjs'], ['**/src/core/i18n.mjs', '../mobile/src/core/i18n.mjs'], ['**/src/core/i18n-en.mjs', '../mobile/src/core/i18n-en.mjs']]) {
+    await page.route(url, route => route.fulfill({ status: 200, contentType: 'text/javascript', body: readFileSync(new URL(file, import.meta.url), 'utf8') }));
+  }
   for (const name of ['index.mjs', 'browser.mjs', 'contract.mjs', 'page.mjs', 'views.mjs']) {
     await page.route('**/src/features/artifacts/' + name, route => route.fulfill({
       status: 200, contentType: 'text/javascript',

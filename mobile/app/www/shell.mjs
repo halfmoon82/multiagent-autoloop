@@ -1266,12 +1266,12 @@ export function createReconnectController({
 }
 
 /** 重连状态文案（与设计稿一致）：重连中（第 N 次，退避 X 秒后重试）· 已保留当前页面与输入。 */
-export function reconnectStatusText(view) {
+export function reconnectStatusText(view, translate = (key, ...args) => key.replace(/\{(\d+)\}/g, (_, index) => String(args[index] ?? ''))) {
   if (!view || view.connection === 'online') return '';
   const attempt = Math.max(1, Number(view.attempt) || 1);
   const seconds = view.nextDelayMs ? Math.max(1, Math.round(view.nextDelayMs / 1000)) : null;
-  const wait = seconds ? `，退避 ${seconds} 秒后重试` : '';
-  return `状态：重连中（第 ${attempt} 次${wait}）· 已保留当前页面与输入`;
+  const wait = seconds ? translate('，退避 {0} 秒后重试', seconds) : '';
+  return translate('状态：重连中（第 {0} 次{1}）· 已保留当前页面与输入', attempt, wait);
 }
 
 /**

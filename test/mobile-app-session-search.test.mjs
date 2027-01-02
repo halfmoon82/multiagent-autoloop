@@ -21,7 +21,7 @@ import { fakeHub, json, listen, close } from './helpers.mjs';
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = rel => readFileSync(path.join(REPO, rel), 'utf8');
 const browserSkip = (() => {
-  try { return existsSync(chromium.executablePath()) ? false : 'npm test 阶段未安装 Playwright Chromium，跳过浏览器回归'; }
+  try { return process.env.TEST_BROWSER_CHANNEL || existsSync(chromium.executablePath()) ? false : 'npm test 阶段未安装 Playwright Chromium，跳过浏览器回归'; }
   catch { return '无法探测 Playwright Chromium，跳过浏览器回归'; }
 })();
 
@@ -280,7 +280,7 @@ async function open(t, { sessions, archivesPayload, transcriptsById = null }) {
   const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
   const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'server-secret', host: '127.0.0.1', root, deviceAuth, projectRoots: [root] });
   const url = await listen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ headless: true, ...(process.env.TEST_BROWSER_CHANNEL ? { channel: process.env.TEST_BROWSER_CHANNEL } : {}) });
   t.after(async () => { await browser.close(); await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); });
   const page = await (await browser.newContext({ viewport: { width: 402, height: 874 }, hasTouch: true })).newPage();
   const pageErrors = [];
@@ -341,6 +341,15 @@ test('浏览器：分组/条数/命中来源/高亮 → 空结果 → 点归档�
   ];
   const { page, pageErrors } = await open(t, { sessions, archivesPayload });
 
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+  assert.match(await page.locator('.sessions-chip[data-kind="all"]').textContent(), /All/);
+  assert.match(await page.locator('.sessions-chip[data-kind="scheduling"]').textContent(), /Scheduling/);
+  assert.match(await page.locator('.sessions-archived-toggle').textContent(), /Archived and history/);
+  await page.locator('.sessions-archived-toggle').click();
+  assert.match(await page.locator('.sessions-archived-list').textContent(), /View/);
+  await page.locator('.sessions-archived-toggle').click();
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
+
   await type(page, '回退');
   await page.waitForSelector('[data-search-group]');
   let result = await snapshotResults(page);
@@ -355,6 +364,14 @@ test('浏览器：分组/条数/命中来源/高亮 → 空结果 → 点归档�
   assert.ok(activeHit.marks.length >= 1);
   assert.match(archivedHit.source, /命中：归档摘要/);
   assert.ok(archivedHit.marks.includes('回退'), '归档摘要片段里的关键词高亮');
+
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+  result = await snapshotResults(page);
+  assert.match(result.groups[0].text, /In progress.*1/);
+  assert.match(result.groups[1].text, /Archived.*1/);
+  assert.match(result.hits.find(hit => hit.kind === 'active').source, /Matched:.*First-run prompt/);
+  assert.ok(result.hits.find(hit => hit.kind === 'archived').marks.includes('回退'));
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
 
   await type(page, '清理过时的确认操作');
   result = await snapshotResults(page);
@@ -375,6 +392,11 @@ test('浏览器：分组/条数/命中来源/高亮 → 空结果 → 点归档�
   result = await snapshotResults(page);
   assert.match(result.empty, /没有找到匹配/);
   assert.match(result.empty, /标题、首轮提示词、项目名、归档摘要/);
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+  result = await snapshotResults(page);
+  assert.match(result.empty, /No sessions match "zzz-没有"/);
+  assert.match(result.empty, /Search scope/);
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
 
   // 点归档 → 只读归档视图
   await type(page, '回退');

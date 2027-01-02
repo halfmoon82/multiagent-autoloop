@@ -4,6 +4,7 @@
 export const RING_TASK_PREFIX = 'dag:';
 export const RING_MISSING_REASON = 'DAG 数据缺失，未读取到项目 DAG 进度（不用串行链条替代）';
 export const RING_NO_TASKS_REASON = '暂无可显示的项目 DAG 任务环';
+export const RING_ONLY_ARCHIVED_REASON = '暂无进行中的 DAG 任务环（已完结的收在下方「已归档」）';
 
 // 节点契约四段按 Spec §8.2「点击节点可查看契约」固定顺序展示；缺哪段就不显示哪段，不编造。
 export const CONTRACT_ROWS = Object.freeze([

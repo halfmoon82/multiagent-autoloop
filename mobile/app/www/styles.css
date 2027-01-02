@@ -33,6 +33,8 @@ body {
 }
 [hidden] { display: none !important; }
 .brand { display: flex; align-items: center; gap: 0.6rem; margin: 0 0 1.2rem; }
+.entry-lang-switch { margin-left: auto; flex-shrink: 0; }
+.entry-lang-switch button { margin: 0; }
 .brand strong { display: block; font-size: 1.15rem; letter-spacing: 0.01em; }
 .brand small { display: block; color: var(--ink-soft); font-size: 0.85rem; }
 /* 顶栏当前控制台指示（design:console-indicator）：设备名同层级小字，整行可点进设置，超长省略 */

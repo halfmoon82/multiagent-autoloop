@@ -11,14 +11,22 @@ import { loadNativePlan } from '../src/dag-plan.mjs';
 import { loadDesignManifest } from '../src/design-baseline.mjs';
 import { fileURLToPath } from 'node:url';
 import { listen, close } from './helpers.mjs';
+import { execFileSync } from 'node:child_process';
 
 const headers = { 'content-type': 'application/json', 'x-console-request': '1' };
 const nodes = [{ id: 'a', depends_on: [], contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: ['src/a.mjs'] } }];
 
+function initProject(project) {
+  mkdirSync(project, { recursive: true });
+  execFileSync('git', ['-c', 'init.defaultBranch=main', 'init', '--quiet'], {
+    cwd: project, env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+  });
+}
+
 function setup(evidence = async () => ({}), extra = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'dag-api-'));
   const projectRoot = mkdtempSync(path.join(tmpdir(), 'dag-api-proj-'));
-  const project = path.join(projectRoot, 'demo'); mkdirSync(path.join(project, '.git'), { recursive: true });
+  const project = path.join(projectRoot, 'demo'); initProject(project);
   const dir = path.join(project, '.vibe', 'plans', 'plan-one'); mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(dir, 'plan.json'), JSON.stringify({ plan_id: 'plan-one', decisions: [] }));
   writeFileSync(path.join(dir, 'nodes.json'), JSON.stringify(nodes));
@@ -33,6 +41,12 @@ function setup(evidence = async () => ({}), extra = {}) {
   return { server, project, store, root, payload, planDigest };
 }
 const post = (url, p, body, h = headers) => fetch(`${url}${p}`, { method: 'POST', headers: h, body });
+
+test('DAG API 测试项目独立于外层 Git 仓库', () => {
+  const fixture = setup();
+  const actual = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: fixture.project, encoding: 'utf8' }).trim();
+  assert.equal(actual, fixture.project);
+});
 
 test('POST /api/dag-runs 创建根 run、服务端生成快照；GET 列表/详情；同项目 409', async () => {
   const t = setup(); const url = await listen(t.server);
@@ -274,7 +288,7 @@ function setupNative({ service = {}, server: serverExtra = {} } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'dag-native-api-'));
   const projectRoot = mkdtempSync(path.join(tmpdir(), 'dag-native-api-proj-'));
   const project = path.join(projectRoot, 'native-demo');
-  mkdirSync(path.join(project, '.git'), { recursive: true });
+  initProject(project);
   const plans = path.join(project, 'docs', 'dag-plans'); mkdirSync(plans, { recursive: true });
   const plan = bootstrapPlan();
   for (const node of plan.nodes.filter(item => item.contract?.design)) {
@@ -389,7 +403,7 @@ test('POST /api/dag-runs 只有计划声明且勾选的高风险动作才写入�
 function setupWithOptions(planExtra, evidence = async () => ({})) {
   const root = mkdtempSync(path.join(tmpdir(), 'dag-api-opt-'));
   const projectRoot = mkdtempSync(path.join(tmpdir(), 'dag-api-opt-proj-'));
-  const project = path.join(projectRoot, 'demo'); mkdirSync(path.join(project, '.git'), { recursive: true });
+  const project = path.join(projectRoot, 'demo'); initProject(project);
   const dir = path.join(project, '.vibe', 'plans', 'plan-one'); mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(dir, 'plan.json'), JSON.stringify({ plan_id: 'plan-one', decisions: [], ...planExtra }));
   writeFileSync(path.join(dir, 'nodes.json'), JSON.stringify(nodes));
@@ -407,7 +421,7 @@ function setupWithOptions(planExtra, evidence = async () => ({})) {
 test('GET /api/dag-preflight 对原生计划不要求 vibe 规划环境', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'dag-api-native-'));
   const projectRoot = mkdtempSync(path.join(tmpdir(), 'dag-api-native-proj-'));
-  const project = path.join(projectRoot, 'demo'); mkdirSync(path.join(project, '.git'), { recursive: true });
+  const project = path.join(projectRoot, 'demo'); initProject(project);
   mkdirSync(path.join(project, 'docs', 'dag-plans'), { recursive: true });
   writeFileSync(path.join(project, 'docs', 'dag-plans', 'native-one.json'), JSON.stringify([{ id: 'a', depends_on: [], contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: ['src/a.mjs'] } }]));
   writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ rules: [] }));

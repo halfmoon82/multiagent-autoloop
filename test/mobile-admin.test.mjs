@@ -19,6 +19,7 @@ import {
   sessionDefaultPlatformId,
 } from '../mobile/src/core/admin.mjs';
 import { resolveSessionTierControl, requestCreateSessionWithTier } from '../mobile/app/www/pages/sessions.mjs';
+import { setLang } from '../mobile/app/www/i18n.mjs';
 import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
@@ -29,6 +30,35 @@ const browserSkip = (() => {
   try { return existsSync(chromium.executablePath()) ? false : '未安装 Playwright Chromium，跳过浏览器回归'; }
   catch { return '无法探测 Playwright Chromium，跳过浏览器回归'; }
 })();
+
+test('session tier options use the selected language while preserving the platform name', () => {
+  globalThis.localStorage = { setItem() {} };
+  try {
+    setLang('en');
+    const view = resolveSessionTierControl({ platforms: [{ id: 'fixture', name: '用户平台', tiers: {} }], selectedPlatform: 'fixture' });
+    assert.match(view.options[0].label, /Default/);
+    assert.match(view.options.at(-1).label, /not configured/);
+    assert.ok(view.options.every(option => !/[\u3400-\u9fff]/.test(option.label)));
+    assert.match(view.hint, /用户平台.*expert tier/i);
+    assert.match(resolveSessionTierControl({ kind: 'scheduling' }).hint, /Scheduling sessions/);
+  } finally {
+    setLang('zh');
+    delete globalThis.localStorage;
+  }
+});
+
+test('session creation translates local errors and preserves upstream messages', async () => {
+  globalThis.localStorage = { setItem() {} };
+  try {
+    setLang('en');
+    const client = { origin: 'https://console.example', tokenStore: { get: async () => 'fixture' } };
+    await assert.rejects(requestCreateSessionWithTier(client, { project: '', prompt: '' }), /select.*project.*first/i);
+    await assert.rejects(requestCreateSessionWithTier(client, { project: '/p', prompt: 'hi' }, { fetchImpl: async () => ({ ok: false, status: 400, json: async () => ({ error: '用户错误' }) }) }), /用户错误/);
+  } finally {
+    setLang('zh');
+    delete globalThis.localStorage;
+  }
+});
 
 const SAMPLE_PLATFORM_DATA = () => ({
   enabled: true,
@@ -251,7 +281,7 @@ test('浏览器 390x844：安卓管理后台专家档卡片 + 新建会话单次
   // 平台清单也可中途改写：正反两个方向（P2-1）分别验证「默认平台在前」与「另一平台在前且 isDefault」。
   let mobilePlatforms = [
     { id: 'codex-full', name: 'Codex', defaultModel: 'gpt-5.2', isDefault: true, tiers: { light: 'gpt-5.1-mini', standard: 'gpt-5.2', heavy: 'gpt-5.4' } },
-    { id: 'claude', name: 'Claude Code', defaultModel: 'sonnet', isDefault: false, tiers: { light: 'haiku', standard: 'sonnet', heavy: 'opus', xhigh: 'opus-xhigh' } },
+    { id: 'claude', name: 'Claude Code', defaultModel: 'sonnet', availability: 'unknown', unavailableReason: '用户说明', isDefault: false, tiers: { light: 'haiku', standard: 'sonnet', heavy: 'opus', xhigh: 'opus-xhigh' } },
   ];
   await page.route('**/api/mobile/session-platforms', route => route.fulfill({
     status: 200,
@@ -305,6 +335,37 @@ test('浏览器 390x844：安卓管理后台专家档卡片 + 新建会话单次
 
   // 2. 安卓新建会话表单：单次模型档位选择器、未配 xhigh 禁选、调度置灰、选 xhigh 提交
   await page.locator('[data-tab="sessions"]').click();
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+  await page.waitForSelector('#page-sessions .sessions-filters [data-kind="all"]');
+  assert.equal(await page.locator('#page-sessions .sessions-heading .page-title').textContent(), 'Sessions');
+  assert.match(await page.locator('#page-sessions .sessions-new-btn').textContent(), /New session/i);
+  assert.equal(await page.locator('#page-sessions .sessions-search').getAttribute('placeholder'), 'Search sessions');
+  assert.match(await page.locator('#page-sessions .sessions-filters').textContent(), /All.*Normal.*Scheduling.*Design/i);
+  assert.match(await page.locator('#page-sessions .sessions-archived-toggle').textContent(), /Archived.*history/i);
+  assert.match(await page.locator('#page-sessions .sessions-items').textContent(), /No sessions/i);
+  await page.locator('#page-sessions .sessions-archived-toggle').click();
+  assert.match(await page.locator('#page-sessions .sessions-archived-list').textContent(), /No archived sessions/i);
+  await page.route('**/api/mobile/api/session-archives', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [{ id: '33333333-3333-4333-8333-333333333333', kind: 'scheduling', project: '/work/用户项目', prompt: '用户归档', endStatus: 'closed', transcriptCount: 2 }] }) }));
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('autoloop:tab-refresh', { detail: { tab: 'sessions', source: 'manual' } })));
+  const archivedRow = page.locator('#page-sessions .sessions-archived-item');
+  await archivedRow.waitFor();
+  assert.match(await archivedRow.textContent(), /用户归档.*用户项目/);
+  assert.match(await archivedRow.textContent(), /2 transcripts.*View.*Continue/i);
+  await page.route('**/api/mobile/api/session-archives/33333333-3333-4333-8333-333333333333', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ session: { id: '33333333-3333-4333-8333-333333333333', kind: 'scheduling', project: '/work/用户项目', endStatus: 'closed', messages: [{ role: 'user', text: '用户原文' }] } }) }));
+  await archivedRow.getByRole('button', { name: 'View', exact: true }).click();
+  const archiveDetail = page.locator('#page-sessions [data-view="archive"]');
+  await archiveDetail.waitFor();
+  assert.match(await archiveDetail.textContent(), /用户项目.*1 transcripts.*Read-only.*Owner.*用户原文/i);
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
+  assert.match(await archiveDetail.textContent(), /用户项目.*1 条转录.*只读.*主人.*用户原文/);
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+  assert.match(await archiveDetail.textContent(), /Read-only.*Owner.*用户原文/i);
+  await archiveDetail.locator('.sessions-back').click();
+  await page.locator('#page-sessions .sessions-search').fill('用户草稿');
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
+  assert.equal(await page.locator('#page-sessions .sessions-heading .page-title').textContent(), '会话管理');
+  assert.equal(await page.locator('#page-sessions .sessions-search').inputValue(), '用户草稿');
+  await page.locator('#page-sessions .sessions-search').fill('');
   await page.locator('#page-sessions .sessions-new-btn').click();
   await page.locator('#page-sessions [data-new-session-tier]').waitFor();
   await page.waitForFunction(() => document.querySelectorAll('#page-sessions .sessions-platform-select option').length >= 3);
@@ -322,6 +383,30 @@ test('浏览器 390x844：安卓管理后台专家档卡片 + 新建会话单次
   assert.match(mobileDefaultTier.hint, /未配置专家档/);
   assert.equal(mobileDefaultTier.namedPlatform, true, '普通会话默认平台是 Codex，提示须点名它');
   assert.equal(mobileDefaultTier.overflowX, false, '390x844 新建会话页不得横向溢出');
+  await page.locator('#page-sessions .sessions-new-prompt').fill('用户草稿');
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+  assert.equal(await page.locator('#page-sessions [data-view="new"] h1').textContent(), 'What do you want to do?');
+  assert.match(await page.locator('#page-sessions .sessions-new-kinds').textContent(), /Normal session.*Design session.*Scheduling session/);
+  assert.equal(await page.locator('.sessions-new-attach-btn').getAttribute('aria-label'), 'Add attachment');
+  assert.equal(await page.locator('#page-sessions .sessions-new-prompt').inputValue(), '用户草稿');
+  assert.match(await page.locator('.sessions-platform-select option[value="claude"]').textContent(), /Claude Code.*Status unknown.*用户说明.*try running/i);
+  assert.equal(await page.locator('[data-new-session-tier-label]').textContent(), 'Model tier');
+  assert.match(await page.locator('[data-new-session-tier] option').first().textContent(), /Default/);
+  assert.match(await page.locator('[data-new-session-tier-hint]').textContent(), /Codex.*expert tier/i);
+  await page.locator('#page-sessions [data-view="new"] .sessions-back').click();
+  await page.locator('.sessions-project-create-btn').click();
+  assert.equal(await page.locator('.project-create-title').textContent(), 'New project');
+  await page.locator('#project-create-name').fill('中文项目');
+  await page.locator('#project-create-repo-name').fill('sample');
+  assert.match(await page.locator('#project-create-preview').textContent(), /Local:.*Projects\/中文项目.*Remote:.*github\.com\/halfmoon82\/sample/is);
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
+  assert.match(await page.locator('#project-create-preview').textContent(), /本地：Projects\/中文项目/);
+  assert.equal(await page.locator('#project-create-name').inputValue(), '中文项目');
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+  assert.equal(await page.locator('.project-create-title').textContent(), 'New project');
+  await page.locator('.project-create-cancel').click();
+  await page.locator('#page-sessions .sessions-new-btn').click();
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
 
   // P2-2 档位选择器必须有可见标题「模型档位」，不是只有 aria-label。
   // 文本与尺寸都在单个 page.evaluate 内取：两步式 boundingBox()/elementHandle() 会被 browser-atomic-lint 拦下。

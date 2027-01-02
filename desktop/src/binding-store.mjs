@@ -236,6 +236,7 @@ export function createBindingStore({
     startupLockEnabled: false,
     startupLockPromptedVersion: '',
     fontScale: 1,
+    language: 'zh',
     consoles: [],
   };
 
@@ -275,6 +276,7 @@ export function createBindingStore({
       startupLockEnabled: Boolean(state.startupLockEnabled),
       startupLockPromptedVersion: String(state.startupLockPromptedVersion || ''),
       fontScale: state.fontScale || 1,
+      language: state.language,
       consoles: state.consoles.map(entry => ({
         id: entry.id,
         origin: entry.origin,
@@ -391,6 +393,7 @@ export function createBindingStore({
         state.startupLockEnabled = Boolean(parsed?.startupLockEnabled);
         state.startupLockPromptedVersion = typeof parsed?.startupLockPromptedVersion === 'string' ? parsed.startupLockPromptedVersion : '';
         state.fontScale = FONT_SCALE_OPTIONS.includes(Number(parsed?.fontScale)) ? Number(parsed.fontScale) : 1;
+        state.language = parsed?.language === 'en' ? 'en' : 'zh';
         const seen = new Set();
         for (const item of Array.isArray(parsed?.consoles) ? parsed.consoles : []) {
           try {
@@ -469,6 +472,7 @@ export function createBindingStore({
         startupLockEnabled: Boolean(state.startupLockEnabled),
         startupLockPromptedVersion: String(state.startupLockPromptedVersion || ''),
         fontScale: state.fontScale || 1,
+        language: state.language,
       };
     },
 
@@ -488,6 +492,7 @@ export function createBindingStore({
       if (patch.fontScale !== undefined && FONT_SCALE_OPTIONS.includes(Number(patch.fontScale))) {
         state.fontScale = Number(patch.fontScale);
       }
+      if (patch.language === 'zh' || patch.language === 'en') state.language = patch.language;
       flushMeta();
       return this.getSettings();
     },

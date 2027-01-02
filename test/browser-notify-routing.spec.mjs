@@ -307,6 +307,15 @@ try {
   assert.equal(missingCardState.hash, '#overview');
   assert.match(missingCardState.notice, /总览/);
 
+  await page.evaluate(async () => {
+    (await import('/i18n.mjs')).setLang('en');
+    window.dispatchEvent(new CustomEvent('nomoto:notification-click', {
+      detail: { route: { page: 'todos', view: 'cards', cardId: 9998 }, targetUrl: '#cards' },
+    }));
+  });
+  await page.waitForFunction(() => document.getElementById('notice')?.textContent.toLowerCase().includes('returned to overview'), null, { timeout: 5000 });
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
+
   // --- 场景 4：关闭标签后冷开重连（A: 模块执行前已注入 __nomotoPendingNotificationRoute；B: 首轮快照延迟返回前收到点击事件）---
   // 4A) 模拟冷开标签 did-finish-load 注入 __nomotoPendingNotificationRoute
   const coldSessionPage = await context.newPage();

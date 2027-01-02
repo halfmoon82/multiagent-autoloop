@@ -2,6 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildDagNodes, groupWaves, donutModel, sumUsage, dagRunSummary, formatUsage, nodeStatus, gateText, formatGateSummary } from '../public/dag-model.mjs';
 import { gateText as contractGateText, formatGateSummary as contractFormatGateSummary } from '../mobile/src/core/contract.mjs';
+import { setLang } from '../public/i18n.mjs';
+
+test('DAG model translates fixed status and summary prefixes without changing contract content', () => {
+  globalThis.localStorage = { setItem() {} };
+  try {
+    setLang('en');
+    assert.equal(nodeStatus('gated', 'verify-failed').label, 'Scheduling in progress');
+    assert.equal(nodeStatus('unrecognized').label, 'Unknown status');
+    assert.equal(buildDagNodes(detail)[0].summary, 'Output contract: 账户表');
+  } finally {
+    setLang('zh');
+    delete globalThis.localStorage;
+  }
+});
 
 const plan = [
   { id: 'a', title: '账户', depends_on: [], contract: { output: '账户表', files: ['src/a.mjs'] } },

@@ -446,6 +446,7 @@ label.project-manage-row.muted{cursor:not-allowed}
 .button.primary.project-amber-btn{background:#9c4a08;border-color:#9c4a08}
 .button.primary.project-amber-btn:hover{background:#7e3b06}
 @media(max-width:800px){.project-manage-entry{padding:5px 7px;min-height:28px;font-size:12px}.project-manage-count{display:none}.project-manage-label{font-size:0}.project-manage-label::before{content:"管理";font-size:12px}.project-manage-body{padding:4px 16px 14px}}
+@media(max-width:800px){html[lang="en"] .device-entry-text::before{content:"Devices"}html[lang="en"] .project-manage-label::before{content:"Manage"}}
 @media(max-width:560px){.topbar{padding-inline:12px;gap:8px}.header-actions{gap:4px}.project-filter{gap:4px;font-size:12px}.project-filter select{max-width:74px;padding:5px 6px;font-size:12px}#refresh{padding:6px 8px;min-height:30px;font-size:12px}.device-entry{padding:6px 7px;min-height:30px}}
 .inline-sheet{margin-top:12px;padding:12px;border-radius:9px;background:#f5faf8;border:1px solid #bdded3;display:flex;flex-direction:column;gap:8px;width:100%}
 .inline-sheet-label{font-size:13px;color:var(--ink)}
@@ -552,3 +553,6 @@ html:not([data-shell="harmony"]) .session-select small.mission-hit{color:#157a65
 .plan-quota-side{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px}.plan-quota-side a{text-decoration:none}
 .plan-quota-status{border-radius:20px;padding:4px 9px;background:#fff3df;color:#a55b12;font-size:12px;white-space:nowrap}
 @media(max-width:480px){.plan-quota-row{flex-wrap:wrap}.plan-quota-periods{width:150px}}
+/* 中文和英文使用同一组固定宽度的切换按钮。 */
+.lang-switch{display:inline-flex;flex:none;gap:0;border:1px solid var(--line);border-radius:5px;overflow:hidden}.lang-switch[hidden]{display:none}.lang-switch button{min-width:43px;min-height:34px;border:0;background:transparent;color:inherit;cursor:pointer}.lang-switch button[aria-pressed="true"]{background:var(--accent);color:#fff}
+@media(max-width:560px){html:not([data-shell="harmony"]) .topbar{height:auto;min-height:68px;flex-wrap:wrap;padding-block:8px}html:not([data-shell="harmony"]) .header-actions{flex:1 1 auto;min-width:0;flex-wrap:wrap;justify-content:flex-end}html:not([data-shell="harmony"]) .lang-switch{margin-left:auto}}

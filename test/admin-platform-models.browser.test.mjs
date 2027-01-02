@@ -289,6 +289,9 @@ test('Web 与鸿蒙外屏新建会话弹窗：单次选档、未配专家档禁�
   assert.equal(defaultState.xhighDisabled, true);
   assert.equal(defaultState.hintHidden, false);
   assert.match(defaultState.hintText, /未配置专家档/);
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+  await page.waitForFunction(() => document.querySelector('#new-session-tier-hint')?.textContent.includes('expert tier'), null, { timeout: 5000 });
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
 
   // 2. 切到已配 xhigh 的 claude：解锁 xhigh，选 xhigh 并创建普通会话
   await page.locator('#new-session-platform').selectOption('claude');

@@ -288,8 +288,25 @@ try {
   await page.waitForFunction(() => document.querySelector('[data-plugin-toggle="github-mcp"]')?.getAttribute('aria-checked') === 'false');
   await page.locator('[data-plugin-toggle="github-mcp"]').click();
   await page.waitForFunction(() => document.querySelector('[data-plugin-toggle="github-mcp"]')?.getAttribute('aria-checked') === 'true');
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+  await page.locator('[data-plugin-toggle="github-mcp"]').click();
+  await page.waitForFunction(() => document.getElementById('toast')?.textContent.includes('Disabled plugin'));
+  await page.locator('[data-plugin-toggle="github-mcp"]').click();
+  await page.waitForFunction(() => document.querySelector('[data-plugin-toggle="github-mcp"]')?.getAttribute('aria-checked') === 'true');
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
 
   // 2. 一键导入弹窗（local-import + import-local-mcp）
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+  await page.locator('[data-plugin-add-open="1"]').click();
+  assert.match(await page.locator('#session-plugin-add-dialog').textContent(), /Add standard MCP plugin/);
+  assert.equal(await page.locator('#session-plugin-add-dialog input[name="name"]').getAttribute('placeholder'), 'For example, Design canvas');
+  await page.locator('#session-plugin-add-dialog button[aria-label="Close"]').click();
+  await page.locator('[data-plugin-import-open="1"]').click();
+  await page.locator('#session-plugin-import-dialog .plugin-import-row').first().waitFor();
+  assert.match(await page.locator('#session-plugin-import-dialog').textContent(), /Read-only scan/);
+  assert.match(await page.locator('#session-plugin-import-dialog').textContent(), /Already exists/);
+  await page.locator('#session-plugin-import-dialog button[aria-label="Close"]').click();
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
   await page.locator('[data-plugin-import-open="1"]').click();
   await page.locator('#session-plugin-import-dialog[open]').waitFor();
   await page.locator('#session-plugin-import-dialog .plugin-import-row').first().waitFor();
@@ -345,6 +362,12 @@ try {
   const frame = page.frameLocator('#session-plugin-pane iframe.plugin-sandbox-frame');
   await frame.locator('#iso-check', { hasText: 'SANDBOX_ISOLATED_OK' }).waitFor();
   await frame.locator('#init-check', { hasText: 'HANDSHAKE_OK:design-canvas' }).waitFor();
+  await page.evaluate(() => { document.querySelector('#session-plugin-pane iframe').dataset.languageTest = 'preserved'; });
+  await page.click('#lang-switch [data-lang="en"]');
+  assert.match(await page.textContent('.plugin-sandbox-bar'), /Isolated sandbox/);
+  assert.equal(await page.getAttribute('#session-plugin-pane iframe', 'data-language-test'), 'preserved');
+  await page.click('#lang-switch [data-lang="zh"]');
+  assert.match(await page.textContent('.plugin-sandbox-bar'), /隔离沙箱面板/);
 
   // 通过沙箱 postMessage 桥真实调用 MCP 工具
   await frame.locator('#btn-call-tool').click();
@@ -379,9 +402,10 @@ try {
         cols: getComputedStyle(ws).gridTemplateColumns.split(' ').length,
         bodyTop: bodyRect?.top || 0,
         paneTop: paneRect?.top || 0,
+        overflowing: [...document.body.querySelectorAll('*')].filter(node => node.getBoundingClientRect().right > window.innerWidth + 2).slice(0, 8).map(node => `${node.tagName}.${node.className}`),
       };
     });
-    assert.equal(layout.overflowX, false, `${width}x${height} 不应出现横向溢出`);
+    assert.equal(layout.overflowX, false, `${width}x${height} 不应出现横向溢出：${layout.overflowing.join(', ')}`);
     if (width === 1440) assert.equal(layout.cols, 2, '1440x900 应为左右双栏');
     if (width === 390) assert.equal(layout.cols, 1, '390x844 应折成单栏');
   }
@@ -407,6 +431,10 @@ try {
   assert.match(errorCheck.paneText, /草稿均完整保留/);
   assert.equal(errorCheck.draftPreserved, true, '插件崩溃时左侧草稿必须完好保留');
   assert.equal(errorCheck.bubbles, 2, '插件崩溃时左侧对话流必须完好保留');
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+  assert.match(await page.locator('#session-plugin-pane').textContent(), /Connection interrupted/);
+  assert.match(await page.locator('#session-plugin-pane').textContent(), /draft.*preserved/i);
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
 
   // 恢复插件后点击「重新连接插件」
   writeFileSync(recoverFlag, 'recovered');

@@ -9,6 +9,7 @@ const loadViewModel = typeof window === 'undefined'
 export { loadViewModel };
 
 import { fetchWithTimeout, consoleTokenKey, createKeyedSecureStorage } from '../shell.mjs';
+import { t, onLangChange } from '../i18n.mjs';
 
 export const CONSOLE_PREFS_KEY = 'notify-console-prefs';
 const PREFS_PATH = '/api/mobile/notify-prefs';
@@ -415,7 +416,7 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
   const postDesign = async (sessionId, body) => {
     const store = ctx.client?.tokenStore;
     const token = store && typeof store.get === 'function' ? await store.get() : null;
-    if (!token) throw new Error('尚未绑定设备，请重新绑定后再操作');
+    if (!token) throw new Error(t('尚未绑定设备，请重新绑定后再操作'));
     let response;
     try {
       response = await doFetch(new URL(`/api/mobile/sessions/${encodeURIComponent(sessionId)}/design-confirm`, designBase()).toString(), {
@@ -423,10 +424,10 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
         headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token },
         body: JSON.stringify(body),
       });
-    } catch { throw new Error('无法连接控制台，操作未提交，请重试'); }
+    } catch { throw new Error(t('无法连接控制台，操作未提交，请重试')); }
     let payload = {};
     try { payload = await response.json(); } catch { /* 非 JSON */ }
-    if (!response.ok) throw new Error(str(payload?.error) || `操作失败（${response.status}）`);
+    if (!response.ok) throw new Error(str(payload?.error) || t('操作失败（{0}）', response.status));
     return payload;
   };
   const openDesignPreview = async (sessionId, previewPath) => {
@@ -435,42 +436,52 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
   };
   const DESIGN_INVALIDATED_TEXT = '设计稿已更新，之前的确认失效，需重新确认';
   const DESIGN_REVISE_TEXT = '请输入修改意见（回到设计会话，旧确认作废）';
+  let designTranslations = [];
+  const unsubscribeLanguage = onLangChange(() => { for (const update of designTranslations) update(); render(); });
   const renderDesignConfirm = sessions => {
     const box = ensureDesignBox();
     if (!box) return;
     const list = (Array.isArray(sessions) ? sessions : []).filter(item => item?.designConfirm && (item.kind || 'scheduling') === 'design');
     const fmt = iso => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? str(iso) : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+    designTranslations = [];
+    const localize = (element, key, ...args) => {
+      const update = () => { element.textContent = t(key, ...args); };
+      designTranslations.push(update); update();
+      return element;
+    };
     const cards = list.map(session => {
       const info = session.designConfirm;
       const card = doc.createElement('div');
       card.className = `design-confirm-card ${info.status}`;
       card.setAttribute?.('data-design-confirm', info.status);
       card.setAttribute?.('data-card-id', `design-${session.id}`);
-      const title = doc.createElement('b'); title.textContent = '设计稿待确认';
+      const title = localize(doc.createElement('b'), '设计稿待确认');
       const summary = doc.createElement('p'); summary.className = 'design-confirm-summary'; summary.textContent = str(info.summary);
       card.append(title, summary);
       const banner = (text, kind) => { const b = doc.createElement('div'); b.className = `design-confirm-banner ${kind || ''}`.trim(); b.textContent = text; card.appendChild(b); return b; };
       if (info.status === 'confirmed' && info.confirmation) {
-        banner(`已确认 · 确认人：${str(info.confirmation.by)} · ${fmt(info.confirmation.at)}${info.confirmation.sourceLabel ? ` · ${str(info.confirmation.sourceLabel)}` : ''}`, 'ok');
+        localize(banner('', 'ok'), '已确认 · 确认人：{0} · {1}{2}', str(info.confirmation.by), fmt(info.confirmation.at), info.confirmation.sourceLabel ? ` · ${str(info.confirmation.sourceLabel)}` : '');
         return card;
       }
-      if (info.status === 'invalidated') banner(DESIGN_INVALIDATED_TEXT, 'bad');
-      if (info.status === 'revise') banner(DESIGN_REVISE_TEXT);
+      if (info.status === 'invalidated') localize(banner('', 'bad'), DESIGN_INVALIDATED_TEXT);
+      if (info.status === 'revise') localize(banner(''), DESIGN_REVISE_TEXT);
       const errorLine = doc.createElement('div'); errorLine.className = 'design-confirm-error'; errorLine.hidden = true;
       const run = async (body, button) => {
         button.disabled = true; errorLine.hidden = true;
         try { await postDesign(session.id, { ...body, digest: info.digest }); await refreshState({ force: true }); }
-        catch (error) { errorLine.textContent = str(error?.message) || '操作失败，请重试'; errorLine.hidden = false; }
+        catch (error) { errorLine.textContent = str(error?.message) || t('操作失败，请重试'); errorLine.hidden = false; }
         finally { button.disabled = false; }
       };
       const actions = doc.createElement('div'); actions.className = 'design-confirm-actions';
-      const mk = (text, onClick, primary) => { const b = doc.createElement('button'); b.setAttribute('type', 'button'); b.className = primary ? 'design-confirm-btn primary' : 'design-confirm-btn'; b.textContent = text; b.addEventListener('click', () => onClick(b)); actions.appendChild(b); return b; };
-      if (info.previewPath) mk('打开预览', async button => { button.disabled = true; try { await openDesignPreview(session.id, info.previewPath); } catch { errorLine.textContent = '预览加载失败，可重试'; errorLine.hidden = false; } finally { button.disabled = false; } });
+      const mk = (text, onClick, primary) => { const b = localize(doc.createElement('button'), text); b.setAttribute('type', 'button'); b.className = primary ? 'design-confirm-btn primary' : 'design-confirm-btn'; b.addEventListener('click', () => onClick(b)); actions.appendChild(b); return b; };
+      if (info.previewPath) mk('打开预览', async button => { button.disabled = true; try { await openDesignPreview(session.id, info.previewPath); } catch { errorLine.textContent = t('预览加载失败，可重试'); errorLine.hidden = false; } finally { button.disabled = false; } });
       mk('确认设计稿', button => run({ action: 'confirm' }, button), true);
       const form = doc.createElement('div'); form.className = 'design-confirm-revise'; form.hidden = true;
-      const input = doc.createElement('input'); input.setAttribute('type', 'text'); input.setAttribute('placeholder', DESIGN_REVISE_TEXT); input.setAttribute('aria-label', '设计稿修改意见');
-      const send = doc.createElement('button'); send.setAttribute('type', 'button'); send.className = 'design-confirm-btn'; send.textContent = '发送修改意见';
-      send.addEventListener('click', () => { const note = str(input.value).trim(); if (!note) { errorLine.textContent = '请写明要改什么'; errorLine.hidden = false; return; } void run({ action: 'revise', note }, send); });
+      const input = doc.createElement('input'); input.setAttribute('type', 'text');
+      const translateInput = () => { input.setAttribute('placeholder', t(DESIGN_REVISE_TEXT)); input.setAttribute('aria-label', t('设计稿修改意见')); };
+      designTranslations.push(translateInput); translateInput();
+      const send = localize(doc.createElement('button'), '发送修改意见'); send.setAttribute('type', 'button'); send.className = 'design-confirm-btn';
+      send.addEventListener('click', () => { const note = str(input.value).trim(); if (!note) { errorLine.textContent = t('请写明要改什么'); errorLine.hidden = false; return; } void run({ action: 'revise', note }, send); });
       form.append(input, send);
       mk('需要修改', () => { form.hidden = !form.hidden; });
       card.append(actions, form, errorLine);
@@ -507,7 +518,7 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     const toggle = doc.createElement('button');
     toggle.setAttribute('type', 'button');
     toggle.setAttribute('aria-pressed', String(enabled));
-    toggle.textContent = enabled ? '系统通知：已开启' : '系统通知：已关闭';
+    toggle.textContent = enabled ? t('系统通知：已开启') : t('系统通知：已关闭');
     toggle.addEventListener('click', async () => {
       // controller.setEnabled 持久化偏好并在关闭时撤下原生直复上下文（单次写入）。
       enabled = await controller.setEnabled(!enabled);
@@ -517,21 +528,21 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
     });
     const visible = [...rows.values()].filter(row => !row.revoked);
     const list = node('div', 'notify-consoles');
-    list.setAttribute('aria-label', '按控制台');
-    if (listError) list.appendChild(node('p', 'notify-hint', '读取控制台列表失败，请稍后重试'));
+    list.setAttribute('aria-label', t('按控制台'));
+    if (listError) list.appendChild(node('p', 'notify-hint', t('读取控制台列表失败，请稍后重试')));
     for (const row of visible) {
       const muted = !consoleOn(row.key);
       const item = node('div', 'notify-console-row');
       const meta = node('div', 'notify-console-meta');
       meta.appendChild(node('div', 'notify-console-name', row.name));
-      const status = !enabled ? '已被总开关停用' : muted ? '已屏蔽该控制台推送' : row.offline ? '离线，恢复后生效' : '推送中';
+      const status = !enabled ? t('已被总开关停用') : muted ? t('已屏蔽该控制台推送') : row.offline ? t('离线，恢复后生效') : t('推送中');
       meta.appendChild(node('div', 'notify-console-sub', `${row.origin} · ${status}`));
-      if (enabled && muted && row.offline) meta.appendChild(node('div', 'notify-console-sub', '离线，恢复后生效'));
+      if (enabled && muted && row.offline) meta.appendChild(node('div', 'notify-console-sub', t('离线，恢复后生效')));
       const sw = doc.createElement('button');
       sw.className = enabled ? 'notify-sw' : 'notify-sw disabled';
       sw.setAttribute('type', 'button');
       sw.setAttribute('aria-pressed', String(!muted));
-      sw.setAttribute('aria-label', `屏蔽或恢复 ${row.name} 的通知`);
+      sw.setAttribute('aria-label', t('屏蔽或恢复 {0} 的通知', row.name));
       sw.setAttribute('data-origin', row.origin);
       if (!enabled) { sw.setAttribute('disabled', ''); sw.setAttribute('aria-disabled', 'true'); }
       sw.addEventListener('click', () => toggleConsole(row.key));
@@ -645,6 +656,7 @@ function setup(ctx, doc, win, root, F, { setTimer, clearTimer, checkMs, now, fet
   }, checkMs);
   return () => {
     clearTimer(handle);
+    unsubscribeLanguage();
     try { if (typeof unsubscribe === 'function') unsubscribe(); } catch { /* 退订失败不影响卸载 */ }
     controller.unregisterReply(win, REPLY_CALLBACK_NAME);
     win?.removeEventListener?.('autoloop:notify-open', onNotifyOpen);

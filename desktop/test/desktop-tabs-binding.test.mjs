@@ -106,6 +106,44 @@ for (const prefix of ['first', 'multi']) {
   });
 }
 
+test('preload binding status follows the shell language and preserves upstream errors', async () => {
+  const handlers = new Map();
+  const languageHandlers = [];
+  const status = { textContent: '', classList: { toggle() {} } };
+  const doc = { documentElement: { lang: 'en' }, defaultView: { addEventListener: (name, fn) => { if (name === 'console-langchange') languageHandlers.push(fn); } }, getElementById: id => nodes.get(id) || null };
+  const nodes = new Map([
+    ['first-connect-local', { addEventListener: (name, fn) => handlers.set(name, fn) }],
+    ['first-bind-status', status],
+  ]);
+  let reject = false;
+  wireShellVpnUi({
+    doc,
+    api: { onStateChange() {}, bindLocalConsole: async () => { if (reject) throw new Error('用户错误'); } },
+  });
+  await handlers.get('click')();
+  assert.match(status.textContent, /Local console connected/i);
+  doc.documentElement.lang = 'zh-CN';
+  for (const handler of languageHandlers) handler();
+  assert.equal(status.textContent, '本机控制台已连接');
+  doc.documentElement.lang = 'en';
+  reject = true;
+  await handlers.get('click')();
+  assert.equal(status.textContent, '用户错误');
+});
+
+test('preload route badge translates on state and language changes', () => {
+  let updateState;
+  const events = [];
+  const badge = { hidden: true, textContent: '', dataset: {} };
+  const doc = { documentElement: { lang: 'en' }, defaultView: { addEventListener: (name, fn) => { if (name === 'console-langchange') events.push(fn); } }, getElementById: id => id === 'active-route-badge' ? badge : null };
+  wireShellVpnUi({ doc, api: { onStateChange: fn => { updateState = fn; } } });
+  updateState({ uiMode: 'tabs', tabs: [{ active: true, routeLabel: '点对点直连' }] });
+  assert.equal(badge.textContent, 'Peer-to-peer');
+  doc.documentElement.lang = 'zh-CN';
+  for (const event of events) event();
+  assert.equal(badge.textContent, '点对点直连');
+});
+
 test('Mac mission PUT maps only the exact session mission route', () => {
   assert.equal(desktopDevicePath('PUT', '/api/scheduling-sessions/session-1/mission'), '/api/mobile/sessions/session-1/mission');
   for (const [method, pathname] of [

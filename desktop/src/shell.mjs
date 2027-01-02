@@ -2,6 +2,8 @@
 // - 首次未绑定门禁页（粘贴绑定码、选择/拖入二维码截图识别、摄像头扫码、设备名、备用地址）
 // - 类浏览器多控制台保活标签栏、单台断线隔离重试条、权限关闭恢复提示条与多台绑定管理页
 
+import { t, initI18n, mountLangButtons, onLangChange, getLang, setLang } from '../../mobile/src/core/i18n.mjs';
+
 const BIND_SCHEME_RE = /^autoloop:\/\/bind\?token=([0-9a-f]{64})$/;
 const BIND_BARE_RE = /^([0-9a-f]{64})$/;
 
@@ -33,14 +35,14 @@ export function isValidBindCodeText(raw) {
 // 从一张截图或相机帧识别出的全部二维码文本中提取唯一合法的 NoMoTo 绑定码；多码歧义直接拒绝。
 export function decodeQrFromTextList(rawTexts = []) {
   const list = Array.isArray(rawTexts) ? rawTexts.filter(item => typeof item === 'string' && item.trim()) : [];
-  if (!list.length) return { ok: false, error: 'NO_QR', message: '未在图片中识别到二维码，请换一张清晰截图或手工粘贴绑定码' };
+  if (!list.length) return { ok: false, error: 'NO_QR', message: t('未在图片中识别到二维码，请换一张清晰截图或手工粘贴绑定码') };
   const valid = new Set();
   for (const item of list) {
     const trimmed = item.trim();
     if (isValidBindCodeText(trimmed)) valid.add(trimmed);
   }
-  if (valid.size === 0) return { ok: false, error: 'INVALID_BIND', message: '识别到的二维码不是有效的 NoMoTo 绑定码' };
-  if (valid.size > 1) return { ok: false, error: 'AMBIGUOUS', message: '图片中包含多个绑定二维码，请只保留单个目标控制台的二维码截图' };
+  if (valid.size === 0) return { ok: false, error: 'INVALID_BIND', message: t('识别到的二维码不是有效的 NoMoTo 绑定码') };
+  if (valid.size > 1) return { ok: false, error: 'AMBIGUOUS', message: t('图片中包含多个绑定二维码，请只保留单个目标控制台的二维码截图') };
   return { ok: true, bindCode: [...valid][0] };
 }
 
@@ -65,26 +67,26 @@ export function formatShellPermissionState(permission, uiMode = 'tabs', detail =
     const isTemporaryBanner = alertStyle === 'banner';
     return {
       state: 'granted',
-      pillText: '通知：已授权',
-      bannerText: isTemporaryBanner ? '通知会自动消失，可在系统设置把 NoMoTo 改为常驻。' : '',
-      actionLabel: '打开系统通知设置',
+      pillText: t('通知：已授权'),
+      bannerText: isTemporaryBanner ? t('通知会自动消失，可在系统设置把 NoMoTo 改为常驻。') : '',
+      actionLabel: t('打开系统通知设置'),
       showBanner: isTemporaryBanner,
     };
   }
   if (state === 'denied') {
     return {
       state: 'denied',
-      pillText: '通知：未授权',
-      bannerText: '通知未授权，可能无法弹窗或响铃提醒。',
-      actionLabel: '打开系统通知设置',
+      pillText: t('通知：未授权'),
+      bannerText: t('通知未授权，可能无法弹窗或响铃提醒。'),
+      actionLabel: t('打开系统通知设置'),
       showBanner: true,
     };
   }
   return {
     state: 'unknown',
-    pillText: '无法确认通知权限',
-    bannerText: '无法确认通知权限，请到系统设置核对通知与声音开关。',
-    actionLabel: '打开系统通知设置',
+    pillText: t('无法确认通知权限'),
+    bannerText: t('无法确认通知权限，请到系统设置核对通知与声音开关。'),
+    actionLabel: t('打开系统通知设置'),
     showBanner: uiMode !== 'tabs',
   };
 }
@@ -98,8 +100,8 @@ export function createShellController({
   return {
     async submitBind({ bindCode, fallbackOrigin = '', deviceName = '', consoleName = '' } = {}) {
       const code = String(bindCode || '').trim();
-      if (!code) throw new Error('请先粘贴绑定码或识别二维码');
-      if (!isValidBindCodeText(code)) throw new Error('绑定码格式无效，请在目标控制台网页端重新生成');
+      if (!code) throw new Error(t('请先粘贴绑定码或识别二维码'));
+      if (!isValidBindCodeText(code)) throw new Error(t('绑定码格式无效，请在目标控制台网页端重新生成'));
       return api.bindConsole({
         bindCode: code,
         fallbackOrigin: String(fallbackOrigin || '').trim(),
@@ -109,9 +111,9 @@ export function createShellController({
     },
 
     async decodeQrBlob(blob) {
-      if (!blob) return { ok: false, message: '未读取到图片文件' };
+      if (!blob) return { ok: false, message: t('未读取到图片文件') };
       if (blob.size > 24 * 1024 * 1024) {
-        return { ok: false, message: '图片体积超过 24MB，请选择单张二维码截图' };
+        return { ok: false, message: t('图片体积超过 24MB，请选择单张二维码截图') };
       }
       let bitmap = null;
       try {
@@ -120,9 +122,9 @@ export function createShellController({
         return decodeQrFromTextList(texts);
       } catch (error) {
         if (error?.message === 'BARCODE_UNSUPPORTED') {
-          return { ok: false, message: '当前系统不支持本地图片扫码，请直接粘贴绑定码' };
+          return { ok: false, message: t('当前系统不支持本地图片扫码，请直接粘贴绑定码') };
         }
-        return { ok: false, message: '二维码图片识别失败，请重试或手工粘贴绑定码' };
+        return { ok: false, message: t('二维码图片识别失败，请重试或手工粘贴绑定码') };
       } finally {
         bitmap?.close?.();
       }
@@ -132,9 +134,9 @@ export function createShellController({
       const picked = await api.pickQrImage();
       if (!picked || picked.cancelled) return { cancelled: true };
       if (picked.error === 'IMAGE_TOO_LARGE') {
-        return { ok: false, message: '图片体积超过 24MB，请选择单张二维码截图' };
+        return { ok: false, message: t('图片体积超过 24MB，请选择单张二维码截图') };
       }
-      if (!picked.base64) return { ok: false, message: '读取图片失败，请重试或手工粘贴绑定码' };
+      if (!picked.base64) return { ok: false, message: t('读取图片失败，请重试或手工粘贴绑定码') };
       const bin = atob(picked.base64);
       const bytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
@@ -170,6 +172,10 @@ export function createShellController({
 function mountShellUi() {
   const api = window.nomotoShell;
   if (!api) return;
+  initI18n();
+  mountLangButtons(document.getElementById('lang-switch'));
+  mountLangButtons(document.getElementById('startup-lang-switch'));
+  mountLangButtons(document.getElementById('locked-lang-switch'));
   const controller = createShellController({ api });
 
   const $ = id => document.getElementById(id);
@@ -255,6 +261,7 @@ function mountShellUi() {
   };
 
   let currentState = null;
+  let applyingLanguage = false;
   let pendingUnbindId = null;
   let unbindConfirmTimer = null;
   const clearUnbindConfirm = () => {
@@ -301,7 +308,7 @@ function mountShellUi() {
       const ext = name.slice(dot + 1).toUpperCase();
       if (/^[A-Z0-9]{1,5}$/.test(ext)) return ext;
     }
-    return '文件';
+    return t('文件');
   }
 
   function renderDownloads(state) {
@@ -322,8 +329,8 @@ function mountShellUi() {
         els.dlRingFg.setAttribute('stroke-dashoffset', String(dashOffset));
       }
       const aria = !isActive
-        ? '下载内容'
-        : (pct !== null ? `下载内容，进行中 ${pct}%` : `下载内容，${activeCount} 项进行中`);
+        ? t('下载内容')
+        : (pct !== null ? t('下载内容，进行中 {0}%', pct) : t('下载内容，{0} 项进行中', activeCount));
       els.btnDownloads.setAttribute('aria-label', aria);
       els.btnDownloads.title = aria;
     }
@@ -334,14 +341,14 @@ function mountShellUi() {
       els.downloadsPopup.dataset.state = isOpen ? 'list-open' : 'list-closed';
     }
     if (els.downloadsSummary) {
-      els.downloadsSummary.textContent = isActive ? `${activeCount} 项进行中` : (items.length ? `共 ${items.length} 项` : '');
+      els.downloadsSummary.textContent = isActive ? t('{0} 项进行中', activeCount) : (items.length ? t('共 {0} 项', items.length) : '');
     }
     if (els.btnClearDownloads) {
       const clearable = items.some(item => item.status !== 'downloading');
       els.btnClearDownloads.disabled = !clearable;
     }
     if (!els.downloadsList) return;
-    const structureKey = items.map(item => `${item.id}:${item.status}:${item.filename}:${item.consoleName}`).join('\n');
+    const structureKey = `${getLang()}\n${items.map(item => `${item.id}:${item.status}:${item.filename}:${item.consoleName}`).join('\n')}`;
     // 进行中高频进度刷新时就地更新进度条与状态文字，不重建 DOM 避免吞掉「取消」点击或重置滚动位置。
     if (items.length > 0 && structureKey === lastDownloadsStructureKey && els.downloadsList.children.length === items.length) {
       for (let i = 0; i < items.length; i += 1) {
@@ -349,7 +356,7 @@ function mountShellUi() {
         const row = els.downloadsList.children[i];
         const statusEl = row?.querySelector?.('.dl-status');
         if (statusEl) {
-          statusEl.textContent = item.statusText || (item.status === 'file-deleted' ? '文件已删除 · 原文件已移走或删除' : '');
+          statusEl.textContent = item.statusText || (item.status === 'file-deleted' ? t('文件已删除 · 原文件已移走或删除') : '');
         }
         if (item.status === 'downloading') {
           const progress = row?.querySelector?.('progress.dl-progress');
@@ -372,7 +379,7 @@ function mountShellUi() {
       const empty = document.createElement('div');
       empty.className = 'dl-empty';
       empty.dataset.state = 'empty';
-      empty.textContent = '还没有下载内容';
+      empty.textContent = t('还没有下载内容');
       els.downloadsList.appendChild(empty);
       return;
     }
@@ -398,7 +405,7 @@ function mountShellUi() {
 
       const sourceEl = document.createElement('div');
       sourceEl.className = 'dl-source';
-      sourceEl.textContent = `来源：${item.consoleName || '本机控制台'}`;
+      sourceEl.textContent = t('来源：{0}', item.consoleName || t('本机控制台'));
       copy.appendChild(sourceEl);
 
       if (item.status === 'downloading') {
@@ -413,7 +420,7 @@ function mountShellUi() {
 
       const statusEl = document.createElement('div');
       statusEl.className = `dl-status${item.status === 'failed' ? ' failed' : ''}`;
-      statusEl.textContent = item.statusText || (item.status === 'file-deleted' ? '文件已删除 · 原文件已移走或删除' : '');
+      statusEl.textContent = item.statusText || (item.status === 'file-deleted' ? t('文件已删除 · 原文件已移走或删除') : '');
       copy.appendChild(statusEl);
 
       const actions = document.createElement('div');
@@ -429,24 +436,24 @@ function mountShellUi() {
       };
 
       if (item.status === 'downloading') {
-        addAction('取消', async () => {
+        addAction(t('取消'), async () => {
           const res = await controller.cancelDownload(item.id);
-          if (res && res.ok === false) showDownloadsFeedback(res.error || '取消下载失败', true);
+          if (res && res.ok === false) showDownloadsFeedback(res.error || t('取消下载失败'), true);
         });
       } else if (item.status === 'failed' || item.status === 'cancelled') {
-        addAction('重试', async () => {
+        addAction(t('重试'), async () => {
           const res = await controller.retryDownload(item.id);
-          if (res && res.ok === false) showDownloadsFeedback(res.error || '重试下载失败', true);
+          if (res && res.ok === false) showDownloadsFeedback(res.error || t('重试下载失败'), true);
         });
       } else if (item.status === 'completed' || item.status === 'file-deleted') {
         const deleted = item.status === 'file-deleted';
-        addAction('打开', async () => {
+        addAction(t('打开'), async () => {
           const res = await controller.openDownload(item.id);
-          if (res && res.ok === false) showDownloadsFeedback(res.message || res.error || '无法打开文件', true);
+          if (res && res.ok === false) showDownloadsFeedback(res.message || res.error || t('无法打开文件'), true);
         }, { disabled: deleted });
-        addAction('在 Finder 中显示', async () => {
+        addAction(t('在 Finder 中显示'), async () => {
           const res = await controller.revealDownload(item.id);
-          if (res && res.ok === false) showDownloadsFeedback(res.message || res.error || '无法在 Finder 中显示', true);
+          if (res && res.ok === false) showDownloadsFeedback(res.message || res.error || t('无法在 Finder 中显示'), true);
         }, { disabled: deleted });
       }
 
@@ -468,12 +475,12 @@ function mountShellUi() {
     stopCameraScan();
     const visibleStatusEl = formStatusEl || statusEl;
     if (!navigator.mediaDevices?.getUserMedia || typeof globalThis.BarcodeDetector !== 'function') {
-      setStatus(visibleStatusEl, '当前环境不支持摄像头扫码，请改用截图识别或直接粘贴绑定码', true);
+      setStatus(visibleStatusEl, t('当前环境不支持摄像头扫码，请改用截图识别或直接粘贴绑定码'), true);
       return;
     }
     setStatus(visibleStatusEl, '');
     box.hidden = false;
-    statusEl.textContent = '正在打开摄像头…';
+    statusEl.textContent = t('正在打开摄像头…');
     let stream = null;
     let timer = null;
     let stopped = false;
@@ -497,7 +504,7 @@ function mountShellUi() {
       if (stopped) { for (const t of stream.getTracks()) t.stop(); return; }
       video.srcObject = stream;
       await video.play();
-      statusEl.textContent = '请将目标控制台的绑定二维码对准摄像头…';
+      statusEl.textContent = t('请将目标控制台的绑定二维码对准摄像头…');
       const detector = new globalThis.BarcodeDetector({ formats: ['qr_code'] });
       timer = setInterval(async () => {
         if (stopped || detecting || !video.videoWidth) return;
@@ -521,7 +528,7 @@ function mountShellUi() {
       }, 220);
     } catch {
       cleanup();
-      setStatus(visibleStatusEl, '无法访问摄像头，请在系统设置开启相机权限，或改用截图识别/粘贴绑定码', true);
+      setStatus(visibleStatusEl, t('无法访问摄像头，请在系统设置开启相机权限，或改用截图识别/粘贴绑定码'), true);
     }
   }
 
@@ -539,7 +546,7 @@ function mountShellUi() {
       tabEl.appendChild(dot);
 
       const label = document.createElement('span');
-      label.textContent = tab.alert ? `${tab.name}（离线）` : tab.name;
+      label.textContent = tab.alert ? t('{0}（离线）', tab.name) : tab.name;
       tabEl.appendChild(label);
 
       if (tab.unreadCount > 0) {
@@ -552,7 +559,7 @@ function mountShellUi() {
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.className = 'x';
-      closeBtn.title = '关闭标签（保留绑定）';
+      closeBtn.title = t('关闭标签（保留绑定）');
       closeBtn.textContent = '×';
       closeBtn.addEventListener('click', event => {
         event.stopPropagation();
@@ -569,7 +576,7 @@ function mountShellUi() {
 
   function renderConsoleList(state) {
     const consoles = state.consoles || [];
-    els.multiHeading.textContent = `已绑定控制台（${consoles.length} 台）`;
+    els.multiHeading.textContent = t('已绑定控制台（{0} 台）', consoles.length);
     els.consoleList.textContent = '';
 
     for (const item of consoles) {
@@ -592,13 +599,13 @@ function mountShellUi() {
 
       const badge = document.createElement('span');
       badge.className = `badge ${item.alert ? 'err' : item.tabOpen ? 'ok' : 'muted'}`;
-      badge.textContent = item.alert ? '离线' : (item.tabOpen ? '已开标签' : '未开标签');
+      badge.textContent = item.alert ? t('离线') : (item.tabOpen ? t('已开标签') : t('未开标签'));
       titleLine.appendChild(badge);
       meta.appendChild(titleLine);
 
       const sub = document.createElement('div');
       sub.className = 'p-sub';
-      sub.textContent = `${item.origin}${item.unreadCount > 0 ? ` · ${item.unreadCount} 项待处理` : ''}`;
+      sub.textContent = `${item.origin}${item.unreadCount > 0 ? t(' · {0} 项待处理', item.unreadCount) : ''}`;
       meta.appendChild(sub);
 
       const actions = document.createElement('div');
@@ -607,7 +614,7 @@ function mountShellUi() {
       const openBtn = document.createElement('button');
       openBtn.type = 'button';
       openBtn.className = item.tabOpen ? 'btn-sm' : 'btn-sm primary';
-      openBtn.textContent = item.tabOpen ? '切到标签' : '新标签打开';
+      openBtn.textContent = item.tabOpen ? t('切到标签') : t('新标签打开');
       openBtn.addEventListener('click', () => {
         void controller.openTab(item.id);
       });
@@ -618,7 +625,7 @@ function mountShellUi() {
       unbindBtn.className = 'btn-sm danger-text';
       const armed = pendingUnbindId === item.id;
       unbindBtn.dataset.confirm = armed ? '1' : '';
-      unbindBtn.textContent = armed ? '确认解绑？' : '解绑';
+      unbindBtn.textContent = armed ? t('确认解绑？') : t('解绑');
       unbindBtn.addEventListener('click', async () => {
         const step = unbindConfirmStep(pendingUnbindId, item.id);
         clearUnbindConfirm();
@@ -647,7 +654,7 @@ function mountShellUi() {
     const upd = state.desktopUpdate;
     if (!upd || !els.desktopUpdateBadge) return;
     if (upd.current && els.desktopUpdateSub) {
-      els.desktopUpdateSub.textContent = `当前桌面端版本 v${upd.current}（tag desktop-v*）· 国内默认 nomoto.socialmore.net，备用 github.com/halfmoon82/nomoto`;
+      els.desktopUpdateSub.textContent = t('当前桌面端版本 v{0}（tag desktop-v*）· 国内默认 nomoto.socialmore.net，备用 github.com/halfmoon82/nomoto', upd.current);
     }
     const isNew = upd.status === 'update-available';
     const isLatest = upd.status === 'up-to-date';
@@ -656,30 +663,30 @@ function mountShellUi() {
     const isError = upd.status === 'error';
     els.desktopUpdateBadge.className = `badge ${isNew || isLatest ? 'ok' : isError ? 'err' : 'muted'}`;
     els.desktopUpdateBadge.textContent = isChecking
-      ? '检查中…'
+      ? t('检查中…')
       : isNew
-      ? `发现 ${upd.tag}`
+      ? t('发现 {0}', upd.tag)
       : isLatest
-      ? '已是最新'
+      ? t('已是最新')
       : isNoRelease
-      ? '暂无发布'
+      ? t('暂无发布')
       : isError
-      ? '检查失败'
-      : '未检查';
+      ? t('检查失败')
+      : t('未检查');
 
     if (upd.source && (isNew || isLatest || isNoRelease)) {
       const hostLabel = upd.source === 'oss'
-        ? 'nomoto.socialmore.net（国内默认 OSS）'
-        : (upd.fallbackUsed ? 'github.com/halfmoon82/nomoto（首选源超时，已自动回退备用源）' : 'github.com/halfmoon82/nomoto（GitHub Releases）');
+        ? t('nomoto.socialmore.net（国内默认 OSS）')
+        : (upd.fallbackUsed ? t('github.com/halfmoon82/nomoto（首选源超时，已自动回退备用源）') : 'github.com/halfmoon82/nomoto（GitHub Releases）');
       els.desktopUpdateSource.hidden = false;
-      els.desktopUpdateSource.textContent = `实际更新源：${hostLabel}`;
+      els.desktopUpdateSource.textContent = t('实际更新源：{0}', hostLabel);
     } else {
       els.desktopUpdateSource.hidden = true;
       els.desktopUpdateSource.textContent = '';
     }
 
     if (isNew) {
-      const assetLine = upd.dmg ? `匹配产物：${upd.dmg.name}（附 .dmg.sha256 校验）` : '该版本暂未上传 DMG 安装包';
+      const assetLine = upd.dmg ? t('匹配产物：{0}（附 .dmg.sha256 校验）', upd.dmg.name) : t('该版本暂未上传 DMG 安装包');
       els.desktopUpdateNotes.hidden = false;
       els.desktopUpdateNotes.textContent = [assetLine, upd.notes].filter(Boolean).join(' ｜ ');
     } else {
@@ -689,31 +696,49 @@ function mountShellUi() {
 
     if (els.btnDesktopCheckUpdate) {
       els.btnDesktopCheckUpdate.disabled = Boolean(isChecking || upd.downloading);
-      els.btnDesktopCheckUpdate.textContent = isChecking ? '检查中…' : '检查桌面端更新';
+      els.btnDesktopCheckUpdate.textContent = isChecking ? t('检查中…') : t('检查桌面端更新');
     }
     if (els.btnDesktopDownloadDmg) {
       const installable = Boolean(isNew && upd.dmg?.url && upd.dmg?.sha256Url);
       els.btnDesktopDownloadDmg.hidden = !installable;
       els.btnDesktopDownloadDmg.disabled = Boolean(upd.downloading);
-      els.btnDesktopDownloadDmg.textContent = upd.downloading ? '正在下载并校验…' : '下载并校验 DMG';
+      els.btnDesktopDownloadDmg.textContent = upd.downloading ? t('正在下载并校验…') : t('下载并校验 DMG');
     }
     if (els.btnDesktopSwitchSource) {
       const canSwitch = Boolean(upd.source && (isNew || isLatest || isNoRelease || isError));
       els.btnDesktopSwitchSource.hidden = !canSwitch;
       els.btnDesktopSwitchSource.disabled = Boolean(isChecking || upd.downloading);
-      els.btnDesktopSwitchSource.textContent = upd.source === 'oss' ? '切至 GitHub 源' : '重试 OSS 源';
+      els.btnDesktopSwitchSource.textContent = upd.source === 'oss' ? t('切至 GitHub 源') : t('重试 OSS 源');
     }
     if (els.btnDesktopRevealDmg) {
       els.btnDesktopRevealDmg.hidden = !upd.verifiedDmgPath;
     }
     if (els.desktopUpdateStatus) {
-      setStatus(els.desktopUpdateStatus, upd.message || '', isError);
+      const message = upd.message || '';
+      const knownMessages = new Set([
+        '正在流式下载并校验 DMG（SHA-256）…',
+        '自有 OSS 更新源暂不可用。',
+        '无法连接 GitHub 更新源。',
+        '无法连接桌面更新源，请检查网络后重试。',
+        'DMG 下载或校验失败',
+      ]);
+      const noRelease = `当前更新源暂无 desktop-v* 正式版发布（当前 v${upd.current}）。`;
+      const verified = upd.verifiedDmgPath && message === `校验通过（SHA-256 一致）：已保存至 ${upd.verifiedDmgPath}`;
+      const displayMessage = verified ? t('校验通过（SHA-256 一致）：已保存至 {0}', upd.verifiedDmgPath)
+        : message === noRelease ? t('当前更新源暂无 desktop-v* 正式版发布（当前 v{0}）。', upd.current)
+          : knownMessages.has(message) ? t(message) : message;
+      setStatus(els.desktopUpdateStatus, displayMessage, isError);
     }
   }
 
-  function render(state) {
+  function render(state, { syncLanguage = true } = {}) {
     if (!state) return;
     currentState = state;
+    const language = state.settings?.language;
+    if (syncLanguage && (language === 'zh' || language === 'en') && language !== getLang()) {
+      applyingLanguage = true;
+      try { setLang(language); } finally { applyingLanguage = false; }
+    }
 
     if (state.icons?.app) {
       els.tabbarLogo.src = state.icons.app;
@@ -760,8 +785,8 @@ function mountShellUi() {
     els.offlineBanner.hidden = !showOffline;
     if (showOffline) {
       els.offlineBannerText.textContent = activeTab.alert === 'network'
-        ? '这台电脑没有网络：请检查 Wi-Fi 或网线，恢复后自动刷新。其他标签页不受影响。'
-        : `控制台没有回应：${activeTab.name} 已 15 秒无响应，可能休眠、断电或断网。其他标签页不受影响。`;
+        ? t('这台电脑没有网络：请检查 Wi-Fi 或网线，恢复后自动刷新。其他标签页不受影响。')
+        : t('控制台没有回应：{0} 已 15 秒无响应，可能休眠、断电或断网。其他标签页不受影响。', activeTab.name);
     }
 
     els.viewFirst.hidden = state.uiMode !== 'bind-first';
@@ -788,9 +813,9 @@ function mountShellUi() {
     els.unlock.disabled = true;
     els.unlockStatus.textContent = '';
     try {
-      if (!(await api.unlock()).ok) els.unlockStatus.textContent = '系统验证未通过，请重试。';
+      if (!(await api.unlock()).ok) els.unlockStatus.textContent = t('系统验证未通过，请重试。');
     } catch {
-      els.unlockStatus.textContent = '无法打开系统验证，请重试。';
+      els.unlockStatus.textContent = t('无法打开系统验证，请重试。');
     } finally {
       els.unlock.disabled = false;
     }
@@ -799,7 +824,7 @@ function mountShellUi() {
   function wireBindForm({ form, deviceInput, codeInput, originInput, nameInput, pickBtn, scanBtn, submitBtn, scanBox, scanVideo, scanStatus, scanCancel, statusEl }) {
     const doSubmit = async () => {
       submitBtn.disabled = true;
-      setStatus(statusEl, '正在绑定控制台…');
+      setStatus(statusEl, t('正在绑定控制台…'));
       try {
         await controller.submitBind({
           bindCode: codeInput.value,
@@ -809,9 +834,9 @@ function mountShellUi() {
         });
         codeInput.value = '';
         nameInput.value = '';
-        setStatus(statusEl, '绑定成功，已在新标签打开控制台');
+        setStatus(statusEl, t('绑定成功，已在新标签打开控制台'));
       } catch (error) {
-        setStatus(statusEl, error?.message || '绑定失败，请检查绑定码是否有效', true);
+        setStatus(statusEl, error?.message || t('绑定失败，请检查绑定码是否有效'), true);
       } finally {
         submitBtn.disabled = false;
       }
@@ -829,27 +854,27 @@ function mountShellUi() {
       const file = event.dataTransfer?.files?.[0];
       const isImage = file && (String(file.type || '').startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(String(file.name || '')));
       if (!isImage) return;
-      setStatus(statusEl, '正在识别拖入的二维码图片…');
+      setStatus(statusEl, t('正在识别拖入的二维码图片…'));
       const res = await controller.decodeQrBlob(file);
       if (res?.ok && res.bindCode) {
         codeInput.value = res.bindCode;
-        setStatus(statusEl, '已识别绑定二维码，正在绑定…');
+        setStatus(statusEl, t('已识别绑定二维码，正在绑定…'));
         await doSubmit();
       } else {
-        setStatus(statusEl, res?.message || '二维码识别失败，请手工粘贴绑定码', true);
+        setStatus(statusEl, res?.message || t('二维码识别失败，请手工粘贴绑定码'), true);
       }
     });
 
     pickBtn.addEventListener('click', async () => {
-      setStatus(statusEl, '正在识别二维码图片…');
+      setStatus(statusEl, t('正在识别二维码图片…'));
       const res = await controller.pickAndDecodeQrImage();
       if (res?.cancelled) { setStatus(statusEl, ''); return; }
       if (res?.ok && res.bindCode) {
         codeInput.value = res.bindCode;
-        setStatus(statusEl, '已识别绑定二维码，正在绑定…');
+        setStatus(statusEl, t('已识别绑定二维码，正在绑定…'));
         await doSubmit();
       } else {
-        setStatus(statusEl, res?.message || '二维码识别失败，请手工粘贴绑定码', true);
+        setStatus(statusEl, res?.message || t('二维码识别失败，请手工粘贴绑定码'), true);
       }
     });
 
@@ -861,7 +886,7 @@ function mountShellUi() {
         formStatusEl: statusEl,
         inputEl: codeInput,
         onRecognized: () => {
-          setStatus(statusEl, '摄像头已识别二维码，正在绑定…');
+          setStatus(statusEl, t('摄像头已识别二维码，正在绑定…'));
           void doSubmit();
         },
       });
@@ -869,7 +894,7 @@ function mountShellUi() {
 
     scanCancel.addEventListener('click', () => {
       stopCameraScan();
-      setStatus(statusEl, '已取消扫码');
+      setStatus(statusEl, t('已取消扫码'));
     });
   }
 
@@ -921,7 +946,7 @@ function mountShellUi() {
   });
   els.btnOpenDownloadFolder?.addEventListener('click', async () => {
     const res = await controller.openDownloadsFolder();
-    if (res && res.ok === false) showDownloadsFeedback(res.error || '无法打开下载文件夹', true);
+    if (res && res.ok === false) showDownloadsFeedback(res.error || t('无法打开下载文件夹'), true);
   });
   els.btnClearDownloads?.addEventListener('click', () => {
     showDownloadsFeedback('');
@@ -942,18 +967,18 @@ function mountShellUi() {
   els.startupGuideEnable?.addEventListener('click', async () => {
     els.startupGuideEnable.disabled = true;
     els.startupGuideSkip.disabled = true;
-    setStatus(els.startupGuideStatus, '正在调起系统验证…');
+    setStatus(els.startupGuideStatus, t('正在调起系统验证…'));
     try {
       const res = await api.setLocalPreferences?.({ startupLockEnabled: true });
-      if (!res?.ok) setStatus(els.startupGuideStatus, res?.error || '未完成验证，启动锁未开启', true);
+      if (!res?.ok) setStatus(els.startupGuideStatus, res?.code === 'AUTH_FAILED' ? t('未完成验证，启动锁未开启') : res?.error || t('未完成验证，启动锁未开启'), true);
       else setStatus(els.startupGuideStatus, '');
-    } catch { setStatus(els.startupGuideStatus, '无法打开系统验证，请重试。', true); }
+    } catch { setStatus(els.startupGuideStatus, t('无法打开系统验证，请重试。'), true); }
     finally { els.startupGuideEnable.disabled = false; els.startupGuideSkip.disabled = false; }
   });
   els.startupGuideSkip?.addEventListener('click', async () => {
     els.startupGuideSkip.disabled = true;
     try { await api.setLocalPreferences?.({ startupLockSkip: true }); }
-    catch { setStatus(els.startupGuideStatus, '保存本机偏好失败，请重试。', true); }
+    catch { setStatus(els.startupGuideStatus, t('保存本机偏好失败，请重试。'), true); }
     finally { els.startupGuideSkip.disabled = false; }
   });
   els.chkStartupLock?.addEventListener('change', async () => {
@@ -962,13 +987,13 @@ function mountShellUi() {
       const res = await api.setLocalPreferences?.({ startupLockEnabled: Boolean(els.chkStartupLock.checked) });
       if (!res?.ok) {
         els.chkStartupLock.checked = Boolean(res?.settings?.startupLockEnabled);
-        setStatus(els.startupLockStatus, res?.error || '未完成验证，启动锁未开启', true);
+        setStatus(els.startupLockStatus, res?.code === 'AUTH_FAILED' ? t('未完成验证，启动锁未开启') : res?.error || t('未完成验证，启动锁未开启'), true);
       }
-    } catch { setStatus(els.startupLockStatus, '设置失败，请重试。', true); }
+    } catch { setStatus(els.startupLockStatus, t('设置失败，请重试。'), true); }
   });
   els.selFontScale?.addEventListener('change', async () => {
     try { await api.setLocalPreferences?.({ fontScale: Number(els.selFontScale.value) }); }
-    catch { setStatus(els.startupLockStatus, '字号设置失败，请重试。', true); }
+    catch { setStatus(els.startupLockStatus, t('字号设置失败，请重试。'), true); }
   });
   els.chkLaunchLogin.addEventListener('change', () => {
     void controller.setLaunchAtLogin(els.chkLaunchLogin.checked);
@@ -986,6 +1011,22 @@ function mountShellUi() {
   window.addEventListener('dragover', event => { event.preventDefault(); });
   window.addEventListener('drop', event => { event.preventDefault(); });
 
+  onLangChange(language => {
+    if (!applyingLanguage) {
+      const previous = currentState?.settings?.language;
+      Promise.resolve().then(() => api.setLanguage(language)).then(result => {
+        if (result?.ok === false) throw new Error(result.error || 'language preference rejected');
+      }).catch(error => {
+        if ((previous === 'zh' || previous === 'en') && getLang() === language) {
+          applyingLanguage = true;
+          try { setLang(previous); } finally { applyingLanguage = false; }
+        }
+        console.error('[language]', error);
+        window.alert(t('无法保存语言设置，请重试。'));
+      });
+    }
+    if (currentState) render(currentState, { syncLanguage: false });
+  });
   api.onStateChange(render);
   void api.getState().then(render);
 }

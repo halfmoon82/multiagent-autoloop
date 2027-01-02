@@ -1,6 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { updateCommand, handoffPrompt, updateView, pickConsoleProject } from '../public/update-check.mjs';
+import { setLang } from '../public/i18n.mjs';
+
+test('invalid update tag error follows the selected language and preserves the tag', () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { setItem() {} } });
+  try {
+    setLang('en');
+    assert.throws(() => updateCommand('用户tag'), /Not a valid console tag: 用户tag/);
+  } finally {
+    setLang('zh');
+    if (previous) Object.defineProperty(globalThis, 'localStorage', previous);
+    else delete globalThis.localStorage;
+  }
+});
 
 test('更新命令只接受 v<semver> tag，拒绝注入，且使用分步无串链命令保持 main 常驻', () => {
   assert.equal(

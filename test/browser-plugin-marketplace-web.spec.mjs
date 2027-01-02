@@ -266,8 +266,9 @@ try {
   });
   const page = await context.newPage();
   const pageErrors = [];
+  const dialogs = [];
   page.on('pageerror', err => pageErrors.push(err.message));
-  page.on('dialog', dialog => dialog.accept());
+  page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.accept(); });
 
   await page.goto(url);
   await page.getByRole('button', { name: /会话管理/ }).click();
@@ -326,7 +327,15 @@ try {
   assert.equal(greenState.hasSubmit, true);
   assert.equal(greenState.hasPluginTrigger, true);
 
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+  await page.waitForFunction(() => document.querySelector('[data-context-popover="sess-green"]')?.textContent.includes('Context usage'));
+  assert.match(await page.locator('[data-context-popover="sess-green"]').textContent(), /Manual compression/);
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
+
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
   await page.locator('[data-context-ring="sess-green"] button[data-action="session-compact"]').click();
+  await page.waitForFunction(() => document.querySelector('#notice')?.textContent.includes('Manual compression started'));
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
   await page.waitForFunction(() => document.body.textContent?.includes('原生 /compact'));
   assert.equal(compactCalls.length, 1);
   assert.deepEqual(compactCalls[0], { id: 'sess-green', mode: 'native' });
@@ -452,6 +461,17 @@ try {
   assert.equal(consentGateBefore.consentChecked, false);
   assert.equal(consentGateBefore.installDisabled, true, '未勾选隐私同意必须禁用安装按钮');
 
+  await page.click('#lang-switch [data-lang="en"]');
+  const englishDisclosure = await page.locator('[data-plugin-billion-context="1"]').textContent();
+  assert.match(englishDisclosure, /Plaintext cache/);
+  assert.match(englishDisclosure, /automatic updates/);
+  assert.match(englishDisclosure, /cache reuse/);
+  assert.match(englishDisclosure, /direct connection/);
+  assert.match(englishDisclosure, /Recommended/);
+  assert.match(englishDisclosure, /Install and start proxy/);
+  assert.equal(await page.locator('[data-plugin-marketplace-install="1"]').isDisabled(), true);
+  await page.click('#lang-switch [data-lang="zh"]');
+
   await page.locator('[data-plugin-consent="1"]').check();
   const consentGateAfter = await page.evaluate(() => ({
     consentChecked: Boolean(document.querySelector('[data-plugin-consent="1"]')?.checked),
@@ -486,6 +506,10 @@ try {
   assert.equal(initialSettings.hasDegradedAlert, false, '健康态不应误报降级提示');
   assert.match(initialSettings.text, /健康（运行中）/);
   assert.match(initialSettings.text, /未支持宿主自动直连/);
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+  assert.match(await page.locator('#billion-context-settings').textContent(), /Manual conversations/);
+  assert.match(await page.locator('#billion-context-settings').textContent(), /Healthy/);
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
 
   // 逐级切换三级开关并验证弹窗实时同步
   await page.locator('#billion-context-settings [data-plugin-setting="applyToBackgroundTasks"]').uncheck();
@@ -566,7 +590,9 @@ try {
   // 9. 卸载 billion-context：恢复未安装态且隐私确认复位
   await page.locator('[data-plugin-billion-context-settings="1"]').click();
   await page.locator('#billion-context-settings[open]').waitFor();
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
   await page.locator('#billion-context-settings [data-plugin-uninstall="1"]').click();
+  assert.match(dialogs.at(-1), /Uninstall billion-context/);
   await page.locator('[data-plugin-billion-context="1"][data-installed="0"]').waitFor();
   const afterUninstall = await page.evaluate(() => ({
     installDisabled: Boolean(document.querySelector('[data-plugin-marketplace-install="1"]')?.disabled),

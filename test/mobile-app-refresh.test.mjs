@@ -303,6 +303,7 @@ test('真机手势参数：列表中部起拉到接近底缘，用于验证滚�
 // ---------------------------------------------------------------------------
 
 const browserSkip = (() => {
+  if (process.env.TEST_BROWSER_CHANNEL) return false;
   try { return existsSync(chromium.executablePath()) ? false : '未安装 Playwright Chromium，跳过浏览器回归'; }
   catch { return '无法探测 Chromium，跳过浏览器回归'; }
 })();
@@ -325,7 +326,7 @@ test('浏览器：下拉刷新出现指示并触发重载；界面版本变化�
   });
 
   const qr = deviceAuth.createBinding();
-  browser = await chromium.launch({ headless: true });
+  browser = await chromium.launch({ headless: true, ...(process.env.TEST_BROWSER_CHANNEL ? { channel: process.env.TEST_BROWSER_CHANNEL } : {}) });
   const context = await browser.newContext({ viewport: { width: 402, height: 874 }, hasTouch: true, isMobile: true });
   const page = await context.newPage();
   const errors = [];
@@ -432,6 +433,22 @@ test('浏览器：下拉刷新出现指示并触发重载；界面版本变化�
   });
   assert.equal(await page.evaluate(() => document.getElementById('pull-refresh-indicator')?.hidden), true, '嵌套滚动容器内的下拉不得误触刷新');
   await page.evaluate(() => document.getElementById('nested-scroll-fixture')?.remove());
+
+  await page.evaluate(() => window.AutoloopNav.selectTab('rules'));
+  await page.waitForFunction(() => document.getElementById('app-main')?.dataset.activeTab === 'rules');
+  await page.evaluate(async () => {
+    await (await import('/mobile/i18n.mjs')).setLang('en');
+    document.querySelector('.content').scrollTop = 0;
+    window.__fireTouch('touchstart', 400);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    window.__fireTouch('touchmove', 480);
+    window.__fireTouch('touchmove', 560);
+  });
+  assert.match(await page.locator('#pull-refresh-indicator').textContent(), /Release to refresh Rules/);
+  await page.evaluate(async () => {
+    window.__fireTouch('touchcancel', 560);
+    await (await import('/mobile/i18n.mjs')).setLang('zh');
+  });
 
   // 已到顶下拉：从顶部起拉、匀速下拉越过阈值 → 指示器出现 → 松手刷新。
   await page.evaluate(() => window.AutoloopNav.selectTab('rules'));

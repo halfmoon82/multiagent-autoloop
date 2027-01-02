@@ -13,6 +13,7 @@ import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 const browserSkip = (() => {
+  if (process.env.TEST_BROWSER_CHANNEL) return false;
   try { return existsSync(chromium.executablePath()) ? false : 'npm test 阶段未安装 Playwright Chromium，跳过浏览器回归'; }
   catch { return '无法探测 Playwright Chromium，跳过浏览器回归'; }
 })();
@@ -30,7 +31,7 @@ async function open(t, { sessions, routes, cards = [], holdReloads = false }) {
   const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
   const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'server-secret', host: '127.0.0.1', root, deviceAuth, projectRoots: [root] });
   const url = await listen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ headless: true, ...(process.env.TEST_BROWSER_CHANNEL ? { channel: process.env.TEST_BROWSER_CHANNEL } : {}) });
   t.after(async () => { await browser.close(); await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); });
   const page = await (await browser.newContext({ viewport: { width: 390, height: 800 }, hasTouch: true })).newPage();
   const pageErrors = [];
@@ -115,17 +116,22 @@ test('浏览器：左滑露出关闭→直接关闭行消失；运行中分中�
   assert.ok(!(await page.evaluate(() => document.body.textContent)).includes('确认执行范围'));
   assert.deepEqual(await buttons('sess-a'), []);
 
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+  assert.match(await page.locator('[data-session-id="sess-a"] .item-subtitle').textContent(), /Normal session/);
+  assert.equal(await page.locator('[data-session-id="sess-a"] .status-chip').textContent(), 'Standby');
   // 滑动中不触发点击进入：滑完仍在列表。
   assert.equal(await swipeRow(page, 'sess-a', -120), true, '左滑后行展开');
   assert.equal(await page.evaluate(() => document.querySelector('[data-view="detail"]').hidden), true, '滑动不进入会话');
 
   // 「关闭」二次确认：第一次点只变「确认关闭」不提交，再点一次才提交归档。
   await page.waitForTimeout(250);
+  assert.equal(await page.locator('[data-swipe-row="sess-a"] .sessions-close-action').textContent(), 'Close session');
   await page.locator('[data-swipe-row="sess-a"] .sessions-close-action').click();
   assert.equal(posts.filter(item => item.pathname === '/api/mobile/sessions/sess-a/close').length, 0, '第一次点「关闭」不得直接提交');
-  assert.equal(await page.locator('[data-swipe-row="sess-a"] .sessions-close-action').textContent(), '确认关闭');
+  assert.equal(await page.locator('[data-swipe-row="sess-a"] .sessions-close-action').textContent(), 'Confirm close');
   await page.locator('[data-swipe-row="sess-a"] .sessions-close-action').click();
   await page.waitForFunction(() => !document.querySelector('[data-swipe-row="sess-a"]'));
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
   assert.equal(posts.filter(item => item.pathname === '/api/mobile/sessions/sess-a/close').length, 1);
 
   // 关闭本机运行中 ACP 会话：二次确认后关闭并提示「已归档，进行中的一轮已停止」。
@@ -193,6 +199,7 @@ test('浏览器：会话内决策卡按 lane 归属过滤，回答后跨会话�
   assert.ok(posts.some(post => post.pathname === '/api/mobile/cards/8/answer' && post.body?.choice === 0), '回答走 cards answer 写路由');
 
   // 回到列表进会话 B：自己的卡（9）与公共卡（10）在；已答的卡 8 不得以任何形式复活。
+  assert.equal(await page.evaluate(() => document.querySelector('#page-todos')?.contains(document.querySelector('#mobile-decided-cards'))), true);
   await page.locator('.sessions-back[aria-label="返回会话列表"]').click();
   await page.locator('.sessions-item[data-session-id="sess-b"]').first().click();
   await questionBox.locator('.sessions-question-card').waitFor({ timeout: 6000 });

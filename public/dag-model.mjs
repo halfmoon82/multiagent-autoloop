@@ -1,10 +1,11 @@
-import { billingLabel, addBilling } from '../mobile/src/core/billing.mjs';
-import { isEngineeringGate, gateText, formatGateSummary } from '../mobile/src/core/contract.mjs';
+import { t, i18nTable } from './i18n.mjs';
+import { formatDagUsage, addBilling } from '../mobile/src/core/billing.mjs';
+import { isEngineeringGate, gateStatusLabel, gateText, formatGateSummary } from '../mobile/src/core/contract.mjs';
 import { modelDisplay } from './format.mjs';
 export { gateText, formatGateSummary };
 // DAG 前端数据模型：纯函数，输入 GET /api/dag-runs/:id 的详情，输出节点/波次/分段环/用量。
 // 缺失的 Agent、模型、费用一律如实标注，不编造。
-const STATE = {
+const STATE = i18nTable({
   pending: { label: '未开始', kind: 'pending', icon: '○' },
   dev: { label: '开发中', kind: 'active', icon: '●' },
   review: { label: '独立审阅', kind: 'review', icon: '◐' },
@@ -13,12 +14,12 @@ const STATE = {
   waiting: { label: '等待到期', kind: 'external', icon: '⏳' },
   gated: { label: '等待人工决策', kind: 'blocked', icon: '!' },
   cancelled: { label: '已取消', kind: 'pending', icon: '×' },
-};
-const GATED_ENGINEERING = { label: '调度处理中', kind: 'blocked', icon: '!' };
+});
+const GATED_ENGINEERING = i18nTable({ label: '调度处理中', kind: 'blocked', icon: '!' });
 export const nodeStatus = (state, gateReason = '') => (
   state === 'gated' && isEngineeringGate(gateReason)
     ? GATED_ENGINEERING
-    : (STATE[state] || { label: '未知状态', kind: 'unknown', icon: '?' })
+    : (STATE[state] || { label: t('未知状态'), kind: 'unknown', icon: '?' })
 );
 const TERMINAL = new Set(['done', 'cancelled', 'abandoned', 'blocked_unknown']);
 const isNum = value => typeof value === 'number' && Number.isFinite(value);
@@ -36,16 +37,7 @@ export function sumUsage(items = []) {
   return { ...summary, cost, ...(officialCost !== null ? { officialCost } : {}), input, output, tokens: input + output, reported: Boolean(summary.billing) || cost !== null || officialCost !== null || tokenReported };
 }
 export function formatUsage(usage) {
-  const number = new Intl.NumberFormat('zh-CN');
-  const tokenReported = usage.input > 0 || usage.output > 0 || usage.tokens > 0;
-  if (!usage.billing && usage.unreportable && usage.cost === null && !tokenReported) return '该执行者不上报用量';
-  if (!usage.billing && usage.noModel && usage.cost === null && !tokenReported) return '不需要模型';
-  const costText = billingLabel(usage) || [
-    isNum(usage.cost) ? `费用 $${usage.cost.toFixed(2)}` : null,
-    isNum(usage.officialCost) ? `官价估算 $${usage.officialCost.toFixed(2)}` : null,
-  ].filter(Boolean).join(' · ') || '费用未上报';
-  const tokenText = tokenReported ? `Token ${number.format(usage.tokens)}（入 ${number.format(usage.input)} / 出 ${number.format(usage.output)}）` : 'Token 未上报';
-  return `${costText} · ${tokenText}`;
+  return formatDagUsage(usage, t);
 }
 
 function depths(list) {
@@ -70,18 +62,18 @@ export function reviewResult(nodeRuns = []) {
   const reviews = nodeRuns.filter(item => item.role === 'review').sort(byRound);
   const rounds = reviews.length;
   const latest = reviews.at(-1);
-  if (!latest) return { text: '尚未审阅', rounds: 0 };
+  if (!latest) return { text: t('尚未审阅'), rounds: 0 };
   const result = latest.appliedAdvance?.result;
   if (!result) {
-    return { text: ACTIVE_RUN.has(latest.status) ? `审阅中（第 ${rounds} 轮）` : `第 ${rounds} 轮未回执（${latest.status || '状态未知'}）`, rounds };
+    return { text: ACTIVE_RUN.has(latest.status) ? t('审阅中（第 {0} 轮）', rounds) : t('第 {0} 轮未回执（{1}）', rounds, latest.status || t('状态未知')), rounds };
   }
   const d = result.detail && typeof result.detail === 'object' ? result.detail : {};
-  const parts = [PASS_OUTCOMES.has(result.outcome) ? '通过' : '打回返工'];
+  const parts = [PASS_OUTCOMES.has(result.outcome) ? t('通过') : t('打回返工')];
   const counts = ['p0', 'p1', 'p2', 'p3'];
-  parts.push(counts.every(key => Number.isInteger(d[key])) ? counts.map(key => `${key.toUpperCase()} ${d[key]}`).join(' / ') : '分级未上报');
+  parts.push(counts.every(key => Number.isInteger(d[key])) ? counts.map(key => `${key.toUpperCase()} ${d[key]}`).join(' / ') : t('分级未上报'));
   if (Number.isInteger(d.pr) && d.pr > 0) parts.push(`PR #${d.pr}`);
-  if (typeof d.head === 'string' && /^[0-9a-f]{7,40}$/i.test(d.head)) parts.push(`提交 ${d.head.slice(0, 7)}`);
-  if (typeof d.tests === 'string' && d.tests.trim()) parts.push(`测试：${d.tests.trim()}`);
+  if (typeof d.head === 'string' && /^[0-9a-f]{7,40}$/i.test(d.head)) parts.push(t('提交 {0}', d.head.slice(0, 7)));
+  if (typeof d.tests === 'string' && d.tests.trim()) parts.push(t('测试：{0}', d.tests.trim()));
   return { text: parts.join(' · '), rounds };
 }
 
@@ -89,10 +81,33 @@ export function reviewResult(nodeRuns = []) {
 // 日期取 ISO 串的日期段（waiting 语义是天级窗口），不做本地时区换算以免误导。
 export function waitingSummary(waiting) {
   const dueAt = typeof waiting?.dueAt === 'string' && waiting.dueAt ? waiting.dueAt.slice(0, 10) : null;
-  const reason = typeof waiting?.reason === 'string' && waiting.reason ? `：${waiting.reason}` : '';
+  const reason = typeof waiting?.reason === 'string' && waiting.reason ? t('：{0}', waiting.reason) : '';
   // dueAt 连续未推进已转人工：不再显示「已约自动复活」，如实说明由调度会话接手（#455 复审 P2-1）。
-  if (waiting?.escalated) return `等待中（到期时间连续未推进，转调度会话接手）${reason}`;
-  return dueAt ? `等待到期（已约自动复活 ${dueAt}）${reason}` : `等待中（未约到期时间，待调度会话接手）${reason}`;
+  if (waiting?.escalated) return t('等待中（到期时间连续未推进，转调度会话接手）{0}', reason);
+  return dueAt ? t('等待到期（已约自动复活 {0}）{1}', dueAt, reason) : t('等待中（未约到期时间，待调度会话接手）{0}', reason);
+}
+
+export function localizedGateSummary(gateReason) {
+  const reasonText = gateText(gateReason);
+  if (!reasonText) return '';
+  return t('{0}：{1}', t(gateStatusLabel(gateReason)), reasonText === String(gateReason).trim() ? reasonText : t(reasonText));
+}
+
+export function formatDagNodeSummary({ state = 'pending', contractOutput = '', waiting = null, blockedReason = '', gateReason = '', warnings = null } = {}) {
+  const output = typeof contractOutput === 'string' ? contractOutput : String(contractOutput ?? '');
+  const blocked = typeof blockedReason === 'string' ? blockedReason : String(blockedReason ?? '');
+  const gate = state === 'gated' ? String(gateReason ?? '').trim() : '';
+  let summary = output ? t('产出契约：{0}', output) : t('暂无任务摘要');
+  if (state === 'waiting') summary = waitingSummary(waiting);
+  else if (state === 'blocked' && blocked) summary = t('阻塞：{0}', blocked);
+  else if (state === 'gated' && gate) summary = localizedGateSummary(gate);
+  const warningText = warnings && typeof warnings === 'object'
+    ? Object.entries(warnings)
+      .map(([kind, value]) => t('{0}：{1}', kind === 'outOfScope' ? t('越界') : t('设计证据'), Array.isArray(value) ? value.join(', ') : value))
+      .join(t('；'))
+    : '';
+  if (warningText) summary = t('{0}｜警示：{1}', summary, warningText);
+  return summary;
 }
 
 export function buildDagNodes(detail) {
@@ -113,20 +128,22 @@ export function buildDagNodes(detail) {
     const prs = rootPrs.length ? (livePr ? [livePr] : []) : mine.flatMap(item => item.prs || []);
     const gateReason = state === 'gated' ? String(saved.gateReason ?? '').trim() : '';
     const status = nodeStatus(state, gateReason);
-    let summary = node.contract?.output ? `产出契约：${node.contract.output}` : '暂无任务摘要';
-    if (state === 'waiting') summary = waitingSummary(saved.waiting);
-    else if (state === 'blocked' && saved.blockedReason) summary = `阻塞：${saved.blockedReason}`;
-    else if (state === 'gated' && gateReason) summary = formatGateSummary(gateReason);
     const warnings = saved.warnings || null;
-    const warningText = warnings ? Object.entries(warnings).map(([kind, value]) => `${kind === 'outOfScope' ? '越界' : '设计证据'}：${Array.isArray(value) ? value.join(', ') : value}`).join('；') : '';
-    if (warningText) summary = `${summary}｜警示：${warningText}`;
+    const summary = formatDagNodeSummary({
+      state,
+      contractOutput: node.contract?.output || '',
+      waiting: saved.waiting,
+      blockedReason: saved.blockedReason || '',
+      gateReason,
+      warnings,
+    });
     return {
       id: node.id, title: node.title || node.id, state, status, gateReason,
       wave: review ? lastBusiness + 1 : depth.get(node.id) || 1, dependsOn: node.depends_on || [],
       slot: saved.slot ?? latest?.slot ?? null, branch: saved.branch || '', mergeCommit: saved.mergeCommit || '',
       contract: node.contract || {}, summary,
-      agent: latest ? (latest.agent || '未上报') : '待派发',
-      model: latest ? modelDisplay({ actual: latest.actualModel, configured: saved.model || latest.model || '未上报' }) : '模型待选择',
+      agent: latest ? (latest.agent || t('未上报')) : t('待派发'),
+      model: latest ? modelDisplay({ actual: latest.actualModel, configured: saved.model || latest.model || t('未上报') }) : t('模型待选择'),
       prUrl: prs.at(-1)?.prUrl || '', usage: { ...sumUsage(mine), unreportable: mine.some(item => item.usageUnreportable), noModel: mine.some(item => item.usageNoModel) }, warnings, lastError: saved.lastError || '', review: reviewResult(mine),
     };
   });

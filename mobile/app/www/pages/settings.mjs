@@ -7,6 +7,7 @@
 import {
   stageConsoleName, parseConsoleName, renameConsoleFor, CONSOLE_NAME_UNSET_HINT,
 } from '../shell.mjs';
+import { t, onLangChange } from '../i18n.mjs';
 
 export const SETTINGS_SECTIONS = Object.freeze([
   { title: '当前控制台', host: 'settings-console' },
@@ -33,18 +34,18 @@ function beginRename(doc, card, pick, item, onRename, onNote) {
   if (existing) { close(); return; }
   pick.hidden = true;
   const editor = make(cardDoc, 'div', 'console-rename-editor');
-  const label = make(cardDoc, 'label', 'hint', '自定义名称（可选，缺省按地址显示）');
+  const label = make(cardDoc, 'label', 'hint', t('自定义名称（可选，缺省按地址显示）'));
   const input = make(cardDoc, 'input', 'console-rename-input');
   input.type = 'text';
   input.value = item.name && item.name !== item.origin ? item.name : '';
-  input.placeholder = '自定义名称（可选）';
-  input.setAttribute('aria-label', '控制台自定义名称');
+  input.placeholder = t('自定义名称（可选）');
+  input.setAttribute('aria-label', t('控制台自定义名称'));
   const note = make(cardDoc, 'span', 'console-rename-note hint');
   note.setAttribute('role', 'status');
-  const save = make(cardDoc, 'button', 'console-rename-save', '保存');
+  const save = make(cardDoc, 'button', 'console-rename-save', t('保存'));
   save.type = 'button';
   save.dataset.action = 'save-console-name';
-  const cancel = make(cardDoc, 'button', 'console-rename-cancel', '取消');
+  const cancel = make(cardDoc, 'button', 'console-rename-cancel', t('取消'));
   cancel.type = 'button';
   cancel.dataset.action = 'cancel-console-name';
   const updateNote = () => {
@@ -91,23 +92,23 @@ export function renderConsoleList(container, {
     const title = make(doc, 'span', 'console-name');
     title.append(make(doc, 'span', 'console-dot'), make(doc, 'span', '', customName ? item.name : item.origin));
     // 名称优先、地址作副标题；未自定义时如实标注按地址显示（fix12 设计稿）。
-    const sub = customName ? item.origin : CONSOLE_NAME_UNSET_HINT;
-    const meta = make(doc, 'span', 'console-meta', `${sub} · ${!item.peerId ? '需要重新绑定' : (item.current ? currentHint : otherHint)}`);
+    const sub = customName ? item.origin : t(CONSOLE_NAME_UNSET_HINT);
+    const meta = make(doc, 'span', 'console-meta', `${sub} · ${!item.peerId ? t('需要重新绑定') : (item.current ? t(currentHint) : t(otherHint))}`);
     pick.append(title, meta);
     if (typeof onSelect === 'function') pick.addEventListener('click', () => onSelect(item.consoleId || item.origin));
     card.append(pick);
     if (typeof onRemove === 'function') {
-      const remove = make(doc, 'button', 'console-remove', '移除');
+      const remove = make(doc, 'button', 'console-remove', t('移除'));
       remove.type = 'button';
       remove.dataset.action = 'remove-console';
-      remove.setAttribute('aria-label', `移除控制台 ${item.name || item.origin}`);
+      remove.setAttribute('aria-label', t('移除控制台 {0}', item.name || item.origin));
       let resetTimer = null;
-      const reset = () => { remove.dataset.confirm = ''; remove.textContent = '移除'; if (resetTimer) clearTimeout(resetTimer); resetTimer = null; };
+      const reset = () => { remove.dataset.confirm = ''; remove.textContent = t('移除'); if (resetTimer) clearTimeout(resetTimer); resetTimer = null; };
       remove.addEventListener('click', event => {
         event.stopPropagation();
         if (remove.dataset.confirm !== '1') {
           remove.dataset.confirm = '1';
-          remove.textContent = '确认移除？';
+          remove.textContent = t('确认移除？');
           resetTimer = setTimeout(reset, 4000);
           return;
         }
@@ -117,10 +118,10 @@ export function renderConsoleList(container, {
       card.append(remove);
     }
     if (typeof onRename === 'function' && !item.nameFromHost) {
-      const rename = make(doc, 'button', 'console-rename', '改名');
+      const rename = make(doc, 'button', 'console-rename', t('改名'));
       rename.type = 'button';
       rename.dataset.action = 'rename-console';
-      rename.setAttribute('aria-label', `给控制台 ${customName ? item.name : item.origin} 改名`);
+      rename.setAttribute('aria-label', t('给控制台 {0} 改名', customName ? item.name : item.origin));
       rename.addEventListener('click', event => {
         event.stopPropagation();
         beginRename(doc, card, pick, item, onRename, onNote);
@@ -139,16 +140,20 @@ export function renderConsoleList(container, {
 function injectConsoleNameField() {
   const card = document.getElementById('bind-card');
   if (!card || document.getElementById('console-custom-name')) return null;
-  const label = make(document, 'label', 'hint', '控制台自定义名称（可选，缺省显示地址）');
+  const label = make(document, 'label', 'hint', t('控制台自定义名称（可选，缺省显示地址）'));
   label.htmlFor = 'console-custom-name';
   const input = make(document, 'input', 'console-custom-name-input');
   input.id = 'console-custom-name';
   input.type = 'text';
   // 不静默截断：允许输入超长，由 parseConsoleName 给就地提示并按地址回落。
-  input.placeholder = '自定义名称（可选，缺省显示地址）';
+  input.placeholder = t('自定义名称（可选，缺省显示地址）');
   input.autocomplete = 'off';
   const note = make(document, 'span', 'console-name-note hint');
   note.setAttribute('role', 'status');
+  onLangChange(() => {
+    label.textContent = t('控制台自定义名称（可选，缺省显示地址）');
+    input.placeholder = t('自定义名称（可选，缺省显示地址）');
+  });
   const baseLabel = card.querySelector('label[for="base-url"]');
   if (baseLabel) {
     card.insertBefore(label, baseLabel);
@@ -166,13 +171,13 @@ function mountConsoleSection(ctx) {
   if (!page || document.getElementById('settings-console')) return;
   const section = make(document, 'section', 'settings-section console-section');
   section.id = 'settings-console';
-  section.setAttribute('aria-label', '当前控制台');
-  const heading = make(document, 'h3', '', '当前控制台');
-  const hint = make(document, 'p', 'hint', '与首屏选择共用同一数据源');
+  section.setAttribute('aria-label', t('当前控制台'));
+  const heading = make(document, 'h3', '', t('当前控制台'));
+  const hint = make(document, 'p', 'hint', t('与首屏选择共用同一数据源'));
   const list = make(document, 'div');
   list.id = 'settings-console-list';
-  const empty = make(document, 'p', 'hint console-empty', '还没有已添加的控制台');
-  const add = make(document, 'button', 'console-add', '＋ 添加控制台');
+  const empty = make(document, 'p', 'hint console-empty', t('还没有已添加的控制台'));
+  const add = make(document, 'button', 'console-add', t('＋ 添加控制台'));
   add.type = 'button';
   add.dataset.action = 'add-console';
   const status = make(document, 'p', 'status error');
@@ -237,6 +242,14 @@ function mountConsoleSection(ctx) {
     add.hidden = !manageable;
     section.dataset.state = items.length ? 'normal' : 'empty';
   };
+  onLangChange(() => {
+    section.setAttribute('aria-label', t('当前控制台'));
+    heading.textContent = t('当前控制台');
+    hint.textContent = t('与首屏选择共用同一数据源');
+    empty.textContent = t('还没有已添加的控制台');
+    add.textContent = t('＋ 添加控制台');
+    render();
+  });
   render();
   consoles().subscribe?.(render);
 }

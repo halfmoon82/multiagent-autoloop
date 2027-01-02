@@ -16,6 +16,7 @@ const { formatTime } = await import('../public/format.mjs');
 const webDag = await import('../public/dag-views.mjs');
 const webArchive = await import('../public/archive-view.mjs');
 const core = await import('../mobile/app/www/pages/core.mjs');
+const mobileI18n = await import('../mobile/app/www/i18n.mjs');
 const ring = await import('../mobile/src/features/dag-ring/index.mjs');
 const webStatus = await import('../public/status-sections.mjs');
 const mobileFilter = await import('../mobile/src/features/project-filter/index.mjs');
@@ -168,6 +169,26 @@ test('串行链：节点数/扇区标签/配色/中心百分比与网页版逐�
   assert.deepEqual(m.selected, w.selected, '默认选中当前节点，与网页一致');
   assert.equal(mobilePercent(el), webPercent(web), '中心总进度% 与节点数相等');
   assert.equal(mobilePercent(el), '78%总进度 · 5 个节点');
+});
+
+test('移动端进度环英文显示固定标签并保留用户节点名称', () => {
+  const previousStorage = globalThis.localStorage;
+  const previousElement = document.documentElement;
+  globalThis.localStorage = { setItem() {} };
+  document.documentElement = {};
+  try {
+    const originalLabels = ringFacts(mobileCard('serial').el).labels;
+    mobileI18n.setLang('en');
+    const { el } = mobileCard('serial');
+    assert.match(mobilePercent(el), /Overall progress · 5 nodes/);
+    assert.deepEqual(ringFacts(el).labels, originalLabels);
+    assert.ok(Object.hasOwn(mobileDetail(el), 'Status'));
+    assert.ok(Object.hasOwn(mobileDetail(el), 'Task summary'));
+  } finally {
+    mobileI18n.setLang('zh');
+    globalThis.localStorage = previousStorage;
+    document.documentElement = previousElement;
+  }
 });
 
 test('串行链：节点详情字段与网页一致（标题/状态/节点内进度/任务摘要/执行 Agent/模型/费用 Token）', () => {

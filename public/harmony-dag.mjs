@@ -4,6 +4,7 @@ import { matchesProject } from './status-sections.mjs';
 import { buildDagView, renderHarmonyDagStage } from './progress-view.mjs';
 import { renderProjectProgress, renderSourceAuditProgress } from './views.mjs';
 import { stableReplace } from './dom-stable.mjs';
+import { t } from './i18n.mjs';
 
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => {
@@ -20,7 +21,7 @@ export function sourceAuditStartedToast(
 ) {
   return harmony
     ? '已启动后台源码优化体检，进度在 DAG 页。'
-    : '已启动后台源码优化体检，进度将直接显示在「项目任务进度」。';
+    : t('已启动后台源码优化体检，进度将直接显示在「项目任务进度」。');
 }
 
 export function createHarmonyDag({ state, isHarmonyShell, onSessionSubpaneSync }) {

@@ -1,0 +1,15 @@
+{
+  "schema": 2,
+  "designId": "2026-12-31-three-client-i18n",
+  "artifacts": [
+    { "path": "docs/2026-12-31-three-client-i18n-design.html", "sha256": "1efc7aa39a73e800ba17a4f65f8c95f7fb709703f2ec0077d5b3ced746916ba2" },
+    { "path": "docs/2026-12-31-i18n-web-comparison.pdf", "sha256": "998e5bc2caf8ef2c605f6d4ad6c078df2f743dd9d51af37a4a2e1d7733bf6a3f" },
+    { "path": "docs/2026-12-31-i18n-mac-comparison.pdf", "sha256": "b310dae567958bf7aaeec50272a7606c736fd5e7bf91d5d4a68411eb2ad9af90" },
+    { "path": "docs/2026-12-31-i18n-apk-comparison.pdf", "sha256": "1bba886c6748b34b9afafe1d5915da55263e5334f076305a850558de0785e4f4" }
+  ],
+  "surfaces": [
+    { "id": "web", "route": "网页控制台", "change": "modify", "comparisonPath": "docs/2026-12-31-three-client-i18n-design.html", "viewports": ["1440x900", "768x1024", "390x844"], "states": ["zh", "en"], "interactions": ["switch-language", "reload"], "referencePaths": ["docs/2026-12-31-three-client-i18n-design.html", "docs/2026-12-31-i18n-web-comparison.pdf"] },
+    { "id": "mac", "route": "Mac 桌面壳及内嵌控制台", "change": "modify", "comparisonPath": "docs/2026-12-31-three-client-i18n-design.html", "viewports": ["1440x900"], "states": ["zh", "en"], "interactions": ["switch-language", "reload"], "referencePaths": ["docs/2026-12-31-three-client-i18n-design.html", "docs/2026-12-31-i18n-mac-comparison.pdf"] },
+    { "id": "apk", "route": "Android APK", "change": "modify", "comparisonPath": "docs/2026-12-31-three-client-i18n-design.html", "viewports": ["390x844"], "states": ["zh", "en"], "interactions": ["switch-language", "reload"], "referencePaths": ["docs/2026-12-31-three-client-i18n-design.html", "docs/2026-12-31-i18n-apk-comparison.pdf"] }
+  ]
+}

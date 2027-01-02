@@ -21,7 +21,7 @@ export function renderMarkdown(text) {
         const url = token.slice(token.indexOf('(') + 1, -1);
         if (/^(https?:|mailto:|#)/i.test(url) || !/^[a-z][a-z0-9+.-]*:/i.test(url)) {
           const link = el('a', '', label); link.href = url; link.target = '_blank'; link.rel = 'noreferrer'; parent.append(link);
-        } else parent.append(document.createTextNode(`${label}（${url}）`));
+        } else parent.append(document.createTextNode(`${label}（${url}）`)); // i18n-ignore: preserve user Markdown text and punctuation
       }
       last = match.index + token.length;
     }

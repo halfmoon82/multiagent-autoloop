@@ -163,6 +163,11 @@ try {
   // 2. 打开「管理项目」→「扫描本地项目」→「全选」→「一键导入 NoMoTo（已选 2 个）」→ 模拟部分接线失败后点「补齐规则接线」
   await page.locator('#manage-projects-entry').click();
   await page.locator('#project-manage-dialog').waitFor({ state: 'visible' });
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+  await page.waitForFunction(() => document.querySelector('#project-manage-dialog')?.textContent.includes('Registered projects'), null, { timeout: 3000 });
+  assert.match(await page.locator('#project-manage-subtitle').textContent(), /local files.*Git.*remote/i);
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
+  await page.waitForFunction(() => document.querySelector('#project-manage-dialog')?.textContent.includes('已登记项目'));
   const listViewText = await page.locator('#project-manage-dialog').innerText();
   assert.match(listViewText, /已登记项目/);
   assert.match(listViewText, /扫描本地项目/);
@@ -214,13 +219,15 @@ try {
 
   // 点「补齐规则接线」（retryWiring: true）：远端 gh 调用严格为 0，规则补齐后提示成功且按钮消失
   failWiringFor = null;
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
   await page.evaluate(() => {
     document.querySelector('#project-manage-dialog [data-action="pm-retry-wiring"]')?.click();
   });
   await page.waitForFunction(() => {
     const dlg = document.getElementById('project-manage-dialog');
-    return dlg && !dlg.querySelector('[data-action="pm-retry-wiring"]') && dlg.innerText.includes('已补齐');
-  });
+    return dlg && !dlg.querySelector('[data-action="pm-retry-wiring"]') && dlg.innerText.includes('rules are now configured');
+  }, null, { timeout: 5000 });
+  await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
   assert.equal(ghCalls, 0, '补齐规则接线期间远端 gh 调用次数必须严格为 0');
   const savedRulesAfterWire = JSON.parse(readFileSync(rulesFile, 'utf8')).rules;
   assert.equal(savedRulesAfterWire.some(r => r.when?.types?.includes('dag.home-dev-tool.dev')), true, '补接线后必须生成新项目 DAG 规则');

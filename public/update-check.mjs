@@ -2,6 +2,8 @@
 // 视图模型是纯函数（便于脱离 DOM 测试）；渲染只用 textContent，不拼不可信 HTML（release 说明来自外部）。
 // 完整保留「交给会话处理」主入口（控制台更新 + Hub 中台更新），预填无串链分步命令并保持主工作区常驻 main。
 
+import { t, onLangChange } from './i18n.mjs';
+
 export const UPDATE_REPO = 'halfmoon82/nomoto';
 export const LEGACY_UPDATE_REPO = 'halfmoon82/multiagent-autoloop';
 export const OSS_ORIGIN = 'https://nomoto.socialmore.net';
@@ -27,7 +29,7 @@ function sanitizeAllowedUrl(rawUrl, fallback = '') {
 
 /** 更新命令只由校验过的 tag 拼出：按行分步单条执行、不含串链符，保持主工作区常驻 main（不切游离 HEAD）；使用更名前后均可解析/重定向的旧仓库地址。 */
 export function updateCommand(tag) {
-  if (!TAG_RE.test(String(tag))) throw new TypeError(`不是合法的控制台 tag：${tag}`);
+  if (!TAG_RE.test(String(tag))) throw new TypeError(t('不是合法的控制台 tag：{0}', tag));
   return [
     `git fetch https://github.com/${LEGACY_UPDATE_REPO}.git main --tags`,
     'git checkout main',
@@ -58,7 +60,7 @@ export function handoffPrompt({ tag, releaseUrl, notes, source, tarballUrl, sha2
       : ['【归档包部署目录】若当前运行目录非 Git 仓库，请从上方发布说明页下载对应版本发行归档包并核对 SHA-256 通过后再覆盖文件。']),
     '更新后单独运行 npm test 核验；重启前先向我确认，征得同意后再执行安全重启并汇报版本与结果。',
   ];
-  if (notes) lines.push('', '更新说明（摘自 release）：', String(notes).slice(0, 600));
+  if (notes) lines.push('', t('更新说明（摘自 release）：'), String(notes).slice(0, 600));
   return lines.join('\n');
 }
 
@@ -73,32 +75,32 @@ function formatSourceLabel(result) {
   const source = result?.source === 'oss' ? 'oss' : 'github';
   const ghOrigin = sanitizeAllowedUrl(result?.sourceUrl, `https://github.com/${LEGACY_UPDATE_REPO}`);
   if (source === 'oss') {
-    return `${OSS_ORIGIN}/（国内默认 OSS，备用 ${LEGACY_UPDATE_REPO}）`;
+    return t('{0}/（国内默认 OSS，备用 {1}）', OSS_ORIGIN, LEGACY_UPDATE_REPO);
   }
   if (result?.fallbackUsed) {
-    return `${ghOrigin}（首选源不可达，已自动回退 GitHub 备用源）`;
+    return t('{0}（首选源不可达，已自动回退 GitHub 备用源）', ghOrigin);
   }
-  return `${ghOrigin}（GitHub Releases，备用 nomoto.socialmore.net）`;
+  return t('{0}（GitHub Releases，备用 nomoto.socialmore.net）', ghOrigin);
 }
 
 /** 把接口返回转成界面状态：{ tone: 'ok'|'new'|'err'|'idle', badge, title, ... } */
 export function updateView(result) {
-  if (!result || typeof result !== 'object') return { tone: 'err', badge: '检查失败', title: '检查更新失败，请重试。' };
+  if (!result || typeof result !== 'object') return { tone: 'err', badge: t('检查失败'), title: t('检查更新失败，请重试。') };
   const source = result.source === 'oss' ? 'oss' : 'github';
   const sourceLabel = formatSourceLabel(result);
   const switchSource = source === 'oss' ? 'github' : 'oss';
-  const switchLabel = source === 'oss' ? '切至 GitHub 源' : '重试 OSS 源';
+  const switchLabel = source === 'oss' ? t('切至 GitHub 源') : t('重试 OSS 源');
   if (result.status === 'up-to-date') {
-    return { tone: 'ok', badge: '已是最新', title: `当前 v${result.current} 已是最新版本。`, source, sourceLabel, switchSource, switchLabel };
+    return { tone: 'ok', badge: t('已是最新'), title: t('当前 v{0} 已是最新版本。', result.current), source, sourceLabel, switchSource, switchLabel };
   }
   if (result.status === 'no-release') {
-    return { tone: 'ok', badge: '无发布', title: `当前还没有控制台的正式 release（当前 v${result.current}）。`, source, sourceLabel, switchSource, switchLabel };
+    return { tone: 'ok', badge: t('无发布'), title: t('当前还没有控制台的正式 release（当前 v{0}）。', result.current), source, sourceLabel, switchSource, switchLabel };
   }
   if (result.status === 'update-available') {
     return {
       tone: 'new',
-      badge: '有新版本',
-      title: `发现新版本 ${result.tag}（当前 v${result.current}）。`,
+      badge: t('有新版本'),
+      title: t('发现新版本 {0}（当前 v{1}）。', result.tag, result.current),
       notes: result.notes || '',
       tag: result.tag,
       releaseUrl: sanitizeAllowedUrl(result.releaseUrl, `https://github.com/${LEGACY_UPDATE_REPO}/releases/tag/${result.tag}`),
@@ -113,7 +115,7 @@ export function updateView(result) {
       command: updateCommand(result.tag),
     };
   }
-  return { tone: 'err', badge: '检查失败', title: result.message || '检查更新失败，请重试。', retry: true, switchSource, switchLabel };
+  return { tone: 'err', badge: t('检查失败'), title: result.message || (result.connectionError ? t('无法连接控制台，请重试。') : t('检查更新失败，请重试。')), retry: true, switchSource, switchLabel };
 }
 
 const make = (tag, className, text) => {
@@ -133,13 +135,13 @@ export function mountUpdateCheck({ api, host, button, badge, onHandoff, copy = t
     host.className = `update-result show ${view.tone}`;
     const nodes = [make('p', 'update-title', view.title)];
     if (view.sourceLabel) {
-      nodes.push(make('p', 'subtle update-source', `实际检查源：${view.sourceLabel}`));
+      nodes.push(make('p', 'subtle update-source', t('实际检查源：{0}', view.sourceLabel)));
     }
     if (view.tone === 'new') {
       if (view.notes) nodes.push(make('pre', 'update-notes', view.notes));
-      nodes.push(make('pre', 'update-command', `${view.command}\n然后经确认后重启控制台服务`));
+      nodes.push(make('pre', 'update-command', `${view.command}\n${t('然后经确认后重启控制台服务')}`));
       const actions = make('div', 'update-actions');
-      const handoff = make('button', 'button primary', '交给会话处理');
+      const handoff = make('button', 'button primary', t('交给会话处理'));
       handoff.type = 'button';
       handoff.addEventListener('click', () => onHandoff?.({
         tag: view.tag,
@@ -150,23 +152,23 @@ export function mountUpdateCheck({ api, host, button, badge, onHandoff, copy = t
         tarballUrl: view.tarballUrl,
         sha256Url: view.sha256Url,
       }));
-      const copyButton = make('button', 'button secondary', '复制更新命令');
+      const copyButton = make('button', 'button secondary', t('复制更新命令'));
       copyButton.type = 'button';
       copyButton.addEventListener('click', async () => {
-        try { await copy(view.command); copyButton.textContent = '已复制'; }
-        catch { copyButton.textContent = '复制失败，请手动选择命令'; }
+        try { await copy(view.command); copyButton.textContent = t('已复制'); }
+        catch { copyButton.textContent = t('复制失败，请手动选择命令'); }
       });
-      const link = make('a', 'button secondary', '查看 release');
+      const link = make('a', 'button secondary', t('查看 release'));
       link.href = view.releaseUrl; link.target = '_blank'; link.rel = 'noopener noreferrer';
-      const switchBtn = make('button', 'button secondary', view.switchLabel || '切至 GitHub 源');
+      const switchBtn = make('button', 'button secondary', view.switchLabel || t('切至 GitHub 源'));
       switchBtn.type = 'button';
       switchBtn.addEventListener('click', () => { void run(view.switchSource); });
       actions.append(handoff, copyButton, link, switchBtn);
       nodes.push(actions);
-      nodes.push(make('p', 'subtle', '控制台不能替换自己：可点「交给会话处理」打开新建会话对话框，预选本项目与普通会话并预填无串链分步命令（保持主工作区常驻 main），由你点「创建会话」才真正开始；重启服务前会话仍会先征得你的同意。'));
+      nodes.push(make('p', 'subtle', t('控制台不能替换自己：可点「交给会话处理」打开新建会话对话框，预选本项目与普通会话并预填无串链分步命令（保持主工作区常驻 main），由你点「创建会话」才真正开始；重启服务前会话仍会先征得你的同意。')));
     } else if (view.retry) {
       const actions = make('div', 'update-actions');
-      const retry = make('button', 'button secondary', '重试');
+      const retry = make('button', 'button secondary', t('重试'));
       retry.type = 'button';
       retry.addEventListener('click', () => { void run(); });
       actions.append(retry);
@@ -182,21 +184,23 @@ export function mountUpdateCheck({ api, host, button, badge, onHandoff, copy = t
   };
   async function run(preferredSource) {
     if (busy) return;
-    busy = true; button.disabled = true; button.textContent = '检查中…';
+    busy = true; button.disabled = true; button.textContent = t('检查中…');
     const pathUrl = preferredSource === 'oss' || preferredSource === 'github'
       ? `/api/update-check?source=${encodeURIComponent(preferredSource)}`
       : '/api/update-check';
-    try { paint(updateView(await api(pathUrl))); }
-    catch { paint(updateView({ status: 'error', message: '无法连接控制台，请重试。' })); }
-    finally { busy = false; button.disabled = false; button.textContent = '检查更新'; }
+    try { last = await api(pathUrl); paint(updateView(last)); }
+    catch { last = { status: 'error', connectionError: true }; paint(updateView(last)); }
+    finally { busy = false; button.disabled = false; button.textContent = t('检查更新'); }
   }
+  let last = null;
+  onLangChange(() => { if (last) paint(updateView(last)); button.textContent = busy ? t('检查中…') : t('检查更新'); });
   button.addEventListener('click', () => { void run(); });
   return { run };
 }
 
 export function hubHandoffPrompt({ current, tag } = {}) {
-  const version = /^\d+\.\d+\.\d+$/.test(String(current || '')) ? `v${current}` : '未确定';
-  const target = TAG_RE.test(String(tag || '')) ? tag : '待核实';
+  const version = /^\d+\.\d+\.\d+$/.test(String(current || '')) ? `v${current}` : t('未确定');
+  const target = TAG_RE.test(String(tag || '')) ? tag : t('待核实');
   return [
     `请检查并处理 Hub 中台更新。本机版本：${version}；上游目标：${target}。`,
     '先核对安装来源、本地修改和上游变更，检查控制台插件、规则与所有现有接线的兼容性（每步命令单独执行，不串链）。',
@@ -208,33 +212,39 @@ export function hubHandoffPrompt({ current, tag } = {}) {
 export function mountHubUpdateCheck({ api, host, button, badge, onHandoff } = {}) {
   let busy = false;
   async function run() {
-    if (busy) return; busy = true; button.disabled = true; button.textContent = '检查中…';
+    if (busy) return; busy = true; button.disabled = true; button.textContent = t('检查中…');
     let result;
     try { result = await api('/api/hub-update-check'); }
-    catch { result = { status: 'error', message: '无法连接控制台，请稍后重试。' }; }
+    catch { result = { status: 'error', connectionError: true }; }
+    lastHub = result; draw(result);
+  }
+  let lastHub = null;
+  onLangChange(() => { if (lastHub) draw(lastHub); else if (!busy) button.textContent = t('检查更新'); });
+  function draw(result) {
     const isNew = result.status === 'update-available';
     const isLatest = result.status === 'up-to-date';
     const unknown = result.status === 'unknown';
     const tone = isNew ? 'new' : isLatest ? 'ok' : 'err';
-    badge.className = `status ${tone}`; badge.textContent = isNew ? '有新版本' : isLatest ? '已是最新' : unknown ? '无法确定' : '检查失败';
+    badge.className = `status ${tone}`; badge.textContent = isNew ? t('有新版本') : isLatest ? t('已是最新') : unknown ? t('无法确定') : t('检查失败');
     host.className = `update-result show ${tone}`;
-    const patchNote = Number(result.localCommits) > 0 ? `（含 ${result.localCommits} 个本地补丁提交${result.headShort ? ' ' + result.headShort : ''}）` : '';
-    const title = isNew ? `发现 Hub 新版本 ${result.tag}（当前 v${result.current}${patchNote}）。` : isLatest ? `当前 v${result.current}${patchNote} 已是最新。` : result.message || '检查失败，请重试。';
+    const patchNote = Number(result.localCommits) > 0 ? t('（含 {0} 个本地补丁提交{1}）', result.localCommits, result.headShort ? ' ' + result.headShort : '') : '';
+    const current = `${result.current}${patchNote}`;
+    const title = isNew ? t('发现 Hub 新版本 {0}（当前 v{1}）。', result.tag, current) : isLatest ? t('当前 v{0} 已是最新。', current) : result.connectionError ? t('无法连接控制台，请稍后重试。') : result.message || t('检查失败，请重试。');
     const nodes = [make('p', 'update-title', title)];
     if (isNew || unknown) {
       if (isNew && result.notes) nodes.push(make('pre', 'update-notes', result.notes));
       const actions = make('div', 'update-actions');
-      const handoff = make('button', 'button primary', isNew ? '交给会话处理' : '交给会话检查');
+      const handoff = make('button', 'button primary', isNew ? t('交给会话处理') : t('交给会话检查'));
       handoff.type = 'button'; handoff.addEventListener('click', () => onHandoff?.(result)); actions.append(handoff);
       if (isNew && /^v\d+\.\d+\.\d+$/.test(String(result.tag))) {
-        const link = make('a', 'button secondary', '查看上游发布');
+        const link = make('a', 'button secondary', t('查看上游发布'));
         link.href = `https://github.com/KKKKhazix/agent-autoloop/releases/tag/${result.tag}`; link.target = '_blank'; link.rel = 'noopener noreferrer'; actions.append(link);
       }
-      nodes.push(actions, make('p', 'subtle', '打开新建会话并预填说明；创建会话后才开始处理。'));
+      nodes.push(actions, make('p', 'subtle', t('打开新建会话并预填说明；创建会话后才开始处理。')));
     } else if (!isLatest) {
-      const retry = make('button', 'button secondary', '重试'); retry.type = 'button'; retry.addEventListener('click', () => { void run(); }); nodes.push(retry);
+      const retry = make('button', 'button secondary', t('重试')); retry.type = 'button'; retry.addEventListener('click', () => { void run(); }); nodes.push(retry);
     }
-    host.replaceChildren(...nodes); busy = false; button.disabled = false; button.textContent = '检查更新';
+    host.replaceChildren(...nodes); busy = false; button.disabled = false; button.textContent = t('检查更新');
   }
   button.addEventListener('click', () => { void run(); }); return { run };
 }

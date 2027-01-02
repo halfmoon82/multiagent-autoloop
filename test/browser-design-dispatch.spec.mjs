@@ -428,6 +428,9 @@ try {
   assert.equal(mobileGray.disabled, true);
   assert.equal(mobileGray.color, 'grey');
   assert.equal(mobileGray.text, '派发调度会话');
+  await mobilePage.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en')); // atomic-ok: mobilePage is a Page
+  assert.equal(await mobilePage.locator('.sessions-detail-actions [data-action="dispatch-plan"]').textContent(), 'Dispatch to scheduling session');
+  await mobilePage.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh')); // atomic-ok: mobilePage is a Page
   assert.match(mobileGray.banner, /^还不能派发：/);
 
   // Confirm mobile plan -> turns green on poll
@@ -451,6 +454,9 @@ try {
   assert.equal(mobileFail.disabled, false);
   assert.equal(mobileFail.color, 'green');
   assert.match(mobileFail.banner, /没派出去：.*手机端投递失败测试/);
+  await mobilePage.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en')); // atomic-ok: mobilePage is a Page
+  assert.match(await mobilePage.locator('.sessions-detail-actions [data-dispatch-banner="sess-design-mobile"]').textContent(), /Dispatch failed:.*手机端投递失败测试/);
+  await mobilePage.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh')); // atomic-ok: mobilePage is a Page
 
   // Mobile retry succeeds -> dispatched + jump link works
   await mobilePage.locator('.sessions-detail-actions [data-action="dispatch-plan"]').click();
@@ -464,6 +470,9 @@ try {
   assert.equal(mobileDispatched.text, '已派发');
   assert.equal(mobileDispatched.disabled, true);
   assert.equal(mobileDispatched.hasJump, true);
+  await mobilePage.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en')); // atomic-ok: mobilePage is a Page
+  assert.match(await mobilePage.locator('.sessions-detail-actions [data-dispatch-banner="sess-design-mobile"]').textContent(), /sent to scheduling session.*demo-project 调度.*Open scheduling session/);
+  await mobilePage.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh')); // atomic-ok: mobilePage is a Page
 
   await mobilePage.locator('.sessions-detail-actions [data-action="open-dispatched-session"]').click();
   await mobilePage.waitForFunction(() => document.querySelector('.sessions-detail-title')?.textContent?.includes('demo-project 调度'));

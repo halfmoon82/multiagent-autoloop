@@ -4,7 +4,7 @@
 // 环内波次节点/槽位/费用/证据/节点详情全部来自服务端真实字段；DAG 数据缺失给明确空态，
 // 绝不用串行链条替代。不碰 DOM、不依赖 Node 内置模块、不拼接 HTML 字符串。
 import { collection, projectName, dagStatusLabel } from '../../core/contract.mjs';
-import { RING_MISSING_REASON, RING_NO_TASKS_REASON, CONTRACT_ROWS, taskIdOf } from './contract.mjs';
+import { RING_MISSING_REASON, RING_NO_TASKS_REASON, RING_ONLY_ARCHIVED_REASON, CONTRACT_ROWS, taskIdOf } from './contract.mjs';
 
 const array = value => (Array.isArray(value) ? value : []);
 const object = value => (value && typeof value === 'object' && !Array.isArray(value) ? value : {});
@@ -64,7 +64,7 @@ export function buildDagRingView(snapshot) {
   const items = all.filter(item => !ARCHIVED_STATUSES.has(item.status));
   const archived = all.filter(item => ARCHIVED_STATUSES.has(item.status));
   const reason = available
-    ? (items.length || !archived.length ? RING_NO_TASKS_REASON : '暂无进行中的 DAG 任务环（已完结的收在下方「已归档」）')
+    ? (items.length || !archived.length ? RING_NO_TASKS_REASON : RING_ONLY_ARCHIVED_REASON)
     : (error || RING_MISSING_REASON);
   return { rings: collection(items, reason, { archived }), selectedId: null, selected: null, available, error };
 }
@@ -146,6 +146,7 @@ export function buildNodeDetailView(node) {
     agent: text(source.agent),
     model: text(source.model),
     usageText: text(source.usageText),
+    usage: source.usage && typeof source.usage === 'object' ? source.usage : null,
     summary: text(source.summary),
     contract: contractRows,
     evidence,

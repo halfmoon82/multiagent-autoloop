@@ -275,6 +275,16 @@ test('notify-banner：网页实时通知横幅副标题同步输出会话类型�
   assert.equal(routeFromNotificationClick(win, event), true);
 });
 
+test('网页通知英文类型标签不翻译用户控制台和项目名', async () => {
+  const { setLang } = await import('../public/i18n.mjs');
+  const storage = globalThis.localStorage;
+  globalThis.localStorage = { setItem() {} };
+  try {
+    setLang('en');
+    assert.equal(formatWebNotificationSubtitle({ kind: 'session-reply', consoleName: '书房控制台', project: '设计', sessionType: 'design' }), '书房控制台 · 设计 · [Design]');
+  } finally { setLang('zh'); globalThis.localStorage = storage; }
+});
+
 test('设计基线 verifier（session-reply-kind-badge）实现核对全部通过', async t => {
   const { loadDesignManifest } = await import('../src/design-baseline.mjs');
   const { verify } = await import('../docs/design/2026-12-11-scheduling-reliability/verifiers/scheduling-reliability.verify.mjs');

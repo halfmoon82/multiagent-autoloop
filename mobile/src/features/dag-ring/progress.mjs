@@ -62,7 +62,7 @@ export function buildSerialRingView(chain, { usageText = UNKNOWN_USAGE, executor
       summary: text(node.summary) || '暂无任务摘要：节点推进后由开发/审阅上报一句话进展。',
       agent: executor?.agent || '未上报',
       model: executor?.model || (node.id === currentId ? '模型待选择' : '未上报'),
-      usageText: serialNodeUsage(executor),
+      usageText: serialNodeUsage(executor), serialRound: executor ? { running: executor.running, usage: reported(executor.usage) ? sumUsage([{ usage: executor.usage }]) : null } : null,
       part: text(node.part), percent: Number(node.percent) || 0, prUrl: text(node.prUrl),
       color: segmentColor(status.kind, null),
       completion: completionOf(status.kind),
@@ -77,6 +77,7 @@ export function buildSerialRingView(chain, { usageText = UNKNOWN_USAGE, executor
     subtitle: `${nodes.length} 个节点 · 按执行顺序排列${current ? ` · 当前 ${current.title}` : ''}${createdAt && formatDateTime(createdAt) ? ` · 创建于 ${formatDateTime(createdAt)}` : ''}`,
     percent: Math.round(Number(source.percent) || 0), segmentNote: '同一色相 · 深浅 = 状态',
     nodes, currentId: current?.id || '', usageText, createdAt,
+    serialDetails: { count: nodes.length, current: current?.title || '', created: createdAt ? formatDateTime(createdAt) : '' },
   };
 }
 
@@ -115,6 +116,7 @@ export function buildDagRunRingView(run) {
       summary: gatedNodeSummary(state, source.summary, gateReason),
       agent: text(source.agent) || '未上报', model: text(source.model) || '未上报',
       usageText: text(source.usageText) || UNKNOWN_USAGE,
+      usage: source.usage && typeof source.usage === 'object' ? source.usage : null,
       part: '', percent: null, prUrl: text(source.prUrl),
       slot: source.slot ?? null, branch: text(source.branch),
       color: segmentColor(kind, wave), completion: completionOf(kind),
@@ -135,6 +137,7 @@ export function buildDagRunRingView(run) {
     percent: Number.isFinite(object(ring.ring).percent) ? ring.ring.percent : 0,
     segmentNote: '颜色 = 波次 · 深浅 = 完成度',
     nodes, currentId: '', createdAt,
+    i18nDetails: { name: planId || runId, nodeCount: nodes.length, currentWave, totalWaves, created: createdAt ? formatDateTime(createdAt) : '', usage: runSummary.usage || null, usageText: text(runSummary.usageText) || UNKNOWN_USAGE, slotsUsed, quarantined: quarantined.length },
     usageText: `本次运行 · ${text(runSummary.usageText) || UNKNOWN_USAGE}`,
     capacityNote: `${slotsUsed}/5 路占用${quarantined.length ? `（另有 ${quarantined.length} 个隔离槽位仍占名额）` : ''} · 只有 PR 合并后下游才启动。`,
     emptyReason: ring.empty ? text(ring.emptyReason) || 'DAG 节点数据缺失' : '',
@@ -180,6 +183,7 @@ export function buildAggregatedDagRingView(view) {
     // 在途 → 阻塞/等待人工决策 → 等待到期 → 未开始（#471 口径）。服务端 extra.current 取「首个非完成节点」，
     // 在「未开始 在前、等待态 在后」的 run 上会把未开始冒充当前节点，主人就又看到「未开始」——不采信。
     nodes, currentId: '', createdAt,
+    i18nDetails: { name: planId || runId, nodeCount: nodes.length, currentWave: Number(extra.currentWave) || 0, totalWaves: Number(extra.totalWaves) || 0, created: createdAt ? formatDateTime(createdAt) : '', usage: null, usageText: UNKNOWN_USAGE, slotsUsed: null, quarantined: 0 },
     usageText: `本次运行 · ${UNKNOWN_USAGE}`, capacityNote: '', emptyReason: '',
   };
 }
@@ -231,15 +235,15 @@ function countsChips(project, { rules, lines, cards, projectUsage }) {
   const cost = typeof found?.today?.cost === 'number' ? `$${found.today.cost.toFixed(2)}` : '未上报';
   const official = typeof found?.today?.officialCost === 'number' ? ` · 官价估算 $${found.today.officialCost.toFixed(2)}` : '';
   return [
-    { id: 'waiting', text: `等待重试 ${activity.waiting}` },
-    { id: 'done-today', text: `今日完成 ${activity.doneToday}` },
-    { id: 'cards', text: `待您处理 ${cardsHere} 张` },
-    { id: 'cost-today', text: `今日费用 ${billingLabel(found?.today) || cost + official}` },
+    { id: 'waiting', text: `等待重试 ${activity.waiting}`, template: '等待重试 {0}', args: [activity.waiting] },
+    { id: 'done-today', text: `今日完成 ${activity.doneToday}`, template: '今日完成 {0}', args: [activity.doneToday] },
+    { id: 'cards', text: `待您处理 ${cardsHere} 张`, template: '待您处理 {0} 张', args: [cardsHere] },
+    { id: 'cost-today', text: `今日费用 ${billingLabel(found?.today) || cost + official}`, todayUsage: found?.today || null },
   ];
 }
 
 function projectUsageChips(project, projectUsage, loadError) {
-  if (loadError) return [{ id: 'project-usage-error', text: '项目用量读取失败，请刷新重试' }];
+  if (loadError) return [{ id: 'project-usage-error', text: '项目用量读取失败，请刷新重试', template: '项目用量读取失败，请刷新重试', args: [] }];
   const key = projectName(project);
   const found = array(projectUsage).find(item => projectName(item?.key || item?.project) === key);
   return [
@@ -355,14 +359,15 @@ export function buildProjectProgress(snapshot, { filter = '' } = {}) {
   const chains = latestChainsByProject(allChains);
   const serialCards = chains.map(chain => {
     const executors = chainNodeExecutors(chain, rules, runs, allChains, models, agentNames, adapters);
-    const usageText = chainUsageText(chainUsage(chain, rules, lines, allChains));
+    const totalUsage = chainUsage(chain, rules, lines, allChains);
+    const usageText = chainUsageText(totalUsage);
     const view = buildSerialRingView(chain, { usageText, executors });
     const chips = chipsFor(view.project);
     const created = view.createdAt && formatDateTime(view.createdAt);
     return {
       ...view,
       defaultId: defaultNodeId(view),
-      chips: [...chips.counts, { id: 'chain-usage', text: usageText }, ...(created ? [{ id: 'chain-created', text: `创建于 ${created}` }] : [])],
+      chips: [...chips.counts, { id: 'chain-usage', text: usageText, chainUsage: totalUsage }, ...(created ? [{ id: 'chain-created', text: `创建于 ${created}`, template: '创建于 {0}', args: [created] }] : [])],
       projectChips: chips.project,
     };
   }).filter(card => card.runId && card.nodes.length);

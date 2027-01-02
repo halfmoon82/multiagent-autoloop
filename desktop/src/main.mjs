@@ -3,6 +3,7 @@
 // - 每个分区加载随包设备界面，设备令牌只在主进程转发给绑定的控制台
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { translateFor } from '../../mobile/src/core/i18n.mjs';
 // - 关窗口自动常驻 macOS 顶部菜单栏（官方透明单色图标 old-Tr.png）持续监听并发送 5 类多行原生通知
 // - 彻底退出（Cmd+Q / before-quit）立即停推；解绑立即撤销本地访问、清除分区存储并停发该台通知
 import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
@@ -399,6 +400,7 @@ export function createTabManager({
   isOverlayOpen = null,
   onWillDownload = null,
   getNotificationPermission = null,
+  getLanguage = null,
   onRouteNotice = null,
   canAccess = () => true,
   getFontScale = () => 1,
@@ -614,6 +616,9 @@ export function createTabManager({
       tab.hasLoaded = true;
       if (typeof getNotificationPermission === 'function' && !tab.view.webContents?.isDestroyed?.()) {
         tab.view.webContents?.send?.('desktop:notification-permission', getNotificationPermission());
+      }
+      if (typeof getLanguage === 'function' && !tab.view.webContents?.isDestroyed?.()) {
+        tab.view.webContents?.send?.('desktop:language', getLanguage());
       }
       if (health.status !== 'revoked') {
         clearOffline(consoleId);
@@ -918,6 +923,13 @@ export function createTabManager({
     }
   }
 
+  function broadcastLanguage(language) {
+    if (language !== 'zh' && language !== 'en') return;
+    for (const tab of tabs.values()) {
+      if (!tab.view.webContents?.isDestroyed?.()) tab.view.webContents?.send?.('desktop:language', language);
+    }
+  }
+
   function getUiMode() {
     if (!canAccess()) return 'locked';
     if (startupGuideNeeded()) return 'startup-guide';
@@ -959,6 +971,7 @@ export function createTabManager({
     setUnreadCount,
     dispatchNotificationRoute,
     broadcastNotificationPermission,
+    broadcastLanguage,
     syncVisibilityAndBounds,
     getUiMode,
     setZoomFactor(factor) {
@@ -2111,6 +2124,7 @@ export function createDesktopApp({
       mainWindow.webContents?.send?.('desktop:state-changed', snapshot);
     }
     tabManager.broadcastNotificationPermission(snapshot.notificationPermission);
+    tabManager.broadcastLanguage(snapshot.settings.language);
     updateTrayMenu(snapshot);
   };
 
@@ -2151,6 +2165,7 @@ export function createDesktopApp({
     startupGuideNeeded: () => !guideHandledInSession && !bindingStore.getSettings().startupLockEnabled
       && String(bindingStore.getSettings().startupLockPromptedVersion || '') !== String(readDesktopVersion() || ''),
     getFontScale: () => bindingStore.getSettings().fontScale || 1,
+    getLanguage: () => bindingStore.getSettings().language,
     onChange: pushStateToRenderer,
     onRouteNotice: handleNotificationRouteNotice,
     onRevoked: async consoleId => {
@@ -2174,6 +2189,7 @@ export function createDesktopApp({
     getNotificationPermission: () => notifier?.getNotificationPermission?.() || 'unknown',
   });
   downloadManager = createDownloadManager({
+    getLanguage: () => bindingStore.getSettings().language,
     canResume: consoleId => canUseApp() && Boolean(consoleId && bindingStore.isBound(consoleId)),
     getDownloadsDir: () => (typeof electron.app?.getPath === 'function' ? electron.app.getPath('downloads') : null),
     storePath: resolvedLogDir ? path.join(resolvedLogDir, 'downloads.json') : null,
@@ -2295,19 +2311,20 @@ export function createDesktopApp({
 
   function updateTrayMenu(snapshot = getStateSnapshot()) {
     if (!tray || tray.destroyed) return;
+    const tr = (key, ...args) => translateFor(snapshot.settings.language, key, ...args);
     const unread = notifier.listUnread();
     const totalUnread = unread.reduce((sum, item) => sum + item.count, 0);
     tray.setTitle?.(totalUnread > 0 ? `● ${totalUnread}` : '');
-    tray.setToolTip?.('NoMoTo 桌面端 · 关闭窗口后仍常驻菜单栏持续收通知');
+    tray.setToolTip?.(tr('NoMoTo 桌面端 · 关闭窗口后仍常驻菜单栏持续收通知'));
     const permInfo = describeNotificationPermission(
       snapshot.notificationPermission,
       snapshot.notificationPermissionDetail,
     );
     const consoleItems = snapshot.uiMode === 'locked'
-      ? [{ label: '解锁 NoMoTo', click: () => { revealWindow(); void unlock(); } }]
+      ? [{ label: tr('解锁 NoMoTo'), click: () => { revealWindow(); void unlock(); } }]
       : snapshot.consoles.length
       ? snapshot.consoles.map(item => ({
-          label: `${item.alert ? '○' : '●'} ${item.name}${item.unreadCount > 0 ? `（${item.unreadCount} 项待处理）` : item.alert ? '（断线重连中）' : ''}`,
+          label: `${item.alert ? '○' : '●'} ${item.name}${item.unreadCount > 0 ? tr('（{0} 项待处理）', item.unreadCount) : item.alert ? tr('（断线重连中）') : ''}`,
           click: () => {
             if (!bindingStore.isBound(item.id)) return;
             revealWindow();
@@ -2315,37 +2332,37 @@ export function createDesktopApp({
             if (item.status === 'offline') void tabManager.reconnectTab(item.id);
           },
         }))
-      : [{ label: '尚未绑定控制台（点击绑定）', click: () => { revealWindow(); } }];
+      : [{ label: tr('尚未绑定控制台（点击绑定）'), click: () => { revealWindow(); } }];
 
     const template = [
       ...(totalUnread > 0 ? [
         ...unread.map(item => ({
           label: snapshot.uiMode === 'locked'
-            ? `${item.count} · 未读通知`
+            ? tr('{0} · 未读通知', item.count)
             : [item.count, item.consoleName, item.projectLabel, item.targetLabel].filter(Boolean).join(' · '),
           click: () => { void notifier.openUnread(item); },
         })),
-        { label: '全部标为已读', enabled: snapshot.uiMode !== 'locked', click: () => {
+        { label: tr('全部标为已读'), enabled: snapshot.uiMode !== 'locked', click: () => {
           if (canUseApp()) notifier.clearAllUnread();
         } },
-      ] : [{ label: '当前无未读通知', enabled: false }]),
+      ] : [{ label: tr('当前无未读通知'), enabled: false }]),
       { type: 'separator' },
-      { label: permInfo.trayLabel, enabled: true, click: () => { void openNotificationSettings(); } },
-      { label: '打开系统通知设置', click: () => { void openNotificationSettings(); } },
-      { label: '发送测试通知', click: () => { notifier.sendTestNotification(); } },
+      { label: tr(permInfo.trayLabel), enabled: true, click: () => { void openNotificationSettings(); } },
+      { label: tr('打开系统通知设置'), click: () => { void openNotificationSettings(); } },
+      { label: tr('发送测试通知'), click: () => { notifier.sendTestNotification(); } },
       { type: 'separator' },
       ...consoleItems,
       { type: 'separator' },
-      { label: '管理与绑定控制台', click: () => { revealWindow(); if (canUseApp() && bindingStore.hasAnyBinding()) tabManager.showManageView(); } },
-      { label: '检查桌面端更新…', click: () => { openDesktopUpdateFromMenu(); } },
+      { label: tr('管理与绑定控制台'), click: () => { revealWindow(); if (canUseApp() && bindingStore.hasAnyBinding()) tabManager.showManageView(); } },
+      { label: tr('检查桌面端更新…'), click: () => { openDesktopUpdateFromMenu(); } },
       {
-        label: '开机自动启动',
+        label: tr('开机自动启动'),
         type: 'checkbox',
         checked: Boolean(snapshot.settings.launchAtLogin),
         click: menuItem => { setLaunchAtLogin(Boolean(menuItem?.checked)); },
       },
       { type: 'separator' },
-      { label: '彻底退出 NoMoTo（Cmd+Q · 退出后不再弹窗）', click: () => { quit(); } },
+      { label: tr('彻底退出 NoMoTo（Cmd+Q · 退出后不再弹窗）'), click: () => { quit(); } },
     ];
     tray.setContextMenu?.(electron.Menu.buildFromTemplate(template));
   }
@@ -2445,27 +2462,28 @@ export function createDesktopApp({
 
   function setupApplicationMenu() {
     if (!electron.Menu?.setApplicationMenu || !electron.Menu?.buildFromTemplate) return;
+    const tr = (key, ...args) => translateFor(bindingStore.getSettings().language, key, ...args);
     const appTemplate = [
       {
         label: 'NoMoTo',
         submenu: [
           {
-            label: '检查桌面端更新…',
+            label: tr('检查桌面端更新…'),
             click: () => { openDesktopUpdateFromMenu(); },
           },
           {
-            label: '管理与绑定控制台',
+            label: tr('管理与绑定控制台'),
             click: () => {
               revealWindow();
               if (canUseApp() && bindingStore.hasAnyBinding()) tabManager.showManageView();
             },
           },
           {
-            label: '发送测试通知',
+            label: tr('发送测试通知'),
             click: () => { notifier.sendTestNotification(); },
           },
           {
-            label: '打开系统通知设置',
+            label: tr('打开系统通知设置'),
             click: () => { void openNotificationSettings(); },
           },
           { type: 'separator' },
@@ -2473,11 +2491,11 @@ export function createDesktopApp({
           { role: 'hideOthers' },
           { role: 'unhide' },
           { type: 'separator' },
-          { label: '彻底退出 NoMoTo', accelerator: 'CmdOrCtrl+Q', click: () => { quit(); } },
+          { label: tr('彻底退出 NoMoTo'), accelerator: 'CmdOrCtrl+Q', click: () => { quit(); } },
         ],
       },
       {
-        label: '编辑',
+        label: tr('编辑'),
         submenu: [
           { role: 'undo' },
           { role: 'redo' },
@@ -2489,14 +2507,14 @@ export function createDesktopApp({
         ],
       },
       {
-        label: '视图',
+        label: tr('视图'),
         submenu: [
           { role: 'reload' },
           { role: 'togglefullscreen' },
         ],
       },
       {
-        label: '窗口',
+        label: tr('窗口'),
         submenu: [
           { role: 'minimize' },
           { role: 'zoom' },
@@ -2524,6 +2542,9 @@ export function createDesktopApp({
   async function updateLocalPreferences(patch = {}) {
     const settings = bindingStore.getSettings();
     const appVersion = readDesktopVersion() || '';
+    if (patch.language !== undefined && patch.language !== 'zh' && patch.language !== 'en') {
+      return { ok: false, code: 'INVALID_LANGUAGE', settings, state: getStateSnapshot() };
+    }
     if (patch.startupLockEnabled === true && !settings.startupLockEnabled) {
       let ok = false;
       try { ok = Boolean(await authenticate()); } catch { ok = false; }
@@ -2544,6 +2565,10 @@ export function createDesktopApp({
         return { ok: false, code: 'INVALID_FONT_SCALE', error: '不支持的字号档位', settings: bindingStore.getSettings(), state: getStateSnapshot() };
       }
       bindingStore.setSettings({ fontScale: Number(patch.fontScale) });
+    }
+    if (patch.language !== undefined) {
+      bindingStore.setSettings({ language: patch.language });
+      setupApplicationMenu();
     }
     applyDesktopZoom();
     initializeUsableSession();
@@ -2610,13 +2635,20 @@ export function createDesktopApp({
       ipc.handle(channel, (ev, ...args) => {
         assertShellSender(ev);
         if (!canUseApp()
-            && !['desktop:get-state', 'desktop:unlock', 'desktop:quit'].includes(channel)) {
+            && !['desktop:get-state', 'desktop:unlock', 'desktop:quit', 'desktop:set-language'].includes(channel)) {
           throw new Error('请先解锁 NoMoTo');
         }
         return handler(ev, ...args);
       });
     };
     handleShell('desktop:get-state', () => getStateSnapshot());
+    handleShell('desktop:set-language', (_ev, language) => {
+      if (language !== 'zh' && language !== 'en') return { ok: false, code: 'INVALID_LANGUAGE' };
+      bindingStore.setSettings({ language });
+      setupApplicationMenu();
+      pushStateToRenderer();
+      return { ok: true };
+    });
     handleShell('desktop:unlock', async () => ({ ok: await unlock() }));
     handleShell('desktop:bind-console', async (_ev, payload) => {
       const res = await bindingStore.bindConsole(payload);

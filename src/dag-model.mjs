@@ -36,6 +36,7 @@ function nodeView(node) {
     agent: text(node.agent),
     model: text(node.model),
     usageText: formatUsage(node.usage),
+    usage: node.usage,
     summary: text(node.summary),
     warnings: node.warnings || null,
     lastError: text(node.lastError),

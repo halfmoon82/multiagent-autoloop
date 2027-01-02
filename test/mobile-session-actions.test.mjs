@@ -154,6 +154,19 @@ test('会话写通道：closeSession / approvePlan 走固定路由；planApprove
   assert.deepEqual(snapshot.sessions.map(item => [item.id, item.planApproved]), [['sess-1', true], ['sess-2', false]]);
 });
 
+test('会话写通道翻译本地错误，保留服务端原始错误', async () => {
+  const translate = (key, ...args) => ({
+    '无法连接控制台，操作未提交，请重试': 'Local connection failed',
+    '操作失败（{0}），请重试': `Local HTTP ${args[0]}`,
+  })[key] || key;
+  const network = createSessionsWrite(fakeClient, { translate, fetchImpl: async () => { throw new Error('network'); } });
+  await assert.rejects(() => network.sendMessage('s1', { text: '用户内容' }), /Local connection failed/);
+  const failure = createSessionsWrite(fakeClient, { translate, fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }) });
+  await assert.rejects(() => failure.sendMessage('s1', { text: '用户内容' }), /Local HTTP 503/);
+  const upstream = createSessionsWrite(fakeClient, { translate, fetchImpl: async () => ({ ok: false, status: 400, json: async () => ({ error: '用户原始错误' }) }) });
+  await assert.rejects(() => upstream.sendMessage('s1', { text: '用户内容' }), /用户原始错误/);
+});
+
 test('关闭二次确认状态机：首点进入确认，再点才提交，失败/重置回初始', async () => {
   const { createCloseConfirm } = await import('../mobile/src/features/sessions/index.mjs');
   const c = createCloseConfirm();

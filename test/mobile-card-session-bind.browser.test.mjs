@@ -13,7 +13,7 @@ import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 const browserSkip = (() => {
-  try { return existsSync(chromium.executablePath()) ? false : 'npm test 阶段未安装 Playwright Chromium，跳过浏览器回归'; }
+  try { return process.env.TEST_BROWSER_CHANNEL || existsSync(chromium.executablePath()) ? false : 'npm test 阶段未安装 Playwright Chromium，跳过浏览器回归'; }
   catch { return '无法探测 Playwright Chromium，跳过浏览器回归'; }
 })();
 
@@ -22,10 +22,12 @@ test('浏览器：会话卡按会话归属，回答→卡消失→切会话不�
     { id: 41, title: '会话A的问题', state: 'open', options: ['继续', '暂缓'], project: '/work/p', lane: 'scheduling:sess-a' },
     { id: 42, title: '会话B的问题', state: 'open', options: ['好', '不好'], project: '/work/p', lane: 'scheduling:sess-b' },
     { id: 43, title: '规则卡无会话', state: 'open', options: ['继续', '暂停'], project: '/work/other' },
+    { id: 44, title: '用户文字问题', state: 'open', options: [], project: '/work/p', lane: 'scheduling:sess-c' },
   ];
   const sessions = [
     { id: 'sess-a', kind: 'scheduling', hubSubject: 'scheduling:sess-a', project: '/work/p', status: 'idle', prompt: '调度会话 A', updatedAt: '2026-11-25T02:00:00Z' },
     { id: 'sess-b', kind: 'scheduling', hubSubject: 'scheduling:sess-b', project: '/work/p', status: 'idle', prompt: '调度会话 B', updatedAt: '2026-11-25T01:00:00Z' },
+    { id: 'sess-c', kind: 'scheduling', hubSubject: 'scheduling:sess-c', project: '/work/p', status: 'idle', prompt: '调度会话 C', updatedAt: '2026-11-25T00:00:00Z' },
   ];
   const root = mkdtempSync(path.join(tmpdir(), 'mobile-card-bind-ui-'));
   const rulesFile = path.join(root, 'rules.json');
@@ -34,7 +36,7 @@ test('浏览器：会话卡按会话归属，回答→卡消失→切会话不�
   const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
   const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'server-secret', host: '127.0.0.1', root, deviceAuth, projectRoots: [root], rulesFile });
   const url = await listen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ headless: true, ...(process.env.TEST_BROWSER_CHANNEL ? { channel: process.env.TEST_BROWSER_CHANNEL } : {}) });
   t.after(async () => { await browser.close(); await close(server); await close(hub.server); rmSync(root, { recursive: true, force: true }); });
   const page = await (await browser.newContext({ viewport: { width: 390, height: 800 } })).newPage();
   const pageErrors = [];
@@ -76,6 +78,11 @@ test('浏览器：会话卡按会话归属，回答→卡消失→切会话不�
   // 会话 A：只见 A 的卡，不见 B 的卡与无会话规则卡。
   await openSession('sess-a');
   await page.waitForFunction(() => document.querySelector('.sessions-question')?.textContent?.includes('会话A的问题'));
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+  assert.equal(await page.locator('.sessions-question-submit').textContent(), 'Submit and continue');
+  assert.match(await questionText(), /会话A的问题/);
+  assert.match(await questionText(), /继续/);
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
   const textA = await questionText();
   assert.equal(textA.includes('会话B的问题'), false, '不串 B 会话的卡');
   assert.equal(textA.includes('规则卡无会话'), false, '无会话 lane 的别项目卡不进会话页');
@@ -105,5 +112,13 @@ test('浏览器：会话卡按会话归属，回答→卡消失→切会话不�
   const textB = await questionText();
   assert.equal(textB.includes('会话A的问题'), false, '切会话不串卡');
   assert.equal(textB.includes('规则卡无会话'), false);
+  await page.evaluate(() => document.querySelector('.sessions-back.icon-btn').click());
+  await page.locator('[data-session-id="sess-c"].sessions-item').waitFor({ state: 'visible' });
+  await openSession('sess-c');
+  await page.locator('.sessions-question-input').fill('用户回答草稿');
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+  assert.equal(await page.locator('.sessions-question-input').inputValue(), '用户回答草稿');
+  assert.equal(await page.locator('.sessions-question-input').getAttribute('aria-label'), 'Answer to question');
+  assert.match(await questionText(), /用户文字问题/);
   assert.deepEqual(pageErrors, []);
 });

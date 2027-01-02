@@ -114,25 +114,43 @@ export function addBilling(target, counts, meta = null) {
 }
 
 // Old servers have no billing field: their original labels stay with the caller.
-export function billingLabel(usage, raw = usage?.cost) {
+const originalText = (key, ...args) => key.replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)]));
+
+export function formatDagUsage(usage, translate = originalText) {
+  const number = new Intl.NumberFormat('zh-CN');
+  const tokenReported = usage.input > 0 || usage.output > 0 || usage.tokens > 0;
+  if (!usage.billing && usage.unreportable && usage.cost === null && !tokenReported) return translate('该执行者不上报用量');
+  if (!usage.billing && usage.noModel && usage.cost === null && !tokenReported) return translate('不需要模型');
+  const costText = billingLabel(usage, undefined, translate) || [
+    typeof usage.cost === 'number' && Number.isFinite(usage.cost) ? translate('费用 ${0}', usage.cost.toFixed(2)) : null,
+    typeof usage.officialCost === 'number' && Number.isFinite(usage.officialCost) ? translate('官价估算 ${0}', usage.officialCost.toFixed(2)) : null,
+  ].filter(Boolean).join(' · ') || translate('费用未上报');
+  const tokenText = tokenReported ? translate('Token {0}（入 {1} / 出 {2}）', number.format(usage.tokens), number.format(usage.input), number.format(usage.output)) : translate('Token 未上报');
+  return `${costText} · ${tokenText}`;
+}
+
+export function billingLabel(usage, raw = usage?.cost, translate = originalText) {
   const counts = usage?.billing;
   if (!counts) return '';
   const estimate = usage.officialCost;
   const amount = estimate?.amount ?? estimate;
   const hasRaw = Number.isFinite(raw);
   const hasEstimate = Boolean(counts.priced && Number.isFinite(amount));
-  const parts = hasRaw ? [`实报 $${raw.toFixed(2)}`] : [];
+  const parts = hasRaw ? [translate('实报 ${0}', raw.toFixed(2))] : [];
   if (hasEstimate) {
-    const basis = estimate?.sources?.map(row => [row.source, row.priceDate].filter(Boolean).join(' ')).join('、');
-    parts.push('官价估算 $' + amount.toFixed(2) + (basis ? '（' + basis + '）' : ''));
+    const basis = estimate?.sources?.map(row => [row.source, row.priceDate].filter(Boolean).join(' ')).join(translate('、'));
+    parts.push(translate('官价估算 ${0}', amount.toFixed(2)) + (basis ? translate('（{0}）', basis) : ''));
   }
-  if (counts.subscription) parts.push('套餐用量 · 费用不按量上报');
+  if (counts.subscription) parts.push(translate('套餐用量 · 费用不按量上报'));
   if (counts.unavailable > 0) {
     const reasons = collectUnpricedReasons(usage, counts);
-    const reasonText = reasons.length ? reasons.join('、') : DEFAULT_UNPRICED_REASON;
-    const suffix = (hasRaw || hasEstimate) ? '，实际更高' : '';
-    parts.push(`${counts.unavailable} 轮无法估算（${reasonText}）${suffix}`);
+    const reasonText = (reasons.length ? reasons : [DEFAULT_UNPRICED_REASON]).map(reason => {
+      const alias = /^模型别名 (.+) 无官价$/.exec(reason);
+      return alias ? translate('模型别名 {0} 无官价', alias[1]) : translate(reason);
+    }).join(translate('、'));
+    const suffix = (hasRaw || hasEstimate) ? translate('，实际更高') : '';
+    parts.push(translate('{0} 轮无法估算（{1}）{2}', counts.unavailable, reasonText, suffix));
   }
-  if (counts.unknown) parts.push('计费方式未确定');
+  if (counts.unknown) parts.push(translate('计费方式未确定'));
   return parts.join(' · ');
 }

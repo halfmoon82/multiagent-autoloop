@@ -89,6 +89,16 @@ test('App 决策卡：推荐项按钮不撑宽，非推荐项不被消息窗盖�
   await page.locator('.sessions-item').click();
   const appButtons = '.sessions-decision-option .sessions-design-btn';
   await page.locator(appButtons).first().waitFor({ state: 'visible' });
+  const decision = page.locator('[data-decision="d1"]');
+  await decision.locator('textarea').fill('用户决定草稿');
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+  assert.match(await decision.textContent(), /用哪种存储.*沿用 SQLite.*recommended/is);
+  assert.match(await decision.textContent(), /Benefit: 零迁移/);
+  assert.equal(await decision.locator('[data-action="decision-pick"]').first().textContent(), 'Choose this');
+  assert.equal(await decision.locator('textarea').inputValue(), '用户决定草稿');
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
+  assert.equal(await decision.locator('textarea').inputValue(), '用户决定草稿');
+  await page.evaluate(() => { document.activeElement?.blur(); document.querySelector('.sessions-detail-top').scrollTop = 0; });
   const layout = await page.evaluate(() => [...document.querySelectorAll('.sessions-decision-option')].map(row => ({
     row: row.getBoundingClientRect().width,
     text: row.querySelector('.sessions-decision-text').getBoundingClientRect().width,

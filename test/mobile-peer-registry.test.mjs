@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
 import { createConsoleRegistry, CONSOLES_KEY, CURRENT_CONSOLE_KEY } from '../mobile/app/www/shell.mjs';
 import { renderConsoleList } from '../mobile/app/www/pages/settings.mjs';
+import { setLang } from '../mobile/src/core/i18n.mjs';
 import { consoleIdForPeer } from '../mobile/src/features/vpn-bind/index.mjs';
 import { createPushRegistration } from '../mobile/src/features/push-registration/registration.mjs';
 import { parsePushRoute, resolvePushRoute, stashPushRoute, takeStashedPushRoute } from '../mobile/src/features/push-registration/routing.mjs';
@@ -18,6 +19,26 @@ import { fakeHub, json, listen, close } from './helpers.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TMP_BASE = path.join(REPO_ROOT, '.tmp');
+
+test('console picker translates disconnected status without changing the console name', () => {
+  const doc = fakeDoc();
+  const previousStorage = globalThis.localStorage;
+  globalThis.localStorage = { setItem() {} };
+  setLang('en');
+  try {
+    renderConsoleList(doc.root, {
+      consoles: [{ origin: 'http://127.0.0.1:5000', name: '书房主机', peerId: 'peer-a', current: true }],
+      currentHint: '当前 · 连不上',
+    });
+    const nodes = collectNodes(doc.root);
+    assert.ok(nodes.some(node => node.textContent === '书房主机'));
+    assert.ok(nodes.some(node => node.className === 'console-meta' && node.textContent.includes('Current · Unreachable')));
+  } finally {
+    setLang('zh');
+    if (previousStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = previousStorage;
+  }
+});
 
 function memoryStorage(initial = {}) {
   const data = new Map(Object.entries(initial));
