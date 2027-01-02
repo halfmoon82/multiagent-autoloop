@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, unlinkSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, unlinkSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SchedulingSessionManager, SchedulingSessionError, sanitizeMissionPromptBlock } from '../src/scheduling-session.mjs';
@@ -2872,4 +2872,223 @@ test('#1501 提示词注入：不再注入缺端口无鉴权（403）的裸相�
   assert.ok(clean.includes('禁止无鉴权直接调用'), '净化后必须保留禁止口径');
   assert.ok(clean.includes('自动对账'), '净化后必须保留服务端自动对账口径');
   assert.ok(clean.includes('尾巴保留'), '净化只替换路径指引段，不吞掉其余内容');
+});
+
+function usageLedgerAdapter({ replies = [], sdkMessagesByTurn = [], responsesByTurn = [] } = {}) {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  let buffer = '';
+  let turnIndex = 0;
+  const process = {
+    stdin, stdout, stderr, pid: 4343, killedWith: null,
+    kill(signal) { this.killedWith = signal; stdout.end(); },
+  };
+  const respond = (request, result) => stdout.write(jsonLine({ jsonrpc: '2.0', id: request.id, result }));
+  stdin.on('data', chunk => {
+    buffer += chunk.toString();
+    let newline;
+    while ((newline = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, newline);
+      buffer = buffer.slice(newline + 1);
+      if (!line.trim()) continue;
+      const request = JSON.parse(line);
+      if (request.method === 'initialize') {
+        respond(request, { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { prompt: true } }, agentInfo: { name: 'fake-usage', version: '0' } });
+      } else if (request.method === 'session/new') {
+        respond(request, {
+          sessionId: 'fake-usage-session',
+          modes: { currentModeId: 'plan', availableModes: [{ id: 'plan', name: 'Plan' }, { id: 'default', name: 'Default' }] },
+          models: { currentModelId: 'gemini-4-neon', availableModels: [{ modelId: 'gemini-4-neon', name: 'gemini-4-neon' }] },
+          configOptions: [{ id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'gemini-4-neon' }] }],
+        });
+      } else if (request.method === 'session/set_mode') {
+        respond(request, {});
+      } else if (request.method === 'session/set_config_option') {
+        respond(request, { configOptions: [{ id: request.params.configId, currentValue: request.params.value }] });
+      } else if (request.method === 'session/prompt') {
+        const idx = turnIndex++;
+        const sdkMessages = sdkMessagesByTurn[idx] || [];
+        const reply = replies[idx] ?? `回复 ${idx + 1}`;
+        const response = responsesByTurn[idx] || { stopReason: 'end_turn' };
+        setTimeout(() => {
+          for (const msg of sdkMessages) {
+            stdout.write(jsonLine({ jsonrpc: '2.0', method: '_claude/sdkMessage', params: { sessionId: 'fake-usage-session', message: msg } }));
+          }
+          stdout.write(jsonLine({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'fake-usage-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } } } }));
+          respond(request, response);
+        }, 0);
+      } else if (request.method === 'session/close' || request.method === 'session/cancel') {
+        respond(request, {});
+      }
+    }
+  });
+  return { process };
+}
+
+test('#1645 直连 normal/design 会话每轮写入稳定 turnId、sessionKind 与 ts，多请求同轮共享 turnId 且严格脱敏', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'direct-session-ledger-'));
+  const normalProject = fixtureProject('owner-alpha/direct-normal');
+  const designProject = fixtureProject('owner-alpha/direct-design');
+  const normalAdapter = usageLedgerAdapter({
+    replies: [
+      '私密回复正文 ghp_SECRET9876543210 /Users/smy/private/reply-1.txt',
+      '第二轮私密回复 /Users/smy/private/reply-2.txt',
+    ],
+    sdkMessagesByTurn: [
+      [
+        { type: 'assistant', message: { id: 'msg-turn1-a', model: 'claude-opus-5-5', usage: { input_tokens: 1000, cache_read_input_tokens: 200, cache_creation_input_tokens: 0, output_tokens: 100 } } },
+        { type: 'assistant', message: { id: 'msg-turn1-b', model: 'claude-opus-5-5', usage: { input_tokens: 500, cache_read_input_tokens: 100, cache_creation_input_tokens: 0, output_tokens: 50 } } },
+      ],
+      [
+        { type: 'assistant', message: { id: 'msg-turn2-a', model: 'claude-opus-5-5', usage: { input_tokens: 800, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 80 } } },
+      ],
+    ],
+    responsesByTurn: [
+      { stopReason: 'end_turn', _meta: { quota: { model_usage: [{ model: 'claude-opus-5-5', token_count: { inputTokens: 1500, cachedInputTokens: 300, cachedWriteTokens: 0, outputTokens: 150 } }] } } },
+      { stopReason: 'end_turn', _meta: { quota: { model_usage: [{ model: 'claude-opus-5-5', token_count: { inputTokens: 800, cachedInputTokens: 0, cachedWriteTokens: 0, outputTokens: 80 } }] } } },
+    ],
+  });
+  const designAdapter = usageLedgerAdapter({
+    replies: ['设计私密正文 Bearer sk-DESIGNSECRET12345 /Users/smy/private/spec.md'],
+    responsesByTurn: [
+      { stopReason: 'end_turn', usage: { inputTokens: 2000, cachedReadTokens: 400, outputTokens: 250, totalTokens: 2250 } },
+    ],
+  });
+  let spawnCount = 0;
+  const manager = new SchedulingSessionManager({
+    archiveRoot: root,
+    hubScheduling: false,
+    reviewDispatch: false,
+    sessionLaunch: async kind => ({
+      use: kind === 'normal' ? 'claude' : 'acp',
+      platform: kind === 'normal' ? 'claude' : 'antigravity',
+      label: kind === 'normal' ? 'Claude' : 'Antigravity',
+      command: ['/fixture/acp'],
+      model: kind === 'normal' ? 'claude-opus-5-5' : 'gemini-4-neon',
+    }),
+    spawnFn: () => (++spawnCount === 1 ? normalAdapter.process : designAdapter.process),
+  });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+
+  const normalSession = await manager.start({
+    kind: 'normal',
+    project: normalProject,
+    prompt: '私密用户提示词 Bearer sk-SECRET1234567890 /Users/smy/private/notes.md',
+  });
+  await waitFor(() => manager.list({ id: normalSession.id })[0]?.status === 'idle');
+  await manager.send(normalSession.id, '第二轮私密问题 /Users/smy/private/second.md');
+  await waitFor(() => manager.list({ id: normalSession.id })[0]?.status === 'idle' && manager.list({ id: normalSession.id })[0]?.messages.filter(m => m.role === 'agent').length >= 2);
+
+  const designSession = await manager.start({
+    kind: 'design',
+    project: designProject,
+    prompt: '设计私密需求 ghp_DESIGNSECRET999 /Users/smy/private/prd.md',
+  });
+  await waitFor(() => manager.list({ id: designSession.id })[0]?.status === 'idle');
+
+  const ledgerFile = path.join(root, 'usage-requests.jsonl');
+  assert.equal(statSync(ledgerFile).mode & 0o777, 0o600, 'usage-requests.jsonl 必须保持 0600 权限');
+  const rawText = readFileSync(ledgerFile, 'utf8');
+  for (const forbidden of [
+    'Bearer', 'sk-SECRET', 'sk-DESIGNSECRET', 'ghp_SECRET', 'ghp_DESIGNSECRET',
+    '/Users/smy', 'private', '私密用户提示词', '私密回复正文', '第二轮私密', '设计私密',
+    normalProject, designProject,
+  ]) {
+    assert.equal(rawText.includes(forbidden), false, `usage-requests.jsonl 不得泄漏 ${forbidden}`);
+  }
+
+  const rows = rawText.trim().split('\n').map(line => JSON.parse(line));
+  const normalRows = rows.filter(r => r.sessionId === normalSession.id);
+  const designRows = rows.filter(r => r.sessionId === designSession.id);
+
+  assert.equal(normalRows.length, 3, 'normal 两轮（首轮 2 条 SDK 消息 + 次轮 1 条 SDK 消息）应落 3 行');
+  assert.ok(normalRows.every(r => r.role === 'session' && r.sessionKind === 'normal' && typeof r.ts === 'string' && /^turn-[a-f0-9-]{36}$/i.test(r.turnId)));
+  assert.equal(normalRows[0].turnId, normalRows[1].turnId, '同一轮多次底层 API 请求必须共享同一 turnId 便于去重计 1 轮');
+  assert.notEqual(normalRows[0].turnId, normalRows[2].turnId, '不同轮次必须生成独立 turnId');
+
+  assert.equal(designRows.length, 1, 'design 单轮应落 1 行');
+  assert.equal(designRows[0].role, 'session');
+  assert.equal(designRows[0].sessionKind, 'design');
+  assert.match(designRows[0].turnId, /^turn-[a-f0-9-]{36}$/i);
+  assert.equal(typeof designRows[0].ts, 'string');
+  assert.equal(designRows[0].inputTokens, 2000);
+  assert.equal(designRows[0].outputTokens, 250);
+
+  await manager.close(normalSession.id);
+  await manager.close(designSession.id);
+});
+
+test('#1645 直连会话按套餐/按量区分 costUsd（套餐不落虚报费用），且非直连 scheduling/worker 不误打 direct sessionKind', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'direct-session-cost-policy-'));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({
+    billingByPlatform: { claude: 'subscription', antigravity: 'pay-as-you-go' },
+  }));
+
+  const subAdapter = usageLedgerAdapter({
+    responsesByTurn: [{ stopReason: 'end_turn', total_cost_usd: 0.42, usage: { inputTokens: 1200, outputTokens: 150, totalTokens: 1350 } }],
+  });
+  const paygAdapter = usageLedgerAdapter({
+    sdkMessagesByTurn: [[
+      { type: 'assistant', message: { id: 'payg-m1', model: 'claude-opus-5-5', usage: { input_tokens: 1000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 100 } } },
+      { type: 'assistant', message: { id: 'payg-m2', model: 'claude-opus-5-5', usage: { input_tokens: 500, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 50 } } },
+    ]],
+    responsesByTurn: [{
+      stopReason: 'end_turn',
+      total_cost_usd: 0.18,
+      _meta: { quota: { model_usage: [{ model: 'claude-opus-5-5', token_count: { inputTokens: 1500, cachedInputTokens: 0, cachedWriteTokens: 0, outputTokens: 150 } }] } },
+    }],
+  });
+  const schedAdapter = usageLedgerAdapter({
+    responsesByTurn: [{ stopReason: 'end_turn', usage: { inputTokens: 300, outputTokens: 30, totalTokens: 330 } }],
+  });
+
+  const adapters = [subAdapter.process, paygAdapter.process, schedAdapter.process];
+  const launches = [
+    { use: 'claude', platform: 'claude', label: 'Claude', command: ['/fixture/acp'], model: 'claude-opus-5-5' },
+    { use: 'claude', platform: 'antigravity', label: 'Antigravity', command: ['/fixture/acp'], model: 'claude-opus-5-5' },
+    { use: 'acp', platform: 'antigravity', label: 'Antigravity', command: ['/fixture/acp'], model: 'gemini-4-neon' },
+  ];
+  let idx = 0;
+  const manager = new SchedulingSessionManager({
+    archiveRoot: root,
+    hubScheduling: false,
+    reviewDispatch: false,
+    sessionLaunch: async () => launches[idx],
+    spawnFn: () => adapters[idx++],
+  });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+
+  const subSession = await manager.start({ kind: 'normal', project: fixtureProject('owner-alpha/sub-direct'), prompt: '套餐直连测试' });
+  await waitFor(() => manager.list({ id: subSession.id })[0]?.status === 'idle');
+
+  const paygSession = await manager.start({ kind: 'design', project: fixtureProject('owner-alpha/payg-direct'), prompt: '按量直连测试' });
+  await waitFor(() => manager.list({ id: paygSession.id })[0]?.status === 'idle');
+
+  const schedSession = await manager.start({ kind: 'scheduling', project: fixtureProject('owner-alpha/sched-direct'), prompt: '调度会话测试' });
+  await waitFor(() => manager.list({ id: schedSession.id })[0]?.status === 'idle');
+
+  const rows = readFileSync(path.join(root, 'usage-requests.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const subRow = rows.find(r => r.sessionId === subSession.id);
+  assert.ok(subRow);
+  assert.equal(subRow.sessionKind, 'normal');
+  assert.match(subRow.turnId, /^turn-[a-f0-9-]{36}$/i);
+  assert.equal(subRow.costUsd, null, '包月套餐直连会话绝不把上游合成 total_cost_usd 记作实报费用');
+
+  const paygRows = rows.filter(r => r.sessionId === paygSession.id);
+  assert.equal(paygRows.length, 2);
+  assert.equal(paygRows[0].turnId, paygRows[1].turnId);
+  assert.equal(paygRows[0].sessionKind, 'design');
+  assert.equal(paygRows[0].costUsd, 0.18, '按量直连会话保留 provider 显式实报 USD 费用');
+  assert.equal(paygRows[0].costSource, 'reported');
+  assert.equal(paygRows[1].costUsd, null, '同轮多行只挂一次实报费用，防止按行累加双算');
+
+  const schedRow = rows.find(r => r.sessionId === schedSession.id);
+  assert.ok(schedRow);
+  assert.equal(schedRow.sessionKind, undefined, '非 normal/design 会话不打直连 sessionKind');
+  assert.equal(schedRow.turnId, undefined, '非 normal/design 会话不打直连 turnId');
+
+  await manager.close(subSession.id);
+  await manager.close(paygSession.id);
+  await manager.close(schedSession.id);
 });

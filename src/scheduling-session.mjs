@@ -1,6 +1,6 @@
 import { ChildProcess, spawn, execFile } from 'node:child_process';
 import { isRestartActive } from './service-restart.mjs';
-import { existsSync, statSync, lstatSync, readFileSync, writeFileSync, renameSync, readdirSync, realpathSync, mkdirSync, unlinkSync } from 'node:fs';
+import { existsSync, statSync, lstatSync, readFileSync, writeFileSync, renameSync, readdirSync, realpathSync, mkdirSync, unlinkSync, chmodSync } from 'node:fs';
 import path from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { parseEnv } from 'node:util';
@@ -40,9 +40,9 @@ import { assertDagConsumers, assertDispatchWorkspace, assertWorkerStartWorkspace
 import { saveSessionAttachments, attachmentPrompt } from './session-attachments.mjs';
 import { resolveProjectWorkspace } from './projects.mjs';
 import { prepareNativeLauncher } from './native-launcher.mjs';
-import { captureSessionBillingSnapshot } from './billing-snapshot.mjs';
+import { captureSessionBillingSnapshot, readBillingSnapshot } from './billing-snapshot.mjs';
 import { CONTEXT_SOURCES, NATIVE_COMPACT_HOSTS, buildContextUsage, decideManualCompact, normalizeContextUsage, SessionContextError } from './session-context.mjs';
-import { ClaudeUsageCollector, promptBillingUsage, observePromptUsage, appendUsageRequestLedger } from './provider-usage.mjs';
+import { ClaudeUsageCollector, promptBillingUsage, observePromptUsage, appendUsageRequestLedger, sanitizeUsageLedgerRecord, extractReportedCostUsd, USAGE_LEDGER_FILENAME } from './provider-usage.mjs';
 import { NativePermissionBridge } from './session-full-access.mjs';
 import { SESSION_TIERS, normalizeExplicitTier, PlatformModelsError } from './platform-models.mjs';
 
@@ -59,6 +59,56 @@ import { createDesignConfirmService } from './design-confirm.mjs';
 import { bindNotebooklmSessionEnv, loadEnabledAcpMcpServers } from './session-plugins.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DIRECT_SESSION_KINDS = new Set(['normal', 'design']);
+const DIRECT_TURN_ID_RE = /^turn-[a-f0-9-]{36}$/i;
+const USAGE_LEDGER_MAX_BYTES = 4 * 1024 * 1024;
+
+function sanitizeDirectTurnId(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return DIRECT_TURN_ID_RE.test(trimmed) ? trimmed : null;
+}
+
+function sanitizeDirectSessionKind(value) {
+  return typeof value === 'string' && DIRECT_SESSION_KINDS.has(value) ? value : null;
+}
+
+function writeSessionUsageLedger({ root, record, isDirectSession = false }) {
+  if (!root || !record) return { ok: false, error: 'ledger_path_unresolved' };
+  if (!isDirectSession) return appendUsageRequestLedger({ root, record, onError: () => {} });
+  const turnId = sanitizeDirectTurnId(record.turnId);
+  const sessionKind = sanitizeDirectSessionKind(record.sessionKind);
+  if (!turnId || !sessionKind) return appendUsageRequestLedger({ root, record, onError: () => {} });
+  const probe = sanitizeUsageLedgerRecord({ turnId, sessionKind });
+  if (probe?.turnId === turnId && probe?.sessionKind === sessionKind) {
+    return appendUsageRequestLedger({ root, record, onError: () => {} });
+  }
+  // shortcut: src/provider-usage.mjs 归 wave-0 兄弟节点 #1644 独占，其白名单未含 turnId/sessionKind 前
+  // 复用 sanitizeUsageLedgerRecord 脱敏基线，仅追加严格校验后的 UUID turnId 与两值枚举 sessionKind，
+  // 并以 .1 备份轮转（不清空当日账）；provider-usage.mjs 放行两字段后上方分支自动退回单路径。
+  try {
+    const sanitized = sanitizeUsageLedgerRecord(record);
+    if (!sanitized) return { ok: false, error: 'ledger_record_unusable' };
+    const clean = { ...sanitized, turnId, sessionKind };
+    const target = path.join(path.resolve(root), USAGE_LEDGER_FILENAME);
+    const line = `${JSON.stringify(clean)}\n`;
+    const bytes = Buffer.byteLength(line);
+    let existing = 0;
+    try { existing = statSync(target).size; } catch { existing = 0; }
+    const rotated = existing + bytes > USAGE_LEDGER_MAX_BYTES;
+    mkdirSync(path.dirname(target), { recursive: true });
+    if (rotated) {
+      try { renameSync(target, `${target}.1`); } catch { /* 目标尚未落盘或已被轮转时继续写入新文件 */ }
+      writeFileSync(target, line, { mode: 0o600 });
+    } else {
+      appendFileSync(target, line, { mode: 0o600 });
+    }
+    try { chmodSync(target, 0o600); } catch { /* best-effort */ }
+    return { ok: true, path: target, bytes, rotated };
+  } catch (error) {
+    return { ok: false, error: error?.code || error?.message || 'ledger_write_failed' };
+  }
+}
 // 单会话产物清单上限：长期会话只保留最近改动，避免清单无限增长。
 const MAX_TRACKED_ARTIFACTS = 100;
 function isSafeArchivedArtifactPath(relPath, maxDepth = MAX_DEPTH) {
@@ -5366,6 +5416,7 @@ ${manifest}`;
   }
 
   #runTurn(record, text, extraBlocks = [], { gateAuto = false, ownerTurn = false } = {}) {
+    const turnId = `turn-${randomUUID()}`;
     const turnOwner = Boolean(ownerTurn && !gateAuto);
     const turnUserText = turnOwner ? String(text || '') : '';
     this.#ensureMissionLoaded(record);
@@ -5490,7 +5541,7 @@ ${manifest}`;
       const stopOutcome = stopReason && stopReason !== 'end_turn' ? String(stopReason).slice(0, 32) : null;
       this.#settleObservedUsage(record, observedResponse,
         error ? 'error' : interrupted || stopOutcome === 'cancelled' ? 'cancelled'
-          : stopOutcome || (record.multiplePromptResponses ? 'steered' : 'completed'), turnStartedMs);
+          : stopOutcome || (record.multiplePromptResponses ? 'steered' : 'completed'), turnStartedMs, turnId);
       record.updatedAt = this.now().toISOString();
       this.#persist(record);
       if (turnOwner && !record.closed) this.#recordOwnerTurnDelta(record, turnUserText, reply && !interrupted ? reply : '');
@@ -5530,12 +5581,18 @@ ${manifest}`;
    *   - 只交标量白名单字段，绝不带提示词、回复正文、凭据或个人绝对路径；
    *   - 观测旁车绝不因数据形状或文件系统问题影响主流程（整体 try/catch 吞掉）。
    */
-  #settleObservedUsage(record, response, outcome, startedMs = null) {
+  #settleObservedUsage(record, response, outcome, startedMs = null, turnId = null) {
     if (!record || record.closed) return;
     try {
       const observation = observePromptUsage({ use: record.use, sessionId: record.sessionId, response, claude: record.claudeUsage, updates: record.turnUsageUpdates });
       const reportedModel = record.reportedModel || record.model || null;
-      const durationMs = Number.isFinite(startedMs) ? Math.max(0, this.now().getTime() - startedMs) : null;
+      const settledAt = this.now();
+      const settledAtIso = settledAt.toISOString();
+      const durationMs = Number.isFinite(startedMs) ? Math.max(0, settledAt.getTime() - startedMs) : null;
+      const role = record.hub ? 'hub' : record.workerSession ? 'worker' : 'session';
+      const isDirectSession = role === 'session' && DIRECT_SESSION_KINDS.has(record.kind);
+      const sessionKind = isDirectSession ? record.kind : null;
+      const directTurnId = isDirectSession ? (sanitizeDirectTurnId(turnId) || `turn-${randomUUID()}`) : null;
       const completeness = row => {
         let score = 0;
         if (Number.isFinite(row.cached)) score += 8;
@@ -5608,10 +5665,12 @@ ${manifest}`;
       }
       record.observedUsage = {
         sessionId: observation.sessionId ?? record.id,
+        ...(directTurnId ? { turnId: directTurnId } : {}),
+        ...(sessionKind ? { sessionKind } : {}),
         provider: observation.provider ?? null,
         outcome,
         model: reportedModel,
-        at: this.now().toISOString(),
+        at: settledAtIso,
         durationMs,
         observations: rows.map(row => ({
           model: row.model ?? reportedModel,
@@ -5631,8 +5690,17 @@ ${manifest}`;
       const ledgerRoot = this.runtimeRoot || String(process.env.AGENT_AUTOLOOP_HOME || '').trim() || null;
       if (!ledgerRoot) return;
       const workerMeta = record.workerMeta || null;
+      const directBillingMode = isDirectSession && record.id
+        ? (readBillingSnapshot(path.join(path.resolve(ledgerRoot), 'console-billing', record.id))?.mode || 'unknown')
+        : 'unknown';
+      const reportedCostUsd = isDirectSession && directBillingMode !== 'subscription'
+        ? extractReportedCostUsd(response)
+        : null;
       const base = {
+        ts: settledAtIso,
         sessionId: record.id,
+        ...(directTurnId ? { turnId: directTurnId } : {}),
+        ...(sessionKind ? { sessionKind } : {}),
         ...(workerMeta?.requestId ? { requestId: workerMeta.requestId } : {}),
         ...(workerMeta?.runId ? { runId: workerMeta.runId } : {}),
         ...(workerMeta?.rootRunId ? { rootRunId: workerMeta.rootRunId } : {}),
@@ -5643,7 +5711,7 @@ ${manifest}`;
         platform: record.platform || null,
         provider: observation.provider || null,
         model: reportedModel,
-        role: record.hub ? 'hub' : record.workerSession ? 'worker' : 'session',
+        role,
         outcome,
         durationMs,
         compacted: record.compacted === true,
@@ -5651,22 +5719,25 @@ ${manifest}`;
         resumed: record.resumed === true,
       };
       const entries = rows.length ? rows : [null];
-      for (const row of entries) {
+      for (let i = 0; i < entries.length; i += 1) {
+        const row = entries[i];
         const input = row?.input ?? null;
         const cached = row?.cached ?? null;
         const cacheWrite = row?.cacheWrite ?? null;
         const output = row?.output ?? null;
         const total = [input, cached, cacheWrite, output].every(value => Number.isFinite(value))
           ? input + cached + cacheWrite + output : null;
-        appendUsageRequestLedger({
+        const rowCostUsd = i === 0 && reportedCostUsd != null ? reportedCostUsd : null;
+        writeSessionUsageLedger({
           root: ledgerRoot,
+          isDirectSession,
           record: {
             ...base,
             model: row?.model ?? reportedModel,
             reconcileStatus: row?.reconcileStatus ?? null,
             unpricedReason: row?.unpricedReason ?? null,
-            costSource: row ? 'unpriced' : 'none',
-            costUsd: null, // 观测旁车绝不编造费用：显式落 null，让下游读到的是"未定价"而非"字段缺失"。
+            costSource: rowCostUsd != null ? 'reported' : (row ? 'unpriced' : 'none'),
+            costUsd: rowCostUsd, // 观测旁车绝不编造费用，套餐会话绝不回填合成费用；按量显式实报 USD 仅在首行挂账一次。
             inputTokens: input,
             cacheReadTokens: cached,
             cacheWriteTokens: cacheWrite,
@@ -5676,7 +5747,6 @@ ${manifest}`;
             totalTokens: total,
             cacheWriteBreakdownPresent: row?.cacheWriteBreakdownPresent === true,
           },
-          onError: () => {},
         });
       }
     } catch { /* 观测旁车失败绝不影响本轮结果 */ }
