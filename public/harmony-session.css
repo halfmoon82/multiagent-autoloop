@@ -24,9 +24,10 @@ html[data-shell="harmony"] .harmony-ws-btn:disabled{opacity:.5;cursor:not-allowe
 
 /* 鸿蒙会话产物区：文件名完整换行不截断 + 下拉刷新提示条 */
 html[data-shell="harmony"] #session-workspace-body .artifact-panel{background:#fff;border:1px solid var(--line);border-radius:10px;padding:10px 12px;gap:6px;overflow-y:auto;overscroll-behavior-y:contain}
-html[data-shell="harmony"] #session-workspace-body .artifact-panel .artifact-row{align-items:flex-start;gap:8px;padding:6px 0;border-bottom:1px solid #eef3f0}
+html[data-shell="harmony"] #session-workspace-body .artifact-panel .artifact-row{flex-wrap:wrap;align-items:center;row-gap:6px;column-gap:6px;padding:6px 0;border-bottom:1px solid #eef3f0}
 html[data-shell="harmony"] #session-workspace-body .artifact-panel .artifact-row:last-child{border-bottom:0}
-html[data-shell="harmony"] #session-workspace-body .artifact-panel .artifact-name{white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;word-break:break-word;line-height:1.45;font-size:12.5px;color:var(--ink)}
+html[data-shell="harmony"] #session-workspace-body .artifact-panel .artifact-name{flex:1 1 100%;min-width:0;white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;word-break:break-word;line-height:1.45;font-size:12.5px;color:var(--ink)}
+html[data-shell="harmony"] #session-workspace-body .artifact-panel .artifact-tag{flex:0 1 auto;max-width:calc(100% - 116px);white-space:normal;overflow:visible;text-overflow:clip;margin-right:auto}
 html[data-shell="harmony"] #session-workspace-body .artifact-panel .artifact-row .button{flex:none}
 html[data-shell="harmony"] .harmony-artifact-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:4px;border-bottom:1px solid var(--line);font-size:12.5px;color:var(--ink)}
 html[data-shell="harmony"] .harmony-artifact-count{font-size:11.5px;color:var(--muted)}

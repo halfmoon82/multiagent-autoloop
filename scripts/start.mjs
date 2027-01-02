@@ -6,6 +6,7 @@ import { readRuleOptionsAsync } from '../src/rules.mjs';
 import { startDagControllers } from '../src/dag-runtime.mjs';
 import { createDagStallSweeper } from '../src/dag-stall.mjs';
 import { createCardCloseoutSweeper } from '../src/card-closeout.mjs';
+import { attachPrReviewEdgeSweeper } from '../src/pr-review-sweep.mjs';
 import { assertNoRuntimeMaintenance } from '../src/runtime-maintenance.mjs';
 import { alignRulesReleasePaths } from '../src/rules-release-paths.mjs';
 import path from 'node:path';
@@ -29,7 +30,9 @@ let dagControllers = null;
 const dagStall = process.env.AUTOLOOP_DAG === '0' || process.env.AUTOLOOP_DAG_STALL === '0' ? null : createDagStallSweeper({ config, schedulingSessions: server.schedulingSessions });
 // 孤儿 decided 卡收口巡检（无模型）：投递终结/场外交接后卡片不无限期滞留；AUTOLOOP_CARD_CLOSEOUT=0 可关闭。
 const cardCloseout = process.env.AUTOLOOP_CARD_CLOSEOUT === '0' ? null : createCardCloseoutSweeper({ config });
-const stopNotifier = () => { notifier?.stop(); closeout?.stop(); dagControllers?.stop(); dagStall?.stop(); cardCloseout?.stop(); };
+// PR 审阅/返工全终态边沿补位（Issue #1639 P1-1）：快照落盘后触发一轮巡检，AUTOLOOP_PR_EDGE_SWEEP=0 可关闭（listen 就绪后挂载）。
+let prEdgeSweep = null;
+const stopNotifier = () => { notifier?.stop(); closeout?.stop(); dagControllers?.stop(); dagStall?.stop(); cardCloseout?.stop(); prEdgeSweep?.stop(); prEdgeSweep = null; };
 server.on('close', stopNotifier);
 server.on('error', error => { console.error(`控制台启动失败：${error.message}`); stopNotifier(); process.exitCode = 1; });
 server.listen(config.port, config.host, () => {
@@ -42,6 +45,12 @@ server.listen(config.port, config.host, () => {
   }
   dagStall?.start();
   cardCloseout?.start();
+  if (server.hubSnapshot && process.env.AUTOLOOP_PR_EDGE_SWEEP !== '0') {
+    prEdgeSweep = attachPrReviewEdgeSweeper(server.hubSnapshot, {
+      root: config.root,
+      consoleUrl: `http://127.0.0.1:${server.address().port}`,
+    });
+  }
   console.log(`Autoloop 控制台：http://${config.host}:${server.address().port}`);
   console.log(`连接中台：${config.hubUrl}`);
   console.log('仅本机可访问；按 Ctrl+C 停止。');

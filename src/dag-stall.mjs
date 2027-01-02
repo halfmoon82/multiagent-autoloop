@@ -10,7 +10,7 @@ import { readdir, stat } from 'node:fs/promises';
 import { hubRequest } from './hub.mjs';
 import { createRunStore, isTerminal, ROOT_NODE, MAX_ATTEMPTS, belongsToRoot, effectiveAttempt, rootIdentity } from './dag-run.mjs';
 import { reviveNode } from './dag-controller.mjs';
-import { createBlockedEvidence, resolveDeliveryTarget } from './dag-runtime.mjs';
+import { createBlockedEvidence, resolveDeliveryTarget, wakeDagControllers } from './dag-runtime.mjs';
 import { readHubSnapshotState } from './card-closeout.mjs';
 
 export const STALL_THRESHOLD_MS = 10 * 60 * 1000;
@@ -1306,7 +1306,8 @@ export async function sweepDagStalls({
 export function createDagStallSweeper({ config, directory = path.join(config.root, 'dag-runs'), intervalMs = 5 * 60 * 1000,
   thresholdMs = STALL_THRESHOLD_MS, hub = hubRequest, fetchState, log = console.log, setTimer = setInterval, clearTimer = clearInterval,
   sent = null, workerActivity = undefined, selfHeal = true, inspectDelivery = inspectNodeDelivery, revive = null,
-  blockedEvidence = null, schedulingSessions = null, isSessionLive = null, wakeHistory = null, deliveryStore = null } = {}) {
+  blockedEvidence = null, schedulingSessions = null, isSessionLive = null, wakeHistory = null, deliveryStore = null,
+  wake = null, dagControllers = null } = {}) {
   // worker 存活证据（本机中台才看得到）：默认读 <运行目录>/worker/runs/<轮次号>-*/ 的最新文件时间。
   const workerProbe = workerActivity === undefined ? createWorkerActivityProbe({ home: config.root }) : workerActivity;
   const store = createRunStore({ directory });
@@ -1340,6 +1341,10 @@ export function createDagStallSweeper({ config, directory = path.join(config.roo
             inspectDelivery,
             revive,
             blockedEvidence,
+            wake: signal => {
+              if (typeof wake === 'function') wake(signal);
+              else wakeDagControllers(dagControllers || config, signal);
+            },
             log,
           });
         } catch (error) { log(`[dag-self-heal] 后台自愈巡检异常：${error.message}`); }
@@ -1618,6 +1623,8 @@ export async function sweepDagSelfHeal({
   revive = null,
   blockedEvidence = null,
   actionOutcomes = null,
+  wake = null,
+  dagControllers = null,
   now = Date.now(),
   log = () => {},
 } = {}) {
@@ -2031,6 +2038,17 @@ export async function sweepDagSelfHeal({
   }
 
   writeSelfHealState(directory, state);
+  const wokenRoots = new Set();
+  for (const item of [...summary.actionEscalations, ...summary.freshRevives, ...summary.receiptsSynthesized]) {
+    if (item?.runId) wokenRoots.add(item.runId);
+  }
+  for (const rootRunId of wokenRoots) {
+    const signal = { reason: 'self-heal-revive', rootRunId };
+    try {
+      if (typeof wake === 'function') wake(signal);
+      else if (dagControllers) wakeDagControllers(dagControllers, signal);
+    } catch { /* 唤醒异常不影响自愈结果 */ }
+  }
   return summary;
 }
 

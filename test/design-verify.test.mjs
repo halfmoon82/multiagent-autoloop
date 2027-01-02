@@ -74,6 +74,35 @@ test('design verifier child process inherits proxy env so npm ci can reach the r
   }
 });
 
+test('verifier script spawned inside payload.worktree resolves the installed node_modules', async () => {
+  const f = makeVerifierProject();
+  writeFileSync(path.join(f.project, 'package-lock.json'), JSON.stringify({ name: 'demo', lockfileVersion: 3, packages: {} }));
+  const modulesDir = mkdtempSync(path.join(tmpdir(), 'design-verify-deps-'));
+  mkdirSync(path.join(modulesDir, 'fixture-dep'), { recursive: true });
+  writeFileSync(path.join(modulesDir, 'fixture-dep/package.json'), JSON.stringify({ name: 'fixture-dep', version: '1.0.0', type: 'module', main: 'index.js' }));
+  writeFileSync(path.join(modulesDir, 'fixture-dep/index.js'), 'export const marker = "fixture-ok";\n');
+  mkdirSync(path.join(f.project, 'test'), { recursive: true });
+  writeFileSync(path.join(f.project, 'test/evidence.mjs'), 'import { marker } from "fixture-dep";\nconsole.log(JSON.stringify({ marker }));\n');
+  const spawned = `import { execFile } from 'node:child_process';\nimport { mkdirSync, writeFileSync } from 'node:fs';\nimport path from 'node:path';\nimport { promisify } from 'node:util';\nconst exec = promisify(execFile);\nexport async function verify(payload) {\n  const { stdout } = await exec(process.execPath, [path.join(payload.worktree, 'test/evidence.mjs')], { cwd: payload.worktree });\n  const ok = JSON.parse(stdout).marker === 'fixture-ok';\n  mkdirSync(payload.evidenceDir, { recursive: true });\n  const capture = path.join(payload.evidenceDir, 'overview-1440x900-normal.png');\n  writeFileSync(capture, 'approved-normal');\n  return { ok, checks: [{ id: 'normal', ok }], captures: [{ surfaceId: 'overview', viewport: '1440x900', state: 'normal', path: capture }] };\n}\n`;
+  writeFileSync(path.join(f.project, verifierPath), spawned);
+  sh(f.project, 'add', '-A'); sh(f.project, 'commit', '-qm', 'verifier spawning worktree script');
+  const commit = sh(f.project, 'rev-parse', 'HEAD');
+  const designBaseline = {
+    ...f.designBaseline,
+    manifest: { ...f.designBaseline.manifest, artifacts: [{ path: verifierPath, sha256: sha256(spawned) }] },
+  };
+  const depsCache = { modulesFor: async () => modulesDir, dispose() {} };
+  try {
+    const result = await verifyDesignModule({
+      nodeId: 'ui', worktree: f.project, project: f.project, git: defaultGit,
+      commit, designBaseline, contract: f.contract, depsCache,
+      evidenceDir: mkdtempSync(path.join(tmpdir(), 'design-verify-modules-')),
+    });
+    assert.equal(result.ok, true, JSON.stringify(result.evidence));
+    assert.equal(result.evidence.checks[0].ok, true);
+  } finally { rmSync(modulesDir, { recursive: true, force: true }); }
+});
+
 test('a worker-committed verifier with a different hash is rejected before import', async () => {
   const f = makeVerifierProject();
   const attacker = `export async function verify() { return { ok: true, checks: [{ id: 'attacker', ok: true }] }; }\n`;

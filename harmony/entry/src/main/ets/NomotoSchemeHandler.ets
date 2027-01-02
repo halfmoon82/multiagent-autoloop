@@ -173,9 +173,54 @@ export function describeUnavailableOperation(method: string, pathname: string): 
   return '此操作需要在控制台浏览器中完成';
 }
 
+const SESSION_CREATE_TIMEOUT_MS = 30000;
+
+interface SchemeErrorLike {
+  code?: number | string;
+  name?: string;
+  message?: string;
+}
+
 function isTimeoutForwardError(err: Object): boolean {
+  if (err && typeof err === 'object') {
+    const info = err as SchemeErrorLike;
+    const numCode = Number(info.code);
+    if (Number.isFinite(numCode) && numCode === 2300028) return true;
+    const codeStr = info.code !== undefined && info.code !== null ? String(info.code) : '';
+    const nameStr = typeof info.name === 'string' ? info.name : '';
+    const msgStr = typeof info.message === 'string' ? info.message : '';
+    const combined = `${codeStr} ${nameStr} ${msgStr}`;
+    if (/\b2300028\b|AbortError|TimeoutError|DIRECT_CONNECT_TIMEOUT|timed?\s*out|ETIMEDOUT|RESPONSE_STREAM_ERROR/i.test(combined)) {
+      return true;
+    }
+  }
   const text = String(err ?? '');
-  return /AbortError|TimeoutError|timed?\s*out|ETIMEDOUT|RESPONSE_STREAM_ERROR/i.test(text);
+  return /\b2300028\b|AbortError|TimeoutError|DIRECT_CONNECT_TIMEOUT|timed?\s*out|ETIMEDOUT|RESPONSE_STREAM_ERROR/i.test(text);
+}
+
+function isUncertainSessionCreateResponse(status: number, contentType: string, body: string): boolean {
+  if (status === 504) return true;
+  if (status >= 500 && contentType !== '' && !/^application\/json(?:;|$)/i.test(contentType)) return true;
+  if (status !== 502) return false;
+  const trimmed = String(body ?? '').trim();
+  if (!trimmed) return true;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, Object>;
+    const code = typeof parsed?.code === 'string' ? parsed.code : '';
+    if (code === 'HOST_OFFLINE' || code === 'SESSION_CREATE_UNCERTAIN') return true;
+    const msg = typeof parsed?.error === 'string' ? parsed.error : '';
+    return !msg || /bad gateway|gateway|timed?\s*out|超时|连接中断|无法连接|不可达/i.test(msg);
+  } catch {
+    return true;
+  }
+}
+
+function sessionCreateUncertainReply(): SchemeResponse {
+  return jsonReply(
+    502,
+    '控制台响应超时或连接中断，会话可能已在后台创建，请先刷新会话列表确认，避免重复创建',
+    'SESSION_CREATE_UNCERTAIN',
+  );
 }
 
 // 与 desktop/src/device-view.mjs desktopDevicePath 完全同构的设备白名单映射，硬拦截 /api/devices 等管理路由。
@@ -347,6 +392,7 @@ export interface ForwardApiInit {
   method: string;
   headers: Record<string, string>;
   body?: string | Uint8Array | null;
+  timeoutMs?: number;
 }
 
 export interface ForwardApiResponse {
@@ -971,6 +1017,7 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
       }
 
       const startingAudit = method === 'POST' && pathname === '/api/source-audits';
+      const creatingSession = method === 'POST' && pathname === '/api/scheduling-sessions';
       const creatingDag = method === 'POST' && pathname === '/api/dag-runs';
       const cancellingDag = method === 'POST' && /^\/api\/dag-runs\/[a-zA-Z0-9_-]+\/cancel$/.test(pathname);
       const isMessageSend = method === 'POST' && /^\/api\/scheduling-sessions\/[^/]+\/messages$/.test(pathname);
@@ -990,6 +1037,7 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
           method: method,
           headers: outHeaders,
           body: method === 'HEAD' ? null : (request.body ?? null),
+          timeoutMs: creatingSession ? SESSION_CREATE_TIMEOUT_MS : undefined,
         };
         const upstream = await deps.forwardApi(`${remote}${search}`, upInit);
         if (isMessageSend) {
@@ -998,6 +1046,12 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
           await fireHaptic('error');
         }
         const upHeaders = lowerCaseHeaders(upstream.headers);
+        if (creatingSession && !isDownload && !pluginFrame) {
+          const upType = upHeaders['content-type'] ?? '';
+          if (isUncertainSessionCreateResponse(upstream.status, upType, upstream.body)) {
+            return sessionCreateUncertainReply();
+          }
+        }
         if (pluginFrame && upstream.status >= 200 && upstream.status < 300) {
           const pluginHeaders: Record<string, string> = {
             'content-type': 'text/html; charset=utf-8',
@@ -1044,6 +1098,9 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
             '控制台响应超时，体检可能已在后台开始，请在列表里查看',
             'SOURCE_AUDIT_START_UNCERTAIN',
           );
+        }
+        if (creatingSession && isTimeoutForwardError(err as Object)) {
+          return sessionCreateUncertainReply();
         }
         if (creatingDag && isTimeoutForwardError(err as Object)) {
           return jsonReply(

@@ -424,6 +424,18 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
   `dag.revive`（blocked-resolved）；② 停靠节点的远期等待告警核实若发现「答复轮正在同一槽位工作树里作业」，
   不要当场 revive（会复用同槽位并发抢跑），改为把 `waiting.dueAt`/`dueAtMs` 提前到预计收工之后（带
   `dag-runs/.<runId>.node-state.lock` 原子改写并留备份），走 waiting-due 自动复活。
+- **槽位 state 释放后 worktree 被未跟踪缓存判脏 → `SLOT_DIRTY` 死循环（2027-01-02 ep1 实证）**：节点转 `waiting`
+  时 `releaseSlotWorktree`（`src/dag-wip.mjs:54-59`）`delete state[slot]` 并 `restoreWorktree`（只收跟踪文件，
+  未跟踪且未忽略的文件留在 worktree），slots.json 变空；此后 waiting-due 复活（或换节点）时
+  `dag-slots.mjs:120-126` `prepare` 见 `state[slot].nodeId !== nodeId` 视为「换节点」→ `dirty(slot)`
+  （`src/git-safe.mjs:82-107`，`git ls-files --others --exclude-standard` 有输出即脏）→ 每 tick 抛
+  `SLOT_DIRTY`「槽位 N 有未保存改动（脏），换节点前必须先保存 WIP 再释放」。本例：收尾轮在槽位 worktree 跑
+  pytest 留下 `.pytest_cache/`，仓 `.gitignore` 只忽略 `__pycache__/` 与 `*.pyc`，连报 56 次 / 14 分钟。
+  处置口径：① 核实槽位 `git status --porcelain`——唯一脏项是工具缓存（`.pytest_cache/`、`.ruff_cache/` 等）
+  而非源码时，把该目录移到 `worker/runs/<轮>-1/` 备份（不删代码、不 `git reset --hard`），下一 tick 即自愈并
+  自动派发；② 根因修复 = 目标项目 `.gitignore` 补齐工具缓存；③ 该次复活建的 dev 轮 `prepare` 会刷新到新
+  `origin/main` 并建新分支、worktree 重置，上一轮已推成果只在原分支上（`git branch -r | grep dag-<runId>`），
+  而复活提示里没有旧分支指引——值班处置须把这层接续信息写进项目 `docs/fix-ledger.jsonl` 与续跑须知。
 - **静默停靠兜底（2026-12-01 复审 P2-2 加固）**：无自动复活计划的 waiting（缺 dueAt / 已转人工）唯一通知是
   进入时一次边沿唤醒，notifyProgress 失败或重启即丢。dag-stall 新增 `findDagWaitingDormant`：
   「waiting 且无 dueAtMs 且持续超 `WAITING_DORMANT_THRESHOLD_MS`（1 小时，与 blocked dormant 同口径）」

@@ -7,7 +7,7 @@ import { seg } from './dag-slots.mjs';
 import { nodeTier, isIntegrationReview } from './dag-tier.mjs';
 import { FAILURE_CATEGORIES, classifyFailure, canBumpTierForFailure, strategyForFailureCategory, isTransientFailure } from './dag-approach.mjs';
 import { closeoutSupersededRuns } from './dag-stall.mjs';
-import { repoFromRemote } from './pr-review-chain.mjs';
+import { repoFromRemote, sameRepo } from './pr-review-chain.mjs';
 import { sanitizeCompressedOutput } from './plugins/billion-context/sanitize.mjs';
 import { mapKnownDeviations } from './dag-publish.mjs';
 import { resolveVerifyBudget, formatVerifiedSummary, recordVerifyTelemetry } from './verify-budget.mjs';
@@ -562,6 +562,28 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const changed = JSON.stringify(disk) !== JSON.stringify(n.waiting.patches || []);
     if (changed) n.waiting.patches = disk;
     return changed;
+  };
+  // G5：外部 PR 巡检核实 MERGED 后的一次性定向核对信号，只在控制器 tick 内安全消费；
+  // 绝不由外部进程直接改写 waiting.checkedAt（避免被 persist 覆盖），核对仍严格校验 reviewedHeadSha 与主干合入。
+  const pendingPatchChecks = new Map();
+  const consumeTargetedPatchCheck = (id, n, allowedKeys) => {
+    if (!allowedKeys.size) return false;
+    const patches = (Array.isArray(n?.waiting?.patches) ? n.waiting.patches : []).filter(patchActive);
+    let matched = false;
+    for (const key of allowedKeys) {
+      const sig = pendingPatchChecks.get(key);
+      if (!sig) continue;
+      if (sig.nodeId && sig.nodeId !== id) continue;
+      const hasPatchFilter = Boolean(sig.repo || sig.prNumber != null);
+      const patchHit = !hasPatchFilter || patches.some(p =>
+        (!sig.repo || sameRepo(p.repo, sig.repo))
+        && (sig.prNumber == null || Number(p.prNumber) === sig.prNumber));
+      if (!patchHit) continue;
+      pendingPatchChecks.delete(key);
+      allowedKeys.delete(key);
+      matched = true;
+    }
+    return matched;
   };
 
   const load = root => loadNodeStates(root);
@@ -1383,11 +1405,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   async function reviewWaiting(root, st) {
     let listedCards;
     const listCards = () => listedCards ??= Promise.resolve(cards.list()).then(list => Array.isArray(list) ? list : []);
+    const signalKeysAtStart = new Set(pendingPatchChecks.keys());
     for (const [id, n] of Object.entries(st.nodes)) {
       if (n.state !== 'waiting' || (n.todo && n.todo.reason !== 'waiting-due')) continue;
       if (n.waiting?.patchWait) {
         if (parkedThisTick.has(id)) continue;
         const patchesChanged = syncPatches(id, n);
+        const targetedPatchCheck = consumeTargetedPatchCheck(id, n, signalKeysAtStart);
         const patches = Array.isArray(n.waiting.patches) ? n.waiting.patches : [];
         if (!patches.length) {
           // #1139：零登记补丁等待（patches 为空）每轮同步检查远端最新 main HEAD；越过 anchorMainSha 即自动复活重审。
@@ -1403,13 +1427,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
             log(`[dag] 整合审阅节点 ${id} ${evidence}`);
             continue;
           }
-          if (patchesChanged || now() - (n.waiting.checkedAt || 0) >= INTEGRATION_PATCH_POLL_MS) {
+          if (patchesChanged || targetedPatchCheck || now() - (n.waiting.checkedAt || 0) >= INTEGRATION_PATCH_POLL_MS) {
             n.waiting.checkedAt = now();
             n.waiting.statusReason = `尚未登记修复 PR（patches 为空）：${patchRegisterGuidance(root.runId)}`;
           }
           continue;
         }
-        if (!patchesChanged && now() - (n.waiting.checkedAt || 0) < INTEGRATION_PATCH_POLL_MS) continue;
+        if (!patchesChanged && !targetedPatchCheck && now() - (n.waiting.checkedAt || 0) < INTEGRATION_PATCH_POLL_MS) continue;
         n.waiting.checkedAt = now();
         let check;
         try { check = await evaluatePatchWait(root, st, id, n); }
@@ -1433,6 +1457,11 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       pushWaitHistory(n, { ...n.waiting, revivedAt: now(), auto: true });
       n.todo = { kind: 'revive', reason: 'waiting-due', role: n.waiting?.role || 'dev', evidence: `等待到期自动复活（dueAt ${n.waiting.dueAt}）`, at: now(), auto: true };
       log(`[dag] 节点 ${id} 等待到期，自动复活重派（原到期 ${n.waiting.dueAt}）`);
+    }
+    for (const staleKey of signalKeysAtStart) {
+      const sig = pendingPatchChecks.get(staleKey);
+      if (sig?.nodeId && parkedThisTick.has(sig.nodeId)) continue;
+      pendingPatchChecks.delete(staleKey);
     }
   }
 
@@ -2394,6 +2423,16 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     },
     registerPatch(input) {
       return withRunDirMutationLock(store?.directory, rootRunId, () => store.registerReworkPatch(rootRunId, input));
+    },
+    requestPatchCheck({ nodeId = null, repo = null, prNumber = null } = {}) {
+      const cleanNodeId = typeof nodeId === 'string' && nodeId.trim() ? nodeId.trim() : null;
+      const cleanRepo = typeof repo === 'string' && repo.trim() ? repo.trim() : null;
+      const num = Number(prNumber);
+      const cleanPr = Number.isSafeInteger(num) && num > 0 ? num : null;
+      if (!cleanNodeId && !(cleanRepo && cleanPr)) return false;
+      const key = `${cleanNodeId || '*'}:${(cleanRepo || '').toLowerCase()}#${cleanPr || 0}`;
+      pendingPatchChecks.set(key, { nodeId: cleanNodeId, repo: cleanRepo, prNumber: cleanPr });
+      return true;
     },
     reconcileDelivery(input) {
       return reconcileDelivery(input);

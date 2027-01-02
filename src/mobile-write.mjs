@@ -32,6 +32,7 @@ import { SchedulingSessionError } from './scheduling-session.mjs';
 import { SessionPluginError } from './session-plugins.mjs';
 import { SessionContextError } from './session-context.mjs';
 import { DagServiceError, createDagBounded } from './dag-service.mjs';
+import { wakeDagControllers } from './dag-runtime.mjs';
 import { delegateOpenCard, resolveDelegateProject, resolveProjectFromRunCwd, CardDelegateError } from './card-delegate.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 import { redactDiagText } from './dag-run.mjs';
@@ -852,6 +853,9 @@ async function dagRunCreateRoute(res, ctx, body, req) {
   let outcome;
   try { outcome = await createDagBounded(ctx.config, payload, known.path); } catch (error) { auditFailure(ctx, req, 'dag.create', fields); throw error; }
   audit(ctx, req, 'dag.create', fields);
+  if (outcome?.status >= 200 && outcome?.status < 300) {
+    wakeDagControllers(ctx.config, { reason: 'mobile-create', rootRunId: outcome?.body?.runId || null });
+  }
   jsonResponse(res, outcome.status, { ...outcome.body, sourceDeviceId: ctx.device.id });
 }
 
@@ -867,6 +871,7 @@ async function dagRunCancelRoute(res, url, route, ctx, req) {
   let result;
   try { result = await dag.cancel(id); } catch (error) { auditFailure(ctx, req, 'dag.cancel', fields); throw error; }
   audit(ctx, req, 'dag.cancel', fields);
+  wakeDagControllers(ctx.config, { reason: 'mobile-cancel', rootRunId: id });
   jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
 }
 

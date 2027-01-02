@@ -1,0 +1,126 @@
+{
+  "plan_id": "2027-01-02-nomoto-rebrand-seo",
+  "title": "NoMoTo 品牌统一、双名兼容与 AI Agent / ADE / Harness 分类搜索优化（阶段 A）",
+  "status": "confirmed",
+  "confirmed_on": "2027-01-02",
+  "epic_issue": 1668,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1668",
+  "decisionRef": "console-session:8bdffd8a-9c01-4b4e-8323-cf88040a24d6 主人 2027-01-02 拍板保留 halfmoon82/nomoto 与 nomoto.socialmore.net、package 与控制台安装包名一并改为 nomoto、按 ADE/Harness 分类消歧，并同意直接正式落盘",
+  "optionalHighRiskActions": [],
+  "design": {
+    "manifestPath": "docs/design/2027-01-02-nomoto-rebrand-seo/design-manifest.json",
+    "approvalPath": "docs/design/2027-01-02-nomoto-rebrand-seo/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "compat-dual-name",
+      "issue": 1669,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1669",
+      "title": "放宽旧包名硬校验并清理默认仓库与会话标识文案",
+      "depends_on": [],
+      "complexity": "heavy",
+      "contract": {
+        "input": "PRD/Spec 节点 2.1，Issue #1669；阶段 A 必须先完成新旧包名双兼容，暂不修改根 package.json",
+        "output": "src/console-recovery.mjs 第 16 行接受 multiagent-autoloop 与 nomoto（保留 pkg.name === name）；src/projects.mjs 第 432 行同步接受双名；src/rules-release-paths.mjs 匹配 releases/(?:multiagent-autoloop|nomoto)-<ver>；src/pr-review-wiring.mjs 默认 repo 改 halfmoon82/nomoto；src/scheduling-session.mjs clientInfo 改 nomoto-console / NoMoTo 控制台；scripts/console-recovery-drill.mjs 支持双名；补齐回归测试",
+        "error_behavior": "未知包名或 manifest.name 与 package.json.name 错配仍严格拒绝；旧 release 路径目标不存在时 fail-closed 不改写且保留备份与审计日志",
+        "acceptance_example": "nomoto 与 multiagent-autoloop 恢复校验、项目识别与路径对齐正反例测试通过，npm test 全绿",
+        "files": [
+          "src/console-recovery.mjs",
+          "src/projects.mjs",
+          "src/rules-release-paths.mjs",
+          "src/pr-review-wiring.mjs",
+          "src/scheduling-session.mjs",
+          "scripts/console-recovery-drill.mjs",
+          "test/console-recovery.test.mjs",
+          "test/rules-release-paths.test.mjs",
+          "test/approved-projects.test.mjs",
+          "test/project-create.test.mjs",
+          "test/scheduling-session.test.mjs",
+          "test/pr-review-chain.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "site-seo-geo",
+      "issue": 1670,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1670",
+      "title": "统一 README 与官网外链至 halfmoon82/nomoto 并补齐 ADE/Harness 消歧与 GEO 元数据",
+      "depends_on": [],
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD/Spec 节点 2.2，Issue #1670；严格禁止把产品名拼成 NoMoTo ADE 或 NoMoTo（ADE）",
+        "output": "README.md 与 README.zh-CN.md H1 改为纯 # NoMoTo 并补充 ADE/Harness 品类副标；scripts/lib/nomoto-site/ 中 index.html、en.html、harness.html、llms.txt 所有仓库与文档链接统一为 halfmoon82/nomoto；JSON-LD 补充 applicationSubCategory、Agent Harness 关键词与 disambiguatingDescription（声明与船舶模型/日本姓氏无关）；harness.html 关联 #software；llms.txt 补 Category/Disambiguation/Works with；sitemap.xml 更新 lastmod；迁移 test/nomoto-public-overview.test.mjs 断言",
+        "error_behavior": "不得更改视觉布局、历史归档下载链接（v2.6.1/v2.0.0）与阶段 A 当前 .tar.gz 文件名；不得触发 landing-ade.verify.mjs 禁用拼接或 JSON-LD 解析失败",
+        "acceptance_example": "JSON-LD 合法且含消歧与 Agent Harness 字段，llms.txt 全链指向 halfmoon82/nomoto，test/nomoto-public-overview.test.mjs 与 npm test 全绿",
+        "design": {
+          "surfaceIds": [
+            "site-repo-links-and-schema"
+          ]
+        },
+        "files": [
+          "README.md",
+          "README.zh-CN.md",
+          "scripts/lib/nomoto-site/index.html",
+          "scripts/lib/nomoto-site/en.html",
+          "scripts/lib/nomoto-site/harness.html",
+          "scripts/lib/nomoto-site/llms.txt",
+          "scripts/lib/nomoto-site/sitemap.xml",
+          "scripts/lib/nomoto-site/robots.txt",
+          "test/nomoto-public-overview.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "client-links-stats",
+      "issue": 1671,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1671",
+      "title": "切换网页/手机端外链、下载统计默认仓库、更新来源文案与安装指引",
+      "depends_on": [],
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD/Spec 节点 2.3，Issue #1671；保留 LEGACY_RELEASE_REPO 等旧名兼容兜底常量不动",
+        "output": "public/index.html 与 mobile/app/www/index.html 顶栏 powered by 与星标链接改 halfmoon82/nomoto；mobile/app/www/update.mjs 来源文案改 github.com/halfmoon82/nomoto；scripts/lib/github-public-stats.mjs DEFAULT_GITHUB_REPO 改 halfmoon82/nomoto；docs/install/playbook.md 更新仓库地址并补 v2.6.4 过渡升级提示；同步更新相关测试断言",
+        "error_behavior": "不得修改视觉布局、App 安装包 ID、LEGACY_RELEASE_REPO/LEGACY_UPDATE_REPO/DESKTOP_LEGACY_RELEASE_REPO 兜底常量或第三方 LICENSE 文件",
+        "acceptance_example": "test/brand-parity.test.mjs、test/github-public-stats.test.mjs、test/mobile-update.browser.test.mjs 与 npm test / npm run test:browser 全绿",
+        "design": {
+          "surfaceIds": [
+            "console-topbar-links",
+            "mobile-update-source-copy"
+          ]
+        },
+        "files": [
+          "public/index.html",
+          "mobile/app/www/index.html",
+          "mobile/app/www/update.mjs",
+          "mobile/app/native/test/cool/autoloop/console/update/UpdateVerifierTest.java",
+          "scripts/lib/github-public-stats.mjs",
+          "docs/install/playbook.md",
+          "test/brand-parity.test.mjs",
+          "test/github-public-stats.test.mjs",
+          "test/mobile-update.browser.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "integration-review",
+      "issue": 1672,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1672",
+      "title": "阶段 A 品牌统一、双名兼容与 ADE/Harness 消歧只读整合审阅",
+      "depends_on": [
+        "compat-dual-name",
+        "site-seo-geo",
+        "client-links-stats"
+      ],
+      "complexity": "heavy",
+      "integration_review": true,
+      "read_only": true,
+      "contract": {
+        "input": "全部 3 个业务节点交付 PR、PRD/Spec 验收标准与设计对照页",
+        "output": "独立只读核验双名兼容、兜底常量未误删、App ID/环境变量/历史归档零误改、JSON-LD 合法性与消歧一致性，确认无 NoMoTo ADE 禁用拼接并输出阶段 B 切换核验清单",
+        "error_behavior": "发现 P0–P2 问题直接阻断退回对应节点；不直接改代码、不执行线上 GitHub 更名或发版",
+        "acceptance_example": "npm test、npm run test:browser、npm --prefix desktop test 全部通过，P0–P2 清零",
+        "files": []
+      }
+    }
+  ]
+}
