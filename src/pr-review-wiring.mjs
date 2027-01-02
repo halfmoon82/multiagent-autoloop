@@ -6,7 +6,7 @@ const SWEEP = 'PR审阅链巡检';
 const types = ['chain.pr.review', 'chain.pr.rework'];
 const matches = (pattern, type) => pattern === '*' || pattern === type || (pattern.endsWith('.*') && type.startsWith(pattern.slice(0, -1)));
 
-export function buildPrReviewWiring(raw, { source, worker, agent, project, consoleDir, root, node, repo = 'halfmoon82/multiagent-autoloop' }) {
+export function buildPrReviewWiring(raw, { source, worker, agent, project, consoleDir, root, node, repo = 'halfmoon82/nomoto' }) {
   if (![project, consoleDir, root, node].every(value => typeof value === 'string' && path.isAbsolute(value))) throw new Error('路径必须是绝对路径');
   if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(repo)) throw new Error('仓库格式错误');
   if (!raw.sources?.[source] || !raw.agents?.[agent] || raw.agents[agent].worker !== worker || raw.agents[agent].access === 'read') throw new Error('来源或可写执行者未登记');

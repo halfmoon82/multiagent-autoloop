@@ -28,10 +28,9 @@ async function wait(check, ms) {
   }
   throw Error('drill timeout');
 }
-function fixture(version, bad = false) {
+function fixture(version, bad = false, name = 'nomoto') {
   const dir = join(base, version);
   mkdirSync(join(dir, 'scripts'), { recursive: true });
-  const name = 'multiagent-autoloop';
   const files = Object.entries({
     'package.json': JSON.stringify({ name, version }), 'package-lock.json':'{}',
     'scripts/start.mjs': bad ? 'process.exit(1)' : `
@@ -53,7 +52,7 @@ try {
   await once(temp, 'listening');
   const port = temp.address().port;
   temp.close();
-  const [dir, hash] = fixture('1.0.0');
+  const [dir, hash] = fixture('1.0.0', false, 'multiagent-autoloop');
   writeFileSync(join(base,'config.json'), JSON.stringify({url: 'http://127.0.0.1:' + hub.address().port, owner:'fixture'}));
   const unit = { Label:id, ProgramArguments:[process.execPath, join(dir,'scripts/start.mjs')],
     EnvironmentVariables:{AGENT_AUTOLOOP_HOME:base,AUTOLOOP_CONSOLE_PORT:String(port)},

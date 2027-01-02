@@ -2,9 +2,9 @@
   <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
 </div>
 
-# NoMoTo · Multiagent Autoloop
+# NoMoTo
 
-**A local control plane that helps AI agents carry work across projects, sessions, and review—through to a verifiable delivery.**
+**AI Agent Development Environment (ADE) & local Agent Harness control plane — carry work across projects, sessions, and review through to a verifiable delivery.**
 
 NoMoTo coordinates the tools you already use, such as Codex, Claude Code, WorkBuddy, and Antigravity. It is **not** another model client, and it does not replace the upstream Agent Autoloop runtime.
 

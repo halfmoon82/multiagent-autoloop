@@ -159,3 +159,16 @@ test('alignRulesReleasePaths：全部目标缺失时 fail-closed 不改写也不
   assert.equal(readdirSync(dir).filter(n => n.startsWith('rules.json.bak-align-')).length, 0);
   assert.equal(existsSync(path.join(dir, 'logs', 'rules-release-path-align.jsonl')), false);
 });
+
+test('rewriteReleasePaths：同时对齐 releases/multiagent-autoloop-* 与 releases/nomoto-* 且缺文件不改写', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'rules-align-dual-'));
+  const current = path.join(dir, 'releases', 'nomoto-2.7.0');
+  touch(path.join(current, 'scripts', 'pr-review-sweep.mjs'));
+  const oldLegacy = path.join(dir, 'releases', 'multiagent-autoloop-2.6.3', 'scripts', 'pr-review-sweep.mjs');
+  const oldNomoto = path.join(dir, 'releases', 'nomoto-2.6.4', 'scripts', 'pr-review-sweep.mjs');
+  assert.equal(rewriteReleasePaths(oldLegacy, { currentDir: current }).text, path.join(current, 'scripts', 'pr-review-sweep.mjs'));
+  assert.equal(rewriteReleasePaths(oldNomoto, { currentDir: current }).text, path.join(current, 'scripts', 'pr-review-sweep.mjs'));
+  const missingNomoto = rewriteReleasePaths(`node ${dir}/releases/nomoto-2.6.4/scripts/gone.mjs`, { currentDir: current });
+  assert.equal(missingNomoto.rewrites.length, 0);
+  assert.match(missingNomoto.text, /nomoto-2\.6\.4/);
+});

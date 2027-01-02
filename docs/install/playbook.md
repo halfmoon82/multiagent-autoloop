@@ -37,7 +37,7 @@ const fs = require("fs");
 const path = require("path");
 const [rulesFile, currentDir] = process.argv.slice(1);
 const raw = JSON.parse(fs.readFileSync(rulesFile, "utf8"));
-const re = /(\/[^\s"'\''`]*\/releases\/multiagent-autoloop-[^/\s"'\''`;,()&|<>，。；：、）]+)/g;
+const re = /(\/[^\s"'\''`]*\/releases\/(?:multiagent-autoloop|nomoto)-[^/\s"'\''`;,()&|<>，。；：、）]+)/g;
 const current = path.resolve(currentDir);
 const stale = [];
 const scan = (loc, value) => {
@@ -57,6 +57,8 @@ scan("agents", raw.agents);
 if (stale.length) { console.log("发现旧 release 路径残留：\n" + stale.join("\n")); process.exit(1); }
 console.log("ok: agents / rules.cwd / rules.prompt 无旧 release 路径残留");
 ' "$AGENT_AUTOLOOP_HOME/rules.json" "$CURRENT_DIR"
+> 升级提示：若存量恢复脚本早于过渡兼容版 `v2.6.4`（仅识别旧包名 `multiagent-autoloop`），请先升级至过渡兼容版 `v2.6.4`，再切换至 `nomoto-<version>.tar.gz`。
+
 # 若本次启动触发了自动对齐，核对备份与审计记录：
 test -f "$AGENT_AUTOLOOP_HOME/logs/rules-release-path-align.jsonl" && tail -n 5 "$AGENT_AUTOLOOP_HOME/logs/rules-release-path-align.jsonl"
 ```
@@ -574,7 +576,7 @@ node scripts/install-pr-review-wiring.mjs --project "$PROJECT_DIR" --console-dir
 先按 2.0 开启官方免域名远程通道（仅同一局域网使用时可不开）。
 
 - **动作**：
-  1. 从国内高速镜像 [https://nomoto.socialmore.net/](https://nomoto.socialmore.net/#download) 或官方 [GitHub Releases](https://github.com/halfmoon82/multiagent-autoloop/releases)（`halfmoon82/nomoto` 与历史名称 `halfmoon82/multiagent-autoloop` 双向等价兼容，更名后自动重定向）分开定位：控制台安装包在正式 `v*` release，Android APK 在正式 `app-v*` release，macOS 桌面端 DMG 在正式 `desktop-v*` release（排除 draft/prerelease），不假定同版号或同一页面有 APK，不用可能指向其他产品线的 `/releases/latest` 找 App。读取对应 App release 的实际附件名、下载链接和随附校验和；若该版未附 APK 或校验和，如实报告缺失，不编造路径或声称控制台 `manifest.json` 提供 APK 校验。请用户下载实际 APK 附件并在 Android 安装（需允许「安装未知来源应用」）。
+  1. 从国内高速镜像 [https://nomoto.socialmore.net/](https://nomoto.socialmore.net/#download) 或官方 [GitHub Releases](https://github.com/halfmoon82/nomoto/releases)（`halfmoon82/nomoto` 与历史名称 `halfmoon82/multiagent-autoloop` 双向等价兼容，更名后自动重定向）分开定位：控制台安装包在正式 `v*` release，Android APK 在正式 `app-v*` release，macOS 桌面端 DMG 在正式 `desktop-v*` release（排除 draft/prerelease），不假定同版号或同一页面有 APK，不用可能指向其他产品线的 `/releases/latest` 找 App。读取对应 App release 的实际附件名、下载链接和随附校验和；若该版未附 APK 或校验和，如实报告缺失，不编造路径或声称控制台 `manifest.json` 提供 APK 校验。请用户下载实际 APK 附件并在 Android 安装（需允许「安装未知来源应用」）。
   2. 用户在电脑浏览器打开 `http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT` →「设备授权」→「生成一次性二维码」（10 分钟内单次消费有效，同时展示二维码、同 Wi-Fi 6 位对位码与一键复制备用绑定码）。
   3. 用户在手机 App 或 Mac 客户端的「设备绑定」页任选其一完成绑定：① 同 Wi-Fi 下扫描发现并输入 **6 位对位码**；② 点「相机扫码/选截图」扫电脑上的二维码；③ 无相机或跨设备时点电脑端「一键复制」完整绑定码后粘贴连接。
 - **验证**（你做，不需要用户提供任何令牌）：

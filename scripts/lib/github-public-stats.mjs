@@ -4,9 +4,10 @@
 import { randomBytes } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { repoAliasesFor } from '../../src/pr-review-chain.mjs';
 import { createOssClient, sha256Hex } from './oss-logs.mjs';
 
-export const DEFAULT_GITHUB_REPO = 'halfmoon82/multiagent-autoloop';
+export const DEFAULT_GITHUB_REPO = 'halfmoon82/nomoto';
 export const GITHUB_STATS_OBJECT_KEY = 'github-stats.json';
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const INSTALLER_ASSET_RE = /\.(?:tar\.gz|apk|dmg)$/i;
@@ -127,9 +128,25 @@ export async function fetchGithubReleaseStats({
   };
   if (token) headers.authorization = `Bearer ${token}`;
 
+  const aliases = repoAliasesFor(repo);
+  const candidates = aliases.length ? aliases : [String(repo)];
+  let activeRepo = candidates[0];
+
   const releases = [];
   for (let page = 1; page <= MAX_RELEASE_PAGES; page += 1) {
-    const res = await fetchImpl(`https://api.github.com/repos/${repo}/releases?per_page=100&page=${page}`, { headers });
+    let res = await fetchImpl(`https://api.github.com/repos/${activeRepo}/releases?per_page=100&page=${page}`, { headers });
+    if (page === 1 && res.status === 404 && candidates.length > 1) {
+      for (const fallbackRepo of candidates.slice(1)) {
+        const retryRes = await fetchImpl(`https://api.github.com/repos/${fallbackRepo}/releases?per_page=100&page=${page}`, { headers });
+        if (retryRes.ok) {
+          activeRepo = fallbackRepo;
+          res = retryRes;
+          break;
+        }
+        res = retryRes;
+        if (retryRes.status !== 404) break;
+      }
+    }
     if (!res.ok) throw new Error(`拉取 GitHub Releases 失败（HTTP ${res.status}）`);
     const batch = await res.json();
     if (!Array.isArray(batch)) throw new Error('GitHub Releases 响应格式异常');
@@ -140,7 +157,7 @@ export async function fetchGithubReleaseStats({
   let views14d = null;
   let uniqueVisitors14d = null;
   if (token) {
-    const viewRes = await fetchImpl(`https://api.github.com/repos/${repo}/traffic/views`, { headers });
+    const viewRes = await fetchImpl(`https://api.github.com/repos/${activeRepo}/traffic/views`, { headers });
     if (viewRes.ok) {
       const data = await viewRes.json().catch(() => null);
       views14d = safeCount(data?.count);
@@ -151,7 +168,7 @@ export async function fetchGithubReleaseStats({
   }
 
   return summarizeGithubReleases(releases, {
-    repo,
+    repo: activeRepo,
     views14d,
     uniqueVisitors14d,
     updatedAt: now().toISOString(),

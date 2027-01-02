@@ -1916,7 +1916,7 @@ export class SchedulingSessionManager {
       const initialized = await connection.agent.request(methods.agent.initialize, {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: 'multiagent-autoloop-console', title: 'Multiagent Autoloop 控制台', version: '0.1.0' },
+        clientInfo: { name: 'nomoto-console', title: 'NoMoTo 控制台', version: '0.1.0' },
       });
       record.agent = initialized.agentInfo?.title || initialized.agentInfo?.name || record.agent;
 

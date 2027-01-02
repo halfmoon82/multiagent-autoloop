@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
+  DEFAULT_GITHUB_REPO,
   appendGithubStatsHistory,
   classifyReleaseKind,
   createGithubStatsOssClient,
@@ -89,6 +90,110 @@ test('fetchGithubReleaseStats paginates releases and degrades gracefully when tr
   assert.deepEqual(stats.byKind, { console: 100, app: 5, desktop: 0 });
   assert.equal(stats.views14d, null);
   assert.equal(stats.uniqueVisitors14d, null);
+});
+
+test('fetchGithubReleaseStats falls back to alias repo on page-1 HTTP 404 and keeps using activeRepo', async () => {
+  const seen = [];
+  const fetchImpl = async url => {
+    const target = String(url);
+    seen.push(target);
+    if (target.includes('/repos/halfmoon82/nomoto/')) {
+      return new Response('not found', { status: 404 });
+    }
+    if (target.includes('/repos/halfmoon82/multiagent-autoloop/releases') && target.endsWith('page=1')) {
+      return Response.json(Array.from({ length: 100 }, (_, i) => ({
+        tag_name: `v1.0.${i}`,
+        draft: false,
+        assets: [{ name: `pkg-${i}.tar.gz`, download_count: 1 }],
+      })));
+    }
+    if (target.includes('/repos/halfmoon82/multiagent-autoloop/releases') && target.endsWith('page=2')) {
+      return Response.json([{ tag_name: 'app-v2.0.0', draft: false, assets: [{ name: 'a.apk', download_count: 7 }] }]);
+    }
+    if (target.includes('/repos/halfmoon82/multiagent-autoloop/traffic/views')) {
+      return Response.json({ count: 321, uniques: 88 });
+    }
+    return new Response('unexpected', { status: 500 });
+  };
+  const stats = await fetchGithubReleaseStats({
+    token: 'tok-test',
+    fetchImpl,
+    now: () => new Date('2027-01-02T06:00:00Z'),
+  });
+  assert.deepEqual(seen, [
+    'https://api.github.com/repos/halfmoon82/nomoto/releases?per_page=100&page=1',
+    'https://api.github.com/repos/halfmoon82/multiagent-autoloop/releases?per_page=100&page=1',
+    'https://api.github.com/repos/halfmoon82/multiagent-autoloop/releases?per_page=100&page=2',
+    'https://api.github.com/repos/halfmoon82/multiagent-autoloop/traffic/views',
+  ]);
+  assert.equal(stats.repo, 'halfmoon82/multiagent-autoloop');
+  assert.equal(stats.installerDownloads, 107);
+  assert.deepEqual(stats.byKind, { console: 100, app: 7, desktop: 0 });
+  assert.equal(stats.views14d, 321);
+  assert.equal(stats.uniqueVisitors14d, 88);
+});
+
+test('fetchGithubReleaseStats does not swallow non-404 errors or retry alias on page > 1', async () => {
+  const seen403 = [];
+  await assert.rejects(
+    () => fetchGithubReleaseStats({
+      fetchImpl: async url => {
+        seen403.push(String(url));
+        return new Response('rate limited', { status: 403 });
+      },
+    }),
+    /HTTP 403/,
+  );
+  assert.equal(seen403.length, 1);
+
+  const seen500 = [];
+  await assert.rejects(
+    () => fetchGithubReleaseStats({
+      fetchImpl: async url => {
+        seen500.push(String(url));
+        return new Response('server error', { status: 500 });
+      },
+    }),
+    /HTTP 500/,
+  );
+  assert.equal(seen500.length, 1);
+
+  const seenFallback500 = [];
+  await assert.rejects(
+    () => fetchGithubReleaseStats({
+      fetchImpl: async url => {
+        const target = String(url);
+        seenFallback500.push(target);
+        if (target.includes('/repos/halfmoon82/nomoto/')) return new Response('not found', { status: 404 });
+        return new Response('server error', { status: 500 });
+      },
+    }),
+    /HTTP 500/,
+  );
+  assert.equal(seenFallback500.length, 2);
+
+  const seenPage2 = [];
+  await assert.rejects(
+    () => fetchGithubReleaseStats({
+      fetchImpl: async url => {
+        const target = String(url);
+        seenPage2.push(target);
+        if (target.endsWith('page=1')) {
+          return Response.json(Array.from({ length: 100 }, (_, i) => ({
+            tag_name: `v1.0.${i}`,
+            draft: false,
+            assets: [],
+          })));
+        }
+        return new Response('not found', { status: 404 });
+      },
+    }),
+    /HTTP 404/,
+  );
+  assert.deepEqual(seenPage2, [
+    'https://api.github.com/repos/halfmoon82/nomoto/releases?per_page=100&page=1',
+    'https://api.github.com/repos/halfmoon82/nomoto/releases?per_page=100&page=2',
+  ]);
 });
 
 test('atomic state cache, history append, and OSS readback verification work cleanly', async () => {
@@ -211,6 +316,7 @@ test('site-publish loadWebSummary preserves summary.github cache so release publ
       DL_EGRESS_UNIT_PRICE_CNY_PER_GB: '1',
     });
     assert.deepEqual(summary.github, stats);
+    assert.equal(DEFAULT_GITHUB_REPO, 'halfmoon82/nomoto');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

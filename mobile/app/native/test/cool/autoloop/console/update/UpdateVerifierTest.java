@@ -17,7 +17,7 @@ public class UpdateVerifierTest {
   }
 
   @Test public void onlyGithubHttpsUrlsAreAllowed() {
-    assertTrue(UpdateVerifier.isAllowedUrl("https://github.com/halfmoon82/multiagent-autoloop/releases/download/app-v1.6.0/nomoto-v1.6.0.apk"));
+    assertTrue(UpdateVerifier.isAllowedUrl("https://github.com/halfmoon82/nomoto/releases/download/app-v1.6.0/nomoto-v1.6.0.apk"));
     for (String bad : new String[] { null, "", "http://github.com/x/y.apk", "https://evil.example/github.com/x.apk",
         "https://github.com.evil.example/x.apk", "file:///sdcard/x.apk", "https://github.com/../etc/passwd" }) {
       assertFalse(String.valueOf(bad), UpdateVerifier.isAllowedUrl(bad));

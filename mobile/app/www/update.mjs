@@ -87,7 +87,7 @@ export function updateView(result, current) {
   if (!result || typeof result !== 'object') return { tone: 'err', badge: '检查失败', title: '检查更新失败，请重试。', retry: true };
   const hasExplicitSource = result.source === 'oss' || result.source === 'github';
   if (result.status === 'up-to-date') {
-    const srcNote = hasExplicitSource ? `（检查源：${result.source === 'oss' ? APP_OSS_HOST : 'github.com/halfmoon82/multiagent-autoloop'}）` : '';
+    const srcNote = hasExplicitSource ? `（检查源：${result.source === 'oss' ? APP_OSS_HOST : 'github.com/halfmoon82/nomoto'}）` : '';
     return { tone: 'ok', badge: '已是最新', title: `当前 v${current} 已是最新版本${srcNote}。` };
   }
   if (result.status === 'no-release') return { tone: 'ok', badge: '无发布', title: `当前还没有 App 的正式 release（当前 v${current}）。` };
@@ -98,7 +98,7 @@ export function updateView(result, current) {
     const source = apk
       ? (apk.source === 'oss' || apk.source === 'github' ? apk.source : (apkIsOss ? 'oss' : 'github'))
       : (result.source === 'oss' ? 'oss' : 'github');
-    const sourceHost = source === 'oss' ? APP_OSS_HOST : 'github.com/halfmoon82/multiagent-autoloop';
+    const sourceHost = source === 'oss' ? APP_OSS_HOST : 'github.com/halfmoon82/nomoto';
     const showFallbackNote = Boolean(result.fallbackUsed && (!result.source || source === result.source));
     const sourceText = hasExplicitSource || Boolean(apk)
       ? ` · 实际下载源：${sourceHost}${showFallbackNote ? '（已自动回退备用源）' : ''}`
