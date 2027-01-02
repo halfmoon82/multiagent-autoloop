@@ -1,11 +1,11 @@
-// issue #1604：控制台升级后 rules.json 里内置代理的命令仍指向旧 release 目录（如 .../releases/multiagent-autoloop-2.4.2/scripts/pr-review-sweep.mjs）。
-// 启动时只把「指向 releases/multiagent-autoloop-<任意版本>/ 的绝对路径」改写为当前代码目录下的同一相对路径；
+// issue #1604：控制台升级后 rules.json 里内置代理的命令仍指向旧 release 目录（如 .../releases/multiagent-autoloop-2.4.2/scripts/pr-review-sweep.mjs 或 .../releases/nomoto-2.7.0/...）。
+// 启动时只把「指向 releases/(multiagent-autoloop|nomoto)-<任意版本>/ 的绝对路径」改写为当前代码目录下的同一相对路径；
 // 当前版本里不存在该文件时不改写（fail closed），并留一份 rules.json 备份与审计日志。
 import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, renameSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 
-// 匹配形如 /.../releases/multiagent-autoloop-2.4.2 或 /.../releases/multiagent-autoloop-2.4.2/scripts/... 的绝对路径 token（含 cwd、sh -c 与 prompt 内嵌路径）。
-const RELEASE_PATH = /(\/[^\s"'`]*\/releases\/multiagent-autoloop-[^/\s"'`;,()&|<>，。；：、）]+)(\/[^\s"'`;,()&|<>，。；：、）]*)?/g;
+// 匹配形如 /.../releases/multiagent-autoloop-2.4.2 或 /.../releases/nomoto-2.7.0/scripts/... 的绝对路径 token（含 cwd、sh -c 与 prompt 内嵌路径）。
+const RELEASE_PATH = /(\/[^\s"'`]*\/releases\/(?:multiagent-autoloop|nomoto)-[^/\s"'`;,()&|<>，。；：、）]+)(\/[^\s"'`;,()&|<>，。；：、）]*)?/g;
 
 export function rewriteReleasePaths(text, { currentDir, exists = existsSync } = {}) {
   if (typeof text !== 'string' || !currentDir) return { text, rewrites: [] };

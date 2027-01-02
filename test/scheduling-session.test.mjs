@@ -69,6 +69,46 @@ function fakeAdapter({ askPermission = false, failInitialize = false, stderrByte
   return { process, requests };
 }
 
+test('工具调用后的空白分片不累积，消息内部的空行和代码缩进保留并写入存档', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'session-output-boundary-'));
+  const chunk = text => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+  const fake = fakeAcp({ updates: [
+    chunk('第一段'),
+    { sessionUpdate: 'tool_call', toolCallId: 'call-1', title: 'fixture', status: 'pending' },
+    chunk('\n\n\n'), chunk('\n\n'), chunk('第二段\n\n```\n  code\n```'),
+  ] });
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, spawnFn: () => fake.child });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('output-boundary'), prompt: 'fixture' });
+  await waitFor(() => manager.list().find(session => session.id === id)?.status === 'idle');
+  const expected = '第一段\n第二段\n\n```\n  code\n```';
+  assert.equal(manager.list().find(session => session.id === id).messages.at(-1).text, expected);
+  assert.equal((await manager.archive.read(id)).messages.at(-1).text, expected);
+});
+
+test('消息 ID 切换时忽略分片里的前导空行，同一消息的空白原样保留', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'session-message-boundary-'));
+  const chunk = (messageId, text) => ({ sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
+  const fake = fakeAcp({ updates: [chunk('a', '第一段'), chunk('a', '\n\n内部'), chunk('b', '\n\n'), chunk('b', '  第二段')] });
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, spawnFn: () => fake.child });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('message-boundary'), prompt: 'fixture' });
+  await waitFor(() => manager.list().find(session => session.id === id)?.status === 'idle');
+  assert.equal(manager.list().find(session => session.id === id).messages.at(-1).text, '第一段\n\n内部\n  第二段');
+});
+
+test('新消息开始时保留前一条正文尾部的段落空行', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'session-output-trailing-'));
+  const chunk = (messageId, text) => ({ sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
+  const fake = fakeAcp({ updates: [chunk('a', '前文\n\n\n'), chunk('b', '后文')] });
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, spawnFn: () => fake.child });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('trailing-boundary'), prompt: 'fixture' });
+  await waitFor(() => manager.list().find(session => session.id === id)?.status === 'idle');
+  assert.equal(manager.list().find(session => session.id === id).messages.at(-1).text, '前文\n\n\n后文');
+  assert.equal((await manager.archive.read(id)).messages.at(-1).text, '前文\n\n\n后文');
+});
+
 test('DAG delivery receipt follows a live same-project continuation and rejects another project', async t => {
   const manager = new SchedulingSessionManager({ hubScheduling: false });
   t.after(() => manager.dispose());

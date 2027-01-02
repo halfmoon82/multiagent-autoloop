@@ -522,3 +522,34 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
 - **配套要求**：长活流水线必须按件落盘进度（样例：`projects/H02-jerusalem-ep1/reviews/shots_state.json` 每镜一存），会话被掐只损当前一件、可断点续跑，不整批重来——这样即使估错时长，损失也有上界。
 
 - **2027-01-02 补：换打法路由同样要带 `timeout`**：`DAG·AI视频工作区·dev·heavy` 已指向 420 分钟的长会话执行者，但节点换打法后走的是 `DAG·换打法·dag.ai.dev.heavy.via-f0d485f4e88411eb`，当时仍指向无 `timeout` 的 `coord-acp-antigravity-tier-heavy`（默认 180 分钟）；2027-01-02 这一轮该节点实跑 141 分钟（23:01Z→01:22Z）后交 `waiting`。已新建 `coord-acp-antigravity-tier-heavy-long`（复制自 `coord-acp-antigravity-tier-heavy`，`timeout: 420`），把该换打法规则 `to` 指过去（改前备份 `rules.json.bak-selfheal-antigravity-heavy-long-20270102-092751`）。核对口径：同一项目的 dev / 换打法 两类规则都要查，不能只看 `dev.heavy` 一条；改完用 Hub `list_rules` 确认 `agent` 已变（Hub 每次现读 `rules.json`，无需重启）；实案：改完 11 秒后主人回答卡片 867，复活出的 `dagrun-mydqskrc-11196625`（gen2 att3，hub run 107528）派发目标立刻变成 `coord-acp-antigravity-tier-heavy-long`，`worker/runs/107528-1/entry.json` 里 `timeout: 420` 生效。
+
+## 24. gated 审片节点被「上游已 accepted 的成品」卡死（2027-01-02，AI视频工作区 ep1-v2 实案）
+
+背景：`dagrun-myaueqc2-7e1d3d7c` 的审片节点 `full-review-v2` 连跑 6 个 attempt（gen1 antigravity×3，满 3 次换打法 → gen2 claude×3）全部 `outcome:failed`、`failureCategory=approach`，随后转 `gated`（`gateReason=outcome:failed`）。审片报告 `verdict=rework_required`、p0=0 **p1=6** p2=3 p3=4，6 条 P1 全部 `upstream_node=generate-and-review-shots-v2`（已 `accepted`、PR #83 已合）——即「审片不放行，但需要改的东西在上游的已验收节点里」。
+
+**为什么此时无路可走（三项机制事实，先核过再动手）**
+
+- **accepted 节点不可重开**：`src/dag-controller.mjs:172-178` 的 `REVIVE_REASONS` 只给 `blocked/gated/waiting/dev` 配 reason，`accepted` 无任何合法 reason（`reviveNode` 抛 `REVIVE_REASON_REQUIRED`）；`src/sched-action.mjs:15` 的 `ACTION_TYPES` 只有 `dag.revive/dag.create/run_rule/pause_rule/delegate`，没有 `dag.reopen`；§20 的「整合审阅返工补丁」口径（`dag.register_patch` + rework worktree）只适用 `integration_review:true` 的节点，不带此标记的审片节点套不上。
+- **对 gated 审片节点 revive 是空转**：gated 的合法 reason 只有 `gated-resolved` / `change-approach`，两者都是「新 generation 再跑一遍同一审片」，输入（同一份成片）没变就只会得到同一结论；本轮 6 次 attempt 已经跨平台复读过 6 遍同一结论。
+- **计划里没有回镜头的边**：plan `docs/dag-plans/2026-12-31-jerusalem-ep1-v2.json` 的 9 个节点是单向链，没有「审片打回→重做镜头」的返工边；v1 的先例是主人另确认一条返工 DAG 计划（`docs/dag-plans/2026-12-30-jerusalem-ep1-rework.json`）。调度会话不能自己 dag.create。
+
+**处置口径（gated 审片类节点唤后）**
+
+1. **先核实审片证据是不是真的**：逐条读 P1，确认是具体可复现的画面问题（镜头号 + 事实依据），不是模板套话或误判；是误判就按 §13.1 处理并 revive `gated-resolved`。
+2. **确认为真且要改的是上游 accepted 产出**：不要 revive（空转烧 attempt 与额度）、不要改审片报告数字过门、不要把已 accepted 的交付当没问题。算出「重做什么、走哪些通道、要多少额度」和「本集 cap 余量」的缺口。
+3. **缺口跨财务门 → 发 ask 卡**（六类门里的「财务」+「换打法满 3 次仍失败」）：写给主人看的话=30 镜几过几退、最要紧的一条是什么（例：SH20 把耶路撒冷画成城门起火，违「前 701 年耶路撒冷幸存」史实与旁白）、剩余额度不够重做；选项=追加额度全量重做 / 只重做最要紧的 / 按现状收片。`about` 里留：6 镜 P1 明细与通道（哪几镜 local_3d 不花钱、哪几镜走 vids/h3 各几秒几 CU）、本集余量与账户月池余量、allowed 的 sched.command 只有 `dag.revive/run_rule/pause_rule`（不能 dag.create，返工链要主人确认计划）。
+4. **同轮把不花钱的 P2 修掉推 main**（脚本误杀、审批记账），让主人一旦批额度，返工链的预验收就是干净的。
+5. **别把 rework_required 的新报告留在未推的槽位分支上**：本轮 `full-review-v2` 的槽位分支 `feat/dag-dagrun-myaueqc2-7e1d3d7c-full-review-v2`（3 个未推提交）承载着新报告，而 `origin/main` 上 `qa/full_review_report.json` 仍是旧的 `verdict=passed` 版——主人答卡前不要合该分支，也不要在报告里引用 main 上的旧 verdict。
+
+**2027-01-02 实案数字**（AI视频工作区 ep1-v2，root `dagrun-myaueqc2-7e1d3d7c`）
+
+- 审片：30 镜 24 过 / 6 退回 = SH04（local_3d，低模沙盘）、SH25（local_3d，重复鼓包土丘）、SH13（vids）、SH20（h3）、SH22（h3）、SH23（h3）；另 P2 三条（verify 脚本 v1 同场单通道误杀、SH01 审批记账、远景现代建筑穿帮）与 P3 四条。
+- 本集 cap 余量：vids 10s、h3_cu 4.33、colab_3d_cu 2.57、flow 55、cash 0（账户月池仍有余：vids 2500s/月已用约 292、colab 500CU 已用 36、flow 10000 已用 0——缺的是**本集上限**，靠 `owner_budget_extensions` 追加）。
+- 同轮修掉的两条 P2：v2 `contract/shotlist.yaml`（`schema: 2`）同场混通道被 v1 单通道锁误杀 → `scripts/verify_jerusalem_series.py` 的 `_check_stage_artifacts` 只在 `sl_schema < 2` 才跑 chan_map 校验 + 回归测试 `tests/test_jerusalem_verify.py`（commit `0b6a8ab`）；`generation_manifest.json` 的 SH01 按卡 847 追加理由原文（已含「SH01 重提 3 秒」）补 `owner_approved_retry`（commit `0ddea15`）。
+- 预验收脚本 `MAIN_WS` 硬编码主 checkout，核别的工作树必须传 `--workspace`，否则报 missing 16。
+
+**gated 告警的频次与接续（2027-01-02 同日补，勿误判为死循环）**
+
+- gated 节点的「卡住」告警由 `src/dag-stall.mjs:736` `findDagGated` 产出：以 `gateAt` 为起点过阈值（10 分钟）报一次，事件 id 含 `since`（`console:dag-stall:<runId>:<nodeId>:<gateAt>`），中台按 id 去重 → **同一 gateAt 只报一次，不是每轮重试的死循环**（与 `lastError/errorSince` 的 `findDagStalls` 不同，别把 gated 的一次性提醒当「控制器每轮自动重试没进展」）。告警正文里的「同一错误已连续出现 1 次」「重复原因（第 2 次）」是把上一轮 `dag-progress`（gated 迁移的进度事件）算进了同签名重复计数，不代表第二次告警。
+- 接到 gated 告警时：先看 `context.open` 与 hub.db `cards` —— **同一阻塞已有 open 卡（或卡已 `decided`）就不要再发卡、不要 revive**；节点状态（state/gateAt/slot/todo）没变就核实后直接结束本轮，写「没事可做：…」即可，别为了「做点什么」去 revive 烧 attempt。
+- **卡被主人答复后，接续不是靠 gated 节点自己**：答复事件会另起一条同一 lane（`scheduling:<会话id>`）的排队 run（本轮实例：卡 873 于 06:40:59.564Z 被答复，同一时刻生成 run 108112 queued，`answers` 由那一轮读入）。同 lane 串行 → 正在跑的告警核实轮看到卡已 `decided` 时**不要抢做接续轮的事**（算额度、起草返工计划等），收尾让出即可。

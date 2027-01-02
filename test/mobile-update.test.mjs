@@ -10,6 +10,7 @@ const okJson = body => ({ ok: true, status: 200, json: async () => body });
 test('update view translates local states and retains server messages', () => {
   const translate = (key, ...args) => `translated:${key}:${args.join('|')}`;
   assert.match(updateView({ status: 'up-to-date', source: 'github' }, '1.2.3', translate).title, /^translated:/);
+  assert.match(updateView({ status: 'up-to-date', source: 'github' }, '1.2.3', translate).title, /github\.com\/halfmoon82\/nomoto/);
   assert.match(updateView({ status: 'error', error: 'unreachable', message: '无法连接控制台，请检查网络后重试' }, '1.2.3', translate).title, /^translated:/);
   assert.equal(updateView({ status: 'error', error: 'http', message: '用户原始错误' }, '1.2.3', translate).title, '用户原始错误');
 });

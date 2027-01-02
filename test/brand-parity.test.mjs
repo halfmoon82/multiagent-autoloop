@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = rel => readFileSync(path.join(ROOT, rel), 'utf8');
-const REPO = 'https://github.com/halfmoon82/multiagent-autoloop';
+const REPO = 'https://github.com/halfmoon82/nomoto';
 const PAGES = ['public/index.html', 'mobile/app/www/index.html'];
 
 for (const rel of PAGES) {

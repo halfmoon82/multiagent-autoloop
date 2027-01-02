@@ -530,11 +530,11 @@ test('#1544 session create gets its own wider createTimeoutMs while other reques
 
 test('#1544 background hub worker widens session-create timeout by default with env override', async () => {
   const { DEFAULT_WORKER_CREATE_TIMEOUT_MS, workerCreateTimeoutMs } = await import('../src/hub-acp-worker.mjs');
-  assert.equal(DEFAULT_WORKER_CREATE_TIMEOUT_MS, 90_000);
-  assert.equal(workerCreateTimeoutMs({}), 90_000);
+  assert.equal(DEFAULT_WORKER_CREATE_TIMEOUT_MS, 420_000);
+  assert.equal(workerCreateTimeoutMs({}), 420_000);
   assert.equal(workerCreateTimeoutMs({ AUTOLOOP_WORKER_CREATE_TIMEOUT_MS: '180000' }), 180_000);
-  assert.equal(workerCreateTimeoutMs({ AUTOLOOP_WORKER_CREATE_TIMEOUT_MS: 'not-a-number' }), 90_000);
-  assert.equal(workerCreateTimeoutMs({ AUTOLOOP_WORKER_CREATE_TIMEOUT_MS: '-5' }), 90_000);
+  assert.equal(workerCreateTimeoutMs({ AUTOLOOP_WORKER_CREATE_TIMEOUT_MS: 'not-a-number' }), 420_000);
+  assert.equal(workerCreateTimeoutMs({ AUTOLOOP_WORKER_CREATE_TIMEOUT_MS: '-5' }), 420_000);
 });
 
 test('a repair that still has invalid JSON is returned intact for Hub validation', async () => {

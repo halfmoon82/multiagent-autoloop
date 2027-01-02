@@ -16,7 +16,7 @@ const SITE_HTML = join(SITE_DIR, 'index.html');
 const SITE_HTML_EN = join(SITE_DIR, 'en.html');
 const MANIFEST_PATH = join(REPO, 'docs/design/2026-12-13-nomoto-ade-landing/design-manifest.json');
 const DL = 'https://dl.nomoto.socialmore.net/releases/';
-const GH_DOCS = 'https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/';
+const GH_DOCS = 'https://github.com/halfmoon82/nomoto/blob/main/docs/';
 // 控制台与 App 主下载入口须匹配各自 package.json；Mac 使用官网已发布版本，
 // 不得高于开发包版本。主链接单独校验，避免归档链接掩盖错误。
 const CURRENT_VERSION = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')).version;
@@ -76,7 +76,11 @@ for (const page of PAGES) {
     assert.equal(faq.inLanguage, page.lang);
     assert.match(software.keywords, /ADE/);
     assert.match(software.keywords, /Agent Development Environment/);
-    assert.equal(software.codeRepository, 'https://github.com/halfmoon82/multiagent-autoloop');
+    assert.match(software.keywords, /Agent Harness/);
+    assert.match(software.applicationSubCategory, /ADE/);
+    assert.match(software.applicationSubCategory, /Agent Harness/);
+    assert.match(software.disambiguatingDescription, /Nomoto/);
+    assert.equal(software.codeRepository, 'https://github.com/halfmoon82/nomoto');
     assert.equal(software.softwareVersion, CURRENT_VERSION, `JSON-LD softwareVersion 必须等于 package.json 版本 ${CURRENT_VERSION}`);
     assert.equal(faq.mainEntity.length, 10, 'JSON-LD FAQPage 必须包含 10 问');
     for (const q of faq.mainEntity) {
@@ -179,7 +183,7 @@ for (const page of PAGES) {
       `Mac .sha256 直链版本必须与官网已发布版本 ${desktopPublished} 一致`,
     );
     assert.ok(
-      currentLinks[2].includes(`href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/desktop-v${desktopPublished}"`),
+      currentLinks[2].includes(`href="https://github.com/halfmoon82/nomoto/releases/tag/desktop-v${desktopPublished}"`),
       `Mac GitHub 备用 tag 必须与官网已发布版本 ${desktopPublished} 一致`,
     );
     assert.match(
@@ -211,7 +215,7 @@ for (const page of PAGES) {
     assert.ok(html.includes(`href="${DL}v2.0.0/multiagent-autoloop-2.0.0.tar.gz"`));
     for (const tag of [`v${CURRENT_VERSION}`, `app-v${APP_VERSION}`, `desktop-v${desktopPublished}`]) {
       assert.ok(
-        [...html.matchAll(/href="([^"]+)"/g)].some((m) => m[1] === `https://github.com/halfmoon82/multiagent-autoloop/releases/tag/${tag}`),
+        [...html.matchAll(/href="([^"]+)"/g)].some((m) => m[1] === `https://github.com/halfmoon82/nomoto/releases/tag/${tag}`),
         `GitHub 备用缺 ${tag}`,
       );
     }
@@ -333,9 +337,10 @@ test('长文页：可独立索引、回链产品页与 GitHub、无脚本与敏�
   assert.ok(html.includes('Harness 之上的 Harness'));
   assert.equal((html.match(/<script\b/g) || []).length, 1, '只允许 1 个 JSON-LD <script>');
   assert.match(html, /"@type": "Article"/);
+  assert.match(html, /"https:\/\/nomoto\.socialmore\.net\/#software"/);
   assert.ok(html.includes('href="/"'), '必须回链产品介绍页');
   assert.ok(
-    [...html.matchAll(/href="([^"]+)"/g)].some((m) => m[1] === 'https://github.com/halfmoon82/multiagent-autoloop'),
+    [...html.matchAll(/href="([^"]+)"/g)].some((m) => m[1] === 'https://github.com/halfmoon82/nomoto'),
     '必须给出 GitHub 入口',
   );
   assert.ok(html.includes('macOS'), '必须提到 macOS 客户端');
@@ -414,7 +419,7 @@ test('禁 JS 与三视口（1440x900 / 768x1024 / 390x844）渲染：中英两�
       assert.equal(metrics.demoCount, 3, label);
       assert.equal(metrics.sessionCount, 3, label);
       assert.match(metrics.statsText, /1,284/);
-      assert.equal(metrics.starHref, 'https://github.com/halfmoon82/multiagent-autoloop');
+      assert.equal(metrics.starHref, 'https://github.com/halfmoon82/nomoto');
     }
     await context.close();
   }

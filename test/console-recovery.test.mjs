@@ -152,6 +152,31 @@ test('release verification rejects changed payload, wrong digest, missing depend
   assert.throws(() => api.release(dir, hash));
 });
 
+test('release verification accepts both multiagent-autoloop and nomoto names and rejects unknown or mismatched names', t => {
+  const sha = b => createHash('sha256').update(b).digest('hex');
+  const buildFixture = ({ manifestName, pkgName }) => {
+    const dir = mkdtempSync(join(realpathSync(tmpdir()), 'nomoto-dual-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    mkdirSync(join(dir, 'scripts'));
+    const pkg = { name: pkgName, version: '2.7.0', dependencies: {} };
+    const files = Object.entries({ 'scripts/start.mjs': 'ok', 'package.json': JSON.stringify(pkg), 'package-lock.json': '{}' }).map(([rel, value]) => {
+      writeFileSync(join(dir, rel), value);
+      return { path: rel, size: Buffer.byteLength(value), sha256: sha(value) };
+    });
+    const data = JSON.stringify({ name: manifestName, version: pkg.version, files });
+    writeFileSync(join(dir, 'manifest.json'), data);
+    return { dir, hash: sha(data) };
+  };
+  const nomotoOk = buildFixture({ manifestName: 'nomoto', pkgName: 'nomoto' });
+  assert.equal(api.release(nomotoOk.dir, nomotoOk.hash).version, '2.7.0');
+  const legacyOk = buildFixture({ manifestName: 'multiagent-autoloop', pkgName: 'multiagent-autoloop' });
+  assert.equal(api.release(legacyOk.dir, legacyOk.hash).version, '2.7.0');
+  const mismatch = buildFixture({ manifestName: 'nomoto', pkgName: 'multiagent-autoloop' });
+  assert.throws(() => api.release(mismatch.dir, mismatch.hash), /release-incomplete/);
+  const unknown = buildFixture({ manifestName: 'other-pkg', pkgName: 'other-pkg' });
+  assert.throws(() => api.release(unknown.dir, unknown.hash), /release-name/);
+});
+
 test('a request already recorded cannot cause a second switch after a crash', async () => {
   const f = setup();
   const request = { id: 'req', release: candidate };

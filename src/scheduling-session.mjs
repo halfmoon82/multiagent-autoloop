@@ -1848,10 +1848,21 @@ export class SchedulingSessionManager {
           }
         }
         if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
-          record.liveText = appendAgentChunk(record.liveText, update.content.text, {
-            newMessage: record.liveTextBreak === true
-              || Boolean(update.messageId && record.liveMessageId && update.messageId !== record.liveMessageId),
-          });
+          const newMessage = record.liveTextBreak === true
+            || Boolean(update.messageId && record.liveMessageId && update.messageId !== record.liveMessageId);
+          let chunk = String(update.content.text ?? '');
+          if (newMessage) {
+            chunk = (record.liveTextBoundaryBuffer || '') + chunk;
+            if (!/\S/.test(chunk)) {
+              record.liveTextBoundaryBuffer = chunk;
+              record.liveTextBreak = true;
+              if (update.messageId) record.liveMessageId = update.messageId;
+              return;
+            }
+            chunk = chunk.replace(/^(?:[\t ]*\r?\n)+/, '');
+            record.liveTextBoundaryBuffer = '';
+          }
+          record.liveText = appendAgentChunk(record.liveText, chunk, { newMessage });
           record.liveTextBreak = false;
           if (update.messageId) record.liveMessageId = update.messageId;
         } else if (update.sessionUpdate === 'tool_call') {
@@ -1905,7 +1916,7 @@ export class SchedulingSessionManager {
       const initialized = await connection.agent.request(methods.agent.initialize, {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: 'multiagent-autoloop-console', title: 'Multiagent Autoloop 控制台', version: '0.1.0' },
+        clientInfo: { name: 'nomoto-console', title: 'NoMoTo 控制台', version: '0.1.0' },
       });
       record.agent = initialized.agentInfo?.title || initialized.agentInfo?.name || record.agent;
 
@@ -5382,6 +5393,9 @@ ${manifest}`;
     // 收口催办触发的这一轮：回复若带【收口汇报】段，按收口汇报入转录（不推送）。
     record.closeoutRound = isCloseoutNudge(text);
     record.liveText = '';
+    record.liveTextBreak = false;
+    record.liveTextBoundaryBuffer = '';
+    record.liveMessageId = null;
     record.activity = '';
     this.#beginArtifactTurn(record);
     record.turnStartedAt = this.now().toISOString();
