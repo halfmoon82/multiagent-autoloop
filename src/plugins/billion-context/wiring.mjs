@@ -71,9 +71,11 @@ const HOST_CONFIG = Object.freeze({
     customHeaderEnv: null, // Antigravity 无官方自定义头变量
   },
   // WorkBuddy = CodeBuddy CLI（OpenAI chat completions 线），上游 bili 0.1.219 的 codebuddy 车道读这个变量做 /bili/ 重写。
+  // 上游必须是 CLI 自己的模型 API 端点（product.json endpoint + /v2 = https://www.codebuddy.ai/v2）：
+  // tencent.sso.codebuddy.cn/v2 只是 Remote Control 默认地址，模型请求发过去会被 APISIX 401 拒（2027-01-01 实测）。
   [HOST_WORKBUDDY]: {
     targetEnvKeys: ['CODEBUDDY_BASE_URL'],
-    defaultUpstream: 'https://tencent.sso.codebuddy.cn/v2',
+    defaultUpstream: 'https://www.codebuddy.ai/v2',
     customHeaderEnv: null,
   },
 });

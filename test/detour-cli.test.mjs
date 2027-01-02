@@ -112,6 +112,22 @@ test('verify-all treats exit-0 refusal output as a failed probe', () => {
   assert.deepEqual(rulesTo(root), ['claude', 'claude']);
 });
 
+// 2027-01-01 事故回归：WorkBuddy 的 429 原文是「429 usage exceeds frequency limit…」，
+// 旧的 PROBE_REFUSAL_RE 只认 rate limit / too many requests，退出码 0 的纯文本 ping 探针被判成
+// 「已恢复」，自动绕行 20 分钟就被提前回归，DAG 节点重试再次撞 429。
+test('verify-all treats workbuddy frequency-limit 429 output as a failed probe', () => {
+  const root = fixture();
+  const message = "Quota exceeded: 429 usage exceeds frequency limit, but don't worry, your usage will reset at 2027-01-01 21:01:19 UTC+8, alternatively, you can switch to the other models to continue using it.";
+  const script = path.join(root, 'probe-429.mjs');
+  writeFileSync(script, `console.log(${JSON.stringify(message)});\nprocess.exit(0);\n`);
+  record(root, JSON.stringify([process.execPath, script]));
+  clearCooldown(root);
+  const result = run(root, 'verify-all');
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /未通过，继续绕行/);
+  assert.deepEqual(rulesTo(root), ['claude', 'claude']);
+});
+
 test('verify-all exits 0 with a clear message when nothing is due', () => {
   const root = fixture();
   const result = run(root, 'verify-all');

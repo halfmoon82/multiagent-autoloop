@@ -90,6 +90,9 @@ export function buildMissionPromptBlock(mission, sessionId) {
 
 const WAIT_REPLY_RE = /(等(后台|审阅|合并|远端)|跑完.{0,6}通知|等通知|后台.{0,6}通知我)/;
 const POLITE_CONTINUE_RE = /(要不要(继续|现在)|需要我现在|是否继续下一步|要我继续|接下来需要我|需要我继续)/;
+// #1620 结构化端点状态声明：模型在回合末显式声明端点状态时，门检只认声明而非措辞猜测。
+// 形式：回复中出现 JSON 字段 "endpointStatus"（取值 done / blocked-external / wait-owner）。
+const ENDPOINT_STATUS_RE = /"endpointStatus"\s*:\s*"(done|blocked-external|wait-owner)"/;
 const HARD_GATE_RES = [
   /缺少.{0,6}(凭据|密钥|key|token)/i,
   /(请提供|需提供|需要).{0,6}(凭据|密钥|key|token)/i,
@@ -136,14 +139,25 @@ export function evaluateTurnGate(input = {}) {
   const items = Array.isArray(mission?.items) ? mission.items : [];
   if (items.length > 0 && items.every(item => item?.done === true)) return skip('mission-complete');
 
+  // #1620：模型显式声明了结构化端点状态时只认声明（做完→停靠；阻塞待外部/等主人→停靠），不再按措辞猜。
+  const endpoint = ENDPOINT_STATUS_RE.exec(reply);
+  if (endpoint) return skip(endpoint[1] === 'done' ? 'endpoint-done' : 'endpoint-blocked');
+
   const count = Number.isSafeInteger(input.consecutiveCount) && input.consecutiveCount > 0 ? input.consecutiveCount : 0;
+  const hasOpenAuthorizedWork = items.some(item => item && item.done !== true) && String(mission?.authorizedScope || '').trim();
   const waitMatched = WAIT_REPLY_RE.test(reply);
   let gateKind = null;
   if (waitMatched) {
     if (!input.hasOpenReviewTracking && !input.hasExternalWake && !input.hasScheduledTimer) gateKind = 'A';
-  } else if (items.some(item => item && item.done !== true) && String(mission?.authorizedScope || '').trim()
-    && POLITE_CONTINUE_RE.test(reply)) {
+  } else if (hasOpenAuthorizedWork && POLITE_CONTINUE_RE.test(reply)) {
     gateKind = 'B';
+  } else if (hasOpenAuthorizedWork) {
+    // 已登记外部等待（审阅追踪/外部回传/定时器）时陈述式收尾不默认续推：真实回传到达后会自然唤醒，
+    // 续推只会与回传赛跑、连推多轮空转（#1620 复审 P2）。
+    if (input.hasOpenReviewTracking || input.hasExternalWake || input.hasScheduledTimer) return skip('external-wait-registered');
+    // #1620 决策 d1：默认续推——陈述式收尾等任何非硬卡点收尾，只要主线有已授权未完成项就继续推进，
+    // 不再依赖措辞正则命中；上限与重置逻辑与 A/B 一致。
+    gateKind = 'default';
   }
   if (!gateKind) return skip('no-trigger');
 
@@ -161,5 +175,11 @@ export function evaluateTurnGate(input = {}) {
   const prompt = gateKind === 'A'
     ? `${MISSION_GATE_PREFIX}未查到已登记异步回传却声称等待通知，请补齐真实回传登记或现在继续推进可执行步骤（不要空口等通知，连续 ${nextCount}/${MAX_GATE_AUTO_CONTINUES}）。`
     : `${MISSION_GATE_PREFIX}主线仍有已授权未完成项且未遇硬卡点，默认推进已授权未完主线（连续 ${nextCount}/${MAX_GATE_AUTO_CONTINUES}），请直接执行下一步并同步主线勾选进度。`;
-  return { action: 'continue', reason: gateKind === 'A' ? 'empty-wait' : 'polite-question', gateKind, consecutiveCount: nextCount, prompt };
+  return {
+    action: 'continue',
+    reason: gateKind === 'A' ? 'empty-wait' : (gateKind === 'B' ? 'polite-question' : 'default-continue'),
+    gateKind,
+    consecutiveCount: nextCount,
+    prompt,
+  };
 }

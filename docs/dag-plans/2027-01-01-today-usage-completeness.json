@@ -1,11 +1,11 @@
 {
   "plan_id": "2027-01-01-today-usage-completeness",
-  "title": "总览今日统计纳入直连会话与根治轮次数据缺失",
+  "title": "今日统计补齐、hub.db 单例、禁发纯 notice 与调度止损优化",
   "status": "confirmed",
   "confirmed_on": "2027-01-01",
   "epic_issue": 1643,
   "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1643",
-  "decisionRef": "console-session:aeb56266-dc6d-49fc-80f8-8ba434d1c71c 主人 2027-01-01 拍板 d4/d5 并指示拆出本独立计划（已吸收独立审阅 P0-2/P1-4/P2-3/P2-5 修补）",
+  "decisionRef": "console-session:aeb56266-dc6d-49fc-80f8-8ba434d1c71c 主人 2027-01-01 拍板 d4/d5 拆出第二期独立计划，并追加 #1648 hub.db 共享只读单例、#1652 严禁无选项无决策要求的 Hub notice 进入决策卡，以及 #1655 收尾回执补修解耦主计时/重试预算与轻模型二轮返工阶梯升档",
   "optionalHighRiskActions": [],
   "nodes": [
     {
@@ -80,21 +80,111 @@
       }
     },
     {
+      "id": "block-non-decision-notice-cards",
+      "issue": 1652,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1652",
+      "title": "严禁无选项与无决策要求的 Hub notice 进入决策卡",
+      "depends_on": [
+        "usage-no-model-and-platform-capture"
+      ],
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD/Spec 节点 2.4，主人追加第二期需求：不带任何选项和决策要求的 Hub notice 不允许发进决策卡",
+        "output": "双道防线：1) src/console-acp-worker.mjs 收紧提示词并在回执出口拦截剥离无真实选项且无明确人工决策/凭据要求的纯 notice 不写入 Hub 卡片表（保留会话正文/事件留痕）；2) src/card-router.mjs、src/card-routing.mjs、src/card-quality.mjs、src/card-closeout.mjs 泛化拦截全部无选项无决策要求的 kind=notice 卡片转调度/自动收口，严禁进入「待我处理」决策卡与人工通知",
+        "error_behavior": "保留带 ≥2 个真实决策选项的决策卡、明确凭据/密钥/真机人工授权硬门禁以及 fallbackPresented 兜底呈报，绝不误吞真实人工阻塞；被拦截纯 notice 保留日志/正文不静默丢信息",
+        "acceptance_example": "单测覆盖进展/完成/状态/普通提醒等各类无选项 notice 在回执出口与路由层均被拦绝不进「待我处理」，同时验证真决策卡与凭据/真机硬门禁正常放行，npm test 全绿",
+        "files": [
+          "src/card-router.mjs",
+          "src/card-routing.mjs",
+          "src/card-quality.mjs",
+          "src/card-closeout.mjs",
+          "src/console-acp-worker.mjs",
+          "test/card-router.test.mjs",
+          "test/card-routing-selfheal.test.mjs",
+          "test/card-quality.test.mjs",
+          "test/worker-receipt-boundary.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "shared-hub-db-readonly-pool",
+      "issue": 1648,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1648",
+      "title": "合并 11 条重复 hub.db 只读连接为共享单例并修净未关闭路径",
+      "depends_on": [
+        "today-settlement-merge-and-backfill"
+      ],
+      "complexity": "heavy",
+      "contract": {
+        "input": "PRD/Spec 节点 2.5，主人追加第二期需求：合并 11 条重复 hub.db 只读连接为按路径共享单例并修净全部未关闭路径",
+        "output": "src/hub-usage-db.mjs 实现按规范化路径（realpath）共享的只读 DatabaseSync 单例池（PRAGMA busy_timeout=2000、库未就绪可重试、inode 变化自动安全重开），提供 getSharedHubDb/closeSharedHubDb/closeAllSharedHubDbs；createUsageRunsReader 与 createHubCardReaders 底层复用共享单例且支持 .close()；统一收口 hub-scheduling-session（移除独立 DatabaseSync）、notifier、dag-runtime、chain-usage、usage-settlement、server（server close 时释放清理）与 scripts/pr-review-sweep（退出 finally 关闭）共 11 处只读连接",
+        "error_behavior": "库不存在或不可读保持 USAGE_DB_UNREADABLE 显式失败绝不静默返回空数组；文件重建/替换自动重开不读陈旧句柄；关闭后再次读取可安全重建；绝不出现多模块重复打开同一 hub.db 或未关闭句柄泄漏",
+        "acceptance_example": "单测验证多 reader 共享 1 条只读连接、hub.db 替换重建自动重开、server/脚本/测试关闭后句柄正确释放且 USAGE_DB_UNREADABLE 语义不变，npm test 全绿",
+        "files": [
+          "src/hub-usage-db.mjs",
+          "src/hub-scheduling-session.mjs",
+          "src/notifier.mjs",
+          "src/dag-runtime.mjs",
+          "src/chain-usage.mjs",
+          "src/usage-settlement.mjs",
+          "src/server.mjs",
+          "scripts/pr-review-sweep.mjs",
+          "test/hub-usage-db.test.mjs",
+          "test/hub-scheduling-session.test.mjs",
+          "test/notifier.test.mjs",
+          "test/dag-runtime.test.mjs",
+          "test/hub-state-readers-guard.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "receipt-repair-and-light-rework-escalation",
+      "issue": 1655,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1655",
+      "title": "收尾回执补修解耦主计时/重试预算与轻模型二轮返工阶梯升档",
+      "depends_on": [
+        "block-non-decision-notice-cards"
+      ],
+      "complexity": "heavy",
+      "contract": {
+        "input": "PRD/Spec 节点 2.6，主人追加第二期需求：保持全局 180 分钟上限不变，收尾纯回执补修与主计时/正式重试预算解耦，且轻模型二轮返工按原因阶梯升档",
+        "output": "1) src/dag-run.mjs 与 src/dag-controller.mjs 为已完成业务的纯回执格式补修引入有界 receipt-repair（最多 2 次），在 effectiveAttempt() 中扣除不烧 MAX_ATTEMPTS=3 正式预算；src/console-acp-worker.mjs 给 workerReceiptRepair 轻量无工具补修轮独立短时限预算（与主任务 180 分钟解耦）；2) src/dag-approach.mjs、src/dag-controller.mjs、src/pr-review-chain.mjs 与 src/pr-review-sweep.mjs 实现 light 档进入第 2 轮逻辑/审阅打回返工时按原因自动阶梯升一档（light -> standard），排除 env/auth/deps/test_baseline/瞬态超时与信号终止，封顶 heavy 绝不自动进 xhigh",
+        "error_behavior": "绝不放宽全局 180 分钟工作会话默认上限；纯回执补修超 2 次按既有失败路径收口绝不死循环；外部/瞬态故障绝不误触发轻模型提前升档；不破坏 standard/heavy 既有 MAX_ATTEMPTS=3 与 canBumpTierForFailure 契约",
+        "acceptance_example": "单测覆盖回执补修最多 2 次不扣正式尝试且具独立短时限、超限收口，以及 light 档二轮逻辑/审阅返工自动升 standard（含 DAG 与 PR 审阅链）且外部/瞬态故障不升档、封顶 heavy 绝不进 xhigh，npm test 全绿",
+        "files": [
+          "src/dag-run.mjs",
+          "src/dag-approach.mjs",
+          "src/dag-controller.mjs",
+          "src/console-acp-worker.mjs",
+          "src/pr-review-chain.mjs",
+          "src/pr-review-sweep.mjs",
+          "test/dag-run.test.mjs",
+          "test/dag-approach.test.mjs",
+          "test/dag-controller-rework.test.mjs",
+          "test/pr-review-sweep.test.mjs",
+          "test/console-acp-worker.test.mjs"
+        ]
+      }
+    },
+    {
       "id": "integration-review",
       "issue": 1646,
       "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1646",
-      "title": "今日统计纳入直连会话与根治轮次数据缺失全链独立只读整合审阅",
+      "title": "今日统计补齐、hub.db 单例、禁发纯 notice 与调度止损全链独立只读整合审阅",
       "depends_on": [
         "usage-no-model-and-platform-capture",
         "direct-session-ledger-and-subscription-policy",
-        "today-settlement-merge-and-backfill"
+        "today-settlement-merge-and-backfill",
+        "block-non-decision-notice-cards",
+        "shared-hub-db-readonly-pool",
+        "receipt-repair-and-light-rework-escalation"
       ],
       "complexity": "heavy",
       "integration_review": true,
       "read_only": true,
       "contract": {
-        "input": "全部 3 个业务节点交付 PR、审阅记录与 PRD/Spec 全部验收标准（d4/d5）",
-        "output": "独立只读审查无模型脚本零误报（不误杀 opt-chain-stage-*）、全平台 Token 采集与双文件旁车按 runId 反补、直连普通/设计会话与 Hub 去重不双算、默认时区与缓存即时刷新、包月套餐标套餐内不做官价折算（不破按量契约）与旁车账本脱敏不变量",
+        "input": "全部 6 个业务节点交付 PR、审阅记录与 PRD/Spec 全部验收标准（d4/d5 + hub.db 单例 + 禁发纯 notice + 回执补修解耦与轻模型二轮返工升档）",
+        "output": "独立只读审查无模型脚本零误报（不误杀 opt-chain-stage-*）、全平台 Token 采集与双文件旁车按 runId 反补、直连普通/设计会话与 Hub 去重不双算、默认时区与缓存即时刷新、包月套餐标套餐内不做官价折算（不破按量契约）、旁车账本脱敏不变量、hub.db 共享只读单例收敛与全部未关闭路径清理、无选项无决策要求 notice 源头与路由两道硬拦截且不误吞真决策/凭据硬门禁，以及收尾回执补修解耦（不放宽 180 分钟、最多 2 次不扣正式尝试）与轻模型二轮返工按原因阶梯升档（light->standard、外部/瞬态不误升、绝不进 xhigh）",
         "error_behavior": "P0–P2 问题阻断并退回对应节点；不部署、不改本机真实规则",
         "acceptance_example": "npm test 与 npm run test:browser 全绿，P0–P2 清零",
         "files": []

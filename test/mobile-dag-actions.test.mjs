@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createConsoleServer } from '../src/server.mjs';
+import { createConsoleServer, createPrFactsReconciler } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { createRunStore, ALLOWED_ACTIONS, ROOT_NODE } from '../src/dag-run.mjs';
 import { createDagService } from '../src/dag-service.mjs';
@@ -133,7 +133,7 @@ async function setupFixture(t, { sessionCount = 1 } = {}) {
   });
 
   const readAudit = () => JSON.parse(readFileSync(path.join(root, 'device-auth.json'), 'utf8')).audit || [];
-  return { base, root, repoDir, planId, url, deviceAuth, dagStore, dagService, macDevice, harmonyDevice, androidDevice, readAudit };
+  return { base, root, repoDir, planId, url, server, config, deviceAuth, dagStore, dagService, macDevice, harmonyDevice, androidDevice, readAudit };
 }
 
 for (const sessionCount of [0, 2]) test(`remote DAG creation with ${sessionCount} schedulers preserves device provenance without guessing an owner`, async t => {
@@ -456,4 +456,87 @@ test('Android / 移动端调用链（createAuthorizeClient + /api/mobile/* -> �
     tokenStore: { get: async () => ctx.androidDevice.token },
   }, { fetchImpl: async () => { throw new TypeError('network down'); } });
   await assert.rejects(() => offlineAuthorize.loadPlan(ctx.repoDir, ctx.planId), /无法连接控制台/);
+});
+
+test('server.mjs（create/cancel/revive）与 mobile-write.mjs（create/cancel）触发控制器即时唤醒，/mission/reconcile 与 createPrFactsReconciler 仅转发已核验 MERGED 到 notifyPrMerged', async t => {
+  const ctx = await setupFixture(t);
+  const wakeCalls = [];
+  const mergedCalls = [];
+  const fakeControllers = {
+    wake(signal) { wakeCalls.push(signal); },
+    notifyPrMerged(signal) { mergedCalls.push(signal); return { matched: [], woken: false }; },
+  };
+  ctx.server.setDagControllers(fakeControllers);
+  assert.equal(ctx.config._dagControllers, fakeControllers, 'setDagControllers 必须同步原始 config 引用以供 dag-stall 延迟读取');
+
+  const webHeaders = { 'content-type': 'application/json', 'x-console-request': '1', origin: ctx.url };
+  const planRes = await fetch(`${ctx.url}/api/dag-plan?project=${encodeURIComponent(ctx.repoDir)}&planId=${encodeURIComponent(ctx.planId)}`);
+  const plan = await planRes.json();
+
+  // 1) Web create → wake(create)
+  const webCreate = await fetch(`${ctx.url}/api/dag-runs`, {
+    method: 'POST', headers: webHeaders,
+    body: JSON.stringify({ project: ctx.repoDir, planId: ctx.planId, planDigest: plan.planDigest, confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS] }),
+  });
+  assert.equal(webCreate.status, 201);
+  const webRun = await webCreate.json();
+  assert.deepEqual(wakeCalls.at(-1), { reason: 'create', rootRunId: webRun.runId });
+
+  // 2) Web revive → wake(revive)
+  ctx.dagStore.updateRun(webRun.runId, { publish: { nodes: { 'demo-node': { state: 'blocked', blockedRole: 'dev', slot: null, todo: null } } } });
+  const webRevive = await fetch(`${ctx.url}/api/dag-runs/${webRun.runId}/revive`, {
+    method: 'POST', headers: webHeaders,
+    body: JSON.stringify({ nodeId: 'demo-node', reason: 'blocked-resolved', evidence: 'test' }),
+  });
+  assert.equal(webRevive.status, 200);
+  assert.deepEqual(wakeCalls.at(-1), { reason: 'revive', rootRunId: webRun.runId, nodeId: 'demo-node' });
+
+  // 3) Web cancel → wake(cancel)
+  const webCancel = await fetch(`${ctx.url}/api/dag-runs/${webRun.runId}/cancel`, {
+    method: 'POST', headers: webHeaders, body: '{}',
+  });
+  assert.equal(webCancel.status, 200);
+  assert.deepEqual(wakeCalls.at(-1), { reason: 'cancel', rootRunId: webRun.runId });
+  ctx.dagStore.finishRoot(webRun.runId, 'cancelled');
+
+  // 4) Mobile create & cancel → wake(mobile-create / mobile-cancel)
+  const mobileHeaders = { ...webHeaders, 'x-device-token': ctx.androidDevice.token };
+  const mobCreate = await fetch(`${ctx.url}/api/mobile/dag-runs`, {
+    method: 'POST', headers: mobileHeaders,
+    body: JSON.stringify({ project: ctx.repoDir, planId: ctx.planId, planDigest: plan.planDigest, confirm: true, confirmedActionIds: [...ALLOWED_ACTIONS] }),
+  });
+  assert.equal(mobCreate.status, 201);
+  const mobRun = await mobCreate.json();
+  assert.deepEqual(wakeCalls.at(-1), { reason: 'mobile-create', rootRunId: mobRun.runId });
+
+  const mobCancel = await fetch(`${ctx.url}/api/mobile/dag-runs/${mobRun.runId}/cancel`, {
+    method: 'POST', headers: mobileHeaders, body: '{}',
+  });
+  assert.equal(mobCancel.status, 200);
+  assert.deepEqual(wakeCalls.at(-1), { reason: 'mobile-cancel', rootRunId: mobRun.runId });
+
+  // 5) /mission/reconcile 仅将已核验 MERGED 事实转发给 notifyPrMerged（忽略 CLOSED 与未核验事实）
+  ctx.config.schedulingSessions.reconcileMissionPrFacts = (id, facts) => ({ targetSessionId: id, reconciled: facts.length });
+  const recRes = await fetch(`${ctx.url}/api/scheduling-sessions/remote-scheduler/mission/reconcile`, {
+    method: 'POST', headers: webHeaders,
+    body: JSON.stringify({
+      project: ctx.repoDir,
+      facts: [
+        { number: 55, repo: 'owner/repo', state: 'CLOSED', verified: true },
+        { number: 56, repo: 'owner/repo', state: 'MERGED', verified: false },
+        { number: 57, repo: 'owner/repo', state: 'MERGED', verified: true },
+      ],
+    }),
+  });
+  assert.equal(recRes.status, 200);
+  assert.deepEqual(mergedCalls, [{ repo: 'owner/repo', prNumber: 57, state: 'MERGED', verified: true }]);
+
+  // 6) createPrFactsReconciler onMergedPr 回调仅在已核验 MERGED 时触发
+  const directMerged = [];
+  const reconciler = createPrFactsReconciler(() => null, { onMergedPr: fact => directMerged.push(fact) });
+  reconciler({ number: 60, repo: 'owner/repo', state: 'CLOSED', verified: true });
+  reconciler({ number: 61, repo: 'owner/repo', state: 'MERGED', verified: false });
+  reconciler({ number: 62, repo: 'owner/repo', state: 'MERGED', verified: true });
+  assert.equal(directMerged.length, 1);
+  assert.equal(directMerged[0].number, 62);
 });

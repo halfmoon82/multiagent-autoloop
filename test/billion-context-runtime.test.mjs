@@ -1158,7 +1158,7 @@ describe('billion-context 跨宿主接线', () => {
       baseEnv: {},
     });
     assert.equal(result.wired, true);
-    assert.equal(result.env.CODEBUDDY_BASE_URL, 'http://127.0.0.1:44462/bili/https://tencent.sso.codebuddy.cn/v2');
+    assert.equal(result.env.CODEBUDDY_BASE_URL, 'http://127.0.0.1:44462/bili/https://www.codebuddy.ai/v2');
   });
 
   it('代理不健康时应降级直连并标注 degraded', () => {
@@ -1344,10 +1344,10 @@ describe('WorkBuddy 宿主识别回归（PR #1619 复审 P1）', () => {
       baseEnv: {},
     });
     assert.equal(result.wired, true);
-    assert.equal(result.env.CODEBUDDY_BASE_URL, 'http://127.0.0.1:44462/bili/https://tencent.sso.codebuddy.cn/v2');
+    assert.equal(result.env.CODEBUDDY_BASE_URL, 'http://127.0.0.1:44462/bili/https://www.codebuddy.ai/v2');
 
     const stale = {
-      CODEBUDDY_BASE_URL: 'http://127.0.0.1:44462/bili/https://tencent.sso.codebuddy.cn/v2',
+      CODEBUDDY_BASE_URL: 'http://127.0.0.1:44462/bili/https://www.codebuddy.ai/v2',
       KEEP_ME: 'value',
       OTHER_RELAY: 'https://relay.example.com',
     };

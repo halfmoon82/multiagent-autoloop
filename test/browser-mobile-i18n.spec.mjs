@@ -281,7 +281,7 @@ try {
   await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
   assert.equal(await page.textContent('.admin-update-check'), '检查更新');
   await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
-  await page.evaluate(() => window.AutoloopHooks.openSessionArtifacts('test-session', { artifacts: [{ id: 'test-session:报告.apk', name: '报告.apk', path: '报告.apk', sessionId: 'test-session', taskLabel: '用户任务', sizeText: '1KB', kindLabel: 'APK' }] }));
+  await page.evaluate(() => window.AutoloopHooks.openSessionArtifacts('test-session', { artifacts: [{ id: 'test-session:报告.apk', name: '报告.apk', path: '报告.apk', sessionId: 'test-session', taskLabel: '用户任务', sizeText: '1KB', kindLabel: 'APK', label: '用户标签' }] }));
   assert.equal(await page.textContent('.artifacts-entry'), 'Session artifacts');
   await page.locator('.artifacts-row').click();
   await page.evaluate(() => { window.__artifactReader = document.querySelector('.artifacts-reader'); window.AutoloopHooks.openSettings(); });
@@ -290,6 +290,7 @@ try {
   assert.equal(await page.textContent('.artifacts-entry'), '本会话产物');
   assert.equal(await page.textContent('.artifacts-count'), '1 项');
   assert.equal(await page.textContent('.artifacts-reader-title'), '报告.apk');
+  assert.equal(await page.textContent('.artifacts-row-tag'), '用户标签');
   assert.equal(await page.evaluate(() => window.__artifactReader === document.querySelector('.artifacts-reader')), true);
   await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
   assert.match(await page.locator('.artifacts-card-download').textContent(), /Download/);

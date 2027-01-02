@@ -23,6 +23,7 @@ const CANCEL_RUN_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const FEATURE_BRANCH = /^(feature|feat|fix|hotfix|chore|docs|refactor|test|perf|ci|build|rework)\/[A-Za-z0-9._/-]+$/;
 const WRAPPERS = new Set(['env', 'sudo', 'command', 'time', 'nohup', 'exec', 'nice', 'builtin', 'xargs']);
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
+const SHELL_RESERVED = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', 'time']);
 const GIT_GLOBAL_WITH_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--super-prefix']);
 const PUSH_OPTION_WITH_VALUE = new Set(['-o', '--push-option', '--repo', '--receive-pack', '--exec']);
 const PUSH_DENIED_FLAGS = new Set(['--force', '--force-if-includes', '--delete', '--mirror', '--all', '--prune']);
@@ -127,6 +128,430 @@ export function expandTrustedRoots(patterns) {
 function isWithinTrusted(roots, target) { return roots.some(root => isWithin(root, target)); }
 
 // ---- shell 命令分析（普通会话）----
+const NO_HEREDOC = Object.freeze({
+  stripped: '', unquotedDynamicBodies: [], shellHeredocs: [], hasHeredoc: false,
+  hasUnquotedCommandSub: false, unterminated: false, invalidDelimiter: false,
+});
+
+function bodyHasCommandSub(body) {
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (ch === '\\') { i += 1; continue; }
+    if (ch === '`' || (ch === '$' && body[i + 1] === '(')) return true;
+  }
+  return false;
+}
+
+function isArithmeticClose(command, openIdx) {
+  let depth = 0;
+  for (let k = openIdx + 2; k < command.length; k += 1) {
+    const c = command[k];
+    if (c === '\n' || c === "'" || c === '"' || c === '`') return false;
+    if (c === '\\' && k + 1 < command.length) { k += 1; continue; }
+    if (c === '$' && command[k + 1] === '(') {
+      let sub = 1;
+      let q = null;
+      k += 2;
+      while (k < command.length && sub > 0) {
+        const sc = command[k];
+        if (q === "'") { if (sc === "'") q = null; k += 1; continue; }
+        if (q === '"') { if (sc === '\\') { k += 2; continue; } if (sc === '"') q = null; k += 1; continue; }
+        if (sc === '\\') { k += 2; continue; }
+        if (sc === "'" || sc === '"') { q = sc; k += 1; continue; }
+        if (sc === '(') sub += 1;
+        else if (sc === ')') sub -= 1;
+        k += 1;
+      }
+      if (sub !== 0) return false;
+      k -= 1;
+      continue;
+    }
+    if (c === '(') depth += 1;
+    else if (c === ')') {
+      if (depth === 0) return command[k + 1] === ')';
+      depth -= 1;
+    }
+  }
+  return false;
+}
+
+function isArithmeticStart(segText) {
+  const trimmed = segText.trim();
+  return !trimmed || /^(?:if|elif|while|until|for|!)$/.test(trimmed);
+}
+
+// 按词法读一个 shell 词：引号/转义/$(…)/反引号都算同一词。tokenize 会在 `(`/`)` 处切段并把整词标
+// quoted，段首赋值（`FOO=$(pwd)`、`FOO="bar"`）会把真实命令词挤到后续段，导致 shell heredoc 正文漏审。
+function skipCommandSub(text, start) {
+  let depth = 0;
+  let quote = null;
+  for (let i = start + 1; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote === "'") { if (ch === "'") quote = null; continue; }
+    if (quote === '"') { if (ch === '\\') { i += 1; continue; } if (ch === '"') quote = null; continue; }
+    if (ch === '\\') { i += 1; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') { depth -= 1; if (depth === 0) return i + 1; }
+  }
+  return text.length;
+}
+
+function skipBacktick(text, start) {
+  for (let i = start + 1; i < text.length; i += 1) {
+    if (text[i] === '\\') { i += 1; continue; }
+    if (text[i] === '`') return i + 1;
+  }
+  return text.length;
+}
+
+function readShellWord(text, start) {
+  let i = start;
+  let value = '';
+  let quoted = false;
+  let dynamic = false;
+  let prefixQuoted = false;
+  let sawUnquotedEq = false;
+  const markQuoted = () => { quoted = true; if (!sawUnquotedEq) prefixQuoted = true; };
+  while (i < text.length) {
+    const ch = text[i];
+    if (/\s/.test(ch) || ';|&<>()'.includes(ch)) break;
+    if (ch === "'") {
+      markQuoted();
+      const end = text.indexOf("'", i + 1);
+      const stop = end < 0 ? text.length : end;
+      value += text.slice(i + 1, stop);
+      i = end < 0 ? text.length : end + 1;
+      continue;
+    }
+    if (ch === '"') {
+      markQuoted();
+      i += 1;
+      while (i < text.length && text[i] !== '"') {
+        const c = text[i];
+        if (c === '\\' && i + 1 < text.length) { value += text[i + 1]; i += 2; continue; }
+        if (c === '$' && text[i + 1] === '(') { const end = skipCommandSub(text, i); value += text.slice(i, end); dynamic = true; i = end; continue; }
+        if (c === '`') { const end = skipBacktick(text, i); value += text.slice(i, end); dynamic = true; i = end; continue; }
+        if (c === '$') dynamic = true;
+        value += c; i += 1;
+      }
+      if (i < text.length) i += 1;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < text.length) { markQuoted(); value += text[i + 1]; i += 2; continue; }
+    if (ch === '$' && text[i + 1] === '(') {
+      markQuoted();
+      const end = skipCommandSub(text, i);
+      value += text.slice(i, end);
+      dynamic = true;
+      i = end;
+      continue;
+    }
+    if (ch === '`') { markQuoted(); const end = skipBacktick(text, i); value += text.slice(i, end); dynamic = true; i = end; continue; }
+    if (ch === '$') dynamic = true;
+    value += ch;
+    if (ch === '=' && !sawUnquotedEq) sawUnquotedEq = true;
+    i += 1;
+  }
+  const assignment = sawUnquotedEq && !prefixQuoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(value);
+  return { word: { value, quoted, dynamic, assignment }, next: i };
+}
+
+// 重定向操作符连同目标词一起跳过（`2>err bash`、`<in bash`），目标词不能当命令词。
+function skipRedirect(text, start) {
+  const m = /^(?:[0-9]+)?(?:<<<|<<-|<<|<>|>>|<|>)/.exec(text.slice(start));
+  if (!m) return start;
+  let j = start + m[0].length;
+  if (text[j] === '&' && /^[0-9-]/.test(text.slice(j + 1))) {
+    j += 1;
+    while (j < text.length && /[0-9-]/.test(text[j])) j += 1;
+    return j;
+  }
+  if (text[j] === '&' || text[j] === '|') j += 1;
+  while (j < text.length && /\s/.test(text[j])) j += 1;
+  return j < text.length ? readShellWord(text, j).next : j;
+}
+
+function segmentIsShell(segText) {
+  // 命令词按词法定位：跳过未加引号的保留字（then/do/if/! 等）、段首赋值（值可含引号或平衡的 $(…)）、
+  // WRAPPERS 及其选项；命令词动态（$VAR/$(…)/反引号）无法静态判定，保守按 shell 审查 heredoc 正文。
+  let i = 0;
+  for (;;) {
+    while (i < segText.length && /\s/.test(segText[i])) i += 1;
+    if (i >= segText.length) return false;
+    const redirected = skipRedirect(segText, i);
+    if (redirected !== i) { i = redirected; continue; }
+    const { word, next } = readShellWord(segText, i);
+    if (next === i) { i += 1; continue; }
+    i = next;
+    const name = path.basename(word.value);
+    if (!word.quoted && !word.dynamic && SHELL_RESERVED.has(word.value)) continue;
+    if (word.assignment) continue;
+    if (!word.dynamic && WRAPPERS.has(name)) {
+      for (;;) {
+        let j = i;
+        while (j < segText.length && /\s/.test(segText[j])) j += 1;
+        if (j < segText.length) {
+          const r = skipRedirect(segText, j);
+          if (r !== j) { i = r; continue; }
+        }
+        const peek = readShellWord(segText, j);
+        if (peek.next === j) break;
+        if (!peek.word.quoted && !peek.word.dynamic && peek.word.value.startsWith('-')) { i = peek.next; continue; }
+        break;
+      }
+      continue;
+    }
+    if (word.dynamic) return true;
+    return SHELLS.has(name) || name === 'eval';
+  }
+}
+
+function segmentChangesDir(segText) {
+  return tokenize(segText).some(tokens => {
+    const head = segmentHead(tokens);
+    return Boolean(head && (head.name === 'cd' || head.name === 'pushd' || head.name === 'popd'));
+  });
+}
+
+// 识别 POSIX heredoc：引号/反斜杠定界符禁展开，跳过非 shell 正文；喂给 SHELLS/eval 的正文（含管道与
+// 命令替换内）保留至 shellHeredocs 供递归审查。跳过算术 << 并递归跟踪双引号内的 $(...) 作用域。
+function stripHeredocs(command) {
+  if (!command.includes('<<')) return { ...NO_HEREDOC, stripped: command };
+  let stripped = '';
+  const unquotedDynamicBodies = [];
+  const shellHeredocs = [];
+  let hasHeredoc = false;
+  let hasUnquotedCommandSub = false;
+  let unterminated = false;
+  let invalidDelimiter = false;
+  let topSegIndex = 0;
+
+  const scanScope = (start, { stopChar = null, arith = false, inShell = false, fixedTopSeg = 0, depth = 0 } = {}) => {
+    if (depth > 16) { unterminated = true; return command.length - 1; }
+    let pending = [];
+    let pipelineHeredocs = [];
+    let segStart = stripped.length;
+    let hasCd = false;
+    let quote = null;
+    let parenDepth = 0;
+
+    const currentTopSeg = () => (depth === 0 ? topSegIndex : fixedTopSeg);
+    const finishSegment = (endPipeline = false) => {
+      const segText = stripped.slice(segStart);
+      if (segmentIsShell(segText)) {
+        for (const item of pipelineHeredocs) item.feedsShell = true;
+      }
+      if (depth > 0 && segmentChangesDir(segText)) hasCd = true;
+      if (depth === 0) topSegIndex += tokenize(segText).length; // 与 commandWriteBoundary 的 tokenize(stripped) 段号逐段对齐
+      if (endPipeline) pipelineHeredocs = [];
+      segStart = stripped.length;
+    };
+    const flushPending = (fromIdx) => {
+      let pos = fromIdx;
+      const queue = pending;
+      pending = [];
+      for (const spec of queue) {
+        const bodyLines = [];
+        let closed = false;
+        while (pos + 1 < command.length) {
+          const lineStart = pos + 1;
+          const nl = command.indexOf('\n', lineStart);
+          const end = nl === -1 ? command.length : nl;
+          const line = command.slice(lineStart, end);
+          pos = nl === -1 ? command.length - 1 : nl;
+          const candidate = spec.stripTabs ? line.replace(/^\t+/, '') : line;
+          if (candidate === spec.delimiter) { closed = true; break; }
+          bodyLines.push(line);
+        }
+        if (!closed) unterminated = true;
+        // 已闭合的 heredoc 正文已从 stripped 剔除，留着 `<<'EOF'` 会让 bash -c/eval 递归把参数当成未闭合；等长补空格不挪动下标。
+        else stripped = stripped.slice(0, spec.opStart) + ' '.repeat(spec.opEnd - spec.opStart) + stripped.slice(spec.opEnd);
+        if (bodyLines.length) {
+          const rawBody = bodyLines.join('\n');
+          const body = spec.stripTabs ? bodyLines.map(line => line.replace(/^\t+/, '')).join('\n') : rawBody;
+          if (!spec.isQuoted && bodyHasCommandSub(rawBody)) {
+            hasUnquotedCommandSub = true;
+            unquotedDynamicBodies.push(body);
+          }
+          if (spec.feedsShell) {
+            shellHeredocs.push({ body, topSegIndex: spec.topSegIndex, dynamicSub: spec.dynamicSub });
+          }
+        }
+      }
+      return pos;
+    };
+
+    let i = start;
+    for (; i < command.length; i += 1) {
+      const ch = command[i];
+      if (arith) {
+        if (ch === '$' && command[i + 1] === '(') {
+          if (command[i + 2] === '(' && isArithmeticClose(command, i + 1)) {
+            stripped += '$((';
+            i = scanScope(i + 3, { arith: true, inShell, fixedTopSeg: currentTopSeg(), depth: depth + 1 });
+          } else {
+            stripped += '$(';
+            i = scanScope(i + 2, { stopChar: ')', inShell, fixedTopSeg: currentTopSeg(), depth: depth + 1 });
+          }
+          continue;
+        }
+        if (ch === '(') { parenDepth += 1; stripped += ch; continue; }
+        if (ch === ')') {
+          if (parenDepth === 0 && command[i + 1] === ')') { stripped += '))'; return i + 1; }
+          if (parenDepth > 0) parenDepth -= 1;
+          stripped += ch;
+          continue;
+        }
+        if (ch === '<' && command[i + 1] === '<') { stripped += '<<'; i += 1; continue; }
+        stripped += ch;
+        continue;
+      }
+      if (quote === "'") {
+        stripped += ch;
+        if (ch === "'") quote = null;
+        continue;
+      }
+      if (quote === '"') {
+        if (ch === '\\' && i + 1 < command.length) { stripped += command.slice(i, i + 2); i += 1; continue; }
+        if (ch === '$' && command[i + 1] === '(') {
+          const childInShell = inShell || segmentIsShell(stripped.slice(segStart));
+          if (command[i + 2] === '(' && isArithmeticClose(command, i + 1)) {
+            stripped += '$((';
+            i = scanScope(i + 3, { arith: true, inShell: childInShell, fixedTopSeg: currentTopSeg(), depth: depth + 1 });
+          } else {
+            stripped += '$(';
+            i = scanScope(i + 2, { stopChar: ')', inShell: childInShell, fixedTopSeg: currentTopSeg(), depth: depth + 1 });
+          }
+          continue;
+        }
+        stripped += ch;
+        if (ch === '"') quote = null;
+        continue;
+      }
+      if (ch === '\\' && i + 1 < command.length) { stripped += command.slice(i, i + 2); i += 1; continue; }
+      if (ch === "'" || ch === '"') { quote = ch; stripped += ch; continue; }
+      if (ch === '#' && (i === start || /[\s;&|()]/.test(command[i - 1]))) {
+        while (i < command.length && command[i] !== '\n') stripped += command[i++];
+        if (i < command.length) i -= 1;
+        continue;
+      }
+      if (ch === '$' && command[i + 1] === '(') {
+        const childInShell = inShell || segmentIsShell(stripped.slice(segStart));
+        if (command[i + 2] === '(' && isArithmeticClose(command, i + 1)) {
+          stripped += '$((';
+          i = scanScope(i + 3, { arith: true, inShell: childInShell, fixedTopSeg: currentTopSeg(), depth: depth + 1 });
+        } else {
+          stripped += '$(';
+          i = scanScope(i + 2, { stopChar: ')', inShell: childInShell, fixedTopSeg: currentTopSeg(), depth: depth + 1 });
+        }
+        continue;
+      }
+      if (ch === '(' && command[i + 1] === '(' && isArithmeticStart(stripped.slice(segStart)) && isArithmeticClose(command, i)) {
+        stripped += '((';
+        i = scanScope(i + 2, { arith: true, inShell, fixedTopSeg: currentTopSeg(), depth: depth + 1 });
+        continue;
+      }
+      if (ch === stopChar) {
+        finishSegment(true);
+        stripped += ch;
+        if (pending.length) i = flushPending(i);
+        return i;
+      }
+      if (ch === ';' || ch === '&' || ch === '|' || ch === '\n' || ch === '(' || ch === ')') {
+        const segTextBefore = stripped.slice(segStart);
+        const endsWithSinglePipe = ch === '\n' && /\|$/.test(segTextBefore.trimEnd()) && !/\|\|$/.test(segTextBefore.trimEnd());
+        const isAndSep = ch === '&' && command[i + 1] === '&';
+        const isOrSep = ch === '|' && command[i + 1] === '|';
+        const isPipeAmp = ch === '|' && command[i + 1] === '&';
+        const isPipe = ch === '|' && !isOrSep;
+        const isBgSep = ch === '&' && !isAndSep;
+        const prevChar = stripped.length > 0 ? stripped[stripped.length - 1] : '';
+        if ((isPipe || isBgSep) && (prevChar === '>' || prevChar === '<')) {
+          stripped += ch;
+          continue;
+        }
+        finishSegment(!isPipe && !endsWithSinglePipe);
+        stripped += ch;
+        if (isAndSep || isOrSep || isPipeAmp) { stripped += command[++i]; }
+        segStart = stripped.length;
+        if (ch === '\n' && pending.length) {
+          i = flushPending(i);
+          segStart = stripped.length;
+        }
+        continue;
+      }
+      if (ch === '{' || ch === '}') {
+        const prev = stripped.length > segStart ? stripped[stripped.length - 1] : '';
+        const next = command[i + 1] || '';
+        if ((!prev || /[\s;&|\n(){}]/.test(prev)) && (!next || /[\s;&|\n(){}]/.test(next))) {
+          finishSegment(true);
+          stripped += ch;
+          segStart = stripped.length;
+          continue;
+        }
+      }
+      if (ch === '<' && command[i + 1] === '<') {
+        if (command[i + 2] === '<') {
+          let k = i;
+          while (k < command.length && command[k] === '<') stripped += command[k++];
+          i = k - 1;
+          continue;
+        }
+        hasHeredoc = true;
+        let j = i + 2;
+        let stripTabs = false;
+        if (command[j] === '-') { stripTabs = true; j += 1; }
+        while (j < command.length && (command[j] === ' ' || command[j] === '\t')) j += 1;
+        let delimiter = '';
+        let isQuoted = false;
+        let hasWord = false;
+        let dQuote = null;
+        while (j < command.length) {
+          const c = command[j];
+          if (dQuote === "'") {
+            if (c === "'") dQuote = null; else delimiter += c;
+            j += 1; continue;
+          }
+          if (dQuote === '"') {
+            if (c === '\\' && j + 1 < command.length) { delimiter += command[j + 1]; j += 2; continue; }
+            if (c === '"') dQuote = null; else delimiter += c;
+            j += 1; continue;
+          }
+          if (c === "'" || c === '"') { dQuote = c; isQuoted = true; hasWord = true; j += 1; continue; }
+          if (c === '\\' && j + 1 < command.length) { delimiter += command[j + 1]; isQuoted = true; hasWord = true; j += 2; continue; }
+          if (/[\s;&|()<>]/.test(c)) break;
+          delimiter += c; hasWord = true; j += 1;
+        }
+        const opStart = stripped.length;
+        stripped += command.slice(i, j);
+        const opEnd = stripped.length;
+        i = j - 1;
+        if (!hasWord || dQuote) invalidDelimiter = true;
+        else {
+          const spec = {
+            delimiter, stripTabs, isQuoted,
+            topSegIndex: currentTopSeg(),
+            feedsShell: inShell,
+            dynamicSub: depth > 0 && hasCd,
+            opStart, opEnd,
+          };
+          pending.push(spec);
+          pipelineHeredocs.push(spec);
+        }
+        continue;
+      }
+      stripped += ch;
+    }
+    finishSegment(true);
+    if (pending.length) unterminated = true;
+    return i;
+  };
+
+  scanScope(0);
+  return { stripped, unquotedDynamicBodies, shellHeredocs, hasHeredoc, hasUnquotedCommandSub, unterminated, invalidDelimiter };
+}
+
 function tokenize(command, onWriteRedirect = () => {}) {
   const segments = [];
   let tokens = []; let text = ''; let quoted = false; let has = false; let quote = null;
@@ -259,10 +684,19 @@ function commandWords(tokens) {
   while (i < tokens.length && !tokens[i].quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i].text)) i += 1;
   return tokens.slice(i);
 }
+function isNullRedirect(raw) {
+  if (/[$`~*?\[\]{}]/.test(raw)) return false;
+  const parsed = tokenize(raw);
+  return parsed.length === 1 && parsed[0].length === 1 && parsed[0][0].text === '/dev/null';
+}
 function commandWriteBoundary(command, workspace, cwd, depth = 0, directoryChanged = false) {
   if (depth > 4) return ask('命令写入范围无法确定，需要主人确认');
+  const heredocs = stripHeredocs(command);
+  if (heredocs.invalidDelimiter) return ask('heredoc 定界符无法确定，写入范围需要主人确认');
+  if (heredocs.unterminated) return ask('heredoc 未闭合，写入范围无法确定，需要主人确认');
+  if (heredocs.hasUnquotedCommandSub) return ask('heredoc 含未加引号的命令替换，写入范围无法确定，需要主人确认');
   const targets = [];
-  const segments = tokenize(command, (raw, index) => targets.push({ raw, segment: index }));
+  const segments = tokenize(heredocs.stripped, (raw, index) => targets.push({ raw, segment: index }));
   const initial = path.resolve(cwd || workspace || '.');
   let current = initial;
   let dynamic = Boolean(directoryChanged);
@@ -273,6 +707,7 @@ function commandWriteBoundary(command, workspace, cwd, depth = 0, directoryChang
     if (target !== '/dev/null' && !isWithin(workspace, path.resolve(dir, target))) return ask('命令重定向写入越出项目工作区，需要主人确认');
     return null;
   };
+  const checkedShellHeredocs = new Set();
   for (let index = 0; index < segments.length; index += 1) {
     const tokens = segments[index];
     const head = segmentHead(tokens);
@@ -287,12 +722,11 @@ function commandWriteBoundary(command, workspace, cwd, depth = 0, directoryChang
     } else if (head && (head.name === 'pushd' || head.name === 'popd')) dynamic = true;
     const dir = words.length > 0 && path.basename(words[0].text) === 'cd' ? before : current;
     const written = targets.filter(item => item.segment === index);
-    if (written.length) {
+    for (const item of written) {
+      if (isNullRedirect(item.raw)) continue;
       if (dynamic) return ask('命令内切换目录后的写入范围需要主人确认');
-      for (const item of written) {
-        const verdict = checkTarget(item.raw, dir);
-        if (verdict) return verdict;
-      }
+      const verdict = checkTarget(item.raw, dir);
+      if (verdict) return verdict;
     }
     if (head && SHELLS.has(head.name)) {
       const flag = head.args.findIndex(arg => /^-[A-Za-z]*c[A-Za-z]*$/.test(arg));
@@ -305,10 +739,24 @@ function commandWriteBoundary(command, workspace, cwd, depth = 0, directoryChang
       const verdict = commandWriteBoundary(head.args.join(' '), workspace, dir, depth + 1, dynamic);
       if (verdict) return verdict;
     }
+    for (const item of heredocs.shellHeredocs) {
+      if (item.topSegIndex !== index) continue;
+      checkedShellHeredocs.add(item);
+      const verdict = commandWriteBoundary(item.body, workspace, dir, depth + 1, dynamic || item.dynamicSub);
+      if (verdict) return verdict;
+    }
+  }
+  for (const item of heredocs.shellHeredocs) {
+    if (checkedShellHeredocs.has(item)) continue;
+    for (const dir of new Set([initial, current])) {
+      const verdict = commandWriteBoundary(item.body, workspace, dir, depth + 1, dynamic || item.dynamicSub);
+      if (verdict) return verdict;
+    }
   }
   // 重定向落在最后一个命令词之后（`cd X && > log`、`( … ) > build.log`、`echo $(pwd) > f`）时，
   // 它记下的段号等于当时已收集的段数，循环匹配不到；这些目标必须补判，否则会静默放过工作区外写入。
   for (const item of targets.filter(item => item.segment >= segments.length)) {
+    if (isNullRedirect(item.raw)) continue;
     if (dynamic) return ask('命令内切换目录后的写入范围需要主人确认');
     // 子壳里的 cd 不影响外层目录，两条基准都要落在工作区内才算确定在范围内。
     for (const dir of new Set([initial, current])) {
@@ -338,10 +786,12 @@ function analyzePush(args) {
     if (parts.length > 2) return deny(`无法识别的 refspec：${spec}`);
     const dst = (parts[1] ?? parts[0]).replace(/^refs\/heads\//, '');
     const src = (parts.length === 2 ? parts[0] : parts[0]).replace(/^refs\/heads\//, '');
-    if (dst.includes('..') || !FEATURE_BRANCH.test(dst)) offLimits.push({ dst, src });
+    if (dst.includes('..') || !FEATURE_BRANCH.test(dst)) offLimits.push({ dst, src, raw: spec });
   }
   if (!offLimits.length) return permit('feature 分支推送');
   const verdict = ask(`直推 ${offLimits[0].dst} 不在预授权范围（预授权只含 feature|feat|fix|hotfix|chore|docs|refactor|test|perf|ci|build|rework/<topic> 分支），需要主人确认`);
+  // 仅当全部越界目标都是裸 HEAD 时打标，由 decideByKind 在可信工作区解析真实分支并按 FEATURE_BRANCH 复核。
+  if (offLimits.every(item => item.raw === 'HEAD')) return { ...verdict, headPush: true };
   // 直推目标全部是 main/master 时带 pushTargets 标记：调度会话据此做「文档级小修」git 核验
   // （protected-push.mjs），证据齐全即按 §10 落盘口径预授权，不再每次惊动主人。
   // 两个收紧（2026-11-30 独立审阅 P1/P2，2026-12-29 支持 detached HEAD 推 HEAD:main）：
@@ -510,7 +960,10 @@ function analyzeSegment(tokens, depth) {
     if (PUSH_LIKE_SUBS.has(list[i]?.text)) {
       const verdict = analyzePush(list.slice(i + 1).map(token => token.text));
       // -C/--git-dir/--work-tree 让 push 落在另一个仓库：证据仓库会与推送仓库错绑（审阅 P2-1），剥标记维持决策卡。
-      if (repoOverride && verdict.pushTargets) { const { pushTargets, pushSources, ...rest } = verdict; return rest; }
+      if (repoOverride && (verdict.pushTargets || verdict.headPush)) {
+        const { pushTargets, pushSources, headPush, ...rest } = verdict;
+        return rest;
+      }
       return verdict;
     }
   }
@@ -570,14 +1023,40 @@ function pullIsSafe(args) {
   return /^(main|master)(:\1)?$/.test(positional[1]);
 }
 
+function hasCommandSubstitution(command) {
+  let quote = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote === "'") { if (ch === "'") quote = null; continue; }
+    if (quote === '"') {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === '"') { quote = null; continue; }
+      if (ch === '`' || (ch === '$' && command[i + 1] === '(')) return true;
+      continue;
+    }
+    if (ch === '\\') { i += 1; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === '`' || (ch === '$' && command[i + 1] === '(')) return true;
+  }
+  return false;
+}
+
 export function analyzeCommand(command, depth = 0) {
   if (depth > 4) return deny('命令嵌套过深，无法审查');
   const text = String(command || '');
+  const heredocs = stripHeredocs(text);
+  const heredocUnsafe = heredocs.hasUnquotedCommandSub || heredocs.unterminated || heredocs.invalidDelimiter || heredocs.shellHeredocs.length > 0;
   let pending = null; // ask 先记下：同一命令里只要有一处硬拒绝，整条按拒绝处理
   const asks = [];
   const take = result => { if (!result.allow && !result.ask) return result; if (result.ask) { asks.push(result); if (!pending) pending = result; } return null; };
-  for (const match of text.matchAll(/\$\(([^()]*)\)|`([^`]*)`/g)) {
-    const hit = take(analyzeCommand(match[1] ?? match[2], depth + 1));
+  for (const source of [heredocs.stripped, ...heredocs.unquotedDynamicBodies]) {
+    for (const match of source.matchAll(/\$\(([^()]*)\)|`([^`]*)`/g)) {
+      const hit = take(analyzeCommand(match[1] ?? match[2], depth + 1));
+      if (hit) return hit;
+    }
+  }
+  for (const item of heredocs.shellHeredocs) {
+    const hit = take(analyzeCommand(item.body, depth + 1));
     if (hit) return hit;
   }
   // 命令级安全扫描（审阅 P1-1/P2-1，R2 返工）：段**白名单**——只有 git 安全子命令、受控 cd 与
@@ -587,14 +1066,14 @@ export function analyzeCommand(command, depth = 0) {
   let curDir = null;      // cd 链推出的当前目录（绝对路径）；null = 调用方 cwd
   let dirTainted = false; // 目录静态不可判定（相对 cd 无前置、cd -、pushd/popd）
   const pushDirs = [];    // per-push 绑定：每个 push 段记录**当时**的目录（审阅 R2-P2，尾部 cd 不再重绑）
-  const segments = tokenize(text);
+  const segments = tokenize(heredocs.stripped);
   for (const segment of segments) {
     const head = segmentHead(segment);
     if (!head) continue;
     if ((head.assignments || []).some(name => GIT_REPO_ENV.has(name))) { mutating = true; continue; } // GIT_DIR=… 与 -C 同效
     if (head.name === 'cd') {
       const target = head.args?.[0];
-      if (!target || target.startsWith('-')) dirTainted = true;
+      if (!target || target.startsWith('-') || head.args.length !== 1 || CD_LITERAL_META.test(target)) dirTainted = true;
       else if (path.isAbsolute(target)) curDir = path.normalize(target);
       else if (curDir && !dirTainted) curDir = path.normalize(path.join(curDir, target));
       else dirTainted = true;
@@ -612,7 +1091,7 @@ export function analyzeCommand(command, depth = 0) {
     if (!SAFE_COMMANDS.has(head.name)) mutating = true;
   }
   // 分组/子壳括号会改变 cd 的作用域（(cd x) 不外泄、(...) 内 cd 影响内部），静态跟踪不可靠，剥标记。
-  const grouping = /[()]/.test(text.replace(/\$\([^()]*\)|`[^`]*`|'[^']*'|"[^"]*"/g, ''));
+  const grouping = /[()]/.test(heredocs.stripped.replace(/\$\([^()]*\)|`[^`]*`|'[^']*'|"[^"]*"/g, ''));
   for (const segment of segments) {
     const hit = take(analyzeSegment(segment, depth));
     if (hit) return hit;
@@ -623,8 +1102,11 @@ export function analyzeCommand(command, depth = 0) {
   // 未核验的 tag/分支会搭车放行——宁可多弹一次卡，不做部分放行。
   const innerDirs = asks.map(item => item.pushCwd).filter(Boolean);
   const dirs = [...new Set([...pushDirs.filter(dir => dir !== null), ...innerDirs])];
-  const dirBroken = dirs.includes('?') || dirs.length > 1;
-  if (!mutating && !grouping && !dirBroken && asks.every(item => Array.isArray(item.pushTargets))) {
+  const dirBroken = dirs.includes('?') || dirs.length > 1 || (pushDirs.includes(null) && dirs.length > 0);
+  if (!mutating && !grouping && !dirBroken && !heredocUnsafe && asks.every(item => item.headPush === true) && !hasCommandSubstitution(heredocs.stripped)) {
+    return { ...pending, headPush: true, pushCwd: dirs[0] ?? null };
+  }
+  if (!mutating && !grouping && !dirBroken && !heredocUnsafe && asks.every(item => Array.isArray(item.pushTargets))) {
     const seen = new Set();
     const pushTargets = [];
     const pushSources = [];
@@ -643,11 +1125,95 @@ export function analyzeCommand(command, depth = 0) {
     if (pushSources.some((src, i) => src !== pushTargets[i])) merged.pushSources = pushSources;
     return merged;
   }
-  const { pushTargets, pushSources, pushCwd, ...rest } = pending;
+  const { pushTargets, pushSources, pushCwd, headPush, ...rest } = pending;
   return rest;
 }
 
 // ---- 权限矩阵 ----
+const VIEW_IMAGE_PATH_KEYS = ['file_path', 'image_path', 'path'];
+const DEFERRED_MCP_RE = /^mcp__([A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*)__([A-Za-z0-9_-]+)$/;
+
+function viewImagePaths(listedPaths, rawInput) {
+  const collected = [...listedPaths];
+  if (rawInput && typeof rawInput === 'object') {
+    for (const key of VIEW_IMAGE_PATH_KEYS) {
+      if (!(key in rawInput) || rawInput[key] === undefined || rawInput[key] === null) continue;
+      const value = rawInput[key];
+      if (typeof value !== 'string' || !value.trim()) return null;
+      collected.push(value.trim());
+    }
+  }
+  return collected.length ? collected : null;
+}
+
+function isSymrefFile(gitDir, filePath) {
+  try {
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink() || !isWithin(gitDir, filePath)) return true;
+    if (!st.isFile()) return false;
+    return readFileSync(filePath, 'utf8').trimStart().startsWith('ref:');
+  } catch (error) {
+    return error?.code !== 'ENOENT';
+  }
+}
+
+// 只读解析可信工作区内 .git/HEAD 指向的本地分支；越界、symlink、detached 或 symref 篡改一律 fail closed。
+function resolveCurrentBranch(pushDir, workspace) {
+  if (!workspace || !pushDir || !isWithin(workspace, pushDir)) return null;
+  let realRoot; let current;
+  try {
+    realRoot = realpathSync(workspace);
+    const st = lstatSync(pushDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) return null;
+    current = realpathSync(pushDir);
+  } catch { return null; }
+  while (current === realRoot || current.startsWith(realRoot + path.sep)) {
+    const dotGit = path.join(current, '.git');
+    let st;
+    try { st = lstatSync(dotGit); } catch (error) {
+      if (error?.code !== 'ENOENT' || current === realRoot) return null;
+      const parent = path.dirname(current);
+      if (parent === current) return null;
+      current = parent;
+      continue;
+    }
+    if (st.isSymbolicLink()) return null;
+    let gitDir = null;
+    if (st.isDirectory()) gitDir = dotGit;
+    else if (st.isFile()) {
+      try {
+        const match = /^gitdir:\s*(.+?)\r?\n?$/.exec(readFileSync(dotGit, 'utf8'));
+        if (!match) return null;
+        gitDir = path.resolve(current, match[1].trim());
+      } catch { return null; }
+    } else return null;
+    try {
+      const gitDirStat = lstatSync(gitDir);
+      if (gitDirStat.isSymbolicLink() || !gitDirStat.isDirectory()) return null;
+      const headFile = path.join(gitDir, 'HEAD');
+      const headStat = lstatSync(headFile);
+      if (headStat.isSymbolicLink() || !headStat.isFile()) return null;
+      const match = /^ref:\s*refs\/heads\/([^\r\n]+)\r?\n?$/.exec(readFileSync(headFile, 'utf8'));
+      if (!match) return null;
+      const branch = match[1];
+      if (!branch || branch.includes('..') || !FEATURE_BRANCH.test(branch)) return null;
+      if (isSymrefFile(gitDir, path.join(gitDir, 'refs', 'heads', branch))) return null;
+      const commonFile = path.join(gitDir, 'commondir');
+      try {
+        const commonStat = lstatSync(commonFile);
+        if (commonStat.isSymbolicLink() || !commonStat.isFile()) return null;
+        const commonDir = path.resolve(gitDir, readFileSync(commonFile, 'utf8').trim());
+        const commonDirStat = lstatSync(commonDir);
+        if (commonDirStat.isSymbolicLink() || !commonDirStat.isDirectory()) return null;
+        if (isSymrefFile(commonDir, path.join(commonDir, 'refs', 'heads', branch))) return null;
+      } catch (error) {
+        if (error?.code !== 'ENOENT') return null;
+      }
+      return branch;
+    } catch { return null; }
+  }
+  return null;
+}
 const text = value => (typeof value === 'string' ? value : '');
 function commandOf(call) {
   const raw = call.rawInput ?? call.input;
@@ -696,13 +1262,21 @@ export function decideByKind({ kind, params, known, workspace, writableDir, trus
 
   // 标题可被工具自报：带 command 的请求是 shell 执行，不论标题怎么写都必须落入 execute 分析，不能按 MCP 放行。
   const hasCommand = rawInput && typeof rawInput === 'object' && rawInput.command != null && rawInput.command !== '';
-  const mcp = hasCommand ? null : /^mcp\.([^.\s]+)\.(\S+)$/.exec(text(call.title));
+  const deferredArgs = rawInput && typeof rawInput === 'object' && rawInput.arguments && typeof rawInput.arguments === 'object'
+    ? rawInput.arguments : null;
+  const deferredHasCommand = Boolean(deferredArgs && deferredArgs.command != null && deferredArgs.command !== '');
+  const deferredMcp = !hasCommand && !deferredHasCommand && toolKind === 'other' && text(call.title).trim() === 'DeferExecuteTool'
+    && rawInput && typeof rawInput === 'object' && typeof rawInput.toolName === 'string'
+    ? DEFERRED_MCP_RE.exec(rawInput.toolName.trim())
+    : null;
+  const mcp = hasCommand ? null : (/^mcp\.([^.\s]+)\.(\S+)$/.exec(text(call.title)) || deferredMcp);
+  const mcpInput = deferredMcp ? deferredArgs : (rawInput && typeof rawInput === 'object' ? rawInput : null);
   if (mcp) {
     if (kind === 'scheduling' && mcp[1] === HUB_SERVER && [...HUB_READ_TOOLS, ...HUB_WRITE_TOOLS].includes(mcp[2])) return result(permit(`Hub 工具 ${mcp[2]}`));
     // #1512 受控取消：仅 autoloop-hub 的 dag_cancel 且 runId 落在受控 ID 白名单才放行（单次取消不需重新询问主人）。
     // 缺失/畸形 runId 一律 deny（fail closed，不询问）；归属与幂等由执行层（hub-tools→sched-action）复核，此处不扩权。
     if (kind === 'scheduling' && mcp[1] === HUB_SERVER && mcp[2] === HUB_CANCEL_TOOL) {
-      const runId = rawInput && typeof rawInput === 'object' ? rawInput.runId : undefined;
+      const runId = mcpInput ? mcpInput.runId : undefined;
       if (typeof runId !== 'string' || !CANCEL_RUN_ID_RE.test(runId.trim())) return result(deny(`受控取消 ${HUB_CANCEL_TOOL} 缺少合法 runId（${CANCEL_RUN_ID_RE.source}）`));
       return result(permit(`Hub 受控取消 ${HUB_CANCEL_TOOL}（runId=${runId.trim()}）`));
     }
@@ -754,12 +1328,27 @@ export function decideByKind({ kind, params, known, workspace, writableDir, trus
     if (!analysis.allow && !analysis.ask) return result(analysis);
     const boundary = commandWriteBoundary(command, workspace, cwd);
     if (boundary) return result({ ...boundary, cwd: cwd || workspace || '' });
+    if (analysis.headPush) {
+      const { headPush, pushCwd, ...rest } = analysis;
+      const pushDir = pushCwd || cwd || workspace || '';
+      const branch = resolveCurrentBranch(pushDir, workspace);
+      if (branch) return result({ ...permit(`feature 分支推送（HEAD -> ${branch}）`), cwd: pushDir });
+      return result({ ...rest, cwd: cwd || workspace || '' });
+    }
     // push 实际目录（命令内 cd 链）必须落在项目工作区内，且核验就用这个目录——证据仓库=推送仓库（审阅 P2-1）。
     if (analysis.pushTargets && analysis.pushCwd && !isWithin(workspace, analysis.pushCwd)) {
       const { pushTargets, pushSources, pushCwd, ...rest } = analysis;
       return result({ ...rest, cwd: cwd || workspace || '' });
     }
     return result({ ...analysis, cwd: analysis.pushCwd || cwd || workspace || '' });
+  }
+  if (toolKind === 'other' && !hasCommand && text(call.title).trim() === 'ViewImage') {
+    const viewPaths = viewImagePaths(listedPaths, rawInput);
+    if (!workspace) return result(ask('ViewImage 缺少项目工作区，需要主人确认'));
+    if (!viewPaths) return result(ask('ViewImage 缺少有效图片路径，需要主人确认'));
+    const resolvedPaths = viewPaths.map(file => (path.isAbsolute(file) ? file : path.resolve(workspace, file)));
+    if (resolvedPaths.every(file => isWithin(workspace, file))) return { ...result(permit('只读查看工作区内图片（ViewImage）')), paths: viewPaths };
+    return { ...result(ask('ViewImage 图片路径越出项目工作区，需要主人确认')), paths: viewPaths };
   }
   return result(ask(`${kind === 'normal' ? '普通' : kind === 'design' ? '设计' : kind}会话请求 ${toolKind} 类操作，需要主人确认`));
 }

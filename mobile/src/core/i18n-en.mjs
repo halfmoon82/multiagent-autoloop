@@ -2263,4 +2263,12 @@ export const EN = {
   "无法调起系统安装界面。": "Cannot open the system installer.",
   "安装失败，请重试。": "Installation failed. Retry.",
   "当前安装包不支持应用内安装，请到 release 页手动下载。": "This app does not support in-app installation. Download from the release page.",
+  "图片": "Image",
+  "视频": "Video",
+  "安装包": "Installer",
+  "压缩包": "Archive",
+  "办公文档": "Office document",
+  "文档": "Document",
+  "网页预览": "Web preview",
+  "PDF 文档": "PDF document",
 };

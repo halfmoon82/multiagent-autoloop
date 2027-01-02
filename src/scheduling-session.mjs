@@ -26,7 +26,7 @@ import { compareArtifacts, listExplicitSessionArtifacts, readArtifact, resolveDo
 import { buildOpenItemsTasks } from './scheduling-prompt-open-items.mjs';
 import { PRD_GUIDE_PROMPT } from './prd-guide.mjs';
 import { PONYTAIL_DEV_PROMPT, PONYTAIL_DESIGN_PROMPT, CONTEXT_ECONOMY_PROMPT } from './ponytail-guide.mjs';
-import { findLegacyCodexHome, prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
+import { findLegacyCodexHome, migrateUserCodexSessions, prepareSessionCodexHome, defaultUserCodexHome } from './session-codex-home.mjs';
 import { applyCodexHomeConfig } from './plugins/billion-context/codex.mjs';
 import { buildDirectEnv } from './plugins/billion-context/wiring.mjs';
 import { HubSchedulingSessionAdapter, HubSchedulingError, HUB_SCHEDULING_AGENT_LABEL, HUB_RECONCILE_INTERVAL_MS, schedulingSubject, schedulingEventId, mapHubStateToStatus, numericEventId, readHubRun, hubEventBlockedReason, queuedActivityText, isHubSessionClosedOnDisk } from './hub-scheduling-session.mjs';
@@ -464,7 +464,12 @@ const isCodeBuddyLaunch = (use, launch) => use === 'acp'
   && (/^codebuddy(?:\.exe)?$/i.test(path.basename(launch?.command?.[0] || '')) || /workbuddy|codebuddy/i.test(`${launch?.platform || ''} ${launch?.label || ''}`));
 
 function formatSessionOpenError(error, { use = 'codex', launch = null } = {}) {
-  const base = safeMessage(error);
+  // 上游 JSON-RPC 错误可能只给通用 "Internal error"，细节在 error.data.details（如 "no rollout found"）：
+  // 先脱敏再压成单行透出，既不泄露凭据，也让下游不可续接判定（resumeInvalidated 正则）能命中真实原因。
+  const baseMessage = safeMessage(error);
+  const rawDetail = typeof error?.data?.details === 'string' ? error.data.details.trim() : '';
+  const detail = rawDetail ? redactTitle(rawDetail).replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300) : '';
+  const base = detail && !baseMessage.includes(detail) ? `${baseMessage}（${detail}）` : baseMessage;
   const isAuth = error?.data?.category === 'auth' || authenticationFailure(base);
   if (!isAuth) return base;
   if (isCodeBuddyLaunch(use, launch)) return `${base}（WorkBuddy/CodeBuddy 尚未登录或凭据文件无法读取：请先在不受沙盒限制的系统原生终端运行 codebuddy 并执行 /login 完成扫码登录；若已登录仍报此错，请勿在 WorkBuddy 沙盒或受限权限壳内启动控制台）`;
@@ -1604,6 +1609,12 @@ export class SchedulingSessionManager {
         const targetDir = legacyHome || (hasWiring ? path.join(this.codexHomeDir, `session-${sessionRecordId}`)
           : launch?.model ? path.join(this.codexHomeDir, 'model-' + createHash('sha256').update(launch.model).digest('hex').slice(0, 24)) : this.codexHomeDir);
         const resolvedUserCodexHome = this.userCodexHome || defaultUserCodexHome(process.env, { home: this.userHome, excludeDir: this.codexHomeDir });
+        // #1621：老线程 rollout 可能还留在用户主 CODEX_HOME；共享库（wiring 场景 sessionStoreDir=codexHomeDir，
+        // 非 wiring 场景 targetDir 即库）缺该 rollout 时先迁入，避免 no rollout found 反复重试。
+        if (workerResume && !legacyHome) {
+          try { migrateUserCodexSessions({ userCodexHome: resolvedUserCodexHome, sessionStoreDir: (hasWiring ? this.codexHomeDir : targetDir), sessionId: workerResume }); }
+          catch { /* 迁移失败不阻断启动；错误信息随后按不可续接/正常报错路径透出 */ }
+        }
         env.CODEX_HOME = prepareSessionCodexHome({ targetDir, userCodexHome: resolvedUserCodexHome, model: launch?.model || null,
           sessionStoreDir: hasWiring && !legacyHome ? this.codexHomeDir : null });
         env.CODEX_HOME_USER = resolvedUserCodexHome;

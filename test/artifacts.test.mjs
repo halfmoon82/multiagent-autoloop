@@ -525,9 +525,307 @@ test('网页 renderArtifactPanel 列出全类型产物并可下载，大文件�
     assert.equal(bigDl.textContent, 'Download');
     const missing = renderArtifactPanel('sess-web', { files: [{ path: '用户报告.pdf', size: 12, missing: true }] });
     assert.match(collectNodes(missing).map(n => n.textContent || '').join(' '), /用户报告\.pdf.*File no longer in workspace/);
+    // 全端中文小标签兜底：未传 label 时前端同样补齐中文类型标签
+    const tags = rows.map(r => collectNodes(r).find(n => n.className.includes('artifact-tag'))?.textContent || '');
+    assert.deepEqual(tags, ['File', 'Installer', 'Audio', 'File', 'File']);
   } finally {
     globalThis.document = prevDoc;
     setLang('zh');
     globalThis.localStorage = prevStorage;
+  }
+});
+
+test('inferDefaultArtifactLabel 与 validateArtifactLabel：中文类型兜底与 32 字纯文本校验（#1614）', async () => {
+  const {
+    inferDefaultArtifactLabel,
+    validateArtifactLabel,
+    MAX_ARTIFACT_LABEL_LENGTH,
+    listSessionArtifacts,
+  } = await import('../src/artifacts.mjs');
+
+  assert.equal(MAX_ARTIFACT_LABEL_LENGTH, 32);
+  assert.equal(inferDefaultArtifactLabel({ path: 'docs/plan.md' }), '文档');
+  assert.equal(inferDefaultArtifactLabel({ path: 'docs/notes.txt' }), '文档');
+  assert.equal(inferDefaultArtifactLabel({ path: 'docs/preview.html' }), '网页预览');
+  assert.equal(inferDefaultArtifactLabel({ path: 'docs/spec.PDF' }), 'PDF 文档');
+  assert.equal(inferDefaultArtifactLabel({ path: 'assets/keyframe.png' }), '图片');
+  assert.equal(inferDefaultArtifactLabel({ path: 'assets/diagram.svg' }), '图片');
+  assert.equal(inferDefaultArtifactLabel({ path: 'output/demo.mp4' }), '视频');
+  assert.equal(inferDefaultArtifactLabel({ path: 'audio/clip.mp3' }), '音频');
+  assert.equal(inferDefaultArtifactLabel({ path: 'apk/NoMoTo.apk' }), '安装包');
+  assert.equal(inferDefaultArtifactLabel({ path: 'hap/app.hap' }), '安装包');
+  assert.equal(inferDefaultArtifactLabel({ path: 'out/bundle.zip' }), '压缩包');
+  assert.equal(inferDefaultArtifactLabel({ path: 'docs/budget.xlsx' }), '办公文档');
+  assert.equal(inferDefaultArtifactLabel({ path: 'Makefile' }), '文件');
+  assert.equal(inferDefaultArtifactLabel({ path: 'docs/r.md', source: 'dag-final-report' }), 'DAG 终态交付报告');
+
+  assert.equal(validateArtifactLabel('  升级方案稿  '), '升级方案稿');
+  assert.equal(validateArtifactLabel('一'.repeat(32)), '一'.repeat(32));
+  assert.throws(() => validateArtifactLabel(''), /不能为空/);
+  assert.throws(() => validateArtifactLabel('   '), /不能为空/);
+  assert.throws(() => validateArtifactLabel('一'.repeat(33)), /32/);
+  assert.throws(() => validateArtifactLabel('第一行\n第二行'), /纯文本/);
+  assert.throws(() => validateArtifactLabel('<b>加粗</b>'), /纯文本/);
+  assert.throws(() => validateArtifactLabel(12345), /纯文本|字符串|不能为空/);
+
+  const cwd = mkdtempSync(path.join(tmpdir(), 'artifact-labels-resolve-'));
+  const regRoot = mkdtempSync(path.join(tmpdir(), 'artifact-labels-reg-'));
+  try {
+    mkdirSync(path.join(cwd, 'docs'), { recursive: true });
+    mkdirSync(path.join(cwd, 'assets'), { recursive: true });
+    mkdirSync(path.join(cwd, 'output'), { recursive: true });
+    writeFileSync(path.join(cwd, 'docs', 'upgrade.md'), '# 升级方案\n');
+    writeFileSync(path.join(cwd, 'docs', 'preview.html'), '<h1>预览</h1>');
+    writeFileSync(path.join(cwd, 'assets', 'frame.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(path.join(cwd, 'output', 'demo.mp4'), Buffer.from([0x00, 0x00, 0x00, 0x18]));
+
+    registerSessionArtifact({
+      root: regRoot,
+      sessionId: 'sess-label-1',
+      cwd,
+      path: 'docs/upgrade.md',
+      label: '升级方案稿',
+      source: 'session-explicit',
+    });
+
+    const resolved = resolveSessionArtifacts({
+      session: {
+        id: 'sess-label-1',
+        cwd,
+        artifacts: [
+          { path: 'docs/upgrade.md' },
+          { path: 'docs/preview.html' },
+          { path: 'assets/frame.png' },
+          { path: 'output/demo.mp4' },
+        ],
+      },
+      root: regRoot,
+    });
+    const byPath = Object.fromEntries(resolved.map(item => [item.path, item.label]));
+    assert.equal(byPath['docs/upgrade.md'], '升级方案稿', '显式说明优先');
+    assert.equal(byPath['docs/preview.html'], '网页预览', '无显式说明自动兜底网页预览');
+    assert.equal(byPath['assets/frame.png'], '图片', '无显式说明自动兜底图片');
+    assert.equal(byPath['output/demo.mp4'], '视频', '无显式说明自动兜底视频');
+
+    const cross = listSessionArtifacts([{
+      id: 'sess-label-1',
+      cwd,
+      task: '样片验收',
+      artifacts: [{ path: 'docs/upgrade.md' }, { path: 'docs/preview.html' }],
+    }], { root: regRoot });
+    const crossByPath = Object.fromEntries(cross.map(item => [item.path, item.label]));
+    assert.equal(crossByPath['docs/upgrade.md'], '升级方案稿');
+    assert.equal(crossByPath['docs/preview.html'], '网页预览');
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(regRoot, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/scheduling-sessions/:id/artifacts/register 受控登记与安全边界（#1614）', async t => {
+  const { createConsoleServer } = await import('../src/server.mjs');
+  const { createDeviceStore } = await import('../src/device-auth.mjs');
+  const { fakeHub, json, listen, close } = await import('./helpers.mjs');
+
+  const root = mkdtempSync(path.join(tmpdir(), 'artifact-reg-api-root-'));
+  const cwd = mkdtempSync(path.join(tmpdir(), 'artifact-reg-api-cwd-'));
+  mkdirSync(path.join(cwd, 'docs'), { recursive: true });
+  mkdirSync(path.join(cwd, 'assets'), { recursive: true });
+  mkdirSync(path.join(cwd, 'a', 'b', 'c'), { recursive: true });
+  mkdirSync(path.join(cwd, 'node_modules', 'pkg'), { recursive: true });
+  writeFileSync(path.join(cwd, 'docs', 'upgrade-plan.md'), '# 升级方案\n');
+  writeFileSync(path.join(cwd, 'docs', 'preview.html'), '<h1>网页预览</h1>');
+  writeFileSync(path.join(cwd, 'assets', 'keyframe.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  writeFileSync(path.join(cwd, 'a', 'b', 'c', 'too-deep.md'), '# deep\n');
+  writeFileSync(path.join(cwd, '.hidden.md'), '# hidden\n');
+  writeFileSync(path.join(cwd, 'node_modules', 'pkg', 'dep.md'), '# dep\n');
+  symlinkSync('/etc/passwd', path.join(cwd, 'docs', 'escape.md'));
+
+  const manager = new SchedulingSessionManager({ hubScheduling: false, archiveRoot: root });
+  manager.sessions.set('sess-live', {
+    id: 'sess-live',
+    kind: 'normal',
+    cwd,
+    project: cwd,
+    status: 'idle',
+    busy: false,
+    messages: [],
+    queue: [],
+    artifacts: [
+      { path: 'docs/upgrade-plan.md', ...snapshotArtifacts(cwd).get('docs/upgrade-plan.md') },
+      { path: 'docs/preview.html', ...snapshotArtifacts(cwd).get('docs/preview.html') },
+    ],
+    createdAt: '2027-01-01T00:00:00.000Z',
+    updatedAt: '2027-01-01T00:00:00.000Z',
+  });
+  manager.sessions.set('sess-closed', {
+    id: 'sess-closed',
+    kind: 'normal',
+    cwd,
+    project: cwd,
+    status: 'closed',
+    closed: true,
+    busy: false,
+    messages: [],
+    queue: [],
+    artifacts: [],
+    createdAt: '2027-01-01T00:00:00.000Z',
+    updatedAt: '2027-01-01T00:00:00.000Z',
+  });
+
+  const hub = await fakeHub((req, res) => json(res, req.url === '/v1/state' ? { runs: [], cards: [], lines: [], spending: {} } : { ok: true }));
+  const deviceAuth = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const server = createConsoleServer({
+    hubUrl: hub.url,
+    ownerKey: 'server-secret',
+    host: '127.0.0.1',
+    publicHost: 'remote.example.test',
+    root,
+    deviceAuth,
+    projectRoots: [cwd],
+  }, manager);
+  const base = await listen(server);
+  t.after(async () => {
+    manager.dispose();
+    await close(server);
+    await close(hub.server);
+    rmSync(root, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  });
+
+  const postReg = (sid, payload, extraHeaders = {}) => fetch(`${base}/api/scheduling-sessions/${encodeURIComponent(sid)}/artifacts/register`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-console-request': '1',
+      ...extraHeaders,
+    },
+    body: JSON.stringify(payload),
+  });
+
+  // 1. 正常登记：自定义说明生效，且未登记的同会话产物自动带中文类型标签；预览与下载不破坏
+  const okRes = await postReg('sess-live', { path: 'docs/upgrade-plan.md', label: '升级方案稿', source: 'assistant' });
+  assert.equal(okRes.status, 200);
+  const okData = await okRes.json();
+  assert.equal(okData.ok, true);
+  assert.equal(okData.artifact.label, '升级方案稿');
+  assert.equal(okData.artifact.path, 'docs/upgrade-plan.md');
+  assert.equal(okData.artifact.explicit, true);
+
+  const okRes2 = await postReg('sess-live', { path: 'assets/keyframe.png', label: '首帧样片' });
+  assert.equal(okRes2.status, 200);
+
+  const listed = await (await fetch(`${base}/api/scheduling-sessions/sess-live/artifacts`)).json();
+  const byPath = Object.fromEntries(listed.files.map(item => [item.path, item.label]));
+  assert.equal(byPath['docs/upgrade-plan.md'], '升级方案稿');
+  assert.equal(byPath['assets/keyframe.png'], '首帧样片');
+  assert.equal(byPath['docs/preview.html'], '网页预览');
+
+  const cross = await (await fetch(`${base}/api/artifacts`)).json();
+  const crossByPath = Object.fromEntries(cross.files.map(item => [item.path, item.label]));
+  assert.equal(crossByPath['docs/upgrade-plan.md'], '升级方案稿');
+  assert.equal(crossByPath['docs/preview.html'], '网页预览');
+
+  // 已有预览/下载完好
+  const readRes = await fetch(`${base}/api/scheduling-sessions/sess-live/file?path=docs%2Fupgrade-plan.md`);
+  assert.equal(readRes.status, 200);
+  assert.match((await readRes.json()).content, /# 升级方案/);
+  const dlRes = await fetch(`${base}/api/scheduling-sessions/sess-live/download?path=assets%2Fkeyframe.png`);
+  assert.equal(dlRes.status, 200);
+
+  // 2. 安全边界拦截：缺请求头 / 跨站 Origin / 转发头 / 移动端路由 / 非 JSON
+  const noHeader = await fetch(`${base}/api/scheduling-sessions/sess-live/artifacts/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ path: 'docs/upgrade-plan.md', label: '无头' }),
+  });
+  assert.equal(noHeader.status, 403);
+
+  const badOrigin = await postReg('sess-live', { path: 'docs/upgrade-plan.md', label: '跨站' }, { origin: 'https://evil.example' });
+  assert.equal(badOrigin.status, 403);
+
+  const forwarded = await postReg('sess-live', { path: 'docs/upgrade-plan.md', label: '远程转发' }, { 'x-forwarded-for': '203.0.113.10' });
+  assert.equal(forwarded.status, 403);
+
+  const mobilePost = await fetch(`${base}/api/mobile/scheduling-sessions/sess-live/artifacts/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-console-request': '1' },
+    body: JSON.stringify({ path: 'docs/upgrade-plan.md', label: '移动端越权' }),
+  });
+  assert.ok([401, 403, 404].includes(mobilePost.status), `移动端不得暴露登记路由，实际 ${mobilePost.status}`);
+
+  // 3. 会话归属校验：不存在 / 已关闭 / body.sessionId 冒充
+  assert.equal((await postReg('sess-missing', { path: 'docs/upgrade-plan.md', label: '不存在' })).status, 404);
+  assert.equal((await postReg('sess-closed', { path: 'docs/upgrade-plan.md', label: '已关闭' })).status, 409);
+  assert.equal((await postReg('sess-live', { sessionId: 'sess-other', path: 'docs/upgrade-plan.md', label: '冒充' })).status, 403);
+
+  // 4. 3 层工作区安全路径边界校验：越界 / 绝对路径 / 符号链接 / 超深度 / 隐藏 / 排除目录 / 不存在
+  for (const badPath of ['../outside.md', '/etc/passwd', 'docs/escape.md', 'a/b/c/too-deep.md', '.hidden.md', 'node_modules/pkg/dep.md']) {
+    const res = await postReg('sess-live', { path: badPath, label: '越界路径' });
+    assert.equal(res.status, 400, `应拒绝非法路径 ${badPath}，实际 ${res.status}`);
+  }
+  assert.equal((await postReg('sess-live', { path: 'docs/not-found.md', label: '缺失' })).status, 404);
+
+  // 5. 纯文本标签长度与来源校验
+  assert.equal((await postReg('sess-live', { path: 'docs/upgrade-plan.md', label: '' })).status, 400);
+  assert.equal((await postReg('sess-live', { path: 'docs/upgrade-plan.md', label: '字'.repeat(33) })).status, 400);
+  assert.equal((await postReg('sess-live', { path: 'docs/upgrade-plan.md', label: '第一行\n第二行' })).status, 400);
+  assert.equal((await postReg('sess-live', { path: 'docs/upgrade-plan.md', label: '<script>alert(1)</script>' })).status, 400);
+  assert.equal((await postReg('sess-live', { path: 'docs/upgrade-plan.md', label: '伪造报告', source: 'dag-final-report' })).status, 400);
+  assert.equal((await postReg('sess-live', { path: 'docs/upgrade-plan.md', label: '非法来源', source: 'untrusted' })).status, 400);
+});
+
+test('手机端 pages/artifacts.mjs 统一展示服务端显式中文说明与自动类型兜底标签（#1614）', async () => {
+  const { mount } = await import('../mobile/app/www/pages/artifacts.mjs');
+  const artifactsFeature = await import('../mobile/src/features/artifacts/index.mjs');
+  const makeFakeEl = (tag = 'div') => ({
+    tag,
+    children: [],
+    _text: '',
+    hidden: false,
+    dataset: {},
+    attrs: {},
+    listeners: {},
+    get textContent() { return this._text; },
+    set textContent(v) { this._text = String(v ?? ''); this.children = []; },
+    appendChild(child) { this.children.push(child); return child; },
+    replaceChildren(...nodes) { this.children = nodes; },
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k] ?? null; },
+    click() { for (const fn of this.listeners.click || []) fn({ target: this }); },
+  });
+  const root = makeFakeEl('div');
+  const doc = {
+    getElementById(id) { return id === 'page-artifacts' ? root : null; },
+    createElement(tag) { return makeFakeEl(tag); },
+  };
+  const win = { innerWidth: 390, location: { origin: 'https://auto.example' }, addEventListener() {}, removeEventListener() {} };
+  const rawList = [
+    { id: 's1:docs/upgrade.md', path: 'docs/upgrade.md', name: 'upgrade.md', size: 2048, at: '2027-01-01T00:00:00Z', sessionId: 's1', task: '回归验收', label: '升级方案稿' },
+    { id: 's1:docs/preview.html', path: 'docs/preview.html', name: 'preview.html', size: 1024, at: '2027-01-01T00:00:00Z', sessionId: 's1', task: '回归验收' },
+    { id: 's1:apk/NoMoTo.apk', path: 'apk/NoMoTo.apk', name: 'NoMoTo.apk', size: 4096, at: '2027-01-01T00:00:00Z', sessionId: 's1', task: '回归验收' },
+  ];
+  const hooks = { artifacts: () => rawList, selectTab() {}, pushView() {}, popView() {}, download() { return Promise.resolve({ started: true }); } };
+  const dispose = mount({ client: {}, state: {}, hooks }, { doc, win, feature: artifactsFeature });
+  try {
+    const collect = (node, out = []) => {
+      out.push(node);
+      for (const child of node.children || []) collect(child, out);
+      return out;
+    };
+    const rows = collect(root).filter(n => n.tag === 'button' && (n.attrs.class || '').includes('artifacts-row'));
+    assert.equal(rows.length, 3);
+    assert.deepEqual(rows.map(r => r.getAttribute('data-artifact-label')), ['升级方案稿', '网页预览', '安装包']);
+    assert.deepEqual(
+      rows.map(r => (r.children.find(c => (c.attrs.class || '').includes('artifact-tag'))?.textContent || '')),
+      ['升级方案稿', '网页预览', '安装包'],
+    );
+    // 点开阅读页时元信息也保留自定义中文说明
+    rows[0].click();
+    const meta = collect(root).find(n => (n.attrs.class || '').includes('artifacts-reader-meta'));
+    assert.ok(meta && meta.textContent.includes('升级方案稿'), `阅读页元信息应包含显式标签，实际：${meta?.textContent}`);
+  } finally {
+    dispose();
   }
 });

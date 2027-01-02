@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { createController } from '../src/dag-controller.mjs';
-import { createBlockedEvidence, createDagCardChannel, createHubAdapter, createDagRuntime, createVerifyTelemetryRecorder, dagEventType, defaultRunTests, deliverDagFinalReport, detectVerifyCommand, mergeHubCards, startDagControllers, MIN_POLL_MS, ROOT_TICK_TIMEOUT_MS, authorizationSessionId, isSchedulingSessionLive } from '../src/dag-runtime.mjs';
+import { createBlockedEvidence, createDagCardChannel, createHubAdapter, createDagRuntime, createVerifyTelemetryRecorder, dagEventType, defaultRunTests, deliverDagFinalReport, detectVerifyCommand, mergeHubCards, startDagControllers, wakeDagControllers, matchActivePatchWaits, MIN_POLL_MS, DEFAULT_IDLE_POLL_MS, ROOT_TICK_TIMEOUT_MS, authorizationSessionId, isSchedulingSessionLive } from '../src/dag-runtime.mjs';
+import { createDeliveryRecordStore, deliveryRecordFile } from '../src/dag-stall.mjs';
 import { resolveVerifyBudget } from '../src/verify-budget.mjs';
 import { designContractDigest } from '../src/design-baseline.mjs';
 import { ensureMirror } from '../src/dag-mirror.mjs';
@@ -1529,4 +1530,242 @@ test('resolveVerifyBudget → detectVerifyCommand：完整浏览器分支（publ
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('startDagControllers.wake：高频并发唤醒合并去重，定向 rootRunId 不放大无关根链扫描与远端刷新', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-wake-coalesce-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') });
+  const rootA = mkRoot(store, '/proj-a');
+  const rootB = mkRoot(store, '/proj-b');
+  const ticks = { [rootA.runId]: 0, [rootB.runId]: 0 };
+  const mgr = startDagControllers({
+    config: { root: dir },
+    store,
+    request: async () => ({}),
+    wakeCoalesceMs: 15,
+    setIntervalFn: () => ({ unref() {} }),
+    clearIntervalFn() {},
+    build: async ({ rootRun }) => ({ async tick() { ticks[rootRun.runId] += 1; } }),
+  });
+  t.after(() => mgr.stop());
+  await mgr.tickOnce();
+  const baseA = ticks[rootA.runId];
+  const baseB = ticks[rootB.runId];
+
+  // 同批 8 次并发定向唤醒 rootA：共享一次合并唤醒，rootA 仅多跑 1 次 tick，无关 rootB 零扫描
+  const promises = Array.from({ length: 8 }, () => mgr.wake({ reason: 'revive', rootRunId: rootA.runId }));
+  assert.ok(promises.every(p => p === promises[0]), '同批高频并发唤醒必须共享同一合并承诺');
+  await promises[0];
+  assert.equal(ticks[rootA.runId], baseA + 1, '8 次并发唤醒合并后只执行 1 次 tick');
+  assert.equal(ticks[rootB.runId], baseB, '定向唤醒不得放大无关根链扫描与远端刷新');
+
+  // wakeDagControllers 辅助函数可安全处理 config._dagControllers 与空配置
+  assert.equal(wakeDagControllers(null, { reason: 'noop' }), false);
+  assert.equal(wakeDagControllers({ _dagControllers: mgr }, { reason: 'cancel', rootRunId: rootB.runId }), true);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(ticks[rootB.runId], baseB + 1, 'wakeDagControllers 应定向唤醒 rootB');
+  assert.equal(ticks[rootA.runId], baseA + 1, '唤醒 rootB 不得波及 rootA');
+});
+
+test('startDagControllers.notifyPrMerged（G5）：按仓库与 PR 号匹配活跃等待补丁发一次性定向信号，绝不外部改写 checkedAt', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-pr-merged-g5-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') });
+  const rootA = store.createRun({
+    project: '/proj-a', remoteUrl: 'https://github.com/owner/repo.git', baseBranch: 'main',
+    planId: 'p-a', planDigest: 'd-a', confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true,
+    nodeId: ROOT_NODE, role: 'dev',
+    nodes: [mkNode('a'), { ...mkNode('integration-review'), integration_review: true, contract: { ...mkNode('integration-review').contract, files: [] } }],
+  });
+  const rootB = mkRoot(store, '/proj-b');
+  const originalCheckedAt = 1_700_000_000_000;
+  store.updateRun(rootA.runId, {
+    publish: {
+      nodes: {
+        a: { state: 'accepted', slot: null },
+        'integration-review': {
+          state: 'waiting', slot: null, todo: null,
+          waiting: {
+            patchWait: true, runId: 'ir-run-1', role: 'dev',
+            checkedAt: originalCheckedAt,
+            patches: [{ prNumber: 88, repo: 'owner/repo', state: 'open', waitRunId: 'ir-run-1', targetNodeId: 'a', prUrl: 'https://github.com/owner/repo/pull/88' }],
+          },
+        },
+      },
+      reworkPatches: {
+        'integration-review': [{ prNumber: 88, repo: 'owner/repo', state: 'open', waitRunId: 'ir-run-1', targetNodeId: 'a', prUrl: 'https://github.com/owner/repo/pull/88' }],
+      },
+    },
+  });
+
+  // 纯匹配函数校验
+  assert.equal(matchActivePatchWaits(store.listRuns(), { repo: 'OWNER/REPO', prNumber: 88 }).length, 1);
+  assert.equal(matchActivePatchWaits(store.listRuns(), { repo: 'other/repo', prNumber: 88 }).length, 0);
+
+  const patchSignals = [];
+  const ticks = { [rootA.runId]: 0, [rootB.runId]: 0 };
+  const mgr = startDagControllers({
+    config: { root: dir },
+    store,
+    request: async () => ({}),
+    wakeCoalesceMs: 10,
+    setIntervalFn: () => ({ unref() {} }),
+    clearIntervalFn() {},
+    build: async ({ rootRun }) => ({
+      requestPatchCheck(sig) { patchSignals.push({ rootRunId: rootRun.runId, ...sig }); return true; },
+      async tick() { ticks[rootRun.runId] += 1; },
+    }),
+  });
+  t.after(() => mgr.stop());
+  await mgr.tickOnce();
+  const baseA = ticks[rootA.runId];
+  const baseB = ticks[rootB.runId];
+
+  // CLOSED / 未核验 / 仓库不匹配 / PR 号不匹配 → 均不唤醒
+  assert.equal(mgr.notifyPrMerged({ repo: 'owner/repo', prNumber: 88, state: 'CLOSED', verified: true }).woken, false);
+  assert.equal(mgr.notifyPrMerged({ repo: 'owner/repo', prNumber: 88, state: 'MERGED', verified: false }).woken, false);
+  assert.equal(mgr.notifyPrMerged({ repo: 'other/repo', prNumber: 88, state: 'MERGED', verified: true }).woken, false);
+  assert.equal(mgr.notifyPrMerged({ repo: 'owner/repo', prNumber: 99, state: 'MERGED', verified: true }).woken, false);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(patchSignals.length, 0);
+  assert.equal(ticks[rootA.runId], baseA);
+  assert.equal(ticks[rootB.runId], baseB);
+
+  // 已核验 MERGED 命中活跃补丁 → 不外部改写 checkedAt，定向投递一次性信号并只唤醒 rootA
+  const res = mgr.notifyPrMerged({ repo: 'owner/repo', prNumber: 88, state: 'MERGED', verified: true });
+  assert.equal(res.woken, true);
+  assert.equal(res.matched.length, 1);
+  assert.equal(store.getRun(rootA.runId).publish.nodes['integration-review'].waiting.checkedAt, originalCheckedAt, '外部绝不得直接改写磁盘 checkedAt');
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(patchSignals.length, 1, '控制器应收到一次性定向核对信号');
+  assert.equal(patchSignals[0].rootRunId, rootA.runId);
+  assert.equal(patchSignals[0].nodeId, 'integration-review');
+  assert.equal(patchSignals[0].prNumber, 88);
+  assert.equal(ticks[rootA.runId], baseA + 1);
+  assert.equal(ticks[rootB.runId], baseB, '补丁定向唤醒不得波及无关根链');
+
+  // 独立巡检写盘 pr-review-chain-state.json（无 item.session 路径）也会在下一轮补发一次性定向信号且不重复触发
+  writeFileSync(path.join(dir, 'pr-review-chain-state.json'), JSON.stringify({
+    prs: {
+      'owner/repo#fix-88': {
+        number: 88, repo: 'owner/repo', done: true,
+        pendingWake: { 'owner/repo#88:merged': { verdict: 'merged', repo: 'owner/repo' } },
+      },
+    },
+    reported: {},
+  }));
+  await mgr.tickOnce();
+  assert.equal(patchSignals.length, 2, '巡检落盘 merged 状态应触发一次定向核对信号');
+  await mgr.tickOnce();
+  assert.equal(patchSignals.length, 2, '同一 waitRunId+PR 的巡检状态不得重复触发信号');
+});
+
+test('startDagControllers（G6 空载安全退避）：无活跃根链且无待办时拉长轮询间隔，唤醒即恢复；存在待对账或终态收尾重试时不退避', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-idle-backoff-g6-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const directory = path.join(dir, 'dag-runs');
+  const store = createRunStore({ directory });
+  const deliveryStore = createDeliveryRecordStore({ file: deliveryRecordFile(directory) });
+
+  // 1) 完全空载 → 拉长轮询间隔；wake 立即切回活跃间隔
+  const scheduled = [];
+  let cleared = 0;
+  const mgr = startDagControllers({
+    config: { root: dir },
+    store,
+    directory,
+    deliveryStore,
+    intervalMs: MIN_POLL_MS,
+    idleIntervalMs: DEFAULT_IDLE_POLL_MS,
+    wakeCoalesceMs: 0,
+    request: async () => ({ runs: [] }),
+    setIntervalFn: (fn, ms) => { const h = { fn, ms, unref() {} }; scheduled.push(h); return h; },
+    clearIntervalFn: () => { cleared += 1; },
+  });
+  t.after(() => mgr.stop());
+  assert.equal(scheduled[0].ms, MIN_POLL_MS, '启动初始间隔仍遵守 MIN_POLL_MS');
+  await mgr.tickOnce();
+  assert.ok(mgr.pollState().idleBackedOff, '空载首轮后应进入退避');
+  assert.ok(mgr.pollState().pollIntervalMs > MIN_POLL_MS, '空载退避后轮询间隔必须大于基础间隔');
+  assert.ok(cleared >= 1, '切换退避间隔前必须清理旧定时器');
+  for (let i = 0; i < 6; i += 1) await mgr.tickOnce();
+  assert.equal(mgr.pollState().pollIntervalMs, DEFAULT_IDLE_POLL_MS, '连续空载退避应收敛在上限');
+
+  // 任意唤醒到达立即恢复基础间隔
+  await mgr.wake({ reason: 'create' });
+  assert.equal(mgr.pollState().pollIntervalMs, MIN_POLL_MS, '唤醒到达必须立即恢复活跃轮询间隔');
+  assert.equal(mgr.pollState().idleBackedOff, false);
+  mgr.stop();
+
+  // 2) 反例 A：无活跃根链但存在未对账投递回执 → 不得进入空载退避；对账完成后才退避
+  deliveryStore.record({ eventId: 'ev-pending-1', hubEventId: 901, enqueued: true, consumed: false, sessionWritten: false, targetSessionId: 'sid-1', project: '/p' });
+  let hubRouted = false;
+  const mgrDelivery = startDagControllers({
+    config: { root: dir },
+    store,
+    directory,
+    deliveryStore,
+    intervalMs: MIN_POLL_MS,
+    idleIntervalMs: DEFAULT_IDLE_POLL_MS,
+    request: async () => (hubRouted ? { runs: [{ run: 501, state: 'done' }] } : { runs: [] }),
+    schedulingSessions: { deliverDagMessage: async () => ({ delivered: true, targetSessionId: 'sid-1' }) },
+    setIntervalFn: (fn, ms) => ({ fn, ms, unref() {} }),
+    clearIntervalFn() {},
+  });
+  t.after(() => mgrDelivery.stop());
+  await mgrDelivery.tickOnce();
+  assert.equal(mgrDelivery.pollState().idleBackedOff, false, '存在未对账投递回执时不得进入空载退避');
+  assert.ok(mgrDelivery.pollState().lastIdleBlockers.includes('pending-deliveries'));
+
+  hubRouted = true;
+  await mgrDelivery.tickOnce();
+  assert.equal(mgrDelivery.pollState().idleBackedOff, true, '投递回执全部对账完成后应进入空载退避');
+  mgrDelivery.stop();
+
+  // 3) 反例 B：终态根链存在终态报告重试待办或槽位回收失败 → 不得进入空载退避；收尾完成后才退避
+  const dir2 = mkdtempSync(path.join(tmpdir(), 'dag-idle-terminal-g6-'));
+  t.after(() => rmSync(dir2, { recursive: true, force: true }));
+  const projDir = path.join(dir2, 'proj');
+  mkdirSync(projDir, { recursive: true });
+  const store2 = createRunStore({ directory: path.join(dir2, 'dag-runs') });
+  const termRoot = store2.createRun({
+    project: projDir, mirrorPath: path.join(dir2, 'mirror'), planId: 'p-term', planDigest: 'd',
+    confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('a')],
+  });
+  store2.finishRoot(termRoot.runId, 'done');
+
+  let slotPruneOk = false;
+  let reportDone = false;
+  const mgrTerm = startDagControllers({
+    config: { root: dir2 },
+    store: store2,
+    directory: path.join(dir2, 'dag-runs'),
+    intervalMs: MIN_POLL_MS,
+    idleIntervalMs: DEFAULT_IDLE_POLL_MS,
+    finalReportCutoff: false,
+    request: async () => ({}),
+    removeSlots: async () => {
+      if (!slotPruneOk) throw new Error('worktree busy');
+      return { removed: [1], kept: [] };
+    },
+    deliverFinalReport: async () => (reportDone
+      ? { ok: true, reportWritten: true, artifactsRegistered: true, messageDelivered: true }
+      : { ok: true, pending: true, reportWritten: true, artifactsRegistered: true, messageDelivered: false }),
+    setIntervalFn: (fn, ms) => ({ fn, ms, unref() {} }),
+    clearIntervalFn() {},
+    log() {},
+  });
+  t.after(() => mgrTerm.stop());
+  await mgrTerm.tickOnce();
+  assert.equal(mgrTerm.pollState().idleBackedOff, false, '槽位回收失败且终态报告待补投时不得进入空载退避');
+  assert.ok(mgrTerm.pollState().lastIdleBlockers.includes('pending-terminal-work'));
+
+  slotPruneOk = true;
+  await mgrTerm.tickOnce();
+  assert.equal(mgrTerm.pollState().idleBackedOff, false, '终态报告仍待补投时不得进入空载退避');
+
+  reportDone = true;
+  await mgrTerm.tickOnce();
+  assert.equal(mgrTerm.pollState().idleBackedOff, true, '槽位回收与终态报告均完成后应进入空载退避');
 });

@@ -320,6 +320,8 @@ cron 规则模板（每 30 分钟，提示词只调用 verify 并汇报，不手
 - **安全**：错误原文与前情摘要进中台前抹掉 URL 凭据、GitHub token、API key 与 Bearer 凭据，正文截断并确保 `detail` 不超 4000 字节。
 - **开关**：`AUTOLOOP_DAG_STALL=0`（或 `AUTOLOOP_DAG=0`）关闭。不新增中台规则、不改协议字段。
 
+- **claimed 过久（疑似挂住）告警的核实口径（2027-01-02，AI视频工作区 ep1 实案）**：worker 活动探针（`src/dag-stall.mjs` `createWorkerActivityProbe`，`WORKER_ACTIVITY_WINDOW_MS = 15 * 60 * 1000`）只看 `<home>/worker/runs/<轮次>-<尝试>/` 下最新文件的 mtime；长视频生成等「等 Colab / 等远端」的长活常有 16–19 分钟无文件写入，就会被判「worker 最后一次输出在 N 分钟前（疑似挂住）」。同一节点 `generate-and-review-shots-v2` 2027-01-01/02 连报 4 次（`claimed 137/314/43/86 分钟`）全部是误报：worker 存活并在告警后 1 分钟内正常交回 `outcome=waiting`。核实顺序：① `worker/runs/<轮次>-1/stdout-1.log` 是否还在增长（`ls -l` 隔几秒看字节数）；② `pgrep -fl hub-acp-worker` 是否活着；③ `hub.db` runs 的 `seen_at` 是否在刷新；④ `dag-runs/<runId>.json` 的 `publish.nodes.<nodeId>` 是否已转 `waiting`/`done`（已转就不是卡住，不需要 `dag.revive`）。告警时 worker 已自行交 waiting 的，本轮只需记录、不发任何调度命令；同签名重复不改变结论时要写明根因（探针 15 分钟窗口对长活过紧），不要原样重派。
+
 ### 13.2 链终结收口被取代的非终态 run（2026-11-20）
 
 背景：复活/换打法时 `createAttempt` 先生成新 run（`queued`），再由 prepare/send 派发；
@@ -414,6 +416,14 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
 - **远期停靠核实（2026-12-07 #711）**：到期时间距今超过 `WAIT_MIN_PARK_MS`（4 小时）的等待，即便受理也标
   `needsReview`，由 dag-stall `findDagWaitingNeedsReview` 15 分钟后叫醒调度会话核实等待理由——把「已过期才
   review」推广为「过期或远期都 review」；4 小时内到期的合法等待不打扰。
+- **决策卡经「退回调度」重问（delegate 车道）后不会自动复活（2027-01-02 ep1 实证）**：`reviewOwnerDecision`
+  （`src/dag-controller.mjs:1338`）三级候选 = exactRun（卡 `run_id` == `waiting.hubRunId`）/ `cardId` 命中 /
+  `laneCardsOf` 只认 `dag-<nodeId>` 车道。决策卡被退回后由调度会话在 `scheduling:card-delegate:<原卡号>` 车道
+  重发（新卡 `run_id` = 调度会话轮次 ≠ 原 `hubRunId`），三级全不命中 → 主人答复后节点不会自动复活，只能等
+  `dueAt`（可能 24 小时后）。处置口径：① 答复轮若见 `about` 涉及 DAG 停靠节点，执行完须在回执里发
+  `dag.revive`（blocked-resolved）；② 停靠节点的远期等待告警核实若发现「答复轮正在同一槽位工作树里作业」，
+  不要当场 revive（会复用同槽位并发抢跑），改为把 `waiting.dueAt`/`dueAtMs` 提前到预计收工之后（带
+  `dag-runs/.<runId>.node-state.lock` 原子改写并留备份），走 waiting-due 自动复活。
 - **静默停靠兜底（2026-12-01 复审 P2-2 加固）**：无自动复活计划的 waiting（缺 dueAt / 已转人工）唯一通知是
   进入时一次边沿唤醒，notifyProgress 失败或重启即丢。dag-stall 新增 `findDagWaitingDormant`：
   「waiting 且无 dueAtMs 且持续超 `WAITING_DORMANT_THRESHOLD_MS`（1 小时，与 blocked dormant 同口径）」
@@ -486,3 +496,17 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
 - **瞬态超时单次无模型完整复跑（`src/dag-controller.mjs`）**：`verify-failed` 在消耗模型重试/换打法前，若验证回执明确为瞬态超时或信号终止（`timedOut === true || Boolean(signal)`，严格口径、不扩大到普通 `exitCode`），必须在**同一提交**上自动执行**至多 1 次目标验证档的完整复跑**（同验证档、同 commit、同参数）并写入 `verifyRerun` 复跑轨迹（commit、reason、rerunCount、首跑/复跑退出码与时间）；**严禁用单文件测试通过替代整档通过**。复跑通过直接放行且不消耗模型重试；仍失败则如实收口轨迹（`ok:false`）并交回正常模型重试/换打法流程，同 commit 永不循环复跑。复跑启动前先落盘启动标记，控制器在复跑进行中重启时不再启动，按复跑中断（`interrupted:true`、`ok:false`）交回同一流程。分流只使用本次 run 自己那次验证的结构化结果，上一轮遗留的超时信息不得影响后续失败归类。
 - **严禁空 ping 保活提示词缓存**：不得为保活提示词缓存发送空请求、心跳或空对话内容的保活提示词；缓存保温只能靠真实工作轮次在 5 分钟 TTL 内自然衔接，禁止制造无信息量流量。
 - **冷交接元数据边界**：跨轮/冷交接只记录轻量字节数与元数据观测（文件大小、行数、路径、校验和等），不得把大块实现正文塞入交接材料，也不得靠无实证前缀重排虚构缓存收益。
+
+## 23. 工作会话时长上限与长活派发前核对（2027-01-01，AI视频工作区 ep1 实案）
+
+背景：调度器对每个工作会话有默认上限——`app/worker/worker.ts` 的 `TIMEOUT_MINUTES = 180`，到点即按「超过 N 分钟还没结束，已停止」强行结束（`:345` `const limit = (entry.job.agent.timeout ?? TIMEOUT_MINUTES) * 60_000;`）。唯一的覆盖入口是**执行者级** `timeout`（单位分钟，`rules.json` 的 `agents.<name>.timeout`；规则本身没有该字段）。2027-01-01 本机 Colab 看门狗 3 次停机里 2 次由此诱发：worker 跑满 180 分钟被掐死 → 心跳停 180 秒 → 看门狗按 `heartbeat_idle_timeout` 停 Colab、结算 CU。看门狗按设计工作（`OpenMontage/tools/_colab_h3/watchdog.py` 的 `heartbeat_timeout_s=180`、`hard_deadline`、`job_cu_cap` 三条触发都是止损），不改；要改的只是派发侧的时长核对。
+
+- **派发前必查（调度会话，建 DAG 计划或派长活时）**：先算这一轮的预计单会话时长（单件耗时 × 本轮件数 + 余量），再查目标规则 `to` 指向的执行者有没有 `timeout`；不够就别派。
+  - 触发清单：驱动远端长作业（Colab / 生成式视频等）、整片渲染与合成、全量测试套件、批量配音与转写。
+  - 阈值：预计 > 120 分钟（默认上限 180 分钟的三分之二）必须换带 `timeout` 的执行者；预计超过现有 `timeout` 必须拆轮（每轮计划量 ≤ timeout 的三分之二）。
+- **配置方式（零代码）**：在 `rules.json` 复制一份执行者并加 `timeout`（分钟），把该规则 `to` 指向它。现成样例：`coord-acp-codex-full-tier-heavy-long`（`timeout: 420`），目前只被 `DAG·AI视频工作区·dev·heavy` 一条规则引用；全机 1080 条规则 / 70 个执行者里只有这一个带 `timeout`，其余都是 180 分钟默认。
+- **不一次放开**：不给全部 heavy 执行者加 `timeout`——长会话会让跑飞的重活多占槽位与额度；按规则、按需一条一条加。
+- **心跳超时不是看门狗的问题**：看门狗看到的是「跑作业的本机房进程 180 秒没报活」；处置方向是回头查上游 worker 为什么没了（会话时长、被掐、崩溃），不是放宽阈值。
+- **配套要求**：长活流水线必须按件落盘进度（样例：`projects/H02-jerusalem-ep1/reviews/shots_state.json` 每镜一存），会话被掐只损当前一件、可断点续跑，不整批重来——这样即使估错时长，损失也有上界。
+
+- **2027-01-02 补：换打法路由同样要带 `timeout`**：`DAG·AI视频工作区·dev·heavy` 已指向 420 分钟的长会话执行者，但节点换打法后走的是 `DAG·换打法·dag.ai.dev.heavy.via-f0d485f4e88411eb`，当时仍指向无 `timeout` 的 `coord-acp-antigravity-tier-heavy`（默认 180 分钟）；2027-01-02 这一轮该节点实跑 141 分钟（23:01Z→01:22Z）后交 `waiting`。已新建 `coord-acp-antigravity-tier-heavy-long`（复制自 `coord-acp-antigravity-tier-heavy`，`timeout: 420`），把该换打法规则 `to` 指过去（改前备份 `rules.json.bak-selfheal-antigravity-heavy-long-20270102-092751`）。核对口径：同一项目的 dev / 换打法 两类规则都要查，不能只看 `dev.heavy` 一条；改完用 Hub `list_rules` 确认 `agent` 已变（Hub 每次现读 `rules.json`，无需重启）；实案：改完 11 秒后主人回答卡片 867，复活出的 `dagrun-mydqskrc-11196625`（gen2 att3，hub run 107528）派发目标立刻变成 `coord-acp-antigravity-tier-heavy-long`，`worker/runs/107528-1/entry.json` 里 `timeout: 420` 生效。

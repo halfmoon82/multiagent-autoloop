@@ -62,11 +62,11 @@ function blockedBy(run, ctx) {
  * 需要调用方把 rules/agents（rules.json 原始条目）传进来才能复算闸门；缺了只能给 no-queue / capacity-reached / unverified。
  */
 function emptySlotReason(state, running, queued, capacity, options) {
-  if (capacity === null) return 'unverified';
-  if (running >= capacity) return 'capacity-reached';
-  if (queued === 0) return 'no-queue';
+  if (capacity === null) return { reason: 'unverified', reasonCounts: null };
+  if (running >= capacity) return { reason: 'capacity-reached', reasonCounts: null };
+  if (queued === 0) return { reason: 'no-queue', reasonCounts: null };
   const rules = ruleIndex(options.rules);
-  if (!rules.size) return 'unverified';
+  if (!rules.size) return { reason: 'unverified', reasonCounts: null };
   const agents = options.agents && typeof options.agents === 'object' ? options.agents : {};
   const groupParallel = (grp) => {
     for (const rule of rules.values()) if ((rule.group || rule.name) === grp) return positiveInteger(rule.parallel) ?? 1;
@@ -103,12 +103,60 @@ function emptySlotReason(state, running, queued, capacity, options) {
     counts.set(reason, (counts.get(reason) || 0) + 1);
   }
   const first = [...counts.entries()].sort((a, b) => b[1] - a[1])[0];
-  return first ? first[0] : 'unverified';
+  return {
+    reason: first ? first[0] : 'unverified',
+    reasonCounts: counts.size ? Object.fromEntries(counts) : null,
+  };
 }
 
-export function buildCapacityStatus(state, { workerCapacity = null, dagRuns = [], rules = null, agents = null } = {}) {
+function snapshotKeyOf(state) {
+  const hasSeq = state?.seq !== undefined && state?.seq !== null;
+  const hasNow = typeof state?.now === 'string' && state.now.length > 0;
+  if (!hasSeq && !hasNow) return null;
+  return `${hasSeq ? state.seq : ''}\u0000${hasNow ? state.now : ''}`;
+}
+
+/**
+ * F8 防单原因遮蔽的空槽异常跟踪器：
+ * 只要某次空槽快照的并列原因计数 reasonCounts 里含 dispatchable-pending（即使主原因被更高计数的
+ * lane-busy 等原因占住），且连续 2 次不同快照均命中，才标空槽异常；
+ * 中间出现任意非可派空闲快照（或 unverified / capacity-reached / no-queue）即清零计数，不误报。
+ * 同一次快照被多次渲染（例如 onTick 预计算 + GET /api/state）按 (seq, now) 去重不重复计次。
+ */
+export function createEmptySlotAnomalyTracker() {
+  let consecutiveDispatchable = 0;
+  let lastSnapshotKey = null;
+  let lastAnomaly = false;
+  return {
+    observe({ hasDispatchableIdle, snapshotKey = null } = {}) {
+      if (snapshotKey !== null && snapshotKey === lastSnapshotKey) return lastAnomaly;
+      lastSnapshotKey = snapshotKey;
+      consecutiveDispatchable = hasDispatchableIdle ? consecutiveDispatchable + 1 : 0;
+      lastAnomaly = consecutiveDispatchable >= 2;
+      return lastAnomaly;
+    },
+    reset() {
+      consecutiveDispatchable = 0;
+      lastSnapshotKey = null;
+      lastAnomaly = false;
+    },
+    streak() {
+      return consecutiveDispatchable;
+    },
+  };
+}
+
+const defaultAnomalyTracker = createEmptySlotAnomalyTracker();
+
+export function resetEmptySlotAnomalyTracking() {
+  defaultAnomalyTracker.reset();
+}
+
+export function buildCapacityStatus(state, { workerCapacity = null, dagRuns = [], rules = null, agents = null, anomalyTracker = defaultAnomalyTracker } = {}) {
   const configuredCapacity = positiveInteger(workerCapacity);
+  const snapshotKey = snapshotKeyOf(state);
   if (!Array.isArray(state?.runs)) {
+    anomalyTracker?.observe({ hasDispatchableIdle: false, snapshotKey });
     return {
       running: null,
       queued: null,
@@ -144,6 +192,11 @@ export function buildCapacityStatus(state, { workerCapacity = null, dagRuns = []
     }
   }
 
+  const slotReason = emptySlotReason(state, running, queued, configuredCapacity, { rules, agents });
+  // 用并列原因计数判断可派空闲（F8），避免高计数的 lane-busy 等原因遮蔽并存的 dispatchable-pending；
+  // 未复算（unverified / 无 rules / 无容量）或满槽/无队列时 reasonCounts 为 null，绝不误报。
+  const hasDispatchableIdle = Boolean(slotReason.reasonCounts && (slotReason.reasonCounts['dispatchable-pending'] || 0) > 0);
+  const emptySlotAnomaly = anomalyTracker ? anomalyTracker.observe({ hasDispatchableIdle, snapshotKey }) : false;
   return {
     running,
     queued,
@@ -152,7 +205,9 @@ export function buildCapacityStatus(state, { workerCapacity = null, dagRuns = []
     // Do not infer available slots from a static configured capacity.
     dispatchable: null,
     waitingReason,
-    emptySlotReason: emptySlotReason(state, running, queued, configuredCapacity, { rules, agents }),
+    emptySlotReason: slotReason.reason,
+    ...(slotReason.reasonCounts ? { reasonCounts: slotReason.reasonCounts } : {}),
+    ...(emptySlotAnomaly ? { emptySlotAnomaly: true } : {}),
     ...(dags.length ? { dags } : {}),
   };
 }

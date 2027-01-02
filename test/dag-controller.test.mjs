@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { mkNode, setup, fakeRt, fakeWip, fakePublisher, FakeHub } from './dag-fakes.mjs';
 import { designContractDigest } from '../src/design-baseline.mjs';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore, evaluateAdvance, isTerminal } from '../src/dag-run.mjs';
@@ -1382,7 +1383,7 @@ test('UI 节点前置单测失败时设计验证标记 not-run，重派提示打
 
 test('控制器调用 buildLedgerInjection 合并 node.contract.files 与顶层 node.files，命中 Open Factory 台账决策', async () => {
   // 只取真实台账里的两条 Open Factory 决策放进临时项目：真实台账持续增长，字节上限会把旧条目挤出注入。
-  const repoLedger = readFileSync(path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'docs', 'fix-ledger.jsonl'), 'utf8');
+  const repoLedger = readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'docs', 'fix-ledger.jsonl'), 'utf8');
   const openFactoryRows = repoLedger.split('\n').filter(line => /"id": ?"decision-open-factory-(no-hub-scope|fusion-plan-confirmed)-20261213"/.test(line));
   assert.equal(openFactoryRows.length, 2, '真实台账须保留两条 Open Factory 决策');
   const repoRoot = mkdtempSync(path.join(tmpdir(), 'dag-ledger-project-'));
@@ -2465,4 +2466,105 @@ test('变基重审复验不得降档：控制器以 base==commit 无 changedFile
   assert.equal(evidence.verifyTier, 'V3', '越界门禁改动不得因 base==commit 降档');
   assert.ok(evidence.changedFiles.includes('src/server.mjs'), '复验摘要必须含越界门禁文件');
   assert.ok(evidence.changedFiles.includes('src/a.mjs'));
+});
+
+test('G5 外部补丁合入一次性定向核对信号在 tick 内消费：冷却期内触发核对、严格校验 reviewedHeadSha 与主干合入，不满足时不绕过复活', async t => {
+  const irNode = { ...mkNode('integration-review'), integration_review: true, contract: { ...mkNode('integration-review').contract, files: [] } };
+  const s = setup([mkNode('a'), irNode]);
+  t.after(() => rmSync(s.directory, { recursive: true, force: true }));
+  const baseSha = '1111111111111111111111111111111111111111';
+  const patchHead = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const mergeSha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  let mainHead = baseSha;
+  let ancestorOk = true;
+  let patchInfo = { state: 'open', merged: false, headSha: patchHead, reviewedHeadSha: patchHead, mergeCommit: null };
+  let inspectCalls = 0;
+
+  s.publisher.baseline = async () => ({ head: mainHead });
+  const origPrepare = s.rt.prepare;
+  s.rt.prepare = async a => {
+    const r = await origPrepare(a);
+    return a.base === 'origin/main' ? { ...r, baseCommit: mainHead } : r;
+  };
+  s.rt.git = async (_cwd, args) => {
+    if (args[0] === 'merge-base' && args[1] === '--is-ancestor') {
+      if (!ancestorOk) throw new Error('not ancestor');
+      return '';
+    }
+    return mainHead;
+  };
+
+  s.ctl = createController({
+    store: s.store, rootRunId: s.root.runId, hub: s.hub, rt: s.rt, wip: s.wip,
+    publisher: s.publisher, now: () => s.clock.t,
+    inspectPatch: async () => { inspectCalls += 1; return patchInfo; },
+  });
+
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'review', 'accepted');
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('integration-review', 'dev', 'waiting', {
+    detail: { anchor: 'upstream', head: baseSha, p0: 0, p1: 1, p2: 0, p3: 0, reason: 'P1：待修复补丁合入' },
+  });
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes['integration-review'].state, 'waiting');
+
+  // 登记修复 PR #77 后首次 tick 立即核对一次（patchesChanged=true），此时未合入
+  s.ctl.registerPatch({
+    targetNodeId: 'a', prNumber: 77, prUrl: 'https://github.com/owner/repo/pull/77',
+    repo: 'owner/repo', branch: 'fix/patch-77', worktree: '/proj/.worktrees/rework-77', headSha: patchHead,
+  });
+  s.clock.t += 10_000;
+  await s.ctl.tick();
+  assert.equal(inspectCalls, 1, '登记新补丁后首轮应核对一次');
+  assert.equal(s.ctl.snapshot().nodes['integration-review'].state, 'waiting');
+
+  // 冷却期内（< 5 分钟）无定向信号不重复查远端
+  s.clock.t += 10_000;
+  await s.ctl.tick();
+  assert.equal(inspectCalls, 1, '冷却期内无定向信号不应重复查远端');
+
+  // 反例 1：外部信号触发核对，但缺少 reviewedHeadSha → 绝不绕过校验直接复活，且信号一次性消费
+  patchInfo = { state: 'merged', merged: true, headSha: patchHead, reviewedHeadSha: null, mergeCommit: mergeSha };
+  mainHead = mergeSha;
+  assert.equal(typeof s.ctl.requestPatchCheck, 'function', '控制器必须暴露 requestPatchCheck 一次性定向核对信号入口');
+  assert.equal(s.ctl.requestPatchCheck({ repo: 'owner/repo', prNumber: 77 }), true);
+  s.clock.t += 10_000;
+  await s.ctl.tick();
+  assert.equal(inspectCalls, 2, '一次性定向核对信号必须在冷却期内触发核对');
+  assert.equal(s.ctl.snapshot().nodes['integration-review'].state, 'waiting', '缺 reviewedHeadSha 不得绕过校验复活');
+  assert.match(s.ctl.snapshot().nodes['integration-review'].waiting.statusReason, /reviewedHeadSha/);
+
+  // 一次性消费：下一 tick 无新信号不再查远端
+  s.clock.t += 10_000;
+  await s.ctl.tick();
+  assert.equal(inspectCalls, 2, '定向核对信号消费后不得在后续冷却 tick 重复触发');
+
+  // 反例 2：headSha 与 reviewedHeadSha 不一致 → 拒绝复活
+  patchInfo = { state: 'merged', merged: true, headSha: patchHead, reviewedHeadSha: 'cccccccccccccccccccccccccccccccccccccccc', mergeCommit: mergeSha };
+  s.ctl.requestPatchCheck({ repo: 'owner/repo', prNumber: 77 });
+  s.clock.t += 10_000;
+  await s.ctl.tick();
+  assert.equal(inspectCalls, 3);
+  assert.equal(s.ctl.snapshot().nodes['integration-review'].state, 'waiting', 'headSha 与 reviewedHeadSha 不一致不得复活');
+
+  // 反例 3：reviewedHeadSha 匹配但 mergeCommit 尚未进入主干基线 → 拒绝复活
+  patchInfo = { state: 'merged', merged: true, headSha: patchHead, reviewedHeadSha: patchHead, mergeCommit: mergeSha };
+  ancestorOk = false;
+  s.ctl.requestPatchCheck({ repo: 'owner/repo', prNumber: 77 });
+  s.clock.t += 10_000;
+  await s.ctl.tick();
+  assert.equal(inspectCalls, 4);
+  assert.equal(s.ctl.snapshot().nodes['integration-review'].state, 'waiting', 'mergeCommit 未进入主干基线不得复活');
+  assert.match(s.ctl.snapshot().nodes['integration-review'].waiting.statusReason, /尚未进入主干基线/);
+
+  // 正例：大小写无关 repo 匹配 + reviewedHeadSha 一致 + 主干祖先核验通过 → 冷却期内立即自动复活
+  ancestorOk = true;
+  s.ctl.requestPatchCheck({ repo: 'OWNER/REPO', prNumber: 77 });
+  s.clock.t += 10_000;
+  await s.ctl.tick();
+  assert.equal(inspectCalls, 5);
+  const revived = s.ctl.snapshot().nodes['integration-review'];
+  assert.equal(revived.state, 'dev', '满足 reviewedHeadSha 与主干合入后定向核对必须立即自动复活');
+  assert.equal(s.runOf('integration-review', 'dev').attemptReason, 'patch-merged');
 });
