@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import { CardNotifier, macosNotify, toNotificationEvent } from '../src/notifier.mjs';
+import { closeAllSharedHubDbs, createUsageRunsReader, sharedHubDbStats } from '../src/hub-usage-db.mjs';
 import { hubRequest, resetHubStateCache } from '../src/hub.mjs';
 import {
   buildSessionReplyNotification,
@@ -630,6 +631,7 @@ test('CardNotifier 轮次与规则读快照、新决策卡读本地 hub.db：快
 
   const calls = [];
   const notifier = new CardNotifier({ config, intervalMs: 60000, routing: null, fetchSessions: () => [], notify: item => calls.push(item) });
+  t.after(() => notifier.stop());
   await notifier.poll(); // seed
   assert.equal(notifier.hubFailures, 0);
 
@@ -678,6 +680,7 @@ test('CardNotifier 读本地 hub.db 字符串 options：单选人工门禁卡仍
   const config = { root, rulesFile: path.join(root, 'rules.json'), hubUrl: 'http://127.0.0.1:9', ownerKey: 'k' };
   const notes = [];
   const notifier = new CardNotifier({ config, intervalMs: 60000, routing, fetchSessions: () => [], notify: n => notes.push(n) });
+  t.after(() => notifier.stop());
   await notifier.poll();
 
   assert.deepEqual(resolved, [9], '本地库单选门禁卡应被质量门退回结案');
@@ -686,4 +689,44 @@ test('CardNotifier 读本地 hub.db 字符串 options：单选人工门禁卡仍
   assert.equal(detail.gateQualityRewrite, true, '人工门禁单选卡应触发质量退回重写');
   assert.deepEqual(detail.options, ['知道了'], '退回事件 options 应为解析后的数组而非空数组');
   assert.deepEqual(notes, [], '被质量门退回的卡不再作为待办通知主人');
+});
+
+test('CardNotifier 复用 hub.db 共享只读单例，stop() 释放句柄后再次 poll 可重建', async t => {
+  closeAllSharedHubDbs();
+  const { mkdtempSync, rmSync, mkdirSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { DatabaseSync } = await import('node:sqlite');
+  const path = await import('node:path');
+  const root = mkdtempSync(path.join(tmpdir(), 'notifier-pool-'));
+  t.after(() => {
+    closeAllSharedHubDbs();
+    rmSync(root, { recursive: true, force: true });
+  });
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ agents: {}, sources: {}, rules: [] }));
+  const db = new DatabaseSync(path.join(root, 'hub.db'));
+  db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+  db.prepare('INSERT INTO projections(collection,key,data) VALUES(?,?,?)')
+    .run('cards', '1', JSON.stringify({ id: 1, state: 'open', title: '共享池卡', createdAt: '2027-01-02T00:00:00Z' }));
+  db.close();
+  mkdirSync(path.join(root, 'state'), { recursive: true });
+  writeFileSync(path.join(root, 'state', 'hub-snapshot.json'), JSON.stringify({
+    state: { seq: 1, cards: [], runs: [], lines: [] }, fetchedAt: Date.now(), generation: 1,
+  }), { mode: 0o600 });
+
+  const config = { root, rulesFile: path.join(root, 'rules.json'), hubUrl: 'http://127.0.0.1:9', ownerKey: 'k' };
+  const runs = createUsageRunsReader(root);
+  const notifier = new CardNotifier({ config, intervalMs: 60000, routing: null, fetchSessions: () => [], notify: () => {} });
+
+  await runs(0, 10);
+  await notifier.poll();
+  assert.equal(sharedHubDbStats().count, 1, 'CardNotifier 与 runsReader 共用 1 条只读连接');
+
+  // 未调用 start() 时 stop() 仍应释放共享句柄
+  notifier.stop();
+  assert.equal(sharedHubDbStats().count, 0, 'notifier.stop() 释放只读句柄');
+
+  // 释放后再次 poll 可自动重开
+  await notifier.poll();
+  assert.equal(sharedHubDbStats().count, 1);
+  notifier.stop();
 });

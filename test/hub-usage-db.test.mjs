@@ -1,10 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createUsageRunsReader, createHubCardReaders } from '../src/hub-usage-db.mjs';
+import {
+  createUsageRunsReader,
+  createHubCardReaders,
+  getSharedHubDb,
+  closeSharedHubDb,
+  closeAllSharedHubDbs,
+  sharedHubDbStats,
+} from '../src/hub-usage-db.mjs';
 
 function makeDb(dir) {
   const db = new DatabaseSync(path.join(dir, 'hub.db'));
@@ -32,7 +39,10 @@ test('本地中台库读取：按轮次编号增量取数，带用量与事件�
     const second = await read(1, 10);
     assert.deepEqual(second.map(run => run.id), [2, 3], '水位之后的增量');
     assert.deepEqual(await read(3, 10), [], '到底后返回空');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    closeSharedHubDb(dir);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('库文件缺失或不可读时抛可识别错误，不静默当成「没有新轮次」', async () => {
@@ -41,7 +51,10 @@ test('库文件缺失或不可读时抛可识别错误，不静默当成「没�
   try {
     const read = createUsageRunsReader(dir);
     await assert.rejects(read(0, 10), error => error.code === 'USAGE_DB_UNREADABLE');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    closeSharedHubDb(dir);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('byIds 按编号回读（含在跑轮次），idBefore 给出首次补账起点', async () => {
@@ -54,7 +67,10 @@ test('byIds 按编号回读（含在跑轮次），idBefore 给出首次补账�
     assert.deepEqual(await read.byIds([]), []);
     assert.equal(await read.idBefore('2026-12-17T00:02:00Z'), 1, '第一条不早于该时刻的是 #2，起点是它减一');
     assert.equal(await read.idBefore('2027-01-01T00:00:00Z'), 3, '没有更新的轮次时取当前最大编号，不重放历史');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    closeSharedHubDb(dir);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('本地卡片读取：options 为 JSON 字符串时安全解析为数组，异常值兜底空数组', async () => {
@@ -81,5 +97,87 @@ test('本地卡片读取：options 为 JSON 字符串时安全解析为数组，
     assert.deepEqual(recent.map(card => card.id), [561, 560]);
     assert.deepEqual(recent.find(card => card.id === 561).options, [], '非法 JSON 字符串兜底空数组，不抛错');
     assert.deepEqual(recent.find(card => card.id === 560).options, [], '非数组 JSON 字符串兜底空数组');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    closeSharedHubDb(dir);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('共享只读池：库缺失或损坏不残留空池条目，就绪后自动重试恢复，且空路径 close 不抛错', async t => {
+  closeAllSharedHubDbs();
+  const dir = mkdtempSync(path.join(tmpdir(), 'hub-usage-retry-'));
+  t.after(() => {
+    closeAllSharedHubDbs();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  assert.equal(closeSharedHubDb(undefined), false, '缺省 root 安全返回 false');
+  assert.equal(closeSharedHubDb(''), false, '空字符串 root 安全返回 false');
+
+  const runs = createUsageRunsReader(dir);
+  await assert.rejects(() => runs(0, 10), error => error?.code === 'USAGE_DB_UNREADABLE');
+  assert.equal(sharedHubDbStats().count, 0, '库不存在失败后不得在共享池残留空条目');
+
+  writeFileSync(path.join(dir, 'hub.db'), 'not a valid sqlite file');
+  const cards = createHubCardReaders(dir);
+  await assert.rejects(() => cards.readCards(), error => error?.code === 'USAGE_DB_UNREADABLE');
+  assert.equal(sharedHubDbStats().count, 0, '库损坏打开失败后不得在共享池残留空条目');
+
+  rmSync(path.join(dir, 'hub.db'));
+  makeDb(dir);
+  const loaded = await runs(0, 10);
+  assert.deepEqual(loaded.map(run => run.id), [1, 2, 3], '库就绪后自动重试成功');
+  assert.equal(sharedHubDbStats().count, 1);
+
+  // 库被删除后再次读取应释放旧句柄并清空池条目、抛 USAGE_DB_UNREADABLE
+  rmSync(path.join(dir, 'hub.db'));
+  await assert.rejects(() => runs(0, 10), error => error?.code === 'USAGE_DB_UNREADABLE');
+  assert.equal(sharedHubDbStats().count, 0, '库被删除后旧句柄释放且池条目清零');
+});
+
+test('共享只读池：目录软链、文件软链、先建 reader 后建目录以及原子 rename 替换均共享 1 条连接且可安全关闭', async t => {
+  closeAllSharedHubDbs();
+  const base = mkdtempSync(path.join(tmpdir(), 'hub-usage-sym-'));
+  t.after(() => {
+    closeAllSharedHubDbs();
+    rmSync(base, { recursive: true, force: true });
+  });
+  const realDir = path.join(base, 'real-root');
+  const dirLink = path.join(base, 'link-root');
+  const fileLinkDir = path.join(base, 'file-link-root');
+
+  // 先在目录尚未创建前就构造 reader（验证不会固化未归一化的旧路径键）
+  const preReader = createUsageRunsReader(dirLink);
+  mkdirSync(realDir, { recursive: true });
+  mkdirSync(fileLinkDir, { recursive: true });
+  symlinkSync(realDir, dirLink);
+  makeDb(realDir);
+  symlinkSync(path.join(realDir, 'hub.db'), path.join(fileLinkDir, 'hub.db'));
+
+  const realReader = createUsageRunsReader(realDir);
+  const linkCards = createHubCardReaders(fileLinkDir);
+  const direct = getSharedHubDb(dirLink);
+
+  assert.deepEqual((await preReader(0, 10)).map(r => r.id), [1, 2, 3]);
+  assert.deepEqual((await realReader(0, 10)).map(r => r.id), [1, 2, 3]);
+  assert.deepEqual(await linkCards.readCards(), []);
+  assert.equal(direct.prepare("SELECT count(*) AS n FROM projections WHERE collection = 'runs'").get().n, 3);
+  assert.equal(sharedHubDbStats().count, 1, '真实目录、目录软链、文件软链指向同一 hub.db 时必须共享 1 条只读连接');
+
+  // 原子 rename 替换 hub.db（模拟中台重建/恢复）
+  const staged = path.join(realDir, 'hub.db.new');
+  const db2 = new DatabaseSync(staged);
+  db2.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+  db2.prepare('INSERT INTO projections(collection,key,data) VALUES(?,?,?)')
+    .run('runs', '99', JSON.stringify({ id: 99, rule: 'r', agent: 'a', state: 'done', created_at: '2027-01-02T00:00:00Z' }));
+  db2.close();
+  renameSync(staged, path.join(realDir, 'hub.db'));
+
+  assert.deepEqual((await preReader(0, 10)).map(r => r.id), [99], 'rename 替换后自动重开并读到新库');
+  assert.equal(sharedHubDbStats().count, 1);
+
+  // 先删文件软链再通过软链目录关闭，仍能精准释放共享句柄
+  rmSync(path.join(fileLinkDir, 'hub.db'));
+  assert.equal(closeSharedHubDb(fileLinkDir), true, '文件软链移除后仍能通过原别名释放共享连接');
+  assert.equal(sharedHubDbStats().count, 0);
 });

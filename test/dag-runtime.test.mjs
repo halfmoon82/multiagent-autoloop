@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { createController } from '../src/dag-controller.mjs';
-import { createBlockedEvidence, createDagCardChannel, createHubAdapter, createDagRuntime, createVerifyTelemetryRecorder, dagEventType, defaultRunTests, deliverDagFinalReport, detectVerifyCommand, mergeHubCards, startDagControllers, wakeDagControllers, matchActivePatchWaits, MIN_POLL_MS, DEFAULT_IDLE_POLL_MS, ROOT_TICK_TIMEOUT_MS, authorizationSessionId, isSchedulingSessionLive } from '../src/dag-runtime.mjs';
+import { closeDagLocalReaders, createBlockedEvidence, createDagCardChannel, createHubAdapter, createDagRuntime, createVerifyTelemetryRecorder, dagEventType, defaultRunTests, deliverDagFinalReport, detectVerifyCommand, mergeHubCards, startDagControllers, wakeDagControllers, matchActivePatchWaits, MIN_POLL_MS, DEFAULT_IDLE_POLL_MS, ROOT_TICK_TIMEOUT_MS, authorizationSessionId, isSchedulingSessionLive } from '../src/dag-runtime.mjs';
+import { closeAllSharedHubDbs, sharedHubDbStats } from '../src/hub-usage-db.mjs';
 import { createDeliveryRecordStore, deliveryRecordFile } from '../src/dag-stall.mjs';
 import { resolveVerifyBudget } from '../src/verify-budget.mjs';
 import { designContractDigest } from '../src/design-baseline.mjs';
@@ -891,6 +892,7 @@ test('createDagRuntime 卡片通道读内存快照与本地库（合并 cards + 
     hubSnapshot: { readSnapshot: async () => ({ state: { cards: [{ id: 11, state: 'open', title: '等确认' }], recentCards: [{ id: 11, state: 'done' }] } }) },
   };
   const cards = createDagCardChannel({ config, request });
+  t.after(() => cards.close());
   const list = await cards.list();
   assert.deepEqual(list.map(c => c.id).sort(), [11, 12], '快照 open 卡、recentCards 与本地库已答复卡按 id 合并去重');
   assert.equal(list.find(c => c.id === 11).state, 'open', '同 id 以 open 卡为准');
@@ -926,6 +928,7 @@ test('DAG 终态报告历史轮次改读本地 hub.db readRunsByIds，不再翻 
 
   const { calls, request } = recorder();
   const result = await deliverDagFinalReport({ rootRun: store.getRun(rootRun.runId), store, config: { root, rulesFile: path.join(root, 'rules.json') }, request, deliverMessage: async () => {} });
+  t.after(() => closeDagLocalReaders(root));
   assert.equal(result.ok, true);
   assert.equal(calls.some(c => c.p.startsWith('/v1/state')), false, '本地库有轮次时不翻 /v1/state 历史页');
   const markdown = readFileSync(path.join(project, result.reportPath), 'utf8');
@@ -946,6 +949,7 @@ test('本地库已答复卡的字符串 options 解析为数组：choice=0 时 o
   }), { mode: 0o600 });
   const config = { root, rulesFile: path.join(root, 'rules.json'), hubUrl: 'http://127.0.0.1:9', ownerKey: 'k' };
   const cards = createDagCardChannel({ config });
+  t.after(() => cards.close());
   const s = setup([mkNode('n1')], { cards });
   t.after(() => rmSync(s.directory, { recursive: true, force: true }));
 
@@ -1768,4 +1772,70 @@ test('startDagControllers（G6 空载安全退避）：无活跃根链且无待�
   reportDone = true;
   await mgrTerm.tickOnce();
   assert.equal(mgrTerm.pollState().idleBackedOff, true, '槽位回收与终态报告均完成后应进入空载退避');
+});
+
+test('shared-hub-db：createDagCardChannel 与 deliverDagFinalReport 共享 1 条连接，stop() 释放且无 config.root 不抛错', async t => {
+  closeAllSharedHubDbs();
+  const { DatabaseSync } = await import('node:sqlite');
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-pool-root-'));
+  const project = mkdtempSync(path.join(tmpdir(), 'dag-pool-proj-'));
+  t.after(() => {
+    closeAllSharedHubDbs();
+    rmSync(root, { recursive: true, force: true });
+    rmSync(project, { recursive: true, force: true });
+  });
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ agents: {}, rules: [] }));
+  const db = new DatabaseSync(path.join(root, 'hub.db'));
+  db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+  db.prepare('INSERT INTO projections(collection,key,data) VALUES(?,?,?)').run('cards', '21', JSON.stringify({ id: 21, state: 'open', title: 'DAG卡' }));
+  db.prepare('INSERT INTO projections(collection,key,data) VALUES(?,?,?)').run('runs', '941', JSON.stringify({ id: 941, rule: '开发', agent: 'claude', state: 'done', created_at: '2027-01-02T00:00:00Z', finished_at: '2027-01-02T00:01:00Z' }));
+  db.close();
+
+  const store = createRunStore({ directory: path.join(root, 'dag-runs') });
+  const rootRun = store.createRun({ project, planId: 'p-pool', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('n1')] });
+  const child = store.createNodeRun(rootRun.runId, { nodeId: 'n1', role: 'dev' });
+  store.claim(child.runId, { slot: 1 });
+  store.updateRun(child.runId, { hub: { hubRunId: 1, hubRun: 941 } });
+  store.advance(child.runId, { advanceId: `${child.runId}:n1:dev:1:1`, runId: child.runId, nodeId: 'n1', role: 'dev', generation: 1, attempt: 1, outcome: 'done', detail: { prUrl: 'https://github.com/halfmoon82/multiagent-autoloop/pull/1', commit: 'abc', tests: 'ok' } });
+  store.finishRoot(rootRun.runId, 'done');
+
+  const config = {
+    root,
+    rulesFile: path.join(root, 'rules.json'),
+    hubUrl: 'http://127.0.0.1:9',
+    ownerKey: 'k',
+    hubSnapshot: { readSnapshot: async () => ({ state: { cards: [], recentCards: [] } }) },
+  };
+  const cards = createDagCardChannel({ config, request: async () => ({}) });
+  assert.equal((await cards.list()).length, 1);
+  await deliverDagFinalReport({ rootRun: store.getRun(rootRun.runId), store, config, request: async () => ({}), deliverMessage: async () => {} });
+  assert.equal(sharedHubDbStats().count, 1, '卡片通道与终态报告共享同一条 hub.db 只读连接');
+
+  const mgr = startDagControllers({
+    config,
+    store,
+    directory: path.join(root, 'dag-runs'),
+    intervalMs: MIN_POLL_MS,
+    finalReportCutoff: false,
+    request: async () => ({}),
+    setIntervalFn: (fn, ms) => ({ fn, ms, unref() {} }),
+    clearIntervalFn() {},
+    log() {},
+  });
+  mgr.stop();
+  assert.equal(sharedHubDbStats().count, 0, 'startDagControllers.stop() 应释放共享只读句柄');
+
+  // 缺省 config.root 时 stop() 不得抛 ERR_INVALID_ARG_TYPE
+  const mgrNoRoot = startDagControllers({
+    config: {},
+    store,
+    directory: path.join(root, 'dag-runs'),
+    intervalMs: MIN_POLL_MS,
+    finalReportCutoff: false,
+    request: async () => ({}),
+    setIntervalFn: (fn, ms) => ({ fn, ms, unref() {} }),
+    clearIntervalFn() {},
+    log() {},
+  });
+  assert.doesNotThrow(() => mgrNoRoot.stop(), '缺省 config.root 时 stop() 应安全返回');
 });

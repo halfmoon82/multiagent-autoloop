@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { closeAllSharedHubDbs, sharedHubDbStats } from '../src/hub-usage-db.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -141,4 +142,65 @@ test('运行时守卫：并发总览读取与写后刷新只由 hub-snapshot.mjs
   const callers = [...new Set(probe.map(entry => entry.caller))];
   assert.deepEqual(callers, ['src/hub-snapshot.mjs'], `快照路径只允许 hub-snapshot.mjs 读取 /v1/state，实际：${callers.join(', ')}`);
   assert.equal(existsSync(path.join(base, 'state', 'hub-snapshot.json')), true);
+});
+
+test('静态守卫：src/ 与 scripts/ 禁止绕过 hub-usage-db.mjs 独立用 DatabaseSync 打开 hub.db，且 sweep 在 finally 关闭连接', () => {
+  const srcDbOpeners = [];
+  for (const file of listMjsFiles(path.join(ROOT, 'src'))) {
+    const rel = path.relative(ROOT, file).split(path.sep).join('/');
+    const code = stripJsComments(readFileSync(file, 'utf8'));
+    if (/\bDatabaseSync\b/.test(code)) srcDbOpeners.push(rel);
+  }
+  assert.deepEqual(srcDbOpeners, ['src/hub-usage-db.mjs'], `src/ 仅允许 hub-usage-db.mjs 持有 DatabaseSync，实际：${srcDbOpeners.join(', ')}`);
+
+  const scriptHubDbOpeners = [];
+  for (const file of listMjsFiles(path.join(ROOT, 'scripts'))) {
+    const rel = path.relative(ROOT, file).split(path.sep).join('/');
+    const code = stripJsComments(readFileSync(file, 'utf8'));
+    if (/\bDatabaseSync\b/.test(code) && /hub\.db/.test(code)) scriptHubDbOpeners.push(rel);
+  }
+  assert.deepEqual(scriptHubDbOpeners, [], `scripts/ 禁止直接用 DatabaseSync 打开 hub.db：${scriptHubDbOpeners.join(', ')}`);
+
+  const sweepCode = stripJsComments(readFileSync(path.join(ROOT, 'scripts/pr-review-sweep.mjs'), 'utf8'));
+  assert.match(sweepCode, /finally\s*\{[\s\S]*closeAllSharedHubDbs\s*\(/, 'scripts/pr-review-sweep.mjs 必须在 finally 显式关闭共享只读连接');
+});
+
+test('运行时守卫：多控制台实例按 root 隔离清理共享只读句柄，关闭 serverA 不误关 serverB', async t => {
+  closeAllSharedHubDbs();
+  const { createConsoleServer } = await import('../src/server.mjs');
+  const { fakeHub, json, listen, close } = await import('./helpers.mjs');
+  const mkRoot = prefix => {
+    const dir = mkdtempSync(path.join(tmpdir(), prefix));
+    const db = new DatabaseSync(path.join(dir, 'hub.db'));
+    db.exec("CREATE TABLE projections(collection TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(collection, key))");
+    db.prepare('INSERT INTO projections(collection,key,data) VALUES(?,?,?)').run('cards', '1', JSON.stringify({ id: 1, state: 'open', title: prefix }));
+    db.close();
+    writeFileSync(path.join(dir, 'rules.json'), JSON.stringify({ rules: [], agents: {} }));
+    return dir;
+  };
+  const rootA = mkRoot('hub-guard-a-');
+  const rootB = mkRoot('hub-guard-b-');
+  t.after(() => {
+    closeAllSharedHubDbs();
+    rmSync(rootA, { recursive: true, force: true });
+    rmSync(rootB, { recursive: true, force: true });
+  });
+  const hub = await fakeHub((_req, res) => json(res, { seq: 1, runs: [], cards: [], lines: [], spending: {} }));
+  t.after(() => close(hub.server));
+
+  const serverA = createConsoleServer({ hubUrl: hub.url, ownerKey: 'k', host: '127.0.0.1', root: rootA, rulesFile: path.join(rootA, 'rules.json'), sessionPlugins: false }, false);
+  const serverB = createConsoleServer({ hubUrl: hub.url, ownerKey: 'k', host: '127.0.0.1', root: rootB, rulesFile: path.join(rootB, 'rules.json'), sessionPlugins: false }, false);
+  t.after(() => close(serverB));
+  const [urlA, urlB] = await Promise.all([listen(serverA), listen(serverB)]);
+
+  await Promise.all([
+    fetch(`${urlA}/api/state`).then(r => r.json()),
+    fetch(`${urlB}/api/state`).then(r => r.json()),
+  ]);
+  assert.equal(sharedHubDbStats().count, 2);
+
+  await close(serverA);
+  assert.equal(sharedHubDbStats().count, 1, '关闭 serverA 仅清理 rootA 句柄，保留 rootB 共享连接');
+  const resB = await fetch(`${urlB}/api/state`).then(r => r.json());
+  assert.equal(resB.cards[0].title, 'hub-guard-b-');
 });
