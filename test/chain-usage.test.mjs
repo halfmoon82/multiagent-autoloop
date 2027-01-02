@@ -7,7 +7,8 @@ import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, statSync, rmSync, 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createConsoleServer } from '../src/server.mjs';
-import { readLedger, refreshUsage, ledgerPath } from '../src/chain-usage.mjs';
+import { readLedger, refreshUsage, ledgerPath, noModelAgentsOf, isNoModelAgentId } from '../src/chain-usage.mjs';
+import { optStageAgentId } from '../src/opt-chain.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
 // 测试要逐轮验证增量入账，跳过热路径 TTL；断言也绝不依赖固定日历日期。
@@ -849,4 +850,55 @@ test('R6 · #862：chain-usage 单轮部分 attempt 缺证据时累计已证官�
   assert.equal(usage.rounds, 3);
   assert.ok(Math.abs(usage.officialCost - (0.2525 + 0.37875)) < 1e-9, `应累计部分估算与配置模型回退估算：${JSON.stringify(usage)}`);
   assert.equal(usage.missingCostRounds, 1, '仅部分 attempt 缺证据的 run 10 计 1 轮未完整上报，无模型轮与完整估算轮不计');
+});
+
+
+test('d5-1 / P0-2：noModelAgentsOf 统一识别无模型纯脚本并显式排除真实调模型的 opt-chain-stage-*', async t => {
+  const { root, store, hub, server, chainUsageOf } = await setup([['v6-serial.json', '/p/v6app']]);
+  t.after(async () => { await close(server); await close(hub.server); });
+
+  const stageClaude = optStageAgentId('claude');
+  const stageCodex = optStageAgentId('codex');
+  const rulesFile = path.join(root, 'rules.json');
+  const raw = JSON.parse(readFileSync(rulesFile, 'utf8'));
+  raw.agents = {
+    claude: { use: 'claude', model: 'claude-opus-5-5' },
+    'sched-action': { use: 'command', command: [process.execPath, '/console/scripts/sched-action.mjs'] },
+    'pr-review-sweep': { use: 'command', command: [process.execPath, '/console/scripts/pr-review-sweep.mjs'] },
+    'opt-chain-sweep': { use: 'command', command: [process.execPath, '/console/scripts/opt-chain-sweep.mjs', '--root', root] },
+    'pr-dispatch-router-abcdef123456': { use: 'command', command: [process.execPath, '/console/scripts/pr-dispatch-router.mjs'] },
+    [stageClaude]: { use: 'command', command: [process.execPath, '/console/scripts/opt-chain-sweep.mjs', '--root', root, '--stage', 'claude'] },
+    [stageCodex]: { use: 'command', command: [process.execPath, '/console/scripts/opt-chain-sweep.mjs', '--root', root, '--stage', 'codex'] },
+    customStage: { use: 'command', command: [process.execPath, '/console/scripts/opt-chain-sweep.mjs', '--root', root, '--stage', 'antigravity'] },
+    patrol: { use: 'command', command: [process.execPath, '/scripts/patrol.mjs'] },
+  };
+  writeFileSync(rulesFile, JSON.stringify(raw));
+
+  const set = noModelAgentsOf({ root, rulesFile });
+  for (const id of ['sched-action', 'pr-review-sweep', 'opt-chain-sweep', 'pr-dispatch-router-abcdef123456', 'patrol', 'dag-stall-scan', 'quota-scan']) {
+    assert.equal(set.has(id), true, `无模型纯脚本 ${id} 必须进入 noModelAgentsOf`);
+    assert.equal(isNoModelAgentId(id, { noModelAgents: set }), true);
+  }
+  // 显式排除真实调用大模型的 opt-chain-stage-*（含按命令 --stage 识别的自定义名）
+  for (const id of [stageClaude, stageCodex, 'customStage', 'claude']) {
+    assert.equal(set.has(id), false, `真实调用模型的 ${id} 绝不能误判为无模型`);
+    assert.equal(isNoModelAgentId(id, { agents: raw.agents, noModelAgents: new Set([stageClaude, stageCodex]) }), false, '即使外部集合误传也不得把 opt-chain-stage-* 当无模型');
+  }
+
+  // 即使 rules.json 丢失历史路由脚本条目，内置巡检/扫描/路由模式仍可识别为无模型
+  assert.equal(isNoModelAgentId('pr-dispatch-router-998877665544'), true);
+  assert.equal(isNoModelAgentId('dag-stall-sweep'), true);
+  assert.equal(isNoModelAgentId('chain-closeout-sweep'), true);
+  assert.equal(isNoModelAgentId(optStageAgentId('workbuddy')), false);
+
+  // 端到端链累计：无模型纯脚本不计 missingCostRounds，而 opt-chain-stage-* 缺费用必须如实计入 missingCostRounds
+  store.runs = [
+    { ...finished(21, 'V6串行推进', null), agent: 'sched-action' },
+    { ...finished(22, 'V6串行推进', null), agent: 'opt-chain-sweep' },
+    { ...finished(23, 'V6串行推进', null), agent: 'pr-dispatch-router-abcdef123456' },
+    { ...finished(24, 'V6串行推进', null), agent: stageClaude },
+  ];
+  const usage = await chainUsageOf();
+  assert.equal(usage.rounds, 4);
+  assert.equal(usage.missingCostRounds, 1, '只有真实调用大模型的 opt-chain-stage-* 计 1 轮缺费用，其余 3 个纯脚本零误报');
 });
