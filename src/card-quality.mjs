@@ -40,6 +40,25 @@ export function realDecisionOptions(card = {}) {
   return candidates.filter(item => !item.confirmOnly || hasSubstantive).map(item => item.label);
 }
 
+// 明确凭据/密钥/真机操作授权请求：纯通知卡片豁免拦截的唯一人工阻塞口子（Spec §2.4）。
+const AUTH_OR_DEVICE_REQUEST_RE = /(?:密码|验证码|密钥|登录|凭据|token|api\s*key|二维码|扫码|真机|实体设备|设备授权|人工授权|本人操作|亲自)/i;
+const HUB_FAILURE_NOTICE_KEY_RE = /^run:[1-9][0-9]*:(?:failing|stopped)(?:$|:)/i;
+
+// 输入卡片对象或纯文本：判断是否含明确的凭据/密钥/真机操作授权请求。
+// Hub 自动失败通知（run:<id>:failing|stopped）的报错文本里出现 token/登录 等词不算授权请求。
+export function hasExplicitAuthOrDeviceRequest(cardOrText = '') {
+  if (typeof cardOrText === 'string') return AUTH_OR_DEVICE_REQUEST_RE.test(cardOrText);
+  const card = cardOrText && typeof cardOrText === 'object' ? cardOrText : {};
+  if (card.kind === 'notice' && HUB_FAILURE_NOTICE_KEY_RE.test(String(card.key ?? '')) && realDecisionOptions(card).length < 2) {
+    return false;
+  }
+  const labels = (Array.isArray(card.options) ? card.options : []).map(opt => (
+    typeof opt === 'string' ? opt : String(opt?.label ?? opt?.name ?? opt?.title ?? opt?.value ?? '')
+  ));
+  const haystack = [card.title, card.text, card.background, card.about, card.reason, card.decisionReason, ...labels].filter(Boolean).join(' ');
+  return AUTH_OR_DEVICE_REQUEST_RE.test(haystack);
+}
+
 const SOURCE_PATH_RE = /(^|[\s（(])([./][\w./-]+\.(mjs|js|json|md|log|ts|sh|yaml|yml))|(\b[\w-]+\.(mjs|js|json|ts|log)\b)/i;
 const CODE_CALL_RE = /\b[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\(\)/;
 const STACK_RE = /\b(?:TypeError|ReferenceError|SyntaxError|Traceback)\b|堆栈/;

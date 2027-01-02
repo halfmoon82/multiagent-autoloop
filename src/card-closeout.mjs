@@ -7,6 +7,7 @@ import path from 'node:path';
 import { hubRequest } from './hub.mjs';
 import { readSnapshotFile } from './hub-snapshot.mjs';
 import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { isPureNoticeCard } from './card-router.mjs';
 
 const TERMINAL_RUN = new Set(['done', 'failed', 'cancelled', 'nothing']);
 // 投递宽限：正常 card.answered 投递几分钟内完成；宽限期内不碰，避免与在途投递竞争。
@@ -80,6 +81,13 @@ export async function readHubSnapshotState(config, {
   return directRead();
 }
 
+// Spec §2.4：仍停留在 open 的纯通知卡（无 ≥2 真实选项、非凭据/真机授权、非兜底/重新升级）自动收口归档，
+// 避免历史遗留通知卡继续留在「待我处理」与人工通知里。
+export function findPureOpenNoticeCards(state) {
+  const cards = Array.isArray(state?.cards) ? state.cards : [];
+  return cards.filter(card => card && typeof card === 'object' && card.state === 'open' && isPureNoticeCard(card));
+}
+
 export function createCardCloseoutSweeper({ config, intervalMs = 5 * 60 * 1000, hub = hubRequest, fetchState, log = console.log,
   setTimer = setInterval, clearTimer = clearInterval } = {}) {
   let timer = null; let running = false;
@@ -91,6 +99,10 @@ export function createCardCloseoutSweeper({ config, intervalMs = 5 * 60 * 1000, 
       for (const card of findOrphanDecidedCards(state)) {
         await hub(config, `/v1/cards/${encodeURIComponent(card.id)}/resolve`, { method: 'POST', body: { reason: '投递已终结或已由调度场外接手，卡片收口（孤儿 decided 卡巡检）' } });
         log(`[card-closeout] 孤儿 decided 卡 #${card.id} 已结案`);
+      }
+      for (const card of findPureOpenNoticeCards(state)) {
+        await hub(config, `/v1/cards/${encodeURIComponent(card.id)}/resolve`, { method: 'POST', body: { reason: '纯通知卡不构成人工决策，自动收口归档（纯通知卡巡检）' } });
+        log(`[card-closeout] 纯通知卡 #${card.id} 已自动收口`);
       }
     } catch (error) { log(`[card-closeout] 巡检失败（下轮重试）：${error.message}`); }
     finally { running = false; }

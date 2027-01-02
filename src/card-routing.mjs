@@ -13,6 +13,7 @@ import {
   decorateFallbackHumanCard,
   shouldHideCardFromHumanTodo,
   isHubFailureNoticeCard,
+  isPureNoticeCard,
   isExhaustedEscalation,
   isReescalatedCard,
   isFallbackPresentedCard,
@@ -451,6 +452,17 @@ export function createCardRouting({
     const allowControlPlane = Boolean(resolutionMeta?.controlPlaneMaintenance) && !isHubFailureNoticeCard(effectiveCard);
     const strictProject = requireProject === true || (requireProject !== false && Boolean(resolutionMeta?.strict));
     if (!resolvedProject && strictProject && !allowControlPlane) {
+      if (decision.pureNotice === true) {
+        try {
+          await resolveCard(effectiveCard.id, '纯通知卡不构成人工决策，自动收口归档');
+          failedAt.delete(effectiveCard.id);
+          return { cardId: effectiveCard.id, applied: true, autoArchived: true, route: decision.route };
+        } catch (error) {
+          failedAt.set(effectiveCard.id, ts);
+          onError(error);
+          return { cardId: effectiveCard.id, applied: false, route: decision.route, error: error.message };
+        }
+      }
       const reason = resolutionMeta?.reason || '无法确定已登记的合法项目工作区';
       writeDelegateAudit({
         root: root || resolutionMeta?.root || null,
@@ -579,6 +591,7 @@ export function createCardRouting({
       return false;
     }
     if (suppressedCardIds.has(cardIdStr)) return true;
+    if (isPureNoticeCard(effectiveCard)) return true;
     const rules = current.version ? current.rules : DEFAULT_RULES;
     const evaluated = routeCard(effectiveCard, {
       rules,
@@ -587,7 +600,7 @@ export function createCardRouting({
     });
     const lastFailure = failedAt.get(effectiveCard.id);
     const inBackoff = lastFailure !== undefined && now() - lastFailure < retryAfterMs;
-    return evaluated.route === 'scheduler' && Boolean(evaluated.qualityRejected || isHubFailureNoticeCard(effectiveCard) || inBackoff);
+    return evaluated.route === 'scheduler' && Boolean(evaluated.qualityRejected || isHubFailureNoticeCard(effectiveCard) || evaluated.pureNotice || inBackoff);
   };
 
   const routing = {

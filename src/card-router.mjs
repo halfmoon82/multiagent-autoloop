@@ -1,6 +1,6 @@
 // 卡片路由过滤器（Spec §9 & 2026-12-17 §2.1.3）：只决定路由与可见性，不直接执行卡片写动作。
 // 严格优先级：isHubFailureNoticeCard > HUMAN_GATES/isExhaustedEscalation（未过质量门最多改写 2 次，超限或环路兜底放行 human）> 非门禁质量门拦截退回 > 工程候选规则。
-import { realDecisionOptions, validateCardQuality } from './card-quality.mjs';
+import { realDecisionOptions, validateCardQuality, hasExplicitAuthOrDeviceRequest } from './card-quality.mjs';
 
 export { realDecisionOptions };
 export const ROUTES = Object.freeze(['scheduler', 'human', 'unknown']);
@@ -74,15 +74,19 @@ export function isHubFailureNoticeCard(card = {}) {
   return !NON_EXHAUSTED_GATES.some(([, words]) => hit(lower, words));
 }
 
-function isSchedulingProgressNotice(card = {}) {
-  if (card.kind !== 'notice' || isReescalatedCard(card) || isFallbackPresentedCard(card) || realDecisionOptions(card).length) return false;
-  if (!/^scheduling:/i.test(String(card.lane || ''))) return false;
-  const title = String(card.title || '').trim();
-  const text = String(card.text || '');
-  const content = `${title}\n${text}`;
-  if (/[?？]|需要|请主人|请用户|等待.{0,6}(?:主人|用户)|仍有|未恢复|丢失|失败|报错|漏洞|泄露|损坏|预算|超支|欠费|支付|扣费|账单|购买/.test(content)) return false;
-  if (isExhaustedEscalation(card) || NON_EXHAUSTED_GATES.some(([gate, words]) => gate !== 'finance' && hit(content.toLowerCase(), words))) return false;
-  return /^(?:无(?:新)?待决项|.{1,32}已(?:复原|合并|建并派单))$/i.test(title);
+// Spec §2.4 泛化纯通知卡拦截：凡 kind==='notice' 且真实决策选项 < 2、非明确凭据/密钥/真机操作授权请求、
+// 非系统兜底呈报/重新升级/穷举升级、且正文不含显式决策请求或风险信号的纯通知卡，统一转调度/自动收口归档，
+// 不得进入「待我处理」与人工通知；真正的 ≥2 选项决策卡与凭据/真机硬门禁仍正常送达主人。
+const PURE_NOTICE_ACTION_REQUEST_RE = /[?？]|需要|请主人|请用户|等待.{0,6}(?:主人|用户)|仍有|未恢复|丢失|失败|报错|漏洞|泄露|损坏|预算|超支|欠费|支付|扣费|账单|购买/;
+export function isPureNoticeCard(card = {}) {
+  if (!card || typeof card !== 'object') return false;
+  if (card.kind !== 'notice' || isReescalatedCard(card) || isFallbackPresentedCard(card)) return false;
+  if (realDecisionOptions(card).length >= 2) return false;
+  if (hasExplicitAuthOrDeviceRequest(card)) return false;
+  if (isExhaustedEscalation(card)) return false;
+  const content = `${String(card.title || '').trim()}\n${String(card.text || '')}`;
+  if (PURE_NOTICE_ACTION_REQUEST_RE.test(content)) return false;
+  return !NON_EXHAUSTED_GATES.some(([gate, words]) => gate !== 'finance' && hit(content.toLowerCase(), words));
 }
 
 export function isExhaustedEscalation(card = {}) {
@@ -314,8 +318,8 @@ function ruleDecision(card, features, rules, context = {}) {
   if (isHubFailureNoticeCard(card)) {
     return decision('scheduler', { autoRoute: true, confidence: 0.95, reasons: ['Hub 失败/停止通知卡转调度自愈'] });
   }
-  if (isSchedulingProgressNotice(card)) {
-    return decision('scheduler', { autoRoute: true, confidence: 0.95, reasons: ['调度进度通知转回调度'] });
+  if (isPureNoticeCard(card)) {
+    return decision('scheduler', { autoRoute: true, confidence: 0.95, pureNotice: true, reasons: ['纯通知卡转调度/自动收口归档'] });
   }
 
   const hits = features.hardGateHits;
@@ -439,7 +443,7 @@ export function routeCard(card, {
 export async function routeCardAsync(card, { model, ...context } = {}) {
   const features = extractFeatures(card);
   const base = ruleDecision(card, features, context.rules ?? DEFAULT_RULES, context);
-  if (typeof model === 'function' && base.route === 'scheduler' && !base.qualityRejected && !isHubFailureNoticeCard(card)) {
+  if (typeof model === 'function' && base.route === 'scheduler' && !base.qualityRejected && !isHubFailureNoticeCard(card) && !base.pureNotice) {
     try {
       const advice = await model({ tags: [...features.tags] });
       if (advice?.route !== 'scheduler' || !(Number(advice.confidence) >= MIN_CONFIDENCE)) {
@@ -482,6 +486,8 @@ export function shouldHideCardFromHumanTodo(card, routingState = null) {
     return false;
   }
 
+  if (isPureNoticeCard(card)) return true;
+
   if (
     hasIn(status?.inSessionCardIds ?? routingState.inSessionCardIds, cardId)
     || hasIn(status?.dedupedCardIds ?? routingState.dedupedCardIds, cardId)
@@ -510,7 +516,7 @@ export function shouldHideCardFromHumanTodo(card, routingState = null) {
     mode: 'active',
     qualityRewriteCount: Number.isFinite(rewriteCount) ? rewriteCount : 0,
   });
-  return evaluated.route === 'scheduler' && Boolean(evaluated.qualityRejected || isHubFailureNoticeCard(card));
+  return evaluated.route === 'scheduler' && Boolean(evaluated.qualityRejected || isHubFailureNoticeCard(card) || evaluated.pureNotice);
 }
 
 // 只有 active 模式下的 scheduler 自动路由才会调用退回事务（幂等，由 card-delegate 承担）；其余零副作用。

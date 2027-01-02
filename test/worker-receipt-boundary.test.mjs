@@ -5,7 +5,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { ConsoleWorkerRequests } from '../src/console-acp-worker.mjs';
+import { ConsoleWorkerRequests, stripPureNoticeCardsFromReceipt } from '../src/console-acp-worker.mjs';
 
 const event = { id: 'receipt-one', type: 'sched.command', subject: 'fixture-plan', detail: JSON.stringify({ action: 'dag.create', project: '/fixture/project', planId: 'fixture-plan', planDigest: 'a'.repeat(64), confirmedActionIds: ['worktree'] }) };
 const fence = '```agent-autoloop\n' + JSON.stringify({ events: [event] }) + '\n```';
@@ -45,8 +45,59 @@ test('scheduling worker gets exact upstream receipt transport instructions', asy
   assert.match(launch.prompt, /detail.*JSON\.stringify/);
   assert.match(launch.prompt, /agent-autoloop.*独立.*行/);
   assert.match(launch.prompt, /进度.*正文.*不要.*notice/);
+  assert.match(launch.prompt, /严禁使用 notice 发送中台卡片/);
+  assert.match(launch.prompt, /≥2 个真实选项/);
   assert.match(launch.prompt, /Read approved fixture only/);
   assert.equal((await workerReply(t, 'done', false)).launch.prompt, 'Read approved fixture only');
+});
+
+test('scheduling 回执出口剥离纯通知卡，原文保留在会话正文且不写入卡片项', async t => {
+  const reply = '本轮进度：节点已推进。\n```agent-autoloop\n' + JSON.stringify({
+    notice: [
+      { title: '进度更新', text: '节点已完成一半，正在继续。' },
+      { title: '需要登录授权', text: '请提供验证码完成登录。' },
+    ],
+    ask: [
+      { title: '是否继续', text: '继续还是暂停？', options: ['继续', '暂停'] },
+    ],
+    events: [event],
+  }) + '\n```';
+  const { text } = await workerReply(t, reply);
+  assert.match(text, /【纯通知已剥离为会话记录（不写入中台卡片）】/);
+  assert.match(text, /进度更新：节点已完成一半，正在继续。/);
+  const fenceText = text.slice(text.indexOf('```agent-autoloop'));
+  const parsed = JSON.parse(fenceText.replace(/^```agent-autoloop\n/, '').replace(/\n```\s*$/, ''));
+  assert.equal(parsed.notice.length, 1);
+  assert.equal(parsed.notice[0].title, '需要登录授权');
+  assert.equal(parsed.ask.length, 1);
+  assert.equal(parsed.ask[0].options.length, 2);
+  assert.equal(parsed.events.length, 1);
+});
+
+test('stripPureNoticeCardsFromReceipt 剥离无 ≥2 真实选项的 ask，保留凭据/真机授权项与非调度轮回执', async t => {
+  const receipt = '```agent-autoloop\n' + JSON.stringify({
+    notice: [{ title: '纯通知', text: '进度更新' }, { title: '真机扫码授权', text: '请本人扫码完成设备授权' }],
+    ask: [{ title: '单项确认', text: '请确认', options: ['知道了'] }, { title: '二选一', text: '怎么选？', options: ['方案甲', '方案乙'] }],
+  }) + '\n```';
+  const stripped = stripPureNoticeCardsFromReceipt(receipt, { log: () => {} });
+  assert.match(stripped, /【纯通知已剥离为会话记录（不写入中台卡片）】/);
+  assert.match(stripped, /纯通知：进度更新/);
+  const parsed = JSON.parse(stripped.slice(stripped.indexOf('```agent-autoloop')).replace(/^```agent-autoloop\n/, '').replace(/\n```\s*$/, ''));
+  assert.equal(parsed.notice.length, 1);
+  assert.equal(parsed.notice[0].title, '真机扫码授权');
+  assert.equal(parsed.ask.length, 1);
+  assert.equal(parsed.ask[0].title, '二选一');
+
+  // 仅纯通知时删除空字段
+  const onlyNotice = '```agent-autoloop\n' + JSON.stringify({ notice: [{ title: '纯通知', text: '完成' }], events: [event] }) + '\n```';
+  const stripped2 = stripPureNoticeCardsFromReceipt(onlyNotice, { log: () => {} });
+  const parsed2 = JSON.parse(stripped2.slice(stripped2.indexOf('```agent-autoloop')).replace(/^```agent-autoloop\n/, '').replace(/\n```\s*$/, ''));
+  assert.equal(parsed2.notice, undefined);
+  assert.equal(parsed2.events.length, 1);
+
+  // 非调度轮（prChain / 普通轮）不剥离单选项 ask
+  const prReply = '```agent-autoloop\n' + JSON.stringify({ ask: [{ title: '是否重试', text: '再试一次？', options: ['好'], key: 'keep-ask' }] }) + '\n```';
+  assert.equal((await workerReply(t, prReply, false)).text, prReply);
 });
 
 test('installed upstream accepts repaired bridge receipt without a repair turn', { skip: !process.env.AUTOLOOP_TEST_UPSTREAM_APP }, async t => {
