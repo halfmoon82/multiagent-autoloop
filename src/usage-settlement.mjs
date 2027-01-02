@@ -5,8 +5,10 @@ import path from 'node:path';
 import { hubRequest } from './hub.mjs';
 import { closeSharedHubDb, createUsageRunsReader } from './hub-usage-db.mjs';
 import { withStateLockAsync, DetourError } from './detour.mjs';
+import { isNoModelAgentId, noModelAgentsOf } from './chain-usage.mjs';
+import { normalizeProvider, usageLedgerPaths } from './provider-usage.mjs';
 import { addBilling } from '../mobile/src/core/billing.mjs';
-import { attemptIndex, attachOfficialCostToRuns, hasBillingSnapshot, runBilling } from './official-cost.mjs';
+import { attemptIndex, attachOfficialCostToRuns, hasBillingSnapshot, runBilling, sessionBilling } from './official-cost.mjs';
 import { attachActualModels } from './run-model.mjs';
 
 export const DEFAULT_USAGE_TIMEZONE = 'Asia/Shanghai';
@@ -19,9 +21,13 @@ const LOCAL_LOOKBACK_MS = 36 * 3600 * 1000;
 const CARRIED_ACTIVE_MAX = 50;
 
 const isNum = value => typeof value === 'number' && Number.isFinite(value);
+const nonNegInt = value => Number.isSafeInteger(value) && value >= 0;
 const cleaned = value => String(value ?? '').trim();
 const pathLike = value => value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || value.includes('/') || value.includes('\\');
 const realOf = dir => { try { return realpathSync.native(dir); } catch { return dir; } };
+const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DIRECT_SESSION_KINDS = new Set(['normal', 'design']);
+const NUMERIC_RUN_ID_RE = /^\d+$/;
 
 const ACTIVE_RUN_STATES = new Set(['queued', 'claimed', 'running']);
 const COMPLETED_RUN_STATES = new Set(['done', 'completed', 'succeeded', 'nothing']);
@@ -158,6 +164,11 @@ export function isSettledUsageRun(run) {
 }
 
 export function hubRunSettlementKey(run) {
+  if (run?.source === 'direct-session') {
+    const sessionId = cleaned(run.sessionId);
+    const turnId = cleaned(run.turnId);
+    if (sessionId && turnId) return `session:${sessionId}:${turnId}`;
+  }
   const id = Number(run?.id);
   if (!Number.isInteger(id)) return null;
   return run?.attemptIsolated && run?.attemptId != null ? `hub:${id}#${run.attemptId}` : `hub:${id}`;
@@ -267,6 +278,345 @@ const diskLedgerCache = new Map();
 const attemptIndexCache = new Map();
 const rootProjectionCaches = new Map();
 const memoryProjectionCaches = new WeakMap();
+const usageLedgerCache = new Map();
+
+export function usageLedgerSignature(root) {
+  const paths = usageLedgerPaths(root);
+  if (!paths.length) return 'none';
+  return paths.map(file => {
+    try {
+      const st = statSync(file);
+      return `${st.ino}:${st.size}:${st.mtimeMs}`;
+    } catch {
+      return 'missing';
+    }
+  }).join('|');
+}
+
+function ledgerRowTokens(row) {
+  if (!row || typeof row !== 'object') return null;
+  const rawInput = nonNegInt(row.inputTokens) ? row.inputTokens : null;
+  const rawOutput = nonNegInt(row.outputTokens) ? row.outputTokens : null;
+  const cached = nonNegInt(row.cacheReadTokens) ? row.cacheReadTokens : null;
+  const cacheWrite = nonNegInt(row.cacheWriteTokens) ? row.cacheWriteTokens : null;
+  const total = nonNegInt(row.totalTokens) ? row.totalTokens : null;
+  if (rawInput === null && rawOutput === null && cached === null && cacheWrite === null) return null;
+  const canonical = normalizeProvider(row.provider || row.platform || row.model);
+  const c = cached ?? 0;
+  const w = cacheWrite ?? 0;
+  const cw = c + w;
+  let input;
+  if (rawInput !== null) {
+    let exclusive = false;
+    if (canonical === 'anthropic') {
+      if (total !== null && rawOutput !== null && cw <= rawInput && total === rawInput + rawOutput) exclusive = false;
+      else exclusive = true;
+    } else if (cw > rawInput) {
+      exclusive = true;
+    } else if (!canonical && total !== null && rawOutput !== null && cw > 0 && total === rawInput + cw + rawOutput) {
+      exclusive = true;
+    }
+    input = exclusive ? rawInput + cw : rawInput;
+  } else {
+    input = cw;
+  }
+  const output = rawOutput ?? 0;
+  return {
+    input,
+    output,
+    ...(cached !== null ? { cached } : {}),
+    ...(cacheWrite !== null && cacheWrite > 0 ? { cacheWrite } : {}),
+  };
+}
+
+function addTokenCounts(acc, part) {
+  if (!part) return;
+  acc.hasTokens = true;
+  acc.input += part.input || 0;
+  acc.output += part.output || 0;
+  if (part.cached != null) {
+    acc.hasCached = true;
+    acc.cached += part.cached;
+  }
+  if (part.cacheWrite != null && part.cacheWrite > 0) {
+    acc.hasCacheWrite = true;
+    acc.cacheWrite += part.cacheWrite;
+  }
+}
+
+function sumTokenList(list) {
+  const acc = { hasTokens: false, input: 0, output: 0, hasCached: false, cached: 0, hasCacheWrite: false, cacheWrite: 0 };
+  for (const part of list) addTokenCounts(acc, part);
+  if (!acc.hasTokens) return null;
+  return {
+    input: acc.input,
+    output: acc.output,
+    ...(acc.hasCached ? { cached: acc.cached } : {}),
+    ...(acc.hasCacheWrite && acc.cacheWrite > 0 ? { cacheWrite: acc.cacheWrite } : {}),
+  };
+}
+
+function readUsageLedgerSnapshot(root) {
+  const paths = usageLedgerPaths(root);
+  if (!paths.length) return null;
+  const key = path.resolve(root.trim());
+  const sig = usageLedgerSignature(key);
+  const hit = usageLedgerCache.get(key);
+  if (hit && hit.sig === sig) {
+    usageLedgerCache.delete(key);
+    usageLedgerCache.set(key, hit);
+    return hit.snapshot;
+  }
+
+  const rawByRunId = new Map();
+  const directSessionRows = [];
+  for (const file of paths) {
+    let raw;
+    try { raw = readFileSync(file, 'utf8'); } catch { continue; }
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let row;
+      try { row = JSON.parse(trimmed); } catch { continue; }
+      if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+
+      const role = cleaned(row.role).toLowerCase();
+      const runIdText = cleaned(row.runId);
+      if (runIdText && NUMERIC_RUN_ID_RE.test(runIdText)) {
+        const tokens = ledgerRowTokens(row);
+        if (tokens && (tokens.input > 0 || tokens.output > 0 || (tokens.cached ?? 0) > 0)) {
+          const runId = Number(runIdText);
+          let attemptsMap = rawByRunId.get(runId);
+          if (!attemptsMap) {
+            attemptsMap = new Map();
+            rawByRunId.set(runId, attemptsMap);
+          }
+          const attemptKey = nonNegInt(row.attempt) ? row.attempt : 'default';
+          let bucket = attemptsMap.get(attemptKey);
+          if (!bucket) {
+            bucket = { summary: [], detail: [] };
+            attemptsMap.set(attemptKey, bucket);
+          }
+          // console-acp-worker 写的无 role 行已是单轮汇总；与 scheduling-session 的 role=worker/hub 明细行分桶避免双算。
+          if (!role) bucket.summary.push(tokens);
+          else if (role === 'worker' || role === 'hub') bucket.detail.push(tokens);
+        }
+        continue;
+      }
+
+      if (role !== 'session' || runIdText) continue;
+      const sessionId = cleaned(row.sessionId);
+      if (!sessionId || row.ts == null) continue;
+      const sessionKind = cleaned(row.sessionKind).toLowerCase();
+      if (sessionKind && !DIRECT_SESSION_KINDS.has(sessionKind)) continue;
+      directSessionRows.push(row);
+    }
+  }
+
+  const byRunId = new Map();
+  for (const [runId, attemptsMap] of rawByRunId) {
+    const byAttempt = new Map();
+    const allAttemptTotals = [];
+    for (const [attemptKey, bucket] of attemptsMap) {
+      // 优先取带 role/provider/totalTokens 的明细行，避免无元数据的 worker 汇总行丢失 Anthropic 排他缓存语义；为空时回落汇总行。
+      const chosen = bucket.detail.length ? sumTokenList(bucket.detail) : sumTokenList(bucket.summary);
+      if (!chosen) continue;
+      allAttemptTotals.push(chosen);
+      if (typeof attemptKey === 'number') byAttempt.set(attemptKey, chosen);
+    }
+    const total = sumTokenList(allAttemptTotals);
+    if (total) byRunId.set(runId, { total, byAttempt });
+  }
+
+  const snapshot = { byRunId, directSessionRows };
+  usageLedgerCache.set(key, { sig, snapshot });
+  if (usageLedgerCache.size > 32) usageLedgerCache.delete(usageLedgerCache.keys().next().value);
+  return snapshot;
+}
+
+const hasTokenCounts = usage => Boolean(
+  usage && typeof usage === 'object' && !Array.isArray(usage)
+  && (isNum(usage.input) || isNum(usage.output)),
+);
+
+function backfillRunsFromLedger(runs, root) {
+  if (!root || !Array.isArray(runs) || !runs.length) return runs;
+  const snapshot = readUsageLedgerSnapshot(root);
+  if (!snapshot || !snapshot.byRunId.size) return runs;
+  let changed = false;
+  const out = runs.map(run => {
+    if (!run || typeof run !== 'object' || run.usageNoModel || hasTokenCounts(run.usage)) return run;
+    const id = Number(run.id);
+    if (!Number.isInteger(id)) return run;
+    const entry = snapshot.byRunId.get(id);
+    if (!entry) return run;
+    const tokens = (run.attemptIsolated && nonNegInt(run.attemptId) && entry.byAttempt.get(run.attemptId)) || entry.total;
+    if (!tokens || !(tokens.input > 0 || tokens.output > 0 || (tokens.cached ?? 0) > 0)) return run;
+    changed = true;
+    const prevUsage = run.usage && typeof run.usage === 'object' && !Array.isArray(run.usage) ? run.usage : {};
+    return {
+      ...run,
+      usage: {
+        ...prevUsage,
+        input: tokens.input,
+        output: tokens.output,
+        ...(tokens.cached != null ? { cached: tokens.cached } : {}),
+        ...(tokens.cacheWrite != null && tokens.cacheWrite > 0 ? { cacheWrite: tokens.cacheWrite } : {}),
+      },
+    };
+  });
+  return changed ? out : runs;
+}
+
+function resolveEffectiveNoModelAgents(config, noModelAgents) {
+  const base = noModelAgents instanceof Set || Array.isArray(noModelAgents)
+    ? new Set([...noModelAgents].map(cleaned).filter(Boolean))
+    : noModelAgentsOf(config);
+  for (const id of [...base]) {
+    if (!isNoModelAgentId(id, { noModelAgents: base })) base.delete(id);
+  }
+  return base;
+}
+
+function expandNoModelAgentsForRuns(runs, noModelAgents) {
+  const out = new Set();
+  if (noModelAgents instanceof Set || Array.isArray(noModelAgents)) {
+    for (const id of noModelAgents) {
+      const clean = cleaned(id);
+      if (clean && isNoModelAgentId(clean, { noModelAgents })) out.add(clean);
+    }
+  }
+  for (const run of Array.isArray(runs) ? runs : []) {
+    const agent = cleaned(run?.agent);
+    if (agent && isNoModelAgentId(agent, { noModelAgents: out })) out.add(agent);
+  }
+  return out;
+}
+
+function normalizeLedgerTimestamp(ts) {
+  if (typeof ts === 'number' && Number.isFinite(ts)) return new Date(ts).toISOString();
+  const ms = Date.parse(String(ts ?? ''));
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+async function resolveDirectSessionMeta(config, sessionIds) {
+  const byId = new Map();
+  if (config?.schedulingSessions && typeof config.schedulingSessions.list === 'function') {
+    try {
+      const active = await config.schedulingSessions.list();
+      for (const item of Array.isArray(active) ? active : []) {
+        const id = cleaned(item?.id);
+        if (!id || !sessionIds.has(id)) continue;
+        byId.set(id, { kind: cleaned(item.kind).toLowerCase(), project: cleaned(item.project) });
+      }
+    } catch { /* 内存会话不可读时回退存档 */ }
+  }
+  if (config?.root) {
+    const archiveDir = path.join(path.resolve(config.root), 'console-sessions');
+    for (const id of sessionIds) {
+      if (byId.has(id) || !SESSION_UUID_RE.test(id)) continue;
+      try {
+        const parsed = JSON.parse(readFileSync(path.join(archiveDir, `${id}.json`), 'utf8'));
+        byId.set(id, { kind: cleaned(parsed?.kind).toLowerCase(), project: cleaned(parsed?.project) });
+      } catch { /* 存档缺失或损坏时保留空归属，不影响总览计数 */ }
+    }
+  }
+  return byId;
+}
+
+async function collectTodayDirectSessionTurns({ config, dayKey, tz }) {
+  if (!config?.root) return [];
+  const snapshot = readUsageLedgerSnapshot(config.root);
+  if (!snapshot || !snapshot.directSessionRows.length) return [];
+  const todayRows = [];
+  const sessionIds = new Set();
+  for (const row of snapshot.directSessionRows) {
+    if (settlementDayKey(row.ts, tz) !== dayKey) continue;
+    todayRows.push(row);
+    sessionIds.add(cleaned(row.sessionId));
+  }
+  if (!todayRows.length) return [];
+
+  const metaById = await resolveDirectSessionMeta(config, sessionIds);
+  const turns = new Map();
+  for (const row of todayRows) {
+    const sessionId = cleaned(row.sessionId);
+    const meta = metaById.get(sessionId);
+    const sessionKind = cleaned(row.sessionKind).toLowerCase() || cleaned(meta?.kind).toLowerCase();
+    if (!DIRECT_SESSION_KINDS.has(sessionKind)) continue;
+    const turnId = cleaned(row.turnId) || cleaned(row.requestId) || `ts:${row.ts}`;
+    const key = `${sessionId}\0${turnId}`;
+    let acc = turns.get(key);
+    if (!acc) {
+      acc = {
+        sessionId,
+        turnId,
+        sessionKind,
+        ts: normalizeLedgerTimestamp(row.ts) || new Date().toISOString(),
+        input: 0,
+        output: 0,
+        cached: 0,
+        cacheWrite: 0,
+        hasTokens: false,
+        hasCached: false,
+        hasCacheWrite: false,
+        costUsd: null,
+        failedState: null,
+      };
+      turns.set(key, acc);
+    }
+    const isoTs = normalizeLedgerTimestamp(row.ts);
+    if (isoTs && isoTs > acc.ts) acc.ts = isoTs;
+    addTokenCounts(acc, ledgerRowTokens(row));
+    const costSource = cleaned(row.costSource).toLowerCase();
+    if (isNum(row.costUsd) && row.costUsd >= 0 && costSource !== 'unpriced' && costSource !== 'none') {
+      acc.costUsd = (acc.costUsd ?? 0) + row.costUsd;
+    }
+    const outcome = cleaned(row.outcome).toLowerCase();
+    if (FAILED_OR_CANCELLED_STATES.has(outcome)) acc.failedState = outcome;
+  }
+
+  const out = [];
+  for (const turn of turns.values()) {
+    const sb = sessionBilling({ root: config.root, sessionId: turn.sessionId });
+    let billing;
+    let cost = null;
+    if (sb.mode === 'subscription') {
+      billing = { subscription: 1 };
+    } else if (turn.costUsd !== null) {
+      cost = turn.costUsd;
+      billing = { priced: 1 };
+    } else {
+      billing = sb.billing;
+    }
+    const rawProject = cleaned(metaById.get(turn.sessionId)?.project);
+    const project = rawProject ? normalizeProjectRoot(rawProject) : null;
+    const usage = {
+      ...(turn.hasTokens ? {
+        input: turn.input,
+        output: turn.output,
+        ...(turn.hasCached ? { cached: turn.cached } : {}),
+        ...(turn.hasCacheWrite && turn.cacheWrite > 0 ? { cacheWrite: turn.cacheWrite } : {}),
+      } : {}),
+      ...(cost !== null ? { cost } : {}),
+      billing,
+    };
+    const record = {
+      source: 'direct-session',
+      sessionId: turn.sessionId,
+      turnId: turn.turnId,
+      sessionKind: turn.sessionKind,
+      state: turn.failedState || 'done',
+      createdAt: turn.ts,
+      claimedAt: turn.ts,
+      finishedAt: turn.ts,
+      ...(project ? { project } : {}),
+      usage,
+    };
+    if (isSettledUsageRun(record)) out.push(record);
+  }
+  return out;
+}
 
 const SETTLED_PROJECTION_MAX = 30000;
 const FRONT_FILE_VERIFY_LIMIT = 64;
@@ -390,8 +740,9 @@ function projectRunsWithCache({
 }) {
   const list = Array.isArray(runs) ? runs : [];
   if (!list.length) return [];
+  const effectiveNoModel = expandNoModelAgentsForRuns(list, noModelAgents);
   const store = getProjectionStore(config);
-  if (!store) return attachOfficialCostToRuns({ root, homeDir, noModelAgents, index, runs: list });
+  if (!store) return attachOfficialCostToRuns({ root, homeDir, noModelAgents: effectiveNoModel, index, runs: list });
 
   const verifySet = new Set(verifyKeys || []);
   if (rollingLimit > 0 && root) {
@@ -424,7 +775,7 @@ function projectRunsWithCache({
       continue;
     }
     const dirs = root ? (index.get(Number(run.id)) || []) : [];
-    const rStamp = buildRunStamp(run, Boolean(noModelAgents?.has(run.agent)), homeDir, dirs);
+    const rStamp = buildRunStamp(run, effectiveNoModel.has(cleaned(run.agent)), homeDir, dirs);
     const cached = store.entries.get(cacheKey);
     if (!cached || cached.runStamp !== rStamp) {
       misses.push({ index: i, run, cacheKey, rStamp, dirs, fStamp: undefined });
@@ -455,7 +806,7 @@ function projectRunsWithCache({
     const projectedMisses = attachOfficialCostToRuns({
       root,
       homeDir,
-      noModelAgents,
+      noModelAgents: effectiveNoModel,
       index,
       runs: misses.map(item => item.run),
     });
@@ -615,8 +966,9 @@ async function localStartId(readRuns, nowMs) {
   return typeof readRuns.idBefore === 'function' ? readRuns.idBefore(new Date(nowMs - LOCAL_LOOKBACK_MS).toISOString()) : 0;
 }
 
-export function projectUsageRuns({ config, front, today, noModelAgents, referenceNowMs }) {
+export function projectUsageRuns({ config, front, today, noModelAgents = null, referenceNowMs }) {
   const index = cachedAttemptIndex(config?.root);
+  const effectiveNoModel = resolveEffectiveNoModelAgents(config, noModelAgents);
   const scanId = nextScanSeq++;
   const verifyKeys = new Set();
   for (const run of front) {
@@ -625,16 +977,16 @@ export function projectUsageRuns({ config, front, today, noModelAgents, referenc
     const key = hubRunSettlementKey(run);
     if (key) verifyKeys.add(key);
   }
-  const context = { config, root: config?.root, noModelAgents, index, verifyKeys, scanId, referenceNowMs };
-  const frontRuns = projectRunsWithCache({
+  const context = { config, root: config?.root, noModelAgents: effectiveNoModel, index, verifyKeys, scanId, referenceNowMs };
+  const frontRuns = backfillRunsFromLedger(projectRunsWithCache({
     ...context,
     runs: attachActualModels({ root: config?.root, runs: front }),
-  });
-  const todayRuns = today === null ? [] : dedupeHubRuns(projectRunsWithCache({
+  }), config?.root);
+  const todayRuns = today === null ? [] : dedupeHubRuns(backfillRunsFromLedger(projectRunsWithCache({
     ...context,
     runs: today,
     rollingLimit: ROLLING_FILE_VERIFY_LIMIT,
-  })).filter(isSettledUsageRun);
+  }), config?.root)).filter(isSettledUsageRun);
   return { frontRuns, todayRuns };
 }
 
@@ -648,10 +1000,11 @@ export function projectChainBilling({ config, runs, reconcile, noModelAgents, in
   });
 }
 
-export async function settleTodayHubRuns({ config, frontState = null, now = null, timeZone = null, noModelAgents = new Set() } = {}) {
+export async function settleTodayHubRuns({ config, frontState = null, now = null, timeZone = null, noModelAgents = null } = {}) {
   const referenceNow = now instanceof Date ? now : (typeof config?.usageNow === 'function' ? config.usageNow() : new Date());
   const tz = resolveUsageTimeZone(timeZone || config?.timeZone || config?.timezone);
   const dayKey = settlementDayKey(referenceNow, tz);
+  const effectiveNoModel = resolveEffectiveNoModelAgents(config, noModelAgents);
 
   if (!frontState && config && typeof config === 'object') {
     const shared = inFlightSettlement.get(config)?.get(tz);
@@ -755,10 +1108,13 @@ export async function settleTodayHubRuns({ config, frontState = null, now = null
     const front = Array.isArray(state?.runs) ? state.runs : [];
     const today = incomplete ? null : dedupeHubRuns([...Object.values(ledger.runs), ...front])
       .filter(run => !isRunActive(run) && settlementDayKey(run.finishedAt || run.createdAt, tz) === dayKey);
-    const input = { front, today, noModelAgents, referenceNowMs: referenceNow.getTime() };
+    const input = { front, today, noModelAgents: effectiveNoModel, referenceNowMs: referenceNow.getTime() };
     const projection = config?.usageProjector
       ? await config.usageProjector.project(input)
       : projectUsageRuns({ ...input, config });
+    const directSessionTurns = incomplete ? [] : await collectTodayDirectSessionTurns({ config, dayKey, tz });
+    const directSessionDoneToday = directSessionTurns.filter(turn => ['done', 'nothing'].includes(turn?.state)).length;
+    const mergedTodayRuns = incomplete ? [] : dedupeHubRuns([...projection.todayRuns, ...directSessionTurns]);
     let maxKnownRunId = Number.isInteger(ledger.coveredUpToId) ? ledger.coveredUpToId : 0;
     for (const run of front) {
       const id = Number(run?.id);
@@ -772,11 +1128,24 @@ export async function settleTodayHubRuns({ config, frontState = null, now = null
       (!hasLocalUsageRuns && Boolean(state?.hasMore))
       || (Number.isInteger(state?.totals?.doneToday) && state.totals.doneToday > maxKnownRunId)
     );
-    const todayCompletionRuns = today === null || syntheticTotalsOnly ? null : today;
+    const todayCompletionRuns = today === null || syntheticTotalsOnly
+      ? null
+      : dedupeHubRuns([...today, ...directSessionTurns]);
     const doneToday = todayCompletionRuns === null
       ? null
       : todayCompletionRuns.filter(run => ['done', 'nothing'].includes(run?.state)).length;
-    return { state, ...projection, doneToday, todayCompletionRuns, incomplete, backfillPending, now: referenceNow, timeZone: tz };
+    return {
+      state,
+      frontRuns: projection.frontRuns,
+      todayRuns: mergedTodayRuns,
+      doneToday,
+      directSessionDoneToday,
+      todayCompletionRuns,
+      incomplete,
+      backfillPending,
+      now: referenceNow,
+      timeZone: tz,
+    };
   };
 
   if (!frontState && config && typeof config === 'object') {
@@ -793,17 +1162,18 @@ export async function settleTodayHubRuns({ config, frontState = null, now = null
 }
 
 // 快照每轮预计算入口：复用已读到的中台首页 state 结算今日用量并汇总 spending，避免 /api/state 按请求重复计算。
-export async function computeTodayOverview({ config, state, now = null, timeZone = null, noModelAgents = new Set() } = {}) {
-  const settled = await settleTodayHubRuns({ config, frontState: state, now, timeZone, noModelAgents });
+export async function computeTodayOverview({ config, state, now = null, timeZone = null, noModelAgents = null } = {}) {
+  const effectiveNoModel = resolveEffectiveNoModelAgents(config, noModelAgents);
+  const settled = await settleTodayHubRuns({ config, frontState: state, now, timeZone, noModelAgents: effectiveNoModel });
   const spending = summarizeTodaySpending(state, settled.todayRuns, {
     incomplete: settled.incomplete,
     backfillPending: settled.backfillPending,
-    noModelAgents,
+    noModelAgents: effectiveNoModel,
   });
   return { ...settled, spending };
 }
 
-export function summarizeTodaySpending(state, todayRuns = [], { incomplete = false, backfillPending = false, noModelAgents = new Set() } = {}) {
+export function summarizeTodaySpending(state, todayRuns = [], { incomplete = false, backfillPending = false, noModelAgents = null } = {}) {
   if (incomplete) {
     return {
       ...(state?.spending || {}),
@@ -823,9 +1193,11 @@ export function summarizeTodaySpending(state, todayRuns = [], { incomplete = fal
 
   for (const run of settled) {
     rounds += 1;
-    if (!run?.usageNoModel) modelRounds += 1;
     const usage = run?.usage;
-    addBilling(summary, usage?.billing);
+    const isNoModel = Boolean(run?.usageNoModel)
+      || (isNoModelAgentId(run?.agent, { noModelAgents }) && !hasMeasuredUsage(usage) && !usage?.billing);
+    if (!isNoModel) modelRounds += 1;
+    if (!isNoModel || hasMeasuredUsage(usage)) addBilling(summary, usage?.billing);
     if (isNum(usage?.input)) input += usage.input;
     if (isNum(usage?.output)) output += usage.output;
     if (isNum(usage?.cost)) cost = (cost ?? 0) + usage.cost;
@@ -834,13 +1206,13 @@ export function summarizeTodaySpending(state, todayRuns = [], { incomplete = fal
       officialCostRounds += 1;
     }
     const counts = usage?.billing;
-    const exempt = Boolean(run?.usageNoModel) || Boolean(counts?.subscription && !counts.unknown && !counts.unavailable && !counts.priced);
+    const exempt = isNoModel || Boolean(counts?.subscription && !counts.unknown && !counts.unavailable && !counts.priced);
     if (!exempt && !isNum(usage?.cost) && !isNum(usage?.officialCost?.amount)) missingCost += 1;
   }
 
   const hubToday = state?.spending?.today;
   const rawStateRuns = Array.isArray(state?.runs) ? state.runs : [];
-  const stateHasModelRuns = rawStateRuns.some(run => run && !run.usageNoModel && !noModelAgents.has(run.agent));
+  const stateHasModelRuns = rawStateRuns.some(run => run && !run.usageNoModel && !isNoModelAgentId(run.agent, { noModelAgents }));
   // 兼容仅预置静态 spending.today 且无任何模型轮次的合成测试快照（如空 runs 单测或全 command 假快照）。
   if (!backfillPending && modelRounds === 0 && !summary.billing && !stateHasModelRuns) {
     if (rawStateRuns.length === 0 && rounds === 0) return state?.spending;

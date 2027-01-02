@@ -1359,3 +1359,353 @@ test('前端界面改动范围守卫：public/ 与 mobile/ 仅允许已确认合
     .filter(file => !allowed.has(file));
   assert.deepEqual(unexpected, [], `严禁触碰时区合同外的 public/ 或 mobile/ 文件，实测越界：\n${unexpected.join('\n')}`);
 });
+
+test('#1641 无模型脚本零误报：usage-settlement 消费 noModelAgentsOf 自动标 usageNoModel=true，且不误杀 opt-chain-stage-*', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'settlement-nomodel-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'workspace', 'nomodel-proj');
+  mkdirSync(path.join(project, '.git'), { recursive: true });
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: {
+      'custom-script': { name: '自定义脚本', use: 'command' },
+      'opt-chain-stage-1': { name: '优化编排阶段', use: 'command' },
+      claude: { name: 'Claude', use: 'claude', model: 'claude-sonnet-5-5' },
+    },
+    rules: [
+      { name: 'script-rule', cwd: project, to: 'custom-script', when: { cron: '*/5 * * * *' }, prompt: 'run' },
+      { name: 'opt-rule', cwd: project, to: 'opt-chain-stage-1', when: { cron: '*/5 * * * *' }, prompt: 'opt' },
+      { name: 'model-rule', cwd: project, to: 'claude', when: { cron: '*/5 * * * *' }, prompt: 'dev' },
+    ],
+  }));
+
+  const now = new Date('2026-12-12T06:00:00Z');
+  const ts = '2026-12-12T04:00:00Z';
+  const { store: hubStore, handler } = makePagedHub({ pageSize: 10 });
+  hubStore.runs = [
+    { id: 1, rule: 'script-rule', agent: 'dag-stall-scan', state: 'done', attempts: 1, createdAt: ts, claimedAt: ts, finishedAt: ts, usage: null },
+    { id: 2, rule: 'script-rule', agent: 'pr-dispatch-router-abcdef12', state: 'done', attempts: 1, createdAt: ts, claimedAt: ts, finishedAt: ts, usage: null },
+    { id: 3, rule: 'script-rule', agent: 'custom-script', state: 'done', attempts: 1, createdAt: ts, claimedAt: ts, finishedAt: ts, usage: null },
+    { id: 4, rule: 'opt-rule', agent: 'opt-chain-stage-1', state: 'done', attempts: 1, createdAt: ts, claimedAt: ts, finishedAt: ts, usage: null },
+    { id: 5, rule: 'model-rule', agent: 'claude', state: 'done', attempts: 1, createdAt: ts, claimedAt: ts, finishedAt: ts, usage: { input: 1000, output: 200, cost: 0.12 } },
+  ];
+  const dir5 = path.join(root, 'worker', 'runs', '5-1');
+  mkdirSync(dir5, { recursive: true });
+  writeFileSync(path.join(dir5, 'billing-snapshot.json'), JSON.stringify({ platform: 'claude', mode: 'pay-as-you-go' }));
+
+  const hub = await fakeHub(handler);
+  t.after(() => close(hub.server));
+
+  // 1) 直接调用 settleTodayHubRuns 且不手传 noModelAgents，应自动消费 noModelAgentsOf 与内置模式。
+  const settled = await settleTodayHubRuns({
+    config: { hubUrl: hub.url, root, rulesFile, usageRuns: localUsageRuns(hubStore), usageNow: () => now, timeZone: 'Asia/Shanghai' },
+    now,
+  });
+  const byId = new Map(settled.todayRuns.map(r => [r.id, r]));
+  assert.equal(byId.get(1).usageNoModel, true, '内置无模型脚本 dag-stall-scan 自动标 usageNoModel=true');
+  assert.equal(byId.get(2).usageNoModel, true, '模式匹配无模型脚本 pr-dispatch-router-* 自动标 usageNoModel=true');
+  assert.equal(byId.get(3).usageNoModel, true, 'rules.json use=command 执行者自动标 usageNoModel=true');
+  assert.notEqual(byId.get(4).usageNoModel, true, '真实调模型的 opt-chain-stage-* 绝不误杀为 usageNoModel=true');
+
+  // 2) 通过 /api/state 与 /api/project-usage 验证零误报。
+  const server = createConsoleServer({
+    hubUrl: hub.url,
+    usageRuns: localUsageRuns(hubStore),
+    ownerKey: 'secret-owner',
+    host: '127.0.0.1',
+    root,
+    rulesFile,
+    hubSnapshot: false,
+    usageNow: () => now,
+    timeZone: 'Asia/Shanghai',
+  }, false);
+  const url = await listen(server);
+  t.after(() => close(server));
+
+  const [stateBody, projBody] = await Promise.all([
+    fetch(`${url}/api/state`).then(r => r.json()),
+    fetch(`${url}/api/project-usage`).then(r => r.json()),
+  ]);
+  assert.equal(stateBody.spending.today.missingCost, 1, '仅 opt-chain-stage-1 缺费用计 1 轮，3 个无模型脚本零误报');
+  assert.equal(stateBody.spending.today.billing.unknown, 1, '仅 opt-chain-stage-1 记 1 轮 unknown，无模型脚本不污染 billing');
+  const proj = projBody.projects.find(p => p.name === 'nomodel-proj');
+  assert.equal(proj.today.billing.unknown, 1, '项目今日同样不受无模型脚本污染');
+});
+
+test('#1641 双文件旁车按 runId 反补缺失 Hub Token（兼容 .1 备份与防 worker+session 双算，包月标套餐内不做官价折算）', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'settlement-backfill-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'workspace', 'backfill-proj');
+  mkdirSync(path.join(project, '.git'), { recursive: true });
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: {
+      workbuddy: { name: 'WorkBuddy', use: 'acp' },
+      claude: { name: 'Claude', use: 'claude', model: 'claude-sonnet-5-5' },
+    },
+    rules: [
+      { name: 'wb-dev', cwd: project, to: 'workbuddy', when: { cron: '*/15 * * * *' }, prompt: 'dev' },
+      { name: 'cl-dev', cwd: project, to: 'claude', when: { cron: '*/15 * * * *' }, prompt: 'dev' },
+    ],
+  }));
+
+  const now = new Date('2026-12-12T06:00:00Z');
+  const ts = '2026-12-12T04:00:00Z';
+
+  // .1 轮转备份含 run #501（WorkBuddy 缺 Hub usage）与 #505（包月套餐 Claude 缺 Hub usage）
+  writeFileSync(path.join(root, 'usage-requests.jsonl.1'), [
+    JSON.stringify({ ts, runId: '501', attempt: 1, platform: 'workbuddy', provider: 'workbuddy', inputTokens: 1200, cacheReadTokens: 300, outputTokens: 200, costUsd: null }),
+    JSON.stringify({ ts, runId: '505', attempt: 1, role: 'worker', platform: 'claude', provider: 'anthropic', inputTokens: 400, cacheReadTokens: 1000, cacheWriteTokens: 100, outputTokens: 150, totalTokens: 1650, costUsd: null }),
+  ].join('\n') + '\n');
+
+  // 活跃文件含 run #502（同时存在 worker 汇总行 !role 与 role=worker 明细行，不得双算）、#503（failed 烧了 Token）、#504（Hub 已有 Token 不覆盖）
+  writeFileSync(path.join(root, 'usage-requests.jsonl'), [
+    JSON.stringify({ ts, runId: '502', attempt: 1, role: 'worker', platform: 'claude', provider: 'anthropic', inputTokens: 100, cacheReadTokens: 2000, cacheWriteTokens: 400, outputTokens: 25, totalTokens: 2525, costUsd: null }),
+    JSON.stringify({ ts, runId: '502', attempt: 1, inputTokens: 2500, cacheReadTokens: 2000, cacheWriteTokens: 400, outputTokens: 25, costUsd: null }),
+    JSON.stringify({ ts, runId: '503', attempt: 1, role: 'worker', platform: 'workbuddy', provider: 'workbuddy', outcome: 'failed', inputTokens: 600, outputTokens: 50, costUsd: null }),
+    JSON.stringify({ ts, runId: '504', attempt: 1, inputTokens: 9999, outputTokens: 999, costUsd: null }),
+  ].join('\n') + '\n');
+
+  // #505 为包月套餐（有 billing-snapshot.json mode=subscription）
+  const dir505 = path.join(root, 'worker', 'runs', '505-1');
+  mkdirSync(dir505, { recursive: true });
+  writeFileSync(path.join(dir505, 'billing-snapshot.json'), JSON.stringify({ platform: 'claude', mode: 'subscription' }));
+
+  const { store: hubStore, handler } = makePagedHub({ pageSize: 10 });
+  hubStore.runs = [
+    { id: 501, rule: 'wb-dev', agent: 'workbuddy', state: 'done', attempts: 1, createdAt: ts, claimedAt: ts, finishedAt: ts, usage: null },
+    { id: 502, rule: 'cl-dev', agent: 'claude', state: 'done', attempts: 1, createdAt: ts, claimedAt: ts, finishedAt: ts, usage: null },
+    { id: 503, rule: 'wb-dev', agent: 'workbuddy', state: 'failed', attempts: 1, createdAt: ts, claimedAt: ts, finishedAt: ts, usage: null },
+    { id: 504, rule: 'cl-dev', agent: 'claude', state: 'done', attempts: 1, createdAt: ts, claimedAt: ts, finishedAt: ts, usage: { input: 300, output: 50, cost: 0.05 } },
+    { id: 505, rule: 'cl-dev', agent: 'claude', state: 'done', attempts: 1, createdAt: ts, claimedAt: ts, finishedAt: ts, usage: null },
+  ];
+
+  const hub = await fakeHub(handler);
+  const server = createConsoleServer({
+    hubUrl: hub.url,
+    usageRuns: localUsageRuns(hubStore),
+    ownerKey: 'secret-owner',
+    host: '127.0.0.1',
+    root,
+    rulesFile,
+    hubSnapshot: false,
+    usageNow: () => now,
+    timeZone: 'Asia/Shanghai',
+  }, false);
+  const url = await listen(server);
+  t.after(async () => { await close(server); await close(hub.server); });
+
+  const [stateBody, projBody] = await Promise.all([
+    fetch(`${url}/api/state`).then(r => r.json()),
+    fetch(`${url}/api/project-usage`).then(r => r.json()),
+  ]);
+
+  // 期望 Token：#501 (1200+200=1400) + #502 (2500+25=2525，不双算) + #503 (600+50=650) + #504 (300+50=350，保持 Hub 原值) + #505 (1500+150=1650) = 6575
+  assert.equal(stateBody.spending.today.tokens, 6575, `双文件按 runId 反补 Token 必须精准为 6575：${JSON.stringify(stateBody.spending.today)}`);
+  assert.equal(stateBody.spending.today.rounds, 5);
+  assert.ok(Math.abs(stateBody.spending.today.cost - 0.05) < 1e-9, '反补绝不编造费用或假 $0，只保留 #504 实报 $0.05');
+  assert.equal(stateBody.spending.today.officialCost, undefined, '包月套餐 #505 绝不做官价折算');
+  assert.equal(stateBody.spending.today.billing.subscription, 1);
+
+  const run505 = stateBody.runs.find(r => r.id === 505);
+  assert.equal(run505.usage.input, 1500);
+  assert.equal(run505.usage.output, 150);
+  assert.deepEqual(run505.usage.billing, { subscription: 1 });
+  assert.equal(run505.usage.officialCost, undefined);
+
+  const proj = projBody.projects.find(p => p.name === 'backfill-proj');
+  assert.equal(proj.today.tokens, 6575);
+  assert.ok(Math.abs(proj.today.cost - 0.05) < 1e-9);
+  assert.equal(proj.today.officialCost, null);
+  assert.equal(proj.today.billing.subscription, 1);
+  assert.equal(proj.doneToday, 4, 'failed 轮次 #503 计入 Token/spending 但不计入 doneToday');
+});
+
+test('#1641 回归：旁车反补优先采用 role=worker 明细行避免无元数据汇总行漏计 Claude 排他缓存，明细为空时回落汇总行', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'settlement-backfill-detail-priority-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'workspace', 'claude-backfill-proj');
+  mkdirSync(path.join(project, '.git'), { recursive: true });
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: {
+      claude: { name: 'Claude', use: 'claude', model: 'claude-sonnet-5-5' },
+    },
+    rules: [
+      { name: 'cl-dev', cwd: project, to: 'claude', when: { cron: '*/15 * * * *' }, prompt: 'dev' },
+    ],
+  }));
+
+  const now = new Date('2026-12-12T06:00:00Z');
+  const ts = '2026-12-12T04:00:00Z';
+
+  // #601：复现审阅 P1——Claude 缺失 Hub usage 且 cacheRead+cacheWrite (2000) <= inputTokens (5000)，
+  //       同时存在 scheduling-session 的 role=worker 明细行与 console-acp-worker 无 role/provider/totalTokens 汇总行；
+  //       必须优先取明细行算出 input=5000+1500+500=7000、output=200（总计 7200，而非漏计缓存的 5200）。
+  // #602：同轮多条 role=worker 明细行 + 无 role 汇总行，明细逐条按 Anthropic 排他缓存求和且不与汇总行双算。
+  // #603：role=worker 仅有无 token 结局行、无 role 汇总行含实测 token 时，bucket.detail 为空应回落 bucket.summary。
+  writeFileSync(path.join(root, 'usage-requests.jsonl'), [
+    JSON.stringify({ ts, runId: '601', attempt: 1, role: 'worker', platform: 'claude', provider: 'anthropic', inputTokens: 5000, cacheReadTokens: 1500, cacheWriteTokens: 500, outputTokens: 200, totalTokens: 7200, costUsd: null }),
+    JSON.stringify({ ts, runId: '601', attempt: 1, inputTokens: 5000, cacheReadTokens: 1500, cacheWriteTokens: 500, outputTokens: 200, costUsd: null }),
+    JSON.stringify({ ts, runId: '602', attempt: 1, role: 'worker', platform: 'claude', provider: 'anthropic', inputTokens: 3000, cacheReadTokens: 800, cacheWriteTokens: 200, outputTokens: 100, totalTokens: 4100, costUsd: null }),
+    JSON.stringify({ ts, runId: '602', attempt: 1, role: 'worker', platform: 'claude', provider: 'anthropic', inputTokens: 2000, cacheReadTokens: 600, cacheWriteTokens: 400, outputTokens: 50, totalTokens: 3050, costUsd: null }),
+    JSON.stringify({ ts, runId: '602', attempt: 1, inputTokens: 5000, cacheReadTokens: 1400, cacheWriteTokens: 600, outputTokens: 150, costUsd: null }),
+    JSON.stringify({ ts, runId: '603', attempt: 1, role: 'worker', platform: 'claude', provider: 'anthropic', outcome: 'ok', costUsd: null }),
+    JSON.stringify({ ts, runId: '603', attempt: 1, inputTokens: 900, outputTokens: 100, costUsd: null }),
+  ].join('\n') + '\n');
+
+  const { store: hubStore, handler } = makePagedHub({ pageSize: 10 });
+  hubStore.runs = [
+    { id: 601, rule: 'cl-dev', agent: 'claude', state: 'done', attempts: 1, createdAt: ts, claimedAt: ts, finishedAt: ts, usage: null },
+    { id: 602, rule: 'cl-dev', agent: 'claude', state: 'done', attempts: 1, createdAt: ts, claimedAt: ts, finishedAt: ts, usage: null },
+    { id: 603, rule: 'cl-dev', agent: 'claude', state: 'done', attempts: 1, createdAt: ts, claimedAt: ts, finishedAt: ts, usage: null },
+  ];
+
+  const hub = await fakeHub(handler);
+  t.after(() => close(hub.server));
+
+  const settled = await settleTodayHubRuns({
+    config: { hubUrl: hub.url, root, rulesFile, usageRuns: localUsageRuns(hubStore), usageNow: () => now, timeZone: 'Asia/Shanghai' },
+    now,
+  });
+  const byId = new Map(settled.todayRuns.map(r => [r.id, r]));
+
+  assert.equal(byId.get(601).usage.input, 7000, '优先取 role=worker 明细行，不得漏计 cacheRead+cacheWrite=2000');
+  assert.equal(byId.get(601).usage.output, 200);
+  assert.equal(byId.get(601).usage.cached, 1500);
+  assert.equal(byId.get(601).usage.cacheWrite, 500);
+
+  assert.equal(byId.get(602).usage.input, 7000, '多条 role=worker 明细行累加 (3000+1000)+(2000+1000)=7000 且不与汇总行双算');
+  assert.equal(byId.get(602).usage.output, 150);
+  assert.equal(byId.get(602).usage.cached, 1400);
+  assert.equal(byId.get(602).usage.cacheWrite, 600);
+
+  assert.equal(byId.get(603).usage.input, 900, '明细无 token 时必须回落无 role 汇总行');
+  assert.equal(byId.get(603).usage.output, 100);
+});
+
+test('#1641 直连普通/设计会话并入今日总账与默认主机时区 doneToday，同轮多请求合并去重、排除 hub/worker/含 runId/scheduling、跨日隔离', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'settlement-direct-sessions-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const projectMain = path.join(root, 'workspace', 'direct-app');
+  const projectLink = path.join(root, 'links', 'direct-app-link');
+  mkdirSync(path.join(projectMain, '.git'), { recursive: true });
+  mkdirSync(path.dirname(projectLink), { recursive: true });
+  symlinkSync(projectMain, projectLink);
+
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: { claude: { name: 'Claude', use: 'claude', model: 'claude-sonnet-5-5' } },
+    rules: [{ name: 'app-dev', cwd: projectMain, to: 'claude', when: { cron: '*/15 * * * *' }, prompt: 'dev' }],
+  }));
+
+  const normalId = '11111111-1111-4111-8111-111111111111';
+  const designId = '22222222-2222-4222-8222-222222222222';
+  const schedId = '33333333-3333-4333-8333-333333333333';
+  const turnNormal = 'turn-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const turnDesign = 'turn-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const turnYesterday = 'turn-cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const turnEarlyTz = 'turn-dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+
+  // 存档设计会话（使用软链路径验证 normalizeProjectRoot 归并到同一项目）与调度会话（应被排除）
+  mkdirSync(path.join(root, 'console-sessions'), { recursive: true });
+  writeFileSync(path.join(root, 'console-sessions', `${designId}.json`), JSON.stringify({
+    version: 1, id: designId, kind: 'design', project: projectLink, messages: [], createdAt: '2026-12-12T01:00:00Z', updatedAt: '2026-12-12T04:00:00Z',
+  }));
+  writeFileSync(path.join(root, 'console-sessions', `${schedId}.json`), JSON.stringify({
+    version: 1, id: schedId, kind: 'scheduling', project: projectMain, messages: [], createdAt: '2026-12-12T01:00:00Z', updatedAt: '2026-12-12T04:00:00Z',
+  }));
+
+  // 计费快照：normal 为包月套餐（不做官价折算），design 为按量付费
+  mkdirSync(path.join(root, 'console-billing', normalId), { recursive: true });
+  writeFileSync(path.join(root, 'console-billing', normalId, 'billing-snapshot.json'), JSON.stringify({ platform: 'claude', mode: 'subscription' }));
+  mkdirSync(path.join(root, 'console-billing', designId), { recursive: true });
+  writeFileSync(path.join(root, 'console-billing', designId, 'billing-snapshot.json'), JSON.stringify({ platform: 'antigravity', mode: 'pay-as-you-go' }));
+
+  // 参考时刻：2026-12-12T12:00:00Z（UTC 与 Asia/Shanghai 均为 12-12；America/Los_Angeles 为 12-12 04:00，01:00Z 是 LA 昨日 12-11 17:00）
+  const now = new Date('2026-12-12T12:00:00Z');
+  const todayBothTz = '2026-12-12T09:00:00Z';
+  const todayUtcYesterdayLa = '2026-12-12T01:00:00Z';
+  const yesterdayAll = '2026-12-10T10:00:00Z';
+
+  // .1 轮转备份放入 normal 同轮第 1 条 SDK 请求 + 昨日记录 + 被排除的 hub/worker/含 runId 记录
+  writeFileSync(path.join(root, 'usage-requests.jsonl.1'), [
+    JSON.stringify({ ts: todayBothTz, role: 'session', sessionKind: 'normal', sessionId: normalId, turnId: turnNormal, provider: 'anthropic', platform: 'claude', outcome: 'completed', inputTokens: 1000, cacheReadTokens: 200, cacheWriteTokens: 0, outputTokens: 100, totalTokens: 1300, costUsd: null }),
+    JSON.stringify({ ts: yesterdayAll, role: 'session', sessionKind: 'normal', sessionId: normalId, turnId: turnYesterday, provider: 'anthropic', platform: 'claude', outcome: 'completed', inputTokens: 9000, outputTokens: 900, costUsd: null }),
+    JSON.stringify({ ts: todayBothTz, role: 'hub', sessionId: normalId, turnId: 'turn-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', inputTokens: 5000, outputTokens: 500, costUsd: 1.5 }),
+    JSON.stringify({ ts: todayBothTz, role: 'worker', sessionId: normalId, turnId: 'turn-ffffffff-ffff-4fff-8fff-ffffffffffff', inputTokens: 5000, outputTokens: 500, costUsd: 1.5 }),
+    JSON.stringify({ ts: todayBothTz, role: 'session', sessionKind: 'normal', sessionId: normalId, turnId: 'turn-99999999-9999-4999-8999-999999999999', runId: '10', inputTokens: 5000, outputTokens: 500, costUsd: 1.5 }),
+  ].join('\n') + '\n');
+
+  // 活跃文件放入 normal 同轮第 2 条 SDK 请求（跨文件合并为 1 轮！）+ design 1 轮 + 早间 UTC/上海同日(LA 昨日) 1 轮 + scheduling（应排除）
+  writeFileSync(path.join(root, 'usage-requests.jsonl'), [
+    JSON.stringify({ ts: todayBothTz, role: 'session', sessionKind: 'normal', sessionId: normalId, turnId: turnNormal, provider: 'anthropic', platform: 'claude', outcome: 'completed', inputTokens: 500, cacheReadTokens: 100, cacheWriteTokens: 0, outputTokens: 50, totalTokens: 650, costUsd: null }),
+    JSON.stringify({ ts: todayBothTz, role: 'session', sessionKind: 'design', sessionId: designId, turnId: turnDesign, platform: 'antigravity', outcome: 'completed', inputTokens: 2000, cacheReadTokens: 400, outputTokens: 250, costUsd: 0.18, costSource: 'reported' }),
+    JSON.stringify({ ts: todayUtcYesterdayLa, role: 'session', sessionKind: 'design', sessionId: designId, turnId: turnEarlyTz, platform: 'antigravity', outcome: 'completed', inputTokens: 400, outputTokens: 100, costUsd: 0.04, costSource: 'reported' }),
+    JSON.stringify({ ts: todayBothTz, role: 'session', sessionId: schedId, platform: 'antigravity', outcome: 'completed', inputTokens: 7000, outputTokens: 700, costUsd: 2.0 }),
+  ].join('\n') + '\n');
+
+  const { store: hubStore, handler } = makePagedHub({ pageSize: 10 });
+  hubStore.runs = [
+    { id: 10, rule: 'app-dev', agent: 'claude', state: 'done', attempts: 1, createdAt: todayBothTz, claimedAt: todayBothTz, finishedAt: todayBothTz, usage: { input: 100, output: 20, cost: 0.10 } },
+  ];
+  const dir10 = path.join(root, 'worker', 'runs', '10-1');
+  mkdirSync(dir10, { recursive: true });
+  writeFileSync(path.join(dir10, 'billing-snapshot.json'), JSON.stringify({ platform: 'claude', mode: 'pay-as-you-go' }));
+
+  const hub = await fakeHub(handler);
+  // normalId 只存在于内存会话列表（未落存档），验证内存会话项目归属路径
+  const memorySessions = {
+    async list() { return [{ id: normalId, kind: 'normal', project: projectMain }]; },
+    async listArchived() { return []; },
+    dispose() {},
+  };
+  const server = createConsoleServer({
+    hubUrl: hub.url,
+    usageRuns: localUsageRuns(hubStore),
+    ownerKey: 'secret-owner',
+    host: '127.0.0.1',
+    root,
+    rulesFile,
+    hubSnapshot: false,
+    usageNow: () => now,
+    timeZone: 'Asia/Shanghai',
+  }, memorySessions);
+  const url = await listen(server);
+  t.after(async () => { await close(server); await close(hub.server); });
+
+  // 1) 默认主机时区路径（不传 timeZone 参数）：Hub 1 轮 + normal 1 轮 + design 2 轮 = 4 轮
+  // Tokens: Hub(120) + normal(1300+650=1950) + design(2250) + designEarly(500) = 4820
+  // Cost: Hub(0.10) + design(0.18) + designEarly(0.04) = 0.32（normal 套餐内不折算）
+  const hostState = await fetch(`${url}/api/state`).then(r => r.json());
+  assert.equal(hostState.totals.doneToday, 4, `默认主机时区路径 totals.doneToday 必须叠加直连普通/设计会话轮次：${JSON.stringify(hostState.totals)}`);
+  assert.equal(hostState.spending.today.rounds, 4);
+  assert.equal(hostState.spending.today.tokens, 4820);
+  assert.ok(Math.abs(hostState.spending.today.cost - 0.32) < 1e-9);
+  assert.equal(hostState.spending.today.officialCost, undefined, '包月套餐直连会话绝不做官价折算');
+  assert.equal(hostState.spending.today.billing.subscription, 1);
+
+  const hostProj = (await fetch(`${url}/api/project-usage`).then(r => r.json())).projects.find(p => p.name === 'direct-app');
+  assert.ok(hostProj, '软链设计会话与内存普通会话应归一化归属同一项目 direct-app');
+  assert.equal(hostProj.doneToday, 4);
+  assert.equal(hostProj.today.tokens, 4820);
+  assert.ok(Math.abs(hostProj.today.cost - 0.32) < 1e-9);
+  assert.equal(hostProj.today.officialCost, null);
+  assert.equal(hostProj.today.billing.subscription, 1);
+
+  // 2) 显式洛杉矶时区（America/Los_Angeles）：01:00Z 的 turnEarlyTz 落在昨日，排除后为 3 轮、4320 Token、$0.28
+  const laState = await fetch(`${url}/api/state?timeZone=America%2FLos_Angeles`).then(r => r.json());
+  assert.equal(laState.totals.doneToday, 3);
+  assert.equal(laState.spending.today.rounds, 3);
+  assert.equal(laState.spending.today.tokens, 4320);
+  assert.ok(Math.abs(laState.spending.today.cost - 0.28) < 1e-9);
+
+  const laProj = (await fetch(`${url}/api/project-usage?timeZone=America%2FLos_Angeles`).then(r => r.json())).projects.find(p => p.name === 'direct-app');
+  assert.equal(laProj.doneToday, 3);
+  assert.equal(laProj.today.tokens, 4320);
+  assert.ok(Math.abs(laProj.today.cost - 0.28) < 1e-9);
+});

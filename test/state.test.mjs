@@ -1,6 +1,9 @@
 import test from 'node:test';
 
 import assert from 'node:assert/strict';
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
@@ -331,4 +334,130 @@ test('#909 GET /api/state 支持 ETag：无条件头返回 200+完整 JSON，带
     await close(server);
     await close(hub.server);
   }
+});
+
+test('#1641 账本文件签名（ino:size:mtimeMs）纳入 /api/state 与 /api/project-usage 缓存键：直连会话落账与轮转即时刷新', async t => {
+  const prevSnap = process.env.HUB_SNAPSHOT_ENABLED;
+  const prevCache = process.env.HUB_STATE_CACHE_MS;
+  process.env.HUB_SNAPSHOT_ENABLED = '1';
+  delete process.env.HUB_STATE_CACHE_MS;
+  t.after(() => {
+    if (prevSnap === undefined) delete process.env.HUB_SNAPSHOT_ENABLED;
+    else process.env.HUB_SNAPSHOT_ENABLED = prevSnap;
+    if (prevCache === undefined) delete process.env.HUB_STATE_CACHE_MS;
+    else process.env.HUB_STATE_CACHE_MS = prevCache;
+  });
+
+  const root = mkdtempSync(path.join(tmpdir(), 'state-ledger-cache-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'workspace', 'cache-app');
+  mkdirSync(path.join(project, '.git'), { recursive: true });
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: '本机' } },
+    agents: { claude: { name: 'Claude', use: 'claude' } },
+    rules: [{ name: 'cache-dev', cwd: project, to: 'claude', when: { cron: '*/30 * * * *' }, prompt: 'dev' }],
+  }));
+
+  const sessionId = '44444444-4444-4444-8444-444444444444';
+  mkdirSync(path.join(root, 'console-sessions'), { recursive: true });
+  writeFileSync(path.join(root, 'console-sessions', `${sessionId}.json`), JSON.stringify({
+    version: 1, id: sessionId, kind: 'normal', project, messages: [], createdAt: '2026-12-12T01:00:00Z', updatedAt: '2026-12-12T04:00:00Z',
+  }));
+  mkdirSync(path.join(root, 'console-billing', sessionId), { recursive: true });
+  writeFileSync(path.join(root, 'console-billing', sessionId, 'billing-snapshot.json'), JSON.stringify({ platform: 'claude', mode: 'subscription' }));
+
+  const now = new Date('2026-12-12T06:00:00Z');
+  const ts = '2026-12-12T04:00:00Z';
+  // 模拟 30s 快照 seq 与 fetchedAt 均不变，只有本地 usage-requests.jsonl 文件发生变化。
+  const snapView = {
+    state: {
+      seq: 1,
+      totals: { running: 0, queued: 0, retrying: 0, unknown: 0, doneToday: 0 },
+      spending: { today: { rounds: 0, tokens: 0, cost: null, missingCost: 0 } },
+      runs: [],
+      cards: [],
+      lines: [],
+      timers: [],
+    },
+    fetchedAt: '2026-12-12T05:59:00Z',
+    stale: false,
+  };
+  let tickHandler = null;
+  const hubSnapshot = {
+    onTick(fn) { tickHandler = fn; },
+    async start() { if (tickHandler) await tickHandler(snapView); },
+    async readSnapshot() { return snapView; },
+    stop() {},
+  };
+
+  const hub = await fakeHub((_req, res) => json(res, snapView.state));
+  const server = createConsoleServer({
+    root,
+    rulesFile,
+    hubUrl: hub.url,
+    ownerKey: 'server-secret',
+    host: '127.0.0.1',
+    hubSnapshot,
+    hubCardReaders: { async readCards() { return []; }, async readRecentCards() { return []; } },
+    usageRuns: Object.assign(async () => [], { byIds: async () => [], idBefore: async () => 0 }),
+    usageNow: () => now,
+    timeZone: 'Asia/Shanghai',
+  }, false);
+  const url = await listen(server);
+  t.after(async () => { await close(server); await close(hub.server); });
+
+  // 1) 初始状态：无直连会话落账，命中预计算与缓存
+  const firstStateRes = await fetch(`${url}/api/state`);
+  assert.equal(firstStateRes.status, 200);
+  const firstEtag = firstStateRes.headers.get('etag');
+  const firstState = await firstStateRes.json();
+  assert.equal(firstState.totals.doneToday, 0);
+  assert.equal(firstState.spending.today.rounds, 0);
+  const firstProj = (await fetch(`${url}/api/project-usage`).then(r => r.json())).projects.find(p => p.name === 'cache-app');
+  assert.equal(firstProj.doneToday, 0);
+  assert.equal(firstProj.today.tokens, 0);
+
+  // 2) 直连普通会话结束落账到 usage-requests.jsonl（Hub seq 与 fetchedAt 完全不变！）
+  const ledgerFile = path.join(root, 'usage-requests.jsonl');
+  writeFileSync(ledgerFile, `${JSON.stringify({
+    ts, role: 'session', sessionKind: 'normal', sessionId,
+    turnId: 'turn-11111111-1111-4111-8111-111111111111',
+    provider: 'anthropic', platform: 'claude', outcome: 'completed',
+    inputTokens: 800, cacheReadTokens: 200, cacheWriteTokens: 0, outputTokens: 100, totalTokens: 1100, costUsd: null,
+  })}\n`);
+
+  const secondStateRes = await fetch(`${url}/api/state`, { headers: { 'if-none-match': firstEtag } });
+  assert.equal(secondStateRes.status, 200, '账本文件签名变化后 /api/state 必须立即失效缓存返回 200');
+  const secondState = await secondStateRes.json();
+  assert.equal(secondState.totals.doneToday, 1, '默认主机时区路径下直连会话完成后立即刷新 totals.doneToday');
+  assert.equal(secondState.spending.today.rounds, 1);
+  assert.equal(secondState.spending.today.tokens, 1100);
+  assert.deepEqual(secondState.spending.today.billing, { subscription: 1 });
+  assert.equal(secondState.spending.today.officialCost, undefined);
+
+  const secondUtcState = await fetch(`${url}/api/state?timeZone=UTC`).then(r => r.json());
+  assert.equal(secondUtcState.totals.doneToday, 1);
+  assert.equal(secondUtcState.spending.today.tokens, 1100);
+
+  const secondProj = (await fetch(`${url}/api/project-usage`).then(r => r.json())).projects.find(p => p.name === 'cache-app');
+  assert.equal(secondProj.doneToday, 1, '账本变化后 /api/project-usage 必须立即刷新项目今日完成数');
+  assert.equal(secondProj.today.tokens, 1100);
+  assert.deepEqual(secondProj.today.billing, { subscription: 1 });
+
+  // 3) 模拟 4MiB 轮转：usage-requests.jsonl 改名为 .1 并写入新 1 轮，缓存立即失效且合并两轮不丢账
+  renameSync(ledgerFile, `${ledgerFile}.1`);
+  appendFileSync(ledgerFile, `${JSON.stringify({
+    ts, role: 'session', sessionKind: 'normal', sessionId,
+    turnId: 'turn-22222222-2222-4222-8222-222222222222',
+    provider: 'anthropic', platform: 'claude', outcome: 'completed',
+    inputTokens: 400, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 50, totalTokens: 450, costUsd: null,
+  })}\n`);
+
+  const thirdState = await fetch(`${url}/api/state`).then(r => r.json());
+  assert.equal(thirdState.totals.doneToday, 2);
+  assert.equal(thirdState.spending.today.tokens, 1550);
+  const thirdProj = (await fetch(`${url}/api/project-usage`).then(r => r.json())).projects.find(p => p.name === 'cache-app');
+  assert.equal(thirdProj.doneToday, 2);
+  assert.equal(thirdProj.today.tokens, 1550);
 });

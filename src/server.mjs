@@ -61,7 +61,7 @@ import {
 } from './artifacts.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
-import { computeTodayOverview, dedupeDagNodeRuns, settlementDayKey, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
+import { computeTodayOverview, dedupeDagNodeRuns, settlementDayKey, settleTodayHubRuns, summarizeTodaySpending, usageLedgerSignature } from './usage-settlement.mjs';
 import { createHubSnapshot } from './hub-snapshot.mjs';
 import { buildCapacityStatus } from './capacity-status.mjs';
 import { closeAllSharedHubDbs, createHubCardReaders, createUsageRunsReader } from './hub-usage-db.mjs';
@@ -602,7 +602,7 @@ async function cachedNoModelAgents(config, agents = null) {
     const list = Array.isArray(agents) ? agents : (await cachedRuleOptions(config)).options.agents || [];
     return noModelAgentsOf(config, list);
   } catch {
-    return new Set();
+    return noModelAgentsOf(config, []);
   }
 }
 
@@ -1817,9 +1817,22 @@ function requestedTimeZone(url, req) {
   catch { throw new RequestError(400, '无效的时区'); }
 }
 
-function withTodayTotals(state, settled) {
-  if (settled.incomplete || settled.backfillPending || !Number.isInteger(settled.doneToday)) return state;
-  return { ...state, totals: { ...state.totals, doneToday: settled.doneToday } };
+function withTodayTotals(state, settled, { explicitTimeZone = false } = {}) {
+  if (settled.incomplete || settled.backfillPending) return state;
+  const directDone = Number.isInteger(settled.directSessionDoneToday) && settled.directSessionDoneToday > 0
+    ? settled.directSessionDoneToday
+    : 0;
+  if (explicitTimeZone) {
+    if (Number.isInteger(settled.doneToday)) return { ...state, totals: { ...state.totals, doneToday: settled.doneToday } };
+    if (directDone > 0 && Number.isInteger(state?.totals?.doneToday)) {
+      return { ...state, totals: { ...state.totals, doneToday: state.totals.doneToday + directDone } };
+    }
+    return state;
+  }
+  if (directDone <= 0) return state;
+  if (Number.isInteger(settled.doneToday)) return { ...state, totals: { ...state.totals, doneToday: settled.doneToday } };
+  const baseDone = Number.isInteger(state?.totals?.doneToday) ? state.totals.doneToday : 0;
+  return { ...state, totals: { ...state.totals, doneToday: baseDone + directDone } };
 }
 
 async function withCapacityStatus(state, config) {
@@ -1900,16 +1913,32 @@ async function handleApi(config, req, res, url) {
       } finally { clearTimeout(snapshotTimer); }
       const snap = await config.hubSnapshot.readSnapshot();
       if (!snap.state) throw new Error(snap.error || '中台状态快照尚未就绪');
+      const now = typeof config.usageNow === 'function' ? config.usageNow() : new Date();
+      const ledgerSig = usageLedgerSignature(config.root);
+      const effectiveDayKey = settlementDayKey(now, timeZone || config.timeZone || config.timezone);
       const precomputed = config.hubSnapshotPrecomputed?.();
-      let value = precomputed && precomputed.seq === snap.state.seq && precomputed.fetchedAt === snap.fetchedAt
-        ? { ...precomputed.value }
-        : { ...await withCapacityStatus(snap.state, config), spending: summarizeTodaySpending(snap.state, [], { incomplete: true }) };
-      if (timeZone) {
-        const now = typeof config.usageNow === 'function' ? config.usageNow() : new Date();
-        const signature = `${snap.state.seq}:${snap.fetchedAt}:${settlementDayKey(now, timeZone)}`;
+      const precomputedFresh = !timeZone && Boolean(
+        precomputed
+        && precomputed.seq === snap.state.seq
+        && precomputed.fetchedAt === snap.fetchedAt
+        && precomputed.dayKey === effectiveDayKey
+        && precomputed.ledgerSig === ledgerSig,
+      );
+      let value;
+      if (precomputedFresh) {
+        value = { ...precomputed.value };
+      } else {
+        const signature = `${snap.state.seq}:${snap.fetchedAt}:${effectiveDayKey}:${ledgerSig}`;
         const refresh = config.pollProjectionCache.getOrCompute(`${stateKey}:projection`, { signature }, async () => {
           const overview = await computeTodayOverview({ config, state: snap.state, now, timeZone, noModelAgents: await cachedNoModelAgents(config) });
-          return { value: { ...await withCapacityStatus(withTodayTotals(snap.state, overview), config), spending: overview.spending, runs: overview.frontRuns }, signature };
+          return {
+            value: {
+              ...await withCapacityStatus(withTodayTotals(snap.state, overview, { explicitTimeZone: Boolean(timeZone) }), config),
+              spending: overview.spending,
+              runs: overview.frontRuns,
+            },
+            signature,
+          };
         });
         let projected;
         try {
@@ -1918,7 +1947,7 @@ async function handleApi(config, req, res, url) {
             new Promise(resolve => { snapshotTimer = setTimeout(resolve, Math.max(0, projectionDeadline - Date.now()), null); }),
           ]);
         } finally { clearTimeout(snapshotTimer); }
-        // 主机预计算结果属于主机时区；设备投影未完成时只返回未结算费用，不混用不同时区缓存。
+        // 主机预计算结果属于主机时区；投影未完成或账本变化重算超预算时返回未结算费用，不混用陈旧缓存。
         value = projected?.value ?? { ...await withCapacityStatus(snap.state, config), spending: summarizeTodaySpending(snap.state, [], { incomplete: true }) };
       }
       let localCardsFailed = false;
@@ -1948,7 +1977,9 @@ async function handleApi(config, req, res, url) {
     }
     const cache = config.pollProjectionCache;
     const now = typeof config.usageNow === 'function' ? config.usageNow() : new Date();
-    const daySignature = timeZone ? settlementDayKey(now, timeZone) : undefined;
+    const ledgerSig = usageLedgerSignature(config.root);
+    const daySignature = settlementDayKey(now, timeZone || config.timeZone || config.timezone);
+    const fallbackSignature = timeZone || ledgerSig !== 'none' ? `${daySignature}:${ledgerSig}` : undefined;
     const refresh = cache.getOrCompute(stateKey, async () => {
       const noModelAgents = await cachedNoModelAgents(config);
       const settled = await settleTodayHubRuns({ config, now, noModelAgents, timeZone });
@@ -1960,12 +1991,12 @@ async function handleApi(config, req, res, url) {
       const cards = await enrichStateCards(config, settled.state?.cards);
       return {
         value: {
-          ...await withCapacityStatus(timeZone ? withTodayTotals(settled.state, settled) : settled.state, config),
+          ...await withCapacityStatus(withTodayTotals(settled.state, settled, { explicitTimeZone: Boolean(timeZone) }), config),
           ...(Array.isArray(cards) ? { cards } : {}),
           ...(spending ? { spending } : {}),
           runs: settled.frontRuns,
         },
-        signature: settlementDayKey(now, settled.timeZone),
+        signature: `${settlementDayKey(now, settled.timeZone)}:${ledgerSig}`,
       };
     });
     let timer;
@@ -1978,7 +2009,7 @@ async function handleApi(config, req, res, url) {
     } finally { clearTimeout(timer); }
 
     // Read after the budget because intervening writes invalidate the cached snapshot.
-    const previous = recentConsoleState(cache, stateKey, daySignature);
+    const previous = recentConsoleState(cache, stateKey, fallbackSignature);
     if (previous) return sendCachedJson(req, res, previous, { ...securityHeaders(), 'x-nomoto-state-stale': '1' });
     const live = cache.getOrCompute('state:live', { signature: null, ttlMs: STATE_PROJECTION_WAIT_MS }, async () => {
       const state = await hubRequest(config, '/v1/state', { timeout: LIVE_HUB_STATE_TIMEOUT_MS });
@@ -2409,25 +2440,71 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && url.pathname === '/api/project-usage') {
     const timeZone = requestedTimeZone(url, req);
-    const options = (await cachedRuleOptions(config)).options;
+    const ruleEntry = await cachedRuleOptions(config);
+    const options = ruleEntry.options;
     const rules = options.rules || [];
     const noModelAgents = await cachedNoModelAgents(config, options.agents);
-    const [usage, settled] = await Promise.all([
-      refreshUsage({ config, rules, chains: [], noModelAgents }),
-      settleTodayHubRuns({ config, noModelAgents, timeZone }),
-    ]);
-    return jsonResponse(res, 200, aggregateProjectUsage({
-      state: { ...settled.state, runs: settled.frontRuns },
-      rules,
-      now: settled.now,
-      timeZone: settled.timeZone,
-      cumulativeByRule: usage?.byRule,
-      historicalProjects: usage?.projects,
-      todayRuns: settled.todayRuns,
-      todayCompletionRuns: settled.todayCompletionRuns,
-      todayIncomplete: settled.incomplete,
-      todayBackfillPending: settled.backfillPending,
-    }));
+    const now = typeof config.usageNow === 'function' ? config.usageNow() : new Date();
+    const ledgerSig = usageLedgerSignature(config.root);
+    const dayKey = settlementDayKey(now, timeZone || config.timeZone || config.timezone);
+
+    const computeProjectUsage = async (frontState = null) => {
+      const [usage, settled] = await Promise.all([
+        refreshUsage({ config, rules, chains: [], noModelAgents }),
+        settleTodayHubRuns({ config, frontState, now, noModelAgents, timeZone }),
+      ]);
+      const data = aggregateProjectUsage({
+        state: { ...settled.state, runs: settled.frontRuns },
+        rules,
+        agents: options.agents,
+        config,
+        noModelAgents,
+        now: settled.now,
+        timeZone: settled.timeZone,
+        cumulativeByRule: usage?.byRule,
+        historicalProjects: usage?.projects,
+        todayRuns: settled.todayRuns,
+        todayCompletionRuns: settled.todayCompletionRuns,
+        todayIncomplete: settled.incomplete,
+        todayBackfillPending: settled.backfillPending,
+      });
+      return { data, cacheable: !settled.incomplete && !settled.backfillPending && !usage?.backfillPending };
+    };
+
+    if (config.hubSnapshot && process.env.HUB_STATE_CACHE_MS !== '0') {
+      let snapshotTimer;
+      try {
+        await Promise.race([
+          config.hubSnapshot.start(),
+          new Promise(resolve => { snapshotTimer = setTimeout(resolve, STATE_PROJECTION_WAIT_MS, null); }),
+        ]);
+      } finally { clearTimeout(snapshotTimer); }
+      const snap = await config.hubSnapshot.readSnapshot();
+      if (!snap.state) throw new Error(snap.error || '中台状态快照尚未就绪');
+      const fileSig = async rel => {
+        if (!config.root) return 'none';
+        try {
+          const st = await stat(path.join(config.root, rel));
+          return `${st.ino}:${st.size}:${st.mtimeMs}`;
+        } catch { return 'missing'; }
+      };
+      const [hubDbSig, chainSig] = await Promise.all([fileSig('hub.db'), fileSig('chain-usage.json')]);
+      const rawChainTtl = Number(process.env.CHAIN_USAGE_TTL_MS);
+      const ttlMs = process.env.CHAIN_USAGE_TTL_MS !== undefined && Number.isFinite(rawChainTtl) && rawChainTtl >= 0 ? rawChainTtl : 30_000;
+      const cacheKey = timeZone ? `project-usage:${timeZone}` : 'project-usage';
+      const signature = `${snap.state.seq}:${snap.fetchedAt}:${dayKey}:${ledgerSig}:${chainSig}:${ruleEntry.stamp || 'none'}:${hubDbSig}`;
+      let cacheable = true;
+      const payload = await config.pollProjectionCache.getOrCompute(cacheKey, { signature, ttlMs }, async () => {
+        const result = await computeProjectUsage(snap.state);
+        cacheable = result.cacheable;
+        return { value: result.data, signature };
+      });
+      if (!cacheable) config.pollProjectionCache.invalidate(cacheKey);
+      return sendCachedJson(req, res, payload, securityHeaders());
+    }
+
+    const { data } = await computeProjectUsage();
+    return jsonResponse(res, 200, data);
   }
   if (req.method === 'GET' && url.pathname === '/api/closeouts') return jsonResponse(res, 200, { closeouts: readCloseouts(config.root) });
   if (req.method === 'GET' && url.pathname === '/api/devices') {
@@ -3689,12 +3766,16 @@ export function createConsoleServer(config, schedulingSessions) {
   let hubSnapshotPrecomputed = null;
   hubSnapshot?.onTick(async view => {
     if (!view?.state) return;
-    const overview = await computeTodayOverview({ config, state: view.state, noModelAgents: await cachedNoModelAgents(config) });
+    const runtimeConfig = configRef.current || { ...config, schedulingSessions, dagService, usageProjector };
+    const ledgerSig = usageLedgerSignature(runtimeConfig.root);
+    const overview = await computeTodayOverview({ config: runtimeConfig, state: view.state, noModelAgents: await cachedNoModelAgents(runtimeConfig) });
     hubSnapshotPrecomputed = {
       seq: view.state.seq,
       fetchedAt: view.fetchedAt,
+      dayKey: settlementDayKey(overview.now, overview.timeZone),
+      ledgerSig,
       value: {
-        ...await withCapacityStatus(view.state, { ...config, dagService }),
+        ...await withCapacityStatus(withTodayTotals(view.state, overview), { ...runtimeConfig, dagService }),
         ...(overview.spending ? { spending: overview.spending } : {}),
         runs: overview.frontRuns,
       },

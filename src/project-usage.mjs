@@ -4,9 +4,11 @@
 // 项目以 realpath / path.resolve 规范化项目根路径为唯一主键；同名尾目录并存时展示名格式化为 <parent>/<basename>。
 import path from 'node:path';
 import { addBilling } from '../mobile/src/core/billing.mjs';
+import { isNoModelAgentId, noModelAgentsOf } from './chain-usage.mjs';
 import {
   dedupeHubRuns,
   formatProjectDisplayNames,
+  hasMeasuredUsage,
   isSameSettlementDay,
   isSettledUsageRun,
   normalizeProjectRoot,
@@ -66,6 +68,9 @@ const addTotals = (acc, totals) => {
 export function aggregateProjectUsage({
   state = {},
   rules = [],
+  agents = null,
+  config = null,
+  noModelAgents = null,
   now = new Date(),
   timeZone = undefined,
   cumulativeByRule = null,
@@ -76,6 +81,13 @@ export function aggregateProjectUsage({
   todayBackfillPending = false,
 } = {}) {
   const tz = resolveUsageTimeZone(timeZone);
+  const resolvedNoModel = new Set(noModelAgentsOf(config, agents));
+  if (noModelAgents instanceof Set || Array.isArray(noModelAgents)) {
+    for (const id of noModelAgents) {
+      const clean = cleaned(id);
+      if (clean && isNoModelAgentId(clean, { agents, noModelAgents })) resolvedNoModel.add(clean);
+    }
+  }
   const explicitRoots = new Set();
   for (const rule of rules || []) {
     const cwd = cleaned(rule?.cwd);
@@ -137,7 +149,10 @@ export function aggregateProjectUsage({
       for (const bucket of buckets.values()) bucket.today.backfillPending = true;
     }
     const candidateRuns = dedupeHubRuns(Array.isArray(todayRuns) ? todayRuns : (state?.runs || []));
-    for (const run of candidateRuns) {
+    for (const rawRun of candidateRuns) {
+      const isNoModel = Boolean(rawRun?.usageNoModel)
+        || (isNoModelAgentId(rawRun?.agent, { agents, noModelAgents: resolvedNoModel }) && !hasMeasuredUsage(rawRun?.usage));
+      const run = isNoModel && !rawRun?.usageNoModel ? { ...rawRun, usageNoModel: true } : rawRun;
       if (!isSettledUsageRun(run)) continue;
       if (!isSameSettlementDay(run.finishedAt || run.createdAt, now, tz)) continue;
       const explicitProject = cleaned(run?.project);
@@ -147,7 +162,8 @@ export function aggregateProjectUsage({
       const root = direct ? normalizeProjectRoot(direct, { explicitRoots }) : rule?.root;
       if (!root) continue;
       const rep = rule && rule.root === root ? rule.cwd : (direct ? resolvedDisplayPath(direct) : rule?.cwd);
-      addUsage(ensure(root, rep).today, run?.usage);
+      const bucket = ensure(root, rep);
+      if (!run.usageNoModel || hasMeasuredUsage(run.usage)) addUsage(bucket.today, run?.usage);
     }
   }
 
