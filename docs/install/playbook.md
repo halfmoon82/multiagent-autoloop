@@ -6,6 +6,13 @@
 > **会话接线必读**：[正确接入会话与 DAG](session-wiring-guide.md) 定义输入来源、实际工作区绑定、受控执行链、容量及跨区允许后的续接；新装/升级均执行，不能只跑自检。
 > **v1.8 原生完全访问**：Codex / Claude 的后台开关经会话级执行前许可桥接入，跨区仍使用原会话允许卡。按接线教程 §3 的安装、保存、读回、实写和失败恢复顺序操作；不得用跳过权限参数替代。
 
+> **⚠️ 从 `v2.6.3` 及更早版本升级到 `v2.7.0` 必读（包名已从 `multiagent-autoloop` 切换为 `nomoto`，不用重新安装数据目录或客户端）：**
+> - **Git 克隆部署**：一步到位——依次执行 `git fetch`、`git checkout main`、`git merge --ff-only v2.7.0`、`npm install`，再重启控制台即可（GitHub 旧地址会自动 301 跳转，建议顺手将 `origin` 改为 `https://github.com/halfmoon82/nomoto.git`）。
+> - **压缩包 + macOS 恢复脚本（`console-recovery`）且当前版本 `< 2.6.4`**：**必须先升过渡版 `v2.6.4`，再升 `v2.7.0`**（旧恢复脚本只认旧包名 `multiagent-autoloop`，跳过 `v2.6.4` 直接喂 `nomoto-2.7.0.tar.gz` 会安全拒升报 `release-name`）：
+>   1. **第 1 步 · 先升 `v2.6.4`（刷新恢复脚本为双包名兼容）**：从 `https://dl.nomoto.socialmore.net/releases/v2.6.4/multiagent-autoloop-2.6.4.tar.gz`（备用：`https://github.com/halfmoon82/nomoto/releases/tag/v2.6.4`）下载，核对 SHA-256 `756b6736bcbf2333b2f3fa8fd60fc7e9521b016655ce76e5f0cb64905ba3fb14`，解包至新目录、`npm ci` 并经固定入口 `upgrade` 完成升级与健康核验。
+>   2. **第 2 步 · 再升 `v2.7.0`**：从 `https://dl.nomoto.socialmore.net/releases/v2.7.0/nomoto-2.7.0.tar.gz`（备用：`https://github.com/halfmoon82/nomoto/releases/tag/v2.7.0`）下载，核对 SHA-256 `54b5b8f95e604d6ff502404170d79bbb8011e93610b73b62f4ed46f5b3915a6f`，同样走独立目录 `npm ci` + `upgrade`，再按下方只读命令核对 `rules.json` 路径对齐。
+> - **客户端与数据**：`~/.agent-autoloop` 等运行目录与凭据完整保留；Android / Mac / 鸿蒙客户端本次维持 `v2.6.3`、安装包 ID 未变，无需重装或重绑。若误跳升报 `release-name`，不要删数据或重装，回到第 1 步先升 `v2.6.4` 即可。
+
 > **配套技能**：涉及平台身份判定（WorkBuddy 桌面版 / `workbuddy` / `codebuddy` 三者区别）、登录核实、精确模型 ID、账号受限模型、六处配置一致性，或内核升级与服务自启的判断题时，先按 [docs/install/skills/configuring-runtime/SKILL.md](skills/configuring-runtime/SKILL.md) 的口径做决定，再回到本手册执行对应步骤；本手册只保留步骤与命令，不复述技能里的判断规则。
 
 ## 0. 总规则（每一步都适用）
@@ -21,7 +28,7 @@
 | 当前状态 | 必须执行的路径 | 完成证据 |
 | --- | --- | --- |
 | 全新安装 | 1.1–1.8 初始化、登记所选平台与项目，然后 1.9 完整迁移与真实验证 | 控制台与 Hub 在线；所选能力逐项核实；项目开发/审阅及调度消息/动作各有唯一消费者 |
-| 已有安装升级 | 先读维护 runbook，确认原服务和私有备份；在稳定目录解包、npm ci，保留原配置，按接线教程 §2 预览、停服务、迁移、恢复服务；计费方式尚未设置的平台在「平台与模型」选择并保存（见 [v2.0.0 升级说明](2026-12-09-v200-upgrade.md)）。升级到 v2.3 还要按 [v2.3.0 升级说明](2026-12-16-v230-upgrade.md) 核对项目登记表；升级重启后核对 `rules.json` 的 `agents` 与 `rules[*].cwd` / `rules[*].prompt` 已对齐当前 release 目录（见下方只读核对命令；尚未包含启动对齐的旧版如 2.6.3 需备份后手工核对） | 新进程来自新包；容量与插件已生效；再次预览 changed=false；原角色、模型、provider、项目与凭据保留；项目登记表条数与升级前列表一致；核对已有计费设置与原生启动器；`rules.json` 的 `agents`、`rules[*].cwd`、`rules[*].prompt` 无旧 release 目录残留（若目标在新版中不存在则 fail-closed 保持原样，有改写时保留 `rules.json.bak-align-*` 备份与 `logs/rules-release-path-align.jsonl` 审计） |
+| 已有安装升级 | **若当前版本 `< 2.6.4` 且走压缩包/恢复脚本，先按页首说明升级过渡版 `v2.6.4` 再升 `v2.7.0`**。先读维护 runbook，确认原服务和私有备份；在稳定目录解包、npm ci，保留原配置，按接线教程 §2 预览、停服务、迁移、恢复服务；计费方式尚未设置的平台在「平台与模型」选择并保存（见 [v2.0.0 升级说明](2026-12-09-v200-upgrade.md)）。升级到 v2.3 还要按 [v2.3.0 升级说明](2026-12-16-v230-upgrade.md) 核对项目登记表；升级重启后核对 `rules.json` 的 `agents` 与 `rules[*].cwd` / `rules[*].prompt` 已对齐当前 release 目录（见下方只读核对命令；尚未包含启动对齐的旧版如 2.6.3 需备份后手工核对） | 新进程来自新包；容量与插件已生效；再次预览 changed=false；原角色、模型、provider、项目与凭据保留；项目登记表条数与升级前列表一致；核对已有计费设置与原生启动器；`rules.json` 的 `agents`、`rules[*].cwd`、`rules[*].prompt` 无旧 release 目录残留（若目标在新版中不存在则 fail-closed 保持原样，有改写时保留 `rules.json.bak-align-*` 备份与 `logs/rules-release-path-align.jsonl` 审计） |
 | 新增项目或修改平台设置 | 重新读取项目列表与平台设置，按 1.9 检查和补接线；未纳入的本地 Git 仓库在顶栏「管理项目 → 扫描本地项目」中多选后点「一键导入 NoMoTo」加入（自动配齐后台规则；若仅规则接线未完成则保留项目并点「补齐规则接线」单独重试），移出会记入 `removed`，不再自动带回 | 新项目与历史项目遵守同一工作区契约；DAG 开发/审阅含启用的分档路由，无重复消费者 |
 | 只有单轮 CLI 能力的平台 | 按八平台表登记 command，并明确 adapter:none 的能力范围 | 单轮任务可用不计为普通/设计/调度持续会话通过；不为凑全链路安装用户未选的平台 |
 
