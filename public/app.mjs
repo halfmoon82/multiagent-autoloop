@@ -162,6 +162,7 @@ export async function api(path, options = {}) {
     if (!response.ok) {
       const error = new Error(data.error || t('请求失败（{0}）', response.status));
       error.status = response.status;
+      error.hasServerError = Boolean(data.error);
       if (data.code) error.code = data.code;
       if (data.designHandoff) error.designHandoff = data.designHandoff;
       if (data.idempotent) error.idempotent = true;
@@ -1999,6 +2000,7 @@ function isUncertainSessionCreateError(error) {
   if (code === 'SESSION_CREATE_UNCERTAIN' || code === 'REQUEST_TIMEOUT' || code === 'HOST_OFFLINE' || code === 'NON_JSON_HTML_RESPONSE' || code === 'INVALID_JSON_RESPONSE') return true;
   if (error.name === 'TimeoutError' || error.name === 'AbortError') return true;
   if (error.status === 504) return true;
+  if (error.status === 502 && error.hasServerError === false) return true;
   // server.mjs 对后端明确启动失败（如 Codex 启动报错）也可能回 502 + 业务 JSON；仅当无明确业务错误或命中网关/超时/断连信号时按不确定态提示。
   const msg = String(error.message || '').trim();
   return !msg || /^请求失败（50[24]）$|bad gateway|gateway|timed?\s*out|超时|连接中断|无法连接|不可达|network|failed to fetch|load failed|econnreset|socket/i.test(msg);

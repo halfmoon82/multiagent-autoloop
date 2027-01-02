@@ -136,6 +136,7 @@ export async function runBrowserSessionCreateTests() {
             body: JSON.stringify({ error: 'Codex 启动失败：未检测到有效凭据' }),
           });
         }
+        if (mode === '502-empty') return route.fulfill({ status: 502, contentType: 'application/json', body: '{}' });
         if (mode === 'uncertain-created' || mode === 'plain-502-created') {
           const payload = JSON.parse(req.postData() || '{}');
           sessionsStore.records.push(makeSession({
@@ -230,12 +231,19 @@ export async function runBrowserSessionCreateTests() {
     assert.match(await page.evaluate(() => document.getElementById('new-session-conflict-text')?.textContent || ''), /already has an open.*including idle, initializing, or error states/);
     await page.evaluate(async () => { (await import('/i18n.mjs')).setLang('zh'); document.getElementById('create-session')?.click(); });
 
+    await page.evaluate(async () => (await import('/i18n.mjs')).setLang('en'));
+    interceptCreate = '502-empty';
+    await page.evaluate(() => document.getElementById('conflict-replace')?.click());
+    await page.waitForFunction(() => Boolean(document.getElementById('new-session-error')?.textContent?.includes('creation is unconfirmed')), null, { timeout: 10000 });
+    assert.equal(await page.evaluate(() => document.getElementById('new-session-request').value), '核对 2.6.3 回归问题');
+    await page.evaluate(async () => (await import('/i18n.mjs')).setLang('zh'));
+
     // 2) 冲突替换遇到 SESSION_CREATE_UNCERTAIN 且刷新后未见新会话 -> 保留弹窗与输入，显示中性核对提示，不误报「新会话没建成」。
     interceptCreate = 'uncertain-missing';
-    await page.evaluate(() => document.getElementById('conflict-replace')?.click());
+    await page.evaluate(() => document.getElementById('create-session')?.click());
     await page.waitForFunction(() => {
       const err = document.getElementById('new-session-error');
-      return Boolean(err && !err.hidden && err.textContent.trim().length > 0);
+      return Boolean(err && !err.hidden && err.textContent.includes('创建结果暂未确认'));
     }, null, { timeout: 10000 });
     const uncertainMissing = await page.evaluate(() => ({
       dialogOpen: Boolean(document.getElementById('new-session-dialog')?.open),
