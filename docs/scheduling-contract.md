@@ -416,6 +416,14 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
 - **远期停靠核实（2026-12-07 #711）**：到期时间距今超过 `WAIT_MIN_PARK_MS`（4 小时）的等待，即便受理也标
   `needsReview`，由 dag-stall `findDagWaitingNeedsReview` 15 分钟后叫醒调度会话核实等待理由——把「已过期才
   review」推广为「过期或远期都 review」；4 小时内到期的合法等待不打扰。
+- **决策卡经「退回调度」重问（delegate 车道）后不会自动复活（2027-01-02 ep1 实证）**：`reviewOwnerDecision`
+  （`src/dag-controller.mjs:1338`）三级候选 = exactRun（卡 `run_id` == `waiting.hubRunId`）/ `cardId` 命中 /
+  `laneCardsOf` 只认 `dag-<nodeId>` 车道。决策卡被退回后由调度会话在 `scheduling:card-delegate:<原卡号>` 车道
+  重发（新卡 `run_id` = 调度会话轮次 ≠ 原 `hubRunId`），三级全不命中 → 主人答复后节点不会自动复活，只能等
+  `dueAt`（可能 24 小时后）。处置口径：① 答复轮若见 `about` 涉及 DAG 停靠节点，执行完须在回执里发
+  `dag.revive`（blocked-resolved）；② 停靠节点的远期等待告警核实若发现「答复轮正在同一槽位工作树里作业」，
+  不要当场 revive（会复用同槽位并发抢跑），改为把 `waiting.dueAt`/`dueAtMs` 提前到预计收工之后（带
+  `dag-runs/.<runId>.node-state.lock` 原子改写并留备份），走 waiting-due 自动复活。
 - **静默停靠兜底（2026-12-01 复审 P2-2 加固）**：无自动复活计划的 waiting（缺 dueAt / 已转人工）唯一通知是
   进入时一次边沿唤醒，notifyProgress 失败或重启即丢。dag-stall 新增 `findDagWaitingDormant`：
   「waiting 且无 dueAtMs 且持续超 `WAITING_DORMANT_THRESHOLD_MS`（1 小时，与 blocked dormant 同口径）」
