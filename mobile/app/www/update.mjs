@@ -83,14 +83,14 @@ export function selectApkSource(apk, targetSource) {
 }
 
 /** 接口结果 → 界面状态。App 的「下载并安装」只在有 https APK 地址和 sha256 地址时给出。 */
-export function updateView(result, current) {
-  if (!result || typeof result !== 'object') return { tone: 'err', badge: '检查失败', title: '检查更新失败，请重试。', retry: true };
+export function updateView(result, current, translate = (key, ...args) => key.replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)]))) {
+  if (!result || typeof result !== 'object') return { tone: 'err', badge: translate('检查失败'), title: translate('检查更新失败，请重试。'), retry: true };
   const hasExplicitSource = result.source === 'oss' || result.source === 'github';
   if (result.status === 'up-to-date') {
-    const srcNote = hasExplicitSource ? `（检查源：${result.source === 'oss' ? APP_OSS_HOST : 'github.com/halfmoon82/multiagent-autoloop'}）` : '';
-    return { tone: 'ok', badge: '已是最新', title: `当前 v${current} 已是最新版本${srcNote}。` };
+    const srcNote = hasExplicitSource ? translate('（检查源：{0}）', result.source === 'oss' ? APP_OSS_HOST : 'github.com/halfmoon82/multiagent-autoloop') : '';
+    return { tone: 'ok', badge: translate('已是最新'), title: translate('当前 v{0} 已是最新版本{1}。', current, srcNote) };
   }
-  if (result.status === 'no-release') return { tone: 'ok', badge: '无发布', title: `当前还没有 App 的正式 release（当前 v${current}）。` };
+  if (result.status === 'no-release') return { tone: 'ok', badge: translate('无发布'), title: translate('当前还没有 App 的正式 release（当前 v{0}）。', current) };
   if (result.status === 'update-available') {
     const apk = result.apk && isAllowedAppUrl(result.apk.url) ? result.apk : null;
     const installable = Boolean(apk && isAllowedAppUrl(apk.sha256Url));
@@ -101,13 +101,13 @@ export function updateView(result, current) {
     const sourceHost = source === 'oss' ? APP_OSS_HOST : 'github.com/halfmoon82/multiagent-autoloop';
     const showFallbackNote = Boolean(result.fallbackUsed && (!result.source || source === result.source));
     const sourceText = hasExplicitSource || Boolean(apk)
-      ? ` · 实际下载源：${sourceHost}${showFallbackNote ? '（已自动回退备用源）' : ''}`
+      ? translate(' · 实际下载源：{0}{1}', sourceHost, showFallbackNote ? translate('（已自动回退备用源）') : '')
       : '';
     const safeReleaseUrl = isAllowedAppUrl(result.releaseUrl) ? result.releaseUrl : '';
     return {
       tone: 'new',
-      badge: '有新版本',
-      title: `发现新版本 ${result.tag}（当前 v${current}${sourceText}）。`,
+      badge: translate('有新版本'),
+      title: translate('发现新版本 {0}（当前 v{1}{2}）。', result.tag, current, sourceText),
       notes: result.notes || '',
       releaseUrl: safeReleaseUrl,
       apk,
@@ -118,10 +118,16 @@ export function updateView(result, current) {
       primaryActionLabel: source === 'oss' ? '从 OSS 下载并校验安装' : '从 GitHub 下载并校验安装',
       switchSource: source === 'oss' ? 'github' : 'oss',
       switchActionLabel: source === 'oss' ? '改用 GitHub 源' : '重试 OSS 源',
-      blocked: installable ? '' : (apk ? '这个 release 缺少 sha256 校验文件，无法安全安装，请到 release 页手动下载。' : '这个 release 还没有上传安装包，请稍后再试。'),
+      blocked: installable ? '' : (apk ? translate('这个 release 缺少 sha256 校验文件，无法安全安装，请到 release 页手动下载。') : translate('这个 release 还没有上传安装包，请稍后再试。')),
     };
   }
-  return { tone: 'err', badge: '检查失败', title: result.message || '检查更新失败，请重试。', retry: true };
+  const localErrors = {
+    'unknown-version': '无法读取本机 App 版本，不能比较。请重新安装最新安装包。',
+    unbound: '尚未绑定设备，请重新绑定后再检查更新',
+    unreachable: '无法连接控制台，请检查网络后重试',
+    'bad-response': '控制台返回内容无法解析，请重试',
+  };
+  return { tone: 'err', badge: translate('检查失败'), title: localErrors[result.error] ? translate(localErrors[result.error]) : (result.message || translate('检查更新失败，请重试。')), retry: true };
 }
 
 /** 原生插件桥：缺失（浏览器预览/旧壳）时返回 null，界面据此降级为只给 release 链接。 */

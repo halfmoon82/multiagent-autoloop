@@ -3,7 +3,7 @@
 // 预览打开即全屏，顶栏「‹ 返回 / 文件名 / 下载 / 分享」；音视频原生控件 + 倍速，离开/折叠自动停播；
 // 图片可缩放（SVG 仅按 <img> 显示）；HTML 全屏沙箱；其余类型卡片仅给下载/用系统打开/分享，不运行可执行文件。
 // 下载经 ctx.hooks.download(url, name) 走原生桥，不用普通链接跳转；返回会话保留返回态。
-import { t } from '../i18n.mjs';
+import { t, onLangChange } from '../i18n.mjs';
 
 // 视图模型按环境解析：浏览器里 /mobile/pages/ 用 ../src/ 命中 /mobile/src/；Node 测试从文件路径回退。
 const loadViewModel = typeof window === 'undefined'
@@ -852,8 +852,32 @@ function setup(ctx, doc, win, root, F) {
     doc.addEventListener('visibilitychange', onVisibilityChange);
   }
 
+  const unsubscribeLanguage = onLangChange(() => {
+    const plan = artifactPagePlan(browser);
+    const update = (selector, value) => { const element = root.querySelector(selector); if (element) element.textContent = value; };
+    update('.artifacts-entry', t(plan.entryLabel));
+    update('.artifacts-count', t('{0} 项', plan.count));
+    if (plan.layout === 'fold') update('.artifacts-layout', t(plan.layoutLabel));
+    for (const [selector, key] of [['.artifacts-retry', '重试'], ['.artifacts-preview-retry', '重试'], ['.artifacts-download-retry', '重试'], ['.artifacts-download-rebind', '去重新绑定'], ['.artifacts-topbar-back', '‹ 返回'], ['.artifacts-topbar-share', '分享'], ['.artifacts-audio-badge', '音频'], ['.artifacts-preview-download', '下载'], ['.artifacts-card-download', '下载'], ['.artifacts-card-open', '用系统打开'], ['.artifacts-card-share', '分享'], ['.artifacts-back-session', '返回会话'], ['.artifacts-back-list', '返回列表'], ['.artifacts-image-cap', '图片超过 5MB，无法在线预览，请下载查看'], ['.artifacts-text-cap', '文本超过 500KB，无法在线预览，请下载查看']]) {
+      for (const element of root.querySelectorAll(selector)) element.textContent = t(key);
+    }
+    if (plan.selected) {
+      update('.artifacts-download', isOverDownloadLimit(plan.selected.id) ? t('超过上限，无法下载') : t('下载 {0}', plan.selected.name));
+      const kind = classifyMobilePreview(plan.selected);
+      update('.artifacts-preview-toggle', t(kind.kind === 'image' ? '在线查看' : kind.kind === 'text' ? '在线预览' : '预览'));
+      const image = root.querySelector('.artifacts-preview-image');
+      if (image) image.setAttribute('alt', t('{0} 预览', plan.selected.name));
+      const raw = rawArtifactById(plan.selected.id);
+      const size = str(plan.selected.sizeText || formatBytes(raw?.size) || t('未知大小'));
+      update('.artifacts-reader-meta', `${plan.selected.path} · ${plan.selected.kindLabel} · ${size} · ${t('只读')}`);
+      update('.artifacts-unsupported-preview', isOverDownloadLimit(plan.selected.id) ? t('文件超过 300MB 下载上限，无法在线预览或下载') : t(kind.executable ? '可执行或安装包文件不在预览中运行，请下载或用系统打开' : '该格式暂不支持在线预览，请下载后查看'));
+    }
+    const rows = root.querySelectorAll('.artifacts-row');
+    plan.artifacts.forEach((row, index) => { if (rows[index]) rows[index].textContent = `${row.name} · ${row.taskLabel} · ${row.sizeText}${isOverDownloadLimit(row.id) ? ` · ${t('超过上限')}` : ''}`; });
+  });
   render();
   return () => {
+    unsubscribeLanguage();
     pauseMediaTree(root);
     revokeObjectUrls();
     if (win && typeof win.removeEventListener === 'function') {

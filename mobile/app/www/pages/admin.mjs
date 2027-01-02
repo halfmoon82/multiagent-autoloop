@@ -3,6 +3,7 @@
 // 平台与模型：只读字段 + 可编辑表单，保存前确认、保存即自动备份（服务端既有语义）；失败回显错误并保留表单内容。
 // 运行环境：只读在线状态与待复查。所有文本用 textContent 渲染，不拼接 HTML，也不直接访问 Hub。
 // 视图模型经相对路径 ../src/... 动态加载（同 core.mjs），Node 边界测试不装配 DOM。
+import { t, onLangChange } from '../i18n.mjs';
 export const ADMIN_PANES = Object.freeze(['admin-pane-platform', 'admin-pane-runtime', 'admin-pane-updates', 'admin-pane-mobile']);
 
 const el = (tag, className, text) => {
@@ -101,11 +102,15 @@ async function defaultLoader(ctx, pane, host) {
 async function loadUpdates(ctx, host) {
   const { readAppVersion, requestUpdateCheck, updateView, updateBridge, installUpdate } = await import('../update.mjs');
   const current = await readAppVersion();
+  let lastResult = null;
+  let checking = false;
   const row = el('div', 'admin-update-row');
   const info = el('div', 'admin-update-info');
-  info.append(el('div', 'admin-update-name', '软件更新'), el('div', 'admin-update-sub', current ? `nomoto 当前版本 v${current} · 来源 GitHub Releases（tag app-v*）` : '无法读取本机 App 版本'));
-  const badge = el('span', 'admin-update-badge', '未检查');
-  const check = el('button', 'admin-update-check primary', '检查更新');
+  const name = el('div', 'admin-update-name');
+  const sub = el('div', 'admin-update-sub');
+  info.append(name, sub);
+  const badge = el('span', 'admin-update-badge');
+  const check = el('button', 'admin-update-check primary');
   check.type = 'button';
   const result = el('div', 'admin-update-result');
   result.setAttribute('aria-live', 'polite');
@@ -124,24 +129,25 @@ async function loadUpdates(ctx, host) {
       const actions = el('div', 'admin-update-actions');
       const bridge = updateBridge();
       if (view.installable && bridge) {
-        const install = el('button', 'primary', '下载并安装');
+        const install = el('button', 'primary admin-update-install', t('下载并安装'));
         install.type = 'button';
         const state = el('p', 'admin-update-state');
         state.setAttribute('role', 'status');
         install.addEventListener('click', async () => {
-          install.disabled = true; state.textContent = '正在下载并校验…';
+          install.disabled = true; state.dataset.messageKey = '正在下载并校验…'; state.textContent = t(state.dataset.messageKey);
           const outcome = await installUpdate(bridge, view.apk);
           install.disabled = false;
-          state.textContent = outcome.status === 'started' ? '安装包已校验，请在系统安装界面点「安装」。' : outcome.message;
+          state.dataset.messageKey = outcome.status === 'started' ? '安装包已校验，请在系统安装界面点「安装」。' : outcome.message;
+          state.textContent = t(state.dataset.messageKey);
         });
         actions.append(install);
-        nodes.push(actions, state, el('p', 'admin-update-hint', '下载后校验 sha256，通过才调起系统安装界面；覆盖安装会保留数据（须与当前包同一签名）。'));
+        nodes.push(actions, state, el('p', 'admin-update-hint', t('下载后校验 sha256，通过才调起系统安装界面；覆盖安装会保留数据（须与当前包同一签名）。')));
       } else {
         if (view.blocked) nodes.push(el('p', 'admin-update-hint', view.blocked));
-        else if (!bridge) nodes.push(el('p', 'admin-update-hint', '当前环境不支持应用内安装，请到 release 页手动下载。'));
+        else if (!bridge) nodes.push(el('p', 'admin-update-hint', t('当前环境不支持应用内安装，请到 release 页手动下载。')));
       }
       if (view.releaseUrl) {
-        const link = el('a', 'admin-update-link', '查看 release');
+        const link = el('a', 'admin-update-link', t('查看 release'));
         link.href = view.releaseUrl; link.target = '_blank'; link.rel = 'noopener noreferrer';
         nodes.push(link);
       }
@@ -149,12 +155,33 @@ async function loadUpdates(ctx, host) {
     result.replaceChildren(...nodes);
   };
 
+  const refreshLanguage = () => {
+    name.textContent = t('软件更新');
+    sub.textContent = current ? t('nomoto 当前版本 v{0} · 来源 GitHub Releases（tag app-v*）', current) : t('无法读取本机 App 版本');
+    check.textContent = t(checking ? '检查中…' : '检查更新');
+    if (lastResult) {
+      const view = updateView(lastResult, current, t);
+      badge.textContent = view.badge;
+      const title = result.querySelector('.admin-update-title');
+      if (title) title.textContent = view.title;
+      const install = result.querySelector('.admin-update-install');
+      if (install) install.textContent = t('下载并安装');
+      const installState = result.querySelector('.admin-update-state');
+      if (installState?.dataset.messageKey) installState.textContent = t(installState.dataset.messageKey);
+      const link = result.querySelector('.admin-update-link');
+      if (link) link.textContent = t('查看 release');
+      const hint = result.querySelector('.admin-update-hint');
+      if (hint) hint.textContent = view.blocked || (install ? t('下载后校验 sha256，通过才调起系统安装界面；覆盖安装会保留数据（须与当前包同一签名）。') : t('当前环境不支持应用内安装，请到 release 页手动下载。'));
+    } else badge.textContent = t('未检查');
+  };
+  refreshLanguage();
+  onLangChange(refreshLanguage);
   const run = async () => {
-    check.disabled = true; check.textContent = '检查中…';
+    checking = true; check.disabled = true; refreshLanguage();
     try {
-      if (!current) paint(updateView({ status: 'error', message: '无法读取本机 App 版本，不能比较。请重新安装最新安装包。' }, current));
-      else paint(updateView(await requestUpdateCheck(ctx.client, current), current));
-    } finally { check.disabled = false; check.textContent = '检查更新'; }
+      lastResult = !current ? { status: 'error', error: 'unknown-version' } : await requestUpdateCheck(ctx.client, current);
+      paint(updateView(lastResult, current, t));
+    } finally { checking = false; check.disabled = false; refreshLanguage(); }
   };
   check.addEventListener('click', () => { void run(); });
 }

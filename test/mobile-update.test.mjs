@@ -7,6 +7,13 @@ import { AGENTS_OPTION_TEXT, requestProjectCreate } from '../mobile/app/www/page
 const client = { origin: 'https://console.example', tokenStore: { get: async () => 'tok' } };
 const okJson = body => ({ ok: true, status: 200, json: async () => body });
 
+test('update view translates local states and retains server messages', () => {
+  const translate = (key, ...args) => `translated:${key}:${args.join('|')}`;
+  assert.match(updateView({ status: 'up-to-date', source: 'github' }, '1.2.3', translate).title, /^translated:/);
+  assert.match(updateView({ status: 'error', error: 'unreachable', message: '无法连接控制台，请检查网络后重试' }, '1.2.3', translate).title, /^translated:/);
+  assert.equal(updateView({ status: 'error', error: 'http', message: '用户原始错误' }, '1.2.3', translate).title, '用户原始错误');
+});
+
 test('版本读取：只接受严格 x.y.z，读不到返回 null 而不是猜', async () => {
   assert.equal(await readAppVersion(async () => okJson({ version: '1.5.0' })), '1.5.0');
   for (const body of [{ version: '1.5' }, { version: 'abc' }, {}, null]) assert.equal(await readAppVersion(async () => okJson(body)), null);
