@@ -112,3 +112,22 @@ test('installed upstream accepts repaired bridge receipt without a repair turn',
   `], { cwd: process.cwd(), encoding: 'utf8', timeout: 10000 });
   assert.equal(result.status, 0, result.stderr + result.stdout);
 });
+
+test('stripPureNoticeCardsFromReceipt 放行命中财务/隐私/对外/穷尽门禁的单选 ask 至 card-router，仍剥离非门禁单选 ask', () => {
+  const receipt = '```agent-autoloop\n' + JSON.stringify({
+    ask: [
+      { title: '是否续费轻量云服务器？', text: '账单即将到期，需确认费用。', options: ['立即续费'] },
+      { title: '重试已穷尽，是否放弃？', text: '所有方案均失败。', options: ['放弃'] },
+      { title: '是否读取个人隐私数据？', text: '需要用户手机号。', options: ['读取'] },
+      { title: '是否对外发布公告？', text: '发邮件给客户。', options: ['发布'] },
+      { title: '是否继续整理周报草稿？', text: '如果不决定将停在草稿态。', options: ['继续整理'] },
+      { title: '单项确认', text: '请确认', options: ['知道了'] },
+    ],
+  }) + '\n```';
+  const stripped = stripPureNoticeCardsFromReceipt(receipt, { log: () => {} });
+  const parsed = JSON.parse(stripped.slice(stripped.indexOf('```agent-autoloop')).replace(/^```agent-autoloop\n/, '').replace(/\n```\s*$/, ''));
+  const titles = parsed.ask.map(item => item.title);
+  assert.deepEqual(titles, ['是否续费轻量云服务器？', '重试已穷尽，是否放弃？', '是否读取个人隐私数据？', '是否对外发布公告？']);
+  assert.match(stripped, /【纯通知已剥离为会话记录（不写入中台卡片）】/);
+  assert.match(stripped, /是否继续整理周报草稿？/);
+});

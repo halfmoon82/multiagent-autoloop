@@ -18,6 +18,7 @@ import { resolveRunContinuationId } from './pr-review-sweep.mjs';
 import { appendUsageRequestLedger, sanitizeScalarUsage } from './provider-usage.mjs';
 import { buildHubAcpResultEvent, canonicalPlatformFromHint } from './hub-acp-usage.mjs';
 import { realDecisionOptions, hasExplicitAuthOrDeviceRequest } from './card-quality.mjs';
+import { HUMAN_GATES, isExhaustedEscalation } from './card-router.mjs';
 
 // 从受管 worker/runs/<runId>-<attempt>/context.json 解析运行根目录与普通 Hub 数字 runId/attempt。
 function parseHubContextRun(contextFile) {
@@ -348,10 +349,24 @@ export function stripSchedulingTimersFromReceipt(text, { log = console.error, la
 
 // Spec §2.4：回执出口结构化过滤守卫——任何 notice（或无 ≥2 个真实选项且不含明确凭据/密钥/真机操作授权请求的
 // 回执卡片项）不得写入 Hub 卡片表；剥离并保留原文到会话正文/事件留痕，避免静默丢信息。
+function hitsHumanGateForReceipt(item) {
+  const labels = (Array.isArray(item.options) ? item.options : [])
+    .map(opt => (typeof opt === 'string' ? opt : String(opt?.label ?? opt?.name ?? opt?.title ?? opt?.value ?? '')))
+    .join('\n');
+  const haystack = [item.title, item.text, item.background, item.about, item.reason, item.decisionReason, labels]
+    .filter(Boolean).join('\n').toLowerCase();
+  if (!haystack) return false;
+  return Object.values(HUMAN_GATES).some(words => words.some(word => haystack.includes(word.toLowerCase())))
+    || isExhaustedEscalation(item);
+}
+
 function isAllowedReceiptCardItem(item) {
   if (!item || typeof item !== 'object') return false;
   if (hasExplicitAuthOrDeviceRequest(item)) return true;
-  return realDecisionOptions(item).length >= 2;
+  if (realDecisionOptions(item).length >= 2) return true;
+  // 命中财务/隐私/对外/穷尽等人工门禁的 0/1 选项 ask 放行到 card-router（由门禁质量改写/兜底呈报裁定），
+  // 不得在此被剥离为纯通知而绕过 gateQualityRewrite/fallbackPresented。
+  return hitsHumanGateForReceipt(item);
 }
 
 function describeReceiptCardItem(item) {

@@ -455,3 +455,43 @@ test('无项目的 open 纯通知卡自动收口归档不派发事件；纯通�
   assert.equal(writes.length, 1);
   assert.match(writes[0][0], /^\/v1\/cards\/671\/resolve$/);
 });
+
+test('审阅返工回归：纯通知巡检不得 resolve Hub 失败/停止通知卡（含缺 key 的 322/324 与无失败字样的 stopped 卡）', async t => {
+  const f = makeRuntimeFixture(t);
+  execFileSync('/usr/bin/sqlite3', [path.join(f.root, 'hub.db'),
+    'create table projections (collection text, data text);',
+    'create table runs (id integer, rule text);',
+    `insert into projections values ('cards', '${JSON.stringify({ id: 322, run_id: 45001, key: 'run:45001:failing', kind: 'notice' })}');`,
+    `insert into projections values ('cards', '${JSON.stringify({ id: 324, run_id: null, key: 'run:45002:stopped', kind: 'notice' })}');`,
+    `insert into projections values ('cards', '${JSON.stringify({ id: 325, run_id: null, key: 'run:45003:stopped', kind: 'notice' })}');`,
+    `insert into projections values ('cards', '${JSON.stringify({ id: 326, run_id: 45004, key: 'run:45004:failing', kind: 'notice' })}');`,
+    "insert into runs values (45001, '调度会话执行');",
+    "insert into runs values (45002, '调度会话执行');",
+    "insert into runs values (45003, '调度会话执行');",
+    "insert into runs values (45004, '调度会话执行');",
+  ]);
+  const writes = [];
+  // /v1/state 剥离 key/kind/rule：322/324/325 仅剩标题正文，必须经 hub.db 投影补齐后再判
+  const state = {
+    cards: [
+      { id: 322, state: 'open', title: '任务异常提醒', text: '请排查', options: ['已处理'] },
+      { id: 324, state: 'open', title: '任务异常提醒', text: '请排查', options: [] },
+      { id: 325, state: 'open', title: '「调度会话执行」连续 3 次自动处理没跑完', text: '已停止自动重试，仅可点击已处理。', options: ['已处理'] },
+      // 卡片视图看似纯通知，但 hub.db 投影表明是 run:<id>:failing 失败通知：不经投影补齐会被误 resolve
+      { id: 326, state: 'open', kind: 'notice', title: '状态同步', text: '后台数据同步完成。', options: [] },
+      { id: 671, state: 'open', kind: 'notice', title: '普通提醒', text: '构建产物已更新。', options: [] },
+    ],
+  };
+  const sweeper = createCardCloseoutSweeper({
+    config: { root: f.root },
+    hub: async (_cfg, url, opts = {}) => {
+      if (opts.method === 'POST') { writes.push(url); return { ok: true }; }
+      return state;
+    },
+    fetchState: async () => state,
+    log: () => {},
+  });
+  await sweeper.tick();
+  assert.equal(writes.length, 1, `只应 resolve 纯通知卡 671，实际：${JSON.stringify(writes)}`);
+  assert.match(writes[0], /^\/v1\/cards\/671\/resolve$/);
+});

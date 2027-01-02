@@ -77,16 +77,30 @@ export function isHubFailureNoticeCard(card = {}) {
 // Spec §2.4 泛化纯通知卡拦截：凡 kind==='notice' 且真实决策选项 < 2、非明确凭据/密钥/真机操作授权请求、
 // 非系统兜底呈报/重新升级/穷举升级、且正文不含显式决策请求或风险信号的纯通知卡，统一转调度/自动收口归档，
 // 不得进入「待我处理」与人工通知；真正的 ≥2 选项决策卡与凭据/真机硬门禁仍正常送达主人。
-const PURE_NOTICE_ACTION_REQUEST_RE = /[?？]|需要|请主人|请用户|等待.{0,6}(?:主人|用户)|仍有|未恢复|丢失|失败|报错|漏洞|泄露|损坏|预算|超支|欠费|支付|扣费|账单|购买/;
+const PURE_NOTICE_ACTION_REQUEST_RE = /[?？]|需要|请主人|请用户|等待.{0,6}(?:主人|用户)|仍有|未恢复|丢失|失败|报错|漏洞|泄露|损坏|预算|超支|欠费|支付|扣费|账单|购买|付费|套餐|费用|报销|请确认|待确认|没跑完|已停止自动重试|异常|请排查/;
 export function isPureNoticeCard(card = {}) {
   if (!card || typeof card !== 'object') return false;
   if (card.kind !== 'notice' || isReescalatedCard(card) || isFallbackPresentedCard(card)) return false;
+  if (isHubFailureNoticeCard(card)) return false;
   if (realDecisionOptions(card).length >= 2) return false;
   if (hasExplicitAuthOrDeviceRequest(card)) return false;
   if (isExhaustedEscalation(card)) return false;
   const content = `${String(card.title || '').trim()}\n${String(card.text || '')}`;
   if (PURE_NOTICE_ACTION_REQUEST_RE.test(content)) return false;
-  return !NON_EXHAUSTED_GATES.some(([gate, words]) => gate !== 'finance' && hit(content.toLowerCase(), words));
+  return !NON_EXHAUSTED_GATES.some(([, words]) => hit(content.toLowerCase(), words));
+}
+
+// PR #1603 调度进度通知豁免：调度会话线程发出、标题为「无(新)待决项」或「…已复原/合并/建并派单」的纯进度通知
+// 交回调度（不豁免 finance 门禁词，避免财务确认被误判；其余 kind=notice 卡走上面的泛化纯通知拦截）。
+export function isSchedulingProgressNotice(card = {}) {
+  if (!card || typeof card !== 'object') return false;
+  if (card.kind !== 'notice' || isReescalatedCard(card) || isFallbackPresentedCard(card) || realDecisionOptions(card).length) return false;
+  if (!/^scheduling:/i.test(String(card.lane || ''))) return false;
+  const title = String(card.title || '').trim();
+  const content = `${title}\n${String(card.text || '')}`;
+  if (/[?？]|需要|请主人|请用户|等待.{0,6}(?:主人|用户)|仍有|未恢复|丢失|失败|报错|漏洞|泄露|损坏|预算|超支|欠费|支付|扣费|账单|购买/.test(content)) return false;
+  if (isExhaustedEscalation(card) || NON_EXHAUSTED_GATES.some(([gate, words]) => gate !== 'finance' && hit(content.toLowerCase(), words))) return false;
+  return /^(?:无(?:新)?待决项|.{1,32}已(?:复原|合并|建并派单))$/i.test(title);
 }
 
 export function isExhaustedEscalation(card = {}) {
@@ -317,6 +331,9 @@ function ruleDecision(card, features, rules, context = {}) {
   // 1) isHubFailureNoticeCard → scheduler 自愈
   if (isHubFailureNoticeCard(card)) {
     return decision('scheduler', { autoRoute: true, confidence: 0.95, reasons: ['Hub 失败/停止通知卡转调度自愈'] });
+  }
+  if (isSchedulingProgressNotice(card)) {
+    return decision('scheduler', { autoRoute: true, confidence: 0.95, reasons: ['调度进度通知转回调度'] });
   }
   if (isPureNoticeCard(card)) {
     return decision('scheduler', { autoRoute: true, confidence: 0.95, pureNotice: true, reasons: ['纯通知卡转调度/自动收口归档'] });
