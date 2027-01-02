@@ -4,7 +4,7 @@
 // 所以不在模块顶层静态导入 ../src/...（Node 下会解析到 www/src 而不是 mobile/src）。
 import { t, onLangChange } from '../i18n.mjs';
 import { statusText, localizeDagNodeAgent, localizeDagNodeModel, localizeDagNodeSummary, localizeDagUsageText } from './dag.mjs';
-const { formatDagUsage } = await import(typeof window === 'undefined' ? '../../../src/core/billing.mjs' : '../src/core/billing.mjs');
+const { formatDagUsage, billingLabel } = await import(typeof window === 'undefined' ? '../../../src/core/billing.mjs' : '../src/core/billing.mjs');
 const ringValue = (kind, value) => ({ status: statusText, agent: localizeDagNodeAgent, model: localizeDagNodeModel, summary: localizeDagNodeSummary, usage: localizeDagUsageText }[kind](value));
 const localizedRingValue = (kind, value) => ({ text: ringValue(kind, value), attrs: { 'data-ring-value': JSON.stringify({ kind, value }) } });
 const loadViewModel = typeof window === 'undefined'
@@ -140,10 +140,11 @@ export function buildProgressRing(view, { selectedId = '', onPick = null } = {})
     seg.setAttribute('role', 'button');
     seg.setAttribute('tabindex', '0');
     seg.setAttribute('aria-pressed', String(selected));
-    seg.setAttribute('aria-label', t('{0}，{1}，{2}{3}', sector.title, sector.status.label, innerProgressText(inner), selected ? t('，当前选中') : ''));
-    seg.setAttribute('data-core-segment', JSON.stringify({ title: sector.title, status: sector.status.label, inner, selected }));
+    const segmentStatus = view.kind === 'dag' ? statusText(sector.status.label) : sector.status.label;
+    seg.setAttribute('aria-label', t('{0}，{1}，{2}{3}', sector.title, segmentStatus, innerProgressText(inner), selected ? t('，当前选中') : ''));
+    seg.setAttribute('data-core-segment', JSON.stringify({ title: sector.title, status: sector.status.label, inner, selected, dag: view.kind === 'dag' }));
     const tip = svgNode('title');
-    tip.textContent = `${sector.title} · ${sector.status.label} · ${innerProgressText(inner)}`;
+    tip.textContent = `${sector.title} · ${segmentStatus} · ${innerProgressText(inner)}`;
     seg.appendChild(tip);
     if (onPick) {
       const pick = event => {
@@ -176,7 +177,8 @@ export function buildProgressRing(view, { selectedId = '', onPick = null } = {})
       // 等待态如实写「等待人工决策：<节点名>」，不冒用「进行中」措辞（issue #452）。
       pointerTip.textContent = pointerMode === 'waiting'
         ? `${sector.status.label || '等待'}：${sector.title}`
-        : `进行中：${sector.title}（${sector.status.label}）`;
+        : t('进行中：{0}（{1}）', sector.title, segmentStatus);
+      pointerTip.setAttribute('data-ring-pointer-text', JSON.stringify({ mode: pointerMode, title: sector.title, status: sector.status.label, dag: view.kind === 'dag' }));
       pointer.appendChild(pointerTip);
       pointers.appendChild(pointer);
     }
@@ -306,9 +308,26 @@ function buildSerialRunDetail(view) {
 
 const chipsLine = (chips, className) => {
   const line = node('div', { className: `pring-chips ${className}`.trim() });
-  for (const chip of chips || []) line.appendChild(node('span', { className: 'pring-chip', text: chip.text, attrs: { 'data-chip': chip.id } }));
+  for (const chip of chips || []) {
+    const localized = chip.template ? localizedCoreText(chip.template, ...(chip.args || [])) : chip.id === 'cost-today' ? { text: localizedTodayCost(chip.todayUsage), attrs: { 'data-chip-cost': JSON.stringify(chip.todayUsage) } } : { text: chip.text };
+    line.appendChild(node('span', { className: 'pring-chip', ...localized, attrs: { ...localized.attrs, 'data-chip': chip.id } }));
+  }
   return line;
 };
+
+function localizedTodayCost(usage) {
+  const cost = typeof usage?.cost === 'number' ? `$${usage.cost.toFixed(2)}` : t('未上报');
+  const official = typeof usage?.officialCost === 'number' ? t(' · 官价估算 ${0}', usage.officialCost.toFixed(2)) : '';
+  return t('今日费用 {0}', (usage && billingLabel(usage, usage.cost, t)) || cost + official);
+}
+
+function dagCardText(kind, details) {
+  if (kind === 'subtitle') return t('{0} · {1} 个节点 · 第 {2}/{3} 波{4}', details.name, details.nodeCount, details.currentWave, details.totalWaves, details.created ? t(' · 创建于 {0}', details.created) : '');
+  if (kind === 'usage') return t('本次运行 · {0}', details.usage ? formatDagUsage(details.usage, t) : localizeDagUsageText(details.usageText));
+  return details.quarantined
+    ? t('{0}/5 路占用（另有 {1} 个隔离槽位仍占名额） · 只有 PR 合并后下游才启动。', details.slotsUsed, details.quarantined)
+    : t('{0}/5 路占用 · 只有 PR 合并后下游才启动。', details.slotsUsed);
+}
 
 // 一张项目进度卡：头（项目名 + 串行链/并行 DAG + 总进度%）→ 副标题 → 环 → 节点详情 → 费用汇总条。
 // selectedId 为空时回到默认节点（当前/进行中），与网页一致。
@@ -317,11 +336,13 @@ export function buildProjectRingCard(card, { selectedId = '', defaultId = '', on
   const wrap = node('article', { className: 'pring-card', attrs: { 'data-ring-card': card.key, 'data-ring-kind': card.kind, 'data-ring-run-id': card.runId || '' } });
   wrap.appendChild(node('div', { className: 'pring-head' }, [
     node('strong', { className: 'pring-title', text: card.title }),
-    node('span', { className: `pring-badge ${card.kind === 'dag' ? 'good' : ''}`.trim(), text: card.badge }),
+    node('span', { className: `pring-badge ${card.kind === 'dag' ? 'good' : ''}`.trim(), ...(card.kind === 'dag' ? localizedCoreText('并行 DAG') : { text: card.badge }) }),
     node('span', { className: 'pring-pct', text: `${card.percent}%` }),
   ]));
-  wrap.appendChild(node('p', { className: 'pring-sub', text: card.subtitle }));
-  if (card.kind === 'dag') wrap.appendChild(node('p', { className: 'pring-usage', attrs: { 'data-ring-usage': '' }, text: card.usageText }));
+  const details = card.kind === 'dag' && card.i18nDetails;
+  const cardText = kind => ({ text: dagCardText(kind, details), attrs: { 'data-dag-card-text': JSON.stringify({ kind, details }) } });
+  wrap.appendChild(node('p', { className: 'pring-sub', ...(details ? cardText('subtitle') : { text: card.subtitle }) }));
+  if (card.kind === 'dag') wrap.appendChild(node('p', { className: 'pring-usage', ...(details ? cardText('usage') : { attrs: { 'data-ring-usage': '' }, text: card.usageText }) }));
   if (card.emptyReason) wrap.appendChild(node('p', { className: 'hint', text: card.emptyReason }));
   wrap.appendChild(buildProgressRing(card, { selectedId: chosen?.id || '', onPick }));
   let runDetail = null;
@@ -335,7 +356,7 @@ export function buildProjectRingCard(card, { selectedId = '', defaultId = '', on
   if (card.kind === 'serial') { runDetail = buildSerialRunDetail(card); wrap.appendChild(runDetail); }
   wrap.appendChild(chipsLine(card.chips, 'pring-counts'));
   if (card.projectChips?.length) wrap.appendChild(chipsLine(card.projectChips, 'pring-project-usage'));
-  if (card.capacityNote) wrap.appendChild(node('p', { className: 'pring-note', text: card.capacityNote }));
+  if (card.capacityNote) wrap.appendChild(node('p', { className: 'pring-note', ...(details ? cardText('capacity') : { text: card.capacityNote }) }));
   return wrap;
 }
 
@@ -1261,6 +1282,19 @@ export function mount(ctx) {
   }
 
   onLangChange(() => {
+    for (const item of refs.projects.querySelectorAll('[data-chip-cost]')) {
+      const usage = JSON.parse(item.getAttribute('data-chip-cost'));
+      item.textContent = localizedTodayCost(usage);
+    }
+    for (const item of refs.projects.querySelectorAll('[data-ring-pointer-text]')) {
+      const { mode, title, status, dag } = JSON.parse(item.getAttribute('data-ring-pointer-text'));
+      const label = dag ? statusText(status) : status;
+      item.textContent = mode === 'waiting' ? t('{0}：{1}', label || t('等待'), title) : t('进行中：{0}（{1}）', title, label);
+    }
+    for (const item of refs.projects.querySelectorAll('[data-dag-card-text]')) {
+      const { kind, details } = JSON.parse(item.getAttribute('data-dag-card-text'));
+      item.textContent = dagCardText(kind, details);
+    }
     for (const item of refs.projects.querySelectorAll('[data-ring-value]')) {
       const { kind, value, suffix = '' } = JSON.parse(item.getAttribute('data-ring-value'));
       item.textContent = ringValue(kind, value) + suffix;
@@ -1279,7 +1313,8 @@ export function mount(ctx) {
       item.setAttribute('aria-label', t(item.getAttribute('data-core-aria-template'), ...JSON.parse(item.getAttribute('data-core-aria-args'))));
     }
     for (const item of refs.projects.querySelectorAll('[data-core-segment]')) {
-      const { title, status, inner, selected } = JSON.parse(item.getAttribute('data-core-segment'));
+      const { title, status: rawStatus, inner, selected, dag } = JSON.parse(item.getAttribute('data-core-segment'));
+      const status = dag ? statusText(rawStatus) : rawStatus;
       const progress = innerProgressText(inner);
       item.setAttribute('aria-label', t('{0}，{1}，{2}{3}', title, status, progress, selected ? t('，当前选中') : ''));
       const tip = item.querySelector('title');
