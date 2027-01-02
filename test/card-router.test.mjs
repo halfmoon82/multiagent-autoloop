@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   HUMAN_GATES, DEFAULT_RULES, extractFeatures, routeCard, routeCardAsync, applyRoute,
-  shouldHideCardFromHumanTodo,
+  shouldHideCardFromHumanTodo, isPureNoticeCard,
 } from '../src/card-router.mjs';
 import { createCardRouting } from '../src/card-routing.mjs';
 import { createCardDelegateStore } from '../src/card-delegate.mjs';
@@ -360,4 +360,96 @@ test('真实 Hub ask 卡形态（title/text/字符串 options/recommend/about，
   assert.equal(dPlain.autoRoute, false);
   assert.equal(Boolean(dPlain.qualityRejected), false);
   assert.equal(shouldHideCardFromHumanTodo(plainProjectAsk, { mode: 'active' }), false);
+});
+
+test('纯通知卡泛化拦截：任意 kind=notice 无 ≥2 真实选项且非凭据/真机授权一律转调度并隐藏待办', () => {
+  const activeCtx = { rules: DEFAULT_RULES, ruleVersion: 'v1', mode: 'active' };
+  const pureNotices = [
+    { id: 401, state: 'open', kind: 'notice', title: '进度更新', text: '节点已完成一半，正在继续。', options: [], project: '/demo' },
+    { id: 402, state: 'open', kind: 'notice', title: '任务完成', text: '本轮所有步骤已执行完毕。', options: ['知道了'], project: '/demo' },
+    { id: 403, state: 'open', kind: 'notice', title: '状态同步', text: '服务健康检查正常。', options: [], project: '/demo' },
+    { id: 404, state: 'open', kind: 'notice', title: '普通提醒', text: '记得查看最新构建产物。', options: ['已处理'], project: '/demo' },
+    { id: 405, state: 'open', kind: 'notice', title: '后台已同步', text: '数据同步完成。', options: [], lane: 'scheduling:demo', project: '/demo' },
+  ];
+  for (const c of pureNotices) {
+    assert.equal(isPureNoticeCard(c), true, `#${c.id} 应为纯通知卡`);
+    const d = routeCard(c, activeCtx);
+    assert.equal(d.route, 'scheduler', `#${c.id} 必须转调度：${JSON.stringify(d)}`);
+    assert.equal(d.autoRoute, true);
+    assert.equal(d.pureNotice, true);
+    assert.equal(shouldHideCardFromHumanTodo(c, { mode: 'active' }), true, `#${c.id} 不得进入待我处理`);
+  }
+
+  // 真正 ≥2 选项的 notice 决策卡保留给主人
+  const decisionNotice = { id: 411, state: 'open', kind: 'notice', title: '发布窗口确认', text: '今晚发布还是明早发布？', options: ['今晚发布', '明早发布'], project: '/demo' };
+  assert.equal(isPureNoticeCard(decisionNotice), false);
+  const dDecision = routeCard(decisionNotice, activeCtx);
+  assert.notEqual(dDecision.route, 'scheduler');
+  assert.equal(shouldHideCardFromHumanTodo(decisionNotice, { mode: 'active' }), false);
+
+  // 凭据/密钥/真机授权请求不能被吞
+  const authNotice = { id: 412, state: 'open', kind: 'notice', title: '需要登录授权', text: '请提供验证码或扫码完成真机授权。', options: [], project: '/demo' };
+  assert.equal(isPureNoticeCard(authNotice), false);
+  const dAuth = routeCard(authNotice, activeCtx);
+  assert.equal(dAuth.route, 'human');
+  assert.equal(shouldHideCardFromHumanTodo(authNotice, { mode: 'active' }), false);
+
+  // fallbackPresented 与重新升级卡不得当纯通知
+  const fallbackNotice = { id: 413, state: 'open', kind: 'notice', title: '进度更新', text: '节点已完成一半，正在继续。', options: [], fallbackPresented: true, project: '/demo' };
+  assert.equal(isPureNoticeCard(fallbackNotice), false);
+  assert.notEqual(routeCard(fallbackNotice, activeCtx).route, 'scheduler');
+  const reescalatedNotice = { id: 414, state: 'open', kind: 'notice', title: '进度更新', text: '节点已完成一半，正在继续。', options: [], sourceCardId: 401, revision: 2, project: '/demo' };
+  assert.equal(isPureNoticeCard(reescalatedNotice), false);
+  assert.notEqual(routeCard(reescalatedNotice, activeCtx).route, 'scheduler');
+});
+
+test('审阅返工回归：Hub 失败/停止通知卡与财务/待确认 notice 不得判为纯通知', () => {
+  const activeCtx = { rules: DEFAULT_RULES, ruleVersion: 'v1', mode: 'active' };
+  // 无 key 缺省时按标题/正文识别 Hub 停止通知（未出现「失败/报错」字样）仍不得当纯通知
+  const stoppedNoKeyword = {
+    id: 420, state: 'open', kind: 'notice',
+    title: '「调度会话执行」连续 3 次自动处理没跑完',
+    text: '已停止自动重试，仅可点击已处理。', options: ['已处理'], project: '/demo',
+  };
+  assert.equal(isPureNoticeCard(stoppedNoKeyword), false, 'Hub 停止通知不得当纯通知');
+  const dStopped = routeCard(stoppedNoKeyword, activeCtx);
+  assert.equal(dStopped.route, 'scheduler');
+  assert.equal(dStopped.autoRoute, true);
+  assert.notEqual(dStopped.pureNotice, true, '应走 Hub 失败通知自愈而非纯通知收口');
+
+  const hubKeyNotice = {
+    id: 421, state: 'open', kind: 'notice', key: 'run:45001:stopped',
+    title: '任务异常提醒', text: '请排查', options: [], project: '/demo',
+  };
+  assert.equal(isPureNoticeCard(hubKeyNotice), false);
+  assert.equal(routeCard(hubKeyNotice, activeCtx).pureNotice, undefined);
+
+  // 正文风险词补充：没跑完 / 已停止自动重试 / 异常 / 请排查
+  for (const text of ['本轮任务没跑完，等待后续处理。', '已停止自动重试。', '后台出现异常。', '请排查本次结果。']) {
+    const c = { id: 422, state: 'open', kind: 'notice', title: '进度更新', text, options: [], project: '/demo' };
+    assert.equal(isPureNoticeCard(c), false, `含风险词「${text}」不得当纯通知`);
+  }
+
+  // 财务确认 notice 不得当纯通知（不再豁免 finance 门禁，并补齐 付费/套餐/费用/报销/请确认/待确认）
+  for (const [title, text] of [
+    ['请确认付费套餐升级', '升级后按月计费。'],
+    ['待确认费用报销', '本月差旅报销待处理。'],
+    ['套餐升级提醒', '新的付费套餐已就绪。'],
+    ['费用提醒', '本月费用已出。'],
+    ['待确认', '请确认是否继续。'],
+  ]) {
+    const c = { id: 423, state: 'open', kind: 'notice', title, text, options: [], project: '/demo' };
+    assert.equal(isPureNoticeCard(c), false, `财务/待确认 notice 不得当纯通知：${title}`);
+    const d = routeCard(c, activeCtx);
+    assert.notEqual(d.pureNotice, true, `不得走纯通知收口：${title}`);
+    assert.notEqual(d.route, 'scheduler', `财务/待确认 notice 必须留给主人：${title}`);
+  }
+
+  // 财务词不得误伤 PR #1603 调度进度正例与既有纯通知样本
+  const progress = { kind: 'notice', lane: 'scheduling:fixture', rule: '调度会话执行', options: [], title: '第七批 DAG 链已建并派单', text: '保留 8.82 美元付费测试；首节点已进入 dev 派发。' };
+  assert.equal(isPureNoticeCard(progress), false, '调度进度通知含「付费测试」应走既有调度进度豁免而非纯通知');
+  assert.equal(routeCard(progress, activeCtx).route, 'scheduler');
+  assert.equal(routeCard(progress, activeCtx).autoRoute, true);
+  const plain = { id: 424, state: 'open', kind: 'notice', title: '进度更新', text: '节点已完成一半，正在继续。', options: [], project: '/demo' };
+  assert.equal(isPureNoticeCard(plain), true);
 });

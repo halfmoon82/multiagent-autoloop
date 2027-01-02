@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateCardQuality, assertCardQuality, CardQualityError } from '../src/card-quality.mjs';
+import { validateCardQuality, assertCardQuality, CardQualityError, hasExplicitAuthOrDeviceRequest } from '../src/card-quality.mjs';
 
 const goodCard = () => ({
   title: '责任闭环是继续补齐剩余四项，还是拆到后续节点？',
@@ -177,4 +177,14 @@ test('F1/F2 质量硬门槛：单选项与纯知晓占位报 OPTIONS_TOO_FEW，�
   });
   assert.equal(leakedCode.ok, false);
   assert.ok(leakedCode.errors.some(e => e.code === 'TECH_JARGON'));
+});
+
+test('hasExplicitAuthOrDeviceRequest 识别凭据/真机授权请求，Hub 自动失败通知的报错文本不算', () => {
+  assert.equal(hasExplicitAuthOrDeviceRequest({ kind: 'notice', title: '请提供登录密码', text: '需要新的 API Key 才能恢复', options: [] }), true);
+  assert.equal(hasExplicitAuthOrDeviceRequest({ kind: 'notice', title: '真机扫码授权', text: '请本人用手机扫码完成设备授权', options: [] }), true);
+  assert.equal(hasExplicitAuthOrDeviceRequest({ kind: 'notice', title: '等待人工授权', text: '需要本人确认设备授权', options: ['已授权'] }), true);
+  assert.equal(hasExplicitAuthOrDeviceRequest({ kind: 'notice', title: '纯进度提醒', text: '节点已合并，继续推进。', options: [] }), false);
+  assert.equal(hasExplicitAuthOrDeviceRequest({ kind: 'notice', key: 'run:45900:failing', title: '「调度会话执行」连续 3 次自动处理没跑完', text: '最近报错：token 刷新超时，仅可点击已处理', options: ['已处理'] }), false);
+  assert.equal(hasExplicitAuthOrDeviceRequest('需要验证码才能登录'), true);
+  assert.equal(hasExplicitAuthOrDeviceRequest('普通进度通知'), false);
 });

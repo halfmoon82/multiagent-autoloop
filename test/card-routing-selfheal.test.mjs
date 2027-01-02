@@ -7,6 +7,7 @@ import path from 'node:path';
 import { DEFAULT_RULES, routeCard, routeCardAsync } from '../src/card-router.mjs';
 import { createCardRouting, getCardRouting } from '../src/card-routing.mjs';
 import { createCardDelegateStore } from '../src/card-delegate.mjs';
+import { createCardCloseoutSweeper } from '../src/card-closeout.mjs';
 import { CardNotifier } from '../src/notifier.mjs';
 import { DEFAULT_VALIDATION_SET, evaluate } from '../scripts/card-filter-evaluate.mjs';
 
@@ -408,4 +409,89 @@ test('非 run:<id>:failing|stopped 的无选项人工门禁卡与两选项「确
   const d3 = routeCard(realHubNoticeWithTokenErr, { rules: DEFAULT_RULES, ruleVersion: 'v1', mode: 'active' });
   assert.equal(d3.route, 'scheduler', '真实 run:<id>:failing 通知卡仍由调度自愈接手');
   assert.equal(d3.autoRoute, true);
+});
+
+test('无项目的 open 纯通知卡自动收口归档不派发事件；纯通知巡检结案遗留 open 通知卡', async () => {
+  const events = [];
+  const resolves = [];
+  const errors = [];
+  const routing = createCardRouting({
+    defaultActive: true,
+    delegateStore: createCardDelegateStore(),
+    requireProject: true,
+    resolveProject: () => ({ project: null, strict: true, reason: '未登记项目' }),
+    postEvent: async event => { events.push(event); return {}; },
+    resolveCard: async (id, reason) => resolves.push({ id, reason }),
+    onError: error => errors.push(error.message),
+  });
+  const pureNotice = { id: 670, state: 'open', kind: 'notice', title: '状态同步', text: '后台数据同步完成。', options: [] };
+  const result = await routing.routeOpenCards([pureNotice]);
+  assert.deepEqual(result, [670]);
+  assert.equal(events.length, 0);
+  assert.equal(resolves.length, 1);
+  assert.equal(resolves[0].id, 670);
+  assert.match(resolves[0].reason, /纯通知卡/);
+
+  // 遗留 open 纯通知卡由巡检自动 resolve；真实决策通知与凭据授权通知不动
+  const writes = [];
+  const state = {
+    cards: [
+      { id: 671, state: 'open', kind: 'notice', title: '普通提醒', text: '构建产物已更新。', options: [] },
+      { id: 672, state: 'open', kind: 'notice', title: '发布窗口确认', text: '今晚发布还是明早发布？', options: ['今晚发布', '明早发布'] },
+      { id: 673, state: 'open', kind: 'notice', title: '需要登录授权', text: '请提供验证码完成登录。', options: [] },
+      { id: 674, state: 'decided', kind: 'notice', title: '普通提醒', text: '已完成。', options: [] },
+    ],
+  };
+  const sweeper = createCardCloseoutSweeper({
+    config: { root: '/nonexistent-snapshot-root' },
+    hub: async (_cfg, url, opts = {}) => {
+      if (opts.method === 'POST') { writes.push([url, opts.body]); return { ok: true }; }
+      return state;
+    },
+    fetchState: async () => state,
+    log: () => {},
+  });
+  await sweeper.tick();
+  assert.equal(writes.length, 1);
+  assert.match(writes[0][0], /^\/v1\/cards\/671\/resolve$/);
+});
+
+test('审阅返工回归：纯通知巡检不得 resolve Hub 失败/停止通知卡（含缺 key 的 322/324 与无失败字样的 stopped 卡）', async t => {
+  const f = makeRuntimeFixture(t);
+  execFileSync('/usr/bin/sqlite3', [path.join(f.root, 'hub.db'),
+    'create table projections (collection text, data text);',
+    'create table runs (id integer, rule text);',
+    `insert into projections values ('cards', '${JSON.stringify({ id: 322, run_id: 45001, key: 'run:45001:failing', kind: 'notice' })}');`,
+    `insert into projections values ('cards', '${JSON.stringify({ id: 324, run_id: null, key: 'run:45002:stopped', kind: 'notice' })}');`,
+    `insert into projections values ('cards', '${JSON.stringify({ id: 325, run_id: null, key: 'run:45003:stopped', kind: 'notice' })}');`,
+    `insert into projections values ('cards', '${JSON.stringify({ id: 326, run_id: 45004, key: 'run:45004:failing', kind: 'notice' })}');`,
+    "insert into runs values (45001, '调度会话执行');",
+    "insert into runs values (45002, '调度会话执行');",
+    "insert into runs values (45003, '调度会话执行');",
+    "insert into runs values (45004, '调度会话执行');",
+  ]);
+  const writes = [];
+  // /v1/state 剥离 key/kind/rule：322/324/325 仅剩标题正文，必须经 hub.db 投影补齐后再判
+  const state = {
+    cards: [
+      { id: 322, state: 'open', title: '任务异常提醒', text: '请排查', options: ['已处理'] },
+      { id: 324, state: 'open', title: '任务异常提醒', text: '请排查', options: [] },
+      { id: 325, state: 'open', title: '「调度会话执行」连续 3 次自动处理没跑完', text: '已停止自动重试，仅可点击已处理。', options: ['已处理'] },
+      // 卡片视图看似纯通知，但 hub.db 投影表明是 run:<id>:failing 失败通知：不经投影补齐会被误 resolve
+      { id: 326, state: 'open', kind: 'notice', title: '状态同步', text: '后台数据同步完成。', options: [] },
+      { id: 671, state: 'open', kind: 'notice', title: '普通提醒', text: '构建产物已更新。', options: [] },
+    ],
+  };
+  const sweeper = createCardCloseoutSweeper({
+    config: { root: f.root },
+    hub: async (_cfg, url, opts = {}) => {
+      if (opts.method === 'POST') { writes.push(url); return { ok: true }; }
+      return state;
+    },
+    fetchState: async () => state,
+    log: () => {},
+  });
+  await sweeper.tick();
+  assert.equal(writes.length, 1, `只应 resolve 纯通知卡 671，实际：${JSON.stringify(writes)}`);
+  assert.match(writes[0], /^\/v1\/cards\/671\/resolve$/);
 });

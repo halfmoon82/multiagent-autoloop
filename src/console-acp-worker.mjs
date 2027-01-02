@@ -17,6 +17,8 @@ import { createSessionPluginService } from './session-plugins.mjs';
 import { resolveRunContinuationId } from './pr-review-sweep.mjs';
 import { appendUsageRequestLedger, sanitizeScalarUsage } from './provider-usage.mjs';
 import { buildHubAcpResultEvent, canonicalPlatformFromHint } from './hub-acp-usage.mjs';
+import { realDecisionOptions, hasExplicitAuthOrDeviceRequest } from './card-quality.mjs';
+import { HUMAN_GATES, isExhaustedEscalation } from './card-router.mjs';
 
 // 从受管 worker/runs/<runId>-<attempt>/context.json 解析运行根目录与普通 Hub 数字 runId/attempt。
 function parseHubContextRun(contextFile) {
@@ -343,6 +345,72 @@ export function stripSchedulingTimersFromReceipt(text, { log = console.error, la
     log(`[console-acp-worker] ${label}回执已自动剥离 timers 轮询闹钟（共 ${timersCount + pollingLater} 项）`);
     return `${open}${JSON.stringify(next)}${close}`;
   });
+}
+
+// Spec §2.4：回执出口结构化过滤守卫——任何 notice（或无 ≥2 个真实选项且不含明确凭据/密钥/真机操作授权请求的
+// 回执卡片项）不得写入 Hub 卡片表；剥离并保留原文到会话正文/事件留痕，避免静默丢信息。
+function hitsHumanGateForReceipt(item) {
+  const labels = (Array.isArray(item.options) ? item.options : [])
+    .map(opt => (typeof opt === 'string' ? opt : String(opt?.label ?? opt?.name ?? opt?.title ?? opt?.value ?? '')))
+    .join('\n');
+  const haystack = [item.title, item.text, item.background, item.about, item.reason, item.decisionReason, labels]
+    .filter(Boolean).join('\n').toLowerCase();
+  if (!haystack) return false;
+  return Object.values(HUMAN_GATES).some(words => words.some(word => haystack.includes(word.toLowerCase())))
+    || isExhaustedEscalation(item);
+}
+
+function isAllowedReceiptCardItem(item) {
+  if (!item || typeof item !== 'object') return false;
+  if (hasExplicitAuthOrDeviceRequest(item)) return true;
+  if (realDecisionOptions(item).length >= 2) return true;
+  // 命中财务/隐私/对外/穷尽等人工门禁的 0/1 选项 ask 放行到 card-router（由门禁质量改写/兜底呈报裁定），
+  // 不得在此被剥离为纯通知而绕过 gateQualityRewrite/fallbackPresented。
+  return hitsHumanGateForReceipt(item);
+}
+
+function describeReceiptCardItem(item) {
+  const title = String(item?.title ?? item?.summary ?? '').trim();
+  const text = String(item?.text ?? item?.detail ?? '').trim();
+  if (title && text) return `${title}：${text}`;
+  return title || text || '（无标题通知）';
+}
+
+export function stripPureNoticeCardsFromReceipt(text, { log = console.error, label = '调度轮' } = {}) {
+  if (typeof text !== 'string' || !text.includes('```agent-autoloop')) return text;
+  let strippedCount = 0;
+  const preserved = [];
+  const replaced = text.replace(SCHEDULING_RECEIPT_FENCE, (full, open, body, close) => {
+    let parsed;
+    try { parsed = JSON.parse(body); } catch { return full; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return full;
+    const next = { ...parsed };
+    let changed = false;
+    for (const field of ['notice', 'ask']) {
+      if (!Array.isArray(parsed[field])) continue;
+      const kept = [];
+      for (const item of parsed[field]) {
+        if (item && typeof item === 'object' && item.cancel === true) { kept.push(item); continue; }
+        if (isAllowedReceiptCardItem(item)) { kept.push(item); continue; }
+        preserved.push(describeReceiptCardItem(item));
+        strippedCount += 1;
+        changed = true;
+      }
+      if (!kept.length) delete next[field];
+      else next[field] = kept;
+    }
+    if (!changed) return full;
+    return `${open}${JSON.stringify(next)}${close}`;
+  });
+  if (!strippedCount) return text;
+  log(`[console-acp-worker] ${label}回执已自动剥离纯通知卡（共 ${strippedCount} 项），原文保留在会话正文`);
+  const block = `【纯通知已剥离为会话记录（不写入中台卡片）】\n${preserved.map(line => `- ${line}`).join('\n')}`;
+  const fenceIndex = replaced.search(/(?<=^|\n)[ \t]*```agent-autoloop[ \t]*\r?\n/);
+  if (fenceIndex === -1) return `${replaced}\n\n${block}`;
+  const before = replaced.slice(0, fenceIndex);
+  const after = replaced.slice(fenceIndex);
+  const separator = before.trim() ? (before.endsWith('\n') ? '\n' : '\n\n') : '';
+  return `${before}${separator}${block}\n\n${after}`;
 }
 const isReceiptRepair = prompt => typeof prompt === 'string' && prompt.startsWith(REPAIR_PREFIX) && prompt.endsWith(REPAIR_SUFFIX);
 
@@ -760,7 +828,7 @@ export class ConsoleWorkerRequests {
       }
     }
     if (scheduling) prompt += '\n【Hub 回执传输格式】agent-autoloop 开始和结束代码围栏必须各自独立占一行，前后使用换行。events[].detail 必须是文字；结构化动作先 JSON.stringify 成 JSON 字符串，不能直接放对象。只回传已经获授权的动作，不扩大执行授权。禁止在调度轮回执中设置 timers / later 定时复查闹钟（由控制台 0 Token 巡检事件驱动唤醒）。禁止单次或循环 sleep/轮询干等超过 4 分钟；超时未完成按既有回执如实报告进度与未决项（不新设 timers/later）。';
-    if (scheduling) prompt += '\n【进度汇报】普通进度、已完成事项和无待决项只写会话正文，不要放进 notice 或 ask；需要跟踪的未解决工程异常按既有 notice 契约留痕。';
+    if (scheduling) prompt += '\n【进度汇报与发卡纪律】普通进度、已完成事项、无待决项与需跟踪的未解决工程异常只写会话正文或调度事件（events），不要放进 notice 或 ask；严禁使用 notice 发送中台卡片；只有需要主人拍板且带 ≥2 个真实选项的决策卡，或明确凭据/密钥/真机操作授权请求才可进入回执卡片项。';
     const prChain = !scheduling && Boolean(body.prChain || prior?.prChain || isPrChainTurn({ rule: body.rule, prompt: body.prompt }));
     if (prChain) prompt += '\n【PR 审阅链回执约束】禁止在回执中设置 timers / later 定时复查闹钟（PR 审阅与返工闭环由控制台 0 Token 巡检事件驱动；确需人工介入或被阻塞时直接输出对应结论首行）。禁止 sleep/轮询干等超过 4 分钟；超时未就绪按既有结论首行如实返回当前状态或阻塞，不写 waiting 回执。';
     let coldHandoff = false;
@@ -858,7 +926,8 @@ export class ConsoleWorkerRequests {
     if (current?.status !== 'idle' || current.stopReason !== 'end_turn' || current.hasPendingPermissions || current.pendingPermissions?.length || !rawText?.trim()) throw new Error('worker ended without a completed text response');
     const stripLabel = entry.scheduling === true ? '调度轮' : (entry.prChain === true ? 'PR 审阅/返工轮' : null);
     const cleanedRawText = stripAcpCompressionFailureNoise(rawText);
-    const text = stripLabel ? stripSchedulingTimersFromReceipt(cleanedRawText, { label: stripLabel }) : cleanedRawText;
+    const timersStrippedText = stripLabel ? stripSchedulingTimersFromReceipt(cleanedRawText, { label: stripLabel }) : cleanedRawText;
+    const text = entry.scheduling === true ? stripPureNoticeCardsFromReceipt(timersStrippedText, { label: stripLabel ?? '调度轮' }) : timersStrippedText;
     // 所有完成的 worker 请求都落续接档案（不止调度轮）：控制台重启后 card.answered 投递、裸 resume 与回执修复才能恢复（#707/#708）。
     // shortcut: 档案只增不清，量随 worker 请求数增长；单文件 <10KB，积压成问题时再加清理。
     if (entry.root && entry.session?.sessionId) {
@@ -1158,7 +1227,10 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         const completed = await request(`/api/worker-sessions/${requestId}/finish`, {});
         const stripLabel = scheduling ? '调度轮' : (prChain ? 'PR 审阅/返工轮' : null);
         const finalText = typeof completed.text === 'string'
-          ? stripAcpCompressionFailureNoise(stripLabel ? stripSchedulingTimersFromReceipt(completed.text, { label: stripLabel }) : completed.text)
+          ? (() => {
+            const stripped = stripAcpCompressionFailureNoise(stripLabel ? stripSchedulingTimersFromReceipt(completed.text, { label: stripLabel }) : completed.text);
+            return scheduling ? stripPureNoticeCardsFromReceipt(stripped, { label: '调度轮' }) : stripped;
+          })()
           : completed.text;
         const settledObserved = completed.observedUsage ?? lastSessionObservedUsage ?? null;
         const settledPlatform = inferTurnPlatform(turn, current, completed.billingUsage?.provider ?? settledObserved?.provider ?? null);
