@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>改动前/改动后对照：NoMoTo 品牌统一与 ADE/Harness 消歧（阶段 A）</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f6f8f5;
+      --card: #ffffff;
+      --ink: #182a23;
+      --muted: #4b6158;
+      --line: #d4dfd7;
+      --old-bg: #fff5f5;
+      --old-border: #e6b8b8;
+      --old-ink: #8a2c2c;
+      --new-bg: #f1faf5;
+      --new-border: #a9d9be;
+      --new-ink: #17613d;
+      --badge: #e7efe9;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 20px 44px;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      line-height: 1.55;
+      font-size: 14px;
+    }
+    .wrap { max-width: 1080px; margin: 0 auto; }
+    header {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 20px 24px;
+      margin-bottom: 18px;
+    }
+    h1 { margin: 0 0 8px; font-size: 21px; }
+    .meta { color: var(--muted); font-size: 13px; margin: 0; }
+    .summary {
+      display: inline-block;
+      margin-top: 10px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--badge);
+      color: var(--ink);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .surface {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 18px 22px;
+      margin-bottom: 16px;
+      break-inside: avoid;
+    }
+    .surface h2 {
+      margin: 0 0 4px;
+      font-size: 16px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .tag {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--badge);
+      color: var(--muted);
+    }
+    .desc { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    @media (max-width: 720px) { .grid { grid-template-columns: 1fr; } }
+    .box {
+      border-radius: 8px;
+      padding: 12px 14px;
+      border: 1px solid var(--line);
+    }
+    .box.old { background: var(--old-bg); border-color: var(--old-border); }
+    .box.new { background: var(--new-bg); border-color: var(--new-border); }
+    .box h3 {
+      margin: 0 0 8px;
+      font-size: 12px;
+      letter-spacing: .04em;
+      text-transform: uppercase;
+    }
+    .box.old h3 { color: var(--old-ink); }
+    .box.new h3 { color: var(--new-ink); }
+    .box p, .box li { margin: 4px 0; font-size: 13px; word-break: break-all; }
+    .box ul { margin: 4px 0 0 16px; padding: 0; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      background: rgba(24, 42, 35, 0.06);
+      padding: 1px 4px;
+      border-radius: 4px;
+    }
+    .mockbar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 12px;
+      margin-bottom: 8px;
+      border-radius: 6px;
+      background: #fff;
+      border: 1px solid var(--line);
+      font-size: 13px;
+    }
+    .mockbar strong { font-size: 15px; }
+    .mockbar a { color: #365949; text-decoration: none; border-bottom: 1px dashed #9cb3a7; }
+    footer {
+      color: var(--muted);
+      font-size: 12px;
+      text-align: center;
+      margin-top: 20px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>改动前 / 改动后对照：NoMoTo 品牌统一与 ADE / Harness 消歧（阶段 A）</h1>
+      <p class="meta">Plan ID：<code>2027-01-02-nomoto-rebrand-seo</code> · Epic：#1668 · 状态：待主人确认设计基线（仅涉及链接、文案与机器可读元数据，<strong>视觉布局零变化</strong>）</p>
+      <span class="summary">共 3 个涉及界面文件表面的改动 · 零样式/配色/结构变更 · 历史下载链接保持不变</span>
+    </header>
+
+    <section class="surface" data-surface-id="site-repo-links-and-schema">
+      <h2>1. 官网中英文页与长文：仓库链接与 ADE / Harness 消歧元数据 <span class="tag">site-repo-links-and-schema</span><span class="tag">change: modify</span></h2>
+      <p class="desc">涉及文件：<code>scripts/lib/nomoto-site/index.html</code>、<code>en.html</code>、<code>harness.html</code>、<code>llms.txt</code>、<code>sitemap.xml</code>（以及根 <code>README.md</code> / <code>README.zh-CN.md</code>）。页面排版、配色、截图、10 问 FAQ 与历史版本下载按钮保持原样。</p>
+      <div class="grid">
+        <div class="box old">
+          <h3>改动前（当前）</h3>
+          <ul>
+            <li>仓库与 Star 按钮、<code>git clone</code>、<code>codeRepository</code>、<code>sameAs</code>：<code>https://github.com/halfmoon82/multiagent-autoloop</code></li>
+            <li>README 主标题：<code># NoMoTo · Multiagent Autoloop</code></li>
+            <li>JSON-LD：无 <code>applicationSubCategory</code>、无 <code>disambiguatingDescription</code>、<code>keywords</code> 不含 <code>Agent Harness</code></li>
+            <li><code>harness.html</code>：未关联主软件实体 <code>#software</code></li>
+            <li><code>llms.txt</code>：无 <code>Category</code> / <code>Disambiguation</code> 声明，链接为旧仓库</li>
+          </ul>
+        </div>
+        <div class="box new">
+          <h3>改动后（目标）</h3>
+          <ul>
+            <li>所有仓库/Star/文档链接统一：<code>https://github.com/halfmoon82/nomoto</code>（历史 <code>v2.6.1</code>/<code>v2.0.0</code> 下载链接保留原样）</li>
+            <li>README 主标题：纯 <code># NoMoTo</code> + AI Agent Harness / ADE 品类副标（不拼 <code>NoMoTo ADE</code>）</li>
+            <li>JSON-LD 补充 <code>applicationSubCategory</code>、<code>Agent Harness</code> 关键词与 <code>disambiguatingDescription</code>（注明与船舶模型、日本姓氏无关）</li>
+            <li><code>harness.html</code> 增加 <code>about: #software</code> 互链</li>
+            <li><code>llms.txt</code> 补充品类与消歧三行声明并切换新仓库地址</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="surface" data-surface-id="console-topbar-links">
+      <h2>2. 网页控制台与手机端顶栏：仓库与加星链接 <span class="tag">console-topbar-links</span><span class="tag">change: modify</span></h2>
+      <p class="desc">涉及文件：<code>public/index.html</code>、<code>mobile/app/www/index.html</code>。顶栏外观、文字、星标图标完全不变，仅切换点击跳转的 GitHub 目标地址。</p>
+      <div class="grid">
+        <div class="box old">
+          <h3>改动前（当前）</h3>
+          <div class="mockbar"><strong>NoMoTo</strong> <a href="https://github.com/halfmoon82/multiagent-autoloop">powered by halfmoon82</a> <span>☆</span></div>
+          <p>点击跳转：<code>https://github.com/halfmoon82/multiagent-autoloop</code></p>
+        </div>
+        <div class="box new">
+          <h3>改动后（目标）</h3>
+          <div class="mockbar"><strong>NoMoTo</strong> <a href="https://github.com/halfmoon82/nomoto">powered by halfmoon82</a> <span>☆</span></div>
+          <p>点击跳转：<code>https://github.com/halfmoon82/nomoto</code>（保留新窗口打开与安全属性）</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="surface" data-surface-id="mobile-update-source-copy">
+      <h2>3. 手机端「软件更新」来源提示文案 <span class="tag">mobile-update-source-copy</span><span class="tag">change: modify</span></h2>
+      <p class="desc">涉及文件：<code>mobile/app/www/update.mjs</code>（第 90、101 行）。界面排版不变，仅把显示的 GitHub 来源域名文案改为新仓库名。</p>
+      <div class="grid">
+        <div class="box old">
+          <h3>改动前（当前）</h3>
+          <p>检查源文案：<code>github.com/halfmoon82/multiagent-autoloop</code></p>
+        </div>
+        <div class="box new">
+          <h3>改动后（目标）</h3>
+          <p>检查源文案：<code>github.com/halfmoon82/nomoto</code></p>
+          <p>兼容策略：底层仍保留 <code>LEGACY_RELEASE_REPO</code> 等旧名兜底常量，确保更名前后双源可用。</p>
+        </div>
+      </div>
+    </section>
+
+    <footer>不涉及改动：三个客户端安装包 ID、环境变量、目录名、上游 <code>halfmoon82/agent-autoloop</code> 与历史归档安装包链接。确认本对照页后即可创建阶段 A DAG 运行。</footer>
+  </div>
+</body>
+</html>

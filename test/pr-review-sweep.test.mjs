@@ -2637,3 +2637,15 @@ test('#1639 F2/P1-1：attachPrReviewEdgeSweeper 挂到 hubSnapshot.onPersisted �
   await attached.sweeper.waitForIdle();
   assert.equal(attached.sweeper.state().inFlight, false);
 });
+
+test('#1639 P1-1 生产装配：scripts/start.mjs 在 listen 后把边沿补位挂到 server.hubSnapshot 并在关闭时停止', () => {
+  const startSrc = readFileSync(new URL('../scripts/start.mjs', import.meta.url), 'utf8');
+  assert.match(startSrc, /import \{[^}]*attachPrReviewEdgeSweeper[^}]*\} from '\.\.\/src\/pr-review-sweep\.mjs'/, '必须引入 attachPrReviewEdgeSweeper');
+  assert.match(startSrc, /attachPrReviewEdgeSweeper\(server\.hubSnapshot,\s*\{[^}]*root:\s*config\.root/, '必须在生产入口把边沿补位挂到 server.hubSnapshot 并传运行目录');
+  assert.match(startSrc, /AUTOLOOP_PR_EDGE_SWEEP !== '0'/, '必须保留环境变量开关');
+  assert.match(startSrc, /prEdgeSweep\?\.stop\(\)/, 'stopNotifier 必须停止边沿补位（不泄漏定时器/子进程）');
+  assert.match(startSrc, /server\.on\('close', stopNotifier\)/, '关闭事件必须串起 stopNotifier');
+  const listenAt = startSrc.indexOf('server.listen(');
+  const attachAt = startSrc.indexOf('attachPrReviewEdgeSweeper(server.hubSnapshot');
+  assert.ok(listenAt > 0 && attachAt > listenAt, '边沿补位必须在 listen 就绪后才挂载');
+});

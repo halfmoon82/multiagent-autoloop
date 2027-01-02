@@ -727,7 +727,7 @@ try {
   await page.locator('[data-type-override="scheduling"]').click();
   await page.locator('#create-session').click();
   await page.locator('#new-session-conflict').waitFor({ state: 'visible', timeout: 3000 });
-  assert.ok((await page.locator('#new-session-conflict-text').innerText()).includes('已有一个进行中的调度会话'), 'conflict must explain the existing session inside the dialog');
+  assert.ok((await page.locator('#new-session-conflict-text').innerText()).includes('已有未关闭的调度会话'), 'conflict must explain the existing session inside the dialog');
   assert.equal(await page.locator('#conflict-continue').isVisible(), true, 'continue-old-session action must be offered');
   assert.equal(await page.locator('#conflict-replace').isVisible(), true, 'close-and-create action must be offered');
   assert.equal(schedulingSessions.startCalls.length, startsBeforeDuplicate, 'a conflicting request must not start a session or send a first turn');

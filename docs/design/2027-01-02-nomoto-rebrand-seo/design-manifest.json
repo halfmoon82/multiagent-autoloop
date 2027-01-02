@@ -1,0 +1,70 @@
+{
+  "schema": 2,
+  "designId": "2027-01-02-nomoto-rebrand-seo",
+  "artifacts": [
+    {
+      "path": "docs/2027-01-02-nomoto-rebrand-seo-design.html",
+      "sha256": "e27b671323f5f732e580166de02424a3f9e87d20ca14bf65f703879d9477978d"
+    },
+    {
+      "path": "docs/2027-01-02-nomoto-rebrand-seo-design.pdf",
+      "sha256": "245e9e87cccc7762e9b895433da9faf2406d3afd002402b89dc012640fb3c2a2"
+    }
+  ],
+  "surfaces": [
+    {
+      "id": "site-repo-links-and-schema",
+      "route": "/",
+      "change": "modify",
+      "comparisonPath": "docs/2027-01-02-nomoto-rebrand-seo-design.html",
+      "referencePaths": [
+        "docs/2027-01-02-nomoto-rebrand-seo-design.html"
+      ],
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "zh-en-links-and-schema"
+      ],
+      "interactions": [
+        "open-github-repo-link"
+      ]
+    },
+    {
+      "id": "console-topbar-links",
+      "route": "overview",
+      "change": "modify",
+      "comparisonPath": "docs/2027-01-02-nomoto-rebrand-seo-design.html",
+      "referencePaths": [
+        "docs/2027-01-02-nomoto-rebrand-seo-design.html"
+      ],
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "topbar-brand-links"
+      ],
+      "interactions": [
+        "open-github-star-link"
+      ]
+    },
+    {
+      "id": "mobile-update-source-copy",
+      "route": "admin",
+      "change": "modify",
+      "comparisonPath": "docs/2027-01-02-nomoto-rebrand-seo-design.html",
+      "referencePaths": [
+        "docs/2027-01-02-nomoto-rebrand-seo-design.html"
+      ],
+      "viewports": [
+        "390x844"
+      ],
+      "states": [
+        "update-source-host-label"
+      ],
+      "interactions": []
+    }
+  ]
+}

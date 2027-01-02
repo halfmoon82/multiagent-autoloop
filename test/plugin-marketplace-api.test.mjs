@@ -745,7 +745,13 @@ http.createServer((req, res) => {
     check();
   });
 
-  // 触发控制台主进程启动 billion-context 代理
+  // 实例创建预热（P1-2）会在主进程启动后自动拉起代理；先等它落地，避免与 restart 赛跑导致子进程计数不确定
+  await waitFor(() => readBiliPids().length >= 1, 8000);
+  const prewarmPids = readBiliPids();
+  assert.equal(prewarmPids.length, 1, '控制台启动预热应只启动 1 个代理子进程');
+  assert.ok(pidAlive(prewarmPids[0]), '启动预热拉起的代理子进程必须存活');
+
+  // 触发控制台主进程重启 billion-context 代理：旧子进程回收、新子进程接管
   const restartRes = await fetch(`http://127.0.0.1:${port}/api/session-plugins/billion-context/restart`, {
     method: 'POST',
     headers: webHeaders,
@@ -753,8 +759,11 @@ http.createServer((req, res) => {
   });
   assert.equal(restartRes.status, 200, 'restart 应成功启动代理');
   const biliPids = readBiliPids();
-  assert.equal(biliPids.length, 1, '控制台主进程应启动 1 个代理子进程');
-  const biliPid = biliPids[0];
+  assert.equal(biliPids.length, 2, 'restart 应只追加 1 个代理子进程');
+  const livePids = biliPids.filter(pidAlive);
+  assert.equal(livePids.length, 1, 'restart 后应只保留 1 个存活的代理子进程（旧子进程已回收）');
+  const biliPid = livePids[0];
+  assert.notEqual(biliPid, prewarmPids[0], 'restart 后应换成新的代理子进程');
   assert.ok(pidAlive(biliPid), '发送 SIGTERM 前代理子进程必须存活');
 
   // 发起一个故意停在请求体半途的在途 HTTP 请求，验证 SIGTERM 期间 server.close 排空不被抢断
