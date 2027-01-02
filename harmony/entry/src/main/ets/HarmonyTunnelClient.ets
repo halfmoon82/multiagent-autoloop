@@ -1190,13 +1190,34 @@ function invokeWithAbortAndTimeout(
         const res = await fetchFn(url, init);
         finishOk(res);
       } catch (err) {
-        finishErr(err instanceof Error ? err : new Error(String(err)));
+        finishErr(normalizeTunnelError(err as Object));
       }
     })();
   });
 }
 
 const SESSION_CREATE_REMOTE_TIMEOUT_MS = 30000;
+const NETWORK_KIT_TIMEOUT_ERROR_CODE = 2300028;
+
+interface HarmonyErrorLike {
+  code?: number | string;
+  name?: string;
+  message?: string;
+}
+
+function normalizeTunnelError(err: Object): Error {
+  if (err instanceof Error) return err;
+  const info = err as HarmonyErrorLike;
+  const codeText = info && info.code !== undefined && info.code !== null ? String(info.code) : '';
+  const nameText = info && typeof info.name === 'string' ? info.name : '';
+  const msgText = info && typeof info.message === 'string' ? info.message : '';
+  const parts: string[] = [];
+  if (nameText) parts.push(nameText);
+  if (codeText) parts.push(`code=${codeText}`);
+  if (msgText) parts.push(msgText);
+  if (parts.length > 0) return new Error(parts.join(' '));
+  return new Error(String(err));
+}
 
 function isHarmonySessionCreateRequest(method: string | undefined, safePath: string): boolean {
   const verb = String(method ?? 'GET').toUpperCase();
@@ -1206,8 +1227,20 @@ function isHarmonySessionCreateRequest(method: string | undefined, safePath: str
 }
 
 function isTunnelTimeoutError(err: Object): boolean {
+  if (err && typeof err === 'object') {
+    const info = err as HarmonyErrorLike;
+    const numCode = Number(info.code);
+    if (Number.isFinite(numCode) && numCode === NETWORK_KIT_TIMEOUT_ERROR_CODE) return true;
+    const codeStr = info.code !== undefined && info.code !== null ? String(info.code) : '';
+    const nameStr = typeof info.name === 'string' ? info.name : '';
+    const msgStr = typeof info.message === 'string' ? info.message : '';
+    const combined = `${codeStr} ${nameStr} ${msgStr}`;
+    if (/\b2300028\b|DIRECT_CONNECT_TIMEOUT|AbortError|TimeoutError|timed?\s*out|ETIMEDOUT/i.test(combined)) {
+      return true;
+    }
+  }
   const text = String(err ?? '');
-  return /DIRECT_CONNECT_TIMEOUT|AbortError|TimeoutError|timed?\s*out|ETIMEDOUT/i.test(text);
+  return /\b2300028\b|DIRECT_CONNECT_TIMEOUT|AbortError|TimeoutError|timed?\s*out|ETIMEDOUT/i.test(text);
 }
 
 function sessionCreateUncertainResponse(): HarmonyHttpResponse {
@@ -1608,6 +1641,10 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
           );
           if (res.status !== 502) {
             setRouteState(consoleId, 'p2p');
+            return res;
+          }
+          // 非幂等新建会话在 lanOrigin 收到 502 后绝不穿透重发 relay/custom-domain，避免重复建会话或掩盖明确业务报错。
+          if (isSessionCreate) {
             return res;
           }
         } catch (err) {

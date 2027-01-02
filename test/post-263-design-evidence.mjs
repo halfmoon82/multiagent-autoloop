@@ -9,6 +9,8 @@ import path from 'node:path';
 import process from 'node:process';
 import { chromium } from '@playwright/test';
 import { createConsoleServer } from '../src/server.mjs';
+import { createDagService } from '../src/dag-service.mjs';
+import { createRunStore } from '../src/dag-run.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { registerSessionArtifact, snapshotArtifacts } from '../src/artifacts.mjs';
@@ -295,11 +297,8 @@ async function runSessionCreateAndHarmonyDagEvidence(targetDir) {
     dispose() {},
   };
 
-  const dagService = {
-    listRuns: () => [],
-    getRun: () => null,
-    archiveSummary: () => ({ runs: [], total: 0 }),
-  };
+  const dagStore = createRunStore({ directory: path.join(runtimeRoot, 'dag-runs') });
+  const dagService = createDagService({ root: runtimeRoot, store: dagStore });
 
   const hub = await fakeHub((req, res) => {
     if (req.url === '/v1/state') return json(res, { runs: [], cards: [], lines: [], spending: {} });
@@ -341,8 +340,14 @@ async function runSessionCreateAndHarmonyDagEvidence(targetDir) {
       const page = await context.newPage();
       page.setDefaultTimeout(15000);
       const pageErrors = [];
+      const unexpectedServerErrors = [];
       page.on('dialog', dialog => dialog.accept());
       page.on('pageerror', err => pageErrors.push(err.message));
+      page.on('response', res => {
+        if (res.status() >= 500 && !(res.request().method() === 'POST' && res.url().includes('/api/scheduling-sessions'))) {
+          unexpectedServerErrors.push(`${res.status()} ${res.url()}`);
+        }
+      });
 
       let createMode = 'uncertain-missing';
       await page.route('**/api/scheduling-sessions', async route => {
@@ -394,19 +399,35 @@ async function runSessionCreateAndHarmonyDagEvidence(targetDir) {
         return Boolean(box && !box.hidden);
       }, null, { timeout: 5000 });
 
-      const conflictMetrics = await page.evaluate(() => ({
-        text: document.getElementById('new-session-conflict-text')?.textContent || '',
-        continueVisible: Boolean(document.getElementById('conflict-continue')?.getBoundingClientRect().height > 0),
-        replaceVisible: Boolean(document.getElementById('conflict-replace')?.getBoundingClientRect().height > 0),
-        scrollWidth: document.documentElement.scrollWidth,
-        innerWidth: window.innerWidth,
-      }));
+      const conflictMetrics = await page.evaluate(() => {
+        const dialog = document.getElementById('new-session-dialog');
+        const box = document.getElementById('new-session-conflict');
+        if (box && typeof box.scrollIntoView === 'function') box.scrollIntoView({ block: 'end' });
+        if (dialog && dialog.scrollHeight > dialog.clientHeight) dialog.scrollTop = dialog.scrollHeight;
+        const boxRect = box?.getBoundingClientRect();
+        const notice = document.getElementById('notice');
+        return {
+          text: document.getElementById('new-session-conflict-text')?.textContent || '',
+          continueVisible: Boolean(document.getElementById('conflict-continue')?.getBoundingClientRect().height > 0),
+          replaceVisible: Boolean(document.getElementById('conflict-replace')?.getBoundingClientRect().height > 0),
+          boxInViewport: Boolean(boxRect && boxRect.height > 0 && boxRect.top >= 0 && boxRect.bottom <= window.innerHeight + 1),
+          noticeHidden: Boolean(!notice || notice.hidden),
+          noticeText: document.getElementById('notice-text')?.textContent?.trim() || '',
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+        };
+      });
       if (pageErrors.length) throw new Error(`pageerror at ${viewport.name} conflict-unclosed: ${pageErrors.join('; ')}`);
+      if (unexpectedServerErrors.length) throw new Error(`5xx response at ${viewport.name} conflict-unclosed: ${unexpectedServerErrors.join('; ')}`);
+      if (!conflictMetrics.noticeHidden) throw new Error(`Unexpected #notice banner at ${viewport.name} conflict-unclosed: ${conflictMetrics.noticeText}`);
       if (!conflictMetrics.text.includes('已有未关闭的普通会话') || !conflictMetrics.text.includes('空闲') || !conflictMetrics.text.includes('初始化中') || !conflictMetrics.text.includes('出错')) {
         throw new Error(`Conflict text mismatch at ${viewport.name}: ${conflictMetrics.text}`);
       }
       if (!conflictMetrics.continueVisible || !conflictMetrics.replaceVisible) {
         throw new Error(`Conflict action buttons missing at ${viewport.name}`);
+      }
+      if (!conflictMetrics.boxInViewport) {
+        throw new Error(`Conflict prompt area clipped outside viewport at ${viewport.name}`);
       }
       if (conflictMetrics.scrollWidth > conflictMetrics.innerWidth + 1) {
         throw new Error(`Horizontal overflow at ${viewport.name} conflict-unclosed: ${conflictMetrics.scrollWidth} > ${conflictMetrics.innerWidth}`);
@@ -425,7 +446,7 @@ async function runSessionCreateAndHarmonyDagEvidence(targetDir) {
         surfaceId: 'session-create-dialog',
         viewport: viewport.name,
         state: 'conflict-unclosed',
-        detail: `Verified unclosed conflict copy (空闲 / 初始化中 / 出错) and action buttons at ${viewport.name}.`,
+        detail: `Verified unclosed conflict copy (空闲 / 初始化中 / 出错), scrolled prompt area visibility, and zero #notice errors at ${viewport.name}.`,
       });
 
       // 触发 conflict-replace：模拟 SESSION_CREATE_UNCERTAIN 且刷新未见新会话 -> 中性核对提示
@@ -435,15 +456,31 @@ async function runSessionCreateAndHarmonyDagEvidence(targetDir) {
         return Boolean(err && !err.hidden && err.textContent.includes('创建结果暂未确认'));
       }, null, { timeout: 10000 });
 
-      const uncertainMetrics = await page.evaluate(() => ({
-        dialogOpen: Boolean(document.getElementById('new-session-dialog')?.open),
-        errorText: document.getElementById('new-session-error')?.textContent || '',
-        scrollWidth: document.documentElement.scrollWidth,
-        innerWidth: window.innerWidth,
-      }));
+      const uncertainMetrics = await page.evaluate(() => {
+        const dialog = document.getElementById('new-session-dialog');
+        const errBox = document.getElementById('new-session-error');
+        if (errBox && typeof errBox.scrollIntoView === 'function') errBox.scrollIntoView({ block: 'end' });
+        if (dialog && dialog.scrollHeight > dialog.clientHeight) dialog.scrollTop = dialog.scrollHeight;
+        const errRect = errBox?.getBoundingClientRect();
+        const notice = document.getElementById('notice');
+        return {
+          dialogOpen: Boolean(dialog?.open),
+          errorText: errBox?.textContent || '',
+          errInViewport: Boolean(errRect && errRect.height > 0 && errRect.top >= 0 && errRect.bottom <= window.innerHeight + 1),
+          noticeHidden: Boolean(!notice || notice.hidden),
+          noticeText: document.getElementById('notice-text')?.textContent?.trim() || '',
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+        };
+      });
       if (pageErrors.length) throw new Error(`pageerror at ${viewport.name} create-uncertain: ${pageErrors.join('; ')}`);
+      if (unexpectedServerErrors.length) throw new Error(`5xx response at ${viewport.name} create-uncertain: ${unexpectedServerErrors.join('; ')}`);
+      if (!uncertainMetrics.noticeHidden) throw new Error(`Unexpected #notice banner at ${viewport.name} create-uncertain: ${uncertainMetrics.noticeText}`);
       if (!uncertainMetrics.dialogOpen || !uncertainMetrics.errorText.includes('创建结果暂未确认') || uncertainMetrics.errorText.includes('新会话没建成')) {
         throw new Error(`Uncertain state mismatch at ${viewport.name}: ${JSON.stringify(uncertainMetrics)}`);
+      }
+      if (!uncertainMetrics.errInViewport) {
+        throw new Error(`Uncertain prompt area clipped outside viewport at ${viewport.name}`);
       }
       if (uncertainMetrics.scrollWidth > uncertainMetrics.innerWidth + 1) {
         throw new Error(`Horizontal overflow at ${viewport.name} create-uncertain: ${uncertainMetrics.scrollWidth} > ${uncertainMetrics.innerWidth}`);
@@ -492,7 +529,9 @@ async function runSessionCreateAndHarmonyDagEvidence(targetDir) {
       const page = await context.newPage();
       page.setDefaultTimeout(15000);
       const pageErrors = [];
+      const serverErrors = [];
       page.on('pageerror', err => pageErrors.push(err.message));
+      page.on('response', res => { if (res.status() >= 500) serverErrors.push(`${res.status()} ${res.url()}`); });
 
       const capacityScenario = { running: 2, queued: 0, configuredCapacity: 5, dispatchable: null, waitingReason: 'none' };
       await page.route(u => u.pathname.endsWith('/api/state'), async route => {
@@ -506,21 +545,29 @@ async function runSessionCreateAndHarmonyDagEvidence(targetDir) {
         }
       });
 
+      const dagRunsLoaded = page.waitForResponse(res => res.url().includes('/api/dag-runs'));
       await page.goto(`${baseUrl}/?shell=harmony`, { waitUntil: 'domcontentloaded' });
+      const dagRunsRes = await dagRunsLoaded;
+      if (dagRunsRes.status() !== 200) throw new Error(`GET /api/dag-runs failed: HTTP ${dagRunsRes.status()}`);
       await page.waitForFunction(() => Boolean(document.querySelector('#capacity-status [data-capacity-status]')), null, { timeout: 10000 });
 
       const overviewMetrics = await page.evaluate(() => {
         const panel = document.querySelector('#capacity-status [data-capacity-status]');
         const rect = panel?.getBoundingClientRect();
+        const notice = document.getElementById('notice');
         return {
           shell: document.documentElement.dataset.shell || '',
           visible: Boolean(panel && getComputedStyle(panel).display !== 'none' && rect && rect.height > 0),
           text: panel?.textContent || '',
+          noticeHidden: Boolean(!notice || notice.hidden),
+          noticeText: document.getElementById('notice-text')?.textContent?.trim() || '',
           scrollWidth: document.documentElement.scrollWidth,
           innerWidth: window.innerWidth,
         };
       });
       if (pageErrors.length) throw new Error(`pageerror at harmony-overview-tab: ${pageErrors.join('; ')}`);
+      if (serverErrors.length) throw new Error(`5xx response at harmony-overview-tab: ${serverErrors.join('; ')}`);
+      if (!overviewMetrics.noticeHidden) throw new Error(`Unexpected #notice banner at harmony-overview-tab: ${overviewMetrics.noticeText}`);
       if (overviewMetrics.shell !== 'harmony' || !overviewMetrics.visible || !overviewMetrics.text.includes('调度状态')) {
         throw new Error(`Harmony overview capacity panel missing: ${JSON.stringify(overviewMetrics)}`);
       }
@@ -541,7 +588,7 @@ async function runSessionCreateAndHarmonyDagEvidence(targetDir) {
         surfaceId: 'harmony-dag-capacity',
         viewport: '390x844',
         state: 'harmony-overview-tab',
-        detail: 'Verified Harmony overview tab retains #capacity-status with zero horizontal overflow at 390x844.',
+        detail: 'Verified Harmony overview tab retains #capacity-status with zero #notice errors and zero horizontal overflow at 390x844.',
       });
 
       await page.evaluate(() => document.querySelector('.navigation [data-view="dag"]')?.click());
@@ -553,16 +600,21 @@ async function runSessionCreateAndHarmonyDagEvidence(targetDir) {
         const capRect = cap?.getBoundingClientRect();
         const newDag = document.getElementById('dag-new');
         const auditBtn = document.getElementById('harmony-dag-source-audit');
+        const notice = document.getElementById('notice');
         return {
           capDisplay: cap ? getComputedStyle(cap).display : '',
           capHeight: capRect?.height ?? -1,
           newDagVisible: Boolean(newDag && getComputedStyle(newDag).display !== 'none' && newDag.getBoundingClientRect().height > 0),
           auditVisible: Boolean(auditBtn && !auditBtn.hidden && getComputedStyle(auditBtn).display !== 'none' && auditBtn.getBoundingClientRect().height > 0),
+          noticeHidden: Boolean(!notice || notice.hidden),
+          noticeText: document.getElementById('notice-text')?.textContent?.trim() || '',
           scrollWidth: document.documentElement.scrollWidth,
           innerWidth: window.innerWidth,
         };
       });
       if (pageErrors.length) throw new Error(`pageerror at harmony-dag-tab: ${pageErrors.join('; ')}`);
+      if (serverErrors.length) throw new Error(`5xx response at harmony-dag-tab: ${serverErrors.join('; ')}`);
+      if (!dagMetrics.noticeHidden) throw new Error(`Unexpected #notice banner at harmony-dag-tab: ${dagMetrics.noticeText}`);
       if (dagMetrics.capDisplay !== 'none' || dagMetrics.capHeight !== 0) {
         throw new Error(`Harmony DAG tab still renders #dag-capacity-status: ${JSON.stringify(dagMetrics)}`);
       }

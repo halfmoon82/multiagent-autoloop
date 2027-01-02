@@ -742,11 +742,8 @@ test('鸿蒙版 DAG 页隐藏重复调度状态卡片，保留总览页与普通
     if (req.url === '/v1/state') return json(res, { runs: [], cards: [], lines: [], spending: {} });
     return json(res, { ok: true });
   });
-  const hdagService = {
-    listRuns: () => [],
-    getRun: () => null,
-    archiveSummary: () => ({ runs: [], total: 0 }),
-  };
+  const hstore = createRunStore({ directory: path.join(hroot, 'dag-runs') });
+  const hdagService = createDagService({ root: hroot, store: hstore });
   const hsessions = { async list() { return []; }, async listArchived() { return []; }, dispose() {} };
   const hserver = createConsoleServer({
     hubUrl: hhub.url,
@@ -781,7 +778,9 @@ test('鸿蒙版 DAG 页隐藏重复调度状态卡片，保留总览页与普通
       const hctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
       const page = await hctx.newPage();
       const hErrors = [];
+      const hServerErrors = [];
       page.on('pageerror', err => hErrors.push(err.message));
+      page.on('response', res => { if (res.status() >= 500) hServerErrors.push(`${res.status()} ${res.url()}`); });
       await attachCapacityRoute(page);
       await page.goto(`${hurl}/?shell=harmony`, { waitUntil: 'domcontentloaded' });
       await page.waitForFunction(() => Boolean(document.querySelector('#capacity-status [data-capacity-status]')), null, { timeout: 10000 });
@@ -789,16 +788,20 @@ test('鸿蒙版 DAG 页隐藏重复调度状态卡片，保留总览页与普通
       const overviewMetrics = await page.evaluate(() => {
         const el = document.querySelector('#capacity-status [data-capacity-status]');
         const rect = el?.getBoundingClientRect();
+        const notice = document.getElementById('notice');
         return {
           shell: document.documentElement.dataset.shell || '',
           visible: Boolean(el && getComputedStyle(el).display !== 'none' && rect && rect.height > 0),
           text: el?.textContent || '',
+          noticeHidden: Boolean(!notice || notice.hidden),
+          noticeText: document.getElementById('notice-text')?.textContent?.trim() || '',
           overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
         };
       });
       assert.equal(overviewMetrics.shell, 'harmony');
       assert.equal(overviewMetrics.visible, true, '鸿蒙总览页必须保留调度状态面板');
       assert.ok(overviewMetrics.text.includes('调度状态') && overviewMetrics.text.includes('已配置容量'), '鸿蒙总览页调度状态四格完整');
+      assert.equal(overviewMetrics.noticeHidden, true, `鸿蒙总览页顶部不得渲染报错横幅：${overviewMetrics.noticeText}`);
       assert.equal(overviewMetrics.overflow, false, '鸿蒙总览页不得横向溢出');
 
       await page.evaluate(() => document.querySelector('.navigation [data-view="dag"]')?.click());
@@ -811,12 +814,15 @@ test('鸿蒙版 DAG 页隐藏重复调度状态卡片，保留总览页与普通
         const newDag = document.getElementById('dag-new');
         const auditBtn = document.getElementById('harmony-dag-source-audit');
         const stage = document.getElementById('harmony-dag-stage');
+        const notice = document.getElementById('notice');
         return {
           capDisplay: style?.display || '',
           capHeight: rect?.height ?? -1,
           newDagVisible: Boolean(newDag && getComputedStyle(newDag).display !== 'none' && newDag.getBoundingClientRect().height > 0),
           auditVisible: Boolean(auditBtn && !auditBtn.hidden && getComputedStyle(auditBtn).display !== 'none' && auditBtn.getBoundingClientRect().height > 0),
           stageMounted: Boolean(stage),
+          noticeHidden: Boolean(!notice || notice.hidden),
+          noticeText: document.getElementById('notice-text')?.textContent?.trim() || '',
           overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
         };
       });
@@ -825,7 +831,9 @@ test('鸿蒙版 DAG 页隐藏重复调度状态卡片，保留总览页与普通
       assert.equal(harmonyDagMetrics.newDagVisible, true, '鸿蒙 DAG 页工具栏「新建 DAG」必须保留');
       assert.equal(harmonyDagMetrics.auditVisible, true, '鸿蒙 DAG 页工具栏「源码优化体检」必须保留');
       assert.equal(harmonyDagMetrics.stageMounted, true, '鸿蒙 DAG 舞台容器必须保留');
+      assert.equal(harmonyDagMetrics.noticeHidden, true, `鸿蒙 DAG 页顶部不得渲染报错横幅：${harmonyDagMetrics.noticeText}`);
       assert.equal(harmonyDagMetrics.overflow, false, '鸿蒙 DAG 页不得横向溢出');
+      assert.deepEqual(hServerErrors, [], `鸿蒙壳不得出现 5xx 响应：${hServerErrors.join('; ')}`);
       assert.deepEqual(hErrors, [], `鸿蒙壳不得产生页面错误：${hErrors.join('; ')}`);
       await page.unrouteAll({ behavior: 'ignoreErrors' });
       await hctx.close();

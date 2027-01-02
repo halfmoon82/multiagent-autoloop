@@ -1943,13 +1943,16 @@ function clearDialogFeedback() {
 function showDialogError(text) {
   $('new-session-conflict').hidden = true; pendingConflict = null;
   const box = $('new-session-error'); box.textContent = text; box.hidden = !text;
+  if (text && typeof box.scrollIntoView === 'function') box.scrollIntoView({ block: 'nearest' });
 }
 function showDialogConflict(conflict) {
   pendingConflict = conflict;
   $('new-session-error').hidden = true;
   const name = KIND_NAMES[conflict.kind] || '会话';
   $('new-session-conflict-text').textContent = `项目 ${projectName(conflict.project)} 已有未关闭的${name}（${String(conflict.sessionId).slice(0, 8)}，含空闲 / 初始化中 / 出错）。同一项目同时只开一个${name}，避免两个会话重复派活、互相打架。你可以继续旧会话（上下文都在），或者关闭旧会话后新建（旧会话进历史区，之后仍可查看或继续）。`;
-  $('new-session-conflict').hidden = false;
+  const box = $('new-session-conflict');
+  box.hidden = false;
+  if (typeof box.scrollIntoView === 'function') box.scrollIntoView({ block: 'nearest' });
 }
 // 本地先查一次（与服务端同口径：同项目 + 同类型），在弹「会消耗额度」确认框之前就说明冲突。
 function localConflict(project, kind) {
@@ -1957,8 +1960,17 @@ function localConflict(project, kind) {
   const found = (state.sessions || []).find(session => session.project === project && (session.kind || 'scheduling') === kind && !['closing', 'closed'].includes(session.status));
   return found ? { sessionId: found.id, kind, project } : null;
 }
+function isNetworkDisconnectError(error) {
+  if (!error || error.status !== undefined) return false;
+  const msg = String(error.message || '').trim();
+  if (error.name === 'TypeError' && /failed to fetch|load failed|network\s*error|networkerror|fetch failed|internet disconnected|connection|aborted|socket|econnreset|econnrefused|epipe|err_network|err_internet|err_connection/i.test(msg)) {
+    return true;
+  }
+  return /failed to fetch|load failed|networkerror|econnreset|socket hang up/i.test(msg);
+}
 function shouldReconcileSessionCreateError(error) {
   if (!error || error.conflict) return false;
+  if (isNetworkDisconnectError(error)) return true;
   const code = String(error.code || '');
   if (code === 'SESSION_CREATE_UNCERTAIN' || code === 'REQUEST_TIMEOUT' || code === 'HOST_OFFLINE' || code === 'NON_JSON_HTML_RESPONSE' || code === 'INVALID_JSON_RESPONSE') return true;
   if (error.name === 'TimeoutError' || error.name === 'AbortError') return true;
@@ -1966,13 +1978,14 @@ function shouldReconcileSessionCreateError(error) {
 }
 function isUncertainSessionCreateError(error) {
   if (!shouldReconcileSessionCreateError(error)) return false;
+  if (isNetworkDisconnectError(error)) return true;
   const code = String(error.code || '');
   if (code === 'SESSION_CREATE_UNCERTAIN' || code === 'REQUEST_TIMEOUT' || code === 'HOST_OFFLINE' || code === 'NON_JSON_HTML_RESPONSE' || code === 'INVALID_JSON_RESPONSE') return true;
   if (error.name === 'TimeoutError' || error.name === 'AbortError') return true;
   if (error.status === 504) return true;
   // server.mjs 对后端明确启动失败（如 Codex 启动报错）也可能回 502 + 业务 JSON；仅当无明确业务错误或命中网关/超时/断连信号时按不确定态提示。
   const msg = String(error.message || '').trim();
-  return !msg || /^请求失败（50[24]）$|bad gateway|gateway|timed?\s*out|超时|连接中断|无法连接|不可达|network|failed to fetch|econnreset|socket/i.test(msg);
+  return !msg || /^请求失败（50[24]）$|bad gateway|gateway|timed?\s*out|超时|连接中断|无法连接|不可达|network|failed to fetch|load failed|econnreset|socket/i.test(msg);
 }
 function findReconciledCreatedSession(sessions, { project, kind, startedAtMs, priorIds, excludeId = '' }) {
   const targetKind = kind || 'normal';

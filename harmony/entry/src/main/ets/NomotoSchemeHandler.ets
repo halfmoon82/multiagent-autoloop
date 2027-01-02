@@ -175,9 +175,27 @@ export function describeUnavailableOperation(method: string, pathname: string): 
 
 const SESSION_CREATE_TIMEOUT_MS = 30000;
 
+interface SchemeErrorLike {
+  code?: number | string;
+  name?: string;
+  message?: string;
+}
+
 function isTimeoutForwardError(err: Object): boolean {
+  if (err && typeof err === 'object') {
+    const info = err as SchemeErrorLike;
+    const numCode = Number(info.code);
+    if (Number.isFinite(numCode) && numCode === 2300028) return true;
+    const codeStr = info.code !== undefined && info.code !== null ? String(info.code) : '';
+    const nameStr = typeof info.name === 'string' ? info.name : '';
+    const msgStr = typeof info.message === 'string' ? info.message : '';
+    const combined = `${codeStr} ${nameStr} ${msgStr}`;
+    if (/\b2300028\b|AbortError|TimeoutError|DIRECT_CONNECT_TIMEOUT|timed?\s*out|ETIMEDOUT|RESPONSE_STREAM_ERROR/i.test(combined)) {
+      return true;
+    }
+  }
   const text = String(err ?? '');
-  return /AbortError|TimeoutError|DIRECT_CONNECT_TIMEOUT|timed?\s*out|ETIMEDOUT|RESPONSE_STREAM_ERROR/i.test(text);
+  return /\b2300028\b|AbortError|TimeoutError|DIRECT_CONNECT_TIMEOUT|timed?\s*out|ETIMEDOUT|RESPONSE_STREAM_ERROR/i.test(text);
 }
 
 function isUncertainSessionCreateResponse(status: number, contentType: string, body: string): boolean {

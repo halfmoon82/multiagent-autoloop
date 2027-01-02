@@ -107,7 +107,7 @@ export async function runBrowserSessionCreateTests() {
     page.on('dialog', dialog => dialog.accept());
     page.on('pageerror', err => pageErrors.push(err.message));
 
-    let interceptCreate = null; // null | 'uncertain-created' | 'uncertain-missing' | 'uncertain-stale-only' | 'plain-502-created'
+    let interceptCreate = null; // null | 'uncertain-created' | 'uncertain-missing' | 'uncertain-stale-only' | 'plain-502-created' | 'network-abort-created' | 'network-abort-missing' | '502-business-error'
     let failRefresh = false;
 
     await page.route('**/api/scheduling-sessions', async route => {
@@ -115,6 +115,26 @@ export async function runBrowserSessionCreateTests() {
       if (req.method() === 'POST' && interceptCreate) {
         const mode = interceptCreate;
         interceptCreate = null;
+        if (mode === 'network-abort-created' || mode === 'network-abort-missing') {
+          if (mode === 'network-abort-created') {
+            const payload = JSON.parse(req.postData() || '{}');
+            sessionsStore.records.push(makeSession({
+              id: 'sess-reconciled-disconnect',
+              kind: payload.kind || 'normal',
+              project: payload.project || demoRepo,
+              prompt: payload.prompt || '断连但后台已建好',
+              createdAt: new Date().toISOString(),
+            }));
+          }
+          return route.abort('connectionreset');
+        }
+        if (mode === '502-business-error') {
+          return route.fulfill({
+            status: 502,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: 'Codex 启动失败：未检测到有效凭据' }),
+          });
+        }
         if (mode === 'uncertain-created' || mode === 'plain-502-created') {
           const payload = JSON.parse(req.postData() || '{}');
           sessionsStore.records.push(makeSession({
@@ -272,6 +292,50 @@ export async function runBrowserSessionCreateTests() {
     assert.ok(afterRefreshFail.toast.includes('会话已创建') && afterRefreshFail.toast.includes('列表刷新失败'), `应提示列表刷新失败请下拉刷新，实际：${afterRefreshFail.toast}`);
     assert.equal(afterRefreshFail.dialogError.includes('新会话没建成'), false, '绝不可误报新会话没建成');
     failRefresh = false;
+
+    // 7) P1-2 回归：网络断连 TypeError（无 status/code，如 Failed to fetch）且后台未建好 -> 走自动核对并显示中性核对提示，绝不误报「新会话没建成」。
+    await openDialogAndFill({ prompt: '网络断连核对-未建成', kind: 'normal' });
+    await page.evaluate(() => document.getElementById('create-session')?.click());
+    await page.waitForFunction(() => Boolean(document.getElementById('new-session-conflict') && !document.getElementById('new-session-conflict').hidden), null, { timeout: 5000 });
+    interceptCreate = 'network-abort-missing';
+    await page.evaluate(() => document.getElementById('conflict-replace')?.click());
+    await page.waitForFunction(() => {
+      const err = document.getElementById('new-session-error');
+      return Boolean(err && !err.hidden && err.textContent.trim().length > 0);
+    }, null, { timeout: 10000 });
+    const disconnectMissing = await page.evaluate(() => ({
+      dialogOpen: Boolean(document.getElementById('new-session-dialog')?.open),
+      errorText: document.getElementById('new-session-error')?.textContent || '',
+      promptValue: document.getElementById('new-session-request')?.value || '',
+    }));
+    assert.equal(disconnectMissing.dialogOpen, true, '网络断连未查到新会话时弹窗应保持打开');
+    assert.equal(disconnectMissing.promptValue, '网络断连核对-未建成', '网络断连后应保留用户输入草稿');
+    assert.ok(disconnectMissing.errorText.includes('创建结果暂未确认'), `网络断连 TypeError 应走不确定态中性核对提示，实际：${disconnectMissing.errorText}`);
+    assert.equal(disconnectMissing.errorText.includes('新会话没建成'), false, `网络断连绝不可误报「新会话没建成」：${disconnectMissing.errorText}`);
+
+    // 8) P1-2 回归：网络断连 TypeError（无 status/code）但后台已建好 -> 自动刷新核对并关窗切入新会话。
+    interceptCreate = 'network-abort-created';
+    await page.evaluate(() => document.getElementById('create-session')?.click());
+    await page.waitForFunction(() => !document.getElementById('new-session-dialog')?.open, null, { timeout: 10000 });
+    await page.waitForFunction(() => document.querySelector('#session-items .session-item.active')?.dataset.session === 'sess-reconciled-disconnect', null, { timeout: 10000 });
+
+    // 9) P1-2 反例回归：502 返回明确业务 JSON 错误（如 Codex 启动失败）且后台未建成 -> 如实展示具体业务错误，不掩盖为不确定态。
+    await openDialogAndFill({ prompt: '502 明确业务错误反例', kind: 'normal' });
+    await page.evaluate(() => document.getElementById('create-session')?.click());
+    await page.waitForFunction(() => Boolean(document.getElementById('new-session-conflict') && !document.getElementById('new-session-conflict').hidden), null, { timeout: 5000 });
+    interceptCreate = '502-business-error';
+    await page.evaluate(() => document.getElementById('conflict-replace')?.click());
+    await page.waitForFunction(() => {
+      const err = document.getElementById('new-session-error');
+      return Boolean(err && !err.hidden && err.textContent.trim().length > 0);
+    }, null, { timeout: 10000 });
+    const biz502 = await page.evaluate(() => ({
+      dialogOpen: Boolean(document.getElementById('new-session-dialog')?.open),
+      errorText: document.getElementById('new-session-error')?.textContent || '',
+    }));
+    assert.equal(biz502.dialogOpen, true, '502 明确业务失败时弹窗应保持打开');
+    assert.ok(biz502.errorText.includes('Codex 启动失败：未检测到有效凭据'), `502 明确业务 JSON 错误应如实透出，实际：${biz502.errorText}`);
+    assert.equal(biz502.errorText.includes('创建结果暂未确认'), false, `502 明确业务 JSON 错误不应伪装为不确定态：${biz502.errorText}`);
 
     assert.deepEqual(pageErrors, [], `不得产生页面错误：${pageErrors.join('; ')}`);
     await page.unrouteAll({ behavior: 'ignoreErrors' });

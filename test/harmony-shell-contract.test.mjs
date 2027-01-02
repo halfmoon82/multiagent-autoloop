@@ -2249,4 +2249,102 @@ test('#1626 NomotoSchemeHandler 与 HarmonyTunnelClient：POST /api/scheduling-s
   assert.equal(timedOutRes.status, 502);
   assert.equal(JSON.parse(await timedOutRes.text()).code, 'SESSION_CREATE_UNCERTAIN');
   assert.equal(observedFetch.length, 1, '新建会话在 relay 超时后绝不得再向 custom-domain 重发导致重复建会话');
+
+  // 3) P2-1 回归：lanOrigin 收到 502 时对非幂等 POST /api/mobile/sessions 绝不穿透重发到 relay/custom-domain
+  const lanCalls = [];
+  let lanBehavior = 'status-502'; // 'status-502' | 'biz-err-2300028' | 'error-obj-2300028'
+  const lanClient = tunnel.createHarmonyTunnelClient({
+    getDeviceInstallId: async () => 'harmony-install-p2-1',
+    fetchImpl: async (url, init) => {
+      lanCalls.push({ url, method: init?.method, timeoutMs: init?.timeoutMs });
+      if (url.startsWith('http://192.168.1.9:50761')) {
+        if (lanBehavior === 'status-502') {
+          const payload = JSON.stringify({ error: '模拟：Codex 启动失败' });
+          return {
+            ok: false,
+            status: 502,
+            headers: new Map([['content-type', 'application/json']]),
+            text: async () => payload,
+            arrayBuffer: async () => new TextEncoder().encode(payload).buffer,
+          };
+        }
+        if (lanBehavior === 'biz-err-2300028') {
+          // 模拟 HarmonyOS NetworkKit 抛出的纯对象 BusinessError（非 Error 实例，code=2300028）
+          throw { code: 2300028, message: 'Operation timed out' };
+        }
+        if (lanBehavior === 'error-obj-2300028') {
+          // 模拟带数字 code=2300028 但 message 不含 timeout 字样的 Error 对象
+          throw Object.assign(new Error('network request aborted'), { code: 2300028 });
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([['content-type', 'application/json']]),
+        text: async () => JSON.stringify({ id: 'should-not-duplicate' }),
+        arrayBuffer: async () => new TextEncoder().encode(JSON.stringify({ id: 'should-not-duplicate' })).buffer,
+      };
+    },
+  });
+  lanClient.registerPeer({
+    consoleId: 'c-lan-502',
+    peerId: 'peer-lan-502',
+    lanOrigin: 'http://192.168.1.9:50761',
+    origin: 'https://console.example.com',
+    vpnRoute: 'https://relay.example.com',
+    vpnTicket: 'ticket-lan',
+    deviceToken: 'dev-tok-lan',
+  });
+
+  // 3a) 普通 GET 在 lanOrigin 收到 502 时仍应继续回退 relay（不破坏既有容灾）
+  lanCalls.length = 0;
+  lanBehavior = 'status-502';
+  const getFallbackRes = await lanClient.fetchForConsole('c-lan-502', '/api/mobile/state', { method: 'GET' });
+  assert.equal(getFallbackRes.status, 200);
+  assert.equal(lanCalls.length, 2, '普通幂等 GET 收到 lanOrigin 502 应继续回退 relay');
+
+  // 重新恢复 p2p 状态后测试非幂等 POST /api/mobile/sessions
+  lanClient.registerPeer({
+    consoleId: 'c-lan-502',
+    peerId: 'peer-lan-502',
+    lanOrigin: 'http://192.168.1.9:50761',
+    origin: 'https://console.example.com',
+    vpnRoute: 'https://relay.example.com',
+    vpnTicket: 'ticket-lan',
+    deviceToken: 'dev-tok-lan',
+  });
+  lanCalls.length = 0;
+  lanBehavior = 'status-502';
+  const post502Res = await lanClient.fetchForConsole('c-lan-502', '/api/mobile/sessions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ project: '/p', prompt: 'hello', kind: 'normal' }),
+  });
+  assert.equal(post502Res.status, 502);
+  assert.equal(JSON.parse(await post502Res.text()).error, '模拟：Codex 启动失败');
+  assert.equal(lanCalls.length, 1, '非幂等 POST /api/mobile/sessions 在 lanOrigin 收到 502 后绝不得穿透重发 relay/custom-domain');
+
+  // 3b) NetworkKit BusinessError(2300028) 纯对象超时：识别为超时并返回 SESSION_CREATE_UNCERTAIN，绝不穿透重发
+  lanCalls.length = 0;
+  lanBehavior = 'biz-err-2300028';
+  const bizTimeoutRes = await lanClient.fetchForConsole('c-lan-502', '/api/mobile/sessions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ project: '/p', prompt: 'hello', kind: 'normal' }),
+  });
+  assert.equal(bizTimeoutRes.status, 502);
+  assert.equal(JSON.parse(await bizTimeoutRes.text()).code, 'SESSION_CREATE_UNCERTAIN');
+  assert.equal(lanCalls.length, 1, 'p2p 遇到 NetworkKit BusinessError(2300028) 超时应返回 SESSION_CREATE_UNCERTAIN 且不穿透重发');
+
+  // 3c) Error 实例带 code=2300028 且无 timeout 文案：同样识别为超时且不穿透重发
+  lanCalls.length = 0;
+  lanBehavior = 'error-obj-2300028';
+  const errCodeTimeoutRes = await lanClient.fetchForConsole('c-lan-502', '/api/mobile/sessions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ project: '/p', prompt: 'hello', kind: 'normal' }),
+  });
+  assert.equal(errCodeTimeoutRes.status, 502);
+  assert.equal(JSON.parse(await errCodeTimeoutRes.text()).code, 'SESSION_CREATE_UNCERTAIN');
+  assert.equal(lanCalls.length, 1, '带 code=2300028 的 Error 应识别为超时且不穿透重发');
 });
