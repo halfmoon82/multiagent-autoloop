@@ -169,7 +169,7 @@ for (const page of PAGES) {
       }
     }
     assert.ok(currentLinks[0].includes(`nomoto-install-docs-${CURRENT_VERSION}.zip`), '安装文档 zip 文件名版本须与控制台当前版本一致');
-    assert.ok(currentLinks[0].includes(`href="${DL}v${CURRENT_VERSION}/multiagent-autoloop-${CURRENT_VERSION}.tar.gz"`));
+    assert.ok(currentLinks[0].includes(`href="${DL}v${CURRENT_VERSION}/nomoto-${CURRENT_VERSION}.tar.gz"`));
     assert.ok(currentLinks[1].includes(`href="${DL}app-v${APP_VERSION}/`));
     // Mac 以官网卡片标题的已发布版本为准，允许落后于开发包版本。
     const desktopPublished = cards[2].match(/<strong>[^<]*?\sv(\d+\.\d+\.\d+)\b/)?.[1];
@@ -202,7 +202,7 @@ for (const page of PAGES) {
       `官网 Mac 版本 ${desktopPublished} 按 semver 比较不得高于 desktop/package.json ${DESKTOP_VERSION}`,
     );
     for (const asset of [
-      `v${CURRENT_VERSION}/multiagent-autoloop-${CURRENT_VERSION}.tar.gz`,
+      `v${CURRENT_VERSION}/nomoto-${CURRENT_VERSION}.tar.gz`,
       `v${CURRENT_VERSION}/SHA256SUMS-${CURRENT_VERSION}`,
       `desktop-v${desktopPublished}/NoMoTo-${desktopPublished}-macOS-arm64.dmg`,
       `desktop-v${desktopPublished}/NoMoTo-${desktopPublished}-macOS-arm64.dmg.sha256`,
