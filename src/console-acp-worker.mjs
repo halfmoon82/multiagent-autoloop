@@ -44,7 +44,6 @@ function inferTurnPlatform(turn, current = null, fallback = null) {
     turn?.platform,
     turn?.use && !['hub-acp', 'console-acp', 'acp'].includes(String(turn.use).trim().toLowerCase()) ? turn.use : null,
     Array.isArray(turn?.command) && ['hub-session', 'console-session'].includes(turn.command[0]) ? turn.command[1] : null,
-    turn?.model,
   ];
   for (const candidate of candidates) {
     if (typeof candidate !== 'string' || !candidate.trim()) continue;
@@ -54,6 +53,10 @@ function inferTurnPlatform(turn, current = null, fallback = null) {
   if (Array.isArray(turn?.command) && turn.command.length) {
     const fromCmd = canonicalPlatformFromHint(null, { command: turn.command });
     if (fromCmd && fromCmd !== 'unknown') return fromCmd;
+  }
+  if (typeof turn?.model === 'string' && turn.model.trim()) {
+    const fromModel = canonicalPlatformFromHint(turn.model);
+    if (fromModel && fromModel !== 'unknown') return fromModel;
   }
   return turn?.model ?? null;
 }
@@ -120,6 +123,7 @@ function appendWorkerUsageLedger({ root = null, outcome = 'ok', usage = null, bi
   const observedList = Array.isArray(observedUsage)
     ? observedUsage
     : Array.isArray(observedUsage?.observations) ? observedUsage.observations : [];
+  const ledgerProvider = observedUsage?.provider ?? billingUsage?.provider ?? meta?.platform ?? null;
   const rowScalar = row => sanitizeScalarUsage(
     row && typeof row === 'object' && row.usage && typeof row.usage === 'object'
       ? {
@@ -129,6 +133,7 @@ function appendWorkerUsageLedger({ root = null, outcome = 'ok', usage = null, bi
           ...(typeof row.cacheWriteBreakdownPresent === 'boolean' ? { cacheWriteBreakdownPresent: row.cacheWriteBreakdownPresent } : {}),
         }
       : row,
+    { provider: ledgerProvider },
   );
   // Sum scalar counts across every message in a multi-message turn and merge accounting
   // state conservatively (any non-verified / missing-breakdown leg keeps the whole run unpriced).

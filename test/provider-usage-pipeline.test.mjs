@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
 import { ConsoleWorkerRequests, runConsoleWorker } from '../src/console-acp-worker.mjs';
 import { fakeAcp } from './fake-acp.mjs';
@@ -355,4 +355,168 @@ test('Claude 对账修正：流式空 usage 分片、synthetic 消息、inclusiv
   const ledgerRows = readFileSync(path.join(root, USAGE_LEDGER_FILENAME), 'utf8').trim().split('\n').map(l => JSON.parse(l));
   assert.ok(ledgerRows.every(row => row.reconcileStatus !== 'mismatch'), '旁车账本不得出现误判 mismatch');
   assert.ok(ledgerRows.every(row => row.runId === '310'), '普通 Hub run 的数字 runId 必须落账');
+});
+
+test('回归(P1-1b)：observePromptUsage 折叠无 key 累计更新且同帧 total+last 只取其一，带 key 更新保留独立消息', () => {
+  // 1) 3 条递增无 key 累计 usage_update：必须折叠为末帧 12000/800，绝不堆叠成 24000/1500
+  const cumulative = observePromptUsage({
+    use: 'workbuddy',
+    sessionId: 'sess-cum',
+    updates: [
+      { sessionUpdate: 'usage_update', usage: { inputTokens: 4_000, outputTokens: 200 } },
+      { sessionUpdate: 'usage_update', usage: { inputTokens: 8_000, outputTokens: 500 } },
+      { sessionUpdate: 'usage_update', usage: { inputTokens: 12_000, outputTokens: 800, cachedReadTokens: 3_000 } },
+      { sessionUpdate: 'usage_update', used: 50_000, size: 200_000 }, // 上下文占用帧不得覆盖已捕获计数
+    ],
+  });
+  assert.equal(cumulative.observations.length, 1, '无 key 累计更新必须折叠为单条末帧观测');
+  assert.equal(cumulative.observations[0].input, 12_000);
+  assert.equal(cumulative.observations[0].output, 800);
+  assert.equal(cumulative.observations[0].cached, 3_000);
+
+  // 2) 同帧同时带 total_token_usage 与 last_token_usage：只取 total_token_usage 一条
+  const bothInOneFrame = observePromptUsage({
+    use: 'codex',
+    sessionId: 'sess-both',
+    updates: [{
+      type: 'token_count',
+      info: { total_token_usage: { input_tokens: 9_000, cached_input_tokens: 2_000, output_tokens: 600 } },
+      total_token_usage: { input_tokens: 9_000, cached_input_tokens: 2_000, output_tokens: 600 },
+      last_token_usage: { input_tokens: 3_000, cached_input_tokens: 500, output_tokens: 200 },
+    }],
+  });
+  assert.equal(bothInOneFrame.observations.length, 1, '同帧 total_token_usage 与 last_token_usage 绝不重复入账');
+  assert.equal(bothInOneFrame.observations[0].input, 9_000);
+  assert.equal(bothInOneFrame.observations[0].output, 600);
+
+  // 3) 带 id/messageId 的分消息更新：同 key 覆盖，不同 key 保留
+  const keyed = observePromptUsage({
+    use: 'workbuddy',
+    sessionId: 'sess-keyed',
+    updates: [
+      { id: 'u1', usage: { inputTokens: 1_000, outputTokens: 50 } },
+      { id: 'u1', usage: { inputTokens: 1_000, outputTokens: 120 } },
+      { messageId: 'u2', usage: { inputTokens: 2_000, outputTokens: 80 } },
+    ],
+  });
+  assert.equal(keyed.observations.length, 2);
+  assert.deepEqual(keyed.observations.map(o => [o.messageId, o.input, o.output]), [
+    ['u1', 1_000, 120],
+    ['u2', 2_000, 80],
+  ]);
+});
+
+test('回归(P1-2)：appendUsageRequestLedger 并发越界轮转加锁防二次覆写 .1 备份且零丢行', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'usage-ledger-concurrent-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const activeFile = path.join(root, USAGE_LEDGER_FILENAME);
+  const backupFile = path.join(root, USAGE_LEDGER_BACKUP_FILENAME);
+
+  // 预写 18 条历史账目（约 1800 字节）并设 maxBytes = preSize + 20：
+  // 8 个并发写入总计约 800 字节远小于 maxBytes，正确加锁时只会触发一次轮转：.1 完整保留 18 条历史，主文件收下全部 8 条并发写入。
+  const historicalIds = Array.from({ length: 18 }, (_, i) => `hist-${i + 1}`);
+  for (const id of historicalIds) {
+    const res = appendUsageRequestLedger({ root, maxBytes: 100_000, record: { runId: id, outcome: 'ok', inputTokens: 1000, outputTokens: 100 } });
+    assert.equal(res.ok, true);
+  }
+  const preSize = statSync(activeFile).size;
+  const maxBytes = preSize + 20; // 仅差 20 字节即越界，所有并发子进程都会同时撞线
+
+  const providerUsageUrl = new URL('../src/provider-usage.mjs', import.meta.url).href;
+  const workerScript = `
+    import { appendUsageRequestLedger } from ${JSON.stringify(providerUsageUrl)};
+    const [root, maxBytes, runId] = process.argv.slice(1);
+    const res = appendUsageRequestLedger({
+      root,
+      maxBytes: Number(maxBytes),
+      record: { runId, outcome: 'ok', inputTokens: 500, outputTokens: 50 },
+    });
+    if (!res.ok) { console.error(JSON.stringify(res)); process.exit(1); }
+  `;
+
+  // 同时拉起 8 个并发子进程写入（均在 maxBytes 附近竞争轮转）
+  const concurrentIds = Array.from({ length: 8 }, (_, i) => `conc-${i + 1}`);
+  const results = await Promise.all(concurrentIds.map(id => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', workerScript, root, String(maxBytes), id], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('exit', code => (code === 0 ? resolve() : reject(new Error(`child ${id} failed (${code}): ${stderr}`))));
+  })));
+  assert.equal(results.length, concurrentIds.length);
+
+  assert.equal(statSync(activeFile).mode & 0o777, 0o600);
+  assert.equal(statSync(backupFile).mode & 0o777, 0o600);
+  const backupRows = readFileSync(backupFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  const activeRows = readFileSync(activeFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  const backupIdSet = new Set(backupRows.map(r => r.runId));
+  const allIdSet = new Set([...backupRows, ...activeRows].map(r => r.runId));
+
+  // 历史 4 条必须完好留在 .1 备份（若发生并发二次 rename 覆写 .1，hist-1..4 会全部丢失）
+  for (const id of historicalIds) {
+    assert.ok(backupIdSet.has(id), `历史账目 ${id} 必须完整保留在 .1 备份，不得被并发二次轮转覆写`);
+  }
+  // 所有并发写入行也必须全部存活（绝无 writeFileSync 截断丢行）
+  for (const id of concurrentIds) {
+    assert.ok(allIdSet.has(id), `并发写入行 ${id} 不得丢失`);
+  }
+});
+
+test('回归(P2-3)：observeTokenUsage 严格拒收后的 5 类畸形样本绝不误标 verified 且 unpricedReason 非空', () => {
+  const cases = [
+    {
+      name: 'WorkBuddy cached > prompt_tokens',
+      raw: { prompt_tokens: 1_000, completion_tokens: 100, cached_tokens: 1_500 },
+      opts: { provider: 'workbuddy' },
+      expectStatus: 'mismatch',
+    },
+    {
+      name: '冲突缓存字段（camelCase cachedReadTokens != cachedInputTokens）',
+      raw: { inputTokens: 1_000, outputTokens: 100, cachedReadTokens: 200, cachedInputTokens: 300 },
+      opts: { provider: 'workbuddy' },
+      expectStatus: 'mismatch',
+    },
+    {
+      name: '冲突缓存字段（混合 Anthropic 与 OpenAI 缓存键）',
+      raw: { input_tokens: 1_000, output_tokens: 100, cache_read_input_tokens: 200, cached_input_tokens: 200 },
+      opts: {},
+      expectStatus: 'mismatch',
+    },
+    {
+      name: '超界 reasoningOutputTokens > outputTokens',
+      raw: { inputTokens: 1_000, outputTokens: 100, reasoningOutputTokens: 200 },
+      opts: { provider: 'openai' },
+      expectStatus: 'mismatch',
+    },
+    {
+      name: '缺 provider 短键 cached > input（非 verified 且不误判为 mismatch）',
+      raw: { input: 100, output: 10, cached: 2_000 },
+      opts: {},
+      expectStatus: 'partial',
+    },
+    {
+      name: '负值次级字段被严格腿拒收',
+      raw: { input_tokens: 1_000, output_tokens: 100, cached_input_tokens: -5 },
+      opts: { provider: 'openai' },
+      expectNotVerified: true,
+    },
+    {
+      name: 'Gemini thoughts > candidates 且 total === prompt + candidates',
+      raw: { promptTokenCount: 100, candidatesTokenCount: 10, thoughtsTokenCount: 20, totalTokenCount: 110 },
+      opts: { provider: 'google' },
+      expectStatus: 'mismatch',
+    },
+  ];
+  for (const c of cases) {
+    const obs = observeTokenUsage(c.raw, c.opts);
+    assert.ok(obs, `${c.name}: 宽松观测应保留可用计数`);
+    assert.notEqual(obs.reconcileStatus, 'verified', `${c.name}: 严格拒收样本绝不可标 verified`);
+    if (c.expectStatus) {
+      assert.equal(obs.reconcileStatus, c.expectStatus, `${c.name}: 期望 reconcileStatus=${c.expectStatus}`);
+    }
+    assert.equal(obs.costUsd, null, `${c.name}: costUsd 恒 null`);
+    assert.equal(obs.unpricedReason, 'reconcile_not_verified', `${c.name}: unpricedReason 必须为 reconcile_not_verified`);
+  }
 });

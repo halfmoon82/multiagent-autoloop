@@ -1,4 +1,4 @@
-import { appendFileSync, chmodSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, mkdirSync, openSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { claudeTokenUsage, extractClaudeTokenObservation, tokenCount } from './provider-cost.mjs';
 
@@ -324,6 +324,21 @@ function unpricedReasonOf({ reconcileStatus, cacheWrite, cacheWriteBreakdownPres
   return null;
 }
 
+function collectDefinedValues(raw, keys, extras = []) {
+  const values = [];
+  for (const key of keys) {
+    if (raw[key] != null) values.push(raw[key]);
+  }
+  for (const extra of extras) {
+    if (extra != null) values.push(extra);
+  }
+  return values;
+}
+
+function hasConflictingValues(values) {
+  return values.length > 1 && new Set(values).size > 1;
+}
+
 function anthropicObservation(raw, provider) {
   const anthropicShaped = raw.cache_read_input_tokens != null || raw.cache_creation_input_tokens != null
     || raw.cache_creation != null || raw.cacheWrite5mTokens != null || raw.cacheWrite1hTokens != null
@@ -331,6 +346,23 @@ function anthropicObservation(raw, provider) {
   if (!anthropicShaped) return null;
   const observation = extractClaudeTokenObservation(raw);
   if (!observation) return null;
+  const detailsInputCached = isObj(raw.input_tokens_details) ? raw.input_tokens_details.cached_tokens : null;
+  const detailsPromptCached = isObj(raw.prompt_tokens_details) ? raw.prompt_tokens_details.cached_tokens
+    : isObj(raw.promptTokensDetails) ? raw.promptTokensDetails.cachedTokens : null;
+  const cachedVals = collectDefinedValues(raw, CACHED_KEYS, [detailsInputCached, detailsPromptCached]);
+  const writeVals = collectDefinedValues(raw, WRITE_KEYS);
+  const hasAnthropicCache = raw.cache_read_input_tokens != null || raw.cache_creation_input_tokens != null;
+  const hasOpenAiCache = raw.cached_input_tokens != null || raw.cache_write_input_tokens != null || detailsInputCached != null;
+  const reasoningInvalid = raw.reasoningOutputTokens != null
+    && (!tokenCount(raw.reasoningOutputTokens) || (tokenCount(observation.outputTokens) && raw.reasoningOutputTokens > observation.outputTokens));
+  const total = firstCount(raw, ['total_tokens', 'totalTokens', 'totalTokenCount', 'total_token_count', 'total']);
+  const totalContradicts = tokenCount(total) && tokenCount(observation.inputTokens) && tokenCount(observation.outputTokens)
+    && total !== observation.inputTokens + observation.outputTokens
+    && total !== observation.inputTokens + (observation.cacheReadTokens ?? 0) + (observation.cacheWriteTokens ?? 0) + observation.outputTokens;
+  const reconcileStatus = (hasConflictingValues(cachedVals) || hasConflictingValues(writeVals)
+    || (hasAnthropicCache && hasOpenAiCache) || reasoningInvalid || totalContradicts)
+    ? 'mismatch'
+    : observation.reconcileStatus;
   return {
     input: observation.inputTokens ?? null,
     output: observation.outputTokens ?? null,
@@ -338,7 +370,7 @@ function anthropicObservation(raw, provider) {
     cacheWrite: observation.cacheWriteTokens ?? null,
     cacheWrite5mTokens: observation.cacheWrite5mTokens ?? null,
     cacheWrite1hTokens: observation.cacheWrite1hTokens ?? null,
-    reconcileStatus: observation.reconcileStatus,
+    reconcileStatus,
     cacheWriteBreakdownPresent: Boolean(observation.cacheWriteBreakdownPresent),
   };
 }
@@ -366,29 +398,46 @@ export function observeTokenUsage(raw, { provider = null, cacheIncludedInInput =
       return { ...observation, costUsd: null, unpricedReason: unpricedReasonOf(observation) };
     }
     // Strict leg rejected the shape: harvest every raw scalar it does contain.
+    // A strict-rejected shape can never be stamped 'verified'; default to 'partial' and
+    // escalate to 'mismatch' whenever any contradiction or out-of-bounds invariant is present.
     const canonical = normalizeProvider(provider);
+    const detailsInputCached = isObj(raw.input_tokens_details) ? raw.input_tokens_details.cached_tokens : null;
+    const detailsPromptCached = isObj(raw.prompt_tokens_details) ? raw.prompt_tokens_details.cached_tokens
+      : isObj(raw.promptTokensDetails) ? raw.promptTokensDetails.cachedTokens : null;
     const input = firstCount(raw, INPUT_KEYS);
     const output = firstCount(raw, OUTPUT_KEYS);
     const cached = firstCount(raw, CACHED_KEYS)
-      ?? (isObj(raw.input_tokens_details) && tokenCount(raw.input_tokens_details.cached_tokens) ? raw.input_tokens_details.cached_tokens : null)
-      ?? (isObj(raw.prompt_tokens_details) && tokenCount(raw.prompt_tokens_details.cached_tokens) ? raw.prompt_tokens_details.cached_tokens : null);
+      ?? (tokenCount(detailsInputCached) ? detailsInputCached : null)
+      ?? (tokenCount(detailsPromptCached) ? detailsPromptCached : null);
     const cacheWrite = firstCount(raw, WRITE_KEYS);
     if ([input, output, cached, cacheWrite].every(value => value == null)) return null;
     const total = firstCount(raw, ['total_tokens', 'totalTokens', 'totalTokenCount', 'total_token_count', 'total']);
     const thoughts = firstCount(raw, ['thoughtTokens', 'thoughtsTokenCount', 'thoughts_token_count', 'thoughts']) ?? 0;
-    const inclusiveProvider = canonical === 'openai' || canonical === 'google';
+    const cachedVals = collectDefinedValues(raw, CACHED_KEYS, [detailsInputCached, detailsPromptCached]);
+    const writeVals = collectDefinedValues(raw, WRITE_KEYS);
+    const hasAnthropicCache = raw.cache_read_input_tokens != null || raw.cache_creation_input_tokens != null;
+    const hasOpenAiCache = raw.cached_input_tokens != null || raw.cache_write_input_tokens != null || detailsInputCached != null;
+    const hasInclusiveOnlyKey = raw.cached_input_tokens != null || raw.cachedContentTokenCount != null
+      || raw.cached_content_token_count != null || raw.promptTokenCount != null || raw.prompt_token_count != null
+      || detailsInputCached != null || detailsPromptCached != null;
+    const inclusiveProvider = canonical === 'openai' || canonical === 'google' || canonical === 'workbuddy';
     const totalContradicts = tokenCount(total) && tokenCount(input) && tokenCount(output)
       && total !== input + output
       && total !== input + output + thoughts
       && total !== input + (cached ?? 0) + (cacheWrite ?? 0) + output
       && total !== input + (cached ?? 0) + (cacheWrite ?? 0) + output + thoughts;
-    let reconcileStatus = 'verified';
-    if (totalContradicts || (inclusiveProvider && (cached != null || cacheWrite != null) && tokenCount(input) && (cached ?? 0) + (cacheWrite ?? 0) > input)) {
-      reconcileStatus = 'mismatch';
-    } else if ((tokenCount(cacheWrite) && cacheWrite > 0) || !tokenCount(input) || !tokenCount(output)
-      || (cached == null && cacheWrite == null && !tokenCount(input))) {
-      reconcileStatus = 'partial';
-    }
+    const thoughtsExceedsOutput = tokenCount(total) && tokenCount(input) && tokenCount(output)
+      && total === input + output && thoughts > output;
+    const inclusiveOverflow = (inclusiveProvider || hasInclusiveOnlyKey)
+      && (cached != null || cacheWrite != null) && tokenCount(input)
+      && (cached ?? 0) + (cacheWrite ?? 0) > input;
+    const reasoningInvalid = raw.reasoningOutputTokens != null
+      && (!tokenCount(raw.reasoningOutputTokens) || (tokenCount(output) && raw.reasoningOutputTokens > output));
+    const reconcileStatus = (totalContradicts || thoughtsExceedsOutput || inclusiveOverflow
+      || hasConflictingValues(cachedVals) || hasConflictingValues(writeVals)
+      || (hasAnthropicCache && hasOpenAiCache) || reasoningInvalid)
+      ? 'mismatch'
+      : 'partial';
     const observation = {
       input, output, cached, cacheWrite, cacheWrite5mTokens: null, cacheWrite1hTokens: null,
       reconcileStatus, cacheWriteBreakdownPresent: cacheWrite == null ? true : cacheWrite === 0,
@@ -484,7 +533,7 @@ export function observePromptUsage({ use = null, sessionId = null, response = nu
       const directSources = [response.usage, response._meta?.usage, response.message?.usage, response.usageMetadata, response.usage_metadata].filter(isObj);
       for (const source of directSources) {
         const obs = observeTokenUsage(source, { provider });
-        if (obs) push({ ...obs, source: 'response' });
+        if (obs) { push({ ...obs, source: 'response' }); break; }
       }
       const rows = rowsOf(response);
       if (Array.isArray(rows)) {
@@ -522,22 +571,43 @@ export function observePromptUsage({ use = null, sessionId = null, response = nu
       }
     }
     if (Array.isArray(updates)) {
+      const keyedUpdates = new Map();
+      let latestUpdate = null;
       for (const update of updates) {
         if (!isObj(update)) continue;
-        const sources = [
+        // Take at most one token carrier per frame in priority order (never both total_token_usage and last_token_usage).
+        const candidates = [
           update.usage, update.usageMetadata, update.usage_metadata,
           update._meta?.usage, update.token_count,
-          update.info?.total_token_usage, update.total_token_usage, update.last_token_usage,
-          update.payload?.info?.total_token_usage,
-        ].filter(isObj);
-        let matchedAny = false;
-        for (const source of sources) {
-          const obs = observeTokenUsage(source, { provider });
-          if (obs) { push({ ...obs, source: 'update' }); matchedAny = true; }
+          update.info?.total_token_usage, update.payload?.info?.total_token_usage,
+          update.total_token_usage, update.info?.last_token_usage,
+          update.payload?.info?.last_token_usage, update.last_token_usage,
+          update,
+        ];
+        let obs = null;
+        for (const candidate of candidates) {
+          if (!isObj(candidate)) continue;
+          obs = observeTokenUsage(candidate, { provider });
+          if (obs) break;
         }
-        if (!matchedAny) {
-          const bare = observeTokenUsage(update, { provider });
-          if (bare) push({ ...bare, source: 'update' });
+        if (!obs) continue;
+        const model = validModel(update.model) ? update.model : null;
+        const key = typeof update.id === 'string' && update.id ? update.id
+          : typeof update.messageId === 'string' && update.messageId ? update.messageId : null;
+        const entry = {
+          ...obs,
+          ...(model ? { model } : {}),
+          ...(key ? { messageId: key } : {}),
+          source: 'update',
+        };
+        if (key) keyedUpdates.set(key, entry);
+        else latestUpdate = entry;
+      }
+      if (!observations.length) {
+        if (keyedUpdates.size) {
+          for (const entry of keyedUpdates.values()) push(entry);
+        } else if (latestUpdate) {
+          push(latestUpdate);
         }
       }
     }
@@ -604,6 +674,50 @@ export function sanitizeUsageLedgerRecord(record) {
   } catch { return null; }
 }
 
+const LEDGER_LOCK_SLEEP_BUF = typeof SharedArrayBuffer === 'function' && typeof Atomics?.wait === 'function'
+  ? new Int32Array(new SharedArrayBuffer(4))
+  : null;
+
+function sleepLedgerSync(ms) {
+  if (LEDGER_LOCK_SLEEP_BUF) {
+    Atomics.wait(LEDGER_LOCK_SLEEP_BUF, 0, 0, ms);
+  } else {
+    const until = Date.now() + ms;
+    while (Date.now() < until) { /* fallback spin */ }
+  }
+}
+
+function withUsageLedgerLock(target, fn, { timeoutMs = 5000, staleMs = 15000 } = {}) {
+  const lock = `${target}.lock`;
+  const deadline = Date.now() + timeoutMs;
+  let acquired = false;
+  for (;;) {
+    try {
+      const fd = openSync(lock, 'wx', 0o600);
+      closeSync(fd);
+      acquired = true;
+      break;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      try {
+        const st = statSync(lock);
+        if (Date.now() - st.mtimeMs > staleMs) unlinkSync(lock);
+      } catch { /* lock already released */ }
+      if (Date.now() > deadline) {
+        throw Object.assign(new Error('ledger lock timeout'), { code: 'LEDGER_LOCK_TIMEOUT' });
+      }
+      sleepLedgerSync(5);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try { unlinkSync(lock); } catch { /* best-effort */ }
+    }
+  }
+}
+
 // Append one sanitized JSON line to <root>/usage-requests.jsonl (or an explicit filePath),
 // forcing 0600 permissions. Filesystem problems are reported, never thrown: an observability
 // side channel must not be able to fail the request it is observing.
@@ -619,24 +733,29 @@ export function appendUsageRequestLedger({ root = null, filePath = null, record 
     const line = `${JSON.stringify(sanitized)}\n`;
     const bytes = Buffer.byteLength(line);
     const limit = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 4 * 1024 * 1024;
-    let existing = 0;
-    let isFile = false;
     try {
-      const st = statSync(target);
-      if (st.isDirectory()) throw Object.assign(new Error('ledger target is a directory'), { code: 'EISDIR' });
-      isFile = st.isFile();
-      existing = st.size;
+      if (statSync(target).isDirectory()) throw Object.assign(new Error('ledger target is a directory'), { code: 'EISDIR' });
     } catch (statError) {
       if (statError?.code === 'EISDIR') throw statError;
-      existing = 0;
     }
-    const rotated = existing + bytes > limit;
     mkdirSync(path.dirname(target), { recursive: true });
-    // 单文件超限（默认 4 MiB）时先改名保留 .1 备份再开启新文件，防止清空丢失当日账目。
     const backup = `${target}.1`;
-    let backupWritten = false;
-    if (rotated) {
-      if (isFile && existing > 0) {
+    const { rotated, backupWritten } = withUsageLedgerLock(target, () => {
+      let existing = 0;
+      let isFile = false;
+      try {
+        const st = statSync(target);
+        if (st.isDirectory()) throw Object.assign(new Error('ledger target is a directory'), { code: 'EISDIR' });
+        isFile = st.isFile();
+        existing = st.size;
+      } catch (statError) {
+        if (statError?.code === 'EISDIR') throw statError;
+        existing = 0;
+      }
+      const shouldRotate = isFile && existing > 0 && existing + bytes > limit;
+      let didBackup = false;
+      if (shouldRotate) {
+        // 锁内重新检查文件大小，先改名保留 .1 备份再以 O_APPEND 写入新文件，避免并发 TOCTOU 二次覆写 .1 或截断丢行。
         try {
           renameSync(target, backup);
         } catch (renameError) {
@@ -648,13 +767,12 @@ export function appendUsageRequestLedger({ root = null, filePath = null, record 
           }
         }
         try { chmodSync(backup, 0o600); } catch { /* best-effort */ }
-        backupWritten = true;
+        didBackup = true;
       }
-      writeFileSync(target, line, { mode: 0o600 });
-    } else {
       appendFileSync(target, line, { mode: 0o600 });
-    }
-    try { chmodSync(target, 0o600); } catch { /* best-effort: mode already requested at write time */ }
+      try { chmodSync(target, 0o600); } catch { /* best-effort: mode already requested at write time */ }
+      return { rotated: shouldRotate, backupWritten: didBackup };
+    });
     result = { ok: true, path: target, bytes, rotated, ...(backupWritten ? { backupPath: backup } : {}) };
   } catch (error) {
     result = { ok: false, error: error?.code || error?.message || 'ledger_write_failed' };

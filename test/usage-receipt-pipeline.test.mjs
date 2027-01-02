@@ -1288,3 +1288,115 @@ test('d5-2：WorkBuddy/Antigravity/Codex/Claude/opt-chain 多源采集与普通 
   assert.equal(sessionRow.runId, '108138', '普通 Hub run 的数字 runId 必须落入会话账本行');
   assert.equal(sessionRow.attempt, 2);
 });
+
+test('回归(P1-1)：WorkBuddy 跑 claude-sonnet-5-5 经 ACP _meta.usage 不双算缓存，且无 key 累计更新与同帧 total+last 不翻倍', async t => {
+  // 1) usageFromObservedRows / buildHubAcpResultEvent / readHubAcpReceipt：canonical platform 为 workbuddy 时，row.model=claude-sonnet-5-5 不得覆盖为 anthropic 导致 input 双加 cached
+  const wbObservedOnly = buildHubAcpResultEvent(
+    { type: 'result', subtype: 'success', session: 'req-wb-claude', text: 'ok', finished: true },
+    {
+      platform: 'workbuddy',
+      use: 'acp',
+      sessionId: 'req-wb-claude',
+      observedUsage: {
+        provider: 'workbuddy',
+        model: 'claude-sonnet-5-5',
+        observations: [{ model: 'claude-sonnet-5-5', input: 12_000, output: 800, cached: 3_000, reconcileStatus: 'verified' }],
+      },
+    },
+  );
+  assert.deepEqual(wbObservedOnly.usage, { input: 12_000, output: 800, cached: 3_000 }, 'WorkBuddy 跑 claude 模型不得双算缓存为 15000');
+
+  const wbObservedNoPlatform = buildHubAcpResultEvent(
+    { type: 'result', subtype: 'success', session: 'req-wb-acp', text: 'ok', finished: true },
+    {
+      use: 'acp',
+      sessionId: 'req-wb-acp',
+      observedUsage: [{ model: 'claude-sonnet-5-5', input: 12_000, output: 800, cached: 3_000, reconcileStatus: 'verified' }],
+    },
+  );
+  assert.deepEqual(wbObservedNoPlatform.usage, { input: 12_000, output: 800, cached: 3_000 }, '匿名 ACP 跑 claude 模型也不得误按 SDK exclusive 双算缓存');
+
+  const wbReceipt = readHubAcpReceipt(
+    JSON.stringify({
+      type: 'result', subtype: 'success', finished: true, text: 'ok',
+      observedUsage: [{ model: 'claude-sonnet-5-5', input: 12_000, output: 800, cached: 3_000, reconcileStatus: 'verified' }],
+    }),
+    { platform: 'workbuddy', channel: 'hub-acp' },
+  );
+  assert.deepEqual(wbReceipt.usage, { input: 12_000, output: 800, cached: 3_000 });
+
+  // 2) E2E：WorkBuddy 通过真实 SchedulingSessionManager + runConsoleWorker 跑 claude-sonnet-5-5（ACP _meta.usage）
+  const root1 = makeRoot(t);
+  const project1 = path.join(root1, 'project');
+  execFileSync('git', ['init', project1], { stdio: 'ignore' });
+  const runDir1 = path.join(root1, 'worker', 'runs', '901-1');
+  mkdirSync(runDir1, { recursive: true });
+  const contextFile1 = path.join(runDir1, 'context.json');
+  writeFileSync(contextFile1, JSON.stringify({ events: [] }));
+  const rulesFile1 = path.join(root1, 'rules.json');
+  writeFileSync(rulesFile1, JSON.stringify({
+    agents: {
+      workbuddy: { worker: 'w', use: 'acp', access: 'edit', command: ['/usr/local/bin/codebuddy', '--acp'], model: 'claude-sonnet-5-5' },
+      bridge: { worker: 'w', use: 'hub-acp', access: 'edit', command: ['hub-session', 'workbuddy'], model: 'claude-sonnet-5-5' },
+    },
+    rules: [],
+  }));
+  writeFileSync(path.join(root1, 'platform-models.json'), JSON.stringify({ billingByPlatform: { workbuddy: 'subscription' }, fullAccessByPlatform: { workbuddy: false } }));
+  const fakeWb = fakeAcp({
+    promptResponse: {
+      stopReason: 'end_turn',
+      _meta: { usage: { inputTokens: 12_000, outputTokens: 800, cachedReadTokens: 3_000 } },
+    },
+    updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'wb claude ok' } }],
+  });
+  const manager1 = new SchedulingSessionManager({ cwd: project1, archiveRoot: root1, hubScheduling: false, userCodexHome: path.join(root1, 'empty'), spawnFn: () => fakeWb.child });
+  t.after(() => manager1.dispose());
+  const emitted1 = [];
+  assert.equal(await runBackgroundWorker(
+    { command: ['hub-session', 'workbuddy'], model: 'claude-sonnet-5-5', cwd: project1, prompt: 'fixture', access: 'edit', contextFile: contextFile1 },
+    { config: { root: root1, rulesFile: rulesFile1, projectRoots: [root1] }, manager: manager1, pollMs: 1, emit: event => emitted1.push(event) },
+  ), 'wb claude ok');
+  const result1 = emitted1.find(ev => ev.type === 'result');
+  assert.deepEqual(result1?.usage, { input: 12_000, output: 800, cached: 3_000 }, 'WorkBuddy 跑 claude-sonnet-5-5 E2E 产出必须保持 input=12000');
+
+  // 3) E2E：3 条递增无 key 累计 usage_update（4000/200 -> 8000/500 -> 12000/800）经真实管线必须折叠为 12000/800，绝不翻倍成 24000/1500
+  const root2 = makeRoot(t);
+  const project2 = path.join(root2, 'project');
+  execFileSync('git', ['init', project2], { stdio: 'ignore' });
+  const runDir2 = path.join(root2, 'worker', 'runs', '902-1');
+  mkdirSync(runDir2, { recursive: true });
+  const contextFile2 = path.join(runDir2, 'context.json');
+  writeFileSync(contextFile2, JSON.stringify({ events: [] }));
+  const rulesFile2 = path.join(root2, 'rules.json');
+  writeFileSync(rulesFile2, JSON.stringify({
+    agents: {
+      workbuddy: { worker: 'w', use: 'acp', access: 'edit', command: ['/usr/local/bin/codebuddy', '--acp'], model: 'claude-sonnet-5-5' },
+      bridge: { worker: 'w', use: 'hub-acp', access: 'edit', command: ['hub-session', 'workbuddy'], model: 'claude-sonnet-5-5' },
+    },
+    rules: [],
+  }));
+  writeFileSync(path.join(root2, 'platform-models.json'), JSON.stringify({ billingByPlatform: { workbuddy: 'subscription' }, fullAccessByPlatform: { workbuddy: false } }));
+  const fakeCumulative = fakeAcp({
+    promptResponse: { stopReason: 'end_turn' },
+    updates: [
+      { sessionUpdate: 'usage_update', used: 4_200, size: 200_000, _meta: { usage: { inputTokens: 4_000, outputTokens: 200 } } },
+      { sessionUpdate: 'usage_update', used: 8_500, size: 200_000, _meta: { usage: { inputTokens: 8_000, outputTokens: 500 } } },
+      { sessionUpdate: 'usage_update', used: 12_800, size: 200_000, _meta: { usage: { inputTokens: 12_000, outputTokens: 800, cachedReadTokens: 3_000 } } },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'cumulative ok' } },
+    ],
+  });
+  const manager2 = new SchedulingSessionManager({ cwd: project2, archiveRoot: root2, hubScheduling: false, userCodexHome: path.join(root2, 'empty'), spawnFn: () => fakeCumulative.child });
+  t.after(() => manager2.dispose());
+  const emitted2 = [];
+  assert.equal(await runBackgroundWorker(
+    { command: ['hub-session', 'workbuddy'], model: 'claude-sonnet-5-5', cwd: project2, prompt: 'fixture', access: 'edit', contextFile: contextFile2 },
+    { config: { root: root2, rulesFile: rulesFile2, projectRoots: [root2] }, manager: manager2, pollMs: 1, emit: event => emitted2.push(event) },
+  ), 'cumulative ok');
+  const result2 = emitted2.find(ev => ev.type === 'result');
+  assert.deepEqual(result2?.usage, { input: 12_000, output: 800, cached: 3_000 }, '3 条递增无 key 累计更新必须折叠为末帧 12000/800');
+  const ledger2 = readFileSync(path.join(root2, USAGE_LEDGER_FILENAME), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  for (const row of ledger2) {
+    assert.equal(row.inputTokens, 12_000, '旁车账本 inputTokens 不得翻倍成 24000');
+    assert.equal(row.outputTokens, 800, '旁车账本 outputTokens 不得翻倍成 1500');
+  }
+});

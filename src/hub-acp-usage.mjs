@@ -147,7 +147,10 @@ function usageFromObservedRows(rows, provider = null) {
     if (!finiteNonNeg(input) || !finiteNonNeg(output)) continue;
     const cached = finiteNonNeg(raw.cached) ? raw.cached : 0;
     const cacheWrite = finiteNonNeg(raw.cacheWrite) ? raw.cacheWrite : 0;
-    const rowProvider = normalizeProvider(row.provider || row.model) || canonical;
+    // Explicit row.provider or caller's canonical platform takes precedence over row.model:
+    // multi-model hosts (e.g. WorkBuddy running claude-sonnet-5-5 over ACP) report inclusive input.
+    const rowProvider = normalizeProvider(row.provider) || canonical
+      || (row.source === 'sdk' ? 'anthropic' : null);
     // Anthropic SDK observations keep input uncached; Hub usage.input represents total input tokens.
     const alreadyInclusive = finiteNonNeg(raw.totalTokens) && raw.totalTokens === input + output && cached + cacheWrite <= input;
     const hubInput = !alreadyInclusive && (rowProvider === 'anthropic' || cached + cacheWrite > input)
