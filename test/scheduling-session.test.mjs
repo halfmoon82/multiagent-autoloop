@@ -97,6 +97,18 @@ test('消息 ID 切换时忽略分片里的前导空行，同一消息的空白�
   assert.equal(manager.list().find(session => session.id === id).messages.at(-1).text, '第一段\n\n内部\n  第二段');
 });
 
+test('新消息开始时保留前一条正文尾部的段落空行', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'session-output-trailing-'));
+  const chunk = (messageId, text) => ({ sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
+  const fake = fakeAcp({ updates: [chunk('a', '前文\n\n\n'), chunk('b', '后文')] });
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, spawnFn: () => fake.child });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('trailing-boundary'), prompt: 'fixture' });
+  await waitFor(() => manager.list().find(session => session.id === id)?.status === 'idle');
+  assert.equal(manager.list().find(session => session.id === id).messages.at(-1).text, '前文\n\n\n后文');
+  assert.equal((await manager.archive.read(id)).messages.at(-1).text, '前文\n\n\n后文');
+});
+
 test('DAG delivery receipt follows a live same-project continuation and rejects another project', async t => {
   const manager = new SchedulingSessionManager({ hubScheduling: false });
   t.after(() => manager.dispose());

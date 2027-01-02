@@ -1860,7 +1860,6 @@ export class SchedulingSessionManager {
               return;
             }
             chunk = chunk.replace(/^(?:[\t ]*\r?\n)+/, '');
-            record.liveText = record.liveText.replace(/(?:\r?\n[\t ]*){2,}$/, '\n');
             record.liveTextBoundaryBuffer = '';
           }
           record.liveText = appendAgentChunk(record.liveText, chunk, { newMessage });
