@@ -623,14 +623,17 @@ export function createDagCardChannel({ config, request = hubRequest, cardReaders
 }
 
 export function closeDagLocalReaders(root) {
-  if (root) finalReportRunsReaders.delete(root);
-  return closeSharedHubDb(root);
+  if (!root || typeof root !== 'string') return false;
+  const key = path.resolve(root);
+  finalReportRunsReaders.delete(key);
+  return closeSharedHubDb(key);
 }
 
 const finalReportRunsReaders = new Map();
 function finalReportRunsReader(root) {
-  if (!finalReportRunsReaders.has(root)) finalReportRunsReaders.set(root, createUsageRunsReader(root));
-  return finalReportRunsReaders.get(root);
+  const key = path.resolve(root);
+  if (!finalReportRunsReaders.has(key)) finalReportRunsReaders.set(key, createUsageRunsReader(key));
+  return finalReportRunsReaders.get(key);
 }
 
 // ---- DAG 终态完整报告生成、显式产物登记与幂等收口交付（R5 · #864）----

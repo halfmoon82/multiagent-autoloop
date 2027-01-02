@@ -45,18 +45,23 @@ const unreadable = (file, cause) => {
 };
 
 // #1648：按规范化路径共享 hub.db 只读 DatabaseSync 单例，消除控制台内 11 处重复打开。
-// 目录用 realpath 归一化（避免根路径软链差异），库文件替换（rename/unlink + 重建，inode 变化）时安全关旧开新。
+// 文件与目录用 realpath 归一化（避免目录/文件软链差异），库文件替换（rename/unlink + 重建，dev/ino/birth 变化）时安全关旧开新。
 const sharedDbs = new Map();
-function normalizedDbKey(file) {
+function normalizedDirKey(file) {
   const resolved = path.resolve(file);
   try { return path.join(realpathSync(path.dirname(resolved)), path.basename(resolved)); }
   catch { return resolved; }
+}
+function normalizedDbKey(file) {
+  const resolved = path.resolve(file);
+  try { return realpathSync(resolved); } catch { /* 文件尚不存在，回退目录 realpath */ }
+  return normalizedDirKey(resolved);
 }
 function dbIdentity(file) {
   try {
     const real = realpathSync(file);
     const st = statSync(real, { bigint: true });
-    return { dev: String(st.dev), ino: String(st.ino) };
+    return { dev: String(st.dev), ino: String(st.ino), birth: String(st.birthtimeNs) };
   } catch { return null; }
 }
 function dropSharedEntry(key, entry) {
@@ -65,54 +70,89 @@ function dropSharedEntry(key, entry) {
   if (entry) entry.db = null;
 }
 
-function acquireSharedDb(key, file) {
+function acquireSharedDb(file) {
+  const resolved = path.resolve(file);
+  const dirKey = normalizedDirKey(resolved);
+  const key = normalizedDbKey(resolved);
+  const identity = dbIdentity(resolved);
+  let preservedAliases = null;
   let entry = sharedDbs.get(key);
   if (!entry) {
-    entry = { file, db: null, dev: null, ino: null };
-    sharedDbs.set(key, entry);
+    for (const [existingKey, candidate] of sharedDbs.entries()) {
+      if (candidate.aliases.has(dirKey) || candidate.aliases.has(resolved)) {
+        if (!identity || candidate.dev !== identity.dev || candidate.ino !== identity.ino || candidate.birth !== identity.birth) {
+          preservedAliases = candidate.aliases;
+          dropSharedEntry(existingKey, candidate);
+        } else {
+          entry = candidate;
+        }
+        break;
+      }
+    }
   }
-  const identity = dbIdentity(file);
-  if (entry.db && (!identity || identity.dev !== entry.dev || identity.ino !== entry.ino)) {
-    try { entry.db.close(); } catch { /* 旧句柄已不可用 */ }
-    entry.db = null;
-    entry.dev = null;
-    entry.ino = null;
+  if (entry?.db && (!identity || identity.dev !== entry.dev || identity.ino !== entry.ino || identity.birth !== entry.birth)) {
+    preservedAliases = entry.aliases;
+    dropSharedEntry(entry.key, entry);
+    entry = null;
   }
-  if (!entry.db) {
-    if (!existsSync(file)) throw unreadable(file, '数据库文件不存在');
+  if (!entry?.db) {
+    if (!existsSync(resolved)) throw unreadable(file, '数据库文件不存在');
+    let db = null;
     try {
-      const db = new DatabaseSync(file, { readOnly: true });
+      db = new DatabaseSync(resolved, { readOnly: true });
       db.exec('PRAGMA busy_timeout = 2000');
-      entry.db = db;
-      entry.dev = identity?.dev ?? null;
-      entry.ino = identity?.ino ?? null;
+      // 强制校验 SQLite 文件头，避免非数据库/损坏文件因延迟打开留在共享池里泄漏句柄。
+      db.exec('PRAGMA schema_version');
     } catch (error) {
-      try { entry.db?.close(); } catch { /* 未成功打开 */ }
-      entry.db = null;
+      try { db?.close(); } catch { /* 未成功打开或 PRAGMA 失败时释放句柄 */ }
       throw unreadable(file, error);
     }
+    const freshIdentity = dbIdentity(resolved) || identity;
+    const aliases = new Set(preservedAliases || []);
+    aliases.add(resolved);
+    aliases.add(dirKey);
+    aliases.add(key);
+    entry = {
+      key,
+      file: resolved,
+      db,
+      dev: freshIdentity?.dev ?? null,
+      ino: freshIdentity?.ino ?? null,
+      birth: freshIdentity?.birth ?? null,
+      aliases,
+    };
+    sharedDbs.set(key, entry);
+  } else {
+    entry.aliases.add(resolved);
+    entry.aliases.add(dirKey);
+    entry.aliases.add(key);
   }
   return entry.db;
 }
 
 export function getSharedHubDb(root, { filename = 'hub.db' } = {}) {
   const file = path.join(root, filename);
-  const key = normalizedDbKey(file);
   return {
     file,
-    key,
-    prepare: sql => acquireSharedDb(key, file).prepare(sql),
-    exec: sql => acquireSharedDb(key, file).exec(sql),
+    get key() { return normalizedDbKey(file); },
+    prepare: sql => acquireSharedDb(file).prepare(sql),
+    exec: sql => acquireSharedDb(file).exec(sql),
     close: () => closeSharedHubDb(root, { filename }),
   };
 }
 
 export function closeSharedHubDb(root, { filename = 'hub.db' } = {}) {
-  const key = normalizedDbKey(path.join(root, filename));
-  const entry = sharedDbs.get(key);
-  if (!entry) return false;
-  dropSharedEntry(key, entry);
-  return true;
+  if (!root || typeof root !== 'string') return false;
+  const resolved = path.resolve(path.join(root, filename));
+  const candidates = new Set([normalizedDbKey(resolved), normalizedDirKey(resolved), resolved]);
+  let closed = false;
+  for (const [key, entry] of [...sharedDbs.entries()]) {
+    if (candidates.has(key) || [...candidates].some(alias => entry.aliases.has(alias))) {
+      dropSharedEntry(key, entry);
+      closed = true;
+    }
+  }
+  return closed;
 }
 
 export function closeAllSharedHubDbs() {

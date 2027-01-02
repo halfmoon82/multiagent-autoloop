@@ -772,5 +772,6 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
 
 // 服务/进程停止时释放本目录的共享只读连接（reader 复用池，下次读取自动重开）。
 export function releaseChainUsageReaders(root) {
+  if (!root || typeof root !== 'string') return false;
   return closeSharedHubDb(root);
 }

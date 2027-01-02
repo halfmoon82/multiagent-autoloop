@@ -60,11 +60,11 @@ import {
   validateArtifactLabel,
 } from './artifacts.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
-import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
-import { computeTodayOverview, dedupeDagNodeRuns, settlementDayKey, settleTodayHubRuns, summarizeTodaySpending, usageLedgerSignature } from './usage-settlement.mjs';
+import { noModelAgentsOf, refreshUsage, releaseChainUsageReaders } from './chain-usage.mjs';
+import { computeTodayOverview, dedupeDagNodeRuns, releaseSettlementReaders, settlementDayKey, settleTodayHubRuns, summarizeTodaySpending, usageLedgerSignature } from './usage-settlement.mjs';
 import { createHubSnapshot } from './hub-snapshot.mjs';
 import { buildCapacityStatus } from './capacity-status.mjs';
-import { closeAllSharedHubDbs, createHubCardReaders, createUsageRunsReader } from './hub-usage-db.mjs';
+import { closeSharedHubDb, createHubCardReaders, createUsageRunsReader } from './hub-usage-db.mjs';
 import { createUsageProjector } from './usage-projection-worker.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
 import { createDagService, createDagBounded, DagServiceError, withHubUsage, collectHubRuns, slimDagRing } from './dag-service.mjs';
@@ -3953,7 +3953,13 @@ export function createConsoleServer(config, schedulingSessions) {
     sessionPlugins?.dispose?.();
     usageProjector?.dispose?.();
     archiveUsageProjector?.dispose?.();
-    closeAllSharedHubDbs();
+    hubCardReaders?.close?.();
+    if (config.root) {
+      localRunReaders.delete(path.resolve(config.root));
+      releaseSettlementReaders(config.root);
+      releaseChainUsageReaders(config.root);
+      closeSharedHubDb(config.root);
+    }
   });
   return server;
 }
