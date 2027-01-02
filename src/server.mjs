@@ -68,6 +68,7 @@ import { createHubCardReaders, createUsageRunsReader } from './hub-usage-db.mjs'
 import { createUsageProjector } from './usage-projection-worker.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
 import { createDagService, createDagBounded, DagServiceError, withHubUsage, collectHubRuns, slimDagRing } from './dag-service.mjs';
+import { wakeDagControllers } from './dag-runtime.mjs';
 import { createProjectionCache, sendCachedJson, serializeJsonPayload } from './hub-state-cache.mjs';
 import { isTerminal } from './dag-run.mjs';
 import { attachActualModels, resolveRunModel } from './run-model.mjs';
@@ -1362,9 +1363,11 @@ async function decideSourceAuditAction(config, chainId, body, { source }) {
         selectedOptionalActions: [],
       }, chain.project);
       if (created.status === 202) {
+        wakeDagControllers(config, { reason: 'create', rootRunId: created.body?.runId || null });
         return { status: 202, pending: true, ...created.body };
       }
       if (created.status >= 400) throw new RequestError(created.status, created.body?.error || '自动创建 DAG 失败');
+      wakeDagControllers(config, { reason: 'create', rootRunId: created.body?.runId || null });
       return { status: created.status || 201, ...created.body };
     } catch (error) {
       const inflight = typeof config.dagService.creationOf === 'function' ? config.dagService.creationOf(chain.project) : null;
@@ -2925,6 +2928,9 @@ async function handleApi(config, req, res, url) {
       }
     }
     const { status, body: result } = await createDagBounded(config, createBody, known.path);
+    if (status >= 200 && status < 300) {
+      wakeDagControllers(config, { reason: 'create', rootRunId: result?.runId || null });
+    }
     return jsonResponse(res, status, result);
   }
   if (req.method === 'POST' && (dagMatch = url.pathname.match(new RegExp('^/api/dag-runs/([^/]+)/reconcile-delivery$')))) {
@@ -2943,11 +2949,18 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'POST' && (dagMatch = url.pathname.match(/^\/api\/dag-runs\/([^/]+)\/cancel$/))) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
-    return jsonResponse(res, 200, config.dagService.cancel(decodeURIComponent(dagMatch[1])));
+    const runId = decodeURIComponent(dagMatch[1]);
+    const result = config.dagService.cancel(runId);
+    wakeDagControllers(config, { reason: 'cancel', rootRunId: runId });
+    return jsonResponse(res, 200, result);
   }
   if (req.method === 'POST' && (dagMatch = url.pathname.match(/^\/api\/dag-runs\/([^/]+)\/revive$/))) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
-    return jsonResponse(res, 200, config.dagService.revive(decodeURIComponent(dagMatch[1]), String(body.nodeId || ''), body));
+    const runId = decodeURIComponent(dagMatch[1]);
+    const nodeId = String(body.nodeId || '');
+    const result = config.dagService.revive(runId, nodeId, body);
+    wakeDagControllers(config, { reason: 'revive', rootRunId: runId, nodeId: nodeId || null });
+    return jsonResponse(res, 200, result);
   }
   if (req.method === 'POST' && (dagMatch = url.pathname.match(/^\/api\/dag-runs\/([^/]+)\/slots\/([^/]+)\/slot-release$/))) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
@@ -3060,6 +3073,8 @@ async function handleApi(config, req, res, url) {
     if (!Array.isArray(body?.facts)) throw new RequestError(400, 'PR 对账事实必须是数组');
     const reconciled = config.schedulingSessions.reconcileMissionPrFacts(decodeURIComponent(match[1]), body.facts, { project: body.project ?? null, at: body.at ?? null });
     if (reconciled?.crossProject) throw new RequestError(403, '拒绝跨项目对账：事实归属项目与会话不一致');
+    // G5：PR 巡检核实 MERGED 后经同一已核验事实入口定向通知 DAG 控制器，绝不外部改写 checkedAt 或绕过校验。
+    notifyDagMergedPrFacts(config, body.facts);
     if (!reconciled?.targetSessionId) throw new RequestError(404, '没有可承接对账的会话');
     const view = config.schedulingSessions.list({ id: reconciled.targetSessionId })[0] || {};
     return jsonResponse(res, 200, { ...reconciled, mission: view.mission ?? null, missionReconciliation: view.missionReconciliation ?? null });
@@ -3260,26 +3275,48 @@ function recordCardFeedback(config, cardId, kind) {
 // 严格边界：fact.session 存在则只落到那一条会话；无 session 仅有 project 时只遍历同项目会话（绝不跨项目）。
 // 会话管理器在 createConsoleServer 里稍后才构造完成，故经 resolveSessions() 延迟取用；异常一律吞掉，审阅主链路不受影响。
 // 导出以便接线回归测试直接驱动这段分派逻辑（与生产同一条代码路径）。
-export function createPrFactsReconciler(resolveSessions) {
+// G5：仅将已核验 MERGED PR 事实转发给 DAG 控制器定向核对活跃等待补丁；CLOSED/未核验一律忽略。
+export function notifyDagMergedPrFacts(config, facts) {
+  const manager = config?._dagControllers;
+  if (!manager || typeof manager.notifyPrMerged !== 'function') return [];
+  const list = Array.isArray(facts) ? facts : (facts ? [facts] : []);
+  const results = [];
+  for (const fact of list) {
+    if (!fact || typeof fact !== 'object') continue;
+    const state = String(fact.state ?? '').toUpperCase();
+    const prNumber = Number(fact.number ?? fact.prNumber);
+    if (state !== 'MERGED' || fact.verified !== true || !fact.repo || !Number.isSafeInteger(prNumber) || prNumber <= 0) continue;
+    try {
+      results.push(manager.notifyPrMerged({ repo: fact.repo, prNumber, state: 'MERGED', verified: true }));
+    } catch { /* 定向核对通知异常不影响主线对账 */ }
+  }
+  return results;
+}
+
+export function createPrFactsReconciler(resolveSessions, { onMergedPr = null } = {}) {
   // 路径规范化必须容忍虚拟路径/已删目录：realpathSync 会抛 ENOENT，若直接冒泡会被下面的
   // catch 吞掉整轮对账（漏对账）。取不到真实路径时退回 path.resolve 做字面比对。
   const norm = p => { try { return realpathSync.native(p); } catch { return path.resolve(p); } };
   return fact => {
     try {
-      const sessions = typeof resolveSessions === 'function' ? resolveSessions() : null;
       if (!fact || typeof fact !== 'object') return;
-      if (!sessions || typeof sessions.reconcileMissionPrFacts !== 'function') return;
-      if (fact.session) {
-        sessions.reconcileMissionPrFacts(fact.session, [fact], { project: fact.project ?? null });
-        return;
-      }
-      if (fact.project) {
-        const targetPath = norm(fact.project);
-        for (const view of (typeof sessions.list === 'function' ? sessions.list() : [])) {
-          if (view?.project && norm(view.project) === targetPath) {
-            sessions.reconcileMissionPrFacts(view.id, [fact], { project: fact.project });
+      const sessions = typeof resolveSessions === 'function' ? resolveSessions() : null;
+      if (sessions && typeof sessions.reconcileMissionPrFacts === 'function') {
+        if (fact.session) {
+          sessions.reconcileMissionPrFacts(fact.session, [fact], { project: fact.project ?? null });
+        } else if (fact.project) {
+          const targetPath = norm(fact.project);
+          for (const view of (typeof sessions.list === 'function' ? sessions.list() : [])) {
+            if (view?.project && norm(view.project) === targetPath) {
+              sessions.reconcileMissionPrFacts(view.id, [fact], { project: fact.project });
+            }
           }
         }
+      }
+      if (typeof onMergedPr === 'function'
+        && String(fact.state ?? '').toUpperCase() === 'MERGED'
+        && fact.verified === true) {
+        onMergedPr(fact);
       }
     } catch { /* 对账失败只弃本轮事实，审阅链照常 */ }
   };
@@ -3610,6 +3647,8 @@ export const SERVER_KEEP_ALIVE_TIMEOUT_MS = 75_000;
 export const SERVER_HEADERS_TIMEOUT_MS = 80_000;
 
 export function createConsoleServer(config, schedulingSessions) {
+  const originalConfig = config;
+  const configRef = { current: null };
   const sessionPlugins = config.sessionPlugins === false ? null : (config.sessionPlugins || createSessionPluginService({
     root: config.root || null,
     ...(config.pluginScanHome ? { home: config.pluginScanHome } : {}),
@@ -3627,8 +3666,10 @@ export function createConsoleServer(config, schedulingSessions) {
       try { mkdirSync(allowedDir, { recursive: true }); }
       catch (error) { console.error(`[console] 脚本目录 ${allowedDir} 创建失败，会话按只读处理：${error.message}`); allowedDir = null; }
     }
-    // #1501：已核验 PR 事实回灌会话主线（分派逻辑见 createPrFactsReconciler；管理器此刻尚未构造完成，故延迟取用）。
-    const reconcilePrFacts = createPrFactsReconciler(() => schedulingSessions);
+    // #1501 / G5：已核验 PR 事实回灌会话主线，并将已核验 MERGED 事实定向通知 DAG 控制器。
+    const reconcilePrFacts = createPrFactsReconciler(() => schedulingSessions, {
+      onMergedPr: fact => notifyDagMergedPrFacts(configRef.current, [fact]),
+    });
     schedulingSessions = new SchedulingSessionManager({ maxSessions: config.maxSessions, workerCapacity: config.workerCapacity, writableDir: allowedDir, archiveRoot: config.root, hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: config }), sessionLaunch: (kind, platform, options) => sessionLaunch(config, kind, platform, options), sessionPlugins, reviewDispatch: config.reviewDispatch !== undefined ? config.reviewDispatch : (config.root && config.hubUrl ? createConsoleReviewDispatch(config, { reconcilePrFacts }) : false) });
   }
   // 设计稿确认卡服务（设计稿 ⑥）：状态存在会话旁车；口头确认挂在会话 send 上，网页与 App 的会话消息同一入口。
@@ -3659,7 +3700,6 @@ export function createConsoleServer(config, schedulingSessions) {
       },
     };
   });
-  const configRef = { current: null };
   wrapSpokenSourceAudit(schedulingSessions, configRef);
   const sessionDecisions = config.sessionDecisions || createSessionDecisionService({
     root: config.root || null,
@@ -3795,7 +3835,12 @@ export function createConsoleServer(config, schedulingSessions) {
   server.listSessions = () => schedulingSessions.list();
   server.listSourceAudits = () => listSourceAuditsPayload(config);
   server.attachNotifier = notifier => { config._notifier = notifier; };
-  server.setDagControllers = manager => { config._dagControllers = manager || null; };
+  server.setDagControllers = manager => {
+    config._dagControllers = manager || null;
+    if (originalConfig && typeof originalConfig === 'object' && Object.isExtensible(originalConfig)) {
+      try { originalConfig._dagControllers = manager || null; } catch { /* ignore */ }
+    }
+  };
   server.sweepOptChains = () => getOptChainSweeper(config)?.sweep();
   // 推送分发器：华为凭据未配置则 enabled=false（整体停用，轮询通知不受影响）；设备×偏好取自同一设备台账。
   // 推送投递结果与通知轮询共享同一份 logs/notifications.jsonl（#520），控制台日志仍同步输出一行。

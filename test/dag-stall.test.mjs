@@ -2,11 +2,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkNode, setup } from './dag-fakes.mjs';
-import { ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
+import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createSentStore, wakeSentFile, wakeHistoryFile, createWakeHistoryStore, createDeliveryRecordStore, deliveryRecordFile, reconcileDeliveryRecords, normalizeFailureSignature, buildProgressEvent, createProgressNotifier, createWorkerActivityProbe, WORKER_ACTIVITY_WINDOW_MS, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, findDagWaitingNeedsReview, findDagPatchWaitUnregistered, findDagControllerStalled, WAITING_DORMANT_THRESHOLD_MS, WAITING_REVIEW_THRESHOLD_MS, PATCH_WAIT_GRACE_MS, CONTROLLER_HEARTBEAT_STALL_MS, WAKE_COOLDOWN_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
+import { createSentStore, wakeSentFile, wakeHistoryFile, createWakeHistoryStore, createDeliveryRecordStore, deliveryRecordFile, reconcileDeliveryRecords, normalizeFailureSignature, buildProgressEvent, createProgressNotifier, createWorkerActivityProbe, WORKER_ACTIVITY_WINDOW_MS, findDagStalls, findDagGated, findDagClaimedStalls, findDagBlockedDormant, findDagWaitingDormant, findDagWaitingNeedsReview, findDagPatchWaitUnregistered, findDagControllerStalled, WAITING_DORMANT_THRESHOLD_MS, WAITING_REVIEW_THRESHOLD_MS, PATCH_WAIT_GRACE_MS, CONTROLLER_HEARTBEAT_STALL_MS, WAKE_COOLDOWN_MS, BLOCKED_STALL_THRESHOLD_MS, CLAIMED_STALL_THRESHOLD_MS, buildStallEvent, sweepDagStalls, sweepDagSelfHeal, createDagStallSweeper, STALL_THRESHOLD_MS } from '../src/dag-stall.mjs';
 
 const pushFails = s => { s.publisher.commitPr = async () => { throw new Error("git push failed: could not read Username for 'https://github.com': terminal prompts disabled"); }; };
 const toReview = async s => { await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done'); };
@@ -1649,4 +1649,63 @@ test('P2-1 生产接线集成：createDagStallSweeper 真实 tick 经假 Hub 与
   const msg = sessionRecord.messages.find(m => m.deliveryKey === `dag-delivery:${posted[0].id}`);
   assert.ok(msg, '会话消息必须含正确的 deliveryKey');
   assert.match(msg.text, /中台接单|事件/);
+});
+
+test('sweepDagSelfHeal / createDagStallSweeper：自动复活节点后合并唤醒控制器，无复活不误唤醒', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-stall-wake-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const directory = path.join(dir, 'dag-runs');
+  const store = createRunStore({ directory });
+  const now = 1_767_225_600_000;
+  const root = store.createRun({
+    project: '/proj-wake', planId: 'p-wake', planDigest: 'd-wake',
+    confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true,
+    nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('n1'), mkNode('n2')],
+  });
+  store.updateRun(root.runId, {
+    publish: {
+      nodes: {
+        n1: { state: 'waiting', slot: null, todo: null, waiting: { selfHeal: true, selfHealDueAtMs: now - 1000, dueAt: new Date(now - 1000).toISOString(), role: 'dev' } },
+        n2: { state: 'waiting', slot: null, todo: null, waiting: { selfHeal: true, selfHealDueAtMs: now - 1000, dueAt: new Date(now - 1000).toISOString(), role: 'dev' } },
+      },
+    },
+  });
+
+  const wakeCalls = [];
+  const summary = await sweepDagSelfHeal({
+    store,
+    directory,
+    now,
+    wake: signal => { wakeCalls.push(signal); },
+  });
+  assert.equal(summary.freshRevives.length, 2, '两个到期 selfHeal waiting 节点都应被自动复活');
+  assert.equal(wakeCalls.length, 1, '同一根链多个节点同轮自动复活必须合并为一次控制器唤醒');
+  assert.equal(wakeCalls[0].rootRunId, root.runId);
+  assert.equal(wakeCalls[0].reason, 'self-heal-revive');
+
+  // 无新复活时不重复唤醒
+  const wakeCalls2 = [];
+  await sweepDagSelfHeal({ store, directory, now, wake: signal => { wakeCalls2.push(signal); } });
+  assert.equal(wakeCalls2.length, 0, '无自动复活时不得误唤醒控制器');
+
+  // createDagStallSweeper 延迟读取 config._dagControllers（兼容 scripts/start.mjs 先建巡检器后挂控制器顺序）
+  const root2 = store.createRun({
+    project: '/proj-wake-2', planId: 'p-wake-2', planDigest: 'd-wake-2',
+    confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true,
+    nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('n1')],
+  });
+  store.updateRun(root2.runId, {
+    publish: {
+      nodes: {
+        n1: { state: 'waiting', slot: null, todo: null, waiting: { selfHeal: true, selfHealDueAtMs: Date.now() - 1000, dueAt: new Date(Date.now() - 1000).toISOString(), role: 'dev' } },
+      },
+    },
+  });
+  const sharedConfig = { root: dir };
+  const sweeper = createDagStallSweeper({ config: sharedConfig, directory, workerActivity: () => null, log() {} });
+  const lateWakes = [];
+  sharedConfig._dagControllers = { wake: signal => { lateWakes.push(signal); } };
+  await sweeper.tick();
+  assert.equal(lateWakes.length, 1, 'createDagStallSweeper 自动复活后必须通过延迟绑定的 _dagControllers 唤醒');
+  assert.equal(lateWakes[0].rootRunId, root2.runId);
 });
