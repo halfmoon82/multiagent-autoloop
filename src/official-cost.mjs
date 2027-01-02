@@ -634,6 +634,32 @@ function cachedPrice(attempts, context, key, at) {
   return result;
 }
 
+const SESSION_UUID_RE = /^[a-f0-9-]{36}$/i;
+
+export function isSubscriptionOnlyBilling(billing) {
+  return Boolean(billing && typeof billing === 'object'
+    && billing.subscription > 0
+    && !billing.priced
+    && !billing.unavailable
+    && !billing.unknown);
+}
+
+// Resolve immutable billing state for a direct console session (normal/design).
+// Subscription sessions are classified strictly as { billing: { subscription: 1 } }
+// without official-price conversion; missing/invalid snapshots fail closed to unknown.
+export function sessionBilling({ root, sessionId } = {}) {
+  if (!root || typeof sessionId !== 'string' || !SESSION_UUID_RE.test(sessionId.trim())) {
+    return { billing: { unknown: 1 }, mode: 'unknown', platform: null };
+  }
+  const dir = path.join(path.resolve(root), 'console-billing', sessionId.trim());
+  const snap = readBillingSnapshot(dir);
+  const mode = snap?.mode || 'unknown';
+  const platform = snap?.platform || null;
+  if (mode === 'subscription') return { billing: { subscription: 1 }, mode, platform };
+  if (mode === 'pay-as-you-go') return { billing: { unavailable: 1 }, mode, platform };
+  return { billing: { unknown: 1 }, mode: 'unknown', platform: null };
+}
+
 export function runBilling({
   root,
   homeDir = process.env.HOME,
@@ -659,6 +685,9 @@ export function runBilling({
     const state = mode === 'pay-as-you-go' ? 'unavailable' : mode;
     billing[state] = (billing[state] || 0) + 1;
   }
+  // d5-3: subscription-only runs are strictly classified under billing.subscription
+  // and never enter official-price conversion (pay-as-you-go runs proceed normally below).
+  if (isSubscriptionOnlyBilling(billing)) return { billing };
   const resolvedConfigured = billing.unavailable ? resolveConfiguredModel(root, agent, configuredModel) : null;
   const platformHint = billing.unavailable && agent ? canonicalPlatformFromHint(agent) : null;
   const resolveActual = () => actualModel || (root && Number.isInteger(Number(runId)) ? resolveRunModel({ root, homeDir, runId, terminal: false, index, now }) : null);
@@ -703,7 +732,7 @@ export function probeCodexRun(options = {}) {
 
 const finiteNonNeg = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 
-function hydrateObservedUsage(raw, observed) {
+function hydrateObservedUsage(raw, observed, { suppressLogCost = false } = {}) {
   if (!observed?.usage) return raw;
   const next = { ...raw };
   const hubHasTokens = finiteNonNeg(raw.input) || finiteNonNeg(raw.output);
@@ -716,8 +745,9 @@ function hydrateObservedUsage(raw, observed) {
     && observed.usage.input === raw.input && observed.usage.output === raw.output) {
     next.cached = observed.usage.cached;
   }
-  // Never overwrite Hub-reported cost and never copy officialCost estimates into usage.cost.
-  if (!finiteNonNeg(raw.cost) && observed.costReported && finiteNonNeg(observed.usage.cost)) {
+  // Never overwrite Hub-reported cost, never copy officialCost estimates into usage.cost,
+  // and never hydrate synthetic CLI total_cost_usd on pure subscription runs.
+  if (!suppressLogCost && !finiteNonNeg(raw.cost) && observed.costReported && finiteNonNeg(observed.usage.cost)) {
     next.cost = observed.usage.cost;
   }
   return next;
@@ -725,7 +755,8 @@ function hydrateObservedUsage(raw, observed) {
 
 function withBilling(run, fields, observed = null) {
   const { officialCost, billing, unpricedReason, unpricedModel, ...raw } = run.usage || {};
-  return { ...run, usage: { ...hydrateObservedUsage(raw, observed), ...fields } };
+  const suppressLogCost = isSubscriptionOnlyBilling(fields?.billing);
+  return { ...run, usage: { ...hydrateObservedUsage(raw, observed, { suppressLogCost }), ...fields } };
 }
 
 function safeRunLogUsage(root, runId, index, agent = null) {

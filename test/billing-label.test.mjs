@@ -9,7 +9,7 @@ import {
   formatUnpricedReason,
   collectUnpricedReasons,
 } from '../mobile/src/core/billing.mjs';
-import { attachOfficialCostToRuns, attachOfficialCostToNodeRuns, runBilling } from '../src/official-cost.mjs';
+import { attachOfficialCostToRuns, attachOfficialCostToNodeRuns, runBilling, sessionBilling } from '../src/official-cost.mjs';
 import { collectFinalReportData } from '../src/dag-runtime.mjs';
 import { aggregateProjectUsage } from '../src/project-usage.mjs';
 import { sumRunUsage } from '../src/archive-usage.mjs';
@@ -331,4 +331,82 @@ test('chain-usage ledger reload preserves other runs unpricedReasons on recalcul
   const afterAllPriced = await scanFresh();
   assert.deepEqual(afterAllPriced.byRule.get('r').billing, { priced: 2 });
   assert.equal(billingLabel(afterAllPriced.byRule.get('r')), '官价估算 $0.51');
+});
+
+test('#1645 d5-3/P2-5：包月套餐轮次与直连会话仅标套餐内且不产生官价估算或缺失计数，按量付费口径同步保持完整', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'billing-label-subscription-'));
+  const emptyHome = mkdtempSync(path.join(tmpdir(), 'billing-label-sub-home-'));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(emptyHome, { recursive: true, force: true });
+  });
+
+  // Run 10: subscription（带完整可估价 Claude usage + total_cost_usd，必须只标套餐内、不折算官价）
+  const dir10 = path.join(root, 'worker', 'runs', '10-1');
+  mkdirSync(dir10, { recursive: true });
+  writeFileSync(path.join(dir10, 'billing-snapshot.json'), JSON.stringify({ platform: 'claude', mode: 'subscription' }));
+  writeFileSync(path.join(dir10, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-10',
+    total_cost_usd: 0.72,
+    usage: { input_tokens: 100_000, cache_read_input_tokens: 25_000, cache_creation_input_tokens: 20_000, output_tokens: 10_000 },
+    billingUsage: {
+      version: 1,
+      provider: 'anthropic',
+      rows: [{ model: 'claude-opus-5-5', usage: {
+        input_tokens: 100_000, cache_read_input_tokens: 25_000, cache_creation_input_tokens: 20_000, output_tokens: 10_000,
+        cache_creation: { ephemeral_5m_input_tokens: 15_000, ephemeral_1h_input_tokens: 5_000 },
+      } }],
+    },
+  }));
+
+  // Run 11: pay-as-you-go 对照组
+  const dir11 = path.join(root, 'worker', 'runs', '11-1');
+  mkdirSync(dir11, { recursive: true });
+  writeFileSync(path.join(dir11, 'billing-snapshot.json'), JSON.stringify({ platform: 'openai', mode: 'pay-as-you-go' }));
+  writeFileSync(path.join(dir11, 'stdout-1.log'), JSON.stringify({
+    type: 'result',
+    session: 'req-11',
+    billingUsage: {
+      version: 1,
+      provider: 'openai',
+      rows: [{ model: 'gpt-6.1-sol', usage: { input_tokens: 100_000, cached_input_tokens: 25_000, cache_write_input_tokens: 0, output_tokens: 10_000 } }],
+    },
+  }));
+
+  const now = new Date().toISOString();
+  const [subRun, paygRun] = attachOfficialCostToRuns({
+    root,
+    homeDir: emptyHome,
+    runs: [
+      { id: 10, rule: 'r-sub', state: 'done', finishedAt: now, claimedAt: now, usage: null },
+      { id: 11, rule: 'r-payg', state: 'done', finishedAt: now, claimedAt: now, usage: null },
+    ],
+  });
+
+  // 纯套餐轮次：仅标套餐内、无 officialCost、无合成 cost、不计 missingCost
+  assert.deepEqual(subRun.usage.billing, { subscription: 1 });
+  assert.equal(subRun.usage.officialCost, undefined);
+  assert.equal(subRun.usage.cost, undefined);
+  assert.equal(billingLabel(subRun.usage), '套餐用量 · 费用不按量上报');
+  assert.equal(webSections.billingText(subRun), '套餐用量 · 费用不按量上报 · 155,000 Token');
+  assert.equal(mobileBillingText(subRun), '套餐用量 · 费用不按量上报 · 155,000 Token');
+
+  const subOnlySpending = summarizeTodaySpending({ runs: [subRun] }, [subRun]);
+  assert.equal(subOnlySpending.today.missingCost, 0, '套餐轮次不得计入缺失费用');
+  assert.equal(subOnlySpending.today.officialCost, undefined, '纯套餐汇总不得产出官价估算');
+  assert.equal(subOnlySpending.today.tokens, 155_000);
+  assert.equal(formatCost(subOnlySpending.today), '套餐用量 · 费用不按量上报');
+
+  // 按量对照组：既有官价估算契约完整保留
+  assert.deepEqual(paygRun.usage.billing, { priced: 1 });
+  assert.equal(paygRun.usage.officialCost.amount, 0.2525);
+  assert.match(billingLabel(paygRun.usage), /^官价估算 \$0\.25/);
+
+  // 直连会话 sessionBilling 套餐快照同样输出套餐内文案且不折算官价
+  const sid = 'dddddddd-4444-4444-8444-444444444444';
+  mkdirSync(path.join(root, 'console-billing', sid), { recursive: true });
+  writeFileSync(path.join(root, 'console-billing', sid, 'billing-snapshot.json'), JSON.stringify({ platform: 'claude', mode: 'subscription' }));
+  const sb = sessionBilling({ root, sessionId: sid });
+  assert.equal(billingLabel({ billing: sb.billing }), '套餐用量 · 费用不按量上报');
 });
