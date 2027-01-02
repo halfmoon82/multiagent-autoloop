@@ -111,6 +111,20 @@ test('createArtifact 归一化产物：会话、任务、路径齐全，类型�
   assert.ok(noMeta.id, '始终有稳定 id');
 });
 
+test('IR P2-1 回归：产物 label 贯穿 createArtifact → 浏览状态 → 视图绑定 → 页面计划，不再被白名单丢掉', () => {
+  const withLabel = { ...rawArtifacts()[0], label: '需求方案' };
+  const artifact = createArtifact(withLabel);
+  assert.equal(artifact.label, '需求方案', 'createArtifact 必须保留 API 下发的 label');
+  assert.equal(createArtifact(rawArtifacts()[0]).label, '', '无 label 时归一为空串');
+  const browser = createArtifactBrowser({ id: 'b1', artifacts: [withLabel] });
+  assert.equal(browser.artifacts[0].label, '需求方案');
+  const binding = buildArtifactBrowserBinding(browser);
+  assert.equal(binding.artifacts[0].label, '需求方案', '视图绑定行必须保留 label');
+  assert.equal(binding.selected, null);
+  const plan = artifactPagePlan(createArtifactBrowser({ id: 'b1', artifacts: [withLabel] }));
+  assert.equal(plan.artifacts[0].label, '需求方案', '页面计划行必须保留 label 供渲染');
+});
+
 // ---------------------------------------------------------------------------
 // RED 3：初态——全局入口、产物列表、无选中、无错误
 // ---------------------------------------------------------------------------
