@@ -78,6 +78,9 @@ export function isHubFailureNoticeCard(card = {}) {
 // 非系统兜底呈报/重新升级/穷举升级、且正文不含显式决策请求或风险信号的纯通知卡，统一转调度/自动收口归档，
 // 不得进入「待我处理」与人工通知；真正的 ≥2 选项决策卡与凭据/真机硬门禁仍正常送达主人。
 const PURE_NOTICE_ACTION_REQUEST_RE = /[?？]|需要|请主人|请用户|等待.{0,6}(?:主人|用户)|仍有|未恢复|丢失|失败|报错|漏洞|泄露|损坏|预算|超支|欠费|支付|扣费|账单|购买|付费|套餐|费用|报销|请确认|待确认|没跑完|已停止自动重试|异常|请排查/;
+// 纯通知里的否定措辞（「无异常」「没有失败」「不需要人工处理」）会把上面的风险词误命中：先剥离否定短语再判风险词，
+// 真实风险陈述（「仍有 2 项失败」「请排查异常」）不受影响。
+const PURE_NOTICE_NEGATION_RE = /(?:无|没有|没|未发现|未出现|未见|不存在|零)\s*(?:任何\s*)?(?:异常|失败|报错|错误|故障|告警|漏洞|泄露|损坏|丢失|问题|风险|待决项?|待办|待处理)|(?:无需|不需要|不必|不用)\s*(?:任何\s*)?(?:人工|主人|用户)?\s*(?:处理|介入|干预|确认|操作|理会)?/g;
 export function isPureNoticeCard(card = {}) {
   if (!card || typeof card !== 'object') return false;
   if (card.kind !== 'notice' || isReescalatedCard(card) || isFallbackPresentedCard(card)) return false;
@@ -86,8 +89,9 @@ export function isPureNoticeCard(card = {}) {
   if (hasExplicitAuthOrDeviceRequest(card)) return false;
   if (isExhaustedEscalation(card)) return false;
   const content = `${String(card.title || '').trim()}\n${String(card.text || '')}`;
-  if (PURE_NOTICE_ACTION_REQUEST_RE.test(content)) return false;
-  return !NON_EXHAUSTED_GATES.some(([, words]) => hit(content.toLowerCase(), words));
+  const denegated = content.replace(PURE_NOTICE_NEGATION_RE, ' ');
+  if (PURE_NOTICE_ACTION_REQUEST_RE.test(denegated)) return false;
+  return !NON_EXHAUSTED_GATES.some(([, words]) => hit(denegated.toLowerCase(), words));
 }
 
 // PR #1603 调度进度通知豁免：调度会话线程发出、标题为「无(新)待决项」或「…已复原/合并/建并派单」的纯进度通知
@@ -114,7 +118,8 @@ export function isExhaustedEscalation(card = {}) {
   ) {
     return true;
   }
-  const haystack = cardHaystack(card);
+  // 否定措辞（「无需人工介入」「没有失败」）不得被当成穷尽升级信号。
+  const haystack = cardHaystack(card).replace(PURE_NOTICE_NEGATION_RE, ' ');
   if (EXHAUSTED_ESCALATION_RE.test(haystack)) return true;
   const attempts = Number(card?.failedAttempts ?? card?.attempts ?? card?.retryCount ?? card?.retries ?? card?.attempt ?? 0);
   return Number.isFinite(attempts) && attempts >= 3 && EXHAUSTED_ATTEMPT_RE.test(haystack);

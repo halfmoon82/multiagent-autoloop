@@ -391,7 +391,7 @@ function describeReceiptCardItem(item) {
   return title || text || '（无标题通知）';
 }
 
-export function stripPureNoticeCardsFromReceipt(text, { log = console.error, label = '调度轮' } = {}) {
+export function stripPureNoticeCardsFromReceipt(text, { log = console.error, label = '调度轮', fields = ['notice', 'ask'] } = {}) {
   if (typeof text !== 'string' || !text.includes('```agent-autoloop')) return text;
   let strippedCount = 0;
   const preserved = [];
@@ -401,7 +401,7 @@ export function stripPureNoticeCardsFromReceipt(text, { log = console.error, lab
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return full;
     const next = { ...parsed };
     let changed = false;
-    for (const field of ['notice', 'ask']) {
+    for (const field of fields) {
       if (!Array.isArray(parsed[field])) continue;
       const kept = [];
       for (const item of parsed[field]) {
@@ -844,6 +844,9 @@ export class ConsoleWorkerRequests {
     }
     if (scheduling) prompt += '\n【Hub 回执传输格式】agent-autoloop 开始和结束代码围栏必须各自独立占一行，前后使用换行。events[].detail 必须是文字；结构化动作先 JSON.stringify 成 JSON 字符串，不能直接放对象。只回传已经获授权的动作，不扩大执行授权。禁止在调度轮回执中设置 timers / later 定时复查闹钟（由控制台 0 Token 巡检事件驱动唤醒）。禁止单次或循环 sleep/轮询干等超过 4 分钟；超时未完成按既有回执如实报告进度与未决项（不新设 timers/later）。';
     if (scheduling) prompt += '\n【进度汇报与发卡纪律】普通进度、已完成事项、无待决项与需跟踪的未解决工程异常只写会话正文或调度事件（events），不要放进 notice 或 ask；严禁使用 notice 发送中台卡片；只有需要主人拍板且带 ≥2 个真实选项的决策卡，或明确凭据/密钥/真机操作授权请求才可进入回执卡片项。';
+    // 非调度后台 worker（PR 审阅/返工、DAG 节点等）同样会被要求写 agent-autoloop 回执：只在提示词本身带回执要求时
+    // 补发卡纪律，普通轮提示词保持逐字不变。
+    else if (/agent-autoloop|回执/.test(prompt)) prompt += '\n【进度汇报与发卡纪律】普通进度、已完成事项与无待决项只写会话正文或调度事件，不要用回执 notice 发中台卡片；只有需要主人拍板且带 ≥2 个真实选项的决策卡，或明确凭据/密钥/真机操作授权请求才可进入回执卡片项。';
     const prChain = !scheduling && Boolean(body.prChain || prior?.prChain || isPrChainTurn({ rule: body.rule, prompt: body.prompt }));
     if (prChain) prompt += '\n【PR 审阅链回执约束】禁止在回执中设置 timers / later 定时复查闹钟（PR 审阅与返工闭环由控制台 0 Token 巡检事件驱动；确需人工介入或被阻塞时直接输出对应结论首行）。禁止 sleep/轮询干等超过 4 分钟；超时未就绪按既有结论首行如实返回当前状态或阻塞，不写 waiting 回执。';
     let coldHandoff = false;
@@ -957,7 +960,10 @@ export class ConsoleWorkerRequests {
     const stripLabel = entry.scheduling === true ? '调度轮' : (entry.prChain === true ? 'PR 审阅/返工轮' : null);
     const cleanedRawText = stripAcpCompressionFailureNoise(rawText);
     const timersStrippedText = stripLabel ? stripSchedulingTimersFromReceipt(cleanedRawText, { label: stripLabel }) : cleanedRawText;
-    const text = entry.scheduling === true ? stripPureNoticeCardsFromReceipt(timersStrippedText, { label: stripLabel ?? '调度轮' }) : timersStrippedText;
+    // 非调度后台 worker（PR 审阅/返工、DAG、定时规则等）同样剥离无选项纯 notice 卡，但保留其单选项 ask（不改变既有回执边界）。
+    const text = entry.scheduling === true
+      ? stripPureNoticeCardsFromReceipt(timersStrippedText, { label: stripLabel ?? '调度轮' })
+      : stripPureNoticeCardsFromReceipt(timersStrippedText, { label: stripLabel ?? '后台 worker 轮', fields: ['notice'] });
     // 所有完成的 worker 请求都落续接档案（不止调度轮）：控制台重启后 card.answered 投递、裸 resume 与回执修复才能恢复（#707/#708）。
     // shortcut: 档案只增不清，量随 worker 请求数增长；单文件 <10KB，积压成问题时再加清理。
     if (entry.root && entry.session?.sessionId) {
@@ -1270,7 +1276,9 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         const finalText = typeof completed.text === 'string'
           ? (() => {
             const stripped = stripAcpCompressionFailureNoise(stripLabel ? stripSchedulingTimersFromReceipt(completed.text, { label: stripLabel }) : completed.text);
-            return scheduling ? stripPureNoticeCardsFromReceipt(stripped, { label: '调度轮' }) : stripped;
+            return scheduling
+              ? stripPureNoticeCardsFromReceipt(stripped, { label: '调度轮' })
+              : stripPureNoticeCardsFromReceipt(stripped, { label: stripLabel ?? '后台 worker 轮', fields: ['notice'] });
           })()
           : completed.text;
         const settledObserved = completed.observedUsage ?? lastSessionObservedUsage ?? null;

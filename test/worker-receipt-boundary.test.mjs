@@ -10,7 +10,7 @@ import { ConsoleWorkerRequests, stripPureNoticeCardsFromReceipt } from '../src/c
 const event = { id: 'receipt-one', type: 'sched.command', subject: 'fixture-plan', detail: JSON.stringify({ action: 'dag.create', project: '/fixture/project', planId: 'fixture-plan', planDigest: 'a'.repeat(64), confirmedActionIds: ['worktree'] }) };
 const fence = '```agent-autoloop\n' + JSON.stringify({ events: [event] }) + '\n```';
 
-async function workerReply(t, reply, scheduling = true) {
+async function workerReply(t, reply, scheduling = true, prompt = 'Read approved fixture only') {
   mkdirSync('test-results', { recursive: true });
   const root = mkdtempSync(path.resolve('test-results/receipt-boundary-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -25,7 +25,7 @@ async function workerReply(t, reply, scheduling = true) {
     list: () => [{ id: 'child', status: 'idle', stopReason: 'end_turn', messages: [{ role: 'agent', text: reply }] }],
   });
   const id = randomUUID();
-  await requests.start({ root, rulesFile, projectRoots: [project] }, { requestId: id, command, cwd: project, scheduling, prompt: 'Read approved fixture only' });
+  await requests.start({ root, rulesFile, projectRoots: [project] }, { requestId: id, command, cwd: project, scheduling, prompt });
   return { text: requests.finish(id).text, launch };
 }
 
@@ -72,6 +72,16 @@ test('scheduling 回执出口剥离纯通知卡，原文保留在会话正文且
   assert.equal(parsed.ask.length, 1);
   assert.equal(parsed.ask[0].options.length, 2);
   assert.equal(parsed.events.length, 1);
+});
+
+test('审阅返工回归(P2-1)：非调度后台 worker 提示词带回执要求时补禁发 notice 纪律，普通轮提示词逐字不变', async t => {
+  const plain = await workerReply(t, 'done', false);
+  assert.equal(plain.launch.prompt, 'Read approved fixture only');
+  const receiptPrompt = '请审阅这个 PR 并输出 agent-autoloop 回执块。';
+  const background = await workerReply(t, 'done', false, receiptPrompt);
+  assert.match(background.launch.prompt, /^请审阅这个 PR 并输出 agent-autoloop 回执块。/);
+  assert.match(background.launch.prompt, /不要用回执 notice 发中台卡片/);
+  assert.doesNotMatch(background.launch.prompt, /严禁使用 notice 发送中台卡片/);
 });
 
 test('stripPureNoticeCardsFromReceipt 剥离无 ≥2 真实选项的 ask，保留凭据/真机授权项与非调度轮回执', async t => {
@@ -130,4 +140,31 @@ test('stripPureNoticeCardsFromReceipt 放行命中财务/隐私/对外/穷尽门
   assert.deepEqual(titles, ['是否续费轻量云服务器？', '重试已穷尽，是否放弃？', '是否读取个人隐私数据？', '是否对外发布公告？']);
   assert.match(stripped, /【纯通知已剥离为会话记录（不写入中台卡片）】/);
   assert.match(stripped, /是否继续整理周报草稿？/);
+});
+
+test('审阅返工回归(P2-1)：非调度后台 worker 回执出口同样剥离无选项纯 notice，保留单选 ask', async t => {
+  // 直接调用：fields=['notice'] 只剥 notice，不动 ask
+  const receipt = '```agent-autoloop\n' + JSON.stringify({
+    notice: [{ title: '定时巡检完成', text: '本次检查无异常，不需要人工处理。' }],
+    ask: [{ title: '是否重试', text: '再试一次？', options: ['好'], key: 'keep-ask' }],
+  }) + '\n```';
+  const onlyNotice = stripPureNoticeCardsFromReceipt(receipt, { log: () => {}, fields: ['notice'] });
+  const parsedOnly = JSON.parse(onlyNotice.slice(onlyNotice.indexOf('```agent-autoloop')).replace(/^```agent-autoloop\n/, '').replace(/\n```\s*$/, ''));
+  assert.equal(parsedOnly.notice, undefined);
+  assert.equal(parsedOnly.ask.length, 1);
+  assert.equal(parsedOnly.ask[0].key, 'keep-ask');
+
+  // 走后台 worker（非调度）出口：notice 被剥离并在正文留痕，ask 与 events 原样保留
+  const reply = '巡检完成，无异常。\n```agent-autoloop\n' + JSON.stringify({
+    notice: [{ title: '定时巡检完成', text: '本次检查无异常，不需要人工处理。' }],
+    ask: [{ title: '是否重试', text: '再试一次？', options: ['好'], key: 'keep-ask' }],
+    events: [event],
+  }) + '\n```';
+  const { text } = await workerReply(t, reply, false);
+  assert.match(text, /【纯通知已剥离为会话记录（不写入中台卡片）】/);
+  const parsed = JSON.parse(text.slice(text.indexOf('```agent-autoloop')).replace(/^```agent-autoloop\n/, '').replace(/\n```\s*$/, ''));
+  assert.equal(parsed.notice, undefined);
+  assert.equal(parsed.ask.length, 1);
+  assert.equal(parsed.ask[0].key, 'keep-ask');
+  assert.equal(parsed.events.length, 1);
 });
