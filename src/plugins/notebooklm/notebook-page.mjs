@@ -429,9 +429,14 @@ export async function closeSourceDialogForResearch(cdp) {
 
 const scopeTextareaSel = 'textarea[aria-label="基于输入的查询发现来源"]';
 
-export async function selectResearchModeInPanel(cdp, modeLabel) {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const switched = await ensurePanelTab(cdp, ['Sources', '来源']);
+export async function selectResearchModeInPanel(cdp, modeLabel, { timeoutMs = 15000, intervalMs = 500, menuTimeoutMs = 3000, signal } = {}) {
+  // 新建笔记本跳转后 Angular 常晚于标题挂载来源面板：即使桌面三栏无需切 tab，也要轮询等按钮出现。
+  const deadline = Date.now() + timeoutMs;
+  const menuIntervalMs = Math.min(200, Math.max(5, intervalMs));
+  let openedAttempts = 0;
+  do {
+    throwIfAborted(signal);
+    await ensurePanelTab(cdp, ['Sources', '来源']);
     const state = await pageEval(cdp, ({ label }) => {
       const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
       const clean = el => { const c = el.cloneNode(true); c.querySelectorAll('mat-icon, .material-icons, svg').forEach(x => x.remove()); return (c.innerText || '').trim().replace(/\s+/g, ' '); };
@@ -445,29 +450,48 @@ export async function selectResearchModeInPanel(cdp, modeLabel) {
     }, { label: modeLabel });
     if (state === 'already') return true;
     if (state === 'missing') {
-      if (switched && attempt < 2) { await sleep(600); continue; }
-      throw new NotebookPageError('MODE_SELECTOR_NOT_FOUND', '未找到来源面板的 Research 模式下拉按钮');
+      if (Date.now() >= deadline) break;
+      await sleep(intervalMs);
+      continue;
     }
-    await sleep(600);
-    const picked = await pageEval(cdp, label => {
-      const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
-      const opts = [...document.querySelectorAll('[role="menuitem"], [role="option"], button.mat-mdc-menu-item')].filter(el => visible(el) && (el.innerText || '').includes(label));
-      if (!opts.length) return false;
-      opts[0].click();
-      return true;
-    }, modeLabel);
-    await sleep(800);
-    if (picked) {
-      const nowOk = await pageEval(cdp, label => {
+    openedAttempts += 1;
+    // 等菜单弹层挂载并校验切换生效，避免固定等待过短导致重复点击把刚打开的菜单关掉。
+    const menuDeadline = Date.now() + menuTimeoutMs;
+    let picked = false;
+    do {
+      throwIfAborted(signal);
+      picked = await pageEval(cdp, label => {
         const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
-        const clean = el => { const c = el.cloneNode(true); c.querySelectorAll('mat-icon, .material-icons, svg').forEach(x => x.remove()); return (c.innerText || '').trim().replace(/\s+/g, ' '); };
-        const scope = document.querySelector('.source-panel') || document;
-        return [...scope.querySelectorAll('button')].some(el => visible(el) && el.getAttribute('role') !== 'menuitem' && clean(el).startsWith(label));
+        const opts = [...document.querySelectorAll('[role="menuitem"], [role="option"], button.mat-mdc-menu-item')].filter(el => visible(el) && (el.innerText || '').includes(label));
+        if (!opts.length) return false;
+        opts[0].click();
+        return true;
       }, modeLabel);
-      if (nowOk) return true;
+      if (picked || Date.now() >= menuDeadline) break;
+      await sleep(menuIntervalMs);
+    } while (Date.now() < menuDeadline);
+    if (picked) {
+      const verifyDeadline = Date.now() + menuTimeoutMs;
+      do {
+        throwIfAborted(signal);
+        const nowOk = await pageEval(cdp, label => {
+          const visible = el => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+          const clean = el => { const c = el.cloneNode(true); c.querySelectorAll('mat-icon, .material-icons, svg').forEach(x => x.remove()); return (c.innerText || '').trim().replace(/\s+/g, ' '); };
+          const scope = document.querySelector('.source-panel') || document;
+          return [...scope.querySelectorAll('button')].some(el => visible(el) && el.getAttribute('role') !== 'menuitem' && clean(el).startsWith(label));
+        }, modeLabel);
+        if (nowOk) return true;
+        if (Date.now() >= verifyDeadline) break;
+        await sleep(menuIntervalMs);
+      } while (Date.now() < verifyDeadline);
     }
-  }
-  throw new NotebookPageError('MODE_OPTION_NOT_FOUND', `切换 ${modeLabel} 模式失败`);
+    if (openedAttempts >= 3) {
+      throw new NotebookPageError('MODE_OPTION_NOT_FOUND', `切换 ${modeLabel} 模式失败`);
+    }
+    if (Date.now() < deadline) await sleep(intervalMs);
+  } while (Date.now() < deadline);
+  if (openedAttempts > 0) throw new NotebookPageError('MODE_OPTION_NOT_FOUND', `切换 ${modeLabel} 模式失败`);
+  throw new NotebookPageError('MODE_SELECTOR_NOT_FOUND', '未找到来源面板的 Research 模式下拉按钮');
 }
 
 const setScopedResearchQuery = (cdp, topic) => pageEval(cdp, ({ sel, value }) => {
@@ -518,7 +542,7 @@ export async function waitSourcesIndexed(cdp, { timeoutMs = 60000, signal } = {}
 export async function runFastResearch(cdp, topic, { signal, researchTimeoutMs = 90000, sourceTimeoutMs = 40000 } = {}) {
   throwIfAborted(signal);
   await closeSourceDialogForResearch(cdp);
-  await selectResearchModeInPanel(cdp, 'Fast Research');
+  await selectResearchModeInPanel(cdp, 'Fast Research', { signal });
   const ok = await setScopedResearchQuery(cdp, topic);
   if (!ok) throw new NotebookPageError('RESEARCH_INPUT_MISSING', '未找到「基于输入的查询发现来源」输入框');
   const before = await currentSourceCount(cdp);
@@ -661,7 +685,7 @@ const extractDeepReportFn = () => {
 export async function runDeepResearch(cdp, topic, { signal, deepTimeoutMs = 45 * 60 * 1000, reloadMs = 60_000, pollMs = 15000, progressNote = null } = {}) {
   throwIfAborted(signal);
   await closeSourceDialogForResearch(cdp);
-  await selectResearchModeInPanel(cdp, 'Deep Research');
+  await selectResearchModeInPanel(cdp, 'Deep Research', { signal });
   const ok = await setScopedResearchQuery(cdp, topic);
   if (!ok) throw new NotebookPageError('RESEARCH_INPUT_MISSING', '未找到 Deep Research 搜索输入框');
   if (!(await clickScopedSubmit(cdp))) throw new NotebookPageError('BUTTON_NOT_FOUND', '来源面板内找不到 Deep Research 提交按钮');
