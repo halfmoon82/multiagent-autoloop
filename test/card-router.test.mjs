@@ -453,3 +453,26 @@ test('审阅返工回归：Hub 失败/停止通知卡与财务/待确认 notice 
   const plain = { id: 424, state: 'open', kind: 'notice', title: '进度更新', text: '节点已完成一半，正在继续。', options: [], project: '/demo' };
   assert.equal(isPureNoticeCard(plain), true);
 });
+
+test('审阅返工回归(P2-1)：纯通知里的否定措辞「无异常/不需要人工处理」不误命中风险词', () => {
+  const activeCtx = { rules: DEFAULT_RULES, ruleVersion: 'v1', mode: 'active' };
+  const pure = [
+    { id: 431, state: 'open', kind: 'notice', title: '定时巡检完成', text: '本次检查无异常，不需要人工处理。', options: [], project: '/demo' },
+    { id: 432, state: 'open', kind: 'notice', title: '巡检完成', text: '本轮没有失败项，无需人工介入。', options: [], project: '/demo' },
+    { id: 433, state: 'open', kind: 'notice', title: '巡检完成', text: '未发现报错，无待处理事项。', options: [], project: '/demo' },
+  ];
+  for (const c of pure) {
+    assert.equal(isPureNoticeCard(c), true, `#${c.id} 否定措辞不应误命中风险词`);
+    const d = routeCard(c, activeCtx);
+    assert.equal(d.route, 'scheduler');
+    assert.equal(d.pureNotice, true);
+    assert.equal(shouldHideCardFromHumanTodo(c, { mode: 'active' }), true);
+  }
+  // 否定措辞之后仍有真实风险/决策诉求时不得当纯通知
+  const stillRisk = [
+    { id: 434, state: 'open', kind: 'notice', title: '巡检完成', text: '本次检查无异常，但仍有 2 项失败待排查。', options: [], project: '/demo' },
+    { id: 435, state: 'open', kind: 'notice', title: '巡检完成', text: '无需人工处理，但请确认是否升级付费套餐。', options: [], project: '/demo' },
+    { id: 436, state: 'open', kind: 'notice', title: '巡检完成', text: '没有失败，需要主人决定是否发布公告。', options: [], project: '/demo' },
+  ];
+  for (const c of stillRisk) assert.equal(isPureNoticeCard(c), false, `#${c.id} 真实风险不得当纯通知`);
+});
