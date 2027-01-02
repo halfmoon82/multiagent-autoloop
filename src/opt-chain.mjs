@@ -34,9 +34,33 @@ const DIRECTION_ALIASES = new Map([
   ['architecture', 'architecture'], ['全面', 'architecture'], ['全面体检', 'architecture'], ['全面排查', 'architecture'], ['架构瓶颈全面排查', 'architecture'], ['架构', 'architecture'],
 ]);
 const AI_USES = new Set(['codex', 'claude', 'acp', 'console-acp']);
+export const OPT_STAGE_AGENT_PREFIX = 'opt-chain-stage-';
 export const optKey = value => createHash('sha256').update(String(value)).digest('hex').slice(0, 24);
 export const optStageEventType = platform => `chain.opt.run.${optKey(platform)}`;
-export const optStageAgentId = platform => `opt-chain-stage-${optKey(platform)}`;
+export const optStageAgentId = platform => `${OPT_STAGE_AGENT_PREFIX}${optKey(platform)}`;
+export const isOptStageAgentId = agentId => typeof agentId === 'string' && agentId.trim().startsWith(OPT_STAGE_AGENT_PREFIX);
+export function isOptStageAgent(agentId, agent = null) {
+  if (isOptStageAgentId(agentId)) return true;
+  if (!Array.isArray(agent?.command)) return false;
+  return agent.command.includes('--stage')
+    && agent.command.some(arg => typeof arg === 'string' && /(?:^|[\\/])opt-chain-sweep\.mjs$/i.test(arg));
+}
+export function resolveOptStagePlatform(agentId, agent = null, agents = null) {
+  if (!isOptStageAgent(agentId, agent)) return null;
+  if (Array.isArray(agent?.command)) {
+    const idx = agent.command.indexOf('--stage');
+    if (idx >= 0 && typeof agent.command[idx + 1] === 'string' && agent.command[idx + 1].trim()) {
+      return agent.command[idx + 1].trim();
+    }
+  }
+  const id = typeof agentId === 'string' ? agentId.trim() : '';
+  if (id && agents && typeof agents === 'object') {
+    for (const key of Object.keys(agents)) {
+      if (optStageAgentId(key) === id) return key;
+    }
+  }
+  return null;
+}
 export const optPlatformId = agent => String(agent || '').replace(/^coord-acp-/, '').replace(/-tier-(light|standard|heavy)$/, '');
 const resolveAgent = (agent, agents = {}) => ['console-acp', 'hub-acp'].includes(agent?.use)
   && ['console-session', 'hub-session'].includes(agent.command?.[0]) && agents[agent.command[1]]

@@ -16,7 +16,50 @@ import { captureBillingSnapshot } from './billing-snapshot.mjs';
 import { createSessionPluginService } from './session-plugins.mjs';
 import { resolveRunContinuationId } from './pr-review-sweep.mjs';
 import { appendUsageRequestLedger, sanitizeScalarUsage } from './provider-usage.mjs';
-import { buildHubAcpResultEvent } from './hub-acp-usage.mjs';
+import { buildHubAcpResultEvent, canonicalPlatformFromHint } from './hub-acp-usage.mjs';
+
+// 从受管 worker/runs/<runId>-<attempt>/context.json 解析运行根目录与普通 Hub 数字 runId/attempt。
+function parseHubContextRun(contextFile) {
+  if (typeof contextFile !== 'string' || !contextFile.trim()) return { stateRoot: null, runId: null, attempt: null };
+  const contextPath = path.resolve(contextFile);
+  const runDir = path.dirname(contextPath);
+  const runsDir = path.dirname(runDir);
+  const workerDir = path.dirname(runsDir);
+  if (path.basename(contextPath) !== 'context.json'
+    || path.basename(runsDir) !== 'runs'
+    || path.basename(workerDir) !== 'worker') {
+    return { stateRoot: null, runId: null, attempt: null };
+  }
+  const stateRoot = path.dirname(workerDir);
+  const match = /^(\d+)-(\d+)$/.exec(path.basename(runDir));
+  if (!match) return { stateRoot, runId: null, attempt: null };
+  const attempt = Number(match[2]);
+  return { stateRoot, runId: match[1], attempt: Number.isSafeInteger(attempt) && attempt >= 0 ? attempt : null };
+}
+
+function inferTurnPlatform(turn, current = null, fallback = null) {
+  const candidates = [
+    current?.platform,
+    fallback,
+    turn?.platform,
+    turn?.use && !['hub-acp', 'console-acp', 'acp'].includes(String(turn.use).trim().toLowerCase()) ? turn.use : null,
+    Array.isArray(turn?.command) && ['hub-session', 'console-session'].includes(turn.command[0]) ? turn.command[1] : null,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string' || !candidate.trim()) continue;
+    const resolved = canonicalPlatformFromHint(candidate);
+    if (resolved && resolved !== 'unknown') return resolved;
+  }
+  if (Array.isArray(turn?.command) && turn.command.length) {
+    const fromCmd = canonicalPlatformFromHint(null, { command: turn.command });
+    if (fromCmd && fromCmd !== 'unknown') return fromCmd;
+  }
+  if (typeof turn?.model === 'string' && turn.model.trim()) {
+    const fromModel = canonicalPlatformFromHint(turn.model);
+    if (fromModel && fromModel !== 'unknown') return fromModel;
+  }
+  return turn?.model ?? null;
+}
 
 // --- Usage-requests side-channel ledger (spec §2.2) -------------------------
 // Counts and accounting state only: never prompt text, reply text, credentials,
@@ -80,6 +123,7 @@ function appendWorkerUsageLedger({ root = null, outcome = 'ok', usage = null, bi
   const observedList = Array.isArray(observedUsage)
     ? observedUsage
     : Array.isArray(observedUsage?.observations) ? observedUsage.observations : [];
+  const ledgerProvider = observedUsage?.provider ?? billingUsage?.provider ?? meta?.platform ?? null;
   const rowScalar = row => sanitizeScalarUsage(
     row && typeof row === 'object' && row.usage && typeof row.usage === 'object'
       ? {
@@ -89,6 +133,7 @@ function appendWorkerUsageLedger({ root = null, outcome = 'ok', usage = null, bi
           ...(typeof row.cacheWriteBreakdownPresent === 'boolean' ? { cacheWriteBreakdownPresent: row.cacheWriteBreakdownPresent } : {}),
         }
       : row,
+    { provider: ledgerProvider },
   );
   // Sum scalar counts across every message in a multi-message turn and merge accounting
   // state conservatively (any non-verified / missing-breakdown leg keeps the whole run unpriced).
@@ -761,14 +806,19 @@ export class ConsoleWorkerRequests {
       }
     }
     this.requests.set(id, entry);
+    const hubContext = parseHubContextRun(contextFile);
     const workerMeta = {
       requestId: id,
-      ...(ledgerTextValue(body.dagContext?.runId) ? { runId: ledgerTextValue(body.dagContext.runId) } : {}),
+      ...(ledgerTextValue(body.dagContext?.runId)
+        ? { runId: ledgerTextValue(body.dagContext.runId) }
+        : (hubContext.runId ? { runId: hubContext.runId } : {})),
       ...(ledgerTextValue(body.dagContext?.rootRunId) ? { rootRunId: ledgerTextValue(body.dagContext.rootRunId) } : {}),
       ...(ledgerTextValue(body.dagContext?.nodeId) ? { nodeId: ledgerTextValue(body.dagContext.nodeId) } : {}),
       ...(ledgerTextValue(body.dagContext?.reworkId) ? { reworkId: ledgerTextValue(body.dagContext.reworkId) } : {}),
       ...(ledgerTextValue(body.dagContext?.acceptanceId) ? { acceptanceId: ledgerTextValue(body.dagContext.acceptanceId) } : {}),
-      ...(num(body.dagContext?.attempt) != null ? { attempt: body.dagContext.attempt } : {}),
+      ...(num(body.dagContext?.attempt) != null
+        ? { attempt: body.dagContext.attempt }
+        : (hubContext.attempt != null ? { attempt: hubContext.attempt } : {})),
     };
     entry.promise = this.manager.start({ kind: 'normal', project: target.project, prompt, workerLaunch: target.launch,
       workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && repair), workerResume: coldHandoff ? null : resumeSession, workerParent: parentSession, workerScheduling: scheduling, workerMeta })
@@ -881,7 +931,7 @@ function schedulingLaneProject(stateRoot, subject) {
   } catch { return null; }
 }
 
-export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requestFn = null, pollMs = 500, requestTimeoutMs = 15000, createTimeoutMs = requestTimeoutMs, signal, emit = value => console.log(JSON.stringify(value)) } = {}) {
+export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requestFn = null, pollMs = 500, requestTimeoutMs = 15000, createTimeoutMs = requestTimeoutMs, signal, stateRoot: explicitStateRoot = null, emit = value => console.log(JSON.stringify(value)) } = {}) {
   const base = requestFn ? null : localConsoleUrl(consoleUrl);
   let scheduling = false;
   let schedulingLane = false;
@@ -892,13 +942,8 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   const schedulingEvents = events.filter(event => event.type === 'scheduling.message');
   const dagEvents = events.filter(event => typeof event.type === 'string' && event.type.startsWith('dag.'));
   // Only infer a runtime root from the managed worker/runs/<run>/context.json layout.
-  const contextPath = typeof turn.contextFile === 'string' ? path.resolve(turn.contextFile) : null;
-  const runDir = contextPath && path.dirname(contextPath);
-  const runsDir = runDir && path.dirname(runDir);
-  const workerDir = runsDir && path.dirname(runsDir);
-  const stateRoot = contextPath && path.basename(contextPath) === 'context.json'
-    && path.basename(runsDir) === 'runs' && path.basename(workerDir) === 'worker'
-    ? path.dirname(workerDir) : null;
+  const hubContext = parseHubContextRun(turn.contextFile);
+  const stateRoot = hubContext.stateRoot;
   let dagContext = null;
   if (dagEvents.length) {
     if (schedulingEvents.length || dagEvents.length !== 1) throw new Error('DAG 任务事件批次不唯一');
@@ -971,15 +1016,19 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   let requestId = randomUUID();
   // 用量台账（§2.2）：本轮的受管目录与计时基线。台账只记计数与对账状态，绝不记正文。
   const usageStartedAt = Date.now();
-  const usageRoot = usageLedgerRoot({ stateRoot, env: turn.env });
+  const usageRoot = usageLedgerRoot({ stateRoot: stateRoot || explicitStateRoot, env: turn.env });
   const usageMeta = {
     ...(dagContext ? { dagContext } : {}),
-    ...(ledgerTextValue(dagContext?.runId) ? { runId: dagContext.runId } : {}),
+    ...(ledgerTextValue(dagContext?.runId)
+      ? { runId: dagContext.runId }
+      : (hubContext.runId ? { runId: hubContext.runId } : {})),
     ...(ledgerTextValue(dagContext?.rootRunId) ? { rootRunId: dagContext.rootRunId } : {}),
     ...(ledgerTextValue(dagContext?.nodeId) ? { nodeId: dagContext.nodeId } : {}),
     ...(ledgerTextValue(dagContext?.reworkId) ? { reworkId: dagContext.reworkId } : {}),
     ...(ledgerTextValue(dagContext?.acceptanceId) ? { acceptanceId: dagContext.acceptanceId } : {}),
-    ...(num(dagContext?.attempt) != null ? { attempt: dagContext.attempt } : {}),
+    ...(num(dagContext?.attempt) != null
+      ? { attempt: dagContext.attempt }
+      : (hubContext.attempt != null ? { attempt: hubContext.attempt } : {})),
     ...(num(turn.retryCount) != null ? { retryCount: turn.retryCount } : {}),
     ...(ledgerBoolValue(turn.continued) != null ? { continued: turn.continued } : {}),
     ...(ledgerBoolValue(turn.resumed ?? turn.resume) != null ? { resumed: Boolean(turn.resume) } : {}),
@@ -1075,17 +1124,18 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     }
     if (typeof session?.completedText === 'string') {
       const text = stripAcpCompressionFailureNoise(session.completedText);
+      const completedPlatform = inferTurnPlatform(turn, session, session.billingUsage?.provider ?? session.observedUsage?.provider ?? null);
       // 结果事件统一走 buildHubAcpResultEvent：成功轮附归一化 usage，异常轮只透传纯标量脱敏观测。
       const completed = buildHubAcpResultEvent(
         { type: 'result', subtype: 'success', result: text, session: turn.resume || requestId, text, finished: true },
-        { platform: turn.model ?? null, use: turn.use ?? turn.model ?? null, sessionId: turn.resume || requestId,
+        { platform: completedPlatform, use: turn.use ?? session.use ?? completedPlatform, sessionId: turn.resume || requestId,
           ...(session.usage ? { response: session.usage } : {}), billingUsage: session.billingUsage ?? null,
           observedUsage: session.observedUsage ?? null,
           ...(session.reconcileAnomaly === true ? { includeScalarUsageOnly: true } : {}),
           ...(session.failureMode === true ? { failureMode: true } : {}) },
       );
       usageOutcome = reconcileOutcome(completed, 'ok');
-      usageBilling = completed.billingUsage ?? (completed.usage ? { hubUsage: completed.usage } : null);
+      usageBilling = completed.billingUsage ?? (!session.observedUsage && completed.usage ? { hubUsage: completed.usage } : null);
       usageObserved = session.observedUsage ?? completed.observedUsage ?? null;
       emit(completed);
       return text;
@@ -1111,13 +1161,14 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
           ? stripAcpCompressionFailureNoise(stripLabel ? stripSchedulingTimersFromReceipt(completed.text, { label: stripLabel }) : completed.text)
           : completed.text;
         const settledObserved = completed.observedUsage ?? lastSessionObservedUsage ?? null;
+        const settledPlatform = inferTurnPlatform(turn, current, completed.billingUsage?.provider ?? settledObserved?.provider ?? null);
         const settled = buildHubAcpResultEvent(
           { type: 'result', subtype: 'success', result: finalText, session: requestId, text: finalText, finished: true,
             ...(completed.billingUsage ? { billingUsage: completed.billingUsage } : {}) },
-          { platform: turn.model ?? null, use: turn.use ?? turn.model ?? null, sessionId: requestId,
+          { platform: settledPlatform, use: current.use ?? turn.use ?? settledPlatform, sessionId: requestId,
             billingUsage: completed.billingUsage ?? null, observedUsage: settledObserved });
         usageOutcome = reconcileOutcome(settled, 'ok');
-        usageBilling = settled.billingUsage ?? (settled.usage ? { hubUsage: settled.usage } : null);
+        usageBilling = settled.billingUsage ?? (!settledObserved && settled.usage ? { hubUsage: settled.usage } : null);
         usageObserved = settledObserved ?? settled.observedUsage ?? null;
         emit(settled);
         return finalText;
@@ -1135,9 +1186,10 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
           ?.find?.(item => item.id === session.id);
         if (latest?.observedUsage) lastSessionObservedUsage = latest.observedUsage;
       }
+      const failedPlatform = inferTurnPlatform(turn, null, usageBilling?.provider ?? lastSessionObservedUsage?.provider ?? null);
       const scalar = buildHubAcpResultEvent(
         { ok: false, error: error?.message ?? String(error), session: requestId, ...(turn.usage ? { usage: turn.usage } : {}) },
-        { includeScalarUsageOnly: true, use: turn.use ?? turn.model ?? null, sessionId: requestId,
+        { includeScalarUsageOnly: true, platform: failedPlatform, use: turn.use ?? failedPlatform, sessionId: requestId,
           ...(turn.usage ? { response: { usage: turn.usage } } : {}),
           ...(usageBilling ? { billingUsage: usageBilling } : {}),
           ...(lastSessionObservedUsage ? { observedUsage: lastSessionObservedUsage } : {}) },

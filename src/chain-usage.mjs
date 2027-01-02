@@ -25,6 +25,7 @@ import { chainRuleNames } from './serial-progress.mjs';
 import { withStateLockAsync, DetourError } from './detour.mjs';
 import { readRuleOptions } from './rules.mjs';
 import { NO_MODEL_ADAPTERS } from './dag-service.mjs';
+import { isOptStageAgent } from './opt-chain.mjs';
 import { addBilling, collectUnpricedReasons } from '../mobile/src/core/billing.mjs';
 import { attemptIndex } from './official-cost.mjs';
 import { hasMeasuredUsage, normalizeProjectRoot, projectChainBilling } from './usage-settlement.mjs';
@@ -218,7 +219,7 @@ const chainNodeIds = chain => new Set([...(chain?.order || []), ...(chain?.nodes
 const missingOf = (acc, noModelAgents) => {
   const byAgent = acc.missingByAgent || {};
   let skipped = 0;
-  for (const [agent, count] of Object.entries(byAgent)) if (noModelAgents.has(agent)) skipped += count;
+  for (const [agent, count] of Object.entries(byAgent)) if (isNoModelAgentId(agent, { noModelAgents })) skipped += count;
   return Math.max(acc.missingCostRounds - skipped, 0);
 };
 
@@ -294,17 +295,85 @@ function buildResult({ rules, chains, entries, projects = {}, backfillPending, n
   return { byRule, byChain, byProject, nodesByChain, projects: projects || {} };
 }
 
-// 当前规则里不跑模型的执行者（按通道类型）；规则读不到时按空集处理，宁可多标「未上报」也不吞掉缺口。
-export function noModelAgentsOf(config, agents = null) {
+// 内置无模型纯脚本执行者（巡检/扫描/动作路由）；opt-chain-stage-* 真实调用大模型，绝不归入无模型。
+export const BUILTIN_NO_MODEL_AGENTS = Object.freeze(new Set([
+  'sched-action',
+  'opt-chain-sweep',
+  'pr-review-sweep',
+  'dag-stall-scan',
+  'dag-stall-sweep',
+  'chain-closeout',
+  'chain-closeout-sweep',
+  'quota-scan',
+  'session-closeout-scan',
+  'detour-verify',
+  'detour-probe',
+  'hub-guardian',
+]));
+const BUILTIN_NO_MODEL_PATTERNS = [
+  /^pr-dispatch-router-[a-f0-9]+$/i,
+  /^(?:dag-stall|chain-closeout|pr-review|opt-chain)-(?:scan|sweep)$/i,
+];
+
+export function isBuiltinNoModelAgentId(agentId) {
+  const id = cleaned(agentId);
+  if (!id || isOptStageAgent(id)) return false;
+  return BUILTIN_NO_MODEL_AGENTS.has(id) || BUILTIN_NO_MODEL_PATTERNS.some(pattern => pattern.test(id));
+}
+
+function lookupAgentMeta(agents, id) {
+  if (!agents || !id) return null;
+  if (Array.isArray(agents)) return agents.find(item => cleaned(item?.id) === id) || null;
+  if (typeof agents === 'object' && Object.hasOwn(agents, id)) return agents[id];
+  return null;
+}
+
+export function isNoModelAgentId(agentId, { agents = null, noModelAgents = null } = {}) {
+  const id = cleaned(agentId);
+  if (!id) return false;
+  const agent = lookupAgentMeta(agents, id);
+  // 真实调模型的 opt-chain-stage-* 即使在 rules.json 里挂 use:'command' 也绝不判为无模型。
+  if (isOptStageAgent(id, agent)) return false;
+  const adapter = cleaned(agent?.adapter || agent?.use).toLowerCase();
+  if (adapter) return NO_MODEL_ADAPTERS.has(adapter);
+  if (noModelAgents instanceof Set && noModelAgents.has(id)) return true;
+  if (Array.isArray(noModelAgents) && noModelAgents.includes(id)) return true;
+  return isBuiltinNoModelAgentId(id);
+}
+
+function readAgentEntries(config, agents = null) {
+  if (Array.isArray(agents)) return agents.map(agent => [cleaned(agent?.id), agent]);
+  if (agents && typeof agents === 'object') return Object.entries(agents).map(([id, agent]) => [cleaned(id), agent]);
+  if (config?.rulesFile) {
+    try {
+      const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
+      if (raw?.agents && typeof raw.agents === 'object' && !Array.isArray(raw.agents)) {
+        return Object.entries(raw.agents).map(([id, agent]) => [cleaned(id), agent]);
+      }
+    } catch { /* 回退 readRuleOptions */ }
+  }
   try {
-    const list = Array.isArray(agents) ? agents : readRuleOptions(config).agents;
-    return new Set((list || []).filter(agent => NO_MODEL_ADAPTERS.has(agent.adapter)).map(agent => agent.id));
-  } catch { return new Set(); }
+    return (readRuleOptions(config).agents || []).map(agent => [cleaned(agent?.id), agent]);
+  } catch { return []; }
+}
+
+// 当前规则里不跑模型的执行者（use==='command' 等无模型通道 + 内置巡检/扫描/路由脚本）；
+// 显式排除真实调用大模型的 opt-chain-stage-*（即使挂 use:'command'），防止误杀。
+export function noModelAgentsOf(config, agents = null) {
+  const out = new Set(BUILTIN_NO_MODEL_AGENTS);
+  for (const [id, agent] of readAgentEntries(config, agents)) {
+    if (!id) continue;
+    if (isOptStageAgent(id, agent)) { out.delete(id); continue; }
+    const adapter = cleaned(agent?.adapter || agent?.use).toLowerCase();
+    if (NO_MODEL_ADAPTERS.has(adapter)) out.add(id);
+    else if (adapter) out.delete(id);
+  }
+  return out;
 }
 
 const resolveNoModelAgents = (config, noModelAgents) => {
-  if (noModelAgents instanceof Set) return noModelAgents;
-  if (Array.isArray(noModelAgents)) return new Set(noModelAgents.map(cleaned).filter(Boolean));
+  if (noModelAgents instanceof Set) return new Set([...noModelAgents].map(cleaned).filter(id => id && !isOptStageAgent(id)));
+  if (Array.isArray(noModelAgents)) return new Set(noModelAgents.map(cleaned).filter(id => id && !isOptStageAgent(id)));
   return noModelAgentsOf(config);
 };
 

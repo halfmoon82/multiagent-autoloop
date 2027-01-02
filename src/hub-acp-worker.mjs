@@ -35,7 +35,13 @@ export async function runBackgroundWorker(turn, { config = loadConsoleConfig(), 
     return requests[match[2]](match[1]);
   };
   try {
-    return await runConsoleWorker(turn, { createTimeoutMs: createTimeoutMs ?? workerCreateTimeoutMs(), ...options, emit, requestFn });
+    return await runConsoleWorker(turn, {
+      stateRoot: config?.root || null,
+      createTimeoutMs: createTimeoutMs ?? workerCreateTimeoutMs(),
+      ...options,
+      emit,
+      requestFn,
+    });
   } finally {
     if (!manager) localManager.dispose();
   }
