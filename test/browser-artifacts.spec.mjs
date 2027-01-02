@@ -245,6 +245,10 @@ export async function runBrowserArtifactsTests() {
       page.on('pageerror', err => errors.push(err.message));
       const pageSource = readFileSync(new URL('../mobile/app/www/pages/artifacts.mjs', import.meta.url), 'utf8');
       await page.route('**/artifacts.mjs', route => route.fulfill({ status: 200, contentType: 'text/javascript', body: pageSource }));
+      await page.route('**/i18n.mjs', route => route.fulfill({ status: 200, contentType: 'text/javascript', body: readFileSync(new URL('../mobile/app/www/i18n.mjs', import.meta.url), 'utf8') }));
+      for (const name of ['i18n.mjs', 'i18n-en.mjs']) {
+        await page.route('**/src/core/' + name, route => route.fulfill({ status: 200, contentType: 'text/javascript', body: readFileSync(new URL('../mobile/src/core/' + name, import.meta.url), 'utf8') }));
+      }
       for (const name of ['index.mjs', 'browser.mjs', 'contract.mjs', 'page.mjs', 'views.mjs']) {
         await page.route('**/src/features/artifacts/' + name, route => route.fulfill({
           status: 200,
