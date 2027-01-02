@@ -44,8 +44,8 @@ const MODEL_SENTINELS = new Set(DAG_FIXED_MODEL_SENTINELS);
 const USAGE_SENTINELS = new Set(DAG_FIXED_USAGE_SENTINELS);
 const GATE_TEXTS = new Set(DAG_FIXED_GATE_TEXTS);
 const OBSERVED_MODEL_SUFFIX = '（实采）';
-const statusText = value => STATUS_LABELS.has(value) ? t(value) : value;
-const localizeDagUsageText = value => (USAGE_SENTINELS.has(value) ? t(value) : value);
+export const statusText = value => STATUS_LABELS.has(value) ? t(value) : value;
+export const localizeDagUsageText = value => (USAGE_SENTINELS.has(value) ? t(value) : value);
 const usageText = (value, usage) => usage && typeof usage === 'object' ? formatDagUsage(usage, t) : (!value ? t('费用未上报') : localizeDagUsageText(value));
 export const localizeDagNodeAgent = value => (AGENT_SENTINELS.has(value) ? t(value) : value);
 export function localizeDagNodeModel(value) {

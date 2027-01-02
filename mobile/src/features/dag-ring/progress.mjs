@@ -115,6 +115,7 @@ export function buildDagRunRingView(run) {
       summary: gatedNodeSummary(state, source.summary, gateReason),
       agent: text(source.agent) || '未上报', model: text(source.model) || '未上报',
       usageText: text(source.usageText) || UNKNOWN_USAGE,
+      usage: source.usage && typeof source.usage === 'object' ? source.usage : null,
       part: '', percent: null, prUrl: text(source.prUrl),
       slot: source.slot ?? null, branch: text(source.branch),
       color: segmentColor(kind, wave), completion: completionOf(kind),

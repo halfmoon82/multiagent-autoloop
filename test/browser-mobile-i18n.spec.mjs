@@ -280,6 +280,15 @@ try {
   assert.match(await page.locator('.artifacts-reader').textContent(), /报告\.apk/);
   await page.evaluate(() => window.AutoloopNav.selectTab('core'));
   await page.waitForSelector('#page-core [data-ring-node="node-i18n"]');
+  await page.evaluate(() => document.querySelector('#page-core [data-ring-node="node-pending"]').dispatchEvent(new MouseEvent('click', { bubbles: true })));
+  const pendingOverview = page.locator('#page-core [data-ring-detail="node-pending"]');
+  assert.match(await pendingOverview.textContent(), /Not started/);
+  assert.match(await pendingOverview.textContent(), /Pending dispatch/);
+  assert.match(await pendingOverview.textContent(), /Model pending/);
+  assert.match(await pendingOverview.textContent(), /Output contract: Example output/);
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
+  assert.match(await pendingOverview.textContent(), /产出契约：Example output/);
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
   await page.evaluate(() => document.querySelector('#page-core [data-ring-node="node-i18n"]').dispatchEvent(new MouseEvent('click', { bubbles: true })));
   await page.getByRole('button', { name: 'View run details →' }).click();
   await page.waitForSelector('#page-dag .dag-node-detail');

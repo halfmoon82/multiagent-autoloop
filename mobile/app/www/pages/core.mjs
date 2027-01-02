@@ -3,6 +3,10 @@
 // 视图模型经相对路径 ../src/... 加载（受限静态服务 /mobile/src/）；Node 边界测试不装配 DOM，
 // 所以不在模块顶层静态导入 ../src/...（Node 下会解析到 www/src 而不是 mobile/src）。
 import { t, onLangChange } from '../i18n.mjs';
+import { statusText, localizeDagNodeAgent, localizeDagNodeModel, localizeDagNodeSummary, localizeDagUsageText } from './dag.mjs';
+const { formatDagUsage } = await import(typeof window === 'undefined' ? '../../../src/core/billing.mjs' : '../src/core/billing.mjs');
+const ringValue = (kind, value) => ({ status: statusText, agent: localizeDagNodeAgent, model: localizeDagNodeModel, summary: localizeDagNodeSummary, usage: localizeDagUsageText }[kind](value));
+const localizedRingValue = (kind, value) => ({ text: ringValue(kind, value), attrs: { 'data-ring-value': JSON.stringify({ kind, value }) } });
 const loadViewModel = typeof window === 'undefined'
   ? () => Promise.resolve(null)
   : () => import('../src/core/index.mjs');
@@ -224,9 +228,10 @@ export function buildRingNodePanel(sector, view, { onRunDetail = null } = {}) {
     try {
       if (!sector) { panel.appendChild(node('p', { className: 'hint', ...localizedCoreText('暂无节点。') })); return; }
       const kind = sector.status.kind === 'done' ? 'good' : sector.status.kind === 'blocked' ? 'warn' : '';
+      const localize = (key, value) => view.kind === 'dag' ? localizedRingValue(key, value) : { text: value, attrs: {} };
       panel.appendChild(node('div', { className: 'pring-node-head' }, [
         node('strong', { text: sector.title }),
-        node('span', { className: `pring-badge ${kind}`.trim(), text: sector.status.label }),
+        node('span', { className: `pring-badge ${kind}`.trim(), ...localize('status', sector.status.label) }),
       ]));
       const knownNotes = ['颜色 = 波次 · 深浅 = 完成度', '同一色相 · 深浅 = 状态'];
       const note = knownNotes.includes(view.segmentNote) ? localizedCoreText(view.segmentNote) : { text: view.segmentNote };
@@ -238,7 +243,9 @@ export function buildRingNodePanel(sector, view, { onRunDetail = null } = {}) {
         node('span', { className: 'pring-fact-label', ...localizedCoreText(label) }),
         node('span', { className: 'pring-fact-value', text: value, attrs: valueAttrs }),
       ]));
-      fact('状态', `${sector.status.label}${sector.part ? ` · ${sector.part}` : ''}`, 'status');
+      const status = localize('status', sector.status.label);
+      if (sector.part && view.kind === 'dag') status.attrs['data-ring-value'] = JSON.stringify({ kind: 'status', value: sector.status.label, suffix: ` · ${sector.part}` });
+      fact('状态', `${status.text}${sector.part ? ` · ${sector.part}` : ''}`, 'status', status.attrs);
       if (Number.isFinite(sector.wave)) {
         const wave = localizedCoreText('第 {0} 波', sector.wave);
         fact('波次', wave.text, 'wave', wave.attrs);
@@ -250,10 +257,13 @@ export function buildRingNodePanel(sector, view, { onRunDetail = null } = {}) {
         const inner = nodeInnerProgress(sector);
         fact('节点内进度', t('{0}（未上报实测，按状态推导）', innerProgressText(inner)), 'inner', { 'data-core-inner-progress': JSON.stringify(inner) });
       }
-      fact('任务摘要', sector.summary, 'summary');
-      fact('执行 Agent', sector.agent, 'agent');
-      fact('模型', sector.model, 'model');
-      fact('费用 Token', sector.usageText, 'usage');
+      for (const [label, value, key] of [['任务摘要', sector.summary, 'summary'], ['执行 Agent', sector.agent, 'agent'], ['模型', sector.model, 'model']]) {
+        const localized = localize(key, value);
+        fact(label, localized.text, key, localized.attrs);
+      }
+      const usage = localize('usage', sector.usageText);
+      const structuredUsage = view.kind === 'dag' && sector.usage;
+      fact('费用 Token', structuredUsage ? formatDagUsage(structuredUsage, t) : usage.text, 'usage', structuredUsage ? { 'data-ring-node-usage': JSON.stringify(structuredUsage) } : usage.attrs);
       panel.appendChild(facts);
       const links = node('div', { className: 'pring-links' });
       if (/^https:\/\//.test(String(sector.prUrl || ''))) {
@@ -1251,6 +1261,11 @@ export function mount(ctx) {
   }
 
   onLangChange(() => {
+    for (const item of refs.projects.querySelectorAll('[data-ring-value]')) {
+      const { kind, value, suffix = '' } = JSON.parse(item.getAttribute('data-ring-value'));
+      item.textContent = ringValue(kind, value) + suffix;
+    }
+    for (const item of refs.projects.querySelectorAll('[data-ring-node-usage]')) item.textContent = formatDagUsage(JSON.parse(item.getAttribute('data-ring-node-usage')), t);
     for (const title of document.querySelectorAll('[data-core-title]')) title.textContent = t(title.getAttribute('data-core-title'));
     for (const container of [refs.projects, refs.todos, refs.rules]) {
       for (const item of container.querySelectorAll('[data-core-template]')) {
