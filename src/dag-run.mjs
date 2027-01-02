@@ -27,6 +27,7 @@ export const GRANT_SCHEMA = 2;
 export const ROOT_NODE = '__root__';
 export const MAX_SLOTS = 5;
 export const MAX_ATTEMPTS = 3;
+export const MAX_RECEIPT_REPAIRS = 2;
 export const MAX_GENERATION = 12; // 2026-12-16 主人授权（卡片 439 选 A）：10 代在「每次机械变基都要重审」的链上不够用，主流程仍走独立审阅
 export const QUARANTINE_AFTER_MS = 15 * 60 * 1000;
 export const SLOT_RELEASE_MIN_OFFLINE_MS = 24 * 3600 * 1000;
@@ -362,15 +363,30 @@ export function currentRootOf(run, runs = []) {
     .reduce((latest, item) => !latest || item.generation > latest.generation || (item.generation === latest.generation && item.attempt > latest.attempt) ? item : latest, null);
 }
 
-// waiting 不烧重试预算（#455），且只扣除本执行实例的 waiting 班。
+// 统计同一执行实例同代已触发的纯回执格式补修次数（#1655）。
+export function receiptRepairCount(runs, run) {
+  const identity = rootIdentity(run, runs);
+  const ambiguous = !identity && (runs || []).some(other => other.nodeId === ROOT_NODE && other.project === run.project && other.planId === run.planId);
+  return (runs || []).filter(other => other.project === run.project && other.planId === run.planId
+    && !ambiguous && rootIdentity(other, runs) === identity
+    && other.nodeId === run.nodeId && other.role === run.role && other.generation === run.generation
+    && other.cancelReason === 'receipt-repair').length;
+}
+
+// waiting（#455）与有界纯回执补修 receipt-repair（#1655，最多扣除 MAX_RECEIPT_REPAIRS 次）不烧正式重试预算，
+// 且只扣除本执行实例同代班次。
 export function effectiveAttempt(runs, run) {
   const identity = rootIdentity(run, runs);
   const ambiguous = !identity && (runs || []).some(other => other.nodeId === ROOT_NODE && other.project === run.project && other.planId === run.planId);
-  const waiting = (runs || []).filter(other => other.project === run.project && other.planId === run.planId
+  const sameInstance = other => other.project === run.project && other.planId === run.planId
     && !ambiguous && rootIdentity(other, runs) === identity
-    && other.nodeId === run.nodeId && other.role === run.role && other.generation === run.generation
-    && other.outcome === 'waiting').length;
-  return Math.max(1, run.attempt - waiting);
+    && other.nodeId === run.nodeId && other.role === run.role && other.generation === run.generation;
+  const waiting = (runs || []).filter(other => sameInstance(other) && other.outcome === 'waiting').length;
+  const receiptRepairs = Math.min(
+    (runs || []).filter(other => sameInstance(other) && other.cancelReason === 'receipt-repair').length,
+    MAX_RECEIPT_REPAIRS,
+  );
+  return Math.max(1, run.attempt - waiting - receiptRepairs);
 }
 
 // advance 回执判定（纯函数）：逐字校验 advanceId、runId/nodeId/role、generation/attempt 与 detail 形态。
@@ -754,8 +770,8 @@ export function createRunStore({ directory } = {}) {
       return withRunLock(runId, () => {
         const run = getRun(runId);
         const moved = transition(run, 'cancelled'); // unknown 不可取消：迁移表直接报错
-        // cancelled 计一次失败；但同一 run 因 attempts=3 换打法而取消时，失败已逐次计过，不重复计数。
-        const failures = run.failures + (reason === 'attempts-exhausted' ? 0 : 1);
+        // cancelled 计一次失败；但同一 run 因 attempts=3 换打法或纯回执补修而取消时，不重复计数。
+        const failures = run.failures + (['attempts-exhausted', 'receipt-repair'].includes(reason) ? 0 : 1);
         return saveRun({ ...moved, failures, cancelReason: reason ?? null });
       });
     },
@@ -772,11 +788,14 @@ export function createRunStore({ directory } = {}) {
         if (current && current.runId !== prev.runId) {
           throw new DagRunError('STALE_RUN', `节点 ${prev.nodeId}:${prev.role} 已有更新的 run ${current.runId}，旧 run 不得再派生 attempt`);
         }
-        // 已被用户/控制器取消的 run 不得再派生活跃 attempt；仅 attempts-exhausted（换打法路径）
-        // 与 hub-terminal-slot-release（Hub 已终态时补释放槽位收敛旧 run）仍可派生后续 attempt。
-        const RECOVERABLE_CANCEL_REASONS = new Set(['attempts-exhausted', 'hub-terminal-slot-release']);
+        // 已被用户/控制器取消的 run 不得再派生活跃 attempt；仅 attempts-exhausted（换打法路径）、
+        // hub-terminal-slot-release（Hub 已终态时补释放槽位收敛旧 run）与 receipt-repair（已完成业务的纯回执格式补修，#1655）仍可派生后续 attempt。
+        const RECOVERABLE_CANCEL_REASONS = new Set(['attempts-exhausted', 'hub-terminal-slot-release', 'receipt-repair']);
         if (prev.status === 'cancelled' && !RECOVERABLE_CANCEL_REASONS.has(prev.cancelReason)) {
           throw new DagRunError('RUN_CANCELLED', `run ${prev.runId} 已取消（${prev.cancelReason ?? '无原因'}），不得再派生 attempt`);
+        }
+        if (reason === 'receipt-repair' && receiptRepairCount(all, prev) > MAX_RECEIPT_REPAIRS) {
+          throw new DagRunError('RECEIPT_REPAIR_LIMIT', `纯回执格式补修已达上限 ${MAX_RECEIPT_REPAIRS} 次，必须按既有失败路径收口`);
         }
         const owner = currentRootOf(prev, all);
         if (prev.nodeId !== ROOT_NODE && owner && (isTerminal(owner.status) || owner.publish?.cancelRequested)) {

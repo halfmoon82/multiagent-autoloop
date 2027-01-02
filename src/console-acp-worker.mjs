@@ -297,6 +297,21 @@ export function resolveWorkerLaunch(config, body, { priorWorkspace = false, dagW
 
 const REPAIR_PREFIX = '你上一条消息的回执读不懂（';
 const REPAIR_SUFFIX = '）。你做过的事不要重做，也不要调用任何工具，只把最后一条消息按格式重写一遍：第一行是结论，末尾一个标记为 agent-autoloop 的代码块，里面是合法的 JSON。';
+// #1655：收尾轻量无工具回执补修轮使用独立短时限预算（默认 3 分钟，硬封顶 10 分钟），
+// 与主任务全局 180 分钟默认工作会话上限彻底解耦，既不放宽 180 分钟也不让补修轮长期霸占槽位。
+export const DEFAULT_RECEIPT_REPAIR_TIMEOUT_MS = 180_000;
+export const MAX_RECEIPT_REPAIR_TIMEOUT_MS = 10 * 60_000;
+export function workerReceiptRepairTimeoutMs(env = process.env, override = null) {
+  const fromOverride = Number(override);
+  if (Number.isFinite(fromOverride) && fromOverride > 0) {
+    return Math.min(fromOverride, MAX_RECEIPT_REPAIR_TIMEOUT_MS);
+  }
+  const fromEnv = Number(env?.AUTOLOOP_RECEIPT_REPAIR_TIMEOUT_MS);
+  if (Number.isFinite(fromEnv) && fromEnv > 0) {
+    return Math.min(fromEnv, MAX_RECEIPT_REPAIR_TIMEOUT_MS);
+  }
+  return DEFAULT_RECEIPT_REPAIR_TIMEOUT_MS;
+}
 const SCHEDULING_RECEIPT_FENCE = /(?<=^|\n)([ \t]*```agent-autoloop[ \t]*\r?\n)([\s\S]*?)(\r?\n[ \t]*```[ \t]*(?=\r?\n|$))/g;
 // billion-context 压缩失败回执（❌ [ACP] Compression FAILED/refused/no-op）与失败标记（[Compressed] 前缀）
 // 由代理注入助手正文开头；确认 marker（📦 [ACP] Compressed …）不在此列。
@@ -616,7 +631,7 @@ function resolveEffectiveWorkerParent(manager, root, parentSession, targetProjec
 
 // Private to one console lifetime: no transcript is accepted from a client or exposed as a resume API.
 export class ConsoleWorkerRequests {
-  constructor(manager, { contextFile = null, handoffPolicy = {}, now = () => Date.now() } = {}) { this.manager = manager; this.contextFile = contextFile; this.handoffPolicy = handoffPolicy; this.now = now; this.requests = new Map(); this.backgroundWiring = null; this.backgroundWiringOwned = false; this.backgroundWiringClosed = false; this.backgroundWiringClosePromise = null; }
+  constructor(manager, { contextFile = null, handoffPolicy = {}, now = () => Date.now(), receiptRepairTimeoutMs = null } = {}) { this.manager = manager; this.contextFile = contextFile; this.handoffPolicy = handoffPolicy; this.now = now; this.receiptRepairTimeoutMs = receiptRepairTimeoutMs; this.requests = new Map(); this.backgroundWiring = null; this.backgroundWiringOwned = false; this.backgroundWiringClosed = false; this.backgroundWiringClosePromise = null; }
 
   // 后台 worker 进程的管理器默认没有接线服务：从 config.root 构造一次 sessionPlugins 接线，
   // 后台任务即按 applyToBackgroundTasks 分流（Spec §4.2）；代理不健康时 resolver 内部自动降级直连，绝不阻塞。
@@ -888,10 +903,23 @@ export class ConsoleWorkerRequests {
         ? { attempt: body.dagContext.attempt }
         : (hubContext.attempt != null ? { attempt: hubContext.attempt } : {})),
     };
+    const workerReceiptRepair = Boolean(body.resume && repair);
+    const repairTimeoutMs = workerReceiptRepair ? workerReceiptRepairTimeoutMs(process.env, this.receiptRepairTimeoutMs) : null;
+    if (workerReceiptRepair && repairTimeoutMs != null) {
+      entry.repairTimeoutMs = repairTimeoutMs;
+      entry.repairTimer = setTimeout(() => {
+        if (!entry.reply && !entry.cancelled) {
+          entry.repairTimedOut = true;
+          entry.controller.abort(new Error(`worker receipt repair timed out after ${repairTimeoutMs}ms`));
+        }
+      }, repairTimeoutMs);
+      entry.repairTimer.unref?.();
+    }
     entry.promise = this.manager.start({ kind: 'normal', project: target.project, prompt, workerLaunch: target.launch,
-      workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && repair), workerResume: coldHandoff ? null : resumeSession, workerParent: parentSession, workerScheduling: scheduling, workerMeta })
+      workerSignal: entry.controller.signal, workerReceiptRepair, ...(repairTimeoutMs != null ? { workerReceiptRepairTimeoutMs: repairTimeoutMs } : {}), workerResume: coldHandoff ? null : resumeSession, workerParent: parentSession, workerScheduling: scheduling, workerMeta })
       .then(session => { entry.session = session; return session; })
       .catch(error => {
+        if (entry.repairTimer) { clearTimeout(entry.repairTimer); entry.repairTimer = null; }
         const message = String(error?.message ?? error);
         if (body.resume && !entry.coldHandoff && /ACP 不支持恢复原会话|session\/load|loadSession|(?:session|conversation|thread|rollout).*(?:not found|does not exist|expired|unavailable|invalid)|no\s+(?:session|conversation|thread|rollout)\b.*\bfound|(?:failed|unable)\s+to\s+(?:load|resume|restore)\s+(?:session|conversation|thread|rollout)|method not found|resource not found|unknown session|invalid session/i.test(message)) {
           const rejectMsg = `resume or receipt repair requires a completed matching worker request (${message})`;
@@ -916,6 +944,8 @@ export class ConsoleWorkerRequests {
   finish(id) {
     const entry = this.requests.get(requestIdentity(id));
     if (!entry || entry.cancelled) throw new Error('worker request is unavailable or cancelled');
+    if (entry.repairTimer) { clearTimeout(entry.repairTimer); entry.repairTimer = null; }
+    if (entry.repairTimedOut) throw new Error(`worker receipt repair timed out after ${entry.repairTimeoutMs}ms`);
     const hasObserved = value => Array.isArray(value?.observations) && value.observations.length > 0;
     if (entry.reply) return { text: entry.reply, ...(entry.billingUsage ? { billingUsage: entry.billingUsage } : {}), ...(hasObserved(entry.observedUsage) ? { observedUsage: entry.observedUsage } : {}) };
     const current = this.manager.list().find(item => item.id === entry.session?.id);
@@ -980,6 +1010,7 @@ export class ConsoleWorkerRequests {
       });
     }
     entry.cancelled = true;
+    if (entry.repairTimer) { clearTimeout(entry.repairTimer); entry.repairTimer = null; }
     entry.controller?.abort(new Error('worker request cancelled'));
     // A create may still be inside initialize. Its signal prevents any later prompt; await its cleanup.
     await entry.promise?.catch(() => {});
@@ -1000,8 +1031,18 @@ function schedulingLaneProject(stateRoot, subject) {
   } catch { return null; }
 }
 
-export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requestFn = null, pollMs = 500, requestTimeoutMs = 15000, createTimeoutMs = requestTimeoutMs, signal, stateRoot: explicitStateRoot = null, emit = value => console.log(JSON.stringify(value)) } = {}) {
+export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requestFn = null, pollMs = 500, requestTimeoutMs = 15000, createTimeoutMs = requestTimeoutMs, receiptRepairTimeoutMs = null, signal, stateRoot: explicitStateRoot = null, emit = value => console.log(JSON.stringify(value)) } = {}) {
   const base = requestFn ? null : localConsoleUrl(consoleUrl);
+  const isRepairTurn = Boolean(turn.resume && isReceiptRepair(turn.prompt));
+  const repairController = isRepairTurn ? new AbortController() : null;
+  const repairTimeoutBudgetMs = isRepairTurn ? workerReceiptRepairTimeoutMs(turn.env || process.env, receiptRepairTimeoutMs) : null;
+  const repairTimer = repairController
+    ? setTimeout(() => repairController.abort(new Error(`worker receipt repair timed out after ${repairTimeoutBudgetMs}ms`)), repairTimeoutBudgetMs)
+    : null;
+  repairTimer?.unref?.();
+  const effectiveSignal = repairController
+    ? (signal ? AbortSignal.any([signal, repairController.signal]) : repairController.signal)
+    : signal;
   let scheduling = false;
   let schedulingLane = false;
   let cwd = turn.cwd;
@@ -1126,7 +1167,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   // sdk-initialize 8.5-10.7s，叠加 claude auth 探活后整体越过 15s 就被 abort 成失败并烧 attempts。
   // 建会话单独用更宽的 createTimeoutMs，其它轮询/列表/收尾仍按 requestTimeoutMs。
   const timeoutForEndpoint = endpoint => (endpoint === '/api/worker-sessions' ? createTimeoutMs : requestTimeoutMs);
-  const request = async (endpoint, body, requestSignal = signal) => {
+  const request = async (endpoint, body, requestSignal = effectiveSignal) => {
     const timeoutMs = timeoutForEndpoint(endpoint);
     if (requestFn) {
       const deadline = requestSignal ? AbortSignal.any([requestSignal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
@@ -1211,7 +1252,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     }
     emit({ session: requestId, started: true });
     for (;;) {
-      signal?.throwIfAborted();
+      effectiveSignal?.throwIfAborted();
       const current = (await request('/api/scheduling-sessions')).find(item => item.id === session.id);
       if (!current) throw new Error('worker console session disappeared');
       if (current.observedUsage) lastSessionObservedUsage = current.observedUsage;
@@ -1245,7 +1286,12 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         emit(settled);
         return finalText;
       }
-      await new Promise(resolve => setTimeout(resolve, pollMs));
+      await new Promise((resolve, reject) => {
+        if (effectiveSignal?.aborted) return reject(effectiveSignal.reason);
+        const onAbort = () => { clearTimeout(timer); reject(effectiveSignal.reason); };
+        const timer = setTimeout(() => { effectiveSignal?.removeEventListener('abort', onAbort); resolve(); }, pollMs);
+        effectiveSignal?.addEventListener('abort', onAbort, { once: true });
+      });
     }
   } catch (error) {
     // 失败/取消/steer 分支：只透传纯标量脱敏观测，绝不附带正文或计费证据。
@@ -1273,6 +1319,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     } catch { /* 观测失败绝不改写真实错误 */ }
     throw error;
   } finally {
+    if (repairTimer) clearTimeout(repairTimer);
     // Cleanup must not replace a confirmed reply (including asks) or the original business failure.
     if (typeof session?.completedText !== 'string') {
       try {

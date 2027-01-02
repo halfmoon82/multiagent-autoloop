@@ -2348,3 +2348,77 @@ test('P2-3 缓存大于输入（100/10/2000/500）：成功、缺细分、失败
     assert.equal(runRow.costUsd, null);
   }
 });
+
+test('#1655 workerReceiptRepair 独立短时限预算：与主任务 180 分钟墙钟解耦，超短时限即中止且不影响普通业务轮', async () => {
+  const {
+    DEFAULT_RECEIPT_REPAIR_TIMEOUT_MS,
+    MAX_RECEIPT_REPAIR_TIMEOUT_MS,
+    workerReceiptRepairTimeoutMs,
+  } = await import('../src/console-acp-worker.mjs');
+
+  assert.equal(DEFAULT_RECEIPT_REPAIR_TIMEOUT_MS, 180_000, '回执补修默认短时限为 3 分钟（远小于全局 180 分钟上限）');
+  assert.ok(DEFAULT_RECEIPT_REPAIR_TIMEOUT_MS < 180 * 60_000, '回执补修预算必须与 180 分钟主任务上限解耦');
+  assert.equal(workerReceiptRepairTimeoutMs({}), DEFAULT_RECEIPT_REPAIR_TIMEOUT_MS);
+  assert.equal(workerReceiptRepairTimeoutMs({ AUTOLOOP_RECEIPT_REPAIR_TIMEOUT_MS: '45000' }), 45_000);
+  assert.equal(workerReceiptRepairTimeoutMs({ AUTOLOOP_RECEIPT_REPAIR_TIMEOUT_MS: String(180 * 60_000) }), MAX_RECEIPT_REPAIR_TIMEOUT_MS, '即使 env 配超大值也受短时限上限封顶，绝不放大成 180 分钟');
+  assert.equal(workerReceiptRepairTimeoutMs({ AUTOLOOP_RECEIPT_REPAIR_TIMEOUT_MS: 'invalid' }), DEFAULT_RECEIPT_REPAIR_TIMEOUT_MS);
+  assert.equal(workerReceiptRepairTimeoutMs({}, 60_000), 60_000);
+
+  // 端到端：第 1 轮普通业务（耗时 > receiptRepairTimeoutMs）正常完成不受短时限误杀；
+  // 第 2 轮 workerReceiptRepair 挂起时在独立短时限内超时中止并释放会话
+  const f = workerFixture(index => (index === 0
+    ? { loadSession: true, promptDelayMs: 120, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: brokenReply } }] }
+    : { loadSession: true, promptDelayMs: 5_000, updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: fixedReply } }] }));
+  const output = [];
+  try {
+    const firstText = await runConsoleWorker(f.turn, { ...f.client, pollMs: 10, receiptRepairTimeoutMs: 60, emit: value => output.push(value) });
+    assert.equal(firstText, brokenReply, '普通业务轮不得受 workerReceiptRepair 短时限误杀');
+    const session = output.at(-1).session;
+    const startedAt = Date.now();
+    await assert.rejects(
+      runConsoleWorker(
+        { ...f.turn, session, resume: session, prompt: repairPrompt('不是合法的 JSON') },
+        { ...f.client, pollMs: 10, receiptRepairTimeoutMs: 60, emit: () => {} },
+      ),
+      /receipt repair timed out|timed out|abort/i,
+      '轻量无工具补修轮必须在独立短时限内中止',
+    );
+    assert.ok(Date.now() - startedAt < 2_500, '独立短时限应快速收敛而非等待主任务长超时');
+    assert.equal(f.manager.list().length, 0, '补修轮超时后必须清理会话');
+  } finally {
+    f.manager.dispose();
+  }
+
+  // 直接校验 ConsoleWorkerRequests 对 workerReceiptRepair 注入独立短时限并按时中止信号
+  const { ConsoleWorkerRequests } = await import('../src/console-acp-worker.mjs');
+  const starts = [];
+  const fakeManager = {
+    start: async opts => {
+      starts.push(opts);
+      return { id: `sess-${starts.length}`, sessionId: `acp-${starts.length}`, status: 'idle', stopReason: 'end_turn', messages: [{ role: 'agent', text: brokenReply }] };
+    },
+    list: () => starts.map((_, idx) => ({ id: `sess-${idx + 1}`, sessionId: `acp-${idx + 1}`, status: 'idle', stopReason: 'end_turn', messages: [{ role: 'agent', text: brokenReply }] })),
+    close: async () => ({}),
+  };
+  const f2 = workerFixture();
+  try {
+    const reqs = new ConsoleWorkerRequests(fakeManager, { receiptRepairTimeoutMs: 50 });
+    const config = { root: f2.root, rulesFile: path.join(f2.root, 'rules.json'), projectRoots: [f2.root] };
+    const req1 = randomUUID();
+    await reqs.start(config, { requestId: req1, command: f2.turn.command, model: f2.turn.model, cwd: f2.turn.cwd, prompt: 'normal work' });
+    assert.equal(starts[0].workerReceiptRepair, false);
+    assert.equal(starts[0].workerReceiptRepairTimeoutMs, undefined, '普通业务轮不得绑定短时限');
+    reqs.finish(req1);
+
+    const req2 = randomUUID();
+    await reqs.start(config, { requestId: req2, command: f2.turn.command, model: f2.turn.model, cwd: f2.turn.cwd, resume: req1, prompt: repairPrompt('不是合法的 JSON') });
+    assert.equal(starts[1].workerReceiptRepair, true);
+    assert.equal(starts[1].workerReceiptRepairTimeoutMs, 50);
+    await waitFor(() => starts[1].workerSignal.aborted, 1_000);
+    assert.match(String(starts[1].workerSignal.reason?.message || starts[1].workerSignal.reason), /receipt repair timed out/);
+    assert.throws(() => reqs.finish(req2), /receipt repair timed out/);
+    await reqs.cancel(req2);
+  } finally {
+    f2.manager.dispose();
+  }
+});
