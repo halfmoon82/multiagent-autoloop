@@ -2097,3 +2097,156 @@ test('NomotoSchemeHandler：不可用与高风险操作返回明确 403 REMOTE_O
   assert.equal(forwarded.length, 1);
   assert.equal(forwarded[0].targetPath, '/api/mobile/dag-runs/dag_1/cancel');
 });
+
+test('#1626 NomotoSchemeHandler 与 HarmonyTunnelClient：POST /api/scheduling-sessions 补齐 SESSION_CREATE_UNCERTAIN 与 30s 超时', async () => {
+  // 静态契约：源码显式包含 SESSION_CREATE_UNCERTAIN 与 30000ms 会话创建超时
+  const schemeSrc = readFileSync(path.join(repoRoot, 'harmony/entry/src/main/ets/NomotoSchemeHandler.ets'), 'utf8');
+  const tunnelSrc = readFileSync(path.join(repoRoot, 'harmony/entry/src/main/ets/HarmonyTunnelClient.ets'), 'utf8');
+  assert.match(schemeSrc, /SESSION_CREATE_UNCERTAIN/, 'NomotoSchemeHandler 必须包含 SESSION_CREATE_UNCERTAIN 契约');
+  assert.match(tunnelSrc, /30000/, 'HarmonyTunnelClient 必须将新建会话超时放宽至 30000ms');
+
+  const scheme = await importArkTsModule('harmony/entry/src/main/ets/NomotoSchemeHandler.ets');
+  const tunnel = await importArkTsModule('harmony/entry/src/main/ets/HarmonyTunnelClient.ets');
+
+  // 1) NomotoSchemeHandler：POST /api/scheduling-sessions 抛出超时异常 -> 502 + SESSION_CREATE_UNCERTAIN
+  let mode = 'throw-timeout';
+  const schemeCalls = [];
+  const handler = scheme.createNomotoSchemeHandler({
+    consoleId: 'c-session-create',
+    getFoldMode: () => 'outer',
+    canAccess: () => true,
+    getDeviceToken: () => 'tok-session-create',
+    readStaticAsset: () => null,
+    forwardApi: async (targetPath, init) => {
+      schemeCalls.push({ targetPath, method: init.method, timeoutMs: init.timeoutMs });
+      if (mode === 'throw-timeout') {
+        const err = new Error('DIRECT_CONNECT_TIMEOUT');
+        throw err;
+      }
+      if (mode === 'upstream-502-offline') {
+        return {
+          status: 502,
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({ error: '目标电脑控制台当前不可达', code: 'HOST_OFFLINE' }),
+        };
+      }
+      if (mode === 'upstream-502-html') {
+        return {
+          status: 502,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+          body: '<html>Bad Gateway</html>',
+        };
+      }
+      if (mode === 'upstream-409-conflict') {
+        return {
+          status: 409,
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({ error: '已有未关闭会话', conflict: { sessionId: 'old-1', kind: 'normal', project: '/p' } }),
+        };
+      }
+      if (mode === 'upstream-502-business') {
+        return {
+          status: 502,
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({ error: '模拟：Codex 启动失败' }),
+        };
+      }
+      return {
+        status: 500,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({ error: 'Codex 启动失败' }),
+      };
+    },
+  });
+
+  const postCreate = () => handler({
+    url: 'nomoto://console/api/scheduling-sessions',
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ project: '/p', prompt: 'hi', kind: 'normal' }),
+  });
+
+  const resTimeout = await postCreate();
+  assert.equal(resTimeout.status, 502);
+  assert.equal(JSON.parse(resTimeout.body).code, 'SESSION_CREATE_UNCERTAIN');
+  assert.equal(schemeCalls[0].targetPath, '/api/mobile/sessions');
+  assert.ok(Number(schemeCalls[0].timeoutMs) >= 30000, `NomotoSchemeHandler 转发新建会话应标记 >=30000ms 超时，实际 ${schemeCalls[0].timeoutMs}`);
+
+  mode = 'upstream-502-offline';
+  const resOffline = await postCreate();
+  assert.equal(resOffline.status, 502);
+  assert.equal(JSON.parse(resOffline.body).code, 'SESSION_CREATE_UNCERTAIN');
+
+  mode = 'upstream-502-html';
+  const resHtml = await postCreate();
+  assert.equal(resHtml.status, 502);
+  assert.equal(JSON.parse(resHtml.body).code, 'SESSION_CREATE_UNCERTAIN');
+
+  // 反例：明确的 409 冲突、502 业务 JSON 错误与 500 JSON 业务错误必须原样透传，不得误改写为 SESSION_CREATE_UNCERTAIN
+  mode = 'upstream-409-conflict';
+  const resConflict = await postCreate();
+  assert.equal(resConflict.status, 409);
+  assert.equal(JSON.parse(resConflict.body).conflict?.sessionId, 'old-1');
+
+  mode = 'upstream-502-business';
+  const res502Biz = await postCreate();
+  assert.equal(res502Biz.status, 502);
+  assert.equal(JSON.parse(res502Biz.body).code, undefined);
+  assert.equal(JSON.parse(res502Biz.body).error, '模拟：Codex 启动失败');
+
+  mode = 'upstream-500-json';
+  const res500 = await postCreate();
+  assert.equal(res500.status, 500);
+  assert.equal(JSON.parse(res500.body).code, undefined);
+  assert.equal(JSON.parse(res500.body).error, 'Codex 启动失败');
+
+  // 2) HarmonyTunnelClient：POST /api/mobile/sessions 远端超时放宽至 30000ms，普通请求仍保持默认 12000ms；超时返回 SESSION_CREATE_UNCERTAIN 且不跨通道重发
+  const observedFetch = [];
+  let failRelayWithTimeout = false;
+  const client = tunnel.createHarmonyTunnelClient({
+    getDeviceInstallId: async () => 'harmony-install-1626',
+    fetchImpl: async (url, init) => {
+      observedFetch.push({ url, method: init?.method, timeoutMs: init?.timeoutMs });
+      if (failRelayWithTimeout && url.includes('/v1/relay/')) {
+        throw new Error('DIRECT_CONNECT_TIMEOUT');
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([['content-type', 'application/json']]),
+        text: async () => JSON.stringify({ id: 'sess-ok' }),
+        arrayBuffer: async () => new TextEncoder().encode(JSON.stringify({ id: 'sess-ok' })).buffer,
+      };
+    },
+  });
+  client.registerPeer({
+    consoleId: 'c-1626',
+    peerId: 'peer-1626',
+    origin: 'https://console.example.com',
+    vpnRoute: 'https://relay.example.com',
+    vpnTicket: 'ticket-1626',
+    deviceToken: 'dev-tok-1626',
+  });
+
+  await client.fetchForConsole('c-1626', '/api/mobile/state', { method: 'GET' });
+  assert.equal(observedFetch.at(-1)?.timeoutMs, 12000, '普通 GET 请求应继续使用默认 12000ms 远端超时');
+
+  await client.fetchForConsole('c-1626', '/api/mobile/sessions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ project: '/p', prompt: 'hello', kind: 'normal' }),
+  });
+  assert.equal(observedFetch.at(-1)?.timeoutMs, 30000, 'POST /api/mobile/sessions 远端超时必须放宽至 30000ms');
+
+  // relay 超时后直接返回 502 SESSION_CREATE_UNCERTAIN，绝不再向自有域名重发一次非幂等新建请求
+  observedFetch.length = 0;
+  failRelayWithTimeout = true;
+  const timedOutRes = await client.fetchForConsole('c-1626', '/api/mobile/sessions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ project: '/p', prompt: 'hello', kind: 'normal' }),
+  });
+  assert.equal(timedOutRes.status, 502);
+  assert.equal(JSON.parse(await timedOutRes.text()).code, 'SESSION_CREATE_UNCERTAIN');
+  assert.equal(observedFetch.length, 1, '新建会话在 relay 超时后绝不得再向 custom-domain 重发导致重复建会话');
+});

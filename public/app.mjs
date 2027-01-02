@@ -344,12 +344,12 @@ export function refreshSessions({ force = false, throwOnError = false, timeoutMs
 }
 export function refresh(options = {}) {
   const opts = options && typeof options === 'object' && !('preventDefault' in options) ? options : { force: true, clearError: Boolean(options && 'preventDefault' in options) };
-  const { background = false, force = !background, clearError = false, throwOnError = false, skipDag = false, timeoutMs } = opts;
+  const { background = false, force = !background, clearError = false, throwOnError = false, throwOnSessionsError = false, skipDag = false, timeoutMs } = opts;
   const macAuto = isMacDevice && background;
   const view = state.view;
   const progress = view === 'overview' || view === 'dag' || view === 'authorize';
   const reqOpts = Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {};
-  const sessionsThrow = Boolean(throwOnError && state.view === 'sessions');
+  const sessionsThrow = Boolean(throwOnError && (state.view === 'sessions' || throwOnSessionsError));
   const sessionsTask = macAuto && view === 'sessions' ? Promise.resolve() : refreshSessions({
     force,
     throwOnError: sessionsThrow,
@@ -1948,7 +1948,7 @@ function showDialogConflict(conflict) {
   pendingConflict = conflict;
   $('new-session-error').hidden = true;
   const name = KIND_NAMES[conflict.kind] || '会话';
-  $('new-session-conflict-text').textContent = `项目 ${projectName(conflict.project)} 已有一个进行中的${name}（${String(conflict.sessionId).slice(0, 8)}）。同一项目同时只开一个${name}，避免两个会话重复派活、互相打架。你可以继续旧会话（上下文都在），或者关闭旧会话后新建（旧会话进历史区，之后仍可查看或继续）。`;
+  $('new-session-conflict-text').textContent = `项目 ${projectName(conflict.project)} 已有未关闭的${name}（${String(conflict.sessionId).slice(0, 8)}，含空闲 / 初始化中 / 出错）。同一项目同时只开一个${name}，避免两个会话重复派活、互相打架。你可以继续旧会话（上下文都在），或者关闭旧会话后新建（旧会话进历史区，之后仍可查看或继续）。`;
   $('new-session-conflict').hidden = false;
 }
 // 本地先查一次（与服务端同口径：同项目 + 同类型），在弹「会消耗额度」确认框之前就说明冲突。
@@ -1957,22 +1957,109 @@ function localConflict(project, kind) {
   const found = (state.sessions || []).find(session => session.project === project && (session.kind || 'scheduling') === kind && !['closing', 'closed'].includes(session.status));
   return found ? { sessionId: found.id, kind, project } : null;
 }
-async function createFromDialog() {
+function shouldReconcileSessionCreateError(error) {
+  if (!error || error.conflict) return false;
+  const code = String(error.code || '');
+  if (code === 'SESSION_CREATE_UNCERTAIN' || code === 'REQUEST_TIMEOUT' || code === 'HOST_OFFLINE' || code === 'NON_JSON_HTML_RESPONSE' || code === 'INVALID_JSON_RESPONSE') return true;
+  if (error.name === 'TimeoutError' || error.name === 'AbortError') return true;
+  return error.status === 502 || error.status === 504;
+}
+function isUncertainSessionCreateError(error) {
+  if (!shouldReconcileSessionCreateError(error)) return false;
+  const code = String(error.code || '');
+  if (code === 'SESSION_CREATE_UNCERTAIN' || code === 'REQUEST_TIMEOUT' || code === 'HOST_OFFLINE' || code === 'NON_JSON_HTML_RESPONSE' || code === 'INVALID_JSON_RESPONSE') return true;
+  if (error.name === 'TimeoutError' || error.name === 'AbortError') return true;
+  if (error.status === 504) return true;
+  // server.mjs 对后端明确启动失败（如 Codex 启动报错）也可能回 502 + 业务 JSON；仅当无明确业务错误或命中网关/超时/断连信号时按不确定态提示。
+  const msg = String(error.message || '').trim();
+  return !msg || /^请求失败（50[24]）$|bad gateway|gateway|timed?\s*out|超时|连接中断|无法连接|不可达|network|failed to fetch|econnreset|socket/i.test(msg);
+}
+function findReconciledCreatedSession(sessions, { project, kind, startedAtMs, priorIds, excludeId = '' }) {
+  const targetKind = kind || 'normal';
+  const candidates = (Array.isArray(sessions) ? sessions : []).filter(session => {
+    if (!session || !session.id) return false;
+    if (excludeId && session.id === excludeId) return false;
+    if (priorIds?.has(session.id)) return false;
+    if (['closing', 'closed'].includes(session.status)) return false;
+    if (session.project !== project) return false;
+    if ((session.kind || 'scheduling') !== targetKind) return false;
+    const createdMs = Date.parse(session.createdAt || '');
+    // 允许 5 秒时钟偏移容差；早于点击前的历史会话不得误匹配为本次新建。
+    if (Number.isFinite(createdMs) && Number.isFinite(startedAtMs) && createdMs < startedAtMs - 5000) return false;
+    return true;
+  });
+  candidates.sort((a, b) => (Date.parse(b.createdAt || '') || 0) - (Date.parse(a.createdAt || '') || 0));
+  return candidates[0] || null;
+}
+function formatUncertainSessionCreateMessage(error, { closed = false, refreshed = true } = {}) {
+  const isTimeout = error?.code === 'REQUEST_TIMEOUT' || error?.name === 'TimeoutError' || error?.name === 'AbortError' || /超时|timed?\s*out/i.test(String(error?.message || ''));
+  const reason = isTimeout ? '连接超时' : '连接中断';
+  const prefix = closed ? '旧会话已关闭（可在会话管理的历史区继续），新会话' : '';
+  if (!refreshed) {
+    return `${prefix}创建结果暂未确认（${reason}），自动刷新会话列表也未成功，请稍后手动刷新列表核实后再重试。`;
+  }
+  return `${prefix}创建结果暂未确认（${reason}），已自动刷新会话列表核对：若后台已建好将自动打开新会话；若列表仍未出现，请先核实再重试。`;
+}
+async function enterCreatedSession(session, { reconciled = false } = {}) {
+  if (session?.id && !(state.sessions || []).some(item => item.id === session.id)) {
+    state.sessions = [session, ...(state.sessions || [])];
+  }
+  state.attachments[NEW_SESSION_KEY] = [];
+  state.projectFilter = session.project || '';
+  state.sessionTab = session.kind || 'scheduling'; state.selectedSession = session.id; clearArchivedView(); state.sessionQuery = '';
+  $('session-search').value = '';
+  // 创建已成功：先关闭弹窗，再把切屏与刷新隔离在独立错误边界内，避免刷新报错误导为「新会话没建成」。
+  closeNewSession();
+  let refreshFailed = false;
+  try {
+    harmonySession.setOuterPane('detail');
+    await refresh({ force: true, throwOnError: true, throwOnSessionsError: true });
+  } catch {
+    refreshFailed = true;
+    try { render(); } catch { /* ignore */ }
+  }
+  if (refreshFailed) {
+    showToast('会话已创建，列表刷新失败请下拉刷新。');
+    return;
+  }
+  const kindLabel = KIND_NAMES[session.kind] || '会话';
+  showToast(reconciled
+    ? `已核对到新创建的${kindLabel}并自动打开。`
+    : `${kindLabel}已创建并进入${kindLabel}列表。`);
+}
+async function createFromDialog({ closed = false, excludeId = '' } = {}) {
   const project = $('new-session-project').value.trim();
   const prompt = $('new-session-request').value.trim();
   const kind = typeOverride;
   const platform = $('new-session-platform').value || undefined;
   const tier = kind !== 'scheduling' && $('new-session-tier')?.value ? $('new-session-tier').value : undefined;
   const attachments = state.attachments[NEW_SESSION_KEY] || [];
-  const session = await api('/api/scheduling-sessions', { method: 'POST', body: JSON.stringify({ project, prompt, kind, platform, ...(tier ? { tier } : {}), ...(attachments.length ? { attachments } : {}) }) });
-  state.attachments[NEW_SESSION_KEY] = [];
-  showToast(`${KIND_NAMES[session.kind] || '会话'}已创建并进入${KIND_NAMES[session.kind] || '会话'}列表。`);
-  state.projectFilter = session.project || '';
-  state.sessionTab = session.kind || 'scheduling'; state.selectedSession = session.id; clearArchivedView(); state.sessionQuery = '';
-  harmonySession.setOuterPane('detail');
-  $('session-search').value = '';
-  closeNewSession();
-  await refresh();
+  const startedAtMs = Date.now();
+  const priorIds = new Set((state.sessions || []).map(item => item.id));
+  let session;
+  try {
+    session = await api('/api/scheduling-sessions', { method: 'POST', body: JSON.stringify({ project, prompt, kind, platform, ...(tier ? { tier } : {}), ...(attachments.length ? { attachments } : {}) }) });
+  } catch (error) {
+    if (error.conflict) { showDialogConflict(error.conflict); return false; }
+    if (shouldReconcileSessionCreateError(error)) {
+      const refreshed = await refreshSessions({ force: true, throwOnError: false }).catch(() => false);
+      if (refreshed) {
+        const found = findReconciledCreatedSession(state.sessions, { project, kind, startedAtMs, priorIds, excludeId });
+        if (found) {
+          await enterCreatedSession(found, { reconciled: true });
+          return true;
+        }
+      }
+      if (isUncertainSessionCreateError(error)) {
+        showDialogError(formatUncertainSessionCreateMessage(error, { closed, refreshed: Boolean(refreshed) }));
+        return false;
+      }
+    }
+    showDialogError(closed ? `旧会话已关闭（可在会话管理的历史区继续），但新会话没建成：${error.message}` : error.message);
+    return false;
+  }
+  await enterCreatedSession(session);
+  return true;
 }
 $('overview-new-session').addEventListener('click', () => openNewSession());
 $('session-new').addEventListener('click', () => openNewSession());
@@ -2003,7 +2090,6 @@ $('create-session').addEventListener('click', async event => {
   if (!confirm(`为项目 ${projectName(project)} 开启${KIND_NAMES[kind] || '会话'}并发送首轮？这会启动 ${$('new-session-platform').selectedOptions[0]?.value ? $('new-session-platform').selectedOptions[0].textContent.split(' · ')[0] : '所选平台'}，并可能消耗模型额度。`)) return;
   button.disabled = true;
   try { await createFromDialog(); }
-  catch (error) { if (error.conflict) showDialogConflict(error.conflict); else showDialogError(error.message); }
   finally { button.disabled = false; }
 });
 // 继续旧会话：关掉对话框，打开那个会话，把刚写的内容放进它的输入框（不丢输入、不自动发送）。
@@ -2039,11 +2125,13 @@ $('conflict-replace').addEventListener('click', async event => {
     state.sessions = (state.sessions || []).filter(session => session.id !== sessionId);
     pendingConflict = null; $('new-session-conflict').hidden = true;
     if (project && $('new-session-project').value !== project) $('new-session-project').value = project;
-    await createFromDialog();
   } catch (error) {
-    if (error.conflict) showDialogConflict(error.conflict);
-    // 关闭已成功、新建失败：明说旧会话已关，免得以为两边都没动。
-    else showDialogError(closed ? `旧会话已关闭（可在会话管理的历史区继续），但新会话没建成：${error.message}` : error.message);
+    showDialogError(error.message);
+    button.disabled = false;
+    return;
+  }
+  try {
+    await createFromDialog({ closed, excludeId: sessionId });
   }
   finally { button.disabled = false; }
 });
