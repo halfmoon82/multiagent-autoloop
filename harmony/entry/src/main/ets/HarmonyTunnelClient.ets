@@ -1190,10 +1190,65 @@ function invokeWithAbortAndTimeout(
         const res = await fetchFn(url, init);
         finishOk(res);
       } catch (err) {
-        finishErr(err instanceof Error ? err : new Error(String(err)));
+        finishErr(normalizeTunnelError(err as Object));
       }
     })();
   });
+}
+
+const SESSION_CREATE_REMOTE_TIMEOUT_MS = 30000;
+const NETWORK_KIT_TIMEOUT_ERROR_CODE = 2300028;
+
+interface HarmonyErrorLike {
+  code?: number | string;
+  name?: string;
+  message?: string;
+}
+
+function normalizeTunnelError(err: Object): Error {
+  if (err instanceof Error) return err;
+  const info = err as HarmonyErrorLike;
+  const codeText = info && info.code !== undefined && info.code !== null ? String(info.code) : '';
+  const nameText = info && typeof info.name === 'string' ? info.name : '';
+  const msgText = info && typeof info.message === 'string' ? info.message : '';
+  const parts: string[] = [];
+  if (nameText) parts.push(nameText);
+  if (codeText) parts.push(`code=${codeText}`);
+  if (msgText) parts.push(msgText);
+  if (parts.length > 0) return new Error(parts.join(' '));
+  return new Error(String(err));
+}
+
+function isHarmonySessionCreateRequest(method: string | undefined, safePath: string): boolean {
+  const verb = String(method ?? 'GET').toUpperCase();
+  const qIdx = safePath.indexOf('?');
+  const pathOnly = qIdx >= 0 ? safePath.slice(0, qIdx) : safePath;
+  return verb === 'POST' && pathOnly === '/api/mobile/sessions';
+}
+
+function isTunnelTimeoutError(err: Object): boolean {
+  if (err && typeof err === 'object') {
+    const info = err as HarmonyErrorLike;
+    const numCode = Number(info.code);
+    if (Number.isFinite(numCode) && numCode === NETWORK_KIT_TIMEOUT_ERROR_CODE) return true;
+    const codeStr = info.code !== undefined && info.code !== null ? String(info.code) : '';
+    const nameStr = typeof info.name === 'string' ? info.name : '';
+    const msgStr = typeof info.message === 'string' ? info.message : '';
+    const combined = `${codeStr} ${nameStr} ${msgStr}`;
+    if (/\b2300028\b|DIRECT_CONNECT_TIMEOUT|AbortError|TimeoutError|timed?\s*out|ETIMEDOUT/i.test(combined)) {
+      return true;
+    }
+  }
+  const text = String(err ?? '');
+  return /\b2300028\b|DIRECT_CONNECT_TIMEOUT|AbortError|TimeoutError|timed?\s*out|ETIMEDOUT/i.test(text);
+}
+
+function sessionCreateUncertainResponse(): HarmonyHttpResponse {
+  return jsonErrorResponse(
+    502,
+    '控制台响应超时或连接中断，会话可能已在后台创建，请先刷新会话列表确认，避免重复创建',
+    'SESSION_CREATE_UNCERTAIN',
+  );
 }
 
 export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions): HarmonyTunnelClient {
@@ -1557,6 +1612,15 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
     };
     const headers = copyStringRecord(init?.headers, authHeaders);
 
+    const isSessionCreate = isHarmonySessionCreateRequest(init?.method, safePath);
+    const explicitTimeout = Number(init?.timeoutMs);
+    const effectiveRemoteTimeoutMs = Number.isFinite(explicitTimeout) && explicitTimeout > 0
+      ? explicitTimeout
+      : (isSessionCreate ? Math.max(remoteTimeoutMs, SESSION_CREATE_REMOTE_TIMEOUT_MS) : remoteTimeoutMs);
+    const effectiveLanTimeoutMs = isSessionCreate && peer.routeState === 'p2p'
+      ? Math.max(directTimeoutMs, effectiveRemoteTimeoutMs)
+      : directTimeoutMs;
+
     try {
       // 1) 同 Wi-Fi 点对点直连优先
       if (peer.lanOrigin) {
@@ -1566,22 +1630,30 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
             headers: headers,
             body: init?.body,
             abortToken: streamAbort,
-            timeoutMs: directTimeoutMs,
+            timeoutMs: effectiveLanTimeoutMs,
           };
           const res = await invokeWithAbortAndTimeout(
             fetchFn,
             `${peer.lanOrigin.replace(/\/$/, '')}${safePath}`,
             lanInit,
             streamAbort,
-            directTimeoutMs,
+            isSessionCreate && peer.routeState === 'p2p' ? effectiveLanTimeoutMs + 5000 : effectiveLanTimeoutMs,
           );
           if (res.status !== 502) {
             setRouteState(consoleId, 'p2p');
             return res;
           }
-        } catch {
+          // 非幂等新建会话在 lanOrigin 收到 502 后绝不穿透重发 relay/custom-domain，避免重复建会话或掩盖明确业务报错。
+          if (isSessionCreate) {
+            return res;
+          }
+        } catch (err) {
           if (streamAbort.aborted) {
             return jsonErrorResponse(401, '连接已因解绑中断', 'DEVICE_REVOKED');
+          }
+          // 已在同 Wi-Fi p2p 态下发出新建会话但响应超时：绝不跨通道重发非幂等 POST，直接返回不确定态让前端核对。
+          if (isSessionCreate && peer.routeState === 'p2p' && isTunnelTimeoutError(err as Object)) {
+            return sessionCreateUncertainResponse();
           }
         }
       }
@@ -1601,9 +1673,9 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
               headers: relayHeaders,
               body: init?.body,
               abortToken: streamAbort,
-              timeoutMs: remoteTimeoutMs,
+              timeoutMs: effectiveRemoteTimeoutMs,
             };
-            const res = await invokeWithAbortAndTimeout(fetchFn, relayUrl, relayInit, streamAbort, remoteTimeoutMs + 5000);
+            const res = await invokeWithAbortAndTimeout(fetchFn, relayUrl, relayInit, streamAbort, effectiveRemoteTimeoutMs + 5000);
             if (res.status === 401 && isRelayTicketErrorBody(await readJsonTextSafe(res))) {
               if (sentTicket) {
                 rejectedTickets.set(consoleId, sentTicket);
@@ -1616,8 +1688,12 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
             setRouteState(consoleId, res.status === 502 ? 'offline' : 'relay');
             return res;
           }
-        } catch {
+        } catch (err) {
           setRouteState(consoleId, 'offline');
+          // 新建会话在 relay 超时后绝不重发到自有域名，避免重复创建两个会话。
+          if (isSessionCreate && isTunnelTimeoutError(err as Object)) {
+            return sessionCreateUncertainResponse();
+          }
         }
       }
 
@@ -1629,19 +1705,22 @@ export function createHarmonyTunnelClient(options?: HarmonyTunnelClientOptions):
             headers: headers,
             body: init?.body,
             abortToken: streamAbort,
-            timeoutMs: remoteTimeoutMs,
+            timeoutMs: effectiveRemoteTimeoutMs,
           };
           const res = await invokeWithAbortAndTimeout(
             fetchFn,
             joinOriginAndPath(peer.origin, safePath),
             customInit,
             streamAbort,
-            remoteTimeoutMs + 5000,
+            effectiveRemoteTimeoutMs + 5000,
           );
           setRouteState(consoleId, res.status === 502 ? 'offline' : 'custom-domain');
           return res;
-        } catch {
+        } catch (err) {
           setRouteState(consoleId, 'offline');
+          if (isSessionCreate && isTunnelTimeoutError(err as Object)) {
+            return sessionCreateUncertainResponse();
+          }
         }
       }
 
