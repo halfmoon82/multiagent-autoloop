@@ -2,9 +2,9 @@
   <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
 </div>
 
-# NoMoTo · Multiagent Autoloop
+# NoMoTo
 
-**让 AI Agent 跨项目、跨会话持续推进工作，经过复审，直到形成可核验的交付。**
+**AI Agent 开发环境（ADE）与本地 Agent Harness 控制面——让 AI Agent 跨项目、跨会话持续推进工作，经过复审，直到形成可核验的交付。**
 
 NoMoTo 协调你已经在用的 Codex、Claude Code、WorkBuddy、Antigravity 等工具。它**不是另一个模型客户端**，也不替代上游 Agent Autoloop 运行时。
 

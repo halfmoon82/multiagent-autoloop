@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
+  DEFAULT_GITHUB_REPO,
   appendGithubStatsHistory,
   classifyReleaseKind,
   createGithubStatsOssClient,
@@ -211,6 +212,7 @@ test('site-publish loadWebSummary preserves summary.github cache so release publ
       DL_EGRESS_UNIT_PRICE_CNY_PER_GB: '1',
     });
     assert.deepEqual(summary.github, stats);
+    assert.equal(DEFAULT_GITHUB_REPO, 'halfmoon82/nomoto');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

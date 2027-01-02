@@ -31,14 +31,16 @@
         "name": "NoMoTo",
         "alternateName": "NoMoTo local AI agent scheduling console",
         "applicationCategory": "DeveloperApplication",
+        "applicationSubCategory": "AI Agent Development Environment (ADE) / Agent Harness",
         "inLanguage": "en",
-        "keywords": "ADE, Agent Development Environment, multi-agent scheduling, parallel DAG development, independent code review",
+        "keywords": "ADE, Agent Development Environment, Agent Harness, AI coding agent orchestration, multi-agent scheduling, parallel DAG development, independent code review",
+        "disambiguatingDescription": "Open-source local-first AI Agent Development Environment (ADE) and multi-agent harness control plane for software development — unrelated to the Nomoto ship-steering model or the Japanese surname.",
         "publisher": { "@id": "https://nomoto.socialmore.net/#organization" },
         "operatingSystem": "macOS, Linux, Android",
         "softwareVersion": "2.6.3",
         "url": "https://nomoto.socialmore.net/en.html",
         "downloadUrl": "https://nomoto.socialmore.net/en.html#download",
-        "codeRepository": "https://github.com/halfmoon82/multiagent-autoloop",
+        "codeRepository": "https://github.com/halfmoon82/nomoto",
         "isBasedOn": "https://github.com/KKKKhazix/agent-autoloop",
         "description": "NoMoTo is a multi AI coding agent scheduling control plane and decision terminal that runs on the developer's own machine. Built on the open-source Agent Autoloop hub, it schedules Codex, Claude Code, Antigravity, WorkBuddy and other executors for parallel DAG development in isolated worktrees, background engineering self-healing, leased independent review and minimal-gate human decisions.",
         "offers": {
@@ -148,7 +150,7 @@
         "@id": "https://nomoto.socialmore.net/#organization",
         "name": "NoMoTo",
         "url": "https://nomoto.socialmore.net/",
-        "sameAs": ["https://github.com/halfmoon82/multiagent-autoloop"]
+        "sameAs": ["https://github.com/halfmoon82/nomoto"]
       },
       {
         "@type": "BreadcrumbList",
@@ -486,7 +488,7 @@
         </div>
         <div class="links">
           <a class="primary" href="#download">Download the release (v2.6.3)</a>
-          <a class="star-btn" href="https://github.com/halfmoon82/multiagent-autoloop" rel="noopener">★ Star on GitHub</a>
+          <a class="star-btn" href="https://github.com/halfmoon82/nomoto" rel="noopener">★ Star on GitHub</a>
           <a class="ghost-btn" href="#quickstart">3-minute agent-assisted install</a>
           <a class="ghost-btn" href="harness.html">Long read: why a harness above harnesses</a>
         </div>
@@ -574,7 +576,7 @@
           </table>
         </div>
         <h3 class="ade-compare-title">ADE peers compared</h3>
-        <p class="sec-intro">All three can run tasks. The difference is the default unit of work, the unattended closure, and the review/merge gate. The table only states facts supported by public material; full code and doc evidence: <a href="https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-13-competitor-comparison.md" rel="noopener">detailed comparison</a>; source list: <a href="https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-13-competitor-sources.md" rel="noopener">source records</a>.</p>
+        <p class="sec-intro">All three can run tasks. The difference is the default unit of work, the unattended closure, and the review/merge gate. The table only states facts supported by public material; full code and doc evidence: <a href="https://github.com/halfmoon82/nomoto/blob/main/docs/2026-12-13-competitor-comparison.md" rel="noopener">detailed comparison</a>; source list: <a href="https://github.com/halfmoon82/nomoto/blob/main/docs/2026-12-13-competitor-sources.md" rel="noopener">source records</a>.</p>
         <div class="table-wrap ade-compare" role="region" aria-label="ADE peers compared" tabindex="0">
           <table>
             <caption>As of 2026-12-13; official sites/GitHub prevail</caption>
@@ -702,7 +704,7 @@
           <article class="session-card"><span class="badge">Advantage 02 · semantic session choice (shipped)</span><h4>Semantics decide which session handles the work</h4><p>On the first turn the normal session scores five dimensions (steps, domains, uncertainty, failure cost, toolchain) from 0–5 each. Only when the total is over 15, at least three parallel nodes can be split out, and the work is expected to span sessions or days, does it print an S1 suggestion line; the console then offers a “switch to a design session” card and one click moves the work. Everything else stays in the current session. The scoring is automatic; the switch is confirmed by a person in one click.</p></article>
           <article class="session-card"><span class="badge">Advantage 03 · design challenge + source audit (orchestrated)</span><h4>Challenge first, then split the DAG</h4><p>Both run through the console's automated orchestration: round 1 challenges the brief, round 2 falsifies it independently with a different platform and model, round 3 reviews split granularity and testability. A source audit uses the same three rounds to scan high-latency/high-cost candidates and falsify each one. At most two rounds of cross-examination, read-only, no code changes, no auto-approval; conclusions return to the original session.</p></article>
         </div>
-        <p class="sec-intro">Full introduction: <a href="https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-13-session-design.md" rel="noopener">three session designs (code and doc evidence)</a>. Code: S1 five-dimension scoring and the upgrade card live in <code>src/scheduling-session.mjs</code>; the three-round orchestration lives in <code>src/opt-chain.mjs</code> (design-challenge / source-audit modes, two rounds max).</p>
+        <p class="sec-intro">Full introduction: <a href="https://github.com/halfmoon82/nomoto/blob/main/docs/2026-12-13-session-design.md" rel="noopener">three session designs (code and doc evidence)</a>. Code: S1 five-dimension scoring and the upgrade card live in <code>src/scheduling-session.mjs</code>; the three-round orchestration lives in <code>src/opt-chain.mjs</code> (design-challenge / source-audit modes, two rounds max).</p>
       </div>
     </section>
 
@@ -790,7 +792,7 @@
       <div class="wrap">
         <h2 id="quickstart-title">Three-minute quick start: let your local AI coding assistant install it from the playbook</h2>
         <p class="sec-intro">Make sure <strong>Node.js 24+</strong>, <strong>Git</strong> and at least one signed-in AI coding CLI (such as Codex or Claude Code) are installed. After cloning, open the directory with your usual local AI coding tool and send the sentence below; it will check the environment, verify the upstream hub and bootstrap the local service step by step:</p>
-        <pre class="cmd">git clone https://github.com/halfmoon82/multiagent-autoloop.git nomoto
+        <pre class="cmd">git clone https://github.com/halfmoon82/nomoto.git nomoto
 cd nomoto
 # Open any local AI coding tool and tell it:
 Please read docs/install/playbook.md, check my local environment and ports first, then follow the playbook to install it locally and run the minimal self-check; ask me before writing any real config or starting services.</pre>
@@ -840,7 +842,7 @@ Please read docs/install/playbook.md, check my local environment and ports first
           </details>
           <details class="faq-item">
             <summary>10. How is NoMoTo different from Orca and Mira?</summary>
-            <p>All three can run tasks. NoMoTo uses the task delivery chain as its default unit of work and builds the hard permission matrix, independent review/merge gate, design baseline gate and cost/decision ledger into code; Orca is stronger in desktop UX, agent choice, Bots connectors and remote runtime; Mira is stronger in multiplayer collaboration and a unified multi-model entry. Full comparison: <a href="https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-13-competitor-comparison.md" rel="noopener">comparison document</a> (as of 2026-12-13).</p>
+            <p>All three can run tasks. NoMoTo uses the task delivery chain as its default unit of work and builds the hard permission matrix, independent review/merge gate, design baseline gate and cost/decision ledger into code; Orca is stronger in desktop UX, agent choice, Bots connectors and remote runtime; Mira is stronger in multiplayer collaboration and a unified multi-model entry. Full comparison: <a href="https://github.com/halfmoon82/nomoto/blob/main/docs/2026-12-13-competitor-comparison.md" rel="noopener">comparison document</a> (as of 2026-12-13).</p>
           </details>
         </div>
       </div>
@@ -859,7 +861,7 @@ Please read docs/install/playbook.md, check my local environment and ports first
         </div>
         <!-- STATS:END -->
         <p class="sec-intro" style="margin-top:.9rem">
-          Every release comes from a single approved build, published both on this site (<code>https://nomoto.socialmore.net/</code>, with packages served directly from OSS via <code>https://dl.nomoto.socialmore.net/</code>) and on GitHub Releases (<code>halfmoon82/multiagent-autoloop</code>). Both provide byte-identical packages, SHA-256 checksum files and “New / Fixed” notes relative to the previous release. Because upgrading the web console server involves the local environment, dependencies and a safe-restart check, the admin panel keeps a one-click <strong>“hand off to a session”</strong> controlled upgrade entry.
+          Every release comes from a single approved build, published both on this site (<code>https://nomoto.socialmore.net/</code>, with packages served directly from OSS via <code>https://dl.nomoto.socialmore.net/</code>) and on GitHub Releases (<code>halfmoon82/nomoto</code>). Both provide byte-identical packages, SHA-256 checksum files and “New / Fixed” notes relative to the previous release. Because upgrading the web console server involves the local environment, dependencies and a safe-restart check, the admin panel keeps a one-click <strong>“hand off to a session”</strong> controlled upgrade entry.
         </p>
         <div class="pkg-list">
           <div class="pkg-card">
@@ -868,7 +870,7 @@ Please read docs/install/playbook.md, check my local environment and ports first
               <a href="https://dl.nomoto.socialmore.net/releases/v2.6.3/multiagent-autoloop-2.6.3.tar.gz">Download multiagent-autoloop-2.6.3.tar.gz</a> (4.6 MB) ·
               <a href="https://dl.nomoto.socialmore.net/releases/v2.6.3/SHA256SUMS-2.6.3" aria-label="Console SHA-256 checksum file">SHA-256 checksum file</a> ·
               <a href="https://dl.nomoto.socialmore.net/releases/v2.6.3/manifest.json">manifest.json</a> (63 KB) ·
-              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v2.6.3" aria-label="Console v2.6.3 GitHub backup and release notes" rel="noopener">GitHub backup and release notes</a>
+              <a href="https://github.com/halfmoon82/nomoto/releases/tag/v2.6.3" aria-label="Console v2.6.3 GitHub backup and release notes" rel="noopener">GitHub backup and release notes</a>
             </p>
             <p><small>SHA-256: <code data-console-checksum style="word-break:break-all">17dbc5356861302fc8c5014b6a3762778db90afed56b2e1771ae78c5346b21cb</code></small></p>
             <p>
@@ -889,7 +891,7 @@ Please read docs/install/playbook.md, check my local environment and ports first
             <p>
               <a href="https://dl.nomoto.socialmore.net/releases/app-v2.6.3/nomoto-2026-12-31-v2.6.3.apk">Download nomoto-2026-12-31-v2.6.3.apk</a> (5.3 MB) ·
               <a href="https://dl.nomoto.socialmore.net/releases/app-v2.6.3/nomoto-2026-12-31-v2.6.3.apk.sha256" aria-label="Android APK SHA-256 checksum file">SHA-256 checksum file</a> ·
-              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/app-v2.6.3" aria-label="Android client GitHub backup and release notes" rel="noopener">GitHub backup and release notes</a>
+              <a href="https://github.com/halfmoon82/nomoto/releases/tag/app-v2.6.3" aria-label="Android client GitHub backup and release notes" rel="noopener">GitHub backup and release notes</a>
             </p>
             <p><small>SHA-256: <code style="word-break:break-all">cc2af1214fe220f973013297b3d9a3f69d574de0e34618711f2380489c3d4d3f</code></small></p>
             <p class="sec-intro" style="margin-top:.5rem">
@@ -905,7 +907,7 @@ Please read docs/install/playbook.md, check my local environment and ports first
             <p>
               <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.6.3/NoMoTo-2.6.3-macOS-arm64.dmg">Download NoMoTo-2.6.3-macOS-arm64.dmg</a> (128.7 MB) ·
               <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.6.3/NoMoTo-2.6.3-macOS-arm64.dmg.sha256" aria-label="macOS DMG SHA-256 checksum file">SHA-256 checksum file</a> ·
-              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/desktop-v2.6.3" aria-label="Mac client GitHub backup and release notes" rel="noopener">GitHub backup and release notes</a>
+              <a href="https://github.com/halfmoon82/nomoto/releases/tag/desktop-v2.6.3" aria-label="Mac client GitHub backup and release notes" rel="noopener">GitHub backup and release notes</a>
             </p>
             <p><small>SHA-256: <code style="word-break:break-all">a6aa294093b1b54f237e198219d9f882fba7d1ccf006d2ac474090de30b409ec</code></small></p>
             <p class="sec-intro" style="margin-top:.5rem">
@@ -918,8 +920,8 @@ Please read docs/install/playbook.md, check my local environment and ports first
           </div>
         </div>
         <div class="links">
-          <a class="primary" href="https://github.com/halfmoon82/multiagent-autoloop/releases" rel="noopener">View all GitHub Releases</a>
-          <a class="star-btn" href="https://github.com/halfmoon82/multiagent-autoloop" rel="noopener">★ Star the repo on GitHub</a>
+          <a class="primary" href="https://github.com/halfmoon82/nomoto/releases" rel="noopener">View all GitHub Releases</a>
+          <a class="star-btn" href="https://github.com/halfmoon82/nomoto" rel="noopener">★ Star the repo on GitHub</a>
           <a class="ghost-btn" href="https://dl.nomoto.socialmore.net/releases/v2.6.3/playbook.md">Read the agent install playbook (playbook.md)</a>
         </div>
       </div>

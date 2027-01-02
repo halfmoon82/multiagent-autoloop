@@ -13,7 +13,8 @@ export function release(dir, hash) {
   const bytes = readFileSync(join(dir, 'manifest.json'));
   requireSafe(digest(bytes) === hash, 'manifest-digest');
   const { name, version, files } = JSON.parse(bytes);
-  requireSafe(name === 'multiagent-autoloop' && /^\d+\.\d+\.\d+$/.test(version), 'release-name');
+const ALLOWED_RELEASE_NAMES = new Set(['multiagent-autoloop', 'nomoto']);
+  requireSafe(ALLOWED_RELEASE_NAMES.has(name) && /^\d+\.\d+\.\d+$/.test(version), 'release-name');
   const required = new Set(['package.json', 'package-lock.json', 'scripts/start.mjs']);
   for (const file of files) {
     const path = join(dir, file.path);

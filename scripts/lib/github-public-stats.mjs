@@ -6,7 +6,7 @@ import { appendFileSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeF
 import { dirname, join, resolve } from 'node:path';
 import { createOssClient, sha256Hex } from './oss-logs.mjs';
 
-export const DEFAULT_GITHUB_REPO = 'halfmoon82/multiagent-autoloop';
+export const DEFAULT_GITHUB_REPO = 'halfmoon82/nomoto';
 export const GITHUB_STATS_OBJECT_KEY = 'github-stats.json';
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const INSTALLER_ASSET_RE = /\.(?:tar\.gz|apk|dmg)$/i;
