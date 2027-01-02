@@ -28,6 +28,7 @@ function artifactRow(artifact, selectedId) {
     sizeText: sizeText(artifact?.size),
     at: str(artifact?.at),
     kindLabel: str(artifact?.kindLabel),
+    label: str(artifact?.label),
     readOnly: ARTIFACT_MOBILE_READ_ONLY,
     selected: str(artifact?.id) === str(selectedId),
   };
