@@ -1,6 +1,6 @@
 import { ChildProcess, spawn, execFile } from 'node:child_process';
 import { isRestartActive } from './service-restart.mjs';
-import { existsSync, statSync, lstatSync, readFileSync, writeFileSync, renameSync, readdirSync, realpathSync, mkdirSync, unlinkSync, chmodSync } from 'node:fs';
+import { existsSync, statSync, lstatSync, readFileSync, writeFileSync, renameSync, readdirSync, realpathSync, mkdirSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { parseEnv } from 'node:util';
@@ -42,7 +42,7 @@ import { resolveProjectWorkspace } from './projects.mjs';
 import { prepareNativeLauncher } from './native-launcher.mjs';
 import { captureSessionBillingSnapshot, readBillingSnapshot } from './billing-snapshot.mjs';
 import { CONTEXT_SOURCES, NATIVE_COMPACT_HOSTS, buildContextUsage, decideManualCompact, normalizeContextUsage, SessionContextError } from './session-context.mjs';
-import { ClaudeUsageCollector, promptBillingUsage, observePromptUsage, appendUsageRequestLedger, sanitizeUsageLedgerRecord, extractReportedCostUsd, USAGE_LEDGER_FILENAME } from './provider-usage.mjs';
+import { ClaudeUsageCollector, promptBillingUsage, observePromptUsage, appendUsageRequestLedger, extractReportedCostUsd } from './provider-usage.mjs';
 import { NativePermissionBridge } from './session-full-access.mjs';
 import { SESSION_TIERS, normalizeExplicitTier, PlatformModelsError } from './platform-models.mjs';
 
@@ -61,7 +61,6 @@ import { bindNotebooklmSessionEnv, loadEnabledAcpMcpServers } from './session-pl
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DIRECT_SESSION_KINDS = new Set(['normal', 'design']);
 const DIRECT_TURN_ID_RE = /^turn-[a-f0-9-]{36}$/i;
-const USAGE_LEDGER_MAX_BYTES = 4 * 1024 * 1024;
 
 function sanitizeDirectTurnId(value) {
   if (typeof value !== 'string') return null;
@@ -79,35 +78,9 @@ function writeSessionUsageLedger({ root, record, isDirectSession = false }) {
   const turnId = sanitizeDirectTurnId(record.turnId);
   const sessionKind = sanitizeDirectSessionKind(record.sessionKind);
   if (!turnId || !sessionKind) return appendUsageRequestLedger({ root, record, onError: () => {} });
-  const probe = sanitizeUsageLedgerRecord({ turnId, sessionKind });
-  if (probe?.turnId === turnId && probe?.sessionKind === sessionKind) {
-    return appendUsageRequestLedger({ root, record, onError: () => {} });
-  }
-  // shortcut: src/provider-usage.mjs 归 wave-0 兄弟节点 #1644 独占，其白名单未含 turnId/sessionKind 前
-  // 复用 sanitizeUsageLedgerRecord 脱敏基线，仅追加严格校验后的 UUID turnId 与两值枚举 sessionKind，
-  // 并以 .1 备份轮转（不清空当日账）；provider-usage.mjs 放行两字段后上方分支自动退回单路径。
-  try {
-    const sanitized = sanitizeUsageLedgerRecord(record);
-    if (!sanitized) return { ok: false, error: 'ledger_record_unusable' };
-    const clean = { ...sanitized, turnId, sessionKind };
-    const target = path.join(path.resolve(root), USAGE_LEDGER_FILENAME);
-    const line = `${JSON.stringify(clean)}\n`;
-    const bytes = Buffer.byteLength(line);
-    let existing = 0;
-    try { existing = statSync(target).size; } catch { existing = 0; }
-    const rotated = existing + bytes > USAGE_LEDGER_MAX_BYTES;
-    mkdirSync(path.dirname(target), { recursive: true });
-    if (rotated) {
-      try { renameSync(target, `${target}.1`); } catch { /* 目标尚未落盘或已被轮转时继续写入新文件 */ }
-      writeFileSync(target, line, { mode: 0o600 });
-    } else {
-      appendFileSync(target, line, { mode: 0o600 });
-    }
-    try { chmodSync(target, 0o600); } catch { /* best-effort */ }
-    return { ok: true, path: target, bytes, rotated };
-  } catch (error) {
-    return { ok: false, error: error?.code || error?.message || 'ledger_write_failed' };
-  }
+  // 直连会话的 turnId/sessionKind 由 sanitizeUsageLedgerRecord 按严格格式/枚举放行（src/provider-usage.mjs），
+  // 与 worker 行共用同一账本锁与 .1 备份轮转，不在此处另开无锁写入分支。
+  return appendUsageRequestLedger({ root, record: { ...record, turnId, sessionKind }, onError: () => {} });
 }
 // 单会话产物清单上限：长期会话只保留最近改动，避免清单无限增长。
 const MAX_TRACKED_ARTIFACTS = 100;
