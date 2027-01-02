@@ -15,10 +15,84 @@ const loadFilterModel = typeof window === 'undefined'
 export { loadViewModel };
 
 export const DAG_FIXED_STATUS_LABELS = Object.freeze(['运行中', '排队中', '失联待核实', '已完成', '无需处理', '已停止', '待处理', '已回答', '已结案', '已取消', '已放弃', '等待人工决策', '调度处理中', '开发中', '进行中', '审阅中', '独立审阅', '已合并', '阻塞', '等待到期', '返工中', '外部验证中', '卡住', '未开始', '状态未知', '未知状态', '未知']);
+export const DAG_FIXED_EMPTY_REASONS = Object.freeze([
+  '暂无可显示的项目 DAG 任务环',
+  'DAG 数据缺失，未读取到项目 DAG 进度（不用串行链条替代）',
+  '暂无进行中的 DAG 任务环（已完结的收在下方「已归档」）',
+]);
+export const DAG_FIXED_AGENT_SENTINELS = Object.freeze(['未上报', '待派发']);
+export const DAG_FIXED_MODEL_SENTINELS = Object.freeze(['未上报', '模型待选择', '未配置', '未识别', '平台默认', '默认']);
+export const DAG_FIXED_USAGE_SENTINELS = Object.freeze(['费用未上报', '费用未上报 · Token 未上报', '该执行者不上报用量', '不需要模型']);
+export const DAG_FIXED_GATE_TEXTS = Object.freeze([
+  '连续返工达上限已暂停（待项目调度会话整理审阅意见并换打法续跑）',
+  '真失败满次（worker 回报 failed）',
+  '无合法回执满次（worker 汇报未按回执格式被收下），请查看 worker 汇报原文',
+  '执行未通过达上限已暂停（待项目调度会话排查并换打法续跑）',
+  '本地验证连续未通过已暂停（待项目调度会话排查并换打法续跑）',
+  '连续多轮无有效提交可发布已暂停（待项目调度会话核实并续跑）',
+  '设计还原校验连续未通过已暂停（待项目调度会话对照设计基线修复）',
+  '工作区超时隔离达上限已暂停（待项目调度会话排查并释放续跑）',
+  '任务轮次连续被取消已暂停（待项目调度会话排查并续跑）',
+  '外部等待缺少可核验条件已暂停（待项目调度会话补齐）',
+  '重试次数已满需换打法（待项目调度会话调整方案续跑）',
+  '触及敏感路径，需本人确认授权后继续',
+]);
 const STATUS_LABELS = new Set(DAG_FIXED_STATUS_LABELS);
+const EMPTY_REASONS = new Set(DAG_FIXED_EMPTY_REASONS);
+const AGENT_SENTINELS = new Set(DAG_FIXED_AGENT_SENTINELS);
+const MODEL_SENTINELS = new Set(DAG_FIXED_MODEL_SENTINELS);
+const USAGE_SENTINELS = new Set(DAG_FIXED_USAGE_SENTINELS);
+const GATE_TEXTS = new Set(DAG_FIXED_GATE_TEXTS);
+const OBSERVED_MODEL_SUFFIX = '（实采）';
 const statusText = value => STATUS_LABELS.has(value) ? t(value) : value;
-const usageText = (value, usage) => usage && typeof usage === 'object' ? formatDagUsage(usage, t) : (!value || value === '费用未上报' ? t('费用未上报') : value);
-const reportedText = value => value === '未上报' ? t('未上报') : value;
+const localizeDagUsageText = value => (USAGE_SENTINELS.has(value) ? t(value) : value);
+const usageText = (value, usage) => usage && typeof usage === 'object' ? formatDagUsage(usage, t) : (!value ? t('费用未上报') : localizeDagUsageText(value));
+export const localizeDagNodeAgent = value => (AGENT_SENTINELS.has(value) ? t(value) : value);
+export function localizeDagNodeModel(value) {
+  if (!value) return value;
+  if (MODEL_SENTINELS.has(value)) return t(value);
+  if (value.endsWith(OBSERVED_MODEL_SUFFIX)) {
+    const base = value.slice(0, -OBSERVED_MODEL_SUFFIX.length);
+    return t('{0}（实采）', MODEL_SENTINELS.has(base) ? t(base) : base);
+  }
+  return value;
+}
+function localizeWarningPart(part) {
+  const outOfScopePrefix = '越界：';
+  const designEvidencePrefix = '设计证据：';
+  return part.split('；').map(item => {
+    if (item.startsWith(outOfScopePrefix)) return t('{0}：{1}', t('越界'), item.slice(outOfScopePrefix.length));
+    if (item.startsWith(designEvidencePrefix)) return t('{0}：{1}', t('设计证据'), item.slice(designEvidencePrefix.length));
+    return item;
+  }).join(t('；'));
+}
+export function localizeDagNodeSummary(raw) {
+  if (!raw) return raw;
+  const text = String(raw);
+  const warnSep = '｜警示：';
+  const warnIdx = text.indexOf(warnSep);
+  const base = warnIdx >= 0 ? text.slice(0, warnIdx) : text;
+  const warnPart = warnIdx >= 0 ? localizeWarningPart(text.slice(warnIdx + warnSep.length)) : '';
+  let localizedBase = base;
+  if (base === '暂无任务摘要') localizedBase = t('暂无任务摘要');
+  else if (base.startsWith('产出契约：')) localizedBase = t('产出契约：{0}', base.slice('产出契约：'.length));
+  else if (base.startsWith('阻塞：')) localizedBase = t('阻塞：{0}', base.slice('阻塞：'.length));
+  else if (base.startsWith('等待人工决策：')) {
+    const detail = base.slice('等待人工决策：'.length);
+    localizedBase = t('{0}：{1}', t('等待人工决策'), GATE_TEXTS.has(detail) ? t(detail) : detail);
+  } else if (base.startsWith('调度处理中：')) {
+    const detail = base.slice('调度处理中：'.length);
+    localizedBase = t('{0}：{1}', t('调度处理中'), GATE_TEXTS.has(detail) ? t(detail) : detail);
+  } else {
+    const dueMatch = /^等待到期（已约自动复活 (\d{4}-\d{2}-\d{2})）(?:：([\s\S]*))?$/.exec(base);
+    const escMatch = !dueMatch && /^等待中（到期时间连续未推进，转调度会话接手）(?:：([\s\S]*))?$/.exec(base);
+    const openWaitMatch = !dueMatch && !escMatch && /^等待中（未约到期时间，待调度会话接手）(?:：([\s\S]*))?$/.exec(base);
+    if (dueMatch) localizedBase = t('等待到期（已约自动复活 {0}）{1}', dueMatch[1], dueMatch[2] ? t('：{0}', dueMatch[2]) : '');
+    else if (escMatch) localizedBase = t('等待中（到期时间连续未推进，转调度会话接手）{0}', escMatch[1] ? t('：{0}', escMatch[1]) : '');
+    else if (openWaitMatch) localizedBase = t('等待中（未约到期时间，待调度会话接手）{0}', openWaitMatch[1] ? t('：{0}', openWaitMatch[1]) : '');
+  }
+  return warnPart ? t('{0}｜警示：{1}', localizedBase, warnPart) : localizedBase;
+}
 const EVIDENCE_LABELS = Object.freeze({ merge: '合并提交', branch: '分支', slot: '槽位' });
 
 const node = (tag, { className, text, attrs = {} } = {}, children = []) => {
@@ -124,7 +198,7 @@ export function mount(ctx) {
       ringsEl.replaceChildren();
       if (activeView.rings.empty) {
         const reason = activeView.rings.reason || '暂无可显示的项目 DAG 任务环';
-        ringsEl.appendChild(node('p', { className: 'hint', text: reason === '暂无可显示的项目 DAG 任务环' || reason === 'DAG 数据缺失，未读取到项目 DAG 进度（不用串行链条替代）' ? t(reason) : reason }));
+        ringsEl.appendChild(node('p', { className: 'hint', text: EMPTY_REASONS.has(reason) ? t(reason) : reason }));
       }
       for (const ring of activeView.rings.items) {
         const center = node('span', { className: 'dag-ring-center' }, [
@@ -237,7 +311,9 @@ export function mount(ctx) {
         node('p', { className: 'dag-node-meta', text: [
           statusText(detail.statusLabel), detail.wave != null ? t('波次 {0}', detail.wave) : null,
           detail.slot != null ? t('槽位 {0}', detail.slot) : null, detail.branch,
-          reportedText(detail.agent), reportedText(detail.model), detail.usage ? formatDagUsage(detail.usage, t) : detail.usageText, detail.summary,
+          localizeDagNodeAgent(detail.agent), localizeDagNodeModel(detail.model),
+          detail.usage ? formatDagUsage(detail.usage, t) : localizeDagUsageText(detail.usageText),
+          localizeDagNodeSummary(detail.summary),
         ].filter(Boolean).join(' · ') }),
         ...(contractRows.length ? [node('h4', { text: t('节点契约') }), ...contractRows] : []),
         ...(evidenceRows.length ? [node('h4', { text: t('证据') }), ...evidenceRows] : []),

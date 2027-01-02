@@ -1664,6 +1664,7 @@ export const EN = {
   "加载失败": "Failed to load",
   "暂无可显示的项目 DAG 任务环": "No project DAG task loops to display",
   "DAG 数据缺失，未读取到项目 DAG 进度（不用串行链条替代）": "DAG data is missing; project DAG progress was not loaded (serial chains are not substituted)",
+  "暂无进行中的 DAG 任务环（已完结的收在下方「已归档」）": "No active DAG task loops (finished runs are in Archived below)",
   "（摘要不可用，仅按标题/提示词/项目名匹配）": " (summary unavailable; matched by title, prompt or project name only)",
   "（已归档会话读取失败，本次仅搜索了进行中会话）": " (archived sessions could not be loaded; only active sessions were searched)",
   "已创建 {0}": "Created {0}",

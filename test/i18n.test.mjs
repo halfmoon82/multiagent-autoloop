@@ -231,9 +231,49 @@ test('i18n：HTML 文案扫描排除注释和脚本但保留文本与属性', ()
   assert.deepEqual([...htmlInterfaceTexts(html)].sort(), ['内容', '标题']);
 });
 
-test('i18n：移动端 DAG 固定状态均有英文译文', async () => {
-  const { DAG_FIXED_STATUS_LABELS } = await import('../mobile/app/www/pages/dag.mjs');
-  assert.deepEqual(DAG_FIXED_STATUS_LABELS.filter(key => !Object.hasOwn(EN, key)), []);
+test('i18n：移动端 DAG 固定状态、空态与节点详情哨兵均有英文译文', async () => {
+  const dagPage = await import('../mobile/app/www/pages/dag.mjs');
+  const { buildDagRingView, RING_MISSING_REASON, RING_NO_TASKS_REASON, RING_ONLY_ARCHIVED_REASON } = await import('../mobile/src/features/dag-ring/index.mjs');
+  const allFixed = [
+    ...dagPage.DAG_FIXED_STATUS_LABELS,
+    ...dagPage.DAG_FIXED_EMPTY_REASONS,
+    ...dagPage.DAG_FIXED_AGENT_SENTINELS,
+    ...dagPage.DAG_FIXED_MODEL_SENTINELS,
+    ...dagPage.DAG_FIXED_USAGE_SENTINELS,
+    ...dagPage.DAG_FIXED_GATE_TEXTS,
+  ];
+  assert.deepEqual(allFixed.filter(key => !Object.hasOwn(EN, key)), []);
+  const archivedOnly = buildDagRingView({
+    available: { 'dag-runs': true },
+    errors: {},
+    dagRuns: [{ runId: 'r1', project: '/p', planId: 'plan', status: 'done', mobileSummary: { runId: 'r1', project: '/p', planId: 'plan', status: 'done', ring: { ring: { percent: 100 }, summary: {}, waves: [], nodes: [] } } }],
+  });
+  for (const reason of [RING_MISSING_REASON, RING_NO_TASKS_REASON, RING_ONLY_ARCHIVED_REASON, archivedOnly.rings.reason]) {
+    assert.ok(dagPage.DAG_FIXED_EMPTY_REASONS.includes(reason), `missing empty reason: ${reason}`);
+  }
+  const i18n = await import('../mobile/src/core/i18n.mjs');
+  const previous = globalThis.localStorage;
+  globalThis.localStorage = { setItem() {} };
+  try {
+    i18n.setLang('en');
+    assert.equal(dagPage.localizeDagNodeAgent('待派发'), 'Pending dispatch');
+    assert.equal(dagPage.localizeDagNodeAgent('codex'), 'codex');
+    assert.equal(dagPage.localizeDagNodeModel('模型待选择'), 'Model pending');
+    assert.equal(dagPage.localizeDagNodeModel('GPT 5 Codex（实采）'), 'GPT 5 Codex (observed)');
+    assert.equal(dagPage.localizeDagNodeSummary('产出契约：Example output'), 'Output contract: Example output');
+    assert.equal(dagPage.localizeDagNodeSummary('暂无任务摘要'), 'No task summary yet');
+    assert.equal(dagPage.localizeDagNodeSummary('阻塞：用户自定义阻塞'), 'Blocked: 用户自定义阻塞');
+    assert.equal(dagPage.localizeDagNodeSummary('等待人工决策：开发中'), 'Awaiting manual decision: 开发中');
+    assert.equal(
+      dagPage.localizeDagNodeSummary('调度处理中：连续返工达上限已暂停（待项目调度会话整理审阅意见并换打法续跑）｜警示：越界：foo.js；设计证据：missing'),
+      'Scheduling in progress: Paused after hitting the consecutive rework limit (pending project scheduling session review and a new approach) | Warning: Out of scope: foo.js; Design evidence: missing',
+    );
+    assert.equal(dagPage.localizeDagNodeSummary('等待到期（已约自动复活 2027-01-10）：用户原因'), 'Waiting until due (auto-revive scheduled 2027-01-10) : 用户原因');
+    assert.equal(dagPage.localizeDagNodeSummary('用户自定义摘要'), '用户自定义摘要');
+  } finally {
+    i18n.setLang('zh');
+    globalThis.localStorage = previous;
+  }
 });
 
 test('i18n：三端静态 HTML 的中文文案都有英文译文', () => {

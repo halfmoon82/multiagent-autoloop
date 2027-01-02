@@ -4,6 +4,8 @@ import path from 'node:path';
 import { chromium } from '@playwright/test';
 import { createConsoleServer } from '../src/server.mjs';
 import { createDeviceStore } from '../src/device-auth.mjs';
+import { buildDagRing } from '../src/dag-model.mjs';
+import { slimDagRing } from '../src/dag-service.mjs';
 import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
 
@@ -47,9 +49,55 @@ try {
   await page.route(/\/api\/mobile\/api\/state(?:\?.*)?$/, route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ cards: [{ id: 'i18n-todo', state: 'open', title: '用户待办', text: '用户说明', options: ['用户选项'] }], runs: [], lines: [{ name: '用户规则' }], spending: { today: { cost: 1.25, tokens: 100, billing: { subscription: 1, unavailable: 1, unpricedReasons: ['模型别名 用户模型 无官价'] } } } }) }));
   await page.route('**/api/mobile/api/rules', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ rules: [{ name: '用户规则', cwd: '/用户项目', to: '用户执行者' }] }) }));
   const dagUsage = { cost: null, input: 30, output: 10, tokens: 40, billing: { subscription: 1 } };
-  const dagNode = { id: 'node-i18n', title: '用户节点', state: 'review', statusLabel: '独立审阅', statusKind: 'review', wave: 1, slot: 2, summary: '用户摘要', usage: dagUsage, usageText: '套餐用量 · 费用不按量上报', contract: { output: '用户交付' }, evidence: [{ kind: 'merge', label: '合并提交', value: '用户提交' }] };
-  const dagFixture = { runId: 'run-i18n', project: '/用户项目', planId: 'plan-i18n', status: 'running', mobileSummary: { runId: 'run-i18n', project: '/用户项目', planId: 'plan-i18n', status: 'running', ring: { ring: { percent: 30 }, summary: { nodeCount: 1, doneCount: 0, slotsUsed: 1, currentWave: 1, totalWaves: 1, usage: dagUsage, usageText: '套餐用量 · 费用不按量上报' }, waves: [{ wave: 1, nodes: [dagNode] }], nodes: [dagNode] } } };
-  await page.route('**/api/mobile/api/dag-runs', route => route.fulfill({ json: { runs: [dagFixture] } }));
+  const activeRun = {
+    runId: 'run-i18n',
+    project: '/用户项目',
+    planId: 'plan-i18n',
+    status: 'running',
+    nodes: [
+      { id: 'node-i18n', title: '用户节点', contract: { output: '用户交付' } },
+      { id: 'node-pending', title: 'Pending node', contract: { output: 'Example output' } },
+    ],
+    publish: {
+      nodes: {
+        'node-i18n': { state: 'review', slot: 2, mergeCommit: '用户提交' },
+        'node-pending': { state: 'pending' },
+      },
+    },
+  };
+  const activeNodeRuns = [
+    { nodeId: 'node-i18n', status: 'claimed', agent: 'codex', actualModel: 'gpt-5-codex', usage: dagUsage },
+  ];
+  const dagFixture = {
+    ...activeRun,
+    mobileSummary: {
+      runId: activeRun.runId,
+      project: activeRun.project,
+      planId: activeRun.planId,
+      status: activeRun.status,
+      ring: JSON.parse(JSON.stringify(slimDagRing(buildDagRing(activeRun, activeNodeRuns)))),
+    },
+  };
+  const archivedRun = {
+    runId: 'run-archived-i18n',
+    project: '/用户项目',
+    planId: 'plan-archived-i18n',
+    status: 'done',
+    nodes: [{ id: 'node-done', title: 'Archived node', contract: { output: 'Archived deliverable' } }],
+    publish: { nodes: { 'node-done': { state: 'accepted' } } },
+  };
+  const archivedFixture = {
+    ...archivedRun,
+    mobileSummary: {
+      runId: archivedRun.runId,
+      project: archivedRun.project,
+      planId: archivedRun.planId,
+      status: archivedRun.status,
+      ring: JSON.parse(JSON.stringify(slimDagRing(buildDagRing(archivedRun, [])))),
+    },
+  };
+  let dagRunsPayload = [dagFixture];
+  await page.route('**/api/mobile/api/dag-runs', route => route.fulfill({ json: { runs: dagRunsPayload } }));
   await page.click('#unlock');
   await page.waitForSelector('#app-main:not([hidden])');
   await page.route('**/api/mobile/sync', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ state: { revision: 3, decisions: {} }, device: { name: '用户设备', platform: 'Android', status: 'authorized' } }) }));
@@ -237,15 +285,30 @@ try {
   await page.waitForSelector('#page-dag .dag-node-detail');
   assert.match(await page.locator('#page-dag').textContent(), /Wave 1/);
   assert.match(await page.locator('#page-dag').textContent(), /Slot 2/);
-  assert.match(await page.locator('#page-dag').textContent(), /用户节点.*用户摘要/s);
+  assert.match(await page.locator('#page-dag').textContent(), /用户节点.*Output contract: 用户交付/s);
+  assert.match(await page.locator('#page-dag').textContent(), /GPT 5 Codex \(observed\)/);
   assert.match(await page.locator('#page-dag').textContent(), /Node contract.*Output.*用户交付/s);
   assert.match(await page.locator('#page-dag').textContent(), /Independent review/);
   assert.match(await page.locator('#page-dag').textContent(), /Merge commit.*用户提交/);
   assert.match(await page.locator('#page-dag').textContent(), /Subscription usage.*Cost not reported by usage/);
-  assert.doesNotMatch(await page.locator('#page-dag').textContent(), /节点契约|波次|槽位|状态未知/);
+  assert.doesNotMatch(await page.locator('#page-dag').textContent(), /节点契约|波次|槽位|状态未知|产出契约|实采/);
+  await page.evaluate(() => document.querySelector('#page-dag [data-node-id="node-pending"]').click());
+  const pendingMeta = await page.locator('#page-dag .dag-node-meta').textContent();
+  assert.equal(pendingMeta, 'Not started · Wave 1 · Pending dispatch · Model pending · Cost not reported · Tokens not reported · Output contract: Example output');
   await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
-  assert.match(await page.locator('#page-dag').textContent(), /波次 1/);
+  assert.equal(await page.locator('#page-dag .dag-node-meta').textContent(), '未开始 · 波次 1 · 待派发 · 模型待选择 · 费用未上报 · Token 未上报 · 产出契约：Example output');
   await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+  dagRunsPayload = [archivedFixture];
+  // atomic-ok: dispatches a window refresh event without locating a replaceable element.
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('autoloop:tab-refresh', { detail: { tab: 'dag' } })));
+  await page.waitForSelector('#page-dag [data-dag-archived-toggle]');
+  assert.equal(await page.locator('#page-dag .dag-rings .hint').textContent(), 'No active DAG task loops (finished runs are in Archived below)');
+  assert.match(await page.locator('#page-dag [data-dag-archived-toggle]').textContent(), /Archived task loops 1/);
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('zh'));
+  assert.equal(await page.locator('#page-dag .dag-rings .hint').textContent(), '暂无进行中的 DAG 任务环（已完结的收在下方「已归档」）');
+  assert.match(await page.locator('#page-dag [data-dag-archived-toggle]').textContent(), /已归档的任务环 1/);
+  await page.evaluate(async () => (await import('/mobile/i18n.mjs')).setLang('en'));
+  assert.equal(await page.locator('#page-dag .dag-rings .hint').textContent(), 'No active DAG task loops (finished runs are in Archived below)');
   await page.reload();
   await page.waitForFunction(() => document.documentElement.lang === 'en');
   assert.equal(await page.getAttribute('#lang-switch [data-lang="en"]', 'aria-pressed'), 'true');
