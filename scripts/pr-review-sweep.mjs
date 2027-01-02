@@ -26,7 +26,7 @@ import {
 } from '../src/pr-review-sweep.mjs';
 import { createReviewClaims } from '../src/review-claim.mjs';
 import { readHubSnapshotState } from '../src/card-closeout.mjs';
-import { createUsageRunsReader } from '../src/hub-usage-db.mjs';
+import { closeAllSharedHubDbs, createUsageRunsReader } from '../src/hub-usage-db.mjs';
 
 const execFileAsync = promisify(execFile);
 const CONSOLE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -234,9 +234,11 @@ catch (error) {
     };
     if (options.json === true) console.log(JSON.stringify(payload, null, 2));
     else console.error(`[pr-review-chain] 巡检状态锁被占用（${SWEEP_LOCK_BUSY_STATUS}）：${error.message}`);
+    closeAllSharedHubDbs();
     process.exit(SWEEP_LOCK_BUSY_EXIT_CODE);
   }
   console.error(`[pr-review-chain] 巡检无法取得状态锁：${error.message}`);
+  closeAllSharedHubDbs();
   process.exit(1);
 }
 const output = {
@@ -254,4 +256,5 @@ else if (result.requested.length || result.reported.length || result.reworked.le
     : '没事可做：没有新开的 PR，也没有待回传的审阅结论。');
 }
 for (const error of result.errors) console.error(`  ${error}`);
+closeAllSharedHubDbs();
 process.exit(0);

@@ -3,7 +3,7 @@
 import { existsSync, readdirSync, readFileSync, renameSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { hubRequest } from './hub.mjs';
-import { createUsageRunsReader } from './hub-usage-db.mjs';
+import { closeSharedHubDb, createUsageRunsReader } from './hub-usage-db.mjs';
 import { withStateLockAsync, DetourError } from './detour.mjs';
 import { addBilling } from '../mobile/src/core/billing.mjs';
 import { attemptIndex, attachOfficialCostToRuns, hasBillingSnapshot, runBilling } from './official-cost.mjs';
@@ -603,6 +603,13 @@ function settlementRunsReader(config) {
     settlementReaders.set(key, createUsageRunsReader(key));
   }
   return settlementReaders.get(key);
+}
+
+export function releaseSettlementReaders(root) {
+  const key = path.resolve(root || '');
+  settlementReaders.delete(key);
+  missingDbLogged.delete(key);
+  return closeSharedHubDb(key);
 }
 async function localStartId(readRuns, nowMs) {
   return typeof readRuns.idBefore === 'function' ? readRuns.idBefore(new Date(nowMs - LOCAL_LOOKBACK_MS).toISOString()) : 0;

@@ -2,6 +2,7 @@
 // 依据：hub.db 的 runs 行自带 usage（tokens/费用）；按 id 水位增量查询走 projection_runs_0 索引，
 // 实测 472 行 4ms，而一次 /v1/state 查询 5–19 秒、483KB —— 后者曾把单线程中台压满。
 import { DatabaseSync } from 'node:sqlite';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -43,35 +44,99 @@ const unreadable = (file, cause) => {
   return error;
 };
 
+// #1648：按规范化路径共享 hub.db 只读 DatabaseSync 单例，消除控制台内 11 处重复打开。
+// 目录用 realpath 归一化（避免根路径软链差异），库文件替换（rename/unlink + 重建，inode 变化）时安全关旧开新。
+const sharedDbs = new Map();
+function normalizedDbKey(file) {
+  const resolved = path.resolve(file);
+  try { return path.join(realpathSync(path.dirname(resolved)), path.basename(resolved)); }
+  catch { return resolved; }
+}
+function dbIdentity(file) {
+  try {
+    const real = realpathSync(file);
+    const st = statSync(real, { bigint: true });
+    return { dev: String(st.dev), ino: String(st.ino) };
+  } catch { return null; }
+}
+function dropSharedEntry(key, entry) {
+  sharedDbs.delete(key);
+  try { entry?.db?.close(); } catch { /* 已关闭或打开失败 */ }
+  if (entry) entry.db = null;
+}
+
+function acquireSharedDb(key, file) {
+  let entry = sharedDbs.get(key);
+  if (!entry) {
+    entry = { file, db: null, dev: null, ino: null };
+    sharedDbs.set(key, entry);
+  }
+  const identity = dbIdentity(file);
+  if (entry.db && (!identity || identity.dev !== entry.dev || identity.ino !== entry.ino)) {
+    try { entry.db.close(); } catch { /* 旧句柄已不可用 */ }
+    entry.db = null;
+    entry.dev = null;
+    entry.ino = null;
+  }
+  if (!entry.db) {
+    if (!existsSync(file)) throw unreadable(file, '数据库文件不存在');
+    try {
+      const db = new DatabaseSync(file, { readOnly: true });
+      db.exec('PRAGMA busy_timeout = 2000');
+      entry.db = db;
+      entry.dev = identity?.dev ?? null;
+      entry.ino = identity?.ino ?? null;
+    } catch (error) {
+      try { entry.db?.close(); } catch { /* 未成功打开 */ }
+      entry.db = null;
+      throw unreadable(file, error);
+    }
+  }
+  return entry.db;
+}
+
+export function getSharedHubDb(root, { filename = 'hub.db' } = {}) {
+  const file = path.join(root, filename);
+  const key = normalizedDbKey(file);
+  return {
+    file,
+    key,
+    prepare: sql => acquireSharedDb(key, file).prepare(sql),
+    exec: sql => acquireSharedDb(key, file).exec(sql),
+    close: () => closeSharedHubDb(root, { filename }),
+  };
+}
+
+export function closeSharedHubDb(root, { filename = 'hub.db' } = {}) {
+  const key = normalizedDbKey(path.join(root, filename));
+  const entry = sharedDbs.get(key);
+  if (!entry) return false;
+  dropSharedEntry(key, entry);
+  return true;
+}
+
+export function closeAllSharedHubDbs() {
+  const entries = [...sharedDbs.entries()];
+  for (const [key, entry] of entries) dropSharedEntry(key, entry);
+  return entries.length;
+}
+
+export function sharedHubDbStats() {
+  return { count: sharedDbs.size, keys: [...sharedDbs.keys()] };
+}
+
 // 返回 (afterId, limit) => Promise<run[]>（按 id 升序，调用方用水位推进）；
-// 同时挂 .byIds(ids) 供在跑轮次回读。库不可用时抛错，绝不冒充「没有新轮次」。
+// 同时挂 .byIds(ids) 供在跑轮次回读、.close() 供进程/服务停止释放共享句柄。库不可用时抛错，绝不冒充「没有新轮次」。
 export function createUsageRunsReader(root, { filename = 'hub.db' } = {}) {
   const file = path.join(root, filename);
-  let db = null;
-  let opened = false;
-  let openError = null;
-  const open = () => {
-    if (opened) {
-      if (!db) throw openError;
-      return db;
-    }
-    opened = true;
-    try {
-      db = new DatabaseSync(file, { readOnly: true });
-      db.exec('PRAGMA busy_timeout = 2000');
-    } catch (error) { db = null; openError = unreadable(file, error); }
-    if (!db) throw openError;
-    return db;
+  const handle = getSharedHubDb(root, { filename });
+  const wrap = fn => (...args) => {
+    try { return fn(...args); }
+    catch (error) { throw error?.code === 'USAGE_DB_UNREADABLE' ? error : unreadable(file, error); }
   };
   const read = async (afterId, limit) => {
-    const handle = open();
-    let runs;
-    try {
-      const rows = handle.prepare(RUNS_SQL).all(...RUN_STATES, Number(afterId) || 0, Number(limit) || 500);
-      runs = rows.map(row => toRun(JSON.parse(row.data)));
-    } catch (error) {
-      throw error?.code === 'USAGE_DB_UNREADABLE' ? error : unreadable(file, error);
-    }
+    const rows = wrap(() => handle.prepare(RUNS_SQL).all(...RUN_STATES, Number(afterId) || 0, Number(limit) || 500))();
+    const runs = rows.map(row => toRun(JSON.parse(row.data)));
     if (!runs.length) return runs;
     // 轮次自己触发的事件 subject（如 DAG 节点 id）用于节点归集：run_events → events。
     const ids = runs.map(run => run.id);
@@ -101,16 +166,14 @@ export function createUsageRunsReader(root, { filename = 'hub.db' } = {}) {
   read.byIds = async ids => {
     const list = (Array.isArray(ids) ? ids : []).map(Number).filter(id => Number.isSafeInteger(id) && id > 0);
     if (!list.length) return [];
-    const handle = open();
     const placeholders = list.map(() => '?').join(',');
-    const rows = handle.prepare(`SELECT data FROM projections WHERE collection = 'runs' AND json_extract(data,'$.id') IN (${placeholders})`).all(...list);
+    const rows = wrap(() => handle.prepare(`SELECT data FROM projections WHERE collection = 'runs' AND json_extract(data,'$.id') IN (${placeholders})`).all(...list))();
     return rows.map(row => toRun(JSON.parse(row.data)));
   };
   read.readRunsByIds = read.byIds;
   // 首次补账起点：轮次编号随创建时间单调增长，按编号二分找到「创建时间不早于 sinceIso」之前的最后一个编号。
   // 只走编号索引（每次探测一次索引定位，约 17 次），不扫全表 —— 同步读库会卡住单线程控制台。
-  read.idBefore = async sinceIso => {
-    const handle = open();
+  read.idBefore = async sinceIso => wrap(() => {
     const since = String(sinceIso);
     const probe = id => {
       const row = handle.prepare(RUNS_SQL).get(...RUN_STATES, id, 1);
@@ -127,7 +190,8 @@ export function createUsageRunsReader(root, { filename = 'hub.db' } = {}) {
       else hi = mid;
     }
     return lo;
-  };
+  })();
+  read.close = () => closeSharedHubDb(root, { filename });
   return read;
 }
 
@@ -169,32 +233,12 @@ function normalizeCardOptions(card) {
 
 export function createHubCardReaders(root, { filename = 'hub.db', rulesFile = path.join(root, 'rules.json') } = {}) {
   const file = path.join(root, filename);
-  let db = null;
-  let opened = false;
-  let openError = null;
+  const handle = getSharedHubDb(root, { filename });
   const loadTags = createRuleTagsLoader(rulesFile);
-  const open = () => {
-    if (opened) {
-      if (!db) throw openError;
-      return db;
-    }
-    opened = true;
-    try {
-      db = new DatabaseSync(file, { readOnly: true });
-      db.exec('PRAGMA busy_timeout = 2000');
-    } catch (error) {
-      try { db?.close(); } catch { /* 未成功打开 */ }
-      db = null;
-      opened = false; // 控制台可能先于中台启动；hub.db 稍后生成或恢复可读后按请求重试，无需重启控制台。
-      openError = unreadable(file, error);
-    }
-    if (!db) throw openError;
-    return db;
-  };
   const readCardsWhere = async (where, params) => {
     let rows;
     try {
-      rows = open().prepare(`SELECT data FROM projections WHERE collection = 'cards' AND ${where} ORDER BY CAST(json_extract(data,'$.id') AS INTEGER) DESC LIMIT ?`).all(...params);
+      rows = handle.prepare(`SELECT data FROM projections WHERE collection = 'cards' AND ${where} ORDER BY CAST(json_extract(data,'$.id') AS INTEGER) DESC LIMIT ?`).all(...params);
     } catch (error) {
       throw error?.code === 'USAGE_DB_UNREADABLE' ? error : unreadable(file, error);
     }
@@ -207,5 +251,6 @@ export function createHubCardReaders(root, { filename = 'hub.db', rulesFile = pa
   return {
     readCards: () => readCardsWhere("json_extract(data,'$.state') = 'open'", [-1]),
     readRecentCards: (limit = 20) => readCardsWhere("COALESCE(json_extract(data,'$.state'), 'open') <> 'open'", [Math.max(1, Math.min(200, Number(limit) || 20))]),
+    close: () => closeSharedHubDb(root, { filename }),
   };
 }

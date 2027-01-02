@@ -156,6 +156,7 @@ export class CardNotifier {
     const cardReaders = fetchOpenCards === undefined && localCardsEnabled
       ? createHubCardReaders(config.root, { rulesFile: config.rulesFile || path.join(config.root, 'rules.json') })
       : null;
+    this.cardReaders = cardReaders;
     this.fetchOpenCards = fetchOpenCards !== undefined ? fetchOpenCards : (cardReaders ? async () => (await cardReaders.readCards()).map(parseLocalCardOptions) : null);
     this.fetchNodeEvents = fetchNodeEvents || null;
     this.fetchSourceAudits = typeof fetchSourceAudits === 'function'
@@ -211,10 +212,12 @@ export class CardNotifier {
 
   stop() {
     this.#pollQueued = false;
-    if (!this.handle) return;
-    this.clearTimer(this.handle);
-    this.handle = null;
-    this.#writeLog({ type: 'stop' });
+    if (this.handle) {
+      this.clearTimer(this.handle);
+      this.handle = null;
+      this.#writeLog({ type: 'stop' });
+    }
+    this.cardReaders?.close?.();
   }
 
   async nodeCompletionEvents(state) {

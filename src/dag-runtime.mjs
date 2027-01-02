@@ -32,7 +32,7 @@ import { createCrossPlatformApproachChooser, NO_CROSS_PLATFORM_ROUTE, NO_CROSS_P
 import { dagAgentHost, dagEventType, dagPlatformRoute, dagRoute, dagRouteTarget, dagSource, isDagHostDetoured, readDagRules } from './dag-routing.mjs';
 import { readDetours } from './detour.mjs';
 import { collectHubRuns, withHubUsage } from './dag-service.mjs';
-import { createHubCardReaders, createUsageRunsReader } from './hub-usage-db.mjs';
+import { closeSharedHubDb, createHubCardReaders, createUsageRunsReader } from './hub-usage-db.mjs';
 import { readHubSnapshotState } from './card-closeout.mjs';
 import { readRuleOptions } from './rules.mjs';
 import { attachOfficialCostToNodeRuns } from './official-cost.mjs';
@@ -558,7 +558,13 @@ export function createDagCardChannel({ config, request = hubRequest, cardReaders
       } catch { /* 本地库不可读时退回快照卡片，不阻断控制器 */ return mergeHubCards(state); }
     },
     resolve: (id, reason) => request(config, `/v1/cards/${encodeURIComponent(id)}/resolve`, { method: 'POST', body: { reason } }),
+    close: () => localReaders?.close?.(),
   };
+}
+
+export function closeDagLocalReaders(root) {
+  if (root) finalReportRunsReaders.delete(root);
+  return closeSharedHubDb(root);
 }
 
 const finalReportRunsReaders = new Map();
@@ -2084,6 +2090,7 @@ export function startDagControllers({ config, store, directory = path.join(confi
         held.lock?.release();
       }
       controllers.clear();
+      closeDagLocalReaders(config?.root);
     },
   };
 }
