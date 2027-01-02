@@ -2021,24 +2021,20 @@ async function enterCreatedSession(session, { reconciled = false } = {}) {
   state.projectFilter = session.project || '';
   state.sessionTab = session.kind || 'scheduling'; state.selectedSession = session.id; clearArchivedView(); state.sessionQuery = '';
   $('session-search').value = '';
-  // 创建已成功：先关闭弹窗，再把切屏与刷新隔离在独立错误边界内，避免刷新报错误导为「新会话没建成」。
+  const kindLabel = KIND_NAMES[session.kind] || '会话';
+  // 创建/核对已成功：先弹出确认提示再关闭弹窗（避免关窗瞬间与异步 refresh 之间的无反馈空窗），
+  // 再把切屏与刷新隔离在独立错误边界内；若刷新失败则覆写提示下拉刷新，绝不误报「新会话没建成」。
+  showToast(reconciled
+    ? `已核对到新创建的${kindLabel}并自动打开。`
+    : `${kindLabel}已创建并进入${kindLabel}列表。`);
   closeNewSession();
-  let refreshFailed = false;
   try {
     harmonySession.setOuterPane('detail');
     await refresh({ force: true, throwOnError: true, throwOnSessionsError: true });
   } catch {
-    refreshFailed = true;
     try { render(); } catch { /* ignore */ }
-  }
-  if (refreshFailed) {
     showToast('会话已创建，列表刷新失败请下拉刷新。');
-    return;
   }
-  const kindLabel = KIND_NAMES[session.kind] || '会话';
-  showToast(reconciled
-    ? `已核对到新创建的${kindLabel}并自动打开。`
-    : `${kindLabel}已创建并进入${kindLabel}列表。`);
 }
 async function createFromDialog({ closed = false, excludeId = '' } = {}) {
   const project = $('new-session-project').value.trim();

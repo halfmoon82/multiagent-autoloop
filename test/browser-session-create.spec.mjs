@@ -109,6 +109,7 @@ export async function runBrowserSessionCreateTests() {
 
     let interceptCreate = null; // null | 'uncertain-created' | 'uncertain-missing' | 'uncertain-stale-only' | 'plain-502-created' | 'network-abort-created' | 'network-abort-missing' | '502-business-error'
     let failRefresh = false;
+    let delayRefreshMs = 0;
 
     await page.route('**/api/scheduling-sessions', async route => {
       const req = route.request();
@@ -182,6 +183,10 @@ export async function runBrowserSessionCreateTests() {
       return route.continue();
     });
     await page.route('**/api/state', async route => {
+      if (delayRefreshMs > 0) {
+        const waitMs = delayRefreshMs;
+        await new Promise(resolve => setTimeout(resolve, waitMs));
+      }
       if (failRefresh) {
         return route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: '模拟状态刷新失败' }) });
       }
@@ -336,6 +341,29 @@ export async function runBrowserSessionCreateTests() {
     assert.equal(biz502.dialogOpen, true, '502 明确业务失败时弹窗应保持打开');
     assert.ok(biz502.errorText.includes('Codex 启动失败：未检测到有效凭据'), `502 明确业务 JSON 错误应如实透出，实际：${biz502.errorText}`);
     assert.equal(biz502.errorText.includes('创建结果暂未确认'), false, `502 明确业务 JSON 错误不应伪装为不确定态：${biz502.errorText}`);
+
+    // 10) 回归：POST 成功后在 refresh() 尚未返回前关闭弹窗时，#toast 必须已同步可见（避免关窗与刷新之间出现无反馈空窗 / browser.spec.mjs 竞态）。
+    await page.evaluate(() => document.querySelector('#new-session-dialog .js-close-new-session')?.click());
+    await page.waitForFunction(() => !document.getElementById('new-session-dialog')?.open, null, { timeout: 5000 });
+    await openDialogAndFill({ prompt: '慢刷新下立即展示创建成功 toast', kind: 'scheduling' });
+    await page.evaluate(() => {
+      const toast = document.getElementById('toast');
+      if (toast) { toast.hidden = true; toast.textContent = ''; }
+    });
+    delayRefreshMs = 600;
+    await page.evaluate(() => document.getElementById('create-session')?.click());
+    await page.waitForFunction(() => !document.getElementById('new-session-dialog')?.open, null, { timeout: 5000 });
+    const immediateToast = await page.evaluate(() => {
+      const toast = document.getElementById('toast');
+      return {
+        visible: Boolean(toast && !toast.hidden),
+        text: toast?.textContent || '',
+      };
+    });
+    delayRefreshMs = 0;
+    assert.equal(immediateToast.visible, true, 'POST 成功后关闭弹窗瞬间必须立即展示创建确认 toast，不得等待 refresh 完成');
+    assert.ok(immediateToast.text.includes('调度会话已创建'), `关窗瞬间 toast 必须包含「调度会话已创建」，实际：${immediateToast.text}`);
+    await page.waitForFunction(() => document.querySelector('.session-kind-tabs [data-kind="scheduling"]')?.getAttribute('aria-selected') === 'true', null, { timeout: 10000 });
 
     assert.deepEqual(pageErrors, [], `不得产生页面错误：${pageErrors.join('; ')}`);
     await page.unrouteAll({ behavior: 'ignoreErrors' });
